@@ -9,10 +9,12 @@ import socket
 import sqlite3
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import tui_kernel_catalog as catalog
+import tui_kernel_admission as admission
 
 LIMIT = 4096
 TIMEOUT = 120
@@ -70,11 +72,12 @@ def _pipe(left, right):
 
 class Worker:
     """只运行给定版本的内核进程。@param version 版本摘要。@param config 账号配置路径。"""
-    def __init__(self, version, config):
+    def __init__(self, version, config, budget):
         """启动受管子进程并建立只在父子间共享的连接通道。"""
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         self.channel = parent
         self.lock = Lock()
+        worker_id = uuid4().hex
         self.version = version
         self.users = 0
         self.serial = 0
@@ -82,10 +85,17 @@ class Worker:
             with child:
                 self.process = subprocess.Popen(
                     [sys.executable, "-I", str(Path(__file__).with_name("tui_kernel_worker.py")),
-                     version, str(config), str(child.fileno())], pass_fds=(child.fileno(),))
+                     version, str(config), str(child.fileno()), str(budget), worker_id], pass_fds=(child.fileno(),))
         except BaseException:
             parent.close()
             raise
+
+        def reclaim():
+            self.process.wait()
+            admission.forget_worker(budget, worker_id)
+
+        self.watcher = Thread(target=reclaim, daemon=True)
+        self.watcher.start()
 
     def _connection(self, operation, timeout):
         caller, worker = socket.socketpair()
@@ -128,6 +138,7 @@ class Worker:
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait()
+        self.watcher.join()
 
 
 class KernelMux:
@@ -141,6 +152,9 @@ class KernelMux:
         self.stopping = Event()
         with closing(sqlite3.connect(OWNERS)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS owners (scope TEXT PRIMARY KEY, version TEXT NOT NULL)")
+        self.arena = TemporaryDirectory(prefix="flower-v2-kernel-")
+        self.budget = Path(self.arena.name) / "admission.sqlite"
+        admission.initialize(self.budget)
         self.reaper = Thread(target=self._monitor, daemon=True)
         self.reaper.start()
 
@@ -155,7 +169,7 @@ class KernelMux:
                 worker.close()
                 worker = None
             if worker is None and not existing_only:
-                worker = self.workers[version] = Worker(version, self.config)
+                worker = self.workers[version] = Worker(version, self.config, self.budget)
             if worker is not None:
                 worker.users += 1
                 worker.serial += 1
@@ -286,3 +300,4 @@ class KernelMux:
             for worker in self.workers.values():
                 worker.close()
             self.workers.clear()
+        self.arena.cleanup()
