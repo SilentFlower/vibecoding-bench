@@ -2728,6 +2728,13 @@ class AccountRuntimeTests(unittest.TestCase):
             'vibebench.tui-sender-protocol': '1', 'vibebench.tui-session-host': '1',
             'vibebench.native-runtime': '293-raw-1',
         })
+        # 安装首包后，只有具有对应 ABI 且符合受管 V2 条件的 sender 才取得节点只读目录。
+        kernels = self.runtime.data / 'v2-kernels'
+        kernels.mkdir()
+        (kernels / 'catalog.json').write_text(json.dumps({
+            'abi': 'flower-v2-source/1', 'versions': ['a' * 64], 'default': 'a' * 64,
+        }))
+        self.client.images.get.return_value.attrs['Config']['Labels']['vibebench.tui-kernel-abi'] = 'flower-v2-source/1'
         account = {'id': 1, 'name': 'synthetic', 'cc2api_account_id': 7,
             'upstream_proxy_scheme': 'socks5', 'upstream_socks5_host': '192.0.2.2', 'upstream_socks5_port': 1080,
             'upstream_socks5_user': '', 'upstream_socks5_pass': ''}
@@ -2743,6 +2750,7 @@ class AccountRuntimeTests(unittest.TestCase):
               patch.object(self.runtime, '_ensure_version') as install):
             row, _ = self.runtime.ensure(account)
             self.assertNotIn('V3_TUI_SESSION_HOST', latest_sender()['environment'])
+            self.assertNotIn(str(self.runtime.host_data / 'v2-kernels'), latest_sender()['volumes'])
             self.assertEqual(latest_sender()['mem_limit'], 128 * 1024 ** 2)
             install.assert_not_called()
             provider = self.runtime._sender_config(row).with_name('tui-local-provider.json')
@@ -2763,6 +2771,8 @@ class AccountRuntimeTests(unittest.TestCase):
                              {'max_reservations': 2})
             destinations = {volume['bind']: volume['mode'] for volume in sender['volumes'].values()}
             self.assertEqual(destinations['/cli'], 'ro')
+            self.assertEqual(sender['volumes'][str(self.runtime.host_data / 'v2-kernels')],
+                             {'bind': '/run/flower/v2-kernels', 'mode': 'ro'})
             self.assertTrue({'/home/node', '/home/node/projects', '/run/v3/access'}.isdisjoint(destinations))
             configuration['request_backend'] = 'tui_v2'
             selected, _ = self.runtime.ensure(account)
@@ -2793,6 +2803,11 @@ class AccountRuntimeTests(unittest.TestCase):
     def test_managed_oauth_tui_starts_without_local_provider_file(self) -> None:
         """正常账号角色装配 V2 受管模式且不挂账号登录目录。@return 无。"""
         self._isolated_docker()
+        kernels = self.runtime.data / 'v2-kernels'
+        kernels.mkdir()
+        (kernels / 'catalog.json').write_text(json.dumps({
+            'abi': 'flower-v2-source/1', 'versions': ['a' * 64], 'default': 'a' * 64,
+        }))
         self.client.images.get.return_value.attrs['Config']['Labels'].update({
             'vibebench.tui-sender-protocol': '1',
             'vibebench.tui-session-host': '1',
@@ -2818,6 +2833,7 @@ class AccountRuntimeTests(unittest.TestCase):
         self.assertNotIn('V3_TUI_LOCAL_PROVIDER_CONFIG', sender['environment'])
         destinations = {volume['bind']: volume['mode'] for volume in sender['volumes'].values()}
         self.assertEqual(destinations['/cli'], 'ro')
+        self.assertNotIn('/run/flower/v2-kernels', destinations)
         self.assertNotIn('/home/node', destinations)
         self.assertEqual(install.call_args.args[1], '2.1.293')
 

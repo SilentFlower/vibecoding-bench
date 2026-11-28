@@ -212,6 +212,7 @@ LABEL vibebench.product="v3" vibebench.role="account" vibebench.release=$V3_RELE
     vibebench.account-platforms="1" vibebench.agy-auth-source-sha256=$V3_AGY_AUTH_SHA256 \
     vibebench.tui-sender-protocol="1" \
     vibebench.tui-session-host="1" \
+    vibebench.tui-kernel-abi="flower-v2-source/1" \
     vibebench.tui-managed-oauth="1" \
     vibebench.tui-managed-policy="1" \
     vibebench.tui-direct-protocol="1" \

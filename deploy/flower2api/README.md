@@ -248,6 +248,16 @@ python3 deploy/flower2api/package_tui_kernel.py --source <冻结检出> --key <�
 
 节点接收 ZIP 和预期清单摘要，复核签名、摘要及每个运行文件后原子登记。空库的第一件成为默认，已有版本继续由节点的激活和回退操作选择。账号只读挂载制品库，验签凭据单独保存在 `signatures/<清单摘要>.sig.hex`。原有节点上的已登记目录沿用其内容摘要和会话选择。
 
+中央管理服务和 SSH 节点控制服务各自使用已有数据根下的 `v2-kernels/`。在统一后台登录后，通过以下管理接口操作。查询参数 `node_id` 取自后台节点列表；省略时选中央。每次操作只影响所选节点。
+
+| 操作 | 已登录管理会话使用的接口 |
+| --- | --- |
+| 安装签名包 | `POST /runtime/api/tui-kernel/install/{清单SHA256}?node_id={ID}`，请求类型为 `application/zip`，正文为 ZIP 原始字节，最大 16 MiB |
+| 查看登记和活动版本 | `GET /runtime/api/tui-kernel/releases?node_id={ID}` |
+| 激活或回退 | `POST /runtime/api/tui-kernel/activate?node_id={ID}` 或 `POST /runtime/api/tui-kernel/rollback?node_id={ID}`，JSON 传 `expected` 原活动摘要和 `target` 目标摘要 |
+
+首次接入时先在目标节点装入首包，再通过账号原有生命周期启动带 `vibebench.tui-kernel-abi=flower-v2-source/1` 的受管 V2 sender。已运行且缺少只读挂载的 sender 需要在首次接入时排空并重建。对应账号的 CLI、网络角色和 V1 继续使用原来的运行方式。日常安装、激活和回退通过同一父目录的只读绑定对运行中的 sender 生效。
+
 ## 单个反重力环境验证候选内核
 
 从可信的候选账号镜像取出 `/opt/v3/python/agy_runtime` 目录。制品包含 Python 适配、原生观察器和与 AGY 1.5.9 执行体配套的资源。使用目标账号镜像的 Linux 架构和运行库构建。

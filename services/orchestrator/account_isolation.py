@@ -23,6 +23,7 @@ from resource_budget import account_limits, isolated_account_limits, memory_byte
 from runtime_files import atomic_json, directory_fd
 from system_profile import (COMPUTER_PROFILE_LABEL, COMPUTER_PROFILE_VERSION, SYSTEM_PROFILE_DIRECTORY,
     SYSTEM_PROFILE_LABEL, SYSTEM_PROFILE_VERSION)
+import tui_kernel_catalog
 from tui_managed_policy import (
     DEFAULT_POLICY_DIRECTORY, DIRECT_ACCOUNT_PATH, DIRECT_DIRECTORY, MANAGED_MARKETPLACE_PATH,
     MANAGED_SETTINGS_PATH, POLICY_DIRECTORY,
@@ -390,6 +391,15 @@ def create_environment(runtime, row: dict, account: dict, name: str, write_json)
             # 安装器原子替换版本子目录，挂其父级才能在运行中看到已验收的新 inode。
             # sender 不挂 CLI HOME、项目卷或登录凭据目录；运行准备由原生会话单独核对。
             sender_mounts[str(host_root / 'cli')] = {'bind': '/cli', 'mode': 'ro'}
+            if image_labels.get('vibebench.tui-kernel-abi') == tui_kernel_catalog.ABI:
+                try:
+                    tui_kernel_catalog.available(runtime.data / tui_kernel_catalog.DIRECTORY)
+                except FileNotFoundError:
+                    pass  # 节点首次安装前，账号沿用随镜像交付的 V2。
+                else:
+                    # 只挂已核对归属的父目录；原子入库与切换对运行中的只读角色可见。
+                    sender_mounts[str(runtime.host_data / tui_kernel_catalog.DIRECTORY)] = {
+                        'bind': tui_kernel_catalog.SENDER_MOUNT, 'mode': 'ro'}
             sender_env['V3_TUI_SESSION_HOST'] = '1'
             if account.get('tui_managed_oauth'):
                 sender_env['V3_TUI_MANAGED_OAUTH'] = '1'

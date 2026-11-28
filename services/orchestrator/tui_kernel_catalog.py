@@ -10,7 +10,11 @@ import re
 from stat import S_ISDIR, S_ISREG
 from tempfile import NamedTemporaryFile
 
-ROOT = Path("/run/flower/v2-kernels")
+SENDER_MOUNT = "/run/flower/v2-kernels"
+DIRECTORY = "v2-kernels"
+# 控制容器沿现有数据根写入；账号进程只见本角色的只读绑定。
+ROOT = (Path(os.environ.get("BENCH_DATA", "/data")) / DIRECTORY
+        if os.environ.get("V3_ROLE") in ("orchestrator", "node-control") else Path(SENDER_MOUNT))
 IDENTIFIER = re.compile(r"[a-f0-9]{64}")
 ABI = "flower-v2-source/1"
 

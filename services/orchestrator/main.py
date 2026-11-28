@@ -98,6 +98,7 @@ from cluster_store import ClusterStore, NodeRemoved
 from cluster_terminal_sessions import TerminalSessions
 from cluster_execution_grants import ExecutionScope
 from cluster_transport import node_transport_router
+from tui_kernel_api import tui_kernel_router
 from cluster_nodes import AccountNodeChange
 from cluster_migration_api import MigrationOperations, migration_router
 from cluster_migration_runner import MigrationCoordinator
@@ -8763,6 +8764,7 @@ app.include_router(system_updates_router(lambda: account_runtime))
 app.include_router(projects_router(lambda: projects_service))
 app.include_router(warmup_pi_router(lambda: warmup_pi_service))
 app.include_router(cluster_router(lambda: cluster_service))
+app.include_router(tui_kernel_router(lambda: cluster_service))
 app.include_router(migration_router(lambda: migration_operations))
 app.include_router(migration_router(lambda: agy_migrations, agy=True))
 app.include_router(node_transport_router(lambda: cluster_service.transports if cluster_service else None))
@@ -14917,38 +14919,6 @@ def v3_set_content_capture(environment_id: str, body: ContentCaptureOperation) -
         raise HTTPException(409, str(error)) from None
     except (DockerException, RequestException, OSError):
         raise HTTPException(503, '采集切换尚未完成，请重新读取实际状态') from None
-
-
-class TuiKernelChange(BaseModel):
-    """受管 V2 新会话内核选择。"""
-    model_config = ConfigDict(extra="forbid")
-    expected: StrictStr
-    target: StrictStr
-
-
-@app.get("/api/tui-kernel/releases")
-def tui_kernel_releases() -> dict:
-    """读取本节点批准的运行件和活动版本。@return 实际控制状态。"""
-    import tui_kernel_catalog as catalog
-    try:
-        directory = catalog.available()
-        return {**catalog.selection(), "versions": directory["versions"]}
-    except (ValueError, OSError, KeyError, TypeError):
-        raise HTTPException(503, "V2 内核目录尚未就绪") from None
-
-
-@app.post("/api/tui-kernel/{action}")
-def change_tui_kernel(action: str, body: TuiKernelChange) -> dict:
-    """切换新 V2 会话使用的版本。@param action 激活或回退。@param body 原版与目标。@return 实际控制状态。"""
-    import tui_kernel_catalog as catalog
-    if action not in ("activate", "rollback"):
-        raise HTTPException(404)
-    try:
-        return catalog.change(action, body.expected, body.target)
-    except (ValueError, KeyError, TypeError):
-        raise HTTPException(409, "内核版本、清单或原选择未通过核对") from None
-    except OSError:
-        raise HTTPException(503, "V2 内核目录尚未就绪") from None
 
 
 @app.get('/api/environments/{environment_id}/native-kernel/releases')
