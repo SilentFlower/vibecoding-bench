@@ -81,6 +81,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(set(called['on']['workflow_call']['secrets']), {secret})
         self.assertEqual(called['on']['workflow_call']['secrets'][secret]['required'], 'true')
         self.assertEqual(called['jobs']['release']['environment'], 'flower2api-tui-kernel-release')
+        publisher = next(step['run'] for step in called['jobs']['release']['steps']
+                         if 'gh release create' in step.get('run', ''))
+        self.assertIn('--target "$GITHUB_SHA"', publisher)
 
     def test_agy_processed_input_and_image_verification_precede_delivery(self) -> None:
         """真实工作流先准备自有处理产物，再核对实际镜像后交付。@return 无。"""

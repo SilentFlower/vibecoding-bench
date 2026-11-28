@@ -246,7 +246,7 @@ done
 gh workflow run v3-release.yml --repo SilentFlower/vibecoding-bench --ref flower2api -f kernel_source_sha="${source_sha:?请先填写已审定的完整内核源码SHA}" -f publish=true
 ```
 
-`release.json` 绑定来源仓库、内核源码 SHA、签发工作流 SHA、发行标签、ZIP 大小、ZIP SHA256 和内核清单 SHA256；`release.sig` 是该记录的 Ed25519 签名。`tui-kernel.zip` 内含独立签名的运行文件清单。隔离制包可运行 `python3 deploy/flower2api/package_tui_kernel.py --source <冻结检出> --key <内核专用PEM> --output <制品.zip>`。
+发行标签指向本次受信签发工作流的提交。`release.json` 绑定来源仓库、实际内核源码 SHA、签发工作流 SHA、发行标签、ZIP 大小、ZIP SHA256 和内核清单 SHA256，`release.sig` 是该记录的 Ed25519 签名。`tui-kernel.zip` 内含独立签名的运行文件清单。隔离制包可运行 `python3 deploy/flower2api/package_tui_kernel.py --source <冻结检出> --key <内核专用PEM> --output <制品.zip>`。
 
 回退时按标签查找历史发行。以下命令使用已从受信部署取得的公钥，输出该批可登记的清单摘要。将已验证 ZIP 与摘要提交给所选节点，已安装的上一个版本可直接使用节点回退操作。
 

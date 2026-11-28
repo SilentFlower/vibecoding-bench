@@ -55,12 +55,12 @@ jobs:
           V3_NATIVE_RELEASE_PRIVATE_KEY: ${{ secrets.V3_NATIVE_RELEASE_PRIVATE_KEY }}
           V3_NATIVE_RELEASE_PUBLIC_KEY: ${{ vars.V3_NATIVE_RELEASE_PUBLIC_KEY }}
         run: python3 -B deploy/flower2api/tui_kernel_release.py prepare --source-checkout .tui-kernel-source --output "$RUNNER_TEMP/tui-kernel"
-      - name: 按源码 SHA 发布完整内核发行
+      - name: 发布完整内核发行
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           dir="$RUNNER_TEMP/tui-kernel"
           tag="tui-kernel-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           gh release create "$tag" "$dir/tui-kernel.zip" "$dir/release.json" "$dir/release.sig" \
-            --repo "$GITHUB_REPOSITORY" --target "$TUI_KERNEL_SOURCE_SHA" --latest=false --title "$tag" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false --title "$tag" \
             --notes "内核源码 $TUI_KERNEL_SOURCE_SHA，签发工作流 $GITHUB_SHA，清单 SHA256 $(jq -er .manifest_sha256 "$dir/release.json")，ZIP SHA256 $(jq -er .package_sha256 "$dir/release.json")。"
