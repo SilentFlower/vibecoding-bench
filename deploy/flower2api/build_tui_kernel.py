@@ -3,9 +3,7 @@
 import argparse
 from hashlib import sha256
 import json
-import os
 from pathlib import Path
-import shutil
 from tempfile import TemporaryDirectory
 
 HOST = {"tui_kernel_worker.py", "tui_kernel_mux.py"}
@@ -39,10 +37,11 @@ def build(source, output):
         identifier = sha256(encoded).hexdigest()
         (stage / "manifest.json").write_bytes(encoded)
         (stage / "manifest.json").chmod(0o444)
+        # 会话复制 Mod 子目录后要写它自己的绑定；保留目录属主写位，制品本身由 root 持有。
         for path in stage.rglob("*"):
             if path.is_dir():
-                path.chmod(0o555)
-        stage.chmod(0o555)
+                path.chmod(0o755)
+        stage.chmod(0o755)
         if not (output / identifier).exists():
             stage.rename(output / identifier)
         return identifier
