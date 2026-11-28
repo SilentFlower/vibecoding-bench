@@ -1096,6 +1096,31 @@ class SessionTests(unittest.TestCase):
             with self.assertRaises(SubagentBindingError):
                 driver.prepare(candidate, encode(child))
 
+    def test_background_provider_rejection_returns_only_the_original_child_claim(self):
+        """已知上游拒绝允许外层重新发问；传输结果未知或子 ID 不同仍由原归属处理。@return 无。"""
+        body = self._body()
+        parent_id = self._identity("retry-child")
+        child_id = {**parent_id, "agent_hint": "child"}
+        raw = encode({**body, "messages": [{"role": "user", "content": "统计行数\n"}]})
+        for source, retry in (("managed_oauth_http", True), ("local_provider_event", False)):
+            with self.subTest(source=source), closing(self._driver(2)) as driver:
+                dispatch = self._agent("launch", "统计行数")
+                parent = self._offered(driver.prepare(parent_id, encode(body)), dispatch)
+                self._finish_background(parent, driver.prepare(parent_id,
+                    self._background_returning(body, [dispatch], launch="child")))
+                with closing(driver.prepare(child_id, raw)) as child:
+                    child.send({})
+                    child.actor.step = WireStep([])
+                    child.actor.abort(ModelResponseError(400, b"", source=source))
+                with self.assertRaises(SubagentBindingError):
+                    driver.prepare({**child_id, "agent_hint": "other"}, raw)
+                if retry:
+                    with closing(driver.prepare(child_id, raw)) as again:
+                        self.assertIs(again.actor.agent_offer, driver.background_agents[(*parent.identity, "child")])
+                else:
+                    with self.assertRaises(SubagentBindingError):
+                        driver.prepare(child_id, raw)
+
     def test_background_child_receipt_accepts_one_cli_line_feed(self):
         """启动回执与子 ID 配对后，仅兼容首轮业务文本多一个换行。@return 无。"""
         body = self._body()
