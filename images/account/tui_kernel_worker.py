@@ -1,19 +1,41 @@
 """在独立解释器中加载一个不可变 V2 会话内核，仅接收宿主传入的请求连接。"""
 import array
-from contextlib import closing
+from contextlib import closing, ExitStack
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import socket
+from stat import S_ISREG, S_IWUSR
 import sys
 from threading import Thread
 from time import monotonic
 
 HOST = Path(__file__).resolve().parent
 sys.path.insert(0, str(HOST))
+from runtime_files import directory_fd
 from tui_kernel_catalog import verify
 from tui_kernel_mux import record_owner
+
+
+def _allow_private_mod_refresh(private_mod, members):
+    # 已发布的内核使用 copytree 重装 Mod，它会把制品的 0444 复制到账号 HOME。
+    # 冷起前仅打开清单内已有的私有副本，固定目录和文件后才补属主写位。
+    for member in members:
+        target = private_mod / member
+        try:
+            with ExitStack() as opened:
+                parent = directory_fd(target.parent)
+                opened.callback(os.close, parent)
+                fd = os.open(target.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+                opened.callback(os.close, fd)
+                info = os.fstat(fd)
+                if not S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+                    raise ValueError("内核 Mod 私有副本归属无效")
+                if not info.st_mode & S_IWUSR:
+                    os.fchmod(fd, 0o600)
+        except FileNotFoundError:
+            continue
 
 
 def _retirable(source):
@@ -39,6 +61,8 @@ def main():
     from tui_source import AccountSource, IO_TIMEOUT
     from tui_session import SessionDriver
 
+    mod_members = [name.removeprefix("tui-mod/") for name in files if name.startswith("tui-mod/")]
+
     def module_evidence(instance):
         origin = Path(sys.modules[type(instance).__module__].__file__).resolve()
         relative = origin.relative_to(folder.resolve()).as_posix()
@@ -57,6 +81,9 @@ def main():
             direct = getattr(getattr(handle, "actor", None), "direct", None)
             if direct is not None:
                 event["direct_module"], event["direct_module_sha256"] = module_evidence(direct)
+            if handle.kind != "continuation":
+                _, private_mod = handle.actor.driver.launcher.session_paths(command)
+                _allow_private_mod_refresh(private_mod, mod_members)
             record_owner(handle.reservation, version)
             print(json.dumps(event), file=sys.stderr, flush=True)
             return super()._send_handle(writer, connection, handle, command)
