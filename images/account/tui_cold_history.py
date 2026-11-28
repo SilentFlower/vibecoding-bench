@@ -448,9 +448,11 @@ class ColdHistory:
                     signed_rows.add(position)
                 content.extend(blocks)
             if any(block["type"] in SIGNED_THINKING_TYPES for block in content):
-                if not any(block["type"] == "tool_use" for block in content):
+                if any(block["type"] == "tool_use" for block in content):
+                    requested[index] = content
+                elif not native_cc or not any(_history_text(block) for block in content):
                     return None
-                requested[index] = content
+                # 原生直发逐块保留历史。普通回复没有待绑定的工具，模型直接处理原始思考块。
         if not _closed_history(history, signed_rows=signed_rows):
             return None
         content = _blocks(current)
