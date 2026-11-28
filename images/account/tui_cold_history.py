@@ -82,7 +82,7 @@ def _native_system_row(row):
 def native_dialogue(body):
     """只为内层终端提取可导入的对话，出站沿用完整消息。@param body 已核验的原生正文。@return 有效对话或空。"""
     output = body.get("output_config", {})
-    if (body.keys() - _NATIVE_PLAN_FIELDS - {"system", "metadata", "mcp_servers", "safeguards", "cache_control"}
+    if (body.keys() - _NATIVE_PLAN_FIELDS - {"system", "metadata", "mcp_servers", "safeguards", "cache_control", "stop_sequences"}
             or not isinstance(output, dict) or output.keys() - {"effort", "format"}
             or ("effort" in output and output["effort"] not in _NATIVE_EFFORT)
             or not _native_tool_declarations(body.get("tools", []))):

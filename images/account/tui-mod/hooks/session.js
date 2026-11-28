@@ -82,7 +82,7 @@ export function register(on) {
           const response = item.value
           if (direct) directStep = null
           await post($, 'end', { turn: e.turnId, step: e.index, reason: response.stopReason,
-            ...(direct ? { answer: response.answer } : {}),
+            ...(direct ? { answer: response.answer, stopSequence: response.stopSequence } : {}),
             usage: response.usage, serverTools: response.serverToolUses?.length ?? 0 })
           if (pending) for (const part of pending) yield part
           return item.value

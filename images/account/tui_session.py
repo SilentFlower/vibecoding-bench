@@ -708,7 +708,7 @@ class _Actor:
                     raise ValueError("模型响应未完整结束")
                 self.step.terminal_seen = True
                 # 2.1.293 确认模型拒答后会尝试开启下一步。原响应已完整结束，此时即可交付。
-                if self.step.reason in ("tool_use", "refusal") or self.direct is not None and self.step.reason == "max_tokens":
+                if self.step.reason in ("tool_use", "refusal") or self.direct is not None and self.step.reason in ("max_tokens", "stop_sequence"):
                     self._finish_step()
             elif path == "/complete" and self.step is not None:
                 if (

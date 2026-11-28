@@ -138,6 +138,17 @@ class DirectModelTests(TestCase):
         self.assertEqual(self.events[-1]['usage'], self.usage)
         self.assertIn(b'message_stop', self.step.final[0])
 
+    def test_native_stop_sequence_returns_the_matching_delimiter(self):
+        """真实结束原因与唯一原停止词能还原完整的 Messages 终态。"""
+        self._start()
+        self.claim.direct_options = {"stop_sequences": ["<end>"]}
+        self._text("fixture")
+        self.direct.observe({**self.scope, "chunk": {"kind": "stop", "stopReason": "stop_sequence", "usage": self.usage}})
+        self.direct.close_response({**self.scope, "reason": "stop_sequence", "usage": self.usage,
+                                    "answer": "fixture", "serverTools": 0})
+        delta = next(event["delta"] for event in self.events if event["type"] == "message_delta")
+        self.assertEqual(delta, {"stop_reason": "stop_sequence", "stop_sequence": "<end>"})
+
     def test_cut_and_empty_refusal_do_not_gain_content_or_terminal(self):
         """保留实际已交付分片。缺少完整来源时拒绝伪造末帧或计数。@return 无。"""
         self._start()
