@@ -1359,11 +1359,19 @@ def _native_provider_options(body, policy, cache_ttl):
     return {"tools": [], **{key: value for key, value in effective.items() if key in NATIVE_PROVIDER_FIELDS}}
 
 
-def _native_model_betas(options):
-    # 分类器由外层客户端启用，内层 CLI 只在本轮补齐它对应的原生能力头。
-    return ["dangerous-tool-use-2026-09-03"] if any(
-        rule.get("type") == "dangerous_tool_use" for rule in options.get("safeguards", ())
-    ) else []
+def _native_model_betas(options, headers):
+    # 子代理可直接从带消息级 system 的首问开始。外层正文与它声明的协议功能必须一起到达模型。
+    # 账号身份、认证和 SDK 自身的标识由实际发请求的 CLI 提供。
+    features = {"context-1m-2025-08-07", "context-management-2025-06-27", "prompt-caching-scope-2026-01-05",
+                "mid-conversation-system-2026-04-07", "per-turn-control-2026-07-01", SYSTEM_CLEAR_AT_BETA,
+                SYSTEM_EFFORT_BETA, "mid-conversation-tool-changes-2026-07-01", "inline-tools-2026-09-15",
+                "effort-2025-11-24", "thinking-display-updates-2026-08-18", "interleaved-thinking-2025-05-14"}
+    offered = (value.strip() for value in headers.get("anthropic-beta", "").split(","))
+    betas = [value for value in offered if value in features]
+    if any(rule.get("type") == "dangerous_tool_use" for rule in options.get("safeguards", ())):
+        betas.append("dangerous-tool-use-2026-09-03")
+    return betas
+
 
 
 class _Reserved:
@@ -1387,7 +1395,7 @@ class _Reserved:
         self.model_betas = []
         if actor.direct is not None and actor.cold_history is not None and actor.cold_history.native_cc:
             self.direct_options.update(_native_provider_options(body, reservation.get("body_policy"), actor.cold_history.cache_ttl))
-            self.model_betas = _native_model_betas(self.direct_options)
+            self.model_betas = _native_model_betas(self.direct_options, self.model_headers)
         elif not is_native and (choice := self.direct_options.get("tool_choice")) and choice["type"] == "tool":
             self.direct_options["tool_choice"] = {**choice, "name": MCP_PREFIX + choice["name"]}
         if actor.direct is not None and actor.cold_history is not None:
