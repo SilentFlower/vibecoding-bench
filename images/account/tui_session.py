@@ -510,6 +510,9 @@ class _Actor:
                             )
                             if (media := self._stage_current_images(home, history_resources)) is not None:
                                 launch_options["media_fd"] = media
+                        if self.direct is not None:
+                            launch_options["prepare_history"] = partial(self.direct.bind_transcript,
+                                                                        launch_options["prepare_history"])
                         resume = bool(launch_plan.history)
                     elif self.receipt_revision is not None:
                         launch_options["recover_incomplete_history"] = True
@@ -1279,6 +1282,9 @@ class _Actor:
                 batch, self.frame_batch = self.frame_batch, []
                 finished = self.finished
                 self.changed.notify_all()
+            if (self.direct is not None and self.step is not None and batch is self.step.final
+                    and self.direct.projection is not None and self.direct.projection.usage_event is not None):
+                yield self.direct.projection.final_usage()
             yield from batch
             if finished:
                 handle.completed = True
