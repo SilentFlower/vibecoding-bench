@@ -1490,7 +1490,11 @@ class _Reserved:
 
 
 class SessionDriver:
-    """绑定当前账号的真实 TUI 会话。@param config 受信预留配置。@param launcher 原版账号启动器。"""
+    """绑定当前账号的真实 TUI 会话。
+
+    受管宿主切换默认内核后，首次提交已登记的会话和工具回执仍由原内核驱动处理。
+    @param config 受信预留配置。@param launcher 原版账号启动器。
+    """
 
     def __init__(self, config, launcher=None, capacity=None):
         """创建该账号的进程表。@param config 源配置。@param launcher 受信启动器。
