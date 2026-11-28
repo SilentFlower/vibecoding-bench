@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -13,7 +14,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "services/orchestrator"))
 import tui_kernel_mux as mux
-from tui_kernel_worker import _retirable
+from tui_kernel_worker import _allow_private_mod_refresh, _retirable
 
 
 class KernelLifecycleTests(unittest.TestCase):
@@ -107,3 +108,27 @@ class KernelLifecycleTests(unittest.TestCase):
         self.assertFalse(_retirable(source))
         grant.until = monotonic() - 1
         self.assertTrue(_retirable(source))
+
+
+    def test_refreshes_only_single_owned_private_mod_files(self):
+        """冷起可重装旧 0444 副本；链接和未登记文件不能成为写入目标。@return 无。"""
+        root = self.kernel.config.parent
+        private = root / "mod"
+        hooks = private / "hooks"
+        hooks.mkdir(parents=True)
+        installed = hooks / "session.js"
+        installed.write_bytes(b"old")
+        untouched = hooks / "binding.js"
+        untouched.write_bytes(b"private")
+        for path in (installed, untouched):
+            path.chmod(0o444)
+        _allow_private_mod_refresh(private, ("hooks/session.js", "hooks/missing.js", ".claude-plugin/plugin.json"))
+        self.assertEqual(installed.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(untouched.stat().st_mode & 0o777, 0o444)
+        os.link(untouched, hooks / "hardlink")
+        with self.assertRaises(ValueError):
+            _allow_private_mod_refresh(private, ("hooks/hardlink",))
+        (hooks / "symlink").symlink_to(untouched)
+        with self.assertRaises(OSError):
+            _allow_private_mod_refresh(private, ("hooks/symlink",))
+        self.assertEqual(untouched.stat().st_mode & 0o777, 0o444)
