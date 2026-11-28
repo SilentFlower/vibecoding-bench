@@ -1368,9 +1368,14 @@ def _native_model_betas(options, headers):
                 "effort-2025-11-24", "thinking-display-updates-2026-08-18", "interleaved-thinking-2025-05-14"}
     offered = (value.strip() for value in headers.get("anthropic-beta", "").split(","))
     betas = [value for value in offered if value in features]
+    system_rows = [row for row in options.get("messages", ()) if row["role"] == "system"]
+    if system_rows:
+        betas.append("mid-conversation-system-2026-04-07")
+    if any("output_config" in row for row in system_rows):
+        betas.append("per-turn-control-2026-07-01")
     if any(rule.get("type") == "dangerous_tool_use" for rule in options.get("safeguards", ())):
         betas.append("dangerous-tool-use-2026-09-03")
-    return betas
+    return list(dict.fromkeys(betas))
 
 
 
