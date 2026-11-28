@@ -1,7 +1,7 @@
 """受管 CLI 的单轮许可、账号代理隧道和有来源的增量投影。"""
 
 import asyncio
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from email.message import Message
 from hashlib import sha256
 import json
@@ -10,12 +10,13 @@ import re
 from secrets import token_urlsafe
 import sys
 from threading import Event
-from time import time_ns
+from time import monotonic, sleep, time_ns
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 from passthrough import ProxyConfig, RelayError, open_upstream, relay_streams
-from tui_messages import ModelResponseError, encode, same_json_value, passive_quota_headers
+from tui_messages import BODY_LIMIT, ModelResponseError, encode, same_json_value, passive_quota_headers
+from tui_workspace_launch import HistoryReplay, _owned_dir, _owned_file, _project_history_dir
 
 
 MODEL_HOST = 'api.anthropic.com'
@@ -89,10 +90,61 @@ class DirectModel:
         self.step = None
         self.ticket = None
         self.http_ok = False
+        self.transcript = self.request_id = None
+        self.transcript_offset = 0
         self.tunnel_open = False
         self.tunnel_step = None
         self.projection = None
         self.proxy = None
+
+    def bind_transcript(self, prepare, config, work, native_id):
+        """绑定本进程实际使用的原生档案。@param prepare 原历史选择器。@param config 私有配置目录。
+        @param work 已核验工作区。@param native_id 原绑定 UUID。@return 原选择器的启动结果。
+        """
+        selected = prepare(config, work, native_id)
+        self.session_id = selected.native_id if isinstance(selected, HistoryReplay) else selected
+        self.transcript = _project_history_dir(config, work) / (self.session_id + ".jsonl")
+        return selected
+
+    def _cache_split(self, usage):
+        path = self.transcript
+        offset = self.transcript_offset
+        tail = b""
+        deadline = monotonic() + .5
+        while True:
+            try:
+                with ExitStack() as stack:
+                    directory = _owned_dir(stack, path.parent)
+                    with _owned_file(directory, path.name) as source:
+                        source.seek(offset)
+                        fresh = source.read(BODY_LIMIT + 1 - len(tail))
+                        offset += len(fresh)
+                if len(tail) + len(fresh) > BODY_LIMIT:
+                    return None
+                *lines, tail = (tail + fresh).split(b"\n")
+                for line in reversed(lines):
+                    if self.request_id.encode() not in line:
+                        continue
+                    row = json.loads(line)
+                    if (row.get("type") != "assistant" or row.get("isSidechain")
+                            or row.get("sessionId") != self.session_id or row.get("requestId") != self.request_id):
+                        continue
+                    actual = row.get("message", {}).get("usage") or {}
+                    split = actual.get("cache_creation")
+                    if not isinstance(split, dict):
+                        continue
+                    keys = ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")
+                    if (all(type(split.get(k)) is int and split[k] >= 0 for k in keys)
+                            and sum(split[k] for k in keys) == actual.get("cache_creation_input_tokens")
+                            == usage.get("cache_creation_input_tokens")):
+                        return {k: split[k] for k in keys}
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, TypeError):
+                return None
+            if monotonic() >= deadline:
+                return None
+            sleep(.025)
 
     def _current(self, *, sending=False):
         actor = self.actor
@@ -128,6 +180,11 @@ class DirectModel:
             self.proxy = _proxy(actor.driver.launcher.direct_proxy(handle.reservation))
             self.step, self.ticket = step, token_urlsafe(32)
             self.http_ok, self.projection = False, None
+            self.request_id = None
+            self.transcript_offset = 0
+            if self.transcript is not None:
+                with suppress(OSError):
+                    self.transcript_offset = self.transcript.stat().st_size
             handle.body_source = 'interactive_cli'
             step.claimed = True
             actor._advance_tool_receipts()
@@ -170,6 +227,7 @@ class DirectModel:
             status = payload.get('status')
             upstream = payload.get('requestId')
             request_id = upstream if isinstance(upstream, str) and re.fullmatch(r'req_[A-Za-z0-9]{1,124}', upstream) else None
+            self.request_id = request_id
             _audit('tui_direct_model_http_response', handle, status=status if type(status) is int else None,
                    upstream_request_id=request_id)
             quota = Message()
@@ -223,6 +281,7 @@ class _Projection:
         self.saw_signed = False
         self.stop = None
         self.stop_sequence = None
+        self.usage_event = None
 
     def _emit(self, event, *, terminal=False):
         self.actor._observe(self.step, event)
@@ -307,6 +366,14 @@ class _Projection:
             raise ValueError('未知直发增量')
         self._emit({'type': 'content_block_delta', 'index': index, 'delta': delta})
 
+    def final_usage(self):
+        """取得本次响应的公开末段用量。@return 含真实缓存分档或只有原总量的 SSE 帧。"""
+        event = self.usage_event
+        split = self.actor.direct._cache_split(event["usage"])
+        if split is not None:
+            event = {**event, "usage": {**event["usage"], "cache_creation": split}}
+        return _frame(event)
+
     def finish(self, result):
         reason, usage = result.get('reason'), result.get('usage')
         if (reason not in ({'tool_use'} if self.tools else {'end_turn', 'max_tokens', 'stop_sequence'})
@@ -330,5 +397,13 @@ class _Projection:
         self._open()
         for index in self.indices:
             self._emit({'type': 'content_block_stop', 'index': index})
-        self._emit({'type': 'message_delta', 'delta': {'stop_reason': reason, 'stop_sequence': matched}, 'usage': usage})
+        event = {'type': 'message_delta', 'delta': {'stop_reason': reason, 'stop_sequence': matched}, 'usage': usage}
+        direct = self.actor.direct
+        if (usage.get('cache_creation_input_tokens', 0) > 0 and 'cache_creation' not in usage
+                and direct.request_id and direct.transcript is not None):
+            # Mod 的结束事件只有总量。暂存末帧，让 CLI 先完成同一响应的档案写入。
+            self.usage_event = event
+            self.actor._observe(self.step, event)
+        else:
+            self._emit(event)
         self._emit({'type': 'message_stop'}, terminal=True)
