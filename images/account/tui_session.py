@@ -2,7 +2,7 @@
 
 from base64 import b64decode
 from collections import Counter, deque
-from contextlib import ExitStack, closing, suppress
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 import fcntl
 from functools import partial
@@ -421,7 +421,7 @@ class _Actor:
         try:
             home, mod = self.driver.launcher.session_paths(command)
             server = ThreadingHTTPServer(("127.0.0.1", 0), _Callback)
-            with closing(server), ExitStack() as history_resources:
+            with server, ExitStack() as history_resources:
                 server.actor = self
                 self.port = server.server_address[1]
                 endpoint = "http://127.0.0.1:" + str(self.port)
@@ -2131,14 +2131,12 @@ class SessionDriver:
                             timeout=0, cancel_event=cancel_event
                         )
                         actor_reservation = reservation
-                        if classifier:
-                            actor_reservation = {**reservation, "session_id": AGENT_SESSION_PREFIX + str(uuid4())}
-                        elif summary:
+                        if summary:
                             branch_id = UUID(bytes=sha256(_json(actor_key).encode()).digest()[:16], version=4)
                             actor_reservation = {**reservation, "session_id": AGENT_SESSION_PREFIX + str(branch_id)}
                         elif checkpoint is not None:
                             actor_reservation = {**reservation, "session_id": branch}
-                        elif fork_actor:
+                        elif fork_actor or classifier:
                             branch_id = UUID(bytes=sha256(_json(actor_key).encode()).digest()[:16], version=4)
                             actor_reservation = {**reservation, "session_id": AGENT_SESSION_PREFIX + str(branch_id)}
                         elif offer is not None:
@@ -2158,9 +2156,10 @@ class SessionDriver:
                         )
                         actor.cold_history = cold
                         actor.recovery_history = recovery_history
-                        if fork_actor:
+                        if fork_actor or classifier:
+                            # 通知 sender 为本次独立进程绑定分支目录，避免写入正在等回执的父目录。
                             actor.fork_session = actor_reservation["session_id"]
-                            actor.fork_borrowed_slot = fork_origin is not None and not ordinary_room
+                            actor.fork_borrowed_slot = (fork_origin is not None or classifier) and not ordinary_room
                             actor.fork_results = fork_results
                         actor.signed_tool_models = signed_tool_models
                         if checkpoint is not None:
