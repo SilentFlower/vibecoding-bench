@@ -1,11 +1,12 @@
 """在独立解释器中加载一个不可变 V2 会话内核，仅接收宿主传入的请求连接。"""
 import array
-from contextlib import closing, ExitStack
+from contextlib import closing, ExitStack, suppress
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 from stat import S_ISREG, S_IWUSR
 import sys
 from threading import Thread
@@ -17,7 +18,7 @@ sys.path.insert(0, str(HOST))
 from runtime_files import directory_fd  # noqa: E402
 from tui_kernel_admission import coordinated_driver  # noqa: E402
 from tui_kernel_catalog import verify  # noqa: E402
-from tui_kernel_mux import record_owner  # noqa: E402
+from tui_kernel_mux import FIELDS, _line, record_completion, record_owner  # noqa: E402
 
 
 def _allow_private_mod_refresh(private_mod, members):
@@ -86,9 +87,15 @@ def main():
             if handle.kind != "continuation":
                 _, private_mod = handle.actor.driver.launcher.session_paths(command)
                 _allow_private_mod_refresh(private_mod, mod_members)
-            record_owner(handle.reservation, version)
+            actor = record_owner(handle.reservation, version, handle.actor.identity)
+            revision = handle.actor.receipt_revision
             print(json.dumps(event), file=sys.stderr, flush=True)
-            return super()._send_handle(writer, connection, handle, command)
+            result = super()._send_handle(writer, connection, handle, command)
+            if revision and handle.completed and handle.actor.expected is None:
+                # 恢复档仍供合法分叉读取；完成标志只表示下一个普通新问可以跟随活动内核。
+                with suppress(sqlite3.Error):
+                    record_completion(actor, revision)
+            return result
 
     source = VersionSource(Path(config), coordinated_driver(SessionDriver, budget, worker_id))
     def serve(conn_fd, operation):
@@ -96,6 +103,20 @@ def main():
             with socket.socket(fileno=conn_fd) as conn:
                 if operation == b"I":
                     conn.sendall(b"1" if _retirable(source) else b"0")
+                    return
+                if operation == b"S":
+                    conn.settimeout(1)
+                    scope = tuple(_line(conn)["scope"])
+                    if len(scope) != len(FIELDS):
+                        return
+                    with source.lock:
+                        driver = source.driver
+                        busy = driver is not None and not driver.receipt_idle(scope)
+                        if driver is not None and not busy:
+                            with driver.lock:
+                                busy = any(key[:5] == scope and grant.until > monotonic()
+                                           for key, grant in driver.background_agents.items())
+                    conn.sendall(b"1" if busy else b"0")
                     return
                 if operation != b"C":
                     return
