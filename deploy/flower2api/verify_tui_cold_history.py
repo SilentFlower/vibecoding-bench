@@ -368,6 +368,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
            disable_parallel_tool_use=False,
            auxiliary_mode=None,
            auxiliary_kind="title", auxiliary_sample=None, agent_progress=None, stock_client=False, stock_managed_policy=None,
+           stock_content_capture=False,
            cancel_and_change_question=False, cancel_before_response_headers=None,
            oauth_rotation=False, observe_oauth_delivery=None, provider_quota=None, slow_tool_stream=False,
            model_connection_contract=None, external_signed_history=False, bound_signed_history=None, history_tool_images=None,
@@ -402,6 +403,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
     @param interrupted_tool_stream 截断位置，按下一工具首帧是否交付核对原回执重试。
     @param stock_client 是否通过真实外部 CLI 验证完整 V2 输入与工具回执。
     @param stock_managed_policy 可选，为隔离账号安装正式受管直发策略。
+    @param stock_content_capture 是否同时开启 Debug 诊断和隔离账号内容采集。
     @param cancel_and_change_question 是否在首轮工具参数未完成时取消并从确认历史改问。
     @param cancel_before_response_headers 可选首轮公开格式，取消 CLI 启动中的 SSE 或 JSON 请求。
     @param oauth_rotation 是否在原轮等待工具期间通过正式管理入口轮换账号凭据。
@@ -928,7 +930,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
             state = {"binding": binding, "proxy_url": proxy_url, "allowed_origin": "https://api.anthropic.com"}
             if managed_policy is not None:
                 state.update(tui_direct=True, tui_managed_policy=managed_policy)
-            if not inspect_model_body:
+            if not inspect_model_body or stock_content_capture:
                 state["native_capture_dir"] = "/flows/api/cc-prepared"
             if v1_runtime is None:
                 state["tui_v2"] = {"max_reservations": 4}
@@ -1061,7 +1063,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
             return json.loads(raw)
 
         manage("PUT", "settings", {"allowed_user_agents": "",
-                                   "request_diagnostics_log_mode": "info" if (
+                                   "request_diagnostics_log_mode": "info" if not stock_content_capture and (
                                        inspect_model_body or agent_progress or stock_client
                                    ) else "debug"})
         if auxiliary_mode:

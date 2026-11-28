@@ -778,6 +778,7 @@ def main():
     parser.add_argument("--case", choices=("text", *STOCK_TOOLS, "error", "default-opus", "ttl-bash", "ttl-agent"),
                         required=True)
     parser.add_argument("--cache-ttl", choices=("off", "5m", "1h"), default="1h")
+    parser.add_argument("--debug-capture", action="store_true", help="用 Debug 与账号内容采集配置验证真实直发")
     parser.add_argument("--gateway", type=Path, default=Path("/verification/claude-code-gateway"))
     parser.add_argument("--sender", type=Path, default=Path("/usr/local/bin/account-sender"))
     args = parser.parse_args()
@@ -822,7 +823,8 @@ def main():
         report = fixture.verify(args.gateway, args.sender, Path(folder), installed_runtime=True, stock_client=True,
                                 trace_startup=True, failure_boundaries=True, model_stream_probe=measure,
                                 history_cache_ttl=args.cache_ttl if managed and args.case != "ttl-agent" else None,
-                                stock_managed_policy=install_stock_policy if managed else None)
+                                stock_managed_policy=install_stock_policy if managed else None,
+                                stock_content_capture=args.debug_capture)
     assert digests() == before
     print(json.dumps({**report, "cli_versions": versions, "installed_file_sha256": before},
                      ensure_ascii=False, indent=2))

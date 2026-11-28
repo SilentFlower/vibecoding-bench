@@ -843,8 +843,11 @@ impl TuiSender {
             if cold && !managed_oauth {
                 return Err(unavailable());
             }
-            let cli_submission =
-                (offer_cli_capture && cold).then_some("request_from_interactive_cli");
+            // 只在原预留确认交付能力后采集。官方直发没有这个私有正文尾帧。
+            let cli_submission = (offer_cli_capture
+                && cold
+                && reply["capture_cli_submission_protocol"].as_u64() == Some(1))
+            .then_some("request_from_interactive_cli");
             let capture_http = capture_http && !cold;
             let signature_repair = signature_repair && !cold;
             let oauth_file = reply["oauth_file_protocol"].as_u64() == Some(1);
