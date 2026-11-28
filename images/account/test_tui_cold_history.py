@@ -511,6 +511,38 @@ class ColdHistoryTests(TestCase):
         self.assertEqual(body["messages"][1], system)
         self.assertEqual(plan._grouped_history()[1][1], previous["content"])
 
+    def test_native_recovery_with_two_cached_tool_calls(self):
+        """调用和回执可移动缓存断点，绑定仍逐一核对 ID、原参数与签名。@return 无。"""
+        marker = {"type": "ephemeral"}
+        thought = {"type": "thinking", "thinking": "fixture", "signature": "tool-signature"}
+        first = {"type": "tool_use", "id": "one", "name": "Bash", "input": {"command": "pwd"}}
+        second = {**first, "id": "two", "input": {"command": "ls"}, "cache_control": marker}
+        records = [{"type": "assistant", "message": {"role": "assistant", "id": "msg_one",
+                    "model": "claude-opus-5-5", "content": [thought, first]}}]
+        def read_history(read):
+            return [read(iter(records))]
+        body = {**self.body, "messages": [
+            {"role": "user", "content": "第一问"},
+            {"role": "system", "output_config": {"effort": "high"}, "content": "既有指令"},
+            {"role": "assistant", "content": [thought, {"type": "text", "text": "第一答"}]},
+            {"role": "user", "content": "第二问"},
+            {"role": "assistant", "content": [thought, {**first, "cache_control": marker}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "one", "content": "原回执甲"}]},
+            {"role": "assistant", "content": [second]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "two", "content": "原回执乙",
+                                          "is_error": False, "cache_control": marker}]},
+        ]}
+        def restore():
+            return ColdHistory.from_cc(body, restoring_receipt=True, read_history=read_history, direct_options={})
+        plan = restore()
+        self.assertEqual(plan.recovered_models, ((3, "claude-opus-5-5"),))
+        self.assertEqual(plan.history[-2:], body["messages"][-2:])
+        body["messages"][-1]["content"][0]["tool_use_id"] = "one"
+        self.assertIsNone(restore())
+        body["messages"][-1]["content"][0]["tool_use_id"] = "two"
+        second["cache_control"] = {"type": "invalid"}
+        self.assertIsNone(restore())
+
     def test_native_child_uses_the_same_ttl_and_accepts_omitted_thinking_display(self):
         """原版子代理可用三档缓存并保留其思考显示形状。@return 无。"""
         body = {**self.body, "tools": [], "messages": self.body["messages"][-1:],
