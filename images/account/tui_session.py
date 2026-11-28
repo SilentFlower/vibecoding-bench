@@ -36,7 +36,7 @@ from tui_cold_history import (
 from tui_direct import DirectModel, DirectRejected
 from tui_reconnect import ReceiptCheckpoints, digest
 from tui_input_policy import (
-    CONTEXT_BETA, SYSTEM_CLEAR_AT_BETA, SYSTEM_EFFORT_BETA, InputRejection,
+    CONTEXT_BETA, NATIVE_PROVIDER_FIELDS, SYSTEM_CLEAR_AT_BETA, SYSTEM_EFFORT_BETA, InputRejection,
     custom_tool_type, direct_model_options, legacy_custom_tool_lists, native_input, native_system_text,
 )
 from tui_messages import (
@@ -527,7 +527,8 @@ class _Actor:
                     thinking = self.settings.get("thinking", {})
                     if thinking.get("type") == "disabled":
                         env["MAX_THINKING_TOKENS"] = "0"
-                    elif plan is not None and thinking.get("type") == "enabled":
+                    elif (plan is not None and thinking.get("type") == "enabled"
+                          and type(thinking.get("budget_tokens")) is int and thinking["budget_tokens"] > 0):
                         env["CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING"] = "1"
                         env["MAX_THINKING_TOKENS"] = str(thinking["budget_tokens"])
                     if launch_plan is not None:
@@ -1343,7 +1344,7 @@ def _auto_mode_classifier(body):
         return False
     policy = native_system_text(body["system"])
     return ("<block>" in policy or "<severity>" in policy) and any(
-        block.get("type") == "text" and block.get("text", "").lstrip().startswith("<transcript>")
+        block.get("type") == "text" and isinstance(block.get("text"), str) and block["text"].lstrip().startswith("<transcript>")
         for row in body["messages"] if row["role"] == "user" for block in _blocks(row)
     )
 
@@ -1351,9 +1352,7 @@ def _auto_mode_classifier(body):
 def _native_provider_options(body, policy, cache_ttl):
     # 用外层的原名、角色和工具回执构造本轮业务字段，账户认证和计费封口仍由官方引擎生成。
     effective = model_body(body, {**(policy or {"sub2api": False, "adaptive": False}), "ttl": cache_ttl}, native=True)
-    fields = ("messages", "thinking", "output_config", "context_management", "safeguards",
-              "cache_control", "max_tokens", "stop_sequences")
-    return {"tools": effective.get("tools", []), **{key: effective[key] for key in fields if key in effective}}
+    return {"tools": [], **{key: value for key, value in effective.items() if key in NATIVE_PROVIDER_FIELDS}}
 
 
 def _native_model_betas(options):

@@ -18,6 +18,11 @@ _API_FIELDS = {
     "context_management",
     "metadata",
 }
+# 这些字段随当前模型步骤交给官方引擎。启动计划只消费自己实际使用的字段。
+NATIVE_PROVIDER_FIELDS = frozenset({
+    "messages", "tools", "max_tokens", "thinking", "context_management", "output_config", "tool_choice",
+    "safeguards", "cache_control", "temperature", "stop_sequences", "top_p", "top_k", "service_tier",
+})
 _IDENTITIES = {
     "You are Claude Code, Anthropic's official CLI for Claude.",
     "You are a Claude agent, built on Anthropic's Claude Agent SDK.",

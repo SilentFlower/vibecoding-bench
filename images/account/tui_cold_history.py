@@ -12,7 +12,9 @@ from uuid import uuid4
 
 from runtime_files import atomic_text
 from tui_cache_policy import model_body
-from tui_input_policy import custom_tool_type, legacy_custom_tool_lists, native_system_text, ordinary_custom_tool
+from tui_input_policy import (
+    NATIVE_PROVIDER_FIELDS, custom_tool_type, legacy_custom_tool_lists, native_system_text, ordinary_custom_tool,
+)
 from tui_messages import encode, same_json_value
 from tui_reconnect import digest
 from tui_workspace_launch import IMPORT_BOUNDARY, WorkspaceLaunchObservation, publish_workspace_history
@@ -67,24 +69,21 @@ def _cached_tool(tool):
 
 
 def _native_tool_declarations(tools):
-    return all(ordinary_custom_tool(tool) or _cached_tool(tool) for tool in tools)
+    # 原生工具由外层客户端执行。延迟装载、输入示例等提供方选项应随原声明传给模型。
+    return all(isinstance(tool, dict) and tool.get("type", "custom") == "custom"
+               and isinstance(tool.get("name"), str) and bool(tool["name"])
+               and isinstance(tool.get("input_schema"), dict) for tool in tools)
 
 
 def _native_system_row(row):
-    output = row.get("output_config", {})
-    return (row.keys() <= {"role", "content", "clear_at", "output_config"}
-            and row.get("clear_at") in (None, "next_user_message", "never")
-            and isinstance(output, dict) and output.keys() <= {"effort"}
-            and ("effort" not in output or output["effort"] in _NATIVE_EFFORT)
-            and all(_history_text(block) for block in _blocks(row)))
+    # 消息级系统控制由外层原位传给提供方，终端投影只需辨认文本。
+    return all(isinstance(block, dict) and block.get("type") == "text"
+               and isinstance(block.get("text"), str) for block in _blocks(row))
 
 
 def native_dialogue(body):
     """只为内层终端提取可导入的对话，出站沿用完整消息。@param body 已核验的原生正文。@return 有效对话或空。"""
-    output = body.get("output_config", {})
-    if (body.keys() - _NATIVE_PLAN_FIELDS - {"system", "metadata", "mcp_servers", "safeguards", "cache_control", "stop_sequences"}
-            or not isinstance(output, dict) or output.keys() - {"effort", "format"}
-            or ("effort" in output and output["effort"] not in _NATIVE_EFFORT)
+    if (body.keys() - NATIVE_PROVIDER_FIELDS - {"model", "stream", "system", "metadata", "mcp_servers"}
             or not _native_tool_declarations(body.get("tools", []))):
         return None
     dialogue = []
@@ -358,7 +357,7 @@ def direct_input_rejection(messages, *, native_cc):
         return "direct_current_cache_unsupported"
     if any(_inline_image(block) and not _inline_image(block, for_paste=True) for block in current):
         return "direct_current_image_unsupported"
-    if any(block["type"] in SIGNED_THINKING_TYPES for row in messages for block in _blocks(row)):
+    if not native_cc and any(block["type"] in SIGNED_THINKING_TYPES for row in messages for block in _blocks(row)):
         return "direct_signed_history_unsupported"
     return "direct_input_unsupported"
 
@@ -404,7 +403,11 @@ class ColdHistory:
             if type(maximum) is not int or maximum <= 0:
                 return None
         thinking = body.get("thinking")
-        if isinstance(thinking, dict) and thinking.get("type") == "enabled":
+        if native_cc:
+            # 原生请求直接传递思考配置；模型版本与预算组合由实际提供方决定。
+            if thinking is not None and not isinstance(thinking, dict):
+                return None
+        elif isinstance(thinking, dict) and thinking.get("type") == "enabled":
             budget = thinking.get("budget_tokens")
             # 这两个模型允许关闭自适应。CLI 会将更大的配置钳制为输出上限或思考预算上限。
             if (body["model"] not in _FIXED_THINKING_MODELS or type(budget) is not int
@@ -415,18 +418,13 @@ class ColdHistory:
         elif thinking not in (None, {"type": "disabled"}):
             # 普通 API 由固定 CLI 组装显示模式。原生请求可沿用省略显示字段的原写法。
             supported = ({"type": "adaptive", "display": "updates"}, {"type": "adaptive", "display": "summarized"})
-            if native_cc:
-                # 外层官方子代理用 omitted 表示不展示思考，仍可能要求保留全部思考轮次。
-                supported = (*supported, {"type": "adaptive"}, {"type": "adaptive", "display": "omitted"})
             if body["model"] not in _ADAPTIVE_THINKING_MODELS or thinking not in supported:
                 return None
         context_management = body.get("context_management")
         # 固定 CLI 在这两款模型的 updates 模式用同一形状声明保留全部思考。
-        if "context_management" in body and not (direct_options and "context_management" in direct_options) and (
+        if not native_cc and "context_management" in body and not (direct_options and "context_management" in direct_options) and (
                 context_management != _CLEAR_THINKING_KEEP_ALL
-                or (thinking != {"type": "adaptive", "display": "updates"}
-                    and not (native_cc and thinking in ({"type": "adaptive"},
-                                                        {"type": "adaptive", "display": "omitted"})))
+                or thinking != {"type": "adaptive", "display": "updates"}
                 or body["model"] not in _ADAPTIVE_THINKING_MODELS):
             return None
         output = body.get("output_config", {})
@@ -481,8 +479,8 @@ class ColdHistory:
             choice = None
         elif "tool_choice" in body and not (_automatic_tools(choice) if declared else choice == {"type": "none"}):
             return None
-        if not all(ordinary_custom_tool(tool) or ((direct_options is not None or native_cc) and _cached_tool(tool))
-                   for tool in declared):
+        if not native_cc and not all(ordinary_custom_tool(tool) or (direct_options is not None and _cached_tool(tool))
+                                     for tool in declared):
             return None
         system = body.get("system")
         if isinstance(system, list):
@@ -524,6 +522,10 @@ class ColdHistory:
                 history = [*history, {"role": "user", "content": current[:split]}]
                 current = current[split:]
         request = {key: value for key, value in body.items() if key in _NATIVE_PLAN_FIELDS}
+        # 终端只接收它认得的 effort 参数，完整 output_config 由该步的模型请求原样使用。
+        if "output_config" in request:
+            effort = request["output_config"].get("effort")
+            request["output_config"] = {"effort": effort} if effort in _NATIVE_EFFORT else {}
         request.update(messages=[*history, {"role": "user", "content": current}],
                        system=native_system_text(body["system"]) or None)
         return cls.from_request(request, "replace", cache_ttl=cache_ttl, read_history=read_history,

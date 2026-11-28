@@ -100,8 +100,16 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual([row["role"] for row in options["messages"]], [row["role"] for row in body["messages"]])
                     if len(body["messages"]) == 2:
                         self.assertEqual(options["messages"][1]["content"][0]["cache_control"], {**marker, "ttl": "1h"})
-            with self.assertRaises(InputRejection):
-                driver.prepare(identity, encode({**request, "messages": [user, {**control, "clear_at": "未知"}]}))
+            extended = {**control, "output_config": {"effort": "high", "task_budget": {"type": "tokens", "total": 128}}}
+            options = {"top_p": 0.8, "top_k": 5, "service_tier": "standard_only", "tool_choice": {"type": "auto"},
+                       "output_config": extended["output_config"], "tools": [{**tools[0], "defer_loading": True}],
+                       "model": "claude-sonnet-5", "thinking": {"type": "adaptive"},
+                       "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]}}
+            with closing(driver.prepare(identity, encode({**request, **options, "messages": [user, extended]}))) as h:
+                for field in options.keys() - {"model"}:
+                    self.assertEqual(h.direct_options[field], options[field])
+                self.assertEqual(h.direct_options["messages"][-1]["output_config"], extended["output_config"])
+                self.assertEqual(h.actor.cold_history.effort, "high")
 
     def test_cc_fork_scope_is_bound_to_the_current_receipt_revision(self):
         """完整 CC 分叉按根选项核验，保留旧原回执的读取与提交。@return 无。"""
