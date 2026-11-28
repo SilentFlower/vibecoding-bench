@@ -92,6 +92,8 @@ class DirectModel:
         self.http_ok = False
         self.transcript = self.request_id = None
         self.transcript_offset = 0
+        self.opening_path = None
+        self.read_opening = False
         self.tunnel_open = False
         self.tunnel_step = None
         self.projection = None
@@ -105,6 +107,32 @@ class DirectModel:
         self.session_id = selected.native_id if isinstance(selected, HistoryReplay) else selected
         self.transcript = _project_history_dir(config, work) / (self.session_id + ".jsonl")
         return selected
+
+    def opening_usage(self):
+        """读取同一 CLI 本次 HTTPS 响应首帧的用量。@return 实测计数或空值。"""
+        if not self.read_opening or not self.request_id or self.actor.process is None:
+            return None
+        try:
+            with ExitStack() as stack:
+                directory = _owned_dir(stack, self.opening_path.parent)
+                with _owned_file(directory, self.opening_path.name) as source:
+                    data = json.loads(source.read(1025))
+            if (data["pid"] != self.actor.process.pid or data["request"] != self.request_id
+                    or not isinstance(data["usage"], dict)):
+                return None
+            keys = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+            usage = {key: data["usage"][key] for key in keys if key in data["usage"]}
+            if ("input_tokens" in usage and "output_tokens" in usage
+                    and all(type(n) is int and 0 <= n <= (1 << 53) - 1 for n in usage.values())):
+                split = data["usage"].get("cache_creation")
+                lifetimes = ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")
+                if (isinstance(split, dict) and all(type(split.get(k)) is int and split[k] >= 0 for k in lifetimes)
+                        and sum(split[k] for k in lifetimes) == usage.get("cache_creation_input_tokens")):
+                    usage["cache_creation"] = {k: split[k] for k in lifetimes}
+                return usage
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return None
 
     def _cache_split(self, usage):
         path = self.transcript
@@ -182,6 +210,12 @@ class DirectModel:
             self.step, self.ticket = step, token_urlsafe(32)
             self.http_ok, self.projection = False, None
             self.request_id = None
+            self.read_opening = False
+            if self.opening_path is not None:
+                # 即使提供方复用回执 ID，也只接受本次许可之后由本进程写出的开场。
+                with suppress(OSError):
+                    self.opening_path.unlink(missing_ok=True)
+                    self.read_opening = True
             self.transcript_offset = 0
             if self.transcript is not None:
                 with suppress(OSError):
@@ -283,6 +317,8 @@ class _Projection:
         self.stop = None
         self.stop_sequence = None
         self.usage_event = None
+        self.usage_prefix = b''
+        self.opening = None
 
     def _emit(self, event, *, terminal=False):
         self.actor._observe(self.step, event)
@@ -295,10 +331,11 @@ class _Projection:
 
     def _open(self):
         if not self.step.started:
-            self.handle.opening_usage_placeholder = True
+            usage = self.opening = self.direct.opening_usage()
+            self.handle.opening_usage_placeholder = usage is None
             self._emit({'type': 'message_start', 'message': {'id': 'msg_' + uuid4().hex, 'type': 'message',
                 'role': 'assistant', 'model': self.step.native_model, 'content': [], 'stop_reason': None,
-                'stop_sequence': None, 'usage': {'input_tokens': 0, 'output_tokens': 0}}})
+                'stop_sequence': None, 'usage': usage if usage is not None else {'input_tokens': 0, 'output_tokens': 0}}})
 
     def _start(self, block):
         self._open()
@@ -373,7 +410,7 @@ class _Projection:
         split = self.direct._cache_split(event["usage"])
         if split is not None:
             event = {**event, "usage": {**event["usage"], "cache_creation": split}}
-        return _frame(event)
+        return self.usage_prefix + _frame(event)
 
     def finish(self, result):
         reason, usage = result.get('reason'), result.get('usage')
@@ -396,14 +433,30 @@ class _Projection:
         if not self.tools and (not isinstance(answer, str) or self.text_digest.digest() != sha256(answer.encode()).digest()):
             raise ValueError('公开文本增量与官方步骤结果不符')
         self._open()
-        for index in self.indices:
-            self._emit({'type': 'content_block_stop', 'index': index})
+        closes = [{'type': 'content_block_stop', 'index': i} for i in self.indices]
+        split = (self.opening or {}).get('cache_creation')
+        if (split and 'cache_creation' not in usage
+                and self.opening['cache_creation_input_tokens'] == usage.get('cache_creation_input_tokens')):
+            usage = {**usage, 'cache_creation': split}
         event = {'type': 'message_delta', 'delta': {'stop_reason': reason, 'stop_sequence': matched}, 'usage': usage}
-        if (usage.get('cache_creation_input_tokens', 0) > 0 and 'cache_creation' not in usage
-                and self.direct.request_id and self.direct.transcript is not None):
+        defer = (usage.get('cache_creation_input_tokens', 0) > 0 and 'cache_creation' not in usage
+                 and self.direct.request_id and self.direct.transcript is not None)
+        # 子代理客户端在块关闭时保存用量。关闭与真实计数一起交付，正文及工具参数仍逐片发送。
+        for close in closes:
+            if self.opening is None:
+                self._emit(close)
+            else:
+                self.actor._observe(self.step, close)
+        if self.opening is not None:
+            self.usage_prefix = b''.join(map(_frame, closes))
+        if defer:
             # Mod 的结束事件只有总量。暂存末帧，让 CLI 先完成同一响应的档案写入。
             self.usage_event = event
             self.actor._observe(self.step, event)
+        elif self.usage_prefix:
+            self.actor._observe(self.step, event)
+            with self.actor.changed:
+                self.actor._publish([self.usage_prefix + _frame(event)])
         else:
             self._emit(event)
         self._emit({'type': 'message_stop'}, terminal=True)
