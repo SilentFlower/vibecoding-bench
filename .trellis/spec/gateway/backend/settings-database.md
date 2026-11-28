@@ -124,6 +124,34 @@ Setting value 应以字符串存储，进入 service 前解析成 enum/bool/numb
 - `native_message_cache_settings_validate_and_hot_reload`：GET/PUT枚举一致、非法批次原子拒绝、运行期热加载与非法存量off兜底。
 - `native_real_gateway` 的缓存场景：双版实际TLS选点、暖PID、TTL及429重试冻结；浏览器390/1440px验证两项选择、默认说明、草稿/撤销、字符串保存、刷新持久化和切回off。
 
+## Scenario: 主会话和子代理独立的缓存 TTL
+
+### 1. 适用范围
+
+系统设置中的缓存时长保存、存量库升级及 V2 会话出站。
+
+### 2. 接口
+
+`GET/PUT /admin/settings` 继续用 `cache_control_ttl_rewrite` 表示主会话，使用 `subagent_cache_control_ttl_rewrite` 表示 V2 原生子代理。两键均接纳 `off`、`5m`、`1h`，其中 `off` 表示默认。
+
+### 3. 合同
+
+- 启动时 `SettingsStore::ensure_subagent_cache_ttl` 幂等补齐子代理键，取主会话的现存值，主键也缺失时取 `off`。SQLite 和 PostgreSQL 共用插入语句，保留已保存的子代理值及冻结 schema。
+- 设置批量写入后从同一存储快照热刷新两个时长。原版 CLI 子代理头参与 V2 请求选值，实际投递仍受父轮归属校验。普通 Messages 继续采用主会话值，原工具续轮继续使用已冻结的时长。另见[原版 Claude Code 默认工具和消息级控制](../../orchestrator/backend/account-runtime-v3.md#原版-claude-code-默认工具和消息级控制)。
+
+### 4. 校验与错误
+
+两字段在写入前完成校验，任一非法值返回 HTTP 400，整批保持原值。
+
+### 5. 场景
+
+- 已有主值 `1h` 的库首次升级时子代理承接 `1h`。管理员随后将子代理设为默认，重启及后续主会话设置更新继续保留该默认值。
+- 子代理填 `30m` 时整批保存报错。选用合法时长后重提两项，两个字段在同一次保存后生效。
+
+### 6. 验收
+
+`cache_ttl_settings_save_main_and_subagent_independently` 覆盖存量承接、双向保存、非法批次、重启及单字段更新。`verify_remaining_pages.py` 核对两个控件的三档选项、同批写入及刷新回显。
+
 ## Account 字段同步
 
 账号字段跨越多层：

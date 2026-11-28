@@ -43,6 +43,10 @@ pub const DEFAULT_PASSTHROUGH_OS_VERSION: &str = "false";
 pub const DEFAULT_PASSTHROUGH_WORKING_DIR: &str = "true";
 /// Anthropic ephemeral cache_control TTL 改写默认关闭,保持旧请求体行为。
 pub const DEFAULT_CACHE_CONTROL_TTL_REWRITE: &str = "off";
+/// 主会话及兼容入口沿用的缓存时长设置。
+pub const CACHE_CONTROL_TTL_REWRITE_KEY: &str = "cache_control_ttl_rewrite";
+/// V2 原生子代理独立保存的缓存时长设置。
+pub const SUBAGENT_CACHE_CONTROL_TTL_REWRITE_KEY: &str = "subagent_cache_control_ttl_rewrite";
 /// Claude Code messages 缓存断点稳定化默认关闭,保持旧请求体行为。
 pub const DEFAULT_MESSAGE_CACHE_CONTROL_REWRITE: &str = "off";
 /// 首次接入原生消息缓存策略的一次性标记，仅供存储内部使用。
@@ -215,6 +219,21 @@ impl SettingsStore {
         .execute(&self.pool)
         .await
         .map_err(|error| AppError::Internal(format!("补齐原生空闲配置失败: {}", error)))?;
+        Ok(())
+    }
+
+    /// 首次启动时承接旧全局 TTL，已有子代理设置保持独立。
+    /// @return 补齐成功，或返回设置存储错误。
+    pub async fn ensure_subagent_cache_ttl(&self) -> Result<(), AppError> {
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES ($1, COALESCE((SELECT value FROM settings WHERE key=$2), $3)) \
+             ON CONFLICT (key) DO NOTHING",
+        )
+        .bind(SUBAGENT_CACHE_CONTROL_TTL_REWRITE_KEY)
+        .bind(CACHE_CONTROL_TTL_REWRITE_KEY)
+        .bind(DEFAULT_CACHE_CONTROL_TTL_REWRITE)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 

@@ -13,20 +13,24 @@ import json
 import os
 from pathlib import Path
 from shlex import join
+from shutil import copy2, copytree
 from socket import if_nameindex
+from ssl import DER_cert_to_PEM_cert
 from subprocess import PIPE, Popen, TimeoutExpired, run
-from sys import executable
+from sys import executable, path as module_path
 from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic_ns
 from unittest.mock import patch
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import verify_tui_cold_history as fixture
 import verify_tui_core_http_hook as core
 from fixtures.native_model_send.direct_egress_identity import model_body_identity
 from fixtures.native_model_send.socket_owner import owns_socket
 from fixtures.native_model_send.stock_messages import CLI, INSTRUCTION, NOTE, QUESTION, TOOL_ID, _tool_blocks, _user_texts
+from tui_cache_policy import model_body
 from tui_messages import wire_events
 
 
@@ -38,6 +42,12 @@ ARGS_A = '{"file_path":'
 SECOND_TOOL_ID = "toolu_stock_read_second_fixture"
 SECOND_NOTE = "第二个调用独立读取的合成便签。"
 SECOND_FILE = "fixture-second-note.txt"
+BASH_ID = "toolu_stock_bash_cache_fixture"
+BASH_QUESTION = "请执行一次合成便签查询并回答。"
+AGENT_ID = "toolu_ttl_agent_fixture"
+AGENT_NAME = "cache-probe"
+AGENT_QUESTION = "请委派已授权的隔离助手核对固定说明。"
+CHILD_QUESTION = "核对这条独立的合成说明。"
 STOCK_TOOLS = {"read": ("Read",), "mixed": ("Read",), "mixed-distinct": ("Glob", "Read"),
                "mixed-interleaved": ("Glob", "Read")}
 MIXED_CASES = {"mixed", "mixed-distinct", "mixed-interleaved"}
@@ -174,7 +184,7 @@ def observe_delivery(digest, model_peer, proxy_peer, proxy_port, sender_pid):
             "connection_owner": "interactive_cli", "sender_pid": sender_pid}
 
 
-def _observe_ingress(stack, requests):
+def _observe_ingress(stack, requests, *, before_send=None):
     class ClientObserver(fixture.QuietHandler):
         """透明转送外部官方客户端的 HTTP 请求，记录公开回包时点。"""
 
@@ -182,6 +192,10 @@ def _observe_ingress(stack, requests):
             """通过真实网关转交请求和响应。@return 无。"""
             wire = self.rfile.read(int(self.headers["Content-Length"]))
             body = decompress(wire) if self.headers.get("Content-Encoding") == "gzip" else wire
+            messages = urlsplit(self.path).path == "/v1/messages"
+            incoming = json.loads(body) if messages else None
+            if messages and before_send is not None:
+                before_send(incoming, self.headers)
             with closing(HTTPConnection("127.0.0.1", 18090, timeout=40)) as connection:
                 connection.request("POST", self.path, wire, dict(self.headers.items()))
                 response = connection.getresponse()
@@ -203,8 +217,8 @@ def _observe_ingress(stack, requests):
                 else:
                     public.extend(response.read())
                     self.wfile.write(public)
-                if urlsplit(self.path).path == "/v1/messages":
-                    requests.append((json.loads(body), sha256(body).hexdigest(), response.status,
+                if messages:
+                    requests.append((incoming, sha256(body).hexdigest(), response.status,
                                      response.getheader("x-cc2api-request-id"), timing, bytes(public)))
 
     return fixture.serve(stack, ThreadingHTTPServer(("127.0.0.1", 0), ClientObserver))
@@ -455,22 +469,330 @@ def check(manage, token, account_id, received, homes, final, deliveries, *, case
                 "model_tool_tail_released_ns": model_times.tool_released_ns} if case in MIXED_CASES else {})}
 
 
+def _default_tool(home, bash):
+    if bash:
+        return {"type": "tool_use", "id": BASH_ID, "name": "Bash",
+                "input": {"command": join([executable, str(home / "fixture-bash.py")]), "description": "读取合成便签"}}
+    return stock_calls(home, "read")[0]
+
+
+def default_opus_reply(body, homes, final, *, bash=False):
+    """发送结构化调用，随后返回含对照标签的纯文本。
+    @param body 隔离模型收到的原版正文。@param homes 本轮外层 CLI 工作目录。@param final 固定结尾。
+    @param bash 是否使用实际 Bash 查询。
+    @return 通过原协议发送的 SSE 字节。
+    """
+    (home,) = homes
+    tool = _default_tool(home, bash)
+    if bash and body["model"] == fixture.MODEL:
+        block, reason, identifier = {"type": "text", "text": final}, "end_turn", "msg_ttl_plain"
+    elif _tool_blocks(body, "tool_result"):
+        text = final + f'\n<invoke name="{tool["name"]}">仅用于对照的文本</invoke>'
+        block, reason, identifier = {"type": "text", "text": text}, "end_turn", "msg_default_done"
+    else:
+        assert len(body["tools"]) > 1 and tool["name"] in {item["name"] for item in body["tools"]}
+        block, reason, identifier = tool, "tool_use", "msg_default_tool"
+    events = [event for _, event in wire_events(BytesIO(fixture.message_sse(block, reason, identifier)))]
+    events[0]["message"]["model"] = body["model"]
+    return b"".join(map(fixture.frame, events))
+
+
+def install_stock_policy(temporary, binding):
+    """在一次性断网容器安装正式插件和测试 CA。
+    @param temporary 本次隔离目录。@param binding 合成账号绑定。@return 原版发送器的策略配置。
+    """
+    import tui_managed_policy as managed
+
+    cert = Path("/usr/local/share/ca-certificates/flower-isolated-model.crt")
+    cert.write_text(DER_cert_to_PEM_cert((temporary / "ca.der").read_bytes()))
+    run(["update-ca-certificates"], capture_output=True, check=True)
+    with patch.object(managed, "DEFAULT_MOD", Path("/opt/flower/tui/tui-direct-mod")):
+        policy = managed.shipped_direct_policy(temporary, account_id=binding["account_id"],
+                                              environment_id=binding["environment_id"])
+    bundle = temporary / managed.DEFAULT_POLICY_DIRECTORY / policy["release_bundle"]
+    settings = Path(managed.MANAGED_SETTINGS_PATH)
+    marketplace = Path(managed.MANAGED_MARKETPLACE_PATH)
+    settings.parent.mkdir(exist_ok=True)
+    assert not settings.exists() and (not marketplace.exists() or not any(marketplace.iterdir()))
+    copy2(bundle / "managed-settings.json", settings)
+    copytree(bundle / "marketplace", marketplace, dirs_exist_ok=True)
+    return policy
+
+
+def observe_stock_proxy(digest, model_peer, proxy_peer, proxy_port, sender_pid):
+    """绑定模型的实际接收连接和本次账号代理。
+    @param digest 实收正文摘要。@param model_peer 模型对端。@param proxy_peer 代理对端。
+    @param proxy_port 代理端口。@param sender_pid 发送器 PID。@return 实收连接证据。
+    """
+    return {"model_sha256": digest, "model_peer_port": model_peer, "proxy_peer_port": proxy_peer,
+            "proxy_port": proxy_port, "sender_pid": sender_pid}
+
+
+def _cache_ttls(blocks):
+    return [block["cache_control"].get("ttl", "implicit-5m") for block in blocks
+            if "cache_control" in block]
+
+
+def _assert_automatic_cache(body, mode):
+    # 顶层系统块由内层官方 CLI 生成。这里观察的 TTL 与外层已有断点的重写独立。
+    markers = _cache_ttls(body.get("system", []))
+    expected = {"off": {"implicit-5m", "5m", "1h"}, "5m": {"implicit-5m", "5m"}, "1h": {"1h"}}
+    assert markers and set(markers) <= expected[mode], (mode, markers)
+    return markers
+
+
+def _direct_attempt(manage, account_id, request_id):
+    def finished_detail():
+        detail = manage("GET", "request-diagnostics/" + request_id)
+        return detail if detail["request"].get("finished_at") else None
+
+    detail = fixture.wait_for(finished_detail)
+    (attempt,) = detail["attempts"]
+    assert attempt["account_id"] == account_id and attempt["context"]["tui_body_source"] == "interactive_cli"
+    assert detail["request"]["context"]["tui_confirmed_model_responses"] == 1
+    return attempt
+
+
+def _stock_environment(home, token, observer):
+    return {"HOME": str(home), "PATH": os.defpath, "LANG": "C.UTF-8", "TERM": "dumb",
+            "ANTHROPIC_API_KEY": token, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{observer.server_port}"}
+
+
+def _check_ordinary_cache(manage, token, received, deliveries, cache_ttl, final):
+    manage("PUT", "settings", {"cache_control_ttl_rewrite": cache_ttl})
+    body = {"model": fixture.MODEL, "max_tokens": 128, "messages": [
+        {"role": "user", "content": "无历史断点的普通首轮。"},
+    ]}
+    # 交叉检查已声明的断点仍在原历史位置，自动布局继续由 CLI 管理普通首轮。
+    explicit = [{"role": "user", "content": [{"type": "text", "text": "保留明确断点。",
+                                                "cache_control": {"type": "ephemeral", "ttl": "1h"}}]},
+                {"role": "assistant", "content": "已记录上一轮。"}]
+    proof = {}
+    for phase, request in (("unmarked_first", body), ("explicit_history", {
+            **body, "messages": [*explicit, *body["messages"]]})):
+        before = len(received)
+        _, raw, request_id = fixture.checked_messages(manage, token, request, {"x-session-id": str(uuid4())},
+                                                       received, phase, trace_startup=True)
+        ((digest, actual, _),) = received[before:]
+        assert deliveries[digest] and json.loads(raw)["content"] == [{"type": "text", "text": final}]
+        if phase == "unmarked_first":
+            markers = _assert_automatic_cache(actual, cache_ttl)
+        else:
+            expected = {"type": "ephemeral", "ttl": "1h" if cache_ttl == "off" else cache_ttl}
+            (position, slot, role, block), = fixture.observed_cache_breakpoints(actual)
+            assert (position, slot, role, block["cache_control"]) == (0, 0, "user", expected)
+            assert not _cache_ttls(actual.get("system", [])) and "cache_control" not in actual
+            markers = [expected["ttl"]]
+        proof[phase] = {"request_id": request_id, "cache_ttls": markers, "model_posts": 1}
+    return proof
+
+
+def check_default_opus(manage, token, account_id, received, homes, final, deliveries, *, cache_ttl="1h", bash=False):
+    """核对完整的官方工具目录、一次执行和原 ID 回执。
+    @param manage 管理入口。@param token 合成令牌。@param account_id 原账号。
+    @param received 模型实际收件。@param homes 外层工具执行目录。@param final 预期结尾。
+    @param deliveries 通过隔离代理关联的原发送连接。@param cache_ttl 平台设置。
+    @param bash 是否验证一次本地 Bash 并在等待回执时切换设置。@return 脱敏验收结果。
+    """
+    requests = []
+    (home,) = homes
+    home.mkdir(mode=0o700)
+    (home / "fixture-note.txt").write_text(NOTE + "\n")
+    tool = _default_tool(home, bash)
+    name, identifier = tool["name"], tool["id"]
+    allowed = name
+    changed = None
+    if bash:
+        program = home / "fixture-bash.py"
+        program.write_text("from pathlib import Path\n"
+                           f"Path(__file__).with_suffix('.called').touch(exist_ok=False)\nprint({NOTE!r})\n")
+        allowed = f'Bash({tool["input"]["command"]})'
+    settings = _tool_hook_settings(home, (name,))
+    command = [CLI, "--print", "--model", "claude-opus-5-5", "--effort", "xhigh", "--no-session-persistence",
+               "--allowedTools", allowed, "--settings", str(settings), "--output-format", "stream-json", "--verbose",
+               "--include-partial-messages", "--", BASH_QUESTION if bash else QUESTION]
+
+    def switch_for_followup(body, _headers):
+        nonlocal changed
+        if _tool_blocks(body, "tool_result"):
+            assert changed is None
+            changed = "5m" if cache_ttl == "1h" else "1h"
+            manage("PUT", "settings", {"cache_control_ttl_rewrite": changed})
+
+    with ExitStack() as stack:
+        observer = _observe_ingress(stack, requests, before_send=switch_for_followup if bash else None)
+        environment = _stock_environment(home, token, observer)
+        result = run(command, cwd=home, env=environment, stdout=PIPE, stderr=PIPE, timeout=85, text=True)
+    assert result.returncode == 0 and len(received) == len(requests) == 2, (
+        result.returncode, [(r[2], r[3]) for r in requests], len(received), result.stderr,
+    )
+    (completion,) = [event for line in result.stdout.splitlines()
+                     if (event := json.loads(line)).get("type") == "result"]
+    assert completion["result"] == final + f'\n<invoke name="{name}">仅用于对照的文本</invoke>'
+    (receipt,) = _tool_blocks(requests[1][0], "tool_result")
+    assert receipt["tool_use_id"] == identifier and not receipt.get("is_error"), receipt
+    assert NOTE in json.dumps(receipt["content"], ensure_ascii=False), receipt
+    (executed,) = [json.loads(line) for line in (home / "tool-execution.jsonl").read_text().splitlines()]
+    assert executed["tool_name"] == name and executed["tool_use_id"] == identifier
+    if bash:
+        assert executed["tool_input"]["command"] == tool["input"]["command"] and program.with_suffix(".called").is_file()
+        assert changed is not None
+    else:
+        assert executed["tool_input"] == tool["input"]
+    attempts = []
+    for (incoming, _, status, request_id, _, public), (digest, actual, tls) in zip(requests, received, strict=True):
+        assert status == 200 and request_id and incoming["model"] == actual["model"] == "claude-opus-5-5"
+        effective = model_body(incoming, {"ttl": cache_ttl, "sub2api": False, "adaptive": False}, native=True)
+        for key in ("tools", "output_config", "context_management", "safeguards", "thinking", "max_tokens"):
+            if key in effective:
+                assert fixture.same_json_value(actual.get(key), effective[key]), key
+        assert fixture.same_json_value(actual["messages"], effective["messages"])
+        assert len(incoming["tools"]) > 1 and len(incoming["tools"]) == len(actual["tools"])
+        assert model_body_identity(actual)["billing_cch"] not in (None, "00000")
+        system_rows = [row for row in actual["messages"] if row["role"] == "system"]
+        betas = deliveries[digest]["betas"]
+        automatic_ttls = _assert_automatic_cache(actual, cache_ttl)
+        assert system_rows and "per-turn-control-2026-07-01" in betas
+        if "1h" in automatic_ttls:
+            assert "extended-cache-ttl-2025-04-11" in betas
+        if actual.get("safeguards"):
+            assert "dangerous-tool-use-2026-09-03" in betas
+        events = [event for _, event in wire_events(BytesIO(public)) if event is not None]
+        calls = [event["content_block"]["id"] for event in events if event["type"] == "content_block_start"
+                 and event["content_block"]["type"] == "tool_use"]
+        assert calls == ([identifier] if not attempts else [])
+
+        attempt = _direct_attempt(manage, account_id, request_id)
+        attempts.append({"request_id": request_id, "reservation_id": attempt["attempt_id"],
+                         "outer_tools": len(incoming["tools"]), "model_tools": len(actual["tools"]),
+                         "system_rows": len(system_rows), "model_tls": tls, "model_betas": betas,
+                         "automatic_cache_ttls": automatic_ttls,
+                         "safeguards": bool(actual.get("safeguards")),
+                         "tool_use": calls, "model_posts": 1, "model_sha256": digest})
+    assert _tool_blocks(received[1][1], "tool_result")[0]["tool_use_id"] == identifier
+    assert len({row["reservation_id"] for row in attempts}) == 2
+    report = {"attempts": attempts, "actual_local_executions": 1, "receipt_id": identifier,
+              "plain_text_invocations": 1, "fixture_reply": final, "cache_ttl": cache_ttl}
+    if bash:
+        report.update(setting_during_receipt=changed, ordinary_api=_check_ordinary_cache(
+            manage, token, received, deliveries, cache_ttl, final,
+        ))
+    return report
+
+
+def _agent_round(body):
+    texts = list(_user_texts(body))
+    if CHILD_QUESTION in texts and AGENT_QUESTION not in texts:
+        return "child"
+    return "parent_receipt" if _tool_blocks(body, "tool_result") else "parent"
+
+
+def agent_cache_reply(body, homes, final):
+    """按父轮、子轮和原父回执生成隔离模型回复。
+    @param body 实收正文。@param homes 客户端工作区。@param final 固定结尾。@return 合成 SSE。
+    """
+    phase = _agent_round(body)
+    if phase == "parent":
+        assert "Agent" in {tool["name"] for tool in body["tools"]}
+        return fixture.message_sse({"type": "tool_use", "id": AGENT_ID, "name": "Agent", "input": {
+            "subagent_type": AGENT_NAME, "description": "核对固定说明", "prompt": CHILD_QUESTION,
+            "run_in_background": False,
+        }}, "tool_use", "msg_ttl_parent_agent")
+    text = "子代理已确认合成说明。" if phase == "child" else final
+    return fixture.message_sse({"type": "text", "text": text}, "end_turn", "msg_ttl_" + phase)
+
+
+def check_agent_cache(manage, token, account_id, received, homes, final, deliveries, *, cache_ttl):
+    """一次保存两个时长，通过真实外层 CLI 检查主轮、子轮和原父回执。
+    @param manage 管理入口。@param token 合成令牌。@param account_id 原账号。
+    @param received TLS 实收。@param homes 客户工作区。@param final 预期结尾。
+    @param deliveries 实收连接证据。@param cache_ttl 父轮设置。@return 逐轮观察结果。
+    """
+    requests = []
+    (home,) = homes
+    home.mkdir(mode=0o700)
+    agent_settings = {AGENT_NAME: {"description": "合成缓存验收助手", "prompt": "只核对合成说明。",
+                                   "tools": [], "model": "inherit"}}
+    child_ttl = {"off": "off", "5m": "1h", "1h": "5m"}[cache_ttl]
+    pair = {"cache_control_ttl_rewrite": cache_ttl, "subagent_cache_control_ttl_rewrite": child_ttl}
+    manage("PUT", "settings", {**pair, "message_cache_control_rewrite": "off"})
+    before = manage("GET", "settings")
+    assert {key: before[key] for key in pair} == pair
+    agent_headers = []
+
+    def observe_agent_header(body, headers):
+        # 只统计真实外层 CLI 自行发送的标识。测试期间不发设置写请求。
+        phase = _agent_round(body)
+        values = headers.get_all("x-claude-code-agent-id", [])
+        assert len(values) == (phase == "child") and all(values)
+        agent_headers.append(bool(values))
+
+    command = [CLI, "--print", "--model", fixture.MODEL, "--no-session-persistence", "--permission-mode", "dontAsk",
+               "--agents", json.dumps(agent_settings, ensure_ascii=False), "--allowedTools", f"Agent({AGENT_NAME})",
+               "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--", AGENT_QUESTION]
+    with ExitStack() as stack:
+        observer = _observe_ingress(stack, requests, before_send=observe_agent_header)
+        result = run(command, cwd=home, env=_stock_environment(home, token, observer), capture_output=True,
+                     text=True, timeout=55)
+    assert result.returncode == 0 and len(received) == len(requests) == 3, (
+        result.returncode, [(item[2], item[3]) for item in requests], len(received), result.stderr,
+    )
+    after = manage("GET", "settings")
+    assert {key: after[key] for key in pair} == pair
+    (completion,) = (event for line in result.stdout.splitlines()
+                     if (event := json.loads(line)).get("type") == "result")
+    assert completion["result"] == final and completion["subagent_stats"]["completed"] == 1
+    attempts = []
+    for (incoming, _, status, request_id, _, public), (digest, actual, _), has_header in zip(
+            requests, received, agent_headers, strict=True):
+        assert status == 200 and request_id and deliveries[digest]
+        phase = _agent_round(incoming)
+        ttl = child_ttl if phase == "child" else cache_ttl
+        effective = model_body(incoming, {"ttl": ttl, "sub2api": False, "adaptive": False}, native=True)
+        assert fixture.same_json_value(actual["messages"], effective["messages"])
+        assert fixture.same_json_value(actual["tools"], effective["tools"])
+        assert fixture.same_json_value(actual["thinking"], effective["thinking"])
+        markers = _assert_automatic_cache(actual, ttl)
+        if "1h" in markers:
+            assert "extended-cache-ttl-2025-04-11" in deliveries[digest]["betas"]
+        tool_ids = [event["content_block"]["id"] for _, event in wire_events(BytesIO(public))
+                    if event and event["type"] == "content_block_start" and event["content_block"]["type"] == "tool_use"]
+        assert tool_ids == ([AGENT_ID] if phase == "parent" else [])
+        attempt = _direct_attempt(manage, account_id, request_id)
+        origin = attempt["context"]["tui_session_origin"]
+        assert origin == ("live_process" if phase == "parent_receipt" else "new_session")
+        attempts.append({"phase": phase, "cache_ttl": ttl, "automatic_cache_ttls": markers, "request_id": request_id,
+                         "reservation_id": attempt["attempt_id"], "model_posts": 1, "session_origin": origin,
+                         "outer_agent_header": has_header})
+    assert [row["phase"] for row in attempts] == ["parent", "child", "parent_receipt"]
+    (receipt,) = _tool_blocks(received[-1][1], "tool_result")
+    assert receipt["tool_use_id"] == AGENT_ID and not receipt.get("is_error")
+    return {"attempts": attempts, "receipt_id": AGENT_ID, "settings_saved_before_turn": pair,
+            "settings_saves": 1}
+
+
 def main():
     """以镜像已安装组件运行一次外部客户端验收。@return 无。"""
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=("text", *STOCK_TOOLS, "error"), required=True)
+    parser.add_argument("--case", choices=("text", *STOCK_TOOLS, "error", "default-opus", "ttl-bash", "ttl-agent"),
+                        required=True)
+    parser.add_argument("--cache-ttl", choices=("off", "5m", "1h"), default="1h")
     parser.add_argument("--gateway", type=Path, default=Path("/verification/claude-code-gateway"))
     parser.add_argument("--sender", type=Path, default=Path("/usr/local/bin/account-sender"))
     args = parser.parse_args()
     assert Path("/.dockerenv").is_file() and {name for _, name in if_nameindex()} == {"lo"}
+    managed = args.case in ("default-opus", "ttl-bash", "ttl-agent")
     files = [Path("/opt/flower/tui") / name for name in (
-        "tui_source.py", "frozen_tui_source.py", "tui_sender_launch.py", "tui_session.py", "tui-guard",
-        "tui-mod/hooks/session.js",
+        "tui_source.py", "tui_sender_launch.py", "tui_session.py", "tui-guard", "tui-mod/hooks/session.js",
     )]
-    files.extend([
-        Path("/etc/claude-code/managed-settings.json"),
-        Path(f"/opt/{core.POLICY_MARKET}/{core.POLICY_PLUGIN}/hooks/observe.js"),
-    ])
+    if managed:
+        module_path.append(str(fixture.ROOT / "services/orchestrator"))
+        files.extend(Path("/opt/flower/tui") / name for name in ("tui_cold_history.py", "tui_direct.py",
+                                                                  "tui-direct-mod/hooks/engine.js"))
+    else:
+        files.extend([Path("/opt/flower/tui/frozen_tui_source.py"), Path("/etc/claude-code/managed-settings.json"),
+                      Path(f"/opt/{core.POLICY_MARKET}/{core.POLICY_PLUGIN}/hooks/observe.js")])
 
     def digests():
         return {str(path): sha256(path.read_bytes()).hexdigest() for path in files}
@@ -483,12 +805,24 @@ def main():
             assert file_digest(file, "sha256").hexdigest() == expected
         versions[version] = run([executable, "--version"], check=True, stdout=PIPE, text=True, timeout=5).stdout.strip()
         assert versions[version].split()[0] == version
-    measure = ModelTimes(mixed=args.case in MIXED_CASES)
-    with patch.multiple(fixture, STOCK_POLICIES=("append",), observe_stock_delivery=observe_delivery,
-                        QuietHandler=core.ObservedModel, stock_model_reply=partial(model_reply, case=args.case),
-                        verify_stock_client=partial(check, case=args.case, model_times=measure)), TemporaryDirectory() as folder:
+    measure = None if managed else ModelTimes(mixed=args.case in MIXED_CASES)
+    if args.case == "ttl-agent":
+        reply, check_client = agent_cache_reply, partial(check_agent_cache, cache_ttl=args.cache_ttl)
+    elif managed:
+        bash = args.case == "ttl-bash"
+        reply = partial(default_opus_reply, bash=bash)
+        check_client = partial(check_default_opus, cache_ttl=args.cache_ttl, bash=bash)
+    else:
+        reply = partial(model_reply, case=args.case)
+        check_client = partial(check, case=args.case, model_times=measure)
+    observe = observe_stock_proxy if managed else observe_delivery
+    with patch.multiple(fixture, STOCK_POLICIES=("append",), observe_stock_delivery=observe,
+                        QuietHandler=core.ObservedModel, stock_model_reply=reply,
+                        verify_stock_client=check_client), TemporaryDirectory() as folder:
         report = fixture.verify(args.gateway, args.sender, Path(folder), installed_runtime=True, stock_client=True,
-                                trace_startup=True, failure_boundaries=True, model_stream_probe=measure)
+                                trace_startup=True, failure_boundaries=True, model_stream_probe=measure,
+                                history_cache_ttl=args.cache_ttl if managed and args.case != "ttl-agent" else None,
+                                stock_managed_policy=install_stock_policy if managed else None)
     assert digests() == before
     print(json.dumps({**report, "cli_versions": versions, "installed_file_sha256": before},
                      ensure_ascii=False, indent=2))

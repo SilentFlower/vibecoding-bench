@@ -471,7 +471,6 @@ class ColdHistoryTests(TestCase):
         self.assertEqual(plan.history[0]["content"][0]["cache_control"]["ttl"], "1h")
         self.assertNotEqual(plan.receipt_boundary(), ColdHistory.from_request(body).receipt_boundary())
         self.assertNotEqual(plan.receipt_boundary(), ColdHistory.from_request(forced, cache_ttl="5m").receipt_boundary())
-        self.assertIsNone(ColdHistory.from_request(self.body, cache_ttl="5m"))
         for ttl in ("off", "5m", "1h"):
             signed = ColdHistory.from_request(body, cache_ttl=ttl)
             boundary = signed.receipt_boundary()
@@ -483,6 +482,31 @@ class ColdHistoryTests(TestCase):
             self.assertEqual(plan.import_session(config, work, native_id), native_id)
             path = _resume_path(stack, config, work, native_id, required=True)
             self.assertEqual(json.loads(path.read_bytes().splitlines()[0])["message"], forced["messages"][0])
+
+    def test_unmarked_text_allows_the_cli_to_place_cache(self):
+        """普通 Messages 单文本首轮和历史均交由 CLI 选点。@return 无。"""
+        first = {"model": self.body["model"], "max_tokens": 64,
+                 "messages": [{"role": "user", "content": "首轮单文本"}]}
+        for body in (first, self.body):
+            for options in (None, {}):
+                for ttl in ("off", "5m", "1h"):
+                    with self.subTest(previous_messages=len(body["messages"]) - 1, options=options, ttl=ttl):
+                        plan = ColdHistory.from_request(body, cache_ttl=ttl, direct_options=options)
+                        self.assertEqual(plan.cache_ttl, ttl)
+                        self.assertFalse(plan.explicit_cache())
+                        recovered = ColdHistory.from_receipt_boundary(body, plan.receipt_boundary(), direct_options=options)
+                        self.assertEqual(recovered, plan)
+
+    def test_native_child_uses_the_same_ttl_and_accepts_omitted_thinking_display(self):
+        """原版子代理可用三档缓存并保留其思考显示形状。@return 无。"""
+        body = {**self.body, "tools": [], "messages": self.body["messages"][-1:],
+                "thinking": {"type": "adaptive", "display": "omitted"},
+                "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]}}
+        for ttl in ("off", "5m", "1h"):
+            with self.subTest(ttl=ttl):
+                plan = ColdHistory.from_cc(body, cache_ttl=ttl, direct_options={})
+                self.assertEqual((plan.cache_ttl, plan.thinking), (ttl, body["thinking"]))
+                self.assertFalse(plan.explicit_cache())
 
     def test_preserves_completed_tool_result_text_blocks(self):
         """导入旧工具结果的文本块顺序及配对，扩展块沿原入口合同。@return 无。"""

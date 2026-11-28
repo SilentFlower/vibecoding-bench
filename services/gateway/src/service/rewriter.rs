@@ -1358,13 +1358,20 @@ impl CacheControlTtlRewrite {
     /// @param raw settings 中保存的原始字符串。
     /// @return 解析成功返回枚举值,非法值返回业务错误。
     pub fn parse(raw: &str) -> Result<Self, AppError> {
+        Self::parse_setting("cache_control_ttl_rewrite", raw)
+    }
+
+    /// 按具体设置键校验缓存时长。
+    /// @param key 提示中的设置键。
+    /// @param raw 原始字符串。
+    /// @return 解析后的时长或字段错误。
+    pub(crate) fn parse_setting(key: &str, raw: &str) -> Result<Self, AppError> {
         match raw.trim() {
             "off" => Ok(Self::Off),
             "5m" => Ok(Self::FiveMinutes),
             "1h" => Ok(Self::OneHour),
             other => Err(AppError::BadRequest(format!(
-                "'cache_control_ttl_rewrite' 必须是 off、5m 或 1h,当前值: {}",
-                other
+                "'{key}' 必须是 off、5m 或 1h,当前值: {other}"
             ))),
         }
     }

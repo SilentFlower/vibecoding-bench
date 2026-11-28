@@ -27,16 +27,17 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from runtime_files import atomic_text
+from tui_cache_policy import model_body
 from tui_capacity import TuiCapacity, TuiCapacityError
 from tui_cold_history import (
     ColdHistory, MCP_PREFIX, MCP_SERVER, SIGNED_THINKING_TYPES, equivalent_auto_tool_choices, tool_result_has_cache_marker,
-    direct_input_rejection, tool_result_has_images, tool_result_has_text_blocks, tool_result_is_empty,
+    direct_input_rejection, native_dialogue, tool_result_has_images, tool_result_has_text_blocks, tool_result_is_empty,
 )
 from tui_direct import DirectModel, DirectRejected
 from tui_reconnect import ReceiptCheckpoints, digest
 from tui_input_policy import (
     CONTEXT_BETA, SYSTEM_CLEAR_AT_BETA, SYSTEM_EFFORT_BETA, InputRejection,
-    custom_tool_type, direct_model_options, legacy_custom_tool_lists, native_input, ordinary_custom_tool,
+    custom_tool_type, direct_model_options, legacy_custom_tool_lists, native_input,
 )
 from tui_messages import (
     BODY_LIMIT,
@@ -527,9 +528,13 @@ class _Actor:
                     elif plan is not None and thinking.get("type") == "enabled":
                         env["CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING"] = "1"
                         env["MAX_THINKING_TOKENS"] = str(thinking["budget_tokens"])
-                    if launch_plan is not None and launch_plan.explicit_cache():
-                        # CLI 的自动断点会与客户前缀同时出现，还可能改变 TTL 顺序。
-                        env["DISABLE_PROMPT_CACHING"] = "1"
+                    if launch_plan is not None:
+                        if launch_plan.explicit_cache():
+                            # 已声明的断点直接随历史或工具传递，停用自动布点以保留位置及 TTL 顺序。
+                            env["DISABLE_PROMPT_CACHING"] = "1"
+                        if launch_plan.cache_ttl != "off":
+                            # 每个外部子代理有自己的 CLI 主步骤，也从本轮预留读取缓存时长。
+                            env["CLAUDE_CODE_PROMPT_CACHE_TTL"] = launch_plan.cache_ttl
                     self.process = self.driver.launcher.launch_session(
                         self.reservation,
                         command,
@@ -679,7 +684,7 @@ class _Actor:
                 self.expected = None
                 self.wait_until = None
                 if self.claim.direct_options:
-                    return {"modelOptions": self.claim.direct_options}
+                    return {"modelOptions": self.claim.direct_options, "modelBetas": self.claim.model_betas}
             elif path == "/end":
                 if (
                     self.step is None
@@ -852,8 +857,8 @@ class _Actor:
         rows = body.get("messages")
         if not isinstance(rows, list) or not rows or not isinstance(rows[-1], dict):
             return False
-        content = rows[-1].get("content")
-        if not isinstance(content, list):
+        native_messages = "messages" in handle.direct_options
+        if not native_messages and not isinstance(rows[-1].get("content"), list):
             return False
         if handle.kind == "continuation":
             _, results = split_reply(rows)
@@ -872,6 +877,9 @@ class _Actor:
                    and block.get("tool_use_id") in expected_ids]
             if set(ids) != expected_ids or len(ids) != len(expected_ids):
                 return False
+        if native_messages:
+            # PTY 须已消费原提示。出站许可另逐项比较本轮冻结的完整协议消息。
+            return self.prompt is None
         # 2.1.293 在新轮或恢复后都只用最近用户输入及紧随的系统行认领本次许可。
         last_user = next(
             (
@@ -1325,6 +1333,20 @@ def _receipt_request(body, reservation, *, cache_ttl=None, previous=None):
     return request
 
 
+def _native_provider_options(body, policy, cache_ttl):
+    # 用外层的原名、角色和工具回执构造本轮业务字段，账户认证和计费封口仍由官方引擎生成。
+    effective = model_body(body, {**(policy or {"sub2api": False, "adaptive": False}), "ttl": cache_ttl}, native=True)
+    fields = ("messages", "thinking", "output_config", "context_management", "safeguards", "cache_control", "max_tokens")
+    return {"tools": effective.get("tools", []), **{key: effective[key] for key in fields if key in effective}}
+
+
+def _native_model_betas(options):
+    # 分类器由外层客户端启用，内层 CLI 只在本轮补齐它对应的原生能力头。
+    return ["dangerous-tool-use-2026-09-03"] if any(
+        rule.get("type") == "dangerous_tool_use" for rule in options.get("safeguards", ())
+    ) else []
+
+
 class _Reserved:
     """账号内只准单次提交的交互预留。"""
 
@@ -1343,9 +1365,10 @@ class _Reserved:
         self.model_header_policy = reservation.get("model_header_policy") == 1
         is_native = native_input(body, reservation.get("input_format"))
         self.direct_options = dict(direct_options or {})
+        self.model_betas = []
         if actor.direct is not None and actor.cold_history is not None and actor.cold_history.native_cc:
-            # 外层 CC 客户端按模型给出的原名执行工具。让内层引擎用相同声明签发请求。
-            self.direct_options["tools"] = self.tools
+            self.direct_options.update(_native_provider_options(body, reservation.get("body_policy"), actor.cold_history.cache_ttl))
+            self.model_betas = _native_model_betas(self.direct_options)
         elif not is_native and (choice := self.direct_options.get("tool_choice")) and choice["type"] == "tool":
             self.direct_options["tool_choice"] = {**choice, "name": MCP_PREFIX + choice["name"]}
         if actor.direct is not None and actor.cold_history is not None:
@@ -1754,6 +1777,8 @@ class SessionDriver:
         input_format = reservation.get("input_format")
         is_native = native_input(body, input_format)
         direct_options = direct_model_options(body, native=is_native) if self.direct_mode else None
+        if self.direct_mode and is_native and native_dialogue(body) is None:
+            raise InputRejection(direct_input_rejection(body["messages"], native_cc=True))
         # 在认领工具回执之前检查退避期，等待结束后客户端仍能将回执交还原进程。
         check_wait = getattr(self.launcher, "check_provider_backoff", None)
         if check_wait is not None:
@@ -1914,9 +1939,7 @@ class SessionDriver:
                     if self.direct_mode and any(answer.get("is_error") is True and tool_result_has_images(answer)
                                                 for answer in answers.values()):
                         raise InputRejection("direct_error_result_image_unsupported")
-                    if actor.cold_history is not None and actor.cold_history.native_cc and (
-                        not is_native or not all(ordinary_custom_tool(tool) for tool in body.get("tools", []))
-                    ):
+                    if actor.cold_history is not None and actor.cold_history.native_cc and not is_native:
                         raise InputRejection("unsupported_parameter")
                     if actor.cold_history is not None and not actor.cold_history.native_cc:
                         prompt_index = len(actor.cold_history.history) + 1

@@ -250,6 +250,35 @@ Bash 在第 43 秒结束时跨过两次分段等待，第三次查询立即获�
 - 显式 `null`、非直接调用来源、工具 ID、名称、执行参数或签名发生变化时，沿原错误路径拒绝。省略工具输入中的同名业务字段仍属于参数变化。
 - `test_tool_receipts_allow_missing_direct_caller_only` 核对正反例。公开接口验收分别使用显式和缺省会话 ID，回填并行工具组并继续下一轮，核对每次成功回填的单次模型提交、工具 ID 及缓存断点。`test_cli_groups_interleaved_read_and_glob_text_before_its_receipts` 核对文本与工具归并的活跃及持久快照，`verify_tui_installed_direct_stock.py --case mixed-interleaved` 验收真实客户端回传。
 
+## 原版 Claude Code 默认工具和消息级控制
+
+### 1. 适用范围
+
+拥有受管 OAuth 账号和 V2 直发许可的原版 Claude Code Messages 首轮与工具续轮。
+
+### 2. 接口
+
+公开 `POST /v1/messages` 沿用原有格式。交互 Mod 的认证私有 `POST /begin` 回执提供本步骤的 `modelOptions` 和 `modelBetas`，与原发送许可关联。
+
+### 3. 协议
+
+- 终端导入从已核验的 `messages` 提取可交互对话。官方引擎出站使用冻结的完整消息、工具原名与 schema，以及本轮请求提供的 `thinking`、`output_config`、`context_management`、`safeguards`、`cache_control` 和 `max_tokens`。官方引擎生成认证、会话归属和计费封口。
+- 主会话复用 `cache_control_ttl_rewrite`，V2 原生子代理独立使用 `subagent_cache_control_ttl_rewrite`。网关按原版 CLI 的 `x-claude-code-agent-id` 选用子代理值，子代理仍须通过既有父会话与派发许可校验。`off` 采用 CLI 默认缓存并保留调用方的 TTL。`5m` 和 `1h` 作为 `CLAUDE_CODE_PROMPT_CACHE_TTL` 传入实际发送的独立 CLI，同时应用于协议已有的直接断点。官方 CLI 可用缺省 `ttl` 表示五分钟。
+- 普通 Messages 单文本和原生请求均允许无历史断点的首轮，由 CLI 生成断点并沿原账号代理出站。`ColdHistory.from_request` 无需额外提供方参数即可接受该形状。历史或工具已有显式断点时，使用 `DISABLE_PROMPT_CACHING` 保留原位置，保留嵌套工具结果的独立缓存字段。工具续轮沿用原会话冻结的 TTL。独立新子代理读取它自己的预留设置。
+- 收到 `dangerous_tool_use` 分类器声明时，受管 Mod 通过官方引擎支持的 `ANTHROPIC_BETAS` 补齐本轮能力。Mod 结束本轮时恢复环境覆盖。每个直发许可确认一次冻结字段和响应。
+
+### 4. 校验与错误
+
+未知消息级控制在准入阶段拒绝。变更原工具 ID 或重复认领沿原回执错误返回。模型生成的文本始终按文本交付。
+
+### 5. 场景
+
+默认 Opus 的最后一行可携带 `system` 和 `effort: xhigh`。外层子代理可用 `thinking.display=omitted` 和保留全部思考的 `context_management`。模型发出结构化 `tool_use` 后，外部官方客户端执行工具，并在下一次请求携带原 ID 的 `tool_result`。带有 `<invoke>` 外观的普通文本保持原样。
+
+### 6. 验收
+
+`test_native_default_opus_keeps_tools_and_system_controls_with_forced_ttl` 核对首轮与 TTL。`verify_tui_installed_direct_stock.py` 的 `--case ttl-bash` 逐档核对两套官方 CLI、一次 Bash 执行、同 ID 回执、设置变更期间的原轮 TTL、无断点首轮与已有显式断点。`--case ttl-agent` 分别一次保存主 1h／子 5m、主 5m／子 1h、双默认，在设置保持不变的情况下核对主轮、子轮、原 ID 父续轮和 TLS 实收断点。两个场景分别传入 `--cache-ttl off`、`--cache-ttl 5m` 与 `--cache-ttl 1h`。
+
 ## Scenario: US 宿主管理工具继承既有口令例外
 
 ### 1. Scope / Trigger

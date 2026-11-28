@@ -193,13 +193,33 @@ export const settingsGroups:SettingsGroup[] = [
           },
           {
             "key": "cache_control_ttl_rewrite",
-            "label": "cache_control.ttl",
+            "label": "缓存 TTL（主会话）",
             "kind": "select",
-            "help": "关闭时保留客户端提交的 TTL。",
+            "help": "默认沿用客户端 TTL 和 Claude CLI 的原生缓存。指定时长用于主会话的已有断点和自动缓存。",
             "options": [
               [
                 "off",
-                "关闭"
+                "默认（原生）"
+              ],
+              [
+                "5m",
+                "5 分钟"
+              ],
+              [
+                "1h",
+                "1 小时"
+              ]
+            ]
+          },
+          {
+            "key": "subagent_cache_control_ttl_rewrite",
+            "label": "缓存 TTL（子代理）",
+            "kind": "select",
+            "help": "用于 V2 中由原版 Claude 客户端启动的子代理。默认沿用原生缓存。",
+            "options": [
+              [
+                "off",
+                "默认（原生）"
               ],
               [
                 "5m",

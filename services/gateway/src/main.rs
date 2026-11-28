@@ -103,6 +103,10 @@ async fn main() {
         .ensure_native_message_cache_defaults()
         .await
         .expect("初始化原生消息缓存默认配置失败");
+    settings_store
+        .ensure_subagent_cache_ttl()
+        .await
+        .expect("初始化子代理缓存时长失败");
     let prime_log_store = Arc::new(store::prime_log_store::PrimeLogStore::new(pool.clone()));
     let usage_store = Arc::new(store::usage_store::UsageStore::new(pool.clone()));
     let capture_root = if driver == "sqlite" {

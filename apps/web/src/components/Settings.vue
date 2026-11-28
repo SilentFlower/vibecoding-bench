@@ -76,8 +76,9 @@ const passthroughShell = ref(false);
 const passthroughOsVersion = ref(false);
 const passthroughWorkingDir = ref(true);
 
-/** Anthropic cache_control TTL 改写模式 */
+/** 主会话和 V2 原生子代理的提示缓存时长。 */
 const cacheControlTtlRewrite = ref<'off' | '5m' | '1h'>('off');
+const subagentCacheControlTtlRewrite = ref<'off' | '5m' | '1h'>('off');
 
 /** Claude Code messages 缓存断点改写模式 */
 const messageCacheControlRewrite = ref<'off' | 'sub2api'>('off');
@@ -523,8 +524,10 @@ async function loadSettings() {
     passthroughShell.value = (data.passthrough_shell ?? 'false') === 'true';
     passthroughOsVersion.value = (data.passthrough_os_version ?? 'false') === 'true';
     passthroughWorkingDir.value = (data.passthrough_working_dir ?? 'true') === 'true';
-    const ttlRewrite = data.cache_control_ttl_rewrite ?? 'off';
+    const ttlRewrite = data.cache_control_ttl_rewrite?.trim();
     cacheControlTtlRewrite.value = ttlRewrite === '5m' || ttlRewrite === '1h' ? ttlRewrite : 'off';
+    const subagentTtl = data.subagent_cache_control_ttl_rewrite?.trim();
+    subagentCacheControlTtlRewrite.value = subagentTtl === '5m' || subagentTtl === '1h' ? subagentTtl : 'off';
     const messageCacheRewrite = data.message_cache_control_rewrite ?? 'off';
     messageCacheControlRewrite.value = messageCacheRewrite === 'sub2api' ? 'sub2api' : 'off';
     messageBodyOrderFingerprintEnabled.value = (data.message_body_order_fingerprint_enabled ?? 'true') === 'true';
@@ -720,6 +723,7 @@ const fieldBindings: Record<string, {get: () => string;set: (value: string) => v
   passthrough_os_version: { get: () => formString(passthroughOsVersion.value ? 'true' : 'false'), set: value => { passthroughOsVersion.value = value === 'true'; } },
   passthrough_working_dir: { get: () => formString(passthroughWorkingDir.value ? 'true' : 'false'), set: value => { passthroughWorkingDir.value = value === 'true'; } },
   cache_control_ttl_rewrite: { get: () => formString(cacheControlTtlRewrite.value), set: value => { cacheControlTtlRewrite.value = value as typeof cacheControlTtlRewrite.value; } },
+  subagent_cache_control_ttl_rewrite: { get: () => formString(subagentCacheControlTtlRewrite.value), set: value => { subagentCacheControlTtlRewrite.value = value as typeof subagentCacheControlTtlRewrite.value; } },
   message_cache_control_rewrite: { get: () => formString(messageCacheControlRewrite.value), set: value => { messageCacheControlRewrite.value = value as typeof messageCacheControlRewrite.value; } },
   message_body_order_fingerprint_enabled: { get: () => formString(messageBodyOrderFingerprintEnabled.value ? 'true' : 'false'), set: value => { messageBodyOrderFingerprintEnabled.value = value === 'true'; } },
   message_top_field_filter_enabled: { get: () => formString(messageTopFieldFilterEnabled.value ? 'true' : 'false'), set: value => { messageTopFieldFilterEnabled.value = value === 'true'; } },

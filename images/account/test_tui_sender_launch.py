@@ -85,6 +85,16 @@ class ManagedOAuthTests(TestCase):
                 self.assertEqual(environment['ANTHROPIC_BASE_URL'], launch.ACCOUNT_ORIGIN)
                 self.assertEqual(environment['FLOWER_TUI_DIRECT_REQUIRED'], '1')
                 self.assertNotIn('CLAUDE_CODE_OAUTH_TOKEN', environment)
+                self.assertNotIn('CLAUDE_CODE_PROMPT_CACHE_TTL', environment)
+                self.assertNotIn('DISABLE_PROMPT_CACHING', environment)
+                for ttl in ('5m', '1h'):
+                    sent = {**options, 'environment': {'CLAUDE_CODE_PROMPT_CACHE_TTL': ttl,
+                                                       'FORCE_PROMPT_CACHING_5M': '1'}}
+                    launch.launch_session(binding, command, oauth_file=True, **sent)
+                    environment = workspace.call_args.kwargs['environment']
+                    self.assertEqual(environment['CLAUDE_CODE_PROMPT_CACHE_TTL'], ttl)
+                    self.assertNotIn('FORCE_PROMPT_CACHING_5M', environment)
+                    self.assertNotIn('DISABLE_PROMPT_CACHING', environment)
                 workspace.reset_mock()
                 with patch.dict(os.environ, {'V3_TUI_DIRECT': '0'}):
                     self.assertFalse(launch.account_ready())

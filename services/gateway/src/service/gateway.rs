@@ -102,9 +102,10 @@ use crate::store::cache::CacheStore;
 use crate::store::diagnostics_store::DiagnosticsStore;
 use crate::store::settings_store::DEFAULT_NATIVE_IDLE_TIMEOUT_SECS;
 use crate::store::settings_store::{
-    DEFAULT_ALLOW_SYSTEM_ROLE_MODELS, DEFAULT_BOOTSTRAP_ADDITIONAL_MODEL_OPTIONS,
-    DEFAULT_BOOTSTRAP_MODEL_OPTIONS_MODE, DEFAULT_CACHE_CONTROL_TTL_REWRITE,
-    DEFAULT_CLAUDE_CODE_CONTEXT_SANITIZER_MODE, DEFAULT_CLAUDE_CODE_PROFILE_SELECTION_MODE_SETTING,
+    CACHE_CONTROL_TTL_REWRITE_KEY, DEFAULT_ALLOW_SYSTEM_ROLE_MODELS,
+    DEFAULT_BOOTSTRAP_ADDITIONAL_MODEL_OPTIONS, DEFAULT_BOOTSTRAP_MODEL_OPTIONS_MODE,
+    DEFAULT_CACHE_CONTROL_TTL_REWRITE, DEFAULT_CLAUDE_CODE_CONTEXT_SANITIZER_MODE,
+    DEFAULT_CLAUDE_CODE_PROFILE_SELECTION_MODE_SETTING,
     DEFAULT_CLAUDE_CODE_VERSION_PROFILE_SETTING, DEFAULT_FABLE_STICKY_QUOTA_FALLBACK_ENABLED,
     DEFAULT_FABLE_WEEKLY_USAGE_LIMIT_PERCENT, DEFAULT_INTERCEPT_ASSISTANT_PREFILL_ENABLED,
     DEFAULT_INTERCEPT_ASSISTANT_PREFILL_MODELS, DEFAULT_INTERCEPT_AUTO_MODE_CLASSIFIER_STAGE1_MODE,
@@ -124,7 +125,8 @@ use crate::store::settings_store::{
     DEFAULT_SESSION_HELLO_PROBE_STRICT, DEFAULT_SESSION_HELLO_PROBE_SUCCESS_TTL_SECS,
     DEFAULT_SESSION_HELLO_PROBE_TIMEOUT_SECS, DEFAULT_STREAM_KEEPALIVE_ENABLED,
     DEFAULT_STREAM_KEEPALIVE_INTERVAL_SECS, DEFAULT_STREAM_UPSTREAM_IDLE_TIMEOUT_SECS,
-    SettingsStore, normalize_message_top_field_filter_enabled,
+    SUBAGENT_CACHE_CONTROL_TTL_REWRITE_KEY, SettingsStore,
+    normalize_message_top_field_filter_enabled,
 };
 use crate::store::usage_store::UsageStore;
 use crate::tlsfp::{
@@ -644,6 +646,12 @@ struct AccessProfileConfig {
     selection: ClaudeCodeProfileSelectionConfig,
 }
 
+/// 批量保存的主会话与子代理缓存时长从同一快照发布。
+struct CacheControlTtls {
+    main: CacheControlTtlRewrite,
+    subagent: CacheControlTtlRewrite,
+}
+
 pub struct GatewayService {
     tui_reconnects: Reconnects,
     native_signature_repairs: NativeSignatureRepairs,
@@ -659,7 +667,7 @@ pub struct GatewayService {
     system_role_models: RwLock<Vec<String>>,
     access_profile_config: RwLock<AccessProfileConfig>,
     env_passthrough: RwLock<EnvPassthrough>,
-    cache_control_ttl_rewrite: RwLock<CacheControlTtlRewrite>,
+    cache_control_ttls: RwLock<CacheControlTtls>,
     message_cache_control_rewrite: RwLock<MessageCacheControlRewrite>,
     message_body_order_fingerprint_enabled: RwLock<bool>,
     message_top_field_filter_enabled: RwLock<bool>,
@@ -753,7 +761,7 @@ impl GatewayService {
                 selection: ClaudeCodeProfileSelectionConfig::default(),
             }),
             env_passthrough: RwLock::new(default_env_passthrough()),
-            cache_control_ttl_rewrite: RwLock::new(default_cache_control_ttl_rewrite()),
+            cache_control_ttls: RwLock::new(default_cache_control_ttls()),
             message_cache_control_rewrite: RwLock::new(default_message_cache_control_rewrite()),
             message_body_order_fingerprint_enabled: RwLock::new(
                 default_message_body_order_fingerprint_enabled(),
@@ -1071,20 +1079,24 @@ impl GatewayService {
         Ok(())
     }
 
-    /// 从全局设置刷新 Anthropic cache_control TTL 改写模式。
+    /// 从同一个已提交的设置快照刷新主会话和子代理 TTL。
     ///
     /// 与环境透传开关一样缓存到内存,避免每次 `/v1/messages` 转发都查询 settings 表。
     ///
     /// @return 刷新成功返回 `Ok(())`,读取 settings 或解析枚举失败时返回业务错误。
     pub async fn reload_cache_control_ttl_rewrite(&self) -> Result<(), AppError> {
-        let raw = self
-            .settings_store
-            .get_value(
-                "cache_control_ttl_rewrite",
-                DEFAULT_CACHE_CONTROL_TTL_REWRITE,
-            )
-            .await?;
-        *self.cache_control_ttl_rewrite.write().await = CacheControlTtlRewrite::parse(&raw)?;
+        let mut current = self.cache_control_ttls.write().await;
+        let settings = self.settings_store.get_all().await?;
+        let parse = |key| {
+            let raw = settings
+                .get(key)
+                .map_or(DEFAULT_CACHE_CONTROL_TTL_REWRITE, String::as_str);
+            CacheControlTtlRewrite::parse_setting(key, raw)
+        };
+        *current = CacheControlTtls {
+            main: parse(CACHE_CONTROL_TTL_REWRITE_KEY)?,
+            subagent: parse(SUBAGENT_CACHE_CONTROL_TTL_REWRITE_KEY)?,
+        };
         Ok(())
     }
 
@@ -1564,6 +1576,14 @@ impl GatewayService {
     #[cfg(test)]
     pub(crate) async fn message_cache_mode_for_test(&self) -> MessageCacheControlRewrite {
         *self.message_cache_control_rewrite.read().await
+    }
+
+    /// 读取测试使用的主会话与子代理生效时长。
+    /// @return 同一热加载快照的两个设置字符串。
+    #[cfg(test)]
+    pub(crate) async fn cache_control_ttls_for_test(&self) -> (&'static str, &'static str) {
+        let current = self.cache_control_ttls.read().await;
+        (current.main.as_str(), current.subagent.as_str())
     }
 
     /// 返回测试使用的后台状态分类请求处理模式。
@@ -2423,17 +2443,18 @@ impl GatewayService {
             None
         };
         let native_title = auxiliary_session_prefix == Some(TITLE_SESSION_PREFIX);
+        let tui_subagent = client_type == ClientType::ClaudeCode
+            && runtime_transport::tui_agent_header(&native_header_map)
+                .is_ok_and(|hint| hint.is_some());
         let summary = if method == "POST"
             && path == "/v1/messages"
-            && client_type == ClientType::ClaudeCode
+            && tui_subagent
             && runtime_transport::tui_runtime_configured()
             && let (Some(principal), Some(session)) = (api_token, original_session)
             && !session.starts_with(SERVER_SESSION_PREFIX)
             && body_map["model"].is_string()
             && body_map.get("stream").is_none_or(|v| v.is_boolean())
             && let Some((_, ids)) = super::agent_summary::messages_summary(&body_map)
-            && runtime_transport::tui_agent_header(&native_header_map)
-                .is_ok_and(|hint| hint.is_some())
             && let Some(owner) = summary_account(
                 &self.account_svc.tui_database(),
                 principal.id,
@@ -2447,7 +2468,14 @@ impl GatewayService {
             None
         };
         let native_message_cache = *self.message_cache_control_rewrite.read().await;
-        let tui_cache_ttl = *self.cache_control_ttl_rewrite.read().await;
+        let tui_cache_ttl = {
+            let modes = self.cache_control_ttls.read().await;
+            if tui_subagent {
+                modes.subagent
+            } else {
+                modes.main
+            }
+        };
         let native_disabled_thinking = self.disabled_thinking_rewrite.read().await.clone();
         let body_policy = runtime_transport::TuiBodyPolicy::new(
             native_message_cache,
@@ -3589,7 +3617,7 @@ impl GatewayService {
             );
             // 读取缓存的环境透传开关(内存 RwLock,不查库)
             let env_pt = *self.env_passthrough.read().await;
-            let cache_ttl = *self.cache_control_ttl_rewrite.read().await;
+            let cache_ttl = self.cache_control_ttls.read().await.main;
             let message_cache = *self.message_cache_control_rewrite.read().await;
             let message_body_order_fingerprint_enabled =
                 *self.message_body_order_fingerprint_enabled.read().await;
@@ -5283,7 +5311,7 @@ impl GatewayService {
         let cache_ttl = if let Some(retry) = oauth_retry.as_ref() {
             retry.first.cache_ttl
         } else {
-            *self.cache_control_ttl_rewrite.read().await
+            self.cache_control_ttls.read().await.main
         };
         let submission = NativeSubmission {
             source_version: NativeSourceVersion::Cc293,
@@ -8829,10 +8857,14 @@ fn default_env_passthrough() -> EnvPassthrough {
     }
 }
 
-/// 构造 cache_control TTL 改写模式初始值(reload 之前的兜底,与设置默认值保持一致)。
-fn default_cache_control_ttl_rewrite() -> CacheControlTtlRewrite {
-    CacheControlTtlRewrite::parse(DEFAULT_CACHE_CONTROL_TTL_REWRITE)
-        .expect("默认 cache_control TTL 改写模式必须合法")
+/// 构造主会话及子代理的缓存时长初始值。
+fn default_cache_control_ttls() -> CacheControlTtls {
+    let default = CacheControlTtlRewrite::parse(DEFAULT_CACHE_CONTROL_TTL_REWRITE)
+        .expect("默认 cache_control TTL 改写模式必须合法");
+    CacheControlTtls {
+        main: default,
+        subagent: default,
+    }
 }
 
 /// 构造 messages cache_control 改写模式初始值(reload 之前的兜底,与设置默认值保持一致)。
@@ -12482,7 +12514,7 @@ mod tests {
         let receipts = service.account_svc.tui_database();
         let reconnects = service.tui_reconnects.clone();
         let cache_layout = *service.message_cache_control_rewrite.read().await;
-        let cache_ttl = *service.cache_control_ttl_rewrite.read().await;
+        let cache_ttl = service.cache_control_ttls.read().await.main;
         let (router, token) = authenticated_gateway_router(Arc::new(service)).await;
         let client = Client::builder().no_proxy().build().unwrap();
         let observations = format!("{}/observations", std::env::var("V3_RUNTIME_URL").unwrap());

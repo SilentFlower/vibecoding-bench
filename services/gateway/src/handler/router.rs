@@ -70,9 +70,9 @@ use crate::service::version_profile::{
 };
 use crate::store::prime_log_store::PrimeLogStore;
 use crate::store::settings_store::{
-    DEFAULT_BOOTSTRAP_ADDITIONAL_MODEL_OPTIONS, DEFAULT_BOOTSTRAP_MODEL_OPTIONS_MODE,
-    DEFAULT_CACHE_CONTROL_TTL_REWRITE, DEFAULT_CLAUDE_CODE_CONTEXT_SANITIZER_MODE,
-    DEFAULT_CLAUDE_CODE_PROFILE_SELECTION_MODE_SETTING,
+    CACHE_CONTROL_TTL_REWRITE_KEY, DEFAULT_BOOTSTRAP_ADDITIONAL_MODEL_OPTIONS,
+    DEFAULT_BOOTSTRAP_MODEL_OPTIONS_MODE, DEFAULT_CACHE_CONTROL_TTL_REWRITE,
+    DEFAULT_CLAUDE_CODE_CONTEXT_SANITIZER_MODE, DEFAULT_CLAUDE_CODE_PROFILE_SELECTION_MODE_SETTING,
     DEFAULT_CLAUDE_CODE_VERSION_PROFILE_SETTING, DEFAULT_FABLE_STICKY_QUOTA_FALLBACK_ENABLED,
     DEFAULT_FABLE_WEEKLY_USAGE_LIMIT_PERCENT, DEFAULT_INTERCEPT_ASSISTANT_PREFILL_ENABLED,
     DEFAULT_INTERCEPT_ASSISTANT_PREFILL_MODELS, DEFAULT_INTERCEPT_AUTO_MODE_CLASSIFIER_STAGE1_MODE,
@@ -90,8 +90,8 @@ use crate::store::settings_store::{
     DEFAULT_SESSION_HELLO_PROBE_FAILURE_COOLDOWN_SECS, DEFAULT_SESSION_HELLO_PROBE_STRICT,
     DEFAULT_SESSION_HELLO_PROBE_SUCCESS_TTL_SECS, DEFAULT_SESSION_HELLO_PROBE_TIMEOUT_SECS,
     DEFAULT_STREAM_KEEPALIVE_ENABLED, DEFAULT_STREAM_KEEPALIVE_INTERVAL_SECS,
-    DEFAULT_STREAM_UPSTREAM_IDLE_TIMEOUT_SECS, SettingsStore,
-    normalize_message_top_field_filter_enabled,
+    DEFAULT_STREAM_UPSTREAM_IDLE_TIMEOUT_SECS, SUBAGENT_CACHE_CONTROL_TTL_REWRITE_KEY,
+    SettingsStore, normalize_message_top_field_filter_enabled,
 };
 use crate::store::settings_store::{OBSOLETE_SCHEDULING_KEYS, V3_SCHEDULING_DEFAULTS};
 use crate::store::token_store::TokenStore;
@@ -2725,9 +2725,14 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<serde_json::
         .or_insert_with(|| {
             crate::store::settings_store::DEFAULT_PASSTHROUGH_WORKING_DIR.to_string()
         });
-    settings
-        .entry("cache_control_ttl_rewrite".into())
-        .or_insert_with(|| DEFAULT_CACHE_CONTROL_TTL_REWRITE.to_string());
+    for key in [
+        CACHE_CONTROL_TTL_REWRITE_KEY,
+        SUBAGENT_CACHE_CONTROL_TTL_REWRITE_KEY,
+    ] {
+        settings
+            .entry(key.into())
+            .or_insert_with(|| DEFAULT_CACHE_CONTROL_TTL_REWRITE.into());
+    }
     let message_cache = settings
         .entry("message_cache_control_rewrite".into())
         .or_insert_with(|| DEFAULT_MESSAGE_CACHE_CONTROL_REWRITE.to_string());
@@ -2960,8 +2965,16 @@ async fn update_settings(
             }
         }
     }
-    if let Some(val) = body.get("cache_control_ttl_rewrite") {
-        CacheControlTtlRewrite::parse(val)?;
+    let ttl_keys = [
+        CACHE_CONTROL_TTL_REWRITE_KEY,
+        SUBAGENT_CACHE_CONTROL_TTL_REWRITE_KEY,
+    ];
+    for key in ttl_keys {
+        if let Some(value) = body.get_mut(key) {
+            *value = CacheControlTtlRewrite::parse_setting(key, value)?
+                .as_str()
+                .into();
+        }
     }
     if let Some(val) = body.get("request_diagnostics_log_mode") {
         if RequestLogMode::parse(val).is_none() {
@@ -3102,7 +3115,7 @@ async fn update_settings(
     {
         state.gateway_svc.reload_env_passthrough().await?;
     }
-    if body.contains_key("cache_control_ttl_rewrite") {
+    if ttl_keys.iter().any(|key| body.contains_key(*key)) {
         state.gateway_svc.reload_cache_control_ttl_rewrite().await?;
     }
     if body.contains_key("message_cache_control_rewrite") {
@@ -3470,8 +3483,10 @@ mod tests {
     use crate::store::memory::MemoryStore;
     use crate::store::prime_log_store::PrimeLogStore;
     use crate::store::scheduling_store::SchedulingStore;
-    use crate::store::settings_store::OBSOLETE_SCHEDULING_KEYS;
-    use crate::store::settings_store::SettingsStore;
+    use crate::store::settings_store::{
+        CACHE_CONTROL_TTL_REWRITE_KEY, OBSOLETE_SCHEDULING_KEYS,
+        SUBAGENT_CACHE_CONTROL_TTL_REWRITE_KEY, SettingsStore,
+    };
     use crate::store::token_store::TokenStore;
     use crate::store::usage_store::UsageStore;
     use axum::Router;
@@ -5525,6 +5540,70 @@ mod tests {
             account_admin_json(&app, Method::GET, "/admin/settings", Value::Null).await;
         assert_eq!(response["message_cache_control_rewrite"], "off");
         assert_eq!(gateway.message_cache_mode_for_test().await.as_str(), "off");
+    }
+
+    /// 核对 TTL 两字段的存量承接、独立保存、热刷新和无效批次回滚。
+    /// @return 无；设置读回或生效快照不匹配时失败。
+    #[tokio::test]
+    async fn cache_ttl_settings_save_main_and_subagent_independently() {
+        let (app, gateway, settings, _) = test_router_with_gateway_and_settings().await;
+        let (_, defaults) =
+            account_admin_json(&app, Method::GET, "/admin/settings", Value::Null).await;
+        assert_eq!(defaults[CACHE_CONTROL_TTL_REWRITE_KEY], "off");
+        assert_eq!(defaults[SUBAGENT_CACHE_CONTROL_TTL_REWRITE_KEY], "off");
+
+        settings
+            .upsert_many(&HashMap::from([(
+                CACHE_CONTROL_TTL_REWRITE_KEY.into(),
+                "1h".into(),
+            )]))
+            .await
+            .unwrap();
+        settings.ensure_subagent_cache_ttl().await.unwrap();
+        gateway.reload_cache_control_ttl_rewrite().await.unwrap();
+        assert_eq!(gateway.cache_control_ttls_for_test().await, ("1h", "1h"));
+
+        for (main, subagent) in [("1h", "5m"), ("5m", "1h"), ("1h", "off")] {
+            let (status, _) = account_admin_json(
+                &app,
+                Method::PUT,
+                "/admin/settings",
+                json!({(CACHE_CONTROL_TTL_REWRITE_KEY):main,(SUBAGENT_CACHE_CONTROL_TTL_REWRITE_KEY):subagent}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                gateway.cache_control_ttls_for_test().await,
+                (main, subagent)
+            );
+            let (_, saved) =
+                account_admin_json(&app, Method::GET, "/admin/settings", Value::Null).await;
+            assert_eq!(saved[CACHE_CONTROL_TTL_REWRITE_KEY], main);
+            assert_eq!(saved[SUBAGENT_CACHE_CONTROL_TTL_REWRITE_KEY], subagent);
+        }
+
+        let (status, _) = account_admin_json(
+            &app,
+            Method::PUT,
+            "/admin/settings",
+            json!({(CACHE_CONTROL_TTL_REWRITE_KEY):"5m",(SUBAGENT_CACHE_CONTROL_TTL_REWRITE_KEY):"30m"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        gateway.reload_cache_control_ttl_rewrite().await.unwrap();
+        assert_eq!(gateway.cache_control_ttls_for_test().await, ("1h", "off"));
+
+        let (status, _) = account_admin_json(
+            &app,
+            Method::PUT,
+            "/admin/settings",
+            json!({(CACHE_CONTROL_TTL_REWRITE_KEY):"5m"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        settings.ensure_subagent_cache_ttl().await.unwrap();
+        gateway.reload_cache_control_ttl_rewrite().await.unwrap();
+        assert_eq!(gateway.cache_control_ttls_for_test().await, ("5m", "off"));
     }
 
     #[tokio::test]

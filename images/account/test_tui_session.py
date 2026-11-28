@@ -68,6 +68,41 @@ class SessionTests(unittest.TestCase):
             with closing(driver.prepare(identity, encode(request))) as handle:
                 self.assertEqual(handle.actor.cold_history.thinking, {"type": "adaptive", "display": "updates"})
 
+    def test_native_default_opus_keeps_tools_and_system_controls_with_forced_ttl(self):
+        """默认首轮可准入，官方出站沿用原声明及消息级控制。@return 无。"""
+        with closing(self._driver()) as driver:
+            driver.managed_oauth = driver.direct_mode = True
+            identity = {**self._identity("native-opus"), "input_format": "claude_code",
+                        "body_policy": {"sub2api": False, "adaptive": False, "ttl": "1h"}}
+            native_id = "410ebf12-e3f7-4f2f-8641-6ecba5db26ee"
+            user = {"role": "user", "content": [{"type": "text", "text": "读取验收便签"}]}
+            marker = {"type": "ephemeral"}
+            control = {"role": "system", "output_config": {"effort": "xhigh"},
+                       "content": [{"type": "text", "text": "本轮指令", "cache_control": marker}]}
+            tools = [{"name": f"Lookup_{i}", "input_schema": {"type": "object"}} for i in range(57)]
+            request = {**self._body(), "model": "claude-opus-5-5", "max_tokens": 128_000,
+                       "messages": [user, control], "tools": tools,
+                       "system": [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}],
+                       "metadata": {"user_id": json.dumps({"session_id": native_id,
+                                                           "account_uuid": "", "device_id": "a" * 64})},
+                       "safeguards": [{"type": "dangerous_tool_use", "classifier_context": {}}],
+                       "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
+                       "thinking": {"type": "adaptive"}, "output_config": {"effort": "xhigh"}}
+            for body in (request, {**request, "messages": [user]}):
+                with closing(driver.prepare(identity, encode(body))) as handle:
+                    plan = handle.actor.cold_history
+                    self.assertEqual((plan.history, plan.prompt, plan.effort), ([], "读取验收便签", "xhigh"))
+                    options = handle.direct_options
+                    self.assertEqual(options["tools"], tools)
+                    self.assertEqual(options["safeguards"], request["safeguards"])
+                    self.assertIn("dangerous-tool-use-2026-09-03", handle.model_betas)
+                    self.assertNotIn("metadata", options)
+                    self.assertEqual([row["role"] for row in options["messages"]], [row["role"] for row in body["messages"]])
+                    if len(body["messages"]) == 2:
+                        self.assertEqual(options["messages"][1]["content"][0]["cache_control"], {**marker, "ttl": "1h"})
+            with self.assertRaises(InputRejection):
+                driver.prepare(identity, encode({**request, "messages": [user, {**control, "clear_at": "未知"}]}))
+
     def test_cc_fork_scope_is_bound_to_the_current_receipt_revision(self):
         """完整 CC 分叉按根选项核验，保留旧原回执的读取与提交。@return 无。"""
         key = ("account", "generation", "principal", "session")

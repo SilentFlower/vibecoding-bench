@@ -367,7 +367,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
            structured_output=False, installed_runtime=False, forced_tool_choice=None, no_tool_choice=False,
            disable_parallel_tool_use=False,
            auxiliary_mode=None,
-           auxiliary_kind="title", auxiliary_sample=None, agent_progress=None, stock_client=False,
+           auxiliary_kind="title", auxiliary_sample=None, agent_progress=None, stock_client=False, stock_managed_policy=None,
            cancel_and_change_question=False, cancel_before_response_headers=None,
            oauth_rotation=False, observe_oauth_delivery=None, provider_quota=None, slow_tool_stream=False,
            model_connection_contract=None, external_signed_history=False, bound_signed_history=None, history_tool_images=None,
@@ -401,6 +401,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
     @param failure_boundaries 是否分别在模型收件前后切断隔离连接。
     @param interrupted_tool_stream 截断位置，按下一工具首帧是否交付核对原回执重试。
     @param stock_client 是否通过真实外部 CLI 验证完整 V2 输入与工具回执。
+    @param stock_managed_policy 可选，为隔离账号安装正式受管直发策略。
     @param cancel_and_change_question 是否在首轮工具参数未完成时取消并从确认历史改问。
     @param cancel_before_response_headers 可选首轮公开格式，取消 CLI 启动中的 SSE 或 JSON 请求。
     @param oauth_rotation 是否在原轮等待工具期间通过正式管理入口轮换账号凭据。
@@ -569,9 +570,12 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                 peer = self.client_address[1]
                 assert model_digest not in model_deliveries
                 inspect_delivery = observe_oauth_delivery or observe_stock_delivery
-                model_deliveries[model_digest] = inspect_delivery(
+                evidence = inspect_delivery(
                     model_digest, peer, model_tunnels[peer], proxy.server_port, source.pid,
                 )
+                if stock_managed_policy is not None:
+                    evidence["betas"] = [part.strip() for part in self.headers.get("anthropic-beta", "").split(",") if part.strip()]
+                model_deliveries[model_digest] = evidence
             is_auxiliary = False
             if auxiliary_sample is not None:
                 sample = auxiliary_sample["body"]
@@ -918,8 +922,12 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
         registry = serve(stack, ThreadingHTTPServer(("127.0.0.1", 0), Registry))
         proxy_url = f"http://127.0.0.1:{proxy.server_port}"
 
+        managed_policy = stock_managed_policy(temporary, binding) if stock_managed_policy is not None else None
+
         def write_sender_config():
             state = {"binding": binding, "proxy_url": proxy_url, "allowed_origin": "https://api.anthropic.com"}
+            if managed_policy is not None:
+                state.update(tui_direct=True, tui_managed_policy=managed_policy)
             if not inspect_model_body:
                 state["native_capture_dir"] = "/flows/api/cc-prepared"
             if v1_runtime is None:
@@ -936,6 +944,8 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
 
         def start_sender(program=sender):
             tui = {"V3_TUI_SESSION_HOST": "1", "V3_TUI_MANAGED_OAUTH": "1"} if v1_runtime is None else {}
+            if managed_policy is not None:
+                tui.update(V3_TUI_MANAGED_POLICY="1", V3_TUI_DIRECT="1")
             process = Popen([program], user=1001, group=1001, extra_groups=[], stdout=stderr if trace_startup else None, env={
                 **common, **tui, "RUST_LOG": "warn", "V3_SENDER_CONFIG": str(config),
                 "FLOWER_V2_STARTUP_TRACE": str(int(trace_startup)),
@@ -5649,7 +5659,7 @@ def verify_cache_markers(manage, token, account_id, headers, received):
         ("user_reminder", "user_reminder", {"system": [system]}, current, None, 422),
         ("forced_ttl_5m", "append", {}, history, forced_history(short), 200),
         ("forced_ttl_1h", "append", {}, history, forced_history(long), 200),
-        ("forced_unmarked", "append", {}, plain, plain, 200),
+        ("forced_unmarked", "append", {}, plain, None, 200),
         ("forced_nested_result", "append", {}, closed, closed, 200),
     )
     ttl_settings = {"forced_ttl_5m": "5m", "forced_ttl_1h": "1h", "forced_unmarked": "5m", "forced_nested_result": "1h"}
@@ -5684,7 +5694,7 @@ def verify_cache_markers(manage, token, account_id, headers, received):
             assert claim["sha256"] == digest, (name, evidence, claim)
             nested_result = name in ("nested_result", "forced_nested_result")
             from_cli = nested_result or name in ("unmarked", "history", "history_replace", "history_user_reminder",
-                                                "forced_ttl_5m", "forced_ttl_1h")
+                                                "forced_ttl_5m", "forced_ttl_1h", "forced_unmarked")
             assert claim["from_interactive_cli"] is from_cli, (name, claim)
             assert model.get("tools", []) == body.get("tools", []), name
             if from_cli:

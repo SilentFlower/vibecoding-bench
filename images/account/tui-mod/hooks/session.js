@@ -54,17 +54,23 @@ export function register(on) {
 
   on('turn.step', async function* ($, e, next) {
     if (e.agentId) throw new Error('当前会话不接受子代理回合')
-    const { modelOptions } = await post($, 'begin', { turn: e.turnId, step: e.index, model: e.model })
+    const { modelOptions, modelBetas } = await post($, 'begin', { turn: e.turnId, step: e.index, model: e.model })
     if (direct) directStep = { turn: e.turnId, step: e.index }
     // 提供方参数由引擎在组装时读取。下一步须用本轮原回执的参数，不能继承上一步的选择。
-    let originalOptions
-    if (modelOptions) {
-      originalOptions = await $.env.get('CLAUDE_CODE_EXTRA_BODY')
-      const adminOptions = originalOptions === undefined ? {} : JSON.parse(originalOptions)
-      const change = await $.env.set('CLAUDE_CODE_EXTRA_BODY', JSON.stringify({ ...modelOptions, ...adminOptions }))
-      if (change?.deny) throw new Error('本轮模型参数与管理员设置冲突')
-    }
+    let originalOptions, originalBetas
     try {
+      if (modelOptions) {
+        originalOptions = await $.env.get('CLAUDE_CODE_EXTRA_BODY')
+        const adminOptions = originalOptions === undefined ? {} : JSON.parse(originalOptions)
+        const change = await $.env.set('CLAUDE_CODE_EXTRA_BODY', JSON.stringify({ ...modelOptions, ...adminOptions }))
+        if (change?.deny) throw new Error('本轮模型参数与管理员设置冲突')
+      }
+      if (modelBetas?.length) {
+        originalBetas = await $.env.get('ANTHROPIC_BETAS')
+        const configured = (originalBetas ?? '').split(',').map(value => value.trim()).filter(Boolean)
+        const change = await $.env.set('ANTHROPIC_BETAS', [...new Set([...configured, ...modelBetas])].join(','))
+        if (change?.deny) throw new Error('本轮原生能力与管理员设置冲突')
+      }
       const stream = next(e)
       // 内层一见完整工具块就会等待客户端回执。先公开原生增量并读到同一步的真实用量，
       // 再把这一工具之后的原始分片按原序交给内层，避免两个终端互等结束事件。
@@ -94,6 +100,7 @@ export function register(on) {
         } else yield chunk
       }
     } finally {
+      if (modelBetas?.length) await $.env.set('ANTHROPIC_BETAS', originalBetas)
       if (modelOptions) await $.env.set('CLAUDE_CODE_EXTRA_BODY', originalOptions)
     }
   }).catch(async function* ($, e) {

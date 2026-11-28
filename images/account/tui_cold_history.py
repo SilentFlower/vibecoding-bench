@@ -34,6 +34,9 @@ _MAX_PASTE_IMAGE_BYTES = 512_000
 _FIXED_THINKING_MODELS = ("claude-sonnet-4-6", "claude-opus-4-6")
 _ADAPTIVE_THINKING_MODELS = ("claude-sonnet-4-6", "claude-opus-5-5")
 _CLEAR_THINKING_KEEP_ALL = {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]}
+_NATIVE_PLAN_FIELDS = {"model", "messages", "tools", "max_tokens", "thinking", "output_config", "tool_choice",
+                       "context_management", "stream", "temperature"}
+_NATIVE_EFFORT = ("low", "medium", "high", "xhigh", "max")
 
 
 def _blocks(row):
@@ -61,6 +64,37 @@ def _history_text(block):
 def _cached_tool(tool):
     return (isinstance(tool, dict) and _ephemeral_cache_marker(tool.get("cache_control"))
             and ordinary_custom_tool({key: value for key, value in tool.items() if key != "cache_control"}))
+
+
+def _native_tool_declarations(tools):
+    return all(ordinary_custom_tool(tool) or _cached_tool(tool) for tool in tools)
+
+
+def _native_system_row(row):
+    output = row.get("output_config", {})
+    return (row.keys() <= {"role", "content", "clear_at", "output_config"}
+            and row.get("clear_at") in (None, "next_user_message", "never")
+            and isinstance(output, dict) and output.keys() <= {"effort"}
+            and ("effort" not in output or output["effort"] in _NATIVE_EFFORT)
+            and all(_history_text(block) for block in _blocks(row)))
+
+
+def native_dialogue(body):
+    """只为内层终端提取可导入的对话，出站沿用完整消息。@param body 已核验的原生正文。@return 有效对话或空。"""
+    output = body.get("output_config", {})
+    if (body.keys() - _NATIVE_PLAN_FIELDS - {"system", "metadata", "mcp_servers", "safeguards", "cache_control"}
+            or not isinstance(output, dict) or output.keys() - {"effort", "format"}
+            or ("effort" in output and output["effort"] not in _NATIVE_EFFORT)
+            or not _native_tool_declarations(body.get("tools", []))):
+        return None
+    dialogue = []
+    for row in body["messages"]:
+        if row["role"] == "system":
+            if not _native_system_row(row):
+                return None
+        else:
+            dialogue.append(row)
+    return dialogue if dialogue and dialogue[-1]["role"] == "user" else None
 
 
 def _jpeg_dimensions(data):
@@ -350,7 +384,7 @@ class ColdHistory:
                      direct_options=None, native_cc=False):
         """识别普通文本、内嵌图像及受支持的闭合历史。
         @param body 已校验的请求。@param system_policy 本轮冻结的账号系统指令动作。
-        @param cache_ttl 经账号预留核对的平台 TTL。强制模式仅承接已有历史断点。
+        @param cache_ttl 经账号预留核对的 CLI 缓存时长。
         @param read_history 可选，同一绑定发布的原生档案只读回调。
         @param signed_models 可选，原工具回执已冻结的签名来源。
         @param direct_options 已校验且由实际 CLI 在每个步骤单独使用的提供方参数。
@@ -375,16 +409,20 @@ class ColdHistory:
                     or thinking["display"] not in ("updates", "summarized")):
                 return None
         elif thinking not in (None, {"type": "disabled"}):
-            # 只接受固定 CLI 能原样生成的显式显示模式。
-            if (body["model"] not in _ADAPTIVE_THINKING_MODELS
-                    or thinking not in ({"type": "adaptive", "display": "updates"},
-                                        {"type": "adaptive", "display": "summarized"})):
+            # 普通 API 由固定 CLI 组装显示模式。原生请求可沿用省略显示字段的原写法。
+            supported = ({"type": "adaptive", "display": "updates"}, {"type": "adaptive", "display": "summarized"})
+            if native_cc:
+                # 外层官方子代理用 omitted 表示不展示思考，仍可能要求保留全部思考轮次。
+                supported = (*supported, {"type": "adaptive"}, {"type": "adaptive", "display": "omitted"})
+            if body["model"] not in _ADAPTIVE_THINKING_MODELS or thinking not in supported:
                 return None
         context_management = body.get("context_management")
         # 固定 CLI 在这两款模型的 updates 模式用同一形状声明保留全部思考。
         if "context_management" in body and not (direct_options and "context_management" in direct_options) and (
                 context_management != _CLEAR_THINKING_KEEP_ALL
-                or thinking != {"type": "adaptive", "display": "updates"}
+                or (thinking != {"type": "adaptive", "display": "updates"}
+                    and not (native_cc and thinking in ({"type": "adaptive"},
+                                                        {"type": "adaptive", "display": "omitted"})))
                 or body["model"] not in _ADAPTIVE_THINKING_MODELS):
             return None
         output = body.get("output_config", {})
@@ -392,7 +430,8 @@ class ColdHistory:
             return None
         if direct_options and "output_config" in direct_options:
             output = {key: value for key, value in output.items() if key != "format"}
-        if output and (output.keys() != {"effort"} or output["effort"] not in ("low", "medium", "high", "max")):
+        efforts = _NATIVE_EFFORT if native_cc else ("low", "medium", "high", "max")
+        if output and (output.keys() != {"effort"} or output["effort"] not in efforts):
             return None
         *history, current = body["messages"]
         if (current["role"] != "user" or (history and history[0]["role"] != "user")
@@ -418,19 +457,16 @@ class ColdHistory:
         text_block = _history_text if native_cc else _plain_text
         if not content or not all(text_block(block) or _inline_image(block, for_paste=True) for block in content):
             return None
-        effective_history = _history_with_ttl(history, cache_ttl)
         declared = body.get("tools", [])
-        if direct_options is not None and cache_ttl != "off" and not native_cc:
-            declared = model_body({"tools": declared}, {"sub2api": False, "ttl": cache_ttl, "adaptive": False},
-                                  native=False)["tools"]
-        cache_blocks = [
-            *(tool for tool in declared if _cached_tool(tool)),
-            *(block for row in effective_history for _, _, _, block in _marked_blocks(_blocks(row))),
-        ]
-        if cache_ttl != "off" and not cache_blocks:
-            return None
-        if cache_blocks:
-            # 断点只出现在已确认历史。当前图像仍须通过独立的原生粘贴边界。
+        if not native_cc:
+            # 普通 API 在终端内重建缓存布局。原生客户端由提供方请求的原消息定位断点。
+            if direct_options is not None and cache_ttl != "off":
+                declared = model_body({"tools": declared}, {"sub2api": False, "ttl": cache_ttl, "adaptive": False},
+                                      native=False)["tools"]
+            cache_blocks = [
+                *(tool for tool in declared if _cached_tool(tool)),
+                *(block for row in _history_with_ttl(history, cache_ttl) for _, _, _, block in _marked_blocks(_blocks(row))),
+            ]
             if len(cache_blocks) > 4:
                 return None
             ttls = [block["cache_control"].get("ttl", "5m") for block in cache_blocks]
@@ -441,7 +477,7 @@ class ColdHistory:
             choice = None
         elif "tool_choice" in body and not (_automatic_tools(choice) if declared else choice == {"type": "none"}):
             return None
-        if not all(ordinary_custom_tool(tool) or (direct_options is not None and not native_cc and _cached_tool(tool))
+        if not all(ordinary_custom_tool(tool) or ((direct_options is not None or native_cc) and _cached_tool(tool))
                    for tool in declared):
             return None
         system = body.get("system")
@@ -470,14 +506,12 @@ class ColdHistory:
         @param direct_options 已校验的逐步提供方参数。
         @return 可通过原生历史和 MCP 表示的输入计划。
         """
-        fields = {"model", "messages", "tools", "max_tokens", "thinking", "output_config", "tool_choice",
-                  "context_management", "stream", "temperature"}
-        # 会话身份在官方进程中生成。其它扩展字段需要各自的原生接入和实收验证。
-        if body.keys() - fields - {"system", "metadata", "mcp_servers"} or body["messages"][-1]["role"] != "user":
+        dialogue = native_dialogue(body)
+        if dialogue is None:
             return None
-        history, current = body["messages"][:-1], _blocks(body["messages"][-1])
+        history, current = dialogue[:-1], _blocks(dialogue[-1])
         if restoring_receipt:
-            history = body["messages"]
+            history = dialogue
             current = [{"type": "text", "text": RESUME_PROMPT}]
         else:
             split = next((i for i, b in enumerate(current) if b["type"] != "tool_result"), len(current))
@@ -485,7 +519,7 @@ class ColdHistory:
                 # 分支必须从已闭合的原工具调用继续。只把新增内容送入当前交互提示。
                 history = [*history, {"role": "user", "content": current[:split]}]
                 current = current[split:]
-        request = {key: value for key, value in body.items() if key in fields}
+        request = {key: value for key, value in body.items() if key in _NATIVE_PLAN_FIELDS}
         request.update(messages=[*history, {"role": "user", "content": current}],
                        system=native_system_text(body["system"]) or None)
         return cls.from_request(request, "replace", cache_ttl=cache_ttl, read_history=read_history,
