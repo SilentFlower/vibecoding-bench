@@ -11,7 +11,7 @@ import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Event, Lock, Thread
+from threading import Condition, Event, Lock, Thread
 from time import time
 from uuid import UUID, uuid4
 
@@ -128,7 +128,7 @@ class Worker:
 
     def scope_busy(self, scope):
         """检查这个会话的活动进程、等待者和后台派工。@param scope 完整绑定。@return 是否须留在原核。"""
-        with self._connection(b"S", 1) as caller:
+        with self._connection(b"S", 4) as caller:
             _send(caller, {"scope": json.loads(scope)})
             return caller.recv(1) != b"0"
 
@@ -168,6 +168,7 @@ class KernelMux:
         self.workers = {}
         self.epoch = None
         self.pending = {}
+        self.routed = Condition(self.lock)
         self.stopping = Event()
         with closing(sqlite3.connect(OWNERS)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS owners (scope TEXT PRIMARY KEY, version TEXT NOT NULL)")
@@ -201,11 +202,11 @@ class KernelMux:
                     worker.users -= 1
 
     def _idle_for_transfer(self, db, scope, version):
-        # _route 持有宿主锁且此 scope 没有准备中的请求。期间其它请求无法取得同一会话。
-        worker = self.workers.get(version)
+        # 此 scope 正在单独选择版本。其它会话可继续准入；旧工作进程在查询期间保有租约。
         try:
-            if worker is not None and worker.process.poll() is None and worker.scope_busy(scope):
-                return False
+            with self._lease(version, self.epoch, existing_only=True) as worker:
+                if worker is not None and worker.scope_busy(scope):
+                    return False
             receipts = OWNERS.parent / "tui-reconnect/receipts.db"
             if not receipts.exists():
                 return True
@@ -222,22 +223,34 @@ class KernelMux:
     @contextmanager
     def _route(self, reservation, fallback):
         scope = _scope(reservation)
-        with self.lock:
-            if scope in self.pending:
-                version, count = self.pending[scope]
+        with self.routed:
+            self.routed.wait_for(lambda: scope not in self.pending or self.pending[scope] is not None)
+            choose = scope not in self.pending
+            if choose:
+                self.pending[scope] = None
             else:
+                version, count = self.pending[scope]
+                self.pending[scope] = version, count + 1
+        if choose:
+            try:
                 with closing(sqlite3.connect(OWNERS, timeout=10, uri=True)) as db, db:
                     row = db.execute("SELECT version FROM owners WHERE scope=?", (scope,)).fetchone()
-                    version, count = row[0] if row else fallback, 0
+                    version = row[0] if row else fallback
                     if (version != fallback and reservation.get("continuation_only") is False
-                            and reservation.get("agent_hint") is None and catalog.selection()["active"] == fallback
-                            and self._idle_for_transfer(db, scope, version)):
+                            and reservation.get("agent_hint") is None and self._idle_for_transfer(db, scope, version)
+                            and catalog.selection()["active"] == fallback):
                         changed = db.execute("UPDATE owners SET version=? WHERE scope=? AND version=?",
                                              (fallback, scope, version)).rowcount
                         if changed == 1:
                             version = fallback
-            # 重叠的准备共用同一解释器；实际发送前取消的最后一份准备不占用永久归属。
-            self.pending[scope] = version, count + 1
+            except BaseException:
+                with self.routed:
+                    del self.pending[scope]
+                    self.routed.notify_all()
+                raise
+            with self.routed:
+                self.pending[scope] = version, 1
+                self.routed.notify_all()
         try:
             yield version
         finally:

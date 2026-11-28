@@ -55,6 +55,32 @@ def _retirable(source):
             return not any(offer.until > monotonic() for offer in driver.background_agents.values())
 
 
+def _scope_busy(source, scope):
+    # 原调用方可能在公开末帧之后立刻继续。只等待已结束进程回收私有目录。
+    with source.lock:
+        driver = source.driver
+    if driver is None:
+        return False
+    deadline = monotonic() + 3
+    with driver.lock:
+        while True:
+            if (any(waiter.actor_key[:5] == scope for waiter in driver.waiters)
+                    or any(key[:5] == scope and grant.until > monotonic()
+                           for key, grant in driver.background_agents.items())):
+                return True
+            actors = [actor for key, actor in driver.sessions.items() if key[:5] == scope]
+            if not actors:
+                return False
+            for actor in actors:
+                with actor.changed:
+                    if not actor.dead.is_set() and not (actor.finished and not actor.expected):
+                        return True
+            left = deadline - monotonic()
+            if left <= 0:
+                return True
+            driver.lock.wait(left)
+
+
 def main():
     """核验运行件，服务宿主传入的已认证连接。@return 父进程关闭通道时退出。"""
     version, config, fd, budget, worker_id = sys.argv[1:]
@@ -109,13 +135,7 @@ def main():
                     scope = tuple(_line(conn)["scope"])
                     if len(scope) != len(FIELDS):
                         return
-                    with source.lock:
-                        driver = source.driver
-                        busy = driver is not None and not driver.receipt_idle(scope)
-                        if driver is not None and not busy:
-                            with driver.lock:
-                                busy = any(key[:5] == scope and grant.until > monotonic()
-                                           for key, grant in driver.background_agents.items())
+                    busy = _scope_busy(source, scope)
                     conn.sendall(b"1" if busy else b"0")
                     return
                 if operation != b"C":

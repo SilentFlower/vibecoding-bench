@@ -83,7 +83,7 @@ class KernelLifecycleTests(unittest.TestCase):
             db.execute("CREATE TABLE receipts(actor TEXT, expires REAL, revision TEXT)")
             db.execute("INSERT INTO receipts VALUES(?, 9e10, 'revision')", (actor,))
         self.enterContext(patch.object(mux.catalog, "selection", return_value={"active": "new"}))
-        old = self.kernel.workers["old"] = Mock()
+        old = self.kernel.workers["old"] = Mock(users=0, serial=0)
         old.process.poll.return_value = None
         old.scope_busy.return_value = False
         with self.kernel._route(fresh, "new") as result:
