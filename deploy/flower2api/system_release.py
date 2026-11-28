@@ -124,6 +124,7 @@ def component_content(root: Path, role: str) -> str:
         else common + ['images/account', 'images/sidecar', 'images/worker/task_followups.py',
             'images/v3/criu', 'images/v3/tls-observer',
             'orchestrator/runtime_files.py', 'orchestrator/runtime_diagnostics.py', 'orchestrator/tui_workspace_launch.py',
+            'orchestrator/tui_kernel_catalog.py',
             'orchestrator/cli_quota.py', 'orchestrator/process_metrics.py', 'orchestrator/native_sender.py', 'orchestrator/agy_auth.py',
             'orchestrator/requirements.txt', 'orchestrator/agy_runtime'])
     digest = hashlib.sha256()
