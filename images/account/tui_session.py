@@ -2081,6 +2081,10 @@ class SessionDriver:
         prompt = launch_plan.submitted_prompt() if launch_plan is not None else prompt_text(messages)
         fork_actor = agent_hint is None and actor_key != identity and not classifier
         with self.lock:
+            if agent_hint is not None and not summary:
+                # 公开错误可能先于原进程回收送达。等这个已退出或正退出的子进程释放原名额。
+                while (previous_actor := self.sessions.get(actor_key)) is not None and previous_actor.dead.is_set():
+                    self.lock.wait(min(remaining(), 0.05))
             if agent_hint is not None and not summary and (
                 actor_key in self.sessions
                 or any(item.actor_key == actor_key for item in self.waiters)
