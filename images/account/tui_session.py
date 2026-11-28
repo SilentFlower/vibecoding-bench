@@ -37,7 +37,7 @@ from tui_direct import DirectModel, DirectRejected
 from tui_reconnect import ReceiptCheckpoints, digest
 from tui_input_policy import (
     CONTEXT_BETA, SYSTEM_CLEAR_AT_BETA, SYSTEM_EFFORT_BETA, InputRejection,
-    custom_tool_type, direct_model_options, legacy_custom_tool_lists, native_input,
+    custom_tool_type, direct_model_options, legacy_custom_tool_lists, native_input, native_system_text,
 )
 from tui_messages import (
     BODY_LIMIT,
@@ -48,6 +48,7 @@ from tui_messages import (
     SubagentBindingError,
     SubagentCapacityError,
     WireStep,
+    _blocks,
     history_digest,
     input_message,
     prompt_text,
@@ -110,7 +111,7 @@ class _Waiting:
 
     actor_key: tuple
     offer: _AgentOffer | None = None
-    agent_summary: bool = False
+    side_query: bool = False
     recovering: bool = False
     fork: bool = False
     fork_origin: tuple[tuple, str] | None = None
@@ -1335,10 +1336,22 @@ def _receipt_request(body, reservation, *, cache_ttl=None, previous=None):
     return request
 
 
+def _auto_mode_classifier(body):
+    """识别 Claude Code 向模型提交的自动权限判定。@param body 原生 Messages。@return 是否使用独立会话。"""
+    if body.get("tools"):
+        return False
+    policy = native_system_text(body["system"])
+    return ("<block>" in policy or "<severity>" in policy) and any(
+        block.get("type") == "text" and block.get("text", "").lstrip().startswith("<transcript>")
+        for row in body["messages"] if row["role"] == "user" for block in _blocks(row)
+    )
+
+
 def _native_provider_options(body, policy, cache_ttl):
     # 用外层的原名、角色和工具回执构造本轮业务字段，账户认证和计费封口仍由官方引擎生成。
     effective = model_body(body, {**(policy or {"sub2api": False, "adaptive": False}), "ttl": cache_ttl}, native=True)
-    fields = ("messages", "thinking", "output_config", "context_management", "safeguards", "cache_control", "max_tokens")
+    fields = ("messages", "thinking", "output_config", "context_management", "safeguards",
+              "cache_control", "max_tokens", "stop_sequences")
     return {"tools": effective.get("tools", []), **{key: effective[key] for key in fields if key in effective}}
 
 
@@ -1734,8 +1747,8 @@ class SessionDriver:
         key, offer = ticket.actor_key, ticket.offer
         if key in self.sessions:
             return False
-        if ticket.agent_summary:
-            # 只有原子代理正在等工具时才借一个空闲物理位；父子派工已经排队时先满足派工。
+        if ticket.side_query:
+            # 父轮等外部工具时，权限判定与进度查询可以使用空闲的进程名额。
             owner = self.sessions.get(key[:-1])
             return ordinary_room or (
                 owner is not None and owner.expected is not None and not owner.dead.is_set()
@@ -1811,6 +1824,11 @@ class SessionDriver:
             # 同一个子代理的重复查询串行使用自己的进度工作区，避免每次心跳创建一份持久 HOME。
             actor_key = (*actor_key, "agent-summary")
         offered, returned = split_reply(messages)
+        classifier = is_native and agent_hint is None and not returned and _auto_mode_classifier(body)
+        if classifier:
+            # 权限判定先于客户端执行工具。它使用独立进程，父轮继续持有原工具回执。
+            actor_key = (*actor_key, "auto-mode-classifier")
+        side_query = summary or classifier
         policy = reservation.get("body_policy")
         # input_message 已归一顶层思考参数。直发按实际模型的原生计划校验该参数。
         native_body_policy = not policy or not (policy["sub2api"] or (policy["adaptive"] and not self.direct_mode))
@@ -2034,7 +2052,7 @@ class SessionDriver:
                     raise ValueError("原工具回执已被认领")
         launch_plan = recovery_history or cold
         prompt = launch_plan.submitted_prompt() if launch_plan is not None else prompt_text(messages)
-        fork_actor = agent_hint is None and actor_key != identity
+        fork_actor = agent_hint is None and actor_key != identity and not classifier
         with self.lock:
             if agent_hint is not None and not summary and (
                 actor_key in self.sessions
@@ -2047,7 +2065,7 @@ class SessionDriver:
                 if child_text.endswith("\n"):
                     prompts.append(sha256(child_text[:-1].encode()).digest())
             offer = None
-            ticket = _Waiting(actor_key, agent_summary=summary, recovering=checkpoint is not None,
+            ticket = _Waiting(actor_key, side_query=side_query, recovering=checkpoint is not None,
                               fork=fork_actor, fork_origin=fork_origin)
             handoff_limit = time.monotonic() + _AGENT_HANDOFF_SECONDS
             try:
@@ -2063,7 +2081,7 @@ class SessionDriver:
                             raise SubagentAmbiguousError("本次预留结束前未收到对应启动回执") from None
                         raise
                     capacity = self.capacity.snapshot()
-                    if (summary and capacity.in_use >= capacity.limit and self.sessions
+                    if (side_query and capacity.in_use >= capacity.limit and self.sessions
                             and all(actor.expected and actor.claim is None for actor in self.sessions.values())):
                         # 全部物理位都在等外部工具。让进度请求退避，把下一次准入留给真回执。
                         raise TimeoutError("原工具等待已占满账号物理进程额度")
@@ -2113,7 +2131,9 @@ class SessionDriver:
                             timeout=0, cancel_event=cancel_event
                         )
                         actor_reservation = reservation
-                        if summary:
+                        if classifier:
+                            actor_reservation = {**reservation, "session_id": AGENT_SESSION_PREFIX + str(uuid4())}
+                        elif summary:
                             branch_id = UUID(bytes=sha256(_json(actor_key).encode()).digest()[:16], version=4)
                             actor_reservation = {**reservation, "session_id": AGENT_SESSION_PREFIX + str(branch_id)}
                         elif checkpoint is not None:
@@ -2166,7 +2186,7 @@ class SessionDriver:
                     if ticket not in self.waiters:
                         # 源端与 sender 都给一个可信子依赖留下有界位置。
                         # 已占满普通队列时，合法子轮仍可等下一次物理释放。
-                        reserved = any(len(item.actor_key) == 6 and not item.agent_summary for item in self.waiters)
+                        reserved = any(len(item.actor_key) == 6 and not item.side_query for item in self.waiters)
                         if len(self.waiters) - int(reserved) >= self.max_waiters and (
                             reserved or agent_hint is None or summary
                         ):
