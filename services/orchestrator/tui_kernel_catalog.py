@@ -32,10 +32,11 @@ def canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
 
 
-def available():
-    """读取管理员预置的版本目录。@return 已批准的初始版本与可选版本。"""
-    _trusted(ROOT, True)
-    data = _read(ROOT / "catalog.json")
+def available(root=None):
+    """读取节点版本目录。@param root 节点制品库。@return 已批准的初始版本与可选版本。"""
+    root = ROOT if root is None else root
+    _trusted(root, True)
+    data = _read(root / "catalog.json")
     versions = data["versions"]
     if (data.get("abi") != ABI or not isinstance(versions, list) or not versions
             or any(not isinstance(v, str) or not IDENTIFIER.fullmatch(v) for v in versions)
@@ -51,6 +52,11 @@ def verify(version):
     parent = ROOT / "bundles"
     folder = parent / version
     _trusted(parent, True)
+    return verify_bundle(folder, version)
+
+
+def verify_bundle(folder, version):
+    """安装或加载前核对完整目录。@param folder 受信运行件路径。@param version 清单摘要。@return 路径与文件摘要表。"""
     _trusted(folder, True)
     manifest = _read(folder / "manifest.json")
     if manifest.get("abi") != ABI or sha256(canonical(manifest)).hexdigest() != version:
@@ -88,9 +94,10 @@ def selection():
 
 
 @contextmanager
-def _locked():
-    _trusted(ROOT, True)
-    fd = os.open(ROOT, os.O_DIRECTORY | os.O_NOFOLLOW)
+def _locked(root=None):
+    root = ROOT if root is None else root
+    _trusted(root, True)
+    fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield fd
