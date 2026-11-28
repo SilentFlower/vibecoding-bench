@@ -29,7 +29,7 @@ class DirectModelTests(TestCase):
         launcher = SimpleNamespace(direct_proxy=Mock(return_value='socks5h://192.0.2.8:1090'))
         self.actor = SimpleNamespace(claim=self.claim, step=self.step, oauth_file=True, dead=Event(),
                                      changed=Condition(), driver=SimpleNamespace(lock=Condition(), launcher=launcher),
-                                     agent_offer=None, process=None, _main_request=Mock(return_value=True),
+                                     agent_offer=None, process=None, _main_request=Mock(return_value=True), _advance_tool_receipts=Mock(),
                                      _publish=self.publish, _observe=lambda step, frame: step.observe(frame), abort=Mock())
         self.direct = DirectModel(self.actor)
         self.offer = {'url': MODEL_PATHS[0], 'body': '{"stream":true}'}
@@ -103,11 +103,13 @@ class DirectModelTests(TestCase):
         ):
             with self.subTest(options=options), self.assertRaises(DirectRejected):
                 self.direct.permit({**self.offer, "body": json.dumps({"stream": True, **options})})
+        self.actor._advance_tool_receipts.assert_not_called()
         self.assertFalse(self.step.claimed)
         self.actor.driver.launcher.direct_proxy.assert_not_called()
         body = json.dumps({"stream": True, "output_config": {"effort": "low", "format": schema}, "temperature": 0.4})
         self.direct.permit({**self.offer, "body": body})
         self.assertTrue(self.step.claimed)
+        self.actor._advance_tool_receipts.assert_called_once_with()
 
     def test_same_account_proxy_receives_direct_tunnel_once(self):
         """连接只使用认领时的原代理。连接重试不再次打开隧道。@return 无。"""

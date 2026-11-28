@@ -130,6 +130,7 @@ class DirectModel:
             self.http_ok, self.projection = False, None
             handle.body_source = 'interactive_cli'
             step.claimed = True
+            actor._advance_tool_receipts()
             _audit('tui_direct_model_permitted', handle, step=step.native[1],
                    model_tools_count=len(body.get('tools') or []))
             return {'ticket': self.ticket}
