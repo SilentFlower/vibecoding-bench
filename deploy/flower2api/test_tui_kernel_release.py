@@ -1,4 +1,4 @@
-"""在本地合成 Git 来源和临时签名身份上验证独立内核发布与历史发现合同。"""
+"""在本地合成 Git 来源上验证独立内核发布与历史发现合同。"""
 
 import os
 import shutil
@@ -34,28 +34,25 @@ class KernelReleaseTest(unittest.TestCase):
         self.old_source = self.git("rev-parse", "HEAD").strip()
         self.issuer = self.root / "issuer"
         shutil.copytree(self.repo, self.issuer)
-        key = self.root / "isolated-test.pem"
-        subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", key], check=True, capture_output=True)
-        self.public = subprocess.check_output(["openssl", "pkey", "-in", key, "-pubout", "-outform", "DER"])[-32:].hex()
         self.env = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch", "V3_PUBLISH_CONFIRMED": "true",
                     "GITHUB_REF": "refs/heads/flower2api", "GITHUB_REPOSITORY": REPOSITORY, "GITHUB_SHA": self.old_source,
                     "GITHUB_WORKFLOW_REF": f"{REPOSITORY}/.github/workflows/v3-release.yml@refs/heads/flower2api",
-                    "TUI_KERNEL_SOURCE_SHA": self.old_source, "GITHUB_RUN_ID": "12", "GITHUB_RUN_ATTEMPT": "1", "V3_NATIVE_RELEASE_PUBLIC_KEY": self.public,
-                    "V3_NATIVE_RELEASE_PRIVATE_KEY": key.read_text()}
+                    "TUI_KERNEL_SOURCE_SHA": self.old_source, "GITHUB_RUN_ID": "12", "GITHUB_RUN_ATTEMPT": "1"}
         self.enterContext(patch.dict(os.environ, self.env))
 
     def git(self, *args):
         """在隔离仓执行 Git。@param args Git 参数。@return 标准输出。"""
         return subprocess.check_output(["git", *args], cwd=self.repo, text=True)
 
-    def test_signed_history_and_clean_source(self):
+    def test_release_history_and_clean_source(self):
         """旧与新版可分别发现与回验，同一提交只打包已登记源码。"""
         (self.modules / "tui_extra.py").write_text("本地额外文件")
         (self.modules / "tui_source.py").write_text("本地改动")
         first = self.root / "first"
         old = prepare_release(self.issuer, self.repo, first)
         self.assertEqual(old["source"], self.old_source)
-        self.assertEqual(verify_release(first, self.public, "tui-kernel-12-1"), old)
+        self.assertEqual({p.name for p in first.iterdir()}, {PACKAGE, "release.json"})
+        self.assertEqual(verify_release(first, "tui-kernel-12-1"), old)
         with ZipFile(first / PACKAGE) as archive:
             self.assertNotIn("tui_extra.py", archive.namelist())
             self.assertNotIn("本地改动".encode(), archive.read("tui_source.py"))
@@ -66,22 +63,21 @@ class KernelReleaseTest(unittest.TestCase):
         self.assertEqual(new["workflow_source"], self.old_source)
         self.assertNotEqual(new["workflow_source"], new["source"])
         self.assertNotEqual(new["manifest_sha256"], old["manifest_sha256"])
-        self.assertEqual(verify_release(first, self.public, old["tag"]), old)
+        self.assertEqual(verify_release(first, old["tag"]), old)
         with self.assertRaises(ValueError):
-            verify_release(first, self.public, new["tag"])
+            verify_release(first, new["tag"])
         (first / PACKAGE).write_bytes((self.root / "second" / PACKAGE).read_bytes())
         with self.assertRaises(ValueError):
-            verify_release(first, self.public, old["tag"])
+            verify_release(first, old["tag"])
 
-    def test_publish_guard_and_node_public_key(self):
-        """非发布来源、错误提交和异于节点信任的签发身份均不能产出附件。"""
+    def test_publish_source(self):
+        """手动发布需绑定当前工作流与源码对应的提交。"""
         for name, change in {
             "签发提交": {"GITHUB_SHA": "f" * 40}, "来源提交": {"TUI_KERNEL_SOURCE_SHA":"e" * 40},
             "可变分支名": {"TUI_KERNEL_SOURCE_SHA":"tui-kernels"}, "其他事件": {"GITHUB_EVENT_NAME": "pull_request"},
             "其他分支": {"GITHUB_REF": "refs/heads/v3"},
             "其他签发入口": {"GITHUB_WORKFLOW_REF": self.env["GITHUB_WORKFLOW_REF"].replace("v3-release", "v3-build")},
             "缺少确认": {"V3_PUBLISH_CONFIRMED": "false"}, "其他仓库": {"GITHUB_REPOSITORY": "other/project"},
-            "不匹配公钥": {"V3_NATIVE_RELEASE_PUBLIC_KEY": "a" * 64}, "缺少公钥": {"V3_NATIVE_RELEASE_PUBLIC_KEY": ""},
         }.items():
             output = self.root / "forbidden"
             with self.subTest(name=name), patch.dict(os.environ, change), self.assertRaises(ValueError):

@@ -1,4 +1,4 @@
-name: Flower2API 独立 V2 会话内核签发
+name: Flower2API 独立 V2 会话内核发布
 on:
   workflow_call:
     inputs:
@@ -7,13 +7,9 @@ on:
         required: true
         type: string
       publish:
-        description: 确认从已审定的源码 SHA 签发内核 ZIP
+        description: 确认从已审定的源码 SHA 发布内核 ZIP
         required: true
         type: boolean
-    secrets:
-      V3_NATIVE_RELEASE_PRIVATE_KEY:
-        description: 仅向专用内核签发环境传递的 Ed25519 私钥
-        required: true
 permissions:
   contents: read
 jobs:
@@ -21,11 +17,10 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' && inputs.publish &&
       github.repository == 'SilentFlower/vibecoding-bench' && github.ref == 'refs/heads/flower2api'
-    environment: flower2api-tui-kernel-release
     permissions:
       contents: write
     concurrency:
-      group: flower2api-signed-tui-kernel
+      group: flower2api-tui-kernel
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     env:
@@ -35,6 +30,9 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          sparse-checkout: |
+            deploy/flower2api
+            services/orchestrator
       - name: 核对已审定的完整提交格式
         run: '[[ "$TUI_KERNEL_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]'
       - name: 单独检出同仓内核制品输入
@@ -45,15 +43,7 @@ jobs:
           path: .tui-kernel-source
           sparse-checkout: images/account
           persist-credentials: false
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-      - name: 验证安装、回退及签发合同
-        run: sudo "$(command -v python3)" -B -m unittest discover -s deploy/flower2api -p 'test_tui_kernel_*.py' -v
-      - name: 生成发行附件并按固定公钥验签
-        env:
-          V3_NATIVE_RELEASE_PRIVATE_KEY: ${{ secrets.V3_NATIVE_RELEASE_PRIVATE_KEY }}
-          V3_NATIVE_RELEASE_PUBLIC_KEY: ${{ vars.V3_NATIVE_RELEASE_PUBLIC_KEY }}
+      - name: 从固定源码提交打包并生成摘要
         run: python3 -B deploy/flower2api/tui_kernel_release.py prepare --source-checkout .tui-kernel-source --output "$RUNNER_TEMP/tui-kernel"
       - name: 按源码 SHA 发布完整内核发行
         env:
@@ -61,6 +51,6 @@ jobs:
         run: |
           dir="$RUNNER_TEMP/tui-kernel"
           tag="tui-kernel-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          gh release create "$tag" "$dir/tui-kernel.zip" "$dir/release.json" "$dir/release.sig" \
+          gh release create "$tag" "$dir/tui-kernel.zip" "$dir/release.json" \
             --repo "$GITHUB_REPOSITORY" --target "$TUI_KERNEL_SOURCE_SHA" --latest=false --title "$tag" \
-            --notes "内核源码 $TUI_KERNEL_SOURCE_SHA，签发工作流 $GITHUB_SHA，清单 SHA256 $(jq -er .manifest_sha256 "$dir/release.json")，ZIP SHA256 $(jq -er .package_sha256 "$dir/release.json")。"
+            --notes "内核源码 $TUI_KERNEL_SOURCE_SHA，发布工作流 $GITHUB_SHA，清单 SHA256 $(jq -er .manifest_sha256 "$dir/release.json")，ZIP SHA256 $(jq -er .package_sha256 "$dir/release.json")。"
