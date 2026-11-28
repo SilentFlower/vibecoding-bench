@@ -261,6 +261,9 @@ def _signed_group(blocks, *, native_names=False):
             if not isinstance(name, str):
                 raise ValueError("原生助手工具名称必须为字符串")
             tool = {**block, "name": name.removeprefix(MCP_PREFIX) if native_names else name}
+            # 缓存断点由客户端在后续轮次移动，不参与工具身份和原模型签名组的比对。
+            if _ephemeral_cache_marker(tool.get("cache_control")):
+                tool.pop("cache_control")
             if tool.get("caller") == {"type": "direct"}:
                 tool.pop("caller")
             group.append(tool)
@@ -303,7 +306,7 @@ def _bound_signature_models(read_history, requested):
             if len(models := observed.get(fingerprint, ())) == 1}
 
 
-def _closed_history(rows, *, result_types=(str,), signed_rows=()):
+def _closed_history(rows, *, result_types=(str,), signed_rows=(), native_cc=False):
     pending, seen, results = set(), set(), set()
     for index, row in enumerate(rows):
         for block in _blocks(row):
@@ -311,7 +314,8 @@ def _closed_history(rows, *, result_types=(str,), signed_rows=()):
                     or (index in signed_rows and row["role"] == "assistant" and _signed_thinking(block))):
                 continue
             if (row["role"] == "assistant" and block.get("type") == "tool_use"
-                    and block.keys() == {"type", "id", "name", "input"}
+                    and block.keys() - {"cache_control"} == {"type", "id", "name", "input"}
+                    and ("cache_control" not in block or native_cc and _ephemeral_cache_marker(block["cache_control"]))
                     and isinstance(block["id"], str) and block["id"]
                     and block["id"] not in seen and isinstance(block["name"], str)
                     and isinstance(block["input"], dict)):
@@ -343,7 +347,7 @@ def direct_input_rejection(messages, *, native_cc):
     @param messages 已验证的消息。@param native_cc 是否为完整官方外层请求。
     @return 受信准备源可公开的固定错误码。
     """
-    if any(row["role"] == "system" for row in messages):
+    if any(row["role"] == "system" and (not native_cc or not _native_system_row(row)) for row in messages):
         return "direct_message_system_unsupported"
     for row in messages:
         if any(block["type"] == "tool_result" and block.get("is_error") is True
@@ -453,7 +457,7 @@ class ColdHistory:
                 elif not native_cc or not any(_history_text(block) for block in content):
                     return None
                 # 原生直发逐块保留历史。普通回复没有待绑定的工具，模型直接处理原始思考块。
-        if not _closed_history(history, signed_rows=signed_rows):
+        if not _closed_history(history, signed_rows=signed_rows, native_cc=native_cc):
             return None
         content = _blocks(current)
         text_block = _history_text if native_cc else _plain_text
@@ -720,7 +724,7 @@ class ColdHistory:
                 if not isinstance(model, str) or not model:
                     return None
                 models[index] = model
-        if not _closed_history(history, result_types=(str, list), signed_rows=models):
+        if not _closed_history(history, result_types=(str, list), signed_rows=models, native_cc=self.native_cc):
             return None
         receipt_ids = {block["id"] for block in receipt_calls}
         # 签名组使用公开工具名核对，发布档案时统一加一层 CLI 前缀。
