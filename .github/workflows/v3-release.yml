@@ -7,6 +7,10 @@ on:
         required: true
         default: false
         type: boolean
+      kernel_source_sha:
+        description: 仅签发 V2 内核时填写同仓已审定的完整源码 SHA；留空发布平台
+        required: false
+        type: string
       full_build:
         description: 强制沿原完整校验和构建路径发布
         required: false
@@ -15,9 +19,19 @@ on:
 permissions:
   contents: read
 jobs:
+  kernel:
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.publish && inputs.kernel_source_sha != '' &&
+      github.repository == 'SilentFlower/vibecoding-bench' && github.ref == 'refs/heads/flower2api'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/tui-kernel-release.yml
+    with:
+      source_sha: ${{ inputs.kernel_source_sha }}
+      publish: ${{ inputs.publish }}
   release:
     if: >-
-      github.event_name == 'workflow_dispatch' && inputs.publish &&
+      github.event_name == 'workflow_dispatch' && inputs.publish && inputs.kernel_source_sha == '' &&
       github.repository == 'SilentFlower/vibecoding-bench' &&
       (github.ref == 'refs/heads/v3' || github.ref == 'refs/heads/flower2api')
     permissions:
