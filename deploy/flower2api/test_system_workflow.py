@@ -72,6 +72,16 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(any(validation in run for run in build_runs))
         self.assertIn('verify_database_definitions.py', validation)
 
+    def test_kernel_job_passes_only_the_dedicated_signing_secret(self) -> None:
+        """核对复用工作流的显式私钥绑定和独立环境。@return 无。"""
+        secret = 'V3_NATIVE_RELEASE_PRIVATE_KEY'
+        caller = self.workflow('v3-release.yml')['jobs']['kernel']
+        self.assertEqual(caller['secrets'], {secret: '${{ secrets.' + secret + ' }}'})
+        called = self.workflow('tui-kernel-release.yml')
+        self.assertEqual(set(called['on']['workflow_call']['secrets']), {secret})
+        self.assertEqual(called['on']['workflow_call']['secrets'][secret]['required'], 'true')
+        self.assertEqual(called['jobs']['release']['environment'], 'flower2api-tui-kernel-release')
+
     def test_agy_processed_input_and_image_verification_precede_delivery(self) -> None:
         """真实工作流先准备自有处理产物，再核对实际镜像后交付。@return 无。"""
         for filename in ('v3-build.yml', 'v3-release.yml'):

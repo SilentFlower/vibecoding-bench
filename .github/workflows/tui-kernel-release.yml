@@ -10,6 +10,10 @@ on:
         description: 确认从已审定的源码 SHA 签发内核 ZIP
         required: true
         type: boolean
+    secrets:
+      V3_NATIVE_RELEASE_PRIVATE_KEY:
+        description: 仅向专用内核签发环境传递的 Ed25519 私钥
+        required: true
 permissions:
   contents: read
 jobs:

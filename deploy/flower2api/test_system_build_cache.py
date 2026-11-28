@@ -126,9 +126,9 @@ class BuildCacheTests(unittest.TestCase):
 
     def test_only_cache_preparation_is_optional_in_both_workflows(self) -> None:
         """缓存准备可回退，实际构建与全部来源的演练错误阻断流程。@return None。"""
-        for filename in ('v3-build.yml', 'v3-release.yml'):
+        for filename, job in (('v3-build.yml', 'build'), ('v3-release.yml', 'release')):
             workflow = yaml.load((ROOT / '.github/workflows' / filename).read_text(), Loader=yaml.BaseLoader)
-            steps = next(iter(workflow['jobs'].values()))['steps']
+            steps = workflow['jobs'][job]['steps']
             optional = [step for step in steps if step.get('continue-on-error') == 'true']
             self.assertEqual(len(optional), 1)
             self.assertEqual(optional[0]['uses'], './.github/actions/flower2api-build-cache')
