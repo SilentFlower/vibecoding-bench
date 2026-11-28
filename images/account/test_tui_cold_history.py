@@ -497,6 +497,20 @@ class ColdHistoryTests(TestCase):
                         recovered = ColdHistory.from_receipt_boundary(body, plan.receipt_boundary(), direct_options=options)
                         self.assertEqual(recovered, plan)
 
+    def test_native_followup_preserves_thinking_on_completed_text_reply(self):
+        """普通原生回复不创建工具回执，下一问保留它原有的块和签名。@return 无。"""
+        previous = {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "fixture", "signature": "fixture-signature"},
+            {"type": "text", "text": "前一轮答复"}]}
+        history = [{"role": "user", "content": "第一问"}, previous]
+        system = {"role": "system", "output_config": {"effort": "high"}, "content": "持续指令"}
+        body = {**self.body, "messages": [history[0], system, previous, {"role": "user", "content": "继续"}]}
+        plan = ColdHistory.from_cc(body, cache_ttl="1h", direct_options={})
+        self.assertEqual(plan.history, history)
+        self.assertEqual(plan.recovered_models, ())
+        self.assertEqual(body["messages"][1], system)
+        self.assertEqual(plan._grouped_history()[1][1], previous["content"])
+
     def test_native_child_uses_the_same_ttl_and_accepts_omitted_thinking_display(self):
         """原版子代理可用三档缓存并保留其思考显示形状。@return 无。"""
         body = {**self.body, "tools": [], "messages": self.body["messages"][-1:],
