@@ -846,6 +846,13 @@ class _Actor:
             actual[-1] = expected[-1]
         return actual == expected
 
+    def _advance_tool_receipts(self):
+        """本次模型步骤已获准，给下一组工具分配独立的回执记录和票据。"""
+        self.answers = {}
+        self.delivered = set()
+        self.receipt_key = secrets.token_bytes(32)
+        self.changed.notify_all()
+
     def _main_request(self, body, handle):
         if (
             not isinstance(body, dict)
@@ -1086,12 +1093,7 @@ class _Actor:
                 step.claimed = True
                 raw, handle.raw = handle.raw, None
                 account_token = handle.account_token
-                # 原回执已用于核对此次模型提交。此后出现的工具属于这次响应；
-                # 在原版终端看到它们之前换一份交付记录，避免它读到上一轮同名 ID 的旧结果。
-                self.answers = {}
-                self.delivered = set()
-                self.receipt_key = secrets.token_bytes(32)
-                self.changed.notify_all()
+                self._advance_tool_receipts()
         if not pending:
             return None
         if self.cold_history is not None:
