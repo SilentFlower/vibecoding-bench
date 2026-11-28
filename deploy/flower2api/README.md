@@ -238,13 +238,26 @@ done
 
 ### 独立签发受管 V2 会话内核
 
-受管 V2 的 Python 会话模块和插件可独立制包。签发端从冻结源码运行以下命令，输出 ZIP 和清单 SHA256。相同源码和密钥重复签发得到相同字节。
+正式签发窗口一次性配置 GitHub Environment `flower2api-tui-kernel-release`，仅允许 `flower2api` 分支进入，并在该环境登记内核专用 Ed25519 私钥 secret `V3_NATIVE_RELEASE_PRIVATE_KEY`，并将对应的原始 32 字节公钥以小写 hex 登记为该环境的 variable `V3_NATIVE_RELEASE_PUBLIC_KEY` 和各节点的同名受信部署配置。节点在首次成功验签后将公钥固定在内核库的 `trust.json`。配置与固定公钥冲突时安装失败。
+
+日常会话模块和插件可提交到同仓独立内核来源分支（例如 `tui-kernels`）。正式签发窗口审定该提交后，在现有手动发布入口指定 `flower2api` 分支并传入完整内核源码 SHA，作业单独调用内核签发工作流。工作流单独检出该 SHA，仅从其 Git 对象取件，使用受信 `flower2api` 代码签发与回验，再将三件附件发布到 `tui-kernel-<run_id>-<attempt>`：
 
 ```bash
-python3 deploy/flower2api/package_tui_kernel.py --source <冻结检出> --key <内核专用Ed25519私钥PEM> --output <制品.zip>
+gh workflow run v3-release.yml --repo SilentFlower/vibecoding-bench --ref flower2api -f kernel_source_sha="${source_sha:?请先填写已审定的完整内核源码SHA}" -f publish=true
 ```
 
-节点沿既有受信部署配置取得内核专用公钥 `V3_NATIVE_RELEASE_PUBLIC_KEY`（32 字节小写 hex）。首次验签成功后，节点在受保护的内核库固定 `trust.json`。已有固定公钥可继续用于验签。配置与固定公钥冲突时安装失败。签发私钥只在签发端使用。
+`release.json` 绑定来源仓库、内核源码 SHA、签发工作流 SHA、发行标签、ZIP 大小、ZIP SHA256 和内核清单 SHA256；`release.sig` 是该记录的 Ed25519 签名。`tui-kernel.zip` 内含独立签名的运行文件清单。隔离制包可运行 `python3 deploy/flower2api/package_tui_kernel.py --source <冻结检出> --key <内核专用PEM> --output <制品.zip>`。
+
+回退时按标签查找历史发行。以下命令使用已从受信部署取得的公钥，输出该批可登记的清单摘要。将已验证 ZIP 与摘要提交给所选节点，已安装的上一个版本可直接使用节点回退操作。
+
+```bash
+gh api --paginate repos/SilentFlower/vibecoding-bench/releases \
+  --jq '.[] | select((.draft | not) and (.tag_name | startswith("tui-kernel-"))) | .tag_name'
+gh release download "$tag" --repo SilentFlower/vibecoding-bench --dir "$dest" \
+  --pattern 'tui-kernel.zip' --pattern 'release.json' --pattern 'release.sig'
+python3 deploy/flower2api/tui_kernel_release.py verify --tag "$tag" --directory "$dest" \
+  --public-key "$V3_NATIVE_RELEASE_PUBLIC_KEY"
+```
 
 节点接收 ZIP 和预期清单摘要，复核签名、摘要及每个运行文件后原子登记。空库的第一件成为默认，已有版本继续由节点的激活和回退操作选择。账号只读挂载制品库，验签凭据单独保存在 `signatures/<清单摘要>.sig.hex`。原有节点上的已登记目录沿用其内容摘要和会话选择。
 
