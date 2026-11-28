@@ -1,11 +1,12 @@
 """在独立解释器中加载一个不可变 V2 会话内核，仅接收宿主传入的请求连接。"""
 import array
-from contextlib import closing, ExitStack
+from contextlib import closing, ExitStack, suppress
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 from stat import S_ISREG, S_IWUSR
 import sys
 from threading import Thread
@@ -17,7 +18,7 @@ sys.path.insert(0, str(HOST))
 from runtime_files import directory_fd  # noqa: E402
 from tui_kernel_admission import coordinated_driver  # noqa: E402
 from tui_kernel_catalog import verify  # noqa: E402
-from tui_kernel_mux import record_owner  # noqa: E402
+from tui_kernel_mux import FIELDS, _line, record_completion, record_owner  # noqa: E402
 
 
 def _allow_private_mod_refresh(private_mod, members):
@@ -54,6 +55,32 @@ def _retirable(source):
             return not any(offer.until > monotonic() for offer in driver.background_agents.values())
 
 
+def _scope_busy(source, scope):
+    # 原调用方可能在公开末帧之后立刻继续。只等待已结束进程回收私有目录。
+    with source.lock:
+        driver = source.driver
+    if driver is None:
+        return False
+    deadline = monotonic() + 3
+    with driver.lock:
+        while True:
+            if (any(waiter.actor_key[:5] == scope for waiter in driver.waiters)
+                    or any(key[:5] == scope and grant.until > monotonic()
+                           for key, grant in driver.background_agents.items())):
+                return True
+            actors = [actor for key, actor in driver.sessions.items() if key[:5] == scope]
+            if not actors:
+                return False
+            for actor in actors:
+                with actor.changed:
+                    if not actor.dead.is_set() and not (actor.finished and not actor.expected):
+                        return True
+            left = deadline - monotonic()
+            if left <= 0:
+                return True
+            driver.lock.wait(left)
+
+
 def main():
     """核验运行件，服务宿主传入的已认证连接。@return 父进程关闭通道时退出。"""
     version, config, fd, budget, worker_id = sys.argv[1:]
@@ -86,9 +113,15 @@ def main():
             if handle.kind != "continuation":
                 _, private_mod = handle.actor.driver.launcher.session_paths(command)
                 _allow_private_mod_refresh(private_mod, mod_members)
-            record_owner(handle.reservation, version)
+            actor = record_owner(handle.reservation, version, handle.actor.identity)
+            revision = handle.actor.receipt_revision
             print(json.dumps(event), file=sys.stderr, flush=True)
-            return super()._send_handle(writer, connection, handle, command)
+            result = super()._send_handle(writer, connection, handle, command)
+            if revision and handle.completed and handle.actor.expected is None:
+                # 恢复档仍供合法分叉读取；完成标志只表示下一个普通新问可以跟随活动内核。
+                with suppress(sqlite3.Error):
+                    record_completion(actor, revision)
+            return result
 
     source = VersionSource(Path(config), coordinated_driver(SessionDriver, budget, worker_id))
     def serve(conn_fd, operation):
@@ -96,6 +129,14 @@ def main():
             with socket.socket(fileno=conn_fd) as conn:
                 if operation == b"I":
                     conn.sendall(b"1" if _retirable(source) else b"0")
+                    return
+                if operation == b"S":
+                    conn.settimeout(1)
+                    scope = tuple(_line(conn)["scope"])
+                    if len(scope) != len(FIELDS):
+                        return
+                    busy = _scope_busy(source, scope)
+                    conn.sendall(b"1" if busy else b"0")
                     return
                 if operation != b"C":
                     return

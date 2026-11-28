@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+import sqlite3
 from threading import Barrier, Lock
 from time import monotonic
 from types import SimpleNamespace
@@ -70,6 +71,39 @@ class KernelLifecycleTests(unittest.TestCase):
                 self.assertEqual(version, owner)
             with reopened._route({**self.scope, "principal_id": 3}, "other") as version:
                 self.assertEqual(version, "other")
+
+    def test_idle_session_moves_without_moving_an_outstanding_tool(self):
+        """活动工具、后台派工和同轮准备保留原核，回执真正结束后原 ID 的新问跟随选择。@return 无。"""
+        fresh = {**self.scope, "continuation_only": False}
+        scope = tuple(self.scope[k] for k in mux.FIELDS)
+        actor = mux.record_owner(fresh, "old", scope)
+        receipts = mux.OWNERS.parent / "tui-reconnect/receipts.db"
+        receipts.parent.mkdir()
+        with closing(sqlite3.connect(receipts)) as db, db:
+            db.execute("CREATE TABLE receipts(actor TEXT, expires REAL, revision TEXT)")
+            db.execute("INSERT INTO receipts VALUES(?, 9e10, 'revision')", (actor,))
+        self.enterContext(patch.object(mux.catalog, "selection", return_value={"active": "new"}))
+        old = self.kernel.workers["old"] = Mock(users=0, serial=0)
+        old.process.poll.return_value = None
+        old.scope_busy.return_value = False
+        with self.kernel._route(fresh, "new") as result:
+            self.assertEqual(result, "old")
+        mux.record_completion(actor, "revision")
+        old.scope_busy.return_value = True
+        with self.kernel._route(fresh, "new") as result:
+            self.assertEqual(result, "old")
+        old.scope_busy.return_value = False
+        with self.kernel._route({**fresh, "continuation_only": True}, "new") as result:
+            self.assertEqual(result, "old")
+            with self.kernel._route(fresh, "new") as concurrent:
+                self.assertEqual(concurrent, "old")
+        with self.kernel._route({**fresh, "agent_hint": "agentA"}, "new") as result:
+            self.assertEqual(result, "old")
+        with self.kernel._route(fresh, "new") as result:
+            self.assertEqual(result, "new")
+            mux.record_owner(fresh, "new", scope)
+        with self.assertRaises(ValueError):
+            mux.record_owner(fresh, "old", scope)
 
     def test_stale_idle_probe_cannot_close_reused_worker(self):
         """空闲采样与新连接交错时保留旧进程，最后一次稳定采样才回收。@return 无。"""

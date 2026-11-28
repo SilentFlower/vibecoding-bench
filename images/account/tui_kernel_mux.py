@@ -3,6 +3,7 @@
 import array
 from contextlib import closing, contextmanager, ExitStack, suppress
 import json
+from hashlib import sha256
 from pathlib import Path
 import select
 import socket
@@ -10,7 +11,8 @@ import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Event, Lock, Thread
+from threading import Condition, Event, Lock, Thread
+from time import time
 from uuid import UUID, uuid4
 
 import tui_kernel_catalog as catalog
@@ -27,13 +29,24 @@ def _scope(reservation):
     return json.dumps([reservation[key] for key in FIELDS], separators=(",", ":"))
 
 
-def record_owner(reservation, version):
-    """在首次发送前原子确认会话归属。@param reservation 预留身份。@param version 实际版本。@return 无。"""
+def record_owner(reservation, version, actor_key=None):
+    """在首次发送前原子确认会话归属。@param reservation 预留身份。@param version 实际版本。@param actor_key 原进程的完整工具归属。@return 已登记的工具归属摘要或空。"""
     scope = _scope(reservation)
     with closing(sqlite3.connect(OWNERS, timeout=10)) as db, db:
         db.execute("INSERT OR IGNORE INTO owners(scope,version) VALUES(?,?)", (scope, version))
         if db.execute("SELECT version FROM owners WHERE scope=?", (scope,)).fetchone()[0] != version:
             raise ValueError("原会话已交给另一内核")
+        if actor_key is not None:
+            encoded = json.dumps(actor_key, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            actor = sha256(encoded.encode()).hexdigest()
+            db.execute("INSERT OR IGNORE INTO actor_scopes(actor,scope) VALUES(?,?)", (actor, scope))
+            return actor
+
+
+def record_completion(actor, revision):
+    """登记已正常交付的工具续轮。@param actor 归属摘要。@param revision 原回执修订。@return 无。"""
+    with closing(sqlite3.connect(OWNERS, timeout=1)) as db, db:
+        db.execute("UPDATE actor_scopes SET closed_revision=? WHERE actor=?", (revision, actor))
 
 
 def _line(sock):
@@ -113,6 +126,12 @@ class Worker:
         with self._connection(b"I", 1) as caller:
             return caller.recv(1) == b"1"
 
+    def scope_busy(self, scope):
+        """检查这个会话的活动进程、等待者和后台派工。@param scope 完整绑定。@return 是否须留在原核。"""
+        with self._connection(b"S", 4) as caller:
+            _send(caller, {"scope": json.loads(scope)})
+            return caller.recv(1) != b"0"
+
     def connect(self, hello):
         """打开一次实际内核握手。@param hello 原握手。@return 新连接和握手结果。"""
         caller = self._connection(b"C", TIMEOUT)
@@ -149,9 +168,11 @@ class KernelMux:
         self.workers = {}
         self.epoch = None
         self.pending = {}
+        self.routed = Condition(self.lock)
         self.stopping = Event()
         with closing(sqlite3.connect(OWNERS)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS owners (scope TEXT PRIMARY KEY, version TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS actor_scopes (actor TEXT PRIMARY KEY, scope TEXT NOT NULL, closed_revision TEXT)")
         self.arena = TemporaryDirectory(prefix="flower-v2-kernel-")
         self.budget = Path(self.arena.name) / "admission.sqlite"
         admission.initialize(self.budget)
@@ -180,18 +201,56 @@ class KernelMux:
                 with self.lock:
                     worker.users -= 1
 
+    def _idle_for_transfer(self, db, scope, version):
+        # 此 scope 正在单独选择版本。其它会话可继续准入；旧工作进程在查询期间保有租约。
+        try:
+            with self._lease(version, self.epoch, existing_only=True) as worker:
+                if worker is not None and worker.scope_busy(scope):
+                    return False
+            receipts = OWNERS.parent / "tui-reconnect/receipts.db"
+            if not receipts.exists():
+                return True
+            db.execute("ATTACH DATABASE ? AS saved", (receipts.as_uri() + "?mode=ro",))
+            # 进程退出后仍可能有未交付的工具。老库无归属索引的待回执先留给原核。
+            pending = db.execute("""SELECT 1 FROM saved.receipts r LEFT JOIN actor_scopes a ON a.actor=r.actor
+                                    WHERE r.expires>? AND (a.scope=? OR a.actor IS NULL)
+                                    AND (a.closed_revision IS NULL OR a.closed_revision != r.revision) LIMIT 1""",
+                                 (time(), scope)).fetchone()
+            return pending is None
+        except (OSError, EOFError, sqlite3.Error):
+            return False
+
     @contextmanager
     def _route(self, reservation, fallback):
         scope = _scope(reservation)
-        with self.lock:
-            if scope in self.pending:
-                version, count = self.pending[scope]
+        with self.routed:
+            self.routed.wait_for(lambda: scope not in self.pending or self.pending[scope] is not None)
+            choose = scope not in self.pending
+            if choose:
+                self.pending[scope] = None
             else:
-                with closing(sqlite3.connect(OWNERS, timeout=10)) as db:
+                version, count = self.pending[scope]
+                self.pending[scope] = version, count + 1
+        if choose:
+            try:
+                with closing(sqlite3.connect(OWNERS, timeout=10, uri=True)) as db, db:
                     row = db.execute("SELECT version FROM owners WHERE scope=?", (scope,)).fetchone()
-                version, count = row[0] if row else fallback, 0
-            # 重叠的准备共用同一解释器；实际发送前取消的最后一份准备不占用永久归属。
-            self.pending[scope] = version, count + 1
+                    version = row[0] if row else fallback
+                    if (version != fallback and reservation.get("continuation_only") is False
+                            and reservation.get("agent_hint") is None and self._idle_for_transfer(db, scope, version)
+                            and catalog.selection()["active"] == fallback):
+                        changed = db.execute("UPDATE owners SET version=? WHERE scope=? AND version=?",
+                                             (fallback, scope, version)).rowcount
+                        if changed == 1:
+                            version = fallback
+            except BaseException:
+                with self.routed:
+                    del self.pending[scope]
+                    self.routed.notify_all()
+                raise
+            with self.routed:
+                self.pending[scope] = version, 1
+                self.routed.notify_all()
         try:
             yield version
         finally:

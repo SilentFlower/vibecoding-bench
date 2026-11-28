@@ -2,7 +2,7 @@
 
 from base64 import b64decode
 from collections import Counter, deque
-from contextlib import ExitStack, closing, suppress
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 import fcntl
 from functools import partial
@@ -36,8 +36,8 @@ from tui_cold_history import (
 from tui_direct import DirectModel, DirectRejected
 from tui_reconnect import ReceiptCheckpoints, digest
 from tui_input_policy import (
-    CONTEXT_BETA, SYSTEM_CLEAR_AT_BETA, SYSTEM_EFFORT_BETA, InputRejection,
-    custom_tool_type, direct_model_options, legacy_custom_tool_lists, native_input,
+    CONTEXT_BETA, NATIVE_PROVIDER_FIELDS, SYSTEM_CLEAR_AT_BETA, SYSTEM_EFFORT_BETA, InputRejection,
+    custom_tool_type, direct_model_options, legacy_custom_tool_lists, native_input, native_system_text,
 )
 from tui_messages import (
     BODY_LIMIT,
@@ -48,6 +48,7 @@ from tui_messages import (
     SubagentBindingError,
     SubagentCapacityError,
     WireStep,
+    _blocks,
     history_digest,
     input_message,
     prompt_text,
@@ -90,6 +91,9 @@ class _AgentOffer:
     conflicted: bool = False
     asynchronous: bool = False
     messages: Counter = field(default_factory=Counter)
+    confirmed_messages: Counter = field(default_factory=Counter)
+    submitted_messages: Counter | None = None
+    parent_identity: tuple | None = None
 
     def waiting_ancestors(self):
         """枚举因本次同步依赖驻留的进程。@return 尚未收到回执的父链。"""
@@ -110,6 +114,7 @@ class _Waiting:
 
     actor_key: tuple
     offer: _AgentOffer | None = None
+    # 已安装的宿主用此字段区分辅助查询与真正的子代理派工。
     agent_summary: bool = False
     recovering: bool = False
     fork: bool = False
@@ -325,6 +330,7 @@ class _Actor:
         self.reservation = reservation
         self.agent_offer = agent_offer
         self.agent_messages = Counter()
+        self.prior_agent_messages = None
         self.agent_offers = {}
         self.completed_normally = False
         self.settings = settings
@@ -420,7 +426,7 @@ class _Actor:
         try:
             home, mod = self.driver.launcher.session_paths(command)
             server = ThreadingHTTPServer(("127.0.0.1", 0), _Callback)
-            with closing(server), ExitStack() as history_resources:
+            with server, ExitStack() as history_resources:
                 server.actor = self
                 self.port = server.server_address[1]
                 endpoint = "http://127.0.0.1:" + str(self.port)
@@ -525,7 +531,8 @@ class _Actor:
                     thinking = self.settings.get("thinking", {})
                     if thinking.get("type") == "disabled":
                         env["MAX_THINKING_TOKENS"] = "0"
-                    elif plan is not None and thinking.get("type") == "enabled":
+                    elif (plan is not None and thinking.get("type") == "enabled"
+                          and type(thinking.get("budget_tokens")) is int and thinking["budget_tokens"] > 0):
                         env["CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING"] = "1"
                         env["MAX_THINKING_TOKENS"] = str(thinking["budget_tokens"])
                     if launch_plan is not None:
@@ -708,7 +715,7 @@ class _Actor:
                     raise ValueError("模型响应未完整结束")
                 self.step.terminal_seen = True
                 # 2.1.293 确认模型拒答后会尝试开启下一步。原响应已完整结束，此时即可交付。
-                if self.step.reason in ("tool_use", "refusal") or self.direct is not None and self.step.reason == "max_tokens":
+                if self.step.reason in ("tool_use", "refusal") or self.direct is not None and self.step.reason in ("max_tokens", "stop_sequence"):
                     self._finish_step()
             elif path == "/complete" and self.step is not None:
                 if (
@@ -1335,18 +1342,39 @@ def _receipt_request(body, reservation, *, cache_ttl=None, previous=None):
     return request
 
 
+def _auto_mode_classifier(body):
+    """识别 Claude Code 向模型提交的自动权限判定。@param body 原生 Messages。@return 是否使用独立会话。"""
+    if body.get("tools"):
+        return False
+    policy = native_system_text(body["system"])
+    return ("<block>" in policy or "<severity>" in policy) and any(
+        block.get("type") == "text" and isinstance(block.get("text"), str) and block["text"].lstrip().startswith("<transcript>")
+        for row in body["messages"] if row["role"] == "user" for block in _blocks(row)
+    )
+
+
 def _native_provider_options(body, policy, cache_ttl):
     # 用外层的原名、角色和工具回执构造本轮业务字段，账户认证和计费封口仍由官方引擎生成。
     effective = model_body(body, {**(policy or {"sub2api": False, "adaptive": False}), "ttl": cache_ttl}, native=True)
-    fields = ("messages", "thinking", "output_config", "context_management", "safeguards", "cache_control", "max_tokens")
-    return {"tools": effective.get("tools", []), **{key: effective[key] for key in fields if key in effective}}
+    return {"tools": [], **{key: value for key, value in effective.items() if key in NATIVE_PROVIDER_FIELDS}}
 
 
-def _native_model_betas(options):
-    # 分类器由外层客户端启用，内层 CLI 只在本轮补齐它对应的原生能力头。
-    return ["dangerous-tool-use-2026-09-03"] if any(
-        rule.get("type") == "dangerous_tool_use" for rule in options.get("safeguards", ())
-    ) else []
+def _native_model_betas(options, headers):
+    # 子代理可直接从带消息级 system 的首问开始。外层正文与它声明的协议功能必须一起到达模型。
+    # 账号身份、认证和 SDK 自身的标识由实际发请求的 CLI 提供。
+    features = {"context-1m-2025-08-07", "context-management-2025-06-27", "prompt-caching-scope-2026-01-05",
+                "per-turn-control-2026-07-01", SYSTEM_CLEAR_AT_BETA,
+                SYSTEM_EFFORT_BETA, "mid-conversation-tool-changes-2026-07-01", "inline-tools-2026-09-15",
+                "effort-2025-11-24", "thinking-display-updates-2026-08-18", "interleaved-thinking-2025-05-14"}
+    offered = (value.strip() for value in headers.get("anthropic-beta", "").split(","))
+    betas = [value for value in offered if value in features]
+    system_rows = [row for row in options.get("messages", ()) if row["role"] == "system"]
+    if any("output_config" in row for row in system_rows):
+        betas.append("per-turn-control-2026-07-01")
+    if any(rule.get("type") == "dangerous_tool_use" for rule in options.get("safeguards", ())):
+        betas.append("dangerous-tool-use-2026-09-03")
+    return list(dict.fromkeys(betas))
+
 
 
 class _Reserved:
@@ -1370,7 +1398,7 @@ class _Reserved:
         self.model_betas = []
         if actor.direct is not None and actor.cold_history is not None and actor.cold_history.native_cc:
             self.direct_options.update(_native_provider_options(body, reservation.get("body_policy"), actor.cold_history.cache_ttl))
-            self.model_betas = _native_model_betas(self.direct_options)
+            self.model_betas = _native_model_betas(self.direct_options, self.model_headers)
         elif not is_native and (choice := self.direct_options.get("tool_choice")) and choice["type"] == "tool":
             self.direct_options["tool_choice"] = {**choice, "name": MCP_PREFIX + choice["name"]}
         if actor.direct is not None and actor.cold_history is not None:
@@ -1449,7 +1477,9 @@ class _Reserved:
             if self.kind == "new" and actor.agent_offer is not None:
                 if not actor.driver._valid_agent(actor.agent_offer, actor.identity[-1], actor.agent_messages):
                     raise SubagentBindingError("子代理所属原轮已结束或取消")
+                actor.prior_agent_messages = actor.agent_offer.submitted_messages
                 actor.agent_offer.submitted = True
+                actor.agent_offer.submitted_messages = actor.agent_messages.copy()
             self.capture_assembly = command.get("capture_assembly") is True
             self.upstream_session_id = command.get("upstream_session_id")
             if self.answers:
@@ -1580,8 +1610,17 @@ class SessionDriver:
             if self.sessions.get(actor.identity) is actor:
                 del self.sessions[actor.identity]
                 actor.slot.release_after_close()
-                if actor.agent_offer is not None and not actor.agent_offer.submitted:
-                    actor.agent_offer.claimed = None
+                offer = actor.agent_offer
+                if offer is not None:
+                    # 模型已明确拒绝且没有生成内容。只归还原任务给客户端另发的请求，此处不再投模型。
+                    refused = (isinstance(actor.failure, ModelResponseError)
+                               and actor.failure.source == "managed_oauth_http" and 400 <= actor.failure.status < 500
+                               and actor.step is not None and not actor.step.started)
+                    if refused:
+                        offer.submitted_messages = actor.prior_agent_messages
+                        offer.submitted = actor.prior_agent_messages is not None
+                    if not offer.submitted or offer.background_id == actor.identity[-1]:
+                        offer.claimed = None
                 if not actor.completed_normally:
                     for child in self.sessions.values():
                         if (
@@ -1608,20 +1647,23 @@ class SessionDriver:
         ]:
             del self.background_agents[key]
 
-    def _record_message(self, actor, arguments, *, failed=False):
+    def _record_message(self, actor, arguments, *, failed=False, confirmed=False):
         recipient, message = arguments.get("to"), arguments.get("message")
         if not isinstance(recipient, str) or not isinstance(message, str):
             return
         offer = self.background_agents.get((*actor.identity[:5], recipient))
-        if offer is None or offer.parent is not actor or time.monotonic() >= offer.until:
+        if (offer is None or offer.parent_identity != actor.identity or offer.conflicted
+                or time.monotonic() >= offer.until):
             return
         digest = sha256(message.encode()).digest()
-        if failed:
+        if confirmed:
+            offer.confirmed_messages[digest] += 1
+        elif failed:
             if offer.messages[digest] > 1:
                 offer.messages[digest] -= 1
             else:
                 offer.messages.pop(digest, None)
-        elif not offer.submitted:
+        else:
             offer.messages[digest] += 1
 
     def _acknowledge_agents(self, actor, answers):
@@ -1637,6 +1679,7 @@ class SessionDriver:
                 # 工具回执本身只结束父等待；失败或普通前台结果不能授予后台启动。
                 continue
             offer.background_id = hint
+            offer.parent_identity = actor.identity
             key = (*actor.identity[:5], hint)
             prior = self.background_agents.get(key)
             if prior is not None and prior is not offer:
@@ -1648,6 +1691,8 @@ class SessionDriver:
                 or len(self.background_agents) < _BACKGROUND_AGENT_LIMIT
             ):
                 self.background_agents[key] = offer
+                if offer.submitted and key not in self.sessions:
+                    offer.claimed = None
                 newly_bound.add(hint)
         # 同一父轮可以同时发出启动与追加消息。收到启动回执才有可核对的收件人。
         for block in actor.expected or ():
@@ -1662,20 +1707,26 @@ class SessionDriver:
                     self._record_message(actor, arguments)
             elif failed:
                 self._record_message(actor, arguments, failed=True)
+            if not failed:
+                self._record_message(actor, arguments, confirmed=True)
         self.lock.notify_all()
 
     def _claim_agent(self, identity, hint, prompts, extras, ticket):
         self._prune_background()
         matched = self.background_agents.get((*identity, hint))
         if matched is not None:
+            # 已交付的任务只能由同一子 ID 携带新增的原父指令继续。相同请求仍只能认领一次。
             if (
                 matched.prompt not in prompts
                 or (ticket.groups is not None and matched.group not in ticket.groups)
                 or matched.claimed is not None
+                or (matched.submitted_messages is not None and not matched.submitted_messages < extras)
                 or matched.conflicted
                 or not extras <= matched.messages
             ):
                 raise SubagentBindingError("子代理与已登记的后台启动回执不符")
+            if not extras <= matched.confirmed_messages:
+                return None
             matched.claimed = hint
             return matched
         matching = []
@@ -1735,7 +1786,7 @@ class SessionDriver:
         if key in self.sessions:
             return False
         if ticket.agent_summary:
-            # 只有原子代理正在等工具时才借一个空闲物理位；父子派工已经排队时先满足派工。
+            # 父轮等外部工具时，权限判定与进度查询可以使用空闲的进程名额。
             owner = self.sessions.get(key[:-1])
             return ordinary_room or (
                 owner is not None and owner.expected is not None and not owner.dead.is_set()
@@ -1811,6 +1862,11 @@ class SessionDriver:
             # 同一个子代理的重复查询串行使用自己的进度工作区，避免每次心跳创建一份持久 HOME。
             actor_key = (*actor_key, "agent-summary")
         offered, returned = split_reply(messages)
+        classifier = is_native and agent_hint is None and not returned and _auto_mode_classifier(body)
+        if classifier:
+            # 权限判定先于客户端执行工具。它使用独立进程，父轮继续持有原工具回执。
+            actor_key = (*actor_key, "auto-mode-classifier")
+        side_query = summary or classifier
         policy = reservation.get("body_policy")
         # input_message 已归一顶层思考参数。直发按实际模型的原生计划校验该参数。
         native_body_policy = not policy or not (policy["sub2api"] or (policy["adaptive"] and not self.direct_mode))
@@ -2034,8 +2090,12 @@ class SessionDriver:
                     raise ValueError("原工具回执已被认领")
         launch_plan = recovery_history or cold
         prompt = launch_plan.submitted_prompt() if launch_plan is not None else prompt_text(messages)
-        fork_actor = agent_hint is None and actor_key != identity
+        fork_actor = agent_hint is None and actor_key != identity and not classifier
         with self.lock:
+            if agent_hint is not None and not summary:
+                # 公开错误可能先于原进程回收送达。等这个已退出或正退出的子进程释放原名额。
+                while (previous_actor := self.sessions.get(actor_key)) is not None and previous_actor.dead.is_set():
+                    self.lock.wait(min(remaining(), 0.05))
             if agent_hint is not None and not summary and (
                 actor_key in self.sessions
                 or any(item.actor_key == actor_key for item in self.waiters)
@@ -2047,7 +2107,7 @@ class SessionDriver:
                 if child_text.endswith("\n"):
                     prompts.append(sha256(child_text[:-1].encode()).digest())
             offer = None
-            ticket = _Waiting(actor_key, agent_summary=summary, recovering=checkpoint is not None,
+            ticket = _Waiting(actor_key, agent_summary=side_query, recovering=checkpoint is not None,
                               fork=fork_actor, fork_origin=fork_origin)
             handoff_limit = time.monotonic() + _AGENT_HANDOFF_SECONDS
             try:
@@ -2063,7 +2123,7 @@ class SessionDriver:
                             raise SubagentAmbiguousError("本次预留结束前未收到对应启动回执") from None
                         raise
                     capacity = self.capacity.snapshot()
-                    if (summary and capacity.in_use >= capacity.limit and self.sessions
+                    if (side_query and capacity.in_use >= capacity.limit and self.sessions
                             and all(actor.expected and actor.claim is None for actor in self.sessions.values())):
                         # 全部物理位都在等外部工具。让进度请求退避，把下一次准入留给真回执。
                         raise TimeoutError("原工具等待已占满账号物理进程额度")
@@ -2118,7 +2178,7 @@ class SessionDriver:
                             actor_reservation = {**reservation, "session_id": AGENT_SESSION_PREFIX + str(branch_id)}
                         elif checkpoint is not None:
                             actor_reservation = {**reservation, "session_id": branch}
-                        elif fork_actor:
+                        elif fork_actor or classifier:
                             branch_id = UUID(bytes=sha256(_json(actor_key).encode()).digest()[:16], version=4)
                             actor_reservation = {**reservation, "session_id": AGENT_SESSION_PREFIX + str(branch_id)}
                         elif offer is not None:
@@ -2138,9 +2198,10 @@ class SessionDriver:
                         )
                         actor.cold_history = cold
                         actor.recovery_history = recovery_history
-                        if fork_actor:
+                        if fork_actor or classifier:
+                            # 通知 sender 为本次独立进程绑定分支目录，避免写入正在等回执的父目录。
                             actor.fork_session = actor_reservation["session_id"]
-                            actor.fork_borrowed_slot = fork_origin is not None and not ordinary_room
+                            actor.fork_borrowed_slot = (fork_origin is not None or classifier) and not ordinary_room
                             actor.fork_results = fork_results
                         actor.signed_tool_models = signed_tool_models
                         if checkpoint is not None:
@@ -2181,7 +2242,7 @@ class SessionDriver:
                 if (
                     offer is not None
                     and actor_key not in self.sessions
-                    and not offer.submitted
+                    and (not offer.submitted or offer.background_id == agent_hint)
                 ):
                     offer.claimed = None
                 if ticket in self.waiters:

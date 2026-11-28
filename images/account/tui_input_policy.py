@@ -18,6 +18,11 @@ _API_FIELDS = {
     "context_management",
     "metadata",
 }
+# 这些字段随当前模型步骤交给官方引擎。启动计划只消费自己实际使用的字段。
+NATIVE_PROVIDER_FIELDS = frozenset({
+    "messages", "tools", "max_tokens", "thinking", "context_management", "output_config", "tool_choice",
+    "safeguards", "cache_control", "temperature", "stop_sequences", "top_p", "top_k", "service_tier",
+})
 _IDENTITIES = {
     "You are Claude Code, Anthropic's official CLI for Claude.",
     "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
@@ -44,6 +49,11 @@ def direct_model_options(body, *, native=False):
     """取得当前交互步骤的提供方参数。@param body 已通过 Messages 结构校验的请求。
     @param native 是否为官方客户端原生结构。@return 参数对象。"""
     options = {}
+    if native and "stop_sequences" in body:
+        stops = body["stop_sequences"]
+        if not isinstance(stops, list) or not all(isinstance(stop, str) and stop for stop in stops):
+            raise InputRejection("invalid_parameter")
+        options["stop_sequences"] = stops
     output = body.get("output_config", {})
     if "format" in output:
         schema = output["format"]

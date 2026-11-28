@@ -222,6 +222,7 @@ class _Projection:
         self.saw_thinking = False
         self.saw_signed = False
         self.stop = None
+        self.stop_sequence = None
 
     def _emit(self, event, *, terminal=False):
         self.actor._observe(self.step, event)
@@ -270,6 +271,7 @@ class _Projection:
             raise ValueError('原生直发终态后收到新的分片')
         if kind == 'stop':
             self.stop = (chunk.get('stopReason'), chunk.get('usage'))
+            self.stop_sequence = chunk.get('stopSequence')
             return
         if kind == 'thinking':
             self.saw_thinking = True
@@ -307,17 +309,26 @@ class _Projection:
 
     def finish(self, result):
         reason, usage = result.get('reason'), result.get('usage')
-        if (reason not in ({'tool_use'} if self.tools else {'end_turn', 'max_tokens'})
+        if (reason not in ({'tool_use'} if self.tools else {'end_turn', 'max_tokens', 'stop_sequence'})
                 or self.stop != (reason, usage)
                 or result.get('serverTools') != 0 or (self.saw_thinking and not self.saw_signed)
                 or not isinstance(usage, dict) or any(type(usage.get(key)) is not int or usage[key] < 0
                     for key in ('input_tokens', 'output_tokens'))):
             raise ModelResponseError(502, b'', source='local_provider_event')
+        matched = None
+        if reason == 'stop_sequence':
+            stops = self.handle.direct_options.get('stop_sequences', [])
+            matched = result.get('stopSequence') or self.stop_sequence
+            if matched is None and len(stops) == 1:
+                # 原引擎只上报命中原因时，唯一提交的停止词就是上游命中的值。
+                matched = stops[0]
+            if matched not in stops or matched is None:
+                raise ModelResponseError(502, b'', source='local_provider_event')
         answer = result.get('answer')
         if not self.tools and (not isinstance(answer, str) or self.text_digest.digest() != sha256(answer.encode()).digest()):
             raise ValueError('公开文本增量与官方步骤结果不符')
         self._open()
         for index in self.indices:
             self._emit({'type': 'content_block_stop', 'index': index})
-        self._emit({'type': 'message_delta', 'delta': {'stop_reason': reason, 'stop_sequence': None}, 'usage': usage})
+        self._emit({'type': 'message_delta', 'delta': {'stop_reason': reason, 'stop_sequence': matched}, 'usage': usage})
         self._emit({'type': 'message_stop'}, terminal=True)

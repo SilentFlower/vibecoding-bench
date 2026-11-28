@@ -100,8 +100,16 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual([row["role"] for row in options["messages"]], [row["role"] for row in body["messages"]])
                     if len(body["messages"]) == 2:
                         self.assertEqual(options["messages"][1]["content"][0]["cache_control"], {**marker, "ttl": "1h"})
-            with self.assertRaises(InputRejection):
-                driver.prepare(identity, encode({**request, "messages": [user, {**control, "clear_at": "未知"}]}))
+            extended = {**control, "output_config": {"effort": "high", "task_budget": {"type": "tokens", "total": 128}}}
+            options = {"top_p": 0.8, "top_k": 5, "service_tier": "standard_only", "tool_choice": {"type": "auto"},
+                       "output_config": extended["output_config"], "tools": [{**tools[0], "defer_loading": True}],
+                       "model": "claude-sonnet-5", "thinking": {"type": "adaptive"},
+                       "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]}}
+            with closing(driver.prepare(identity, encode({**request, **options, "messages": [user, extended]}))) as h:
+                for field in options.keys() - {"model"}:
+                    self.assertEqual(h.direct_options[field], options[field])
+                self.assertEqual(h.direct_options["messages"][-1]["output_config"], extended["output_config"])
+                self.assertEqual(h.actor.cold_history.effort, "high")
 
     def test_cc_fork_scope_is_bound_to_the_current_receipt_revision(self):
         """完整 CC 分叉按根选项核验，保留旧原回执的读取与提交。@return 无。"""
@@ -1087,6 +1095,31 @@ class SessionTests(unittest.TestCase):
                 reserved.send({})
             with self.assertRaises(SubagentBindingError):
                 driver.prepare(candidate, encode(child))
+
+    def test_background_provider_rejection_returns_only_the_original_child_claim(self):
+        """已知上游拒绝允许外层重新发问；传输结果未知或子 ID 不同仍由原归属处理。@return 无。"""
+        body = self._body()
+        parent_id = self._identity("retry-child")
+        child_id = {**parent_id, "agent_hint": "child"}
+        raw = encode({**body, "messages": [{"role": "user", "content": "统计行数\n"}]})
+        for source, retry in (("managed_oauth_http", True), ("local_provider_event", False)):
+            with self.subTest(source=source), closing(self._driver(2)) as driver:
+                dispatch = self._agent("launch", "统计行数")
+                parent = self._offered(driver.prepare(parent_id, encode(body)), dispatch)
+                self._finish_background(parent, driver.prepare(parent_id,
+                    self._background_returning(body, [dispatch], launch="child")))
+                with closing(driver.prepare(child_id, raw)) as child:
+                    child.send({})
+                    child.actor.step = WireStep([])
+                    child.actor.abort(ModelResponseError(400, b"", source=source))
+                with self.assertRaises(SubagentBindingError):
+                    driver.prepare({**child_id, "agent_hint": "other"}, raw)
+                if retry:
+                    with closing(driver.prepare(child_id, raw)) as again:
+                        self.assertIs(again.actor.agent_offer, driver.background_agents[(*parent.identity, "child")])
+                else:
+                    with self.assertRaises(SubagentBindingError):
+                        driver.prepare(child_id, raw)
 
     def test_background_child_receipt_accepts_one_cli_line_feed(self):
         """启动回执与子 ID 配对后，仅兼容首轮业务文本多一个换行。@return 无。"""
