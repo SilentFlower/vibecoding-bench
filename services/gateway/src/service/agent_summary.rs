@@ -60,7 +60,13 @@ pub(super) fn describe_action(name: &str, args: &Value, failed: bool) -> String 
 
 /// 核对 Messages 的辅助查询布局及紧邻的整组回执。@param body 公开请求。@return 动作及规范工具组。
 pub(super) fn messages_summary(body: &Value) -> Option<(String, Vec<&str>)> {
-    let (last, history) = body["messages"].as_array()?.split_last()?;
+    // Claude Code 的进度查询末尾可附消息级系统指令。只在识别时跳过系统行，转发仍用完整原文。
+    let mut dialogue = body["messages"]
+        .as_array()?
+        .iter()
+        .rev()
+        .filter(|row| row["role"] != "system");
+    let last = dialogue.next()?;
     if last["role"] != "user" {
         return None;
     }
@@ -76,16 +82,16 @@ pub(super) fn messages_summary(body: &Value) -> Option<(String, Vec<&str>)> {
     if !is_summary_prompt(prompt) {
         return None;
     }
-    let (results, history) = if results.is_empty() {
-        let (user, history) = history.split_last()?;
+    let results = if results.is_empty() {
+        let user = dialogue.next()?;
         if user["role"] != "user" {
             return None;
         }
-        (user["content"].as_array()?.as_slice(), history)
+        user["content"].as_array()?.as_slice()
     } else {
-        (results, history)
+        results
     };
-    let previous = history.last()?;
+    let previous = dialogue.next()?;
     if previous["role"] != "assistant" {
         return None;
     }
@@ -163,5 +169,20 @@ mod tests {
             .unwrap()
             .push(json!({"role":"user","content":prompt}));
         assert_eq!(messages_summary(&body), expected);
+        let system = json!({"role":"system","content":[text("本轮客户端系统指令")]});
+        let rows = body["messages"].as_array_mut().unwrap();
+        rows.insert(1, system.clone());
+        rows.push(system.clone());
+        assert_eq!(messages_summary(&body), expected);
+        body["messages"] = json!([
+            {"role":"assistant","content":[{"type":"tool_use","id":"only","name":"Bash","input":{}}]},
+            {"role":"user","content":[result("only"),text(&prompt)]}, system
+        ]);
+        assert_eq!(
+            messages_summary(&body),
+            Some(("Running a shell command".to_owned(), vec!["only"]))
+        );
+        body["messages"][1]["content"][1] = text("换一个问题");
+        assert_eq!(messages_summary(&body), None);
     }
 }
