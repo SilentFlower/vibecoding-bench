@@ -1,6 +1,8 @@
 """验证正式直发的许可、代理归属和同一步公开事件。"""
 
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Condition, Event
 from time import time_ns
 from types import SimpleNamespace
@@ -35,6 +37,27 @@ class DirectModelTests(TestCase):
         self.offer = {'url': MODEL_PATHS[0], 'body': '{"stream":true}'}
         self.scope = {'turn': 'turn', 'step': 2}
         self.usage = {'input_tokens': 37, 'output_tokens': 19}
+
+    def test_cache_ttl_uses_only_this_native_response_and_its_total(self):
+        """相同用量的旧响应或错误档案不能为本轮补分档。@return 无。"""
+        direct = self.direct
+        direct.session_id = 'original'
+        direct.request_id = 'req_current'
+        split = {'ephemeral_5m_input_tokens': 3, 'ephemeral_1h_input_tokens': 7}
+        usage = {'cache_creation_input_tokens': 10}
+        with TemporaryDirectory() as root, patch('tui_direct.monotonic', side_effect=[0, 1] * 4):
+            direct.transcript = Path(root) / 'original.jsonl'
+            def record(request, session, total):
+                row = {'type': 'assistant', 'requestId': request, 'sessionId': session,
+                       'message': {'usage': {'cache_creation_input_tokens': total, 'cache_creation': split}}}
+                direct.transcript.write_text(json.dumps(row) + '\n')
+                direct.transcript.chmod(0o600)
+            for request, session, total in [('req_other', 'original', 10), ('req_current', 'other', 10),
+                                            ('req_current', 'original', 9)]:
+                record(request, session, total)
+                self.assertIsNone(direct._cache_split(usage))
+            record('req_current', 'original', 10)
+            self.assertEqual(direct._cache_split(usage), split)
 
     def publish(self, batch):
         """记录客户端此刻可读的实际帧。@param batch 单事件数据。@return 无。"""

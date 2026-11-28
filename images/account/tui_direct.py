@@ -126,11 +126,12 @@ class DirectModel:
                     if self.request_id.encode() not in line:
                         continue
                     row = json.loads(line)
-                    if (row.get("type") != "assistant" or row.get("isSidechain")
+                    if (not isinstance(row, dict) or row.get("type") != "assistant" or row.get("isSidechain")
                             or row.get("sessionId") != self.session_id or row.get("requestId") != self.request_id):
                         continue
-                    actual = row.get("message", {}).get("usage") or {}
-                    split = actual.get("cache_creation")
+                    message = row.get("message")
+                    actual = message.get("usage") if isinstance(message, dict) else None
+                    split = actual.get("cache_creation") if isinstance(actual, dict) else None
                     if not isinstance(split, dict):
                         continue
                     keys = ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")
@@ -252,7 +253,7 @@ class DirectModel:
             if not self.http_ok or step is not self.step or step.stopped or step.native != (payload['turn'], payload['step']):
                 raise DirectRejected('事件不属于当前直发模型步骤')
             if self.projection is None:
-                self.projection = _Projection(self.actor, step, handle)
+                self.projection = _Projection(self, step, handle)
             return self.projection
 
     def observe(self, payload, *, signed=False):
@@ -270,8 +271,8 @@ class DirectModel:
 
 
 class _Projection:
-    def __init__(self, actor, step, handle):
-        self.actor, self.step, self.handle = actor, step, handle
+    def __init__(self, direct, step, handle):
+        self.direct, self.actor, self.step, self.handle = direct, direct.actor, step, handle
         self.text = {}
         self.text_digest = sha256()
         self.tools = {}
@@ -369,7 +370,7 @@ class _Projection:
     def final_usage(self):
         """取得本次响应的公开末段用量。@return 含真实缓存分档或只有原总量的 SSE 帧。"""
         event = self.usage_event
-        split = self.actor.direct._cache_split(event["usage"])
+        split = self.direct._cache_split(event["usage"])
         if split is not None:
             event = {**event, "usage": {**event["usage"], "cache_creation": split}}
         return _frame(event)
@@ -398,9 +399,8 @@ class _Projection:
         for index in self.indices:
             self._emit({'type': 'content_block_stop', 'index': index})
         event = {'type': 'message_delta', 'delta': {'stop_reason': reason, 'stop_sequence': matched}, 'usage': usage}
-        direct = self.actor.direct
         if (usage.get('cache_creation_input_tokens', 0) > 0 and 'cache_creation' not in usage
-                and direct.request_id and direct.transcript is not None):
+                and self.direct.request_id and self.direct.transcript is not None):
             # Mod 的结束事件只有总量。暂存末帧，让 CLI 先完成同一响应的档案写入。
             self.usage_event = event
             self.actor._observe(self.step, event)
