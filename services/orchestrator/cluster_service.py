@@ -339,6 +339,29 @@ class ClusterService:
                 self.nodes[node_id] = SshNode(row['node_key'], config, self.private_root, self.transport_root)
             return self.nodes[node_id]
 
+    def node_kernel_operation(self, node_id: int, operation: str, body: dict) -> dict:
+        """沿已有节点安装锁执行内核目录操作。@param node_id 登记节点。@param operation 固定内核操作。@param body 私有输入。@return 节点实际回执。"""
+        from tui_kernel_control import KERNEL_OPERATIONS
+        if operation not in KERNEL_OPERATIONS:
+            raise ValueError('节点内核操作无效')
+        with self.lock:
+            if self.closing:
+                raise ValueError('节点服务正在关闭')
+            lock = self.operation_locks.setdefault(node_id, threading.Lock())
+        if not lock.acquire(blocking=False):
+            raise ValueError('节点维护操作进行中')
+        try:
+            # 节点移除、换批都会重建或清理相同数据根，取得原节点锁后再确认目标归属。
+            row = self.store.get(node_id)
+            if row['kind'] != 'ssh' or json.loads(row['preparation_json'] or '{}').get('removal'):
+                raise ValueError('目标执行节点已变化或进入移除流程')
+            key, deployment = row['node_key'], os.environ['V3_DEPLOYMENT_ID']
+            payload = {**body, 'deployment': deployment, 'node_key': key}
+            receipt = self.connection(node_id).execution_environment(node_container_name(deployment, key), payload, operation)
+            return {**receipt['kernel'], 'node_key': key}
+        finally:
+            lock.release()
+
     def draft_node(self, *, environment_id: str | None=None, name: str | None=None) -> dict | None:
         """按中央记录识别未提交草稿的冻结节点，初始化标记继续关闭本机回退。
 
