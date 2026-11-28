@@ -8,7 +8,7 @@ on:
         default: false
         type: boolean
       kernel_source_sha:
-        description: 仅签发 V2 内核时填写同仓已审定的完整源码 SHA；留空发布平台
+        description: 仅发布 V2 内核时填写同仓已审定的完整源码 SHA；留空发布平台
         required: false
         type: string
       full_build:
@@ -29,8 +29,6 @@ jobs:
     with:
       source_sha: ${{ inputs.kernel_source_sha }}
       publish: ${{ inputs.publish }}
-    secrets:
-      V3_NATIVE_RELEASE_PRIVATE_KEY: ${{ secrets.V3_NATIVE_RELEASE_PRIVATE_KEY }}
   release:
     if: >-
       github.event_name == 'workflow_dispatch' && inputs.publish && inputs.kernel_source_sha == '' &&

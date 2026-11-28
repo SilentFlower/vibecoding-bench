@@ -1,4 +1,4 @@
-"""隔离签发身份下核对节点入库、已有选择、并发重试和只读账号进程。"""
+"""在临时目录核对节点入库、已有选择、并发重试和只读账号进程。"""
 
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
@@ -21,7 +21,7 @@ import tui_kernel_delivery as delivery
 
 @unittest.skipUnless(os.getuid() == 0, "运行目录强制归属 root，账号读回使用独立 uid 1001")
 class KernelDeliveryTest(unittest.TestCase):
-    """实际 Ed25519 隔离身份与持久节点目录的签发和入库合同。"""
+    """节点持久目录的打包和入库合同。"""
 
     def setUp(self):
         self.temp = TemporaryDirectory()
@@ -37,24 +37,15 @@ class KernelDeliveryTest(unittest.TestCase):
             path = self.modules / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("fixture")
-        self.key = self.root / "isolated-test.pem"
-        self.public = self.make_key(self.key)
-        self.enterContext(patch.dict(os.environ, {"V3_NATIVE_RELEASE_PUBLIC_KEY": self.public}))
         self.enterContext(patch.object(catalog, "ROOT", self.node))
         self.old = self.make_package("old")
         self.new = self.make_package("new")
 
-    @staticmethod
-    def make_key(path):
-        """产生临时测试身份。@param path 临时密钥路径。@return 小写公钥。"""
-        subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", path], check=True, capture_output=True)
-        return subprocess.check_output(["openssl", "pkey", "-in", path, "-pubout", "-outform", "DER"])[-32:].hex()
-
     def make_package(self, value):
-        """冻结并签发一个测试版本。@param value 版本内容。@return 包和摘要。"""
+        """冻结并打包一个测试版本。@param value 版本内容。@return 包和摘要。"""
         (self.modules / "tui_session.py").write_text(value)
         path = self.root / (value + ".zip")
-        expected = package_kernel(self.source, self.key, path)
+        expected = package_kernel(self.source, path)
         return path.read_bytes(), expected
 
     @staticmethod
@@ -66,7 +57,7 @@ class KernelDeliveryTest(unittest.TestCase):
                 archive.writestr(name, raw)
         return result.getvalue()
 
-    def test_reproducible_signed_packages_and_legacy_catalog(self):
+    def test_reproducible_packages_and_legacy_catalog(self):
         """旧目录升级、签发重放和选择修订各自独立。"""
         raw, old = self.old
         (self.modules / "tui_session.py").write_text("old")
@@ -82,15 +73,14 @@ class KernelDeliveryTest(unittest.TestCase):
         self.assertEqual(catalog.change("activate", old, self.new[1])["revision"], 1)
         self.assertEqual(catalog.change("rollback", self.new[1], old)["active"], old)
 
-    def test_corrupt_and_untrusted_packages_preserve_installed_version(self):
-        """逐项拒绝伪签名、错误目标、数据损坏、多余文件和额外尾部。"""
+    def test_corrupt_packages_preserve_installed_version(self):
+        """逐项拒绝错误目标、数据损坏、多余文件和额外尾部。"""
         active = delivery.install_tui_kernel(*self.old)
         catalog_bytes = (self.node / "catalog.json").read_bytes()
         raw, new = self.new
         with ZipFile(BytesIO(raw)) as z:
             entries = {name:z.read(name) for name in z.namelist()}
         cases = {
-            "签名": (self.rewrite({**entries, "manifest.sig": b"x" * 64}), new),
             "目标": (raw, self.old[1]),
             "文件摘要": (self.rewrite({**entries, "tui_direct.py": b"altered"}), new),
             "附加文件": (self.rewrite({**entries, "other": b"extra"}), new),
@@ -99,11 +89,6 @@ class KernelDeliveryTest(unittest.TestCase):
             "截断": (raw[:-10], new),
             "尾部损坏": (raw + b"damage", new),
         }
-        wrong = self.root / "untrusted-test.pem"
-        self.make_key(wrong)
-        output = self.root / "wrong.zip"
-        self.assertEqual(package_kernel(self.source, wrong, output), new)
-        cases["其他签发人"] = (output.read_bytes(), new)
         for label, candidate in cases.items():
             with self.subTest(label=label), self.assertRaises(ValueError):
                 delivery.install_tui_kernel(*candidate)
@@ -112,18 +97,19 @@ class KernelDeliveryTest(unittest.TestCase):
             self.assertEqual(catalog.selection()["active"], self.old[1])
             self.assertFalse((self.node / "bundles" / new).exists())
 
-    def test_missing_and_conflicting_trust(self):
-        """首次只接受部署公钥，首次安装后按本地公钥继续核对。"""
-        with patch.dict(os.environ, {"V3_NATIVE_RELEASE_PUBLIC_KEY": ""}), self.assertRaises(ValueError):
-            delivery.install_tui_kernel(*self.old)
-        self.assertFalse((self.node / "catalog.json").exists())
-        delivery.install_tui_kernel(*self.old)
-        with patch.dict(os.environ, {"V3_NATIVE_RELEASE_PUBLIC_KEY": "b" * 64}), self.assertRaises(ValueError):
-            delivery.install_tui_kernel(*self.new)
-        self.assertEqual(catalog.available()["versions"], [self.old[1]])
-        with patch.dict(os.environ, {"V3_NATIVE_RELEASE_PUBLIC_KEY": ""}):
-            delivery.install_tui_kernel(*self.new)
-        self.assertEqual(json.loads((self.node / "trust.json").read_bytes())["public_key"], self.public)
+    def test_legacy_package_and_catalog_without_keys(self):
+        """旧清单保持原摘要，已安装的版本可以继续回退。"""
+        raw, old = self.old
+        with ZipFile(BytesIO(raw)) as archive:
+            self.assertNotIn("manifest.sig", archive.namelist())
+            entries = {name: archive.read(name) for name in archive.namelist()}
+        legacy = self.rewrite({**entries, "manifest.sig": bytes(64)})
+        target = delivery.install_tui_kernel(legacy, old)
+        self.assertFalse((target / "manifest.sig").exists())
+        self.assertFalse((self.node / "trust.json").exists())
+        delivery.install_tui_kernel(*self.new)
+        catalog.change("activate", old, self.new[1])
+        self.assertEqual(catalog.change("rollback", self.new[1], old)["active"], old)
 
     def test_concurrent_idempotent_registration(self):
         """并发登记两版的多次请求只公开两个完整目录。"""

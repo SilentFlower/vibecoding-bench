@@ -48,7 +48,7 @@ def tui_kernel_router(service_provider):
             raise HTTPException(503, '所选节点的 V2 内核目录或控制组件尚未就绪') from None
         except ValueError:
             raise HTTPException(503 if action == 'releases' else 409,
-                                '请核对所选节点、受信内核包与原活动版本') from None
+                                '请核对所选节点、内核包摘要与原活动版本') from None
 
     @router.get('/releases')
     def releases(node_id: NodeId = None) -> dict:
@@ -57,7 +57,7 @@ def tui_kernel_router(service_provider):
 
     @router.post('/install/{expected}')
     async def install(expected: str, request: Request, node_id: NodeId = None) -> dict:
-        """按清单摘要安装签名包。@param expected 预期摘要。@param request ZIP 原文。@param node_id 登记节点。@return 节点入库回执。"""
+        """按清单摘要安装内核包。@param expected 预期摘要。@param request ZIP 原文。@param node_id 登记节点。@return 节点入库回执。"""
         from tui_kernel_delivery import MAX_PACKAGE_BYTES
         if not IDENTIFIER.fullmatch(expected):
             raise HTTPException(422, '内核摘要格式无效')
