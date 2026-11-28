@@ -441,6 +441,8 @@ class _Actor:
                         f"export const direct = {_json(self.direct is not None)}\n"
                     )
                     if self.direct is not None:
+                        if self.reservation.get("agent_hint") and not self.reservation.get("agent_summary"):
+                            self.direct.opening_path = home / ".claude/flower-agent-opening.json"
                         atomic_text(direct_binding, _json({'endpoint': endpoint, 'bearer': self.direct.bearer}))
                     # 第二层拒绝用于 Mod 未能截获工具的情况，客户端从不触达服务器工具。
                     classic = {

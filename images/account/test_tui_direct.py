@@ -59,6 +59,33 @@ class DirectModelTests(TestCase):
             record('req_current', 'original', 10)
             self.assertEqual(direct._cache_split(usage), split)
 
+    def test_agent_opening_usage_requires_the_current_process_response_and_permit(self):
+        """首帧几项计数只来自本进程本次许可的 HTTPS 响应。@return 无。"""
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "flower-agent-opening.json"
+            self.direct.opening_path = path
+            self.actor.process = SimpleNamespace(pid=25)
+            split = {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 200}
+            counts = {"input_tokens": 35, "output_tokens": 1, "cache_creation_input_tokens": 200,
+                      "cache_read_input_tokens": 40000, "cache_creation": split}
+            def record(pid, request, usage):
+                path.write_text(json.dumps({"pid": pid, "request": request, "usage": usage}))
+                path.chmod(0o600)
+            record(25, "req_current", counts)
+            self.direct.started.set()
+            ticket = self.direct.permit(self.offer)["ticket"]
+            self.direct.response({"ticket": ticket, "status": 200, "streaming": True, "requestId": "req_current"})
+            self.assertIsNone(self.direct.opening_usage())
+            for pid, request, usage in [(26, "req_current", counts), (25, "req_old", counts),
+                                        (25, "req_current", {**counts, "output_tokens": -1})]:
+                record(pid, request, usage)
+                self.assertIsNone(self.direct.opening_usage())
+            record(25, "req_current", counts)
+            self._text("A")
+            self.assertEqual(self.events[0]["message"]["usage"], counts)
+            self.assertFalse(self.claim.opening_usage_placeholder)
+            self.assertEqual(self.events[-1]["delta"]["text"], "A")
+
     def publish(self, batch):
         """记录客户端此刻可读的实际帧。@param batch 单事件数据。@return 无。"""
         self.events.extend(json.loads(frame.split(b'\ndata: ', 1)[1]) for frame in batch)
