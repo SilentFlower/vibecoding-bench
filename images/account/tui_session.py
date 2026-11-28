@@ -111,7 +111,8 @@ class _Waiting:
 
     actor_key: tuple
     offer: _AgentOffer | None = None
-    side_query: bool = False
+    # 已安装的宿主用此字段区分辅助查询与真正的子代理派工。
+    agent_summary: bool = False
     recovering: bool = False
     fork: bool = False
     fork_origin: tuple[tuple, str] | None = None
@@ -1747,7 +1748,7 @@ class SessionDriver:
         key, offer = ticket.actor_key, ticket.offer
         if key in self.sessions:
             return False
-        if ticket.side_query:
+        if ticket.agent_summary:
             # 父轮等外部工具时，权限判定与进度查询可以使用空闲的进程名额。
             owner = self.sessions.get(key[:-1])
             return ordinary_room or (
@@ -2065,7 +2066,7 @@ class SessionDriver:
                 if child_text.endswith("\n"):
                     prompts.append(sha256(child_text[:-1].encode()).digest())
             offer = None
-            ticket = _Waiting(actor_key, side_query=side_query, recovering=checkpoint is not None,
+            ticket = _Waiting(actor_key, agent_summary=side_query, recovering=checkpoint is not None,
                               fork=fork_actor, fork_origin=fork_origin)
             handoff_limit = time.monotonic() + _AGENT_HANDOFF_SECONDS
             try:
@@ -2185,7 +2186,7 @@ class SessionDriver:
                     if ticket not in self.waiters:
                         # 源端与 sender 都给一个可信子依赖留下有界位置。
                         # 已占满普通队列时，合法子轮仍可等下一次物理释放。
-                        reserved = any(len(item.actor_key) == 6 and not item.side_query for item in self.waiters)
+                        reserved = any(len(item.actor_key) == 6 and not item.agent_summary for item in self.waiters)
                         if len(self.waiters) - int(reserved) >= self.max_waiters and (
                             reserved or agent_hint is None or summary
                         ):
