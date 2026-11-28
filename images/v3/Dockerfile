@@ -164,7 +164,7 @@ COPY orchestrator/runtime_files.py orchestrator/tui_workspace_launch.py orchestr
 COPY images/account/tui_*.py /opt/flower/tui/
 COPY images/account/tui-mod /opt/flower/tui/tui-mod
 COPY images/account/tui-direct-mod /opt/flower/tui/tui-direct-mod
-COPY orchestrator/tui_direct_version.py /opt/flower/tui/
+COPY orchestrator/tui_direct_version.py orchestrator/tui_kernel_catalog.py /opt/flower/tui/
 COPY --from=tui-guard-build /tui-guard /opt/flower/tui/tui-guard
 COPY --from=tui-guard-build /tui-connect.so /opt/flower/tui/tui-connect.so
 RUN install -d -m 0755 /etc/claude-code /opt/flower/managed-plugins /run/flower/tui-direct
