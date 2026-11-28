@@ -2,10 +2,10 @@
 
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{OriginalUri, State, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, FromRequest, OriginalUri, Request, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, Method, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::redirect::Policy;
@@ -734,6 +734,21 @@ fn browser_path_allowed(method: &Method, path: &str) -> bool {
                 && matches!(*method, Method::GET | Method::PUT)
         });
     }
+    if let Some(action) = api_path.strip_prefix("tui-kernel/") {
+        return match *method {
+            Method::GET => action == "releases",
+            Method::POST => {
+                matches!(action, "activate" | "rollback")
+                    || action.strip_prefix("install/").is_some_and(|id| {
+                        id.len() == 64
+                            && id
+                                .bytes()
+                                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+                    })
+            }
+            _ => false,
+        };
+    }
     if api_path == "agy-accounts/nodes" {
         return *method == Method::GET;
     }
@@ -943,7 +958,7 @@ async fn http_bridge(
     OriginalUri(uri): OriginalUri,
     method: Method,
     headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> Result<Response, AppError> {
     let browser_path = uri
         .path()
@@ -953,6 +968,11 @@ async fn http_bridge(
         return Err(AppError::NotFound);
     }
     authenticated(&headers).await?;
+    // 先核对管理会话再缓冲请求；只有独立签包上传可使用该路由的较大预算。
+    let body = match Bytes::from_request(request, &state).await {
+        Ok(body) => body,
+        Err(rejection) => return Ok(rejection.into_response()),
+    };
     if browser_path.ends_with("/proxy-selection") {
         let id = task_proxy::identity(browser_path).ok_or(AppError::NotFound)?;
         // 用户关闭页面后已经受理的保存继续持有目录锁，直到受控事务收口。
@@ -1167,6 +1187,10 @@ pub fn routes() -> Router<AppState> {
         .route("/runtime", any(http_bridge))
         .route("/runtime/", any(http_bridge))
         .route("/runtime/*rest", any(http_bridge))
+        .route(
+            "/runtime/api/tui-kernel/install/:expected",
+            post(http_bridge).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .route("/runtime/api/accounts/login/ws/:sid", get(ws_bridge))
         .route("/runtime/api/run-continue/ws/:sid", get(ws_bridge))
 }
@@ -1177,6 +1201,37 @@ mod tests {
     use axum::http::Method;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn kernel_management_scopes_methods_and_digest() {
+        let install = format!("/api/tui-kernel/install/{}", "a".repeat(64));
+        assert!(browser_path_allowed(&Method::POST, &install));
+        assert!(!browser_path_allowed(&Method::GET, &install));
+        assert!(!browser_path_allowed(
+            &Method::POST,
+            "/api/tui-kernel/install/unknown"
+        ));
+        assert!(!browser_path_allowed(
+            &Method::POST,
+            "/api/tui-kernel/publish"
+        ));
+        assert!(browser_path_allowed(
+            &Method::GET,
+            "/api/tui-kernel/releases"
+        ));
+        assert!(!browser_path_allowed(
+            &Method::POST,
+            "/api/tui-kernel/releases"
+        ));
+        assert!(browser_path_allowed(
+            &Method::POST,
+            "/api/tui-kernel/activate"
+        ));
+        assert!(browser_path_allowed(
+            &Method::POST,
+            "/api/tui-kernel/rollback"
+        ));
+    }
 
     #[test]
     fn node_management_paths_require_exact_actions() {

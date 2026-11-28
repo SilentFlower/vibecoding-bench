@@ -232,9 +232,44 @@ done
 
 独立检查更新、候选下载、激活和内核回滚入口已经退役。旧API向已鉴权调用返回410。历史独立选择迁移为旧平台可读的内置状态。中断的内核维护通过环境“对账”入口核对原账号、操作身份、环境代次、活动和租约归属，再完成迁移。停止环境保持停止。
 
-构建时通过本仓库 `services/runtime/scripts/prepare-ci-runtime.py --source-version 2.1.280|2.1.293 --directory <目录>` 准备两版固定制品。CI核对官方来源、分发与映像摘要、构建报告及当前源码输入。镜像staging读取 `V3_NATIVE_RUNTIME_280_ASSET` 和 `V3_NATIVE_RUNTIME_ASSET`。历史 `V3_NATIVE_RELEASE_PUBLIC_KEY` 字段保留配置兼容读取，内核交付由平台镜像及既有平台签名流程负责。
+构建时通过本仓库 `services/runtime/scripts/prepare-ci-runtime.py --source-version 2.1.280|2.1.293 --directory <目录>` 准备两版固定制品。CI核对官方来源、分发与映像摘要、构建报告及当前源码输入。镜像staging读取 `V3_NATIVE_RUNTIME_280_ASSET` 和 `V3_NATIVE_RUNTIME_ASSET`。上述固定 CLI 制品由平台镜像及既有平台签名流程交付。
 
 历史 `bench/native-releases/` 目录继续保留供旧发行读取及审计。历史制品清理按独立维护流程执行。
+
+### 独立签发受管 V2 会话内核
+
+正式签发窗口一次性配置 GitHub Environment `flower2api-tui-kernel-release`，仅允许 `flower2api` 分支进入，并在该环境登记内核专用 Ed25519 私钥 secret `V3_NATIVE_RELEASE_PRIVATE_KEY`，并将对应的原始 32 字节公钥以小写 hex 登记为该环境的 variable `V3_NATIVE_RELEASE_PUBLIC_KEY` 和各节点的同名受信部署配置。节点在首次成功验签后将公钥固定在内核库的 `trust.json`。配置与固定公钥冲突时安装失败。
+
+日常会话模块和插件可提交到同仓独立内核来源分支（例如 `tui-kernels`）。正式签发窗口审定该提交后，在现有手动发布入口指定 `flower2api` 分支并传入完整内核源码 SHA，作业单独调用内核签发工作流。工作流单独检出该 SHA，仅从其 Git 对象取件，使用受信 `flower2api` 代码签发与回验，再将三件附件发布到 `tui-kernel-<run_id>-<attempt>`：
+
+```bash
+gh workflow run v3-release.yml --repo SilentFlower/vibecoding-bench --ref flower2api -f kernel_source_sha="${source_sha:?请先填写已审定的完整内核源码SHA}" -f publish=true
+```
+
+`release.json` 绑定来源仓库、内核源码 SHA、签发工作流 SHA、发行标签、ZIP 大小、ZIP SHA256 和内核清单 SHA256；`release.sig` 是该记录的 Ed25519 签名。`tui-kernel.zip` 内含独立签名的运行文件清单。隔离制包可运行 `python3 deploy/flower2api/package_tui_kernel.py --source <冻结检出> --key <内核专用PEM> --output <制品.zip>`。
+
+回退时按标签查找历史发行。以下命令使用已从受信部署取得的公钥，输出该批可登记的清单摘要。将已验证 ZIP 与摘要提交给所选节点，已安装的上一个版本可直接使用节点回退操作。
+
+```bash
+gh api --paginate repos/SilentFlower/vibecoding-bench/releases \
+  --jq '.[] | select((.draft | not) and (.tag_name | startswith("tui-kernel-"))) | .tag_name'
+gh release download "$tag" --repo SilentFlower/vibecoding-bench --dir "$dest" \
+  --pattern 'tui-kernel.zip' --pattern 'release.json' --pattern 'release.sig'
+python3 deploy/flower2api/tui_kernel_release.py verify --tag "$tag" --directory "$dest" \
+  --public-key "$V3_NATIVE_RELEASE_PUBLIC_KEY"
+```
+
+节点接收 ZIP 和预期清单摘要，复核签名、摘要及每个运行文件后原子登记。空库的第一件成为默认，已有版本继续由节点的激活和回退操作选择。账号只读挂载制品库，验签凭据单独保存在 `signatures/<清单摘要>.sig.hex`。原有节点上的已登记目录沿用其内容摘要和会话选择。
+
+中央管理服务和 SSH 节点控制服务各自使用已有数据根下的 `v2-kernels/`。在统一后台登录后，通过以下管理接口操作。查询参数 `node_id` 取自后台节点列表；省略时选中央。每次操作只影响所选节点。
+
+| 操作 | 已登录管理会话使用的接口 |
+| --- | --- |
+| 安装签名包 | `POST /runtime/api/tui-kernel/install/{清单SHA256}?node_id={ID}`，请求类型为 `application/zip`，正文为 ZIP 原始字节，最大 16 MiB |
+| 查看登记和活动版本 | `GET /runtime/api/tui-kernel/releases?node_id={ID}` |
+| 激活或回退 | `POST /runtime/api/tui-kernel/activate?node_id={ID}` 或 `POST /runtime/api/tui-kernel/rollback?node_id={ID}`，JSON 传 `expected` 原活动摘要和 `target` 目标摘要 |
+
+首次接入时先在目标节点装入首包，再通过账号原有生命周期启动带 `vibebench.tui-kernel-abi=flower-v2-source/1` 的受管 V2 sender。已运行且缺少只读挂载的 sender 需要在首次接入时排空并重建。对应账号的 CLI、网络角色和 V1 继续使用原来的运行方式。日常安装、激活和回退通过同一父目录的只读绑定对运行中的 sender 生效。
 
 ## 单个反重力环境验证候选内核
 

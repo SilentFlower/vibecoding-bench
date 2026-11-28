@@ -46,6 +46,22 @@ class DirectModelTests(TestCase):
         self.direct.response({'ticket': ticket, 'status': 200, 'streaming': True})
         return ticket
 
+    def test_direct_response_passes_only_unique_quota_headers_from_its_ticket(self):
+        """同一真实响应的额度窗口随原预留返回，重复字段不参与观察。"""
+        self.direct.started.set()
+        ticket = self.direct.permit(self.offer)['ticket']
+        window = 'anthropic-ratelimit-unified-5h-utilization'
+        repeated = 'anthropic-ratelimit-unified-7d-utilization'
+        headers = [[window, '0.17'], [repeated, '0.29'], [repeated, '0.44'], ['x-unrelated', 'other']]
+        self.claim.quota_headers = None
+        with self.assertRaises(DirectRejected):
+            self.direct.response({'ticket': 'other', 'status': 429, 'quotaHeaders': headers})
+        self.assertIsNone(self.claim.quota_headers)
+        self.direct.response({'ticket': ticket, 'status': 429, 'quotaHeaders': headers})
+        self.assertEqual(self.claim.quota_headers, {window: '0.17'})
+        error, = self.actor.abort.call_args.args
+        self.assertEqual(error.quota_headers, self.claim.quota_headers)
+
     def _text(self, value):
         self.direct.observe({**self.scope, 'chunk': {'kind': 'text', 'index': 0, 'text': value}})
 

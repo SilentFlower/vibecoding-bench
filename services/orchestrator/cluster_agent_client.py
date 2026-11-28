@@ -9,6 +9,7 @@ import sys
 from http.client import HTTPConnection
 from pathlib import Path
 
+from tui_kernel_control import KERNEL_OPERATIONS, node_input_limit
 from cluster_draft_login_operations import DRAFT_LOGIN_OPERATIONS, DRAFT_LOGIN_SHORT_OPERATIONS
 from cluster_owner_operations import OWNER_OPERATIONS
 from cluster_environment_operations import ENVIRONMENT_OPERATIONS, response_limit
@@ -58,7 +59,8 @@ def node_agent_request(data: Path, token: str, operation: str, raw: bytes, *, ma
     allowed.update(ENVIRONMENT_OPERATIONS)
     allowed.update(AGY_NODE_OPERATIONS)
     allowed.add('stopped-environment-observe')
-    if operation not in allowed or not re.fullmatch('[a-f0-9]{64}', token) or len(raw) > 2 * 1024 * 1024:
+    allowed.update(KERNEL_OPERATIONS)
+    if operation not in allowed or not re.fullmatch('[a-f0-9]{64}', token) or len(raw) > node_input_limit(operation):
         raise ValueError('节点私有操作或认证格式无效')
     timeout = 15 if operation in DRAFT_LOGIN_SHORT_OPERATIONS else 600 if operation in ('export', 'verify-import', 'terminal-assets', 'terminal-snapshot', 'terminal-snapshot-get', 'run-snapshot', 'run-snapshot-get') else 15 if operation in (
         'stopped-environment-observe', 'inspect', 'review-admission', 'stage-import', 'health', 'grant-create', 'grant-renew', 'grant-get', 'grant-close', 'credential-refresh-get', 'credential-status', 'credential-material', 'credential-identity', 'credential-usage-get', 'account-login-get', 'account-login-observe', 'account-login-code-receipt', 'account-login-snapshot', 'account-login-input', 'account-bound-identity', 'account-bound-login-get', 'account-bound-login-observe', 'account-bound-login-code-receipt', 'account-bound-login-snapshot', 'account-bound-login-input',
@@ -101,8 +103,9 @@ def main() -> None:
     try:
         if os.environ.get('V3_ROLE')!='node-control' or len(sys.argv) not in (2, 4):
             raise ValueError('节点私有客户端入口角色或操作无效')
-        raw=sys.stdin.buffer.read(2*1024*1024+1)
-        if len(raw)>2*1024*1024:
+        limit = node_input_limit(sys.argv[1])
+        raw = sys.stdin.buffer.read(limit + 1)
+        if len(raw) > limit:
             raise ValueError('节点准备请求过大')
         result=node_agent_request(Path(os.environ['BENCH_DATA']),os.environ['V3_INTERNAL_TOKEN'],sys.argv[1],raw, maintenance=tuple(sys.argv[2:]) or None)
     except Exception as error:

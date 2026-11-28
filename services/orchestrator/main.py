@@ -99,6 +99,7 @@ from cluster_store import ClusterStore, NodeRemoved
 from cluster_terminal_sessions import TerminalSessions
 from cluster_execution_grants import ExecutionScope
 from cluster_transport import node_transport_router
+from tui_kernel_api import tui_kernel_router
 from cluster_nodes import AccountNodeChange
 from cluster_migration_api import MigrationOperations, migration_router
 from cluster_migration_runner import MigrationCoordinator
@@ -8765,6 +8766,7 @@ app.include_router(projects_router(lambda: projects_service))
 app.include_router(warmup_pi_router(lambda: warmup_pi_service))
 app.include_router(cluster_router(lambda: cluster_service))
 app.include_router(stopped_node_router(lambda: cluster_service))
+app.include_router(tui_kernel_router(lambda: cluster_service))
 app.include_router(migration_router(lambda: migration_operations))
 app.include_router(migration_router(lambda: agy_migrations, agy=True))
 app.include_router(node_transport_router(lambda: cluster_service.transports if cluster_service else None))

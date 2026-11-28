@@ -1,0 +1,303 @@
+"""在长期运行的账号事件源内，按原会话将请求交给对应的不可变内核工作进程。"""
+
+import array
+from contextlib import closing, contextmanager, ExitStack, suppress
+import json
+from pathlib import Path
+import select
+import socket
+import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Event, Lock, Thread
+from uuid import UUID, uuid4
+
+import tui_kernel_catalog as catalog
+import tui_kernel_admission as admission
+
+LIMIT = 4096
+TIMEOUT = 120
+REAP_INTERVAL = 5
+OWNERS = Path("/native/tui-kernel-owners.sqlite")
+FIELDS = ("account_id", "environment_id", "generation", "principal_id", "session_id")
+
+
+def _scope(reservation):
+    return json.dumps([reservation[key] for key in FIELDS], separators=(",", ":"))
+
+
+def record_owner(reservation, version):
+    """在首次发送前原子确认会话归属。@param reservation 预留身份。@param version 实际版本。@return 无。"""
+    scope = _scope(reservation)
+    with closing(sqlite3.connect(OWNERS, timeout=10)) as db, db:
+        db.execute("INSERT OR IGNORE INTO owners(scope,version) VALUES(?,?)", (scope, version))
+        if db.execute("SELECT version FROM owners WHERE scope=?", (scope,)).fetchone()[0] != version:
+            raise ValueError("原会话已交给另一内核")
+
+
+def _line(sock):
+    data = bytearray()
+    while len(data) <= LIMIT:
+        byte = sock.recv(1)
+        if not byte:
+            raise EOFError
+        data += byte
+        if byte == b"\n":
+            value = json.loads(data)
+            if not isinstance(value, dict):
+                raise ValueError("内核返回的控制帧无效")
+            return value
+    raise ValueError("内核控制帧过长")
+
+
+def _send(sock, value):
+    sock.sendall(json.dumps(value, separators=(",", ":")).encode() + b"\n")
+
+
+def _pipe(left, right):
+    peers = {left:right, right:left}
+    while peers:
+        readable, _, _ = select.select(list(peers), [], [], TIMEOUT)
+        if not readable:
+            return
+        for source in readable:
+            data = source.recv(65536)
+            if not data:
+                with suppress(OSError):
+                    peers.pop(source).shutdown(socket.SHUT_WR)
+            else:
+                peers[source].sendall(data)
+
+
+class Worker:
+    """只运行给定版本的内核进程。@param version 版本摘要。@param config 账号配置路径。"""
+    def __init__(self, version, config, budget):
+        """启动受管子进程并建立只在父子间共享的连接通道。"""
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.channel = parent
+        self.lock = Lock()
+        worker_id = uuid4().hex
+        self.version = version
+        self.users = 0
+        self.serial = 0
+        try:
+            with child:
+                self.process = subprocess.Popen(
+                    [sys.executable, "-I", str(Path(__file__).with_name("tui_kernel_worker.py")),
+                     version, str(config), str(child.fileno()), str(budget), worker_id], pass_fds=(child.fileno(),))
+        except BaseException:
+            parent.close()
+            raise
+
+        def reclaim():
+            self.process.wait()
+            admission.forget_worker(budget, worker_id)
+
+        self.watcher = Thread(target=reclaim, daemon=True)
+        self.watcher.start()
+
+    def _connection(self, operation, timeout):
+        caller, worker = socket.socketpair()
+        caller.settimeout(timeout)
+        try:
+            with worker, self.lock:
+                self.channel.sendmsg([operation], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [worker.fileno()]))])
+            return caller
+        except BaseException:
+            caller.close()
+            raise
+
+    def retirable(self):
+        """询问内核是否已释放会话和等待授权。@return 可安全退出时为真。"""
+        with self._connection(b"I", 1) as caller:
+            return caller.recv(1) == b"1"
+
+    def connect(self, hello):
+        """打开一次实际内核握手。@param hello 原握手。@return 新连接和握手结果。"""
+        caller = self._connection(b"C", TIMEOUT)
+        try:
+            _send(caller, hello)
+            reply = _line(caller)
+            if reply.get("nonce") != hello.get("nonce"):
+                raise ValueError("内核握手归属不一致")
+            return caller, reply
+        except BaseException:
+            caller.close()
+            raise
+
+    def close(self):
+        """释放子进程及它拥有的会话。"""
+        self.channel.close()
+        try:
+            self.process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+        self.watcher.join()
+
+
+class KernelMux:
+    """按受信源绑定及会话归属分配内核。@param config 当前账号运行配置。"""
+    def __init__(self, config):
+        self.config = config
+        self.lock = Lock()
+        self.workers = {}
+        self.epoch = None
+        self.pending = {}
+        self.stopping = Event()
+        with closing(sqlite3.connect(OWNERS)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS owners (scope TEXT PRIMARY KEY, version TEXT NOT NULL)")
+        self.arena = TemporaryDirectory(prefix="flower-v2-kernel-")
+        self.budget = Path(self.arena.name) / "admission.sqlite"
+        admission.initialize(self.budget)
+        self.reaper = Thread(target=self._monitor, daemon=True)
+        self.reaper.start()
+
+    @contextmanager
+    def _lease(self, version, epoch, *, existing_only=False):
+        with self.lock:
+            if self.stopping.is_set() or self.epoch != epoch:
+                raise EOFError
+            worker = self.workers.get(version)
+            if worker is not None and worker.process.poll() is not None:
+                self.workers.pop(version)
+                worker.close()
+                worker = None
+            if worker is None and not existing_only:
+                worker = self.workers[version] = Worker(version, self.config, self.budget)
+            if worker is not None:
+                worker.users += 1
+                worker.serial += 1
+        try:
+            yield worker
+        finally:
+            if worker is not None:
+                with self.lock:
+                    worker.users -= 1
+
+    @contextmanager
+    def _route(self, reservation, fallback):
+        scope = _scope(reservation)
+        with self.lock:
+            if scope in self.pending:
+                version, count = self.pending[scope]
+            else:
+                with closing(sqlite3.connect(OWNERS, timeout=10)) as db:
+                    row = db.execute("SELECT version FROM owners WHERE scope=?", (scope,)).fetchone()
+                version, count = row[0] if row else fallback, 0
+            # 重叠的准备共用同一解释器；实际发送前取消的最后一份准备不占用永久归属。
+            self.pending[scope] = version, count + 1
+        try:
+            yield version
+        finally:
+            with self.lock:
+                _, count = self.pending[scope]
+                if count == 1:
+                    del self.pending[scope]
+                else:
+                    self.pending[scope] = version, count - 1
+
+    def _monitor(self):
+        while not self.stopping.wait(REAP_INTERVAL):
+            try:
+                self._reap()
+            except (EOFError, OSError, ValueError, KeyError):
+                # 选择文件暂不可读或探测期间进程已退出，下一次重新读取受信状态。
+                continue
+
+    def _reap(self):
+        active = catalog.selection()["active"]
+        with self.lock:
+            candidates = [(w, w.serial) for w in self.workers.values() if w.version != active and not w.users]
+        for worker, serial in candidates:
+            if self.stopping.is_set():
+                return
+            try:
+                if worker.process.poll() is None and not worker.retirable():
+                    continue
+            except (EOFError, OSError):
+                # 保留未回答的进程，其余旧版本仍可在本次回收。
+                continue
+            with self.lock:
+                # 探测期间即使新连接已经结束，也可能留下一个等工具的 actor，旧采样须作废。
+                if (self.workers.get(worker.version) is not worker or worker.serial != serial
+                        or catalog.selection()["active"] == worker.version):
+                    continue
+                del self.workers[worker.version]
+            worker.close()
+
+    def exchange(self, reader, writer, connection):
+        """在原有账号父进程握手下路由一次请求。@param reader 原请求。@param writer 回复。@param connection 父 sender 连接。"""
+        from tui_source import _control, _reply
+        hello = _control(reader)
+        if hello.get("action") not in ("bind", "status") or hello.get("protocol") != 1:
+            return
+        if str(UUID(hello["nonce"])) != hello["nonce"]:
+            return
+        with self.lock:
+            # 配置按代次原子替换。读取和更新进程表一起排序，迟到的旧握手不能关闭新进程。
+            binding = json.loads(self.config.read_bytes())["binding"]
+            if any(hello.get(k) != binding.get(k) for k in ("account_id", "environment_id", "generation", "release_id")):
+                return
+            epoch = tuple(binding[k] for k in ("account_id", "environment_id", "generation", "release_id", "secret"))
+            if self.epoch is not None and epoch != self.epoch:
+                for worker in self.workers.values():
+                    worker.close()
+                self.workers.clear()
+            self.epoch = epoch
+        current = catalog.selection()["active"]
+        with ExitStack() as opened:
+            active = opened.enter_context(self._lease(current, epoch))
+            peer, ready = active.connect(hello)
+            opened.enter_context(peer)
+            if hello["action"] == "status":
+                # 空闲状态必须包含仍持旧工具回执的工作进程。
+                with self.lock:
+                    others = [v for v in self.workers if v != current]
+                for version in others:
+                    with self._lease(version, epoch, existing_only=True) as other:
+                        if other is None:
+                            continue
+                        old_sock, old = other.connect(hello)
+                        old_sock.close()
+                        for key in ("idle", "receipt_idle"):
+                            if key in ready:
+                                ready[key] = bool(ready[key] and old.get(key))
+                _reply(writer, ready)
+                return
+            _reply(writer, ready)
+            if not ready.get("ready"):
+                return
+            prep = _control(reader)
+            if prep.get("action")!="prepare" or any(prep.get(k)!=hello.get(k) for k in ("account_id","environment_id","generation","nonce","protocol","release_id")):
+                return
+            reservation = prep["reservation"]
+            if any(reservation.get(k)!=binding.get(k) for k in ("account_id","environment_id","generation")):
+                return
+            if not isinstance(reservation.get("session_id"),str) or not reservation["session_id"] or type(reservation.get("principal_id")) is not int:
+                return
+            with self._route(reservation, current) as owner:
+                if owner != current:
+                    opened.close()
+                    worker = opened.enter_context(self._lease(owner, epoch))
+                    peer, state = worker.connect(hello)
+                    opened.enter_context(peer)
+                    if not state.get("ready"):
+                        return
+                _send(peer, prep)
+                _pipe(connection, peer)
+
+    def close(self):
+        """退出前回收各已加载版本的进程。"""
+        self.stopping.set()
+        self.reaper.join()
+        with self.lock:
+            for worker in self.workers.values():
+                worker.close()
+            self.workers.clear()
+        self.arena.cleanup()

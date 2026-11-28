@@ -24,7 +24,7 @@ class SourceLayoutTests(unittest.TestCase):
                 'cc2api/src/main.rs', 'cc2api/Cargo.toml',
                 'cc2api/Cargo.lock', 'cc2api/vendor/dependency.rs', 'cc2api/craftls/lib.rs',
                 'orchestrator/runtime_files.py', 'orchestrator/runtime_diagnostics.py',
-                'orchestrator/tui_workspace_launch.py',
+                'orchestrator/tui_workspace_launch.py', 'orchestrator/tui_kernel_catalog.py',
                 'orchestrator/cli_quota.py', 'orchestrator/process_metrics.py',
                 'orchestrator/native_sender.py', 'orchestrator/agy_auth.py', 'orchestrator/requirements.txt',
                 'orchestrator/agy_runtime/__init__.py', 'webui/index.html', 'cc2api/web/src/main.ts',
@@ -44,6 +44,10 @@ class SourceLayoutTests(unittest.TestCase):
                     source.rename(target)
             for role in ('control', 'account'):
                 self.assertEqual(component_content(old, role), component_content(new, role))
+            # 账号镜像包含宿主的验包模块；只改此文件也要触发已有账号更新。
+            account_before = component_content(new, 'account')
+            source_path(new, 'orchestrator/tui_kernel_catalog.py').write_text('合成内核验包模块变更')
+            self.assertNotEqual(account_before, component_content(new, 'account'))
             changed = source_path(new, 'orchestrator/native_sender.py')
             changed.write_text('synthetic:changed')
             self.assertNotEqual(component_content(old, 'account'), component_content(new, 'account'))

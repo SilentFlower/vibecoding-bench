@@ -32,6 +32,7 @@ from cluster_execution_grants import ExecutionGrant, ExecutionGrants, ExecutionS
 from cluster_draft_login import NodeDraftLogins
 from cluster_draft_login_contract import DraftLoginAccept, DraftLoginActivation, DraftLoginCode, DraftLoginCodeRead, DraftLoginGrant, DraftLoginGrantClose, DraftLoginInputQuery, DraftLoginPreparation, DraftLoginPreparationDelete, DraftLoginScope, DraftLoginStart
 from cluster_draft_login_grants import DraftLoginGrants
+from tui_kernel_control import KERNEL_OPERATIONS, node_input_limit, node_kernel_operation
 from cluster_draft_login_operations import DRAFT_LOGIN_OPERATIONS, DRAFT_LOGIN_SHORT_OPERATIONS
 from cluster_private import initialize_node_private
 from cluster_quota import ApiQuotaRead, NodeTerminalQuota, TerminalQuotaRead, TerminalQuotaState, read_api_quota
@@ -137,6 +138,9 @@ def create_node_app(executor: NodeExecution, host: NodeRuntimeHost, token: str, 
                 value = node_observation(executor,host,grants,draft_grants,request)
             elif operation == 'platform-gate':
                 value = node_gate(executor, NodeGateCommand.model_validate(strict_json(raw, 4096)))
+            elif operation in KERNEL_OPERATIONS:
+                value = node_kernel_operation(operation, strict_json(raw, node_input_limit(operation)),
+                                              executor.node_key, executor.deployment)
             elif operation in AGY_NODE_OPERATIONS:
                 value = agy.call(operation, strict_json(raw, 2 * 1024 * 1024))
             elif operation in ('stage-preparation-files', 'prepare-files'):
@@ -338,7 +342,7 @@ def create_node_app(executor: NodeExecution, host: NodeRuntimeHost, token: str, 
             raw = bytearray()
             async for chunk in request.stream():
                 raw.extend(chunk)
-                limit = 96 * 1024 if operation in ('terminal-quota-state', 'run-quota-state', 'continue-quota-state') else 16384 if control else 2 * 1024 * 1024
+                limit = 96 * 1024 if operation in ('terminal-quota-state', 'run-quota-state', 'continue-quota-state') else 16384 if control else node_input_limit(operation)
                 if len(raw) > limit:
                     return JSONResponse({'ok': False, 'reason': 'node_request_too_large'}, status_code=413)
             operation_id = request.headers.get('x-v3-node-update-operation')

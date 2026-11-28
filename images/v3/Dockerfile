@@ -164,7 +164,7 @@ COPY orchestrator/runtime_files.py orchestrator/tui_workspace_launch.py orchestr
 COPY images/account/tui_*.py /opt/flower/tui/
 COPY images/account/tui-mod /opt/flower/tui/tui-mod
 COPY images/account/tui-direct-mod /opt/flower/tui/tui-direct-mod
-COPY orchestrator/tui_direct_version.py /opt/flower/tui/
+COPY orchestrator/tui_direct_version.py orchestrator/tui_kernel_catalog.py /opt/flower/tui/
 COPY --from=tui-guard-build /tui-guard /opt/flower/tui/tui-guard
 COPY --from=tui-guard-build /tui-connect.so /opt/flower/tui/tui-connect.so
 RUN install -d -m 0755 /etc/claude-code /opt/flower/managed-plugins /run/flower/tui-direct
@@ -211,6 +211,7 @@ LABEL vibebench.product="v3" vibebench.role="account" vibebench.release=$V3_RELE
     vibebench.account-platforms="1" vibebench.agy-auth-source-sha256=$V3_AGY_AUTH_SHA256 \
     vibebench.tui-sender-protocol="1" \
     vibebench.tui-session-host="1" \
+    vibebench.tui-kernel-abi="flower-v2-source/1" \
     vibebench.tui-managed-oauth="1" \
     vibebench.tui-managed-policy="1" \
     vibebench.tui-direct-protocol="1" \
