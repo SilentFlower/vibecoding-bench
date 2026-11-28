@@ -162,9 +162,10 @@ COPY images/account/network-context.py /usr/local/bin/v3-network-context
 COPY orchestrator/runtime_files.py orchestrator/runtime_diagnostics.py orchestrator/tui_workspace_launch.py /usr/local/bin/
 COPY orchestrator/runtime_files.py orchestrator/tui_workspace_launch.py orchestrator/tui_process.py orchestrator/tui_capacity.py /opt/flower/tui/
 COPY images/account/tui_*.py /opt/flower/tui/
+COPY images/account/tui_kernel_mux.py images/account/tui_kernel_worker.py /opt/flower/tui/
 COPY images/account/tui-mod /opt/flower/tui/tui-mod
 COPY images/account/tui-direct-mod /opt/flower/tui/tui-direct-mod
-COPY orchestrator/tui_direct_version.py orchestrator/tui_direct_selection.py /opt/flower/tui/
+COPY orchestrator/tui_direct_version.py orchestrator/tui_direct_selection.py orchestrator/tui_kernel_catalog.py /opt/flower/tui/
 COPY --from=tui-guard-build /tui-guard /opt/flower/tui/tui-guard
 COPY --from=tui-guard-build /tui-connect.so /opt/flower/tui/tui-connect.so
 RUN install -d -m 0755 /etc/claude-code /opt/flower/managed-plugins /run/flower/tui-direct

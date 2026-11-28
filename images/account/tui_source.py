@@ -655,7 +655,15 @@ def main(driver_factory=None):
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, stop)
-    with closing(AccountSource(Path(sys.argv[1]), driver_factory or SessionDriver)) as source:
+    from tui_kernel_catalog import ROOT
+    if driver_factory is None and (ROOT / "catalog.json").is_file():
+        from tui_kernel_mux import KernelMux
+        # 只在帧边界读取握手。prepare 后的原字节由不可变内核消费，宿主不预读业务正文。
+        SourceHandler.rbufsize = 0
+        selected = KernelMux(Path(sys.argv[1]))
+    else:
+        selected = AccountSource(Path(sys.argv[1]), driver_factory or SessionDriver)
+    with closing(selected) as source:
         with listen(SOCKET, source, os.getppid()) as server:
             purge_oauth_files()
             # sender 意外退出时也收回原会话；Linux 会将孤儿重挂给其他父进程。
