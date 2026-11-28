@@ -451,12 +451,10 @@ class ColdHistory:
                 if any(block["type"] in SIGNED_THINKING_TYPES for block in blocks):
                     signed_rows.add(position)
                 content.extend(blocks)
-            if any(block["type"] in SIGNED_THINKING_TYPES for block in content):
-                if any(block["type"] == "tool_use" for block in content):
-                    requested[index] = content
-                elif not native_cc or not any(_history_text(block) for block in content):
+            if not native_cc and any(block["type"] in SIGNED_THINKING_TYPES for block in content):
+                if not any(block["type"] == "tool_use" for block in content):
                     return None
-                # 原生直发逐块保留历史。普通回复没有待绑定的工具，模型直接处理原始思考块。
+                requested[index] = content
         if not _closed_history(history, signed_rows=signed_rows, native_cc=native_cc):
             return None
         content = _blocks(current)
@@ -781,6 +779,11 @@ class ColdHistory:
         history = []
         for index, row in enumerate(_history_with_ttl(self.history, self.cache_ttl)):
             blocks = _blocks(row)
+            if self.native_cc and row["role"] == "assistant":
+                # 终端重建可见对话；实际模型请求沿用原生 messages，包括原签名和思考块。
+                blocks = [block for block in blocks if block["type"] not in SIGNED_THINKING_TYPES]
+                if not blocks:
+                    continue
             if index == reminder_index:
                 blocks = [*blocks, {"type": "text", "text": self._reminder()}]
             if history and history[-1][0] == row["role"]:

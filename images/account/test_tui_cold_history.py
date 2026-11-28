@@ -509,7 +509,7 @@ class ColdHistoryTests(TestCase):
         self.assertEqual(plan.history, history)
         self.assertEqual(plan.recovered_models, ())
         self.assertEqual(body["messages"][1], system)
-        self.assertEqual(plan._grouped_history()[1][1], previous["content"])
+        self.assertEqual(plan._grouped_history()[1][1], previous["content"][1:])
 
     def test_native_recovery_with_two_cached_tool_calls(self):
         """调用和回执可移动缓存断点，绑定仍逐一核对 ID、原参数与签名。@return 无。"""
@@ -517,10 +517,8 @@ class ColdHistoryTests(TestCase):
         thought = {"type": "thinking", "thinking": "fixture", "signature": "tool-signature"}
         first = {"type": "tool_use", "id": "one", "name": "Bash", "input": {"command": "pwd"}}
         second = {**first, "id": "two", "input": {"command": "ls"}, "cache_control": marker}
-        records = [{"type": "assistant", "message": {"role": "assistant", "id": "msg_one",
-                    "model": "claude-opus-5-5", "content": [thought, first]}}]
-        def read_history(read):
-            return [read(iter(records))]
+        def read_history(_read):
+            self.fail("原生模型请求的历史不依赖本机已保存的响应")
         body = {**self.body, "messages": [
             {"role": "user", "content": "第一问"},
             {"role": "system", "output_config": {"effort": "high"}, "content": "既有指令"},
@@ -535,8 +533,10 @@ class ColdHistoryTests(TestCase):
         def restore():
             return ColdHistory.from_cc(body, restoring_receipt=True, read_history=read_history, direct_options={})
         plan = restore()
-        self.assertEqual(plan.recovered_models, ((3, "claude-opus-5-5"),))
+        self.assertEqual(plan.recovered_models, ())
         self.assertEqual(plan.history[-2:], body["messages"][-2:])
+        self.assertEqual(plan.history[3]["content"][0], thought)
+        self.assertEqual(plan._grouped_history()[3][1], body["messages"][4]["content"][1:])
         body["messages"][-1]["content"][0]["tool_use_id"] = "one"
         self.assertIsNone(restore())
         body["messages"][-1]["content"][0]["tool_use_id"] = "two"
