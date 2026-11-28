@@ -1363,14 +1363,12 @@ def _native_model_betas(options, headers):
     # 子代理可直接从带消息级 system 的首问开始。外层正文与它声明的协议功能必须一起到达模型。
     # 账号身份、认证和 SDK 自身的标识由实际发请求的 CLI 提供。
     features = {"context-1m-2025-08-07", "context-management-2025-06-27", "prompt-caching-scope-2026-01-05",
-                "mid-conversation-system-2026-04-07", "per-turn-control-2026-07-01", SYSTEM_CLEAR_AT_BETA,
+                "per-turn-control-2026-07-01", SYSTEM_CLEAR_AT_BETA,
                 SYSTEM_EFFORT_BETA, "mid-conversation-tool-changes-2026-07-01", "inline-tools-2026-09-15",
                 "effort-2025-11-24", "thinking-display-updates-2026-08-18", "interleaved-thinking-2025-05-14"}
     offered = (value.strip() for value in headers.get("anthropic-beta", "").split(","))
     betas = [value for value in offered if value in features]
     system_rows = [row for row in options.get("messages", ()) if row["role"] == "system"]
-    if system_rows:
-        betas.append("mid-conversation-system-2026-04-07")
     if any("output_config" in row for row in system_rows):
         betas.append("per-turn-control-2026-07-01")
     if any(rule.get("type") == "dangerous_tool_use" for rule in options.get("safeguards", ())):
