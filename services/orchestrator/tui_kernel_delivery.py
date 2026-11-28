@@ -5,6 +5,7 @@ from io import BytesIO
 import os
 from pathlib import Path
 from stat import S_IFMT, S_IFREG
+from struct import Struct
 from tempfile import TemporaryDirectory
 from zipfile import BadZipFile, ZIP_STORED, ZipFile
 
@@ -14,6 +15,7 @@ import tui_kernel_catalog as catalog
 
 MAX_PACKAGE_BYTES = 16 * 1024 * 1024
 _MAX_MEMBERS = 512
+_ZIP_END = Struct("<4s4H2IH")
 _MANIFEST = "manifest.json"
 _SIGNATURE = "manifest.sig"
 
@@ -35,11 +37,18 @@ def _trust(root):
 
 
 def _archive_files(package, expected, public_key):
+    # 此格式只有一个卷，大小上限远低于 ZIP64。先限中央目录，避免伪造条目耗尽解析内存。
+    if len(package) < _ZIP_END.size:
+        raise ValueError("V2 内核包缺少完整目录")
+    magic, disk, first, count, total, size, start, comment = _ZIP_END.unpack_from(package, len(package) - _ZIP_END.size)
+    if (magic != b"PK\x05\x06" or disk or first or comment or count != total or not 0 < count <= _MAX_MEMBERS
+            or size > 1024 * 1024 or start + size != len(package) - _ZIP_END.size):
+        raise ValueError("V2 内核包结束记录无效")
     try:
         with ZipFile(BytesIO(package)) as archive:
             entries = archive.infolist()
             names = {entry.filename for entry in entries}
-            if (len(entries) > _MAX_MEMBERS or len(names) != len(entries)
+            if (len(entries) != count or len(names) != len(entries)
                     or not {_MANIFEST, _SIGNATURE} <= names
                     or sum(item.file_size for item in entries) > MAX_PACKAGE_BYTES):
                 raise ValueError("V2 内核包条目数量、大小或清单无效")
@@ -56,7 +65,10 @@ def _archive_files(package, expected, public_key):
                 raise ValueError("V2 内核签名清单长度无效")
             raw = archive.read(_MANIFEST)
             signature = archive.read(_SIGNATURE)
-            manifest = verify_signed(raw, signature, public_key)
+            try:
+                manifest = verify_signed(raw, signature, public_key)
+            except ValueError as error:
+                raise ValueError("V2 内核发行签名或清单无效") from error
             if (set(manifest) != {"abi", "files"} or manifest["abi"] != catalog.ABI
                     or raw != catalog.canonical(manifest) or sha256(raw).hexdigest() != expected):
                 raise ValueError("V2 内核签名清单与目标摘要不符")
@@ -143,6 +155,8 @@ def install_tui_kernel(package: bytes, expected: str, *, root: Path | None = Non
         bundles = root / "bundles"
         bundles.mkdir(mode=0o755, exist_ok=True)
         catalog._trusted(bundles, True)
+        # 节点代理运行于 umask 077，账号 worker 需要从只读挂载穿过 bundles。
+        bundles.chmod(0o755)
         destination = _publish_bundle(bundles, expected, contents)
         # 旧账号 worker 会拒绝运行目录内的额外文件，分离保存原字节签名供离线复核。
         proofs = root / "signatures"

@@ -232,9 +232,21 @@ done
 
 独立检查更新、候选下载、激活和内核回滚入口已经退役。旧API向已鉴权调用返回410。历史独立选择迁移为旧平台可读的内置状态。中断的内核维护通过环境“对账”入口核对原账号、操作身份、环境代次、活动和租约归属，再完成迁移。停止环境保持停止。
 
-构建时通过本仓库 `services/runtime/scripts/prepare-ci-runtime.py --source-version 2.1.280|2.1.293 --directory <目录>` 准备两版固定制品。CI核对官方来源、分发与映像摘要、构建报告及当前源码输入。镜像staging读取 `V3_NATIVE_RUNTIME_280_ASSET` 和 `V3_NATIVE_RUNTIME_ASSET`。历史 `V3_NATIVE_RELEASE_PUBLIC_KEY` 字段保留配置兼容读取，内核交付由平台镜像及既有平台签名流程负责。
+构建时通过本仓库 `services/runtime/scripts/prepare-ci-runtime.py --source-version 2.1.280|2.1.293 --directory <目录>` 准备两版固定制品。CI核对官方来源、分发与映像摘要、构建报告及当前源码输入。镜像staging读取 `V3_NATIVE_RUNTIME_280_ASSET` 和 `V3_NATIVE_RUNTIME_ASSET`。上述固定 CLI 制品由平台镜像及既有平台签名流程交付。
 
 历史 `bench/native-releases/` 目录继续保留供旧发行读取及审计。历史制品清理按独立维护流程执行。
+
+### 独立签发受管 V2 会话内核
+
+受管 V2 的 Python 会话模块和插件可独立制包。签发端从冻结源码运行以下命令，输出 ZIP 和清单 SHA256。相同源码和密钥重复签发得到相同字节。
+
+```bash
+python3 deploy/flower2api/package_tui_kernel.py --source <冻结检出> --key <内核专用Ed25519私钥PEM> --output <制品.zip>
+```
+
+节点沿既有受信部署配置取得内核专用公钥 `V3_NATIVE_RELEASE_PUBLIC_KEY`（32 字节小写 hex）。首次验签成功后，节点在受保护的内核库固定 `trust.json`。已有固定公钥可继续用于验签。配置与固定公钥冲突时安装失败。签发私钥只在签发端使用。
+
+节点接收 ZIP 和预期清单摘要，复核签名、摘要及每个运行文件后原子登记。空库的第一件成为默认，已有版本继续由节点的激活和回退操作选择。账号只读挂载制品库，验签凭据单独保存在 `signatures/<清单摘要>.sig.hex`。原有节点上的已登记目录沿用其内容摘要和会话选择。
 
 ## 单个反重力环境验证候选内核
 
