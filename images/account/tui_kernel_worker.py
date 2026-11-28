@@ -39,18 +39,26 @@ def main():
     from tui_source import AccountSource, IO_TIMEOUT
     from tui_session import SessionDriver
 
+    def module_evidence(instance):
+        origin = Path(sys.modules[type(instance).__module__].__file__).resolve()
+        relative = origin.relative_to(folder.resolve()).as_posix()
+        digest = sha256(origin.read_bytes()).hexdigest()
+        if files.get(relative) != digest:
+            raise ValueError("会话驱动与已加载内核不一致")
+        return relative, digest
+
     class VersionSource(AccountSource):
         """在实际会话驱动开始投递时留下逐预留运行证据。"""
         def _send_handle(self, writer, connection, handle, command):
-            origin = Path(sys.modules[handle.__class__.__module__].__file__).resolve()
-            relative = origin.relative_to(folder.resolve()).as_posix()
-            digest = sha256(origin.read_bytes()).hexdigest()
-            if files.get(relative) != digest:
-                raise ValueError("会话驱动与已加载内核不一致")
+            relative, digest = module_evidence(handle)
+            event = {"event": "v2_kernel_execution", "kernel": version, "pid": os.getpid(),
+                     "module": relative, "module_sha256": digest,
+                     "reservation_id": handle.reservation["reservation_id"]}
+            direct = getattr(getattr(handle, "actor", None), "direct", None)
+            if direct is not None:
+                event["direct_module"], event["direct_module_sha256"] = module_evidence(direct)
             record_owner(handle.reservation, version)
-            print(json.dumps({"event":"v2_kernel_execution","kernel":version,"pid":os.getpid(),
-                              "module":relative,"module_sha256":digest,
-                              "reservation_id":handle.reservation["reservation_id"]}), file=sys.stderr, flush=True)
+            print(json.dumps(event), file=sys.stderr, flush=True)
             return super()._send_handle(writer, connection, handle, command)
 
     source = VersionSource(Path(config), SessionDriver)
