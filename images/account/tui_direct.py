@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import suppress
+from email.message import Message
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -14,7 +15,7 @@ from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 from passthrough import ProxyConfig, RelayError, open_upstream, relay_streams
-from tui_messages import ModelResponseError, encode, same_json_value
+from tui_messages import ModelResponseError, encode, same_json_value, passive_quota_headers
 
 
 MODEL_HOST = 'api.anthropic.com'
@@ -169,8 +170,16 @@ class DirectModel:
             request_id = upstream if isinstance(upstream, str) and re.fullmatch(r'req_[A-Za-z0-9]{1,124}', upstream) else None
             _audit('tui_direct_model_http_response', handle, status=status if type(status) is int else None,
                    upstream_request_id=request_id)
+            quota = Message()
+            pairs = payload.get('quotaHeaders')
+            if isinstance(pairs, list):
+                for pair in pairs:
+                    if (isinstance(pair, list) and len(pair) == 2 and isinstance(pair[0], str)
+                            and isinstance(pair[1], str)):
+                        quota[pair[0]] = pair[1]
+            handle.quota_headers = passive_quota_headers(quota)
             if type(status) is int and 400 <= status < 600:
-                actor.abort(ModelResponseError(status, b'', source='managed_oauth_http'))
+                actor.abort(ModelResponseError(status, b'', source='managed_oauth_http', quota_headers=handle.quota_headers))
             elif status == 200 and payload.get('streaming') is True:
                 self.http_ok = True
             else:

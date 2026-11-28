@@ -41,11 +41,22 @@ export function register(on) {
     const reply = await next(e)
     const value = reply?.value
     const headers = value?.headers
-    const requestId = Array.isArray(headers)
-      ? headers.find(pair => pair[0].toLowerCase() === 'request-id')?.[1]
-      : headers?.['request-id']
+    const pairs = Array.isArray(headers) ? headers : Object.entries(headers ?? {})
+    let requestId
+    const quotaHeaders = []
+    for (const pair of pairs) {
+      if (!Array.isArray(pair) || pair.length !== 2) continue
+      const [name, value] = pair
+      if (typeof name !== 'string' || typeof value !== 'string') continue
+      const lower = name.toLowerCase()
+      if (lower === 'request-id' && requestId === undefined) requestId = value
+      // 保留重复项，由接收端按已有额度规则确定该窗口是否可用。
+      if (/^anthropic-ratelimit-unified-(5h|7d|7d_oi)-(utilization|reset|status|surpassed-threshold)$/.test(lower)) {
+        quotaHeaders.push([lower, value])
+      }
+    }
     await post($, binding, 'response', { ticket, status: value?.status ?? null,
-      streaming: value?.isStreaming === true, requestId })
+      streaming: value?.isStreaming === true, requestId, quotaHeaders })
     return reply
   }).catch(() => ({ deny: '当前模型请求的受管直发校验失败' }))
 }
