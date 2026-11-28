@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-HOST = {"tui_kernel_worker.py", "tui_kernel_mux.py"}
+HOST = {"tui_kernel_worker.py", "tui_kernel_mux.py", "tui_kernel_admission.py"}
 
 
 def build(source, output):

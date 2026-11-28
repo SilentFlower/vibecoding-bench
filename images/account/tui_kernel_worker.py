@@ -13,9 +13,11 @@ from time import monotonic
 
 HOST = Path(__file__).resolve().parent
 sys.path.insert(0, str(HOST))
-from runtime_files import directory_fd
-from tui_kernel_catalog import verify
-from tui_kernel_mux import record_owner
+# -I 会移除脚本目录；先固定宿主路径，再装入不随制品切换的模块。
+from runtime_files import directory_fd  # noqa: E402
+from tui_kernel_admission import coordinated_driver  # noqa: E402
+from tui_kernel_catalog import verify  # noqa: E402
+from tui_kernel_mux import record_owner  # noqa: E402
 
 
 def _allow_private_mod_refresh(private_mod, members):
@@ -54,7 +56,7 @@ def _retirable(source):
 
 def main():
     """核验运行件，服务宿主传入的已认证连接。@return 父进程关闭通道时退出。"""
-    version, config, fd = sys.argv[1:]
+    version, config, fd, budget, worker_id = sys.argv[1:]
     folder, files = verify(version)
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(folder))
@@ -88,7 +90,7 @@ def main():
             print(json.dumps(event), file=sys.stderr, flush=True)
             return super()._send_handle(writer, connection, handle, command)
 
-    source = VersionSource(Path(config), SessionDriver)
+    source = VersionSource(Path(config), coordinated_driver(SessionDriver, budget, worker_id))
     def serve(conn_fd, operation):
         try:
             with socket.socket(fileno=conn_fd) as conn:
