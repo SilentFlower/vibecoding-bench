@@ -91,6 +91,9 @@ class _AgentOffer:
     conflicted: bool = False
     asynchronous: bool = False
     messages: Counter = field(default_factory=Counter)
+    confirmed_messages: Counter = field(default_factory=Counter)
+    submitted_messages: Counter | None = None
+    parent_identity: tuple | None = None
 
     def waiting_ancestors(self):
         """枚举因本次同步依赖驻留的进程。@return 尚未收到回执的父链。"""
@@ -327,6 +330,7 @@ class _Actor:
         self.reservation = reservation
         self.agent_offer = agent_offer
         self.agent_messages = Counter()
+        self.prior_agent_messages = None
         self.agent_offers = {}
         self.completed_normally = False
         self.settings = settings
@@ -1462,7 +1466,9 @@ class _Reserved:
             if self.kind == "new" and actor.agent_offer is not None:
                 if not actor.driver._valid_agent(actor.agent_offer, actor.identity[-1], actor.agent_messages):
                     raise SubagentBindingError("子代理所属原轮已结束或取消")
+                actor.prior_agent_messages = actor.agent_offer.submitted_messages
                 actor.agent_offer.submitted = True
+                actor.agent_offer.submitted_messages = actor.agent_messages.copy()
             self.capture_assembly = command.get("capture_assembly") is True
             self.upstream_session_id = command.get("upstream_session_id")
             if self.answers:
@@ -1593,8 +1599,17 @@ class SessionDriver:
             if self.sessions.get(actor.identity) is actor:
                 del self.sessions[actor.identity]
                 actor.slot.release_after_close()
-                if actor.agent_offer is not None and not actor.agent_offer.submitted:
-                    actor.agent_offer.claimed = None
+                offer = actor.agent_offer
+                if offer is not None:
+                    # 模型已明确拒绝且没有生成内容。只归还原任务给客户端另发的请求，此处不再投模型。
+                    refused = (isinstance(actor.failure, ModelResponseError)
+                               and actor.failure.source == "managed_oauth_http" and 400 <= actor.failure.status < 500
+                               and actor.step is not None and not actor.step.started)
+                    if refused:
+                        offer.submitted_messages = actor.prior_agent_messages
+                        offer.submitted = actor.prior_agent_messages is not None
+                    if not offer.submitted or offer.background_id == actor.identity[-1]:
+                        offer.claimed = None
                 if not actor.completed_normally:
                     for child in self.sessions.values():
                         if (
@@ -1621,20 +1636,23 @@ class SessionDriver:
         ]:
             del self.background_agents[key]
 
-    def _record_message(self, actor, arguments, *, failed=False):
+    def _record_message(self, actor, arguments, *, failed=False, confirmed=False):
         recipient, message = arguments.get("to"), arguments.get("message")
         if not isinstance(recipient, str) or not isinstance(message, str):
             return
         offer = self.background_agents.get((*actor.identity[:5], recipient))
-        if offer is None or offer.parent is not actor or time.monotonic() >= offer.until:
+        if (offer is None or offer.parent_identity != actor.identity or offer.conflicted
+                or time.monotonic() >= offer.until):
             return
         digest = sha256(message.encode()).digest()
-        if failed:
+        if confirmed:
+            offer.confirmed_messages[digest] += 1
+        elif failed:
             if offer.messages[digest] > 1:
                 offer.messages[digest] -= 1
             else:
                 offer.messages.pop(digest, None)
-        elif not offer.submitted:
+        else:
             offer.messages[digest] += 1
 
     def _acknowledge_agents(self, actor, answers):
@@ -1650,6 +1668,7 @@ class SessionDriver:
                 # 工具回执本身只结束父等待；失败或普通前台结果不能授予后台启动。
                 continue
             offer.background_id = hint
+            offer.parent_identity = actor.identity
             key = (*actor.identity[:5], hint)
             prior = self.background_agents.get(key)
             if prior is not None and prior is not offer:
@@ -1661,6 +1680,8 @@ class SessionDriver:
                 or len(self.background_agents) < _BACKGROUND_AGENT_LIMIT
             ):
                 self.background_agents[key] = offer
+                if offer.submitted and key not in self.sessions:
+                    offer.claimed = None
                 newly_bound.add(hint)
         # 同一父轮可以同时发出启动与追加消息。收到启动回执才有可核对的收件人。
         for block in actor.expected or ():
@@ -1675,20 +1696,26 @@ class SessionDriver:
                     self._record_message(actor, arguments)
             elif failed:
                 self._record_message(actor, arguments, failed=True)
+            if not failed:
+                self._record_message(actor, arguments, confirmed=True)
         self.lock.notify_all()
 
     def _claim_agent(self, identity, hint, prompts, extras, ticket):
         self._prune_background()
         matched = self.background_agents.get((*identity, hint))
         if matched is not None:
+            # 已交付的任务只能由同一子 ID 携带新增的原父指令继续。相同请求仍只能认领一次。
             if (
                 matched.prompt not in prompts
                 or (ticket.groups is not None and matched.group not in ticket.groups)
                 or matched.claimed is not None
+                or (matched.submitted_messages is not None and not matched.submitted_messages < extras)
                 or matched.conflicted
                 or not extras <= matched.messages
             ):
                 raise SubagentBindingError("子代理与已登记的后台启动回执不符")
+            if not extras <= matched.confirmed_messages:
+                return None
             matched.claimed = hint
             return matched
         matching = []
@@ -2200,7 +2227,7 @@ class SessionDriver:
                 if (
                     offer is not None
                     and actor_key not in self.sessions
-                    and not offer.submitted
+                    and (not offer.submitted or offer.background_id == agent_hint)
                 ):
                     offer.claimed = None
                 if ticket in self.waiters:
