@@ -15,7 +15,7 @@ from threading import Barrier
 from unittest import TestCase
 from uuid import uuid4
 
-from tui_cold_history import IMPORT_BOUNDARY, ColdHistory
+from tui_cold_history import IMPORT_BOUNDARY, ColdHistory, paired_provider_messages
 from tui_reconnect import digest
 from tui_workspace_launch import (
     HistoryReplay, WorkspaceLaunchObservation, _key, _project_history_dir, _resume_path, launch_workspace_cli,
@@ -410,6 +410,41 @@ class ColdHistoryTests(TestCase):
             self.assertNotEqual(branch, session)
             self.assertIsNone(_resume_path(stack, config, work, branch, required=False))
             self.assertEqual(original.read_bytes(), payload)
+
+    def test_direct_repair_keeps_late_results_and_partial_current_group(self):
+        """未回的旧工具以错误进入新问；迟交、部分和完整回执继续逐 ID 认领。@return 无。"""
+        tools = [{"type": "tool_use", "name": "Read", "input": {}, "id": key} for key in ("a", "b")]
+        start = [{"role": "user", "content": "开始"}, {"role": "assistant", "content": tools}]
+        result = {"type": "tool_result", "tool_use_id": "a", "content": "已读"}
+        partial = [*start, {"role": "user", "content": [result]}]
+        self.assertIs(paired_provider_messages(partial), partial)
+        complete = [*partial, {"role": "user", "content": [{**result, "tool_use_id": "b"}]}]
+        self.assertIs(paired_provider_messages(complete), complete)
+        next_question = [*partial, {"role": "assistant", "content": "已停"},
+                         {"role": "user", "content": "新问题"}]
+        body = {**self.body, "messages": next_question}
+        original = deepcopy(body)
+        plan = ColdHistory.from_request(body, direct_options={})
+        self.assertTrue(plan.projected_messages)
+        self.assertEqual(ColdHistory.from_receipt_boundary(body, plan.receipt_boundary(), direct_options={}), plan)
+        repaired = paired_provider_messages(next_question)
+        error, actual = repaired[2]["content"]
+        self.assertEqual((error["tool_use_id"], error["is_error"], actual), ("b", True, result))
+        self.assertEqual(body, original)
+        self.assertIs(paired_provider_messages(repaired), repaired)
+
+    def test_external_signed_history_keeps_original_on_direct_request(self):
+        """普通 SDK 的签名原文只交提供方；本机不登记外部签名来源。@return 无。"""
+        thought = {"type": "thinking", "thinking": "历史", "signature": "客户端提供的合成值"}
+        rows = [{"role": "user", "content": "一"}, {"role": "assistant", "content": [thought]},
+                {"role": "user", "content": "二"}]
+        body = {**self.body, "messages": rows}
+        plan = ColdHistory.from_request(body, direct_options={})
+        self.assertTrue(plan.projected_messages)
+        self.assertFalse(plan.recovered_models)
+        self.assertNotIn(thought, plan.history[1]["content"])
+        self.assertEqual(plan.provider_messages(rows)[1]["content"], [thought])
+        self.assertEqual(ColdHistory.from_receipt_boundary(body, plan.receipt_boundary(), direct_options={}), plan)
 
     def test_unpaired_and_unsupported_inputs_use_existing_contract(self):
         """检查缺配对及扩展字段按原入口合同准入。@return 无。"""

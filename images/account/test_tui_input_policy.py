@@ -85,9 +85,24 @@ class InputPolicyTests(unittest.TestCase):
         schema = {"type": "json_schema", "schema": {"type": "object", "additionalProperties": False}}
         self.assertEqual(direct_model_options({**body, "output_config": {"effort": "medium", "format": schema},
                                                "temperature": 0.4}),
-                         {"output_config": {"format": schema}, "temperature": 0.4})
+                         {"output_config": {"format": schema, "effort": "medium"}, "temperature": 0.4})
         for choice in ({"type": "auto"}, {"type": "auto", "disable_parallel_tool_use": False}):
             self.assertEqual(direct_model_options({**body, "tool_choice": choice}), {})
+
+    def test_direct_messages_keep_model_fields_and_session_ownership(self):
+        """业务字段交模型决定，私有宿主字段和会话归属仍在入口校验。@return 无。"""
+        fields = {"top_p": 0.7, "top_k": 3, "stop_sequences": ["END"], "service_tier": "standard_only",
+                  "cache_control": {"type": "ephemeral"}, "thinking": {"type": "adaptive"},
+                  "context_management": {"edits": [{"type": "compact_20260112"}]}}
+        body = {**self.body, **fields}
+        parsed, _, _ = input_message(json.dumps(body), direct=True, session_id=self.session)
+        self.assertEqual(direct_model_options(parsed), fields)
+        for extra, error in [
+            ({"metadata": {"user_id": '{"session_id":"different"}'}}, "context_conflict"),
+            ({"mcp_servers": [{"type": "url"}]}, "unsupported_parameter"),
+        ]:
+            with self.subTest(extra=extra), self.assertRaisesRegex(InputRejection, error):
+                input_message(json.dumps({**body, **extra}), direct=True, session_id=self.session)
 
     def test_native_and_api_have_different_allowlists(self):
         """API 根字段与 V1 逐项一致，原生保留扩展和空 MCP，非空服务器声明拒绝。@return 无。"""

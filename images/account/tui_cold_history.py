@@ -13,7 +13,7 @@ from uuid import uuid4
 from runtime_files import atomic_text
 from tui_cache_policy import model_body
 from tui_input_policy import (
-    NATIVE_PROVIDER_FIELDS, custom_tool_type, legacy_custom_tool_lists, native_system_text, ordinary_custom_tool,
+    DIRECT_API_FIELDS, NATIVE_PROVIDER_FIELDS, custom_tool_type, legacy_custom_tool_lists, native_system_text, ordinary_custom_tool,
 )
 from tui_messages import encode, same_json_value
 from tui_reconnect import digest
@@ -151,7 +151,7 @@ def _image_dimensions(media_type, data):
     return None
 
 
-def _inline_image(block, *, for_paste=False):
+def _inline_image(block, *, for_paste=False, oversized=False):
     if block.keys() != {"type", "source"} or block["type"] != "image":
         return False
     source = block["source"]
@@ -167,12 +167,13 @@ def _inline_image(block, *, for_paste=False):
     media_type = source["media_type"]
     if not decoded.startswith(_IMAGE_HEADERS[media_type]) or (media_type == "image/webp" and decoded[8:12] != b"WEBP"):
         return False
-    if not for_paste:
+    if not (for_paste or oversized):
         return True
-    if len(decoded) > _MAX_PASTE_IMAGE_BYTES:
-        return False
     dimensions = _image_dimensions(media_type, decoded)
-    return dimensions is not None and all(0 < side <= _MAX_PASTE_IMAGE_EDGE for side in dimensions)
+    if not dimensions or min(dimensions) <= 0:
+        return False
+    exceeds = len(decoded) > _MAX_PASTE_IMAGE_BYTES or max(dimensions) > _MAX_PASTE_IMAGE_EDGE
+    return exceeds if oversized else not exceeds
 
 
 def _result_blocks(content, *, allow_images):
@@ -355,6 +356,76 @@ def _closed_history(rows, *, result_types=(str,), signed_rows=(), native_cc=Fals
     return not pending
 
 
+def _interrupted_calls(messages):
+    """找出调用后已改问或进入下一轮的缺失回执。@param messages 原始对话。
+    @return 每个用户行缺少的工具 ID 与原调用位置，保留声明顺序。
+    """
+    missing = {}
+    calls = {}
+    for role, group in groupby(enumerate(messages), lambda item: item[1]["role"]):
+        if role == "assistant":
+            calls = {}
+            for index, row in group:
+                for pos, block in enumerate(_blocks(row)):
+                    if (block.get("type") == "tool_use" and isinstance(block.get("id"), str) and block["id"]
+                            and isinstance(block.get("name"), str) and isinstance(block.get("input"), dict)):
+                        if block["id"] in calls:
+                            return {}
+                        calls[block["id"]] = (index, pos)
+        elif role == "user" and calls:
+            rows = list(group)
+            answers = {b["tool_use_id"] for _, row in rows for b in _blocks(row)
+                       if b.get("type") == "tool_result" and isinstance(b.get("tool_use_id"), str)}
+            first = rows[0][0]
+            # 当前组仍在交真实回执时，原调用方继续逐 ID 认领；只修复已离开的历史。
+            if rows[-1][0] < len(messages) - 1 or (not answers and any(
+                    b.get("type") == "text" and b.get("text") for _, row in rows for b in _blocks(row))):
+                absent = {tool_id: pos for tool_id, pos in calls.items() if tool_id not in answers}
+                if absent:
+                    missing[first] = absent
+            calls = {}
+    return missing
+
+
+def paired_provider_messages(messages):
+    """补齐已中断的历史调用。@param messages 生效策略下的业务消息。@return 提供方消息。"""
+    missing = _interrupted_calls(messages)
+    if not missing:
+        return messages
+    rows = list(messages)
+    for index, ids in missing.items():
+        errors = [{"type": "tool_result", "tool_use_id": tool_id, "is_error": True,
+                   "content": "The tool call was interrupted before a result was received."} for tool_id in ids]
+        rows[index] = {**rows[index], "content": [*errors, *_blocks(rows[index])]}
+    return rows
+
+
+def _terminal_projection(messages, *, native_cc):
+    missing = {pos for group in _interrupted_calls(messages).values() for pos in group.values()}
+    projected = messages
+    for index, row in enumerate(messages):
+        blocks = _blocks(row)
+        changed = blocks
+        for position, block in enumerate(blocks):
+            kind = block["type"]
+            # 本地终端不重放旧工具，也不把外部签名写成自己观察到的模型签名。
+            # 真实消息随同一预留传给模型，只有终端占位内容使用摘要。
+            external = (row["role"] == "assistant" and (
+                (index, position) in missing
+                or (not native_cc and kind in SIGNED_THINKING_TYPES and _signed_thinking(block))))
+            if index == len(messages) - 1 and row["role"] == "user" and kind == "image":
+                external = _inline_image(block, oversized=True)
+            if external:
+                if changed is blocks:
+                    changed = list(blocks)
+                changed[position] = {"type": "text", "text": f"[{kind} {digest(block)}]"}
+        if changed is not blocks:
+            if projected is messages:
+                projected = list(messages)
+            projected[index] = {**row, "content": changed}
+    return projected
+
+
 def direct_input_rejection(messages, *, native_cc):
     """说明无法建立原生输入计划的具体边界。
     @param messages 已验证的消息。@param native_cc 是否为完整官方外层请求。
@@ -391,6 +462,7 @@ class ColdHistory:
     recovered_models: tuple[tuple[int, str], ...] = ()
     context_management: dict | None = None
     native_cc: bool = False
+    projected_messages: bool = False
 
     @classmethod
     def from_request(cls, body, system_policy="append", *, cache_ttl="off", read_history=None, signed_models=None,
@@ -404,17 +476,30 @@ class ColdHistory:
         @param native_cc 是否为外层官方客户端导入。
         @return 原生输入计划或空。
         """
+        options = dict(cache_ttl=cache_ttl, read_history=read_history, signed_models=signed_models,
+                       direct_options=direct_options, native_cc=native_cc)
+        plan = cls._from_terminal(body, system_policy, **options)
+        if plan is not None or direct_options is None or signed_models:
+            return plan
+        messages = _terminal_projection(body["messages"], native_cc=native_cc)
+        if messages is body["messages"]:
+            return None
+        plan = cls._from_terminal({**body, "messages": messages}, system_policy, **options)
+        return replace(plan, projected_messages=True) if plan is not None else None
+
+    @classmethod
+    def _from_terminal(cls, body, system_policy, *, cache_ttl, read_history, signed_models, direct_options, native_cc):
         fields = {"model", "max_tokens", "thinking", "system", "messages", "tools", "stream", "output_config",
                   "tool_choice", "context_management"}
-        if body.keys() - fields - ({"temperature"} if direct_options is not None else set()):
+        if body.keys() - fields - (DIRECT_API_FIELDS | {"temperature"} if direct_options is not None else set()):
             return None
         maximum = body.get("max_tokens")
         if "max_tokens" in body or direct_options is None:
             if type(maximum) is not int or maximum <= 0:
                 return None
         thinking = body.get("thinking")
-        if native_cc:
-            # 原生请求直接传递思考配置；模型版本与预算组合由实际提供方决定。
+        if native_cc or direct_options is not None and "thinking" in direct_options:
+            # 直发请求直接传递思考配置；模型版本与预算组合由实际提供方决定。
             if thinking is not None and not isinstance(thinking, dict):
                 return None
         elif isinstance(thinking, dict) and thinking.get("type") == "enabled":
@@ -442,7 +527,7 @@ class ColdHistory:
             return None
         if direct_options and "output_config" in direct_options:
             output = {key: value for key, value in output.items() if key != "format"}
-        efforts = _NATIVE_EFFORT if native_cc else ("low", "medium", "high", "max")
+        efforts = _NATIVE_EFFORT if native_cc or direct_options is not None else ("low", "medium", "high", "max")
         if output and (output.keys() != {"effort"} or output["effort"] not in efforts):
             return None
         *history, current = body["messages"]
@@ -714,6 +799,9 @@ class ColdHistory:
         """
         history = []
         receipt_calls = []
+        if self.projected_messages:
+            # 摘要已确认根输入。恢复时复用同一段终端投影，新工具及当前回执保持原文。
+            messages = [*self.history, *messages[len(self.history):]]
         for index, row in enumerate(messages):
             role = row["role"]
             if role not in ("user", "assistant"):

@@ -18,6 +18,8 @@ _API_FIELDS = {
     "context_management",
     "metadata",
 }
+# 这些是 Messages 的模型业务参数。直发可以在同次官方请求中原样传递。
+DIRECT_API_FIELDS = frozenset({"top_p", "top_k", "stop_sequences", "service_tier", "cache_control"})
 # 这些字段随当前模型步骤交给官方引擎。启动计划只消费自己实际使用的字段。
 NATIVE_PROVIDER_FIELDS = frozenset({
     "messages", "tools", "max_tokens", "thinking", "context_management", "output_config", "tool_choice",
@@ -48,12 +50,19 @@ class InputRejection(ValueError):
 def direct_model_options(body, *, native=False):
     """取得当前交互步骤的提供方参数。@param body 已通过 Messages 结构校验的请求。
     @param native 是否为官方客户端原生结构。@return 参数对象。"""
-    options = {}
-    if native and "stop_sequences" in body:
+    options = {key: body[key] for key in DIRECT_API_FIELDS if key in body}
+    if "top_p" in body and (type(body["top_p"]) not in (int, float) or not 0 <= body["top_p"] <= 1):
+        raise InputRejection("invalid_parameter")
+    if "top_k" in body and (type(body["top_k"]) is not int or body["top_k"] < 0):
+        raise InputRejection("invalid_parameter")
+    if "service_tier" in body and not isinstance(body["service_tier"], str):
+        raise InputRejection("invalid_parameter")
+    if "cache_control" in body and not isinstance(body["cache_control"], dict):
+        raise InputRejection("invalid_parameter")
+    if "stop_sequences" in body:
         stops = body["stop_sequences"]
         if not isinstance(stops, list) or not all(isinstance(stop, str) and stop for stop in stops):
             raise InputRejection("invalid_parameter")
-        options["stop_sequences"] = stops
     output = body.get("output_config", {})
     if "format" in output:
         schema = output["format"]
@@ -61,6 +70,8 @@ def direct_model_options(body, *, native=False):
                 or schema["type"] != "json_schema" or not isinstance(schema["schema"], dict)):
             raise InputRejection("invalid_parameter")
         options["output_config"] = {"format": schema}
+    if not native and "effort" in output and isinstance(output["effort"], str):
+        options["output_config"] = {**options.get("output_config", {}), "effort": output["effort"]}
     choice = body.get("tool_choice")
     if choice is not None:
         kind = choice.get("type")
@@ -81,8 +92,12 @@ def direct_model_options(body, *, native=False):
         if type(temperature) not in (int, float) or not 0 <= temperature <= 1:
             raise InputRejection("invalid_temperature")
         options["temperature"] = temperature
-    if not native and "context_management" in body:
-        options["context_management"] = body["context_management"]
+    if not native:
+        for key in ("context_management", "thinking", "max_tokens"):
+            if key in body:
+                options[key] = body[key]
+        if "thinking" in options and not isinstance(options["thinking"].get("type"), str):
+            raise InputRejection("invalid_parameter")
     return options
 
 
@@ -237,16 +252,21 @@ def _count(obj, kinds, minimum=0):
         raise InputRejection("invalid_context_management")
 
 
-def _context(value):
+def _context(value, *, direct=False):
     if not isinstance(value, dict):
         raise InputRejection("invalid_context_management")
-    _keys(value, {"edits"})
+    if not direct:
+        _keys(value, {"edits"})
     edits = value.get("edits", [])
     if not isinstance(edits, list):
         raise InputRejection("invalid_context_management")
     for index, edit in enumerate(edits):
         if not isinstance(edit, dict):
             raise InputRejection("invalid_context_management")
+        if direct:
+            if not isinstance(edit.get("type"), str) or not edit["type"]:
+                raise InputRejection("invalid_context_management")
+            continue
         if edit.get("type") == "clear_thinking_20251015":
             _keys(edit, {"type", "keep"})
             if index != 0:
@@ -288,10 +308,11 @@ def _context(value):
             raise InputRejection("unsupported_parameter")
 
 
-def validate_api(body, session_id):
+def validate_api(body, session_id, *, direct=False):
     """核验普通 API 根字段、会话关联及历史管理指令。
 
     @param body 已解码的普通 API 正文。@param session_id 网关从本次原文解析的预留会话。
+    @param direct 是否由官方 CLI 直发模型业务字段。
     @return 无。
     """
     if "metadata" in body:
@@ -313,9 +334,9 @@ def validate_api(body, session_id):
                     raise InputRejection("invalid_metadata")
                 if session_id is not None and session_id != value:
                     raise InputRejection("context_conflict")
-    _keys(body, _API_FIELDS)
+    _keys(body, _API_FIELDS | DIRECT_API_FIELDS if direct else _API_FIELDS)
     if "context_management" in body:
-        _context(body["context_management"])
+        _context(body["context_management"], direct=direct)
 
 
 def validate_api_row(row):

@@ -246,12 +246,12 @@ class MessageInputObservation:
 
 
 def input_message(
-    raw, *, native=False, body_policy=None, session_id=None,
+    raw, *, native=False, body_policy=None, session_id=None, direct=False,
     observation: MessageInputObservation | None = None,
 ):
     """核验公开 Messages 业务输入，冻结本轮提供方请求。@param raw 原始字节。
     @param native 原版 CLI 来源线索。@param body_policy 受信预留的本轮设置。@param session_id 网关原会话。
-    @param observation 可选，记录实际组装的普通 Messages 顶层业务指令落点。
+    @param direct 直发路径能保留提供方业务字段。@param observation 可选，记录实际组装的普通 Messages 顶层业务指令落点。
     @return 带启动参数的原始历史、外层流选项、内部取流正文。
     """
     body = json.loads(raw, object_pairs_hook=_unique, parse_constant=_invalid_number)
@@ -264,7 +264,7 @@ def input_message(
     if body.keys() & _HOST_FIELDS or ("mcp_servers" in body and (not native or body["mcp_servers"] != [])):
         raise InputRejection("unsupported_parameter")
     if not native:
-        validate_api(body, session_id)
+        validate_api(body, session_id, direct=direct)
         if "metadata" in body:
             # 原会话由网关在准备前从入站解析，业务副本不能把调用方的附加元数据送入模型。
             del body["metadata"]
@@ -331,7 +331,7 @@ def input_message(
     # 整个公开流式请求保持原字节。需要 JSON 的客户端由外层聚合，模型仍然只请求一次。
     stream = body.get("stream", False)
     outgoing = model_body(body, body_policy, native=native)
-    if (not native and "context_management" in outgoing and "thinking" in outgoing
+    if (not native and not direct and "context_management" in outgoing and "thinking" in outgoing
             and outgoing["thinking"].get("type") not in ("enabled", "adaptive")
             and any(edit["type"] == "clear_thinking_20251015" for edit in outgoing["context_management"].get("edits", []))):
         # 已知的无效改写应在工具回执认领前拒绝；调用方仍可用有效配置提交同一结果。
