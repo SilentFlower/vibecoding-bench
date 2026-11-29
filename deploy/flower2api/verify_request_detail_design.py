@@ -51,6 +51,7 @@ async def verify_tui_stages(page, dialog):
         await expect(stages.get_by_role('button', name=label)).to_be_visible()
         await stages.get_by_role('button', name='最终TLS写出').click()
         await expect(stages.locator('.request-empty-capture')).to_contain_text(note)
+        await expect(stages.locator('.request-stages article').filter(has_text='最终TLS写出').locator('strong')).to_have_text('未采集')
 
     snapshot['header_policy'] = {
         'source': 'native_header_policy', 'status': 'complete', 'observed_count': 2, 'stored_count': 2,
@@ -59,9 +60,12 @@ async def verify_tui_stages(page, dialog):
     }
     snapshot['wire_final'] = {**preview, 'headers': [['Host', 'fixture.test']], 'body': '{}',
                               'complete': True, 'status': 'complete', 'source': 'tui_sender_tls'}
+    snapshot['stages'][2].update(status='complete', source='tui_sender_tls',
+                                 representation='http_entity_from_tls_accepted_write', note='已观测本地写出')
     snapshot['ingress']['headers_truncated'] = True
     await dialog.get_by_role('button', name='刷新阶段证据').click()
     await expect(stages.locator('.request-header-runtime')).to_contain_text('由账号发送器生成')
+    await expect(stages.locator('.request-stages article').filter(has_text='最终TLS写出').locator('strong')).to_have_text('完整')
     host = stages.get_by_role('row').filter(has=page.get_by_text('host', exact=True))
     await expect(host).to_contain_text('未知')
     await expect(host).to_contain_text('已记录')
@@ -81,7 +85,7 @@ async def verify_tui_stages(page, dialog):
     del snapshot['wire_final']
     snapshot['stages'][1] = {'stage': 'header_policy', 'status': 'complete',
                              'source': 'gateway_header_policy', 'representation': 'json'}
-    snapshot['stages'][2].update(status='unsupported', note='当前 V2 内核不支持最终 TLS 写出采集。')
+    snapshot['stages'][2].update(status='unsupported', source='unavailable', representation='unavailable', note='当前 V2 内核不支持最终 TLS 写出采集。')
     await page.get_by_role('button', name='详情', exact=True).first.click()
     await dialog.get_by_role('button', name='阶段证据', exact=True).click()
     await expect(stages.get_by_role('button', name='入口原文')).to_have_attribute('aria-pressed', 'true')

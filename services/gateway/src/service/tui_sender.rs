@@ -1331,32 +1331,6 @@ impl TuiSender {
         }
         // 两种受管凭据都交给账号发送器。私有凭据帧不属于采集正文。
         let managed_oauth = account_token.is_some() || oauth_file.is_some();
-        let mut capture = capture.filter(|_| capture_mode != CaptureMode::Off).and_then(|(directory, input)| {
-            let id = Uuid::parse_str(&identity.reservation_id).ok()?;
-            Some((directory, input, identity.account_id, id, tui_writer()?))
-        });
-        let retry_capture = capture.as_ref().and_then(|(dir, input, account, _, _)| {
-            signature_repair
-                .is_some()
-                .then(|| (dir.clone(), input.clone(), *account))
-        });
-        if capture.is_some() {
-            match capture_mode {
-                CaptureMode::CliSubmission => command["capture_cli_submission"] = json!(true),
-                CaptureMode::Provider => command["capture_http"] = json!(true),
-                CaptureMode::Ingress | CaptureMode::Off => {}
-            }
-        }
-        if let Some(known) = signature_repair {
-            command["signature_repair"] = json!(known);
-        }
-        let options = SourceOptions {
-            projection: ResponseProjection::from_headers(headers),
-            managed: managed_oauth,
-            oauth_file: oauth_file.is_some(),
-            cli_submission: (capture_mode == CaptureMode::CliSubmission).then_some("request_from_interactive_cli"),
-            captured: capture.is_some(),
-        };
         if let Some(PreparedWorkspace::Bound(candidate)) = workspace {
             observe("sender_workspace_bind", "started");
             let root = self.submission_storage.clone();
@@ -1391,6 +1365,42 @@ impl TuiSender {
         } else {
             observe("sender_workspace_bind", "skipped");
         }
+        let mut capture = capture.filter(|_| capture_mode != CaptureMode::Off).and_then(|(directory, input)| {
+            let id = Uuid::parse_str(&reservation_id).ok()?;
+            Some((directory, input, binding.account_id, id, tui_writer()?))
+        });
+        let retry_capture = capture.as_ref().and_then(|(dir, input, account, _, _)| {
+            signature_repair
+                .is_some()
+                .then(|| (dir.clone(), input.clone(), *account))
+        });
+        if capture.is_some() {
+            match capture_mode {
+                CaptureMode::CliSubmission => command["capture_cli_submission"] = json!(true),
+                CaptureMode::Provider => command["capture_http"] = json!(true),
+                CaptureMode::Ingress | CaptureMode::Off => {}
+            }
+        }
+        if let Some(known) = signature_repair {
+            command["signature_repair"] = json!(known);
+        }
+        let options = SourceOptions {
+            projection: ResponseProjection::from_headers(headers),
+            managed: managed_oauth,
+            oauth_file: oauth_file.is_some(),
+            cli_submission: (capture_mode == CaptureMode::CliSubmission).then_some("request_from_interactive_cli"),
+            captured: capture.is_some(),
+        };
+        let ingress_queued = capture_mode == CaptureMode::Ingress && capture.is_some();
+        if ingress_queued && let Some((directory, input, account, attempt, permit)) = capture.take() {
+            // 入口已归属本次提交，立即交给后台写入。等待模型首帧不占写入名额。
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                if input.save_ingress(&directory, account, attempt).is_err() {
+                    tracing::warn!(account_id=account, attempt_id=%attempt, "V2 网关入口快照保存失败");
+                }
+            });
+        }
         observe("sender_unix_send", "started");
         let reply = timeout(IO_TIMEOUT, async {
             write_json(&mut connection, &command).await?;
@@ -1417,16 +1427,6 @@ impl TuiSender {
                 );
             }
         };
-        let ingress_queued = capture_mode == CaptureMode::Ingress && capture.is_some();
-        if ingress_queued && let Some((directory, input, account, attempt, permit)) = capture.take() {
-            // 入口证据已随本次提交冻结，源端不承担额外采集或尾帧。
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                if input.save_ingress(&directory, account, attempt).is_err() {
-                    tracing::warn!(account_id=account, attempt_id=%attempt, "V2 网关入口快照保存失败");
-                }
-            });
-        }
         let mut response = Self::source_response(head, connection, slot, capture, options).await?;
         if ingress_queued {
             response.headers_mut().insert(TUI_CAPTURE, HeaderValue::from_static("ingress_queued"));
@@ -2032,6 +2032,7 @@ mod tests {
     use http_body_util::BodyExt;
     use tokio::net::UnixListener;
     use tokio::sync::oneshot;
+    use tokio::time::sleep;
 
     struct Source {
         sender: TuiSender,
@@ -2428,6 +2429,53 @@ mod tests {
             "data: test\n\n"
         );
         assert!(send(&credential_headers).await.is_err());
+    }
+
+    /// 事件源暂扣初始响应，管理员仍可按尝试读取已保存的网关入口。
+    #[tokio::test]
+    async fn ingress_snapshot_is_saved_before_the_source_replies() {
+        let source = Source::new();
+        let id = source.identity();
+        let request = Request::builder()
+            .header(RESERVATION_HEADER, header(&id))
+            .header(TUI_CAPTURE, "1")
+            .header(TUI_INGRESS_CAPTURE, "1")
+            .body(Body::from("{}"))
+            .unwrap();
+        let (prepared, mut socket) = tokio::join!(
+            source.sender.prepare(&source.binding, Some(&source.config), request),
+            async {
+                let (mut socket, mut reply) = source.receive("prepare").await;
+                let mut body = [0; 2];
+                socket.read_exact(&mut body).await.unwrap();
+                reply["kind"] = json!("new");
+                write_json(&mut socket, &reply).await.unwrap();
+                socket
+            }
+        );
+        assert_eq!(prepared.unwrap().headers()[TUI_CAPTURE], "1");
+        let encoded = TuiCaptureInput::encode(&HeaderMap::new(), b"{}", &json!({}), &[], true).unwrap();
+        let directory = source.sender.submission_storage.join("capture");
+        let file = directory.join(format!("{}.json", id.reservation_id));
+        let capture = Some((directory, serde_json::from_slice(&encoded).unwrap()));
+        let control = headers(&id);
+        let (result, ()) = tokio::join!(
+            source.sender.send(&source.binding, Some(&source.config), &control, capture),
+            async {
+                assert_eq!(read_json(&mut socket).await.unwrap()["action"], "send");
+                timeout(Duration::from_secs(5), async {
+                    while !file.exists() {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.expect("入口快照必须先于初始响应保存");
+                let saved: Value = serde_json::from_slice(&tokio::fs::read(file).await.unwrap()).unwrap();
+                assert_eq!(saved["attempt_id"], id.reservation_id);
+                assert_eq!(saved["stage"], "tui_ingress");
+                write_json(&mut socket, &json!({"status":200,"content_type":"application/json"})).await.unwrap();
+                socket.get_mut().write_u32(0).await.unwrap();
+            }
+        );
+        assert_eq!(result.unwrap().headers()[TUI_CAPTURE], "ingress_queued");
     }
 
     /// 完整文件只交给原身份的私有帧，采集只保留已脱敏的账号发送阶段。@return 无。

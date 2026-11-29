@@ -91,9 +91,8 @@ const stages = computed<NativeCaptureStage[]>(() => {
   // 旧版把两种提交路径写成了同一个来源，历史快照只能说明提交阶段。
   if (stage.stage === 'tui_provider_request' && stage.submission_format) return { ...stage, representation: stage.submission_format };
   if (oldTuiCapture.value && stage.stage === 'tui_provider_request') return { ...stage, representation: '提交快照' };
-  if (tuiProvider.value && !props.snapshot.wire_final && stage.stage === 'wire_final' && stage.status === 'unavailable') {
-    return { ...stage, status: 'unsupported', note: oldTuiCapture.value
-      ? '本次只保存到模型请求提交阶段。最终 TLS 写出未采集。' : stage.note };
+  if (oldTuiCapture.value && stage.stage === 'wire_final' && stage.status === 'unavailable') {
+    return { ...stage, note: '本次只保存到模型请求提交阶段。最终 TLS 写出未采集。' };
   }
   return stage;
 }) : [
