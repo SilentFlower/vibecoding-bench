@@ -8,7 +8,7 @@ from .contract import InputError, decode_gemini_bytes, text, tools
 from .tool_schema import normalize
 from .input_media import gif_budget, media_part
 from .models import valid_model_mapping
-from .system_prompt import default_policy, prepare_system
+from .system_prompt import NATIVE_DEFAULT_SOURCE, default_policy, prepare_system
 
 BYPASS_SIGNATURE='context_engineering_is_the_way_to_go'
 SAFETY_CATEGORIES={'HARM_CATEGORY_HARASSMENT','HARM_CATEGORY_HATE_SPEECH','HARM_CATEGORY_SEXUALLY_EXPLICIT','HARM_CATEGORY_DANGEROUS_CONTENT'}
@@ -286,6 +286,9 @@ def decode_request(raw, *, fixed_model: tuple[str, str | int] | None = None):
         for part in value['parts']:checked_fields(part,{'text'},'/body/systemInstruction/parts');system.append(text(part.get('text')))
     policy = raw.get('system_prompt_policy', default_policy())
     submitted, contents, report = prepare_system('\n'.join(system), body.get('contents'), policy)
+    if 'systemInstruction' not in body:
+        # 省略指令是新旧发送器共同的输入形状，原生配置无需放入空的自定义段。
+        report['source'] = NATIVE_DEFAULT_SOURCE
     steps = native_history(
         contents, (tool['name'] for tool in declared), gif_budget(body, enabled), native_model=native_model,
     )

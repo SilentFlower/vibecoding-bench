@@ -1,6 +1,6 @@
 //! v3 账号容器传输边界：复用原 HTTP/TLS 发送规则，不负责协议改写或重试。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Error as IoError, Write};
 use std::iter::once;
@@ -39,6 +39,7 @@ use regex::Regex;
 use reqwest::redirect::Policy;
 use reqwest::{Body as RequestBody, Client, Response as PrivateResponse, StatusCode};
 use serde::{Deserialize, Serialize};
+use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -60,9 +61,12 @@ use crate::service::native_contract::{
     NativeSourceVersion,
 };
 use crate::service::native_runtime::{NativePool, NativeSenderConfig, NativeSubmission};
+use crate::service::raw_json::RawObject;
 #[cfg(target_os = "linux")]
 use crate::service::request_session::valid_id;
-use crate::service::rewriter::{CacheControlTtlRewrite, MessageCacheControlRewrite};
+use crate::service::rewriter::{
+    CLAUDE_CODE_SYSTEM_PROMPT, CacheControlTtlRewrite, MessageCacheControlRewrite,
+};
 use crate::service::runtime_background::{BACKGROUND_HEADER, BackgroundPurpose};
 use crate::service::runtime_bridge::config as runtime_management_config;
 use crate::service::tui_backend::TUI_V2;
@@ -840,6 +844,9 @@ impl PreparedTransport {
         disable_safety_filtering: bool,
         operation: AgyOperation,
     ) -> Result<reqwest::Response, AppError> {
+        if system_prompt_policy.use_native_defaults && body.get("systemInstruction").is_some() {
+            return Err(AppError::Internal("AGY 默认系统段投影不完整".into()));
+        }
         let PreparedRoute::V3 { client, binding } = &self.route else {
             return Err(AppError::ServiceUnavailable(
                 "AGY需要受管账号运行环境".into(),
@@ -2278,13 +2285,106 @@ pub(super) fn tui_input_rejection(reason: &str) -> Option<AppError> {
 /// 判断正文是否自报原生 billing 格式。@param body 入站正文。@return 是否含原生格式标记。
 pub(super) fn has_tui_billing_marker(body: &Value) -> bool {
     let system = &body["system"];
-    let marked = |s: &str| s.trim_start().starts_with("x-anthropic-billing-header:");
-    system.as_str().is_some_and(marked)
+    system.as_str().is_some_and(tui_billing_text)
         || system.as_array().is_some_and(|blocks| {
             blocks
                 .iter()
-                .any(|block| block["text"].as_str().is_some_and(marked))
+                .any(|block| block["text"].as_str().is_some_and(tui_billing_text))
         })
+}
+
+fn tui_billing_text(text: &str) -> bool {
+    text.trim_start().starts_with("x-anthropic-billing-header:")
+}
+
+fn tui_native_system_carrier(
+    system: &RawValue,
+    format: Option<&str>,
+) -> Result<Option<Box<RawValue>>, AppError> {
+    let invalid_native =
+        || tui_input_rejection("invalid_native_request").expect("已登记原生输入错误");
+    let system: Value = serde_json::from_str(system.get())
+        .map_err(|_| tui_input_rejection("invalid_system").expect("已登记系统段格式错误"))?;
+    if let Some(text) = system.as_str() {
+        return if tui_billing_text(text) {
+            Err(invalid_native())
+        } else {
+            Ok(None)
+        };
+    }
+    let blocks = system
+        .as_array()
+        .ok_or_else(|| tui_input_rejection("invalid_system").expect("已登记系统段格式错误"))?;
+    let mut billing = blocks.iter().enumerate().filter(|(_, block)| {
+        block["text"].as_str().is_some_and(tui_billing_text)
+    });
+    let carrier = if let Some((index, block)) = billing.next() {
+        if index != 0 || billing.next().is_some() {
+            return Err(invalid_native());
+        }
+        // 首段仍交给事件源核对归因格式和账号元数据，原生构造器会以自己的账单段发送。
+        block.clone()
+    } else if format.is_some()
+        && let Some(block) = blocks.first()
+        && block["type"] == "text"
+        && let Some(text) = block["text"].as_str()
+        && matches!(text, CLAUDE_CODE_SYSTEM_PROMPT | "You are a Claude agent, built on Anthropic's Claude Agent SDK.")
+    {
+        // 固定身份仅用于缺省归因的本地 CLI 分类，完整指令仍由内层 CLI 生成。
+        json!({"type": "text", "text": text})
+    } else {
+        return Ok(None);
+    };
+    to_raw_value(&[carrier])
+        .map(Some)
+        .map_err(|_| AppError::Internal("V2 原生归因载体编码失败".into()))
+}
+
+#[derive(Deserialize)]
+struct TuiSystemRow<'a> {
+    role: String,
+    #[serde(borrow)]
+    output_config: Option<&'a RawValue>,
+}
+
+/// 使用旧源已支持的省略指令合同。@param body 原始正文。@param format 已核验 CLI 格式。
+/// @return 只含相同业务消息、工具和必要协议载体的发送副本。
+fn omit_tui_system_prompt(body: &Bytes, format: Option<&str>) -> Result<Bytes, AppError> {
+    let invalid = |reason| tui_input_rejection(reason).expect("已登记 Messages 输入错误");
+    let encode_error = |_| AppError::Internal("V2 正文投影编码失败".into());
+    let mut root: RawObject =
+        serde_json::from_slice(body).map_err(|_| invalid("invalid_parameter"))?;
+    let mut keys = HashSet::with_capacity(root.0.len());
+    if !root.0.iter().all(|(name, _)| keys.insert(name)) {
+        return Err(invalid("invalid_parameter"));
+    }
+    if let Some(system) = root.field("system") {
+        if let Some(carrier) = tui_native_system_carrier(system, format)? {
+            *system = carrier;
+        } else {
+            root.remove("system");
+        }
+    }
+    let messages = root.field("messages").ok_or_else(|| invalid("invalid_messages"))?;
+    let rows: Vec<Box<RawValue>> =
+        serde_json::from_str(messages.get()).map_err(|_| invalid("invalid_messages"))?;
+    let mut dialogue = Vec::with_capacity(rows.len());
+    for raw in rows {
+        let row: TuiSystemRow<'_> =
+            serde_json::from_str(raw.get()).map_err(|_| invalid("invalid_message"))?;
+        if row.role != "system" {
+            dialogue.push(raw);
+        } else if row.output_config.is_some() {
+            // 轮次控制与系统文本分开处理，留空内容可保留原位置和参数。
+            let mut control: RawObject =
+                serde_json::from_str(raw.get()).map_err(|_| invalid("invalid_message"))?;
+            let content = control.field("content").ok_or_else(|| invalid("invalid_content"))?;
+            *content = to_raw_value(&[] as &[Value]).map_err(encode_error)?;
+            dialogue.push(to_raw_value(&control).map_err(encode_error)?);
+        }
+    }
+    *messages = to_raw_value(&dialogue).map_err(encode_error)?;
+    serde_json::to_vec(&root).map(Bytes::from).map_err(encode_error)
 }
 
 /// 旧源仅放行已知不会在新合同中删除字段或改变准入的基本 Messages 形状。
@@ -2386,8 +2486,14 @@ pub(super) async fn prepare_tui(
             "原生进度请求需要支持独立摘要的账号发送器".into(),
         ));
     }
-    let explicit_system_policy = input.system_prompt_policy == TuiSystemPromptPolicy::Ignore
-        || !input.native_cc && input.system_prompt_policy != TuiSystemPromptPolicy::Append;
+    let format = input.native_cc.then(|| tui_cli_format(input.headers)).flatten();
+    let (body, system_policy) = if input.system_prompt_policy == TuiSystemPromptPolicy::Ignore {
+        // 在私有准备之前完成投影。状态查询和实际绑定可跨事件源换代。
+        (omit_tui_system_prompt(input.body, format)?, TuiSystemPromptPolicy::Append)
+    } else {
+        (input.body.clone(), input.system_prompt_policy)
+    };
+    let explicit_system_policy = !input.native_cc && system_policy != TuiSystemPromptPolicy::Append;
     if explicit_system_policy && !sender.system_prompt_policy {
         super::diagnostics::tui_admission_rejected("tui_prepare_system_prompt_capability");
         return Err(AppError::ServiceUnavailable(
@@ -2483,14 +2589,9 @@ pub(super) async fn prepare_tui(
         );
     }
     if explicit_system_policy {
-        prepare = prepare.header(
-            TUI_SYSTEM_PROMPT_POLICY,
-            input.system_prompt_policy.as_str(),
-        );
+        prepare = prepare.header(TUI_SYSTEM_PROMPT_POLICY, system_policy.as_str());
     }
-    if input.native_cc
-        && let Some(format) = tui_cli_format(input.headers)
-    {
+    if let Some(format) = format {
         prepare = prepare.header(TUI_INPUT_FORMAT, format);
     }
     prepare = prepare.header(TUI_MODEL_HEADER_POLICY, "1");
@@ -2507,7 +2608,7 @@ pub(super) async fn prepare_tui(
         prepare = prepare.header(name, tui_header_value(&value)?);
     }
     let response = prepare
-        .body(input.body.clone())
+        .body(body)
         .timeout(remaining()?)
         .send()
         .await
@@ -4716,6 +4817,8 @@ fn sender_components(config_path: String) -> (Router, Arc<AgyPool>) {
 mod tests {
     use super::*;
 
+    use std::str;
+
     use crate::service::agy_contract::AGY_SOURCE_SHA256;
     use crate::tlsfp::{parse_test_clienthello, test_request_client};
     use rustls_pki_types::CertificateDer;
@@ -4861,6 +4964,39 @@ mod tests {
             tui_status_snapshot(binding, &status, false),
             Err(TuiV2Unavailable::BindingUnverified)
         );
+    }
+
+    /// 省略指令时只编辑系统位置，并复用旧源识别的原生格式载体。
+    #[test]
+    fn tui_ignore_uses_legacy_default_without_reencoding_tool_values() {
+        let raw = Bytes::from_static(
+            br#"{"system":[{"type":"text","text":"ignored"}],"messages":[{"role":"user","content":"user"},{"role":"system","content":"ignored"},{"role":"system","content":[{"type":"text","text":"ignored"}],"output_config":{"effort":"high"}},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_test","input":{"number":12345678901234567890.000012300}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_test","content":"result"}]}],"tools":[{"name":"test","input_schema":{"example":123456789012345678900000}}]}"#,
+        );
+        let filtered = omit_tui_system_prompt(&raw, None).unwrap();
+        let wire = str::from_utf8(&filtered).unwrap();
+        assert!(!wire.contains("ignored"));
+        assert!(wire.contains("12345678901234567890.000012300"));
+        assert!(wire.contains("123456789012345678900000"));
+        let projected: Value = serde_json::from_slice(&filtered).unwrap();
+        assert!(projected.get("system").is_none());
+        assert_eq!(projected["messages"][0]["content"], "user");
+        assert_eq!(projected["messages"][1], json!({
+            "role":"system","content":[],"output_config":{"effort":"high"},
+        }));
+        assert_eq!(projected["messages"][3]["content"][0]["content"], "result");
+        for (carrier, format) in [
+            ("x-anthropic-billing-header: cc_version=2.1.293.abc; cc_entrypoint=cli;", None),
+            (CLAUDE_CODE_SYSTEM_PROMPT, Some("claude_code")),
+        ] {
+            let block = json!({"type":"text","text":carrier});
+            let raw = Bytes::from(serde_json::to_vec(&json!({
+                "messages":[{"role":"user","content":"user"}],
+                "system":[block, {"type":"text","text":"ignored"}],
+            })).unwrap());
+            let filtered = omit_tui_system_prompt(&raw, format).unwrap();
+            let projected: Value = serde_json::from_slice(&filtered).unwrap();
+            assert_eq!(projected["system"], json!([block]));
+        }
     }
 
     /// 覆盖同一已登记位置换代、节点分配变化、发行变化与历史摘要。

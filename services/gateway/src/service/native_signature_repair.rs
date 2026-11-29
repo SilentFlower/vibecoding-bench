@@ -153,66 +153,14 @@ pub(crate) fn is_signature_rejection(body: &[u8]) -> bool {
 #[cfg(target_os = "linux")]
 pub(super) mod wire {
     use std::borrow::Cow;
-    use std::fmt;
 
-    use serde::de::{MapAccess, Visitor};
-    use serde::ser::SerializeMap;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::Deserialize;
     use serde_json::json;
     use serde_json::value::{RawValue, to_raw_value};
 
     use super::{CLEAR_THINKING, EMPTY_MESSAGE, ThinkingRewrite, thinking_rewrite};
+    use crate::service::raw_json::RawObject;
     use crate::service::rewriter::refresh_cch_attestation;
-
-    // 保留原键序和未修改值的 JSON 字节，避免重编码工具实参中的高精度数字。
-    struct Object(Vec<(String, Box<RawValue>)>);
-
-    impl<'de> Deserialize<'de> for Object {
-        fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-            struct Fields;
-            impl<'de> Visitor<'de> for Fields {
-                type Value = Object;
-
-                fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    formatter.write_str("JSON 对象")
-                }
-
-                fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Object, M::Error> {
-                    let mut fields = Vec::new();
-                    while let Some(field) = map.next_entry()? {
-                        fields.push(field);
-                    }
-                    Ok(Object(fields))
-                }
-            }
-            decoder.deserialize_map(Fields)
-        }
-    }
-
-    impl Serialize for Object {
-        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let mut map = serializer.serialize_map(Some(self.0.len()))?;
-            for (key, value) in &self.0 {
-                map.serialize_entry(key, value)?;
-            }
-            map.end()
-        }
-    }
-
-    impl Object {
-        fn field(&mut self, name: &str) -> Option<&mut Box<RawValue>> {
-            self.0
-                .iter_mut()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| value)
-        }
-
-        fn remove(&mut self, name: &str) -> bool {
-            let original = self.0.len();
-            self.0.retain(|(key, _)| key != name);
-            self.0.len() != original
-        }
-    }
 
     #[derive(Deserialize)]
     struct Block<'a> {
@@ -223,7 +171,7 @@ pub(super) mod wire {
     }
 
     fn repair_context(field: &mut Box<RawValue>) -> Option<()> {
-        let mut context: Object = serde_json::from_str(field.get()).ok()?;
+        let mut context: RawObject = serde_json::from_str(field.get()).ok()?;
         let edits = context.field("edits")?;
         let mut items: Vec<Box<RawValue>> = serde_json::from_str(edits.get()).ok()?;
         let original = items.len();
@@ -243,7 +191,7 @@ pub(super) mod wire {
     }
 
     fn repair_content(message: &mut Box<RawValue>) -> Option<bool> {
-        let mut row: Object = serde_json::from_str(message.get()).ok()?;
+        let mut row: RawObject = serde_json::from_str(message.get()).ok()?;
         let content = row.field("content")?;
         if !content.get().starts_with('[') {
             return Some(false);
@@ -277,7 +225,7 @@ pub(super) mod wire {
 
     /// 降级 V2 最终出站正文。@param body 已核验、已映射的正文。@return 实质变更后的出站字节。
     pub(in crate::service) fn repair_body(body: &[u8]) -> Option<Vec<u8>> {
-        let mut root: Object = serde_json::from_slice(body).ok()?;
+        let mut root: RawObject = serde_json::from_slice(body).ok()?;
         let mut changed = root.remove("thinking");
         if changed && let Some(context) = root.field("context_management") {
             repair_context(context);
