@@ -104,6 +104,7 @@ STRUCTURED_FORMAT = {"type": "json_schema", "schema": {
 }}
 STRUCTURED_REPLY = '{"fixture_order_status":"ready"}'
 V1_RUNTIME_SHA256 = "11b466e18b5070812d8ac6fc2ac155a0c4fa3e6ce0efb49384d1acea3f3cabd4"
+PREVIOUS_V1_RUNTIME_SHA256 = "017ec892b9dfbf08bf4cb2e5bf59048cb41a0ecfc21b1ad518751a23a911b9b7"
 TOOL = {"name": "Lookup-Note", "description": "读取合成便签", "input_schema": {
     "type": "object", "required": ["key", "options"], "additionalProperties": False,
     "properties": {"key": {"type": "string"}, "options": {
@@ -373,7 +374,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
            history_png=False, history_images=False, history_tool_blocks=False, previous=None, mixed_context_keep_all=None,
            failure_boundaries=False,
            current_text_blocks=False, signed_tool_history=False, signed_tool_response=None, split_history_tools=False,
-           v1_runtime=None,
+           v1_runtime=None, v1_ignore_rollback=None,
            parallel_tools=False, reconnect_tool_stream=False, interrupted_tool_stream=None,
            current_images=False, current_image_ending="text",
            auto_tool_choice=None, receipt_auto_tool_choice=None, auto_tool_direct_text=False, prior_auto_source=None,
@@ -439,6 +440,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
     @param signed_tool_response 可选，模拟空思考、不透明思考或缺少助手模型的隔离响应。
     @param split_history_tools 是否将已闭合的旧工具组分为相邻消息。
     @param v1_runtime 固定 V1 制品，提供时仅验证 V1 内核的公开能力。
+    @param v1_ignore_rollback 可选的上一发行 V1 发送器与配套启动器。
     @param parallel_tools 是否验证同一步多个新工具的回执。
     @param reconnect_tool_stream 是否在真实续轮流中断开再接回。
     @param slow_tool_stream 是否在原公开连接上慢读真实续轮，核对独立用量。
@@ -492,6 +494,8 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
     nonce = uuid4().hex
     deployment = "cold-history-" + nonce
     release, next_release = ("ci-4311-1", "ci-4312-1") if previous else ("cold-history-fixture", None)
+    if v1_ignore_rollback:
+        release = "ci-4312-1"
     host = "flower2api-" + sha256(deployment.encode()).hexdigest()[:12] + "-" + nonce
     binding = {"account_id": 1, "environment_id": nonce, "generation": 1, "release_id": release,
                "endpoint": f"http://{host}:8091", "secret": secret}
@@ -952,7 +956,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
 
         managed_policy = stock_managed_policy(temporary, binding) if stock_managed_policy is not None else None
 
-        def write_sender_config():
+        def write_sender_config(native_binary=v1_runtime):
             state = {"binding": binding, "proxy_url": proxy_url, "allowed_origin": "https://api.anthropic.com"}
             if managed_policy is not None:
                 state.update(tui_direct=True, tui_managed_policy=managed_policy)
@@ -961,7 +965,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
             if v1_runtime is None:
                 state["tui_v2"] = {"max_reservations": 4}
             else:
-                state.update(native={"binary_path": str(v1_runtime), "work_root": "/native/workers",
+                state.update(native={"binary_path": str(native_binary), "work_root": "/native/workers",
                                      "memory_mib": 0, "max_workers": 4}, native_adaptive_prewarm=False)
             config.write_text(json.dumps(state))
             config.chmod(0o640)
@@ -997,7 +1001,12 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
             return process
 
         source = start_sender(previous[2] if previous else sender)
-        control = start_gateway(previous[1] if previous else gateway, release)
+        rollback_binding, gate_env = {}, {}
+        if v1_ignore_rollback:
+            rollback_binding = {**binding, "generation": binding["generation"] + 1, "release_id": "ci-4311-1"}
+            gate = build_cutover_record(temporary, rollback_binding, deployment, release)
+            gate_env = {"V3_UPDATE_GATE_DIR": str(gate), "V3_ACCOUNT_RELEASE": release}
+        control = start_gateway(previous[1] if previous else gateway, release, **gate_env)
 
         def sender_status():
             return json.loads(call(8091, "GET", "/internal/status", secret)[1])
@@ -1074,14 +1083,43 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                 raise AssertionError(("账号发送器重启后未就绪", restarted.poll(), sender_state())) from error
             return restarted
 
+        def native_ready():
+            """读取实际发送器能力。@return 当前 293 已验证的能力回执，未就绪时为空。"""
+            status, raw = call(8091, "GET", "/internal/native/status", secret)
+            if status != 200:
+                return None
+            reply = json.loads(raw)
+            versions = reply.get("versions", {"2.1.293": {"available": True}})
+            if (reply.get("raw_input_protocol") == 1 and reply["generation"] == binding["generation"]
+                    and reply["environment_id"] == binding["environment_id"]
+                    and versions.get("2.1.293", {}).get("available")):
+                return versions["2.1.293"]
+            return None
+
         if v1_runtime is None:
             ready_sender(source, "initial")
         else:
-            def native_ready():
-                status, raw = call(8091, "GET", "/internal/native/status", secret)
-                return status == 200 and json.loads(raw).get("raw_input_protocol") == 1
+            native_capability = wait_for(native_ready)
 
-            wait_for(native_ready)
+        def rollback_v1():
+            """切换同一账号的发送器绑定。@return 两代的真实原生能力与制品摘要。"""
+            old_sender, old_runtime = v1_ignore_rollback
+            assert native_capability["ignore_system_prompt_protocol"] == 1
+            original_generation, original_release = binding["generation"], binding["release_id"]
+            stop(source)
+            binding.update(rollback_binding)
+            write_sender_config(old_runtime)
+            start_sender(old_sender)
+            old_capability = wait_for(native_ready)
+            assert "ignore_system_prompt_protocol" not in old_capability
+            assert control.poll() is None
+            return {"gateway_pid": control.pid, "original_generation": original_generation,
+                    "rollback_generation": binding["generation"],
+                    "original_release": original_release, "rollback_release": binding["release_id"],
+                    "original_launcher_sha256": V1_RUNTIME_SHA256,
+                    "rollback_launcher_sha256": PREVIOUS_V1_RUNTIME_SHA256,
+                    "original_ignore_protocol": native_capability["ignore_system_prompt_protocol"],
+                    "rollback_ignore_protocol": None}
 
         def manage(method, path, body=None):
             status, raw = call(18090, method, "/admin/" + path, admin, body)
@@ -1122,7 +1160,13 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
             assert account["request_backend"] == "native293" and account["client_system_prompt_policy"] == "replace"
             token = manage("POST", "tokens", {"name": "v1-policy-owner", "allowed_accounts": str(identifier)})["token"]
             if ignore_system_prompt:
-                return verify_ignore_system_prompt(manage, token, identifier, received, default="replace")
+                proof = verify_ignore_system_prompt(
+                    manage, token, identifier, received, default="replace",
+                    rollback=rollback_v1 if v1_ignore_rollback else None,
+                    legacy_v1=native_capability.get("ignore_system_prompt_protocol") != 1)
+                proof["launcher_sha256"] = sha256(v1_runtime.read_bytes()).hexdigest()
+                proof["model_posts"] = len(received)
+                return proof
             if message_system_roles:
                 return verify_message_system_roles(manage, token, account, received, model_betas,
                                                    fixed=message_system_roles == "ordinary-contract")
@@ -1135,8 +1179,14 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
         if ignore_system_prompt:
             def rollback():
                 state = ignore_system_rollback()
-                assert source.poll() is None and sender_state()["ready"]
-                assert sender_state().get("cli_version") is None
+                assert source.poll() is None
+
+                def previous_ready():
+                    status = sender_state()
+                    return status.get("ready") and status.get("cli_version") is None
+
+                # 热核选中后由事件源异步重建，等旧源的实际回执再提交下一轮。
+                wait_for(previous_ready)
                 return {**state, "sender_pid": source.pid}
 
             return verify_ignore_system_prompt(manage, token, identifier, received, default="append",
@@ -5334,10 +5384,11 @@ def verify_structured_output(manage, token, identifier, received):
     return {"wire_final": "unavailable", "cases": cases, "model_posts": len(received)}
 
 
-def verify_ignore_system_prompt(manage, token, identifier, received, *, default, rollback=None):
+def verify_ignore_system_prompt(manage, token, identifier, received, *, default, rollback=None, legacy_v1=False):
     """对照相同内核的缺省、提交与忽略指令，并完成真实工具回填。
     @param manage 临时管理入口。@param token 合成调用方令牌。@param identifier 正式夹具账号。
     @param received HTTPS 实收。@param default 当前内核既有动作。@param rollback 可选热核回退。
+    @param legacy_v1 第一次请求是否已绑定上一发行 V1。
     @return 脱敏证据。
     """
     path = f"accounts/{identifier}"
@@ -5364,7 +5415,9 @@ def verify_ignore_system_prompt(manage, token, identifier, received, *, default,
                            "device_identity_sha256": sha256(metadata["device_id"].encode()).hexdigest()}
         return wire, events
 
-    assert manage("GET", path)["client_system_prompt_policy"] == default
+    account = manage("GET", path)
+    assert account["client_system_prompt_policy"] == default
+    account_fields = ("request_backend", "concurrency", "rpm_limit", "upstream_session_pool_enabled")
     baseline, _ = post("default", body)
     active, _ = post("supplied", {**body, "system": system_marker})
     assert system_marker in json.dumps(active["system"], ensure_ascii=False)
@@ -5373,6 +5426,7 @@ def verify_ignore_system_prompt(manage, token, identifier, received, *, default,
     assert saved["client_system_prompt_policy"] == detail["client_system_prompt_policy"] == "ignore"
     listed, = [row for row in manage("GET", "accounts")["data"] if row["id"] == identifier]
     assert listed["client_system_prompt_policy"] == "ignore"
+    assert all(account[key] == saved[key] == detail[key] == listed[key] for key in account_fields)
     candidate, _ = post("ignored", {**body, "system": [{"type": "text", "text": system_marker}]})
     baseline_texts = [block["text"] for block in baseline["system"][1:]]
     candidate_texts = [block["text"] for block in candidate["system"][1:]]
@@ -5400,13 +5454,31 @@ def verify_ignore_system_prompt(manage, token, identifier, received, *, default,
     session = outer_identity["session_id"]
     outer_identity["device_id"] = "c" * 64
     official["metadata"]["user_id"] = json.dumps(outer_identity)
-    cli, _ = post("ignored_cli", official, {
+    cli_headers = {
         "User-Agent": "claude-cli/2.1.293 (external, cli)", "x-app": "cli",
         "x-session-id": session, "x-claude-code-session-id": session,
-    })
-    assert cli["system"][1]["text"].startswith("You are Claude Code")
-    assert len(cli["system"]) > 2 and cli["messages"] == official["messages"]
-    assert json.loads(cli["metadata"]["user_id"])["device_id"] != outer_identity["device_id"]
+    }
+
+    def check_cli(wire, uses_legacy_api):
+        """核对完整 CLI 的原生系统段、身份和消息。@param wire 模型实收。@param uses_legacy_api 是否使用旧入口。@return 无。"""
+        assert wire["system"][1]["text"].startswith("You are Claude Code") and len(wire["system"]) > 2
+        identity = json.loads(wire["metadata"]["user_id"])
+        assert identity["device_id"] != outer_identity["device_id"]
+        if uses_legacy_api:
+            # 普通 API 原生构造可能加入本机提醒，输入块内容及顺序仍要逐项保留。
+            def blocks(body):
+                for row in body["messages"]:
+                    for block in row["content"]:
+                        yield row["role"], {k: v for k, v in block.items() if k != "cache_control"}
+
+            actual = iter(blocks(wire))
+            assert all(any(item == expected for item in actual) for expected in blocks(official))
+            assert wire["tools"] == official["tools"] and identity["session_id"] == session
+        else:
+            assert wire["messages"] == official["messages"]
+
+    cli, _ = post("ignored_cli", official, cli_headers)
+    check_cli(cli, legacy_v1)
 
     # 能接收消息级系统角色的模型用于验证改写范围及工具回执。
     tool_body = {**body, "model": "claude-opus-5-5", "system": system_marker, "tools": [TOOL],
@@ -5440,7 +5512,7 @@ def verify_ignore_system_prompt(manage, token, identifier, received, *, default,
 
     check_ignored(candidate)
     check_ignored(cli)
-    if rollback:
+    if rollback and default == "append":
         classifier = deepcopy(official)
         classifier["system"].append({"type": "text", "text": "<block> " + system_marker})
         classifier["messages"] = [{"role": "user", "content": "<transcript>\n" + question + "\n</transcript>"}]
@@ -5455,26 +5527,27 @@ def verify_ignore_system_prompt(manage, token, identifier, received, *, default,
         rolled = manage("GET", path)
         old_listed, = [row for row in manage("GET", "accounts")["data"] if row["id"] == identifier]
         assert rolled["client_system_prompt_policy"] == old_listed["client_system_prompt_policy"] == "ignore"
-        assert rolled["tui_v2_available"] and old_listed["tui_v2_available"]
-        assert rolled["tui_v2_cli_version"] is None
+        assert all(account[key] == rolled[key] == old_listed[key] for key in account_fields)
+        if default == "append":
+            assert rolled["tui_v2_available"] and old_listed["tui_v2_available"]
+            assert rolled["tui_v2_cli_version"] is None
         old_ordinary, _ = post("rollback_ordinary", {**body, "system": system_marker})
         check_ignored(old_ordinary)
         assert [block["text"] for block in old_ordinary["system"][1:3]] == baseline_texts[:2]
-        old_cli, _ = post("rollback_cli", official, {
-            "User-Agent": "claude-cli/2.1.293 (external, cli)", "x-app": "cli",
-            "x-session-id": session, "x-claude-code-session-id": session,
-        })
+        old_cli, _ = post("rollback_cli", official, cli_headers)
         check_ignored(old_cli)
-        assert old_cli["messages"] == official["messages"]
+        check_cli(old_cli, default == "replace")
         assert [block["text"] for block in old_cli["system"][1:3]] == baseline_texts[:2]
         old_tool_id, _ = tool_round("rollback")
-        before = len(received)
-        status, raw = call(18090, "POST", "/v1/messages", token, classifier, classifier_headers)
-        assert status == 503 and len(received) == before, (status, raw, len(received) - before)
-        selection.update(saved_policy="ignore", original_receipt=tool_id, old_source_receipt=old_tool_id,
-                         isolated_classifier={"http": 200, "legacy_http": status, "legacy_model_calls": 0})
+        selection.update(saved_policy="ignore", original_receipt=tool_id, old_source_receipt=old_tool_id)
+        if default == "append":
+            before = len(received)
+            status, raw = call(18090, "POST", "/v1/messages", token, classifier, classifier_headers)
+            assert status == 503 and len(received) == before, (status, raw, len(received) - before)
+            selection["isolated_classifier"] = {"http": 200, "legacy_http": status, "legacy_model_calls": 0}
     assert manage("PUT", path, {"client_system_prompt_policy": default})["client_system_prompt_policy"] == default
     result = {"management_policy": saved["client_system_prompt_policy"], "default_policy": default,
+              "other_account_fields_preserved": True,
               "client_tool_id": tool_id, "receipt_preserved": True, "cases": evidence}
     if selection:
         result["rollback"] = selection
@@ -6461,6 +6534,8 @@ def main():
                         help="混版排空时核对显式 keep:all 的原回执和同会话新轮")
     scenario.add_argument("--failure-boundaries", action="store_true")
     scenario.add_argument("--v1-runtime", type=Path)
+    parser.add_argument("--v1-ignore-rollback", nargs=2, type=Path, metavar=("OLD_SENDER", "OLD_RUNTIME"),
+                        help="在已保存忽略策略的 V1 工具往返中切回上一发行发送器及配套启动器")
     args = parser.parse_args()
     recover_pending_tool = args.recover_pending_tool or args.parallel_new_tools == "restart"
     if args.receipt_auto_tool_choice is not None and (
@@ -6562,8 +6637,16 @@ def main():
             source_root = previous[0] if previous else args.prior_auto_source or args.prior_custom_source or ROOT
             install_source(source_root, trace_startup=trace_startup,
                            cache_capability=args.cache_marker_capabilities, thinking_cli_summaries=thinking_cli_summaries)
-    elif sha256(args.v1_runtime.read_bytes()).hexdigest() != V1_RUNTIME_SHA256:
-        parser.error("V1 启动器摘要与固定版不符")
+    else:
+        digest = sha256(args.v1_runtime.read_bytes()).hexdigest()
+        if digest != V1_RUNTIME_SHA256 and not (
+                args.ignore_system_prompt and not args.v1_ignore_rollback and digest == PREVIOUS_V1_RUNTIME_SHA256):
+            parser.error("V1 启动器摘要与固定版不符")
+    if args.v1_ignore_rollback:
+        if args.v1_runtime is None or not args.ignore_system_prompt:
+            parser.error("V1 热回退需要 --v1-runtime 与 --ignore-system-prompt")
+        if sha256(args.v1_ignore_rollback[1].read_bytes()).hexdigest() != PREVIOUS_V1_RUNTIME_SHA256:
+            parser.error("上一发行 V1 启动器摘要不符")
     stock_policy = ignore_rollback = None
     if args.ignore_system_prompt and args.v1_runtime is None:
         from verify_tui_installed_direct_stock import install_stock_policy
@@ -6608,7 +6691,8 @@ def main():
                        signed_tool_history=args.signed_tool_history or bool(args.bound_signed_history),
                        signed_tool_response=args.signed_tool_response,
                        split_history_tools=args.split_history_tools,
-                       v1_runtime=args.v1_runtime, parallel_tools=args.parallel_new_tools is not None,
+                       v1_runtime=args.v1_runtime, v1_ignore_rollback=args.v1_ignore_rollback,
+                       parallel_tools=args.parallel_new_tools is not None,
                        reconnect_tool_stream=args.reconnect_tool_stream, slow_tool_stream=args.slow_tool_stream,
                        interrupted_tool_stream=args.interrupted_tool_stream,
                        current_images=args.current_images,

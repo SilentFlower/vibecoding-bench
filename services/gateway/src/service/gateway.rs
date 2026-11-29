@@ -62,7 +62,7 @@ use crate::service::request_body_codec::{
 };
 use crate::service::request_session::{RequestSession, SESSION_HEADER};
 use crate::service::rewriter::{
-    CacheControlTtlRewrite, ClientType, DisabledThinkingRewrite,
+    CLAUDE_CODE_SYSTEM_PROMPT, CacheControlTtlRewrite, ClientType, DisabledThinkingRewrite,
     MessageCacheControlRewrite, Rewriter,
     UpstreamSessionRewrite, collect_telemetry_session_ids, detect_client_type,
     extract_session_id_from_body, filter_account_beta_tokens, is_claude_code_billing_system_block,
@@ -4257,7 +4257,7 @@ impl GatewayService {
         .await?
         .inspect_err(|_| diagnostics::error_stage("runtime_prepare"))?;
         let execution_location = transport.execution_location();
-        await_preparation(scheduling, transport.native_ready())
+        let supports_native_ignore = await_preparation(scheduling, transport.native_ready())
             .await?
             .inspect_err(|_| diagnostics::error_stage("native_prepare"))?;
         if extract_session_id_from_body(body_map).is_none()
@@ -4271,11 +4271,19 @@ impl GatewayService {
             bytes.copy_from_slice(&digest[..16]);
             context["sessionId"] = serde_json::json!(Uuid::from_bytes(bytes).to_string());
         }
+        let mut native_body = native_body.into_owned();
+        let apply_native_ignore = account.ignore_client_system_prompt
+            && prepare_native_system_ignore(
+                &mut native_body,
+                &mut context,
+                client_type,
+                supports_native_ignore,
+            )?;
         let id = Uuid::new_v4().to_string();
         let mut input = serde_json::json!({"schema_version":1,"request_id":id,"headers":headers,"context":context});
         // 映射副本直接移入信封，大正文无需在 json! 中再次完整序列化和复制。
-        input["body"] = native_body.into_owned();
-        if account.ignore_client_system_prompt {
+        input["body"] = native_body;
+        if apply_native_ignore {
             input["ignore_client_system_prompt"] = JsonValue::Bool(true);
         }
         let cache_ttl = if let Some(retry) = oauth_retry.as_ref() {
@@ -4770,6 +4778,83 @@ fn map_native_session<'a>(
         headers.push(("x-claude-code-session-id".into(), target.into()));
     }
     Ok((mapped_body, Cow::Owned(headers), context))
+}
+
+/// 按当前发送器能力准备 V1 的忽略策略，由执行中的 CLI 生成缺省系统段。
+/// @param body 已应用会话映射的 V1 正文。
+/// @param context 当前会话映射及显式原生上下文。
+/// @param client_type 请求声明的客户端类别。
+/// @param supports_native_ignore 当前发送器已验证的忽略策略能力。
+/// @return 完整原生正文由新内核处理时为 true，已投影兼容正文时为 false。
+fn prepare_native_system_ignore(
+    body: &mut JsonValue,
+    context: &mut JsonValue,
+    client_type: ClientType,
+    supports_native_ignore: bool,
+) -> Result<bool, AppError> {
+    let cli_input = runtime_transport::has_tui_billing_marker(body)
+        || (client_type == ClientType::ClaudeCode
+            && body.pointer("/system/0").is_some_and(|block| {
+                block["type"] == "text"
+                    && matches!(
+                        block["text"].as_str(),
+                        Some(
+                            CLAUDE_CODE_SYSTEM_PROMPT
+                                | "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+                        )
+                    )
+            }));
+    // 普通 API 始终使用两版都接受的正文，发送器换代时也无需新增信封字段。
+    if supports_native_ignore && cli_input {
+        return Ok(true);
+    }
+    if cli_input && is_tui_permission_classifier(body) {
+        return Err(AppError::ServiceUnavailable(
+            "忽略客户端系统提示词时，V1 权限判定需要支持该策略的运行时".into(),
+        ));
+    }
+    let Some(body) = body.as_object_mut() else {
+        return Ok(false);
+    };
+    let system = body.remove("system");
+    if cli_input {
+        if let Some(billing) = system
+            .as_ref()
+            .and_then(JsonValue::as_array)
+            .and_then(|blocks| blocks.first())
+            .and_then(|block| block["text"].as_str())
+            .and_then(|text| text.trim_start().strip_prefix("x-anthropic-billing-header:"))
+        {
+            let mut agent_kind = "main";
+            for field in billing.split(';').map(str::trim) {
+                if let Some(id) = field.strip_prefix("cc_prompt_id=") {
+                    context["promptId"] = JsonValue::String(id.to_owned());
+                } else if field == "cc_is_subagent=true" {
+                    agent_kind = "subagent";
+                }
+            }
+            if context
+                .get("agentKind")
+                .is_some_and(|value| value != agent_kind)
+            {
+                return Err(AppError::BadRequest("原生正文与代理上下文冲突".into()));
+            }
+            context["agentKind"] = JsonValue::String(agent_kind.into());
+        }
+        // 旧普通 API 入口由 SDK 生成诊断。空关联可省略，有值的 CLI 扩展仍由内核校验。
+        if body.get("diagnostics") == Some(&serde_json::json!({"previous_message_id": null})) {
+            body.remove("diagnostics");
+        }
+    }
+    if let Some(messages) = body.get_mut("messages").and_then(JsonValue::as_array_mut) {
+        for row in messages {
+            if row["role"] == "system" {
+                // 保留既有空载体可沿用原生 API 的功能头与逐轮控制，并完整发送工具及历史。
+                row["content"] = JsonValue::Array(Vec::new());
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// 原生构造前保留账号的计费能力授权，拒绝超范围申请并保持原始输入。
@@ -7724,7 +7809,10 @@ mod tests {
     include!("gateway_rate_limit_tests.rs");
     include!("gateway_stream_delivery_tests.rs");
 
-    use super::{map_native_session, native_pool_session, validate_native_account_features};
+    use super::{
+        map_native_session, native_pool_session, prepare_native_system_ignore,
+        validate_native_account_features,
+    };
     use crate::service::rewriter::{DisabledThinkingRewrite, MessageCacheControlRewrite};
 
     use super::{
@@ -7970,6 +8058,40 @@ mod tests {
             map_native_session(&original, &headers, &UpstreamSessionRewrite::default()).unwrap();
         assert_eq!(same.as_ref(), &original);
         assert_eq!(same_headers.as_ref(), headers);
+    }
+
+    /// 普通请求在任一发送器代次使用相同信封，逐轮配置与工具正文保持原位。
+    #[test]
+    fn native_ignore_projects_api_before_sender_cutover() {
+        let original = json!({
+            "system": "调用方根指令",
+            "messages": [
+                {"role": "user", "content": "保留用户问题"},
+                {"role": "system", "content": "调用方当轮指令",
+                 "output_config": {"effort": "high"}, "clear_at": "next_user_message"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_fixture"}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_fixture"}]}
+            ],
+            "tools": [{"name": "lookup", "input_schema": {"type": "object"}}]
+        });
+        let mut expected = original.clone();
+        expected.as_object_mut().unwrap().remove("system");
+        expected["messages"][1]["content"] = json!([]);
+        for supports_native_ignore in [false, true] {
+            let mut body = original.clone();
+            let mut context = json!({"sessionId": "fixture"});
+            assert!(
+                !prepare_native_system_ignore(
+                    &mut body,
+                    &mut context,
+                    ClientType::API,
+                    supports_native_ignore,
+                )
+                .unwrap()
+            );
+            assert_eq!(body, expected);
+            assert_eq!(context, json!({"sessionId": "fixture"}));
+        }
     }
 
     fn cli_bg_status_classifier_headers() -> HashMap<String, String> {

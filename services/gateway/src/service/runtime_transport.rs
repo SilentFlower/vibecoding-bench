@@ -3253,8 +3253,8 @@ impl PreparedTransport {
     }
 
     /// 在发送准入之前校验账号原生能力，准备失败不记录模型提交。
-    /// @return 已验证原始输入协议和环境代次，或明确准备错误。
-    pub async fn native_ready(&self) -> Result<(), AppError> {
+    /// @return 是否支持忽略系统指令的私有信封字段，或明确准备错误。
+    pub async fn native_ready(&self) -> Result<bool, AppError> {
         let PreparedRoute::V3 { client, binding } = &self.route else {
             return Err(AppError::ServiceUnavailable(
                 "原生方式需要 V3 账号 sender".into(),
@@ -3297,7 +3297,8 @@ impl PreparedTransport {
                 "原生运行时 2.1.293 尚未就绪".into(),
             ));
         }
-        Ok(())
+        // 原始输入协议版本不代表旧进程能解析新增信封字段。
+        Ok(capability["versions"][version]["ignore_system_prompt_protocol"] == 1)
     }
 
     /// 向具备原始输入能力的 V3 sender 提交一次请求。
@@ -4229,9 +4230,14 @@ async fn native_status(
         return Err(AppError::ServiceUnavailable("账号证据写入异常".into()));
     }
     let available = state.native_pool.verify(native).is_ok();
+    let mut version = json!({"available":available,"version":"2.1.293"});
+    if available {
+        // 新字段随已核验制品声明，未就绪的版本继续沿历史状态合同。
+        version["ignore_system_prompt_protocol"] = json!(1);
+    }
     Ok(Json(
         serde_json::json!({"raw_input_protocol":1,"version":"2.1.293","environment_id":config.binding.environment_id,"generation":config.binding.generation,
-            "versions":{"2.1.293":{"available":available,"version":"2.1.293"}},
+            "versions":{"2.1.293":version},
             "release":config.native.as_ref().and_then(|native| native.release.as_ref()),
             "tls_observer":state.native_pool.tls_status(&config)}),
     ))
@@ -5798,6 +5804,12 @@ mod tests {
                             reply["versions"] =
                                 json!({"2.1.280":{"available":true},"2.1.293":{"available":true}})
                         }
+                        "ignore" => {
+                            reply["versions"] = json!({"2.1.293":{"available":true,"ignore_system_prompt_protocol":1}})
+                        }
+                        "future-ignore" => {
+                            reply["versions"] = json!({"2.1.293":{"available":true,"ignore_system_prompt_protocol":2}})
+                        }
                         "missing-293" => reply["versions"] = json!({"2.1.280":{"available":true}}),
                         _ => unreachable!(),
                     }
@@ -5808,12 +5820,14 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(axum::serve(listener, app).into_future());
-        for (case, ready) in [
-            ("legacy-default", true),
-            ("legacy-293", true),
-            ("legacy-280", false),
-            ("dual", true),
-            ("missing-293", false),
+        for (case, support) in [
+            ("legacy-default", Some(false)),
+            ("legacy-293", Some(false)),
+            ("legacy-280", None),
+            ("dual", Some(false)),
+            ("ignore", Some(true)),
+            ("future-ignore", Some(false)),
+            ("missing-293", None),
         ] {
             let transport = PreparedTransport {
                 v2_selected: false,
@@ -5834,7 +5848,7 @@ mod tests {
                     },
                 },
             };
-            assert_eq!(transport.native_ready().await.is_ok(), ready, "{case}");
+            assert_eq!(transport.native_ready().await.ok(), support, "{case}");
         }
         server.abort();
     }
