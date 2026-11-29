@@ -43,7 +43,7 @@ use crate::service::runtime_transport::{
     valid_tui_account_token,
 };
 use crate::service::runtime_transport::{
-    TUI_BODY_SOURCE, TUI_CAPTURE, TUI_CLI_INPUT_GUARD, TUI_CLI_SUBMISSION, TUI_DIRECT_HTTPS,
+    TUI_BODY_SOURCE, TUI_CAPTURE, TUI_CLI_INPUT_GUARD, TUI_CLI_SUBMISSION, TUI_CLI_VERSION, TUI_DIRECT_HTTPS,
     TUI_DIRECT_UNAVAILABLE, TUI_ERROR_SOURCE, TUI_INGRESS_CAPTURE, TUI_INSTRUCTION_LOCATION,
     TUI_MODEL_ACCEPT_OMITTED, TUI_MODEL_HEADER_POLICY,
     TUI_PERMISSION_CLASSIFIER, TUI_PRESSURE_RECLAIM,
@@ -1707,6 +1707,11 @@ impl TuiSender {
         response
             .headers_mut()
             .insert(TUI_GATEWAY_ID_HEADER, HeaderValue::from_static(mode));
+        if let Some(version) = tui_status_cli_version(&head)
+            && let Ok(header) = HeaderValue::from_str(&version)
+        {
+            response.headers_mut().insert(TUI_CLI_VERSION, header);
+        }
         if status.is_success() {
             if let Some(source) = head["body_source"].as_str().and_then(TuiBodySource::from_wire) {
                 response

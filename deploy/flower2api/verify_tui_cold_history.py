@@ -5398,12 +5398,16 @@ def verify_ignore_system_prompt(manage, token, identifier, received, *, default,
     body = {"model": MODEL, "max_tokens": 128, "stream": True,
             "messages": [{"role": "user", "content": question}]}
     evidence = {}
+    request_ids = {}
 
     def post(label, value, headers=None):
+        def observe(response):
+            request_ids[label] = response.getheader("x-cc2api-request-id")
+            assert response.getheader("x-v3-tui-cli-version") is None
         before = len(received)
         status, raw = call(18090, "POST", "/v1/messages", token, value, headers or {
             "User-Agent": "flower2api-system-prompt-fixture/1", "x-session-id": str(uuid4())
-        })
+        }, observe_headers=observe)
         assert status == 200 and len(received) == before + 1, (label, status, raw[:500], len(received) - before)
         events = [json.loads(line[5:]) for line in raw.splitlines() if line.startswith(b"data:")]
         assert events[-1]["type"] == "message_stop", (label, events[-1])
@@ -5559,6 +5563,13 @@ def verify_ignore_system_prompt(manage, token, identifier, received, *, default,
         assert listed[key] == detail[key] == saved[key] and listed[key] in (None, version)
         result["runtime_version"] = {"list": {"request_backend": listed["request_backend"], key: listed[key]},
                                      "detail": detail[key], "egress": version, "ingress": "2.1.293"}
+        if not rollback and listed[key] is not None:
+            request_id = request_ids["ignored_cli"]
+            query = "request-diagnostics?" + urlencode({"correlation_id": request_id})
+            (record,) = wait_for(lambda: [row for row in manage("GET", query)["items"] if row.get("finished_at")])
+            (attempt,) = manage("GET", "request-diagnostics/" + request_id)["attempts"]
+            assert attempt["context"]["kernel_version"] == record["last_attempt"]["context"]["kernel_version"] == version
+            result["runtime_version"]["attempt"] = version
     else:
         assert "tui_v2_cli_version" not in listed
     return result

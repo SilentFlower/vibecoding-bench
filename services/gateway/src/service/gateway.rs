@@ -3532,6 +3532,12 @@ impl GatewayService {
         if !fixture {
             self.observe_tui_passive_usage(account.id, &response);
         }
+        let cli_version = response
+            .headers()
+            .get(runtime_transport::TUI_CLI_VERSION)
+            .filter(|_| !fixture)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let body_source = response
             .headers()
             .get(runtime_transport::TUI_BODY_SOURCE)
@@ -3646,6 +3652,7 @@ impl GatewayService {
                     attempt.with_feedback(request.clone());
                 }
                 attempt.tui_sources(
+                    cli_version.as_deref(),
                     body_source,
                     session_origin,
                     instruction_location,

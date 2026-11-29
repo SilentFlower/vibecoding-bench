@@ -1548,6 +1548,11 @@ class _Reserved:
         self.request_digest = request_digest
 
     @property
+    def cli_version(self) -> str | None:
+        """报告本轮实际交互进程的版本。@return 原生发送已开始时的 CLI 版本。"""
+        return self.actor.driver.cli_version if self.body_source == "interactive_cli" else None
+
+    @property
     def session_origin(self) -> str | None:
         """返回本次尝试对应的实际会话来源。@return 复用或启动来源。"""
         if self.kind == "continuation":

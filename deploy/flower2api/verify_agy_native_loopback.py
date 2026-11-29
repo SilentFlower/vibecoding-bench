@@ -2103,6 +2103,18 @@ def verify_ignored_system_prompt(request, wait_idle, request_ids, original_tools
     wait_idle()
     reference = Upstream.calls[-1]['body']
     default_instruction = reference['request'].get('systemInstruction')
+    # 固定原版的普通 CLI 包含这些内置段；日期、工作目录等由本次运行生成。
+    def native_sections(instruction):
+        import re
+        text = '\n'.join(p.get('text', '') for p in (instruction or {}).get('parts', []))
+        return dict(re.findall(r'^<([a-z0-9_]+)>\n(.*?)^</\1>$', text, re.MULTILINE | re.DOTALL))
+
+    original = native_sections(default_instruction)
+    if not persisted:
+        require(list(original) == ['identity', 'artifacts', 'guidelines', 'communication_style',
+                                   'slash_commands', 'messaging', 'user_information']
+                and original['identity'].startswith('You are Antigravity,'), '缺少原版 AGY CLI 默认提示词')
+
     require(reference['userAgent'] == 'antigravity', '缺少原生反重力身份')
 
     def post(label, path, body, *, enabled=True, session=None, wait=True):
@@ -2117,13 +2129,18 @@ def verify_ignored_system_prompt(request, wait_idle, request_ids, original_tools
         require(top_marker not in serialized and turn_marker not in serialized, f'{label} 仍含调用方指令')
         sections = wire.get('systemInstruction', {}).get('parts', [])
         system = '\n'.join(part.get('text', '') for part in sections)
-        require(wire.get('systemInstruction') == default_instruction
+        actual = native_sections(wire.get('systemInstruction'))
+        require(list(actual) == list(original) and actual.get('identity') == original.get('identity')
             and upstream['userAgent'] == reference['userAgent'], f'{label} 的原生默认系统段或身份变化')
         report = model_attempt(request, request_ids[-1])['context']['system_prompt_policy']
         require(report['source'] == source and report['enabled'] is enabled
             and report['system_codepoints'] == report['replaced_codepoints'] == 0,
             f'{label} 原生默认指令回执异常 {report}')
+        # 工作区、时间等运行信息随请求变化，单独比较同一 CLI 的稳定段。
+        static_sections = {k:v for k,v in actual.items() if k != 'user_information'}
+        static_digest = hashlib.sha256(json.dumps(static_sections, sort_keys=True).encode()).hexdigest()
         cases[label] = {'http': status, 'egress_sha256': hashlib.sha256(serialized.encode()).hexdigest(),
+            'stable_sections_sha256': static_digest,
             'default_system_sha256': hashlib.sha256(system.encode()).hexdigest(),
             'default_system_codepoints': len(system), 'native_identity': upstream['userAgent'], 'policy': report}
         return json.loads(raw), wire
@@ -2171,8 +2188,8 @@ def verify_ignored_system_prompt(request, wait_idle, request_ids, original_tools
         require(status == 200 and saved[option] == 'ignore' and saved[glyphs] is enabled, '同形体开关单独保存异常')
         _, wire = post(f'gemini_homoglyph_{enabled}', gemini_path, gemini, enabled=enabled)
         require(wire['contents'] == reference['request']['contents'], 'Gemini 原生用户内容变化')
-    require(cases['gemini_homoglyph_True']['default_system_sha256']
-        == cases['gemini_homoglyph_False']['default_system_sha256'], '默认指令不应进入同形体转换')
+    require(cases['gemini_homoglyph_True']['stable_sections_sha256']
+        == cases['gemini_homoglyph_False']['stable_sections_sha256'], '默认指令不应进入同形体转换')
     return {'management_policy': 'ignore', 'receipt_preserved': True, 'cases': cases}
 
 

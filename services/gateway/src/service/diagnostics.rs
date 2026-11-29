@@ -890,23 +890,26 @@ impl AttemptTrace {
     }
 
     /// 记录已绑定发送器确认的同轮归属。
+    /// @param cli_version 本轮交互进程使用的 CLI 版本。
     /// @param source 实际正文来源。@param origin 实际会话来源。
     /// @param instruction_location 已核对的业务指令落点。
     /// @param model_response_received 同次模型响应证据。@return 无。
     pub(super) fn tui_sources(
         &mut self,
+        cli_version: Option<&str>,
         source: Option<TuiBodySource>,
         origin: Option<TuiSessionOrigin>,
         instruction_location: Option<TuiInstructionLocation>,
         model_response_received: Option<bool>,
     ) {
         if let Some(record) = self.record.as_mut()
-            && (source.is_some()
+            && (cli_version.is_some() || source.is_some()
                 || origin.is_some()
                 || instruction_location.is_some()
                 || model_response_received.is_some())
         {
             let context = record.context.get_or_insert_with(Default::default);
+            context.kernel_version = cli_version.map(str::to_owned);
             context.tui_body_source = source;
             context.tui_session_origin = origin;
             context.tui_instruction_location = instruction_location;

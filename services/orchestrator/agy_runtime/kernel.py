@@ -512,8 +512,11 @@ class Kernel:
             cfg['plannerConfig']['planModel']=native_model
             mixin=cfg['plannerConfig']['declarativeMixinConfig']
             if (scope.value.get('system_prompt_policy') or {}).get('source') == NATIVE_DEFAULT_SOURCE:
-                # 空的自定义段仍会抢占原生指令，交回内核默认组装。
-                mixin.pop('promptSections', None)
+                # 仅请求原版 CLI 的提示段。启用整套基础组件还会向模型声明宿主工具。
+                mixin['promptSections'] = [{'builtinName': name} for name in (
+                    'identity', 'artifacts', 'guidelines', 'communication_style',
+                    'slash_commands', 'messaging', 'user_information',
+                )]
             else:
                 mixin['promptSections']=[{'custom':{'content':scope.value['system']}}]
             if scope.value.get('request_format')=='gemini':cfg['plannerConfig']['retryConfig']['modelOutputRetry']={'maxRetries':0}
