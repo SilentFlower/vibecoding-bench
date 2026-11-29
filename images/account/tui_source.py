@@ -140,7 +140,7 @@ class AccountSource:
         self.lock = Lock()
         self.driver = None
         self.epoch = None
-        self.maximum = 0
+        self.driver_config = None
         self.connections = 0
 
     def _config(self):
@@ -150,22 +150,28 @@ class AccountSource:
         maximum = doc["tui_v2"]["max_reservations"]
         if type(maximum) is not int or not 1 <= maximum <= 64:
             raise ValueError("账号预留配置无效")
+        concurrency = doc.get("tui_request_concurrency")
+        if concurrency is not None and (type(concurrency) is not int or concurrency < 1):
+            raise ValueError("账号请求并发配置无效")
+        config = {"max_reservations": maximum}
+        if concurrency is not None:
+            config["request_concurrency"] = concurrency
         epoch = (tuple(binding.values()), hashlib.sha256(doc["binding"]["secret"].encode()).digest())
-        return binding, maximum, epoch
+        return binding, config, epoch
 
     @contextmanager
-    def _driver_for(self, epoch, maximum):
+    def _driver_for(self, epoch, config):
         with self.lock:
-            resize = (self.maximum != maximum and not self.connections and self.driver is not None
+            resize = (self.driver_config != config and not self.connections and self.driver is not None
                       and self.driver.idle())
             if self.driver is None or self.epoch != epoch or resize:
                 if self.driver is not None:
                     # 原上下文中在等工具的进程仍属于原绑定；拒绝沿用到新配置。
                     self.driver.close()
                     self.driver = None
-                self.driver = self.factory({"max_reservations": maximum})
+                self.driver = self.factory(config)
                 self.epoch = epoch
-                self.maximum = maximum
+                self.driver_config = config
             self.connections += 1
             driver = self.driver
         try:
@@ -177,13 +183,13 @@ class AccountSource:
     def exchange(self, reader, writer, connection):
         """处理一次父进程的绑定探测或提交。@param reader 输入。@param writer 输出。@param connection 连接。@return 无。"""
         hello = _control(reader)
-        binding, maximum, epoch = self._config()
+        binding, config, epoch = self._config()
         proof = {"protocol": 1, **binding, "nonce": hello["nonce"]}
         if str(UUID(proof["nonce"])) != proof["nonce"] or hello.get("action") not in ("status", "bind"):
             return
         if any(hello.get(key) != value for key, value in proof.items()):
             return
-        with self._driver_for(epoch, maximum) as driver:
+        with self._driver_for(epoch, config) as driver:
             self._exchange_bound(reader, writer, connection, proof, hello, driver, epoch)
 
     def _exchange_bound(self, reader, writer, connection, proof, hello, driver, epoch):
@@ -254,6 +260,11 @@ class AccountSource:
             if prepared["input_format"] not in ("claude_code", "claude_code_280"):
                 return
             reservation = {**reservation, "input_format": prepared["input_format"]}
+        if "pressure_reclaim_secs" in prepared:
+            seconds = prepared["pressure_reclaim_secs"]
+            if type(seconds) is not int or not 30 <= seconds <= 3600:
+                return
+            reservation = {**reservation, "pressure_reclaim_secs": seconds}
         model_header_policy = prepared.get("model_header_policy")
         if model_header_policy is not None:
             if type(model_header_policy) is not int or model_header_policy != 1:
@@ -375,6 +386,8 @@ class AccountSource:
             elif (reservation.get("receipt_fork_session_protocol") is True
                   and getattr(handle.actor, "fork_session", None) is not None):
                 reply["receipt_fork_session"] = handle.actor.fork_session
+                if getattr(handle.actor, "classifier", False):
+                    reply["classifier_workspace_protocol"] = 1
                 if handle.kind == "new" and getattr(handle.actor, "fork_borrowed_slot", False):
                     reply["receipt_fork_borrowed_slot"] = True
             if handle.kind not in ("new", "continuation", "recovered") or (
@@ -435,6 +448,8 @@ class AccountSource:
             if capturing:
                 handle.capture = []
             try:
+                if reply.get("classifier_workspace_protocol") == 1 and command["workspace"] == {}:
+                    handle.bind_classifier_workspace(command)
                 self._send_handle(writer, connection, handle, command)
                 if capturing:
                     # 正常客户端流已发出结束符，私有尾帧由 sender 后台收取。

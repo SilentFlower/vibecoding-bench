@@ -17,6 +17,7 @@ from uuid import UUID, uuid4
 
 import tui_kernel_catalog as catalog
 import tui_kernel_admission as admission
+from tui_reconnect import ReceiptCheckpoints
 
 LIMIT = 4096
 TIMEOUT = 120
@@ -170,6 +171,7 @@ class KernelMux:
         self.pending = {}
         self.routed = Condition(self.lock)
         self.stopping = Event()
+        self.checkpoints = ReceiptCheckpoints(OWNERS.parent)
         with closing(sqlite3.connect(OWNERS)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS owners (scope TEXT PRIMARY KEY, version TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS actor_scopes (actor TEXT PRIMARY KEY, scope TEXT NOT NULL, closed_revision TEXT)")
@@ -327,6 +329,11 @@ class KernelMux:
                         for key in ("idle", "receipt_idle"):
                             if key in ready:
                                 ready[key] = bool(ready[key] and old.get(key))
+                if ready.get("receipt_idle") and isinstance((receipt := hello.get("receipt")), dict):
+                    principal, session, group = (receipt.get(key) for key in ("principal_id", "session_id", "tool_group"))
+                    if type(principal) is int and isinstance(session, str) and isinstance(group, str):
+                        scope = (binding["account_id"], binding["environment_id"], binding["generation"], principal, session)
+                        ready["receipt_idle"] = not self.checkpoints.parked(scope, group)
                 _reply(writer, ready)
                 return
             _reply(writer, ready)
@@ -360,3 +367,4 @@ class KernelMux:
                 worker.close()
             self.workers.clear()
         self.arena.cleanup()
+        self.checkpoints.close()

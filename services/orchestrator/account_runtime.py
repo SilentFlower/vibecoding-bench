@@ -30,6 +30,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from docker.errors import DockerException, NotFound
 from account_isolation import ISOLATION_VERSION, ROLE_COLUMNS, ROLE_LABELS, create_environment, role_container, tui_host_memory, tui_reservations
+from tui_capacity import tui_configured_processes, tui_process_override
 from account_update_identity import compatible_account_origin, configured_release, image_origin, role_release
 from capture_artifacts import capture_context_json
 from run_artifacts import ordinary_run_alias
@@ -902,8 +903,12 @@ class AccountRuntime:
                 raise RuntimeBusy("账号环境当前不接受预启动")
             supports_tui = image_labels.get('vibebench.tui-sender-protocol') == '1'
             tui_transport = tui_reservations(gateway_configuration) if supports_tui else None
+            tui_concurrency = gateway_configuration['concurrency'] if tui_transport is not None else None
+            tui_processes = (tui_configured_processes(tui_concurrency, tui_process_override())
+                             if tui_concurrency is not None else None)
             supports_managed_tui = image_labels.get('vibebench.tui-managed-oauth') == '1'
-            tui_budget = (tui_host_memory(root, fingerprint, tui_transport, native, managed_oauth=supports_managed_tui)
+            tui_budget = (tui_host_memory(root, fingerprint, tui_transport, native,
+                                          managed_oauth=supports_managed_tui, processes=tui_processes)
                           if image_labels.get('vibebench.tui-session-host') == '1' and account.get('cc2api_account_id') else None)
             tui_managed_oauth = bool(tui_budget and supports_managed_tui
                                     and not (root / 'runtime/sender/tui-local-provider.json').is_file())
@@ -921,7 +926,7 @@ class AccountRuntime:
                               and tui_policy['direct_hook_sha256']
                               and image_labels.get('vibebench.tui-direct-protocol') == '1')
             account = {**account, "native_sender": native, "native_migration": native_migration,
-                       'tui_transport': tui_transport, 'tui_host_memory': tui_budget,
+                       'tui_transport': tui_transport, 'tui_host_memory': tui_budget, 'tui_request_concurrency': tui_concurrency,
                        'tui_managed_oauth': tui_managed_oauth, 'tui_managed_policy': tui_policy, 'tui_direct': tui_direct,
                        'tui_direct_from_release': tui_direct}
             if native and image_labels.get("vibebench.native-runtime") != "293-raw-1":
@@ -1056,15 +1061,18 @@ class AccountRuntime:
                     self._update(row, state="ready")
                 adaptive = bool(native and account.get("cc2api_account_id") == self.native_prewarm_account_id)
                 update_adaptive = configuration.get("native_adaptive_prewarm", False) != adaptive
-                update_tui = supports_tui and configuration.get('tui_v2') != tui_transport
+                update_tui = supports_tui and (configuration.get('tui_v2') != tui_transport or
+                                               configuration.get('tui_request_concurrency') != tui_concurrency)
                 if prepare_sender and (update_adaptive or update_tui):
                     if update_adaptive:
                         configuration["native_adaptive_prewarm"] = adaptive
                     if update_tui:
                         if tui_transport is None:
                             configuration.pop('tui_v2', None)
+                            configuration.pop('tui_request_concurrency', None)
                         else:
                             configuration['tui_v2'] = tui_transport
+                            configuration['tui_request_concurrency'] = tui_concurrency
                     self._write_sender_config(row, configuration)
         # 只有具备运行额度且已装配同容器 TUI 时，才首次安装其固定版本。
         if tui_budget and not (root / 'cli/2.1.293/.ready').is_file() and version != '2.1.293':

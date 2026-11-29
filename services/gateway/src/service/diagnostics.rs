@@ -26,8 +26,9 @@ use crate::error::AppError;
 use crate::model::account::Account;
 use crate::model::identity::device_profile;
 use crate::model::request_diagnostics::{
-    AttemptDiagnostic, DiagnosticContext, DiagnosticParameters, DiagnosticSessions,
-    DiagnosticTokens, ExecutionLocation, NativeRejection, NativeRequestObservation,
+    AttemptDiagnostic, DiagnosticContext, DiagnosticParameters, DiagnosticPreprocessing,
+    DiagnosticPreprocessingAction, DiagnosticSessions, DiagnosticTokens, ExecutionLocation,
+    NativeRejection, NativeRequestObservation,
     RequestDiagnostic, RequestLogMode, TuiBodySource, TuiInstructionLocation, TuiSessionOrigin,
     normalize_correlation_id, safe_model,
 };
@@ -471,6 +472,23 @@ pub(crate) fn local_outcome(outcome: &'static str) {
     let _ = CURRENT_TRACE.try_with(|trace| trace.lock().local_outcome = Some(outcome));
 }
 
+/// 保存进入任何原生内核前的网关决定。
+/// @param policy 固定策略标识。@param local 本地完成时为 true。@return 无返回值。
+pub(super) fn settings_preprocessing(policy: &'static str, local: bool) {
+    let _ = CURRENT_TRACE.try_with(|trace| {
+        if let Some(context) = trace.lock().request.context.as_mut() {
+            context.preprocessing = Some(DiagnosticPreprocessing {
+                policy: policy.into(),
+                action: if local {
+                    DiagnosticPreprocessingAction::LocalPolicy
+                } else {
+                    DiagnosticPreprocessingAction::Passthrough
+                },
+            });
+        }
+    });
+}
+
 /// 记录即将执行的重试原因或错误阶段。
 /// @param reason 代码内固定原因，不接受上游任意错误文本。
 /// @return 无返回值。
@@ -687,6 +705,7 @@ pub(crate) struct AttemptTrace {
 /// @param account 实际用于协议改写的账号副本。
 /// @param body 最终上游请求字节，只临时解析，不持久化。
 /// @return 有请求作用域时返回未提交的观察器。
+#[cfg(test)]
 pub(crate) fn prepare_attempt(account: &Account, body: &[u8]) -> Option<AttemptTrace> {
     CURRENT_TRACE.try_with(|_| ()).ok()?;
     let body: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
@@ -732,19 +751,9 @@ fn prepare_observation(
             let record = AttemptDiagnostic {
                 context: Some(DiagnosticContext {
                     submitted_model: DiagnosticParameters::from_request(body).model,
-                    kernel: Some(
-                        if account.request_backend == "native" {
-                            "cc"
-                        } else {
-                            "legacy"
-                        }
-                        .into(),
-                    ),
-                    kernel_version: Some(
-                        profile_for_version(&device_profile(account).env.version)
-                            .key
-                            .into(),
-                    ),
+                    // 实际尝试类型由 V1、V2 或 AGY 的观察入口记录。
+                    kernel: None,
+                    kernel_version: None,
                     ..state.request.context.clone().unwrap_or_default()
                 }),
                 execution_location: None,
@@ -882,20 +891,26 @@ impl AttemptTrace {
 
     /// 记录已绑定发送器确认的同轮归属。
     /// @param source 实际正文来源。@param origin 实际会话来源。
-    /// @param instruction_location 已核对的业务指令落点。@return 无。
+    /// @param instruction_location 已核对的业务指令落点。
+    /// @param model_response_received 同次模型响应证据。@return 无。
     pub(super) fn tui_sources(
         &mut self,
         source: Option<TuiBodySource>,
         origin: Option<TuiSessionOrigin>,
         instruction_location: Option<TuiInstructionLocation>,
+        model_response_received: Option<bool>,
     ) {
         if let Some(record) = self.record.as_mut()
-            && (source.is_some() || origin.is_some() || instruction_location.is_some())
+            && (source.is_some()
+                || origin.is_some()
+                || instruction_location.is_some()
+                || model_response_received.is_some())
         {
             let context = record.context.get_or_insert_with(Default::default);
             context.tui_body_source = source;
             context.tui_session_origin = origin;
             context.tui_instruction_location = instruction_location;
+            context.tui_model_response_received = model_response_received;
         }
     }
 

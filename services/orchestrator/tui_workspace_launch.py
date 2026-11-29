@@ -15,7 +15,7 @@ from subprocess import Popen
 from typing import TypeVar
 from uuid import UUID, uuid4
 
-from runtime_files import atomic_text, directory_fd, private_directory
+from runtime_files import atomic_json, atomic_text, directory_fd, private_directory
 
 
 IMPORT_BOUNDARY = "flower2apiImportBoundary"
@@ -106,6 +106,19 @@ def _binding_path(reservation: dict, storage: Path):
     session = reservation["session_id"]
     key = _key((scope, session))
     return scope, session, key, storage / "tui-workspaces" / (key + ".json")
+
+
+def bind_transient_workspace(reservation: dict, storage: Path) -> dict:
+    """在一次性账号目录内建立可由原启动器核对的绑定。
+    @param reservation 已认领的独立判定预留。@param storage 本轮独占的空目录。@return 固定启动位置。
+    """
+    scope, session, key, binding = _binding_path(reservation, storage)
+    private_directory(binding.parent)
+    work = binding.parent / _key((scope, "session", session))
+    private_directory(work)
+    native_id = str(uuid4())
+    atomic_json(binding, {"session_key": key, "client_path": None, "native_session_id": native_id})
+    return {"version": 1, "work_dir": str(work), "binding_file": str(binding), "native_session_id": native_id}
 
 
 def _read_binding(stack: ExitStack, scope, session: str, key: str, path: Path) -> tuple[str, Path]:

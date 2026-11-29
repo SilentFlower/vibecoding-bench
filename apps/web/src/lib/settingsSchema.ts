@@ -1,5 +1,5 @@
 /** 系统设置元数据直接沿用已确认定稿；键集合与真实保存映射核对。 */
-export interface SettingField {key:string;label:string;kind:string;help:string;options?:string[][];min?:number;max?:number;step?:number;wide?:boolean;preset?:string;nonnegative?:boolean;validation?:string;enabledWhen?:string[];disabledWhen?:string[];required?:boolean;}
+export interface SettingField {key:string;label:string;kind:string;help:string;options?:string[][];min?:number;max?:number;step?:number;wide?:boolean;preset?:string;nonnegative?:boolean;validation?:string;required?:boolean;}
 /** 配置分类与独立段落。 */
 export interface SettingsGroup {id:string;label:string;icon:string;description:string;sections:{title:string;description:string;summary?:string;fields:SettingField[]}[];}
 /** 全量配置的展示合同，字段行为由 Settings.vue 维护。 */
@@ -100,7 +100,7 @@ export const settingsGroups:SettingsGroup[] = [
         title: '会话策略封禁', description: '会话触发明确策略拒答后，在指定时间内由本地拦截后续请求。', summary: 'session-policy-block',
         fields: [
           { key:'session_policy_block_enabled', label:'自动封禁', kind:'boolean', help:'开启后按真实客户端会话隔离，封禁及历史记录可在会话封禁页面查看。' },
-          { key:'session_policy_block_duration_minutes', label:'封禁时长（分钟）', kind:'number', min:1, step:1, help:'默认 24 小时（1440 分钟）。\n修改仅影响新封禁，重复拦截保持原到期时间。' },
+          { key:'session_policy_block_duration_minutes', label:'封禁时长（分钟）', kind:'number', min:1, step:1, help:'默认 24 小时（1440 分钟）。\n修改仅影响新封禁，重复拦截保持原到期时间。' }
         ],
       },
       {
@@ -160,7 +160,7 @@ export const settingsGroups:SettingsGroup[] = [
             "key": "intercept_assistant_prefill_enabled",
             "label": "拦截 assistant prefill",
             "kind": "boolean",
-            "help": "针对指定模型进行本地处理。"
+            "help": "对指定模型的 assistant prefill 在启动运行时前返回本地错误。"
           },
           {
             "key": "intercept_assistant_prefill_models",
@@ -230,51 +230,6 @@ export const settingsGroups:SettingsGroup[] = [
                 "1 小时"
               ]
             ]
-          },
-          {
-            "key": "message_body_order_fingerprint_enabled",
-            "label": "请求体字段顺序指纹",
-            "kind": "boolean",
-            "help": "对齐 /v1/messages 顶层字段顺序。"
-          },
-          {
-            "key": "message_top_field_filter_enabled",
-            "label": "Messages 顶层字段清理",
-            "kind": "boolean",
-            "help": "按原规则清理固定根字段。"
-          }
-        ]
-      },
-      {
-        "title": "Claude Code bootstrap",
-        "description": "控制客户端收到的模型选项。",
-        "fields": [
-          {
-            "key": "bootstrap_model_options_mode",
-            "label": "模型选项模式",
-            "kind": "select",
-            "help": "配置模式使用下方模型数组。",
-            "options": [
-              [
-                "passthrough",
-                "透传上游"
-              ],
-              [
-                "configured",
-                "使用配置"
-              ],
-              [
-                "hide_fable",
-                "隐藏 Fable"
-              ]
-            ]
-          },
-          {
-            "key": "bootstrap_additional_model_options",
-            "label": "附加模型选项 JSON",
-            "kind": "json",
-            "help": "数组中每项必须包含合法的 model。",
-            "wide": true
           }
         ]
       }
@@ -284,7 +239,7 @@ export const settingsGroups:SettingsGroup[] = [
     "id": "access",
     "label": "客户端与画像",
     "icon": "shield",
-    "description": "访问准入、版本画像与环境透传",
+    "description": "访问准入与 HTTP 版本画像",
     "sections": [
       {
         "title": "版本画像与访问策略",
@@ -382,50 +337,6 @@ export const settingsGroups:SettingsGroup[] = [
           }
         ],
         "summary": "profile"
-      },
-      {
-        "title": "上下文与环境透传",
-        "description": "选择请求上下文处理方式，分别控制环境真值透传。",
-        "fields": [
-          {
-            "key": "claude_code_context_sanitizer_mode",
-            "label": "上下文风险控制",
-            "kind": "select",
-            "help": "报告模式只记录风险，不执行规范化。",
-            "options": [
-              [
-                "off",
-                "关闭"
-              ],
-              [
-                "report_only",
-                "仅报告"
-              ],
-              [
-                "normalize",
-                "规范化处理"
-              ]
-            ]
-          },
-          {
-            "key": "passthrough_shell",
-            "label": "透传 Shell",
-            "kind": "boolean",
-            "help": "保留客户端的 Shell 环境字段。"
-          },
-          {
-            "key": "passthrough_os_version",
-            "label": "透传 OS Version",
-            "kind": "boolean",
-            "help": "保留客户端的操作系统版本字段。"
-          },
-          {
-            "key": "passthrough_working_dir",
-            "label": "透传工作目录",
-            "kind": "boolean",
-            "help": "保留客户端的工作目录字段。"
-          }
-        ]
       }
     ]
   },
@@ -433,75 +344,23 @@ export const settingsGroups:SettingsGroup[] = [
     "id": "connections",
     "label": "连接与稳定性",
     "icon": "globe",
-    "description": "代理复用、首次探测与流式连接",
+    "description": "Rust 代理连接复用与通用 HTTP 流",
     "sections": [
       {
-        "title": "代理连接与首次 Hello 探测",
-        "description": "连接池复用与会话首次探测分别控制。",
+        "title": "Rust 代理连接",
+        "description": "管理网关的 Rust HTTP 客户端连接复用。",
         "fields": [
           {
             "key": "proxy_client_pool_enabled",
             "label": "Rust 代理 HTTP 连接池",
             "kind": "boolean",
-            "help": "复用 Rust HTTP 客户端连接。native 模型请求的连接复用由原生 SDK 管理。"
-          },
-          {
-            "key": "session_hello_probe_enabled",
-            "label": "首次 Hello 代理探测",
-            "kind": "boolean",
-            "help": "对有效上游 Session 进行首次探测。"
-          },
-          {
-            "key": "session_hello_probe_strict",
-            "label": "探测失败时阻断",
-            "kind": "boolean",
-            "help": "关闭严格模式时探测失败继续放行。",
-            "enabledWhen": [
-              "session_hello_probe_enabled",
-              "true"
-            ]
-          },
-          {
-            "key": "session_hello_probe_timeout_secs",
-            "label": "探测超时（秒）",
-            "kind": "number",
-            "help": "1–30 秒。",
-            "min": 1,
-            "max": 30,
-            "enabledWhen": [
-              "session_hello_probe_enabled",
-              "true"
-            ]
-          },
-          {
-            "key": "session_hello_probe_success_ttl_secs",
-            "label": "成功 TTL（秒）",
-            "kind": "number",
-            "help": "60–86400 秒。",
-            "min": 60,
-            "max": 86400,
-            "enabledWhen": [
-              "session_hello_probe_enabled",
-              "true"
-            ]
-          },
-          {
-            "key": "session_hello_probe_failure_cooldown_secs",
-            "label": "失败冷却（秒）",
-            "kind": "number",
-            "help": "10–3600 秒。",
-            "min": 10,
-            "max": 3600,
-            "enabledWhen": [
-              "session_hello_probe_enabled",
-              "true"
-            ]
+            "help": "用于 OAuth、遥测、模型列表和 tokens 计数等 Rust HTTP 请求。V1 与 V2 模型连接由各自运行时管理。"
           }
         ]
       },
       {
-        "title": "流式稳定性",
-        "description": "保持下游连接活跃，并限制上游持续静默。",
+        "title": "通用 HTTP 流式稳定性",
+        "description": "控制通用 HTTP 的 SSE 心跳和上游静默时限。V1 和 V2 的模型流由各自发送路径管理。",
         "fields": [
           {
             "key": "stream_keepalive_enabled",
@@ -536,7 +395,7 @@ export const settingsGroups:SettingsGroup[] = [
     "description": "峰值预热与客户端探针处理",
     "sections": [
       {
-        "title": "原生进程池",
+        "title": "V1 原生进程回收",
         "description": "调整并发结束后的空闲保留时间。",
         "fields": [
           {
@@ -544,6 +403,20 @@ export const settingsGroups:SettingsGroup[] = [
             "label": "额外空闲进程回收时间（秒）",
             "kind": "number",
             "help": "30–3600 秒，默认 120 秒。保存后由后台巡检同步，无需重启。账号整体保留一个基础暖进程，执行映像缓存继续保留。并发增加时按需补建进程。",
+            "min": 30,
+            "max": 3600
+          }
+        ]
+      },
+      {
+        "title": "V2 交互进程回收",
+        "description": "仅在 V2 进程满载且新请求等待时尝试回收符合条件的进程。",
+        "fields": [
+          {
+            "key": "tui_v2_pressure_reclaim_secs",
+            "label": "满载等待工具回执的进程回收时间（秒）",
+            "kind": "number",
+            "help": "30–3600 秒，默认 60 秒。保存后用于后续预留。客户端迟到回执沿原工具轮的有效期处理。",
             "min": 30,
             "max": 3600
           }
@@ -584,7 +457,7 @@ export const settingsGroups:SettingsGroup[] = [
             "key": "intercept_warmup_title_enabled",
             "label": "标题 / Warmup 拦截",
             "kind": "boolean",
-            "help": "在本地处理对应预热请求。"
+            "help": "V1 与 V2 在运行时准备前处理匹配的标题和预热请求。"
           },
           {
             "key": "intercept_warmup_suggestion_enabled",
@@ -602,11 +475,11 @@ export const settingsGroups:SettingsGroup[] = [
             "key": "intercept_auto_mode_classifier_stage1_mode",
             "label": "Auto Mode · Stage 1",
             "kind": "select",
-            "help": "两阶段可分别配置。",
+            "help": "适用于 V1 和 V2。透传交由模型判定。本地模拟仅用于匹配的判定请求。",
             "options": [
               [
                 "passthrough",
-                "放行上游"
+                "透传上游"
               ],
               [
                 "mock_allow",
@@ -614,11 +487,11 @@ export const settingsGroups:SettingsGroup[] = [
               ],
               [
                 "mock_block",
-                "本地拒绝"
+                "本地模拟拒绝"
               ],
               [
                 "error",
-                "返回错误"
+                "返回判定不可用"
               ]
             ]
           },
@@ -626,11 +499,11 @@ export const settingsGroups:SettingsGroup[] = [
             "key": "intercept_auto_mode_classifier_stage2_mode",
             "label": "Auto Mode · Stage 2",
             "kind": "select",
-            "help": "本地模式不请求上游分类器。",
+            "help": "适用于 V1 和 V2。选择透传、模拟允许、模拟拒绝或判定不可用。",
             "options": [
               [
                 "passthrough",
-                "放行上游"
+                "透传上游"
               ],
               [
                 "mock_allow",
@@ -638,11 +511,11 @@ export const settingsGroups:SettingsGroup[] = [
               ],
               [
                 "mock_block",
-                "本地拒绝"
+                "本地模拟拒绝"
               ],
               [
                 "error",
-                "返回错误"
+                "返回判定不可用"
               ]
             ]
           }
@@ -650,7 +523,7 @@ export const settingsGroups:SettingsGroup[] = [
       },
       {
         "title": "后台状态分类",
-        "description": "按完整模型 ID 匹配 Claude Code 后台分类请求。",
+        "description": "V1 与 V2 共用，按完整模型 ID 匹配 Claude Code 后台分类请求。",
         "fields": [
           {
             "key": "intercept_cli_bg_status_classifier_mode",
@@ -660,7 +533,7 @@ export const settingsGroups:SettingsGroup[] = [
             "options": [
               [
                 "passthrough",
-                "放行上游"
+                "透传上游"
               ],
               [
                 "mock",
@@ -674,16 +547,6 @@ export const settingsGroups:SettingsGroup[] = [
             "kind": "models",
             "help": "留空表示不在本地模拟任何模型。",
             "wide": true
-          },
-          {
-            "key": "intercept_cli_bg_status_classifier_identity_injection_enabled",
-            "label": "缺失时注入 Claude Code 身份块",
-            "kind": "boolean",
-            "help": "本地模拟时暂不生效，切回放行后恢复已保存的值。",
-            "disabledWhen": [
-              "intercept_cli_bg_status_classifier_mode",
-              "mock"
-            ]
           }
         ]
       }
@@ -693,7 +556,7 @@ export const settingsGroups:SettingsGroup[] = [
     "id": "observability",
     "label": "日志与观测",
     "icon": "task",
-    "description": "诊断日志与非流请求观测",
+    "description": "请求、重试与拒绝诊断",
     "sections": [
       {
         "title": "请求诊断",
@@ -724,38 +587,6 @@ export const settingsGroups:SettingsGroup[] = [
               ["preview", "限长预览"],
               ["full", "完整正文 · 脱敏"]
             ]
-          }
-        ]
-      },
-      {
-        "title": "429 与非流请求",
-        "description": "按需启用观测和探针缓存。",
-        "fields": [
-          {
-            "key": "log_429_request_enabled",
-            "label": "记录 429 请求",
-            "kind": "boolean",
-            "help": "按原观测规则保存请求信息。"
-          },
-          {
-            "key": "log_non_stream_request_enabled",
-            "label": "记录非流请求",
-            "kind": "boolean",
-            "help": "开启非流请求观测。"
-          },
-          {
-            "key": "non_stream_probe_cache_enabled",
-            "label": "非流单消息探针缓存",
-            "kind": "boolean",
-            "help": "复用符合条件的探针结果。"
-          },
-          {
-            "key": "log_429_request_body_limit",
-            "label": "请求体字符上限",
-            "kind": "number",
-            "help": "0–1048576 字符。",
-            "min": 0,
-            "max": 1048576
           }
         ]
       }

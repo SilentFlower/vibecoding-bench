@@ -7,6 +7,9 @@ use crate::service::access_policy::{
     DEFAULT_ALLOWED_CLAUDE_CODE_VERSIONS, DEFAULT_ALLOWED_USER_AGENTS,
     DEFAULT_BLOCKED_CLAUDE_CODE_VERSIONS,
 };
+use crate::service::native_contract::{
+    DEFAULT_TUI_V2_PRESSURE_RECLAIM_SECS, TUI_V2_PRESSURE_RECLAIM_SETTING, parse_tui_pressure_reclaim_secs,
+};
 use crate::service::version_profile::{
     ClaudeCodeProfile, ClaudeCodeProfileSelectionMode, DEFAULT_CLAUDE_CODE_PROFILE_SELECTION_MODE,
     DEFAULT_CLAUDE_CODE_VERSION_PROFILE,
@@ -106,9 +109,8 @@ pub const DEFAULT_STREAM_KEEPALIVE_INTERVAL_SECS: &str = "45";
 pub const DEFAULT_STREAM_UPSTREAM_IDLE_TIMEOUT_SECS: &str = "120";
 /// 原生账号额外空闲进程默认保留120秒，映像缓存独立保留。
 pub const DEFAULT_NATIVE_IDLE_TIMEOUT_SECS: &str = "120";
-/// bootstrap 模型选项默认透传上游响应,避免未配置时改变上游能力列表。
-pub const DEFAULT_BOOTSTRAP_MODEL_OPTIONS_MODE: &str = "passthrough";
-/// bootstrap 自定义模型选项默认保留当前抓包中出现的 Fable 入口。
+/// 历史基线测试的 bootstrap 默认值，当前由迁移 17 清除。
+#[cfg(test)]
 pub const DEFAULT_BOOTSTRAP_ADDITIONAL_MODEL_OPTIONS: &str = r#"[{"model":"claude-fable-5-1[1m]","name":"Fable","description":"Most capable for your hardest and longest-running tasks","disabled_reason":null}]"#;
 /// 有效上游 Session 首次 Hello 代理探测默认关闭，保持升级前转发行为。
 pub const DEFAULT_SESSION_HELLO_PROBE_ENABLED: &str = "false";
@@ -319,6 +321,12 @@ impl SettingsStore {
         Ok(row
             .and_then(|r| r.try_get::<String, _>("value").ok())
             .unwrap_or_else(|| default_value.to_string()))
+    }
+
+    /// 取得下一次 V2 准备的回收阈值。@return 持久秒数或缺省值。
+    pub(crate) async fn tui_pressure_reclaim_secs(&self) -> Result<u64, AppError> {
+        let value = self.get_value(TUI_V2_PRESSURE_RECLAIM_SETTING, "").await?;
+        Ok(parse_tui_pressure_reclaim_secs(&value).unwrap_or(DEFAULT_TUI_V2_PRESSURE_RECLAIM_SECS))
     }
 
     /// 以同一事务批量更新设置。

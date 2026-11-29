@@ -57,7 +57,6 @@ accounts.canonical_env.node_version
 settings.claude_code_version_profile
 settings.allowed_claude_code_versions
 settings.allow_system_role_models
-settings.bootstrap_additional_model_options
 ```
 
 `/api/hello` response signature：
@@ -428,29 +427,7 @@ Haiku 2.1.257 子画像契约：
 - 依赖补丁与来源见 `services/gateway/vendor/README.md`。升级不得仅修改 HeaderMap 或使用全局
   Title-Case 冒充精确混合大小写；克隆、重定向、代理及敏感头删除必须回归。
 
-Bootstrap 契约：
-
-- `/api/claude_cli/bootstrap` response 可能是 gzip；改写前必须按 `Content-Encoding` 解码 JSON。
-- 改写后的响应返回未压缩 JSON 时必须移除或重算 `Content-Encoding`、`Content-Length`、`Transfer-Encoding`，避免客户端按旧压缩头解释。
-- Fable 能力由全局设置控制：
-  - `bootstrap_model_options_mode=passthrough`：不改上游。
-  - `configured`：可按版本画像注入 `client_data.cedar_basin`、
-    `client_data.cedar_lagoon`、`additional_model_options`；cwk 必须按精确模型 ID 选择，
-    不能只按 Fable/Opus family 选择。
-  - `2.1.220` 的 Fable query 使用 `cwk_cfg_key="marigold"`，Opus 5 query 使用
-    `cwk_cfg_key="belladonna"`。
-  - `2.1.257` configured 默认模型选项为 `claude-fable-5-1[1m]`，
-    `claude-fable-5` 使用 `marigold`，`claude-fable-5-1` 使用 `sorrel`，Opus 5 使用
-    `belladonna`，`client_data.cedar_basin="2027-08-31"`。
-  - `2.1.260` configured 继续使用 `claude-fable-5-1[1m]` 和
-    `client_data.cedar_basin="2027-08-31"`；Opus 5=`belladonna`、Sonnet 5=`pewter`、
-    Fable 5.1=`sorrel`、Haiku=`null`。当前没有 `2.1.260 Fable 5` cwk 证据。
-  - `2.1.280` configured 继续使用 `claude-fable-5-1[1m]` 和同一 cedar basin；
-    Opus 5.5=`saffron`、Sonnet 5=`pewter`、Fable 5.1=`sorrel`，Haiku、Opus 4.8、
-    Sonnet 4.5 均为 `null`。Opus 5 的 belladonna 仅作为历史兼容映射保留，不能宣称为
-    2.1.280 新抓包事实。
-  - `hide_fable`：隐藏 Fable 入口并仅清空所选精确模型对应的 Fable key，不得误清除
-    Opus 5 的合法 `belladonna` 或 Sonnet 5 的合法 `pewter`。
+Bootstrap 保留客户端启动协议，按现有画像发送查询，沿通用 HTTP 转交上游模型菜单与正文。gzip 等编码和长度随原响应。旧的 `configured` 及 `hide_fable` 菜单改写已随迁移 17 退役。
 
 `/api/hello` 边界契约：
 
@@ -483,8 +460,7 @@ Telemetry 契约：
 - 显式回滚 profile 只能在管理员自定义过 `allowed_claude_code_versions` 时保留；否则旧默认 profile 会让远程老库继续发送旧 UA / env 画像。
 - `allow_system_role_models` 默认包含 `claude-fable-5-1`；一次性迁移必须按逗号列表精确
   去重后追加，并保留管理员自定义模型。
-- `bootstrap_additional_model_options` 只在仍等于旧 Fable 5 默认 JSON 时迁移到 Fable
-  5.1 默认值；自定义 JSON 保留。
+- 历史 bootstrap 选项由迁移 17 清除，启动返回上游菜单。
 - 不迁移 `allow_1m_models`、`rewrite_disabled_thinking_models` 或
   `intercept_assistant_prefill_models`。
 - 远程部署后必须查 DB 版本分布，不能只依赖日志判断。
@@ -524,7 +500,6 @@ Telemetry 契约：
 | API 主模型显式 thinking.type=disabled | 不补 display、budget 或默认 effort，调用方原有配置保持不变 |
 | API Haiku 指定 tool_choice=any/tool 且未开启 thinking | 保留强制工具策略，不能自动开启 enabled thinking；Opus/Sonnet adaptive 不受此限制 |
 | 未观察 Haiku main 命中 2.1.260 Haiku beta | 新画像存在精确 `main_models` 时检查 `RequestProfile::main_model(model_id)`；未命中则回退版本级通用 beta |
-| bootstrap Sonnet 5 没有 `pewter` | 检查 cwk 是否按精确模型映射，不能只维护 Fable/Opus 两个 family key |
 | message beta 更新后普通 telemetry 丢失 redact | 将 base beta 与最终 message beta 分开维护，request 事件显式覆盖 |
 | Haiku title 分类出现历史变体 | 保留结构化 schema 和旧 prompt marker 两条路径；没有新抓包证据时不收窄旧兼容分支 |
 | 257/260 标题携带合法 fallback token | 仅保留已携带白名单 token，按抓包顺序放在 cache-diagnosis 前 |
@@ -537,7 +512,7 @@ Telemetry 契约：
 | 请求未显式启用 casing，或使用 HTTP/2 | 保持原网络栈的规范化行为，不能让前一个请求的选项泄漏到后续请求 |
 | 上游返回 200 headers 后一直无 SSE body | 等待历史 upstream idle timeout；记录 `upstream_first_byte_timeout`，不要提前注入 keepalive |
 | 已收到 SSE chunk 后长时间静默 | 记录 `upstream_stream_idle_timeout`；keepalive 可维持下游连接，但不得重置上游 idle timeout |
-| bootstrap response 有 gzip | 先解码再改 JSON，返回时修正压缩/长度相关 header |
+| bootstrap response 有 gzip | 保留上游编码、长度和响应字节 |
 | 未携带 token 请求 `GET/HEAD /api/hello` | 返回 200；HEAD body 为空且 `Content-Length=20` |
 | 未携带 token 请求其他 fallback 路径 | 保持原 gateway token 鉴权，不得因 hello 公开而放宽 |
 | 讨论让 new-api 透传 hello | 先用目标版本探针验证是否使用 `ANTHROPIC_BASE_URL`；固定官方域名时不新增路由 |
@@ -582,9 +557,6 @@ UA 和 beta，覆盖两种入口及无 beta 的删除行为。
 **Bad**：只迁移 `allowed_claude_code_versions`，但没有把旧默认 `claude_code_version_profile` 迁到新默认，导致启动时继续按旧 profile 刷账号 env。
 
 **Bad**：看到 Fable 抓包里有 `flags=model`，就把它硬编码成所有 Fable telemetry 字段。
-
-**Bad**：把 bootstrap cwk 按 Fable family 合并，导致 2.1.257 Fable 5 的 `marigold`
-被 Fable 5.1 的 `sorrel` 覆盖，或漏掉 2.1.260 Sonnet 5 的 `pewter`。
 
 **Bad**：把 `context-1m-2025-08-07` 放进 Fable 必需 beta，导致无 1M 设置时也开启 1M beta。
 
@@ -648,11 +620,9 @@ watchdog 前后报 `No response from API`。
   - 后台 12 类路径逐项核对 UA/beta，传入主模型 beta 不得污染无 beta 端点；
     相似未知路径、空 session、尾斜杠和旧画像保持既有行为
   - Fable 5/5.1 与 `[suffix]` 命中 `seven_day_fable`，相似 preview 模型不命中
-  - bootstrap 按精确模型断言 2.1.257 Fable 5=`marigold`、Fable 5.1=`sorrel`，以及
-    2.1.260 Opus 5=`belladonna`、Sonnet 5=`pewter`、Fable 5.1=`sorrel`、Haiku=`null`
-  - system-role 和 bootstrap 默认迁移只追加/替换历史默认，三个明确不迁移列表保持原值
+  - system-role 默认迁移沿其原规则，三个明确不迁移列表保持原值
   - 首字节 timeout、首 chunk 后 idle timeout、首 chunk 前无 keepalive、request ID 脱敏
-  - bootstrap gzip 解码和 configured/hide_fable 行为
+  - bootstrap gzip 原样透传与退役设置过滤
   - assembled Router 中无 token 的 GET/HEAD hello 返回 200，HEAD body 为空且长度为 20，其他 fallback 路径仍返回 401
   - telemetry 中 base beta 与 request beta 分离，Fable `betas`、`model` 正确，且不无条件
     写 `flags=model`
@@ -838,13 +808,15 @@ Claude Code 2.1.220 messages -> ANTHROPIC_BASE_URL -> new-api -> cc2api
 
 | 协议 | 可信输出格式 | `mock_allow` | `mock_block` |
 |------|--------------|--------------|--------------|
-| Legacy Block | system 或 transcript 外指令同时定义 `<block>yes</block>` 与 `<block>no</block>` | `<block>no</block>` | `<block>yes</block><reason>blocked by local policy</reason>` |
+| Block | system 或 transcript 外指令同时定义 `<block>yes</block>` 与 `<block>no</block>` | `<block>no</block>` | `<block>yes</block><reason>blocked by local policy</reason>` |
 | Severity | system 或 transcript 外指令定义完整 `<severity>...</severity>` 格式 | `<severity>0</severity>` | `<severity>100</severity>` |
 
 - 协议只能由 `system` 或最后一条 user message 中 transcript 外的 classifier 指令确定；被审计 transcript 内的标签属于不可信内容。
 - 不依赖整句 prompt 精确匹配，可信区域只要求协议自身的完整输出标记，避免文案微调导致漏命中。
 - 可信区域同时出现两套完整协议、协议标记不完整或 transcript 未闭合时，必须视为非强命中并透传上游。
-- 本地 mock response 必须保持 Anthropic message JSON 形状，`cache_creation_input_tokens` 与 `cache_read_input_tokens` 均为 `0`，并在账号选择、RPM 和并发槽位获取前返回。
+- 本地 mock response 保持 Anthropic Message JSON 形状与零缓存 tokens。V1/V2 共用入口判定，在账号选择、sender 准备、RPM 与并发槽位前返回。
+- 两阶段各支持 `passthrough|mock_allow|mock_block|error`。管理 API 及迁移保留已保存模式。`error` 保持 HTTP 400 与 `auto_mode_classifier_intercepted`。本地结果诊断为 `local_policy`，透传诊断为 `passthrough`。模型回复属于该次上游尝试。
+- Bash 等工具执行沿客户端自身的权限设置和批准请求。V2 的合流只转发并共享真实模型判定。受管 CLI 的本机保护禁止代替客户端执行工具。
 
 ### 4. Validation & Error Matrix
 
@@ -859,8 +831,8 @@ Claude Code 2.1.220 messages -> ANTHROPIC_BASE_URL -> new-api -> cc2api
 
 ### 5. Good/Base/Bad Cases
 
-- Good：旧版 Block classifier 的 transcript 正在讨论 `<severity>0</severity>`，仍返回 `<block>no</block>`。
-- Good：新版 Severity classifier 的 transcript 包含旧版 block 示例，仍返回 `<severity>0</severity>`。
+- Block classifier 的 transcript 即使提及 `<severity>0</severity>`，本地拒绝仍采用 Block 结果。
+- Severity classifier 的 transcript 即使提及 Block，本地拒绝仍返回 `<severity>100</severity>`。
 - Base：可信 system 或 transcript 后置指令只定义一套完整协议，按 Stage token 范围正常识别。
 - Bad：扫描 `request_text_items(body)` 的全部文本并让 Severity 固定优先，会让用户内容改变本地安全响应协议。
 - Bad：硬编码完整 system prompt 文案，会因 Claude Code 轻微改词而漏掉真实 classifier。
@@ -1394,7 +1366,7 @@ TelemetryService::get_session_expires_at(&self, account_id: i64) -> Option<DateT
 - 准入策略先检查原始 UA，再于读取 body 和账号重试前冻结画像。默认回退不绕过 `allowed_user_agents`、`allowed_claude_code_versions`；准入拒绝的请求仍被拒绝。
 - `account` 模式的 `resolve` 返回 `None`，沿用最终选中账号的持久 env 和旧选择规则；换号后使用新账号原有画像。客户端模式冻结的 `Some(profile)` 在 401、签名重试、换号和配置热刷新期间保持一致。
 - 每次选定账号后调用 `account_for_request_profile` 生成副本，只覆盖 `version/version_base/build_time/node_version` 软件字段。旧账号 env 无法反序列化时，先使用既有 `device_profile` 归一化已知字段并保留未知字段，再覆盖软件版本；副本不得写回存储。
-- 原账号用于调度、sticky、RPM/并发 admission、凭证和上游 Session 池；副本用于 headers/body、模型/beta、billing/CCH、count_tokens、bootstrap、内部 Hello、原生及自动遥测。公开 `GET/HEAD /api/hello` 继续保持无状态，不选择账号。
+- 原账号用于调度、sticky、RPM/并发 admission、凭证和上游 Session 池；副本用于 headers/body、模型/beta、billing/CCH、count_tokens、bootstrap、原生及自动遥测。公开 `GET/HEAD /api/hello` 继续保持无状态，不选择账号。
 - 启动和 mode/default/允许范围/禁止版本/允许 UA 保存后，通过 `reload_access_profile_config` 从同一次 `get_all` 读取准入与选择配置，并在 `AccessProfileConfig` 的一把 `RwLock` 中原子替换。写锁覆盖读取和替换，防止并发 reload 的旧读取覆盖新快照；policy 解析失败保留旧快照。请求在同一读锁内先准入、再冻结画像。
 - 非法存量 mode 回退 `client_version`，非法存量默认 key 回退 `2.1.293`；已冻结的客户端画像不受后续 reload 影响。旧 reload 方法委托给组合刷新。
 - 数据库仅补齐缺失的 mode key：SQLite 使用 `INSERT OR IGNORE`，PostgreSQL 使用 `ON CONFLICT (key) DO NOTHING`，保留显式值。只切 mode 不写账号 env；保存默认 profile 执行上方全局事务，允许范围按模式处理。出厂组合升级边界见 [Settings & Database](../backend/settings-database.md#迁移规则)。
@@ -1506,14 +1478,14 @@ use280293AccessPreset(): void
 
 257/260/280 的 SDK 固定为 `0.112.1`，不能引用已经切换为 293 的全局默认 SDK。260/280 的 registry、精确 UA 映射、页面选项与旧模型处理继续保留。
 
-| 精确主模型 ID | 默认 max_tokens / 293 API 上限 | thinking | 默认 effort | bootstrap cwk |
+| 精确主模型 ID | 默认 max_tokens / 293 API 上限 | thinking | 默认 effort | 上游观测的 bootstrap cwk |
 | --- | --- | --- | --- | --- |
 | `claude-opus-5-5` | 128000 | adaptive，display=updates | xhigh | saffron |
 | `claude-sonnet-5-5` | 128000 | adaptive，display=updates | xhigh | cardamom |
 | `claude-haiku-5-5` | 128000 | adaptive，display=updates | xhigh | lovage |
 | `claude-fable-5-1` | 64000 | adaptive，display=updates | xhigh | sorrel |
 
-只对这些精确 ID 使用新表；其它模型和旧画像沿用已有行为，旧画像 API 的 64000 上限保持原契约。已有显式 effort 选择规则保留，不能宣称所有档位都已抓包。Fable 的 CLI `[1m]` 后缀不证明 wire 存在 context-1m 或 fallback，本矩阵没有观察到这两项；不自动补入。bootstrap 的 `client_data.cedar_basin=2027-08-31`，未涉及的上游字段保留。
+只对这些精确 ID 使用新表；其它模型和旧画像沿用已有行为，旧画像 API 的 64000 上限保持原契约。已有显式 effort 选择规则保留，不能宣称所有档位都已抓包。Fable 的 CLI `[1m]` 后缀不证明 wire 存在 context-1m 或 fallback，本矩阵没有观察到这两项；不自动补入。观测的 bootstrap 包含 `client_data.cedar_basin=2027-08-31`。网关保留实际收到的上游字段。
 
 **Beta 与标题**
 
@@ -1652,59 +1624,9 @@ Hello/eval 的 Accept 为 `*/*`、Accept-Encoding 为 `gzip, deflate, br, zstd`�
 - `gateway_preserves_stream_preference_through_upstream_and_response`：真实 Gateway + loopback 上游，按上游实际接收参数选择 JSON／SSE；覆盖 API／CC × 三种状态，断言最终参数、Content-Type、完整 JSON 的内容和结束原因或 SSE 结束帧。
 - Rust 格式检查与完整 `cargo test --locked` 必须通过；不以仅检查内部 Map 的测试替代出站／返回契约。
 
-## Scenario: Messages 固定顶层字段清理开关
+## 历史行为：Messages 固定顶层字段清理开关
 
-### 1. Scope / Trigger
-
-- Trigger：修改 Messages 顶层清理、全局开关、classifier 旁路或最终 CCH 时适用。
-- 固定集合为 `MESSAGE_TOP_FIELD_DROP_KEYS` 的 56 个精确键，与 `tests/fixtures/messages-top-field-drop-keys.json` 逐项一致；来源 VM 版本固定，不在线同步、不生成官方字段白名单。
-
-### 2. Signatures
-
-- 持久化键 `message_top_field_filter_enabled`，默认常量 `DEFAULT_MESSAGE_TOP_FIELD_FILTER_ENABLED="true"`；管理 GET/PUT 沿用 `SettingsMap = Record<string,string>`。
-- `Rewriter::filter_message_top_fields(body: &Value, path: &str, enabled: bool) -> Option<Vec<u8>>` 仅在真正删除根键时返回 Some。
-- `Rewriter::refresh_message_body_policy_cch(&self, body: Vec<u8>, account: &Account) -> Vec<u8>` 复用唯一根级定位、版本化私有刷新与请求账号画像，供根字段清理及 Fast 账号策略的实际删除共用。
-- `GatewayService::reload_message_top_field_filter_enabled(&self) -> Result<(), AppError>` 为 async，使用独立 RwLock 缓存；main 启动与 PUT 后调用。
-
-### 3. Contracts
-
-- 精确 `/v1/messages` 的普通 API／CC、classifier attribution 与 identity-only 三条转发分支统一消费可选过滤正文。count_tokens、其它路径、本地 mock／拒绝／缓存命中不扩大。
-- 保留原始 body_map/body_bytes 用于准入、sticky、RPM、classifier、会话池和诊断；请求在重试循环前冻结一次开关，换号／401 等重试复用。
-- 仅删除精确根键，使用稳定 `shift_remove`；保留其它根键相对顺序、未知扩展、嵌套同名键、metadata.user_id、工具 schema／输入与文本。不展开 extra_headers/extra_body，不提升认证，不做协议转换。
-- 关闭、无命中、非对象或不可解析时不生成过滤正文，保留原字节路径；不得无条件再做全量 JSON 往返。
-- 普通／归因分支先清理再按既有逻辑封口；实际删除后统一对最终输出刷新已有唯一受管理 CCH。缺失／非法／歧义目标按 F01 失败开放，不新增 billing／identity／CCH。
-- 窄刷新不经过旧公开签名重试刷新入口的 CC Strip 门禁，但不能改变该旧入口语义。identity-only 函数本身仍只改身份；新增过滤阶段在外部处理必要的已有 CCH 刷新，不扩展 detector。
-- classifier 的这一独立清理例外不启用 expansion、thinking、TTL、缓存断点、通用排序或完整日志；无实际删除时保持原旁路字节行为。
-- SQLite／PostgreSQL 默认插入只补缺键，保留显式 false。PUT 仅接受精确字符串 true/false，在任何写入前校验；GET/reload 对缺失和历史非法值统一回退 true，读取失败保留旧缓存。保存后新请求生效。
-- UI 默认开启，读写真实 key，保存字符串值；开关 false 可回滚新增清理。stream 三态、身份与 Session 策略继续独立适用。
-
-### 4. Validation & Error Matrix
-
-| 条件 | 结果 |
-| --- | --- |
-| 开启＋命中根键 | 稳定删除，最终已有 CCH 匹配正文 |
-| 关闭或无命中 | 不新增序列化／CCH 刷新 |
-| 嵌套同名键／未知扩展 | 保留内容和相对顺序 |
-| classifier Strip／归因失败开放 | 独立清理生效，只刷新已有唯一合法目标 |
-| 缺键／历史非法设置 | GET 与运行时统一开启 |
-| 显式 false／重复迁移 | 保留关闭 |
-| 非法 PUT 与其它合法键一起提交 | BadRequest，均不落库 |
-| 401 等重试期间切换开关 | 本请求复用原快照，下个请求使用新值 |
-
-### 5. Scenarios and Examples
-
-- 正常：删除根级 `settings`，保留 `metadata.user_id` 和工具 `input_schema.properties.settings`。
-- 边界：原始 JSON 无待删键时，identity-only 继续使用原字节；已有 billing 没有 CCH 时不补 CCH。
-- 错误：只在普通 rewrite 分支删键，漏掉 classifier；或先封好 CCH 再删键且不刷新。
-- 正确：三分支共同入口过滤，有删除才最终刷新已有目标，保留原公开刷新门禁和探针 detector。
-
-### 6. Tests Required
-
-- `gateway_message_top_field_filter_covers_frozen_keys_and_nested_data`、`message_top_field_filter_preserves_order_and_no_change_boundary`：56 键逐项／混合、开关、精确匹配、未知／嵌套与顺序。
-- classifier bypass／existing_cch、普通 final_cch_profiles_and_modes、最终组合入口和失败开放测试：280／293、Rewrite／Strip、已有／缺失／非法／歧义 CCH；区分实际 Gateway 与组合入口证据。identity-only 加独立 billing 当前不能通过窄 detector，不声称该组合端到端可达。
-- settings 与 DB 测试：默认、幂等迁移、显式 false、非法原子拒绝、GET/reload 一致、读取失败、热刷新和请求快照；核查两种 SQL 方言。
-- count_tokens／其它路径隔离、stream 三态、会话身份、工具顺序及 F01 CCH 回归。
-- Rust 格式／全量／CCH、前端 TypeScript/Vite 构建和真实 SFC setup 读写断言；后者不冒充浏览器 DOM 点击验证。
+`message_top_field_filter_enabled` 随旧 Claude 生成器退役。迁移 17 清除该键，管理 API 继续过滤旧客户端的提交。V1 和 V2 按各自的原生输入合同处理正文。count_tokens 使用自己的字段清理策略。
 
 ## Scenario: Messages beta 多值与查询参数规范化
 

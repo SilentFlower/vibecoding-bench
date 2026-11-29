@@ -7,6 +7,7 @@ pub mod agy_safety_schema;
 pub mod agy_system_reminder_schema;
 pub mod agy_tool_receipts_schema;
 pub mod cache;
+pub(crate) mod claude_legacy_retirement;
 pub mod database_migrations;
 pub mod database_schema;
 pub mod db;

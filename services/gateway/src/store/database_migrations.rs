@@ -13,7 +13,7 @@ use crate::store::database_schema::migrate_legacy;
 use crate::store::db::{connect_sqlite, sqlite_connection_options};
 use crate::store::{
     account_platform_schema, account_work_schema, agy_media_schema, agy_recovery_schema,
-    agy_safety_schema, agy_system_reminder_schema, agy_tool_receipts_schema, proxy_schema,
+    agy_safety_schema, agy_system_reminder_schema, agy_tool_receipts_schema, claude_legacy_retirement, proxy_schema,
     proxy_sync_schema, request_records_schema, session_policy_block_schema, tui_backend_schema,
     tui_oauth_refresh_schema, tui_system_prompt_schema, usage_history_schema,
 };
@@ -42,6 +42,11 @@ fn registry() -> Result<Value, sqlx::Error> {
         return Err(sqlx::Error::Protocol("迁移定义与登记不符".into()));
     }
     for (index, step) in steps.iter().enumerate() {
+        if step["id"] == "gateway.claude-legacy-retirement.17"
+            && step["checksum"] != claude_legacy_retirement::checksum()
+        {
+            return Err(sqlx::Error::Protocol("Claude 转发迁移摘要与登记不符".into()));
+        }
         if step["id"] == "gateway.tui-system-prompt.16"
             && step["checksum"] != tui_system_prompt_schema::checksum()
         {
@@ -383,12 +388,16 @@ pub async fn migrate(pool: &AnyPool, driver: &str) -> Result<(), sqlx::Error> {
         agy_recovery_schema::apply(&mut transaction, driver).await?;
         tui_oauth_refresh_schema::apply(&mut transaction).await?;
         tui_system_prompt_schema::apply(&mut transaction, driver).await?;
+        claude_legacy_retirement::apply(&mut transaction).await?;
         transaction.commit().await?;
         return Ok(());
     }
-    apply(pool, &Uuid::new_v4().to_string(), None)
-        .await
-        .map(|_| ())
+    apply(pool, &Uuid::new_v4().to_string(), None).await?;
+    // 回滚后二次升级时，旧程序可能已重新写入旧后端或设置。
+    let mut transaction = pool.begin().await?;
+    claude_legacy_retirement::apply(&mut transaction).await?;
+    transaction.commit().await?;
+    Ok(())
 }
 
 /// 执行本库完整幂等基线，成功后提交版本台账。
@@ -432,7 +441,8 @@ pub async fn apply(
                 | "gateway.tui-backend.13"
                 | "gateway.agy-recovery.14"
                 | "gateway.tui-oauth-refresh.15"
-                | "gateway.tui-system-prompt.16",
+                | "gateway.tui-system-prompt.16"
+                | "gateway.claude-legacy-retirement.17",
             ) => {}
             _ => return Err(sqlx::Error::Protocol("迁移实现尚未登记".into())),
         }
@@ -486,6 +496,9 @@ pub async fn apply(
         }
         if step["id"] == "gateway.tui-system-prompt.16" {
             tui_system_prompt_schema::apply(&mut transaction, "sqlite").await?;
+        }
+        if step["id"] == "gateway.claude-legacy-retirement.17" {
+            claude_legacy_retirement::apply(&mut transaction).await?;
         }
         sqlx::query("CREATE TABLE IF NOT EXISTS system_schema_migrations (migration_id TEXT PRIMARY KEY,version INTEGER NOT NULL UNIQUE,checksum TEXT NOT NULL,applied_at TEXT NOT NULL,operation_id TEXT NOT NULL)")
             .execute(&mut *transaction).await?;
@@ -549,6 +562,7 @@ pub async fn maintenance(arguments: &[String]) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::claude_legacy_retirement;
     use super::{apply, plan};
     use crate::model::account::TuiSystemPromptPolicy;
     use crate::store::account_store::AccountStore;
@@ -583,7 +597,7 @@ mod tests {
             .execute(&database).await.unwrap();
         assert_eq!(
             apply(&database, &operation, None).await.unwrap()["current_version"],
-            16
+            17
         );
         let store = AccountStore::new(database.clone(), "sqlite".into());
         let account = store.get_by_id(41).await.unwrap();
@@ -608,7 +622,7 @@ mod tests {
             apply(&database, &Uuid::new_v4().to_string(), None)
                 .await
                 .unwrap()["current_version"],
-            16
+            17
         );
         assert_eq!(
             plan(&database, Some(13)).await.unwrap()["state"],
@@ -669,7 +683,7 @@ mod tests {
         let upgrade = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(upgrade["current_version"], 16);
+        assert_eq!(upgrade["current_version"], 17);
         let value: (i64, String, i32) = sqlx::query_as(
             "SELECT id,platform,agy_system_prompt_as_user_reminder FROM accounts WHERE id=17",
         )
@@ -697,6 +711,74 @@ mod tests {
             plan(&database, Some(9)).await.unwrap()["state"],
             "compatible_newer"
         );
+    }
+
+    /// 升级仅转换 Claude 历史后端，清理退役设置并保留原切换归属。@return 无。
+    #[tokio::test]
+    async fn claude_legacy_retirement_converts_only_claude_and_recovers_after_rollback() {
+        let database = pool().await;
+        let operation = Uuid::new_v4().to_string();
+        apply(&database, &operation, Some(16)).await.unwrap();
+        for (id, platform, backend) in [
+            (41_i64, "claude_code", "legacy"),
+            (42, "claude_code", "tui_v2"),
+            (43, "claude_code", "native293"),
+            (44, "antigravity", "legacy"),
+            (45, "claude_code", "tui_v2"),
+        ] {
+            sqlx::query("INSERT INTO accounts(id,email,token,device_id,platform,request_backend) VALUES($1,$2,'synthetic','fixture',$3,$4)")
+                .bind(id)
+                .bind(format!("upgrade{id}@example.test"))
+                .bind(platform)
+                .bind(backend)
+                .execute(&database).await.unwrap();
+        }
+        sqlx::query("INSERT INTO tui_backend_intents VALUES (41,'tui_v2','first:1',4),(42,'legacy','second:2',9),(43,'legacy','',7),(45,'','fifth:5',2)")
+            .execute(&database).await.unwrap();
+        let classifier_modes = [
+            ("intercept_auto_mode_classifier_stage1_mode", "mock_allow"),
+            ("intercept_auto_mode_classifier_stage2_mode", "\t mock_allow\n"),
+        ];
+        for (key, value) in classifier_modes {
+            sqlx::query("UPDATE settings SET value=$1 WHERE key=$2")
+                .bind(value).bind(key).execute(&database).await.unwrap();
+        }
+        sqlx::query("INSERT INTO settings(key,value) VALUES('tui_direct_only','false'),('tui_local_agent_summary','true')")
+            .execute(&database).await.unwrap();
+        sqlx::query("UPDATE settings SET value='configured' WHERE key='bootstrap_model_options_mode'")
+            .execute(&database).await.unwrap();
+
+        assert_eq!(apply(&database, &operation, None).await.unwrap()["current_version"], 17);
+        let accounts = AccountStore::new(database.clone(), "sqlite".into());
+        for (id, active, target, binding, revision) in [
+            (41_i64, "native293", "tui_v2", "first:1", 5),
+            (42, "tui_v2", "native293", "second:2", 10),
+            (43, "native293", "", "", 8),
+            (44, "legacy", "", "", 0),
+            (45, "tui_v2", "", "fifth:5", 2),
+        ] {
+            let route = accounts.tui_backend(id).await.unwrap();
+            assert_eq!((route.active.as_str(), route.target.as_str(), route.binding.as_str(), route.revision),
+                (active, target, binding, revision));
+        }
+        let keys = sqlx::query_scalar::<_, String>("SELECT key FROM settings")
+            .fetch_all(&database).await.unwrap();
+        assert!(claude_legacy_retirement::RETIRED_SETTINGS.iter().all(|key| !keys.iter().any(|stored| stored == key)));
+        for (key, value) in classifier_modes {
+            assert_eq!(sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key=$1")
+                .bind(key).fetch_one(&database).await.unwrap(), value);
+        }
+        assert_eq!(plan(&database, Some(16)).await.unwrap()["state"], "compatible_newer");
+
+        sqlx::query("UPDATE accounts SET request_backend='legacy' WHERE id=43")
+            .execute(&database).await.unwrap();
+        sqlx::query("UPDATE settings SET value='mock_block' WHERE key=$1")
+            .bind(classifier_modes[0].0).execute(&database).await.unwrap();
+        super::migrate(&database, "sqlite").await.unwrap();
+        assert_eq!(accounts.tui_backend(43).await.unwrap().active, "native293");
+        assert_eq!(accounts.tui_backend(45).await.unwrap().revision, 2);
+        assert_eq!(sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key=$1")
+            .bind(classifier_modes[0].0).fetch_one(&database).await.unwrap(), "mock_block");
     }
 
     /// 从第 15 版补齐默认动作，校验单账号变更与重新执行迁移。
@@ -838,7 +920,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 16);
+        assert_eq!(result["current_version"], 17);
         let preserved: Vec<(String, String, String, String)> = sqlx::query_as(
             "SELECT migration_id,CAST(version AS TEXT),checksum,operation_id FROM system_schema_migrations WHERE version<=6 ORDER BY version",
         )
@@ -869,7 +951,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 16);
+        assert_eq!(result["current_version"], 17);
         let duration: String = sqlx::query_scalar(
             "SELECT value FROM settings WHERE key='session_policy_block_duration_minutes'",
         )
@@ -907,7 +989,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 16);
+        assert_eq!(result["current_version"], 17);
         let original: String =
             sqlx::query_scalar("SELECT operation_id FROM system_schema_migrations")
                 .fetch_one(&database)

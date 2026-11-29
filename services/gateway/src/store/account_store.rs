@@ -1567,9 +1567,9 @@ mod tests {
         assert!(
             accounts
                 .iter()
-                .all(|account| account.request_backend == "legacy")
+                .all(|account| account.request_backend == "native293")
         );
-        accounts[0].request_backend = "native293".into();
+        accounts[0].request_backend = "tui_v2".into();
         store
             .update_options(&accounts[0], &["request_backend"])
             .await
@@ -1580,7 +1580,7 @@ mod tests {
                 .await
                 .unwrap()
                 .request_backend,
-            "native293"
+            "tui_v2"
         );
         assert_eq!(
             store
@@ -1588,7 +1588,7 @@ mod tests {
                 .await
                 .unwrap()
                 .request_backend,
-            "legacy"
+            "native293"
         );
         accounts[0].request_backend = "legacy".into();
         store.update(&accounts[0]).await.unwrap();

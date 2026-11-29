@@ -613,6 +613,7 @@ export interface DiagnosticContext {
   platform?: string | null
   entry_protocol?: string | null
   requested_model?: string | null
+  preprocessing?: { policy: string; action: 'local_policy' | 'passthrough' } | null
   kernel?: string | null
   kernel_version?: string | null
   submitted_model?: string | null
@@ -628,6 +629,7 @@ export interface DiagnosticContext {
   native_model_calls?: number | null
   tui_reservation_id?: string | null
   tui_body_source?: 'interactive_cli' | 'account_sender' | null
+  tui_model_response_received?: boolean | null
   tui_session_origin?: 'new_session' | 'live_process' | 'disk_resume' | 'external_import' | null
   tui_instruction_location?: 'system' | 'user_reminder' | null
   tui_confirmed_model_responses?: number | null

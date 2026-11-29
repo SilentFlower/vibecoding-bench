@@ -2719,7 +2719,9 @@ class AccountRuntimeTests(unittest.TestCase):
             self.assertIsNone(after['native'])
             config['concurrency'] = 64
             self.runtime.ensure(account)
-            self.assertEqual({'max_reservations': 64}, json.loads(path.read_text())['tui_v2'])
+            capped = json.loads(path.read_text())
+            self.assertEqual({'max_reservations': 64}, capped['tui_v2'])
+            self.assertEqual(capped['tui_request_concurrency'], 64)
 
     def test_bound_tui_host_only_mounts_managed_cli_programs(self) -> None:
         """新 sender 看到受管 CLI 的原子安装，账号登录和用户项目仍由原角色持有。@return 无。"""
@@ -2747,7 +2749,8 @@ class AccountRuntimeTests(unittest.TestCase):
                         if item.kwargs['labels']['vibebench.role'] == 'account-sender')
 
         with (patch.object(self.runtime, '_make_room'), patch.object(self.runtime, '_sender_active', return_value=0),
-              patch.object(self.runtime, '_ensure_version') as install):
+              patch.object(self.runtime, '_ensure_version') as install,
+              patch.object(self.client, 'info', return_value={'MemTotal': 8 * 1024 ** 3})):
             row, _ = self.runtime.ensure(account)
             self.assertNotIn('V3_TUI_SESSION_HOST', latest_sender()['environment'])
             self.assertNotIn(str(self.runtime.host_data / 'v2-kernels'), latest_sender()['volumes'])
@@ -2764,15 +2767,18 @@ class AccountRuntimeTests(unittest.TestCase):
             sender = latest_sender()
             self.assertEqual(sender['environment']['V3_TUI_SESSION_HOST'], '1')
             self.assertEqual(sender['environment']['V3_TUI_LOCAL_PROVIDER_CONFIG'], '/run/v3/tui-local-provider.json')
-            self.assertEqual(sender['mem_limit'], 768 * 1024 ** 2)
+            self.assertEqual(sender['mem_limit'], 1280 * 1024 ** 2)
             self.assertEqual(sender['memswap_limit'], sender['mem_limit'])
-            self.assertEqual(sender['pids_limit'], 192)
-            self.assertEqual(json.loads(self.runtime._sender_config(row).read_text())['tui_v2'],
-                             {'max_reservations': 2})
+            self.assertEqual(sender['pids_limit'], 256)
+            sender_config = json.loads(self.runtime._sender_config(row).read_text())
+            self.assertEqual(sender_config['tui_v2'], {'max_reservations': 2})
+            self.assertEqual(sender_config['tui_request_concurrency'], 1)
             destinations = {volume['bind']: volume['mode'] for volume in sender['volumes'].values()}
             self.assertEqual(destinations['/cli'], 'ro')
             self.assertEqual(sender['volumes'][str(self.runtime.host_data / 'v2-kernels')],
                              {'bind': '/run/flower/v2-kernels', 'mode': 'ro'})
+            self.assertEqual(sender['volumes'][str(self.runtime.host_data / 'v2-cli-room')],
+                             {'bind': '/run/flower/v2-cli-room', 'mode': 'ro'})
             self.assertTrue({'/home/node', '/home/node/projects', '/run/v3/access'}.isdisjoint(destinations))
             configuration['request_backend'] = 'tui_v2'
             selected, _ = self.runtime.ensure(account)
@@ -2793,15 +2799,15 @@ class AccountRuntimeTests(unittest.TestCase):
                 os.chown(provider, 0, 1001)
                 dual, _ = self.runtime.ensure(account)
                 self.assertGreater(dual['generation'], inactive['generation'])
-                self.assertEqual(latest_sender()['mem_limit'], 768 * 1024 ** 2)
+                self.assertEqual(latest_sender()['mem_limit'], 1280 * 1024 ** 2)
                 self.assertEqual(self.runtime._applied_native_sender(dual)['memory_mib'], 128)
                 configuration['request_backend'] = 'tui_v2'
                 selected, _ = self.runtime.ensure(account)
                 self.assertIsNone(self.runtime._applied_native_sender(selected))
-                self.assertEqual(latest_sender()['mem_limit'], 768 * 1024 ** 2)
+                self.assertEqual(latest_sender()['mem_limit'], 1280 * 1024 ** 2)
 
     def test_managed_oauth_tui_starts_without_local_provider_file(self) -> None:
-        """正常账号角色装配 V2 受管模式且不挂账号登录目录。@return 无。"""
+        """受管 V2 使用原并发配置送入容量并调整发送器的物理预算。@return 无。"""
         self._isolated_docker()
         kernels = self.runtime.data / 'v2-kernels'
         kernels.mkdir()
@@ -2815,18 +2821,23 @@ class AccountRuntimeTests(unittest.TestCase):
         })
         self.gateway._request.return_value = {
             'auth_type': 'oauth', 'status': 'active', 'proxy_url': 'socks5://192.0.2.2:1080',
-            'request_backend': 'legacy', 'concurrency': 1,
+            'request_backend': 'tui_v2', 'concurrency': 4,
         }
         account = {'id': 1, 'name': 'synthetic', 'cc2api_account_id': 7,
             'upstream_proxy_scheme': 'socks5', 'upstream_socks5_host': '192.0.2.2', 'upstream_socks5_port': 1080,
             'upstream_socks5_user': '', 'upstream_socks5_pass': ''}
         with (patch.object(self.runtime, '_make_room'), patch.object(self.runtime, '_sender_active', return_value=0),
-              patch.object(self.runtime, '_ensure_version') as install):
+              patch.object(self.runtime, '_ensure_version') as install,
+              patch.object(self.client, 'info', return_value={'MemTotal': 16 * 1024 ** 3})):
             row, _ = self.runtime.ensure(account)
         sender = next(item.kwargs for item in self.client.containers.run.call_args_list
                       if item.kwargs['labels']['vibebench.role'] == 'account-sender')
         config = self.runtime._sender_config(row)
-        self.assertIs(json.loads(config.read_text())['tui_managed_oauth'], True)
+        prepared = json.loads(config.read_text())
+        self.assertIs(prepared['tui_managed_oauth'], True)
+        self.assertEqual(prepared['tui_v2'], {'max_reservations': 8})
+        self.assertEqual(prepared['tui_request_concurrency'], 4)
+        self.assertEqual(sender['pids_limit'], 448)
         self.assertFalse(config.with_name('tui-local-provider.json').exists())
         self.assertEqual(sender['environment']['V3_TUI_SESSION_HOST'], '1')
         self.assertEqual(sender['environment']['V3_TUI_MANAGED_OAUTH'], '1')

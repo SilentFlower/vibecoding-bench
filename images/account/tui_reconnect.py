@@ -47,6 +47,8 @@ class ReceiptCheckpoints:
                 blocks TEXT NOT NULL, revision TEXT NOT NULL, expires REAL NOT NULL,
                 PRIMARY KEY(scope,history,tools))""")
             db.execute("CREATE INDEX IF NOT EXISTS agent_tool_history_expiry ON agent_tool_history(expires)")
+            db.execute("""CREATE TABLE IF NOT EXISTS parked_receipts (
+                actor TEXT PRIMARY KEY, revision TEXT NOT NULL, scope TEXT NOT NULL, tools TEXT NOT NULL)""")
             self.db = db
         return self.db
 
@@ -63,6 +65,8 @@ class ReceiptCheckpoints:
             db.execute("DELETE FROM receipts WHERE expires <= ?", (now,))
             db.execute("DELETE FROM native_receipt_inputs WHERE actor NOT IN (SELECT actor FROM receipts)")
             db.execute("DELETE FROM cc_receipt_fork_scopes WHERE actor NOT IN (SELECT actor FROM receipts)")
+            db.execute("DELETE FROM parked_receipts WHERE actor NOT IN (SELECT actor FROM receipts)")
+            db.execute("DELETE FROM parked_receipts WHERE actor=?", (digest(key),))
             db.execute("INSERT OR REPLACE INTO receipts VALUES (?,?,?,?,?,NULL,'open',?)",
                        (digest(key), session, history, json.dumps(blocks), now + lifetime, revision))
             if agent_scope is not None:
@@ -138,6 +142,25 @@ class ReceiptCheckpoints:
                 (digest(key), revision, time.time())).fetchone()
         return row[0] if row else None
 
+    def park(self, key, revision, scope, group):
+        """固定仍可冷恢复的回执，避免对账先结束它。@param key 原 actor。@param revision 原修订。
+        @param scope 公开归属。@param group 原工具组摘要。@return 回执仍可从检查点接续。
+        """
+        with self.lock, self._connect() as db:
+            return db.execute("""INSERT OR REPLACE INTO parked_receipts
+                SELECT actor,revision,?,? FROM receipts WHERE actor=? AND revision=? AND expires>?
+                AND state='open' AND request IS NULL""",
+                (digest(scope), group, digest(key), revision, time.time())).rowcount == 1
+
+    def parked(self, scope, group):
+        """对账时保留仍待真实回执的精确工具组。@param scope 公开归属。@param group 工具摘要。@return 是否仍待回执。"""
+        with self.lock:
+            row = self._connect().execute("""SELECT 1 FROM parked_receipts p JOIN receipts r
+                ON r.actor=p.actor AND r.revision=p.revision WHERE scope=? AND tools=? AND r.expires>?
+                AND r.state='open' LIMIT 1""",
+                (digest(scope), group, time.time())).fetchone()
+        return row is not None
+
     def submit(self, key, revision, request, recovered):
         """冻结实际回执参数并消费单次恢复许可。@param key 身份。@param revision 原声明修订。@param request 参数摘要。
         @param recovered 是否已确认原进程退出。@return 条件写入是否成功。
@@ -158,6 +181,7 @@ class ReceiptCheckpoints:
             db.execute("DELETE FROM receipts WHERE actor=?", (digest(key),))
             db.execute("DELETE FROM native_receipt_inputs WHERE actor=?", (digest(key),))
             db.execute("DELETE FROM cc_receipt_fork_scopes WHERE actor=?", (digest(key),))
+            db.execute("DELETE FROM parked_receipts WHERE actor=?", (digest(key),))
 
     def close(self):
         """释放本地连接。@return 无。"""

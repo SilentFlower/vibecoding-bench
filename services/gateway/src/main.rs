@@ -177,9 +177,7 @@ async fn main() {
         service::gateway::GatewayService::new(
             account_svc.clone(),
             rewriter.clone(),
-            telemetry_svc.clone(),
             settings_store.clone(),
-            cache.clone(),
             usage_store,
         )
         .with_diagnostics(diagnostics_store),
@@ -188,6 +186,10 @@ async fn main() {
         .reload_native_idle_timeout()
         .await
         .expect("原生空闲配置加载失败");
+    gateway_svc
+        .reload_tui_pressure_reclaim_secs()
+        .await
+        .expect("V2 压力回收配置加载失败");
     gateway_svc
         .reload_system_role_models()
         .await
@@ -201,10 +203,6 @@ async fn main() {
         .await
         .expect("load access/profile config failed");
     gateway_svc
-        .reload_env_passthrough()
-        .await
-        .expect("load env passthrough failed");
-    gateway_svc
         .reload_cache_control_ttl_rewrite()
         .await
         .expect("load cache control ttl rewrite failed");
@@ -212,14 +210,6 @@ async fn main() {
         .reload_message_cache_control_rewrite()
         .await
         .expect("load message cache control rewrite failed");
-    gateway_svc
-        .reload_message_body_order_fingerprint_enabled()
-        .await
-        .expect("load message body order fingerprint setting failed");
-    gateway_svc
-        .reload_message_top_field_filter_enabled()
-        .await
-        .expect("读取 Messages 顶层字段清理设置失败");
     gateway_svc
         .reload_fable_sticky_quota_fallback_enabled()
         .await
@@ -248,29 +238,9 @@ async fn main() {
         warn!("请求日志模式读取失败，沿用当前摘要策略");
     }
     gateway_svc
-        .reload_rate_limit_request_log_config()
-        .await
-        .expect("load 429 request log config failed");
-    gateway_svc
-        .reload_non_stream_probe_cache_config()
-        .await
-        .expect("load non-stream probe cache config failed");
-    gateway_svc
         .reload_stream_stability_config()
         .await
         .expect("load stream stability config failed");
-    gateway_svc
-        .reload_bootstrap_profile_config()
-        .await
-        .expect("load bootstrap profile config failed");
-    gateway_svc
-        .reload_context_sanitizer_config()
-        .await
-        .expect("load context sanitizer config failed");
-    gateway_svc
-        .reload_session_hello_probe_config()
-        .await
-        .expect("load session hello probe config failed");
     let token_tester = Arc::new(service::oauth::TokenTester::new());
     let oauth_flow_svc = Arc::new(service::oauth_flow::OAuthFlowService::new());
 
@@ -297,7 +267,6 @@ async fn main() {
         account_svc.clone(),
         settings_store.clone(),
         prime_log_store.clone(),
-        rewriter.clone(),
     ));
     tokio::spawn({
         let poller = prime_poller.clone();

@@ -153,6 +153,7 @@ struct Saved {
 #[derive(Default)]
 struct Output {
     original: Option<Interest>,
+    status: Option<StatusCode>,
     headers: Option<HeaderMap>,
     prefix: Vec<Saved>,
     delivery: Option<Arc<Delivery>>,
@@ -167,6 +168,7 @@ struct Output {
 pub(super) struct Reply {
     account: i64,
     binding: String,
+    live_only: bool,
     output: Mutex<Output>,
     changed: watch::Sender<()>,
     readers: watch::Sender<Readers>,
@@ -209,6 +211,32 @@ impl Reconnects {
         account: i64,
         binding: &str,
     ) -> Result<Reservation, AppError> {
+        self.reserve_reply(key, account, binding, false)
+    }
+
+    /// 只共享进行中的真实权限判定。@param identity 已核验请求摘要。@param account 账号。@param binding 发送器绑定。
+    /// @param raw 入站原文。@param policy 本账号系统指令策略。@return 本次判定的写者或已登记订阅。
+    pub(super) fn reserve_classifier(
+        &self,
+        identity: Key,
+        account: i64,
+        binding: &str,
+        raw: &[u8],
+        policy: &str,
+    ) -> Result<Reservation, AppError> {
+        let mut hash = Sha256::new();
+        hash_json(&mut hash, &json!(["tui-permission", identity, account, binding, policy]), false);
+        hash.update(raw);
+        self.reserve_reply(hash.finalize().into(), account, binding, true)
+    }
+
+    fn reserve_reply(
+        &self,
+        key: Key,
+        account: i64,
+        binding: &str,
+        live_only: bool,
+    ) -> Result<Reservation, AppError> {
         let mut entries = self.entries.lock().unwrap();
         if let Some(entry) = entries.get(&key) {
             if entry.account != account || entry.binding != binding {
@@ -225,8 +253,9 @@ impl Reconnects {
         let reply = Arc::new(Reply {
             account,
             binding: binding.to_owned(),
+            live_only,
             output: Mutex::new(Output {
-                original: Some(Interest(readers.clone())),
+                original: Some(Interest(readers.clone(), if live_only { Duration::ZERO } else { GRACE })),
                 ..Output::default()
             }),
             changed: watch::channel(()).0,
@@ -249,7 +278,7 @@ pub(super) struct BeforeHeaders {
 
 struct PendingSubmission {
     reply: Weak<Reply>,
-    delivery: Arc<Delivery>,
+    delivery: Option<Arc<Delivery>>,
     trace: Option<diagnostics::TraceContext>,
 }
 
@@ -309,7 +338,16 @@ impl BeforeHeaders {
     pub(super) fn submitted(&self, writer: &Writer, delivery: &Arc<Delivery>) {
         *self.submitted.lock().unwrap() = Some(PendingSubmission {
             reply: Arc::downgrade(&writer.reply),
-            delivery: delivery.clone(),
+            delivery: Some(delivery.clone()),
+            trace: diagnostics::current_trace(),
+        });
+    }
+
+    /// 原请求断开时由尚在等待的同次判定订阅者继续持有准备和响应。@param writer 判定写者。@return 无。
+    pub(super) fn classifier_started(&self, writer: &Writer) {
+        *self.submitted.lock().unwrap() = Some(PendingSubmission {
+            reply: Arc::downgrade(&writer.reply),
+            delivery: None,
             trace: diagnostics::current_trace(),
         });
     }
@@ -391,13 +429,13 @@ impl Drop for PendingHeaders {
                 }
             };
             tokio::select! {biased; _=cancel=>{
-                if let Err(error)=delivery.cancel().await{tracing::warn!(%error,"维护取消的工具回执待核对");}
+                if let Some(delivery) = delivery && let Err(error)=delivery.cancel().await{tracing::warn!(%error,"维护取消的工具回执待核对");}
             }, _=no_readers(reply.readers.subscribe())=>{},_=operation=>{}}
         });
     }
 }
 
-struct Interest(watch::Sender<Readers>);
+struct Interest(watch::Sender<Readers>, Duration);
 
 impl Interest {
     fn join(reply: &Reply) -> Result<Self, AppError> {
@@ -413,7 +451,7 @@ impl Interest {
             true
         });
         if joined {
-            Ok(Self(reply.readers.clone()))
+            Ok(Self(reply.readers.clone(), if reply.live_only { Duration::ZERO } else { GRACE }))
         } else {
             Err(AppError::ServiceUnavailable(
                 "原回复的重连窗口已结束，请重试本轮".into(),
@@ -427,7 +465,7 @@ impl Drop for Interest {
         self.0.send_modify(|readers| {
             readers.active -= 1;
             if readers.active == 0 {
-                readers.deadline = Some(Instant::now() + GRACE);
+                readers.deadline = Some(Instant::now() + self.1);
             }
         });
     }
@@ -547,13 +585,13 @@ impl Reply {
     pub(super) async fn subscribe(self: &Arc<Self>, first: bool) -> Result<Response, AppError> {
         let mut changes = self.changed.subscribe();
         let mut waiting = None;
-        let (headers, delivery) = loop {
+        let (headers, status, delivery) = loop {
             changes.borrow_and_update();
             {
                 let out = self.output.lock().unwrap();
-                out.check_subscription(first || waiting.is_some())?;
+                out.check_subscription(first || waiting.is_some() || self.live_only)?;
                 if let Some(headers) = out.headers.clone() {
-                    break (headers, out.delivery.clone());
+                    break (headers, out.status.unwrap_or(StatusCode::OK), out.delivery.clone());
                 }
                 // 已通过身份和状态核验的请求可在首包前接手等待，尤其是需聚合的 JSON。
                 if !first && waiting.is_none() {
@@ -588,7 +626,9 @@ impl Reply {
                     Some(interest) => interest,
                     None => Interest::join(self)?,
                 };
-                diagnostics::local_outcome(if out.complete {
+                diagnostics::local_outcome(if self.live_only {
+                    "tui_classifier_joined"
+                } else if out.complete {
                     "tui_reconnect_cached"
                 } else {
                     "tui_reconnect_stream"
@@ -621,6 +661,7 @@ impl Reply {
             },
         );
         let mut response = Response::new(Body::from_stream(body));
+        *response.status_mut() = status;
         *response.headers_mut() = headers;
         Ok(response)
     }
@@ -668,18 +709,19 @@ impl Writer {
         self,
         response: Response,
         mut cutover: Option<InferenceCutover>,
-        delivery: Arc<Delivery>,
+        delivery: Option<Arc<Delivery>>,
         activity: Option<Arc<UpdateActivity>>,
         mut usage: Option<ReconnectUsage>,
     ) -> Result<Response, AppError> {
-        if response.status() != StatusCode::OK {
+        if delivery.is_some() && response.status() != StatusCode::OK {
             return Ok(response);
         }
         let (parts, body) = response.into_parts();
         {
             let mut out = self.reply.output.lock().unwrap();
             out.headers = Some(parts.headers);
-            out.delivery = Some(delivery.clone());
+            out.status = Some(parts.status);
+            out.delivery = delivery.clone();
         }
         let first = self.reply.subscribe(true).await?;
         self.reply.changed.send_replace(());
@@ -726,7 +768,7 @@ impl Writer {
                         let _ = sink.send(Ok(bytes.clone())).await;
                     }
                 }
-                delivery.verified.load(Ordering::Acquire)
+                delivery.as_ref().is_none_or(|d| d.verified.load(Ordering::Acquire))
             };
             let abandoned = no_readers(readers);
             let cancel = async {
@@ -736,8 +778,11 @@ impl Writer {
                 }
             };
             let (complete, cancelled) = tokio::select! {biased; _=cancel=>(false,true),_=abandoned=>(false,false),complete=copy=>(complete,false)};
-            if cancelled && let Err(error) = delivery.cancel().await {
+            if cancelled && let Some(delivery) = &delivery && let Err(error) = delivery.cancel().await {
                 tracing::warn!(%error,"维护取消的工具回执待核对");
+            }
+            if self.reply.live_only {
+                self.release_entry();
             }
             let cached = {
                 let mut out = self.reply.output.lock().unwrap();
@@ -745,9 +790,9 @@ impl Writer {
                 out.failed = !complete;
                 out.readers.clear();
                 self.reply.changed.send_replace(());
-                complete && out.disconnected && !out.overflow
+                !self.reply.live_only && complete && out.disconnected && !out.overflow
             };
-            if !complete {
+            if !self.reply.live_only && !complete {
                 // 已知残缺的前缀不能交给重试。用量收口可能等待数据库，新的恢复继续走原绑定核验。
                 self.release_entry();
             }
@@ -763,7 +808,7 @@ impl Writer {
                 usage.finish(complete).await;
             }
             drop(activity);
-            if complete {
+            if complete && !self.reply.live_only {
                 no_readers(self.reply.readers.subscribe()).await;
             }
             drop(self);
@@ -780,11 +825,47 @@ impl Writer {
 
 #[cfg(test)]
 mod tests {
-    use axum::http::HeaderMap;
+    use axum::body::{Body, to_bytes};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::Response;
     use serde_json::json;
+    use tokio::sync::oneshot;
     use tokio::time::Instant;
 
-    use super::{GRACE, Reconnects, Reservation, key};
+    use super::{BeforeHeaders, GRACE, Reconnects, Reservation, key};
+
+    /// 原连接退出后，同一个进行中的判定仍向已登记读者交付真实拒绝。新动作另行投递。
+    #[tokio::test]
+    async fn live_permission_flight_follows_the_remaining_reader() {
+        let index = Reconnects::default();
+        let reserve = |binding, raw: &[u8]| index.reserve_classifier([5; 32], 13, binding, raw, "append").unwrap();
+        let Reservation::First(writer) = reserve("old-generation", b"same") else { panic!("原判定需要写者") };
+        let Reservation::Existing(reply) = reserve("old-generation", b"same") else { panic!("同判定需要合流") };
+        assert!(matches!(reserve("old-generation", b"different"), Reservation::First(_)));
+        assert!(matches!(reserve("new-generation", b"same"), Reservation::First(_)));
+        let before = BeforeHeaders::default();
+        let (start, started) = oneshot::channel();
+        let (send, ready) = oneshot::channel();
+        let owner = tokio::spawn(before.clone().run(async move {
+            before.classifier_started(&writer);
+            start.send(()).unwrap();
+            ready.await.unwrap();
+            let mut response = Response::new(Body::from("真实上游拒绝"));
+            *response.status_mut() = StatusCode::FORBIDDEN;
+            writer.publish(response, None, None, None, None).await.unwrap()
+        }, None, || panic!("用例没有超时")));
+        started.await.unwrap();
+        let mut subscribed = reply.readers.subscribe();
+        let follower = tokio::spawn(async move { reply.subscribe(false).await.unwrap() });
+        subscribed.wait_for(|readers| readers.active == 2).await.unwrap();
+        owner.abort();
+        assert!(owner.await.unwrap_err().is_cancelled());
+        send.send(()).unwrap();
+        let response = follower.await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(&to_bytes(response.into_body(), 256).await.unwrap()[..], "真实上游拒绝".as_bytes());
+        assert!(matches!(reserve("old-generation", b"same"), Reservation::First(_)));
+    }
 
     /// 只合并声明工具的普通回执的三种默认 auto 形状。
     #[test]

@@ -34,7 +34,7 @@ src/tlsfp/
 
 ### 2. Signatures
 
-- 账号 DTO/模型字段 `request_backend: String`，仅接受 `legacy|native293`；历史和省略值默认 `legacy`。
+- 账号 DTO/模型使用 `request_backend: String`。Claude 新建和编辑提供 `native293|tui_v2`。省略值与旧客户端创建时的 `legacy` 归入 V1。AGY 继续以 `legacy` 作为持久占位。
 - `PreparedTransport::native_ready(&self) -> Result<(), AppError>`；`submit_native(self, submission: NativeSubmission, ttfb_timeout: Duration) -> Result<reqwest::Response, AppError>`。
 - 服务鉴权的 `GET /internal/native/status` 返回 `raw_input_protocol:1,version,environment_id,generation`；`POST /internal/native/messages` 接收 `NativeSubmission`。
 - 零模型接口：`POST /internal/native/prepare` 接收 `NativePreparation`，`POST /internal/native/prepare/cancel` 接收 `NativePreparationControl`；均沿用当前 sender 私有鉴权和绑定校验。
@@ -45,12 +45,12 @@ src/tlsfp/
 
 ### 3. Contracts
 
-- 发版、重启和普通请求保留账号已保存的内核。开户、导入和重新启用沿各入口已有默认。V1 使用原路径。已选 V2 的新请求与续轮核对当前账号 OAuth、代理、绑定与同轮直发能力。管理 DTO 的 `tui_v2_unavailable_reason` 表示实际缺少的条件。
+- 发版、重启和普通请求保留账号已保存的内核。新导入默认使用 V1。迁移 17 将旧 Claude 生效值与待切目标归入 V1。原生环境缺失时生成在准备阶段返回不可用。已选 V2 的新请求与续轮核对当前账号 OAuth、代理、绑定与同轮直发能力。管理 DTO 的 `tui_v2_unavailable_reason` 表示实际缺少的条件。
 - 创建、编辑、列表、OAuth 默认与表单重置同步后端值。切换进入现有排空门禁；非 V3 同样检查本地活动。状态快捷操作单独保存该字段，避免用旧 Account 快照覆盖凭据。
 - 当前生效内核为 `native293` 时，管理视图回报只读 `client_system_prompt_policy: "replace"`，与 V2 保存值各自独立。账号页显示默认替换动作。普通 Messages 省略 `system` 时保留 CLI 工作正文，非空业务文本按顺序替换，显式空串或空数组清空工作正文。CLI 身份和计费块仍由运行时组装。
 - 普通准入、账号选择、凭据解析及加权许可仍由 Gateway 所有。原生分支在 Rust 正文/头部/CCH 重写前接管精确 Messages；保留逻辑 JSON 与 HeaderMap 多值，头值在私有信封中按 Latin-1 字节串传递。
 - 账号 Fast/1M 权限先明确拒绝越权申请；允许时保持原始输入交给二进制。当前 bearer 和受控身份进入工作进程，RT 留在既有凭据所有者。原生池的 Linux x64、身份、封存、预算及回收规则由 [V3 原生 sender](../../orchestrator/backend/account-runtime-v3.md#scenario-v3-原生-sender-共享映像池与资源预算)所有。
-- 每个原生作业最多一次模型提交；签名修复仅在完整收到明确的 `invalid_request_error` 签名 400 后，同账号、冻结版本追加一次 thinking 降级作业。复用 legacy 既有 thinking 转 text、移除 redacted_thinking 及根 thinking 和依赖清理策略；工具历史保持。两次准备与发送共享首次冻结的剩余预算，已耗尽则返回首次 400。普通 400、传输失败及状态不明保持原响应路径；明确 429 由 Gateway 共用分类决定透传、有限退避或换号。legacy 的两阶段 signature 等既有重试沿原路径。调度 submitted 记录每次实际内部 POST，各作业有独立 UUID，收到可信上游观察后各自记录诊断尝试。
+- 每个原生作业最多一次模型提交；签名修复仅在完整收到明确的 `invalid_request_error` 签名 400 后，同账号、冻结版本追加一次 thinking 降级作业。保留 thinking 转 text、移除 redacted_thinking 及根 thinking 和依赖清理策略；工具历史保持。两次准备与发送共享首次冻结的剩余预算，已耗尽则返回首次 400。普通 400、传输失败及状态不明保持原响应路径；明确 429 由 Gateway 共用分类决定透传、有限退避或换号。调度 submitted 记录每次实际内部 POST，各作业有独立 UUID，收到可信上游观察后各自记录诊断尝试。
 - 原生 OAuth 恢复只接纳受信 sender 已确认版本和实际尝试、完整且不超过 4 KiB 的逻辑 JSON HTTP 401，且 `error.type == "authentication_error"`。在账号活动门禁内只读重查同账号，当前账号必须为 active OAuth，持久化 access token 必须与本次实际发送的 token 不同且有效。比较摘要仅存在本次调用内。恢复只使用已发布的新凭据，沿首发版本、会话映射和缓存策略，在原期限和原准入上下文内重发。每个根请求最多提交一次认证重试，同轮不叠加签名修复。诊断记录重试原因为 `oauth_recovery`。
 - 在同一认证拒绝证据门槛内，只有 `error.message` 精确为 `OAuth access token has been revoked.` 的回包进入原生撤销隔离。使用该次实际发送 bearer 的请求内摘要重新核对当前账号，复用凭据活动门禁与 active OAuth、AT、RT 条件写入。命中时记录认证停用原因 `401 OAuth 访问令牌已撤销`，后续选号沿原资格排除该账号。相同账号重新授权导入可清除该认证停用。普通或缺少证据的 401 保留原处理。
 - 明确撤销的原请求保持原身份。当前仍是已撤销凭据时交付原 401。已有不同的有效 AT 时可同账号恢复一次，恢复后 429 保留配额观察及退避状态，并直接交付给客户端。每次实际提交的明确撤销都按该次 bearer 条件核对。既有封禁终态沿原入口直接交付。
@@ -80,7 +80,7 @@ src/tlsfp/
 | 私有期限已过期或剩余超过125秒 | sender在提交前拒绝；原生网关映射为503准备失败，模型零发送 |
 | 固定 293 无法接纳正文版本或参数 | 二进制受控错误，模型零发送 |
 | 原生输入写入超时、提交后断线或状态不明 | 502，保持单次提交语义 |
-| 原生上游状态错误（下列可恢复情形除外） | 返回本次状态及响应，管理员空闲时显式切回 legacy |
+| 原生上游状态错误（下列可恢复情形除外） | 返回本次状态及响应 |
 | 原生明确429 | 依共用分类透传、有限退避或排除当前账号后重新选号 |
 | 明确签名400且正文可修复、预算尚余 | 同账号追加最多一次修复；获2xx后记录历史摘要，续轮命中则首发前修复 |
 | 原生 OAuth 认证 401，同账号已更新有效 token 且仍能提交 | 同账号重发一次，返回第二次结果。第二次提交状态未知时走既有 502 语义 |
@@ -93,13 +93,13 @@ src/tlsfp/
 
 ### 5. Scenarios and Examples
 
-- 正常：账号 A 选择 native293，账号 B 保持 legacy，A 的标准并发 3 支持 3 普通或 6 Haiku；普通 API 与原生 293 由同一二进制构造。
-- 边界：历史账号缺字段仍走 legacy；count_tokens 等端点继续其既有路径；两个账号空闲切换相互独立。
+- 正常：账号 A 使用 V1，受管 OAuth 账号 B 使用 V2。A 的标准并发 3 支持 3 普通或 6 Haiku。A 的普通 API 与原生 CC 输入由对应的运行时构造。
+- 边界：由旧版本创建的 Claude 账号迁移到 V1。count_tokens 沿专用 HTTP 入口。两个账号的内核切换相互独立。
 - 正常：旧thinking签名首次被拒后，同号降级获2xx；下轮追加普通消息仍携带该历史时首发前降级。错误用法是每轮盲目重试任意400，或在提交结果未知时换号重放；正确处理是只接纳完整明确签名拒绝并限制一次，同号修复失败保持错误。
 - 正常：首发使用旧 token，上游返回认证 401 时同账号已有新 token，重发后得到 200。错误用法是对任意 401 强制换票；应核对实际首发凭据，未发现不同的有效 token 时保留原拒绝。
 - 撤销：账号 A 的实际出站 AT 明确被撤销且仍是当前凭据，原请求返回 401。同会话的后续请求也排除处于认证停用状态的 A。重新授权成功可恢复 A 的调度资格，其他账号仍由新请求的授权范围和调度规则决定。
 - 时钟边界：原120秒信封遇到1275毫秒回拨时可接纳，实际预算为120秒；偏差恰好5秒可接纳，超过5秒拒绝。错误用法是按墙钟反复重算期限或直接等待125秒。正确处理是一次转换并沿同一`Instant`传递。
-- 错误用法：原生失败后自动回落 legacy，或复用旧凭据代次的 idle worker。正确处理：当前请求明确失败，后续作业按当前代次重建，回退由管理员显式选择。
+- 错误用法：原生失败后自动回落 legacy，或复用旧凭据代次的 idle worker。当前请求明确失败，后续作业按当前代次重建。
 - 正常：账号启动预热一个进程，首次业务复用同一 PID；预热和重复准备的模型计数增量为0。池容量1时，下游主会话和子代理可共享上游 session，子代理的 parentAgentId 仍指向真实主会话。
 - 错误用法：因账号已有准备在途而跳过新代次提示，或把 sender 的旧成功回执直接当作当前 ready。正确处理：保留合并提示，并在发布成功前复核当前绑定与身份。
 
@@ -1164,215 +1164,79 @@ match account_svc.resolve_upstream_token(account.id).await {
 
 实际永久错误停用后切号；旧凭据快照已过期时只排除本请求中的旧候选，不能停用新登录凭据。临时错误沿用原失败或有效 AT fallback 语义。
 
-## Scenario: 有效上游 Session 首次 Hello 代理探测
+## Scenario: Claude 生成和通用 HTTP 的边界
 
 ### 1. Scope / Trigger
 
-- Trigger：修改 Claude Code `/v1/messages` 首次连通性检查、账号代理网络路径、上游 Session 池解析、Session 去重、CacheStore/Redis singleflight、严格模式或对应 Settings 时适用。
-- 目标：新的有效上游 Session 第一次准备承载上游请求时，通过最终选中账号的 `proxy_url` 匿名探测 Anthropic Hello；同一活跃上游 Session、账号、有效画像和代理路径只探测一次。
-- 公开 `GET/HEAD /api/hello` 仍是无状态本地健康端点，不进入账号选择或代理探测；完整 wire 画像见 `../protocol/claude-code-profile-upgrade.md`。
+覆盖 Messages 后端选择、客户端探针、启动接口、额度和通用 SSE。首次匿名 Hello 探测随旧 Claude 生成器退役。
 
 ### 2. Signatures
 
-- 服务入口：`SessionHelloProbeService::ensure_ready(account, real_session_id, upstream_session_id, config).await -> SessionHelloProbeDecision`。
-- 决策：`Proceed`、`BlockFailure`、`BlockTimeout`、`BlockUnavailable`。
-- CacheStore：`get_session_hello_probe_state(key, success_ttl)`、`set_session_hello_probe_state(key, state, ttl)`，并复用 owner 语义的 `acquire_lock/release_lock`。
-- 状态 key：`session_hello_probe:v2:<account_id>:<profile_key>:<sha256(upstream_session_id)>:<sha256(proxy_url)>`，singleflight 使用相同画像维度。
-- 全局 settings：
-  - `session_hello_probe_enabled=false`
-  - `session_hello_probe_strict=false`
-  - `session_hello_probe_timeout_secs=5`，范围 `1..=30`
-  - `session_hello_probe_success_ttl_secs=3600`，范围 `60..=86400`
-  - `session_hello_probe_failure_cooldown_secs=300`，范围 `10..=3600`
+- 生成入口为 `POST /v1/messages`。Claude 账号使用 V1/V2。Gemini 模型沿 AGY 路由。
+- `POST /v1/messages/count_tokens` 使用专用计数处理。公开 `GET/HEAD /api/hello` 是本地健康检查。启动协议 `GET /api/claude_cli/bootstrap` 使用现有客户端画像发送。
+- 通用 HTTP 使用 `proxy_client_pool_enabled`。通用 SSE 使用 `stream_keepalive_enabled`、`stream_keepalive_interval_secs`、`stream_upstream_idle_timeout_secs`。
 
 ### 3. Contracts
 
-- 仅当 path 精确为 `/v1/messages`、客户端为 Claude Code、原始 body 能提取非空真实 Session，且请求已经选定账号并完成本轮 slot/RPM admission 时调用探测。
-- Gateway 必须先解析账号级上游 Session 池，再调用探测；探测使用最终改写后的有效上游 Session 去重。池关闭或解析失败时回退到真实下游 Session，不得因池故障阻断原有业务转发。
-- assistant prefill、warmup、classifier、event logging、count tokens、普通 API 客户端和其它本地响应不得创建探测状态。
-- 探测请求固定为匿名 `HEAD https://api.anthropic.com/api/hello`，`User-Agent` 来自请求账号副本的有效画像：280 为 `Bun/1.4.3`、260/257 为 `Bun/1.4.1`、220 为 `Bun/1.4.0`；其余 header 为 `Accept: */*`、`Accept-Encoding: gzip, deflate, br, zstd`、`Connection: keep-alive`。不得添加 query、body、Authorization、Cookie、billing header 或用户数据。
-- 非空 `Account.proxy_url` 必须由 `tlsfp::get_request_client` 内部通过 `reqwest::Proxy::all` 校验并应用；客户端创建失败时返回错误，无效代理不得静默直连。空代理允许直连。
-- 只有 HTTP 200 为成功。成功状态命中时原子续期，形成滑动空闲 TTL；`failure` / `timeout` 使用固定冷却，不因读取续期。
-- 状态不存在时，leader 获取 `:lock` 后执行网络请求并写状态；follower 轮询同一状态并复用结果。RedisStore 必须保证跨进程去重，MemoryStore 只保证单进程。
-- leader 写状态失败时不得立即释放锁，应让锁按 TTL 自然过期以吸收当前并发波次；已经等待过该 leader 的 follower 即使随后拿到锁也不得再次发包，非严格模式开放、严格模式返回 503。新的后续请求可在锁释放或过期后恢复探测。
-- MemoryStore 必须按固定间隔惰性清理所有过期探测状态，不能只清理当前访问键，也不能在每次读写时全表扫描。
-- 探测不得再次执行账号 RPM admission，也不得写业务 usage 或自动 telemetry。账号 retry 从 A 切到 B 时，B 的账号 id 生成新 key，必须在 B 承载业务请求前重新判断。
-- 日志只允许账号 id、真实下游 Session 短 hash、有效上游 Session 短 hash、`proxy_configured`、`source=network|cache|follower`、耗时、HTTP status 和结果类别；网络结果允许使用 `info`，缓存不可用或 follower 等待超时使用 `warn`。不得输出完整 Session、代理 URL、请求/响应 body 或凭据。
-- Settings 必须同步默认常量、数据库缺失键插入、管理 API GET/PUT 校验、Gateway 热加载和前端控件；功能关闭时从属控件禁用但保留已保存值。
+- 完成入口鉴权和通用会话政策检查后，`GatewayService::preprocess_claude_messages` 按入口输入和全局设置处理 Claude Messages。标题、Suggestion、Haiku、后台状态分类、Auto Mode 两阶段与 assistant prefill 的本地决定独立于账号内核。入口返回本地响应时尚未创建调度请求、选号或准备运行时。真实工具结果、进度查询和压缩轮沿既有会话归属。
+- 前置命中写入请求的策略名与动作。同输入、同设置由同一逻辑处理。本地结果为 `local_policy`，透传为 `passthrough`。实际上游证据仍从发送尝试读取。
+- OAuth、模型列表、遥测和其它现有 HTTP 业务使用原授权和连接池规则。Bootstrap 的上游菜单、查询与正文编码沿原路径透传。独立的非流探针缓存和 429 正文捕获键退役。实际 429、准入等待、重试、额度和用量继续由转发及诊断记录。
+- 通用 HTTP 的可配置流控制作用于响应类型 `text/event-stream`。首个上游分块到达后才可插入心跳。压缩和固定长度响应保留原表示。原生 Messages 分别沿 V1/V2 发送路径。
 
 ### 4. Validation & Error Matrix
 
-| 条件 | 非严格模式 | 严格模式 |
-|------|------------|----------|
-| 功能关闭 | 不读 cache、不发探测，继续业务请求 | 同左 |
-| HTTP 200 | 写 `success`，继续业务请求 | 同左 |
-| HTTP 非 200、代理或网络错误 | 写 `failure` 冷却并继续 | 复用冷却并返回 Anthropic 形状 502 |
-| 探测超过总超时 | 写 `timeout` 冷却并继续 | 复用冷却并返回 Anthropic 形状 504 |
-| cache 读写或锁失败 | 记录脱敏 `warn`，不发无去重探测并继续 | 返回 Anthropic 形状 503 |
-| follower 等待后仍无结果 | 本请求不重复发包并开放；新请求可在锁过期后恢复 | 返回 503，不永久等待或重复发包 |
-| 同 Session 切换账号或账号修改代理 | 使用新 key 重新探测 | 同左 |
+| 调用 | 结果 |
+| --- | --- |
+| 已识别且配置本地处理的 V1/V2 辅助请求 | 相同本地响应，零选号、零 sender 准备、零模型发送 |
+| 设置透传的真实判定 | 按所选账号内核处理。返回原生真实回复或实际准入错误 |
+| 旧生成路径或非规范 Messages 路径 | 网关拒绝，零旧生成发送 |
+| Bootstrap gzip 响应 | 原上游字节及编码、长度头 |
+| 公开 Hello GET/HEAD | 本地 200，HEAD 正文为空 |
 
-### 5. Good/Base/Bad Cases
+### 5. Scenarios and Examples
 
-- Good：两个实例同时收到映射到同一有效上游 Session 的首请求，Redis 只允许一个 leader 发 Hello，follower 复用 `success`；两个业务请求各自只执行原有一次 RPM admission。
-- Good：账号 A 的业务请求返回可重试错误后切换到 B，A/B 各有一个独立探测结果，B 完成自己的探测后才转发业务请求。
-- Base：功能默认关闭；升级旧数据库时只插入缺失 setting，不覆盖管理员已有值，热路径保持升级前行为。
-- Bad：直接按 Session 记一个永久布尔值；这会忽略账号/代理变化并无限增长。
-- Bad：代理字符串无效时继续调用会忽略代理错误的 client builder，导致探测从宿主机直连成功并错误放行业务请求。
-- Bad：把探测放在 admission 前或在探测内部再计一次 RPM，会让等待、失败和重试请求的 RPM 语义漂移。
+- 正常。客户端启动查询的模型菜单来自其账号上游。该账号能够用 V1 或 V2 处理后续模型请求。
+- 向旧路径提交 Messages 批处理会被拒绝。使用精确 Messages 与受支持的原生后端发起生成。
 
 ### 6. Tests Required
 
-- 请求构造测试断言精确 method、URL、headers、空 body，以及无 Authorization、Cookie、billing header；配置有效代理时必须由本地 mock proxy 实际收到请求。
-- Probe service 覆盖 200、非 200、超时、无效代理不直连、缓存故障的严格/非严格决策、失败冷却复用和状态 key 不泄漏原值。
-- MemoryStore 覆盖成功滑动续期、失败固定冷却、未再次访问的过期键会被低频惰性清理，以及并发首请求只发一次。
-- Probe service 覆盖 leader 写缓存失败时 follower 不重复探测，并验证锁到期后的新请求可以恢复探测。
-- Redis 集成测试必须连接真实 Redis，使用两个独立 RedisStore/服务实例并发断言只产生一次网络探测，同时验证成功续期与失败不续期。
-- Gateway 集成测试覆盖账号 A retry 到 B 时 Hello 调用为 2 次、两个账号 RPM 各只增加 1；共享有效上游 Session 只探测一次；池关闭或解析失败时回退真实 Session；非严格失败继续业务、严格失败不发送业务请求；本地拦截、count tokens、API 客户端和缺失 Session 不进入探测。
-- Settings 覆盖默认值、布尔/数值范围、保存后热加载；前端运行 `npm run build`。
-- 完整验证运行 `cargo fmt --check`、`cargo test`、`cargo test cch`、`git diff --check`，并静态扫描日志不得包含完整代理地址、Session 或凭据。
+- `claude_kernels_share_preprocessing_before_admission` 对同一套 V1/V2 请求核对零准备、无已选号、本地动作及透传。发行联测用相同入站轮次对照老标题、普通建议相似词、带工具的 Haiku 和实际权限判定。
+- `bootstrap_passes_upstream_catalogue_and_wire_bytes` 核对启动菜单与 gzip 字节。
+- `common_http_stream_delivers_each_delta_before_source_continues` 和 `native_v1_stream_delivers_deltas_before_next_frame` 按两次放行核对文字和工具增量，确保每请求一次实际提交。
 
-### 7. Wrong vs Correct
-
-#### Wrong
-
-```rust
-let client = make_request_client(&account.proxy_url)
-    .unwrap_or_else(|_| reqwest::Client::new());
-let response = client.head(HELLO_URL).send().await?;
-account_svc.acquire_account_rpm(&account, sticky, session_hash).await?;
-```
-
-代理或 TLS 客户端构建失败时退回默认客户端会绕过账号代理，而且探测后再次 admission 会把一轮业务请求计成两次 RPM。
-
-#### Correct
-
-```rust
-let state = match get_request_client(&account.proxy_url) {
-    Ok(client) => run_anonymous_head(client, config.timeout).await,
-    Err(_) => SessionHelloProbeState::Failure,
-};
-```
-
-Gateway 在既有 admission 后调用 `ensure_ready`；共享 client factory 负责代理失败关闭，服务再执行匿名 HEAD、状态缓存和 singleflight，不执行第二次 RPM admission。
-
-## Scenario: Claude Code 状态分类旁路与归因补齐
+## Scenario: Claude Code 后台状态分类模拟
 
 ### 1. Scope / Trigger
 
-- Trigger：修改 Claude Code 后台 Agent 状态分类请求的识别、请求体改写、模拟响应、请求日志、账号代理或对应 Settings 时适用。
-- 目标：保留 Fable 5.1 `cli-bg` 请求的窄范围模拟能力，并为 Claude Code 非 Haiku 状态分类请求提供默认关闭的 billing/CCH 与官方身份块补齐；普通 `/v1/messages`、Haiku、旧 Auto Mode classifier 和账号调度行为必须保持不变。
+覆盖 Claude Code 后台 Agent 状态分类识别、模拟响应和脱敏诊断。
 
 ### 2. Signatures
 
-- setting：`intercept_cli_bg_status_classifier_mode=passthrough|mock`，默认 `passthrough`。
-- setting：`intercept_cli_bg_status_classifier_identity_injection_enabled=true|false`，默认 `false`。
-- runtime config：`CliBgStatusClassifierConfig { mode, identity_injection_enabled }`。
-- 窄 detector：`is_cli_bg_status_classifier_request(path, headers, body, client_type) -> bool`。
-- 通用 detector：`detect_claude_code_status_classifier_request(path, headers, body, client_type) -> Option<CliStatusClassifierMatch>`。
-- identity-only 改写：`Rewriter::rewrite_claude_code_identity_only(body, account, upstream_session_rewrite) -> Vec<u8>`。
-- 归因补齐：`Rewriter::rewrite_claude_code_status_classifier_attribution(body, account, upstream_session_rewrite) -> Vec<u8>`。
-- TLS 客户端：`tlsfp::get_request_client(proxy_url) -> Result<reqwest::Client, reqwest::Error>`。
-- mock 外层返回 Anthropic Message envelope，`content[0].text` 是可二次解析的 `state/detail/tempo/needs/output` JSON。
+- `intercept_cli_bg_status_classifier_mode=passthrough|mock`，默认 `passthrough`。用 `intercept_cli_bg_status_classifier_models` 配置精确模型集合。
+- `is_cli_bg_status_classifier_request(path, headers, body, client_type, models)` 识别窄模式。`detect_claude_code_status_classifier_request` 提供已观测的形状摘要。
+- 模拟返回 Anthropic Message。`content[0].text` 包含 `state/detail/tempo/needs/output` JSON。
 
 ### 3. Contracts
 
-- 窄 detector 必须同时匹配精确 `/v1/messages`、`ClientType::ClaudeCode`、原始 `x-app=cli-bg`、精确 `claude-fable-5-1`、`stream=false`、`max_tokens=3072`、唯一 ephemeral classifier system text block 和唯一 user 状态文本。只有该 detector 可以选择 `mock`；Fable 5、`[1m]`、普通主请求和旧 XML classifier 不得进入模拟链路。
-- 通用 detector 必须匹配精确 `/v1/messages`、`ClientType::ClaudeCode`、原始 `x-app=cli|cli-bg`、`stream` 缺失或为 `false`、非空模型、唯一 classifier block 和唯一 user 状态文本。system 只允许至多一个严格 billing block、至多一个精确官方身份块和唯一 ephemeral classifier block；未知、重复或形状异常的 block 必须拒绝。通用 detector 不得硬编码模型名或 `max_tokens`。
-- 归因补齐仅在 `mode=passthrough`、`identity_injection_enabled=true`、通用 detector 命中且模型不是 Haiku 时执行。开关关闭时必须完整保留既有链路；Haiku 在开关切换前后的上游请求体必须一致，也不得新增身份块。
-- billing 缺失时使用共享 Claude Code API billing builder 插入 billing 并计算有效 CCH；已有 billing 且包含 CCH 时按最终请求体刷新 CCH；已有 billing 但没有 CCH 时保留原 block，不擅自增加 CCH。最终 system 顺序固定为 billing、identity、classifier，CCH 只能基于最终序列化正文计算。
-- 归因补齐只允许账号 metadata、upstream session identity、billing、identity 和 CCH 变化，不运行 expansion、缓存断点、TTL、thinking、字段顺序或其它通用正文改写；结构异常时失败开放并返回原正文。
-- 独立的 `message_top_field_filter_enabled` 默认开启，三条 Messages 转发分支在本函数前统一清理固定根键，实际删除后在最终输出刷新已有唯一 CCH；这是旁路合同的有限例外，不扩展 detector 或其它通用改写。此处失败开放的“原正文”指传入函数的正文；无删除时仍保持原字节。具体范围、设置与测试见 [Messages 固定顶层字段清理开关](../protocol/claude-code-profile-upgrade.md#scenario-messages-固定顶层字段清理开关)。
-- 账号 `allow_fast_mode=false` 的 Fast 策略在三条真实转发分支汇合后统一执行：只删除根级精确 `speed: "fast"`，并继续过滤完整 Fast beta；实际删除后刷新已有唯一合法 CCH，包含 Strip 旁路。该策略独立于根键清理和身份注入开关，不运行其它通用正文改写；允许或无删除时保留原字节行为。换号从公共原文重新按当前账号判断，不能沿用前次删除结果。详见 [Fast 账号控制](../protocol/claude-code-profile-upgrade.md#scenario-claude-fast-mode-账号级透传控制)。
-- 窄 detector 命中 `passthrough` 且未执行归因补齐时，继续使用 identity-only 改写。所有 passthrough 请求仍走账号选择、sticky、RPM/concurrency、OAuth、2.1.257 header、账号代理/TLS、Session Hello、401、signature/429 retry 和响应透传；不得因为识别成 classifier 而跳过 Session Hello。
-- classifier 命中后全文请求、429 请求和非流式响应捕获全部禁用，只保留尺寸、短 hash、重试次数与 `proxy_configured` 等脱敏摘要。`mock` 必须在 session hash、账号选择、RPM 和并发槽之前返回，不访问上游或消耗账号额度。
-- mock 分类优先级固定为：API/auth/infra 错误 -> blocked；Agent 明确自动复查/继续执行 -> working；无自动复查的用户门槛 -> blocked；明确 failed/done；最后回退 `Current state`，未知值保守返回 working。
-- 非空代理由共享 TLS client factory 强制解析和应用；代理或客户端构建失败必须向调用方返回错误，所有 gateway、OAuth、Hello、Prime 和 telemetry 调用点都不得自行退回直连客户端。错误日志不得包含代理 URL 或其中的凭据。
+- 窄模式匹配精确 Messages、Claude Code、`x-app=cli-bg`、配置模型、非流、3072 tokens 及单条状态提示。V1 和 V2 共享此模式。本地结果记录为 mock，模型额度和 CLI 位占用均为零。
+- 透传沿真实原生请求。专用于旧生成器的身份补齐键由迁移 17 清除。运行时身份依据其已支持的 Claude Code 入口构造。
+- 明确的认证与基础设施错误优先为 blocked。明确的自动复查优先为 working。等待用户、已失败或已完成沿状态模板处理。
 
 ### 4. Validation & Error Matrix
 
 | 条件 | 结果 |
-|------|------|
-| 窄 detector 命中 + `mock` | 本地 HTTP 200 Message envelope，不进入账号和上游链路 |
-| 窄 detector 命中 + `passthrough` + 注入关闭 | identity-only 改写后经账号代理转发，保留 Session Hello，禁用全文捕获 |
-| 通用 detector 命中 + 注入开启 + 非 Haiku | 补齐 billing/identity，按 billing 原状态计算或刷新 CCH，经账号代理转发 |
-| 通用 detector 命中 + 注入开启 + Haiku | 使用开关开启前的既有请求链路，上游正文不得因本开关变化 |
-| 任一 detector 条件不满足 | 使用普通请求链路和管理员现有改写设置 |
-| 已有 billing+CCH | 保留 billing 内容并按最终正文刷新 CCH |
-| 已有 billing 但无 CCH | 保留原 billing，不自动增加 CCH |
-| `Awaiting your go` 且声明 `Next check` | working，Agent 仍持有下一步 |
-| 需要用户选择修复、环境或提交位置且无自动复查 | blocked |
-| API/auth/infra 错误同时声明重试或复查 | blocked，硬错误优先 |
-| 非空代理无法解析或客户端构建失败 | 返回受控错误，不连接目标上游，不退回直连 |
+| --- | --- |
+| 窄模式及 mock | V1/V2 均返回 HTTP 200 模拟状态 |
+| 透传或不符合窄模式 | 原生请求语义 |
+| 旧身份注入设置 | 过滤旧键 |
 
-### 5. Good/Base/Bad Cases
+### 5. Scenarios and Examples
 
-- Good：非 Haiku 通用 classifier 在注入开启时，代理收到 billing、精确官方身份块、classifier 三段有序 system，且 CCH 对最终请求体有效。
-- Good：Haiku classifier 在开关开启和关闭时，代理收到的请求体逐字节一致；已有身份块不会重复插入。
-- Good：上游地址设为不可达域名，账号配置本地 mock HTTP proxy；passthrough 请求只有经过该代理才能获得 200。
-- Good：全文非流/429 日志全局开启时，classifier 仍只写安全摘要；其它普通请求继续遵守管理员日志设置。
-- Base：mode 缺失时默认 `passthrough`，注入开关缺失时默认 `false`；旧数据库只补缺失 key，管理员已有合法值不被覆盖。
-- Bad：用通用 detector 扩大 `mock` 命中范围，会把未经验证的模型或 `x-app=cli` 请求本地短路。
-- Bad：classifier 命中后跳过 Session Hello，会让默认关闭的注入开关也改变既有请求行为。
-- Bad：在 billing/identity/classifier 完成排序前计算 CCH，会生成与最终上游正文不一致的 attestation。
-- Bad：代理解析失败后创建默认 `reqwest::Client`，会从宿主机直连并暴露与账号不一致的网络/TLS 特征。
+- 只有配置允许的后台状态分类可以模拟。通用检测输出用于诊断，状态模拟使用窄模式。
 
 ### 6. Tests Required
 
-- 窄 detector 覆盖完整 Fable 5.1 正例，以及 path、UA、x-app、model、stream、max_tokens、system/user marker、Fable 5、`[1m]` 和旧 classifier 负例。
-- 通用 detector 覆盖 Fable、Opus、Sonnet 与真实 Haiku 形状正例，以及 stream、x-app、未知 system block、重复 billing/identity/classifier 和缺失 marker 负例。
-- 归因改写测试覆盖 billing 缺失、已有 billing+CCH、已有 billing 无 CCH、system 顺序、CCH 有效性、已有身份不重复和重复执行幂等。
-- Gateway 代理测试覆盖注入开关关闭/开启、Haiku 与基线正文一致、已有身份不重复、Session Hello 仍执行、窄 mock 本地返回和非法代理失败关闭。
-- mock 测试覆盖四状态 schema、API/auth 硬阻塞、自动复查优先级、用户门槛、可选追加任务和未知状态回退。
-- TLS client factory 覆盖相同代理复用、不同代理隔离、关闭连接池和非法代理不缓存直连客户端。
-- Settings 测试覆盖默认值、旧库迁移、GET/PUT 校验、mode 与注入开关独立热刷新；前端构建必须验证两个控件均可持久化。
-- 完整验证运行 `cargo fmt --check`、classifier/settings/CCH 定向测试、`cargo test`、前端 `npm run build`、`git diff --check` 和敏感内容扫描。
-
-### 7. Wrong vs Correct
-
-#### Wrong
-
-```rust
-if !is_cli_status_classifier {
-    if let Some(real_session_id) =
-        session_hello_probe_session_id(&path, client_type, &body_map)
-    {
-        // 执行既有 Session Hello 链路。
-    }
-}
-```
-
-分类识别只应选择日志、模拟或正文改写策略；用它改变既有 Session Hello 条件，会使默认关闭的注入开关也产生行为回归。
-
-#### Correct
-
-```rust
-if let Some(real_session_id) = session_hello_probe_session_id(&path, client_type, &body_map) {
-    // 执行既有 Session Hello 链路。
-}
-```
-
-Session Hello 继续由原有 probe 条件决定；classifier 配置只在同一既有代理链路内选择 mock、identity-only 或归因补齐。
-
-#### Wrong
-
-```rust
-let client = reqwest::Proxy::all(proxy_url)
-    .ok()
-    .and_then(|proxy| builder.proxy(proxy).build().ok())
-    .unwrap_or_else(reqwest::Client::new);
-```
-
-代理配置或指纹客户端构建失败会被吞掉，随后从宿主机直连；同一辅助请求还可能进入通用正文和全文日志链路。
-
-#### Correct
-
-```rust
-let client = get_request_client(&account.proxy_url)
-    .map_err(|_| AppError::BadGateway("upstream request client unavailable".into()))?;
-```
-
-共享 client factory 只缓存成功构建的客户端，非空代理失败立即向上传播；Gateway 对 classifier 单独选择正文改写和 summary-only 日志策略。
+- `cli_bg_status_classifier` 用例验证合法模型、四态、详情、原生旁路和默认设置。
 
 ## Scenario: v3 重授权凭据导入与迟到回包保护
 
@@ -1478,14 +1342,14 @@ apps/web/src/components/Settings.vue 控件和文案
 ### 2. Signatures
 
 - `peak_prime_enabled/hours/model` 沿原字符串设置；`check_once` 使用服务器本地时钟，`check_at(DateTime<Local>, &mut Option<(NaiveDate,u32)>)` 承担同一调度判断。
-- `send_prime_upstream(&Account, &HashMap<String,String>, &[u8]) -> Result<reqwest::Response,String>` 为 async，按目标账号 `request_backend` 分流。
+- `send_prime_upstream(&Account, &str, &Value) -> Result<reqwest::Response, String>` 用于 V1，`prime_v2` 用于 V2。
 - native 复用 `runtime_transport::prepare`、`native_ready_for_version` 和 `submit_native(NativeSubmission, Duration)`。
 - `GET /admin/prime-logs` 返回原 `PrimeLogEntry` 数组，沿 `prime_logs` 最近200条倒序与原字段合同。
 
 ### 3. Contracts
 
 - 服务器本地 `HH:10` 触发，30秒扫描，进程内同日同小时只领取一次。沿原启用开关、小时、模型、活跃账号范围、冷却跳过及500ms账号间隔。
-- 每次预热绑定本次目标账号，使用 hi、max_tokens=512、stream=true。`native293` 账号直接向 native 发送普通API形状输入，由CLI完成装配；账号有效画像为280时选280，其余沿既有原生分流进入293。已有旧后端继续原发送合同。
+- 每次预热绑定本次目标账号，使用 hi、max_tokens=512、stream=true。`native293` 账号直接向 native 发送普通API形状输入，由CLI完成装配；V1 预热提交使用 2.1.293。V2 使用所选账号的交互 sender。旧生成器从模型预热入口退役。
 - native私有信封的目标必须为无查询参数的 `/v1/messages`；旧固定地址末尾的 `?beta=true` 由原生SDK处理。不得将旧完整URL直接复用到拒绝query的私有原生入口。
 - 保持维护、凭据活动和账号占用许可至响应耗尽。native准备与首响应由外层30秒期限约束，sender取得剩余总预算（首响应加读流最多90秒），收到响应后仍按原60秒读流期限处理。
 - OAuth首次401恢复凭据后原账号重试一次，最终401、429、403沿原后台状态联动及失败AT条件写入。后台预热沿原重试、槽位和RPM口径，真实提交不经过 `handle_request` 的重新选号或客户端预热拦截。
@@ -1505,7 +1369,7 @@ apps/web/src/components/Settings.vue 控件和文案
 
 ### 5. Scenarios and Examples
 
-- 正常：账号画像280，通过280实际CLI发出配置模型的hi请求，日志保留该账号与触发小时。
+- 正常：V1 通过 2.1.293 运行时发出配置模型的 hi 请求，日志保留该账号与触发小时。
 - 边界：先准备进程，模型计数保持0；到点后才出现真实模型调用。冷却账号只增加跳过记录。
 - 错误用法：向native信封传旧 `?beta=true` 地址，或只改内存画像便断言测试使用280。正确处理：使用无查询参数的固定私有目标，通过专用画像写入接口准备账号，并从实际TLS请求核对版本。
 
@@ -2223,14 +2087,14 @@ transport.submit(prepared, body, ttfb_timeout).await
 ## V2 公开会话标题的归属
 
 - 固定 2.1.293 客户端的标题请求具备已知标题系统提示词摘要、单条会话包装和只声明 `title` 的结构化响应。入口核对原生版本、会话、消息形状和空工具集合。模型与预算沿用客户端实际请求。
-- 标题沿公开会话选择账号，在该账号和主体下使用服务端保留的独立执行键。它有自己的预留、响应和用量，原工具登记、主会话档案和回执仍归原轮。标题继续使用普通发送准入和排空规则。
-- 正式 V2 的标题由独立交互 CLI 发送，沿该 CLI 的实际原生会话和账号代理。隔离历史夹具兼测上游会话池和本地标题拦截。
+- 真实转发的标题沿公开会话选择账号，在该账号和主体下使用服务端保留的独立执行键。它有自己的预留、响应和用量，原工具登记、主会话档案和回执仍归原轮。标题继续使用普通发送准入和排空规则。
+- 标题开关启用且入口核对成功时，网关在账号准入前本地返回。关闭拦截时，正式 V2 标题沿独立交互 CLI 的原生会话和账号代理发送。
 - 调试模式只协商标题入口和组装快照。标题最终 TLS 写出未采集。
 - `verify_tui_cold_history.py --interleaved-title` 以从隔离模型导出的真实 CLI 标题请求验证转发、本地拦截、会话池和旧发送器拒绝四种模式。各模式核对模型实收、用量、原档字节及原回执的单次提交。
 
 ## V2 公开提示建议的归属
 
 - 固定 2.1.293 的交互入口和 `--prompt-suggestions` 可生成实际建议请求。网关核对同一公开会话、固定客户端来源和完整末条建议指令摘要。前一条消息为 assistant。历史、工具声明和缓存断点保留给模型。
-- 建议在原账号及主体下通过独立执行键投递，沿用公开会话的账号池映射。账号发送器与会话源须确认独立建议能力。旧组件在投递前返回 503。现有本地拦截返回空建议且不产生模型用量。
-- 建议使用账号转发，正常回复和用量归建议请求。工具块终止建议 SSE，外部工具回执仍归原轮。调试快照保留入口及组装，最终 TLS 写出未采集。
+- 真实转发的建议在原账号及主体下通过独立执行键投递，沿用公开会话的账号池映射。账号发送器与会话源须确认独立建议能力。旧组件在投递前返回 503。现有本地拦截返回空建议且不产生模型用量。
+- 建议开关启用且入口核对成功时本地返回空建议。真实转发的回复和用量归建议请求。工具块终止建议 SSE，外部工具回执仍归原轮。调试快照保留入口及组装，最终 TLS 写出未采集。
 - `verify_tui_cold_history.py --interleaved-suggestion` 通过实际 CLI 请求核对待回执时的建议投递、本地拦截、池映射、旧发送器及模型误出工具。主会话档案和工具登记须逐字节保持。

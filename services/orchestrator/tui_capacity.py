@@ -2,11 +2,235 @@
 
 from collections import deque
 from dataclasses import dataclass
-from threading import Condition, Event, TIMEOUT_MAX
+from fcntl import LOCK_EX, LOCK_NB, flock
+import os
+from pathlib import Path
+import stat
+from threading import Condition, Event, Lock, TIMEOUT_MAX
 from time import monotonic
 
 
 _CANCEL_POLL_SECONDS = 0.05
+TUI_PROCESS_MEMORY = 256 * 1024**2
+# 官方 CLI 隔离连续启动曾增加 41 个 cgroup 任务，留出首帧前的回调余量。
+TUI_START_TASKS = 48
+TUI_ROOM_PATH = Path("/run/flower/v2-cli-room")
+TUI_ROOM_DIRECTORY = "v2-cli-room"
+
+
+def tui_process_override(values=None):
+    """解析节点管理员提供的账号驻留上限。@param values 受信环境。@return 正整数或自动估算。"""
+    value = (os.environ if values is None else values).get("V3_TUI_MAX_CLI_PROCESSES", "")
+    if not value:
+        return None
+    if not value.isascii() or not value.isdecimal() or int(value) < 1:
+        raise ValueError("V3_TUI_MAX_CLI_PROCESSES 必须为正整数")
+    return int(value)
+
+
+def tui_configured_processes(concurrency, override):
+    """计算账号驻留进程总数。@param concurrency 账号请求并发。@param override 管理员上限。@return CLI 进程上限。"""
+    return override if override is not None else (concurrency + 1) * 2
+
+
+def tui_process_limit(node_memory, sender_memory, configured):
+    """按节点和发送器的已知硬预算估算驻留数。@param node_memory 节点 RAM。@param sender_memory 角色 RAM。
+    @param configured 可选显式上限。@return 允许驻留的进程数。
+    """
+    limits = [max(0, value // TUI_PROCESS_MEMORY - 1)
+              for value in (node_memory, sender_memory) if type(value) is int and value > 0]
+    if configured is not None:
+        limits.append(configured)
+    return min(limits, default=0)
+
+
+def provision_tui_room(directory, ceiling):
+    """给同一节点的账号角色准备可只读挂载的内核锁。@param directory 控制面目录。@param ceiling 节点上限。@return 无。"""
+    directory.mkdir(mode=0o755, exist_ok=True)
+    options = os.O_NOFOLLOW | os.O_CLOEXEC
+    root = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | options)
+    try:
+        owner = os.fstat(root)
+        if owner.st_uid != os.geteuid() or owner.st_mode & 0o022:
+            raise ValueError("节点 V2 容量目录归属不符")
+        for index in range(ceiling):
+            for name in (str(index), f"start-{index}"):
+                fd = os.open(name, os.O_RDONLY | os.O_CREAT | os.O_NONBLOCK | options, 0o444, dir_fd=root)
+                try:
+                    entry = os.fstat(fd)
+                    if (not stat.S_ISREG(entry.st_mode) or entry.st_uid != owner.st_uid
+                            or entry.st_nlink != 1 or entry.st_size != 0 or entry.st_mode & 0o222):
+                        raise ValueError("节点 V2 容量槽归属不符")
+                    if stat.S_IMODE(entry.st_mode) != 0o444:
+                        os.fchmod(fd, 0o444)
+                finally:
+                    os.close(fd)
+        # SSH 节点代理的 umask 为 077。只有空锁文件对各 sender 可读，其他节点文件沿用私有权限。
+        if stat.S_IMODE(owner.st_mode) != 0o755:
+            os.fchmod(root, 0o755)
+    finally:
+        os.close(root)
+
+
+def _cgroup_number(path):
+    try:
+        value = path.read_text().strip()
+        return int(value) if value.isdecimal() else None
+    except FileNotFoundError:
+        return None
+
+
+class TuiProcessRoom:
+    """依据本地资源提供账号上限，并在同一节点的账号之间核对启动余量。"""
+
+    def __init__(self, *, meminfo=Path("/proc/meminfo"), cgroup=Path("/sys/fs/cgroup"),
+                 directory=TUI_ROOM_PATH, configured=None):
+        """读取容量来源。@param meminfo 节点内存。@param cgroup sender 角色资源。@param directory 节点锁。
+        @param configured 显式账号上限。@return 无。
+        """
+        self.meminfo, self.cgroup, self.directory = meminfo, cgroup, directory
+        self.node_slots = tui_process_limit(self._memory("MemTotal"), None, None)
+        limits = [value for name in ("memory.max", "memory.high")
+                  if (value := _cgroup_number(cgroup / name)) is not None]
+        self.sender_memory = min(limits) if limits else None
+        self.limit = tui_process_limit(self._memory("MemTotal"), self.sender_memory, configured)
+        self.shared = directory.is_dir()
+        self._start_lock = Lock()
+        self._starting = 0
+
+    def _memory(self, key):
+        try:
+            for line in self.meminfo.read_text().splitlines():
+                if line.startswith(key + ":"):
+                    return int(line.split()[1]) * 1024
+        except FileNotFoundError:
+            pass
+        return None
+
+    def take(self, other_starts=0):
+        """给原 CLI 一次启动保留余量。@param other_starts 同一 sender 中其它内核尚在启动的数量。
+        @return 节点租约和等待原因。
+        """
+        with self._start_lock:
+            starting = self._starting + other_starts
+            resources = (
+                (_cgroup_number(self.cgroup / "memory.current"), self.sender_memory,
+                 TUI_PROCESS_MEMORY, "sender_memory"),
+                (_cgroup_number(self.cgroup / "pids.current"), _cgroup_number(self.cgroup / "pids.max"),
+                 TUI_START_TASKS, "sender_pids"),
+            )
+            for current, ceiling, reserve, reason in resources:
+                if ceiling is None or current is None:
+                    continue
+                if current + reserve > ceiling:
+                    return None, reason
+                # 即将启动的 CLI 尚未把瞬时线程或子进程全部计入 cgroup。
+                if current + (1 + starting) * reserve > ceiling:
+                    return None, "sender_starting"
+            if self.shared:
+                locks, reason = self._take_shared()
+                if locks is None:
+                    return None, reason
+            else:
+                available = self._memory("MemAvailable")
+                if available is not None and available < 2 * TUI_PROCESS_MEMORY:
+                    return None, "node_memory"
+                if available is not None and available < (2 + starting) * TUI_PROCESS_MEMORY:
+                    return None, "node_starting"
+                locks = (-1, -1)
+            self._starting += 1
+            return TuiNodeLease(*locks, self), None
+
+    def _startup_finished(self):
+        with self._start_lock:
+            self._starting -= 1
+
+    def _take_shared(self):
+        available = self._memory("MemAvailable")
+        if available is not None and available < 2 * TUI_PROCESS_MEMORY:
+            return None, "node_memory"
+        options = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+        root = os.open(self.directory, options | os.O_DIRECTORY)
+        chosen = ()
+        try:
+            try:
+                flock(root, LOCK_EX | LOCK_NB)
+            except BlockingIOError:
+                return None, "node_lock_busy"
+            starting = 0
+            for index in range(self.node_slots):
+                try:
+                    current = os.open(str(index), options, dir_fd=root)
+                except FileNotFoundError:
+                    break
+                start = None
+                try:
+                    start = os.open(f"start-{index}", options, dir_fd=root)
+                    try:
+                        flock(start, LOCK_EX | LOCK_NB)
+                    except BlockingIOError:
+                        starting += 1
+                        continue
+                    if not chosen:
+                        try:
+                            flock(current, LOCK_EX | LOCK_NB)
+                        except BlockingIOError:
+                            continue
+                        chosen, current, start = (current, start), None, None
+                except FileNotFoundError:
+                    return None, "node_lock_unavailable"
+                finally:
+                    if start is not None:
+                        os.close(start)
+                    if current is not None:
+                        os.close(current)
+            if not chosen:
+                return None, "node_slots"
+            # 运行中的 CLI 已反映在 MemAvailable。只为尚未进入模型阶段的启动保留额外空间。
+            if available is not None and available < (2 + starting) * TUI_PROCESS_MEMORY:
+                return None, "node_starting"
+            result, chosen = chosen, ()
+            return result, None
+        finally:
+            for fd in chosen:
+                os.close(fd)
+            os.close(root)
+
+
+class TuiNodeLease:
+    """保留一个仅在本节点生效的物理名额。@param fd 已独占的描述符。"""
+
+    def __init__(self, fd, start_fd, room):
+        """记录节点锁和启动份额。@param fd 驻留锁。@param start_fd 启动锁。@param room 原发送器容量。@return 无。"""
+        self.fd = fd
+        self.start_fd = start_fd
+        self.room = room
+        self.finish_shared_start = None
+
+    def startup_finished(self):
+        """收到首个原生模型请求或启动失败后归还启动余量。@return 无。"""
+        room, self.room = self.room, None
+        if room is None:
+            return
+        try:
+            if self.finish_shared_start is not None:
+                self.finish_shared_start()
+        finally:
+            try:
+                if self.start_fd >= 0:
+                    fd, self.start_fd = self.start_fd, -1
+                    os.close(fd)
+            finally:
+                room._startup_finished()
+
+    def release_after_close(self):
+        """进程退出后归还节点锁。@return 无。"""
+        try:
+            self.startup_finished()
+        finally:
+            if self.fd >= 0:
+                fd, self.fd = self.fd, -1
+                os.close(fd)
 
 
 class TuiCapacityError(RuntimeError):
@@ -28,6 +252,7 @@ class TuiCapacitySnapshot:
     limit: int
     in_use: int
     waiting: int
+    ordinary: int | None = None
 
 
 @dataclass(frozen=True, eq=False, slots=True)

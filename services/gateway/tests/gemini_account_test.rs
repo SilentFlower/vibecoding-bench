@@ -45,9 +45,7 @@ async fn fixture() -> (AppState, AnyPool, std::path::PathBuf) {
     let gateway = Arc::new(GatewayService::new(
         accounts.clone(),
         Arc::new(Rewriter::new()),
-        telemetry.clone(),
         settings.clone(),
-        cache,
         Arc::new(UsageStore::new(pool.clone())),
     ));
     let state = AppState {

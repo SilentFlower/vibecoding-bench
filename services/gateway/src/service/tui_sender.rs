@@ -26,6 +26,7 @@ use crate::error::AppError;
 use crate::model::account::TuiSystemPromptPolicy;
 use crate::model::request_diagnostics::{TuiBodySource, TuiInstructionLocation, TuiSessionOrigin};
 use crate::service::diagnostics::tui_startup_event;
+use crate::service::native_contract::parse_tui_pressure_reclaim_secs;
 use crate::service::gateway::is_passive_usage_header;
 use crate::service::native_capture::{TuiCaptureInput, tui_writer};
 use crate::service::native_signature_repair::{
@@ -44,6 +45,7 @@ use crate::service::runtime_transport::{
     TUI_BODY_SOURCE, TUI_CAPTURE, TUI_CLI_INPUT_GUARD, TUI_CLI_SUBMISSION, TUI_DIRECT_HTTPS,
     TUI_DIRECT_UNAVAILABLE, TUI_ERROR_SOURCE, TUI_INSTRUCTION_LOCATION,
     TUI_MODEL_ACCEPT_OMITTED, TUI_MODEL_HEADER_POLICY,
+    TUI_PERMISSION_CLASSIFIER, TUI_PRESSURE_RECLAIM,
     TUI_OPENING_USAGE_PLACEHOLDER, TUI_PREPARE_BIND, TUI_PREPARE_EXCHANGE, TUI_PREPARE_LEDGER,
     TUI_PROMPT_SUGGESTION, TUI_REPAIR_ATTEMPT, TUI_SEND_CLAIM, TUI_SENDER_CONFIG,
     TUI_SESSION_ORIGIN, TUI_SIGNATURE_REPAIR, TUI_SUBMISSION_LEDGER, TUI_SYSTEM_PROMPT_POLICY,
@@ -151,7 +153,7 @@ enum Phase {
     Preparing,
     Ready {
         connection: BufReader<UnixStream>,
-        workspace: Option<workspace::Candidate>,
+        workspace: Option<PreparedWorkspace>,
         session_mapping: bool,
         managed_oauth: bool,
         oauth_file: bool,
@@ -161,6 +163,11 @@ enum Phase {
     Submitted,
     RepairPending(oneshot::Sender<RepairPermit>),
     Closed,
+}
+
+enum PreparedWorkspace {
+    Bound(workspace::Candidate),
+    TransientClassifier,
 }
 
 struct RepairPermit {
@@ -217,6 +224,7 @@ struct Record {
     repair_attempt: Option<Uuid>,
     identity: Identity,
     agent_probe: bool,
+    classifier_probe: bool,
     fork_borrowed_slot: bool,
     binding_proof: [u8; 32],
     deadline: Instant,
@@ -547,6 +555,7 @@ impl TuiSender {
         deadline: Instant,
         replay_until: Instant,
         maximum: usize,
+        permission_classifier: bool,
     ) -> Result<(Slot, watch::Receiver<bool>), AppError> {
         let id = identity.reservation_id.clone();
         let ticket = Uuid::new_v4();
@@ -566,22 +575,30 @@ impl TuiSender {
                 .values()
                 .any(|record| record.agent_probe && !matches!(record.phase, Phase::Closed));
             let agent_probe = !probe_used
+                && !permission_classifier
                 && identity.agent_hint.is_some()
                 && !identity.continuation_only
                 && !identity.agent_summary;
-            let normal_occupied = occupied(&book) - usize::from(probe_used);
-            if !agent_probe && normal_occupied >= maximum {
+            let classifier_used = book
+                .values()
+                .any(|record| record.classifier_probe && !matches!(record.phase, Phase::Closed));
+            let normal_occupied = occupied(&book) - usize::from(probe_used) - usize::from(classifier_used);
+            // 普通准备可以等模型位或 CLI。给权限探针独立进入源端的机会，同时留出原结果的传输位。
+            let classifier_probe = permission_classifier && !classifier_used
+                && !identity.continuation_only && !identity.agent_summary
+                && normal_occupied >= maximum.saturating_sub(1);
+            if !agent_probe && !classifier_probe && normal_occupied >= maximum {
                 return Err(limited());
             }
             // 新轮排队或分支借用物理余位时，最后一个传输位置留给已核验的工具续轮。
-            if !agent_probe
+            if !agent_probe && !classifier_probe
                 && !identity.continuation_only
                 && maximum > 1
                 && normal_occupied == maximum - 1
             {
                 let active = || {
                     book.values().filter(|record| {
-                        !record.agent_probe && !matches!(record.phase, Phase::Closed)
+                        !record.agent_probe && !record.classifier_probe && !matches!(record.phase, Phase::Closed)
                     })
                 };
                 if active().any(|record| record.fork_borrowed_slot)
@@ -596,6 +613,7 @@ impl TuiSender {
                     repair_attempt: None,
                     identity,
                     agent_probe,
+                    classifier_probe,
                     fork_borrowed_slot: false,
                     binding_proof: binding_proof(binding),
                     deadline,
@@ -633,6 +651,13 @@ impl TuiSender {
         request: Request,
     ) -> Result<Response, AppError> {
         let identity = Identity::decode(request.headers(), binding)?;
+        let mut reclaim = request.headers().get_all(TUI_PRESSURE_RECLAIM).iter();
+        let pressure_reclaim_secs = reclaim.next().map(|value| {
+            if reclaim.next().is_some() {
+                return Err(invalid_identity());
+            }
+            value.to_str().ok().and_then(parse_tui_pressure_reclaim_secs).ok_or_else(invalid_identity)
+        }).transpose()?;
         let mut policy_headers = request.headers().get_all(TUI_BODY_POLICY).iter();
         let policy = policy_headers
             .next()
@@ -671,13 +696,15 @@ impl TuiSender {
                 return Ok(stage_response(error, TUI_SENDER_CONFIG));
             }
         };
+        let permission_classifier = tui_projection_marker(request.headers(), TUI_PERMISSION_CLASSIFIER, "1");
         let (mut slot, mut cancelled) = self.reserve(
             identity.clone(),
             binding,
             deadline,
             replay_until,
             config.max_reservations,
-        )?;
+            permission_classifier,
+        ).inspect_err(|_| observe("sender_private_prepare", "capacity"))?;
         let capture_requested = tui_projection_marker(request.headers(), TUI_CAPTURE, "1");
         let direct_required = tui_projection_marker(request.headers(), TUI_DIRECT_HTTPS, "1");
         let offer_header_policy =
@@ -792,6 +819,9 @@ impl TuiSender {
             let mut control = proof.clone();
             control["action"] = json!("prepare");
             control["reservation"] = json!(identity);
+            if let Some(seconds) = pressure_reclaim_secs {
+                control["pressure_reclaim_secs"] = json!(seconds);
+            }
             if managed_oauth {
                 control["native_cold_history_protocol"] = json!(1);
                 control["receipt_fork_session_protocol"] = json!(1);
@@ -941,11 +971,20 @@ impl TuiSender {
                         None => false,
                         Some(value) => value.as_bool().ok_or_else(invalid_identity)?,
                     };
-                    Some(workspace::Candidate::from_request(
-                        &body,
-                        kind == "new" && !resume,
-                        branch,
-                    )?)
+                    Some(match reply.get("classifier_workspace_protocol") {
+                        Some(version)
+                            if version.as_u64() == Some(1) && permission_classifier
+                                && kind == "new" && !resume && branch.is_some() =>
+                        {
+                            PreparedWorkspace::TransientClassifier
+                        }
+                        None => PreparedWorkspace::Bound(workspace::Candidate::from_request(
+                            &body,
+                            kind == "new" && !resume,
+                            branch,
+                        )?),
+                        _ => return Err(invalid_identity()),
+                    })
                 }
                 _ => return Err(unavailable()),
             };
@@ -1100,7 +1139,7 @@ impl TuiSender {
         (
             Slot,
             BufReader<UnixStream>,
-            Option<workspace::Candidate>,
+            Option<PreparedWorkspace>,
             Option<bool>,
             Option<&'static str>,
         ),
@@ -1304,7 +1343,7 @@ impl TuiSender {
             cli_submission,
             captured: capture.is_some(),
         };
-        if let Some(candidate) = workspace {
+        if let Some(PreparedWorkspace::Bound(candidate)) = workspace {
             observe("sender_workspace_bind", "started");
             let root = self.submission_storage.clone();
             let launch = tokio::task::spawn_blocking(move || candidate.bind(&root, &identity));
@@ -1331,6 +1370,10 @@ impl TuiSender {
                     return Err(error);
                 }
             };
+        } else if matches!(workspace, Some(PreparedWorkspace::TransientClassifier)) {
+            // 独立判定由实际启动者持有目录，取消和结束都走原进程退场。
+            command["workspace"] = json!({});
+            observe("sender_workspace_bind", "transient");
         } else {
             observe("sender_workspace_bind", "skipped");
         }
@@ -1760,6 +1803,7 @@ impl TuiSender {
                         repair_attempt: None,
                         identity: identity.clone(),
                         agent_probe: false,
+                        classifier_probe: false,
                         fork_borrowed_slot: false,
                         binding_proof: proof,
                         deadline,
@@ -2774,7 +2818,7 @@ mod tests {
         let reserve = |identity| {
             source
                 .sender
-                .reserve(identity, &source.binding, deadline, deadline, 2)
+                .reserve(identity, &source.binding, deadline, deadline, 2, false)
         };
         let _waiting = reserve(source.identity()).unwrap();
         assert!(matches!(
@@ -2803,6 +2847,28 @@ mod tests {
         assert_eq!(source.sender.active(), 3);
     }
 
+    /// 普通准备占满时，判定、真实子代理和原回执各自可以进入源端。
+    #[tokio::test]
+    async fn classifier_prepare_keeps_the_original_tool_return_slot() {
+        let source = Source::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let reserve = |identity, classifier| {
+            source.sender.reserve(identity, &source.binding, deadline, deadline, 2, classifier)
+        };
+        let _ordinary = reserve(source.identity(), false).unwrap();
+        let (classifier, _) = reserve(source.identity(), true).unwrap();
+        assert!(matches!(reserve(source.identity(), true), Err(AppError::AdmissionLimited { .. })));
+        let mut child = source.identity();
+        child.agent_hint = Some("child-of-registered-parent".into());
+        let _child = reserve(child, false).unwrap();
+        let mut receipt = source.identity();
+        receipt.continuation_only = true;
+        let _receipt = reserve(receipt, false).unwrap();
+        assert_eq!(source.sender.active(), 4);
+        drop(classifier);
+        assert!(reserve(source.identity(), true).is_ok());
+    }
+
     /// 已借用物理余位的分支运行时，保留最后一个传输位置。@return 无。
     #[tokio::test]
     async fn borrowed_receipt_fork_preserves_the_last_sender_slot() {
@@ -2811,7 +2877,7 @@ mod tests {
         let reserve = |identity| {
             source
                 .sender
-                .reserve(identity, &source.binding, deadline, deadline, 2)
+                .reserve(identity, &source.binding, deadline, deadline, 2, false)
         };
         let (fork, _) = reserve(source.identity()).unwrap();
         {

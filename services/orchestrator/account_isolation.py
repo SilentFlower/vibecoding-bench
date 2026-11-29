@@ -21,6 +21,10 @@ from native_capture_policy import capture_enabled
 from native_criu_policy import restore_policy
 from resource_budget import account_limits, isolated_account_limits, memory_bytes, scenario_account_limits, sender_pid_limit
 from runtime_files import atomic_json, directory_fd
+from tui_capacity import (
+    TUI_PROCESS_MEMORY, TUI_ROOM_DIRECTORY, TUI_ROOM_PATH, provision_tui_room,
+    tui_configured_processes, tui_process_limit, tui_process_override,
+)
 from system_profile import (COMPUTER_PROFILE_LABEL, COMPUTER_PROFILE_VERSION, SYSTEM_PROFILE_DIRECTORY,
     SYSTEM_PROFILE_LABEL, SYSTEM_PROFILE_VERSION)
 import tui_kernel_catalog
@@ -91,10 +95,10 @@ def tui_reservations(configuration: dict) -> dict | None:
 
 
 def tui_host_memory(root: Path, fingerprint: dict, transport: dict | None, native: dict | None,
-                    *, managed_oauth: bool = False) -> str | None:
+                    *, managed_oauth: bool = False, processes: int | None = None) -> str | None:
     """核对部署者对本账号的本机 V2 授权并选择物理空间。@param root 账号根。@param fingerprint 冻结总预算。
     @param transport 当前预留配置。@param native 可并存的 V1 配置。
-    @param managed_oauth 是否具备正式账号凭据模式。@return sender 的实际预算或关闭。
+    @param managed_oauth 是否具备正式账号凭据模式。@param processes V2 驻留上限。@return sender 的实际预算或关闭。
     """
     if not transport:
         return None
@@ -120,9 +124,11 @@ def tui_host_memory(root: Path, fingerprint: dict, transport: dict | None, nativ
         return 'unlimited'
     total, _ = account_limits(fingerprint['mem'])
     # 网络保留 256 MiB、CLI 保留 512 MiB。sender 的固定开销及每个 TUI 各规划 256 MiB。
-    available_blocks = (total // (256 * 1024 ** 2)) - 3
-    # 只有等待 Agent 的原轮能借一个额外驻留位，账号模型并发维持原值。
-    blocks = min(available_blocks, 2 + transport['max_reservations'] // 2)
+    available_blocks = (total // TUI_PROCESS_MEMORY) - 3
+    if processes is None:
+        # 兼容历史调用，正式账号由配置的请求并发直接计算驻留预算。
+        processes = 1 + transport['max_reservations'] // 2
+    blocks = min(available_blocks, 1 + processes)
     if blocks < 2 and entry is None:
         # 已有 V1 配额可继续运行。V2 只有在账号剩余额度可启动交互进程时就绪。
         return None
@@ -200,6 +206,7 @@ def create_environment(runtime, row: dict, account: dict, name: str, write_json)
     execution = agy or native
     tui_budget = account.get('tui_host_memory')
     tui_policy = account.get('tui_managed_policy')
+    tui_concurrency = account.get('tui_request_concurrency')
     execution_budget = (('unlimited' if execution['memory_mib'] == 0 else str(execution['memory_mib']) + 'm')
                         if execution else None)
     limits = isolated_account_limits(fingerprint['mem'], fingerprint.get('swap', '0'), tui_budget or execution_budget)
@@ -267,6 +274,7 @@ def create_environment(runtime, row: dict, account: dict, name: str, write_json)
     sender_file = paths['sender'] / 'sender.json'
     write_json(sender_file, {'binding': binding, 'proxy_url': resolved_proxy, 'proxy_source': proxy,
         **({'tui_v2': account['tui_transport']} if tui_socket and account.get('tui_transport') else {}),
+        **({'tui_request_concurrency': tui_concurrency} if tui_socket and tui_concurrency is not None else {}),
         **({'tui_host_memory': tui_budget} if tui_budget else {}),
         **({'tui_managed_oauth': True} if account.get('tui_managed_oauth') else {}),
         **({'tui_managed_policy': tui_policy} if tui_policy else {}),
@@ -291,14 +299,28 @@ def create_environment(runtime, row: dict, account: dict, name: str, write_json)
     default_cpus = default_cpu_limits()
     cpu_policy = read_cpu_policy(runtime, row)
     created = []
+    room_directory = None
+    tui_processes = None
+    override = None
+    if tui_budget and tui_concurrency is not None:
+        override = tui_process_override()
+        host_memory = runtime.client.info().get("MemTotal")
+        node_processes = tui_process_limit(host_memory, None, None)
+        tui_processes = tui_process_limit(host_memory, limits['sender'][0],
+                                          tui_configured_processes(tui_concurrency, override))
+        if node_processes:
+            provision_tui_room(runtime.data / TUI_ROOM_DIRECTORY, node_processes)
+            room_directory = runtime.host_data / TUI_ROOM_DIRECTORY
 
     def launch(role, **options):
         memory, total = limits[role]
         role_pids = sender_pid_limit(execution['max_workers'], agy=bool(agy)) if role == 'sender' and execution else 512 if role == 'cli' else 128
         if role == 'sender' and tui_budget:
-            physical = max(1, account['tui_transport']['max_reservations'] // 2)
-            if memory:
-                physical = min(physical + 1, max(0, memory // (256 * 1024 ** 2) - 1))
+            physical = tui_processes
+            if physical is None:
+                physical = max(1, account['tui_transport']['max_reservations'] // 2)
+                if memory:
+                    physical = min(physical + 1, max(0, memory // TUI_PROCESS_MEMORY - 1))
             role_pids = max(role_pids, sender_pid_limit(physical))
         options.update(name=name if role == 'network' else name + '-' + role,
             labels=role_labels(runtime, row, role), detach=True, auto_remove=False, read_only=True,
@@ -387,6 +409,10 @@ def create_environment(runtime, row: dict, account: dict, name: str, write_json)
         sender_env = {'V3_SENDER_CONFIG': '/run/v3/sender.json', 'TOKIO_WORKER_THREADS': '2',
                       'V3_DEPLOYMENT_ID': runtime.deployment}
         if tui_budget:
+            if room_directory is not None:
+                sender_mounts[str(room_directory)] = {'bind': str(TUI_ROOM_PATH), 'mode': 'ro'}
+            if override is not None:
+                sender_env['V3_TUI_MAX_CLI_PROCESSES'] = str(override)
             # 安装器原子替换版本子目录，挂其父级才能在运行中看到已验收的新 inode。
             # sender 不挂 CLI HOME、项目卷或登录凭据目录；运行准备由原生会话单独核对。
             sender_mounts[str(host_root / 'cli')] = {'bind': '/cli', 'mode': 'ro'}

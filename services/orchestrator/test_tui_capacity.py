@@ -1,11 +1,19 @@
 """验证 V2 的显式 RAM 预算、并发队列与进程名额生命周期。"""
 
 from concurrent.futures import ThreadPoolExecutor
+from fcntl import LOCK_EX, flock
+from pathlib import Path
+from os import O_DIRECTORY, O_RDONLY, close, open as open_fd, umask
+from stat import S_IMODE
+from tempfile import TemporaryDirectory
 from threading import Barrier, Event
 from time import monotonic, sleep
 import unittest
 
-from tui_capacity import TuiCapacity, TuiCapacityError, TuiCapacitySnapshot
+from tui_capacity import (
+    TUI_PROCESS_MEMORY, TuiCapacity, TuiCapacityError, TuiCapacitySnapshot,
+    TuiProcessRoom, provision_tui_room, tui_configured_processes, tui_process_override,
+)
 
 
 class TuiCapacityTests(unittest.TestCase):
@@ -42,6 +50,108 @@ class TuiCapacityTests(unittest.TestCase):
                 for slot in slots:
                     slot.release_after_close()
                 self.assertEqual(capacity.snapshot(), TuiCapacitySnapshot(limit, 0, 0))
+
+    def test_process_formula_override_and_node_pressure(self):
+        """以原始并发算默认值，两个账号共享真实节点锁与启动余量。@return 无。"""
+        self.assertEqual(tui_configured_processes(4, None), 10)
+        self.assertEqual(tui_configured_processes(40, None), 82)
+        override = tui_process_override({"V3_TUI_MAX_CLI_PROCESSES": "7"})
+        self.assertEqual(tui_configured_processes(4, override), 7)
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            meminfo, directory = root / "meminfo", root / "room"
+            meminfo.write_text("MemTotal: 8388608 kB\nMemAvailable: 1048576 kB\n")
+            provision_tui_room(directory, 31)
+            first = TuiProcessRoom(meminfo=meminfo, cgroup=root, directory=directory, configured=10)
+            second = TuiProcessRoom(meminfo=meminfo, cgroup=root, directory=directory, configured=7)
+            self.assertEqual((first.limit, second.limit), (10, 7))
+            leases = [actor.take()[0] for actor in (first, first, second)]
+            try:
+                self.assertTrue(all(leases))
+                self.assertEqual(second.take(), (None, "node_starting"))
+                for lease in leases:
+                    lease.startup_finished()
+                # 三个旧进程仍占驻留位，已归还的启动份额不再扣减 1 GiB 内存。
+                replacement, reason = second.take()
+                self.assertIsNone(reason)
+                self.assertIsNotNone(replacement)
+                replacement.release_after_close()
+                descriptor = open_fd(directory, O_RDONLY | O_DIRECTORY)
+                try:
+                    flock(descriptor, LOCK_EX)
+                    self.assertEqual(second.take(), (None, "node_lock_busy"))
+                finally:
+                    close(descriptor)
+                replacement, reason = second.take()
+                self.assertIsNone(reason)
+                replacement.release_after_close()
+                (root / "memory.high").write_text(str(4 * TUI_PROCESS_MEMORY))
+                (root / "memory.current").write_text(str(4 * TUI_PROCESS_MEMORY))
+                bounded = TuiProcessRoom(meminfo=meminfo, cgroup=root, directory=directory, configured=10)
+                self.assertEqual(bounded.limit, 3)
+                self.assertEqual(bounded.take(), (None, "sender_memory"))
+            finally:
+                for lease in leases:
+                    if lease is not None:
+                        lease.release_after_close()
+
+    def test_provision_tui_room_keeps_locks_readable_under_ssh_umask(self):
+        """核对 SSH 节点限制掩码下新建和修复共享空锁。@return 无。"""
+        with TemporaryDirectory() as folder:
+            directory = Path(folder) / "room"
+            expected = {"0": 0o444, "start-0": 0o444, "1": 0o444, "start-1": 0o444}
+            previous = umask(0o077)
+            try:
+                for existing in (False, True):
+                    with self.subTest(existing=existing):
+                        if existing:
+                            directory.chmod(0o700)
+                            for name in expected:
+                                (directory / name).chmod(0o400)
+                        provision_tui_room(directory, 2)
+                        self.assertEqual(S_IMODE(directory.stat().st_mode), 0o755)
+                        self.assertEqual({path.name: S_IMODE(path.stat().st_mode)
+                                          for path in directory.iterdir()}, expected)
+            finally:
+                umask(previous)
+
+    def test_provision_tui_room_preserves_private_nonempty_file(self):
+        """避免把共享目录内的异常非空文件设为公开锁。@return 无。"""
+        with TemporaryDirectory() as folder:
+            directory = Path(folder) / "room"
+            directory.mkdir(mode=0o700)
+            path = directory / "0"
+            path.write_text("local configuration")
+            path.chmod(0o400)
+            with self.assertRaisesRegex(ValueError, "容量槽归属不符"):
+                provision_tui_room(directory, 1)
+            self.assertEqual(S_IMODE(directory.stat().st_mode), 0o700)
+            self.assertEqual(S_IMODE(path.stat().st_mode), 0o400)
+            self.assertEqual(path.read_text(), "local configuration")
+
+    def test_process_room_uses_current_pid_headroom(self):
+        """有限 PID 的现存发送器随实际线程占用准入。@return 无。"""
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            meminfo = root / "meminfo"
+            meminfo.write_text("MemTotal: 8388608 kB\nMemAvailable: 8388608 kB\n")
+            (root / "pids.max").write_text("256")
+            current = root / "pids.current"
+            current.write_text("209")
+            room = TuiProcessRoom(meminfo=meminfo, cgroup=root, directory=root / "room", configured=10)
+            self.assertEqual(room.limit, 10)
+            self.assertEqual(room.take(), (None, "sender_pids"))
+            current.write_text("208")
+            lease, reason = room.take()
+            self.assertIsNone(reason)
+            self.assertIsNotNone(lease)
+            self.assertEqual(room.take(), (None, "sender_starting"))
+            lease.startup_finished()
+            replacement, reason = room.take()
+            self.assertIsNone(reason)
+            self.assertIsNotNone(replacement)
+            replacement.release_after_close()
+            lease.release_after_close()
 
     def test_zero_capacity_rejects_without_queuing(self):
         """显式零并发、预算低于固定保留及不足一个名额均立即拒绝。@return 无。"""

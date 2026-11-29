@@ -47,16 +47,17 @@ use crate::service::access_policy::{
 use crate::service::account::AccountService;
 use crate::service::account_work::{AccountWorkSnapshot, AccountWorkUpdate};
 use crate::service::gateway::{
-    AutoModeClassifierMode, BootstrapModelOptionsMode, CliBgStatusClassifierMode, GatewayService,
-    parse_bootstrap_additional_model_options,
+    AutoModeClassifierMode, CliBgStatusClassifierMode, GatewayService,
 };
 use crate::service::gemini::{self, GeminiService};
 use crate::service::native_capture;
-use crate::service::native_contract::validate_idle_timeout;
+use crate::service::native_contract::{
+    TUI_V2_PRESSURE_RECLAIM_SETTING, parse_tui_pressure_reclaim_secs, validate_idle_timeout,
+};
 use crate::service::oauth::TokenTester;
 use crate::service::oauth_flow::OAuthFlowService;
 use crate::service::rewriter::{
-    CacheControlTtlRewrite, ClaudeCodeContextSanitizerMode, MessageCacheControlRewrite,
+    CacheControlTtlRewrite, MessageCacheControlRewrite,
 };
 use crate::service::runtime_bridge::{self, RuntimeConfigPermit};
 use crate::service::runtime_transport::tui_runtime_configured;
@@ -70,38 +71,31 @@ use crate::service::version_profile::{
 };
 use crate::store::prime_log_store::PrimeLogStore;
 use crate::store::settings_store::{
-    CACHE_CONTROL_TTL_REWRITE_KEY, DEFAULT_BOOTSTRAP_ADDITIONAL_MODEL_OPTIONS,
-    DEFAULT_BOOTSTRAP_MODEL_OPTIONS_MODE, DEFAULT_CACHE_CONTROL_TTL_REWRITE,
-    DEFAULT_CLAUDE_CODE_CONTEXT_SANITIZER_MODE, DEFAULT_CLAUDE_CODE_PROFILE_SELECTION_MODE_SETTING,
+    CACHE_CONTROL_TTL_REWRITE_KEY, DEFAULT_CACHE_CONTROL_TTL_REWRITE,
+    DEFAULT_CLAUDE_CODE_PROFILE_SELECTION_MODE_SETTING,
     DEFAULT_CLAUDE_CODE_VERSION_PROFILE_SETTING, DEFAULT_FABLE_STICKY_QUOTA_FALLBACK_ENABLED,
     DEFAULT_FABLE_WEEKLY_USAGE_LIMIT_PERCENT, DEFAULT_INTERCEPT_ASSISTANT_PREFILL_ENABLED,
     DEFAULT_INTERCEPT_ASSISTANT_PREFILL_MODELS, DEFAULT_INTERCEPT_AUTO_MODE_CLASSIFIER_STAGE1_MODE,
     DEFAULT_INTERCEPT_AUTO_MODE_CLASSIFIER_STAGE2_MODE,
-    DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_IDENTITY_INJECTION_ENABLED,
+
     DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODE,
     DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODELS,
     DEFAULT_INTERCEPT_WARMUP_HAIKU_PROBE_ENABLED, DEFAULT_INTERCEPT_WARMUP_SUGGESTION_ENABLED,
-    DEFAULT_INTERCEPT_WARMUP_TITLE_ENABLED, DEFAULT_LOG_429_REQUEST_BODY_LIMIT,
-    DEFAULT_LOG_429_REQUEST_ENABLED, DEFAULT_LOG_NON_STREAM_REQUEST_ENABLED,
-    DEFAULT_MESSAGE_BODY_ORDER_FINGERPRINT_ENABLED, DEFAULT_MESSAGE_CACHE_CONTROL_REWRITE,
-    DEFAULT_MESSAGE_TOP_FIELD_FILTER_ENABLED, DEFAULT_NON_STREAM_PROBE_CACHE_ENABLED,
+    DEFAULT_INTERCEPT_WARMUP_TITLE_ENABLED,
+
+    DEFAULT_MESSAGE_CACHE_CONTROL_REWRITE,
+
     DEFAULT_PROXY_CLIENT_POOL_ENABLED, DEFAULT_REWRITE_DISABLED_THINKING_ENABLED,
-    DEFAULT_REWRITE_DISABLED_THINKING_MODELS, DEFAULT_SESSION_HELLO_PROBE_ENABLED,
-    DEFAULT_SESSION_HELLO_PROBE_FAILURE_COOLDOWN_SECS, DEFAULT_SESSION_HELLO_PROBE_STRICT,
-    DEFAULT_SESSION_HELLO_PROBE_SUCCESS_TTL_SECS, DEFAULT_SESSION_HELLO_PROBE_TIMEOUT_SECS,
+    DEFAULT_REWRITE_DISABLED_THINKING_MODELS,
+
+
     DEFAULT_STREAM_KEEPALIVE_ENABLED, DEFAULT_STREAM_KEEPALIVE_INTERVAL_SECS,
     DEFAULT_STREAM_UPSTREAM_IDLE_TIMEOUT_SECS, SUBAGENT_CACHE_CONTROL_TTL_REWRITE_KEY,
-    SettingsStore, normalize_message_top_field_filter_enabled,
+    SettingsStore,
 };
 use crate::store::settings_store::{OBSOLETE_SCHEDULING_KEYS, V3_SCHEDULING_DEFAULTS};
 use crate::store::token_store::TokenStore;
-
-const OBSOLETE_SETTINGS_KEYS: &[&str] = &[
-    "intercept_warmup_non_stream_aux_enabled",
-    "intercept_warmup_non_stream_aux_mode",
-    "tui_direct_only",
-    "tui_local_agent_summary",
-];
+use crate::store::claude_legacy_retirement::RETIRED_SETTINGS;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -1133,12 +1127,12 @@ fn normalize_oauth_credential_validity_seconds(value: Option<i64>) -> Result<i64
     Ok(value)
 }
 
-/// 校验账号选择的请求构造方式，未知值不得降级成旧后端。
+/// 校验独立保存的 V1 后端。@param value 提交的值。@return 后端值或校验错误。
 fn validate_request_backend(value: &str) -> Result<String, AppError> {
     match value {
-        "legacy" | "native293" => Ok(value.into()),
+        "native293" => Ok(value.into()),
         _ => Err(AppError::BadRequest(
-            "request_backend 只支持 legacy 或 native293".into(),
+            "转发方式仅支持原生运行时 V1 或交互运行时 V2".into(),
         )),
     }
 }
@@ -1269,10 +1263,6 @@ async fn create_account(
     if !["claude_code", "antigravity"].contains(&platform) {
         return Err(AppError::BadRequest("账号平台无效".into()));
     }
-    let backend = match req.request_backend.as_deref().unwrap_or("legacy") {
-        TUI_V2 if platform == "claude_code" && tui_runtime_configured() => TUI_V2.to_owned(),
-        value => validate_request_backend(value)?,
-    };
     if platform == "antigravity" && req.auth_type.as_deref() != Some("oauth") {
         return Err(AppError::BadRequest("AGY 账号仅支持原生 OAuth".into()));
     }
@@ -1309,6 +1299,16 @@ async fn create_account(
     if platform != "antigravity" && req.agy_disable_safety_filtering == Some(true) {
         return Err(AppError::BadRequest("原生安全开关仅适用于 AGY 账号".into()));
     }
+    let backend = if platform == "antigravity" {
+        "legacy".to_owned()
+    } else {
+        match req.request_backend.as_deref() {
+            // 旧创建客户端显式发送 legacy 时也使用当前 V1 默认值。
+            None | Some("legacy") => "native293".to_owned(),
+            Some(TUI_V2) if tui_runtime_configured() => TUI_V2.to_owned(),
+            Some(value) => validate_request_backend(value)?,
+        }
+    };
     let default_auth = if backend == TUI_V2 { "oauth" } else { "setup_token" };
     let auth_type = req.auth_type.unwrap_or_else(|| default_auth.into()).into();
     if backend == TUI_V2 && auth_type != AccountAuthType::Oauth {
@@ -2678,7 +2678,7 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<serde_json::
             .entry((*key).to_string())
             .or_insert_with(|| (*value).to_string());
     }
-    for key in OBSOLETE_SETTINGS_KEYS
+    for key in RETIRED_SETTINGS
         .iter()
         .chain(OBSOLETE_SCHEDULING_KEYS)
     {
@@ -2709,22 +2709,6 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<serde_json::
     settings
         .entry("allowed_user_agents".into())
         .or_insert_with(|| DEFAULT_ALLOWED_USER_AGENTS.to_string());
-    settings
-        .entry("claude_code_context_sanitizer_mode".into())
-        .or_insert_with(|| DEFAULT_CLAUDE_CODE_CONTEXT_SANITIZER_MODE.to_string());
-    settings
-        .entry("passthrough_shell".into())
-        .or_insert_with(|| crate::store::settings_store::DEFAULT_PASSTHROUGH_SHELL.to_string());
-    settings
-        .entry("passthrough_os_version".into())
-        .or_insert_with(|| {
-            crate::store::settings_store::DEFAULT_PASSTHROUGH_OS_VERSION.to_string()
-        });
-    settings
-        .entry("passthrough_working_dir".into())
-        .or_insert_with(|| {
-            crate::store::settings_store::DEFAULT_PASSTHROUGH_WORKING_DIR.to_string()
-        });
     for key in [
         CACHE_CONTROL_TTL_REWRITE_KEY,
         SUBAGENT_CACHE_CONTROL_TTL_REWRITE_KEY,
@@ -2740,13 +2724,6 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<serde_json::
         .unwrap_or(MessageCacheControlRewrite::Off)
         .as_str()
         .into();
-    settings
-        .entry("message_body_order_fingerprint_enabled".into())
-        .or_insert_with(|| DEFAULT_MESSAGE_BODY_ORDER_FINGERPRINT_ENABLED.to_string());
-    let top_field_filter = settings
-        .entry("message_top_field_filter_enabled".into())
-        .or_insert_with(|| DEFAULT_MESSAGE_TOP_FIELD_FILTER_ENABLED.to_string());
-    *top_field_filter = normalize_message_top_field_filter_enabled(top_field_filter).into();
     settings
         .entry("fable_sticky_quota_fallback_enabled".into())
         .or_insert_with(|| DEFAULT_FABLE_STICKY_QUOTA_FALLBACK_ENABLED.to_string());
@@ -2778,11 +2755,6 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<serde_json::
         .entry("intercept_cli_bg_status_classifier_models".into())
         .or_insert_with(|| DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODELS.to_string());
     settings
-        .entry("intercept_cli_bg_status_classifier_identity_injection_enabled".into())
-        .or_insert_with(|| {
-            DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_IDENTITY_INJECTION_ENABLED.to_string()
-        });
-    settings
         .entry("rewrite_disabled_thinking_enabled".into())
         .or_insert_with(|| DEFAULT_REWRITE_DISABLED_THINKING_ENABLED.to_string());
     settings
@@ -2809,18 +2781,6 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<serde_json::
         .into(),
     );
     settings
-        .entry("log_429_request_enabled".into())
-        .or_insert_with(|| DEFAULT_LOG_429_REQUEST_ENABLED.to_string());
-    settings
-        .entry("log_non_stream_request_enabled".into())
-        .or_insert_with(|| DEFAULT_LOG_NON_STREAM_REQUEST_ENABLED.to_string());
-    settings
-        .entry("non_stream_probe_cache_enabled".into())
-        .or_insert_with(|| DEFAULT_NON_STREAM_PROBE_CACHE_ENABLED.to_string());
-    settings
-        .entry("log_429_request_body_limit".into())
-        .or_insert_with(|| DEFAULT_LOG_429_REQUEST_BODY_LIMIT.to_string());
-    settings
         .entry("stream_keepalive_enabled".into())
         .or_insert_with(|| DEFAULT_STREAM_KEEPALIVE_ENABLED.to_string());
     settings
@@ -2833,27 +2793,10 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<serde_json::
         "native_idle_timeout_secs".into(),
         state.gateway_svc.native_idle_timeout().to_string(),
     );
-    settings
-        .entry("bootstrap_model_options_mode".into())
-        .or_insert_with(|| DEFAULT_BOOTSTRAP_MODEL_OPTIONS_MODE.to_string());
-    settings
-        .entry("bootstrap_additional_model_options".into())
-        .or_insert_with(|| DEFAULT_BOOTSTRAP_ADDITIONAL_MODEL_OPTIONS.to_string());
-    settings
-        .entry("session_hello_probe_enabled".into())
-        .or_insert_with(|| DEFAULT_SESSION_HELLO_PROBE_ENABLED.to_string());
-    settings
-        .entry("session_hello_probe_strict".into())
-        .or_insert_with(|| DEFAULT_SESSION_HELLO_PROBE_STRICT.to_string());
-    settings
-        .entry("session_hello_probe_timeout_secs".into())
-        .or_insert_with(|| DEFAULT_SESSION_HELLO_PROBE_TIMEOUT_SECS.to_string());
-    settings
-        .entry("session_hello_probe_success_ttl_secs".into())
-        .or_insert_with(|| DEFAULT_SESSION_HELLO_PROBE_SUCCESS_TTL_SECS.to_string());
-    settings
-        .entry("session_hello_probe_failure_cooldown_secs".into())
-        .or_insert_with(|| DEFAULT_SESSION_HELLO_PROBE_FAILURE_COOLDOWN_SECS.to_string());
+    settings.insert(
+        TUI_V2_PRESSURE_RECLAIM_SETTING.into(),
+        state.gateway_svc.tui_pressure_reclaim_secs().await.to_string(),
+    );
     Ok(Json(serde_json::json!(settings)))
 }
 
@@ -2882,7 +2825,7 @@ async fn update_settings(
     State(state): State<AppState>,
     Json(mut body): Json<std::collections::HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    for key in OBSOLETE_SETTINGS_KEYS
+    for key in RETIRED_SETTINGS
         .iter()
         .chain(OBSOLETE_SCHEDULING_KEYS)
     {
@@ -2950,21 +2893,6 @@ async fn update_settings(
     if let Some(val) = body.get("allowed_user_agents") {
         validate_user_agent_patterns(val)?;
     }
-    // 系统提示词环境透传开关:仅允许 "true" / "false"
-    for key in &[
-        "passthrough_shell",
-        "passthrough_os_version",
-        "passthrough_working_dir",
-    ] {
-        if let Some(val) = body.get(*key) {
-            if val != "true" && val != "false" {
-                return Err(AppError::BadRequest(format!(
-                    "'{}' 必须是 true 或 false",
-                    key
-                )));
-            }
-        }
-    }
     let ttl_keys = [
         CACHE_CONTROL_TTL_REWRITE_KEY,
         SUBAGENT_CACHE_CONTROL_TTL_REWRITE_KEY,
@@ -2993,9 +2921,6 @@ async fn update_settings(
     if let Some(val) = body.get("message_cache_control_rewrite") {
         MessageCacheControlRewrite::parse_setting(val)?;
     }
-    if let Some(val) = body.get("claude_code_context_sanitizer_mode") {
-        ClaudeCodeContextSanitizerMode::parse(val)?;
-    }
     if let Some(val) = body.get("proxy_client_pool_enabled") {
         if val != "true" && val != "false" {
             return Err(AppError::BadRequest(
@@ -3012,16 +2937,8 @@ async fn update_settings(
         "intercept_warmup_haiku_probe_enabled",
         "rewrite_disabled_thinking_enabled",
         "intercept_assistant_prefill_enabled",
-        "log_429_request_enabled",
-        "log_non_stream_request_enabled",
-        "non_stream_probe_cache_enabled",
         "stream_keepalive_enabled",
-        "message_body_order_fingerprint_enabled",
-        "message_top_field_filter_enabled",
         "fable_sticky_quota_fallback_enabled",
-        "session_hello_probe_enabled",
-        "session_hello_probe_strict",
-        "intercept_cli_bg_status_classifier_identity_injection_enabled",
     ] {
         if let Some(val) = body.get(*key) {
             if val != "true" && val != "false" {
@@ -3041,9 +2958,6 @@ async fn update_settings(
     if let Some(val) = body.get("intercept_cli_bg_status_classifier_models") {
         validate_model_id_list("intercept_cli_bg_status_classifier_models", val)?;
     }
-    if let Some(val) = body.get("log_429_request_body_limit") {
-        validate_usize_range("log_429_request_body_limit", val, 0, 1_048_576)?;
-    }
     if let Some(val) = body.get("stream_keepalive_interval_secs") {
         validate_usize_range("stream_keepalive_interval_secs", val, 5, 240)?;
     }
@@ -3056,29 +2970,18 @@ async fn update_settings(
         })?;
         validate_idle_timeout(seconds)?;
     }
-    if let Some(val) = body.get("session_hello_probe_timeout_secs") {
-        validate_usize_range("session_hello_probe_timeout_secs", val, 1, 30)?;
+    if let Some(val) = body.get(TUI_V2_PRESSURE_RECLAIM_SETTING)
+        && parse_tui_pressure_reclaim_secs(val).is_none()
+    {
+        return Err(AppError::BadRequest("V2 满载等待工具回收时间必须是 30 到 3600 秒的整数".into()));
     }
-    if let Some(val) = body.get("session_hello_probe_success_ttl_secs") {
-        validate_usize_range("session_hello_probe_success_ttl_secs", val, 60, 86_400)?;
-    }
-    if let Some(val) = body.get("session_hello_probe_failure_cooldown_secs") {
-        validate_usize_range("session_hello_probe_failure_cooldown_secs", val, 10, 3_600)?;
-    }
-    if let Some(val) = body.get("intercept_auto_mode_classifier_stage1_mode") {
-        AutoModeClassifierMode::parse(val)?;
-    }
-    if let Some(val) = body.get("intercept_auto_mode_classifier_stage2_mode") {
-        AutoModeClassifierMode::parse(val)?;
+    for key in ["intercept_auto_mode_classifier_stage1_mode", "intercept_auto_mode_classifier_stage2_mode"] {
+        if let Some(value) = body.get(key) {
+            AutoModeClassifierMode::parse(value)?;
+        }
     }
     if let Some(val) = body.get("intercept_cli_bg_status_classifier_mode") {
         CliBgStatusClassifierMode::parse(val)?;
-    }
-    if let Some(val) = body.get("bootstrap_model_options_mode") {
-        BootstrapModelOptionsMode::parse(val)?;
-    }
-    if let Some(val) = body.get("bootstrap_additional_model_options") {
-        parse_bootstrap_additional_model_options(val)?;
     }
     let v3_config_update = if body.keys().any(|key| key.starts_with("v3_")) {
         let mut merged = state.settings_store.get_all().await?;
@@ -3109,12 +3012,6 @@ async fn update_settings(
     if body.contains_key("allow_system_role_models") {
         state.gateway_svc.reload_system_role_models().await?;
     }
-    if body.contains_key("passthrough_shell")
-        || body.contains_key("passthrough_os_version")
-        || body.contains_key("passthrough_working_dir")
-    {
-        state.gateway_svc.reload_env_passthrough().await?;
-    }
     if ttl_keys.iter().any(|key| body.contains_key(*key)) {
         state.gateway_svc.reload_cache_control_ttl_rewrite().await?;
     }
@@ -3122,18 +3019,6 @@ async fn update_settings(
         state
             .gateway_svc
             .reload_message_cache_control_rewrite()
-            .await?;
-    }
-    if body.contains_key("message_body_order_fingerprint_enabled") {
-        state
-            .gateway_svc
-            .reload_message_body_order_fingerprint_enabled()
-            .await?;
-    }
-    if body.contains_key("message_top_field_filter_enabled") {
-        state
-            .gateway_svc
-            .reload_message_top_field_filter_enabled()
             .await?;
     }
     if body.contains_key("fable_sticky_quota_fallback_enabled") {
@@ -3148,9 +3033,6 @@ async fn update_settings(
             .reload_fable_weekly_usage_limit_percent()
             .await?;
     }
-    if body.contains_key("claude_code_context_sanitizer_mode") {
-        state.gateway_svc.reload_context_sanitizer_config().await?;
-    }
     if body.contains_key("intercept_warmup_title_enabled")
         || body.contains_key("intercept_warmup_suggestion_enabled")
         || body.contains_key("intercept_warmup_haiku_probe_enabled")
@@ -3161,7 +3043,6 @@ async fn update_settings(
     }
     if body.contains_key("intercept_cli_bg_status_classifier_mode")
         || body.contains_key("intercept_cli_bg_status_classifier_models")
-        || body.contains_key("intercept_cli_bg_status_classifier_identity_injection_enabled")
     {
         state
             .gateway_svc
@@ -3186,42 +3067,11 @@ async fn update_settings(
     {
         state.gateway_svc.reload_request_log_mode().await?;
     }
-    if body.contains_key("log_429_request_enabled")
-        || body.contains_key("log_non_stream_request_enabled")
-        || body.contains_key("log_429_request_body_limit")
-    {
-        state
-            .gateway_svc
-            .reload_rate_limit_request_log_config()
-            .await?;
-    }
-    if body.contains_key("non_stream_probe_cache_enabled") {
-        state
-            .gateway_svc
-            .reload_non_stream_probe_cache_config()
-            .await?;
-    }
     if body.contains_key("stream_keepalive_enabled")
         || body.contains_key("stream_keepalive_interval_secs")
         || body.contains_key("stream_upstream_idle_timeout_secs")
     {
         state.gateway_svc.reload_stream_stability_config().await?;
-    }
-    if body.contains_key("bootstrap_model_options_mode")
-        || body.contains_key("bootstrap_additional_model_options")
-    {
-        state.gateway_svc.reload_bootstrap_profile_config().await?;
-    }
-    if body.contains_key("session_hello_probe_enabled")
-        || body.contains_key("session_hello_probe_strict")
-        || body.contains_key("session_hello_probe_timeout_secs")
-        || body.contains_key("session_hello_probe_success_ttl_secs")
-        || body.contains_key("session_hello_probe_failure_cooldown_secs")
-    {
-        state
-            .gateway_svc
-            .reload_session_hello_probe_config()
-            .await?;
     }
     if body
         .keys()
@@ -3235,6 +3085,9 @@ async fn update_settings(
     // 通知 AccountService 刷新缓存
     if body.contains_key("native_idle_timeout_secs") {
         state.gateway_svc.reload_native_idle_timeout().await?;
+    }
+    if body.contains_key(TUI_V2_PRESSURE_RECLAIM_SETTING) {
+        state.gateway_svc.reload_tui_pressure_reclaim_secs().await?;
     }
     Ok(Json(serde_json::json!({"ok": true})))
 }
@@ -3463,7 +3316,7 @@ async fn get_prime_logs(
 #[cfg(test)]
 mod tests {
     use super::{
-        ClaudeCodeContextSanitizerMode, CliBgStatusClassifierMode, CliIdentityImport,
+        CliBgStatusClassifierMode, CliIdentityImport,
         DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODELS, MAX_OAUTH_CREDENTIAL_VALIDITY_SECONDS,
         MIN_OAUTH_CREDENTIAL_VALIDITY_SECONDS, build_router, hello_get, hello_head,
         normalize_oauth_credential_validity_seconds, validate_model_id_list,
@@ -3554,9 +3407,7 @@ mod tests {
             GatewayService::new(
                 account_svc.clone(),
                 Arc::new(Rewriter::new()),
-                telemetry_svc.clone(),
                 settings_store.clone(),
-                cache,
                 Arc::new(UsageStore::new(pool.clone())),
             )
             .with_diagnostics(Arc::new(DiagnosticsStore::new(pool.clone()))),
@@ -4744,8 +4595,8 @@ mod tests {
         let first: Account =
             serde_json::from_slice(&body::to_bytes(first.into_body(), usize::MAX).await.unwrap())
                 .unwrap();
-        assert_eq!(first.request_backend, "legacy");
-        let second = app.clone().oneshot(request(Method::POST, "/admin/accounts", json!({"email":"native-b@example.test","setup_token":"synthetic","request_backend":"native293","auto_telemetry":false}))).await.unwrap();
+        assert_eq!(first.request_backend, "native293");
+        let second = app.clone().oneshot(request(Method::POST, "/admin/accounts", json!({"email":"native-b@example.test","setup_token":"synthetic","request_backend":"legacy","auto_telemetry":false}))).await.unwrap();
         assert_eq!(second.status(), StatusCode::CREATED);
         let second: Account = serde_json::from_slice(
             &body::to_bytes(second.into_body(), usize::MAX)
@@ -4755,7 +4606,7 @@ mod tests {
         .unwrap();
         assert_eq!(second.request_backend, "native293");
         let path = format!("/admin/accounts/{}", first.id);
-        for backend in [json!("invalid"), json!(true)] {
+        for backend in [json!("invalid"), json!("legacy"), json!(true)] {
             let response = app
                 .clone()
                 .oneshot(request(
@@ -4787,11 +4638,11 @@ mod tests {
                 .await
                 .unwrap()
                 .request_backend,
-            "legacy"
+            "native293"
         );
         drop(permit);
         let mut changes = accounts.subscribe_native_changes();
-        for backend in ["native293", "legacy"] {
+        for backend in ["native293"] {
             let response = app
                 .clone()
                 .oneshot(request(
@@ -5065,33 +4916,6 @@ mod tests {
         assert_eq!(fallback_response.status(), StatusCode::UNAUTHORIZED);
     }
 
-    #[tokio::test]
-    async fn settings_return_session_hello_probe_defaults() {
-        let response = test_router()
-            .await
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri("/admin/settings")
-                    .header(header::AUTHORIZATION, "Bearer admin")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = body::to_bytes(response.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(value["session_hello_probe_enabled"], "false");
-        assert_eq!(value["session_hello_probe_strict"], "false");
-        assert_eq!(value["session_hello_probe_timeout_secs"], "5");
-        assert_eq!(value["session_hello_probe_success_ttl_secs"], "3600");
-        assert_eq!(value["session_hello_probe_failure_cooldown_secs"], "300");
-    }
-
     /// 日志模式默认摘要，非法值在批量写入前拒绝，合法模式可热保存。
     #[tokio::test]
     async fn log_mode_setting_validates_atomically_and_defaults_to_info() {
@@ -5099,7 +4923,7 @@ mod tests {
         let update = |mode: &str| {
             Request::builder().method(Method::PUT).uri("/admin/settings")
             .header(header::AUTHORIZATION, "Bearer admin").header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(serde_json::json!({"request_diagnostics_log_mode":mode,"log_429_request_enabled":"true"}).to_string())).unwrap()
+            .body(Body::from(serde_json::json!({"request_diagnostics_log_mode":mode,"stream_keepalive_enabled":"true"}).to_string())).unwrap()
         };
         assert_eq!(
             app.clone().oneshot(update("trace")).await.unwrap().status(),
@@ -5126,7 +4950,7 @@ mod tests {
             assert_eq!(value["request_diagnostics_log_mode"], expected);
             if expected == "info" {
                 assert_eq!(
-                    value["log_429_request_enabled"], "false",
+                    value["stream_keepalive_enabled"], "false",
                     "无效模式不能部分写入同批设置"
                 );
                 assert_eq!(
@@ -5160,9 +4984,9 @@ mod tests {
         assert_eq!(value["fable_weekly_usage_limit_percent"], "50");
     }
 
-    /// 旧发送及本地进度设置不能改变 V2 行为。
+    /// 管理面接受旧版完整设置载荷并过滤已归档的键。@return 无。
     #[tokio::test]
-    async fn obsolete_tui_delivery_settings_are_not_exposed() {
+    async fn retired_settings_remain_hidden_after_legacy_put() {
         let app = test_router().await;
         let request = |method, body: Body| {
             Request::builder()
@@ -5173,7 +4997,12 @@ mod tests {
                 .body(body)
                 .unwrap()
         };
-        let updates = json!({"tui_direct_only":"false", "tui_local_agent_summary":"true"});
+        let updates = json!({
+            "tui_direct_only":"false",
+            "tui_local_agent_summary":"true",
+            "bootstrap_model_options_mode":"configured",
+            "bootstrap_additional_model_options":"[{}]"
+        });
         let response = app
             .clone()
             .oneshot(request(Method::PUT, Body::from(updates.to_string())))
@@ -5188,8 +5017,46 @@ mod tests {
             .await
             .unwrap();
         let stored: Value = serde_json::from_slice(&body).unwrap();
-        assert!(stored.get("tui_direct_only").is_none());
-        assert!(stored.get("tui_local_agent_summary").is_none());
+        for key in updates.as_object().unwrap().keys() {
+            assert!(stored.get(key).is_none(), "{key}");
+        }
+    }
+
+    /// 两阶段分别保存旧客户端写入的模拟允许和既有模式。@return 无。
+    #[tokio::test]
+    async fn settings_preserve_auto_mode_allow_on_legacy_put() {
+        let app = test_router().await;
+        let send = |method, payload: Option<Value>| {
+            app.clone().oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri("/admin/settings")
+                    .header(header::AUTHORIZATION, "Bearer admin")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(payload.map_or_else(Body::empty, |value| Body::from(value.to_string())))
+                    .unwrap(),
+            )
+        };
+        let mut saved = json!({
+            "intercept_auto_mode_classifier_stage1_mode": "mock_allow",
+            "intercept_auto_mode_classifier_stage2_mode": "\t mock_allow\n",
+            "intercept_warmup_title_enabled": "false",
+        });
+        assert_eq!(send(Method::PUT, Some(saved.clone())).await.unwrap().status(), StatusCode::OK);
+        for replacement in [None, Some("mock_block")] {
+            if let Some(mode) = replacement {
+                let key = "intercept_auto_mode_classifier_stage1_mode";
+                let update = json!({"intercept_auto_mode_classifier_stage1_mode": mode});
+                assert_eq!(send(Method::PUT, Some(update)).await.unwrap().status(), StatusCode::OK);
+                saved[key] = json!(mode);
+            }
+            let response = send(Method::GET, None).await.unwrap();
+            let raw = body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            let stored: Value = serde_json::from_slice(&raw).unwrap();
+            for (key, value) in saved.as_object().unwrap() {
+                assert_eq!(&stored[key], value, "{key}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -5220,10 +5087,7 @@ mod tests {
             value["intercept_cli_bg_status_classifier_models"],
             DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODELS
         );
-        assert_eq!(
-            value["intercept_cli_bg_status_classifier_identity_injection_enabled"],
-            "false"
-        );
+        assert!(value.get("intercept_cli_bg_status_classifier_identity_injection_enabled").is_none());
     }
 
     #[tokio::test]
@@ -5275,31 +5139,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn settings_reject_invalid_cli_bg_status_classifier_identity_injection_flag() {
-        for value in ["", "1", "yes"] {
-            let response = test_router()
-                .await
-                .oneshot(
-                    Request::builder()
-                        .method(Method::PUT)
-                        .uri("/admin/settings")
-                        .header(header::AUTHORIZATION, "Bearer admin")
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(
-                            serde_json::json!({
-                                "intercept_cli_bg_status_classifier_identity_injection_enabled": value
-                            })
-                            .to_string(),
-                        ))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "value={value}");
-        }
-    }
-
-    #[tokio::test]
     async fn settings_update_hot_reloads_cli_bg_status_classifier_mode() {
         let (app, gateway_svc) = test_router_with_gateway().await;
         let response = app
@@ -5331,146 +5170,6 @@ mod tests {
             gateway_svc.cli_bg_status_classifier_models_for_test().await,
             ["claude-opus-5-5"]
         );
-        assert!(
-            gateway_svc
-                .cli_bg_status_classifier_identity_injection_enabled_for_test()
-                .await
-        );
-    }
-
-    /// 非法新开关在其它设置写入前被拒绝，防止同次请求部分保存。
-    /// @return 无；校验或原子拒绝失效时失败。
-    #[tokio::test]
-    async fn settings_message_top_field_filter_rejects_invalid_values_atomically() {
-        let app = test_router().await;
-        for value in ["", "TRUE", "1", " true", "false "] {
-            let response = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(Method::PUT)
-                        .uri("/admin/settings")
-                        .header(header::AUTHORIZATION, "Bearer admin")
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(
-                            json!({
-                                "message_top_field_filter_enabled":value,
-                                "allow_system_role_models":"synthetic-no-partial-write"
-                            })
-                            .to_string(),
-                        ))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "值={value:?}");
-            let response = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri("/admin/settings")
-                        .header(header::AUTHORIZATION, "Bearer admin")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            let payload: Value = serde_json::from_slice(
-                &body::to_bytes(response.into_body(), 1024 * 1024)
-                    .await
-                    .unwrap(),
-            )
-            .unwrap();
-            assert_ne!(
-                payload["allow_system_role_models"],
-                "synthetic-no-partial-write"
-            );
-        }
-    }
-
-    /// 管理 GET 规范存量值，PUT 字符串开关保存后立即刷新 Gateway。
-    /// @return 无；展示、生效值或字符串保存合同失配时失败。
-    #[tokio::test]
-    async fn settings_message_top_field_filter_normalizes_get_and_hot_reloads_put() {
-        let (app, gateway, settings, pool) = test_router_with_gateway_and_settings().await;
-        for (stored, expected) in [
-            (None, "true"),
-            (Some("invalid"), "true"),
-            (Some("TRUE"), "true"),
-            (Some("false"), "false"),
-            (Some("true"), "true"),
-        ] {
-            sqlx::query("DELETE FROM settings WHERE key=$1")
-                .bind("message_top_field_filter_enabled")
-                .execute(&pool)
-                .await
-                .unwrap();
-            if let Some(stored) = stored {
-                settings
-                    .upsert_many(&HashMap::from([(
-                        "message_top_field_filter_enabled".into(),
-                        stored.into(),
-                    )]))
-                    .await
-                    .unwrap();
-            }
-            gateway
-                .reload_message_top_field_filter_enabled()
-                .await
-                .unwrap();
-            let response = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri("/admin/settings")
-                        .header(header::AUTHORIZATION, "Bearer admin")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let payload: Value = serde_json::from_slice(
-                &body::to_bytes(response.into_body(), 1024 * 1024)
-                    .await
-                    .unwrap(),
-            )
-            .unwrap();
-            assert_eq!(payload["message_top_field_filter_enabled"], expected);
-            assert_eq!(
-                gateway.message_top_field_filter_enabled_for_test().await,
-                expected == "true"
-            );
-        }
-        for expected in ["false", "true", "false"] {
-            let response = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(Method::PUT)
-                        .uri("/admin/settings")
-                        .header(header::AUTHORIZATION, "Bearer admin")
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(
-                            json!({"message_top_field_filter_enabled":expected}).to_string(),
-                        ))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(
-                settings
-                    .get_value("message_top_field_filter_enabled", "missing")
-                    .await
-                    .unwrap(),
-                expected
-            );
-            assert_eq!(
-                gateway.message_top_field_filter_enabled_for_test().await,
-                expected == "true"
-            );
-        }
     }
 
     /// 消息缓存模式经管理接口校验并热加载，旧模式和内部标记均受控。
@@ -5709,6 +5408,43 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
     }
 
+    /// V2 压力回收和 V1 空闲回收各自保存，非法批量整体拒绝。@return 无。
+    #[tokio::test]
+    async fn tui_pressure_reclaim_settings_reload_independently() {
+        let (app, gateway, settings, _) = test_router_with_gateway_and_settings().await;
+        let request = |method, value: serde_json::Value| {
+            app.clone().oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri("/admin/settings")
+                    .header(header::AUTHORIZATION, "Bearer admin")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(value.to_string()))
+                    .unwrap(),
+            )
+        };
+        let defaults = request(Method::GET, json!(null)).await.unwrap();
+        assert_eq!(defaults.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(defaults.into_body(), 1 << 20).await.unwrap(),
+        ).unwrap();
+        assert_eq!(body["tui_v2_pressure_reclaim_secs"], "60");
+        assert_eq!(body["native_idle_timeout_secs"], "120");
+        let changed = request(Method::PUT, json!({"tui_v2_pressure_reclaim_secs":"45"})).await.unwrap();
+        assert_eq!(changed.status(), StatusCode::OK);
+        assert_eq!(settings.tui_pressure_reclaim_secs().await.unwrap(), 45);
+        assert_eq!(gateway.tui_pressure_reclaim_secs().await, 45);
+        assert_eq!(gateway.native_idle_timeout(), 120);
+        for invalid in ["29", "3601", "1.5", "+60", " 60"] {
+            let response = request(Method::PUT, json!({
+                "tui_v2_pressure_reclaim_secs":invalid, "native_idle_timeout_secs":"180",
+            })).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(gateway.tui_pressure_reclaim_secs().await, 45);
+            assert_eq!(gateway.native_idle_timeout(), 120);
+        }
+    }
+
     #[tokio::test]
     async fn settings_update_hot_reloads_fable_weekly_usage_limit() {
         let (app, gateway_svc) = test_router_with_gateway().await;
@@ -5739,64 +5475,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn settings_reject_session_hello_probe_ranges() {
-        for (key, value) in [
-            ("session_hello_probe_timeout_secs", "0"),
-            ("session_hello_probe_success_ttl_secs", "59"),
-            ("session_hello_probe_failure_cooldown_secs", "3601"),
-        ] {
-            let response = test_router()
-                .await
-                .oneshot(
-                    Request::builder()
-                        .method(Method::PUT)
-                        .uri("/admin/settings")
-                        .header(header::AUTHORIZATION, "Bearer admin")
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(serde_json::json!({key: value}).to_string()))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "key={key}");
-        }
-    }
-
-    #[tokio::test]
-    async fn settings_update_hot_reloads_session_hello_probe_config() {
-        let (app, gateway_svc) = test_router_with_gateway().await;
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method(Method::PUT)
-                    .uri("/admin/settings")
-                    .header(header::AUTHORIZATION, "Bearer admin")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        serde_json::json!({
-                            "session_hello_probe_enabled": "true",
-                            "session_hello_probe_strict": "true",
-                            "session_hello_probe_timeout_secs": "7",
-                            "session_hello_probe_success_ttl_secs": "7200",
-                            "session_hello_probe_failure_cooldown_secs": "600"
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let config = gateway_svc.session_hello_probe_config_for_test().await;
-        assert!(config.enabled);
-        assert!(config.strict);
-        assert_eq!(config.timeout, Duration::from_secs(7));
-        assert_eq!(config.success_ttl, Duration::from_secs(7200));
-        assert_eq!(config.failure_cooldown, Duration::from_secs(600));
-    }
-
     #[test]
     fn model_id_list_allows_empty_and_valid_ids() {
         assert!(validate_model_id_list("allow_system_role_models", "").is_ok());
@@ -5815,19 +5493,6 @@ mod tests {
             .unwrap_err();
 
         assert!(err.to_string().contains("bad/model"));
-    }
-
-    #[test]
-    fn context_sanitizer_mode_accepts_only_known_values() {
-        assert_eq!(
-            ClaudeCodeContextSanitizerMode::parse("report_only").unwrap(),
-            ClaudeCodeContextSanitizerMode::ReportOnly
-        );
-        assert_eq!(
-            ClaudeCodeContextSanitizerMode::parse("normalize").unwrap(),
-            ClaudeCodeContextSanitizerMode::Normalize
-        );
-        assert!(ClaudeCodeContextSanitizerMode::parse("rewrite").is_err());
     }
 
     #[test]

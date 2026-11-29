@@ -68,26 +68,12 @@ const allowedClaudeCodeVersions = ref('2.1.89-2.1.293');
 const blockedClaudeCodeVersions = ref('');
 const allowedUserAgents = ref('AI-Hub-Monitor*\npython-httpx*');
 
-/** Claude Code 上下文风险控制模式 */
-const claudeCodeContextSanitizerMode = ref<'off' | 'report_only' | 'normalize'>('report_only');
-
-/** 系统提示词环境字段「真值透传」开关(工作目录默认透传) */
-const passthroughShell = ref(false);
-const passthroughOsVersion = ref(false);
-const passthroughWorkingDir = ref(true);
-
 /** 主会话和 V2 原生子代理的提示缓存时长。 */
 const cacheControlTtlRewrite = ref<'off' | '5m' | '1h'>('off');
 const subagentCacheControlTtlRewrite = ref<'off' | '5m' | '1h'>('off');
 
 /** Claude Code messages 缓存断点改写模式 */
 const messageCacheControlRewrite = ref<'off' | 'sub2api'>('off');
-
-/** API mimicry /v1/messages 顶层字段顺序指纹对齐开关 */
-const messageBodyOrderFingerprintEnabled = ref(true);
-
-/** Messages 固定根字段清理开关 */
-const messageTopFieldFilterEnabled = ref(true);
 
 /** thinking.type=disabled 兼容改写配置 */
 const rewriteDisabledThinkingEnabled = ref(false);
@@ -97,19 +83,16 @@ const rewriteDisabledThinkingModels = ref('claude-fable-5');
 const interceptAssistantPrefillEnabled = ref(false);
 const interceptAssistantPrefillModels = ref('claude-fable-5,claude-opus-5,claude-opus-4-8,claude-opus-4-7');
 
-/** 429 请求观测日志配置 */
-const log429RequestEnabled = ref(false);
-const logNonStreamRequestEnabled = ref(false);
-const nonStreamProbeCacheEnabled = ref(false);
-const log429RequestBodyLimit = ref('8192');
+/** 通用 HTTP SSE 的下游心跳与上游静默超时。 */
 const streamKeepaliveEnabled = ref(false);
 const streamKeepaliveIntervalSecs = ref('45');
 const streamUpstreamIdleTimeoutSecs = ref('120');
-const nativeIdleTimeoutSecs = ref('120');
 
-/** Claude Code bootstrap 模型选项配置 */
-const bootstrapModelOptionsMode = ref<'passthrough' | 'configured' | 'hide_fable'>('passthrough');
-const bootstrapAdditionalModelOptions = ref('[{"model":"claude-fable-5-1[1m]","name":"Fable","description":"Most capable for your hardest and longest-running tasks","disabled_reason":null}]');
+/** V1 空闲回收和 V2 满载回收各自读取与提交。 */
+const nativeIdleTimeoutSecs = ref('120');
+const pressureReclaimKey = 'tui_v2_pressure_reclaim_secs';
+const tuiPressureReclaimAvailable = ref(false);
+const tuiPressureReclaimSecs = ref('');
 
 type AutoModeClassifierMode = 'passthrough' | 'mock_allow' | 'mock_block' | 'error';
 type CliBgStatusClassifierMode = 'passthrough' | 'mock';
@@ -118,12 +101,6 @@ const defaultCliBgStatusClassifierModels = 'claude-fable-5,claude-fable-5-1,clau
 /** 代理 HTTP 客户端连接池复用开关 */
 const proxyClientPoolEnabled = ref(true);
 
-/** 有效上游 Session 首次 Hello 代理探测配置 */
-const sessionHelloProbeEnabled = ref(false);
-const sessionHelloProbeStrict = ref(false);
-const sessionHelloProbeTimeoutSecs = ref('5');
-const sessionHelloProbeSuccessTtlSecs = ref('3600');
-const sessionHelloProbeFailureCooldownSecs = ref('300');
 
 /** 预热与 Auto Mode classifier 本地处理开关 */
 const interceptWarmupTitleEnabled = ref(false);
@@ -133,7 +110,6 @@ const interceptAutoModeClassifierStage1Mode = ref<AutoModeClassifierMode>('passt
 const interceptAutoModeClassifierStage2Mode = ref<AutoModeClassifierMode>('passthrough');
 const interceptCliBgStatusClassifierMode = ref<CliBgStatusClassifierMode>('passthrough');
 const interceptCliBgStatusClassifierModels = ref(defaultCliBgStatusClassifierModels);
-const interceptCliBgStatusClassifierIdentityInjectionEnabled = ref(false);
 
 /** 预热历史记录 */
 const primeLogs = ref<PrimeLogEntry[]>([]);
@@ -269,8 +245,9 @@ const isValidFableWeeklyUsageLimitPercent = computed(() => {
 
 /** 解析 Auto Mode classifier 本地处理模式 */
 function parseAutoModeClassifierMode(raw: string | undefined): AutoModeClassifierMode {
-  if (raw === 'mock_allow' || raw === 'mock_block' || raw === 'error') {
-    return raw;
+  const mode = raw?.trim();
+  if (mode === 'mock_allow' || mode === 'mock_block' || mode === 'error') {
+    return mode;
   }
   return 'passthrough';
 }
@@ -424,14 +401,6 @@ const isValidInterceptCliBgStatusClassifierModels = computed(() => {
   });
 });
 
-/** 429 请求体日志字符上限是否合法 */
-const isValidLog429RequestBodyLimit = computed(() => {
-  const raw = trimFormString(log429RequestBodyLimit.value);
-  if (!/^\d+$/.test(raw)) return false;
-  const n = Number(raw);
-  return Number.isSafeInteger(n) && n >= 0 && n <= 1048576;
-});
-
 /** 流式 keep-alive 间隔是否合法 */
 const isValidStreamKeepaliveIntervalSecs = computed(() => {
   const raw = trimFormString(streamKeepaliveIntervalSecs.value);
@@ -456,47 +425,6 @@ const isValidNativeIdleTimeoutSecs = computed(() => {
   return Number.isSafeInteger(n) && n >= 30 && n <= 3600;
 });
 
-/** Session Hello 探测超时是否合法 */
-const isValidSessionHelloProbeTimeoutSecs = computed(() => {
-  const raw = trimFormString(sessionHelloProbeTimeoutSecs.value);
-  if (!/^\d+$/.test(raw)) return false;
-  const n = Number(raw);
-  return Number.isSafeInteger(n) && n >= 1 && n <= 30;
-});
-
-/** Session Hello 成功状态 TTL 是否合法 */
-const isValidSessionHelloProbeSuccessTtlSecs = computed(() => {
-  const raw = trimFormString(sessionHelloProbeSuccessTtlSecs.value);
-  if (!/^\d+$/.test(raw)) return false;
-  const n = Number(raw);
-  return Number.isSafeInteger(n) && n >= 60 && n <= 86400;
-});
-
-/** Session Hello 失败冷却是否设置在支持范围内 */
-const isValidSessionHelloProbeFailureCooldownSecs = computed(() => {
-  const raw = trimFormString(sessionHelloProbeFailureCooldownSecs.value);
-  if (!/^\d+$/.test(raw)) return false;
-  const n = Number(raw);
-  return Number.isSafeInteger(n) && n >= 10 && n <= 3600;
-});
-
-/** bootstrap 模型选项 JSON 是否合法 */
-const isValidBootstrapAdditionalModelOptions = computed(() => {
-  const raw = trimFormString(bootstrapAdditionalModelOptions.value);
-  if (!raw) return true;
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return false;
-    return parsed.every((item) => {
-      if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
-      const model = (item as Record<string, unknown>).model;
-      return typeof model === 'string' && model.length > 0 && /^[A-Za-z0-9._:\-[\]]+$/.test(model);
-    });
-  } catch {
-    return false;
-  }
-});
-
 /** 加载设置 */
 async function loadSettings() {
   try {
@@ -519,40 +447,23 @@ async function loadSettings() {
     allowedClaudeCodeVersions.value = data.allowed_claude_code_versions ?? '2.1.89-2.1.293';
     blockedClaudeCodeVersions.value = data.blocked_claude_code_versions ?? '';
     allowedUserAgents.value = data.allowed_user_agents ?? 'AI-Hub-Monitor*\npython-httpx*';
-    const contextSanitizerMode = data.claude_code_context_sanitizer_mode ?? 'report_only';
-    claudeCodeContextSanitizerMode.value = contextSanitizerMode === 'off' || contextSanitizerMode === 'normalize' ? contextSanitizerMode : 'report_only';
-    passthroughShell.value = (data.passthrough_shell ?? 'false') === 'true';
-    passthroughOsVersion.value = (data.passthrough_os_version ?? 'false') === 'true';
-    passthroughWorkingDir.value = (data.passthrough_working_dir ?? 'true') === 'true';
     const ttlRewrite = data.cache_control_ttl_rewrite?.trim();
     cacheControlTtlRewrite.value = ttlRewrite === '5m' || ttlRewrite === '1h' ? ttlRewrite : 'off';
     const subagentTtl = data.subagent_cache_control_ttl_rewrite?.trim();
     subagentCacheControlTtlRewrite.value = subagentTtl === '5m' || subagentTtl === '1h' ? subagentTtl : 'off';
     const messageCacheRewrite = data.message_cache_control_rewrite ?? 'off';
     messageCacheControlRewrite.value = messageCacheRewrite === 'sub2api' ? 'sub2api' : 'off';
-    messageBodyOrderFingerprintEnabled.value = (data.message_body_order_fingerprint_enabled ?? 'true') === 'true';
-    messageTopFieldFilterEnabled.value = data.message_top_field_filter_enabled !== 'false';
     proxyClientPoolEnabled.value = (data.proxy_client_pool_enabled ?? 'true') === 'true';
-    sessionHelloProbeEnabled.value = (data.session_hello_probe_enabled ?? 'false') === 'true';
-    sessionHelloProbeStrict.value = (data.session_hello_probe_strict ?? 'false') === 'true';
-    sessionHelloProbeTimeoutSecs.value = data.session_hello_probe_timeout_secs ?? '5';
-    sessionHelloProbeSuccessTtlSecs.value = data.session_hello_probe_success_ttl_secs ?? '3600';
-    sessionHelloProbeFailureCooldownSecs.value = data.session_hello_probe_failure_cooldown_secs ?? '300';
     rewriteDisabledThinkingEnabled.value = (data.rewrite_disabled_thinking_enabled ?? 'false') === 'true';
     rewriteDisabledThinkingModels.value = data.rewrite_disabled_thinking_models ?? 'claude-fable-5';
     interceptAssistantPrefillEnabled.value = (data.intercept_assistant_prefill_enabled ?? 'false') === 'true';
     interceptAssistantPrefillModels.value = data.intercept_assistant_prefill_models ?? 'claude-fable-5,claude-opus-5,claude-opus-4-8,claude-opus-4-7';
-    log429RequestEnabled.value = (data.log_429_request_enabled ?? 'false') === 'true';
-    logNonStreamRequestEnabled.value = (data.log_non_stream_request_enabled ?? 'false') === 'true';
-    nonStreamProbeCacheEnabled.value = (data.non_stream_probe_cache_enabled ?? 'false') === 'true';
-    log429RequestBodyLimit.value = data.log_429_request_body_limit ?? '8192';
     streamKeepaliveEnabled.value = (data.stream_keepalive_enabled ?? 'false') === 'true';
     streamKeepaliveIntervalSecs.value = data.stream_keepalive_interval_secs ?? '45';
     streamUpstreamIdleTimeoutSecs.value = data.stream_upstream_idle_timeout_secs ?? '120';
     nativeIdleTimeoutSecs.value = data.native_idle_timeout_secs ?? '120';
-    const bootstrapMode = data.bootstrap_model_options_mode ?? 'passthrough';
-    bootstrapModelOptionsMode.value = bootstrapMode === 'configured' || bootstrapMode === 'hide_fable' ? bootstrapMode : 'passthrough';
-    bootstrapAdditionalModelOptions.value = data.bootstrap_additional_model_options ?? '[{"model":"claude-fable-5-1[1m]","name":"Fable","description":"Most capable for your hardest and longest-running tasks","disabled_reason":null}]';
+    tuiPressureReclaimAvailable.value = Object.hasOwn(data, pressureReclaimKey);
+    tuiPressureReclaimSecs.value = data[pressureReclaimKey] ?? '';
     interceptWarmupTitleEnabled.value = (data.intercept_warmup_title_enabled ?? 'false') === 'true';
     interceptWarmupSuggestionEnabled.value = (data.intercept_warmup_suggestion_enabled ?? 'false') === 'true';
     interceptWarmupHaikuProbeEnabled.value = (data.intercept_warmup_haiku_probe_enabled ?? 'false') === 'true';
@@ -560,8 +471,6 @@ async function loadSettings() {
     interceptAutoModeClassifierStage2Mode.value = parseAutoModeClassifierMode(data.intercept_auto_mode_classifier_stage2_mode);
     interceptCliBgStatusClassifierMode.value = data.intercept_cli_bg_status_classifier_mode === 'mock' ? 'mock' : 'passthrough';
     interceptCliBgStatusClassifierModels.value = data.intercept_cli_bg_status_classifier_models ?? defaultCliBgStatusClassifierModels;
-    interceptCliBgStatusClassifierIdentityInjectionEnabled.value =
-      (data.intercept_cli_bg_status_classifier_identity_injection_enabled ?? 'false') === 'true';
     requestDiagnosticsMode.value = data.request_diagnostics_log_mode === 'debug' ? 'debug' : 'info';
     requestDiagnosticsRejectedBody.value = data.request_diagnostics_rejected_body === 'full' ? 'full' : 'preview';
     savedValues.value = readValues();
@@ -625,10 +534,6 @@ async function saveSettings() {
     toast('后台状态分类模型列表包含非法字符');
     return;
   }
-  if (!isValidLog429RequestBodyLimit.value) {
-    toast('429 请求体日志上限必须是 0 到 1048576 的整数');
-    return;
-  }
   if (!isValidStreamKeepaliveIntervalSecs.value) {
     toast('流式 keep-alive 间隔必须是 5 到 240 秒的整数');
     return;
@@ -639,22 +544,6 @@ async function saveSettings() {
   }
   if (!isValidNativeIdleTimeoutSecs.value) {
     toast('额外空闲进程回收时间必须是 30 到 3600 秒的整数');
-    return;
-  }
-  if (!isValidSessionHelloProbeTimeoutSecs.value) {
-    toast('Session Hello 探测超时必须是 1 到 30 秒的整数');
-    return;
-  }
-  if (!isValidSessionHelloProbeSuccessTtlSecs.value) {
-    toast('Session Hello 成功 TTL 必须是 60 到 86400 秒的整数');
-    return;
-  }
-  if (!isValidSessionHelloProbeFailureCooldownSecs.value) {
-    toast('Session Hello 失败冷却必须是 10 到 3600 秒的整数');
-    return;
-  }
-  if (!isValidBootstrapAdditionalModelOptions.value) {
-    toast('bootstrap 模型选项必须是 JSON 数组,且每项包含合法 model');
     return;
   }
   if (!isValidV3.value) {
@@ -718,35 +607,19 @@ const fieldBindings: Record<string, {get: () => string;set: (value: string) => v
   allowed_claude_code_versions: { get: () => formString(trimFormString(allowedClaudeCodeVersions.value)), set: value => { allowedClaudeCodeVersions.value = value as typeof allowedClaudeCodeVersions.value; } },
   blocked_claude_code_versions: { get: () => formString(trimFormString(blockedClaudeCodeVersions.value)), set: value => { blockedClaudeCodeVersions.value = value as typeof blockedClaudeCodeVersions.value; } },
   allowed_user_agents: { get: () => formString(trimFormString(allowedUserAgents.value)), set: value => { allowedUserAgents.value = value as typeof allowedUserAgents.value; } },
-  claude_code_context_sanitizer_mode: { get: () => formString(claudeCodeContextSanitizerMode.value), set: value => { claudeCodeContextSanitizerMode.value = value as typeof claudeCodeContextSanitizerMode.value; } },
-  passthrough_shell: { get: () => formString(passthroughShell.value ? 'true' : 'false'), set: value => { passthroughShell.value = value === 'true'; } },
-  passthrough_os_version: { get: () => formString(passthroughOsVersion.value ? 'true' : 'false'), set: value => { passthroughOsVersion.value = value === 'true'; } },
-  passthrough_working_dir: { get: () => formString(passthroughWorkingDir.value ? 'true' : 'false'), set: value => { passthroughWorkingDir.value = value === 'true'; } },
   cache_control_ttl_rewrite: { get: () => formString(cacheControlTtlRewrite.value), set: value => { cacheControlTtlRewrite.value = value as typeof cacheControlTtlRewrite.value; } },
   subagent_cache_control_ttl_rewrite: { get: () => formString(subagentCacheControlTtlRewrite.value), set: value => { subagentCacheControlTtlRewrite.value = value as typeof subagentCacheControlTtlRewrite.value; } },
   message_cache_control_rewrite: { get: () => formString(messageCacheControlRewrite.value), set: value => { messageCacheControlRewrite.value = value as typeof messageCacheControlRewrite.value; } },
-  message_body_order_fingerprint_enabled: { get: () => formString(messageBodyOrderFingerprintEnabled.value ? 'true' : 'false'), set: value => { messageBodyOrderFingerprintEnabled.value = value === 'true'; } },
-  message_top_field_filter_enabled: { get: () => formString(messageTopFieldFilterEnabled.value ? 'true' : 'false'), set: value => { messageTopFieldFilterEnabled.value = value === 'true'; } },
   proxy_client_pool_enabled: { get: () => formString(proxyClientPoolEnabled.value ? 'true' : 'false'), set: value => { proxyClientPoolEnabled.value = value === 'true'; } },
-  session_hello_probe_enabled: { get: () => formString(sessionHelloProbeEnabled.value ? 'true' : 'false'), set: value => { sessionHelloProbeEnabled.value = value === 'true'; } },
-  session_hello_probe_strict: { get: () => formString(sessionHelloProbeStrict.value ? 'true' : 'false'), set: value => { sessionHelloProbeStrict.value = value === 'true'; } },
-  session_hello_probe_timeout_secs: { get: () => formString(trimFormString(sessionHelloProbeTimeoutSecs.value)), set: value => { sessionHelloProbeTimeoutSecs.value = value as typeof sessionHelloProbeTimeoutSecs.value; } },
-  session_hello_probe_success_ttl_secs: { get: () => formString(trimFormString(sessionHelloProbeSuccessTtlSecs.value)), set: value => { sessionHelloProbeSuccessTtlSecs.value = value as typeof sessionHelloProbeSuccessTtlSecs.value; } },
-  session_hello_probe_failure_cooldown_secs: { get: () => formString(trimFormString(sessionHelloProbeFailureCooldownSecs.value)), set: value => { sessionHelloProbeFailureCooldownSecs.value = value as typeof sessionHelloProbeFailureCooldownSecs.value; } },
   rewrite_disabled_thinking_enabled: { get: () => formString(rewriteDisabledThinkingEnabled.value ? 'true' : 'false'), set: value => { rewriteDisabledThinkingEnabled.value = value === 'true'; } },
   rewrite_disabled_thinking_models: { get: () => formString(trimFormString(rewriteDisabledThinkingModels.value)), set: value => { rewriteDisabledThinkingModels.value = value as typeof rewriteDisabledThinkingModels.value; } },
   intercept_assistant_prefill_enabled: { get: () => formString(interceptAssistantPrefillEnabled.value ? 'true' : 'false'), set: value => { interceptAssistantPrefillEnabled.value = value === 'true'; } },
   intercept_assistant_prefill_models: { get: () => formString(trimFormString(interceptAssistantPrefillModels.value)), set: value => { interceptAssistantPrefillModels.value = value as typeof interceptAssistantPrefillModels.value; } },
-  log_429_request_enabled: { get: () => formString(log429RequestEnabled.value ? 'true' : 'false'), set: value => { log429RequestEnabled.value = value === 'true'; } },
-  log_non_stream_request_enabled: { get: () => formString(logNonStreamRequestEnabled.value ? 'true' : 'false'), set: value => { logNonStreamRequestEnabled.value = value === 'true'; } },
-  non_stream_probe_cache_enabled: { get: () => formString(nonStreamProbeCacheEnabled.value ? 'true' : 'false'), set: value => { nonStreamProbeCacheEnabled.value = value === 'true'; } },
-  log_429_request_body_limit: { get: () => formString(trimFormString(log429RequestBodyLimit.value)), set: value => { log429RequestBodyLimit.value = value as typeof log429RequestBodyLimit.value; } },
   stream_keepalive_enabled: { get: () => formString(streamKeepaliveEnabled.value ? 'true' : 'false'), set: value => { streamKeepaliveEnabled.value = value === 'true'; } },
   stream_keepalive_interval_secs: { get: () => formString(trimFormString(streamKeepaliveIntervalSecs.value)), set: value => { streamKeepaliveIntervalSecs.value = value as typeof streamKeepaliveIntervalSecs.value; } },
   native_idle_timeout_secs: { get: () => trimFormString(nativeIdleTimeoutSecs.value), set: value => { nativeIdleTimeoutSecs.value = value as typeof nativeIdleTimeoutSecs.value; } },
+  [pressureReclaimKey]: { get: () => trimFormString(tuiPressureReclaimSecs.value), set: value => { tuiPressureReclaimSecs.value = value; } },
   stream_upstream_idle_timeout_secs: { get: () => formString(trimFormString(streamUpstreamIdleTimeoutSecs.value)), set: value => { streamUpstreamIdleTimeoutSecs.value = value as typeof streamUpstreamIdleTimeoutSecs.value; } },
-  bootstrap_model_options_mode: { get: () => formString(bootstrapModelOptionsMode.value), set: value => { bootstrapModelOptionsMode.value = value as typeof bootstrapModelOptionsMode.value; } },
-  bootstrap_additional_model_options: { get: () => formString(trimFormString(bootstrapAdditionalModelOptions.value)), set: value => { bootstrapAdditionalModelOptions.value = value as typeof bootstrapAdditionalModelOptions.value; } },
   intercept_warmup_title_enabled: { get: () => formString(interceptWarmupTitleEnabled.value ? 'true' : 'false'), set: value => { interceptWarmupTitleEnabled.value = value === 'true'; } },
   intercept_warmup_suggestion_enabled: { get: () => formString(interceptWarmupSuggestionEnabled.value ? 'true' : 'false'), set: value => { interceptWarmupSuggestionEnabled.value = value === 'true'; } },
   intercept_warmup_haiku_probe_enabled: { get: () => formString(interceptWarmupHaikuProbeEnabled.value ? 'true' : 'false'), set: value => { interceptWarmupHaikuProbeEnabled.value = value === 'true'; } },
@@ -754,7 +627,6 @@ const fieldBindings: Record<string, {get: () => string;set: (value: string) => v
   intercept_auto_mode_classifier_stage2_mode: { get: () => formString(interceptAutoModeClassifierStage2Mode.value), set: value => { interceptAutoModeClassifierStage2Mode.value = value as typeof interceptAutoModeClassifierStage2Mode.value; } },
   intercept_cli_bg_status_classifier_mode: { get: () => formString(interceptCliBgStatusClassifierMode.value), set: value => { interceptCliBgStatusClassifierMode.value = value as typeof interceptCliBgStatusClassifierMode.value; } },
   intercept_cli_bg_status_classifier_models: { get: () => formString(trimFormString(interceptCliBgStatusClassifierModels.value)), set: value => { interceptCliBgStatusClassifierModels.value = value as typeof interceptCliBgStatusClassifierModels.value; } },
-  intercept_cli_bg_status_classifier_identity_injection_enabled: { get: () => formString(interceptCliBgStatusClassifierIdentityInjectionEnabled.value ? 'true' : 'false'), set: value => { interceptCliBgStatusClassifierIdentityInjectionEnabled.value = value === 'true'; } },
   session_policy_block_enabled: {get: () => sessionPolicyBlockEnabled.value ? 'true' : 'false', set: value => {sessionPolicyBlockEnabled.value = value==='true';}},
   session_policy_block_duration_minutes: {get: () => formString(sessionPolicyBlockMinutes.value), set: value => {sessionPolicyBlockMinutes.value=value;}},
   request_diagnostics_log_mode: {get: () => requestDiagnosticsMode.value, set: value => {requestDiagnosticsMode.value = value;}},
@@ -766,12 +638,12 @@ const settingsCategory = ref('scheduling');
 const fieldErrors = ref<Record<string,string>>({});
 const groupIcons = {scheduling:Activity,models:Box,access:ShieldCheck,connections:Globe,warmup:SlidersHorizontal,observability:ListTodo,history:Clock};
 const allFields = settingsGroups.flatMap(group=>group.sections.flatMap(section=>section.fields));
-const dirtyKeys = computed(()=>allFields.filter(field=>fieldBindings[field.key]?.get() !== savedValues.value[field.key]).map(field=>field.key));
+const dirtyKeys = computed(()=>allFields.filter(field=>supportsField(field.key)).filter(field=>fieldBindings[field.key]?.get() !== savedValues.value[field.key]).map(field=>field.key));
 const visibleGroups = computed(()=>settingsGroups.filter(group=>settingsQuery.value.trim() || group.id===settingsCategory.value).map(group=>({...group,sections:group.sections.map(section=>({...section,fields:section.fields.filter(field=>!settingsQuery.value.trim() || `${field.label} ${field.help} ${field.key} ${section.title} ${group.label}`.toLowerCase().includes(settingsQuery.value.trim().toLowerCase()))})).filter(section=>section.fields.length)})).filter(group=>group.sections.length));
 /** 分类导航的待保存字段数。@param id 分类。@return 该分类内被修改的字段数。 */
 function groupDirtyCount(id:string):number {return settingsGroups.find(group=>group.id===id)!.sections.reduce((sum,section)=>sum+section.fields.filter(field=>dirtyKeys.value.includes(field.key)).length,0);}
 /** 冻结当前提交内容，保存期间的新修改继续留在草稿。@return 字符串设置快照。 */
-function readValues(): Record<string,string> {return Object.fromEntries(Object.entries(fieldBindings).map(([key,binding])=>[key,binding.get()]));}
+function readValues(): Record<string,string> {return Object.fromEntries(Object.entries(fieldBindings).filter(([key])=>supportsField(key)).map(([key,binding])=>[key,binding.get()]));}
 /** 写入字段并维护原画像联动。@param key 配置键。@param value 输入。@return 无。 */
 function updateField(key:string,value:unknown): void {
   fieldBindings[key]?.set(formString(value));delete fieldErrors.value[key];
@@ -781,11 +653,14 @@ function updateField(key:string,value:unknown): void {
 function revertChanges(): void {for(const [key,value] of Object.entries(savedValues.value))fieldBindings[key]?.set(value);fieldErrors.value={};}
 /** 切换分类保留草稿。@param id 分类。@return 无。 */
 function chooseCategory(id:string):void {settingsCategory.value=id;settingsQuery.value='';}
+/** 设置接口提供实际键时允许提交 V2 回收值。@param key 设置键。@return 当前网关支持该字段。 */
+function supportsField(key: string): boolean {
+  return key !== pressureReclaimKey || tuiPressureReclaimAvailable.value;
+}
 /** 根据真实依赖禁用编辑并保留原值。@param field 配置。@return 是否禁用。 */
 function disabledField(field:SettingField):boolean {
+ if(!supportsField(field.key))return true;
  if(field.key==='session_policy_block_duration_minutes')return !sessionPolicyBlockEnabled.value;
- if(field.key.startsWith('session_hello_probe_') && field.key!=='session_hello_probe_enabled')return !sessionHelloProbeEnabled.value;
- if(field.key==='intercept_cli_bg_status_classifier_identity_injection_enabled')return interceptCliBgStatusClassifierMode.value==='mock';
  return false;
 }
 /** 动态画像以实际接口候选为准。@param field 字段。@return 菜单候选。 */
@@ -803,9 +678,9 @@ function applyPreset(preset:string):void {
 }
 /** 先定位实际错误，再执行原有业务校验与保存。@return 保存结束。 */
 async function submitSettings():Promise<void> {
- const checks:Record<string,boolean>={session_policy_block_duration_minutes:isValidSessionPolicyBlockMinutes.value,v3_admission_wait_seconds:isValidV3Wait.value,v3_smart_weight_load:![...v3Weights.value,...v3ResetWindows.value].every(isValidSmartWeight)||isValidV3.value,fable_weekly_usage_limit_percent:isValidFableWeeklyUsageLimitPercent.value,peak_prime_hours:isValidHours.value,peak_prime_model:isValidModel.value,allow_system_role_models:isValidSystemRoleModels.value,allowed_claude_code_versions:isValidClaudeCodeVersions.value,blocked_claude_code_versions:isValidBlockedClaudeCodeVersions.value,allowed_user_agents:isValidAllowedUserAgents.value,rewrite_disabled_thinking_models:isValidRewriteDisabledThinkingModels.value,intercept_assistant_prefill_models:isValidInterceptAssistantPrefillModels.value,intercept_cli_bg_status_classifier_models:isValidInterceptCliBgStatusClassifierModels.value,log_429_request_body_limit:isValidLog429RequestBodyLimit.value,stream_keepalive_interval_secs:isValidStreamKeepaliveIntervalSecs.value,stream_upstream_idle_timeout_secs:isValidStreamUpstreamIdleTimeoutSecs.value,native_idle_timeout_secs:isValidNativeIdleTimeoutSecs.value,session_hello_probe_timeout_secs:isValidSessionHelloProbeTimeoutSecs.value,session_hello_probe_success_ttl_secs:isValidSessionHelloProbeSuccessTtlSecs.value,session_hello_probe_failure_cooldown_secs:isValidSessionHelloProbeFailureCooldownSecs.value,bootstrap_additional_model_options:isValidBootstrapAdditionalModelOptions.value};
+ const checks:Record<string,boolean>={[pressureReclaimKey]:/^\d+$/.test(tuiPressureReclaimSecs.value),session_policy_block_duration_minutes:isValidSessionPolicyBlockMinutes.value,v3_admission_wait_seconds:isValidV3Wait.value,v3_smart_weight_load:![...v3Weights.value,...v3ResetWindows.value].every(isValidSmartWeight)||isValidV3.value,fable_weekly_usage_limit_percent:isValidFableWeeklyUsageLimitPercent.value,peak_prime_hours:isValidHours.value,peak_prime_model:isValidModel.value,allow_system_role_models:isValidSystemRoleModels.value,allowed_claude_code_versions:isValidClaudeCodeVersions.value,blocked_claude_code_versions:isValidBlockedClaudeCodeVersions.value,allowed_user_agents:isValidAllowedUserAgents.value,rewrite_disabled_thinking_models:isValidRewriteDisabledThinkingModels.value,intercept_assistant_prefill_models:isValidInterceptAssistantPrefillModels.value,intercept_cli_bg_status_classifier_models:isValidInterceptCliBgStatusClassifierModels.value,stream_keepalive_interval_secs:isValidStreamKeepaliveIntervalSecs.value,stream_upstream_idle_timeout_secs:isValidStreamUpstreamIdleTimeoutSecs.value,native_idle_timeout_secs:isValidNativeIdleTimeoutSecs.value};
  fieldErrors.value={};
- for(const field of allFields){const value=fieldBindings[field.key]!.get();if(checks[field.key]===false || (field.key.startsWith('v3_smart_') && !isValidSmartWeight(value)) || (field.kind==='number' && (!value.trim() || !Number.isFinite(Number(value)) || (field.min!=null && Number(value)<field.min) || (field.max!=null && Number(value)>field.max))) || (field.kind==='select' && !fieldOptions(field).some(option=>option.value===value)))fieldErrors.value[field.key]='请检查此配置的格式或范围';}
+ for(const field of allFields){if(!supportsField(field.key))continue;const value=fieldBindings[field.key]!.get();if(checks[field.key]===false || (field.key.startsWith('v3_smart_') && !isValidSmartWeight(value)) || (field.kind==='number' && (!value.trim() || !Number.isFinite(Number(value)) || (field.min!=null && Number(value)<field.min) || (field.max!=null && Number(value)>field.max))) || (field.kind==='select' && !fieldOptions(field).some(option=>option.value===value)))fieldErrors.value[field.key]='请检查此配置的格式或范围';}
  const key=Object.keys(fieldErrors.value)[0];
  if(key){settingsCategory.value=settingsGroups.find(group=>group.sections.some(section=>section.fields.some(field=>field.key===key)))!.id;settingsQuery.value='';await nextTick();document.querySelector<HTMLElement>(`[data-settings-field="${key}"] input,[data-settings-field="${key}"] textarea,[data-settings-field="${key}"] button`)?.focus();toast('请修正标出的配置项');return;}
  await saveSettings();
@@ -840,7 +715,7 @@ onMounted(async () => {
        <ChoiceSelect v-else-if="field.kind==='select'" :model-value="fieldBindings[field.key]!.get()" :name="field.key" :label="field.label" :options="fieldOptions(field)" :disabled="disabledField(field)" :invalid="!!fieldErrors[field.key]" @update:model-value="value=>updateField(field.key,value)"><template #label-extra><Badge v-if="dirtyKeys.includes(field.key)" variant="warning">已修改</Badge></template></ChoiceSelect>
        <NumberInput v-else-if="field.kind==='number'" :model-value="fieldBindings[field.key]!.get()" :name="field.key" :label="field.label" :min="field.min" :max="field.max" :step="field.step ?? 1" :disabled="disabledField(field)" :invalid="!!fieldErrors[field.key]" @update:model-value="value=>updateField(field.key,value)"><template #label-extra><Badge v-if="dirtyKeys.includes(field.key)" variant="warning">已修改</Badge></template></NumberInput>
        <div v-else class="fui-field"><div class="fui-label-row"><label :for="`setting-${field.key}`" class="fui-label">{{ field.label }}</label><Badge v-if="dirtyKeys.includes(field.key)" variant="warning">已修改</Badge></div><Textarea v-if="['textarea','json','models'].includes(field.kind)" :id="`setting-${field.key}`" :model-value="fieldBindings[field.key]!.get()" :name="field.key" :rows="field.kind==='json'?6:field.kind==='models'?3:4" :aria-invalid="!!fieldErrors[field.key]" spellcheck="false" @update:model-value="value=>updateField(field.key,value)" /><Input v-else :id="`setting-${field.key}`" :model-value="fieldBindings[field.key]!.get()" :name="field.key" :aria-invalid="!!fieldErrors[field.key]" autocomplete="off" @update:model-value="value=>updateField(field.key,value)" /></div>
-       <p v-if="field.kind!=='boolean' && field.help" class="setting-help">{{ field.help }}</p>
+       <p v-if="field.kind!=='boolean' && field.help" class="setting-help">{{ supportsField(field.key) ? field.help : '当前网关未提供此设置。' }}</p>
        <div v-if="field.preset" class="setting-presets"><template v-if="field.preset==='system'"><Button type="button" size="sm" variant="soft" @click="applyPreset('system-default')">推荐模型</Button><Button type="button" size="sm" variant="soft" @click="applyPreset('system-clear')">清空模型</Button></template><template v-if="field.preset==='agents'"><Button type="button" size="sm" variant="soft" @click="applyPreset('agents-default')">默认 UA 白名单</Button><Button type="button" size="sm" variant="soft" @click="applyPreset('agents-clear')">关闭 UA 限制</Button></template><Button v-if="field.preset==='access'" type="button" size="sm" variant="soft" @click="applyPreset('access')">仅允许 280 / 293</Button></div>
        <p v-if="fieldErrors[field.key]" role="alert" class="setting-error">{{ fieldErrors[field.key] }}</p>
       </div></div>

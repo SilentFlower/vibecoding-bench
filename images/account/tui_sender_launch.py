@@ -15,6 +15,7 @@ from pathlib import Path
 from socket import AF_UNIX, SOCK_SEQPACKET, create_connection, socketpair
 from stat import S_IMODE, S_ISREG
 from subprocess import DEVNULL, Popen, run
+from tempfile import TemporaryDirectory
 from threading import Lock, Thread
 import time
 from urllib.parse import urlsplit
@@ -26,7 +27,7 @@ from tui_messages import (
     BODY_LIMIT, MODEL_PROTOCOL_HEADERS, OAUTH_FILE_LIMIT,
     ModelResponseError, encode, valid_model_header_value,
 )
-from tui_workspace_launch import WorkspaceLaunchObservation, launch_workspace_cli
+from tui_workspace_launch import WorkspaceLaunchObservation, bind_transient_workspace, launch_workspace_cli
 
 
 VERSION = "2.1.293"
@@ -363,13 +364,36 @@ def account_ready() -> bool:
         return False
 
 
+def transient_workspace(reservation: dict, command: dict) -> TemporaryDirectory:
+    """为已认领的权限判定创建单轮目录。
+    @param reservation 原生判定的独立身份。@param command 受信发送指令。@return 实际进程退出时清理的目录。
+    """
+    parent = STORAGE / "tui-classifiers"
+    private_directory(parent)
+    temporary = TemporaryDirectory(dir=parent)
+    try:
+        storage = Path(temporary.name)
+        command["workspace"] = bind_transient_workspace(reservation, storage)
+        command["_classifier_storage"] = storage
+        return temporary
+    except BaseException:
+        temporary.cleanup()
+        raise
+
+
+def _session_storage(command):
+    # 私有协议原帧是 JSON。只有当前事件源能注入这个受控的 Path 实例。
+    storage = command.get("_classifier_storage")
+    return storage if isinstance(storage, Path) else STORAGE
+
+
 def session_paths(command: dict) -> tuple[Path, Path]:
     """取得原生会话的独立 HOME 和只读 Mod 目录。@param command sender 的已认领提交。@return 两个目录。"""
     native_id = command["workspace"]["native_session_id"]
     identifier = UUID(native_id)
     if identifier.version != 4 or str(identifier) != native_id:
         raise ValueError("账号交互进程需要已登记的原生会话 UUID")
-    base = STORAGE / "tui-sessions"
+    base = _session_storage(command) / "tui-sessions"
     session = base / native_id
     home, mod = session / "home", session / "mod"
     for path in (base, session, home, mod, home / ".claude", home / "tmp"):
@@ -547,7 +571,7 @@ def launch_session(
                 "HOME": str(home), "TMPDIR": str(home / "tmp"), "PATH": "/usr/bin:/bin",
                 "SHELL": "/bin/bash", "LANG": "C.UTF-8", "TERM": "xterm-256color",
                 "ANTHROPIC_BASE_URL": url, **auth,
-            }, resume=resume, terminal_fd=terminal_fd, storage=STORAGE, program_fd=fd,
+            }, resume=resume, terminal_fd=terminal_fd, storage=_session_storage(command), program_fd=fd,
             inherited_fds=(*network_fds, *media_fds),
             initialize_profile=lambda work: _initialize_local_profile(config_dir, work),
             prepare_history=prepare_history, recover_incomplete_history=recover_incomplete_history,

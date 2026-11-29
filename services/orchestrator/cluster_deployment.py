@@ -333,7 +333,7 @@ class NodeDeployment:
             environment = {key: os.environ[key] for key in (
                 'V3_MAX_ACTIVE_ACCOUNTS', 'V3_ACCOUNT_CPUS', 'V3_ACCOUNT_CLI_CPUS', 'V3_ACCOUNT_SENDER_CPUS',
                 'V3_ACCOUNT_NETWORK_CPUS', 'V3_ACCOUNT_MEMORY', 'V3_ACCOUNT_SWAP', 'V3_NATIVE_SENDER_MEMORY',
-                'V3_NATIVE_CRIU', 'PER_ACCOUNT_CONCURRENCY') if key in os.environ}
+                'V3_NATIVE_CRIU', 'V3_TUI_MAX_CLI_PROCESSES', 'PER_ACCOUNT_CONCURRENCY') if key in os.environ}
             environment.update(V3_ROLE='node-control', V3_NODE_KEY=row['node_key'], V3_DEPLOYMENT_ID=self.deployment,
                 V3_RELEASE=self.release, V3_ACCOUNT_RELEASE=account_release, V3_ACCOUNT_IMAGE=self.account_image,
                 V3_NETWORK=network_name, V3_INTERNAL_TOKEN=token, BENCH_DATA='/data',

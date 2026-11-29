@@ -170,7 +170,8 @@ import type { ChoiceOption } from '@/components/ui/controls';
 - “原始 Session ID”列和详情概览优先显示根记录 `original_session_id`，缺省时显示 `derived_session_id` 并标记“网关派生”。两字段都缺失显示“未提供”。列表长值可省略，详情展示完整值，两处复制均使用当前展示字段的完整字符串。
   - 第二版呈现由 `RequestSessionId.vue` 统一：列表态 `code.fui-table-mono` + `button.request-copy`（12px 图标），缺失为 `span.request-missing`；详情态 `.request-session-full` 整行换行，缺失为普通「未提供」。复制按钮名称为「复制原始 / 派生 Session ID <值>」。
   - 「网关派生」为 `small.request-session-source`（`--ui-color-text-3`、小号字，样式在 `request-records.css`）。列表列较窄，标记按「主值下一行」放在 ID 下方（`.request-session` 有该标记时改为两列网格，ID 与复制按钮在首行）；详情与 ID 同行。原始值存在时不渲染标记。
-- “模型 / 转发方式”沿现有列显示“原生运行时 · 2.1.280”或“原有转发 · 2.1.293”，版本取 `last_attempt.profile_version`，缺失显示“未观测”。账号基础版本、客户端 UA 或配置默认值不作为实际尝试版本的替代来源。
+- “模型 / 转发方式”读取同次发送的 `context.kernel`。内核代码为 `cc`、`tui_v2`、`agy` 和历史 `legacy`。有 `context.kernel_version` 时追加版本。内核缺失或未知显示“转发方式未观测”。画像在详情展示独立证据。
+- 请求列表和详情以 `request.context.preprocessing.action` 展示“本地策略”或“透传”，并显示可识别的策略名称。V1 的可信内核响应或 V2 同次模型正文来源可展示“上游”。有透传决定且有真实响应时显示“透传至上游”。V2 输入守卫拒绝继续显示已知透传而无上游标签。
 - “Token（末次）”列下方及性能详情展示平均 TPS：`output_tokens * 1000 / duration_ms`，包含该次尝试首输出等待，一位小数并注明 token/s。仅 success、partial=false、有效非负安全整数输出 token 和有限正耗时时展示；真实零输出保留 0.0，缺失、处理中或不完整记录为“未观测”。列表与详情共用计算入口。
 - “Token（末次）”列同步展示缓存读与缓存写，分别读取`last_attempt.tokens.cache_read_tokens/cache_write_tokens`；真实0显示0，null或历史缺失显示“—”，性能详情沿同次尝试显示“未观测”。`verify_management_ui.py::verify_request_metadata`覆盖2400、0、null及缺失四种缓存写值，并保留Session ID、版本和TPS回归。
 - 时间列按浏览者时区显示日期时间，省略 IANA 时区后缀；详情保留时区与原始时间。窄屏继续保留核心列，其余信息由详情查看。
@@ -193,10 +194,11 @@ import type { ChoiceOption } from '@/components/ui/controls';
 ### 系统设置表单与草稿
 
 - `.settings-inline-note` 统一使用块级布局，链接与段落共享顶部分隔线和垂直间距；行内链接的顶部边框会覆盖上一行说明。`verify_session_policy_blocks_ui.py` 在390/1440/1920/2560px断言封禁记录链接的边框顶部不小于时长说明底部，避免仅检查 `text-decoration:none` 漏掉相邻元素覆盖。
-- 以现有 `Settings.vue::saveSettings` 的真实键集合核对完整性，按用途分组。保存载荷为 `fieldBindings` 全部键（`settingsSchema` 58 项加会话封禁 2 项，共 60，与页头「60 项配置」一致；第 58 项为请求记录的 `request_diagnostics_rejected_body`）；新增字段时同步 `verify_remaining_pages.py` 的计数断言。新增分组或换肤不能删除字段、访问预设或预热记录入口。
+- `Settings.vue::saveSettings` 读取受支持的 `fieldBindings`。当前完整后端提供 44 项，包含会话封禁的两项配置。页头与 `verify_remaining_pages.py` 同步计数。页面调整应保持设置的实际键、访问预设和预热记录入口。
+- Bootstrap 的模型选项模式和附加模型选项 JSON 已退役。系统设置的字段表、搜索和保存仅使用现行字段。`verify_remaining_pages.py` 在旧后端仍返回这两个键时检查搜索和保存。
 - 静态实现使用 `settingsFields` 定义控件与约束，`settingsSaved` / `settingsDraft` 分别维护已保存值和草稿。搜索、分类切换与页面往返保留草稿，保存栏显示全局待保存项数。
 - 所有设置提交值规整为字符串；数字清空保留空值并在保存时校验。非法字段定位到实际分类，搜索条件清空后让错误控件可见。
-- 依赖项禁用只阻止编辑，不清除已有值：Hello探测关闭后保留严格模式/TTL；后台分类为mock时保留身份注入开关，切回放行后恢复。
+- V1 额外空闲回收和 V2 满载等待工具回执回收分列。缺少 V2 有效键时显示“当前网关未提供此设置。”，禁用控件并从保存载荷省略。工具回执有效期单独说明。
 - 智能调度权重为0–10、最多一位小数，有效主权重总和大于0。新增额度重置、排队等待主系数默认0，5小时／周窗口权重默认1；两类窗口都为0时重置偏好关闭。旧模式选择与兼容排序权重退出页面及保存载荷，精度错误定位到对应字段。
 - 版本/UA/模型/JSON规则沿原业务校验；画像选择模式与版本变化保留原账号模式准入范围联动。访问预设只修改草稿，统一保存后生效。
 - 请求日志模式与请求记录页共享同一设置语义，历史请求的发生时模式保持冻结。

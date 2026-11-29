@@ -304,7 +304,6 @@ pub struct RequestProfile {
     pub code_triggers_beta_token: &'static str,
     pub mcp_servers_beta_token: &'static str,
     pub opus_default_max_tokens_model: &'static str,
-    pub message_body_order: MessageBodyOrderProfile,
 }
 
 impl RequestProfile {
@@ -395,14 +394,6 @@ pub enum HaikuTitleProfile {
     ClaudeCode21293,
 }
 
-/// 消息顶层字段顺序画像。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MessageBodyOrderProfile {
-    Legacy,
-    ClaudeCode21220,
-    ClaudeCode21293,
-}
-
 /// billing header 和 CCH 子画像。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BillingProfile {
@@ -460,8 +451,6 @@ pub struct EndpointProfile {
     pub header_profile: EndpointHeaderProfile,
     pub event_logging_path: &'static str,
     pub event_logging_legacy_path: &'static str,
-    pub bootstrap_cedar_basin: Option<&'static str>,
-    pub bootstrap_models: &'static [BootstrapModelProfile],
 }
 
 /// 后台端点 UA/beta 的已验证版本画像，不据版本号推导未观察行为。
@@ -486,23 +475,8 @@ impl EndpointProfile {
         }
     }
 
-    /// 按精确模型 ID 返回 bootstrap 子画像。
-    ///
-    /// @param model_id bootstrap query 中的模型 ID。
-    /// @return 当前版本声明该精确模型时返回子画像，否则返回 `None`。
-    pub fn bootstrap_model(&self, model_id: &str) -> Option<&BootstrapModelProfile> {
-        self.bootstrap_models
-            .iter()
-            .find(|profile| profile.model_id == model_id)
-    }
 }
 
-/// 单个精确模型的 bootstrap `cwk_cfg_key` 画像。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BootstrapModelProfile {
-    pub model_id: &'static str,
-    pub cwk_cfg_key: Option<&'static str>,
-}
 
 const MAIN_MODELS_2_1_280: [MainRequestProfile; 7] = [
     MainRequestProfile {
@@ -702,93 +676,15 @@ const ROLLBACK_REQUEST_PROFILE: RequestProfile = RequestProfile {
     code_triggers_beta_token: CODE_TRIGGERS_BETA_TOKEN,
     mcp_servers_beta_token: MCP_SERVERS_BETA_TOKEN,
     opus_default_max_tokens_model: "claude-opus-4-8",
-    message_body_order: MessageBodyOrderProfile::Legacy,
 };
 
 const CCH_PRESERVE_FALLBACK_MODELS_2_1_260: [&str; 1] = ["claude-fable-5-1"];
 const CCH_PRESERVE_FALLBACK_MODELS_2_1_257: [&str; 2] = ["claude-fable-5", "claude-fable-5-1"];
 
-const BOOTSTRAP_MODELS_2_1_260: [BootstrapModelProfile; 4] = [
-    BootstrapModelProfile {
-        model_id: "claude-opus-5",
-        cwk_cfg_key: Some("belladonna"),
-    },
-    BootstrapModelProfile {
-        model_id: "claude-sonnet-5",
-        cwk_cfg_key: Some("pewter"),
-    },
-    BootstrapModelProfile {
-        model_id: "claude-fable-5-1",
-        cwk_cfg_key: Some("sorrel"),
-    },
-    BootstrapModelProfile {
-        model_id: "claude-haiku-4-5-20251001",
-        cwk_cfg_key: None,
-    },
-];
 
-const BOOTSTRAP_MODELS_2_1_280: [BootstrapModelProfile; 7] = [
-    BootstrapModelProfile {
-        model_id: "claude-opus-5-5",
-        cwk_cfg_key: Some("saffron"),
-    },
-    BootstrapModelProfile {
-        model_id: "claude-sonnet-5",
-        cwk_cfg_key: Some("pewter"),
-    },
-    BootstrapModelProfile {
-        model_id: "claude-fable-5-1",
-        cwk_cfg_key: Some("sorrel"),
-    },
-    BootstrapModelProfile {
-        model_id: "claude-haiku-4-5-20251001",
-        cwk_cfg_key: None,
-    },
-    BootstrapModelProfile {
-        model_id: "claude-opus-4-8",
-        cwk_cfg_key: None,
-    },
-    BootstrapModelProfile {
-        model_id: "claude-sonnet-4-5",
-        cwk_cfg_key: None,
-    },
-    // 旧模型沿用最近一个已验证画像，避免管理员显式选择后丢失 bootstrap 映射。
-    BootstrapModelProfile {
-        model_id: "claude-opus-5",
-        cwk_cfg_key: Some("belladonna"),
-    },
-];
 
-const BOOTSTRAP_MODELS_2_1_257: [BootstrapModelProfile; 3] = [
-    BootstrapModelProfile {
-        model_id: "claude-opus-5",
-        cwk_cfg_key: Some("belladonna"),
-    },
-    BootstrapModelProfile {
-        model_id: "claude-fable-5",
-        cwk_cfg_key: Some("marigold"),
-    },
-    BootstrapModelProfile {
-        model_id: "claude-fable-5-1",
-        cwk_cfg_key: Some("sorrel"),
-    },
-];
 
-const BOOTSTRAP_MODELS_2_1_220: [BootstrapModelProfile; 2] = [
-    BootstrapModelProfile {
-        model_id: "claude-opus-5",
-        cwk_cfg_key: Some("belladonna"),
-    },
-    BootstrapModelProfile {
-        model_id: "claude-fable-5",
-        cwk_cfg_key: Some("marigold"),
-    },
-];
 
-const BOOTSTRAP_MODELS_ROLLBACK: [BootstrapModelProfile; 1] = [BootstrapModelProfile {
-    model_id: "claude-fable-5",
-    cwk_cfg_key: Some("marigold"),
-}];
 
 const MAIN_MODELS_2_1_293: [MainRequestProfile; 4] = [
     MainRequestProfile {
@@ -858,24 +754,6 @@ const FABLE_MODELS_2_1_293: [FableRequestProfile; 1] = [FableRequestProfile {
     default_max_tokens: 64_000,
     thinking_display: Some("updates"),
 }];
-const BOOTSTRAP_MODELS_2_1_293: [BootstrapModelProfile; 4] = [
-    BootstrapModelProfile {
-        model_id: "claude-opus-5-5",
-        cwk_cfg_key: Some("saffron"),
-    },
-    BootstrapModelProfile {
-        model_id: "claude-sonnet-5-5",
-        cwk_cfg_key: Some("cardamom"),
-    },
-    BootstrapModelProfile {
-        model_id: "claude-haiku-5-5",
-        cwk_cfg_key: Some("lovage"),
-    },
-    BootstrapModelProfile {
-        model_id: "claude-fable-5-1",
-        cwk_cfg_key: Some("sorrel"),
-    },
-];
 
 const PROFILE_2_1_293: ClaudeCodeProfile = ClaudeCodeProfile {
     key: "2.1.293",
@@ -908,7 +786,6 @@ const PROFILE_2_1_293: ClaudeCodeProfile = ClaudeCodeProfile {
         code_triggers_beta_token: CODE_TRIGGERS_BETA_TOKEN,
         mcp_servers_beta_token: MCP_SERVERS_BETA_TOKEN,
         opus_default_max_tokens_model: "claude-opus-5-5",
-        message_body_order: MessageBodyOrderProfile::ClaudeCode21293,
     },
     billing: BillingProfile {
         cc_version_algorithm: CcVersionAlgorithm::Sha256TextPositions,
@@ -923,8 +800,6 @@ const PROFILE_2_1_293: ClaudeCodeProfile = ClaudeCodeProfile {
     endpoints: EndpointProfile {
         event_logging_path: EVENT_LOGGING_V2_PATH,
         event_logging_legacy_path: EVENT_LOGGING_LEGACY_PATH,
-        bootstrap_cedar_basin: Some("2027-08-31"),
-        bootstrap_models: &BOOTSTRAP_MODELS_2_1_293,
         header_profile: EndpointHeaderProfile::ClaudeCode21293,
     },
 };
@@ -960,7 +835,6 @@ const PROFILE_2_1_280: ClaudeCodeProfile = ClaudeCodeProfile {
         code_triggers_beta_token: CODE_TRIGGERS_BETA_TOKEN,
         mcp_servers_beta_token: MCP_SERVERS_BETA_TOKEN,
         opus_default_max_tokens_model: "claude-opus-5-5",
-        message_body_order: MessageBodyOrderProfile::ClaudeCode21220,
     },
     billing: BillingProfile {
         cc_version_algorithm: CcVersionAlgorithm::Sha256TextPositions,
@@ -975,8 +849,6 @@ const PROFILE_2_1_280: ClaudeCodeProfile = ClaudeCodeProfile {
     endpoints: EndpointProfile {
         event_logging_path: EVENT_LOGGING_V2_PATH,
         event_logging_legacy_path: EVENT_LOGGING_LEGACY_PATH,
-        bootstrap_cedar_basin: Some("2027-08-31"),
-        bootstrap_models: &BOOTSTRAP_MODELS_2_1_280,
         header_profile: EndpointHeaderProfile::ClaudeCode21280,
     },
 };
@@ -1012,7 +884,6 @@ const PROFILE_2_1_260: ClaudeCodeProfile = ClaudeCodeProfile {
         code_triggers_beta_token: CODE_TRIGGERS_BETA_TOKEN,
         mcp_servers_beta_token: MCP_SERVERS_BETA_TOKEN,
         opus_default_max_tokens_model: "claude-opus-5",
-        message_body_order: MessageBodyOrderProfile::ClaudeCode21220,
     },
     billing: BillingProfile {
         cc_version_algorithm: CcVersionAlgorithm::Sha256TextPositions,
@@ -1029,8 +900,6 @@ const PROFILE_2_1_260: ClaudeCodeProfile = ClaudeCodeProfile {
     endpoints: EndpointProfile {
         event_logging_path: EVENT_LOGGING_V2_PATH,
         event_logging_legacy_path: EVENT_LOGGING_LEGACY_PATH,
-        bootstrap_cedar_basin: Some("2027-08-31"),
-        bootstrap_models: &BOOTSTRAP_MODELS_2_1_260,
         header_profile: EndpointHeaderProfile::ClaudeCode21257,
     },
 };
@@ -1066,7 +935,6 @@ const PROFILE_2_1_257: ClaudeCodeProfile = ClaudeCodeProfile {
         code_triggers_beta_token: CODE_TRIGGERS_BETA_TOKEN,
         mcp_servers_beta_token: MCP_SERVERS_BETA_TOKEN,
         opus_default_max_tokens_model: "claude-opus-5",
-        message_body_order: MessageBodyOrderProfile::ClaudeCode21220,
     },
     billing: BillingProfile {
         cc_version_algorithm: CcVersionAlgorithm::Sha256TextPositions,
@@ -1083,8 +951,6 @@ const PROFILE_2_1_257: ClaudeCodeProfile = ClaudeCodeProfile {
     endpoints: EndpointProfile {
         event_logging_path: EVENT_LOGGING_V2_PATH,
         event_logging_legacy_path: EVENT_LOGGING_LEGACY_PATH,
-        bootstrap_cedar_basin: Some("2027-08-31"),
-        bootstrap_models: &BOOTSTRAP_MODELS_2_1_257,
         header_profile: EndpointHeaderProfile::ClaudeCode21257,
     },
 };
@@ -1120,7 +986,6 @@ const PROFILE_2_1_220: ClaudeCodeProfile = ClaudeCodeProfile {
         code_triggers_beta_token: CODE_TRIGGERS_BETA_TOKEN,
         mcp_servers_beta_token: MCP_SERVERS_BETA_TOKEN,
         opus_default_max_tokens_model: "claude-opus-5",
-        message_body_order: MessageBodyOrderProfile::ClaudeCode21220,
     },
     billing: BillingProfile {
         cc_version_algorithm: CcVersionAlgorithm::Sha256TextPositions,
@@ -1135,8 +1000,6 @@ const PROFILE_2_1_220: ClaudeCodeProfile = ClaudeCodeProfile {
     endpoints: EndpointProfile {
         event_logging_path: EVENT_LOGGING_V2_PATH,
         event_logging_legacy_path: EVENT_LOGGING_LEGACY_PATH,
-        bootstrap_cedar_basin: Some("2026-08-31"),
-        bootstrap_models: &BOOTSTRAP_MODELS_2_1_220,
         header_profile: EndpointHeaderProfile::Legacy,
     },
 };
@@ -1168,8 +1031,6 @@ const PROFILE_2_1_185: ClaudeCodeProfile = ClaudeCodeProfile {
     endpoints: EndpointProfile {
         event_logging_path: EVENT_LOGGING_V2_PATH,
         event_logging_legacy_path: EVENT_LOGGING_LEGACY_PATH,
-        bootstrap_cedar_basin: None,
-        bootstrap_models: &BOOTSTRAP_MODELS_ROLLBACK,
         header_profile: EndpointHeaderProfile::Legacy,
     },
 };
@@ -1201,8 +1062,6 @@ const PROFILE_2_1_195: ClaudeCodeProfile = ClaudeCodeProfile {
     endpoints: EndpointProfile {
         event_logging_path: EVENT_LOGGING_V2_PATH,
         event_logging_legacy_path: EVENT_LOGGING_LEGACY_PATH,
-        bootstrap_cedar_basin: None,
-        bootstrap_models: &BOOTSTRAP_MODELS_ROLLBACK,
         header_profile: EndpointHeaderProfile::Legacy,
     },
 };
@@ -1234,8 +1093,6 @@ const PROFILE_2_1_187: ClaudeCodeProfile = ClaudeCodeProfile {
     endpoints: EndpointProfile {
         event_logging_path: EVENT_LOGGING_V2_PATH,
         event_logging_legacy_path: EVENT_LOGGING_LEGACY_PATH,
-        bootstrap_cedar_basin: None,
-        bootstrap_models: &BOOTSTRAP_MODELS_ROLLBACK,
         header_profile: EndpointHeaderProfile::Legacy,
     },
 };
@@ -1267,8 +1124,6 @@ const PROFILE_2_1_173: ClaudeCodeProfile = ClaudeCodeProfile {
     endpoints: EndpointProfile {
         event_logging_path: EVENT_LOGGING_V2_PATH,
         event_logging_legacy_path: EVENT_LOGGING_LEGACY_PATH,
-        bootstrap_cedar_basin: None,
-        bootstrap_models: &BOOTSTRAP_MODELS_ROLLBACK,
         header_profile: EndpointHeaderProfile::Legacy,
     },
 };
@@ -1300,8 +1155,6 @@ const PROFILE_2_1_197: ClaudeCodeProfile = ClaudeCodeProfile {
     endpoints: EndpointProfile {
         event_logging_path: EVENT_LOGGING_V2_PATH,
         event_logging_legacy_path: EVENT_LOGGING_LEGACY_PATH,
-        bootstrap_cedar_basin: None,
-        bootstrap_models: &BOOTSTRAP_MODELS_ROLLBACK,
         header_profile: EndpointHeaderProfile::Legacy,
     },
 };
@@ -1650,14 +1503,6 @@ mod tests {
                 .default_max_tokens,
             128_000
         );
-        assert_eq!(
-            current
-                .endpoints
-                .bootstrap_model("claude-opus-5-5")
-                .unwrap()
-                .cwk_cfg_key,
-            Some("saffron")
-        );
         assert_eq!(current.telemetry.default_model, "claude-opus-5-5");
 
         let previous = profile_for_key("2.1.260").unwrap();
@@ -1680,14 +1525,6 @@ mod tests {
                 .unwrap()
                 .fallback,
             FableFallbackProfile::Default
-        );
-        assert_eq!(
-            previous
-                .endpoints
-                .bootstrap_model("claude-fable-5")
-                .unwrap()
-                .cwk_cfg_key,
-            Some("marigold")
         );
 
         let previous = profile_for_key("2.1.220").unwrap();

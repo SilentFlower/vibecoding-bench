@@ -113,6 +113,56 @@ function rejectionLabel(reason?: string | null): string {
     credentials: '账号凭据检查失败', runtime_prepare: '运行环境准备失败',
     gateway: '网关本地处理失败' } as Record<string, string>)[reason ?? ''] ?? reason ?? '具体拒绝原因未记录';
 }
+/** 显示本次发送观察到的内核。@param attempt 发送尝试。@return 方式及已观测的内核版本。 */
+function forwardingLabel(attempt?: DiagnosticAttempt | null): string {
+  const kernel = attempt?.context?.kernel;
+  const labels: Record<string, string> = {
+    cc: '原生运行时 V1',
+    tui_v2: '交互运行时 V2',
+    agy: 'AGY 原生运行时',
+    legacy: '旧版 HTTP 转发',
+  };
+  const label = kernel && Object.hasOwn(labels, kernel) ? labels[kernel] : undefined;
+  if (!label) return '转发方式未观测';
+  const version = attempt?.context?.kernel_version;
+  return version ? `${label} · ${version}` : label;
+}
+
+/** 展示网关设置决策及已经记录的上游响应。@param request 根请求。@param attempt 同次请求的末次尝试。@return 可观测的处理方式。 */
+function processingLabel(request: DiagnosticRequest, attempt = request.last_attempt): string | null {
+  const decision = request.context?.preprocessing;
+  const observed = attempt?.context;
+  const upstream = attempt?.status_code != null
+    && attempt.outcome !== 'local_rejected'
+    && (observed?.kernel === 'cc' || (observed?.kernel === 'tui_v2'
+      && (observed.tui_model_response_received ?? (
+        observed.tui_body_source != null
+        || (attempt.outcome === 'upstream_rejected'
+          && (request.attempt_count ?? 1) === 1
+          && (request.context?.tui_confirmed_model_responses ?? 0) > 0)
+      ))));
+  if (!decision) return upstream ? '上游' : null;
+  if (decision.action !== 'local_policy' && decision.action !== 'passthrough') {
+    return upstream ? '上游' : null;
+  }
+
+  const policies: Record<string, string> = {
+    text_title: '标题 / Warmup',
+    json_title: '标题',
+    suggestion: '输入建议',
+    haiku_probe: 'Haiku 探针',
+    assistant_prefill: 'Assistant prefill',
+    cli_bg_status: '后台状态分类',
+    auto_mode_classifier_stage1: 'Auto Mode 第一阶段',
+    auto_mode_classifier_stage2: 'Auto Mode 第二阶段',
+    session_policy_block: '会话策略封禁',
+    system_role: 'System role',
+  };
+  const policy = Object.hasOwn(policies, decision.policy) ? policies[decision.policy] : null;
+  const action = decision.action === 'local_policy' ? '本地策略' : upstream ? '透传至上游' : '透传';
+  return policy ? `${action} · ${policy}` : action;
+}
+
 /** 计算完整成功尝试的平均输出速率。@param attempt 实际尝试摘要。@return 一位小数的 token/s 或未观测。 */
 function averageTps(attempt?: DiagnosticAttempt | null): string {
   const tokens = attempt?.tokens?.output_tokens;
@@ -434,7 +484,11 @@ onUnmounted(() => { mounted = false; listGeneration++; detailGeneration++; listC
           <TableRow v-for="row in rows" :key="row.request_id">
             <TableCell><time class="fui-table-num" :datetime="row.started_at">{{ formatLocalTime(row.started_at, false) }}</time><span class="fui-table-sub request-id"><code class="fui-table-mono">{{ row.request_id.slice(0,8) }}…</code><button type="button" class="request-copy" :aria-label="`复制请求 ${row.request_id}`" @click="copy(row.request_id,$event)"><Copy :size="12" /></button><Badge as="span" variant="secondary">{{ row.log_mode || '模式未知' }}</Badge></span></TableCell>
             <TableCell class="request-account-cell"><div class="request-account-identity"><InfoTooltip :label="`查看账号资料 ${row.account_name?.trim() || row.account_email?.trim() || accountLabel(row)}`"><template #trigger><strong class="request-account-name">{{ row.account_name?.trim() || row.account_email?.trim() || accountLabel(row) }}</strong></template><p>{{ row.account_name?.trim() || row.account_email?.trim() || accountLabel(row) }}</p><p v-if="row.account_email?.trim() && row.account_email.trim() !== row.account_name?.trim()">{{ row.account_email }}</p></InfoTooltip></div><span class="fui-table-sub request-account-meta"><PlatformBadge :platform="row.context?.platform" /><ExecutionNodeBadge compact :node="row.last_attempt?.execution_location" :empty-label="row.attempt_count===0 && !tuiSubmissionUnknown(row) ? '无执行尝试' : '节点未观测'" /></span></TableCell>
-            <TableCell class="request-extra">{{ row.last_attempt?.parameters?.model || row.last_attempt?.response_model || '未观测' }}<span class="fui-table-sub request-forwarding">{{ row.last_attempt?.context?.kernel === 'agy' ? 'AGY 原生运行时' : row.last_attempt?.profile_selection?.includes('native') ? '原生运行时' : row.last_attempt ? '原有转发' : '转发方式未观测' }} · {{ row.last_attempt?.profile_version || '未观测' }}</span></TableCell>
+            <TableCell class="request-extra">
+              {{ row.last_attempt?.parameters?.model || row.last_attempt?.response_model || '未观测' }}
+              <span class="fui-table-sub request-forwarding">{{ forwardingLabel(row.last_attempt) }}</span>
+              <span v-if="processingLabel(row)" class="fui-table-sub request-processing">{{ processingLabel(row) }}</span>
+            </TableCell>
             <TableCell><button type="button" class="request-result-button" @click="open(row,$event)"><Badge as="span" :variant="outcomeVariant(row.outcome)" dot>{{ requestOutcomeLabel(row) }}</Badge><code class="fui-table-mono request-status-code">{{ requestStatusLabel(row) }}</code></button></TableCell>
             <TableCell class="request-extra"><strong class="fui-table-strong fui-table-num">{{ milliseconds(elapsed(row)) }}</strong><span class="fui-table-sub">首输出 {{ milliseconds(row.last_attempt?.first_output_ms) }}</span></TableCell>
             <TableCell class="request-extra"><span class="fui-table-num">{{ row.last_attempt?.tokens?.input_tokens?.toLocaleString() ?? '—' }} / {{ row.last_attempt?.tokens?.output_tokens?.toLocaleString() ?? '—' }}</span><span class="fui-table-sub fui-table-num">缓存读 {{ row.last_attempt?.tokens?.cache_read_tokens?.toLocaleString() ?? '—' }} · <span data-cache-write>缓存写 {{ row.last_attempt?.tokens?.cache_write_tokens?.toLocaleString() ?? '—' }}</span></span><span class="fui-table-sub fui-table-num" data-average-tps :title="tpsDescription">平均 TPS {{ averageTps(row.last_attempt) }}</span></TableCell>
@@ -461,6 +515,9 @@ onUnmounted(() => { mounted = false; listGeneration++; detailGeneration++; listC
           <NoticeStrip v-if="rejectionEvidence" tone="danger" class="request-error-explanation"><AlertCircle /><span><strong>{{ rejectionLabel(rejectionEvidence.reason) }}</strong> · 本次在上游发送前拒绝。入口采集状态：{{ captureLabel(rejectionEvidence.capture_status) }}<template v-if="selected.context?.input_rejection_field"> · <code>{{ selected.context.input_rejection_field }}</code></template></span><template #end><Button type="button" variant="outline" size="sm" :disabled="detailLoading" @click="inspect()">查看入站请求</Button></template></NoticeStrip>
           <NoticeStrip v-else-if="selected.context?.input_rejection_reason && !tuiSubmissionUnknown(selected)" tone="danger" class="request-error-explanation"><AlertCircle /><span><strong>请求在上游发送前被拒绝</strong> · <code>{{ selected.context.input_rejection_reason }}</code><template v-if="selected.context.input_rejection_field"> · <code>{{ selected.context.input_rejection_field }}</code></template></span><template v-if="currentAttempt && canInspect(currentAttempt)" #end><Button type="button" variant="outline" size="sm" :disabled="detailLoading" @click="inspect(currentAttempt)">查看入站请求</Button></template></NoticeStrip>
           <dl class="request-definitions"><dt>开始时间</dt><dd :title="selected.started_at">{{ formatLocalTime(selected.started_at) }}</dd><dt>结束时间</dt><dd :title="selected.finished_at ?? undefined">{{ formatLocalTime(selected.finished_at) }}</dd><dt>原始 Session ID</dt><dd><RequestSessionId :request="selected" full @copy="copy" /></dd><dt>账号平台</dt><dd>{{ platformLabel(selected.context?.platform) }}</dd><dt>入口协议</dt><dd>{{ selected.context?.entry_protocol ?? '历史未记录' }}</dd><dt>请求模型</dt><dd>{{ selected.context?.requested_model ?? '历史未记录' }}</dd><dt>响应关联 ID</dt><dd><code>{{ selected.response_request_id ?? '未观测' }}</code></dd><dt>发生时日志</dt><dd>{{ selected.log_mode || '历史模式未知' }}</dd><dt>已记录尝试次数</dt><dd>{{ selected.attempt_count }}</dd>
+            <template v-if="processingLabel(selected, attempts.at(-1) ?? selected.last_attempt)">
+              <dt>处理方式</dt><dd>{{ processingLabel(selected, attempts.at(-1) ?? selected.last_attempt) }}</dd>
+            </template>
             <template v-if="selected.context?.tui_reservation_id || selected.context?.tui_confirmed_model_responses != null || tuiSubmissionUnknown(selected)">
               <dt>已确认模型响应数</dt><dd>{{ selected.context?.tui_confirmed_model_responses ?? '未观测' }}</dd>
             </template><template v-if="selected.context?.tui_reservation_id"><dt>发送器预留 ID</dt><dd><code>{{ selected.context.tui_reservation_id }}</code></dd></template><dt>末次执行节点</dt><dd><ExecutionNodeBadge compact :node="latestExecution" :empty-label="selected.status_code != null && selected.attempt_count===0 && !tuiSubmissionUnknown(selected) ? '无执行尝试' : '节点未观测'" /></dd><dt>显示时区</dt><dd>{{ Intl.DateTimeFormat().resolvedOptions().timeZone }}</dd></dl>
@@ -471,7 +528,7 @@ onUnmounted(() => { mounted = false; listGeneration++; detailGeneration++; listC
         </template>
         <template v-else-if="activeTab === 'chain'">
           <div class="request-chain-heading"><h3>请求处理链路</h3><p>按实际提交顺序展示，每次尝试保留自己的账号与结果。</p></div>
-          <article v-for="attempt in attempts" :key="attempt.attempt_id" class="request-chain-card"><header><span class="request-attempt-icon">{{ attempt.ordinal }}</span><div><h3>{{ attempt.account_name || attempt.account_email || accountLabel(attempt) }}</h3><p>{{ attempt.account_email || '暂无账号邮箱' }}</p></div><span class="request-detail-outcome"><Badge as="span" :variant="outcomeVariant(attempt.outcome)" dot>{{ outcomeLabel(attempt.outcome) }}</Badge><code class="fui-table-mono">{{ attempt.status_code ?? '未观测' }}</code></span></header><dl class="request-definitions"><dt>执行节点</dt><dd><ExecutionNodeBadge compact :node="attempt.execution_location" /></dd><dt v-if="attempt.execution_location">环境代次</dt><dd v-if="attempt.execution_location">{{ attempt.execution_location.environment_id }} · {{ attempt.execution_location.generation }}</dd><dt>转发方式</dt><dd>{{ attempt.profile_selection }}</dd><dt>画像版本</dt><dd>{{ attempt.profile_version ?? '未观测' }}</dd><dt>上游模型</dt><dd>{{ attempt.response_model ?? '未观测' }}</dd><dt>上游请求 ID</dt><dd>{{ attempt.upstream_request_id ?? '未观测' }}</dd><dt>重试原因</dt><dd>{{ attempt.retry_reason ?? '未记录重试' }}</dd><dt>错误阶段</dt><dd>{{ attempt.error_stage ?? '未记录错误阶段' }}</dd><dt>账号平台 / 内核</dt><dd>{{ platformLabel(attempt.context?.platform) }} · {{ attempt.context?.kernel ?? '历史未记录' }} {{ attempt.context?.kernel_version ?? '' }}</dd><template v-if="attempt.context?.kernel === 'tui_v2'"><dt>模型请求正文来源</dt><dd>{{ attempt.context.tui_body_source === 'interactive_cli' ? '交互 CLI' : attempt.context.tui_body_source === 'account_sender' ? '账号发送器' : '未观测' }}</dd>
+          <article v-for="attempt in attempts" :key="attempt.attempt_id" class="request-chain-card"><header><span class="request-attempt-icon">{{ attempt.ordinal }}</span><div><h3>{{ attempt.account_name || attempt.account_email || accountLabel(attempt) }}</h3><p>{{ attempt.account_email || '暂无账号邮箱' }}</p></div><span class="request-detail-outcome"><Badge as="span" :variant="outcomeVariant(attempt.outcome)" dot>{{ outcomeLabel(attempt.outcome) }}</Badge><code class="fui-table-mono">{{ attempt.status_code ?? '未观测' }}</code></span></header><dl class="request-definitions"><dt>执行节点</dt><dd><ExecutionNodeBadge compact :node="attempt.execution_location" /></dd><dt v-if="attempt.execution_location">环境代次</dt><dd v-if="attempt.execution_location">{{ attempt.execution_location.environment_id }} · {{ attempt.execution_location.generation }}</dd><dt>转发方式</dt><dd>{{ forwardingLabel(attempt) }}</dd><dt>画像来源</dt><dd>{{ attempt.profile_selection || '未观测' }}</dd><dt>画像版本</dt><dd>{{ attempt.profile_version ?? '未观测' }}</dd><dt>上游模型</dt><dd>{{ attempt.response_model ?? '未观测' }}</dd><dt>上游请求 ID</dt><dd>{{ attempt.upstream_request_id ?? '未观测' }}</dd><dt>重试原因</dt><dd>{{ attempt.retry_reason ?? '未记录重试' }}</dd><dt>错误阶段</dt><dd>{{ attempt.error_stage ?? '未记录错误阶段' }}</dd><dt>账号平台</dt><dd>{{ platformLabel(attempt.context?.platform) }}</dd><template v-if="attempt.context?.kernel === 'tui_v2'"><dt>模型请求正文来源</dt><dd>{{ attempt.context.tui_body_source === 'interactive_cli' ? '交互 CLI' : attempt.context.tui_body_source === 'account_sender' ? '账号发送器' : '未观测' }}</dd>
             <dt>会话来源</dt><dd>{{ attempt.context.tui_session_origin ? tuiSessionOrigins[attempt.context.tui_session_origin] ?? '未观测' : '未观测' }}</dd>
             <dt>顶层业务指令落点</dt><dd>{{ attempt.context.tui_instruction_location === 'system' ? '系统提示词' : attempt.context.tui_instruction_location === 'user_reminder' ? '用户提醒' : '未观测' }}</dd>
           </template><dt>实际提交模型</dt><dd>{{ attempt.context?.submitted_model ?? '历史未记录' }}</dd><dt>凭据代次</dt><dd>{{ attempt.context?.credential_generation ?? '未观测' }}</dd><dt>工作进程</dt><dd>{{ attempt.context?.worker_id ?? '未观测' }}</dd><dt>原生会话</dt><dd>{{ attempt.context?.conversation_id ?? '未观测' }}</dd><dt>原生控制收口</dt><dd>{{ ({completed:'已收口',cancelled:'已取消',error:'收口异常'} as Record<string,string>)[attempt.context?.control_state ?? ''] ?? '未观测' }} · {{ formatLocalTime(attempt.context?.control_observed_at) }}<span v-if="attempt.context?.control_error_code"> · <code>{{ attempt.context.control_error_code }}</code></span><span v-if="attempt.context?.control_recovery"> · 恢复判定 <code>{{ attempt.context.control_recovery }}</code></span><span v-if="attempt.context?.observed_control_http_status != null"> · 控制 HTTP {{ attempt.context.observed_control_http_status }}</span><span v-if="attempt.context?.control_error_detail === 'unexpected_eof'"> · 响应读取中断</span></dd><template v-if="attempt.context?.native_receive_ended != null"><dt>原生流状态</dt><dd>{{ attempt.context.native_receive_ended ? '接收已结束' : '接收未结束' }} · {{ attempt.context.native_source_terminal ? '已收到模型终态' : '未收到模型终态' }}</dd></template><template v-if="attempt.context?.tool_continuation_path"><dt>工具续轮</dt><dd>{{ agyToolContinuationLabels[attempt.context.tool_continuation_mode ?? ''] ?? '未观测' }} → {{ agyToolContinuationLabels[attempt.context.tool_continuation_path] ?? '未观测' }}<span v-if="attempt.context.tool_continuation_reason === 'original_closed'"> · 原工具轮已确认关闭</span><span v-else-if="attempt.context.tool_continuation_reason === 'web_search'"> · 沿用 WebSearch 回调</span></dd></template><dt>系统提示词转换</dt><dd>{{ policyLabel(attempt) }}</dd><dt v-if="attempt.context?.system_prompt_policy">规则 / 来源</dt><dd v-if="attempt.context?.system_prompt_policy">{{ attempt.context.system_prompt_policy.rule_version }} · {{ attempt.context.system_prompt_policy.source ?? '未观测' }}</dd><template v-if="attempt.context?.tool_turn"><dt>工具最近观测</dt><dd>{{ ({waiting:'等待结果',completed:'已收口',cancelled:'已取消',error:'收口异常',continuation:'后续HTTP'} as Record<string,string>)[attempt.context.tool_turn.state] ?? '未观测' }} · {{ formatLocalTime(attempt.context.tool_turn.observed_at) }}</dd><dt>前驱HTTP请求</dt><dd>{{ attempt.context.tool_turn.continuation_of_request_id ?? '首轮' }}</dd></template><dt>真实会话摘要</dt><dd>{{ attempt.sessions?.real_session_hash ?? '未观测' }}</dd><dt>上游会话摘要</dt><dd>{{ attempt.sessions?.upstream_session_hash ?? '未观测' }}</dd></dl></article>

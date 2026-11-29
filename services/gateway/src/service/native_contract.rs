@@ -33,6 +33,18 @@ pub(crate) fn validate_idle_timeout(seconds: u64) -> Result<u64, AppError> {
     Ok(seconds)
 }
 
+/// V2 满载时收起等待进程的管理员设置键及默认秒数。
+pub(crate) const TUI_V2_PRESSURE_RECLAIM_SETTING: &str = "tui_v2_pressure_reclaim_secs";
+pub(crate) const DEFAULT_TUI_V2_PRESSURE_RECLAIM_SECS: u64 = 60;
+
+/// 解析 V2 压力回收阈值。@param raw 已认证配置或内部头。@return 合法秒数。
+pub(crate) fn parse_tui_pressure_reclaim_secs(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok().filter(|value| (30..=3600).contains(value))
+}
+
 /// 原生源版本的报文与历史诊断标识，缺省为 293。
 #[derive(
     Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash, PartialOrd, Ord,

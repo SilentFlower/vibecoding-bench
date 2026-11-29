@@ -4,7 +4,7 @@ use tokio::sync::Mutex;
 
 use crate::error::AppError;
 use crate::store::cache::{
-    CacheStore, RpmAcquire, SessionHelloProbeState, UpstreamSessionPoolAction,
+    CacheStore, RpmAcquire, UpstreamSessionPoolAction,
     UpstreamSessionPoolResolve, UpstreamSessionPoolStatus, UpstreamSessionRefreshPolicy,
     stable_upstream_session_hash,
 };
@@ -24,36 +24,6 @@ struct RpmEntry {
     expires_at: tokio::time::Instant,
 }
 
-struct SessionHelloProbeEntry {
-    state: SessionHelloProbeState,
-    expires_at: tokio::time::Instant,
-}
-
-const SESSION_HELLO_PROBE_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
-
-struct SessionHelloProbeEntries {
-    values: HashMap<String, SessionHelloProbeEntry>,
-    next_cleanup_at: tokio::time::Instant,
-}
-
-impl SessionHelloProbeEntries {
-    fn new() -> Self {
-        Self {
-            values: HashMap::new(),
-            next_cleanup_at: tokio::time::Instant::now() + SESSION_HELLO_PROBE_CLEANUP_INTERVAL,
-        }
-    }
-
-    fn cleanup_expired_if_due(&mut self, now: tokio::time::Instant) {
-        if now < self.next_cleanup_at {
-            return;
-        }
-        // 新 session 持续涌入时不能只清理当前访问键；低频全量扫描兼顾内存上界和请求成本。
-        self.values.retain(|_, entry| now <= entry.expires_at);
-        self.next_cleanup_at = now + SESSION_HELLO_PROBE_CLEANUP_INTERVAL;
-    }
-}
-
 #[derive(Default)]
 struct UpstreamSessionPoolState {
     members: HashMap<String, i64>,
@@ -71,7 +41,6 @@ pub struct MemoryStore {
     locks: Mutex<HashMap<String, LockEntry>>,
     rpm: Mutex<HashMap<String, RpmEntry>>,
     upstream_session_pools: Mutex<HashMap<i64, UpstreamSessionPoolState>>,
-    session_hello_probes: Mutex<SessionHelloProbeEntries>,
 }
 
 impl MemoryStore {
@@ -82,7 +51,6 @@ impl MemoryStore {
             locks: Mutex::new(HashMap::new()),
             rpm: Mutex::new(HashMap::new()),
             upstream_session_pools: Mutex::new(HashMap::new()),
-            session_hello_probes: Mutex::new(SessionHelloProbeEntries::new()),
         }
     }
 }
@@ -373,46 +341,6 @@ impl CacheStore for MemoryStore {
         })
     }
 
-    async fn get_session_hello_probe_state(
-        &self,
-        key: &str,
-        success_ttl: Duration,
-    ) -> Result<Option<SessionHelloProbeState>, AppError> {
-        let mut probes = self.session_hello_probes.lock().await;
-        let now = tokio::time::Instant::now();
-        probes.cleanup_expired_if_due(now);
-        let Some(entry) = probes.values.get_mut(key) else {
-            return Ok(None);
-        };
-        if now > entry.expires_at {
-            probes.values.remove(key);
-            return Ok(None);
-        }
-        if entry.state == SessionHelloProbeState::Success {
-            entry.expires_at = now + success_ttl;
-        }
-        Ok(Some(entry.state))
-    }
-
-    async fn set_session_hello_probe_state(
-        &self,
-        key: &str,
-        state: SessionHelloProbeState,
-        ttl: Duration,
-    ) -> Result<(), AppError> {
-        let mut probes = self.session_hello_probes.lock().await;
-        let now = tokio::time::Instant::now();
-        probes.cleanup_expired_if_due(now);
-        probes.values.insert(
-            key.to_string(),
-            SessionHelloProbeEntry {
-                state,
-                expires_at: now + ttl,
-            },
-        );
-        Ok(())
-    }
-
     async fn acquire_lock(&self, key: &str, owner: &str, ttl: Duration) -> Result<bool, AppError> {
         let mut locks = self.locks.lock().await;
         let now = tokio::time::Instant::now();
@@ -444,92 +372,6 @@ impl CacheStore for MemoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn session_hello_probe_success_renews_but_failure_does_not() {
-        let store = MemoryStore::new();
-        let success_key = "probe-success";
-        let failure_key = "probe-failure";
-        store
-            .set_session_hello_probe_state(
-                success_key,
-                SessionHelloProbeState::Success,
-                Duration::from_millis(40),
-            )
-            .await
-            .expect("写入成功状态");
-        store
-            .set_session_hello_probe_state(
-                failure_key,
-                SessionHelloProbeState::Failure,
-                Duration::from_millis(40),
-            )
-            .await
-            .expect("写入失败状态");
-
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        assert_eq!(
-            store
-                .get_session_hello_probe_state(success_key, Duration::from_millis(60))
-                .await
-                .expect("读取成功状态"),
-            Some(SessionHelloProbeState::Success)
-        );
-        assert_eq!(
-            store
-                .get_session_hello_probe_state(failure_key, Duration::from_millis(60))
-                .await
-                .expect("读取失败状态"),
-            Some(SessionHelloProbeState::Failure)
-        );
-
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(
-            store
-                .get_session_hello_probe_state(success_key, Duration::from_millis(60))
-                .await
-                .expect("再次读取成功状态"),
-            Some(SessionHelloProbeState::Success)
-        );
-        assert_eq!(
-            store
-                .get_session_hello_probe_state(failure_key, Duration::from_millis(60))
-                .await
-                .expect("再次读取失败状态"),
-            None
-        );
-    }
-
-    #[tokio::test]
-    async fn session_hello_probe_periodic_cleanup_removes_unvisited_expired_entries() {
-        let store = MemoryStore::new();
-        store
-            .set_session_hello_probe_state(
-                "expired-unvisited",
-                SessionHelloProbeState::Failure,
-                Duration::from_millis(1),
-            )
-            .await
-            .expect("写入待清理状态");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        {
-            let mut probes = store.session_hello_probes.lock().await;
-            probes.next_cleanup_at = tokio::time::Instant::now();
-        }
-
-        store
-            .set_session_hello_probe_state(
-                "fresh",
-                SessionHelloProbeState::Success,
-                Duration::from_secs(60),
-            )
-            .await
-            .expect("写入新状态并触发清理");
-
-        let probes = store.session_hello_probes.lock().await;
-        assert!(!probes.values.contains_key("expired-unvisited"));
-        assert!(probes.values.contains_key("fresh"));
-    }
 
     #[tokio::test]
     async fn upstream_session_pool_caps_and_maps_stably() {

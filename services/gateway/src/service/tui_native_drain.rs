@@ -1488,7 +1488,7 @@ mod tests {
         });
         let source = Response::new(Body::from("原回复"));
         let mut slow = writer
-            .publish(source, None, delivery, None, None)
+            .publish(source, None, Some(delivery), None, None)
             .await
             .unwrap()
             .into_body();
@@ -1549,7 +1549,7 @@ mod tests {
                 .publish(
                     Response::new(source),
                     Some(InferenceCutover::new(watch)),
-                    delivery,
+                    Some(delivery),
                     None,
                     None,
                 )

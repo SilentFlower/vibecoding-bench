@@ -22,10 +22,6 @@ use crate::service::gateway::{
     parse_fable_weekly_usage_limit_percent, request_slot_units, response_content_codings,
 };
 use crate::service::native_contract::{NativeSourceVersion, NativeSubmission};
-use crate::service::rewriter::{
-    CacheControlTtlRewrite, ClientType, EnvPassthrough, MessageCacheControlRewrite, Rewriter,
-    ordered_anthropic_headers,
-};
 use crate::service::runtime_transport::{self, PreparedRequest, TuiBodyPolicy, TuiMessagesInput};
 use crate::service::system_update;
 use crate::service::tui_backend::{self, TUI_V2, TuiRequestRoute};
@@ -36,7 +32,7 @@ use crate::service::version_profile::tls_profile_for_account;
 use crate::store::prime_log_store::{PrimeLogEntry, PrimeLogStore};
 use crate::store::settings_store::{
     DEFAULT_FABLE_STICKY_QUOTA_FALLBACK_ENABLED, DEFAULT_FABLE_WEEKLY_USAGE_LIMIT_PERCENT,
-    DEFAULT_MESSAGE_BODY_ORDER_FINGERPRINT_ENABLED, SettingsStore,
+    SettingsStore,
 };
 use crate::tlsfp::configured_default_tls_profile;
 
@@ -49,7 +45,7 @@ const PER_ACCOUNT_GAP: Duration = Duration::from_millis(500);
 /// 预热请求 TTFB 超时,短于主链路的 gateway 超时(预热非关键路径,快速失败为宜)。
 const PRIME_TTFB_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// 成功响应的流耗尽超时。rewriter 强制 stream=true,必须读完整个 SSE 上游才确定把
+/// 成功响应的流耗尽超时。必须读完整个 SSE 上游才确定把
 /// 这次调用计入 5h 窗口,duration_ms 也才等于完整调用时间。Haiku 512 tokens 一般 <5s,
 /// 60s 给足余量;若真的超时,视为上游异常,但 ratelimit 响应头已经拿到,仍算触发成功。
 const PRIME_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -71,7 +67,6 @@ struct PrimeConfig {
     enabled: bool,
     hours: Vec<u32>,
     model: String,
-    message_body_order_fingerprint_enabled: bool,
 }
 
 /// 预热结果,用于写入日志表。
@@ -103,7 +98,6 @@ pub struct PrimePollerService {
     account_svc: Arc<AccountService>,
     settings_store: Arc<SettingsStore>,
     log_store: Arc<PrimeLogStore>,
-    rewriter: Arc<Rewriter>,
     upstream_url: String,
 }
 
@@ -113,13 +107,11 @@ impl PrimePollerService {
         account_svc: Arc<AccountService>,
         settings_store: Arc<SettingsStore>,
         log_store: Arc<PrimeLogStore>,
-        rewriter: Arc<Rewriter>,
     ) -> Self {
         Self {
             account_svc,
             settings_store,
             log_store,
-            rewriter,
             upstream_url: UPSTREAM_URL.to_string(),
         }
     }
@@ -177,7 +169,7 @@ impl PrimePollerService {
             "prime poller: tick at {}:{:02}, model = {}",
             h, TRIGGER_MINUTE, cfg.model
         );
-        self.run_round(h, &cfg.model, cfg.message_body_order_fingerprint_enabled)
+        self.run_round(h, &cfg.model)
             .await;
     }
 
@@ -206,16 +198,10 @@ impl PrimePollerService {
             .cloned()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "claude-haiku-4-5-20251001".to_string());
-        let message_body_order_fingerprint_enabled = all
-            .get("message_body_order_fingerprint_enabled")
-            .map(|s| s == "true")
-            .unwrap_or(DEFAULT_MESSAGE_BODY_ORDER_FINGERPRINT_ENABLED == "true");
-
         Some(PrimeConfig {
             enabled,
             hours,
             model,
-            message_body_order_fingerprint_enabled,
         })
     }
 
@@ -225,8 +211,7 @@ impl PrimePollerService {
         &self,
         hour: u32,
         model: &str,
-        message_body_order_fingerprint_enabled: bool,
-    ) {
+        ) {
         let accounts = match self.account_svc.list_accounts().await {
             Ok(list) => list,
             Err(e) => {
@@ -247,7 +232,7 @@ impl PrimePollerService {
         for account in targets {
             let triggered_at = chrono::Local::now().to_rfc3339();
             let outcome = if account.is_schedulable() {
-                self.prime_one(&account, model, message_body_order_fingerprint_enabled)
+                self.prime_one(&account, model)
                     .await
             } else {
                 // 处于速率冷却期,不发请求,但在日志里留痕,便于排查"今天没预热"的原因。
@@ -456,8 +441,7 @@ impl PrimePollerService {
         &self,
         account: &Account,
         model: &str,
-        message_body_order_fingerprint_enabled: bool,
-    ) -> PrimeOutcome {
+        ) -> PrimeOutcome {
         let mut cutover = system_update::InferenceCutover::subscribe();
         let _update_activity = match system_update::admission() {
             Ok(activity) => activity,
@@ -564,66 +548,10 @@ impl PrimePollerService {
             None
         };
 
-        // 构造最小请求体,其余字段交给 rewriter 补全,保证与真实 Claude Code 流量对齐:
-        // - metadata.user_id 由 rewriter 注入 {device_id, account_uuid, session_id} JSON 字符串
-        // - system prompt、tools、stream=true、去除 temperature 等由 rewriter 统一规范化
-        let minimal_body = prime_messages(model);
-        let minimal_bytes = match serde_json::to_vec(&minimal_body) {
-            Ok(b) => b,
-            Err(e) => {
-                return PrimeOutcome {
-                    success: false,
-                    error_message: truncate_chars(
-                        &format!("serialize body: {}", e),
-                        ERROR_SNIPPET_CHARS,
-                    ),
-                    duration_ms: started.elapsed().as_millis() as i64,
-                    passive_usage: None,
-                    usage_observation_kind: UsageObservationKind::Allowed,
-                    status: None,
-                    failed_access_token: None,
-                };
-            }
-        };
-        // 预热请求走注入模式(ClientType::API),不触发系统提示词环境改写,
-        // 故环境透传开关在此无影响,传默认值即可。
-        let native = account.request_backend == "native293";
-        // 原生账号由CLI装配普通API输入，避免先经旧改写器注入另一套system与身份。
-        let rewritten_bytes = if native {
-            minimal_bytes
-        } else {
-            self.rewriter.rewrite_body(
-                &minimal_bytes,
-                "/v1/messages",
-                account,
-                ClientType::API,
-                EnvPassthrough::default(),
-                CacheControlTtlRewrite::Off,
-                MessageCacheControlRewrite::Off,
-                message_body_order_fingerprint_enabled,
-            )
-        };
-        // rewriter 已把 metadata.user_id 写成最终上游 body；header 直接从同一字段提取 session_id。
-        let body_value: serde_json::Value =
-            serde_json::from_slice(&rewritten_bytes).unwrap_or(serde_json::Value::Null);
-
-        let empty_in: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        let mut headers = if native {
-            HashMap::new()
-        } else {
-            self.rewriter.rewrite_headers(
-                &empty_in,
-                "/v1/messages",
-                account,
-                ClientType::API,
-                model,
-                &body_value,
-            )
-        };
-        headers.insert("authorization".into(), format!("Bearer {}", token));
-
+        // 由原生运行时组装预热输入，沿同一账号处理消耗和认证。
+        let body = prime_messages(model);
         let mut resp = match self
-            .send_prime_upstream(account, &headers, &rewritten_bytes)
+            .send_prime_upstream(account, &token, &body)
             .await
         {
             Ok(resp) => resp,
@@ -664,13 +592,9 @@ impl PrimePollerService {
                     };
                 }
             };
-            headers.insert(
-                "authorization".into(),
-                format!("Bearer {}", refreshed_token),
-            );
             token = refreshed_token;
             resp = match self
-                .send_prime_upstream(account, &headers, &rewritten_bytes)
+                .send_prime_upstream(account, &token, &body)
                 .await
             {
                 Ok(resp) => resp,
@@ -730,7 +654,7 @@ impl PrimePollerService {
         }
 
         if resp.status().is_success() {
-            // rewriter 强制 stream=true,若此刻立即 drop 会在首包就中断 SSE,
+            // 预热使用流式请求，首包后立即丢弃会中断 SSE。
             // 上游是否计入 5h 窗口、计入几个 token 不可靠,duration 也退化成 TTFB。
             // 这里必须耗尽整个响应流,上游才会把本次调用完整计入 5h 窗口。
             // 带 60s 超时保护,避免极端情况下卡住整轮预热。
@@ -783,103 +707,75 @@ impl PrimePollerService {
 
     /// 按目标账号后端发送一次预热，保留原账号的凭据与故障归属。
     /// @param account 本轮目标账号。
-    /// @param headers 本次授权及旧转发所需请求头。
-    /// @param body 按后端选定的普通API输入或已改写字节。
-    /// @return 上游响应或有界发送错误。
+    /// @param bearer 本次授权。@param body 普通 Messages 输入。
+    /// @return 原生响应或有界发送错误。
     async fn send_prime_upstream(
         &self,
         account: &Account,
-        headers: &std::collections::HashMap<String, String>,
-        body: &[u8],
+        bearer: &str,
+        body: &Value,
     ) -> Result<reqwest::Response, String> {
-        if account.request_backend == "native293" {
-            // 外层约束准备与首响应，sender总截止另含耗流预算，避免首包后提前截断。
-            let started = Instant::now();
-            let operation = async {
-                let transport = runtime_transport::prepare(account, PRIME_TTFB_TIMEOUT)
-                    .await
-                    .map_err(|_| "原生运行环境准备不可用".to_string())?;
-                transport
-                    .native_ready()
-                    .await
-                    .map_err(|_| "原生运行时能力不可用".to_string())?;
-                let bearer = headers
-                    .get("authorization")
-                    .and_then(|value| value.strip_prefix("Bearer "))
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| "原生预热授权不可用".to_string())?;
-                let id = Uuid::new_v4().to_string();
-                let body_value: Value =
-                    serde_json::from_slice(body).map_err(|_| "原生预热输入无效".to_string())?;
-                // beta查询参数由原生SDK负责，私有信封仅接纳固定Messages入口。
-                let target_url = self
-                    .upstream_url
-                    .strip_suffix("?beta=true")
-                    .unwrap_or(&self.upstream_url)
-                    .to_string();
-                let submission = NativeSubmission {
-                    source_version: NativeSourceVersion::Cc293,
-                    cache_ttl_rewrite: None,
-                    message_cache_policy: None,
-                    ingress_capture: None,
-                    log_mode: RequestLogMode::Info,
-                    request: PreparedRequest {
-                        tls_profile: tls_profile_for_account(
-                            account,
-                            configured_default_tls_profile(),
-                        ),
-                        account_id: account.id,
-                        environment_id: String::new(),
-                        generation: 0,
-                        request_id: id.clone(),
-                        deadline_unix_ms: 0,
-                        method: "POST".into(),
-                        target_url,
-                        headers: Vec::new(),
-                        preserve_header_casing: false,
-                    },
-                    input: serde_json::json!({"schema_version":1,"request_id":id,"body":body_value}),
-                    bearer: bearer.into(),
-                    device_id: account.device_id.clone(),
-                    account_uuid: account.account_uuid.clone(),
-                    organization_uuid: account.organization_uuid.clone(),
-                    email: account.email.clone(),
-                    concurrency: account.concurrency,
-                };
-                transport
-                    .submit_native(
-                        submission,
-                        (PRIME_TTFB_TIMEOUT + PRIME_DRAIN_TIMEOUT)
-                            .saturating_sub(started.elapsed()),
-                    )
-                    .await
-                    .map_err(|_| "原生预热提交状态未知".to_string())
-            };
-            return timeout(PRIME_TTFB_TIMEOUT, operation)
-                .await
-                .map_err(|_| "原生预热首响应超时".to_string())?;
+        if account.request_backend != "native293" {
+            return Err("账号的 Claude 预热运行时未配置".into());
         }
-        let prepared = PreparedRequest {
-            tls_profile: tls_profile_for_account(account, configured_default_tls_profile()),
-            account_id: account.id,
-            environment_id: String::new(),
-            generation: 0,
-            request_id: String::new(),
-            deadline_unix_ms: 0,
-            method: "POST".into(),
-            target_url: self.upstream_url.clone(),
-            headers: ordered_anthropic_headers("/v1/messages", headers),
-            preserve_header_casing: false,
+        // 外层约束准备与首响应，sender总截止另含耗流预算，避免首包后提前截断。
+        let started = Instant::now();
+        let operation = async {
+            let transport = runtime_transport::prepare(account, PRIME_TTFB_TIMEOUT)
+                .await
+                .map_err(|_| "原生运行环境准备不可用".to_string())?;
+            transport
+                .native_ready()
+                .await
+                .map_err(|_| "原生运行时能力不可用".to_string())?;
+            let id = Uuid::new_v4().to_string();
+            // beta查询参数由原生SDK负责，私有信封仅接纳固定Messages入口。
+            let target_url = self
+                .upstream_url
+                .strip_suffix("?beta=true")
+                .unwrap_or(&self.upstream_url)
+                .to_string();
+            let submission = NativeSubmission {
+                source_version: NativeSourceVersion::Cc293,
+                cache_ttl_rewrite: None,
+                message_cache_policy: None,
+                ingress_capture: None,
+                log_mode: RequestLogMode::Info,
+                request: PreparedRequest {
+                    tls_profile: tls_profile_for_account(
+                        account,
+                        configured_default_tls_profile(),
+                    ),
+                    account_id: account.id,
+                    environment_id: String::new(),
+                    generation: 0,
+                    request_id: id.clone(),
+                    deadline_unix_ms: 0,
+                    method: "POST".into(),
+                    target_url,
+                    headers: Vec::new(),
+                    preserve_header_casing: false,
+                },
+                input: serde_json::json!({"schema_version":1,"request_id":id,"body":body}),
+                bearer: bearer.into(),
+                device_id: account.device_id.clone(),
+                account_uuid: account.account_uuid.clone(),
+                organization_uuid: account.organization_uuid.clone(),
+                email: account.email.clone(),
+                concurrency: account.concurrency,
+            };
+            transport
+                .submit_native(
+                    submission,
+                    (PRIME_TTFB_TIMEOUT + PRIME_DRAIN_TIMEOUT)
+                        .saturating_sub(started.elapsed()),
+                )
+                .await
+                .map_err(|_| "原生预热提交状态未知".to_string())
         };
-        runtime_transport::send(account, prepared, body, PRIME_TTFB_TIMEOUT)
+        timeout(PRIME_TTFB_TIMEOUT, operation)
             .await
-            .map_err(|error| {
-                if error.to_string().contains("TTFB timeout") {
-                    "upstream TTFB timeout".into()
-                } else {
-                    "upstream submission status unknown".into()
-                }
-            })
+            .map_err(|_| "原生预热首响应超时".to_string())?
     }
 
     /// 只对本次调度的账号准备和提交一个 V2 回环轮次。
@@ -977,6 +873,8 @@ impl PrimePollerService {
                     native_cc: false,
                     signature_repair: None,
                     agent_summary: false,
+                    permission_classifier: false,
+                    pressure_reclaim_secs: self.settings_store.tui_pressure_reclaim_secs().await?,
                     oauth_file: account.auth_type == AccountAuthType::Oauth,
                     body_policy: TuiBodyPolicy::default(),
                     system_prompt_policy: Default::default(),
@@ -1113,7 +1011,7 @@ impl PrimePollerService {
     /// @return 无；结果沿正式日志存储核验。
     #[cfg(test)]
     pub(crate) async fn test_run_round(&self, hour: u32, model: &str) {
-        self.run_round(hour, model, true).await;
+        self.run_round(hour, model).await;
     }
 }
 
@@ -1237,7 +1135,6 @@ mod tests {
             account_svc.clone(),
             settings_store,
             Arc::new(PrimeLogStore::new(pool)),
-            Arc::new(Rewriter::new()),
         );
         service.upstream_url = upstream_url;
         (service, account_svc)
@@ -1345,7 +1242,7 @@ mod tests {
             let queued = tokio::spawn({
                 let service = service.clone();
                 let account = account.clone();
-                async move { service.prime_one(&account, MODEL, true).await }
+                async move { service.prime_one(&account, MODEL).await }
             });
             timeout(Duration::from_secs(10), async {
                 while accounts.get_account_capacity_info(&account).await.queued == 0 {
@@ -1392,7 +1289,7 @@ mod tests {
                     .await
                     .unwrap();
                 if !accepting {
-                    let outcome = service.prime_one(&account, MODEL, true).await;
+                    let outcome = service.prime_one(&account, MODEL).await;
                     assert!(!outcome.success);
                 }
             }
@@ -1405,7 +1302,7 @@ mod tests {
             accounts.update_passive_usage(account.id, json!({
                 "five_hour": { "utilization": 80.0, "resets_at": (Utc::now() + chrono::Duration::hours(1)).to_rfc3339() }
             }), UsageObservationKind::Allowed).await.unwrap();
-            let outcome = service.prime_one(&account, MODEL, true).await;
+            let outcome = service.prime_one(&account, MODEL).await;
             assert!(!outcome.success);
             assert!(
                 outcome.error_message.contains("用量上限"),
@@ -1432,7 +1329,7 @@ mod tests {
                     .unwrap()
                     .error_for_status()
                     .unwrap();
-                let outcome = service.prime_one(&account, MODEL, true).await;
+                let outcome = service.prime_one(&account, MODEL).await;
                 assert!(!outcome.success);
                 assert!(
                     outcome.error_message.contains(reason),
@@ -1451,7 +1348,7 @@ mod tests {
             let slot = queue.acquire(Duration::from_secs(1), 2).await.unwrap();
             let polling = tokio::spawn({
                 let service = service.clone();
-                async move { service.prime_one(&account, MODEL, true).await }
+                async move { service.prime_one(&account, MODEL).await }
             });
             timeout(Duration::from_secs(5), async {
                 loop {
@@ -1802,33 +1699,6 @@ mod tests {
         account
     }
 
-    #[tokio::test]
-    async fn oauth_unauthorized_refreshes_and_retries_prime_request() {
-        let (base_url, state, server) = spawn_prime_auth_mock_server(true).await;
-        let (service, account_svc) = setup_prime_poller_with_urls(
-            format!("{}/v1/messages?beta=true", base_url),
-            format!("{}/oauth/token", base_url),
-        )
-        .await;
-        let mut account = oauth_account("prime-oauth-retry@example.com");
-        account_svc.create_account(&mut account).await.unwrap();
-
-        let outcome = service
-            .prime_one(&account, "claude-haiku-4-5-20251001", true)
-            .await;
-
-        assert!(outcome.success);
-        assert_eq!(outcome.status, Some(200));
-        assert_eq!(state.refresh_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            state.authorization_headers.lock().await.as_slice(),
-            ["Bearer access-old", "Bearer access-refreshed"]
-        );
-        let stored = account_svc.get_account(account.id).await.unwrap();
-        assert_eq!(stored.status, AccountStatus::Active);
-        assert_eq!(stored.access_token, "access-refreshed");
-        server.abort();
-    }
 
     /// 原生能力缺失时保持目标账号归属，禁止回落到旧请求发送。
     /// @return 无；发生旧路径模型发送或错误归属丢失时失败。
@@ -1844,7 +1714,7 @@ mod tests {
         account.request_backend = "native293".into();
         account_svc.create_account(&mut account).await.unwrap();
         let outcome = service
-            .prime_one(&account, "claude-haiku-4-5-20251001", true)
+            .prime_one(&account, "claude-haiku-4-5-20251001")
             .await;
         assert!(!outcome.success);
         assert_eq!(outcome.status, None);
@@ -1854,60 +1724,7 @@ mod tests {
         server.abort();
     }
 
-    #[tokio::test]
-    async fn repeated_oauth_unauthorized_disables_prime_account() {
-        let (base_url, state, server) = spawn_prime_auth_mock_server(false).await;
-        let (service, account_svc) = setup_prime_poller_with_urls(
-            format!("{}/v1/messages?beta=true", base_url),
-            format!("{}/oauth/token", base_url),
-        )
-        .await;
-        let mut account = oauth_account("prime-oauth-rejected@example.com");
-        account_svc.create_account(&mut account).await.unwrap();
 
-        let outcome = service
-            .prime_one(&account, "claude-haiku-4-5-20251001", true)
-            .await;
-        assert_eq!(outcome.status, Some(401));
-        service
-            .apply_status_side_effects(&account, 401, None, outcome.failed_access_token.as_deref())
-            .await;
-
-        assert_eq!(state.refresh_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(state.authorization_headers.lock().await.len(), 2);
-        let stored = account_svc.get_account(account.id).await.unwrap();
-        assert_eq!(stored.status, AccountStatus::Disabled);
-        assert_eq!(stored.auth_error, "401 OAuth 认证失败");
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn late_prime_unauthorized_preserves_reauthorized_credentials() {
-        let (base_url, _, server) = spawn_prime_auth_mock_server(false).await;
-        let (service, account_svc) = setup_prime_poller_with_urls(
-            format!("{}/v1/messages?beta=true", base_url),
-            format!("{}/oauth/token", base_url),
-        )
-        .await;
-        let mut account = oauth_account("late-prime@example.invalid");
-        account_svc.create_account(&mut account).await.unwrap();
-        let outcome = service
-            .prime_one(&account, "claude-haiku-4-5-20251001", true)
-            .await;
-        assert_eq!(outcome.status, Some(401));
-        let mut reauthorized = account_svc.get_account(account.id).await.unwrap();
-        reauthorized.access_token = "reauth-access".into();
-        reauthorized.refresh_token = "reauth-refresh".into();
-        account_svc.update_account(&reauthorized).await.unwrap();
-        service
-            .apply_status_side_effects(&account, 401, None, outcome.failed_access_token.as_deref())
-            .await;
-        let stored = account_svc.get_account(account.id).await.unwrap();
-        assert_eq!(stored.status, AccountStatus::Active);
-        assert!(stored.auth_error.is_empty());
-        assert_eq!(stored.access_token, "reauth-access");
-        server.abort();
-    }
 
     #[tokio::test]
     async fn prime_status_side_effects_preserve_forbidden_and_rate_limit_behavior() {

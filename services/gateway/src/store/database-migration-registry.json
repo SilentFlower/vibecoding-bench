@@ -145,6 +145,15 @@
       "predecessor": 15,
       "rollback_mode": "compatible",
       "version": 16
+    },
+    {
+      "checksum": "4db47728c7c6f4b8475d01f0563614a9751bddee0e200fc1a0909350ddd4d69b",
+      "engine": "sqlite",
+      "id": "gateway.claude-legacy-retirement.17",
+      "kind": "data",
+      "predecessor": 16,
+      "rollback_mode": "compatible",
+      "version": 17
     }
   ]
 }

@@ -13,7 +13,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 class Handler(BaseHTTPRequestHandler):
     """提供受控的绑定、能力和原生提交响应。"""
     records = []
+    binding_reads = 0
     oauth_releases = {}
+    stream_releases = {}
 
     def log_message(self, *_args):
         """保持合成请求正文私有。@param _args 默认日志参数。@return None。"""
@@ -34,6 +36,7 @@ class Handler(BaseHTTPRequestHandler):
         base = f'http://127.0.0.1:{self.server.server_port}'
         environment = 'a' * 32
         if self.path.startswith('/internal/v3/transport/'):
+            type(self).binding_reads += 1
             account = int(self.path.rsplit('/', 1)[1].split('?')[0])
             deployment = hashlib.sha256(b'native-repair-fixture').hexdigest()[:12]
             self.reply(200, {'account_id': account, 'environment_id': environment, 'generation': 1,
@@ -44,6 +47,8 @@ class Handler(BaseHTTPRequestHandler):
                 'versions': {'2.1.293': {'available': True}}})
         elif self.path == '/observations':
             self.reply(200, self.records)
+        elif self.path == '/binding-reads':
+            self.reply(200, self.binding_reads)
         elif self.path.startswith('/oauth-release/'):
             release = self.oauth_releases.get(self.path.rsplit('/', 1)[1])
             if release is None:
@@ -51,8 +56,58 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 release.set()
                 self.reply(200, {})
+        elif self.path.startswith('/stream-release/'):
+            request_id, _, stage = self.path.removeprefix('/stream-release/').partition('/')
+            release = self.stream_releases.get((request_id, stage))
+            if release is None:
+                self.reply(404, {})
+            else:
+                release.set()
+                self.reply(200, {})
         else:
             self.reply(404, {})
+
+    def reply_native_stream(self, body, request_id, headers, block_type):
+        """逐帧验证原生 SSE 传递。@param body 逻辑正文。@param request_id 提交标识。@param headers 观察头。@param block_type 正文块类型。@return None。"""
+        def event(kind, **content):
+            raw = json.dumps({'type': kind, **content}, separators=(',', ':'))
+            self.wfile.write(f'event: {kind}\ndata: {raw}\n\n'.encode())
+            self.wfile.flush()
+
+        is_tool = block_type == 'tool'
+        if is_tool:
+            block = {'type': 'tool_use', 'id': 'toolu_fixture_stream', 'name': 'Read', 'input': {}}
+            deltas = [
+                {'type': 'input_json_delta', 'partial_json': '{"path":"fixture-first"'},
+                {'type': 'input_json_delta', 'partial_json': ',"suffix":"fixture-second"}'},
+            ]
+        else:
+            block = {'type': 'text', 'text': ''}
+            deltas = [{'type': 'text_delta', 'text': text} for text in ('fixture-first', 'fixture-second')]
+        keys = [(request_id, str(stage)) for stage in (1, 2)]
+        for key in keys:
+            self.stream_releases[key] = threading.Event()
+        try:
+            self.send_response(200)
+            self.send_header('content-type', 'text/event-stream')
+            for key, value in {**headers, 'request-id': request_id}.items():
+                self.send_header(key, value)
+            self.end_headers()
+            event('message_start', message={'id': 'msg_fixture_stream', 'type': 'message', 'role': 'assistant',
+                'model': body['model'], 'content': [], 'stop_reason': None, 'stop_sequence': None,
+                'usage': {'input_tokens': 2, 'output_tokens': 0}})
+            event('content_block_start', index=0, content_block=block)
+            for key, delta in zip(keys, deltas, strict=True):
+                event('content_block_delta', index=0, delta=delta)
+                if not self.stream_releases[key].wait(10):
+                    return
+            event('content_block_stop', index=0)
+            event('message_delta', delta={'stop_reason': 'tool_use' if is_tool else 'end_turn', 'stop_sequence': None},
+                usage={'output_tokens': 2})
+            event('message_stop')
+        finally:
+            for key in keys:
+                self.stream_releases.pop(key, None)
 
     def do_POST(self):
         """每个内部提交模拟一次供应商响应。@return None。"""
@@ -117,6 +172,9 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(429, {'error': {'type': 'rate_limit_error', 'message': 'synthetic credit rejection'}}, headers)
         elif signed or 'always-signature' in labels:
             self.reply(400, {'error': {'type': 'invalid_request_error', 'message': 'Invalid signature in thinking block'}}, headers)
+        elif 'stream-fixture-text' in labels or 'stream-fixture-tool' in labels:
+            assert body['stream'] is True
+            self.reply_native_stream(body, request_id, headers, 'tool' if 'stream-fixture-tool' in labels else 'text')
         elif 'v1-receipt-fixture' in labels and not tools_returned:
             self.reply(200, {'id': 'msg_fixture', 'type': 'message', 'role': 'assistant', 'model': body['model'],
                 'content': [{'type': 'tool_use', 'id': f'toolu_{request_id}', 'name': 'Read', 'input': {'path': 'fixture'}}],
@@ -136,7 +194,9 @@ def main():
         'V3_RELEASE': 'native-repair-fixture', 'V3_UPDATE_GATE_DIR': '', 'FLOWER_SIGNATURE_FIXTURE': '1'}
     try:
         return subprocess.run(['cargo', 'test', '--locked', '--lib', '--', '--ignored', '--nocapture', '--test-threads=1',
-            'native_signature_repair_gateway_roundtrip', 'native_v1_receipt_gateway_roundtrip'],
+            'native_signature_repair_gateway_roundtrip', 'native_v1_receipt_gateway_roundtrip',
+            'claude_kernels_share_preprocessing_before_admission',
+            'native_v1_stream_delivers_deltas_before_next_frame'],
             cwd=Path(__file__).resolve().parents[1], env=env).returncode
     finally:
         server.shutdown()

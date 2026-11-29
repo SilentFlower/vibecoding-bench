@@ -265,6 +265,10 @@ python3 deploy/flower2api/tui_kernel_release.py verify --tag "$tag" --directory 
 
 首次接入时先在目标节点装入首包，再通过账号原有生命周期启动带 `vibebench.tui-kernel-abi=flower-v2-source/1` 的受管 V2 sender。已运行且缺少只读挂载的 sender 需要在首次接入时排空并重建。对应账号的 CLI、网络角色和 V1 继续使用原来的运行方式。日常安装、激活和回退通过同一父目录的只读绑定对运行中的 sender 生效。
 
+V2 本地 CLI 按需启动。默认驻留总上限为（账号配置的请求并发 + 1）× 2，包含一个可供依赖轮使用的空位。请求并发 4 时总上限为 10。部署者可设置 `V3_TUI_MAX_CLI_PROCESSES` 为正整数，并在常规环境更新时应用。实际准入还核对同一节点的共享内存、发送器 cgroup 和 PID 余量。账号的模型请求并发继续使用账号设置。
+
+容量不足时，已交付工具且具有有效恢复档的等待进程可按 `tui_v2_pressure_reclaim_secs` 回收。独立管理值为 30–3600 秒，默认 60 秒，保存后从下一次 V2 准备生效。原工具回执在原有效期内按原 ID 接续。V1 空闲回收继续使用 `native_idle_timeout_secs`。
+
 ## 单个反重力环境验证候选内核
 
 从可信的候选账号镜像取出 `/opt/v3/python/agy_runtime` 目录。制品包含 Python 适配、原生观察器和与 AGY 1.5.9 执行体配套的资源。使用目标账号镜像的 Linux 架构和运行库构建。

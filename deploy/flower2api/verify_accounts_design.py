@@ -25,7 +25,7 @@ class AccountDesignFixture(PreviewFixture):
             account['work_control'] = dict(api_accepting=True, work_enabled=True, revision=0,
                 admitted_requests=2 if account.get('id') == 1 else 0, phase='enabled', coordinated=False)
         stats = dict(requests=128, tokens=845000, cost_usd=4.85, unpriced_requests=0, partial_requests=0, starts_at='2026-11-15T00:00:00Z', ends_at='2099-11-15T05:00:00Z', basis='quota', coverage_complete=True, estimated_total_cost_usd=15.16)
-        self.accounts[0].update(proxy_url='socks5://demo-user:demo-secret@proxy.example.test:1080', request_backend='native293', request_usage=dict(recorded_since='2026-11-01T00:00:00Z', five_hour=stats, seven_day=copy.deepcopy(stats)))
+        self.accounts[0].update(proxy_url='socks5://demo-user:demo-secret@proxy.example.test:1080', request_backend='native293', request_backend_revision=0, tui_v2_available=True, request_usage=dict(recorded_since='2026-11-01T00:00:00Z', five_hour=stats, seven_day=copy.deepcopy(stats)))
         now = int(time.time()*1000)
         self.summary = dict(config=dict(mode='smart',wait_seconds=30,weights=[0.25]*4), factors=dict(load=0.5,quota=0.7,health=0.9,latency=0.6,score=0.675), capacity=dict(immediate=True,can_queue=True,reason='ready',earliest_submit_at_ms=now), observed_at_ms=now, bound_sessions=3,active_sessions=2,unbound_requests=0,phases=dict(waiting_concurrency=4,preparing=0,waiting_send=0,running=1,backoff=0),next_send_at_ms=None,submissions_last_60s=8,history_available_from_ms=now-300000,history_truncated=False)
         self.accounts[0]['v3_scheduling'] = self.summary
@@ -60,6 +60,8 @@ class AccountDesignFixture(PreviewFixture):
         if path == '/runtime/api/system-updates/check':
             self.background_checks += 1
             return await self.respond(route, {'checking': False})
+        if path == '/admin/runtime/system-update/tui-receipts':
+            return await self.respond(route, {'items': [], 'next': None})
         if path == '/admin/dashboard':
             return await self.respond(route, {'accounts': {'total':len(self.accounts),**{key:sum(a['status']==key for a in self.accounts) for key in ['active','error','disabled']}}, 'tokens':1})
         if path == '/admin/accounts':
@@ -139,21 +141,23 @@ async def main():
         await card.get_by_role('button', name='编辑', exact=True).click()
         dialog = page.get_by_role('dialog')
         # 转发方式为单选卡（RadioCardGroup，role=radio），不再是原生单选框。
-        await expect(dialog.get_by_role('radio', name='原生运行时')).to_be_checked()
+        await expect(dialog.get_by_role('radio', name=re.compile('^原生运行时 V1'))).to_be_checked()
+        await expect(dialog.get_by_role('radio', name=re.compile('^原有转发'))).to_have_count(0)
         await expect(dialog.locator('.account-auth-fields')).not_to_have_attribute('open', '')
         before_edit = len(fixture.writes)
         await dialog.get_by_role('spinbutton', name='并发上限', exact=True).fill('')
         await dialog.get_by_role('button', name='保存修改', exact=True).click()
         assert len(fixture.writes) == before_edit, fixture.writes[before_edit:]
         await dialog.get_by_role('spinbutton', name='并发上限', exact=True).fill('4')
-        await dialog.get_by_role('radio', name='原有转发').click()
+        await dialog.get_by_role('radio', name=re.compile('^交互运行时 V2')).click()
         await dialog.get_by_role('button', name='保存修改', exact=True).click()
         await expect(dialog).to_have_count(0)
-        assert fixture.writes[-1]['body'] == {'concurrency': 4, 'request_backend': 'legacy'}, fixture.writes[-1]
+        assert [write['body'] for write in fixture.writes[before_edit:]] == [
+            {'concurrency': 4}, {'request_backend': 'tui_v2', 'request_backend_revision': 0}]
         await card.get_by_role('button', name='编辑', exact=True).click()
         await dialog.get_by_role('spinbutton', name='并发上限', exact=True).fill('6')
         await dialog.get_by_role('button', name='取消', exact=True).click()
-        assert len(fixture.writes) == before_edit + 1
+        assert len(fixture.writes) == before_edit + 2
         await card.get_by_role('button', name='详情', exact=True).click()
         await dialog.locator('.account-workspace-tabs').get_by_role('radio',name='环境与诊断',exact=True).click()
         await expect(dialog).to_contain_text('画像选择方式')

@@ -152,6 +152,42 @@ Setting value 应以字符串存储，进入 service 前解析成 enum/bool/numb
 
 `cache_ttl_settings_save_main_and_subagent_independently` 覆盖存量承接、双向保存、非法批次、重启及单字段更新。`verify_remaining_pages.py` 核对两个控件的三档选项、同批写入及刷新回显。
 
+## Scenario: Claude 旧生成器退役与 V2 回收展示
+
+### 1. Scope / Trigger
+
+适用于旧 Claude 后端迁移、管理 API 兼容和 V1/V2 回收控件。
+
+### 2. Signatures
+
+- `gateway.claude-legacy-retirement.17` 是签发登记的兼容数据迁移。由 `claude_legacy_retirement::apply(&mut AnyConnection)` 执行。
+- `GET/PUT /admin/settings` 使用字符串设置。V1 键为 `native_idle_timeout_secs`，30–3600，缺省 120。V2 压力回收键为 `tui_v2_pressure_reclaim_secs`，30–3600，缺省 60。
+
+### 3. Contracts
+
+- 迁移只转换 Claude 的旧生效值与待切目标。正在退出 V2 的账号保留原绑定和排空约束。AGY 占位和已生效 V1/V2 归属维持现有值。启动事务再次处理由旧版本写回的遗留值。
+- `RETIRED_SETTINGS` 是迁移、设置 GET 与 PUT 的同一来源。包含旧 TUI 发送/本地摘要键、旧环境和正文指纹、日志及探针、Hello 和 bootstrap 模型菜单配置。两阶段 Auto Mode 设置由 V1、V2 共用，其已保存值在迁移和正常读写中保留。
+- 迁移 17 清理 `bootstrap_model_options_mode` 和 `bootstrap_additional_model_options`。旧 `configured` 和 `hide_fable` 的部署在升级后使用原样透传的上游模型菜单。外层 Claude Code 的启动请求继续使用 `GET /api/claude_cli/bootstrap`。
+- V2 配置由有效设置接口回报。前端收到缺键时禁用 V2 控件并从保存载荷省略。获得新值后的后续 V2 预留使用新阈值。迟到回执沿原工具轮独立有效期处理。
+
+### 4. Validation & Error Matrix
+
+| 条件 | 结果 |
+| --- | --- |
+| 活动 V2、旧的返回目标 | 目标归入 V1，保留原 V2 绑定 |
+| 旧客户端提交退役键 | 接受现有设置流程，过滤该键 |
+| 旧网关未回报 V2 回收键 | 管理界面禁用 V2 控件，V1 继续保存 |
+
+### 5. Scenarios and Examples
+
+- V1 设置 120 秒时可以单独调整 V2 压力阈值至 75 秒。管理面应验证 GET 的有效值和下一次 V2 预留使用的数值。
+
+### 6. Tests Required
+
+- `claude_legacy_retirement_converts_only_claude_and_recovers_after_rollback` 覆盖 16→17、回写恢复、归属与设置。
+- `retired_settings_remain_hidden_after_legacy_put` 和 `verify_remaining_pages.py` 覆盖旧设置过滤、两个回收字段及后端缺键。
+- `test_system_release.py` 核验发布侧源码摘要与迁移登记一致。
+
 ## Account 字段同步
 
 账号字段跨越多层：
@@ -350,6 +386,7 @@ pub async fn create(&self, a: &mut Account) -> Result<(), AppError>
 - `context.tui_instruction_location` 仅记录普通 Messages 显式非空顶层业务指令在实际选中正文的落点。系统文本为 `system`。在用户直接文本中核对完整提醒为 `user_reminder`。CLI 正文从同次认领的已组装请求核对，旧账号代发从本次实际冻结正文核对。省略、空指令、完整 CC 客户端自带身份、仅消息级 system 和缺少确认的尝试保持字段缺省。旧记录兼容缺省。指令原文不上报管理摘要或公开响应。
 - 根记录包含起止时间、下游状态、最终选中账号、结果、尝试数和可选的会话字段。根状态与尝试实际上游状态分开；中间认证或签名错误不得覆盖后续尝试结果。首字节字段 `ttft_ms` 测量响应头到达耗时，不解释为首个模型文本 token。
 - V2 根记录的 `context.tui_confirmed_model_responses` 仅累计同次私有发送确认的模型帧或可信上游 HTTP 错误。一条已标记的尝试仍可能发生在确认之前。已确认的准备拒绝或发送前拒绝可记录零。只有超时或传输中断的记录保持缺省。存在较早的已确认模型响应时，保留该计数。管理界面的「已确认模型响应数」与「已记录尝试次数」独立呈现。实际投递总数仍取决于后续证据。最终 TLS 写出采集维持未采集。
+- `request.context.preprocessing` 记录受控 `policy` 与 `action`，动作可为 `local_policy` 或 `passthrough`。根记录在选号前冻结该值。真实上游响应继续通过实际尝试间接观测。V2 使用同次 `tui_body_source` 与模型状态区分上游和输入守卫。
 - 本地拒绝、模拟和缓存命中有根记录，但无虚构的上游尝试。EOF、末帧、读取错误和 Drop 只终结一次；HTTP 200 内的错误事件与成功区分，缺用量或采样失败标记 `incomplete/partial`。发送错误不伪造上游 HTTP 状态或断言未提交。
 - 下游在网关形成响应前取消时，根记录保持 `cancelled`、`status_code=null`，缺省错误阶段为 `downstream_headers`，管理详情显示「生成响应头前」。响应正文读取期间取消时沿用 `downstream_body`。已经记录的错误阶段和维护中断继续优先。列表和详情将已结束记录的空 HTTP 状态显示为「未观测」。同一记录缺少已记录尝试时，执行节点显示为「节点未观测」。上游提交状态按实际尝试及确认记录独立核对。
 - V2 模型投递前的本地守卫拒绝时，已绑定事件源通过私有 JSON 首帧的 `error_source=tui_cli_input_guard` 标明来源。适用校验包括本轮 SDK 协议版本和 beta、CLI 生成的历史缓存断点和历史管理形状，以及顶层推理强度、自适应显示、固定思考预算和对应的输出上限。sender 只接受对应的 422，并在私有 HTTP 响应转发这一受信标记。管理记录保留按原预留关联的一次 CLI 尝试，根与尝试均为 `local_rejected/tui_cli_input_guard`，已确认模型响应为零，实际提交模型留空。公开响应保留既有 422、错误类型及消息。真正模型 422 仍以实际响应来源记录 `upstream_rejected/upstream_headers`。错误正文、公开请求头及提供方自定义头均不授予守卫归属。
@@ -736,7 +773,7 @@ V2 的 `POST /v1/messages` 调用方协议头与 V1 `services/runtime/src/contro
 ### 3. Contracts
 
 - 启动在后台预热之前补齐缺失值；非法存量值回退120。GET返回Gateway当前有效值。PUT在任何写入前校验，本次所有设置沿原事务保存，然后热加载。
-- 设置位于“预热与拦截→原生进程池”，数字编辑及提交统一规整为字符串。分类切换保留草稿，撤销恢复已保存值。
+- 设置位于“预热与拦截 → V1 原生进程回收”，数字编辑及提交统一规整为字符串。分类切换保留草稿，撤销恢复已保存值。
 - 后台巡检沿原20秒扫描、128项队列、并行2及维护/重试边界同步已运行账号。策略只影响额外空闲进程；账号整体保留最近使用的一个基础暖进程，执行映像缓存继续保留，业务、准备身份及池代次保持。
 - 策略使用独立管理POST；主动`inspect`及readiness保持只读。同步失败仅记录受控告警并在后续巡检重试；旧sender返回404时保留原能力，并继续状态检查。
 - sender必须先校验服务凭据、当前native布局和账号/环境/代次精确绑定，再应用范围内策略。HTTP请求正文及上游协议不携带该管理配置。

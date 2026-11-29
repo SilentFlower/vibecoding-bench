@@ -278,7 +278,7 @@ pub(crate) async fn change_locked(
         return Err(AppError::BadRequest("请提供账号转发方式的当前修订".into()));
     }
     let before = service.tui_backend(account.id).await?;
-    if !matches!(target, "legacy" | "native293" | TUI_V2) {
+    if !matches!(target, "native293" | TUI_V2) {
         return Err(AppError::BadRequest("未知转发方式".into()));
     }
     if target == TUI_V2 && before.active != TUI_V2 && account.status != AccountStatus::Active {

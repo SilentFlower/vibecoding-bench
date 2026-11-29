@@ -20,6 +20,7 @@ import select
 import shutil
 import struct
 from subprocess import TimeoutExpired
+import sys
 from tempfile import TemporaryDirectory
 import termios
 import time
@@ -29,7 +30,9 @@ from uuid import UUID, uuid4
 
 from runtime_files import atomic_text
 from tui_cache_policy import model_body
-from tui_capacity import TuiCapacity, TuiCapacityError
+from tui_capacity import (
+    TUI_PROCESS_MEMORY, TuiCapacity, TuiCapacityError, TuiProcessRoom, tui_configured_processes, tui_process_override,
+)
 from tui_cold_history import (
     ColdHistory, MCP_PREFIX, MCP_SERVER, RESUME_PROMPT, SIGNED_THINKING_TYPES, equivalent_auto_tool_choices, tool_result_has_cache_marker,
     current_cache_markers, direct_input_rejection, native_dialogue, paired_provider_messages, terminal_dialogue, tool_result_has_images,
@@ -66,7 +69,7 @@ from tui_workspace_launch import WorkspaceLaunchObservation, read_bound_history
 # 与网关的 BINDING_TTL_MS 一致，客户端确认工具时原进程和资源名额仍随会话保留。
 _RECEIPT_SECONDS = 60 * 60
 _PARK_SECONDS = 5 * 60
-_PARKED_LIMIT = 16
+_PRESSURE_PARK_SECONDS = 60
 # CC 2.1.293 的单次 Mod HTTP 调用在 30 秒中止，留出响应和调度余量。
 _RECEIPT_POLL_SECONDS = 20
 # 同步父链占满物理进程时，给在途回执留出短暂释放机会。后台配对使用原请求期限。
@@ -121,11 +124,13 @@ class _Waiting:
     offer: _AgentOffer | None = None
     # 已安装的宿主用此字段区分辅助查询与真正的子代理派工。
     agent_summary: bool = False
+    classifier: bool = False
     recovering: bool = False
     fork: bool = False
     fork_origin: tuple[tuple, str] | None = None
     exact_receipt_only: bool = False
     groups: frozenset | None = None
+    pressure_reclaim_secs: int = _PRESSURE_PARK_SECONDS
 
 
 def _background_agent_id(receipt):
@@ -352,6 +357,8 @@ class _Actor:
     ):
         self.driver = driver
         self.slot = slot
+        self.room_lease = None
+        self.receipt_lookups = 0
         self.identity = identity
         self.reservation = reservation
         self.agent_offer = agent_offer
@@ -371,6 +378,8 @@ class _Actor:
         self.launch_token = None
         self.oauth_file = False
         self.credential_dir = None
+        self.classifier = False
+        self.transient_workspace = None
         self.guard_text = "Flower2API 会话 " + uuid4().hex
         self.changed = Condition()
         self.ready = Event()
@@ -897,6 +906,12 @@ class _Actor:
             actual[-1] = expected[-1]
         return actual == expected
 
+    def _claim_model_step(self, step):
+        if self.room_lease is not None:
+            self.room_lease.startup_finished()
+        step.claimed = True
+        self._advance_tool_receipts()
+
     def _advance_tool_receipts(self):
         """本次模型步骤已获准，给下一组工具分配独立的回执记录和票据。"""
         self.answers = {}
@@ -1141,10 +1156,9 @@ class _Actor:
                     self.identity, self.receipt_revision, handle.request_digest, True
                 ):
                     raise InputRejection("recovery_used")
-                step.claimed = True
+                self._claim_model_step(step)
                 raw, handle.raw = handle.raw, None
                 account_token = handle.account_token
-                self._advance_tool_receipts()
         if not pending:
             return None
         if self.cold_history is not None:
@@ -1582,6 +1596,14 @@ class _Reserved:
                 actor.driver._release_parked(actor.identity, actor.fork_origin, {})
         return self.actor.events(self, command)
 
+    def bind_classifier_workspace(self, command):
+        """关联本次判定的临时目录与原进程生命周期。@param command 已认领的提交。@return 无。"""
+        actor = self.actor
+        with actor.changed:
+            if not actor.classifier or actor.claim is not self or actor.dead.is_set():
+                raise ValueError("本次权限判定预留已失效")
+            actor.transient_workspace = actor.driver.launcher.transient_workspace(actor.reservation, command)
+
     def close(self):
         """取消未提交预留，或在终态归还原进程。@return 无。"""
         actor = self.actor
@@ -1590,7 +1612,7 @@ class _Reserved:
             if actor.claim is not self:
                 return
             actor.claim = None
-            if self.sent and (not self.completed or not actor.expected or actor.handed_back
+            if self.sent and (not self.completed or not actor.expected or actor.handed_back or actor.classifier
                               or self.reservation.get("agent_summary")):
                 step = actor.step
                 actor.completed_normally = (
@@ -1614,9 +1636,9 @@ class SessionDriver:
     @param config 受信预留配置。@param launcher 原版账号启动器。
     """
 
-    def __init__(self, config, launcher=None, capacity=None):
+    def __init__(self, config, launcher=None, capacity=None, *, room=None):
         """创建该账号的进程表。@param config 源配置。@param launcher 受信启动器。
-        @param capacity 账号容量。@return 无。
+        @param capacity 账号容量。@param room 资源准入来源。@return 无。
         """
         if launcher is None:
             import tui_sender_launch as launcher
@@ -1628,25 +1650,31 @@ class SessionDriver:
         # 编排每个 HTTP 并发配置两个预留。等待新 TUI 的队列必须留下至少一个传输名额还工具。
         limit = max(1, config["max_reservations"] // 2)
         self.unlimited_memory = False
+        self.room = room
         if capacity is None:
-            memory = Path("/sys/fs/cgroup/memory.max").read_text().strip()
-            # 1GiB 账号实测同时持有三个 TUI。预留 256MiB 基础开销及每进程 256MiB。
-            reserve = 256 * 1024**2
-            self.unlimited_memory = memory == "max"
-            budget = (
-                (limit + 2) * reserve
-                if memory == "max"
-                else int(memory)
-                if memory.isdecimal()
-                else 0
-            )
-            # 暂停等 Agent 的父进程继续记入 RAM；只多规划一个经验证的子进程。
-            # 无硬预算时最后一位留给等工具的子代理进度和已核对原回执的分叉。
+            concurrency = config.get("request_concurrency")
+            override = tui_process_override()
+            if concurrency is None and override is None and room is None:
+                # 旧编排保留旧驻留配置，原镜像可以独立回退。正式编排显式交付原始请求并发。
+                memory = Path("/sys/fs/cgroup/memory.max").read_text().strip()
+                self.unlimited_memory = memory == "max"
+                physical = limit + 1
+                if not self.unlimited_memory:
+                    physical = min(physical, max(0, int(memory) // TUI_PROCESS_MEMORY - 1))
+            else:
+                desired = tui_configured_processes(concurrency, override) if room is None else room.limit
+                self.room = room if room is not None else TuiProcessRoom(configured=desired)
+                physical = self.room.limit
+                limit = max(1, physical - 1)
+                print(_json({"event": "v2_cli_capacity", "request_concurrency": concurrency,
+                             "process_limit": desired, "physical_limit": physical,
+                             "sender_memory": self.room.sender_memory, "node_shared": self.room.shared}),
+                      file=sys.stderr, flush=True)
             capacity = TuiCapacity(
-                limit + 1,
-                budget_bytes=budget,
-                fixed_reserve_bytes=reserve,
-                per_process_reserve_bytes=reserve,
+                physical,
+                budget_bytes=(physical + 1) * TUI_PROCESS_MEMORY,
+                fixed_reserve_bytes=TUI_PROCESS_MEMORY,
+                per_process_reserve_bytes=TUI_PROCESS_MEMORY,
                 max_waiters=config["max_reservations"] - 1,
             )
         self.capacity = capacity
@@ -1686,6 +1714,8 @@ class SessionDriver:
     def receipt_group_idle(self, identity, group):
         """按工具组探测驻留进程，供网关在原修订上对账。@param identity 原身份。@param group 组摘要。@return 是否已退出。"""
         with self.lock:
+            if self.checkpoints.parked(identity, group):
+                return False
             if any(ticket.actor_key[:5] == identity for ticket in self.waiters):
                 return False
             for actor in self.sessions.values():
@@ -1702,16 +1732,27 @@ class SessionDriver:
     def _retire(self, actor):
         with actor.changed:
             directory, actor.credential_dir = actor.credential_dir, None
+            transient, actor.transient_workspace = actor.transient_workspace, None
             if directory is not None:
                 try:
                     self.launcher.clear_oauth_file(directory)
                 except OSError:
                     # 下次事件源取得独占监听锁后定向回收；处理错误仍归还当前进程名额。
                     pass
+            if transient is not None:
+                try:
+                    transient.cleanup()
+                except OSError:
+                    print(_json({"event": "v2_classifier_workspace_cleanup", "result": "failed"}),
+                          file=sys.stderr, flush=True)
         with self.lock:
             if self.sessions.get(actor.identity) is actor:
                 del self.sessions[actor.identity]
-                actor.slot.release_after_close()
+                try:
+                    actor.slot.release_after_close()
+                finally:
+                    if actor.room_lease is not None:
+                        actor.room_lease.release_after_close()
                 offer = actor.agent_offer
                 if offer is not None:
                     # 模型已明确拒绝且没有生成内容。只归还原任务给客户端另发的请求，此处不再投模型。
@@ -1745,7 +1786,6 @@ class SessionDriver:
     def _release_parked(self, identity, fork_origin, notices):
         # 调用点持有驱动锁。只回收已交付工具、当前无模型请求的进程，回执和磁盘历史仍可重建。
         now = time.monotonic()
-        old = []
         for actor in self.sessions.values():
             if actor.identity == identity:
                 continue
@@ -1763,12 +1803,41 @@ class SessionDriver:
                                 for b in actor.expected if b["type"] == "tool_use")):
                     actor.completed_normally = True
                     actor.abort()
-                elif actor.parked_at <= now - _PARK_SECONDS:
-                    old.append(actor)
-        if len(old) > _PARKED_LIMIT:
-            for actor in sorted(old, key=lambda a: a.parked_at)[:-_PARKED_LIMIT]:
+
+    def _relieve_pressure(self, ticket):
+        # 每次只选一个进程，已在退场的进程继续计入占用直至回收完成。
+        if any(actor.dead.is_set() for actor in self.sessions.values()):
+            return
+        now = time.monotonic()
+        candidates = sorted(self.sessions.values(), key=lambda actor: (bool(actor.expected), actor.parked_at or 0))
+        for actor in candidates:
+            if actor.identity == ticket.actor_key or (
+                ticket.fork_origin == (actor.identity, actor.receipt_revision)
+            ):
+                continue
+            # 模型回调持有 actor 锁时可以归还启动份额。回收端已持共享准入锁，只查看当下稳定的候选。
+            if not actor.changed.acquire(blocking=False):
+                continue
+            try:
+                if actor.claim is not None or actor.receipt_lookups or not actor.finished or actor.dead.is_set():
+                    continue
+                if actor.expected:
+                    if (actor.parked_at is None or now < actor.parked_at + ticket.pressure_reclaim_secs
+                            or actor.wait_until is None or now >= actor.wait_until or actor.handed_back
+                            or actor.cold_history is None
+                            or not (self.direct_mode and actor.cold_history.native_cc or
+                                    actor.cold_history.receipt_boundary() is not None)
+                            or any(not offer.receipt_received for offer in actor.agent_offers.values())):
+                        continue
+                    ids = sorted(b["id"] for b in actor.expected if b["type"] == "tool_use")
+                    if not ids or not self.checkpoints.park(actor.identity, actor.receipt_revision,
+                                                          actor.identity[:5], digest(ids)):
+                        continue
                 actor.completed_normally = True
                 actor.abort()
+                return actor
+            finally:
+                actor.changed.release()
 
     def _prune_background(self):
         now = time.monotonic()
@@ -1915,11 +1984,15 @@ class SessionDriver:
         key, offer = ticket.actor_key, ticket.offer
         if key in self.sessions:
             return False
+        if ticket.recovering:
+            return True
         if ticket.agent_summary:
-            # 父轮等外部工具时，权限判定与进度查询可以使用空闲的进程名额。
-            owner = self.sessions.get(key[:-1])
+            # 父轮可以先于后台任务结束。同一公开会话内仍等工具的子轮也需要权限判定。
+            owners = (self.sessions.get(key[:-1]),)
+            if ticket.classifier:
+                owners = self._waiting_tools_in_scope(key)
             return ordinary_room or (
-                owner is not None and owner.expected is not None and not owner.dead.is_set()
+                any(owner is not None and owner.expected and not owner.dead.is_set() for owner in owners)
                 and not any(w.offer and any(w.offer.waiting_ancestors()) for w in self.waiters)
             )
         if not ordinary_room and ticket.fork_origin is not None:
@@ -1933,11 +2006,32 @@ class SessionDriver:
                         return True
         if not ordinary_room and self.unlimited_memory:
             return False
-        if ticket.recovering:
-            return ordinary_room or (len(key) > 5 and not ticket.fork)
         return (len(key) == 5 or ticket.fork or offer is not None) and (
             ordinary_room or offer is not None and any(offer.waiting_ancestors())
         )
+
+    def _schedule_reclaim(self, ticket, capacity, resource_shortage, deadline):
+        for waiting in self.waiters:
+            tier = 2 if self._eligible(waiting, False) else int(self._eligible(waiting, True))
+            if not tier:
+                continue
+            limit = capacity.limit if tier == 2 else self.ordinary_limit
+            if capacity.in_use >= limit or (waiting is ticket and resource_shortage):
+                if waiting is ticket:
+                    self._relieve_pressure(ticket)
+                return
+
+    def _waiting_tools_in_scope(self, key):
+        return (actor for identity, actor in self.sessions.items()
+                if identity[:5] == key[:5] and actor.expected and not actor.dead.is_set())
+
+    def _waiter_dependency(self, ticket):
+        # 需要原工具的三种请求各有一个等待入口，普通请求仍按原传输上限排队。
+        if ticket.recovering:
+            return 3
+        if ticket.classifier and any(self._waiting_tools_in_scope(ticket.actor_key)):
+            return 2
+        return int(len(ticket.actor_key) == 6 and not ticket.agent_summary)
 
     def _blocked_dependency(self, ticket):
         # 多棵树也可能合占所有物理位；每个等待子轮单独计算自身深度会漏掉这种互等。
@@ -1992,10 +2086,10 @@ class SessionDriver:
             # 同一个子代理的重复查询串行使用自己的进度工作区，避免每次心跳创建一份持久 HOME。
             actor_key = (*actor_key, "agent-summary")
         offered, returned = split_reply(messages)
-        classifier = is_native and agent_hint is None and not returned and _auto_mode_classifier(body)
+        classifier = is_native and not returned and _auto_mode_classifier(body)
         if classifier:
-            # 权限判定先于客户端执行工具。它使用独立进程，父轮继续持有原工具回执。
-            actor_key = (*actor_key, "auto-mode-classifier")
+            # 不同的权限请求可各自等待和提交，父子轮继续持有原工具回执。
+            actor_key = (*actor_key, f"auto-mode-classifier-{uuid4().hex}")
         compaction = is_native and identity[4].startswith(COMPACT_SESSION_PREFIX)
         side_query = summary or classifier or compaction
         policy = reservation.get("body_policy")
@@ -2145,8 +2239,12 @@ class SessionDriver:
                     checkpoint = self.checkpoints.find(actor_key)
                     if checkpoint is None:
                         raise InputRejection("tool_history_changed" if can_import else "unrecoverable_tool")
+                else:
+                    # 从找到原进程到拿到回执认领始终保留引用，避免同一时刻被容量回收。
+                    actor.changed.acquire()
+                    actor.receipt_lookups += 1
             if actor is not None:
-                with actor.changed:
+                try:
                     # 对外终帧可稍早于上一传输线程归还句柄。只等本次已经确认完成的交接。
                     prior = actor.claim
                     while (
@@ -2201,6 +2299,9 @@ class SessionDriver:
                                            direct_options=direct_options)
                         actor.claim = handle
                         return handle
+                finally:
+                    actor.receipt_lookups -= 1
+                    actor.changed.release()
             if checkpoint is not None:
                 branch, previous, expected, prior_request, revision, native_checkpoint = checkpoint
                 try:
@@ -2276,17 +2377,17 @@ class SessionDriver:
         launch_plan = recovery_history or cold
         prompt = launch_plan.submitted_prompt() if launch_plan is not None else prompt_text(messages)
         fork_actor = actor_key != session_scope
-        needs_offer = agent_hint is not None and not summary and not fork_actor
+        needs_offer = agent_hint is not None and not side_query and not fork_actor
         notices = _completed_children(messages) if is_native and not side_query else {}
         with self.lock:
             # 子任务已归还时先释放其终结工具占用的位置，父通知本身可能正等这个位置。
             self._release_parked(actor_key, None, notices)
-            if agent_hint is not None and not summary:
+            if agent_hint is not None and not side_query:
                 # 公开错误可能先于原进程回收送达。等这个已退出或正退出的子进程释放原名额。
                 while (previous_actor := self.sessions.get(actor_key)) is not None and previous_actor.dead.is_set():
                     self.lock.wait(min(remaining(), 0.05))
             independent_child = public_history and is_native and input_format == "claude_code" and needs_offer
-            if agent_hint is not None and not summary and (
+            if agent_hint is not None and not side_query and (
                 actor_key in self.sessions or any(item.actor_key == actor_key for item in self.waiters)
             ):
                 if not independent_child:
@@ -2307,9 +2408,11 @@ class SessionDriver:
                 actor_key = (*session_scope, "client-history", uuid4().hex)
                 fork_actor = True
             offer = None
-            ticket = _Waiting(actor_key, agent_summary=side_query, recovering=checkpoint is not None,
-                              fork=fork_actor, fork_origin=fork_origin)
+            ticket = _Waiting(actor_key, agent_summary=side_query, classifier=classifier, recovering=checkpoint is not None,
+                              fork=fork_actor, fork_origin=fork_origin,
+                              pressure_reclaim_secs=reservation.get("pressure_reclaim_secs", _PRESSURE_PARK_SECONDS))
             handoff_limit = time.monotonic() + _AGENT_HANDOFF_SECONDS
+            reported_room_wait = None
             try:
                 while True:
                     if self.closed:
@@ -2323,7 +2426,7 @@ class SessionDriver:
                             raise SubagentAmbiguousError("本次预留结束前未收到对应启动回执") from None
                         raise
                     capacity = self.capacity.snapshot()
-                    if (side_query and capacity.in_use >= capacity.limit and self.sessions
+                    if (side_query and not classifier and capacity.in_use >= capacity.limit and self.sessions
                             and all(actor.expected and actor.claim is None for actor in self.sessions.values())):
                         # 全部物理位都在等外部工具。让进度请求退避，把下一次准入留给真回执。
                         raise TimeoutError("原工具等待已占满账号物理进程额度")
@@ -2357,7 +2460,8 @@ class SessionDriver:
                         timeout = min(timeout, 0.05)
                     if capacity.limit == 0:
                         raise TimeoutError("当前账号没有可用的交互进程额度")
-                    ordinary_room = capacity.in_use < self.ordinary_limit
+                    ordinary_limit = self.ordinary_limit if capacity.ordinary is None else capacity.ordinary
+                    ordinary_room = capacity.in_use < ordinary_limit
                     first = next(
                         (
                             item
@@ -2366,14 +2470,31 @@ class SessionDriver:
                         ),
                         None,
                     )
-                    if (
+                    can_start = (
                         capacity.in_use < capacity.limit
                         and self._eligible(ticket, ordinary_room)
                         and first in (None, ticket)
-                    ):
-                        slot = self.capacity.acquire(
-                            timeout=0, cancel_event=cancel_event
-                        )
+                    )
+                    node_lease = None
+                    resource_shortage = False
+                    if can_start and self.room is not None:
+                        shared_start = getattr(self.capacity, "take_process_room", None)
+                        node_lease, reason = self.room.take() if shared_start is None else shared_start(self.room)
+                        if node_lease is None:
+                            can_start = False
+                            timeout = min(timeout, 0.25)
+                            resource_shortage = reason in ("sender_memory", "sender_pids", "node_memory", "node_slots")
+                            if reported_room_wait != reason:
+                                reported_room_wait = reason
+                                print(_json({"event": "v2_cli_capacity_wait", "reason": reason}),
+                                      file=sys.stderr, flush=True)
+                    if can_start:
+                        try:
+                            slot = self.capacity.acquire(timeout=0, cancel_event=cancel_event)
+                        except BaseException:
+                            if node_lease is not None:
+                                node_lease.release_after_close()
+                            raise
                         actor_reservation = reservation
                         if summary:
                             branch_id = UUID(bytes=sha256(_json(actor_key).encode()).digest()[:16], version=4)
@@ -2398,6 +2519,8 @@ class SessionDriver:
                             slot,
                             offer,
                         )
+                        actor.room_lease = node_lease
+                        actor.classifier = classifier
                         actor.cold_history = cold
                         actor.recovery_history = recovery_history
                         if fork_actor or classifier:
@@ -2428,16 +2551,16 @@ class SessionDriver:
                         actor.claim = handle
                         return handle
                     if ticket not in self.waiters:
-                        # 源端与 sender 都给一个可信子依赖留下有界位置。
-                        # 已占满普通队列时，合法子轮仍可等下一次物理释放。
-                        reserved = any(len(item.actor_key) == 6 and not item.agent_summary for item in self.waiters)
-                        if len(self.waiters) - int(reserved) >= self.max_waiters and (
-                            reserved or agent_hint is None or summary
+                        dependency = self._waiter_dependency(ticket)
+                        reserved = {kind for item in self.waiters if (kind := self._waiter_dependency(item))}
+                        if len(self.waiters) - len(reserved) >= self.max_waiters and (
+                            not dependency or dependency in reserved
                         ):
                             raise TimeoutError("交互等待队列已满")
                         self.waiters.append(ticket)
+                    self._schedule_reclaim(ticket, capacity, resource_shortage, deadline)
                     self.lock.wait(
-                        min(timeout, 0.05) if cancel_event is not None else timeout
+                        min(timeout, 0.05) if cancel_event is not None else min(timeout, 0.25)
                     )
             except TuiCapacityError as error:
                 raise TimeoutError("交互进程名额或等待期限已耗尽") from error

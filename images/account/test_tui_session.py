@@ -15,9 +15,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "services/orchestrator"))
-from tui_capacity import TuiCapacity
+from tui_capacity import TuiCapacity, TuiProcessRoom
 from tui_reconnect import ReceiptCheckpoints, digest
-from tui_session import SessionDriver, _Actor, _completed_children, _cc_fork_scope, _install_mod, _receipt_request
+from tui_session import SessionDriver, _Actor, _Waiting, _completed_children, _cc_fork_scope, _install_mod, _receipt_request
 from tui_messages import (
     ModelResponseError,
     SubagentAmbiguousError,
@@ -36,6 +36,82 @@ from tui_messages import (
 
 class SessionTests(unittest.TestCase):
     """固定版结构化事件和账号内原生进程预留的回归。"""
+
+    def test_classifier_can_use_room_for_its_background_agent_after_parent_exit(self):
+        """只借用同一账号、主体和公开会话的工具等待位置。@return 无。"""
+        scope = (13, "env", 1, 4, "public")
+        child = SimpleNamespace(expected=[{"name": "Bash"}], dead=Event())
+        ticket = _Waiting((*scope, "classifier"), agent_summary=True, classifier=True)
+        with closing(self._driver(limit=4, physical=5)) as driver:
+            try:
+                driver.sessions[(*scope, "child")] = child
+                self.assertTrue(driver._eligible(ticket, ordinary_room=False))
+                for foreign in ((13, "env", 1, 5, "public"), (13, "env", 1, 4, "other")):
+                    driver.sessions.clear()
+                    driver.sessions[(*foreign, "child")] = child
+                    self.assertFalse(driver._eligible(ticket, ordinary_room=False))
+                self.assertTrue(driver._eligible(ticket, ordinary_room=True))
+            finally:
+                driver.sessions.clear()
+
+    def test_resident_budget_uses_account_concurrency_and_preserves_transport_limit(self):
+        """以原始账号请求并发和管理员上限配置驻留，传输上限沿用原值。@return 无。"""
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "meminfo").write_text("MemTotal: 8388608 kB\nMemAvailable: 4194304 kB\n")
+            (root / "pids.max").write_text("512")
+            def room(*, configured):
+                return TuiProcessRoom(meminfo=root / "meminfo", cgroup=root, directory=root / "absent",
+                                      configured=configured)
+            for override, desired in (("", 10), ("7", 7)):
+                with (
+                    self.subTest(override=override),
+                    patch.dict("os.environ", {"V3_TUI_MAX_CLI_PROCESSES": override}),
+                    patch("tui_session.TuiProcessRoom", side_effect=room),
+                    closing(SessionDriver({"max_reservations": 8, "request_concurrency": 4}, object())) as driver,
+                ):
+                    self.assertEqual(driver.capacity.snapshot().limit, desired)
+                    self.assertEqual(driver.max_waiters, 7)
+                    handles = [driver.prepare(self._identity(str(i)), encode(self._body())) for i in range(desired - 1)]
+                    try:
+                        self.assertEqual(driver.capacity.snapshot().in_use, desired - 1)
+                    finally:
+                        for handle in handles:
+                            handle.close()
+                    self.assertEqual(driver.capacity.snapshot().in_use, 0)
+
+    def test_pressure_retires_only_confirmed_old_tool(self):
+        """真实满载只收起已交付且可恢复的原组，退场前仍占位。@return 无。"""
+        with closing(self._driver(limit=2)) as driver:
+            first, second = (self._identity(name) for name in ("older", "active"))
+            one = driver.prepare(first, encode(self._body()))
+            older = self._offered(one, {"type": "tool_use", "id": "late", "name": "Read", "input": {}})
+            younger = driver.prepare(second, encode(self._body()))
+            older.cold_history = SimpleNamespace(native_cc=True)
+            older.parked_at -= 61
+            driver.direct_mode = True
+            scope, group = older.identity[:5], digest(["late"])
+            ticket = _Waiting((13, "env", 1, 4, "pressure"))
+            with driver.lock:
+                driver._relieve_pressure(_Waiting(ticket.actor_key, pressure_reclaim_secs=90))
+                self.assertFalse(older.dead.is_set())
+                older.receipt_lookups += 1
+                driver._relieve_pressure(ticket)
+                self.assertFalse(older.dead.is_set())
+                older.receipt_lookups -= 1
+                driver._relieve_pressure(ticket)
+                self.assertTrue(older.dead.is_set())
+                self.assertFalse(younger.actor.dead.is_set())
+                self.assertEqual(driver.capacity.snapshot().in_use, 2)
+            driver._retire(older)
+            self.assertEqual(driver.capacity.snapshot().in_use, 1)
+            self.assertTrue(driver.checkpoints.parked(scope, group))
+            self.assertFalse(driver.receipt_group_idle(scope, group))
+            self.assertTrue(driver.receipt_group_idle(scope, digest(["different-id"])))
+            self.assertTrue(driver.checkpoints.submit(older.identity, older.receipt_revision, "late-body", True))
+            self.assertFalse(driver.checkpoints.parked(scope, group))
+            self.assertFalse(driver.checkpoints.submit(older.identity, older.receipt_revision, "late-body", True))
+            younger.close()
 
     def test_terminal_tools_release_the_worker_but_preserve_the_receipt(self):
         """终结工具只占用短暂错误回传窗口，普通工具和原回执继续有效。@return 无。"""

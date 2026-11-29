@@ -411,6 +411,21 @@ impl TuiInstructionLocation {
     }
 }
 
+/// Claude 公共设置对本次请求采取的处理动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticPreprocessingAction {
+    LocalPolicy,
+    Passthrough,
+}
+
+/// 入站设置判定的白名单摘要，实际模型响应沿发送尝试记录。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticPreprocessing {
+    pub policy: String,
+    pub action: DiagnosticPreprocessingAction,
+}
+
 /// 跨平台入口、执行身份及源事实；不保存正文、凭据或任意原生事件。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -418,6 +433,9 @@ pub struct DiagnosticContext {
     pub platform: Option<String>,
     pub entry_protocol: Option<String>,
     pub requested_model: Option<String>,
+    /// 公共前置处理识别出的设置及其动作。历史记录或未命中保持缺省。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preprocessing: Option<DiagnosticPreprocessing>,
     pub kernel: Option<String>,
     pub kernel_version: Option<String>,
     pub source_sha256: Option<String>,
@@ -437,6 +455,9 @@ pub struct DiagnosticContext {
     /// 仅在同一 V2 尝试收到模型响应时记录的正文来源。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tui_body_source: Option<TuiBodySource>,
+    /// 私有发送器确认本次尝试收到模型响应，HTTP 拒绝也可提供此证据。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tui_model_response_received: Option<bool>,
     /// 同一次 V2 尝试实际使用的已确认会话来源。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tui_session_origin: Option<TuiSessionOrigin>,

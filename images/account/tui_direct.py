@@ -221,8 +221,7 @@ class DirectModel:
                 with suppress(OSError):
                     self.transcript_offset = self.transcript.stat().st_size
             handle.body_source = 'interactive_cli'
-            step.claimed = True
-            actor._advance_tool_receipts()
+            actor._claim_model_step(step)
             _audit('tui_direct_model_permitted', handle, step=step.native[1],
                    model_tools_count=len(body.get('tools') or []))
             return {'ticket': self.ticket}

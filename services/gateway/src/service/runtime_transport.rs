@@ -2094,6 +2094,8 @@ pub(super) struct TuiMessagesInput<'a> {
     pub headers: &'a HeaderMap,
     pub native_cc: bool,
     pub agent_summary: bool,
+    pub permission_classifier: bool,
+    pub pressure_reclaim_secs: u64,
     pub oauth_file: bool,
     pub body_policy: TuiBodyPolicy,
     pub system_prompt_policy: TuiSystemPromptPolicy,
@@ -2126,6 +2128,8 @@ impl TuiBodyPolicy {
 }
 
 pub(super) const TUI_BODY_POLICY: &str = "x-v3-tui-body-policy";
+pub(super) const TUI_PERMISSION_CLASSIFIER: &str = "x-v3-tui-permission-classifier";
+pub(super) const TUI_PRESSURE_RECLAIM: &str = "x-v3-tui-pressure-reclaim-secs";
 pub(super) const TUI_INPUT_POLICY: &str = "x-v3-tui-input-policy";
 pub(super) const TUI_INPUT_FORMAT: &str = "x-v3-tui-input-format";
 const TUI_PREPARE_REASON: &str = "x-v3-tui-prepare-reason";
@@ -2460,6 +2464,10 @@ pub(super) async fn prepare_tui(
         prepare = prepare.header(TUI_INPUT_FORMAT, format);
     }
     prepare = prepare.header(TUI_MODEL_HEADER_POLICY, "1");
+    if input.permission_classifier {
+        prepare = prepare.header(TUI_PERMISSION_CLASSIFIER, "1");
+    }
+    prepare = prepare.header(TUI_PRESSURE_RECLAIM, input.pressure_reclaim_secs.to_string());
     let model_headers = tui_model_headers(input.headers, true)?;
     // 私有 HTTP 客户端会自动补 Accept；在此保留公开入口筛选后的真实缺省状态。
     if !model_headers.contains_key("accept") {
@@ -6578,6 +6586,8 @@ mod tests {
                 native_cc: false,
                 signature_repair: None,
                 agent_summary: false,
+                permission_classifier: false,
+                pressure_reclaim_secs: 60,
                 oauth_file: false,
                 system_prompt_policy: TuiSystemPromptPolicy::Append,
                 body_policy,
@@ -6678,6 +6688,8 @@ mod tests {
                 native_cc: false,
                 signature_repair: None,
                 agent_summary: false,
+                permission_classifier: false,
+                pressure_reclaim_secs: 60,
                 oauth_file: true,
                 system_prompt_policy: TuiSystemPromptPolicy::Append,
                 body_policy: TuiBodyPolicy::default(),
@@ -6803,6 +6815,8 @@ mod tests {
                 native_cc: true,
                 signature_repair: None,
                 agent_summary: false,
+                permission_classifier: false,
+                pressure_reclaim_secs: 60,
                 oauth_file: false,
                 system_prompt_policy: TuiSystemPromptPolicy::Append,
                 body_policy: TuiBodyPolicy::default(),
@@ -6817,6 +6831,8 @@ mod tests {
                 native_cc: false,
                 signature_repair: None,
                 agent_summary: false,
+                permission_classifier: false,
+                pressure_reclaim_secs: 60,
                 oauth_file: false,
                 system_prompt_policy: TuiSystemPromptPolicy::Append,
                 body_policy: TuiBodyPolicy::default(),
@@ -6832,6 +6848,8 @@ mod tests {
                 native_cc: true,
                 signature_repair: None,
                 agent_summary: false,
+                permission_classifier: false,
+                pressure_reclaim_secs: 60,
                 oauth_file: false,
                 system_prompt_policy: TuiSystemPromptPolicy::Append,
                 body_policy: TuiBodyPolicy::default(),

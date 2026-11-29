@@ -30,6 +30,7 @@ COMPOSE = Path(__file__).with_name("compose.yml")
 # 独立部署脚本复用镜像内的纯预算模块，避免预检和容器解释不同单位。
 sys.path.insert(0, str(source_path(REPO, "orchestrator")))
 from resource_budget import account_limits, default_account_memory, isolated_account_limits
+from tui_capacity import tui_process_override
 from native_sender import prewarm_account_id, stage_asset
 from agy_auth import auth_asset_identity, stage_auth_asset
 from cpu_resources import default_cpu_limits
@@ -220,6 +221,7 @@ def preflight(values: dict) -> Path:
     isolated_account_limits(default_memory, values.get("V3_ACCOUNT_SWAP", "0"))
     if values.get("V3_NATIVE_SENDER_MEMORY"):
         isolated_account_limits(default_memory, values.get("V3_ACCOUNT_SWAP", "0"), values["V3_NATIVE_SENDER_MEMORY"])
+    tui_process_override(values)
     prewarm_account_id(values.get("V3_NATIVE_PREWARM_ACCOUNT_ID", ""))
     default_cpu_limits(values)
     cli_telemetry_mode(values.get("V3_CLI_TELEMETRY", ""))

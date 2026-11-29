@@ -37,13 +37,14 @@ async fn read_stream_test_marker(
     }
 }
 
-/// 用两个独立暂停点核验公开 Messages 路由，并让同样发送心跳的缓冲对照经过同一路径。
-/// @return 正文在放行前可见、两条路径的最终字节一致且每个请求只抵达模型一次时通过。
+/// 用两个独立暂停点核验通用 HTTP SSE 路由，并让同样发送心跳的缓冲对照经过同一路径。
+/// @return 正文在放行前可见、两条路径的最终字节一致且每个请求只抵达上游一次时通过。
 #[tokio::test]
-async fn public_messages_stream_delivers_each_delta_before_source_continues() {
+async fn common_http_stream_delivers_each_delta_before_source_continues() {
+    const PATH: &str = "/api/stream_fixture";
     let (submissions, mut source) = mpsc::unbounded_channel();
     let upstream = Router::new().route(
-        "/v1/messages",
+        PATH,
         post(move |Json(payload): Json<Value>| {
             let submissions = submissions.clone();
             async move {
@@ -83,7 +84,7 @@ async fn public_messages_stream_delivers_each_delta_before_source_continues() {
     ] {
         // 超时只用来报失败。每一次放行由客户端实际读到的事件驱动。
         timeout(Duration::from_secs(10), async {
-            let request = client.post(format!("{gateway}/v1/messages"))
+            let request = client.post(format!("{gateway}{PATH}"))
                 .header("x-api-key", &token.token)
                 .header("user-agent", "python-httpx/0.28.1")
                 .json(&json!({"model":"claude-sonnet-5-5","stream":true,"max_tokens":64,
@@ -138,4 +139,59 @@ async fn public_messages_stream_delivers_each_delta_before_source_continues() {
     }
     public_server.abort();
     model_server.abort();
+}
+
+/// V1 原生发送器只提交一次，并在供应商继续前交付文字和工具参数增量。@return 无。
+#[tokio::test]
+#[ignore = "由 tests/native_signature_fixture.py 提供原生 sender 和逐帧放行"]
+async fn native_v1_stream_delivers_deltas_before_next_frame() {
+    let fixture = std::env::var("V3_RUNTIME_URL").unwrap();
+    let (service, _) = test_gateway_service_with_scheduling(
+        Arc::new(MemoryStore::new()),
+        "https://api.anthropic.com".into(),
+        "http://127.0.0.1:1".into(),
+        true,
+    ).await;
+    create_setup_gateway_account(&service, "v1-stream@example.invalid", "synthetic-v1-stream", 50).await;
+    let (router, token) = authenticated_gateway_router(Arc::new(service)).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let count = || async {
+        client.get(format!("{fixture}/observations")).send().await.unwrap()
+            .json::<Vec<Value>>().await.unwrap().len()
+    };
+    for kind in ["text", "tool"] {
+        let before = count().await;
+        let request = Request::builder().method("POST").uri("/v1/messages")
+            .header("x-api-key", &token.token)
+            .header("user-agent", "claude-cli/2.1.293 (external, cli)")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"model":"claude-sonnet-5-5", "max_tokens":64, "stream":true,
+                "messages":[{"role":"user","content":format!("stream-fixture-{kind}")}],
+                "tools":[{"name":"Read","input_schema":{"type":"object"}}]}).to_string())).unwrap();
+        timeout(Duration::from_secs(12), async {
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[CONTENT_TYPE], "text/event-stream");
+            let id = response.headers()["request-id"].to_str().unwrap().to_owned();
+            let mut stream = response.into_body().into_data_stream();
+            let mut received = Vec::new();
+            for (stage, marker) in [(1, "fixture-first"), (2, "fixture-second")] {
+                // 模型等待客户端实际读到正文；延迟发送的下一帧无法代替本轮断言。
+                while !received.windows(marker.len()).any(|bytes| bytes == marker.as_bytes()) {
+                    received.extend_from_slice(&stream.next().await.unwrap().unwrap());
+                }
+                let release = client.get(format!("{fixture}/stream-release/{id}/{stage}"))
+                    .send().await.unwrap();
+                assert_eq!(release.status(), StatusCode::OK);
+            }
+            while let Some(chunk) = stream.next().await {
+                received.extend_from_slice(&chunk.unwrap());
+            }
+            let received = from_utf8(&received).unwrap();
+            let expected = if kind == "tool" { "input_json_delta" } else { "text_delta" };
+            assert_eq!(received.matches(expected).count(), 2);
+            assert!(received.contains("event: message_stop\n"));
+            assert_eq!(count().await, before + 1);
+        }).await.expect("原生首帧或增量未在模型继续前送达");
+    }
 }
