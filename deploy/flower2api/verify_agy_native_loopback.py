@@ -1153,14 +1153,54 @@ def verify_parallel_tool_mapping(expected_count):
         '续轮出站交换或遗漏了同名工具结果')
 
 
+def verify_closed_tool_history(request, wait_idle, base):
+    """核对真实原版收到的历史与新问题。@param request 公共入口。@param wait_idle 排空。@param base 模型路径。@return 归属未知的旧历史。"""
+    for names, aliases in [(('synthetic_lookup',), ('AbCdEfGh',)),
+            (('synthetic_lookup', 'synthetic_tool', 'synthetic_lookup'), ('call_80', 'call_60', 'call_70'))]:
+        calls = [{'functionCall': {'name': name, 'args': {'x': i}}} for i, name in enumerate(names)]
+        replies = [{'functionResponse': {'name': alias, 'response': {'value': 'historical-' + alias}}} for alias in aliases]
+        history = [{'role': 'user', 'parts': [{'text': '旧问题'}]},
+            {'role': 'model', 'parts': [{}, *calls]}, {'role': 'user', 'parts': replies},
+            {'role': 'model', 'parts': [{'text': '上一轮已结束'}]}]
+        question = '历史回放后的新问题'
+        body = {'contents': [*history, {'role': 'user', 'parts': [{'text': question}]}]}
+        before = len(Upstream.calls)
+        status, raw = request(base + 'generateContent', body)
+        wait_idle()
+        require(status == 200 and '本地TLS回复'.encode() in raw and len(Upstream.calls) == before + 1,
+            '旧历史阻断新问题或引起重复发送：' + str(status) + ' ' + raw.decode()[:220])
+        wire = Upstream.calls[-1]['body']['request']['contents']
+        parts = [part for row in wire for part in row['parts']]
+        require(any(question in part.get('text', '') for part in wire[-1]['parts']), '出站缺少最新问题')
+        if len(names) == 1:
+            call, = [part['functionCall'] for part in parts if 'functionCall' in part]
+            reply, = [part['functionResponse'] for part in parts if 'functionResponse' in part]
+            require(call['name'] == names[0] and reply['id'] == call['id'] and
+                json.loads(reply['response']['output']) == replies[0]['functionResponse']['response'],
+                '唯一历史结果的原生归属或正文错误')
+        else:
+            require(all('functionCall' not in part and 'functionResponse' not in part for part in parts),
+                '向原生模型提交了猜测的调用关系')
+            for role, records in [('model', calls), ('user', replies)]:
+                lines = [line for row in wire if row['role'] == role for part in row['parts']
+                    for line in part.get('text', '').splitlines() if '归属未知） ' in line]
+                require([json.loads(line.split('归属未知） ', 1)[1]) for line in lines] == records,
+                    '出站历史的角色、顺序或正文错误')
+    return history
+
+
 def verify_parallel_tools(request, wait_idle, base):
     """首条工具 SSE 后断开，按真实 AGY 回环覆盖连续并行回填。@param request 公共入口。@param wait_idle 实际排空。@param base 模型路径。@return 验证摘要。"""
+    closed_history = verify_closed_tool_history(request, wait_idle, base)
     for counts, id_modes in [((2,), ('ordered',)), ((6,4,3), ('alias','explicit','mixed'))]:
         initial_count=len(Upstream.calls)
         marker='TLS_SYNTHETIC_TOOL_PARALLEL' + ('_CHAIN' if len(counts)>1 else '')
         body={'contents':[{'role':'user','parts':[{'text':marker}]}], 'tools':[{'functionDeclarations':[
             {'name':name,'parameters':{'type':'OBJECT','properties':{'x':{'type':'INTEGER'}}}}
             for name in ('synthetic_tool','synthetic_lookup')]}]}
+        if len(counts) > 1:
+            # 歧义旧批次与随后多轮真实回填共存，重读仍应复用同一份答复。
+            body['contents'] = [*closed_history, *body['contents']]
         previous_count=0
         for count, id_mode in zip(counts,id_modes):
             status,raw=request(base+'streamGenerateContent?alt=sse',body,first_tool_frame=True)

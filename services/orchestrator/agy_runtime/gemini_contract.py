@@ -174,10 +174,30 @@ def _ordered_tool_results(calls, values):
     return results
 
 
+def _closed_batch_results(contents, model_index, calls):
+    """恢复已结束批次的结果。@param contents 消息。@param model_index 调用行。@param calls 原生调用。@return 按调用排列的结果，归属未知时返回 None。"""
+    replies = []
+    for index in range(model_index + 1, len(contents)):
+        row = contents[index]
+        if not isinstance(row, dict) or row.get('role', 'user') != 'user':
+            break
+        replies.extend(value for _, value in _turn_parts(row, 'functionResponse'))
+    if len(calls) == len(replies) == 1:
+        original = _turn_parts(contents[model_index], 'functionCall')[0][1]
+        if 'id' not in original and 'id' not in replies[0]:
+            return [replies[0].get('response')]
+    return _ordered_tool_results(calls, replies)
+
+
 def native_history(contents, tool_names=(), gif=None, *, native_model):
     """映射多 Part 和完整函数结果。@param contents Gemini 内容。@param tool_names 工具名。@param gif GIF 预算。@param native_model 本轮执行ID。@return 原生步骤。"""
     if not isinstance(contents,list) or not contents:raise InputError('invalid_gemini_contents')
     contents = _legacy_tool_history(contents, tool_names)
+    # 网关从最后一条模型消息识别当前回填。工具结果后面的用户附言也可能属于这次回填。
+    last_model = next((i for i in reversed(range(len(contents)))
+                       if isinstance(contents[i], dict) and contents[i].get('role') == 'model'), -1)
+    historical_results = None
+    unbound = False
     steps=[];pending=[];used=set();tool_results=[]
     for i,content in enumerate(contents):
         path='/body/contents/'+str(i);checked_fields(content,{'role','parts'},path)
@@ -207,19 +227,31 @@ def native_history(contents, tool_names=(), gif=None, *, native_model):
                 call=part['functionCall'];checked_fields(call,{'name','args','id'},location+'/functionCall')
                 name=text(call.get('name'));args=call.get('args',{})
                 ident=text(call.get('id','gemini-history-'+str(i)+'-'+str(j)))
-                if not name or not ident or ident in used or not isinstance(args,dict):raise InputError('invalid_gemini_function_call:'+location)
-                used.add(ident);native={'id':ident,'name':name,'argumentsJson':encode(args)};call_signature(part.get('thoughtSignature'),native);calls.append(native)
+                if not name or not ident or not isinstance(args, dict):
+                    raise InputError('invalid_gemini_function_call:'+location)
+                if i == last_model:
+                    if ident in used:
+                        raise InputError('invalid_gemini_function_call:'+location)
+                    used.add(ident)
+                native={'id':ident,'name':name,'argumentsJson':encode(args)};call_signature(part.get('thoughtSignature'),native);calls.append(native)
             else:
-                if role!='user' or response:raise InputError('invalid_gemini_function_response_order:'+location)
+                if role != 'user' or (response and not unbound):
+                    raise InputError('invalid_gemini_function_response_order:'+location)
                 value=part['functionResponse'];checked_fields(value,{'name','response','id'},location+'/functionResponse')
-                text(value.get('name'));result=value.get('response')
-                if not isinstance(result,dict):raise InputError('invalid_function_response:'+location)
+                name = text(value.get('name'))
+                if not isinstance(value.get('response'), dict):
+                    raise InputError('invalid_function_response:'+location)
+                if not name or ('id' in value and (not isinstance(value['id'], str) or not value['id'])):
+                    raise InputError('ambiguous_or_unknown_function_response:'+location)
+                if unbound:
+                    response.append('历史工具结果（归属未知） ' + encode({'functionResponse': value}))
+                    continue
                 if not pending or len(tool_results) == len(pending):
                     raise InputError('ambiguous_or_unknown_function_response:'+location)
                 tool_results.append(value)
         if pending and len(tool_results) == len(pending):
             # 一个历史工具轮可跨多条用户内容，收齐才能保留较晚出现的显式 ID。
-            ordered = _ordered_tool_results(pending, tool_results)
+            ordered = historical_results if historical_results is not None else _ordered_tool_results(pending, tool_results)
             if ordered is None:
                 raise InputError('ambiguous_or_unknown_function_response:'+path)
             for call, result in zip(pending, ordered):
@@ -233,6 +265,25 @@ def native_history(contents, tool_names=(), gif=None, *, native_model):
             tool_results.clear()
         if role=='model':
             if pending:raise InputError('missing_function_response:'+path)
+            historical_results = None
+            unbound = False
+            if calls and i < last_model:
+                identifiers = {call['id'] for call in calls}
+                # 已转为文本的调用没有原生归属，其编号也无需占用后续工具轮的位置。
+                if len(identifiers) == len(calls) and identifiers.isdisjoint(used):
+                    historical_results = _closed_batch_results(contents, i, calls)
+                    if historical_results is not None:
+                        used.update(identifiers)
+                unbound = historical_results is None
+                if unbound:
+                    # 多工具的完成顺序可能改变。保留两侧原始记录与角色，避免捏造工具归属。
+                    response = []
+                    for part in parts:
+                        if 'functionCall' in part:
+                            response.append('历史工具调用（结果归属未知） ' + encode({'functionCall': part['functionCall']}))
+                        elif 'text' in part and not part.get('thought'):
+                            response.append(part['text'])
+                    calls = []
             planner={'response':'\n'.join(response),'modifiedResponse':'\n'.join(response),'stopReason':'STOP_REASON_STOP_PATTERN'}
             if thinking:
                 planner['thinking']='\n'.join(thinking)

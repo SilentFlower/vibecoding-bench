@@ -857,6 +857,63 @@ class AgyRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, 'ambiguous_or_unknown_function_response'):
             gemini_contract.native_history(contents, ['call_123'], native_model=self.fixed_model[1])
 
+    def test_closed_tool_batch_allows_a_new_question_and_preserves_the_caller_body(self):
+        """旧工具记录作为上下文导入，新问题及随后回填仍使用原始正文。@return 无。"""
+        later = [{'role': 'model', 'parts': [{'text': '上一轮已结束'}]},
+            {'role': 'user', 'parts': [{'text': '新的问题'}]}]
+        for names, aliases in [(['Read'], ['abcdefgh']), (['Read', 'List', 'Read'], ['call_3', 'call_1', 'call_2'])]:
+            with self.subTest(names=names):
+                calls = [{'functionCall': {'name': name, 'args': {'index': i}}} for i, name in enumerate(names)]
+                results = [{'functionResponse': {'name': alias, 'response': {'value': alias}}} for alias in aliases]
+                model = {'role': 'model', 'parts': [calls[0], {'text': '调用说明'}, *calls[1:]]}
+                users = [{'role': 'user', 'parts': [part]} for part in results]
+                users[-1]['parts'].append({'text': '工具附言'})
+                body = {'contents': [model, *users, *later]}
+                original = copy.deepcopy(body)
+                decoded = request({'schema_version': 1, 'type': 'gemini_request', 'request_id': 'history',
+                    'model': self.fixed_model[0], 'body': body}, fixed_model=self.fixed_model)
+                self.assertEqual(original, body)
+                self.assertEqual(original, decoded['gemini_body'])
+                steps = decoded['native_steps']
+                self.assertEqual(steps[-1]['userInput']['userResponse'], '新的问题')
+                if len(names) == 1:
+                    self.assertEqual(steps[0]['plannerResponse']['toolCalls'], [steps[1]['metadata']['toolCall']])
+                    self.assertEqual(steps[1]['generic']['result']['resultValue'],
+                        gemini_contract.native_value(results[0]['functionResponse']['response']))
+                else:
+                    plan = steps[0]['plannerResponse']
+                    self.assertNotIn('toolCalls', plan)
+                    self.assertFalse(any('generic' in step for step in steps))
+                    lines = plan['response'].splitlines()
+                    self.assertEqual(lines[1], '调用说明')
+                    self.assertEqual([json.loads(line[line.index('{'):]) for line in (lines[0], *lines[2:])], calls)
+                    for i, part in enumerate(results):
+                        lines = steps[i + 1]['userInput']['userResponse'].splitlines()
+                        self.assertEqual(json.loads(lines[0][lines[0].index('{'):]), part)
+                    self.assertEqual(lines[1:], ['工具附言'])
+                active = {'name': 'Read', 'args': {}, 'id': 'current'}
+                incoming = {'contents': [*original['contents'], {'role': 'model', 'parts': [{'functionCall': active}]},
+                    {'role': 'user', 'parts': [{'functionResponse': {'name': 'Read', 'id': 'current', 'response': {'ok': True}}}]}]}
+                self.assertEqual(gemini_contract.continuation_results(original, [active], incoming), [{'ok': True}])
+                incoming['contents'][-1]['parts'][0]['functionResponse']['id'] = 'wrong'
+                with self.assertRaisesRegex(InputError, 'gemini_pending_results_mismatch'):
+                    gemini_contract.continuation_results(original, [active], incoming)
+                with self.assertRaisesRegex(InputError, 'ambiguous_or_unknown_function_response'):
+                    gemini_contract.native_history([model, *users], native_model=self.fixed_model[1])
+
+    def test_closed_conflicting_ids_stay_in_the_transcript_and_leave_the_live_id_available(self):
+        """旧记录的冲突编号作为历史数据保留，当轮只绑定实际回填。@return 无。"""
+        calls = [{'functionCall': {'name': name, 'id': 'reused'}} for name in ('Read', 'List')]
+        replies = [{'functionResponse': {'name': name, 'id': 'reused', 'response': {}}} for name in ('List', 'Read')]
+        rows = [{'role': 'model', 'parts': calls}, {'role': 'user', 'parts': replies},
+            {'role': 'model', 'parts': calls[:1]}, {'role': 'user', 'parts': replies[1:]}]
+        steps = gemini_contract.native_history(rows, native_model=self.fixed_model[1])
+        self.assertNotIn('toolCalls', steps[0]['plannerResponse'])
+        self.assertEqual(steps[-1]['metadata']['toolCall']['id'], 'reused')
+        replies[0]['functionResponse']['response'] = None
+        with self.assertRaisesRegex(InputError, 'invalid_function_response'):
+            gemini_contract.native_history(rows, native_model=self.fixed_model[1])
+
     def test_mixed_tool_history_pairs_results_across_user_contents(self):
         """历史和实时回填按工具名补齐，并保留稍后收到的显式 ID。@return 无。"""
         names = ('synthetic_lookup', 'synthetic_tool', 'synthetic_tool', 'synthetic_tool')
