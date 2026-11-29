@@ -9,6 +9,7 @@ from .contract import InputError
 RULE_VERSION = 'new-api-homoglyph-v1'
 POLICY_SOURCE = 'cortex_custom_system'
 USER_REMINDER_SOURCE = 'cortex_user_reminder'
+NATIVE_DEFAULT_SOURCE = 'cortex_native_default'
 REMINDER_SYSTEM_INSTRUCTION = (
     "Use the provided context to answer the user's request. "
     "When working on multi-step tasks or calling tools, briefly share your progress and explain what you are doing and why. "
@@ -25,13 +26,17 @@ def default_policy() -> dict:
 def decode_policy(value) -> dict:
     """严格校验受信策略快照。@param value 私有策略对象。@return 独立快照。"""
     required = {'schema_version', 'enabled', 'rule_version'}
-    allowed = required | {'user_reminder_index'}
+    allowed = required | {'user_reminder_index', 'use_native_defaults'}
     if not isinstance(value, dict) or not required <= value.keys() <= allowed:
         raise InputError('invalid_system_prompt_policy')
     if type(value['schema_version']) is not int or value['schema_version'] != 1 or type(value['enabled']) is not bool:
         raise InputError('invalid_system_prompt_policy')
     if value['rule_version'] != RULE_VERSION:
         raise InputError('unsupported_system_prompt_rule')
+    if 'use_native_defaults' in value and (
+        value['use_native_defaults'] is not True or 'user_reminder_index' in value
+    ):
+        raise InputError('invalid_system_prompt_policy')
     if 'user_reminder_index' in value:
         index = value['user_reminder_index']
         if type(index) is not int or index < 0:
@@ -70,6 +75,11 @@ def prepare_system(system: str, contents, policy: dict) -> tuple[str, list, dict
     if not isinstance(contents, list) or not contents:
         raise InputError('invalid_gemini_contents')
     submitted, report = transform_system(system, policy)
+    if policy.get('use_native_defaults'):
+        if system:
+            raise InputError('invalid_system_prompt_policy')
+        report['source'] = NATIVE_DEFAULT_SOURCE
+        return submitted, contents, report
     index = policy.get('user_reminder_index')
     if index is None:
         return submitted, contents, report

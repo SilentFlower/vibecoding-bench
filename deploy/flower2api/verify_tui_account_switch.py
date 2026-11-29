@@ -23,8 +23,8 @@ from verify_tui_http_handoff import (
 )
 
 SCRIPT = Path(__file__).resolve()
-V1_LAUNCHER = '017ec892b9dfbf08bf4cb2e5bf59048cb41a0ecfc21b1ad518751a23a911b9b7'
-V1_IMAGE = 'eec33dc1466f4180f0448b2524c67b10656764603592aad73e26b0389d3c26eb'
+V1_LAUNCHER = '11b466e18b5070812d8ac6fc2ac155a0c4fa3e6ce0efb49384d1acea3f3cabd4'
+V1_IMAGE = '32c4b0903ebe32100ff2350f32949470c58f73ad8aa63b8671048597b939094c'
 V1_TOOL_PROMPT = 'Return the client-side Read tool before completing the native turn.'
 
 

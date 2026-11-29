@@ -12,10 +12,11 @@ use crate::config::Config;
 use crate::store::database_schema::migrate_legacy;
 use crate::store::db::{connect_sqlite, sqlite_connection_options};
 use crate::store::{
-    account_platform_schema, account_work_schema, agy_media_schema, agy_recovery_schema,
-    agy_safety_schema, agy_system_reminder_schema, agy_tool_receipts_schema, claude_legacy_retirement, proxy_schema,
-    proxy_sync_schema, request_records_schema, session_policy_block_schema, tui_backend_schema,
-    tui_oauth_refresh_schema, tui_system_prompt_schema, usage_history_schema,
+    account_platform_schema, account_system_prompt_schema, account_work_schema, agy_media_schema,
+    agy_recovery_schema, agy_safety_schema, agy_system_reminder_schema, agy_tool_receipts_schema,
+    claude_legacy_retirement, proxy_schema, proxy_sync_schema, request_records_schema,
+    session_policy_block_schema, tui_backend_schema, tui_oauth_refresh_schema,
+    tui_system_prompt_schema, usage_history_schema,
 };
 
 /// 返回初始迁移源码摘要，测试代码不进入持久合同。
@@ -42,6 +43,13 @@ fn registry() -> Result<Value, sqlx::Error> {
         return Err(sqlx::Error::Protocol("迁移定义与登记不符".into()));
     }
     for (index, step) in steps.iter().enumerate() {
+        if step["id"] == "gateway.account-system-prompt.18"
+            && step["checksum"] != account_system_prompt_schema::checksum()
+        {
+            return Err(sqlx::Error::Protocol(
+                "账号系统提示词覆盖迁移摘要与登记不符".into(),
+            ));
+        }
         if step["id"] == "gateway.claude-legacy-retirement.17"
             && step["checksum"] != claude_legacy_retirement::checksum()
         {
@@ -349,6 +357,9 @@ pub async fn plan(pool: &AnyPool, target: Option<usize>) -> Result<Value, sqlx::
     if rows.len() >= 16 {
         tui_system_prompt_schema::verify(pool).await?;
     }
+    if rows.len() >= 18 {
+        account_system_prompt_schema::verify(pool).await?;
+    }
     for step in &mut steps {
         step["state"] = json!(
             if step["version"].as_u64().unwrap_or(u64::MAX) <= rows.len() as u64 {
@@ -389,6 +400,7 @@ pub async fn migrate(pool: &AnyPool, driver: &str) -> Result<(), sqlx::Error> {
         tui_oauth_refresh_schema::apply(&mut transaction).await?;
         tui_system_prompt_schema::apply(&mut transaction, driver).await?;
         claude_legacy_retirement::apply(&mut transaction).await?;
+        account_system_prompt_schema::apply(&mut transaction, driver).await?;
         transaction.commit().await?;
         return Ok(());
     }
@@ -442,7 +454,8 @@ pub async fn apply(
                 | "gateway.agy-recovery.14"
                 | "gateway.tui-oauth-refresh.15"
                 | "gateway.tui-system-prompt.16"
-                | "gateway.claude-legacy-retirement.17",
+                | "gateway.claude-legacy-retirement.17"
+                | "gateway.account-system-prompt.18",
             ) => {}
             _ => return Err(sqlx::Error::Protocol("迁移实现尚未登记".into())),
         }
@@ -499,6 +512,9 @@ pub async fn apply(
         }
         if step["id"] == "gateway.claude-legacy-retirement.17" {
             claude_legacy_retirement::apply(&mut transaction).await?;
+        }
+        if step["id"] == "gateway.account-system-prompt.18" {
+            account_system_prompt_schema::apply(&mut transaction, "sqlite").await?;
         }
         sqlx::query("CREATE TABLE IF NOT EXISTS system_schema_migrations (migration_id TEXT PRIMARY KEY,version INTEGER NOT NULL UNIQUE,checksum TEXT NOT NULL,applied_at TEXT NOT NULL,operation_id TEXT NOT NULL)")
             .execute(&mut *transaction).await?;
@@ -597,7 +613,7 @@ mod tests {
             .execute(&database).await.unwrap();
         assert_eq!(
             apply(&database, &operation, None).await.unwrap()["current_version"],
-            17
+            18
         );
         let store = AccountStore::new(database.clone(), "sqlite".into());
         let account = store.get_by_id(41).await.unwrap();
@@ -622,7 +638,7 @@ mod tests {
             apply(&database, &Uuid::new_v4().to_string(), None)
                 .await
                 .unwrap()["current_version"],
-            17
+            18
         );
         assert_eq!(
             plan(&database, Some(13)).await.unwrap()["state"],
@@ -683,7 +699,7 @@ mod tests {
         let upgrade = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(upgrade["current_version"], 17);
+        assert_eq!(upgrade["current_version"], 18);
         let value: (i64, String, i32) = sqlx::query_as(
             "SELECT id,platform,agy_system_prompt_as_user_reminder FROM accounts WHERE id=17",
         )
@@ -748,7 +764,10 @@ mod tests {
         sqlx::query("UPDATE settings SET value='configured' WHERE key='bootstrap_model_options_mode'")
             .execute(&database).await.unwrap();
 
-        assert_eq!(apply(&database, &operation, None).await.unwrap()["current_version"], 17);
+        assert_eq!(
+            apply(&database, &operation, None).await.unwrap()["current_version"],
+            18
+        );
         let accounts = AccountStore::new(database.clone(), "sqlite".into());
         for (id, active, target, binding, revision) in [
             (41_i64, "native293", "tui_v2", "first:1", 5),
@@ -836,8 +855,9 @@ mod tests {
             plan(&database, Some(15)).await.unwrap()["state"],
             "compatible_newer"
         );
+        previous.tui_system_prompt_policy = TuiSystemPromptPolicy::UserReminder;
         accounts
-            .update_with_system_prompt(&previous, Some(TuiSystemPromptPolicy::UserReminder))
+            .update_with_system_prompt(&previous, &["tui_system_prompt_policy"])
             .await
             .unwrap();
         let saved = accounts.get_by_id(16).await.unwrap();
@@ -845,6 +865,58 @@ mod tests {
         assert_eq!(
             saved.tui_system_prompt_policy,
             TuiSystemPromptPolicy::UserReminder
+        );
+    }
+
+    /// 验证第 17 版存量位置原样升级，显式覆盖在重复迁移后仍按账号保存。@return 无。
+    #[tokio::test]
+    async fn account_system_prompt_override_preserves_previous_settings() {
+        let database = pool().await;
+        let operation = Uuid::new_v4().to_string();
+        apply(&database, &operation, Some(17)).await.unwrap();
+        sqlx::query(
+            "INSERT INTO accounts(id,email,token,device_id,platform,tui_system_prompt_policy,agy_system_prompt_as_user_reminder,agy_system_prompt_homoglyph_enabled)
+            VALUES(18,'v2@example.test','synthetic','fixture','claude_code','user_reminder',0,0),
+                (19,'agy@example.test','synthetic','fixture','antigravity','append',1,1)",
+        )
+        .execute(&database)
+        .await
+        .unwrap();
+        apply(&database, &operation, None).await.unwrap();
+        let accounts = AccountStore::new(database.clone(), "sqlite".into());
+        let mut v2 = accounts.get_by_id(18).await.unwrap();
+        let agy = accounts.get_by_id(19).await.unwrap();
+        assert!(!v2.ignore_client_system_prompt && !agy.ignore_client_system_prompt);
+        assert_eq!(
+            v2.tui_system_prompt_policy,
+            TuiSystemPromptPolicy::UserReminder
+        );
+        assert!(agy.agy_system_prompt_as_user_reminder && agy.agy_system_prompt_homoglyph_enabled);
+
+        let stale = v2.clone();
+        v2.ignore_client_system_prompt = true;
+        accounts
+            .update_with_system_prompt(&v2, &["ignore_client_system_prompt"])
+            .await
+            .unwrap();
+        accounts.update(&stale).await.unwrap();
+        apply(&database, &operation, None).await.unwrap();
+        let saved = accounts.get_by_id(18).await.unwrap();
+        assert!(saved.ignore_client_system_prompt);
+        assert_eq!(
+            saved.tui_system_prompt_policy,
+            TuiSystemPromptPolicy::UserReminder
+        );
+        assert!(
+            !accounts
+                .get_by_id(19)
+                .await
+                .unwrap()
+                .ignore_client_system_prompt
+        );
+        assert_eq!(
+            plan(&database, Some(17)).await.unwrap()["state"],
+            "compatible_newer"
         );
     }
 
@@ -920,7 +992,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 17);
+        assert_eq!(result["current_version"], 18);
         let preserved: Vec<(String, String, String, String)> = sqlx::query_as(
             "SELECT migration_id,CAST(version AS TEXT),checksum,operation_id FROM system_schema_migrations WHERE version<=6 ORDER BY version",
         )
@@ -951,7 +1023,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 17);
+        assert_eq!(result["current_version"], 18);
         let duration: String = sqlx::query_scalar(
             "SELECT value FROM settings WHERE key='session_policy_block_duration_minutes'",
         )
@@ -989,7 +1061,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 17);
+        assert_eq!(result["current_version"], 18);
         let original: String =
             sqlx::query_scalar("SELECT operation_id FROM system_schema_migrations")
                 .fetch_one(&database)

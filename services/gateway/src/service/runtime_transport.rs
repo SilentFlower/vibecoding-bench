@@ -1,6 +1,6 @@
 //! v3 账号容器传输边界：复用原 HTTP/TLS 发送规则，不负责协议改写或重试。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Error as IoError, Write};
 use std::iter::once;
@@ -39,6 +39,7 @@ use regex::Regex;
 use reqwest::redirect::Policy;
 use reqwest::{Body as RequestBody, Client, Response as PrivateResponse, StatusCode};
 use serde::{Deserialize, Serialize};
+use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -60,9 +61,12 @@ use crate::service::native_contract::{
     NativeSourceVersion,
 };
 use crate::service::native_runtime::{NativePool, NativeSenderConfig, NativeSubmission};
+use crate::service::raw_json::RawObject;
 #[cfg(target_os = "linux")]
 use crate::service::request_session::valid_id;
-use crate::service::rewriter::{CacheControlTtlRewrite, MessageCacheControlRewrite};
+use crate::service::rewriter::{
+    CLAUDE_CODE_SYSTEM_PROMPT, CacheControlTtlRewrite, MessageCacheControlRewrite,
+};
 use crate::service::runtime_background::{BACKGROUND_HEADER, BackgroundPurpose};
 use crate::service::runtime_bridge::config as runtime_management_config;
 use crate::service::tui_backend::TUI_V2;
@@ -840,6 +844,9 @@ impl PreparedTransport {
         disable_safety_filtering: bool,
         operation: AgyOperation,
     ) -> Result<reqwest::Response, AppError> {
+        if system_prompt_policy.use_native_defaults && body.get("systemInstruction").is_some() {
+            return Err(AppError::Internal("AGY 默认系统段投影不完整".into()));
+        }
         let PreparedRoute::V3 { client, binding } = &self.route else {
             return Err(AppError::ServiceUnavailable(
                 "AGY需要受管账号运行环境".into(),
@@ -1113,12 +1120,34 @@ impl TuiReceiptProbe {
     }
 }
 
+/// 受信 V2 发送器的状态能力与已选内层版本。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct TuiSenderStatus {
+    pub(super) idle: bool,
+    pub(super) receipt_idle: Option<bool>,
+    pub(super) agent_summary: bool,
+    pub(super) system_prompt_policy: bool,
+    pub(super) direct_https: bool,
+    pub(super) cli_version: Option<String>,
+}
+
+/// 读取状态帧专用的 CLI 版本字段。@param status 已核验状态帧。@return 已报告的官方版本号。
+pub(super) fn tui_status_cli_version(status: &Value) -> Option<String> {
+    static VERSION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\A[0-9]{1,9}(?:\.[0-9]{1,9}){2}\z").expect("固定 CLI 版本格式")
+    });
+    status["cli_version"]
+        .as_str()
+        .filter(|value| VERSION.is_match(value))
+        .map(str::to_owned)
+}
+
 async fn tui_status(
     client: &Client,
     binding: &TransportBinding,
     fixture: bool,
     probe: Option<&TuiReceiptProbe>,
-) -> Result<(bool, bool, bool, bool), TuiV2Unavailable> {
+) -> Result<TuiSenderStatus, TuiV2Unavailable> {
     let mut request = client
         .get(format!(
             "{}/internal/status",
@@ -1147,22 +1176,24 @@ async fn tui_status(
         .await
         .map_err(|_| TuiV2Unavailable::ReadinessUnverified)?;
     let idle = tui_status_snapshot(binding, &status, fixture)?;
-    let summary = status["tui_v2"]["agent_summary_protocol"] == 1;
-    let system_prompt_policy = status["tui_v2"]["client_system_prompt_policy_protocol"] == 1;
-    let direct_https = !fixture && status["tui_v2"]["direct_https_protocol"] == 1;
-    if probe.is_some() {
+    let tui = &status["tui_v2"];
+    let receipt_idle = if probe.is_some() {
         if !fixture && status["evidence_ok"] != true {
             return Err(TuiV2Unavailable::ReadinessUnverified);
         }
         // 旧 sender 没有逐轮报告，只有完全空闲才能证明原轮已退出。
-        return Ok((
-            status["tui_v2"]["receipt_idle"].as_bool().unwrap_or(idle),
-            summary,
-            system_prompt_policy,
-            direct_https,
-        ));
-    }
-    Ok((idle, summary, system_prompt_policy, direct_https))
+        tui["receipt_idle"].as_bool()
+    } else {
+        None
+    };
+    Ok(TuiSenderStatus {
+        idle: receipt_idle.unwrap_or(idle),
+        receipt_idle,
+        agent_summary: tui["agent_summary_protocol"] == 1,
+        system_prompt_policy: tui["client_system_prompt_policy_protocol"] == 1,
+        direct_https: !fixture && tui["direct_https_protocol"] == 1,
+        cli_version: tui_status_cli_version(tui),
+    })
 }
 
 fn tui_status_snapshot(
@@ -1270,13 +1301,13 @@ async fn probe_tui_account(
             predecessors,
             ..
         } = tui_transport(account, None, registered, false).await?;
-        let (idle, _, system_prompt_policy, direct_https) =
-            tui_status(&client, &binding, fixture, probe).await?;
+        let status = tui_status(&client, &binding, fixture, probe).await?;
         Ok(TuiBindingStatus {
             key: tui_sender_key(&binding, fixture),
-            idle,
-            system_prompt_policy,
-            direct_https,
+            idle: status.idle,
+            system_prompt_policy: status.system_prompt_policy,
+            direct_https: status.direct_https,
+            cli_version: status.cli_version,
             predecessors,
         })
     })
@@ -1299,6 +1330,7 @@ pub(super) struct TuiBindingStatus {
     pub(super) idle: bool,
     pub(super) system_prompt_policy: bool,
     pub(super) direct_https: bool,
+    pub(super) cli_version: Option<String>,
     predecessors: Vec<String>,
 }
 
@@ -1447,6 +1479,7 @@ pub(super) async fn tui_switch_status(account: &Account) -> Result<TuiBindingSta
         idle: sender.idle,
         system_prompt_policy: sender.system_prompt_policy,
         direct_https: sender.direct_https,
+        cli_version: sender.cli_version,
         predecessors: sender.predecessors,
     })
 }
@@ -1574,6 +1607,7 @@ pub(super) struct TuiReadySender {
     agent_summary: bool,
     system_prompt_policy: bool,
     direct_https: bool,
+    cli_version: Option<String>,
     direct_required: bool,
     predecessors: Vec<String>,
     tui_oauth_profile: Option<Map<String, Value>>,
@@ -1615,7 +1649,7 @@ pub(super) async fn ready_tui_sender(
     let budget = deadline
         .checked_duration_since(Instant::now())
         .ok_or_else(deadline_reached)?;
-    let (transport, (idle, agent_summary, system_prompt_policy, direct_https)) = timeout(budget, async {
+    let (transport, status) = timeout(budget, async {
         let transport = tui_transport(account, wake.then_some(budget), registered, true).await?;
         if registered.is_none()
             && !transport.fixture
@@ -1624,17 +1658,17 @@ pub(super) async fn ready_tui_sender(
             // 滚动更新的旧本机绑定仍可被发现。仅已登记回执可以继续使用该发行的发送器。
             return Err(TuiV2Unavailable::BindingUnverified);
         }
-        let (idle, agent_summary, system_prompt_policy, direct_https) = tui_status(
+        let status = tui_status(
             &transport.client,
             &transport.binding,
             transport.fixture,
             None,
         )
         .await?;
-        if !transport.fixture && !direct_https {
+        if !transport.fixture && !status.direct_https {
             return Err(TuiV2Unavailable::DirectUnavailable);
         }
-        Ok((transport, (idle, agent_summary, system_prompt_policy, direct_https)))
+        Ok((transport, status))
     })
     .await
     .map_err(|_| deadline_reached())?
@@ -1655,10 +1689,11 @@ pub(super) async fn ready_tui_sender(
         client,
         binding,
         key,
-        idle,
-        agent_summary,
-        system_prompt_policy,
-        direct_https,
+        idle: status.idle,
+        agent_summary: status.agent_summary,
+        system_prompt_policy: status.system_prompt_policy,
+        direct_https: status.direct_https,
+        cli_version: status.cli_version,
         direct_required: !fixture,
         predecessors,
         tui_oauth_profile,
@@ -2250,13 +2285,106 @@ pub(super) fn tui_input_rejection(reason: &str) -> Option<AppError> {
 /// 判断正文是否自报原生 billing 格式。@param body 入站正文。@return 是否含原生格式标记。
 pub(super) fn has_tui_billing_marker(body: &Value) -> bool {
     let system = &body["system"];
-    let marked = |s: &str| s.trim_start().starts_with("x-anthropic-billing-header:");
-    system.as_str().is_some_and(marked)
+    system.as_str().is_some_and(tui_billing_text)
         || system.as_array().is_some_and(|blocks| {
             blocks
                 .iter()
-                .any(|block| block["text"].as_str().is_some_and(marked))
+                .any(|block| block["text"].as_str().is_some_and(tui_billing_text))
         })
+}
+
+fn tui_billing_text(text: &str) -> bool {
+    text.trim_start().starts_with("x-anthropic-billing-header:")
+}
+
+fn tui_native_system_carrier(
+    system: &RawValue,
+    format: Option<&str>,
+) -> Result<Option<Box<RawValue>>, AppError> {
+    let invalid_native =
+        || tui_input_rejection("invalid_native_request").expect("已登记原生输入错误");
+    let system: Value = serde_json::from_str(system.get())
+        .map_err(|_| tui_input_rejection("invalid_system").expect("已登记系统段格式错误"))?;
+    if let Some(text) = system.as_str() {
+        return if tui_billing_text(text) {
+            Err(invalid_native())
+        } else {
+            Ok(None)
+        };
+    }
+    let blocks = system
+        .as_array()
+        .ok_or_else(|| tui_input_rejection("invalid_system").expect("已登记系统段格式错误"))?;
+    let mut billing = blocks.iter().enumerate().filter(|(_, block)| {
+        block["text"].as_str().is_some_and(tui_billing_text)
+    });
+    let carrier = if let Some((index, block)) = billing.next() {
+        if index != 0 || billing.next().is_some() {
+            return Err(invalid_native());
+        }
+        // 首段仍交给事件源核对归因格式和账号元数据，原生构造器会以自己的账单段发送。
+        block.clone()
+    } else if format.is_some()
+        && let Some(block) = blocks.first()
+        && block["type"] == "text"
+        && let Some(text) = block["text"].as_str()
+        && matches!(text, CLAUDE_CODE_SYSTEM_PROMPT | "You are a Claude agent, built on Anthropic's Claude Agent SDK.")
+    {
+        // 固定身份仅用于缺省归因的本地 CLI 分类，完整指令仍由内层 CLI 生成。
+        json!({"type": "text", "text": text})
+    } else {
+        return Ok(None);
+    };
+    to_raw_value(&[carrier])
+        .map(Some)
+        .map_err(|_| AppError::Internal("V2 原生归因载体编码失败".into()))
+}
+
+#[derive(Deserialize)]
+struct TuiSystemRow<'a> {
+    role: String,
+    #[serde(borrow)]
+    output_config: Option<&'a RawValue>,
+}
+
+/// 使用旧源已支持的省略指令合同。@param body 原始正文。@param format 已核验 CLI 格式。
+/// @return 只含相同业务消息、工具和必要协议载体的发送副本。
+fn omit_tui_system_prompt(body: &Bytes, format: Option<&str>) -> Result<Bytes, AppError> {
+    let invalid = |reason| tui_input_rejection(reason).expect("已登记 Messages 输入错误");
+    let encode_error = |_| AppError::Internal("V2 正文投影编码失败".into());
+    let mut root: RawObject =
+        serde_json::from_slice(body).map_err(|_| invalid("invalid_parameter"))?;
+    let mut keys = HashSet::with_capacity(root.0.len());
+    if !root.0.iter().all(|(name, _)| keys.insert(name)) {
+        return Err(invalid("invalid_parameter"));
+    }
+    if let Some(system) = root.field("system") {
+        if let Some(carrier) = tui_native_system_carrier(system, format)? {
+            *system = carrier;
+        } else {
+            root.remove("system");
+        }
+    }
+    let messages = root.field("messages").ok_or_else(|| invalid("invalid_messages"))?;
+    let rows: Vec<Box<RawValue>> =
+        serde_json::from_str(messages.get()).map_err(|_| invalid("invalid_messages"))?;
+    let mut dialogue = Vec::with_capacity(rows.len());
+    for raw in rows {
+        let row: TuiSystemRow<'_> =
+            serde_json::from_str(raw.get()).map_err(|_| invalid("invalid_message"))?;
+        if row.role != "system" {
+            dialogue.push(raw);
+        } else if row.output_config.is_some() {
+            // 轮次控制与系统文本分开处理，留空内容可保留原位置和参数。
+            let mut control: RawObject =
+                serde_json::from_str(raw.get()).map_err(|_| invalid("invalid_message"))?;
+            let content = control.field("content").ok_or_else(|| invalid("invalid_content"))?;
+            *content = to_raw_value(&[] as &[Value]).map_err(encode_error)?;
+            dialogue.push(to_raw_value(&control).map_err(encode_error)?);
+        }
+    }
+    *messages = to_raw_value(&dialogue).map_err(encode_error)?;
+    serde_json::to_vec(&root).map(Bytes::from).map_err(encode_error)
 }
 
 /// 旧源仅放行已知不会在新合同中删除字段或改变准入的基本 Messages 形状。
@@ -2358,8 +2486,15 @@ pub(super) async fn prepare_tui(
             "原生进度请求需要支持独立摘要的账号发送器".into(),
         ));
     }
-    let explicit_system_policy =
-        !input.native_cc && input.system_prompt_policy != TuiSystemPromptPolicy::Append;
+    let format = input.native_cc.then(|| tui_cli_format(input.headers)).flatten();
+    let ignore_system_prompt = input.system_prompt_policy == TuiSystemPromptPolicy::Ignore;
+    let (body, system_policy) = if ignore_system_prompt {
+        // 在私有准备之前完成投影。状态查询和实际绑定可跨事件源换代。
+        (omit_tui_system_prompt(input.body, format)?, TuiSystemPromptPolicy::Append)
+    } else {
+        (input.body.clone(), input.system_prompt_policy)
+    };
+    let explicit_system_policy = !input.native_cc && system_policy != TuiSystemPromptPolicy::Append;
     if explicit_system_policy && !sender.system_prompt_policy {
         super::diagnostics::tui_admission_rejected("tui_prepare_system_prompt_capability");
         return Err(AppError::ServiceUnavailable(
@@ -2455,14 +2590,9 @@ pub(super) async fn prepare_tui(
         );
     }
     if explicit_system_policy {
-        prepare = prepare.header(
-            TUI_SYSTEM_PROMPT_POLICY,
-            input.system_prompt_policy.as_str(),
-        );
+        prepare = prepare.header(TUI_SYSTEM_PROMPT_POLICY, system_policy.as_str());
     }
-    if input.native_cc
-        && let Some(format) = tui_cli_format(input.headers)
-    {
+    if let Some(format) = format {
         prepare = prepare.header(TUI_INPUT_FORMAT, format);
     }
     prepare = prepare.header(TUI_MODEL_HEADER_POLICY, "1");
@@ -2479,7 +2609,7 @@ pub(super) async fn prepare_tui(
         prepare = prepare.header(name, tui_header_value(&value)?);
     }
     let response = prepare
-        .body(input.body.clone())
+        .body(body)
         .timeout(remaining()?)
         .send()
         .await
@@ -2578,6 +2708,14 @@ pub(super) async fn prepare_tui(
             {
                 return Err(AppError::ServiceUnavailable(
                     "V2 sender 未确认客户端系统提示词动作".into(),
+                ));
+            }
+            if ignore_system_prompt && input.permission_classifier
+                && !tui_projection_marker(response.headers(), TUI_PERMISSION_CLASSIFIER, "1")
+            {
+                // 旧源需要从系统正文识别该独立轮。缺少工作区回执时停在准备阶段。
+                return Err(AppError::ServiceUnavailable(
+                    "当前 V2 事件源未确认独立权限判定工作区".into(),
                 ));
             }
             match response
@@ -3115,8 +3253,8 @@ impl PreparedTransport {
     }
 
     /// 在发送准入之前校验账号原生能力，准备失败不记录模型提交。
-    /// @return 已验证原始输入协议和环境代次，或明确准备错误。
-    pub async fn native_ready(&self) -> Result<(), AppError> {
+    /// @return 是否支持忽略系统指令的私有信封字段，或明确准备错误。
+    pub async fn native_ready(&self) -> Result<bool, AppError> {
         let PreparedRoute::V3 { client, binding } = &self.route else {
             return Err(AppError::ServiceUnavailable(
                 "原生方式需要 V3 账号 sender".into(),
@@ -3159,7 +3297,8 @@ impl PreparedTransport {
                 "原生运行时 2.1.293 尚未就绪".into(),
             ));
         }
-        Ok(())
+        // 原始输入协议版本不代表旧进程能解析新增信封字段。
+        Ok(capability["versions"][version]["ignore_system_prompt_protocol"] == 1)
     }
 
     /// 向具备原始输入能力的 V3 sender 提交一次请求。
@@ -3798,7 +3937,14 @@ async fn status(
                 .status(&config.binding, Some(configuration), receipt_probe.as_ref())
                 .await
             {
-                Ok((idle, receipt_idle, agent_summary, system_prompt_policy, direct_https)) => {
+                Ok(TuiSenderStatus {
+                    idle,
+                    receipt_idle,
+                    agent_summary,
+                    system_prompt_policy,
+                    direct_https,
+                    cli_version,
+                }) => {
                     if agent_summary {
                         status["agent_summary_protocol"] = json!(1);
                     }
@@ -3807,6 +3953,9 @@ async fn status(
                     }
                     if direct_https {
                         status["direct_https_protocol"] = json!(1);
+                    }
+                    if let Some(version) = cli_version {
+                        status["cli_version"] = json!(version);
                     }
                     status["ready"] = json!(true);
                     status["idle"] = json!(idle);
@@ -4081,9 +4230,14 @@ async fn native_status(
         return Err(AppError::ServiceUnavailable("账号证据写入异常".into()));
     }
     let available = state.native_pool.verify(native).is_ok();
+    let mut version = json!({"available":available,"version":"2.1.293"});
+    if available {
+        // 新字段随已核验制品声明，未就绪的版本继续沿历史状态合同。
+        version["ignore_system_prompt_protocol"] = json!(1);
+    }
     Ok(Json(
         serde_json::json!({"raw_input_protocol":1,"version":"2.1.293","environment_id":config.binding.environment_id,"generation":config.binding.generation,
-            "versions":{"2.1.293":{"available":available,"version":"2.1.293"}},
+            "versions":{"2.1.293":version},
             "release":config.native.as_ref().and_then(|native| native.release.as_ref()),
             "tls_observer":state.native_pool.tls_status(&config)}),
     ))
@@ -4678,6 +4832,8 @@ fn sender_components(config_path: String) -> (Router, Arc<AgyPool>) {
 mod tests {
     use super::*;
 
+    use std::str;
+
     use crate::service::agy_contract::AGY_SOURCE_SHA256;
     use crate::tlsfp::{parse_test_clienthello, test_request_client};
     use rustls_pki_types::CertificateDer;
@@ -4748,6 +4904,7 @@ mod tests {
                 idle: true,
                 system_prompt_policy: false,
                 direct_https: false,
+                cli_version: None,
                 predecessors: tui_predecessor_keys(
                     &current,
                     vec![
@@ -4809,6 +4966,12 @@ mod tests {
         );
         status["tui_v2"]["event_source"] = json!("local_unix");
         assert_eq!(tui_status_snapshot(binding, &status, false), Ok(true));
+        let tui = &mut status["tui_v2"];
+        assert_eq!(tui_status_cli_version(tui), None);
+        tui["cli_version"] = json!("v1.47.0");
+        assert_eq!(tui_status_cli_version(tui), None);
+        tui["cli_version"] = json!("2.1.321");
+        assert_eq!(tui_status_cli_version(tui).as_deref(), Some("2.1.321"));
         status["active"] = json!(1);
         assert_eq!(tui_status_snapshot(binding, &status, false), Ok(false));
         status["generation"] = json!(binding.generation + 1);
@@ -4816,6 +4979,39 @@ mod tests {
             tui_status_snapshot(binding, &status, false),
             Err(TuiV2Unavailable::BindingUnverified)
         );
+    }
+
+    /// 省略指令时只编辑系统位置，并复用旧源识别的原生格式载体。
+    #[test]
+    fn tui_ignore_uses_legacy_default_without_reencoding_tool_values() {
+        let raw = Bytes::from_static(
+            br#"{"system":[{"type":"text","text":"ignored"}],"messages":[{"role":"user","content":"user"},{"role":"system","content":"ignored"},{"role":"system","content":[{"type":"text","text":"ignored"}],"output_config":{"effort":"high"}},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_test","input":{"number":12345678901234567890.000012300}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_test","content":"result"}]}],"tools":[{"name":"test","input_schema":{"example":123456789012345678900000}}]}"#,
+        );
+        let filtered = omit_tui_system_prompt(&raw, None).unwrap();
+        let wire = str::from_utf8(&filtered).unwrap();
+        assert!(!wire.contains("ignored"));
+        assert!(wire.contains("12345678901234567890.000012300"));
+        assert!(wire.contains("123456789012345678900000"));
+        let projected: Value = serde_json::from_slice(&filtered).unwrap();
+        assert!(projected.get("system").is_none());
+        assert_eq!(projected["messages"][0]["content"], "user");
+        assert_eq!(projected["messages"][1], json!({
+            "role":"system","content":[],"output_config":{"effort":"high"},
+        }));
+        assert_eq!(projected["messages"][3]["content"][0]["content"], "result");
+        for (carrier, format) in [
+            ("x-anthropic-billing-header: cc_version=2.1.293.abc; cc_entrypoint=cli;", None),
+            (CLAUDE_CODE_SYSTEM_PROMPT, Some("claude_code")),
+        ] {
+            let block = json!({"type":"text","text":carrier});
+            let raw = Bytes::from(serde_json::to_vec(&json!({
+                "messages":[{"role":"user","content":"user"}],
+                "system":[block, {"type":"text","text":"ignored"}],
+            })).unwrap());
+            let filtered = omit_tui_system_prompt(&raw, format).unwrap();
+            let projected: Value = serde_json::from_slice(&filtered).unwrap();
+            assert_eq!(projected["system"], json!([block]));
+        }
     }
 
     /// 覆盖同一已登记位置换代、节点分配变化、发行变化与历史摘要。
@@ -5608,6 +5804,12 @@ mod tests {
                             reply["versions"] =
                                 json!({"2.1.280":{"available":true},"2.1.293":{"available":true}})
                         }
+                        "ignore" => {
+                            reply["versions"] = json!({"2.1.293":{"available":true,"ignore_system_prompt_protocol":1}})
+                        }
+                        "future-ignore" => {
+                            reply["versions"] = json!({"2.1.293":{"available":true,"ignore_system_prompt_protocol":2}})
+                        }
                         "missing-293" => reply["versions"] = json!({"2.1.280":{"available":true}}),
                         _ => unreachable!(),
                     }
@@ -5618,12 +5820,14 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(axum::serve(listener, app).into_future());
-        for (case, ready) in [
-            ("legacy-default", true),
-            ("legacy-293", true),
-            ("legacy-280", false),
-            ("dual", true),
-            ("missing-293", false),
+        for (case, support) in [
+            ("legacy-default", Some(false)),
+            ("legacy-293", Some(false)),
+            ("legacy-280", None),
+            ("dual", Some(false)),
+            ("ignore", Some(true)),
+            ("future-ignore", Some(false)),
+            ("missing-293", None),
         ] {
             let transport = PreparedTransport {
                 v2_selected: false,
@@ -5644,7 +5848,7 @@ mod tests {
                     },
                 },
             };
-            assert_eq!(transport.native_ready().await.is_ok(), ready, "{case}");
+            assert_eq!(transport.native_ready().await.ok(), support, "{case}");
         }
         server.abort();
     }
@@ -6578,6 +6782,7 @@ mod tests {
                 agent_summary: false,
                 system_prompt_policy: false,
                 direct_https: false,
+                cli_version: None,
                 direct_required: false,
                 predecessors: Vec::new(),
                 tui_oauth_profile: None,
@@ -6680,6 +6885,7 @@ mod tests {
                 agent_summary: false,
                 system_prompt_policy: false,
                 direct_https: true,
+                cli_version: None,
                 direct_required: true,
                 predecessors: Vec::new(),
                 tui_oauth_profile: None,

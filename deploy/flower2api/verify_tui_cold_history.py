@@ -15,7 +15,7 @@ from itertools import groupby
 import json
 import os
 from pathlib import Path
-from re import fullmatch
+from re import findall, fullmatch
 from secrets import token_hex
 from shutil import copy2, copytree
 from signal import SIGKILL
@@ -24,7 +24,7 @@ from sqlite3 import connect
 import ssl
 from struct import pack
 from subprocess import PIPE, Popen, run
-from sys import executable, stderr
+from sys import executable, path as module_path, stderr
 from tempfile import TemporaryDirectory
 from threading import Event, Timer
 from time import monotonic, monotonic_ns, sleep, time_ns
@@ -103,7 +103,8 @@ STRUCTURED_FORMAT = {"type": "json_schema", "schema": {
     "required": ["fixture_order_status"], "additionalProperties": False,
 }}
 STRUCTURED_REPLY = '{"fixture_order_status":"ready"}'
-V1_RUNTIME_SHA256 = "017ec892b9dfbf08bf4cb2e5bf59048cb41a0ecfc21b1ad518751a23a911b9b7"
+V1_RUNTIME_SHA256 = "11b466e18b5070812d8ac6fc2ac155a0c4fa3e6ce0efb49384d1acea3f3cabd4"
+PREVIOUS_V1_RUNTIME_SHA256 = "017ec892b9dfbf08bf4cb2e5bf59048cb41a0ecfc21b1ad518751a23a911b9b7"
 TOOL = {"name": "Lookup-Note", "description": "读取合成便签", "input_schema": {
     "type": "object", "required": ["key", "options"], "additionalProperties": False,
     "properties": {"key": {"type": "string"}, "options": {
@@ -164,8 +165,11 @@ def install_source(root=ROOT, *, trace_startup=False, cache_capability=None, thi
     target = Path("/opt/flower/tui")
     for file in (root / "images/account").glob("tui_*.py"):
         copy2(file, target / file.name)
+    copy2(root / "images/account/passthrough.py", target / "passthrough.py")
     copytree(root / "images/account/tui-mod", target / "tui-mod", dirs_exist_ok=True)
-    for name in ("runtime_files.py", "tui_workspace_launch.py", "tui_capacity.py"):
+    copytree(root / "images/account/tui-direct-mod", target / "tui-direct-mod", dirs_exist_ok=True)
+    for name in ("runtime_files.py", "tui_workspace_launch.py", "tui_process.py", "tui_capacity.py",
+                 "tui_direct_version.py", "tui_kernel_catalog.py"):
         copy2(root / "services/orchestrator" / name, target / name)
     if trace_startup:
         (target / "tui_source.py").rename(target / "fixture_tui_source.py")
@@ -178,6 +182,25 @@ def install_source(root=ROOT, *, trace_startup=False, cache_capability=None, thi
             copy2(fixtures / "tui_cache_capability_probe.py", target / "tui_source.py")
             if cache_capability == "native-no-auto":
                 (target / "fixture_disable_automatic_cache").touch()
+
+
+def install_prompt_rollback(previous):
+    """在隔离容器登记新旧热核。@param previous 固定旧版源码。@return 真实回退操作。"""
+    from build_tui_kernel import build
+    import tui_kernel_catalog as catalog
+
+    root = catalog.ROOT
+    root.mkdir(mode=0o755, parents=True, exist_ok=True)
+    assert not (root / "catalog.json").exists() and not (root / "selection.json").exists()
+    bundles = root / "bundles"
+    bundles.mkdir(mode=0o755)
+    old, current = (build(source, bundles) for source in (previous, ROOT))
+    assert old != current
+    (root / "catalog.json").write_bytes(catalog.canonical({
+        "abi": catalog.ABI, "default": old, "versions": [old, current],
+    }))
+    assert catalog.change("activate", old, current)["active"] == current
+    return lambda: catalog.change("rollback", current, old)
 
 
 def build_cutover_record(temporary, old, deployment, release):
@@ -346,11 +369,12 @@ def fixture_thinking_display_sse(body, *, message_id="msg_cold_thinking_display"
 
 
 def verify(gateway, sender, temporary, *, restart_history=False, text_input=False, system_policy=False,
+           ignore_system_prompt=False, ignore_system_rollback=None,
            toggle_pending_policy=False, tool_policy=None, recover_pending=False, output_effort=False,
            history_png=False, history_images=False, history_tool_blocks=False, previous=None, mixed_context_keep_all=None,
            failure_boundaries=False,
            current_text_blocks=False, signed_tool_history=False, signed_tool_response=None, split_history_tools=False,
-           v1_runtime=None,
+           v1_runtime=None, v1_ignore_rollback=None,
            parallel_tools=False, reconnect_tool_stream=False, interrupted_tool_stream=None,
            current_images=False, current_image_ending="text",
            auto_tool_choice=None, receipt_auto_tool_choice=None, auto_tool_direct_text=False, prior_auto_source=None,
@@ -380,6 +404,8 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
     @param temporary 本次测试私有目录。@param restart_history 是否验证进程重启和历史分支。
     @param text_input 是否验证四种文本系统提示词形状。
     @param system_policy 是否按账号验证原生正文的三种动作。
+    @param ignore_system_prompt 是否对照忽略动作的实际模型出站。
+    @param ignore_system_rollback 可选的隔离热核回退操作。
     @param toggle_pending_policy 是否在客户端工具等待时更改账号动作。
     @param tool_policy 工具往返前显式设置的 V2 动作。
     @param recover_pending 是否结束等待进程并在发送器重启后恢复真实工具回执。
@@ -414,6 +440,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
     @param signed_tool_response 可选，模拟空思考、不透明思考或缺少助手模型的隔离响应。
     @param split_history_tools 是否将已闭合的旧工具组分为相邻消息。
     @param v1_runtime 固定 V1 制品，提供时仅验证 V1 内核的公开能力。
+    @param v1_ignore_rollback 可选的上一发行 V1 发送器与配套启动器。
     @param parallel_tools 是否验证同一步多个新工具的回执。
     @param reconnect_tool_stream 是否在真实续轮流中断开再接回。
     @param slow_tool_stream 是否在原公开连接上慢读真实续轮，核对独立用量。
@@ -467,6 +494,8 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
     nonce = uuid4().hex
     deployment = "cold-history-" + nonce
     release, next_release = ("ci-4311-1", "ci-4312-1") if previous else ("cold-history-fixture", None)
+    if v1_ignore_rollback:
+        release = "ci-4312-1"
     host = "flower2api-" + sha256(deployment.encode()).hexdigest()[:12] + "-" + nonce
     binding = {"account_id": 1, "environment_id": nonce, "generation": 1, "release_id": release,
                "endpoint": f"http://{host}:8091", "secret": secret}
@@ -551,7 +580,8 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                     response_json(self, {"error": "invalid_grant"}, status=400)
                 return
             accepted_path = (self.path == "/v1/messages"
-                             or (v1_runtime is not None and self.path == "/v1/messages?beta=true"))
+                             or ((v1_runtime is not None or ignore_system_prompt)
+                                 and self.path == "/v1/messages?beta=true"))
             bearer = self.headers.get("Authorization")
             if not accepted_path or bearer != "Bearer " + expected_token:
                 if oauth_rotation:
@@ -711,7 +741,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                         signature=signed["signature"],
                         message_id="msg_bound_signed_fork" if bound_signed_history == "fork" else "msg_cold_tool",
                     )
-            elif not results and tool and not restart and v1_runtime is None:
+            elif not results and tool and not restart and (v1_runtime is None or ignore_system_prompt):
                 content = {"type": "tool_use", "id": NEW_ID, "name": tool["name"], "input": ARGS}
                 second = None
                 if parallel_tools:
@@ -926,7 +956,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
 
         managed_policy = stock_managed_policy(temporary, binding) if stock_managed_policy is not None else None
 
-        def write_sender_config():
+        def write_sender_config(native_binary=v1_runtime):
             state = {"binding": binding, "proxy_url": proxy_url, "allowed_origin": "https://api.anthropic.com"}
             if managed_policy is not None:
                 state.update(tui_direct=True, tui_managed_policy=managed_policy)
@@ -935,7 +965,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
             if v1_runtime is None:
                 state["tui_v2"] = {"max_reservations": 4}
             else:
-                state.update(native={"binary_path": str(v1_runtime), "work_root": "/native/workers",
+                state.update(native={"binary_path": str(native_binary), "work_root": "/native/workers",
                                      "memory_mib": 0, "max_workers": 4}, native_adaptive_prewarm=False)
             config.write_text(json.dumps(state))
             config.chmod(0o640)
@@ -971,7 +1001,12 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
             return process
 
         source = start_sender(previous[2] if previous else sender)
-        control = start_gateway(previous[1] if previous else gateway, release)
+        rollback_binding, gate_env = {}, {}
+        if v1_ignore_rollback:
+            rollback_binding = {**binding, "generation": binding["generation"] + 1, "release_id": "ci-4311-1"}
+            gate = build_cutover_record(temporary, rollback_binding, deployment, release)
+            gate_env = {"V3_UPDATE_GATE_DIR": str(gate), "V3_ACCOUNT_RELEASE": release}
+        control = start_gateway(previous[1] if previous else gateway, release, **gate_env)
 
         def sender_status():
             return json.loads(call(8091, "GET", "/internal/status", secret)[1])
@@ -1048,14 +1083,43 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                 raise AssertionError(("账号发送器重启后未就绪", restarted.poll(), sender_state())) from error
             return restarted
 
+        def native_ready():
+            """读取实际发送器能力。@return 当前 293 已验证的能力回执，未就绪时为空。"""
+            status, raw = call(8091, "GET", "/internal/native/status", secret)
+            if status != 200:
+                return None
+            reply = json.loads(raw)
+            versions = reply.get("versions", {"2.1.293": {"available": True}})
+            if (reply.get("raw_input_protocol") == 1 and reply["generation"] == binding["generation"]
+                    and reply["environment_id"] == binding["environment_id"]
+                    and versions.get("2.1.293", {}).get("available")):
+                return versions["2.1.293"]
+            return None
+
         if v1_runtime is None:
             ready_sender(source, "initial")
         else:
-            def native_ready():
-                status, raw = call(8091, "GET", "/internal/native/status", secret)
-                return status == 200 and json.loads(raw).get("raw_input_protocol") == 1
+            native_capability = wait_for(native_ready)
 
-            wait_for(native_ready)
+        def rollback_v1():
+            """切换同一账号的发送器绑定。@return 两代的真实原生能力与制品摘要。"""
+            old_sender, old_runtime = v1_ignore_rollback
+            assert native_capability["ignore_system_prompt_protocol"] == 1
+            original_generation, original_release = binding["generation"], binding["release_id"]
+            stop(source)
+            binding.update(rollback_binding)
+            write_sender_config(old_runtime)
+            start_sender(old_sender)
+            old_capability = wait_for(native_ready)
+            assert "ignore_system_prompt_protocol" not in old_capability
+            assert control.poll() is None
+            return {"gateway_pid": control.pid, "original_generation": original_generation,
+                    "rollback_generation": binding["generation"],
+                    "original_release": original_release, "rollback_release": binding["release_id"],
+                    "original_launcher_sha256": V1_RUNTIME_SHA256,
+                    "rollback_launcher_sha256": PREVIOUS_V1_RUNTIME_SHA256,
+                    "original_ignore_protocol": native_capability["ignore_system_prompt_protocol"],
+                    "rollback_ignore_protocol": None}
 
         def manage(method, path, body=None):
             status, raw = call(18090, method, "/admin/" + path, admin, body)
@@ -1095,6 +1159,14 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
         if v1_runtime is not None:
             assert account["request_backend"] == "native293" and account["client_system_prompt_policy"] == "replace"
             token = manage("POST", "tokens", {"name": "v1-policy-owner", "allowed_accounts": str(identifier)})["token"]
+            if ignore_system_prompt:
+                proof = verify_ignore_system_prompt(
+                    manage, token, identifier, received, default="replace",
+                    rollback=rollback_v1 if v1_ignore_rollback else None,
+                    legacy_v1=native_capability.get("ignore_system_prompt_protocol") != 1)
+                proof["launcher_sha256"] = sha256(v1_runtime.read_bytes()).hexdigest()
+                proof["model_posts"] = len(received)
+                return proof
             if message_system_roles:
                 return verify_message_system_roles(manage, token, account, received, model_betas,
                                                    fixed=message_system_roles == "ordinary-contract")
@@ -1104,6 +1176,21 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                "request_backend_revision": account["request_backend_revision"]})
         token, foreign = (manage("POST", "tokens", {"name": name, "allowed_accounts": str(identifier)})["token"]
                           for name in ("cold-history-owner", "cold-history-foreign"))
+        if ignore_system_prompt:
+            def rollback():
+                state = ignore_system_rollback()
+                assert source.poll() is None
+
+                def previous_ready():
+                    status = sender_state()
+                    return status.get("ready") and status.get("cli_version") is None
+
+                # 热核选中后由事件源异步重建，等旧源的实际回执再提交下一轮。
+                wait_for(previous_ready)
+                return {**state, "sender_pid": source.pid}
+
+            return verify_ignore_system_prompt(manage, token, identifier, received, default="append",
+                                               rollback=rollback if ignore_system_rollback else None)
         if stock_client:
             return verify_stock_client(manage, token, identifier, received, stock_homes, FINAL, model_deliveries)
         if agent_progress:
@@ -5297,6 +5384,186 @@ def verify_structured_output(manage, token, identifier, received):
     return {"wire_final": "unavailable", "cases": cases, "model_posts": len(received)}
 
 
+def verify_ignore_system_prompt(manage, token, identifier, received, *, default, rollback=None, legacy_v1=False):
+    """对照相同内核的缺省、提交与忽略指令，并完成真实工具回填。
+    @param manage 临时管理入口。@param token 合成调用方令牌。@param identifier 正式夹具账号。
+    @param received HTTPS 实收。@param default 当前内核既有动作。@param rollback 可选热核回退。
+    @param legacy_v1 第一次请求是否已绑定上一发行 V1。
+    @return 脱敏证据。
+    """
+    path = f"accounts/{identifier}"
+    system_marker = "仅测试的调用方顶层指令 6493"
+    row_marker = "仅测试的调用方当轮指令 8439"
+    question = "保持客户端用户问题 3725"
+    body = {"model": MODEL, "max_tokens": 128, "stream": True,
+            "messages": [{"role": "user", "content": question}]}
+    evidence = {}
+
+    def post(label, value, headers=None):
+        before = len(received)
+        status, raw = call(18090, "POST", "/v1/messages", token, value, headers or {
+            "User-Agent": "flower2api-system-prompt-fixture/1", "x-session-id": str(uuid4())
+        })
+        assert status == 200 and len(received) == before + 1, (label, status, raw[:500], len(received) - before)
+        events = [json.loads(line[5:]) for line in raw.splitlines() if line.startswith(b"data:")]
+        assert events[-1]["type"] == "message_stop", (label, events[-1])
+        digest, wire, _ = received[-1]
+        metadata = json.loads(wire["metadata"]["user_id"])
+        assert fullmatch(r"[0-9a-f]{64}", metadata["device_id"])
+        evidence[label] = {"http": status, "egress_sha256": digest,
+                           "system_blocks": len(wire["system"]),
+                           "device_identity_sha256": sha256(metadata["device_id"].encode()).hexdigest()}
+        return wire, events
+
+    account = manage("GET", path)
+    assert account["client_system_prompt_policy"] == default
+    account_fields = ("request_backend", "concurrency", "rpm_limit", "upstream_session_pool_enabled")
+    baseline, _ = post("default", body)
+    active, _ = post("supplied", {**body, "system": system_marker})
+    assert system_marker in json.dumps(active["system"], ensure_ascii=False)
+    saved = manage("PUT", path, {"client_system_prompt_policy": "ignore"})
+    detail = manage("GET", path)
+    assert saved["client_system_prompt_policy"] == detail["client_system_prompt_policy"] == "ignore"
+    listed, = [row for row in manage("GET", "accounts")["data"] if row["id"] == identifier]
+    assert listed["client_system_prompt_policy"] == "ignore"
+    assert all(account[key] == saved[key] == detail[key] == listed[key] for key in account_fields)
+    candidate, _ = post("ignored", {**body, "system": [{"type": "text", "text": system_marker}]})
+    baseline_texts = [block["text"] for block in baseline["system"][1:]]
+    candidate_texts = [block["text"] for block in candidate["system"][1:]]
+    assert len(candidate_texts) == len(baseline_texts)
+    if default == "replace":
+        assert candidate_texts == baseline_texts
+    else:
+        # 直发 CLI 的尾段含会话环境，核对身份和稳定的默认工作正文。
+        assert candidate_texts[:2] == baseline_texts[:2]
+    evidence["ignored"]["default_system_sha256"] = sha256("\n".join(candidate_texts[:2]).encode()).hexdigest()
+    assert candidate["system"][1]["text"].startswith("You are Claude Code")
+    assert len(candidate["system"]) > 2 and "x-anthropic-billing-header:" in candidate["system"][0]["text"]
+    if default == "replace":
+        assert evidence["ignored"]["device_identity_sha256"] == evidence["default"]["device_identity_sha256"]
+
+    # 完整 CLI 请求保持原生归因、用户消息和工具合同，从当前内核重新取系统段。
+    official = deepcopy(baseline)
+    if default == "append":
+        # 外层使用固定 293 入站合同，内层 321 的出站专有字段由出站进程自行生成。
+        billing = "x-anthropic-billing-header: cc_version=2.1.293.abc; cc_entrypoint=cli; cch=00000;"
+        official = {**body, "metadata": deepcopy(baseline["metadata"]),
+                    "system": [{"type": "text", "text": billing}, baseline["system"][1]]}
+    official["system"].append({"type": "text", "text": system_marker})
+    outer_identity = json.loads(official["metadata"]["user_id"])
+    session = outer_identity["session_id"]
+    outer_identity["device_id"] = "c" * 64
+    official["metadata"]["user_id"] = json.dumps(outer_identity)
+    cli_headers = {
+        "User-Agent": "claude-cli/2.1.293 (external, cli)", "x-app": "cli",
+        "x-session-id": session, "x-claude-code-session-id": session,
+    }
+
+    def check_cli(wire, uses_legacy_api):
+        """核对完整 CLI 的原生系统段、身份和消息。@param wire 模型实收。@param uses_legacy_api 是否使用旧入口。@return 无。"""
+        assert wire["system"][1]["text"].startswith("You are Claude Code") and len(wire["system"]) > 2
+        identity = json.loads(wire["metadata"]["user_id"])
+        assert identity["device_id"] != outer_identity["device_id"]
+        if uses_legacy_api:
+            # 普通 API 原生构造可能加入本机提醒，输入块内容及顺序仍要逐项保留。
+            def blocks(body):
+                for row in body["messages"]:
+                    for block in row["content"]:
+                        yield row["role"], {k: v for k, v in block.items() if k != "cache_control"}
+
+            actual = iter(blocks(wire))
+            assert all(any(item == expected for item in actual) for expected in blocks(official))
+            assert wire["tools"] == official["tools"] and identity["session_id"] == session
+        else:
+            assert wire["messages"] == official["messages"]
+
+    cli, _ = post("ignored_cli", official, cli_headers)
+    check_cli(cli, legacy_v1)
+
+    # 能接收消息级系统角色的模型用于验证改写范围及工具回执。
+    tool_body = {**body, "model": "claude-opus-5-5", "system": system_marker, "tools": [TOOL],
+                 "messages": [*body["messages"], {"role": "system", "content": row_marker},
+                              {"role": "user", "content": "调用合成工具。"}]}
+    def check_ignored(wire):
+        encoded_wire = json.dumps(wire, ensure_ascii=False)
+        assert question in encoded_wire
+        assert system_marker not in encoded_wire and row_marker not in encoded_wire
+
+    def tool_round(prefix, switch=None):
+        headers = {"User-Agent": "flower2api-system-prompt-fixture/1", "x-session-id": str(uuid4()),
+                   "anthropic-beta": "mid-conversation-system-2026-04-07"}
+        first, events = post(prefix + "_tool", tool_body, headers)
+        tool, = [event["content_block"] for event in events if event["type"] == "content_block_start"
+                 and event["content_block"]["type"] == "tool_use"]
+        tool["input"] = ARGS
+        receipt = {"type": "tool_result", "tool_use_id": tool["id"], "content": REPLY}
+        continued = {**tool_body, "messages": [*tool_body["messages"],
+                     {"role": "assistant", "content": [tool]}, {"role": "user", "content": [receipt]}]}
+        selection = switch() if switch else None
+        second, _ = post(prefix + "_receipt", continued, headers)
+        assert first["tools"] == second["tools"]
+        assert any(row["input_schema"] == TOOL["input_schema"] for row in first["tools"])
+        (actual,), (result,) = find_blocks(second, "id", tool["id"]), find_blocks(second, "tool_use_id", tool["id"])
+        assert actual[0] == "assistant" and actual[1]["input"] == ARGS
+        assert result[0] == "user" and REPLY in json.dumps(result[1], ensure_ascii=False)
+        check_ignored(first)
+        check_ignored(second)
+        return tool["id"], selection
+
+    check_ignored(candidate)
+    check_ignored(cli)
+    if rollback and default == "append":
+        classifier = deepcopy(official)
+        classifier["system"].append({"type": "text", "text": "<block> " + system_marker})
+        classifier["messages"] = [{"role": "user", "content": "<transcript>\n" + question + "\n</transcript>"}]
+        classifier_session = str(uuid4())
+        classifier["metadata"]["user_id"] = json.dumps({**outer_identity, "session_id": classifier_session})
+        classifier_headers = {"User-Agent": "claude-cli/2.1.293 (external, cli)", "x-app": "cli",
+                              "x-session-id": classifier_session, "x-claude-code-session-id": classifier_session}
+        isolated, _ = post("isolated_classifier", classifier, classifier_headers)
+        check_ignored(isolated)
+    tool_id, selection = tool_round("ignored", rollback)
+    if selection:
+        rolled = manage("GET", path)
+        old_listed, = [row for row in manage("GET", "accounts")["data"] if row["id"] == identifier]
+        assert rolled["client_system_prompt_policy"] == old_listed["client_system_prompt_policy"] == "ignore"
+        assert all(account[key] == rolled[key] == old_listed[key] for key in account_fields)
+        if default == "append":
+            assert rolled["tui_v2_available"] and old_listed["tui_v2_available"]
+            assert rolled["tui_v2_cli_version"] is None
+        old_ordinary, _ = post("rollback_ordinary", {**body, "system": system_marker})
+        check_ignored(old_ordinary)
+        assert [block["text"] for block in old_ordinary["system"][1:3]] == baseline_texts[:2]
+        old_cli, _ = post("rollback_cli", official, cli_headers)
+        check_ignored(old_cli)
+        check_cli(old_cli, default == "replace")
+        assert [block["text"] for block in old_cli["system"][1:3]] == baseline_texts[:2]
+        old_tool_id, _ = tool_round("rollback")
+        selection.update(saved_policy="ignore", original_receipt=tool_id, old_source_receipt=old_tool_id)
+        if default == "append":
+            before = len(received)
+            status, raw = call(18090, "POST", "/v1/messages", token, classifier, classifier_headers)
+            assert status == 503 and len(received) == before, (status, raw, len(received) - before)
+            selection["isolated_classifier"] = {"http": 200, "legacy_http": status, "legacy_model_calls": 0}
+    assert manage("PUT", path, {"client_system_prompt_policy": default})["client_system_prompt_policy"] == default
+    result = {"management_policy": saved["client_system_prompt_policy"], "default_policy": default,
+              "other_account_fields_preserved": True,
+              "client_tool_id": tool_id, "receipt_preserved": True, "cases": evidence}
+    if selection:
+        result["rollback"] = selection
+    if default == "append":
+        # 以 HTTPS 实收的内层计费段核对列表版本，夹具的完整 CLI 入站仍使用 293。
+        (version,) = findall(r"\bcc_version=([0-9]+\.[0-9]+\.[0-9]+)\.", cli["system"][0]["text"])
+        assert listed["request_backend"] == detail["request_backend"] == "tui_v2"
+        key = "tui_v2_cli_version"
+        assert listed[key] == detail[key] == saved[key] and listed[key] in (None, version)
+        result["runtime_version"] = {"list": {"request_backend": listed["request_backend"], key: listed[key]},
+                                     "detail": detail[key], "egress": version, "ingress": "2.1.293"}
+    else:
+        assert "tui_v2_cli_version" not in listed
+    return result
+
+
 def verify_v1_prompt_policy(token, received, model_betas):
     """从公开入口核对 V1 固定策略与输入合同。
     @param token 合成调用方令牌。@param received 模型实收。@param model_betas 模型实收功能头。@return 证据。
@@ -6144,6 +6411,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gateway", type=Path, required=True)
     parser.add_argument("--sender", type=Path, required=True)
+    parser.add_argument("--ignore-system-prompt", action="store_true")
+    parser.add_argument("--ignore-system-prompt-rollback-source", type=Path)
     parser.add_argument("--installed-runtime", action="store_true",
                         help="结构化工具轮使用账号镜像的内置事件源")
     parser.add_argument("--shared-state", type=Path, help=argparse.SUPPRESS)
@@ -6265,6 +6534,8 @@ def main():
                         help="混版排空时核对显式 keep:all 的原回执和同会话新轮")
     scenario.add_argument("--failure-boundaries", action="store_true")
     scenario.add_argument("--v1-runtime", type=Path)
+    parser.add_argument("--v1-ignore-rollback", nargs=2, type=Path, metavar=("OLD_SENDER", "OLD_RUNTIME"),
+                        help="在已保存忽略策略的 V1 工具往返中切回上一发行发送器及配套启动器")
     args = parser.parse_args()
     recover_pending_tool = args.recover_pending_tool or args.parallel_new_tools == "restart"
     if args.receipt_auto_tool_choice is not None and (
@@ -6366,12 +6637,34 @@ def main():
             source_root = previous[0] if previous else args.prior_auto_source or args.prior_custom_source or ROOT
             install_source(source_root, trace_startup=trace_startup,
                            cache_capability=args.cache_marker_capabilities, thinking_cli_summaries=thinking_cli_summaries)
-    elif sha256(args.v1_runtime.read_bytes()).hexdigest() != V1_RUNTIME_SHA256:
-        parser.error("V1 启动器摘要与固定版不符")
+    else:
+        digest = sha256(args.v1_runtime.read_bytes()).hexdigest()
+        if digest != V1_RUNTIME_SHA256 and not (
+                args.ignore_system_prompt and not args.v1_ignore_rollback and digest == PREVIOUS_V1_RUNTIME_SHA256):
+            parser.error("V1 启动器摘要与固定版不符")
+    if args.v1_ignore_rollback:
+        if args.v1_runtime is None or not args.ignore_system_prompt:
+            parser.error("V1 热回退需要 --v1-runtime 与 --ignore-system-prompt")
+        if sha256(args.v1_ignore_rollback[1].read_bytes()).hexdigest() != PREVIOUS_V1_RUNTIME_SHA256:
+            parser.error("上一发行 V1 启动器摘要不符")
+    stock_policy = ignore_rollback = None
+    if args.ignore_system_prompt and args.v1_runtime is None:
+        from verify_tui_installed_direct_stock import install_stock_policy
+
+        # V2 本场景使用受管直发，固定 CLI 按生产策略向本地 HTTPS 模型请求。
+        module_path.insert(0, str(ROOT / "services/orchestrator"))
+        stock_policy = install_stock_policy
+    if args.ignore_system_prompt_rollback_source:
+        if stock_policy is None or args.installed_runtime or previous or trace_startup:
+            parser.error("热核回退需要使用候选源码的隔离 V2 忽略用例")
+        ignore_rollback = install_prompt_rollback(args.ignore_system_prompt_rollback_source)
     with TemporaryDirectory(prefix="cold-history-", dir=args.shared_state) as directory:
         proof = verify(args.gateway, args.sender, Path(directory),
                        restart_history=args.restart_history, text_input=args.text_input,
                        system_policy=args.system_policy, toggle_pending_policy=args.toggle_pending_policy,
+                       ignore_system_prompt=args.ignore_system_prompt,
+                       ignore_system_rollback=ignore_rollback,
+                       stock_managed_policy=stock_policy,
                        stock_client=args.stock_client,
                        tool_policy="replace" if args.bound_signed_history else args.tool_policy,
                        recover_pending=(recover_pending_tool or args.oauth_rotation == "restart"
@@ -6398,7 +6691,8 @@ def main():
                        signed_tool_history=args.signed_tool_history or bool(args.bound_signed_history),
                        signed_tool_response=args.signed_tool_response,
                        split_history_tools=args.split_history_tools,
-                       v1_runtime=args.v1_runtime, parallel_tools=args.parallel_new_tools is not None,
+                       v1_runtime=args.v1_runtime, v1_ignore_rollback=args.v1_ignore_rollback,
+                       parallel_tools=args.parallel_new_tools is not None,
                        reconnect_tool_stream=args.reconnect_tool_stream, slow_tool_stream=args.slow_tool_stream,
                        interrupted_tool_stream=args.interrupted_tool_stream,
                        current_images=args.current_images,

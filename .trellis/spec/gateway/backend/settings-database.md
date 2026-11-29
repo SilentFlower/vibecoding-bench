@@ -209,6 +209,8 @@ apps/web/src/components/Accounts.vue
 
 `accounts.tui_system_prompt_policy` 由 SQLite 第 16 版登记迁移及 PostgreSQL 初始化补齐。存储值为 `append`、`replace`、`user_reminder`，缺省追加。管理接口为 `client_system_prompt_policy`。账号切换回 V1 后保留已存的 V2 动作。凭据刷新和省略动作的全量账号更新保持原值。非默认动作写入前核对当前 V2 绑定的发送器能力。
 
+`gateway.account-system-prompt.18` 为 SQLite 账号追加默认关闭的覆盖项，PostgreSQL 初始化补同一列。管理端使用 `client_system_prompt_policy: "ignore"`。启用覆盖时继续保存 V2 原动作和反重力原提示词位置。V1 与 V2 切换沿用账号覆盖项。管理端选择其他动作时关闭覆盖，并写入当前内核对应的旧动作。省略该字段的普通配置保存与凭据更新保留覆盖值。
+
 `five_hour_usage_limit_percent`、`seven_day_usage_limit_percent` 的账号字段、双库升级和局部更新合同见 [每账号 5h/7d 用量控制线](service-architecture.md#scenario-每账号-5h7d-用量控制线)。凭据刷新、进程指标更新和状态快捷操作必须保留这两个配置；状态与控制线同时提交时用独立控制线 SQL 避免旧 Account 快照覆盖新凭据或状态。
 
 ## 时间字段

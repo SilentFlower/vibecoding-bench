@@ -93,18 +93,67 @@ pub(super) fn system_reminder_target(body: &Value) -> Option<usize> {
     })
 }
 
-fn append_turn_context(contents: &mut [Value], turn_context: &mut Vec<Value>) {
+/// 已合入用户消息的系统角色文本所在范围。
+pub(super) struct TurnSystemContext {
+    message: usize,
+    start: usize,
+    end: usize,
+}
+
+/// Messages 投影及保留系统文本来源所需的信息。
+pub(super) struct ConvertedRequest {
+    pub body: Value,
+    pub summary: Option<String>,
+    pub system_context: Vec<TurnSystemContext>,
+}
+
+fn append_turn_context(
+    contents: &mut [Value],
+    turn_context: &mut Vec<Value>,
+    system_context: &mut Vec<TurnSystemContext>,
+) {
+    if turn_context.is_empty() {
+        return;
+    }
+    let message = contents.len().saturating_sub(1);
     if let Some(parts) = contents
         .last_mut()
         .filter(|content| content["role"] == "user")
         .and_then(|content| content["parts"].as_array_mut())
     {
+        system_context.push(TurnSystemContext {
+            message,
+            start: parts.len(),
+            end: parts.len() + turn_context.len(),
+        });
         parts.append(turn_context);
     }
 }
 
+/// 只从实际派发副本移除调用方系统文本，保留原工具历史的匹配键。
+/// @param body 即将发送的 Gemini 正文。
+/// @param system_context Messages 转换时登记的当轮补充文本；Gemini 原生入口为空。
+/// @return 移除结果。
+pub(super) fn omit_system_prompt(
+    body: &mut Value,
+    system_context: &[TurnSystemContext],
+) -> Result<(), AppError> {
+    body.as_object_mut()
+        .ok_or_else(|| invalid("Gemini 正文无效"))?
+        .shift_remove("systemInstruction");
+    for span in system_context {
+        let parts = body["contents"]
+            .get_mut(span.message)
+            .and_then(|content| content["parts"].as_array_mut())
+            .filter(|parts| parts.len() >= span.end)
+            .ok_or_else(|| invalid("Messages 系统文本位置已变化"))?;
+        parts.drain(span.start..span.end);
+    }
+    Ok(())
+}
+
 /// 投影已识别的 Messages 请求。@param request 原始请求。@return Gemini 正文及可选的本地摘要。
-pub(super) fn convert_request(request: &Value) -> Result<(Value, Option<String>), AppError> {
+pub(super) fn convert_request(request: &Value) -> Result<ConvertedRequest, AppError> {
     let messages = request["messages"]
         .as_array()
         .filter(|items| !items.is_empty())
@@ -112,6 +161,7 @@ pub(super) fn convert_request(request: &Value) -> Result<(Value, Option<String>)
     let mut contents = Vec::with_capacity(messages.len());
     let mut call_names = HashMap::new();
     let mut turn_context = Vec::new();
+    let mut system_context = Vec::new();
     let mut turn_has_tool_result = false;
     let mut system = request
         .get("system")
@@ -123,7 +173,7 @@ pub(super) fn convert_request(request: &Value) -> Result<(Value, Option<String>)
         let role = match message["role"].as_str() {
             Some("user") => "user",
             Some("assistant") => {
-                append_turn_context(&mut contents, &mut turn_context);
+                append_turn_context(&mut contents, &mut turn_context, &mut system_context);
                 turn_has_tool_result = false;
                 "model"
             }
@@ -221,7 +271,7 @@ pub(super) fn convert_request(request: &Value) -> Result<(Value, Option<String>)
     }
     // 当轮系统补充文本会追加到用户消息尾部。先用已校验的客户端消息识别摘要。
     let summary = agent_summary(&contents);
-    append_turn_context(&mut contents, &mut turn_context);
+    append_turn_context(&mut contents, &mut turn_context, &mut system_context);
 
     if contents.is_empty() {
         return Err(invalid("Messages 缺少对话消息"));
@@ -267,7 +317,11 @@ pub(super) fn convert_request(request: &Value) -> Result<(Value, Option<String>)
     if !config.is_empty() {
         body["generationConfig"] = Value::Object(config);
     }
-    Ok((body, summary))
+    Ok(ConvertedRequest {
+        body,
+        summary,
+        system_context,
+    })
 }
 
 /// 读取供原生目录选号的思考档位。@param request Claude 请求。@return 可映射的档位。
@@ -718,7 +772,7 @@ mod tests {
     use serde_json::{Value, json};
 
     fn convert_request(request: &Value) -> Result<Value, AppError> {
-        super::convert_request(request).map(|(body, _)| body)
+        super::convert_request(request).map(|converted| converted.body)
     }
 
     #[tokio::test]
@@ -825,12 +879,13 @@ mod tests {
                 "[Truncated: showing lines 1–5 of 8 total. Read with offset=6 limit=3.]";
             let expected = Some("Reading file main.rs");
             assert_eq!(
-                super::convert_request(&case).unwrap().1.as_deref(),
+                super::convert_request(&case).unwrap().summary.as_deref(),
                 expected
             );
             let messages = case["messages"].as_array_mut().unwrap();
             messages.insert(3, json!({"role":"system","content":truncated}));
-            let (body, summary) = super::convert_request(&case).unwrap();
+            let super::ConvertedRequest { body, summary, .. } =
+                super::convert_request(&case).unwrap();
             assert_eq!(summary.as_deref(), expected);
             assert_eq!(
                 body["contents"].as_array().unwrap().last().unwrap()["parts"]
@@ -846,7 +901,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({"type":"text","text":format!("{prompt}\n继续处理") }));
-        assert!(super::convert_request(&ordinary).unwrap().1.is_none());
+        assert!(super::convert_request(&ordinary).unwrap().summary.is_none());
         let mut incomplete = base;
         incomplete["messages"][2]["content"]
             .as_array_mut()
@@ -856,7 +911,12 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({"role":"user","content":prompt}));
-        assert!(super::convert_request(&incomplete).unwrap().1.is_none());
+        assert!(
+            super::convert_request(&incomplete)
+                .unwrap()
+                .summary
+                .is_none()
+        );
     }
 
     #[test]

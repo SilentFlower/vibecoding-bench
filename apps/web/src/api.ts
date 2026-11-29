@@ -72,7 +72,7 @@ export interface OverallWorkStatus {
 }
 
 export type RequestBackend = 'legacy' | 'native293' | 'tui_v2'
-export type ClientSystemPromptPolicy = 'append' | 'replace' | 'independent' | 'user_reminder'
+export type ClientSystemPromptPolicy = 'append' | 'replace' | 'independent' | 'user_reminder' | 'ignore'
 
 export interface Account {
   id: number
@@ -126,6 +126,8 @@ export interface Account {
   tui_direct_available?: boolean
   tui_v2_available?: boolean
   tui_v2_unavailable_reason?: string | null
+  /** 当前账号绑定的 V2 内层 Claude Code 版本。 */
+  tui_v2_cli_version?: string | null
   tui_system_prompt_policy_available?: boolean
   account_uuid?: string | null
   organization_uuid?: string | null

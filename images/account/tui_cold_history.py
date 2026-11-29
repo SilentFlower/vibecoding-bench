@@ -579,14 +579,14 @@ class ColdHistory:
         if not native_cc and not all(ordinary_custom_tool(tool) or (direct_options is not None and _direct_custom_tool(tool))
                                      for tool in declared):
             return None
-        system = body.get("system")
+        system = None if system_policy == "ignore" else body.get("system")
         if isinstance(system, list):
             if any(block.keys() != {"type", "text"} and not (
                     direct_options is not None and block.keys() == {"type", "text", "cache_control"}
                     and ephemeral_marker(block["cache_control"])) for block in system):
                 return None
             system = "\n".join(block["text"] for block in system)
-        if system_policy != "replace":
+        if system_policy not in ("replace", "ignore"):
             system = system or ""
         tools = {(tool["name"] if native_cc else MCP_PREFIX + tool["name"]): tool for tool in declared}
         if requested and signed_models is None and read_history is not None:
@@ -601,11 +601,13 @@ class ColdHistory:
                    client_mark_ttls=direct_options is not None)
 
     @classmethod
-    def from_cc(cls, body, *, restoring_receipt=False, cache_ttl="off", read_history=None, direct_options):
+    def from_cc(cls, body, *, restoring_receipt=False, cache_ttl="off", read_history=None, direct_options,
+                ignore_system_prompt=False):
         """把官方客户端已授权的输入交给内层交互引擎。
         @param body 已识别的完整 CC 业务正文。@param restoring_receipt 是否按原检查点恢复回执。
         @param cache_ttl 账号本轮的缓存选项。@param read_history 可选的同绑定历史读取。
         @param direct_options 已校验的逐步提供方参数。
+        @param ignore_system_prompt 是否由内层 CLI 生成默认系统指令。
         @return 可通过原生历史和 MCP 表示的输入计划。
         """
         dialogue = native_dialogue(body)
@@ -627,8 +629,9 @@ class ColdHistory:
             effort = request["output_config"].get("effort")
             request["output_config"] = {"effort": effort} if effort in _NATIVE_EFFORT else {}
         request.update(messages=[*history, {"role": "user", "content": current}],
-                       system=native_system_text(body["system"]) or None)
-        return cls.from_request(request, "replace", cache_ttl=cache_ttl, read_history=read_history,
+                       system=None if ignore_system_prompt else native_system_text(body["system"]) or None)
+        return cls.from_request(request, "ignore" if ignore_system_prompt else "replace",
+                                cache_ttl=cache_ttl, read_history=read_history,
                                 direct_options=direct_options, native_cc=True)
 
     def provider_messages(self, messages):
@@ -768,7 +771,12 @@ class ColdHistory:
     def from_receipt_boundary(cls, body, boundary, *, direct_options=None):
         """从持久摘要恢复已冻结的根轮。@param body 回执原始输入。@param boundary 原生根轮边界。
         @param direct_options 已校验的逐步提供方参数。@return 已匹配计划或空。"""
-        root = {**body, "messages": body["messages"][:boundary["prompt_index"]]}
+        messages = body["messages"]
+        if boundary["system_policy"] == "ignore":
+            messages = terminal_dialogue(messages)
+            if messages is None:
+                return None
+        root = {**body, "messages": messages[:boundary["prompt_index"]]}
         signed_models = dict(boundary.get("bound_signature_models", ()))
         # TTL 已参与旧摘要。按私有协议的三个取值核对原始输入，持久格式继续兼容已有回执。
         for ttl in ("off", "5m", "1h"):
@@ -804,6 +812,10 @@ class ColdHistory:
         """
         history = []
         receipt_calls = []
+        if self.system_policy == "ignore":
+            messages = terminal_dialogue(messages)
+            if messages is None:
+                return None
         if self.projected_messages:
             # 摘要已确认根输入。恢复时复用同一段终端投影，新工具及当前回执保持原文。
             messages = [*self.history, *messages[len(self.history):]]

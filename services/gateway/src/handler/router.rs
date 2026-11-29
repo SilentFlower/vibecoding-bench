@@ -674,28 +674,30 @@ async fn list_accounts(
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ClientSystemPromptPolicy {
+    Append,
+    Replace,
     Independent,
     UserReminder,
-}
-
-impl ClientSystemPromptPolicy {
-    /// 转换为 AGY 原生配置可读取的历史账号选项。@return 是否写入用户提醒。
-    fn agy_user_reminder(self) -> bool {
-        matches!(self, Self::UserReminder)
-    }
+    Ignore,
 }
 
 fn account_api_value(account: &Account) -> Value {
     let mut value = json!(account);
     if account.is_antigravity() {
-        let policy = if account.agy_system_prompt_as_user_reminder {
+        let policy = if account.ignore_client_system_prompt {
+            ClientSystemPromptPolicy::Ignore
+        } else if account.agy_system_prompt_as_user_reminder {
             ClientSystemPromptPolicy::UserReminder
         } else {
             ClientSystemPromptPolicy::Independent
         };
         value["client_system_prompt_policy"] = json!(policy);
     } else if account.is_claude_code() {
-        crate::service::tui_backend::append_v1_system_prompt(&mut value, &account.request_backend);
+        crate::service::tui_backend::append_v1_system_prompt(
+            &mut value,
+            account,
+            &account.request_backend,
+        );
     }
     value
 }
@@ -1269,10 +1271,7 @@ async fn create_account(
     if platform == "claude_code" && req.agy_system_prompt_homoglyph_enabled == Some(true) {
         return Err(AppError::BadRequest("同形体开关仅适用于 AGY 账号".into()));
     }
-    if platform != "antigravity"
-        && (req.agy_system_prompt_as_user_reminder == Some(true)
-            || req.client_system_prompt_policy.is_some())
-    {
+    if platform != "antigravity" && req.agy_system_prompt_as_user_reminder == Some(true) {
         return Err(AppError::BadRequest(
             "提示词位置试验仅适用于 AGY 账号".into(),
         ));
@@ -1309,7 +1308,35 @@ async fn create_account(
             Some(value) => validate_request_backend(value)?,
         }
     };
-    let default_auth = if backend == TUI_V2 { "oauth" } else { "setup_token" };
+    let policy = req.client_system_prompt_policy;
+    let agy_user_reminder = match (platform, backend.as_str(), policy) {
+        ("antigravity", _, Some(ClientSystemPromptPolicy::UserReminder)) => true,
+        ("antigravity", _, Some(ClientSystemPromptPolicy::Independent)) => false,
+        ("antigravity", _, None | Some(ClientSystemPromptPolicy::Ignore)) => {
+            req.agy_system_prompt_as_user_reminder.unwrap_or_default()
+        }
+        (
+            "claude_code",
+            "native293",
+            Some(ClientSystemPromptPolicy::Replace | ClientSystemPromptPolicy::Ignore),
+        )
+        | (
+            "claude_code",
+            TUI_V2,
+            Some(ClientSystemPromptPolicy::Append | ClientSystemPromptPolicy::Ignore),
+        )
+        | ("claude_code", _, None) => false,
+        _ => {
+            return Err(AppError::BadRequest(
+                "当前账号的客户端系统提示词动作无效".into(),
+            ));
+        }
+    };
+    let default_auth = if backend == TUI_V2 {
+        "oauth"
+    } else {
+        "setup_token"
+    };
     let auth_type = req.auth_type.unwrap_or_else(|| default_auth.into()).into();
     if backend == TUI_V2 && auth_type != AccountAuthType::Oauth {
         return Err(AppError::BadRequest("交互运行时 V2 需要 OAuth 凭据".into()));
@@ -1320,11 +1347,8 @@ async fn create_account(
         agy_system_prompt_homoglyph_enabled: req
             .agy_system_prompt_homoglyph_enabled
             .unwrap_or(false),
-        agy_system_prompt_as_user_reminder: req
-            .client_system_prompt_policy
-            .map(ClientSystemPromptPolicy::agy_user_reminder)
-            .or(req.agy_system_prompt_as_user_reminder)
-            .unwrap_or_default(),
+        agy_system_prompt_as_user_reminder: agy_user_reminder,
+        ignore_client_system_prompt: matches!(policy, Some(ClientSystemPromptPolicy::Ignore)),
         tui_system_prompt_policy: Default::default(),
         agy_gif_frames_enabled: req.agy_gif_frames_enabled.unwrap_or_default(),
         agy_disable_safety_filtering: req.agy_disable_safety_filtering.unwrap_or_default(),
@@ -1608,17 +1632,37 @@ async fn update_account(
     if !existing.is_claude_code() && !existing.is_antigravity() {
         return Err(AppError::BadRequest("未知账号平台，请核对原记录".into()));
     }
+    if updates.get("ignore_client_system_prompt").is_some() {
+        return Err(AppError::BadRequest(
+            "请使用公开的客户端系统提示词动作".into(),
+        ));
+    }
     if existing.is_antigravity() {
         if let Some(fields) = updates.as_object_mut()
             && let Some(value) = fields.remove("client_system_prompt_policy")
         {
             let policy: ClientSystemPromptPolicy = serde_json::from_value(value)
                 .map_err(|_| AppError::BadRequest("当前账号的客户端系统提示词动作无效".into()))?;
-            // 新管理动作覆盖同一请求中的旧兼容字段，持久化仍只有一个账号值。
-            fields.insert(
-                "agy_system_prompt_as_user_reminder".into(),
-                json!(policy.agy_user_reminder()),
-            );
+            let ignore = match policy {
+                ClientSystemPromptPolicy::Ignore => {
+                    // 启用覆盖时留下此前保存的位置，避免从旧字段意外重写。
+                    fields.remove("agy_system_prompt_as_user_reminder");
+                    true
+                }
+                ClientSystemPromptPolicy::Independent | ClientSystemPromptPolicy::UserReminder => {
+                    fields.insert(
+                        "agy_system_prompt_as_user_reminder".into(),
+                        json!(matches!(policy, ClientSystemPromptPolicy::UserReminder)),
+                    );
+                    false
+                }
+                _ => {
+                    return Err(AppError::BadRequest(
+                        "当前账号的客户端系统提示词动作无效".into(),
+                    ));
+                }
+            };
+            fields.insert("ignore_client_system_prompt".into(), json!(ignore));
         }
         let proxy_changed = updates
             .get("proxy_url")
@@ -1640,29 +1684,49 @@ async fn update_account(
         return Ok(Json(account_api_value(&saved)));
     }
 
-    let system_prompt_changed = if let Some(value) = updates.get("client_system_prompt_policy") {
+    let prompt_fields: &[&str] = if let Some(value) = updates.get("client_system_prompt_policy") {
         let policy = value
             .as_str()
             .and_then(TuiSystemPromptPolicy::parse)
             .ok_or_else(|| AppError::BadRequest("当前账号的客户端系统提示词动作无效".into()))?;
         let mut view = json!({});
         crate::service::tui_backend::append_view(&state.account_svc, &existing, &mut view).await?;
-        if view["request_backend"] != crate::service::tui_backend::TUI_V2 {
-            return Err(AppError::BadRequest(
-                "当前账号内核未提供可保存的提示词动作".into(),
-            ));
-        }
-        if policy != TuiSystemPromptPolicy::Append
-            && view["tui_system_prompt_policy_available"] != true
+        existing.ignore_client_system_prompt = policy == TuiSystemPromptPolicy::Ignore;
+        match view["request_backend"]
+            .as_str()
+            .unwrap_or(&existing.request_backend)
         {
-            return Err(AppError::ServiceUnavailable(
-                "账号发送器尚未确认系统提示词动作能力".into(),
-            ));
+            "native293"
+                if matches!(
+                    policy,
+                    TuiSystemPromptPolicy::Replace | TuiSystemPromptPolicy::Ignore
+                ) =>
+            {
+                &["ignore_client_system_prompt"]
+            }
+            TUI_V2 => {
+                if policy != TuiSystemPromptPolicy::Append
+                    && view["tui_system_prompt_policy_available"] != true
+                {
+                    return Err(AppError::ServiceUnavailable(
+                        "账号发送器尚未确认系统提示词动作能力".into(),
+                    ));
+                }
+                if existing.ignore_client_system_prompt {
+                    &["ignore_client_system_prompt"]
+                } else {
+                    existing.tui_system_prompt_policy = policy;
+                    &["ignore_client_system_prompt", "tui_system_prompt_policy"]
+                }
+            }
+            _ => {
+                return Err(AppError::BadRequest(
+                    "当前账号的客户端系统提示词动作无效".into(),
+                ));
+            }
         }
-        existing.tui_system_prompt_policy = policy;
-        true
     } else {
-        false
+        &[]
     };
     if updates.get("tui_system_prompt_policy").is_some() {
         return Err(AppError::BadRequest(
@@ -1702,13 +1766,9 @@ async fn update_account(
         .as_object()
         .ok_or_else(|| AppError::BadRequest("账号更新必须是对象".into()))?
         .keys()
-        .map(|field| {
-            if field == "client_system_prompt_policy" {
-                "tui_system_prompt_policy"
-            } else {
-                field.as_str()
-            }
-        })
+        .map(String::as_str)
+        .filter(|field| *field != "client_system_prompt_policy")
+        .chain(prompt_fields.iter().copied())
         .collect();
     if let Some(value) = updates.get("request_backend") {
         existing.request_backend = validate_request_backend(
@@ -1898,10 +1958,10 @@ async fn update_account(
                         .update_account_options(&existing, &["request_backend"])
                         .await?;
                 }
-                if system_prompt_changed {
+                if !prompt_fields.is_empty() {
                     state
                         .account_svc
-                        .update_account_options(&existing, &["tui_system_prompt_policy"])
+                        .update_account_options(&existing, prompt_fields)
                         .await?;
                 }
                 existing = state.account_svc.get_account(id).await?;
@@ -1913,7 +1973,7 @@ async fn update_account(
                     state.account_svc.request_native_wake(id);
                 }
                 let mut result = account_api_value(&existing);
-                if system_prompt_changed {
+                if !prompt_fields.is_empty() {
                     crate::service::tui_backend::append_view(
                         &state.account_svc,
                         &existing,
@@ -1982,10 +2042,7 @@ async fn update_account(
     if runtime_update {
         state
             .account_svc
-            .update_account_with_system_prompt(
-                &existing,
-                system_prompt_changed.then_some(existing.tui_system_prompt_policy),
-            )
+            .update_account_with_system_prompt(&existing, prompt_fields)
             .await?;
     } else {
         state
@@ -2003,7 +2060,7 @@ async fn update_account(
         state.account_svc.request_native_wake(id);
     }
     let mut result = account_api_value(&existing);
-    if system_prompt_changed {
+    if !prompt_fields.is_empty() {
         crate::service::tui_backend::append_view(&state.account_svc, &existing, &mut result)
             .await?;
     }
@@ -4353,9 +4410,9 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
-    /// V1 的固定动作随生效内核回报，暂未交付的动作不会写入 V2 的保存值。@return 无。
+    /// V1 新建、编辑和重新读取均按已保存的覆盖项回报。@return 无。
     #[tokio::test]
-    async fn native293_reports_its_fixed_client_system_prompt_policy() {
+    async fn native293_saves_and_reports_client_system_prompt_policy() {
         let (app, _, _, _, service) = test_router_with_scheduling(true).await;
         let (status, created) = account_admin_json(
             &app,
@@ -4368,7 +4425,7 @@ mod tests {
         assert_eq!(created["client_system_prompt_policy"], "replace");
         let id = created["id"].as_i64().unwrap();
         let path = format!("/admin/accounts/{id}");
-        for action in ["append", "replace", "user_reminder"] {
+        for action in ["append", "user_reminder", "independent"] {
             let (status, _) = account_admin_json(
                 &app,
                 Method::PUT,
@@ -4382,22 +4439,52 @@ mod tests {
             &app,
             Method::PUT,
             &path,
-            json!({"name":"已编辑的 V1"}),
+            json!({"client_system_prompt_policy":"ignore"}),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(saved["client_system_prompt_policy"], "replace");
+        assert_eq!(saved["client_system_prompt_policy"], "ignore");
+        let (status, saved) =
+            account_admin_json(&app, Method::PUT, &path, json!({"name":"已编辑的 V1"})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["client_system_prompt_policy"], "ignore");
         let (status, detail) = account_admin_json(&app, Method::GET, &path, Value::Null).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(detail["client_system_prompt_policy"], "replace");
+        assert_eq!(detail["client_system_prompt_policy"], "ignore");
         assert_eq!(detail["name"], "已编辑的 V1");
         let (status, list) =
             account_admin_json(&app, Method::GET, "/admin/accounts", Value::Null).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(list["data"][0]["client_system_prompt_policy"], "replace");
+        assert_eq!(list["data"][0]["client_system_prompt_policy"], "ignore");
+        let (status, saved) = account_admin_json(
+            &app,
+            Method::PUT,
+            &path,
+            json!({"client_system_prompt_policy":"replace"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["client_system_prompt_policy"], "replace");
         assert_eq!(
             service.get_account(id).await.unwrap().tui_system_prompt_policy,
             TuiSystemPromptPolicy::Append
+        );
+        let (status, created) = account_admin_json(
+            &app,
+            Method::POST,
+            "/admin/accounts",
+            json!({"email":"native-ignore@example.invalid","setup_token":"synthetic","client_system_prompt_policy":"ignore"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(created["client_system_prompt_policy"], "ignore");
+        let id = created["id"].as_i64().unwrap();
+        assert!(
+            service
+                .get_account(id)
+                .await
+                .unwrap()
+                .ignore_client_system_prompt
         );
     }
 

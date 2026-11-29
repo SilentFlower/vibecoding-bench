@@ -20,7 +20,7 @@ SOURCES = {
     '2.1.293': {'integrity': 'tYTbeVuhqD0TW2WJs90Tq+JaKLLnrX5JuxYTLG3pxf4Vr3QMonqsMLu4hZkgVSfEDPZhneFuDDgULQ3/FZzAIw==',
         'source_sha256': '8968405e26db478af44eabc4635ab5ca557057b702a54460a59c13e1b253e978', 'source_bytes': 252755128,
         'sha256': SHA256, 'bytes': BYTES,
-        'image_sha256': 'eec33dc1466f4180f0448b2524c67b10656764603592aad73e26b0389d3c26eb', 'image_bytes': 112852152},
+        'image_sha256': '32c4b0903ebe32100ff2350f32949470c58f73ad8aa63b8671048597b939094c', 'image_bytes': 112852152},
 }
 
 

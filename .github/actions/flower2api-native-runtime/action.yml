@@ -13,7 +13,7 @@ runs:
         path: |
           ${{ runner.temp }}/native293/ccrb-runtime
           ${{ runner.temp }}/native293/ccrb-runtime.manifest.json
-        key: native293-linux-x64-017ec892b9dfbf08bf4cb2e5bf59048cb41a0ecfc21b1ad518751a23a911b9b7-${{ hashFiles('services/runtime/src/**', 'services/runtime/scripts/**') }}
+        key: native293-linux-x64-11b466e18b5070812d8ac6fc2ac155a0c4fa3e6ce0efb49384d1acea3f3cabd4-${{ hashFiles('services/runtime/src/**', 'services/runtime/scripts/**') }}
     - name: 核验缓存或隔离构建官方293
       shell: bash
       run: |

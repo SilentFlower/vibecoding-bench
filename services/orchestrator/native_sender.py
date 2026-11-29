@@ -9,7 +9,7 @@ from resource_budget import isolated_account_limits, memory_bytes
 
 VERSION = 'v0.1.0-beta.7'
 ASSET = 'ccrb-runtime-linux-x64'
-SHA256 = '017ec892b9dfbf08bf4cb2e5bf59048cb41a0ecfc21b1ad518751a23a911b9b7'
+SHA256 = '11b466e18b5070812d8ac6fc2ac155a0c4fa3e6ce0efb49384d1acea3f3cabd4'
 POOL_MIB = 256
 WORKER_MIB = 192
 RESTORE_IMAGE_MIB = 108

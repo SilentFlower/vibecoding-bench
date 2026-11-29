@@ -59,10 +59,21 @@ def _verify_inode(identity: tuple, descriptor: int, expected: str) -> None:
         _verified_program = identity
 
 
+def _program_install() -> tuple[Path, str]:
+    if direct_model_enabled():
+        return INSTALL.with_name(DIRECT_CLI_VERSION), DIRECT_CLI_SHA256
+    return INSTALL, PROGRAM_SHA256
+
+
+def configured_cli_version() -> str:
+    """读取启动器选定的安装版本。@return 与实际启动使用相同的版本号。"""
+    install, _ = _program_install()
+    return install.name
+
+
 @contextmanager
 def _open_program():
-    install, expected = ((INSTALL.with_name(DIRECT_CLI_VERSION), DIRECT_CLI_SHA256)
-                         if direct_model_enabled() else (INSTALL, PROGRAM_SHA256))
+    install, expected = _program_install()
     if install.resolve(strict=True) != install or not (install / ".ready").is_file():
         raise ValueError("账号尚未安装 V2 的官方 CLI")
     path = (install / "node_modules/.bin/claude").resolve(strict=True)

@@ -1896,8 +1896,10 @@ Bad (branch name): "Analyzed adam/background-summary branch diff"'''
         'gemini_claim_signature_rewritten':True,'real_model_submissions':0}
 
 
-def verify_system_reminder(request, wait_idle, database, request_ids):
-    """比较账号开关的原生出站与续轮。@param request 网关入口。@param wait_idle 原生收口。@param database 合成库。@param request_ids 请求根。@return 脱敏结果。"""
+def verify_system_reminder(request, wait_idle, database, request_ids, rollback=None):
+    """比较账号开关的原生出站与续轮。@param request 网关入口。@param wait_idle 原生收口。
+    @param database 合成库。@param request_ids 请求根。@param rollback 可选的旧执行适配切换。@return 脱敏结果。
+    """
     option = 'client_system_prompt_policy'
     legacy_option = 'agy_system_prompt_as_user_reminder'
     homoglyph = 'agy_system_prompt_homoglyph_enabled'
@@ -2033,7 +2035,105 @@ def verify_system_reminder(request, wait_idle, database, request_ids):
     wire = Upstream.calls[-1]['body']['request']
     require(wire['systemInstruction']['parts'] == [{'text': converted[0]}],
         'Messages 账号开关改变了 Gemini 直连系统段')
-    return {'system_reminder': observed, 'gemini_direct': True, 'real_model_submissions': 0}
+    ignored = verify_ignored_system_prompt(request, wait_idle, request_ids, declarations[0])
+    result = {'system_reminder': observed, 'gemini_direct': True, 'ignored': ignored, 'real_model_submissions': 0}
+    if rollback:
+        rollback()
+        result['rollback'] = verify_ignored_system_prompt(request, wait_idle, request_ids, declarations[0],
+            source='cortex_custom_system', persisted=True)
+    return result
+
+
+def verify_ignored_system_prompt(request, wait_idle, request_ids, original_tools, *, source='cortex_native_default', persisted=False):
+    """核对忽略动作的两种入口、系统文本来源和工具续轮。
+    @param request 网关入口。@param wait_idle 原生收口。@param request_ids 根请求 ID。
+    @param original_tools 同一原生模型此前实收的声明。@param source 真实内核回执来源。
+    @param persisted 是否在切换前保存账号动作。@return 脱敏出站证据。
+    """
+    account_path = '/admin/accounts/1'
+    option = 'client_system_prompt_policy'
+    glyphs = 'agy_system_prompt_homoglyph_enabled'
+    top_marker = '仅用于测试的顶层指令4829'
+    turn_marker = '仅用于测试的消息级指令5412'
+    cases = {}
+    user_contents = [{'role': 'user', 'parts': [{'text': '保留 Gemini 用户原文'}]}]
+    gemini_path = f'/v1beta/models/{MODEL}:generateContent'
+    status, _ = request(gemini_path, {'contents': user_contents})
+    require(status == 200, '省略客户端系统指令的原生请求失败')
+    wait_idle()
+    reference = Upstream.calls[-1]['body']
+    default_instruction = reference['request'].get('systemInstruction')
+    require(reference['userAgent'] == 'antigravity', '缺少原生反重力身份')
+
+    def post(label, path, body, *, enabled=True, session=None, wait=True):
+        start = len(Upstream.calls)
+        status, raw = request(path, body, session_id=session)
+        require(status == 200 and len(Upstream.calls) == start + 1, f'{label} 出站异常 {status} {raw[:300]!r}')
+        if wait:
+            wait_idle()
+        upstream = Upstream.calls[-1]['body']
+        wire = upstream['request']
+        serialized = json.dumps(wire, ensure_ascii=False, sort_keys=True)
+        require(top_marker not in serialized and turn_marker not in serialized, f'{label} 仍含调用方指令')
+        sections = wire.get('systemInstruction', {}).get('parts', [])
+        system = '\n'.join(part.get('text', '') for part in sections)
+        require(wire.get('systemInstruction') == default_instruction
+            and upstream['userAgent'] == reference['userAgent'], f'{label} 的原生默认系统段或身份变化')
+        report = model_attempt(request, request_ids[-1])['context']['system_prompt_policy']
+        require(report['source'] == source and report['enabled'] is enabled
+            and report['system_codepoints'] == report['replaced_codepoints'] == 0,
+            f'{label} 原生默认指令回执异常 {report}')
+        cases[label] = {'http': status, 'egress_sha256': hashlib.sha256(serialized.encode()).hexdigest(),
+            'default_system_sha256': hashlib.sha256(system.encode()).hexdigest(),
+            'default_system_codepoints': len(system), 'native_identity': upstream['userAgent'], 'policy': report}
+        return json.loads(raw), wire
+
+    if persisted:
+        status, raw = request(account_path, admin=True)
+        require(status == 200 and json.loads(raw)[option] == 'ignore', '回退后的账号动作未持久')
+        status, raw = request('/admin/accounts?platform=antigravity', admin=True)
+        require(status == 200 and json.loads(raw)['data'][0][option] == 'ignore', '回退后的账号列表动作无效')
+    status, raw = request(account_path, {glyphs: True} if persisted else {option: 'ignore'}, admin=True)
+    require(status == 200 and json.loads(raw)[option] == 'ignore' and json.loads(raw)[glyphs],
+        '忽略动作或已有字符转换开关回读异常')
+    read_status, saved = request(account_path, admin=True)
+    require(read_status == 200 and json.loads(saved)[option] == 'ignore', '账号详情缺少持久动作')
+    Binding.continuation_mode = 'claim'
+    session = 'synthetic-ignore-receipt'
+    user_text = 'TLS_SYNTHETIC_TOOL 保留用户请求'
+    receipt_text = '保持原工具回执4372'
+    message_path = '/v1/messages'
+    messages = {'model': MODEL, 'max_tokens': 128, 'system': top_marker,
+        'messages': [{'role': 'system', 'content': turn_marker}, {'role': 'user', 'content': user_text},
+            {'role': 'system', 'content': 'UserPromptSubmit hook additional context: ' + turn_marker}],
+        'tools': [{'name': 'synthetic_tool', 'input_schema': {
+            'type': 'object', 'properties': {'x': {'type': 'integer'}},
+        }}]}
+    output, first = post('messages_tool', message_path, messages, session=session, wait=False)
+    call, = [block for block in output['content'] if block['type'] == 'tool_use']
+    messages['messages'].extend([
+        {'role': 'assistant', 'content': output['content']},
+        {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': call['id'], 'content': receipt_text}]},
+        {'role': 'system', 'content': turn_marker},
+    ])
+    output, second = post('messages_receipt', message_path, messages, session=session)
+    require(first['tools'] == second['tools'] == original_tools, '忽略动作改变了工具声明')
+    require(user_text in json.dumps(first, ensure_ascii=False), '用户原文缺失')
+    returned, = [part['functionResponse'] for row in second['contents'] for part in row['parts']
+        if 'functionResponse' in part]
+    require(returned['id'] == call['id'] and receipt_text in json.dumps(returned, ensure_ascii=False)
+        and output['stop_reason'] == 'end_turn', '工具回执或公开终态异常')
+
+    gemini = {'systemInstruction': {'parts': [{'text': top_marker}]}, 'contents': user_contents}
+    for enabled in (True, False):
+        status, raw = request(account_path, {glyphs: enabled}, admin=True)
+        saved = json.loads(raw)
+        require(status == 200 and saved[option] == 'ignore' and saved[glyphs] is enabled, '同形体开关单独保存异常')
+        _, wire = post(f'gemini_homoglyph_{enabled}', gemini_path, gemini, enabled=enabled)
+        require(wire['contents'] == reference['request']['contents'], 'Gemini 原生用户内容变化')
+    require(cases['gemini_homoglyph_True']['default_system_sha256']
+        == cases['gemini_homoglyph_False']['default_system_sha256'], '默认指令不应进入同形体转换')
+    return {'management_policy': 'ignore', 'receipt_preserved': True, 'cases': cases}
 
 
 def receipt_fixture_gate(operation=None):
@@ -2286,9 +2386,11 @@ def verify_reliability(request, wait_idle, base):
 
 def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,kernel_selection=False,tool_deadlines=False,parallel_tools=False,
            *, shared_models=False, live_capacity=False, messages_search=False, continuation_modes=False,
-           tool_receipts=False, system_reminder=False, reliability=False, candidate_runtime=False):
+           tool_receipts=False, system_reminder=False, reliability=False, candidate_runtime=False,
+           system_reminder_rollback_source=None):
     """执行真实公共业务。@param homoglyph 检验系统策略。@param capture_off 验证关闭采集。@param png 核对图片与工具历史。@param installed_adapter 使用镜像内适配器。@param kernel_selection 验证内核切换。@param tool_deadlines 验证跨首轮期限的工具链。@param parallel_tools 验证同名工具。
-    @param candidate_runtime 使用候选镜像内置发送器及同批控制网关。@return 脱敏验证摘要。
+    @param candidate_runtime 使用候选镜像内置发送器及同批控制网关。
+    @param system_reminder_rollback_source 隔离挂载的旧 AGY Python 模块。@return 脱敏验证摘要。
     """
     require(os.geteuid()==1001,'原生业务探针必须使用UID1001')
     os.umask(0o077)
@@ -2368,13 +2470,15 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
                 pass
             time.sleep(.05)
         raise ValueError('重启后隔离网关未就绪')
+    def sender_status(timeout=5):
+        """读取同一账号发送器状态。@param timeout 单次预算。@return 私有状态。"""
+        value=Request('http://127.0.0.1:8091/internal/status',headers={'authorization':'Bearer '+SECRET})
+        with urlopen(value,timeout=timeout) as response:return json.load(response)
     def wait_idle():
         """等待原生退役及许可实际释放。@return 无。"""
         until=time.monotonic()+85
         while time.monotonic()<until:
-            value=Request('http://127.0.0.1:8091/internal/status',headers={'authorization':'Bearer '+SECRET})
-            with urlopen(value,timeout=5) as response:state=json.load(response)
-            if state['active']==0:return
+            if sender_status()['active']==0:return
             time.sleep(.1)
         raise ValueError('固定原版活动许可未释放')
     try:
@@ -2383,10 +2487,7 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
             require(all(child.poll() is None for child in children),'真实服务启动失败')
             try:
                 status,_=request('/api/hello')
-                sender_status=Request('http://127.0.0.1:8091/internal/status',
-                    headers={'authorization':'Bearer '+SECRET})
-                with urlopen(sender_status,timeout=2) as response:
-                    sender=json.load(response)
+                sender=sender_status(2)
                 if status==200 and sender['environment_id']==ENVIRONMENT and sender['generation']==1:
                     break
             except OSError:
@@ -2406,7 +2507,21 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
         require(request('/admin/settings',{'request_diagnostics_log_mode':'debug'},admin=True)[0]==200,'测试日志模式设置失败')
         base='/v1beta/models/'+MODEL+':'
         if system_reminder:
-            result = verify_system_reminder(request, wait_idle, database, request_ids)
+            def rollback():
+                """等待原监督器收口，让同一 sender 加载挂载的旧适配。@return 无。"""
+                wait_idle()
+                require(sender_status()['agy']['module_root'] == config['agy']['module_root'], '候选适配未实际运行')
+                config['agy']['module_root'] = str(system_reminder_rollback_source.parent)
+                replacement=Path('/state/sender.json.new')
+                replacement.write_text(json.dumps(config))
+                replacement.replace('/state/sender.json')
+            result = verify_system_reminder(request, wait_idle, database, request_ids,
+                rollback if system_reminder_rollback_source else None)
+            if system_reminder_rollback_source:
+                sender=sender_status()
+                require(children[0].poll() is None and sender['generation']==1
+                    and sender['agy']['module_root']==config['agy']['module_root'], '发送器未按原绑定加载旧适配')
+                result['rollback'].update(module_root=sender['agy']['module_root'], sender_pid=children[0].pid)
             database.close()
             return result
         if tool_receipts:
@@ -2661,16 +2776,20 @@ def main():
     parser.add_argument('--tool-receipts', action='store_true')
     parser.add_argument('--reliability', action='store_true')
     parser.add_argument('--system-reminder', action='store_true')
+    parser.add_argument('--system-reminder-rollback-source', type=Path)
     parser.add_argument('--claude-code', type=Path)
     args=parser.parse_args()
     installed_adapter=args.installed_adapter or args.png or args.kernel_selection
+    if args.system_reminder_rollback_source:
+        require(args.system_reminder and not installed_adapter, '旧适配回退需要隔离源码适配和系统提示词场景')
     if args.control_image:
         require(args.installed_adapter and not args.loader_root, '候选整包验证需要镜像适配器和系统加载器')
     if args.inside:
         result = inside(args.homoglyph,args.capture_off,args.png,installed_adapter,args.kernel_selection,args.tool_deadlines,args.parallel_tools,
             shared_models=args.shared_models,live_capacity=args.live_capacity,messages_search=args.messages_search,
             continuation_modes=args.continuation_modes,tool_receipts=args.tool_receipts,
-            system_reminder=args.system_reminder,reliability=args.reliability,candidate_runtime=bool(args.control_image))
+            system_reminder=args.system_reminder,reliability=args.reliability,candidate_runtime=bool(args.control_image),
+            system_reminder_rollback_source=args.system_reminder_rollback_source)
         print(json.dumps(result, ensure_ascii=False))
         return
     require(bool(args.image),'需要明确的固定原版测试镜像')
@@ -2744,6 +2863,10 @@ def main():
                 library=(args.loader_root/name).resolve(strict=True)
                 volumes[str(library)]={'bind':'/opt/verify-lib/'+name,'mode':'ro'}
         probe=['/opt/probe.py','--inside']
+        if args.system_reminder_rollback_source:
+            rollback_module='/opt/rollback-orchestrator/agy_runtime'
+            volumes[str(args.system_reminder_rollback_source.resolve(strict=True))]={'bind':rollback_module,'mode':'ro'}
+            probe += ['--system-reminder-rollback-source', rollback_module]
         if args.control_image:
             probe += ['--control-image', args.control_image]
         for flag,enabled in (('--homoglyph',args.homoglyph),('--capture-off',args.capture_off),('--png',args.png),

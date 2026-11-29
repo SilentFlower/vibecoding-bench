@@ -54,6 +54,9 @@ pub struct AgySystemPromptPolicy {
     pub schema_version: u8,
     pub enabled: bool,
     pub rule_version: String,
+    /// 网关已省略自定义系统段时，用于核对空段回执。跨进程只传原有协议字段。
+    #[serde(default, skip_serializing)]
+    pub use_native_defaults: bool,
     /// 普通 Messages 用户段的受信位置。未选择时沿独立系统段。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_reminder_index: Option<usize>,
@@ -73,18 +76,22 @@ impl AgySystemPromptPolicy {
             schema_version: 1,
             enabled,
             rule_version: AGY_SYSTEM_PROMPT_RULE.into(),
+            use_native_defaults: false,
             user_reminder_index: None,
         }
     }
 
     /// 关闭策略省略私有扩展以保持历史默认发送兼容。@return 是否关闭。
     pub fn is_disabled(&self) -> bool {
-        !self.enabled && self.user_reminder_index.is_none()
+        !self.enabled && !self.use_native_defaults && self.user_reminder_index.is_none()
     }
 
     /// 拒绝未知规则并保持发送前失败。@return 合同校验结果。
     pub fn validate(&self) -> Result<(), AppError> {
-        if self.schema_version != 1 || self.rule_version != AGY_SYSTEM_PROMPT_RULE {
+        if self.schema_version != 1
+            || self.rule_version != AGY_SYSTEM_PROMPT_RULE
+            || self.use_native_defaults && self.user_reminder_index.is_some()
+        {
             return Err(AppError::BadRequest("AGY系统文本策略版本无效".into()));
         }
         Ok(())
@@ -95,20 +102,25 @@ impl AgySystemPromptPolicy {
         let Some(replaced) = report["replaced_codepoints"].as_u64() else {
             return false;
         };
-        let source = if self.user_reminder_index.is_some() {
-            "cortex_user_reminder"
+        let Some(system) = report["system_codepoints"].as_u64() else {
+            return false;
+        };
+        let source = report["source"].as_str();
+        let source_matches = if self.user_reminder_index.is_some() {
+            source == Some("cortex_user_reminder")
         } else {
-            "cortex_custom_system"
+            // 旧内核把省略的系统段报告为空自定义段，新内核可以直接报告原生默认。
+            source == Some("cortex_custom_system")
+                || source == Some("cortex_native_default") && system == 0
         };
         report["schema_version"].as_u64() == Some(u64::from(self.schema_version))
             && report["enabled"].as_bool() == Some(self.enabled)
             && report["rule_version"].as_str() == Some(self.rule_version.as_str())
-            && report["source"].as_str() == Some(source)
+            && source_matches
             && report["changed"].as_bool() == Some(replaced > 0)
+            && (!self.use_native_defaults || system == 0)
             && (self.enabled || replaced == 0)
-            && report["system_codepoints"]
-                .as_u64()
-                .is_some_and(|count| count >= replaced)
+            && system >= replaced
             && report["rule_sha256"].as_str().is_some_and(|hash| {
                 hash.len() == 64
                     && hash
@@ -296,5 +308,37 @@ impl AgySubmission {
             return Err(AppError::BadRequest("AGY请求归属或模型无效".into()));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::AgySystemPromptPolicy;
+
+    /// 忽略动作保留旧线协议，并校验新旧空系统段回执。
+    #[test]
+    fn agy_ignored_policy_serializes_legacy_shape_and_requires_empty_receipt() {
+        for enabled in [false, true] {
+            let mut policy = AgySystemPromptPolicy::new(enabled);
+            policy.use_native_defaults = true;
+            let serialized = serde_json::to_value(&policy).unwrap();
+            assert_eq!(
+                serialized,
+                serde_json::to_value(AgySystemPromptPolicy::new(enabled)).unwrap()
+            );
+            for source in ["cortex_custom_system", "cortex_native_default"] {
+                let mut report: Value = serialized.clone();
+                report["source"] = json!(source);
+                report["system_codepoints"] = json!(0);
+                report["replaced_codepoints"] = json!(0);
+                report["changed"] = json!(false);
+                report["rule_sha256"] = json!("a".repeat(64));
+                assert!(policy.matches_report(&report));
+                report["system_codepoints"] = json!(1);
+                assert!(!policy.matches_report(&report));
+            }
+        }
     }
 }

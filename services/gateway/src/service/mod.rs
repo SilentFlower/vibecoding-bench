@@ -34,6 +34,7 @@ mod native_unsupported_smoke;
 pub mod oauth;
 pub mod oauth_flow;
 pub mod prime_poller;
+mod raw_json;
 pub(crate) mod request_body_codec;
 mod request_session;
 pub(crate) mod response_body_codec;

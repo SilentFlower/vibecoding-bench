@@ -213,6 +213,9 @@ class AccountSource:
             "capture_http_protocol": 1,
             "signature_repair_protocol": 1,
         }
+        # 就绪检查已核对同一启动器选定的实际可执行文件。
+        if action == "status" and ready and (version := getattr(driver, "cli_version", None)):
+            state["cli_version"] = version
         receipt = hello.get("receipt") if action == "status" else None
         inspect = getattr(driver, "receipt_idle", None)
         if ready and inspect is not None and isinstance(receipt, dict):
@@ -293,7 +296,7 @@ class AccountSource:
             reservation = {**reservation, "receipt_fork_session_protocol": True}
         if "client_system_prompt_policy" in prepared:
             policy = prepared["client_system_prompt_policy"]
-            if reservation.get("native_cold_history") is not True or policy not in ("replace", "user_reminder"):
+            if reservation.get("native_cold_history") is not True or policy not in ("replace", "user_reminder", "ignore"):
                 return
             reservation = {**reservation, "client_system_prompt_policy": policy}
         size = prepared["body_len"]

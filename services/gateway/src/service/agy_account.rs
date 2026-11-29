@@ -1048,6 +1048,7 @@ impl AccountService {
             "rpm_limit",
             "agy_system_prompt_homoglyph_enabled",
             "agy_system_prompt_as_user_reminder",
+            "ignore_client_system_prompt",
             "agy_gif_frames_enabled",
             "agy_disable_safety_filtering",
         ];
