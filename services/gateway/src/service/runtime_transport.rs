@@ -2378,8 +2378,11 @@ fn omit_tui_system_prompt(body: &Bytes, format: Option<&str>) -> Result<Bytes, A
             // 轮次控制与系统文本分开处理，留空内容可保留原位置和参数。
             let mut control: RawObject =
                 serde_json::from_str(raw.get()).map_err(|_| invalid("invalid_message"))?;
-            let content = control.field("content").ok_or_else(|| invalid("invalid_content"))?;
-            *content = to_raw_value(&[] as &[Value]).map_err(encode_error)?;
+            let position = control.0.iter().position(|(key, _)| key == "content")
+                .ok_or_else(|| invalid("invalid_content"))?;
+            // 控制行保留字段顺序；所有同名正文必须一起清除，才能保证忽略策略一致。
+            control.remove("content");
+            control.0.insert(position, ("content".into(), to_raw_value(&[] as &[Value]).map_err(encode_error)?));
             dialogue.push(to_raw_value(&control).map_err(encode_error)?);
         }
     }
@@ -4985,7 +4988,7 @@ mod tests {
     #[test]
     fn tui_ignore_uses_legacy_default_without_reencoding_tool_values() {
         let raw = Bytes::from_static(
-            br#"{"system":[{"type":"text","text":"ignored"}],"messages":[{"role":"user","content":"user"},{"role":"system","content":"ignored"},{"role":"system","content":[{"type":"text","text":"ignored"}],"output_config":{"effort":"high"}},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_test","input":{"number":12345678901234567890.000012300}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_test","content":"result"}]}],"tools":[{"name":"test","input_schema":{"example":123456789012345678900000}}]}"#,
+            br#"{"system":[{"type":"text","text":"ignored"}],"messages":[{"role":"user","content":"user"},{"role":"system","content":"ignored"},{"role":"system","content":[{"type":"text","text":"ignored"}],"output_config":{"effort":"high"},"content":"ignored duplicate"},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_test","input":{"number":12345678901234567890.000012300}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_test","content":"result"}]}],"tools":[{"name":"test","input_schema":{"example":123456789012345678900000}}]}"#,
         );
         let filtered = omit_tui_system_prompt(&raw, None).unwrap();
         let wire = str::from_utf8(&filtered).unwrap();
