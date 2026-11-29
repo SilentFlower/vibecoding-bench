@@ -124,7 +124,7 @@ def component_content(root: Path, role: str) -> str:
         'cc2api/vendor', 'cc2api/craftls']
     names = (common + ['orchestrator', 'webui', 'cc2api/web/src', 'cc2api/web/package-lock.json',
         'images/worker/entrypoint.sh', 'images/worker/task_followups.py', 'images/account/projects_cli.py'] if role == 'control'
-        else common + ['images/account', 'images/sidecar', 'images/worker/task_followups.py',
+        else common + ['images/account', 'deploy/v3/build_tui_kernel.py', 'images/sidecar', 'images/worker/task_followups.py',
             'images/v3/criu', 'images/v3/tls-observer',
             'orchestrator/runtime_files.py', 'orchestrator/runtime_diagnostics.py', 'orchestrator/tui_workspace_launch.py',
             'orchestrator/tui_kernel_catalog.py',

@@ -532,6 +532,10 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True) -> None:
         native_runtime = stage_asset(snapshot / "native-runtime/ccrb-runtime")
         agy_auth = stage_auth_asset(snapshot / 'agy-auth')
         restore_upstream_checkout_bytes(snapshot)
+        # 与独立热核共用生成器；账号镜像随身携带同批运行件，节点离线也能恢复。
+        from build_tui_kernel import build as build_tui_kernel
+        release_kernel = build_tui_kernel(snapshot, version_file.parent)
+        (version_file.parent / release_kernel).rename(version_file.parent / 'tui-release-kernel')
         digest = hashlib.sha256()
         for path in sorted(item for item in snapshot.rglob("*") if item.is_file()):
             digest.update(str(path.relative_to(snapshot)).encode())

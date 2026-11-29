@@ -2,7 +2,9 @@
 
 import array
 from contextlib import closing, contextmanager, ExitStack, suppress
+from functools import lru_cache
 import json
+import logging
 from hashlib import sha256
 from pathlib import Path
 import select
@@ -24,6 +26,20 @@ TIMEOUT = 120
 REAP_INTERVAL = 5
 OWNERS = Path("/native/tui-kernel-owners.sqlite")
 FIELDS = ("account_id", "environment_id", "generation", "principal_id", "session_id")
+DIRECT_HOOK = "tui-direct-mod/hooks/engine.js"
+
+
+@lru_cache(maxsize=16)
+def _compatible_kernel(selected, required_hook):
+    # 两份内容寻址制品只在选择或策略变化时比对；每次启动 worker 仍会独立验整包。
+    _, selected_files = catalog.verify(selected)
+    if selected_files.get(DIRECT_HOOK) == required_hook:
+        return selected
+    paired, paired_files = catalog.image_kernel()
+    if paired_files.get(DIRECT_HOOK) == required_hook:
+        logging.getLogger(__name__).warning("节点热核 %s 的直发插件与账号发行策略不匹配，本账号使用镜像内核 %s", selected, paired)
+        return paired
+    return selected
 
 
 def _scope(reservation):
@@ -181,6 +197,15 @@ class KernelMux:
         self.reaper = Thread(target=self._monitor, daemon=True)
         self.reaper.start()
 
+    def _active(self, config=None):
+        selected = catalog.selection()["active"]
+        if config is None:
+            config = json.loads(self.config.read_bytes())
+        policy = config.get("tui_managed_policy") or {}
+        if config.get("tui_direct") is True and policy.get("release_bundle") and policy.get("direct_hook_sha256"):
+            return _compatible_kernel(selected, policy["direct_hook_sha256"])
+        return selected
+
     @contextmanager
     def _lease(self, version, epoch, *, existing_only=False):
         with self.lock:
@@ -240,7 +265,7 @@ class KernelMux:
                     version = row[0] if row else fallback
                     if (version != fallback and reservation.get("continuation_only") is False
                             and reservation.get("agent_hint") is None and self._idle_for_transfer(db, scope, version)
-                            and catalog.selection()["active"] == fallback):
+                            and self._active() == fallback):
                         changed = db.execute("UPDATE owners SET version=? WHERE scope=? AND version=?",
                                              (fallback, scope, version)).rowcount
                         if changed == 1:
@@ -272,7 +297,7 @@ class KernelMux:
                 continue
 
     def _reap(self):
-        active = catalog.selection()["active"]
+        active = self._active()
         with self.lock:
             candidates = [(w, w.serial) for w in self.workers.values() if w.version != active and not w.users]
         for worker, serial in candidates:
@@ -287,7 +312,7 @@ class KernelMux:
             with self.lock:
                 # 探测期间即使新连接已经结束，也可能留下一个等工具的 actor，旧采样须作废。
                 if (self.workers.get(worker.version) is not worker or worker.serial != serial
-                        or catalog.selection()["active"] == worker.version):
+                        or self._active() == worker.version):
                     continue
                 del self.workers[worker.version]
             worker.close()
@@ -302,7 +327,8 @@ class KernelMux:
             return
         with self.lock:
             # 配置按代次原子替换。读取和更新进程表一起排序，迟到的旧握手不能关闭新进程。
-            binding = json.loads(self.config.read_bytes())["binding"]
+            config = json.loads(self.config.read_bytes())
+            binding = config["binding"]
             if any(hello.get(k) != binding.get(k) for k in ("account_id", "environment_id", "generation", "release_id")):
                 return
             epoch = tuple(binding[k] for k in ("account_id", "environment_id", "generation", "release_id", "secret"))
@@ -311,7 +337,7 @@ class KernelMux:
                     worker.close()
                 self.workers.clear()
             self.epoch = epoch
-        current = catalog.selection()["active"]
+        current = self._active(config)
         with ExitStack() as opened:
             active = opened.enter_context(self._lease(current, epoch))
             peer, ready = active.connect(hello)

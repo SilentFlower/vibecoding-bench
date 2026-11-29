@@ -84,7 +84,7 @@ def _scope_busy(source, scope):
 def main():
     """核验运行件，服务宿主传入的已认证连接。@return 父进程关闭通道时退出。"""
     version, config, fd, budget, worker_id = sys.argv[1:]
-    folder, files = verify(version)
+    folder, files = verify(version, allow_image=True)
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(folder))
     from tui_source import AccountSource, IO_TIMEOUT

@@ -11,6 +11,7 @@ from stat import S_ISDIR, S_ISREG
 from tempfile import NamedTemporaryFile
 
 SENDER_MOUNT = "/run/flower/v2-kernels"
+RELEASE_KERNEL = Path("/opt/flower/tui-release-kernel")
 DIRECTORY = "v2-kernels"
 # 控制容器沿现有数据根写入；账号进程只见本角色的只读绑定。
 ROOT = (Path(os.environ.get("BENCH_DATA", "/data")) / DIRECTORY
@@ -49,9 +50,11 @@ def available(root=None):
     return data
 
 
-def verify(version):
-    """核验整份已批准的运行件。@param version 制品摘要。@return 根目录及文件摘要表。"""
+def verify(version, *, allow_image=False):
+    """核验整份运行件。@param version 制品摘要。@param allow_image 账号进程可加载镜像同摘要内核。@return 根目录及文件摘要表。"""
     if version not in available()["versions"]:
+        if allow_image:
+            return verify_bundle(RELEASE_KERNEL, version)
         raise ValueError("V2 内核尚未发布到本节点")
     parent = ROOT / "bundles"
     folder = parent / version
@@ -83,6 +86,13 @@ def verify_bundle(folder, version):
     if found != set(files):
         raise ValueError("V2 内核制品不完整")
     return folder, files
+
+
+def image_kernel():
+    """核对账号镜像自带的同发行制品。@return 完整清单摘要及已验文件摘要表。"""
+    version = sha256(canonical(_read(RELEASE_KERNEL / "manifest.json"))).hexdigest()
+    _, files = verify_bundle(RELEASE_KERNEL, version)
+    return version, files
 
 
 def selection():

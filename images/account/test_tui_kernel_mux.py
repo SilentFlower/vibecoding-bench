@@ -2,6 +2,8 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import sys
@@ -14,6 +16,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "services/orchestrator"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deploy/flower2api"))
+from build_tui_kernel import build
 import tui_kernel_mux as mux
 from tui_kernel_worker import _allow_private_mod_refresh, _retirable
 
@@ -27,7 +31,54 @@ class KernelLifecycleTests(unittest.TestCase):
         self.enterContext(patch.object(mux, "OWNERS", directory / "owners.sqlite"))
         self.enterContext(patch.object(mux, "REAP_INTERVAL", 3600))
         self.kernel = self.enterContext(closing(mux.KernelMux(directory / "config")))
+        self.kernel.config.write_text("{}")
         self.scope = dict(account_id=1, environment_id="node", generation=1, principal_id=2, session_id="original")
+
+    @unittest.skipUnless(os.geteuid() == 0, "节点与镜像制品需要真实 root 属主")
+    def test_platform_hook_change_uses_image_until_a_compatible_hot_selection(self):
+        """升级时节点仍选旧核，新请求恢复、在途归属保留，后续兼容热切立即生效。"""
+        root = self.kernel.config.parent
+        source = root / "images/account"
+        hook = source / mux.DIRECT_HOOK
+        hook.parent.mkdir(parents=True)
+        for name in ("tui_source.py", "tui_session.py", "tui_direct.py"):
+            (source / name).write_text("# 隔离运行件")
+        hook.write_bytes(b"old")
+        library = root / "library"
+        old = build(root, library / "bundles")
+        hook.write_bytes(b"current")
+        paired = build(root, root / "image")
+        (source / "tui_session.py").write_text("# 管理员的兼容热修")
+        hot = build(root, library / "bundles")
+        (library / "catalog.json").write_bytes(mux.catalog.canonical(
+            {"versions": [old, hot], "default": old, "abi": mux.catalog.ABI}))
+        self.enterContext(patch.object(mux.catalog, "ROOT", library))
+        self.enterContext(patch.object(mux.catalog, "RELEASE_KERNEL", root / "image" / paired))
+        self.addCleanup(mux._compatible_kernel.cache_clear)
+        policy = {"release_bundle": "release", "direct_hook_sha256": sha256(b"current").hexdigest()}
+        self.kernel.config.write_text(json.dumps({"tui_direct": True, "tui_managed_policy": policy}))
+        self.assertEqual(self.kernel._active(), paired)
+        self.assertEqual(mux.catalog.selection()["active"], old)
+        self.assertEqual(mux.catalog.verify(paired, allow_image=True)[0], root / "image" / paired)
+        with self.assertRaises(ValueError):
+            mux.catalog.verify(paired)
+        mux.record_owner(self.scope, old)
+        with self.kernel._route({**self.scope, "continuation_only": True}, paired) as version:
+            self.assertEqual(version, old)
+        with self.kernel._route({**self.scope, "session_id": "new"}, paired) as version:
+            self.assertEqual(version, paired)
+        mux.catalog.change("activate", old, hot)
+        self.assertEqual(self.kernel._active(), hot)
+        mux.catalog.change("rollback", hot, old)
+        self.assertEqual(self.kernel._active(), paired)
+        self.assertEqual(self.kernel._active({"tui_direct": True, "tui_managed_policy":
+            {"direct_hook_sha256": policy["direct_hook_sha256"]}}), old)
+        self.assertEqual(self.kernel._active({"tui_direct": True, "tui_managed_policy":
+            {**policy, "direct_hook_sha256": sha256(b"other").hexdigest()}}), old)
+        (root / "image" / paired / "tui_direct.py").chmod(0o644)
+        (root / "image" / paired / "tui_direct.py").write_text("# 内容损坏")
+        with self.assertRaisesRegex(ValueError, "摘要不匹配"):
+            mux.catalog.verify(paired, allow_image=True)
 
     def test_overlapping_preparations_then_cancel_and_retry(self):
         """切换前后的并发准备同属一版；全部取消后再试跟随活动版。@return 无。"""

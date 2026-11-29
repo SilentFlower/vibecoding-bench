@@ -57,7 +57,8 @@ class PlatformVersionTests(unittest.TestCase):
                     'orchestrator', 'webui', 'project_library', 'research/github-projects', 'deploy/v3'):
                 (root / relative).mkdir(parents=True, exist_ok=True)
             for relative in ('cc2api/src/main.rs', 'cc2api/web/index.html', 'cc2api/Cargo.toml',
-                    'cc2api/Cargo.lock', 'topics.md', 'images/v3/Dockerfile'):
+                    'cc2api/Cargo.lock', 'topics.md', 'images/v3/Dockerfile',
+                    'images/account/tui_session.py', 'images/account/tui_source.py', 'images/account/tui_direct.py'):
                 (root / relative).write_text('synthetic-source\n')
             metadata = root / 'deploy/v3/platform-release.json'
             seen = []
@@ -76,6 +77,10 @@ class PlatformVersionTests(unittest.TestCase):
                     return ''
                 if arguments[:2] == ('docker', 'build'):
                     snapshot = Path(arguments[-1])
+                    paired = snapshot / 'runtime-build/tui-release-kernel'
+                    self.assertEqual((paired / 'tui_source.py').read_bytes(),
+                        (snapshot / 'images/account/tui_source.py').read_bytes())
+                    self.assertIn('tui_session.py', json.loads((paired / 'manifest.json').read_bytes())['files'])
                     seen.append({'version': json.loads((snapshot / 'runtime-build/platform-version.json').read_text()),
                         'metadata': read_version(snapshot / 'deploy/v3/platform-release.json')['version'],
                         'frontend': (snapshot / 'cc2api/web/index.html').read_bytes(),

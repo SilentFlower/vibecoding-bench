@@ -29,7 +29,7 @@ class SourceLayoutTests(unittest.TestCase):
                 'orchestrator/native_sender.py', 'orchestrator/agy_auth.py', 'orchestrator/requirements.txt',
                 'orchestrator/agy_runtime/__init__.py', 'webui/index.html', 'cc2api/web/src/main.ts',
                 'cc2api/web/package-lock.json', 'images/account/init.py',
-                'images/sidecar/start.sh', 'images/worker/task_followups.py',
+                'images/sidecar/start.sh', 'deploy/v3/build_tui_kernel.py', 'images/worker/task_followups.py',
                 'images/worker/entrypoint.sh', 'images/account/projects_cli.py')
             for name in names:
                 target = old / name
