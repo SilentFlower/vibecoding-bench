@@ -10,6 +10,7 @@ type RawStage = 'ingress' | 'decoded_gemini' | 'cc_prepared' | 'tui_provider_req
 const ingressOnly = computed(() => props.snapshot.stage === 'agy_ingress'
   || (props.snapshot.stage === 'ingress_rejected' && props.snapshot.stages?.length === 1
     && props.snapshot.stages[0]?.stage === 'ingress'));
+const tuiIngress = computed(() => props.snapshot.stage === 'tui_ingress');
 const tuiProvider = computed(() => props.snapshot.stage === 'tui_provider_request');
 const submissionStage = computed(() => props.snapshot.stages?.find(item => item.stage === 'tui_provider_request'));
 const submissionFormat = computed(() => submissionStage.value?.submission_format ?? submissionStage.value?.representation);
@@ -20,8 +21,9 @@ const actionOptions = computed(() => [
   { value: 'keep', label: '保留' }, ...(tuiProvider.value ? [{ value: 'observed', label: '仅有阶段记录' }] : []),
 ]);
 const rawStage = ref<RawStage>(tuiProvider.value ? 'tui_provider_request'
-  : ingressOnly.value || props.snapshot.stage === 'ingress_rejected' ? 'ingress' : props.snapshot.wire_final ? 'wire_final' : 'cc_prepared');
+  : ingressOnly.value || tuiIngress.value || props.snapshot.stage === 'ingress_rejected' ? 'ingress' : props.snapshot.wire_final ? 'wire_final' : 'cc_prepared');
 const rawStages = computed<RawStage[]>(() => {
+  if (tuiIngress.value) return ['ingress', 'wire_final'];
   if (tuiProvider.value) return ['ingress', 'tui_provider_request', 'wire_final'];
   if (ingressOnly.value) return ['ingress'];
   if (props.snapshot.stage === 'agy_egress') return props.snapshot.ingress ? ['ingress', 'wire_final'] : ['wire_final'];
@@ -89,8 +91,9 @@ const stages = computed<NativeCaptureStage[]>(() => {
   // 旧版把两种提交路径写成了同一个来源，历史快照只能说明提交阶段。
   if (stage.stage === 'tui_provider_request' && stage.submission_format) return { ...stage, representation: stage.submission_format };
   if (oldTuiCapture.value && stage.stage === 'tui_provider_request') return { ...stage, representation: '提交快照' };
-  if (oldTuiCapture.value && stage.stage === 'wire_final' && stage.status === 'unavailable') {
-    return { ...stage, note: '本次只保存到模型请求提交阶段。最终 TLS 写出未采集。' };
+  if (tuiProvider.value && !props.snapshot.wire_final && stage.stage === 'wire_final' && stage.status === 'unavailable') {
+    return { ...stage, status: 'unsupported', note: oldTuiCapture.value
+      ? '本次只保存到模型请求提交阶段。最终 TLS 写出未采集。' : stage.note };
   }
   return stage;
 }) : [
@@ -118,7 +121,7 @@ function label(value: string): string {
   if(value==='cc_prepared' && props.snapshot.stage==='agy_prepared')return 'AGY原生提交';
   if(value==='wire_final' && props.snapshot.wire_final?.source==='agy_native_tls')return '最终 TLS 写出';
   if(value==='wire_final' && (props.snapshot.stage==='agy_prepared' || props.snapshot.stage==='agy_egress'))return '实际出站';
-  return ({ decoded_gemini: '已解码Gemini', agy_prepared:'AGY原生提交', ingress: '入口原文', header_policy: '头部处理', cc_prepared: '原生组装后', wire_final: '最终TLS写出', complete: '完整', truncated: '已截断', unavailable: '未采集', failed: '采集失败', incomplete: '采集不完整' } as Record<string, string>)[value] ?? value;
+  return ({ decoded_gemini: '已解码Gemini', agy_prepared:'AGY原生提交', ingress: '入口原文', header_policy: '头部处理', cc_prepared: '原生组装后', wire_final: '最终TLS写出', complete: '完整', truncated: '已截断', unavailable: '未采集', unsupported: '不支持', failed: '采集失败', incomplete: '采集不完整' } as Record<string, string>)[value] ?? value;
 }
 
 /** 只格式化完整JSON，截断预览保持原始表示。@return 脱敏展示文本。 */
@@ -147,7 +150,7 @@ function bodyText(): string {
         </table></div>
       </template><p v-else class="form-help">{{ snapshot.header_policy?.note ?? '历史记录未保存逐字段处理明细。' }}</p>
     </section>
-    <section v-if="!ingressOnly && (!tuiProvider || snapshot.body_changes)" class="request-section"><h3>正文变化</h3>
+    <section v-if="!ingressOnly && !tuiIngress && (!tuiProvider || snapshot.body_changes)" class="request-section"><h3>正文变化</h3>
       <template v-if="snapshot.body_changes && snapshot.body_changes.status!=='unavailable'"><p class="form-help">{{ label(snapshot.body_changes.status) }} · {{ tuiProvider ? '对比入口与提交给提供方的正文。' : '对比入口与组装后的正文。' }}路径使用 JSON Pointer。</p><dl class="request-definitions"><template v-for="(item,index) in snapshot.body_changes.items" :key="index"><dt><code>{{ item.path || '/' }}</code></dt><dd>{{ actionLabel(item.action) }} · {{ item.reason }}</dd></template></dl><p v-if="!snapshot.body_changes.items.length" class="form-help">本次观察到的正文内容保持一致。</p></template><p v-else class="form-help">{{ snapshot.body_changes?.note ?? '历史记录未保存正文变化证据。' }}</p>
     </section>
     <details v-if="tlsWire" class="request-code-block request-wire-evidence" data-native-wire-final><summary>{{ tuiProvider ? '账号发送器 TLS 写出证据' : '原生TLS接受证据' }}</summary><div class="request-wire-content">
@@ -178,7 +181,7 @@ function bodyText(): string {
       <div class="request-wire-content"><p>实体完整性 {{ label(agyWire.status) }}<template v-if="agyWire.http_status != null"> · 上游 HTTP {{ agyWire.http_status }}</template></p><p class="request-wire-note">{{ agyWire.source === 'agy_native_tls' ? '请求头和正文来自 AGY 原生 TLS 写入实际接受的 HTTP 字节。' : '请求头和正文来自账号出站适配层的实际 HTTP 传输记录。' }}</p></div>
     </details>
     <section class="request-section"><div class="request-section-head"><h3>脱敏原文</h3><div class="request-stage-tabs" role="group" aria-label="原文阶段"><button v-for="stage in rawStages" :key="stage" type="button" :class="{active:rawStage===stage}" :aria-pressed="rawStage===stage" @click="rawStage=stage">{{ label(stage) }}</button></div></div>
-      <template v-if="preview"><p class="form-help request-evidence-hash">原正文 {{ preview.original_body_bytes ?? '未观测' }} 字节 · SHA256 {{ preview.original_body_sha256 ?? '未观测' }}</p><p v-if="preview.body_truncated || preview.headers_truncated" role="status" class="form-help">内容已截断。正文：{{ preview.body_truncated ? '已截断' : '完整' }}，请求头：{{ preview.headers_truncated ? '已截断' : '完整' }}。</p><details open class="request-code-block"><summary>请求头</summary><pre>{{ preview.headers.map(([name,value])=>name+': '+value).join('\n') }}</pre></details><details :open="preview.body.length <= 1024 * 1024" class="request-code-block"><summary>请求正文</summary><pre>{{ bodyText() }}</pre></details></template><div v-else class="request-empty-capture"><strong>本次未保存所选阶段的原文</strong><p v-if="missingStageNote">{{ missingStageNote }}</p></div>
+      <template v-if="preview"><p class="form-help request-evidence-hash">原正文 {{ preview.original_body_bytes ?? '未观测' }} 字节 · SHA256 {{ preview.original_body_sha256 ?? '未观测' }}</p><p v-if="preview.body_truncated || preview.headers_truncated" role="status" class="form-help">内容已截断。正文：{{ preview.body_truncated ? '已截断' : '完整' }}，请求头：{{ preview.headers_truncated ? '已截断' : '完整' }}。</p><details open class="request-code-block"><summary>请求头</summary><pre>{{ preview.headers.map(([name,value])=>name+': '+value).join('\n') }}</pre></details><details :open="preview.body.length <= 1024 * 1024" class="request-code-block"><summary>请求正文</summary><pre>{{ bodyText() }}</pre></details></template><div v-else class="request-empty-capture"><strong>{{ rawStage === 'wire_final' && stages.some(s => s.stage === 'wire_final' && s.status === 'unsupported') ? '不支持' : '本次未保存所选阶段的原文' }}</strong><p v-if="missingStageNote">{{ missingStageNote }}</p></div>
     </section>
   </div>
 </template>

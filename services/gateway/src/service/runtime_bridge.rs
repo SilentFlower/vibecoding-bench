@@ -581,7 +581,7 @@ pub async fn agy_capture(account_id: i64, attempt_id: &str) -> Result<Value, App
 
 /// 读取与 V2 尝试所属阶段相符的私有快照。@param account_id 原账号。@param attempt_id 原预留。@return 管理详情状态。
 pub async fn tui_capture(account_id: i64, attempt_id: &str) -> Result<Value, AppError> {
-    read_native_capture(account_id, attempt_id, false, &["tui_provider_request"]).await
+    read_native_capture(account_id, attempt_id, false, &["tui_provider_request", "tui_ingress"]).await
 }
 
 async fn read_native_capture(

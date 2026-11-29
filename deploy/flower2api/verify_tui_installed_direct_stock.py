@@ -588,12 +588,13 @@ def _check_ordinary_cache(manage, token, received, deliveries, cache_ttl, final)
     return proof
 
 
-def check_default_opus(manage, token, account_id, received, homes, final, deliveries, *, cache_ttl="1h", bash=False):
+def check_default_opus(manage, token, account_id, received, homes, final, deliveries, *, cache_ttl="1h", bash=False, debug_capture=False):
     """核对完整的官方工具目录、一次执行和原 ID 回执。
     @param manage 管理入口。@param token 合成令牌。@param account_id 原账号。
     @param received 模型实际收件。@param homes 外层工具执行目录。@param final 预期结尾。
     @param deliveries 通过隔离代理关联的原发送连接。@param cache_ttl 平台设置。
-    @param bash 是否验证一次本地 Bash 并在等待回执时切换设置。@return 脱敏验收结果。
+    @param bash 是否验证一次本地 Bash 并在等待回执时切换设置。
+    @param debug_capture 是否检查独立网关入口及头部处理。@return 脱敏验收结果。
     """
     requests = []
     (home,) = homes
@@ -664,6 +665,15 @@ def check_default_opus(manage, token, account_id, received, homes, final, delive
         assert calls == ([identifier] if not attempts else [])
 
         attempt = _direct_attempt(manage, account_id, request_id)
+        if debug_capture:
+            path = f'request-diagnostics/{request_id}/captures/{attempt["attempt_id"]}'
+            snap = fixture.wait_for(lambda: manage("GET", path).get("snapshot"))
+            assert snap["attempt_id"] == attempt["attempt_id"] and snap["account_id"] == account_id
+            assert snap["stage"] == "tui_ingress" and snap["body"] == "" and "wire_final" not in snap
+            assert snap["ingress"]["original_body_bytes"] > 0
+            actions = {entry["name"]: entry for entry in snap["header_policy"]["decisions"]}
+            assert actions["x-api-key"]["action"] == "drop" and actions["anthropic-beta"]["reason"]
+            assert snap["stages"][-1]["stage"] == "wire_final" and snap["stages"][-1]["status"] == "unsupported"
         attempts.append({"request_id": request_id, "reservation_id": attempt["attempt_id"],
                          "outer_tools": len(incoming["tools"]), "model_tools": len(actual["tools"]),
                          "system_rows": len(system_rows), "model_tls": tls, "model_betas": betas,
@@ -812,7 +822,7 @@ def main():
     elif managed:
         bash = args.case == "ttl-bash"
         reply = partial(default_opus_reply, bash=bash)
-        check_client = partial(check_default_opus, cache_ttl=args.cache_ttl, bash=bash)
+        check_client = partial(check_default_opus, cache_ttl=args.cache_ttl, bash=bash, debug_capture=args.debug_capture)
     else:
         reply = partial(model_reply, case=args.case)
         check_client = partial(check, case=args.case, model_times=measure)

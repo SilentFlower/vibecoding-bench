@@ -43,7 +43,7 @@ use crate::service::runtime_transport::{
 };
 use crate::service::runtime_transport::{
     TUI_BODY_SOURCE, TUI_CAPTURE, TUI_CLI_INPUT_GUARD, TUI_CLI_SUBMISSION, TUI_DIRECT_HTTPS,
-    TUI_DIRECT_UNAVAILABLE, TUI_ERROR_SOURCE, TUI_INSTRUCTION_LOCATION,
+    TUI_DIRECT_UNAVAILABLE, TUI_ERROR_SOURCE, TUI_INGRESS_CAPTURE, TUI_INSTRUCTION_LOCATION,
     TUI_MODEL_ACCEPT_OMITTED, TUI_MODEL_HEADER_POLICY,
     TUI_PERMISSION_CLASSIFIER, TUI_PRESSURE_RECLAIM,
     TUI_OPENING_USAGE_PLACEHOLDER, TUI_PREPARE_BIND, TUI_PREPARE_EXCHANGE, TUI_PREPARE_LEDGER,
@@ -149,6 +149,15 @@ impl Identity {
     }
 }
 
+/// 本次调试请求与账号端共同支持的采集范围。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureMode {
+    Off,
+    Ingress,
+    Provider,
+    CliSubmission,
+}
+
 enum Phase {
     Preparing,
     Ready {
@@ -158,7 +167,7 @@ enum Phase {
         managed_oauth: bool,
         oauth_file: bool,
         signature_repair: Option<bool>,
-        cli_submission: Option<&'static str>,
+        capture_mode: CaptureMode,
     },
     Submitted,
     RepairPending(oneshot::Sender<RepairPermit>),
@@ -706,6 +715,7 @@ impl TuiSender {
             permission_classifier,
         ).inspect_err(|_| observe("sender_private_prepare", "capacity"))?;
         let capture_requested = tui_projection_marker(request.headers(), TUI_CAPTURE, "1");
+        let ingress_capture = tui_projection_marker(request.headers(), TUI_INGRESS_CAPTURE, "1");
         let direct_required = tui_projection_marker(request.headers(), TUI_DIRECT_HTTPS, "1");
         let offer_header_policy =
             tui_projection_marker(request.headers(), TUI_MODEL_HEADER_POLICY, "1");
@@ -874,11 +884,17 @@ impl TuiSender {
                 return Err(unavailable());
             }
             // 只在原预留确认交付能力后采集。官方直发没有这个私有正文尾帧。
-            let cli_submission = (offer_cli_capture
-                && cold
-                && reply["capture_cli_submission_protocol"].as_u64() == Some(1))
-            .then_some("request_from_interactive_cli");
-            let capture_http = capture_http && !cold;
+            let capture_mode = if !capture_requested {
+                CaptureMode::Off
+            } else if offer_cli_capture && cold && reply["capture_cli_submission_protocol"].as_u64() == Some(1) {
+                CaptureMode::CliSubmission
+            } else if capture_http && !cold {
+                CaptureMode::Provider
+            } else if ingress_capture {
+                CaptureMode::Ingress
+            } else {
+                CaptureMode::Off
+            };
             let signature_repair = signature_repair && !cold;
             let oauth_file = reply["oauth_file_protocol"].as_u64() == Some(1);
             if oauth_file && !offer_oauth_file {
@@ -992,8 +1008,7 @@ impl TuiSender {
                 connection,
                 kind,
                 workspace,
-                capture_http,
-                cli_submission,
+                capture_mode,
                 input_policy,
                 model_header_policy,
                 session_mapping,
@@ -1020,8 +1035,7 @@ impl TuiSender {
             connection,
             kind,
             workspace,
-            capture_http,
-            cli_submission,
+            capture_mode,
             input_policy,
             model_header_policy,
             session_mapping,
@@ -1062,7 +1076,7 @@ impl TuiSender {
             managed_oauth,
             oauth_file,
             signature_repair,
-            cli_submission,
+            capture_mode,
         };
         slot.armed = false;
         observe("sender_private_prepare", "accepted");
@@ -1110,7 +1124,7 @@ impl TuiSender {
                 .headers_mut()
                 .insert(TUI_SIGNATURE_REPAIR, HeaderValue::from_static("1"));
         }
-        if capture_requested && (capture_http || cli_submission.is_some()) {
+        if capture_mode != CaptureMode::Off {
             response
                 .headers_mut()
                 .insert(TUI_CAPTURE, HeaderValue::from_static("1"));
@@ -1141,7 +1155,7 @@ impl TuiSender {
             BufReader<UnixStream>,
             Option<PreparedWorkspace>,
             Option<bool>,
-            Option<&'static str>,
+            CaptureMode,
         ),
         AppError,
     > {
@@ -1173,7 +1187,7 @@ impl TuiSender {
             connection,
             workspace,
             signature_repair,
-            cli_submission,
+            capture_mode,
             ..
         } = std::mem::replace(&mut record.phase, Phase::Submitted)
         else {
@@ -1189,7 +1203,7 @@ impl TuiSender {
             connection,
             workspace,
             signature_repair,
-            cli_submission,
+            capture_mode,
         ))
     }
 
@@ -1241,7 +1255,7 @@ impl TuiSender {
             .transpose()?;
         let oauth_file = oauth_file_payload(headers)?;
         observe("sender_send_claim", "started");
-        let (slot, mut connection, workspace, signature_repair, cli_submission) = match self.claim(
+        let (slot, mut connection, workspace, signature_repair, capture_mode) = match self.claim(
             binding,
             &identity,
             upstream_session.is_some(),
@@ -1317,7 +1331,7 @@ impl TuiSender {
         }
         // 两种受管凭据都交给账号发送器。私有凭据帧不属于采集正文。
         let managed_oauth = account_token.is_some() || oauth_file.is_some();
-        let capture = capture.and_then(|(directory, input)| {
+        let mut capture = capture.filter(|_| capture_mode != CaptureMode::Off).and_then(|(directory, input)| {
             let id = Uuid::parse_str(&identity.reservation_id).ok()?;
             Some((directory, input, identity.account_id, id, tui_writer()?))
         });
@@ -1327,10 +1341,10 @@ impl TuiSender {
                 .then(|| (dir.clone(), input.clone(), *account))
         });
         if capture.is_some() {
-            if cli_submission.is_some() {
-                command["capture_cli_submission"] = json!(true);
-            } else {
-                command["capture_http"] = json!(true);
+            match capture_mode {
+                CaptureMode::CliSubmission => command["capture_cli_submission"] = json!(true),
+                CaptureMode::Provider => command["capture_http"] = json!(true),
+                CaptureMode::Ingress | CaptureMode::Off => {}
             }
         }
         if let Some(known) = signature_repair {
@@ -1340,7 +1354,7 @@ impl TuiSender {
             projection: ResponseProjection::from_headers(headers),
             managed: managed_oauth,
             oauth_file: oauth_file.is_some(),
-            cli_submission,
+            cli_submission: (capture_mode == CaptureMode::CliSubmission).then_some("request_from_interactive_cli"),
             captured: capture.is_some(),
         };
         if let Some(PreparedWorkspace::Bound(candidate)) = workspace {
@@ -1403,7 +1417,20 @@ impl TuiSender {
                 );
             }
         };
+        let ingress_queued = capture_mode == CaptureMode::Ingress && capture.is_some();
+        if ingress_queued && let Some((directory, input, account, attempt, permit)) = capture.take() {
+            // 入口证据已随本次提交冻结，源端不承担额外采集或尾帧。
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                if input.save_ingress(&directory, account, attempt).is_err() {
+                    tracing::warn!(account_id=account, attempt_id=%attempt, "V2 网关入口快照保存失败");
+                }
+            });
+        }
         let mut response = Self::source_response(head, connection, slot, capture, options).await?;
+        if ingress_queued {
+            response.headers_mut().insert(TUI_CAPTURE, HeaderValue::from_static("ingress_queued"));
+        }
         if repaired {
             response
                 .headers_mut()

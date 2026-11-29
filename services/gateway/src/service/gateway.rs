@@ -3529,15 +3529,11 @@ impl GatewayService {
     ) -> Result<Response, AppError> {
         let cli_input_rejected = !fixture && runtime_transport::tui_cli_input_rejected(&response);
         let rejected_before_model = rejected_before_model || cli_input_rejected;
-        // 账号端在模型提交前终止时，这次预留不会再产生 TLS 快照。
-        let capture_state = if capture_state == Some("queued") && rejected_before_model {
-            Some("not_submitted")
-        } else if capture_state == Some("queued") {
-            match response
-                .headers()
-                .get(runtime_transport::TUI_CAPTURE)
-                .map(HeaderValue::as_bytes)
-            {
+        let capture_state = if capture_state == Some("queued") {
+            match response.headers().get(runtime_transport::TUI_CAPTURE).map(HeaderValue::as_bytes) {
+                // 即使模型步骤被拒绝，发送器仍可独立保存已经处理过的网关入口。
+                Some(b"ingress_queued") => Some("queued"),
+                _ if rejected_before_model => Some("not_submitted"),
                 Some(b"queued") => Some("queued"),
                 Some(b"disabled") => Some("disabled"),
                 _ => Some("dropped"),

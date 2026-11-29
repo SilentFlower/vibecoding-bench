@@ -74,6 +74,27 @@ async def verify_tui_stages(page, dialog):
     await expect(stages.locator('.request-evidence-table tbody tr')).to_have_count(1)
     await expect(stages.locator('.request-header-drop')).to_contain_text('x-trace')
 
+    # 新 V2 只有入口和网关决策。重新打开以验证该尝试的默认页签。
+    await page.keyboard.press('Escape')
+    snapshot.update(stage='tui_ingress', headers=[], body='')
+    snapshot['header_policy']['source'] = 'gateway_header_policy'
+    del snapshot['wire_final']
+    snapshot['stages'][1] = {'stage': 'header_policy', 'status': 'complete',
+                             'source': 'gateway_header_policy', 'representation': 'json'}
+    snapshot['stages'][2].update(status='unsupported', note='当前 V2 内核不支持最终 TLS 写出采集。')
+    await page.get_by_role('button', name='详情', exact=True).first.click()
+    await dialog.get_by_role('button', name='阶段证据', exact=True).click()
+    await expect(stages.get_by_role('button', name='入口原文')).to_have_attribute('aria-pressed', 'true')
+    await expect(stages.locator('.request-header-summary')).to_contain_text('保存 2 / 实际 2 项')
+    await expect(stages.get_by_role('columnheader')).to_have_text(['字段', '动作', '原因'])
+    await stages.get_by_role('combobox', name='筛选头部处理动作').click()
+    await page.get_by_role('option', name='只看删除', exact=True).click()
+    await expect(stages.locator('.request-evidence-table tbody tr')).to_have_count(1)
+    await expect(stages.locator('.request-header-drop')).to_contain_text('网关未转交该头')
+    await stages.get_by_role('button', name='最终TLS写出').click()
+    await expect(stages.locator('.request-empty-capture strong')).to_have_text('不支持')
+    await expect(stages.locator('pre')).to_have_count(0)
+
 
 async def main():
     """核对真实组件及字体尺寸，所有请求使用合成证据。@return 无。"""

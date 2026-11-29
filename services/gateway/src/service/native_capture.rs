@@ -435,12 +435,14 @@ fn snapshot_parts(
     payload: &Value,
 ) -> io::Result<Value> {
     let rejected = payload["type"] == "error";
-    let pairs: Vec<(String, String)> = if rejected {
+    let tui_ingress = payload["type"] == "tui_ingress";
+    let input_only = rejected || tui_ingress;
+    let pairs: Vec<(String, String)> = if input_only {
         Vec::new()
     } else {
         serde_json::from_value(payload["headers"].clone())?
     };
-    let body_value: Value = if rejected {
+    let body_value: Value = if input_only {
         Value::Null
     } else {
         serde_json::from_str(payload["body"].as_str().ok_or(io::ErrorKind::InvalidData)?)?
@@ -470,7 +472,7 @@ fn snapshot_parts(
     secrets.sort_by_key(|value| Reverse(value.len()));
     secrets.dedup();
     // 保留组装正文的顺序和空白，仅替换秘密，避免把重新序列化的结果称为原始快照。
-    let original = if rejected {
+    let original = if input_only {
         ""
     } else {
         payload["body"].as_str().ok_or(io::ErrorKind::InvalidData)?
@@ -481,7 +483,7 @@ fn snapshot_parts(
     let mut value = json!({"schema_version":1,"stage":if rejected {"ingress_rejected"} else {"cc_prepared"}, "account_id":account_id,
         "attempt_id":attempt_id,"captured_at_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
         "headers":headers,"body":body,"body_truncated":truncated,"headers_truncated":headers_truncated,
-        "original_body_bytes":if rejected {Value::Null} else {payload["body_bytes"].clone()},"original_body_sha256":if rejected {Value::Null} else {payload["body_sha256"].clone()}});
+        "original_body_bytes":if input_only {Value::Null} else {payload["body_bytes"].clone()},"original_body_sha256":if input_only {Value::Null} else {payload["body_sha256"].clone()}});
     if let Some(policy) = payload.get("cache_policy").filter(|_| !rejected) {
         value["cache_policy"] = message_cache_policy(policy).ok_or(io::ErrorKind::InvalidData)?;
     }
@@ -515,11 +517,11 @@ fn snapshot_parts(
         let mut preview = json!({"source":"gateway_http_ingress","representation":"http_logical_bytes",
             "captured_at_ms":ingress["captured_at_ms"],"original_body_bytes":ingress["original_body_bytes"],
             "original_body_sha256":digest});
-        let input = if payload["type"] == "tui_provider_request" && ingress["body_truncated"] == true {
+        let input = if (tui_ingress || payload["type"] == "tui_provider_request") && ingress["body_truncated"] == true {
             closed_json_prefix(input)
         } else { input };
         let cleaned = redact_body(input, &secrets)?;
-        let changes = if !rejected && ingress["body_truncated"] == false {
+        let changes = if !input_only && ingress["body_truncated"] == false {
             serde_json::from_str::<Value>(&cleaned)
                 .ok()
                 .and_then(|before| {
@@ -596,6 +598,17 @@ fn snapshot_parts(
         policy = bounded;
     }
     value["header_policy"] = policy;
+    if tui_ingress {
+        value["stage"] = json!("tui_ingress");
+        value["header_policy"]["source"] = json!("gateway_header_policy");
+        value.as_object_mut().unwrap().remove("body_changes");
+        value["stages"] = json!([
+            {"stage":"ingress","source":"gateway_http_ingress","representation":"http_logical_bytes","status":ingress_status},
+            {"stage":"header_policy","source":"gateway_header_policy","representation":"json","status":value["header_policy"]["status"],"note":"网关对本次入站请求头的实际处理"},
+            {"stage":"wire_final","source":"unavailable","representation":"unavailable","status":"unsupported","note":"当前 V2 内核不支持最终 TLS 写出采集。"}
+        ]);
+        return Ok(value);
+    }
     value["stages"] = json!([
         {"stage":"ingress","source":"gateway_http_ingress","representation":"http_logical_bytes","status":ingress_status,"note":"网关会话映射前的入站逻辑正文"},
         {"stage":"header_policy","source":"native_header_policy","representation":"json","status":value["header_policy"]["status"],"note":"内核实际返回的逐字段处理决策"},
@@ -1060,6 +1073,17 @@ impl TuiCaptureInput {
             policy.as_object_mut()?.remove("observed_count");
         }
         Some(policy)
+    }
+
+    /// 持久化独立于 CLI 的网关入口及头部决策。@param directory 私有目录。
+    /// @param account 当前账号。@param attempt 已认领的发送尝试。@return 写入结果。
+    pub(super) fn save_ingress(self, directory: &Path, account: i64, attempt: Uuid) -> io::Result<()> {
+        let mut payload = json!({"type":"tui_ingress"});
+        if let Some(policy) = self.decisions(&[], None) {
+            payload["_header_policy"] = policy;
+        }
+        let value = snapshot_parts(account, &attempt.to_string(), Some(&self.ingress), self.repeated, &payload)?;
+        save_snapshot(directory, attempt, &value)
     }
 
     /// 按实发回环观察落盘，复用账号采集的目录、脱敏、时间与容量合同。

@@ -86,6 +86,7 @@ pub(super) const TUI_OPENING_USAGE_PLACEHOLDER: &str = "x-v3-tui-opening-usage-p
 pub(super) const TUI_SESSION_ORIGIN: &str = "x-v3-tui-session-origin";
 pub(super) const TUI_INSTRUCTION_LOCATION: &str = "x-v3-tui-instruction-location";
 pub(super) const TUI_FINAL_CAPTURE: &str = "x-v3-tui-final-capture";
+pub(super) const TUI_INGRESS_CAPTURE: &str = "x-v3-tui-ingress-capture";
 pub(super) const TUI_CLI_SUBMISSION: &str = "x-v3-tui-cli-submission";
 pub(super) const TUI_UPSTREAM_SESSION: &str = "x-v3-tui-upstream-session";
 pub(super) const TUI_TITLE_SESSION_MAPPING: &str = "x-v3-tui-title-session-mapping";
@@ -2438,7 +2439,8 @@ pub(super) async fn prepare_tui(
     }
     let observe = super::diagnostics::current_log_mode() == RequestLogMode::Debug;
     if observe {
-        prepare = prepare.header(TUI_CAPTURE, "1").header(TUI_CLI_SUBMISSION, "1");
+        prepare = prepare.header(TUI_CAPTURE, "1").header(TUI_CLI_SUBMISSION, "1")
+            .header(TUI_INGRESS_CAPTURE, "1");
         // 辅助轮沿用账号转发正文。这里只观察入口和组装，保留最终写出未采集的边界。
         if auxiliary_original_session(session_id).is_none() {
             prepare = prepare.header(TUI_FINAL_CAPTURE, "1");

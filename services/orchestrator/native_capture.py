@@ -19,6 +19,7 @@ class CaptureExpired(ValueError):
 
 def _validate_stage_details(value: dict) -> None:
     """校验新增的可选阶段合同；历史缺字段继续可读。"""
+    policy_source = 'gateway_header_policy' if value.get('stage') == 'tui_ingress' else 'native_header_policy'
     statuses = {'complete', 'truncated', 'unavailable', 'failed', 'incomplete'}
     for name, collection, limit, actions in [
             ('header_policy', 'decisions', 1024, {'keep', 'drop', 'runtime', 'context'}),
@@ -29,7 +30,7 @@ def _validate_stage_details(value: dict) -> None:
             continue
         detail = value[name]
         if (not isinstance(detail, dict) or detail.get('status') not in statuses
-                or detail.get('source') != ('native_header_policy' if name == 'header_policy' else 'observed_diff')
+                or detail.get('source') != (policy_source if name == 'header_policy' else 'observed_diff')
                 or not isinstance(detail.get(collection), list) or len(detail[collection]) > limit):
             raise ValueError('采集阶段明细类型或数量无效')
         if 'note' in detail and (not isinstance(detail['note'], str) or len(detail['note']) > 1024):
@@ -120,7 +121,8 @@ def _validate_stage_details(value: dict) -> None:
         names = set()
         for stage in stages:
             if (not isinstance(stage, dict) or stage.get('stage') not in {'ingress', 'header_policy', 'cc_prepared', 'tui_provider_request', 'wire_final'}
-                    or stage['stage'] in names or stage.get('status') not in statuses
+                    or stage['stage'] in names or (stage.get('status') not in statuses and not (
+                        value.get('stage') == 'tui_ingress' and stage['stage'] == 'wire_final' and stage.get('status') == 'unsupported'))
                     or any(not isinstance(stage.get(key), str) or len(stage[key]) > 512 for key in ('source', 'representation'))):
                 raise ValueError('阶段状态字段无效')
             names.add(stage['stage'])
@@ -143,8 +145,20 @@ def _read(directory: int, account_id: int, attempt_id: str, now_ms: int) -> tupl
     value = json.loads(data)
     if (not isinstance(value, dict) or type(value.get('schema_version')) is not int or value.get('schema_version') != 1
             or type(value.get('account_id')) is not int or value.get('account_id') != account_id or value.get('attempt_id') != attempt_id
-            or value.get('stage') not in {'cc_prepared', 'ingress_rejected', 'tui_provider_request'}):
+            or value.get('stage') not in {'cc_prepared', 'ingress_rejected', 'tui_provider_request', 'tui_ingress'}):
         raise ValueError('采集文件归属或阶段无效')
+    if value['stage'] == 'tui_ingress':
+        stages = value.get('stages')
+        if (not isinstance(stages, list) or any(not isinstance(stage, dict) for stage in stages)
+                or [stage.get('stage') for stage in stages] != ['ingress', 'header_policy', 'wire_final']
+                or not isinstance(value.get('ingress'), dict) or not isinstance(value.get('header_policy'), dict)
+                or stages[0].get('source') != 'gateway_http_ingress' or stages[0].get('status') != value['ingress'].get('status')
+                or stages[1].get('source') != 'gateway_header_policy' or stages[1].get('status') != value['header_policy'].get('status')
+                or stages[2].get('status') != 'unsupported' or stages[2].get('source') != 'unavailable'
+                or stages[2].get('representation') != 'unavailable' or 'wire_final' in value
+                or value.get('headers') != [] or value.get('body') != '' or value.get('original_body_bytes') is not None
+                or value.get('original_body_sha256') is not None or 'body_changes' in value):
+            raise ValueError('V2 网关入口与处理记录阶段无效')
     if value['stage'] == 'tui_provider_request':
         stages = value.get('stages')
         if not isinstance(stages, list) or any(not isinstance(stage, dict) for stage in stages):

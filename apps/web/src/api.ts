@@ -740,7 +740,7 @@ export interface NativeCapture {
     }
   } & (
     | ({ stage: 'cc_prepared' | 'agy_prepared' | 'tui_provider_request' } & NativeCapturePreview)
-    | ({ stage: 'ingress_rejected' | 'agy_ingress' | 'agy_egress' } & Partial<NativeCapturePreview>)
+    | ({ stage: 'tui_ingress' | 'ingress_rejected' | 'agy_ingress' | 'agy_egress' } & Partial<NativeCapturePreview>)
   )
 }
 
