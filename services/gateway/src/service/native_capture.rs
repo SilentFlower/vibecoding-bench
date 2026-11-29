@@ -14,7 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use libc::{O_NOFOLLOW, O_NONBLOCK};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::value::RawValue;
+use serde_json::{Deserializer, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, spawn_blocking};
@@ -125,31 +126,28 @@ fn sensitive(name: &str) -> bool {
         || name.ends_with("_token")
 }
 
-fn collect(value: &Value, secrets: &mut Vec<String>) {
+/// 收集敏感字段下的字符串叶值，用于遮蔽它们在普通字段和头部里的副本。
+fn collect_values(value: &Value, secrets: &mut Vec<String>, inherited: bool) {
     match value {
         Value::Object(fields) => {
             for (name, value) in fields {
-                if sensitive(name) {
-                    if let Some(value) = value.as_str() {
-                        add_secret(value, secrets);
-                    }
-                }
-                collect(value, secrets);
+                collect_values(value, secrets, inherited || sensitive(name));
             }
         }
         Value::Array(values) => {
-            // 原生输入以有序二元组保存请求头；过滤后的出站头已无法补齐这些入站秘密。
-            if let [Value::String(name), Value::String(value)] = values.as_slice() {
-                if sensitive(name) {
-                    add_secret(value, secrets);
-                }
-            }
-            for value in values {
-                collect(value, secrets);
+            // 原生输入也用有序二元组表示头部，第二项继承头名的敏感性。
+            let sensitive_pair = matches!(values.as_slice(), [Value::String(name), _] if sensitive(name));
+            for (index, value) in values.iter().enumerate() {
+                collect_values(value, secrets, inherited || (sensitive_pair && index == 1));
             }
         }
+        Value::String(secret) if inherited => add_secret(secret, secrets),
         _ => {}
     }
+}
+
+fn collect(value: &Value, secrets: &mut Vec<String>) {
+    collect_values(value, secrets, false);
 }
 
 fn redact_sensitive_fields(value: &mut Value) {
@@ -217,6 +215,48 @@ fn closed_json_prefix(original: &str) -> &str {
     &original[..quote.unwrap_or(original.len())]
 }
 
+/// 按 JSON 字段边界遮蔽整值。用原文切片保留其它字段和空白，截断的敏感值一直遮蔽到末尾。
+fn mask_json_fields(original: &str, secrets: &[String]) -> io::Result<String> {
+    let mut output = String::new();
+    let mut pending = original;
+    let mut scan = original;
+    while let Some(start) = scan.find('"') {
+        let quoted = &scan[start..];
+        let Ok(key) = <&RawValue>::deserialize(&mut Deserializer::from_str(quoted)) else {
+            break;
+        };
+        let key = key.get();
+        scan = &quoted[key.len()..];
+        let Some(after_colon) = scan.trim_start().strip_prefix(':') else {
+            // 同一秘密也可能以另一种 JSON 转义重复出现，按解码值遮蔽副本。
+            if key.contains('\\') && !secrets.is_empty() {
+                let decoded: String = serde_json::from_str(key)?;
+                let masked = text(&decoded, secrets);
+                if masked != decoded {
+                    output.push_str(&pending[..pending.len() - quoted.len()]);
+                    output.push_str(&serde_json::to_string(&masked)?);
+                    pending = scan;
+                }
+            }
+            continue;
+        };
+        let name: String = serde_json::from_str(key)?;
+        if !sensitive(&name) {
+            continue;
+        }
+        let field = after_colon.trim_start();
+        output.push_str(&pending[..pending.len() - field.len()]);
+        output.push_str(r#""[REDACTED]""#);
+        let remainder = <&RawValue>::deserialize(&mut Deserializer::from_str(field))
+            .map(|value| &field[value.get().len()..])
+            .unwrap_or("");
+        pending = remainder;
+        scan = remainder;
+    }
+    output.push_str(pending);
+    Ok(output)
+}
+
 /// 对原文进行统一秘密替换，保留键顺序与空白。@param original 原文。@param secrets 已知秘密。@return 脱敏原文。
 fn redact_body(original: &str, secrets: &[String]) -> io::Result<String> {
     let escaped: Vec<String> = secrets
@@ -225,7 +265,7 @@ fn redact_body(original: &str, secrets: &[String]) -> io::Result<String> {
             serde_json::to_string(secret).map(|encoded| encoded[1..encoded.len() - 1].to_owned())
         })
         .collect::<Result<_, _>>()?;
-    let body = text(&text(original, &escaped), secrets);
+    let body = text(&text(&mask_json_fields(original, secrets)?, &escaped), secrets);
     let body = SECRET_STRING.replace_all(&body, "${1}\"[REDACTED]\"");
     Ok(SECRET_SCALAR
         .replace_all(&body, "${1}\"[REDACTED]\"")
@@ -435,12 +475,14 @@ fn snapshot_parts(
     payload: &Value,
 ) -> io::Result<Value> {
     let rejected = payload["type"] == "error";
-    let pairs: Vec<(String, String)> = if rejected {
+    let tui_ingress = payload["type"] == "tui_ingress";
+    let input_only = rejected || tui_ingress;
+    let pairs: Vec<(String, String)> = if input_only {
         Vec::new()
     } else {
         serde_json::from_value(payload["headers"].clone())?
     };
-    let body_value: Value = if rejected {
+    let body_value: Value = if input_only {
         Value::Null
     } else {
         serde_json::from_str(payload["body"].as_str().ok_or(io::ErrorKind::InvalidData)?)?
@@ -470,7 +512,7 @@ fn snapshot_parts(
     secrets.sort_by_key(|value| Reverse(value.len()));
     secrets.dedup();
     // 保留组装正文的顺序和空白，仅替换秘密，避免把重新序列化的结果称为原始快照。
-    let original = if rejected {
+    let original = if input_only {
         ""
     } else {
         payload["body"].as_str().ok_or(io::ErrorKind::InvalidData)?
@@ -481,7 +523,7 @@ fn snapshot_parts(
     let mut value = json!({"schema_version":1,"stage":if rejected {"ingress_rejected"} else {"cc_prepared"}, "account_id":account_id,
         "attempt_id":attempt_id,"captured_at_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
         "headers":headers,"body":body,"body_truncated":truncated,"headers_truncated":headers_truncated,
-        "original_body_bytes":if rejected {Value::Null} else {payload["body_bytes"].clone()},"original_body_sha256":if rejected {Value::Null} else {payload["body_sha256"].clone()}});
+        "original_body_bytes":if input_only {Value::Null} else {payload["body_bytes"].clone()},"original_body_sha256":if input_only {Value::Null} else {payload["body_sha256"].clone()}});
     if let Some(policy) = payload.get("cache_policy").filter(|_| !rejected) {
         value["cache_policy"] = message_cache_policy(policy).ok_or(io::ErrorKind::InvalidData)?;
     }
@@ -515,11 +557,11 @@ fn snapshot_parts(
         let mut preview = json!({"source":"gateway_http_ingress","representation":"http_logical_bytes",
             "captured_at_ms":ingress["captured_at_ms"],"original_body_bytes":ingress["original_body_bytes"],
             "original_body_sha256":digest});
-        let input = if payload["type"] == "tui_provider_request" && ingress["body_truncated"] == true {
+        let input = if (tui_ingress || payload["type"] == "tui_provider_request") && ingress["body_truncated"] == true {
             closed_json_prefix(input)
         } else { input };
         let cleaned = redact_body(input, &secrets)?;
-        let changes = if !rejected && ingress["body_truncated"] == false {
+        let changes = if !input_only && ingress["body_truncated"] == false {
             serde_json::from_str::<Value>(&cleaned)
                 .ok()
                 .and_then(|before| {
@@ -596,6 +638,17 @@ fn snapshot_parts(
         policy = bounded;
     }
     value["header_policy"] = policy;
+    if tui_ingress {
+        value["stage"] = json!("tui_ingress");
+        value["header_policy"]["source"] = json!("gateway_header_policy");
+        value.as_object_mut().unwrap().remove("body_changes");
+        value["stages"] = json!([
+            {"stage":"ingress","source":"gateway_http_ingress","representation":"http_logical_bytes","status":ingress_status},
+            {"stage":"header_policy","source":"gateway_header_policy","representation":"json","status":value["header_policy"]["status"],"note":"网关对本次入站请求头的实际处理"},
+            {"stage":"wire_final","source":"unavailable","representation":"unavailable","status":"unsupported","note":"当前 V2 内核不支持最终 TLS 写出采集。"}
+        ]);
+        return Ok(value);
+    }
     value["stages"] = json!([
         {"stage":"ingress","source":"gateway_http_ingress","representation":"http_logical_bytes","status":ingress_status,"note":"网关会话映射前的入站逻辑正文"},
         {"stage":"header_policy","source":"native_header_policy","representation":"json","status":value["header_policy"]["status"],"note":"内核实际返回的逐字段处理决策"},
@@ -1060,6 +1113,17 @@ impl TuiCaptureInput {
             policy.as_object_mut()?.remove("observed_count");
         }
         Some(policy)
+    }
+
+    /// 持久化独立于 CLI 的网关入口及头部决策。@param directory 私有目录。
+    /// @param account 当前账号。@param attempt 已认领的发送尝试。@return 写入结果。
+    pub(super) fn save_ingress(self, directory: &Path, account: i64, attempt: Uuid) -> io::Result<()> {
+        let mut payload = json!({"type":"tui_ingress"});
+        if let Some(policy) = self.decisions(&[], None) {
+            payload["_header_policy"] = policy;
+        }
+        let value = snapshot_parts(account, &attempt.to_string(), Some(&self.ingress), self.repeated, &payload)?;
+        save_snapshot(directory, attempt, &value)
     }
 
     /// 按实发回环观察落盘，复用账号采集的目录、脱敏、时间与容量合同。
@@ -1572,6 +1636,27 @@ mod tests {
         assert_eq!(snapshot["stages"][2]["status"], "unavailable");
         assert!(snapshot.get("wire_final").is_none());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 敏感对象和数组整值遮蔽，重复在普通字段中的叶值也须在落盘前替换。
+    #[test]
+    fn tui_ingress_masks_structured_fields_and_repeated_values() {
+        let attempt = Uuid::new_v4();
+        let dir = std::env::temp_dir().join(format!("tui-ingress-redaction-{attempt}"));
+        let raw = br#"{ "credentials": {"item":"fixture-nested"}, "secr\u0065ts": [{"v":"fixture-array"},42], "password":false, "note":"fixt\u0075re-nested / fixture-array", "ordinary":"visible" }"#;
+        let parsed = serde_json::from_slice(raw).unwrap();
+        let encoded = TuiCaptureInput::encode(&HeaderMap::new(), raw, &parsed, &[], true).unwrap();
+        let input: TuiCaptureInput = serde_json::from_slice(&encoded).unwrap();
+        input.save_ingress(&dir, 1, attempt).unwrap();
+        let stored = fs::read_to_string(dir.join(format!("{attempt}.json"))).unwrap();
+        assert!(!stored.contains("fixture-nested") && !stored.contains("fixture-array"));
+        let snapshot: Value = serde_json::from_str(&stored).unwrap();
+        let preview = &snapshot["ingress"];
+        assert_eq!(preview["original_body_sha256"], hex::encode(Sha256::digest(raw)));
+        assert_eq!(preview["body"], r#"{ "credentials": "[REDACTED]", "secr\u0065ts": "[REDACTED]", "password":"[REDACTED]", "note":"[REDACTED] / [REDACTED]", "ordinary":"visible" }"#);
+        assert_eq!(mask_json_fields(r#"{"credentials":{"value":"partial"#, &[]).unwrap(),
+                   r#"{"credentials":"[REDACTED]""#);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// 入口在提供方口令中间被裁剪时，未闭合字段不能将口令前缀写入私有文件。

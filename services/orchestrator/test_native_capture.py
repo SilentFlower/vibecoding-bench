@@ -83,6 +83,33 @@ class NativeCaptureTests(unittest.TestCase):
                         read_capture(root, 3, attempt)
                     field[key] = saved
 
+    def test_tui_ingress_requires_own_attempt_and_unsupported_wire(self):
+        """V2 入口文件仅含网关阶段，拒绝跨账号读取或伪造 TLS。@return 无。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            folder = root / 'flows/api/cc-prepared'
+            folder.mkdir(parents=True)
+            attempt = str(uuid.uuid4())
+            now = int(time.time() * 1000)
+            item = {'schema_version': 1, 'stage': 'tui_ingress', 'account_id': 7, 'attempt_id': attempt,
+                    'captured_at_ms': now, 'headers': [], 'body': '', 'original_body_bytes': None,
+                    'original_body_sha256': None, 'ingress': {'status': 'complete', 'headers': [], 'body': '{}',
+                    'body_truncated': False, 'headers_truncated': False, 'captured_at_ms': now,
+                    'original_body_bytes': 2, 'original_body_sha256': '0' * 64},
+                    'header_policy': {'source': 'gateway_header_policy', 'status': 'complete', 'decisions': []},
+                    'stages': [{'stage': 'ingress', 'source': 'gateway_http_ingress', 'representation': 'http_logical_bytes', 'status': 'complete'},
+                               {'stage': 'header_policy', 'source': 'gateway_header_policy', 'representation': 'json', 'status': 'complete'},
+                               {'stage': 'wire_final', 'source': 'unavailable', 'representation': 'unavailable', 'status': 'unsupported'}]}
+            path = folder / (attempt + '.json')
+            path.write_text(json.dumps(item))
+            self.assertEqual(read_capture(root, 7, attempt), item)
+            with self.assertRaises(ValueError):
+                read_capture(root, 8, attempt)
+            for field in ({'wire_final': {}}, {'body': 'forged'}, {'stage': 'cc_prepared'}):
+                path.write_text(json.dumps({**item, **field}))
+                with self.assertRaises(ValueError):
+                    read_capture(root, 7, attempt)
+
     def test_protected_rejected_capture_is_readable_and_expires(self):
         """拒绝证据沿原归属与七天期限读取，后台清理识别独立文件名。@return None。"""
         with tempfile.TemporaryDirectory() as temporary:

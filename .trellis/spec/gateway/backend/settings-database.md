@@ -678,6 +678,32 @@ let observed = capture.observation(complete);
 - `tls_discontinuous_previews_are_withheld_before_persistence`、`tls_final_is_redacted_bounded_and_monotonic`、`tls_partial_and_shared_budget_preserve_unknown_ranges`：真实私有文件排除凭据片段、单调合并、null范围与共享预算。原生槽位测试覆盖慢启动、取消及运行时关闭。Python核验wire_final可选字段、空范围及历史兼容；浏览器覆盖最终变化的完整空/截断空/截断非空列表、390像素及后台重读归属。
 
 
+## V2 网关入口和头部处理
+
+### 1. 适用范围
+
+V2 直发请求的管理员诊断沿用调试日志和账号内容采集设置。该路径从网关取得入站预览及头部处理决策。
+
+### 2. 接口
+
+鉴权 prepare 携带 `x-v3-tui-ingress-capture: 1`。发送器冻结本轮支持的采集模式。有既有提交证据时沿用其协议；仅有入口证据时消费原 send 信封，在工作区绑定结束时立即为本次尝试排入后台写入。写入许可随写任务释放，等待模型首帧期间不占用该许可。入口入队的私有应答标记为 `x-v3-tui-capture: ingress_queued`。
+
+### 3. 数据合同
+
+管理员按原有账号和尝试 ID 读取 `stage=tui_ingress`。正文及头部预览在 `ingress`；头部决策来源为 `gateway_header_policy`。阶段依次为 `ingress`、`header_policy`、`wire_final`，末阶段状态为 `unsupported`。该记录不携带出站字节。入口正文在裁剪前按 JSON 字段边界遮蔽整个敏感值，敏感容器内的字符串叶值按既有凭据规则用于遮蔽其他位置的副本。原字节摘要基于未脱敏实体。
+
+### 4. 校验与错误
+
+普通日志模式返回摘要，账号关闭时显示已关闭。读取器拒绝归属不符、阶段次序或来源错误、伪造出站证据及超预算的记录。旧端未协商新标记时沿其原有能力运行。
+
+### 5. 示例
+
+入站协议字段按实际选择结果显示保留、运行时处理、提取上下文或删除，并提供原因。某个调用方字段被删除仅描述网关行为。管理员可在「原始数据」筛选动作；最终 TLS 写出显示「不支持」。历史 TLS 阶段使用持久化的状态；缺少写出样本时显示「未采集」，完整写出仍显示「完整」。
+
+### 6. 验证
+
+`verify_tui_installed_direct_stock.py --case default-opus --debug-capture` 在断网夹具核对两笔实际尝试；`test_native_capture.py` 验证归属和伪造阶段；`verify_request_detail_design.py` 验证动作筛选、默认页签、TLS 状态及历史详情。
+
 ## V2 发送器最终写出
 
 ### 1. 适用范围

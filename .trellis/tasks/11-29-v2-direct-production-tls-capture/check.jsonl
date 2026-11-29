@@ -1,0 +1,3 @@
+{"file": ".trellis/spec/orchestrator/backend/account-runtime-v3.md", "reason": "沿用系统及账号的内容采集设置与环境归属。"}
+{"file": ".trellis/spec/gateway/backend/settings-database.md", "reason": "请求尝试、脱敏保存、证据完整性与旧记录兼容。"}
+{"file": ".trellis/spec/web/frontend/ui-guidelines.md", "reason": "管理员按尝试查看各阶段及采集缺口。"}
