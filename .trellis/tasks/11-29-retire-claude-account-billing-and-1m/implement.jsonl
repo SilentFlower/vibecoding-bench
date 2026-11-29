@@ -1,0 +1,4 @@
+{"file":".trellis/spec/web/frontend/frontend-guidelines.md","reason":"核对账号表单、保存和旧版本回显。"}
+{"file":".trellis/spec/gateway/backend/service-architecture.md","reason":"定位账号设置、模型请求、真实遥测和用量的边界。"}
+{"file":".trellis/spec/orchestrator/backend/account-runtime-v3.md","reason":"核对任务侧账号创建、恢复及现有账号配置。"}
+{"file":".trellis/spec/gateway/backend/testing-quality.md","reason":"验证旧库、能力申请与实际转发。"}
