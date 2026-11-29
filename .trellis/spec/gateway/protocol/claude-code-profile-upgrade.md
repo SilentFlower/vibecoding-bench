@@ -217,7 +217,7 @@ CCH 契约：
 
 Beta 顺序契约：
 
-- `context-1m-2025-08-07` 不放进通用必需 beta；它由账号 `allow_1m_models` 和客户端传入 beta 共同决定。
+- `context-1m-2025-08-07` 不放进通用必需 beta；它由客户端申请。
 - 当允许 1M 并保留 `context-1m-2025-08-07` 时，顺序必须整理为 `oauth-2025-04-20` 后、`interleaved-thinking-2025-05-14` 前。
 - `2.1.257 claude-fable-5` 无 1M 主请求顺序：
 
@@ -276,7 +276,7 @@ aux 继续使用 `2.1.257` 已确认的独立窄画像。
   再合并经过账号能力过滤的客户端 beta；不影响 1M/Fast、safeguard 或 count_tokens。
 - Haiku main 在 2.1.260 基础上于 display 前新增 `thinking-binding-controls-2026-08-01`；
   无 diagnostics 时仍只移除 `claude-code-20250219`。
-- 1M token 仍只在客户端传入且账号白名单允许时插入 oauth 后；仅当 endpoint 精确为
+- 1M token 仍只在客户端传入时插入 oauth 后；仅当 endpoint 精确为
   `/v1/messages` 且最终请求包含非 null `fallbacks` 时，fallback beta 才由动态规则插入，
   不能写进基础模型常量。`/v1/messages/count_tokens` 即使带 `fallbacks` 也只能使用
   count_tokens 专用 beta，不得继承消息生成的 fallback token。
@@ -294,7 +294,7 @@ aux 继续使用 `2.1.257` 已确认的独立窄画像。
     `claude-fable-5-1`，不自动携带 `context-1m-2025-08-07`。
   - 当前没有 `2.1.260 claude-fable-5-1[1m]` message 样本；继续保持“不主动注入 1M”
     的兼容行为，但不得宣称该入口已在 `2.1.260` 重新验证。
-  - 账号 `allow_1m_models` 只控制客户端已有 `context-1m-2025-08-07` 是否透传，不应自动给 Fable 主请求注入 1M beta。
+  - Fable 主请求沿用客户端的 1M beta 申请。
 
 `2.1.172` Fable `[1m]` 主请求顺序：
 
@@ -441,7 +441,7 @@ Bootstrap 保留客户端启动协议，按现有画像发送查询，沿通用 
 
 Telemetry 契约：
 
-- `env.version`、`env.version_base`、`env.build_time` 必须跟本次请求或自动遥测容器的有效版本画像一致；客户端模式下无法从原始 UA 匹配版本时使用配置的默认画像。
+- `env.version`、`env.version_base`、`env.build_time` 必须跟本次请求的有效版本画像一致；客户端模式下无法从原始 UA 匹配版本时使用配置的默认画像。
 - `model`、`preNormalizedModel`、`betas` 应来自最终请求 profile。
 - `2.1.260` 与 `2.1.280` 继续使用既有 `ClaudeCode2185` telemetry shape；只迁移 env、build time 和
   UA，不因版本号新建 shape。
@@ -585,7 +585,7 @@ watchdog 前后报 `No response from API`。
 - 280 非遥测请求头：messages 的 request-class/tool-duration 和代理关联头仅在精确 messages
   路径透传；Frame/MCP 专用头、后台 UA/beta、近似路径排除、旧版本 capabilities 均有正反例。
 - Sonnet 4.5：客户端带/不带 token、重复 token、正文有/无 thread、API 默认值，以及
-  Fast/1M 能力过滤分别断言；不得把 API 默认画像测试当作原生客户端透传测试。
+  分别断言 Fast Mode 授权和 1M 申请透传；不得把 API 默认画像测试当作原生客户端透传测试。
 - `http1_header_casing_test` 与网关实际发送回归：混合大小写、相对顺序、自动长度、
   clone/转换、重定向删除敏感头、HTTP 代理、非法名字和未启用请求的隔离；遥测路径保持原发送行为。
 
@@ -915,7 +915,7 @@ match (
 | 只改版本常量 | 请求 UA、账号 env、telemetry 或 access policy 仍停旧版本 | 搜索旧版本号并逐处确认 |
 | 只看 CCH 不看 `cc_version` | CCH 命中但 billing header 后缀不真实 | 对每条主请求复算 suffix |
 | 重新序列化 body 再算 CCH | 字段顺序或转义变化导致 hash 偏移 | 在最终 body 字节上做 top-level 裁剪 |
-| Fable beta 无条件注入 1M | 不允许 1M 的账号也带 `context-1m` | 让客户端/白名单决定 1M |
+| Fable beta 无条件注入 1M | 未申请 1M 的客户端也带 `context-1m` | 由客户端申请 1M |
 | 只迁移 allowed range | 老库仍读取旧 `claude_code_version_profile`，账号 env 被刷新回旧版本 | 旧默认 profile setting 和旧默认 allowed range 必须成对迁移 |
 | 部署后只看容器 Up | 账号仍可能停旧 `canonical_env` | 查 DB 版本分布 |
 
@@ -977,7 +977,7 @@ services/orchestrator/main.py::sync_account_to_cc2api
 - 精确 `/v1/messages` 的 API／原生 CC、流式／非流式、普通／identity-only／classifier attribution 转发在账号确定后统一执行正文策略；其它路径与本地 mock／缓存命中不增加转发。
 - `/v1/messages/count_tokens` 复用同一正文与账号 beta 过滤策略；`count_tokens` 过滤后仍必须合并 `token-counting-2024-11-01`，不改变专用入口与方法检查。
 - 每次换号都从公共原始逻辑请求派生本次账号正文，不能让前次禁止删除污染后续允许账号，也不能继承前次放行。401 认证恢复复用当前账号正文，签名修复保持已应用策略，不恢复 Fast 字段。
-- `context-1m-2025-08-07` 继续由 `allow_1m_models` 控制，Fast Mode 改动不得扩大或收窄现有 1M 白名单。
+- `context-1m-2025-08-07` 由客户端申请，Fast Mode 使用账号独立设置。
 - 要求精确 beta 画像、不会合并客户端 beta 的特殊请求保持现有 required beta，不因账号开关主动增删 Fast Mode。
 - 过滤发生在最终上游 header 生成之前，header 与观测使用本次账号最终正文。实际删减后通过 `Rewriter::refresh_message_body_policy_cch` 刷新已有合法唯一根级 billing CCH，包含 Strip／身份旁路；复用既有定位和版本算法，不新增 billing／CCH、版本或画像。仅该字段删除与必要 CCH 刷新可突破旁路的原始字节保留合同。
 - 请求继续按原 Content-Encoding 链在实际发送前重编码，Content-Length 依据最终 wire bytes；冻结编码链覆盖认证、签名与换号重试，不复用首包压缩体。
@@ -1366,12 +1366,11 @@ TelemetryService::get_session_expires_at(&self, account_id: i64) -> Option<DateT
 - 准入策略先检查原始 UA，再于读取 body 和账号重试前冻结画像。默认回退不绕过 `allowed_user_agents`、`allowed_claude_code_versions`；准入拒绝的请求仍被拒绝。
 - `account` 模式的 `resolve` 返回 `None`，沿用最终选中账号的持久 env 和旧选择规则；换号后使用新账号原有画像。客户端模式冻结的 `Some(profile)` 在 401、签名重试、换号和配置热刷新期间保持一致。
 - 每次选定账号后调用 `account_for_request_profile` 生成副本，只覆盖 `version/version_base/build_time/node_version` 软件字段。旧账号 env 无法反序列化时，先使用既有 `device_profile` 归一化已知字段并保留未知字段，再覆盖软件版本；副本不得写回存储。
-- 原账号用于调度、sticky、RPM/并发 admission、凭证和上游 Session 池；副本用于 headers/body、模型/beta、billing/CCH、count_tokens、bootstrap、原生及自动遥测。公开 `GET/HEAD /api/hello` 继续保持无状态，不选择账号。
+- 原账号用于调度、sticky、RPM/并发 admission、凭证和上游 Session 池；副本用于 headers/body、模型/beta、billing/CCH、count_tokens、bootstrap、客户端遥测。公开 `GET/HEAD /api/hello` 继续保持无状态，不选择账号。
 - 启动和 mode/default/允许范围/禁止版本/允许 UA 保存后，通过 `reload_access_profile_config` 从同一次 `get_all` 读取准入与选择配置，并在 `AccessProfileConfig` 的一把 `RwLock` 中原子替换。写锁覆盖读取和替换，防止并发 reload 的旧读取覆盖新快照；policy 解析失败保留旧快照。请求在同一读锁内先准入、再冻结画像。
 - 非法存量 mode 回退 `client_version`，非法存量默认 key 回退 `2.1.293`；已冻结的客户端画像不受后续 reload 影响。旧 reload 方法委托给组合刷新。
 - 数据库仅补齐缺失的 mode key：SQLite 使用 `INSERT OR IGNORE`，PostgreSQL 使用 `ON CONFLICT (key) DO NOTHING`，保留显式值。只切 mode 不写账号 env；保存默认 profile 执行上方全局事务，允许范围按模式处理。出厂组合升级边界见 [Settings & Database](../backend/settings-database.md#迁移规则)。
-- 自动遥测以 `(account_id, profile_key)` 分容器，创建时固定账号副本；续期仅更新 token 和 10 分钟 TTL，不重读账号替换软件画像。请求结果和流结束回调携带同一副本，payload 与 UA 从同一容器生成。
-- run/GrowthBook 运行 ID 的种子包含 profile key，同秒两版也不相同；device ID 和账号 UUID 继续共享。管理端过期时间取该账号各画像容器的最大值，发送计数仍按账号累计；容器过期只清理自身 key。
+- 客户端提交的遥测沿该次请求画像转发。账号侧的模拟遥测服务、模拟会话及其发送计数已退役。
 
 版本相关缓存必须使用以下维度；延迟提交沿用请求阶段已经捕获的 key：
 

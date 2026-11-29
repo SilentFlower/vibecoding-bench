@@ -99,6 +99,9 @@ class AccountDesignFixture(PreviewFixture):
         if path in ('/admin/oauth/generate-auth-url', '/admin/oauth/generate-setup-token-url'):
             self.writes.append(dict(path=path, method=request.method, body=request.post_data_json))
             return await self.respond(route, dict(auth_url='https://auth.example.test/local-only', session_id='synthetic-session'))
+        if path == '/admin/oauth/exchange-setup-token-code':
+            return await self.respond(route, dict(access_token='sk-ant-oat01-synthetic-only',
+                email_address='authorized@example.test'))
         return await super().route(route)
 
 
@@ -144,6 +147,8 @@ async def main():
         await expect(dialog.get_by_role('radio', name=re.compile('^原生运行时 V1'))).to_be_checked()
         await expect(dialog.get_by_role('radio', name=re.compile('^原有转发'))).to_have_count(0)
         await expect(dialog.locator('.account-auth-fields')).not_to_have_attribute('open', '')
+        for label in ['Billing 模式', '允许 1M 上下文的模型', '自动遥测']:
+            await expect(dialog.get_by_text(label, exact=True)).to_have_count(0)
         before_edit = len(fixture.writes)
         await dialog.get_by_role('spinbutton', name='并发上限', exact=True).fill('')
         await dialog.get_by_role('button', name='保存修改', exact=True).click()
@@ -196,6 +201,8 @@ async def main():
         await dialog.get_by_role('button', name='保存修改', exact=True).click()
         await expect(dialog).to_have_count(0)
         created = next(write['body'] for write in fixture.writes if write['path']=='/admin/accounts' and write['method']=='POST')
+        retired = {'billing_mode', 'allow_1m_models', 'auto_telemetry'}
+        assert retired.isdisjoint(created)
         assert created['email']=='created@example.test' and isinstance(created['concurrency'], int) and created['setup_token']=='sk-ant-oat01-synthetic-only'
         await page.get_by_role('button', name='授权登录', exact=True).click()
         await dialog.get_by_role('combobox', name='授权方式', exact=True).click()
@@ -203,7 +210,13 @@ async def main():
         await dialog.get_by_role('button', name='生成授权链接', exact=True).click()
         await expect(dialog.get_by_role('link', name='点击打开授权页面 ↗')).to_have_attribute('href', 'https://auth.example.test/local-only')
         assert fixture.writes[-1]['path'] == '/admin/oauth/generate-setup-token-url'
-        await page.keyboard.press('Escape')
+        await dialog.get_by_label('授权码', exact=True).fill('synthetic-code')
+        await dialog.get_by_role('button', name='完成授权', exact=True).click()
+        await dialog.get_by_role('button', name='填入账号配置', exact=True).click()
+        await dialog.get_by_role('button', name='保存修改', exact=True).click()
+        await expect(dialog).to_have_count(0)
+        authorized = fixture.writes[-1]['body']
+        assert authorized['email'] == 'authorized@example.test' and retired.isdisjoint(authorized)
         await page.get_by_role('button', name='收起侧边栏').click()
         await page.reload()
         await expect(page.locator('.console-shell')).to_have_class(re.compile('sidebar-collapsed'))

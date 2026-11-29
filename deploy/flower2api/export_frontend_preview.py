@@ -19,11 +19,11 @@ class PreviewFixture(ManagementFixture):
         """准备独立示例数据。@return None。"""
         super().__init__(ROOT / 'apps/web/dist')
         self.accounts = [dict(id=i, name=name, email=f'account{i}@example.test', status='active', auth_type='oauth',
-            setup_token='', access_token='', refresh_token='', proxy_url='', device_id='synthetic', billing_mode='strip',
+            setup_token='', access_token='', refresh_token='', proxy_url='', device_id='synthetic',
             concurrency=3, priority=50, rpm_limit=20, five_hour_usage_limit_percent=90, seven_day_usage_limit_percent=90,
-            auto_telemetry=False, auto_poll_usage=True, allow_1m_models='opus', allow_fast_mode=False,
+            auto_poll_usage=True, allow_fast_mode=False,
             upstream_session_pool_enabled=False, upstream_session_pool_size=2, upstream_session_ttl_minutes=30,
-            upstream_session_refresh_policy='mapped_request', telemetry_count=0, created_at='2026-11-14T00:00:00Z',
+            upstream_session_refresh_policy='mapped_request', created_at='2026-11-14T00:00:00Z',
             updated_at='2026-11-14T00:00:00Z', current_concurrency=0, subscription_type='max',
             usage_data={'five_hour': {'utilization': i * 12}, 'seven_day': {'utilization': i * 8}})
             for i, name in enumerate(['日常开发', '工程任务', '备用账号'], 1)]

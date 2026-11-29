@@ -194,7 +194,7 @@ def main():
         'V3_RELEASE': 'native-repair-fixture', 'V3_UPDATE_GATE_DIR': '', 'FLOWER_SIGNATURE_FIXTURE': '1'}
     try:
         return subprocess.run(['cargo', 'test', '--locked', '--lib', '--', '--ignored', '--nocapture', '--test-threads=1',
-            'native_signature_repair_gateway_roundtrip', 'native_v1_receipt_gateway_roundtrip',
+            'native_signature_repair_gateway_roundtrip', 'native_v1_receipt_gateway_roundtrip', 'native_v1_requested_1m_roundtrip',
             'claude_kernels_share_preprocessing_before_admission',
             'native_v1_stream_delivers_deltas_before_next_frame'],
             cwd=Path(__file__).resolve().parents[1], env=env).returncode

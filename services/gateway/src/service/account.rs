@@ -901,11 +901,6 @@ impl AccountService {
         if a.priority == 0 {
             a.priority = 50;
         }
-        if a.billing_mode == crate::model::account::BillingMode::Strip
-            && a.billing_mode.to_string() == "strip"
-        {
-            // default already strip
-        }
 
         normalize_account_auth(a)?;
         normalize_account_subscription(a)?;
@@ -3690,8 +3685,8 @@ mod tests {
         drop(queue.acquire(Duration::from_secs(1), 2).await.unwrap());
     }
     use crate::model::account::{
-        AccountStatus, BillingMode, DEFAULT_ALLOW_1M_MODELS, DEFAULT_UPSTREAM_SESSION_POOL_SIZE,
-        DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY, DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
+        AccountStatus, DEFAULT_UPSTREAM_SESSION_POOL_SIZE, DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY,
+        DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
     };
     use crate::store::account_store::AccountStore;
     use crate::store::memory::MemoryStore;
@@ -3763,7 +3758,6 @@ mod tests {
         let saved = store.get_by_id(account.id).await.unwrap();
         assert_eq!(saved.access_token, account.access_token);
         assert_eq!(saved.refresh_token, account.refresh_token);
-        assert_eq!(saved.billing_mode, account.billing_mode);
         assert_eq!(saved.proxy_url, account.proxy_url);
         assert_eq!(saved.concurrency, account.concurrency);
         let before = saved.canonical_process;
@@ -3954,7 +3948,6 @@ mod tests {
             canonical_prompt: json!({}),
             canonical_process: json!({}),
             request_backend: "legacy".into(),
-            billing_mode: BillingMode::Strip,
             account_uuid: None,
             organization_uuid: None,
             subscription_type: None,
@@ -3967,15 +3960,12 @@ mod tests {
             rate_limited_at: None,
             rate_limit_reset_at: None,
             disable_reason: String::new(),
-            auto_telemetry: false,
             auto_poll_usage: false,
-            allow_1m_models: DEFAULT_ALLOW_1M_MODELS.into(),
             allow_fast_mode: false,
             upstream_session_pool_enabled: false,
             upstream_session_pool_size: DEFAULT_UPSTREAM_SESSION_POOL_SIZE,
             upstream_session_ttl_minutes: DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
             upstream_session_refresh_policy: DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY.into(),
-            telemetry_count: 0,
             usage_data,
             usage_fetched_at: None,
             created_at: Utc::now(),
@@ -4008,7 +3998,6 @@ mod tests {
             canonical_prompt: json!({}),
             canonical_process: json!({}),
             request_backend: "legacy".into(),
-            billing_mode: BillingMode::Strip,
             account_uuid: None,
             organization_uuid: None,
             subscription_type: None,
@@ -4021,15 +4010,12 @@ mod tests {
             rate_limited_at: None,
             rate_limit_reset_at: None,
             disable_reason: String::new(),
-            auto_telemetry: false,
             auto_poll_usage: false,
-            allow_1m_models: DEFAULT_ALLOW_1M_MODELS.into(),
             allow_fast_mode: false,
             upstream_session_pool_enabled: false,
             upstream_session_pool_size: DEFAULT_UPSTREAM_SESSION_POOL_SIZE,
             upstream_session_ttl_minutes: DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
             upstream_session_refresh_policy: DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY.into(),
-            telemetry_count: 0,
             usage_data: json!({}),
             usage_fetched_at: None,
             created_at: Utc::now(),

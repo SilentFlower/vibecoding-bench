@@ -118,13 +118,11 @@ pub struct UpstreamSessionRewrite {
 }
 
 const CONTEXT_1M_BETA_TOKEN: &str = "context-1m-2025-08-07";
-const FAST_MODE_BETA_TOKEN: &str = "fast-mode-2026-02-01";
+pub(crate) const FAST_MODE_BETA_TOKEN: &str = "fast-mode-2026-02-01";
 // 293 的可选字段仍位于已观察的位置，缺失字段跳过，未知字段按原相对顺序保留。
 
-/// 从逗号分隔的 anthropic-beta header 中剥离指定 token，保留其它 token 和相对顺序。
-///
-/// 对应 sub2api 的 `stripBetaTokensWithSet`：对非白名单模型默认过滤掉
-/// `context-1m-2025-08-07` 这类受控 beta，防止 Sonnet/Haiku 误开 1M 档计费。
+/// 按完整名称移除一个 beta，保留其他条目的相对顺序。
+/// @param beta 逗号分隔的请求值。@param token 待移除的名称。@return 过滤结果。
 pub(crate) fn strip_beta_token(beta: &str, token: &str) -> String {
     beta.split(',')
         .map(|t| t.trim())
@@ -133,40 +131,14 @@ pub(crate) fn strip_beta_token(beta: &str, token: &str) -> String {
         .join(",")
 }
 
-/// 判断 model_id 是否命中账号配置的 1M 上下文白名单。
-///
-/// `allow_1m_models` 是逗号分隔的子串列表（大小写不敏感，空段被忽略）。
-/// 任一子串在 model_id 中出现即视为命中。全空白名单 → 全部 filter。
-pub(crate) fn matches_1m_whitelist(model_id: &str, allow_1m_models: &str) -> bool {
-    let m = model_id.to_lowercase();
-    allow_1m_models
-        .split(',')
-        .map(|t| t.trim())
-        .filter(|t| !t.is_empty())
-        .any(|pat| m.contains(pat.to_lowercase().as_str()))
-}
-
-/// 根据账号能力过滤客户端传入的受控 beta token。
-///
-/// # 参数
-///
-/// - `beta`: 客户端或已改写请求中的 `anthropic-beta` 值。
-/// - `account`: 决定 1M 与 Fast Mode 是否允许透传的账号。
-/// - `model_id`: 用于匹配账号 1M 模型白名单的最终模型 ID。
-///
-/// # 返回
-///
-/// 过滤后的 beta 值；未被过滤的 token 保持原始相对顺序。
-pub(crate) fn filter_account_beta_tokens(beta: &str, account: &Account, model_id: &str) -> String {
-    let mut filtered = if matches_1m_whitelist(model_id, &account.allow_1m_models) {
+/// 按账号的 Fast Mode 授权处理客户端 beta。
+/// @param beta 请求中的 beta 列表。@param account 当前账号。@return 允许透传的 beta。
+pub(crate) fn filter_account_beta_tokens(beta: &str, account: &Account) -> String {
+    if account.allow_fast_mode {
         beta.to_string()
     } else {
-        strip_beta_token(beta, CONTEXT_1M_BETA_TOKEN)
-    };
-    if !account.allow_fast_mode {
-        filtered = strip_beta_token(&filtered, FAST_MODE_BETA_TOKEN);
+        strip_beta_token(beta, FAST_MODE_BETA_TOKEN)
     }
-    filtered
 }
 
 /// 合并必需的 beta 令牌与客户端传入的 beta 令牌。
@@ -1320,9 +1292,9 @@ impl Rewriter {
             }
 
             // 先按账号能力过滤客户端 beta，再与必需画像合并。Fast Mode 默认禁止，
-            // 只有管理员显式放行后才允许透传；1M 继续沿用现有模型白名单。
+            // 只有管理员显式放行后才允许透传。
             let existing_beta = out.get("anthropic-beta").cloned().unwrap_or_default();
-            let filtered_existing = filter_account_beta_tokens(&existing_beta, account, model_id);
+            let filtered_existing = filter_account_beta_tokens(&existing_beta, account);
             if requires_anthropic_beta(path) {
                 let mut required_beta =
                     beta_header_for_path(&version_profile.request, path, model_id, body_map);
@@ -1365,7 +1337,7 @@ impl Rewriter {
                                     .join(",")
                             })
                             .unwrap_or_default();
-                        // 精确 safeguard 仍只接受已验证的客户端可选项，1M 先经过账号白名单。
+                        // 精确 safeguard 只接受已验证的客户端可选项。
                         order_context_1m_after_oauth(merge_anthropic_beta(
                             &required_beta,
                             &optional,
@@ -1410,7 +1382,7 @@ impl Rewriter {
             let incoming_beta = find_header_value(headers, "anthropic-beta")
                 .map(String::as_str)
                 .unwrap_or_default();
-            let filtered_beta = filter_account_beta_tokens(incoming_beta, account, model_id);
+            let filtered_beta = filter_account_beta_tokens(incoming_beta, account);
             out.insert(
                 "anthropic-beta".into(),
                 title_beta_header(&version_profile.request, &filtered_beta),
@@ -2921,18 +2893,15 @@ fn stainless_os_from_platform(platform: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::{
-        CacheControlTtlRewrite,
-         ClientType, DisabledThinkingRewrite,
-        Rewriter, UpstreamSessionRewrite, cch_attestation_input,
-        cch_attestation_seed,  compute_cch_attestation,
-         matches_1m_whitelist, ordered_anthropic_headers,
-        rewrite_disabled_thinking_to_adaptive,  strip_beta_token,
+        CacheControlTtlRewrite, ClientType, DisabledThinkingRewrite, Rewriter,
+        UpstreamSessionRewrite, cch_attestation_input, cch_attestation_seed,
+        compute_cch_attestation, ordered_anthropic_headers, rewrite_disabled_thinking_to_adaptive,
+        strip_beta_token,
     };
     use crate::model::account::{
-        Account, AccountAuthType, AccountStatus, BillingMode, CanonicalEnvData,
-        CanonicalProcessData, CanonicalPromptEnvData, DEFAULT_ALLOW_1M_MODELS,
-        DEFAULT_UPSTREAM_SESSION_POOL_SIZE, DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY,
-        DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
+        Account, AccountAuthType, AccountStatus, CanonicalEnvData, CanonicalProcessData,
+        CanonicalPromptEnvData, DEFAULT_UPSTREAM_SESSION_POOL_SIZE,
+        DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY, DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
     };
     use crate::model::identity::device_profile;
     use crate::service::version_profile::{
@@ -3017,7 +2986,6 @@ mod tests {
             canonical_prompt: serde_json::to_value(prompt).unwrap(),
             canonical_process: serde_json::to_value(process).unwrap(),
             request_backend: "legacy".into(),
-            billing_mode: BillingMode::Rewrite,
             account_uuid: Some("account-uuid".into()),
             organization_uuid: Some("org-uuid".into()),
             subscription_type: Some("max".into()),
@@ -3030,15 +2998,12 @@ mod tests {
             rate_limited_at: None,
             rate_limit_reset_at: None,
             disable_reason: String::new(),
-            auto_telemetry: false,
             auto_poll_usage: false,
-            allow_1m_models: DEFAULT_ALLOW_1M_MODELS.into(),
             allow_fast_mode: false,
             upstream_session_pool_enabled: false,
             upstream_session_pool_size: DEFAULT_UPSTREAM_SESSION_POOL_SIZE,
             upstream_session_ttl_minutes: DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
             upstream_session_refresh_policy: DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY.into(),
-            telemetry_count: 0,
             usage_data: json!({}),
             usage_fetched_at: None,
             created_at: Utc::now(),
@@ -3289,7 +3254,7 @@ mod tests {
     }
 
     #[test]
-    fn safeguard_293_context_beta_requires_incoming_token_and_account_permission() {
+    fn safeguard_293_context_beta_requires_incoming_token() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../tests/fixtures/claude-code-2.1.293-profile.json"
         ))
@@ -3303,7 +3268,7 @@ mod tests {
                     && case["body"].get("safeguards").is_some()
             })
             .unwrap();
-        let mut account = crate::service::version_profile::account_for_request_profile(
+        let account = crate::service::version_profile::account_for_request_profile(
             &test_account(),
             Some(profile_for_key("2.1.293").unwrap()),
         );
@@ -3323,17 +3288,6 @@ mod tests {
             .clone();
         assert!(beta.contains("context-1m-2025-08-07"));
         assert!(!beta.contains("synthetic-extra"));
-        account.allow_1m_models.clear();
-        let blocked = rewriter.rewrite_headers(
-            &incoming,
-            "/v1/messages",
-            &account,
-            ClientType::ClaudeCode,
-            "claude-opus-5-5",
-            &case["body"],
-        )["anthropic-beta"]
-            .clone();
-        assert!(!blocked.contains("context-1m-2025-08-07"));
         let absent = rewriter.rewrite_headers(
             &HashMap::new(),
             "/v1/messages",
@@ -3692,7 +3646,7 @@ mod tests {
                         usize::from(present)
                     );
                     assert_eq!(tokens.contains(&FAST_MODE), allow_fast);
-                    assert!(!tokens.contains(&CTX_1M));
+                    assert!(tokens.contains(&CTX_1M));
                     assert!(tokens.contains(&"client-extra-2099-01-01"));
                     let generated = rewriter.rewrite_headers(
                         &incoming,
@@ -3873,7 +3827,7 @@ mod tests {
     }
 
     #[test]
-    fn sonnet5_context_1m_beta_keeps_claude_code_order_when_allowed_by_default() {
+    fn sonnet5_context_1m_beta_keeps_claude_code_order() {
         let account = test_account();
         let rewriter = Rewriter::new();
         let mut incoming = std::collections::HashMap::new();
@@ -4003,7 +3957,7 @@ mod tests {
     }
 
     #[test]
-    fn sonnet46_context_1m_beta_is_filtered_by_default() {
+    fn sonnet46_preserves_requested_context_1m_beta() {
         let account = test_account();
         let rewriter = Rewriter::new();
         let mut incoming = std::collections::HashMap::new();
@@ -4019,8 +3973,9 @@ mod tests {
         );
         let beta = headers.get("anthropic-beta").unwrap();
 
-        assert_eq!(beta, OPUS_5_5_MESSAGE_BETA_TOKENS_2_1_280);
-        assert!(!beta.contains(CTX_1M));
+        let expected = OPUS_5_5_MESSAGE_BETA_TOKENS_2_1_280
+            .replace("oauth-2025-04-20", "oauth-2025-04-20,context-1m-2025-08-07");
+        assert_eq!(beta, &expected);
     }
 
     #[test]
@@ -4044,9 +3999,8 @@ mod tests {
     }
 
     #[test]
-    fn fable_context_1m_beta_keeps_claude_code_order_when_allowed() {
-        let mut account = test_account_with_profile("2.1.257");
-        account.allow_1m_models = "fable".into();
+    fn fable_context_1m_beta_keeps_claude_code_order() {
+        let account = test_account_with_profile("2.1.257");
         let rewriter = Rewriter::new();
         let mut incoming = std::collections::HashMap::new();
         incoming.insert("anthropic-beta".to_string(), CTX_1M.to_string());
@@ -4069,8 +4023,7 @@ mod tests {
 
     #[test]
     fn fable_1m_model_without_incoming_context_1m_does_not_inject_beta() {
-        let mut account = test_account_with_profile("2.1.257");
-        account.allow_1m_models = "fable".into();
+        let account = test_account_with_profile("2.1.257");
         let rewriter = Rewriter::new();
 
         let headers = rewriter.rewrite_headers(
@@ -4165,12 +4118,12 @@ mod tests {
     }
 
     #[test]
-    fn fable_5_1_explicit_context_1m_obeys_account_allowlist() {
+    fn fable_5_1_preserves_requested_context_1m() {
         let rewriter = Rewriter::new();
         let mut incoming = std::collections::HashMap::new();
         incoming.insert("anthropic-beta".to_string(), CTX_1M.to_string());
 
-        let filtered = rewriter.rewrite_headers(
+        let headers = rewriter.rewrite_headers(
             &incoming,
             "/v1/messages",
             &test_account(),
@@ -4178,19 +4131,7 @@ mod tests {
             "claude-fable-5-1",
             &json!({}),
         );
-        assert!(!filtered.get("anthropic-beta").unwrap().contains(CTX_1M));
-
-        let mut allowed_account = test_account();
-        allowed_account.allow_1m_models = "fable".into();
-        let allowed = rewriter.rewrite_headers(
-            &incoming,
-            "/v1/messages",
-            &allowed_account,
-            ClientType::ClaudeCode,
-            "claude-fable-5-1",
-            &json!({}),
-        );
-        assert!(allowed.get("anthropic-beta").unwrap().contains(CTX_1M));
+        assert!(headers.get("anthropic-beta").unwrap().contains(CTX_1M));
     }
 
     #[test]
@@ -4414,7 +4355,7 @@ mod tests {
     }
 
     #[test]
-    fn opus_claude_code_headers_preserve_context_1m_when_allowed() {
+    fn opus_claude_code_headers_preserve_requested_context_1m() {
         let account = test_account();
         let rewriter = Rewriter::new();
         let mut incoming = std::collections::HashMap::new();
@@ -4602,10 +4543,7 @@ mod tests {
 
     #[test]
     fn message_beta_tokens_include_cache_features_without_forcing_1m() {
-        let account = Account {
-            allow_1m_models: String::new(),
-            ..test_account()
-        };
+        let account = test_account();
         let rewriter = Rewriter::new();
         let mut incoming = std::collections::HashMap::new();
         incoming.insert(
@@ -4625,7 +4563,7 @@ mod tests {
 
         assert!(beta.contains("extended-cache-ttl-2025-04-11"));
         assert!(beta.contains("cache-diagnosis-2026-04-07"));
-        assert!(!beta.contains("context-1m-2025-08-07"));
+        assert!(beta.contains("context-1m-2025-08-07"));
     }
 
     #[test]
@@ -4655,7 +4593,6 @@ mod tests {
         for version in ["2.1.257", "2.1.260"] {
             let mut account = test_account_with_profile(version);
             account.allow_fast_mode = true;
-            account.allow_1m_models = "*".to_string();
             for case in fixture["title_variants"].as_array().unwrap() {
                 let optional = case["optional_beta"].as_str().unwrap();
                 let reversed = optional.split(',').rev().collect::<Vec<_>>().join(", ");
@@ -5680,76 +5617,5 @@ mod tests {
         // ",,context-1m-2025-08-07,,oauth-2025-04-20,," 这种脏数据也能处理。
         let got = strip_beta_token(",,context-1m-2025-08-07,,oauth-2025-04-20,,", CTX_1M);
         assert_eq!(got, "oauth-2025-04-20");
-    }
-
-    // ---- matches_1m_whitelist ----
-
-    #[test]
-    fn whitelist_default_matches_opus_and_sonnet5_models() {
-        assert!(matches_1m_whitelist(
-            "claude-opus-4-7",
-            DEFAULT_ALLOW_1M_MODELS
-        ));
-        assert!(matches_1m_whitelist(
-            "claude-opus-4-6",
-            DEFAULT_ALLOW_1M_MODELS
-        ));
-        assert!(matches_1m_whitelist(
-            "claude-sonnet-5",
-            DEFAULT_ALLOW_1M_MODELS
-        ));
-        // 大小写不敏感
-        assert!(matches_1m_whitelist(
-            "Claude-Opus-4-7",
-            DEFAULT_ALLOW_1M_MODELS
-        ));
-        assert!(matches_1m_whitelist(
-            "claude-sonnet-5",
-            "OPUS,CLAUDE-SONNET-5"
-        ));
-    }
-
-    #[test]
-    fn whitelist_default_rejects_sonnet46_and_haiku() {
-        assert!(!matches_1m_whitelist(
-            "claude-sonnet-4-6",
-            DEFAULT_ALLOW_1M_MODELS
-        ));
-        assert!(!matches_1m_whitelist(
-            "claude-haiku-4-5",
-            DEFAULT_ALLOW_1M_MODELS
-        ));
-    }
-
-    #[test]
-    fn whitelist_empty_means_block_everyone() {
-        // 运维显式置空 = 所有模型都不放行
-        assert!(!matches_1m_whitelist("claude-opus-4-7", ""));
-        assert!(!matches_1m_whitelist("claude-sonnet-4-5", ""));
-    }
-
-    #[test]
-    fn whitelist_multiple_patterns() {
-        // 运维配置 "opus,sonnet" → opus 和 sonnet 都放行
-        assert!(matches_1m_whitelist("claude-opus-4-7", "opus,sonnet"));
-        assert!(matches_1m_whitelist("claude-sonnet-4-5", "opus,sonnet"));
-        assert!(!matches_1m_whitelist("claude-haiku-4-5", "opus,sonnet"));
-    }
-
-    #[test]
-    fn whitelist_ignores_whitespace_and_empty_segments() {
-        // 脏输入："opus, , ,sonnet,," 也能解析
-        assert!(matches_1m_whitelist("claude-opus-4-7", "opus, , ,sonnet,,"));
-        assert!(matches_1m_whitelist(
-            "claude-sonnet-4-5",
-            "opus, , ,sonnet,,"
-        ));
-    }
-
-    #[test]
-    fn whitelist_precise_model_id_match() {
-        // 配置可以用完整 model id 做精确控制
-        assert!(matches_1m_whitelist("claude-opus-4-7", "claude-opus-4-7"));
-        assert!(!matches_1m_whitelist("claude-opus-4-6", "claude-opus-4-7"));
     }
 }

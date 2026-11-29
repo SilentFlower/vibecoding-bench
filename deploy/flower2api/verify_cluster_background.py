@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import time
 import uuid
 from unittest.mock import Mock, patch
 
@@ -26,7 +25,6 @@ def verify_node_background(testcase, http, admin: dict, service, runtime, accoun
     remote_id = account['cc2api_account_id']
     url = '/admin/accounts/' + str(remote_id)
     current = http.get(url, headers=admin).json()
-    legacy_telemetry = current['request_backend'] == 'legacy'
     row = runtime._row(account['name'], account['id'])
     request = {'protocol': 1, 'operation_id': uuid.uuid4().hex, 'direction': 'attach',
         'identity': {'deployment_id': runtime.deployment, 'environment_id': row['environment_id'],
@@ -46,10 +44,6 @@ def verify_node_background(testcase, http, admin: dict, service, runtime, accoun
     testcase.assertTrue(response.json()['access_token'].startswith('synthetic-refreshed-'))
     response = http.get(url + '/oauth-ownership', headers=admin)
     testcase.assertEqual('ready', response.json()['ownership']['phase'])
-    if legacy_telemetry:
-        response = http.put(url, headers=admin, json={'auto_telemetry': True})
-        testcase.assertEqual(200, response.status_code)
-    # Rust自动遥测容器由legacy消息创建；原生后端继续使用自身遥测合同。
     response = http.post('/admin/tokens', headers=admin,
         json={'name': 'background-telemetry', 'allowed_accounts': str(remote_id)})
     testcase.assertEqual(201, response.status_code)
@@ -57,14 +51,7 @@ def verify_node_background(testcase, http, admin: dict, service, runtime, accoun
         json={'model': 'claude-sonnet-4-6', 'max_tokens': 10,
             'messages': [{'role': 'user', 'content': 'cluster-background-telemetry'}]})
     testcase.assertEqual(200, response.status_code)
-    deadline = time.monotonic() + 30
-    while True:
-        records = [json.loads(line) for line in (upstream_root / 'evidence.jsonl').read_text().splitlines()]
-        paths = {item['path'] for item in records if item['kind'] == 'telemetry'}
-        if not legacy_telemetry or ('/api/event_logging/v2/batch' in paths and any(path.startswith('/api/eval/') for path in paths)):
-            break
-        testcase.assertLess(time.monotonic(), deadline, '节点遥测等待超时')
-        time.sleep(0.2)
+    records = [json.loads(line) for line in (upstream_root / 'evidence.jsonl').read_text().splitlines()]
     assignment = service.store.assignment(account['id'])
     environment = runtime._row(account['name'], account['id'])
     network = 'flower2api-' + runtime.deployment + '-node-' + assignment['node_key'][:12]

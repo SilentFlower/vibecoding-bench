@@ -24,6 +24,36 @@ src/tlsfp/
 - `store/` 放持久化与缓存抽象。不要让 handler 直接写 SQL。
 - `tlsfp/` 和 `craftls/` 是 TLS 指纹链路，改动要按协议/抓包任务处理。
 
+## Claude 账号旧转发配置退役
+
+### 适用范围
+
+账号创建、热更新以及 V1 消息、Token 计数和客户端遥测均使用此合同。
+
+### 接口
+
+管理入口为 `POST /admin/accounts` 和 `PUT /admin/accounts/:id`。列表和详情共用新的账号数据结构。
+
+### 行为
+
+`billing_mode`、`allow_1m_models`、`auto_telemetry` 及模拟发送次数和过期时间退出回显。历史库保留兼容列。旧表单中的三个配置键在更新类型判断前被忽略。客户端发来的真实遥测走原有非生成请求转发。
+
+### 输入与结果
+
+| 输入 | 结果 |
+| --- | --- |
+| 旧账号申请 1M | `anthropic-beta`、正文 `betas` 或模型后缀 `[1m]` 均由 V1 接收，运行时与上游决定最终结果 |
+| 同时申请未授权的 Fast Mode | V1 在发送前返回 400 |
+| 客户端遥测遇到上游错误 | 返回上游错误，历史开关值对结果无影响 |
+
+### 示例
+
+旧客户端发送 `{"name":"研发","auto_telemetry":true}` 时仅更新备注。若需要查看模型用量，应读取现有用量统计。模拟遥测的历史计数不能作为模型调用次数。
+
+### 回归
+
+`native_v1_requested_1m_roundtrip` 验证两种历史白名单的正常响应和上游拒绝。`retired_account_options_preserve_real_telemetry` 通过公开路由验证真实遥测成功和错误。账号浏览器回归覆盖手工新建、授权后创建及编辑保存。
+
 ## Scenario: 按账号选择固定 293 原生后端
 
 历史后端键native293现为280/293自动匹配。新增私有版本字段、选择冻结、版本池与部分可用合同见[双版本自动选择](../../runtime/backend/runtime-contract.md#scenario-双版本自动选择与独立来源准入)；下文既有生命周期继续适用。
@@ -49,7 +79,7 @@ src/tlsfp/
 - 创建、编辑、列表、OAuth 默认与表单重置同步后端值。切换进入现有排空门禁；非 V3 同样检查本地活动。状态快捷操作单独保存该字段，避免用旧 Account 快照覆盖凭据。
 - 当前生效内核为 `native293` 时，管理视图回报只读 `client_system_prompt_policy: "replace"`，与 V2 保存值各自独立。账号页显示默认替换动作。普通 Messages 省略 `system` 时保留 CLI 工作正文，非空业务文本按顺序替换，显式空串或空数组清空工作正文。CLI 身份和计费块仍由运行时组装。
 - 普通准入、账号选择、凭据解析及加权许可仍由 Gateway 所有。原生分支在 Rust 正文/头部/CCH 重写前接管精确 Messages；保留逻辑 JSON 与 HeaderMap 多值，头值在私有信封中按 Latin-1 字节串传递。
-- 账号 Fast/1M 权限先明确拒绝越权申请；允许时保持原始输入交给二进制。当前 bearer 和受控身份进入工作进程，RT 留在既有凭据所有者。原生池的 Linux x64、身份、封存、预算及回收规则由 [V3 原生 sender](../../orchestrator/backend/account-runtime-v3.md#scenario-v3-原生-sender-共享映像池与资源预算)所有。
+- V1 按账号配置校验 Fast Mode。客户端请求头、正文 beta 和模型后缀中的 1M 申请直接交给原生运行时。当前 bearer 和受控身份进入工作进程，RT 留在既有凭据所有者。原生池的 Linux x64、身份、封存、预算及回收规则由 [V3 原生 sender](../../orchestrator/backend/account-runtime-v3.md#scenario-v3-原生-sender-共享映像池与资源预算)所有。
 - 每个原生作业最多一次模型提交；签名修复仅在完整收到明确的 `invalid_request_error` 签名 400 后，同账号、冻结版本追加一次 thinking 降级作业。保留 thinking 转 text、移除 redacted_thinking 及根 thinking 和依赖清理策略；工具历史保持。两次准备与发送共享首次冻结的剩余预算，已耗尽则返回首次 400。普通 400、传输失败及状态不明保持原响应路径；明确 429 由 Gateway 共用分类决定透传、有限退避或换号。调度 submitted 记录每次实际内部 POST，各作业有独立 UUID，收到可信上游观察后各自记录诊断尝试。
 - 原生 OAuth 恢复只接纳受信 sender 已确认版本和实际尝试、完整且不超过 4 KiB 的逻辑 JSON HTTP 401，且 `error.type == "authentication_error"`。在账号活动门禁内只读重查同账号，当前账号必须为 active OAuth，持久化 access token 必须与本次实际发送的 token 不同且有效。比较摘要仅存在本次调用内。恢复只使用已发布的新凭据，沿首发版本、会话映射和缓存策略，在原期限和原准入上下文内重发。每个根请求最多提交一次认证重试，同轮不叠加签名修复。诊断记录重试原因为 `oauth_recovery`。
 - 在同一认证拒绝证据门槛内，只有 `error.message` 精确为 `OAuth access token has been revoked.` 的回包进入原生撤销隔离。使用该次实际发送 bearer 的请求内摘要重新核对当前账号，复用凭据活动门禁与 active OAuth、AT、RT 条件写入。命中时记录认证停用原因 `401 OAuth 访问令牌已撤销`，后续选号沿原资格排除该账号。相同账号重新授权导入可清除该认证停用。普通或缺少证据的 401 保留原处理。
@@ -73,7 +103,7 @@ src/tlsfp/
 
 | 条件 | 结果 |
 | --- | --- |
-| 未知 request_backend、Fast/1M 超出账号权限 | 400，原账号或模型零发送 |
+| 未知 request_backend、Fast Mode 超出账号权限 | 400，原账号或模型零发送 |
 | 忙时切换后端 | 现有忙门禁拒绝，归属保持 |
 | 缺 V3/二进制/预算、能力或代次不符、平台不支持 | 503 准备失败 |
 | 私有 POST 凭据缺失或错误 | 401，读取正文前拒绝 |
@@ -109,7 +139,7 @@ src/tlsfp/
 - `native293_reports_its_fixed_client_system_prompt_policy` 核对创建、详情、列表、普通编辑及拒绝策略写入。`services/runtime/tests/native/native.test.ts` 的普通 Messages 样本在隔离模型实收核对省略、单文本、显式空和多段提示词。
 - `deploy/flower2api/verify_tui_cold_history.py --v1-runtime <固定分发体>` 使用真实公开网关、账号发送器和固定 2.1.293。隔离模型逐项比对省略、空串、空数组、字符串和有序文本块的系统正文、身份计费块及显式工具。将实际生成的完整 CC 正文再次经公开入口投递，核对消息、系统段和工具保真。
 - 同一 V1 公开验收核对受支持模型实收的消息级 system、`clear_at`、轮次 effort、缓存断点和功能头。受限模型返回 400 且模型零投递。独立用例核对命名的 `tool_choice` 和完整的 `output_config.format`。
-- `native_backend_preserves_account_feature_authorization_without_rewriting`：Fast/1M 权限拒绝且正文保持；前端 `npm run build` 及创建/编辑/reset 链路核对。
+- `native_backend_preserves_account_feature_authorization_without_rewriting`：Fast Mode 授权与客户端 1M 申请分别校验；前端 `npm run build` 及创建/编辑/reset 链路核对。
 - `runtime_transport_test` 覆盖私有 POST 鉴权早于正文、原绑定拒绝、过滤上游保留头和实际状态字节保真。`native_execution_logs_error_event_eof_and_deadline` 核对首响应等待与输入管道阻塞分别受原期限约束，并验证输入超时按提交状态未知处理。
 - `tests/native_signature_fixture.py`经真实Gateway及回环sender覆盖280/293首次400→2xx、续轮单发、同一实际会话跨账号/版本/模型复用、正文与头部会话关联、不同/缺失实际会话独立判断、失败不学习、独立诊断尝试、普通400/业务透传429/提交未知保持单发和预算耗尽；`native_signature_repair`单测覆盖完整思考前缀、不同会话及变更历史隔离、跨模型复用、新建实例重新学习、7天过期及4096项上限。
 - 同一回环夹具用首发屏障模拟在途换票，断言 280/293 各以旧、新凭据依次向同账号发送，正文相同，200 及再次 401 均为两次尝试。覆盖凭据未变、裸 401、其他错误类型、缺上游观察及期限耗尽时单次发送并保留首次关联 ID。
@@ -315,7 +345,7 @@ src/tlsfp/
 
 ### 3. Contracts
 
-- Router API token 鉴权、count_tokens POST 检查和 Gateway 原始 UA 准入／画像快照保持既有优先级；编码解析和解码必须先于正文策略、账号选择、slot／RPM、Session 池、Hello 及自动遥测。
+- Router API token 鉴权、count_tokens POST 检查和 Gateway 原始 UA 准入／画像快照保持既有优先级；编码解析和解码必须先于正文策略、账号选择、slot／RPM、Session 池和 Hello。
 - 编码源是原始 `HeaderMap::get_all(Content-Encoding)`，不使用有损的 `extract_headers` 结果。按字段顺序及逗号列表收集，仅去 SP／HTAB，完整 ASCII token 大小写无关；容忍空项／identity，累计最多 32 个列表片段、4 个实际编码层。先验证完整声明，再逆序解码；出站省略空项／identity、小写化并保留有效顺序和 x-gzip 别名。
 - 支持 gzip／x-gzip、zlib／raw-deflate 兼容、标准 br、zstd。原始字节及每层解码结果各不超过 10 MiB；标准 br 不接 large-window 扩展，zstd 首次读取前设 `window_log_max(24)`，后续 frame 同样受 16 MiB 窗口限制。窗口和输出上限不是总内存或可取消 CPU 时限。
 - gzip 必须完整校验所有 member 的 CRC／ISIZE；deflate 必须 StreamEnd 且耗尽输入，zlib 格式失败才尝试严格 raw，超限不回退；br 必须严格结束且耗尽输入；zstd 支持完整多 frame／skippable frame。恰好上限仍读取并验证结尾，不能只取第一 member、宽松 EOF 或前 10 MiB。请求不复用宽松响应 helper。
@@ -324,7 +354,7 @@ src/tlsfp/
 - CCH 完成后，每次真正发送前按有效链正序重编码。gzip 容器可以重建，deflate 统一标准 zlib；不承诺原压缩字节、member 数量或容器参数相同。编码结果容许容器膨胀超过入站 10 MiB 读取上限，所有 encoder 完整成功后才提交。
 - 出站头副本移除 Content-Length／Transfer-Encoding／Content-Encoding 的全部大小写变体，再写入唯一规范 Content-Encoding；无编码不写该头。长度由现有 transport 依据最终 bytes 自动生成，保留既有 HTTP/1 头名机制和画像顺序，不用未经抓包的新版头序替换。
 - 诊断、日志、usage、缓存与 signature repair 持续使用逻辑正文；冻结编码链贯穿首次、401、signature 各阶段及换号发送，每次编码当前正文，不能复用首包压缩体。缓存不按压缩容器分裂，不新增上游 400／415 后改明文的回退重试。
-- 入站拒绝没有账号相关副作用或上游请求。发送阶段本地编码失败只保证本次业务请求不提交，不回滚此前已有 admission／Hello／自动遥测。PreparedRequest 与 v3 sender 继续传最终原始 bytes，既有 origin／路径许可及内部接收上限不变。
+- 入站拒绝没有账号相关副作用或上游请求。发送阶段本地编码失败只保证本次业务请求不提交，不回滚此前已有 admission／Hello。PreparedRequest 与 v3 sender 继续传最终原始 bytes，既有 origin／路径许可及内部接收上限不变。
 
 ### 4. Validation & Error Matrix
 
@@ -1570,7 +1600,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 
 ### 3. Contracts
 
-- 普通配置允许在 API／CLI 活动时更新：name、billing_mode、subscription_type、rate_limit_tier、concurrency、priority、rpm_limit、auto_telemetry、auto_poll_usage、allow_1m_models、allow_fast_mode、上游池 enabled/size/ttl/refresh_policy 与 5h/7d 控制线。SQL 只写提交白名单列和 updated_at，不能回写快照里的凭据、状态、身份、用量或进程指标。
+- 普通配置允许在 API／CLI 活动时更新：name、subscription_type、rate_limit_tier、concurrency、priority、rpm_limit、auto_poll_usage、allow_fast_mode、上游池 enabled/size/ttl/refresh_policy 与 5h/7d 控制线。SQL 只写提交白名单列和 updated_at，不能回写快照里的凭据、状态、身份、用量或进程指标。
 - 前端只发送实际变化；空凭据表示不改，可空身份／套餐字段以 null 清除，expires_at 比较数值等价，明确清空以 null 提交。认证、代理、凭据、邮箱／账号／组织身份、有效期和状态修改继续走维护门禁；不能因为普通配置可热更新而放开环境维护。
 - 管理更新 concurrency/priority 为正 i32 整数，rpm_limit 为非负 i32，0 不限；错类型／越界 400 且不部分保存。套餐改变且未提交真实 tier 时清旧 tier，不推断商业分级。
 - 配置成功写库与队列调整共用队列写锁；原地调整并发，旧 Account 快照与目标不一致时只按持久当前值调整，读失败保留当前容量。缩容不取消已有流；先扣空闲单位，余下差额在许可归还前销毁，防止已排队请求先于后台回收抢跑。门禁等待时取消／超时也归还同一容量许可；再次扩容按最新目标，不遗留槽位吞噬任务。

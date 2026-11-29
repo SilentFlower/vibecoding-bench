@@ -66,7 +66,6 @@ async function openLinkedAccount(): Promise<void> {
 }
 watch(() => props.workspaceAccountId ?? route.query.account, () => { void openLinkedAccount(); });
 
-const DEFAULT_ALLOW_1M_MODELS = 'opus,claude-sonnet-5';
 const DEFAULT_UPSTREAM_SESSION_POOL_SIZE = 3;
 const DEFAULT_UPSTREAM_SESSION_TTL_MINUTES = 60;
 const DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY = 'mapped_request';
@@ -284,7 +283,6 @@ const form = ref({
   refresh_token: '',
   expires_at: '',
   proxy_url: '',
-  billing_mode: 'strip',
   request_backend: 'native293' as RequestBackend,
   account_uuid: '',
   organization_uuid: '',
@@ -295,9 +293,7 @@ const form = ref({
   rpm_limit: 0,
   five_hour_usage_limit_percent: 0,
   seven_day_usage_limit_percent: 0,
-  auto_telemetry: false,
   auto_poll_usage: false,
-  allow_1m_models: DEFAULT_ALLOW_1M_MODELS,
   allow_fast_mode: false,
   upstream_session_pool_enabled: false,
   upstream_session_pool_size: DEFAULT_UPSTREAM_SESSION_POOL_SIZE,
@@ -563,7 +559,6 @@ function openCreate() {
     refresh_token: '',
     expires_at: '',
     proxy_url: '',
-    billing_mode: 'strip',
     request_backend: 'native293' as RequestBackend,
     account_uuid: '',
     organization_uuid: '',
@@ -574,9 +569,7 @@ function openCreate() {
     rpm_limit: 0,
     five_hour_usage_limit_percent: 0,
     seven_day_usage_limit_percent: 0,
-    auto_telemetry: false,
     auto_poll_usage: false,
-    allow_1m_models: DEFAULT_ALLOW_1M_MODELS,
     allow_fast_mode: false,
     upstream_session_pool_enabled: false,
     upstream_session_pool_size: DEFAULT_UPSTREAM_SESSION_POOL_SIZE,
@@ -613,7 +606,6 @@ function openEdit(a: Account) {
     refresh_token: '',
     expires_at: a.expires_at ? String(a.expires_at) : '',
     proxy_url: a.proxy_url,
-    billing_mode: a.billing_mode || 'strip',
     request_backend: a.request_backend_pending ?? a.request_backend ?? 'native293',
     account_uuid: a.account_uuid || '',
     organization_uuid: a.organization_uuid || '',
@@ -624,9 +616,7 @@ function openEdit(a: Account) {
     rpm_limit: a.rpm_limit ?? 0,
     five_hour_usage_limit_percent: a.five_hour_usage_limit_percent ?? 0,
     seven_day_usage_limit_percent: a.seven_day_usage_limit_percent ?? 0,
-    auto_telemetry: a.auto_telemetry ?? false,
     auto_poll_usage: a.auto_poll_usage ?? false,
-    allow_1m_models: a.allow_1m_models ?? DEFAULT_ALLOW_1M_MODELS,
     allow_fast_mode: a.allow_fast_mode ?? false,
     upstream_session_pool_enabled: a.upstream_session_pool_enabled ?? false,
     upstream_session_pool_size: a.upstream_session_pool_size ?? DEFAULT_UPSTREAM_SESSION_POOL_SIZE,
@@ -817,7 +807,6 @@ async function save() {
         access_token: form.value.access_token,
         refresh_token: form.value.refresh_token,
         proxy_url: form.value.proxy_url,
-        billing_mode: form.value.billing_mode,
         request_backend: form.value.request_backend,
         account_uuid: form.value.account_uuid || null,
         organization_uuid: form.value.organization_uuid || null,
@@ -828,9 +817,7 @@ async function save() {
         rpm_limit: form.value.rpm_limit,
         five_hour_usage_limit_percent: form.value.five_hour_usage_limit_percent,
         seven_day_usage_limit_percent: form.value.seven_day_usage_limit_percent,
-        auto_telemetry: form.value.auto_telemetry,
         auto_poll_usage: form.value.auto_poll_usage,
-        allow_1m_models: form.value.allow_1m_models,
         allow_fast_mode: form.value.allow_fast_mode,
         upstream_session_pool_enabled: form.value.upstream_session_pool_enabled,
         upstream_session_pool_size: form.value.upstream_session_pool_size,
@@ -1429,7 +1416,6 @@ function applyOAuthResult() {
     refresh_token: isSetupToken ? '' : (r.refresh_token || ''),
     expires_at: (!isSetupToken && r.expires_at) ? String(r.expires_at * 1000) : '',
     proxy_url: '',
-    billing_mode: 'strip',
     request_backend: 'native293' as RequestBackend,
     account_uuid: r.account_uuid || '',
     organization_uuid: r.organization_uuid || '',
@@ -1440,9 +1426,7 @@ function applyOAuthResult() {
     rpm_limit: 0,
     five_hour_usage_limit_percent: 0,
     seven_day_usage_limit_percent: 0,
-    auto_telemetry: false,
     auto_poll_usage: false,
-    allow_1m_models: DEFAULT_ALLOW_1M_MODELS,
     allow_fast_mode: false,
     upstream_session_pool_enabled: false,
     upstream_session_pool_size: DEFAULT_UPSTREAM_SESSION_POOL_SIZE,
@@ -1709,8 +1693,8 @@ async function copyText(text: string) {
             <p v-else class="form-help">普通 Messages 请求的非空指令按顺序追加。省略或传空时保留默认工作正文。</p>
           </section>
           <section v-if="!isAgyForm" class="account-form-section"><h3>用量与调度</h3><div class="account-edit-grid three"><NumberInput v-model="numberDrafts.concurrency" label="并发上限" :min="1" required /><NumberInput v-model="numberDrafts.rpm_limit" label="RPM 上限" :min="0" required /><NumberInput v-model="numberDrafts.priority" label="调度优先级" :min="1" required /></div><div class="account-edit-grid"><NumberInput v-model="numberDrafts.five_hour_usage_limit_percent" label="5 小时用量上限（%）" :min="0" :max="100" required /><NumberInput v-model="numberDrafts.seven_day_usage_limit_percent" label="7 天用量上限（%）" :min="0" :max="100" required /></div><p class="form-help">RPM 和用量上限填 0 表示不限。达到任一用量上限后停止分配新消息，窗口重置后恢复。未知用量保持可用，单次或并发请求可能越线。</p></section>
-          <section v-if="!isAgyForm" class="account-form-section"><h3>请求与模型</h3><div class="account-edit-grid"><ChoiceSelect v-model="form.billing_mode" label="Billing 模式" :options="[{value:'strip',label:'清除（Strip）'},{value:'rewrite',label:'重写（Rewrite）'}]" /><label class="approved-field"><span>允许 1M 上下文的模型</span><Input v-model="form.allow_1m_models"  /></label></div><div class="model-presets"><span>模型预设</span><Button type="button" size="sm" variant="secondary" @click="form.allow_1m_models = 'opus'">仅 Opus</Button><Button type="button" size="sm" variant="secondary" @click="form.allow_1m_models = DEFAULT_ALLOW_1M_MODELS">Opus + Sonnet 5</Button><Button type="button" size="sm" variant="secondary" @click="form.allow_1m_models = ''">全部关闭</Button></div><p class="form-help">模型以逗号分隔，按子串匹配。留空关闭 1M 上下文。Sonnet 5 使用完整名称以区分 Sonnet 4.6。</p>
-            <Checkbox v-model="form.allow_fast_mode" class="account-check"><strong>允许客户端 Fast Mode</strong><small>允许后保留客户端申请，可能增加计费和限流风险。</small></Checkbox><Checkbox v-model="form.auto_telemetry" class="account-check"><strong>自动遥测</strong><small>由网关代替客户端发送遥测请求。</small></Checkbox><Checkbox v-if="form.auth_type==='oauth'" v-model="form.auto_poll_usage" class="account-check"><strong>自动轮询用量</strong><small>后台定时拉取 OAuth 账号的用量数据。</small></Checkbox></section>
+          <section v-if="!isAgyForm" class="account-form-section"><h3>请求与模型</h3>
+            <Checkbox v-model="form.allow_fast_mode" class="account-check"><strong>允许客户端 Fast Mode</strong><small>允许后保留客户端申请，可能增加计费和限流风险。</small></Checkbox><Checkbox v-if="form.auth_type==='oauth'" v-model="form.auto_poll_usage" class="account-check"><strong>自动轮询用量</strong><small>后台定时拉取 OAuth 账号的用量数据。</small></Checkbox></section>
           <section v-if="!isAgyForm" class="account-form-section"><h3>上游 Session 池</h3><Checkbox v-model="form.upstream_session_pool_enabled" class="account-check"><strong>启用 Session 池</strong><small>仅改写发往上游的会话；内部绑定、RPM 与本地缓存仍按真实会话隔离。</small></Checkbox><div class="account-edit-grid three"><NumberInput v-model="numberDrafts.upstream_session_pool_size" label="池容量（0 表示关闭）" :min="0" :max="20" required /><NumberInput v-model="numberDrafts.upstream_session_ttl_minutes" label="活跃 TTL（分钟）" :min="5" :max="1440" required /><ChoiceSelect v-model="form.upstream_session_refresh_policy" label="TTL 刷新策略" :options="[{value:'mapped_request',label:'映射请求刷新'},{value:'owner_only',label:'仅属主刷新'}]" /></div></section>
           <details v-if="!isAgyForm" class="account-auth-fields account-advanced account-form-section" :open="!editing"><summary>认证与高级配置<ChevronRight :size="14" /></summary><p class="form-help">认证通常由任务或工程创建流程提供。凭证留空保持原值；切换认证方式需要填写对应凭证。</p><div class="account-edit-grid"><ChoiceSelect v-model="form.auth_type" label="认证方式" :options="authOptions" /><label v-if="form.auth_type==='setup_token'" class="approved-field"><span>Setup Token</span><Input v-model="form.setup_token" type="password" autocomplete="new-password" :required="!editing" :placeholder="editing ? '留空保持不变' : 'sk-ant-oat01-...'" /></label></div><template v-if="form.auth_type!=='setup_token'"><div class="account-edit-grid"><label class="approved-field"><span>Access Token（选填）</span><Input v-model="form.access_token" type="password" autocomplete="new-password" placeholder="留空保持不变" /></label><label class="approved-field"><span>Refresh Token</span><Input v-model="form.refresh_token" type="password" autocomplete="new-password" :required="!editing" placeholder="留空保持不变" /></label></div><label class="approved-field"><span>过期时间（毫秒时间戳）</span><Input v-model="form.expires_at" inputmode="numeric" placeholder="留空清除到期时间" /></label><p v-if="editing?.expires_at" class="form-help">当前过期时间：{{ formatExpiresAt(editing.expires_at) }}</p><p v-if="editing?.auth_error" class="form-help is-danger">最近认证错误：{{ editing.auth_error }}</p></template><div class="account-edit-grid"><ChoiceSelect :model-value="form.subscription_type" @update:model-value="selectSubscription" label="订阅类型" :options="[{value:'',label:'未设置'},{value:'max',label:'Max'},{value:'ultra',label:'Ultra'},{value:'pro',label:'Pro'},{value:'team',label:'Team'},{value:'enterprise',label:'Enterprise'}]" /><label class="approved-field"><span>官方分级</span><Input v-model="form.rate_limit_tier"  /></label></div><div class="account-edit-grid"><label class="approved-field"><span>Account UUID</span><Input v-model="form.account_uuid"  /></label><label class="approved-field"><span>Organization UUID</span><Input v-model="form.organization_uuid"  /></label></div><p class="form-help">修改订阅类型时清除旧分级，可填写新类型的官方分级。</p><div class="account-form-actions"><Button type="button" size="sm" variant="outline" @click="openOAuthFlow()">重新授权</Button></div></details>
           <section v-if="isAgyForm" class="account-form-section">
@@ -1763,19 +1747,13 @@ async function copyText(text: string) {
             </EntityBlock>
             <NoticeStrip v-else-if="detailAccount.v3_scheduling_error" tone="warning" class="account-strip-text">{{ detailAccount.v3_scheduling_error }}，不代表零负载。<template #end><button type="button" class="account-strip-link" @click="changeWorkspaceTab('scheduling')">查看详情</button></template></NoticeStrip>
             <p class="account-note">转发方式：{{ detailAccount.request_backend === 'native293' ? '原生运行时（Claude Code 2.1.293）' : backendName(detailAccount.request_backend) }}</p>
-            <dl class="account-detail-metrics three">
+            <dl class="account-detail-metrics two">
               <div><dt>优先级</dt><dd>{{ detailAccount.priority }}</dd></div>
-              <div><dt>Billing</dt><dd :class="detailAccount.billing_mode === 'rewrite' ? 'is-warning' : ''">{{ detailAccount.billing_mode === 'rewrite' ? '重写' : '清除' }}</dd></div>
               <div><dt>上游池槽位</dt><dd :class="upstreamSessionPoolClass(detailAccount)">{{ upstreamSessionPoolLabel(detailAccount) }}</dd></div>
             </dl>
             <dl class="account-detail-fields">
               <div><dt>代理</dt><dd>{{ publicProxy(detailAccount.proxy_url) }}</dd></div>
               <div><dt>认证方式</dt><dd>{{ authTypeLabel(detailAccount.auth_type) }}</dd></div>
-              <div>
-                <dt>自动遥测</dt>
-                <dd :class="detailAccount.auto_telemetry ? 'is-success' : ''">{{ detailAccount.auto_telemetry ? '已开启' : '关闭' }}<small v-if="detailAccount.telemetry_count > 0"> · 已发送 {{ detailAccount.telemetry_count }} 次</small></dd>
-                <dd v-if="detailAccount.telemetry_expires_at" class="is-warning">遥测中 · 停止于 {{ new Date(detailAccount.telemetry_expires_at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) }}</dd>
-              </div>
               <div v-if="detailAccount.upstream_session_pool_enabled && detailAccount.upstream_session_pool_size > 0"><dt>上游 Session 池</dt><dd>TTL {{ detailAccount.upstream_session_ttl_minutes }} 分钟 · {{ upstreamSessionPolicyLabel(detailAccount.upstream_session_refresh_policy) }}</dd></div>
               <div v-if="detailAccount.auth_type === 'oauth'"><dt>自动轮询用量</dt><dd :class="detailAccount.auto_poll_usage ? 'is-success' : ''">{{ detailAccount.auto_poll_usage ? '已开启' : '关闭' }}</dd></div>
               <div><dt>{{ detailAccount.auth_type === 'oauth' ? 'Refresh Token' : 'Setup Token' }}</dt><dd class="is-mono">{{ authSecretPreview(detailAccount) }}</dd></div>

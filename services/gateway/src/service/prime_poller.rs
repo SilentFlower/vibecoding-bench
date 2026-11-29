@@ -1047,8 +1047,8 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
     use crate::model::account::{
-        AccountStatus, BillingMode, DEFAULT_ALLOW_1M_MODELS, DEFAULT_UPSTREAM_SESSION_POOL_SIZE,
-        DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY, DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
+        AccountStatus, DEFAULT_UPSTREAM_SESSION_POOL_SIZE, DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY,
+        DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
     };
     use crate::service::runtime_transport::TUI_BODY_POLICY;
     use crate::store::account_store::AccountStore;
@@ -1658,7 +1658,6 @@ mod tests {
             canonical_prompt: json!({}),
             canonical_process: json!({}),
             request_backend: "legacy".into(),
-            billing_mode: BillingMode::Strip,
             account_uuid: None,
             organization_uuid: None,
             subscription_type: None,
@@ -1671,15 +1670,12 @@ mod tests {
             rate_limited_at: Some(Utc::now()),
             rate_limit_reset_at: Some(Utc::now() + chrono::Duration::hours(1)),
             disable_reason: String::new(),
-            auto_telemetry: false,
             auto_poll_usage: false,
-            allow_1m_models: DEFAULT_ALLOW_1M_MODELS.into(),
             allow_fast_mode: false,
             upstream_session_pool_enabled: false,
             upstream_session_pool_size: DEFAULT_UPSTREAM_SESSION_POOL_SIZE,
             upstream_session_ttl_minutes: DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
             upstream_session_refresh_policy: DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY.into(),
-            telemetry_count: 0,
             usage_data: json!({}),
             usage_fetched_at: None,
             created_at: Utc::now(),

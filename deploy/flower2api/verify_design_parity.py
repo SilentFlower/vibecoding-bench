@@ -8,7 +8,7 @@ from verify_accounts_design import AccountDesignFixture
 from verify_environment_ui import BASE, ROOT
 
 # 账号工作区的分组与页签名称。第二版设计稿只画出前两个分组，不能作为完整来源，所以固定为已确认的完整清单。
-REF_SECTIONS = ['基础配置', '用量与调度', '请求与模型', '上游 Session 池']
+REF_SECTIONS = ['基础配置', '客户端系统提示词', '用量与调度', '请求与模型', '上游 Session 池']
 REF_TABS = ['概览', '配置', '调度', '环境与诊断']
 
 
@@ -52,8 +52,9 @@ async def main():
         rect=await workspace.bounding_box()
         assert abs(rect['width']-ref_width)<=1 and abs(rect['x']+rect['width']/2-720)<=1,(rect,ref_width)
         await expect(workspace.locator('.forwarding-options [role=radio]')).to_have_count(2)
-        for label in ['Billing 模式','TTL 刷新策略']:
-            await expect(workspace.get_by_role('combobox',name=label,exact=True)).to_be_visible()
+        await expect(workspace.get_by_role('combobox',name='TTL 刷新策略',exact=True)).to_be_visible()
+        for label in ['Billing 模式', '允许 1M 上下文的模型', '自动遥测']:
+            await expect(workspace.get_by_text(label, exact=True)).to_have_count(0)
         await workspace.get_by_role('spinbutton',name='并发上限',exact=True).fill('7')
         tabs=workspace.locator('.account-workspace-tabs')
         await tabs.get_by_role('radio',name='概览',exact=True).click()

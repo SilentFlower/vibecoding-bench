@@ -169,10 +169,6 @@ async fn main() {
         .await
         .expect("加载智能调度配置失败");
     let rewriter = Arc::new(service::rewriter::Rewriter::new());
-    let telemetry_svc = Arc::new(service::telemetry::TelemetryService::new(
-        account_store.clone(),
-        account_svc.clone(),
-    ));
     let gateway_svc = Arc::new(
         service::gateway::GatewayService::new(
             account_svc.clone(),
@@ -282,7 +278,6 @@ async fn main() {
         settings_store,
         prime_log_store,
         oauth_flow_svc,
-        telemetry_svc,
     );
 
     let addr = format!("{}:{}", cfg.server.host, cfg.server.port);

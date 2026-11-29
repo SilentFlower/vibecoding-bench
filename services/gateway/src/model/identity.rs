@@ -1,11 +1,10 @@
-use chrono::{DateTime, Utc};
 use rand::Rng;
 use serde_json::Value;
 
 use super::account::{Account, CanonicalEnvData, CanonicalProcessData, CanonicalPromptEnvData};
 use crate::service::version_profile::{
     DEFAULT_CLAUDE_CODE_BUILD_TIME, DEFAULT_CLAUDE_CODE_VERSION, DEFAULT_CLAUDE_CODE_VERSION_BASE,
-    STAINLESS_RUNTIME_VERSION, profile_for_version,
+    STAINLESS_RUNTIME_VERSION,
 };
 
 const DEFAULT_ACCOUNT_ID_SEED: &str = "account";
@@ -395,7 +394,7 @@ pub fn generate_canonical_identity() -> (String, Value, Value, Value) {
 }
 
 /// 构造 proto schema 完整的 env JSON（含所有 ~30 个字段）。
-/// 供 rewriter 和 telemetry 共用，避免重复定义。
+/// 用于客户端请求中的设备环境字段。
 pub fn build_full_env_json(env: &CanonicalEnvData) -> Value {
     serde_json::json!({
         "platform": env.platform,
@@ -447,14 +446,6 @@ pub struct DeviceProfile {
     pub env: CanonicalEnvData,
     pub prompt: CanonicalPromptEnvData,
     pub process: CanonicalProcessData,
-}
-
-/// 单次运行画像，承载一次会话内稳定的派生字段。
-#[derive(Debug, Clone)]
-pub struct RunProfile {
-    pub started_at: DateTime<Utc>,
-    pub session_id: String,
-    pub growthbook_session_id: String,
 }
 
 /// 单次请求画像，承载请求级别的唯一标识。
@@ -523,26 +514,6 @@ pub fn device_profile(account: &Account) -> DeviceProfile {
         env,
         prompt,
         process,
-    }
-}
-
-/// 为一次运行创建稳定画像，同账号不同有效版本使用独立运行 ID。
-///
-/// @param account 当前请求画像的账号副本。
-/// @param started_at 运行开始时间。
-/// @return 设备身份稳定、按有效画像隔离的运行画像。
-pub fn run_profile(account: &Account, started_at: DateTime<Utc>) -> RunProfile {
-    let profile = device_profile(account);
-    let profile_key = profile_for_version(&profile.env.version).key;
-    let seed = format!("{}:{}", account_seed(account), profile_key);
-    RunProfile {
-        started_at,
-        session_id: deterministic_uuid(&format!("{}:run:{}", seed, started_at.timestamp())),
-        growthbook_session_id: deterministic_uuid(&format!(
-            "{}:growthbook:{}",
-            seed,
-            started_at.timestamp()
-        )),
     }
 }
 
@@ -855,18 +826,18 @@ mod tests {
     use super::device_profile;
     use super::{
         derive_account_uuid, derive_device_id, generate_canonical_identity, normalize_env,
-        normalize_process, process_snapshot, process_snapshot_json, profile_presets, run_profile,
+        normalize_process, process_snapshot, process_snapshot_json, profile_presets,
     };
     use crate::model::account::{
-        Account, AccountAuthType, AccountStatus, BillingMode, CanonicalEnvData,
-        CanonicalProcessData, CanonicalPromptEnvData, DEFAULT_ALLOW_1M_MODELS,
+        Account, AccountAuthType, AccountStatus, CanonicalEnvData, CanonicalProcessData,
+        CanonicalPromptEnvData,
     };
     use crate::service::version_profile::{
         DEFAULT_CLAUDE_CODE_BUILD_TIME, DEFAULT_CLAUDE_CODE_VERSION,
         DEFAULT_CLAUDE_CODE_VERSION_BASE, STAINLESS_RUNTIME_VERSION, account_for_request_profile,
         profile_for_key,
     };
-    use chrono::{TimeZone, Utc};
+    use chrono::Utc;
     use serde_json::json;
 
     fn legacy_account() -> Account {
@@ -894,7 +865,6 @@ mod tests {
             canonical_prompt: serde_json::to_value(CanonicalPromptEnvData::default()).unwrap(),
             canonical_process: serde_json::to_value(CanonicalProcessData::default()).unwrap(),
             request_backend: "legacy".into(),
-            billing_mode: BillingMode::Strip,
             account_uuid: None,
             organization_uuid: None,
             subscription_type: None,
@@ -907,9 +877,7 @@ mod tests {
             rate_limited_at: None,
             rate_limit_reset_at: None,
             disable_reason: String::new(),
-            auto_telemetry: false,
             auto_poll_usage: false,
-            allow_1m_models: DEFAULT_ALLOW_1M_MODELS.into(),
             allow_fast_mode: false,
             upstream_session_pool_enabled: false,
             upstream_session_pool_size: crate::model::account::DEFAULT_UPSTREAM_SESSION_POOL_SIZE,
@@ -917,7 +885,6 @@ mod tests {
                 crate::model::account::DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
             upstream_session_refresh_policy:
                 crate::model::account::DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY.into(),
-            telemetry_count: 0,
             usage_data: json!({}),
             usage_fetched_at: None,
             created_at: Utc::now(),
@@ -1015,14 +982,7 @@ mod tests {
     }
 
     #[test]
-    fn run_profile_and_process_snapshot_are_stable_and_bounded() {
-        let account = legacy_account();
-        let started_at = Utc.with_ymd_and_hms(2026, 6, 4, 12, 0, 0).unwrap();
-        let run_a = run_profile(&account, started_at);
-        let run_b = run_profile(&account, started_at);
-        assert_eq!(run_a.session_id, run_b.session_id);
-        assert_eq!(run_a.growthbook_session_id, run_b.growthbook_session_id);
-
+    fn process_snapshot_is_stable_and_bounded() {
         let process = normalize_process(CanonicalProcessData::default());
         let first = process_snapshot(&process, "device-1", 12.0);
         let second = process_snapshot(&process, "device-1", 12.0);
@@ -1054,15 +1014,10 @@ mod tests {
     }
 
     #[test]
-    fn same_second_profile_runs_are_distinct_without_splitting_device_identity() {
+    fn version_profiles_share_device_identity() {
         let account = legacy_account();
         let old = account_for_request_profile(&account, Some(profile_for_key("2.1.260").unwrap()));
         let new = account_for_request_profile(&account, Some(profile_for_key("2.1.280").unwrap()));
-        let started_at = Utc.with_ymd_and_hms(2026, 10, 8, 12, 0, 0).unwrap();
-        let old_run = run_profile(&old, started_at);
-        let new_run = run_profile(&new, started_at);
-        assert_ne!(old_run.session_id, new_run.session_id);
-        assert_ne!(old_run.growthbook_session_id, new_run.growthbook_session_id);
         assert_eq!(derive_device_id(&old), derive_device_id(&new));
         assert_eq!(derive_account_uuid(&old), derive_account_uuid(&new));
     }

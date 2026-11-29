@@ -168,8 +168,6 @@
   .account-editor-form .fui-choice:disabled { opacity: 1; background: var(--ui-color-fill-muted); color: var(--ui-color-text-3); }
   .account-workspace .forwarding-options { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: calc(var(--ui-space-unit) * 3.5) calc(var(--ui-space-unit) * 4); }
   .form-help { margin: 0; color: var(--ui-color-text-3); font-size: var(--ui-font-size-sm); font-weight: 500; line-height: 1.55; }
-  .model-presets { display: flex; flex-wrap: wrap; align-items: center; gap: calc(var(--ui-space-unit) * 2); }
-  .model-presets > span { margin-right: calc(var(--ui-space-unit) * 1); color: var(--ui-color-text-2); font-size: var(--ui-font-size-sm); font-weight: 700; }
   .account-check { align-items: flex-start; }
   .account-check > .fui-checkbox-box { margin-top: 2px; }
   .account-check strong { display: block; color: var(--ui-color-text); font-weight: 650; }
@@ -207,7 +205,7 @@
   .account-detail-scroll { display: flex; flex-direction: column; gap: calc(var(--ui-space-unit) * 3.5); }
   .account-detail-metrics { display: grid; gap: calc(var(--ui-space-unit) * 2); margin: 0; }
   .account-detail-metrics.five { grid-template-columns: repeat(5, minmax(0, 1fr)); }
-  .account-detail-metrics.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .account-detail-metrics.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .account-detail-metrics > div, .account-detail-metrics > .fui-info-trigger { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: calc(var(--ui-space-unit) * 2.5) calc(var(--ui-space-unit) * 3); border-radius: var(--ui-radius-control); background: var(--ui-color-fill-subtle); }
   .account-detail-metric { display: flex; flex-direction: column; gap: 2px; }
   .account-detail-metric > span { color: var(--ui-color-text-3); font-size: var(--ui-font-size-xs); font-weight: 650; }
@@ -287,7 +285,7 @@
     .account-toolbar:not(.is-search-open) > .account-filter-tabs { grid-row: 1; }
     .account-card-actions > button { gap: 3px; font-size: var(--ui-font-size-sm); }
     .account-edit-grid, .account-edit-grid.three, .account-workspace .forwarding-options, .account-overview-settings, .account-diagnostic-summary, .account-capabilities dl, .account-provider-details, .account-detail-fields { grid-template-columns: minmax(0, 1fr); }
-    .account-detail-metrics.five, .account-detail-metrics.three, .scheduling-metrics, .scheduling-factors { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .account-detail-metrics.five, .scheduling-metrics, .scheduling-factors { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .scheduling-filters { grid-template-columns: minmax(0, 1fr) auto; }
     .scheduling-filters > .fui-field { grid-column: 1 / -1; }
   }

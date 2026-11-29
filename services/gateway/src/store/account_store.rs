@@ -7,7 +7,7 @@ use sqlx::{AnyPool, Arguments};
 
 use crate::error::AppError;
 use crate::model::account::{
-    Account, AccountStatus, DEFAULT_ALLOW_1M_MODELS, DEFAULT_UPSTREAM_SESSION_POOL_SIZE,
+    Account, AccountStatus, DEFAULT_UPSTREAM_SESSION_POOL_SIZE,
     DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY, DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
     OAuthCredentialImport, TuiSystemPromptPolicy,
 };
@@ -414,10 +414,6 @@ impl AccountStore {
             request_backend: row
                 .try_get::<String, _>("request_backend")
                 .unwrap_or_else(|_| "legacy".into()),
-            billing_mode: row
-                .try_get::<String, _>("billing_mode")
-                .unwrap_or_else(|_| "strip".into())
-                .into(),
             account_uuid: row
                 .try_get::<Option<String>, _>("account_uuid")
                 .unwrap_or(None),
@@ -444,11 +440,7 @@ impl AccountStore {
             disable_reason: row
                 .try_get::<String, _>("disable_reason")
                 .unwrap_or_default(),
-            auto_telemetry: row.try_get::<i32, _>("auto_telemetry").unwrap_or(0) != 0,
             auto_poll_usage: row.try_get::<i32, _>("auto_poll_usage").unwrap_or(0) != 0,
-            allow_1m_models: row
-                .try_get::<String, _>("allow_1m_models")
-                .unwrap_or_else(|_| DEFAULT_ALLOW_1M_MODELS.into()),
             allow_fast_mode: row.try_get::<i32, _>("allow_fast_mode").unwrap_or(0) != 0,
             upstream_session_pool_enabled: row
                 .try_get::<i32, _>("upstream_session_pool_enabled")
@@ -463,7 +455,6 @@ impl AccountStore {
             upstream_session_refresh_policy: row
                 .try_get::<String, _>("upstream_session_refresh_policy")
                 .unwrap_or_else(|_| DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY.into()),
-            telemetry_count: row.try_get::<i64, _>("telemetry_count").unwrap_or(0),
             usage_data: Self::parse_json(row, "usage_data"),
             usage_fetched_at: Self::parse_optional_time(row, "usage_fetched_at"),
             created_at: Self::parse_time(row, "created_at"),
@@ -508,7 +499,6 @@ impl AccountStore {
         let expires_at = a.expires_at.map(|t| self.fmt_time(t));
         let oauth_refreshed_at = a.oauth_refreshed_at.map(|t| self.fmt_time(t));
 
-        let auto_telemetry_int: i32 = if a.auto_telemetry { 1 } else { 0 };
         let auto_poll_usage_int: i32 = if a.auto_poll_usage { 1 } else { 0 };
         let allow_fast_mode_int: i32 = if a.allow_fast_mode { 1 } else { 0 };
         let upstream_session_pool_enabled_int: i32 = if a.upstream_session_pool_enabled {
@@ -520,11 +510,11 @@ impl AccountStore {
             r#"INSERT INTO accounts (name, email, status, token, proxy_url,
                 auth_type, access_token, refresh_token, oauth_expires_at, oauth_refreshed_at, auth_error,
                 device_id, canonical_env, canonical_prompt_env, canonical_process,
-                billing_mode, account_uuid, organization_uuid, subscription_type,
-                concurrency, priority, rpm_limit, auto_telemetry, auto_poll_usage, allow_1m_models,
+                account_uuid, organization_uuid, subscription_type,
+                concurrency, priority, rpm_limit, auto_poll_usage,
                 allow_fast_mode, upstream_session_pool_enabled, upstream_session_pool_size, upstream_session_ttl_minutes,
                 upstream_session_refresh_policy, five_hour_usage_limit_percent, seven_day_usage_limit_percent, rate_limit_tier, request_backend, platform, agy_system_prompt_homoglyph_enabled, agy_gif_frames_enabled, agy_disable_safety_filtering, agy_system_prompt_as_user_reminder)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,{},{},{},$12,{},{},{},$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,{},{},{},$12,{},{},{},$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36)
             RETURNING id, CAST(created_at AS TEXT) AS created_at, CAST(updated_at AS TEXT) AS updated_at"#,
             self.ts(9),
             self.ts(10),
@@ -552,16 +542,13 @@ impl AccountStore {
             .bind(&env_str)
             .bind(&prompt_str)
             .bind(&process_str)
-            .bind(a.billing_mode.to_string())
             .bind(&a.account_uuid)
             .bind(&a.organization_uuid)
             .bind(&a.subscription_type)
             .bind(a.concurrency)
             .bind(a.priority)
             .bind(a.rpm_limit)
-            .bind(auto_telemetry_int)
             .bind(auto_poll_usage_int)
-            .bind(&a.allow_1m_models)
             .bind(allow_fast_mode_int)
             .bind(upstream_session_pool_enabled_int)
             .bind(a.upstream_session_pool_size)
@@ -620,7 +607,6 @@ impl AccountStore {
     ) -> Result<(), AppError> {
         let expires_at = a.expires_at.map(|t| self.fmt_time(t));
         let oauth_refreshed_at = a.oauth_refreshed_at.map(|t| self.fmt_time(t));
-        let auto_telemetry_int: i32 = if a.auto_telemetry { 1 } else { 0 };
         let auto_poll_usage_int: i32 = if a.auto_poll_usage { 1 } else { 0 };
         let allow_fast_mode_int: i32 = if a.allow_fast_mode { 1 } else { 0 };
         let upstream_session_pool_enabled_int: i32 = if a.upstream_session_pool_enabled {
@@ -631,15 +617,15 @@ impl AccountStore {
         let q = format!(
             r#"UPDATE accounts SET name=$1, email=$2, status=$3, token=$4,
                 auth_type=$5, access_token=$6, refresh_token=$7, oauth_expires_at={}, oauth_refreshed_at={},
-                auth_error=$10, proxy_url=$11, billing_mode=$12,
-                account_uuid=$13, organization_uuid=$14, subscription_type=$15,
-                concurrency=$16, priority=$17, rpm_limit=$18, auto_telemetry=$19, auto_poll_usage=$20,
-                allow_1m_models=$21, allow_fast_mode=$22, upstream_session_pool_enabled=$23,
-                upstream_session_pool_size=$24, upstream_session_ttl_minutes=$25,
-                upstream_session_refresh_policy=$26, five_hour_usage_limit_percent=$27,
-                seven_day_usage_limit_percent=$28, rate_limit_tier=$29, request_backend=$30, agy_system_prompt_homoglyph_enabled=$32, agy_gif_frames_enabled=$33, agy_disable_safety_filtering=$34, agy_system_prompt_as_user_reminder=$35,
-                tui_system_prompt_policy=COALESCE(NULLIF($36,''),tui_system_prompt_policy), updated_at={}
-            WHERE id=$31"#,
+                auth_error=$10, proxy_url=$11,
+                account_uuid=$12, organization_uuid=$13, subscription_type=$14,
+                concurrency=$15, priority=$16, rpm_limit=$17, auto_poll_usage=$18,
+                allow_fast_mode=$19, upstream_session_pool_enabled=$20,
+                upstream_session_pool_size=$21, upstream_session_ttl_minutes=$22,
+                upstream_session_refresh_policy=$23, five_hour_usage_limit_percent=$24,
+                seven_day_usage_limit_percent=$25, rate_limit_tier=$26, request_backend=$27, agy_system_prompt_homoglyph_enabled=$29, agy_gif_frames_enabled=$30, agy_disable_safety_filtering=$31, agy_system_prompt_as_user_reminder=$32,
+                tui_system_prompt_policy=COALESCE(NULLIF($33,''),tui_system_prompt_policy), updated_at={}
+            WHERE id=$28"#,
             self.ts(8),
             self.ts(9),
             self.now_expr()
@@ -657,16 +643,13 @@ impl AccountStore {
             .bind(oauth_refreshed_at)
             .bind(&a.auth_error)
             .bind(&a.proxy_url)
-            .bind(a.billing_mode.to_string())
             .bind(&a.account_uuid)
             .bind(&a.organization_uuid)
             .bind(&a.subscription_type)
             .bind(a.concurrency)
             .bind(a.priority)
             .bind(a.rpm_limit)
-            .bind(auto_telemetry_int)
             .bind(auto_poll_usage_int)
-            .bind(&a.allow_1m_models)
             .bind(allow_fast_mode_int)
             .bind(upstream_session_pool_enabled_int)
             .bind(a.upstream_session_pool_size)
@@ -702,14 +685,12 @@ impl AccountStore {
             let text = match *field {
                 "name" => Some(Some(account.name.clone())),
                 "proxy_url" => Some(Some(account.proxy_url.clone())),
-                "billing_mode" => Some(Some(account.billing_mode.to_string())),
                 "request_backend" => Some(Some(account.request_backend.clone())),
                 "tui_system_prompt_policy" => {
                     Some(Some(account.tui_system_prompt_policy.as_str().into()))
                 }
                 "subscription_type" => Some(account.subscription_type.clone()),
                 "rate_limit_tier" => Some(account.rate_limit_tier.clone()),
-                "allow_1m_models" => Some(Some(account.allow_1m_models.clone())),
                 "upstream_session_refresh_policy" => {
                     Some(Some(account.upstream_session_refresh_policy.clone()))
                 }
@@ -739,7 +720,6 @@ impl AccountStore {
                 }
                 "agy_gif_frames_enabled" => i32::from(account.agy_gif_frames_enabled),
                 "agy_disable_safety_filtering" => i32::from(account.agy_disable_safety_filtering),
-                "auto_telemetry" => i32::from(account.auto_telemetry),
                 "auto_poll_usage" => i32::from(account.auto_poll_usage),
                 "allow_fast_mode" => i32::from(account.allow_fast_mode),
                 "upstream_session_pool_enabled" => i32::from(account.upstream_session_pool_enabled),
@@ -1404,19 +1384,6 @@ impl AccountStore {
         Ok(())
     }
 
-    pub async fn increment_telemetry_count(&self, id: i64, delta: i64) -> Result<(), AppError> {
-        let q = format!(
-            "UPDATE accounts SET telemetry_count = telemetry_count + $1, updated_at={} WHERE id=$2",
-            self.now_expr()
-        );
-        sqlx::query(&q)
-            .bind(delta)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
     pub async fn list_schedulable(&self) -> Result<Vec<Account>, AppError> {
         let q = format!(
             r#"SELECT {} FROM accounts
@@ -1438,13 +1405,13 @@ const ACCOUNT_COLS: &str = r#"id, platform, agy_system_prompt_homoglyph_enabled,
     CAST(canonical_env AS TEXT) AS canonical_env,
     CAST(canonical_prompt_env AS TEXT) AS canonical_prompt_env,
     CAST(canonical_process AS TEXT) AS canonical_process,
-    billing_mode, request_backend, account_uuid, organization_uuid, subscription_type, rate_limit_tier,
+    request_backend, account_uuid, organization_uuid, subscription_type, rate_limit_tier,
     concurrency, priority, rpm_limit, five_hour_usage_limit_percent, seven_day_usage_limit_percent,
     CAST(rate_limited_at AS TEXT) AS rate_limited_at,
     CAST(rate_limit_reset_at AS TEXT) AS rate_limit_reset_at,
-    disable_reason, auto_telemetry, auto_poll_usage, allow_1m_models, allow_fast_mode,
+    disable_reason, auto_poll_usage, allow_fast_mode,
     upstream_session_pool_enabled, upstream_session_pool_size, upstream_session_ttl_minutes,
-    upstream_session_refresh_policy, telemetry_count,
+    upstream_session_refresh_policy,
     CAST(usage_data AS TEXT) AS usage_data,
     CAST(usage_fetched_at AS TEXT) AS usage_fetched_at,
     CAST(created_at AS TEXT) AS created_at, CAST(updated_at AS TEXT) AS updated_at"#;
@@ -1611,7 +1578,10 @@ mod tests {
             .connect(&std::env::var("CCRB_TEST_POSTGRES_URL").unwrap())
             .await
             .unwrap();
-        crate::store::db::migrate(&pool, "postgres").await.unwrap();
+        // 从引入版本台账前的旧库升级，使正式迁移覆盖历史 Claude 账号。
+        crate::store::database_schema::migrate_legacy(&pool, "postgres")
+            .await
+            .unwrap();
         sqlx::query("ALTER TABLE accounts DROP COLUMN request_backend")
             .execute(&pool)
             .await
@@ -1620,7 +1590,7 @@ mod tests {
         crate::store::db::migrate(&pool, "postgres").await.unwrap();
         let store = AccountStore::new(pool, "postgres".into());
         let old = store.list().await.unwrap().remove(0);
-        assert_eq!(old.request_backend, "legacy");
+        assert_eq!(old.request_backend, "native293");
         let mut native = old.clone();
         native.id = 0;
         native.email = "native@example.test".into();
@@ -1738,7 +1708,7 @@ mod tests {
         );
         assert_eq!(
             store.get_by_id(old.id).await.unwrap().request_backend,
-            "legacy"
+            "native293"
         );
         // 同邮箱跨平台仍独立，PG 同时验证代次条件更新和毫秒合同转换。
         let mut agy = old.clone();

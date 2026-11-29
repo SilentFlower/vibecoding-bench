@@ -62,13 +62,13 @@ use crate::service::request_body_codec::{
 };
 use crate::service::request_session::{RequestSession, SESSION_HEADER};
 use crate::service::rewriter::{
-    CacheControlTtlRewrite, ClientType, DisabledThinkingRewrite,
-    MessageCacheControlRewrite, Rewriter,
-    UpstreamSessionRewrite, collect_telemetry_session_ids, detect_client_type,
-    extract_session_id_from_body, filter_account_beta_tokens, is_claude_code_billing_system_block,
-    is_claude_code_identity_system_block, is_structured_haiku_title_request_for_profile,
-    merge_anthropic_beta, order_context_1m_after_oauth, ordered_anthropic_headers,
-    rewrite_disabled_thinking_to_adaptive, strip_empty_text_blocks,
+    CacheControlTtlRewrite, ClientType, DisabledThinkingRewrite, FAST_MODE_BETA_TOKEN,
+    MessageCacheControlRewrite, Rewriter, UpstreamSessionRewrite, collect_telemetry_session_ids,
+    detect_client_type, extract_session_id_from_body, filter_account_beta_tokens,
+    is_claude_code_billing_system_block, is_claude_code_identity_system_block,
+    is_structured_haiku_title_request_for_profile, merge_anthropic_beta,
+    order_context_1m_after_oauth, ordered_anthropic_headers, rewrite_disabled_thinking_to_adaptive,
+    strip_empty_text_blocks,
 };
 use crate::service::runtime_transport::{self, PreparedRequest};
 use crate::service::system_update::{InferenceCutover, UpdateActivity};
@@ -1549,12 +1549,7 @@ impl GatewayService {
                 &model_id,
                 filtered_body_map.as_ref().unwrap_or(&body_map),
             );
-            apply_count_tokens_beta_header(
-                &mut final_headers,
-                &headers,
-                &request_account,
-                &model_id,
-            );
+            apply_count_tokens_beta_header(&mut final_headers, &headers, &request_account);
 
             let upstream_token = match self.account_svc.resolve_upstream_token(account.id).await {
                 Ok(token) => token,
@@ -2300,23 +2295,6 @@ impl GatewayService {
             if selected_v2 && !messages_request && !metadata_request {
                 return Err(unsupported_tui_generation_endpoint());
             }
-            // 自动遥测端点只返回本地假响应，不应进入 RPM 或上游转发。
-            if account.auto_telemetry {
-                use crate::service::telemetry::{
-                    fake_metrics_enabled_response, fake_telemetry_response, is_telemetry_path,
-                };
-
-                if is_telemetry_path(&path) {
-                    let body = if path.contains("/metrics_enabled") {
-                        fake_metrics_enabled_response()
-                    } else {
-                        fake_telemetry_response()
-                    };
-                    debug!("telemetry: intercepted {} for account {}", path, account.id);
-                    return Ok(axum::Json(body).into_response());
-                }
-            }
-
             // 瞬时 429 软退避是账号级、进程内状态。等待放在并发/RPM 前,
             // 避免把上游临时锁定窗口算进本地 RPM 或占住账号并发槽。
             if let Some(request) = scheduling_request.as_ref() {
@@ -4765,7 +4743,7 @@ fn map_native_session<'a>(
     Ok((mapped_body, Cow::Owned(headers), context))
 }
 
-/// 原生构造前保留账号的计费能力授权，拒绝超范围申请并保持原始输入。
+/// 在 V1 发送前核对账号的 Fast Mode 授权。
 /// @param account 当前账号功能授权。
 /// @param headers 保留多值的入站头。
 /// @param body 原始逻辑正文。
@@ -4775,20 +4753,16 @@ fn validate_native_account_features(
     headers: &[(String, String)],
     body: &JsonValue,
 ) -> Result<(), AppError> {
-    let model = body
-        .get("model")
-        .and_then(JsonValue::as_str)
-        .unwrap_or_default();
-    let allowed_beta = |beta: &str| {
-        let allowed = filter_account_beta_tokens(beta, account, model);
+    if account.allow_fast_mode {
+        return Ok(());
+    }
+    let requests_fast = |beta: &str| {
         beta.split(',')
-            .map(str::trim)
-            .filter(|token| !token.is_empty())
-            .all(|token| allowed.split(',').any(|value| value.trim() == token))
+            .any(|token| token.trim() == FAST_MODE_BETA_TOKEN)
     };
-    let denied = Rewriter::filter_account_fast_mode_body(body, account).is_some()
+    let denied = body.get("speed").and_then(JsonValue::as_str) == Some("fast")
         || headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("anthropic-beta") && !allowed_beta(value)
+            name.eq_ignore_ascii_case("anthropic-beta") && requests_fast(value)
         })
         || body
             .get("betas")
@@ -4797,12 +4771,11 @@ fn validate_native_account_features(
                 betas
                     .iter()
                     .filter_map(JsonValue::as_str)
-                    .any(|beta| !allowed_beta(beta))
-            })
-        || (model.contains("[1m]") && !allowed_beta("context-1m-2025-08-07"));
+                    .any(requests_fast)
+            });
     if denied {
         return Err(AppError::BadRequest(
-            "当前账号未授权请求中的 Fast 或 1M 能力".into(),
+            "当前账号未授权请求中的 Fast 能力".into(),
         ));
     }
     Ok(())
@@ -4902,7 +4875,6 @@ fn apply_count_tokens_beta_header(
     headers: &mut std::collections::HashMap<String, String>,
     original_headers: &std::collections::HashMap<String, String>,
     account: &Account,
-    model_id: &str,
 ) {
     let incoming_beta = original_headers
         .iter()
@@ -4919,7 +4891,7 @@ fn apply_count_tokens_beta_header(
     } else {
         incoming_beta
     };
-    let filtered_beta = filter_account_beta_tokens(base_beta, account, model_id);
+    let filtered_beta = filter_account_beta_tokens(base_beta, account);
     let beta = order_context_1m_after_oauth(merge_anthropic_beta(
         COUNT_TOKENS_BETA_TOKENS,
         &filtered_beta,
@@ -7594,7 +7566,7 @@ struct SlotGuardBody {
     account_id: i64,
     /// 是否已收到第一个 frame。
     first_frame_logged: bool,
-    /// 独立于自动遥测的一次性本地用量记录。
+    /// 单次请求的本地用量记录。
     usage_capture: Option<UsageCapture>,
     tui_retirement: Option<Arc<AccountService>>,
 }
@@ -7759,9 +7731,8 @@ mod tests {
     use crate::error::AppError;
     use crate::handler::router::build_router;
     use crate::model::account::{
-        Account, AccountAuthType, AccountStatus, BillingMode, DEFAULT_ALLOW_1M_MODELS,
-        DEFAULT_UPSTREAM_SESSION_POOL_SIZE, DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY,
-        DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
+        Account, AccountAuthType, AccountStatus, DEFAULT_UPSTREAM_SESSION_POOL_SIZE,
+        DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY, DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
     };
     use crate::model::api_token::{ApiToken, ApiTokenStatus};
     use crate::model::request_diagnostics::{DiagnosticQuery, RequestLogMode};
@@ -7776,7 +7747,6 @@ mod tests {
         CLAUDE_CODE_SYSTEM_PROMPT, ClientType, Rewriter,
         UpstreamSessionRewrite, extract_session_id_from_body,
     };
-    use crate::service::telemetry::TelemetryService;
     use crate::service::v3_scheduling::{V3Scheduler};
     use crate::service::version_profile::{
         COUNT_TOKENS_BETA_TOKENS, ClaudeCodeProfile, ClaudeCodeProfileSelectionConfig,
@@ -8091,7 +8061,6 @@ mod tests {
             canonical_prompt: json!({}),
             canonical_process: json!({}),
             request_backend: "native293".into(),
-            billing_mode: BillingMode::Strip,
             account_uuid: None,
             organization_uuid: None,
             subscription_type: None,
@@ -8104,15 +8073,12 @@ mod tests {
             rate_limited_at: None,
             rate_limit_reset_at: None,
             disable_reason: String::new(),
-            auto_telemetry: false,
             auto_poll_usage: false,
-            allow_1m_models: DEFAULT_ALLOW_1M_MODELS.into(),
             allow_fast_mode: false,
             upstream_session_pool_enabled: false,
             upstream_session_pool_size: DEFAULT_UPSTREAM_SESSION_POOL_SIZE,
             upstream_session_ttl_minutes: DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
             upstream_session_refresh_policy: DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY.into(),
-            telemetry_count: 0,
             usage_data: json!({}),
             usage_fetched_at: None,
             created_at: Utc::now(),
@@ -8671,6 +8637,9 @@ mod tests {
                 axum::routing::get(|| async { Json(json!({"client_data": {}})) }),
             )
             .route("/api/eval/test", post(mock_upstream_response))
+            .route("/api/eval/retired-settings-error", post(|| async {
+                (StatusCode::BAD_REQUEST, Json(json!({"type":"error", "error":{"type":"invalid_request_error","message":"telemetry rejected by upstream"}})))
+            }))
             .route("/artifact/publish", post(mock_upstream_response))
             .route("/api/event_logging/v2/batch", post(mock_upstream_response))
             .with_state(state.clone());
@@ -9149,7 +9118,6 @@ mod tests {
     fn native_backend_preserves_account_feature_authorization_without_rewriting() {
         let mut account = test_account();
         account.allow_fast_mode = false;
-        account.allow_1m_models.clear();
         let body =
             json!({"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"synthetic"}]});
         assert!(validate_native_account_features(&account, &[], &body).is_ok());
@@ -9160,14 +9128,76 @@ mod tests {
             "Anthropic-Beta".into(),
             "oauth-2025-04-20,context-1m-2025-08-07".into(),
         )];
-        assert!(validate_native_account_features(&account, &betas, &body).is_err());
+        assert!(validate_native_account_features(&account, &betas, &body).is_ok());
+        let mut body_1m = body.clone();
+        body_1m["model"] = json!("claude-sonnet-4-6[1m]");
+        body_1m["betas"] = json!(["context-1m-2025-08-07"]);
+        assert!(validate_native_account_features(&account, &[], &body_1m).is_ok());
+        assert!(validate_native_account_features(&account, &betas, &fast).is_err());
         account.allow_fast_mode = true;
-        account.allow_1m_models = "sonnet".into();
         assert!(validate_native_account_features(&account, &betas, &fast).is_ok());
         assert_eq!(fast["speed"], "fast");
         assert_eq!(betas[0].1, "oauth-2025-04-20,context-1m-2025-08-07");
     }
 
+
+    /// 通过 V1 的公开消息入口核对三种 1M 申请和上游错误。
+    /// @return 每次申请到达测试发送器，模型回复或原错误可回到客户端。
+    #[tokio::test]
+    #[ignore = "由 tests/native_signature_fixture.py 提供回环发送器"]
+    async fn native_v1_requested_1m_roundtrip() {
+        let (service, _) = test_gateway_service_with_scheduling(
+            Arc::new(MemoryStore::new()),
+            "https://api.anthropic.com".into(),
+            "http://127.0.0.1:1".into(),
+            true,
+        )
+        .await;
+        let account = create_gateway_account(&service, "v1-1m@example.invalid", 3, 0).await;
+        let beta = "context-1m-2025-08-07";
+        for models in ["", "custom"] {
+            sqlx::query("UPDATE accounts SET allow_1m_models=$1, auto_telemetry=1 WHERE id=$2")
+                .bind(models)
+                .bind(account.id)
+                .execute(&service.settings_store.database_pool())
+                .await
+                .unwrap();
+            for (model, body_beta, header_beta, content) in [
+                ("claude-sonnet-4-6", false, true, "普通请求"),
+                ("claude-sonnet-4-6", true, false, "普通请求"),
+                ("claude-sonnet-4-6[1m]", false, false, "普通请求"),
+                ("claude-sonnet-4-6[1m]", false, true, "ordinary-400"),
+            ] {
+                let mut body = json!({"model":model, "max_tokens":16, "stream":false,
+                    "messages":[{"role":"user","content":content}]});
+                if body_beta {
+                    body["betas"] = json!([beta]);
+                }
+                let mut request = profile_request(
+                    "/v1/messages",
+                    Some("claude-cli/2.1.293 (external, cli)"),
+                    body,
+                );
+                if header_beta {
+                    request
+                        .headers_mut()
+                        .append("anthropic-beta", beta.parse().unwrap());
+                }
+                let response = service.handle_request(request, None).await;
+                let status = response.status();
+                let bytes = body::to_bytes(response.into_body(), 16384).await.unwrap();
+                let result: Value = serde_json::from_slice(&bytes).unwrap();
+                if content == "ordinary-400" {
+                    assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+                    assert_eq!(result["error"]["message"], "max_tokens invalid");
+                } else {
+                    assert_eq!(status, StatusCode::OK, "{result}");
+                    assert_eq!(result["id"], "msg_fixture");
+                    assert_eq!(result["model"], model);
+                }
+            }
+        }
+    }
 
     /// 真实网关经回环sender完成首次400修复、续轮预处理和错误隔离，诊断记录实际发送次数。
     /// @return 无；多发、换号、错误缓存或重试归属异常时失败。
@@ -12010,7 +12040,7 @@ mod tests {
         server.abort();
     }
 
-    /// 入站编码拒绝必须发生在账号选择、RPM、槽位、池、Hello 和自动遥测前。
+    /// 入站编码拒绝必须发生在账号选择、RPM、槽位、池和 Hello 前。
     /// @return 无；任一入口错误状态、错误对象或零副作用边界不符即失败。
     #[tokio::test]
     async fn gateway_compressed_request_rejections_have_no_account_side_effects() {
@@ -12031,7 +12061,6 @@ mod tests {
         .await;
         account.rpm_limit = 100;
         account.upstream_session_pool_enabled = true;
-        account.auto_telemetry = true;
         service.account_svc.update_account(&account).await.unwrap();
         let logical = serde_json::to_vec(&profile_messages_payload_for("2.1.293")).unwrap();
         let gzip = encode_gateway_test_body(&logical, &["gzip"]);
@@ -12423,12 +12452,59 @@ mod tests {
             service.settings_store.clone(),
             Arc::new(PrimeLogStore::new(pool.clone())),
             Arc::new(OAuthFlowService::new()),
-            Arc::new(TelemetryService::new(
-                Arc::new(AccountStore::new(pool.clone(), "sqlite".into())),
-                service.account_svc.clone(),
-            )),
         );
         (router, token)
+    }
+
+    /// 旧库的账号配置退出请求链后，普通遥测应经真实上游产生响应。
+    /// @return 成功与错误均由隔离上游产生，历史字段不会改变请求结果。
+    #[tokio::test]
+    async fn retired_account_options_preserve_real_telemetry() {
+        let (base, state, server) = spawn_auth_mock_server().await;
+        let service = Arc::new(test_gateway_service_with_urls(base, String::new()).await);
+        let account = create_setup_gateway_account(
+            &service,
+            "retired@example.invalid",
+            "synthetic-telemetry",
+            3,
+        )
+        .await;
+        let (router, token) = authenticated_gateway_router(service.clone()).await;
+        for legacy_settings in [None, Some((1, "")), Some((0, "custom"))] {
+            if let Some((enabled, models)) = legacy_settings {
+                sqlx::query("UPDATE accounts SET auto_telemetry=$1, allow_1m_models=$2, billing_mode='rewrite' WHERE id=$3")
+                    .bind(enabled).bind(models).bind(account.id)
+                    .execute(&service.settings_store.database_pool()).await.unwrap();
+            }
+            let fresh = service.account_svc.get_account(account.id).await.unwrap();
+            let request = json!({"model":"test-model[1m]", "betas":["context-1m-2025-08-07"]});
+            assert!(validate_native_account_features(&fresh, &[], &request).is_ok());
+            for (path, expected) in [
+                ("/api/event_logging/v2/batch", StatusCode::OK),
+                ("/api/eval/retired-settings-error", StatusCode::BAD_REQUEST),
+            ] {
+                let request = Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("x-api-key", &token.token)
+                    .header("user-agent", "claude-code/2.1.293")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap();
+                let response = router.clone().oneshot(request).await.unwrap();
+                let status = response.status();
+                let body = body::to_bytes(response.into_body(), 16384).await.unwrap();
+                assert_eq!(status, expected, "{}", String::from_utf8_lossy(&body));
+                let value: Value = serde_json::from_slice(&body).unwrap();
+                if expected == StatusCode::OK {
+                    assert_eq!(value["id"], "msg_mock");
+                } else {
+                    assert_eq!(value["error"]["message"], "telemetry rejected by upstream");
+                }
+            }
+        }
+        assert_eq!(state.requests.lock().await.len(), 3);
+        server.abort();
     }
 
     /// 真实 Router 先校验 API token，已认证请求才会进入编码声明校验。
@@ -12580,7 +12656,6 @@ mod tests {
             50,
         )
         .await;
-        assert!(!account.auto_telemetry);
         (service, account, calls, server)
     }
 
@@ -12905,9 +12980,12 @@ mod tests {
             "claude-code/2.1.293",
             "python-httpx/0.28.1",
         ] {
-            for allow_1m in [false, true] {
+            for request_1m in [false, true] {
+                let mut rows = rows;
+                if !request_1m {
+                    rows[0] = "client-first,token-counting-2024-11-01";
+                }
                 for allow_fast in [false, true] {
-                    account.allow_1m_models = if allow_1m { "opus" } else { "" }.into();
                     account.allow_fast_mode = allow_fast;
                     service.account_svc.update_account(&account).await.unwrap();
                     for reverse in [false, true] {
@@ -12932,7 +13010,7 @@ mod tests {
                         let requests = state.requests.lock().await;
                         let (headers, bytes) = requests.last().unwrap();
                         let mut expected: Vec<_> = COUNT_TOKENS_BETA_TOKENS.split(',').collect();
-                        if allow_1m {
+                        if request_1m {
                             expected.insert(2, "context-1m-2025-08-07");
                         }
                         let mut tail = if reverse {
@@ -12955,7 +13033,7 @@ mod tests {
                         assert_eq!(
                             headers["anthropic-beta"],
                             expected.join(","),
-                            "UA={ua} 1M={allow_1m} Fast={allow_fast} 交换={reverse}"
+                            "UA={ua} 1M={request_1m} Fast={allow_fast} 交换={reverse}"
                         );
                         assert_eq!(headers.get_all("anthropic-beta").iter().count(), 1);
                         let sent: Value = serde_json::from_slice(bytes).unwrap();
@@ -13839,7 +13917,7 @@ mod tests {
             "oauth-2025-04-20,context-management-2025-06-27".into(),
         );
 
-        super::apply_count_tokens_beta_header(&mut headers, &original, &account, "claude-opus-4-8");
+        super::apply_count_tokens_beta_header(&mut headers, &original, &account);
 
         let beta = headers.get("anthropic-beta").expect("beta header");
         assert!(beta.contains("claude-code-20250219"));
@@ -13850,9 +13928,8 @@ mod tests {
     }
 
     #[test]
-    fn count_tokens_beta_filters_context_1m_when_model_not_allowed() {
-        let mut account = test_account();
-        account.allow_1m_models = "opus".into();
+    fn count_tokens_beta_preserves_requested_context_1m() {
+        let account = test_account();
         let mut headers = HashMap::new();
         let mut original = HashMap::new();
         original.insert(
@@ -13860,15 +13937,10 @@ mod tests {
             "oauth-2025-04-20,context-1m-2025-08-07".into(),
         );
 
-        super::apply_count_tokens_beta_header(
-            &mut headers,
-            &original,
-            &account,
-            "claude-sonnet-4-6",
-        );
+        super::apply_count_tokens_beta_header(&mut headers, &original, &account);
 
         let beta = headers.get("anthropic-beta").expect("beta header");
-        assert!(!beta.contains("context-1m-2025-08-07"));
+        assert!(beta.contains("context-1m-2025-08-07"));
         assert!(beta.contains("token-counting-2024-11-01"));
     }
 
@@ -13882,7 +13954,7 @@ mod tests {
             "oauth-2025-04-20,fast-mode-2026-02-01,client-beta".into(),
         );
 
-        super::apply_count_tokens_beta_header(&mut headers, &original, &account, "claude-opus-4-8");
+        super::apply_count_tokens_beta_header(&mut headers, &original, &account);
 
         let beta = headers.get("anthropic-beta").expect("beta header");
         assert!(!beta.contains("fast-mode-2026-02-01"));
@@ -13901,7 +13973,7 @@ mod tests {
             "oauth-2025-04-20,fast-mode-2026-02-01".into(),
         );
 
-        super::apply_count_tokens_beta_header(&mut headers, &original, &account, "claude-opus-4-8");
+        super::apply_count_tokens_beta_header(&mut headers, &original, &account);
 
         let beta = headers.get("anthropic-beta").expect("beta header");
         assert!(beta.contains("fast-mode-2026-02-01"));
