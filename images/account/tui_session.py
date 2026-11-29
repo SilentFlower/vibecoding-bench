@@ -32,7 +32,7 @@ from tui_cache_policy import model_body
 from tui_capacity import TuiCapacity, TuiCapacityError
 from tui_cold_history import (
     ColdHistory, MCP_PREFIX, MCP_SERVER, RESUME_PROMPT, SIGNED_THINKING_TYPES, equivalent_auto_tool_choices, tool_result_has_cache_marker,
-    current_cache_markers, direct_input_rejection, native_dialogue, terminal_dialogue, tool_result_has_images,
+    current_cache_markers, direct_input_rejection, native_dialogue, paired_provider_messages, terminal_dialogue, tool_result_has_images,
     tool_result_has_text_blocks, tool_result_is_empty,
 )
 from tui_direct import DirectModel, DirectRejected
@@ -1426,7 +1426,7 @@ def _native_provider_options(body, policy, cache_ttl):
 def _native_model_betas(options, headers):
     # 子代理可直接从带消息级 system 的首问开始。外层正文与它声明的协议功能必须一起到达模型。
     # 账号身份、认证和 SDK 自身的标识由实际发请求的 CLI 提供。
-    features = {"context-1m-2025-08-07", "context-management-2025-06-27", "prompt-caching-scope-2026-01-05",
+    features = {"compact-2026-01-12", "context-1m-2025-08-07", "context-management-2025-06-27", "prompt-caching-scope-2026-01-05",
                 "per-turn-control-2026-07-01", SYSTEM_CLEAR_AT_BETA,
                 SYSTEM_EFFORT_BETA, "mid-conversation-tool-changes-2026-07-01", "inline-tools-2026-09-15",
                 "effort-2025-11-24", "thinking-display-updates-2026-08-18", "interleaved-thinking-2025-05-14"}
@@ -1462,19 +1462,25 @@ class _Reserved:
         self.model_betas = []
         if actor.direct is not None and actor.cold_history is not None and actor.cold_history.native_cc:
             self.direct_options.update(_native_provider_options(body, reservation.get("body_policy"), actor.cold_history.cache_ttl))
-            self.model_betas = _native_model_betas(self.direct_options, self.model_headers)
+            if actor.cold_history.projected_messages:
+                self.direct_options["messages"] = paired_provider_messages(self.direct_options["messages"])
         elif not is_native and actor.direct is not None and actor.cold_history is not None:
             if (choice := self.direct_options.get("tool_choice")) and choice["type"] == "tool":
                 self.direct_options["tool_choice"] = {**choice, "name": MCP_PREFIX + choice["name"]}
             # 终端会移除错误回执里的图片；仅这些需原位发送的输入使用冻结的业务消息。
             messages = body["messages"]
-            if (actor.fork_results or current_cache_markers(messages) or any(row["role"] == "system" for row in messages)
+            if "cache_control" in self.direct_options:
+                self.direct_options["cache_control"] = json.loads(raw)["cache_control"]
+            if (actor.cold_history.projected_messages or actor.fork_results or current_cache_markers(messages) or any(row["role"] == "system" for row in messages)
                     or messages[-1]["role"] == "assistant"
                     or any(b["type"] == "tool_result" and b.get("is_error") and tool_result_has_images(b)
                            for row in messages for b in _blocks(row))):
-                self.direct_options["messages"] = actor.cold_history.provider_messages(json.loads(raw)["messages"])
-                self.model_betas = _native_model_betas(self.direct_options, self.model_headers)
+                effective = json.loads(raw)["messages"]
+                if actor.cold_history.projected_messages:
+                    effective = paired_provider_messages(effective)
+                self.direct_options["messages"] = actor.cold_history.provider_messages(effective)
         if actor.direct is not None and actor.cold_history is not None:
+            self.model_betas = _native_model_betas(self.direct_options, self.model_headers)
             declarations = actor.cold_history.configured_tool_declarations()
             if declarations is not None:
                 self.direct_options["tools"] = declarations
@@ -1949,7 +1955,7 @@ class SessionDriver:
         body, stream, frozen = input_message(
             raw, native=reservation.get("input_format"), session_id=reservation["session_id"],
             body_policy=reservation.get("body_policy"),
-            observation=input_observation,
+            observation=input_observation, direct=self.direct_mode,
         )
         input_format = reservation.get("input_format")
         is_native = native_input(body, input_format)
