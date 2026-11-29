@@ -33,6 +33,8 @@ class ReceiptCheckpoints:
                 private_directory(self.directory)
             path = self.directory / "receipts.db" if self.directory is not None else ":memory:"
             db = sqlite3.connect(path, check_same_thread=False)
+            db.execute("""CREATE TABLE IF NOT EXISTS receipt_cli_versions (
+                actor TEXT PRIMARY KEY, revision TEXT NOT NULL, version TEXT NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS receipts (
                 actor TEXT PRIMARY KEY, session TEXT NOT NULL, history TEXT NOT NULL,
                 blocks TEXT NOT NULL, expires REAL NOT NULL, request TEXT, state TEXT NOT NULL, revision TEXT NOT NULL)""")
@@ -52,9 +54,10 @@ class ReceiptCheckpoints:
             self.db = db
         return self.db
 
-    def offer(self, key, session, history, blocks, lifetime, *, native=None, cc_fork_scope=None, agent_scope=None):
+    def offer(self, key, session, history, blocks, lifetime, *, native=None, cc_fork_scope=None, agent_scope=None, cli_version=None):
         """记录已完成的新工具组。@param key 完整身份。@param session 私有工作区。
         @param history 原历史摘要。@param blocks 声明摘要。@param lifetime 有效秒数。
+        @param cli_version 产生本组回执的 CLI 版本。
         @param native 当前原生根轮的策略与摘要，供原进程丢失时核对。
         @param cc_fork_scope 完整 CC 根轮选项摘要。@param agent_scope 子代理公开会话归属。
         @return 此次声明的独有修订。
@@ -66,6 +69,9 @@ class ReceiptCheckpoints:
             db.execute("DELETE FROM native_receipt_inputs WHERE actor NOT IN (SELECT actor FROM receipts)")
             db.execute("DELETE FROM cc_receipt_fork_scopes WHERE actor NOT IN (SELECT actor FROM receipts)")
             db.execute("DELETE FROM parked_receipts WHERE actor NOT IN (SELECT actor FROM receipts)")
+            db.execute("DELETE FROM receipt_cli_versions WHERE actor NOT IN (SELECT actor FROM receipts)")
+            if cli_version is not None:
+                db.execute("INSERT OR REPLACE INTO receipt_cli_versions VALUES (?,?,?)", (digest(key), revision, cli_version))
             db.execute("DELETE FROM parked_receipts WHERE actor=?", (digest(key),))
             db.execute("INSERT OR REPLACE INTO receipts VALUES (?,?,?,?,?,NULL,'open',?)",
                        (digest(key), session, history, json.dumps(blocks), now + lifetime, revision))
@@ -83,6 +89,12 @@ class ReceiptCheckpoints:
                 db.execute("INSERT OR REPLACE INTO cc_receipt_fork_scopes VALUES (?,?,?)",
                            (digest(key), revision, cc_fork_scope))
         return revision
+
+    def cli_version(self, key, revision):
+        """取得当前回执修订记录的实际 CLI 版本。@param key 原会话。@param revision 回执修订。@return 版本或空。"""
+        with self.lock, self._connect() as db:
+            row = db.execute("SELECT version FROM receipt_cli_versions WHERE actor=? AND revision=?", (digest(key), revision)).fetchone()
+            return row[0] if row else None
 
     def find(self, key, *, for_fork=False):
         """读取未过期的声明。@param key 完整身份。@param for_fork 只核对分叉归属。

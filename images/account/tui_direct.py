@@ -5,6 +5,7 @@ from contextlib import ExitStack, suppress
 from email.message import Message
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 from secrets import token_urlsafe
@@ -86,6 +87,8 @@ class DirectModel:
         """建立会话专属许可。@param actor 原生账号会话。@return 无。"""
         self.actor = actor
         self.bearer = token_urlsafe(32)
+        self.transport_bearer = token_urlsafe(32) if getattr(actor, 'cli_version', None) == '2.1.293' else None
+        self.authorized_turn = None
         self.started = Event()
         self.step = None
         self.ticket = None
@@ -94,6 +97,9 @@ class DirectModel:
         self.transcript_offset = 0
         self.opening_path = None
         self.read_opening = False
+        self.repair_input = None
+        self.retry_attempt = None
+        self.retry_history = self.history_text = self.original_rejection = None
         self.tunnel_open = False
         self.tunnel_step = None
         self.projection = None
@@ -131,6 +137,23 @@ class DirectModel:
                     usage["cache_creation"] = {k: split[k] for k in lifetimes}
                 return usage
         except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return None
+
+    def _signature_error(self, request_id, quota_headers):
+        if not self.read_opening or not request_id or self.actor.process is None:
+            return None
+        try:
+            with ExitStack() as stack:
+                directory = _owned_dir(stack, self.opening_path.parent)
+                with _owned_file(directory, 'flower-signature-error.json') as stream:
+                    record = json.loads(stream.read(32769))
+                os.unlink('flower-signature-error.json', dir_fd=directory)
+            if record['pid'] == self.actor.process.pid and record['request'] == request_id:
+                return ModelResponseError(400, encode({'type': 'error', 'error': record['error'],
+                    'request_id': request_id}), source='managed_oauth_http', complete=True,
+                    quota_headers=quota_headers)
+        except (OSError, ValueError, TypeError, KeyError):
             pass
         return None
 
@@ -207,7 +230,36 @@ class DirectModel:
             raise DirectRejected('本轮发送许可或账号凭据已过期')
         return step, handle
 
-    def permit(self, payload):
+    def authorize_turn(self, data):
+        """由账号的受管 Mod 绑定 293 核心回合。@param data 原版步骤事件。@return 确认。"""
+        with self.actor.changed:
+            native = data.get('turn'), data.get('step')
+            if (not self.transport_bearer or not self.started.is_set() or not isinstance(native[0], str)
+                    or type(native[1]) is not int):
+                raise DirectRejected('当前会话不支持该步骤授权')
+            if data.get('close') is True:
+                if self.authorized_turn is not None and self.authorized_turn[1] == native:
+                    self.authorized_turn = None
+            else:
+                actor = self.actor
+                if actor.claim is None or actor.step is None or actor.dead.is_set() or self.authorized_turn is not None:
+                    raise DirectRejected('没有空闲的原生模型步骤')
+                self.authorized_turn = (actor.step, native)
+            return {}
+
+    def transport(self, action, data):
+        """接收原进程传输观察器的私有认领。@param action 发送或回包。@param data 模型事实。@return 同轮许可。"""
+        with self.actor.changed:
+            step, _ = self._current(sending=True)
+            if not self.transport_bearer or self.authorized_turn != (step, step.native):
+                raise DirectRejected('该模型请求没有对应的受管核心回合')
+        if action == '/transport/offer':
+            return self.permit(data, scoped=True)
+        if action == '/transport/status':
+            return self.response(data, scoped=True)
+        raise DirectRejected('未知的传输回执')
+
+    def permit(self, payload, *, scoped=False):
         """为当前主步骤认领唯一一次模型发送。@param payload 受管引擎事件。@return 回包票据。"""
         actor = self.actor
         if payload.get('url') not in MODEL_PATHS or not isinstance(payload.get('body'), str):
@@ -215,6 +267,24 @@ class DirectModel:
         body = json.loads(payload['body'])
         with actor.driver.lock, actor.changed:
             step, handle = self._current(sending=True)
+            if scoped and self.authorized_turn != (step, step.native):
+                raise DirectRejected('核心步骤已结束')
+            if step.claimed and self.retry_history is not None and self.retry_attempt is not None:
+                if (step is not self.step or not same_json_value(body.get('messages'), self.retry_history)
+                        or body.get('model') != step.native_model or body.get('stream') is not True
+                        or (body.get('tools'), body.get('tool_choice')) != self.repair_tools):
+                    raise DirectRejected('重试请求与原账号和已修复的历史不符')
+                for key, expected in handle.direct_options.items():
+                    if key != 'messages':
+                        actual = body.get(key)
+                        if key == 'output_config' and isinstance(actual, dict):
+                            actual = {option: actual[option] for option in expected if option in actual}
+                        if not same_json_value(actual, expected):
+                            raise DirectRejected('重试请求的提供方参数已变更')
+                self.ticket, self.tunnel_step = token_urlsafe(32), None
+                self.retry_history = self.repair_tools = self.history_text = self.original_rejection = None
+                _audit('tui_direct_model_permitted', handle, step=step.native[1], repair_attempt_id=self.retry_attempt)
+                return {'ticket': self.ticket}
             if step.claimed or not actor._main_request(body, handle):
                 raise DirectRejected('模型输入不匹配或本步骤已取得许可')
             for key, expected in handle.direct_options.items():
@@ -227,6 +297,14 @@ class DirectModel:
                     and not actor.driver._valid_agent(actor.agent_offer, actor.identity[-1], actor.agent_messages)):
                 raise DirectRejected('子代理的原工具已失效')
             self.proxy = _proxy(actor.driver.launcher.direct_proxy(handle.reservation))
+            exchange = getattr(handle, 'signature_exchange', None)
+            has_history = any(isinstance(row, dict) and row.get('role') == 'assistant'
+                              and isinstance(row.get('content'), list)
+                              and any(isinstance(part, dict) and part.get('type') in ('thinking', 'redacted_thinking')
+                                      for part in row['content']) for row in body.get('messages', []))
+            self.repair_input = payload['body'].encode() if exchange and has_history else None
+            self.repair_tools = (body.get('tools'), body.get('tool_choice')) if self.repair_input else None
+            self.retry_attempt = None
             self.step, self.ticket = step, token_urlsafe(32)
             self.http_ok, self.projection = False, None
             self.request_id = None
@@ -236,6 +314,7 @@ class DirectModel:
                 with suppress(OSError):
                     self.opening_path.unlink(missing_ok=True)
                     self.opening_path.with_name('flower-thinking-progress.json').unlink(missing_ok=True)
+                    self.opening_path.with_name('flower-signature-error.json').unlink(missing_ok=True)
                     self.read_opening = True
             self.transcript_offset = 0
             if self.transcript is not None:
@@ -246,6 +325,23 @@ class DirectModel:
             _audit('tui_direct_model_permitted', handle, step=step.native[1],
                    model_tools_count=len(body.get('tools') or []))
             return {'ticket': self.ticket}
+
+    def recovery(self, data):
+        """向当前 CLI 的原生步骤交付已获准重试的历史。@param data 原步骤标识。@return 修复决定。"""
+        with self.actor.changed:
+            if self.retry_history is None:
+                return {}
+            step, _ = self._current(sending=True)
+            if self.step is not step or step.native != (data.get('turn'), data.get('step')):
+                raise DirectRejected('签名恢复与当前原生步骤不符')
+            if self.history_text is None:
+                return {'messages': self.retry_history}
+            # CLI Mod 单次 HTTP 回复有上限。按字符切片，中文或转义字符也能完整接续。
+            offset = data.get('offset', 0)
+            if type(offset) is not int or not 0 <= offset < len(self.history_text):
+                raise DirectRejected('修复历史的读取位置无效')
+            end = min(len(self.history_text), offset + 256 * 1024)
+            return {'part': self.history_text[offset:end], 'next': end if end < len(self.history_text) else None}
 
     def connect(self, http):
         """仅已花费许可的原进程可以建立到账号代理的隧道。@param http 当前 CONNECT。@return 无。"""
@@ -271,11 +367,13 @@ class DirectModel:
             with actor.changed:
                 self.tunnel_open = False
 
-    def response(self, payload):
+    def response(self, payload, *, scoped=False):
         """消费同次 HTTPS 的状态回执。@param payload 引擎的状态及回包票据。@return 回执。"""
         actor = self.actor
         with actor.changed:
             step, handle = self._current()
+            if scoped and self.authorized_turn != (step, step.native):
+                raise DirectRejected('核心步骤已结束')
             if self.ticket is None or payload.get('ticket') != self.ticket or step is not self.step:
                 raise DirectRejected('直发 HTTP 状态不属于当前模型步骤')
             self.ticket = None
@@ -293,6 +391,24 @@ class DirectModel:
                             and isinstance(pair[1], str)):
                         quota[pair[0]] = pair[1]
             handle.quota_headers = passive_quota_headers(quota)
+            original, self.repair_input = self.repair_input, None
+            if self.retry_attempt is not None:
+                handle.repair_attempt_id = self.retry_attempt
+            rejected = self._signature_error(request_id, handle.quota_headers) if status == 400 and original else None
+        # 网关可能先等账号并发位。等待时允许状态查询、取消、断线及工具释放取得原锁。
+        restored = (handle.signature_exchange(original, rejected)
+                    if rejected is not None and rejected.signature_evidence is not None else None)
+        with actor.changed:
+            if actor.step is not step or actor.claim is not handle or actor.dead.is_set():
+                raise DirectRejected('等待签名修复时原预留已结束')
+            if restored is not None:
+                self._current(sending=True)
+                repaired, self.retry_attempt = restored
+                self.original_rejection = rejected
+                self.retry_history = json.loads(repaired)['messages']
+                self.history_text = encode(self.retry_history).decode() if len(repaired) >= 3 * 1024 * 1024 else None
+                self.request_id = None
+                return {}
             if type(status) is int and 400 <= status < 600:
                 actor.abort(ModelResponseError(status, b'', source='managed_oauth_http', quota_headers=handle.quota_headers))
             elif status == 200 and payload.get('streaming') is True:
@@ -317,6 +433,8 @@ class DirectModel:
 
     def observe(self, payload, *, signed=False):
         """投影原生步骤的实际增量。@param payload 同轮内容事件。@param signed 是否为原生签名块。@return 回执。"""
+        if self.retry_history is not None:
+            return {'repair': True}
         projection = self._observed(payload)
         if signed:
             projection.signed(payload['blocks'])

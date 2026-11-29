@@ -89,16 +89,94 @@ function opening(body, request) {
   }))
 }
 
+/** 只旁读短小的 Messages 错误，按实际返回的请求 ID 交付签名错误依据。 */
+async function observeSignatureError(response, request) {
+  const limit = 16384
+  const length = response.headers.get('content-length')
+  if (length !== null && (!/^\d+$/.test(length) || Number(length) > limit)) return
+  const reader = response.clone().body.getReader()
+  let timer
+  const timeout = new Promise(resolve => { timer = setTimeout(() => resolve(null), 300) })
+  try {
+    const bytes = new Uint8Array(limit)
+    let size = 0
+    for (;;) {
+      const part = await Promise.race([reader.read(), timeout])
+      if (part === null) return
+      if (part.done) break
+      if (size + part.value.byteLength > limit) return
+      bytes.set(part.value, size)
+      size += part.value.byteLength
+    }
+    const data = JSON.parse(new TextDecoder().decode(bytes.subarray(0, size)))
+    // 带拒答内容或其他流信封的消息不能作为单纯的签名错误修复。
+    if (data?.stop_reason === 'refusal' || data?.delta?.stop_reason === 'refusal'
+        || data?.content_block?.type === 'refusal' || (Array.isArray(data?.content) && data.content.some(b => b?.type === 'refusal'))) return
+    if (data?.type !== 'error' || data.error?.type !== 'invalid_request_error'
+        || typeof data.error.message !== 'string' || !/signature/i.test(data.error.message)
+        || (data.request_id !== undefined && data.request_id !== request)) return
+    // 原提供方正文只在当前进程中解码。策略拒绝的判据跟随同一错误传递。
+    const {type, message, code, upstream_code, details} = data.error
+    store('flower-signature-error.json', { pid: process.pid, request,
+      error: {type, message, code, upstream_code, details: {error_code: details?.error_code}} })
+  } finally {
+    clearTimeout(timer)
+    reader.cancel().catch(() => {})
+  }
+}
+
+// 293 由已注册的组织回合和原进程共同认领。传输通道只核对目的地、正文和回复状态。
+const processEgress = process.env.FLOWER_TUI_PROCESS_EGRESS
+delete process.env.FLOWER_TUI_PROCESS_EGRESS
+function transport(action, data) {
+  const { request } = require('node:http')
+  const raw = Buffer.from(JSON.stringify(data))
+  return new Promise((resolve, reject) => {
+    const req = request({
+      hostname: '127.0.0.1', port: Number(process.env.FLOWER_TUI_LOOPBACK_PORT),
+      path: '/transport/' + action, method: 'POST', agent: false,
+      headers: {'Content-Type': 'application/json', 'Content-Length': raw.length, Authorization: 'Bearer ' + processEgress},
+    }, res => {
+      const pieces = []
+      let length = 0
+      res.on('error', reject)
+      res.on('data', part => {
+        length += part.length
+        if (length > 4096) res.destroy(new Error('原进程传输回执过大'))
+        else pieces.push(part)
+      })
+      res.on('end', () => {
+        try {
+          if (res.statusCode !== 200) throw new Error('当前模型请求未取得账号许可')
+          resolve(JSON.parse(Buffer.concat(pieces).toString()))
+        } catch (error) { reject(error) }
+      })
+    })
+    req.on('error', reject)
+    req.end(raw)
+  })
+}
+
 const NativeSession = globalThis.Bun?.FetchSession
 if (NativeSession && process.env.FLOWER_TUI_DIRECT_REQUIRED === '1') {
   Bun.FetchSession = class extends NativeSession {
     async fetch(input, init) {
+      const url = String(input?.url ?? input)
+      const model = url === 'https://api.anthropic.com/v1/messages' || url === 'https://api.anthropic.com/v1/messages?beta=true'
+      let ticket
+      if (processEgress && new URL(url).hostname.toLowerCase().replace(/\.$/, '') === 'api.anthropic.com') {
+        if (!model || init?.method !== 'POST' || typeof init.body !== 'string') throw new Error('模型目标未获准')
+        ticket = (await transport('offer', {url, body: init.body})).ticket
+        if (typeof ticket !== 'string') throw new Error('模型步骤缺少传输票据')
+      }
       const response = await super.fetch(input, init)
       try {
-        const url = String(input?.url ?? input)
         const id = response.headers.get('request-id')
-        if ((url === 'https://api.anthropic.com/v1/messages' || url === 'https://api.anthropic.com/v1/messages?beta=true')
-            && response.status === 200 && /^req_[A-Za-z0-9]{1,124}$/.test(id ?? '')
+        if (model && response.status === 400 && /^req_[A-Za-z0-9]{1,124}$/.test(id ?? '')
+            && /^application\/json\b/i.test(response.headers.get('content-type') ?? '') && response.body) {
+          await observeSignatureError(response, id)
+        }
+        if (model && response.status === 200 && /^req_[A-Za-z0-9]{1,124}$/.test(id ?? '')
             && /^text\/event-stream\b/i.test(response.headers.get('content-type') ?? '') && response.body) {
           let delivered = response.body
           // 先确认响应接受此只读属性，再接入原流。观察端失败时 CLI 仍可直接读取原字节。
@@ -106,6 +184,12 @@ if (NativeSession && process.env.FLOWER_TUI_DIRECT_REQUIRED === '1') {
           delivered = opening(delivered, id)
         }
       } catch {}
+      if (ticket !== undefined) {
+        const quotaHeaders = Array.from(response.headers).filter(([key]) =>
+          /^anthropic-ratelimit-unified-(5h|7d|7d_oi)-(utilization|reset|status|surpassed-threshold)$/.test(key))
+        await transport('status', {ticket, status: response.status, requestId: response.headers.get('request-id'),
+          streaming: /^text\/event-stream\b/i.test(response.headers.get('content-type') ?? ''), quotaHeaders})
+      }
       return response
     }
   }

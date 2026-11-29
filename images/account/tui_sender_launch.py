@@ -59,9 +59,12 @@ def _verify_inode(identity: tuple, descriptor: int, expected: str) -> None:
         _verified_program = identity
 
 
-def _program_install() -> tuple[Path, str]:
+def _program_install(version=None) -> tuple[Path, str]:
     if direct_model_enabled():
-        return INSTALL.with_name(DIRECT_CLI_VERSION), DIRECT_CLI_SHA256
+        if version in (None, DIRECT_CLI_VERSION):
+            return INSTALL.with_name(DIRECT_CLI_VERSION), DIRECT_CLI_SHA256
+        if version != VERSION:
+            raise ValueError("V2 CLI 版本不在本发行中")
     return INSTALL, PROGRAM_SHA256
 
 
@@ -72,8 +75,8 @@ def configured_cli_version() -> str:
 
 
 @contextmanager
-def _open_program():
-    install, expected = _program_install()
+def _open_program(version=None):
+    install, expected = _program_install(version)
     if install.resolve(strict=True) != install or not (install / ".ready").is_file():
         raise ValueError("账号尚未安装 V2 的官方 CLI")
     path = (install / "node_modules/.bin/claude").resolve(strict=True)
@@ -508,6 +511,7 @@ def launch_session(
     environment: dict[str, str], resume: bool | None, terminal_fd: int, mod_dir: Path,
     model_endpoint: tuple[str, str] | None = None,
     oauth_file: bool = False,
+    transport_bearer: str | None = None,
     prepare_history=None,
     media_fd: int | None = None,
     recover_incomplete_history: bool = False,
@@ -525,6 +529,7 @@ def launch_session(
     @param mod_dir 只属于本原生会话的受信任 Mod 目录。
     @param model_endpoint 会话本机代理入口或隔离开发端点与口令。
     @param oauth_file 是否启用独占账号刷新与完整文件。
+    @param transport_bearer 启动器生成的 293 进程级传输回执权限。
     @param prepare_history 可选，同一会话的外部历史导入函数。
     @param media_fd 可选，本会话私有图像暂存目录的 O_PATH 描述符。
     @param recover_incomplete_history 仅旧工具账本已核对原回执时，允许为缺少主轮的原档另开 CLI。
@@ -557,6 +562,10 @@ def launch_session(
             "FLOWER_TUI_DIRECT_REQUIRED": "1",
         }
         # 旁读同一 CLI 的公开 SSE 计数；预加载文件随受信内核安装。
+        if transport_bearer is not None:
+            if reservation.get("cli_version", configured_cli_version()) != "2.1.293":
+                raise ValueError("独立传输回执仅用于原版 293")
+            auth["FLOWER_TUI_PROCESS_EGRESS"] = transport_bearer
         auth["BUN_OPTIONS"] = "--preload=" + str(mod / "hooks/opening-usage.cjs")
 
     else:
@@ -566,7 +575,7 @@ def launch_session(
         if model_endpoint is not None:
             url, bearer, _, _ = _loopback_endpoint(*model_endpoint)
         auth = {"ANTHROPIC_AUTH_TOKEN": bearer}
-    with (_open_program() as (_, fd),
+    with (_open_program(reservation.get("cli_version")) as (_, fd),
           _loopback_channel(target.port if oauth_file else None) as (network_guard, network_fds)):
         media_guard = [f"--media-fd={media_fd}"] if media_fd is not None else []
         media_fds = (media_fd,) if media_fd is not None else ()

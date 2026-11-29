@@ -64,7 +64,7 @@ class ManagedOAuthTests(TestCase):
                     'V3_TUI_MANAGED_POLICY': '1', 'V3_TUI_MANAGED_OAUTH': '1', 'V3_TUI_DIRECT': '1',
                     'V3_SENDER_CONFIG': str(config)}),
                   patch.object(launch, 'launch_workspace_cli') as workspace,
-                  patch.object(launch, '_open_program', side_effect=lambda: nullcontext((None, 9))),
+                  patch.object(launch, '_open_program', side_effect=lambda version=None: nullcontext((None, 9))),
                   patch.object(launch, '_loopback_channel', side_effect=lambda port: nullcontext((
                       ['--oauth-loopback', str(port), '8'], (8,))))):
                 home, mod = launch.session_paths(command)

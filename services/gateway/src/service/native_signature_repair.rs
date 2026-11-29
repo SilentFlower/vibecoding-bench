@@ -224,9 +224,15 @@ pub(super) mod wire {
     }
 
     /// 降级 V2 最终出站正文。@param body 已核验、已映射的正文。@return 实质变更后的出站字节。
+    #[cfg(test)]
     pub(in crate::service) fn repair_body(body: &[u8]) -> Option<Vec<u8>> {
+        repair_history(body, false)
+    }
+
+    /// 处理已认领的 CLI 逻辑历史。直发请求由原版 CLI 完成自己的最终序列化。
+    pub(in crate::service) fn repair_history(body: &[u8], direct: bool) -> Option<Vec<u8>> {
         let mut root: RawObject = serde_json::from_slice(body).ok()?;
-        let mut changed = root.remove("thinking");
+        let mut changed = !direct && root.remove("thinking");
         if changed && let Some(context) = root.field("context_management") {
             repair_context(context);
         }
@@ -241,7 +247,11 @@ pub(super) mod wire {
             changed = true;
         }
         let output = changed.then(|| serde_json::to_vec(&root).ok()).flatten()?;
-        Some(refresh_cch_attestation(output, "2.1.293"))
+        if direct {
+            changed_rows.then_some(output)
+        } else {
+            Some(refresh_cch_attestation(output, "2.1.293"))
+        }
     }
 }
 

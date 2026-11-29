@@ -369,7 +369,7 @@ def fixture_thinking_display_sse(body, *, message_id="msg_cold_thinking_display"
 
 
 def verify(gateway, sender, temporary, *, restart_history=False, text_input=False, system_policy=False,
-           ignore_system_prompt=False, ignore_system_rollback=None,
+           ignore_system_prompt=False, ignore_system_rollback=None, direct_versions=False,
            toggle_pending_policy=False, tool_policy=None, recover_pending=False, output_effort=False,
            history_png=False, history_images=False, history_tool_blocks=False, previous=None, mixed_context_keep_all=None,
            failure_boundaries=False,
@@ -580,7 +580,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                     response_json(self, {"error": "invalid_grant"}, status=400)
                 return
             accepted_path = (self.path == "/v1/messages"
-                             or ((v1_runtime is not None or ignore_system_prompt)
+                             or ((v1_runtime is not None or ignore_system_prompt or direct_versions)
                                  and self.path == "/v1/messages?beta=true"))
             bearer = self.headers.get("Authorization")
             if not accepted_path or bearer != "Bearer " + expected_token:
@@ -652,6 +652,14 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                     response_json(self, {"type": "error", "error": {
                         "type": "invalid_request_error", "message": "隔离模型缺少消息级声明：" + ",".join(sorted(missing)),
                     }}, status=400)
+                    return
+            if direct_versions:
+                from verify_tui_cli_selection import rejection
+                error = rejection(body)
+                if error is not None:
+                    no_id = any(part.get("text") == "flower-signature-no-id" for row in body["messages"] for part in blocks(row))
+                    response_json(self, {"type": "error", "error": error}, status=400,
+                                  headers={} if no_id else {"request-id": "req_CliCheck" + str(len(received))})
                     return
             if failure_boundaries and any(block.get("text") == DROP_REPLY
                                           for row in body["messages"] for block in blocks(row)):
@@ -1176,6 +1184,16 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                "request_backend_revision": account["request_backend_revision"]})
         token, foreign = (manage("POST", "tokens", {"name": name, "allowed_accounts": str(identifier)})["token"]
                           for name in ("cold-history-owner", "cold-history-foreign"))
+        if direct_versions:
+            from verify_tui_cli_selection import check
+            def cold_sender():
+                nonlocal source
+                stop(source)
+                source = start_sender()
+                stack.callback(stop, source)
+                ready_sender(source, "切换账号版本后的原回执")
+
+            return check(manage, token, identifier, received, MODEL, TOOL, ARGS, REPLY, SIGNED_THINKING, cold_sender)
         if ignore_system_prompt:
             def rollback():
                 state = ignore_system_rollback()
@@ -6422,6 +6440,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gateway", type=Path, required=True)
     parser.add_argument("--sender", type=Path, required=True)
+    parser.add_argument("--direct-versions", action="store_true", help="核对两版直发、签名修复和工具回执")
     parser.add_argument("--ignore-system-prompt", action="store_true")
     parser.add_argument("--ignore-system-prompt-rollback-source", type=Path)
     parser.add_argument("--installed-runtime", action="store_true",
@@ -6659,7 +6678,7 @@ def main():
         if sha256(args.v1_ignore_rollback[1].read_bytes()).hexdigest() != PREVIOUS_V1_RUNTIME_SHA256:
             parser.error("上一发行 V1 启动器摘要不符")
     stock_policy = ignore_rollback = None
-    if args.ignore_system_prompt and args.v1_runtime is None:
+    if (args.ignore_system_prompt or args.direct_versions) and args.v1_runtime is None:
         from verify_tui_installed_direct_stock import install_stock_policy
 
         # V2 本场景使用受管直发，固定 CLI 按生产策略向本地 HTTPS 模型请求。
@@ -6673,7 +6692,7 @@ def main():
         proof = verify(args.gateway, args.sender, Path(directory),
                        restart_history=args.restart_history, text_input=args.text_input,
                        system_policy=args.system_policy, toggle_pending_policy=args.toggle_pending_policy,
-                       ignore_system_prompt=args.ignore_system_prompt,
+                       direct_versions=args.direct_versions, ignore_system_prompt=args.ignore_system_prompt,
                        ignore_system_rollback=ignore_rollback,
                        stock_managed_policy=stock_policy,
                        stock_client=args.stock_client,

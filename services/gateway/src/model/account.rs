@@ -3,6 +3,23 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// 账号为 V2 新会话选择的原版 Claude Code。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TuiCliVersion {
+    #[serde(rename = "2.1.293")]
+    #[default]
+    V293,
+    #[serde(rename = "2.1.321")]
+    V321,
+}
+
+impl TuiCliVersion {
+    /// 供账号存储及私有预留协议使用的完整版本。@return 固定版本。
+    pub fn as_str(self) -> &'static str {
+        match self { Self::V293 => "2.1.293", Self::V321 => "2.1.321" }
+    }
+}
+
 /// 让固定版 V2 运行时组装 Messages 客户端的系统指令。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -182,6 +199,9 @@ pub struct Account {
     /// 账号级覆盖：让当前内核生成默认系统提示词。
     #[serde(default, skip_serializing)]
     pub ignore_client_system_prompt: bool,
+    /// 账号 V2 新进程的期望版本，实际运行版本由各次尝试报告。
+    #[serde(default)]
+    pub tui_cli_version: TuiCliVersion,
     /// V2 专用设置由管理响应按已核验能力展示。
     #[serde(default, skip_serializing)]
     pub tui_system_prompt_policy: TuiSystemPromptPolicy,

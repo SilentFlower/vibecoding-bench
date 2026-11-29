@@ -38,7 +38,7 @@ from tui_cold_history import (
     current_cache_markers, direct_input_rejection, native_dialogue, paired_provider_messages, terminal_dialogue, tool_result_has_images,
     tool_result_has_text_blocks, tool_result_is_empty,
 )
-from tui_direct import DirectModel, DirectRejected
+from tui_direct import DirectModel, DirectRejected, _cli_peer
 from tui_reconnect import ReceiptCheckpoints, digest
 from tui_input_policy import (
     CONTEXT_BETA, NATIVE_PROVIDER_FIELDS, SYSTEM_CLEAR_AT_BETA, SYSTEM_EFFORT_BETA, InputRejection,
@@ -294,6 +294,9 @@ class _Callback(BaseHTTPRequestHandler):
         if model and (actor.driver.managed_oauth or actor.direct is not None
                       or os.environ.get("V3_DEPLOYMENT_ID") == "us"):
             bearer = None
+        if target.path.startswith('/transport/'):
+            direct = actor.direct
+            bearer = direct.transport_bearer if direct and _cli_peer(actor, self) else None
         authorization = self.headers.get("Authorization", "")
         if bearer is None or not authorization.isascii() or not hmac.compare_digest(
             authorization, "Bearer " + bearer
@@ -361,6 +364,7 @@ class _Actor:
         self.receipt_lookups = 0
         self.identity = identity
         self.reservation = reservation
+        self.cli_version = reservation.get("cli_version", getattr(driver, "cli_version", None))
         self.agent_offer = agent_offer
         self.agent_messages = Counter()
         self.prior_agent_messages = None
@@ -480,7 +484,8 @@ class _Actor:
                     )
                     if self.direct is not None:
                         self.direct.opening_path = home / ".claude/flower-agent-opening.json"
-                        atomic_text(direct_binding, _json({'endpoint': endpoint, 'bearer': self.direct.bearer}))
+                        atomic_text(direct_binding, _json({'endpoint': endpoint, 'bearer': self.direct.bearer,
+                                                          'authorize_turn': bool(self.direct.transport_bearer)}))
                     # 第二层拒绝用于 Mod 未能截获工具的情况，客户端从不触达服务器工具。
                     classic = {
                         "hooks": {
@@ -584,6 +589,8 @@ class _Actor:
                         if launch_plan.cache_ttl != "off":
                             # 每个外部子代理有自己的 CLI 主步骤，也从本轮预留读取缓存时长。
                             env["CLAUDE_CODE_PROMPT_CACHE_TTL"] = launch_plan.cache_ttl
+                    if self.direct is not None and self.direct.transport_bearer:
+                        launch_options['transport_bearer'] = self.direct.transport_bearer
                     self.process = self.driver.launcher.launch_session(
                         self.reservation,
                         command,
@@ -598,6 +605,8 @@ class _Actor:
                         **({"oauth_file": True} if self.oauth_file else {}),
                         **launch_options,
                     )
+                    if self.direct is not None:
+                        self.driver.last_started_cli = self.cli_version
                     os.close(slave)
                     slave = None
                     callback = Thread(
@@ -667,6 +676,7 @@ class _Actor:
                             self.process.kill()
                             self.process.wait()
                     (plugin / "hooks/binding.js").unlink(missing_ok=True)
+                    (home / ".claude/flower-signature-error.json").unlink(missing_ok=True)
                     if self.direct is not None:
                         direct_binding.unlink(missing_ok=True)
                     if self.cold_history is not None:
@@ -688,13 +698,26 @@ class _Actor:
             if path == '/direct/ready':
                 self.direct.started.set()
                 return {}
+            if path == '/direct/turn':
+                return self.direct.authorize_turn(data)
+            if path.startswith('/transport/'):
+                return self.direct.transport(path, data)
+            if path in ('/direct/permit', '/direct/response') and self.direct.transport_bearer:
+                raise DirectRejected('293 的传输回执必须来自原进程')
             if path == '/direct/permit':
                 return self.direct.permit(data)
             if path == '/direct/response':
                 return self.direct.response(data)
             if path in ('/direct-chunk', '/direct-signed'):
                 return self.direct.observe(data, signed=path == '/direct-signed')
+            if path == '/failed' and self.direct.original_rejection is not None:
+                self.abort(self.direct.original_rejection)
+                return {}
+            if path == '/repair-history':
+                return self.direct.recovery(data)
             if path == '/end':
+                if self.direct.retry_history is not None:
+                    return {'repair': True}
                 self.direct.close_response(data)
         with self.changed:
             if self.dead.is_set():
@@ -856,6 +879,7 @@ class _Actor:
                 self.identity, self.reservation["session_id"], self.history,
                 [receipt_snapshot(b) for b in self.expected], _RECEIPT_SECONDS,
                 native=native, cc_fork_scope=getattr(self.claim, "cc_fork_scope", None),
+                cli_version=self.cli_version if self.direct else None,
                 agent_scope=(self.identity[:6] if self.reservation.get("agent_hint") else self.identity[:5])
                 if plan is not None and plan.native_cc and not self.reservation.get("agent_summary") else None,
             )
@@ -1550,7 +1574,7 @@ class _Reserved:
     @property
     def cli_version(self) -> str | None:
         """报告本轮实际交互进程的版本。@return 原生发送已开始时的 CLI 版本。"""
-        return self.actor.driver.cli_version if self.body_source == "interactive_cli" else None
+        return self.actor.cli_version if self.body_source == "interactive_cli" else None
 
     @property
     def session_origin(self) -> str | None:
@@ -1702,6 +1726,15 @@ class SessionDriver:
         self.sessions = {}
         self.background_agents = {}
         self.closed = False
+
+    def observed_cli_version(self):
+        """取得已启动的实际版本；两版并存时留给逐请求诊断。@return 版本或空。"""
+        with self.lock:
+            versions = {actor.cli_version for actor in self.sessions.values()
+                        if actor.process is not None and not actor.dead.is_set()}
+            if versions:
+                return versions.pop() if len(versions) == 1 else None
+            return getattr(self, 'last_started_cli', None)
 
     def ready(self):
         """检查账号受权启动能力。@return 已装配、获准且可以分配原版进程。"""
@@ -2140,6 +2173,7 @@ class SessionDriver:
         fork_origin = None
         signed_tool_models = {}
         session_scope = actor_key
+        receipt_cli = None
         receipt_group = None
         receipt_question = False
         # 新预留只能导入本次客户端正文，认领现有进程仍需网关发来的原组续轮许可。
@@ -2171,6 +2205,17 @@ class SessionDriver:
                         raise InputRejection("unsupported_parameter")
                     actor_key = candidate
                     break
+        if history_branch and not _receipt_question(messages[offered + 1:]):
+            # 网关重启后可把同一回执按公开历史重新导入。只沿已核实的父历史和工具组继承版本，
+            # 不改变该分支的进程归属、消费状态或准入。
+            proof = self.checkpoints.find(actor_key, for_fork=True)
+            if proof is not None:
+                try:
+                    tool_receipts(messages, proof[1], proof[2], input_format=input_format, checkpoint=True)
+                except ValueError:
+                    pass
+                else:
+                    receipt_cli = self.checkpoints.cli_version(actor_key, proof[4]) or '2.1.321'
         if receipt_question or history_branch:
             if receipt_group is not None:
                 parent_key, expected, revision = receipt_group
@@ -2530,6 +2575,11 @@ class SessionDriver:
                             actor_reservation = {**reservation, "session_id": AGENT_SESSION_PREFIX + str(branch_id)}
                         elif offer is not None:
                             actor_reservation = {**reservation, "session_id": AGENT_SESSION_PREFIX + str(uuid4())}
+                        if checkpoint is not None and self.direct_mode:
+                            # 升级前的直发回执由固定 321 产生；活进程本身已经冻结所选程序。
+                            receipt_cli = self.checkpoints.cli_version(actor_key, revision) or '2.1.321'
+                        if receipt_cli is not None and self.direct_mode:
+                            actor_reservation = {**actor_reservation, 'cli_version': receipt_cli}
                         actor = _Actor(
                             self,
                             actor_key,

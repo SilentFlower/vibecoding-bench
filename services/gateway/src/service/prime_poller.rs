@@ -874,6 +874,7 @@ impl PrimePollerService {
                     signature_repair: None,
                     agent_summary: false,
                     permission_classifier: false,
+                    cli_version: account.tui_cli_version,
                     pressure_reclaim_secs: self.settings_store.tui_pressure_reclaim_secs().await?,
                     oauth_file: account.auth_type == AccountAuthType::Oauth,
                     body_policy: TuiBodyPolicy::default(),
@@ -1419,6 +1420,7 @@ mod tests {
                 assert!(!req.headers().contains_key(TUI_BODY_POLICY));
                 if action == "tui-v2/prepare" {
                     assert_eq!(req.headers()[runtime_transport::TUI_DIRECT_HTTPS], "1");
+                    assert_eq!(req.headers()[runtime_transport::TUI_CLI_PREFERENCE], "2.1.293");
                     assert_eq!(req.headers()[runtime_transport::TUI_OAUTH_FILE], "1");
                 }
                 if action == "tui-v2/send" {
@@ -1430,6 +1432,7 @@ mod tests {
                     state.1.push(("prepare".into(), id));
                     return (StatusCode::NO_CONTENT, [("x-v3-tui-handoff-kind", "new"),
                         (runtime_transport::TUI_DIRECT_HTTPS, "1"), (runtime_transport::TUI_OAUTH_FILE, "1"),
+                        (runtime_transport::TUI_CLI_PREFERENCE, "2.1.293"),
                         (runtime_transport::TUI_MANAGED_OAUTH, "1")]).into_response();
                 }
                 assert!(body.is_empty());
@@ -1641,6 +1644,7 @@ mod tests {
             agy_disable_safety_filtering: false,
             agy_system_prompt_as_user_reminder: false,
             ignore_client_system_prompt: false,
+            tui_cli_version: Default::default(),
             tui_system_prompt_policy: Default::default(),
             id: 0,
             name: "Prime 测试账号".into(),

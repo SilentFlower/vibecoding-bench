@@ -155,10 +155,15 @@ async def main():
         assert len(fixture.writes) == before_edit, fixture.writes[before_edit:]
         await dialog.get_by_role('spinbutton', name='并发上限', exact=True).fill('4')
         await dialog.get_by_role('radio', name=re.compile('^交互运行时 V2')).click()
+        version = dialog.get_by_role('combobox', name='V2 新会话的 Claude Code 版本')
+        await expect(version).to_contain_text('2.1.293')
+        await version.click()
+        await page.get_by_role('option', name='2.1.321').click()
+        await expect(version).to_contain_text('2.1.321')
         await dialog.get_by_role('button', name='保存修改', exact=True).click()
         await expect(dialog).to_have_count(0)
         assert [write['body'] for write in fixture.writes[before_edit:]] == [
-            {'concurrency': 4}, {'request_backend': 'tui_v2', 'request_backend_revision': 0}]
+            {'concurrency': 4, 'tui_cli_version': '2.1.321'}, {'request_backend': 'tui_v2', 'request_backend_revision': 0}]
         await card.get_by_role('button', name='编辑', exact=True).click()
         await dialog.get_by_role('spinbutton', name='并发上限', exact=True).fill('6')
         await dialog.get_by_role('button', name='取消', exact=True).click()

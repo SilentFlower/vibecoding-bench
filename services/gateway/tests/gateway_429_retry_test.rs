@@ -40,6 +40,7 @@ async fn create_test_account(svc: &AccountService, email: &str, priority: i32) -
         agy_disable_safety_filtering: false,
         agy_system_prompt_as_user_reminder: false,
         ignore_client_system_prompt: false,
+        tui_cli_version: Default::default(),
         tui_system_prompt_policy: Default::default(),
         id: 0,
         name: "test".into(),

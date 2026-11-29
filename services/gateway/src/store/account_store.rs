@@ -382,6 +382,9 @@ impl AccountStore {
                 .try_get::<i32, _>("ignore_client_system_prompt")
                 .unwrap_or(0)
                 != 0,
+            tui_cli_version: row.try_get::<String, _>("tui_cli_version").ok()
+                .and_then(|value| serde_json::from_value(serde_json::Value::String(value)).ok())
+                .unwrap_or_default(),
             tui_system_prompt_policy: row
                 .try_get::<String, _>("tui_system_prompt_policy")
                 .ok()
@@ -517,8 +520,8 @@ impl AccountStore {
                 account_uuid, organization_uuid, subscription_type,
                 concurrency, priority, rpm_limit, auto_poll_usage,
                 allow_fast_mode, upstream_session_pool_enabled, upstream_session_pool_size, upstream_session_ttl_minutes,
-                upstream_session_refresh_policy, five_hour_usage_limit_percent, seven_day_usage_limit_percent, rate_limit_tier, request_backend, platform, agy_system_prompt_homoglyph_enabled, agy_gif_frames_enabled, agy_disable_safety_filtering, agy_system_prompt_as_user_reminder, ignore_client_system_prompt)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,{},{},{},$12,{},{},{},$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37)
+                upstream_session_refresh_policy, five_hour_usage_limit_percent, seven_day_usage_limit_percent, rate_limit_tier, request_backend, platform, agy_system_prompt_homoglyph_enabled, agy_gif_frames_enabled, agy_disable_safety_filtering, agy_system_prompt_as_user_reminder, ignore_client_system_prompt, tui_cli_version)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,{},{},{},$12,{},{},{},$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38)
             RETURNING id, CAST(created_at AS TEXT) AS created_at, CAST(updated_at AS TEXT) AS updated_at"#,
             self.ts(9),
             self.ts(10),
@@ -568,6 +571,7 @@ impl AccountStore {
             .bind(i32::from(a.agy_disable_safety_filtering))
             .bind(i32::from(a.agy_system_prompt_as_user_reminder))
             .bind(i32::from(a.ignore_client_system_prompt))
+            .bind(a.tui_cli_version.as_str())
             .fetch_all(&mut *transaction)
             .await?;
         let row = rows.first().ok_or(AppError::NotFound)?;
@@ -630,7 +634,8 @@ impl AccountStore {
                 upstream_session_refresh_policy=$23, five_hour_usage_limit_percent=$24,
                 seven_day_usage_limit_percent=$25, rate_limit_tier=$26, request_backend=$27, agy_system_prompt_homoglyph_enabled=$29, agy_gif_frames_enabled=$30, agy_disable_safety_filtering=$31, agy_system_prompt_as_user_reminder=$32,
                 tui_system_prompt_policy=COALESCE(NULLIF($33,''),tui_system_prompt_policy),
-                ignore_client_system_prompt=COALESCE(NULLIF($34,-1),ignore_client_system_prompt), updated_at={}
+                ignore_client_system_prompt=COALESCE(NULLIF($34,-1),ignore_client_system_prompt),
+                tui_cli_version=COALESCE(NULLIF($35,''),tui_cli_version), updated_at={}
             WHERE id=$28"#,
             self.ts(8),
             self.ts(9),
@@ -682,6 +687,7 @@ impl AccountStore {
                     .then(|| i32::from(a.ignore_client_system_prompt))
                     .unwrap_or(-1),
             )
+            .bind(prompt_fields.contains(&"tui_cli_version").then(|| a.tui_cli_version.as_str()).unwrap_or_default())
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -699,6 +705,7 @@ impl AccountStore {
                 "name" => Some(Some(account.name.clone())),
                 "proxy_url" => Some(Some(account.proxy_url.clone())),
                 "request_backend" => Some(Some(account.request_backend.clone())),
+                "tui_cli_version" => Some(Some(account.tui_cli_version.as_str().into())),
                 "tui_system_prompt_policy" => {
                     Some(Some(account.tui_system_prompt_policy.as_str().into()))
                 }
@@ -1413,7 +1420,7 @@ impl AccountStore {
 }
 
 // 将原生 JSON/时间列统一投影为文本，避免 SQLx Any 无法解码 PostgreSQL 类型。
-const ACCOUNT_COLS: &str = r#"id, platform, agy_system_prompt_homoglyph_enabled, agy_system_prompt_as_user_reminder, ignore_client_system_prompt, tui_system_prompt_policy, agy_gif_frames_enabled, agy_disable_safety_filtering, name, email, status, token, auth_type, access_token, refresh_token,
+const ACCOUNT_COLS: &str = r#"id, platform, agy_system_prompt_homoglyph_enabled, agy_system_prompt_as_user_reminder, ignore_client_system_prompt, tui_cli_version, tui_system_prompt_policy, agy_gif_frames_enabled, agy_disable_safety_filtering, name, email, status, token, auth_type, access_token, refresh_token,
     CAST(oauth_expires_at AS TEXT) AS oauth_expires_at,
     CAST(oauth_refreshed_at AS TEXT) AS oauth_refreshed_at, auth_error, proxy_url, device_id,
     CAST(canonical_env AS TEXT) AS canonical_env,

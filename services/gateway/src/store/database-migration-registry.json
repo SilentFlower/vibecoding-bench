@@ -163,6 +163,15 @@
       "predecessor": 17,
       "rollback_mode": "compatible",
       "version": 18
+    },
+    {
+      "checksum": "77034a85417ad8f046c3a77ecaeb6cc7c9b465d55bd691bf41bc0d2986555d68",
+      "engine": "sqlite",
+      "id": "gateway.tui-cli-version.19",
+      "kind": "schema",
+      "predecessor": 18,
+      "rollback_mode": "compatible",
+      "version": 19
     }
   ]
 }

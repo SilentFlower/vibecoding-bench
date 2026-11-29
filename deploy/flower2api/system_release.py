@@ -33,6 +33,7 @@ BENCH_SCHEMA_SOURCES = {
 RECEIPT_SCHEMA_SOURCE = 'orchestrator/tui_tool_receipts_schema.py'
 RECEIPT_SCHEMA_V1_CHECKSUM = '788a8c34215042c6f6ab1a48a32ae37a004bc9d71b062e026d4a67aa68daeaa3'
 GATEWAY_SCHEMA_SOURCES = {
+    'gateway.tui-cli-version.19': 'cc2api/src/store/tui_cli_version_schema.rs',
     'gateway.account-system-prompt.18': 'cc2api/src/store/account_system_prompt_schema.rs',
     'gateway.claude-legacy-retirement.17': 'cc2api/src/store/claude_legacy_retirement.rs',
     'gateway.tui-system-prompt.16': 'cc2api/src/store/tui_system_prompt_schema.rs',

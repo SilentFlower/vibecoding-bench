@@ -45,7 +45,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::error::AppError;
-use crate::model::account::{Account, AccountAuthType, TuiSystemPromptPolicy};
+use crate::model::account::{Account, AccountAuthType, TuiCliVersion, TuiSystemPromptPolicy};
 use crate::model::request_diagnostics::{ExecutionLocation, RequestLogMode};
 use crate::service::account::{AccountService, CredentialActivity};
 use crate::service::agy_contract::{
@@ -2132,6 +2132,7 @@ pub(super) struct TuiMessagesInput<'a> {
     pub native_cc: bool,
     pub agent_summary: bool,
     pub permission_classifier: bool,
+    pub cli_version: TuiCliVersion,
     pub pressure_reclaim_secs: u64,
     pub oauth_file: bool,
     pub body_policy: TuiBodyPolicy,
@@ -2166,6 +2167,7 @@ impl TuiBodyPolicy {
 
 pub(super) const TUI_BODY_POLICY: &str = "x-v3-tui-body-policy";
 pub(super) const TUI_PERMISSION_CLASSIFIER: &str = "x-v3-tui-permission-classifier";
+pub(super) const TUI_CLI_PREFERENCE: &str = "x-v3-tui-preferred-cli";
 pub(super) const TUI_PRESSURE_RECLAIM: &str = "x-v3-tui-pressure-reclaim-secs";
 pub(super) const TUI_INPUT_POLICY: &str = "x-v3-tui-input-policy";
 pub(super) const TUI_INPUT_FORMAT: &str = "x-v3-tui-input-format";
@@ -2603,6 +2605,7 @@ pub(super) async fn prepare_tui(
     if input.permission_classifier {
         prepare = prepare.header(TUI_PERMISSION_CLASSIFIER, "1");
     }
+    prepare = prepare.header(TUI_CLI_PREFERENCE, input.cli_version.as_str());
     prepare = prepare.header(TUI_PRESSURE_RECLAIM, input.pressure_reclaim_secs.to_string());
     let model_headers = tui_model_headers(input.headers, true)?;
     // 私有 HTTP 客户端会自动补 Accept；在此保留公开入口筛选后的真实缺省状态。
@@ -2670,7 +2673,9 @@ pub(super) async fn prepare_tui(
             }
             if direct_required
                 && (!reservation.oauth_file
-                    || !tui_projection_marker(response.headers(), TUI_DIRECT_HTTPS, "1"))
+                    || !tui_projection_marker(response.headers(), TUI_DIRECT_HTTPS, "1")
+                    || (input.cli_version == TuiCliVersion::V293
+                        && !tui_projection_marker(response.headers(), TUI_CLI_PREFERENCE, "2.1.293")))
             {
                 super::diagnostics::error_stage(TUI_DIRECT_UNAVAILABLE);
                 return Err(TuiV2Unavailable::DirectUnavailable.into_error());
@@ -6798,6 +6803,7 @@ mod tests {
                 signature_repair: None,
                 agent_summary: false,
                 permission_classifier: false,
+                cli_version: Default::default(),
                 pressure_reclaim_secs: 60,
                 oauth_file: false,
                 system_prompt_policy: TuiSystemPromptPolicy::Append,
@@ -6861,6 +6867,7 @@ mod tests {
                 }
                 if body.as_ref() != b"without-direct" {
                     reply.insert(TUI_DIRECT_HTTPS, HeaderValue::from_static("1"));
+                    reply.insert(TUI_CLI_PREFERENCE, HeaderValue::from_static("2.1.293"));
                 }
                 (StatusCode::NO_CONTENT, reply)
             }),
@@ -6901,6 +6908,7 @@ mod tests {
                 signature_repair: None,
                 agent_summary: false,
                 permission_classifier: false,
+                cli_version: Default::default(),
                 pressure_reclaim_secs: 60,
                 oauth_file: true,
                 system_prompt_policy: TuiSystemPromptPolicy::Append,
@@ -7028,6 +7036,7 @@ mod tests {
                 signature_repair: None,
                 agent_summary: false,
                 permission_classifier: false,
+                cli_version: Default::default(),
                 pressure_reclaim_secs: 60,
                 oauth_file: false,
                 system_prompt_policy: TuiSystemPromptPolicy::Append,
@@ -7044,6 +7053,7 @@ mod tests {
                 signature_repair: None,
                 agent_summary: false,
                 permission_classifier: false,
+                cli_version: Default::default(),
                 pressure_reclaim_secs: 60,
                 oauth_file: false,
                 system_prompt_policy: TuiSystemPromptPolicy::Append,
@@ -7061,6 +7071,7 @@ mod tests {
                 signature_repair: None,
                 agent_summary: false,
                 permission_classifier: false,
+                cli_version: Default::default(),
                 pressure_reclaim_secs: 60,
                 oauth_file: false,
                 system_prompt_policy: TuiSystemPromptPolicy::Append,

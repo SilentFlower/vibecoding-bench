@@ -57,7 +57,7 @@ export function register(on) {
     const { modelOptions, modelBetas } = await post($, 'begin', { turn: e.turnId, step: e.index, model: e.model })
     if (direct) directStep = { turn: e.turnId, step: e.index }
     // 提供方参数由引擎在组装时读取。下一步须用本轮原回执的参数，不能继承上一步的选择。
-    let originalOptions, originalBetas
+    let originalOptions, originalBetas, repairedOptions = false
     try {
       if (modelOptions) {
         originalOptions = await $.env.get('CLAUDE_CODE_EXTRA_BODY')
@@ -71,25 +71,59 @@ export function register(on) {
         const change = await $.env.set('ANTHROPIC_BETAS', [...new Set([...configured, ...modelBetas])].join(','))
         if (change?.deny) throw new Error('本轮原生能力与管理员设置冲突')
       }
-      const stream = next(e)
+      let stream = next(e), retrying = false
+      async function retryHistory() {
+        if (!direct || retrying) return false
+        const repair = await post($, 'repair-history', directStep)
+        let messages = repair.messages
+        if (typeof repair.part === 'string') {
+          const parts = [repair.part]
+          let offset = repair.next
+          while (Number.isSafeInteger(offset)) {
+            const more = await post($, 'repair-history', {...directStep, offset})
+            if (typeof more.part !== 'string' || (more.next !== null && more.next <= offset)) throw new Error('修复历史分段无效')
+            parts.push(more.part)
+            offset = more.next
+          }
+          messages = JSON.parse(parts.join(''))
+        }
+        if (!Array.isArray(messages)) return false
+        retrying = true
+        const current = await $.env.get('CLAUDE_CODE_EXTRA_BODY')
+        if (!modelOptions) originalOptions = current
+        repairedOptions = true
+        const change = await $.env.set('CLAUDE_CODE_EXTRA_BODY', JSON.stringify({...JSON.parse(current ?? '{}'), messages}))
+        if (change?.deny) throw new Error('管理员设置拒绝修复后的历史')
+        // 重新进入原版模型步骤。网络请求、账号权限和工具调用仍由 CLI 正常处理。
+        stream = next(e)
+        return true
+      }
       // 内层一见完整工具块就会等待客户端回执。先公开原生增量并读到同一步的真实用量，
       // 再把这一工具之后的原始分片按原序交给内层，避免两个终端互等结束事件。
       let pending = null
       let pendingUnits = 0
       for (;;) {
-        const item = await stream.next()
+        let item
+        try { item = await stream.next() }
+        catch (error) { if (await retryHistory()) continue; throw error }
         if (item.done) {
           const response = item.value
-          if (direct) directStep = null
-          await post($, 'end', { turn: e.turnId, step: e.index, reason: response.stopReason,
+          const ended = await post($, 'end', { turn: e.turnId, step: e.index, reason: response.stopReason,
             ...(direct ? { answer: response.answer, stopSequence: response.stopSequence } : {}),
             usage: response.usage, serverTools: response.serverToolUses?.length ?? 0 })
+          if (ended?.repair && await retryHistory()) continue
+          if (direct) directStep = null
           if (pending) for (const part of pending) yield part
           return item.value
         }
         const chunk = item.value
         if (direct && ['text', 'tool', 'input', 'thinking', 'stop'].includes(chunk.kind)) {
-          await post($, 'direct-chunk', { ...directStep, chunk })
+          const observed = await post($, 'direct-chunk', { ...directStep, chunk })
+          if (observed?.repair) {
+            await stream.return()
+            if (await retryHistory()) continue
+            throw new Error('签名恢复的原模型步骤已终止')
+          }
         }
         if (chunk.kind === 'tool' && !pending) pending = []
         if (pending) {
@@ -101,7 +135,7 @@ export function register(on) {
       }
     } finally {
       if (modelBetas?.length) await $.env.set('ANTHROPIC_BETAS', originalBetas)
-      if (modelOptions) await $.env.set('CLAUDE_CODE_EXTRA_BODY', originalOptions)
+      if (modelOptions || repairedOptions) await $.env.set('CLAUDE_CODE_EXTRA_BODY', originalOptions)
     }
   }).catch(async function* ($, e) {
     // 失败前如已提交，这里绝不再调用 next() 触发第二个模型请求。

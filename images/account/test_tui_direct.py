@@ -41,6 +41,44 @@ class DirectModelTests(TestCase):
         self.scope = {'turn': 'turn', 'step': 2}
         self.usage = {'input_tokens': 37, 'output_tokens': 19}
 
+    def test_293_transport_requires_current_managed_turn_and_one_matching_offer(self):
+        """核对就绪、核心步骤、实际模型正文和回包票据的共同归属。@return 无。"""
+        self.actor.cli_version = '2.1.293'
+        direct = DirectModel(self.actor)
+        direct.started.set()
+        with self.assertRaises(DirectRejected):
+            direct.transport('/transport/offer', self.offer)
+        direct.authorize_turn({'turn':'other','step':2})
+        with self.assertRaises(DirectRejected):
+            direct.transport('/transport/offer', self.offer)
+        direct.authorize_turn({'turn':'other','step':2,'close':True})
+        direct.authorize_turn(self.scope)
+        self.actor._main_request.return_value = False
+        with self.assertRaises(DirectRejected):
+            direct.transport('/transport/offer', self.offer)
+        self.actor._main_request.return_value = True
+        granted = direct.transport('/transport/offer', self.offer)
+        with self.assertRaises(DirectRejected):
+            direct.transport('/transport/offer', self.offer)
+        with self.assertRaises(DirectRejected):
+            direct.transport('/transport/status', {'ticket':'stale', 'status':200})
+        direct.authorize_turn({**self.scope, 'close':True})
+        with self.assertRaises(DirectRejected):
+            direct.transport('/transport/status', {**granted, 'status':200})
+
+    def test_repaired_history_pages_preserve_unicode_and_scope(self):
+        """大回执按同一步分段取回，错误步骤无法读到历史。@return 无。"""
+        self.direct.started.set()
+        self.direct.step = self.step
+        self.direct.retry_history = [{'role': 'user', 'content': '行🪷' * 180000}]
+        self.direct.history_text = json.dumps(self.direct.retry_history, ensure_ascii=False)
+        with self.assertRaises(DirectRejected):
+            self.direct.recovery({'turn': 'foreign', 'step': 2})
+        first = self.direct.recovery(self.scope)
+        second = self.direct.recovery({**self.scope, 'offset': first['next']})
+        self.assertIsNone(second['next'])
+        self.assertEqual(json.loads(first['part'] + second['part']), self.direct.retry_history)
+
     def test_cache_ttl_uses_only_this_native_response_and_its_total(self):
         """相同用量的旧响应或错误档案不能为本轮补分档。@return 无。"""
         direct = self.direct

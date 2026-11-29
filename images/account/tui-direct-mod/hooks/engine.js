@@ -15,11 +15,26 @@ async function post($, binding, action, payload) {
 
 /** 在正式托管策略中注册模型引擎的单次许可。@param on 官方 Mod 注册器。@return 无。 */
 export function register(on) {
+  let scopedBinding
   on('session.start', async ($, e, next) => {
     const result = await next(e)
     const path = await $.env.get('FLOWER_TUI_DIRECT_BINDING')
-    if (typeof path === 'string') await post($, JSON.parse(await $.fs.read(path)), 'ready', {})
+    if (typeof path === 'string') {
+      const binding = JSON.parse(await $.fs.read(path))
+      await post($, binding, 'ready', {})
+      if (binding.authorize_turn === true) scopedBinding = binding
+    }
     return result
+  })
+  on('turn.step', async function* ($, e, next) {
+    if (!scopedBinding) return yield* next(e)
+    if (e.agentId || next.origin?.plugin !== 'engine' || next.origin?.tier !== 'core') {
+      throw new Error('只允许原版 CLI 的主模型步骤申请账号传输')
+    }
+    const scope = {turn: e.turnId, step: e.index}
+    await post($, scopedBinding, 'turn', scope)
+    try { return yield* next(e) }
+    finally { await post($, scopedBinding, 'turn', {...scope, close: true}) }
   })
   on('http.fetch', async ($, e, next) => {
     const address = String(e.url ?? e.init?.url)

@@ -32,7 +32,7 @@ use crate::model::account::{
     Account, AccountAuthType, AccountStatus, CanonicalEnvData, CanonicalProcessData,
     CanonicalPromptEnvData, CliProcessImport, DEFAULT_UPSTREAM_SESSION_POOL_SIZE,
     DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY, DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
-    OAuthCredentialImport, TuiSystemPromptPolicy,
+    OAuthCredentialImport, TuiCliVersion, TuiSystemPromptPolicy,
 };
 use crate::model::api_token::{self, ApiToken};
 use crate::model::credential_ownership::CredentialOwnershipInput;
@@ -677,6 +677,9 @@ enum ClientSystemPromptPolicy {
 fn account_api_value(account: &Account) -> Value {
     let mut value = json!(account);
     if account.is_antigravity() {
+        if let Some(row) = value.as_object_mut() {
+            row.remove("tui_cli_version");
+        }
         let policy = if account.ignore_client_system_prompt {
             ClientSystemPromptPolicy::Ignore
         } else if account.agy_system_prompt_as_user_reminder {
@@ -717,6 +720,7 @@ struct CreateAccountRequest {
     proxy_url: Option<String>,
     proxy_id: Option<String>,
     proxy_revision: Option<String>,
+    tui_cli_version: Option<TuiCliVersion>,
     request_backend: Option<String>,
     account_uuid: Option<String>,
     organization_uuid: Option<String>,
@@ -1287,6 +1291,9 @@ async fn create_account(
     if platform != "antigravity" && req.agy_disable_safety_filtering == Some(true) {
         return Err(AppError::BadRequest("原生安全开关仅适用于 AGY 账号".into()));
     }
+    if platform == "antigravity" && req.tui_cli_version.is_some() {
+        return Err(AppError::BadRequest("V2 CLI 版本仅适用于 Claude 账号".into()));
+    }
     let backend = if platform == "antigravity" {
         "legacy".to_owned()
     } else {
@@ -1338,6 +1345,7 @@ async fn create_account(
             .unwrap_or(false),
         agy_system_prompt_as_user_reminder: agy_user_reminder,
         ignore_client_system_prompt: matches!(policy, Some(ClientSystemPromptPolicy::Ignore)),
+        tui_cli_version: req.tui_cli_version.unwrap_or_default(),
         tui_system_prompt_policy: Default::default(),
         agy_gif_frames_enabled: req.agy_gif_frames_enabled.unwrap_or_default(),
         agy_disable_safety_filtering: req.agy_disable_safety_filtering.unwrap_or_default(),
@@ -1751,12 +1759,21 @@ async fn update_account(
             .as_bool()
             .ok_or_else(|| AppError::BadRequest("同形体开关必须为布尔值".into()))?;
     }
+    let mut prompt_fields = prompt_fields.to_vec();
+    if let Some(version) = updates.get("tui_cli_version") {
+        if !existing.is_claude_code() {
+            return Err(AppError::BadRequest("V2 CLI 版本仅适用于 Claude 账号".into()));
+        }
+        existing.tui_cli_version = serde_json::from_value(version.clone())
+            .map_err(|_| AppError::BadRequest("V2 CLI 版本须为 2.1.293 或 2.1.321".into()))?;
+        prompt_fields.push("tui_cli_version");
+    }
     let mut option_fields: Vec<&str> = updates
         .as_object()
         .ok_or_else(|| AppError::BadRequest("账号更新必须是对象".into()))?
         .keys()
         .map(String::as_str)
-        .filter(|field| *field != "client_system_prompt_policy")
+        .filter(|field| !matches!(*field, "client_system_prompt_policy" | "tui_cli_version"))
         .chain(prompt_fields.iter().copied())
         .collect();
     if let Some(value) = updates.get("request_backend") {
@@ -1950,7 +1967,7 @@ async fn update_account(
                 if !prompt_fields.is_empty() {
                     state
                         .account_svc
-                        .update_account_options(&existing, prompt_fields)
+                        .update_account_options(&existing, &prompt_fields)
                         .await?;
                 }
                 existing = state.account_svc.get_account(id).await?;
@@ -2020,7 +2037,7 @@ async fn update_account(
     if runtime_update {
         state
             .account_svc
-            .update_account_with_system_prompt(&existing, prompt_fields)
+            .update_account_with_system_prompt(&existing, &prompt_fields)
             .await?;
     } else {
         state

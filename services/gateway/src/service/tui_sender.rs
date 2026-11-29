@@ -30,7 +30,7 @@ use crate::service::native_contract::parse_tui_pressure_reclaim_secs;
 use crate::service::gateway::is_passive_usage_header;
 use crate::service::native_capture::{TuiCaptureInput, tui_writer};
 use crate::service::native_signature_repair::{
-    SIGNATURE_ERROR_BODY_LIMIT, is_signature_rejection, wire::repair_body,
+    SIGNATURE_ERROR_BODY_LIMIT, is_signature_rejection, wire::repair_history,
 };
 use crate::service::request_body_codec::REQUEST_BODY_LIMIT;
 use crate::service::request_session::valid_id;
@@ -46,7 +46,7 @@ use crate::service::runtime_transport::{
     TUI_BODY_SOURCE, TUI_CAPTURE, TUI_CLI_INPUT_GUARD, TUI_CLI_SUBMISSION, TUI_CLI_VERSION, TUI_DIRECT_HTTPS,
     TUI_DIRECT_UNAVAILABLE, TUI_ERROR_SOURCE, TUI_INGRESS_CAPTURE, TUI_INSTRUCTION_LOCATION,
     TUI_MODEL_ACCEPT_OMITTED, TUI_MODEL_HEADER_POLICY,
-    TUI_PERMISSION_CLASSIFIER, TUI_PRESSURE_RECLAIM,
+    TUI_CLI_PREFERENCE, TUI_PERMISSION_CLASSIFIER, TUI_PRESSURE_RECLAIM,
     TUI_OPENING_USAGE_PLACEHOLDER, TUI_PREPARE_BIND, TUI_PREPARE_EXCHANGE, TUI_PREPARE_LEDGER,
     TUI_PROMPT_SUGGESTION, TUI_REPAIR_ATTEMPT, TUI_SEND_CLAIM, TUI_SENDER_CONFIG,
     TUI_SESSION_ORIGIN, TUI_SIGNATURE_REPAIR, TUI_SUBMISSION_LEDGER, TUI_SYSTEM_PROMPT_POLICY,
@@ -210,6 +210,7 @@ type Capture = (
 );
 
 struct SignatureOffer {
+    cli_version: Option<String>,
     source: &'static str,
     rejection: Vec<u8>,
     repaired: Vec<u8>,
@@ -664,6 +665,11 @@ impl TuiSender {
         request: Request,
     ) -> Result<Response, AppError> {
         let identity = Identity::decode(request.headers(), binding)?;
+        let mut versions = request.headers().get_all(TUI_CLI_PREFERENCE).iter();
+        let version = versions.next().map(|value| {
+            value.to_str().ok().filter(|v| matches!(*v, "2.1.293" | "2.1.321") && versions.next().is_none())
+                .map(str::to_owned).ok_or_else(invalid_identity)
+        }).transpose()?;
         let mut reclaim = request.headers().get_all(TUI_PRESSURE_RECLAIM).iter();
         let pressure_reclaim_secs = reclaim.next().map(|value| {
             if reclaim.next().is_some() {
@@ -833,6 +839,9 @@ impl TuiSender {
             let mut control = proof.clone();
             control["action"] = json!("prepare");
             control["reservation"] = json!(identity);
+            if let Some(version) = &version {
+                control["preferred_cli_version"] = json!(version);
+            }
             if permission_classifier {
                 control["reservation"]["permission_classifier"] = json!(true);
             }
@@ -886,6 +895,10 @@ impl TuiSender {
                 .await
                 .map_err(|_| unavailable())?;
             verify_reply(&reply, &proof).map_err(|_| unavailable())?;
+            if direct_required && version.as_deref() == Some("2.1.293")
+                && reply["cli_version_selection"].as_u64() != Some(1) {
+                return Err(unavailable());
+            }
             let cold = reply["native_cold_history_protocol"].as_u64() == Some(1);
             if cold && !managed_oauth {
                 return Err(unavailable());
@@ -902,7 +915,7 @@ impl TuiSender {
             } else {
                 CaptureMode::Off
             };
-            let signature_repair = signature_repair && !cold;
+            let signature_repair = signature_repair && (!cold || reply["direct_history_repair"].as_u64() == Some(1));
             let oauth_file = reply["oauth_file_protocol"].as_u64() == Some(1);
             if oauth_file && !offer_oauth_file {
                 return Err(unavailable());
@@ -1131,6 +1144,9 @@ impl TuiSender {
             response
                 .headers_mut()
                 .insert(TUI_OAUTH_FILE, HeaderValue::from_static("1"));
+        }
+        if direct_required && let Some(version) = version {
+            response.headers_mut().insert(TUI_CLI_PREFERENCE, HeaderValue::from_str(&version).expect("已校验版本"));
         }
         if signature_repair.is_some() {
             response
@@ -1384,7 +1400,7 @@ impl TuiSender {
         });
         let retry_capture = capture.as_ref().and_then(|(dir, input, account, _, _)| {
             signature_repair
-                .is_some()
+                .is_some_and(|_| matches!(capture_mode, CaptureMode::Provider))
                 .then(|| (dir.clone(), input.clone(), *account))
         });
         if capture.is_some() {
@@ -1474,6 +1490,7 @@ impl TuiSender {
             record.phase = Phase::RepairPending(permit);
         }
         let SignatureOffer {
+            cli_version,
             source,
             rejection,
             repaired,
@@ -1485,6 +1502,9 @@ impl TuiSender {
             rejection,
         )
             .into_response();
+        if let Some(version) = cli_version.and_then(|v| HeaderValue::from_str(&v).ok()) {
+            response.headers_mut().insert(TUI_CLI_VERSION, version);
+        }
         response
             .headers_mut()
             .insert(TUI_SIGNATURE_REPAIR, HeaderValue::from_static("pending"));
@@ -1962,7 +1982,7 @@ async fn read_initial_reply(
             return Err(source_error());
         }
         let raw = read_sized_field(connection, &head["body_len"], REQUEST_BODY_LIMIT).await?;
-        let updated = repair_body(&raw).filter(|body| body.len() <= REQUEST_BODY_LIMIT);
+        let updated = repair_history(&raw, head["direct_history_repair"].as_u64() == Some(1)).filter(|body| body.len() <= REQUEST_BODY_LIMIT);
         repaired = updated.is_some();
         write_repair_body(connection, updated.as_deref(), None).await?;
         head = read_json(connection).await?;
@@ -1993,9 +2013,10 @@ async fn read_initial_reply(
         .is_some();
     if !policy_refusal
         && is_signature_rejection(&rejection)
-        && let Some(repaired) = repair_body(&raw).filter(|body| body.len() <= REQUEST_BODY_LIMIT)
+        && let Some(repaired) = repair_history(&raw, head["direct_history_repair"].as_u64() == Some(1)).filter(|body| body.len() <= REQUEST_BODY_LIMIT)
     {
         return Ok(SourceReply::Signature(SignatureOffer {
+            cli_version: tui_status_cli_version(&head),
             source,
             rejection,
             repaired,

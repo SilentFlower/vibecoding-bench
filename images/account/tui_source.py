@@ -217,7 +217,7 @@ class AccountSource:
             "signature_repair_protocol": 1,
         }
         # 就绪检查已核对同一启动器选定的实际可执行文件。
-        if action == "status" and ready and (version := getattr(driver, "cli_version", None)):
+        if action == "status" and ready and (version := getattr(driver, "observed_cli_version", lambda: getattr(driver, "cli_version", None))()):
             state["cli_version"] = version
         receipt = hello.get("receipt") if action == "status" else None
         inspect = getattr(driver, "receipt_idle", None)
@@ -239,7 +239,8 @@ class AccountSource:
             state["oauth_file_protocol"] = 1
         if direct:
             state['direct_https_protocol'] = 1
-            for incompatible in ('signature_repair_protocol', 'upstream_session_protocol',
+            state['cli_version_selection'] = 1
+            for incompatible in ('upstream_session_protocol',
                                  'title_session_mapping_protocol', 'capture_http_protocol'):
                 state.pop(incompatible)
         _reply(writer, state)
@@ -257,6 +258,11 @@ class AccountSource:
             _reply(writer, {**state, 'error': 'oauth_file_required'})
             return
         reservation = prepared["reservation"]
+        if direct and "preferred_cli_version" in prepared:
+            version = prepared["preferred_cli_version"]
+            if version not in ("2.1.293", "2.1.321"):
+                return
+            reservation = {**reservation, "cli_version": version}
         if any(
             reservation[key] != proof[key]
             for key in ("account_id", "environment_id", "generation")
@@ -382,7 +388,10 @@ class AccountSource:
                     return
                 reply["native_cold_history_protocol"] = 1
                 reply.pop("capture_http_protocol", None)
-                reply.pop("signature_repair_protocol", None)
+                if direct:
+                    reply["direct_history_repair"] = 1
+                else:
+                    reply.pop("signature_repair_protocol", None)
                 if not direct:
                     reply["capture_cli_submission_protocol"] = 1
             if not oauth_file:
@@ -412,11 +421,11 @@ class AccountSource:
                 return
             if "oauth_file" in command:
                 return
-            if direct and any(key in command for key in ('signature_repair', 'upstream_session_id',
+            if direct and any(key in command for key in ('upstream_session_id',
                                                           'capture_http', 'capture_assembly', 'capture_cli_submission')):
                 return
             if cold and (
-                "signature_repair" in command or command.get("capture_http") is True
+                ("signature_repair" in command and not direct) or command.get("capture_http") is True
             ):
                 return
             if cold and "capture_assembly" in command:
@@ -476,6 +485,9 @@ class AccountSource:
         if remaining <= 0:
             return None
         fields = {"signature_repair": "known", "body_len": len(raw)}
+        if getattr(handle.actor, "direct", None) is not None:
+            fields["direct_history_repair"] = 1
+            fields["cli_version"] = handle.cli_version
         if error is not None:
             capture = getattr(handle, "capture", None)
             pairs = json_bytes(capture[0][0]) if capture and capture[0][1] == raw else b""
