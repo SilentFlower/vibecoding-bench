@@ -496,7 +496,7 @@ impl Output {
             && !self
                 .delivery
                 .as_ref()
-                .is_some_and(|d| d.completed_fork_answer())
+                .is_some_and(|d| d.completed_answer())
         {
             return Err(AppError::BadRequest(
                 "该工具组的回执已处理，请从上一条响应继续".into(),

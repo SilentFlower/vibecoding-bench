@@ -31,7 +31,8 @@ from tui_cache_policy import model_body
 from tui_capacity import TuiCapacity, TuiCapacityError
 from tui_cold_history import (
     ColdHistory, MCP_PREFIX, MCP_SERVER, SIGNED_THINKING_TYPES, equivalent_auto_tool_choices, tool_result_has_cache_marker,
-    direct_input_rejection, native_dialogue, tool_result_has_images, tool_result_has_text_blocks, tool_result_is_empty,
+    current_cache_markers, direct_input_rejection, native_dialogue, terminal_dialogue, tool_result_has_images,
+    tool_result_has_text_blocks, tool_result_is_empty,
 )
 from tui_direct import DirectModel, DirectRejected
 from tui_reconnect import ReceiptCheckpoints, digest
@@ -71,6 +72,7 @@ _AGENT_HANDOFF_SECONDS = 2.0
 _BACKGROUND_AGENT_LIMIT = 1024
 # 与网关保留的服务端会话命名空间一致，对外自报不能打开子代理私有工作区。
 AGENT_SESSION_PREFIX = "gateway-tools-"
+COMPACT_SESSION_PREFIX = AGENT_SESSION_PREFIX + "compact-"
 TITLE_SESSION_PREFIX = AGENT_SESSION_PREFIX + "title-"
 SUGGESTION_SESSION_PREFIX = AGENT_SESSION_PREFIX + "suggestion-"
 
@@ -817,10 +819,16 @@ class _Actor:
                 self.identity, self.reservation["session_id"], self.history,
                 [receipt_snapshot(b) for b in self.expected], _RECEIPT_SECONDS,
                 native=native, cc_fork_scope=getattr(self.claim, "cc_fork_scope", None),
-                agent_scope=self.identity[:6] if plan is not None and plan.native_cc
-                and self.reservation.get("agent_hint") and not self.reservation.get("agent_summary") else None,
+                agent_scope=(self.identity[:6] if self.reservation.get("agent_hint") else self.identity[:5])
+                if plan is not None and plan.native_cc and not self.reservation.get("agent_summary") else None,
             )
-            self.wait_until = time.monotonic() + _RECEIPT_SECONDS
+            tools = {block["name"] for block in self.expected if block["type"] == "tool_use"}
+            final_tools = {"StructuredOutput"}
+            if self.reservation.get("agent_hint"):
+                final_tools.add("SubagentHandback")
+            # 客户端消费终结工具后可以直接结束；短暂保留进程供即时错误回传，磁盘回执仍按原期恢复。
+            terminal = plan is not None and plan.native_cc and bool(tools) and tools <= final_tools
+            self.wait_until = time.monotonic() + (30 if terminal else _RECEIPT_SECONDS)
             for offer in self.agent_offers.values():
                 offer.until = self.wait_until
         self._publish(self.step.final)
@@ -1133,7 +1141,7 @@ class _Actor:
             if missing:
                 headers = {**headers, "anthropic-beta": ",".join(filter(None, (beta, *missing)))}
         raw, headers = provider_session(
-            raw, headers, self.identity[4].removeprefix(TITLE_SESSION_PREFIX).removeprefix(SUGGESTION_SESSION_PREFIX),
+            raw, headers, self.identity[4].removeprefix(TITLE_SESSION_PREFIX).removeprefix(SUGGESTION_SESSION_PREFIX).removeprefix(COMPACT_SESSION_PREFIX),
             handle.upstream_session_id,
         )
         handle.body_source = "account_sender"
@@ -1307,7 +1315,7 @@ def _fork_instruction(message):
     return None
 
 
-def _agent_receipt_question(replies):
+def _receipt_question(replies):
     # 只解释回执之外的用户文本。完全相同的回执、工具输出里的指令及系统通知仍走原路径。
     result = False
     for row in replies:
@@ -1426,8 +1434,17 @@ class _Reserved:
         if actor.direct is not None and actor.cold_history is not None and actor.cold_history.native_cc:
             self.direct_options.update(_native_provider_options(body, reservation.get("body_policy"), actor.cold_history.cache_ttl))
             self.model_betas = _native_model_betas(self.direct_options, self.model_headers)
-        elif not is_native and (choice := self.direct_options.get("tool_choice")) and choice["type"] == "tool":
-            self.direct_options["tool_choice"] = {**choice, "name": MCP_PREFIX + choice["name"]}
+        elif not is_native and actor.direct is not None and actor.cold_history is not None:
+            if (choice := self.direct_options.get("tool_choice")) and choice["type"] == "tool":
+                self.direct_options["tool_choice"] = {**choice, "name": MCP_PREFIX + choice["name"]}
+            # 终端会移除错误回执里的图片；仅这些需原位发送的输入使用冻结的业务消息。
+            messages = body["messages"]
+            if (current_cache_markers(messages) or any(row["role"] == "system" for row in messages)
+                    or messages[-1]["role"] == "assistant"
+                    or any(b["type"] == "tool_result" and b.get("is_error") and tool_result_has_images(b)
+                           for row in messages for b in _blocks(row))):
+                self.direct_options["messages"] = actor.cold_history.provider_messages(json.loads(raw)["messages"])
+                self.model_betas = _native_model_betas(self.direct_options, self.model_headers)
         if actor.direct is not None and actor.cold_history is not None:
             declarations = actor.cold_history.configured_tool_declarations()
             if declarations is not None:
@@ -1893,7 +1910,8 @@ class SessionDriver:
         if classifier:
             # 权限判定先于客户端执行工具。它使用独立进程，父轮继续持有原工具回执。
             actor_key = (*actor_key, "auto-mode-classifier")
-        side_query = summary or classifier
+        compaction = is_native and identity[4].startswith(COMPACT_SESSION_PREFIX)
+        side_query = summary or classifier or compaction
         policy = reservation.get("body_policy")
         # input_message 已归一顶层思考参数。直发按实际模型的原生计划校验该参数。
         native_body_policy = not policy or not (policy["sub2api"] or (policy["adaptive"] and not self.direct_mode))
@@ -1905,7 +1923,7 @@ class SessionDriver:
         fork_allowed = native_history_allowed or (self.managed_oauth and cc_fork)
         instruction = (
             _fork_instruction(messages[-1])
-            if not summary and not reservation["continuation_only"] and offered == len(messages) - 2
+            if not side_query and not reservation["continuation_only"] and offered == len(messages) - 2
             and offered >= 0 and agent_hint is None and (not is_native or cc_fork)
             else None
         )
@@ -1923,18 +1941,19 @@ class SessionDriver:
         fork_results = {}
         fork_origin = None
         signed_tool_models = {}
-        child_scope = actor_key
-        child_group = None
-        child_question = False
-        if (returned and is_native and input_format == "claude_code" and agent_hint is not None
-                and not summary and self.managed_oauth and reservation.get("receipt_fork_session_protocol") is True):
+        session_scope = actor_key
+        receipt_group = None
+        receipt_question = False
+        if (returned and is_native and input_format == "claude_code"
+                and not side_query and self.managed_oauth and reservation.get("receipt_fork_session_protocol") is True):
             previous = history_digest(messages[:offered])
-            child_question = not reservation["continuation_only"] and _agent_receipt_question(messages[offered + 1:])
-            child_group = self.checkpoints.agent_tool(child_scope, previous, [b["tool_use_id"] for b in returned],
-                                                      fork=child_question)
-            if child_group is not None:
-                actor_key = child_group[0]
-        if returned and fork_allowed:
+            receipt_question = not reservation["continuation_only"] and _receipt_question(messages[offered + 1:])
+            receipt_group = self.checkpoints.agent_tool(
+                session_scope, previous, [b["tool_use_id"] for b in returned], fork=receipt_question,
+            )
+            if receipt_group is not None:
+                actor_key = receipt_group[0]
+        if returned and fork_allowed and not side_query and receipt_group is None:
             # 有后续工具调用的分支沿当前回执所证明的历史定位自己的账号工作区。
             previous = history_digest(messages[:offered])
             for index in range(offered - 1, 0, -1):
@@ -1947,15 +1966,16 @@ class SessionDriver:
                         raise InputRejection("unsupported_parameter")
                     actor_key = candidate
                     break
-        if child_question:
-            if child_group is None:
+        if receipt_question:
+            if receipt_group is not None:
+                parent_key, expected, revision = receipt_group
+                fork_results = tool_receipts(messages, previous, expected, input_format=input_format, checkpoint=True,
+                                            calls_only=True)
+                fork_origin = (parent_key, revision)
+            elif agent_hint is not None:
                 raise SubagentBindingError("工具组不属于此子代理的原会话")
-            parent_key, expected, revision = child_group
-            fork_results = tool_receipts(messages, previous, expected, input_format=input_format, checkpoint=True,
-                                        calls_only=True)
-            fork_origin = (parent_key, revision)
             # 同一历史上的不同生成设置可以并发；后续工具按实际发行的工具组找回这里。
-            actor_key = (*child_scope, "receipt-fork", digest([history, _cc_fork_scope(body, reservation)]))
+            actor_key = (*session_scope, "receipt-fork", digest([history, _cc_fork_scope(body, reservation)]))
         elif instruction is not None:
             proof = self.checkpoints.find(actor_key, for_fork=True)
             if proof is None:
@@ -1995,7 +2015,7 @@ class SessionDriver:
                 raise InputRejection("unsupported_parameter")
             fork_origin = (actor_key, revision)
             actor_key = _fork_key(identity, messages)
-        elif not summary and (returned or reservation["continuation_only"]):
+        elif not side_query and (returned or reservation["continuation_only"]):
             if not returned:
                 raise ValueError("缺少原轮工具结果")
             tool_results_only = all(
@@ -2045,9 +2065,6 @@ class SessionDriver:
                         raise ValueError("原会话未准备接收该工具结果")
                     answers = tool_receipts(messages, actor.history, actor.expected,
                                             input_format=reservation.get("input_format"))
-                    if self.direct_mode and any(answer.get("is_error") is True and tool_result_has_images(answer)
-                                                for answer in answers.values()):
-                        raise InputRejection("direct_error_result_image_unsupported")
                     if actor.cold_history is not None and actor.cold_history.native_cc and not is_native:
                         raise InputRejection("unsupported_parameter")
                     if actor.cold_history is not None and not actor.cold_history.native_cc:
@@ -2116,7 +2133,17 @@ class SessionDriver:
                 if cold is None:
                     fork_results = {}
             else:
-                cold = ColdHistory.from_request(body, system_policy, cache_ttl=native_cache_ttl, read_history=reader,
+                launch_body = body
+                if self.direct_mode:
+                    dialogue = terminal_dialogue(messages)
+                    if dialogue is not None:
+                        if current_cache_markers(dialogue):
+                            last = dialogue[-1]
+                            blocks = [{k: v for k, v in block.items() if k != "cache_control"} if block["type"] == "text"
+                                      else block for block in _blocks(last)]
+                            dialogue = [*dialogue[:-1], {**last, "content": blocks}]
+                        launch_body = {**body, "messages": dialogue}
+                cold = ColdHistory.from_request(launch_body, system_policy, cache_ttl=native_cache_ttl, read_history=reader,
                                                 direct_options=direct_options)
         if self.direct_mode and cold is None:
             # 直接改用最后一句提示会遗失已验证的历史及内容属性。
@@ -2137,7 +2164,7 @@ class SessionDriver:
                     raise ValueError("原工具回执已被认领")
         launch_plan = recovery_history or cold
         prompt = launch_plan.submitted_prompt() if launch_plan is not None else prompt_text(messages)
-        fork_actor = actor_key != child_scope
+        fork_actor = actor_key != session_scope
         needs_offer = agent_hint is not None and not summary and not fork_actor
         with self.lock:
             if agent_hint is not None and not summary:

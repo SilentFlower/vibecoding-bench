@@ -724,7 +724,9 @@ class ColdHistoryTests(TestCase):
         self.assertFalse(plan.matches_history_tool_images(changed))
         changed_result["is_error"] = True
         self.assertFalse(plan.matches_history_tool_images(changed))
-        self.assertIsNone(ColdHistory.from_request(changed))
+        error_plan = ColdHistory.from_request(changed)
+        self.assertTrue(error_plan.matches_history_tool_images(changed))
+        self.assertEqual(error_plan.provider_messages(changed["messages"])[2], changed["messages"][2])
         changed_result["is_error"] = False
         changed_result["tool_use_id"] = "toolu_different"
         self.assertFalse(plan.matches_history_tool_images(changed))

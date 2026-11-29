@@ -16,9 +16,8 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "services/orchestrator"))
 from tui_capacity import TuiCapacity
-from tui_input_policy import InputRejection
 from tui_reconnect import ReceiptCheckpoints, digest
-from tui_session import SessionDriver, _cc_fork_scope, _install_mod, _receipt_request
+from tui_session import SessionDriver, _Actor, _cc_fork_scope, _install_mod, _receipt_request
 from tui_messages import (
     ModelResponseError,
     SubagentAmbiguousError,
@@ -37,6 +36,24 @@ from tui_messages import (
 
 class SessionTests(unittest.TestCase):
     """固定版结构化事件和账号内原生进程预留的回归。"""
+
+    def test_terminal_tools_release_the_worker_but_preserve_the_receipt(self):
+        """终结工具只占用短暂错误回传窗口，普通工具和原回执继续有效。@return 无。"""
+        for names, child, seconds in ((["StructuredOutput"], False, 30), (["SubagentHandback"], True, 30),
+                                      (["Read", "SubagentHandback"], True, 3600), (["Read"], False, 3600)):
+            with self.subTest(names=names, child=child):
+                actor = Mock()
+                actor.identity = (13, "env", 1, 4, "public", "child")
+                actor.reservation = {"session_id": "private", "agent_hint": "child" if child else None}
+                actor.agent_offers = {}
+                actor.step.reason = "tool_use"
+                actor.step.blocks = [{"type": "tool_use", "id": str(i), "name": name, "input": {}}
+                                     for i, name in enumerate(names)]
+                actor.cold_history.native_cc = True
+                with patch("tui_session.time.monotonic", return_value=100):
+                    _Actor._finish_step(actor)
+                self.assertEqual(actor.wait_until, 100 + seconds)
+                self.assertEqual(actor.driver.checkpoints.offer.call_args.args[4], 3600)
 
     def test_subagent_questions_can_use_older_tool_groups_with_their_own_history(self):
         """连续发工具和恢复进程后，同一子代理仍能按声明找到原分支。@return 无。"""
@@ -57,19 +74,16 @@ class SessionTests(unittest.TestCase):
                 store.offer(scope, "private0", "h0", old, 60)
                 self.assertEqual(store.agent_tool(scope, "h0", ["legacy"])[1], old)
 
-    def test_direct_prepares_supported_input_and_rejects_loss_before_reserving(self):
-        """拒绝会丢数据的原生输入时尚未占用进程，合法对照仍可准备。@return 无。"""
+    def test_direct_preserves_current_and_historical_cache_markers(self):
+        """当前和历史文本断点按原位保留在模型业务请求。@return 无。"""
         with closing(self._driver()) as driver:
             driver.managed_oauth = driver.direct_mode = True
             identity = {**self._identity("content-plan"), "native_cold_history": True}
             request = self._body()
             marked = {"type": "text", "text": "保留明确断点", "cache_control": {"type": "ephemeral"}}
             user = {"role": "user", "content": [marked]}
-            with self.assertRaises(InputRejection) as error:
-                driver.prepare(identity, encode({**request, "messages": [user]}))
-            self.assertEqual(error.exception.code, "direct_current_cache_unsupported")
-            self.assertTrue(driver.idle())
-            self.assertFalse(driver.waiters)
+            with closing(driver.prepare(identity, encode({**request, "messages": [user]}))) as handle:
+                self.assertEqual(handle.direct_options["messages"], [user])
             request.pop("max_tokens")
             request["messages"][:0] = [user, {"role": "assistant", "content": "已收到"}]
             with closing(driver.prepare(identity, encode(request))) as handle:

@@ -10,6 +10,7 @@ use crate::service::request_body_codec::REQUEST_BODY_LIMIT;
 use crate::service::request_session::hash_json;
 
 pub(super) const SERVER_SESSION_PREFIX: &str = "gateway-tools-";
+pub(super) const COMPACT_SESSION_PREFIX: &str = "gateway-tools-compact-";
 pub(super) const TITLE_SESSION_PREFIX: &str = "gateway-tools-title-";
 pub(super) const SUGGESTION_SESSION_PREFIX: &str = "gateway-tools-suggestion-";
 
@@ -18,6 +19,7 @@ pub(super) fn auxiliary_original_session(session: &str) -> Option<&str> {
     session
         .strip_prefix(TITLE_SESSION_PREFIX)
         .or_else(|| session.strip_prefix(SUGGESTION_SESSION_PREFIX))
+        .or_else(|| session.strip_prefix(COMPACT_SESSION_PREFIX))
 }
 
 /// 按最近一轮区分历史与回传。CLI 会在 user 工具回执后追加 system 上下文。
@@ -116,6 +118,25 @@ pub(super) fn agent_receipt_question(body: &Value) -> bool {
         }
     }
     question
+}
+
+/// 压缩使用当前公开历史生成摘要；历史中的工具回执并非本次操作的执行目标。
+/// @param body 已识别为官方客户端的正文。@return 最后一个用户指令是否为压缩。
+pub(super) fn is_compaction(body: &Value) -> bool {
+    let Some(row) = body["messages"].as_array().and_then(|rows| {
+        rows.iter().rev().find(|row| row["role"] != "system")
+    }) else {
+        return false;
+    };
+    let is_instruction = |text: &str| {
+        text.contains("Your task is to create a detailed summary of the conversation so far")
+            && text.contains("CRITICAL: Respond with TEXT ONLY")
+    };
+    row["role"] == "user"
+        && (row["content"].as_str().is_some_and(is_instruction)
+            || row["content"].as_array().is_some_and(|blocks| blocks.iter().any(|block| {
+                block["type"] == "text" && block["text"].as_str().is_some_and(is_instruction)
+            })))
 }
 
 fn nonempty(value: &Value) -> Option<&str> {
@@ -403,6 +424,15 @@ mod followup_shape_tests {
     use std::collections::BTreeSet;
 
     /// 真实 CC 可以在工具结果后追加 system 文本，同时保留首轮历史中的 system。
+    #[test]
+    fn compaction_is_a_user_instruction_even_after_an_old_result() {
+        let instruction = "CRITICAL: Respond with TEXT ONLY. Your task is to create a detailed summary of the conversation so far";
+        let make = |blocks| json!({"messages":[{"role":"user","content":blocks},{"role":"system","content":"context"}]});
+        let result = json!({"type":"tool_result","tool_use_id":"old","content":instruction});
+        assert!(!super::is_compaction(&make(json!([result]))));
+        assert!(super::is_compaction(&make(json!([result,{"type":"text","text":instruction}]))));
+    }
+
     #[test]
     fn agent_questions_keep_user_words_separate_from_tool_and_system_text() {
         let result = json!({"type":"tool_result","tool_use_id":"id","content":"再问一句"});

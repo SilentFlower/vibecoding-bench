@@ -88,7 +88,7 @@ use crate::service::tui_native_drain::{
 use crate::service::tui_reconnect::{self, BeforeHeaders, Reconnects, Reservation};
 use crate::service::tui_sender_response::RefusalProjectionFailure;
 use crate::service::tui_tool_history::{
-    self, SERVER_SESSION_PREFIX, SUGGESTION_SESSION_PREFIX, TITLE_SESSION_PREFIX,
+    self, COMPACT_SESSION_PREFIX, SERVER_SESSION_PREFIX, SUGGESTION_SESSION_PREFIX, TITLE_SESSION_PREFIX,
 };
 use crate::service::usage::{ReconnectUsage, UsageCapture};
 use crate::service::v3_scheduling::{RequestPhase, SchedulingRequest};
@@ -2384,22 +2384,6 @@ impl GatewayService {
             mock_cli_bg_status_classifier_response(&body_map)
         };
 
-        if path.starts_with("/v1/messages") {
-            let assistant_prefill_config = self.assistant_prefill_intercept_config.read().await;
-            if should_intercept_assistant_prefill(&body_map, &assistant_prefill_config) {
-                diagnostics::error_stage("request_policy");
-                let model = body_map
-                    .get("model")
-                    .and_then(|model| model.as_str())
-                    .unwrap_or_default();
-                warn!(
-                    "assistant prefill intercepted before upstream: model={} path={} client_type={:?}",
-                    model, path, client_type
-                );
-                return Ok(assistant_prefill_intercept_response(model));
-            }
-        }
-
         // 生成会话哈希
         let session_hash =
             crate::service::account::generate_session_hash(&ua, &body_map, client_type);
@@ -2436,12 +2420,15 @@ impl GatewayService {
                 Some(TITLE_SESSION_PREFIX)
             } else if is_tui_prompt_suggestion(&body_map) {
                 Some(SUGGESTION_SESSION_PREFIX)
+            } else if tui_tool_history::is_compaction(&body_map) {
+                Some(COMPACT_SESSION_PREFIX)
             } else {
                 None
             }
         } else {
             None
         };
+        let compaction = auxiliary_session_prefix == Some(COMPACT_SESSION_PREFIX);
         let native_title = auxiliary_session_prefix == Some(TITLE_SESSION_PREFIX);
         let tui_subagent = client_type == ClientType::ClaudeCode
             && runtime_transport::tui_agent_header(&native_header_map)
@@ -2488,7 +2475,7 @@ impl GatewayService {
             tui_cache_ttl,
             native_disabled_thinking.should_rewrite(&body_map),
         );
-        let reconnect_key = if summary.is_none()
+        let reconnect_key = if !compaction && summary.is_none()
             && method == "POST"
             && path == "/v1/messages"
             && runtime_transport::tui_runtime_configured()
@@ -2528,7 +2515,8 @@ impl GatewayService {
             && let (Some(key), Some(token), Some(session)) =
                 (reconnect_key.as_ref(), api_token, original_session)
             && !session.starts_with(SERVER_SESSION_PREFIX)
-            && (native_agent_fork || tui_tool_history::has_fork_instruction(&body_map))
+            && (native_agent_fork || cc_fork && tui_tool_history::agent_receipt_question(&body_map)
+                || tui_tool_history::has_fork_instruction(&body_map))
         {
             if (cc_fork || native_agent_fork)
                 && native_session_candidate(
@@ -2551,7 +2539,7 @@ impl GatewayService {
             Some(owner)
         } else if let Some(fork) = &fork {
             Some(fork.account)
-        } else if method == "POST"
+        } else if !compaction && method == "POST"
             && path == "/v1/messages"
             && runtime_transport::tui_runtime_configured()
             && let Some(principal) = api_token
@@ -2758,6 +2746,21 @@ impl GatewayService {
                 (account, None)
             };
             let selected_v2 = account.request_backend == TUI_V2;
+            if !selected_v2 && path.starts_with("/v1/messages") {
+                let assistant_prefill_config = self.assistant_prefill_intercept_config.read().await;
+                if should_intercept_assistant_prefill(&body_map, &assistant_prefill_config) {
+                    diagnostics::error_stage("request_policy");
+                    let model = body_map
+                        .get("model")
+                        .and_then(|model| model.as_str())
+                        .unwrap_or_default();
+                    warn!(
+                        "assistant prefill intercepted before upstream: model={} path={} client_type={:?}",
+                        model, path, client_type
+                    );
+                    return Ok(assistant_prefill_intercept_response(model));
+                }
+            }
             if selected_v2 && !messages_request && !metadata_request {
                 return Err(unsupported_tui_generation_endpoint());
             }

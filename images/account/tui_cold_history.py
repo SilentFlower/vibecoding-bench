@@ -81,19 +81,34 @@ def _native_system_row(row):
                and isinstance(block.get("text"), str) for block in _blocks(row))
 
 
-def native_dialogue(body):
-    """只为内层终端提取可导入的对话，出站沿用完整消息。@param body 已核验的原生正文。@return 有效对话或空。"""
-    if (body.keys() - NATIVE_PROVIDER_FIELDS - {"model", "stream", "system", "metadata", "mcp_servers"}
-            or not _native_tool_declarations(body.get("tools", []))):
-        return None
+def terminal_dialogue(messages):
+    """为本机终端提供启动输入。@param messages 客户端原消息。@return 本机对话投影或空。"""
     dialogue = []
-    for row in body["messages"]:
+    for row in messages:
         if row["role"] == "system":
             if not _native_system_row(row):
                 return None
         else:
             dialogue.append(row)
+    if dialogue and dialogue[-1]["role"] == "assistant" and all(_history_text(b) for b in _blocks(dialogue[-1])):
+        # 终端需要用户输入才能发起模型步骤；真正的提供方请求仍以客户端原 assistant 结尾。
+        dialogue.append({"role": "user", "content": RESUME_PROMPT})
     return dialogue if dialogue and dialogue[-1]["role"] == "user" else None
+
+
+def current_cache_markers(messages):
+    """识别当前用户文本上的缓存断点。@param messages 客户端消息。@return 是否有可保真的原位标记。"""
+    return messages[-1]["role"] == "user" and any(
+        block["type"] == "text" and _history_text(block) and "cache_control" in block for block in _blocks(messages[-1])
+    )
+
+
+def native_dialogue(body):
+    """只为内层终端提取可导入的对话，出站沿用完整消息。@param body 已核验的原生正文。@return 有效对话或空。"""
+    if (body.keys() - NATIVE_PROVIDER_FIELDS - {"model", "stream", "system", "metadata", "mcp_servers"}
+            or not _native_tool_declarations(body.get("tools", []))):
+        return None
+    return terminal_dialogue(body["messages"])
 
 
 def _jpeg_dimensions(data):
@@ -326,8 +341,7 @@ def _closed_history(rows, *, result_types=(str,), signed_rows=(), native_cc=Fals
                     and isinstance(block.get("tool_use_id"), str)
                     and block["tool_use_id"] not in results
                     and (isinstance(block.get("content", ""), str if "cache_control" in block else result_types)
-                         # 固定 CLI 会移除错误工具结果中的图像，并将原文本块合并。
-                         or _result_blocks(block.get("content"), allow_images=not block.get("is_error", False)))
+                         or _result_blocks(block.get("content"), allow_images=True))
                     and type(block.get("is_error", False)) is bool):
                 results.add(block["tool_use_id"])
             else:
@@ -348,10 +362,6 @@ def direct_input_rejection(messages, *, native_cc):
     """
     if any(row["role"] == "system" and (not native_cc or not _native_system_row(row)) for row in messages):
         return "direct_message_system_unsupported"
-    for row in messages:
-        if any(block["type"] == "tool_result" and block.get("is_error") is True
-               and tool_result_has_images(block) for block in _blocks(row)):
-            return "direct_error_result_image_unsupported"
     current = _blocks(messages[-1])
     if not native_cc and any(block["type"] == "text" and "cache_control" in block for block in current):
         return "direct_current_cache_unsupported"
@@ -531,6 +541,21 @@ class ColdHistory:
         return cls.from_request(request, "replace", cache_ttl=cache_ttl, read_history=read_history,
                                 direct_options=direct_options, native_cc=True)
 
+    def provider_messages(self, messages):
+        """组装普通 API 需逐块保留的模型消息。@param messages 生效缓存策略下的原文。@return 模型角色及内容。"""
+        result = []
+        reminder = self.system_policy == "user_reminder" and bool(self.system)
+        for row in messages:
+            blocks = _blocks(row)
+            if row["role"] == "assistant" and any(b["type"] == "tool_use" for b in blocks):
+                blocks = [{**b, "name": MCP_PREFIX + b["name"]} if b["type"] == "tool_use" else b for b in blocks]
+                row = {**row, "content": blocks}
+            if reminder and row["role"] == "user" and all(b["type"] != "tool_result" for b in blocks):
+                row = {**row, "content": [*blocks, {"type": "text", "text": self._reminder()}]}
+                reminder = False
+            result.append(row)
+        return result
+
     def system_argument(self):
         """选择原生 CLI 提示词文件选项。@return 参数和文件正文，或缺省值。"""
         if self.system_policy == "replace" and self.system is not None:
@@ -701,9 +726,9 @@ class ColdHistory:
                             return None
                         receipt_calls.append(block)
             if role == "user":
-                # 原生历史会保留成功结果的内嵌图文。CLI 会剥掉错误结果的图片。
+                # 只接纳可直接嵌入的图片；模型按原回执读取错误标志和图文序列。
                 if any(block["type"] == "tool_result" and tool_result_has_images(block)
-                       and not _result_blocks(block["content"], allow_images=not block.get("is_error", False))
+                       and not _result_blocks(block["content"], allow_images=True)
                        for block in content):
                     return None
             if history and history[-1]["role"] == role:

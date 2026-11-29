@@ -43,15 +43,14 @@ pub(super) struct Delivery {
     id: String,
     marker: String,
     open: String,
-    fork: bool,
     next_tools: OnceLock<String>,
     pub(super) verified: AtomicBool,
 }
 
 impl Delivery {
-    /// 相同分支的完整纯回复可以直接重读。@return 是否已确认结束且未产生下一组工具。
-    pub(super) fn completed_fork_answer(&self) -> bool {
-        self.fork && self.verified.load(Ordering::Acquire) && self.next_tools.get().is_none()
+    /// 相同请求的完整纯回复可以直接重读。@return 是否已确认结束且未产生下一组工具。
+    pub(super) fn completed_answer(&self) -> bool {
+        self.verified.load(Ordering::Acquire) && self.next_tools.get().is_none()
     }
 
     /// 续轮已经产生下一组工具时核对它仍在等待客户端。@return 是否仍可重交此次回复。
@@ -998,7 +997,6 @@ impl NativeTurn {
             marker,
             open: self.open_tools(),
             verified: AtomicBool::new(false),
-            fork: self.fork,
             next_tools: OnceLock::new(),
         });
         self.delivery = Some(delivery.clone());
@@ -1425,7 +1423,6 @@ mod tests {
             id: "slow".into(),
             marker: "marker".into(),
             open: "!tools".into(),
-            fork: false,
             next_tools: Default::default(),
             verified: true.into(),
         });
@@ -1485,7 +1482,6 @@ mod tests {
                 id: "turn".into(),
                 marker: "marker".into(),
                 open: "!tools".into(),
-                fork: false,
                 next_tools: Default::default(),
                 verified: (!cancel).into(),
             });
