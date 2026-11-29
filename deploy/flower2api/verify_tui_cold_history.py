@@ -15,7 +15,7 @@ from itertools import groupby
 import json
 import os
 from pathlib import Path
-from re import fullmatch
+from re import findall, fullmatch
 from secrets import token_hex
 from shutil import copy2, copytree
 from signal import SIGKILL
@@ -5341,7 +5341,8 @@ def verify_ignore_system_prompt(manage, token, identifier, received, *, default)
     active, _ = post("supplied", {**body, "system": system_marker})
     assert system_marker in json.dumps(active["system"], ensure_ascii=False)
     saved = manage("PUT", path, {"client_system_prompt_policy": "ignore"})
-    assert saved["client_system_prompt_policy"] == manage("GET", path)["client_system_prompt_policy"] == "ignore"
+    detail = manage("GET", path)
+    assert saved["client_system_prompt_policy"] == detail["client_system_prompt_policy"] == "ignore"
     listed, = [row for row in manage("GET", "accounts")["data"] if row["id"] == identifier]
     assert listed["client_system_prompt_policy"] == "ignore"
     candidate, _ = post("ignored", {**body, "system": [{"type": "text", "text": system_marker}]})
@@ -5403,8 +5404,19 @@ def verify_ignore_system_prompt(manage, token, identifier, received, *, default)
         assert question in encoded_wire
         assert system_marker not in encoded_wire and row_marker not in encoded_wire
     assert manage("PUT", path, {"client_system_prompt_policy": default})["client_system_prompt_policy"] == default
-    return {"management_policy": saved["client_system_prompt_policy"], "default_policy": default,
-            "client_tool_id": tool["id"], "receipt_preserved": True, "cases": evidence}
+    result = {"management_policy": saved["client_system_prompt_policy"], "default_policy": default,
+              "client_tool_id": tool["id"], "receipt_preserved": True, "cases": evidence}
+    if default == "append":
+        # 以 HTTPS 实收的内层计费段核对列表版本，夹具的完整 CLI 入站仍使用 293。
+        (version,) = findall(r"\bcc_version=([0-9]+\.[0-9]+\.[0-9]+)\.", cli["system"][0]["text"])
+        assert listed["request_backend"] == detail["request_backend"] == "tui_v2"
+        key = "tui_v2_cli_version"
+        assert listed[key] == detail[key] == saved[key] == version
+        result["runtime_version"] = {"list": {"request_backend": listed["request_backend"], key: listed[key]},
+                                     "detail": detail[key], "egress": version, "ingress": "2.1.293"}
+    else:
+        assert "tui_v2_cli_version" not in listed
+    return result
 
 
 def verify_v1_prompt_policy(token, received, model_betas):

@@ -39,7 +39,8 @@ use crate::service::runtime_transport::{
     TUI_JSON_PROJECTION_V1, TUI_MANAGED_OAUTH, TUI_OAUTH_FILE, TUI_OAUTH_FILE_LIMIT,
     TUI_SSE_PROJECTION_HEADER, TUI_SSE_PROJECTION_V1, TUI_UPSTREAM_SESSION, TUI_V2_STATUS_PROTOCOL,
     TransportBinding, TuiBodyPolicy, TuiOAuthFile, now_ms, request_budget, tui_delegates_json,
-    tui_input_rejection, tui_model_headers, tui_projection_marker, valid_tui_account_token,
+    tui_input_rejection, tui_model_headers, tui_projection_marker, tui_status_cli_version,
+    valid_tui_account_token,
 };
 use crate::service::runtime_transport::{
     TUI_BODY_SOURCE, TUI_CAPTURE, TUI_CLI_INPUT_GUARD, TUI_CLI_SUBMISSION, TUI_DIRECT_HTTPS,
@@ -49,7 +50,7 @@ use crate::service::runtime_transport::{
     TUI_OPENING_USAGE_PLACEHOLDER, TUI_PREPARE_BIND, TUI_PREPARE_EXCHANGE, TUI_PREPARE_LEDGER,
     TUI_PROMPT_SUGGESTION, TUI_REPAIR_ATTEMPT, TUI_SEND_CLAIM, TUI_SENDER_CONFIG,
     TUI_SESSION_ORIGIN, TUI_SIGNATURE_REPAIR, TUI_SUBMISSION_LEDGER, TUI_SYSTEM_PROMPT_POLICY,
-    TUI_TITLE_SESSION_MAPPING, TUI_WORKSPACE_BIND, TuiReceiptProbe, TuiV2Unavailable,
+    TUI_TITLE_SESSION_MAPPING, TUI_WORKSPACE_BIND, TuiReceiptProbe, TuiSenderStatus, TuiV2Unavailable,
 };
 use crate::service::session_policy_block;
 use crate::service::tui_sender_response;
@@ -440,6 +441,7 @@ struct VerifiedSource {
     proof: Value,
     idle: bool,
     receipt_idle: Option<bool>,
+    cli_version: Option<String>,
     model_headers: bool,
     model_header_policy: bool,
     capture_http: bool,
@@ -482,6 +484,7 @@ async fn verify_source(
         proof,
         idle,
         receipt_idle: reply["receipt_idle"].as_bool(),
+        cli_version: tui_status_cli_version(&reply),
         capture_http: reply["capture_http_protocol"].as_u64() == Some(1),
         model_headers: reply["model_headers_protocol"].as_u64() == Some(1),
         model_header_policy: reply["model_header_policy_protocol"].as_u64() == Some(1),
@@ -519,13 +522,13 @@ impl TuiSender {
     }
 
     /// 探测受授权的本机事件源。@param binding 已鉴权账号。@param config 私有源配置。
-    /// @param receipt 可选的原回执会话。@return 当前源可验证的账号及单轮空闲状态。
+    /// @param receipt 可选的原回执会话。@return 当前源已核验的版本、能力和空闲状态。
     pub(super) async fn status(
         &self,
         binding: &TransportBinding,
         config: Option<&Value>,
         receipt: Option<&TuiReceiptProbe>,
-    ) -> Result<(bool, Option<bool>, bool, bool, bool), TuiV2Unavailable> {
+    ) -> Result<TuiSenderStatus, TuiV2Unavailable> {
         setting(config).map_err(|_| TuiV2Unavailable::ReadinessConfig)?;
         let deadline = Instant::now() + Duration::from_secs(1);
         timeout_at(
@@ -548,13 +551,14 @@ impl TuiSender {
         .map_err(|_| TuiV2Unavailable::ReadinessSource)?
         .map_err(|_| TuiV2Unavailable::ReadinessSource)?;
         let inactive = self.active() == 0;
-        Ok((
-            source.idle && inactive,
-            source.receipt_idle.map(|idle| idle && inactive),
-            source.agent_summary,
-            source.managed_oauth && source.system_prompt_policy,
-            source.managed_oauth && source.oauth_file && source.direct_https,
-        ))
+        Ok(TuiSenderStatus {
+            idle: source.idle && inactive,
+            receipt_idle: source.receipt_idle.map(|idle| idle && inactive),
+            agent_summary: source.agent_summary,
+            system_prompt_policy: source.managed_oauth && source.system_prompt_policy,
+            direct_https: source.managed_oauth && source.oauth_file && source.direct_https,
+            cli_version: source.cli_version,
+        })
     }
 
     fn reserve(
@@ -3155,10 +3159,19 @@ mod tests {
                 reply["idle"] = json!(false);
                 reply["agent_summary_protocol"] = json!(1);
                 reply["receipt_idle"] = json!(true);
+                reply["cli_version"] = json!("2.1.321");
                 write_json(&mut socket, &reply).await.unwrap();
             }
         );
-        assert_eq!(status, Ok((false, Some(true), true, false, false)));
+        assert_eq!(
+            status,
+            Ok(TuiSenderStatus {
+                receipt_idle: Some(true),
+                agent_summary: true,
+                cli_version: Some("2.1.321".into()),
+                ..TuiSenderStatus::default()
+            })
+        );
     }
 
     #[tokio::test]
@@ -3175,7 +3188,13 @@ mod tests {
                 write_json(&mut socket, &reply).await.unwrap();
             }
         );
-        assert_eq!(idle, Ok((true, None, false, false, false)));
+        assert_eq!(
+            idle,
+            Ok(TuiSenderStatus {
+                idle: true,
+                ..TuiSenderStatus::default()
+            })
+        );
         let mut identity = source.identity();
         identity.continuation_only = true;
         let (prepared, mut socket) = tokio::join!(source.prepare(&identity, body), async {

@@ -1582,7 +1582,17 @@ async function copyText(text: string) {
           <NoticeStrip v-if="a.v3_scheduling_error" tone="warning" class="account-strip-text">{{ a.v3_scheduling_error }}，调度观测待更新。</NoticeStrip>
           <p v-if="a.credential_ownership" class="account-note" role="status">{{ a.credential_ownership.phase === 'ready' ? (a.credential_ownership.owner === 'local' ? '本地管理凭据 · 网关已暂停' : '网关管理凭据') : (a.credential_ownership.phase === 'reauth' ? '重新授权中 · 上游活动暂停' : '凭据交接待确认 · 请在账号环境页对账') }}</p>
           <EntityBlock v-if="!a.platform || a.platform === 'claude_code' || a.platform === 'antigravity'" class="account-routing">
-            <div><span>转发方式</span><strong><template v-if="a.platform === 'antigravity'">原生运行时 <small v-if="agyVersion(a)">Antigravity {{ agyVersion(a) }}</small></template><template v-else>{{ backendName(a.request_backend) }}<small v-if="a.request_backend === 'native293'">Claude Code 2.1.293</small></template></strong></div>
+            <div>
+              <span>转发方式</span>
+              <strong>
+                <template v-if="a.platform === 'antigravity'">原生运行时 <small v-if="agyVersion(a)">Antigravity {{ agyVersion(a) }}</small></template>
+                <template v-else>
+                  {{ backendName(a.request_backend) }}
+                  <small v-if="a.request_backend === 'native293'">Claude Code 2.1.293</small>
+                  <small v-else-if="a.request_backend === 'tui_v2' && a.tui_v2_cli_version?.trim()" class="account-routing-v2-version">Claude Code {{ a.tui_v2_cli_version.trim() }}</small>
+                </template>
+              </strong>
+            </div>
             <button type="button" @click="openScheduling(a)">
               <span>调度优先级</span><strong>{{ a.priority }}<ArrowRight :size="14" /></strong>
               <Badge :variant="a.v3_scheduling ? 'default' : 'secondary'" class="account-score">{{ activeSchedulingScore(a) }}</Badge>

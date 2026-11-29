@@ -1113,12 +1113,34 @@ impl TuiReceiptProbe {
     }
 }
 
+/// 受信 V2 发送器的状态能力与已选内层版本。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct TuiSenderStatus {
+    pub(super) idle: bool,
+    pub(super) receipt_idle: Option<bool>,
+    pub(super) agent_summary: bool,
+    pub(super) system_prompt_policy: bool,
+    pub(super) direct_https: bool,
+    pub(super) cli_version: Option<String>,
+}
+
+/// 读取状态帧专用的 CLI 版本字段。@param status 已核验状态帧。@return 已报告的官方版本号。
+pub(super) fn tui_status_cli_version(status: &Value) -> Option<String> {
+    static VERSION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\A[0-9]{1,9}(?:\.[0-9]{1,9}){2}\z").expect("固定 CLI 版本格式")
+    });
+    status["cli_version"]
+        .as_str()
+        .filter(|value| VERSION.is_match(value))
+        .map(str::to_owned)
+}
+
 async fn tui_status(
     client: &Client,
     binding: &TransportBinding,
     fixture: bool,
     probe: Option<&TuiReceiptProbe>,
-) -> Result<(bool, bool, bool, bool), TuiV2Unavailable> {
+) -> Result<TuiSenderStatus, TuiV2Unavailable> {
     let mut request = client
         .get(format!(
             "{}/internal/status",
@@ -1147,22 +1169,24 @@ async fn tui_status(
         .await
         .map_err(|_| TuiV2Unavailable::ReadinessUnverified)?;
     let idle = tui_status_snapshot(binding, &status, fixture)?;
-    let summary = status["tui_v2"]["agent_summary_protocol"] == 1;
-    let system_prompt_policy = status["tui_v2"]["client_system_prompt_policy_protocol"] == 1;
-    let direct_https = !fixture && status["tui_v2"]["direct_https_protocol"] == 1;
-    if probe.is_some() {
+    let tui = &status["tui_v2"];
+    let receipt_idle = if probe.is_some() {
         if !fixture && status["evidence_ok"] != true {
             return Err(TuiV2Unavailable::ReadinessUnverified);
         }
         // 旧 sender 没有逐轮报告，只有完全空闲才能证明原轮已退出。
-        return Ok((
-            status["tui_v2"]["receipt_idle"].as_bool().unwrap_or(idle),
-            summary,
-            system_prompt_policy,
-            direct_https,
-        ));
-    }
-    Ok((idle, summary, system_prompt_policy, direct_https))
+        tui["receipt_idle"].as_bool()
+    } else {
+        None
+    };
+    Ok(TuiSenderStatus {
+        idle: receipt_idle.unwrap_or(idle),
+        receipt_idle,
+        agent_summary: tui["agent_summary_protocol"] == 1,
+        system_prompt_policy: tui["client_system_prompt_policy_protocol"] == 1,
+        direct_https: !fixture && tui["direct_https_protocol"] == 1,
+        cli_version: tui_status_cli_version(tui),
+    })
 }
 
 fn tui_status_snapshot(
@@ -1270,13 +1294,13 @@ async fn probe_tui_account(
             predecessors,
             ..
         } = tui_transport(account, None, registered, false).await?;
-        let (idle, _, system_prompt_policy, direct_https) =
-            tui_status(&client, &binding, fixture, probe).await?;
+        let status = tui_status(&client, &binding, fixture, probe).await?;
         Ok(TuiBindingStatus {
             key: tui_sender_key(&binding, fixture),
-            idle,
-            system_prompt_policy,
-            direct_https,
+            idle: status.idle,
+            system_prompt_policy: status.system_prompt_policy,
+            direct_https: status.direct_https,
+            cli_version: status.cli_version,
             predecessors,
         })
     })
@@ -1299,6 +1323,7 @@ pub(super) struct TuiBindingStatus {
     pub(super) idle: bool,
     pub(super) system_prompt_policy: bool,
     pub(super) direct_https: bool,
+    pub(super) cli_version: Option<String>,
     predecessors: Vec<String>,
 }
 
@@ -1447,6 +1472,7 @@ pub(super) async fn tui_switch_status(account: &Account) -> Result<TuiBindingSta
         idle: sender.idle,
         system_prompt_policy: sender.system_prompt_policy,
         direct_https: sender.direct_https,
+        cli_version: sender.cli_version,
         predecessors: sender.predecessors,
     })
 }
@@ -1574,6 +1600,7 @@ pub(super) struct TuiReadySender {
     agent_summary: bool,
     system_prompt_policy: bool,
     direct_https: bool,
+    cli_version: Option<String>,
     direct_required: bool,
     predecessors: Vec<String>,
     tui_oauth_profile: Option<Map<String, Value>>,
@@ -1615,7 +1642,7 @@ pub(super) async fn ready_tui_sender(
     let budget = deadline
         .checked_duration_since(Instant::now())
         .ok_or_else(deadline_reached)?;
-    let (transport, (idle, agent_summary, system_prompt_policy, direct_https)) = timeout(budget, async {
+    let (transport, status) = timeout(budget, async {
         let transport = tui_transport(account, wake.then_some(budget), registered, true).await?;
         if registered.is_none()
             && !transport.fixture
@@ -1624,17 +1651,17 @@ pub(super) async fn ready_tui_sender(
             // 滚动更新的旧本机绑定仍可被发现。仅已登记回执可以继续使用该发行的发送器。
             return Err(TuiV2Unavailable::BindingUnverified);
         }
-        let (idle, agent_summary, system_prompt_policy, direct_https) = tui_status(
+        let status = tui_status(
             &transport.client,
             &transport.binding,
             transport.fixture,
             None,
         )
         .await?;
-        if !transport.fixture && !direct_https {
+        if !transport.fixture && !status.direct_https {
             return Err(TuiV2Unavailable::DirectUnavailable);
         }
-        Ok((transport, (idle, agent_summary, system_prompt_policy, direct_https)))
+        Ok((transport, status))
     })
     .await
     .map_err(|_| deadline_reached())?
@@ -1655,10 +1682,11 @@ pub(super) async fn ready_tui_sender(
         client,
         binding,
         key,
-        idle,
-        agent_summary,
-        system_prompt_policy,
-        direct_https,
+        idle: status.idle,
+        agent_summary: status.agent_summary,
+        system_prompt_policy: status.system_prompt_policy,
+        direct_https: status.direct_https,
+        cli_version: status.cli_version,
         direct_required: !fixture,
         predecessors,
         tui_oauth_profile,
@@ -3798,7 +3826,14 @@ async fn status(
                 .status(&config.binding, Some(configuration), receipt_probe.as_ref())
                 .await
             {
-                Ok((idle, receipt_idle, agent_summary, system_prompt_policy, direct_https)) => {
+                Ok(TuiSenderStatus {
+                    idle,
+                    receipt_idle,
+                    agent_summary,
+                    system_prompt_policy,
+                    direct_https,
+                    cli_version,
+                }) => {
                     if agent_summary {
                         status["agent_summary_protocol"] = json!(1);
                     }
@@ -3807,6 +3842,9 @@ async fn status(
                     }
                     if direct_https {
                         status["direct_https_protocol"] = json!(1);
+                    }
+                    if let Some(version) = cli_version {
+                        status["cli_version"] = json!(version);
                     }
                     status["ready"] = json!(true);
                     status["idle"] = json!(idle);
@@ -4748,6 +4786,7 @@ mod tests {
                 idle: true,
                 system_prompt_policy: false,
                 direct_https: false,
+                cli_version: None,
                 predecessors: tui_predecessor_keys(
                     &current,
                     vec![
@@ -4809,6 +4848,12 @@ mod tests {
         );
         status["tui_v2"]["event_source"] = json!("local_unix");
         assert_eq!(tui_status_snapshot(binding, &status, false), Ok(true));
+        let tui = &mut status["tui_v2"];
+        assert_eq!(tui_status_cli_version(tui), None);
+        tui["cli_version"] = json!("v1.47.0");
+        assert_eq!(tui_status_cli_version(tui), None);
+        tui["cli_version"] = json!("2.1.321");
+        assert_eq!(tui_status_cli_version(tui).as_deref(), Some("2.1.321"));
         status["active"] = json!(1);
         assert_eq!(tui_status_snapshot(binding, &status, false), Ok(false));
         status["generation"] = json!(binding.generation + 1);
@@ -6578,6 +6623,7 @@ mod tests {
                 agent_summary: false,
                 system_prompt_policy: false,
                 direct_https: false,
+                cli_version: None,
                 direct_required: false,
                 predecessors: Vec::new(),
                 tui_oauth_profile: None,
@@ -6680,6 +6726,7 @@ mod tests {
                 agent_summary: false,
                 system_prompt_policy: false,
                 direct_https: true,
+                cli_version: None,
                 direct_required: true,
                 predecessors: Vec::new(),
                 tui_oauth_profile: None,

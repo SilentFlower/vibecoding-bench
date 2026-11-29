@@ -376,10 +376,12 @@ fn attach_status(
     value["tui_direct_available"] =
         json!(reason.is_none() && runtime.is_some_and(|status| status.direct_https));
     if state.active == TUI_V2 {
+        let bound_runtime = runtime.filter(|status| tui_same_binding(&state.binding, &status.key));
+        value["tui_v2_cli_version"] =
+            json!(bound_runtime.and_then(|status| status.cli_version.as_deref()));
         value["client_system_prompt_policy"] = json!(account.effective_tui_system_prompt_policy());
-        value["tui_system_prompt_policy_available"] = json!(runtime.is_some_and(|status| {
-            status.system_prompt_policy && tui_same_binding(&state.binding, &status.key)
-        }));
+        value["tui_system_prompt_policy_available"] =
+            json!(bound_runtime.is_some_and(|status| status.system_prompt_policy));
     } else {
         append_v1_system_prompt(value, account, &state.active);
     }

@@ -1659,6 +1659,7 @@ class SessionDriver:
         self.managed_oauth = getattr(launcher, "managed_oauth_enabled", lambda: False)()
         self.oauth_file_available = getattr(launcher, "file_oauth_enabled", lambda: False)()
         self.direct_mode = getattr(launcher, 'direct_model_enabled', lambda: False)()
+        self.cli_version = getattr(launcher, "configured_cli_version", lambda: None)()
         # 编排每个 HTTP 并发配置两个预留。等待新 TUI 的队列必须留下至少一个传输名额还工具。
         limit = max(1, config["max_reservations"] // 2)
         self.unlimited_memory = False

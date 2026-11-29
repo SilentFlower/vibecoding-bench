@@ -54,6 +54,9 @@
   .account-routing strong { color: var(--ui-color-text); font-size: var(--ui-font-size-md); font-weight: 720; line-height: 1.55; }
   .account-routing strong small { margin-left: 4px; color: var(--ui-color-text-3); font-size: var(--ui-font-size-sm); font-weight: 550; }
   .account-routing > button { align-items: flex-start; padding: 0 0 0 calc(var(--ui-space-unit) * 3.5); border: 0; border-left: 1px solid var(--ui-color-line); background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+  .account-card .account-routing:has(.account-routing-v2-version) { column-gap: var(--ui-space-unit); padding-inline-end: calc(var(--ui-space-unit) * 2); }
+  .account-routing:has(.account-routing-v2-version) > button { padding-inline-start: calc(var(--ui-space-unit) * 2); }
+  .account-routing-v2-version { display: inline-block; white-space: nowrap; }
   .account-routing > button > strong { display: flex; align-items: center; gap: calc(var(--ui-space-unit) * 4.5); }
   .account-routing > button > strong svg { color: var(--ui-color-text-4); }
   .account-routing > button > small { color: var(--ui-color-text-3); font-size: var(--ui-font-size-sm); font-weight: 550; }
