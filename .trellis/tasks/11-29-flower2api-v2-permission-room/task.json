@@ -1,0 +1,43 @@
+{
+  "id": "flower2api-v2-permission-room",
+  "name": "flower2api-v2-permission-room",
+  "title": "修复 Flower2API 子代理权限判定的进程准入与回执回收",
+  "description": "",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "orchestrator",
+  "priority": "P2",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-11-29",
+  "completedAt": "2026-11-29",
+  "closeout": {
+    "status": "closed",
+    "closedAt": "2026-11-29T08:44:35Z",
+    "blockers": []
+  },
+  "branch": "flower2api",
+  "base_branch": "flower2api",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {},
+  "progress": {
+    "updatedAt": "2026-11-29T08:44:35.496465Z",
+    "completedSteps": [
+      "完成权限与容量隔离验收",
+      "补齐冻结安装器依赖并通过正式构建和签发",
+      "完成 US v1.46.8 标准安装及 SSH2 内核热激活",
+      "读回原账号选择、Auto Mode 两阶段设置和 13 号就绪"
+    ],
+    "partialStep": null,
+    "nextStep": "交用户在原 Claude 窗口实测",
+    "notes": "US 第 190 代。SSH2 热激活前后服务身份一致，账号并发 4，CLI 上限 10，sender PID 上限 448。"
+  }
+}
