@@ -817,6 +817,8 @@ class _Actor:
                 self.identity, self.reservation["session_id"], self.history,
                 [receipt_snapshot(b) for b in self.expected], _RECEIPT_SECONDS,
                 native=native, cc_fork_scope=getattr(self.claim, "cc_fork_scope", None),
+                agent_scope=self.identity[:6] if plan is not None and plan.native_cc
+                and self.reservation.get("agent_hint") and not self.reservation.get("agent_summary") else None,
             )
             self.wait_until = time.monotonic() + _RECEIPT_SECONDS
             for offer in self.agent_offers.values():
@@ -1303,6 +1305,23 @@ def _fork_instruction(message):
             and all(block["type"] == "tool_result" for block in content[:-1])):
         return instruction["text"]
     return None
+
+
+def _agent_receipt_question(replies):
+    # 只解释回执之外的用户文本。完全相同的回执、工具输出里的指令及系统通知仍走原路径。
+    result = False
+    for row in replies:
+        if row["role"] != "user":
+            continue
+        content = row["content"]
+        for block in ([{"type": "text", "text": content}] if isinstance(content, str) else content):
+            if block["type"] == "tool_result":
+                result = True
+            elif result and block["type"] == "text":
+                text = block["text"].strip()
+                if text and not (text.startswith("<system-reminder>") and text.endswith("</system-reminder>")):
+                    return True
+    return False
 
 
 def _fork_key(identity, messages):
@@ -1904,6 +1923,17 @@ class SessionDriver:
         fork_results = {}
         fork_origin = None
         signed_tool_models = {}
+        child_scope = actor_key
+        child_group = None
+        child_question = False
+        if (returned and is_native and input_format == "claude_code" and agent_hint is not None
+                and not summary and self.managed_oauth and reservation.get("receipt_fork_session_protocol") is True):
+            previous = history_digest(messages[:offered])
+            child_question = not reservation["continuation_only"] and _agent_receipt_question(messages[offered + 1:])
+            child_group = self.checkpoints.agent_tool(child_scope, previous, [b["tool_use_id"] for b in returned],
+                                                      fork=child_question)
+            if child_group is not None:
+                actor_key = child_group[0]
         if returned and fork_allowed:
             # 有后续工具调用的分支沿当前回执所证明的历史定位自己的账号工作区。
             previous = history_digest(messages[:offered])
@@ -1917,7 +1947,16 @@ class SessionDriver:
                         raise InputRejection("unsupported_parameter")
                     actor_key = candidate
                     break
-        if instruction is not None:
+        if child_question:
+            if child_group is None:
+                raise SubagentBindingError("工具组不属于此子代理的原会话")
+            parent_key, expected, revision = child_group
+            fork_results = tool_receipts(messages, previous, expected, input_format=input_format, checkpoint=True,
+                                        calls_only=True)
+            fork_origin = (parent_key, revision)
+            # 同一历史上的不同生成设置可以并发；后续工具按实际发行的工具组找回这里。
+            actor_key = (*child_scope, "receipt-fork", digest([history, _cc_fork_scope(body, reservation)]))
+        elif instruction is not None:
             proof = self.checkpoints.find(actor_key, for_fork=True)
             if proof is None:
                 raise InputRejection("unrecoverable_tool")
@@ -2098,7 +2137,8 @@ class SessionDriver:
                     raise ValueError("原工具回执已被认领")
         launch_plan = recovery_history or cold
         prompt = launch_plan.submitted_prompt() if launch_plan is not None else prompt_text(messages)
-        fork_actor = agent_hint is None and actor_key != identity and not classifier
+        fork_actor = actor_key != child_scope
+        needs_offer = agent_hint is not None and not summary and not fork_actor
         with self.lock:
             if agent_hint is not None and not summary:
                 # 公开错误可能先于原进程回收送达。等这个已退出或正退出的子进程释放原名额。
@@ -2109,7 +2149,7 @@ class SessionDriver:
                 or any(item.actor_key == actor_key for item in self.waiters)
             ):
                 raise SubagentBindingError("此子代理已持有独立进程，工具回执须返回原轮")
-            if agent_hint is not None and not summary and checkpoint is None:
+            if needs_offer and checkpoint is None:
                 child_text, extras = _agent_prompt(messages)
                 prompts = [sha256(child_text.encode()).digest()]
                 if child_text.endswith("\n"):
@@ -2135,7 +2175,7 @@ class SessionDriver:
                             and all(actor.expected and actor.claim is None for actor in self.sessions.values())):
                         # 全部物理位都在等外部工具。让进度请求退避，把下一次准入留给真回执。
                         raise TimeoutError("原工具等待已占满账号物理进程额度")
-                    if agent_hint is not None and not summary and offer is None and checkpoint is None:
+                    if needs_offer and offer is None and checkpoint is None:
                         # 两个相同提示在收到启动回执前无法区分，挂起握手而不占进程。
                         offer = ticket.offer = self._claim_agent(
                             identity,

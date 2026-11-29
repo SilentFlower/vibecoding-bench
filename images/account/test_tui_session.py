@@ -38,6 +38,25 @@ from tui_messages import (
 class SessionTests(unittest.TestCase):
     """固定版结构化事件和账号内原生进程预留的回归。"""
 
+    def test_subagent_questions_can_use_older_tool_groups_with_their_own_history(self):
+        """连续发工具和恢复进程后，同一子代理仍能按声明找到原分支。@return 无。"""
+        scope = (13, "env", 1, 4, "public", "child")
+        branch = (*scope, "receipt-fork", "branch")
+        with TemporaryDirectory() as folder:
+            with closing(ReceiptCheckpoints(folder)) as store:
+                for number in (1, 2):
+                    group = [{"type": "tool_use", "id": f"tool{number}", "name": "Read", "digest": "original"}]
+                    store.offer(branch, "private", f"h{number}", group, 60, agent_scope=scope)
+            with closing(ReceiptCheckpoints(folder)) as store:
+                self.assertEqual(store.agent_tool(scope, "h1", ["tool1"])[0], branch)
+                self.assertEqual(store.agent_tool(scope, "compacted", ["tool1"], fork=True)[0], branch)
+                self.assertIsNone(store.agent_tool(scope, "compacted", ["tool1"]))
+                self.assertIsNone(store.agent_tool((*scope[:-1], "sibling"), "h1", ["tool1"], fork=True))
+                self.assertIsNone(store.agent_tool(scope, "h1", ["unknown"], fork=True))
+                old = [{"type": "tool_use", "id": "legacy", "name": "Read", "digest": "old"}]
+                store.offer(scope, "private0", "h0", old, 60)
+                self.assertEqual(store.agent_tool(scope, "h0", ["legacy"])[1], old)
+
     def test_direct_prepares_supported_input_and_rejects_loss_before_reserving(self):
         """拒绝会丢数据的原生输入时尚未占用进程，合法对照仍可准备。@return 无。"""
         with closing(self._driver()) as driver:

@@ -42,14 +42,19 @@ class ReceiptCheckpoints:
             # 完整 CC 的根轮选项只供分叉核对。旧版同样可以读取普通恢复记录。
             db.execute("""CREATE TABLE IF NOT EXISTS cc_receipt_fork_scopes (
                 actor TEXT PRIMARY KEY, revision TEXT NOT NULL, scope TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS agent_tool_history (
+                scope TEXT NOT NULL, history TEXT NOT NULL, tools TEXT NOT NULL, actor_key TEXT NOT NULL,
+                blocks TEXT NOT NULL, revision TEXT NOT NULL, expires REAL NOT NULL,
+                PRIMARY KEY(scope,history,tools))""")
+            db.execute("CREATE INDEX IF NOT EXISTS agent_tool_history_expiry ON agent_tool_history(expires)")
             self.db = db
         return self.db
 
-    def offer(self, key, session, history, blocks, lifetime, *, native=None, cc_fork_scope=None):
+    def offer(self, key, session, history, blocks, lifetime, *, native=None, cc_fork_scope=None, agent_scope=None):
         """记录已完成的新工具组。@param key 完整身份。@param session 私有工作区。
         @param history 原历史摘要。@param blocks 声明摘要。@param lifetime 有效秒数。
         @param native 当前原生根轮的策略与摘要，供原进程丢失时核对。
-        @param cc_fork_scope 完整 CC 根轮选项摘要。
+        @param cc_fork_scope 完整 CC 根轮选项摘要。@param agent_scope 子代理公开会话归属。
         @return 此次声明的独有修订。
         """
         now = time.time()
@@ -60,6 +65,13 @@ class ReceiptCheckpoints:
             db.execute("DELETE FROM cc_receipt_fork_scopes WHERE actor NOT IN (SELECT actor FROM receipts)")
             db.execute("INSERT OR REPLACE INTO receipts VALUES (?,?,?,?,?,NULL,'open',?)",
                        (digest(key), session, history, json.dumps(blocks), now + lifetime, revision))
+            if agent_scope is not None:
+                # 子轮进入下一个工具后，之前发出的组仍可被同一子代理用于独立追问。
+                ids = sorted(b["id"] for b in blocks if b["type"] == "tool_use")
+                db.execute("DELETE FROM agent_tool_history WHERE expires <= ?", (now,))
+                db.execute("INSERT OR REPLACE INTO agent_tool_history VALUES (?,?,?,?,?,?,?)",
+                           (digest(agent_scope), history, digest(ids), json.dumps(key), json.dumps(blocks),
+                            revision, now + lifetime))
             if native is not None:
                 db.execute("INSERT OR REPLACE INTO native_receipt_inputs VALUES (?,?,?)",
                            (digest(key), revision, json.dumps(native)))
@@ -84,6 +96,34 @@ class ReceiptCheckpoints:
             if not for_fork and row[4] == "recovered":
                 raise InputRejection("recovery_used")
             return row[0], row[1], json.loads(row[2]), row[3], row[5], json.loads(row[6]) if row[6] else None
+        return None
+
+    def agent_tool(self, scope, history, ids, *, fork=False):
+        """按原子代理、历史和工具组查回真正发出工具的分支。
+        @param scope 账号、主体、会话和子代理。@param history 原输入摘要。@param ids 回执 ID。
+        @param fork 另起对话允许使用客户端重排的历史。@return 原 actor、已发块摘要和修订，或空值。
+        """
+        with self.lock:
+            db = self._connect()
+            identity, tools, now = digest(scope), digest(sorted(ids)), time.time()
+            row = db.execute(
+                "SELECT actor_key,blocks,revision FROM agent_tool_history "
+                "WHERE scope=? AND history=? AND tools=? AND expires>?",
+                (identity, history, tools, now)).fetchone()
+            if row is None and fork:
+                # compact 或客户端重组前文后，只按同一子代理已发的唯一原组取声明，再核对实参。
+                candidates = db.execute(
+                    "SELECT actor_key,blocks,revision FROM agent_tool_history "
+                    "WHERE scope=? AND tools=? AND expires>? LIMIT 2", (identity, tools, now)).fetchall()
+                if len(candidates) == 1:
+                    row = candidates[0]
+        if row:
+            return tuple(json.loads(row[0])), json.loads(row[1]), row[2]
+        # 升级前产生的当前工具组已经保存在原恢复表，无需重跑工具生成新记录。
+        current = self.find(scope, for_fork=True)
+        if current and (fork or current[1] == history) and sorted(ids) == sorted(
+                b["id"] for b in current[2] if b["type"] == "tool_use"):
+            return scope, current[2], current[4]
         return None
 
     def cc_fork_scope(self, key, revision):

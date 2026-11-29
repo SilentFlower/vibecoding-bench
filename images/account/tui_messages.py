@@ -431,10 +431,10 @@ def receipt_snapshot(block):
     return proof
 
 
-def tool_receipts(messages, previous, expected, *, input_format=None, checkpoint=False):
+def tool_receipts(messages, previous, expected, *, input_format=None, checkpoint=False, calls_only=False):
     """完整校验原轮和终端所等待的结果。@param messages 本轮正文。@param previous 原历史摘要。
     @param expected 实际响应块摘要。@param input_format 本轮已识别的客户端布局。
-    @param checkpoint 是否使用持久摘要。@return 原 ID 到未改写结果的映射。
+    @param checkpoint 是否使用持久摘要。@param calls_only 从客户端完整历史另起分支时只对照原工具声明。@return 原 ID 到未改写结果的映射。
     """
     pos, returned = split_reply(messages)
     if (
@@ -446,6 +446,9 @@ def tool_receipts(messages, previous, expected, *, input_format=None, checkpoint
     offered = [_snapshot(b) for b in _blocks(messages[pos])]
     if checkpoint:
         offered = [receipt_snapshot(b) for b in offered]
+    if calls_only:
+        expected = [b for b in expected if b["type"] == "tool_use"]
+        offered = [b for b in offered if b["type"] == "tool_use"]
     if (input_format == "claude_code"
             and all(b["type"] in ("text", "tool_use") for b in expected)
             and [b["type"] for b in offered] != [b["type"] for b in expected]):

@@ -490,7 +490,14 @@ impl Output {
                 "原工具轮已中断，请重试".into(),
             ));
         }
-        if self.complete && !self.disconnected && !already_admitted {
+        if self.complete
+            && !self.disconnected
+            && !already_admitted
+            && !self
+                .delivery
+                .as_ref()
+                .is_some_and(|d| d.completed_fork_answer())
+        {
             return Err(AppError::BadRequest(
                 "该工具组的回执已处理，请从上一条响应继续".into(),
             ));

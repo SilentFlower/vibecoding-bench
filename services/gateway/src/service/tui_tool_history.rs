@@ -84,7 +84,38 @@ pub(super) fn has_fork_instruction(body: &Value) -> bool {
         && results.iter().all(|block| block["type"] == "tool_result")
         && instruction.as_object().is_some_and(|block| block.len() == 2)
         && instruction["type"] == "text"
-        && instruction["text"].as_str().is_some_and(|text| !text.trim().is_empty())
+        && instruction["text"]
+            .as_str()
+            .is_some_and(|text| !text.trim().is_empty())
+}
+
+/// 完整 CC 子轮的追问可与回执同块、另起 user 行，末尾可带系统上下文。
+/// @param body 原始正文。@return 末轮是否在工具回执之后另有用户指令。
+pub(super) fn agent_receipt_question(body: &Value) -> bool {
+    let Some((_, replies)) = split_last_turn(body) else {
+        return false;
+    };
+    let mut results = false;
+    let mut question = false;
+    for row in replies.iter().filter(|row| row["role"] == "user") {
+        let words = |value: &str| {
+            let text = value.trim();
+            !text.is_empty()
+                && !(text.starts_with("<system-reminder>") && text.ends_with("</system-reminder>"))
+        };
+        if let Some(text) = row["content"].as_str() {
+            question |= results && words(text);
+        } else if let Some(blocks) = row["content"].as_array() {
+            for block in blocks {
+                if block["type"] == "tool_result" {
+                    results = true;
+                } else if results && block["type"] == "text" {
+                    question |= block["text"].as_str().is_some_and(words);
+                }
+            }
+        }
+    }
+    question
 }
 
 fn nonempty(value: &Value) -> Option<&str> {
@@ -372,6 +403,26 @@ mod followup_shape_tests {
     use std::collections::BTreeSet;
 
     /// 真实 CC 可以在工具结果后追加 system 文本，同时保留首轮历史中的 system。
+    #[test]
+    fn agent_questions_keep_user_words_separate_from_tool_and_system_text() {
+        let result = json!({"type":"tool_result","tool_use_id":"id","content":"再问一句"});
+        let question =
+            json!({"type":"text","text":"任意业务追问","cache_control":{"type":"ephemeral"}});
+        let system = json!({"role":"system","content":[question.clone()]});
+        let with =
+            |rows: serde_json::Value| super::agent_receipt_question(&json!({"messages":rows}));
+        assert!(with(
+            json!([{"role":"user","content":[result,question]},system])
+        ));
+        assert!(with(
+            json!([{"role":"user","content":[result]},system,{"role":"user","content":"换一个问法"}])
+        ));
+        assert!(!with(json!([{"role":"user","content":[result]},system])));
+        assert!(!with(
+            json!([{"role":"user","content":[result,{"type":"text","text":"<system-reminder>通知</system-reminder>"}]}])
+        ));
+    }
+
     #[test]
     fn trailing_context_preserves_original_tool_turn() {
         let initial = vec![

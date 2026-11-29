@@ -2446,7 +2446,13 @@ impl GatewayService {
         let tui_subagent = client_type == ClientType::ClaudeCode
             && runtime_transport::tui_agent_header(&native_header_map)
                 .is_ok_and(|hint| hint.is_some());
-        let summary = if method == "POST"
+        let has_billing = runtime_transport::has_tui_billing_marker(&body_map);
+        let native_agent_fork = tui_subagent
+            && has_billing
+            && runtime_transport::tui_cli_format(&native_header_map) == Some("claude_code")
+            && tui_tool_history::agent_receipt_question(&body_map);
+        let summary = if !native_agent_fork
+            && method == "POST"
             && path == "/v1/messages"
             && tui_subagent
             && runtime_transport::tui_runtime_configured()
@@ -2513,19 +2519,18 @@ impl GatewayService {
                 Err(error) => return Err(error),
             }
         }
-        let has_billing = runtime_transport::has_tui_billing_marker(&body_map);
         let cc_fork = client_type == ClientType::ClaudeCode
             && has_billing
             && runtime_transport::tui_cli_format(&native_header_map) == Some("claude_code")
             && !native_header_map.contains_key("x-claude-code-agent-id");
         let ordinary_fork = client_type != ClientType::ClaudeCode && !has_billing;
-        let fork = if (ordinary_fork || cc_fork)
+        let fork = if (ordinary_fork || cc_fork || native_agent_fork)
             && let (Some(key), Some(token), Some(session)) =
                 (reconnect_key.as_ref(), api_token, original_session)
             && !session.starts_with(SERVER_SESSION_PREFIX)
-            && tui_tool_history::has_fork_instruction(&body_map)
+            && (native_agent_fork || tui_tool_history::has_fork_instruction(&body_map))
         {
-            if cc_fork
+            if (cc_fork || native_agent_fork)
                 && native_session_candidate(
                     native_header_map.get_all("x-claude-code-session-id").iter(),
                     |value| value.to_str().ok(),
