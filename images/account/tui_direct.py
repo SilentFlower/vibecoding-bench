@@ -134,6 +134,26 @@ class DirectModel:
             pass
         return None
 
+    def thinking_progress(self, index, ordinal):
+        """读取本次响应、同一块同一分片的上游进度。@return 供应商计数及可选显示方式。"""
+        if not self.read_opening or not self.request_id or self.actor.process is None:
+            return None, None
+        try:
+            with ExitStack() as stack:
+                directory = _owned_dir(stack, self.opening_path.parent)
+                with _owned_file(directory, 'flower-thinking-progress.json') as source:
+                    data = json.loads(source.read(8193))
+            if (data['pid'] != self.actor.process.pid or data['request'] != self.request_id
+                    or data['index'] != index):
+                return None, None
+            display = data.get('display')
+            for position, count in data['counts']:
+                if position == ordinal and type(count) is int and 0 <= count < (1 << 53):
+                    return count, display
+            return None, display
+        except (OSError, ValueError, KeyError, TypeError):
+            return None, None
+
     def _cache_split(self, usage):
         path = self.transcript
         offset = self.transcript_offset
@@ -215,6 +235,7 @@ class DirectModel:
                 # 即使提供方复用回执 ID，也只接受本次许可之后由本进程写出的开场。
                 with suppress(OSError):
                     self.opening_path.unlink(missing_ok=True)
+                    self.opening_path.with_name('flower-thinking-progress.json').unlink(missing_ok=True)
                     self.read_opening = True
             self.transcript_offset = 0
             if self.transcript is not None:
@@ -276,6 +297,11 @@ class DirectModel:
                 actor.abort(ModelResponseError(status, b'', source='managed_oauth_http', quota_headers=handle.quota_headers))
             elif status == 200 and payload.get('streaming') is True:
                 self.http_ok = True
+                if getattr(handle, 'stream', False):
+                    # 只有同次上游 200/SSE 才开放公开响应。注释不计入首输出或模型用量。
+                    handle.upstream_sse_opened = True
+                    handle.opening_usage_placeholder = not (self.read_opening and self.request_id)
+                    actor._publish([b': upstream ready\n\n'])
             else:
                 actor.abort(ModelResponseError(502, b'', source='local_provider_event'))
         return {}
@@ -311,6 +337,8 @@ class _Projection:
         self.tools = {}
         self.indices = []
         self.next_index = 0
+        self.thinking = {}
+        self.thinking_ordinals = {}
         self.saw_thinking = False
         self.saw_signed = False
         self.stop = None
@@ -349,11 +377,18 @@ class _Projection:
                     or not isinstance(block.get('signature' if block['type'] == 'thinking' else 'data'), str)):
                 raise ValueError('直发签名块缺少原生证明')
             if block['type'] == 'thinking':
-                # 同步沿用 Messages 的签名增量。原版把签名交给会话后才向客户端公开。
-                index = self._start({**block, 'thinking': '', 'signature': ''})
-                if block['thinking']:
+                # 官方会话再次给出完整块；只补尚未公开的后缀，再用原签名关闭同一块。
+                remaining = block['thinking']
+                if self.thinking:
+                    index, length, digest = self.thinking.pop(next(iter(self.thinking)))
+                    if sha256(remaining[:length].encode()).digest() != digest.digest():
+                        raise ValueError('思考增量与原版签名块不一致')
+                    remaining = remaining[length:]
+                else:
+                    index = self._start({**block, 'thinking': '', 'signature': ''})
+                if remaining:
                     self._emit({'type': 'content_block_delta', 'index': index,
-                                'delta': {'type': 'thinking_delta', 'thinking': block['thinking']}})
+                                'delta': {'type': 'thinking_delta', 'thinking': remaining}})
                 self._emit({'type': 'content_block_delta', 'index': index,
                             'delta': {'type': 'signature_delta', 'signature': block['signature']}})
             else:
@@ -369,12 +404,32 @@ class _Projection:
             self.stop = (chunk.get('stopReason'), chunk.get('usage'))
             self.stop_sequence = chunk.get('stopSequence')
             return
-        if kind == 'thinking':
-            self.saw_thinking = True
-            return
         native = chunk['index']
         if type(native) is not int or native < 0:
             raise ValueError('原生直发分片索引无效')
+        if kind == 'thinking':
+            self.saw_thinking = True
+            if not getattr(self.handle, 'stream', False):
+                return
+            ordinal = self.thinking_ordinals.get(native, 0) + 1
+            self.thinking_ordinals[native] = ordinal
+            count, display = self.direct.thinking_progress(native, ordinal)
+            fragment = chunk['text']
+            if not fragment and count is None:
+                return
+            if native not in self.thinking:
+                block = {'type': 'thinking', 'thinking': '', 'signature': ''}
+                if display in ('omitted', 'summarized'):
+                    block['display'] = display
+                self.thinking[native] = (self._start(block), 0, sha256())
+            index, published_length, digest = self.thinking[native]
+            digest.update(fragment.encode())
+            self.thinking[native] = (index, published_length + len(fragment), digest)
+            delta = {'type': 'thinking_delta', 'thinking': fragment}
+            if count is not None:
+                delta['estimated_tokens'] = count
+            self._emit({'type': 'content_block_delta', 'index': index, 'delta': delta})
+            return
         if kind == 'tool':
             if native in self.tools:
                 raise ValueError('原生工具索引重复')
@@ -415,7 +470,7 @@ class _Projection:
         reason, usage = result.get('reason'), result.get('usage')
         if (reason not in ({'tool_use'} if self.tools else {'end_turn', 'max_tokens', 'stop_sequence'})
                 or self.stop != (reason, usage)
-                or result.get('serverTools') != 0 or (self.saw_thinking and not self.saw_signed)
+                or result.get('serverTools') != 0 or self.thinking or (self.saw_thinking and not self.saw_signed)
                 or not isinstance(usage, dict) or any(type(usage.get(key)) is not int or usage[key] < 0
                     for key in ('input_tokens', 'output_tokens'))):
             raise ModelResponseError(502, b'', source='local_provider_event')
@@ -441,12 +496,14 @@ class _Projection:
         defer = (usage.get('cache_creation_input_tokens', 0) > 0 and 'cache_creation' not in usage
                  and self.direct.request_id and self.direct.transcript is not None)
         # 子代理客户端在块关闭时保存用量。关闭与真实计数一起交付，正文及工具参数仍逐片发送。
+        defer_closes = (self.opening is not None and self.handle.reservation.get('agent_hint')
+                        and not self.handle.reservation.get('agent_summary'))
         for close in closes:
-            if self.opening is None:
+            if not defer_closes:
                 self._emit(close)
             else:
                 self.actor._observe(self.step, close)
-        if self.opening is not None:
+        if defer_closes:
             self.usage_prefix = b''.join(map(_frame, closes))
         if defer:
             # Mod 的结束事件只有总量。暂存末帧，让 CLI 先完成同一响应的档案写入。

@@ -529,8 +529,16 @@ class AccountSource:
             _reply(writer, _model_head(handle, 200, "text/event-stream"),
                    quota_headers=handle.quota_headers)
             self._chunks(writer, first)
-            for event in events:
-                self._chunks(writer, event)
+            try:
+                for event in events:
+                    self._chunks(writer, event)
+            except (RuntimeError, ValueError, TimeoutError):
+                if not getattr(handle, 'upstream_sse_opened', False):
+                    raise
+                # HTTP 200 已确认并送达；中途失败走 Messages 的流内错误，不能补一个成功末帧。
+                failure = json_bytes({"type": "error", "error": {"type": "api_error",
+                                      "message": "模型响应流在完成前中断"}})
+                self._chunks(writer, b"event: error\ndata: " + failure + b"\n\n")
             writer.write(struct.pack("!I", 0))
 
     def _message_json(self, writer, events, connection, handle):

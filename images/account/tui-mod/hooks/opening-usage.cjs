@@ -1,4 +1,4 @@
-// 账号 CLI 原连接交付消息开场时，只取四个计数字段。分片按原顺序原样交回 CLI。
+// 从同一 CLI 响应旁读用量和思考进度计数，业务分片原样交回 CLI。
 const { closeSync, openSync, renameSync, unlinkSync, writeFileSync } = require('node:fs')
 const { randomUUID } = require('node:crypto')
 const { join } = require('node:path')
@@ -21,11 +21,16 @@ function save(request, value) {
       && split.ephemeral_5m_input_tokens + split.ephemeral_1h_input_tokens === usage.cache_creation_input_tokens) {
     usage.cache_creation = { ephemeral_5m_input_tokens: split.ephemeral_5m_input_tokens, ephemeral_1h_input_tokens: split.ephemeral_1h_input_tokens }
   }
-  const path = join(process.env.CLAUDE_CONFIG_DIR, 'flower-agent-opening.json')
+  store('flower-agent-opening.json', { pid: process.pid, request, usage })
+}
+
+/** 原子交付有界的计数快照。 */
+function store(name, record) {
+  const path = join(process.env.CLAUDE_CONFIG_DIR, name)
   const temp = path + '.' + randomUUID()
   const fd = openSync(temp, 'wx', 0o600)
   try {
-    try { writeFileSync(fd, JSON.stringify({ pid: process.pid, request, usage })) }
+    try { writeFileSync(fd, JSON.stringify(record)) }
     finally { closeSync(fd) }
     renameSync(temp, path)
   } catch (error) {
@@ -34,32 +39,51 @@ function save(request, value) {
   }
 }
 
-/** 只旁读第一个消息开场。@param body 原始响应流。@param request 上游回执 ID。@return 原字节流。 */
+/** 按供应商块索引及分片序号关联计数；正文仍由官方 turn.step 回调交付。 */
 function opening(body, request) {
-  let prefix = '', left = 65536
   const decoder = new TextDecoder()
+  let prefix = '', skipping = false, thinking = null
+  function observe(frame) {
+    const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')
+    if (!data) return
+    const event = JSON.parse(data)
+    if (event.type === 'message_start') return save(request, event)
+    if (event.type === 'content_block_start' && event.content_block?.type === 'thinking') {
+      thinking = { index: event.index, ordinal: 0, counts: [], display: event.content_block.display }
+      if (thinking.display === 'omitted' || thinking.display === 'summarized') publishCounts()
+    }
+    if (thinking && event.index === thinking.index) {
+      if (event.type === 'content_block_stop') { thinking = null; return }
+      if (event.type !== 'content_block_delta' || event.delta?.type !== 'thinking_delta') return
+      const count = event.delta.estimated_tokens
+      thinking.ordinal++
+      if (!Number.isSafeInteger(count) || count < 0) return
+      thinking.counts.push([thinking.ordinal, count])
+      if (thinking.counts.length > 64) thinking.counts.shift()
+      publishCounts()
+    }
+  }
+  function publishCounts() {
+    store('flower-thinking-progress.json', { pid: process.pid, request, index: thinking.index,
+      counts: thinking.counts, display: thinking.display })
+  }
   return body.pipeThrough(new TransformStream({
     transform(bytes, controller) {
-      if (left > 0) {
-        try {
-          const count = Math.min(left, bytes.byteLength)
-          prefix += decoder.decode(bytes.subarray(0, count), { stream: true })
-          left -= count
-          let separator
-          while ((separator = /\r?\n\r?\n/.exec(prefix))) {
-            const frame = prefix.slice(0, separator.index)
-            prefix = prefix.slice(separator.index + separator[0].length)
-            const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')
-            if (!data) continue
-            const event = JSON.parse(data)
-            if (event.type === 'ping') continue
-            save(request, event)
-            left = 0
-            break
-          }
-        } catch { left = 0 }
-        if (!left) prefix = ''
+      const text = prefix + decoder.decode(bytes, { stream: true })
+      const separator = /\r?\n\r?\n/g
+      let start = 0, match
+      while ((match = separator.exec(text))) {
+        if (!skipping && match.index - start <= 65536) {
+          try { observe(text.slice(start, match.index)) } catch { thinking = null }
+        } else {
+          // 一帧超出预览上限后，该块后续的序号就不再可靠。
+          thinking = null
+        }
+        start = separator.lastIndex
+        skipping = false
       }
+      if (text.length - start > 65536) skipping = true
+      prefix = skipping ? text.slice(Math.max(start, text.length - 3)) : text.slice(start)
       controller.enqueue(bytes)
     },
   }))

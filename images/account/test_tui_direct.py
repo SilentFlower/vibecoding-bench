@@ -218,6 +218,28 @@ class DirectModelTests(TestCase):
                          ['message_start', 'content_block_start', 'content_block_delta'])
         self.assertIsNone(self.step.final)
 
+    def test_live_thinking_precedes_signature_and_keeps_usage(self):
+        """真实 200 先开流，公开思考与计数后再交同一块的签名及剩余文本。"""
+        self.claim.stream = True
+        self.actor._publish = Mock(side_effect=lambda batch: None if batch[0].startswith(b':') else self.publish(batch))
+        self._start()
+        self.actor._publish.assert_called_once_with([b': upstream ready\n\n'])
+        self.assertFalse(self.step.started)
+        with patch.object(self.direct, 'thinking_progress', side_effect=[(47, 'summarized'), (None, None)]):
+            for text in ('', '原生'):
+                self.direct.observe({**self.scope, 'chunk': {'kind': 'thinking', 'index': 0, 'text': text}})
+        self.assertEqual([e['delta'] for e in self.events if 'delta' in e],
+                         [{'type': 'thinking_delta', 'thinking': '', 'estimated_tokens': 47},
+                          {'type': 'thinking_delta', 'thinking': '原生'}])
+        self.direct.observe({**self.scope, 'blocks': [
+            {'type': 'thinking', 'thinking': '原生片段', 'signature': 'fixture-signature', 'display': 'summarized'},
+        ]}, signed=True)
+        self.assertEqual(self.events[1]['content_block']['display'], 'summarized')
+        deltas = [e['delta'] for e in self.events if 'delta' in e]
+        self.assertEqual(''.join(d.get('thinking', '') for d in deltas), '原生片段')
+        self.assertEqual(deltas[-1], {'type': 'signature_delta', 'signature': 'fixture-signature'})
+        self.assertEqual(self.events[-1], {'type': 'content_block_stop', 'index': 0})
+
     def test_actual_signed_thinking_uses_public_signature_delta(self):
         """公开开块和增量可还原原版同一步签名。@return 无。"""
         self._start()

@@ -545,9 +545,8 @@ def launch_session(
             "FLOWER_TUI_DIRECT_BINDING": str(config_dir / "flower-direct.json"),
             "FLOWER_TUI_DIRECT_REQUIRED": "1",
         }
-        if reservation.get("agent_hint") and not reservation.get("agent_summary"):
-            # 只载入本次受管内核安装到只读 Mod 根的计数器，模型请求不能指定预加载文件。
-            auth["BUN_OPTIONS"] = "--preload=" + str(mod / "hooks/opening-usage.cjs")
+        # 旁读同一 CLI 的公开 SSE 计数；预加载文件随受信内核安装。
+        auth["BUN_OPTIONS"] = "--preload=" + str(mod / "hooks/opening-usage.cjs")
 
     else:
         if oauth_file or _managed_policy_enabled() or direct_model_enabled():
