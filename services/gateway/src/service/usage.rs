@@ -11,10 +11,57 @@ use uuid::Uuid;
 
 use crate::model::session_policy_block::classify_policy_refusal;
 use crate::service::response_body_codec::{ResponseBodyDecoder, ResponseDecodeError};
-use crate::service::telemetry::{MessageTelemetryUsage, merge_message_usage};
 use crate::service::tui_tool_history::ResponseTools;
 use crate::service::usage_pricing::calculate_cost;
 use crate::store::usage_store::{UsageRecord, UsageStore};
+
+/// 表示 `/v1/messages` 上游响应中的安全 usage 数值摘要。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MessageUsage {
+    /// 输入 token 数。
+    pub input_tokens: u64,
+    /// 输出 token 数。
+    pub output_tokens: u64,
+    /// prompt cache 读取 token 数。
+    pub cache_read_input_tokens: u64,
+    /// prompt cache 写入 token 数。
+    pub cache_creation_input_tokens: u64,
+    /// 5 分钟 cache 写入 token 数。
+    pub cache_creation_ephemeral_5m_input_tokens: u64,
+    /// 1 小时 cache 写入 token 数。
+    pub cache_creation_ephemeral_1h_input_tokens: u64,
+}
+
+/// 合并 Anthropic 累计用量，供本地用量和费用统计使用。
+/// @param usage 已累计的安全数值摘要。
+/// @param value 本次响应的 usage 对象。
+/// @return 无返回值；重复事件保留各字段最大值。
+fn merge_message_usage(usage: &mut MessageUsage, value: &Value) {
+    for (target, value) in [
+        (&mut usage.input_tokens, value.get("input_tokens")),
+        (&mut usage.output_tokens, value.get("output_tokens")),
+        (
+            &mut usage.cache_read_input_tokens,
+            value.get("cache_read_input_tokens"),
+        ),
+        (
+            &mut usage.cache_creation_input_tokens,
+            value.get("cache_creation_input_tokens"),
+        ),
+        (
+            &mut usage.cache_creation_ephemeral_5m_input_tokens,
+            value.pointer("/cache_creation/ephemeral_5m_input_tokens"),
+        ),
+        (
+            &mut usage.cache_creation_ephemeral_1h_input_tokens,
+            value.pointer("/cache_creation/ephemeral_1h_input_tokens"),
+        ),
+    ] {
+        if let Some(tokens) = value.and_then(Value::as_u64) {
+            *target = (*target).max(tokens);
+        }
+    }
+}
 
 /// 单行、单个 SSE data 事件或完整 JSON 的采样上限，不限制 SSE 累计长度。
 pub(crate) const USAGE_BUFFER_LIMIT: usize = 1024 * 1024;
@@ -329,7 +376,7 @@ impl UsageParser {
                 account_id,
                 started_at,
                 model: request["model"].as_str().unwrap_or("").to_owned(),
-                usage: MessageTelemetryUsage::default(),
+                usage: MessageUsage::default(),
                 cost_usd: None,
                 partial: false,
             },
@@ -967,10 +1014,10 @@ mod tests {
                 calculate_cost(
                     "claude-sonnet-5",
                     "",
-                    MessageTelemetryUsage {
+                    MessageUsage {
                         input_tokens: 37,
                         output_tokens: 19,
-                        ..MessageTelemetryUsage::default()
+                        ..MessageUsage::default()
                     },
                 ),
             ),

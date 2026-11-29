@@ -432,9 +432,9 @@ def verify(manifest_path, output, binary, native=False, kernel_release=None, ker
                         gid = database.execute('SELECT cc2api_account_id FROM accounts WHERE id=?', (aid,)).fetchone()[0]
                     account['gid'] = gid
                     with sqlite3.connect(data / 'gateway/gateway.sqlite') as database:
-                        row = database.execute('SELECT billing_mode,upstream_session_pool_enabled,upstream_session_pool_size,upstream_session_refresh_policy,concurrency,rpm_limit,upstream_session_ttl_minutes,canonical_process FROM accounts WHERE id=?', (gid,)).fetchone()
-                    assert row[:7] == ('rewrite', 1, 4, 'owner_only', 4, 50, 60), row[:7]
-                    metrics = json.loads(row[7])
+                        row = database.execute('SELECT upstream_session_pool_enabled,upstream_session_pool_size,upstream_session_refresh_policy,concurrency,rpm_limit,upstream_session_ttl_minutes,canonical_process FROM accounts WHERE id=?', (gid,)).fetchone()
+                    assert row[:6] == (1, 4, 'owner_only', 4, 50, 60), row[:6]
+                    metrics = json.loads(row[6])
                     assert metrics['constrained_memory'] == (3712 if native else 1152) * 1024 ** 2 and metrics['observation']['rss_bytes'] is None
                     # 创建默认原生后端；先显式验证旧转发，后续单独切换原生并核对预算。
                     assert request('PUT',f"/admin/accounts/{gid}",headers=admin,json={'request_backend':'legacy'}).status_code==200
@@ -445,9 +445,9 @@ def verify(manifest_path, output, binary, native=False, kernel_release=None, ker
                 passed('V1/V2/V5 实际三角色权限、秘密隔离与本地构建', facts=verify_roles(
                     account['container'], account['sender_container'], account['network_container'], fingerprint))
                 passed('V5 官方 CLI 本地 SSE 工具构建', facts=verify_official_tools(account['container'], account['root'], account['network'], fixture / 'ca.crt'))
-                passed('S1 创建按钮/API/SQLite：六项配置、TTL 与无样本状态')
+                passed('S1 创建按钮/API/SQLite：五项配置、TTL 与无样本状态')
                 account = accounts[0]
-                custom = {'billing_mode': 'strip', 'upstream_session_pool_enabled': False, 'upstream_session_pool_size': 2,
+                custom = {'upstream_session_pool_enabled': False, 'upstream_session_pool_size': 2,
                     'upstream_session_refresh_policy': 'mapped_request', 'concurrency': 2, 'rpm_limit': 17}
                 assert request('PUT', f"/admin/accounts/{account['gid']}", headers=admin, json=custom).status_code == 200
                 # 复用正式解绑门禁构造“本地未关联、远端已存在”，不直接改数据库绕过生命周期。
@@ -471,8 +471,8 @@ def verify(manifest_path, output, binary, native=False, kernel_release=None, ker
                     assert database.execute('SELECT cc2api_account_id FROM accounts WHERE id=?', (account['aid'],)).fetchone() == (account['gid'],)
                 with sqlite3.connect(data / 'gateway/gateway.sqlite') as database:
                     assert database.execute('SELECT count(*) FROM accounts').fetchone()[0] == remote_before
-                    assert database.execute('SELECT billing_mode,upstream_session_pool_enabled,upstream_session_pool_size,upstream_session_refresh_policy,concurrency,rpm_limit FROM accounts WHERE id=?', (account['gid'],)).fetchone() == ('strip', 0, 2, 'mapped_request', 2, 17)
-                defaults = {'billing_mode': 'rewrite', 'upstream_session_pool_enabled': True, 'upstream_session_pool_size': 4,
+                    assert database.execute('SELECT upstream_session_pool_enabled,upstream_session_pool_size,upstream_session_refresh_policy,concurrency,rpm_limit FROM accounts WHERE id=?', (account['gid'],)).fetchone() == (0, 2, 'mapped_request', 2, 17)
+                defaults = {'upstream_session_pool_enabled': True, 'upstream_session_pool_size': 4,
                     'upstream_session_refresh_policy': 'owner_only', 'concurrency': 4, 'rpm_limit': 50}
                 assert request('PUT', f"/admin/accounts/{account['gid']}", headers=admin, json=defaults).status_code == 200
                 wake(account)

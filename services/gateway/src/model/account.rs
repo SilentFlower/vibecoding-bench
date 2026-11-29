@@ -37,8 +37,6 @@ impl TuiSystemPromptPolicy {
     }
 }
 
-/// 新账号默认允许透传 `context-1m-2025-08-07` 的模型白名单。
-pub const DEFAULT_ALLOW_1M_MODELS: &str = "opus,claude-sonnet-5";
 /// 上游 session 池默认容量；只有账号显式开启时生效。
 pub const DEFAULT_UPSTREAM_SESSION_POOL_SIZE: i32 = 3;
 /// 上游 session 池容量上限。
@@ -112,37 +110,6 @@ impl From<String> for AccountStatus {
             "error" => Self::Error,
             "disabled" => Self::Disabled,
             _ => Self::Active,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum BillingMode {
-    Strip,
-    Rewrite,
-}
-
-impl Default for BillingMode {
-    fn default() -> Self {
-        Self::Strip
-    }
-}
-
-impl std::fmt::Display for BillingMode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Strip => write!(f, "strip"),
-            Self::Rewrite => write!(f, "rewrite"),
-        }
-    }
-}
-
-impl From<String> for BillingMode {
-    fn from(s: String) -> Self {
-        match s.as_str() {
-            "rewrite" => Self::Rewrite,
-            _ => Self::Strip,
         }
     }
 }
@@ -248,7 +215,6 @@ pub struct Account {
     #[serde(rename = "canonical_prompt_env")]
     pub canonical_prompt: Value,
     pub canonical_process: Value,
-    pub billing_mode: BillingMode,
     /// 账号请求构造后端；历史默认沿用原有 Rust 转发。
     #[serde(default = "default_request_backend")]
     pub request_backend: String,
@@ -283,18 +249,9 @@ pub struct Account {
     pub rate_limit_reset_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub disable_reason: String,
-    /// 是否启用自动遥测。
-    #[serde(default)]
-    pub auto_telemetry: bool,
     /// 是否启用后台自动轮询用量数据（仅 OAuth 账号有效）。
     #[serde(default)]
     pub auto_poll_usage: bool,
-    /// 允许透传 `context-1m-2025-08-07` beta 的模型模式列表，逗号分隔，大小写不敏感，
-    /// 匹配方式为"子串包含"。留空 = 不放行（所有模型都 filter 掉 context-1m）。
-    /// 默认 `"opus,claude-sonnet-5"`，与 2.1.197 Sonnet 5 抓包一致；
-    /// 不使用宽泛 `"sonnet"`，避免误放行 Sonnet 4.6。
-    #[serde(default = "default_allow_1m_models")]
-    pub allow_1m_models: String,
     /// 是否允许客户端申请 Fast；默认禁止，同时移除根级 `speed: "fast"` 和 Fast beta，回落普通模式。
     #[serde(default)]
     pub allow_fast_mode: bool,
@@ -310,9 +267,6 @@ pub struct Account {
     /// 上游 session 池 TTL 刷新策略：`mapped_request` 或 `owner_only`。
     #[serde(default = "default_upstream_session_refresh_policy")]
     pub upstream_session_refresh_policy: String,
-    /// 累计发送的遥测请求次数。
-    #[serde(default)]
-    pub telemetry_count: i64,
     #[serde(default)]
     pub usage_data: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -330,9 +284,6 @@ fn default_concurrency() -> i32 {
 }
 fn default_priority() -> i32 {
     50
-}
-fn default_allow_1m_models() -> String {
-    DEFAULT_ALLOW_1M_MODELS.to_string()
 }
 fn default_upstream_session_pool_size() -> i32 {
     DEFAULT_UPSTREAM_SESSION_POOL_SIZE

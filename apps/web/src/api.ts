@@ -118,7 +118,6 @@ export interface Account {
       rss_max_bytes?: number | null
     }
   }
-  billing_mode: string
   request_backend?: RequestBackend
   request_backend_pending?: RequestBackend | null
   request_backend_revision?: number
@@ -142,9 +141,7 @@ export interface Account {
   rpm_remaining?: number | null
   rpm_window_reset_at?: string
   rpm_saturated?: boolean
-  auto_telemetry: boolean
   auto_poll_usage: boolean
-  allow_1m_models: string
   allow_fast_mode: boolean
   upstream_session_pool_enabled: boolean
   upstream_session_pool_size: number
@@ -154,8 +151,6 @@ export interface Account {
   upstream_session_pool_capacity?: number
   upstream_session_pool_oldest_last_seen_ms?: number | null
   upstream_session_pool_newest_last_seen_ms?: number | null
-  telemetry_count: number
-  telemetry_expires_at?: string
   v3_scheduling?: SchedulingSummary
   v3_scheduling_error?: string
   current_concurrency?: number

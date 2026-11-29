@@ -8,7 +8,7 @@ use sqlx::{AnyPool, Row};
 use crate::error::AppError;
 use crate::model::account::Account;
 use crate::model::request_usage::{RequestUsage, WindowUsage};
-use crate::service::telemetry::MessageTelemetryUsage;
+use crate::service::usage::MessageUsage;
 use crate::service::usage_pricing::{cache_write_tokens, price_version};
 
 /// 一次真实上游调用的数值摘要，不保存正文或凭据。
@@ -18,7 +18,7 @@ pub struct UsageRecord {
     pub account_id: i64,
     pub started_at: DateTime<Utc>,
     pub model: String,
-    pub usage: MessageTelemetryUsage,
+    pub usage: MessageUsage,
     pub cost_usd: Option<f64>,
     pub partial: bool,
 }
@@ -352,7 +352,7 @@ mod tests {
             account_id,
             started_at,
             model: "claude-sonnet-5".into(),
-            usage: MessageTelemetryUsage {
+            usage: MessageUsage {
                 input_tokens: 100,
                 output_tokens: 10,
                 cache_read_input_tokens: 20,

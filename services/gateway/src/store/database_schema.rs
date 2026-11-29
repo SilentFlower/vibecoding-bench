@@ -1500,7 +1500,7 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .expect("upgraded allow_1m_models");
-        assert_eq!(upgraded, crate::model::account::DEFAULT_ALLOW_1M_MODELS);
+        assert_eq!(upgraded, super::DEFAULT_ALLOW_1M_MODELS);
 
         let custom: String =
             sqlx::query_scalar("SELECT allow_1m_models FROM accounts WHERE email=$1")

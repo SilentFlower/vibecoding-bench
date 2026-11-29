@@ -2386,12 +2386,12 @@ global.fetch = async (_url, options) => {
         result = main.create_account_in_cc2api(1)
         self.assertTrue(result['created'])
         payload = client.create_account.call_args.args[0]
-        self.assertEqual({'billing_mode': 'rewrite', 'request_backend': 'native293',
+        self.assertEqual({'request_backend': 'native293',
             'five_hour_usage_limit_percent': 85, 'seven_day_usage_limit_percent': 80,
             'upstream_session_pool_enabled': True,
             'upstream_session_pool_size': 4, 'upstream_session_refresh_policy': 'owner_only',
             'concurrency': 4, 'rpm_limit': 50}, {key: payload[key] for key in (
-                'billing_mode', 'request_backend', 'five_hour_usage_limit_percent', 'seven_day_usage_limit_percent',
+                'request_backend', 'five_hour_usage_limit_percent', 'seven_day_usage_limit_percent',
                 'upstream_session_pool_enabled', 'upstream_session_pool_size',
                 'upstream_session_refresh_policy', 'concurrency', 'rpm_limit')})
         connection = main.get_db()

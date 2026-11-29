@@ -9,14 +9,11 @@ use crate::model::account::Account;
 use crate::service::oauth::OAUTH_TOKEN_URL;
 use crate::service::runtime_transport::{self, PreparedRequest};
 use crate::service::tui_backend::TUI_V2;
-use crate::service::version_profile::EVENT_LOGGING_V2_PATH;
 use crate::tlsfp::TlsProfileId;
 
 pub(crate) const BACKGROUND_HEADER: &str = "x-v3-background-purpose";
 pub(crate) const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 pub(crate) const TOKEN_TEST_URL: &str = "https://api.anthropic.com/v1/messages?beta=true";
-pub(crate) const TELEMETRY_BASE: &str = "https://api.anthropic.com";
-pub(crate) const GROWTHBOOK_CLIENT_KEY: &str = "sdk-zAZezfDKGoZuXXKe";
 
 /// 节点允许承接的固定后台动作，目标与方法由服务端常量决定。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,8 +21,6 @@ pub(crate) enum BackgroundPurpose {
     OAuthRefresh,
     Usage,
     TokenTest,
-    TelemetryBatch,
-    TelemetryEval,
 }
 
 impl BackgroundPurpose {
@@ -35,8 +30,6 @@ impl BackgroundPurpose {
             Self::OAuthRefresh => "oauth-refresh",
             Self::Usage => "usage",
             Self::TokenTest => "token-test",
-            Self::TelemetryBatch => "telemetry-batch",
-            Self::TelemetryEval => "telemetry-eval",
         }
     }
 
@@ -46,8 +39,6 @@ impl BackgroundPurpose {
             "oauth-refresh" => Ok(Self::OAuthRefresh),
             "usage" => Ok(Self::Usage),
             "token-test" => Ok(Self::TokenTest),
-            "telemetry-batch" => Ok(Self::TelemetryBatch),
-            "telemetry-eval" => Ok(Self::TelemetryEval),
             _ => Err(AppError::BadRequest("后台发送动作无效".into())),
         }
     }
@@ -57,8 +48,6 @@ impl BackgroundPurpose {
             Self::OAuthRefresh => OAUTH_TOKEN_URL.into(),
             Self::Usage => USAGE_URL.into(),
             Self::TokenTest => TOKEN_TEST_URL.into(),
-            Self::TelemetryBatch => format!("{TELEMETRY_BASE}{EVENT_LOGGING_V2_PATH}"),
-            Self::TelemetryEval => format!("{TELEMETRY_BASE}/api/eval/{GROWTHBOOK_CLIENT_KEY}"),
         }
     }
 
@@ -155,8 +144,6 @@ mod tests {
             BackgroundPurpose::OAuthRefresh,
             BackgroundPurpose::Usage,
             BackgroundPurpose::TokenTest,
-            BackgroundPurpose::TelemetryBatch,
-            BackgroundPurpose::TelemetryEval,
         ] {
             assert_eq!(BackgroundPurpose::parse(purpose.as_str()).unwrap(), purpose);
             let method = if purpose == BackgroundPurpose::Usage {

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use once_cell::sync::Lazy;
 use serde::Deserialize;
 
-use crate::service::telemetry::MessageTelemetryUsage;
+use crate::service::usage::MessageUsage;
 
 /// 从本机 sub2api 提取的版本化价格快照，不在业务请求中访问外部价格服务。
 #[derive(Deserialize)]
@@ -54,7 +54,7 @@ pub fn price_version() -> &'static str {
 /// @param speed 上游 usage 声明的 speed／service_tier。
 /// @param usage 上游已观察的 Token 摘要。
 /// @return 有依据的美元金额，无法定价时为 None。
-pub fn calculate_cost(model: &str, speed: &str, usage: MessageTelemetryUsage) -> Option<f64> {
+pub fn calculate_cost(model: &str, speed: &str, usage: MessageUsage) -> Option<f64> {
     let model = model.trim().to_ascii_lowercase().replace('.', "-");
     let model = model.strip_suffix("[1m]").unwrap_or(&model);
     let price = CATALOG.prices.get(model).or_else(|| {
@@ -150,7 +150,7 @@ pub fn calculate_cost(model: &str, speed: &str, usage: MessageTelemetryUsage) ->
 /// 返回缓存写入总量，避免 TTL 分项与 aggregate 重复累计。
 /// @param usage 上游用量摘要。
 /// @return 已知 aggregate；缺少 aggregate 时使用两个 TTL 分项之和。
-pub fn cache_write_tokens(usage: MessageTelemetryUsage) -> u64 {
+pub fn cache_write_tokens(usage: MessageUsage) -> u64 {
     if usage.cache_creation_input_tokens > 0 {
         usage.cache_creation_input_tokens
     } else {
@@ -166,7 +166,7 @@ mod tests {
 
     #[test]
     fn known_prices_separate_cache_ttls_and_versions() {
-        let usage = MessageTelemetryUsage {
+        let usage = MessageUsage {
             input_tokens: 1_000_000,
             output_tokens: 100_000,
             cache_read_input_tokens: 2_000_000,
@@ -184,14 +184,14 @@ mod tests {
 
     #[test]
     fn fast_aliases_and_long_context_use_reference_policies() {
-        let usage = MessageTelemetryUsage {
+        let usage = MessageUsage {
             input_tokens: 100_001,
             output_tokens: 10_000,
             ..Default::default()
         };
         let cost = calculate_cost("claude-haiku-5-5", "", usage).unwrap();
         assert!((cost - 0.0750005).abs() < 1e-9);
-        let usage = MessageTelemetryUsage {
+        let usage = MessageUsage {
             input_tokens: 1_000_000,
             ..Default::default()
         };
@@ -201,7 +201,7 @@ mod tests {
             Some(5.0)
         );
         assert_eq!(calculate_cost("claude-sonnet-5", "", usage), Some(3.0));
-        let usage = MessageTelemetryUsage {
+        let usage = MessageUsage {
             input_tokens: 1_000_000,
             output_tokens: 100_000,
             ..Default::default()

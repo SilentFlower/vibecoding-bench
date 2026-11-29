@@ -7,7 +7,7 @@ use std::fs::remove_file;
 use std::sync::Arc;
 
 use claude_code_gateway::model::account::{
-    Account, AccountAuthType, AccountStatus, BillingMode, DEFAULT_UPSTREAM_SESSION_POOL_SIZE,
+    Account, AccountAuthType, AccountStatus, DEFAULT_UPSTREAM_SESSION_POOL_SIZE,
     DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY, DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
 };
 use claude_code_gateway::model::credential_ownership::{
@@ -403,7 +403,6 @@ fn new_account(email: &str) -> Account {
         canonical_prompt: serde_json::json!({}),
         canonical_process: serde_json::json!({}),
         request_backend: "legacy".into(),
-        billing_mode: BillingMode::Strip,
         account_uuid: None,
         organization_uuid: None,
         subscription_type: None,
@@ -416,15 +415,12 @@ fn new_account(email: &str) -> Account {
         rate_limited_at: None,
         rate_limit_reset_at: None,
         disable_reason: String::new(),
-        auto_telemetry: false,
         auto_poll_usage: false,
-        allow_1m_models: "opus".into(),
         allow_fast_mode: false,
         upstream_session_pool_enabled: false,
         upstream_session_pool_size: DEFAULT_UPSTREAM_SESSION_POOL_SIZE,
         upstream_session_ttl_minutes: DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
         upstream_session_refresh_policy: DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY.into(),
-        telemetry_count: 0,
         usage_data: serde_json::json!({}),
         usage_fetched_at: None,
         created_at: Utc::now(),

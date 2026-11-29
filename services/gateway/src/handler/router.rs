@@ -30,9 +30,9 @@ use crate::error::AppError;
 use crate::middleware::auth::{admin_auth, extract_key};
 use crate::model::account::{
     Account, AccountAuthType, AccountStatus, CanonicalEnvData, CanonicalProcessData,
-    CanonicalPromptEnvData, CliProcessImport, DEFAULT_ALLOW_1M_MODELS,
-    DEFAULT_UPSTREAM_SESSION_POOL_SIZE, DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY,
-    DEFAULT_UPSTREAM_SESSION_TTL_MINUTES, OAuthCredentialImport, TuiSystemPromptPolicy,
+    CanonicalPromptEnvData, CliProcessImport, DEFAULT_UPSTREAM_SESSION_POOL_SIZE,
+    DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY, DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
+    OAuthCredentialImport, TuiSystemPromptPolicy,
 };
 use crate::model::api_token::{self, ApiToken};
 use crate::model::credential_ownership::CredentialOwnershipInput;
@@ -62,7 +62,6 @@ use crate::service::rewriter::{
 use crate::service::runtime_bridge::{self, RuntimeConfigPermit};
 use crate::service::runtime_transport::tui_runtime_configured;
 use crate::service::system_update;
-use crate::service::telemetry::TelemetryService;
 use crate::service::tui_backend::TUI_V2;
 use crate::service::tui_receipt_recovery::{self, ReceiptPage, ReceiptView};
 use crate::service::v3_scheduling::{PhaseCounts, SchedulingConfig, now_ms};
@@ -107,7 +106,6 @@ pub struct AppState {
     pub settings_store: Arc<SettingsStore>,
     pub prime_log_store: Arc<PrimeLogStore>,
     pub oauth_flow_svc: Arc<OAuthFlowService>,
-    pub telemetry_svc: Arc<TelemetryService>,
     pub proxy_svc: Arc<ProxyService>,
     pub admin_password: String,
 }
@@ -121,7 +119,6 @@ pub fn build_router(
     settings_store: Arc<SettingsStore>,
     prime_log_store: Arc<PrimeLogStore>,
     oauth_flow_svc: Arc<OAuthFlowService>,
-    telemetry_svc: Arc<TelemetryService>,
 ) -> Router {
     let proxy_svc = Arc::new(ProxyService::new(settings_store.database_pool()));
     let state = AppState {
@@ -134,7 +131,6 @@ pub fn build_router(
         settings_store,
         prime_log_store,
         oauth_flow_svc,
-        telemetry_svc,
         admin_password: cfg.admin.password.clone(),
     };
 
@@ -615,9 +611,6 @@ async fn list_accounts(
             .and_then(|stats| stats.get(&a.id))
             .map(|stats| serde_json::to_value(stats).unwrap_or_default())
             .unwrap_or_default();
-        if let Some(expires) = state.telemetry_svc.get_session_expires_at(a.id).await {
-            obj["telemetry_expires_at"] = serde_json::json!(expires.to_rfc3339());
-        }
         // 附加实时调度评分和并发/排队状态
         let si = append_account_live_metrics(&state.account_svc, a, &mut obj).await;
         if state.account_svc.scheduler().is_some() {
@@ -724,7 +717,6 @@ struct CreateAccountRequest {
     proxy_url: Option<String>,
     proxy_id: Option<String>,
     proxy_revision: Option<String>,
-    billing_mode: Option<String>,
     request_backend: Option<String>,
     account_uuid: Option<String>,
     organization_uuid: Option<String>,
@@ -737,9 +729,7 @@ struct CreateAccountRequest {
     five_hour_usage_limit_percent: i32,
     #[serde(default)]
     seven_day_usage_limit_percent: i32,
-    auto_telemetry: Option<bool>,
     auto_poll_usage: Option<bool>,
-    allow_1m_models: Option<String>,
     allow_fast_mode: Option<bool>,
     upstream_session_pool_enabled: Option<bool>,
     upstream_session_pool_size: Option<i32>,
@@ -1283,7 +1273,6 @@ async fn create_account(
                 .request_backend
                 .as_deref()
                 .is_some_and(|value| value != "legacy")
-            || req.auto_telemetry == Some(true)
             || req.auto_poll_usage == Some(true)
             || req.five_hour_usage_limit_percent != 0
             || req.seven_day_usage_limit_percent != 0)
@@ -1369,7 +1358,6 @@ async fn create_account(
         canonical_prompt: serde_json::json!({}),
         canonical_process: serde_json::json!({}),
         request_backend: backend,
-        billing_mode: req.billing_mode.unwrap_or_else(|| "strip".into()).into(),
         account_uuid: req.account_uuid,
         organization_uuid: req.organization_uuid,
         subscription_type: req.subscription_type,
@@ -1382,11 +1370,7 @@ async fn create_account(
         rate_limited_at: None,
         rate_limit_reset_at: None,
         disable_reason: String::new(),
-        auto_telemetry: req.auto_telemetry.unwrap_or(false),
         auto_poll_usage: req.auto_poll_usage.unwrap_or(false),
-        allow_1m_models: req
-            .allow_1m_models
-            .unwrap_or_else(|| DEFAULT_ALLOW_1M_MODELS.to_string()),
         allow_fast_mode: req.allow_fast_mode.unwrap_or(false),
         upstream_session_pool_enabled: req.upstream_session_pool_enabled.unwrap_or(false),
         upstream_session_pool_size: req
@@ -1398,7 +1382,6 @@ async fn create_account(
         upstream_session_refresh_policy: req
             .upstream_session_refresh_policy
             .unwrap_or_else(|| DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY.to_string()),
-        telemetry_count: 0,
         usage_data: serde_json::json!({}),
         usage_fetched_at: None,
         created_at: chrono::Utc::now(),
@@ -1543,6 +1526,12 @@ async fn update_account(
         None
     };
     let mut updates = updates;
+    // 老客户端可能随表单提交已退役的键，先剔除它们再判断本次更新的类型。
+    if let Some(fields) = updates.as_object_mut() {
+        for retired in ["billing_mode", "allow_1m_models", "auto_telemetry"] {
+            fields.remove(retired);
+        }
+    }
     if let Some(selected) = updates.get("proxy_id").cloned() {
         if updates.get("proxy_url").is_some() {
             return Err(AppError::BadRequest("代理ID与地址不能同时提交".into()));
@@ -1985,11 +1974,6 @@ async fn update_account(
             }
         }
     }
-    if let Some(billing_mode) = updates.get("billing_mode").and_then(|v| v.as_str()) {
-        if !billing_mode.is_empty() {
-            existing.billing_mode = billing_mode.to_string().into();
-        }
-    }
     if updates.get("account_uuid").is_some() {
         existing.account_uuid = updates
             .get("account_uuid")
@@ -2002,14 +1986,8 @@ async fn update_account(
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
     }
-    if let Some(auto_telemetry) = updates.get("auto_telemetry").and_then(|v| v.as_bool()) {
-        existing.auto_telemetry = auto_telemetry;
-    }
     if let Some(auto_poll_usage) = updates.get("auto_poll_usage").and_then(|v| v.as_bool()) {
         existing.auto_poll_usage = auto_poll_usage;
-    }
-    if let Some(allow_1m_models) = updates.get("allow_1m_models").and_then(|v| v.as_str()) {
-        existing.allow_1m_models = allow_1m_models.to_string();
     }
     if let Some(allow_fast_mode) = updates.get("allow_fast_mode").and_then(|v| v.as_bool()) {
         existing.allow_fast_mode = allow_fast_mode;
@@ -3385,7 +3363,6 @@ mod tests {
     use crate::service::oauth::TokenTester;
     use crate::service::oauth_flow::OAuthFlowService;
     use crate::service::rewriter::Rewriter;
-    use crate::service::telemetry::TelemetryService;
     use crate::service::v3_scheduling::{RequestPhase, SchedulingConfig, V3Scheduler, now_ms};
     use crate::service::version_profile::ClaudeCodeProfileSelectionMode;
     use crate::store::account_store::AccountStore;
@@ -3459,7 +3436,6 @@ mod tests {
             account_service = account_service.with_scheduler(scheduler);
         }
         let account_svc = Arc::new(account_service);
-        let telemetry_svc = Arc::new(TelemetryService::new(account_store, account_svc.clone()));
         let gateway_svc = Arc::new(
             GatewayService::new(
                 account_svc.clone(),
@@ -3502,7 +3478,6 @@ mod tests {
             settings_store.clone(),
             Arc::new(PrimeLogStore::new(pool.clone())),
             Arc::new(OAuthFlowService::new()),
-            telemetry_svc,
         );
         (router, gateway_svc, settings_store, pool, account_svc)
     }
@@ -3942,7 +3917,15 @@ mod tests {
         ] {
             assert_eq!(account[key], value);
         }
-        assert_eq!(account["billing_mode"], "rewrite");
+        for field in [
+            "billing_mode",
+            "auto_telemetry",
+            "allow_1m_models",
+            "telemetry_count",
+            "telemetry_expires_at",
+        ] {
+            assert!(account.get(field).is_none(), "{field}");
+        }
         assert_eq!(account["upstream_session_refresh_policy"], "owner_only");
         let path = format!("/admin/accounts/{}", account["id"].as_i64().unwrap());
         for payload in [
@@ -4060,12 +4043,21 @@ mod tests {
             &path,
             json!({
                 "concurrency":1,"rpm_limit":17,"priority":23,"name":"hot-updated",
-                "five_hour_usage_limit_percent":81,"auto_telemetry":true,
+                "five_hour_usage_limit_percent":81,"auto_telemetry":true,"allow_1m_models":"","billing_mode":"rewrite",
                 "subscription_type":"ultra", "rate_limit_tier":null
             }),
         )
         .await;
         assert_eq!(code, StatusCode::OK, "{updated}");
+        let (noop, unchanged) = account_admin_json(
+            &app,
+            Method::PUT,
+            &path,
+            json!({"auto_telemetry":true,"allow_1m_models":"custom","billing_mode":"strip"}),
+        )
+        .await;
+        assert_eq!(noop, StatusCode::OK);
+        assert_eq!(unchanged["name"], "hot-updated");
         assert_eq!(updated["rpm_limit"], 17);
         assert_eq!(updated["priority"], 23);
         assert_eq!(updated["concurrency"], 1);
@@ -4888,7 +4880,7 @@ mod tests {
         assert_eq!(payload["claude_code_version_profile"], "2.1.293");
         assert_eq!(payload["total"], 1);
         assert_eq!(payload["data"][0]["canonical_env"]["version"], "2.1.293");
-        assert_eq!(payload["data"][0]["auto_telemetry"], false);
+        assert!(payload["data"][0].get("auto_telemetry").is_none());
     }
 
     #[tokio::test]

@@ -19,7 +19,6 @@ use claude_code_gateway::service::oauth::TokenTester;
 use claude_code_gateway::service::oauth_flow::OAuthFlowService;
 use claude_code_gateway::service::proxy::ProxyService;
 use claude_code_gateway::service::rewriter::Rewriter;
-use claude_code_gateway::service::telemetry::TelemetryService;
 use claude_code_gateway::store::{
     account_store::AccountStore, db, memory::MemoryStore, prime_log_store::PrimeLogStore,
     settings_store::SettingsStore, token_store::TokenStore, usage_store::UsageStore,
@@ -41,7 +40,6 @@ async fn fixture() -> (AppState, AnyPool, std::path::PathBuf) {
         cache.clone(),
         settings.clone(),
     ));
-    let telemetry = Arc::new(TelemetryService::new(store, accounts.clone()));
     let gateway = Arc::new(GatewayService::new(
         accounts.clone(),
         Arc::new(Rewriter::new()),
@@ -57,7 +55,6 @@ async fn fixture() -> (AppState, AnyPool, std::path::PathBuf) {
         settings_store: settings,
         prime_log_store: Arc::new(PrimeLogStore::new(pool.clone())),
         oauth_flow_svc: Arc::new(OAuthFlowService::new()),
-        telemetry_svc: telemetry,
         proxy_svc: Arc::new(ProxyService::new(pool.clone())),
         admin_password: "synthetic-admin".into(),
     };

@@ -311,7 +311,7 @@ pub async fn create(&self, a: &mut Account) -> Result<(), AppError>
 
 ### 3. Contracts
 
-- 只采集实际成功转发的 `/v1/messages`，独立于自动遥测开关；普通 JSON、SSE、压缩与提前断开都通过同一一次性上下文收口。EOF、末帧、body error 与 Drop 不得重复写入。首次实际非流探针调用计入，本地缓存命中、mock、count_tokens 和手动 usage 查询不计入。
+- 只采集实际成功转发的 `/v1/messages`；普通 JSON、SSE、压缩与提前断开都通过同一一次性上下文收口。EOF、末帧、body error 与 Drop 不得重复写入。首次实际非流探针调用计入，本地缓存命中、mock、count_tokens 和手动 usage 查询不计入。
 - 共用 `merge_message_usage` 的累计最大值语义；输入、输出、缓存读与缓存写总量分别累加，5m／1h 写入只是总写量明细，不能再次加入总 Token。采样和解码遵循[有界响应观察](#scenario-messages-响应的有界事件观察)；未知模型、无用量、损坏响应和中断使用未定价／部分记录状态，不能假装免费且完整。
 - Claude 价格由 `src/service/claude-pricing.json` 内置，版本来自本机 sub2api 快照及其明确兜底规则。已记录费用不随目录更新回算；不在业务热路径访问远程价格或参考仓库。该资源随现有 Docker `COPY src` 进入构建。
 - `usage_records` 只保存数值摘要，不保存正文、凭据和会话明文。时间统一为 UTC RFC3339 毫秒字符串；按时间至少保留完整周窗口，当前为八天，禁止按固定条数裁剪。已成功落库的记录重启后可读，异步尚未落盘的调用不承诺崩溃恢复。
@@ -360,7 +360,7 @@ pub async fn create(&self, a: &mut Account) -> Result<(), AppError>
 ### 1. Scope / Trigger
 
 - 修改 messages 请求观测、响应关联头、sender 请求 ID、诊断数据库、管理查询、留存或响应解析时适用。
-- 诊断用于排查实际调用行为，独立于 `usage_records` 计费和自动遥测。不得为了补齐诊断改变准入、画像、调度、重试、session 池或上游协议字节。
+- 诊断用于排查实际调用行为，独立于 `usage_records` 计费。不得为了补齐诊断改变准入、画像、调度、重试、session 池或上游协议字节。
 
 ### 2. Signatures
 
@@ -514,7 +514,7 @@ pub async fn create(&self, a: &mut Account) -> Result<(), AppError>
 - deflate 以有限 zlib 头分流兼容普通 zlib／raw 长流；合法 raw 可与 zlib 头冲突，晚期失败不重放整流为 raw，只标 partial／decode_error。此兼容边界不能描述成无条件保留旧整包 fallback。
 - 正常结束从外到内校验所有 codec 的真实完成、输入耗尽及 checksum；后续 footer 错误不能因已见 message_stop 而忽略。失败后停止该链观察，保留此前完整事件中的摘要；取走末端后，隐式 Drop 不得再观察、落库或运行失败内层 codec。
 - 用量 EOF／确定末帧为 complete，body error／Drop 为不完整；仍由 Option::take 保证一次写入。诊断先同步终结 attempt 再传播根结果，observation_failures 每个失败尝试计一次；TTFT 仍计到响应头。
-- 统计不再依赖 stateful 的 16 MiB 压缩副本，但该副本的锚点用途和自动遥测规则保持。首次真实探针、缓存命中及 count_tokens 的费用边界遵守前述窗口费用合同。
+- 统计不再依赖 stateful 的 16 MiB 压缩副本，但该副本仍用于锚点。首次真实探针、缓存命中及 count_tokens 的费用边界遵守前述窗口费用合同。
 
 ### 4. Validation & Error Matrix
 
