@@ -1,0 +1,41 @@
+{
+  "id": "v2-direct-production-tls-capture",
+  "name": "v2-direct-production-tls-capture",
+  "title": "V2 请求详情展示网关头部处理",
+  "description": "全部 V2 账号沿用现有设置；展示脱敏入口、头部处理动作与原因，最终 TLS 默认显示不支持。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "platform",
+  "priority": "P2",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-11-29",
+  "completedAt": "2026-11-29",
+  "closeout": {
+    "status": "closed",
+    "closedAt": "2026-11-29T08:47:22Z",
+    "blockers": []
+  },
+  "branch": "feat/v2-direct-production-tls-capture",
+  "base_branch": "flower2api",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {},
+  "progress": {
+    "completedSteps": [
+      "完成并验证 V2 网关入口及请求头决策展示和 TLS 不支持状态。",
+      "普通日志及账号关闭采集的行为已验证。"
+    ],
+    "partialStep": null,
+    "nextStep": "正式发布后按实际 V2 请求编号核对管理详情。",
+    "notes": "受管插件的发送前正文采集保留为后续版本事项。",
+    "updatedAt": "2026-11-29T08:47:22Z"
+  }
+}
