@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from runtime_files import atomic_text
-from tui_cache_policy import model_body
+from tui_cache_policy import ephemeral_marker, model_body
 from tui_input_policy import (
     DIRECT_API_FIELDS, NATIVE_PROVIDER_FIELDS, custom_tool_type, legacy_custom_tool_lists, native_system_text, ordinary_custom_tool,
 )
@@ -51,21 +51,22 @@ def _plain_text(block):
             and isinstance(block["text"], str) and bool(block["text"]))
 
 
-def _ephemeral_cache_marker(marker):
-    return (isinstance(marker, dict) and marker.keys() <= {"type", "ttl"}
-            and marker.get("type") == "ephemeral" and marker.get("ttl", "5m") in ("5m", "1h"))
-
-
 def _history_text(block):
     if "cache_control" not in block:
         return _plain_text(block)
     return (_plain_text({key: value for key, value in block.items() if key != "cache_control"})
-            and _ephemeral_cache_marker(block["cache_control"]))
+            and ephemeral_marker(block["cache_control"]))
 
 
-def _cached_tool(tool):
-    return (isinstance(tool, dict) and _ephemeral_cache_marker(tool.get("cache_control"))
-            and ordinary_custom_tool({key: value for key, value in tool.items() if key != "cache_control"}))
+def _direct_custom_tool(tool):
+    if not isinstance(tool, dict):
+        return False
+    if "cache_control" in tool and not ephemeral_marker(tool["cache_control"]):
+        return False
+    if "defer_loading" in tool and type(tool["defer_loading"]) is not bool:
+        return False
+    # MCP 登记使用标准名称和 schema。提供方的加载选项保存在原声明，随当次模型请求送达。
+    return ordinary_custom_tool({k: v for k, v in tool.items() if k not in ("defer_loading", "cache_control")})
 
 
 def _native_tool_declarations(tools):
@@ -205,7 +206,7 @@ def tool_result_has_text_blocks(block):
 
 def tool_result_has_cache_marker(block):
     """识别结果外层的显式缓存断点。@param block 工具结果。@return 是否为受支持的断点。"""
-    return _ephemeral_cache_marker(block.get("cache_control"))
+    return ephemeral_marker(block.get("cache_control"))
 
 
 def _historical_image_results(rows):
@@ -235,12 +236,12 @@ def _marked_blocks(content):
                     yield index, offset, block.get("tool_use_id"), inner
 
 
-def _history_with_ttl(history, cache_ttl):
+def _history_with_ttl(history, cache_ttl, *, client_marks=False):
     if cache_ttl == "off":
         return history
     # 账号 TTL 只重写直接标记。工具结果内层标记沿原发送策略保留。
     return model_body({"messages": history}, {"sub2api": False, "ttl": cache_ttl, "adaptive": False},
-                      native=False)["messages"]
+                      native=False, client_marks=client_marks)["messages"]
 
 
 def _automatic_tools(choice):
@@ -277,7 +278,7 @@ def _signed_group(blocks, *, native_names=False):
                 raise ValueError("原生助手工具名称必须为字符串")
             tool = {**block, "name": name.removeprefix(MCP_PREFIX) if native_names else name}
             # 缓存断点由客户端在后续轮次移动，不参与工具身份和原模型签名组的比对。
-            if _ephemeral_cache_marker(tool.get("cache_control")):
+            if ephemeral_marker(tool.get("cache_control")):
                 tool.pop("cache_control")
             if tool.get("caller") == {"type": "direct"}:
                 tool.pop("caller")
@@ -330,7 +331,7 @@ def _closed_history(rows, *, result_types=(str,), signed_rows=(), native_cc=Fals
                 continue
             if (row["role"] == "assistant" and block.get("type") == "tool_use"
                     and block.keys() - {"cache_control"} == {"type", "id", "name", "input"}
-                    and ("cache_control" not in block or native_cc and _ephemeral_cache_marker(block["cache_control"]))
+                    and ("cache_control" not in block or native_cc and ephemeral_marker(block["cache_control"]))
                     and isinstance(block["id"], str) and block["id"]
                     and block["id"] not in seen and isinstance(block["name"], str)
                     and isinstance(block["input"], dict)):
@@ -463,6 +464,7 @@ class ColdHistory:
     context_management: dict | None = None
     native_cc: bool = False
     projected_messages: bool = False
+    client_mark_ttls: bool = False
 
     @classmethod
     def from_request(cls, body, system_policy="append", *, cache_ttl="off", read_history=None, signed_models=None,
@@ -559,10 +561,10 @@ class ColdHistory:
             # 普通 API 在终端内重建缓存布局。原生客户端由提供方请求的原消息定位断点。
             if direct_options is not None and cache_ttl != "off":
                 declared = model_body({"tools": declared}, {"sub2api": False, "ttl": cache_ttl, "adaptive": False},
-                                      native=False)["tools"]
+                                      native=False, client_marks=True)["tools"]
             cache_blocks = [
-                *(tool for tool in declared if _cached_tool(tool)),
-                *(block for row in _history_with_ttl(history, cache_ttl) for _, _, _, block in _marked_blocks(_blocks(row))),
+                *(tool for tool in declared if "cache_control" in tool and _direct_custom_tool(tool)),
+                *(block for row in _history_with_ttl(history, cache_ttl, client_marks=direct_options is not None) for _, _, _, block in _marked_blocks(_blocks(row))),
             ]
             if len(cache_blocks) > 4:
                 return None
@@ -574,12 +576,14 @@ class ColdHistory:
             choice = None
         elif "tool_choice" in body and not (_automatic_tools(choice) if declared else choice == {"type": "none"}):
             return None
-        if not native_cc and not all(ordinary_custom_tool(tool) or (direct_options is not None and _cached_tool(tool))
+        if not native_cc and not all(ordinary_custom_tool(tool) or (direct_options is not None and _direct_custom_tool(tool))
                                      for tool in declared):
             return None
         system = body.get("system")
         if isinstance(system, list):
-            if any(block.keys() != {"type", "text"} for block in system):
+            if any(block.keys() != {"type", "text"} and not (
+                    direct_options is not None and block.keys() == {"type", "text", "cache_control"}
+                    and ephemeral_marker(block["cache_control"])) for block in system):
                 return None
             system = "\n".join(block["text"] for block in system)
         if system_policy != "replace":
@@ -593,7 +597,8 @@ class ColdHistory:
         return cls(history, body["model"], content[0].get("text", ""), system, tools, maximum,
                    thinking, system_policy, output.get("effort"),
                    tuple(content) if len(content) > 1 or not _plain_text(content[0]) else (), choice, cache_ttl,
-                   tuple(sorted(signed_models.items())), context_management=context_management, native_cc=native_cc)
+                   tuple(sorted(signed_models.items())), context_management=context_management, native_cc=native_cc,
+                   client_mark_ttls=direct_options is not None)
 
     @classmethod
     def from_cc(cls, body, *, restoring_receipt=False, cache_ttl="off", read_history=None, direct_options):
@@ -892,7 +897,7 @@ class ColdHistory:
     def _grouped_history(self):
         reminder_index = self._reminder_index()
         history = []
-        for index, row in enumerate(_history_with_ttl(self.history, self.cache_ttl)):
+        for index, row in enumerate(_history_with_ttl(self.history, self.cache_ttl, client_marks=self.client_mark_ttls)):
             blocks = _blocks(row)
             if self.native_cc and row["role"] == "assistant":
                 # 终端重建可见对话；实际模型请求沿用原生 messages，包括原签名和思考块。
@@ -923,12 +928,16 @@ class ColdHistory:
         """检查是否由客户明确选择断点。@return 是否需要禁用引擎自动放置断点。"""
         return self.has_history_cache_markers() or any("cache_control" in tool for tool in self.tools.values())
 
-    def configured_tool_declarations(self):
-        """取得需通过 CLI 参数保留缓存的工具声明。@return 模型的有序声明或空。"""
-        if self.native_cc or not any("cache_control" in tool for tool in self.tools.values()):
+    def configured_tool_declarations(self, selected=None):
+        """取得本轮普通客户端的模型工具声明。@param selected 本轮点名的模型端名称。@return 有序声明或空。"""
+        if self.native_cc:
             return None
-        # 声明保留实收映射名，客户端回执继续通过受管 MCP 使用原调用 ID。
-        return [{**tool, "name": name} for name, tool in self.tools.items()]
+        if selected is not None:
+            # 仅缩小本轮模型所见的工具目录。后续自动选择及在途回执仍用原会话的 MCP 注册。
+            return [{**self.tools[selected], "name": selected}]
+        if any("cache_control" in tool or "defer_loading" in tool for tool in self.tools.values()):
+            return [{**tool, "name": name} for name, tool in self.tools.items()]
+        return None
 
     def matches_history_tool_images(self, native):
         """核对旧工具图文结果。@param native CLI 实际正文。@return 已确认图文仍按原工具 ID 交付。"""

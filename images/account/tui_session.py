@@ -1419,7 +1419,7 @@ def _auto_mode_classifier(body):
 
 def _native_provider_options(body, policy, cache_ttl):
     # 用外层的原名、角色和工具回执构造本轮业务字段，账户认证和计费封口仍由官方引擎生成。
-    effective = model_body(body, {**(policy or {"sub2api": False, "adaptive": False}), "ttl": cache_ttl}, native=True)
+    effective = model_body(body, {**(policy or {"sub2api": False, "adaptive": False}), "ttl": cache_ttl}, native=True, client_marks=True)
     return {"tools": [], **{key: value for key, value in effective.items() if key in NATIVE_PROVIDER_FIELDS}}
 
 
@@ -1481,7 +1481,11 @@ class _Reserved:
                 self.direct_options["messages"] = actor.cold_history.provider_messages(effective)
         if actor.direct is not None and actor.cold_history is not None:
             self.model_betas = _native_model_betas(self.direct_options, self.model_headers)
-            declarations = actor.cold_history.configured_tool_declarations()
+            choice = self.direct_options.get("tool_choice", {})
+            selected = choice.get("name") if choice.get("type") == "tool" else None
+            declarations = actor.cold_history.configured_tool_declarations(selected)
+            if selected and actor.cold_history.native_cc:
+                declarations = [tool for tool in self.direct_options["tools"] if tool["name"] == selected]
             if declarations is not None:
                 self.direct_options["tools"] = declarations
         self.cc_fork_scope = (
@@ -1997,7 +2001,7 @@ class SessionDriver:
         policy = reservation.get("body_policy")
         # input_message 已归一顶层思考参数。直发按实际模型的原生计划校验该参数。
         native_body_policy = not policy or not (policy["sub2api"] or (policy["adaptive"] and not self.direct_mode))
-        native_cache_ttl = policy["ttl"] if policy else "off"
+        native_cache_ttl = input_observation.cache_ttl or (policy["ttl"] if policy else "off")
         deadline = reservation["deadline_unix_ms"] / 1000
         native_history_allowed = (self.managed_oauth and reservation.get("native_cold_history") is True
                                   and native_body_policy and agent_hint is None and not is_native)

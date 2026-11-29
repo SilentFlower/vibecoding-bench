@@ -8,7 +8,7 @@ import math
 import re
 from uuid import UUID
 
-from tui_cache_policy import model_body
+from tui_cache_policy import direct_run_ttl, ephemeral_marker, model_body
 from tui_input_policy import InputRejection, native_input, validate_api, validate_api_row
 
 
@@ -243,6 +243,7 @@ class MessageInputObservation:
     """记录账号代发正文可核对的普通 Messages 指令落点。@param instruction_location 已组装的顶层落点。"""
 
     instruction_location: str | None = None
+    cache_ttl: str | None = None
 
 
 def input_message(
@@ -302,7 +303,10 @@ def input_message(
             invalid("invalid_system")
         for block in system:
             # V1 的普通 SDK 仅消费 type/text；显式消息级 system 走原位保留分支。
-            if not native and not has_system_row and block.keys() - {"type","text"}:
+            allowed = {"type", "text"}
+            if direct and ephemeral_marker(block.get("cache_control")):
+                allowed.add("cache_control")
+            if not native and not has_system_row and block.keys() - allowed:
                 raise InputRejection("unsupported_parameter")
             if block.get("type") != "text" or not isinstance(block.get("text"), str):
                 invalid("unsupported_parameter")
@@ -330,7 +334,13 @@ def input_message(
         raise ValueError("原生 safeguards 应为有序对象数组")
     # 整个公开流式请求保持原字节。需要 JSON 的客户端由外层聚合，模型仍然只请求一次。
     stream = body.get("stream", False)
-    outgoing = model_body(body, body_policy, native=native)
+    if direct:
+        ttl = direct_run_ttl(body, body_policy["ttl"] if body_policy else "off")
+        if observation is not None:
+            observation.cache_ttl = ttl
+        if ttl != (body_policy["ttl"] if body_policy else "off"):
+            body_policy = {**(body_policy or {"sub2api": False, "adaptive": False}), "ttl": ttl}
+    outgoing = model_body(body, body_policy, native=native, client_marks=direct)
     if (not native and not direct and "context_management" in outgoing and "thinking" in outgoing
             and outgoing["thinking"].get("type") not in ("enabled", "adaptive")
             and any(edit["type"] == "clear_thinking_20251015" for edit in outgoing["context_management"].get("edits", []))):

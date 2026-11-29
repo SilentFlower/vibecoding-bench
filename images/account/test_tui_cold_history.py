@@ -446,6 +446,22 @@ class ColdHistoryTests(TestCase):
         self.assertEqual(plan.provider_messages(rows)[1]["content"], [thought])
         self.assertEqual(ColdHistory.from_receipt_boundary(body, plan.receipt_boundary(), direct_options={}), plan)
 
+    def test_direct_cache_prompt_and_deferred_tools_survive_receipt_recovery(self):
+        """明确的系统指令及延迟声明在恢复后仍通过同一客户端工具 ID。@return 无。"""
+        body = {**self.body, "system": [{"type": "text", "text": "规则", "cache_control": {"type": "ephemeral"}}]}
+        for deferred in (True, False):
+            with self.subTest(deferred=deferred):
+                body["tools"] = [{"name": "Read", "input_schema": {"type": "object"}, "defer_loading": deferred}]
+                plan = ColdHistory.from_request(body, direct_options={})
+                self.assertEqual(plan.system, "规则")
+                self.assertEqual(plan.configured_tool_declarations("mcp__flower__Read"), [
+                    {**body["tools"][0], "name": "mcp__flower__Read"}])
+                self.assertEqual(plan.configured_tool_declarations(), [
+                    {**body["tools"][0], "name": "mcp__flower__Read"}])
+                self.assertEqual(ColdHistory.from_receipt_boundary(body, plan.receipt_boundary(), direct_options={}), plan)
+        body["tools"][0]["defer_loading"] = "true"
+        self.assertIsNone(ColdHistory.from_request(body, direct_options={}))
+
     def test_unpaired_and_unsupported_inputs_use_existing_contract(self):
         """检查缺配对及扩展字段按原入口合同准入。@return 无。"""
         missing = deepcopy(self.body)

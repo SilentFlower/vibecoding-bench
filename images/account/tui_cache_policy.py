@@ -1,4 +1,44 @@
-"""在已核验的账号请求上应用 V1 Messages 缓存策略，按需复制发生变化的协议字段。"""
+"""生成 Messages 缓存策略的业务副本，并为直发会话选择时长。"""
+
+import os
+
+
+def ephemeral_marker(value):
+    """核对交互引擎支持的临时缓存断点。@param value 客户端标记。@return 是否有效。"""
+    return (isinstance(value, dict) and value.keys() <= {"type", "ttl"}
+            and value.get("type") == "ephemeral" and value.get("ttl", "5m") in ("5m", "1h"))
+
+
+def _forced_short_ttl():
+    return os.environ.get("FORCE_PROMPT_CACHING_5M", "").lower() in ("1", "true", "yes", "on")
+
+
+def direct_run_ttl(body, preference):
+    """按客户端断点选择交互进程的缓存期。@param body 消息正文。
+    @param preference 本账号和请求角色的缓存设置。@return 本轮缓存期。
+    """
+    if _forced_short_ttl():
+        return "5m"
+
+    def blocks():
+        yield body
+        yield from body.get("tools", ())
+        if isinstance(body.get("system"), list):
+            yield from body["system"]
+        for row in body["messages"]:
+            if isinstance(row["content"], list):
+                yield from row["content"]
+
+    requested = None
+    for block in blocks():
+        mark = block.get("cache_control")
+        if not isinstance(mark, dict) or mark.get("type") != "ephemeral":
+            continue
+        if mark.get("ttl") == "1h":
+            return "1h"
+        if mark.get("ttl") == "5m" or ("ttl" not in mark and preference == "off"):
+            requested = "5m"
+    return requested or preference
 
 
 def _prefix(body):
@@ -135,9 +175,12 @@ def _map_changed(values, transform):
     return result
 
 
-def _ttl(body, ttl):
+def _ttl(body, ttl, *, client_marks):
     def block(value):
         cache = value.get("cache_control")
+        if client_marks and ephemeral_marker(cache) and ("ttl" in cache or ttl == "5m"):
+            # 同一会话可有一小时前缀和五分钟尾部。省略时长就是五分钟。
+            return value
         if (
             isinstance(cache, dict)
             and cache.get("type") == "ephemeral"
@@ -159,18 +202,19 @@ def _ttl(body, ttl):
     return result
 
 
-def model_body(body, policy, *, native):
+def model_body(body, policy, *, native, client_marks=False):
     """为模型生成本轮正文，历史和工具校验继续引用原输入。
 
     @param body 通过 Messages 校验的原始对象。@param policy 已鉴权的本轮策略。
     @param native 原生正文校验后的分类。
+    @param client_marks 保留直发客户端已声明的断点时长。
     @return 无语义变化时返回原对象，否则只复制需要改动的容器。
     """
     if not policy:
         return body
     result = _layout(body) if policy["sub2api"] else body
     if policy["ttl"] != "off":
-        result = _ttl(result, policy["ttl"])
+        result = _ttl(result, policy["ttl"], client_marks=client_marks and not _forced_short_ttl())
     if policy["adaptive"] and body.get("thinking", {}).get("type") == "disabled":
         thinking = {**body["thinking"], "type": "adaptive"}
         if "display" not in thinking and not native:

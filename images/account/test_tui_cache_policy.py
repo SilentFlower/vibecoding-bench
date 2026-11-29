@@ -2,8 +2,9 @@
 
 import json
 import unittest
+from unittest.mock import patch
 
-from tui_messages import input_message
+from tui_messages import MessageInputObservation, input_message
 
 
 def _policy(sub2api=True, ttl="off", adaptive=False):
@@ -47,6 +48,25 @@ def _wire(body, policy, *, native=False):
 
 class PolicyTests(unittest.TestCase):
     """按实际模型字节检查布局、继承、批量覆盖及原始历史。"""
+
+    def test_direct_cache_uses_model_marks_and_ignores_tool_arguments(self):
+        """主轮和子轮共用请求选择规则，只读取协议断点，保留混合时长。@return 无。"""
+        body = _request([("user", [_text("当前", cache_control=_cache("5m"))])],
+                        system=[_text("规则", cache_control=_cache("1h"))])
+        for forced, run_ttl, prefix in [("", "1h", "1h"), ("true", "5m", "5m")]:
+            observed = MessageInputObservation()
+            with patch.dict("os.environ", {"FORCE_PROMPT_CACHING_5M": forced}):
+                _, _, wire = input_message(json.dumps(body), body_policy=_policy(False, "5m"),
+                                           direct=True, observation=observed)
+            self.assertEqual(observed.cache_ttl, run_ttl)
+            sent = json.loads(wire)
+            self.assertEqual(sent["system"][0]["cache_control"], _cache(prefix))
+            self.assertEqual(sent["messages"][0]["content"][0]["cache_control"], _cache("5m"))
+        del body["system"]
+        body["tools"] = [{"name": "Echo", "input_schema": {"const": {"cache_control": _cache("1h")}}}]
+        observed = MessageInputObservation()
+        input_message(json.dumps(body), body_policy=_policy(False, "1h"), direct=True, observation=observed)
+        self.assertEqual(observed.cache_ttl, "5m")
 
     def test_prefix_budget_prioritizes_tail_and_only_normalizes_selected_strings(self):
         """同时覆盖无前缀直到四个前缀断点，尾部优先，原历史形状保留。@return 无。"""
