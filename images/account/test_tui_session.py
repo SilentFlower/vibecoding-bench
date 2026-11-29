@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 import time
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Condition, Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -17,7 +17,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "services/orchestrator"))
 from tui_capacity import TuiCapacity
 from tui_reconnect import ReceiptCheckpoints, digest
-from tui_session import SessionDriver, _Actor, _cc_fork_scope, _install_mod, _receipt_request
+from tui_session import SessionDriver, _Actor, _completed_children, _cc_fork_scope, _install_mod, _receipt_request
 from tui_messages import (
     ModelResponseError,
     SubagentAmbiguousError,
@@ -39,7 +39,7 @@ class SessionTests(unittest.TestCase):
 
     def test_terminal_tools_release_the_worker_but_preserve_the_receipt(self):
         """终结工具只占用短暂错误回传窗口，普通工具和原回执继续有效。@return 无。"""
-        for names, child, seconds in ((["StructuredOutput"], False, 30), (["SubagentHandback"], True, 30),
+        for names, child, seconds in ((["StructuredOutput"], False, 30), (["SubagentHandback"], True, 3600),
                                       (["Read", "SubagentHandback"], True, 3600), (["Read"], False, 3600)):
             with self.subTest(names=names, child=child):
                 actor = Mock()
@@ -52,8 +52,49 @@ class SessionTests(unittest.TestCase):
                 actor.cold_history.native_cc = True
                 with patch("tui_session.time.monotonic", return_value=100):
                     _Actor._finish_step(actor)
+                self.assertIs(actor.handed_back, child and names == ["SubagentHandback"])
                 self.assertEqual(actor.wait_until, 100 + seconds)
                 self.assertEqual(actor.driver.checkpoints.offer.call_args.args[4], 3600)
+
+    def test_parked_children_are_released_by_the_owning_notification(self):
+        """完成通知匹配子任务和父派工两者；兄弟的普通工具继续驻留。@return 无。"""
+        scope = (13, "env", 1, 4, "public")
+        notice = ("<task-notification><task-id>child</task-id><tool-use-id>parent-tool</tool-use-id>"
+                  "<status>completed</status><summary>done</summary></task-notification>")
+        parent_tool = sha256(b"parent-tool").digest()
+        def parked(hint, name, identifier):
+            actor = Mock()
+            actor.identity = (*scope, hint)
+            actor.reservation = {"agent_hint": hint}
+            actor.agent_offer.parent_identity = scope
+            actor.agent_offer.tool_digest = parent_tool
+            actor.expected = [{"type": "tool_use", "id": identifier, "name": name}]
+            actor.finished, actor.parked_at, actor.wait_until, actor.claim = True, 80, 3600, None
+            actor.dead = Event()
+            actor.changed = Condition()
+            actor.receipt_revision = "original"
+            return actor
+
+        child = parked("child", "SubagentHandback", "a")
+        sibling = parked("sibling", "Read", "b")
+        caller = SimpleNamespace(identity=scope, fork_origin=(sibling.identity, "original"))
+        with closing(self._driver()) as driver, patch("tui_session.time.monotonic", return_value=100):
+            driver.sessions.update({child.identity: child, sibling.identity: sibling})
+            try:
+                self.assertTrue(driver.receipt_group_idle(scope, digest(["previous"])))
+                self.assertFalse(driver.receipt_group_idle(scope, digest(["a"])))
+                tool = {"role": "user", "content": [{"type": "tool_result", "content": notice}]}
+                self.assertEqual(_completed_children([tool]), {})
+                self.assertEqual(_completed_children([{"role": "user", "content": notice},
+                                                      {"role": "assistant", "content": "ok"}]), {})
+                driver._release_parked(caller.identity, caller.fork_origin, {"child": b"wrong-parent"})
+                child.abort.assert_not_called()
+                driver._release_parked(caller.identity, caller.fork_origin, _completed_children([{"role": "user", "content": notice}]))
+                child.abort.assert_called_once()
+                sibling.abort.assert_not_called()
+                self.assertEqual(sibling.wait_until, 400)
+            finally:
+                driver.sessions.clear()
 
     def test_subagent_questions_can_use_older_tool_groups_with_their_own_history(self):
         """连续发工具和恢复进程后，同一子代理仍能按声明找到原分支。@return 无。"""

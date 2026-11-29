@@ -1081,6 +1081,8 @@ const TUI_RECEIPT_PROBE_HEADER: &str = "x-v3-tui-receipt-probe";
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TuiReceiptProbe {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) tool_group: Option<String>,
     pub(super) principal_id: i64,
     pub(super) session_id: String,
 }
@@ -1098,7 +1100,12 @@ impl TuiReceiptProbe {
         }
         let raw = STANDARD.decode(value.as_bytes()).map_err(|_| invalid())?;
         let probe: Self = serde_json::from_slice(&raw).map_err(|_| invalid())?;
-        if probe.principal_id <= 0 || !valid_id(&probe.session_id) {
+        if probe.principal_id <= 0
+            || !valid_id(&probe.session_id)
+            || probe.tool_group.as_ref().is_some_and(|digest| {
+                digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        {
             return Err(invalid());
         }
         Ok(Some(probe))
@@ -1557,6 +1564,7 @@ pub(super) fn tui_later_generation(registered: &str, actual: &str) -> bool {
 }
 
 /// 已核验能力的当前 sender。后续准备直接复用同一已认证传输。
+#[derive(Clone)]
 pub(super) struct TuiReadySender {
     client: Client,
     binding: TransportBinding,
@@ -2080,6 +2088,7 @@ fn tui_private_body(response: reqwest::Response) -> Body {
 }
 
 /// 同一公开请求的原文和解析线索；身份、路由与认证始终由预留绑定独立校验。
+#[derive(Clone, Copy)]
 pub(super) struct TuiMessagesInput<'a> {
     pub body: &'a Bytes,
     pub headers: &'a HeaderMap,
@@ -2126,6 +2135,7 @@ const TUI_PREPARE_REASON: &str = "x-v3-tui-prepare-reason";
 pub(super) fn tui_input_rejection(reason: &str) -> Option<AppError> {
     use StatusCode as S;
     const REASONS: &[(&str, S, &str)] = &[
+        ("tool_history_changed", S::CONFLICT, "本次历史需要独立执行"),
         ("outstanding_tool", S::CONFLICT, "该轮已开始交付新的工具。请提交该工具 ID 的执行结果后继续"),
         ("recovery_used", S::CONFLICT, "本轮替代生成已提交，请先核对该次响应"),
         ("unrecoverable_tool", S::BAD_REQUEST, "缺少原工具轮的有效恢复记录，请核对原会话和工具结果"),

@@ -82,8 +82,8 @@ use crate::service::telemetry::{
 };
 use crate::service::tui_backend::{self, TUI_V2};
 use crate::service::tui_native_drain::{
-    NativeTurn, active_agent_account, continuation_account, receipt_fork, recovery_row,
-    summary_account,
+    NativeTurn, ReceiptFork, active_agent_account, continuation_account, receipt_fork,
+    recovery_row, summary_account,
 };
 use crate::service::tui_reconnect::{self, BeforeHeaders, Reconnects, Reservation};
 use crate::service::tui_sender_response::RefusalProjectionFailure;
@@ -2506,19 +2506,21 @@ impl GatewayService {
                 Err(error) => return Err(error),
             }
         }
-        let cc_fork = client_type == ClientType::ClaudeCode
+        let native_receipt = client_type == ClientType::ClaudeCode
             && has_billing
-            && runtime_transport::tui_cli_format(&native_header_map) == Some("claude_code")
-            && !native_header_map.contains_key("x-claude-code-agent-id");
+            && runtime_transport::tui_cli_format(&native_header_map) == Some("claude_code");
         let ordinary_fork = client_type != ClientType::ClaudeCode && !has_billing;
-        let fork = if (ordinary_fork || cc_fork || native_agent_fork)
+        let asks_again = if native_receipt {
+            tui_tool_history::agent_receipt_question(&body_map)
+        } else {
+            tui_tool_history::has_fork_instruction(&body_map)
+        };
+        let fork = if (native_receipt || ordinary_fork)
             && let (Some(key), Some(token), Some(session)) =
                 (reconnect_key.as_ref(), api_token, original_session)
             && !session.starts_with(SERVER_SESSION_PREFIX)
-            && (native_agent_fork || cc_fork && tui_tool_history::agent_receipt_question(&body_map)
-                || tui_tool_history::has_fork_instruction(&body_map))
         {
-            if (cc_fork || native_agent_fork)
+            if native_receipt
                 && native_session_candidate(
                     native_header_map.get_all("x-claude-code-session-id").iter(),
                     |value| value.to_str().ok(),
@@ -2529,7 +2531,15 @@ impl GatewayService {
             {
                 return Err(AppError::BadRequest("V2 分叉的原生会话不符".into()));
             }
-            receipt_fork(&self.account_svc.tui_database(), token.id, session, &body_map, key).await?
+            receipt_fork(
+                &self.account_svc.tui_database(),
+                token.id,
+                session,
+                &body_map,
+                key,
+                asks_again,
+            )
+            .await?
         } else {
             None
         };
@@ -2906,7 +2916,25 @@ impl GatewayService {
                 let auxiliary = native_summary || auxiliary_session_prefix.is_some();
                 let owner = (!auxiliary && (original_session.is_none() || !fixture))
                     .then_some((principal.id, original_session));
-                let returning_tool = !auxiliary && tui_tool_history::has_result(&body_map);
+                // 已无本地工具组的完整请求只用调用方提供的数据。它按本次选号取得普通生成容量。
+                let mut fresh = if !auxiliary
+                    && tool_owner.is_none()
+                    && (native_receipt || ordinary_fork)
+                    && let (Some(session), Some(key)) = (original_session, reconnect_key.as_ref())
+                    && let Some(ids) = tui_tool_history::result_ids(&body_map)
+                    && tui_tool_history::continuation_proof(&body_map, &ids).is_some()
+                {
+                    Some(ReceiptFork::from_history(
+                        account.id,
+                        principal.id,
+                        session,
+                        key,
+                    ))
+                } else {
+                    None
+                };
+                let returning_tool =
+                    !auxiliary && fresh.is_none() && tui_tool_history::has_result(&body_map);
                 if owner.is_some() && returning_tool && tool_owner != Some(account.id) {
                     return Err(AppError::BadRequest(
                         "未找到可接续的工具轮，请用原入口令牌和会话提交原工具组。若原轮已结束，请发起新一轮".into(),
@@ -2921,14 +2949,33 @@ impl GatewayService {
                 let reconnect = if let Some(key) = reconnect_key
                     && owner.is_some()
                 {
-                    match self
-                        .tui_reconnects
-                        .reserve(key, account.id, &route.binding)?
-                    {
-                        Reservation::First(writer) => Some(writer),
-                        Reservation::Existing(reply) => {
-                            diagnostics::selected_account(account.id);
-                            return reply.subscribe(false).await;
+                    loop {
+                        match self
+                            .tui_reconnects
+                            .reserve(key, account.id, &route.binding)?
+                        {
+                            Reservation::First(writer) => break Some(writer),
+                            Reservation::Existing(reply) => {
+                                diagnostics::selected_account(account.id);
+                                let response = reply.subscribe(false).await;
+                                if response.is_err()
+                                    && (native_receipt || ordinary_fork)
+                                    && let Some(session) = original_session
+                                    && reply.spent_tool_reply().await?
+                                {
+                                    fresh.get_or_insert_with(|| {
+                                        ReceiptFork::from_history(
+                                            account.id,
+                                            principal.id,
+                                            session,
+                                            &key,
+                                        )
+                                    });
+                                    self.tui_reconnects.forget(&key, &reply);
+                                    continue;
+                                }
+                                return response;
+                            }
                         }
                     }
                 } else {
@@ -2946,6 +2993,7 @@ impl GatewayService {
                 )
                 .await?;
                 // 选号与就绪检查期间原进程可能已退出。持原账号路由读锁时按最新回执阶段准备。
+                let fork = fresh.as_ref().or(fork.as_ref());
                 let recovery = if reconnect.is_some() && fork.is_none() {
                     recovery_row(
                         &self.account_svc.tui_database(),
@@ -2959,7 +3007,7 @@ impl GatewayService {
                     None
                 };
                 let checking_recovery = recovery.is_some();
-                let (binding, mut turn, draining) = route
+                let (mut binding, mut turn, draining) = route
                     .begin_v2(
                         &self.account_svc,
                         &account,
@@ -2968,7 +3016,7 @@ impl GatewayService {
                         &sender,
                         returning_tool,
                         recovery,
-                        fork.as_ref(),
+                        fork,
                     )
                     .await
                     .inspect_err(|error| {
@@ -2989,7 +3037,7 @@ impl GatewayService {
                     .or(original_session)
                     .or(assigned_session.as_deref())
                     .ok_or_else(|| AppError::Internal("V2 会话登记缺失".into()))?;
-                let owned_tool_group = turn.as_ref().is_some_and(NativeTurn::owns_continuation);
+                let mut owned_tool_group = turn.as_ref().is_some_and(NativeTurn::owns_continuation);
                 let repair_session = extract_session_id_from_body(&body_map).or_else(|| {
                     native_session_candidate(
                         native_header_map.get_all("x-claude-code-session-id").iter(),
@@ -2997,26 +3045,71 @@ impl GatewayService {
                         &body_map,
                     )
                 });
-                let prepared = runtime_transport::prepare_tui(
-                    sender,
+                let input = runtime_transport::TuiMessagesInput {
+                    body: &body_bytes,
+                    headers: &native_header_map,
+                    native_cc: client_type == ClientType::ClaudeCode,
+                    agent_summary: native_summary,
+                    oauth_file: account.auth_type == AccountAuthType::Oauth,
+                    body_policy,
+                    system_prompt_policy: account.tui_system_prompt_policy,
+                    signature_repair: Some(repair_session.as_deref().is_some_and(|session| {
+                        self.native_signature_repairs.contains(session, &body_map)
+                    })),
+                };
+                let mut prepared = runtime_transport::prepare_tui(
+                    sender.clone(),
                     principal.id,
                     sender_session,
-                    runtime_transport::TuiMessagesInput {
-                        body: &body_bytes,
-                        headers: &native_header_map,
-                        native_cc: client_type == ClientType::ClaudeCode,
-                        agent_summary: native_summary,
-                        oauth_file: account.auth_type == AccountAuthType::Oauth,
-                        body_policy,
-                        system_prompt_policy: account.tui_system_prompt_policy,
-                        signature_repair: Some(repair_session.as_deref().is_some_and(|session| {
-                            self.native_signature_repairs.contains(session, &body_map)
-                        })),
-                    },
+                    input,
                     request.deadline(),
                     draining || owned_tool_group,
                 )
-                .await
+                .await;
+                // 原组在本账号，但本次历史属于另一条分支。只在首次准备且模型尚未许可时转换。
+                if matches!(
+                    &prepared,
+                    Err(AppError::TuiInput {
+                        code: "tool_history_changed",
+                        ..
+                    })
+                ) && owned_tool_group
+                    && !draining
+                    && !checking_recovery
+                    && let (Some(session), Some(key), Some(original)) =
+                        (original_session, reconnect_key.as_ref(), turn.as_ref())
+                    && original.owns_continuation()
+                {
+                    turn.take()
+                        .expect("已确认原轮")
+                        .release_rejected_prepare()
+                        .await?;
+                    let independent =
+                        ReceiptFork::from_history(account.id, principal.id, session, key);
+                    (binding, turn, _) = route
+                        .begin_v2(
+                            &self.account_svc,
+                            &account,
+                            owner,
+                            &body_map,
+                            &sender,
+                            false,
+                            None,
+                            Some(&independent),
+                        )
+                        .await?;
+                    owned_tool_group = false;
+                    prepared = runtime_transport::prepare_tui(
+                        sender,
+                        principal.id,
+                        session,
+                        input,
+                        request.deadline(),
+                        false,
+                    )
+                    .await;
+                }
+                let prepared = prepared
                 .map_err(|error| match error {
                     AppError::TuiInputUnsupported if checking_recovery => AppError::TuiInput {
                         status: StatusCode::CONFLICT,

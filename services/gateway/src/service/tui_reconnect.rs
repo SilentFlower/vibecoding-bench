@@ -189,6 +189,18 @@ impl Reconnects {
         self.entries.lock().unwrap().get(key).map(|v| v.account)
     }
 
+    /// 只撤下已经交付工具调用的这一代回复，现有读者继续持有原回复。
+    /// @param key 原请求摘要。@param reply 本次读取的回复。@return 无。
+    pub(super) fn forget(&self, key: &Key, reply: &Arc<Reply>) {
+        let mut entries = self.entries.lock().unwrap();
+        if entries
+            .get(key)
+            .is_some_and(|entry| Arc::ptr_eq(entry, reply))
+        {
+            entries.remove(key);
+        }
+    }
+
     /// 注册唯一读模型方。@param key 请求摘要。@param account 已授权账号。@param binding 当前绑定。
     /// @return 新的写者或已存在的同轮响应。
     pub(super) fn reserve(
@@ -512,6 +524,25 @@ impl Output {
 }
 
 impl Reply {
+    /// 客户端已经收到后续工具，或后续结果已经提交时，旧工具指令不能再次派发。
+    /// @return 是否可从调用方本次携带的历史另开生成。
+    pub(super) async fn spent_tool_reply(&self) -> Result<bool, AppError> {
+        let (delivery, disconnected) = {
+            let output = self.output.lock().unwrap();
+            if !output.complete || output.failed {
+                return Ok(false);
+            }
+            (output.delivery.clone(), output.disconnected)
+        };
+        if let Some(d) = delivery
+            && d.verified.load(Ordering::Acquire)
+            && !d.completed_answer()
+        {
+            return Ok(!disconnected || !d.replayable().await?);
+        }
+        Ok(false)
+    }
+
     /// 从首帧读取。@param first 是否为原订阅者。@return 原头部和字节流。
     pub(super) async fn subscribe(self: &Arc<Self>, first: bool) -> Result<Response, AppError> {
         let mut changes = self.changed.subscribe();

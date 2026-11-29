@@ -103,6 +103,7 @@ async fn inspect(
     }
     let (principal_id, session_id) = row.sender_identity();
     let probe = (principal_id > 0 && valid_id(&session_id)).then_some(TuiReceiptProbe {
+        tool_group: row.waiting_group(),
         principal_id,
         session_id,
     });

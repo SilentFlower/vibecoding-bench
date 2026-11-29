@@ -213,9 +213,12 @@ class AccountSource:
             principal = receipt.get("principal_id")
             session = receipt.get("session_id")
             if type(principal) is int and principal >= 0 and isinstance(session, str) and session:
-                state["receipt_idle"] = inspect((
-                    proof["account_id"], proof["environment_id"], proof["generation"], principal, session,
-                ))
+                scope = (proof["account_id"], proof["environment_id"], proof["generation"], principal, session)
+                group = receipt.get("tool_group")
+                if isinstance(group, str) and len(group) == 64 and hasattr(driver, "receipt_group_idle"):
+                    state["receipt_idle"] = driver.receipt_group_idle(scope, group)
+                else:
+                    state["receipt_idle"] = inspect(scope)
         if managed_oauth:
             state["managed_oauth_protocol"] = 1
             state["client_system_prompt_policy_protocol"] = 1

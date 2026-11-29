@@ -2997,6 +2997,7 @@ mod tests {
     async fn source_status_returns_exact_receipt_idle_independently() {
         let source = Source::new();
         let probe = TuiReceiptProbe {
+            tool_group: Some("a".repeat(64)),
             principal_id: 1,
             session_id: "original".into(),
         };
@@ -3008,7 +3009,7 @@ mod tests {
                 let (mut socket, mut reply) = source.receive("status").await;
                 assert_eq!(
                     reply["receipt"],
-                    json!({"principal_id":1,"session_id":"original"})
+                    json!({"principal_id":1,"session_id":"original","tool_group":"a".repeat(64)})
                 );
                 reply["idle"] = json!(false);
                 reply["agent_summary_protocol"] = json!(1);

@@ -151,6 +151,13 @@ const RECEIPT_COLUMNS: &str =
     CAST(CASE WHEN p.turn_id IS NULL THEN 0 ELSE 1 END AS BIGINT) AS stateless";
 
 impl ReceiptRow {
+    /// 对已交付、尚未认领的普通工具组生成对账摘要。@return 工具组摘要或空。
+    pub(super) fn waiting_group(&self) -> Option<String> {
+        self.tools
+            .starts_with('[')
+            .then(|| tool_digest(&self.tools))
+    }
+
     /// 生成原记录的比较凭据。@return 当前阶段与归属的摘要。
     pub(super) fn revision(&self) -> String {
         let (group, claimed) = if let Some(unknown) = self.recovered() {
@@ -513,13 +520,15 @@ pub(super) struct ReceiptFork {
 }
 
 /// 只读定位显式会话中的原 V2 工具组。@param pool 归属库。@param principal 入口主体。
-/// @param session 原会话。@param body 分叉输入。@param key 包含新指令的请求摘要。@return 唯一原绑定。
+/// @param session 原会话。@param body 分叉输入。@param key 本次请求摘要。
+/// @param include_open 是否显式追问，允许从待回执组分叉。@return 唯一原归属。
 pub(super) async fn receipt_fork(
     pool: &AnyPool,
     principal: i64,
     session: &str,
     body: &Value,
     key: &[u8; 32],
+    include_open: bool,
 ) -> Result<Option<ReceiptFork>, AppError> {
     let Some(ids) = result_ids(body) else {
         return Ok(None);
@@ -528,14 +537,19 @@ pub(super) async fn receipt_fork(
         return Ok(None);
     }
     let tools = serde_json::to_string(&ids).expect("纯字符串集合可编码");
-    let scopes: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT DISTINCT t.account_id,t.binding FROM tui_native_turns t
+    let scopes: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT t.account_id,COALESCE(MIN(CASE WHEN t.tools NOT LIKE '#%' THEN t.binding END),''),
+                COALESCE(MAX(CASE WHEN t.tools NOT LIKE '#%' THEN t.binding END),'') FROM tui_native_turns t
          JOIN accounts a ON a.id=t.account_id
          WHERE t.principal_id=$1 AND t.session_id=$2 AND a.request_backend=$3
          AND NOT EXISTS (SELECT 1 FROM tui_stateless_turn_proofs p WHERE p.turn_id=t.id)
-         AND ((t.version=$4 AND t.tools IN ($5,$6)) OR (t.version IN ($4,$7)
+         AND ((t.version=$4 AND $10=1 AND t.tools IN ($5,$6)) OR (t.version IN ($4,$7,$11)
              AND t.tools LIKE '#%' AND substr(t.tools,22,1)='E'
-             AND substr(t.tools,2,20)>$8 AND substr(t.tools,23)=$9)) LIMIT 2",
+             AND substr(t.tools,2,20)>$8 AND substr(t.tools,23)=$9))
+         AND ($10=1 OR NOT EXISTS (SELECT 1 FROM tui_native_turns live WHERE live.account_id=t.account_id
+             AND live.principal_id=t.principal_id AND live.session_id=t.session_id AND live.version=$4
+             AND live.tools IN ($5,$6)))
+         GROUP BY t.account_id LIMIT 2",
     )
     .bind(principal)
     .bind(session)
@@ -546,11 +560,13 @@ pub(super) async fn receipt_fork(
     .bind(UNDELIVERED)
     .bind(format!("{:020}", now_ms()))
     .bind(tool_digest(&tools))
+    .bind(i64::from(include_open))
+    .bind(ORPHANED_WAITING)
     .fetch_all(pool)
     .await?;
     match scopes.as_slice() {
         [] => Ok(None),
-        [(account, binding)] => Ok(Some(ReceiptFork {
+        [(account, binding, last)] if binding == last => Ok(Some(ReceiptFork {
             account: *account,
             binding: binding.clone(),
             principal,
@@ -562,6 +578,23 @@ pub(super) async fn receipt_fork(
 }
 
 impl ReceiptFork {
+    /// 从本次请求自带的完整历史新建执行。@param account 本次已获准的账号。
+    /// @param principal 本次令牌。@param session 公开会话。@param key 请求摘要。@return 独立生成身份。
+    pub(super) fn from_history(
+        account: i64,
+        principal: i64,
+        session: &str,
+        key: &[u8; 32],
+    ) -> Self {
+        Self {
+            account,
+            binding: String::new(),
+            principal,
+            session: session.to_owned(),
+            intent: format!("fork:{}", hex::encode(key)),
+        }
+    }
+
     /// 登记独立生成，保留父回执当前状态。@param pool 归属库。@param account 已授权账号。
     /// @param binding 当前绑定。@param owner 入口主体及会话。@return 分支生成的生命周期凭证。
     pub(super) async fn claim(
@@ -575,23 +608,43 @@ impl ReceiptFork {
             return Err(AppError::BadRequest(RECEIPT_MISMATCH.into()));
         };
         if self.account != account
-            || self.binding != binding
+            || (!self.binding.is_empty() && self.binding != binding)
             || self.principal != principal
             || self.session != session
         {
             return Err(AppError::BadRequest(RECEIPT_MISMATCH.into()));
         }
-        if let Some(message) = terminal_receipt(&pool, &self.intent, Some(owner)).await? {
-            return Err(AppError::BadRequest(message.into()));
-        }
-        // 同意图在网关重启或多实例竞争时也共用一个持久领用键。
-        let hash = Sha256::digest(self.intent.as_bytes());
+        // 已核销的分支保留原工具和读者；下一次独立执行根据最近的完成记录领取新 ID。
+        // 相同修订上的并发请求仍竞争同一个主键，尚未确认的投递不能开启第二次执行。
+        let (latest, count): (String, i64) = sqlx::query_as(
+            "SELECT COALESCE(MAX(tools || id),''),COUNT(*) FROM tui_native_turns WHERE account_id=$1
+             AND principal_id=$2 AND session_id=$3 AND binding=$4 AND version IN ($5,$6)
+             AND substr(tools,22,1)='E' AND substr(tools,23)=$7",
+        )
+        .bind(account)
+        .bind(principal)
+        .bind(session)
+        .bind(binding)
+        .bind(TUI_V2_RECEIPT_VERSION)
+        .bind(UNDELIVERED)
+        .bind(tool_digest(&self.intent))
+        .fetch_one(&pool)
+        .await?;
+        let mut digest = Sha256::new();
+        digest.update(self.intent.as_bytes());
+        digest.update(account.to_be_bytes());
+        digest.update(binding.as_bytes());
+        digest.update(latest.as_bytes());
+        digest.update(count.to_be_bytes());
+        let hash = digest.finalize();
         let id = Builder::from_random_bytes(hash[..16].try_into().expect("摘要含 16 字节"))
             .into_uuid()
             .to_string();
         let inserted = sqlx::query(
             "INSERT INTO tui_native_turns (id,account_id,principal_id,session_id,binding,version,tools)
-             VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(id) DO NOTHING",
+             SELECT $1,$2,$3,$4,$5,$6,$7 WHERE NOT EXISTS (SELECT 1 FROM tui_native_turns
+                 WHERE account_id=$2 AND principal_id=$3 AND session_id=$4 AND binding=$5 AND tools=$7)
+             ON CONFLICT(id) DO NOTHING",
         )
         .bind(&id)
         .bind(account)
@@ -1296,11 +1349,15 @@ mod tests {
             .await
             .unwrap();
         for (principal, session) in [(8, "scope"), (7, "sibling")] {
-            assert!(super::receipt_fork(&pool, principal, session, &child, &[1; 32])
-                .await.unwrap().is_none());
+            assert!(
+                super::receipt_fork(&pool, principal, session, &child, &[1; 32], true)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
         }
         let owner = (7, Some("scope"));
-        let fork = super::receipt_fork(&pool, 7, "scope", &child, &[1; 32])
+        let fork = super::receipt_fork(&pool, 7, "scope", &child, &[1; 32], true)
             .await.unwrap().unwrap();
         for (account, binding, owner) in [
             (2, "binding", owner), (1, "changed", owner), (1, "binding", (8, Some("scope"))),
@@ -1316,13 +1373,16 @@ mod tests {
         first.mark_submitted();
         first.finish(Some((Vec::new(), None))).await.unwrap();
         delivery.acknowledge().await.unwrap();
+        let repeated = fork.claim(pool.clone(), 1, "binding", owner).await.unwrap();
+        assert_ne!(repeated.id, first.id);
         assert!(fork.claim(pool.clone(), 1, "binding", owner).await.is_err());
+        repeated.release_rejected_prepare().await.unwrap();
         let original = claim(pool.clone(), 1, owner, &parent, "binding".into(), false)
             .await.unwrap();
         assert!(original.owns_continuation());
         original.mark_submitted();
         original.finish(Some((Vec::new(), None))).await.unwrap();
-        let next = super::receipt_fork(&pool, 7, "scope", &child, &[2; 32])
+        let next = super::receipt_fork(&pool, 7, "scope", &child, &[2; 32], true)
             .await.unwrap().unwrap();
         assert!(next.claim(pool.clone(), 1, "binding", owner).await.is_ok());
         assert!(continuation_account(pool, owner, &parent).await.is_err());
