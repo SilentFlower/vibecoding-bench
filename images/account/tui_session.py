@@ -2099,7 +2099,8 @@ class SessionDriver:
             # 同一个子代理的重复查询串行使用自己的进度工作区，避免每次心跳创建一份持久 HOME。
             actor_key = (*actor_key, "agent-summary")
         offered, returned = split_reply(messages)
-        classifier = is_native and not returned and _auto_mode_classifier(body)
+        classifier = (is_native and not returned and
+                      (reservation.get("permission_classifier") is True or _auto_mode_classifier(body)))
         if classifier:
             # 不同的权限请求可各自等待和提交，父子轮继续持有原工具回执。
             actor_key = (*actor_key, f"auto-mode-classifier-{uuid4().hex}")

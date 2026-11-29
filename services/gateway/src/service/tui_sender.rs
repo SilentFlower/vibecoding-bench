@@ -833,6 +833,9 @@ impl TuiSender {
             let mut control = proof.clone();
             control["action"] = json!("prepare");
             control["reservation"] = json!(identity);
+            if permission_classifier {
+                control["reservation"]["permission_classifier"] = json!(true);
+            }
             if let Some(seconds) = pressure_reclaim_secs {
                 control["pressure_reclaim_secs"] = json!(seconds);
             }
@@ -1073,6 +1076,7 @@ impl TuiSender {
             })
             .ok_or_else(consumed)?;
         record.fork_borrowed_slot = fork_borrowed_slot;
+        let classifier_workspace = matches!(&workspace, Some(PreparedWorkspace::TransientClassifier));
         record.phase = Phase::Ready {
             connection,
             workspace,
@@ -1085,6 +1089,11 @@ impl TuiSender {
         slot.armed = false;
         observe("sender_private_prepare", "accepted");
         let mut response = (StatusCode::NO_CONTENT, [(HANDOFF_HEADER, kind)]).into_response();
+        if classifier_workspace {
+            response
+                .headers_mut()
+                .insert(TUI_PERMISSION_CLASSIFIER, HeaderValue::from_static("1"));
+        }
         if direct_required {
             response
                 .headers_mut()

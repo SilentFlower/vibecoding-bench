@@ -5440,6 +5440,16 @@ def verify_ignore_system_prompt(manage, token, identifier, received, *, default,
 
     check_ignored(candidate)
     check_ignored(cli)
+    if rollback:
+        classifier = deepcopy(official)
+        classifier["system"].append({"type": "text", "text": "<block> " + system_marker})
+        classifier["messages"] = [{"role": "user", "content": "<transcript>\n" + question + "\n</transcript>"}]
+        classifier_session = str(uuid4())
+        classifier["metadata"]["user_id"] = json.dumps({**outer_identity, "session_id": classifier_session})
+        classifier_headers = {"User-Agent": "claude-cli/2.1.293 (external, cli)", "x-app": "cli",
+                              "x-session-id": classifier_session, "x-claude-code-session-id": classifier_session}
+        isolated, _ = post("isolated_classifier", classifier, classifier_headers)
+        check_ignored(isolated)
     tool_id, selection = tool_round("ignored", rollback)
     if selection:
         rolled = manage("GET", path)
@@ -5458,7 +5468,11 @@ def verify_ignore_system_prompt(manage, token, identifier, received, *, default,
         assert old_cli["messages"] == official["messages"]
         assert [block["text"] for block in old_cli["system"][1:3]] == baseline_texts[:2]
         old_tool_id, _ = tool_round("rollback")
-        selection.update(saved_policy="ignore", original_receipt=tool_id, old_source_receipt=old_tool_id)
+        before = len(received)
+        status, raw = call(18090, "POST", "/v1/messages", token, classifier, classifier_headers)
+        assert status == 503 and len(received) == before, (status, raw, len(received) - before)
+        selection.update(saved_policy="ignore", original_receipt=tool_id, old_source_receipt=old_tool_id,
+                         isolated_classifier={"http": 200, "legacy_http": status, "legacy_model_calls": 0})
     assert manage("PUT", path, {"client_system_prompt_policy": default})["client_system_prompt_policy"] == default
     result = {"management_policy": saved["client_system_prompt_policy"], "default_policy": default,
               "client_tool_id": tool_id, "receipt_preserved": True, "cases": evidence}

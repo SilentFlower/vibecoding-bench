@@ -2487,7 +2487,8 @@ pub(super) async fn prepare_tui(
         ));
     }
     let format = input.native_cc.then(|| tui_cli_format(input.headers)).flatten();
-    let (body, system_policy) = if input.system_prompt_policy == TuiSystemPromptPolicy::Ignore {
+    let ignore_system_prompt = input.system_prompt_policy == TuiSystemPromptPolicy::Ignore;
+    let (body, system_policy) = if ignore_system_prompt {
         // 在私有准备之前完成投影。状态查询和实际绑定可跨事件源换代。
         (omit_tui_system_prompt(input.body, format)?, TuiSystemPromptPolicy::Append)
     } else {
@@ -2707,6 +2708,14 @@ pub(super) async fn prepare_tui(
             {
                 return Err(AppError::ServiceUnavailable(
                     "V2 sender 未确认客户端系统提示词动作".into(),
+                ));
+            }
+            if ignore_system_prompt && input.permission_classifier
+                && !tui_projection_marker(response.headers(), TUI_PERMISSION_CLASSIFIER, "1")
+            {
+                // 旧源需要从系统正文识别该独立轮。缺少工作区回执时停在准备阶段。
+                return Err(AppError::ServiceUnavailable(
+                    "当前 V2 事件源未确认独立权限判定工作区".into(),
                 ));
             }
             match response
