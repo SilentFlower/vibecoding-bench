@@ -7,8 +7,8 @@
 | 对象 | 字节数 | SHA-256 |
 | --- | ---: | --- |
 | 官方 Linux x64 源文件 | 252755128 | `8968405e26db478af44eabc4635ab5ca557057b702a54460a59c13e1b253e978` |
-| 账号镜像中的 `/usr/local/bin/ccrb-runtime` | 27392144 | `017ec892b9dfbf08bf4cb2e5bf59048cb41a0ecfc21b1ad518751a23a911b9b7` |
-| 执行映像 | 112852152 | `eec33dc1466f4180f0448b2524c67b10656764603592aad73e26b0389d3c26eb` |
+| 账号镜像中的 `/usr/local/bin/ccrb-runtime` | 27392144 | `11b466e18b5070812d8ac6fc2ac155a0c4fa3e6ce0efb49384d1acea3f3cabd4` |
+| 执行映像 | 112852152 | `32c4b0903ebe32100ff2350f32949470c58f73ad8aa63b8671048597b939094c` |
 
 CI 从固定 npm 归档核验 SHA-512、官方文件 SHA-256、构建报告、当前源码输入和最终分发摘要。缓存命中时继续校验。Linux x64 本地构建需要 Bun、GCC 和建立隔离网络命名空间的权限。
 

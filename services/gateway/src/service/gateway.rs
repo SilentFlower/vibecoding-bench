@@ -2409,7 +2409,11 @@ impl GatewayService {
                         principal.id, original_session, &body_map, &native_header_map, true, body_policy, &query,
                     )?;
                     match self.tui_reconnects.reserve_classifier(
-                        key, account.id, &route.binding, &body_bytes, account.tui_system_prompt_policy.as_str(),
+                        key,
+                        account.id,
+                        &route.binding,
+                        &body_bytes,
+                        account.effective_tui_system_prompt_policy().as_str(),
                     )? {
                         Reservation::First(writer) => {
                             if let Some(before) = &before_headers {
@@ -2543,7 +2547,7 @@ impl GatewayService {
                     pressure_reclaim_secs: self.tui_pressure_reclaim_secs().await,
                     oauth_file: account.auth_type == AccountAuthType::Oauth,
                     body_policy,
-                    system_prompt_policy: account.tui_system_prompt_policy,
+                    system_prompt_policy: account.effective_tui_system_prompt_policy(),
                     signature_repair: Some(repair_session.as_deref().is_some_and(|session| {
                         self.native_signature_repairs.contains(session, &body_map)
                     })),
@@ -4271,6 +4275,9 @@ impl GatewayService {
         let mut input = serde_json::json!({"schema_version":1,"request_id":id,"headers":headers,"context":context});
         // 映射副本直接移入信封，大正文无需在 json! 中再次完整序列化和复制。
         input["body"] = native_body.into_owned();
+        if account.ignore_client_system_prompt {
+            input["ignore_client_system_prompt"] = JsonValue::Bool(true);
+        }
         let cache_ttl = if let Some(retry) = oauth_retry.as_ref() {
             retry.first.cache_ttl
         } else {
@@ -8073,6 +8080,7 @@ mod tests {
             agy_gif_frames_enabled: false,
             agy_disable_safety_filtering: false,
             agy_system_prompt_as_user_reminder: false,
+            ignore_client_system_prompt: false,
             tui_system_prompt_policy: Default::default(),
             id: 42,
             name: "测试账号".into(),

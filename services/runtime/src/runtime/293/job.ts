@@ -257,15 +257,23 @@ export async function generateNativeRequest(prepared: PreparedInput, bindings: N
  * @param cachePolicy 本机启动时固定的缓存策略。
  * @param cacheTtlRewrite 前置服务按本次设置冻结的已有缓存TTL覆盖。
  * @param onStage 记录实际失败边界的本地观察器。
+ * @param ignoreSystemPrompt 账号选择的系统指令覆盖。
  * @return 作业和流已收口。
  */
-export async function runNativeJob(prepared: PreparedInput, bindings: NativeBindings, signal: AbortSignal, redactor: Redactor, emit: (payload: RuntimePayload) => Promise<void>, cachePolicy: CachePolicy = 'preserve', cacheTtlRewrite: CacheTtlRewrite = 'off', onStage: (stage: NativeErrorStage) => void = () => {}): Promise<void> {
+export async function runNativeJob(prepared: PreparedInput, bindings: NativeBindings, signal: AbortSignal, redactor: Redactor, emit: (payload: RuntimePayload) => Promise<void>, cachePolicy: CachePolicy = 'preserve', cacheTtlRewrite: CacheTtlRewrite = 'off', onStage: (stage: NativeErrorStage) => void = () => {}, ignoreSystemPrompt = false): Promise<void> {
   onStage('construction');
   redactor.register(prepared.input);
   redactor.register({ api_key: process.env.ANTHROPIC_API_KEY, token: process.env.CLAUDE_CODE_OAUTH_TOKEN });
   const { api } = bindings;
+  const original = prepared.input.body;
+  const body = ignoreSystemPrompt ? { ...original, messages: original.messages.flatMap(row => {
+    if (row.role !== 'system') return [row];
+    // 轮次参数与指令正文各有用途，保留显式参数所需的空载体。
+    return row.output_config == null ? [] : [{ ...row, content: [] }];
+  }) } : original;
+  if (ignoreSystemPrompt) delete body.system;
   const native = prepared.input.inputFormat === 'claude_code';
-  const apiSystemMessages = !native && prepared.input.body.messages.some(message => message.role === 'system');
+  const apiSystemMessages = !native && original.messages.some(message => message.role === 'system');
   const preserveMessages = native || apiSystemMessages;
   const attribution = native ? readNativeInput(prepared.input.body, prepared.input.nativeIngressPolicy, bindings.sourceVersion, prepared.input.headers) : null;
   let seedContent: string | JsonObject[] = '初始化本次原生发送上下文';
@@ -275,7 +283,9 @@ export async function runNativeJob(prepared: PreparedInput, bindings: NativeBind
     if (!seedContent.length) throw new BridgeError('invalid_native_request', '缺少billing的CLI请求需要首条用户文本以生成归因后缀', 422, 'native_billing_invalid');
   }
   // 原生正文已经包含业务提示词和历史。种子仅取得同一账号的发送上下文，其正文不会进入上游。
-  const construction: PreparedInput = preserveMessages ? { ...prepared, input: { ...prepared.input, inputFormat: 'api', body: { model: prepared.input.body.model, messages: [{ role: 'user', content: seedContent }], stream: prepared.input.body.stream === true } } } : prepared;
+  const construction: PreparedInput = { ...prepared, input: { ...prepared.input, body: preserveMessages
+    ? { model: body.model, messages: [{ role: 'user', content: seedContent }], stream: body.stream === true }
+    : body, ...(preserveMessages ? { inputFormat: 'api' as const } : {}) } };
   let resolveResponse!: (response: Response) => void;
   let rejectResponse!: (error: unknown) => void;
   const responseReady = new Promise<Response>((resolve, reject) => { resolveResponse = resolve; rejectResponse = reject; });
@@ -291,12 +301,19 @@ export async function runNativeJob(prepared: PreparedInput, bindings: NativeBind
         if (beta) headers.set('anthropic-beta', beta);
       }
       if (native) {
-        generated.body = prepareNativeBody(prepared.input.body, generated.body.metadata, prepared.input.nativeIngressPolicy, generated.body.system, bindings.sourceVersion, prepared.input.headers);
+        const defaults = generated.body.system;
+        generated.body = prepareNativeBody(original, generated.body.metadata, prepared.input.nativeIngressPolicy, defaults, bindings.sourceVersion, prepared.input.headers);
+        if (ignoreSystemPrompt) {
+          if (!Array.isArray(defaults) || !Array.isArray(generated.body.system)) throw new BridgeError('native_identity', '无法取得同次 CLI 默认系统段', 503);
+          // 第一段仍由同次原生归因封口，工作正文和身份取实际运行时生成的段落。
+          generated.body.system = [generated.body.system[0], ...defaults.slice(1)];
+          generated.body.messages = body.messages;
+        }
         init.body = JSON.stringify(generated.body);
       } else {
-        if (apiSystemMessages) generated.body = prepareApiSystemMessages(prepared.input.body, generated.body, bindings.sourceVersion);
+        if (apiSystemMessages) generated.body = prepareApiSystemMessages(body, generated.body, bindings.sourceVersion);
         // 官方 SDK 决定能力头；显式历史管理只在同次能力允许时进入最终正文。
-        generated.body = applyContextManagement(prepared.input.body, generated.body, headers);
+        generated.body = applyContextManagement(body, generated.body, headers);
         init.body = JSON.stringify(generated.body);
       }
       for (const name of ['content-length', 'host']) headers.delete(name);

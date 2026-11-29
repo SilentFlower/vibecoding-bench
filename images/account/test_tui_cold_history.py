@@ -548,6 +548,26 @@ class ColdHistoryTests(TestCase):
                         recovered = ColdHistory.from_receipt_boundary(body, plan.receipt_boundary(), direct_options=options)
                         self.assertEqual(recovered, plan)
 
+    def test_ignore_system_rows_preserves_receipt_boundary(self):
+        """按原轮对话位置恢复工具回执。@return 无。"""
+        plan = ColdHistory.from_request(self.body, "ignore", direct_options={})
+        self.assertIsNotNone(plan)
+        self.assertIsNone(plan.system_argument())
+        receipt = {"type": "tool_result", "tool_use_id": "toolu_new", "content": "本轮结果"}
+        incoming = {**self.body, "system": "本次客户端指令", "messages": [
+            *self.body["messages"][:-1], {"role": "system", "content": "忽略的系统消息"},
+            self.body["messages"][-1],
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_new", "name": "LookupNote", "input": {}}]},
+            {"role": "user", "content": [receipt]},
+        ]}
+        recovered = ColdHistory.from_receipt_boundary(incoming, plan.receipt_boundary(), direct_options={})
+        self.assertEqual(recovered, plan)
+        resumed = recovered.resume_receipts(incoming["messages"])
+        self.assertIsNotNone(resumed)
+        self.assertEqual(resumed.history[-1], {"role": "user", "content": [receipt]})
+        self.assertTrue(all(row["role"] != "system" for row in resumed.history))
+
     def test_native_followup_preserves_thinking_on_completed_text_reply(self):
         """普通原生回复不创建工具回执，下一问保留它原有的块和签名。@return 无。"""
         previous = {"role": "assistant", "content": [

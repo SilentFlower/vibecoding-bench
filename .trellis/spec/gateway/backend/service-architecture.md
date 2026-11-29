@@ -47,7 +47,8 @@ src/tlsfp/
 
 - 发版、重启和普通请求保留账号已保存的内核。新导入默认使用 V1。迁移 17 将旧 Claude 生效值与待切目标归入 V1。原生环境缺失时生成在准备阶段返回不可用。已选 V2 的新请求与续轮核对当前账号 OAuth、代理、绑定与同轮直发能力。管理 DTO 的 `tui_v2_unavailable_reason` 表示实际缺少的条件。
 - 创建、编辑、列表、OAuth 默认与表单重置同步后端值。切换进入现有排空门禁；非 V3 同样检查本地活动。状态快捷操作单独保存该字段，避免用旧 Account 快照覆盖凭据。
-- 当前生效内核为 `native293` 时，管理视图回报只读 `client_system_prompt_policy: "replace"`，与 V2 保存值各自独立。账号页显示默认替换动作。普通 Messages 省略 `system` 时保留 CLI 工作正文，非空业务文本按顺序替换，显式空串或空数组清空工作正文。CLI 身份和计费块仍由运行时组装。
+- 当前生效内核为 `native293` 时，账号动作可选 `replace` 或 `ignore`，缺省为替换。普通 Messages 在替换模式省略 `system` 时保留 CLI 工作正文，非空业务文本按顺序替换，显式空串或空数组清空工作正文。CLI 身份和计费块仍由运行时组装。
+- V1 和 V2 的忽略动作使用当前 CLI 的默认指令和身份。受信的 V1 私有输入信封携带 `ignore_client_system_prompt: true`，活动工作进程须声明 `ignore_system_prompt_protocol=1`。V2 复用私有预留动作和能力回执，工具续轮沿已经冻结的动作收口。调用方顶层 `system` 和消息级系统文本均在模型提交前移除。显式消息级轮次参数保留空内容载体。
 - 普通准入、账号选择、凭据解析及加权许可仍由 Gateway 所有。原生分支在 Rust 正文/头部/CCH 重写前接管精确 Messages；保留逻辑 JSON 与 HeaderMap 多值，头值在私有信封中按 Latin-1 字节串传递。
 - 账号 Fast/1M 权限先明确拒绝越权申请；允许时保持原始输入交给二进制。当前 bearer 和受控身份进入工作进程，RT 留在既有凭据所有者。原生池的 Linux x64、身份、封存、预算及回收规则由 [V3 原生 sender](../../orchestrator/backend/account-runtime-v3.md#scenario-v3-原生-sender-共享映像池与资源预算)所有。
 - 每个原生作业最多一次模型提交；签名修复仅在完整收到明确的 `invalid_request_error` 签名 400 后，同账号、冻结版本追加一次 thinking 降级作业。保留 thinking 转 text、移除 redacted_thinking 及根 thinking 和依赖清理策略；工具历史保持。两次准备与发送共享首次冻结的剩余预算，已耗尽则返回首次 400。普通 400、传输失败及状态不明保持原响应路径；明确 429 由 Gateway 共用分类决定透传、有限退避或换号。调度 submitted 记录每次实际内部 POST，各作业有独立 UUID，收到可信上游观察后各自记录诊断尝试。
@@ -106,7 +107,7 @@ src/tlsfp/
 ### 6. Tests Required
 
 - `account_backend_defaults_validate_and_obey_busy_gate`、`historical_backend_migration_and_account_updates_are_independent`：默认/非法值/忙门禁/两账号和回退。
-- `native293_reports_its_fixed_client_system_prompt_policy` 核对创建、详情、列表、普通编辑及拒绝策略写入。`services/runtime/tests/native/native.test.ts` 的普通 Messages 样本在隔离模型实收核对省略、单文本、显式空和多段提示词。
+- `native293_saves_and_reports_client_system_prompt_policy` 核对创建、详情、列表、独立保存和解除覆盖。`verify_tui_cold_history.py --ignore-system-prompt` 核对普通与完整 CLI 输入的实际出站及工具回执，加 `--v1-runtime` 验证 V1。
 - `deploy/flower2api/verify_tui_cold_history.py --v1-runtime <固定分发体>` 使用真实公开网关、账号发送器和固定 2.1.293。隔离模型逐项比对省略、空串、空数组、字符串和有序文本块的系统正文、身份计费块及显式工具。将实际生成的完整 CC 正文再次经公开入口投递，核对消息、系统段和工具保真。
 - 同一 V1 公开验收核对受支持模型实收的消息级 system、`clear_at`、轮次 effort、缓存断点和功能头。受限模型返回 400 且模型零投递。独立用例核对命名的 `tool_choice` 和完整的 `output_config.format`。
 - `native_backend_preserves_account_feature_authorization_without_rewriting`：Fast/1M 权限拒绝且正文保持；前端 `npm run build` 及创建/编辑/reset 链路核对。
@@ -1963,13 +1964,14 @@ transport.submit(prepared, body, ttfb_timeout).await
 
 ### 2. Signatures
 
-- `POST /admin/accounts`、`PUT /admin/accounts/{id}`、账号详情和列表使用 `client_system_prompt_policy`。AGY 的值为 `independent` 或 `user_reminder`。兼容旧管理字段 `agy_system_prompt_as_user_reminder: boolean`。同次保存同时传两个字段时，显式动作优先。账号表继续使用 `gateway.agy-system-reminder.10` 登记的布尔列，旧值 0 对应独立系统段，旧值 1 对应用户提醒。
+- `POST /admin/accounts`、`PUT /admin/accounts/{id}`、账号详情和列表使用 `client_system_prompt_policy`。AGY 的值为 `independent`、`user_reminder` 或 `ignore`。兼容旧管理字段 `agy_system_prompt_as_user_reminder: boolean`。同次保存同时传两个字段时，显式动作优先。第 10 版列的 0 对应独立系统段，1 对应用户提醒。忽略覆盖由第 18 版列独立保存。
 - `AgySubmission.system_prompt_policy` 的 `schema_version=1` 增加可选 `user_reminder_index`，为 `contents` 的非负下标。启用同形体仍由 `enabled` 表示。原生回执沿现有字段，用户提醒落点使用 `source="cortex_user_reminder"`。
 
 ### 3. Contracts
 
 - 账号管理页提供一个客户端系统提示词选择，默认独立系统段。同形体、GIF 和安全选项独立保存。网关按实际选中的 AGY 账号冻结设置。普通 Messages 生成有独立系统文本时选择第一条不含函数结果的用户内容，公开请求正文不提供策略索引。
 - 原生入口以换行合并系统文本，先执行现有 `transform_system`，再按可选索引追加一个 `<system-reminder>` 文本块。此时独立系统段使用 `REMINDER_SYSTEM_INSTRUCTION`。字符映射只处理原系统文本。标签、固定英文指令和已有消息逐字保留。Gemini 原生直连沿独立系统段。
+- 忽略覆盖匹配 Messages 和 Gemini 原生入口。网关保留用于识别工具回执的原历史，实际发送副本移除 `systemInstruction` 及转换时合入对话的系统角色文本。原生适配器在 `use_native_defaults: true` 时采用默认系统段，并回报 `cortex_native_default`。原工具回执按原次发送的提示词动作校验前缀，后续模型提交读取当前账号值。
 - `REMINDER_SYSTEM_INSTRUCTION` 为 `Use the provided context to answer the user's request. When working on multi-step tasks or calling tools, briefly share your progress and explain what you are doing and why. For strict-format requests such as JSON-only output, or auxiliary tasks such as compaction, summaries, titles, and classification, return only the requested output.`
 - 领取和历史续轮依据投影前正文及原有工具签名、调用 ID 和结果定位。新生成采用当前账号值。同一 HTTP 的认证恢复复用首次策略。开启位置或同形体时，网关先核对实际落点和转换回执再交付源帧。
 

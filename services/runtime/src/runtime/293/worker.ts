@@ -88,7 +88,7 @@ export async function startWorker(bindings: NativeBindings): Promise<void> {
   };
   const ready = (receipt?: { template_id: string; nonce: string; entropy_profile: 'bun143-wipeonfork-v1' }): WorkerFrame => ({
     type: 'worker_ready', schema_version: 2, worker_id: workerId, version: sourceVersion, pid: process.pid,
-    cache_policy: cachePolicy, telemetry: telemetryState, raw_input_protocol: 1, cache_ttl_rewrite_protocol: 1, message_cache_policy_protocol: 1,
+    cache_policy: cachePolicy, telemetry: telemetryState, raw_input_protocol: 1, cache_ttl_rewrite_protocol: 1, message_cache_policy_protocol: 1, ignore_system_prompt_protocol: 1,
     ...(sourceVersion === PROFILE_293.version ? { restore_protocol: 1 as const } : {}), ...(templateId && !receipt ? { restore_template: templateId } : {}),
     ...(receipt ? { restore_binding: receipt } : {}),
   });
@@ -147,7 +147,18 @@ export async function startWorker(bindings: NativeBindings): Promise<void> {
       const finished = Promise.resolve().then(async () => {
         try {
           if (abort.signal.aborted) throw abort.signal.reason;
-          const job = command.type === 'request_input' ? prepareInput(parseInput(command.input, [], ingressPolicy, sourceVersion), sourceVersion) : command.prepared;
+          let job: PreparedInput;
+          let ignoreSystemPrompt = false;
+          if (command.type === 'request_input') {
+            // 只在账号发送器的私有信封读这个动作，公开请求正文保持原准入合同。
+            if (!isObject(command.input)) throw new BridgeError('invalid_request', '原生输入信封无效');
+            const { ignore_client_system_prompt: ignore, ...input } = command.input;
+            if (ignore !== undefined && ignore !== true) throw new BridgeError('invalid_request', '账号提示词动作无效');
+            ignoreSystemPrompt = ignore === true;
+            job = prepareInput(parseInput(input, [], ingressPolicy, sourceVersion), sourceVersion);
+          } else {
+            job = command.prepared;
+          }
           if (sourceVersion === '2.1.280' && job.context.requestClass === 'side_reply') throw new BridgeError('unsupported_context', '280原生运行时尚未提供side_reply类别', 422);
           prepared = job;
           failureStage = 'context';
@@ -159,7 +170,7 @@ export async function startWorker(bindings: NativeBindings): Promise<void> {
             await storage.run(scope, async () => {
               bindings.state.t_(job.context.sessionId, 'resume');
               await runNativeJob(job, bindings, abort.signal, redactor, emit, readRequestCachePolicy(command.type === 'request_input' ? command.message_cache_policy : undefined, cachePolicy),
-                readCacheTtlRewrite(command.type === 'request_input' ? command.cache_ttl_rewrite : undefined), stage => { failureStage = stage; });
+                readCacheTtlRewrite(command.type === 'request_input' ? command.cache_ttl_rewrite : undefined), stage => { failureStage = stage; }, ignoreSystemPrompt);
             });
           } finally { scope.telemetry = false; }
         } catch (error) {

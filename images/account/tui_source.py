@@ -293,7 +293,7 @@ class AccountSource:
             reservation = {**reservation, "receipt_fork_session_protocol": True}
         if "client_system_prompt_policy" in prepared:
             policy = prepared["client_system_prompt_policy"]
-            if reservation.get("native_cold_history") is not True or policy not in ("replace", "user_reminder"):
+            if reservation.get("native_cold_history") is not True or policy not in ("replace", "user_reminder", "ignore"):
                 return
             reservation = {**reservation, "client_system_prompt_policy": policy}
         size = prepared["body_len"]

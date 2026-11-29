@@ -327,10 +327,15 @@ fn view(
     value
 }
 
-/// 回报 V1 已验证的固定动作。@param value 账号管理视图。@param backend 当前生效的转发方式。@return 无。
-pub(crate) fn append_v1_system_prompt(value: &mut Value, backend: &str) {
+/// 回报 V1 生效动作。@param value 账号管理视图。@param account 账号配置。
+/// @param backend 当前生效的转发方式。@return 无。
+pub(crate) fn append_v1_system_prompt(value: &mut Value, account: &Account, backend: &str) {
     if backend == "native293" {
-        value["client_system_prompt_policy"] = json!(TuiSystemPromptPolicy::Replace);
+        value["client_system_prompt_policy"] = json!(if account.ignore_client_system_prompt {
+            TuiSystemPromptPolicy::Ignore
+        } else {
+            TuiSystemPromptPolicy::Replace
+        });
     } else if let Some(fields) = value.as_object_mut() {
         fields.remove("client_system_prompt_policy");
     }
@@ -371,12 +376,12 @@ fn attach_status(
     value["tui_direct_available"] =
         json!(reason.is_none() && runtime.is_some_and(|status| status.direct_https));
     if state.active == TUI_V2 {
-        value["client_system_prompt_policy"] = json!(account.tui_system_prompt_policy);
+        value["client_system_prompt_policy"] = json!(account.effective_tui_system_prompt_policy());
         value["tui_system_prompt_policy_available"] = json!(runtime.is_some_and(|status| {
             status.system_prompt_policy && tui_same_binding(&state.binding, &status.key)
         }));
     } else {
-        append_v1_system_prompt(value, &state.active);
+        append_v1_system_prompt(value, account, &state.active);
     }
     if !state.target.is_empty() {
         value["request_backend_wait_reason"] = json!(if runtime

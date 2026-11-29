@@ -1,5 +1,6 @@
 pub mod account_platform_schema;
 pub mod account_store;
+pub mod account_system_prompt_schema;
 pub mod account_work_schema;
 pub mod agy_media_schema;
 pub mod agy_recovery_schema;

@@ -102,6 +102,7 @@ struct GenerationInput {
     raw: Bytes,
     headers: HeaderMap,
     body: Value,
+    system_context: Vec<messages::TurnSystemContext>,
     session: RequestSession,
     started: Instant,
     cutover: Option<InferenceCutover>,
@@ -296,6 +297,7 @@ impl ContinuationClaim {
         &mut self,
         token_id: i64,
         body: &Value,
+        system_context: &[messages::TurnSystemContext],
         deadline: Instant,
         gif_frames: bool,
     ) -> Result<(), AppError> {
@@ -306,7 +308,7 @@ impl ContinuationClaim {
             .key
             .as_ref()
             .ok_or_else(|| invalid("原工具归属已释放"))?;
-        let (transport, previous, finished, previous_deadline, history_closed) = {
+        let (transport, previous, finished, previous_deadline, history_closed, ignore_system) = {
             let turns = self.service.registry();
             let turn = turns
                 .turns
@@ -318,12 +320,17 @@ impl ContinuationClaim {
                 turn.receipt_body.is_some(),
                 turn.deadline,
                 turn.history_closed.clone(),
+                turn.account.ignore_client_system_prompt,
             )
         };
         if !finished {
             let mut runtime_body = body.clone();
             if let Some(contents) = self.runtime_contents.as_deref() {
                 runtime_body["contents"] = contents.clone();
+            }
+            // 原轮用实际发送的前缀认领回执。新模型提交在当前账号设置下另行组装。
+            if ignore_system {
+                messages::omit_system_prompt(&mut runtime_body, system_context)?;
             }
             let until = deadline.min(previous_deadline);
             self.used_history = match self.mode {
@@ -1747,6 +1754,7 @@ async fn generate_inner(
             raw,
             headers: parts.headers,
             body,
+            system_context: Vec::new(),
             session,
             started,
             cutover,
@@ -1777,12 +1785,26 @@ pub(super) async fn generate_messages(
         validate_model(model)?;
         let streaming = messages::streaming(&input.request)?;
         let search = SearchRequest::from_messages(&input.request)?;
-        let (body, messages_tier, summary) = if search.is_some() {
-            (Value::Null, None, None)
+        let (converted, messages_tier) = if search.is_some() {
+            (
+                messages::ConvertedRequest {
+                    body: Value::Null,
+                    summary: None,
+                    system_context: Vec::new(),
+                },
+                None,
+            )
         } else {
-            let (body, summary) = messages::convert_request(&input.request)?;
-            (body, messages::thinking_tier(&input.request), summary)
+            (
+                messages::convert_request(&input.request)?,
+                messages::thinking_tier(&input.request),
+            )
         };
+        let messages::ConvertedRequest {
+            body,
+            summary,
+            system_context,
+        } = converted;
         if let Some(summary) = summary {
             let models = gemini_model_names(model, None);
             let media = requested_media(&body)?;
@@ -1810,6 +1832,7 @@ pub(super) async fn generate_messages(
                 raw: input.raw,
                 headers: input.headers,
                 body,
+                system_context,
                 session: input.session,
                 started: input.started,
                 cutover: input.cutover,
@@ -1858,6 +1881,7 @@ async fn execute(
         raw,
         headers,
         mut body,
+        system_context,
         session,
         started,
         cutover,
@@ -1997,7 +2021,9 @@ async fn execute(
                 scheduling.phase(RequestPhase::Preparing);
                 diagnostics::error_stage("tool_continuation");
                 let gif_frames = current.agy_gif_frames_enabled && media.contains("image/gif");
-                claim.finish(token.id, &body, deadline, gif_frames).await?;
+                claim
+                    .finish(token.id, &body, &system_context, deadline, gif_frames)
+                    .await?;
                 let admission = match admission {
                     Some(admission) => admission,
                     None => acquire_admission(&account_svc, &current, deadline).await?,
@@ -2251,7 +2277,10 @@ async fn execute(
     }
     let mut system_prompt_policy =
         AgySystemPromptPolicy::new(current.agy_system_prompt_homoglyph_enabled);
-    if matches!(protocol, ResponseProtocol::Messages) && current.agy_system_prompt_as_user_reminder
+    system_prompt_policy.use_native_defaults = current.ignore_client_system_prompt;
+    if matches!(protocol, ResponseProtocol::Messages)
+        && current.agy_system_prompt_as_user_reminder
+        && !current.ignore_client_system_prompt
     {
         system_prompt_policy.user_reminder_index = messages::system_reminder_target(&body);
     }
@@ -2268,6 +2297,11 @@ async fn execute(
                 .get(key)
                 .map(|turn| (key.clone(), turn.previous_request_id.clone()))
         });
+    let client_contents = claim
+        .as_ref()
+        .and_then(|claim| claim.runtime_contents.as_deref())
+        .map(|contents| replace(&mut body["contents"], contents.clone()));
+    let wire_body = agy_model_body(&body, &current, &system_context)?;
     let mut observation = AgyAttemptTrace::begin(
         trace.as_ref(),
         &current,
@@ -2277,7 +2311,7 @@ async fn execute(
         snapshot.credential_generation,
         &system_prompt_policy,
         &request_id,
-        &body,
+        &wire_body,
         streaming,
     );
     if let Some(observer) = observation.as_mut() {
@@ -2297,10 +2331,6 @@ async fn execute(
             observer.continuation_path(claim.configured_mode, claim.used_history, reason);
         }
     }
-    let client_contents = claim
-        .as_ref()
-        .and_then(|claim| claim.runtime_contents.as_deref())
-        .map(|contents| replace(&mut body["contents"], contents.clone()));
     let replay = claim.as_ref().map(|claim| claim.replay.clone());
     let (sender, receiver) = mpsc::channel(2);
     let mut output = GeminiOutput {
@@ -2326,7 +2356,7 @@ async fn execute(
                 }
                 upstream = transport.send_agy(
                     &request_id, token.id, snapshot.clone(), &model.resolved, native_model.clone(),
-                    body.clone(), system_prompt_policy.clone(), deadline, capture_requested,
+                    wire_body, system_prompt_policy.clone(), deadline, capture_requested,
                     full_egress, gif_frames, disable_safety_filtering, AgyOperation::Generate,
                 ) => upstream,
             };
@@ -2373,6 +2403,7 @@ async fn execute(
                 current,
                 model,
                 body,
+                system_context,
                 client_contents,
                 deadline,
                 admission,
@@ -3074,6 +3105,21 @@ async fn history_preparation_does_not_bind_the_database_or_lose_the_original_rep
     assert!(original.runtime_contents().is_some());
 }
 
+/// 创建发送副本，工具匹配继续使用原始归一化历史。
+/// @param body 已校验正文。@param account 本次账号配置。
+/// @param system_context 转换自 Messages 系统角色的内容范围。@return 实际发送正文。
+fn agy_model_body(
+    body: &Value,
+    account: &Account,
+    system_context: &[messages::TurnSystemContext],
+) -> Result<Value, AppError> {
+    let mut wire_body = body.clone();
+    if account.ignore_client_system_prompt {
+        messages::omit_system_prompt(&mut wire_body, system_context)?;
+    }
+    Ok(wire_body)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drive(
     upstream: reqwest::Response,
@@ -3090,6 +3136,7 @@ async fn drive(
     account: Account,
     model: RoutedModel,
     body: Value,
+    system_context: Vec<messages::TurnSystemContext>,
     mut client_contents: Option<Value>,
     deadline: Instant,
     admission: Arc<Admission>,
@@ -3369,6 +3416,7 @@ async fn drive(
                         .acquire_account_rpm(&account, false, "")
                         .await?;
                     attempt_id = Uuid::new_v4().to_string();
+                    let wire_body = agy_model_body(&body, &account, &system_context)?;
                     observation = AgyAttemptTrace::begin(
                         trace.as_ref(),
                         &account,
@@ -3378,7 +3426,7 @@ async fn drive(
                         refreshed.credential_generation,
                         &system_prompt_policy,
                         &attempt_id,
-                        &body,
+                        &wire_body,
                         streaming,
                     );
                     if let Some(observer) = observation.as_mut() {
@@ -3399,7 +3447,7 @@ async fn drive(
                             refreshed.clone(),
                             &model.resolved,
                             native_model.clone(),
-                            body.clone(),
+                            wire_body,
                             system_prompt_policy.clone(),
                             deadline,
                             capture_requested,

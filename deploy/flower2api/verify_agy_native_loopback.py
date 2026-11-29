@@ -2033,7 +2033,94 @@ def verify_system_reminder(request, wait_idle, database, request_ids):
     wire = Upstream.calls[-1]['body']['request']
     require(wire['systemInstruction']['parts'] == [{'text': converted[0]}],
         'Messages 账号开关改变了 Gemini 直连系统段')
-    return {'system_reminder': observed, 'gemini_direct': True, 'real_model_submissions': 0}
+    ignored = verify_ignored_system_prompt(request, wait_idle, request_ids, declarations[0])
+    return {'system_reminder': observed, 'gemini_direct': True, 'ignored': ignored, 'real_model_submissions': 0}
+
+
+def verify_ignored_system_prompt(request, wait_idle, request_ids, original_tools):
+    """核对忽略动作的两种入口、系统文本来源和工具续轮。
+    @param request 网关入口。@param wait_idle 原生收口。@param request_ids 根请求 ID。
+    @param original_tools 同一原生模型此前实收的声明。@return 脱敏出站证据。
+    """
+    account_path = '/admin/accounts/1'
+    option = 'client_system_prompt_policy'
+    glyphs = 'agy_system_prompt_homoglyph_enabled'
+    top_marker = '仅用于测试的顶层指令4829'
+    turn_marker = '仅用于测试的消息级指令5412'
+    cases = {}
+    user_contents = [{'role': 'user', 'parts': [{'text': '保留 Gemini 用户原文'}]}]
+    gemini_path = f'/v1beta/models/{MODEL}:generateContent'
+    status, _ = request(gemini_path, {'contents': user_contents})
+    require(status == 200, '省略客户端系统指令的原生请求失败')
+    wait_idle()
+    reference = Upstream.calls[-1]['body']
+    default_instruction = reference['request'].get('systemInstruction')
+    require(reference['userAgent'] == 'antigravity', '缺少原生反重力身份')
+
+    def post(label, path, body, *, enabled=True, session=None, wait=True):
+        start = len(Upstream.calls)
+        status, raw = request(path, body, session_id=session)
+        require(status == 200 and len(Upstream.calls) == start + 1, f'{label} 出站异常 {status} {raw[:300]!r}')
+        if wait:
+            wait_idle()
+        upstream = Upstream.calls[-1]['body']
+        wire = upstream['request']
+        serialized = json.dumps(wire, ensure_ascii=False, sort_keys=True)
+        require(top_marker not in serialized and turn_marker not in serialized, f'{label} 仍含调用方指令')
+        sections = wire.get('systemInstruction', {}).get('parts', [])
+        system = '\n'.join(part.get('text', '') for part in sections)
+        require(wire.get('systemInstruction') == default_instruction
+            and upstream['userAgent'] == reference['userAgent'], f'{label} 的原生默认系统段或身份变化')
+        report = model_attempt(request, request_ids[-1])['context']['system_prompt_policy']
+        require(report['source'] == 'cortex_native_default' and report['enabled'] is enabled
+            and report['system_codepoints'] == report['replaced_codepoints'] == 0,
+            f'{label} 原生默认指令回执异常 {report}')
+        cases[label] = {'http': status, 'egress_sha256': hashlib.sha256(serialized.encode()).hexdigest(),
+            'default_system_sha256': hashlib.sha256(system.encode()).hexdigest(),
+            'default_system_codepoints': len(system), 'native_identity': upstream['userAgent'], 'policy': report}
+        return json.loads(raw), wire
+
+    status, raw = request(account_path, {option: 'ignore'}, admin=True)
+    require(status == 200 and json.loads(raw)[option] == 'ignore' and json.loads(raw)[glyphs],
+        '忽略动作或已有字符转换开关回读异常')
+    read_status, saved = request(account_path, admin=True)
+    require(read_status == 200 and json.loads(saved)[option] == 'ignore', '账号详情缺少持久动作')
+    Binding.continuation_mode = 'claim'
+    session = 'synthetic-ignore-receipt'
+    user_text = 'TLS_SYNTHETIC_TOOL 保留用户请求'
+    receipt_text = '保持原工具回执4372'
+    message_path = '/v1/messages'
+    messages = {'model': MODEL, 'max_tokens': 128, 'system': top_marker,
+        'messages': [{'role': 'system', 'content': turn_marker}, {'role': 'user', 'content': user_text},
+            {'role': 'system', 'content': 'UserPromptSubmit hook additional context: ' + turn_marker}],
+        'tools': [{'name': 'synthetic_tool', 'input_schema': {
+            'type': 'object', 'properties': {'x': {'type': 'integer'}},
+        }}]}
+    output, first = post('messages_tool', message_path, messages, session=session, wait=False)
+    call, = [block for block in output['content'] if block['type'] == 'tool_use']
+    messages['messages'].extend([
+        {'role': 'assistant', 'content': output['content']},
+        {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': call['id'], 'content': receipt_text}]},
+        {'role': 'system', 'content': turn_marker},
+    ])
+    output, second = post('messages_receipt', message_path, messages, session=session)
+    require(first['tools'] == second['tools'] == original_tools, '忽略动作改变了工具声明')
+    require(user_text in json.dumps(first, ensure_ascii=False), '用户原文缺失')
+    returned, = [part['functionResponse'] for row in second['contents'] for part in row['parts']
+        if 'functionResponse' in part]
+    require(returned['id'] == call['id'] and receipt_text in json.dumps(returned, ensure_ascii=False)
+        and output['stop_reason'] == 'end_turn', '工具回执或公开终态异常')
+
+    gemini = {'systemInstruction': {'parts': [{'text': top_marker}]}, 'contents': user_contents}
+    for enabled in (True, False):
+        status, raw = request(account_path, {glyphs: enabled}, admin=True)
+        saved = json.loads(raw)
+        require(status == 200 and saved[option] == 'ignore' and saved[glyphs] is enabled, '同形体开关单独保存异常')
+        _, wire = post(f'gemini_homoglyph_{enabled}', gemini_path, gemini, enabled=enabled)
+        require(wire['contents'] == reference['request']['contents'], 'Gemini 原生用户内容变化')
+    require(cases['gemini_homoglyph_True']['default_system_sha256']
+        == cases['gemini_homoglyph_False']['default_system_sha256'], '默认指令不应进入同形体转换')
+    return {'management_policy': 'ignore', 'receipt_preserved': True, 'cases': cases}
 
 
 def receipt_fixture_gate(operation=None):

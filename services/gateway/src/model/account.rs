@@ -3,7 +3,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// 让固定版 V2 运行时组装普通 Messages 客户端的系统指令。
+/// 让固定版 V2 运行时组装 Messages 客户端的系统指令。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TuiSystemPromptPolicy {
@@ -11,6 +11,7 @@ pub enum TuiSystemPromptPolicy {
     Append,
     Replace,
     UserReminder,
+    Ignore,
 }
 
 impl TuiSystemPromptPolicy {
@@ -20,6 +21,7 @@ impl TuiSystemPromptPolicy {
             "append" => Some(Self::Append),
             "replace" => Some(Self::Replace),
             "user_reminder" => Some(Self::UserReminder),
+            "ignore" => Some(Self::Ignore),
             _ => None,
         }
     }
@@ -30,6 +32,7 @@ impl TuiSystemPromptPolicy {
             Self::Append => "append",
             Self::Replace => "replace",
             Self::UserReminder => "user_reminder",
+            Self::Ignore => "ignore",
         }
     }
 }
@@ -209,6 +212,9 @@ pub struct Account {
     /// AGY Messages 提示词位置试验，缺省关闭。
     #[serde(default)]
     pub agy_system_prompt_as_user_reminder: bool,
+    /// 账号级覆盖：让当前内核生成默认系统提示词。
+    #[serde(default, skip_serializing)]
+    pub ignore_client_system_prompt: bool,
     /// V2 专用设置由管理响应按已核验能力展示。
     #[serde(default, skip_serializing)]
     pub tui_system_prompt_policy: TuiSystemPromptPolicy,
@@ -359,6 +365,15 @@ fn default_account_platform() -> String {
 }
 
 impl Account {
+    /// 读取 V2 本轮的生效动作。@return 账号覆盖项优先于原有 V2 动作。
+    pub(crate) fn effective_tui_system_prompt_policy(&self) -> TuiSystemPromptPolicy {
+        if self.ignore_client_system_prompt {
+            TuiSystemPromptPolicy::Ignore
+        } else {
+            self.tui_system_prompt_policy
+        }
+    }
+
     /// 判断是否属于现有 Claude Code 平台。@return 精确匹配已知平台时为真。
     pub fn is_claude_code(&self) -> bool {
         self.platform == "claude_code"

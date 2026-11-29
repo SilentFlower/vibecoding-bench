@@ -1454,6 +1454,16 @@ def _native_model_betas(options, headers):
     return list(dict.fromkeys(betas))
 
 
+def _without_system_instructions(messages):
+    result = []
+    for row in messages:
+        if row["role"] != "system":
+            result.append(row)
+        elif row.get("output_config") is not None:
+            # 保留本轮显式参数所需的载体，工具回执和用户内容仍走原投影。
+            result.append({**row, "content": []})
+    return result
+
 
 class _Reserved:
     """账号内只准单次提交的交互预留。"""
@@ -1494,6 +1504,8 @@ class _Reserved:
                     effective = paired_provider_messages(effective)
                 self.direct_options["messages"] = actor.cold_history.provider_messages(effective)
         if actor.direct is not None and actor.cold_history is not None:
+            if actor.cold_history.system_policy == "ignore" and "messages" in self.direct_options:
+                self.direct_options["messages"] = _without_system_instructions(self.direct_options["messages"])
             self.model_betas = _native_model_betas(self.direct_options, self.model_headers)
             choice = self.direct_options.get("tool_choice", {})
             selected = choice.get("name") if choice.get("type") == "tool" else None
@@ -2270,9 +2282,14 @@ class SessionDriver:
                         raise InputRejection("unsupported_parameter")
                     if actor.cold_history is not None and not actor.cold_history.native_cc:
                         prompt_index = len(actor.cold_history.history) + 1
+                        system_policy = actor.cold_history.system_policy
+                        # 原轮的终端索引按对话消息计数，忽略的系统行不能占用根轮位置。
+                        planned_messages = terminal_dialogue(messages) if system_policy == "ignore" else messages
+                        if planned_messages is None:
+                            raise InputRejection("unsupported_parameter")
                         # 继续使用原进程的生效设置，校验通过后才把回执交给等待工具。
                         plan = ColdHistory.from_request(
-                            {**body, "messages": messages[:prompt_index]}, actor.cold_history.system_policy,
+                            {**body, "messages": planned_messages[:prompt_index]}, system_policy,
                             cache_ttl=actor.cold_history.cache_ttl,
                             signed_models=dict(actor.cold_history.recovered_models),
                             direct_options=direct_options,
@@ -2338,7 +2355,8 @@ class SessionDriver:
             if is_native:
                 cold = ColdHistory.from_cc(body, restoring_receipt=checkpoint is not None or (history_branch
                                            and not _receipt_question(messages[offered + 1:])),
-                                           cache_ttl=native_cache_ttl, read_history=reader, direct_options=direct_options)
+                                           cache_ttl=native_cache_ttl, read_history=reader, direct_options=direct_options,
+                                           ignore_system_prompt=system_policy == "ignore")
                 if cold is None:
                     fork_results = {}
             else:

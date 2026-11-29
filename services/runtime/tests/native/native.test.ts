@@ -512,7 +512,7 @@ native('官方 ' + sourceVersion + ' 的无外网回环链路', () => {
     const request = requests.at(-1)!;
     const texts = (request.body.system as { text: string }[]).map(block => block.text);
     expect(texts).toContain("You are Claude Code, Anthropic's official CLI for Claude.");
-    expect(texts.slice(2)).toEqual(expected);
+    expect(texts.slice(2)).toEqual([...expected]);
     expect(JSON.stringify(request.body.messages)).toContain('请检查这条离线样本的出站参数。');
     expect(request.body.tools).toEqual([]);
     assertCch(request.raw);

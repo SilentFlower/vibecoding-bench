@@ -1,5 +1,6 @@
 /** 固定登记的精简产物身份；CLI 候选须完成任务验收，外部 manifest 不能自行添加授信。 */
 export const COMPACT_RUNTIMES: readonly { sourceVersion?: '2.1.293'; launcherSha256: string; imageSha256: string; imageBytes: number }[] = [
+  { sourceVersion: '2.1.293', launcherSha256: '11b466e18b5070812d8ac6fc2ac155a0c4fa3e6ce0efb49384d1acea3f3cabd4', imageSha256: '32c4b0903ebe32100ff2350f32949470c58f73ad8aa63b8671048597b939094c', imageBytes: 112852152 },
   { sourceVersion: '2.1.293', launcherSha256: '017ec892b9dfbf08bf4cb2e5bf59048cb41a0ecfc21b1ad518751a23a911b9b7', imageSha256: 'eec33dc1466f4180f0448b2524c67b10656764603592aad73e26b0389d3c26eb', imageBytes: 112852152 },
   { sourceVersion: '2.1.293', launcherSha256: '9a5eb46175762bbcc84ad069601c9626b35a9bbf41aa53f08e96d32fdcf3198a', imageSha256: '0404cca64e0e08ffe347379c543bb83dcc4b36d46cea1c1b6c570c8af14ccb56', imageBytes: 112852152 },
   { sourceVersion: '2.1.293', launcherSha256: 'a885ac62ee14888b1f637f00bdb98d07fa43dab0f62735ceb731c7116396431b', imageSha256: '6296aa4f164b8018f6f614915befd347a0dbd73f674ace20534e91947eba4434', imageBytes: 112848056 },

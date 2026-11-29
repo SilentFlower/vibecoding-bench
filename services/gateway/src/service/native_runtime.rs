@@ -57,8 +57,8 @@ use crate::service::runtime_transport::{
 };
 use crate::store::settings_store::DEFAULT_NATIVE_IDLE_TIMEOUT_SECS;
 
-const LAUNCHER_SHA256: &str = "017ec892b9dfbf08bf4cb2e5bf59048cb41a0ecfc21b1ad518751a23a911b9b7";
-const IMAGE_SHA256: &str = "eec33dc1466f4180f0448b2524c67b10656764603592aad73e26b0389d3c26eb";
+const LAUNCHER_SHA256: &str = "11b466e18b5070812d8ac6fc2ac155a0c4fa3e6ce0efb49384d1acea3f3cabd4";
+const IMAGE_SHA256: &str = "32c4b0903ebe32100ff2350f32949470c58f73ad8aa63b8671048597b939094c";
 const IMAGE_BYTES: u64 = 112_852_152;
 const PREVIOUS_IMAGE_SHA256: &str =
     "af4cea9e21aa959c5e39c389173ba30ebb19b354b67acfe99164946450e9776d";
@@ -437,6 +437,7 @@ struct Worker {
     id: String,
     cache_ttl_rewrite_supported: bool,
     message_cache_policy_supported: bool,
+    ignore_system_prompt_supported: bool,
     restore_supported: bool,
     child: Option<Child>,
     restored: Option<super::native_criu::Process>,
@@ -931,6 +932,7 @@ impl Worker {
             id,
             cache_ttl_rewrite_supported: false,
             message_cache_policy_supported: false,
+            ignore_system_prompt_supported: false,
             restore_supported: false,
             child: Some(child),
             restored: None,
@@ -971,6 +973,7 @@ impl Worker {
         }
         worker.message_cache_policy_supported = ready["message_cache_policy_protocol"] == 1;
         worker.cache_ttl_rewrite_supported = ready["cache_ttl_rewrite_protocol"] == 1;
+        worker.ignore_system_prompt_supported = ready["ignore_system_prompt_protocol"] == 1;
         worker.restore_supported = ready["restore_protocol"] == 1;
         let mut executable = File::open(format!("/proc/{pid}/exe")).map_err(|_| unavailable())?;
         if executable.metadata().map_err(|_| unavailable())?.len() != artifact.image_bytes {
@@ -1056,6 +1059,7 @@ impl Worker {
         }
         self.message_cache_policy_supported = ready["message_cache_policy_protocol"] == 1;
         self.cache_ttl_rewrite_supported = ready["cache_ttl_rewrite_protocol"] == 1;
+        self.ignore_system_prompt_supported = ready["ignore_system_prompt_protocol"] == 1;
         Ok(())
     }
 
@@ -1178,6 +1182,7 @@ impl Worker {
                 id,
                 cache_ttl_rewrite_supported: false,
                 message_cache_policy_supported: false,
+                ignore_system_prompt_supported: false,
                 restore_supported: true,
                 child: None,
                 restored: None,
@@ -1295,6 +1300,12 @@ impl Worker {
         };
         let mut tls_capture = None;
         let result = async {
+            if submission.input["ignore_client_system_prompt"] == true
+                && !self.ignore_system_prompt_supported
+            {
+                stream_log.reason = "ignore_system_prompt_capability_missing";
+                return Err(AppError::ServiceUnavailable("当前内核尚未支持忽略客户端系统提示词".into()));
+            }
             let cache_ttl = CacheControlTtlRewrite::parse(submission.cache_ttl_rewrite.as_deref().unwrap_or("off"))?;
             if cache_ttl != CacheControlTtlRewrite::Off && !self.cache_ttl_rewrite_supported {
                 stream_log.reason = "cache_ttl_capability_missing";
@@ -2603,6 +2614,7 @@ mod tests {
                     id: Uuid::new_v4().to_string(),
                     cache_ttl_rewrite_supported: false,
                     message_cache_policy_supported: false,
+                    ignore_system_prompt_supported: false,
                     restore_supported: false,
                     stdin: child.stdin.take().unwrap(),
                     stdout: BufReader::new(child.stdout.take().unwrap()),
@@ -2719,6 +2731,7 @@ mod tests {
             id: Uuid::new_v4().to_string(),
             cache_ttl_rewrite_supported: false,
             message_cache_policy_supported: false,
+            ignore_system_prompt_supported: false,
             restore_supported: true,
             child: None,
             restored: Some(super::super::native_criu::Process::test_worker(
@@ -3025,6 +3038,7 @@ if mode in ('error', 'ttl', 'cache', 'diagnostic', 'invalid-diagnostic', 'wrong-
                 tls_observer: None,
                 cache_ttl_rewrite_supported: scenario == "ttl",
                 message_cache_policy_supported: scenario == "cache",
+                ignore_system_prompt_supported: false,
                 restore_supported: false,
                 id: worker_id.clone(),
                 stdin: child.stdin.take().unwrap(),

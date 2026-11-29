@@ -2358,8 +2358,8 @@ pub(super) async fn prepare_tui(
             "原生进度请求需要支持独立摘要的账号发送器".into(),
         ));
     }
-    let explicit_system_policy =
-        !input.native_cc && input.system_prompt_policy != TuiSystemPromptPolicy::Append;
+    let explicit_system_policy = input.system_prompt_policy == TuiSystemPromptPolicy::Ignore
+        || !input.native_cc && input.system_prompt_policy != TuiSystemPromptPolicy::Append;
     if explicit_system_policy && !sender.system_prompt_policy {
         super::diagnostics::tui_admission_rejected("tui_prepare_system_prompt_capability");
         return Err(AppError::ServiceUnavailable(

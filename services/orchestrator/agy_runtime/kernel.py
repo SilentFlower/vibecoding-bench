@@ -28,6 +28,7 @@ from .wire_capture import NativeTlsTrace
 from .credentials import read_access_document
 from .criu import Template, failure_detail
 from .safety_egress import CLOUD_CODE, SafetyEgress
+from .system_prompt import NATIVE_DEFAULT_SOURCE
 
 SNAPSHOT_WRITERS=threading.BoundedSemaphore(2)
 CONTROL_CLOSE_ERRORS={'native_request_failed','native_transport_error','native_control_timeout','native_not_idle',
@@ -509,7 +510,12 @@ class Kernel:
             steps=copy.deepcopy(scope.value['native_steps']) if 'native_steps' in scope.value else history_steps(scope.value['messages'], native_model=native_model);cfg=copy.deepcopy(self.base_config)
             (folder/'input-mapping.json').write_text(json.dumps({'schema_changes':scope.value.get('schema_changes',[]),'completion':scope.value.get('native_completion',{}),'history_steps':len(steps),'compatibility_notes':scope.value.get('compatibility_notes',[]),'system_prompt_policy':scope.value.get('system_prompt_policy'),'input_view':'decoded_gemini_input','submission_view':'native_cascade_prompt_sections'},ensure_ascii=False))
             cfg['plannerConfig']['planModel']=native_model
-            cfg['plannerConfig']['declarativeMixinConfig']['promptSections']=[{'custom':{'content':scope.value['system']}}]
+            mixin=cfg['plannerConfig']['declarativeMixinConfig']
+            if (scope.value.get('system_prompt_policy') or {}).get('source') == NATIVE_DEFAULT_SOURCE:
+                # 空的自定义段仍会抢占原生指令，交回内核默认组装。
+                mixin.pop('promptSections', None)
+            else:
+                mixin['promptSections']=[{'custom':{'content':scope.value['system']}}]
             if scope.value.get('request_format')=='gemini':cfg['plannerConfig']['retryConfig']['modelOutputRetry']={'maxRetries':0}
             if scope.value.get('native_completion'):cfg['plannerConfig']['completionConfigOverride']=scope.value['native_completion']
             cfg['executorConfig']['maxGeneratorInvocations']=scope.value['max_generations']

@@ -154,6 +154,15 @@
       "predecessor": 16,
       "rollback_mode": "compatible",
       "version": 17
+    },
+    {
+      "checksum": "ea3489754c808a740c304a7284d01937c48307bd94155aff7a93e61957b016a9",
+      "engine": "sqlite",
+      "id": "gateway.account-system-prompt.18",
+      "kind": "schema",
+      "predecessor": 17,
+      "rollback_mode": "compatible",
+      "version": 18
     }
   ]
 }

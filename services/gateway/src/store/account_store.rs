@@ -378,6 +378,10 @@ impl AccountStore {
                 .try_get::<i32, _>("agy_system_prompt_as_user_reminder")
                 .unwrap_or(0)
                 != 0,
+            ignore_client_system_prompt: row
+                .try_get::<i32, _>("ignore_client_system_prompt")
+                .unwrap_or(0)
+                != 0,
             tui_system_prompt_policy: row
                 .try_get::<String, _>("tui_system_prompt_policy")
                 .ok()
@@ -523,8 +527,8 @@ impl AccountStore {
                 billing_mode, account_uuid, organization_uuid, subscription_type,
                 concurrency, priority, rpm_limit, auto_telemetry, auto_poll_usage, allow_1m_models,
                 allow_fast_mode, upstream_session_pool_enabled, upstream_session_pool_size, upstream_session_ttl_minutes,
-                upstream_session_refresh_policy, five_hour_usage_limit_percent, seven_day_usage_limit_percent, rate_limit_tier, request_backend, platform, agy_system_prompt_homoglyph_enabled, agy_gif_frames_enabled, agy_disable_safety_filtering, agy_system_prompt_as_user_reminder)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,{},{},{},$12,{},{},{},$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39)
+                upstream_session_refresh_policy, five_hour_usage_limit_percent, seven_day_usage_limit_percent, rate_limit_tier, request_backend, platform, agy_system_prompt_homoglyph_enabled, agy_gif_frames_enabled, agy_disable_safety_filtering, agy_system_prompt_as_user_reminder, ignore_client_system_prompt)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,{},{},{},$12,{},{},{},$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40)
             RETURNING id, CAST(created_at AS TEXT) AS created_at, CAST(updated_at AS TEXT) AS updated_at"#,
             self.ts(9),
             self.ts(10),
@@ -576,6 +580,7 @@ impl AccountStore {
             .bind(i32::from(a.agy_gif_frames_enabled))
             .bind(i32::from(a.agy_disable_safety_filtering))
             .bind(i32::from(a.agy_system_prompt_as_user_reminder))
+            .bind(i32::from(a.ignore_client_system_prompt))
             .fetch_all(&mut *transaction)
             .await?;
         let row = rows.first().ok_or(AppError::NotFound)?;
@@ -608,15 +613,15 @@ impl AccountStore {
     /// @param a 已校验的完整账号配置。
     /// @return 数据库写入结果。
     pub async fn update(&self, a: &Account) -> Result<(), AppError> {
-        self.update_with_system_prompt(a, None).await
+        self.update_with_system_prompt(a, &[]).await
     }
 
-    /// 同次保存配置和显式提交的 V2 动作。@param a 已校验的完整配置。
-    /// @param system_prompt 显式动作，省略时保留现值。@return 数据库写入结果。
+    /// 同次保存配置和显式提交的提示词设置。@param a 已校验的完整配置。
+    /// @param prompt_fields 本次显式提交的提示词列。@return 数据库写入结果。
     pub async fn update_with_system_prompt(
         &self,
         a: &Account,
-        system_prompt: Option<TuiSystemPromptPolicy>,
+        prompt_fields: &[&str],
     ) -> Result<(), AppError> {
         let expires_at = a.expires_at.map(|t| self.fmt_time(t));
         let oauth_refreshed_at = a.oauth_refreshed_at.map(|t| self.fmt_time(t));
@@ -638,7 +643,8 @@ impl AccountStore {
                 upstream_session_pool_size=$24, upstream_session_ttl_minutes=$25,
                 upstream_session_refresh_policy=$26, five_hour_usage_limit_percent=$27,
                 seven_day_usage_limit_percent=$28, rate_limit_tier=$29, request_backend=$30, agy_system_prompt_homoglyph_enabled=$32, agy_gif_frames_enabled=$33, agy_disable_safety_filtering=$34, agy_system_prompt_as_user_reminder=$35,
-                tui_system_prompt_policy=COALESCE(NULLIF($36,''),tui_system_prompt_policy), updated_at={}
+                tui_system_prompt_policy=COALESCE(NULLIF($36,''),tui_system_prompt_policy),
+                ignore_client_system_prompt=COALESCE(NULLIF($37,-1),ignore_client_system_prompt), updated_at={}
             WHERE id=$31"#,
             self.ts(8),
             self.ts(9),
@@ -682,9 +688,16 @@ impl AccountStore {
             .bind(i32::from(a.agy_disable_safety_filtering))
             .bind(i32::from(a.agy_system_prompt_as_user_reminder))
             .bind(
-                system_prompt
-                    .map(TuiSystemPromptPolicy::as_str)
+                prompt_fields
+                    .contains(&"tui_system_prompt_policy")
+                    .then(|| a.tui_system_prompt_policy.as_str())
                     .unwrap_or_default(),
+            )
+            .bind(
+                prompt_fields
+                    .contains(&"ignore_client_system_prompt")
+                    .then(|| i32::from(a.ignore_client_system_prompt))
+                    .unwrap_or(-1),
             )
             .execute(&self.pool)
             .await?;
@@ -737,6 +750,7 @@ impl AccountStore {
                 "agy_system_prompt_as_user_reminder" => {
                     i32::from(account.agy_system_prompt_as_user_reminder)
                 }
+                "ignore_client_system_prompt" => i32::from(account.ignore_client_system_prompt),
                 "agy_gif_frames_enabled" => i32::from(account.agy_gif_frames_enabled),
                 "agy_disable_safety_filtering" => i32::from(account.agy_disable_safety_filtering),
                 "auto_telemetry" => i32::from(account.auto_telemetry),
@@ -1432,7 +1446,7 @@ impl AccountStore {
 }
 
 // 将原生 JSON/时间列统一投影为文本，避免 SQLx Any 无法解码 PostgreSQL 类型。
-const ACCOUNT_COLS: &str = r#"id, platform, agy_system_prompt_homoglyph_enabled, agy_system_prompt_as_user_reminder, tui_system_prompt_policy, agy_gif_frames_enabled, agy_disable_safety_filtering, name, email, status, token, auth_type, access_token, refresh_token,
+const ACCOUNT_COLS: &str = r#"id, platform, agy_system_prompt_homoglyph_enabled, agy_system_prompt_as_user_reminder, ignore_client_system_prompt, tui_system_prompt_policy, agy_gif_frames_enabled, agy_disable_safety_filtering, name, email, status, token, auth_type, access_token, refresh_token,
     CAST(oauth_expires_at AS TEXT) AS oauth_expires_at,
     CAST(oauth_refreshed_at AS TEXT) AS oauth_refreshed_at, auth_error, proxy_url, device_id,
     CAST(canonical_env AS TEXT) AS canonical_env,

@@ -54,6 +54,9 @@ pub struct AgySystemPromptPolicy {
     pub schema_version: u8,
     pub enabled: bool,
     pub rule_version: String,
+    /// 使用原生默认指令，省略自定义系统段。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_native_defaults: bool,
     /// 普通 Messages 用户段的受信位置。未选择时沿独立系统段。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_reminder_index: Option<usize>,
@@ -73,18 +76,22 @@ impl AgySystemPromptPolicy {
             schema_version: 1,
             enabled,
             rule_version: AGY_SYSTEM_PROMPT_RULE.into(),
+            use_native_defaults: false,
             user_reminder_index: None,
         }
     }
 
     /// 关闭策略省略私有扩展以保持历史默认发送兼容。@return 是否关闭。
     pub fn is_disabled(&self) -> bool {
-        !self.enabled && self.user_reminder_index.is_none()
+        !self.enabled && !self.use_native_defaults && self.user_reminder_index.is_none()
     }
 
     /// 拒绝未知规则并保持发送前失败。@return 合同校验结果。
     pub fn validate(&self) -> Result<(), AppError> {
-        if self.schema_version != 1 || self.rule_version != AGY_SYSTEM_PROMPT_RULE {
+        if self.schema_version != 1
+            || self.rule_version != AGY_SYSTEM_PROMPT_RULE
+            || self.use_native_defaults && self.user_reminder_index.is_some()
+        {
             return Err(AppError::BadRequest("AGY系统文本策略版本无效".into()));
         }
         Ok(())
@@ -95,7 +102,9 @@ impl AgySystemPromptPolicy {
         let Some(replaced) = report["replaced_codepoints"].as_u64() else {
             return false;
         };
-        let source = if self.user_reminder_index.is_some() {
+        let source = if self.use_native_defaults {
+            "cortex_native_default"
+        } else if self.user_reminder_index.is_some() {
             "cortex_user_reminder"
         } else {
             "cortex_custom_system"
@@ -105,6 +114,7 @@ impl AgySystemPromptPolicy {
             && report["rule_version"].as_str() == Some(self.rule_version.as_str())
             && report["source"].as_str() == Some(source)
             && report["changed"].as_bool() == Some(replaced > 0)
+            && (!self.use_native_defaults || report["system_codepoints"].as_u64() == Some(0))
             && (self.enabled || replaced == 0)
             && report["system_codepoints"]
                 .as_u64()

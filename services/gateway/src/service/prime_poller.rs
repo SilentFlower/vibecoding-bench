@@ -1640,6 +1640,7 @@ mod tests {
             agy_gif_frames_enabled: false,
             agy_disable_safety_filtering: false,
             agy_system_prompt_as_user_reminder: false,
+            ignore_client_system_prompt: false,
             tui_system_prompt_policy: Default::default(),
             id: 0,
             name: "Prime 测试账号".into(),

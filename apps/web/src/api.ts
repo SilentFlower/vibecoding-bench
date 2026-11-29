@@ -72,7 +72,7 @@ export interface OverallWorkStatus {
 }
 
 export type RequestBackend = 'legacy' | 'native293' | 'tui_v2'
-export type ClientSystemPromptPolicy = 'append' | 'replace' | 'independent' | 'user_reminder'
+export type ClientSystemPromptPolicy = 'append' | 'replace' | 'independent' | 'user_reminder' | 'ignore'
 
 export interface Account {
   id: number
