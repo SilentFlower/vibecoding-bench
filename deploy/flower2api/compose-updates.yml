@@ -10,8 +10,12 @@ services:
     volumes:
       - ${V3_UPDATE_ROOT:?需要独立更新目录}/gate:/run/v3-updates/gate:ro
   orchestrator:
+    depends_on:
+      gateway:
+        condition: ${V3_ORCHESTRATOR_GATEWAY_DEPENDENCY:-service_healthy}
     environment:
       V3_ACCOUNT_RELEASE: ${V3_ACCOUNT_RELEASE:?需要精确账号镜像来源}
+      V3_ORCHESTRATOR_GATEWAY_DEPENDENCY: ${V3_ORCHESTRATOR_GATEWAY_DEPENDENCY:-service_healthy}
       V3_UPDATE_GATE_DIR: /run/v3-updates/gate
       V3_UPDATE_SOCKET_DIR: /run/v3-updates/socket
       V3_PREPARED_PROJECT_LIBRARY_IMAGE: ${V3_PREPARED_PROJECT_LIBRARY_IMAGE:-}

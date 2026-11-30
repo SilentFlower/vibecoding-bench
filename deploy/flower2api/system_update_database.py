@@ -115,13 +115,17 @@ def _binding(deployment: str, operation: dict) -> dict:
         'epoch': operation['epoch'], 'source_release': operation['original']['release']['release']}
 
 
-def _check_snapshot_file(path: Path, relative: str, entry: dict) -> None:
+def _check_snapshot_file(path: Path, relative: str, entry: dict, manifest_version: int) -> None:
     """核对快照清单字段和对应文件的权限、归属及大小。"""
     fields = {'relative_path', 'size', 'sha256', 'logical_sha256', 'uid', 'gid', 'mode', 'schema_version'}
     if (not isinstance(entry, dict) or set(entry) != fields
             or any(type(entry[key]) is not int or entry[key] < 0 for key in ('size', 'uid', 'gid', 'mode', 'schema_version'))
-            or not 0 < entry['size'] <= 1024 ** 4 or entry['mode'] > 0o777 or entry['uid'] >= 2 ** 32 or entry['gid'] >= 2 ** 32
-            or any(not isinstance(entry[key], str) or not re.fullmatch(r'[a-f0-9]{64}', entry[key]) for key in ('sha256', 'logical_sha256'))):
+            or not 0 < entry['size'] <= 1024 ** 4 or entry['mode'] > 0o777 or entry['uid'] >= 2 ** 32 or entry['gid'] >= 2 ** 32):
+        raise ValueError('数据库快照清单字段无效')
+    digests = [entry['sha256']]
+    if manifest_version == 1 or entry['logical_sha256'] is not None:
+        digests.append(entry['logical_sha256'])
+    if any(not isinstance(digest, str) or not re.fullmatch(r'[a-f0-9]{64}', digest) for digest in digests):
         raise ValueError('数据库快照清单字段无效')
     info = _file(path)
     if info.st_uid != os.geteuid() or info.st_mode & 0o077:
@@ -146,23 +150,29 @@ def verify_snapshot(folder: Path, deployment: str, operation: dict) -> dict:
     finally:
         os.close(descriptor)
     value = strict_json(safe_read(folder / 'manifest.json', private=True))
-    if (set(value) != {'schema_version', 'deployment', 'operation_id', 'epoch', 'source_release', 'databases', 'completed_at'} or type(value['schema_version']) is not int
-            or any(value.get(key) != item for key, item in _binding(deployment, operation).items()) or set(value.get('databases', {})) != set(DATABASES)):
+    manifest_version = value.get('schema_version')
+    binding = _binding(deployment, operation)
+    if (set(value) != {'schema_version', 'deployment', 'operation_id', 'epoch', 'source_release', 'databases', 'completed_at'}
+            or type(manifest_version) is not int or manifest_version not in (1, 2)
+            or any(value.get(key) != item for key, item in binding.items() if key != 'schema_version')
+            or not isinstance(value['databases'], dict) or set(value['databases']) != set(DATABASES)):
         raise ValueError('数据库快照归属或完整性无效')
     completed = value['completed_at']
     if not isinstance(completed, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z', completed):
         raise ValueError('数据库快照完成时间无效')
     datetime.fromisoformat(completed.replace('Z', '+00:00'))
-    if strict_json(safe_read(folder / 'intent.json', private=True)) != _binding(deployment, operation):
+    if strict_json(safe_read(folder / 'intent.json', private=True)) != binding:
         raise ValueError('数据库快照意图与完成归属不符')
     for name, relative in DATABASES.items():
         entry = value['databases'][name]
         path = folder / (name + '.sqlite')
-        _check_snapshot_file(path, relative, entry)
+        _check_snapshot_file(path, relative, entry, manifest_version)
         if _digest(path) != entry['sha256']:
             raise ValueError('数据库快照字节校验失败')
         with closing(sqlite3.connect(path.as_uri() + '?mode=ro&immutable=1', uri=True)) as database:
-            if database.execute('PRAGMA integrity_check').fetchall() != [('ok',)] or _logical(database) != entry.get('logical_sha256'):
+            logical_digest = entry['logical_sha256']
+            if (database.execute('PRAGMA integrity_check').fetchall() != [('ok',)]
+                    or (logical_digest is not None and _logical(database) != logical_digest)):
                 raise ValueError('数据库快照逻辑校验失败')
     return value
 
@@ -189,24 +199,34 @@ def _snapshot_database(data: Path, folder: Path, name: str, relative: str, froze
     if target.exists():
         _file(target)
         target.unlink()
-    descriptor = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-    os.close(descriptor)
     identity = _frozen_identity(source) if frozen else None
+    descriptor = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
     if identity is not None:
-        # 两份主库字节相同就只需要一次表数据遍历，保留原回退清单的逻辑摘要。
-        shutil.copyfile(source, target)
-        _sync(target)
+        # 在同一次读取中复制和计算源摘要，落盘后单独验证快照字节。
+        checksum = hashlib.sha256()
+        with os.fdopen(descriptor, 'wb') as output, os.fdopen(
+                os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+            opened = os.fstat(stream.fileno())
+            if (opened.st_dev, opened.st_ino) != (identity['device'], identity['inode']):
+                raise ValueError('冻结数据库在复制前发生变化')
+            while chunk := stream.read(1024 * 1024):
+                checksum.update(chunk)
+                output.write(chunk)
+            output.flush()
+            os.fsync(output.fileno())
         digest = _digest(target)
-        if _digest(source) != digest:
+        if checksum.hexdigest() != digest:
             raise ValueError('冻结数据库与字节快照不一致')
         with closing(sqlite3.connect(target.as_uri() + '?mode=ro&immutable=1', uri=True)) as snapshot:
             if snapshot.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
                 raise ValueError('数据库快照未通过完整性验证')
-            logical = _logical(snapshot)
             version = _snapshot_version(snapshot)
         if frozen_database_identity(source) != identity:
             raise ValueError('冻结数据库在快照期间发生变化')
+        # 字节一致及完整性证明已经覆盖相同数据，恢复时按同样的证明重验。
+        logical = None
     else:
+        os.close(descriptor)
         with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True)) as current:
             current.execute('BEGIN')
             logical = _logical(current)
@@ -225,7 +245,7 @@ def _snapshot_database(data: Path, folder: Path, name: str, relative: str, froze
     entry = {'relative_path': relative, 'size': _file(target).st_size,
         'sha256': digest, 'logical_sha256': logical, 'uid': original.st_uid,
         'gid': original.st_gid, 'mode': original.st_mode & 0o777, 'schema_version': version}
-    _check_snapshot_file(target, relative, entry)
+    _check_snapshot_file(target, relative, entry, 2 if identity is not None else 1)
     return entry, identity
 
 
@@ -277,7 +297,9 @@ def create_snapshot(data: Path, folder: Path, deployment: str, operation: dict, 
         jobs = {name: executor.submit(_snapshot_database, data, folder, name, relative, frozen_sources is not None)
             for name, relative in DATABASES.items()}
         results = {name: job.result() for name, job in jobs.items()}
-    value = {**binding, 'databases': {name: entry for name, (entry, _) in results.items()}, 'completed_at': utc_now()}
+    version = 2 if any(identity is not None for _, identity in results.values()) else 1
+    value = {**binding, 'schema_version': version,
+        'databases': {name: entry for name, (entry, _) in results.items()}, 'completed_at': utc_now()}
     atomic_json(folder / 'manifest.json', value)
     if frozen_sources is not None:
         frozen_sources.update({name: identity for name, (_, identity) in results.items() if identity is not None})

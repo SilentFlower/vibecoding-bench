@@ -240,6 +240,17 @@ class SystemUpdaterTests(unittest.TestCase):
     def test_prepared_install_reuses_candidate_after_updater_restart(self) -> None:
         """下载结果在执行器重启后仍可消费，切换无第二次下载。@return 无。"""
         self.backend.prepared_images = {'control': 'sha256:' + 'a' * 64, 'account': 'sha256:' + 'b' * 64}
+        configuration = {'original_sha256': 'c' * 64, 'candidate_sha256': 'd' * 64}
+        original_prepare_switch = self.backend.prepare_switch
+
+        def prepare_switch(operation, selected):
+            original_prepare_switch(operation, selected)
+            if operation['action'] == 'prepare':
+                operation['candidate_configuration'] = configuration
+            else:
+                self.assertEqual(operation['prepared_configuration'], configuration)
+
+        self.backend.prepare_switch = prepare_switch
         download = self.request()
         self.engine.submit('prepare', download)
         prepared = self.join()['prepared_candidate']

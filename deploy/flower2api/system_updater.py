@@ -31,6 +31,7 @@ from system_update_contract import (DEPLOYMENT_RE, DOWNLOAD_ROOT, INDEX_LIMIT, M
     RELEASE_RE, REPOSITORY, SHA_RE, TERMINAL, compatible_data, compatible_scratchpad, fetch_bytes, fetch_repository_file, safe_read, strict_json,
     utc_now, validate_index, validate_operation, validate_release, verify_signed, validate_migration_plan, validate_migration_evidence)
 from system_update_host import ControlHealthTimeout, HostDeployment
+from system_update_gate import CONTROL_HEALTH_TIMEOUT_SECONDS
 
 DONE = TERMINAL | {'prepared'}
 STATE_LIMIT = 8 * 1024 * 1024
@@ -554,8 +555,11 @@ class SystemUpdater:
                 'original': original, 'selected': selected, 'revision': revision,
                 'epoch': str(uuid.uuid4()), 'phase': 'preparing', 'created_at': utc_now(), 'updated_at': utc_now(),
                 'error': None, 'blockers': [], 'cancel_requested': False, 'node_backup_requested': False}
-            if prepared_id is not None and 'prepared_images' in prepared:
-                operation['prepared_images'] = prepared['prepared_images']
+            if prepared_id is not None:
+                if 'prepared_images' in prepared:
+                    operation['prepared_images'] = prepared['prepared_images']
+                if 'candidate_configuration' in prepared:
+                    operation['prepared_configuration'] = prepared['candidate_configuration']
             folder = path.parent
             folder.mkdir(mode=0o700)
             self.state.update(revision=revision, active_operation=body['operation_id'], last_operation=body['operation_id'])
@@ -591,17 +595,16 @@ class SystemUpdater:
                 self.backend.verify_prepared(operation['target'], selected['selection'], folder,
                     prepared_images=operation.get('prepared_images'))
             else:
-                reported_at = 0.0
-                reported_unit = None
+                reported = {}
 
                 def report(value):
-                    nonlocal reported_at, reported_unit
                     now = time.monotonic()
-                    unit = (value['source'], value['component'], value['state'])
-                    if unit == reported_unit and now - reported_at < 0.5:
+                    unit = (value['source'], value['component'])
+                    at, state = reported.get(unit, (0.0, None))
+                    if state == value['state'] and now - at < 0.5:
                         return
                     self._phase(operation, 'preparing', download_progress=value)
-                    reported_at, reported_unit = now, unit
+                    reported[unit] = (now, value['state'])
 
                 prepared_images = self.backend.prepare(operation['target'], selected['selection'], folder, report,
                     original_control=operation['original']['selection']['control'])
@@ -614,6 +617,10 @@ class SystemUpdater:
             rolling = bool(operation['action'] != 'rollback' and supports_rollout
                 and supports_rollout(operation['original'], selected))
             if operation['action'] == 'prepare':
+                self.backend.prepare_switch(operation, selected)
+                if self._cancelled(operation):
+                    self._finish(operation, 'cancelled')
+                    return
                 operation['fast_transition'] = fast and rolling
                 if prepared_images is not None:
                     operation['prepared_images'] = prepared_images
@@ -702,7 +709,7 @@ class SystemUpdater:
                 else:
                     kernel['applied'] = self.backend.update_tui_kernel(kernel, 'apply')['selection']
                     self._record(operation)
-            control_deadline = time.monotonic() + 180
+            control_deadline = time.monotonic() + CONTROL_HEALTH_TIMEOUT_SECONDS
             checks = self.backend.wait_controls(control_deadline, central_only, control_only=rolling)
             if isinstance(checks, dict):
                 operation.setdefault('control_health', {})['candidate'] = checks

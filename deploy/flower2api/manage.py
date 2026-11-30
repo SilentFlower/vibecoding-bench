@@ -38,6 +38,7 @@ from cli_telemetry_policy import cli_telemetry_mode
 from platform_version import read_version
 from release_ci import validate_publish_source
 from system_update_contract import PROJECT_LIBRARY_FINGERPRINT, REPOSITORY
+from system_update_gate import ORCHESTRATOR_GATEWAY_WAIT_LABEL
 from runtime_names import account_container_prefix, deployment_network_names, image_reference, matches_image_reference
 from storage_assets import essential_exclusions
 from storage_backup import create_backup_data, verify_backup_data
@@ -599,6 +600,7 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True) -> None:
                 if role == 'control' and (snapshot / 'orchestrator/cli_scratchpad.py').is_file() else [])
             if role == 'control':
                 role_labels += ['--label', PROJECT_LIBRARY_FINGERPRINT + '=' + library_hash]
+                role_labels += ['--label', ORCHESTRATOR_GATEWAY_WAIT_LABEL + '=1']
             else:
                 role_labels = ['--label', KERNEL_LABEL + '=' + json.dumps(paired_kernel, separators=(',', ':'))]
             command(*build_commands[role], *role_labels, *contexts, "-f", dockerfile, "--target", role,

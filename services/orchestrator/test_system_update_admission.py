@@ -8,11 +8,38 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from httpx import AsyncClient, ConnectError, MockTransport, Response
 from pydantic import ValidationError
 
 from runtime_files import atomic_json
 from system_update_gate import DeploymentGate
-from system_updates import SystemUpdateAdmissionMiddleware, UpdateRequest
+from system_updates import SystemUpdateAdmissionMiddleware, UpdateRequest, wait_for_gateway_start
+
+
+class GatewayStartupTests(unittest.IsolatedAsyncioTestCase):
+    """验证并行启动仍以网关健康响应作为初始化边界。"""
+
+    async def test_gateway_must_respond_healthy_before_startup(self) -> None:
+        """连接尚未打开或回复暂不可用时继续等待。@return 无。"""
+        attempts = []
+
+        def respond(request):
+            self.assertEqual(str(request.url), 'http://gateway:5674/')
+            attempts.append(request)
+            if len(attempts) == 1:
+                raise ConnectError('合成连接尚未打开', request=request)
+            return Response(503 if len(attempts) == 2 else 200)
+
+        with patch('system_updates.AsyncClient', return_value=AsyncClient(transport=MockTransport(respond))):
+            await wait_for_gateway_start('http://gateway:5674')
+        self.assertEqual(len(attempts), 3)
+
+    async def test_unhealthy_gateway_reaches_startup_deadline(self) -> None:
+        """候选网关未能就绪时退出启动等待。@return 无。"""
+        transport = MockTransport(lambda _: Response(503))
+        with (patch('system_updates.AsyncClient', return_value=AsyncClient(transport=transport)),
+                patch('system_updates.CONTROL_HEALTH_TIMEOUT_SECONDS', 0.05), self.assertRaises(TimeoutError)):
+            await wait_for_gateway_start('http://gateway:5674')
 
 
 class UpdateRequestTests(unittest.TestCase):

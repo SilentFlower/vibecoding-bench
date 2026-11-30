@@ -781,19 +781,23 @@ sudo "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_agy_image
 - 沿用 `POST /runtime/api/system-updates/prepare`、`POST /runtime/api/system-updates/install` 与原操作查询。安装复用目标发行和 `manifest_sha256` 对应的 `prepared_operation_id`。
 - 使用准备操作的 `created_at` 和进入 `prepared` 的时间计算下载与校验耗时。使用安装操作的 `created_at` 到 `admission_reopened_at` 计算安装到恢复接单的耗时。全程使用同候选的准备开始到恢复接单，记录人工等待。暂停接单用时为 `admission_reopened_at - admission_blocked_at`，阶段耗时取同次 `steps`。以实际运行的目标版本及中央健康响应核对恢复时间。
 - `gate/startup-databases.json` 可由宿主在停写期间发布。其 `binding` 含实际 `operation_id`、`epoch`、`target_release` 和候选 `control_release`。其 `databases.bench|gateway` 记录已核验主库的 `device`、`inode`、`size`、`modified_ns` 和 `changed_ns`。
+- 私有准备操作的 `candidate_configuration` 含 `original_sha256` 和 `candidate_sha256`。快照意图继续使用 `schema_version=1`。双库快照清单支持版本 1 和 2，版本 2 以 `logical_sha256=null` 标记已验证的冻结字节快照。
+- 对受信控制镜像标签 `vibebench.orchestrator-gateway-wait=1`，固定更新器生成 `V3_ORCHESTRATOR_GATEWAY_DEPENDENCY=service_started`。其余镜像采用 `service_healthy`，旧模板仍使用原启动顺序。
 
 ### 3. Contracts
 
 - 原版接单期间完成镜像下载、签名与摘要校验、制品及兼容证据复核。安装优先复用同一准备回执，局部核对版本修订、目标摘要、镜像 ID 和所需本机资源。材料变化时回到准备阶段，原版继续接单。
+- 缺失的控制及账号镜像按签名仓库摘要并行拉取，进度以组件为单位。仓库传输失败时两路收口后再使用一次签名交付包，镜像来源错误沿原拒绝路径。纯控制端改变时按原账号内容摘要及仓库族判断复用。
 - 暂停接单只包含必须独占的中央在途写入收尾、数据快照与迁移、服务切换，以及确认新中央能实际接单的健康验收。可在原版接单时完成的检查前移。可由同一次结果证明的检查复用该结果。增加同步检查时须指出它保护的写入或切换条件，以及为何现有证据和后台阶段不足。
-- 在持有同一维护存储锁时新建双库快照。核对两库逻辑完整性，计算文件摘要并原子发布清单后沿用本次结果。重启续办读取既有快照、恢复和轮换时重新核对文件摘要、SQLite 完整性和逻辑摘要。
-- 两个独立子进程在同一停写边界复制并核验各自的 SQLite 文件。主进程等待两路都停止写入，只有两路成功才原子发布原格式双库清单。任一失败时保留原意图供重试。
+- 在持有同一维护存储锁时新建双库快照。核对两库 SQLite 完整性，计算文件摘要并原子发布清单后沿用本次结果。重启续办读取既有快照、恢复和轮换时重新核对文件摘要和 SQLite 完整性。历史清单及使用 SQLite 备份的条目另核对逻辑摘要。
+- 两个独立子进程在同一停写边界复制并核验各自的 SQLite 文件。主进程等待两路都停止写入，只有两路成功才原子发布同一组双库清单。任一失败时保留原意图供重试。
 - 普通安装复用迁移结果的条件包括新旧签名计划附件和每库当前的 `data_compatibility.<库>.contract` 一致、本次双库快照已验证、冻结台账逐项匹配、实际结构等于原已安装组合的 `data_versions.database_schema`。签名目录中的 `rollback_compatible` 沿实际回退准入合同使用。任一安装证据缺失或变化时仍执行既有离线迁移。真实控制版本与接单验收在开放准入前照常核对。
-- 原版接单时生成候选部署配置。冻结时核对原配置及候选文件摘要，停止服务前保存原配置供恢复。控制镜像构建时为编排模块生成源码摘要校验的 Python 字节码。
-- 控制写入者停止后可用 SQLite 合入已提交 WAL。主库可独立读取时，比较源文件和快照的字节摘要，并在快照上执行一次 SQLite 完整性检查和逻辑摘要。仍有日志数据时沿用 SQLite 备份和原逻辑核验。冻结后的快照沿用相同清单和恢复入口。
+- 准备阶段生成候选配置。安装接续同一准备回执时核对原配置及候选摘要，遇到缺失、失效或原配置变化时在关门前重建。停止服务前将原配置和本次候选保存在安装操作目录内。控制镜像构建时为编排模块生成源码摘要校验的 Python 字节码。
+- 控制写入者停止后可用 SQLite 合入已提交 WAL。主库可独立读取时，复制时累计源摘要，落盘后重新计算快照摘要并核对 SQLite 完整性。源身份及字节一致的条目可复用该证明。仍有日志数据时沿用 SQLite 备份和原逻辑核验。
 - 启动校验复用限于同计划安装中的字节相同快照。候选开库前匹配只读门禁目录、当前维护记录、自己的 `V3_RELEASE` 和即将打开的实际主库身份。匹配且台账恰好达到目标时复用物理完整性检查，继续核对台账与结构。门禁、主库或日志变化、实际迁移和原版恢复沿完整检查。
 - 滚动安装用 `control_only=true` 探测编排服务就绪，宿主只检查两个控制容器的详细信息。开门前核对实际控制镜像、部署门禁和接管证据。
-- 固定更新器使用的受信 `compose-updates.yml` 在网关启动期采用 `start_period: 5s` 和 `start_interval: 500ms`。编排器依赖网关健康，使用 Compose 合并后的模板；生产以支持该配置的实际宿主版本部署。已有宿主按同协议刷新 `system_updater.py`、`system_update_host.py`、`system_update_database.py`、`orchestrator/system_update_contract.py`、`orchestrator/system_update_gate.py`、受信叠加模板及其策略摘要。
+- 固定更新器使用的受信 `compose-updates.yml` 在网关启动期采用 `start_period: 5s` 和 `start_interval: 500ms`。签名控制镜像支持启动等待时，Compose 在网关容器启动后并行加载编排代码。编排等内部网关健康响应后才初始化。网关等待沿已有 180 秒健康预算，候选失败沿原恢复操作。正式 `manage.py build` 仅为控制镜像设置该能力标签。
+- 已有宿主按同协议源码刷新，并随固定包同步新增的 `deploy/v3/system_update_download.py`。同时同步 `install_system_updater.py`、`manage.py`、`system_updater.py`、`system_update_host.py`、`system_update_database.py`、`orchestrator/system_update_gate.py`、叠加模板和策略摘要。旧模板自动采用原有串行启动顺序。
 - 中央恢复接单后再执行逐账号、SSH 节点、V2 绑定承接及可延期的旧制品清理。原账号有待工具结果时保留其归属，并由该账号的后台流程继续。用同一账号及新发送器的实际能力确认本次承接。
 - 速度验收对照 `codex-proxy-rs` 的下载到可用和「立即重启」到可用，记录两边版本、宿主、负载、制品缓存和实际测量边界。冷下载、新增数据迁移、恢复失败均应记录实际耗时。保留完整的暂停接单和端到端读数，使用阶段数据归因。
 
@@ -802,8 +806,12 @@ sudo "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_agy_image
 | 条件 | 结果 |
 | --- | --- |
 | 准备回执与目标一致且本机镜像 ID 保持一致 | 安装复用准备结果，切换窗口内的下载次数和重验整包次数均为零 |
-| 本机镜像或准备材料变化 | 安装前提示重新准备，原版保持接单 |
+| 候选镜像或已验签准备材料变化 | 安装前提示重新准备，原版继续接单 |
+| 上次准备生成的候选配置或原环境变化 | 在旧版接单时重建本次配置并保存独立恢复副本 |
+| 并行拉取一路无法从仓库完成 | 等另外一路收口后使用一次签名交付包 |
 | 双库任一复制或完整性检查失败 | 等待该组写入收口，按原操作恢复或在同一意图下重试 |
+| 快照清单版本 1，或版本 2 中保留逻辑摘要的条目 | 恢复前校验完整性、字节和逻辑摘要 |
+| 受信新镜像在编排初始化前遇到启动中的网关 | 等内部健康响应，期限内未就绪时沿原操作恢复 |
 | 两库同一已验收迁移计划且当前结构与台账一致 | 一次保存两库完成结果，安装期间无离线迁移容器 |
 | 签名目录轮换导致回退兼容历史变化，当前计划、合同和实库证据均相符 | 复用本次迁移与冻结校验结果 |
 | 台账、结构、数据合同或签名计划变化 | 使用原离线迁移入口并核对实际结果 |
@@ -815,6 +823,7 @@ sudo "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_agy_image
 ### 5. Scenarios and Examples
 
 - 候选准备好后点击安装。阶段记录应能区分准备、暂停接单和后台收尾，中央健康验收通过后即可用新版接单。
+- 边界。已准备后原环境配置被修改。安装在旧版接单时从实际配置重建，停写恢复使用同次安装自己的候选和原版配置。
 - 错误用法。在暂停接单后再次向镜像仓库请求已准备的镜像，并等待各节点确认。正确处理。使用原准备回执切换中央，节点在中央恢复接单后继续。
 - 错误用法。仅按 SQLite 迁移版本号判断无需迁移。正确处理。核对每条迁移 ID、版本及摘要、已验收结构和同一签名计划。
 - 错误用法。用旧操作或其它文件的快照校验替代当前开库检查。正确处理。候选匹配本次操作的实际文件和日志状态，匹配失败时执行自己的完整性检查。
@@ -822,7 +831,9 @@ sudo "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_agy_image
 ### 6. Tests Required
 
 - `test_system_updater` 与 `test_prepared_images_reuse_verification_and_reject_mismatch` 覆盖缓存命中、材料变化和失败恢复，并断言同一准备回执的切换窗口内无下载或整包复核调用。
-- `test_system_database` 核对每个新快照在创建时完成完整性和摘要检查。再次读取已有快照须重新校验。损坏其中一库阻止整组恢复。
+- `test_system_database` 验证新快照字节证明、历史逻辑摘要、混合 WAL 路径、单库损坏及部分恢复续办。再次读取已有快照按该条目原证明重新校验。
+- `test_system_host` 与 `test_system_updater` 验证并行拉取收口、单次交付包回退、重启后复用候选配置及配置失效时前移重建。
+- `test_system_platform_version` 核对正式构建仅在控制角色设置启动能力。`test_system_update_admission` 验证网关未就绪与超时。隔离 Docker 演练核对实际候选启动、健康失败恢复、切换后执行器中断和旧版回退。
 - `test_system_database` 验证单库失败后无完成清单，重试同一次操作才发布完整双库结果。`test_system_host` 核对同计划且回退历史轮换时无迁移容器，当前合同、旧记录、台账或物理结构变化触发正常迁移。
 - `test_system_database` 验证旧进程退出后的已提交 WAL 进入快照，恢复后保留停写时的已提交数据。检查点被占用时原备份保留已提交数据。`test_system_host` 核对配置提前生成与控制范围就绪。
 - Python 启动证明测试和网关 `startup_receipt_is_bound_to_gate_and_unchanged_gateway_file` 核对原文件、代次、发行及 WAL 变化。`test_database_migrations` 验证只有已达目标的同一冻结库省略重复扫描。

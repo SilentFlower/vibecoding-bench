@@ -83,6 +83,8 @@ class DatabaseSnapshotTests(unittest.TestCase):
         """WAL 内已提交数据进入快照，失败恢复两库一致。@return None。"""
         snapshot = self.snapshot()
         self.assertEqual(set(snapshot['databases']), {'bench', 'gateway'})
+        self.assertEqual(snapshot['schema_version'], 1)
+        self.assertTrue(all(item['logical_sha256'] for item in snapshot['databases'].values()))
         for database in self.connections:
             database.close()
         self.change('synthetic-candidate')
@@ -97,6 +99,15 @@ class DatabaseSnapshotTests(unittest.TestCase):
             verify.assert_not_called()
             self.assertEqual(snapshot, self.snapshot())
             verify.assert_called_once_with(self.folder, 'synthetic', self.operation)
+
+    def test_historical_snapshot_keeps_full_logical_digest_check(self) -> None:
+        """历史清单按原规则复核逻辑摘要。@return 无。"""
+        snapshot = self.snapshot()
+        self.assertEqual(snapshot['schema_version'], 1)
+        snapshot['databases']['gateway']['logical_sha256'] = 'f' * 64
+        atomic_json(self.folder / 'manifest.json', snapshot)
+        with self.assertRaisesRegex(ValueError, '逻辑校验'):
+            verify_snapshot(self.folder, 'synthetic', self.operation)
 
     def test_frozen_byte_snapshot_includes_committed_wal_and_restores(self) -> None:
         """旧进程退出后把已提交 WAL 合入双库快照，文件证明只在本次创建产生。@return 无。"""
@@ -116,6 +127,8 @@ os._exit(0)
         sources = {}
         snapshot = self.snapshot(frozen_sources=sources)
         self.assertEqual(set(sources), set(DATABASES))
+        self.assertEqual(snapshot['schema_version'], 2)
+        self.assertTrue(all(item['logical_sha256'] is None for item in snapshot['databases'].values()))
         for name, path in zip(DATABASES, paths):
             self.assertEqual(path.read_bytes(), (self.folder / f'{name}.sqlite').read_bytes())
         resumed_sources = {}
@@ -132,8 +145,11 @@ os._exit(0)
             reader.execute('SELECT * FROM records').fetchall()
             self.change('after-reader')
             sources = {}
-            self.snapshot(frozen_sources=sources)
+            snapshot = self.snapshot(frozen_sources=sources)
             self.assertNotIn('bench', sources)
+            self.assertEqual(snapshot['schema_version'], 2)
+            self.assertIsNotNone(snapshot['databases']['bench']['logical_sha256'])
+            self.assertIsNone(snapshot['databases']['gateway']['logical_sha256'])
             with closing(sqlite3.connect(self.folder / 'bench.sqlite')) as backup:
                 self.assertEqual(backup.execute('SELECT value FROM records').fetchone()[0], 'after-reader')
 
@@ -153,9 +169,9 @@ os._exit(0)
 
     def test_partial_restore_resumes_same_pair(self) -> None:
         """第一库替换后中断可继续恢复同一组。@return None。"""
-        self.snapshot()
         for database in self.connections:
             database.close()
+        self.assertEqual(self.snapshot(frozen_sources={})['schema_version'], 2)
         self.change('synthetic-candidate')
         saved = []
         def save():
@@ -200,10 +216,15 @@ os._exit(0)
 
     def test_corrupt_one_snapshot_rejects_whole_restore(self) -> None:
         """一库快照损坏阻止整组恢复，当前数据保持。@return None。"""
-        self.snapshot()
+        for database in self.connections:
+            database.close()
+        self.assertEqual(self.snapshot(frozen_sources={})['schema_version'], 2)
         self.change('synthetic-candidate')
-        with (self.folder / 'gateway.sqlite').open('ab') as output:
-            output.write(b'synthetic-corruption')
+        snapshot = self.folder / 'gateway.sqlite'
+        original_size = snapshot.stat().st_size
+        with closing(sqlite3.connect(snapshot)) as copy, copy:
+            copy.execute("UPDATE records SET value='changed-snapshot'")
+        self.assertEqual(snapshot.stat().st_size, original_size)
         with self.assertRaisesRegex(ValueError, '字节校验'):
             restore_snapshot(self.root, self.folder, 'synthetic', self.operation, lambda: None)
         self.assertEqual(self.values(), ['synthetic-candidate', 'synthetic-candidate'])

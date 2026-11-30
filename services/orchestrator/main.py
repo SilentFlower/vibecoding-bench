@@ -131,7 +131,7 @@ from projects_verification import ProjectsVerification
 from pi_owners import AccountPiOwners
 from warmup_pi_api import warmup_pi_router
 from system_update_gate import UPDATE_GATE, background_activity, scheduled_activity, startup_database_verified, update_open
-from system_updates import SystemUpdateAdmissionMiddleware, system_updates_router
+from system_updates import SystemUpdateAdmissionMiddleware, system_updates_router, wait_for_gateway_start
 from projects_warmup import migrate_warmup_configuration, warmup_migration_blocker
 from topic_library import (decode_followup_timing, decode_followups, encode_followups, parse_topics,
     sample_followup_timing, sample_followups)
@@ -8556,6 +8556,8 @@ async def lifespan(app: FastAPI):
     global runner, scheduler, login_manager, continue_manager, oauth_refresh_scheduler, warmup_scheduler, quota_guard, account_runtime, cluster_service, cluster_terminal_sessions, cluster_runner, cluster_logins, cluster_bound_logins, cluster_draft_logins, cluster_continues, migration_operations, credential_ownership, project_iterations, project_iteration_error, project_requester_settings, projects_service, warmup_pi_service, pi_owners
     if V3_ENABLED and os.environ.get('V3_UPDATE_GATE_DIR') and UPDATE_GATE.state()['phase'] not in ('idle', 'blocked'):
         raise RuntimeError('平台维护状态需要先对账，暂停初始化')
+    if V3_ENABLED and os.environ.get('V3_ORCHESTRATOR_GATEWAY_DEPENDENCY') == 'service_started':
+        await wait_for_gateway_start(CC2API_BASE_URL)
     init_db()
     PROFILES_DIR.mkdir(parents=True, exist_ok=True)
     FLOWS_DIR.mkdir(parents=True, exist_ok=True)

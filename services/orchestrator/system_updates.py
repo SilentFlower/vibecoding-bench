@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from system_update_connection import UnixUpdateConnection
 
+import asyncio
 import json
 import os
 import re
@@ -14,6 +15,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from docker.errors import DockerException, NotFound
+from httpx import AsyncClient, RequestError
 from starlette.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt, StrictStr
 from typing import Literal
@@ -25,7 +27,7 @@ from native_kernel_upgrade import migrate_records, pending_upgrade, validate_rec
 from native_sender import builtin_config
 from runtime_files import atomic_json
 from system_update_contract import MANIFEST_LIMIT, safe_read, strict_json, validate_operation
-from system_update_gate import UPDATE_GATE
+from system_update_gate import CONTROL_HEALTH_TIMEOUT_SECONDS, UPDATE_GATE
 from system_update_rollout import read_rollout
 from system_update_stopped import HOST_READ_PATH, stopped_environment
 from cluster_migration_maintenance import paused_migration_lease
@@ -34,6 +36,25 @@ from cluster_update_gate import GatePeer, coordinate_gate, gate_peers, maintenan
 
 
 _PLATFORM_VERSION_FILE = Path(__file__).with_name('platform-version.json')
+
+
+async def wait_for_gateway_start(base_url: str) -> None:
+    """在编排代码加载后等网关健康，再开始应用初始化。
+
+    :param base_url: 受信 Compose 配置中的内部网关地址。
+    :return: 网关健康入口成功后返回，超过启动期限抛出 TimeoutError。
+    """
+    async with AsyncClient(timeout=1.0, trust_env=False) as client:
+        async with asyncio.timeout(CONTROL_HEALTH_TIMEOUT_SECONDS):
+            while True:
+                try:
+                    response = await client.get(base_url + '/')
+                    if response.status_code == 200:
+                        return
+                except RequestError:
+                    # 并行启动时，网关进程可能尚未开始监听。
+                    pass
+                await asyncio.sleep(0.1)
 
 
 class SystemUpdateAdmissionMiddleware:

@@ -14,6 +14,8 @@ from system_update_contract import DEPLOYMENT_RE, safe_read, strict_json
 
 ADMISSIONS = ContextVar('v3_update_admissions', default=())
 STARTUP_DATABASE_RECORD = 'startup-databases.json'
+CONTROL_HEALTH_TIMEOUT_SECONDS = 180
+ORCHESTRATOR_GATEWAY_WAIT_LABEL = 'vibebench.orchestrator-gateway-wait'
 
 
 class NodeImageFetchPaused(RuntimeError):

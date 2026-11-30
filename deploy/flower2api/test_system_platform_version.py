@@ -87,7 +87,9 @@ class PlatformVersionTests(unittest.TestCase):
                     package = (paired.parent / 'tui-release-kernel.zip').read_bytes()
                     kernel = {'abi': ABI, 'manifest_sha256': hashlib.sha256((paired / 'manifest.json').read_bytes()).hexdigest(),
                         'size': len(package), 'sha256': hashlib.sha256(package).hexdigest()}
-                    if arguments[arguments.index('--target') + 1] == 'account':
+                    role = arguments[arguments.index('--target') + 1]
+                    self.assertEqual(manage.ORCHESTRATOR_GATEWAY_WAIT_LABEL + '=1' in arguments, role == 'control')
+                    if role == 'account':
                         label = next(item for item in arguments if item.startswith(KERNEL_LABEL + '='))
                         self.assertEqual(json.loads(label.split('=', 1)[1]), kernel)
                     seen.append({'version': json.loads((snapshot / 'runtime-build/platform-version.json').read_text()),

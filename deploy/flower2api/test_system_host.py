@@ -17,7 +17,7 @@ import tarfile
 from http.client import RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import UnixStreamServer
-from threading import Event, Thread
+from threading import Barrier, Event, Thread
 from contextlib import closing
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -168,15 +168,28 @@ class DownloadProgressTests(unittest.TestCase):
             (results[-1]['state'], results[-1]['downloaded_bytes'], results[-1]['total_bytes']))
 
     def test_registry_failure_starts_bundle_with_its_own_byte_count(self) -> None:
-        """仓库中断后切换签名包，保留包独立的读数和校验状态。@return 无。"""
+        """两路并行拉取都收口后，一次性回退签名包。@return 无。"""
         readings = []
+        pulling = Barrier(2, timeout=5)
+        tagged = Event()
 
-        def registry(_endpoint, _image, _role, report, **_options):
-            report({'source': 'registry', 'component': 'control', 'state': 'downloading',
+        def registry(_endpoint, image, role, report, **_options):
+            self.assertTrue(image.startswith('fixture/' + role + '@sha256:'))
+            pulling.wait()
+            report({'source': 'registry', 'component': role, 'state': 'downloading',
                 'downloaded_bytes': 7, 'total_bytes': 20})
-            raise RuntimeError('合成仓库断流')
+            if role == 'control':
+                raise RuntimeError('合成仓库断流')
+
+        def docker(*args):
+            if args[:2] == ('image', 'inspect'):
+                return json.dumps([{'Id': 'synthetic-account'}])
+            self.assertEqual(args, ('tag', 'fixture/account@sha256:' + 'a' * 64, 'fixture/account:v2'))
+            tagged.set()
+            return ''
 
         def bundle(_release, _folder, report):
+            self.assertTrue(tagged.is_set())
             report({'source': 'bundle', 'component': 'bundle', 'state': 'downloading',
                 'downloaded_bytes': 0, 'total_bytes': 30})
             report({'source': 'bundle', 'component': 'bundle', 'state': 'loading',
@@ -186,18 +199,20 @@ class DownloadProgressTests(unittest.TestCase):
             root = Path(folder)
             host = HostDeployment({'state_root': folder, 'data_root': folder, 'env_file': str(root / 'v3.env'),
                 'deployment': 'synthetic'})
-            entry = {'reference': 'fixture/release:v2', 'registry_digest': 'sha256:' + 'a' * 64,
-                'config_digest': 'sha256:' + 'b' * 64, 'unpacked_bytes': 30}
-            with patch.object(host, '_verify_build_manifests', return_value=None), patch.object(host, '_load_release_bundle', side_effect=bundle), \
+            selection = {role: {'reference': 'fixture/' + role + ':v2', 'registry_digest': 'sha256:' + 'a' * 64,
+                'config_digest': 'sha256:' + 'b' * 64, 'unpacked_bytes': 30} for role in ('control', 'account')}
+            with patch.object(host, '_verify_build_manifests', return_value=None), patch.object(host, '_load_release_bundle', side_effect=bundle) as fallback, \
                     patch.object(host, 'verify_images', side_effect=[{}, {
                         'control': {'Id': 'synthetic-control'}, 'account': {'Id': 'synthetic-account'}}]), \
                     patch.object(host, '_project_library_binding', return_value=None), \
                     patch('system_update_host._check_local_reference'), patch('system_update_host.pull_image', side_effect=registry), \
+                    patch('system_update_host.docker', side_effect=docker), patch('system_update_host._local_image_matches', return_value=True), \
                     patch.dict(os.environ, {'DOCKER_CONTEXT': '', 'DOCKER_HOST': 'unix:///fixture.sock'}):
-                images = host.prepare({'bundle': {'size': 30}, 'account': entry},
-                    {role: entry for role in ('control', 'account')}, root, readings.append)
+                images = host.prepare({'bundle': {'size': 30}, 'account': selection['account']}, selection, root, readings.append)
+                fallback.assert_called_once()
         self.assertEqual(images, {'control': 'synthetic-control', 'account': 'synthetic-account'})
-        self.assertEqual([('registry', 7, 20), ('bundle', 0, 30), ('bundle', 30, 30), ('bundle', 30, 30)],
+        self.assertCountEqual([item['component'] for item in readings[:2]], ['control', 'account'])
+        self.assertEqual([('registry', 7, 20), ('registry', 7, 20), ('bundle', 0, 30), ('bundle', 30, 30), ('bundle', 30, 30)],
             [(item['source'], item['downloaded_bytes'], item['total_bytes']) for item in readings])
         self.assertEqual('verifying', readings[-1]['state'])
 
@@ -623,6 +638,59 @@ class HostNetworkNamesTests(unittest.TestCase):
                 atomic_text(folder / 'candidate.env', 'changed')
                 with self.assertRaisesRegex(ValueError, '候选部署配置已变化'):
                     host._stage_selection(operation, selected)
+
+    def test_install_reuses_prepared_configuration_or_renders_current_environment(self) -> None:
+        """准备回执只在原配置和候选文件摘要相符时复用。@return 无。"""
+        for change in ('unchanged', 'environment', 'candidate', 'missing'):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                host = HostDeployment({'state_root': temporary, 'data_root': str(root / 'data'),
+                    'env_file': str(root / 'original.env'), 'deployment': 'test'})
+                original, candidate = 'V3_RELEASE=ci-1-1\n', 'V3_RELEASE=ci-2-1\n'
+                atomic_text(host.env, original)
+                (root / 'operations').mkdir()
+                prepared_id = str(uuid.uuid4())
+                prepare = {'operation_id': prepared_id}
+                install = {'operation_id': str(uuid.uuid4()), 'request': {'prepared_operation_id': prepared_id}}
+                selected = {'selection': {'control': {'reference': 'synthetic-control'}}}
+                with (patch.object(host, '_candidate_configuration', return_value=candidate) as render,
+                        patch.object(host, 'controls', return_value={})):
+                    host.prepare_switch(prepare, selected)
+                    install['prepared_configuration'] = prepare['candidate_configuration']
+                    prepared = root / 'operations' / prepared_id / 'candidate.env'
+                    if change == 'environment':
+                        original += 'UNRELATED_SETTING=present\n'
+                        candidate += 'UNRELATED_SETTING=present\n'
+                        atomic_text(host.env, original)
+                        render.return_value = candidate
+                    elif change == 'candidate':
+                        atomic_text(prepared, 'changed')
+                    elif change == 'missing':
+                        prepared.unlink()
+                    install['before'] = {'env_sha256': hashlib.sha256(original.encode()).hexdigest(), 'controls': {}}
+                    host.prepare_switch(install, selected)
+                    self.assertEqual(render.call_count, 1 if change == 'unchanged' else 2)
+                    if prepared.exists():
+                        prepared.unlink()
+                    self.assertEqual(host._stage_selection(install, selected), candidate)
+                    self.assertEqual((root / 'operations' / install['operation_id'] / 'before.env').read_text(), original)
+                    self.assertEqual(host.env.read_text(), original)
+
+    def test_candidate_gateway_dependency_requires_verified_image_capability(self) -> None:
+        """新旧候选配置分别保留正确的网关启动依赖。@return 无。"""
+        host = HostDeployment({'state_root': '/test', 'data_root': '/test/data',
+            'env_file': '/test/v3.env', 'deployment': 'test'})
+        selection = {'selection': {role: {'reference': 'fixture/' + role + ':ci-2-1',
+            'release': 'ci-2-1', 'config_digest': 'sha256:' + 'a' * 64} for role in ('control', 'account')},
+            'release': {'release': 'system-ci-2-1', 'build_manifests': {'control': {'name': 'v3.json'}}}}
+        for labels, expected in (({}, 'service_healthy'),
+                ({'vibebench.orchestrator-gateway-wait': '1'}, 'service_started')):
+            with self.subTest(labels=labels), patch('system_update_host._local_image_matches', return_value=True):
+                candidate = host._candidate_configuration(b'V3_ORCHESTRATOR_GATEWAY_DEPENDENCY=other\n',
+                    selection, {'Config': {'Labels': labels}})
+                self.assertEqual([line for line in candidate.splitlines()
+                    if line.startswith('V3_ORCHESTRATOR_GATEWAY_DEPENDENCY=')],
+                    ['V3_ORCHESTRATOR_GATEWAY_DEPENDENCY=' + expected])
 
     def test_control_discovery_only_inspects_control_containers(self) -> None:
         """中央就绪轮询与切换只检查两个控制实例的详细信息。@return 无。"""

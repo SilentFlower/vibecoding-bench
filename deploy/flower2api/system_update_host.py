@@ -1,7 +1,6 @@
 """固定部署的宿主动作适配器：实际镜像核验、维护切换及恢复。"""
 from __future__ import annotations
 
-import base64
 import hashlib
 import ipaddress
 import json
@@ -9,15 +8,16 @@ import os
 import re
 import shlex
 import shutil
-import socket
 import sqlite3
 import subprocess
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from http.client import HTTPConnection, HTTPException
+from http.client import HTTPException
 from pathlib import Path
-from urllib.parse import quote, urlencode, urlsplit
+from threading import Lock
+from urllib.parse import quote, urlsplit
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -27,7 +27,8 @@ from runtime_names import account_container_prefix, account_rebuild_required, de
 from system_update_contract import (DOWNLOAD_ROOT, PROJECT_LIBRARY_FINGERPRINT, PROJECT_LIBRARY_PREPARATION,
     PROJECT_LIBRARY_RECEIPT_LIMIT, ROLES, SHA_RE, ReleaseRedirect, compatible_scratchpad, fetch_bytes, project_library_receipt_name, safe_read,
     strict_json, validate_migration_plan, verify_prepared_metadata)
-from system_update_gate import STARTUP_DATABASE_RECORD, read_gate
+from system_update_download import pull_image
+from system_update_gate import CONTROL_HEALTH_TIMEOUT_SECONDS, ORCHESTRATOR_GATEWAY_WAIT_LABEL, STARTUP_DATABASE_RECORD, read_gate
 from system_update_rollout import read_rollout, rollout_path
 from system_update_database import assert_quiescent, create_snapshot, restore_snapshot, rotate_snapshots, assert_gateway_platform_support
 from tui_kernel_catalog import DIRECTORY as TUI_KERNEL_DIRECTORY, SENDER_MOUNT as TUI_KERNEL_MOUNT
@@ -65,157 +66,6 @@ def docker(*arguments: str, timeout: int = 120) -> str:
     if result.returncode:
         raise RuntimeError('Docker 部署动作失败，请核对私有运行记录')
     return result.stdout
-
-
-class DockerPullConnection(HTTPConnection):
-    """在 Docker CLI 选定的 Unix socket 上建立 HTTP 连接。"""
-
-    def __init__(self, path: str, timeout: float) -> None:
-        """保存本机连接参数。@param path Socket 路径。@param timeout 本次请求剩余时间。@return 无。"""
-        super().__init__('localhost', timeout=timeout)
-        self.path = path
-
-    def connect(self) -> None:
-        """连接本机 Docker。@return 无。"""
-        self.sock = socket.socket(socket.AF_UNIX)
-        self.sock.settimeout(self.timeout)
-        self.sock.connect(self.path)
-
-
-def _registry_auth(reference: str) -> str:
-    # 签名清单固定仓库身份，复用当前 Docker 配置和该仓库的凭据助手。
-    if os.environ.get('DOCKER_AUTH_CONFIG'):
-        raise ValueError('当前环境凭据由 Docker 命令解析')
-    registry = reference.split('/', 1)[0]
-    root = Path(os.environ['DOCKER_CONFIG']) if os.environ.get('DOCKER_CONFIG') else Path.home() / '.docker'
-    path = root / 'config.json'
-    config = json.loads(path.read_text()) if path.exists() else {}
-    if config.get('HttpHeaders') or os.environ.get('DOCKER_CUSTOM_HEADERS'):
-        raise ValueError('当前 Docker 请求头由命令解析')
-    auths = config.get('auths') or {}
-    credentials = auths.get(registry) or next((entry for key, entry in auths.items()
-        if urlsplit(key if '://' in key else '//' + key).netloc == registry), {})
-    if 'auth' in credentials:
-        decoded = base64.b64decode(credentials['auth'], validate=True).decode()
-        username, separator, password = decoded.partition(':')
-        if not separator:
-            raise ValueError('Docker 仓库凭据格式无效')
-        credentials = dict(credentials, username=username, password=password.rstrip('\x00'))
-    helper = (config.get('credHelpers') or {}).get(registry) or config.get('credsStore')
-    if not helper and not auths and not config.get('credHelpers'):
-        helper = next((name for name in ('pass', 'secretservice')
-            if shutil.which('docker-credential-' + name) and (name != 'pass' or shutil.which('pass'))), None)
-    if helper:
-        if not re.fullmatch(r'[a-zA-Z0-9_-]+', helper):
-            raise ValueError('Docker 凭据助手名称无效')
-        result = subprocess.run(['docker-credential-' + helper, 'get'], input=registry + '\n',
-            capture_output=True, text=True, check=False, timeout=30)
-        if result.returncode == 0:
-            value = json.loads(result.stdout)
-            credentials = ({'identitytoken': value['Secret']} if value['Username'] == '<token>'
-                else {'username': value['Username'], 'password': value['Secret']})
-        elif 'credentials not found in native keychain' not in (result.stdout + result.stderr).lower():
-            raise ValueError('Docker 凭据助手暂不可用')
-    body = {name: credentials[name] for name in ('username', 'password', 'identitytoken', 'registrytoken')
-        if isinstance(credentials.get(name), str)}
-    if body:
-        body['serveraddress'] = registry
-    return base64.urlsafe_b64encode(json.dumps(body).encode()).decode()
-
-
-def pull_image(endpoint: str, reference: str, component: str, report, *, timeout: int) -> None:
-    """按 Docker Engine 事件累计当前组件实际传输。@param endpoint Unix socket 地址。@param reference 固定摘要镜像。@param component 组件角色。@param report 进度回调。@param timeout 拉取预算秒数。@return 镜像拉取完成。"""
-    path = endpoint.removeprefix('unix://')
-    version = os.environ.get('DOCKER_API_VERSION', '')
-    if not endpoint.startswith('unix://') or not path.startswith('/') or (version and not re.fullmatch(r'1\.\d+', version)):
-        raise ValueError('当前 Docker 连接沿兼容拉取')
-    deadline = time.monotonic() + timeout
-    layers: dict[str, tuple[int, int | None]] = {}
-    # 仅统计 Downloading 的压缩网络字节。Extracting 的大小属于另一个计量口径。
-    def publish(state):
-        totals = [total for _, total in layers.values()]
-        report({'source': 'registry', 'component': component, 'state': state,
-            'downloaded_bytes': sum(current for current, _ in layers.values()) if layers or state == 'cached' else None,
-            'total_bytes': sum(totals) if totals and all(total is not None for total in totals) else None})
-
-    publish('downloading')
-    try:
-        auth = _registry_auth(reference)
-    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
-        raise ValueError('当前 Docker 凭据沿兼容拉取') from None
-    try:
-        with_connection = DockerPullConnection(path, max(0.001, deadline - time.monotonic()))
-        try:
-            if not version:
-                # 新版 daemon 提高了最小 API 版本；按当前 daemon 版本选择端点。
-                with_connection.request('HEAD', '/_ping')
-                with with_connection.getresponse() as probe:
-                    version = probe.getheader('Api-Version', '')
-                    if probe.status != 200 or not re.fullmatch(r'1\.\d+', version):
-                        raise RuntimeError('Docker Engine API 未就绪')
-                    probe.read()
-            with_connection.request('POST', '/v' + version + '/images/create?' + urlencode({'fromImage': reference}),
-                headers={'X-Registry-Auth': auth})
-            transport = with_connection.sock
-            with with_connection.getresponse() as response:
-                if response.status != 200:
-                    raise RuntimeError('Docker 镜像拉取失败')
-                summary = None
-                cached = False
-                while not response.isclosed():
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise RuntimeError('Docker 镜像拉取超时')
-                    transport.settimeout(remaining)
-                    line = response.readline(65537)
-                    if not line:
-                        break
-                    if len(line) > 65536:
-                        raise RuntimeError('Docker 拉取进度响应无效')
-                    event = json.loads(line)
-                    if not isinstance(event, dict) or event.get('error') or event.get('errorDetail'):
-                        raise RuntimeError('Docker 镜像拉取失败')
-                    identity = event.get('id')
-                    status = event.get('status')
-                    if isinstance(status, str) and status.startswith(
-                            ('Status: Downloaded newer image for ', 'Status: Image is up to date for ')):
-                        summary = status
-                    if not isinstance(identity, str) or not identity:
-                        continue
-                    if status in ('Pulling fs layer', 'Waiting'):
-                        layers.setdefault(identity, (0, None))
-                    elif status in ('Already exists', 'Exists'):
-                        layers.pop(identity, None)
-                        cached = True
-                    elif status == 'Downloading':
-                        detail = event.get('progressDetail')
-                        if not isinstance(detail, dict):
-                            detail = {}
-                        current, total = layers.get(identity, (0, None))
-                        observed, size = detail.get('current'), detail.get('total')
-                        if type(observed) is int and observed >= 0:
-                            if observed < current:
-                                # Engine 开始重传该层，采用本次尝试的计数。
-                                total = None
-                            current = observed
-                        if type(size) is int and size > 0:
-                            total = size
-                        layers[identity] = (current, total if total and total >= current else None)
-                    elif status in ('Download complete', 'Pull complete') and identity in layers:
-                        current, total = layers[identity]
-                        layers[identity] = (total if total is not None else current, total)
-                    elif status not in ('Verifying Checksum', 'Extracting', 'Pull complete'):
-                        continue
-                    publish('loading' if status in ('Extracting', 'Pull complete') and all(
-                        total is not None and current == total for current, total in layers.values()) else 'downloading')
-                if summary is None:
-                    raise RuntimeError('Docker 拉取未返回完成状态')
-                publish('cached' if not layers and (cached or summary.startswith('Status: Image is up to date for '))
-                    else 'verifying')
-        finally:
-            with_connection.close()
-    except (OSError, HTTPException, ValueError):
-        raise RuntimeError('Docker 镜像拉取未完整收口') from None
 
 
 class HostDeployment:
@@ -424,14 +274,17 @@ class HostDeployment:
         paired_kernel = self._verify_build_manifests(release, folder, download=True)
         existing = self.verify_images(selection, require_local=False)
         progress = None
+        progress_lock = Lock()
 
         def publish(value):
             nonlocal progress
-            progress = value
-            report(value)
+            with progress_lock:
+                progress = value
+                report(value)
 
+        missing = [role for role in ROLES if role not in existing]
         endpoint = ''
-        if len(existing) < len(ROLES):
+        if missing:
             if not os.environ.get('DOCKER_CONTEXT') and os.environ.get('DOCKER_HOST'):
                 endpoint = os.environ['DOCKER_HOST']
             else:
@@ -440,12 +293,7 @@ class HostDeployment:
                 except RuntimeError:
                     # 仍由旧 CLI 解析自定义 Docker 连接。
                     pass
-        for role in ROLES:
-            if role in existing:
-                if progress is None:
-                    publish({'source': 'registry', 'component': role, 'state': 'cached',
-                        'downloaded_bytes': 0, 'total_bytes': None})
-                continue
+        def pull(role):
             entry = selection[role]
             expected = {**entry, 'digest': entry['config_digest']}
             _check_local_reference(entry['reference'], expected)
@@ -458,12 +306,22 @@ class HostDeployment:
                         'downloaded_bytes': None, 'total_bytes': None})
                     docker('pull', pinned, timeout=1800)
             except RuntimeError:
-                self._load_release_bundle(release, folder, publish)
-                break
+                return False
             image = json.loads(docker('image', 'inspect', pinned))[0]
             if not _local_image_matches(pinned, image, expected):
                 raise ValueError('拉取镜像内容不匹配')
             docker('tag', pinned, entry['reference'])
+            return True
+
+        if ROLES[0] in existing:
+            publish({'source': 'registry', 'component': ROLES[0], 'state': 'cached',
+                'downloaded_bytes': 0, 'total_bytes': None})
+        if missing:
+            # 两路拉取全部收口后再启用签名包，避免同时写入同一组本地镜像标签。
+            with ThreadPoolExecutor(max_workers=len(missing)) as executor:
+                pulled = list(executor.map(pull, missing))
+            if not all(pulled):
+                self._load_release_bundle(release, folder, publish)
         if progress is not None:
             publish({**progress, 'state': 'verifying'})
         images = self.verify_images(selection)
@@ -1203,7 +1061,7 @@ class HostDeployment:
                     raise
 
     def prepare_switch(self, operation: dict, selected: dict) -> None:
-        """在原版接单时写好候选配置，冻结恢复点留给停写流程。
+        """在准备阶段写好候选配置，安装在原版接单时复用。
 
         :param operation: 已记录当前部署的安装操作。
         :param selected: 已验证的目标组合。
@@ -1224,7 +1082,7 @@ class HostDeployment:
         folder.mkdir(mode=0o700, exist_ok=True)
         original = safe_read(self.env, private=True)
         original_sha256 = hashlib.sha256(original).hexdigest()
-        if original_sha256 != operation['before']['env_sha256']:
+        if 'before' in operation and original_sha256 != operation['before']['env_sha256']:
             raise ValueError('维护期间部署配置已经变化')
         if freeze:
             actual = self.controls()
@@ -1243,7 +1101,19 @@ class HostDeployment:
                 raise ValueError('候选部署配置已变化')
             candidate = raw.decode()
         else:
-            candidate = self._candidate_configuration(original, selected, image)
+            candidate = None
+            prepared = operation.get('prepared_configuration') or {}
+            if prepared.get('original_sha256') == original_sha256:
+                prepared_folder = folder.parent / operation['request']['prepared_operation_id']
+                try:
+                    raw = safe_read(prepared_folder / 'candidate.env', private=True)
+                    if hashlib.sha256(raw).hexdigest() == prepared['candidate_sha256']:
+                        candidate = raw.decode()
+                except (OSError, ValueError):
+                    # 准备文件已失效时，从当前配置重建安装自己的候选文件。
+                    pass
+            if candidate is None:
+                candidate = self._candidate_configuration(original, selected, image)
             atomic_text(path, candidate)
             operation['candidate_configuration'] = {'original_sha256': original_sha256,
                 'candidate_sha256': hashlib.sha256(candidate.encode()).hexdigest()}
@@ -1260,9 +1130,12 @@ class HostDeployment:
             if not _local_image_matches(control['reference'], image, {**control, 'digest': control['config_digest']}):
                 raise ValueError('切换前控制镜像身份已变化')
         binding = self._project_library_binding(control, image)
+        gateway_dependency = ('service_started' if (image['Config'].get('Labels') or {}).get(
+            ORCHESTRATOR_GATEWAY_WAIT_LABEL) == '1' else 'service_healthy')
         updates = {'V3_RELEASE': selected['selection']['control']['release'],
             'V3_CONTROL_IMAGE': selected['selection']['control']['reference'],
             'V3_PREPARED_PROJECT_LIBRARY_IMAGE': binding['image_digest'] if binding else '',
+            'V3_ORCHESTRATOR_GATEWAY_DEPENDENCY': gateway_dependency,
             'V3_ACCOUNT_IMAGE': selected['selection']['account']['reference'],
             'V3_ACCOUNT_RELEASE': selected['selection']['account']['release'],
             'V3_SYSTEM_RELEASE': selected['release']['release'], 'V3_UPDATE_ROOT': str(self.root),
@@ -1941,7 +1814,7 @@ class HostDeployment:
         self._compose('up', '-d', '--no-deps', 'gateway', 'orchestrator')
         self._connect_legacy_environments(operation)
         try:
-            probes = self.wait_controls(time.monotonic() + 180, central_only)
+            probes = self.wait_controls(time.monotonic() + CONTROL_HEALTH_TIMEOUT_SECONDS, central_only)
         except ControlHealthTimeout as error:
             operation.setdefault('control_health', {})['restore'] = error.probes
             save()
@@ -1989,7 +1862,7 @@ class HostDeployment:
         atomic_text(self.env, safe_read(folder / 'candidate.env', private=True).decode())
         self._compose('up', '-d', '--no-deps', 'gateway', 'orchestrator')
         self._connect_legacy_environments(operation)
-        self.wait_controls(time.monotonic() + 180)
+        self.wait_controls(time.monotonic() + CONTROL_HEALTH_TIMEOUT_SECONDS)
         for identifier in sorted(pending):
             evidence = self.request('orchestrator', '/internal/v3/system-updates/snapshot', {})
             current = next(item for item in evidence['environments'] if item['environment_id'] == identifier)
