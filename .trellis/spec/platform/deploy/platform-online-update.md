@@ -779,6 +779,7 @@ V2 工具结果由原账号进程接收。修改滚动更新、待回执核对�
 ### 2. Signatures
 
 - `POST /runtime/api/system-updates/prepare` 沿原冻结更新请求。状态响应提供 `staged_updates`、`prepared_candidate`，回执含 `operation_id`、`target_release`、`manifest_sha256`、`fast_transition`。
+- 下载操作的私有 `prepared_images` 保存通过发行验证的 `control`、`account` 镜像 ID，安装沿同一准备操作读取。
 - `POST /runtime/api/system-updates/install` 接受可选规范 UUID `prepared_operation_id`。`POST /runtime/api/system-updates/operations/{id}/retry-account` 接受 `expected_revision` 与 `environment_id`。
 - 内部 `snapshot` 接受 `control_only=true`，返回 `scope=control`。内部 `environment` 接受 `action=rollout`，按原操作 UUID、epoch、环境身份与冻结代次执行。状态响应的 `account_rollout` 含生效目标发行、原操作 UUID 和各环境进度。
 - 原始 `v3.json` 可附带 `images.account.tui_kernel`，字段为 `abi`、`manifest_sha256`、`sha256`、`size`。账号镜像标签 `vibebench.tui-release-kernel` 保存同一记录。后台状态 `account_rollout.tui_kernel` 可含 `waiting|active|needs_check`。
@@ -787,8 +788,8 @@ V2 工具结果由原账号进程接收。修改滚动更新、待回执核对�
 
 ### 3. Contracts
 
-- 下载阶段校验签名、原始构建清单、镜像与项目库。系统更新弹窗以服务端持久回执展示「待重启」。安装重新核对当前修订、目标摘要与本地材料。
-- 原版和候选控制镜像均声明 `vibebench.local-account-rollout=1` 且原快切能力成立时，安装可使用后台滚动。快切结束原推理，保留会影响控制状态和数据库快照的写入收尾。节点转发流只读中央归属，中央快照通过控制范围与节点连接收尾解耦。
+- 下载阶段校验签名、原始构建清单、镜像内制品和项目库。安装核对当前修订、目标摘要、原镜像 ID 与项目库。镜像 ID 一致时复用原始清单和镜像内制品的验证结果。旧准备回执沿完整复核。
+- 原版和候选控制镜像均声明 `vibebench.local-account-rollout=1`，且候选能处理本次内核变化时，安装使用后台滚动。中央按控制范围排空、切换并核对健康，SSH 节点后台续办。主动关闭推理由原快切能力决定。快切关闭时，已有中央请求和写入自然收尾。
 - 宿主在只读挂载的门禁目录生成 `account-rollout-<control-release>.json`。文件锚定当前部署、控制和账号目标批次、原操作和 epoch。过渡来源按账号、环境 ID、代次、原镜像及三角色登记逐项固定。网关只允许对应本机地址、账号和代次的原发送器绑定。
 - 控制和数据验收通过后，宿主提交生效发行并开放全局准入。本机账号随后使用各自的环境锁、排他租约和预留容量重建。原发送器首次恢复请求时沿现有接口同步额度身份。租约快照中同一排他租约可同时出现在 `lease` 和 `holders`。匹配维护所有者及租约代次后视为同一许可。
 - 后台进度使用 `queued/updating/updated/stopped/waiting/needs_check`。更新器重启继续本次生效发行的待处理事项。单环境重试固定原操作、当前修订和环境身份。重建尝试在环境私有目录保留原代次、下一代次、CPU 额度及完成标记。用户个人的整体启停及 API 准入依旧由账号开关控制。
@@ -806,7 +807,7 @@ V2 工具结果由原账号进程接收。修改滚动更新、待回执核对�
 | 条件 | 结果 |
 | --- | --- |
 | 回执修订、目标或清单摘要变化 | 返回冲突并刷新候选 |
-| 已下载的镜像、清单或项目库失效 | 安装前返回重下载提示 |
+| 已下载镜像缺失、镜像 ID 变化或项目库失效 | 安装前返回重下载提示 |
 | 配套包声明、摘要或直发插件不符 | 准备失败，现有活动内核继续服务 |
 | 活动选择或修订已由管理员改变 | 原作业移至待核对，保留管理员选择 |
 | 复用账号镜像的全量换版仍有上一作业原 sender | 原版恢复准入，上一作业继续收尾 |
@@ -821,6 +822,7 @@ V2 工具结果由原账号进程接收。修改滚动更新、待回执核对�
 ### 5. Scenarios and Examples
 
 - 正常。下载完成后刷新页面，继续使用原准备回执。点击「立即重启」后，控制服务先恢复接单，兼容账号继续使用原环境。
+- 快切关闭时，V2 待工具回执由原发送器持有。中央服务验收和恢复接单后，等待的账号及 SSH 节点分别续办。
 - 边界。本地候选材料失效时重新下载。账号独立活动无法立即收尾时通过账号后台进度重试。
 - 错误用法。用最近一次下载回执替换其他目标的回执。正确处理。安装请求携带该目标与清单摘要对应的准备操作 UUID。
 - 例如，两个镜像层下载到约三分之一时，进度页显示字节及 33%。下载结束后仍须完成本地校验才能重启。把解包大小当网络传输分母会使百分比失真。
@@ -830,6 +832,7 @@ V2 工具结果由原账号进程接收。修改滚动更新、待回执核对�
 ### 6. Tests Required
 
 - `test_system_updater` 覆盖持久准备回执、缓存失效时原版继续服务、开放准入与账号更新顺序、单账号故障和重试。
+- `test_prepared_images_reuse_verification_and_reject_mismatch` 覆盖相同镜像、变化镜像和旧回执。快切关闭的账号回执重试用例核对中央先完成、节点进入后台和原工具轮收口后续办。
 - `test_system_update_recovery`、`test_account_update_identity` 及网关绑定测试覆盖原排他许可、外来占用、跨账号、角色、环境和代次拒绝。
 - `verify_system_update.py --fast-transition` 覆盖旧账号请求、后台延迟、失败重试、运行环境代次、SSH 节点独立换版和中断恢复。`verify_system_update_browser.py` 覆盖下载后刷新、重启确认、恢复接单和单账号重试。
 - `FLOWER_TEST_LOCAL_DOCKER=1` 启用 `test_system_host` 的回环仓库用例。核对实际下载字节、离线包切换和缓存；浏览器验证同页重启、回执不匹配、重开以及双击幂等。

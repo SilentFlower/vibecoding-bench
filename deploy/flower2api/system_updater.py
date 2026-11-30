@@ -554,6 +554,8 @@ class SystemUpdater:
                 'original': original, 'selected': selected, 'revision': revision,
                 'epoch': str(uuid.uuid4()), 'phase': 'preparing', 'created_at': utc_now(), 'updated_at': utc_now(),
                 'error': None, 'blockers': [], 'cancel_requested': False, 'node_backup_requested': False}
+            if prepared_id is not None and 'prepared_images' in prepared:
+                operation['prepared_images'] = prepared['prepared_images']
             folder = path.parent
             folder.mkdir(mode=0o700)
             self.state.update(revision=revision, active_operation=body['operation_id'], last_operation=body['operation_id'])
@@ -584,8 +586,10 @@ class SystemUpdater:
         try:
             selected = operation['selected']
             folder = self.root / 'releases' / operation['target_release']
+            prepared_images = None
             if operation['request'].get('prepared_operation_id'):
-                self.backend.verify_prepared(operation['target'], selected['selection'], folder)
+                self.backend.verify_prepared(operation['target'], selected['selection'], folder,
+                    prepared_images=operation.get('prepared_images'))
             else:
                 reported_at = 0.0
                 reported_unit = None
@@ -599,24 +603,29 @@ class SystemUpdater:
                     self._phase(operation, 'preparing', download_progress=value)
                     reported_at, reported_unit = now, unit
 
-                self.backend.prepare(operation['target'], selected['selection'], folder, report)
+                prepared_images = self.backend.prepare(operation['target'], selected['selection'], folder, report)
             if self._cancelled(operation):
                 self._finish(operation, 'cancelled')
                 return
             capability = getattr(self.backend, 'fast_transition', None)
             fast = bool(capability and capability(operation['original'], selected))
             supports_rollout = getattr(self.backend, 'supports_local_rollout', None)
-            rolling = bool(fast and supports_rollout and supports_rollout(operation['original'], selected))
+            rolling = bool(operation['action'] != 'rollback' and supports_rollout
+                and supports_rollout(operation['original'], selected))
             if operation['action'] == 'prepare':
-                operation['fast_transition'] = rolling
+                operation['fast_transition'] = fast and rolling
+                if prepared_images is not None:
+                    operation['prepared_images'] = prepared_images
                 self._finish(operation, 'prepared')
                 return
             inherited_kernel = self._pending_tui_kernel(selected)
             descriptor = acquire_storage_lock(Path(self.policy['data_root']))
             operation['fast_transition'] = fast
-            operation['rolling_accounts'] = rolling and operation['action'] == 'install'
-            capture_args = (operation['original'], True) if fast else (operation['original'],)
-            capture_options = {'control_only': True} if operation['rolling_accounts'] else {}
+            operation['rolling_accounts'] = rolling
+            # 只切换中央服务可以保留旧账号，主动关闭推理仍由原能力单独决定。
+            central_only = fast or rolling
+            capture_args = (operation['original'], True) if central_only else (operation['original'],)
+            capture_options = {'control_only': True} if rolling else {}
             operation['before'] = self.backend.capture(*capture_args, **capture_options)
             self._phase(operation, 'draining')
             self.backend.block(operation)
@@ -652,7 +661,7 @@ class SystemUpdater:
                 raise ValueError('上次账号更新仍有原 sender 运行，待原环境换版或停止后重试')
             prepare_nodes = getattr(self.backend, 'prepare_nodes', None)
             nodes = operation['before'].get('nodes', [])
-            if fast and nodes:
+            if central_only and nodes:
                 operation['cluster_nodes'] = {'phase': 'background', 'nodes': [
                     {'node_id': row['id'], 'name': row['name'], 'phase': 'background', 'running': False} for row in nodes]}
                 self._record(operation)
@@ -689,12 +698,12 @@ class SystemUpdater:
                     kernel['applied'] = self.backend.update_tui_kernel(kernel, 'apply')['selection']
                     self._record(operation)
             control_deadline = time.monotonic() + 180
-            checks = self.backend.wait_controls(control_deadline, True) if fast else self.backend.wait_controls(control_deadline)
+            checks = self.backend.wait_controls(control_deadline, True) if central_only else self.backend.wait_controls(control_deadline)
             if isinstance(checks, dict):
                 operation.setdefault('control_health', {})['candidate'] = checks
                 self._record(operation)
             resume_nodes = getattr(self.backend, 'resume_nodes', None)
-            if not fast and resume_nodes is not None and nodes:
+            if not central_only and resume_nodes is not None and nodes:
                 operation['node_resume_started'] = True
                 self._record(operation)
                 resume_nodes(operation, selected, lambda: self._record(operation))

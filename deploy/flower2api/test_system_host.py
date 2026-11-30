@@ -188,11 +188,14 @@ class DownloadProgressTests(unittest.TestCase):
             entry = {'reference': 'fixture/release:v2', 'registry_digest': 'sha256:' + 'a' * 64,
                 'config_digest': 'sha256:' + 'b' * 64, 'unpacked_bytes': 30}
             with patch.object(host, '_verify_build_manifests', return_value=None), patch.object(host, '_load_release_bundle', side_effect=bundle), \
-                    patch.object(host, 'verify_images', side_effect=[{}, {'control': {'Id': 'synthetic'}, 'account': {}}]), \
+                    patch.object(host, 'verify_images', side_effect=[{}, {
+                        'control': {'Id': 'synthetic-control'}, 'account': {'Id': 'synthetic-account'}}]), \
                     patch.object(host, '_project_library_binding', return_value=None), \
                     patch('system_update_host._check_local_reference'), patch('system_update_host.pull_image', side_effect=registry), \
                     patch.dict(os.environ, {'DOCKER_CONTEXT': '', 'DOCKER_HOST': 'unix:///fixture.sock'}):
-                host.prepare({'bundle': {'size': 30}, 'account': entry}, {role: entry for role in ('control', 'account')}, root, readings.append)
+                images = host.prepare({'bundle': {'size': 30}, 'account': entry},
+                    {role: entry for role in ('control', 'account')}, root, readings.append)
+        self.assertEqual(images, {'control': 'synthetic-control', 'account': 'synthetic-account'})
         self.assertEqual([('registry', 7, 20), ('bundle', 0, 30), ('bundle', 30, 30), ('bundle', 30, 30)],
             [(item['source'], item['downloaded_bytes'], item['total_bytes']) for item in readings])
         self.assertEqual('verifying', readings[-1]['state'])
@@ -219,7 +222,7 @@ class DownloadProgressTests(unittest.TestCase):
     def test_legacy_control_rollback_fences_nodes_before_switching(self) -> None:
         """旧控制端缺少内核维护能力时沿全量节点排空路径回退。@return 无。"""
         identity = {'abi': ABI, 'manifest_sha256': 'a' * 64, 'sha256': 'b' * 64, 'size': 1024}
-        fast = {'vibebench.fast-system-update': '1'}
+        fast = {'vibebench.fast-system-update': '1', 'vibebench.local-account-rollout': '1'}
         before = {'account': {'Id': 'before', 'Config': {'Labels': {**fast,
             KERNEL_LABEL: json.dumps(identity), 'vibebench.tui-kernel-abi': ABI}}},
             'control': {'Config': {'Labels': fast}}}
@@ -229,12 +232,35 @@ class DownloadProgressTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             host = HostDeployment({'state_root': folder, 'data_root': folder, 'env_file': folder + '/v3.env',
                 'deployment': 'synthetic'})
-            with patch.object(host, 'verify_images', side_effect=[before, after, before, after]), \
+            with patch.object(host, 'verify_images', side_effect=[before, after] * 4), \
                     patch.object(host, 'request', return_value={'inference_cutover': True}) as status:
                 self.assertFalse(host.fast_transition(selection, selection))
+                self.assertFalse(host.supports_local_rollout(selection, selection))
                 status.assert_not_called()
                 after['control']['Config']['Labels'][KERNEL_ROLLOUT_LABEL] = '1'
                 self.assertTrue(host.fast_transition(selection, selection))
+                after['control']['Config']['Labels']['vibebench.fast-system-update'] = '0'
+                self.assertTrue(host.supports_local_rollout(selection, selection))
+
+    def test_prepared_images_reuse_verification_and_reject_mismatch(self) -> None:
+        """同一镜像沿准备证明安装，旧回执补做制品验证。@return 无。"""
+        host = HostDeployment.__new__(HostDeployment)
+        release = {'control': {}, 'account': {}}
+        folder = Path('/synthetic-release')
+        proof = {'control': 'sha256:' + 'a' * 64, 'account': 'sha256:' + 'b' * 64}
+        host.verify_images = Mock(return_value={role: {'Id': image} for role, image in proof.items()})
+        host._verify_build_manifests = Mock(return_value=None)
+        host._verify_tui_kernel = Mock()
+        host._project_library_binding = Mock(return_value=None)
+        host.verify_prepared(release, release, folder, prepared_images=proof)
+        host._verify_build_manifests.assert_not_called()
+        host._verify_tui_kernel.assert_not_called()
+        with self.assertRaisesRegex(ValueError, '重新下载更新'):
+            host.verify_prepared(release, release, folder, prepared_images={**proof, 'account': 'other'})
+        host._verify_build_manifests.assert_not_called()
+        host.verify_prepared(release, release, folder)
+        host._verify_build_manifests.assert_called_once_with(release, folder, download=False)
+        host._verify_tui_kernel.assert_called_once()
 
     def test_candidate_restores_frozen_node_kernels_before_legacy_restore(self) -> None:
         """首次升级的节点内核恢复只等待原节点的精确回执。@return 无。"""

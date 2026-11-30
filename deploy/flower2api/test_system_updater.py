@@ -32,16 +32,20 @@ class FakeDeployment:
         self.fail = None
         self.blocked = False
         self.ready = True
+        self.prepared_images = None
+        self.verified_prepared_images = None
 
     def prepare(self, *args):
-        """记录准备。:param args: 生产参数。@return None。"""
+        """记录准备。:param args: 生产参数。@return 合成镜像证明。"""
         self.calls.append('prepare')
         if self.fail == 'prepare':
             raise ValueError('合成下载失败')
+        return self.prepared_images
 
-    def verify_prepared(self, *args):
-        """记录本地材料的只读校验。@param args 冻结来源。@return 校验完成。"""
+    def verify_prepared(self, *args, prepared_images=None):
+        """记录本地材料的只读校验。@param args 冻结来源。@param prepared_images 原下载证明。@return 校验完成。"""
         self.calls.append('verify_prepared')
+        self.verified_prepared_images = prepared_images
         if self.fail == 'verify_prepared':
             raise ValueError('本地准备材料已失效，请重新下载更新')
 
@@ -231,6 +235,7 @@ class SystemUpdaterTests(unittest.TestCase):
 
     def test_prepared_install_reuses_candidate_after_updater_restart(self) -> None:
         """下载结果在执行器重启后仍可消费，切换无第二次下载。@return 无。"""
+        self.backend.prepared_images = {'control': 'sha256:' + 'a' * 64, 'account': 'sha256:' + 'b' * 64}
         download = self.request()
         self.engine.submit('prepare', download)
         prepared = self.join()['prepared_candidate']
@@ -243,6 +248,7 @@ class SystemUpdaterTests(unittest.TestCase):
         self.engine.submit('install', {**self.request(), 'prepared_operation_id': prepared['operation_id']})
         self.assertEqual(self.join()['current_release'], self.target['release'])
         self.assertEqual(self.backend.calls.count('prepare'), 1)
+        self.assertEqual(self.backend.verified_prepared_images, self.backend.prepared_images)
         self.assertLess(self.backend.calls.index('verify_prepared'), self.backend.calls.index('block'))
 
     def test_missing_prepared_material_keeps_original_in_service(self) -> None:
@@ -451,7 +457,7 @@ class SystemUpdaterTests(unittest.TestCase):
             self.fixture.root / 'next-catalog.json', self.fixture.key)
         self.backend.plan_tui_kernel = lambda _: None
         if not fast:
-            self.backend.fast_transition = lambda *_: False
+            self.backend.fast_transition = self.backend.supports_local_rollout = lambda *_: False
             self.backend.tui_kernel_rollout_blockers = lambda _: ['original']
             self.engine.submit('install', self.request(next_release))
             blocked = self.join()
@@ -474,9 +480,18 @@ class SystemUpdaterTests(unittest.TestCase):
 
     def test_tui_account_retries_after_restart_without_queueing_other_failures(self) -> None:
         """等回执的账号在底座重启后续办，已完成和待人工核对的账号保留状态。@return 无。"""
-        self.backend.fast_transition = self.backend.supports_local_rollout = lambda *_: True
-        self.backend.cancel_inference = lambda *_: False
-        self.backend.capture = lambda *_, **__: {'controls': {}, 'environments': [], 'metadata': {}}
+        self.backend.fast_transition = lambda *_: False
+        self.backend.supports_local_rollout = lambda *_: True
+        self.backend.cancel_inference = lambda *_: self.fail('原版未授权关闭推理')
+        self.backend.prepare_nodes = lambda *_: self.fail('后台节点不参加中央排空')
+        self.backend.resume_nodes = lambda *_: self.fail('后台节点不阻塞中央恢复接单')
+
+        def capture(current, central_only, *, control_only):
+            self.assertTrue(central_only and control_only)
+            return {'controls': {}, 'environments': [], 'metadata': {},
+                'nodes': [{'id': 2, 'name': '原工具轮节点'}]}
+
+        self.backend.capture = capture
         self.backend.stage_local_rollout = lambda *_: {key: {
             'environment_id': key, 'name': key, 'generation': 2, 'state': 'queued'} for key in ('original', 'healthy', 'unknown')}
         attempts = []
@@ -505,6 +520,9 @@ class SystemUpdaterTests(unittest.TestCase):
             if self.engine.rollout_worker:
                 self.engine.rollout_worker.join(10)
             self.assertFalse(status['busy'])
+            self.assertFalse(status['operation']['fast_transition'])
+            self.assertEqual(status['operation']['cluster_nodes']['phase'], 'background')
+            self.assertEqual(status['current_release'], self.target['release'])
             self.assertEqual([row['state'] for row in self.engine.status()['account_rollout']['accounts']],
                 ['waiting', 'updated', 'needs_check'])
             self.engine = SystemUpdater(self.engine.policy, self.backend)

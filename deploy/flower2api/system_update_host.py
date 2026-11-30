@@ -399,14 +399,14 @@ class HostDeployment:
                         raise ValueError('已有AGY环境，目标镜像需要支持同一平台运行协议')
         return result
 
-    def prepare(self, release: dict, selection: dict, folder: Path, report=lambda _: None) -> None:
+    def prepare(self, release: dict, selection: dict, folder: Path, report=lambda _: None) -> dict[str, str]:
         """按签名固定来源拉取组件，原版持续运行。
 
         :param release: 已验签完整发行。
         :param selection: 实际拟使用组合。
         :param folder: 受控发行缓存目录。
         :param report: 记录当前下载单位的进度。
-        :return: None。
+        :return: 已完成发行材料和镜像内制品校验的角色镜像 ID。
         """
         needed = sum(entry['unpacked_bytes'] for entry in selection.values()) + release['bundle']['size'] + 512 * 1024 ** 2
         if shutil.disk_usage(self.data).free < needed:
@@ -461,13 +461,26 @@ class HostDeployment:
         binding = self._project_library_binding(selection['control'], images['control'])
         if binding:
             self._prepare_project_library(binding, images['control']['Id'])
+        return {role: images[role]['Id'] for role in ROLES}
 
-    def verify_prepared(self, release: dict, selection: dict, folder: Path) -> None:
-        """在关闭准入前核对已下载候选。@param release 已验签发行。@param selection 冻结组件。@param folder 本地缓存。@return 缓存仍有效时返回。"""
+    def verify_prepared(self, release: dict, selection: dict, folder: Path, *,
+            prepared_images: dict[str, str] | None = None) -> None:
+        """在关闭准入前核对已下载候选。
+
+        :param release: 已验签发行。
+        :param selection: 冻结组件。
+        :param folder: 本地缓存。
+        :param prepared_images: 原下载操作校验通过的角色镜像 ID。
+        :return: 材料仍有效时返回。
+        """
         try:
-            paired_kernel = self._verify_build_manifests(release, folder, download=False)
             images = self.verify_images(selection)
-            self._verify_tui_kernel(release, selection, images['account'], paired_kernel)
+            if prepared_images is None:
+                # 历史下载回执没有镜像校验证据，仍需核对原始材料。
+                paired_kernel = self._verify_build_manifests(release, folder, download=False)
+                self._verify_tui_kernel(release, selection, images['account'], paired_kernel)
+            elif prepared_images != {role: images[role]['Id'] for role in ROLES}:
+                raise ValueError('候选镜像已偏离下载时校验的身份')
             binding = self._project_library_binding(selection['control'], images['control'])
             if binding:
                 self._prepared_project_library(binding)
@@ -671,16 +684,23 @@ class HostDeployment:
         for images in (before, after):
             if any((image['Config'].get('Labels') or {}).get('vibebench.fast-system-update') != '1' for image in images.values()):
                 return False
-        if (before['account']['Id'] != after['account']['Id'] and image_kernel_identity(before['account']) is not None
-                and (after['control']['Config'].get('Labels') or {}).get(KERNEL_ROLLOUT_LABEL) != '1'):
-            # 由原控制端在节点排空后恢复内核，兼容缺少该能力的历史控制镜像。
+        if not self._supports_kernel_rollout(before, after):
             return False
         return self.request('gateway', '/admin/runtime/system-update/status').get('inference_cutover') is True
 
     def supports_local_rollout(self, original: dict, selected: dict) -> bool:
         """核对双端控制能解释账号后台记录。@param original 原组合。@param selected 候选组合。@return 可分步切换。"""
-        return all((self.verify_images(value['selection'])['control']['Config'].get('Labels') or {})
-                   .get('vibebench.local-account-rollout') == '1' for value in (original, selected))
+        before, after = (self.verify_images(value['selection']) for value in (original, selected))
+        return (all((images['control']['Config'].get('Labels') or {}).get('vibebench.local-account-rollout') == '1'
+                    for images in (before, after))
+                and self._supports_kernel_rollout(before, after))
+
+    @staticmethod
+    def _supports_kernel_rollout(before: dict, after: dict) -> bool:
+        # 缺少内核配套能力的历史控制端，需要原控制端在节点排空后恢复内核。
+        return (before['account']['Id'] == after['account']['Id']
+                or image_kernel_identity(before['account']) is None
+                or (after['control']['Config'].get('Labels') or {}).get(KERNEL_ROLLOUT_LABEL) == '1')
 
     def _runtime_snapshot(self, central_only: bool = False, timeout: float = 15, *, on_status=None,
                           control_only: bool = False) -> dict:
@@ -979,7 +999,7 @@ class HostDeployment:
         :param tui_kernel_only: 在原控制端不支持时先收口已激活的节点内核。
         :return: None；未知结果保留原平台维护。
         """
-        if operation.get('fast_transition'):
+        if operation.get('fast_transition') or operation.get('rolling_accounts'):
             # 独立节点作业从当前中央已提交版本获取目标，切换前无需恢复节点进程。
             return
         expected = {row['id'] for row in operation['before'].get('nodes', [])}
@@ -1707,7 +1727,7 @@ class HostDeployment:
             actual = controls[role]
             if actual['Id'] != original['id'] or actual['Image'] != original['image_id'] or actual['State']['Status'] != 'running':
                 raise ValueError('取消维护时原控制服务状态已经变化')
-        if (not operation.get('fast_transition') and operation['before'].get('nodes')
+        if (not operation.get('fast_transition') and not operation.get('rolling_accounts') and operation['before'].get('nodes')
                 and operation.get('node_backup_requested', True)):
             self.request('orchestrator', '/internal/v3/system-updates/nodes',
                 {'operation_id': operation['operation_id'], 'epoch': operation['epoch'], 'action': 'rollback'}, timeout=180)
@@ -1743,7 +1763,7 @@ class HostDeployment:
         """
         folder = self.root / 'operations' / operation['operation_id']
         original = operation['original']
-        central_only = operation.get('fast_transition', False)
+        central_only = bool(operation.get('fast_transition') or operation.get('rolling_accounts'))
         # 释放门禁后的持久化故障也可能进入恢复；先重新接管并复核新接单，避免中断后来活动。
         released = read_gate(self.gate, self.policy['deployment'])['phase'] == 'idle'
         if released and not operation.get('release_started'):
