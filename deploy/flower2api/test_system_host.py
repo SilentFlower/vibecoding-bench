@@ -534,7 +534,7 @@ class HostNetworkNamesTests(unittest.TestCase):
                     self.assertEqual(json.loads(new.read_bytes()), actual)
 
     def test_identical_verified_database_plan_completes_without_migration_containers(self) -> None:
-        """用真实快照台账和上次验收的结构证明无待执行项，历史或变化的库仍调用迁移入口。"""
+        """回退目录轮换时复用已验收迁移，同计划的实库变化仍调用原入口。"""
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             host = HostDeployment({'state_root': str(root), 'data_root': str(root / 'data'),
@@ -554,17 +554,19 @@ class HostNetworkNamesTests(unittest.TestCase):
                     database.execute('INSERT INTO system_schema_migrations VALUES(?,?,?)', row)
                     schemas[name] = _database_schema_sha256(database)
             release = {'migrations': {'plan': {'sha256': 'c' * 64}},
-                'data_compatibility': {name: {'contract': value} for name, value in contracts.items()}}
+                'data_compatibility': {name: {'contract': value, 'rollback_compatible': [value]} for name, value in contracts.items()}}
             evidence = {'database_schema': schemas, 'data_contracts': contracts}
             operation = {'action': 'install', 'operation_id': identifier, 'epoch': epoch,
                 'database_snapshot': {'state': 'verified'}, 'target_release': 'system-ci-2-1',
                 'original': {'release': copy.deepcopy(release), 'data_versions': evidence},
                 'selected': {'release': copy.deepcopy(release), 'selection': {'control': {'release': 'ci-2-1'}}},
                 'database_frozen_sources': {'bench': {'device': 1, 'inode': 2, 'size': 3, 'modified_ns': 4, 'changed_ns': 5}}}
+            operation['original']['release']['data_compatibility']['gateway']['rollback_compatible'].append('f' * 64)
             gate = {'phase': 'blocked', 'operation_id': identifier, 'epoch': epoch}
             save = Mock()
             with (patch('system_update_host.read_gate', return_value=gate),
-                    patch.object(host, 'verify_images') as verify, patch('system_update_host.docker') as docker):
+                    patch.object(host, 'verify_images', side_effect=AssertionError('同计划不应启动离线迁移')) as verify,
+                    patch('system_update_host.docker') as docker):
                 host.migrate_databases(operation, plan, save)
                 verify.assert_not_called()
                 docker.assert_not_called()
@@ -576,13 +578,15 @@ class HostNetworkNamesTests(unittest.TestCase):
                 'databases': operation['database_frozen_sources']})
             save.assert_called_once()
 
-            for changed in ('old installation', 'different plan', 'different ledger', 'schema drift'):
+            for changed in ('old installation', 'different plan', 'different contract', 'different ledger', 'schema drift'):
                 candidate = copy.deepcopy(operation)
                 with self.subTest(changed=changed), patch.object(host, 'verify_images', side_effect=RuntimeError('离线迁移路径')) as verify:
                     if changed == 'old installation':
                         candidate['original'].pop('data_versions')
                     elif changed == 'different plan':
                         candidate['selected']['release']['migrations']['plan']['sha256'] = 'd' * 64
+                    elif changed == 'different contract':
+                        candidate['selected']['release']['data_compatibility']['gateway']['contract'] = 'e' * 64
                     else:
                         with closing(sqlite3.connect(folder / 'gateway.sqlite')) as database, database:
                             if changed == 'different ledger':

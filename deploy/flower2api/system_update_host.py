@@ -1407,12 +1407,15 @@ class HostDeployment:
         previous_release, candidate_release = original['release'], operation['selected']['release']
         previous_plan = previous_release.get('migrations', {}).get('plan')
         candidate_plan = candidate_release['migrations']['plan']
-        if (previous_plan != candidate_plan
-                or previous_release['data_compatibility'] != candidate_release['data_compatibility']):
+        if previous_plan != candidate_plan:
+            return False
+        contracts = {name: entry['contract'] for name, entry in plan['databases'].items()}
+        # 回退允许列表会随签名目录轮换。当前库合同与计划一致即可核对本次快照。
+        if any(release['data_compatibility'][name]['contract'] != contract
+                for release in (previous_release, candidate_release) for name, contract in contracts.items()):
             return False
         verified = original.get('data_versions') or {}
         schemas = verified.get('database_schema') or {}
-        contracts = {name: entry['contract'] for name, entry in plan['databases'].items()}
         if set(schemas) != set(contracts) or verified.get('data_contracts') != contracts:
             return False
         folder = self.root / 'operations' / operation['operation_id'] / 'database-snapshot'
