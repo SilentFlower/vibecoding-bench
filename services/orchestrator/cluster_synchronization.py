@@ -29,6 +29,8 @@ from cluster_profile_reader import profile_reader_source
 from cluster_execution_store import NodeExecutions
 from runtime_files import atomic_json, private_directory
 from system_update_gate import UPDATE_GATE
+from tui_kernel_catalog import DIRECTORY as TUI_KERNEL_DIRECTORY
+from tui_kernel_update import KERNEL_TIMEOUT, image_kernel_identity, kernel_command, kernel_receipt, rollout_request
 
 
 class NodeSynchronizationWait(RuntimeBusy):
@@ -505,7 +507,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
         :return: 健康安装回执。
         """
         with self.slots:
-            if (stage_only and maintenance is not None
+            if (maintenance is not None
                     and (maintenance['operation_id'], maintenance['epoch']) in self.cancelled_platforms):
                 raise NodeSynchronizationWait('平台取消已登记，原节点状态保持')
             previous = self.service.store.get(node_id)
@@ -550,6 +552,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                     'preparation_before': saved.get('original_preparation') or saved}
                 old_env = dict(value.split('=', 1) for value in control.attrs.get('Config', {}).get('Env', []) if '=' in value)
                 job['old_account_release'] = old_env.get('V3_ACCOUNT_RELEASE') or job['old_release']
+                job['old_account_reference'] = old_env.get('V3_ACCOUNT_IMAGE')
                 if maintenance is not None:
                     job.update(platform_operation=maintenance['operation_id'], platform_epoch=maintenance['epoch'])
                 job['backup_epoch'] = uuid.UUID(job['platform_epoch']).hex if job.get('platform_epoch') else job['job_id']
@@ -564,6 +567,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 # 平台已阻断时沿原维护证明预取，普通预取仍可让位于中央切换。
                 with UPDATE_GATE.node_image_fetch(activity) if maintenance is None else nullcontext():
                     prefetched = installer.prefetch_images(node)
+                self._prepare_tui_kernel(node, remote, row, job, prefetched[2].attrs)
                 if job.get('platform_operation'):
                     self._check_platform(job)
             if new_job:
@@ -572,6 +576,8 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                     previous_job = json.loads(journal.read_text())
                     atomic_json(directory / (previous_job['job_id'] + '.json'), previous_job)
                 atomic_json(directory / (job['job_id'] + '-container.json'), control.attrs)
+                self._save(job)
+            elif prefetched is not None and job.get('tui_kernel'):
                 self._save(job)
             with ExitStack() as leases:
                 checks = []
@@ -672,6 +678,9 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                             raise NodeSynchronizationWait('节点原备份进程尚未确认停止')
                         helper.remove()
                     job['data_policy'] = 'in_place'
+                    if stage_only:
+                        # 回退的控制镜像可能早于自动激活协议，先收口已排空节点的内核。
+                        self._apply_tui_kernel(node, job)
                     # backed_up沿用已安装宿主的排空完成回执；原地模式只保留小型作业日志。
                     job['phase'] = 'backed_up'
                     self._save(job)
@@ -691,6 +700,8 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                     self._save(job)
                 self.status(node_id, revision, 'switching', current_release=job['old_release'])
                 try:
+                    if job['phase'] == 'switching':
+                        self._apply_tui_kernel(node, job)
                     if prefetched is None:
                         result = installer.prepare(node_id, revision)
                     else:
@@ -711,6 +722,61 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 job['phase'] = 'completed'
                 self._save(job)
                 return {**result, 'phase': 'ready', 'current_release': installer.release, 'target_release': installer.release}
+
+    def _prepare_tui_kernel(self, node, remote, row: dict, job: dict, target: dict) -> None:
+        if 'old_account_reference' not in job:
+            frozen = json.loads((node.private / 'maintenance' / (job['job_id'] + '-container.json')).read_text())
+            env = dict(value.split('=', 1) for value in frozen['Config'].get('Env', []) if '=' in value)
+            job['old_account_reference'] = env.get('V3_ACCOUNT_IMAGE')
+        reference = job['old_account_reference']
+        identity = image_kernel_identity(target)
+        if not reference:
+            if identity is not None or job.get('tui_kernel'):
+                raise ValueError('原节点控制组件缺少已选账号镜像')
+            return
+        original = remote.images.get(reference).attrs
+        labels = original.get('Config', {}).get('Labels') or {}
+        if (labels.get('vibebench.product') != 'v3' or labels.get('vibebench.role') != 'account'
+                or labels.get('vibebench.release') != job['old_account_release']):
+            raise ValueError('原节点账号镜像与已选组件不符')
+        plan = rollout_request(original, target, job['job_id'])
+        previous = job.get('tui_kernel')
+        if previous and (plan is None or any(previous[key] != plan[key] for key in ('image', 'request'))):
+            raise ValueError('原节点 V2 内核维护来源已变化')
+        if plan is None:
+            return
+        if identity is not None:
+            self._node_tui_kernel(node, {'image': target['Id'], 'request': {'kernel': identity}}, 'verify')
+        if previous is None:
+            job['tui_kernel'] = {**plan, 'directory': str(Path(json.loads(row['config_json'])['data_root']) / TUI_KERNEL_DIRECTORY)}
+
+    def _node_tui_kernel(self, node, plan: dict, action: str) -> dict:
+        root = None if action == 'verify' else Path(plan['directory'])
+        command = shlex.join(kernel_command(plan['image'], action, root))
+        if root is not None:
+            command = shlex.join(['test', '!', '-L', str(root)]) + ' && ' + command
+        try:
+            output = node._command(command, data=json.dumps(plan['request']).encode(),
+                timeout=KERNEL_TIMEOUT, maximum_output=8192)
+        except ValueError as error:
+            raise ValueError({'verify': 'SSH 节点的配套 V2 内核校验失败',
+                'apply': 'SSH 节点的配套 V2 内核激活失败',
+                'restore': 'SSH 节点的原 V2 内核恢复失败'}[action]) from error
+        return kernel_receipt(action, plan['request'], output)
+
+    def _restore_tui_kernel(self, node, job: dict) -> None:
+        kernel = job.get('tui_kernel')
+        if kernel and kernel.get('started'):
+            kernel['restored'] = self._node_tui_kernel(node, kernel, 'restore')['selection']
+            self._save(job)
+
+    def _apply_tui_kernel(self, node, job: dict) -> None:
+        kernel = job.get('tui_kernel')
+        if kernel:
+            kernel['started'] = True
+            self._save(job)
+            kernel['applied'] = self._node_tui_kernel(node, kernel, 'apply')['selection']
+            self._save(job)
 
     def _cli_identity(self, node, name: str, environment: dict, version: str) -> dict:
         script = profile_reader_source() + ('import json,sys;from pathlib import Path;from account_runtime import read_cli_identity_at;'
@@ -784,6 +850,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
             if candidate.attrs.get('State', {}).get('Running') is not False:
                 raise ValueError('候选控制组件尚未确认停止')
             candidate.remove()
+        self._restore_tui_kernel(node, job)
         original.reload()
         if original.name != name:
             original.rename(name)
@@ -947,13 +1014,16 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 if job.get('platform_operation') == operation_id and job.get('platform_epoch') == epoch:
                     entry.update(phase=job['phase'], target_release=job['target_release'], job_id=job['job_id'],
                         backup_epoch=job.get('backup_epoch'))
+                    if job.get('tui_kernel_restored') or job['phase'] == 'platform_restored':
+                        entry['tui_kernel_restored'] = True
             result.append(entry)
         return {'nodes': result}
 
-    def restore_platform_snapshot(self, node_id: int) -> dict:
+    def restore_platform_snapshot(self, node_id: int, *, tui_kernel_only: bool = False) -> dict:
         """在原全局门禁下恢复旧组件，原地作业保留当前资料。
 
         :param node_id: 原节点。
+        :param tui_kernel_only: 先恢复内核，由原控制端继续恢复节点程序和账号。
         :return: 原组件健康状态；历史快照作业沿原独立恢复路径。
         """
         row = self.service.store.get(node_id)
@@ -966,6 +1036,8 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
         if job['phase'] == 'platform_restored':
             return {'state': 'prepared', 'release': job['old_release'], 'phase': 'ready'}
         self._check_platform(job)
+        if tui_kernel_only and job.get('tui_kernel_restored'):
+            return {'state': 'preparing', 'phase': 'restoring', 'target_release': job['old_release']}
         node.observe()
         job.pop('resume_boot_id', None)
         job['phase'] = 'platform_restoring'
@@ -989,6 +1061,11 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
             container.reload()
             if container.attrs.get('State',{}).get('Running') is not False or container.attrs.get('State',{}).get('Pid') != 0:
                 raise ValueError('节点完整恢复尚未确认角色停止')
+        self._restore_tui_kernel(node, job)
+        if tui_kernel_only:
+            job['tui_kernel_restored'] = True
+            self._save(job)
+            return {'state': 'preparing', 'phase': 'restoring', 'target_release': job['old_release']}
         # 新维护只切回程序并保留当前资料；历史带完整快照的作业继续沿原恢复合同。
         if job.get('data_policy') != 'in_place':
             config = json.loads(row['config_json'])

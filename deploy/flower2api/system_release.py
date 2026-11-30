@@ -18,6 +18,7 @@ from database_migrations import schema_checksum
 from agy_auth import auth_asset_identity
 from database_migration_contract import load_registry, registry_contract
 from system_update_contract import INDEX_LIMIT, MANIFEST_LIMIT, ROLES, strict_json, utc_now, validate_index, validate_release, validate_migration_evidence, validate_migration_plan
+from tui_kernel_update import validate_kernel_identity
 
 
 # 与实际迁移执行器的步骤ID绑定，定义扫描与签发校验共用精确来源。
@@ -33,6 +34,7 @@ BENCH_SCHEMA_SOURCES = {
 RECEIPT_SCHEMA_SOURCE = 'orchestrator/tui_tool_receipts_schema.py'
 RECEIPT_SCHEMA_V1_CHECKSUM = '788a8c34215042c6f6ab1a48a32ae37a004bc9d71b062e026d4a67aa68daeaa3'
 GATEWAY_SCHEMA_SOURCES = {
+    'gateway.native-system-reminder.20': 'cc2api/src/store/native_system_reminder_schema.rs',
     'gateway.tui-cli-version.19': 'cc2api/src/store/tui_cli_version_schema.rs',
     'gateway.account-system-prompt.18': 'cc2api/src/store/account_system_prompt_schema.rs',
     'gateway.claude-legacy-retirement.17': 'cc2api/src/store/claude_legacy_retirement.rs',
@@ -124,10 +126,11 @@ def component_content(root: Path, role: str) -> str:
         'cc2api/vendor', 'cc2api/craftls']
     names = (common + ['orchestrator', 'webui', 'cc2api/web/src', 'cc2api/web/package-lock.json',
         'images/worker/entrypoint.sh', 'images/worker/task_followups.py', 'images/account/projects_cli.py'] if role == 'control'
-        else common + ['images/account', 'deploy/v3/build_tui_kernel.py', 'images/sidecar', 'images/worker/task_followups.py',
+        else common + ['images/account', 'deploy/v3/build_tui_kernel.py', 'deploy/v3/package_tui_kernel.py',
+            'orchestrator/tui_kernel_update.py', 'orchestrator/tui_kernel_delivery.py', 'images/sidecar', 'images/worker/task_followups.py',
             'images/v3/criu', 'images/v3/tls-observer',
             'orchestrator/runtime_files.py', 'orchestrator/runtime_diagnostics.py', 'orchestrator/tui_workspace_launch.py',
-            'orchestrator/tui_kernel_catalog.py',
+            'orchestrator/tui_kernel_catalog.py', 'orchestrator/system_update_contract.py', 'orchestrator/runtime_names.py',
             'orchestrator/cli_quota.py', 'orchestrator/process_metrics.py', 'orchestrator/native_sender.py', 'orchestrator/agy_auth.py',
             'orchestrator/requirements.txt', 'orchestrator/agy_runtime'])
     digest = hashlib.sha256()
@@ -197,6 +200,8 @@ def create_release(manifest_path: Path, policy_path: Path, output: Path, key: Pa
         value['data_compatibility'][name] = {'contract': digest, 'rollback_compatible': list(dict.fromkeys([digest, *allowed]))}
     for role in ROLES:
         entry = build['images'][role]
+        if role == 'account' and 'tui_kernel' in entry:
+            validate_kernel_identity(entry['tui_kernel'])
         if entry.get('platform') != 'linux/amd64' or type(entry.get('unpacked_bytes')) is not int:
             raise ValueError('镜像缺少平台或空间证据')
         value[role] = {field: entry[field] for field in ('reference', 'registry_digest', 'config_digest', 'unpacked_bytes')}

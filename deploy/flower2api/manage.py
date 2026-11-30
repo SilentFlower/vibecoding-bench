@@ -534,8 +534,16 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True) -> None:
         restore_upstream_checkout_bytes(snapshot)
         # 与独立热核共用生成器；账号镜像随身携带同批运行件，节点离线也能恢复。
         from build_tui_kernel import build as build_tui_kernel
+        from package_tui_kernel import package_kernel
+        from tui_kernel_catalog import ABI as TUI_KERNEL_ABI
+        from tui_kernel_update import KERNEL_LABEL, image_kernel_identity
         release_kernel = build_tui_kernel(snapshot, version_file.parent)
         (version_file.parent / release_kernel).rename(version_file.parent / 'tui-release-kernel')
+        kernel_package = version_file.parent / 'tui-release-kernel.zip'
+        if package_kernel(snapshot, kernel_package) != release_kernel:
+            raise ValueError('账号镜像内核与发布包清单不一致')
+        paired_kernel = {'abi': TUI_KERNEL_ABI, 'manifest_sha256': release_kernel, 'size': kernel_package.stat().st_size,
+            'sha256': hashlib.sha256(kernel_package.read_bytes()).hexdigest()}
         digest = hashlib.sha256()
         for path in sorted(item for item in snapshot.rglob("*") if item.is_file()):
             digest.update(str(path.relative_to(snapshot)).encode())
@@ -561,9 +569,11 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True) -> None:
             if subprocess.run(["docker", "image", "inspect", reference], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
                 raise ValueError("批次镜像标签已经存在，禁止覆盖")
             started = time.monotonic()
-            control_labels = (['--label', 'vibebench.cli-scratchpad-storage=1']
+            role_labels = (['--label', 'vibebench.cli-scratchpad-storage=1']
                 if role == 'control' and (snapshot / 'orchestrator/cli_scratchpad.py').is_file() else [])
-            command(*build_commands[role], *control_labels, *contexts, "-f", dockerfile, "--target", role,
+            if role == 'account':
+                role_labels = ['--label', KERNEL_LABEL + '=' + json.dumps(paired_kernel, separators=(',', ':'))]
+            command(*build_commands[role], *role_labels, *contexts, "-f", dockerfile, "--target", role,
                 "--build-arg", f"V3_RELEASE={release}", "--build-arg", f"V3_PARENT_REV={parent}",
                 "--build-arg", f"V3_GATEWAY_REV={gateway}",
                 "--build-arg", f"V3_AGY_AUTH_SHA256={agy_auth['sha256']}",
@@ -579,7 +589,10 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True) -> None:
             if role == 'control':
                 images[role]['cli_scratchpad_storage'] = 1 if labels.get('vibebench.cli-scratchpad-storage') == '1' else 0
             elif role == 'account':
+                if image_kernel_identity(info) != paired_kernel:
+                    raise ValueError('账号镜像的配套 V2 内核标签与本次构建不符')
                 images[role]['cli_scratchpad_protocol'] = 1 if labels.get('vibebench.cli-scratchpad-protocol') == '1' else 0
+                images[role]['tui_kernel'] = paired_kernel
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     with manifest_path.open("x") as output:
         json.dump({"schema": 3, "bridge_protocol": 1, "credential_ownership_protocol": 1, "system_update_protocol": 1, "layout_version": 2, "default_cli_version": "2.1.293",

@@ -209,9 +209,11 @@ apps/web/src/components/Accounts.vue
 
 `accounts.tui_system_prompt_policy` 由 SQLite 第 16 版登记迁移及 PostgreSQL 初始化补齐。存储值为 `append`、`replace`、`user_reminder`，缺省追加。管理接口为 `client_system_prompt_policy`。账号切换回 V1 后保留已存的 V2 动作。凭据刷新和省略动作的全量账号更新保持原值。非默认动作写入前核对当前 V2 绑定的发送器能力。
 
-`gateway.account-system-prompt.18` 为 SQLite 账号追加默认关闭的覆盖项，PostgreSQL 初始化补同一列。管理端使用 `client_system_prompt_policy: "ignore"`。启用覆盖时继续保存 V2 原动作和反重力原提示词位置。V1 与 V2 切换沿用账号覆盖项。管理端选择其他动作时关闭覆盖，并写入当前内核对应的旧动作。省略该字段的普通配置保存与凭据更新保留覆盖值。
+`gateway.account-system-prompt.18` 为 SQLite 账号追加默认关闭的覆盖项，PostgreSQL 初始化补同一列。管理端使用 `client_system_prompt_policy: "ignore"`。启用覆盖时继续保存 V1、V2 和反重力原提示词位置。V1 与 V2 切换沿用账号覆盖项。管理端选择其他动作时关闭覆盖，并写入当前内核对应的位置。省略该字段的普通配置保存与凭据更新保留覆盖值。
 
 `gateway.tui-cli-version.19` 在账号行存储 `tui_cli_version`，双库缺省值均为 `2.1.293`，另可选 `2.1.321`。首轮使用账号配置，待工具回执的恢复使用原回执修订记录的版本。请求诊断中的实际内层版本来自该次发送的 CLI。
+
+`gateway.native-system-reminder.20` 登记 V1 的 `accounts.native_system_prompt_as_user_reminder INTEGER NOT NULL DEFAULT 0`，取值为 0 或 1。PostgreSQL 初始化幂等补列。V1 选择 `user_reminder` 写 1，选择 `replace` 写 0。普通资料编辑、凭据刷新及切往 V2 时保留该列，V2 自有位置独立保存。回退到第 19 步的程序时使用该版本的有效动作，重升后恢复已保存的 V1 提醒选择。验证覆盖第 19 步升级、旧程序持续写入后重升及 PostgreSQL 实库凭据更新。
 
 `five_hour_usage_limit_percent`、`seven_day_usage_limit_percent` 的账号字段、双库升级和局部更新合同见 [每账号 5h/7d 用量控制线](service-architecture.md#scenario-每账号-5h7d-用量控制线)。凭据刷新、进程指标更新和状态快捷操作必须保留这两个配置；状态与控制线同时提交时用独立控制线 SQL 避免旧 Account 快照覆盖新凭据或状态。
 

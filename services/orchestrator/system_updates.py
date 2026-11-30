@@ -126,6 +126,7 @@ class ClusterUpdate(BaseModel):
     account_image: StrictStr | None = None
     account_release: StrictStr | None = None
     preserve_data: StrictBool = False
+    tui_kernel_only: StrictBool = False
 
 
 class NodeGateUpdate(BaseModel):

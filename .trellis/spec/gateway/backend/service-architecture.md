@@ -65,6 +65,7 @@ src/tlsfp/
 ### 2. Signatures
 
 - 账号 DTO/模型使用 `request_backend: String`。Claude 新建和编辑提供 `native293|tui_v2`。省略值与旧客户端创建时的 `legacy` 归入 V1。AGY 继续以 `legacy` 作为持久占位。
+- `POST /admin/accounts` 和 `PUT /admin/accounts/{id}` 使用 `client_system_prompt_policy`。V1 的读写动作包括 `replace|ignore|user_reminder`。列表和详情投影当前生效内核对应的动作。
 - `PreparedTransport::native_ready(&self) -> Result<(), AppError>`；`submit_native(self, submission: NativeSubmission, ttfb_timeout: Duration) -> Result<reqwest::Response, AppError>`。
 - 服务鉴权的 `GET /internal/native/status` 返回 `raw_input_protocol:1,version,environment_id,generation`；`POST /internal/native/messages` 接收 `NativeSubmission`。
 - 零模型接口：`POST /internal/native/prepare` 接收 `NativePreparation`，`POST /internal/native/prepare/cancel` 接收 `NativePreparationControl`；均沿用当前 sender 私有鉴权和绑定校验。
@@ -77,7 +78,8 @@ src/tlsfp/
 
 - 发版、重启和普通请求保留账号已保存的内核。新导入默认使用 V1。迁移 17 将旧 Claude 生效值与待切目标归入 V1。原生环境缺失时生成在准备阶段返回不可用。已选 V2 的新请求与续轮核对当前账号 OAuth、代理、绑定与同轮直发能力。管理 DTO 的 `tui_v2_unavailable_reason` 表示实际缺少的条件。
 - 创建、编辑、列表、OAuth 默认与表单重置同步后端值。切换进入现有排空门禁；非 V3 同样检查本地活动。状态快捷操作单独保存该字段，避免用旧 Account 快照覆盖凭据。
-- 当前生效内核为 `native293` 时，账号动作可选 `replace` 或 `ignore`，缺省为替换。普通 Messages 在替换模式省略 `system` 时保留 CLI 工作正文，非空业务文本按顺序替换，显式空串或空数组清空工作正文。CLI 身份和计费块仍由运行时组装。
+- 当前生效内核为 `native293` 时，缺省为替换。普通 Messages 在替换模式省略 `system` 时保留 CLI 工作正文，非空业务文本按顺序替换，显式空串或空数组清空工作正文。CLI 身份和计费块仍由运行时组装。
+- V1 的 `user_reminder` 将普通 Messages 顶层非空文本投影到首条内容合适且无 `tool_result` 的用户消息，按原顺序追加一个逻辑上的 `<system-reminder>`。空值沿原生默认工作正文。消息级 `system` 及其轮次参数仍走原合同，该路径原已支持的显式缓存断点留在提醒内部。完整原生 CLI 正文保持原生保真。账号级忽略覆盖优先于 V1 或 V2 各自已保存的位置。
 - V1 和 V2 的忽略动作使用当前 CLI 的默认指令和身份。受信的 V1 私有输入信封携带 `ignore_client_system_prompt: true`，活动工作进程须声明 `ignore_system_prompt_protocol=1`。V2 在网关构造兼容发送副本，沿用省略系统指令的既有私有合同。完整 CLI 请求保留必要的原生格式载体。工具消息、回执和实参原始值沿原合同传递。显式消息级轮次参数保留空内容载体。
 - V2 忽略系统指令时，权限判定使用网关已核验的预留标记。收到独立工作区的实际准备回执后才允许提交该轮模型请求。
 - 普通准入、账号选择、凭据解析及加权许可仍由 Gateway 所有。原生分支在 Rust 正文/头部/CCH 重写前接管精确 Messages；保留逻辑 JSON 与 HeaderMap 多值，头值在私有信封中按 Latin-1 字节串传递。
@@ -106,6 +108,7 @@ src/tlsfp/
 | 条件 | 结果 |
 | --- | --- |
 | 未知 request_backend、Fast Mode 超出账号权限 | 400，原账号或模型零发送 |
+| V1 保存 `append`、`independent` 或直接更新私有提醒位 | HTTP 400 |
 | 忙时切换后端 | 现有忙门禁拒绝，归属保持 |
 | 缺 V3/二进制/预算、能力或代次不符、平台不支持 | 503 准备失败 |
 | 私有 POST 凭据缺失或错误 | 401，读取正文前拒绝 |
@@ -127,6 +130,7 @@ src/tlsfp/
 
 - 正常：账号 A 使用 V1，受管 OAuth 账号 B 使用 V2。A 的标准并发 3 支持 3 普通或 6 Haiku。A 的普通 API 与原生 CC 输入由对应的运行时构造。
 - 边界：由旧版本创建的 Claude 账号迁移到 V1。count_tokens 沿专用 HTTP 入口。两个账号的内核切换相互独立。
+- V1 账号编辑发送 `{"client_system_prompt_policy":"user_reminder"}`。随后普通请求的 `system: "项目约定"` 进入原用户正文后的一次提醒，模型同时收到原生默认系统段。修改 V2 位置时先核对当前生效内核及该绑定的能力，在对应管理字段保存。
 - 正常：旧thinking签名首次被拒后，同号降级获2xx；下轮追加普通消息仍携带该历史时首发前降级。错误用法是每轮盲目重试任意400，或在提交结果未知时换号重放；正确处理是只接纳完整明确签名拒绝并限制一次，同号修复失败保持错误。
 - 正常：首发使用旧 token，上游返回认证 401 时同账号已有新 token，重发后得到 200。错误用法是对任意 401 强制换票；应核对实际首发凭据，未发现不同的有效 token 时保留原拒绝。
 - 撤销：账号 A 的实际出站 AT 明确被撤销且仍是当前凭据，原请求返回 401。同会话的后续请求也排除处于认证停用状态的 A。重新授权成功可恢复 A 的调度资格，其他账号仍由新请求的授权范围和调度规则决定。
@@ -139,6 +143,7 @@ src/tlsfp/
 
 - `account_backend_defaults_validate_and_obey_busy_gate`、`historical_backend_migration_and_account_updates_are_independent`：默认/非法值/忙门禁/两账号和回退。
 - `native293_saves_and_reports_client_system_prompt_policy` 核对创建、详情、列表、独立保存和解除覆盖。`verify_tui_cold_history.py --ignore-system-prompt` 核对普通与完整 CLI 输入的实际出站及工具回执，加 `--v1-runtime` 验证 V1。
+- `native_user_reminder_projects_only_ordinary_messages` 核对唯一落点、重复组装及工具消息边界。`native_real_gateway` 用固定原生程序核对本地 TLS 模型收到默认系统段和一次提醒。
 - `deploy/flower2api/verify_tui_cold_history.py --v1-runtime <固定分发体>` 使用真实公开网关、账号发送器和固定 2.1.293。隔离模型逐项比对省略、空串、空数组、字符串和有序文本块的系统正文、身份计费块及显式工具。将实际生成的完整 CC 正文再次经公开入口投递，核对消息、系统段和工具保真。
 - 同一 V1 公开验收核对受支持模型实收的消息级 system、`clear_at`、轮次 effort、缓存断点和功能头。受限模型返回 400 且模型零投递。独立用例核对命名的 `tool_choice` 和完整的 `output_config.format`。
 - `native_backend_preserves_account_feature_authorization_without_rewriting`：Fast Mode 授权与客户端 1M 申请分别校验；前端 `npm run build` 及创建/编辑/reset 链路核对。

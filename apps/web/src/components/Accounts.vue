@@ -1711,9 +1711,11 @@ async function copyText(text: string) {
           <section v-if="!isAgyForm && systemPromptBackend === 'native293'" class="account-form-section">
             <ChoiceSelect v-model="form.client_system_prompt_policy" label="客户端系统提示词" :options="[
               {value:'replace',label:'用客户端指令替换默认工作正文（默认）'},
+              {value:'user_reminder',label:'放入用户提醒'},
               ignoreSystemPromptOption,
             ]" />
             <p v-if="form.client_system_prompt_policy === 'ignore'" class="form-help">使用原生默认指令和身份。用户消息、工具及回执照常发送。</p>
+            <p v-else-if="form.client_system_prompt_policy === 'user_reminder'" class="form-help">普通 Messages 的非空顶层指令放入首条合适的用户消息，系统段使用原生默认工作正文。</p>
             <p v-else class="form-help">普通 Messages 请求省略指令时保留默认工作正文。显式空值清空工作正文，保留 Claude Code 身份和计费。</p>
           </section>
           <section v-else-if="!isAgyForm && editing?.tui_system_prompt_policy_available && systemPromptBackend === 'tui_v2'" class="account-form-section">

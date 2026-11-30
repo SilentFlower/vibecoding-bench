@@ -30,6 +30,8 @@ from system_update_contract import (DOWNLOAD_ROOT, PROJECT_LIBRARY_PREPARATION, 
 from system_update_gate import read_gate
 from system_update_rollout import read_rollout, rollout_path
 from system_update_database import assert_quiescent, create_snapshot, restore_snapshot, rotate_snapshots, assert_gateway_platform_support
+from tui_kernel_catalog import DIRECTORY as TUI_KERNEL_DIRECTORY
+from tui_kernel_update import KERNEL_ROLLOUT_LABEL, KERNEL_TIMEOUT, image_kernel_identity, kernel_command, kernel_receipt, rollout_request, validate_kernel_identity
 
 SOFTWARE_FIELDS = ('version', 'version_base', 'build_time', 'node_version')
 ENVIRONMENT_IDENTITY = ('environment_id', 'name', 'account_id', 'fingerprint_json')
@@ -409,7 +411,7 @@ class HostDeployment:
         needed = sum(entry['unpacked_bytes'] for entry in selection.values()) + release['bundle']['size'] + 512 * 1024 ** 2
         if shutil.disk_usage(self.data).free < needed:
             raise ValueError('磁盘空间不足以保留当前及恢复制品')
-        self._verify_build_manifests(release, folder, download=True)
+        paired_kernel = self._verify_build_manifests(release, folder, download=True)
         existing = self.verify_images(selection, require_local=False)
         progress = None
 
@@ -455,6 +457,7 @@ class HostDeployment:
         if progress is not None:
             publish({**progress, 'state': 'verifying'})
         images = self.verify_images(selection)
+        self._verify_tui_kernel(release, selection, images['account'], paired_kernel)
         binding = self._project_library_binding(selection['control'], images['control'])
         if binding:
             self._prepare_project_library(binding, images['control']['Id'])
@@ -462,16 +465,18 @@ class HostDeployment:
     def verify_prepared(self, release: dict, selection: dict, folder: Path) -> None:
         """在关闭准入前核对已下载候选。@param release 已验签发行。@param selection 冻结组件。@param folder 本地缓存。@return 缓存仍有效时返回。"""
         try:
-            self._verify_build_manifests(release, folder, download=False)
+            paired_kernel = self._verify_build_manifests(release, folder, download=False)
             images = self.verify_images(selection)
+            self._verify_tui_kernel(release, selection, images['account'], paired_kernel)
             binding = self._project_library_binding(selection['control'], images['control'])
             if binding:
                 self._prepared_project_library(binding)
         except (OSError, ValueError, RuntimeError) as error:
             raise ValueError('本地准备材料已失效，请重新下载更新') from error
 
-    def _verify_build_manifests(self, release: dict, folder: Path, *, download: bool) -> None:
+    def _verify_build_manifests(self, release: dict, folder: Path, *, download: bool) -> dict | None:
         # 原始联合清单也逐字节核对，外层签名不能替代构建来源证据。
+        paired_kernel = None
         for role in ROLES:
             asset = release['build_manifests'][role]
             path = folder / asset['name']
@@ -489,6 +494,57 @@ class HostDeployment:
                     or source.get('parent_revision') != entry['revision']
                     or any(source['images'][role].get(key) != entry[key] for key in ('reference', 'registry_digest', 'config_digest'))):
                 raise ValueError('平台组件与原始构建清单不一致')
+            if role == 'account' and 'tui_kernel' in source['images'][role]:
+                paired_kernel = validate_kernel_identity(source['images'][role]['tui_kernel'])
+        return paired_kernel
+
+    def _verify_tui_kernel(self, release: dict, selection: dict, image: dict, paired_kernel: dict | None) -> None:
+        actual = image_kernel_identity(image)
+        # 控制单独换版时，复用账号镜像的标签由该镜像自身的已签名配置摘要绑定。
+        if selection['account'] == release['account'] and actual != paired_kernel:
+            raise ValueError('签名构建清单与实际账号镜像的 V2 内核制品不一致')
+        if actual is not None:
+            self._run_tui_kernel(image['Id'], 'verify', {'kernel': actual})
+
+    def plan_tui_kernel(self, operation: dict) -> dict | None:
+        """冻结中央节点的原版与目标制品。@param operation 原系统更新。@return 制品切换意图。"""
+        original = self.verify_images(operation['original']['selection'])['account']
+        target = self.verify_images(operation['selected']['selection'])['account']
+        return rollout_request(original, target, operation['operation_id'])
+
+    def _run_tui_kernel(self, image: str, action: str, request: dict) -> dict:
+        directory = None
+        if action != 'verify':
+            self.values()
+            directory = self.data / 'bench' / TUI_KERNEL_DIRECTORY
+            if directory.resolve() != directory:
+                raise ValueError('节点 V2 内核目录必须为真实路径')
+        try:
+            result = subprocess.run(kernel_command(image, action, directory), input=json.dumps(request).encode(),
+                capture_output=True, timeout=KERNEL_TIMEOUT, check=False)
+        except subprocess.TimeoutExpired as error:
+            raise TimeoutError('中央 V2 内核操作超时，请核对更新状态') from error
+        if result.returncode:
+            raise ValueError({'verify': '中央账号镜像的配套 V2 内核校验失败',
+                'stage': '中央配套 V2 内核入库失败',
+                'apply': '中央配套 V2 内核激活失败，请核对活动版本和原更新',
+                'restore': '中央原 V2 内核恢复失败，请核对活动版本和原更新'}[action])
+        return kernel_receipt(action, request, result.stdout)
+
+    def update_tui_kernel(self, plan: dict, action: str) -> dict:
+        """登记、激活或恢复冻结的中央内核。@param plan 原作业意图。@param action 制品操作。@return 实测内核选择。"""
+        return self._run_tui_kernel(plan['image'], action, plan['request'])
+
+    def tui_kernel_rollout_blockers(self, plan: dict) -> list[str]:
+        """核对仍在运行的原 sender。@param plan 原内核切换意图。@return 尚未停止或换版的本机环境。"""
+        result = []
+        target = plan['request']['target_image']
+        for item in self._runtime_snapshot(True)['environments']:
+            sender = item.get('roles', {}).get('sender')
+            if (item.get('platform') != 'antigravity' and sender
+                    and sender['state'] == 'running' and sender['image_id'] != target):
+                result.append(item['environment_id'])
+        return result
 
     def _project_library_binding(self, control: dict, image: dict) -> dict | None:
         config = image['Config']
@@ -595,10 +651,14 @@ class HostDeployment:
 
     def fast_transition(self, original: dict, selected: dict) -> bool:
         """核对原程序与候选同具中央快速换版能力。:param original: 原组合。:param selected: 候选组合。:return: 能力可用。"""
-        for entry in (original, selected):
-            images = self.verify_images(entry['selection'])
+        before, after = (self.verify_images(entry['selection']) for entry in (original, selected))
+        for images in (before, after):
             if any((image['Config'].get('Labels') or {}).get('vibebench.fast-system-update') != '1' for image in images.values()):
                 return False
+        if (before['account']['Id'] != after['account']['Id'] and image_kernel_identity(before['account']) is not None
+                and (after['control']['Config'].get('Labels') or {}).get(KERNEL_ROLLOUT_LABEL) != '1'):
+            # 由原控制端在节点排空后恢复内核，兼容缺少该能力的历史控制镜像。
+            return False
         return self.request('gateway', '/admin/runtime/system-update/status').get('inference_cutover') is True
 
     def supports_local_rollout(self, original: dict, selected: dict) -> bool:
@@ -895,11 +955,12 @@ class HostDeployment:
                 return
             time.sleep(1)
 
-    def restore_nodes(self, operation: dict, save) -> None:
+    def restore_nodes(self, operation: dict, save, *, tui_kernel_only: bool = False) -> None:
         """恢复原Node范围；已重新接单的操作保留当前资料。
 
         :param operation: 原宿主操作及冻结Node引用。
         :param save: 持久回调。
+        :param tui_kernel_only: 在原控制端不支持时先收口已激活的节点内核。
         :return: None；未知结果保留原平台维护。
         """
         if operation.get('fast_transition'):
@@ -909,7 +970,9 @@ class HostDeployment:
         if not expected:
             return
         body = {'operation_id': operation['operation_id'], 'epoch': operation['epoch'], 'action': 'restore',
-            'preserve_data': bool(operation.get('release_started'))}
+            'preserve_data': bool(operation.get('release_started')) and not tui_kernel_only}
+        if tui_kernel_only:
+            body['tui_kernel_only'] = True
         self.request('orchestrator', '/internal/v3/system-updates/nodes', body)
         while True:
             status = self.request('orchestrator', '/internal/v3/system-updates/nodes',
@@ -917,14 +980,16 @@ class HostDeployment:
             nodes = [row for row in status['nodes'] if row['node_id'] in expected]
             operation['cluster_nodes'] = {'phase': 'restoring', 'nodes': nodes}
             save()
-            if expected == {row['node_id'] for row in nodes if row['phase'] == 'platform_restored' and not row['running']}:
+            completed = {row['node_id'] for row in nodes if not row['running'] and
+                (row.get('tui_kernel_restored') is True if tui_kernel_only else row['phase'] == 'platform_restored')}
+            if expected == completed:
                 operation['cluster_nodes']['phase'] = 'restored'
                 save()
                 return
             if any(row.get('preparation', {}).get('state') == 'failed' and not row['running'] for row in nodes):
                 raise ValueError('节点恢复尚未完整核验，原快照和后来资料继续保留')
             if any(not row['running'] and row.get('preparation', {}).get('retry_at', 0) <= time.time() for row in nodes
-                    if row['phase'] != 'platform_restored'):
+                    if row['node_id'] not in completed):
                 self.request('orchestrator', '/internal/v3/system-updates/nodes', body)
             time.sleep(1)
 
@@ -1683,11 +1748,11 @@ class HostDeployment:
                     or any(item['blockers'] for item in runtime['environments']
                         if item['environment_id'] not in operation.get('environment_intents', {}))):
                 raise ValueError('恢复前仍有在途工作或未知环境，门禁保持等待')
-        self.verify_images(original['selection'])
+        original_images = self.verify_images(original['selection'])
+        candidate_images = self.verify_images(operation['selected']['selection'])
         controls = self.controls(require_both=False)
         allowed = {selection['control']['config_digest'] for selection in (original['selection'], operation['selected']['selection'])}
-        allowed.update(self.verify_images(selection)['control']['Id']
-            for selection in (original['selection'], operation['selected']['selection']))
+        allowed.update(images['control']['Id'] for images in (original_images, candidate_images))
         if any(item['Image'] not in allowed for item in controls.values()):
             raise ValueError('恢复发现不属于本操作的控制服务')
         before = safe_read(folder / 'before.env', private=True)
@@ -1697,7 +1762,18 @@ class HostDeployment:
             raise ValueError('恢复发现外部修改的部署配置')
         self.stop_database_jobs(operation)
         self._retire_restore_environments(operation, save)
+        if (operation.get('node_resume_started') and not operation.get('node_kernels_restored')
+                and (original_images['control']['Config'].get('Labels') or {}).get(KERNEL_ROLLOUT_LABEL) != '1'
+                and (candidate_images['control']['Config'].get('Labels') or {}).get(KERNEL_ROLLOUT_LABEL) == '1'):
+            # 首次升级失败时，先用当前候选收口已改变的节点内核，再启动历史控制端恢复角色。
+            self.restore_nodes(operation, save, tui_kernel_only=True)
+            operation['node_kernels_restored'] = True
+            save()
         self._stop_controls()
+        kernel = operation.get('tui_kernel')
+        if kernel and not kernel.get('inherited'):
+            kernel['restored'] = self.update_tui_kernel(kernel, 'restore')['selection']
+            save()
         if operation.get('database_snapshot') and not operation.get('release_started') and not operation.get('database_restored'):
             assert_quiescent(self.data)
             self.capture_restore_bindings(operation, folder / 'database-snapshot', save)

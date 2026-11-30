@@ -50,13 +50,14 @@ def available(root=None):
     return data
 
 
-def verify(version, *, allow_image=False):
-    """核验整份运行件。@param version 制品摘要。@param allow_image 账号进程可加载镜像同摘要内核。@return 根目录及文件摘要表。"""
-    if version not in available()["versions"]:
+def verify(version, *, allow_image=False, root=None):
+    """核验整份运行件。@param version 制品摘要。@param allow_image 能否使用镜像配套内核。@param root 节点制品库。@return 根目录及文件摘要表。"""
+    root = ROOT if root is None else root
+    if version not in available(root)["versions"]:
         if allow_image:
             return verify_bundle(RELEASE_KERNEL, version)
         raise ValueError("V2 内核尚未发布到本节点")
-    parent = ROOT / "bundles"
+    parent = root / "bundles"
     folder = parent / version
     _trusted(parent, True)
     return verify_bundle(folder, version)
@@ -95,11 +96,12 @@ def image_kernel():
     return version, files
 
 
-def selection():
-    """读取本节点新会话实际采用的内核选择。@return 当前及可回退版本。"""
-    catalog = available()
+def selection(root=None):
+    """读取本节点新会话实际采用的内核选择。@param root 节点制品库。@return 当前及可回退版本。"""
+    root = ROOT if root is None else root
+    catalog = available(root)
     try:
-        state = _read(ROOT / "selection.json")
+        state = _read(root / "selection.json")
     except FileNotFoundError:
         state = {"active": catalog["default"], "previous": None, "revision": 0}
     if state["active"] not in catalog["versions"]:
@@ -119,27 +121,32 @@ def _locked(root=None):
         os.close(fd)
 
 
-def change(action, expected, target):
-    """在同一节点原子切换或回退。@param action 操作。@param expected 原活动摘要。@param target 目标摘要。@return 实际选择。"""
-    with _locked() as directory:
-        before = selection()
+def change(action, expected, target, *, root=None):
+    """在同一节点原子切换或回退。@param action 操作。@param expected 原活动摘要。@param target 目标摘要。@param root 节点制品库。@return 实际选择。"""
+    root = ROOT if root is None else root
+    with _locked(root) as directory:
+        before = selection(root)
         if action not in ("activate", "rollback"):
             raise ValueError("未知内核操作")
         if before["active"] == target:
             return before
         if before["active"] != expected or (action == "rollback" and before["previous"] != target):
             raise ValueError("内核选择已变化，请重新读取")
-        verify(target)
-        after = {"active": target, "previous": before["active"], "revision": before["revision"] + 1}
-        with NamedTemporaryFile(dir=ROOT, delete=False) as tmp:
-            name = Path(tmp.name)
-            try:
-                tmp.write(canonical(after))
-                tmp.flush()
-                os.fchmod(tmp.fileno(), 0o644)
-                os.fsync(tmp.fileno())
-                os.replace(name, ROOT / "selection.json")
-                os.fsync(directory)
-            finally:
-                name.unlink(missing_ok=True)
-        return after
+        return _activate(root, directory, before, target)
+
+
+def _activate(root, directory, before, target):
+    verify(target, root=root)
+    after = {"active": target, "previous": before["active"], "revision": before["revision"] + 1}
+    with NamedTemporaryFile(dir=root, delete=False) as tmp:
+        name = Path(tmp.name)
+        try:
+            tmp.write(canonical(after))
+            tmp.flush()
+            os.fchmod(tmp.fileno(), 0o644)
+            os.fsync(tmp.fileno())
+            os.replace(name, root / "selection.json")
+            os.fsync(directory)
+        finally:
+            name.unlink(missing_ok=True)
+    return after

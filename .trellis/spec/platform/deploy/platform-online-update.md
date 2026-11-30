@@ -781,6 +781,7 @@ V2 工具结果由原账号进程接收。修改滚动更新、待回执核对�
 - `POST /runtime/api/system-updates/prepare` 沿原冻结更新请求。状态响应提供 `staged_updates`、`prepared_candidate`，回执含 `operation_id`、`target_release`、`manifest_sha256`、`fast_transition`。
 - `POST /runtime/api/system-updates/install` 接受可选规范 UUID `prepared_operation_id`。`POST /runtime/api/system-updates/operations/{id}/retry-account` 接受 `expected_revision` 与 `environment_id`。
 - 内部 `snapshot` 接受 `control_only=true`，返回 `scope=control`。内部 `environment` 接受 `action=rollout`，按原操作 UUID、epoch、环境身份与冻结代次执行。状态响应的 `account_rollout` 含生效目标发行、原操作 UUID 和各环境进度。
+- 原始 `v3.json` 可附带 `images.account.tui_kernel`，字段为 `abi`、`manifest_sha256`、`sha256`、`size`。账号镜像标签 `vibebench.tui-release-kernel` 保存同一记录。后台状态 `account_rollout.tui_kernel` 可含 `waiting|active|needs_check`。
 - 准备操作可附带 `download_progress`。字段为 `source`、`component`、`state`、`downloaded_bytes`、`total_bytes`。兼容宿主允许缺少该对象。
 - 管理员分页读取 `GET /admin/runtime/system-update/tui-receipts?after=<id>`，响应为 `{items,next}`。按账号和行提交 `POST /admin/runtime/system-update/tui-receipts/:account/:id`，正文为 `{"revision":"<列表中的修订摘要>"}`。
 
@@ -795,6 +796,9 @@ V2 工具结果由原账号进程接收。修改滚动更新、待回执核对�
 - 镜像传输按当前组件的压缩层累计，离线包按已读取的包字节计量。界面在总量可靠时显示当前组件的百分比。准备回执与当前操作、目标和目录清单匹配时，进度页直接显示「立即重启」。
 - 后台和「核对并恢复」使用同一归属、活动及修订校验。新 sender 可核对原主体和会话，旧 sender 使用原绑定的整体空闲证明。确认原进程退出后以条件写入保留防重放记录，区分等待结果与投递结果未知。
 - 滚动更新保留原账号环境。新版网关可关闭无关推理并保护在途 V2 工具交接。旧网关已有待回执时，刷新后的固定宿主等待同代真实活动排空，再执行双库快照和切换。后台账号等待工具时携带 `wait_reason=tui_receipt`。
+- Ed25519 平台发行锁定原始清单字节。准备及安装验证实际选定账号镜像的内核 ZIP 字节、清单和内置直发插件。控制单独换版时，复用账号镜像的配置摘要约束其制品标签。历史无制品标签的镜像沿原组合兼容。
+- 固定更新器和 SSH 同用已核验镜像内的维护入口。每个节点的目录、锁和操作记录分别保存。滚动更新先登记包，原 sender 实际退场后激活。SSH 节点排空后在候选账号角色启动前激活。切回旧控制端时，先由具备 `vibebench.tui-kernel-rollout=1` 的控制端收口节点选择。首次升级失败时，候选控制端使用同代 `restore` 的 `tui_kernel_only=true` 收到回执后再恢复旧控制端。
+- 已有固定宿主按首次接入 SOP 刷新源码。安装器交付 `tui_kernel_catalog.py`、`tui_kernel_delivery.py`、`tui_kernel_update.py`，从原更新入口继续后续换版。
 
 ### 4. Validation & Error Matrix
 
@@ -802,6 +806,9 @@ V2 工具结果由原账号进程接收。修改滚动更新、待回执核对�
 | --- | --- |
 | 回执修订、目标或清单摘要变化 | 返回冲突并刷新候选 |
 | 已下载的镜像、清单或项目库失效 | 安装前返回重下载提示 |
+| 配套包声明、摘要或直发插件不符 | 准备失败，现有活动内核继续服务 |
+| 活动选择或修订已由管理员改变 | 原作业移至待核对，保留管理员选择 |
+| 复用账号镜像的全量换版仍有上一作业原 sender | 原版恢复准入，上一作业继续收尾 |
 | 原镜像、账号、角色或环境代次不匹配 | 隔离该账号并展示待核对 |
 | 账号仍有独立工作或租约 | 该账号等待空闲，其余事项继续 |
 | 已恢复接单后执行器中断 | 续接已生效发行的后台事项并保护后来业务写入 |
@@ -817,6 +824,7 @@ V2 工具结果由原账号进程接收。修改滚动更新、待回执核对�
 - 错误用法。用最近一次下载回执替换其他目标的回执。正确处理。安装请求携带该目标与清单摘要对应的准备操作 UUID。
 - 例如，两个镜像层下载到约三分之一时，进度页显示字节及 33%。下载结束后仍须完成本地校验才能重启。把解包大小当网络传输分母会使百分比失真。
 - 同账号 A 的原进程已退出，B 仍在等待工具。支持逐会话核对时，只关闭 A。B 可在原网关被替换后继续交还结果。失联的探测只说明当前联系中断，恢复联系后重新核对。
+- 两个节点可从不同的原摘要升级到同一配套摘要，再在回退时读回各自选择。选择配套制品时以实际账号组件为准。只按目标控制组件发行查找内核会误选控制单独换版下载的包。
 
 ### 6. Tests Required
 
@@ -825,6 +833,7 @@ V2 工具结果由原账号进程接收。修改滚动更新、待回执核对�
 - `verify_system_update.py --fast-transition` 覆盖旧账号请求、后台延迟、失败重试、运行环境代次、SSH 节点独立换版和中断恢复。`verify_system_update_browser.py` 覆盖下载后刷新、重启确认、恢复接单和单账号重试。
 - `FLOWER_TEST_LOCAL_DOCKER=1` 启用 `test_system_host` 的回环仓库用例。核对实际下载字节、离线包切换和缓存；浏览器验证同页重启、回执不匹配、重开以及双击幂等。
 - `recovered_receipt_preserves_original_identity_and_blocks_replay` 核对终态及迟到回执。`source_status_returns_exact_receipt_idle_independently` 核对逐会话证明。浏览器用例验证单条恢复、失联提示及对应账号续办。
+- `test_tui_kernel_delivery`、`test_cluster_synchronization` 和 `test_system_updater` 核对坏包、激活时序、原作业重试和回退。签名隔离演练须分别读回中央和 SSH 的安装前、激活后及回退摘要，再用已激活内核检查官方 CLI 的公开首轮与工具续轮各一次投递。
 
 ## Scenario: 候选项目库准备与控制端验收
 

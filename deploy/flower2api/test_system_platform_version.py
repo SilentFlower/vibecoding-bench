@@ -1,5 +1,6 @@
 """语义版本元数据、历史兼容及正式发布递增合同。"""
 import copy
+import hashlib
 import json
 import sys
 import tempfile
@@ -12,6 +13,8 @@ from source_layout import source_path
 
 sys.path.insert(0, str(source_path(Path(__file__).resolve().parents[2], 'orchestrator')))
 from platform_version import ensure_forward_version, read_version, signed_changes, version_from_changes
+from tui_kernel_catalog import ABI
+from tui_kernel_update import KERNEL_LABEL
 import manage
 
 
@@ -81,14 +84,26 @@ class PlatformVersionTests(unittest.TestCase):
                     self.assertEqual((paired / 'tui_source.py').read_bytes(),
                         (snapshot / 'images/account/tui_source.py').read_bytes())
                     self.assertIn('tui_session.py', json.loads((paired / 'manifest.json').read_bytes())['files'])
+                    package = (paired.parent / 'tui-release-kernel.zip').read_bytes()
+                    kernel = {'abi': ABI, 'manifest_sha256': hashlib.sha256((paired / 'manifest.json').read_bytes()).hexdigest(),
+                        'size': len(package), 'sha256': hashlib.sha256(package).hexdigest()}
+                    if arguments[arguments.index('--target') + 1] == 'account':
+                        label = next(item for item in arguments if item.startswith(KERNEL_LABEL + '='))
+                        self.assertEqual(json.loads(label.split('=', 1)[1]), kernel)
                     seen.append({'version': json.loads((snapshot / 'runtime-build/platform-version.json').read_text()),
                         'metadata': read_version(snapshot / 'deploy/v3/platform-release.json')['version'],
                         'frontend': (snapshot / 'cc2api/web/index.html').read_bytes(),
                         'backend': (snapshot / 'cc2api/src/main.rs').read_bytes(), 'arguments': arguments})
+                    seen[-1]['kernel'] = kernel
                     return ''
                 if arguments[:3] == ('docker', 'image', 'inspect'):
+                    labels = {'vibebench.tui-kernel-abi': ABI}
+                    for argument in seen[-1]['arguments']:
+                        if argument.startswith(KERNEL_LABEL + '='):
+                            key, value = argument.split('=', 1)
+                            labels[key] = value
                     return json.dumps([{'Id': 'sha256:' + 'a' * 64, 'Size': 123,
-                        'Os': 'linux', 'Architecture': 'amd64', 'Config': {'Labels': {}}}])
+                        'Os': 'linux', 'Architecture': 'amd64', 'Config': {'Labels': labels}}])
                 raise AssertionError('合成夹具出现非预期命令')
 
             manifests = []
@@ -115,6 +130,7 @@ class PlatformVersionTests(unittest.TestCase):
             self.assertTrue(all(not any('VITE_PLATFORM_VERSION' in argument for argument in value['arguments']) for value in seen))
             self.assertNotEqual(manifests[0]['source_content_sha256'], manifests[1]['source_content_sha256'])
             self.assertEqual(manifests[1]['source_content_sha256'], manifests[2]['source_content_sha256'])
+            self.assertEqual(manifests[2]['images']['account']['tui_kernel'], seen[-1]['kernel'])
             compiler, control, account = (entry['arguments'] for entry in seen[-3:])
             self.assertEqual([arguments[arguments.index('--target') + 1] for arguments in (compiler, control, account)],
                 ['compiled-artifacts', 'control', 'account'])

@@ -149,6 +149,14 @@ async def main():
         await expect(dialog.locator('.account-auth-fields')).not_to_have_attribute('open', '')
         for label in ['Billing 模式', '允许 1M 上下文的模型', '自动遥测']:
             await expect(dialog.get_by_text(label, exact=True)).to_have_count(0)
+        policy = dialog.get_by_role('combobox', name='客户端系统提示词')
+        await policy.click()
+        await page.get_by_role('option', name='放入用户提醒', exact=True).click()
+        await dialog.get_by_role('button', name='保存修改', exact=True).click()
+        await expect(dialog).to_have_count(0)
+        assert fixture.writes[-1]['body'] == {'client_system_prompt_policy': 'user_reminder'}
+        await card.get_by_role('button', name='编辑', exact=True).click()
+        await expect(policy).to_contain_text('放入用户提醒')
         before_edit = len(fixture.writes)
         await dialog.get_by_role('spinbutton', name='并发上限', exact=True).fill('')
         await dialog.get_by_role('button', name='保存修改', exact=True).click()
@@ -252,7 +260,7 @@ async def main():
                 await page.get_by_role('link', name='账号', exact=True).click()
         assert not errors, errors
         assert set(fixture.external) <= {'fonts.googleapis.com', 'cdn.jsdelivr.net'}, fixture.external
-        result = dict(passed=True, checks=['全部字段与增量保存', '数字空值校验', '取消零写入', '代理脱敏', '完整费用气泡', '三个额度窗口', '启停用量测试删除', '分页', 'OAuth类型', '品牌更新与折叠持久化', '1440/720/390px', '活动滚动条与移动导航'], errors=errors, blocked_static_hosts=sorted(set(fixture.external)), real_model_requests=0)
+        result = dict(passed=True, checks=['全部字段与增量保存', '原生 V1 用户提醒保存与回显', '数字空值校验', '取消零写入', '代理脱敏', '完整费用气泡', '三个额度窗口', '启停用量测试删除', '分页', 'OAuth类型', '品牌更新与折叠持久化', '1440/720/390px', '活动滚动条与移动导航'], errors=errors, blocked_static_hosts=sorted(set(fixture.external)), real_model_requests=0)
         (out/'verification.json').write_text(json.dumps(result, ensure_ascii=False, indent=2))
         print(json.dumps(result, ensure_ascii=False))
         await browser.close()

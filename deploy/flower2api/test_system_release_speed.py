@@ -52,12 +52,14 @@ class ReleaseSpeedTests(unittest.TestCase):
         """宿主权限、两路发现模式与额外校验模块全部保留。:return: None。"""
         commands = suite_commands('/synthetic/python')
         self.assertEqual(['sudo', '/synthetic/python'], commands['host'][:2])
+        self.assertEqual(['sudo', '/usr/bin/python3'], commands['tui-kernel'][:2])
         self.assertIn('test_system*.py', commands['host'])
+        self.assertIn('test_tui_kernel_delivery.py', commands['tui-kernel'])
         self.assertIn('test_system_update*.py', commands['orchestrator'])
         self.assertEqual(commands['publication'][3:], ['test_publication', 'test_database_definitions',
             'test_database_migrations', 'test_database_compatibility', 'test_source_layout',
             'test_legacy_packages', 'test_scratchpad_update_compatibility', 'test_agy_supervisor',
-            'test_agy_artifact', 'test_agy_images'])
+            'test_agy_artifact', 'test_agy_images', 'test_cluster_system_update', 'test_cluster_synchronization'])
 
 
 if __name__ == '__main__':

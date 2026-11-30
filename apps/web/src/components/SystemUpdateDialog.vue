@@ -109,7 +109,8 @@ const progressRestart = computed(() => {
 const cancelAllowed = computed(() => !!status.value?.busy && ['preparing', 'draining'].includes(progress.value?.phase ?? ''));
 const recoveryAllowed = computed(() => ['reconcile', 'succeeded_cleanup_pending'].includes(progress.value?.phase ?? ''));
 const rollout = computed(() => status.value?.account_rollout ?? null);
-const rolloutActive = computed(() => !!rollout.value?.accounts.some(item => item.state === 'queued' || item.state === 'updating'));
+const rolloutActive = computed(() => rollout.value?.tui_kernel === 'waiting'
+  || !!rollout.value?.accounts.some(item => item.state === 'queued' || item.state === 'updating'));
 const mainView = computed<View>(() => {
   // 维护中与需要恢复的操作先于发布说明呈现；本次看着结束的操作停在结局。没有操作记录时只能显示概览。
   if (!progress.value) return 'overview';
@@ -634,6 +635,8 @@ onUnmounted(() => { alive = false; clearTimeout(timer); controller?.abort(); rec
       <!-- 账号后台更新：已生效版本的账号逐个后台更新，概览与进度两个主视图都在末尾显示。 -->
       <section v-if="rollout?.accounts.length && (view === 'overview' || view === 'progress')" class="su-section su-rollout" aria-label="账号后台更新">
         <div class="su-head"><h4><Users />账号后台更新</h4><span class="su-meta">{{ releaseLabel(rollout.target_release) }} 已生效</span></div>
+        <p v-if="rollout.tui_kernel === 'waiting'" class="su-meta">原账号收尾后自动激活 V2 配套内核。</p>
+        <p v-else-if="rollout.tui_kernel === 'active'" class="su-meta">V2 配套内核已激活。</p>
         <ul class="su-rollout-list">
           <li v-for="item in rollout.accounts" :key="item.environment_id" :data-rollout-state="item.state">
             <div><b>{{ item.name }}</b><p v-if="item.error">{{ item.error }}</p></div>

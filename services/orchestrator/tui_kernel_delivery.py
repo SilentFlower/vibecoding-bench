@@ -120,19 +120,23 @@ def install_tui_kernel(package: bytes, expected: str, *, root: Path | None = Non
     contents = _archive_files(package, expected)
     # 完整性检查在锁外完成，只序列化目录发布和版本登记。
     with catalog._locked(root) as directory:
-        try:
-            versions = catalog.available(root)
-        except FileNotFoundError:
-            if (root / "selection.json").exists():
-                raise ValueError("V2 内核版本目录丢失，已有选择需要恢复") from None
-            versions = {"abi": catalog.ABI, "default": expected, "versions": []}
-        bundles = root / "bundles"
-        bundles.mkdir(mode=0o755, exist_ok=True)
-        catalog._trusted(bundles, True)
-        # 节点代理运行于 umask 077，账号 worker 需要从只读挂载穿过 bundles。
-        bundles.chmod(0o755)
-        destination = _publish_bundle(bundles, expected, contents)
-        if expected not in versions["versions"]:
-            atomic_json(root / "catalog.json", {**versions, "versions": [*versions["versions"], expected]}, mode=0o644)
-        os.fsync(directory)
-        return destination
+        return _install_verified(root, directory, expected, contents)
+
+
+def _install_verified(root, directory, expected, contents, retained=()):
+    try:
+        versions = catalog.available(root)
+    except FileNotFoundError:
+        if (root / "selection.json").exists():
+            raise ValueError("V2 内核版本目录丢失，已有选择需要恢复") from None
+        versions = {"abi": catalog.ABI, "default": expected, "versions": [v for v in retained if v != expected]}
+    bundles = root / "bundles"
+    bundles.mkdir(mode=0o755, exist_ok=True)
+    catalog._trusted(bundles, True)
+    # 节点代理运行于 umask 077，账号 worker 需要从只读挂载穿过 bundles。
+    bundles.chmod(0o755)
+    destination = _publish_bundle(bundles, expected, contents)
+    if expected not in versions["versions"]:
+        atomic_json(root / "catalog.json", {**versions, "versions": [*versions["versions"], expected]}, mode=0o644)
+    os.fsync(directory)
+    return destination

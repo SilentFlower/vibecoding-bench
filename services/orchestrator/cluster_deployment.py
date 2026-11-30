@@ -257,19 +257,19 @@ class NodeDeployment:
         self.control_image, self.account_image = control_image, account_image
         self.account_release = account_release
 
-    def prefetch_images(self, node) -> tuple[str, Image]:
-        """核对并预取同批镜像。:param node: 已由节点作业核对的连接。:return: 账号批次和实际控制镜像。"""
+    def prefetch_images(self, node) -> tuple[str, Image, Image]:
+        """核对并预取同批镜像。:param node: 已由节点作业核对的连接。:return: 账号批次及实际控制、账号镜像。"""
         account_release = self.account_release or os.environ.get('V3_ACCOUNT_RELEASE') or self.release
         # 导入解包可能超过日常控制请求期限，使用独立客户端。
         transfer = DockerClient(base_url='unix://' + str(node.docker_socket()), version='auto', timeout=600)
         try:
             control = self._ensure_image(transfer, self.control_image, 'control', self.release)
-            self._ensure_image(transfer, self.account_image, 'account', account_release)
-            return account_release, control
+            account = self._ensure_image(transfer, self.account_image, 'account', account_release)
+            return account_release, control, account
         finally:
             transfer.close()
 
-    def prepare(self, node_id: int, revision: int, *, prefetched: tuple[str, Image] | None = None) -> dict:
+    def prepare(self, node_id: int, revision: int, *, prefetched: tuple[str, Image, Image] | None = None) -> dict:
         """检查平台后流式交付镜像并创建私有控制容器。
 
         :param node_id: 管理员指定的节点。
@@ -284,10 +284,12 @@ class NodeDeployment:
         config = NodeConfiguration.model_validate(json.loads(row['config_json']))
         node.observe()
         node.bootstrap(self.deployment)
-        account_release, control = prefetched or self.prefetch_images(node)
+        account_release, control, account = prefetched or self.prefetch_images(node)
         # 首次创建容器可能超过日常查询期限；安装使用独立客户端，不延长共享控制请求。
         remote = DockerClient(base_url='unix://' + str(node.docker_socket()), version='auto', timeout=120)
         try:
+            if remote.images.get(self.account_image).id != account.id:
+                raise ValueError('节点账号镜像在准备后发生变化')
             return self._prepare_control(remote, node, row, config, account_release, control)
         finally:
             remote.close()

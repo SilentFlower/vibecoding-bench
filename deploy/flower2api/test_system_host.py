@@ -30,6 +30,8 @@ from runtime_files import atomic_json, atomic_text
 from system_update_gate import read_gate
 from system_update_database import assert_quiescent, create_snapshot, restore_snapshot
 from runtime_names import account_container_prefix
+from tui_kernel_catalog import ABI
+from tui_kernel_update import KERNEL_LABEL, KERNEL_ROLLOUT_LABEL
 
 
 class DownloadProgressTests(unittest.TestCase):
@@ -185,15 +187,69 @@ class DownloadProgressTests(unittest.TestCase):
                 'deployment': 'synthetic'})
             entry = {'reference': 'fixture/release:v2', 'registry_digest': 'sha256:' + 'a' * 64,
                 'config_digest': 'sha256:' + 'b' * 64, 'unpacked_bytes': 30}
-            with patch.object(host, '_verify_build_manifests'), patch.object(host, '_load_release_bundle', side_effect=bundle), \
-                    patch.object(host, 'verify_images', side_effect=[{}, {'control': {'Id': 'synthetic'}}]), \
+            with patch.object(host, '_verify_build_manifests', return_value=None), patch.object(host, '_load_release_bundle', side_effect=bundle), \
+                    patch.object(host, 'verify_images', side_effect=[{}, {'control': {'Id': 'synthetic'}, 'account': {}}]), \
                     patch.object(host, '_project_library_binding', return_value=None), \
                     patch('system_update_host._check_local_reference'), patch('system_update_host.pull_image', side_effect=registry), \
                     patch.dict(os.environ, {'DOCKER_CONTEXT': '', 'DOCKER_HOST': 'unix:///fixture.sock'}):
-                host.prepare({'bundle': {'size': 30}}, {role: entry for role in ('control', 'account')}, root, readings.append)
+                host.prepare({'bundle': {'size': 30}, 'account': entry}, {role: entry for role in ('control', 'account')}, root, readings.append)
         self.assertEqual([('registry', 7, 20), ('bundle', 0, 30), ('bundle', 30, 30), ('bundle', 30, 30)],
             [(item['source'], item['downloaded_bytes'], item['total_bytes']) for item in readings])
         self.assertEqual('verifying', readings[-1]['state'])
+
+    def test_verify_uses_actual_selected_account_and_rejects_build_manifest_disagreement(self) -> None:
+        """联合签名绑定配套制品，控制独立更新读取复用账号镜像本身。@return 无。"""
+        identity = {'abi': ABI, 'manifest_sha256': 'a' * 64, 'sha256': 'b' * 64, 'size': 1024}
+        target = {'config_digest': 'sha256:' + 'c' * 64}
+        actual = {'Id': 'sha256:' + 'd' * 64, 'Config': {'Labels': {KERNEL_LABEL: json.dumps(identity),
+            'vibebench.tui-kernel-abi': ABI}}}
+        with tempfile.TemporaryDirectory() as folder:
+            host = HostDeployment({'state_root': folder, 'data_root': folder, 'env_file': folder + '/v3.env',
+                'deployment': 'synthetic'})
+            with patch.object(host, '_run_tui_kernel') as verify:
+                with self.assertRaisesRegex(ValueError, '签名构建清单'):
+                    host._verify_tui_kernel({'account': target}, {'account': target}, actual, None)
+                verify.assert_not_called()
+                host._verify_tui_kernel({'account': target}, {'account': target}, actual, identity)
+                verify.assert_called_once_with(actual['Id'], 'verify', {'kernel': identity})
+                verify.reset_mock()
+                host._verify_tui_kernel({'account': target}, {'account': {'config_digest': actual['Id']}}, actual, None)
+                verify.assert_called_once_with(actual['Id'], 'verify', {'kernel': identity})
+
+    def test_legacy_control_rollback_fences_nodes_before_switching(self) -> None:
+        """旧控制端缺少内核维护能力时沿全量节点排空路径回退。@return 无。"""
+        identity = {'abi': ABI, 'manifest_sha256': 'a' * 64, 'sha256': 'b' * 64, 'size': 1024}
+        fast = {'vibebench.fast-system-update': '1'}
+        before = {'account': {'Id': 'before', 'Config': {'Labels': {**fast,
+            KERNEL_LABEL: json.dumps(identity), 'vibebench.tui-kernel-abi': ABI}}},
+            'control': {'Config': {'Labels': fast}}}
+        after = {'account': {'Id': 'after', 'Config': {'Labels': fast}},
+            'control': {'Config': {'Labels': dict(fast)}}}
+        selection = {'selection': {}}
+        with tempfile.TemporaryDirectory() as folder:
+            host = HostDeployment({'state_root': folder, 'data_root': folder, 'env_file': folder + '/v3.env',
+                'deployment': 'synthetic'})
+            with patch.object(host, 'verify_images', side_effect=[before, after, before, after]), \
+                    patch.object(host, 'request', return_value={'inference_cutover': True}) as status:
+                self.assertFalse(host.fast_transition(selection, selection))
+                status.assert_not_called()
+                after['control']['Config']['Labels'][KERNEL_ROLLOUT_LABEL] = '1'
+                self.assertTrue(host.fast_transition(selection, selection))
+
+    def test_candidate_restores_frozen_node_kernels_before_legacy_restore(self) -> None:
+        """首次升级的节点内核恢复只等待原节点的精确回执。@return 无。"""
+        with tempfile.TemporaryDirectory() as folder:
+            host = HostDeployment({'state_root': folder, 'data_root': folder, 'env_file': folder + '/v3.env',
+                'deployment': 'synthetic'})
+            operation = {'operation_id': 'a' * 32, 'epoch': 'b' * 32, 'before': {'nodes': [{'id': 2}]}}
+            status = {'nodes': [{'node_id': 2, 'phase': 'platform_restoring', 'running': False,
+                'tui_kernel_restored': True}, {'node_id': 3, 'phase': 'preparing', 'running': True}]}
+            with patch.object(host, 'request', side_effect=[{}, status]) as request:
+                host.restore_nodes(operation, lambda: None, tui_kernel_only=True)
+            sent = request.call_args_list[0].args[2]
+            self.assertEqual(sent, {'operation_id': operation['operation_id'], 'epoch': operation['epoch'],
+                'action': 'restore', 'preserve_data': False, 'tui_kernel_only': True})
+            self.assertEqual(operation['cluster_nodes'], {'phase': 'restored', 'nodes': status['nodes'][:1]})
 
     @unittest.skipUnless(os.environ.get('FLOWER_TEST_LOCAL_DOCKER') == '1', '需要可访问本机回环仓库的 Docker Engine')
     def test_real_docker_pulls_from_loopback_registry(self) -> None:

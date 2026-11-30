@@ -72,6 +72,10 @@ class FakeDeployment:
         """模拟环境收口。:param args: 原操作和回调。@return None。"""
         self.calls.append('environments')
 
+    def plan_tui_kernel(self, *args):
+        """模拟历史账号镜像。@param args 原作业。@return 无配套内核变更。"""
+        return None
+
     def health(self, *args):
         """模拟验收失败。:param args: 原操作及目标。@return None。"""
         self.calls.append('health')
@@ -314,6 +318,114 @@ class SystemUpdaterTests(unittest.TestCase):
             worker.join(10)
         self.assertEqual([item['state'] for item in self.engine.status()['account_rollout']['accounts']], ['updated', 'needs_check', 'updated'])
         self.assertEqual(attempts, ['a', 'b', 'c', 'a'])
+
+    def test_paired_kernel_waits_for_last_sender_and_resumes_through_account_retry(self) -> None:
+        """通过原入口先登记制品，再等实际 sender 完成换版并按原操作续办。@return 无。"""
+        self.backend.fast_transition = self.backend.supports_local_rollout = lambda *_: True
+        self.backend.cancel_inference = lambda *_: False
+        self.backend.capture = lambda *_, **__: {'controls': {}, 'environments': [], 'metadata': {}}
+        self.backend.stage_local_rollout = lambda *_: {'original': {
+            'environment_id': 'original', 'name': '原账号', 'generation': 1, 'state': 'queued'}}
+        self.backend.plan_tui_kernel = lambda operation: {'image': 'image', 'request': {
+            'operation': operation['operation_id'], 'kernel': {'manifest_sha256': 'b' * 64}}}
+        old_active = True
+        self.backend.rollout_environment = lambda _, item: {'environment_id': item['environment_id'],
+            'state': 'stopped' if old_active else 'updated'}
+        self.backend.tui_kernel_rollout_blockers = lambda _: ['original'] if old_active else []
+
+        def update(plan, action):
+            self.backend.calls.append(action)
+            self.assertEqual(plan['request']['operation'], request['operation_id'])
+            self.assertEqual(self.backend.blocked, action == 'stage')
+            return {'selection': {'active': ('a' if action == 'stage' else 'b') * 64}}
+
+        self.backend.update_tui_kernel = update
+        request = self.request()
+        self.engine.submit('install', request)
+        self.join()
+        worker = self.engine.rollout_worker
+        if worker:
+            worker.join(10)
+        status = self.engine.status()
+        self.assertEqual(status['account_rollout']['tui_kernel'], 'needs_check')
+        self.assertEqual(status['account_rollout']['accounts'][0]['state'], 'needs_check')
+        self.assertLess(self.backend.calls.index('stage'), self.backend.calls.index('release'))
+        self.assertNotIn('apply', self.backend.calls)
+        self.engine = SystemUpdater(self.policy, self.backend)
+        self.engine.resume()
+        old_active = False
+        self.engine.retry_account(request['operation_id'],
+            {'expected_revision': status['revision'], 'environment_id': 'original'})
+        worker = self.engine.rollout_worker
+        if worker:
+            worker.join(10)
+        self.assertEqual(self.engine.status()['account_rollout']['tui_kernel'], 'active')
+        self.assertEqual(self.backend.calls.count('apply'), 1)
+
+    def test_control_only_rollout_continues_pending_kernel_for_the_same_account_image(self) -> None:
+        """控制再次换版后沿用同一账号镜像及尚未完成的内核作业。@return 无。"""
+        self._continue_pending_kernel_with_new_control(fast=True)
+
+    def test_full_control_switch_waits_for_old_sender_and_keeps_pending_kernel(self) -> None:
+        """全量换版等原发送器退场，随后沿原内核操作激活。@return 无。"""
+        self._continue_pending_kernel_with_new_control(fast=False)
+
+    def _continue_pending_kernel_with_new_control(self, *, fast: bool) -> None:
+        self.backend.fast_transition = self.backend.supports_local_rollout = lambda *_: True
+        self.backend.cancel_inference = lambda *_: False
+        self.backend.capture = lambda *_, **__: {'controls': {}, 'environments': [], 'metadata': {}}
+        self.backend.stage_local_rollout = lambda *_: {'original': {
+            'environment_id': 'original', 'name': '原账号', 'generation': 1, 'state': 'queued'}}
+        self.backend.plan_tui_kernel = lambda operation: {'image': 'account', 'request': {
+            'operation': operation['operation_id'], 'kernel': {'manifest_sha256': 'a' * 64}}}
+        self.backend.rollout_environment = lambda *_: {'environment_id': 'original', 'state': 'waiting'}
+        self.backend.tui_kernel_rollout_blockers = lambda _: []
+        actions = []
+
+        def update(plan, action):
+            actions.append((plan['request']['operation'], action))
+            return {'selection': {'active': 'a' * 64}}
+
+        self.backend.update_tui_kernel = update
+        first = self.request()
+        with patch('system_updater.account_rebuild_required', return_value=True):
+            self.engine.submit('install', first)
+        self.join()
+        worker = self.engine.rollout_worker
+        if worker:
+            worker.join(10)
+        self.assertEqual(self.engine.status()['account_rollout']['tui_kernel'], 'waiting')
+
+        self.fixture.build['release'] = 'ci-125-1'
+        for role, entry in self.fixture.build['images'].items():
+            entry['reference'] = f'ghcr.io/silentflower/vibebench-v3-{role}:v3-ci-125-1'
+        self.fixture.manifest.write_text(json.dumps(self.fixture.build))
+        folder = self.root / 'releases/system-ci-125-1'
+        next_release = create_release(self.fixture.manifest, self.fixture.policy, folder, self.fixture.key, [12, 1], '控制换版')
+        self.engine.state['catalog'] = create_index(folder / 'system-release.json', None,
+            self.fixture.root / 'next-catalog.json', self.fixture.key)
+        self.backend.plan_tui_kernel = lambda _: None
+        if not fast:
+            self.backend.fast_transition = lambda *_: False
+            self.backend.tui_kernel_rollout_blockers = lambda _: ['original']
+            self.engine.submit('install', self.request(next_release))
+            blocked = self.join()
+            self.assertEqual(blocked['operation']['phase'], 'failed')
+            self.assertIn('仍有原 sender 运行', blocked['operation']['error'])
+            self.assertEqual(blocked['account_rollout']['tui_kernel'], 'waiting')
+            self.assertEqual(blocked['current_release'], self.target['release'])
+            self.backend.tui_kernel_rollout_blockers = lambda _: []
+        self.backend.rollout_environment = lambda *_: {'environment_id': 'original', 'state': 'updated'}
+        self.engine.submit('install', self.request(next_release))
+        self.join()
+        worker = self.engine.rollout_worker
+        if worker:
+            worker.join(10)
+        status = self.engine.status()
+        self.assertEqual(status['operation']['phase'], 'succeeded')
+        self.assertEqual(status['components']['account']['release'], self.target['account']['release'])
+        self.assertEqual(status['account_rollout'] and status['account_rollout']['tui_kernel'], 'active' if fast else None)
+        self.assertEqual(actions, [(first['operation_id'], 'stage'), (first['operation_id'], 'apply')])
 
     def test_tui_account_retries_after_restart_without_queueing_other_failures(self) -> None:
         """等回执的账号在底座重启后续办，已完成和待人工核对的账号保留状态。@return 无。"""

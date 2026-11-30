@@ -14,18 +14,19 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def suite_commands(python: str) -> dict[str, list[str]]:
-    """列出发行原有的三组完整校验，宿主快照保持 root 权限。
+    """列出发行校验，宿主快照和节点制品目录按实际权限运行。
 
     :param python: 已安装项目依赖的 Python 解释器。
-    :return: 三组独立进程命令。
+    :return: 各组独立进程命令。
     """
     return {
         'host': ['sudo', python, '-m', 'unittest', 'discover', '-s', 'deploy/flower2api', '-p', 'test_system*.py'],
+        'tui-kernel': ['sudo', '/usr/bin/python3', '-m', 'unittest', 'discover', '-s', 'deploy/flower2api', '-p', 'test_tui_kernel_delivery.py'],
         'orchestrator': [python, '-m', 'unittest', 'discover', '-s', 'services/orchestrator', '-p', 'test_system_update*.py'],
         'publication': [python, '-m', 'unittest', 'test_publication', 'test_database_definitions',
             'test_database_migrations', 'test_database_compatibility', 'test_source_layout',
             'test_legacy_packages', 'test_scratchpad_update_compatibility', 'test_agy_supervisor',
-            'test_agy_artifact', 'test_agy_images'],
+            'test_agy_artifact', 'test_agy_images', 'test_cluster_system_update', 'test_cluster_synchronization'],
     }
 
 

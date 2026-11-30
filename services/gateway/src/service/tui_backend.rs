@@ -9,7 +9,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval};
 use tracing::{debug, warn};
 
 use crate::error::AppError;
-use crate::model::account::{Account, AccountStatus, TuiSystemPromptPolicy};
+use crate::model::account::{Account, AccountStatus};
 use crate::service::account::{AccountQueue, AccountService};
 use crate::service::diagnostics::tui_admission_rejected;
 use crate::service::runtime_bridge::{account_config_permit, account_route_config_permit};
@@ -331,11 +331,7 @@ fn view(
 /// @param backend 当前生效的转发方式。@return 无。
 pub(crate) fn append_v1_system_prompt(value: &mut Value, account: &Account, backend: &str) {
     if backend == "native293" {
-        value["client_system_prompt_policy"] = json!(if account.ignore_client_system_prompt {
-            TuiSystemPromptPolicy::Ignore
-        } else {
-            TuiSystemPromptPolicy::Replace
-        });
+        value["client_system_prompt_policy"] = json!(account.effective_native_system_prompt_policy());
     } else if let Some(fields) = value.as_object_mut() {
         fields.remove("client_system_prompt_policy");
     }

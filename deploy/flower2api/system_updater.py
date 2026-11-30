@@ -85,6 +85,7 @@ class SystemUpdater:
         self.worker = None
         self.rollout_worker = None
         self.rollout_retry = None
+        self.activating_tui_kernel = False
         self.checking = False
         self._verified = {}
         self.state = strict_json(safe_read(self.root / 'state.json', STATE_LIMIT, private=True), STATE_LIMIT)
@@ -270,8 +271,29 @@ class SystemUpdater:
         operation = self._current_rollout()
         if not operation or not operation.get('admission_reopened_at'):
             return None
-        return {'operation_id': operation['operation_id'], 'target_release': operation['target_release'],
+        result = {'operation_id': operation['operation_id'], 'target_release': operation['target_release'],
             'accounts': list(operation['account_rollout'].values())}
+        kernel = operation.get('tui_kernel')
+        if kernel:
+            result['tui_kernel'] = ('active' if 'applied' in kernel else
+                'needs_check' if kernel.get('error') else 'waiting')
+        return result
+
+    @staticmethod
+    def _kernel_rollout_ready(operation: dict) -> bool:
+        kernel = operation.get('tui_kernel')
+        return bool(kernel and 'applied' not in kernel and all(item['state'] in ('updated', 'stopped')
+            for item in operation['account_rollout'].values()))
+
+    def _pending_tui_kernel(self, selected: dict) -> dict | None:
+        with self.lock:
+            previous = self._current_rollout()
+            if previous and previous['selected']['selection']['account'] == selected['selection']['account']:
+                kernel = previous.get('tui_kernel')
+                if kernel and 'applied' not in kernel:
+                    # 仅更换控制镜像时，沿用原账号制品作业及已冻结的活动选择。
+                    return {key: value for key, value in kernel.items() if key != 'error'} | {'inherited': True}
+        return None
 
     def _start_rollout(self) -> None:
         with self.lock:
@@ -281,7 +303,8 @@ class SystemUpdater:
             if not operation or not operation.get('admission_reopened_at'):
                 return
             accounts = operation['account_rollout'].values()
-            if any(item['state'] in ('queued', 'updating') for item in accounts):
+            if (any(item['state'] in ('queued', 'updating') for item in accounts)
+                    or self._kernel_rollout_ready(operation)):
                 self.rollout_worker = threading.Thread(target=self._run_rollout, daemon=True, name='v3-update-account-rollout')
                 self.rollout_worker.start()
             elif self.rollout_retry is None and any(self._waiting_for_tui(item) for item in accounts):
@@ -320,10 +343,17 @@ class SystemUpdater:
                     item = next((value for value in operation['account_rollout'].values()
                         if value['state'] in ('queued', 'updating')), None)
                     if item is None:
-                        completed = True
-                        return
-                    item.update(state='updating', error=None)
-                    self._record(operation)
+                        if not self._kernel_rollout_ready(operation):
+                            completed = True
+                            return
+                        self.activating_tui_kernel = True
+                    else:
+                        item.update(state='updating', error=None)
+                        self._record(operation)
+                if item is None:
+                    self._activate_rolled_out_kernel(operation)
+                    completed = True
+                    return
                 wait_reason = None
                 try:
                     result = self.backend.rollout_environment(operation, item)
@@ -342,9 +372,27 @@ class SystemUpdater:
                         self._record(current)
         finally:
             with self.lock:
+                self.activating_tui_kernel = False
                 self.rollout_worker = None
                 if completed:
                     self._start_rollout()
+
+    def _activate_rolled_out_kernel(self, operation: dict) -> None:
+        kernel = operation['tui_kernel']
+        accounts = operation['account_rollout']
+        retry = next((item for item in accounts.values() if item['state'] == 'stopped'), None)
+        try:
+            remaining = self.backend.tui_kernel_rollout_blockers(kernel)
+            if remaining:
+                retry = next((accounts[key] for key in remaining if key in accounts), retry)
+                raise ValueError('原账号 sender 仍在运行，待停止或换版后重试 V2 内核激活')
+            kernel['applied'] = self.backend.update_tui_kernel(kernel, 'apply')['selection']
+            kernel.pop('error', None)
+        except Exception as error:
+            # 沿用账号重试入口。已完成的重建按原代次核验回执后可继续激活。
+            kernel['error'] = str(error) if isinstance(error, (ValueError, TimeoutError)) else 'V2 内核激活待核对'
+            (retry or next(iter(accounts.values()))).update(state='needs_check', error=kernel['error'])
+        self._record(operation)
 
     def retry_account(self, identifier: str, body: dict) -> dict:
         """重试已生效版本下的单个环境。@param identifier 原更新操作。@param body 当前修订和环境 ID。@return 后台状态。"""
@@ -467,7 +515,8 @@ class SystemUpdater:
                 if previous.get('completion_revision') and previous['completion_revision'] != self.state['revision']:
                     raise UpdateConflict('旧操作后现场版本已经变化')
                 return self._public_operation(previous)
-            if self.state.get('active_operation') or body['expected_revision'] != self.state['revision']:
+            if (self.state.get('active_operation') or self.activating_tui_kernel
+                    or body['expected_revision'] != self.state['revision']):
                 raise UpdateConflict('平台现场版本已经变化，请刷新后确认')
             if action != 'rollback':
                 catalog = validate_index(self.state.get('catalog', {}))
@@ -562,6 +611,7 @@ class SystemUpdater:
                 operation['fast_transition'] = rolling
                 self._finish(operation, 'prepared')
                 return
+            inherited_kernel = self._pending_tui_kernel(selected)
             descriptor = acquire_storage_lock(Path(self.policy['data_root']))
             operation['fast_transition'] = fast
             operation['rolling_accounts'] = rolling and operation['action'] == 'install'
@@ -596,6 +646,10 @@ class SystemUpdater:
             if settled.get('stopped_gate_nodes', []) != operation['before'].get('stopped_gate_nodes', []):
                 raise ValueError('切换前历史环境的参与节点已变化')
             operation['before'] = settled
+            if (inherited_kernel and not operation['rolling_accounts']
+                    and self.backend.tui_kernel_rollout_blockers(inherited_kernel)):
+                # 全量切换无法续接旧角色的后台归属，先让原作业完成，避免丢失待激活选择。
+                raise ValueError('上次账号更新仍有原 sender 运行，待原环境换版或停止后重试')
             prepare_nodes = getattr(self.backend, 'prepare_nodes', None)
             nodes = operation['before'].get('nodes', [])
             if fast and nodes:
@@ -623,6 +677,17 @@ class SystemUpdater:
                 self._phase(operation, 'switching')
             self.backend.switch(operation, selected)
             self._phase(operation, 'verifying')
+            kernel = self.backend.plan_tui_kernel(operation) or inherited_kernel
+            if kernel:
+                operation['tui_kernel'] = kernel
+                self._record(operation)
+                if operation['rolling_accounts'] and kernel['request']['kernel'] is not None:
+                    if not kernel.get('inherited'):
+                        kernel['staged'] = self.backend.update_tui_kernel(kernel, 'stage')['selection']
+                        self._record(operation)
+                else:
+                    kernel['applied'] = self.backend.update_tui_kernel(kernel, 'apply')['selection']
+                    self._record(operation)
             control_deadline = time.monotonic() + 180
             checks = self.backend.wait_controls(control_deadline, True) if fast else self.backend.wait_controls(control_deadline)
             if isinstance(checks, dict):
@@ -630,9 +695,13 @@ class SystemUpdater:
                 self._record(operation)
             resume_nodes = getattr(self.backend, 'resume_nodes', None)
             if not fast and resume_nodes is not None and nodes:
+                operation['node_resume_started'] = True
+                self._record(operation)
                 resume_nodes(operation, selected, lambda: self._record(operation))
             if operation['rolling_accounts']:
                 operation['account_rollout'] = self.backend.stage_local_rollout(operation, selected)
+                if kernel and 'applied' not in kernel and not operation['account_rollout']:
+                    kernel['applied'] = self.backend.update_tui_kernel(kernel, 'apply')['selection']
                 self._record(operation)
             else:
                 self.backend.update_environments(operation, selected, lambda: self._record(operation))

@@ -199,6 +199,9 @@ pub struct Account {
     /// 账号级覆盖：让当前内核生成默认系统提示词。
     #[serde(default, skip_serializing)]
     pub ignore_client_system_prompt: bool,
+    /// 原生 V1 选用用户提醒，独立于 V2 的提示词位置。
+    #[serde(default, skip_serializing)]
+    pub native_system_prompt_as_user_reminder: bool,
     /// 账号 V2 新进程的期望版本，实际运行版本由各次尝试报告。
     #[serde(default)]
     pub tui_cli_version: TuiCliVersion,
@@ -336,6 +339,17 @@ fn default_account_platform() -> String {
 }
 
 impl Account {
+    /// 读取原生 V1 的生效动作。@return 显式忽略优先，其余沿本 V1 选择。
+    pub(crate) fn effective_native_system_prompt_policy(&self) -> TuiSystemPromptPolicy {
+        if self.ignore_client_system_prompt {
+            TuiSystemPromptPolicy::Ignore
+        } else if self.native_system_prompt_as_user_reminder {
+            TuiSystemPromptPolicy::UserReminder
+        } else {
+            TuiSystemPromptPolicy::Replace
+        }
+    }
+
     /// 读取 V2 本轮的生效动作。@return 账号覆盖项优先于原有 V2 动作。
     pub(crate) fn effective_tui_system_prompt_policy(&self) -> TuiSystemPromptPolicy {
         if self.ignore_client_system_prompt {

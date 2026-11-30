@@ -121,6 +121,7 @@ LABEL vibebench.product="v3" vibebench.role="control" vibebench.release=$V3_RELE
     vibebench.system-update-protocol="1" \
     vibebench.fast-system-update="0" \
     vibebench.local-account-rollout="1" \
+    vibebench.tui-kernel-rollout="1" \
     vibebench.project-library-prepare="1" \
     vibebench.credential-ownership-protocol="1" \
     vibebench.isolation-version="2" \
@@ -165,6 +166,9 @@ COPY images/account/tui_*.py /opt/flower/tui/
 COPY images/account/tui-mod /opt/flower/tui/tui-mod
 COPY images/account/tui-direct-mod /opt/flower/tui/tui-direct-mod
 COPY runtime-build/tui-release-kernel/ /opt/flower/tui-release-kernel/
+COPY runtime-build/tui-release-kernel.zip /opt/flower/tui-release-kernel.zip
+COPY orchestrator/tui_kernel_update.py orchestrator/tui_kernel_delivery.py /opt/flower/tui/
+COPY orchestrator/system_update_contract.py orchestrator/runtime_names.py /opt/flower/tui/
 COPY orchestrator/tui_direct_version.py orchestrator/tui_kernel_catalog.py /opt/flower/tui/
 COPY --from=tui-guard-build /tui-guard /opt/flower/tui/tui-guard
 COPY --from=tui-guard-build /tui-connect.so /opt/flower/tui/tui-connect.so

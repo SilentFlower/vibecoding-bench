@@ -172,6 +172,15 @@
       "predecessor": 18,
       "rollback_mode": "compatible",
       "version": 19
+    },
+    {
+      "checksum": "f32ec72b6caad5bcec80c351a4f45f4176eeb7704d3bb147830f68227eaff8b7",
+      "engine": "sqlite",
+      "id": "gateway.native-system-reminder.20",
+      "kind": "schema",
+      "predecessor": 19,
+      "rollback_mode": "compatible",
+      "version": 20
     }
   ]
 }

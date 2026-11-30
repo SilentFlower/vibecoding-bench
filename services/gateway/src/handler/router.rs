@@ -1314,7 +1314,11 @@ async fn create_account(
         (
             "claude_code",
             "native293",
-            Some(ClientSystemPromptPolicy::Replace | ClientSystemPromptPolicy::Ignore),
+            Some(
+                ClientSystemPromptPolicy::Replace
+                    | ClientSystemPromptPolicy::Ignore
+                    | ClientSystemPromptPolicy::UserReminder,
+            ),
         )
         | (
             "claude_code",
@@ -1345,6 +1349,8 @@ async fn create_account(
             .unwrap_or(false),
         agy_system_prompt_as_user_reminder: agy_user_reminder,
         ignore_client_system_prompt: matches!(policy, Some(ClientSystemPromptPolicy::Ignore)),
+        native_system_prompt_as_user_reminder: backend == "native293"
+            && matches!(policy, Some(ClientSystemPromptPolicy::UserReminder)),
         tui_cli_version: req.tui_cli_version.unwrap_or_default(),
         tui_system_prompt_policy: Default::default(),
         agy_gif_frames_enabled: req.agy_gif_frames_enabled.unwrap_or_default(),
@@ -1629,7 +1635,9 @@ async fn update_account(
     if !existing.is_claude_code() && !existing.is_antigravity() {
         return Err(AppError::BadRequest("未知账号平台，请核对原记录".into()));
     }
-    if updates.get("ignore_client_system_prompt").is_some() {
+    if updates.get("ignore_client_system_prompt").is_some()
+        || updates.get("native_system_prompt_as_user_reminder").is_some()
+    {
         return Err(AppError::BadRequest(
             "请使用公开的客户端系统提示词动作".into(),
         ));
@@ -1696,10 +1704,21 @@ async fn update_account(
             "native293"
                 if matches!(
                     policy,
-                    TuiSystemPromptPolicy::Replace | TuiSystemPromptPolicy::Ignore
+                    TuiSystemPromptPolicy::Replace
+                        | TuiSystemPromptPolicy::Ignore
+                        | TuiSystemPromptPolicy::UserReminder
                 ) =>
             {
-                &["ignore_client_system_prompt"]
+                if existing.ignore_client_system_prompt {
+                    &["ignore_client_system_prompt"]
+                } else {
+                    existing.native_system_prompt_as_user_reminder =
+                        policy == TuiSystemPromptPolicy::UserReminder;
+                    &[
+                        "ignore_client_system_prompt",
+                        "native_system_prompt_as_user_reminder",
+                    ]
+                }
             }
             TUI_V2 => {
                 if policy != TuiSystemPromptPolicy::Append
@@ -4414,7 +4433,7 @@ mod tests {
         }
         let (status, _) = account_admin_json(
             &app, Method::POST, "/admin/accounts",
-            json!({"email":"cc-policy@example.invalid","setup_token":"synthetic","client_system_prompt_policy":"user_reminder"}),
+            json!({"email":"cc-policy@example.invalid","setup_token":"synthetic","client_system_prompt_policy":"independent"}),
         ).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
@@ -4434,7 +4453,7 @@ mod tests {
         assert_eq!(created["client_system_prompt_policy"], "replace");
         let id = created["id"].as_i64().unwrap();
         let path = format!("/admin/accounts/{id}");
-        for action in ["append", "user_reminder", "independent"] {
+        for action in ["append", "independent"] {
             let (status, _) = account_admin_json(
                 &app,
                 Method::PUT,
@@ -4448,11 +4467,21 @@ mod tests {
             &app,
             Method::PUT,
             &path,
+            json!({"client_system_prompt_policy":"user_reminder"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["client_system_prompt_policy"], "user_reminder");
+        let (status, saved) = account_admin_json(
+            &app,
+            Method::PUT,
+            &path,
             json!({"client_system_prompt_policy":"ignore"}),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(saved["client_system_prompt_policy"], "ignore");
+        assert!(service.get_account(id).await.unwrap().native_system_prompt_as_user_reminder);
         let (status, saved) =
             account_admin_json(&app, Method::PUT, &path, json!({"name":"已编辑的 V1"})).await;
         assert_eq!(status, StatusCode::OK);
@@ -4474,6 +4503,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(saved["client_system_prompt_policy"], "replace");
+        assert!(!service.get_account(id).await.unwrap().native_system_prompt_as_user_reminder);
         assert_eq!(
             service.get_account(id).await.unwrap().tui_system_prompt_policy,
             TuiSystemPromptPolicy::Append
@@ -4495,6 +4525,19 @@ mod tests {
                 .unwrap()
                 .ignore_client_system_prompt
         );
+        let (status, created) = account_admin_json(
+            &app,
+            Method::POST,
+            "/admin/accounts",
+            json!({"email":"native-reminder@example.invalid","setup_token":"synthetic","client_system_prompt_policy":"user_reminder"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(created["client_system_prompt_policy"], "user_reminder");
+        let path = format!("/admin/accounts/{}", created["id"].as_i64().unwrap());
+        let (status, detail) = account_admin_json(&app, Method::GET, &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["client_system_prompt_policy"], "user_reminder");
     }
 
     /// 已验证字段映射必须与精确版本绑定，旧请求观察继续兼容。

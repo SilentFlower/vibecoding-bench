@@ -15,6 +15,8 @@ from cluster_deployment import NodeImagePreparationError, node_container_name
 from cluster_nodes import NodeCreate
 from cluster_synchronization import NodeSynchronization, NodeSynchronizationWait
 from runtime_files import atomic_json
+from tui_kernel_catalog import ABI
+from tui_kernel_update import KERNEL_LABEL
 import test_cluster_nodes
 
 
@@ -61,6 +63,8 @@ class NodeSynchronizationTests(unittest.TestCase):
         self.remote.containers.run.side_effect=lambda *args,**kwargs:self.events.append('backup') or helper
         self.service.docker=Mock(return_value=self.remote)
         self.installer=Mock(release='new')
+        self.account_image = Mock(attrs={'Id': 'sha256:' + 'b' * 64, 'Config': {'Labels': {}}})
+        self.installer.prefetch_images.return_value = ('new-account', Mock(), self.account_image)
         self.installer.prepare.side_effect=lambda *args,**kwargs: self.events.append('install') or {'state':'prepared','release':'new','account_release':'new-account','protocol':1}
         context=patch('cluster_synchronization.DockerClient',return_value=self.remote)
         context.start();self.addCleanup(context.stop)
@@ -69,7 +73,7 @@ class NodeSynchronizationTests(unittest.TestCase):
 
     def test_old_running_control_is_stopped_and_replaced_in_place(self) -> None:
         """旧控制原地停止并换批，保留数据与接单偏好。:return: None。"""
-        images = ('new-account', Mock())
+        images = self.installer.prefetch_images.return_value
 
         def prefetch(node):
             """镜像预取时验证原组件尚未停止。:param node: 原节点。:return: 已核对镜像。"""
@@ -91,6 +95,103 @@ class NodeSynchronizationTests(unittest.TestCase):
         self.assertNotIn('backup', job)
         self.remote.containers.run.assert_not_called()
         self.assertTrue(self.service.store.get(self.row['id'])['enabled'])
+
+    def test_paired_kernel_is_verified_before_stop_and_restored_on_failure(self) -> None:
+        """配套账号内容在原节点预取，换版失败先恢复活动内核再启动原组件。@return 无。"""
+        old_id, old_kernel, new_kernel = 'sha256:' + 'a' * 64, 'c' * 64, 'd' * 64
+        identity = {'abi': ABI, 'manifest_sha256': new_kernel, 'sha256': 'e' * 64, 'size': 1024}
+        self.old.attrs['Config'] = {'Env': ['V3_ACCOUNT_IMAGE=old:account', 'V3_ACCOUNT_RELEASE=old-account']}
+        self.remote.images.get.return_value.attrs = {'Id': old_id, 'Config': {'Labels': {
+            'vibebench.product': 'v3', 'vibebench.role': 'account', 'vibebench.release': 'old-account'}}}
+        self.account_image.attrs['Config']['Labels'].update({KERNEL_LABEL: json.dumps(identity),
+            'vibebench.tui-kernel-abi': ABI})
+
+        def kernel(command, *, data, **options):
+            action = shlex.split(command)[-1]
+            self.events.append(action)
+            request = json.loads(data)
+            self.assertIn(self.account_image.attrs['Id'], shlex.split(command))
+            if action == 'verify':
+                self.assertEqual(request, {'kernel': identity})
+                self.assertNotIn('--volume', command)
+                return b'{"verified":true}'
+            self.assertIn(self.fixture.config['data_root'] + '/v2-kernels:/run/flower/v2-kernels:rw', command)
+            self.assertEqual(request['original_image'], old_id)
+            self.assertEqual(self.old.attrs['State']['Running'], False)
+            selected = new_kernel if action == 'apply' else old_kernel
+            return json.dumps({'selection': {'active': selected, 'previous': None, 'revision': 1}}).encode()
+
+        self.node._command = Mock(side_effect=kernel)
+        self.installer.prepare.side_effect = ValueError('合成控制启动故障')
+        with self.assertRaisesRegex(ValueError, '合成控制启动故障'):
+            self.sync.install(self.installer, self.row['id'], 1)
+        self.assertEqual(['verify', 'stop', 'rename', 'apply', 'restore', 'rename', 'start'], self.events)
+        saved = json.loads((self.node.private / 'maintenance/current.json').read_text())
+        self.assertEqual(saved['phase'], 'rolled_back')
+        self.assertEqual(saved['tui_kernel']['restored']['active'], old_kernel)
+
+    def test_platform_prepare_restores_legacy_kernel_before_old_control_takes_over(self) -> None:
+        """原控制端完成节点内核回退后才确认排空回执。@return 无。"""
+        carrier = 'sha256:' + 'a' * 64
+        identity = {'abi': ABI, 'manifest_sha256': 'b' * 64, 'sha256': 'c' * 64, 'size': 1024}
+        old_kernel = 'd' * 64
+        self.old.attrs['Config'] = {'Env': ['V3_ACCOUNT_IMAGE=old:account', 'V3_ACCOUNT_RELEASE=old-account']}
+        self.remote.images.get.return_value.attrs = {'Id': carrier, 'Config': {'Labels': {
+            'vibebench.product': 'v3', 'vibebench.role': 'account', 'vibebench.release': 'old-account',
+            KERNEL_LABEL: json.dumps(identity), 'vibebench.tui-kernel-abi': ABI}}}
+        journal = self.node.private / 'maintenance/current.json'
+        maintenance = {'operation_id': 'a' * 32, 'epoch': 'b' * 32}
+        gate = {**maintenance, 'phase': 'blocked', 'active': 0}
+        self.sync.gateway._request.return_value = gate
+
+        def apply(command, *, data, **options):
+            self.events.append('apply')
+            self.assertIn(carrier, shlex.split(command))
+            self.assertIsNone(json.loads(data)['kernel'])
+            current = json.loads(journal.read_text())
+            self.assertEqual(current['phase'], 'fenced')
+            self.assertTrue(current['tui_kernel']['started'])
+            self.assertFalse(self.old.attrs['State']['Running'])
+            return json.dumps({'selection': {'active': old_kernel, 'previous': identity['manifest_sha256'], 'revision': 2}}).encode()
+
+        self.node._command = Mock(side_effect=apply)
+        with patch('cluster_synchronization.UPDATE_GATE.state', return_value=gate):
+            result = self.sync.install(self.installer, self.row['id'], 1, maintenance=maintenance, stage_only=True)
+        self.assertEqual(result['phase'], 'waiting_for_platform')
+        self.assertEqual(self.events, ['stop', 'apply'])
+        recorded = json.loads(journal.read_text())
+        self.assertEqual(recorded['phase'], 'backed_up')
+        self.assertEqual(recorded['tui_kernel']['applied']['active'], old_kernel)
+        self.installer.prepare.assert_not_called()
+
+    def test_failed_first_upgrade_restores_kernel_before_legacy_control(self) -> None:
+        """首轮升级失败时，候选控制程序先恢复内核并留下可续接的节点回执。@return 无。"""
+        self.sync.install(self.installer, self.row['id'], 1)
+        journal = self.node.private / 'maintenance/current.json'
+        job = json.loads(journal.read_text())
+        job.update(platform_operation='a' * 32, platform_epoch='b' * 32,
+            tui_kernel={'started': True, 'image': 'fixture'})
+        atomic_json(journal, job)
+        gate = {'operation_id': job['platform_operation'], 'epoch': job['platform_epoch'], 'phase': 'blocked', 'active': 0}
+        self.sync.gateway._request.return_value = gate
+        self.node.observe = Mock()
+        before = {'active': 'a' * 64, 'previous': 'b' * 64, 'revision': 2}
+
+        def restore(node, plan, action):
+            self.assertFalse(self.old.attrs['State']['Running'])
+            self.assertEqual(action, 'restore')
+            return {'selection': before}
+
+        with patch('cluster_synchronization.UPDATE_GATE.state', return_value=gate), \
+                patch.object(self.sync, '_node_tui_kernel', side_effect=restore) as kernel:
+            result = self.sync.restore_platform_snapshot(self.row['id'], tui_kernel_only=True)
+            self.assertEqual(result['phase'], 'restoring')
+            self.old.start.assert_not_called()
+            self.assertEqual(json.loads(journal.read_text())['tui_kernel']['restored'], before)
+            self.sync.restore_platform_snapshot(self.row['id'], tui_kernel_only=True)
+            kernel.assert_called_once()
+            status = self.sync.platform_status(job['platform_operation'], job['platform_epoch'])
+            self.assertTrue(status['nodes'][0]['tui_kernel_restored'])
 
     def test_in_place_platform_restore_keeps_later_data_and_uses_no_copy_helper(self) -> None:
         """原地恢复旧组件时保留后来文件及同一目录，不建立复制或恢复进程。:return: None。"""
@@ -403,7 +504,7 @@ class NodeSynchronizationTests(unittest.TestCase):
         self.assertFalse(journal.exists())
 
         self.installer.prefetch_images.side_effect = None
-        self.installer.prefetch_images.return_value = ('new', Mock())
+        self.installer.prefetch_images.return_value = ('new', Mock(), self.account_image)
         with patch('cluster_synchronization.UPDATE_GATE.state', return_value=gate):
             result = self.sync.install(self.installer, self.row['id'], 1, maintenance=maintenance, stage_only=True)
             self.assertEqual('waiting_for_platform', result['phase'])

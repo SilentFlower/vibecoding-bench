@@ -377,6 +377,45 @@ async fn usage_limits_postgres_storage_and_legacy_migration() {
     usage_limits_storage_contract(&pool, "postgres").await;
 }
 
+/// 从旧库升级并核对 V1 提醒与凭据刷新在 PostgreSQL 上各自持久化。
+/// @return 无。
+#[tokio::test]
+#[ignore = "需要 CC2API_REMINDER_TEST_POSTGRES_DSN 指向独立临时数据库"]
+async fn native_system_reminder_postgres_storage_and_legacy_migration() {
+    sqlx::any::install_default_drivers();
+    let dsn = std::env::var("CC2API_REMINDER_TEST_POSTGRES_DSN").expect("须提供独立临时数据库");
+    let pool = AnyPool::connect(&dsn).await.unwrap();
+    migrate_legacy(&pool, "postgres").await.unwrap();
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO accounts(email, token, device_id) VALUES($1,$2,$3) RETURNING id",
+    )
+    .bind("native-reminder-postgres@example.invalid")
+    .bind("synthetic")
+    .bind("synthetic-device")
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    migrate(&pool, "postgres").await.unwrap();
+    let store = AccountStore::new(pool.clone(), "postgres".into());
+    let mut account = store.get_by_id(id).await.unwrap();
+    assert!(!account.native_system_prompt_as_user_reminder);
+    let stale = account.clone();
+    account.native_system_prompt_as_user_reminder = true;
+    store
+        .update_options(&account, &["native_system_prompt_as_user_reminder"])
+        .await
+        .unwrap();
+    store.update(&stale).await.unwrap();
+    store
+        .update_oauth_tokens(account.id, "next-access", "next-refresh", Utc::now())
+        .await
+        .unwrap();
+    migrate(&pool, "postgres").await.unwrap();
+    let saved = store.get_by_id(account.id).await.unwrap();
+    assert!(saved.native_system_prompt_as_user_reminder);
+    assert_eq!(saved.refresh_token, "next-refresh");
+}
+
 fn new_account(email: &str) -> Account {
     Account {
         platform: "claude_code".into(),
@@ -385,6 +424,7 @@ fn new_account(email: &str) -> Account {
         agy_disable_safety_filtering: false,
         agy_system_prompt_as_user_reminder: false,
         ignore_client_system_prompt: false,
+        native_system_prompt_as_user_reminder: false,
         tui_cli_version: Default::default(),
         tui_system_prompt_policy: Default::default(),
         id: 0,

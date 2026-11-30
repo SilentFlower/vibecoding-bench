@@ -350,9 +350,10 @@ def verify_sessionless(root, args):
 
         def outstanding():
             with closing(connect(f"file:{fixture.folder/'gateway.db'}?mode=ro",uri=True)) as db:
+                # 已退场的工具组保留散列回执供短期重放对账，只有未完成的记录占用原会话。
                 return db.execute('SELECT t.principal_id, t.session_id, t.binding, t.version, t.tools '
                                   'FROM tui_native_turns t JOIN tui_stateless_turn_proofs p ON p.turn_id=t.id '
-                                  'WHERE t.account_id=1').fetchall()
+                                  "WHERE t.account_id=1 AND t.tools NOT LIKE '#%'").fetchall()
 
         def switch(target):
             view = admin('GET',account)
@@ -360,7 +361,7 @@ def verify_sessionless(root, args):
                                        'request_backend_revision':view['request_backend_revision']})
 
         backend = 'tui_v2'
-        target = 'legacy'
+        target = 'native293'
         fixture.accept_server_session = True
         fixture.external_id = external_id
         fixture.continuation_gate.set()

@@ -418,6 +418,7 @@ export interface SystemPlatformVersion {
 export interface SystemAccountRollout {
   operation_id: string
   target_release: string
+  tui_kernel?: 'waiting' | 'active' | 'needs_check'
   accounts: Array<{
     environment_id: string
     gateway_account_id?: number | null

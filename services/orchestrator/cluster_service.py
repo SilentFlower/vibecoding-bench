@@ -176,6 +176,8 @@ class ClusterService:
         if (gate.get('phase') != 'blocked' or gate.get('operation_id') != body['operation_id']
                 or gate.get('epoch') != body['epoch']):
             raise ValueError('节点平台维护归属已变化')
+        if body.get('tui_kernel_only') and (body['action'] != 'restore' or body.get('preserve_data')):
+            raise ValueError('节点内核恢复只用于原维护内的程序回退')
         if body['action'] == 'prepare':
             if gate.get('target_release') != body['target_release']:
                 raise ValueError('节点平台目标与原维护不一致')
@@ -215,8 +217,10 @@ class ClusterService:
             self.synchronization.synchronize()
         elif body['action'] == 'restore':
             status = self.synchronization.platform_status(body['operation_id'], body['epoch'])
+            if body.get('tui_kernel_only'):
+                self.synchronization.cancelled_platforms.add((body['operation_id'], body['epoch']))
             for item in status['nodes']:
-                if item['phase'] != 'registering':
+                if item['phase'] != 'registering' and (not body.get('tui_kernel_only') or not item.get('tui_kernel_restored')):
                     self._start_platform_restore(item['node_id'], body)
         elif body['action'] == 'rollback':
             status = self.synchronization.platform_status(body['operation_id'], body['epoch'])
@@ -287,7 +291,8 @@ class ClusterService:
                     job['phase'] = 'platform_restored'
                     atomic_json(path, job)
                 else:
-                    result = self.synchronization.restore_platform_snapshot(row['id'])
+                    result = self.synchronization.restore_platform_snapshot(row['id'],
+                        **({'tui_kernel_only': True} if body.get('tui_kernel_only') else {}))
                 if not self.store.save_preparation(row['id'], row['revision'], result):
                     raise ValueError('节点恢复期间配置已变化')
         except (NodeSshError, RequestConnectionError, RequestTimeout):

@@ -114,6 +114,7 @@ impl Fixture {
             agy_disable_safety_filtering: false,
             agy_system_prompt_as_user_reminder: false,
             ignore_client_system_prompt: false,
+            native_system_prompt_as_user_reminder: false,
             tui_cli_version: Default::default(),
             tui_system_prompt_policy: Default::default(),
             id: 0,

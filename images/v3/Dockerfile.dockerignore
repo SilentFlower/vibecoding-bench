@@ -3,6 +3,7 @@
 !runtime-build/platform-version.json
 !runtime-build/tui-release-kernel
 !runtime-build/tui-release-kernel/**
+!runtime-build/tui-release-kernel.zip
 !native-runtime
 !native-runtime/ccrb-runtime
 !agy-auth

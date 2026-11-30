@@ -14,6 +14,7 @@ pub mod database_schema;
 pub mod db;
 pub mod diagnostics_store;
 pub mod memory;
+mod native_system_reminder_schema;
 pub mod prime_log_store;
 pub mod proxy_schema;
 pub mod proxy_store;

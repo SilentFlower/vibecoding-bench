@@ -40,6 +40,15 @@ const upstream = Bun.serve({ hostname: '127.0.0.1', port: 0, tls: { key: Bun.fil
   const body = JSON.parse(raw);
   const label = body.messages.flatMap((message: { content: string | { type: string; text?: string }[] }) => typeof message.content === 'string' ? [message.content] : message.content.filter(block => block.type === 'text').map(block => block.text)).find((text: string | undefined) => text && (/^(parallel-[2346]|slow|rotated|http-error|second-account|readiness-latency|gateway-normal|gateway-error|gateway-info|gateway-native|gateway-mapped-main|gateway-agent|gateway-kernel-long|gateway-kernel-next|gateway-dual-[a-z0-9-]+)$/.test(text) || (process.env.CCRB_TEST_PRIME_ONLY === '1' && text === 'hi')));
   assert.ok(label, '必须从真实用户文本取得场景标识');
+  if (label === 'gateway-normal') {
+    const user = body.messages.find((message: { role: string }) => message.role === 'user');
+    const reminder = '<system-reminder>\n合成客户端指令一\n合成客户端指令二\n</system-reminder>';
+    assert.equal(user.content.filter((block: { text?: string }) => block.text === reminder).length, 1);
+    const system = body.system.map((block: { text: string }) => block.text);
+    assert.ok(system.includes("You are Claude Code, Anthropic's official CLI for Claude."));
+    assert.ok(system.some((text: string) => text.length > 100 && !text.startsWith('x-anthropic-billing-header:')));
+    assert.ok(!system.join('\n').includes('合成客户端指令'));
+  }
   const metadata = JSON.parse(body.metadata.user_id);
   const bearer = request.headers.get('authorization')!;
   assert.ok(bearer.startsWith('Bearer synthetic-bearer-'));

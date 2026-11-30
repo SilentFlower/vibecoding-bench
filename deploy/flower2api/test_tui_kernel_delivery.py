@@ -1,6 +1,7 @@
 """在临时目录核对节点入库、已有选择、并发重试和只读账号进程。"""
 
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from io import BytesIO
 import json
 import os
@@ -11,12 +12,14 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 from zipfile import ZipFile
 
 from build_tui_kernel import build
 from package_tui_kernel import package_kernel
 import tui_kernel_catalog as catalog
 import tui_kernel_delivery as delivery
+from tui_kernel_update import update_kernel
 
 
 @unittest.skipUnless(os.getuid() == 0, "运行目录强制归属 root，账号读回使用独立 uid 1001")
@@ -56,6 +59,72 @@ class KernelDeliveryTest(unittest.TestCase):
             for name, raw in entries.items():
                 archive.writestr(name, raw)
         return result.getvalue()
+
+    def system_request(self, original, target, package=None):
+        """冻结一次合成系统更新。@param original 原镜像。@param target 目标镜像。@param package 配套制品。@return 原操作数据。"""
+        kernel = None
+        if package:
+            raw, digest = package
+            kernel = {'abi': catalog.ABI, 'manifest_sha256': digest, 'sha256': sha256(raw).hexdigest(), 'size': len(raw)}
+        return {'operation': uuid4().hex, 'original_image': 'sha256:' + original * 64,
+            'target_image': 'sha256:' + target * 64, 'kernel': kernel}
+
+    def test_system_update_stages_retries_and_restores_only_the_exact_selection(self):
+        """登记和激活各有边界，并发手动选择及另一节点保留。@return 无。"""
+        delivery.install_tui_kernel(*self.old)
+        request = self.system_request('a', 'b', self.new)
+        path = self.root / 'new.zip'
+        before = catalog.selection()
+        other_node = self.root / 'other-node'
+        other_node.mkdir(mode=0o755)
+        delivery.install_tui_kernel(*self.old, root=other_node)
+        with self.assertRaisesRegex(ValueError, '包与镜像声明不符'):
+            update_kernel(self.node, 'stage', request, self.root / 'old.zip')
+        self.assertEqual(catalog.selection(), before)
+        self.assertEqual(update_kernel(self.node, 'stage', request, path)['selection'], before)
+        self.assertIn(self.new[1], catalog.available()['versions'])
+        selected = update_kernel(self.node, 'apply', request, path)['selection']
+        self.assertEqual(selected, {'active': self.new[1], 'previous': self.old[1], 'revision': 1})
+        self.assertEqual(update_kernel(self.node, 'apply', request, path)['selection'], selected)
+        with self.assertRaisesRegex(ValueError, '来源已变化'):
+            update_kernel(self.node, 'restore', {**request, 'target_image': 'sha256:' + 'c' * 64})
+        restored = update_kernel(self.node, 'restore', request)['selection']
+        self.assertEqual(restored['active'], self.old[1])
+        self.assertEqual(update_kernel(self.node, 'restore', request)['selection'], restored)
+        self.assertEqual(catalog.selection(other_node), before)
+        retry = self.system_request('a', 'b', self.new)
+        update_kernel(self.node, 'stage', retry, path)
+        unrelated = self.make_package('operator')
+        delivery.install_tui_kernel(*unrelated)
+        catalog.change('activate', self.old[1], unrelated[1])
+        with self.assertRaisesRegex(ValueError, '其他变更'):
+            update_kernel(self.node, 'apply', retry, path)
+        self.assertEqual(catalog.selection()['active'], unrelated[1])
+
+    def test_first_install_and_legacy_downgrade_keep_reusable_bundles(self):
+        """首次登记、跨多版回退到无目录旧版和中断恢复复用原制品。@return 无。"""
+        first = self.system_request('a', 'b', self.old)
+        second = self.system_request('b', 'c', self.new)
+        update_kernel(self.node, 'apply', first, self.root / 'old.zip')
+        active = update_kernel(self.node, 'apply', second, self.root / 'new.zip')['selection']
+        rollback = self.system_request('c', 'a')
+        self.assertIsNone(update_kernel(self.node, 'apply', rollback)['selection'])
+        self.assertTrue(all((self.node / 'bundles' / package[1]).is_dir() for package in (self.old, self.new)))
+        with self.assertRaises(FileNotFoundError):
+            catalog.selection()
+        self.assertEqual(update_kernel(self.node, 'restore', rollback)['selection'], active)
+        again = self.system_request('c', 'a')
+        self.assertIsNone(update_kernel(self.node, 'apply', again)['selection'])
+        update_kernel(self.node, 'apply', self.system_request('a', 'b', self.old), self.root / 'old.zip')
+        self.assertEqual(set(catalog.available()['versions']), {self.old[1], self.new[1]})
+
+    def test_restore_before_apply_fences_timed_out_worker(self):
+        """超时回退先落盘时拒绝迟到的节点写入。@return 无。"""
+        request = self.system_request('a', 'b', self.new)
+        self.assertIsNone(update_kernel(self.node, 'restore', request)['selection'])
+        with self.assertRaisesRegex(ValueError, '其他变更'):
+            update_kernel(self.node, 'apply', request, self.root / 'new.zip')
+        self.assertFalse((self.node / 'catalog.json').exists())
 
     def test_reproducible_packages_and_legacy_catalog(self):
         """旧目录升级、签发重放和选择修订各自独立。"""

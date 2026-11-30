@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::future::Future;
 use std::io::Read;
+use std::mem::take;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
@@ -28,7 +29,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::error::AppError;
-use crate::model::account::{Account, AccountAuthType, AccountStatus};
+use crate::model::account::{Account, AccountAuthType, AccountStatus, TuiSystemPromptPolicy};
 use crate::model::api_token::ApiToken;
 use crate::model::request_diagnostics::{
     DiagnosticParameters, NATIVE_OBSERVATION_HEADER, NativeRequestObservation, RequestLogMode,
@@ -4258,13 +4259,19 @@ impl GatewayService {
             context["sessionId"] = serde_json::json!(Uuid::from_bytes(bytes).to_string());
         }
         let mut native_body = native_body.into_owned();
-        let apply_native_ignore = account.ignore_client_system_prompt
-            && prepare_native_system_ignore(
+        let apply_native_ignore = match account.effective_native_system_prompt_policy() {
+            TuiSystemPromptPolicy::UserReminder => {
+                prepare_native_system_reminder(&mut native_body, client_type);
+                false
+            }
+            TuiSystemPromptPolicy::Ignore => prepare_native_system_ignore(
                 &mut native_body,
                 &mut context,
                 client_type,
                 supports_native_ignore,
-            )?;
+            )?,
+            _ => false,
+        };
         let id = Uuid::new_v4().to_string();
         let mut input = serde_json::json!({"schema_version":1,"request_id":id,"headers":headers,"context":context});
         // 映射副本直接移入信封，大正文无需在 json! 中再次完整序列化和复制。
@@ -4778,18 +4785,7 @@ fn prepare_native_system_ignore(
     client_type: ClientType,
     supports_native_ignore: bool,
 ) -> Result<bool, AppError> {
-    let cli_input = runtime_transport::has_tui_billing_marker(body)
-        || (client_type == ClientType::ClaudeCode
-            && body.pointer("/system/0").is_some_and(|block| {
-                block["type"] == "text"
-                    && matches!(
-                        block["text"].as_str(),
-                        Some(
-                            CLAUDE_CODE_SYSTEM_PROMPT
-                                | "You are a Claude agent, built on Anthropic's Claude Agent SDK."
-                        )
-                    )
-            }));
+    let cli_input = native_system_prompt_is_cli(body, client_type);
     // 普通 API 始终使用两版都接受的正文，发送器换代时也无需新增信封字段。
     if supports_native_ignore && cli_input {
         return Ok(true);
@@ -4841,6 +4837,113 @@ fn prepare_native_system_ignore(
         }
     }
     Ok(false)
+}
+
+fn native_system_prompt_is_cli(body: &JsonValue, client_type: ClientType) -> bool {
+    runtime_transport::has_tui_billing_marker(body)
+        || (client_type == ClientType::ClaudeCode
+            && body.pointer("/system/0").is_some_and(|block| {
+                block["type"] == "text"
+                    && matches!(
+                        block["text"].as_str(),
+                        Some(
+                            CLAUDE_CODE_SYSTEM_PROMPT
+                                | "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+                        )
+                    )
+            }))
+}
+
+/// 将普通 Messages 顶层指令放入首条合适的用户消息，交给现有 V1 原生构造。
+/// @param body 已完成会话映射的发送副本。
+/// @param client_type 用于保留完整客户端原生正文。
+/// @return 无。
+fn prepare_native_system_reminder(body: &mut JsonValue, client_type: ClientType) {
+    if native_system_prompt_is_cli(body, client_type) {
+        return;
+    }
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
+    let Some(system) = object.get("system") else {
+        return;
+    };
+    let Some(messages) = object.get("messages").and_then(JsonValue::as_array) else {
+        return;
+    };
+    let supports_system_cache = messages.iter().any(|row| row["role"] == "system");
+    let mut reminder = match system {
+        JsonValue::String(text) if !text.trim().is_empty() => {
+            vec![serde_json::json!({"type":"text","text":format!("<system-reminder>\n{text}\n</system-reminder>")})]
+        }
+        JsonValue::String(_) => Vec::new(),
+        JsonValue::Array(blocks)
+            if blocks.iter().all(|block| {
+                block["type"] == "text"
+                    && block["text"].is_string()
+                    && block.as_object().is_some_and(|fields| {
+                        fields.keys().all(|key| {
+                            matches!(key.as_str(), "type" | "text")
+                                || (supports_system_cache && key == "cache_control")
+                        })
+                    })
+            }) =>
+        {
+            let joined = blocks
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if joined.trim().is_empty() {
+                Vec::new()
+            } else if blocks.iter().any(|block| block.get("cache_control").is_some()) {
+                // 逐轮控制入口支持显式系统缓存断点，移动指令时保留这些断点的顺序。
+                let last = blocks.len() - 1;
+                blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(index, block)| {
+                        let mut block = block.clone();
+                        let prefix = if index == 0 { "<system-reminder>\n" } else { "" };
+                        let suffix = if index == last { "\n</system-reminder>" } else { "\n" };
+                        block["text"] = JsonValue::String(format!(
+                            "{prefix}{}{suffix}",
+                            block["text"].as_str().unwrap_or_default()
+                        ));
+                        block
+                    })
+                    .collect()
+            } else {
+                vec![serde_json::json!({"type":"text","text":format!("<system-reminder>\n{joined}\n</system-reminder>")})]
+            }
+        }
+        // 畸形系统段交给既有原生校验返回原错误。
+        _ => return,
+    };
+    if !reminder.is_empty()
+        && let Some(messages) = object.get_mut("messages").and_then(JsonValue::as_array_mut)
+        && let Some(content) = messages.iter_mut().find_map(|message| {
+            if message["role"] != "user" {
+                return None;
+            }
+            let content = message.get_mut("content")?;
+            let eligible = content.is_string()
+                || content.as_array().is_some_and(|blocks| {
+                    blocks.iter().all(|block| block["type"] != "tool_result")
+                });
+            eligible.then_some(content)
+        })
+    {
+        match content {
+            JsonValue::String(text) => {
+                reminder.insert(0, serde_json::json!({"type":"text","text":take(text)}));
+                *content = JsonValue::Array(reminder);
+            }
+            JsonValue::Array(blocks) => blocks.append(&mut reminder),
+            _ => unreachable!("已选用户内容是文本或块数组"),
+        }
+    }
+    object.remove("system");
 }
 
 /// 在 V1 发送前核对账号的 Fast Mode 授权。
@@ -7791,7 +7894,7 @@ mod tests {
 
     use super::{
         map_native_session, native_pool_session, prepare_native_system_ignore,
-        validate_native_account_features,
+        prepare_native_system_reminder, validate_native_account_features,
     };
     use crate::service::rewriter::{DisabledThinkingRewrite, MessageCacheControlRewrite};
 
@@ -8072,6 +8175,51 @@ mod tests {
         }
     }
 
+    /// V1 提醒只追加到首条合适用户消息。@return 原提示词、历史和控制段符合各自合同。
+    #[test]
+    fn native_user_reminder_projects_only_ordinary_messages() {
+        let mut body = json!({
+            "system":[{"type":"text","text":"指令一"},{"type":"text","text":"指令二"}],
+            "messages":[
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_fixture","content":"结果"}]},
+                {"role":"system","content":[{"type":"text","text":"本轮控制"}],"clear_at":"next_user_message"},
+                {"role":"user","content":"原问题"},
+                {"role":"user","content":[{"type":"text","text":"后续原文"}]}
+            ]
+        });
+        let original = body.clone();
+        prepare_native_system_reminder(&mut body, ClientType::API);
+        assert!(body.get("system").is_none());
+        assert_eq!(body["messages"][0], original["messages"][0]);
+        assert_eq!(body["messages"][1], original["messages"][1]);
+        assert_eq!(body["messages"][3], original["messages"][3]);
+        assert_eq!(
+            body["messages"][2]["content"],
+            json!([
+                {"type":"text","text":"原问题"},
+                {"type":"text","text":"<system-reminder>\n指令一\n指令二\n</system-reminder>"}
+            ])
+        );
+        let once = body.clone();
+        prepare_native_system_reminder(&mut body, ClientType::API);
+        assert_eq!(body, once);
+
+        for system in [json!(""), json!([])] {
+            let mut empty = json!({"system":system,"messages":[{"role":"user","content":"原文"}]});
+            let messages = empty["messages"].clone();
+            prepare_native_system_reminder(&mut empty, ClientType::API);
+            assert!(empty.get("system").is_none());
+            assert_eq!(empty["messages"], messages);
+        }
+        let mut cli = json!({
+            "system":[{"type":"text","text":"x-anthropic-billing-header: 合成归因"}],
+            "messages":[{"role":"user","content":"原文"}]
+        });
+        let native = cli.clone();
+        prepare_native_system_reminder(&mut cli, ClientType::ClaudeCode);
+        assert_eq!(cli, native);
+    }
+
     fn cli_bg_status_classifier_headers() -> HashMap<String, String> {
         HashMap::from([
             ("user-agent".into(), "claude-code/2.1.257".into()),
@@ -8181,6 +8329,7 @@ mod tests {
             agy_disable_safety_filtering: false,
             agy_system_prompt_as_user_reminder: false,
             ignore_client_system_prompt: false,
+            native_system_prompt_as_user_reminder: false,
             tui_cli_version: Default::default(),
             tui_system_prompt_policy: Default::default(),
             id: 42,
@@ -11543,8 +11692,19 @@ mod tests {
         let temporary = root.join("sender-next.json");
         fs::write(&temporary, serde_json::to_vec(&business_config).unwrap()).unwrap();
         fs::rename(temporary, root.join("sender.json")).unwrap();
+        account.native_system_prompt_as_user_reminder = true;
+        store
+            .update_options(&account, &["native_system_prompt_as_user_reminder"])
+            .await
+            .unwrap();
         for (label, expected) in [("gateway-normal", 200), ("gateway-error", 401)] {
-            let response = service.handle_request(request(serde_json::json!({"model":"claude-sonnet-4-6","max_tokens":64,"stream":false,"messages":[{"role":"user","content":[{"type":"text","text":label},{"type":"text","text":"synthetic-client-gateway"}]}]})), None).await;
+            let mut input = json!({"model":"claude-sonnet-4-6","max_tokens":64,"stream":false,
+                "messages":[{"role":"user","content":[{"type":"text","text":label},{"type":"text","text":"synthetic-client-gateway"}]}]});
+            if label == "gateway-normal" {
+                input["system"] = json!([{"type":"text","text":"合成客户端指令一"},
+                    {"type":"text","text":"合成客户端指令二"}]);
+            }
+            let response = service.handle_request(request(input), None).await;
             assert!(response.headers().get("x-v3-native-observation").is_none());
             let status = response.status().as_u16();
             let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)

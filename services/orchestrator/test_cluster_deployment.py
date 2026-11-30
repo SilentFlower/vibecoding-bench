@@ -250,8 +250,11 @@ class ClusterDeploymentTests(unittest.TestCase):
         service.connection.return_value.docker_socket.return_value = fixture.root / 'docker.sock'
         transfer, install = Mock(), Mock()
         deployment = NodeDeployment(service, 'synthetic', 'synthetic', 'control', 'account')
+        control, account = Mock(), Mock(id='sha256:' + 'a' * 64)
+        install.images.get.return_value = account
         with patch('cluster_deployment.DockerClient', side_effect=[transfer, install]) as constructor:
-            with patch.object(deployment, '_ensure_image'), patch.object(deployment, '_prepare_control', side_effect=TimeoutError('合成创建结果未知')):
+            with patch.object(deployment, '_ensure_image', side_effect=[control, account]), \
+                    patch.object(deployment, '_prepare_control', side_effect=TimeoutError('合成创建结果未知')):
                 with self.assertRaises(TimeoutError):
                     deployment.prepare(3, 2)
         self.assertEqual([600, 120], [call.kwargs['timeout'] for call in constructor.call_args_list])

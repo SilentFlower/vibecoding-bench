@@ -25,6 +25,8 @@ class SourceLayoutTests(unittest.TestCase):
                 'cc2api/Cargo.lock', 'cc2api/vendor/dependency.rs', 'cc2api/craftls/lib.rs',
                 'orchestrator/runtime_files.py', 'orchestrator/runtime_diagnostics.py',
                 'orchestrator/tui_workspace_launch.py', 'orchestrator/tui_kernel_catalog.py',
+                'orchestrator/tui_kernel_update.py', 'orchestrator/tui_kernel_delivery.py',
+                'orchestrator/system_update_contract.py', 'orchestrator/runtime_names.py', 'deploy/v3/package_tui_kernel.py',
                 'orchestrator/cli_quota.py', 'orchestrator/process_metrics.py',
                 'orchestrator/native_sender.py', 'orchestrator/agy_auth.py', 'orchestrator/requirements.txt',
                 'orchestrator/agy_runtime/__init__.py', 'webui/index.html', 'cc2api/web/src/main.ts',
