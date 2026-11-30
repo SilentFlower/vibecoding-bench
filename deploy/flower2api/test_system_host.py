@@ -25,7 +25,8 @@ from urllib.request import Request, urlopen
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from system_update_host import ControlHealthTimeout, HostDeployment, pull_image
+from system_update_contract import PROJECT_LIBRARY_FINGERPRINT, project_library_receipt_name
+from system_update_host import ControlHealthTimeout, HostDeployment, _database_schema_sha256, pull_image
 from runtime_files import atomic_json, atomic_text
 from system_update_gate import read_gate
 from system_update_database import assert_quiescent, create_snapshot, restore_snapshot
@@ -481,6 +482,112 @@ class HostNetworkNamesTests(unittest.TestCase):
                     host._prepare_project_library(binding, 'candidate-image')
             self.assertEqual(docker.call_args.args, ('stop', 'owned'))
             self.assertFalse((host.root / 'socket/project-library-ci-12-1.json').exists())
+
+    def test_preparation_rebinds_only_matching_installed_project_library_evidence(self) -> None:
+        """候选经实际准备入口承接已冻结内容。原回执或校验身份变化时走完整准备。"""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            host = HostDeployment({'state_root': str(root), 'data_root': str(root / 'data'),
+                'env_file': str(root / 'v3.env'), 'deployment': 'test'})
+            source = '/repo/project_library'
+            previous = {'release': 'ci-11-1', 'reference': 'previous', 'config_digest': 'sha256:' + 'a' * 64}
+            candidate = {'release': 'ci-12-1', 'reference': 'candidate', 'config_digest': 'sha256:' + 'b' * 64,
+                'unpacked_bytes': 1}
+            fingerprint = 'c' * 64
+            digest = 'd' * 64
+            library = host.data / 'bench/project-library/releases' / digest
+            catalog = library / 'catalog.json'
+            atomic_json(catalog, {'schema': 3, 'projects': []})
+            identity = library.stat()
+            entry = {'source': source, 'digest': digest, 'device': identity.st_dev, 'inode': identity.st_ino,
+                'catalog': hashlib.sha256(catalog.read_bytes()).hexdigest(), 'projects': {}, 'environments': {}}
+            binding = {'deployment': 'test', 'release': previous['release'], 'source': source,
+                'image_digest': previous['config_digest'], 'reference': previous['reference']}
+            old = host.root / 'socket' / project_library_receipt_name(previous['release'])
+            new = host.root / 'socket' / project_library_receipt_name(candidate['release'])
+            old_receipt = {'binding': binding, 'fingerprint': fingerprint, 'entry': entry}
+            atomic_json(old, old_receipt)
+            before = old.read_bytes()
+            images = {'control': {'Id': 'new-image', 'Config': {'Labels': {
+                'vibebench.project-library-prepare': '1', PROJECT_LIBRARY_FINGERPRINT: fingerprint}}},
+                'account': {'Id': 'account-image'}}
+            selection = {'control': candidate, 'account': {'unpacked_bytes': 1}}
+            with (patch.object(host, 'values'), patch.object(host, 'verify_images', return_value=images),
+                    patch.object(host, '_verify_build_manifests'), patch.object(host, '_verify_tui_kernel'),
+                    patch('system_update_host.docker') as docker):
+                host.prepare({'bundle': {'size': 1}}, selection, root, original_control=previous)
+                docker.assert_not_called()
+            actual = json.loads(new.read_bytes())
+            self.assertEqual(actual['binding']['image_digest'], candidate['config_digest'])
+            self.assertEqual(actual['binding']['release'], candidate['release'])
+            self.assertEqual(actual['entry'], entry)
+            self.assertEqual(old.read_bytes(), before)
+            for changed in ({**old_receipt, 'fingerprint': 'e' * 64},
+                    {**old_receipt, 'binding': {**binding, 'image_digest': 'other-image'}},
+                    {**old_receipt, 'entry': {**entry, 'inode': identity.st_ino + 1}}):
+                new.unlink()
+                atomic_json(old, changed)
+                with patch.object(host, 'values'), patch('system_update_host.docker', side_effect=['', json.dumps(entry)]) as docker:
+                    host._prepare_project_library(actual['binding'], 'new-image', fingerprint=fingerprint,
+                        original_control=previous)
+                    self.assertEqual(docker.call_args.args[0], 'run')
+                    self.assertEqual(json.loads(new.read_bytes()), actual)
+
+    def test_identical_verified_database_plan_completes_without_migration_containers(self) -> None:
+        """用真实快照台账和上次验收的结构证明无待执行项，历史或变化的库仍调用迁移入口。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            host = HostDeployment({'state_root': str(root), 'data_root': str(root / 'data'),
+                'env_file': str(root / 'v3.env'), 'deployment': 'test'})
+            identifier, epoch = str(uuid.uuid4()), str(uuid.uuid4())
+            folder = root / 'operations' / identifier / 'database-snapshot'
+            folder.mkdir(parents=True)
+            plan = {'databases': {}}
+            schemas, contracts = {}, {}
+            for name in ('bench', 'gateway'):
+                row = (name + '.baseline.1', 1, 'a' * 64)
+                contracts[name] = 'b' * 64
+                plan['databases'][name] = {'version': 1, 'contract': contracts[name],
+                    'steps': [dict(zip(('id', 'version', 'checksum'), row))]}
+                with closing(sqlite3.connect(folder / (name + '.sqlite'))) as database, database:
+                    database.execute('CREATE TABLE system_schema_migrations(migration_id TEXT, version INTEGER, checksum TEXT)')
+                    database.execute('INSERT INTO system_schema_migrations VALUES(?,?,?)', row)
+                    schemas[name] = _database_schema_sha256(database)
+            release = {'migrations': {'plan': {'sha256': 'c' * 64}},
+                'data_compatibility': {name: {'contract': value} for name, value in contracts.items()}}
+            evidence = {'database_schema': schemas, 'data_contracts': contracts}
+            operation = {'action': 'install', 'operation_id': identifier, 'epoch': epoch,
+                'database_snapshot': {'state': 'verified'},
+                'original': {'release': copy.deepcopy(release), 'data_versions': evidence},
+                'selected': {'release': copy.deepcopy(release), 'selection': {}}}
+            gate = {'phase': 'blocked', 'operation_id': identifier, 'epoch': epoch}
+            save = Mock()
+            with (patch('system_update_host.read_gate', return_value=gate),
+                    patch.object(host, 'verify_images') as verify, patch('system_update_host.docker') as docker):
+                host.migrate_databases(operation, plan, save)
+                verify.assert_not_called()
+                docker.assert_not_called()
+            self.assertEqual(operation['database_migrations'], {
+                name: {'state': 'completed', 'target_version': 1} for name in plan['databases']})
+            save.assert_called_once()
+
+            for changed in ('old installation', 'different plan', 'different ledger', 'schema drift'):
+                candidate = copy.deepcopy(operation)
+                with self.subTest(changed=changed), patch.object(host, 'verify_images', side_effect=RuntimeError('离线迁移路径')) as verify:
+                    if changed == 'old installation':
+                        candidate['original'].pop('data_versions')
+                    elif changed == 'different plan':
+                        candidate['selected']['release']['migrations']['plan']['sha256'] = 'd' * 64
+                    else:
+                        with closing(sqlite3.connect(folder / 'gateway.sqlite')) as database, database:
+                            if changed == 'different ledger':
+                                database.execute("UPDATE system_schema_migrations SET checksum='different'")
+                            else:
+                                database.execute('UPDATE system_schema_migrations SET checksum=?', ('a' * 64,))
+                                database.execute('CREATE TABLE unexpected(value TEXT)')
+                    with self.assertRaisesRegex(RuntimeError, '离线迁移路径'):
+                        host.migrate_databases(candidate, plan, save)
+                    verify.assert_called_once()
 
     def test_control_probe_retains_http_status_for_invalid_json(self) -> None:
         """无效响应仍显示真实 HTTP 状态，下一次探测可成功。@return 无。"""

@@ -34,6 +34,7 @@ INDEX_LIMIT = 262144
 MAX_BUNDLE_BYTES = 16 * 1024 ** 3
 TERMINAL = {'succeeded', 'succeeded_cleanup_pending', 'failed', 'restored', 'cancelled'}
 PROJECT_LIBRARY_PREPARATION = 'vibebench.project-library-prepare'
+PROJECT_LIBRARY_FINGERPRINT = 'vibebench.project-library-fingerprint'
 PROJECT_LIBRARY_RECEIPT_LIMIT = 128 * 1024
 _PROJECT_LIBRARY_DOCUMENT_LIMIT = 4 * 1024 * 1024
 _PROJECT_LIBRARY_KEY = re.compile(r'[a-z][a-z0-9-]{0,79}')

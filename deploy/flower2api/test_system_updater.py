@@ -35,7 +35,7 @@ class FakeDeployment:
         self.prepared_images = None
         self.verified_prepared_images = None
 
-    def prepare(self, *args):
+    def prepare(self, *args, **kwargs):
         """记录准备。:param args: 生产参数。@return 合成镜像证明。"""
         self.calls.append('prepare')
         if self.fail == 'prepare':
@@ -593,7 +593,7 @@ class SystemUpdaterTests(unittest.TestCase):
         reading = {'source': 'registry', 'component': 'control', 'state': 'downloading',
             'downloaded_bytes': 5, 'total_bytes': 10}
 
-        def prepare(_release, _selection, _folder, report):
+        def prepare(_release, _selection, _folder, report, *, original_control):
             report(reading)
             visible.set()
             if release.wait(10):

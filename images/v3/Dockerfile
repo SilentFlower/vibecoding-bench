@@ -93,7 +93,7 @@ COPY orchestrator/agy_runtime/ ./agy_runtime/
 COPY orchestrator/native_tls_seccomp.json ./
 COPY orchestrator/database-migration-registry.json ./
 COPY topics.md /repo/topics.md
-COPY project_library /repo/project_library
+COPY --link project_library /repo/project_library
 COPY research/github-projects /repo/research/github-projects
 ENV PROJECTS_PI_HOST=/opt/pi-agent/host.mjs PROJECTS_RESEARCH_DIR=/repo/research/github-projects
 COPY images/worker/entrypoint.sh /opt/v3/worker.sh

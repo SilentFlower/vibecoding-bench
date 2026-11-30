@@ -22,7 +22,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from source_layout import source_path
-from stat import S_ISREG, S_ISSOCK
+from stat import S_IMODE, S_ISREG, S_ISSOCK
 from urllib.parse import quote
 
 REPO = Path(__file__).resolve().parents[2]
@@ -37,12 +37,20 @@ from cpu_resources import default_cpu_limits
 from cli_telemetry_policy import cli_telemetry_mode
 from platform_version import read_version
 from release_ci import validate_publish_source
-from system_update_contract import REPOSITORY
+from system_update_contract import PROJECT_LIBRARY_FINGERPRINT, REPOSITORY
 from runtime_names import account_container_prefix, deployment_network_names, image_reference, matches_image_reference
 from storage_assets import essential_exclusions
 from storage_backup import create_backup_data, verify_backup_data
 from storage_cleanup import apply_storage_plan, storage_plan
 from storage_maintenance import acquire_storage_lock, deduplicate_immutable_tree, read_storage_json
+
+
+PROJECT_LIBRARY_VALIDATORS = frozenset(
+    Path('orchestrator') / name for name in (
+        'project_library.py', 'project_library_preparation.py', 'project_scenario_content.py',
+        'project_runtime_policy.py', 'runtime_files.py', 'storage_maintenance.py', 'system_update_contract.py',
+    )
+)
 
 
 def command(*arguments: str, capture: bool = False, environment=None) -> str:
@@ -472,12 +480,16 @@ def _build_arguments(role: str) -> list[str]:
             raise ValueError('构建缓存名称无效')
     if write not in ('true', 'false'):
         raise ValueError('构建缓存写入开关无效')
-    if not builder:
-        return ['docker', 'build']
-    arguments = ['docker', 'buildx', 'build', '--builder', builder, '--progress', 'plain']
-    if role != 'compiled-artifacts':
+    arguments = (['docker', 'buildx', 'build', '--builder', builder, '--progress', 'plain']
+        if builder else ['docker', 'build'])
+    if role == 'control':
+        # COPY 生成的父目录也带时间戳，导出时一起固定才能跨冷构建复用项目库层。
+        # 容器存储直接解包会与时间戳重写冲突，加载导出结果时由 Docker 管理解包。
+        arguments += ['--build-arg', 'SOURCE_DATE_EPOCH=0', '--output',
+            'type=docker,rewrite-timestamp=true,unpack=false']
+    elif role == 'account' and builder:
         arguments.append('--load')
-    if not scope:
+    if not builder or not scope:
         return arguments
     if not all(os.environ.get(name) for name in ('ACTIONS_RUNTIME_TOKEN', 'ACTIONS_RESULTS_URL')):
         print('GitHub缓存上下文不可用，本次构建使用本机缓存。', file=sys.stderr)
@@ -492,6 +504,25 @@ def _build_arguments(role: str) -> list[str]:
     if write == 'true' and trusted:
         arguments += ['--cache-to', cache + ',mode=max,ignore-error=true,timeout=2m']
     return arguments
+
+
+def _build_source_digests(snapshot: Path) -> tuple[str, str]:
+    """在同一次读文件中计算构建身份和项目库复用身份。"""
+    source, library = hashlib.sha256(), hashlib.sha256()
+    for path in sorted(snapshot.rglob('*')):
+        relative = path.relative_to(snapshot)
+        name = str(relative).encode() + b'\0'
+        content = b''
+        if path.is_file():
+            with path.open('rb') as stream:
+                content = hashlib.file_digest(stream, 'sha256').digest()
+            source.update(name)
+            source.update(content)
+        if relative.parts[0] == 'project_library' or relative in PROJECT_LIBRARY_VALIDATORS:
+            library.update(name)
+            library.update(str(S_IMODE(path.stat().st_mode)).encode() + b'\0')
+            library.update(content + b'\0')
+    return source.hexdigest(), library.hexdigest()
 
 
 def build(release: str, manifest_path: Path, *, prebuilt: bool = True) -> None:
@@ -544,12 +575,7 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True) -> None:
             raise ValueError('账号镜像内核与发布包清单不一致')
         paired_kernel = {'abi': TUI_KERNEL_ABI, 'manifest_sha256': release_kernel, 'size': kernel_package.stat().st_size,
             'sha256': hashlib.sha256(kernel_package.read_bytes()).hexdigest()}
-        digest = hashlib.sha256()
-        for path in sorted(item for item in snapshot.rglob("*") if item.is_file()):
-            digest.update(str(path.relative_to(snapshot)).encode())
-            digest.update(b"\0")
-            digest.update(hashlib.sha256(path.read_bytes()).digest())
-        source_hash = digest.hexdigest()
+        source_hash, library_hash = _build_source_digests(snapshot)
         # 在 COPY 前去重，避免先写入镜像层再删除仍保留完整下层副本。
         deduplicate_immutable_tree(snapshot / 'project_library')
         dockerfile = str(snapshot / 'images/v3/Dockerfile')
@@ -571,7 +597,9 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True) -> None:
             started = time.monotonic()
             role_labels = (['--label', 'vibebench.cli-scratchpad-storage=1']
                 if role == 'control' and (snapshot / 'orchestrator/cli_scratchpad.py').is_file() else [])
-            if role == 'account':
+            if role == 'control':
+                role_labels += ['--label', PROJECT_LIBRARY_FINGERPRINT + '=' + library_hash]
+            else:
                 role_labels = ['--label', KERNEL_LABEL + '=' + json.dumps(paired_kernel, separators=(',', ':'))]
             command(*build_commands[role], *role_labels, *contexts, "-f", dockerfile, "--target", role,
                 "--build-arg", f"V3_RELEASE={release}", "--build-arg", f"V3_PARENT_REV={parent}",

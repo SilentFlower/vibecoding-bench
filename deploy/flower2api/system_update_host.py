@@ -24,8 +24,8 @@ from urllib.request import ProxyHandler, Request, build_opener
 from manage import _check_local_reference, _local_image_matches, _container_image_matches, load_bundle, load_environment
 from runtime_files import atomic_json, atomic_text, directory_fd
 from runtime_names import account_container_prefix, account_rebuild_required, deployment_network_names, image_reference
-from system_update_contract import (DOWNLOAD_ROOT, PROJECT_LIBRARY_PREPARATION, PROJECT_LIBRARY_RECEIPT_LIMIT,
-    ROLES, ReleaseRedirect, compatible_scratchpad, fetch_bytes, project_library_receipt_name, safe_read,
+from system_update_contract import (DOWNLOAD_ROOT, PROJECT_LIBRARY_FINGERPRINT, PROJECT_LIBRARY_PREPARATION,
+    PROJECT_LIBRARY_RECEIPT_LIMIT, ROLES, SHA_RE, ReleaseRedirect, compatible_scratchpad, fetch_bytes, project_library_receipt_name, safe_read,
     strict_json, validate_migration_plan, verify_prepared_metadata)
 from system_update_gate import read_gate
 from system_update_rollout import read_rollout, rollout_path
@@ -37,6 +37,12 @@ SOFTWARE_FIELDS = ('version', 'version_base', 'build_time', 'node_version')
 ENVIRONMENT_IDENTITY = ('environment_id', 'name', 'account_id', 'fingerprint_json')
 ENVIRONMENT_BINDINGS = ('generation', 'container_id', 'network_container_id', 'sender_container_id', 'state', 'isolation_version')
 NODE_MAINTENANCE_JOURNAL_LIMIT = 8 * 1024 * 1024
+
+
+def _database_schema_sha256(connection: sqlite3.Connection) -> str:
+    """计算数据库结构摘要，供原版验收和同计划升级复用。"""
+    schema = connection.execute("SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type,name").fetchall()
+    return hashlib.sha256(json.dumps(schema, separators=(',', ':')).encode()).hexdigest()
 
 
 class ControlHealthTimeout(TimeoutError):
@@ -316,11 +322,11 @@ class HostDeployment:
                 mapping=connection.execute('SELECT gateway_account_id,environment_id,platform FROM platform_api_environments ORDER BY gateway_account_id').fetchall()
                 if mapping:
                     ownership['platform_api_environments']=mapping
-            bench_schema = connection.execute("SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type,name").fetchall()
+            bench_schema = _database_schema_sha256(connection)
         gateway = []
         software = {}
         with closing(sqlite3.connect('file:' + quote(str(self.data / 'gateway/gateway.sqlite'), safe='/') + '?mode=ro', uri=True)) as connection, connection:
-            gateway_schema = connection.execute("SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type,name").fetchall()
+            gateway_schema = _database_schema_sha256(connection)
             gateway_accounts = connection.execute('SELECT id,email,device_id,account_uuid,organization_uuid FROM accounts ORDER BY id').fetchall()
             ownership['gateway'] = connection.execute('SELECT account_id,record_json FROM oauth_account_ownerships ORDER BY account_id').fetchall()
             for account_id, raw in connection.execute('SELECT id,canonical_env FROM accounts ORDER BY id'):
@@ -331,9 +337,8 @@ class HostDeployment:
                 gateway.append((account_id, environment))
         digest = hashlib.sha256(json.dumps({'bench': rows, 'gateway': gateway, 'bench_accounts': bench_accounts,
             'gateway_accounts': gateway_accounts, 'ownership': ownership}, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-        return {'identity_sha256': digest, 'software': software, 'database_schema': {
-            name: hashlib.sha256(json.dumps(schema, separators=(',', ':')).encode()).hexdigest()
-            for name, schema in (('bench', bench_schema), ('gateway', gateway_schema))}}
+        return {'identity_sha256': digest, 'software': software,
+            'database_schema': {'bench': bench_schema, 'gateway': gateway_schema}}
 
     def restore_software(self, before: dict, observed: dict) -> None:
         """仅在明确前后值一致时恢复四项软件字段，保留所有其他字段。
@@ -399,13 +404,15 @@ class HostDeployment:
                         raise ValueError('已有AGY环境，目标镜像需要支持同一平台运行协议')
         return result
 
-    def prepare(self, release: dict, selection: dict, folder: Path, report=lambda _: None) -> dict[str, str]:
+    def prepare(self, release: dict, selection: dict, folder: Path, report=lambda _: None, *,
+            original_control: dict | None = None) -> dict[str, str]:
         """按签名固定来源拉取组件，原版持续运行。
 
         :param release: 已验签完整发行。
         :param selection: 实际拟使用组合。
         :param folder: 受控发行缓存目录。
         :param report: 记录当前下载单位的进度。
+        :param original_control: 本次操作冻结的原已安装控制镜像。
         :return: 已完成发行材料和镜像内制品校验的角色镜像 ID。
         """
         needed = sum(entry['unpacked_bytes'] for entry in selection.values()) + release['bundle']['size'] + 512 * 1024 ** 2
@@ -458,9 +465,12 @@ class HostDeployment:
             publish({**progress, 'state': 'verifying'})
         images = self.verify_images(selection)
         self._verify_tui_kernel(release, selection, images['account'], paired_kernel)
-        binding = self._project_library_binding(selection['control'], images['control'])
+        control = images['control']
+        binding = self._project_library_binding(selection['control'], control)
         if binding:
-            self._prepare_project_library(binding, images['control']['Id'])
+            fingerprint = (control['Config'].get('Labels') or {}).get(PROJECT_LIBRARY_FINGERPRINT)
+            self._prepare_project_library(binding, control['Id'], fingerprint=fingerprint,
+                original_control=original_control)
         return {role: images[role]['Id'] for role in ROLES}
 
     def verify_prepared(self, release: dict, selection: dict, folder: Path, *,
@@ -584,17 +594,19 @@ class HostDeployment:
         return {'deployment': self.policy['deployment'], 'release': control['release'],
             'image_digest': control['config_digest'], 'reference': control['reference'], 'source': source}
 
-    def _prepared_project_library(self, binding: dict) -> dict:
+    def _prepared_project_library(self, binding: dict, fingerprint: str | None = None) -> dict:
         path = self.root / 'socket' / project_library_receipt_name(binding['release'])
         receipt = strict_json(safe_read(path, PROJECT_LIBRARY_RECEIPT_LIMIT, private=True), PROJECT_LIBRARY_RECEIPT_LIMIT)
         entry = receipt.get('entry')
         if (receipt.get('binding') != binding or not isinstance(entry, dict)
-                or entry.get('source') != binding['source']):
+                or entry.get('source') != binding['source']
+                or (fingerprint is not None and receipt.get('fingerprint') != fingerprint)):
             raise ValueError('项目库准备记录与候选镜像不符')
         verify_prepared_metadata(self.data / 'bench', entry)
         return receipt
 
-    def _prepare_project_library(self, binding: dict, image_id: str) -> None:
+    def _prepare_project_library(self, binding: dict, image_id: str, *, fingerprint: str | None = None,
+            original_control: dict | None = None) -> None:
         self.values()
         try:
             self._prepared_project_library(binding)
@@ -602,6 +614,21 @@ class HostDeployment:
         except (ValueError, OSError):
             # 准备记录丢失或冻结目录变化时，用已核验的镜像重新校验。
             pass
+        path = self.root / 'socket' / project_library_receipt_name(binding['release'])
+        receipt = {'binding': binding}
+        if isinstance(fingerprint, str) and SHA_RE.fullmatch(fingerprint) and binding['source'] == '/repo/project_library':
+            # 摘要来自已核对的镜像配置。只承接已安装来源对应的本机回执，候选仍持有独立绑定。
+            receipt['fingerprint'] = fingerprint
+            if original_control is not None:
+                original_binding = {**binding, 'release': original_control['release'],
+                    'image_digest': original_control['config_digest'], 'reference': original_control['reference']}
+                try:
+                    original = self._prepared_project_library(original_binding, fingerprint)
+                except (ValueError, OSError):
+                    pass
+                else:
+                    atomic_json(path, {**receipt, 'entry': original['entry']})
+                    return
         bench = self.data / 'bench'
         mounts = []
         for relative in ('project-library', 'project-artifacts/objects'):
@@ -637,7 +664,7 @@ class HostDeployment:
         if entry.get('source') != binding['source']:
             raise ValueError('项目库准备来源与候选镜像不符')
         verify_prepared_metadata(bench, entry)
-        atomic_json(self.root / 'socket' / project_library_receipt_name(binding['release']), {'binding': binding, 'entry': entry})
+        atomic_json(path, {**receipt, 'entry': entry})
 
     def _load_release_bundle(self, release: dict, folder: Path, report) -> None:
         if release['build_manifests']['control'] != release['build_manifests']['account']:
@@ -1336,6 +1363,42 @@ class HostDeployment:
             operation.setdefault('environment_retired', {})[identifier] = result
             save()
 
+    def _matches_completed_migrations(self, operation: dict, plan: dict) -> bool:
+        """核对同一签名计划与本次已验证快照中的迁移证据。"""
+        if operation.get('action') != 'install' or (operation.get('database_snapshot') or {}).get('state') != 'verified':
+            return False
+        original = operation['original']
+        previous_release, candidate_release = original['release'], operation['selected']['release']
+        previous_plan = previous_release.get('migrations', {}).get('plan')
+        candidate_plan = candidate_release['migrations']['plan']
+        if (previous_plan != candidate_plan
+                or previous_release['data_compatibility'] != candidate_release['data_compatibility']):
+            return False
+        verified = original.get('data_versions') or {}
+        schemas = verified.get('database_schema') or {}
+        contracts = {name: entry['contract'] for name, entry in plan['databases'].items()}
+        if set(schemas) != set(contracts) or verified.get('data_contracts') != contracts:
+            return False
+        folder = self.root / 'operations' / operation['operation_id'] / 'database-snapshot'
+        # 计划相同仍需核对实际库。快照已完成完整性校验，这里只读结构与完整台账。
+        for name, entry in plan['databases'].items():
+            expected = [(step['id'], step['version'], step['checksum']) for step in entry['steps']]
+            try:
+                path = folder / (name + '.sqlite')
+                with closing(sqlite3.connect(path.as_uri() + '?mode=ro&immutable=1', uri=True)) as connection:
+                    rows = connection.execute('SELECT migration_id,version,checksum FROM system_schema_migrations ORDER BY version').fetchall()
+                    if rows != expected or _database_schema_sha256(connection) != schemas[name]:
+                        return False
+            except sqlite3.Error:
+                return False
+        return True
+
+    def _require_migration_gate(self, operation: dict) -> None:
+        """确认本次迁移或证据复用仍持有原维护代次。"""
+        gate = read_gate(self.gate, self.policy['deployment'])
+        if gate['phase'] != 'blocked' or gate['epoch'] != operation['epoch'] or gate['operation_id'] != operation['operation_id']:
+            raise ValueError('数据库迁移维护归属失效')
+
     def migrate_databases(self, operation: dict, plan: dict, save) -> None:
         """在精确候选镜像内离线执行固定维护入口。
 
@@ -1344,11 +1407,15 @@ class HostDeployment:
         :param save: 每库执行前后的持久回调。
         :return: None。
         """
+        if self._matches_completed_migrations(operation, plan):
+            self._require_migration_gate(operation)
+            operation['database_migrations'] = {name: {'state': 'completed', 'target_version': entry['version']}
+                for name, entry in plan['databases'].items()}
+            save()
+            return
         image = self.verify_images(operation['selected']['selection'])['control']['Id']
         for name, entry in plan['databases'].items():
-            gate = read_gate(self.gate, self.policy['deployment'])
-            if gate['phase'] != 'blocked' or gate['epoch'] != operation['epoch'] or gate['operation_id'] != operation['operation_id']:
-                raise ValueError('数据库迁移维护归属失效')
+            self._require_migration_gate(operation)
             status = operation.setdefault('database_migrations', {})
             status[name] = {'state': 'running', 'target_version': entry['version']}
             save()

@@ -20,12 +20,13 @@ class BuildCacheTests(unittest.TestCase):
 
     def test_default_and_missing_runtime_keep_local_builds(self) -> None:
         """普通入口沿用 Docker，缺少缓存鉴权时仍可加载本地镜像。@return None。"""
+        control_export = ['--build-arg', 'SOURCE_DATE_EPOCH=0', '--output', 'type=docker,rewrite-timestamp=true,unpack=false']
         with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(manage._build_arguments('control'), ['docker', 'build'])
+            self.assertEqual(manage._build_arguments('control'), ['docker', 'build', *control_export])
         with patch.dict(os.environ, {'FLOWER2API_BUILDX_BUILDER': 'synthetic',
                 'FLOWER2API_BUILD_CACHE_SCOPE': 'synthetic'}, clear=True):
             arguments = manage._build_arguments('control')
-        self.assertIn('--load', arguments)
+        self.assertEqual(arguments[-len(control_export):], control_export)
         self.assertNotIn('--cache-from', arguments)
         self.assertNotIn('--cache-to', arguments)
 
@@ -49,7 +50,8 @@ class BuildCacheTests(unittest.TestCase):
                     cache = arguments[arguments.index('--cache-from') + 1]
                     self.assertIn('version=2', cache)
                     self.assertIn('scope=synthetic-scope-' + role, cache)
-                    self.assertEqual('--load' in arguments, role != 'compiled-artifacts')
+                    self.assertEqual('--load' in arguments, role == 'account')
+                    self.assertEqual('type=docker,rewrite-timestamp=true,unpack=false' in arguments, role == 'control')
                     self.assertEqual('--cache-to' in arguments, writable)
                     self.assertNotIn('--push', arguments)
                     self.assertNotIn('synthetic-secret', ' '.join(arguments))
@@ -57,6 +59,30 @@ class BuildCacheTests(unittest.TestCase):
                         exported = arguments[arguments.index('--cache-to') + 1]
                         self.assertIn('scope=synthetic-scope-' + role, exported)
                         self.assertIn('ignore-error=true', exported)
+
+    def test_project_library_identity_uses_content_and_validation_implementation(self) -> None:
+        """项目库身份随实际内容与校验实现变化，与签名批次和打包时间独立。"""
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            seed = root / 'project_library/seed.txt'
+            validator = root / 'orchestrator/project_scenario_content.py'
+            service = root / 'orchestrator/main.py'
+            seed.parent.mkdir()
+            validator.parent.mkdir()
+            seed.write_text('seed')
+            validator.write_text('validator')
+            service.write_text('service')
+            source, library = manage._build_source_digests(root)
+            os.utime(seed, (1, 1))
+            service.write_text('new service')
+            new_source, same_library = manage._build_source_digests(root)
+            self.assertNotEqual(source, new_source)
+            self.assertEqual(library, same_library)
+            seed.write_text('new seed')
+            _, changed_content = manage._build_source_digests(root)
+            self.assertNotEqual(library, changed_content)
+            validator.write_text('new validator')
+            self.assertNotEqual(changed_content, manage._build_source_digests(root)[1])
 
     def test_verification_build_preserves_precompiled_target(self) -> None:
         """额外 CA 只切换两个最终目标，两个构建驱动保留预编译阶段。@return None。"""

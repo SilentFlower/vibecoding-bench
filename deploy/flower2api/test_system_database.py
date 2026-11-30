@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 from unittest.mock import patch
 
-from system_update_database import DATABASES, _digest, _logical, create_snapshot, restore_snapshot, rotate_snapshots, verify_snapshot, assert_gateway_platform_support
+from system_update_database import DATABASES, create_snapshot, restore_snapshot, rotate_snapshots, verify_snapshot, assert_gateway_platform_support
 from runtime_files import atomic_json
 
 
@@ -89,12 +89,25 @@ class DatabaseSnapshotTests(unittest.TestCase):
 
     def test_fresh_snapshot_reuses_checks_and_existing_snapshot_is_revalidated(self) -> None:
         """同一次创建复用检查结果，既有完成清单仍要求完整复核。@return 无。"""
-        with (patch('system_update_database._digest', wraps=_digest) as digest,
-              patch('system_update_database._logical', wraps=_logical) as logical):
+        with patch('system_update_database.verify_snapshot', wraps=verify_snapshot) as verify:
             snapshot = self.snapshot()
-            self.assertEqual((2, 4), (digest.call_count, logical.call_count))
+            verify.assert_not_called()
             self.assertEqual(snapshot, self.snapshot())
-            self.assertEqual((4, 6), (digest.call_count, logical.call_count))
+            verify.assert_called_once_with(self.folder, 'synthetic', self.operation)
+
+    def test_one_database_failure_leaves_unpublished_pair_for_retry(self) -> None:
+        """并行失败时保留意图，重试同一次操作才发布完整清单。"""
+        self.folder.mkdir(parents=True, mode=0o700)
+        blocked = self.folder / 'gateway.sqlite'
+        blocked.symlink_to(self.root / DATABASES['gateway'])
+        with self.assertRaisesRegex(ValueError, '必须为独立普通文件'):
+            self.snapshot()
+        self.assertFalse((self.folder / 'manifest.json').exists())
+        self.assertTrue((self.folder / 'bench.sqlite').is_file())
+        self.assertEqual(self.values(), ['synthetic-before', 'synthetic-before'])
+        blocked.unlink()
+        snapshot = self.snapshot()
+        self.assertEqual(snapshot, verify_snapshot(self.folder, 'synthetic', self.operation))
 
     def test_partial_restore_resumes_same_pair(self) -> None:
         """第一库替换后中断可继续恢复同一组。@return None。"""

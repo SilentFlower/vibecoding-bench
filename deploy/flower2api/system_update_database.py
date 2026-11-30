@@ -8,8 +8,10 @@ import shutil
 import sqlite3
 import sys
 import uuid
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing
 from datetime import datetime
+from multiprocessing import get_context
 from pathlib import Path
 from source_layout import source_path
 from stat import S_ISREG
@@ -164,6 +166,37 @@ def verify_snapshot(folder: Path, deployment: str, operation: dict) -> dict:
     return value
 
 
+def _snapshot_database(data: Path, folder: Path, name: str, relative: str) -> dict:
+    """复制并核验本次操作中的一份数据库快照。"""
+    source, target = data / relative, folder / (name + '.sqlite')
+    original = _file(source)
+    if target.exists():
+        _file(target)
+        target.unlink()
+    descriptor = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    os.close(descriptor)
+    with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True)) as current:
+        current.execute('BEGIN')
+        logical = _logical(current)
+        exists = current.execute("SELECT 1 FROM sqlite_master WHERE name='system_schema_migrations'").fetchone()
+        version = current.execute('SELECT COALESCE(MAX(version),0) FROM system_schema_migrations').fetchone()[0] if exists else 0
+        with closing(sqlite3.connect(target)) as snapshot:
+            current.backup(snapshot)
+            # 完成快照只保留一个独立文件，校验和轮换不依赖短命 WAL/SHM。
+            snapshot.execute('PRAGMA journal_mode=DELETE')
+            if snapshot.execute('PRAGMA integrity_check').fetchall() != [('ok',)] or _logical(snapshot) != logical:
+                raise ValueError('数据库快照未通过完整性验证')
+    after = _file(source)
+    if (original.st_dev, original.st_ino) != (after.st_dev, after.st_ino):
+        raise ValueError('快照期间数据库文件归属发生变化')
+    _sync(target)
+    entry = {'relative_path': relative, 'size': _file(target).st_size,
+        'sha256': _digest(target), 'logical_sha256': logical, 'uid': original.st_uid,
+        'gid': original.st_gid, 'mode': original.st_mode & 0o777, 'schema_version': version}
+    _check_snapshot_file(target, relative, entry)
+    return entry
+
+
 def create_snapshot(data: Path, folder: Path, deployment: str, operation: dict) -> dict:
     """在写入者停止后保存两个数据库及 WAL 已提交事务。
 
@@ -205,34 +238,12 @@ def create_snapshot(data: Path, folder: Path, deployment: str, operation: dict) 
             raise ValueError('数据库快照目录已有其他操作')
     else:
         atomic_json(intent, binding)
-    databases = {}
-    for name, relative in DATABASES.items():
-        source, target = data / relative, folder / (name + '.sqlite')
-        original = _file(source)
-        if target.exists():
-            _file(target)
-            target.unlink()
-        descriptor = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-        os.close(descriptor)
-        with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True)) as current:
-            current.execute('BEGIN')
-            logical = _logical(current)
-            exists = current.execute("SELECT 1 FROM sqlite_master WHERE name='system_schema_migrations'").fetchone()
-            version = current.execute('SELECT COALESCE(MAX(version),0) FROM system_schema_migrations').fetchone()[0] if exists else 0
-            with closing(sqlite3.connect(target)) as snapshot:
-                current.backup(snapshot)
-                # 完成快照只保留一个独立文件，校验和轮换不依赖短命 WAL/SHM。
-                snapshot.execute('PRAGMA journal_mode=DELETE')
-                if snapshot.execute('PRAGMA integrity_check').fetchall() != [('ok',)] or _logical(snapshot) != logical:
-                    raise ValueError('数据库快照未通过完整性验证')
-        after = _file(source)
-        if (original.st_dev, original.st_ino) != (after.st_dev, after.st_ino):
-            raise ValueError('快照期间数据库文件归属发生变化')
-        _sync(target)
-        databases[name] = {'relative_path': relative, 'size': _file(target).st_size,
-            'sha256': _digest(target), 'logical_sha256': logical, 'uid': original.st_uid,
-            'gid': original.st_gid, 'mode': original.st_mode & 0o777, 'schema_version': version}
-        _check_snapshot_file(target, relative, databases[name])
+    # 独立进程并行处理逻辑摘要，不继承更新服务的线程、SQLite 连接和维护锁。
+    # 退出执行池前等待两库写入停止。只有两份结果齐全才发布同一张清单。
+    with ProcessPoolExecutor(max_workers=len(DATABASES), mp_context=get_context('spawn')) as executor:
+        jobs = {name: executor.submit(_snapshot_database, data, folder, name, relative)
+            for name, relative in DATABASES.items()}
+        databases = {name: job.result() for name, job in jobs.items()}
     value = {**binding, 'databases': databases, 'completed_at': utc_now()}
     atomic_json(folder / 'manifest.json', value)
     # 同一次持锁创建已核对两库并落盘。重启后复用或恢复已有快照时重新校验文件内容。

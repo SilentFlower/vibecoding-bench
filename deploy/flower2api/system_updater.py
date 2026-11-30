@@ -603,7 +603,8 @@ class SystemUpdater:
                     self._phase(operation, 'preparing', download_progress=value)
                     reported_at, reported_unit = now, unit
 
-                prepared_images = self.backend.prepare(operation['target'], selected['selection'], folder, report)
+                prepared_images = self.backend.prepare(operation['target'], selected['selection'], folder, report,
+                    original_control=operation['original']['selection']['control'])
             if self._cancelled(operation):
                 self._finish(operation, 'cancelled')
                 return

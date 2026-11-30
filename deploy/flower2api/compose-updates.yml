@@ -1,6 +1,9 @@
 # 首次接入后显式叠加此模板；目录由 root 独立更新服务管理。
 services:
   gateway:
+    healthcheck:
+      start_period: 5s
+      start_interval: 500ms
     environment:
       V3_ACCOUNT_RELEASE: ${V3_ACCOUNT_RELEASE:?需要精确账号镜像来源}
       V3_UPDATE_GATE_DIR: /run/v3-updates/gate
