@@ -1,0 +1,67 @@
+{
+  "id": "claude-v2-auto-binding",
+  "name": "claude-v2-auto-binding",
+  "title": "修复 Claude V2 换版后网关绑定自动承接",
+  "description": "节点和本机账号换版后自动续接已生效 V2 账号，恢复提示词选项，保持升级切换速度，并同 V2 额度换号修复一次发版。",
+  "status": "in_progress",
+  "dev_type": null,
+  "scope": null,
+  "package": "gateway",
+  "priority": "P2",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-11-30",
+  "completedAt": null,
+  "closeout": {
+    "status": "pending",
+    "closedAt": null,
+    "blockers": []
+  },
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "intentRouting": {
+      "autoCreated": true,
+      "createdAt": "2026-11-30T04:25:25Z",
+      "contextKey": "codex_01a229d1-ffd2-7df0-a7e3-e92b2c9f7c53",
+      "implementationStarted": false,
+      "baseline": {
+        "head": "c2a76b2e7b5c899c6d79b38578833329d349ed3b",
+        "status": [],
+        "repositories": [
+          {
+            "root": ".",
+            "head": "c2a76b2e7b5c899c6d79b38578833329d349ed3b",
+            "status": [],
+            "worktreeDiffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "indexDiffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "untracked": [],
+            "conflicts": [],
+            "integration": [],
+            "fingerprint": "c0ca0fc6e30264c4fcc35a945c9b03a6a7c0b6a595d421bfb9082fcc81416634"
+          }
+        ],
+        "fingerprint": "c63e92485bd68f413d26a8e244842c20f9f1904e33b0955b33a23a69aedbac50"
+      }
+    }
+  },
+  "progress": {
+    "completedSteps": [
+      "完成 V2 发送器后台交接和提示词恢复。网关全量回归、V1/V2 切号和 V2 零业务请求交接通过。",
+      "签名发布 v1.50.3。正式清单、联合镜像和迁移证据归属已核对，真实旧库升级和回退演练通过。",
+      "US 中央已升级并通过接单验证。本机账号、main 和德国节点均自动完成后台换版。11-14 的 V2 接单及提示词配置已恢复。"
+    ],
+    "partialStep": "记录 US 实测耗时。同宿主同负载的 codex-proxy-rs 对照待测。",
+    "nextStep": "测量 codex-proxy-rs 对照耗时。专项核查 11-5 的原发送器历史。",
+    "notes": "US 发行 system-ci-46356961146-1。镜像准备 35 秒，安装到接单 36 秒，暂停 34 秒，双库快照 14 秒。安装复用准备回执，节点和账号在中央恢复后完成。11-5 仍需第 99 代对应的可信换版依据。",
+    "updatedAt": "2026-11-30T05:21:46Z"
+  }
+}
