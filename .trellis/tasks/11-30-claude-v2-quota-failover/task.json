@@ -1,0 +1,41 @@
+{
+  "id": "claude-v2-quota-failover",
+  "name": "claude-v2-quota-failover",
+  "title": "修复 Claude V2 额度冷却和账号切换",
+  "description": "让 V2 官方额度 429 走共用冷却与换号。修复原账号关闭接收后可独立生成的续问仍锁在原账号。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "gateway",
+  "priority": "P1",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-11-30",
+  "completedAt": "2026-11-30",
+  "closeout": {
+    "status": "closed",
+    "closedAt": "2026-11-30T04:25:17Z",
+    "blockers": []
+  },
+  "branch": "fix/claude-v2-quota-failover",
+  "base_branch": "flower2api",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {},
+  "progress": {
+    "completedSteps": [
+      "完成 Claude V2 额度冷却及停接换号的网关修复",
+      "通过 V1/V2 定向回归、网关单元和集成测试"
+    ],
+    "partialStep": null,
+    "nextStep": "网关发布后复核真实额度拒绝与换号",
+    "notes": "默认套件通过 856 项。V1 与 V2 的隔离回环分别核对 21 与 20 个场景。",
+    "updatedAt": "2026-11-30T04:25:17Z"
+  }
+}
