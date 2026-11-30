@@ -1742,22 +1742,27 @@ transport.submit(prepared, body, ttfb_timeout).await
 
 ### 1. Scope / Trigger
 
-- 修改Messages的native分流、429分类、账号切换、临时退避、并发许可或准入截止时适用。所有模型实际收到的上游HTTP429使用相同执行路径，模型范围及分类优先级继续由AccountSelectionContext和AccountService所有。
+- 修改 Messages 的转发内核、429 分类、关闭接收后的选号、并发许可或准入截止时适用。V1 和普通转发使用完整的 429 分类。V2 已确认的受管账号 5 小时和 7 天额度拒绝进入同一冷却和换号路径。
 
 ### 2. Signatures
 
 - AccountService::handle_rate_limit_with_context返回RateLimitDecision::{Quarantined,RetryOtherAccount,RequestBackoff(Duration),PassThrough}。
+- `AccountService::handle_confirmed_quota_rejection(account_id, usage, retry_after_secs)` 接收本次明确拒绝的窗口，返回 `Result<Option<RateLimitDecision>, AppError>`。`AccountStore::record_rate_limit_cooldown` 更新原有 `rate_limit_reset_at`、`rate_limited_at` 和原因字段。
 - Gateway私有响应扩展RateLimitResponseDecision(Arc<RateLimitDecision>)保留完整决定；该扩展只在进程内使用。
 - GatewayService::prepare_rate_limit_retry(response,account,scheduling,slot_guard,exclude_ids,backoff_retry_ids,last_response) -> Result<Option<Response>,AppError>：Some为立即交付的业务拒绝，None为继续原选号循环，原准入到期返回AdmissionLimited。
 
 ### 3. Contracts
 
 - finish_forward_response完成被动额度观察、响应缓冲和分类后，保存完整决定。原有转发与native分支共同执行，不能只传递退避时长而丢失PassThrough。
+- V2 在鉴权 sender 的最终 HTTP 429 上核对单值 `x-v3-tui-error-source: managed_oauth_http`，使用同次响应内明确拒绝且具备有效重置时间的普通额度窗口。5 小时与 7 天按共用阈值和优先级分类。过往用量和发送前限流各自保持原处理。
+- 冷却写入先于可重试响应进入选号。只对活跃账号写持久冷却，并保留已有的更晚恢复时间。该写入与人工状态、接收开关及工作开关独立。
 - PassThrough返回当前429正文及必要响应头，本次请求结束。该分支不新增容量拒绝反馈，账号全局冷却保持原分类合同。
 - Quarantined与RetryOtherAccount排除本次账号，释放槽位/凭据活动，保留末次429后重新选号。前者已写入账号冷却，后者保持模型级范围；实际绑定、Token allow/block、Fable门禁及容量规则继续由原选择器与claim/admit裁决。
 - RequestBackoff复用原账号软退避，默认10秒，同账号每请求最多一次该类退避重试；再次命中按原规则进入排除分支。等待前释放槽位和凭据活动，V3等待受原SchedulingRequest绝对截止限制，重试不延长预算。
 - 选号失败时，已有末次429按原有优先级返回；准入超时和已存在认证排除等分支保持原优先级。分类调用失败仍使用原有排除/末次响应兜底，不伪造业务分类。
 - 每次实际提交建立独立job/attempt，身份按当次目标账号重建。签名修复返回的429同样进入共用执行；绑定CAS竞争按原循环重新选号。未知提交、断线、普通400及已交付输出各自保持原错误边界。
+- 停接或冷却下，当前请求可以从其完整历史独立生成时，先检查原工具组归属及令牌允许和禁止范围，再让合格的 V1、V2 候选参与选号。原工具回执、活动子代理、摘要和已登记重连继续使用其绑定。原账号的在途回执由原流程收尾。
+- 两种内核接力同一独立工具续问时，`ReceiptFork::claim` 按入口主体、会话和请求摘要共用持久认领。`tui_native_turns` 中的已认领或未知提交阻止相同分支再次发送。V1 只记录本次独立生成及交付，后续工具按 V1 的原生完整历史路径转发。重连校验缓存账号和当前生效内核。
 
 ### 4. Validation & Error Matrix
 
@@ -1765,6 +1770,10 @@ transport.submit(prepared, body, ttfb_timeout).await
 | --- | --- |
 | 明确429且分类为PassThrough | 返回该次429及正文，本次拒绝之后追加提交为0 |
 | 账号容量拒绝 | 原分类写入冷却，排除后尝试合格候选 |
+| V2 已确认普通窗口耗额且独立生成 | 保存账号冷却并释放原槽位，按原截止尝试合格候选 |
+| V2 429 缺少同次明确额度证据 | 保留原响应及其来源语义 |
+| 原账号停接且完整历史已验证 | 独立生成可交给获准且接收请求的 V1 或 V2 备用账号 |
+| 令牌范围内所有候选均停接 | 新请求返回 503，模型尝试为 0 |
 | Fable模型级拒绝 | 换本次账号，保持模型级状态边界 |
 | 临时拒绝 | 同号有限退避重试，等待期间槽位为0 |
 | 原1秒准入预算遇10秒退避 | 原期限到达后返回本地429，模型仅提交首次 |
@@ -1775,6 +1784,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 ### 5. Scenarios and Examples
 
 - 正常：native A明确容量429后选择B成功，两次attempt的账号身份、源版本和请求UUID分别对应。后续相同会话继续由B承载。
+- V2 原账号的工具组已收口时，完整历史可以交给 V1 备用账号生成下一轮。并发重试复用同次执行。原账号和备用账号各自保存真实归属。
 - 边界：Fable周用量已达到设置阈值，首次选号直接使用合格备选；原账号未被本轮发送。
 - 错误用法：只把RequestBackoff写入扩展，其余429一律换号。正确处理是传递完整分类，并让PassThrough立即返回。
 - 错误用法：先持有并发槽位等待10秒，或为重试创建新准入期限。正确处理是先归还许可，再用原SchedulingRequest等待。
@@ -1782,7 +1792,8 @@ transport.submit(prepared, body, ttfb_timeout).await
 ### 6. Tests Required
 
 - business_rate_limit_passthrough_preserves_response_without_switching：原有直连和V3调度入口均只发送一次，保留429正文/request-id，账号冷却和槽位符合原规则。
-- tests/native_rate_limit_fixture.py驱动native_rate_limit_gateway_roundtrip：280/293两版、21组场景覆盖容量/Fable/业务429、额度预过滤、Token范围、候选耗尽、签名修复后429、未知提交、1秒期限、退避取消与10秒同号重试；核对实际提交顺序、目标身份、诊断、绑定与槽位。
+- `tests/native_rate_limit_fixture.py` 驱动 `native_rate_limit_gateway_roundtrip`，覆盖 280/293 两种入口画像和固定 293 发送器，核对 21 组容量、业务 429、额度预过滤、令牌范围、签名修复及原期限场景的发送顺序与归属。
+- 在网关目录运行 `python3 -B tests/native_rate_limit_fixture.py --v2`，核对官方 5 小时及 7 天冷却、候选耗尽、停接、跨内核独立续问、并发重连、真实回执与未知提交。断言发送次数、目标账号、冷却字段、槽位和 503 的零模型尝试。
 - CCRB_TEST_RATE_LIMIT_ONLY=1运行scripts/testing/cc2api-native.ts：使用登记的280/293实际执行体，普通API与完整原生输入各一次业务429，共四次TLS实收；独立核验CCH，保留request-id及正文，单次attempt且无账号冷却。
 
 ## Scenario: 原生发送前拒绝原因与入站正文采集

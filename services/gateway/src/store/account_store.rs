@@ -1186,6 +1186,34 @@ impl AccountStore {
         Ok(())
     }
 
+    /// 对当前活跃账号写入额度冷却，保留已存在的更长冷却和人工状态。
+    /// @param id 发生限流的账号。@param reason 已脱敏的限流原因。
+    /// @param reset_at 本次确定的恢复时间。@return 持久化结果。
+    pub(crate) async fn record_rate_limit_cooldown(
+        &self,
+        id: i64,
+        reason: &str,
+        reset_at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        let reset_param = self.ts(2);
+        let q = format!(
+            "UPDATE accounts SET rate_limited_at={}, rate_limit_reset_at={reset_param},
+                disable_reason=$3, updated_at={}
+            WHERE id=$4 AND status='active'
+                AND (rate_limit_reset_at IS NULL OR rate_limit_reset_at <= {reset_param})",
+            self.ts(1),
+            self.now_expr()
+        );
+        sqlx::query(&q)
+            .bind(self.fmt_time(Utc::now()))
+            .bind(self.fmt_time(reset_at))
+            .bind(reason)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// 保存账号停用状态及可选限流时间。
     /// @param id 目标账号ID。
     /// @param status 调用方决定的账号状态。
@@ -1468,6 +1496,48 @@ mod tests {
             pool,
             driver: driver.to_string(),
         }
+    }
+
+    /// 迟到的短周期额度拒绝不能缩短长冷却或覆盖人工停用。@return 无。
+    #[tokio::test]
+    async fn rate_limit_cooldown_preserves_later_reset_and_manual_status() {
+        let store = make_store("sqlite").await;
+        migrate_legacy(&store.pool, "sqlite").await.unwrap();
+        sqlx::query(
+            "INSERT INTO accounts(id,name,email,status,token,device_id)
+                     VALUES(1,'quota','quota@example.invalid','active','synthetic','device')",
+        )
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        let long = Utc::now() + chrono::Duration::days(2);
+        let short = Utc::now() + chrono::Duration::hours(2);
+        store
+            .record_rate_limit_cooldown(1, "周额度", long)
+            .await
+            .unwrap();
+        store
+            .record_rate_limit_cooldown(1, "五小时", short)
+            .await
+            .unwrap();
+        let current = store.get_by_id(1).await.unwrap();
+        assert_eq!(
+            current.rate_limit_reset_at.unwrap().timestamp(),
+            long.timestamp()
+        );
+        assert_eq!(current.disable_reason, "周额度");
+        store
+            .disable_account(1, AccountStatus::Disabled, "人工停用", None)
+            .await
+            .unwrap();
+        store
+            .record_rate_limit_cooldown(1, "五小时", short)
+            .await
+            .unwrap();
+        let current = store.get_by_id(1).await.unwrap();
+        assert_eq!(current.status, AccountStatus::Disabled);
+        assert_eq!(current.disable_reason, "人工停用");
+        assert!(current.rate_limit_reset_at.is_none());
     }
 
     /// 验证过滤发生在分页前，搜索特殊字符按字面匹配。

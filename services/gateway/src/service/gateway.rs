@@ -75,8 +75,8 @@ use crate::service::runtime_transport::{self, PreparedRequest};
 use crate::service::system_update::{InferenceCutover, UpdateActivity};
 use crate::service::tui_backend::{self, TUI_V2};
 use crate::service::tui_native_drain::{
-    NativeTurn, ReceiptFork, active_agent_account, continuation_account, receipt_fork,
-    recovery_row, summary_account,
+    NATIVE_FORK_BINDING, NativeTurn, ReceiptFork, active_agent_account, continuation_account,
+    receipt_fork, recovery_row, summary_account,
 };
 use crate::service::tui_reconnect::{self, BeforeHeaders, Reconnects, Reservation};
 use crate::service::tui_sender_response::RefusalProjectionFailure;
@@ -2044,14 +2044,14 @@ impl GatewayService {
         } else {
             None
         };
-        let mut replay_owner = reconnect_key
+        let mut replay_route = reconnect_key
             .as_ref()
-            .and_then(|key| self.tui_reconnects.account(key));
-        if let Some(owner) = replay_owner {
-            // V2 响应缓存的存活期可能长于账号切换，按当前生效值决定是否接回。
+            .and_then(|key| self.tui_reconnects.route(key));
+        if let Some((owner, backend)) = replay_route {
+            // 响应缓存可能早于内核切换，按当前生效值决定是否接回。
             match self.account_svc.tui_backend(owner).await {
-                Ok(state) if state.active == TUI_V2 => {}
-                Ok(_) | Err(AppError::NotFound) => replay_owner = None,
+                Ok(state) if state.active == backend => {}
+                Ok(_) | Err(AppError::NotFound) => replay_route = None,
                 Err(error) => return Err(error),
             }
         }
@@ -2094,7 +2094,7 @@ impl GatewayService {
         };
         let tool_owner = if let Some(owner) = summary {
             Some(owner)
-        } else if let Some(owner) = replay_owner {
+        } else if let Some((owner, _)) = replay_route {
             Some(owner)
         } else if let Some(fork) = &fork {
             Some(fork.account)
@@ -2143,6 +2143,13 @@ impl GatewayService {
                 "V2 子代理和工具结果的原账号不符".into(),
             ));
         }
+        // 分叉用请求自带的完整历史新开一轮，仍需验证原工具组归属。
+        let portable_fork = scheduling_request.is_some()
+            && fork.as_ref().is_some_and(|fork| !fork.source_claimed)
+            && summary.is_none()
+            && replay_route.is_none()
+            && agent_account.is_none();
+        let can_reselect = agent_account.is_none() && (tool_owner.is_none() || portable_fork);
         let allowed_ids = if let Some(owner) = tool_owner.or(agent_account) {
             if blocked_ids.contains(&owner)
                 || (!allowed_ids.is_empty() && !allowed_ids.contains(&owner))
@@ -2151,7 +2158,11 @@ impl GatewayService {
                     "工具结果的原账号已超出入口授权范围".into(),
                 ));
             }
-            vec![owner]
+            if portable_fork {
+                allowed_ids
+            } else {
+                vec![owner]
+            }
         } else {
             allowed_ids
         };
@@ -2195,7 +2206,7 @@ impl GatewayService {
                     ),
                 )
                 .await
-                .map_err(|_| AppError::AdmissionLimited { retry_after: 1 })?
+                .unwrap_or(Err(AppError::AdmissionLimited { retry_after: 1 }))
             } else {
                 self.account_svc
                     .select_account_with_selection_context(
@@ -2207,14 +2218,14 @@ impl GatewayService {
                     .await
             };
             if matches!(selection, Err(AppError::ServiceUnavailable(_)))
-                && replay_owner.is_none()
-                && let Some(owner) = reconnect_key
+                && replay_route.is_none()
+                && let Some(route) = reconnect_key
                     .as_ref()
-                    .and_then(|key| self.tui_reconnects.account(key))
-                && Some(owner) == tool_owner
+                    .and_then(|key| self.tui_reconnects.route(key))
+                && Some(route.0) == tool_owner
             {
                 // 选号等待期间，另一条相同请求已取得原轮。仅因这一状态变化再核验一次原账号。
-                replay_owner = Some(owner);
+                replay_route = Some(route);
                 continue;
             }
             let selected = match selection.inspect_err(|error| {
@@ -2285,7 +2296,7 @@ impl GatewayService {
                         messages_request
                             && agent_account.is_none()
                             && !native_summary
-                            && !tui_tool_history::has_result(&body_map)
+                            && (portable_fork || !tui_tool_history::has_result(&body_map))
                     })
                     .map(|request| request.deadline());
                 tui_backend::request_route(&self.account_svc, account, bootstrap_deadline).await?
@@ -2314,7 +2325,8 @@ impl GatewayService {
 
             let slot_units = request_slot_units(&path, &body_map);
 
-            if tool_owner.is_some() && account.request_backend != TUI_V2 {
+            let replay_native_fork = replay_route == Some((account.id, NATIVE_FORK_BINDING));
+            if tool_owner.is_some() && !selected_v2 && !portable_fork && !replay_native_fork {
                 return Err(AppError::BadRequest("工具结果的原执行路径已退场".into()));
             }
             if (agent_account.is_some() || native_summary) && account.request_backend != TUI_V2 {
@@ -2353,9 +2365,10 @@ impl GatewayService {
                 let auxiliary = native_summary || auxiliary_session_prefix.is_some() || permission_classifier;
                 let owner = (!auxiliary && (original_session.is_none() || !fixture))
                     .then_some((principal.id, original_session));
-                // 已无本地工具组的完整请求只用调用方提供的数据。它按本次选号取得普通生成容量。
+                let local_fork = fork.as_ref().filter(|fork| fork.account == account.id);
+                // 独立历史只用调用方提供的正文，在备用账号按新一轮准备。
                 let mut fresh = if !auxiliary
-                    && tool_owner.is_none()
+                    && (tool_owner.is_none() || (portable_fork && local_fork.is_none()))
                     && (native_receipt || ordinary_fork)
                     && let (Some(session), Some(key)) = (original_session, reconnect_key.as_ref())
                     && let Some(ids) = tui_tool_history::result_ids(&body_map)
@@ -2460,7 +2473,7 @@ impl GatewayService {
                 .await
                 .inspect_err(reject_classifier)?;
                 // 选号与就绪检查期间原进程可能已退出。持原账号路由读锁时按最新回执阶段准备。
-                let fork = fresh.as_ref().or(fork.as_ref());
+                let fork = fresh.as_ref().or(local_fork);
                 let recovery = if reconnect.is_some() && fork.is_none() {
                     recovery_row(
                         &self.account_svc.tui_database(),
@@ -2636,10 +2649,23 @@ impl GatewayService {
                 }
 
                 // 先准备物理进程或原轮身份，两类请求仍经过相同普通并发和发送准入。
-                let admission = self
+                let admission = match self
                     .acquire_v3_admission(&account, request, slot_units, Some(owned_tool_group))
                     .await
-                    .map_err(|error| error.report_tui(classifier_writer))?;
+                {
+                    Ok(admission) => admission,
+                    Err(GatewayAdmissionError::Rpm(AppError::ServiceUnavailable(_)))
+                        if can_reselect && !auxiliary && !owned_tool_group =>
+                    {
+                        // 选号后才关闭接收。私有预留尚未提交，可归还登记并走原候选集。
+                        if let Some(turn) = turn.take() {
+                            turn.release_rejected_prepare().await?;
+                        }
+                        exclude_ids.push(account.id);
+                        continue;
+                    }
+                    Err(error) => return Err(error.report_tui(classifier_writer)),
+                };
                 let original_tool = owned_tool_group && prepared.continuation;
                 let (credentials, mut failed_token, activity) = await_preparation(
                     Some(request),
@@ -2650,7 +2676,21 @@ impl GatewayService {
                 .inspect_err(reject_classifier)?;
                 let mut guard =
                     SlotReleaseGuard::new(admission.permit.with_credential_activity(activity));
-                let send_permit = request.admit(&account).await.inspect_err(reject_classifier)?;
+                let send_permit = match request.admit(&account).await {
+                    Ok(permit) => permit,
+                    Err(AppError::SchedulingConflict)
+                        if can_reselect && !auxiliary && !owned_tool_group =>
+                    {
+                        if let Some(turn) = turn.take() {
+                            turn.release_rejected_prepare().await?;
+                        }
+                        continue;
+                    }
+                    Err(error) => {
+                        reject_classifier(&error);
+                        return Err(error);
+                    }
+                };
                 if let Some(response) = session_policy_block::check_current()
                     .await
                     .inspect_err(reject_classifier)?
@@ -2920,14 +2960,69 @@ impl GatewayService {
                         }
                     }
                 }
-                let codings = response_content_codings(response.headers());
+                let mut rejection_retired = true;
                 if response.status().is_client_error()
                     && !release_sender_rejection
                     && let Some(turn) = turn.as_mut()
-                    && let Err(error) = turn.retire_v2_rejection().await
+                    && let Err(error) = turn.retire_rejection().await
                 {
+                    rejection_retired = false;
                     warn!(account_id = account.id, %error, "V2 拒绝响应的轮次状态待核对");
                 }
+                if response
+                    .extensions()
+                    .get::<RateLimitResponseDecision>()
+                    .is_some()
+                    && rejection_retired
+                    && !original_tool
+                    && !auxiliary
+                    && can_reselect
+                    && request.check_deadline().is_ok()
+                {
+                    // 本次已被模型明确拒绝。收完错误响应、归还本次槽位，再按原请求期限换号。
+                    let (parts, body) = response.into_parts();
+                    let response = match timeout_at(
+                        request.deadline(),
+                        to_bytes(body, SIGNATURE_ERROR_BODY_LIMIT),
+                    )
+                    .await
+                    {
+                        Ok(Ok(body)) => Response::from_parts(parts, Body::from(body)),
+                        _ => {
+                            let mut fallback = anthropic_error_response(
+                                StatusCode::TOO_MANY_REQUESTS,
+                                "rate_limit_error",
+                                "本机模型返回 HTTP 429",
+                            );
+                            if let Some(retry_after) = parts.headers.get("retry-after") {
+                                fallback
+                                    .headers_mut()
+                                    .insert("retry-after", retry_after.clone());
+                            }
+                            fallback
+                        }
+                    };
+                    if request.check_deadline().is_err() {
+                        return Ok(response);
+                    }
+                    if let Some(response) = self
+                        .prepare_rate_limit_retry(
+                            response,
+                            &account,
+                            Some(request),
+                            guard,
+                            &mut exclude_ids,
+                            &mut backoff_retry_ids,
+                            &mut last_resp,
+                        )
+                        .await?
+                    {
+                        return Ok(response);
+                    }
+                    self.account_svc.notify_tui_response_retired(account.id);
+                    continue;
+                }
+                let codings = response_content_codings(response.headers());
                 let status = response.status().as_u16();
                 let mut usage = response.status().is_success().then(|| {
                     let mut capture = UsageCapture::new(
@@ -2982,6 +3077,33 @@ impl GatewayService {
                     _ => Ok(response),
                 };
             }
+
+            let mut native_fork = if (portable_fork || replay_native_fork)
+                && let (Some(key), Some(principal), Some(session)) =
+                    (reconnect_key, api_token, original_session)
+            {
+                match self.tui_reconnects.reserve_native_fork(key, account.id)? {
+                    Reservation::Existing(reply) => return reply.subscribe(false).await,
+                    Reservation::First(writer) if portable_fork => {
+                        let mut turn =
+                            ReceiptFork::from_history(account.id, principal.id, session, &key)
+                                .claim(
+                                    self.account_svc.tui_database(),
+                                    account.id,
+                                    NATIVE_FORK_BINDING,
+                                    (principal.id, Some(session)),
+                                )
+                                .await?;
+                        let delivery = turn.track_delivery();
+                        Some((writer, turn, delivery))
+                    }
+                    Reservation::First(_) => {
+                        return Err(AppError::ServiceUnavailable("原回复已释放".into()));
+                    }
+                }
+            } else {
+                None
+            };
 
             // 先获得并发槽位，再做 RPM admission：排队中的请求还没有准备发往上游，
             // 不能提前占用当前分钟 RPM。若 RPM 饱和导致换号，返回前会释放本账号槽位。
@@ -3066,13 +3188,24 @@ impl GatewayService {
                         native_message_cache,
                         &native_disabled_thinking,
                         &mut native_oauth_retry_used,
+                        native_fork.as_ref().map(|(_, turn, _)| turn),
                     )
                     .await
                 {
                     Ok(response) => response,
-                    Err(AppError::SchedulingConflict) => continue,
+                    Err(AppError::SchedulingConflict) => {
+                        if let Some((_, turn, _)) = native_fork.take() {
+                            turn.release_rejected_prepare().await?;
+                        }
+                        continue;
+                    }
                     Err(error) => return Err(error),
                 };
+                if response.status().is_client_error()
+                    && let Some((_, turn, _)) = &mut native_fork
+                {
+                    turn.retire_rejection().await?;
+                }
                 if response.status() == StatusCode::TOO_MANY_REQUESTS {
                     if let Some(response) = self
                         .prepare_rate_limit_retry(
@@ -3099,6 +3232,14 @@ impl GatewayService {
                     )
                 });
                 let codings = response_content_codings(response.headers());
+                let (response, replay) = if let Some((writer, turn, delivery)) = native_fork {
+                    (
+                        turn.observe_native_fork_response(response, &codings),
+                        Some((writer, delivery)),
+                    )
+                } else {
+                    (response, None)
+                };
                 let (parts, body) = response.into_parts();
                 let guarded = SlotGuardBody::new(
                     body,
@@ -3110,7 +3251,21 @@ impl GatewayService {
                 .with_usage_capture(usage);
                 let guarded = guarded
                     .with_tui_retirement(tui_route.as_ref().map(|_| self.account_svc.clone()));
-                return Ok(Response::from_parts(parts, Body::new(guarded)));
+                let response = Response::from_parts(parts, Body::new(guarded));
+                return match replay {
+                    Some((writer, delivery)) => {
+                        writer
+                            .publish(
+                                response,
+                                cutover.clone(),
+                                Some(delivery),
+                                update_activity,
+                                None,
+                            )
+                            .await
+                    }
+                    None => Ok(response),
+                };
             }
             let request_account = account_for_request_profile(&account, request_profile);
             let tls_profile = tls_profile_for_account(&request_account, default_tls_profile);
@@ -3465,12 +3620,16 @@ impl GatewayService {
         })
     }
 
-    fn observe_tui_passive_usage(&self, account_id: i64, response: &reqwest::Response) {
-        let headers = response.headers();
+    async fn observe_tui_passive_usage(
+        &self,
+        account_id: i64,
+        status: StatusCode,
+        headers: &HeaderMap,
+    ) -> Option<RateLimitDecision> {
         let Some(usage) = extract_passive_usage(headers) else {
-            return;
+            return None;
         };
-        let kind = match response.status() {
+        let kind = match status {
             StatusCode::OK => UsageObservationKind::Allowed,
             StatusCode::TOO_MANY_REQUESTS
                 if runtime_transport::tui_projection_marker(
@@ -3483,9 +3642,22 @@ impl GatewayService {
                     headers,
                 ))
             }
-            _ => return,
+            _ => return None,
         };
+        let rejected = kind.rejected_usage(&usage);
         self.record_passive_usage(account_id, usage, kind);
+        let rejected = rejected?;
+        match self
+            .account_svc
+            .handle_confirmed_quota_rejection(account_id, &rejected, parse_retry_after(headers))
+            .await
+        {
+            Ok(decision) => decision,
+            Err(error) => {
+                warn!(account_id, %error, "V2 上游额度冷却写入失败");
+                None
+            }
+        }
     }
 
     fn record_passive_usage(&self, account_id: i64, usage: JsonValue, kind: UsageObservationKind) {
@@ -3531,9 +3703,12 @@ impl GatewayService {
                 runtime_transport::TUI_SIGNATURE_REPAIR,
                 "applied",
             );
-        if !fixture {
-            self.observe_tui_passive_usage(account.id, &response);
-        }
+        let quota_decision = if !fixture {
+            self.observe_tui_passive_usage(account.id, response.status(), response.headers())
+                .await
+        } else {
+            None
+        };
         let cli_version = response
             .headers()
             .get(runtime_transport::TUI_CLI_VERSION)
@@ -3605,6 +3780,14 @@ impl GatewayService {
             .extensions_mut()
             .remove::<RefusalProjectionFailure>()
             .filter(|_| !fixture && provider_error_source == Some("local_provider_event"));
+        if response.status() == StatusCode::TOO_MANY_REQUESTS
+            && let Some(decision) = quota_decision
+        {
+            request.capacity_rejected(account.id);
+            response
+                .extensions_mut()
+                .insert(RateLimitResponseDecision(Arc::new(decision)));
+        }
         if refusal_projection.is_some() && !model_response_received {
             diagnostics::observe_tui_model(diagnostics::TuiModelObservation::ResponseReceived);
         }
@@ -3976,6 +4159,7 @@ impl GatewayService {
     /// @param message_cache 原请求冻结的消息断点策略。
     /// @param disabled_thinking 原请求冻结的顶层thinking兼容配置。
     /// @param oauth_retry_used 本请求是否已实际提交过认证重试。
+    /// @param native_fork V1 接手时对应的独立生成登记。
     /// @return 最多一次修复或认证重试后的原生响应。
     async fn forward_native_messages(
         &self,
@@ -3991,6 +4175,7 @@ impl GatewayService {
         message_cache: MessageCacheControlRewrite,
         disabled_thinking: &DisabledThinkingRewrite,
         oauth_retry_used: &mut bool,
+        native_fork: Option<&NativeTurn>,
     ) -> Result<Response, AppError> {
         let deadline = scheduling
             .map(SchedulingRequest::deadline)
@@ -4026,6 +4211,7 @@ impl GatewayService {
                 message_cache,
                 disabled_thinking,
                 None,
+                native_fork,
             )
             .await?;
         if let Some(first) = rejected_oauth
@@ -4075,6 +4261,7 @@ impl GatewayService {
                     message_cache,
                     disabled_thinking,
                     Some(replay),
+                    native_fork,
                 ),
             )
             .await;
@@ -4124,6 +4311,7 @@ impl GatewayService {
                 message_cache,
                 disabled_thinking,
                 None,
+                native_fork,
             ),
         )
         .await
@@ -4150,6 +4338,7 @@ impl GatewayService {
     /// @param message_cache 原请求冻结的消息断点策略。
     /// @param disabled_thinking 原请求冻结的顶层thinking兼容配置。
     /// @param oauth_retry 已核验可复用的新凭据及首发映射。
+    /// @param native_fork 本次独立生成登记。
     /// @return 单次响应及仅供本请求比较的首发认证拒绝快照。
     async fn forward_native_messages_once(
         &self,
@@ -4166,6 +4355,7 @@ impl GatewayService {
         message_cache: MessageCacheControlRewrite,
         disabled_thinking: &DisabledThinkingRewrite,
         mut oauth_retry: Option<NativeOAuthRetry<'_>>,
+        native_fork: Option<&NativeTurn>,
     ) -> Result<(Response, Option<RejectedNativeOAuthAttempt>), AppError> {
         validate_native_account_features(account, headers, body_map)?;
         let log_mode = diagnostics::current_log_mode();
@@ -4346,6 +4536,9 @@ impl GatewayService {
         };
         if let Some(permit) = permit {
             permit.submitted();
+        }
+        if let Some(turn) = native_fork {
+            turn.mark_submitted();
         }
         info!(request_id = ?diagnostics::current_request_id(), native_job_id = %id,
             account_id = account.id, layer = "gateway", reason = "native_submission",
@@ -9689,6 +9882,7 @@ mod tests {
                     MessageCacheControlRewrite::Off,
                     &DisabledThinkingRewrite::off(),
                     &mut false,
+                    None,
                 )
                 .await
                 .unwrap();

@@ -3074,21 +3074,8 @@ impl AccountService {
     ) -> Result<RateLimitDecision, AppError> {
         match Self::determine_rate_limit_window(account, retry_after_secs, body, usage, context) {
             RateLimitWindowDecision::Quarantine(reason, reset_at) => {
-                warn!(
-                    "account {} rate limited ({}) until {}",
-                    account.id,
-                    reason,
-                    reset_at.to_rfc3339()
-                );
-                self.store
-                    .disable_account(
-                        account.id,
-                        crate::model::account::AccountStatus::Active,
-                        reason,
-                        Some(reset_at),
-                    )
-                    .await?;
-                Ok(RateLimitDecision::Quarantined)
+                self.quarantine_rate_limited_account(account.id, reason, reset_at)
+                    .await
             }
             RateLimitWindowDecision::RetryOtherAccount(reason, reset_at) => {
                 if let Some(reset_at) = reset_at {
@@ -3126,6 +3113,37 @@ impl AccountService {
         }
     }
 
+    /// 按传统 429 的额度窗口规则处理受管 V2 响应中已确认拒绝的普通窗口。
+    /// @param account_id 实际发送账号。@param usage 仅包含本次上游拒绝的窗口。
+    /// @param retry_after_secs 同一上游响应的重试间隔。@return 存在额度冷却时返回对应决定。
+    pub(super) async fn handle_confirmed_quota_rejection(
+        &self,
+        account_id: i64,
+        usage: &serde_json::Value,
+        retry_after_secs: Option<i64>,
+    ) -> Result<Option<RateLimitDecision>, AppError> {
+        let Some(window) = classify_rate_limit(usage, USAGE_HIT_THRESHOLD) else {
+            return Ok(None);
+        };
+        let (reason, reset_at) = window.cooldown(rate_limit_retry_at(retry_after_secs));
+        self.quarantine_rate_limited_account(account_id, reason, reset_at)
+            .await
+            .map(Some)
+    }
+
+    async fn quarantine_rate_limited_account(
+        &self,
+        account_id: i64,
+        reason: &str,
+        reset_at: chrono::DateTime<Utc>,
+    ) -> Result<RateLimitDecision, AppError> {
+        self.store
+            .record_rate_limit_cooldown(account_id, reason, reset_at)
+            .await?;
+        warn!(account_id, reason, %reset_at, "账号额度冷却");
+        Ok(RateLimitDecision::Quarantined)
+    }
+
     /// 判断这条 429 该如何限流。
     ///
     /// 返回账号级冷却、请求级等待或单请求透传三类结果。
@@ -3139,27 +3157,14 @@ impl AccountService {
         usage: Option<serde_json::Value>,
         context: &AccountSelectionContext,
     ) -> RateLimitWindowDecision {
-        let now = Utc::now();
-        let retry_after_reset_at = retry_after_secs
-            .map(|secs| now + chrono::Duration::seconds(secs.min(MAX_RETRY_AFTER_SECS)));
+        let retry_after_reset_at = rate_limit_retry_at(retry_after_secs);
         let usage_for_common = usage.as_ref().unwrap_or(&account.usage_data);
 
         // 当前 429 明确拒绝的普通窗口，或无当前证据时的缓存窗口，比通用 retry-after
         // 更能说明真实隔离周期。特别是 7 天墙不能被 5 小时防御上限提前截断。
-        match classify_rate_limit(usage_for_common, USAGE_HIT_THRESHOLD) {
-            Some(RateLimitWindow::SevenDay(reset_at)) => {
-                return RateLimitWindowDecision::Quarantine(
-                    "周限额已满",
-                    later_reset_at(reset_at, retry_after_reset_at),
-                );
-            }
-            Some(RateLimitWindow::FiveHour(reset_at)) => {
-                return RateLimitWindowDecision::Quarantine(
-                    "5 小时限额已满",
-                    later_reset_at(reset_at, retry_after_reset_at),
-                );
-            }
-            None => {}
+        if let Some(window) = classify_rate_limit(usage_for_common, USAGE_HIT_THRESHOLD) {
+            let (reason, reset_at) = window.cooldown(retry_after_reset_at);
+            return RateLimitWindowDecision::Quarantine(reason, reset_at);
         }
 
         if context.is_fable_quota_fallback_active() && account.auth_type == AccountAuthType::Oauth {
@@ -3337,6 +3342,24 @@ enum RateLimitWindow {
     SevenDay(chrono::DateTime<Utc>),
     /// 5 小时窗口命中，携带其 resets_at。
     FiveHour(chrono::DateTime<Utc>),
+}
+
+impl RateLimitWindow {
+    fn cooldown(
+        self,
+        retry_after_reset_at: Option<chrono::DateTime<Utc>>,
+    ) -> (&'static str, chrono::DateTime<Utc>) {
+        let (reason, reset_at) = match self {
+            Self::SevenDay(reset_at) => ("周限额已满", reset_at),
+            Self::FiveHour(reset_at) => ("5 小时限额已满", reset_at),
+        };
+        (reason, later_reset_at(reset_at, retry_after_reset_at))
+    }
+}
+
+fn rate_limit_retry_at(retry_after_secs: Option<i64>) -> Option<chrono::DateTime<Utc>> {
+    retry_after_secs
+        .map(|secs| Utc::now() + chrono::Duration::seconds(secs.min(MAX_RETRY_AFTER_SECS)))
 }
 
 fn later_reset_at(

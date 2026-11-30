@@ -24,7 +24,8 @@ use super::runtime_transport::{
     TuiBodyPolicy, has_tui_billing_marker, tui_agent_header, tui_cli_format, tui_model_headers,
 };
 use super::system_update::{InferenceCutover, UpdateActivity};
-use super::tui_native_drain::Delivery;
+use super::tui_backend::TUI_V2;
+use super::tui_native_drain::{Delivery, NATIVE_FORK_BINDING};
 use super::usage::ReconnectUsage;
 use crate::error::AppError;
 
@@ -186,9 +187,17 @@ pub(super) struct Writer {
 }
 
 impl Reconnects {
-    /// 在调度前定位原账号，随后仍须经过本次访问过滤及绑定核对。@param key 请求摘要。@return 原账号。
-    pub(super) fn account(&self, key: &Key) -> Option<i64> {
-        self.entries.lock().unwrap().get(key).map(|v| v.account)
+    /// 在调度前定位原账号和后端，随后仍须经过本次访问过滤及绑定核对。
+    /// @param key 请求摘要。@return 原账号和生效后端。
+    pub(super) fn route(&self, key: &Key) -> Option<(i64, &'static str)> {
+        self.entries.lock().unwrap().get(key).map(|reply| {
+            let backend = if reply.binding == NATIVE_FORK_BINDING {
+                NATIVE_FORK_BINDING
+            } else {
+                TUI_V2
+            };
+            (reply.account, backend)
+        })
     }
 
     /// 只撤下已经交付工具调用的这一代回复，现有读者继续持有原回复。
@@ -212,6 +221,16 @@ impl Reconnects {
         binding: &str,
     ) -> Result<Reservation, AppError> {
         self.reserve_reply(key, account, binding, false)
+    }
+
+    /// 为 V1 接手的 V2 独立生成共用重连索引。
+    /// @param key 请求摘要。@param account 已授权的 V1 账号。@return 第一个写者或原响应。
+    pub(super) fn reserve_native_fork(
+        &self,
+        key: Key,
+        account: i64,
+    ) -> Result<Reservation, AppError> {
+        self.reserve_reply(key, account, NATIVE_FORK_BINDING, false)
     }
 
     /// 只共享进行中的真实权限判定。@param identity 已核验请求摘要。@param account 账号。@param binding 发送器绑定。

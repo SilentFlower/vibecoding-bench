@@ -236,7 +236,8 @@ mod rate_limit_tests {
                 };
                 for (record, account_id) in sent.iter().zip(expected_accounts) {
                     assert_eq!(record["account_id"], account_id, "{label}");
-                    assert_eq!(record["version"], version, "{label}");
+                    // 两种入口画像都由当前 V1 固定的 2.1.293 发送器承载。
+                    assert_eq!(record["version"], "2.1.293", "{label}");
                     assert_eq!(record["body"]["model"], payload["model"]);
                     assert_eq!(record["body"]["messages"][0], payload["messages"][0]);
                     let expected = if account_id == primary.id {
@@ -297,6 +298,363 @@ mod rate_limit_tests {
                         .await
                         .unwrap();
                     assert_eq!(all.last().unwrap()["account_id"], backup.id);
+                }
+            }
+        }
+    }
+}
+
+/// 通过已鉴权的回环 sender 覆盖 V2 额度拒绝与暂停接收。
+mod tui_quota_tests {
+    use super::{
+        GatewayService, create_oauth_gateway_account_with_credentials,
+        test_gateway_service_with_scheduling,
+    };
+    use crate::model::account::Account;
+    use crate::model::api_token::{ApiToken, ApiTokenStatus};
+    use crate::service::account_work::AccountWorkUpdate;
+    use crate::service::request_session::claude_explicit_key;
+    use crate::service::runtime_transport::tui_account_status;
+    use crate::service::tui_backend::TUI_V2;
+    use crate::service::tui_native_drain::TUI_V2_RECEIPT_VERSION;
+    use crate::store::memory::MemoryStore;
+    use axum::body::{Body, to_bytes};
+    use axum::extract::Request;
+    use chrono::{Duration, Utc};
+    use reqwest::Client;
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    async fn configure_v2(
+        service: &GatewayService,
+        index: i64,
+        priority: i32,
+    ) -> (Account, String) {
+        let mut account = create_oauth_gateway_account_with_credentials(
+            service,
+            &format!("tui-quota-{index}@example.invalid"),
+            &format!("synthetic-v2-access-{index}"),
+            &format!("synthetic-v2-refresh-{index}"),
+            Utc::now() + Duration::hours(1),
+            priority,
+        )
+        .await;
+        account.proxy_url = "http://127.0.0.1:1".into();
+        service.account_svc.update_account(&account).await.unwrap();
+        let (binding, idle) = tui_account_status(&account).await.unwrap();
+        assert!(idle);
+        let state = service.account_svc.tui_backend(account.id).await.unwrap();
+        service
+            .account_svc
+            .update_tui_backend(account.id, &state, TUI_V2, "", &binding)
+            .await
+            .unwrap();
+        assert_eq!(account.id, index);
+        (account, binding)
+    }
+
+    /// 验证停接和撞墙都能释放粘性，正式 sender 的实际提交次数与轮次归属可回读。
+    /// @return 无，失败显示产生差异的用例名。
+    #[tokio::test]
+    #[ignore = "由 tests/native_rate_limit_fixture.py --v2 提供独立回环 sender"]
+    async fn tui_quota_and_account_failover() {
+        assert_eq!(std::env::var("FLOWER_RATE_LIMIT_FIXTURE").unwrap(), "v2");
+        let client = Client::builder().no_proxy().build().unwrap();
+        let observations = format!("{}/observations", std::env::var("V3_RUNTIME_URL").unwrap());
+        for (scenario, expected_status, expected_accounts, expect_cooldown) in [
+            ("quota-5h", 200, &[1, 2][..], true),
+            ("quota-7d", 200, &[1, 2][..], true),
+            ("exhausted", 429, &[1][..], true),
+            ("restricted", 429, &[1][..], true),
+            ("unconfirmed", 429, &[1][..], false),
+            ("local", 429, &[1][..], false),
+            ("prepare-limited", 429, &[][..], false),
+            ("closed", 200, &[2][..], false),
+            ("both-closed", 503, &[][..], false),
+            ("fork-closed", 200, &[2][..], false),
+            ("fork-blocked", 503, &[][..], false),
+            ("fork-bad-history", 400, &[][..], false),
+            ("fork-quota", 200, &[1, 2][..], true),
+            ("fork-quota-v1", 200, &[1, 2][..], true),
+            ("fork-closed-v1", 200, &[2][..], false),
+            ("fork-sealed-closed-v1", 200, &[2][..], false),
+            ("fork-unknown-v1", 502, &[1][..], false),
+            ("fork-unknown", 502, &[1][..], false),
+            ("receipt-closed", 503, &[][..], false),
+            ("receipt-quota", 429, &[1][..], true),
+        ] {
+            let (service, store) = test_gateway_service_with_scheduling(
+                Arc::new(MemoryStore::new()),
+                "http://127.0.0.1:1".into(),
+                "http://127.0.0.1:1".into(),
+                true,
+            )
+            .await;
+            let (primary, binding) = configure_v2(&service, 1, 10).await;
+            let (backup, _) = configure_v2(&service, 2, 20).await;
+            if scenario.ends_with("-v1") {
+                let current = service.account_svc.tui_backend(backup.id).await.unwrap();
+                service
+                    .account_svc
+                    .update_tui_backend(backup.id, &current, "native293", "", "")
+                    .await
+                    .unwrap();
+            }
+            let session = Uuid::new_v4().to_string();
+            let label = format!("{scenario}-{session}");
+            let token = ApiToken {
+                id: 123,
+                name: "合成令牌".into(),
+                token: "synthetic-secret".into(),
+                allowed_accounts: if scenario == "restricted" {
+                    "1".into()
+                } else {
+                    "1,2".into()
+                },
+                blocked_accounts: if scenario == "fork-blocked" {
+                    "2".into()
+                } else {
+                    String::new()
+                },
+                status: ApiTokenStatus::Active,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            };
+            let key = claude_explicit_key(token.id, &session);
+            let scheduler = service.account_svc.scheduler().unwrap();
+            assert!(
+                scheduler
+                    .store
+                    .claim_binding(primary.id, &key, None)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            let set_accepting = |id, api_accepting| {
+                service.account_svc.work_controls.update(
+                    id,
+                    AccountWorkUpdate {
+                        api_accepting: Some(api_accepting),
+                        ..Default::default()
+                    },
+                )
+            };
+            if scenario.contains("closed")
+                || scenario == "fork-blocked"
+                || scenario == "fork-bad-history"
+            {
+                set_accepting(primary.id, false).await.unwrap();
+            }
+            if matches!(scenario, "both-closed" | "exhausted") {
+                set_accepting(backup.id, false).await.unwrap();
+            }
+            if scenario == "unconfirmed" {
+                store
+                    .update_usage(
+                        primary.id,
+                        &json!({"five_hour": {"utilization": 100,
+                            "resets_at": (Utc::now() + Duration::hours(2)).to_rfc3339()}})
+                        .to_string(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let mut payload = json!({
+                "model": "claude-sonnet-4-6", "max_tokens": 128, "stream": false,
+                "metadata": {"user_id": json!({"session_id":session}).to_string()},
+                "messages": [{"role": "user", "content": label}]
+            });
+            let pool = service.account_svc.tui_database();
+            let sealed = scenario == "fork-sealed-closed-v1";
+            let group = r#"["tool_quota_case"]"#;
+            let parent_tools = if sealed {
+                let until = (Utc::now() + Duration::hours(1)).timestamp_millis();
+                format!("#{until:020}E{:x}", Sha256::digest(group))
+            } else {
+                group.into()
+            };
+            if scenario.starts_with("fork-") || scenario.starts_with("receipt-") {
+                sqlx::query("INSERT INTO tui_native_turns VALUES('parent',1,$1,$2,$3,$4,$5)")
+                    .bind(token.id)
+                    .bind(&session)
+                    .bind(&binding)
+                    .bind(TUI_V2_RECEIPT_VERSION)
+                    .bind(&parent_tools)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                payload["tools"] = json!([{"name": "Read", "input_schema": {"type": "object"}}]);
+                let mut results = vec![json!({
+                    "type": "tool_result",
+                    "tool_use_id": if scenario == "fork-bad-history" { "tool_wrong" } else { "tool_quota_case" },
+                    "content": "合成工具结果"
+                })];
+                if scenario.starts_with("fork-") {
+                    let text = if sealed {
+                        "<system-reminder>合成提醒</system-reminder>"
+                    } else {
+                        "继续回答一个独立问题"
+                    };
+                    results.push(json!({"type": "text", "text": text}));
+                }
+                payload["messages"].as_array_mut().unwrap().extend([
+                    json!({"role": "assistant", "content": [{"type": "tool_use", "id": "tool_quota_case", "name": "Read", "input": {}}]}),
+                    json!({"role": "user", "content": results}),
+                ]);
+            }
+            if sealed {
+                payload["system"] = json!([{"type":"text",
+                    "text":"x-anthropic-billing-header: cc_version=2.1.293; cc_entrypoint=cli; cch=00000;"}]);
+            }
+            let send = |payload: &Value| {
+                let request = Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header(
+                        "user-agent",
+                        if sealed {
+                            "claude-cli/2.1.293 (external, cli)"
+                        } else {
+                            "AI-Hub-Monitor/1.0"
+                        },
+                    )
+                    .header("x-claude-code-session-id", &session)
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap();
+                service.handle_request(request, Some(&token))
+            };
+            let response = if matches!(scenario, "fork-closed" | "fork-closed-v1") {
+                let (first, second) = tokio::join!(send(&payload), send(&payload));
+                assert_eq!(second.status().as_u16(), expected_status, "{scenario}");
+                to_bytes(second.into_body(), 8192).await.unwrap();
+                first
+            } else {
+                send(&payload).await
+            };
+            let status = response.status().as_u16();
+            let root_id = response.headers()["x-cc2api-request-id"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let body = to_bytes(response.into_body(), 8192).await.unwrap();
+            if status != expected_status {
+                let diag = service.diagnostics_store().unwrap();
+                diag.flush().await.unwrap();
+                let observed = diag.detail(&root_id).await.unwrap();
+                panic!(
+                    "{scenario}: {status} != {expected_status}, {}\n{}",
+                    String::from_utf8_lossy(&body),
+                    serde_json::to_string(&observed).unwrap()
+                );
+            }
+            if matches!(scenario, "exhausted" | "restricted" | "receipt-quota") {
+                let error: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(error["error"]["message"], "合成模型 429");
+            }
+            if scenario.starts_with("fork-unknown") {
+                set_accepting(primary.id, false).await.unwrap();
+                let second = send(&payload).await;
+                assert!(second.status().is_client_error(), "{scenario}");
+                to_bytes(second.into_body(), 8192).await.unwrap();
+            }
+            let all: Vec<Value> = client
+                .get(&observations)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let sent: Vec<_> = all
+                .iter()
+                .filter(|record| record["label"] == label)
+                .collect();
+            let account_ids: Vec<i64> = sent
+                .iter()
+                .map(|record| record["account_id"].as_i64().unwrap())
+                .collect();
+            assert_eq!(account_ids, expected_accounts, "{scenario}");
+            if let [first, second] = sent.as_slice() {
+                assert_ne!(
+                    &first["reservation"],
+                    second.get("reservation").unwrap_or(&second["id"]),
+                    "{scenario}"
+                );
+            }
+            let current = store.get_by_id(primary.id).await.unwrap();
+            assert_eq!(
+                current.rate_limit_reset_at.is_some(),
+                expect_cooldown,
+                "{scenario}"
+            );
+            if let Some(reset) = current.rate_limit_reset_at {
+                assert_eq!(
+                    Some(reset.timestamp()),
+                    sent[0]["reset"].as_i64(),
+                    "{scenario}"
+                );
+            }
+            for account in [&primary, &backup] {
+                assert_eq!(
+                    service
+                        .account_svc
+                        .get_account_capacity_info(account)
+                        .await
+                        .current_concurrency_units,
+                    0,
+                    "{scenario}",
+                );
+            }
+            if expected_accounts.last() == Some(&2) {
+                let bound = scheduler.lookup_binding(Some(&key)).await.unwrap().unwrap();
+                assert_eq!(bound.account_id, backup.id, "{scenario}");
+            }
+            if scenario.starts_with("fork-") || scenario == "receipt-closed" {
+                let parent: String =
+                    sqlx::query_scalar("SELECT tools FROM tui_native_turns WHERE id='parent'")
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                assert_eq!(parent, parent_tools, "{scenario}");
+            }
+            if scenario.starts_with("quota-") || scenario == "both-closed" {
+                let diagnostics = service.diagnostics_store().unwrap();
+                diagnostics.flush().await.unwrap();
+                let result = diagnostics.detail(&root_id).await.unwrap();
+                assert_eq!(
+                    result.request.attempt_count as usize,
+                    sent.len(),
+                    "{scenario}"
+                );
+                if scenario.starts_with("quota-") {
+                    assert_eq!(result.attempts[0].status_code, Some(429));
+                    assert_eq!(
+                        result.attempts[1].retry_reason.as_deref(),
+                        Some("account_rate_limit")
+                    );
+                    assert!(
+                        !store
+                            .list_schedulable()
+                            .await
+                            .unwrap()
+                            .iter()
+                            .any(|a| a.id == primary.id)
+                    );
+                    store
+                        .set_rate_limit(primary.id, Utc::now() - Duration::seconds(1))
+                        .await
+                        .unwrap();
+                    assert!(
+                        store
+                            .list_schedulable()
+                            .await
+                            .unwrap()
+                            .iter()
+                            .any(|a| a.id == primary.id)
+                    );
                 }
             }
         }
