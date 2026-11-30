@@ -39,14 +39,57 @@ function store(name, record) {
   }
 }
 
-/** 按供应商块索引及分片序号关联计数；正文仍由官方 turn.step 回调交付。 */
-function opening(body, request) {
+/** 旁读同一响应的计数和工具边界。@param body 原始字节流。@param request 上游回执 ID。
+ * @param signal 原请求的取消信号。@return 原字节流。
+ */
+function opening(body, request, signal) {
   const decoder = new TextDecoder()
   let prefix = '', skipping = false, thinking = null
+  let started = false, observedTool = false, blocked = false, nextIndex = 0, cancelled = false
+  const openBlocks = new Map()
+  function observeToolBoundary(event) {
+    if (blocked || event.type === 'ping') return
+    if (event.type === 'message_start' && !started && Array.isArray(event.message?.content)
+        && event.message.content.length === 0) {
+      started = true
+      return
+    }
+    const { type, index } = event
+    if (started && type === 'content_block_start' && index === nextIndex) {
+      const block = event.content_block
+      if (block?.type === 'tool_use' && typeof block.id === 'string' && block.id
+          && typeof block.name === 'string' && block.name && block.input && typeof block.input === 'object'
+          && !Array.isArray(block.input) && Object.keys(block.input).length === 0) {
+        observedTool = true
+      } else if (!['text', 'thinking', 'redacted_thinking'].includes(block?.type)) {
+        blocked = true
+        return
+      }
+      openBlocks.set(index, block.type)
+      nextIndex++
+      return
+    }
+    if (type === 'content_block_delta' && openBlocks.has(index)) {
+      const delta = event.delta
+      const kind = openBlocks.get(index)
+      if ((kind === 'tool_use' && delta?.type === 'input_json_delta' && typeof delta.partial_json === 'string')
+          || (kind === 'thinking' && delta?.type === 'thinking_delta' && typeof delta.thinking === 'string')
+          || (kind === 'thinking' && delta?.type === 'signature_delta' && typeof delta.signature === 'string')
+          || (kind === 'text' && delta?.type === 'text_delta' && typeof delta.text === 'string')
+          || (kind === 'text' && delta?.type === 'citations_delta' && delta.citation)) return
+    }
+    // 原生引擎可能推迟向 Mod 报告关闭。原始流中一项工具闭合就收紧整个组。
+    if (type === 'content_block_stop' && openBlocks.has(index) && openBlocks.get(index) !== 'tool_use') {
+      openBlocks.delete(index)
+      return
+    }
+    blocked = true
+  }
   function observe(frame) {
     const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')
     if (!data) return
     const event = JSON.parse(data)
+    observeToolBoundary(event)
     if (event.type === 'message_start') return save(request, event)
     if (event.type === 'content_block_start' && event.content_block?.type === 'thinking') {
       thinking = { index: event.index, ordinal: 0, counts: [], display: event.content_block.display }
@@ -67,26 +110,59 @@ function opening(body, request) {
     store('flower-thinking-progress.json', { pid: process.pid, request, index: thinking.index,
       counts: thinking.counts, display: thinking.display })
   }
-  return body.pipeThrough(new TransformStream({
-    transform(bytes, controller) {
-      const text = prefix + decoder.decode(bytes, { stream: true })
-      const separator = /\r?\n\r?\n/g
-      let start = 0, match
-      while ((match = separator.exec(text))) {
-        if (!skipping && match.index - start <= 65536) {
-          try { observe(text.slice(start, match.index)) } catch { thinking = null }
-        } else {
-          // 一帧超出预览上限后，该块后续的序号就不再可靠。
+  function inspect(bytes) {
+    const text = prefix + decoder.decode(bytes, { stream: true })
+    const separator = /\r?\n\r?\n/g
+    let start = 0, match
+    while ((match = separator.exec(text))) {
+      if (!skipping && match.index - start <= 65536) {
+        try { observe(text.slice(start, match.index)) } catch {
           thinking = null
+          blocked = true
         }
-        start = separator.lastIndex
-        skipping = false
+      } else {
+        // 旁读跳过任一帧后，工具边界和该思考块的后续序号均失去依据。
+        thinking = null
+        blocked = true
       }
-      if (text.length - start > 65536) skipping = true
-      prefix = skipping ? text.slice(Math.max(start, text.length - 3)) : text.slice(start)
-      controller.enqueue(bytes)
+      start = separator.lastIndex
+      skipping = false
+    }
+    if (text.length - start > 65536) skipping = true
+    prefix = skipping ? text.slice(Math.max(start, text.length - 3)) : text.slice(start)
+  }
+  function recordCut() {
+    if (!cancelled && !signal?.aborted && observedTool && !blocked && !skipping && !prefix && !decoder.decode()) {
+      try {
+        store('flower-interrupted-tool.json', { pid: process.pid, request })
+        // 原生 SDK 可以在断流后继续等待。立即由同一进程报告已截断响应，唤醒公开流。
+        if (processEgress) transport('interrupted-tool', {request}).catch(() => {})
+      } catch {}
+    }
+  }
+  const reader = body.getReader()
+  return new ReadableStream({
+    async pull(controller) {
+      let part
+      try { part = await reader.read() } catch (error) {
+        recordCut()
+        controller.error(error)
+        return
+      }
+      if (cancelled) return
+      if (part.done) {
+        recordCut()
+        controller.close()
+        return
+      }
+      inspect(part.value)
+      controller.enqueue(part.value)
     },
-  }))
+    cancel(reason) {
+      cancelled = true
+      return reader.cancel(reason)
+    },
+  }, { highWaterMark: 0 })
 }
 
 /** 只旁读短小的 Messages 错误，按实际返回的请求 ID 交付签名错误依据。 */
@@ -181,7 +257,7 @@ if (NativeSession && process.env.FLOWER_TUI_DIRECT_REQUIRED === '1') {
           let delivered = response.body
           // 先确认响应接受此只读属性，再接入原流。观察端失败时 CLI 仍可直接读取原字节。
           Object.defineProperty(response, 'body', { get: () => delivered, configurable: true })
-          delivered = opening(delivered, id)
+          delivered = opening(delivered, id, init?.signal ?? input?.signal)
         }
       } catch {}
       if (ticket !== undefined) {

@@ -10,6 +10,7 @@ import gzip
 from hashlib import sha256
 from io import BytesIO
 import hmac
+from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -18,6 +19,7 @@ from pathlib import Path
 import secrets
 import select
 import shutil
+from sqlite3 import Error as SQLiteError
 import struct
 from subprocess import TimeoutExpired
 import sys
@@ -400,6 +402,7 @@ class _Actor:
         self.history = None
         self.expected = None
         self.receipt_revision = None
+        self.continuation_retry = None
         self.handed_back = False
         self.parked_at = None
         self.wait_until = None
@@ -835,11 +838,17 @@ class _Actor:
         with self.changed:
             if self.dead.is_set():
                 raise RuntimeError("原工具步骤已退出")
-            if (event and event.get("type") == "content_block_start"
-                    and event.get("content_block", {}).get("type") in ("tool_use", "server_tool_use")):
-                # 新指令可能随下一帧到达客户端，从此不能再派发产生它的旧步骤。
+            started = (event and event.get("type") == "content_block_start"
+                       and isinstance(event.get("content_block"), dict)
+                       and event["content_block"].get("type") in ("tool_use", "server_tool_use"))
+            if started:
+                # 在发布首帧前让旧版和升级排空沿用原保护。单次例外只能在进程退场后登记。
                 self.driver.checkpoints.new_tool(self.identity, self.receipt_revision)
-            block = step.observe(event)
+            try:
+                block = step.observe(event)
+            except (ValueError, TypeError, KeyError, AttributeError):
+                step.protect_tool_replay = True
+                raise
         if self.reservation.get("agent_summary"):
             # 进度回复只交给辅助请求，模型输出不能创建业务工具派工。
             return
@@ -930,6 +939,11 @@ class _Actor:
         return actual == expected
 
     def _claim_model_step(self, step):
+        handle = self.claim
+        if handle.kind == "recovered" and not self.driver.checkpoints.submit(
+            self.identity, self.receipt_revision, handle.request_digest, True
+        ):
+            raise InputRejection("recovery_used")
         if self.room_lease is not None:
             self.room_lease.startup_finished()
         step.claimed = True
@@ -1175,10 +1189,6 @@ class _Actor:
                             source="tui_cli_input_guard")
                     if clears and handle.thinking is None:
                         inferred_thinking = thinking
-                if handle.kind == "recovered" and not self.driver.checkpoints.submit(
-                    self.identity, self.receipt_revision, handle.request_digest, True
-                ):
-                    raise InputRejection("recovery_used")
                 self._claim_model_step(step)
                 raw, handle.raw = handle.raw, None
                 account_token = handle.account_token
@@ -1288,7 +1298,18 @@ class _Actor:
         @param step 已认领的模型步骤。@param upstream 原始 SSE 字节流。@return 供内层 CLI 消费的原帧。
         """
         tail = bytearray()
-        for wire, event in wire_events(upstream):
+        frames = wire_events(upstream)
+        while True:
+            try:
+                wire, event = next(frames)
+            except StopIteration:
+                with self.changed:
+                    step.source_cut = not self.dead.is_set() and not step.stopped
+                break
+            except (EOFError, IncompleteRead, OSError) as error:
+                with self.changed:
+                    step.source_cut = not self.dead.is_set() and not step.stopped
+                raise RuntimeError("原模型响应体提前结束") from error
             if (self.reservation["session_id"].startswith(SUGGESTION_SESSION_PREFIX)
                     and event is not None and event.get("type") == "content_block_start"
                     and event.get("content_block", {}).get("type") in ("tool_use", "server_tool_use")):
@@ -1301,6 +1322,7 @@ class _Actor:
                     raise RuntimeError("模型轮已取消")
                 if terminal_error:
                     # 上游已建立 SSE 时保留其原始 error 记录，不能伪造正常 message_stop。
+                    step.source_cut = True
                     self._publish([wire])
                     self.finished = True
                     self.expected = None
@@ -1342,6 +1364,11 @@ class _Actor:
             self.finished = False
             self.agent_offers = {}
             self.step = WireStep(handle.tools)
+            self.continuation_retry = (
+                (self.receipt_revision, handle.request_digest, handle.native_stream_limit,
+                 handle.reservation.get("reservation_id"))
+                if handle.kind == "continuation" and handle.stream else None
+            )
             self.history = handle.history
             self.answers = {} if handle.kind == "recovered" else handle.answers
             self.wait_until = None
@@ -1441,6 +1468,24 @@ def _receipt_request(body, reservation, *, cache_ttl=None, previous=None):
                 if digest([normalized, *scope]) == previous:
                     return previous
     return request
+
+
+def _native_receipt_fallback(body, reservation, native_limit, *, cache_ttl=None):
+    limit = body.get("max_tokens")
+    if (native_limit is not None and body.get("stream") is False and type(limit) is int
+            and 0 < limit < native_limit and reservation.get("input_format") == "claude_code"
+            and native_input(body, "claude_code")):
+        # 只还原此次前后两种表示的差异，用完整原摘要验证其他参数与真实回执。
+        original = {**body, "stream": True, "max_tokens": native_limit}
+        return _receipt_request(original, reservation, cache_ttl=cache_ttl)
+    return None
+
+
+def _receipt_retry(body, reservation, previous, native_limit, *, cache_ttl=None):
+    if (_receipt_request(body, reservation, cache_ttl=cache_ttl, previous=previous) == previous
+            or _native_receipt_fallback(body, reservation, native_limit, cache_ttl=cache_ttl) == previous):
+        return previous
+    raise ValueError("已提交的工具结果或模型参数与重试不符")
 
 
 def _auto_mode_classifier(body):
@@ -1570,6 +1615,11 @@ class _Reserved:
         self.instruction_location = None
         self.sent = self.completed = False
         self.request_digest = request_digest
+        limit = body.get("max_tokens")
+        self.native_stream_limit = (
+            limit if stream and is_native and reservation.get("input_format") == "claude_code"
+            and type(limit) is int and limit > 0 else None
+        )
 
     @property
     def cli_version(self) -> str | None:
@@ -1621,7 +1671,8 @@ class _Reserved:
             self.upstream_session_id = command.get("upstream_session_id")
             if self.answers:
                 recorded = actor.driver.checkpoints.submit(
-                    actor.identity, actor.receipt_revision, self.request_digest, False
+                    actor.identity, actor.receipt_revision, self.request_digest, False,
+                    recovery_preflight=self.kind == "recovered",
                 )
                 if self.kind == "recovered" and not recorded:
                     raise ValueError("此恢复许可已消费或过期")
@@ -1797,6 +1848,18 @@ class SessionDriver:
                           file=sys.stderr, flush=True)
         with self.lock:
             if self.sessions.get(actor.identity) is actor:
+                with actor.changed:
+                    step = actor.step
+                    if (actor.continuation_retry is not None and step is not None and step.claimed
+                            and step.partial_client_tool and (step.source_cut or (
+                                actor.direct is not None and actor.direct.interrupted_tool(step)))):
+                        revision, request, native_limit, reservation_id = actor.continuation_retry
+                        try:
+                            recorded = self.checkpoints.mark_interrupted_tool(actor.identity, revision, request, native_limit)
+                        except (OSError, SQLiteError):
+                            recorded = False
+                        print(_json({"event": "tui_interrupted_tool_receipt", "reservation_id": reservation_id,
+                                     "recorded": recorded}), file=sys.stderr, flush=True)
                 del self.sessions[actor.identity]
                 try:
                     actor.slot.release_after_close()
@@ -2281,6 +2344,7 @@ class SessionDriver:
             )
             request = _receipt_request(body, reservation)
             active_request, active_ttl = request, native_cache_ttl
+            fallback_scope, fallback_request = None, None
             with self.lock:
                 while (actor := self.sessions.get(actor_key)) is not None:
                     with actor.changed:
@@ -2291,8 +2355,18 @@ class SessionDriver:
                             active_request = (request if active_ttl == native_cache_ttl
                                               else _receipt_request(body, reservation, cache_ttl=active_ttl))
                         prior = actor.claim
-                        retiring = actor.dead.is_set() or (prior is not None and prior.sent
-                                                           and prior.request_digest == active_request)
+                        retiring = actor.dead.is_set()
+                        if not retiring and prior is not None and prior.sent:
+                            retiring = prior.request_digest == active_request
+                            if (not retiring and prior.kind == "continuation" and prior.native_stream_limit is not None
+                                    and actor.step is not None and actor.step.partial_client_tool):
+                                scope = (prior.native_stream_limit, active_ttl)
+                                if fallback_scope != scope:
+                                    fallback_scope = scope
+                                    fallback_request = _native_receipt_fallback(
+                                        body, reservation, prior.native_stream_limit,
+                                        cache_ttl=active_ttl if active_ttl != native_cache_ttl else None)
+                                retiring = fallback_request is not None and fallback_request == prior.request_digest
                     if not retiring:
                         break
                     # 原网关退出时，发送器可能正在释放同一请求。只等待该步骤的监护线程。
@@ -2379,9 +2453,8 @@ class SessionDriver:
                         raise InputRejection("tool_history_changed") from None
                     raise
                 if native_checkpoint is None and prior_request is not None:
-                    request = _receipt_request(body, reservation, previous=prior_request)
-                    if prior_request != request:
-                        raise ValueError("已提交的工具结果或模型参数与重试不符")
+                    native_limit = self.checkpoints.interrupted_tool_limit(actor_key, revision)
+                    request = _receipt_retry(body, reservation, prior_request, native_limit)
 
         system_policy = reservation.get("client_system_prompt_policy", "append")
         if native_checkpoint is not None:
@@ -2392,9 +2465,8 @@ class SessionDriver:
             cold = ColdHistory.from_receipt_boundary(body, boundary, direct_options=direct_options)
             if cold is None:
                 raise InputRejection("unsupported_parameter")
-            request = _receipt_request(body, reservation, cache_ttl=cold.cache_ttl, previous=prior_request)
-            if prior_request is not None and prior_request != request:
-                raise ValueError("已提交的工具结果或模型参数与重试不符")
+            request = (_receipt_retry(body, reservation, prior_request, None, cache_ttl=cold.cache_ttl)
+                       if prior_request is not None else _receipt_request(body, reservation, cache_ttl=cold.cache_ttl))
             recovery_history = cold.resume_receipts(messages, signed_tool_models=signed_tool_models)
             if recovery_history is None:
                 reason = (direct_input_rejection(messages, native_cc=is_native)

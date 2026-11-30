@@ -51,6 +51,8 @@ class ReceiptCheckpoints:
             db.execute("CREATE INDEX IF NOT EXISTS agent_tool_history_expiry ON agent_tool_history(expires)")
             db.execute("""CREATE TABLE IF NOT EXISTS parked_receipts (
                 actor TEXT PRIMARY KEY, revision TEXT NOT NULL, scope TEXT NOT NULL, tools TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS interrupted_tool_receipts (
+                actor TEXT PRIMARY KEY, revision TEXT NOT NULL, native_limit TEXT)""")
             self.db = db
         return self.db
 
@@ -65,11 +67,14 @@ class ReceiptCheckpoints:
         now = time.time()
         revision = uuid4().hex
         with self.lock, self._connect() as db:
+            identity = digest(key)
             db.execute("DELETE FROM receipts WHERE expires <= ?", (now,))
             db.execute("DELETE FROM native_receipt_inputs WHERE actor NOT IN (SELECT actor FROM receipts)")
             db.execute("DELETE FROM cc_receipt_fork_scopes WHERE actor NOT IN (SELECT actor FROM receipts)")
             db.execute("DELETE FROM parked_receipts WHERE actor NOT IN (SELECT actor FROM receipts)")
             db.execute("DELETE FROM receipt_cli_versions WHERE actor NOT IN (SELECT actor FROM receipts)")
+            db.execute("DELETE FROM interrupted_tool_receipts WHERE actor=? OR actor NOT IN (SELECT actor FROM receipts)",
+                       (identity,))
             if cli_version is not None:
                 db.execute("INSERT OR REPLACE INTO receipt_cli_versions VALUES (?,?,?)", (digest(key), revision, cli_version))
             db.execute("DELETE FROM parked_receipts WHERE actor=?", (digest(key),))
@@ -102,12 +107,13 @@ class ReceiptCheckpoints:
         """
         with self.lock:
             row = self._connect().execute(
-                """SELECT r.session,r.history,r.blocks,r.request,r.state,r.revision,n.context FROM receipts r
+                """SELECT r.session,r.history,r.blocks,r.request,r.state,r.revision,n.context,i.revision FROM receipts r
                 LEFT JOIN native_receipt_inputs n ON r.actor=n.actor AND r.revision=n.revision
+                LEFT JOIN interrupted_tool_receipts i ON r.actor=i.actor AND r.revision=i.revision
                 WHERE r.actor=? AND r.expires>?""",
                 (digest(key), time.time())).fetchone()
         if row:
-            if not for_fork and row[4] == "tool_started":
+            if not for_fork and row[4] == "tool_started" and row[7] is None:
                 raise InputRejection("outstanding_tool")
             if not for_fork and row[4] == "recovered":
                 raise InputRejection("recovery_used")
@@ -173,19 +179,44 @@ class ReceiptCheckpoints:
                 (digest(scope), group, time.time())).fetchone()
         return row is not None
 
-    def submit(self, key, revision, request, recovered):
-        """冻结实际回执参数并消费单次恢复许可。@param key 身份。@param revision 原声明修订。@param request 参数摘要。
-        @param recovered 是否已确认原进程退出。@return 条件写入是否成功。
+    def mark_interrupted_tool(self, key, revision, request, native_limit):
+        """保留已退场续轮的半截工具证据。@param key 原 actor。@param revision 原回执。
+        @param request 原续轮摘要。@param native_limit 允许原生非流式回退时的原输出上限。@return 是否写入。
         """
         with self.lock, self._connect() as db:
-            return db.execute("""UPDATE receipts SET request=?, state=?
-                WHERE actor=? AND revision=? AND expires>? AND state='open' AND (request IS NULL OR request=?)""",
-                (request, "recovered" if recovered else "open", digest(key), revision, time.time(), request)).rowcount == 1
+            return db.execute("""INSERT OR IGNORE INTO interrupted_tool_receipts
+                SELECT actor,revision,? FROM receipts WHERE actor=? AND revision=? AND expires>?
+                AND state='tool_started' AND request=?""",
+                (str(native_limit) if native_limit is not None else None, digest(key), revision,
+                 time.time(), request)).rowcount == 1
+
+    def interrupted_tool_limit(self, key, revision):
+        """读取当前半截工具证据的原生降额上限。@param key 原 actor。@param revision 原回执。@return 上限或空。"""
+        with self.lock:
+            row = self._connect().execute("""SELECT i.native_limit FROM interrupted_tool_receipts i
+                JOIN receipts r ON r.actor=i.actor AND r.revision=i.revision
+                WHERE i.actor=? AND i.revision=? AND r.expires>? AND r.state='tool_started'""",
+                (digest(key), revision, time.time())).fetchone()
+        return int(row[0]) if row and row[0] is not None else None
+
+    def submit(self, key, revision, request, recovered, *, recovery_preflight=False):
+        """冻结实际回执参数并消费单次恢复许可。@param key 身份。@param revision 原声明修订。@param request 参数摘要。
+        @param recovered 是否消费已确认的恢复许可。@param recovery_preflight 是否预检恢复。@return 条件写入是否成功。
+        """
+        with self.lock, self._connect() as db:
+            return db.execute("""UPDATE receipts SET request=?, state=CASE WHEN ? THEN 'recovered' ELSE state END
+                WHERE actor=? AND revision=? AND expires>? AND (request IS NULL OR request=?)
+                AND (state='open' OR (? AND state='tool_started' AND EXISTS (
+                    SELECT 1 FROM interrupted_tool_receipts i WHERE i.actor=receipts.actor AND i.revision=receipts.revision
+                )))""",
+                (request, recovered, digest(key), revision, time.time(), request,
+                 recovered or recovery_preflight)).rowcount == 1
 
     def new_tool(self, key, revision):
         """登记新工具已开始输出。@param key 身份。@param revision 原声明修订。@return 无。"""
         with self.lock, self._connect() as db:
-            db.execute("UPDATE receipts SET state='tool_started' WHERE actor=? AND revision=?", (digest(key), revision))
+            db.execute("UPDATE receipts SET state='tool_started' WHERE actor=? AND revision=? AND state='open'",
+                       (digest(key), revision))
 
     def discard(self, key):
         """撤销已推进或已开始输出新工具的恢复依据。@param key 身份。@return 无。"""
@@ -194,6 +225,7 @@ class ReceiptCheckpoints:
             db.execute("DELETE FROM native_receipt_inputs WHERE actor=?", (digest(key),))
             db.execute("DELETE FROM cc_receipt_fork_scopes WHERE actor=?", (digest(key),))
             db.execute("DELETE FROM parked_receipts WHERE actor=?", (digest(key),))
+            db.execute("DELETE FROM interrupted_tool_receipts WHERE actor=?", (digest(key),))
 
     def close(self):
         """释放本地连接。@return 无。"""

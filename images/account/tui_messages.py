@@ -538,6 +538,8 @@ class WireStep:
         self.terminal_seen = False
         self.final = None
         self.tool_ids = set()
+        self.protect_tool_replay = False
+        self.source_cut = False
         # 后台回执可晚于进程退出，只保留原步骤标识即可核对等待归属。
         self.offer_group = object()
 
@@ -545,6 +547,11 @@ class WireStep:
     def blocks(self):
         """按提供方的索引返回已结束的内容块，用于原生工具回调与续轮证明。@return 内容块。"""
         return [block for block in self._records if block is not None]
+
+    @property
+    def partial_client_tool(self):
+        """检查本轮只观察到未闭合的客户端工具。@return 是否仍有安全恢复的可能。"""
+        return bool(self.tool_ids) and not self.protect_tool_replay and not self.stopped
 
     def observe(self, event):
         """只解析验证与续轮所需字段；原始事件独立交付给两端。@param event SSE 的 JSON。@return 本次完整关闭的块。"""
@@ -562,6 +569,8 @@ class WireStep:
             and isinstance(event.get("message"), dict)
         ):
             self.started = True
+            if event["message"].get("content", []) != []:
+                self.protect_tool_replay = True
             model = event["message"].get("model")
             if isinstance(model, str) and model:
                 self.response_model = model
@@ -574,6 +583,9 @@ class WireStep:
             block = event.get("content_block")
             if not isinstance(block, dict) or not isinstance(block.get("type"), str):
                 raise ValueError("模型内容块无效")
+            if (block["type"] not in ("text", "thinking", "redacted_thinking", "tool_use")
+                    or block["type"] == "tool_use" and block.get("input") != {}):
+                self.protect_tool_replay = True
             if block["type"] == "tool_use":
                 if (
                     block.get("name") not in self.names
@@ -594,6 +606,8 @@ class WireStep:
         ):
             active, hashes, arguments = self._open[index]
             delta = event["delta"]
+            if (active["type"] == "tool_use") != (delta["type"] == "input_json_delta"):
+                self.protect_tool_replay = True
             field = {
                 "text_delta": "text",
                 "thinking_delta": "thinking",
@@ -621,6 +635,9 @@ class WireStep:
             and index in self._open
         ):
             active, hashes, arguments = self._open.pop(index)
+            if active["type"] == "tool_use":
+                # 客户端可能在收到关闭帧时执行工具，完整消息的终帧可以晚到。
+                self.protect_tool_replay = True
             if arguments is not None:
                 active["input"] = json.loads(arguments or b"{}", object_pairs_hook=_unique, parse_constant=_invalid_number)
                 if not isinstance(active["input"], dict):

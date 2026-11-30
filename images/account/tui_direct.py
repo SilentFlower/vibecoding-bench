@@ -250,9 +250,14 @@ class DirectModel:
     def transport(self, action, data):
         """接收原进程传输观察器的私有认领。@param action 发送或回包。@param data 模型事实。@return 同轮许可。"""
         with self.actor.changed:
-            step, _ = self._current(sending=True)
+            step, handle = self._current(sending=action != '/transport/interrupted-tool')
             if not self.transport_bearer or self.authorized_turn != (step, step.native):
                 raise DirectRejected('该模型请求没有对应的受管核心回合')
+            if action == '/transport/interrupted-tool':
+                if (handle.kind == 'continuation' and handle.stream and self.request_id == data.get('request')
+                        and step.partial_client_tool and self.interrupted_tool(step)):
+                    self.actor.abort(RuntimeError('上游工具流在闭合前中断'))
+                return {}
         if action == '/transport/offer':
             return self.permit(data, scoped=True)
         if action == '/transport/status':
@@ -315,6 +320,7 @@ class DirectModel:
                     self.opening_path.unlink(missing_ok=True)
                     self.opening_path.with_name('flower-thinking-progress.json').unlink(missing_ok=True)
                     self.opening_path.with_name('flower-signature-error.json').unlink(missing_ok=True)
+                    self.opening_path.with_name('flower-interrupted-tool.json').unlink(missing_ok=True)
                     self.read_opening = True
             self.transcript_offset = 0
             if self.transcript is not None:
@@ -445,6 +451,21 @@ class DirectModel:
     def close_response(self, payload):
         """核对 CLI 的步骤结果后写入本地投影的终态。@param payload 已关联步骤结果。@return 无。"""
         self._observed(payload).finish(payload)
+
+    def interrupted_tool(self, step):
+        """核对原进程旁读的截断标记。@param step 已退场的投影步骤。@return 是否为同一 HTTPS 响应。"""
+        if (step is not self.step or not self.http_ok or not self.request_id or not self.read_opening
+                or self.opening_path is None or self.actor.process is None):
+            return False
+        try:
+            with ExitStack() as stack:
+                directory = _owned_dir(stack, self.opening_path.parent)
+                with _owned_file(directory, 'flower-interrupted-tool.json') as stream:
+                    # 直发投影可能延迟工具关闭，旁读原始帧会先看到任何完整工具或服务端工具。
+                    proof = json.loads(stream.read(4096))
+                    return proof == {'pid': self.actor.process.pid, 'request': self.request_id}
+        except (OSError, ValueError):
+            return False
 
 
 class _Projection:

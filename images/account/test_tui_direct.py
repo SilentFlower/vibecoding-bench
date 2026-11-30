@@ -127,6 +127,39 @@ class DirectModelTests(TestCase):
             self.assertFalse(self.claim.opening_usage_placeholder)
             self.assertEqual(self.events[-1]["delta"]["text"], "A")
 
+    def test_interrupted_tool_transport_requires_same_open_continuation(self):
+        """只有原进程、本次响应和未关闭工具同时匹配时唤醒公开流。@return 无。"""
+        self.actor.cli_version = "2.1.293"
+        self.actor.process = SimpleNamespace(pid=25)
+        self.claim.kind = "continuation"
+        self.step.names.add("Bash")
+        direct = DirectModel(self.actor)
+        with TemporaryDirectory() as directory:
+            direct.opening_path = Path(directory) / "flower-agent-opening.json"
+            direct.started.set()
+            direct.authorize_turn(self.scope)
+            ticket = direct.transport("/transport/offer", self.offer)["ticket"]
+            direct.transport("/transport/status", {
+                "ticket": ticket, "status": 200, "streaming": True, "requestId": "req_current",
+            })
+            self.claim.stream = True
+            self.step.observe({"type": "message_start", "message": {"content": []}})
+            self.step.observe({"type": "content_block_start", "index": 0, "content_block": {
+                "type": "tool_use", "id": "partial", "name": "Bash", "input": {},
+            }})
+            proof = direct.opening_path.with_name("flower-interrupted-tool.json")
+            proof.write_text(json.dumps({"pid": 26, "request": "req_current"}))
+            proof.chmod(0o600)
+            direct.transport("/transport/interrupted-tool", {"request": "req_current"})
+            proof.write_text(json.dumps({"pid": 25, "request": "req_current"}))
+            direct.transport("/transport/interrupted-tool", {"request": "req_previous"})
+            self.actor.abort.assert_not_called()
+            direct.transport("/transport/interrupted-tool", {"request": "req_current"})
+            self.actor.abort.assert_called_once()
+            self.step.observe({"type": "content_block_stop", "index": 0})
+            direct.transport("/transport/interrupted-tool", {"request": "req_current"})
+            self.actor.abort.assert_called_once()
+
     def publish(self, batch):
         """记录客户端此刻可读的实际帧。@param batch 单事件数据。@return 无。"""
         self.events.extend(json.loads(frame.split(b'\ndata: ', 1)[1]) for frame in batch)

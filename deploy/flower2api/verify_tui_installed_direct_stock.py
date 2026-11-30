@@ -6,7 +6,7 @@ from contextlib import ExitStack, closing
 from functools import partial
 from gzip import decompress
 from hashlib import file_digest, sha256
-from http.client import HTTPConnection
+from http.client import HTTPConnection, IncompleteRead
 from http.server import ThreadingHTTPServer
 from io import BytesIO
 import json
@@ -15,12 +15,13 @@ from pathlib import Path
 from shlex import join
 from shutil import copy2, copytree
 from socket import if_nameindex
+from sqlite3 import connect
 from ssl import DER_cert_to_PEM_cert
 from subprocess import PIPE, Popen, TimeoutExpired, run
 from sys import executable, path as module_path
 from tempfile import TemporaryDirectory
 from threading import Event
-from time import monotonic_ns
+from time import monotonic_ns, sleep
 from unittest.mock import patch
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -48,6 +49,7 @@ AGENT_ID = "toolu_ttl_agent_fixture"
 AGENT_NAME = "cache-probe"
 AGENT_QUESTION = "请委派已授权的隔离助手核对固定说明。"
 CHILD_QUESTION = "核对这条独立的合成说明。"
+INTERRUPTED_TOOL_ID = "toolu_interrupted_cold_fixture"
 STOCK_TOOLS = {"read": ("Read",), "mixed": ("Read",), "mixed-distinct": ("Glob", "Read"),
                "mixed-interleaved": ("Glob", "Read")}
 MIXED_CASES = {"mixed", "mixed-distinct", "mixed-interleaved"}
@@ -184,7 +186,7 @@ def observe_delivery(digest, model_peer, proxy_peer, proxy_port, sender_pid):
             "connection_owner": "interactive_cli", "sender_pid": sender_pid}
 
 
-def _observe_ingress(stack, requests, *, before_send=None):
+def _observe_ingress(stack, requests, *, before_send=None, on_event=None):
     class ClientObserver(fixture.QuietHandler):
         """透明转送外部官方客户端的 HTTP 请求，记录公开回包时点。"""
 
@@ -196,7 +198,7 @@ def _observe_ingress(stack, requests, *, before_send=None):
             incoming = json.loads(body) if messages else None
             if messages and before_send is not None:
                 before_send(incoming, self.headers)
-            with closing(HTTPConnection("127.0.0.1", 18090, timeout=40)) as connection:
+            with closing(HTTPConnection("127.0.0.1", 18090, timeout=135 if on_event is not None else 40)) as connection:
                 connection.request("POST", self.path, wire, dict(self.headers.items()))
                 response = connection.getresponse()
                 timing = {"public_response_headers_ns": monotonic_ns()}
@@ -208,18 +210,29 @@ def _observe_ingress(stack, requests, *, before_send=None):
                 self.end_headers()
                 public = bytearray()
                 if response.getheader("content-type", "").startswith("text/event-stream"):
-                    for raw, event in wire_events(response):
-                        if event is not None and "public_first_data_ns" not in timing:
-                            timing["public_first_data_ns"] = monotonic_ns()
-                        public.extend(raw)
-                        self.wfile.write(raw)
-                        self.wfile.flush()
+                    try:
+                        for raw, event in wire_events(response):
+                            if event is not None and "public_first_data_ns" not in timing:
+                                timing["public_first_data_ns"] = monotonic_ns()
+                            public.extend(raw)
+                            self.wfile.write(raw)
+                            self.wfile.flush()
+                            if event is not None and on_event is not None:
+                                on_event(event)
+                    except IncompleteRead:
+                        if on_event is None:
+                            raise
+                        timing["interrupted"] = True
                 else:
                     public.extend(response.read())
                     self.wfile.write(public)
                 if messages:
-                    requests.append((incoming, sha256(body).hexdigest(), response.status,
-                                     response.getheader("x-cc2api-request-id"), timing, bytes(public)))
+                    request_id = response.getheader("x-cc2api-request-id")
+                    requests.append((incoming, sha256(body).hexdigest(), response.status, request_id, timing, bytes(public)))
+                    if on_event is not None:
+                        fixture.startup_event("stock_interrupted_public_result", request_id=request_id,
+                                              status=response.status, stream=incoming.get("stream"),
+                                              max_tokens=incoming.get("max_tokens"))
 
     return fixture.serve(stack, ThreadingHTTPServer(("127.0.0.1", 0), ClientObserver))
 
@@ -782,18 +795,245 @@ def check_agent_cache(manage, token, account_id, received, homes, final, deliver
             "settings_saves": 1}
 
 
+class InterruptedAgentTool:
+    """隔离模型在子代理的第二条 Bash 只交付起始及半段参数后断开。"""
+
+    def __init__(self):
+        """等待公开端实际读取参数再断开模型。@return 无。"""
+        self.prefix = Event()
+        self.cut = False
+        self.live_prefix = Event()
+        self.live_replayed = Event()
+        self.replacement_received = Event()
+        self.competing_sent = Event()
+        self.restart_sender = None
+
+    @staticmethod
+    def prepare(wire):
+        """保持原响应头声明的长度。@param wire 合成模型完整响应。@return 原样响应。"""
+        return wire
+
+    def write(self, handler, wire):
+        """只截断已选中的模型响应。@param handler 隔离 HTTPS 连接。@param wire 原声明响应。@return 无。"""
+        if INTERRUPTED_TOOL_ID.encode() in wire:
+            prefix = wire.split(b"\n\n", 3)[:3]
+            handler.wfile.write(b"\n\n".join(prefix) + b"\n\n")
+            handler.wfile.flush()
+            assert self.prefix.wait(30), "公开客户端没有看到半段工具参数"
+            self.cut = True
+            handler.close_connection = True
+            fixture.startup_event("stock_child_tool_stream_cut", public_prefix=True)
+        elif b'"msg_ttl_child"' in wire:
+            first, start, delta, tail = wire.split(b"\n\n", 3)
+            handler.wfile.write(b"\n\n".join((first, start, delta)) + b"\n\n")
+            handler.wfile.flush()
+            assert self.live_replayed.wait(20), "并发读者未接回子代理的同一回复"
+            handler.wfile.write(tail)
+            handler.wfile.flush()
+        else:
+            if fixture.RECONNECT_ID.encode() in wire:
+                self.replacement_received.set()
+                assert self.competing_sent.wait(20), "原样重试未与非流式回退并发"
+            handler.wfile.write(wire)
+            handler.wfile.flush()
+
+    def reply(self, body, homes, final):
+        """生成父轮、子工具、替代轮和结尾。@param body 模型实收。@param homes 客户端目录。
+        @param final 预定父轮结尾。@return 合成 SSE。
+        """
+        if _agent_round(body) != "child":
+            return agent_cache_reply(body, homes, final)
+        assert "Bash" in {tool["name"] for tool in body["tools"]}
+        receipts = {block["tool_use_id"] for block in _tool_blocks(body, "tool_result")}
+        assert INTERRUPTED_TOOL_ID not in receipts
+        if fixture.RECONNECT_ID in receipts:
+            return agent_cache_reply(body, homes, final)
+        identifier = BASH_ID if BASH_ID not in receipts else (
+            fixture.RECONNECT_ID if self.cut else INTERRUPTED_TOOL_ID
+        )
+        (home,) = homes
+        command = join([executable, str(home / "fixture-bash.py"), identifier])
+        block = {"type": "tool_use", "id": identifier, "name": "Bash", "input": {"command": command}}
+        wire = fixture.message_sse(block, "tool_use", "msg_" + identifier)
+        if identifier != INTERRUPTED_TOOL_ID:
+            return wire
+        events = [event for _, event in wire_events(BytesIO(wire))]
+        events[0]["message"]["usage"]["input_tokens"] = fixture.INTERRUPTED_USAGE[0]
+        argument = events[2]["delta"]["partial_json"]
+        head = {**events[2], "delta": {"type": "input_json_delta", "partial_json": '{"command":'}}
+        events[2]["delta"]["partial_json"] = argument[len('{"command":'):]
+        return b"".join(map(fixture.frame, [*events[:2], head, *events[2:]]))
+
+    def check(self, manage, token, account_id, received, homes, final, deliveries):
+        """验证真实子代理回传两次工具结果并完成。@param manage 管理入口。@param token 合成公开令牌。
+        @param account_id 原绑定账号。@param received 模型实收。@param homes 客户端目录。
+        @param final 预定父轮结尾。@param deliveries 对端连接证据。@return 逐笔回执及尝试。
+        """
+        requests = []
+        agent_ids = set()
+        (home,) = homes
+        home.mkdir(mode=0o700)
+        (home / "fixture-bash.py").write_text(
+            "from pathlib import Path\nimport sys\n"
+            f"Path(__file__).with_name(sys.argv[1] + '.called').touch(exist_ok=False)\nprint({NOTE!r})\n"
+        )
+        settings = _tool_hook_settings(home, ("Bash",))
+        agents = {AGENT_NAME: {"description": "合成中断验收助手", "prompt": "核对固定工具结果。",
+                               "tools": ["Bash"], "model": "inherit"}}
+        assert manage("PUT", f"accounts/{account_id}", {"tui_cli_version": "2.1.293"})["tui_cli_version"] == "2.1.293"
+
+        def read_live_reply(body, headers):
+            assert self.live_prefix.wait(20)
+            with closing(HTTPConnection("127.0.0.1", 18090, timeout=20)) as connection:
+                connection.request("POST", "/v1/messages", fixture.encoded(body), headers)
+                with closing(connection.getresponse()) as response:
+                    assert response.status == 200
+                    prefix = fixture.read_tool_stream_data_lines(response, 3)
+                    self.live_replayed.set()
+                    sleep(fixture.SLOW_READER_PAUSE_SECONDS)
+                    remaining = [line for line in response.read().splitlines(keepends=True) if line.startswith(b"data:")]
+                    return response.getheader("x-cc2api-request-id"), prefix + remaining
+
+        def try_original_receipt(body, headers):
+            assert self.replacement_received.wait(20)
+            with closing(HTTPConnection("127.0.0.1", 18090, timeout=20)) as connection:
+                connection.request("POST", "/v1/messages", fixture.encoded(body), headers)
+                self.competing_sent.set()
+                with closing(connection.getresponse()) as response:
+                    response.read()
+                    return response.status, response.getheader("x-cc2api-request-id")
+
+        def partial_checkpoint():
+            with closing(connect("file:/native/tui-reconnect/receipts.db?mode=ro", uri=True)) as db:
+                return db.execute("SELECT 1 FROM interrupted_tool_receipts i JOIN receipts r "
+                                  "ON r.actor=i.actor AND r.revision=i.revision "
+                                  "WHERE r.state='tool_started' AND i.native_limit='128000'").fetchone()
+
+        def observe_agent(body, headers):
+            nonlocal original, competing, replay
+            if _agent_round(body) == "child":
+                (agent,) = headers.get_all("x-claude-code-agent-id", [])
+                agent_ids.add(agent)
+                results = {block["tool_use_id"] for block in _tool_blocks(body, "tool_result")}
+                forwarded = {key: value for key, value in headers.items()
+                             if key.lower() not in ("content-length", "content-encoding")}
+                if results == {BASH_ID} and body.get("stream") is True:
+                    original = (body, forwarded)
+                elif results == {BASH_ID} and body.get("stream") is False and competing is None:
+                    assert original is not None
+                    if self.restart_sender is not None:
+                        fixture.wait_for(partial_checkpoint)
+                        self.restart_sender()
+                    competing = pool.submit(try_original_receipt, *original)
+                elif fixture.RECONNECT_ID in results:
+                    assert replay is None
+                    replay = pool.submit(read_live_reply, body, forwarded)
+
+        def observe_prefix(event):
+            if event.get("delta", {}).get("partial_json") == '{"command":':
+                self.prefix.set()
+            if event.get("delta", {}).get("text") == "子代理已确认合成说明。":
+                self.live_prefix.set()
+
+        command = [CLI, "--print", "--model", fixture.MODEL, "--no-session-persistence", "--permission-mode", "dontAsk",
+                   "--agents", json.dumps(agents, ensure_ascii=False), "--allowedTools", f"Agent({AGENT_NAME})", "Bash",
+                   "--settings", str(settings), "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+                   "--", AGENT_QUESTION]
+        original = competing = replay = None
+        with ExitStack() as stack:
+            pool = stack.enter_context(ThreadPoolExecutor(max_workers=2))
+            observer = _observe_ingress(stack, requests, before_send=observe_agent, on_event=observe_prefix)
+            environment = {**_stock_environment(home, token, observer), "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "128000"}
+            result = run(command, cwd=home, env=environment, capture_output=True, text=True, timeout=165)
+        assert result.returncode == 0 and self.cut and len(received) == 6 and len(agent_ids) == 1, (
+            result.returncode, len(received), [(row[2], row[3]) for row in requests], result.stderr,
+        )
+        (completion,) = [event for line in result.stdout.splitlines() if (event := json.loads(line)).get("type") == "result"]
+        assert completion["result"] == final and completion["subagent_stats"]["completed"] == 1
+        callbacks = [json.loads(line)["tool_use_id"] for line in (home / "tool-execution.jsonl").read_text().splitlines()]
+        assert callbacks == [BASH_ID, fixture.RECONNECT_ID]
+        assert sorted(path.stem for path in home.glob("*.called")) == sorted(callbacks)
+        child_models = [model for _, model, _ in received if _agent_round(model) == "child"]
+        assert [[block["tool_use_id"] for block in _tool_blocks(model, "tool_result")] for model in child_models] == [
+            [], [BASH_ID], [BASH_ID], [BASH_ID, fixture.RECONNECT_ID],
+        ]
+        attempts = []
+        bodies = []
+        for body, _, status, request_id, _, public in requests:
+            details = fixture.wait_for(lambda: _finished_request(manage, request_id))
+            if not details["attempts"]:
+                continue
+            (attempt,) = details["attempts"]
+            assert attempt["account_id"] == account_id and attempt["context"]["kernel_version"] == "2.1.293"
+            bodies.append(body)
+            attempts.append({"request_id": request_id, "phase": _agent_round(body), "stream": body.get("stream"),
+                             "max_tokens": body["max_tokens"], "status": status, "outcome": details["request"]["outcome"],
+                             "retry_reason": attempt.get("retry_reason"), "error_event": b"event: error" in public})
+        assert len(attempts) == len(received) == len(deliveries)
+        assert attempts[2]["outcome"] == "body_error" and attempts[2]["error_event"], attempts[2]
+        assert attempts[3]["retry_reason"] == "tui_reconnect_regenerated" and attempts[3]["outcome"] == "success", attempts[3]
+        assert bodies[2]["stream"] is True and bodies[2]["max_tokens"] == 128000
+        assert bodies[3] == {**bodies[2], "stream": False, "max_tokens": 64000}
+        assert received[3][1]["max_tokens"] == attempts[3]["max_tokens"] == 64000
+        assert replay is not None
+        replay_id, replay_frames = replay.result()
+        live_reply, = [row[5] for row in requests if row[3] == attempts[4]["request_id"]]
+        assert replay_frames == [line for line in live_reply.splitlines(keepends=True) if line.startswith(b"data:")]
+        reused = fixture.wait_for(lambda: _finished_request(manage, replay_id))
+        assert reused["request"]["outcome"] == "tui_reconnect_stream" and not reused["attempts"], reused
+        assert competing is not None
+        competing_status, competing_id = competing.result()
+        rejected = fixture.wait_for(lambda: _finished_request(manage, competing_id))
+        assert competing_status in (400, 409) and not rejected["attempts"], rejected
+
+        def usage_records():
+            with closing(connect(home.parent / "gateway.db")) as db:
+                rows = db.execute("SELECT input_tokens,output_tokens,partial FROM usage_records "
+                                  "WHERE account_id=? ORDER BY started_at", (account_id,)).fetchall()
+            return rows if len(rows) >= len(attempts) else None
+
+        usage = fixture.wait_for(usage_records)
+        assert [row[2] for row in usage] == [0, 0, 1, 0, 0, 0], usage
+        return {"attempts": attempts, "client_tool_calls": callbacks, "child_completed": True, "usage": usage,
+                "live_replay_request_id": replay_id, "live_replay_new_attempts": 0,
+                "competing_retry_status": competing_status, "competing_retry_new_attempts": 0,
+                "sender_restarted": self.restart_sender is not None}
+
+    def bind_restart(self, restart):
+        """接入隔离发送器的重启入口。@param restart 以同账号卷启动新发送器。@return 无。"""
+        self.restart_sender = restart
+
+
+def _finished_request(manage, request_id):
+    detail = manage("GET", f"request-diagnostics/{request_id}")
+    return detail if detail["request"].get("finished_at") else None
+
+
+class InterruptedAgentModel(core.ObservedModel):
+    """给隔离模型的一次响应分配可供真实进程旁读的回执。"""
+
+    def send_response(self, code, message=None):
+        """为本次模型响应写入关联 ID。@param code 状态。@param message 状态说明。@return 无。"""
+        super().send_response(code, message)
+        self.send_header("request-id", "req_" + uuid4().hex)
+
+
 def main():
     """以镜像已安装组件运行一次外部客户端验收。@return 无。"""
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=("text", *STOCK_TOOLS, "error", "default-opus", "ttl-bash", "ttl-agent"),
+    parser.add_argument("--case", choices=("text", *STOCK_TOOLS, "error", "default-opus", "ttl-bash", "ttl-agent",
+                                          "interrupted-agent-tool"),
                         required=True)
     parser.add_argument("--cache-ttl", choices=("off", "5m", "1h"), default="1h")
     parser.add_argument("--debug-capture", action="store_true", help="用 Debug 与账号内容采集配置验证真实直发")
+    parser.add_argument("--restart-sender-on-recovery", action="store_true", help="在子代理的非流式回退前重启隔离发送器")
     parser.add_argument("--gateway", type=Path, default=Path("/verification/claude-code-gateway"))
     parser.add_argument("--sender", type=Path, default=Path("/usr/local/bin/account-sender"))
     args = parser.parse_args()
+    if args.restart_sender_on_recovery and args.case != "interrupted-agent-tool":
+        parser.error("--restart-sender-on-recovery 需要 --case interrupted-agent-tool")
     assert Path("/.dockerenv").is_file() and {name for _, name in if_nameindex()} == {"lo"}
-    managed = args.case in ("default-opus", "ttl-bash", "ttl-agent")
+    managed = args.case in ("default-opus", "ttl-bash", "ttl-agent", "interrupted-agent-tool")
     files = [Path("/opt/flower/tui") / name for name in (
         "tui_source.py", "tui_sender_launch.py", "tui_session.py", "tui-guard", "tui-mod/hooks/session.js",
     )]
@@ -817,8 +1057,12 @@ def main():
         versions[version] = run([executable, "--version"], check=True, stdout=PIPE, text=True, timeout=5).stdout.strip()
         assert versions[version].split()[0] == version
     measure = None if managed else ModelTimes(mixed=args.case in MIXED_CASES)
+    model_handler = core.ObservedModel
     if args.case == "ttl-agent":
         reply, check_client = agent_cache_reply, partial(check_agent_cache, cache_ttl=args.cache_ttl)
+    elif args.case == "interrupted-agent-tool":
+        measure = InterruptedAgentTool()
+        reply, check_client, model_handler = measure.reply, measure.check, InterruptedAgentModel
     elif managed:
         bash = args.case == "ttl-bash"
         reply = partial(default_opus_reply, bash=bash)
@@ -828,13 +1072,14 @@ def main():
         check_client = partial(check, case=args.case, model_times=measure)
     observe = observe_stock_proxy if managed else observe_delivery
     with patch.multiple(fixture, STOCK_POLICIES=("append",), observe_stock_delivery=observe,
-                        QuietHandler=core.ObservedModel, stock_model_reply=reply,
+                        QuietHandler=model_handler, stock_model_reply=reply,
                         verify_stock_client=check_client), TemporaryDirectory() as folder:
         report = fixture.verify(args.gateway, args.sender, Path(folder), installed_runtime=True, stock_client=True,
                                 trace_startup=True, failure_boundaries=True, model_stream_probe=measure,
                                 history_cache_ttl=args.cache_ttl if managed and args.case != "ttl-agent" else None,
                                 stock_managed_policy=install_stock_policy if managed else None,
-                                stock_content_capture=args.debug_capture)
+                                stock_content_capture=args.debug_capture,
+                                bind_stock_restart=measure.bind_restart if args.restart_sender_on_recovery else None)
     assert digests() == before
     print(json.dumps({**report, "cli_versions": versions, "installed_file_sha256": before},
                      ensure_ascii=False, indent=2))

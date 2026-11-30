@@ -392,7 +392,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
            disable_parallel_tool_use=False,
            auxiliary_mode=None,
            auxiliary_kind="title", auxiliary_sample=None, agent_progress=None, stock_client=False, stock_managed_policy=None,
-           stock_content_capture=False,
+           stock_content_capture=False, bind_stock_restart=None,
            cancel_and_change_question=False, cancel_before_response_headers=None,
            oauth_rotation=False, observe_oauth_delivery=None, provider_quota=None, slow_tool_stream=False,
            model_connection_contract=None, external_signed_history=False, bound_signed_history=None, history_tool_images=None,
@@ -430,6 +430,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
     @param stock_client 是否通过真实外部 CLI 验证完整 V2 输入与工具回执。
     @param stock_managed_policy 可选，为隔离账号安装正式受管直发策略。
     @param stock_content_capture 是否同时开启 Debug 诊断和隔离账号内容采集。
+    @param bind_stock_restart 可选，向真实外部客户端的隔离探针提供发送器重启入口。
     @param cancel_and_change_question 是否在首轮工具参数未完成时取消并从确认历史改问。
     @param cancel_before_response_headers 可选首轮公开格式，取消 CLI 启动中的 SSE 或 JSON 请求。
     @param oauth_rotation 是否在原轮等待工具期间通过正式管理入口轮换账号凭据。
@@ -1044,9 +1045,10 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
         prior_auto_checkpoint = None
         prior_custom_checkpoint = None
 
-        def restart(process, phase):
+        def restart(process, phase, *, require_idle=True):
             nonlocal prior_auto_checkpoint, prior_custom_checkpoint
-            wait_for(lambda: sender_state().get("idle"))
+            if require_idle:
+                wait_for(lambda: sender_state().get("idle"))
             if trace_startup:
                 startup_event("sender_stop_requested", phase=phase, sender_pid=process.pid)
             stop(process)
@@ -1210,6 +1212,12 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
             return verify_ignore_system_prompt(manage, token, identifier, received, default="append",
                                                rollback=rollback if ignore_system_rollback else None)
         if stock_client:
+            if bind_stock_restart is not None:
+                def restart_stock_sender():
+                    nonlocal source
+                    # 子轮已退场并落盘。父轮还在等待 Agent 结果，必须在原父轮仍驻留时重启。
+                    source = restart(source, "stock_interrupted_tool_retry", require_idle=False)
+                bind_stock_restart(restart_stock_sender)
             return verify_stock_client(manage, token, identifier, received, stock_homes, FINAL, model_deliveries)
         if agent_progress:
             return verify_agent_progress(manage, token, foreign, received, temporary / "gateway.db", agent_progress,

@@ -595,7 +595,7 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual(recovered.system_argument(), ("--append-system-prompt-file", "原轮指令"))
 
     def test_new_tool_immediately_revokes_old_recovery(self):
-        """新指令首帧可能已经到达客户端，拒绝重新生成上一份回执。@return 无。"""
+        """只有工具首帧且缺少源端中断证明时保留原防重。@return 无。"""
         body, identity = self._body(), self._identity("tool-start")
         group = [{"type": "tool_use", "id": "first", "name": "Bash", "input": {}}]
         with closing(self._driver()) as driver:
@@ -609,6 +609,116 @@ class SessionTests(unittest.TestCase):
             driver._retire(actor)
             with self.assertRaisesRegex(ValueError, "outstanding_tool"):
                 driver.prepare(identity, self._returning(body, group, "first"))
+
+    def test_interrupted_tool_recovery_uses_one_persisted_original_receipt(self):
+        """核对原样重试、CC 降额回退、工具执行边界和单次模型许可。@return 无。"""
+        session = "1bdbeaef-24d6-4575-b003-7b2331a4c067"
+        identity = {**self._identity(session), "input_format": "claude_code"}
+        tools = [{"name": "Bash", "input_schema": {"type": "object"}}]
+        body = {
+            **self._body(), "max_tokens": 128000, "tools": tools,
+            "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.293.abc; cc_entrypoint=cli;"}],
+            "metadata": {"user_id": json.dumps({"session_id": session, "account_uuid": "", "device_id": "a" * 64})},
+        }
+        group = [{"type": "tool_use", "id": "first", "name": "Bash", "input": {}}]
+        start = {"type": "content_block_start", "index": 0,
+                 "content_block": {**group[0], "id": "second"}}
+        delta = {"type": "content_block_delta", "index": 0,
+                 "delta": {"type": "input_json_delta", "partial_json": '{"command":'}}
+        stop = {"type": "content_block_stop", "index": 0}
+        receipt = json.loads(self._returning(body, group, "first"))
+        fallback = {**receipt, "stream": False, "max_tokens": 64000}
+        altered = json.loads(encode(fallback))
+        altered["messages"][-1]["content"][0]["content"] = "不同的结果"
+        for case, tail, eligible in (
+            ("首帧", [], True),
+            ("半段参数", [delta], True),
+            ("工具闭合", [stop], False),
+            ("并行组中一项闭合", [
+                {**start, "index": 1, "content_block": {**start["content_block"], "id": "parallel"}},
+                stop,
+            ], False),
+            ("服务端工具", [
+                {**start, "index": 1, "content_block": {"type": "server_tool_use"}},
+            ], False),
+            ("已带实参", [], False),
+            ("维护取消", [delta], False),
+            ("增量顺序无效", [{**delta, "index": 1}], False),
+        ):
+            with self.subTest(case=case), TemporaryDirectory() as storage:
+                with closing(self._driver()) as driver, ThreadPoolExecutor(max_workers=1) as pool:
+                    driver.checkpoints = ReceiptCheckpoints(storage)
+                    actor = self._offered(driver.prepare(identity, encode(body)), *group)
+                    previous = actor.step
+                    with closing(driver.prepare(identity, encode(receipt))) as live:
+                        output = pool.submit(list, live.send({}))
+                        try:
+                            with actor.changed:
+                                self.assertTrue(actor.changed.wait_for(lambda: actor.step is not previous, 2))
+                                actor._claim_model_step(actor.step)
+                            first_frame = start if case != "已带实参" else {
+                                **start, "content_block": {**start["content_block"], "input": {"command": "true"}},
+                            }
+                            frames = [{"type": "message_start", "message": {"content": []}}, first_frame, *tail]
+                            wire = BytesIO(b"".join(b"data: " + encode(event) + b"\n\n" for event in frames))
+                            with closing(actor._model_events(actor.step, wire)) as events:
+                                if case == "维护取消":
+                                    for _ in frames:
+                                        next(events)
+                                else:
+                                    with self.assertRaises(ValueError):
+                                        list(events)
+                        finally:
+                            actor.abort()
+                        with self.assertRaisesRegex(RuntimeError, "原生事件流已中断"):
+                            output.result(2)
+                    self.assertTrue(actor.retired.is_set())
+                with closing(self._driver()) as restarted:
+                    restarted.checkpoints = ReceiptCheckpoints(storage)
+                    if not eligible:
+                        with self.assertRaisesRegex(ValueError, "outstanding_tool"):
+                            restarted.prepare(identity, encode(receipt))
+                        continue
+                    for changed in (altered, {**fallback, "max_tokens": 128001}, {**fallback, "model": "other"},
+                                    {**fallback, "temperature": 0.1}, {**fallback, "stream": True}):
+                        with self.assertRaisesRegex(ValueError, "与重试不符"):
+                            restarted.prepare(identity, encode(changed))
+                    for changed_identity in ({"account_id": 2}, {"principal_id": 10}, {"generation": 2},
+                                             {"session_id": "other"}, {"agent_hint": "other"}):
+                        with self.assertRaisesRegex(ValueError, "unrecoverable_tool"):
+                            restarted.prepare({**identity, **changed_identity}, encode(receipt))
+                    with closing(restarted.prepare(identity, encode(receipt))) as original:
+                        self.assertEqual(original.kind, "recovered")
+                    with closing(restarted.prepare(identity, encode(fallback))) as recovered:
+                        self.assertEqual(recovered.kind, "recovered")
+                        self.assertFalse(recovered.stream)
+                        self.assertEqual(recovered.actor.settings["max_tokens"], 64000)
+                        self.assertEqual(recovered.answers["first"]["content"], "合成回执")
+                        recovered.send({})
+                        with recovered.actor.changed:
+                            recovered.actor._claim_model_step(WireStep(tools))
+                        # 替代轮的工具再次中断时，旧修订已经完成认领。
+                        restarted.checkpoints.new_tool(actor.identity, recovered.actor.receipt_revision)
+                    for retry in (receipt, fallback):
+                        with self.assertRaisesRegex(ValueError, "recovery_used"):
+                            restarted.prepare(identity, encode(retry))
+
+    def test_interrupted_tool_recovery_claim_is_shared_by_source_connections(self):
+        """不同来源各自预检成功后，只有一个连接能提交同一修订。@return 无。"""
+        key = (1, "env", 1, 9, "session", "child")
+        with TemporaryDirectory() as storage, closing(ReceiptCheckpoints(storage)) as first:
+            revision = first.offer(key, "private-child", "history", [], 60)
+            self.assertTrue(first.submit(key, revision, "request", False))
+            first.new_tool(key, revision)
+            self.assertTrue(first.mark_interrupted_tool(key, revision, "request", 128000))
+            with closing(ReceiptCheckpoints(storage)) as second, ThreadPoolExecutor(max_workers=2) as pool:
+                sources = [first, second]
+                for source in sources:
+                    self.assertTrue(source.submit(key, revision, "request", False, recovery_preflight=True))
+                pending = [pool.submit(source.submit, key, revision, "request", True) for source in sources]
+                self.assertEqual(sorted(result.result(2) for result in pending), [False, True])
+            with self.assertRaisesRegex(ValueError, "recovery_used"):
+                first.find(key)
 
     def test_mod_install_preserves_private_directory_mode(self):
         """即使镜像安装目录为 0755，也严格保留每次原生启动所需的私有目录模式。@return 无。"""
