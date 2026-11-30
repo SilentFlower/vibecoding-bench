@@ -798,6 +798,7 @@ V2 工具结果由原账号进程接收。修改滚动更新、待回执核对�
 - 滚动更新保留原账号环境。新版网关可关闭无关推理并保护在途 V2 工具交接。旧网关已有待回执时，刷新后的固定宿主等待同代真实活动排空，再执行双库快照和切换。后台账号等待工具时携带 `wait_reason=tui_receipt`。
 - Ed25519 平台发行锁定原始清单字节。准备及安装验证实际选定账号镜像的内核 ZIP 字节、清单和内置直发插件。控制单独换版时，复用账号镜像的配置摘要约束其制品标签。历史无制品标签的镜像沿原组合兼容。
 - 固定更新器和 SSH 同用已核验镜像内的维护入口。每个节点的目录、锁和操作记录分别保存。滚动更新先登记包，原 sender 实际退场后激活。SSH 节点排空后在候选账号角色启动前激活。切回旧控制端时，先由具备 `vibebench.tui-kernel-rollout=1` 的控制端收口节点选择。首次升级失败时，候选控制端使用同代 `restore` 的 `tui_kernel_only=true` 收到回执后再恢复旧控制端。
+- 中央固定更新器使用宿主 Docker 核对同部署 `account-sender` 的实际挂载、镜像和进程状态。挂载中央内核目录的旧镜像 sender 必须确认停止或换版。后台账号列表为空时也执行该核验。状态读取结果不完整时保留原选择，后台账号进入待核对，切换阶段沿原操作恢复。
 - 已有固定宿主按首次接入 SOP 刷新源码。安装器交付 `tui_kernel_catalog.py`、`tui_kernel_delivery.py`、`tui_kernel_update.py`，从原更新入口继续后续换版。
 
 ### 4. Validation & Error Matrix
@@ -834,6 +835,7 @@ V2 工具结果由原账号进程接收。修改滚动更新、待回执核对�
 - `FLOWER_TEST_LOCAL_DOCKER=1` 启用 `test_system_host` 的回环仓库用例。核对实际下载字节、离线包切换和缓存；浏览器验证同页重启、回执不匹配、重开以及双击幂等。
 - `recovered_receipt_preserves_original_identity_and_blocks_replay` 核对终态及迟到回执。`source_status_returns_exact_receipt_idle_independently` 核对逐会话证明。浏览器用例验证单条恢复、失联提示及对应账号续办。
 - `test_tui_kernel_delivery`、`test_cluster_synchronization` 和 `test_system_updater` 核对坏包、激活时序、原作业重试和回退。签名隔离演练须分别读回中央和 SSH 的安装前、激活后及回退摘要，再用已激活内核检查官方 CLI 的公开首轮与工具续轮各一次投递。
+- `test_kernel_rollout_uses_physical_sender_state_and_central_mount` 核对真实角色的证据形状、中央挂载范围、重启中状态和不完整观察。`test_rolling_kernel_checks_sender_even_with_empty_account_plan` 核对后台计划为空时的激活阻断与安全重试。
 
 ## Scenario: 候选项目库准备与控制端验收
 

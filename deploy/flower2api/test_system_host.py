@@ -30,7 +30,7 @@ from runtime_files import atomic_json, atomic_text
 from system_update_gate import read_gate
 from system_update_database import assert_quiescent, create_snapshot, restore_snapshot
 from runtime_names import account_container_prefix
-from tui_kernel_catalog import ABI
+from tui_kernel_catalog import ABI, DIRECTORY as TUI_KERNEL_DIRECTORY, SENDER_MOUNT as TUI_KERNEL_MOUNT
 from tui_kernel_update import KERNEL_LABEL, KERNEL_ROLLOUT_LABEL
 
 
@@ -356,6 +356,40 @@ class DownloadProgressTests(unittest.TestCase):
 
 class HostNetworkNamesTests(unittest.TestCase):
     """宿主控制连接在单部署迁移前后使用真实受控网络。"""
+
+    def test_kernel_rollout_uses_physical_sender_state_and_central_mount(self) -> None:
+        """环境快照缺角色时仍按本机容器判断。@return 无。"""
+        host = HostDeployment({'state_root': '/fixture/update', 'data_root': '/fixture/data',
+            'env_file': '/fixture/v3.env', 'deployment': 'test'})
+        central = host.data / 'bench' / TUI_KERNEL_DIRECTORY
+        original_image, target_image = ('sha256:' + value * 64 for value in ('1', '2'))
+        plan = {'request': {'target_image': target_image}}
+
+        def sender(key, image, source):
+            labels = {'vibebench.product': 'v3', 'vibebench.deployment': 'test',
+                'vibebench.role': 'account-sender', 'vibebench.environment': key * 32}
+            return {'Id': key * 64, 'Image': image, 'Config': {'Labels': labels},
+                'State': {'Running': True, 'Restarting': False, 'Pid': 100},
+                'Mounts': [{'Source': str(source), 'Destination': TUI_KERNEL_MOUNT}] if source else []}
+
+        original = sender('a', original_image, central)
+        roles = [original, sender('b', target_image, central),
+            sender('c', original_image, Path('/remote/data') / TUI_KERNEL_DIRECTORY),
+            sender('d', original_image, None)]
+        ids = '\n'.join(role['Id'] for role in roles)
+        with patch.object(host, '_runtime_snapshot', return_value={'blockers': ['环境仍在维护'], 'environments': []}), \
+                patch('system_update_host.docker', side_effect=[ids, json.dumps(roles)]) as docker:
+            self.assertEqual(host.tui_kernel_rollout_blockers(plan), ['a' * 32])
+            self.assertIn('--filter=label=vibebench.role=account-sender', docker.call_args_list[0].args)
+        original['State'].update(Running=False, Restarting=True, Pid=0)
+        with patch('system_update_host.docker', side_effect=[ids, json.dumps(roles)]):
+            self.assertEqual(host.tui_kernel_rollout_blockers(plan), ['a' * 32])
+        original['State']['Restarting'] = False
+        with patch('system_update_host.docker', side_effect=[ids, json.dumps(roles)]):
+            self.assertEqual(host.tui_kernel_rollout_blockers(plan), [])
+        with patch('system_update_host.docker', side_effect=[ids, json.dumps(roles[1:])]):
+            with self.assertRaisesRegex(ValueError, '容器状态待核对'):
+                host.tui_kernel_rollout_blockers(plan)
 
     def test_legacy_retry_archives_only_a_restored_node_job(self) -> None:
         """旧编排服务重试前归档原终态，未恢复的记录留给原操作。@return 无。"""

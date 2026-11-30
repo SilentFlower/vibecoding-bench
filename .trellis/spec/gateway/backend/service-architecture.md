@@ -80,6 +80,7 @@ src/tlsfp/
 - 创建、编辑、列表、OAuth 默认与表单重置同步后端值。切换进入现有排空门禁；非 V3 同样检查本地活动。状态快捷操作单独保存该字段，避免用旧 Account 快照覆盖凭据。
 - 当前生效内核为 `native293` 时，缺省为替换。普通 Messages 在替换模式省略 `system` 时保留 CLI 工作正文，非空业务文本按顺序替换，显式空串或空数组清空工作正文。CLI 身份和计费块仍由运行时组装。
 - V1 的 `user_reminder` 将普通 Messages 顶层非空文本投影到首条内容合适且无 `tool_result` 的用户消息，按原顺序追加一个逻辑上的 `<system-reminder>`。空值沿原生默认工作正文。消息级 `system` 及其轮次参数仍走原合同，该路径原已支持的显式缓存断点留在提醒内部。完整原生 CLI 正文保持原生保真。账号级忽略覆盖优先于 V1 或 V2 各自已保存的位置。
+- V1 提醒实际移入原顶层 `system` 的显式缓存断点时，`NativeSubmission.message_cache_policy` 缺省，sender 在该轮按 `preserve` 保留布局。系统段断点移入用户消息后，固定运行时会按普通消息断点重排，因此这类请求优先保留已迁移的断点位置。独立 TTL 覆盖仍按原设置执行。普通提醒及原生 CLI 沿已冻结的消息缓存策略。
 - V1 和 V2 的忽略动作使用当前 CLI 的默认指令和身份。受信的 V1 私有输入信封携带 `ignore_client_system_prompt: true`，活动工作进程须声明 `ignore_system_prompt_protocol=1`。V2 在网关构造兼容发送副本，沿用省略系统指令的既有私有合同。完整 CLI 请求保留必要的原生格式载体。工具消息、回执和实参原始值沿原合同传递。显式消息级轮次参数保留空内容载体。
 - V2 忽略系统指令时，权限判定使用网关已核验的预留标记。收到独立工作区的实际准备回执后才允许提交该轮模型请求。
 - 普通准入、账号选择、凭据解析及加权许可仍由 Gateway 所有。原生分支在 Rust 正文/头部/CCH 重写前接管精确 Messages；保留逻辑 JSON 与 HeaderMap 多值，头值在私有信封中按 Latin-1 字节串传递。
@@ -144,6 +145,7 @@ src/tlsfp/
 - `account_backend_defaults_validate_and_obey_busy_gate`、`historical_backend_migration_and_account_updates_are_independent`：默认/非法值/忙门禁/两账号和回退。
 - `native293_saves_and_reports_client_system_prompt_policy` 核对创建、详情、列表、独立保存和解除覆盖。`verify_tui_cold_history.py --ignore-system-prompt` 核对普通与完整 CLI 输入的实际出站及工具回执，加 `--v1-runtime` 验证 V1。
 - `native_user_reminder_projects_only_ordinary_messages` 核对唯一落点、重复组装及工具消息边界。`native_real_gateway` 用固定原生程序核对本地 TLS 模型收到默认系统段和一次提醒。
+- `native_user_reminder_identifies_moved_system_cache` 核对实际移动的标记。`CCRB_TEST_CACHE_POLICY_ONLY=1` 的隔离 TLS 回归在 `off` 和 `sub2api` 下核对提醒内的显式缓存断点、消息级 `system` 与四个断点的预算。
 - `deploy/flower2api/verify_tui_cold_history.py --v1-runtime <固定分发体>` 使用真实公开网关、账号发送器和固定 2.1.293。隔离模型逐项比对省略、空串、空数组、字符串和有序文本块的系统正文、身份计费块及显式工具。将实际生成的完整 CC 正文再次经公开入口投递，核对消息、系统段和工具保真。
 - 同一 V1 公开验收核对受支持模型实收的消息级 system、`clear_at`、轮次 effort、缓存断点和功能头。受限模型返回 400 且模型零投递。独立用例核对命名的 `tool_choice` 和完整的 `output_config.format`。
 - `native_backend_preserves_account_feature_authorization_without_rewriting`：Fast Mode 授权与客户端 1M 申请分别校验；前端 `npm run build` 及创建/编辑/reset 链路核对。

@@ -329,9 +329,16 @@ class SystemUpdaterTests(unittest.TestCase):
         self.backend.plan_tui_kernel = lambda operation: {'image': 'image', 'request': {
             'operation': operation['operation_id'], 'kernel': {'manifest_sha256': 'b' * 64}}}
         old_active = True
+        probe_failed = True
         self.backend.rollout_environment = lambda _, item: {'environment_id': item['environment_id'],
             'state': 'stopped' if old_active else 'updated'}
-        self.backend.tui_kernel_rollout_blockers = lambda _: ['original'] if old_active else []
+
+        def probe(_):
+            if probe_failed:
+                raise ValueError('中央 sender 容器状态待核对')
+            return ['original'] if old_active else []
+
+        self.backend.tui_kernel_rollout_blockers = probe
 
         def update(plan, action):
             self.backend.calls.append(action)
@@ -349,10 +356,21 @@ class SystemUpdaterTests(unittest.TestCase):
         status = self.engine.status()
         self.assertEqual(status['account_rollout']['tui_kernel'], 'needs_check')
         self.assertEqual(status['account_rollout']['accounts'][0]['state'], 'needs_check')
+        self.assertIn('容器状态待核对', status['account_rollout']['accounts'][0]['error'])
         self.assertLess(self.backend.calls.index('stage'), self.backend.calls.index('release'))
         self.assertNotIn('apply', self.backend.calls)
         self.engine = SystemUpdater(self.policy, self.backend)
         self.engine.resume()
+        probe_failed = False
+        self.engine.retry_account(request['operation_id'],
+            {'expected_revision': status['revision'], 'environment_id': 'original'})
+        worker = self.engine.rollout_worker
+        if worker:
+            worker.join(10)
+        status = self.engine.status()
+        self.assertEqual(status['account_rollout']['tui_kernel'], 'needs_check')
+        self.assertIn('原账号 sender 仍在运行', status['account_rollout']['accounts'][0]['error'])
+        self.assertNotIn('apply', self.backend.calls)
         old_active = False
         self.engine.retry_account(request['operation_id'],
             {'expected_revision': status['revision'], 'environment_id': 'original'})
@@ -360,6 +378,33 @@ class SystemUpdaterTests(unittest.TestCase):
         if worker:
             worker.join(10)
         self.assertEqual(self.engine.status()['account_rollout']['tui_kernel'], 'active')
+        self.assertEqual(self.backend.calls.count('apply'), 1)
+
+    def test_rolling_kernel_checks_sender_even_with_empty_account_plan(self) -> None:
+        """未登记的运行容器仍阻止激活，退场后可重新更新。@return 无。"""
+        self.backend.fast_transition = self.backend.supports_local_rollout = lambda *_: True
+        self.backend.cancel_inference = lambda *_: False
+        self.backend.capture = lambda *_, **__: {'controls': {}, 'environments': [], 'metadata': {}}
+        self.backend.stage_local_rollout = lambda *_: {}
+        self.backend.plan_tui_kernel = lambda operation: {'image': 'account', 'request': {
+            'operation': operation['operation_id'], 'kernel': {'manifest_sha256': 'b' * 64}}}
+        self.backend.tui_kernel_rollout_blockers = lambda _: ['unregistered']
+
+        def update(_, action):
+            self.backend.calls.append(action)
+            return {'selection': {'active': ('a' if action == 'stage' else 'b') * 64}}
+
+        self.backend.update_tui_kernel = update
+        self.engine.submit('install', self.request())
+        state = self.join()
+        self.assertEqual(state['operation']['phase'], 'restored')
+        self.assertIn('仍有原 sender 运行', state['operation']['error'])
+        self.assertEqual(state['current_release'], self.old['release'])
+        self.assertNotIn('apply', self.backend.calls)
+
+        self.backend.tui_kernel_rollout_blockers = lambda _: []
+        self.engine.submit('install', self.request())
+        self.assertEqual(self.join()['operation']['phase'], 'succeeded')
         self.assertEqual(self.backend.calls.count('apply'), 1)
 
     def test_control_only_rollout_continues_pending_kernel_for_the_same_account_image(self) -> None:

@@ -681,7 +681,7 @@ class SystemUpdater:
             if kernel:
                 operation['tui_kernel'] = kernel
                 self._record(operation)
-                if operation['rolling_accounts'] and kernel['request']['kernel'] is not None:
+                if operation['rolling_accounts']:
                     if not kernel.get('inherited'):
                         kernel['staged'] = self.backend.update_tui_kernel(kernel, 'stage')['selection']
                         self._record(operation)
@@ -701,6 +701,9 @@ class SystemUpdater:
             if operation['rolling_accounts']:
                 operation['account_rollout'] = self.backend.stage_local_rollout(operation, selected)
                 if kernel and 'applied' not in kernel and not operation['account_rollout']:
+                    # 空的账号计划可能缺少尚未登记的原 sender，仍需核对物理退场。
+                    if self.backend.tui_kernel_rollout_blockers(kernel):
+                        raise ValueError('仍有原 sender 运行，待停止或换版后重试系统更新')
                     kernel['applied'] = self.backend.update_tui_kernel(kernel, 'apply')['selection']
                 self._record(operation)
             else:

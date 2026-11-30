@@ -30,7 +30,7 @@ from system_update_contract import (DOWNLOAD_ROOT, PROJECT_LIBRARY_PREPARATION, 
 from system_update_gate import read_gate
 from system_update_rollout import read_rollout, rollout_path
 from system_update_database import assert_quiescent, create_snapshot, restore_snapshot, rotate_snapshots, assert_gateway_platform_support
-from tui_kernel_catalog import DIRECTORY as TUI_KERNEL_DIRECTORY
+from tui_kernel_catalog import DIRECTORY as TUI_KERNEL_DIRECTORY, SENDER_MOUNT as TUI_KERNEL_MOUNT
 from tui_kernel_update import KERNEL_ROLLOUT_LABEL, KERNEL_TIMEOUT, image_kernel_identity, kernel_command, kernel_receipt, rollout_request, validate_kernel_identity
 
 SOFTWARE_FIELDS = ('version', 'version_base', 'build_time', 'node_version')
@@ -536,15 +536,31 @@ class HostDeployment:
         return self._run_tui_kernel(plan['image'], action, plan['request'])
 
     def tui_kernel_rollout_blockers(self, plan: dict) -> list[str]:
-        """核对仍在运行的原 sender。@param plan 原内核切换意图。@return 尚未停止或换版的本机环境。"""
-        result = []
+        """核对原 sender 对中央内核目录的实际占用。@param plan 原内核切换意图。@return 尚未停止或换版的环境。"""
         target = plan['request']['target_image']
-        for item in self._runtime_snapshot(True)['environments']:
-            sender = item.get('roles', {}).get('sender')
-            if (item.get('platform') != 'antigravity' and sender
-                    and sender['state'] == 'running' and sender['image_id'] != target):
-                result.append(item['environment_id'])
-        return result
+        directory = str(self.data / 'bench' / TUI_KERNEL_DIRECTORY)
+        labels = {'vibebench.product': 'v3', 'vibebench.deployment': self.policy['deployment'],
+            'vibebench.role': 'account-sender'}
+        # 环境快照可能因占锁而省略角色，也可能还未登记 Docker 已创建的容器。
+        filters = [f'--filter=label={key}={value}' for key, value in labels.items()]
+        ids = docker('ps', '-aq', '--no-trunc', *filters).split()
+        senders = json.loads(docker('inspect', '--type', 'container', *ids)) if ids else []
+        if {sender['Id'] for sender in senders} != set(ids):
+            raise ValueError('中央 sender 容器状态待核对')
+        blockers = set()
+        for sender in senders:
+            actual = sender['Config'].get('Labels') or {}
+            if any(actual.get(key) != value for key, value in labels.items()):
+                raise ValueError('中央 sender 容器归属待核对')
+            # 只有挂载同一目录的发送器会观察到这次变更，独立节点有自己的目录。
+            if sender['Image'] == target or not any(
+                    mount.get('Source') == directory and mount.get('Destination') == TUI_KERNEL_MOUNT
+                    for mount in sender['Mounts']):
+                continue
+            state = sender['State']
+            if state['Running'] is not False or state['Restarting'] is not False or state['Pid'] != 0:
+                blockers.add(actual['vibebench.environment'])
+        return sorted(blockers)
 
     def _project_library_binding(self, control: dict, image: dict) -> dict | None:
         config = image['Config']

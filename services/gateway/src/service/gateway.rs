@@ -4259,19 +4259,23 @@ impl GatewayService {
             context["sessionId"] = serde_json::json!(Uuid::from_bytes(bytes).to_string());
         }
         let mut native_body = native_body.into_owned();
-        let apply_native_ignore = match account.effective_native_system_prompt_policy() {
-            TuiSystemPromptPolicy::UserReminder => {
-                prepare_native_system_reminder(&mut native_body, client_type);
-                false
-            }
-            TuiSystemPromptPolicy::Ignore => prepare_native_system_ignore(
-                &mut native_body,
-                &mut context,
-                client_type,
-                supports_native_ignore,
-            )?,
-            _ => false,
-        };
+        let (apply_native_ignore, moved_system_cache) =
+            match account.effective_native_system_prompt_policy() {
+                TuiSystemPromptPolicy::UserReminder => (
+                    false,
+                    prepare_native_system_reminder(&mut native_body, client_type),
+                ),
+                TuiSystemPromptPolicy::Ignore => (
+                    prepare_native_system_ignore(
+                        &mut native_body,
+                        &mut context,
+                        client_type,
+                        supports_native_ignore,
+                    )?,
+                    false,
+                ),
+                _ => (false, false),
+            };
         let id = Uuid::new_v4().to_string();
         let mut input = serde_json::json!({"schema_version":1,"request_id":id,"headers":headers,"context":context});
         // 映射副本直接移入信封，大正文无需在 json! 中再次完整序列化和复制。
@@ -4286,8 +4290,9 @@ impl GatewayService {
         };
         let submission = NativeSubmission {
             source_version: NativeSourceVersion::Cc293,
-            // 关闭时省略外层新增字段，既有sender继续沿保留布局的默认合同执行。
-            message_cache_policy: (message_cache == MessageCacheControlRewrite::Sub2api)
+            // 系统断点移入提醒后，固定运行时无法识别其来源。沿现有保留布局能力保护整轮断点。
+            message_cache_policy: (message_cache == MessageCacheControlRewrite::Sub2api
+                && !moved_system_cache)
                 .then(|| "sub2api".into()),
             cache_ttl_rewrite: Some(cache_ttl.as_str().to_string()),
             ingress_capture,
@@ -4857,19 +4862,19 @@ fn native_system_prompt_is_cli(body: &JsonValue, client_type: ClientType) -> boo
 /// 将普通 Messages 顶层指令放入首条合适的用户消息，交给现有 V1 原生构造。
 /// @param body 已完成会话映射的发送副本。
 /// @param client_type 用于保留完整客户端原生正文。
-/// @return 无。
-fn prepare_native_system_reminder(body: &mut JsonValue, client_type: ClientType) {
+/// @return 确有原系统段的显式缓存断点被移入提醒时为真。
+fn prepare_native_system_reminder(body: &mut JsonValue, client_type: ClientType) -> bool {
     if native_system_prompt_is_cli(body, client_type) {
-        return;
+        return false;
     }
     let Some(object) = body.as_object_mut() else {
-        return;
+        return false;
     };
     let Some(system) = object.get("system") else {
-        return;
+        return false;
     };
     let Some(messages) = object.get("messages").and_then(JsonValue::as_array) else {
-        return;
+        return false;
     };
     let supports_system_cache = messages.iter().any(|row| row["role"] == "system");
     let mut reminder = match system {
@@ -4918,9 +4923,9 @@ fn prepare_native_system_reminder(body: &mut JsonValue, client_type: ClientType)
             }
         }
         // 畸形系统段交给既有原生校验返回原错误。
-        _ => return,
+        _ => return false,
     };
-    if !reminder.is_empty()
+    let moved_system_cache = if !reminder.is_empty()
         && let Some(messages) = object.get_mut("messages").and_then(JsonValue::as_array_mut)
         && let Some(content) = messages.iter_mut().find_map(|message| {
             if message["role"] != "user" {
@@ -4932,8 +4937,10 @@ fn prepare_native_system_reminder(body: &mut JsonValue, client_type: ClientType)
                     blocks.iter().all(|block| block["type"] != "tool_result")
                 });
             eligible.then_some(content)
-        })
-    {
+        }) {
+        let has_system_cache = reminder
+            .iter()
+            .any(|block| block.get("cache_control").is_some());
         match content {
             JsonValue::String(text) => {
                 reminder.insert(0, serde_json::json!({"type":"text","text":take(text)}));
@@ -4942,8 +4949,12 @@ fn prepare_native_system_reminder(body: &mut JsonValue, client_type: ClientType)
             JsonValue::Array(blocks) => blocks.append(&mut reminder),
             _ => unreachable!("已选用户内容是文本或块数组"),
         }
-    }
+        has_system_cache
+    } else {
+        false
+    };
     object.remove("system");
+    moved_system_cache
 }
 
 /// 在 V1 发送前核对账号的 Fast Mode 授权。
@@ -8188,7 +8199,7 @@ mod tests {
             ]
         });
         let original = body.clone();
-        prepare_native_system_reminder(&mut body, ClientType::API);
+        assert!(!prepare_native_system_reminder(&mut body, ClientType::API));
         assert!(body.get("system").is_none());
         assert_eq!(body["messages"][0], original["messages"][0]);
         assert_eq!(body["messages"][1], original["messages"][1]);
@@ -8201,13 +8212,13 @@ mod tests {
             ])
         );
         let once = body.clone();
-        prepare_native_system_reminder(&mut body, ClientType::API);
+        assert!(!prepare_native_system_reminder(&mut body, ClientType::API));
         assert_eq!(body, once);
 
         for system in [json!(""), json!([])] {
             let mut empty = json!({"system":system,"messages":[{"role":"user","content":"原文"}]});
             let messages = empty["messages"].clone();
-            prepare_native_system_reminder(&mut empty, ClientType::API);
+            assert!(!prepare_native_system_reminder(&mut empty, ClientType::API));
             assert!(empty.get("system").is_none());
             assert_eq!(empty["messages"], messages);
         }
@@ -8216,8 +8227,42 @@ mod tests {
             "messages":[{"role":"user","content":"原文"}]
         });
         let native = cli.clone();
-        prepare_native_system_reminder(&mut cli, ClientType::ClaudeCode);
+        assert!(!prepare_native_system_reminder(
+            &mut cli,
+            ClientType::ClaudeCode
+        ));
         assert_eq!(cli, native);
+    }
+
+    /// 原系统断点成功迁移后保护该轮缓存布局。@return 原生及不支持系统断点的请求继续沿原入口。
+    #[test]
+    fn native_user_reminder_identifies_moved_system_cache() {
+        let marker = json!({"type":"ephemeral","ttl":"1h"});
+        let mut body = json!({
+            "system":[{"type":"text","text":"原指令","cache_control":marker}],
+            "messages":[
+                {"role":"user","content":"原消息"},
+                {"role":"assistant","content":"原回答"},
+                {"role":"system","content":"本轮指令","clear_at":"next_user_message"},
+                {"role":"user","content":"本轮用户消息"}
+            ]
+        });
+        let mut ordinary = body.clone();
+        ordinary["messages"].as_array_mut().unwrap().remove(2);
+        let original = ordinary.clone();
+        assert!(!prepare_native_system_reminder(
+            &mut ordinary,
+            ClientType::API
+        ));
+        assert_eq!(ordinary, original);
+        assert!(prepare_native_system_reminder(&mut body, ClientType::API));
+        assert!(body.get("system").is_none());
+        assert_eq!(body["messages"][0]["content"][1]["cache_control"], marker);
+        assert_eq!(
+            body["messages"][0]["content"][1]["text"],
+            "<system-reminder>\n原指令\n</system-reminder>"
+        );
+        assert!(!prepare_native_system_reminder(&mut body, ClientType::API));
     }
 
     fn cli_bg_status_classifier_headers() -> HashMap<String, String> {
@@ -11223,6 +11268,49 @@ mod tests {
                 observed["messages"].as_array().unwrap().last().unwrap()["cache_message_positions"],
                 json!([[2, 0], [4, 0]])
             );
+            account.native_system_prompt_as_user_reminder = true;
+            store
+                .update_options(&account, &["native_system_prompt_as_user_reminder"])
+                .await
+                .unwrap();
+            for mode in ["off", "sub2api"] {
+                service
+                    .settings_store
+                    .upsert_many(&HashMap::from([
+                        ("message_cache_control_rewrite".into(), mode.into()),
+                        ("cache_control_ttl_rewrite".into(), "off".into()),
+                    ]))
+                    .await
+                    .unwrap();
+                service
+                    .reload_message_cache_control_rewrite()
+                    .await
+                    .unwrap();
+                service.reload_cache_control_ttl_rewrite().await.unwrap();
+                let label = format!("gateway-dual-reminder-cache-{mode}");
+                let input = json!({
+                    "model":"claude-opus-4-8","max_tokens":128,"stream":false,
+                    "system":[{"type":"text","text":"合成系统指令一","cache_control":{"type":"ephemeral","ttl":"1h"}},
+                        {"type":"text","text":"合成系统指令二"}],
+                    "messages":[
+                        {"role":"user","content":[{"type":"text","text":label,"cache_control":{"type":"ephemeral","ttl":"1h"}}]},
+                        {"role":"assistant","content":"原回答"},
+                        {"role":"system","content":"本轮指令","clear_at":"next_user_message"},
+                        {"role":"user","content":"本轮用户消息"}
+                    ]
+                });
+                let response = service.handle_request(request(input), None).await;
+                let status = response.status();
+                let bytes = body::to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "{mode}: {}",
+                    String::from_utf8_lossy(&bytes)
+                );
+            }
             sender.abort();
             let _ = fs::remove_dir_all(root);
             return;

@@ -49,6 +49,17 @@ const upstream = Bun.serve({ hostname: '127.0.0.1', port: 0, tls: { key: Bun.fil
     assert.ok(system.some((text: string) => text.length > 100 && !text.startsWith('x-anthropic-billing-header:')));
     assert.ok(!system.join('\n').includes('合成客户端指令'));
   }
+  if (label.startsWith('gateway-dual-reminder-cache-')) {
+    const mark = { type: 'ephemeral', ttl: '1h' };
+    assert.deepEqual(body.messages[0].content, [
+      { type: 'text', text: label, cache_control: mark },
+      { type: 'text', text: '<system-reminder>\n合成系统指令一\n', cache_control: mark },
+      { type: 'text', text: '合成系统指令二\n</system-reminder>' },
+    ]);
+    assert.deepEqual(body.messages[2], { role: 'system', content: '本轮指令', clear_at: 'next_user_message' });
+    assert.ok(body.system.some((block: { text: string }) => block.text === "You are Claude Code, Anthropic's official CLI for Claude."));
+    assert.ok(body.system.every((block: { text: string }) => !block.text.includes('合成系统指令')));
+  }
   const metadata = JSON.parse(body.metadata.user_id);
   const bearer = request.headers.get('authorization')!;
   assert.ok(bearer.startsWith('Bearer synthetic-bearer-'));
@@ -64,6 +75,7 @@ const upstream = Bun.serve({ hostname: '127.0.0.1', port: 0, tls: { key: Bun.fil
       pending.push(...Object.values(object));
     } else if (Array.isArray(node)) pending.push(...node);
   }
+  if (label.startsWith('gateway-dual-reminder-cache-')) assert.ok(cacheTtls.length <= 4);
   const cacheMessagePositions: number[][] = [];
   for (let message = 0; message < body.messages.length; message++) {
     const content = body.messages[message].content;
@@ -231,7 +243,7 @@ try {
     assert.equal(code, 0);
   }
   assert.equal(code, 0);
-  assert.equal(messages.length, (thinkingOnly ? 24 : primeOnly ? 10 : cacheOnly ? 12 : rateLimitOnly ? 3 : singleRuntime ? 18 : tlsOnly ? 9 : benchmarkOnly ? 9 : phases.length === 2 ? (process.env.CCRB_TEST_UNLIMITED === '1' ? 25 : 28) : 6));
+  assert.equal(messages.length, (thinkingOnly ? 24 : primeOnly ? 10 : cacheOnly ? 14 : rateLimitOnly ? 3 : singleRuntime ? 18 : tlsOnly ? 9 : benchmarkOnly ? 9 : phases.length === 2 ? (process.env.CCRB_TEST_UNLIMITED === '1' ? 25 : 28) : 6));
   if (singleRuntime) assert.ok(messages.every(message => message.source_version === '2.1.293'), '所有已提交请求均应来自 293 内核');
   if (!thinkingOnly && !primeOnly && !cacheOnly && !rateLimitOnly && !benchmarkOnly && !tlsOnly && !singleRuntime) assert.ok(runningBindingReads >= 3, '启动补偿与凭据轮换均重新核对只读运行绑定');
   if (phases.length === 2) assert.equal(messages.find(message => message.label === 'rotated')?.bearer, 'Bearer synthetic-bearer-b');
