@@ -1305,6 +1305,7 @@ async fn probe_tui_account(
         let status = tui_status(&client, &binding, fixture, probe).await?;
         Ok(TuiBindingStatus {
             key: tui_sender_key(&binding, fixture),
+            current_release: fixture || binding.release_id == configured_account_release(),
             idle: status.idle,
             system_prompt_policy: status.system_prompt_policy,
             direct_https: status.direct_https,
@@ -1328,6 +1329,7 @@ pub(crate) async fn tui_account_status(account: &Account) -> Result<(String, boo
 #[derive(Debug)]
 pub(super) struct TuiBindingStatus {
     pub(super) key: String,
+    pub(super) current_release: bool,
     pub(super) idle: bool,
     pub(super) system_prompt_policy: bool,
     pub(super) direct_https: bool,
@@ -1338,12 +1340,11 @@ pub(super) struct TuiBindingStatus {
 impl TuiBindingStatus {
     /// 判断原绑定已获准推进。@param registered 原绑定。@return 本次证据覆盖原登记。
     pub(super) fn can_advance(&self, registered: &str) -> bool {
-        tui_same_binding(registered, &self.key)
-            || tui_later_generation(registered, &self.key)
+        tui_binding_reaches(registered, &self.key)
             || self
                 .predecessors
                 .iter()
-                .any(|key| tui_same_binding(registered, key))
+                .any(|key| tui_binding_reaches(registered, key))
     }
 }
 
@@ -1423,8 +1424,7 @@ impl TuiRollbackProof {
             _ => return None,
         };
         // 空闲观测与归属凭据须指向同一个当前发送器。旧版凭据只用于收口原登记。
-        let matches =
-            |key: &str| tui_same_binding(registered, key) || tui_later_generation(registered, key);
+        let matches = |key: &str| tui_binding_reaches(registered, key);
         (matches(&scope)
             || self.predecessors.into_iter().any(|proof| {
                 proof.account_id == account
@@ -1477,6 +1477,7 @@ pub(super) async fn tui_switch_status(account: &Account) -> Result<TuiBindingSta
     .await?;
     Ok(TuiBindingStatus {
         key: sender.key,
+        current_release: true,
         idle: sender.idle,
         system_prompt_policy: sender.system_prompt_policy,
         direct_https: sender.direct_https,
@@ -1559,7 +1560,6 @@ fn tui_sender_key_parts(key: &str) -> Option<(&str, u64, &str, &str)> {
 fn tui_predecessor_keys(current: &TransportBinding, proofs: Vec<TuiBindingProof>) -> Vec<String> {
     proofs
         .into_iter()
-        .take(4)
         .filter_map(|proof| {
             if proof.account_id != current.account_id
                 || proof.environment_id != current.environment_id
@@ -1598,6 +1598,12 @@ pub(super) fn tui_later_generation(registered: &str, actual: &str) -> bool {
     })
 }
 
+/// 判断受信前驱是否覆盖原登记。@param registered 原绑定。@param verified 编排已核验绑定。
+/// @return 同一绑定或先在同一位置严格推进到该前驱。
+fn tui_binding_reaches(registered: &str, verified: &str) -> bool {
+    tui_same_binding(registered, verified) || tui_later_generation(registered, verified)
+}
+
 /// 已核验能力的当前 sender。后续准备直接复用同一已认证传输。
 #[derive(Clone)]
 pub(super) struct TuiReadySender {
@@ -1621,7 +1627,7 @@ impl TuiReadySender {
             || self
                 .predecessors
                 .iter()
-                .any(|key| tui_same_binding(registered, key))
+                .any(|key| tui_binding_reaches(registered, key))
     }
     /// 报告真实 sender 与账号原绑定之间的冲突。@return 提交前的不可用错误。
     pub(super) fn binding_unavailable(&self) -> AppError {
@@ -4900,7 +4906,7 @@ mod tests {
             ("old-release", remote),
             ("old-release", local),
         ] {
-            let current = binding(17, &environment, 2, release, endpoint);
+            let current = binding(17, &environment, 8, release, endpoint);
             let proof = |account_id, environment_id: &str, generation| TuiBindingProof {
                 account_id,
                 environment_id: environment_id.into(),
@@ -4910,6 +4916,7 @@ mod tests {
             };
             let mut state = TuiBindingStatus {
                 key: tui_sender_key(&current, false),
+                current_release: true,
                 idle: true,
                 system_prompt_policy: false,
                 direct_https: false,
@@ -4919,7 +4926,7 @@ mod tests {
                     vec![
                         proof(18, &environment, 1),
                         proof(17, &"b".repeat(32), 1),
-                        proof(17, &environment, 2),
+                        proof(17, &environment, 8),
                     ],
                 ),
             };
@@ -4928,7 +4935,14 @@ mod tests {
                 state.can_advance(&old_key),
                 release == "old-release" && endpoint == local
             );
-            state.predecessors = tui_predecessor_keys(&current, vec![proof(17, &environment, 1)]);
+            let mut history = (3..8)
+                .map(|generation| TuiBindingProof {
+                    release_id: format!("intermediate-{generation}"),
+                    ..proof(17, &environment, generation)
+                })
+                .collect::<Vec<_>>();
+            history.push(proof(17, &environment, 2));
+            state.predecessors = tui_predecessor_keys(&current, history);
             assert!(state.can_advance(&old_key));
             let unrelated = binding(17, &environment, 1, "other-release", local);
             assert!(!state.can_advance(&tui_sender_key(&unrelated, false)));

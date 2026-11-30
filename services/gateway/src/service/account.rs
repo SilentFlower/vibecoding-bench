@@ -645,6 +645,7 @@ pub struct AccountService {
     pub work_controls: AccountWorkControls,
     native_changes: broadcast::Sender<(i64, bool, bool)>,
     tui_retirements: broadcast::Sender<i64>,
+    tui_sender_ready: broadcast::Sender<i64>,
     credential_gates: Mutex<HashMap<i64, Arc<CredentialGate>>>,
     agy_capacity_edits: Mutex<HashMap<i64, String>>,
     scheduler: Option<Arc<V3Scheduler>>,
@@ -788,6 +789,7 @@ impl AccountService {
         Self {
             native_changes: broadcast::channel(128).0,
             tui_retirements: broadcast::channel(128).0,
+            tui_sender_ready: broadcast::channel(128).0,
             work_controls: AccountWorkControls::new(settings_store.database_pool()),
             store,
             cache,
@@ -1217,6 +1219,15 @@ impl AccountService {
             service,
             retirements,
         ));
+        tokio::spawn(crate::service::tui_backend::reconcile_active_bindings(
+            self.clone(),
+            self.tui_sender_ready.subscribe(),
+        ));
+    }
+
+    /// 环境就绪后唤醒该账号的 V2 绑定续接。@param id 网关账号。@return 无。
+    pub(crate) fn notify_tui_sender_ready(&self, id: i64) {
+        let _ = self.tui_sender_ready.send(id);
     }
 
     /// 响应归还普通 HTTP 槽后，唤醒该账号的切换对账。@param id 账号。@return 无。

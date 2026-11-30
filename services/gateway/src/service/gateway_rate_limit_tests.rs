@@ -311,11 +311,15 @@ mod tui_quota_tests {
         test_gateway_service_with_scheduling,
     };
     use crate::model::account::Account;
+    #[cfg(unix)]
+    use crate::model::account::TuiSystemPromptPolicy;
     use crate::model::api_token::{ApiToken, ApiTokenStatus};
     use crate::service::account_work::AccountWorkUpdate;
     use crate::service::request_session::claude_explicit_key;
     use crate::service::runtime_transport::tui_account_status;
     use crate::service::tui_backend::TUI_V2;
+    #[cfg(unix)]
+    use crate::service::tui_backend::append_view;
     use crate::service::tui_native_drain::TUI_V2_RECEIPT_VERSION;
     use crate::store::memory::MemoryStore;
     use axum::body::{Body, to_bytes};
@@ -325,6 +329,8 @@ mod tui_quota_tests {
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
     use std::sync::Arc;
+    #[cfg(unix)]
+    use tokio::time::{Duration as TestDuration, sleep, timeout};
     use uuid::Uuid;
 
     async fn configure_v2(
@@ -353,6 +359,140 @@ mod tui_quota_tests {
             .unwrap();
         assert_eq!(account.id, index);
         (account, binding)
+    }
+
+    /// 验证启动补偿、环境就绪、原工具轮和无前驱账号的绑定交接。@return 无。
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "由 tests/native_rate_limit_fixture.py --v2-binding 提供可换代的账号 sender"]
+    async fn tui_binding_advances_before_model_requests() {
+        assert_eq!(std::env::var("FLOWER_RATE_LIMIT_FIXTURE").unwrap(), "v2");
+        let (service, _) = test_gateway_service_with_scheduling(
+            Arc::new(MemoryStore::new()),
+            "http://127.0.0.1:1".into(),
+            "http://127.0.0.1:1".into(),
+            true,
+        )
+        .await;
+        let accounts = &service.account_svc;
+        let (mut primary, old_binding) = configure_v2(&service, 1, 10).await;
+        let (backup, _) = configure_v2(&service, 2, 20).await;
+        let (unverified, _) = configure_v2(&service, 3, 30).await;
+        primary.tui_system_prompt_policy = TuiSystemPromptPolicy::UserReminder;
+        accounts
+            .update_account_options(&primary, &["tui_system_prompt_policy"])
+            .await
+            .unwrap();
+        let old_primary = accounts.tui_backend(primary.id).await.unwrap();
+        let old_backup = accounts.tui_backend(backup.id).await.unwrap();
+        let old_unverified = accounts.tui_backend(unverified.id).await.unwrap();
+        let pool = accounts.tui_database();
+        sqlx::query("INSERT INTO tui_native_turns VALUES('parent',1,123,'session',$1,$2,$3)")
+            .bind(&old_binding)
+            .bind(TUI_V2_RECEIPT_VERSION)
+            .bind(r#"["tool_prior_round"]"#)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
+        let base = std::env::var("V3_RUNTIME_URL").unwrap();
+        for (id, confirmed) in [
+            (primary.id, true),
+            (backup.id, true),
+            (unverified.id, false),
+        ] {
+            client
+                .post(format!("{base}/binding-update/{id}"))
+                .json(&json!({"confirmed": confirmed}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        }
+        let wait_binding = |id, revision| async move {
+            loop {
+                let saved = accounts.tui_backend(id).await.unwrap();
+                if saved.revision != revision {
+                    assert_eq!(saved.revision, revision + 1);
+                    return saved.binding;
+                }
+                sleep(TestDuration::from_millis(10)).await;
+            }
+        };
+        let set_admission = async |blocked| {
+            client
+                .post(format!("{base}/admission"))
+                .json(&json!({"blocked": blocked}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        };
+        accounts.start_tui_backend_reconciliation();
+        assert_eq!(
+            timeout(
+                TestDuration::from_secs(3),
+                wait_binding(backup.id, old_backup.revision)
+            )
+            .await
+            .expect("启动时账号后台交接超时"),
+            tui_account_status(&backup).await.unwrap().0
+        );
+        assert_eq!(
+            accounts.tui_backend(primary.id).await.unwrap().binding,
+            old_binding
+        );
+        let mut view = json!({});
+        append_view(accounts, &unverified, &mut view).await.unwrap();
+        assert_eq!(view["tui_v2_unavailable_reason"], "binding_unverified");
+        assert_eq!(
+            accounts.tui_backend(unverified.id).await.unwrap().revision,
+            old_unverified.revision
+        );
+
+        // 原工具轮退场后仍须等中央开放，开放后的就绪通知无需等待下一次扫描。
+        set_admission(true).await;
+        sqlx::query("DELETE FROM tui_native_turns WHERE id='parent'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        accounts.notify_tui_sender_ready(primary.id);
+        assert!(
+            timeout(
+                TestDuration::from_millis(200),
+                wait_binding(primary.id, old_primary.revision)
+            )
+            .await
+            .is_err()
+        );
+        set_admission(false).await;
+        accounts.notify_tui_sender_ready(primary.id);
+        accounts.notify_tui_sender_ready(primary.id);
+        assert_eq!(
+            timeout(
+                TestDuration::from_secs(3),
+                wait_binding(primary.id, old_primary.revision)
+            )
+            .await
+            .expect("开放接单后账号交接超时"),
+            tui_account_status(&primary).await.unwrap().0
+        );
+        let persisted = accounts.get_account(primary.id).await.unwrap();
+        append_view(accounts, &persisted, &mut view).await.unwrap();
+        assert_eq!(view["request_backend"], TUI_V2);
+        assert_eq!(view["client_system_prompt_policy"], "user_reminder");
+        assert_eq!(view["tui_system_prompt_policy_available"], true);
+        let observations: Vec<Value> = client
+            .get(format!("{base}/observations"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(observations.is_empty());
     }
 
     /// 验证停接和撞墙都能释放粘性，正式 sender 的实际提交次数与轮次归属可回读。

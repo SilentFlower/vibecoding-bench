@@ -7,11 +7,24 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import threading
 import time
+import uuid
 from http.server import ThreadingHTTPServer
 
 from native_signature_fixture import Handler
+
+
+def write_admission(directory, blocked):
+    """原子发布隔离维护状态。@param directory 夹具目录。@param blocked 是否暂停。@return None。"""
+    record = {'schema_version': 1, 'deployment': 'native-repair-fixture',
+              'phase': 'blocked' if blocked else 'idle', 'target_release': None,
+              'operation_id': str(uuid.uuid4()) if blocked else None,
+              'epoch': str(uuid.uuid4()), 'revision': str(uuid.uuid4()), 'created_at': '2026-11-30T00:00:00Z'}
+    with tempfile.NamedTemporaryFile(mode='w', dir=directory, delete=False) as record_file:
+        json.dump(record, record_file)
+    os.replace(record_file.name, Path(directory) / 'admission.json')
 
 
 class RateLimitHandler(Handler):
@@ -73,25 +86,37 @@ class TuiQuotaHandler(RateLimitHandler):
 
     pending = {}
     records = []
+    binding_updates = {}
     lock = threading.Lock()
+
+    def endpoint(self, environment, revision):
+        """生成回环节点的分配地址。@param environment 环境身份。@param revision 分配修订。@return 中继地址。"""
+        deployment = hashlib.sha256(b'native-repair-fixture').hexdigest()[:12]
+        return (f'http://127.0.0.1:{self.server.server_port}/cluster-transports/v2/'
+                f'{deployment}/{"b" * 32}/{environment}/{revision}')
 
     def do_GET(self):
         """按账号返回各自独立的正式路径和 V2 能力。@return None。"""
         if self.path.startswith('/internal/v3/transport/'):
             account = int(self.path.rsplit('/', 1)[1].split('?')[0])
             environment = f'{account:032x}'
-            deployment = hashlib.sha256(b'native-repair-fixture').hexdigest()[:12]
-            endpoint = (f'http://127.0.0.1:{self.server.server_port}/cluster-transports/v2/'
-                        f'{deployment}/{"b" * 32}/{environment}/1')
-            self.reply(200, {'account_id': account, 'environment_id': environment, 'generation': 1,
-                'endpoint': endpoint, 'secret': 'synthetic-private-secret' * 2,
-                'release_id': 'native-repair-fixture'})
+            with self.lock:
+                update = self.binding_updates.get(account)
+            binding = {'account_id': account, 'environment_id': environment, 'generation': 1,
+                       'endpoint': self.endpoint(environment, 1), 'secret': 'synthetic-private-secret' * 2,
+                       'release_id': 'native-repair-fixture'}
+            if update is not None:
+                if update:
+                    binding['tui_predecessors'] = [{key: binding[key] for key in (
+                        'account_id', 'environment_id', 'endpoint', 'release_id')} | {'generation': 2}]
+                binding.update(generation=3, endpoint=self.endpoint(environment, 2))
+            self.reply(200, binding)
         elif self.path.endswith('/internal/status'):
-            environment = self.path.split('/')[-4]
-            self.reply(200, {'environment_id': environment, 'generation': 1, 'active': 0,
+            environment, revision = self.path.split('/')[-4:-2]
+            self.reply(200, {'environment_id': environment, 'generation': 1 if revision == '1' else 3, 'active': 0,
                 'tui_v2': {'account_id': int(environment, 16), 'release_id': 'native-repair-fixture',
                            'protocol': 1, 'ready': True, 'idle': True, 'event_source': 'local_unix',
-                           'direct_https_protocol': 1}})
+                           'direct_https_protocol': 1, 'client_system_prompt_policy_protocol': 1}})
         elif self.path.endswith('/internal/native/status'):
             environment = self.path.split('/')[-5]
             self.reply(200, {'raw_input_protocol': 1, 'environment_id': environment,
@@ -101,6 +126,18 @@ class TuiQuotaHandler(RateLimitHandler):
 
     def do_POST(self):
         """记录实际模型提交并提供可信或本地的拒绝响应。@return None。"""
+        if self.path == '/admission':
+            update = json.loads(self.rfile.read(int(self.headers['content-length'])))
+            write_admission(self.server.gate, update['blocked'])
+            self.reply(200, {})
+            return
+        if self.path.startswith('/binding-update/'):
+            account = int(self.path.rsplit('/', 1)[1])
+            update = json.loads(self.rfile.read(int(self.headers['content-length'])))
+            with self.lock:
+                self.binding_updates[account] = update['confirmed']
+            self.reply(200, {})
+            return
         if '/internal/tui-v2/' not in self.path:
             return super().do_POST()
         action = self.path.rsplit('/', 1)[1]
@@ -168,8 +205,11 @@ class TuiQuotaHandler(RateLimitHandler):
 def main():
     """只在独立子进程设置回环传输环境并执行对应Rust测试。@return 测试退出码。"""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--v2', action='store_true', help='验证正式 V2 额度切换与停接')
-    v2 = parser.parse_args().v2
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--v2', action='store_true', help='验证正式 V2 额度切换与停接')
+    modes.add_argument('--v2-binding', action='store_true', help='验证 V2 换版后后台承接')
+    args = parser.parse_args()
+    v2 = args.v2 or args.v2_binding
     server = ThreadingHTTPServer(('127.0.0.1', 0), TuiQuotaHandler if v2 else RateLimitHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     env = {**os.environ, 'V3_RUNTIME_URL': f'http://127.0.0.1:{server.server_port}',
@@ -178,9 +218,16 @@ def main():
            'FLOWER_RATE_LIMIT_FIXTURE': 'v2' if v2 else '1'}
     try:
         test = 'tui_quota_and_account_failover' if v2 else 'native_rate_limit_gateway_roundtrip'
-        return subprocess.run(['cargo', 'test', '--locked', '--lib', test,
-                               '--', '--ignored', '--nocapture'],
-                              cwd=Path(__file__).resolve().parents[1], env=env).returncode
+        if args.v2_binding:
+            test = 'tui_binding_advances_before_model_requests'
+        with tempfile.TemporaryDirectory(prefix='v2-binding-gate-') as directory:
+            if args.v2_binding:
+                server.gate = directory
+                write_admission(directory, False)
+                env.update(V3_UPDATE_GATE_DIR=directory, V3_ACCOUNT_RELEASE=env['V3_RELEASE'])
+            return subprocess.run(['cargo', 'test', '--locked', '--lib', test,
+                                   '--', '--ignored', '--nocapture'],
+                                  cwd=Path(__file__).resolve().parents[1], env=env).returncode
     finally:
         server.shutdown()
         server.server_close()

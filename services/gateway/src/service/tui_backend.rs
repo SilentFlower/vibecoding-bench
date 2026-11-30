@@ -1,5 +1,6 @@
 //! 账号级转发切换。生效值继续由 accounts.request_backend 持有。
 
+use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -98,15 +99,10 @@ impl TuiRequestRoute {
         if state.binding != sender.key
             && !continuation
             && sender.idle
-            && let Ok(_permit) = account_route_config_permit(service, account).await
-            && !tui_native_drain::occupied_v2(service.tui_database(), account.id).await?
-            && idle_binding(account, &state.binding, !tui_fixture(account)).await.as_deref()
-                == Some(sender.key.as_str())
+            && let Some(saved) =
+                advance_binding(service, account, &state, &sender.key, false).await?
         {
-            // 排空许可内重读编排登记和 sender 状态，确保保存的就是本次准备的代次。
-            state = service
-                .update_tui_backend(account.id, &state, TUI_V2, "", &sender.key)
-                .await?;
+            state = saved;
         }
         if !tui_same_binding(&state.binding, &sender.key) {
             tui_admission_rejected("tui_turn_binding_not_advanced");
@@ -205,7 +201,9 @@ async fn reconcile_locked(
     if fixture
         && ((active_v2
             && tui_native_drain::occupied_v2(service.tui_database(), account.id).await?)
-            || idle_binding(account, &state.binding, false).await.is_none())
+            || idle_binding(account, &state.binding, false, false)
+                .await
+                .is_none())
     {
         return Ok(state);
     }
@@ -235,7 +233,8 @@ async fn reconcile_locked(
         (String::new(), readiness == TuiRollbackReadiness::Stopped)
     } else {
         let require_direct = state.target == TUI_V2 && !fixture;
-        let Some(binding) = idle_binding(account, &state.binding, require_direct).await else {
+        let Some(binding) = idle_binding(account, &state.binding, require_direct, false).await
+        else {
             return Ok(state);
         };
         (binding, false)
@@ -255,10 +254,55 @@ async fn reconcile_locked(
     Ok(saved)
 }
 
-async fn idle_binding(account: &Account, registered: &str, require_direct: bool) -> Option<String> {
+async fn idle_binding(
+    account: &Account,
+    registered: &str,
+    require_direct: bool,
+    require_current: bool,
+) -> Option<String> {
     let status = tui_transition_status(account).await.ok()?;
-    (status.idle && status.can_advance(registered) && (!require_direct || status.direct_https))
+    (status.idle
+        && (!require_current || status.current_release)
+        && status.can_advance(registered)
+        && (!require_direct || status.direct_https))
         .then_some(status.key)
+}
+
+/// 在已持有账号配置序列时推进已核验的绑定。后台调用同时持有账号路由写锁。
+/// @param service 网关账号服务。@param account 原账号。@param state 原修订。
+/// @param candidate 首次观察到的发送器。@param background 是否需要维护准入。
+/// @return 已保存的新绑定，仍忙或现场变化时为空。
+async fn advance_binding(
+    service: &AccountService,
+    account: &Account,
+    state: &TuiBackendSnapshot,
+    candidate: &str,
+    background: bool,
+) -> Result<Option<TuiBackendSnapshot>, AppError> {
+    let Ok(_permit) = account_route_config_permit(service, account).await else {
+        return Ok(None);
+    };
+    if tui_native_drain::occupied_v2(service.tui_database(), account.id).await?
+        || idle_binding(account, &state.binding, !tui_fixture(account), background)
+            .await
+            .as_deref()
+            != Some(candidate)
+    {
+        return Ok(None);
+    }
+    // 探测在全局维护活动之外进行。只在比较写入期间登记，避免切换等待 SSH。
+    let _activity = if background {
+        let Some(activity) = background_admission()? else {
+            return Ok(None);
+        };
+        Some(activity)
+    } else {
+        None
+    };
+    service
+        .update_tui_backend(account.id, state, TUI_V2, "", candidate)
+        .await
+        .map(Some)
 }
 
 /// 登记、取消或尝试提交账号配置。调用方持同账号的配置序列锁。
@@ -405,6 +449,103 @@ pub(crate) async fn append_view(
     let state = service.tui_backend(account.id).await?;
     let runtime = tui_transition_status(account).await;
     attach_status(value, account, &state, runtime.as_ref().map_err(|reason| *reason));
+    Ok(())
+}
+
+/// 环境就绪通知优先承接。按节点同步的既有周期补偿早到、丢失或重启后的通知。
+/// @param service 网关账号服务。@param ready 已运行环境的就绪通知。@return 持续运行至进程退出。
+pub(super) async fn reconcile_active_bindings(
+    service: Arc<AccountService>,
+    mut ready: broadcast::Receiver<i64>,
+) {
+    let mut timer = interval(Duration::from_secs(15));
+    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        let notified = tokio::select! {
+            result = ready.recv() => match result {
+                Ok(id) => Some(id),
+                Err(broadcast::error::RecvError::Lagged(_)) => None,
+                Err(broadcast::error::RecvError::Closed) => return,
+            },
+            _ = timer.tick() => None,
+        };
+        // 探测只在中央已开放时安排，实际写入仍要在同一边界重新取得维护活动。
+        match background_admission() {
+            Ok(Some(_)) => {}
+            Ok(None) => continue,
+            Err(error) => {
+                warn!(%error, "V2 绑定续接暂待维护状态核对");
+                continue;
+            }
+        }
+        let accounts = if let Some(id) = notified {
+            vec![id]
+        } else {
+            let accounts = sqlx::query_scalar::<_, i64>(
+                "SELECT i.account_id FROM tui_backend_intents i
+                 JOIN accounts a ON a.id=i.account_id
+                 WHERE a.request_backend=$1 AND a.status='active' AND i.target='' AND i.binding<>''",
+            )
+            .bind(TUI_V2)
+            .fetch_all(&service.tui_database())
+            .await;
+            let Ok(accounts) = accounts else {
+                warn!("V2 绑定续接账号暂时无法读取");
+                continue;
+            };
+            accounts
+        };
+        let service = &service;
+        stream::iter(accounts)
+            .for_each_concurrent(2, |id| async move {
+                if let Err(error) = reconcile_active_binding(service, id).await {
+                    debug!(account_id=id, %error, "V2 绑定续接暂待对账");
+                }
+            })
+            .await;
+    }
+}
+
+async fn reconcile_active_binding(service: &AccountService, id: i64) -> Result<(), AppError> {
+    let account = service.get_account(id).await?;
+    if account.status != AccountStatus::Active
+        || !tui_scope(&account)
+        || tui_direct_prerequisite(&account).is_some()
+    {
+        return Ok(());
+    }
+    let before = service.tui_backend(id).await?;
+    if before.active != TUI_V2 || !before.target.is_empty() || before.binding.is_empty() {
+        return Ok(());
+    }
+    let Some(candidate) =
+        idle_binding(&account, &before.binding, !tui_fixture(&account), true).await
+    else {
+        return Ok(());
+    };
+    if tui_same_binding(&before.binding, &candidate) {
+        return Ok(());
+    }
+    let queue = service.get_or_create_queue(id, account.concurrency).await;
+    let Ok(_config) = queue.tui_config.try_lock() else {
+        return Ok(());
+    };
+    let Ok(_route) = queue.tui_route.try_write() else {
+        return Ok(());
+    };
+    let account = service.get_account(id).await?;
+    let state = service.tui_backend(id).await?;
+    if state.revision == before.revision
+        && state.active == TUI_V2
+        && account.status == AccountStatus::Active
+        && tui_scope(&account)
+        && tui_direct_prerequisite(&account).is_none()
+        && advance_binding(service, &account, &state, &candidate, true)
+            .await?
+            .is_some()
+    {
+        debug!(account_id = id, "已承接 V2 发送器绑定");
+    }
     Ok(())
 }
 

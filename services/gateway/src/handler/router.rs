@@ -3217,7 +3217,7 @@ async fn request_native_preparation(
     Path(id): Path<i64>,
     Query(query): Query<NativePreparationQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    state.account_svc.get_account(id).await?;
+    let account = state.account_svc.get_account(id).await?;
     if query.wake && query.cancel {
         return Err(AppError::BadRequest("准备与取消不能同时请求".into()));
     }
@@ -3227,6 +3227,9 @@ async fn request_native_preparation(
         state.account_svc.request_native_wake(id);
     } else {
         state.account_svc.notify_native_change(id, false);
+        if account.request_backend == TUI_V2 {
+            state.account_svc.notify_tui_sender_ready(id);
+        }
     }
     Ok(Json(
         serde_json::json!({"queued":true,"preparation":state.gateway_svc.native_preparation_status(id)}),
