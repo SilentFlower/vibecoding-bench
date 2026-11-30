@@ -178,10 +178,15 @@ class TuiNodeTransitionTests(unittest.TestCase):
             node = {'config_json': '{}'}
             service = object.__new__(ClusterService)
             service.connection = lambda _: SimpleNamespace(private=root)
-            service.store = SimpleNamespace(assignment=lambda _: assignment, get=lambda _: node,
-                database=lambda: sqlite3.connect(root / 'bench.db'))
+
+            def database():
+                connection = sqlite3.connect(root / 'bench.db')
+                connection.row_factory = sqlite3.Row
+                return connection
+
+            service.store = SimpleNamespace(assignment=lambda _: assignment, get=lambda _: node, database=database)
             with closing(service.store.database()) as connection, connection:
-                connection.execute('CREATE TABLE node_migrations (account_id,phase,updated_at,operation_id)')
+                connection.execute('CREATE TABLE node_migrations (account_id,phase,updated_at,operation_id,target_node_id,record_json)')
             runtime = SimpleNamespace(deployment='synthetic', release_id='ci-104-1')
             endpoint = service._remote_transport_endpoint(runtime, node_key, environment, 2)
             scope = {'account_id': 17, 'environment_id': environment, 'generation': 174,
@@ -211,6 +216,35 @@ class TuiNodeTransitionTests(unittest.TestCase):
             self.assertEqual(scope, reply['scope'])
             self.assertFalse(reply['stopped'])
             self.assertEqual(expected, compact(reply['predecessors']))
+
+            # 本机迁到 SSH 后又换版，目标节点前驱需要覆盖迁移完成时的实际代次。
+            migration = {'environment_id': environment, 'source_generation': 170, 'target_generation': 171,
+                'source_revision': 1, 'target_revision': 2, 'checkpoints': {'execution': {
+                    'gateway_account_id': 17, 'source_node_key': 'local', 'target_node_key': node_key,
+                    'account_release': 'ci-102-1'}}}
+            with closing(database()) as connection, connection:
+                connection.execute("INSERT INTO node_migrations VALUES(1,'completed',1,'move',2,?)",
+                                   (json.dumps(migration),))
+            local = [(170, 'ci-102-1')] * 2
+            proofs = service.tui_transport_predecessors(account, runtime, scope)
+            self.assertEqual([*expected, (167, 'ci-100-1'), *local], compact(proofs))
+            deployment = sha256(runtime.deployment.encode()).hexdigest()[:12]
+            self.assertEqual({f'http://flower2api-{deployment}-{environment}:8091',
+                              f'http://v3-{deployment}-account-{environment}:8091'},
+                             {entry['endpoint'] for entry in proofs[-2:]})
+            self.assertEqual([*expected, *local], compact(service.tui_rollback_status(
+                account, runtime, scope, 168)['predecessors']))
+            same_release = SimpleNamespace(deployment=runtime.deployment, release_id='ci-102-1')
+            self.assertEqual(local, compact(service.tui_transport_predecessors(account, same_release,
+                {**scope, 'generation': 171, 'release_id': same_release.release_id})))
+            for changes in ({'target_generation': 172}, {'target_revision': 3}, {'source_generation': 171}):
+                with closing(database()) as connection, connection:
+                    connection.execute('UPDATE node_migrations SET record_json=?', (json.dumps({**migration, **changes}),))
+                with self.subTest(migration=changes):
+                    self.assertEqual([*expected, (167, 'ci-100-1')],
+                                     compact(service.tui_transport_predecessors(account, runtime, scope)))
+            with closing(database()) as connection, connection:
+                connection.execute('UPDATE node_migrations SET record_json=?', (json.dumps(migration),))
             for changes in (
                 {'phase': 'rolled_back'}, {'config_sha256': 'changed'}, {'target_account_release': 'ci-999-1'},
                 {'accounts': [{'account': {**account, 'cc2api_account_id': 18}}]},
@@ -223,6 +257,8 @@ class TuiNodeTransitionTests(unittest.TestCase):
                     reply = service.tui_rollback_status(account, runtime, scope, 168)
                     self.assertEqual([(172, 'ci-103-1')], compact(reply['predecessors']))
 
+            with closing(database()) as connection, connection:
+                connection.execute('DELETE FROM node_migrations')
             atomic_json(historical, good)
             atomic_json(maintenance / (completed['job_id'] + '.json'), completed)
             restored = journal('5' * 32, 174, 'ci-104-1', 'ci-105-1', phase='rolled_back')

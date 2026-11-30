@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 from unittest.mock import patch
 
-from system_update_database import DATABASES, create_snapshot, restore_snapshot, rotate_snapshots, verify_snapshot, assert_gateway_platform_support
+from system_update_database import DATABASES, _digest, _logical, create_snapshot, restore_snapshot, rotate_snapshots, verify_snapshot, assert_gateway_platform_support
 from runtime_files import atomic_json
 
 
@@ -86,6 +86,15 @@ class DatabaseSnapshotTests(unittest.TestCase):
         restore_snapshot(self.root, self.folder, 'synthetic', self.operation, lambda: None)
         self.assertEqual(self.values(), ['synthetic-before', 'synthetic-before'])
         self.assertEqual({value['state'] for value in self.operation['database_restore'].values()}, {'completed'})
+
+    def test_fresh_snapshot_reuses_checks_and_existing_snapshot_is_revalidated(self) -> None:
+        """同一次创建复用检查结果，既有完成清单仍要求完整复核。@return 无。"""
+        with (patch('system_update_database._digest', wraps=_digest) as digest,
+              patch('system_update_database._logical', wraps=_logical) as logical):
+            snapshot = self.snapshot()
+            self.assertEqual((2, 4), (digest.call_count, logical.call_count))
+            self.assertEqual(snapshot, self.snapshot())
+            self.assertEqual((4, 6), (digest.call_count, logical.call_count))
 
     def test_partial_restore_resumes_same_pair(self) -> None:
         """第一库替换后中断可继续恢复同一组。@return None。"""

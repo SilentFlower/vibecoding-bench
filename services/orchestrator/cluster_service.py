@@ -719,24 +719,6 @@ class ClusterService:
             result.extend({'account_id': gateway_id, 'environment_id': environment,
                 'generation': previous, 'release_id': release, 'endpoint': endpoint} for endpoint in endpoints)
 
-        connection = self.store.database()
-        try:
-            moved = connection.execute("SELECT * FROM node_migrations WHERE account_id=? AND phase='completed' "
-                "ORDER BY updated_at DESC,operation_id DESC LIMIT 1", (account['id'],)).fetchone()
-        finally:
-            connection.close()
-        if moved:
-            record = json.loads(moved['record_json'])
-            execution = record.get('checkpoints', {}).get('execution', {})
-            if (record.get('environment_id') == environment and current['node_id'] == moved['target_node_id']
-                    and record.get('target_revision') == current['revision']
-                    and type(record.get('target_generation')) is int and record['target_generation'] <= generation
-                    and execution.get('gateway_account_id') == gateway_id
-                    and execution.get('target_node_key') == current['node_key']
-                    and execution.get('account_release') == binding['release_id']):
-                add(execution['source_node_key'], record['source_revision'], record['source_generation'],
-                    execution['account_release'])
-
         if current['kind'] == 'local' and os.environ.get('V3_UPDATE_GATE_DIR'):
             try:
                 rollout = read_rollout(Path(os.environ['V3_UPDATE_GATE_DIR']), runtime.deployment,
@@ -756,6 +738,30 @@ class ClusterService:
         elif current['kind'] == 'ssh':
             for previous, release in self._tui_node_predecessors(account, runtime, current, binding, rollback_from):
                 add(current['node_key'], current['revision'], previous, release)
+
+        connection = self.store.database()
+        try:
+            moved = connection.execute("SELECT * FROM node_migrations WHERE account_id=? AND phase='completed' "
+                "ORDER BY updated_at DESC,operation_id DESC LIMIT 1", (account['id'],)).fetchone()
+        finally:
+            connection.close()
+        if moved:
+            record = json.loads(moved['record_json'])
+            execution = record.get('checkpoints', {}).get('execution', {})
+            source_generation = record.get('source_generation')
+            target_generation = record.get('target_generation')
+            migration_release = execution.get('account_release')
+            # 目标节点已经换版时，只有同一位置的可信前驱能接上原迁移。
+            if (record.get('environment_id') == environment and current['node_id'] == moved['target_node_id']
+                    and record.get('target_revision') == current['revision']
+                    and type(source_generation) is int and type(target_generation) is int
+                    and 0 < source_generation < target_generation <= generation
+                    and execution.get('gateway_account_id') == gateway_id
+                    and execution.get('target_node_key') == current['node_key']
+                    and (migration_release == binding['release_id'] or any(
+                        proof['release_id'] == migration_release and proof['generation'] >= target_generation
+                        for proof in result))):
+                add(execution['source_node_key'], record['source_revision'], source_generation, migration_release)
         return result
 
     def _tui_stopped_scope(self, account: dict, runtime, assignment: dict) -> dict | None:

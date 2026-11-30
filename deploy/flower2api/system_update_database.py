@@ -112,6 +112,21 @@ def _binding(deployment: str, operation: dict) -> dict:
         'epoch': operation['epoch'], 'source_release': operation['original']['release']['release']}
 
 
+def _check_snapshot_file(path: Path, relative: str, entry: dict) -> None:
+    """核对快照清单字段和对应文件的权限、归属及大小。"""
+    fields = {'relative_path', 'size', 'sha256', 'logical_sha256', 'uid', 'gid', 'mode', 'schema_version'}
+    if (not isinstance(entry, dict) or set(entry) != fields
+            or any(type(entry[key]) is not int or entry[key] < 0 for key in ('size', 'uid', 'gid', 'mode', 'schema_version'))
+            or not 0 < entry['size'] <= 1024 ** 4 or entry['mode'] > 0o777 or entry['uid'] >= 2 ** 32 or entry['gid'] >= 2 ** 32
+            or any(not isinstance(entry[key], str) or not re.fullmatch(r'[a-f0-9]{64}', entry[key]) for key in ('sha256', 'logical_sha256'))):
+        raise ValueError('数据库快照清单字段无效')
+    info = _file(path)
+    if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise ValueError('数据库快照文件权限或归属无效')
+    if entry['relative_path'] != relative or info.st_size != entry['size']:
+        raise ValueError('数据库快照字节校验失败')
+
+
 def verify_snapshot(folder: Path, deployment: str, operation: dict) -> dict:
     """校验同一次操作的完整双库快照，任一缺失或损坏均拒绝。
 
@@ -139,17 +154,9 @@ def verify_snapshot(folder: Path, deployment: str, operation: dict) -> dict:
         raise ValueError('数据库快照意图与完成归属不符')
     for name, relative in DATABASES.items():
         entry = value['databases'][name]
-        fields = {'relative_path', 'size', 'sha256', 'logical_sha256', 'uid', 'gid', 'mode', 'schema_version'}
-        if (not isinstance(entry, dict) or set(entry) != fields
-                or any(type(entry[key]) is not int or entry[key] < 0 for key in ('size', 'uid', 'gid', 'mode', 'schema_version'))
-                or not 0 < entry['size'] <= 1024 ** 4 or entry['mode'] > 0o777 or entry['uid'] >= 2 ** 32 or entry['gid'] >= 2 ** 32
-                or any(not isinstance(entry[key], str) or not re.fullmatch('[a-f0-9]{64}', entry[key]) for key in ('sha256', 'logical_sha256'))):
-            raise ValueError('数据库快照清单字段无效')
         path = folder / (name + '.sqlite')
-        info = _file(path)
-        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
-            raise ValueError('数据库快照文件权限或归属无效')
-        if entry.get('relative_path') != relative or info.st_size != entry.get('size') or _digest(path) != entry.get('sha256'):
+        _check_snapshot_file(path, relative, entry)
+        if _digest(path) != entry['sha256']:
             raise ValueError('数据库快照字节校验失败')
         with closing(sqlite3.connect(path.as_uri() + '?mode=ro&immutable=1', uri=True)) as database:
             if database.execute('PRAGMA integrity_check').fetchall() != [('ok',)] or _logical(database) != entry.get('logical_sha256'):
@@ -225,9 +232,11 @@ def create_snapshot(data: Path, folder: Path, deployment: str, operation: dict) 
         databases[name] = {'relative_path': relative, 'size': _file(target).st_size,
             'sha256': _digest(target), 'logical_sha256': logical, 'uid': original.st_uid,
             'gid': original.st_gid, 'mode': original.st_mode & 0o777, 'schema_version': version}
+        _check_snapshot_file(target, relative, databases[name])
     value = {**binding, 'databases': databases, 'completed_at': utc_now()}
     atomic_json(folder / 'manifest.json', value)
-    return verify_snapshot(folder, deployment, operation)
+    # 同一次持锁创建已核对两库并落盘。重启后复用或恢复已有快照时重新校验文件内容。
+    return value
 
 
 def restore_snapshot(data: Path, folder: Path, deployment: str, operation: dict, save) -> None:

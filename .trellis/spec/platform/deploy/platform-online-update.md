@@ -772,19 +772,20 @@ sudo "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_agy_image
 
 ### 1. Scope / Trigger
 
-修改系统更新下载、验签、安装、中央换版、健康验收或账号与节点换版时适用。普通兼容升级的速度目标是达到同宿主、同等负载下 `codex-proxy-rs` 从准备完成到恢复服务的实测速度。
+修改系统更新下载、验签、安装、中央换版、健康验收或账号与节点换版时适用。普通兼容升级以同宿主、同等负载下 `codex-proxy-rs` 的实测速度为对照，当前提速目标是从开始下载到恢复接单约 10 秒。
 
 ### 2. Signatures
 
 - 沿用 `POST /runtime/api/system-updates/prepare`、`POST /runtime/api/system-updates/install` 与原操作查询。安装复用目标发行和 `manifest_sha256` 对应的 `prepared_operation_id`。
-- 使用准备操作的 `created_at` 和进入 `prepared` 的时间计算下载与校验耗时。使用安装操作的 `created_at` 到 `admission_reopened_at` 计算提交安装到恢复接单的耗时。暂停接单用时为 `admission_reopened_at - admission_blocked_at`，阶段耗时取同次 `steps`。以实际运行的目标版本及中央健康响应核对恢复时间。
+- 使用准备操作的 `created_at` 和进入 `prepared` 的时间计算下载与校验耗时。使用安装操作的 `created_at` 到 `admission_reopened_at` 计算安装到恢复接单的耗时。全程使用同候选的准备开始到恢复接单，记录人工等待。暂停接单用时为 `admission_reopened_at - admission_blocked_at`，阶段耗时取同次 `steps`。以实际运行的目标版本及中央健康响应核对恢复时间。
 
 ### 3. Contracts
 
 - 原版接单期间完成镜像下载、签名与摘要校验、制品及兼容证据复核。安装优先复用同一准备回执，局部核对版本修订、目标摘要、镜像 ID 和所需本机资源。材料变化时回到准备阶段，原版继续接单。
 - 暂停接单只包含必须独占的中央在途写入收尾、数据快照与迁移、服务切换，以及确认新中央能实际接单的健康验收。可在原版接单时完成的检查前移。可由同一次结果证明的检查复用该结果。增加同步检查时须指出它保护的写入或切换条件，以及为何现有证据和后台阶段不足。
+- 在持有同一维护存储锁时新建双库快照。核对两库逻辑完整性，计算文件摘要并原子发布清单后沿用本次结果。重启续办读取既有快照、恢复和轮换时重新核对文件摘要、SQLite 完整性和逻辑摘要。已接入的固定更新器沿同协议刷新 `source/deploy/v3/system_update_database.py` 后运行该路径。
 - 中央恢复接单后再执行逐账号、SSH 节点、V2 绑定承接及可延期的旧制品清理。原账号有待工具结果时保留其归属，并由该账号的后台流程继续。用同一账号及新发送器的实际能力确认本次承接。
-- 速度验收使用完全准备好的候选，对照 `codex-proxy-rs` 已下载后点「立即重启」到可用的链路。记录两边版本、宿主、负载和实际测量边界。冷下载、新增数据迁移、恢复失败均应记录实际耗时。保留完整的暂停接单和端到端读数，使用阶段数据归因。
+- 速度验收对照 `codex-proxy-rs` 的下载到可用和「立即重启」到可用，记录两边版本、宿主、负载、制品缓存和实际测量边界。冷下载、新增数据迁移、恢复失败均应记录实际耗时。保留完整的暂停接单和端到端读数，使用阶段数据归因。
 
 ### 4. Validation & Error Matrix
 
@@ -803,7 +804,9 @@ sudo "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_agy_image
 ### 6. Tests Required
 
 - `test_system_updater` 与 `test_prepared_images_reuse_verification_and_reject_mismatch` 覆盖缓存命中、材料变化和失败恢复，并断言同一准备回执的切换窗口内无下载或整包复核调用。
+- `test_system_database` 核对每个新快照在创建时完成完整性和摘要检查。再次读取已有快照须重新校验。损坏其中一库阻止整组恢复。
 - 以活动旧工具轮和离线节点检验中央接单时间，核对账号承接只在全局准入开放后执行。跨版本实测同时采集准备和切换读数。US 从 `v1.49.0` 升级到 `v1.50.2` 的现有记录为准备 42 秒、安装到可接单 33 秒、暂停接单 31 秒。它是回归基线，速度目标使用上述同条件对照测量。
+- US 从 `v1.50.2` 升级到 `v1.50.3` 的记录为准备 35 秒、安装到可接单 36 秒、暂停 34 秒。快照阶段 14 秒，两个数据库合计约 415 MiB。
 
 ## Scenario: 分步下载与本机账号后台更新
 
