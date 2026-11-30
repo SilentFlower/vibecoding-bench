@@ -130,7 +130,7 @@ from projects_runtime import ProjectsTerminal
 from projects_verification import ProjectsVerification
 from pi_owners import AccountPiOwners
 from warmup_pi_api import warmup_pi_router
-from system_update_gate import UPDATE_GATE, background_activity, scheduled_activity, update_open
+from system_update_gate import UPDATE_GATE, background_activity, scheduled_activity, startup_database_verified, update_open
 from system_updates import SystemUpdateAdmissionMiddleware, system_updates_router
 from projects_warmup import migrate_warmup_configuration, warmup_migration_blocker
 from topic_library import (decode_followup_timing, decode_followups, encode_followups, parse_topics,
@@ -1531,9 +1531,10 @@ def get_db() -> sqlite3.Connection:
 def init_db() -> None:
     """初始化版本化数据库并沿原规则填充空题库。@return None。"""
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    verified = startup_database_verified(DB_PATH, 'bench')
     conn = get_db()
     try:
-        apply_migrations(conn)
+        apply_migrations(conn, verified_database=verified)
         with conn:
             _seed_topics_if_empty(conn)
     finally:

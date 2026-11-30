@@ -5,6 +5,25 @@ use sqlx::{AnyPool, ConnectOptions};
 use std::path::{Path, PathBuf};
 
 pub use super::database_migrations::migrate;
+use super::database_migrations::migrate_verified_sqlite;
+use crate::service::system_update::startup_database_verified;
+
+/// 打开并初始化实际启动库，在开库前查询本次宿主停写证明。
+/// @param driver 当前数据库驱动。
+/// @param dsn 实际连接配置。
+/// @return 已验证并完成初始化的连接池。
+pub async fn init_startup_db(driver: &str, dsn: &str) -> Result<AnyPool, sqlx::Error> {
+    let verified = driver == "sqlite"
+        && sqlite_connection_options(dsn, false)
+            .is_ok_and(|(_, path)| startup_database_verified(&path));
+    let pool = init_db(driver, dsn).await?;
+    if verified {
+        migrate_verified_sqlite(&pool).await?;
+    } else {
+        migrate(&pool, driver).await?;
+    }
+    Ok(pool)
+}
 
 /// 创建数据库连接池，SQLite 使用持久 WAL 并对每条连接启用外键。
 /// @param driver 原数据库驱动。

@@ -1,9 +1,11 @@
 //! 部署级维护准入。流响应持有活动证明直到 EOF 或断连。
 
 #[cfg(unix)]
-use std::fs::OpenOptions;
+use std::collections::BTreeMap;
 #[cfg(unix)]
-use std::io::Read;
+use std::fs::{OpenOptions, symlink_metadata};
+#[cfg(unix)]
+use std::io::{ErrorKind, Read};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
@@ -113,6 +115,100 @@ pub struct DeploymentGate {
     target_release: Option<String>,
     revision: String,
     created_at: String,
+}
+
+#[cfg(unix)]
+#[derive(Deserialize, PartialEq)]
+struct FrozenDatabaseIdentity {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified_ns: i128,
+    changed_ns: i128,
+}
+
+#[cfg(unix)]
+#[derive(Deserialize)]
+struct StartupDatabaseBinding {
+    operation_id: String,
+    epoch: String,
+    target_release: String,
+    control_release: String,
+}
+
+#[cfg(unix)]
+#[derive(Deserialize)]
+struct StartupDatabaseRecord {
+    binding: StartupDatabaseBinding,
+    databases: BTreeMap<String, FrozenDatabaseIdentity>,
+}
+
+#[cfg(unix)]
+impl StartupDatabaseRecord {
+    fn matches(&self, gate: &DeploymentGate, release: &str, path: &Path) -> bool {
+        gate.phase == "blocked"
+            && gate.operation_id.as_ref() == Some(&self.binding.operation_id)
+            && gate.epoch == self.binding.epoch
+            && gate.target_release.as_ref() == Some(&self.binding.target_release)
+            && release == self.binding.control_release
+            && frozen_database_identity(path)
+                .is_some_and(|actual| self.databases.get("gateway") == Some(&actual))
+    }
+}
+
+#[cfg(unix)]
+fn frozen_database_identity(path: &Path) -> Option<FrozenDatabaseIdentity> {
+    for suffix in ["-wal", "-journal"] {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        match symlink_metadata(sidecar) {
+            Ok(info) if info.is_file() && info.len() == 0 => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            _ => return None,
+        }
+    }
+    let info = symlink_metadata(path).ok()?;
+    (info.is_file() && info.nlink() == 1).then(|| FrozenDatabaseIdentity {
+        device: info.dev(),
+        inode: info.ino(),
+        size: info.len(),
+        modified_ns: i128::from(info.mtime()) * 1_000_000_000 + i128::from(info.mtime_nsec()),
+        changed_ns: i128::from(info.ctime()) * 1_000_000_000 + i128::from(info.ctime_nsec()),
+    })
+}
+
+#[cfg(unix)]
+/// 开库前确认宿主已校验本次切换实际使用的网关库。
+/// @param path 即将打开的 SQLite 主库。
+/// @return 门禁归属、候选控制发行和冻结文件身份一致时为真。
+pub(crate) fn startup_database_verified(path: &Path) -> bool {
+    let Ok(directory) = std::env::var("V3_UPDATE_GATE_DIR") else {
+        return false;
+    };
+    let Ok(release) = std::env::var("V3_RELEASE") else {
+        return false;
+    };
+    let Ok(Some(gate)) = gate() else {
+        return false;
+    };
+    if gate.phase != "blocked" {
+        return false;
+    }
+    let Ok(record) = read_update_record::<StartupDatabaseRecord>(
+        &Path::new(&directory).join("startup-databases.json"),
+        8192,
+    ) else {
+        return false;
+    };
+    record.matches(&gate, &release, path)
+}
+
+#[cfg(not(unix))]
+/// 在未接入宿主门禁的系统上使用标准完整性检查。
+/// @param _path 即将打开的数据库。
+/// @return 始终为假。
+pub(crate) fn startup_database_verified(_path: &Path) -> bool {
+    false
 }
 
 /// 一项真实在途活动的 RAII 证明。
@@ -477,12 +573,13 @@ pub async fn middleware(mut request: Request, next: Next) -> Response {
 #[cfg(all(test, unix))]
 mod tests {
     use super::{
-        ACTIVITIES, CutoverScope, InferenceCutover, TrackedBody, UpdateActivity, read_gate,
+        ACTIVITIES, CutoverScope, DeploymentGate, InferenceCutover, StartupDatabaseRecord,
+        TrackedBody, UpdateActivity, frozen_database_identity, read_gate,
     };
     use axum::body::{Body, Bytes};
     use futures_util::stream;
     use http_body_util::BodyExt;
-    use serde_json::json;
+    use serde_json::{from_str, from_value, json};
     use std::env::temp_dir;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -490,6 +587,7 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::{mpsc, watch};
     use tokio_stream::wrappers::ReceiverStream;
+    use uuid::Uuid;
 
     #[tokio::test]
     async fn response_guard_remains_until_body_eof_or_error() {
@@ -598,5 +696,43 @@ mod tests {
         fs::write(&path, value.to_string()).unwrap();
         assert!(read_gate(&path, "test").is_err());
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn startup_receipt_is_bound_to_gate_and_unchanged_gateway_file() {
+        let directory = temp_dir().join(format!("frozen-{}", Uuid::new_v4()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("gateway.sqlite");
+        fs::write(&path, b"snapshot").unwrap();
+        let original = frozen_database_identity(&path).unwrap();
+        let mut gate: DeploymentGate = from_value(json!({
+            "schema_version": 1, "deployment": "test", "operation_id": Uuid::new_v4().to_string(),
+            "epoch": Uuid::new_v4().to_string(), "phase": "blocked", "target_release": "system-ci-2-1",
+            "revision": Uuid::new_v4().to_string(), "created_at": "2026-11-11T00:00:00Z"
+        }))
+        .unwrap();
+        let record: StartupDatabaseRecord = from_str(
+            &json!({
+                "binding": {"operation_id": gate.operation_id, "epoch": gate.epoch,
+                    "target_release": gate.target_release, "control_release": "ci-2-1"},
+                "databases": {"gateway": {"device": original.device, "inode": original.inode,
+                    "size": original.size, "modified_ns": original.modified_ns, "changed_ns": original.changed_ns}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(record.matches(&gate, "ci-2-1", &path));
+        assert!(!record.matches(&gate, "ci-1-1", &path));
+        let wal = directory.join("gateway.sqlite-wal");
+        fs::write(&wal, b"new transaction").unwrap();
+        assert!(!record.matches(&gate, "ci-2-1", &path));
+        fs::remove_file(wal).unwrap();
+        let replaced = directory.join("replaced.sqlite");
+        fs::write(&replaced, b"snapshot").unwrap();
+        fs::rename(replaced, &path).unwrap();
+        assert!(!record.matches(&gate, "ci-2-1", &path));
+        gate.phase = "idle".to_owned();
+        assert!(!record.matches(&gate, "ci-2-1", &path));
+        fs::remove_dir_all(directory).unwrap();
     }
 }

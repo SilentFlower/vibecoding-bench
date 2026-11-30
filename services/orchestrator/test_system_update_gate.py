@@ -1,12 +1,15 @@
 """维护门禁跨重启、准入计数和未知状态的真实文件验证。"""
+import os
 import tempfile
 import threading
 import unittest
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 from runtime_files import atomic_json
-from system_update_gate import DeploymentGate, NodeImageFetchPaused
+from system_update_gate import (STARTUP_DATABASE_RECORD, DeploymentGate, NodeImageFetchPaused,
+    frozen_database_identity, startup_database_verified)
 
 
 class UpdateGateTests(unittest.TestCase):
@@ -113,6 +116,34 @@ class UpdateGateTests(unittest.TestCase):
         atomic_json(self.root / 'admission.json', self.value)
         self.assertEqual(self.gate.state()['phase'], 'reconcile')
 
+    def test_startup_proof_is_scoped_to_gate_release_and_real_file(self) -> None:
+        """实际库或日志一旦变化就走默认扫描。@return 无。"""
+        self.value.update(phase='blocked', operation_id=str(uuid.uuid4()), target_release='system-ci-2-1')
+        atomic_json(self.root / 'admission.json', self.value)
+        database = self.root / 'db.sqlite'
+        database.write_bytes(b'database')
+        binding = {key: self.value[key] for key in ('operation_id', 'epoch', 'target_release')}
+        receipt = self.root / STARTUP_DATABASE_RECORD
+        atomic_json(receipt, {'binding': {**binding, 'control_release': 'ci-2-1'},
+            'databases': {'bench': frozen_database_identity(database)}})
+        with patch.dict(os.environ, {'V3_UPDATE_GATE_DIR': str(self.root), 'V3_RELEASE': 'ci-2-1',
+                'V3_DEPLOYMENT_ID': 'test'}):
+            self.assertTrue(startup_database_verified(database, 'bench'))
+            self.assertFalse(startup_database_verified(database, 'gateway'))
+            with patch.dict(os.environ, {'V3_RELEASE': 'ci-1-1'}):
+                self.assertFalse(startup_database_verified(database, 'bench'))
+            with patch.dict(self.value, {'epoch': str(uuid.uuid4())}):
+                atomic_json(self.root / 'admission.json', self.value)
+                self.assertFalse(startup_database_verified(database, 'bench'))
+            atomic_json(self.root / 'admission.json', self.value)
+            wal = self.root / 'db.sqlite-wal'
+            wal.write_bytes(b'changed')
+            self.assertFalse(startup_database_verified(database, 'bench'))
+            wal.unlink()
+            replacement = self.root / 'replacement'
+            replacement.write_bytes(database.read_bytes())
+            replacement.replace(database)
+            self.assertFalse(startup_database_verified(database, 'bench'))
     def test_existing_job_continuation_is_revoked_after_release(self) -> None:
         """原作业后续请求可收口，撤销后迟到证明失效。@return None。"""
         identifier = self.gate.reserve('login:synthetic')

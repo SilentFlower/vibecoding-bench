@@ -92,6 +92,8 @@ COPY images/account/tui-direct-mod ./tui-direct-mod/
 COPY orchestrator/agy_runtime/ ./agy_runtime/
 COPY orchestrator/native_tls_seccomp.json ./
 COPY orchestrator/database-migration-registry.json ./
+# 控制切换期间直接读取编排模块的字节码，源码和缓存随同一镜像交付。
+RUN python -m compileall -q --invalidation-mode checked-hash /app
 COPY topics.md /repo/topics.md
 COPY --link project_library /repo/project_library
 COPY research/github-projects /repo/research/github-projects

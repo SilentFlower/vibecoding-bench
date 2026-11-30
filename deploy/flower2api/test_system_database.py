@@ -2,10 +2,13 @@
 import copy
 import json
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from contextlib import closing
 from unittest.mock import patch
 
 from system_update_database import DATABASES, create_snapshot, restore_snapshot, rotate_snapshots, verify_snapshot, assert_gateway_platform_support
@@ -53,11 +56,11 @@ class DatabaseSnapshotTests(unittest.TestCase):
         return {'operation_id': str(uuid.uuid4()), 'epoch': str(uuid.uuid4()), 'phase': 'succeeded',
             'original': {'release': {'release': 'system-ci-1-1'}}}
 
-    def snapshot(self) -> dict:
-        """保存并核验实际双库快照。@return 完整清单。"""
+    def snapshot(self, *, frozen_sources: dict | None = None) -> dict:
+        """保存实际双库快照。@param frozen_sources 冻结主库证明输出。@return 完整清单。"""
         self.folder.parent.mkdir(exist_ok=True)
         atomic_json(self.folder.parent / 'operation.json', self.operation)
-        return create_snapshot(self.root, self.folder, 'synthetic', self.operation)
+        return create_snapshot(self.root, self.folder, 'synthetic', self.operation, frozen_sources=frozen_sources)
 
     def change(self, text: str) -> None:
         """修改模拟候选程序的数据。:param text: 合成值。@return None。"""
@@ -94,6 +97,45 @@ class DatabaseSnapshotTests(unittest.TestCase):
             verify.assert_not_called()
             self.assertEqual(snapshot, self.snapshot())
             verify.assert_called_once_with(self.folder, 'synthetic', self.operation)
+
+    def test_frozen_byte_snapshot_includes_committed_wal_and_restores(self) -> None:
+        """旧进程退出后把已提交 WAL 合入双库快照，文件证明只在本次创建产生。@return 无。"""
+        for connection in self.connections:
+            connection.close()
+        paths = [self.root / relative for relative in DATABASES.values()]
+        subprocess.run([sys.executable, '-c', """
+import os, sqlite3, sys
+connections = [sqlite3.connect(path) for path in sys.argv[1:]]
+for connection in connections:
+    connection.execute('PRAGMA wal_autocheckpoint=0')
+    connection.execute("UPDATE records SET value='committed-wal'")
+    connection.commit()
+os._exit(0)
+""", *paths], check=True)
+        self.assertTrue(all(path.with_name(path.name + '-wal').stat().st_size > 0 for path in paths))
+        sources = {}
+        snapshot = self.snapshot(frozen_sources=sources)
+        self.assertEqual(set(sources), set(DATABASES))
+        for name, path in zip(DATABASES, paths):
+            self.assertEqual(path.read_bytes(), (self.folder / f'{name}.sqlite').read_bytes())
+        resumed_sources = {}
+        self.assertEqual(self.snapshot(frozen_sources=resumed_sources), snapshot)
+        self.assertFalse(resumed_sources)
+        self.change('synthetic-candidate')
+        restore_snapshot(self.root, self.folder, 'synthetic', self.operation, lambda: None)
+        self.assertEqual(self.values(), ['committed-wal', 'committed-wal'])
+
+    def test_wal_busy_keeps_sqlite_backup_and_disables_startup_reuse(self) -> None:
+        """只读者占有 WAL 检查点时，原备份保存已提交记录。@return 无。"""
+        with closing(sqlite3.connect(self.root / DATABASES['bench'])) as reader:
+            reader.execute('BEGIN')
+            reader.execute('SELECT * FROM records').fetchall()
+            self.change('after-reader')
+            sources = {}
+            self.snapshot(frozen_sources=sources)
+            self.assertNotIn('bench', sources)
+            with closing(sqlite3.connect(self.folder / 'bench.sqlite')) as backup:
+                self.assertEqual(backup.execute('SELECT value FROM records').fetchone()[0], 'after-reader')
 
     def test_one_database_failure_leaves_unpublished_pair_for_retry(self) -> None:
         """并行失败时保留意图，重试同一次操作才发布完整清单。"""

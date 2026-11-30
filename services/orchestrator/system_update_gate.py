@@ -8,10 +8,12 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
+from stat import S_ISREG
 
 from system_update_contract import DEPLOYMENT_RE, safe_read, strict_json
 
 ADMISSIONS = ContextVar('v3_update_admissions', default=())
+STARTUP_DATABASE_RECORD = 'startup-databases.json'
 
 
 class NodeImageFetchPaused(RuntimeError):
@@ -50,6 +52,59 @@ def validate_gate(value: dict, deployment: str) -> dict:
     elif value['operation_id'] is not None or value['target_release'] is not None:
         raise ValueError('空闲维护记录仍有操作归属')
     return value
+
+
+def frozen_database_identity(path: Path) -> dict | None:
+    """读出无待合入日志的主库身份，供停写后的单文件快照核对。
+
+    :param path: 实际数据库路径。
+    :return: 文件身份和变更时间。存在日志数据或无法确认时为空。
+    """
+    try:
+        for suffix in ('-wal', '-journal'):
+            try:
+                log = path.with_name(path.name + suffix).lstat()
+            except FileNotFoundError:
+                continue
+            if not S_ISREG(log.st_mode) or log.st_size:
+                return None
+        info = path.lstat()
+    except OSError:
+        return None
+    if not S_ISREG(info.st_mode) or info.st_nlink != 1:
+        return None
+    return {'device': info.st_dev, 'inode': info.st_ino, 'size': info.st_size,
+        'modified_ns': info.st_mtime_ns, 'changed_ns': info.st_ctime_ns}
+
+
+def startup_database_verified(path: Path, database: str) -> bool:
+    """打开数据库之前匹配本操作对同一个文件完成的完整性校验。
+
+    :param path: 即将打开的数据库。
+    :param database: bench 或 gateway。
+    :return: 当前维护操作、控制发行和冻结文件身份均相符时为真。
+    """
+    configured_directory = os.environ.get('V3_UPDATE_GATE_DIR')
+    release = os.environ.get('V3_RELEASE')
+    if not configured_directory or not release:
+        return False
+    directory = Path(configured_directory)
+    try:
+        gate = read_gate(directory, os.environ.get('V3_DEPLOYMENT_ID', ''))
+        if gate['phase'] != 'blocked':
+            return False
+        record = strict_json(safe_read(directory / STARTUP_DATABASE_RECORD, 8192, private=True), 8192)
+        identity = frozen_database_identity(path)
+        return (
+            identity is not None and record.get('databases', {}).get(database) == identity
+            and record.get('binding') == {
+                'operation_id': gate['operation_id'], 'epoch': gate['epoch'],
+                'target_release': gate['target_release'], 'control_release': release,
+            }
+        )
+    except (AttributeError, OSError, ValueError):
+        # 缺少当前文件的证明时，调用方按正常启动完整扫描。
+        return False
 
 
 class DeploymentGate:

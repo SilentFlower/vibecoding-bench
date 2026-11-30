@@ -42,6 +42,8 @@ class UpdateFixture:
         self.requests = []
         self.conflict = False
         self.unavailable = False
+        self.catalog_hold = None
+        self.catalog_started = asyncio.Event()
         self.hold = None
         self.started = asyncio.Event()
         self.external = []
@@ -90,6 +92,9 @@ class UpdateFixture:
             else:
                 payload = copy.deepcopy(self.state)
         elif path == '/runtime/api/system-updates/releases':
+            if self.catalog_hold is not None:
+                self.catalog_started.set()
+                await self.catalog_hold.wait()
             payload = self.catalog
         elif path == '/runtime/api/system-updates/check':
             payload = {'checking': True}
@@ -371,13 +376,21 @@ async def verify(output: Path) -> dict:
         await expect(progress.locator('[data-update-maintenance]')).to_have_text('新请求暂缓。系统正在关闭旧推理连接，并等待资源释放。')
         await expect(progress.get_by_text('远程节点将在中央切换后独立更新', exact=True)).to_be_visible()
         await expect(progress.locator('.su-nodes')).to_have_count(0)
-        fixture.state['operation'].update(phase='cleaning', admission_reopened_at='2026-11-11T00:00:10Z')
-        await expect(progress.get_by_text('平台已恢复接单。', exact=True)).to_be_visible(timeout=7000)
+        fixture.unavailable = True
+        await expect(dialog.get_by_role('alert').first).to_contain_text('正在重新连接', timeout=5000)
+        fixture.catalog_hold = asyncio.Event()
+        try:
+            fixture.state['operation'].update(phase='cleaning', admission_reopened_at='2026-11-11T00:00:10Z')
+            fixture.unavailable = False
+            await asyncio.wait_for(fixture.catalog_started.wait(), timeout=3)
+            await expect(progress.get_by_text('平台已恢复接单。', exact=True)).to_be_visible(timeout=2000)
+        finally:
+            fixture.catalog_hold.set()
         await expect(progress.locator('.su-pill')).to_have_text('平台已恢复接单')
         await expect(progress.get_by_role('link', name='查看节点进度')).to_have_attribute('href', '/nodes')
         await expect(progress.get_by_text('远程节点独立更新', exact=True)).to_be_visible()
         assert not fixture.writes
-        cases.append('快速切换关闭推理连接；中央恢复接单后，远程节点继续独立更新并可进入节点页')
+        cases.append('切换断线后快速显示恢复接单，慢发布列表不阻塞状态，节点继续后台更新')
         await context.close()
 
         # 8. 分步更新：下载直接提交并继续接单；下载完成后刷新，安装方式改为立即重启，不问等待上限并带下载操作 ID；

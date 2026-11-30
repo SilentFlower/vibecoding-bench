@@ -20,6 +20,7 @@ from stat import S_ISREG
 sys.path.insert(0, str(source_path(Path(__file__).resolve().parents[2], 'orchestrator')))
 from runtime_files import atomic_json, directory_fd
 from system_update_contract import safe_read, strict_json, utc_now
+from system_update_gate import frozen_database_identity
 
 
 DATABASES = {'bench': 'bench/db.sqlite', 'gateway': 'gateway/gateway.sqlite'}
@@ -42,7 +43,7 @@ def assert_quiescent(data: Path) -> None:
     :param data: 固定部署数据根。
     :return: None；相关归属无法读取时保持维护阻断。
     """
-    targets = {str(data / relative) + suffix for relative in DATABASES.values() for suffix in ('', '-wal', '-shm')}
+    targets = {str(data / relative) + suffix for relative in DATABASES.values() for suffix in ('', '-wal', '-shm', '-journal')}
     identities = set()
     for target in targets:
         path = Path(target)
@@ -166,7 +167,22 @@ def verify_snapshot(folder: Path, deployment: str, operation: dict) -> dict:
     return value
 
 
-def _snapshot_database(data: Path, folder: Path, name: str, relative: str) -> dict:
+def _snapshot_version(connection: sqlite3.Connection) -> int:
+    exists = connection.execute("SELECT 1 FROM sqlite_master WHERE name='system_schema_migrations'").fetchone()
+    return connection.execute('SELECT COALESCE(MAX(version),0) FROM system_schema_migrations').fetchone()[0] if exists else 0
+
+
+def _frozen_identity(source: Path) -> dict | None:
+    log = source.with_name(source.name + '-wal')
+    if log.exists() and _file(log).st_size:
+        # 控制服务已停止。让 SQLite 合入已提交的 WAL，再判断主库能否单独复制。
+        with closing(sqlite3.connect(source.as_uri() + '?mode=rw', uri=True, timeout=0)) as database:
+            if database.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0]:
+                return None
+    return frozen_database_identity(source)
+
+
+def _snapshot_database(data: Path, folder: Path, name: str, relative: str, frozen: bool) -> tuple[dict, dict | None]:
     """复制并核验本次操作中的一份数据库快照。"""
     source, target = data / relative, folder / (name + '.sqlite')
     original = _file(source)
@@ -175,35 +191,52 @@ def _snapshot_database(data: Path, folder: Path, name: str, relative: str) -> di
         target.unlink()
     descriptor = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
     os.close(descriptor)
-    with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True)) as current:
-        current.execute('BEGIN')
-        logical = _logical(current)
-        exists = current.execute("SELECT 1 FROM sqlite_master WHERE name='system_schema_migrations'").fetchone()
-        version = current.execute('SELECT COALESCE(MAX(version),0) FROM system_schema_migrations').fetchone()[0] if exists else 0
-        with closing(sqlite3.connect(target)) as snapshot:
-            current.backup(snapshot)
-            # 完成快照只保留一个独立文件，校验和轮换不依赖短命 WAL/SHM。
-            snapshot.execute('PRAGMA journal_mode=DELETE')
-            if snapshot.execute('PRAGMA integrity_check').fetchall() != [('ok',)] or _logical(snapshot) != logical:
+    identity = _frozen_identity(source) if frozen else None
+    if identity is not None:
+        # 两份主库字节相同就只需要一次表数据遍历，保留原回退清单的逻辑摘要。
+        shutil.copyfile(source, target)
+        _sync(target)
+        digest = _digest(target)
+        if _digest(source) != digest:
+            raise ValueError('冻结数据库与字节快照不一致')
+        with closing(sqlite3.connect(target.as_uri() + '?mode=ro&immutable=1', uri=True)) as snapshot:
+            if snapshot.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
                 raise ValueError('数据库快照未通过完整性验证')
+            logical = _logical(snapshot)
+            version = _snapshot_version(snapshot)
+        if frozen_database_identity(source) != identity:
+            raise ValueError('冻结数据库在快照期间发生变化')
+    else:
+        with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True)) as current:
+            current.execute('BEGIN')
+            logical = _logical(current)
+            version = _snapshot_version(current)
+            with closing(sqlite3.connect(target)) as snapshot:
+                current.backup(snapshot)
+                # 备份生成独立文件，恢复不依赖旧 WAL/SHM。
+                snapshot.execute('PRAGMA journal_mode=DELETE')
+                if snapshot.execute('PRAGMA integrity_check').fetchall() != [('ok',)] or _logical(snapshot) != logical:
+                    raise ValueError('数据库快照未通过完整性验证')
+        _sync(target)
+        digest = _digest(target)
     after = _file(source)
     if (original.st_dev, original.st_ino) != (after.st_dev, after.st_ino):
         raise ValueError('快照期间数据库文件归属发生变化')
-    _sync(target)
     entry = {'relative_path': relative, 'size': _file(target).st_size,
-        'sha256': _digest(target), 'logical_sha256': logical, 'uid': original.st_uid,
+        'sha256': digest, 'logical_sha256': logical, 'uid': original.st_uid,
         'gid': original.st_gid, 'mode': original.st_mode & 0o777, 'schema_version': version}
     _check_snapshot_file(target, relative, entry)
-    return entry
+    return entry, identity
 
 
-def create_snapshot(data: Path, folder: Path, deployment: str, operation: dict) -> dict:
+def create_snapshot(data: Path, folder: Path, deployment: str, operation: dict, *, frozen_sources: dict | None = None) -> dict:
     """在写入者停止后保存两个数据库及 WAL 已提交事务。
 
     :param data: 固定部署数据根。
     :param folder: 本次操作的私有快照目录。
     :param deployment: 固定部署标识。
     :param operation: 持久操作；调用方持有维护门禁和存储锁。
+    :param frozen_sources: 已确认没有外部写入者时，接收本次通过字节复制核验的真实库身份。
     :return: 完整快照清单；空间或任一校验失败明确抛错。
     """
     binding = _binding(deployment, operation)
@@ -241,11 +274,13 @@ def create_snapshot(data: Path, folder: Path, deployment: str, operation: dict) 
     # 独立进程并行处理逻辑摘要，不继承更新服务的线程、SQLite 连接和维护锁。
     # 退出执行池前等待两库写入停止。只有两份结果齐全才发布同一张清单。
     with ProcessPoolExecutor(max_workers=len(DATABASES), mp_context=get_context('spawn')) as executor:
-        jobs = {name: executor.submit(_snapshot_database, data, folder, name, relative)
+        jobs = {name: executor.submit(_snapshot_database, data, folder, name, relative, frozen_sources is not None)
             for name, relative in DATABASES.items()}
-        databases = {name: job.result() for name, job in jobs.items()}
-    value = {**binding, 'databases': databases, 'completed_at': utc_now()}
+        results = {name: job.result() for name, job in jobs.items()}
+    value = {**binding, 'databases': {name: entry for name, (entry, _) in results.items()}, 'completed_at': utc_now()}
     atomic_json(folder / 'manifest.json', value)
+    if frozen_sources is not None:
+        frozen_sources.update({name: identity for name, (_, identity) in results.items() if identity is not None})
     # 同一次持锁创建已核对两库并落盘。重启后复用或恢复已有快照时重新校验文件内容。
     return value
 

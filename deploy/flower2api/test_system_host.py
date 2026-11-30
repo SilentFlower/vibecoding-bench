@@ -28,7 +28,7 @@ from unittest.mock import Mock, patch
 from system_update_contract import PROJECT_LIBRARY_FINGERPRINT, project_library_receipt_name
 from system_update_host import ControlHealthTimeout, HostDeployment, _database_schema_sha256, pull_image
 from runtime_files import atomic_json, atomic_text
-from system_update_gate import read_gate
+from system_update_gate import STARTUP_DATABASE_RECORD, read_gate
 from system_update_database import assert_quiescent, create_snapshot, restore_snapshot
 from runtime_names import account_container_prefix
 from tui_kernel_catalog import ABI, DIRECTORY as TUI_KERNEL_DIRECTORY, SENDER_MOUNT as TUI_KERNEL_MOUNT
@@ -557,9 +557,10 @@ class HostNetworkNamesTests(unittest.TestCase):
                 'data_compatibility': {name: {'contract': value} for name, value in contracts.items()}}
             evidence = {'database_schema': schemas, 'data_contracts': contracts}
             operation = {'action': 'install', 'operation_id': identifier, 'epoch': epoch,
-                'database_snapshot': {'state': 'verified'},
+                'database_snapshot': {'state': 'verified'}, 'target_release': 'system-ci-2-1',
                 'original': {'release': copy.deepcopy(release), 'data_versions': evidence},
-                'selected': {'release': copy.deepcopy(release), 'selection': {}}}
+                'selected': {'release': copy.deepcopy(release), 'selection': {'control': {'release': 'ci-2-1'}}},
+                'database_frozen_sources': {'bench': {'device': 1, 'inode': 2, 'size': 3, 'modified_ns': 4, 'changed_ns': 5}}}
             gate = {'phase': 'blocked', 'operation_id': identifier, 'epoch': epoch}
             save = Mock()
             with (patch('system_update_host.read_gate', return_value=gate),
@@ -569,6 +570,10 @@ class HostNetworkNamesTests(unittest.TestCase):
                 docker.assert_not_called()
             self.assertEqual(operation['database_migrations'], {
                 name: {'state': 'completed', 'target_version': 1} for name in plan['databases']})
+            self.assertEqual(json.loads((host.gate / STARTUP_DATABASE_RECORD).read_bytes()), {
+                'binding': {'operation_id': identifier, 'epoch': epoch, 'target_release': 'system-ci-2-1',
+                    'control_release': 'ci-2-1'},
+                'databases': operation['database_frozen_sources']})
             save.assert_called_once()
 
             for changed in ('old installation', 'different plan', 'different ledger', 'schema drift'):
@@ -589,6 +594,45 @@ class HostNetworkNamesTests(unittest.TestCase):
                         host.migrate_databases(candidate, plan, save)
                     verify.assert_called_once()
 
+    def test_candidate_configuration_is_prepared_once_before_stop(self) -> None:
+        """先保存候选再固化原版，随后复用完整配置并拒绝外部变化。@return 无。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            host = HostDeployment({'state_root': temporary, 'data_root': str(root / 'data'),
+                'env_file': str(root / 'original.env'), 'deployment': 'test'})
+            original, candidate = 'V3_RELEASE=ci-1-1\n', 'V3_RELEASE=ci-2-1\n'
+            atomic_text(host.env, original)
+            identifier = str(uuid.uuid4())
+            operation = {'operation_id': identifier, 'before': {
+                'env_sha256': hashlib.sha256(original.encode()).hexdigest(), 'controls': {}}}
+            selected = {'selection': {'control': {'reference': 'synthetic-control'}}}
+            folder = root / 'operations' / identifier
+            folder.mkdir(mode=0o700, parents=True)
+            with (patch.object(host, '_candidate_configuration', return_value=candidate) as render,
+                    patch.object(host, 'controls', return_value={})):
+                host.prepare_switch(operation, selected)
+                self.assertEqual((folder / 'candidate.env').read_text(), candidate)
+                self.assertFalse((folder / 'before.env').exists())
+                self.assertEqual(host._stage_selection(operation, selected), candidate)
+                self.assertEqual((folder / 'before.env').read_text(), original)
+                render.assert_called_once()
+                atomic_text(folder / 'candidate.env', 'changed')
+                with self.assertRaisesRegex(ValueError, '候选部署配置已变化'):
+                    host._stage_selection(operation, selected)
+
+    def test_control_discovery_only_inspects_control_containers(self) -> None:
+        """中央就绪轮询与切换只检查两个控制实例的详细信息。@return 无。"""
+        host = HostDeployment({'state_root': '/test', 'data_root': '/test/data',
+            'env_file': '/test/v3.env', 'deployment': 'test'})
+        objects = [{'Id': identifier, 'Config': {'Labels': {'vibebench.role': role}},
+            'Mounts': [{'Source': '/test/data/' + folder, 'Destination': '/data'}]}
+            for identifier, role, folder in [('a', 'gateway', 'gateway'), ('b', 'orchestrator', 'bench')]]
+        accounts = '\n'.join(f'account-{index} account-sender' for index in range(20))
+        with patch('system_update_host.docker',
+                side_effect=[f'a gateway\nb orchestrator\n{accounts}', json.dumps(objects)]) as docker:
+            self.assertEqual(set(host.controls()), {'gateway', 'orchestrator'})
+            self.assertEqual(docker.call_args.args, ('inspect', 'a', 'b'))
+
     def test_control_probe_retains_http_status_for_invalid_json(self) -> None:
         """无效响应仍显示真实 HTTP 状态，下一次探测可成功。@return 无。"""
         host = HostDeployment({'state_root': '/test', 'data_root': '/test/data',
@@ -598,7 +642,7 @@ class HostNetworkNamesTests(unittest.TestCase):
             on_status(200)
             if role == 'orchestrator' and host.request.call_count == 2:
                 raise ValueError('无效 JSON')
-            return {'scope': 'central'}
+            return {'scope': 'control' if body and body.get('control_only') else 'central'}
 
         with patch.object(host, 'request', side_effect=reply), \
                 patch('system_update_host.time.monotonic', side_effect=[0.0, 0.1, 0.2, 0.3, 0.9, 1.0, 1.0]), \
@@ -613,6 +657,8 @@ class HostNetworkNamesTests(unittest.TestCase):
             self.assertEqual(result['orchestrator']['state'], 'ready')
             self.assertEqual(result['orchestrator']['attempts'], 2)
             self.assertEqual(request.call_args.args[2], {'central_only': True})
+            self.assertEqual(host.wait_controls(1.0, central_only=True, control_only=True)['orchestrator']['attempts'], 1)
+            self.assertEqual(request.call_args.args[2], {'central_only': True, 'control_only': True})
 
     def test_lost_node_freeze_reply_leaves_recoverable_intent(self) -> None:
         """节点已受理冻结后断开 HTTP；换宿主实例能按磁盘意图释放同一节点。@return 无。"""

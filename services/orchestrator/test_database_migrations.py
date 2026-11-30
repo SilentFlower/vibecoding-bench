@@ -54,7 +54,21 @@ class DatabaseMigrationTests(unittest.TestCase):
         apply_migrations(self.database)
         self.database.execute('DROP INDEX idx_node_executions_active')
         with self.assertRaisesRegex(ValueError, '执行会话'):
-            migration_plan(self.database)
+            migration_plan(self.database, verified_database=True)
+
+    def test_only_current_database_reuses_physical_integrity_check(self) -> None:
+        """冻结库证明跳过相同版本的扫库，迁移照常执行完整检查。@return 无。"""
+        previous = {**self.registry, 'steps': self.registry['steps'][:-1]}
+        apply_migrations(self.database, registry=previous)
+        statements = []
+        self.database.set_trace_callback(statements.append)
+        apply_migrations(self.database, verified_database=True)
+        self.assertIn('PRAGMA integrity_check', statements)
+        statements.clear()
+        apply_migrations(self.database, verified_database=True)
+        self.assertNotIn('PRAGMA integrity_check', statements)
+        apply_migrations(self.database)
+        self.assertIn('PRAGMA integrity_check', statements)
 
     def test_add_table_column_index_and_backfill_with_version_two(self) -> None:
         """新增登记可真实建表、补列、索引并回填，旧程序保留后来的数据。@return None。"""

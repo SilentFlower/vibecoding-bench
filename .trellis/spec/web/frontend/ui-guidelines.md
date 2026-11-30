@@ -232,6 +232,7 @@ import type { ChoiceOption } from '@/components/ui/controls';
 - 下载区复用控制台 6px 圆角轨道、主题主色和等宽计数。可靠总量显示已下载容量、总容量和当前组件的百分比。总量未知显示已下载容量和「总大小待获取」，沿用下载状态图标并尊重减少动效设置。「已完成 n / m 步」按安装步骤计算。`verify_system_update_browser.py` 核对亮色窄屏、暗色桌面及精确字节提示。
 
 - **入口与路由**：`SystemUpdateDialog.vue`（基于 `ModalDialog`，宽 768，面板类名 `.system-update-dialog`）由 `Dashboard.vue` 在 `updatesOpen` 为真时挂载，关闭即卸载并停止轮询。`router.ts` 的 `updates` 子路由渲染 `Accounts.vue` 作背景；`route.fullPath` 变化时 `updatesOpen = route.name === 'updates'`。关闭时若仍在 `updates` 则 `router.replace({ name: 'accounts' })`，并刷新版本号角标。弹窗内 router-link 跳转后自然关闭。
+- 弹窗等待已登记的切换恢复接单时每秒读取 `systemUpdateStatus`，连接失败继续同一间隔。状态响应直接渲染 `admission_reopened_at`。版本目录独立读取，关闭弹窗时中止两种请求。`verify_system_update_browser.py` 用断线恢复和阻塞的目录响应验证恢复提示先显示。
 - **视图**：`[data-update-view=overview|progress|history|maintenance|details]`；未接入或更新服务不可用时为 `uninstalled`，始终显示「当前版本：x」。主视图规则：没有操作记录→概览；`busy`、`reconcile`、`succeeded_cleanup_pending`，或本次弹窗内观察到该操作在维护中（`followed`）→进度；其余已结束操作在概览显示一行「上次操作 · 阶段 · 版本 · 时间」，「查看记录」进入进度。版本记录、维护详情、操作详情是带「返回」的二级视图（返回栈）。
 - **写请求**：冻结合同同 [平台在线更新](../../platform/deploy/platform-online-update.md)。
   - **动作选择**（与主线 `SystemUpdates.vue` 同名同义）：`preparedFor(release)` 只认 `status.prepared_candidate` 的 `target_release` 与 `manifest_sha256` 都匹配的下载回执；`updateAction(release)` 在 `status.staged_updates` 为真且无匹配回执时为 `prepare`，否则为 `install`；`updateButton(release, legacy)` 依次为「先检查更新 / 待验证兼容 / 下载更新 / 立即重启（回执 `fast_transition`）/ 安装更新（非快速回执）/ legacy」。概览底栏与版本记录的按钮文字都取它（legacy 均为「安装更新」）。

@@ -53,6 +53,10 @@ class FakeDeployment:
         """冻结合成现场。:param args: 原版。@return 现场。"""
         return {'controls': {}, 'environments': [], 'metadata': {}, 'env_sha256': 'a' * 64}
 
+    def prepare_switch(self, *args):
+        """确认候选配置在原版接单期间准备。@param args 原操作及目标。@return 无。"""
+        assert not self.blocked
+
     def block(self, *args):
         """模拟持久关闭。:param args: 原操作。@return None。"""
         self.calls.append('block')
@@ -69,7 +73,7 @@ class FakeDeployment:
         if self.fail == 'switch':
             raise ValueError('合成切换失败')
 
-    def wait_controls(self, *args):
+    def wait_controls(self, *args, **kwargs):
         """模拟控制启动。:param args: 截止。@return None。"""
 
     def update_environments(self, *args):

@@ -49,12 +49,9 @@ async fn main() {
     let dsn = cfg.database.dsn();
     info!("database: {} ({})", driver, dsn);
 
-    let pool = store::db::init_db(&driver, &dsn)
+    let pool = store::db::init_startup_db(&driver, &dsn)
         .await
         .expect("init db failed");
-    store::db::migrate(&pool, &driver)
-        .await
-        .expect("migrate failed");
 
     // 缓存：优先 Redis，回退内存
     let cache: Arc<dyn store::cache::CacheStore> = match &cfg.redis {

@@ -774,10 +774,13 @@ sudo "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_agy_image
 
 修改系统更新下载、验签、安装、中央换版、健康验收或账号与节点换版时适用。普通兼容升级以同宿主、同等负载下 `codex-proxy-rs` 的实测速度为对照，当前提速目标是从开始下载到恢复接单约 10 秒。
 
+常规升级优先缩短实际暂停接单时间，以同库、同负载下关门到恢复接单 10 秒内为目标。下载到可用和暂停接单分别记录。
+
 ### 2. Signatures
 
 - 沿用 `POST /runtime/api/system-updates/prepare`、`POST /runtime/api/system-updates/install` 与原操作查询。安装复用目标发行和 `manifest_sha256` 对应的 `prepared_operation_id`。
 - 使用准备操作的 `created_at` 和进入 `prepared` 的时间计算下载与校验耗时。使用安装操作的 `created_at` 到 `admission_reopened_at` 计算安装到恢复接单的耗时。全程使用同候选的准备开始到恢复接单，记录人工等待。暂停接单用时为 `admission_reopened_at - admission_blocked_at`，阶段耗时取同次 `steps`。以实际运行的目标版本及中央健康响应核对恢复时间。
+- `gate/startup-databases.json` 可由宿主在停写期间发布。其 `binding` 含实际 `operation_id`、`epoch`、`target_release` 和候选 `control_release`。其 `databases.bench|gateway` 记录已核验主库的 `device`、`inode`、`size`、`modified_ns` 和 `changed_ns`。
 
 ### 3. Contracts
 
@@ -786,7 +789,11 @@ sudo "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_agy_image
 - 在持有同一维护存储锁时新建双库快照。核对两库逻辑完整性，计算文件摘要并原子发布清单后沿用本次结果。重启续办读取既有快照、恢复和轮换时重新核对文件摘要、SQLite 完整性和逻辑摘要。
 - 两个独立子进程在同一停写边界复制并核验各自的 SQLite 文件。主进程等待两路都停止写入，只有两路成功才原子发布原格式双库清单。任一失败时保留原意图供重试。
 - 普通安装复用迁移结果的条件包括新旧签名计划附件和数据合同一致、本次双库快照已验证、冻结台账逐项匹配、实际结构等于原已安装组合的 `data_versions.database_schema`。任一证据缺失或变化时仍执行既有离线迁移。真实控制版本与接单验收在开放准入前照常核对。
-- 固定更新器使用的受信 `compose-updates.yml` 在网关启动期采用 `start_period: 5s` 和 `start_interval: 500ms`。编排器依赖网关健康，使用 Compose 合并后的模板；生产以支持该配置的实际宿主版本部署。已有宿主按同协议刷新 `system_updater.py`、`system_update_host.py`、`system_update_database.py`、`orchestrator/system_update_contract.py`、受信叠加模板及其策略摘要。
+- 原版接单时生成候选部署配置。冻结时核对原配置及候选文件摘要，停止服务前保存原配置供恢复。控制镜像构建时为编排模块生成源码摘要校验的 Python 字节码。
+- 控制写入者停止后可用 SQLite 合入已提交 WAL。主库可独立读取时，比较源文件和快照的字节摘要，并在快照上执行一次 SQLite 完整性检查和逻辑摘要。仍有日志数据时沿用 SQLite 备份和原逻辑核验。冻结后的快照沿用相同清单和恢复入口。
+- 启动校验复用限于同计划安装中的字节相同快照。候选开库前匹配只读门禁目录、当前维护记录、自己的 `V3_RELEASE` 和即将打开的实际主库身份。匹配且台账恰好达到目标时复用物理完整性检查，继续核对台账与结构。门禁、主库或日志变化、实际迁移和原版恢复沿完整检查。
+- 滚动安装用 `control_only=true` 探测编排服务就绪，宿主只检查两个控制容器的详细信息。开门前核对实际控制镜像、部署门禁和接管证据。
+- 固定更新器使用的受信 `compose-updates.yml` 在网关启动期采用 `start_period: 5s` 和 `start_interval: 500ms`。编排器依赖网关健康，使用 Compose 合并后的模板；生产以支持该配置的实际宿主版本部署。已有宿主按同协议刷新 `system_updater.py`、`system_update_host.py`、`system_update_database.py`、`orchestrator/system_update_contract.py`、`orchestrator/system_update_gate.py`、受信叠加模板及其策略摘要。
 - 中央恢复接单后再执行逐账号、SSH 节点、V2 绑定承接及可延期的旧制品清理。原账号有待工具结果时保留其归属，并由该账号的后台流程继续。用同一账号及新发送器的实际能力确认本次承接。
 - 速度验收对照 `codex-proxy-rs` 的下载到可用和「立即重启」到可用，记录两边版本、宿主、负载、制品缓存和实际测量边界。冷下载、新增数据迁移、恢复失败均应记录实际耗时。保留完整的暂停接单和端到端读数，使用阶段数据归因。
 
@@ -799,6 +806,8 @@ sudo "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_agy_image
 | 双库任一复制或完整性检查失败 | 等待该组写入收口，按原操作恢复或在同一意图下重试 |
 | 两库同一已验收迁移计划且当前结构与台账一致 | 一次保存两库完成结果，安装期间无离线迁移容器 |
 | 台账、结构、数据合同或签名计划变化 | 使用原离线迁移入口并核对实际结果 |
+| WAL 检查点被占用或主库仍依赖日志 | 使用原 SQLite 备份，候选启动完整校验该库 |
+| 候选打开的库与本次身份不匹配或门禁已变化 | 启动完整校验，继续按实际台账处理迁移 |
 | SSH 节点离线或原 V2 工具轮仍在等待 | 中央完成验收后先接单，轮到该节点或账号时独立续办 |
 | 中央健康验收失败 | 沿原操作恢复原服务，记录失败阶段和恢复准入用时 |
 
@@ -807,12 +816,15 @@ sudo "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_agy_image
 - 候选准备好后点击安装。阶段记录应能区分准备、暂停接单和后台收尾，中央健康验收通过后即可用新版接单。
 - 错误用法。在暂停接单后再次向镜像仓库请求已准备的镜像，并等待各节点确认。正确处理。使用原准备回执切换中央，节点在中央恢复接单后继续。
 - 错误用法。仅按 SQLite 迁移版本号判断无需迁移。正确处理。核对每条迁移 ID、版本及摘要、已验收结构和同一签名计划。
+- 错误用法。用旧操作或其它文件的快照校验替代当前开库检查。正确处理。候选匹配本次操作的实际文件和日志状态，匹配失败时执行自己的完整性检查。
 
 ### 6. Tests Required
 
 - `test_system_updater` 与 `test_prepared_images_reuse_verification_and_reject_mismatch` 覆盖缓存命中、材料变化和失败恢复，并断言同一准备回执的切换窗口内无下载或整包复核调用。
 - `test_system_database` 核对每个新快照在创建时完成完整性和摘要检查。再次读取已有快照须重新校验。损坏其中一库阻止整组恢复。
 - `test_system_database` 验证单库失败后无完成清单，重试同一次操作才发布完整双库结果。`test_system_host` 核对同计划时无迁移容器，旧记录或台账及物理结构变化触发正常迁移。
+- `test_system_database` 验证旧进程退出后的已提交 WAL 进入快照，恢复后保留停写时的已提交数据。检查点被占用时原备份保留已提交数据。`test_system_host` 核对配置提前生成与控制范围就绪。
+- Python 启动证明测试和网关 `startup_receipt_is_bound_to_gate_and_unchanged_gateway_file` 核对原文件、代次、发行及 WAL 变化。`test_database_migrations` 验证只有已达目标的同一冻结库省略重复扫描。
 - 以活动旧工具轮和离线节点检验中央接单时间，核对账号承接只在全局准入开放后执行。跨版本实测同时采集准备和切换读数。US 从 `v1.49.0` 升级到 `v1.50.2` 的现有记录为准备 42 秒、安装到可接单 33 秒、暂停接单 31 秒。它是回归基线，速度目标使用上述同条件对照测量。
 - US 从 `v1.50.2` 升级到 `v1.50.3` 的记录为准备 35 秒、安装到可接单 36 秒、暂停 34 秒。快照阶段 14 秒，两个数据库合计约 415 MiB。
 

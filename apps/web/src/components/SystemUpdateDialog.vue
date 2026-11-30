@@ -50,6 +50,7 @@ const versionController = new AbortController();
 const status = ref<SystemUpdateStatus | null>(null);
 const catalog = ref<SystemUpdateCatalog | null>(null);
 const error = ref('');
+const catalogError = ref('');
 const loading = ref(true);
 const writing = ref(false);
 const checking = ref(false);
@@ -69,6 +70,7 @@ const trail = ref<View[]>([]);
 let alive = true;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let controller: AbortController | undefined;
+let catalogController: AbortController | undefined;
 const receipts = ref<SystemTuiReceiptPage | null>(null);
 const receiptAfter = ref('');
 const receiptWriting = ref('');
@@ -141,7 +143,7 @@ const preparedCandidate = computed(() => latestRelease.value ? preparedFor(lates
 const latestAction = computed<'prepare' | 'install'>(() => latestRelease.value ? updateAction(latestRelease.value) : 'install');
 /** 最新版本已下载且支持快速切换：安装即重启，不再询问在途等待上限。 */
 const restartReady = computed(() => latestAction.value === 'install' && !!preparedCandidate.value?.fast_transition);
-const checkError = computed(() => catalog.value?.check_error ?? status.value?.check_error ?? '');
+const checkError = computed(() => catalogError.value || catalog.value?.check_error || status.value?.check_error || '');
 /** 从真实发布文本提取前三段概览，完整原文由「查看完整发布说明」展开。 */
 const releaseHighlights = computed(() => releaseNotes(latestRelease.value?.changes ?? '').split(/\n\s*\n/).filter(part => part.trim()).slice(0, 3).map(part => {
   const lines = part.trim().split('\n');
@@ -269,34 +271,66 @@ function operationId(): string {
   return `${text.slice(0, 8)}-${text.slice(8, 12)}-${text.slice(12, 16)}-${text.slice(16, 20)}-${text.slice(20)}`;
 }
 
-/** 读取缓存状态并串行安排下一次轮询。@return 本轮读取完成。 */
+/** 独立刷新发布目录，更新进度可在目录返回前呈现。@return 本次目录读取完成。 */
+async function refreshCatalog(): Promise<void> {
+  if (catalogController) return;
+  catalogController = new AbortController();
+  const signal = catalogController.signal;
+  try {
+    const available = await api.systemUpdateReleases(signal);
+    if (!alive || !status.value?.installed) return;
+    catalog.value = available;
+    catalogError.value = '';
+  } catch (cause) {
+    if (!alive || signal.aborted || !status.value?.installed) return;
+    if (catalog.value) catalog.value = { ...catalog.value, fresh: false };
+    catalogError.value = cause instanceof Error ? cause.message : '版本列表暂不可用';
+  } finally {
+    catalogController = undefined;
+  }
+}
+
+/** 判断弹窗是否在等本次切换恢复接单。@return 应短间隔查询时为真。 */
+function waitingForAdmission(): boolean {
+  if (followed.value && progress.value?.operation_id !== followed.value) return true;
+  return !!status.value?.busy && progress.value?.action !== 'prepare' && !progress.value?.admission_reopened_at;
+}
+
+/** 优先呈现服务器的接单状态并安排下一次状态读取。@return 本轮读取完成。 */
 async function refresh(): Promise<void> {
   if (!alive) return;
   clearTimeout(timer);
   if (controller) return;
   controller = new AbortController();
   const signal = controller.signal;
-  void refreshPlatformVersion(versionController.signal);
   try {
     const current = await api.systemUpdateStatus(signal);
-    const available = current.installed ? await api.systemUpdateReleases(signal) : null;
     if (!alive) return;
+    if (current.current_release !== status.value?.current_release || !runtimeVersion.value)
+      void refreshPlatformVersion(versionController.signal);
     status.value = current;
-    catalog.value = available;
-    if (current.installed) void loadReceipts(receiptAfter.value);
     if (current.busy && current.operation) followed.value = current.operation.operation_id;
+    if (!current.installed) {
+      catalogController?.abort();
+      catalog.value = null;
+      catalogError.value = '';
+    } else if (!waitingForAdmission()) {
+      void refreshCatalog();
+      void loadReceipts(receiptAfter.value);
+    }
     error.value = '';
     failures.value = 0;
   } catch (cause) {
     if (!alive || signal.aborted) return;
     failures.value += 1;
-    error.value = status.value?.busy ? '平台正在切换，正在重新连接…'
+    error.value = waitingForAdmission() ? '平台正在切换，正在重新连接…'
       : cause instanceof Error ? cause.message : '系统更新状态暂不可用';
   } finally {
     controller = undefined;
     if (alive) {
       loading.value = false;
-      timer = setTimeout(refresh, failures.value ? Math.min(30000, 2000 * 2 ** Math.min(failures.value, 4))
+      timer = setTimeout(refresh, waitingForAdmission() ? 1000
+        : failures.value ? Math.min(30000, 2000 * 2 ** Math.min(failures.value, 4))
         : status.value?.busy || catalog.value?.checking || rolloutActive.value ? 2000 : 10000);
     }
   }
@@ -509,7 +543,14 @@ async function connect(): Promise<void> {
 }
 
 onMounted(connect);
-onUnmounted(() => { alive = false; clearTimeout(timer); controller?.abort(); receiptController?.abort(); versionController.abort(); });
+onUnmounted(() => {
+  alive = false;
+  clearTimeout(timer);
+  controller?.abort();
+  catalogController?.abort();
+  receiptController?.abort();
+  versionController.abort();
+});
 </script>
 
 <template>

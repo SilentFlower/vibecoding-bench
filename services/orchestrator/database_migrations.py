@@ -134,11 +134,12 @@ def _validate_node_login_draft_structure(connection: sqlite3.Connection) -> None
         raise ValueError('数据库节点登录草稿的环境、操作或SID唯一约束异常')
 
 
-def validate_structure(connection: sqlite3.Connection, *, completed: bool) -> None:
+def validate_structure(connection: sqlite3.Connection, *, completed: bool, check_integrity: bool = True) -> None:
     """核对旧库稳定核心及完成后的最低结构，保留兼容新增字段。
 
     :param connection: 当前 SQLite 连接。
     :param completed: 已登记或迁移完成时检查全部基线结构。
+    :param check_integrity: 已验证的同一冻结文件允许复用完整性扫描。
     :return: None；缺列、类型及主键异常时拒绝登记成功。
     """
     expected, actual = _baseline_structure(), _structure(connection)
@@ -157,7 +158,7 @@ def validate_structure(connection: sqlite3.Connection, *, completed: bool) -> No
             if (observed is None or observed[1] != required[1]
                     or (observed[0] != required[0] and (required[1] or not {observed[0], required[0]} <= numeric))):
                 raise ValueError('数据库结构不符合迁移基线：' + table + '.' + column)
-    if completed and connection.execute('PRAGMA integrity_check').fetchall()[0][0] != 'ok':
+    if completed and check_integrity and connection.execute('PRAGMA integrity_check').fetchall()[0][0] != 'ok':
         raise ValueError('数据库完整性校验失败')
 
 
@@ -175,12 +176,14 @@ def schema_checksum(path: Path | None = None) -> str:
     return hashlib.sha256(ast.dump(tree, include_attributes=False).encode()).hexdigest()
 
 
-def migration_plan(connection: sqlite3.Connection, target: int | None = None, *, registry: dict | None = None) -> dict:
+def migration_plan(connection: sqlite3.Connection, target: int | None = None, *, registry: dict | None = None,
+                   verified_database: bool = False) -> dict:
     """只读校验登记和台账，兼容后来已验证的增量结构。
 
     :param connection: 当前 SQLite 连接。
     :param target: 目标版本，省略时使用当前程序最大版本。
     :param registry: 内部已校验登记，默认来自固定源码。
+    :param verified_database: 启动前是否核对了本次冻结库的完整性证明。
     :return: 当前计划；已知摘要被改写或版本不连续时拒绝。
     """
     registry = registry or load_registry(Path(__file__).with_name('database-migration-registry.json'), 'bench')
@@ -201,7 +204,7 @@ def migration_plan(connection: sqlite3.Connection, target: int | None = None, *,
         verify_agy_environment_schema(connection)
     if any(row[0] == 'bench.agy-nodes.6' for row in rows):
         verify_agy_node_schema(connection)
-    validate_structure(connection, completed=current > 0)
+    validate_structure(connection, completed=current > 0, check_integrity=not verified_database or current != target)
     if any(step['id'] == 'bench.cluster.2' and step['version'] <= current for step in steps):
         _validate_cluster_structure(connection)
     if any(step['id'] == 'bench.node-executions.3' and step['version'] <= current for step in steps):
@@ -214,7 +217,7 @@ def migration_plan(connection: sqlite3.Connection, target: int | None = None, *,
 
 
 def apply_migrations(connection: sqlite3.Connection, operation_id: str | None = None, target: int | None = None,
-                     *, registry: dict | None = None, runners: dict | None = None) -> dict:
+                     *, registry: dict | None = None, runners: dict | None = None, verified_database: bool = False) -> dict:
     """执行按版本登记的幂等迁移，后来兼容结构保持当前数据。
 
     :param connection: 本库连接，调用方负责关闭。
@@ -222,6 +225,7 @@ def apply_migrations(connection: sqlite3.Connection, operation_id: str | None = 
     :param target: 目标版本，省略时为本程序最新版本。
     :param registry: 内部可注入的已校验登记。
     :param runners: 内部迁移实现与摘要计算函数，CLI 不接受该字段。
+    :param verified_database: 本次升级已核验同一实际库。仅完整台账与目标一致时复用扫描。
     :return: 完成后的计划。
     """
     operation_id = operation_id or str(uuid.uuid4())
@@ -239,7 +243,7 @@ def apply_migrations(connection: sqlite3.Connection, operation_id: str | None = 
             lambda: schema_checksum(Path(__file__).with_name('agy_environment_schema.py'))),
         'bench.agy-nodes.6': (initialize_agy_node_schema,
             lambda: schema_checksum(Path(__file__).with_name('agy_node_schema.py')))}
-    plan = migration_plan(connection, target, registry=registry)
+    plan = migration_plan(connection, target, registry=registry, verified_database=verified_database)
     for step in registry['steps'][:plan['target_version']]:
         runner = runners.get(step['id'])
         if not runner or runner[1]() != step['checksum']:

@@ -628,6 +628,10 @@ class SystemUpdater:
             capture_args = (operation['original'], True) if central_only else (operation['original'],)
             capture_options = {'control_only': True} if rolling else {}
             operation['before'] = self.backend.capture(*capture_args, **capture_options)
+            self.backend.prepare_switch(operation, selected)
+            if self._cancelled(operation):
+                self._finish(operation, 'cancelled')
+                return
             self._phase(operation, 'draining')
             self.backend.block(operation)
             operation['admission_blocked_at'] = utc_now()
@@ -699,7 +703,7 @@ class SystemUpdater:
                     kernel['applied'] = self.backend.update_tui_kernel(kernel, 'apply')['selection']
                     self._record(operation)
             control_deadline = time.monotonic() + 180
-            checks = self.backend.wait_controls(control_deadline, True) if central_only else self.backend.wait_controls(control_deadline)
+            checks = self.backend.wait_controls(control_deadline, central_only, control_only=rolling)
             if isinstance(checks, dict):
                 operation.setdefault('control_health', {})['candidate'] = checks
                 self._record(operation)

@@ -27,7 +27,7 @@ from runtime_names import account_container_prefix, account_rebuild_required, de
 from system_update_contract import (DOWNLOAD_ROOT, PROJECT_LIBRARY_FINGERPRINT, PROJECT_LIBRARY_PREPARATION,
     PROJECT_LIBRARY_RECEIPT_LIMIT, ROLES, SHA_RE, ReleaseRedirect, compatible_scratchpad, fetch_bytes, project_library_receipt_name, safe_read,
     strict_json, validate_migration_plan, verify_prepared_metadata)
-from system_update_gate import read_gate
+from system_update_gate import STARTUP_DATABASE_RECORD, read_gate
 from system_update_rollout import read_rollout, rollout_path
 from system_update_database import assert_quiescent, create_snapshot, restore_snapshot, rotate_snapshots, assert_gateway_platform_support
 from tui_kernel_catalog import DIRECTORY as TUI_KERNEL_DIRECTORY, SENDER_MOUNT as TUI_KERNEL_MOUNT
@@ -255,8 +255,11 @@ class HostDeployment:
         :param require_both: 普通操作要求双端完整，恢复允许部分创建。
         :return: gateway/orchestrator 的实际 inspect 对象。
         """
-        ids = docker('ps', '-aq', '--filter', 'label=vibebench.product=v3',
-            '--filter', 'label=vibebench.deployment=' + self.policy['deployment']).split()
+        records = docker('ps', '-a', '--no-trunc', '--filter', 'label=vibebench.product=v3',
+            '--filter', 'label=vibebench.deployment=' + self.policy['deployment'],
+            '--format', '{{.ID}} {{.Label "vibebench.role"}}')
+        ids = [identifier for identifier, _, role in (line.partition(' ') for line in records.splitlines())
+            if role in ('gateway', 'orchestrator')]
         objects = json.loads(docker('inspect', *ids)) if ids else []
         result = {}
         for item in objects:
@@ -1199,28 +1202,63 @@ class HostDeployment:
                 if not rolling:
                     raise
 
-    def _stage_selection(self, operation: dict, selected: dict, image: dict | None = None) -> None:
-        """仅切换两个控制服务，所有账号操作继续由目标运行时执行。
+    def prepare_switch(self, operation: dict, selected: dict) -> None:
+        """在原版接单时写好候选配置，冻结恢复点留给停写流程。
+
+        :param operation: 已记录当前部署的安装操作。
+        :param selected: 已验证的目标组合。
+        :return: None。
+        """
+        self._stage_selection(operation, selected, freeze=False)
+
+    def _stage_selection(self, operation: dict, selected: dict, image: dict | None = None, *, freeze: bool = True) -> str:
+        """生成或复用候选配置，实际开始切换时固化原配置。
 
         :param operation: 已持久操作。
         :param selected: 目标安装记录。
         :param image: 切换阶段已读取的控制镜像。
-        :return: None。
+        :param freeze: 是否正在冻结当前服务以开始切换。
+        :return: 已核验的候选配置。
         """
         folder = self.root / 'operations' / operation['operation_id']
         folder.mkdir(mode=0o700, exist_ok=True)
         original = safe_read(self.env, private=True)
-        if hashlib.sha256(original).hexdigest() != operation['before']['env_sha256']:
+        original_sha256 = hashlib.sha256(original).hexdigest()
+        if original_sha256 != operation['before']['env_sha256']:
             raise ValueError('维护期间部署配置已经变化')
-        actual = self.controls()
-        if any(actual[role]['Id'] != old['id'] or actual[role]['Image'] != old['image_id']
-                for role, old in operation['before']['controls'].items()):
-            raise ValueError('维护期间控制容器身份已经变化')
+        if freeze:
+            actual = self.controls()
+            if any(actual[role]['Id'] != old['id'] or actual[role]['Image'] != old['image_id']
+                    for role, old in operation['before']['controls'].items()):
+                raise ValueError('维护期间控制容器身份已经变化')
+        control = selected['selection']['control']
+        if image is not None and not _local_image_matches(
+                control['reference'], image, {**control, 'digest': control['config_digest']}):
+            raise ValueError('切换前控制镜像身份已变化')
+        path = folder / 'candidate.env'
+        staged = operation.get('candidate_configuration') or {}
+        if staged.get('original_sha256') == original_sha256:
+            raw = safe_read(path, private=True)
+            if hashlib.sha256(raw).hexdigest() != staged['candidate_sha256']:
+                raise ValueError('候选部署配置已变化')
+            candidate = raw.decode()
+        else:
+            candidate = self._candidate_configuration(original, selected, image)
+            atomic_text(path, candidate)
+            operation['candidate_configuration'] = {'original_sha256': original_sha256,
+                'candidate_sha256': hashlib.sha256(candidate.encode()).hexdigest()}
+        # 恢复以 before.env 的存在为界，先保存可用于恢复的完整候选配置。
+        if freeze and not (folder / 'before.env').exists():
+            atomic_text(folder / 'before.env', original.decode())
+        return candidate
+
+    def _candidate_configuration(self, original: bytes, selected: dict, image: dict | None) -> str:
+        """按已验证镜像和原有配置生成候选部署内容。"""
         control = selected['selection']['control']
         if image is None:
             image = json.loads(docker('image', 'inspect', control['reference']))[0]
-        if not _local_image_matches(control['reference'], image, {**control, 'digest': control['config_digest']}):
-            raise ValueError('切换前控制镜像身份已变化')
+            if not _local_image_matches(control['reference'], image, {**control, 'digest': control['config_digest']}):
+                raise ValueError('切换前控制镜像身份已变化')
         binding = self._project_library_binding(control, image)
         updates = {'V3_RELEASE': selected['selection']['control']['release'],
             'V3_CONTROL_IMAGE': selected['selection']['control']['reference'],
@@ -1237,18 +1275,13 @@ class HostDeployment:
             else:
                 lines.append(line)
         lines.extend(key + '=' + shlex.quote(value) for key, value in updates.items())
-        candidate = '\n'.join(lines) + '\n'
-        atomic_text(folder / 'candidate.env', candidate)
-        # 恢复以 before.env 的存在为界，发布该标记之前先保留完整候选配置。
-        if not (folder / 'before.env').exists():
-            atomic_text(folder / 'before.env', original.decode())
+        return '\n'.join(lines) + '\n'
+
     def switch(self, operation: dict, selected: dict) -> None:
         """按冻结来源切换两个控制服务。:param operation: 持久操作。:param selected: 目标组合。:return: None。"""
         image = json.loads(docker('image', 'inspect', selected['selection']['control']['reference']))[0]
         assert_gateway_platform_support(self.data, image['Config'].get('Labels') or {})
-        self._stage_selection(operation, selected, image)
-        folder = self.root / 'operations' / operation['operation_id']
-        candidate = safe_read(folder / 'candidate.env', private=True).decode()
+        candidate = self._stage_selection(operation, selected, image)
         # 原门禁和排空证明仍被持有；通用 stop 会影响账号容器，所以仅指定控制服务。
         self._stop_controls()
         self._retire_legacy_controls(operation)
@@ -1256,11 +1289,12 @@ class HostDeployment:
         self._compose('up', '-d', '--no-deps', 'gateway', 'orchestrator')
         self._connect_legacy_environments(operation)
 
-    def wait_controls(self, deadline: float, central_only: bool = False) -> dict:
+    def wait_controls(self, deadline: float, central_only: bool = False, *, control_only: bool = False) -> dict:
         """等待实际双端服务可读，保留总截止期限。
 
         :param deadline: 单调截止。
         :param central_only: 中央快速换版时只探测中央。
+        :param control_only: 滚动安装只读取中央控制范围，复用最终验收的口径。
         :return: 两端最后一次探测的受控摘要。
         """
         probes = {role: {'state': 'pending', 'attempts': 0} for role in ('gateway', 'orchestrator')}
@@ -1277,7 +1311,7 @@ class HostDeployment:
                     if role == 'gateway':
                         self.request(role, '/admin/runtime/system-update/status', timeout=timeout, on_status=record_status)
                     else:
-                        self._runtime_snapshot(central_only, timeout=timeout, on_status=record_status)
+                        self._runtime_snapshot(central_only, timeout=timeout, on_status=record_status, control_only=control_only)
                 except HTTPError as error:
                     probe.update(state='http_error', http_status=error.code)
                     error.close()
@@ -1317,9 +1351,11 @@ class HostDeployment:
             raise ValueError('数据库快照维护归属失效')
         assert_quiescent(self.data)
         folder = self.root / 'operations' / operation['operation_id'] / 'database-snapshot'
-        snapshot = create_snapshot(self.data, folder, self.policy['deployment'], operation)
+        sources = {}
+        snapshot = create_snapshot(self.data, folder, self.policy['deployment'], operation, frozen_sources=sources)
         operation['database_snapshot'] = {'state': 'verified', 'completed_at': snapshot['completed_at'],
             'bytes': sum(item['size'] for item in snapshot['databases'].values())}
+        operation['database_frozen_sources'] = sources
         save()
 
     def _retire_rollback_environments(self, operation: dict, selected: dict, save) -> None:
@@ -1409,6 +1445,13 @@ class HostDeployment:
         """
         if self._matches_completed_migrations(operation, plan):
             self._require_migration_gate(operation)
+            sources = operation.get('database_frozen_sources')
+            if sources:
+                atomic_json(self.gate / STARTUP_DATABASE_RECORD, {'binding': {
+                    'operation_id': operation['operation_id'], 'epoch': operation['epoch'],
+                    'target_release': operation['target_release'],
+                    'control_release': operation['selected']['selection']['control']['release'],
+                }, 'databases': sources})
             operation['database_migrations'] = {name: {'state': 'completed', 'target_version': entry['version']}
                 for name, entry in plan['databases'].items()}
             save()
@@ -1837,6 +1880,7 @@ class HostDeployment:
             operation['release_started'] = True
             save()
         self.block(operation)
+        (self.gate / STARTUP_DATABASE_RECORD).unlink(missing_ok=True)
         if operation.get('release_started') and 'restore_metadata' not in operation:
             operation['restore_metadata'] = self.metadata()
             save()

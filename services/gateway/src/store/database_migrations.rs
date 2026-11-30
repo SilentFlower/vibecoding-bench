@@ -220,8 +220,13 @@ async fn structure(pool: &AnyPool) -> Result<SqliteStructure, sqlx::Error> {
 /// 从冻结基线核对 SQLite 最低结构，兼容后来新增字段。
 /// @param pool 当前数据库池。
 /// @param completed 已登记或执行完成时检查完整最低结构。
+/// @param check_integrity 是否还需要扫描数据库完整性。
 /// @return 结构符合合同或明确的拒绝原因。
-pub async fn validate_structure(pool: &AnyPool, completed: bool) -> Result<(), sqlx::Error> {
+async fn validate_structure(
+    pool: &AnyPool,
+    completed: bool,
+    check_integrity: bool,
+) -> Result<(), sqlx::Error> {
     // 独立内存库复用纯定义，避免把业务默认值重新引入持久合同。
     let expected_pool = AnyPoolOptions::new()
         .max_connections(1)
@@ -271,7 +276,7 @@ pub async fn validate_structure(pool: &AnyPool, completed: bool) -> Result<(), s
             }
         }
     }
-    if completed {
+    if completed && check_integrity {
         let integrity: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check")
             .fetch_all(pool)
             .await?;
@@ -287,6 +292,14 @@ pub async fn validate_structure(pool: &AnyPool, completed: bool) -> Result<(), s
 /// @param target 可选目标版本。
 /// @return 当前计划或台账损坏错误。
 pub async fn plan(pool: &AnyPool, target: Option<usize>) -> Result<Value, sqlx::Error> {
+    plan_database(pool, target, false).await
+}
+
+async fn plan_database(
+    pool: &AnyPool,
+    target: Option<usize>,
+    verified_database: bool,
+) -> Result<Value, sqlx::Error> {
     let registered = registry()?;
     let mut steps = registered["steps"].as_array().cloned().unwrap_or_default();
     let target = target.unwrap_or(steps.len());
@@ -320,7 +333,12 @@ pub async fn plan(pool: &AnyPool, target: Option<usize>) -> Result<Value, sqlx::
             ));
         }
     }
-    validate_structure(pool, !rows.is_empty()).await?;
+    validate_structure(
+        pool,
+        !rows.is_empty(),
+        !verified_database || rows.len() != target,
+    )
+    .await?;
     if rows.len() >= 2 {
         proxy_schema::verify(pool).await?;
     }
@@ -421,7 +439,18 @@ pub async fn migrate(pool: &AnyPool, driver: &str) -> Result<(), sqlx::Error> {
         transaction.commit().await?;
         return Ok(());
     }
-    apply(pool, &Uuid::new_v4().to_string(), None).await?;
+    migrate_sqlite(pool, false).await
+}
+
+/// 沿标准启动迁移检查复用已核验冻结库的物理扫描。
+/// @param pool 当前维护操作绑定的 SQLite 池。
+/// @return 初始化或实际结构错误。
+pub(super) async fn migrate_verified_sqlite(pool: &AnyPool) -> Result<(), sqlx::Error> {
+    migrate_sqlite(pool, true).await
+}
+
+async fn migrate_sqlite(pool: &AnyPool, verified_database: bool) -> Result<(), sqlx::Error> {
+    apply_database(pool, &Uuid::new_v4().to_string(), None, verified_database).await?;
     // 回滚后二次升级时，旧程序可能已重新写入旧后端或设置。
     let mut transaction = pool.begin().await?;
     claude_legacy_retirement::apply(&mut transaction).await?;
@@ -439,10 +468,19 @@ pub async fn apply(
     operation_id: &str,
     target: Option<usize>,
 ) -> Result<Value, sqlx::Error> {
+    apply_database(pool, operation_id, target, false).await
+}
+
+async fn apply_database(
+    pool: &AnyPool,
+    operation_id: &str,
+    target: Option<usize>,
+    verified_database: bool,
+) -> Result<Value, sqlx::Error> {
     if Uuid::parse_str(operation_id).is_err() {
         return Err(sqlx::Error::Protocol("数据库迁移操作身份无效".into()));
     }
-    let current = plan(pool, target).await?;
+    let current = plan_database(pool, target, verified_database).await?;
     if current["current_version"].as_u64() >= current["target_version"].as_u64() {
         return Ok(current);
     }
@@ -478,7 +516,7 @@ pub async fn apply(
             ) => {}
             _ => return Err(sqlx::Error::Protocol("迁移实现尚未登记".into())),
         }
-        validate_structure(pool, true).await?;
+        validate_structure(pool, true, true).await?;
         let mut transaction = pool.begin().await?;
         if step["id"] == "gateway.proxies.2" {
             proxy_schema::apply(&mut transaction).await?;
