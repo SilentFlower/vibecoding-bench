@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/gateway/backend/service-architecture.md", "reason": "原入口、工具归属、持久回执及恢复合同"}
+{"file": ".trellis/spec/gateway/backend/testing-quality.md", "reason": "Rust 验证与敏感信息边界"}
+{"file": ".trellis/spec/orchestrator/backend/account-runtime-v3.md", "reason": "账号源、直发 Mod 与原生历史共同合同"}
+{"file": ".trellis/tasks/12-01-claude-v2-tool-continuation/research/incident-and-magpie.md", "reason": "现场与 Magpie 固定版本及首次故障复现"}
