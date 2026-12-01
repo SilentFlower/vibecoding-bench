@@ -37,6 +37,14 @@ class InputPolicyTests(unittest.TestCase):
             },
         }
 
+    def test_native_billing_version_is_format_only(self):
+        """来源识别沿原生声明格式，客户端版本准入由网关持有。@return 无。"""
+        for version in ("2.1.293", "2.1.321", "3.0.1"):
+            body = {**self.native, "system": [{"type": "text", "text":
+                    f"x-anthropic-billing-header: cc_version={version}.abc; cc_entrypoint=cli;"}]}
+            parsed, _, _ = input_message(json.dumps(body).encode(), native="claude_code")
+            self.assertEqual(parsed["system"], body["system"])
+
     def test_metadata_is_private_but_nested_tool_data_is_business(self):
         """剥除普通 API 的顶层 metadata 并核对原会话；同名工具参数原样保留。@return 无。"""
         schema = {"type": "object", "properties": {"metadata": {"type": "string"}}}

@@ -329,6 +329,18 @@ class SourceTests(unittest.TestCase):
             self.assertEqual(rejected["type"], "error")
         self.assertEqual(self.driver.submitted, 4)
 
+    def test_before_model_failure_is_forwarded_with_explicit_stage(self):
+        """源端首包前失败的事实随私有头交付，模型计数保持原值。@return 无。"""
+        def failed():
+            yield from ()
+            raise ModelResponseError(503, b"", source="tui_session_before_model", before_send=True)
+
+        status, payload = self._nonstream(failed(), expected_headers={
+            "error_source": "tui_session_before_model", "before_send": True,
+        })
+        self.assertEqual(status, 503)
+        self.assertEqual(payload["type"], "error")
+
     def test_http_failure_before_first_event_preserves_status_in_both_modes(self):
         """同一上游首帧前的失败在两种响应模式均保留 HTTP 状态和标准错误。@return 无。"""
         upstream_error = {"type": "error", "error": {"type": "rate_limit_error", "message": "fixture busy"}}

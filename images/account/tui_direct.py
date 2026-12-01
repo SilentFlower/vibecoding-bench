@@ -156,6 +156,8 @@ class DirectModel:
         self.tunnel_step = None
         self.projection = None
         self.proxy = None
+        self.permit_step = None
+        self.permit_parts = []
 
     def bind_transcript(self, prepare, config, work, native_id):
         """绑定本进程实际使用的原生档案。@param prepare 原历史选择器。@param config 私有配置目录。
@@ -317,8 +319,23 @@ class DirectModel:
         raise DirectRejected('未知的传输回执')
 
     def permit(self, payload, *, scoped=False):
-        """为当前主步骤认领唯一一次模型发送。@param payload 受管引擎事件。@return 回包票据。"""
+        """完整接收原生正文后认领单次发送。@param payload 原正文或连续分段。
+        @param scoped 是否绑定当前已授权的原生步骤。@return 分段应答或唯一回包票据。
+        """
         actor = self.actor
+        if isinstance(payload.get('body_part'), str):
+            with actor.changed:
+                step, _ = self._current(sending=True)
+                if self.permit_step is not step:
+                    self.permit_step, self.permit_parts = step, []
+                if (payload.get('url') not in MODEL_PATHS or type(payload.get('part')) is not int
+                        or payload['part'] != len(self.permit_parts)):
+                    raise DirectRejected('原生正文分段不属于本步骤')
+                self.permit_parts.append(payload['body_part'])
+                if payload.get('last') is not True:
+                    return {}
+                payload = {'url': payload['url'], 'body': ''.join(self.permit_parts)}
+                self.permit_step, self.permit_parts = None, []
         if payload.get('url') not in MODEL_PATHS or not isinstance(payload.get('body'), str):
             raise DirectRejected('模型目标或正文不属于本步骤')
         body = json.loads(payload['body'])

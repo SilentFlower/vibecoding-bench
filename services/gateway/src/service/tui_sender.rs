@@ -1781,6 +1781,15 @@ impl TuiSender {
                 {
                     Some("oauth_file_before_model")
                 }
+                Some("tui_session_before_model")
+                    if status == StatusCode::SERVICE_UNAVAILABLE
+                        && head["before_send"].as_bool() == Some(true) =>
+                {
+                    Some("tui_session_before_model")
+                }
+                Some("tui_session_error") if status == StatusCode::BAD_GATEWAY => {
+                    Some("tui_session_error")
+                }
                 Some("local_provider_backoff") if status == StatusCode::TOO_MANY_REQUESTS => {
                     Some("local_provider_backoff")
                 }
@@ -2749,6 +2758,62 @@ mod tests {
                 seconds
             );
             assert!(source.send(&identity).await.is_err());
+        }
+    }
+
+    /// 仅从受信私有控制帧取得模型未提交事实，未知失败继续保留原状态。
+    #[tokio::test]
+    async fn session_failure_stage_requires_bound_before_send_fact() {
+        for (origin, before_send, status, expected) in [
+            (
+                "tui_session_before_model",
+                true,
+                503,
+                Some("tui_session_before_model"),
+            ),
+            ("tui_session_before_model", false, 503, None),
+            ("tui_session_before_model", true, 502, None),
+            ("tui_session_error", false, 502, Some("tui_session_error")),
+        ] {
+            let source = Source::new();
+            let identity = source.identity();
+            let (prepared, mut socket) = tokio::join!(source.prepare(&identity, b"{}"), async {
+                let (mut socket, mut reply) = source.receive("bind").await;
+                write_json(&mut socket, &reply).await.unwrap();
+                assert_eq!(read_json(&mut socket).await.unwrap()["action"], "prepare");
+                socket.read_exact(&mut [0; 2]).await.unwrap();
+                reply["kind"] = json!("new");
+                write_json(&mut socket, &reply).await.unwrap();
+                socket
+            });
+            assert!(prepared.is_ok());
+            let send_headers = headers(&identity);
+            let (response, ()) = tokio::join!(
+                source
+                    .sender
+                    .send(&source.binding, Some(&source.config), &send_headers, None),
+                async {
+                    assert_eq!(read_json(&mut socket).await.unwrap()["action"], "send");
+                    write_json(&mut socket, &json!({"status": status, "content_type": "application/json",
+                        "message_id_mode": "gateway", "error_source": origin, "before_send": before_send}))
+                        .await.unwrap();
+                    chunk(
+                        &mut socket,
+                        br#"{"type":"error","error":{"type":"api_error","message":"fixture"}}"#,
+                    )
+                    .await;
+                    chunk(&mut socket, b"").await;
+                }
+            );
+            let response = response.unwrap();
+            assert_eq!(
+                response
+                    .headers()
+                    .get(TUI_ERROR_SOURCE)
+                    .map(|value| value.to_str().unwrap()),
+                expected
+            );
+            response.into_body().collect().await.unwrap();
         }
     }
 

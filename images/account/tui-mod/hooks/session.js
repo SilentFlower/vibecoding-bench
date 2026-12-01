@@ -8,7 +8,17 @@ async function post($, action, value = {}) {
     body: JSON.stringify(value),
   })
   if (!response.ok) throw new Error('发送器已结束本次会话')
-  return JSON.parse(response.text)
+  const reply = JSON.parse(response.text)
+  if (typeof reply.reply !== 'string') return reply
+  // 大历史和图像回执沿同一回调分段读取，完整参数仍只应用一次。
+  const parts = [reply.part]
+  let offset = reply.next
+  while (Number.isSafeInteger(offset)) {
+    const more = await post($, 'reply', { reply: reply.reply, offset })
+    parts.push(more.part)
+    offset = more.next
+  }
+  return JSON.parse(parts.join(''))
 }
 
 /** 安装该进程的回合观察和外部工具回执钩子。@param on 官方事件注册器。@return 无。 */

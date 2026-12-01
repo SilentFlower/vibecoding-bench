@@ -31,7 +31,7 @@ import verify_tui_core_http_hook as core
 from fixtures.native_model_send.direct_egress_identity import model_body_identity
 from fixtures.native_model_send.socket_owner import owns_socket
 from fixtures.native_model_send.stock_messages import CLI, INSTRUCTION, NOTE, QUESTION, TOOL_ID, _tool_blocks, _user_texts
-from tui_cache_policy import model_body
+from tui_cache_policy import direct_run_ttl, model_body
 from tui_messages import wire_events
 
 
@@ -772,11 +772,13 @@ def check_agent_cache(manage, token, account_id, received, homes, final, deliver
         assert status == 200 and request_id and deliveries[digest]
         phase = _agent_round(incoming)
         ttl = child_ttl if phase == "child" else cache_ttl
-        effective = model_body(incoming, {"ttl": ttl, "sub2api": False, "adaptive": False}, native=True)
+        effective_ttl = direct_run_ttl(incoming, ttl)
+        effective = model_body(incoming, {"ttl": effective_ttl, "sub2api": False, "adaptive": False},
+                               native=True, client_marks=True)
         assert fixture.same_json_value(actual["messages"], effective["messages"])
         assert fixture.same_json_value(actual["tools"], effective["tools"])
         assert fixture.same_json_value(actual["thinking"], effective["thinking"])
-        markers = _assert_automatic_cache(actual, ttl)
+        markers = _assert_automatic_cache(actual, effective_ttl)
         if "1h" in markers:
             assert "extended-cache-ttl-2025-04-11" in deliveries[digest]["betas"]
         tool_ids = [event["content_block"]["id"] for _, event in wire_events(BytesIO(public))

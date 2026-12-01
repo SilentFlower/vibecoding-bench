@@ -286,6 +286,39 @@ class DirectModelTests(TestCase):
     def _text(self, value):
         self.direct.observe({**self.scope, 'chunk': {'kind': 'text', 'index': 0, 'text': value}})
 
+    def test_large_permit_body_claims_only_after_complete_reassembly(self):
+        """大原生正文完整交接后只许可一次，Unicode、缓存及历史保持完整。@return 无。"""
+        self.direct.started.set()
+        body = {'stream': True, 'messages': [{'role': 'user', 'content': '合成🪶\n"' * 700000,
+                                             'cache_control': {'type': 'ephemeral', 'ttl': '1h'}}]}
+        raw = json.dumps(body, ensure_ascii=False)
+        pieces = [raw[offset:offset + 256 * 1024] for offset in range(0, len(raw), 256 * 1024)]
+        for index, piece in enumerate(pieces):
+            reply = self.direct.permit({'url': MODEL_PATHS[0], 'body_part': piece,
+                                        'part': index, 'last': index == len(pieces) - 1})
+            if index < len(pieces) - 1:
+                self.assertEqual(reply, {})
+                self.assertFalse(self.step.claimed)
+                self.actor._main_request.assert_not_called()
+        self.assertTrue(reply['ticket'])
+        self.assertTrue(self.step.claimed)
+        self.actor._main_request.assert_called_once_with(body, self.claim)
+        self.assertEqual(self.direct.permit_parts, [])
+        with self.assertRaises(DirectRejected):
+            self.direct.permit({'url': MODEL_PATHS[0], 'body': raw})
+
+    def test_permit_parts_follow_current_step_and_original_order(self):
+        """分段沿原步骤归属，换轮后的尾段保持原发送保护。@return 无。"""
+        self.direct.started.set()
+        self.direct.permit({'url': MODEL_PATHS[0], 'body_part': '{', 'part': 0, 'last': False})
+        next_step = WireStep([])
+        next_step.native = ('next-turn', 0)
+        self.actor.step = next_step
+        with self.assertRaises(DirectRejected):
+            self.direct.permit({'url': MODEL_PATHS[0], 'body_part': '}', 'part': 1, 'last': True})
+        self.assertFalse(self.step.claimed)
+        self.assertFalse(next_step.claimed)
+
     def test_permit_cannot_be_reused_or_moved_and_rejects_unbound_connect(self):
         """绑定确认前拒绝。每个实际模型步骤只认领一次。@return 无。"""
         with self.assertRaises(DirectRejected):

@@ -190,8 +190,9 @@ def native_input(body, cli):
             if not match or match[1] in fields:
                 raise InputRejection("invalid_native_request")
             fields[match[1]] = match[2]
+        # 客户端版本准入由网关策略负责，此处只识别原生账单声明的格式。
         if (
-            not re.fullmatch(r"2\.1\.293\.[0-9a-f]{3}", fields.get("cc_version", ""))
+            not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+\.[0-9a-f]{3}", fields.get("cc_version", ""))
             or fields.get("cc_entrypoint") not in ("cli", "sdk-cli", "claude-vscode")
             or len(re.findall(r"\bcch=", text, re.ASCII)) != int("cch" in fields)
             or ("cch" in fields and not re.fullmatch(r"[0-9a-f]{5}", fields["cch"]))

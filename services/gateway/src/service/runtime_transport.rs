@@ -2434,22 +2434,22 @@ fn legacy_tui_input_compatible(body: &Value) -> bool {
         })
 }
 
-/// 无 billing 的原生格式还须匹配固定 CLI 版本和入口，宽泛客户端分类仅用于工具归属。
-/// @param headers 原始入口头。@return 已验证的私有来源线索。
+/// 按 CLI 协议格式与入口识别来源，客户端版本准入由网关访问策略负责。
+/// @param headers 原始入口头。@return 原生格式线索；鉴权与工具归属沿原合同核对。
 pub(super) fn tui_cli_format(headers: &HeaderMap) -> Option<&'static str> {
     static CLI: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^claude-cli/2\.1\.(280|293) \(external, (?:cli|sdk-cli|claude-vscode)(?:, agent-sdk/[0-9A-Za-z.+-]+)?\)$")
-            .expect("固定 CLI 来源表达式")
+        Regex::new(r"^claude-cli/([0-9]+\.[0-9]+\.[0-9]+) \(external, (?:cli|sdk-cli|claude-vscode)(?:, agent-sdk/[0-9A-Za-z.+-]+)?\)$")
+            .expect("CLI 来源格式表达式")
     });
     let mut values = headers.get_all(USER_AGENT).iter();
     let ua = values.next()?.to_str().ok()?;
     if values.next().is_some() {
         return None;
     }
-    Some(if &CLI.captures(ua)?[1] == "293" {
-        "claude_code"
-    } else {
+    Some(if &CLI.captures(ua)?[1] == "2.1.280" {
         "claude_code_280"
+    } else {
+        "claude_code"
     })
 }
 
@@ -7018,6 +7018,8 @@ mod tests {
     fn tui_cli_format_requires_one_recognized_version_and_entry() {
         for (ua, expected) in [
             ("claude-cli/2.1.293 (external, cli)", Some("claude_code")),
+            ("claude-cli/2.1.321 (external, cli)", Some("claude_code")),
+            ("claude-cli/3.0.1 (external, cli)", Some("claude_code")),
             (
                 "claude-cli/2.1.293 (external, sdk-cli, agent-sdk/0.2.1)",
                 Some("claude_code"),

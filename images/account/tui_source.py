@@ -599,6 +599,8 @@ class AccountSource:
             head = _model_head(handle, status, "application/json")
             if error and error.source is not None:
                 head["error_source"] = error.source
+                if error.before_send:
+                    head["before_send"] = True
                 if error.retry_after is not None:
                     head["retry_after"] = error.retry_after
             _reply(writer, head, quota_headers=error.quota_headers if error else None)

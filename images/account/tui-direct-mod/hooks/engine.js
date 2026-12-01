@@ -50,7 +50,22 @@ export function register(on) {
     }
     if (typeof path !== 'string') return { deny: '当前账号缺少直发绑定' }
     const binding = JSON.parse(await $.fs.read(path))
-    const { ticket } = await post($, binding, 'permit', { url: address, body: e.init.body })
+    let permitted
+    if (e.init.body.length <= 256 * 1024) {
+      permitted = await post($, binding, 'permit', { url: address, body: e.init.body })
+    } else {
+      // 分段只交付许可副本，原版 CLI 的实际 HTTPS 正文保持完整。
+      for (let offset = 0, part = 0; offset < e.init.body.length; part++) {
+        let end = Math.min(offset + 256 * 1024, e.init.body.length)
+        // UTF-16 代理对随同一段交付，避免 JSON 解码后改变签名或用户文字。
+        const tail = e.init.body.charCodeAt(end - 1)
+        if (tail >= 0xD800 && tail <= 0xDBFF) end--
+        permitted = await post($, binding, 'permit', { url: address,
+          body_part: e.init.body.slice(offset, end), part, last: end === e.init.body.length })
+        offset = end
+      }
+    }
+    const { ticket } = permitted
     if (typeof ticket !== 'string') return { deny: '当前模型请求缺少发送许可' }
     // 内层继续持有原 HTTPS 连接。响应状态通过一次性票据回到同一个 sender 预留。
     const reply = await next(e)

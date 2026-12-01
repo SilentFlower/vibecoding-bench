@@ -720,8 +720,9 @@ class SessionTests(unittest.TestCase):
                                         list(events)
                         finally:
                             actor.abort()
-                        with self.assertRaisesRegex(RuntimeError, "原生事件流已中断"):
+                        with self.assertRaises(ModelResponseError) as interrupted:
                             output.result(2)
+                        self.assertFalse(interrupted.exception.before_send)
                     self.assertTrue(actor.retired.is_set())
                 with closing(self._driver()) as restarted:
                     restarted.checkpoints = ReceiptCheckpoints(storage)

@@ -328,7 +328,7 @@ class _Callback(BaseHTTPRequestHandler):
                 self.send_response(202)
                 self.end_headers()
                 return
-            payload = _json(reply).encode()
+            payload = _json(actor.chunk_reply(reply) if target.path in ("/begin", "/results") else reply).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
@@ -349,8 +349,9 @@ class _Callback(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(len(error.body)))
                 self.end_headers()
                 self.wfile.write(error.body)
-        except (ValueError, TypeError, KeyError, OSError, RuntimeError):
-            actor.abort()
+        except (ValueError, TypeError, KeyError, OSError, RuntimeError) as error:
+            stage = target.path if target.path in ("/begin", "/results", "/end", "/complete", "/failed", "/reply") else "callback"
+            actor.abort(error, stage=stage)
             self.close_connection = True
             if not getattr(self, "model_stream_started", False):
                 with suppress(OSError):
@@ -424,6 +425,7 @@ class _Actor:
         self.fork_origin = None
         self.fork_results = {}
         self.signed_tool_models = {}
+        self.outgoing_replies = {}
 
     def model_authorization(self):
         """读取当前模型回环的账号授权。@return 当前回合 AT 或原会话口令。"""
@@ -432,13 +434,33 @@ class _Actor:
                 return self.claim.account_token if self.claim is not None else None
             return self.launch_token if self.model_path else self.model_bearer
 
-    def abort(self, failure=None):
-        """立即唤醒全部等待者；监护线程负责回收进程。@return 无。"""
+    def abort(self, failure=None, *, stage="process"):
+        """保存首个受控错误并唤醒等待者。@param failure 原始异常。@param stage 内部阶段。@return 无。"""
         with self.changed:
             if self.failure is None and failure is not None:
+                if not isinstance(failure, ModelResponseError):
+                    before_send = self.step is None or not self.step.claimed
+                    print(_json({"event": "tui_session_failure", "stage": stage,
+                                 "reservation_id": self.reservation.get("reservation_id"),
+                                 "exception_type": type(failure).__name__, "before_send": before_send}),
+                          file=sys.stderr, flush=True)
+                    failure = ModelResponseError(503 if before_send else 502, _json({"type": "error", "error": {
+                        "type": "api_error", "message": "原生会话在模型提交前中断" if before_send else "原生模型响应中断",
+                    }}).encode(), source="tui_session_before_model" if before_send else "tui_session_error",
+                        before_send=before_send)
                 self.failure = failure
             self.dead.set()
             self.changed.notify_all()
+
+    def chunk_reply(self, reply):
+        """分段交付大回执，适配 CLI Mod 的单次 HTTP 回复边界。@param reply 原始回复。@return 原回复或首段。"""
+        text = _json(reply)
+        if len(text) <= 256 * 1024:
+            return reply
+        with self.changed:
+            ticket = uuid4().hex
+            self.outgoing_replies[ticket] = text
+            return {"reply": ticket, "part": text[:256 * 1024], "next": 256 * 1024}
 
     def start(self, command):
         """由专属监护线程创建 PTY、Mod 与原版子进程。@param command 已认领的启动指令。@return 无。"""
@@ -707,9 +729,9 @@ class _Actor:
                     if self.cold_history is not None:
                         (plugin / "mcp.json").unlink(missing_ok=True)
                         (plugin / "instructions.md").unlink(missing_ok=True)
-        except Exception:
+        except Exception as error:
             # 任何启动、归属或终端错误都会由等待中的发送者以中断报告；不记录客户正文。
-            self.abort()
+            self.abort(error, stage="process")
         finally:
             for fd in (master, slave):
                 if fd is not None:
@@ -747,6 +769,15 @@ class _Actor:
         with self.changed:
             if self.dead.is_set():
                 raise ValueError("进程已取消")
+            if path == "/reply":
+                text = self.outgoing_replies[data["reply"]]
+                offset = data["offset"]
+                if type(offset) is not int or not 0 <= offset < len(text):
+                    raise ValueError("原回调分段位置无效")
+                end = min(len(text), offset + 256 * 1024)
+                if end == len(text):
+                    del self.outgoing_replies[data["reply"]]
+                return {"part": text[offset:end], "next": end if end < len(text) else None}
             if path == "/ready":
                 self.ready.set()
             elif (
@@ -1388,6 +1419,7 @@ class _Actor:
             self.finished = False
             self.agent_offers = {}
             self.step = WireStep(handle.tools)
+            self.outgoing_replies.clear()
             self.continuation_retry = (
                 (self.receipt_revision, handle.request_digest, handle.native_stream_limit,
                  handle.reservation.get("reservation_id"))
@@ -1407,7 +1439,9 @@ class _Actor:
                 ):
                     raise RuntimeError("原生事件流长时间无响应")
                 if self.dead.is_set() and not self.frame_batch:
-                    raise self.failure or RuntimeError("原生事件流已中断")
+                    if self.failure is None:
+                        self.abort(RuntimeError("原生事件流已中断"), stage="process_exit")
+                    raise self.failure
                 batch, self.frame_batch = self.frame_batch, []
                 finished = self.finished
                 self.changed.notify_all()
@@ -1505,10 +1539,12 @@ def _native_receipt_fallback(body, reservation, native_limit, *, cache_ttl=None)
     return None
 
 
-def _receipt_retry(body, reservation, previous, native_limit, *, cache_ttl=None):
+def _receipt_retry(body, reservation, previous, native_limit, *, cache_ttl=None, history_fallback=False):
     if (_receipt_request(body, reservation, cache_ttl=cache_ttl, previous=previous) == previous
             or _native_receipt_fallback(body, reservation, native_limit, cache_ttl=cache_ttl) == previous):
         return previous
+    if history_fallback:
+        raise InputRejection("tool_history_changed")
     raise ValueError("已提交的工具结果或模型参数与重试不符")
 
 
@@ -1583,11 +1619,16 @@ class _Reserved:
         elif not is_native and actor.direct is not None and actor.cold_history is not None:
             if (choice := self.direct_options.get("tool_choice")) and choice["type"] == "tool":
                 self.direct_options["tool_choice"] = {**choice, "name": MCP_PREFIX + choice["name"]}
-            # 终端会移除错误回执里的图片；仅这些需原位发送的输入使用冻结的业务消息。
+            # 附带文字和图像属于同一次续轮，完整冻结消息可避免终端只回填工具结果。
             messages = body["messages"]
+            offered = next((index for index in range(len(messages) - 1, -1, -1)
+                            if messages[index]["role"] == "assistant"), -1)
+            receipt_input = kind == "continuation" and any(
+                block["type"] != "tool_result" for row in messages[offered + 1:] for block in _blocks(row)
+            )
             if "cache_control" in self.direct_options:
                 self.direct_options["cache_control"] = json.loads(raw)["cache_control"]
-            if (actor.cold_history.projected_messages or actor.fork_results or current_cache_markers(messages) or any(row["role"] == "system" for row in messages)
+            if (receipt_input or actor.cold_history.projected_messages or actor.fork_results or current_cache_markers(messages) or any(row["role"] == "system" for row in messages)
                     or messages[-1]["role"] == "assistant"
                     or any(b["type"] == "tool_result" and b.get("is_error") and tool_result_has_images(b)
                            for row in messages for b in _blocks(row))):
@@ -2360,11 +2401,6 @@ class SessionDriver:
         elif not side_query and (returned or reservation["continuation_only"]):
             if not returned:
                 raise ValueError("缺少原轮工具结果")
-            tool_results_only = all(
-                row["role"] == "user" and isinstance(row["content"], list) and row["content"]
-                and all(block["type"] == "tool_result" for block in row["content"])
-                for row in messages[offered + 1:]
-            )
             request = _receipt_request(body, reservation)
             active_request, active_ttl = request, native_cache_ttl
             fallback_scope, fallback_request = None, None
@@ -2419,6 +2455,9 @@ class SessionDriver:
                         or actor.expected is None
                         or actor.claim is not None
                     ):
+                        if can_import:
+                            # 原样重试及原生降额回退已在上方合流，其余独立输入由完整历史路径承接。
+                            raise InputRejection("tool_history_changed")
                         raise ValueError("原会话未准备接收该工具结果")
                     try:
                         answers = tool_receipts(messages, actor.history, actor.expected, input_format=input_format)
@@ -2427,7 +2466,7 @@ class SessionDriver:
                             raise InputRejection("tool_history_changed") from None
                         raise
                     if actor.cold_history is not None and actor.cold_history.native_cc and not is_native:
-                        raise InputRejection("unsupported_parameter")
+                        raise InputRejection("tool_history_changed" if can_import else "unsupported_parameter")
                     if actor.cold_history is not None and not actor.cold_history.native_cc:
                         prompt_index = len(actor.cold_history.history) + 1
                         system_policy = actor.cold_history.system_policy
@@ -2442,8 +2481,8 @@ class SessionDriver:
                             signed_models=dict(actor.cold_history.recovered_models),
                             direct_options=direct_options,
                         )
-                        if not native_body_policy or not actor.cold_history.matches_receipt_plan(plan) or not tool_results_only:
-                            raise InputRejection("unsupported_parameter")
+                        if not native_body_policy or not actor.cold_history.matches_receipt_plan(plan):
+                            raise InputRejection("tool_history_changed" if can_import else "unsupported_parameter")
                         requires_recovery = any(tool_result_has_images(answer) or tool_result_is_empty(answer)
                                                 for answer in answers.values())
                         # 文本数组和外层断点仅在整轮可恢复时切换。签名缺少来源时仍交回活跃进程。
@@ -2458,7 +2497,7 @@ class SessionDriver:
                             retire_for_recovery = actor
                     if retire_for_recovery is None:
                         if direct_options and actor.cold_history is None:
-                            raise InputRejection("unsupported_parameter")
+                            raise InputRejection("tool_history_changed" if can_import else "unsupported_parameter")
                         handle = _Reserved(actor, "continuation", history, answers, body, stream, frozen, reservation,
                                            active_request, input_observation=input_observation,
                                            direct_options=direct_options)
@@ -2477,18 +2516,19 @@ class SessionDriver:
                     raise
                 if native_checkpoint is None and prior_request is not None:
                     native_limit = self.checkpoints.interrupted_tool_limit(actor_key, revision)
-                    request = _receipt_retry(body, reservation, prior_request, native_limit)
+                    request = _receipt_retry(body, reservation, prior_request, native_limit, history_fallback=can_import)
 
         system_policy = reservation.get("client_system_prompt_policy", "append")
         if native_checkpoint is not None:
-            if not native_history_allowed or not tool_results_only:
+            if not native_history_allowed:
                 raise InputRejection("unsupported_parameter")
             boundary = dict(native_checkpoint)
             signed_tool_models = boundary.pop("signed_tool_models", {})
             cold = ColdHistory.from_receipt_boundary(body, boundary, direct_options=direct_options)
             if cold is None:
-                raise InputRejection("unsupported_parameter")
-            request = (_receipt_retry(body, reservation, prior_request, None, cache_ttl=cold.cache_ttl)
+                raise InputRejection("tool_history_changed" if can_import else "unsupported_parameter")
+            request = (_receipt_retry(body, reservation, prior_request, None, cache_ttl=cold.cache_ttl,
+                                      history_fallback=can_import)
                        if prior_request is not None else _receipt_request(body, reservation, cache_ttl=cold.cache_ttl))
             recovery_history = cold.resume_receipts(messages, signed_tool_models=signed_tool_models)
             if recovery_history is None:

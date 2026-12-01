@@ -2059,11 +2059,6 @@ impl GatewayService {
             && has_billing
             && runtime_transport::tui_cli_format(&native_header_map) == Some("claude_code");
         let ordinary_fork = client_type != ClientType::ClaudeCode && !has_billing;
-        let asks_again = if native_receipt {
-            tui_tool_history::agent_receipt_question(&body_map)
-        } else {
-            tui_tool_history::has_fork_instruction(&body_map)
-        };
         let fork = if (native_receipt || ordinary_fork)
             && let (Some(key), Some(token), Some(session)) =
                 (reconnect_key.as_ref(), api_token, original_session)
@@ -2086,7 +2081,7 @@ impl GatewayService {
                 session,
                 &body_map,
                 key,
-                asks_again,
+                false,
             )
             .await?
         } else {
@@ -2489,7 +2484,7 @@ impl GatewayService {
                 } else {
                     None
                 };
-                let checking_recovery = recovery.is_some();
+                let mut checking_recovery = recovery.is_some();
                 let (mut binding, mut turn, draining) = route
                     .begin_v2(
                         &self.account_svc,
@@ -2563,7 +2558,6 @@ impl GatewayService {
                     })
                 ) && owned_tool_group
                     && !draining
-                    && !checking_recovery
                     && let (Some(session), Some(key), Some(original)) =
                         (original_session, reconnect_key.as_ref(), turn.as_ref())
                     && original.owns_continuation()
@@ -2589,6 +2583,7 @@ impl GatewayService {
                         .await
                         .inspect_err(reject_classifier)?;
                     owned_tool_group = false;
+                    checking_recovery = false;
                     prepared = runtime_transport::prepare_tui(
                         sender,
                         principal.id,
@@ -2831,6 +2826,7 @@ impl GatewayService {
                             runtime_transport::TUI_SEND_CLAIM,
                             runtime_transport::TUI_SUBMISSION_LEDGER,
                             runtime_transport::TUI_WORKSPACE_BIND,
+                            "tui_session_before_model",
                         ],
                     )
                 })
@@ -2843,6 +2839,7 @@ impl GatewayService {
                     Some(
                         runtime_transport::TUI_SUBMISSION_LEDGER
                             | runtime_transport::TUI_WORKSPACE_BIND
+                            | "tui_session_before_model"
                     )
                 ) || (!fixture
                     && runtime_transport::tui_cli_input_rejected(&response));
