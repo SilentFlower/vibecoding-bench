@@ -1,0 +1,393 @@
+{
+  "models_submitted": 0,
+  "proofs": [
+    {
+      "binary": "/tmp/flower2api-v1-runtime.gGCrhyhw/ccrb-runtime",
+      "version": "2.1.293",
+      "raw_input_protocol": 1,
+      "launcher_sha256": "11b466e18b5070812d8ac6fc2ac155a0c4fa3e6ce0efb49384d1acea3f3cabd4",
+      "launcher_bytes": 27392144,
+      "image_sha256": "32c4b0903ebe32100ff2350f32949470c58f73ad8aa63b8671048597b939094c",
+      "image_bytes": 112852152,
+      "ready_pid_matches": true
+    },
+    {
+      "binary": "/var/tmp/flower-v2-candidate-478f61d4.JwKFT4WD/assets/ccrb-runtime",
+      "version": "2.1.293",
+      "raw_input_protocol": 1,
+      "launcher_sha256": "017ec892b9dfbf08bf4cb2e5bf59048cb41a0ecfc21b1ad518751a23a911b9b7",
+      "launcher_bytes": 27392144,
+      "image_sha256": "eec33dc1466f4180f0448b2524c67b10656764603592aad73e26b0389d3c26eb",
+      "image_bytes": 112852152,
+      "ready_pid_matches": true
+    }
+  ],
+  "agy": {
+    "models_submitted": 0,
+    "proofs": [
+      {
+        "source_sha256": "39816d49d5ab92229952987225c23ea3fed7580699dcb4a444e0388e0ac1ce43",
+        "source_bytes": 265700040,
+        "source_version": "1.5.9",
+        "observer_ready": true,
+        "native_exit_code": 0,
+        "image_pool_sha256": "39816d49d5ab92229952987225c23ea3fed7580699dcb4a444e0388e0ac1ce43",
+        "version_stdout": "1.5.9",
+        "network_isolated": true
+      },
+      {
+        "source_sha256": "eaf017b001e62154d01a2a35d88215edb3d4891a90f6ebb4bc169c00a52ba746",
+        "source_bytes": 265700079,
+        "source_version": "1.5.9",
+        "observer_ready": true,
+        "native_exit_code": 0,
+        "image_pool_sha256": "eaf017b001e62154d01a2a35d88215edb3d4891a90f6ebb4bc169c00a52ba746",
+        "version_stdout": "1.5.9",
+        "network_isolated": true
+      }
+    ]
+  },
+  "regression_proofs": {
+    "CHK-001": {
+      "installer_exit": 0,
+      "receipt_mode": "0o600",
+      "sender_uid": 1001,
+      "sender_exit": 1,
+      "sender_error": "ValueError: 账号交互 CLI 缺少可读的受管安装回执"
+    },
+    "CHK-002": {
+      "original": "86214190ef45b07eb1c67ab61aa552cb5fc67a5c4550f64b2e6e8973505a0bd5",
+      "replacement": "cd28134b9b3273e63a90d1491f79b17953cfee4310f13521d7ce1694deae24c2",
+      "new_session_opens": true,
+      "old_selection_preserved": true,
+      "old_session_resumes": false,
+      "error": "原会话的 CLI 安装身份已变化，请恢复对应制品",
+      "original_program_still_available": false
+    },
+    "CHK-004": [
+      {
+        "mode": "legacy",
+        "status": 503,
+        "body": {
+          "error": "service unavailable: AGY账号执行进程暂不可用"
+        }
+      },
+      {
+        "mode": "registered",
+        "status": 200,
+        "body": {
+          "account_id": 17,
+          "environment_id": "synthetic-env",
+          "generation": 2,
+          "max_workers": 1
+        }
+      },
+      {
+        "mode": "wrong-identity",
+        "status": 503,
+        "body": {
+          "error": "service unavailable: AGY账号执行进程暂不可用"
+        }
+      }
+    ]
+  },
+  "repair_recheck": {
+    "findings": [
+      "CHK-001",
+      "CHK-002",
+      "CHK-004"
+    ],
+    "independent": {
+      "results": {
+        "CHK-001": {
+          "passed": true,
+          "actual": {
+            "installer_exit": 0,
+            "receipt_mode": "0o644",
+            "sender_uid": 1001,
+            "sender_exit": 0,
+            "sender_error": ""
+          },
+          "script_sha256": "2e989b6b3b170f0d3c37c79e0796a3aa26aed47159c4d14585291d481e285f21"
+        },
+        "CHK-002": {
+          "passed": true,
+          "actual": {
+            "original": "86214190ef45b07eb1c67ab61aa552cb5fc67a5c4550f64b2e6e8973505a0bd5",
+            "replacement": "cd28134b9b3273e63a90d1491f79b17953cfee4310f13521d7ce1694deae24c2",
+            "new_session_opens": true,
+            "old_selection_preserved": true,
+            "old_session_resumes": true,
+            "original_program_still_available": true
+          },
+          "script_sha256": "4b23f67d8c9377edd1b8179deb9d02a3bba794d9e2f1ba6e921b6e5c830a1334"
+        },
+        "CHK-004": {
+          "passed": true,
+          "actual": [
+            {
+              "mode": "legacy",
+              "status": 200,
+              "body": {
+                "account_id": 17,
+                "environment_id": "synthetic-env",
+                "generation": 2,
+                "max_workers": 1
+              }
+            },
+            {
+              "mode": "registered",
+              "status": 200,
+              "body": {
+                "account_id": 17,
+                "environment_id": "synthetic-env",
+                "generation": 2,
+                "max_workers": 1
+              }
+            },
+            {
+              "mode": "wrong-identity",
+              "status": 503,
+              "body": {
+                "error": "service unavailable: AGY账号执行进程暂不可用"
+              }
+            }
+          ],
+          "script_sha256": "cd84fb539a98853bc773c0f4862bf9dfe0382e41e68af27ac428b6b790a31f09"
+        }
+      },
+      "inputs": {
+        "images/account/cli-version.sh": "5ae969b90f1cc4ed7cd8d3c0e54cd2aacea5445da42f9f92b220b64df613bf12",
+        "images/account/tui_sender_launch.py": "c8084db181e74d6ce0e5621f37f57a894531035f4609f1fdbb1b996917e0e76c",
+        "services/orchestrator/account_runtime.py": "15f98701258c9973114bd1153b515d5856dc8c196392bc18e4f965473c314574",
+        "services/gateway/src/service/agy_runtime.rs": "03b46d5cf56330e7039cc09ed5bf3cd4c267fe96df46d5cad565dba210ecea54",
+        "services/gateway/target/debug/account-sender": "b0f2c886a9441b7a510846c2411e5ac9669fbbe0aa9c9d67bed4754f605a1ad6"
+      }
+    },
+    "handshake_extended": [
+      {
+        "mode": "legacy",
+        "status": 200,
+        "body": {
+          "account_id": 17,
+          "environment_id": "synthetic-env",
+          "generation": 2,
+          "max_workers": 1
+        }
+      },
+      {
+        "mode": "registered",
+        "status": 200,
+        "body": {
+          "account_id": 17,
+          "environment_id": "synthetic-env",
+          "generation": 2,
+          "max_workers": 1
+        }
+      },
+      {
+        "mode": "wrong-identity",
+        "status": 503,
+        "body": {
+          "error": "service unavailable: AGY账号执行进程暂不可用"
+        }
+      },
+      {
+        "mode": "null-identity",
+        "status": 503,
+        "body": {
+          "error": "service unavailable: AGY账号执行进程暂不可用"
+        }
+      },
+      {
+        "mode": "numeric-identity",
+        "status": 503,
+        "body": {
+          "error": "service unavailable: AGY账号执行进程暂不可用"
+        }
+      }
+    ],
+    "commands": [
+      {
+        "command": "PYTHONPATH=images/account:services/orchestrator .venv/bin/python -m unittest discover -s images/account -p test_tui*.py",
+        "exit": 0,
+        "tests": 94,
+        "log": "/tmp/runtime-admission-repair-account-tui.log"
+      },
+      {
+        "command": "PYTHONPATH=services/orchestrator:deploy/flower2api .venv/bin/python -m unittest test_account_runtime",
+        "exit": 0,
+        "tests": 135,
+        "log": "/tmp/runtime-admission-repair-account-runtime.log"
+      },
+      {
+        "command": "PYTHONPATH=services/orchestrator:deploy/flower2api .venv/bin/python -m unittest discover -s services/orchestrator -p test_tui*.py",
+        "exit": 0,
+        "tests": 41,
+        "log": "/tmp/runtime-admission-repair-orchestrator-tui.log"
+      },
+      {
+        "command": "PYTHONPATH=deploy/flower2api:services/orchestrator .venv/bin/python -m unittest test_storage_backup",
+        "exit": 0,
+        "tests": 15,
+        "log": "/tmp/runtime-admission-repair-backup.log"
+      },
+      {
+        "cwd": "services/gateway",
+        "command": "cargo build --locked --bin account-sender",
+        "exit": 0,
+        "log": "/tmp/runtime-admission-repair-build.log"
+      },
+      {
+        "cwd": "services/gateway",
+        "command": "cargo test --locked service::agy_runtime",
+        "exit": 0,
+        "tests": 1,
+        "log": "/tmp/runtime-admission-repair-agy-rust.log"
+      }
+    ],
+    "propagation": {
+      "essential_backup": "点号历史目录保留；同版本旧程序与冻结SHA通过实际独立恢复校验",
+      "maintenance": "storage_cleanup.CLI_PATH 不选择历史目录；当前去重不改原安装字节",
+      "node_snapshot": "cluster_backup.backup_node 使用完整数据备份；cluster_node_recovery 原样复制并核对清单",
+      "tls_criu": "本修复只改V2安装/会话选择与AGY ready可选字段，沿已有效配套及源码导出证据复用"
+    },
+    "model_submissions": 0,
+    "updated_at": "2026-11-30T16:54:37.223073+00:00"
+  },
+  "active_scope": "隔离发布候选的四项局部清理；旧原工作区验证及制品体系记录仅作历史依据",
+  "minimal_recheck": {
+    "product_files": {
+      "deploy/flower2api/manage.py": "5778f98587fb2eb7eb7083919a714270de1c399da975745dbd079a78094f81ef",
+      "services/orchestrator/native_sender.py": "59780b498cd214cb1ee98b2fc5637b8624d0fac17a5fb1677ae2d4dcdc9c73f3",
+      "services/orchestrator/cluster_deployment.py": "4648ea1663bb3d3486f5c08025415986d9e85276585034f020f5a1fbe273b64c",
+      "images/account/tui_sender_launch.py": "d98665db825dcb35b9e68f8f78ea91228590c132005deebcc20ae21c9269e630",
+      "images/account/cli-version.sh": "a4c1408814ae0a6030e718b0ef6e49991903e6d3d0324974ca0577a6e1737e49",
+      "services/orchestrator/account_runtime.py": "d7e3f6a404745e43175fd151bc209be28d1ae71ebbe1a7e838085370e8ec62bc",
+      "services/orchestrator/storage_assets.py": "d272e06c2e009ced0e46eea7c03d06726ff084cae25bbab10b607d9ae7e14c5e"
+    },
+    "independent": {
+      "directory": {
+        "normal_name": true,
+        "protected_roots_rejected": 4
+      },
+      "versions": {
+        "accepted_orders": [
+          "2.1.293",
+          "2.1.280,2.1.293",
+          "2.1.293,2.1.280"
+        ],
+        "unsupported_rejected": 3
+      },
+      "health": [
+        "extended-ok",
+        "protocol-rejected",
+        "node_key-rejected",
+        "deployment-rejected",
+        "release-rejected",
+        "state-rejected"
+      ],
+      "v2": {
+        "compatible_variants": [
+          {
+            "variant": "first",
+            "uid": 1001,
+            "status": "passed"
+          },
+          {
+            "variant": "second",
+            "uid": 1001,
+            "status": "passed"
+          }
+        ],
+        "corruption_rejected": true
+      }
+    },
+    "tests": {
+      "account_tui": 89,
+      "orchestrator_direct": 161,
+      "deploy_direct": 53
+    },
+    "rust_all_targets_check": 0,
+    "runtime_typecheck": 0,
+    "backup": "/tmp/runtime-admission-shrink-ue_url0q",
+    "inverse_record": "/tmp/runtime-admission-shrink-ue_url0q/applied-inverse.json",
+    "withdrawn_generated_header_references": 0
+  },
+  "release_candidate": {
+    "base": "b96e9cc35fa6b815b0ea7df47ff205a5b26937c1",
+    "version": "v1.50.7",
+    "metadata_preview": {
+      "schema_version": 1,
+      "version": "v1.50.7",
+      "changes": "- 允许独立数据目录使用普通名称。\n- 按版本集合识别运行能力，兼容标签顺序变化。\n- 节点健康回执允许附加字段，继续核对必要身份和状态。\n- V2 按已选 CLI 的既有安装回执核对程序摘要，兼容旧回执权限迁移。"
+    },
+    "tests": {
+      "account_tui": 199,
+      "orchestrator_direct": 162,
+      "deploy_direct": 53
+    },
+    "products": {
+      "deploy/flower2api/manage.py": "89fbe935c191c00bf9b4952566fc4b4f7b789a5779c9d1e497f2980e41b86d5d",
+      "services/orchestrator/native_sender.py": "d76958d0cdeab4ba1afab14dcf68f820a4d520bf642a1c2017e89d982991dd79",
+      "services/orchestrator/cluster_deployment.py": "f59fb55eac6468604c2d77fe7ce454022b63ddc3e594482eb53115195f11b07f",
+      "images/account/tui_sender_launch.py": "3d43135b93a828ff48667e610ea1fb9981717a42479f08b5e0e3eb1158925df2",
+      "images/account/cli-version.sh": "a4c1408814ae0a6030e718b0ef6e49991903e6d3d0324974ca0577a6e1737e49",
+      "services/orchestrator/account_runtime.py": "ce6c261d923a947f184a060f20bfc0aae576f7c21f51ea87b3c961d85b5c5a08",
+      "services/orchestrator/storage_assets.py": "d272e06c2e009ced0e46eea7c03d06726ff084cae25bbab10b607d9ae7e14c5e"
+    },
+    "independent_v2": {
+      "candidate": "/tmp/flower2api-minimal-release-n814p5fm/source",
+      "cases": [
+        {
+          "direct": false,
+          "selected": null,
+          "actual": "2.1.293",
+          "passed": true
+        },
+        {
+          "direct": true,
+          "selected": null,
+          "actual": "2.1.321",
+          "passed": true
+        },
+        {
+          "direct": true,
+          "selected": "2.1.293",
+          "actual": "2.1.293",
+          "passed": true
+        },
+        {
+          "version": "2.1.293",
+          "corruption_rejected": true
+        },
+        {
+          "version": "2.1.321",
+          "corruption_rejected": true
+        }
+      ]
+    },
+    "independent_other": {
+      "directory": {
+        "normal_name": true,
+        "protected_roots_rejected": 4
+      },
+      "versions": {
+        "accepted_orders": [
+          "2.1.293",
+          "2.1.280,2.1.293",
+          "2.1.293,2.1.280"
+        ],
+        "unsupported_rejected": 3
+      },
+      "health": [
+        "extended-ok",
+        "protocol-rejected",
+        "node_key-rejected",
+        "deployment-rejected",
+        "release-rejected",
+        "state-rejected"
+      ]
+    }
+  }
+}

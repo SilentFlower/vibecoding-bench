@@ -1,0 +1,43 @@
+{
+  "id": "runtime-artifact-admission",
+  "name": "runtime-artifact-admission",
+  "title": "清理四项局部误拦截",
+  "description": "仅清理数据目录名称、版本标签顺序、健康回执扩展及 V2 固定摘要四项误拦截，复用既有安装回执并保留真实身份、权限与完整性保护。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "platform",
+  "priority": "P2",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-11-30",
+  "completedAt": "2026-12-01",
+  "closeout": {
+    "status": "closed",
+    "closedAt": "2026-12-01T01:04:52Z",
+    "blockers": []
+  },
+  "branch": "flower2api",
+  "base_branch": "flower2api",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "11-30-runtime-admission-cleanup",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {},
+  "progress": {
+    "completedSteps": [
+      "四项最小清理及其余扩展的精确撤回",
+      "最新正式基线上的隔离移植与 414 项关联测试",
+      "独立实际入口复验及四项规范同步",
+      "已确认业务范围的精确提交与推送"
+    ],
+    "partialStep": null,
+    "nextStep": "提交已确认的任务记录，执行 v1.50.7 正式发布并核对发行签名与来源。",
+    "notes": "产品范围保持四项局部清理；发布沿已确认的完整版本说明与正式流程继续执行。",
+    "updatedAt": "2026-12-01T01:04:52Z"
+  }
+}
