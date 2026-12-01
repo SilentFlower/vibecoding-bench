@@ -91,8 +91,9 @@ class WorkflowTests(unittest.TestCase):
             prepare = next(i for i, step in enumerate(steps) if step.get('uses') == './.github/actions/flower2api-agy-artifact')
             build = next(i for i, step in enumerate(steps) if 'manage.py build' in step.get('run', ''))
             verify = next(i for i, step in enumerate(steps) if 'verify_agy_images.py' in step.get('run', ''))
-            delivery = next(i for i, step in enumerate(steps) if
-                ('candidate_artifacts.py export' if filename == 'v3-build.yml' else 'manage.py publish') in step.get('run', ''))
+            delivery = next(i for i, step in enumerate(steps) if (
+                step.get('uses') == 'actions/upload-artifact@v4' if filename == 'v3-build.yml'
+                else 'manage.py publish' in step.get('run', '')))
             self.assertLess(prepare, build)
             self.assertLess(build, verify)
             self.assertLess(verify, delivery)
@@ -103,41 +104,46 @@ class WorkflowTests(unittest.TestCase):
                 'deploy/flower2api/verify_agy_images.py --manifest releases/v3-local.json')
             self.assertNotIn('continue-on-error', steps[verify])
             if filename == 'v3-release.yml':
-                self.assertEqual("steps.candidate.outputs.reused != 'true'", steps[prepare]['if'])
-                self.assertEqual(steps[prepare]['if'], steps[verify].get('if'))
-            else:
+                self.assertNotIn('if', steps[prepare])
                 self.assertNotIn('if', steps[verify])
+            else:
+                self.assertEqual(steps[prepare]['if'], "github.event_name == 'workflow_dispatch'")
+                self.assertEqual(steps[prepare]['if'], steps[verify]['if'])
 
-    def test_candidate_reuse_keeps_trusted_build_and_manual_publish_boundaries(self) -> None:
-        """候选仅由受信构建导出，复用跳过重复构建但兼容与签名继续阻断。:return: None。"""
-        build = self.workflow('v3-build.yml')['jobs']['build']['steps']
-        export = next(step for step in build if 'candidate_artifacts.py export' in step.get('run', ''))
-        upload = next(step for step in build if step['name'] == '上传可信候选产物')
-        for step in (export, upload):
-            for expected in ('SilentFlower/vibecoding-bench', 'refs/heads/v3', 'refs/heads/flower2api',
-                    "github.event_name == 'push'", "github.event_name == 'workflow_dispatch'"):
-                self.assertIn(expected, step['if'])
-            self.assertNotIn('pull_request', step['if'])
-        self.assertEqual(upload['with']['compression-level'], '0')
-        self.assertEqual(upload['with']['retention-days'], '1')
-        release = self.workflow('v3-release.yml')['jobs']['release']
-        full_build = self.workflow('v3-release.yml')['on']['workflow_dispatch']['inputs']['full_build']
-        self.assertEqual(full_build['type'], 'boolean')
-        self.assertEqual(full_build['default'], 'false')
-        self.assertEqual(release['permissions']['actions'], 'read')
+    def test_automatic_checks_and_manual_build_have_separate_steps(self) -> None:
+        """日常事件执行代码检查，镜像和清单步骤只由手动构建执行。@return 无。"""
+        steps = self.workflow('v3-build.yml')['jobs']['build']['steps']
+        validation = next(i for i, step in enumerate(steps) if 'verify_release_tests.py' in step.get('run', ''))
+        for step in steps[:validation + 1]:
+            self.assertNotIn('if', step)
+        for step in steps[validation + 1:]:
+            self.assertIn("github.event_name == 'workflow_dispatch'", step['if'])
+        commands = '\n'.join(step.get('run', '') for step in steps)
+        self.assertNotIn('verify_database_compatibility.py', commands)
+        self.assertEqual(sum('manage.py build' in step.get('run', '') for step in steps), 1)
+        artifact, = [step for step in steps if step.get('uses') == 'actions/upload-artifact@v4']
+        self.assertEqual(artifact['with']['path'], 'releases/v3-local.json')
+
+    def test_release_runs_one_complete_build_without_candidate_exchange(self) -> None:
+        """正式发布按单一路径构建、验收和演练，诊断附件只保存清单。@return 无。"""
+        value = self.workflow('v3-release.yml')
+        self.assertEqual(set(value['on']['workflow_dispatch']['inputs']), {'publish', 'kernel_source_sha'})
+        release = value['jobs']['release']
+        self.assertEqual(release['permissions'], {'contents': 'write', 'packages': 'write'})
         steps = release['steps']
-        candidate = next(step for step in steps if step.get('id') == 'candidate')
-        self.assertEqual(candidate['if'], 'inputs.full_build != true')
-        self.assertNotIn('continue-on-error', candidate)
+        self.assertEqual(sum('manage.py build' in step.get('run', '') for step in steps), 1)
         for step in steps:
-            run = step.get('run', '')
-            if 'verify_release_tests.py' in run or 'manage.py build' in run:
-                self.assertEqual(step['if'], "steps.candidate.outputs.reused != 'true'")
-                self.assertLess(steps.index(candidate), steps.index(step))
-            if 'verify_database_compatibility.py' in run or 'manage.py publish' in run or run.endswith('publish_system_release.py'):
+            if step.get('id') != 'flower2api-cache' and step['name'] != '记录缓存准备回退':
                 self.assertNotIn('if', step)
+            self.assertNotIn('candidate', str(step))
+            self.assertNotIn('--reuse', step.get('run', ''))
         diagnostic = next(step for step in steps if step.get('uses') == 'actions/upload-artifact@v4')
         self.assertNotIn('v3-images.tar.gz', diagnostic['with']['path'])
+        for filename in ('v3-build.yml', 'v3-release.yml'):
+            for step in self.workflow(filename)['jobs']['build' if filename == 'v3-build.yml' else 'release']['steps']:
+                if 'run' in step:
+                    checked = subprocess.run(['bash', '-n'], input=step['run'], capture_output=True, text=True)
+                    self.assertEqual(checked.returncode, 0, checked.stderr)
 
     def test_legacy_main_publish_is_manual(self) -> None:
         """历史入口保留明确退役说明，写权限和镜像发布步骤归零。@return None。"""

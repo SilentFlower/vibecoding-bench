@@ -890,7 +890,8 @@ class _Actor:
                 native=native, cc_fork_scope=getattr(self.claim, "cc_fork_scope", None),
                 cli_version=self.cli_version if self.direct else None,
                 agent_scope=(self.identity[:6] if self.reservation.get("agent_hint") else self.identity[:5])
-                if plan is not None and plan.native_cc and not self.reservation.get("agent_summary") else None,
+                if plan is not None and not self.reservation.get("agent_summary") and (
+                    plan.native_cc or self.driver.direct_mode and self.reservation.get("receipt_fork_session_protocol")) else None,
             )
             tools = {block["name"] for block in self.expected if block["type"] == "tool_use"}
             native = plan is not None and plan.native_cc
@@ -2245,8 +2246,7 @@ class SessionDriver:
                       and (native_history_allowed or is_native and input_format == "claude_code"))
         public_history = can_import and not reservation["continuation_only"]
         history_branch = bool(returned and not side_query and public_history)
-        if (returned and is_native and input_format == "claude_code"
-                and not side_query and self.managed_oauth and reservation.get("receipt_fork_session_protocol") is True):
+        if returned and not side_query and can_import:
             previous = history_digest(messages[:offered])
             receipt_question = history_branch or (not reservation["continuation_only"]
                                                    and _receipt_question(messages[offered + 1:]))
@@ -2546,6 +2546,13 @@ class SessionDriver:
                     if child_text.endswith("\n"):
                         prompts.append(sha256(child_text[:-1].encode()).digest())
             if independent_child and not needs_offer:
+                actor_key = (*session_scope, "client-history", uuid4().hex)
+                fork_actor = True
+            if (public_history and cold is not None and not returned and not side_query and agent_hint is None
+                    and checkpoint is None and not fork_actor and (actor_key in self.sessions
+                        or any(waiting.actor_key == actor_key for waiting in self.waiters)
+                        or self.checkpoints.find(actor_key, for_fork=True) is not None)):
+                # 旧工具组继续使用原身份；新问题的 send/discard 和新工具登记只写自己的分支。
                 actor_key = (*session_scope, "client-history", uuid4().hex)
                 fork_actor = True
             offer = None

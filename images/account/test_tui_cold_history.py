@@ -1241,4 +1241,32 @@ class ColdHistoryTests(TestCase):
         self.assertEqual(ColdHistory.from_receipt_boundary(body, plan.receipt_boundary()), plan)
         body["messages"][-1]["content"] = [{**picture, "cache_control": marker}]
         self.assertFalse(plan.matches_history_cache_markers(body))
-        self.assertIsNone(ColdHistory.from_request(body))
+        self.assertEqual(ColdHistory.from_request(body).submitted_blocks(), body["messages"][-1]["content"])
+
+    def test_image_cache_markers_survive_current_history_and_tool_content(self):
+        """图片断点在当前、历史和工具结果中保留原表示，非法标记继续拒绝。@return 无。"""
+        picture = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG_DATA}}
+        for marker in (None, {"type": "ephemeral"}, {"type": "ephemeral", "ttl": "5m"},
+                       {"type": "ephemeral", "ttl": "1h"}):
+            with self.subTest(marker=marker):
+                image = picture if marker is None else {**picture, "cache_control": marker}
+                body = {**self.body, "messages": [{"role": "user", "content": [image]}]}
+                plan = ColdHistory.from_request(body)
+                self.assertEqual(plan.submitted_blocks(), [image])
+                self.assertEqual(ColdHistory.from_receipt_boundary(body, plan.receipt_boundary()), plan)
+                history = deepcopy(self.body)
+                history["messages"][0]["content"] = [image]
+                history["messages"][2]["content"][0]["content"] = [image]
+                imported = ColdHistory.from_request(history)
+                self.assertEqual(imported.history, history["messages"][:-1])
+                self.assertTrue(imported.matches_history_cache_markers(history))
+                self.assertTrue(imported.matches_history_tool_images(history))
+                if marker is not None:
+                    changed = deepcopy(history)
+                    del changed["messages"][2]["content"][0]["content"][0]["cache_control"]
+                    self.assertFalse(imported.matches_history_cache_markers(changed))
+        for marker in (None, {}, {"type": "other"}, {"type": "ephemeral", "ttl": "unsupported"},
+                       {"type": "ephemeral", "scope": "global"}):
+            with self.subTest(invalid=marker):
+                body = {**self.body, "messages": [{"role": "user", "content": [{**picture, "cache_control": marker}]}]}
+                self.assertIsNone(ColdHistory.from_request(body))

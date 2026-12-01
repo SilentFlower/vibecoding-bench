@@ -35,6 +35,7 @@ from zlib import compress, crc32, decompress
 from fixtures.native_model_send.agent_progress import model_reply as agent_progress_model_reply, verify_agent_progress
 from fixtures.native_model_send.direct_egress_identity import model_body_identity
 from fixtures.native_model_send.fixture_tunnel import _relay
+from fixtures.native_model_send.image_cache import FOLLOWUP_QUESTION
 from fixtures.native_model_send.stock_messages import (
     POLICIES as STOCK_POLICIES,
     model_reply as stock_model_reply,
@@ -376,7 +377,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
            current_text_blocks=False, signed_tool_history=False, signed_tool_response=None, split_history_tools=False,
            v1_runtime=None, v1_ignore_rollback=None,
            parallel_tools=False, reconnect_tool_stream=False, interrupted_tool_stream=None,
-           current_images=False, current_image_ending="text",
+           current_images=False, current_image_ending="text", image_cache_contract=False,
            auto_tool_choice=None, receipt_auto_tool_choice=None, auto_tool_direct_text=False, prior_auto_source=None,
            adaptive_thinking_model=None, adaptive_thinking_display="updates", thinking_display_model=None,
            fixed_thinking_model=None, fixed_thinking_display="updates",
@@ -448,6 +449,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
     @param model_connection_contract 可选，验证模型连接复用、模型端关闭或 sender 重启后的连接归属。
     @param external_signed_history 外部签名基线，或带独立模型响应及来源字段的对照。
     @param bound_signed_history 原生主档的签名来源及新工具的热续轮或重启恢复。
+    @param image_cache_contract 是否运行图片缓存标记的公开协议回归。
     @param current_images 是否用本轮原生图文替换纯文本问题。
     @param current_image_ending 本轮九块图文以文字或图片结尾。
     @param auto_tool_choice 原请求中自动选择的字段形状。
@@ -581,7 +583,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                     response_json(self, {"error": "invalid_grant"}, status=400)
                 return
             accepted_path = (self.path == "/v1/messages"
-                             or ((v1_runtime is not None or ignore_system_prompt or direct_versions)
+                             or ((v1_runtime is not None or ignore_system_prompt or direct_versions or image_cache_contract)
                                  and self.path == "/v1/messages?beta=true"))
             bearer = self.headers.get("Authorization")
             if not accepted_path or bearer != "Bearer " + expected_token:
@@ -750,6 +752,12 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                         signature=signed["signature"],
                         message_id="msg_bound_signed_fork" if bound_signed_history == "fork" else "msg_cold_tool",
                     )
+            elif image_cache_contract and any(b.get('text') == FOLLOWUP_QUESTION
+                                              for row in body['messages'] for b in blocks(row)):
+                wire = (message_sse({'type': 'text', 'text': FINAL}, 'end_turn', 'msg_history_followup')
+                        if find_blocks(body, 'tool_use_id', SECOND_ID) else fixture_tool_sse(
+                            {'type': 'tool_use', 'id': SECOND_ID, 'name': tool['name'], 'input': ARGS},
+                            with_signature=False))
             elif not results and tool and not restart and (v1_runtime is None or ignore_system_prompt):
                 content = {"type": "tool_use", "id": NEW_ID, "name": tool["name"], "input": ARGS}
                 second = None
@@ -1186,6 +1194,11 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                "request_backend_revision": account["request_backend_revision"]})
         token, foreign = (manage("POST", "tokens", {"name": name, "allowed_accounts": str(identifier)})["token"]
                           for name in ("cold-history-owner", "cold-history-foreign"))
+        if image_cache_contract:
+            from fixtures.native_model_send.image_cache import verify_image_cache
+
+            return verify_image_cache(manage, token, received, account=identifier, model=MODEL, tool=TOOL,
+                                      image=fixture_image_blocks(all_formats=False)[0])
         if direct_versions:
             from verify_tui_cli_selection import check
             def cold_sender():
@@ -6456,6 +6469,7 @@ def main():
     parser.add_argument("--shared-state", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--current-text-blocks", action="store_true")
     parser.add_argument("--current-images", action="store_true")
+    parser.add_argument("--image-cache-contract", action="store_true", help="核对普通/官方图片断点、工具中途追加及后续历史")
     parser.add_argument("--current-image-ending", choices=("text", "image"), default="text")
     parser.add_argument("--history-cache-markers", action="store_true")
     parser.add_argument("--history-cache-ttl", choices=("5m", "1h"))
@@ -6686,7 +6700,7 @@ def main():
         if sha256(args.v1_ignore_rollback[1].read_bytes()).hexdigest() != PREVIOUS_V1_RUNTIME_SHA256:
             parser.error("上一发行 V1 启动器摘要不符")
     stock_policy = ignore_rollback = None
-    if (args.ignore_system_prompt or args.direct_versions) and args.v1_runtime is None:
+    if (args.ignore_system_prompt or args.direct_versions or args.image_cache_contract) and args.v1_runtime is None:
         from verify_tui_installed_direct_stock import install_stock_policy
 
         # V2 本场景使用受管直发，固定 CLI 按生产策略向本地 HTTPS 模型请求。
@@ -6733,7 +6747,7 @@ def main():
                        parallel_tools=args.parallel_new_tools is not None,
                        reconnect_tool_stream=args.reconnect_tool_stream, slow_tool_stream=args.slow_tool_stream,
                        interrupted_tool_stream=args.interrupted_tool_stream,
-                       current_images=args.current_images,
+                       current_images=args.current_images, image_cache_contract=args.image_cache_contract,
                        cancel_and_change_question=args.cancel_and_change_question,
                        cancel_before_response_headers=args.cancel_before_response_headers,
                        current_image_ending=args.current_image_ending,

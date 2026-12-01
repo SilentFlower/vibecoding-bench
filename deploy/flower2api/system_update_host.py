@@ -268,9 +268,6 @@ class HostDeployment:
         :param original_control: 本次操作冻结的原已安装控制镜像。
         :return: 已完成发行材料和镜像内制品校验的角色镜像 ID。
         """
-        needed = sum(entry['unpacked_bytes'] for entry in selection.values()) + release['bundle']['size'] + 512 * 1024 ** 2
-        if shutil.disk_usage(self.data).free < needed:
-            raise ValueError('磁盘空间不足以保留当前及恢复制品')
         paired_kernel = self._verify_build_manifests(release, folder, download=True)
         existing = self.verify_images(selection, require_local=False)
         progress = None
@@ -540,6 +537,10 @@ class HostDeployment:
         if not destination.exists():
             temporary = folder / (bundle['name'] + '.partial')
             temporary.unlink(missing_ok=True)
+            # 仅为实际新增的离线文件预留空间；Docker 自行处理共享层和镜像存储的容量。
+            available = shutil.disk_usage(folder).free
+            if available < bundle['size']:
+                raise ValueError(f'离线镜像包缓存空间不足：需要 {bundle["size"]} 字节，可用 {available} 字节')
             opener = build_opener(ProxyHandler({}), ReleaseRedirect())
             request = Request(f'{DOWNLOAD_ROOT}/{release["release"]}/{bundle["name"]}', headers={'User-Agent': 'vibebench-system-updater/1'})
             digest, total, deadline = hashlib.sha256(), 0, time.monotonic() + 1800

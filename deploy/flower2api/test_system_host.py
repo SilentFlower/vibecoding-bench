@@ -9,6 +9,7 @@ import unittest
 import uuid
 import gc
 import gzip
+import errno
 import hashlib
 import io
 import os
@@ -18,6 +19,7 @@ from http.client import RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import UnixStreamServer
 from threading import Barrier, Event, Thread
+from types import SimpleNamespace
 from contextlib import closing
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -156,7 +158,8 @@ class DownloadProgressTests(unittest.TestCase):
                         patch('system_update_host.load_bundle') as load:
                     host._load_release_bundle(release, root, report)
                     self.assertEqual(content, (root / 'images.tar.gz').read_bytes())
-                    host._load_release_bundle(release, root, report)
+                    with patch('system_update_host.shutil.disk_usage', side_effect=AssertionError('缓存命中无需新增空间')):
+                        host._load_release_bundle(release, root, report)
                     self.assertEqual(2, load.call_count)
             finally:
                 server.shutdown()
@@ -166,6 +169,82 @@ class DownloadProgressTests(unittest.TestCase):
         self.assertEqual(('loading', len(content)), (results[-2]['state'], results[-2]['downloaded_bytes']))
         self.assertEqual(('cached', 0, None),
             (results[-1]['state'], results[-1]['downloaded_bytes'], results[-1]['total_bytes']))
+
+    def test_bundle_checks_cache_filesystem_after_partial_cleanup(self) -> None:
+        """新包按缓存目录实际空间拒绝下载，先清理旧 partial 释放占用。@return 无。"""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            cache = root / 'cache'
+            cache.mkdir()
+            partial = cache / 'images.tar.gz.partial'
+            partial.write_bytes('旧下载'.encode())
+            host = HostDeployment({'state_root': folder, 'data_root': folder,
+                'env_file': str(root / 'v3.env'), 'deployment': 'synthetic'})
+            release = {'build_manifests': {role: {'name': 'build.json'} for role in ('control', 'account')},
+                'bundle': {'name': 'images.tar.gz', 'size': 30}}
+
+            def available(path):
+                self.assertEqual(path, cache)
+                self.assertFalse(partial.exists())
+                return SimpleNamespace(free=29)
+
+            with patch('system_update_host.shutil.disk_usage', side_effect=available), \
+                    patch('system_update_host.build_opener') as network, patch('system_update_host.load_bundle') as load:
+                with self.assertRaisesRegex(ValueError, '离线镜像包缓存空间不足：需要 30 字节，可用 29 字节'):
+                    host._load_release_bundle(release, cache, lambda _: None)
+                network.assert_not_called()
+                load.assert_not_called()
+
+    def test_bundle_write_failure_cleans_partial_and_preserves_error(self) -> None:
+        """预检后写满仍传播实际容量错误，并清理本次下载。@return 无。"""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            host = HostDeployment({'state_root': folder, 'data_root': folder,
+                'env_file': str(root / 'v3.env'), 'deployment': 'synthetic'})
+            content = '合成包'.encode()
+            release = {'release': 'fixture', 'build_manifests': {role: {'name': 'build.json'} for role in ('control', 'account')},
+                'bundle': {'name': 'images.tar.gz', 'size': len(content), 'sha256': hashlib.sha256(content).hexdigest()}}
+            response = io.BytesIO(content)
+            with patch('system_update_host.build_opener') as opener, patch('system_update_host.load_bundle') as load, \
+                    patch('system_update_host.os.fsync', side_effect=OSError(errno.ENOSPC, '合成磁盘写满')):
+                opener.return_value.open.return_value = response
+                with self.assertRaises(OSError) as failure:
+                    host._load_release_bundle(release, root, lambda _: None)
+                self.assertEqual(failure.exception.errno, errno.ENOSPC)
+                load.assert_not_called()
+            self.assertFalse((root / 'images.tar.gz.partial').exists())
+            self.assertFalse((root / 'images.tar.gz').exists())
+
+    def test_preparation_reuses_local_images_and_pulls_only_missing_role(self) -> None:
+        """完整缓存及部分缓存都按实际缺失处理，签名全量体积不阻断准备。@return 无。"""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            host = HostDeployment({'state_root': folder, 'data_root': folder,
+                'env_file': str(root / 'v3.env'), 'deployment': 'synthetic'})
+            selection = {role: {'reference': 'fixture/' + role + ':v2', 'registry_digest': 'sha256:' + 'a' * 64,
+                'config_digest': 'sha256:' + 'b' * 64, 'unpacked_bytes': 10 ** 15} for role in ('control', 'account')}
+            images = {role: {'Id': 'synthetic-' + role} for role in ('control', 'account')}
+            for cached in (images, {'control': images['control']}):
+                with self.subTest(cached=list(cached)), \
+                        patch.object(host, '_verify_build_manifests', return_value=None), \
+                        patch.object(host, 'verify_images', side_effect=[cached, images]), \
+                        patch.object(host, '_project_library_binding', return_value=None), \
+                        patch.object(host, '_load_release_bundle') as fallback, \
+                        patch('system_update_host._check_local_reference'), \
+                        patch('system_update_host._local_image_matches', return_value=True), \
+                        patch('system_update_host.shutil.disk_usage', side_effect=AssertionError('镜像容量交由 Docker')), \
+                        patch('system_update_host.pull_image') as pull, \
+                        patch('system_update_host.docker', return_value=json.dumps([images['account']])) as engine, \
+                        patch.dict(os.environ, {'DOCKER_CONTEXT': '', 'DOCKER_HOST': 'unix:///fixture.sock'}):
+                    result = host.prepare({'bundle': {'size': 10 ** 15}, 'account': selection['account']}, selection, root)
+                    self.assertEqual(result, {role: image['Id'] for role, image in images.items()})
+                    fallback.assert_not_called()
+                    if len(cached) == 2:
+                        pull.assert_not_called()
+                        engine.assert_not_called()
+                    else:
+                        self.assertEqual(pull.call_count, 1)
+                        self.assertEqual(pull.call_args.args[2], 'account')
 
     def test_registry_failure_starts_bundle_with_its_own_byte_count(self) -> None:
         """两路并行拉取都收口后，一次性回退签名包。@return 无。"""

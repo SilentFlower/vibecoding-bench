@@ -77,6 +77,7 @@ CI 在安装依赖及执行验证前，使用 `actions/setup-python` 显式设�
 - 仅平台变化且账号内容摘要与仓库族均相同时，保留原账号镜像、三角色容器 ID、环境代次及原生布局。账号内容或仓库族变化时逐项重建原本运行的环境；原本停止或退休的环境保留状态。
 - 原生环境的升级重建使用目标镜像完整安装表；prepare_sender=False同时归一旧独立选择。带native-platform-managed标签的目标在升级完成前核对双版或历史单版登记、固定制品、发送器身份及代次。首笔请求沿已迁移布局发送，养号作业继续沿原活动保护。
 - 历史平台回退由新解析器先retire并将原生配置收口为兼容293根配置，目标旧生命周期随后按实际镜像能力重建；停止环境也收口文件且保持停止。历史选择读取为内置，迁移归属与租约合同见[平台内核迁移](../../orchestrator/backend/account-runtime-v3.md#scenario-请求内核随平台版本交付与历史迁移)。
+- 宿主准备先核对已有镜像，只拉缺失角色；Docker负责拉取/加载的实际存储容量错误。离线包缺失时先清理旧partial，再按签名包字节数核对缓存目录所在文件系统的可用空间，错误包含所需/可用字节；已有包继续原摘要与加载校验。准备在关闭门禁及停服前完成，下载失败清理partial。双库快照使用下方独立恢复空间合同。
 - 门禁 `admission.json` 固定 `schema_version`、`deployment`、`operation_id`、`epoch`、`phase`、`target_release`、`revision`、`created_at`；phase 为 `idle|blocked`。目录 0700、私有文件 0600，拒绝符号链接等不安全读取。接入后缺失或损坏门禁进入拒绝准入和对账路径。
 - 两端活动计数覆盖响应正文 EOF、错误及断连。批次排队等待属于待认领工作；有限分派事务和实际执行计入活动。维护期间保留待认领项，释放门禁或控制重启后继续调度。
 - 原工程或登录只能凭实际仍登记的有限作业续接。续接继续检查身份、时间窗口与配额；作业撤销后证明失效。
@@ -100,6 +101,7 @@ CI 在安装依赖及执行验证前，使用 `actions/setup-python` 显式设�
 | 维护期间新业务请求 | `503` 与 `Retry-After`；迟到原登录证明返回 `409` |
 | 签名错误、目录回放/过期、数据合同不兼容 | 准备/安装受阻，记录具体原因 |
 | 目录文件解码大小、Git blob 身份或签名不符 | 检查失败，保留上次已验证目录 |
+| 新离线包缓存空间不足，或Docker拉取/加载容量错误 | 准备失败并显示具体错误，原版继续运行；下载临时文件清理 |
 | 准备或排空期间已接受取消；已经进入切换 | 前者保持取消意图并收口；后者取消返回 `409` |
 | 未知进程、租约或角色归属 | 阻止切换，按实际阶段等待或进入 `reconcile` |
 | 首次接入遇到活动服务锁 | 拒绝提交；按 SOP 停止独立更新服务后重试原 finalize |
@@ -221,6 +223,7 @@ bench 默认使用 `/data/db.sqlite`，本地维护可显式传 `--database`。g
 - `test_database_definitions.py`：真实仓库入口通过；修改任一增量文件的后续DDL使扫描验收及data_contracts都失败；同名文件、业务依赖、未知步骤和缺失来源分别拒绝。历史发行已经登记的步骤须与发布附件逐字段一致。
 - 两库迁移测试：空库、旧库、重复执行、台账冲突、兼容新增；缺列/类型/主键异常拒绝登记。Python 增量事务失败保持数据与台账。
 - AGY集成回归覆盖bench4→5和gateway4→6、原账号/节点归属与历史台账保持、旧程序读写、重跑幂等及AGY开发版本2整库不变的受控拒绝。`test_system_workflow.test_frozen_updater_can_import_build_helpers`复制实际SOURCE_FILES并在仓库外导入全部三个助手，防止纯迁移模块漏包。
+- `test_system_host.DownloadProgressTests`：全镜像缓存不按全量体积预留，部分缓存只拉缺失角色；离线包命中直接验证加载，新增包按缓存文件系统检查所需字节，旧partial先清理，ENOSPC传播并清理下载文件。`test_system_updater.test_prepare_failure_keeps_current_and_gate_open`核对准备失败时原发行、开放门禁及切换前边界。
 - `test_system_database.py`、`test_system_migrations.py`：WAL、空间、损坏/外来快照、部分复制/替换恢复、保留轮换、同合同准入及开放后的数据保护。
 - `test_system_upgrade.py`：来源/服务归属、失败恢复、源码/策略/状态替换真实进程终止、按 UUID 预览、恢复再次中断、重复恢复及后来状态保护。
 - `verify_database_compatibility.py`：真实旧库→候选→原程序读写、重复迁移及快照恢复；结果绑定精确镜像及合同。默认环境独立入口必须工作。
@@ -291,21 +294,14 @@ bench 默认使用 `/data/db.sqlite`，本地维护可显式传 `--database`。g
 - `publish_system_release.check_signing_key() -> None`、`python3 deploy/flower2api/publish_system_release.py --check-signing`：核对实际手动入口和 Ed25519 签名配置。
 - `gh workflow run v3-build.yml --ref flower2api`：只构建验证。
 - `gh workflow run v3-release.yml --ref flower2api -f publish=true`：明确发布。
-- `gh workflow run v3-release.yml --ref flower2api -f publish=true -f full_build=true`：明确选择原完整验证和构建路径，`full_build:boolean`默认false。
-- `candidate_artifacts.py export --manifest PATH --output DIR`导出受信候选；`resolve --manifest PATH [--wait-seconds 1200]`核对并换批，输出`GITHUB_OUTPUT.reused=true|false`；等待参数为0至3600的整数。
-- `candidate.json`严格字段：`schema_version:1,repository,ref,revision,run_id,run_attempt,manifest,bundle`；两份文件描述均为`{name,size,sha256}`，名称固定为`v3-local.json`、`candidate-images.tar.gz`。
-
 ### 3. Contracts
 
 - 发版先预览、再执行。读取签名更新目录中的最新发行及其源码 SHA，并读取目标远端分支当前 SHA。按两者的实际提交和文件差异拟定版本及更新说明，区分用户可见改动、维护改动和候选之外的本地提交。预览应注明目标分支、候选 SHA、更新说明、数据库迁移或安装注意事项、验证状态及待确认范围。先展示完整说明，等待发起人确认本次版本和范围。
 - 经确认后，将预览的版本与说明写入并校验 `deploy/flower2api/platform-release.json`。若另建发版准备提交，推送前核实候选到最终发行 SHA 的新增差异仅为已确认的发行元数据和文档。触发发布前重新读取目标远端引用，确认它指向最终发行 SHA。候选内容、版本或说明变化时重新展示并确认。触发后核对 Action 的 `headSha`，偏离时立即尝试取消并核对实际远端发行状态。
 - 正式发行使用原签名流程。成功后核对 GitHub Release、受信目录、签名清单、版本说明和来源 SHA 对应一致。生产实例安装沿独立授权流程。
-- v3-build 的 push/目标 PR 分支为 v3、flower2api，另有手动构建。权限 contents:read，checkout 关闭持久凭据；测试、构建两镜像并上传本地清单，发布副作用为零。本仓受信分支的push/手动构建另保存`v3-candidate-<run_id>-<attempt>`，包含严格元数据、原清单和完整归档，保留一天、上传压缩级别为0；PR只保存原清单。
-- v3-release 仅 workflow_dispatch；布尔 input `publish` 默认 false，必须明确选中。本仓 v3/flower2api 分支可发布，同一runner冻结实际SHA；优先复用同源码候选，缺失、过期、失败或旧构建无候选时重新完整验证构建。真实旧库兼容演练通过后才推镜像。只有发布job取得contents/packages写权限，并通过actions:read核对候选。
-- 候选复用前核对干净 checkout 的 HEAD、GitHub 运行的仓库和原仓库 ID、分支、SHA、工作流路径、run/attempt 和归档来源。原 `build` 作业的合同校验、镜像构建、AGY 镜像验收、候选导出和上传均成功后即可复用，允许缓存 post 继续执行。选定后来源、attempt、归档身份或摘要异常直接失败。API 读取失败保持失败。未选中受信来源时进入完整构建路径。
-- 下载先核对GitHub原始ZIP的SHA256，仅解包三份固定普通文件；重复成员、链接、路径穿越、未知成员、加密及超预算成员均拒绝。JSON读取沿原131072字节预算，镜像包沿原16GiB预算，文件名称、真实大小和SHA256逐项核对。产物读取API限60秒，归档下载限900秒，在途构建轮询默认预算1200秒。
-- 候选加载后沿原`inspect_images`核对两角色身份，再只重写`vibebench.release`为当前手动Action批次；完整Config除该标签外必须一致，RootFS及平台必须一致，ONBUILD非空拒绝构建。原镜像及正式目标标签均核对禁止覆盖，正式清单通过原批次校验和镜像核验后才独占发布；兼容演练绑定换批后的真实镜像。
-- 复用成功跳过重复合同测试、缓存恢复、原生资产下载、二进制构建和 AGY 镜像验收。`full_build=true` 跳过候选解析并重新执行完整构建与实际验收。签名预检、真实兼容演练、发布命名空间和原手动 run/attempt 门禁对两条路径都保持强制。
+- v3-build 的 push/目标 PR 分支为 v3、flower2api，另有手动构建。权限 contents:read，checkout 关闭持久凭据。push/PR 执行数据库定义与发行合同代码检查。只有 workflow_dispatch 继续准备缓存、原生/AGY制品、构建双镜像、验收AGY并上传原本地清单；发布副作用为零。
+- v3-release 仅 workflow_dispatch；布尔 input `publish` 默认 false，必须明确选中。本仓 v3/flower2api 分支可发布，同一runner冻结实际SHA。每次平台发布直接完成一次代码检查、缓存与制品准备、双镜像构建、镜像验收、最近八来源真实旧库升级/回退演练，再推送与签名。只有发布job取得contents/packages写权限。独立V2内核job沿原入口和条件运行。
+- 跨运行候选的导出、上传、解析、等待、换批和兼容证据复用已撤去，`full_build` 与演练CLI的 `--reuse` 同步退役。手动构建用于提前诊断，随后发版仍完整执行本次发布路径，Docker/Cargo缓存继续帮助复用编译结果。
 - 两路推送与离线gzip归档在全部标签预检并创建原started标记后并行执行；上下文等待全部作业退出，全部成功才原子交付最终包及完整清单。失败保留原attempt标记，最终交付路径不暴露临时包。大包只上传正式Release，Actions发行artifact保存诊断清单及兼容证据；签名发行与原子目录完成即具备安装条件，构建缓存post独立收尾。
 - 两个 Python 发布入口共用来源校验：`GITHUB_ACTIONS=true`、`GITHUB_EVENT_NAME=workflow_dispatch`、`V3_PUBLISH_CONFIRMED=true`、精确 repo/ref，以及 `GITHUB_WORKFLOW_REF=<repo>/.github/workflows/v3-release.yml@<ref>`。run/attempt 为正整数串、SHA 为40位小写hex；清单批次、revision和clean标记必须匹配。
 - 发布预检要求有效 `V3_SYSTEM_RELEASE_PRIVATE_KEY`，用实际 DER 格式确认 Ed25519。缺配置/错误类型在构建及推送前失败。签名私钥仅供手动发布侧使用。
@@ -330,11 +326,9 @@ bench 默认使用 `/data/db.sqlite`，本地维护可显式传 `--database`。g
 | 历史签名损坏或序号达到上限 | 正式发行写入前失败 |
 | 附件上传或目录并发推送失败 | 原目录受保护，已完成事实保留，无force覆盖 |
 | 更新器源码包缺直接依赖 | 独立导入回归失败 |
-| 无候选、候选过期、旧构建或已失败构建 | 原完整校验和构建；继续执行全部兼容、发布与签名门禁 |
-| 已完成的候选构建缺失、跳过或未通过 AGY 镜像验收 | 候选不可复用，发布侧执行完整构建和实际镜像验收 |
-| 必要步骤未完成、候选仍在构建 | 轮询等待；超过预算以非零状态退出 |
-| 候选来源/attempt漂移、GitHub ZIP或文件摘要不符、非法成员 | 失败，拒绝加载或发布；显式full_build可重新运行完整链路 |
-| 候选包含ONBUILD、换批改变运行配置或文件层、正式标签已占用 | 失败，完整正式清单保持未发布 |
+| push/PR | 只执行代码检查，镜像及制品步骤跳过 |
+| 手动构建后正式发版 | 各自完整验证，沿原缓存复用编译结果 |
+| 正式构建、镜像验收或兼容演练失败 | 以非零状态停止，阻断镜像发布和签名 |
 | 任一路推送或打包失败 | 等待其余作业收口，保留started标记，换新attempt重跑 |
 
 ### 5. Scenarios and Examples
@@ -343,9 +337,7 @@ bench 默认使用 `/data/db.sqlite`，本地维护可显式传 `--database`。g
 
 边界：迁移通道首发承接原v1签名历史，并在原序号之后生成新序号。
 
-正常：构建run123/attempt1产生同SHA候选，核心步骤成功后发布run456/attempt2可在原缓存post期间读取；只把镜像批次改为`ci-456-2`，沿原校验、兼容及签名发布。
-
-错误用法：仅凭产物名称或同SHA就直接加载，或复用原构建的批次绕开手动发布校验。正确处理：核对GitHub来源、步骤和原始归档摘要，再换为当前发布批次并运行真实兼容演练。
+正常：日常push/PR完成代码检查→按需手动构建诊断镜像→正式手动发布完整构建与验收→原升级入口复用本地镜像准备安装。
 
 错误用法：仅修改flower2api中的工作流就宣称v3/main远端自动发布已关闭。正确处理：将精确修复同步至各目标分支并分别验证实际触发规则。
 
@@ -355,8 +347,7 @@ bench 默认使用 `/data/db.sqlite`，本地维护可显式传 `--database`。g
 
 - 发版预检：核对上一份已签名发行及其源码、实际远端候选、版本递增与完整说明；使用 `platform_version.read_version` 和 `signed_changes` 检查预览与元数据投影一致。发布后核对同批发行、运行源码及受信目录。
 - test_publication：两分支手动来源通过，自动/未确认/错误入口零Docker副作用，原批次与digest保护成立。
-- `test_system_candidate_build`覆盖PR/外仓/错分支/脏源码拒绝，步骤未完成、来源变化、重复/过期产物、归档摘要及ZIP路径/类型/大小、完整构建回退和发布错误脱敏。真实Docker开关`FLOWER2API_CANDIDATE_DOCKER=1`核对导出、移除原镜像、API选择、ZIP加载和换批后的RootFS、Config及原标签保留。
-- `test_publication`三方屏障证明两路推送与归档并行，原失败/半批次保护继续通过；`test_system_workflow`覆盖复用和full_build两条路径的门禁及条件，真实GitHub小归档核对API摘要合同，actionlint检查两个实际workflow。
+- `test_publication`三方屏障证明两路推送与归档并行，原失败/半批次保护继续通过；`test_system_workflow`覆盖日常检查、手动构建、正式发布的触发边界、权限和顺序，并对实际run步骤执行`bash -n`。
 - test_system_publish：真实临时签名、高历史序号、迁移通道首发继承、签名损坏、目录竞争和安全整数上限。
 - test_system_workflow：实际YAML事件、权限、零发布步骤、签名预检/兼容演练顺序，以及固定源码包仓库外独立导入。CI测试依赖固定PyYAML 6.0.3。
 - actionlint覆盖三个工作流；原系统更新、双库合同及宿主恢复回归继续通过。
@@ -451,9 +442,9 @@ manage.restore_upstream_checkout_bytes(root: Path) -> list[str]
 - builder 与 scope 非空时匹配 `[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}`，write 只接受 `true|false`，默认 false。配置在快照及 Docker 操作前校验。
 - 无 builder 使用原 `docker build`；有 builder 使用 `docker buildx build --builder ... --load --progress plain`。scope 为空或缺少 runtime token／results URL 时使用本地缓存。缓存凭据通过 job runtime 提供。
 - GHA 层缓存为 API v2，control／account 分 scope，导入与导出分别限两分钟。导出使用 `mode=max,ignore-error=true`。写入同时要求显式 write=true、GitHub Actions、本仓、v3／flower2api ref 及 push／workflow_dispatch 事件。
-- 共享 action 位于 `.github/actions/flower2api-build-cache/action.yml`。Cargo registry／git／target 沿 Dockerfile 的三个具名 mount id 和 target 恢复；key 包含平台、依赖配方与源码，restore 前缀限定兼容依赖配方。可信分支注册保存动作，PR使用只读恢复。
+- 共享 action 位于 `.github/actions/flower2api-build-cache/action.yml`。Cargo registry／git／target 沿 Dockerfile 的三个具名 mount id 和 target 恢复；key 包含平台、依赖配方与源码，restore 前缀限定兼容依赖配方。可信手动构建与发布注册保存动作；日常push/PR在代码检查后结束。
 - Cargo v2 配方只包含完整 backend 构建阶段和全局前言，依赖摘要继续覆盖 Cargo.toml/lock、vendor、craftls。control/account 阶段的软件包变化不清空 Rust 编译缓存；Rust 基础镜像、编译命令或全局参数变化继续失效。过渡只允许按同一完整旧 Dockerfile 配方回读 v1 前缀。
-- 三组校验分别在独立进程执行宿主 test_system*、编排 test_system_update* 和原额外模块；宿主测试保留 sudo。模块 test_system_workflow 由宿主发现覆盖一次。任一非零退出或进程启动失败均等待其余组收口后整体失败，记录每组耗时及退出码。
+- 四组校验分别在独立进程执行宿主 test_system*、独立内核交付、编排 test_system_update* 和原额外模块；宿主测试保留 sudo。模块 test_system_workflow 由宿主发现覆盖一次。任一非零退出或进程启动失败均等待其余组收口后整体失败，记录每组耗时及退出码。
 - 联合镜像包继续采用流式 gzip，mtime=0、compresslevel=1，完整摘要和离线加载校验沿原合同。压缩收益与包大小变化使用实际样本测量，整体收益由下一次 CI 记录。
 - composite 内先注册 Actions cache 保存，再注册 cache-dance 挂载提取，post 按相反顺序提取、保存及回收 builder。只在所有准备成功后向 GITHUB_ENV 激活三个缓存选项；调用方仅容忍缓存准备错误，实际构建与验收错误继续阻断。
 - 两镜像继续来自同一受控源码快照，读取实际加载的镜像生成原联合清单，保留来源标签、run／attempt／SHA 与摘要检查。
@@ -705,8 +696,8 @@ sudo "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_agy_image
 
 ### 5. Scenarios and Examples
 
-- 正常：核验并交付本仓处理产物附件 → CI恢复或下载XZ并验证两层身份 → 构建当前适配资源与镜像 → 验收镜像自身 → 导出候选或进入原兼容、签名流程。
-- 边界：同源码候选复用通过来源、原验收成功证据和归档检查，换批核验通过后直接进入旧库兼容演练。候选不可用或显式完整构建时，在发布侧执行实际镜像验收。历史已签发行读取使用原合同。
+- 正常：核验并交付本仓处理产物附件 → CI恢复或下载XZ并验证两层身份 → 构建当前适配资源与镜像 → 验收镜像自身 → 手动构建保存清单，正式发布继续原兼容、签名流程。
+- 边界：手动构建与正式发版分别验收各自实际镜像。正式发版的镜像验收与旧库兼容演练成功后进入交付。历史已签发行读取使用原合同。
 - 错误用法：仅挂当前源码做探针就认定镜像完整，或在root本地验证后直接让普通runner执行改属。正确处理：正式探针使用 `image_package=True`，工作流以sudo调用原虚拟环境，容器身份及权限约束继续核对。
 - 故障定位：正式CI准备失败时先保留受控阶段与资源摘要，再删除临时根。错误用法是把完整HOME或原生日志直接打印；正确处理是先做白名单投影，再依据正式CI证据定位根因。
 - 预算边界：旧代退役45秒、新代启动约8秒仍可处于原有生命周期预算内。错误用法是给整代准备45秒截止；正确处理是使用现有120秒请求上限，并在退役后及Popen前复核原截止。
@@ -715,8 +706,8 @@ sudo "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_agy_image
 ### 6. Tests Required
 
 - `test_agy_artifact`：现有处理产物导出、冷热缓存、双层身份、截断/尾随/拼接、解码预算、链接及中断原子交付。
-- `test_agy_images`、`test_publication`、`test_system_candidate_build`、`test_system_publish`：能力缺失在副作用前拒绝、实际标签匹配、候选换批与历史兼容。
-- `test_system_workflow`：核对真实 YAML 的准备、构建、镜像验收和交付顺序，构建侧始终实测，发布侧仅在成功复用后跳过实测，两个探针均用 sudo 调用同一解释器。全部 run 步骤执行 `bash -n`。`test_system_candidate_build` 核对缺失、失败及跳过的 AGY 验收均使候选不可复用。
+- `test_agy_images`、`test_publication`、`test_system_publish`：能力缺失在副作用前拒绝、实际标签匹配及历史兼容。
+- `test_system_workflow`：核对真实 YAML 的准备、构建、镜像验收和交付顺序，手动构建与正式发版各自实测，两个探针均用 sudo 调用同一解释器。全部 run 步骤执行 `bash -n`。
 - `test_system_agy_probe`：敏感/未知字段排除、字节及数值预算、诊断失败、首错保留、各项清理独立执行及客户端建立失败时的状态回收；测试由CI现有 `test_system*.py` 宿主发现覆盖。
 - `test_system_agy_probe`核对实际提交信封覆盖90秒启动窗口且不超过120秒，并断言两项准备耗时。`verify_release_tests.py`的publication组包含 `test_agy_supervisor`、`test_agy_artifact`、`test_agy_images`，`test_system_release_speed`同步核对模块集合。
 - 宿主测试经sudo运行会清除外部PYTHONPATH。探针测试在导入编排模块前沿 `source_layout.source_path`初始化搜索路径；独立执行 `env -u PYTHONPATH <项目Python> -m unittest discover -s deploy/flower2api -p test_system_agy_probe.py`，再以相同环境执行 `verify_release_tests.py --python <项目Python>`。错误用法是仅凭预设PYTHONPATH的测试结果认定正式入口通过。

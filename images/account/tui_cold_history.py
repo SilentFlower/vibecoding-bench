@@ -98,9 +98,9 @@ def terminal_dialogue(messages):
 
 
 def current_cache_markers(messages):
-    """识别当前用户文本上的缓存断点。@param messages 客户端消息。@return 是否有可保真的原位标记。"""
+    """识别当前用户图文上的缓存断点。@param messages 客户端消息。@return 是否有可保真的原位标记。"""
     return messages[-1]["role"] == "user" and any(
-        block["type"] == "text" and _history_text(block) and "cache_control" in block for block in _blocks(messages[-1])
+        "cache_control" in block and (_history_text(block) or _inline_image(block)) for block in _blocks(messages[-1])
     )
 
 
@@ -153,7 +153,9 @@ def _image_dimensions(media_type, data):
 
 
 def _inline_image(block, *, for_paste=False, oversized=False):
-    if block.keys() != {"type", "source"} or block["type"] != "image":
+    # 缓存断点属于内容块元数据，图片源和粘贴边界继续按原合同核对。
+    if (block.keys() - {"cache_control"} != {"type", "source"} or block["type"] != "image"
+            or "cache_control" in block and not ephemeral_marker(block["cache_control"])):
         return False
     source = block["source"]
     if (not isinstance(source, dict) or source.keys() != {"type", "media_type", "data"}

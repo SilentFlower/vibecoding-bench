@@ -20,7 +20,7 @@ from manage import _local_image_matches
 from runtime_files import atomic_json
 from system_release import REPO, data_contracts, migration_registries
 from system_update_contract import (DOWNLOAD_ROOT, INDEX_LIMIT, MANIFEST_LIMIT, REPOSITORY, fetch_bytes,
-    fetch_repository_file, safe_read, strict_json, validate_index, validate_migration_evidence, validate_release, verify_signed)
+    fetch_repository_file, strict_json, validate_index, validate_release, verify_signed)
 from system_update_database import create_snapshot, restore_snapshot
 from verification_resources import VerificationResources
 
@@ -278,7 +278,7 @@ def _verify_source(release: dict, raw: bytes, candidate: str, registries: dict,
 
 
 def verify(manifest: Path, public_key: str, output: Path, *, history_root: Path | None = None,
-        workers: int = 1, reuse: Path | None = None) -> dict:
+        workers: int = 1) -> dict:
     """用有限并发执行完整旧库升级与回退，全部成功后写入证据。
 
     :param manifest: 实际候选联合镜像清单。
@@ -286,7 +286,6 @@ def verify(manifest: Path, public_key: str, output: Path, *, history_root: Path 
     :param output: 完整证据输出路径。
     :param history_root: 可选本地合成签名历史，生产CI从固定受信目录读取。
     :param workers: 同时验证的来源数，限定1、2或4，默认沿用串行。
-    :param reuse: 来自受信候选且已换批绑定的可选证据。
     :return: 按原来源顺序排列、绑定来源及镜像摘要的完整证据。
     """
     if type(workers) is not int or workers not in (1, 2, 4):
@@ -298,24 +297,6 @@ def verify(manifest: Path, public_key: str, output: Path, *, history_root: Path 
     control = build['images']['control']
     contracts = data_contracts(REPO)
     sources = _sources(public_key, history_root)
-    if reuse is not None and reuse.exists():
-        try:
-            evidence = strict_json(safe_read(reuse, MANIFEST_LIMIT), MANIFEST_LIMIT)
-            validate_migration_evidence(evidence, {
-                'control': {**control, 'revision': build['parent_revision']}, 'account': build['images']['account'],
-                'data_compatibility': {name: {'contract': contract} for name, contract in contracts.items()},
-            })
-            observed = [{key: item[key] for key in item if key != 'checks'} for item in evidence['sources']]
-            if observed != [_source_identity(release, raw) for release, raw in sources]:
-                raise ValueError('当前签名目录的演练来源已变化')
-        except (OSError, ValueError) as error:
-            print(f'候选兼容证据不可复用，继续完整演练：{error}', file=sys.stderr)
-        else:
-            output.parent.mkdir(parents=True, exist_ok=True)
-            atomic_json(output, evidence)
-            print(json.dumps({'event': 'flower2api-database-reused', 'sources': len(sources),
-                'seconds': round(time.monotonic() - started, 3)}), file=sys.stderr, flush=True)
-            return evidence
     candidate = image_identity(control['reference'], control['config_digest'], control.get('registry_digest', control.get('digest')))
     registries = migration_registries(REPO)
     proofs = [None] * len(sources)
@@ -368,7 +349,6 @@ def main() -> None:
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--public-key')
     parser.add_argument('--history-root', type=Path)
-    parser.add_argument('--reuse', type=Path)
     parser.add_argument('--workers', type=int, choices=(1, 2, 4), default=1, help='同时验证的历史来源数，默认串行')
     args = parser.parse_args()
     public_key = args.public_key
@@ -380,7 +360,7 @@ def main() -> None:
         if result.returncode or len(result.stdout) < 32:
             raise ValueError('兼容验证的发行公钥无效')
         public_key = result.stdout[-32:].hex()
-    evidence = verify(args.manifest, public_key, args.output, history_root=args.history_root, workers=args.workers, reuse=args.reuse)
+    evidence = verify(args.manifest, public_key, args.output, history_root=args.history_root, workers=args.workers)
     print(json.dumps({'status': 'passed', 'sources': len(evidence['sources']), 'real_model_requests': 0}))
 
 

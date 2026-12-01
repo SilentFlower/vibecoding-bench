@@ -208,6 +208,40 @@ class SessionTests(unittest.TestCase):
                 self.assertTrue(plan.has_history_cache_markers())
                 self.assertIsNone(plan.max_tokens)
 
+    def test_direct_keeps_image_cache_markers_in_original_message_positions(self):
+        """普通和官方输入的图片断点随原消息发送，工具旁追加图文保持用户归属。@return 无。"""
+        source = {"type": "base64", "media_type": "image/png",
+                  "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="}
+        tool = {"name": "Read", "input_schema": {"type": "object"}}
+        for native in (False, True):
+            for marker in ({"type": "ephemeral"}, {"type": "ephemeral", "ttl": "5m"},
+                           {"type": "ephemeral", "ttl": "1h"}):
+                with self.subTest(native=native, marker=marker), closing(self._driver()) as driver:
+                    driver.managed_oauth = driver.direct_mode = True
+                    identity = {**self._identity("image-cache"), "native_cold_history": True}
+                    request = {**self._body(), "tools": [tool]}
+                    image = {"type": "image", "source": source, "cache_control": marker}
+                    request["messages"] = [{"role": "user", "content": [image]}]
+                    if native:
+                        identity["input_format"] = "claude_code"
+                        request.update(system=[{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}],
+                                       metadata={"user_id": json.dumps({"session_id": "410ebf12-e3f7-4f2f-8641-6ecba5db26ee",
+                                                                       "account_uuid": "", "device_id": "a" * 64})})
+                    call = {"type": "tool_use", "id": "owned-image", "name": "Read", "input": {}}
+                    with closing(driver.prepare(identity, encode(request))) as handle:
+                        self.assertEqual(handle.direct_options["messages"], request["messages"])
+                        if native:
+                            self._offered(handle, call)
+                    if native:
+                        result = {"type": "tool_result", "tool_use_id": call["id"], "content": "工具执行完成"}
+                        appended = [{"role": "assistant", "content": [call]},
+                                    {"role": "user", "content": [result, {"type": "text", "text": "看这张新增图"}, image]}]
+                        request["messages"].extend(appended)
+                        with closing(driver.prepare(identity, encode(request))) as handle:
+                            self.assertEqual(handle.direct_options["messages"], request["messages"])
+                            self.assertEqual(handle.kind, "continuation")
+                            self.assertEqual(handle.answers[call["id"]], result)
+
     def test_direct_prepares_normalized_adaptive_thinking(self):
         """可原生生成的平台思考设置继续进入直发。@return 无。"""
         with closing(self._driver()) as driver:
