@@ -377,7 +377,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
            current_text_blocks=False, signed_tool_history=False, signed_tool_response=None, split_history_tools=False,
            v1_runtime=None, v1_ignore_rollback=None,
            parallel_tools=False, reconnect_tool_stream=False, interrupted_tool_stream=None, system_update_cancel=None,
-           current_images=False, current_image_ending="text", image_cache_contract=False,
+           current_images=False, current_image_ending="text", image_cache_contract=False, startup_policy=None,
            auto_tool_choice=None, receipt_auto_tool_choice=None, auto_tool_direct_text=False, prior_auto_source=None,
            adaptive_thinking_model=None, adaptive_thinking_display="updates", thinking_display_model=None,
            fixed_thinking_model=None, fixed_thinking_display="updates",
@@ -451,6 +451,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
     @param external_signed_history 外部签名基线，或带独立模型响应及来源字段的对照。
     @param bound_signed_history 原生主档的签名来源及新工具的热续轮或重启恢复。
     @param image_cache_contract 是否运行图片缓存标记的公开协议回归。
+    @param startup_policy 可选的启动策略实收记录、上游状态与回归场景。
     @param current_images 是否用本轮原生图文替换纯文本问题。
     @param current_image_ending 本轮九块图文以文字或图片结尾。
     @param auto_tool_choice 原请求中自动选择的字段形状。
@@ -565,6 +566,20 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
 
         def do_GET(self):
             """记录隔离模型上意外的主动额度查询。@return 无。"""
+            if startup_policy is not None and self.path in ('/api/oauth/profile', '/api/claude_code/settings'):
+                accepted = self.headers.get('Authorization') == 'Bearer ' + expected_token
+                startup_policy.setdefault('metadata_received', []).append({'accepted': accepted, 'path': self.path})
+                response_json(self, {'error': {'type': 'permission_error'}},
+                    status=403 if self.path == '/api/oauth/profile' else 404)
+                return
+            if startup_policy is not None and self.path == '/api/claude_code/policy_limits':
+                accepted = self.headers.get('Authorization') == 'Bearer ' + expected_token
+                startup_policy['received'].append({'accepted': accepted, 'path': self.path})
+                response_json(self, {'restrictions': startup_policy.get('restrictions', {}),
+                    'compliance_taints': [], 'defaults': {}, 'monitoring_notice': None},
+                    status=startup_policy.get('status', 200) if accepted else 403,
+                    headers={'ETag': 'original-fixture-policy'})
+                return
             if provider_quota:
                 quota_reads.append(self.path)
             self.send_error(501)
@@ -584,7 +599,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                     response_json(self, {"error": "invalid_grant"}, status=400)
                 return
             accepted_path = (self.path == "/v1/messages"
-                             or ((v1_runtime is not None or ignore_system_prompt or direct_versions or image_cache_contract
+                             or ((v1_runtime is not None or ignore_system_prompt or direct_versions or image_cache_contract or startup_policy is not None
                                   or system_update_cancel)
                                  and self.path == "/v1/messages?beta=true"))
             bearer = self.headers.get("Authorization")
@@ -1207,6 +1222,11 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                "request_backend_revision": account["request_backend_revision"]})
         token, foreign = (manage("POST", "tokens", {"name": name, "allowed_accounts": str(identifier)})["token"]
                           for name in ("cold-history-owner", "cold-history-foreign"))
+        if startup_policy is not None:
+            from fixtures.native_model_send.startup_policy import verify_startup_policy
+
+            return verify_startup_policy(manage, token, received, account=identifier, model=MODEL,
+                                         policy=startup_policy)
         if image_cache_contract:
             from fixtures.native_model_send.image_cache import verify_image_cache
 

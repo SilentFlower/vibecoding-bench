@@ -40,7 +40,7 @@ from tui_cold_history import (
     current_cache_markers, direct_input_rejection, native_dialogue, paired_provider_messages, terminal_dialogue, tool_result_has_images,
     tool_result_has_text_blocks, tool_result_is_empty,
 )
-from tui_direct import DirectModel, DirectRejected, _cli_peer
+from tui_direct import DirectModel, DirectRejected, STARTUP_READS, _cli_peer
 from tui_reconnect import ReceiptCheckpoints, digest
 from tui_input_policy import (
     CONTEXT_BETA, NATIVE_PROVIDER_FIELDS, SYSTEM_CLEAR_AT_BETA, SYSTEM_EFFORT_BETA, InputRejection,
@@ -279,6 +279,9 @@ class _Callback(BaseHTTPRequestHandler):
 
     def do_GET(self):
         """声明 MCP 使用单次 JSON 应答。@return 无。"""
+        if self.path in STARTUP_READS and self.server.actor.direct is not None:
+            self.server.actor.direct.policy(self)
+            return
         self.send_error(405)
 
     def do_POST(self):

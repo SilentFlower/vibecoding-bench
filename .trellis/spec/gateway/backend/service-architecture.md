@@ -216,6 +216,53 @@ src/tlsfp/
 - `deploy/flower2api/verify_tui_cold_history.py --reconnect-tool-stream` 在隔离模型发送工具续轮首段后断开公开 SSE。六秒后接回仍在生成的响应，再次断开后读取已保存的原响应。核对相同消息和工具 ID、两次重读零模型投递、新工具回执收口及旧回执拒绝。
 - SQLite 与 PostgreSQL 迁移测试覆盖历史记录、同一 RT 重复发送保护和同 RT 刷新成功后的状态清理。
 
+## Scenario: Claude V2 官方组织策略启动读取
+
+### 1. Scope / Trigger
+
+- 受管 Team、Enterprise 账号在原版 CLI 启动时读取组织策略、账号资料及托管设置。策略加载完成后，CLI 才允许插件的本机 HTTP 回调。
+- 修改 V2 预加载、回环 GET 或代理准入时，核对该启动读取与模型单次许可的独立归属。
+
+### 2. Signatures
+
+- `GET /policy-limits`、`GET /oauth-profile`、`GET /managed-settings` 是原生 actor 的私有回环入口，由 `DirectModel.policy(http)` 接收。
+- 原请求保留 `Authorization: Bearer <当前 AT>`，另携带 `X-Flower-Policy-Bearer: <本 actor 的 direct.bearer>`。
+- 受信预加载只转交 `api.anthropic.com` 的 HTTPS GET，端口为缺省或 443；三条官方路径依次为 `/api/claude_code/policy_limits`、`/api/oauth/profile`、`/api/claude_code/settings`。请求路径匹配 `STARTUP_READS` 的固定映射。
+- `python3 deploy/flower2api/verify_tui_startup_policy.py --gateway <隔离网关> --version 2.1.293|2.1.321` 在断网账号容器运行完整回归。
+
+### 3. Contracts
+
+- 策略读取可先于 `/ready`、`/direct/ready` 和原生模型步骤。它核对原 CLI 进程的源 socket、会话密钥、当前 AT、原预留及凭据期限。
+- 出站代理来自同一预留的 `launcher.direct_proxy`。使用账号镜像已有 curl，只发送三条固定官方路径的 GET。敏感代理参数与 AT 通过 stdin 交付。
+- 真实提供方状态、正文、ETag 等端到端响应头交回 CLI，由 CLI 解析、绑定账号并维护自身缓存。控制通道移除逐跳头及原传输长度，按实际正文写出长度。空 304 保持空正文。
+- 该入口不接受可选目标、模型正文或 RT。Messages HTTPS 继续使用原进程、原账号与单次模型许可。
+- 上游错误、连接失败、不可解析回复和组织明确禁止插件联网，使用 `503 / tui_startup_policy` 唤醒当前预留。旧查询的迟到失败只作用于原 claim。
+- 上条快速失败针对组织策略。账号资料和托管设置的回复原样交给 CLI，允许它自行处理可选的 403、404 和设置加载结果。它们不能变成代理 CONNECT 拒绝，否则官方启动会产生额外连接重试。
+
+### 4. Validation & Error Matrix
+
+| 条件 | 结果 |
+| --- | --- |
+| 原进程、密钥、AT 与期限匹配 | 读取真实组织策略，模型许可保持未认领 |
+| 外来进程、错误密钥、错误 AT 或过期 | 本机 403，组织策略和模型零次出站 |
+| 官方 200 | 原始回复交 CLI，按其真实组织策略继续启动 |
+| 官方 304 | 保留 ETag 与空正文，由 CLI 处理原账号缓存 |
+| 账号资料 403 或托管设置 404 | 转交真实状态与正文，由 CLI 自行处理 |
+| 官方 403、坏 JSON、代理失败 | 返回具体启动错误，模型零次 |
+| `allow_web_fetch.allowed=false` | 返回组织禁用插件联网的具体原因，模型零次 |
+| 失败后提交新会话 | 新预留可以重新读取策略并实际发送模型 |
+
+### 5. Scenarios and Examples
+
+- 正常：Team 账号先读取组织策略，再完成两个就绪回调，随后按原许可发送 Messages。
+- 边界：Pro、Max 沿官方 CLI 的原启动条件运行；条件读取得到 304 时沿原缓存处理。
+- 错误用法：通过允许任意 `api.anthropic.com:443` CONNECT 来解决启动。正确处理是使用固定 GET 控制通道，同时保留 Messages 许可。
+
+### 6. Tests Required
+
+- `images/account/test_tui_direct.py`：启动前读取、进程与凭据鉴权、原代理、空 304、ETag、stdin 敏感参数、上游失败、真实组织禁用以及资料、设置的可选拒绝。
+- `verify_tui_startup_policy.py`：两版实际 CLI 各验证 Team、Enterprise、Pro、Max、上游 403、组织禁用和失败恢复，核对隔离模型实际投递次数。
+
 ## Scenario: 原生持续预热、实时就绪与请求进程诊断
 
 ### 1. Scope / Trigger

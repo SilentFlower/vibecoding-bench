@@ -4,10 +4,14 @@ import asyncio
 from contextlib import ExitStack, suppress
 from email.message import Message
 from hashlib import sha256
+import hmac
+from http.client import HTTPException, parse_headers
 import json
 import os
 from pathlib import Path
 import re
+from subprocess import PIPE, TimeoutExpired, run
+from tempfile import TemporaryDirectory
 from secrets import token_urlsafe
 import sys
 from threading import Event
@@ -22,6 +26,11 @@ from tui_workspace_launch import HistoryReplay, _owned_dir, _owned_file, _projec
 
 MODEL_HOST = 'api.anthropic.com'
 MODEL_PATHS = (f'https://{MODEL_HOST}/v1/messages', f'https://{MODEL_HOST}/v1/messages?beta=true')
+POLICY_PATH = '/api/claude_code/policy_limits'
+STARTUP_READS = {'/policy-limits': POLICY_PATH, '/oauth-profile': '/api/oauth/profile',
+                 '/managed-settings': '/api/claude_code/settings'}
+_HOP_HEADERS = {'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
+                'te', 'trailer', 'transfer-encoding', 'upgrade'}
 
 
 class DirectRejected(ValueError):
@@ -68,6 +77,49 @@ async def _relay(http, proxy):
         upstream_writer.close()
         with suppress(OSError):
             await upstream_writer.wait_closed()
+
+
+def _policy_response(proxy, headers, *, path=POLICY_PATH):
+    """通过原账号代理读取固定组织策略，保留提供方响应。@param proxy 原账号代理。
+    @param headers 官方 CLI 的原请求头。@param path 受管启动接口。@return 状态、响应头及原始正文。
+    """
+    if path not in STARTUP_READS.values():
+        raise DirectRejected('目标不属于官方启动读取')
+    # curl 已随账号镜像交付，支持原 HTTP/SOCKS 代理。敏感配置经 stdin 交付。
+    options = [('url', f'https://{MODEL_HOST}{path}'), ('proxy', proxy),
+               ('header', 'Connection: close'), ('header', 'Accept-Encoding: identity')]
+    for name, value in headers:
+        if name.lower() not in _HOP_HEADERS | {'host', 'content-length', 'accept-encoding',
+                                              'x-flower-policy-bearer'}:
+            options.append(('header', name + ': ' + value))
+    config = '\n'.join(name + ' = ' + json.dumps(value, ensure_ascii=False) for name, value in options)
+    with TemporaryDirectory(prefix='tui-policy-') as directory:
+        head, payload = Path(directory) / 'headers', Path(directory) / 'body'
+        payload.touch(mode=0o600)
+        response = run(['/usr/bin/curl', '--config', '-', '--silent', '--show-error', '--http1.1',
+            '--noproxy', '', '--proto', '=https', '--max-time', '10', '--max-filesize', str(BODY_LIMIT),
+            '--suppress-connect-headers', '--dump-header', str(head), '--output', str(payload),
+            '--write-out', '%{http_code}'], input=config.encode(), stdout=PIPE, stderr=PIPE, timeout=10)
+        if response.returncode:
+            raise RelayError('官方组织策略查询连接失败')
+        status = int(response.stdout)
+        with head.open('rb') as source:
+            while True:
+                line = source.readline().split()
+                if len(line) < 2:
+                    raise RelayError('官方组织策略回复缺少 HTTP 状态')
+                received = parse_headers(source)
+                code = int(line[1])
+                if not 100 <= code < 200:
+                    if code != status:
+                        raise RelayError('官方组织策略回复状态不一致')
+                    break
+        with payload.open('rb') as source:
+            body = source.read(BODY_LIMIT + 1)
+        if len(body) > BODY_LIMIT:
+            raise DirectRejected('官方组织策略回复超过控制通道上限')
+        return status, [(name.encode('ascii'), value.encode('latin1'))
+                        for name, value in received.items()], body
 
 
 def _frame(event):
@@ -372,6 +424,69 @@ class DirectModel:
         finally:
             with actor.changed:
                 self.tunnel_open = False
+
+    def policy(self, http):
+        """为当前原生进程转交官方启动读取。@param http 本机固定 GET。@return 无。"""
+        actor = self.actor
+        http.close_connection = True
+        target = STARTUP_READS.get(http.path)
+        if target is None:
+            http.send_error(405)
+            return
+        critical = target == POLICY_PATH
+        supplied = http.headers.get('X-Flower-Policy-Bearer', '')
+        authorization = http.headers.get('Authorization', '')
+        with actor.changed:
+            handle = actor.claim
+            now = time_ns() // 1_000_000
+            if (not supplied.isascii() or not hmac.compare_digest(supplied, self.bearer)
+                    or not _cli_peer(actor, http) or actor.dead.is_set() or not actor.oauth_file
+                    or handle is None or not handle.account_token or not handle.expires_at
+                    or handle.expires_at <= now or handle.reservation['deadline_unix_ms'] <= now
+                    or not authorization.isascii()
+                    or not hmac.compare_digest(authorization, 'Bearer ' + handle.account_token)):
+                http.send_error(403)
+                return
+            token = handle.account_token
+        failure = None
+        try:
+            proxy = actor.driver.launcher.direct_proxy(handle.reservation)
+            _proxy(proxy)
+            status, headers, body = _policy_response(proxy, list(http.headers.items()), path=target)
+            with actor.changed:
+                now = time_ns() // 1_000_000
+                if (actor.claim is not handle or actor.dead.is_set() or handle.account_token != token
+                        or handle.expires_at <= now or handle.reservation['deadline_unix_ms'] <= now):
+                    raise DirectRejected('组织策略查询所属预留已结束')
+            if critical and status not in (200, 304):
+                failure = f'官方组织策略查询返回 HTTP {status}'
+            elif critical and status == 200:
+                try:
+                    document = json.loads(body)
+                    restrictions = document.get('restrictions', {})
+                    if restrictions.get('allow_web_fetch', {}).get('allowed') is False:
+                        failure = '团队组织策略禁止插件联网，V2 会话无法启动'
+                except (ValueError, AttributeError):
+                    failure = '官方组织策略回复无法解析'
+            http.send_response(status)
+            for name, value in headers:
+                lower = name.decode('ascii').lower()
+                if lower not in _HOP_HEADERS | {'content-length'}:
+                    http.send_header(name.decode('ascii'), value.decode('latin1'))
+            http.send_header('Content-Length', str(len(body)))
+            http.end_headers()
+            http.wfile.write(body)
+        except (OSError, ValueError, RelayError, HTTPException, TimeoutExpired):
+            failure = '官方组织策略查询连接失败，请检查账号代理' if critical else None
+            with suppress(OSError):
+                http.send_error(503)
+        finally:
+            if failure is not None:
+                with actor.changed:
+                    if actor.claim is handle:
+                        actor.abort(ModelResponseError(503, encode({'type': 'error', 'error': {
+                            'type': 'api_error', 'message': failure,
+                        }}), source='tui_startup_policy'))
 
     def response(self, payload, *, scoped=False):
         """消费同次 HTTPS 的状态回执。@param payload 引擎的状态及回包票据。@return 回执。"""

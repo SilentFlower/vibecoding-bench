@@ -1,6 +1,7 @@
 """验证正式直发的许可、代理归属和同一步公开事件。"""
 
 import json
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Condition, Event
@@ -9,7 +10,7 @@ from types import MethodType, SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from tui_direct import DirectModel, DirectRejected, MODEL_PATHS
+from tui_direct import DirectModel, DirectRejected, MODEL_PATHS, _policy_response
 from tui_messages import ModelResponseError, WireStep
 from tui_session import _Actor
 
@@ -40,6 +41,102 @@ class DirectModelTests(TestCase):
         self.offer = {'url': MODEL_PATHS[0], 'body': '{"stream":true}'}
         self.scope = {'turn': 'turn', 'step': 2}
         self.usage = {'input_tokens': 37, 'output_tokens': 19}
+
+    def test_startup_policy_uses_original_account_before_model_permission(self):
+        """Team 启动前可读真实策略，原模型许可继续保持未认领。@return 无。"""
+        body = b'{"restrictions":{},"compliance_taints":[],"defaults":{}}'
+        http = self.policy_http()
+        upstream = Mock(return_value=(200, [(b'content-type', b'application/json'),
+            (b'etag', b'original-policy'), (b'transfer-encoding', b'chunked')], body))
+        with patch('tui_direct._cli_peer', return_value=True), patch('tui_direct._policy_response', upstream):
+            self.direct.policy(http)
+        self.assertFalse(self.direct.started.is_set())
+        self.assertIsNone(self.direct.ticket)
+        self.assertIsNone(self.direct.step)
+        self.assertEqual(http.wfile.getvalue(), body)
+        http.send_response.assert_called_once_with(200)
+        self.assertIn(('etag', 'original-policy'), [args.args for args in http.send_header.call_args_list])
+        self.actor.driver.launcher.direct_proxy.assert_called_once_with(self.claim.reservation)
+        self.actor.abort.assert_not_called()
+
+    def test_policy_transport_preserves_conditional_reply_without_exposing_credentials_in_argv(self):
+        """原生缓存的空 304 保留 ETag，代理和 AT 只经子进程 stdin 交付。@return 无。"""
+        def query(arguments, **options):
+            self.assertNotIn('Bearer fixture-at', str(arguments))
+            self.assertNotIn('proxy-secret', str(arguments))
+            self.assertIn(b'Bearer fixture-at', options['input'])
+            self.assertIn(b'proxy-secret', options['input'])
+            self.assertIn(b'https://api.anthropic.com/api/claude_code/policy_limits', options['input'])
+            Path(arguments[arguments.index('--dump-header') + 1]).write_bytes(
+                b'HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 304 Not Modified\r\nETag: original\r\n\r\n')
+            return SimpleNamespace(returncode=0, stdout=b'304')
+
+        with patch('tui_direct.run', side_effect=query):
+            status, headers, body = _policy_response('http://user:proxy-secret@127.0.0.1:1234',
+                [('Authorization', 'Bearer fixture-at'), ('If-None-Match', 'original')])
+        self.assertEqual((status, body), (304, b''))
+        self.assertIn((b'ETag', b'original'), headers)
+
+    def test_startup_policy_rejects_foreign_process_secret_and_expired_credential(self):
+        """策略读取沿原进程、会话密钥和账号凭据共同鉴权。@return 无。"""
+        for fault in ('process', 'secret', 'credential', 'expired'):
+            with self.subTest(fault=fault):
+                http = self.policy_http()
+                previous = self.claim.expires_at
+                if fault == 'secret':
+                    http.headers['X-Flower-Policy-Bearer'] = 'foreign'
+                elif fault == 'credential':
+                    http.headers['Authorization'] = 'Bearer foreign'
+                elif fault == 'expired':
+                    self.claim.expires_at = 1
+                upstream = Mock()
+                try:
+                    with patch('tui_direct._cli_peer', return_value=fault != 'process'), \
+                            patch('tui_direct._policy_response', upstream):
+                        self.direct.policy(http)
+                    http.send_error.assert_called_once_with(403)
+                    upstream.assert_not_called()
+                finally:
+                    self.claim.expires_at = previous
+
+    def test_startup_policy_failure_and_org_denial_wake_waiting_request(self):
+        """上游失败及真实组织禁用均返回具体原因，模型发送保持零次。@return 无。"""
+        for status, body, reason in (
+            (403, b'{"error":{}}', 'HTTP 403'),
+            (200, b'{"restrictions":{"allow_web_fetch":{"allowed":false}}}', '团队组织策略禁止插件联网'),
+        ):
+            with self.subTest(status=status):
+                self.actor.abort.reset_mock()
+                http = self.policy_http()
+                with patch('tui_direct._cli_peer', return_value=True), patch('tui_direct._policy_response',
+                        Mock(return_value=(status, [], body))):
+                    self.direct.policy(http)
+                failure = self.actor.abort.call_args.args[0]
+                self.assertIsInstance(failure, ModelResponseError)
+                self.assertEqual(failure.source, 'tui_startup_policy')
+                self.assertIn(reason, json.loads(failure.body)['error']['message'])
+                self.assertIsNone(self.direct.ticket)
+
+    def test_startup_metadata_preserves_official_optional_denial_and_fixed_path(self):
+        """资料或托管设置的可选拒绝交给 CLI 处理，避免制造代理连接重试。@return 无。"""
+        for local, remote, status in (('/oauth-profile', '/api/oauth/profile', 403),
+                ('/managed-settings', '/api/claude_code/settings', 404)):
+            http = self.policy_http()
+            http.path = local
+            body = b'{"error":{}}'
+            upstream = Mock(return_value=(status, [], body))
+            with patch('tui_direct._cli_peer', return_value=True), patch('tui_direct._policy_response', upstream):
+                self.direct.policy(http)
+            self.assertEqual(upstream.call_args.kwargs['path'], remote)
+            http.send_response.assert_called_once_with(status)
+            self.assertEqual(http.wfile.getvalue(), body)
+            self.actor.abort.assert_not_called()
+
+    def policy_http(self):
+        """装配同一原生进程的策略请求。@return 可观察 HTTP 回执。"""
+        return SimpleNamespace(path='/policy-limits', headers={'X-Flower-Policy-Bearer': self.direct.bearer,
+            'Authorization': 'Bearer ' + self.claim.account_token}, wfile=BytesIO(),
+            send_error=Mock(), send_response=Mock(), send_header=Mock(), end_headers=Mock())
 
     def test_293_transport_requires_current_managed_turn_and_one_matching_offer(self):
         """核对就绪、核心步骤、实际模型正文和回包票据的共同归属。@return 无。"""
