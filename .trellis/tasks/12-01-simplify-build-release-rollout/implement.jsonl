@@ -1,0 +1,5 @@
+{"file":".trellis/spec/platform/deploy/platform-online-update.md","reason":"发布来源、现有候选链、更新准备及恢复合同，按当前已选范围收敛。"}
+{"file":".trellis/spec/platform/deploy/index.md","reason":"平台构建与宿主改动的代码和验证约定。"}
+{"file":".trellis/tasks/12-01-simplify-build-release-rollout/research/image-cache-422.md","reason":"本次图片422线上证据、单变量复现、Magpie对照及直接修复边界。"}
+{"file":".trellis/spec/orchestrator/backend/account-runtime-v3.md","reason":"V2图片与缓存标记的输入、直发、历史和工具续轮合同。"}
+{"file": ".trellis/tasks/12-01-simplify-build-release-rollout/research/v2-prepare-wait.md", "reason": "旧根占位复现、已批准准入与回执分离合同、容量及晚到恢复必需场景。"}

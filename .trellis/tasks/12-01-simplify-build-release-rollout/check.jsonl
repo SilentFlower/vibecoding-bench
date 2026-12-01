@@ -1,0 +1,5 @@
+{"file":".trellis/spec/platform/deploy/platform-online-update.md","reason":"核对日常检查、手动完整构建、发布身份以及上线准备/恢复完整路径。"}
+{"file":".trellis/spec/platform/deploy/index.md","reason":"验证命令及固定宿主依赖闭合。"}
+{"file":".trellis/tasks/12-01-simplify-build-release-rollout/research/image-cache-422.md","reason":"以实际失败结构核对当前图、历史图和工具结果图片的合法缓存兼容。"}
+{"file":".trellis/spec/orchestrator/backend/account-runtime-v3.md","reason":"核对图片与缓存语义、工具归属及单次投递沿完整相关路径成立。"}
+{"file": ".trellis/tasks/12-01-simplify-build-release-rollout/research/v2-prepare-wait.md", "reason": "旧根占位复现、已批准准入与回执分离合同、容量及晚到恢复必需场景。"}
