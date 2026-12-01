@@ -2083,7 +2083,7 @@ POST /api/nodes/{node_id}/prepare -> 202，返回已登记的公开安装状态
 POST /api/nodes/synchronize -> 202，服务端选择当前可信批次并返回 {items}
 ArchiveIndex(path): Mapping，临时磁盘清单
 ProfileReference={sha256:HEX64,bytes:int>=2}
-NodeDeployment.prefetch_images(node) -> tuple[str, Image]，返回账号批次和已核验的节点控制镜像
+NodeDeployment.prefetch_images(node) -> tuple[str, Image, Image]，返回账号批次及已核验的节点控制、账号镜像
 NodeSynchronization.install(installer,node_id,revision,maintenance=None,stage_only=False,late_restore=False) -> dict
 GET /nodes、已登记管理页面及其尾斜杠地址 -> SPA HTML
 PUT /api/nodes/{node_id}/enabled
@@ -2701,6 +2701,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 已确认的用户历史与本轮用户消息可保留内嵌 Base64 PNG、JPEG、GIF 和 WebP。历史恢复按原角色和内容块顺序交给 CLI，用户提醒可附在同一条消息。URL 图像沿既有输入合同。
 - 图片外层的合法 `cache_control` 沿 `ephemeral_marker` 接受缺省 TTL、`5m`、`1h`。当前图、用户历史图及工具结果内嵌图共用图片源与格式核验；普通直发和完整CC出站保留原图片内容、缓存语义及消息/工具归属。完整CC工具结果旁追加的新图文继续属于用户输入，工具结果按原调用ID交回。普通Messages工具续轮沿原纯结果合同。图片进入后续历史仍可导入，非法缓存标记沿原输入拒绝。
 - 本轮图片暂存于当前私有 HOME 的 `tmp` 子目录。隔离启动器仅保留属于该 HOME 的 `O_PATH` 目录描述符。CLI 逐张使用原生 PTY 粘贴，Mod 依据公开图文顺序使用实际粘贴的图片块。主请求核对原图字节、图文边界和生成的进程内来源别名。该别名只标识进程内文件描述符和服务端生成的附件名。单张图片的原生粘贴边界包含长边 2000 像素及 Base64 解码后 512000 字节的上限值。固定 CLI 会重采样或重编码超界图像，公开入口在启动前按下表判断超界输入。
+- 本次paste后从实际PTY渲染读取附件编号，覆盖ANSI光标定位、跨读取块和本轮已有附件重绘，Mod提示使用同一组编号并核对数量。历史只有`[Image #1]`文字也可使新图编号为2；完整CC恢复后当前图也可复用历史编号1。只排除本轮已贴编号，保持原图文、工具归属和取消边界。
 - 本轮图文的业务合同覆盖同一 `user` 行内的块顺序、重复块、文字内容与图片 MIME/Base64。固定 2.1.293 的 PTY 首轮和同进程续轮在原始数组前带有 CLI 上下文，尾部每张图片各有一条按粘贴顺序排列的来源文本。末个实际提交块为文字时，CLI 在来源文本前向该文字块追加一个 LF。末块为图片时，业务块本身逐块相等。两种 PTY 形状的完整 `content` 都含额外块。CLI 自动缓存标记可出现在首轮最后一条来源文本。
 - 丢进程恢复用原始业务块重建该图文历史行。公开回归的恢复模型请求中，这一行的原始 `content` 与客户端业务数组逐块相等。续轮的工具结果及继续提示各有自己的消息边界。
 - 固定版的 `--print --input-format stream-json` 对照也保留四种格式及重复块，并生成来源文本和相同的末文字换行。普通交互 PTY 拒绝该参数组合。X11 剪贴板 `Ctrl+V` 对照中，四种格式单张实收的 MIME/Base64 均相等，CLI 每张也生成一条来源文本。直接经当前 `session.append` 提交新图块的隔离探针未达到图片提交边界。当前入口继续使用实际粘贴。[CLI 输入参数](https://code.claude.com/docs/en/cli-reference) · [交互剪贴板入口](https://code.claude.com/docs/en/interactive-mode)
@@ -2833,6 +2834,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - `verify_tui_cold_history.py --history-images` 在同一旧用户消息中核对 PNG、JPEG、GIF、WebP 的顺序和原始数据。
 - `test_tui_independent_history` 覆盖普通/CC新问题的send和新工具offer保留旧修订、旧/新回执分别认领、磁盘重启与一次消费、完成/取消/失败连续12次名额稳定、真实满额保留专用位、同聊天两个waiter分别准入及单独取消、原活动claim与lookup保护。
 - `test_tui_cold_history` 覆盖当前/历史/工具结果图片的无标记、缺省TTL、5m、1h，非法标记及后续回执边界。`test_tui_session` 核对普通直发与完整CC的原位模型消息及已归属工具旁追加图文。
+- 图片实际编号回归覆盖历史图后新图、仅文字编号历史、9后连续10/11双图、无历史双图及各自后续工具结果。固定293和受支持321的真实回环分别核对图文source、顺序、原工具与单次模型投递。
 - `verify_tui_cold_history.py --image-cache-contract` 通过真实网关、账号事件源、固定2.1.293与本地模型回环，对普通Messages和完整CC逐项核对当前图片、工具结果内图及后续历史，完整CC额外核对结果旁的新图文。每笔独立合法步骤模型投递及尝试均为一次，错误工具ID沿原合同拒绝且零投递；新问题发出新工具后，原工具结果仍可交回，原样重复结果复用同一响应且零新增投递。
 - `verify_tui_cold_history.py --current-images` 核对本轮九块交错图文、四种内嵌格式、重复 PNG、重复多行文字与边界内纯图片请求的实际模型正文。增加 `--current-image-ending image` 对照图片末块。两种末块均覆盖同进程和 `--recover-pending-tool`，独立比较原始业务块、额外上下文和每条来源文本，并报告原始数组等价性及摘要。九块样本含五张图，首轮及热续轮实收九个业务块、五个 CLI 上下文块和五个附件来源块。末块为文字时多一个 LF。丢进程恢复的该历史行与客户端原始九块逐块相等。交换图片顺序的回执返回 422。夹具还覆盖隔离程序当前 HOME 的目录描述符读取及外部 HOME 拒绝。
 - 独立图像补测使用可完整解码的透明 PNG、带 EXIF 的渐进 JPEG、双帧 GIF、双帧 WebP 及重复图块。核对原 MIME、Base64、顺序和上述原始数组差异。像素和字节边界的 18 例包含三种动作的 2000 像素、512000 字节正例，以及 2001 像素、512001 字节在有无顶层 `system` 时的路由和投递。正例各投递一次。超界 `append` 四例各投递一次，保留原 `messages`。另外八例均为 `422/unsupported_parameter`、零投递。

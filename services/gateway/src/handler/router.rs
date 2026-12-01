@@ -386,6 +386,7 @@ async fn system_update_recover_tui_receipt(
     ))
 }
 
+/// 原维护身份和明确协商的推理取消范围。
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SystemUpdateCutover {
@@ -393,6 +394,8 @@ struct SystemUpdateCutover {
     epoch: String,
     #[serde(default)]
     preserve_tui: bool,
+    #[serde(default)]
+    cancel_tui_inference: bool,
 }
 
 /// 通知本代网关结束普通推理，凭据事务继续沿原活动证明收口。
@@ -408,7 +411,12 @@ async fn system_update_cutover(
             "请先完成原 V2 工具轮，再切换服务".into(),
         ));
     }
-    let receipt = system_update::cutover(&input.operation_id, &input.epoch, input.preserve_tui)?;
+    let receipt = system_update::cutover(
+        &input.operation_id,
+        &input.epoch,
+        input.preserve_tui,
+        input.cancel_tui_inference,
+    )?;
     state.gemini_svc.release_tools_for_cutover();
     Ok(Json(receipt))
 }

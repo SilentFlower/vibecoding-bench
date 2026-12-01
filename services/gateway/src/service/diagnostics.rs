@@ -2025,6 +2025,7 @@ mod tests {
                     epoch.send_replace(Some(CutoverScope {
                         epoch: uuid::Uuid::new_v4(),
                         preserve_tui: false,
+                        cancel_tui_inference: false,
                     }));
                     cutover.interrupt().await;
                 }

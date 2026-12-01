@@ -378,6 +378,8 @@ class _Actor:
         self.prompt_hash = sha256(prompt.encode()).digest()
         self.marker = "Flower session " + uuid4().hex
         self.media_paths: tuple[str, ...] = ()
+        self.media_numbers: list[str] = []
+        self.media_screen = b""
         self.bearer = secrets.token_urlsafe(32)
         self.model_bearer = secrets.token_urlsafe(32)
         self.model_path = "/model/" + self.model_bearer if driver.managed_oauth else ""
@@ -464,7 +466,22 @@ class _Actor:
         return descriptor
 
     def _terminal_marker(self):
-        return "".join(f"[Image #{index}] " for index in range(1, len(self.media_paths) + 1)) + self.marker
+        return "".join(f"[Image #{number}] " for number in self.media_numbers) + self.marker
+
+    def _observe_image_paste(self, data):
+        """读取本次粘贴实际渲染的编号，保留跨块标记。@param data 新 PTY 字节。@return 已显示新附件。"""
+        screen = self.media_screen + data
+        matches = list(re.finditer(rb"\[Image(?:[ \t]|\x1b\[[0-?]*[ -/]*[@-~])*#([0-9]+)\]", screen))
+        numbers = [match[1].decode("ascii") for match in matches if match[1].decode("ascii") not in self.media_numbers]
+        if numbers:
+            # 恢复历史和多图重绘可能带出旧标记。当前输入中的新附件位于最后，编号由原 CLI 决定。
+            self.media_numbers.append(numbers[-1])
+            self.media_screen = b""
+            return True
+        remainder = screen[matches[-1].end():] if matches else screen
+        start = remainder.rfind(b"[Image")
+        self.media_screen = remainder[start:] if start >= 0 else remainder[-5:]
+        return False
 
     def _monitor(self, command):
         master, slave = None, None
@@ -566,7 +583,8 @@ class _Actor:
                     master, slave = os.openpty()
                     self.master = master
                     # 纯图文提交先显示附件标记。让当前编号留在固定 CLI 的提示行可视范围内。
-                    columns = min(0xffff, max(100, len(self._terminal_marker()) + 4))
+                    columns = min(0xffff, max(100, len(self.marker) + sum(
+                        len(f"[Image #{index}] ") for index in range(1, len(self.media_paths) + 1)) + 4))
                     fcntl.ioctl(
                         slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, columns, 0, 0)
                     )
@@ -620,7 +638,7 @@ class _Actor:
                     callback.start()
                     try:
                         seen, tail, submitted = False, b"", False
-                        media_index, waiting_for_image = 0, b""
+                        media_index, waiting_for_image = 0, False
                         while not self.dead.is_set() and self.process.poll() is None:
                             with self.changed:
                                 if self.claim and self.claim.disconnected and self.claim.disconnected.is_set():
@@ -639,9 +657,9 @@ class _Actor:
                                     break
                                 screen = tail + data
                                 seen |= "❯".encode() in screen
-                                if waiting_for_image and waiting_for_image in screen:
-                                    waiting_for_image = b""
-                                tail = screen[-max(4, len(waiting_for_image)):]
+                                if waiting_for_image and self._observe_image_paste(data):
+                                    waiting_for_image = False
+                                tail = screen[-4:]
                             if (
                                 seen
                                 and self.ready.is_set()
@@ -658,7 +676,8 @@ class _Actor:
                                     os.write(master, b"\x1b[200~" + path + b"\x1b[201~")
                                     media_index += 1
                                     # CLI 用光标定位显示标记中的空格。等实际渲染出编号再贴下一张。
-                                    waiting_for_image = f"#{media_index}]".encode()
+                                    waiting_for_image = True
+                                    self.media_screen = b""
                                     tail = b""
                                     continue
                                 # 客户正文交给 Mod。PTY 只接收服务端生成的标记和附件别名。
@@ -730,6 +749,7 @@ class _Actor:
             elif (
                 path == "/prompt"
                 and self.prompt is not None
+                and len(self.media_numbers) == len(self.media_paths)
                 and data.get("marker") == self._terminal_marker()
             ):
                 prompt, self.prompt = self.prompt, None

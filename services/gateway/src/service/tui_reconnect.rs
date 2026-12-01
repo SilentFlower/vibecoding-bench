@@ -297,6 +297,7 @@ pub(super) struct BeforeHeaders {
 
 struct PendingSubmission {
     reply: Weak<Reply>,
+    key: Key,
     delivery: Option<Arc<Delivery>>,
     trace: Option<diagnostics::TraceContext>,
 }
@@ -357,6 +358,7 @@ impl BeforeHeaders {
     pub(super) fn submitted(&self, writer: &Writer, delivery: &Arc<Delivery>) {
         *self.submitted.lock().unwrap() = Some(PendingSubmission {
             reply: Arc::downgrade(&writer.reply),
+            key: writer.key,
             delivery: Some(delivery.clone()),
             trace: diagnostics::current_trace(),
         });
@@ -366,6 +368,7 @@ impl BeforeHeaders {
     pub(super) fn classifier_started(&self, writer: &Writer) {
         *self.submitted.lock().unwrap() = Some(PendingSubmission {
             reply: Arc::downgrade(&writer.reply),
+            key: writer.key,
             delivery: None,
             trace: diagnostics::current_trace(),
         });
@@ -424,7 +427,7 @@ impl Drop for PendingHeaders {
             return;
         };
         let Some(PendingSubmission {
-            reply, delivery, ..
+            reply, key, delivery, ..
         }) = self.owner.submitted.lock().unwrap().take()
         else {
             return;
@@ -447,9 +450,15 @@ impl Drop for PendingHeaders {
                     pending().await
                 }
             };
-            tokio::select! {biased; _=cancel=>{
-                if let Some(delivery) = delivery && let Err(error)=delivery.cancel().await{tracing::warn!(%error,"维护取消的工具回执待核对");}
-            }, _=no_readers(reply.readers.subscribe())=>{},_=operation=>{}}
+            let cancelled = tokio::select! {biased; _=cancel=>true,
+                _=no_readers(reply.readers.subscribe())=>false,_=operation=>false};
+            // 断连和维护可同时唤醒。HTTP 边界已经取消时仍需持久封存本次生成。
+            if (cancelled || cutover.as_ref().is_some_and(|s| s.interrupted() || s.is_cancelled()))
+                && let Some(delivery) = delivery
+                && let Err(error) = delivery.cancel(&key).await
+            {
+                tracing::warn!(%error,"维护取消的工具回执待核对");
+            }
         });
     }
 }
@@ -792,12 +801,17 @@ impl Writer {
             let abandoned = no_readers(readers);
             let cancel = async {
                 match &mut cutover {
-                    Some(signal) => signal.interrupt().await,
+                    Some(signal) => {
+                        if !signal.interrupted() && !signal.is_cancelled() {
+                            signal.interrupt().await;
+                        }
+                    }
                     None => pending().await,
                 }
             };
             let (complete, cancelled) = tokio::select! {biased; _=cancel=>(false,true),_=abandoned=>(false,false),complete=copy=>(complete,false)};
-            if cancelled && let Some(delivery) = &delivery && let Err(error) = delivery.cancel().await {
+            if (cancelled || !complete && cutover.as_ref().is_some_and(|s| s.interrupted() || s.is_cancelled()))
+                && let Some(delivery) = &delivery && let Err(error) = delivery.cancel(&self.key).await {
                 tracing::warn!(%error,"维护取消的工具回执待核对");
             }
             if self.reply.live_only {

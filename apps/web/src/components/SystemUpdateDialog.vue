@@ -28,7 +28,7 @@ type RolloutState = NonNullable<SystemUpdateStatus['account_rollout']>['accounts
 interface Frozen { action: Action; body: SystemUpdateRequest; accountChanged: boolean; label: string; sent: boolean; conflicted: boolean; confirm: boolean; restart: boolean }
 
 const DEFAULT_DRAIN_MINUTES = 1;
-const NODE_PHASES: Record<string, string> = { registering: '等待同步', checking: '核对组件', draining: '等待原工作完成', fenced: '原环境已停止', stopping: '停止原组件', backing_up: '备份资料', backed_up: '已停止，等待切换', switching: '切换组件', restoring: '恢复账号', completed: '同步完成', rolled_back: '已恢复原组件', rolling_back_control: '恢复原组件', platform_restoring: '恢复原组件', platform_restored: '恢复完成', waiting: '等待重试', needs_check: '等待核对' };
+const NODE_PHASES: Record<string, string> = { registering: '等待同步', checking: '核对组件', prefetching: '准备目标材料', prefetched: '目标材料已准备', prepared: '目标材料已准备', failed: '目标材料准备失败', draining: '等待原工作完成', fenced: '原环境已停止', stopping: '停止原组件', backing_up: '备份资料', backed_up: '已停止，等待切换', switching: '切换组件', restoring: '恢复账号', completed: '同步完成', rolled_back: '已恢复原组件', rolling_back_control: '恢复原组件', platform_restoring: '恢复原组件', platform_restored: '恢复完成', waiting: '等待重试', needs_check: '等待核对' };
 const ROLLOUT_STATES: Record<RolloutState, string> = { queued: '待更新', updating: '更新中', updated: '已更新', stopped: '保留启停状态', waiting: '等待空闲', needs_check: '待核对' };
 const ROLLOUT_TONES: Record<RolloutState, string> = { queued: 'info', updating: 'info', updated: 'success', stopped: 'neutral', waiting: 'warning', needs_check: 'warning' };
 const RECEIPT_STATES: Record<SystemTuiReceipt['state'], string> = {

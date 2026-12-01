@@ -37,6 +37,22 @@ from tui_messages import (
 class SessionTests(unittest.TestCase):
     """固定版结构化事件和账号内原生进程预留的回归。"""
 
+    def test_image_paste_uses_rendered_numbers_across_history_and_redraws(self):
+        """附件编号沿原 CLI 渲染，分块、历史及重绘均保持当前提示归属。@return 无。"""
+        for first in (1, 2, 10):
+            with self.subTest(first=first):
+                actor = SimpleNamespace(media_numbers=[], media_screen=b"", marker="Flower session fixture")
+                first_marker = f"[Image\x1b[10G#{first}]".encode()
+                for part in (first_marker[:3], first_marker[3:10], first_marker[10:-1]):
+                    self.assertFalse(_Actor._observe_image_paste(actor, part))
+                self.assertTrue(_Actor._observe_image_paste(actor, first_marker[-1:]))
+                self.assertEqual(_Actor._terminal_marker(actor), f"[Image #{first}] Flower session fixture")
+                actor.media_screen = b""
+                self.assertFalse(_Actor._observe_image_paste(actor, first_marker + b" "))
+                self.assertTrue(_Actor._observe_image_paste(actor, f"[Image #{first + 1}]".encode()))
+                self.assertEqual(_Actor._terminal_marker(actor),
+                                 f"[Image #{first}] [Image #{first + 1}] Flower session fixture")
+
     def test_classifier_can_use_room_for_its_background_agent_after_parent_exit(self):
         """只借用同一账号、主体和公开会话的工具等待位置。@return 无。"""
         scope = (13, "env", 1, 4, "public")

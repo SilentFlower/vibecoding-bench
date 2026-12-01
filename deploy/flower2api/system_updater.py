@@ -38,7 +38,7 @@ STATE_LIMIT = 8 * 1024 * 1024
 # 正常安装约 10 步；恢复反复进入阶段时只保留最近记录，避免操作文件无界增长。
 STEP_LIMIT = 64
 FAST_CUTOVER_SETTLE_SECONDS = 30
-TUI_ROLLOUT_RETRY_SECONDS = 15
+ACCOUNT_ROLLOUT_RETRY_SECONDS = 15
 
 
 class UpdateConflict(ValueError):
@@ -308,24 +308,26 @@ class SystemUpdater:
                     or self._kernel_rollout_ready(operation)):
                 self.rollout_worker = threading.Thread(target=self._run_rollout, daemon=True, name='v3-update-account-rollout')
                 self.rollout_worker.start()
-            elif self.rollout_retry is None and any(self._waiting_for_tui(item) for item in accounts):
-                self.rollout_retry = threading.Timer(TUI_ROLLOUT_RETRY_SECONDS, self._retry_tui_rollout,
+            elif self.rollout_retry is None and any(self._waiting_for_rollout(item) for item in accounts):
+                self.rollout_retry = threading.Timer(ACCOUNT_ROLLOUT_RETRY_SECONDS, self._retry_account_rollout,
                     args=(operation['operation_id'],))
                 self.rollout_retry.daemon = True
                 self.rollout_retry.start()
 
     @staticmethod
-    def _waiting_for_tui(item: dict) -> bool:
-        return item['state'] == 'waiting' and item.get('wait_reason') == 'tui_receipt'
+    def _waiting_for_rollout(item: dict) -> bool:
+        """只续办已确认的临时等待，来源异常保留人工核对。@param item 原账号进度。@return 是否可再次尝试。"""
+        return item['state'] == 'waiting'
 
-    def _retry_tui_rollout(self, identifier: str) -> None:
+    def _retry_account_rollout(self, identifier: str) -> None:
+        """按当前原操作重排临时等待，保持已完成账号及其他维护归属。@param identifier 原操作。@return 无。"""
         with self.lock:
             self.rollout_retry = None
             operation = self._current_rollout()
             if (not self.state.get('active_operation') and operation and operation['operation_id'] == identifier
                     and operation.get('admission_reopened_at')):
                 # 保留原操作与账号代次，正常业务和其他账号始终可前进。
-                waiting = [item for item in operation['account_rollout'].values() if self._waiting_for_tui(item)]
+                waiting = [item for item in operation['account_rollout'].values() if self._waiting_for_rollout(item)]
                 for item in waiting:
                     item.update(state='queued', error=None)
                 if waiting:
@@ -611,6 +613,12 @@ class SystemUpdater:
             if self._cancelled(operation):
                 self._finish(operation, 'cancelled')
                 return
+            prefetch_nodes = getattr(self.backend, 'prefetch_nodes', None)
+            if prefetch_nodes is not None:
+                prefetch_nodes(operation, selected, lambda: self._record(operation), lambda: self._cancelled(operation))
+                if self._cancelled(operation):
+                    self._finish(operation, 'cancelled')
+                    return
             capability = getattr(self.backend, 'fast_transition', None)
             fast = bool(capability and capability(operation['original'], selected))
             supports_rollout = getattr(self.backend, 'supports_local_rollout', None)
@@ -643,7 +651,7 @@ class SystemUpdater:
             self.backend.block(operation)
             operation['admission_blocked_at'] = utc_now()
             self._record(operation)
-            quick_drain = fast and not self._cancelled(operation) and self.backend.cancel_inference(operation) is not False
+            quick_drain = (fast or rolling) and not self._cancelled(operation) and self.backend.cancel_inference(operation) is not False
             timeout = FAST_CUTOVER_SETTLE_SECONDS if quick_drain else operation['request']['drain_timeout_seconds']
             deadline = time.monotonic() + timeout
             while True:
@@ -829,6 +837,8 @@ class SystemUpdater:
         descriptor = None
         try:
             descriptor = acquire_storage_lock(Path(self.policy['data_root']))
+            if operation.get('node_prefetch_image'):
+                self.backend.cancel_node_prefetch(operation, lambda: self._record(operation))
             if operation['phase'] in ('cleaning', 'succeeded_cleanup_pending'):
                 self._phase(operation, 'cleaning', admission_reopened_at=operation.get('admission_reopened_at') or utc_now())
                 self._clean(operation)

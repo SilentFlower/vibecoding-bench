@@ -376,7 +376,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
            failure_boundaries=False,
            current_text_blocks=False, signed_tool_history=False, signed_tool_response=None, split_history_tools=False,
            v1_runtime=None, v1_ignore_rollback=None,
-           parallel_tools=False, reconnect_tool_stream=False, interrupted_tool_stream=None,
+           parallel_tools=False, reconnect_tool_stream=False, interrupted_tool_stream=None, system_update_cancel=None,
            current_images=False, current_image_ending="text", image_cache_contract=False,
            auto_tool_choice=None, receipt_auto_tool_choice=None, auto_tool_direct_text=False, prior_auto_source=None,
            adaptive_thinking_model=None, adaptive_thinking_display="updates", thinking_display_model=None,
@@ -428,6 +428,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
     @param mixed_context_keep_all 可选，混版交接时显式保留全部思考的模型。
     @param failure_boundaries 是否分别在模型收件前后切断隔离连接。
     @param interrupted_tool_stream 截断位置，按下一工具首帧是否交付核对原回执重试。
+    @param system_update_cancel 使用原维护入口取消实际生成，并核对持久消费事实。
     @param stock_client 是否通过真实外部 CLI 验证完整 V2 输入与工具回执。
     @param stock_managed_policy 可选，为隔离账号安装正式受管直发策略。
     @param stock_content_capture 是否同时开启 Debug 诊断和隔离账号内容采集。
@@ -583,7 +584,8 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                     response_json(self, {"error": "invalid_grant"}, status=400)
                 return
             accepted_path = (self.path == "/v1/messages"
-                             or ((v1_runtime is not None or ignore_system_prompt or direct_versions or image_cache_contract)
+                             or ((v1_runtime is not None or ignore_system_prompt or direct_versions or image_cache_contract
+                                  or system_update_cancel)
                                  and self.path == "/v1/messages?beta=true"))
             bearer = self.headers.get("Authorization")
             if not accepted_path or bearer != "Bearer " + expected_token:
@@ -767,6 +769,8 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                 response_model = None if signed_tool_response == "missing-model" else body["model"]
                 wire = fixture_tool_sse(content, with_signature=signed_tool_history, second=second,
                                         model=response_model, thinking_text=signed_thinking_text, redacted=redacted_thinking)
+            elif system_update_cancel and restart:
+                wire = message_sse({"type": "text", "text": FINAL}, "end_turn", "msg_maintenance_fresh")
             elif cut_tool_reply:
                 if interrupted_tool_stream == "after-tool-start":
                     prefix, remaining, terminal = fixture_reconnect_sse(tool["name"], usage=INTERRUPTED_USAGE)
@@ -1023,7 +1027,16 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
             rollback_binding = {**binding, "generation": binding["generation"] + 1, "release_id": "ci-4311-1"}
             gate = build_cutover_record(temporary, rollback_binding, deployment, release)
             gate_env = {"V3_UPDATE_GATE_DIR": str(gate), "V3_ACCOUNT_RELEASE": release}
+        elif system_update_cancel:
+            gate = build_cutover_record(temporary, binding, deployment, release)
+            gate_env = {"V3_UPDATE_GATE_DIR": str(gate), "V3_ACCOUNT_RELEASE": release}
         control = start_gateway(previous[1] if previous else gateway, release, **gate_env)
+
+        def restart_gateway():
+            """重启同一网关，复验原账本在全新进程中的拒绝及新问题准入。@return 无。"""
+            nonlocal control
+            stop(control)
+            control = start_gateway(gateway, release, **gate_env)
 
         def sender_status():
             return json.loads(call(8091, "GET", "/internal/status", secret)[1])
@@ -1627,6 +1640,20 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
         follow = {**body, "stream": (reconnect_tool_stream or slow_tool_stream or interrupted_tool_stream is not None
                                    or replay_unknown_receipt in ("live", "complete")),
                   "messages": [*messages, {"role": "assistant", "content": offered}, result]}
+        if system_update_cancel:
+            try:
+                from fixtures.native_model_send.system_update_cancel import verify_cancel
+
+                proof = verify_cancel(manage, token, headers, follow, received, gate, sender_status,
+                    lambda body: call(18090, "POST", "/admin/runtime/system-update/cutover", admin, body,
+                        {"X-V3-Service-Token": internal}),
+                    lambda: restart(source, "maintenance_receipt_retry"), restart_gateway,
+                    read_tool_stream_data_lines, fixture_command_has, AFTER_RESTART,
+                    after_tool_start=system_update_cancel == "after-tool-start")
+            finally:
+                finish_stream.set()
+            verify_model(received[:2], policy="append", old_content=old_result)
+            return proof
         custom_type_receipt = explicit_custom_tool_type or receipt_explicit_custom_tool_type
         if custom_type_receipt:
             receipt_tools = deepcopy(declared)
@@ -6575,6 +6602,8 @@ def main():
     scenario.add_argument("--interrupted-tool-stream", nargs="?", const="before-tool",
                           choices=("before-tool", "after-tool-start"),
                           help="截断已开始交付的续轮，按下一工具首帧是否交付核对原回执重试")
+    scenario.add_argument("--system-update-cancel", choices=("before-tool", "after-tool-start"),
+                          help="维护取消真实续轮，核对工具消费、防重放、实际资源与新问题")
     scenario.add_argument("--slow-tool-stream", action="store_true")
     scenario.add_argument("--cancel-and-change-question", action="store_true")
     scenario.add_argument("--cancel-before-response-headers", nargs="?", const="sse", choices=("sse", "json"),
@@ -6673,7 +6702,7 @@ def main():
                      or args.replay_unknown_receipt is not None
                      or bool(args.structured_output_contract or args.forced_tool_choice_contract) or args.no_tool_choice_contract
                      or args.disable_parallel_tool_use_contract or bool(args.oauth_rotation or args.provider_quota)
-                     or args.slow_tool_stream or args.interrupted_tool_stream is not None
+                     or args.slow_tool_stream or args.interrupted_tool_stream is not None or args.system_update_cancel is not None
                      or bool(auxiliary_mode or args.agent_progress)
                      or bool(args.thinking_display_contract)
                      or bool(args.fixed_thinking_model and not (previous or args.mixed_image_peers))
@@ -6700,7 +6729,7 @@ def main():
         if sha256(args.v1_ignore_rollback[1].read_bytes()).hexdigest() != PREVIOUS_V1_RUNTIME_SHA256:
             parser.error("上一发行 V1 启动器摘要不符")
     stock_policy = ignore_rollback = None
-    if (args.ignore_system_prompt or args.direct_versions or args.image_cache_contract) and args.v1_runtime is None:
+    if (args.ignore_system_prompt or args.direct_versions or args.image_cache_contract or args.system_update_cancel) and args.v1_runtime is None:
         from verify_tui_installed_direct_stock import install_stock_policy
 
         # V2 本场景使用受管直发，固定 CLI 按生产策略向本地 HTTPS 模型请求。
@@ -6746,7 +6775,8 @@ def main():
                        v1_runtime=args.v1_runtime, v1_ignore_rollback=args.v1_ignore_rollback,
                        parallel_tools=args.parallel_new_tools is not None,
                        reconnect_tool_stream=args.reconnect_tool_stream, slow_tool_stream=args.slow_tool_stream,
-                       interrupted_tool_stream=args.interrupted_tool_stream,
+                       interrupted_tool_stream=args.interrupted_tool_stream or args.system_update_cancel,
+                       system_update_cancel=args.system_update_cancel,
                        current_images=args.current_images, image_cache_contract=args.image_cache_contract,
                        cancel_and_change_question=args.cancel_and_change_question,
                        cancel_before_response_headers=args.cancel_before_response_headers,

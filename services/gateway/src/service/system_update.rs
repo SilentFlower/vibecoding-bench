@@ -12,7 +12,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
@@ -34,10 +34,12 @@ static ACTIVITIES: LazyLock<Mutex<usize>> = LazyLock::new(|| Mutex::new(0));
 static INFERENCE_CUTOVER: LazyLock<watch::Sender<Option<CutoverScope>>> =
     LazyLock::new(|| watch::channel(None).0);
 
+/// 同代切换的推理范围，原回执保全与当前生成取消分别协商。
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CutoverScope {
     pub(super) epoch: Uuid,
     pub(super) preserve_tui: bool,
+    pub(super) cancel_tui_inference: bool,
 }
 
 /// 维护前接纳的推理和预热使用同一代关闭信号。
@@ -69,8 +71,11 @@ impl InferenceCutover {
     }
 
     fn should_cancel(&self, scope: Option<CutoverScope>) -> bool {
-        scope
-            .is_some_and(|scope| !scope.preserve_tui || !self.protected_tui.load(Ordering::Acquire))
+        scope.is_some_and(|scope| {
+            !scope.preserve_tui
+                || scope.cancel_tui_inference
+                || !self.protected_tui.load(Ordering::Acquire)
+        })
     }
 
     /// 等待原请求之后发布的切换信号。@return 本次推理进入维护取消。
@@ -214,10 +219,77 @@ pub(crate) fn startup_database_verified(_path: &Path) -> bool {
 /// 一项真实在途活动的 RAII 证明。
 pub struct UpdateActivity;
 
+/// 原响应体的维护归属；客户端断连时同时收口专用监护。
 struct TrackedBody {
+    state: Arc<Mutex<TrackedBodyState>>,
+    cancellation: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// 供原HTTP读取与维护取消共同核对的单份响应状态。
+struct TrackedBodyState {
     inner: Body,
     activity: Option<Arc<UpdateActivity>>,
-    cutover: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    interrupted: bool,
+    waker: Option<Waker>,
+}
+
+impl TrackedBody {
+    /// 让维护监护独立于HTTP写窗口，原工具首帧保护与取消在同一响应锁内核对。
+    /// @param inner 原响应体。@param activity 原在途证明。@param cutover 本次维护订阅。
+    /// @return 沿原生命周期交付的响应体。
+    fn new(
+        inner: Body,
+        activity: Option<Arc<UpdateActivity>>,
+        cutover: Option<InferenceCutover>,
+    ) -> Self {
+        let state = Arc::new(Mutex::new(TrackedBodyState {
+            inner,
+            activity,
+            interrupted: false,
+            waker: None,
+        }));
+        let cancellation = cutover.map(|mut signal| {
+            let state = Arc::downgrade(&state);
+            tokio::spawn(async move {
+                while signal.epoch.changed().await.is_ok() {
+                    let Some(state) = state.upgrade() else { return };
+                    let (upstream, activity, waker) = {
+                        let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+                        if !signal.should_cancel(*signal.epoch.borrow()) {
+                            continue;
+                        }
+                        // poll_frame可能刚登记工具保护；取得同一锁后再解释实际取消范围。
+                        signal.interrupted.store(true, Ordering::Release);
+                        state.interrupted = true;
+                        (
+                            std::mem::replace(&mut state.inner, Body::empty()),
+                            state.activity.take(),
+                            state.waker.take(),
+                        )
+                    };
+                    // V2后台仍持有自己的活动证明，回执与用量收口后才归还最后一个名额。
+                    drop(upstream);
+                    drop(activity);
+                    if let Some(waker) = waker {
+                        waker.wake();
+                    }
+                    return;
+                }
+            })
+        });
+        Self {
+            state,
+            cancellation,
+        }
+    }
+}
+
+impl Drop for TrackedBody {
+    fn drop(&mut self) {
+        if let Some(cancellation) = self.cancellation.take() {
+            cancellation.abort();
+        }
+    }
 }
 
 impl HttpBody for TrackedBody {
@@ -228,30 +300,33 @@ impl HttpBody for TrackedBody {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        let this = self.get_mut();
-        if let Some(cutover) = this.cutover.as_mut()
-            && cutover.as_mut().poll(cx).is_ready()
-        {
-            // 先丢弃上游流，允许原传输收尾，再归还网关活动证明。
-            this.cutover = None;
-            this.inner = Body::empty();
-            this.activity.take();
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.interrupted {
+            state.interrupted = false;
             return Poll::Ready(Some(Err(AxumError::new(std::io::Error::other(
                 "平台更新已中断推理流",
             )))));
         }
-        let result = Pin::new(&mut this.inner).poll_frame(cx);
+        state.waker = Some(cx.waker().clone());
+        let result = Pin::new(&mut state.inner).poll_frame(cx);
         if matches!(&result, Poll::Ready(None) | Poll::Ready(Some(Err(_)))) {
-            this.activity.take();
+            state.activity.take();
         }
         result
     }
 
     fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        !state.interrupted && state.inner.is_end_stream()
     }
     fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.interrupted {
+            // 取消错误尚待交付，不能让HTTP编码器把空上游解释成成功的零字节响应。
+            SizeHint::default()
+        } else {
+            state.inner.size_hint()
+        }
     }
 }
 
@@ -404,12 +479,19 @@ pub fn snapshot() -> Result<Value, AppError> {
     value["enabled"] = json!(true);
     value["inference_cutover"] = json!(true);
     value["tui_receipt_cutover"] = json!(true);
+    value["tui_inference_cutover"] = json!(true);
     Ok(value)
 }
 
 /// 在宿主已经封闭准入的同一代发布推理关闭信号。
-/// @param operation 原维护操作。@param epoch 原维护代次。@param preserve_tui 是否保留原 V2 活动。@return 同代接管证明。
-pub(crate) fn cutover(operation: &str, epoch: &str, preserve_tui: bool) -> Result<Value, AppError> {
+/// @param operation 原维护操作。@param epoch 原维护代次。@param preserve_tui 是否保留原 V2 回执。
+/// @param cancel_tui_inference 是否同时取消已进入工具保护的当前生成。@return 同代接管证明。
+pub(crate) fn cutover(
+    operation: &str,
+    epoch: &str,
+    preserve_tui: bool,
+    cancel_tui_inference: bool,
+) -> Result<Value, AppError> {
     let _active = ACTIVITIES.lock().unwrap_or_else(|error| error.into_inner());
     let current = gate()?.ok_or_else(|| AppError::BadRequest("未启用平台更新门禁".into()))?;
     if current.phase != "blocked"
@@ -420,10 +502,11 @@ pub(crate) fn cutover(operation: &str, epoch: &str, preserve_tui: bool) -> Resul
     }
     let epoch_id =
         Uuid::parse_str(epoch).map_err(|_| AppError::BadRequest("更新代次无效".into()))?;
-    if INFERENCE_CUTOVER
-        .borrow()
-        .is_some_and(|scope| scope.epoch == epoch_id && scope.preserve_tui != preserve_tui)
-    {
+    if INFERENCE_CUTOVER.borrow().is_some_and(|scope| {
+        scope.epoch == epoch_id
+            && (scope.preserve_tui != preserve_tui
+                || scope.cancel_tui_inference != cancel_tui_inference)
+    }) {
         return Err(AppError::Conflict("本次更新已冻结推理切换范围".into()));
     }
     INFERENCE_CUTOVER.send_if_modified(|current| {
@@ -433,10 +516,14 @@ pub(crate) fn cutover(operation: &str, epoch: &str, preserve_tui: bool) -> Resul
         *current = Some(CutoverScope {
             epoch: epoch_id,
             preserve_tui,
+            cancel_tui_inference,
         });
         true
     });
-    Ok(json!({"operation_id":operation,"epoch":epoch,"accepted":true,"preserve_tui":preserve_tui}))
+    Ok(
+        json!({"operation_id":operation,"epoch":epoch,"accepted":true,"preserve_tui":preserve_tui,
+        "cancel_tui_inference":cancel_tui_inference}),
+    )
 }
 
 fn exempt(method: &Method, path: &str) -> bool {
@@ -544,6 +631,7 @@ pub async fn middleware(mut request: Request, next: Next) -> Response {
         }
     };
     let activity = Arc::new(activity);
+    let body_cutover = cutover.clone();
     let mut wait = cutover.map(|mut signal| {
         request.extensions_mut().insert(activity.clone());
         request.extensions_mut().insert(signal.clone());
@@ -562,11 +650,7 @@ pub async fn middleware(mut request: Request, next: Next) -> Response {
     let (parts, body) = response.into_parts();
     Response::from_parts(
         parts,
-        Body::new(TrackedBody {
-            inner: body,
-            activity: Some(activity),
-            cutover: wait,
-        }),
+        Body::new(TrackedBody::new(body, Some(activity), body_cutover)),
     )
 }
 
@@ -593,49 +677,186 @@ mod tests {
     async fn response_guard_remains_until_body_eof_or_error() {
         let mut body = {
             *ACTIVITIES.lock().unwrap() += 1;
-            TrackedBody {
-                inner: Body::from_stream(stream::iter([
+            TrackedBody::new(
+                Body::from_stream(stream::iter([
                     Ok::<_, std::io::Error>(Bytes::from_static(b"first")),
                     Ok(Bytes::from_static(b"last")),
                 ])),
-                activity: Some(Arc::new(UpdateActivity)),
-                cutover: None,
-            }
+                Some(Arc::new(UpdateActivity)),
+                None,
+            )
         };
         assert_eq!(
             body.frame().await.unwrap().unwrap().into_data().unwrap(),
             "first"
         );
-        assert!(body.activity.is_some());
+        assert!(body.state.lock().unwrap().activity.is_some());
         assert_eq!(
             body.frame().await.unwrap().unwrap().into_data().unwrap(),
             "last"
         );
-        assert!(body.activity.is_some());
+        assert!(body.state.lock().unwrap().activity.is_some());
         assert!(body.frame().await.is_none());
-        assert!(body.activity.is_none());
+        assert!(body.state.lock().unwrap().activity.is_none());
         *ACTIVITIES.lock().unwrap() += 1;
-        let mut failed = TrackedBody {
-            inner: Body::from_stream(stream::iter([Err::<Bytes, _>(std::io::Error::other(
+        let mut failed = TrackedBody::new(
+            Body::from_stream(stream::iter([Err::<Bytes, _>(std::io::Error::other(
                 "合成断流",
             ))])),
-            activity: Some(Arc::new(UpdateActivity)),
-            cutover: None,
-        };
+            Some(Arc::new(UpdateActivity)),
+            None,
+        );
         assert!(failed.frame().await.unwrap().is_err());
-        assert!(failed.activity.is_none());
+        assert!(failed.state.lock().unwrap().activity.is_none());
+    }
+
+    /// 真实慢读HTTP窗口停滞后，普通流及V2后台转交仍须中断并归还活动。
+    #[tokio::test]
+    async fn http_backpressure_cutover_releases_upstream_and_activity() {
+        use super::{INFERENCE_CUTOVER, middleware};
+        use crate::service::tui_reconnect::{Reconnects, Reservation};
+        use axum::Router;
+        use axum::extract::Request;
+        use axum::middleware::from_fn;
+        use axum::response::Response;
+        use axum::routing::post;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio::sync::oneshot;
+
+        if std::env::var("FLOWER_VERIFY_HTTP_CUTOVER").as_deref() != Ok("1") {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "service::system_update::tests::http_backpressure_cutover_releases_upstream_and_activity", "--nocapture"])
+                .env("FLOWER_VERIFY_HTTP_CUTOVER", "1")
+                .env_remove("V3_UPDATE_GATE_DIR")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        for reconnect in [false, true] {
+            INFERENCE_CUTOVER.send_replace(None);
+            let observed = Arc::new(Mutex::new(None));
+            let sent = Arc::new(AtomicUsize::new(0));
+            let (upstream, frames) = mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+            let frames = Arc::new(Mutex::new(Some(frames)));
+            let handler_activity = observed.clone();
+            let app = Router::new()
+                .route(
+                    "/v1/messages",
+                    post(move |request: Request| {
+                        let frames = frames.clone();
+                        let observed = handler_activity.clone();
+                        async move {
+                            let activity = request
+                                .extensions()
+                                .get::<Arc<UpdateActivity>>()
+                                .unwrap()
+                                .clone();
+                            *observed.lock().unwrap() = Some(Arc::downgrade(&activity));
+                            let source = Response::new(Body::from_stream(ReceiverStream::new(
+                                frames.lock().unwrap().take().unwrap(),
+                            )));
+                            if !reconnect {
+                                return source;
+                            }
+                            let cutover = request
+                                .extensions()
+                                .get::<InferenceCutover>()
+                                .unwrap()
+                                .clone();
+                            cutover.protect_tui();
+                            let index = Reconnects::default();
+                            let Reservation::First(writer) =
+                                index.reserve([1; 32], 1, "synthetic").unwrap()
+                            else {
+                                panic!("应获得初次提交权")
+                            };
+                            writer
+                                .publish(source, Some(cutover), None, Some(activity), None)
+                                .await
+                                .unwrap()
+                        }
+                    }),
+                )
+                .layer(from_fn(middleware));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let (closed, closed_result) = oneshot::channel();
+            let sent_source = sent.clone();
+            tokio::spawn(async move {
+                let chunk = Bytes::from(vec![b'x'; 65536]);
+                for _ in 0..2048 {
+                    if upstream.send(Ok(chunk.clone())).await.is_err() {
+                        let _ = closed.send(());
+                        return;
+                    }
+                    sent_source.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            let mut client = TcpStream::connect(address).await.unwrap();
+            client
+                .write_all(
+                    b"POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut headers = [0u8; 4096];
+            assert!(client.read(&mut headers).await.unwrap() > 0);
+            let mut stalled = false;
+            for _ in 0..30 {
+                let before = sent.load(Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if before > 0 && sent.load(Ordering::Relaxed) == before {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    if sent.load(Ordering::Relaxed) == before {
+                        stalled = true;
+                        break;
+                    }
+                }
+            }
+            assert!(stalled, "实际HTTP发送窗口应持续形成背压");
+            eprintln!(
+                "真实慢读背压已稳定200ms，V2={reconnect}，上游帧数={}",
+                sent.load(Ordering::Relaxed)
+            );
+            INFERENCE_CUTOVER.send_replace(Some(CutoverScope {
+                epoch: Uuid::new_v4(),
+                preserve_tui: true,
+                cancel_tui_inference: true,
+            }));
+            tokio::time::timeout(Duration::from_millis(500), closed_result)
+                .await
+                .expect("慢读连接保持打开时，上游应被维护取消")
+                .unwrap();
+            assert!(
+                observed
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .upgrade()
+                    .is_none(),
+                "原活动名额应实际归还"
+            );
+            assert_eq!(*ACTIVITIES.lock().unwrap(), 0);
+            drop(client);
+            server.abort();
+        }
     }
 
     #[tokio::test]
     async fn cutover_drops_hung_inference_upstream_and_keeps_new_subscribers_open() {
         let (sender, signal) = watch::channel(None);
         let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(1);
-        let mut cutover = InferenceCutover::new(signal);
-        let mut body = TrackedBody {
-            inner: Body::from_stream(ReceiverStream::new(rx)),
-            activity: None,
-            cutover: Some(Box::pin(async move { cutover.cancelled().await })),
-        };
+        let cutover = InferenceCutover::new(signal);
+        let mut body = TrackedBody::new(
+            Body::from_stream(ReceiverStream::new(rx)),
+            None,
+            Some(cutover),
+        );
         assert!(
             tokio::time::timeout(Duration::from_millis(10), body.frame())
                 .await
@@ -645,6 +866,7 @@ mod tests {
         sender.send_replace(Some(CutoverScope {
             epoch: uuid::Uuid::new_v4(),
             preserve_tui: false,
+            cancel_tui_inference: false,
         }));
         let result = tokio::time::timeout(Duration::from_secs(1), body.frame())
             .await
@@ -664,6 +886,7 @@ mod tests {
         sender.send_replace(Some(CutoverScope {
             epoch: uuid::Uuid::new_v4(),
             preserve_tui: true,
+            cancel_tui_inference: false,
         }));
         assert!(ordinary.is_cancelled());
         assert!(!v2.is_cancelled());
@@ -675,6 +898,72 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// 先交付工具首帧的旧协议保留原轮，新协商可以收口同一保护流。
+    #[tokio::test]
+    async fn first_tool_frame_keeps_original_scoped_protection() {
+        use futures_util::StreamExt;
+        let (sender, receiver) = watch::channel(None);
+        let (upstream, frames) = mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+        let signal = InferenceCutover::new(receiver);
+        let first = signal.clone();
+        let source = stream::once(async move {
+            first.protect_tui();
+            Ok::<_, std::io::Error>(Bytes::from_static(b"tool_start"))
+        })
+        .chain(ReceiverStream::new(frames));
+        let mut body = TrackedBody::new(Body::from_stream(source), None, Some(signal));
+        assert_eq!(
+            body.frame().await.unwrap().unwrap().into_data().unwrap(),
+            "tool_start"
+        );
+        sender.send_replace(Some(CutoverScope {
+            epoch: Uuid::new_v4(),
+            preserve_tui: true,
+            cancel_tui_inference: false,
+        }));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), upstream.closed())
+                .await
+                .is_err()
+        );
+        sender.send_replace(Some(CutoverScope {
+            epoch: Uuid::new_v4(),
+            preserve_tui: true,
+            cancel_tui_inference: true,
+        }));
+        tokio::time::timeout(Duration::from_secs(1), upstream.closed())
+            .await
+            .unwrap();
+        assert!(body.frame().await.unwrap().is_err());
+    }
+
+    /// 新语义取消当前工具生成，实际响应体断开并释放上游连接。@return 无。
+    #[tokio::test]
+    async fn scoped_cutover_cancels_protected_generation_when_negotiated() {
+        let (sender, receiver) = watch::channel(None);
+        let (upstream, frames) = mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+        let signal = InferenceCutover::new(receiver);
+        signal.protect_tui();
+        let mut body = TrackedBody::new(
+            Body::from_stream(ReceiverStream::new(frames)),
+            None,
+            Some(signal),
+        );
+        sender.send_replace(Some(CutoverScope {
+            epoch: uuid::Uuid::new_v4(),
+            preserve_tui: true,
+            cancel_tui_inference: true,
+        }));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), body.frame())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        assert!(upstream.is_closed());
     }
 
     #[test]

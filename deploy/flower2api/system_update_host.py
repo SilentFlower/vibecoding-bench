@@ -389,8 +389,10 @@ class HostDeployment:
 
     def plan_tui_kernel(self, operation: dict) -> dict | None:
         """冻结中央节点的原版与目标制品。@param operation 原系统更新。@return 制品切换意图。"""
-        original = self.verify_images(operation['original']['selection'])['account']
-        target = self.verify_images(operation['selected']['selection'])['account']
+        before, after = operation['original']['selection'], operation['selected']['selection']
+        original = self.verify_images(before)['account']
+        # 完整来源选择相同就复用本次观察，最终健康仍核对实际运行来源。
+        target = original if before['account'] == after['account'] else self.verify_images(after)['account']
         return rollout_request(original, target, operation['operation_id'])
 
     def _run_tui_kernel(self, image: str, action: str, request: dict) -> dict:
@@ -622,7 +624,10 @@ class HostDeployment:
         if evidence.get('phase') != 'blocked' and not control_only:
             self._require_v2_tools_complete(self.request('gateway', '/admin/runtime/system-update/status'))
         deadline = time.monotonic() + 5
-        while evidence.get('phase') == 'blocked' and evidence.get('ready') is not True:
+        while evidence.get('phase') == 'blocked' and (evidence.get('ready') is not True
+                or control_only and any(not item.get('roles')
+                    and '环境正在维护，镜像归属待核对' in item.get('blockers', [])
+                    for item in evidence['environments'])):
             # 已排空后的冻结必须使用完整快照；历史程序的只读占锁不能变成缺失角色来源。
             if time.monotonic() >= deadline:
                 raise ValueError('维护冻结快照仍有未收口活动或未知证据')
@@ -732,17 +737,23 @@ class HostDeployment:
     def cancel_inference(self, operation: dict) -> bool:
         """通知原网关关闭推理，或保留待回执并等待实际流量排空。
         :param operation: 冻结的更新操作。
-        :return: 全局快速取消已接受时为真，保护 V2 的路径继续使用原排空期限。
+        :return: 已接受取消全部当前生成时为真，旧 V2 保护轮沿原排空期限。
         """
         rolling = operation.get('rolling_accounts') is True
-        status = self._cutover_status(operation) if rolling else {}
-        scoped = status.get('tui_receipt_cutover') is True
+        status = self._cutover_status(operation)
+        if not operation.get('fast_transition') and not (rolling
+                and status.get('inference_cutover') is True and status.get('tui_receipt_cutover') is True):
+            return False
+        scoped = rolling and status.get('tui_receipt_cutover') is True
         # 旧网关只有全局取消。账号环境由滚动流程保留时，沿已关闭的准入自然排空。
         if not scoped and status.get('tui_tool_pending') is True:
             return False
         body = {key: operation[key] for key in ('operation_id', 'epoch')}
         if scoped:
             body['preserve_tui'] = True
+            if status.get('tui_inference_cutover') is True:
+                # 原已保存工具组继续保全，当前生成按同一维护信号持久取消。
+                body['cancel_tui_inference'] = True
         try:
             receipt = self.request('gateway', '/admin/runtime/system-update/cutover', body, timeout=5)
         except HTTPError as error:
@@ -757,7 +768,7 @@ class HostDeployment:
             return False
         if receipt.get('accepted') is not True or any(receipt.get(key) != value for key, value in body.items()):
             raise ValueError('网关推理取消回执归属无效')
-        return not scoped
+        return not scoped or body.get('cancel_tui_inference') is True
 
     def _archive_restored_node_jobs(self, operation: dict) -> None:
         """归档旧编排器不能重用的已恢复节点记录。"""
@@ -850,6 +861,113 @@ class HostDeployment:
                     and row.get('preparation', {}).get('retry_at', 0) <= time.time() for row in nodes)):
                 self.request('orchestrator', '/internal/v3/system-updates/nodes', body, timeout=30)
             time.sleep(1)
+
+    def prefetch_nodes(self, operation: dict, selected: dict, save, cancelled) -> None:
+        """在原版接单时用可信候选预取节点材料，取消只收口本维护容器。
+
+        @param operation 原操作。@param selected 已验证目标。@param save 持久回调。
+        @param cancelled 本次取消状态。@return 无；离线节点继续原独立同步。
+        """
+        image = self.verify_images(selected['selection'])['control']
+        if (image['Config'].get('Labels') or {}).get('vibebench.node-image-prefetch') != '1':
+            return
+        bench = self.data / 'bench'
+        folder = self.root / 'operations' / operation['operation_id']
+        if bench.resolve() != bench:
+            raise ValueError('节点材料准备资料根必须为真实路径')
+        name = 'flower-node-prefetch-' + operation['operation_id']
+        label = 'vibebench.node-prefetch-owner=' + operation['operation_id']
+
+        if operation.get('node_prefetch_image', image['Id']) != image['Id']:
+            raise ValueError('节点材料准备的候选镜像已变化')
+        # 意图先落盘，执行器掉电后仍可精确收口本次维护容器。
+        operation['node_prefetch_image'] = image['Id']
+        request = {key: operation[key] for key in ('operation_id', 'epoch', 'target_release')}
+        request.update(deployment=self.policy['deployment'], selection=selected['selection'])
+        operation['cluster_nodes'] = {'phase': 'prefetching', 'nodes': []}
+        save()
+        if cancelled():
+            self.cancel_node_prefetch(operation, save)
+            operation['cluster_nodes']['phase'] = 'cancelled'
+            save()
+            return
+        command = ['docker', 'run', '--rm', '-i', '--name', name, '--label', label,
+            '--network', 'host', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+            '--mount', f'type=bind,src={bench},dst=/data,readonly',
+            '--mount', f'type=bind,src={folder},dst=/operation,readonly',
+            '--mount', 'type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock',
+            '--tmpfs', '/run/node-prefetch:mode=0700', '--tmpfs', '/tmp:mode=1777',
+            '--entrypoint', 'python3', image['Id'], '-m', 'system_update_prefetch']
+        payload = json.dumps(request).encode()
+        stopping = False
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                while True:
+                    try:
+                        raw, _ = process.communicate(payload, timeout=0.2)
+                        break
+                    except subprocess.TimeoutExpired:
+                        payload = None
+                        if cancelled():
+                            stopping = True
+                            # create可能尚未完成。撤销先落盘，并继续等原CLI实际结束及精确清理。
+                            self.cancel_node_prefetch(operation, save)
+            except BaseException:
+                self.cancel_node_prefetch(operation, save)
+                while True:
+                    try:
+                        process.communicate(timeout=0.2)
+                        break
+                    except subprocess.TimeoutExpired:
+                        self.cancel_node_prefetch(operation, save)
+                raise
+        if stopping or cancelled():
+            self.cancel_node_prefetch(operation, save)
+            operation['cluster_nodes']['phase'] = 'cancelled'
+            save()
+            return
+        if process.returncode:
+            raise ValueError('节点材料准备入口失败，原版继续接单')
+        receipt = strict_json(raw, NODE_MAINTENANCE_JOURNAL_LIMIT)
+        if any(receipt.get(key) != request[key] for key in ('operation_id', 'epoch', 'target_release')):
+            raise ValueError('节点材料准备回执归属无效')
+        # 目标来源已由verify_images核对。单节点问题继续原独立换版，保留具体原因供该节点重试。
+        partial = any(node.get('phase') != 'prepared' for node in receipt['nodes'])
+        operation['cluster_nodes'] = {'phase': 'partial' if partial else 'prefetched', 'nodes': receipt['nodes']}
+        save()
+
+    def cancel_node_prefetch(self, operation: dict, save) -> None:
+        """按已保存意图收口本次节点预取，供取消及重启恢复共用。
+
+        @param operation 原维护操作与冻结镜像ID。@param save 原操作持久回调。
+        @return 无；外来容器保持待核对。
+        """
+        image = operation.get('node_prefetch_image')
+        if not image:
+            return
+        if operation.get('node_prefetch_cancelled') is not True:
+            operation['node_prefetch_cancelled'] = True
+            save()
+        name = 'flower-node-prefetch-' + operation['operation_id']
+        label = 'vibebench.node-prefetch-owner=' + operation['operation_id']
+        ids = docker('ps', '-aq', '--filter', 'label=' + label).split()
+        for identifier in ids:
+            try:
+                item = json.loads(docker('inspect', identifier))[0]
+            except RuntimeError:
+                # --rm可在枚举后完成；只在原ID确已消失时视为收口。
+                if docker('ps', '-aq', '--no-trunc', '--filter', 'id=' + identifier).strip():
+                    raise
+                continue
+            if (item['Name'] != '/' + name or item['Image'] != image
+                    or (item['Config'].get('Labels') or {}).get('vibebench.node-prefetch-owner') != operation['operation_id']):
+                raise ValueError('节点材料准备容器归属需要核对')
+            # 此容器仅做本次不可变材料I/O；一并回收尚处于created的迟到实例。
+            try:
+                docker('rm', '-f', item['Id'], timeout=20)
+            except RuntimeError:
+                if docker('ps', '-aq', '--no-trunc', '--filter', 'id=' + item['Id']).strip():
+                    raise
 
     def resume_nodes(self, operation: dict, selected: dict, save) -> None:
         """等待新中央沿同一操作恢复托管Node。
@@ -1559,7 +1677,7 @@ class HostDeployment:
         previous = read_rollout(self.gate, deployment, original['control']['release'], original['account']['release'])
         prior_entries = previous['environments'] if previous else {}
         original_id = self.verify_images(original)['account']['Id']
-        target_id = self.verify_images(target)['account']['Id']
+        target_id = original_id if original['account'] == target['account'] else self.verify_images(target)['account']['Id']
         accounts, entries, stopped_entries, rebuilt_entries = {}, {}, {}, {}
         observed = {item['environment_id']: item for item in rebuilt} if rebuilt is not None else {}
         for item in operation['before']['environments']:

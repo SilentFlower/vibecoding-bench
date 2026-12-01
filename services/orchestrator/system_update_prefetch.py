@@ -1,0 +1,114 @@
+"""在可信候选维护容器内预取节点镜像，原节点角色持续运行。"""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import json
+from pathlib import Path
+import sqlite3
+import sys
+from types import SimpleNamespace
+
+from docker import from_env
+from docker.errors import DockerException
+from requests.exceptions import RequestException
+
+from cluster_deployment import NodeDeployment, NodeImagePreparationError
+from cluster_nodes import NodeConfiguration
+from cluster_ssh import NodeSshError, SshNode
+from system_update_contract import MANIFEST_LIMIT, safe_read, strict_json
+
+OPERATION_LIMIT = 8 * 1024 * 1024
+
+
+class PrefetchCancelled(ValueError):
+    """原维护操作已撤销本次材料准备。"""
+
+
+def prefetch(request: dict, data: Path, sockets: Path, operation_path: Path) -> dict:
+    """使用原节点身份和固定目标预取材料。
+
+    @param request 已核对发行、选择及维护操作。@param data 只读中央资料根。
+    @param sockets 本维护容器自己的临时连接目录。@param operation_path 原操作目录内的记录。
+    @return 各节点的实际准备结果。
+    """
+    database = data / 'db.sqlite'
+
+    def require_current():
+        # 宿主原子替换记录；每次按目录重新打开，迟到启动也会看到持久撤销。
+        operation = strict_json(safe_read(operation_path, OPERATION_LIMIT, private=True), OPERATION_LIMIT)
+        if any(operation.get(key) != request[key] for key in ('operation_id', 'epoch', 'target_release')):
+            raise ValueError('节点材料准备的维护操作归属已变化')
+        if (operation.get('phase') != 'preparing' or operation.get('cancel_requested') is True
+                or operation.get('node_prefetch_cancelled') is True):
+            raise PrefetchCancelled('本次节点材料准备已撤销')
+
+    require_current()
+
+    def read_nodes():
+        with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute('PRAGMA query_only=ON')
+            return [dict(row) for row in connection.execute("SELECT id,node_key,name,revision,config_json,preparation_json "
+                "FROM cluster_nodes WHERE kind='ssh' AND enabled=1 AND deleted_at IS NULL ORDER BY id")]
+
+    selection = request['selection']
+    with closing(from_env()) as client:
+        deployment = NodeDeployment(SimpleNamespace(local_client=client), request['deployment'],
+            selection['control']['release'], selection['control']['reference'], selection['account']['reference'],
+            account_release=selection['account']['release'])
+
+        def prepare(row):
+            require_current()
+            result = {'node_id': row['id'], 'node_key': row['node_key'], 'name': row['name'],
+                      'revision': row['revision'], 'phase': 'waiting', 'running': False,
+                      'preparation': {'state': 'preparing', 'phase': 'waiting'}}
+            saved = json.loads(row['preparation_json'] or '{}')
+            if not (saved.get('release') or saved.get('current_release')):
+                result['preparation']['reason'] = '节点尚未安装原组件'
+                return result
+            node = SshNode(row['node_key'], NodeConfiguration.model_validate(json.loads(row['config_json'])),
+                           data / 'cluster-private', sockets)
+            try:
+                _, control, account = deployment.prefetch_images(node)
+                result.update(phase='prepared', images={'control': control.id, 'account': account.id})
+                result['preparation'].update(state='prepared', phase='prefetched')
+            except NodeSshError as error:
+                retryable = error.reason in ('timeout', 'connection_failed')
+                result['phase'] = 'waiting' if retryable else 'failed'
+                result['preparation'].update(state='preparing' if retryable else 'failed',
+                    phase='waiting' if retryable else 'failed', reason=str(error), reason_code=error.reason)
+            except (NodeImagePreparationError, DockerException, RequestException, OSError, ValueError):
+                # 底层错误可能包含SSH目标或代理，只投影稳定阶段；原角色保持原归属。
+                result['phase'] = 'failed'
+                result['preparation'].update(state='failed', phase='failed', reason='节点目标镜像准备未完成')
+            finally:
+                node.close()
+            return result
+
+        rows = read_nodes()
+        # 沿原节点同步的两路资源预算预取，结果只描述材料而非运行版本。
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            nodes = list(executor.map(prepare, rows))
+        require_current()
+        current = {row['id']: row for row in read_nodes()}
+        for original, result in zip(rows, nodes):
+            row = current.get(original['id'])
+            if row is None or any(row[key] != original[key] for key in ('node_key', 'revision', 'config_json')):
+                result['phase'] = 'waiting'
+                result['preparation'].update(state='preparing', phase='waiting', reason='节点配置已变化，安装时重新准备')
+                result.pop('images', None)
+    return {key: request[key] for key in ('operation_id', 'epoch', 'target_release')} | {'nodes': nodes}
+
+
+def main() -> None:
+    """接收原宿主的私有标准输入并输出有界材料结果。@return 无。"""
+    request = strict_json(sys.stdin.buffer.read(MANIFEST_LIMIT + 1), MANIFEST_LIMIT)
+    try:
+        result = prefetch(request, Path('/data'), Path('/run/node-prefetch'), Path('/operation/operation.json'))
+    except PrefetchCancelled:
+        result = {key: request[key] for key in ('operation_id', 'epoch', 'target_release')} | {'cancelled': True, 'nodes': []}
+    print(json.dumps(result, ensure_ascii=False))
+
+
+if __name__ == '__main__':
+    main()

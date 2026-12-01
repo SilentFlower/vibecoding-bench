@@ -88,11 +88,25 @@ impl Delivery {
         Ok(())
     }
 
-    /// 管理取消后终止原回执的再次生成资格。@return 条件更新结果。
-    pub(super) async fn cancel(&self) -> Result<(), AppError> {
-        sqlx::query("UPDATE tui_native_turns SET version=$1,tools=$2 WHERE id=$3 AND (tools=$4 OR (version=$5 AND tools=$2))")
+    /// 管理取消后封存原回执和本次生成身份。@param key 原请求摘要。@return 持久收口结果。
+    pub(super) async fn cancel(&self, key: &[u8; 32]) -> Result<(), AppError> {
+        let mut tx = self.pool.begin().await?;
+        let changed = sqlx::query("UPDATE tui_native_turns SET version=$1,tools=$2 WHERE id=$3 AND (tools=$4 OR (version=$5 AND tools=$2))")
             .bind(TUI_V2_RECEIPT_VERSION).bind(&self.marker).bind(&self.id).bind(&self.open).bind(UNDELIVERED)
-            .execute(&self.pool).await?;
+            .execute(&mut *tx).await?;
+        if changed.rows_affected() != 0 && self.marker.as_bytes().get(21) == Some(&b'E') {
+            // 原工具摘要仍可作为不同新问题的历史。另存相同请求的未知终态，阻止它改走历史分叉重投。
+            // 沿用既有版本和摘要格式，旧网关回退后也会拒绝同一 fork 意图。
+            let intent = format!("fork:{}", hex::encode(key));
+            let marker = format!("#{:020}E{}", now_ms().saturating_add(BINDING_TTL_MS), tool_digest(&intent));
+            sqlx::query(
+                "INSERT INTO tui_native_turns(id,account_id,principal_id,session_id,binding,version,tools)
+                 SELECT $1,account_id,principal_id,session_id,binding,$2,$3 FROM tui_native_turns WHERE id=$4",
+            )
+            .bind(Uuid::new_v4().to_string()).bind(ORPHANED_UNKNOWN).bind(marker).bind(&self.id)
+            .execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 }
@@ -1449,6 +1463,41 @@ mod tests {
         assert!(continuation_account(pool, owner, &parent).await.is_err());
     }
 
+    /// 维护取消只封存当前生成，同历史的不同新问题继续拥有独立意图。
+    #[tokio::test]
+    async fn maintenance_cancel_blocks_only_the_cancelled_request_intent() {
+        install_default_drivers();
+        let pool = AnyPoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        migrate(&pool, "sqlite").await.unwrap();
+        sqlx::query("INSERT INTO accounts(id,name,email,token,device_id,request_backend) VALUES(1,'first','first@test.invalid','fixture','one',$1)")
+            .bind(super::TUI_V2).execute(&pool).await.unwrap();
+        let body = json!({"messages":[{"role":"user","content":"原问题"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"tool_a","name":"Read","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"tool_a","content":"完成"}]}]});
+        sqlx::query("INSERT INTO tui_native_turns VALUES('original',1,7,'scope','binding',$1,$2)")
+            .bind(TUI_V2_RECEIPT_VERSION).bind(r#"["tool_a"]"#).execute(&pool).await.unwrap();
+        let owner = (7, Some("scope"));
+        let mut original = claim(pool.clone(), 1, owner, &body, "binding".into(), false).await.unwrap();
+        let delivery = original.track_delivery();
+        original.mark_submitted();
+        delivery.cancel(&[1; 32]).await.unwrap();
+        delivery.cancel(&[1; 32]).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM tui_native_turns")
+            .fetch_one(&pool).await.unwrap(), 2);
+        let repeated = super::receipt_fork(&pool, 7, "scope", &body, &[1; 32], false)
+            .await.unwrap().unwrap();
+        assert!(repeated.claim(pool.clone(), 1, "binding", owner).await.is_err());
+        assert!(super::ReceiptFork::from_history(1, 7, "scope", &[1; 32])
+            .claim(pool.clone(), 1, super::NATIVE_FORK_BINDING, owner).await.is_err());
+        assert!(continuation_account(pool.clone(), owner, &body).await.is_err());
+        let mut question = body.clone();
+        question["messages"][2]["content"].as_array_mut().unwrap()
+            .push(json!({"type":"text","text":"新的问题"}));
+        let next = super::receipt_fork(&pool, 7, "scope", &question, &[2; 32], true)
+            .await.unwrap().unwrap();
+        next.claim(pool, 1, "binding", owner).await.unwrap().release_rejected_prepare().await.unwrap();
+    }
+
     /// 原进程已退出时仅原发送器能替代认领，迟到观察器和并发竞争者均保留原修订。
     #[tokio::test]
     async fn reconnect_replaces_only_the_verified_turn_and_acknowledges_delivery() {
@@ -1621,6 +1670,7 @@ mod tests {
                 epoch.send_replace(Some(CutoverScope {
                     epoch: uuid::Uuid::new_v4(),
                     preserve_tui: false,
+                    cancel_tui_inference: false,
                 }));
                 assert!(
                     tokio::time::timeout(std::time::Duration::from_secs(2), response.frame())

@@ -161,7 +161,27 @@ class SystemUpdaterTests(unittest.TestCase):
         atomic_json(self.root / 'state.json', {'schema_version': 1, 'deployment': 'test',
             'revision': str(uuid.uuid4()), 'current': installed, 'history': [], 'active_operation': None, 'catalog': catalog})
         self.backend = FakeDeployment()
-        self.engine = SystemUpdater(self.policy, self.backend)
+        self.engines = []
+        self.addCleanup(self.close_engines)
+        self.engine = self.new_engine(self.policy, self.backend)
+
+    def new_engine(self, policy: dict, backend: FakeDeployment) -> SystemUpdater:
+        """登记测试执行器供临时目录删除前收口。@param policy 测试策略。@param backend 合成边界。@return 执行器。"""
+        engine = SystemUpdater(policy, backend)
+        self.engines.append(engine)
+        return engine
+
+    def close_engines(self) -> None:
+        """先停止重排并收齐本测试线程，再交由原fixture删除临时目录。@return 无。"""
+        for engine in self.engines:
+            with patch.object(engine, '_start_rollout'):
+                timer = engine.rollout_retry
+                if timer is not None:
+                    timer.cancel()
+                for worker in (engine.worker, engine.rollout_worker, timer):
+                    if isinstance(worker, threading.Thread) and worker.ident is not None:
+                        worker.join(10)
+                        self.assertFalse(worker.is_alive(), '测试后台线程尚未收口')
 
     def request(self, release: dict | None = None) -> dict:
         """冻结当前实际版本。
@@ -237,6 +257,30 @@ class SystemUpdaterTests(unittest.TestCase):
         self.assertLess(self.backend.calls.index('cancel_inference'), self.backend.calls.index('switch'))
         self.assertFalse(self.backend.blocked)
 
+    def test_first_rolling_update_requests_original_scoped_cancel(self) -> None:
+        """原镜像快切标签关闭时，滚动安装仍请求已协商的原范围取消。@return 无。"""
+        self.backend.ready = False
+        self.backend.fast_transition = lambda *_: False
+        self.backend.supports_local_rollout = lambda *_: True
+        original_capture = self.backend.capture
+        self.backend.capture = lambda current, central_only, **kwargs: original_capture(current)
+        self.backend.stage_local_rollout = lambda *_: {}
+
+        def cancel(operation):
+            self.assertTrue(self.backend.blocked)
+            self.backend.calls.append('cancel_inference')
+            self.backend.ready = True
+            return False
+
+        self.backend.cancel_inference = cancel
+        self.engine.submit('install', self.request())
+        operation = self.join()['operation']
+        self.assertEqual(operation['phase'], 'succeeded')
+        self.assertFalse(operation['fast_transition'])
+        self.assertLess(self.backend.calls.index('block'), self.backend.calls.index('cancel_inference'))
+        self.assertLess(self.backend.calls.index('cancel_inference'), self.backend.calls.index('switch'))
+        self.assertFalse(self.backend.blocked)
+
     def test_prepared_install_reuses_candidate_after_updater_restart(self) -> None:
         """下载结果在执行器重启后仍可消费，切换无第二次下载。@return 无。"""
         self.backend.prepared_images = {'control': 'sha256:' + 'a' * 64, 'account': 'sha256:' + 'b' * 64}
@@ -256,7 +300,7 @@ class SystemUpdaterTests(unittest.TestCase):
         prepared = self.join()['prepared_candidate']
         self.assertEqual(prepared['operation_id'], download['operation_id'])
         self.assertNotIn('block', self.backend.calls)
-        self.engine = SystemUpdater(self.engine.policy, self.backend)
+        self.engine = self.new_engine(self.engine.policy, self.backend)
         self.assertEqual(self.engine.status()['prepared_candidate'], prepared)
         with self.assertRaises(UpdateConflict):
             self.engine.submit('install', {**self.request(), 'prepared_operation_id': str(uuid.uuid4())})
@@ -331,7 +375,7 @@ class SystemUpdaterTests(unittest.TestCase):
             worker.join(10)
         status = self.engine.status()
         self.assertEqual([item['state'] for item in status['account_rollout']['accounts']], ['waiting', 'needs_check', 'updated'])
-        self.engine = SystemUpdater(self.engine.policy, self.backend)
+        self.engine = self.new_engine(self.engine.policy, self.backend)
         self.engine.resume()
         self.engine.retry_account(install['operation_id'], {'expected_revision': status['revision'], 'environment_id': 'a'})
         worker = self.engine.rollout_worker
@@ -380,7 +424,7 @@ class SystemUpdaterTests(unittest.TestCase):
         self.assertIn('容器状态待核对', status['account_rollout']['accounts'][0]['error'])
         self.assertLess(self.backend.calls.index('stage'), self.backend.calls.index('release'))
         self.assertNotIn('apply', self.backend.calls)
-        self.engine = SystemUpdater(self.policy, self.backend)
+        self.engine = self.new_engine(self.policy, self.backend)
         self.engine.resume()
         probe_failed = False
         self.engine.retry_account(request['operation_id'],
@@ -493,11 +537,11 @@ class SystemUpdaterTests(unittest.TestCase):
         self.assertEqual(status['account_rollout'] and status['account_rollout']['tui_kernel'], 'active' if fast else None)
         self.assertEqual(actions, [(first['operation_id'], 'stage'), (first['operation_id'], 'apply')])
 
-    def test_tui_account_retries_after_restart_without_queueing_other_failures(self) -> None:
-        """等回执的账号在底座重启后续办，已完成和待人工核对的账号保留状态。@return 无。"""
+    def test_waiting_accounts_retry_after_restart_without_queueing_other_failures(self) -> None:
+        """工具回执与维护占用在底座重启后续办，已完成和待人工核对的账号保留状态。@return 无。"""
         self.backend.fast_transition = lambda *_: False
         self.backend.supports_local_rollout = lambda *_: True
-        self.backend.cancel_inference = lambda *_: self.fail('原版未授权关闭推理')
+        self.backend.cancel_inference = lambda *_: False
         self.backend.prepare_nodes = lambda *_: self.fail('后台节点不参加中央排空')
         self.backend.resume_nodes = lambda *_: self.fail('后台节点不阻塞中央恢复接单')
 
@@ -508,9 +552,11 @@ class SystemUpdaterTests(unittest.TestCase):
 
         self.backend.capture = capture
         self.backend.stage_local_rollout = lambda *_: {key: {
-            'environment_id': key, 'name': key, 'generation': 2, 'state': 'queued'} for key in ('original', 'healthy', 'unknown')}
+            'environment_id': key, 'name': key, 'generation': 2, 'state': 'queued'}
+            for key in ('original', 'healthy', 'maintenance', 'unknown')}
         attempts = []
         original_online = False
+        maintenance_online = False
         temporarily_active = True
         retried = threading.Event()
 
@@ -521,6 +567,8 @@ class SystemUpdaterTests(unittest.TestCase):
                 return {'environment_id': key, 'state': 'waiting', 'wait_reason': 'tui_receipt'}
             if key == 'unknown':
                 return {'environment_id': key, 'state': 'needs_check'}
+            if key == 'maintenance' and not maintenance_online:
+                return {'environment_id': key, 'state': 'waiting'}
             if key == 'original' and temporarily_active:
                 return {'environment_id': key, 'state': 'waiting'}
             if key == 'original':
@@ -539,13 +587,14 @@ class SystemUpdaterTests(unittest.TestCase):
             self.assertEqual(status['operation']['cluster_nodes']['phase'], 'background')
             self.assertEqual(status['current_release'], self.target['release'])
             self.assertEqual([row['state'] for row in self.engine.status()['account_rollout']['accounts']],
-                ['waiting', 'updated', 'needs_check'])
-            self.engine = SystemUpdater(self.engine.policy, self.backend)
+                ['waiting', 'updated', 'waiting', 'needs_check'])
+            self.engine = self.new_engine(self.engine.policy, self.backend)
             self.engine.resume()
             delay, retry = timer.call_args.args
-            self.assertEqual(delay, system_updater.TUI_ROLLOUT_RETRY_SECONDS)
+            self.assertEqual(delay, system_updater.ACCOUNT_ROLLOUT_RETRY_SECONDS)
             self.assertEqual(timer.call_args.kwargs['args'], (operation['operation_id'],))
             original_online = True
+            maintenance_online = True
             retry(operation['operation_id'])
             if self.engine.rollout_worker:
                 self.engine.rollout_worker.join(10)
@@ -556,9 +605,9 @@ class SystemUpdaterTests(unittest.TestCase):
             self.assertTrue(retried.wait(10))
             if self.engine.rollout_worker:
                 self.engine.rollout_worker.join(10)
-        self.assertEqual(attempts, ['original', 'healthy', 'unknown', 'original', 'original'])
+        self.assertEqual(attempts, ['original', 'healthy', 'maintenance', 'unknown', 'original', 'maintenance', 'original'])
         self.assertEqual([row['state'] for row in self.engine.status()['account_rollout']['accounts']],
-            ['updated', 'updated', 'needs_check'])
+            ['updated', 'updated', 'updated', 'needs_check'])
 
     def test_retains_candidate_probe_results_after_restoring_original(self) -> None:
         """原版恢复后按操作保留候选和恢复的独立证据。@return 无。"""
@@ -665,7 +714,7 @@ class SystemUpdaterTests(unittest.TestCase):
         state['history'] = [copy.deepcopy(state['current']) for _ in range(64)]
         atomic_json(self.root / 'state.json', state)
         self.assertGreater((self.root / 'state.json').stat().st_size, 1024 * 1024)
-        restored = SystemUpdater(self.policy, self.backend)
+        restored = self.new_engine(self.policy, self.backend)
         self.assertEqual(restored.status()['current_release'], old['release'])
 
     def test_committed_install_recovers_partial_remote_gate_release(self) -> None:
@@ -687,7 +736,7 @@ class SystemUpdaterTests(unittest.TestCase):
         self.assertEqual(state['operation']['phase'], 'reconcile')
         self.assertEqual(state['current_release'], self.target['release'])
         self.assertEqual(self.engine._operation(body['operation_id'])['stopped_gate_intents'], [peer])
-        self.engine = SystemUpdater(self.policy, self.backend)
+        self.engine = self.new_engine(self.policy, self.backend)
         self.engine.control(body['operation_id'], 'recover', {'expected_revision': state['revision']})
         self.assertEqual(self.join()['operation']['phase'], 'succeeded')
         self.assertEqual(self.backend.calls.count('switch'), 1)
@@ -886,12 +935,37 @@ class SystemUpdaterTests(unittest.TestCase):
         operation['before'] = self.backend.capture(self.engine.state['current'])
         self.engine._phase(operation, 'draining')
         self.backend.block(operation)
-        restored = SystemUpdater(self.policy, self.backend)
+        restored = self.new_engine(self.policy, self.backend)
         restored.resume()
         restored.worker.join(3)
         self.assertEqual(restored.status()['operation']['phase'], 'failed')
         self.assertFalse(self.backend.blocked)
         self.assertNotIn('switch', self.backend.calls)
+
+    def test_restart_during_node_prefetch_revokes_before_finishing_preparation(self) -> None:
+        """准备期中断后先保存专用撤销，迟到维护容器可读到原子替换记录。@return 无。"""
+        body = self.request()
+        with patch.object(self.engine, '_execute'):
+            self.engine.submit('prepare', body)
+            self.engine.worker.join(1)
+        operation = self.engine._operation(body['operation_id'])
+        operation['node_prefetch_image'] = 'verified-image'
+        self.engine._record(operation)
+
+        def revoke(saved, save):
+            """按恢复入口持久化撤销。@param saved 原操作。@param save 原回调。@return 无。"""
+            saved['node_prefetch_cancelled'] = True
+            save()
+            self.assertTrue(self.engine._operation(body['operation_id'])['node_prefetch_cancelled'])
+            self.assertEqual(saved['phase'], 'preparing')
+
+        with patch.object(self.backend, 'cancel_node_prefetch', side_effect=revoke, create=True) as cancel:
+            restored = self.new_engine(self.policy, self.backend)
+            restored.resume()
+            restored.worker.join(3)
+        self.assertFalse(restored.worker.is_alive())
+        cancel.assert_called_once()
+        self.assertEqual(restored.status()['operation']['phase'], 'failed')
 
     def test_socket_auth_and_frozen_contract(self) -> None:
         """真实私有 HTTP 拒绝无令牌及未知字段，并读取同一持久状态。

@@ -41,8 +41,8 @@ from system_update_contract import safe_read, strict_json
 from system_update_gate import read_gate
 from system_update_host import HostDeployment
 from system_updater import SystemUpdater, UpdateHTTPHandler, UpdateServer
+from tui_kernel_update import image_kernel_identity
 from verify_forwarding import certificates
-from verify_native_transition import verify_ledgers, verify_stage as verify_native_stage
 from verify_database_compatibility import verify as verify_database_compatibility
 from upgrade_system_updater import upgrade
 
@@ -291,6 +291,9 @@ def verify(output: Path, gateway_binary: Path, sender_binary: Path, migration_ma
         raise RuntimeError('隔离快速换版验收需要本机 sshd、ssh-keygen 和 Docker 节点启动权限')
     if native_transition_only and (not native_root or migration_manifest or fast_transition):
         raise ValueError('内核定向演练需要 --native-runtime-root；数据库迁移和快速换版使用完整演练入口')
+    if native_root:
+        # 双版历史演练拥有独立辅助依赖，普通更新与宿主执行器只加载本入口自身的验证设施。
+        from verify_native_transition import verify_ledgers, verify_stage as verify_native_stage
     if (native_history_control or native_history_account or native_history_source) and not native_root:
         raise ValueError('历史双版镜像需要与 --native-runtime-root 一同使用')
     if native_root and migration_manifest:
@@ -352,6 +355,7 @@ ARG LOCAL_ROLLOUT=0
 LABEL vibebench.release=$RELEASE vibebench.parent-revision=$REVISION vibebench.system-update-protocol="1" vibebench.verification="platform-update"
 LABEL vibebench.fast-system-update=$FAST_SWITCH
 LABEL vibebench.local-account-rollout=$LOCAL_ROLLOUT
+LABEL vibebench.node-image-prefetch="1"
 FROM ${ACCOUNT_BASE} AS account
 COPY sender /usr/local/bin/account-sender
 ARG RELEASE
@@ -367,6 +371,10 @@ LABEL vibebench.fast-system-update=$FAST_SWITCH
             dockerfile.write_text(dockerfile.read_text().replace('COPY dist /app/web/dist',
                 'COPY dist /app/web/dist\nCOPY dist ' + str(source_path(REPO, 'cc2api/web/dist'))
                 + '\nRUN mkdir -p ' + str(source_path(REPO, 'cc2api'))))
+        if client.images.get(control_base).labels.get('vibebench.project-library-prepare') == '1':
+            # 新底座的准备合同需要真实内容源，沿原镜像目录核验及冻结。
+            dockerfile = context / 'Dockerfile'
+            dockerfile.write_text(dockerfile.read_text().replace('ENV PROJECT_LIBRARY_DIR=/isolated-empty-library\n', ''))
         if native_root:
             native_history_control = native_history_control or control_base
             native_history_account = native_history_account or account_base
@@ -699,6 +707,8 @@ finally:r.heartbeat_pool.shutdown()
                         config_digest = exported.pop().decode('ascii')
                     images[role] = {'reference': reference, 'platform': 'linux/amd64', 'registry_digest': image.id,
                         'config_digest': config_digest or _image_config_digest(reference), 'unpacked_bytes': image.attrs['Size']}
+                    if role == 'account' and (kernel := image_kernel_identity(image.attrs)) is not None:
+                        images[role]['tui_kernel'] = kernel
                     if native_root:
                         if role == 'control':
                             images[role]['cli_scratchpad_storage'] = int(image.labels.get('vibebench.cli-scratchpad-storage') == '1')

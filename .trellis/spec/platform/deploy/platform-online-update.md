@@ -723,8 +723,8 @@ sudo "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_agy_image
 
 ### 2. Signatures
 
-- `GET /admin/runtime/system-update/status` 返回 `inference_cutover` 能力。
-- `POST /admin/runtime/system-update/cutover` 使用原管理凭据及 `X-V3-Service-Token`，正文为 `{operation_id, epoch}`，成功返回 `{accepted:true, operation_id, epoch}`。
+- `GET /admin/runtime/system-update/status` 在门禁启用时返回 `inference_cutover`、`tui_receipt_cutover` 和 `tui_inference_cutover` 能力。
+- `POST /admin/runtime/system-update/cutover` 使用原管理凭据及 `X-V3-Service-Token`，正文为 `{operation_id, epoch, preserve_tui?, cancel_tui_inference?}`。两个可选字段均为布尔值且缺省false；成功回显同代身份、`accepted:true`及两个实际范围字段。
 - `POST /internal/agy/cancel` 使用原发送器鉴权，正文为 `{account_id, environment_id, generation, request_id, api_token_id}`，合格的定向取消返回 HTTP 204。
 - `POST /internal/v3/system-updates/snapshot` 及 `/internal/v3/system-updates/environment` 接受布尔字段 `central_only`，缺省为 false。快照返回 `scope=central|full`，环境动作沿原操作和环境代次核对。
 
@@ -732,9 +732,13 @@ sudo "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_agy_image
 
 - 预检校验原组合和候选的实际 control、account 镜像标签 `vibebench.fast-system-update=1`，并核对当前网关能力。旧版和能力混合的组合沿兼容流程。下载和验签在关闭准入前完成。
 - 同一门禁发布后才触发快切。原普通推理在入口和响应体持有关闭订阅。Claude Code 流实际被切换中断时，原请求及发送尝试保存 `outcome=cancelled`、`error_stage=system_update`。已发出的 HTTP 状态保留。
+- `preserve_tui=true`保留原工具事实；协商`cancel_tui_inference=true`后同时取消已接回结果或交付工具帧的持续生成。同一epoch的范围首次调用后冻结，改范围返回409。旧调用方省略新字段继续原保护语义。首次从7554升级时，旧网关已保护的工具生成仍须原轮收尾，其余推理可按原scoped能力取消。
+- 响应体维护监护独立于HTTP客户端继续读取，在同一响应锁内复核工具保护并释放上游；待交付的取消错误保持未知长度。V2后台继续持有自己的活动证明，直至回执和用量收口。维护取消在同一事务封存原结果和原请求`fork:<key>`意图，重复原请求零新增投递；同历史追加不同新问题仍沿原归属执行。
 - 后台预热沿原身份向发送器取消本次 prepare，状态回到 `maintenance/system_maintenance`。已开始的凭据刷新沿原事务结清。AGY 工具等待按原请求、调用方和环境代次取消，发送端实际活动以 `job_finalized` 为终结依据。
 - 宿主为快切资源收尾使用 30 秒窗口。中央快照保留本机环境、未收口持久作业和未知归属阻塞。已从中央分配记录核对的远程环境不触发同步 SSH 验收。节点镜像预取可从中央活动中剔除，节点实际写入继续持有准入且在预取后重新核对门禁。
 - 中央恢复接单后，节点同步器沿持久作业、配置 revision 和实际目标发行继续。未就绪节点使用原版本准入保护。快速操作公开 `fast_transition`、`admission_blocked_at`、`admission_reopened_at` 和可选 `cluster_nodes.phase=background`。节点管理页读取实际节点进度，镜像回收可以在中央开放后重试。
+- 声明`vibebench.node-image-prefetch=1`的可信候选提供`python3 -m system_update_prefetch`维护入口。宿主在原prepare中复用`NodeDeployment.prefetch_images`预取已安装SSH节点材料，原节点角色继续运行。结果绑定operation/epoch/target及节点revision，只表示材料状态；失联等待和单节点认证、主机身份或材料错误独立记录，批次可为partial。全局目标来源、入口和操作归属错误继续原准备拒绝。
+- 预取维护容器按本操作的精确名称、镜像及owner收口。撤销先持久保存，入口通过只读操作目录按路径重读原子替换后的记录，沿原8MiB操作预算。取消和执行器恢复收齐迟到create、传输及已自动退出的原容器。
 
 ### 4. Validation & Error Matrix
 
@@ -742,6 +746,8 @@ sudo "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_agy_image
 | --- | --- |
 | 快切请求缺少内部服务证明 | 拒绝并保持原活动 |
 | 门禁 operation_id 或 epoch 不匹配 | 拒绝切换请求 |
+| 同一epoch重新指定取消范围 | 409，保留原冻结范围 |
+| 节点独立预取失败或暂时失联 | 保存该节点原因，中央按原独立换版继续 |
 | AGY 原请求、调用方或绑定不匹配 | 拒绝该定向取消 |
 | 快切前取消或资源收尾超时 | 核对原中央后释放本次门禁，独立节点作业继续 |
 | 切换后验收失败且准入尚未恢复 | 沿原操作恢复两库快照与原程序 |
@@ -752,10 +758,13 @@ sudo "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_agy_image
 - 正常。中央中断挂起推理，核对本机并恢复接单。离线节点保持待更新，恢复连接后由同步器继续同一归属。
 - 边界。首次接入遇到旧镜像，先走兼容换版。后续原组合与候选均支持时启用快切。
 - 错误用法。将独立节点预取算作本次中央快切的节点备份。正确处理。快速取消只收尾中央门禁，兼容维护沿原节点备份账本恢复。
+- 错误用法。将维护取消当作自然断流并重新生成已消费结果。正确处理。保存同一次请求意图的终态，允许原工具历史承接真正的新问题。
 
 ### 6. Tests Required
 
 - 网关测试断言同代关闭挂起响应体、原预热定向取消和活动归还，并区分客户端断连与维护中断。
+- `http_backpressure_cutover_releases_upstream_and_activity`覆盖实际慢读HTTP及V2缓存溢出。`--system-update-cancel before-tool|after-tool-start`核对真实CLI退出、活动归零、双进程重启后拒重及新问题单次投递。`maintenance_cancel_blocks_only_the_cancelled_request_intent`核对事务幂等及不同新问题。
+- `test_system_update_prefetch`与宿主预取测试核对大操作原子撤销、节点独立错误及来源，实际Docker覆盖create前、传输中和执行器恢复后的迟到入口。
 - 宿主测试断言旧回退路径与快速取消分支，快切期间远程待更新不阻塞中央提交。
 - `verify_system_update.py --fast-transition` 验证实际 SSH 离线节点、真实挂起请求关断、中央先恢复和节点续跑。结合 `--migration-manifest` 验证双库迁移、只完成第一库后掉电恢复、显式回退及后来写入保留。
 
@@ -787,6 +796,7 @@ sudo "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_agy_image
 - 控制写入者停止后可用 SQLite 合入已提交 WAL。主库可独立读取时，复制时累计源摘要，落盘后重新计算快照摘要并核对 SQLite 完整性。源身份及字节一致的条目可复用该证明。仍有日志数据时沿用 SQLite 备份和原逻辑核验。
 - 启动校验复用限于同计划安装中的字节相同快照。候选开库前匹配只读门禁目录、当前维护记录、自己的 `V3_RELEASE` 和即将打开的实际主库身份。匹配且台账恰好达到目标时复用物理完整性检查，继续核对台账与结构。门禁、主库或日志变化、实际迁移和原版恢复沿完整检查。
 - 滚动安装用 `control_only=true` 探测编排服务就绪，宿主只检查两个控制容器的详细信息。开门前核对实际控制镜像、部署门禁和接管证据。
+- `plan_tui_kernel`及`stage_local_rollout`在账号选择完整对象相等时，各自在本次方法内复用一次已验证的账号镜像观察；不同选择分别核对。旧内核作业继承与最终健康验收保持实际来源核对。
 - 固定更新器使用的受信 `compose-updates.yml` 在网关启动期采用 `start_period: 5s` 和 `start_interval: 500ms`。签名控制镜像支持启动等待时，Compose 在网关容器启动后并行加载编排代码。编排等内部网关健康响应后才初始化。网关等待沿已有 180 秒健康预算，候选失败沿原恢复操作。正式 `manage.py build` 仅为控制镜像设置该能力标签。
 - 已有宿主按同协议源码刷新，并随固定包同步新增的 `deploy/v3/system_update_download.py`。同时同步 `install_system_updater.py`、`manage.py`、`system_updater.py`、`system_update_host.py`、`system_update_database.py`、`orchestrator/system_update_gate.py`、叠加模板和策略摘要。旧模板自动采用原有串行启动顺序。
 - 中央恢复接单后再执行逐账号、SSH 节点、V2 绑定承接及可延期的旧制品清理。原账号有待工具结果时保留其归属，并由该账号的后台流程继续。用同一账号及新发送器的实际能力确认本次承接。
@@ -852,14 +862,15 @@ V2 工具结果由原账号进程接收。修改滚动更新、待回执核对�
 ### 3. Contracts
 
 - 下载阶段校验签名、原始构建清单、镜像内制品和项目库。安装核对当前修订、目标摘要、原镜像 ID 与项目库。镜像 ID 一致时复用原始清单和镜像内制品的验证结果。旧准备回执沿完整复核。
-- 原版和候选控制镜像均声明 `vibebench.local-account-rollout=1`，且候选能处理本次内核变化时，安装使用后台滚动。中央按控制范围排空、切换并核对健康，SSH 节点后台续办。主动关闭推理由原快切能力决定。快切关闭时，已有中央请求和写入自然收尾。
+- 原版和候选控制镜像均声明 `vibebench.local-account-rollout=1`，且候选能处理本次内核变化时，安装使用后台滚动。中央按控制范围排空、切换并核对健康，SSH 节点后台续办。推理按实际scoped能力协商取消，fast=false的旧源也可取消未保护推理；写入与旧网关已保护工具轮沿原生命周期收尾。
 - 宿主在只读挂载的门禁目录生成 `account-rollout-<control-release>.json`。文件锚定当前部署、控制和账号目标批次、原操作和 epoch。过渡来源按账号、环境 ID、代次、原镜像及三角色登记逐项固定。网关只允许对应本机地址、账号和代次的原发送器绑定。
 - 控制和数据验收通过后，宿主提交生效发行并开放全局准入。本机账号随后使用各自的环境锁、排他租约和预留容量重建。原发送器首次恢复请求时沿现有接口同步额度身份。租约快照中同一排他租约可同时出现在 `lease` 和 `holders`。匹配维护所有者及租约代次后视为同一许可。
 - 后台进度使用 `queued/updating/updated/stopped/waiting/needs_check`。更新器重启继续本次生效发行的待处理事项。单环境重试固定原操作、当前修订和环境身份。重建尝试在环境私有目录保留原代次、下一代次、CPU 额度及完成标记。用户个人的整体启停及 API 准入依旧由账号开关控制。
+- blocked后的冻结快照若明确显示本机环境正在维护且缺角色，沿原5秒完整证明预算重取；持续未知在停服前结束切换。后台`waiting`共用原15秒串行重试，已完成及真正`needs_check`保持原状态。
 - 固定宿主交付包包含 `orchestrator/system_update_rollout.py`。现有 v2 安装沿同协议源码刷新。较旧宿主和组件组合使用其支持的安装入口。
 - 镜像传输按当前组件的压缩层累计，离线包按已读取的包字节计量。界面在总量可靠时显示当前组件的百分比。准备回执与当前操作、目标和目录清单匹配时，进度页直接显示「立即重启」。
 - 后台和「核对并恢复」使用同一归属、活动及修订校验。新 sender 可核对原主体和会话，旧 sender 使用原绑定的整体空闲证明。确认原进程退出后以条件写入保留防重放记录，区分等待结果与投递结果未知。
-- 滚动更新保留原账号环境。新版网关可关闭无关推理并保护在途 V2 工具交接。旧网关已有待回执时，刷新后的固定宿主等待同代真实活动排空，再执行双库快照和切换。后台账号等待工具时携带 `wait_reason=tui_receipt`。
+- 滚动更新保留原账号环境。维护推理取消按上文实际能力协商；旧网关已保护的工具生成按原轮收尾。后台账号等待工具时携带 `wait_reason=tui_receipt`，原待结果组保留其主体、环境和修订。
 - Ed25519 平台发行锁定原始清单字节。准备及安装验证实际选定账号镜像的内核 ZIP 字节、清单和内置直发插件。控制单独换版时，复用账号镜像的配置摘要约束其制品标签。历史无制品标签的镜像沿原组合兼容。
 - 固定更新器和 SSH 同用已核验镜像内的维护入口。每个节点的目录、锁和操作记录分别保存。滚动更新先登记包，原 sender 实际退场后激活。SSH 节点排空后在候选账号角色启动前激活。切回旧控制端时，先由具备 `vibebench.tui-kernel-rollout=1` 的控制端收口节点选择。首次升级失败时，候选控制端使用同代 `restore` 的 `tui_kernel_only=true` 收到回执后再恢复旧控制端。
 - 中央固定更新器使用宿主 Docker 核对同部署 `account-sender` 的实际挂载、镜像和进程状态。挂载中央内核目录的旧镜像 sender 必须确认停止或换版。后台账号列表为空时也执行该核验。状态读取结果不完整时保留原选择，后台账号进入待核对，切换阶段沿原操作恢复。
@@ -895,6 +906,7 @@ V2 工具结果由原账号进程接收。修改滚动更新、待回执核对�
 ### 6. Tests Required
 
 - `test_system_updater` 覆盖持久准备回执、缓存失效时原版继续服务、开放准入与账号更新顺序、单账号故障和重试。
+- `test_control_capture_retries_local_lock_unknown_before_freezing`核对全局ready下的临时占锁及原预算耗尽；普通waiting重启后续办测试同时核对已完成和needs_check不重排。`test_account_image_observation_is_reused_only_for_identical_selection`与旧内核续接测试核对同/异选择及继承作业。
 - `test_prepared_images_reuse_verification_and_reject_mismatch` 覆盖相同镜像、变化镜像和旧回执。快切关闭的账号回执重试用例核对中央先完成、节点进入后台和原工具轮收口后续办。
 - `test_system_update_recovery`、`test_account_update_identity` 及网关绑定测试覆盖原排他许可、外来占用、跨账号、角色、环境和代次拒绝。
 - `verify_system_update.py --fast-transition` 覆盖旧账号请求、后台延迟、失败重试、运行环境代次、SSH 节点独立换版和中断恢复。`verify_system_update_browser.py` 覆盖下载后刷新、重启确认、恢复接单和单账号重试。

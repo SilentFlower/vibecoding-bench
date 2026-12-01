@@ -478,6 +478,162 @@ class DownloadProgressTests(unittest.TestCase):
 class HostNetworkNamesTests(unittest.TestCase):
     """宿主控制连接在单部署迁移前后使用真实受控网络。"""
 
+    def test_account_image_observation_is_reused_only_for_identical_selection(self) -> None:
+        """控制独立换版复用同次账号观察，账号来源变化仍分别核对并生成内核切换。@return 无。"""
+        kernel = {'abi': 'flower-v2-source/1', 'manifest_sha256': 'c' * 64, 'size': 1, 'sha256': 'd' * 64}
+        before_image = {'Id': 'sha256:' + 'a' * 64, 'Config': {'Labels': {}}}
+        after_image = {'Id': 'sha256:' + 'b' * 64, 'Config': {'Labels': {
+            KERNEL_LABEL: json.dumps(kernel), 'vibebench.tui-kernel-abi': kernel['abi']}}}
+        for changed in (False, True):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                host = HostDeployment({'state_root': str(root), 'data_root': str(root / 'data'),
+                    'env_file': str(root / 'v3.env'), 'deployment': 'test'})
+                host.gate.mkdir()
+                original = {'control': {'release': 'ci-123-1'},
+                    'account': {'release': 'ci-123-1', 'reference': 'account:original', 'config_digest': 'a' * 64}}
+                target = {'control': {'release': 'ci-124-1'}, 'account': copy.deepcopy(original['account'])}
+                if changed:
+                    target['account'].update(release='ci-124-1', reference='account:target', config_digest='b' * 64)
+                operation = {'operation_id': str(uuid.uuid4()), 'epoch': str(uuid.uuid4()),
+                    'original': {'selection': original}, 'selected': {'selection': target}, 'before': {'environments': []}}
+                replies = [{'account': before_image}, {'account': after_image}] if changed else [{'account': before_image}]
+                with patch.object(host, 'verify_images', side_effect=replies) as verify:
+                    plan = host.plan_tui_kernel(operation)
+                self.assertEqual(verify.call_count, 2 if changed else 1)
+                if changed:
+                    self.assertEqual(plan['request']['kernel'], kernel)
+                    self.assertEqual(plan['request']['target_image'], after_image['Id'])
+                else:
+                    self.assertIsNone(plan)
+                with patch.object(host, 'verify_images', side_effect=replies) as verify:
+                    self.assertEqual(host.stage_local_rollout(operation, operation['selected']), {})
+                self.assertEqual(verify.call_count, 2 if changed else 1)
+                record = json.loads((host.gate / 'account-rollout-ci-124-1.json').read_bytes())
+                self.assertEqual(record['target_image_id'], (after_image if changed else before_image)['Id'])
+
+    def test_node_prefetch_keeps_independent_failures_and_rejects_invalid_target(self) -> None:
+        """单节点准备失败保留原独立同步，目标来源错误仍在维护容器启动前拒绝。@return 无。"""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            host = HostDeployment({'state_root': str(root), 'data_root': str(root / 'data'),
+                'env_file': str(root / 'env'), 'deployment': 'test'})
+            operation = {'operation_id': str(uuid.uuid4()), 'epoch': str(uuid.uuid4()),
+                'target_release': 'system-ci-124-1', 'phase': 'preparing'}
+            receipt = {key: operation[key] for key in ('operation_id', 'epoch', 'target_release')}
+            receipt['nodes'] = [{'node_id': 1, 'phase': 'prepared', 'preparation': {'state': 'prepared'}},
+                {'node_id': 2, 'phase': 'failed', 'preparation': {'state': 'failed', 'reason_code': 'host_key_mismatch'}}]
+            process = Mock(returncode=0)
+            process.__enter__ = Mock(return_value=process)
+            process.__exit__ = Mock(return_value=False)
+            process.communicate.return_value = (json.dumps(receipt).encode(), b'')
+            with patch.object(host, 'verify_images', return_value={'control': {'Id': 'verified-id',
+                    'Config': {'Labels': {'vibebench.node-image-prefetch': '1'}}}}), \
+                    patch('system_update_host.subprocess.Popen', return_value=process):
+                host.prefetch_nodes(operation, {'selection': {}}, lambda: None, lambda: False)
+            self.assertEqual(operation['cluster_nodes'], {'phase': 'partial', 'nodes': receipt['nodes']})
+            with patch.object(host, 'verify_images', side_effect=ValueError('目标来源不符')), \
+                    patch('system_update_host.subprocess.Popen') as spawn, self.assertRaises(ValueError):
+                host.prefetch_nodes(operation, {'selection': {}}, lambda: None, lambda: False)
+            spawn.assert_not_called()
+
+    def test_node_prefetch_cancel_collects_late_creation_and_running_transfer(self) -> None:
+        """撤销早于create或传输中到达时，先保存撤销并持续收齐原CLI。@return 无。"""
+        for late_creation in (True, False):
+            with self.subTest(late_creation=late_creation), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                host = HostDeployment({'state_root': str(root), 'data_root': str(root / 'data'),
+                    'env_file': str(root / 'env'), 'deployment': 'test'})
+                operation = {'operation_id': str(uuid.uuid4()), 'epoch': str(uuid.uuid4()),
+                    'target_release': 'system-ci-124-1', 'phase': 'preparing'}
+                journal = root / 'operations' / operation['operation_id'] / 'operation.json'
+                process = Mock(returncode=137)
+                process.__enter__ = Mock(return_value=process)
+                process.__exit__ = Mock(return_value=False)
+                process.communicate.side_effect = [subprocess.TimeoutExpired('docker', 0.2),
+                    subprocess.TimeoutExpired('docker', 0.2), (b'', b'')]
+                cancelled = iter((False, True, True))
+                observed = []
+                inspections = 0
+
+                def engine(*args, **_):
+                    """在原入口第一次撤销后延迟创建合成容器。@param args Docker参数。@return 实际形状。"""
+                    nonlocal inspections
+                    self.assertTrue(json.loads(journal.read_text())['node_prefetch_cancelled'])
+                    observed.append(args)
+                    if args[0] == 'ps':
+                        inspections += 1
+                        return '' if late_creation and inspections == 1 else 'owned-id'
+                    if args[0] == 'inspect':
+                        return json.dumps([{'Name': '/flower-node-prefetch-' + operation['operation_id'],
+                            'Image': 'verified-id', 'Id': 'owned-id', 'Config': {'Labels': {
+                                'vibebench.node-prefetch-owner': operation['operation_id']}}}])
+                    self.assertEqual(args, ('rm', '-f', 'owned-id'))
+                    return ''
+
+                with patch.object(host, 'verify_images', return_value={'control': {'Id': 'verified-id',
+                        'Config': {'Labels': {'vibebench.node-image-prefetch': '1'}}}}), \
+                        patch('system_update_host.subprocess.Popen', return_value=process) as spawn, \
+                        patch('system_update_host.docker', side_effect=engine):
+                    host.prefetch_nodes(operation, {'selection': {}}, lambda: atomic_json(journal, operation),
+                        lambda: next(cancelled, True))
+                self.assertEqual(operation['cluster_nodes']['phase'], 'cancelled')
+                self.assertTrue(any(args[0] == 'rm' for args in observed))
+                self.assertTrue(all(call.kwargs.get('timeout') == 0.2 for call in process.communicate.call_args_list))
+                self.assertIn(f'type=bind,src={journal.parent},dst=/operation,readonly', spawn.call_args.args[0])
+
+    def test_node_prefetch_self_exit_between_listing_inspection_and_removal(self) -> None:
+        """维护容器自动退出的正常竞态在原ID消失后按已清理收口。@return 无。"""
+        for boundary in ('inspect', 'remove'):
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                host = HostDeployment({'state_root': str(root), 'data_root': str(root / 'data'),
+                    'env_file': str(root / 'env'), 'deployment': 'test'})
+                operation = {'operation_id': str(uuid.uuid4()), 'node_prefetch_image': 'verified-id'}
+                item = {'Name': '/flower-node-prefetch-' + operation['operation_id'], 'Image': 'verified-id',
+                    'Id': 'owned-id', 'Config': {'Labels': {'vibebench.node-prefetch-owner': operation['operation_id']}}}
+                replies = ['owned-id', RuntimeError('Docker动作失败'), ''] if boundary == 'inspect' else [
+                    'owned-id', json.dumps([item]), RuntimeError('Docker动作失败'), '']
+                with patch('system_update_host.docker', side_effect=replies):
+                    host.cancel_node_prefetch(operation, lambda: None)
+                self.assertTrue(operation['node_prefetch_cancelled'])
+
+
+    def test_cutover_negotiates_generation_cancel_without_discarding_old_tools(self) -> None:
+        """首升只取消旧非保护轮，新协议同时收口当前生成，回执始终保全。@return 无。"""
+        for upgraded in (False, True):
+            with self.subTest(upgraded=upgraded):
+                host = object.__new__(HostDeployment)
+                operation = {'operation_id': 'synthetic-operation', 'epoch': 'synthetic-epoch',
+                             'fast_transition': upgraded, 'rolling_accounts': True}
+                status = {'phase': 'blocked', 'operation_id': operation['operation_id'], 'epoch': operation['epoch'],
+                          'inference_cutover': True, 'tui_receipt_cutover': True, 'tui_tool_pending': True}
+                if upgraded:
+                    status['tui_inference_cutover'] = True
+                calls = []
+
+                def request(service, path, body=None, **kwargs):
+                    calls.append((path, body))
+                    return status if path.endswith('/status') else {**body, 'accepted': True}
+
+                host.request = request
+                self.assertEqual(host.cancel_inference(operation), upgraded)
+                self.assertEqual(len(calls), 2)
+                self.assertTrue(calls[1][1]['preserve_tui'])
+                self.assertEqual(calls[1][1].get('cancel_tui_inference', False), upgraded)
+
+    def test_cutover_rejects_changed_generation_cancel_acknowledgment(self) -> None:
+        """原操作的取消回执语义发生变化时，保留维护门禁并明确失败。@return 无。"""
+        host = object.__new__(HostDeployment)
+        operation = {'operation_id': 'synthetic-operation', 'epoch': 'synthetic-epoch',
+                     'fast_transition': True, 'rolling_accounts': True}
+        status = {'phase': 'blocked', 'operation_id': operation['operation_id'], 'epoch': operation['epoch'],
+                  'inference_cutover': True, 'tui_receipt_cutover': True, 'tui_inference_cutover': True}
+        host.request = lambda service, path, body=None, **kwargs: (status if path.endswith('/status') else
+            {**body, 'accepted': True, 'cancel_tui_inference': False})
+        with self.assertRaisesRegex(ValueError, '取消回执归属'):
+            host.cancel_inference(operation)
+
     def test_kernel_rollout_uses_physical_sender_state_and_central_mount(self) -> None:
         """环境快照缺角色时仍按本机容器判断。@return 无。"""
         host = HostDeployment({'state_root': '/fixture/update', 'data_root': '/fixture/data',
@@ -932,6 +1088,40 @@ class HostNetworkNamesTests(unittest.TestCase):
                     patch('system_update_host.time.monotonic', side_effect=[0, 6]):
                 with self.assertRaisesRegex(ValueError, '冻结快照'):
                     host.capture(current)
+                metadata.assert_not_called()
+
+    def test_control_capture_retries_local_lock_unknown_before_freezing(self) -> None:
+        """控制快照全局就绪时仍等原账号维护锁收口，角色来源沿原预算冻结。@return 无。"""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            host = HostDeployment({'state_root': str(root), 'data_root': str(root / 'data'),
+                'env_file': str(root / 'v3.env'), 'deployment': 'test'})
+            atomic_text(host.env, 'synthetic=1\n')
+            controls = {role: {'Id': role, 'Image': 'trusted-image',
+                'NetworkSettings': {'Networks': {}}} for role in ('gateway', 'orchestrator')}
+            partial = {'scope': 'control', 'phase': 'blocked', 'ready': True, 'epoch': 'same', 'operation_id': 'same',
+                'environments': [{'environment_id': 'synthetic', 'roles': {}, 'origin': None,
+                    'blockers': ['环境正在维护，镜像归属待核对']}]}
+            complete = {**partial, 'environments': [{'environment_id': 'synthetic', 'blockers': [],
+                'roles': {'network': {'image_id': 'original-image'}}}]}
+            gateway = {'phase': 'blocked', 'epoch': 'same', 'operation_id': 'same', 'active': 0}
+            current = {'selection': {'control': {'config_digest': 'trusted-image'}}}
+            with patch.object(host, 'values'), patch.object(host, 'controls', return_value=controls), \
+                    patch.object(host, 'verify_images', return_value={'control': {'Id': 'trusted-image'}}), \
+                    patch('system_update_host._container_image_matches', return_value=True), \
+                    patch.object(host, 'metadata', return_value={}), \
+                    patch.object(host, 'request', side_effect=[partial, complete, gateway]) as request, \
+                    patch('system_update_host.time.sleep'):
+                frozen = host.capture(current, True, control_only=True)
+                self.assertEqual(frozen['environments'][0]['roles']['network']['image_id'], 'original-image')
+                self.assertEqual(request.call_count, 3)
+            with patch.object(host, 'values'), patch.object(host, 'controls', return_value=controls), \
+                    patch.object(host, 'verify_images', return_value={'control': {'Id': 'trusted-image'}}), \
+                    patch('system_update_host._container_image_matches', return_value=True), \
+                    patch.object(host, 'metadata') as metadata, patch.object(host, 'request', return_value=partial), \
+                    patch('system_update_host.time.monotonic', side_effect=[0, 6]):
+                with self.assertRaisesRegex(ValueError, '冻结快照'):
+                    host.capture(current, True, control_only=True)
                 metadata.assert_not_called()
 
     def test_remote_agy_ownership_stops_platform_capture_and_cutover(self) -> None:

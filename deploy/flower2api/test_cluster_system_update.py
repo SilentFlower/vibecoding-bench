@@ -78,8 +78,8 @@ class ClusterHostUpdateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '重试移除后再更新平台：隔离节点'):
             self.host.drained(self.operation)
 
-    def test_direct_only_release_uses_natural_drain_on_existing_host(self) -> None:
-        """当前候选沿旧宿主已经支持的自然排空入口安装和回退。@return 无。"""
+    def test_current_release_declares_cutover_and_old_sources_keep_capability_guard(self) -> None:
+        """新镜像声明快切，旧源标签继续决定原兼容路径。@return 无。"""
         dockerfile = (Path(__file__).resolve().parents[2] / 'images/v3/Dockerfile').read_text()
         control = dockerfile.split('vibebench.role="control"', 1)[1].split('ENTRYPOINT', 1)[0]
         label = control.split('vibebench.fast-system-update="', 1)[1].split('"', 1)[0]
@@ -89,16 +89,17 @@ class ClusterHostUpdateTests(unittest.TestCase):
         def images(selection):
             return {
                 'control': {'Config': {'Labels': {'vibebench.fast-system-update':
-                    label if selection == selected['selection'] else '1'}}},
-                'account': {'Config': {'Labels': {'vibebench.fast-system-update': '1'}}},
+                    label if selection == selected['selection'] else '0'}}},
+                'account': {'Id': 'same-account', 'Config': {'Labels': {'vibebench.fast-system-update': '1'}}},
             }
 
         self.host.verify_images = images
-        self.host.request = Mock()
-        self.assertEqual(label, '0')
+        self.host.request = Mock(return_value={'inference_cutover': True})
+        self.assertEqual(label, '1')
         self.assertFalse(self.host.fast_transition(original, selected))
         self.assertFalse(self.host.fast_transition(selected, original))
         self.host.request.assert_not_called()
+        self.assertTrue(self.host.fast_transition(selected, selected))
 
     def test_tui_receipts_allow_rolling_and_preserve_nonrolling_guard(self) -> None:
         """旧网关待回执走自然排空，真实活动与同代约束均保留。@return 无。"""
@@ -121,7 +122,7 @@ class ClusterHostUpdateTests(unittest.TestCase):
 
     def test_raced_legacy_receipt_and_scoped_gateway_cutover(self) -> None:
         """旧版只识别确切门禁拒绝，新版受证取消无关推理。@return 无。"""
-        operation = {**self.operation, 'rolling_accounts': True}
+        operation = {**self.operation, 'rolling_accounts': True, 'fast_transition': True}
         gate = {'phase': 'blocked', 'operation_id': 'original', 'epoch': 'epoch', 'active': 0}
         error = HTTPError('http://fixture', 503, '待工具回执', None, BytesIO(
             '{"error":"service unavailable: 请先完成原 V2 工具轮，再切换服务"}'.encode()))

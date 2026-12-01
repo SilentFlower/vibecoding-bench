@@ -534,6 +534,7 @@ async fn maintenance_waits_without_failure_and_reopens_promptly() {
         gate["operation_id"].as_str().unwrap(),
         gate["epoch"].as_str().unwrap(),
         false,
+        false,
     )
     .unwrap();
     let status = wait_state(&prewarmer, account.id, "maintenance", None).await;

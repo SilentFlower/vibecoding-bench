@@ -124,4 +124,27 @@ def verify_image_cache(manage, token, received, *, account, model, tool, image):
             final = {**later, "messages": [*later["messages"], {"role": "assistant", "content": third["content"]},
                      {"role": "user", "content": [newer_result]}]}
             submit(final, "new_question_receipt")
+            if native and ttl is None:
+                for phase, history, pictures in (
+                    ("history_image_next_paste", [{"type": "text", "text": "此前的图片 [Image #1]"}, picture], 1),
+                    ("history_text_next_paste", [{"type": "text", "text": "此前的图片 [Image #1]"}], 1),
+                    ("history_text_two_pastes_at_ten", [{"type": "text", "text": "此前的图片 [Image #9]"}], 2),
+                    ("two_current_pastes", None, 2),
+                ):
+                    session = str(uuid4())
+                    headers = {**headers, "x-session-id": session, "x-claude-code-session-id": session}
+                    request = {**body, "metadata": {"user_id": json.dumps({
+                        "session_id": session, "account_uuid": "", "device_id": "a" * 64})}}
+                    # 压缩历史可以只保留文字编号。实际 CLI 仍从其原编号继续，本次附件逐张确认。
+                    prior = ([{"role": "user", "content": history},
+                              {"role": "assistant", "content": "已看过此前图片。"}] if history else [])
+                    request["messages"] = [*prior, {"role": "user", "content": [
+                        {"type": "text", "text": "继续看本次图片"}, *[deepcopy(picture) for _ in range(pictures)]]}]
+                    answer = submit(request, phase)
+                    issued, = [block for block in answer["content"] if block["type"] == "tool_use"]
+                    # 每个独立图片场景都消费自己的工具组，避免未决父轮占满后续场景的真实额度。
+                    receipt = {**request, "messages": [*request["messages"],
+                        {"role": "assistant", "content": answer["content"]}, {"role": "user", "content": [
+                            {"type": "tool_result", "tool_use_id": issued["id"], "content": "本次图片工具完成"}]}]}
+                    submit(receipt, phase + "_receipt")
     return {"image_cache": report, "model_posts": len(received), "real_model_requests": 0}
