@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/platform/deploy/platform-online-update.md", "reason": "检查准备/安装时序、原数据保护及固定宿主实际交付。"}
+{"file": ".trellis/spec/orchestrator/backend/account-runtime-v3.md", "reason": "检查节点、账号、旧会话和真实进程/容量回收。"}
+{"file": ".trellis/spec/gateway/backend/service-architecture.md", "reason": "检查有界准备、取消及实际就绪和性能证据边界。"}
+{"file": ".trellis/tasks/12-01-fast-update-account-readiness/research/baseline.md", "reason": "对照真实基线及首次旧源影响；按implement场景矩阵完整验证。"}
+{"file": ".trellis/tasks/12-01-fast-update-account-readiness/research/image-input-handoff.md", "reason": "实施新增图片输入交接的真实PTY因果证据及回归边界。"}
+{"file": ".trellis/tasks/12-01-fast-update-account-readiness/research/update-timing.md", "reason": "同条件真实门禁、库表分布、失败冻结及复制落盘分段；区分首次接入、过渡和日常。"}

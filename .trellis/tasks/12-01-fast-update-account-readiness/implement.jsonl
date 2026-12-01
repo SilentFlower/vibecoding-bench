@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/platform/deploy/platform-online-update.md", "reason": "原更新、快切、分步准备、固定宿主与回退合同。"}
+{"file": ".trellis/spec/orchestrator/backend/account-runtime-v3.md", "reason": "节点预取、持久同步、账号恢复、归属与资源生命周期。"}
+{"file": ".trellis/spec/gateway/backend/service-architecture.md", "reason": "原生准备、真实就绪、取消与请求提交计时边界。"}
+{"file": ".trellis/tasks/12-01-fast-update-account-readiness/research/baseline.md", "reason": "标签根因、真实时序、首次旧保护轮影响与实施前测量责任。"}
+{"file": ".trellis/tasks/12-01-fast-update-account-readiness/research/image-input-handoff.md", "reason": "实施新增图片输入交接的真实PTY因果证据及回归边界。"}
+{"file": ".trellis/tasks/12-01-fast-update-account-readiness/research/update-timing.md", "reason": "同条件真实门禁、库表分布、失败冻结及复制落盘分段；区分首次接入、过渡和日常。"}
