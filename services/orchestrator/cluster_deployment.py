@@ -369,8 +369,9 @@ class NodeDeployment:
                 if time.monotonic() >= deadline:
                     raise ValueError('节点控制进程未就绪，请核对安装目录与维护记录') from None
                 time.sleep(0.2)
-        if health != {'protocol': 1, 'node_key': row['node_key'], 'deployment': self.deployment,
-                'release': self.release, 'state': 'ready'}:
+        expected_health = {'protocol': 1, 'node_key': row['node_key'], 'deployment': self.deployment,
+                'release': self.release, 'state': 'ready'}
+        if not isinstance(health, dict) or any(health.get(key) != value for key, value in expected_health.items()):
             raise ValueError('节点控制进程的部署、发布或协议不一致')
         return {'node_id': row['id'], 'node_key': row['node_key'], 'revision': row['revision'],
             'container_name': name, 'container_id': container.id, 'protocol': 1, 'release': self.release,

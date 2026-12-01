@@ -169,8 +169,8 @@ def preflight(values: dict) -> Path:
             raise ValueError(f"{key} 至少需要 32 字符")
     supplied = Path(values["V3_DATA_ROOT"])
     root = supplied.resolve()
-    if not supplied.is_absolute() or root in (Path("/"), Path("/srv"), REPO) or "v3" not in root.name:
-        raise ValueError("请使用独立且名称含 v3 的绝对数据目录")
+    if not supplied.is_absolute() or root in (Path("/"), Path("/srv"), REPO):
+        raise ValueError("请使用独立的绝对数据目录")
     ids = command("docker", "ps", "-aq", capture=True).split()
     containers = json.loads(command("docker", "inspect", *ids, capture=True)) if ids else []
     port = int(values.get("V3_HOST_PORT", "18080"))

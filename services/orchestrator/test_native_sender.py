@@ -32,7 +32,9 @@ class NativeSenderTests(unittest.TestCase):
         self.assertEqual(installed_versions({}), ('2.1.293',))
         versions = installed_versions({'vibebench.native-runtime-versions': '2.1.280,2.1.293'})
         self.assertEqual(versions, ('2.1.293',))
-        for invalid in ('', '2.1.280', '2.1.293,2.1.280', 'unknown'):
+        for label in ('2.1.293,2.1.280', '2.1.280,2.1.293', '2.1.303, 2.1.293'):
+            self.assertEqual(installed_versions({'vibebench.native-runtime-versions': label}), ('2.1.293',))
+        for invalid in ('', '2.1.280', 'unknown'):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 installed_versions({'vibebench.native-runtime-versions': invalid})
         account = {'request_backend': 'native293', 'concurrency': 3}

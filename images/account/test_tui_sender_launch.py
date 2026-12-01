@@ -5,6 +5,7 @@ from hashlib import sha256
 from http.client import HTTPResponse
 import json
 import os
+import shutil
 from subprocess import run
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,6 +19,175 @@ from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
 import tui_sender_launch as launch
+
+
+@skipUnless(os.geteuid() == 0, "需要核对安装程序与回执的 root 归属")
+class ManagedProgramTests(TestCase):
+    """沿固定安装入口核对实际回执、文件缓存及 sender 可读权限。"""
+
+    def setUp(self):
+        """准备独立的固定版本安装目录。@return 无。"""
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.install = self.root / 'cli/2.1.293'
+        self.program = self.install / 'node_modules/.bin/claude'
+        self.program.parent.mkdir(parents=True)
+        (self.install / '.ready').touch()
+        for item in (patch.object(launch, 'INSTALL', self.install), patch.object(launch, '_verified_program', None),
+                     patch.object(launch, 'direct_model_enabled', return_value=False)):
+            item.start()
+            self.addCleanup(item.stop)
+
+    def _register(self, content):
+        self.program.write_bytes(content)
+        self.program.chmod(0o755)
+        receipt = self.install / '.v3-cli-install.json'
+        receipt.write_text(json.dumps({'schema': 1, 'protocol': 2, 'version': self.install.name,
+            'program_sha256': sha256(content).hexdigest(), 'extra': {'kept': True}}))
+        receipt.chmod(0o644)
+        return receipt
+
+    def _installer(self):
+        lock = self.root / 'run/cli-install.lock'
+        lock.parent.mkdir(exist_ok=True)
+        script = self.root / 'install.sh'
+        script.write_text(Path(__file__).with_name('cli-version.sh').read_text()
+            .replace('/run/v3/cli-install.lock', '__INSTALL_LOCK__')
+            .replace('/cli', str(self.root / 'cli')).replace('__INSTALL_LOCK__', str(lock)))
+        return script
+
+    def _sender(self, direct=False):
+        self.root.chmod(0o755)
+        library = self.root / 'library'
+        library.mkdir(mode=0o755, exist_ok=True)
+        for source in Path(__file__).parent.glob('*.py'):
+            shutil.copyfile(source, library / source.name)
+        orchestrator = Path(__file__).resolve().parents[2] / 'services/orchestrator'
+        for name in ('runtime_files.py', 'tui_workspace_launch.py', 'tui_direct_version.py'):
+            shutil.copyfile(orchestrator / name, library / name)
+        code = ('from pathlib import Path\nimport sys,subprocess\nimport tui_sender_launch as launch\n'
+                'launch.INSTALL=Path(sys.argv[1])\n'
+                'launch.direct_model_enabled=lambda: sys.argv[2]=="1"\n'
+                'with launch._open_program() as (path,fd):\n'
+                ' subprocess.run([f"/proc/self/fd/{fd}","--version"],pass_fds=(fd,),check=True)\n')
+        return run(['/usr/bin/python3', '-c', code, str(self.root / 'cli/2.1.293'), '1' if direct else '0'], cwd=self.root,
+            user=1001, group=1001, extra_groups=(), capture_output=True, text=True,
+            env={'PATH': os.defpath, 'PYTHONPATH': str(library), 'PYTHONDONTWRITEBYTECODE': '1'})
+
+    def test_different_programs_follow_existing_receipts_and_sender_identity(self):
+        """两份不同摘要程序沿同一固定入口执行，扩展元数据保持兼容。@return 无。"""
+        for name in ('first', 'second'):
+            self._register(f"#!/bin/sh\nprintf '2.1.293 {name}\\n'\n".encode())
+            self.assertEqual(launch.official_program(), self.program)
+            result = self._sender()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), f'2.1.293 {name}')
+
+    def test_changed_receipt_and_corrupted_program_invalidate_original_cache(self):
+        """登记变化和实际字节损坏都由原启动缓存重新核验。@return 无。"""
+        receipt = self._register(b'original registered program')
+        launch.official_program()
+        original = receipt.read_bytes()
+        value = json.loads(original)
+        value['program_sha256'] = 'a' * 64
+        receipt.write_text(json.dumps(value))
+        with self.assertRaisesRegex(ValueError, '安装回执不符'):
+            launch.official_program()
+        receipt.write_bytes(original)
+        launch.official_program()
+        self.program.write_bytes(b'corrupted program')
+        with self.assertRaisesRegex(ValueError, '安装回执不符'):
+            launch.official_program()
+
+    def test_private_install_migrates_once_and_actual_sender_executes(self):
+        """原私有安装完成目录及回执迁移，受限 UID 实际打开并执行。@return 无。"""
+        receipt = self._register(b"#!/bin/sh\nprintf '2.1.293 migrated\\n'\n")
+        original = receipt.read_bytes()
+        receipt.chmod(0o600)
+        for directory in (self.install, self.program.parents[1], self.program.parent):
+            directory.chmod(0o700)
+        script = self._installer()
+        result = run(['bash', str(script), '2.1.293'], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(receipt.read_bytes(), original)
+        self.assertEqual(receipt.stat().st_mode & 0o777, 0o644)
+        result = self._sender()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), '2.1.293 migrated')
+
+    def test_original_npm_install_publishes_readable_receipt_under_private_umask(self):
+        """原 npm 安装入口在私有 umask 下仍可由 sender 读取并执行。@return 无。"""
+        shutil.rmtree(self.install)
+        script = self._installer()
+        tools = self.root / 'tools'
+        tools.mkdir()
+        npm = tools / 'npm'
+        npm.write_text('''#!/bin/sh
+set -eu
+prefix="$3"
+mkdir -p "$prefix/node_modules/.bin"
+printf '#!/bin/sh\\nprintf "2.1.293 installed\\\\n"\\n' > "$prefix/node_modules/.bin/claude"
+chmod 700 "$prefix/node_modules/.bin/claude"
+printf '{}' > "$prefix/package.json"
+printf '{}' > "$prefix/package-lock.json"
+''')
+        npm.chmod(0o755)
+        result = run(['bash', '-c', 'umask 077; exec bash "$@"', 'isolated-install', str(script), '2.1.293'],
+            env={**os.environ, 'PATH': str(tools) + os.pathsep + os.defpath}, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self._sender()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), '2.1.293 installed')
+
+    def test_bad_receipt_permissions_and_legacy_missing_receipt_keep_protection(self):
+        """坏登记和可写回执拒绝，历史缺回执仍只接纳原交付字节。@return 无。"""
+        content = b'known legacy bytes'
+        receipt = self._register(content)
+        receipt.chmod(0o666)
+        with self.assertRaisesRegex(ValueError, '归属或权限'):
+            launch.official_program()
+        receipt.chmod(0o644)
+        value = json.loads(receipt.read_text())
+        value['version'] = '2.1.303'
+        receipt.write_text(json.dumps(value))
+        with self.assertRaisesRegex(ValueError, '所选版本'):
+            launch.official_program()
+        receipt.unlink()
+        with patch.object(launch, 'PROGRAM_SHA256', sha256(content).hexdigest()):
+            self.assertEqual(launch.official_program(), self.program)
+            self.program.write_bytes(b'changed legacy bytes')
+            with self.assertRaisesRegex(ValueError, '安装回执不符'):
+                launch.official_program()
+
+
+    def test_release_selected_direct_and_legacy_paths_use_their_own_receipts(self):
+        """已发布的直发与旧版选择分别读取原安装回执，真实 UID 执行对应程序。@return 无。"""
+        legacy = self.program
+        self._register(b"#!/bin/sh\nprintf '2.1.293 legacy\\n'\n")
+        self.install = self.root / 'cli' / launch.DIRECT_CLI_VERSION
+        self.program = self.install / 'node_modules/.bin/claude'
+        self.program.parent.mkdir(parents=True)
+        (self.install / '.ready').touch()
+        content = f"#!/bin/sh\nprintf '{launch.DIRECT_CLI_VERSION} direct\\n'\n".encode()
+        receipt = self._register(content)
+        with patch.object(launch, 'direct_model_enabled', return_value=True):
+            with launch._open_program() as (path, _):
+                self.assertEqual(path, self.program)
+            with launch._open_program(launch.VERSION) as (path, _):
+                self.assertEqual(path, legacy)
+            result = self._sender(direct=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), f'{launch.DIRECT_CLI_VERSION} direct')
+            receipt.unlink()
+            with patch.object(launch, 'DIRECT_CLI_SHA256', sha256(content).hexdigest()):
+                with launch._open_program() as (path, _):
+                    self.assertEqual(path, self.program)
+                self.program.write_bytes(b'changed direct program')
+                with self.assertRaisesRegex(ValueError, '安装回执不符'):
+                    with launch._open_program():
+                        self.fail('损坏程序不能沿历史摘要恢复')
+
 
 
 class ManagedOAuthTests(TestCase):

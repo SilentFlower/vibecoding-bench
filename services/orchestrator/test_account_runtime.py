@@ -2830,6 +2830,18 @@ class AccountRuntimeTests(unittest.TestCase):
               patch.object(self.runtime, '_ensure_version') as install,
               patch.object(self.client, 'info', return_value={'MemTotal': 16 * 1024 ** 3})):
             row, _ = self.runtime.ensure(account)
+            installation = self.runtime._root(row) / 'cli/2.1.293'
+            installation.mkdir(parents=True)
+            (installation / '.ready').touch()
+            receipt = installation / '.v3-cli-install.json'
+            receipt.write_text('{}')
+            receipt.chmod(0o600)
+            previous = install.call_count
+            self.runtime.ensure(account)
+            self.assertEqual(install.call_count, previous + 1)
+            receipt.chmod(0o644)
+            self.runtime.ensure(account)
+            self.assertEqual(install.call_count, previous + 1)
         sender = next(item.kwargs for item in self.client.containers.run.call_args_list
                       if item.kwargs['labels']['vibebench.role'] == 'account-sender')
         config = self.runtime._sender_config(row)

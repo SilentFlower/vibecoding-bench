@@ -12,6 +12,7 @@ from ipaddress import ip_address
 import json
 import os
 from pathlib import Path
+import re
 from socket import AF_UNIX, SOCK_SEQPACKET, create_connection, socketpair
 from stat import S_IMODE, S_ISREG
 from subprocess import DEVNULL, Popen, run
@@ -47,6 +48,31 @@ _SECOND_NS = 1_000_000_000
 _MAX_RETRY_SECONDS = (1 << 64) - 1
 
 
+def _program_receipt(install: Path, legacy_sha: str) -> str:
+    path = install / ".v3-cli-install.json"
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except (FileNotFoundError, PermissionError) as error:
+        if isinstance(error, PermissionError):
+            info = path.lstat()
+            if not S_ISREG(info.st_mode) or info.st_uid != 0 or S_IMODE(info.st_mode) != 0o600:
+                raise ValueError("CLI 安装回执归属或权限无效") from None
+        # 历史安装缺少可读回执时，继续核验当时已交付的原版字节。
+        return legacy_sha
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError("CLI 安装回执归属或权限无效")
+        receipt = json.load(stream)
+    if (not isinstance(receipt, dict) or type(receipt.get("schema")) is not int or receipt.get("schema") != 1
+            or type(receipt.get("protocol")) is not int or receipt.get("protocol") != 2
+            or receipt.get("version") != install.name or not isinstance(receipt.get("program_sha256"), str)
+            or not re.fullmatch(r"[a-f0-9]{64}", receipt["program_sha256"])):
+        raise ValueError("CLI 安装回执与所选版本不匹配")
+    return receipt["program_sha256"]
+
+
+
 def _verify_inode(identity: tuple, descriptor: int, expected: str) -> None:
     global _verified_program
     # 多个准备线程的 FD 编号各异。同一已核验的只读 inode 只读一次固定版本程序。
@@ -55,7 +81,7 @@ def _verify_inode(identity: tuple, descriptor: int, expected: str) -> None:
             return
         with os.fdopen(os.dup(descriptor), "rb") as stream:
             if file_digest(stream, "sha256").hexdigest() != expected:
-                raise ValueError("账号受管 CLI 摘要与 V2 的固定版本不符")
+                raise ValueError("账号受管 CLI 摘要与安装回执不符")
         _verified_program = identity
 
 
@@ -79,6 +105,7 @@ def _open_program(version=None):
     install, expected = _program_install(version)
     if install.resolve(strict=True) != install or not (install / ".ready").is_file():
         raise ValueError("账号尚未安装 V2 的官方 CLI")
+    expected = _program_receipt(install, expected)
     path = (install / "node_modules/.bin/claude").resolve(strict=True)
     if not path.is_relative_to(install):
         raise ValueError("官方 CLI 程序越过账号固定版本目录")

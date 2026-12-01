@@ -88,7 +88,7 @@ def cli_recovery_recipe(version: Path) -> dict:
     receipt = None
     if receipt_path.exists():
         value = _document(receipt_path)
-        if (receipt_path.stat().st_uid == 0 and receipt_path.stat().st_mode & 0o077 == 0
+        if (receipt_path.stat().st_uid == 0 and receipt_path.stat().st_mode & 0o022 == 0
                 and value.get('schema') == 1 and value.get('protocol') == 2 and value.get('version') == name
                 and value.get('program_sha256') == item['sha256']
                 and value.get('lock_sha256') == inventory['package-lock.json']['sha256']

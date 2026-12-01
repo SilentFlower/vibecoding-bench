@@ -205,8 +205,10 @@ class CLIProvenanceTests(unittest.TestCase):
         """安装缓存已清理时，可信回执仍允许精简备份而不额外联网。@return None。"""
         prefix, executable, manifest = self._cli_fixture()
         with patch('storage_assets._probe', side_effect=AssertionError('不能启动下载探针')):
-            excluded = essential_exclusions(self.root, manifest, temporary_parent=self.root.parent)
-        self.assertIn(str(prefix.relative_to(self.root)), excluded)
+            for mode in (0o600, 0o644):
+                (prefix / '.v3-cli-install.json').chmod(mode)
+                excluded = essential_exclusions(self.root, manifest, temporary_parent=self.root.parent)
+                self.assertIn(str(prefix.relative_to(self.root)), excluded)
         # 修改安装后字节使回执失效，不能继续排除。
         executable.write_text('modified-program')
         with patch('storage_assets._probe', side_effect=subprocess.CalledProcessError(1, 'synthetic')):

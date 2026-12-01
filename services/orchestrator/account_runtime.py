@@ -1075,10 +1075,18 @@ class AccountRuntime:
                             configuration['tui_request_concurrency'] = tui_concurrency
                     self._write_sender_config(row, configuration)
         # 只有具备运行额度且已装配同容器 TUI 时，才首次安装其固定版本。
-        if tui_budget and not (root / 'cli/2.1.293/.ready').is_file() and version != '2.1.293':
+        tui_install = root / 'cli/2.1.293'
+        tui_ready = (tui_install / '.ready').is_file()
+        if tui_ready and (tui_install / '.v3-cli-install.json').exists():
+            tui_ready = bool((tui_install / '.v3-cli-install.json').stat().st_mode & 0o004)
+        if tui_budget and not tui_ready and version != '2.1.293':
             self._ensure_version(container, '2.1.293')
         needs_direct_cli = tui_direct and (prepare_tui or gateway_configuration.get('request_backend') == 'tui_v2')
-        if needs_direct_cli and not (root / 'cli' / DIRECT_CLI_VERSION / '.ready').is_file() and version != DIRECT_CLI_VERSION:
+        direct_install = root / 'cli' / DIRECT_CLI_VERSION
+        direct_ready = (direct_install / '.ready').is_file()
+        if direct_ready and (direct_install / '.v3-cli-install.json').exists():
+            direct_ready = bool((direct_install / '.v3-cli-install.json').stat().st_mode & 0o004)
+        if needs_direct_cli and not direct_ready and version != DIRECT_CLI_VERSION:
             self._ensure_version(container, DIRECT_CLI_VERSION)
         # 版本缓存准备不持有环境生命周期锁。
         if version is not None:

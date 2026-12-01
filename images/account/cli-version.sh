@@ -49,6 +49,31 @@ for cli_orphan in "/cli/.install-$version."???????? "/cli/.previous-$version."??
     rm -rf -- "$cli_orphan" || true
   fi
 done
+if [[ -f "$prefix/.ready" && -f "$prefix/.v3-cli-install.json" ]]; then
+  # 原回执只含安装身份；一次迁移旧私有目录，最后公开回执以便中断后重试。
+  python3 -I - "$prefix" <<'PY'
+import os
+from pathlib import Path
+from stat import S_ISREG
+import sys
+
+root = Path(sys.argv[1])
+receipt = root / '.v3-cli-install.json'
+with os.fdopen(os.open(receipt, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+    info = os.fstat(stream.fileno())
+    if not S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise ValueError('CLI 安装回执归属或权限无效')
+    if not info.st_mode & 0o004:
+        for current, _, files in os.walk(root):
+            for path in [Path(current), *(Path(current) / name for name in files)]:
+                if path == receipt or path.is_symlink():
+                    continue
+                mode = path.stat().st_mode
+                execute = 0o111 if path.is_dir() or mode & 0o111 else 0
+                path.chmod((mode & 0o777 | 0o444 | execute) & ~0o022)
+        os.fchmod(stream.fileno(), info.st_mode & 0o777 | 0o044)
+PY
+fi
 if [ ! -f "$prefix/.ready" ]; then
   cli_stage_dir="$(mktemp -d "/cli/.install-$version.XXXXXXXX")"
   npm install --prefix "$cli_stage_dir" --save-exact --no-audit --no-fund "@anthropic-ai/claude-code@$version" >/var/log/v3-cli-install.log 2>&1
@@ -70,13 +95,14 @@ for label, path in [('program_sha256', program), ('lock_sha256', root / 'package
                     ('package_sha256', root / 'package.json')]:
     with path.open('rb') as source:
         digests[label] = hashlib.file_digest(source, 'sha256').hexdigest()
-descriptor = os.open(root / '.v3-cli-install.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+descriptor = os.open(root / '.v3-cli-install.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
 with os.fdopen(descriptor, 'w') as output:
+    os.fchmod(output.fileno(), 0o644)
     json.dump({'schema': 1, 'protocol': 2, 'version': sys.argv[2], **digests}, output)
     output.flush()
     os.fsync(output.fileno())
 PY
-  chmod -R go-w "$cli_stage_dir"
+  chmod -R a+rX,go-w "$cli_stage_dir"
   chmod 755 "$cli_stage_dir"
   touch "$cli_stage_dir/.ready"
   if [[ -e "$prefix" ]]; then

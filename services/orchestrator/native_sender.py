@@ -20,7 +20,7 @@ def installed_versions(labels: dict) -> tuple[str, ...]:
     """读取镜像明确提供的固定源版本。@param labels 已核验镜像标签。@return 支持版本集合。"""
     value = labels.get('vibebench.native-runtime-versions')
     # 旧双版本镜像也包含相同的 293 制品；账号安装表仅登记当前运行的版本。
-    if value not in (None, '2.1.293', '2.1.280,2.1.293'):
+    if value is not None and (not isinstance(value, str) or '2.1.293' not in {item.strip() for item in value.split(',')}):
         raise ValueError('账号镜像的原生运行时版本集合无效')
     return ('2.1.293',)
 

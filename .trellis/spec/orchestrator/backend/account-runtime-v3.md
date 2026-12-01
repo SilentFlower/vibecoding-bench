@@ -1289,14 +1289,14 @@ storage_backup.verify_backup_data(target: Path) -> dict
 ### 3. Contracts
 
 - 默认模式 `essential`，显式完整模式 `full`。数据库、HOME 身份/凭据、工作区、成果、恢复证据、未知缓存及历史内容版本保留；命令行备份同时保存配置及存在的宿主来源/密码兼容说明。Unix socket 不复制，普通符号链接原样保存。
-- 仅排除精确 `home/.npm/_cacache`、`cli/.npm-cache/_cacache`，以及已证明恢复来源的程序。CLI 精确版本、公开 npm 依赖锁和程序 SHA256 必须匹配；证明来自 root 私有协议2安装回执、无网络 npm 重建，或同部署/数据根/平台且通过隔离恢复的完成备份。复用旧证明须核对完成标记绑定的恢复清单 SHA256；损坏或来源不明时包含原程序。浏览器恢复来源不足时保留。
+- 仅排除精确 `home/.npm/_cacache`、`cli/.npm-cache/_cacache`，以及已证明恢复来源的程序。CLI 精确版本、公开 npm 依赖锁和程序 SHA256 必须匹配；证明来自 root 保护的协议2安装回执、无网络 npm 重建，或同部署/数据根/平台且通过隔离恢复的完成备份。复用旧证明须核对完成标记绑定的恢复清单 SHA256；损坏或来源不明时包含原程序。浏览器恢复来源不足时保留。
 - 当前项目版本只有经同批已核验 control 镜像在隔离目录真实重建且全树字节、权限与归属一致时才可排除，其他版本保留。共享 CLI 缓存只有全部文件被已证明的程序清单覆盖时才可排除。
 - `backup-files.json` 为私有 schema2，包含 `mode/data/configuration/databases/excluded`；文件记录种类、模式、uid/gid、大小/SHA256，链接记录原目标。两库使用 SQLite backup API，保留 WAL 事务，显式关闭连接后盘点，避免清单记录随 GC 消失的 WAL/SHM。
 - `verify-backup` 无需线上 env；仅校验新格式。真实复制到独立目录，恢复权限/归属/链接并核对文件与数据库 `integrity_check`、逻辑摘要。成功返回 `status=passed, files, databases, isolated_restore=true`；不回写生产凭据或数据库。
 - 备份数据文件、目录、恢复清单及发布清单先落盘，再写私有 `.v3-backup.json` schema2：`mode/verified/files_manifest_sha256/deployment/source_root/layout_version/bridge_protocol/release/completed_at`。完成标记和父目录同步后才轮换；未知、跨部署、未完成和目录链接不参与轮换。
 - `storage` 默认只读。schema1 清单以 `source_root/release/plan_sha256` 绑定范围，包含 `caches/content/cli/retained`；缓存条目另绑定设备、inode、逻辑清单摘要及字节数。应用必须全停机，先验证整份清单并独占预留结果文件，再用拒绝链接的目录 fd 收口精确缓存；失败回执包含 `status=failed/error_type/free_bytes`，不冒充清理成功。正常回执含清理路径、去重结果、保留原因及文件系统前后空闲字节。
 - 备份、维护及 `up` 共用 `.v3-storage-maintenance.lock`；非阻塞加锁，要求当前维护用户、0600、普通单链接空文件。读取维护元数据用有界 `O_NOFOLLOW/O_NONBLOCK`，拒绝 FIFO。应用检查本部署全部运行角色，包含验证辅助容器；不处理其他应用、Docker 卷或全局 prune。
-- 账号镜像用 `vibebench.cli-install-version=2` 声明暂存安装协议。安装锁内创建新目录，真实版本校验与 root 私有 `.v3-cli-install.json` 成功后发布 `.ready` 并原子替换；回执 schema1 含 `protocol=2/version/program_sha256/lock_sha256/package_sha256`。失败保留旧程序及原退出码，锁内收口同版本精确命名的遗留暂存；下载缓存回收失败不阻断已验证就绪版本。
+- 账号镜像用 `vibebench.cli-install-version=2` 声明暂存安装协议。安装锁内创建新目录，真实版本校验与 root 保护且 sender 可读的 `.v3-cli-install.json` 成功后发布 `.ready` 并原子替换；回执 schema1 含 `protocol=2/version/program_sha256/lock_sha256/package_sha256`。失败保留旧程序及原退出码，锁内收口同版本精确命名的遗留暂存；下载缓存回收失败不阻断已验证就绪版本。
 - 管理端只对已核验协议2及隔离布局2的程序复用私有 `bench/cli-artifacts`，大文件下限1MiB；维护入口要求匹配安装回执。旧协议、未知来源或保护不足的程序保留，优化故障沿用已验证私有 CLI，不新增 Docker 查询或改变资源/租约顺序。
 - 去重仅处理同文件系统、可信所有者、文件及父目录无组/其他用户写权限的普通文件；按字节、模式及uid/gid分组，替换前复核，临时硬链接后原子替换。共享缓存0700且独立于账号路径，账号没有跨账号可写挂载；HOME、会话、凭据和候选工作副本不参与。
 - 项目库在构建快照 `COPY` 前和新冻结版本发布前去重，逻辑内容及摘要不变；候选仍独立复制。不能通过在后续镜像层删除文件声称释放下层空间；镜像虚拟大小不与实际文件系统收益相加。
@@ -2851,3 +2851,42 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - `verify_tui_cold_history.py --signed-tool-history` 从公开 SSE 重组签名块，核对同进程和 `--recover-pending-tool` 的合法回执、原档及模型实收。用 `--adaptive-thinking-model <模型>` 和 `--adaptive-thinking-display default|updates|summarized` 区分省略 `thinking` 与两种显式模式。`--signed-tool-response signature-only` 模拟带签名的空思考块，`--signed-tool-response missing-model` 保留签名而省略模型响应里的助手模型，验证冷恢复 422 和零尝试。源检查点只登记实收模型，恢复档只在对应的已验签助手行携带该事实。 改写签名的用例由公开响应观察器保留异常 HTTP 状态、请求 ID 和拒绝正文，再按该请求读取预留与失败阶段。预期 422 的诊断在原样回执的公开响应完成后读取。缺响应模型的原样回执另外记录其拒绝原因。
 - `--signed-tool-history --signed-tool-response missing-model --empty-tool-receipt omitted|array|string` 核对活跃 CLI 的空回执拒绝。合法归属的各形状返回 422，原进程与档案保留，账本无响应模型，诊断无尝试。加 `--recover-pending-tool` 可核对原进程丢失时的同一限制。用非空字符串热续对照观察模型实收的签名块数。
 - 同一夹具用 `--signed-tool-history --signed-tool-response redacted --recover-pending-tool --adaptive-thinking-model <模型> --adaptive-thinking-display summarized` 验证在途不透明思考块。`<模型>` 分别取 `claude-sonnet-4-6` 和 `claude-opus-5-5`。首轮从公开 SSE 取回完整 `redacted_thinking.data` 和客户端工具调用。结束旧 CLI 并重启发送器后，改写 `data` 返回 422，零尝试、零新增投递。原样回执成功，原工具只执行一次，模型实收与恢复档中的不透明块均保持原值，原档字节保持。
+
+## Scenario: 四项局部准入兼容
+
+### 1. Scope / Trigger
+
+- 仅处理数据目录名称、原生安装标签顺序、健康回执附加字段和 V2 既有安装回执摘要。
+
+### 2. Signatures
+
+- `manage.preflight(values: dict) -> Path`、`native_sender.installed_versions(labels: dict) -> tuple[str, ...]`。
+- `NodeDeployment._prepare_control(...)` 沿原接口读取健康回执；V2 `_open_program(version=None)` 沿发行已有 `_program_install(version)` 选择打开程序。
+
+### 3. Contracts
+
+- `V3_DATA_ROOT` 使用独立绝对路径；危险根、部署标记、挂载隔离保持原校验。
+- `vibebench.native-runtime-versions` 按逗号分隔集合解释，包含 `2.1.293` 时返回该受支持版本；缺标签保持历史默认。
+- 健康回执仅比较 `protocol/node_key/deployment/release/state` 的必要值，允许无关附加字段。
+- V2 从原 `.v3-cli-install.json` 的 schema1/protocol2、所选版本及 `program_sha256` 取得摘要，附加元数据兼容。回执由 root 拥有且禁止组/其他用户写入，准备后 sender 可读；旧私有回执沿发行已有 CLI 准备入口一次迁移目录权限，最后公开回执。原缓存键纳入摘要。历史缺少可读回执时按原交付字节兼容。
+
+### 4. Validation & Error Matrix
+
+| 条件 | 结果 |
+| --- | --- |
+| 普通目录名、标签顺序变化、健康附加字段、已登记的不同程序摘要 | 按原入口放行 |
+| 危险根、挂载重叠或部署归属错误 | 原预检拒绝 |
+| 标签缺受支持版本或健康必要值错误 | 明确拒绝 |
+| CLI 实际字节与回执不符、坏登记或错误权限 | 启动核验拒绝 |
+
+### 5. Scenarios and Examples
+
+- 正常：独立 `flower2api` 数据根可用；双版标签调换顺序仍选择 293；健康增加 uptime 字段仍可就绪。
+- 基础：旧 `0600` 回执与 `0700` 程序目录在原准备入口迁移，UID 1001 可实际执行。
+- 错误用法：只替换程序而保留原摘要。正确处理：由原安装流程登记实际程序，使用入口继续核对真实字节。
+
+### 6. Tests Required
+
+- `test_manage`、`test_native_sender`、`test_cluster_deployment`：普通样本与危险根、标签缺版本、健康必要字段错误。
+- `test_tui_sender_launch.ManagedProgramTests`：两份程序、扩展元数据、原缓存失效、损坏/权限拒绝、旧安装迁移及原 npm 安装 umask077 下的 UID 1001 执行。
+- `test_account_runtime`、`test_storage_backup`：原准备分支触发迁移，root 保护且 sender 可读的回执继续用于备份来源证明。
