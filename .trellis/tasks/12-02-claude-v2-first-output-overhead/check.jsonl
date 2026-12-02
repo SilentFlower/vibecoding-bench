@@ -1,0 +1,4 @@
+{"file": ".trellis/tasks/12-02-claude-v2-first-output-overhead/research/implementation-handoff.md", "reason": "用户指定现有 Codex 窗口实施；主窗口负责监督、验证和收尾。"}
+{"file": ".trellis/tasks/12-02-claude-v2-first-output-overhead/research/findings.md", "reason": "固定源码、参数来源及已确认三项范围。"}
+{"file": ".trellis/spec/gateway/backend/service-architecture.md", "reason": "网关与受管账号启动、原模型单次许可合同。"}
+{"file": ".trellis/spec/orchestrator/backend/account-runtime-v3.md", "reason": "账号生命周期、内核宿主和多节点资源合同；以实际实施基线同名规范补齐近期更新。"}

@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/gateway/backend/service-architecture.md", "reason": "V2 受管提交、工具防重和凭据归属"}
+{"file": ".trellis/spec/gateway/backend/settings-database.md", "reason": "私有响应、诊断与部分用量事实"}
+{"file": ".trellis/spec/gateway/backend/testing-quality.md", "reason": "Rust 回归及合成数据边界"}
+{"file": ".trellis/spec/orchestrator/backend/account-runtime-v3.md", "reason": "账号环境、内核分发和多节点代次"}
+{"file": ".trellis/tasks/12-02-claude-v2-policy-readiness/research/continuous-recovery.md", "reason": "连续断流事实和 Magpie 对照"}
