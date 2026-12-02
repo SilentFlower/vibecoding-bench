@@ -171,6 +171,51 @@ Bash 在第 43 秒结束时跨过两次分段等待，第三次查询立即获�
 
 `test_resident_budget_uses_account_concurrency_and_preserves_transport_limit` 核对默认上限和显式覆盖。`test_provision_tui_room_keeps_locks_readable_under_ssh_umask` 核对 SSH 节点首次建目录及补正已有限制权限的空锁。`tui_pressure_reclaim_settings_reload_independently` 覆盖两种设置的缺省、独立保存及非法批量提交。断网联测使用外层 2.1.293 与内层 2.1.321 核对三个后台 Bash 判定、相同判定合流、10 个真实驻留进程、取消后零投递及原工具 ID 的迟到续轮。
 
+## V2 启动首错与分层等待
+
+### 1. 适用范围
+
+修改交互 CLI 的启动钩子、本机 ready 回调和初始化事件等待时适用。启动阶段的失败必须保留真实模型提交事实。
+
+### 2. 接口与文件
+
+- `_Actor.start()` 建立最长 65 秒的初始化消费期限，受原预留剩余期限约束。
+- `_Actor._monitor()` 在原进程启动后等待原生就绪最长 45 秒；提示行、session ready、direct ready 和所需 MCP ready 一起确定初始化完成。
+- 两个 `session.start` 钩子通过官方 `$.fs.write(path, text)` 报告 `{at,error}`。`at` 为毫秒时刻，`error` 为本机原始异常。
+- 普通钩子使用绑定中的 `startupFailurePath`，文件为 `flower-session-start-error.json`。受管钩子由 `FLOWER_TUI_DIRECT_BINDING` 派生同目录的 `flower-direct-start-error.json`。
+
+### 3. 合同
+
+失败通知独立于本机 HTTP 回调。两份文件属于本次会话私有目录，启动前和退场时清理；读取沿既有目录、文件权限与归属规则。两份同时存在时按 `at` 保留先发生的原因，后续清理错误沿首错规则处理。
+
+直发 `http.fetch` 钩子与其 fail-closed catch 只注册原 `api.anthropic.com` 目标。本机 ready 回调保留原版 HTTP 的异常，HTTP 状态失败带对应 action 和状态。原始异常留在私有通知；持久诊断只写 `startup_session/startup_direct` 和固定 `reason` 分类，例如 `policy_unverified`、`connection_reset`、`http_status`。
+
+明确错误立即结束等待。已确认未提交时返回 503、私有 `error_source=tui_session_before_model` 和 `before_send=true`，由网关按原绑定消费。初始化完成后解除启动期限，图片粘贴、模型推理、热续轮和工具等待使用原预算；普通事件消费继续等待 120 秒，到期先 `abort(..., stage="stream_wait")` 再回收进程。65 秒保护源内初始化消费，整个事件源进程失联继续沿既有传输期限。
+
+受管 engine 内容变更须随配套账号发行策略供应。热核与受管 Mod 摘要不匹配时，既有 mux 可能选回配套镜像核；发布验收核对实际 `v2_kernel_execution` 的内核和模块摘要。
+
+### 4. 校验与错误矩阵
+
+| 条件 | 结果 |
+| --- | --- |
+| 启动 HTTP 断开或组织策略尚未核验，Mod 已写通知 | 监护观察后立即唤醒消费者，模型提交前返回受信 503 |
+| 原生进程存活且缺少必要 ready，旧 Mod 没有通知 | 最长 45 秒原生就绪等待收口 |
+| 启动器尚未返回或初始化消费仍挂起 | 最长 65 秒消费等待收口，并尊重原预留期限 |
+| 初始化成功后的长推理与工具等待 | 原有事件和工具预算继续生效 |
+| 同会话残留旧通知 | 本轮启动前清理后再读取本次通知 |
+
+### 5. 场景与纠正
+
+原版 CLI 跳过失败启动钩子后仍可继续存活。仅等待进程退出会遗漏这个失败；正确处理为读独立通知并及时结束该预留，客户端下一次请求沿原恢复规则继续。
+
+初始化成功后把 45 秒继续计入模型推理，会中断合法长回复。正确处理为就绪条件满足时设置 `startup_complete`，后续使用原事件预算。
+
+### 6. 必需验证
+
+- `test_tui_startup.py`：真实 PTY 监护循环、双钩子首错、旧文件清理、原生就绪与消费层期限，以及完成初始化后的事件预算。
+- 两版真实 CLI：启动回调断开和组织策略延迟；核对私有文件异常及公开 503 的零模型收件，再核对下一次同窗口请求成功。
+- `test_tui_direct.py` 与网关既有 `session_failure_stage_requires_bound_before_send_fact`：只有已绑定的提交前事实可触发相应网关收口。
+
 ## V2 工具续轮断线恢复
 
 ### 1. 适用范围
@@ -183,7 +228,9 @@ Bash 在第 43 秒结束时跨过两次分段等待，第三次查询立即获�
 
 新工具首帧仍把原修订置为 `tool_started`。附表 `interrupted_tool_receipts(actor, revision, native_limit)` 记录本修订可信的半截工具中断。账号源仅对已确认退出的原续轮写入，写入时核对原请求摘要和有效期。新的工具组替换旧修订并移除附表记录。旧源仅读原状态，仍执行原防重。
 
-2.1.293 直发在原进程旁读真实 HTTPS 帧。确定响应中断时，由 `POST /transport/interrupted-tool` 提交 `{"request":"<上游响应 ID>"}`，唤醒公开 SSE。回环入口核对原进程、受管步骤和当前响应。借助原始帧识别内层投影延迟交付的工具关闭。源端仍须在原进程退场后核对同一响应的私有标记和公开投影。
+`consumed_receipt_recoveries(actor, revision, request, native_limit, expires)` 以 `(actor,revision)` 为主键。`submit(..., recovered=True)` 与原许可消费在同一事务写入，后续工具组替换当前回执时保留该记录。`consumed_recovery(key, revision)` 只返回有效记录；旧原样请求及已允许的 JSON 降额表示按原摘要识别，沿 `recovery_used` 对账。修改了真实历史的新请求继续沿既有独立执行规则处理。记录沿原回执到期，并在下一次 `offer()` 清理。
+
+两版 CLI 的旁读器在会话配置目录写入 `flower-tool-progress.json`，字段为 `{pid,request,recoverable,interrupted}`。快照在业务字节交回 CLI 前更新，只在边界状态改变时落盘；新许可先清理旧快照。原始流已经闭合的客户端工具与已执行服务端工具分别归因。大参数沿完整 SSE 帧解析。293 还可由 `POST /transport/interrupted-tool` 提交 `{"request":"<上游响应 ID>"}` 主动唤醒；两版监护线程均可读取同进程、同响应的中断快照。旧 `flower-interrupted-tool.json` 仍按半截工具规则核对。最终恢复依据在原进程退场后写入原修订。
 
 ### 3. 交付与计量
 
@@ -191,7 +238,7 @@ Bash 在第 43 秒结束时跨过两次分段等待，第三次查询立即获�
 
 原进程退出且原回复已释放时，源端核对原主体、会话、子代理、环境代次、完整工具声明、历史及已绑定的结果与参数，按原修订消费一次替代生成许可。已完成的工具结果作为历史交给模型。每次实际生成按自己的调用 ID 保存上报的累计用量，接回响应复用原调用的记录。
 
-工具首帧已到达且整个新组仅含未闭合的客户端工具时，可信断流证据允许接续原回执。任一工具闭合即可被客户端执行。关闭帧、携带完整输入的工具首帧、源端观察到的服务端工具或边界不明均保留防重。客户端掉线与原流程主动取消沿原接回窗口和防重处理。
+公开 SSE 的工具关闭帧是客户端执行边界；原生内部关闭与该边界分别记录。JSON 在整条回复完成之前保持未交付。原进程退场后，原生快照确认没有服务端工具且公开投影尚未交付工具时，可恢复原修订；原生已关闭工具或首帧带完整参数沿同一事实判断。已公开闭合的 SSE 工具、服务端工具及边界不明保留防重。客户端掉线先沿既有响应接回窗口处理，原进程退场后的恢复仍依据真实交付事实。原始流 EOF、内部等待超时和进程退出均先收口首错。
 
 匹配半截工具修订的完整 Claude Code 请求可以原样重试，也可以显式发送 `stream:false` 并降低正整数 `max_tokens`。恢复比较先按原表示和上限还原摘要，再核对完整原请求。模型使用回退请求的实际较低上限。两种返回表示分别索引响应，实际模型提交共用同一原修订的原子认领。
 
@@ -213,7 +260,9 @@ Bash 在第 43 秒结束时跨过两次分段等待，第三次查询立即获�
 
 `verify_tui_cold_history.py --interrupted-tool-stream` 验证原回复已丢失时的替代生成。公开读者收到三个正文数据事件后，隔离模型截断原 HTTPS 响应，公开 SSE 返回错误并提前结束。确认原 CLI 退出并重启发送器，约 6 秒后原样重交工具回执。首个读者触发一次原生磁盘恢复，第二个读者在替代流结束前接回，两者得到逐字节相同的十帧、新消息 ID 和同一个下一工具 ID。原工具和下一工具的合成回调各执行一次。四次模型收件分别为首轮、中断的续轮、一次替代生成和下一合法回执。中断续轮记 17 输入／2 输出的部分用量，替代生成另记 19／11 的完整用量，并发读者零尝试。按公开请求、预留、CLI 与模型实收摘要关联，原档与绑定保持，过期回执为 400。此用例的中断点位于下一工具的首帧之前。
 
-`verify_tui_installed_direct_stock.py --case interrupted-agent-tool` 使用真实外层和内层 2.1.293。在子代理收到第二条工具 ID 与半段参数后截断实际 HTTPS 流。真实客户端回退到 64000 的 JSON，同一子代理完成下一条工具及最终回复。断言替代生成一次、原 Bash 一次、截断工具零执行。原错误用量为部分记录，替代生成单独记完整用量。并发原样 SSE 重试为零尝试。独立读者接回同一再续轮，逐帧比较并慢读 11 秒。加 `--restart-sender-on-recovery` 验证在半截凭据落盘后、回退送出前重启发送器。
+`verify_tui_installed_direct_stock.py --case interrupted-agent-tool` 用真实客户端复现原 Bash 结果已提交、下一工具流中断。`--inner-cli-version 2.1.293|2.1.321` 选择账号 CLI；`--tool-stream-boundary partial|native-closed|timeout` 选择半段参数、原生闭合和保持连接后的超时。夹具兼容原样 SSE 与 64000 的 JSON 回退：同表示逐帧核对共享响应，异表示核对原修订单次许可；两者均要求零新增竞争尝试、原 Bash 一次、替代工具一次及截断工具零执行。独立读者接回下一合法续轮并慢读 11 秒。`--restart-sender-on-recovery` 在原中断凭据落盘后重启发送器。
+
+`test_direct_tool_timeout_recovers_only_before_public_execution_boundary` 覆盖公开与原生关闭、JSON 聚合、取消、服务端工具及错 PID。`test_raw_tool_progress_preserves_bytes_and_distinguishes_client_and_server_tools` 使用真实 Node 流核对字节保真、大帧和快照。`test_consumed_recovery_survives_next_tool_offer_and_source_restart` 核对新组推进后的消费事实及子代理隔离。
 
 `test_interrupted_tool_recovery_uses_one_persisted_original_receipt` 核对首帧、半段参数、完整工具、并行组已有闭合项、服务端工具、取消、无效增量和错归属。替代轮再次中断后，同一修订保持已消费。`test_interrupted_tool_recovery_claim_is_shared_by_source_connections` 核对两条数据库连接只成功认领一次。`test_interrupted_tool_transport_requires_same_open_continuation` 核对私有回执的原响应 ID、进程和工具关闭边界。
 

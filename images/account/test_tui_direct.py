@@ -113,7 +113,8 @@ class DirectModelTests(TestCase):
                     self.direct.policy(http)
                 failure = self.actor.abort.call_args.args[0]
                 self.assertIsInstance(failure, ModelResponseError)
-                self.assertEqual(failure.source, 'tui_startup_policy')
+                self.assertEqual(failure.source, 'tui_session_before_model')
+                self.assertTrue(failure.before_send)
                 self.assertIn(reason, json.loads(failure.body)['error']['message'])
                 self.assertIsNone(self.direct.ticket)
 

@@ -308,8 +308,9 @@ class DirectModel:
             if not self.transport_bearer or self.authorized_turn != (step, step.native):
                 raise DirectRejected('该模型请求没有对应的受管核心回合')
             if action == '/transport/interrupted-tool':
-                if (handle.kind == 'continuation' and handle.stream and self.request_id == data.get('request')
-                        and step.partial_client_tool and self.interrupted_tool(step)):
+                if (handle.kind == 'continuation' and self.request_id == data.get('request')
+                        and ((step.partial_client_tool and self.interrupted_tool(step)) or (
+                            self.pending_client_tool() and self.recoverable_tool(step, interrupted=True)))):
                     self.actor.abort(RuntimeError('上游工具流在闭合前中断'))
                 return {}
         if action == '/transport/offer':
@@ -390,6 +391,7 @@ class DirectModel:
                     self.opening_path.with_name('flower-thinking-progress.json').unlink(missing_ok=True)
                     self.opening_path.with_name('flower-signature-error.json').unlink(missing_ok=True)
                     self.opening_path.with_name('flower-interrupted-tool.json').unlink(missing_ok=True)
+                    self.opening_path.with_name('flower-tool-progress.json').unlink(missing_ok=True)
                     self.read_opening = True
             self.transcript_offset = 0
             if self.transcript is not None:
@@ -501,9 +503,11 @@ class DirectModel:
             if failure is not None:
                 with actor.changed:
                     if actor.claim is handle:
-                        actor.abort(ModelResponseError(503, encode({'type': 'error', 'error': {
+                        before_send = actor.step is None or not actor.step.claimed
+                        actor.abort(ModelResponseError(503 if before_send else 502, encode({'type': 'error', 'error': {
                             'type': 'api_error', 'message': failure,
-                        }}), source='tui_startup_policy'))
+                        }}), source='tui_session_before_model' if before_send else 'tui_session_error',
+                            before_send=before_send), stage='startup_policy')
 
     def response(self, payload, *, scoped=False):
         """消费同次 HTTPS 的状态回执。@param payload 引擎的状态及回包票据。@return 回执。"""
@@ -599,6 +603,28 @@ class DirectModel:
         except (OSError, ValueError):
             return False
 
+    def pending_client_tool(self):
+        """区分原生内部闭合和公开执行边界。@return 是否仍有尚未完整交付的客户端工具。"""
+        return (self.projection is not None and bool(self.projection.tools)
+                and (not self.projection.tools_delivered or not self.projection.handle.stream))
+
+    def recoverable_tool(self, step, *, interrupted=False):
+        """核对原响应的工具边界快照。@param step 原模型步骤。
+        @param interrupted 是否要求原流主动报告中断。@return 当前快照是否允许未交付工具恢复。
+        """
+        if (step is not self.step or not self.http_ok or not self.request_id or not self.read_opening
+                or self.opening_path is None or self.actor.process is None):
+            return False
+        try:
+            with ExitStack() as stack:
+                directory = _owned_dir(stack, self.opening_path.parent)
+                with _owned_file(directory, 'flower-tool-progress.json') as source:
+                    proof = json.load(source)
+            return (proof.get('pid') == self.actor.process.pid and proof.get('request') == self.request_id
+                    and proof.get('recoverable') is True and (not interrupted or proof.get('interrupted') is True))
+        except (OSError, ValueError, AttributeError):
+            return False
+
 
 class _Projection:
     def __init__(self, direct, step, handle):
@@ -617,6 +643,7 @@ class _Projection:
         self.usage_event = None
         self.usage_prefix = b''
         self.opening = None
+        self.tools_delivered = False
 
     def _emit(self, event, *, terminal=False):
         self.actor._observe(self.step, event)
@@ -626,6 +653,8 @@ class _Projection:
                 self.actor.changed.notify_all()
             else:
                 self.actor._publish([_frame(event)])
+                if event['type'] == 'content_block_stop' and event['index'] in self.tools.values():
+                    self.tools_delivered = True
 
     def _open(self):
         if not self.step.started:
@@ -731,6 +760,8 @@ class _Projection:
 
     def final_usage(self):
         """取得本次响应的公开末段用量。@return 含真实缓存分档或只有原总量的 SSE 帧。"""
+        if self.usage_prefix and self.tools:
+            self.tools_delivered = True
         event = self.usage_event
         split = self.direct._cache_split(event["usage"])
         if split is not None:
@@ -784,6 +815,7 @@ class _Projection:
             self.actor._observe(self.step, event)
             with self.actor.changed:
                 self.actor._publish([self.usage_prefix + _frame(event)])
+                self.tools_delivered = bool(self.tools)
         else:
             self._emit(event)
         self._emit({'type': 'message_stop'}, terminal=True)

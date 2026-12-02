@@ -53,6 +53,9 @@ class ReceiptCheckpoints:
                 actor TEXT PRIMARY KEY, revision TEXT NOT NULL, scope TEXT NOT NULL, tools TEXT NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS interrupted_tool_receipts (
                 actor TEXT PRIMARY KEY, revision TEXT NOT NULL, native_limit TEXT)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS consumed_receipt_recoveries (
+                actor TEXT NOT NULL, revision TEXT NOT NULL, request TEXT NOT NULL,
+                native_limit TEXT, expires REAL NOT NULL, PRIMARY KEY(actor,revision))""")
             self.db = db
         return self.db
 
@@ -69,6 +72,7 @@ class ReceiptCheckpoints:
         with self.lock, self._connect() as db:
             identity = digest(key)
             db.execute("DELETE FROM receipts WHERE expires <= ?", (now,))
+            db.execute("DELETE FROM consumed_receipt_recoveries WHERE expires <= ?", (now,))
             db.execute("DELETE FROM native_receipt_inputs WHERE actor NOT IN (SELECT actor FROM receipts)")
             db.execute("DELETE FROM cc_receipt_fork_scopes WHERE actor NOT IN (SELECT actor FROM receipts)")
             db.execute("DELETE FROM parked_receipts WHERE actor NOT IN (SELECT actor FROM receipts)")
@@ -204,13 +208,29 @@ class ReceiptCheckpoints:
         @param recovered 是否消费已确认的恢复许可。@param recovery_preflight 是否预检恢复。@return 条件写入是否成功。
         """
         with self.lock, self._connect() as db:
-            return db.execute("""UPDATE receipts SET request=?, state=CASE WHEN ? THEN 'recovered' ELSE state END
+            recorded = db.execute("""UPDATE receipts SET request=?, state=CASE WHEN ? THEN 'recovered' ELSE state END
                 WHERE actor=? AND revision=? AND expires>? AND (request IS NULL OR request=?)
                 AND (state='open' OR (? AND state='tool_started' AND EXISTS (
                     SELECT 1 FROM interrupted_tool_receipts i WHERE i.actor=receipts.actor AND i.revision=receipts.revision
                 )))""",
                 (request, recovered, digest(key), revision, time.time(), request,
                  recovered or recovery_preflight)).rowcount == 1
+            if recorded and recovered:
+                # 下一工具组会替换 receipts；原修订的消费事实仍覆盖迟到的另一种响应表示。
+                db.execute("""INSERT OR IGNORE INTO consumed_receipt_recoveries
+                    SELECT r.actor,r.revision,r.request,i.native_limit,r.expires FROM receipts r
+                    LEFT JOIN interrupted_tool_receipts i ON i.actor=r.actor AND i.revision=r.revision
+                    WHERE r.actor=? AND r.revision=?""", (digest(key), revision))
+            return recorded
+
+    def consumed_recovery(self, key, revision):
+        """读取已消费原修订的请求。@param key 原 actor。@param revision 原工具组修订。
+        @return 原摘要、允许的回退上限，或空值。
+        """
+        with self.lock:
+            row = self._connect().execute("""SELECT request,native_limit FROM consumed_receipt_recoveries
+                WHERE actor=? AND revision=? AND expires>?""", (digest(key), revision, time.time())).fetchone()
+        return (row[0], int(row[1]) if row[1] is not None else None) if row else None
 
     def new_tool(self, key, revision):
         """登记新工具已开始输出。@param key 身份。@param revision 原声明修订。@return 无。"""

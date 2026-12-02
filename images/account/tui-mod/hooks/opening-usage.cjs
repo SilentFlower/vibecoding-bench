@@ -80,11 +80,13 @@ function store(name, record) {
  */
 function opening(body, request, signal) {
   const decoder = new TextDecoder()
-  let prefix = '', skipping = false, thinking = null
+  let prefix = '', thinking = null
   let started = false, observedTool = false, blocked = false, nextIndex = 0, cancelled = false
+  let legacyBlocked = false, complete = false, ended = false, lastProgress
   const openBlocks = new Map()
   function observeToolBoundary(event) {
     if (blocked || event.type === 'ping') return
+    if (complete) { blocked = true; return }
     if (event.type === 'message_start' && !started && Array.isArray(event.message?.content)
         && event.message.content.length === 0) {
       started = true
@@ -95,8 +97,9 @@ function opening(body, request, signal) {
       const block = event.content_block
       if (block?.type === 'tool_use' && typeof block.id === 'string' && block.id
           && typeof block.name === 'string' && block.name && block.input && typeof block.input === 'object'
-          && !Array.isArray(block.input) && Object.keys(block.input).length === 0) {
+          && !Array.isArray(block.input)) {
         observedTool = true
+        if (Object.keys(block.input).length) legacyBlocked = true
       } else if (!['text', 'thinking', 'redacted_thinking'].includes(block?.type)) {
         blocked = true
         return
@@ -114,11 +117,14 @@ function opening(body, request, signal) {
           || (kind === 'text' && delta?.type === 'text_delta' && typeof delta.text === 'string')
           || (kind === 'text' && delta?.type === 'citations_delta' && delta.citation)) return
     }
-    // 原生引擎可能推迟向 Mod 报告关闭。原始流中一项工具闭合就收紧整个组。
-    if (type === 'content_block_stop' && openBlocks.has(index) && openBlocks.get(index) !== 'tool_use') {
+    // 原生闭合只说明参数完整。客户端执行资格由发送器的公开交付边界核对。
+    if (type === 'content_block_stop' && openBlocks.has(index)) {
+      if (openBlocks.get(index) === 'tool_use') legacyBlocked = true
       openBlocks.delete(index)
       return
     }
+    if (started && openBlocks.size === 0 && type === 'message_delta') return
+    if (started && openBlocks.size === 0 && type === 'message_stop') { complete = true; return }
     blocked = true
   }
   function observe(frame) {
@@ -151,29 +157,37 @@ function opening(body, request, signal) {
     const separator = /\r?\n\r?\n/g
     let start = 0, match
     while ((match = separator.exec(text))) {
-      if (!skipping && match.index - start <= 65536) {
-        try { observe(text.slice(start, match.index)) } catch {
-          thinking = null
-          blocked = true
-        }
-      } else {
-        // 旁读跳过任一帧后，工具边界和该思考块的后续序号均失去依据。
+      try { observe(text.slice(start, match.index)) } catch {
         thinking = null
         blocked = true
       }
       start = separator.lastIndex
-      skipping = false
     }
-    if (text.length - start > 65536) skipping = true
-    prefix = skipping ? text.slice(Math.max(start, text.length - 3)) : text.slice(start)
+    // 与原生 SSE 消费者一样等待完整帧，大参数不会因旁读片段长度丢失工具边界。
+    prefix = text.slice(start)
+    publishProgress()
+  }
+  function publishProgress(interrupted = false) {
+    if (!observedTool) return
+    const recoverable = !cancelled && !signal?.aborted && !blocked && !prefix
+    const state = JSON.stringify({ pid: process.pid, request, recoverable, interrupted })
+    if (state === lastProgress) return
+    // 只在边界状态变化时落盘。先保存事实再交付字节，进程退场后仍能核对超时位置。
+    try { store('flower-tool-progress.json', JSON.parse(state)); lastProgress = state } catch {}
   }
   function recordCut() {
-    if (!cancelled && !signal?.aborted && observedTool && !blocked && !skipping && !prefix && !decoder.decode()) {
+    ended = true
+    if (decoder.decode()) blocked = true
+    publishProgress(!complete)
+    if (!cancelled && !signal?.aborted && observedTool && !blocked && !prefix
+        && !legacyBlocked && !complete) {
       try {
         store('flower-interrupted-tool.json', { pid: process.pid, request })
-        // 原生 SDK 可以在断流后继续等待。立即由同一进程报告已截断响应，唤醒公开流。
-        if (processEgress) transport('interrupted-tool', {request}).catch(() => {})
       } catch {}
+    }
+    // 原生 SDK 可以在断流后继续等待。由同一进程报告已截断响应，唤醒公开流。
+    if (!complete && processEgress && observedTool && !blocked && !cancelled && !signal?.aborted) {
+      transport('interrupted-tool', { request }).catch(() => {})
     }
   }
   const reader = body.getReader()
@@ -196,6 +210,7 @@ function opening(body, request, signal) {
     },
     cancel(reason) {
       cancelled = true
+      if (!ended) publishProgress()
       return reader.cancel(reason)
     },
   }, { highWaterMark: 0 })

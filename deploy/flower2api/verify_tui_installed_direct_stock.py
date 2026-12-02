@@ -798,10 +798,14 @@ def check_agent_cache(manage, token, account_id, received, homes, final, deliver
 
 
 class InterruptedAgentTool:
-    """隔离模型在子代理的第二条 Bash 只交付起始及半段参数后断开。"""
+    """在原生闭合和公开交付之间复现子代理工具的中断。"""
 
-    def __init__(self):
-        """等待公开端实际读取参数再断开模型。@return 无。"""
+    def __init__(self, boundary="partial", cli_version="2.1.293"):
+        """等待公开端实际读取参数再注入故障。@param boundary 中断边界。
+        @param cli_version 账号内部固定版本。@return 无。
+        """
+        self.boundary = boundary
+        self.cli_version = cli_version
         self.prefix = Event()
         self.cut = False
         self.live_prefix = Event()
@@ -818,13 +822,18 @@ class InterruptedAgentTool:
     def write(self, handler, wire):
         """只截断已选中的模型响应。@param handler 隔离 HTTPS 连接。@param wire 原声明响应。@return 无。"""
         if INTERRUPTED_TOOL_ID.encode() in wire:
-            prefix = wire.split(b"\n\n", 3)[:3]
-            handler.wfile.write(b"\n\n".join(prefix) + b"\n\n")
+            frames = list(wire_events(BytesIO(wire)))
+            stop = next(index for index, (_, event) in enumerate(frames) if event["type"] == "content_block_stop")
+            prefix = frames[:stop + 1] if self.boundary == "native-closed" else frames[:3]
+            handler.wfile.write(b"".join(raw for raw, _ in prefix))
             handler.wfile.flush()
             assert self.prefix.wait(30), "公开客户端没有看到半段工具参数"
             self.cut = True
+            if self.boundary == "timeout":
+                # 模型连接保持打开，沿原生 Mod 和发送器各自既有的等待预算收口。
+                sleep(125)
             handler.close_connection = True
-            fixture.startup_event("stock_child_tool_stream_cut", public_prefix=True)
+            fixture.startup_event("stock_child_tool_stream_cut", public_prefix=True, boundary=self.boundary)
         elif b'"msg_ttl_child"' in wire:
             first, start, delta, tail = wire.split(b"\n\n", 3)
             handler.wfile.write(b"\n\n".join((first, start, delta)) + b"\n\n")
@@ -835,7 +844,7 @@ class InterruptedAgentTool:
         else:
             if fixture.RECONNECT_ID.encode() in wire:
                 self.replacement_received.set()
-                assert self.competing_sent.wait(20), "原样重试未与非流式回退并发"
+                assert self.competing_sent.wait(20), "原样重试未与替代生成并发"
             handler.wfile.write(wire)
             handler.wfile.flush()
 
@@ -882,7 +891,7 @@ class InterruptedAgentTool:
         settings = _tool_hook_settings(home, ("Bash",))
         agents = {AGENT_NAME: {"description": "合成中断验收助手", "prompt": "核对固定工具结果。",
                                "tools": ["Bash"], "model": "inherit"}}
-        assert manage("PUT", f"accounts/{account_id}", {"tui_cli_version": "2.1.293"})["tui_cli_version"] == "2.1.293"
+        assert manage("PUT", f"accounts/{account_id}", {"tui_cli_version": self.cli_version})["tui_cli_version"] == self.cli_version
 
         def read_live_reply(body, headers):
             assert self.live_prefix.wait(20)
@@ -902,8 +911,7 @@ class InterruptedAgentTool:
                 connection.request("POST", "/v1/messages", fixture.encoded(body), headers)
                 self.competing_sent.set()
                 with closing(connection.getresponse()) as response:
-                    response.read()
-                    return response.status, response.getheader("x-cc2api-request-id")
+                    return response.status, response.getheader("x-cc2api-request-id"), response.read()
 
         def partial_checkpoint():
             with closing(connect("file:/native/tui-reconnect/receipts.db?mode=ro", uri=True)) as db:
@@ -919,14 +927,15 @@ class InterruptedAgentTool:
                 results = {block["tool_use_id"] for block in _tool_blocks(body, "tool_result")}
                 forwarded = {key: value for key, value in headers.items()
                              if key.lower() not in ("content-length", "content-encoding")}
-                if results == {BASH_ID} and body.get("stream") is True:
-                    original = (body, forwarded)
-                elif results == {BASH_ID} and body.get("stream") is False and competing is None:
-                    assert original is not None
-                    if self.restart_sender is not None:
-                        fixture.wait_for(partial_checkpoint)
-                        self.restart_sender()
-                    competing = pool.submit(try_original_receipt, *original)
+                if results == {BASH_ID}:
+                    if original is None:
+                        original = (body, forwarded)
+                    elif competing is None:
+                        # 原版客户端可原样重试 SSE，也可降低上限回退 JSON。两条路径都核对同一恢复许可。
+                        if self.restart_sender is not None:
+                            fixture.wait_for(partial_checkpoint)
+                            self.restart_sender()
+                        competing = pool.submit(try_original_receipt, *original)
                 elif fixture.RECONNECT_ID in results:
                     assert replay is None
                     replay = pool.submit(read_live_reply, body, forwarded)
@@ -966,7 +975,7 @@ class InterruptedAgentTool:
             if not details["attempts"]:
                 continue
             (attempt,) = details["attempts"]
-            assert attempt["account_id"] == account_id and attempt["context"]["kernel_version"] == "2.1.293"
+            assert attempt["account_id"] == account_id and attempt["context"]["kernel_version"] == self.cli_version
             bodies.append(body)
             attempts.append({"request_id": request_id, "phase": _agent_round(body), "stream": body.get("stream"),
                              "max_tokens": body["max_tokens"], "status": status, "outcome": details["request"]["outcome"],
@@ -975,8 +984,9 @@ class InterruptedAgentTool:
         assert attempts[2]["outcome"] == "body_error" and attempts[2]["error_event"], attempts[2]
         assert attempts[3]["retry_reason"] == "tui_reconnect_regenerated" and attempts[3]["outcome"] == "success", attempts[3]
         assert bodies[2]["stream"] is True and bodies[2]["max_tokens"] == 128000
-        assert bodies[3] == {**bodies[2], "stream": False, "max_tokens": 64000}
-        assert received[3][1]["max_tokens"] == attempts[3]["max_tokens"] == 64000
+        same_representation = bodies[3] == bodies[2]
+        assert same_representation or bodies[3] == {**bodies[2], "stream": False, "max_tokens": 64000}
+        assert received[3][1]["max_tokens"] == attempts[3]["max_tokens"] == bodies[3]["max_tokens"]
         assert replay is not None
         replay_id, replay_frames = replay.result()
         live_reply, = [row[5] for row in requests if row[3] == attempts[4]["request_id"]]
@@ -984,9 +994,16 @@ class InterruptedAgentTool:
         reused = fixture.wait_for(lambda: _finished_request(manage, replay_id))
         assert reused["request"]["outcome"] == "tui_reconnect_stream" and not reused["attempts"], reused
         assert competing is not None
-        competing_status, competing_id = competing.result()
-        rejected = fixture.wait_for(lambda: _finished_request(manage, competing_id))
-        assert competing_status in (400, 409) and not rejected["attempts"], rejected
+        competing_status, competing_id, competing_wire = competing.result()
+        competing_detail = fixture.wait_for(lambda: _finished_request(manage, competing_id))
+        assert not competing_detail["attempts"], competing_detail
+        if same_representation:
+            assert competing_status == 200 and competing_detail["request"]["outcome"] == "tui_reconnect_stream", competing_detail
+            replacement, = [row[5] for row in requests if row[3] == attempts[3]["request_id"]]
+            assert [line for line in competing_wire.splitlines() if line.startswith(b"data:")] == [
+                line for line in replacement.splitlines() if line.startswith(b"data:")]
+        else:
+            assert competing_status in (400, 409), competing_detail
 
         def usage_records():
             with closing(connect(home.parent / "gateway.db")) as db:
@@ -999,7 +1016,9 @@ class InterruptedAgentTool:
         return {"attempts": attempts, "client_tool_calls": callbacks, "child_completed": True, "usage": usage,
                 "live_replay_request_id": replay_id, "live_replay_new_attempts": 0,
                 "competing_retry_status": competing_status, "competing_retry_new_attempts": 0,
-                "sender_restarted": self.restart_sender is not None}
+                "recovery_representation": "sse" if same_representation else "json",
+                "sender_restarted": self.restart_sender is not None, "boundary": self.boundary,
+                "inner_cli_version": self.cli_version}
 
     def bind_restart(self, restart):
         """接入隔离发送器的重启入口。@param restart 以同账号卷启动新发送器。@return 无。"""
@@ -1029,6 +1048,10 @@ def main():
     parser.add_argument("--cache-ttl", choices=("off", "5m", "1h"), default="1h")
     parser.add_argument("--debug-capture", action="store_true", help="用 Debug 与账号内容采集配置验证真实直发")
     parser.add_argument("--restart-sender-on-recovery", action="store_true", help="在子代理的非流式回退前重启隔离发送器")
+    parser.add_argument("--tool-stream-boundary", choices=("partial", "native-closed", "timeout"), default="partial",
+                        help="工具半段参数、原生已闭合或保持连接后等待原生超时")
+    parser.add_argument("--inner-cli-version", choices=tuple(core.PROGRAMS), default="2.1.293",
+                        help="工具断流场景中账号实际运行的固定 CLI")
     parser.add_argument("--gateway", type=Path, default=Path("/verification/claude-code-gateway"))
     parser.add_argument("--sender", type=Path, default=Path("/usr/local/bin/account-sender"))
     args = parser.parse_args()
@@ -1063,7 +1086,7 @@ def main():
     if args.case == "ttl-agent":
         reply, check_client = agent_cache_reply, partial(check_agent_cache, cache_ttl=args.cache_ttl)
     elif args.case == "interrupted-agent-tool":
-        measure = InterruptedAgentTool()
+        measure = InterruptedAgentTool(args.tool_stream_boundary, args.inner_cli_version)
         reply, check_client, model_handler = measure.reply, measure.check, InterruptedAgentModel
     elif managed:
         bash = args.case == "ttl-bash"

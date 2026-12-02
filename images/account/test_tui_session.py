@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "services/orchestrator"))
 from tui_capacity import TuiCapacity, TuiProcessRoom
+from tui_direct import DirectModel
 from tui_reconnect import ReceiptCheckpoints, digest
 from tui_session import SessionDriver, _Actor, _Waiting, _completed_children, _cc_fork_scope, _install_mod, _receipt_request
 from tui_messages import (
@@ -753,6 +754,89 @@ class SessionTests(unittest.TestCase):
                     for retry in (receipt, fallback):
                         with self.assertRaisesRegex(ValueError, "recovery_used"):
                             restarted.prepare(identity, encode(retry))
+
+    def test_direct_tool_timeout_recovers_only_before_public_execution_boundary(self):
+        """原生已闭合和公开半截分别对账，超时后共享原修订的一次恢复许可。@return 无。"""
+        group = [{"type": "tool_use", "id": "first", "name": "Bash", "input": {}}]
+        for case, eligible in (("partial", True), ("native_closed", True), ("public_closed", False),
+                               ("cancelled", True), ("foreign_pid", False), ("server_tool", False)):
+            for stream in (True, False):
+                with self.subTest(case=case, stream=stream), TemporaryDirectory() as folder:
+                    identity = self._identity("timeout-" + case)
+                    body = {**self._body(), "stream": stream,
+                            "tools": [{"name": "Bash", "input_schema": {"type": "object"}}]}
+                    returned = self._returning(body, group, "first")
+                    with closing(self._driver()) as driver, ThreadPoolExecutor(max_workers=1) as pool:
+                        driver.checkpoints = ReceiptCheckpoints(folder)
+                        actor = self._offered(driver.prepare(identity, encode(body)), *group)
+                        previous = actor.step
+                        with closing(driver.prepare(identity, returned)) as live:
+                            output = pool.submit(list, live.send({}))
+                            with actor.changed:
+                                self.assertTrue(actor.changed.wait_for(lambda: actor.step is not previous, 2))
+                                step = actor.step
+                                step.native, step.native_model = ("turn", 1), "chosen"
+                                actor._claim_model_step(step)
+                                actor.oauth_file = True
+                                actor.process = SimpleNamespace(pid=25)
+                                direct = actor.direct = DirectModel(actor)
+                                direct.started.set()
+                                direct.step, direct.http_ok, direct.read_opening = step, True, True
+                                direct.request_id = "req_current"
+                                direct.opening_path = Path(folder) / "flower-agent-opening.json"
+                            scope = {"turn": "turn", "step": 1}
+                            direct.observe({**scope, "chunk": {"kind": "tool", "index": 0,
+                                                              "id": "second", "name": "Bash"}})
+                            direct.observe({**scope, "chunk": {"kind": "input", "index": 0, "json": "{}"}})
+                            if case in ("native_closed", "public_closed"):
+                                close = {"type": "content_block_stop", "index": 0}
+                                if case == "native_closed":
+                                    actor._observe(step, close)
+                                else:
+                                    direct.projection._emit(close)
+                            proof = Path(folder) / "flower-tool-progress.json"
+                            proof.write_text(json.dumps({"pid": 26 if case == "foreign_pid" else 25,
+                                "request": "req_current", "recoverable": case != "server_tool", "interrupted": False}))
+                            proof.chmod(0o600)
+                            if case == "cancelled":
+                                actor.abort()
+                            else:
+                                actor.abort(TimeoutError("合成流超时"), stage="stream_wait")
+                            with self.assertRaises(ModelResponseError):
+                                output.result(2)
+                        self.assertTrue(actor.retired.is_set())
+                    with closing(self._driver()) as restarted:
+                        restarted.checkpoints = ReceiptCheckpoints(folder)
+                        if eligible or case == "public_closed" and not stream:
+                            with closing(restarted.prepare(identity, returned)) as recovered:
+                                self.assertEqual(recovered.kind, "recovered")
+                                self.assertEqual(recovered.answers["first"]["content"], "合成回执")
+                                recovered.send({})
+                                with recovered.actor.changed:
+                                    recovered.actor._claim_model_step(WireStep([]))
+                            with self.assertRaisesRegex(ValueError, "recovery_used"):
+                                restarted.prepare(identity, returned)
+                        else:
+                            with self.assertRaisesRegex(ValueError, "outstanding_tool"):
+                                restarted.prepare(identity, returned)
+
+    def test_consumed_recovery_survives_next_tool_offer_and_source_restart(self):
+        """新组推进后仍能识别原修订的迟到重试，独立修订保持独立。@return 无。"""
+        key = (1, "env", 1, 9, "session", "child")
+        with TemporaryDirectory() as folder:
+            with closing(ReceiptCheckpoints(folder)) as first:
+                revision = first.offer(key, "child-workspace", "history", [], 60)
+                self.assertTrue(first.submit(key, revision, "original", False))
+                first.new_tool(key, revision)
+                self.assertTrue(first.mark_interrupted_tool(key, revision, "original", 128000))
+                self.assertIsNone(first.consumed_recovery(key, revision))
+                self.assertTrue(first.submit(key, revision, "original", True))
+                next_revision = first.offer(key, "child-workspace", "next-history", [], 60)
+                self.assertEqual(first.consumed_recovery(key, revision), ("original", 128000))
+                self.assertIsNone(first.consumed_recovery(key, next_revision))
+            with closing(ReceiptCheckpoints(folder)) as restarted:
+                self.assertEqual(restarted.consumed_recovery(key, revision), ("original", 128000))
+                self.assertIsNone(restarted.consumed_recovery((*key[:-1], "sibling"), revision))
 
     def test_interrupted_tool_recovery_claim_is_shared_by_source_connections(self):
         """不同来源各自预检成功后，只有一个连接能提交同一修订。@return 无。"""

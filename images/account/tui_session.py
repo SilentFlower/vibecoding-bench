@@ -66,7 +66,7 @@ from tui_messages import (
     valid_model_header_value,
     wire_events,
 )
-from tui_workspace_launch import WorkspaceLaunchObservation, read_bound_history
+from tui_workspace_launch import WorkspaceLaunchObservation, _owned_dir, _owned_file, read_bound_history
 
 # 与网关的 BINDING_TTL_MS 一致，客户端确认工具时原进程和资源名额仍随会话保留。
 _RECEIPT_SECONDS = 60 * 60
@@ -74,6 +74,9 @@ _PARK_SECONDS = 5 * 60
 _PRESSURE_PARK_SECONDS = 60
 # CC 2.1.293 的单次 Mod HTTP 调用在 30 秒中止，留出响应和调度余量。
 _RECEIPT_POLL_SECONDS = 20
+# 与 Magpie 的原生就绪及初始化消费分层一致，只约束启动握手。
+_STARTUP_READY_SECONDS = 45
+_STARTUP_INITIALIZATION_SECONDS = 65
 # 同步父链占满物理进程时，给在途回执留出短暂释放机会。后台配对使用原请求期限。
 _AGENT_HANDOFF_SECONDS = 2.0
 # 只在原工具有效期内留历史配对，耗尽时不再发放后台认领权限。
@@ -396,6 +399,9 @@ class _Actor:
         self.changed = Condition()
         self.ready = Event()
         self.mcp_ready = Event()
+        self.startup_complete = Event()
+        self.startup_until = None
+        self.startup_failure_paths = ()
         self.dead = Event()
         self.retired = Event()
         self.failure = None
@@ -434,15 +440,18 @@ class _Actor:
                 return self.claim.account_token if self.claim is not None else None
             return self.launch_token if self.model_path else self.model_bearer
 
-    def abort(self, failure=None, *, stage="process"):
-        """保存首个受控错误并唤醒等待者。@param failure 原始异常。@param stage 内部阶段。@return 无。"""
+    def abort(self, failure=None, *, stage="process", reason=None):
+        """保存首个受控错误并唤醒等待者。@param failure 原始异常。@param stage 内部阶段。
+        @param reason 受控原因分类。@return 无。
+        """
         with self.changed:
             if self.failure is None and failure is not None:
                 if not isinstance(failure, ModelResponseError):
                     before_send = self.step is None or not self.step.claimed
                     print(_json({"event": "tui_session_failure", "stage": stage,
                                  "reservation_id": self.reservation.get("reservation_id"),
-                                 "exception_type": type(failure).__name__, "before_send": before_send}),
+                                 "exception_type": type(failure).__name__, "before_send": before_send,
+                                 **({"reason": reason} if reason else {})}),
                           file=sys.stderr, flush=True)
                     failure = ModelResponseError(503 if before_send else 502, _json({"type": "error", "error": {
                         "type": "api_error", "message": "原生会话在模型提交前中断" if before_send else "原生模型响应中断",
@@ -464,6 +473,10 @@ class _Actor:
 
     def start(self, command):
         """由专属监护线程创建 PTY、Mod 与原版子进程。@param command 已认领的启动指令。@return 无。"""
+        self.startup_until = time.monotonic() + min(
+            _STARTUP_INITIALIZATION_SECONDS,
+            max(0, self.reservation["deadline_unix_ms"] / 1000 - time.time()),
+        )
         self.worker = Thread(target=self._monitor, args=(command,), daemon=True)
         try:
             self.worker.start()
@@ -508,10 +521,43 @@ class _Actor:
         self.media_screen = remainder[start:] if start >= 0 else remainder[-5:]
         return False
 
+    def _observe_startup_failure(self):
+        # 只读取本次启动前已清理的私有文件，原始文案留在会话内，公开诊断使用固定分类。
+        failures = []
+        for stage, path in self.startup_failure_paths:
+            try:
+                with ExitStack() as stack:
+                    directory = _owned_dir(stack, path.parent)
+                    with _owned_file(directory, path.name) as source:
+                        record = json.load(source)
+                failures.append((record["at"], stage, record["error"]))
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        if not failures:
+            return
+        _, stage, message = min(failures)
+        reason = "hook_error"
+        for fragment, category in (
+            ("Couldn't verify your organization's policy", "policy_unverified"),
+            ("policy disallows", "policy_denied"),
+            ("ECONNRESET", "connection_reset"), ("ECONNREFUSED", "connection_refused"),
+            ("timed out", "timeout"), ("返回 HTTP", "http_status"),
+        ):
+            if fragment in message:
+                reason = category
+                break
+        self.abort(RuntimeError("原生启动钩子失败"), stage=stage, reason=reason)
+
     def _monitor(self, command):
         master, slave = None, None
         try:
             home, mod = self.driver.launcher.session_paths(command)
+            self.startup_failure_paths = tuple((stage, home / ".claude" / name) for stage, name in (
+                ("startup_session", "flower-session-start-error.json"),
+                ("startup_direct", "flower-direct-start-error.json"),
+            ))
+            for _, path in self.startup_failure_paths:
+                path.unlink(missing_ok=True)
             server = ThreadingHTTPServer(("127.0.0.1", 0), _Callback)
             with server, ExitStack() as history_resources:
                 server.actor = self
@@ -526,6 +572,7 @@ class _Actor:
                     (plugin / "hooks/binding.js").write_text(
                         f"export const endpoint = {_json(endpoint)}\nexport const bearer = {_json(self.bearer)}\n"
                         f"export const direct = {_json(self.direct is not None)}\n"
+                        f"export const startupFailurePath = {_json(str(self.startup_failure_paths[0][1]))}\n"
                     )
                     if self.direct is not None:
                         self.direct.opening_path = home / ".claude/flower-agent-opening.json"
@@ -662,9 +709,24 @@ class _Actor:
                     )
                     callback.start()
                     try:
+                        ready_until = time.monotonic() + _STARTUP_READY_SECONDS
                         seen, tail, submitted = False, b"", False
                         media_index, waiting_for_image = 0, False
                         while not self.dead.is_set() and self.process.poll() is None:
+                            if not self.startup_complete.is_set():
+                                self._observe_startup_failure()
+                                if self.dead.is_set():
+                                    break
+                                if time.monotonic() >= ready_until:
+                                    self.abort(TimeoutError("原生会话启动就绪超时"), stage="startup_ready")
+                                    break
+                            elif self.direct is not None:
+                                with self.changed:
+                                    if (self.direct.pending_client_tool()
+                                            and self.direct.recoverable_tool(self.step, interrupted=True)):
+                                        # 两版 CLI 共用旁读事实，已结束的工具流无需等待下一次模型事件。
+                                        self.abort(RuntimeError("上游工具流在交付前中断"), stage="tool_stream")
+                                        break
                             with self.changed:
                                 if self.claim and self.claim.disconnected and self.claim.disconnected.is_set():
                                     # 网关已释放这次私有发送。空闲模型也随监护循环退出。
@@ -685,12 +747,17 @@ class _Actor:
                                 if waiting_for_image and self._observe_image_paste(data):
                                     waiting_for_image = False
                                 tail = screen[-4:]
-                            if (
-                                seen
+                            initialized = (seen
                                 and self.ready.is_set()
                                 and (self.direct is None or self.direct.started.is_set())
                                 and (not wait_for_mcp or self.mcp_ready.is_set())
-                                and not submitted
+                            )
+                            if initialized and not self.startup_complete.is_set():
+                                with self.changed:
+                                    self.startup_complete.set()
+                                    self.changed.notify_all()
+                            if (
+                                initialized and not submitted
                                 and not self.dead.is_set()
                                 and not waiting_for_image
                             ):
@@ -710,7 +777,15 @@ class _Actor:
                                 if not self.dead.wait(0.18):
                                     os.write(master, b"\r")
                                 submitted = True
+                    except Exception as error:
+                        # 先保存真正的监护错误，再唤醒等待者，避免清理先被误记成 process_exit。
+                        self.abort(error, stage="process")
+                        raise
                     finally:
+                        if not self.startup_complete.is_set():
+                            self._observe_startup_failure()
+                        if not self.dead.is_set() and self.process.poll() is not None:
+                            self.abort(RuntimeError("原生交互进程退出"), stage="process_exit")
                         self.abort()
                         server.shutdown()
                         callback.join()
@@ -726,6 +801,8 @@ class _Actor:
                     (home / ".claude/flower-signature-error.json").unlink(missing_ok=True)
                     if self.direct is not None:
                         direct_binding.unlink(missing_ok=True)
+                    for _, path in self.startup_failure_paths:
+                        path.unlink(missing_ok=True)
                     if self.cold_history is not None:
                         (plugin / "mcp.json").unlink(missing_ok=True)
                         (plugin / "instructions.md").unlink(missing_ok=True)
@@ -1423,7 +1500,7 @@ class _Actor:
             self.continuation_retry = (
                 (self.receipt_revision, handle.request_digest, handle.native_stream_limit,
                  handle.reservation.get("reservation_id"))
-                if handle.kind == "continuation" and handle.stream else None
+                if handle.kind == "continuation" else None
             )
             self.history = handle.history
             self.answers = {} if handle.kind == "recovered" else handle.answers
@@ -1434,10 +1511,16 @@ class _Actor:
                 self.start(command)
         while True:
             with self.changed:
+                initializing = not self.startup_complete.is_set() and self.startup_until is not None
+                timeout = max(0, self.startup_until - time.monotonic()) if initializing else 120
                 if not self.changed.wait_for(
-                    lambda: self.frame_batch or self.dead.is_set() or self.finished, 120
+                    lambda: self.frame_batch or self.dead.is_set() or self.finished
+                    or initializing and self.startup_complete.is_set(), timeout
                 ):
-                    raise RuntimeError("原生事件流长时间无响应")
+                    self.abort(TimeoutError("原生初始化超时" if initializing else "原生事件流长时间无响应"),
+                               stage="startup_initialization" if initializing else "stream_wait")
+                if initializing and self.startup_complete.is_set() and not self.frame_batch and not self.dead.is_set():
+                    continue
                 if self.dead.is_set() and not self.frame_batch:
                     if self.failure is None:
                         self.abort(RuntimeError("原生事件流已中断"), stage="process_exit")
@@ -1915,16 +1998,21 @@ class SessionDriver:
             if self.sessions.get(actor.identity) is actor:
                 with actor.changed:
                     step = actor.step
-                    if (actor.continuation_retry is not None and step is not None and step.claimed
-                            and step.partial_client_tool and (step.source_cut or (
-                                actor.direct is not None and actor.direct.interrupted_tool(step)))):
-                        revision, request, native_limit, reservation_id = actor.continuation_retry
-                        try:
-                            recorded = self.checkpoints.mark_interrupted_tool(actor.identity, revision, request, native_limit)
-                        except (OSError, SQLiteError):
-                            recorded = False
-                        print(_json({"event": "tui_interrupted_tool_receipt", "reservation_id": reservation_id,
-                                     "recorded": recorded}), file=sys.stderr, flush=True)
+                    if actor.continuation_retry is not None and step is not None and step.claimed:
+                        interrupted = step.partial_client_tool and (step.source_cut or (
+                            actor.direct is not None and actor.direct.interrupted_tool(step)))
+                        if (not interrupted and actor.direct is not None
+                                and actor.direct.pending_client_tool()):
+                            # 监护线程已回收原进程。原生内部闭合不会代替公开的工具交付资格。
+                            interrupted = actor.direct.recoverable_tool(step)
+                        if interrupted:
+                            revision, request, native_limit, reservation_id = actor.continuation_retry
+                            try:
+                                recorded = self.checkpoints.mark_interrupted_tool(actor.identity, revision, request, native_limit)
+                            except (OSError, SQLiteError):
+                                recorded = False
+                            print(_json({"event": "tui_interrupted_tool_receipt", "reservation_id": reservation_id,
+                                         "recorded": recorded}), file=sys.stderr, flush=True)
                 del self.sessions[actor.identity]
                 try:
                     actor.slot.release_after_close()
@@ -2319,6 +2407,12 @@ class SessionDriver:
             )
             if receipt_group is not None:
                 actor_key = receipt_group[0]
+                consumed = self.checkpoints.consumed_recovery(actor_key, receipt_group[2])
+                if consumed is not None:
+                    original, native_limit = consumed
+                    if (_receipt_request(body, reservation, previous=original) == original
+                            or _native_receipt_fallback(body, reservation, native_limit) == original):
+                        raise InputRejection("recovery_used")
         if returned and fork_allowed and not side_query and receipt_group is None:
             # 有后续工具调用的分支沿当前回执所证明的历史定位自己的账号工作区。
             previous = history_digest(messages[:offered])

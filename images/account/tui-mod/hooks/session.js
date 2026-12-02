@@ -1,5 +1,5 @@
 // 绑定文件由发送器在本次会话专属目录生成，服务端地址和授权均不取自 Messages。
-import { endpoint, bearer, direct } from './binding.js'
+import { endpoint, bearer, direct, startupFailurePath } from './binding.js'
 
 async function post($, action, value = {}) {
   const response = await $.http.fetch(endpoint + '/' + action, {
@@ -26,9 +26,15 @@ export function register(on) {
   let pendingBlocks = null
   let directStep = null
   on('session.start', async ($, e, next) => {
-    const result = await next(e)
-    await post($, 'ready')
-    return result
+    try {
+      const result = await next(e)
+      await post($, 'ready')
+      return result
+    } catch (error) {
+      // 启动回调本身失联时，独立文件仍可唤醒监护线程。
+      try { await $.fs.write(startupFailurePath, JSON.stringify({ at: Date.now(), error: String(error) })) } catch {}
+      throw error
+    }
   })
   on('prompt.submit', async ($, e, next) => {
     // 终端只输入发送器产生的固定标记。客户文本到达这里时已经越过终端命令解析。

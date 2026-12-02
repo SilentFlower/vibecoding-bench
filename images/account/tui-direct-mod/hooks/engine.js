@@ -9,7 +9,7 @@ async function post($, binding, action, payload) {
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + binding.bearer },
     body: JSON.stringify(payload),
   })
-  if (!response.ok) throw new Error('当前模型步骤的直发许可已失效')
+  if (!response.ok) throw new Error(`直发回调 ${action} 返回 HTTP ${response.status}`)
   return JSON.parse(response.text)
 }
 
@@ -17,14 +17,25 @@ async function post($, binding, action, payload) {
 export function register(on) {
   let scopedBinding
   on('session.start', async ($, e, next) => {
-    const result = await next(e)
     const path = await $.env.get('FLOWER_TUI_DIRECT_BINDING')
-    if (typeof path === 'string') {
-      const binding = JSON.parse(await $.fs.read(path))
-      await post($, binding, 'ready', {})
-      if (binding.authorize_turn === true) scopedBinding = binding
+    try {
+      const result = await next(e)
+      if (typeof path === 'string') {
+        const binding = JSON.parse(await $.fs.read(path))
+        await post($, binding, 'ready', {})
+        if (binding.authorize_turn === true) scopedBinding = binding
+      }
+      return result
+    } catch (error) {
+      // HTTP 或组织策略失败时仍能报告首错；路径只沿本进程的受信绑定派生。
+      if (typeof path === 'string') {
+        try {
+          await $.fs.write(path.replace(/[^/]+$/, 'flower-direct-start-error.json'),
+            JSON.stringify({ at: Date.now(), error: String(error) }))
+        } catch {}
+      }
+      throw error
     }
-    return result
   })
   on('turn.step', async function* ($, e, next) {
     if (!scopedBinding) return yield* next(e)
@@ -36,7 +47,7 @@ export function register(on) {
     try { return yield* next(e) }
     finally { await post($, scopedBinding, 'turn', {...scope, close: true}) }
   })
-  on('http.fetch', async ($, e, next) => {
+  on('http.fetch', { url: /^https?:\/\/(?:[^/?#]*@)?api\.anthropic\.com\.?(?::\d+)?(?:[/?#]|$)/i }, async ($, e, next) => {
     const address = String(e.url ?? e.init?.url)
     if (!/^https?:\/\/(?:[^/?#]*@)?api\.anthropic\.com\.?(?::\d+)?(?:[/?#]|$)/i.test(address)) return next(e)
     const path = await $.env.get('FLOWER_TUI_DIRECT_BINDING')
