@@ -395,7 +395,8 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
            auxiliary_kind="title", auxiliary_sample=None, agent_progress=None, stock_client=False, stock_managed_policy=None,
            stock_content_capture=False, bind_stock_restart=None,
            cancel_and_change_question=False, cancel_before_response_headers=None,
-           oauth_rotation=False, observe_oauth_delivery=None, provider_quota=None, slow_tool_stream=False,
+           oauth_rotation=False, observe_oauth_delivery=None, managed_oauth_case="forced",
+           provider_quota=None, slow_tool_stream=False,
            model_connection_contract=None, external_signed_history=False, bound_signed_history=None, history_tool_images=None,
            tool_receipt_images=None, explicit_custom_tool_type=False, receipt_explicit_custom_tool_type=False,
            prior_custom_source=None, history_empty_tool_result=None,
@@ -437,6 +438,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
     @param cancel_before_response_headers 可选首轮公开格式，取消 CLI 启动中的 SSE 或 JSON 请求。
     @param oauth_rotation 是否在原轮等待工具期间通过正式管理入口轮换账号凭据。
     @param observe_oauth_delivery 可选，从模型接收端核对内置直发候选的实际连接和受管许可。
+    @param managed_oauth_case 受管换票夹具场景：主动换票、临期、过期、并发或提前 401。
     @param provider_quota 可选的公开 SSE 或 JSON 供应商限流和被动额度对照。
     @param current_text_blocks 是否验证本轮文本块顺序及边界归属。
     @param signed_tool_history 是否核对隔离模型原工具轮的签名块。
@@ -494,7 +496,8 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
     refresh_token = token_hex(32)
     rotated_token, rotated_refresh = (token_hex(32), token_hex(32)) if oauth_rotation else (None, None)
     expected_token = account_token
-    credential_observations, refresh_calls = [], []
+    credential_observations, refresh_calls, oauth_targets = [], [], []
+    reject_oauth_model = False
     oauth_host = "platform.claude.com"
     nonce = uuid4().hex
     deployment = "cold-history-" + nonce
@@ -586,6 +589,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
 
         def do_POST(self):
             """验证合成凭据并返回同一轮 SSE。@return 无。"""
+            nonlocal reject_oauth_model
             if oauth_rotation and self.path == "/v1/oauth/token":
                 payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 accepted = (self.headers.get("Host") == oauth_host and payload.get("grant_type") == "refresh_token"
@@ -599,7 +603,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                     response_json(self, {"error": "invalid_grant"}, status=400)
                 return
             accepted_path = (self.path == "/v1/messages"
-                             or ((v1_runtime is not None or ignore_system_prompt or direct_versions or image_cache_contract or startup_policy is not None
+                             or ((v1_runtime is not None or ignore_system_prompt or direct_versions or image_cache_contract or startup_policy is not None or oauth_rotation
                                   or system_update_cancel)
                                  and self.path == "/v1/messages?beta=true"))
             bearer = self.headers.get("Authorization")
@@ -642,6 +646,11 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
             if oauth_rotation:
                 generation = "initial" if bearer == "Bearer " + account_token else "rotated"
                 credential_observations.append({"credential": generation, "model_body_sha256": model_digest})
+                if reject_oauth_model:
+                    reject_oauth_model = False
+                    response_json(self, {"type": "error", "error": {"type": "authentication_error",
+                        "message": "OAuth token has expired"}}, status=401)
+                    return
             if is_auxiliary:
                 auxiliary_provider_sessions.append(self.headers.get("x-claude-code-session-id"))
             if trace_startup:
@@ -909,6 +918,8 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                 denied_tunnels.append(self.path)
                 self.send_error(502)
                 return
+            if oauth_rotation:
+                oauth_targets.append(self.path)
             if trace_startup:
                 startup_event("proxy_connect_accepted", peer_port=self.client_address[1])
             with create_connection(("127.0.0.1", receiver.server_port), timeout=10) as target:
@@ -1660,6 +1671,65 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
         follow = {**body, "stream": (reconnect_tool_stream or slow_tool_stream or interrupted_tool_stream is not None
                                    or replay_unknown_receipt in ("live", "complete")),
                   "messages": [*messages, {"role": "assistant", "content": offered}, result]}
+        if oauth_rotation and stock_managed_policy is not None:
+            # 当前受管 V2 单独核对换票与原工具续轮，避免把旧冷导入的拒绝期望混入认证验收。
+            oauth_timings = {}
+            second_headers = {**headers, "x-session-id": str(uuid4())}
+            if managed_oauth_case == "concurrent":
+                status, _, _ = checked_messages(manage, token, body, second_headers, received,
+                                               "managed_oauth_second_cli", expected_status=200)
+                assert status == 200 and len(received) == 2
+            before = len(received)
+            if managed_oauth_case == "early-401":
+                reject_oauth_model = True
+                rejected_at = monotonic_ns()
+                status, _, _ = checked_messages(manage, token, {**body, "stream": False}, second_headers,
+                                               received, "managed_oauth_early_401", expected_status=401)
+                assert status == 401 and len(received) == before + 1
+                oauth_timings["early_401_response_ms"] = (monotonic_ns() - rejected_at) / 1_000_000
+                before += 1
+                wait_for(lambda: refresh_calls == [True])
+                snapshot = manage("POST", f"accounts/{identifier}/oauth-credentials/resolve", {})
+                assert snapshot["access_token"] == rotated_token and snapshot["refresh_token"] == rotated_refresh
+                oauth_timings["refresh_ready_ms"] = (monotonic_ns() - rejected_at) / 1_000_000
+            elif managed_oauth_case in ("forced", "restart"):
+                snapshot = manage("POST", f"accounts/{identifier}/oauth-credentials/resolve", {"force_refresh": True})
+                assert snapshot["access_token"] == rotated_token and snapshot["refresh_token"] == rotated_refresh
+                if managed_oauth_case == "restart":
+                    restart_gateway()
+            else:
+                # 只调整一次性数据库的时钟边界，下一公开请求仍由账号层沿原刷新锁换票。
+                seconds = -1 if managed_oauth_case == "expired" else 90
+                expiry = datetime.fromtimestamp(time_ns() / 1_000_000_000 + seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                with closing(connect(temporary / "gateway.db")) as database, database:
+                    database.execute("UPDATE accounts SET oauth_expires_at=? WHERE id=?", (expiry, identifier))
+            expected_token = rotated_token
+            def receipt(selected_headers):
+                """沿原公开入口交回原工具。@param selected_headers 原会话头。@return 续轮的进程来源。"""
+                status, raw, request_id = checked_messages(manage, token, follow, selected_headers, received,
+                    "managed_oauth_receipt", expected_status=200, trace_startup=trace_startup)
+                assert status == 200 and FINAL.encode() in raw, (status, raw[:200])
+                def finished_detail():
+                    """等待原异步诊断收口。@return 已结束且包含尝试的记录，或空值。"""
+                    detail = manage("GET", "request-diagnostics/" + request_id)
+                    return detail if detail["request"].get("finished_at") and detail["attempts"] else None
+
+                attempts = wait_for(finished_detail)["attempts"]
+                context = attempts[-1].get("context") or {}
+                assert context.get("tui_session_origin") == "live_process", context
+                return context["tui_session_origin"]
+
+            if managed_oauth_case == "concurrent":
+                with ThreadPoolExecutor(2) as workers:
+                    origins = list(workers.map(receipt, (headers, second_headers)))
+            else:
+                origins = [receipt(headers)]
+            assert len(received) == before + len(origins) and refresh_calls == [True]
+            assert oauth_targets.count(oauth_host + ":443") == 1, oauth_targets
+            return {"managed_oauth_rotation": {"case": managed_oauth_case, "refresh_calls": len(refresh_calls),
+                    "model_posts": len(received), "receipt_origins": origins, "cli_refresh_exchanges": 0,
+                    "timings": oauth_timings,
+                    "credential_observations": credential_observations}, "real_model_requests": 0}
         if system_update_cancel:
             try:
                 from fixtures.native_model_send.system_update_cancel import verify_cancel

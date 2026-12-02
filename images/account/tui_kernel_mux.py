@@ -6,6 +6,7 @@ from functools import lru_cache
 import json
 import logging
 from hashlib import sha256
+from os import sysconf
 from pathlib import Path
 import select
 import socket
@@ -19,6 +20,7 @@ from uuid import UUID, uuid4
 
 import tui_kernel_catalog as catalog
 import tui_kernel_admission as admission
+from tui_capacity import TUI_PROCESS_MEMORY
 from tui_reconnect import ReceiptCheckpoints
 
 LIMIT = 4096
@@ -27,6 +29,18 @@ REAP_INTERVAL = 5
 OWNERS = Path("/native/tui-kernel-owners.sqlite")
 FIELDS = ("account_id", "environment_id", "generation", "principal_id", "session_id")
 DIRECT_HOOK = "tui-direct-mod/hooks/engine.js"
+
+
+def _resident_bytes(process):
+    if process.poll() is not None:
+        return None
+    try:
+        pages = int(Path(f"/proc/{process.pid}/statm").read_text().split()[1])
+        resident = pages * sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, IndexError):
+        return None
+    # 只采本对象仍拥有的子进程，读后再次核对，退出及 PID 复用不触发错误回收。
+    return resident if process.poll() is None else None
 
 
 @lru_cache(maxsize=16)
@@ -299,22 +313,34 @@ class KernelMux:
     def _reap(self):
         active = self._active()
         with self.lock:
-            candidates = [(w, w.serial) for w in self.workers.values() if w.version != active and not w.users]
+            epoch = self.epoch
+            candidates = [(w, w.serial) for w in self.workers.values() if not w.users]
         for worker, serial in candidates:
             if self.stopping.is_set():
                 return
             try:
-                if worker.process.poll() is None and not worker.retirable():
+                alive = worker.process.poll() is None
+                active_candidate = worker.version == active
+                if active_candidate and alive:
+                    resident = _resident_bytes(worker.process)
+                    # 原容量已为 sender 固定开销预留一个进程份额；仅回收完全空闲后的超额驻留。
+                    if resident is None or resident <= TUI_PROCESS_MEMORY:
+                        continue
+                if alive and not worker.retirable():
                     continue
             except (EOFError, OSError):
-                # 保留未回答的进程，其余旧版本仍可在本次回收。
+                # 保留未回答的进程，其余候选仍可在本次回收。
                 continue
             with self.lock:
                 # 探测期间即使新连接已经结束，也可能留下一个等工具的 actor，旧采样须作废。
                 if (self.workers.get(worker.version) is not worker or worker.serial != serial
-                        or self._active() == worker.version):
+                        or worker.users or self.epoch != epoch
+                        or (not active_candidate and self._active() == worker.version)):
                     continue
                 del self.workers[worker.version]
+            if active_candidate and alive:
+                logging.getLogger(__name__).info("回收完全空闲的 V2 worker pid=%s rss=%s budget=%s",
+                                                 worker.process.pid, resident, TUI_PROCESS_MEMORY)
             worker.close()
 
     def exchange(self, reader, writer, connection):

@@ -1,6 +1,6 @@
 """账号 TUI 事件源依照本次发送器提交的绑定启动或恢复官方进程。"""
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass
 from fcntl import LOCK_EX, flock
@@ -207,7 +207,7 @@ def _resume_path(stack: ExitStack, config: Path, work: Path, native_id: str, req
 def publish_workspace_history(
     config: Path, work: Path, native_id: str,
     matches: Callable[[Iterator[dict]], bool],
-    render: Callable[[str], str] | None,
+    render: Callable[[str], str | Iterable[str]] | None,
     *, boundary: str, replay: Callable[[Iterator[dict], str], Path | None] | None = None,
     observation: WorkspaceLaunchObservation | None = None,
 ) -> str | HistoryReplay:
@@ -217,7 +217,7 @@ def publish_workspace_history(
     @param work 启动器已核验的工作目录。
     @param native_id 发送器工作区绑定中的会话 UUID。
     @param matches 比较已有全部主链与本次确认边界。
-    @param render 以选中的原生 UUID 组装完整 JSONL。纯新轮传 None，CLI 自行创建对话记录。
+    @param render 以选中的原生 UUID 生成完整 JSONL 或有序文本片段。纯新轮传 None，CLI 自行创建记录。
     @param boundary 规范化确认历史和生效设置的摘要。
     @param replay 可选，在已推进的同一分叉上为本次启动保存确认前缀。
     @param observation 可选，同一 CLI 启动的外部历史发布记录。

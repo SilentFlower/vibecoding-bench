@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from email.message import Message
 import hashlib
 import json
+from json import JSONEncoder
 import math
 import re
 from uuid import UUID
@@ -369,25 +370,22 @@ def history_digest(messages):
     """与网关相同，只在归属比较中忽略直接内容块的可移动缓存标记。@param messages 历史。
     @return 含顺序、角色及全部内容的散列。
     """
-    normalized = [
-        {
+    encoder = JSONEncoder(sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    result = hashlib.sha256(b"[")
+    for index, row in enumerate(messages):
+        if index:
+            result.update(b",")
+        normalized = {
             **row,
             "content": [
                 {k: v for k, v in b.items() if k != "cache_control"}
                 for b in _blocks(row)
             ],
         }
-        for row in messages
-    ]
-    return hashlib.sha256(
-        json.dumps(
-            normalized,
-            sort_keys=True,
-            ensure_ascii=False,
-            allow_nan=False,
-            separators=(",", ":"),
-        ).encode()
-    ).hexdigest()
+        # 逐项使用原编码参数，数组分隔符也参与散列，保持归属摘要的原字节语义。
+        result.update(encoder.encode(normalized).encode())
+    result.update(b"]")
+    return result.hexdigest()
 
 
 def split_reply(messages):

@@ -59,6 +59,66 @@ class DirectModelTests(TestCase):
         self.actor.driver.launcher.direct_proxy.assert_called_once_with(self.claim.reservation)
         self.actor.abort.assert_not_called()
 
+    def test_native_startup_permit_does_not_fetch_policy_or_spend_model_permission(self):
+        """新启动入口仅返回本机连接许可，真实 HTTPS 由 CLI 执行。@return 无。"""
+        http = self.policy_http()
+        http.headers['X-Flower-Startup-Permit'] = '1'
+        with patch('tui_direct._cli_peer', return_value=True), patch('tui_direct._policy_response') as fetch:
+            self.direct.policy(http)
+        self.assertEqual(json.loads(http.wfile.getvalue()), {'tunnel_bearer': self.direct.startup_bearer})
+        fetch.assert_not_called()
+        self.assertFalse(self.step.claimed)
+        self.assertIsNone(self.direct.ticket)
+
+    def test_native_startup_tunnel_keeps_model_state_and_rejects_refresh_target(self):
+        """原 CLI 的启动连接独立于模型许可，刷新和外来连接保持出口限制。@return 无。"""
+        permit = self.policy_http()
+        permit.headers['X-Flower-Startup-Permit'] = '1'
+        with patch('tui_direct._cli_peer', return_value=True):
+            self.direct.policy(permit)
+        for target, secret, peer, expected in (
+            ('api.anthropic.com:443', self.direct.startup_bearer, True, True),
+            ('platform.claude.com:443', self.direct.startup_bearer, True, False),
+            ('api.anthropic.com:443', 'foreign', True, False),
+            ('api.anthropic.com:443', self.direct.startup_bearer, False, False),
+        ):
+            http = SimpleNamespace(path=target, headers={'Proxy-Authorization': 'Bearer ' + secret}, send_error=Mock())
+            with self.subTest(target=target, peer=peer), patch('tui_direct._cli_peer', return_value=peer), \
+                    patch('tui_direct._relay') as relay:
+                self.direct.connect(http)
+                self.assertEqual(relay.await_count, int(expected))
+                if expected:
+                    self.assertEqual(relay.await_args.args[1].host, '192.0.2.8')
+                else:
+                    http.send_error.assert_called_once_with(403)
+            self.assertFalse(self.step.claimed)
+            self.assertFalse(self.direct.tunnel_open)
+
+    def test_startup_proxy_revision_invalidates_old_tunnel_and_keeps_at_rotation(self):
+        """代理配置变化替换连接许可，普通 AT 更新沿同账号连接身份继续逐请求核对。@return 无。"""
+        def permit():
+            http = self.policy_http()
+            http.headers['X-Flower-Startup-Permit'] = '1'
+            self.direct.policy(http)
+            return json.loads(http.wfile.getvalue())['tunnel_bearer']
+
+        with patch('tui_direct._cli_peer', return_value=True), patch('tui_direct._relay') as relay:
+            first = permit()
+            self.claim.account_token = 'rotated-account-token'
+            self.assertEqual(permit(), first)
+            self.actor.driver.launcher.direct_proxy.return_value = 'socks5h://192.0.2.9:1090'
+            second = permit()
+            self.assertNotEqual(first, second)
+            stale = SimpleNamespace(path='api.anthropic.com:443',
+                                    headers={'Proxy-Authorization': 'Bearer ' + first}, send_error=Mock())
+            self.direct.connect(stale)
+            stale.send_error.assert_called_once_with(403)
+            fresh = SimpleNamespace(path='api.anthropic.com:443',
+                                    headers={'Proxy-Authorization': 'Bearer ' + second}, send_error=Mock())
+            self.direct.connect(fresh)
+            relay.assert_awaited_once()
+            self.assertEqual(relay.await_args.args[1].host, '192.0.2.9')
+
     def test_policy_transport_preserves_conditional_reply_without_exposing_credentials_in_argv(self):
         """原生缓存的空 304 保留 ETag，代理和 AT 只经子进程 stdin 交付。@return 无。"""
         def query(arguments, **options):
@@ -337,7 +397,7 @@ class DirectModelTests(TestCase):
             self.direct.permit(self.offer)
         with self.assertRaises(DirectRejected):
             self.direct.response({'ticket': 'other-round', 'status': 200})
-        connection = SimpleNamespace(path='api.anthropic.com:443', client_address=('127.0.0.1', 8042),
+        connection = SimpleNamespace(path='api.anthropic.com:443', headers={}, client_address=('127.0.0.1', 8042),
                                      send_error=Mock())
         self.direct.connect(connection)
         connection.send_error.assert_called_once_with(403)
@@ -372,7 +432,7 @@ class DirectModelTests(TestCase):
         """连接只使用认领时的原代理。连接重试不再次打开隧道。@return 无。"""
         self.direct.started.set()
         self.direct.permit(self.offer)
-        connection = SimpleNamespace(path='api.anthropic.com:443', send_error=Mock())
+        connection = SimpleNamespace(path='api.anthropic.com:443', headers={}, send_error=Mock())
         with patch('tui_direct._cli_peer', return_value=True), patch('tui_direct._relay') as relay:
             self.direct.connect(connection)
             self.direct.connect(connection)

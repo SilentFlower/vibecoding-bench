@@ -93,6 +93,23 @@ class StartupTests(TestCase):
                     actor.finished = True
                     actor.changed.notify_all()
                 self.assertEqual(output.result(2), [b"model-result"])
+
+    def test_native_policy_denial_keeps_actionable_public_reason(self):
+        """原 CLI 策略拒绝仍及时结束，并保留组织权限原因。@return 无。"""
+        def launch(actor, config, terminal):
+            (config / "flower-direct-start-error.json").write_text(json.dumps({
+                "at": 1, "error": "Arbitrary-URL egress is disabled by your organization's policy.",
+            }))
+            (config / "flower-direct-start-error.json").chmod(0o600)
+
+        with TemporaryDirectory() as folder, patch("sys.stderr", new_callable=StringIO) as logs:
+            actor, handle = self.actor(folder, launch)
+            with self.assertRaises(ModelResponseError) as failed:
+                list(actor.events(handle, {}))
+            self.assertTrue(actor.retired.wait(2))
+            self.assertTrue(failed.exception.before_send)
+            self.assertIn("组织策略禁止", json.loads(failed.exception.body)["error"]["message"])
+            self.assertIn('"reason":"policy_denied"', logs.getvalue())
             actor.abort()
             self.assertTrue(actor.retired.wait(2))
 

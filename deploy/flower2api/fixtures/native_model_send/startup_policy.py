@@ -20,6 +20,7 @@ def verify_startup_policy(manage, token, received, *, account, model, policy):
     cases = [('team', 200, {}, 200), ('enterprise', 200, {}, 200),
              ('pro', 200, {}, 200), ('max', 200, {}, 200),
              ('team', 403, {}, 503),
+             ('team', 401, {}, 503),
              ('team', 200, {'allow_web_fetch': {'allowed': False}}, 503),
              ('team', 200, {}, 200)]
     for subscription, upstream, restrictions, expected in cases:

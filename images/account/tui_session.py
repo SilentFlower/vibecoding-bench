@@ -331,7 +331,8 @@ class _Callback(BaseHTTPRequestHandler):
                 self.send_response(202)
                 self.end_headers()
                 return
-            payload = _json(actor.chunk_reply(reply) if target.path in ("/begin", "/results") else reply).encode()
+            payload = (actor.chunk_reply(reply, encoded=True) if target.path in ("/begin", "/results")
+                       else _json(reply).encode())
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
@@ -453,23 +454,33 @@ class _Actor:
                                  "exception_type": type(failure).__name__, "before_send": before_send,
                                  **({"reason": reason} if reason else {})}),
                           file=sys.stderr, flush=True)
+                    message = "原生会话在模型提交前中断" if before_send else "原生模型响应中断"
+                    if before_send:
+                        # 原生策略请求现在由 CLI 持有，沿受控首错分类保留原有的可操作提示。
+                        message = {
+                            "policy_unverified": "官方组织策略尚未验证，请检查账号代理或组织权限",
+                            "policy_denied": "团队组织策略禁止插件联网，V2 会话无法启动",
+                        }.get(reason, message)
                     failure = ModelResponseError(503 if before_send else 502, _json({"type": "error", "error": {
-                        "type": "api_error", "message": "原生会话在模型提交前中断" if before_send else "原生模型响应中断",
+                        "type": "api_error", "message": message,
                     }}).encode(), source="tui_session_before_model" if before_send else "tui_session_error",
                         before_send=before_send)
                 self.failure = failure
             self.dead.set()
             self.changed.notify_all()
 
-    def chunk_reply(self, reply):
-        """分段交付大回执，适配 CLI Mod 的单次 HTTP 回复边界。@param reply 原始回复。@return 原回复或首段。"""
+    def chunk_reply(self, reply, *, encoded=False):
+        """分段交付大回执。@param reply 原始回复。@param encoded 是否直接交付已编码的 HTTP 载荷。
+        @return 原回复或首段；encoded 为真时返回对应 JSON 字节。
+        """
         text = _json(reply)
         if len(text) <= 256 * 1024:
-            return reply
+            return text.encode() if encoded else reply
         with self.changed:
             ticket = uuid4().hex
             self.outgoing_replies[ticket] = text
-            return {"reply": ticket, "part": text[:256 * 1024], "next": 256 * 1024}
+            result = {"reply": ticket, "part": text[:256 * 1024], "next": 256 * 1024}
+            return _json(result).encode() if encoded else result
 
     def start(self, command):
         """由专属监护线程创建 PTY、Mod 与原版子进程。@param command 已认领的启动指令。@return 无。"""
@@ -540,6 +551,7 @@ class _Actor:
         for fragment, category in (
             ("Couldn't verify your organization's policy", "policy_unverified"),
             ("policy disallows", "policy_denied"),
+            ("disabled by your organization's policy", "policy_denied"),
             ("ECONNRESET", "connection_reset"), ("ECONNREFUSED", "connection_refused"),
             ("timed out", "timeout"), ("返回 HTTP", "http_status"),
         ):
@@ -1848,8 +1860,13 @@ class _Reserved:
         actor = self.actor
         with actor.changed:
             self.account_token = None
+            cleanup = self.completed or actor.retired.is_set()
+            if cleanup:
+                self.raw = None
             if actor.claim is not self:
                 return
+            if cleanup and actor.direct is not None:
+                actor.direct.release_completed(self)
             actor.claim = None
             if self.sent and (not self.completed or not actor.expected or actor.handed_back or actor.classifier
                               or self.reservation.get("agent_summary")):
@@ -2046,7 +2063,13 @@ class SessionDriver:
                 # 已退场祖先只需留下寿命标记，活动子进程无需持有更早的完整依赖链。
                 actor.agent_offers.clear()
                 actor.agent_offer = None
-            actor.retired.set()
+            with actor.changed:
+                if actor.claim is None and actor.direct is not None and actor.direct.projection is not None:
+                    # 公开消费先结束时由退场补上清理，保留前面的工具中断证明所需投影。
+                    handle = actor.direct.projection.handle
+                    handle.raw = None
+                    actor.direct.release_completed(handle)
+                actor.retired.set()
             self.lock.notify_all()
 
     def _release_parked(self, identity, fork_origin, notices):

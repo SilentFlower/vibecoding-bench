@@ -227,17 +227,21 @@ src/tlsfp/
 
 - `GET /policy-limits`、`GET /oauth-profile`、`GET /managed-settings` 是原生 actor 的私有回环入口，由 `DirectModel.policy(http)` 接收。
 - 原请求保留 `Authorization: Bearer <当前 AT>`，另携带 `X-Flower-Policy-Bearer: <本 actor 的 direct.bearer>`。
+- 新预加载逐请求增加 `X-Flower-Startup-Permit: 1`，本机回复 `{tunnel_bearer: string}`。启动 CONNECT 使用 `Proxy-Authorization: Bearer <tunnel_bearer>`；这些字段仅用于本机控制与隧道握手。
 - 受信预加载只转交 `api.anthropic.com` 的 HTTPS GET，端口为缺省或 443；三条官方路径依次为 `/api/claude_code/policy_limits`、`/api/oauth/profile`、`/api/claude_code/settings`。请求路径匹配 `STARTUP_READS` 的固定映射。
 - `python3 deploy/flower2api/verify_tui_startup_policy.py --gateway <隔离网关> --version 2.1.293|2.1.321` 在断网账号容器运行完整回归。
 
 ### 3. Contracts
 
 - 策略读取可先于 `/ready`、`/direct/ready` 和原生模型步骤。它核对原 CLI 进程的源 socket、会话密钥、当前 AT、原预留及凭据期限。
-- 出站代理来自同一预留的 `launcher.direct_proxy`。使用账号镜像已有 curl，只发送三条固定官方路径的 GET。敏感代理参数与 AT 通过 stdin 交付。
-- 真实提供方状态、正文、ETag 等端到端响应头交回 CLI，由 CLI 解析、绑定账号并维护自身缓存。控制通道移除逐跳头及原传输长度，按实际正文写出长度。空 304 保持空正文。
+- 出站代理来自同一预留的 `launcher.direct_proxy`。`startup-https.cjs` 在原 CLI 的 HTTPS Agent 中逐请求取得许可，经本机 CONNECT 转发 TLS 字节，CLI 自身建立和持有 HTTPS。原路径、查询、响应和条件缓存沿原客户端处理。
+- 同配置的启动读取可复用 TLS，每个 GET 仍核对当前 AT、原 CLI 与预留。连接缓存键包含原 TLS 选项及代理许可代次；代理配置变化轮换许可并关闭旧空闲连接，在途请求沿原通道收尾。绑定入口或 actor 密钥变化替换私有 Agent。资源属于该 CLI 所在账号与节点。
+- 许可等待及异步 CONNECT 阶段取消时结束本机请求和连接；交回 TLS 后沿原客户端取消。TLS 长期连接选项排除握手期的原请求引用。
+- 原预加载的旧 GET 模式继续使用已有 curl 转发，端到端响应头和正文按原传输规则交付，空 304 保持空正文。新预加载和 DirectModel 随同一不可变内核交付。
 - 该入口不接受可选目标、模型正文或 RT。Messages HTTPS 继续使用原进程、原账号与单次模型许可。
-- 上游错误、连接失败、不可解析回复和组织明确禁止插件联网，使用 `503 / tui_startup_policy` 唤醒当前预留。旧查询的迟到失败只作用于原 claim。
-- 上条快速失败针对组织策略。账号资料和托管设置的回复原样交给 CLI，允许它自行处理可选的 403、404 和设置加载结果。它们不能变成代理 CONNECT 拒绝，否则官方启动会产生额外连接重试。
+- 新路径的策略错误和组织禁用沿原 CLI 启动首错通知分类，已确认提交前使用 `503 / tui_session_before_model` 收口，并保留受控策略原因。旧 GET 模式仍使用 `503 / tui_startup_policy`。旧查询的迟到失败只作用于原 claim。
+- 启动隧道仅接受 API 443、原进程、原预留和当前代理配置。启动许可保持模型步骤未认领；模型继续使用原逐次许可。默认 OAuth 目标 `platform.claude.com` 继续被 CLI 出口拒绝，实际 RT 交换归账号层。
+- 策略快速失败仅针对组织策略。账号资料和托管设置的回复原样交给 CLI，允许它自行处理可选的 403、404 和设置加载结果。它们不能变成代理 CONNECT 拒绝，否则官方启动会产生额外连接重试。
 
 ### 4. Validation & Error Matrix
 
@@ -247,6 +251,8 @@ src/tlsfp/
 | 外来进程、错误密钥、错误 AT 或过期 | 本机 403，组织策略和模型零次出站 |
 | 官方 200 | 原始回复交 CLI，按其真实组织策略继续启动 |
 | 官方 304 | 保留 ETag 与空正文，由 CLI 处理原账号缓存 |
+| 启动许可用于模型 POST 或其它 CONNECT 目标 | 拒绝借用，模型保持原单次许可 |
+| 代理配置、绑定入口变化或空闲连接失效 | 取得当前许可并建立对应连接，保留真实请求结果 |
 | 账号资料 403 或托管设置 404 | 转交真实状态与正文，由 CLI 自行处理 |
 | 官方 403、坏 JSON、代理失败 | 返回具体启动错误，模型零次 |
 | `allow_web_fetch.allowed=false` | 返回组织禁用插件联网的具体原因，模型零次 |
@@ -261,7 +267,9 @@ src/tlsfp/
 ### 6. Tests Required
 
 - `images/account/test_tui_direct.py`：启动前读取、进程与凭据鉴权、原代理、空 304、ETag、stdin 敏感参数、上游失败、真实组织禁用以及资料、设置的可选拒绝。
-- `verify_tui_startup_policy.py`：两版实际 CLI 各验证 Team、Enterprise、Pro、Max、上游 403、组织禁用和失败恢复，核对隔离模型实际投递次数。
+- `test_tui_startup_https.py`：真实 TLS、查询参数、逐请求许可、304、可选拒绝、AT 轮换、模型借用拒绝、许可与 CONNECT 取消、代理换代和绑定替换；固定官方 293／321 内置运行时同时验证。
+- `verify_tui_startup_policy.py`：两版实际 CLI 各验证 Team、Enterprise、Pro、Max、上游 403／401、组织禁用和失败恢复，核对隔离模型实际投递次数。
+- 受管 OAuth 夹具覆盖主动换票、临期、过期、同账号并发、提前 401 和 Gateway 重启；账号实际交换一次、CC 对外交换零次，原工具续轮沿 `live_process`。
 
 ## Scenario: 原生持续预热、实时就绪与请求进程诊断
 
