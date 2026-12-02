@@ -13,9 +13,11 @@ from sys import executable
 from tempfile import TemporaryDirectory
 from threading import Barrier
 from unittest import TestCase
+from unittest.mock import patch
 from uuid import uuid4
 
 from tui_cold_history import IMPORT_BOUNDARY, ColdHistory, paired_provider_messages
+from runtime_files import atomic_text
 from tui_reconnect import digest
 from tui_workspace_launch import (
     HistoryReplay, WorkspaceLaunchObservation, _key, _project_history_dir, _resume_path, launch_workspace_cli,
@@ -107,6 +109,27 @@ class ColdHistoryTests(TestCase):
                     content = [{"type": "text", "text": content}]
                 expected.append({"role": row["role"], "content": content})
             self.assertEqual([row["message"] for row in rows], expected)
+
+    def test_hot_kernel_keeps_history_publish_compatible_with_older_host(self):
+        """旧宿主接收完整文本，新热核导入与原档案复用保持可用。@return 无。"""
+        plan = ColdHistory.from_request(self.body)
+        native = str(uuid4())
+        work = Path('/native/legacy-workspace')
+
+        def old_publish(path, value, **options):
+            self.assertIsInstance(value, str)
+            return atomic_text(path, value, **options)
+
+        with TemporaryDirectory() as folder, ExitStack() as opened, \
+                patch('runtime_files.ATOMIC_TEXT_PARTS_PROTOCOL', 0), \
+                patch('tui_workspace_launch.atomic_text', side_effect=old_publish) as publish:
+            config = Path(folder)
+            self.assertEqual(plan.import_session(config, work, native), native)
+            archive = _resume_path(opened, config, work, native, required=True)
+            original = archive.read_bytes()
+            self.assertEqual(ColdHistory.from_request(deepcopy(self.body)).import_session(config, work, native), native)
+            self.assertEqual(archive.read_bytes(), original)
+            publish.assert_called_once()
 
     def test_same_binding_reopens_through_real_pty_launcher(self):
         """以独立 PTY 子进程核对重复导入、显式恢复、自动恢复及分叉启动。@return 无。"""

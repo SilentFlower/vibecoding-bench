@@ -1,0 +1,3 @@
+{"file":".trellis/spec/orchestrator/backend/account-runtime-v3.md","reason":"账号节点归属、受管运行环境和资源观察合同。"}
+{"file":".trellis/spec/gateway/backend/service-architecture.md","reason":"OAuth 唯一刷新、逐次模型提交及回执归属。"}
+{"file":".trellis/tasks/12-02-claude-v2-runtime-performance/research/findings.md","reason":"实际部署、Magpie 参考、资源现场与功能兼容要求。"}

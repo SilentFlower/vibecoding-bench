@@ -90,7 +90,7 @@ def _policy_response(proxy, headers, *, path=POLICY_PATH):
                ('header', 'Connection: close'), ('header', 'Accept-Encoding: identity')]
     for name, value in headers:
         if name.lower() not in _HOP_HEADERS | {'host', 'content-length', 'accept-encoding',
-                                              'x-flower-policy-bearer'}:
+                                              'x-flower-policy-bearer', 'x-flower-startup-permit'}:
             options.append(('header', name + ': ' + value))
     config = '\n'.join(name + ' = ' + json.dumps(value, ensure_ascii=False) for name, value in options)
     with TemporaryDirectory(prefix='tui-policy-') as directory:
@@ -139,6 +139,8 @@ class DirectModel:
         """建立会话专属许可。@param actor 原生账号会话。@return 无。"""
         self.actor = actor
         self.bearer = token_urlsafe(32)
+        self.startup_bearer = token_urlsafe(32)
+        self.startup_proxy = None
         self.transport_bearer = token_urlsafe(32) if getattr(actor, 'cli_version', None) == '2.1.293' else None
         self.authorized_turn = None
         self.started = Event()
@@ -420,10 +422,39 @@ class DirectModel:
             end = min(len(self.history_text), offset + 256 * 1024)
             return {'part': self.history_text[offset:end], 'next': end if end < len(self.history_text) else None}
 
+    def _startup_claim(self, http):
+        actor = self.actor
+        handle = actor.claim
+        now = time_ns() // 1_000_000
+        if (not _cli_peer(actor, http) or actor.dead.is_set() or not actor.oauth_file
+                or handle is None or not handle.account_token or not handle.expires_at
+                or handle.expires_at <= now or handle.reservation['deadline_unix_ms'] <= now):
+            raise DirectRejected('官方启动连接的原预留已结束')
+        return handle
+
     def connect(self, http):
-        """仅已花费许可的原进程可以建立到账号代理的隧道。@param http 当前 CONNECT。@return 无。"""
+        """沿原进程的启动读取或已花费模型许可建立账号代理隧道。@param http 当前 CONNECT。@return 无。"""
         actor = self.actor
         http.close_connection = True
+        supplied = http.headers.get('Proxy-Authorization')
+        if supplied is not None:
+            with actor.changed:
+                try:
+                    if (http.path != f'{MODEL_HOST}:443' or not supplied.isascii()
+                            or not hmac.compare_digest(supplied, 'Bearer ' + self.startup_bearer)):
+                        raise DirectRejected('官方启动隧道不属于当前进程')
+                    handle = self._startup_claim(http)
+                    proxy = _proxy(actor.driver.launcher.direct_proxy(handle.reservation))
+                    if proxy != self.startup_proxy:
+                        raise DirectRejected('官方启动代理配置已更新，请重新取得许可')
+                except ValueError:
+                    http.send_error(403)
+                    return
+            try:
+                asyncio.run(_relay(http, proxy))
+            except (OSError, RelayError, asyncio.IncompleteReadError):
+                return
+            return
         with actor.changed:
             try:
                 step, _ = self._current(sending=True)
@@ -456,12 +487,12 @@ class DirectModel:
         supplied = http.headers.get('X-Flower-Policy-Bearer', '')
         authorization = http.headers.get('Authorization', '')
         with actor.changed:
-            handle = actor.claim
-            now = time_ns() // 1_000_000
+            try:
+                handle = self._startup_claim(http)
+            except ValueError:
+                http.send_error(403)
+                return
             if (not supplied.isascii() or not hmac.compare_digest(supplied, self.bearer)
-                    or not _cli_peer(actor, http) or actor.dead.is_set() or not actor.oauth_file
-                    or handle is None or not handle.account_token or not handle.expires_at
-                    or handle.expires_at <= now or handle.reservation['deadline_unix_ms'] <= now
                     or not authorization.isascii()
                     or not hmac.compare_digest(authorization, 'Bearer ' + handle.account_token)):
                 http.send_error(403)
@@ -470,7 +501,23 @@ class DirectModel:
         failure = None
         try:
             proxy = actor.driver.launcher.direct_proxy(handle.reservation)
-            _proxy(proxy)
+            configured_proxy = _proxy(proxy)
+            if http.headers.get('X-Flower-Startup-Permit') == '1':
+                with actor.changed:
+                    if self._startup_claim(http) is not handle or handle.account_token != token:
+                        raise DirectRejected('官方启动读取所属预留已结束')
+                    if self.startup_proxy != configured_proxy:
+                        self.startup_proxy = configured_proxy
+                        self.startup_bearer = token_urlsafe(32)
+                    bearer = self.startup_bearer
+                # 新预加载只领取本机隧道许可，真实 HTTPS 和响应由原 CLI 自行持有。
+                body = encode({'tunnel_bearer': bearer})
+                http.send_response(200)
+                http.send_header('Content-Type', 'application/json')
+                http.send_header('Content-Length', str(len(body)))
+                http.end_headers()
+                http.wfile.write(body)
+                return
             status, headers, body = _policy_response(proxy, list(http.headers.items()), path=target)
             with actor.changed:
                 now = time_ns() // 1_000_000
@@ -587,6 +634,16 @@ class DirectModel:
     def close_response(self, payload):
         """核对 CLI 的步骤结果后写入本地投影的终态。@param payload 已关联步骤结果。@return 无。"""
         self._observed(payload).finish(payload)
+
+    def release_completed(self, handle):
+        """在本轮消费完成后释放临时投影。@param handle 已结束公开消费并具备清理条件的原预留。@return 无。"""
+        if self.projection is None or self.projection.handle is not handle:
+            return
+        # 成功时已交付最终用量；异常时先完成退场与恢复证明，工具归属继续由持久回执保存。
+        self.projection = None
+        self.repair_input = self.repair_tools = None
+        self.retry_history = self.history_text = self.original_rejection = None
+        self.permit_step, self.permit_parts = None, []
 
     def interrupted_tool(self, step):
         """核对原进程旁读的截断标记。@param step 已退场的投影步骤。@return 是否为同一 HTTPS 响应。"""

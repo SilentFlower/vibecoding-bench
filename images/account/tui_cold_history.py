@@ -10,6 +10,7 @@ from struct import unpack_from
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
+import runtime_files
 from runtime_files import atomic_text
 from tui_cache_policy import ephemeral_marker, model_body
 from tui_input_policy import (
@@ -39,6 +40,11 @@ _CLEAR_THINKING_KEEP_ALL = {"edits": [{"type": "clear_thinking_20251015", "keep"
 _NATIVE_PLAN_FIELDS = {"model", "messages", "tools", "max_tokens", "thinking", "output_config", "tool_choice",
                        "context_management", "stream", "temperature"}
 _NATIVE_EFFORT = ("low", "medium", "high", "xhigh", "max")
+
+
+def _history_payload(parts):
+    # 热内核可运行于旧账号宿主；旧发布器仍接收原完整文本，新宿主才逐行消费。
+    return parts if getattr(runtime_files, "ATOMIC_TEXT_PARTS_PROTOCOL", 0) >= 1 else "".join(parts)
 
 
 def _blocks(row):
@@ -1027,12 +1033,12 @@ class ColdHistory:
                 row["message"] = {"role": role, "content": content}
                 if index in models:
                     row["message"]["model"] = models[index]
-            atomic_text(path, "".join(encode(row).decode() + "\n" for row in kept), replace=False)
+            atomic_text(path, _history_payload(encode(row).decode() + "\n" for row in kept), replace=False)
             return path
 
         return publish_workspace_history(
             config, work, native_id, lambda rows: self._matches_history(rows, history, boundary),
-            (lambda session_id: self._transcript(work, session_id, history, boundary)) if history else None,
+            (lambda session_id: _history_payload(self._transcript(work, session_id, history, boundary))) if history else None,
             boundary=boundary, replay=replay if history and replay_resources is not None else None,
             observation=observation,
         )
@@ -1061,7 +1067,6 @@ class ColdHistory:
     def _transcript(self, work, session_id, history, boundary):
         timestamp = datetime.now(timezone.utc).isoformat()
         parent = None
-        rows = []
         models = dict(self.recovered_models)
         for index, (role, content) in enumerate(history):
             uid = str(uuid4())
@@ -1077,9 +1082,9 @@ class ColdHistory:
             if parent is None:
                 # 本轮设置的摘要属于导入记录，不是历史消息的模型或用量。
                 record[IMPORT_BOUNDARY] = boundary
-            rows.append(encode(record).decode())
+            # 每行沿同一父链和时间戳生成，由原子发布器消费，避免整份历史字符串副本。
+            yield encode(record).decode() + "\n"
             parent = uid
-        return "\n".join(rows) + "\n"
 
     def mcp(self, data):
         """应答已授权 CLI 的 MCP 握手和工具声明。@param data MCP 请求。@return 响应对象或通知的空值。"""

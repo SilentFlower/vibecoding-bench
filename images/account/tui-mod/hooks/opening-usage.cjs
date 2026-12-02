@@ -1,43 +1,12 @@
 // 从同一 CLI 响应旁读用量和思考进度计数，业务分片原样交回 CLI。
-const { closeSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } = require('node:fs')
+const { closeSync, openSync, renameSync, unlinkSync, writeFileSync } = require('node:fs')
 const { randomUUID } = require('node:crypto')
 const { join } = require('node:path')
 const keys = ['input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens']
 
-// Team 启动时先读取组织策略；模型许可此时尚未建立。只把固定 GET 交给账号控制通道。
+// 官方启动读取先取得独立许可，再由本 CLI 持有 HTTPS，保留原生客户端的响应与缓存。
 if (process.env.FLOWER_TUI_DIRECT_REQUIRED === '1') {
-  const https = require('node:https')
-  const { request } = require('node:http')
-  const { urlToHttpOptions } = require('node:url')
-  const original = https.request
-  const startupReads = new Map([
-    ['/api/claude_code/policy_limits', '/policy-limits'],
-    ['/api/oauth/profile', '/oauth-profile'],
-    ['/api/claude_code/settings', '/managed-settings'],
-  ])
-  /** 转交原版 CLI 的固定策略查询。@param input 官方目标。@param options 原选项或回调。
-   * @param callback 原响应回调。@return 保留取消和回复事件的 Node 请求。
-   */
-  https.request = function(input, options, callback) {
-    const extra = options && typeof options === 'object' ? options : {}
-    const target = typeof input === 'string' || input instanceof URL
-      ? { ...urlToHttpOptions(new URL(input)), ...extra } : { ...input, ...extra }
-    const localPath = startupReads.get(target.path)
-    if (target.protocol !== 'https:' || target.hostname !== 'api.anthropic.com'
-        || (target.port && Number(target.port) !== 443) || (target.method ?? 'GET') !== 'GET'
-        || !localPath) return original.apply(this, arguments)
-    const binding = JSON.parse(readFileSync(process.env.FLOWER_TUI_DIRECT_BINDING, 'utf8'))
-    const endpoint = new URL(binding.endpoint)
-    if (endpoint.protocol !== 'http:' || endpoint.hostname !== '127.0.0.1' || !endpoint.port) {
-      throw new Error('官方组织策略查询缺少本会话控制入口')
-    }
-    const headers = { ...target.headers, 'X-Flower-Policy-Bearer': binding.bearer }
-    delete headers.host
-    delete headers.Host
-    return request({ ...target, protocol: 'http:', hostname: endpoint.hostname,
-      host: endpoint.hostname, port: endpoint.port, path: localPath,
-      agent: false, createConnection: undefined, headers }, typeof options === 'function' ? options : callback)
-  }
+  require('./startup-https.cjs').installStartupHTTPS(process.env.FLOWER_TUI_DIRECT_BINDING)
 }
 
 /** 将同一子进程的开场用量原子交给投影器。@param request 上游回执 ID。@param value 原始开场。 */

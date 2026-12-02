@@ -194,6 +194,58 @@ class KernelLifecycleTests(unittest.TestCase):
         grant.until = monotonic() - 1
         self.assertTrue(_retirable(source))
 
+    def test_oversized_idle_active_worker_is_rebuilt_on_next_lease(self):
+        """活动版本在完整空闲后归还超额驻留，下一租约仍按原版本建立新进程。@return 无。"""
+        worker = Mock(version="active", users=0, serial=0)
+        worker.process.poll.return_value = None
+        worker.retirable.return_value = True
+        self.kernel.workers["active"] = worker
+        fresh = Mock(version="active", users=0, serial=0)
+        fresh.process.poll.return_value = None
+        with patch.object(mux.catalog, "selection", return_value={"active": "active"}), \
+                patch.object(mux, "_resident_bytes", return_value=mux.TUI_PROCESS_MEMORY + 1):
+            self.kernel._reap()
+        worker.close.assert_called_once()
+        self.assertNotIn("active", self.kernel.workers)
+        with patch.object(mux, "Worker", return_value=fresh) as launch:
+            with self.kernel._lease("active", None) as obtained:
+                self.assertIs(obtained, fresh)
+                self.assertEqual(fresh.users, 1)
+            launch.assert_called_once_with("active", self.kernel.config, self.kernel.budget)
+        self.assertEqual(fresh.users, 0)
+
+    def test_active_worker_keeps_small_unknown_or_busy_residency(self):
+        """正常驻留、观察失败及仍有工具／后台授权的活动进程继续服务。@return 无。"""
+        for resident, idle in ((mux.TUI_PROCESS_MEMORY, True), (None, True),
+                               (mux.TUI_PROCESS_MEMORY + 1, False)):
+            worker = Mock(version="active", users=0, serial=0)
+            worker.process.poll.return_value = None
+            worker.retirable.return_value = idle
+            self.kernel.workers["active"] = worker
+            with self.subTest(resident=resident, idle=idle), \
+                    patch.object(mux.catalog, "selection", return_value={"active": "active"}), \
+                    patch.object(mux, "_resident_bytes", return_value=resident):
+                self.kernel._reap()
+            worker.close.assert_not_called()
+            self.assertIs(self.kernel.workers["active"], worker)
+
+    def test_active_worker_idle_probe_is_invalidated_by_new_request(self):
+        """新请求即使已结束也使旧空闲证明失效，防止丢失刚建立的工具状态。@return 无。"""
+        worker = Mock(version="active", users=0, serial=0)
+        worker.process.poll.return_value = None
+        self.kernel.workers["active"] = worker
+
+        def reused():
+            with self.kernel._lease("active", None):
+                return True
+
+        worker.retirable.side_effect = reused
+        with patch.object(mux.catalog, "selection", return_value={"active": "active"}), \
+                patch.object(mux, "_resident_bytes", return_value=mux.TUI_PROCESS_MEMORY + 1):
+            self.kernel._reap()
+        worker.close.assert_not_called()
+        self.assertIs(self.kernel.workers["active"], worker)
+
 
     def test_refreshes_only_single_owned_private_mod_files(self):
         """冷起可重装旧 0444 副本；链接和未登记文件不能成为写入目标。@return 无。"""

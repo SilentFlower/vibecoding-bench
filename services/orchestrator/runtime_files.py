@@ -1,11 +1,15 @@
 """账号运行文件的安全目录访问与原子发布，供管理端和网络角色共用。"""
 from __future__ import annotations
 
+from collections.abc import Iterable
 from ctypes import CDLL, c_char_p, c_int, c_uint, get_errno
 import json
 import os
 import uuid
 from pathlib import Path
+
+
+ATOMIC_TEXT_PARTS_PROTOCOL = 1
 
 
 def directory_fd(path: Path, create: bool = False) -> int:
@@ -79,11 +83,11 @@ def _rename_without_replace(directory: int, source: str, destination: str) -> No
         raise OSError(error, os.strerror(error), destination)
 
 
-def atomic_text(path: Path, value: str, mode: int = 0o600, *, replace: bool = True) -> None:
+def atomic_text(path: Path, value: str | Iterable[str], mode: int = 0o600, *, replace: bool = True) -> None:
     """通过受控目录 fd 原子保存文本，供 JSON 和只读画像共同使用。
 
     :param path: 目标文件。
-    :param value: 完整 UTF-8 文本。
+    :param value: 完整 UTF-8 文本或按顺序生成的文本片段。
     :param mode: 文件权限。
     :param replace: 是否允许替换已存在的文件。
     :return: None。
@@ -96,7 +100,11 @@ def atomic_text(path: Path, value: str, mode: int = 0o600, *, replace: bool = Tr
             mode, dir_fd=directory)
         with os.fdopen(descriptor, 'w') as output:
             os.fchmod(output.fileno(), mode)
-            output.write(value)
+            if isinstance(value, str):
+                output.write(value)
+            else:
+                # 大历史逐行写入同一临时文件，迭代失败仍由原发布边界保留旧档案。
+                output.writelines(value)
             output.flush()
             os.fsync(output.fileno())
         if replace:

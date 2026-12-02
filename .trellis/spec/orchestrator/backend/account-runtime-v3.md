@@ -171,6 +171,51 @@ Bash 在第 43 秒结束时跨过两次分段等待，第三次查询立即获�
 
 `test_resident_budget_uses_account_concurrency_and_preserves_transport_limit` 核对默认上限和显式覆盖。`test_provision_tui_room_keeps_locks_readable_under_ssh_umask` 核对 SSH 节点首次建目录及补正已有限制权限的空锁。`tui_pressure_reclaim_settings_reload_independently` 覆盖两种设置的缺省、独立保存及非法批量提交。断网联测使用外层 2.1.293 与内层 2.1.321 核对三个后台 Bash 判定、相同判定合流、10 个真实驻留进程、取消后零投递及原工具 ID 的迟到续轮。
 
+## Scenario: V2 空闲 worker 回收与临时历史生命周期
+
+### 1. Scope / Trigger
+
+修改 V2 宿主 worker 回收、预留终态、历史编码或原子写盘时适用。内存治理沿原会话、工具和后台代理归属执行。
+
+### 2. Signatures
+
+- `KernelMux._reap()` 复用宿主监护循环；`_resident_bytes(Popen)` 只读取仍由该 Popen 持有的子进程 RSS。
+- `DirectModel.release_completed(handle)` 只清理同一 handle 的投影及临时正文。
+- `_Actor.chunk_reply(reply, *, encoded=False)` 保留原对象接口；HTTP 短回复使用 `encoded=True` 交付首次 JSON 编码的字节。
+- `runtime_files.atomic_text(path, value: str | Iterable[str], mode=0o600, *, replace=True)` 接受完整文本或有序片段。宿主以 `ATOMIC_TEXT_PARTS_PROTOCOL=1` 声明片段能力。
+
+### 3. Contracts
+
+- 活动版本 worker 超过现有 `TUI_PROCESS_MEMORY` 固定运行份额（256 MiB），并且没有租约、source 连接、driver 会话及有效后台授权时，才进入空闲回收。RSS 观察失败保留原进程；旧版本仍沿既有回收规则处理。
+- 锁外取得 RSS 与完整空闲证明后，锁内重验 worker 对象、`users`、`serial` 和 mux `epoch`。期间出现过新租约即使已经结束，也使旧证明失效。移出可分配集合后在锁外关闭，实际退出才由原 watcher 归还准入名额。下次 `_lease` 按原版本创建 worker。
+- 成功公开消费完成后释放原始正文、匹配 projection、修复／重试历史和许可分段。失败时公开消费者与 actor 退场共同决定清理，退场先保存原工具中断证明；`retired` 与清理判定在同一 actor 锁下排序。新轮投影、最终用量、持久工具及恢复归属沿原生命周期保留。
+- 历史摘要逐消息编码，保持原数组分隔符、排序、Unicode、有限数值与 SHA256 语义；只排除直接内容块的可移动 `cache_control`，嵌套标记仍参与归属。回复分片继续使用原字符偏移。
+- 冷历史逐行生成并交付同一原子发布器，保留目录 fd、权限、临时文件、fsync、原子替换及 `replace=False`。生成中途失败保留旧档案并清理临时文件。旧宿主沿完整文本接口消费，新宿主才接收片段。
+- worker／mux／admission 为 HOST 模块，热内核包排除这些模块；活动版本 worker 回收需要配套账号宿主发行。历史与预加载属于内核包，旧宿主兼容按能力标记核对。
+
+### 4. Validation & Error Matrix
+
+| 条件 | 结果 |
+| --- | --- |
+| 高 RSS 且完整空闲证明成立 | 回收后按需同版重建 |
+| 活跃连接、等待工具、后台授权或新租约出现 | 保留进程与原归属 |
+| RSS 采样失败或未超过运行份额 | 活动版本继续服务 |
+| 消费者先结束或 actor 先退场 | 先保存所需恢复证明，再释放临时数据 |
+| 历史片段生成或原子发布失败 | 保留旧档案，失败沿原入口传播 |
+| 新热核运行于旧文件发布宿主 | 使用原完整文本协议 |
+
+### 5. Scenarios and Examples
+
+- 正常：负载后仍高驻留的 worker 完全空闲，监护回收后下一租约按同一内核重建。
+- 边界：原工具或有效后台代理仍存在时保留原进程。已完成消费只释放临时副本，原回执仍可重读与续接。
+- 错误用法：仅凭 Claude 子进程数量为零或 RSS 偏高结束 worker。正确处理为复用完整空闲证明，并在原锁序重验租约代次。
+
+### 6. Tests Required
+
+- `test_tui_kernel_mux.py`：活动版本回收、低／未知 RSS、工具／后台授权与新租约竞争；真实 worker 核对退出、准入归还和同版新 PID。
+- `test_tui_resource_efficiency.py`：Unicode 大历史规范化摘要、原字符分片、原子生成失败、成功与异常两种清理顺序，原工具与新投影继续可用。
+- `test_tui_cold_history.py` 及隔离 CLI：原档案复用、旧宿主、新内核、大历史／图片、off／5m／1h、父子代理及原工具断流恢复。
+
 ## V2 启动首错与分层等待
 
 ### 1. 适用范围

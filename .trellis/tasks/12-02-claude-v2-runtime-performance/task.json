@@ -1,0 +1,49 @@
+{
+  "id": "claude-v2-runtime-performance",
+  "name": "claude-v2-runtime-performance",
+  "title": "Claude V2 启动联网与内存、CPU 性能优化",
+  "description": "在现有 Python V2 内核上统一处理原生启动 HTTPS、账号独占刷新、Magpie 资源治理借鉴和已观察到的性能问题；单一任务，Rust 迁移暂缓。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "platform",
+  "priority": "P2",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-12-02",
+  "completedAt": "2026-12-02",
+  "closeout": {
+    "status": "closed",
+    "closedAt": "2026-12-02T05:06:03Z",
+    "blockers": []
+  },
+  "branch": "perf/v2-runtime-resource",
+  "base_branch": "flower2api",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "实现、399 项单测、两版固定 CLI 隔离回归及完整 Check-All 通过，权威规范已同步；代码和任务记录在独立检出 perf/v2-runtime-resource 交付。配套宿主与内核的正式节点验证由发布流程承接。",
+  "meta": {
+    "planning_only": "false",
+    "execution_shape": "single_task",
+    "rust_migration": "deferred",
+    "source_checkout": ".deploy/v2-runtime-performance-20261202/source"
+  },
+  "progress": {
+    "completedSteps": [
+      "实现原生启动 HTTPS、连接复用与刷新边界",
+      "实现空闲高 RSS worker 回收、终态清理及历史处理优化",
+      "399 项单测与双版本隔离联测通过",
+      "完整 Check-All 通过并同步两份权威规范",
+      "已推送性能优化代码、回归测试与规范"
+    ],
+    "partialStep": null,
+    "nextStep": "按既有发行流程交付配套账号宿主与内核，观察德国等节点的长期资源及迁移续接",
+    "notes": "本地摘要、连接复用与高 RSS 回收具有独立证据；完整账号 CPU 与吞吐仍有波动。生产验证由既有发布流程承接。",
+    "updatedAt": "2026-12-02T05:06:02.925413+00:00"
+  }
+}
