@@ -578,6 +578,9 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
             if startup_policy is not None and self.path == '/api/claude_code/policy_limits':
                 accepted = self.headers.get('Authorization') == 'Bearer ' + expected_token
                 startup_policy['received'].append({'accepted': accepted, 'path': self.path})
+                if startup_policy.get('delay_seconds'):
+                    # 在本地提供方延迟策略，验证官方确认前的就绪等待。
+                    sleep(startup_policy['delay_seconds'])
                 response_json(self, {'restrictions': startup_policy.get('restrictions', {}),
                     'compliance_taints': [], 'defaults': {}, 'monitoring_notice': None},
                     status=startup_policy.get('status', 200) if accepted else 403,

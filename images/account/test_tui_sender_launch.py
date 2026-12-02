@@ -214,9 +214,23 @@ class ManagedOAuthTests(TestCase):
                     for mismatch in ({'account_id': 22}, {'environment_id': 'd' * 32}, {'generation': generation + 1}):
                         with self.assertRaisesRegex(ValueError, '账号绑定已变化'):
                             launch.direct_proxy({**binding, **mismatch})
+                        with self.assertRaisesRegex(ValueError, '账号绑定已变化'):
+                            launch.startup_proxy({**binding, **mismatch})
+                    observed, current = launch.startup_proxy(binding)
+                    self.assertEqual(observed, proxy)
+                    self.assertTrue(current())
+                    replacement = root / 'replacement.json'
+                    replacement.write_text(json.dumps({**config, 'proxy_url': 'socks5://192.0.2.99:1080'}))
+                    replacement.replace(config_path)
+                    self.assertFalse(current())
+                    observed, current = launch.startup_proxy(binding)
+                    self.assertEqual(observed, 'socks5://192.0.2.99:1080')
+                    self.assertTrue(current())
                     config_path.write_text(json.dumps({**config, 'tui_managed_policy': {**policy, 'account_id': 23}}))
                     with self.assertRaisesRegex(ValueError, '管理员 Mod'):
                         launch.direct_proxy(binding)
+                    with self.assertRaisesRegex(ValueError, '管理员 Mod'):
+                        launch.startup_proxy(binding)
 
     def test_managed_policy_guard_requires_same_account_and_generation(self):
         """策略守卫只在真实账号模式和本代预留同时成立时启用。@return 无。"""

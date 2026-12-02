@@ -180,16 +180,21 @@ Bash 在第 43 秒结束时跨过两次分段等待，第三次查询立即获�
 ### 2. Signatures
 
 - `KernelMux._reap()` 复用宿主监护循环；`_resident_bytes(Popen)` 只读取仍由该 Popen 持有的子进程 RSS。
+- `KernelMux._recover_sender_pressure(version, epoch, cancel)` 在业务租约前处理实际启动内存压力；`tui_sender_memory_pressure(cgroup)` 与 `TuiProcessRoom` 共用有限额和启动余量算式。
+- `TuiSender.status(binding, config, receipt, source_deadline)` 接受可选业务单调截止。网关经已鉴权 `GET /internal/status` 传递单值正十进制毫秒头 `x-v3-tui-readiness-deadline-ms`，来源为当前业务请求原截止。
+- `history_and_prefix_digest(messages, prefix_end)` 同遍返回完整历史与切片前缀摘要；`tool_receipts(..., prefix_digest=None)` 可复用同次准备的冻结输入摘要。
 - `DirectModel.release_completed(handle)` 只清理同一 handle 的投影及临时正文。
 - `_Actor.chunk_reply(reply, *, encoded=False)` 保留原对象接口；HTTP 短回复使用 `encoded=True` 交付首次 JSON 编码的字节。
 - `runtime_files.atomic_text(path, value: str | Iterable[str], mode=0o600, *, replace=True)` 接受完整文本或有序片段。宿主以 `ATOMIC_TEXT_PARTS_PROTOCOL=1` 声明片段能力。
 
 ### 3. Contracts
 
-- 活动版本 worker 超过现有 `TUI_PROCESS_MEMORY` 固定运行份额（256 MiB），并且没有租约、source 连接、driver 会话及有效后台授权时，才进入空闲回收。RSS 观察失败保留原进程；旧版本仍沿既有回收规则处理。
-- 锁外取得 RSS 与完整空闲证明后，锁内重验 worker 对象、`users`、`serial` 和 mux `epoch`。期间出现过新租约即使已经结束，也使旧证明失效。移出可分配集合后在锁外关闭，实际退出才由原 watcher 归还准入名额。下次 `_lease` 按原版本创建 worker。
+- 活动版本 worker 的常态回收使用独立 1 GiB（1024 MiB）RSS 阈值与连续完全空闲 120 秒，两个条件同时满足后由原 5 秒巡检重新核验。CLI 的 `TUI_PROCESS_MEMORY=256 MiB` 容量份额保持独立。计时从首次完整空闲证明开始，较低 RSS 也可累计空闲年龄；业务租约、有效会话、工具等待、后台授权及失败观测重置连续证明。只读状态查询保留空闲起点，其在途连接仍保护原进程。RSS 未知时保留进程；旧版本沿原退场规则处理。
+- 有限 sender 的 `min(memory.max,memory.high)` 与 `memory.current` 证明下一份 256 MiB 启动余量不足时，业务绑定可提前回收同目标、RSS 超过原 256 MiB 区间且完整空闲的 worker。无压力、未知观测和活动归属保持原路径。一次恢复机会最多关闭一个原 worker，退出后重新经过原准入；仍受压时沿原等待与截止处理。
+- 锁外取得新鲜 RSS、压力及完整空闲证明后，锁内重验 worker 对象、`users`、`serial`、mux `epoch` 和业务连接取消状态。期间出现过新租约即使已经结束，也使旧证明失效。移出可分配集合后以 `retiring` 合并同版本退场，在锁外关闭，实际退出才由原 watcher 归还准入名额。等待退场的连接复核取消与代次后按原版本分配。
+- 回收后的业务就绪沿原请求剩余预算等待同一源完成导入与真实绑定校验，最多使用既有 120 秒请求预算。账本仍取业务截止与本地 1 秒的较早值。独立管理查询保持 Sender 账本和源探测共用 1 秒、网关 HTTP 2 秒。私有期限先鉴权再解析；重复或非法值拒绝，过期返回原准入受限错误。能力、取消及单次模型许可继续在原使用点核验。
 - 成功公开消费完成后释放原始正文、匹配 projection、修复／重试历史和许可分段。失败时公开消费者与 actor 退场共同决定清理，退场先保存原工具中断证明；`retired` 与清理判定在同一 actor 锁下排序。新轮投影、最终用量、持久工具及恢复归属沿原生命周期保留。
-- 历史摘要逐消息编码，保持原数组分隔符、排序、Unicode、有限数值与 SHA256 语义；只排除直接内容块的可移动 `cache_control`，嵌套标记仍参与归属。回复分片继续使用原字符偏移。
+- 历史摘要对已知双字段消息中的单个短文本块按最多 32 条、每条最多 512 字符分批编码。大块、工具及扩展结构沿逐条规范化；批次只约束临时缓冲。数组分隔符、排序、Unicode、有限数值与 SHA256 保持原语义；只排除直接内容块的可移动 `cache_control`，嵌套标记仍参与归属。完整历史与工具前缀可在同一遍用散列副本计算，只在同次冻结准备内复用。回复分片继续使用原字符偏移。
 - 冷历史逐行生成并交付同一原子发布器，保留目录 fd、权限、临时文件、fsync、原子替换及 `replace=False`。生成中途失败保留旧档案并清理临时文件。旧宿主沿完整文本接口消费，新宿主才接收片段。
 - worker／mux／admission 为 HOST 模块，热内核包排除这些模块；活动版本 worker 回收需要配套账号宿主发行。历史与预加载属于内核包，旧宿主兼容按能力标记核对。
 
@@ -197,23 +202,29 @@ Bash 在第 43 秒结束时跨过两次分段等待，第三次查询立即获�
 
 | 条件 | 结果 |
 | --- | --- |
-| 高 RSS 且完整空闲证明成立 | 回收后按需同版重建 |
+| RSS >1 GiB 且连续完全空闲满 120 秒 | 巡检重验后回收，后续业务按原截止同版重建 |
+| 有限启动内存不足、RSS >256 MiB 且完整空闲 | 业务租约前单次退场，实际退出后按原容量门继续 |
 | 活跃连接、等待工具、后台授权或新租约出现 | 保留进程与原归属 |
-| RSS 采样失败或未超过运行份额 | 活动版本继续服务 |
+| RSS 未知，或常态阈值／空闲年龄未达标 | 保留活动版本，失败观测清除连续证明 |
+| 新 worker 导入超过 1 秒，原业务仍有效 | 同一请求继续核验源，管理短查询维持原超时 |
+| 私有期限重复、非法或已到期 | 按参数错误或原准入受限收口 |
 | 消费者先结束或 actor 先退场 | 先保存所需恢复证明，再释放临时数据 |
 | 历史片段生成或原子发布失败 | 保留旧档案，失败沿原入口传播 |
 | 新热核运行于旧文件发布宿主 | 使用原完整文本协议 |
 
 ### 5. Scenarios and Examples
 
-- 正常：负载后仍高驻留的 worker 完全空闲，监护回收后下一租约按同一内核重建。
+- 正常：RSS 超过 1 GiB 的 worker 连续完全空闲满 120 秒后退场。状态轮询保留空闲年龄，下一笔业务在自己的剩余期限内重建同一内核。
+- 有限预算：512 MiB sender 中约 291 MiB 的完全空闲 worker 占住启动余量时，下一业务先安全释放该 worker，再按原容量门完成请求。
 - 边界：原工具或有效后台代理仍存在时保留原进程。已完成消费只释放临时副本，原回执仍可重读与续接。
 - 错误用法：仅凭 Claude 子进程数量为零或 RSS 偏高结束 worker。正确处理为复用完整空闲证明，并在原锁序重验租约代次。
+- 错误用法：用管理查询的 1 秒期限裁断有效业务冷启动，或通过修改 CLI 容量常量放宽 worker 回收。正确处理为业务沿原截止等待、容量预算与回收阈值各自独立。
 
 ### 6. Tests Required
 
-- `test_tui_kernel_mux.py`：活动版本回收、低／未知 RSS、工具／后台授权与新租约竞争；真实 worker 核对退出、准入归还和同版新 PID。
-- `test_tui_resource_efficiency.py`：Unicode 大历史规范化摘要、原字符分片、原子生成失败、成功与异常两种清理顺序，原工具与新投影继续可用。
+- `test_tui_kernel_mux.py` 与 `test_tui_capacity.py`：1 GiB／120 秒边界、只读轮询、未知 RSS、工具／后台授权、取消及代次竞争、有限启动压力和并发单次退场；真实 512 MiB／4 GiB worker 核对退出、准入归还及同版首业务。
+- `business_source_status_waits_within_original_deadline`、`tui_business_status_checks_private_deadline`：业务等待超过管理预算后继续，管理短期限、非法／重复／过期参数及原预算上限；隔离链路对替代 worker 注入 1.25 秒导入延迟，首业务仍应单次模型提交并完成。
+- `test_tui_resource_efficiency.py` 与 `test_tui_session.py`：批次及前缀切片边界、规范化字节、Unicode／工具／大历史、输入不变、同次摘要复用；原字符分片、原子生成失败及成功／异常清理顺序继续覆盖。
 - `test_tui_cold_history.py` 及隔离 CLI：原档案复用、旧宿主、新内核、大历史／图片、off／5m／1h、父子代理及原工具断流恢复。
 
 ## V2 启动首错与分层等待
@@ -231,6 +242,10 @@ Bash 在第 43 秒结束时跨过两次分段等待，第三次查询立即获�
 
 ### 3. 合同
 
+运行期同样观察独立通知。每个真实发送句柄生成新 `control_id`，原子发布 `.claude/flower-control.json`：`{id,reservation_id,deadline_unix_ms,cancelled}`。两个 Mod 从私有绑定读取 `controlPath/failurePath/startupTracePath`；错误文件分别为 `flower-session-error.json` 和 `flower-direct-error.json`，正文为 `{id,at,action,error}`。监护只采纳当前 ID，日志关联当前 claim 的预留。旧通知和迟到通知保持原归属。
+
+普通控制消息先通过原官方 HTTP API。只有明确的发送前 `Couldn't verify your organization's policy` 才等待重验，使用原预留和启动期限。每次等待结束重新核对 ID、取消和剩余期限；下一次调用仍由官方判定。明确组织禁用、真实传输错误和已结束的策略请求及时写入独立错误文件。成功路径没有定时等待。等待不包围整个 hook、模型步骤、工具执行或 `next(e)`。受管 engine Mod 独立分发；其新增绑定字段省略时沿旧协议执行。
+
 失败通知独立于本机 HTTP 回调。两份文件属于本次会话私有目录，启动前和退场时清理；读取沿既有目录、文件权限与归属规则。两份同时存在时按 `at` 保留先发生的原因，后续清理错误沿首错规则处理。
 
 直发 `http.fetch` 钩子与其 fail-closed catch 只注册原 `api.anthropic.com` 目标。本机 ready 回调保留原版 HTTP 的异常，HTTP 状态失败带对应 action 和状态。原始异常留在私有通知；持久诊断只写 `startup_session/startup_direct` 和固定 `reason` 分类，例如 `policy_unverified`、`connection_reset`、`http_status`。
@@ -243,7 +258,8 @@ Bash 在第 43 秒结束时跨过两次分段等待，第三次查询立即获�
 
 | 条件 | 结果 |
 | --- | --- |
-| 启动 HTTP 断开或组织策略尚未核验，Mod 已写通知 | 监护观察后立即唤醒消费者，模型提交前返回受信 503 |
+| 明确 HTTP 失败，或暂不可用策略已用尽适用期限，Mod 已写通知 | 监护观察后立即唤醒消费者，模型提交前返回受信 503 |
+| 运行期关键回调和 HTTP 失败回报均失联 | 当前 ID 的独立文件唤醒原请求；已领用模型时按原 502 收口 |
 | 原生进程存活且缺少必要 ready，旧 Mod 没有通知 | 最长 45 秒原生就绪等待收口 |
 | 启动器尚未返回或初始化消费仍挂起 | 最长 65 秒消费等待收口，并尊重原预留期限 |
 | 初始化成功后的长推理与工具等待 | 原有事件和工具预算继续生效 |
@@ -273,7 +289,11 @@ Bash 在第 43 秒结束时跨过两次分段等待，第三次查询立即获�
 
 新工具首帧仍把原修订置为 `tool_started`。附表 `interrupted_tool_receipts(actor, revision, native_limit)` 记录本修订可信的半截工具中断。账号源仅对已确认退出的原续轮写入，写入时核对原请求摘要和有效期。新的工具组替换旧修订并移除附表记录。旧源仅读原状态，仍执行原防重。
 
-`consumed_receipt_recoveries(actor, revision, request, native_limit, expires)` 以 `(actor,revision)` 为主键。`submit(..., recovered=True)` 与原许可消费在同一事务写入，后续工具组替换当前回执时保留该记录。`consumed_recovery(key, revision)` 只返回有效记录；旧原样请求及已允许的 JSON 降额表示按原摘要识别，沿 `recovery_used` 对账。修改了真实历史的新请求继续沿既有独立执行规则处理。记录沿原回执到期，并在下一次 `offer()` 清理。
+`consumed_receipt_recoveries(actor, revision, request, native_limit, expires)` 以 `(actor,revision)` 为主键。`submit(..., recovered=True)` 与原许可消费在同一事务写入，后续工具组替换当前回执时保留该记录。`consumed_recovery(key, revision)` 只返回有效记录；旧原样请求及已允许的 JSON 降额表示按原摘要识别，再核对当前恢复尝试的终态。修改了真实历史的新请求继续沿既有独立执行规则处理。记录沿原回执到期，并在下一次 `offer()` 清理。
+
+`receipt_recovery_attempts(actor,revision,attempt,request,state,prior_state,expires)` 保存每次恢复；`attempt` 使用本次预留 ID。`receipt_recovery_active` 唯一索引仅覆盖 `prepared/submitted/unknown`，同一 `(actor,revision)` 至多一笔活动尝试。`submit(..., recovery_preflight=True, attempt_id=...)` 条件取得准备权；`submit(..., recovered=True, attempt_id=...)` 在实际模型认领处消费单次提交权。相同准备可重复查询，实际提交只能成功一次。
+
+`finish_recovery(key,revision,attempt,request,unsubmitted=False,retryable=False,completed=False)` 只对匹配请求和仍处准备/已提交状态的记录条件写入。确定未提交的准备变为 `released` 并归还原状态；已提交且在原进程退出后确认工具交付边界允许恢复的失败变为 `failed`，对应原修订置 `recovery_ready`；成功变为 `complete`；其它保留 `unknown`。迟到旧结果不能改写终态或下一修订。到期清理沿原 `offer()`。旧库未消费组保持原入口；仅有旧消费标记且缺少尝试终态的记录保持提交未知保护。
 
 两版 CLI 的旁读器在会话配置目录写入 `flower-tool-progress.json`，字段为 `{pid,request,recoverable,interrupted}`。快照在业务字节交回 CLI 前更新，只在边界状态改变时落盘；新许可先清理旧快照。原始流已经闭合的客户端工具与已执行服务端工具分别归因。大参数沿完整 SSE 帧解析。293 还可由 `POST /transport/interrupted-tool` 提交 `{"request":"<上游响应 ID>"}` 主动唤醒；两版监护线程均可读取同进程、同响应的中断快照。旧 `flower-interrupted-tool.json` 仍按半截工具规则核对。最终恢复依据在原进程退场后写入原修订。
 
@@ -281,7 +301,7 @@ Bash 在第 43 秒结束时跨过两次分段等待，第三次查询立即获�
 
 相同请求共享一次模型生成，可以从头接回原消息和原工具 ID。重连窗口自最后一个有效读者离开起算 10 秒，覆盖等待首包和慢读已完成回复。缓存已超限或工具组已推进时，拒绝的订阅保持原截止时间。进程级前缀缓存共用 64 MiB 预算，已有连接在预算耗尽后沿有界通道继续读取。
 
-原进程退出且原回复已释放时，源端核对原主体、会话、子代理、环境代次、完整工具声明、历史及已绑定的结果与参数，按原修订消费一次替代生成许可。已完成的工具结果作为历史交给模型。每次实际生成按自己的调用 ID 保存上报的累计用量，接回响应复用原调用的记录。
+原进程退出且原回复已释放时，源端核对原主体、会话、子代理、环境代次、完整工具声明、历史及已绑定的结果与参数，为本次尝试按原修订取得一次模型提交权。前次替代也明确失败后，调用方后续请求可串行申请下一次恢复；原检查点和已执行工具结果继续复用。已完成的工具结果作为历史交给模型。每次实际生成按自己的调用 ID 保存上报的累计用量，接回响应复用原调用的记录。
 
 公开 SSE 的工具关闭帧是客户端执行边界；原生内部关闭与该边界分别记录。JSON 在整条回复完成之前保持未交付。原进程退场后，原生快照确认没有服务端工具且公开投影尚未交付工具时，可恢复原修订；原生已关闭工具或首帧带完整参数沿同一事实判断。已公开闭合的 SSE 工具、服务端工具及边界不明保留防重。客户端掉线先沿既有响应接回窗口处理，原进程退场后的恢复仍依据真实交付事实。原始流 EOF、内部等待超时和进程退出均先收口首错。
 
@@ -289,7 +309,7 @@ Bash 在第 43 秒结束时跨过两次分段等待，第三次查询立即获�
 
 ### 4. 错误处理
 
-新工具指令已开始交付且当前修订没有可信的半截中断依据时，返回 `409 outstanding_tool`。已消费替代生成许可时，返回 `409 recovery_used`。已定位待恢复的原步骤，发送器准备阶段仅返回通用输入拒绝时，网关返回 `409 tool_recovery_unconfirmed`，提示核对原回执及参数、更新旧版账号后台。发送器的具体输入错误沿用原状态与分类。
+新工具指令已开始交付且当前修订没有可信的半截中断依据时，返回 `409 outstanding_tool`。原修订的尝试仍运行、已成功、已交付可执行工具或提交状态未知时，返回 `409 recovery_used`。已确认失败且回执为 `recovery_ready` 时，可认领下一笔恢复。已定位待恢复的原步骤，发送器准备阶段仅返回通用输入拒绝时，网关返回 `409 tool_recovery_unconfirmed`，提示核对原回执及参数、更新旧版账号后台。发送器的具体输入错误沿用原状态与分类。
 
 ### 5. 场景
 
@@ -298,6 +318,8 @@ Bash 在第 43 秒结束时跨过两次分段等待，第三次查询立即获�
 例如，原请求为 `{"stream":true,"max_tokens":128000}`。同一回执遇到已证实的半截工具中断后，可用 `{"stream":false,"max_tokens":64000}` 接续。输出上限上调、替换工具结果或更换模型均按原摘要拒绝。需要修改模型参数时，由客户端发起下一次合法请求。
 
 ### 6. 回归
+
+`test_tui_recovery_attempts.py` 覆盖连续失败、并发准备、准备取消、未知提交、重启、旧账本、错误归属和迟到旧修订。`verify_tui_installed_direct_stock.py --case interrupted-agent-tool --interruptions 2` 核对原流断、替代也断、后续成功，7 笔模型与用量、原 Bash 一次和截断工具零次；可叠加原 `--restart-sender-on-recovery`。错误用法是清掉旧消费标记后盲目重投；正确做法是保留事实并核对独立尝试终态。
 
 `reconnect_preserves_completed_reply_for_slow_reader` 和 `rejected_reconnect_preserves_idle_deadline` 分别核对慢读与无效订阅。用隔离公开路由验证首包前 JSON、SSE、网关重启、并发恢复、旧发送器提示和撤权。对照原消息 ID、旧工具的实际执行次数、下一轮工具结果和两次生成各自的用量记录。
 
@@ -309,7 +331,7 @@ Bash 在第 43 秒结束时跨过两次分段等待，第三次查询立即获�
 
 `test_direct_tool_timeout_recovers_only_before_public_execution_boundary` 覆盖公开与原生关闭、JSON 聚合、取消、服务端工具及错 PID。`test_raw_tool_progress_preserves_bytes_and_distinguishes_client_and_server_tools` 使用真实 Node 流核对字节保真、大帧和快照。`test_consumed_recovery_survives_next_tool_offer_and_source_restart` 核对新组推进后的消费事实及子代理隔离。
 
-`test_interrupted_tool_recovery_uses_one_persisted_original_receipt` 核对首帧、半段参数、完整工具、并行组已有闭合项、服务端工具、取消、无效增量和错归属。替代轮再次中断后，同一修订保持已消费。`test_interrupted_tool_recovery_claim_is_shared_by_source_connections` 核对两条数据库连接只成功认领一次。`test_interrupted_tool_transport_requires_same_open_continuation` 核对私有回执的原响应 ID、进程和工具关闭边界。
+`test_interrupted_tool_recovery_uses_one_persisted_original_receipt` 核对首帧、半段参数、完整工具、并行组已有闭合项、服务端工具、取消、无效增量和错归属。替代轮再次中断后，原提交事实保持已消费；是否再次恢复由对应尝试的失败终态决定。`test_interrupted_tool_recovery_claim_is_shared_by_source_connections` 核对两条数据库连接只成功认领一次。`test_interrupted_tool_transport_requires_same_open_continuation` 核对私有回执的原响应 ID、进程和工具关闭边界。
 
 `verify_tui_cold_history.py --slow-tool-stream` 复用同一公开工具续轮路径和十帧合成回复。在第六帧读到半段工具参数后，保持原 HTTP 响应打开，放行模型尾帧并在模型写完后暂停读取 11 秒。继续读取同一响应，按顺序核对十个模型数据事件、首帧分配的公开消息 ID、原工具 ID、完整参数和终帧。以公开请求 ID、预留及实收摘要核对一次原生模型尝试。慢读续轮只产生一条 17 输入、11 输出的完整用量记录，前后两条请求分别记 10 输入、8 输出。下一合法回执成功并新增一次投递，过期回执返回 400、零新增。
 

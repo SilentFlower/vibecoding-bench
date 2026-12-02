@@ -16,6 +16,9 @@ from tui_input_policy import InputRejection, native_input, validate_api, validat
 BODY_LIMIT = 10 * 1024 * 1024
 SIGNATURE_ERROR_BODY_LIMIT = 1024 * 1024
 OAUTH_FILE_LIMIT = 8192
+# 短文本按实测批次编码。单块字符和消息数共同约束 JSON 转义后的临时缓冲。
+_HISTORY_BATCH_ROWS = 32
+_HISTORY_BATCH_TEXT_CHARS = 512
 MODEL_VERSION_HEADERS = frozenset({"anthropic-version", "anthropic-beta"})
 MODEL_PROTOCOL_HEADERS = MODEL_VERSION_HEADERS | {
     "accept",
@@ -366,15 +369,54 @@ def _blocks(row):
     return [{"type": "text", "text": content}] if isinstance(content, str) else content
 
 
-def history_digest(messages):
-    """与网关相同，只在归属比较中忽略直接内容块的可移动缓存标记。@param messages 历史。
-    @return 含顺序、角色及全部内容的散列。
-    """
+def _short_history_row(row):
+    if len(row) != 2 or row.get("role") not in ("user", "assistant", "system"):
+        return None
+    content = row["content"]
+    if isinstance(content, str):
+        if len(content) <= _HISTORY_BATCH_TEXT_CHARS:
+            return {**row, "content": [{"type": "text", "text": content}]}
+    elif isinstance(content, list) and len(content) == 1:
+        block = content[0]
+        if len(block) == 2 and block.get("type") == "text":
+            text = block.get("text")
+            if isinstance(text, str) and len(text) <= _HISTORY_BATCH_TEXT_CHARS:
+                return row
+    return None
+
+
+def _history_digests(messages, prefix_end):
     encoder = JSONEncoder(sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     result = hashlib.sha256(b"[")
+    batch = []
+    separator = b""
+    prefix = None
+
+    def flush():
+        nonlocal separator
+        result.update(separator)
+        # 去掉批次自身的数组边界。用视图交给 SHA256，避免复制整段编码。
+        result.update(memoryview(encoder.encode(batch).encode())[1:-1])
+        separator = b","
+        batch.clear()
+
     for index, row in enumerate(messages):
-        if index:
-            result.update(b",")
+        if index == prefix_end:
+            if batch:
+                flush()
+            # 在加入当前行前结束前缀，整段历史继续从同一已编码字节位置累计。
+            snapshot = result.copy()
+            snapshot.update(b"]")
+            prefix = snapshot.hexdigest()
+        short = _short_history_row(row)
+        if short is not None:
+            batch.append(short)
+            if len(batch) == _HISTORY_BATCH_ROWS:
+                flush()
+            continue
+        if batch:
+            flush()
+        # 只有已知结构与字符上界的消息合批。大正文、图片和任意深度扩展逐条处理。
         normalized = {
             **row,
             "content": [
@@ -382,10 +424,30 @@ def history_digest(messages):
                 for b in _blocks(row)
             ],
         }
-        # 逐项使用原编码参数，数组分隔符也参与散列，保持归属摘要的原字节语义。
+        result.update(separator)
         result.update(encoder.encode(normalized).encode())
+        separator = b","
+    if batch:
+        flush()
     result.update(b"]")
-    return result.hexdigest()
+    return result.hexdigest(), prefix
+
+
+def history_digest(messages):
+    """与网关相同，只在归属比较中忽略直接内容块的可移动缓存标记。@param messages 历史。
+    @return 含顺序、角色及全部内容的散列。
+    """
+    return _history_digests(messages, None)[0]
+
+
+def history_and_prefix_digest(messages, prefix_end):
+    """在同一遍规范化编码中计算完整历史与工具前缀。
+    @param messages 本次冻结的有序消息。@param prefix_end 前缀切片的结束下标。
+    @return 完整历史及切片 messages[:prefix_end] 的摘要。
+    """
+    end = slice(None, prefix_end).indices(len(messages))[1]
+    full, prefix = _history_digests(messages, end)
+    return full, full if prefix is None else prefix
 
 
 def split_reply(messages):
@@ -439,16 +501,19 @@ def receipt_snapshot(block):
     return proof
 
 
-def tool_receipts(messages, previous, expected, *, input_format=None, checkpoint=False, calls_only=False):
+def tool_receipts(messages, previous, expected, *, input_format=None, checkpoint=False, calls_only=False,
+                  prefix_digest=None):
     """完整校验原轮和终端所等待的结果。@param messages 本轮正文。@param previous 原历史摘要。
     @param expected 实际响应块摘要。@param input_format 本轮已识别的客户端布局。
-    @param checkpoint 是否使用持久摘要。@param calls_only 从客户端完整历史另起分支时只对照原工具声明。@return 原 ID 到未改写结果的映射。
+    @param checkpoint 是否使用持久摘要。@param calls_only 从客户端完整历史另起分支时只对照原工具声明。
+    @param prefix_digest 可选，本次准备由同一冻结消息和 split_reply 下标计算的摘要。
+    @return 原 ID 到未改写结果的映射。
     """
     pos, returned = split_reply(messages)
     if (
         pos < 0
         or messages[pos]["role"] != "assistant"
-        or history_digest(messages[:pos]) != previous
+        or (history_digest(messages[:pos]) if prefix_digest is None else prefix_digest) != previous
     ):
         raise ValueError("工具结果不属于原历史")
     offered = [_snapshot(b) for b in _blocks(messages[pos])]

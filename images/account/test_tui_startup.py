@@ -123,6 +123,32 @@ class StartupTests(TestCase):
             self.assertTrue(failed.exception.before_send)
             self.assertIn('"stage":"startup_ready"', logs.getvalue())
 
+    def test_running_callback_failure_wakes_current_request_and_ignores_old_notice(self):
+        """运行期文件能唤醒已就绪请求，旧预留通知保持原归属。@return 无。"""
+        def launch(actor, config, terminal):
+            actor.ready.set()
+            os.write(terminal, "❯".encode())
+        with TemporaryDirectory() as folder, ThreadPoolExecutor(1) as pool:
+            with patch("sys.stderr", new_callable=StringIO) as logs:
+                actor, handle = self.actor(folder, launch)
+                handle.reservation = {**actor.reservation, "reservation_id":"current-reservation"}
+                output = pool.submit(list, actor.events(handle, {}))
+                self.assertTrue(actor.startup_complete.wait(2))
+                path = Path(folder) / 'home/.claude/flower-session-error.json'
+                path.write_text(json.dumps({'id':'old-reservation', 'error':'old failure'}))
+                path.chmod(0o600)
+                actor._observe_control_failure()
+                self.assertFalse(actor.dead.is_set())
+                path.write_text(json.dumps({'id':actor.control_id,
+                    'error':"Couldn't verify your organization's policy for network access from plugins"}))
+                with self.assertRaises(ModelResponseError) as failed:
+                    output.result(2)
+                self.assertTrue(actor.retired.wait(2))
+                self.assertTrue(failed.exception.before_send)
+                self.assertIn('"stage":"control_session"', logs.getvalue())
+                self.assertIn('"reservation_id":"current-reservation"', logs.getvalue())
+                self.assertFalse(path.exists())
+
     def test_stalled_launcher_uses_initialization_consumer_deadline(self):
         """监护线程尚未进入原生就绪循环时，外层初始化消费仍有期限。@return 无。"""
         def launch(actor, config, terminal):

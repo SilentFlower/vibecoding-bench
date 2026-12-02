@@ -500,6 +500,7 @@ pub async fn create(&self, a: &mut Account) -> Result<(), AppError>
 - `UsageCapture::configure_codings(&mut self, codings: &[String])`：首块响应前配置既有头解析所得编码；无编码可直接调用 `observe`。
 - `UsageCapture::observe(&mut self, bytes: &[u8])`：逐块输入原始响应；`observe_encoded(&mut self, bytes: &[u8], codings: &[String])` 供已有整包缓冲入口一次性配置并 feed。
 - `UsageCapture::observation(self, complete: bool) -> MessageObservation` 同步返回诊断摘要；`finish(self, complete: bool)` 生成正式用量并异步记录，不等待数据库。
+- `UsageCapture::observe_partial_usage(&mut self, usage: &Value)` 与 `AttemptTrace::tui_partial_usage(&mut self, usage: &Value)` 合并同一已确认模型响应在 JSON 投影失败前旁读的计数，并保留不完整终态。
 - `UsageCapture::ignore_opening_usage(&mut self)` 在首块前配置账本观察器。 `AttemptTrace::ignore_opening_usage(&mut self)` 配置诊断持有的观察器。
 - 内部 `ResponseBodyDecoder<W: Write>`：`configure(&mut self, &[String])`、`feed(&mut self, &[u8])`、`finish(&mut self)` 均返回 `Result<(), ResponseDecodeError>`；`take_sink(&mut self) -> Option<W>` 一次性移交末端解析状态。
 - `ResponseDecodeError::{InvalidData, SamplingLimit}` 映射为既有 `decode_error`／`sampling_limit`；事件／JSON 语法或 usage 字段非法沿用 `invalid_payload`，不新增 HTTP 错误或设置。
@@ -511,6 +512,8 @@ pub async fn create(&self, a: &mut Account) -> Result<(), AppError>
 - EOF 不派发残缺 data，缺 message_stop 仍 partial，不主动补帧。完整未知事件忽略非摘要字段，保留 [DONE] 兼容、既有累计最大值、缓存分项和部分费用语义；未知 token 与真实零值分别为 None 与 Some(0)。
 - 直发投影生成开场时在本轮预留标记 `opening_usage_placeholder`。账号事件源可在私有 `200 text/event-stream` 首部 JSON 发布 `{"opening_usage_placeholder": true}`。已绑定的受管发送器核对 `body_source=interactive_cli` 后转为单值私有头 `x-v3-tui-opening-usage-placeholder: 1`。
 - 网关核对同次模型响应来源、单值标识和投影成功后，诊断和账本仅跳过 `message_start` 的 `message.usage`。完整事件中随后出现的真实用量继续参与累计，包含真实零值。公开响应维持原帧格式，私有标识只在内部传递。
+- JSON 投影前失败时，源在回收前核对同一 direct 步骤的 HTTP 200，并按现有 PID/请求 ID 读取开场用量，私有 502 控制帧可附 `partial_usage`。受管 sender 仅对 `application/json + body_source=interactive_cli` 转递单值 Base64 JSON 头 `x-v3-tui-partial-usage`；Gateway 同样核对状态、JSON 委托和来源后才消费。固定字段为输入/输出/cache 读取/cache 写入及 5m/1h 数值分项，无关扩展被移除。公开错误正文保持原格式。
+- 部分用量通过私有扩展分别交给诊断和正式账本，仅为该真实尝试登记一次；缺失计数在诊断保持未知，最终记录为 partial。错误用法是把本地 502 当成未发送或补造完整零费用；正确处理是保留已观察到的模型响应和累计计数。
 - `USAGE_BUFFER_LIMIT=1 MiB` 分别约束完整 JSON、单个原始 SSE 行和合并后 data；大行／事件丢弃整个事件至下个空行再同步。字节缓冲容量也封顶，SSE 行与事件合计最多 2 MiB；此值不包含解析树、摘要字符串和 allocator 开销。
 - gzip／x-gzip、zlib／raw-deflate、标准 br、zstd 按 Content-Encoding 逆序解码，最多 4 个有效层，identity 不计。支持完整多 gzip member 和多 zstd frame／skippable frame；deflate／br 第二条流作为尾随输入失败。
 - 持久递归 Write 下游直接消费每层输出，末端拥有解析状态，不使用整流 Vec sink／自引用回调／后台无界队列。普通 codec 输出块 8 KiB，gzip 库内暂存 32 KiB；HTTP chunk、gzip member、zstd frame 和 flush 均不等于 SSE 事件或请求终点。
@@ -559,6 +562,8 @@ let observed = capture.observation(complete);
 - `diagnostics_buffered_compression_uses_the_same_event_observer`：缓冲入口的多 data／CR-only gzip 与 complete=false，原字节不变、一次 attempt、根终态正确。
 - `marked_opening_usage_keeps_unknown_and_real_zero_distinct` 覆盖带标识截断、真实终态零值、真实终态非零和未标识的部分零值。隔离回放核对公开文本及终态、每组单次投递和记账、5h／7d 聚合、私有标识过滤，以及兼容发送器断流 10/1。
 - 完整 Rust 回归继续覆盖请求压缩、CCH、keepalive、定价与历史汇总；改动本规则不需要前端构建或新增数据库迁移。
+
+- 投影前部分用量回归：`partial_usage_before_projection_preserves_known_and_unknown_counts`、`numeric_projection_drops_secrets_and_keeps_missing_counts_unknown`、`test_json_failure_keeps_partial_usage_in_private_control_only` 核对未知值、脱敏、私有归属及公开信封；真实双断流用例逐次核对部分用量。
 
 ## Common Mistakes
 

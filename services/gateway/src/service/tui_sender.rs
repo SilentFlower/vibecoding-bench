@@ -52,6 +52,7 @@ use crate::service::runtime_transport::{
     TUI_SESSION_ORIGIN, TUI_SIGNATURE_REPAIR, TUI_SUBMISSION_LEDGER, TUI_SYSTEM_PROMPT_POLICY,
     TUI_TITLE_SESSION_MAPPING, TUI_WORKSPACE_BIND, TuiReceiptProbe, TuiSenderStatus, TuiV2Unavailable,
 };
+use crate::service::runtime_transport::{TUI_PARTIAL_USAGE, TuiPartialUsage};
 use crate::service::session_policy_block;
 use crate::service::tui_sender_response;
 use crate::service::tui_tool_history::{SERVER_SESSION_PREFIX, SUGGESTION_SESSION_PREFIX, auxiliary_original_session};
@@ -523,22 +524,27 @@ impl TuiSender {
     }
 
     /// 探测受授权的本机事件源。@param binding 已鉴权账号。@param config 私有源配置。
-    /// @param receipt 可选的原回执会话。@return 当前源已核验的版本、能力和空闲状态。
+    /// @param receipt 可选的原回执会话。@param source_deadline 业务源探测使用的原请求截止。
+    /// @return 当前源已核验的版本、能力和空闲状态。
     pub(super) async fn status(
         &self,
         binding: &TransportBinding,
         config: Option<&Value>,
         receipt: Option<&TuiReceiptProbe>,
+        source_deadline: Option<Instant>,
     ) -> Result<TuiSenderStatus, TuiV2Unavailable> {
         setting(config).map_err(|_| TuiV2Unavailable::ReadinessConfig)?;
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let short_deadline = Instant::now() + Duration::from_secs(1);
+        // 业务可能直接触发已回收 worker 的重建。继续等同一源，同时保留账本的短核验预算。
+        let deadline = source_deadline.unwrap_or(short_deadline);
+        let ledger_deadline = short_deadline.min(deadline);
         timeout_at(
-            deadline,
+            ledger_deadline,
             submission_log::was_consumed(
                 &self.submission_storage,
                 binding,
                 None,
-                deadline.into_std(),
+                ledger_deadline.into_std(),
             ),
         )
         .await
@@ -1732,7 +1738,22 @@ impl TuiSender {
         {
             response.headers_mut().insert(TUI_CLI_VERSION, header);
         }
-        if status.is_success() {
+        let partial_usage = (status == StatusCode::BAD_GATEWAY
+            && options.managed
+            && content_type == "application/json"
+            && head["body_source"] == "interactive_cli")
+            .then(|| TuiPartialUsage::from_wire(&head["partial_usage"]))
+            .flatten();
+        if let Some(usage) = &partial_usage {
+            response.headers_mut().insert(
+                TUI_PARTIAL_USAGE,
+                HeaderValue::from_str(
+                    &STANDARD.encode(serde_json::to_vec(&usage.0).expect("数值摘要可序列化")),
+                )
+                .expect("Base64 可用作 HTTP 头"),
+            );
+        }
+        if status.is_success() || partial_usage.is_some() {
             if let Some(source) = head["body_source"].as_str().and_then(TuiBodySource::from_wire) {
                 response
                     .headers_mut()
@@ -3249,7 +3270,7 @@ mod tests {
         let (status, ()) = tokio::join!(
             source
                 .sender
-                .status(&source.binding, Some(&source.config), Some(&probe)),
+                .status(&source.binding, Some(&source.config), Some(&probe), None),
             async {
                 let (mut socket, mut reply) = source.receive("status").await;
                 assert_eq!(
@@ -3274,6 +3295,41 @@ mod tests {
         );
     }
 
+    /// 延迟的同一源可完成业务就绪握手，独立管理查询使用原短期限。@return 无。
+    #[tokio::test]
+    async fn business_source_status_waits_within_original_deadline() {
+        let source = Source::new();
+        for business in [false, true] {
+            let deadline = business.then(|| Instant::now() + Duration::from_secs(5));
+            let (status, ()) = tokio::join!(
+                source
+                    .sender
+                    .status(&source.binding, Some(&source.config), None, deadline),
+                async {
+                    let (mut socket, mut reply) = source.receive("status").await;
+                    sleep(Duration::from_millis(1_250)).await;
+                    if business {
+                        reply["idle"] = json!(true);
+                        write_json(&mut socket, &reply).await.unwrap();
+                    } else {
+                        assert_eq!(socket.read(&mut [0_u8; 1]).await.unwrap(), 0);
+                    }
+                }
+            );
+            if business {
+                assert_eq!(
+                    status,
+                    Ok(TuiSenderStatus {
+                        idle: true,
+                        ..TuiSenderStatus::default()
+                    })
+                );
+            } else {
+                assert_eq!(status, Err(TuiV2Unavailable::ReadinessSource));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn accepted_socket_delivers_original_frames_once() {
         let source = Source::new();
@@ -3281,7 +3337,7 @@ mod tests {
         let (idle, ()) = tokio::join!(
             source
                 .sender
-                .status(&source.binding, Some(&source.config), None),
+                .status(&source.binding, Some(&source.config), None, None),
             async {
                 let (mut socket, mut reply) = source.receive("status").await;
                 reply["idle"] = json!(true);
@@ -3714,13 +3770,16 @@ mod tests {
     async fn bad_source_proof_and_truncated_stream_are_rejected() {
         let source = Source::new();
         assert_eq!(
-            source.sender.status(&source.binding, None, None).await,
+            source
+                .sender
+                .status(&source.binding, None, None, None)
+                .await,
             Err(TuiV2Unavailable::ReadinessConfig)
         );
         let (idle, ()) = tokio::join!(
             source
                 .sender
-                .status(&source.binding, Some(&source.config), None),
+                .status(&source.binding, Some(&source.config), None, None),
             async {
                 let (mut socket, mut reply) = source.receive("status").await;
                 reply["generation"] = json!(0);

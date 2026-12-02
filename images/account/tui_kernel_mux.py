@@ -15,17 +15,19 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Condition, Event, Lock, Thread
-from time import time
+from time import monotonic, time
 from uuid import UUID, uuid4
 
 import tui_kernel_catalog as catalog
 import tui_kernel_admission as admission
-from tui_capacity import TUI_PROCESS_MEMORY
+from tui_capacity import TUI_PROCESS_MEMORY, tui_sender_memory_pressure
 from tui_reconnect import ReceiptCheckpoints
 
 LIMIT = 4096
 TIMEOUT = 120
 REAP_INTERVAL = 5
+_ACTIVE_WORKER_RSS = 1024 * 1024**2
+_ACTIVE_WORKER_IDLE_SECONDS = 120
 OWNERS = Path("/native/tui-kernel-owners.sqlite")
 FIELDS = ("account_id", "environment_id", "generation", "principal_id", "session_id")
 DIRECT_HOOK = "tui-direct-mod/hooks/engine.js"
@@ -125,6 +127,7 @@ class Worker:
         self.version = version
         self.users = 0
         self.serial = 0
+        self.idle_since = None
         try:
             with child:
                 self.process = subprocess.Popen(
@@ -171,6 +174,9 @@ class Worker:
             reply = _line(caller)
             if reply.get("nonce") != hello.get("nonce"):
                 raise ValueError("内核握手归属不一致")
+            # 状态回复先于内核归还 source 连接。等到 EOF 再归还宿主观察租约，避免空闲探测误读为业务繁忙。
+            if hello.get("action") == "status" and caller.recv(1):
+                raise ValueError("内核状态查询返回了额外数据")
             return caller, reply
         except BaseException:
             caller.close()
@@ -199,6 +205,7 @@ class KernelMux:
         self.workers = {}
         self.epoch = None
         self.pending = {}
+        self.retiring = set()
         self.routed = Condition(self.lock)
         self.stopping = Event()
         self.checkpoints = ReceiptCheckpoints(OWNERS.parent)
@@ -220,10 +227,16 @@ class KernelMux:
             return _compatible_kernel(selected, policy["direct_hook_sha256"])
         return selected
 
+    def _lease_expired(self, epoch, cancel):
+        return self.stopping.is_set() or self.epoch != epoch or (cancel is not None and cancel.is_set())
+
     @contextmanager
-    def _lease(self, version, epoch, *, existing_only=False):
-        with self.lock:
-            if self.stopping.is_set() or self.epoch != epoch:
+    def _lease(self, version, epoch, *, existing_only=False, business=True, cancel=None):
+        with self.routed:
+            # 实际退出归还内存和准入行之前，所有连接都等待同一版本的退场结束。
+            while version in self.retiring and not self._lease_expired(epoch, cancel):
+                self.routed.wait(0.05 if cancel is not None else None)
+            if self._lease_expired(epoch, cancel):
                 raise EOFError
             worker = self.workers.get(version)
             if worker is not None and worker.process.poll() is not None:
@@ -235,6 +248,8 @@ class KernelMux:
             if worker is not None:
                 worker.users += 1
                 worker.serial += 1
+                if business:
+                    worker.idle_since = None
         try:
             yield worker
         finally:
@@ -242,10 +257,47 @@ class KernelMux:
                 with self.lock:
                     worker.users -= 1
 
+    def _finish_retirement(self, worker):
+        try:
+            worker.close()
+        finally:
+            with self.routed:
+                self.retiring.remove(worker.version)
+                self.routed.notify_all()
+
+    def _recover_sender_pressure(self, version, epoch, cancel):
+        with self.lock:
+            worker = self.workers.get(version)
+            if worker is None or worker.users or self._lease_expired(epoch, cancel):
+                return False
+            serial = worker.serial
+        try:
+            resident = _resident_bytes(worker.process)
+            if resident is None or resident <= TUI_PROCESS_MEMORY or not tui_sender_memory_pressure():
+                return False
+            if not worker.retirable() or not tui_sender_memory_pressure():
+                return False
+            resident = _resident_bytes(worker.process)
+            if resident is None or resident <= TUI_PROCESS_MEMORY:
+                return False
+        except (EOFError, OSError):
+            return False
+        with self.lock:
+            # 探测期间的任意租约都会使旧证明失效。压力退场仍须有未取消的原始请求。
+            if (self.workers.get(version) is not worker or worker.serial != serial
+                    or worker.users or self._lease_expired(epoch, cancel)):
+                return False
+            del self.workers[version]
+            self.retiring.add(version)
+        logging.getLogger(__name__).info("启动内存不足，回收完全空闲的 V2 worker pid=%s rss=%s",
+                                         worker.process.pid, resident)
+        self._finish_retirement(worker)
+        return True
+
     def _idle_for_transfer(self, db, scope, version):
         # 此 scope 正在单独选择版本。其它会话可继续准入；旧工作进程在查询期间保有租约。
         try:
-            with self._lease(version, self.epoch, existing_only=True) as worker:
+            with self._lease(version, self.epoch, existing_only=True, business=False) as worker:
                 if worker is not None and worker.scope_busy(scope):
                     return False
             receipts = OWNERS.parent / "tui-reconnect/receipts.db"
@@ -314,44 +366,55 @@ class KernelMux:
         active = self._active()
         with self.lock:
             epoch = self.epoch
+            for worker in self.workers.values():
+                if worker.version != active:
+                    worker.idle_since = None
             candidates = [(w, w.serial) for w in self.workers.values() if not w.users]
         for worker, serial in candidates:
             if self.stopping.is_set():
                 return
+            active_candidate = worker.version == active
+            resident = None
             try:
-                alive = worker.process.poll() is None
-                active_candidate = worker.version == active
-                if active_candidate and alive:
+                exited = worker.process.poll() is not None
+                if active_candidate and not exited:
                     resident = _resident_bytes(worker.process)
-                    # 原容量已为 sender 固定开销预留一个进程份额；仅回收完全空闲后的超额驻留。
-                    if resident is None or resident <= TUI_PROCESS_MEMORY:
-                        continue
-                if alive and not worker.retirable():
-                    continue
+                idle = exited or ((not active_candidate or resident is not None) and worker.retirable())
             except (EOFError, OSError):
-                # 保留未回答的进程，其余候选仍可在本次回收。
-                continue
+                idle = False
+            observed = monotonic()
             with self.lock:
-                # 探测期间即使新连接已经结束，也可能留下一个等工具的 actor，旧采样须作废。
+                # 所有在途连接都会使旧采样失效。只读租约结束后仍保留此前证明的空闲起点。
                 if (self.workers.get(worker.version) is not worker or worker.serial != serial
-                        or worker.users or self.epoch != epoch
-                        or (not active_candidate and self._active() == worker.version)):
+                        or worker.users or self.epoch != epoch):
+                    continue
+                if not idle:
+                    worker.idle_since = None
+                    continue
+                if active_candidate and not exited:
+                    if worker.idle_since is None:
+                        worker.idle_since = observed
+                    # RSS 与空闲年龄独立。较小的 RSS 同样可以累计已经证明的空闲时间。
+                    if resident <= _ACTIVE_WORKER_RSS or observed - worker.idle_since < _ACTIVE_WORKER_IDLE_SECONDS:
+                        continue
+                elif not active_candidate and self._active() == worker.version:
                     continue
                 del self.workers[worker.version]
-            if active_candidate and alive:
+                self.retiring.add(worker.version)
+            if active_candidate and not exited:
                 logging.getLogger(__name__).info("回收完全空闲的 V2 worker pid=%s rss=%s budget=%s",
-                                                 worker.process.pid, resident, TUI_PROCESS_MEMORY)
-            worker.close()
+                                                 worker.process.pid, resident, _ACTIVE_WORKER_RSS)
+            self._finish_retirement(worker)
 
     def exchange(self, reader, writer, connection):
         """在原有账号父进程握手下路由一次请求。@param reader 原请求。@param writer 回复。@param connection 父 sender 连接。"""
-        from tui_source import _control, _reply
+        from tui_source import _Disconnected, _control, _reply
         hello = _control(reader)
         if hello.get("action") not in ("bind", "status") or hello.get("protocol") != 1:
             return
         if str(UUID(hello["nonce"])) != hello["nonce"]:
             return
-        with self.lock:
+        with self.routed:
             # 配置按代次原子替换。读取和更新进程表一起排序，迟到的旧握手不能关闭新进程。
             config = json.loads(self.config.read_bytes())
             binding = config["binding"]
@@ -362,18 +425,22 @@ class KernelMux:
                 for worker in self.workers.values():
                     worker.close()
                 self.workers.clear()
+                self.routed.notify_all()
             self.epoch = epoch
         current = self._active(config)
+        status = hello["action"] == "status"
+        cancel = _Disconnected(connection)
+        recovered = not status and self._recover_sender_pressure(current, epoch, cancel)
         with ExitStack() as opened:
-            active = opened.enter_context(self._lease(current, epoch))
+            active = opened.enter_context(self._lease(current, epoch, business=not status, cancel=cancel))
             peer, ready = active.connect(hello)
             opened.enter_context(peer)
-            if hello["action"] == "status":
+            if status:
                 # 空闲状态必须包含仍持旧工具回执的工作进程。
                 with self.lock:
                     others = [v for v in self.workers if v != current]
                 for version in others:
-                    with self._lease(version, epoch, existing_only=True) as other:
+                    with self._lease(version, epoch, existing_only=True, business=False, cancel=cancel) as other:
                         if other is None:
                             continue
                         old_sock, old = other.connect(hello)
@@ -402,7 +469,9 @@ class KernelMux:
             with self._route(reservation, current) as owner:
                 if owner != current:
                     opened.close()
-                    worker = opened.enter_context(self._lease(owner, epoch))
+                    if not recovered:
+                        self._recover_sender_pressure(owner, epoch, cancel)
+                    worker = opened.enter_context(self._lease(owner, epoch, cancel=cancel))
                     peer, state = worker.connect(hello)
                     opened.enter_context(peer)
                     if not state.get("ready"):
@@ -412,9 +481,12 @@ class KernelMux:
 
     def close(self):
         """退出前回收各已加载版本的进程。"""
-        self.stopping.set()
+        with self.routed:
+            self.stopping.set()
+            self.routed.notify_all()
         self.reaper.join()
-        with self.lock:
+        with self.routed:
+            self.routed.wait_for(lambda: not self.retiring)
             for worker in self.workers.values():
                 worker.close()
             self.workers.clear()

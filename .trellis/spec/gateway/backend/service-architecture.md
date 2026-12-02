@@ -226,6 +226,7 @@ src/tlsfp/
 ### 2. Signatures
 
 - `GET /policy-limits`、`GET /oauth-profile`、`GET /managed-settings` 是原生 actor 的私有回环入口，由 `DirectModel.policy(http)` 接收。
+- `tui_sender_launch.startup_proxy(reservation)` 返回本轮代理 URL 与配置身份复核函数，供锁外读取与使用点复核配合。
 - 原请求保留 `Authorization: Bearer <当前 AT>`，另携带 `X-Flower-Policy-Bearer: <本 actor 的 direct.bearer>`。
 - 新预加载逐请求增加 `X-Flower-Startup-Permit: 1`，本机回复 `{tunnel_bearer: string}`。启动 CONNECT 使用 `Proxy-Authorization: Bearer <tunnel_bearer>`；这些字段仅用于本机控制与隧道握手。
 - 受信预加载只转交 `api.anthropic.com` 的 HTTPS GET，端口为缺省或 443；三条官方路径依次为 `/api/claude_code/policy_limits`、`/api/oauth/profile`、`/api/claude_code/settings`。请求路径匹配 `STARTUP_READS` 的固定映射。
@@ -234,11 +235,13 @@ src/tlsfp/
 ### 3. Contracts
 
 - 策略读取可先于 `/ready`、`/direct/ready` 和原生模型步骤。它核对原 CLI 进程的源 socket、会话密钥、当前 AT、原预留及凭据期限。
-- 出站代理来自同一预留的 `launcher.direct_proxy`。`startup-https.cjs` 在原 CLI 的 HTTPS Agent 中逐请求取得许可，经本机 CONNECT 转发 TLS 字节，CLI 自身建立和持有 HTTPS。原路径、查询、响应和条件缓存沿原客户端处理。
+- 出站代理来自同一预留的 `launcher.startup_proxy`。每个启动 GET 在锁外只核验本连接一次 peer，独立 CONNECT 各自核验；进程表扫描、配置正文与受管 hook 摘要在锁外读取。使用点重验真实 Popen、claim、AT、期限及配置 dev/inode/ctime_ns/mtime_ns，代理代次交错时重新读取当前配置。连接复用后的下一 GET 重新取得当次许可。`startup-https.cjs` 经本机 CONNECT 转发 TLS 字节，CLI 自身建立和持有 HTTPS；原路径、查询、响应和条件缓存沿原客户端处理。
 - 同配置的启动读取可复用 TLS，每个 GET 仍核对当前 AT、原 CLI 与预留。连接缓存键包含原 TLS 选项及代理许可代次；代理配置变化轮换许可并关闭旧空闲连接，在途请求沿原通道收尾。绑定入口或 actor 密钥变化替换私有 Agent。资源属于该 CLI 所在账号与节点。
 - 许可等待及异步 CONNECT 阶段取消时结束本机请求和连接；交回 TLS 后沿原客户端取消。TLS 长期连接选项排除握手期的原请求引用。
 - 原预加载的旧 GET 模式继续使用已有 curl 转发，端到端响应头和正文按原传输规则交付，空 304 保持空正文。新预加载和 DirectModel 随同一不可变内核交付。
 - 该入口不接受可选目标、模型正文或 RT。Messages HTTPS 继续使用原进程、原账号与单次模型许可。
+- 官方 API 明确因策略暂不可用而拒绝发送的同一控制消息，可在原期限内等待官方重验；等待结束核对当前预留和取消。控制消息等待与独立失败通知见 [V2 启动首错与分层等待](../../orchestrator/backend/account-runtime-v3.md#v2-启动首错与分层等待)。成功路径直接继续，组织明确禁用沿官方判断收口。
+- `startup-https.cjs` 只为三个 GET 记录固定阶段 `request/permit/permit_ok/permit_denied/connect/connect_ok/connect_denied/response/error`、数值状态及耗时。私有 `flower-startup-https.json` 按当前控制 ID 关联预留。并行同路径请求全部结束且未收到 200/304 时才标记失败。日志排除头、凭据、代理密码和正文。
 - 新路径的策略错误和组织禁用沿原 CLI 启动首错通知分类，已确认提交前使用 `503 / tui_session_before_model` 收口，并保留受控策略原因。旧 GET 模式仍使用 `503 / tui_startup_policy`。旧查询的迟到失败只作用于原 claim。
 - 启动隧道仅接受 API 443、原进程、原预留和当前代理配置。启动许可保持模型步骤未认领；模型继续使用原逐次许可。默认 OAuth 目标 `platform.claude.com` 继续被 CLI 出口拒绝，实际 RT 交换归账号层。
 - 策略快速失败仅针对组织策略。账号资料和托管设置的回复原样交给 CLI，允许它自行处理可选的 403、404 和设置加载结果。它们不能变成代理 CONNECT 拒绝，否则官方启动会产生额外连接重试。
@@ -265,6 +268,9 @@ src/tlsfp/
 - 错误用法：通过允许任意 `api.anthropic.com:443` CONNECT 来解决启动。正确处理是使用固定 GET 控制通道，同时保留 Messages 许可。
 
 ### 6. Tests Required
+
+- `test_tui_control.py` 对两个实际 Mod 核对正常一次调用和零等待、策略等待后成功、取消/换轮/到期、明确禁用、普通传输错误与首错文件。
+- `verify_tui_startup_policy.py --policy-delay 6` 用固定 CLI 验证策略晚到后的单次模型提交；`test_tui_startup.py` 覆盖运行期唤醒与旧通知，原生 TLS 用例同时核对阶段脱敏。
 
 - `images/account/test_tui_direct.py`：启动前读取、进程与凭据鉴权、原代理、空 304、ETag、stdin 敏感参数、上游失败、真实组织禁用以及资料、设置的可选拒绝。
 - `test_tui_startup_https.py`：真实 TLS、查询参数、逐请求许可、304、可选拒绝、AT 轮换、模型借用拒绝、许可与 CONNECT 取消、代理换代和绑定替换；固定官方 293／321 内置运行时同时验证。

@@ -56,6 +56,13 @@ class ReceiptCheckpoints:
             db.execute("""CREATE TABLE IF NOT EXISTS consumed_receipt_recoveries (
                 actor TEXT NOT NULL, revision TEXT NOT NULL, request TEXT NOT NULL,
                 native_limit TEXT, expires REAL NOT NULL, PRIMARY KEY(actor,revision))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS receipt_recovery_attempts (
+                actor TEXT NOT NULL, revision TEXT NOT NULL, attempt TEXT NOT NULL,
+                request TEXT NOT NULL, state TEXT NOT NULL, prior_state TEXT NOT NULL,
+                expires REAL NOT NULL, PRIMARY KEY(actor,revision,attempt))""")
+            db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS receipt_recovery_active
+                ON receipt_recovery_attempts(actor,revision)
+                WHERE state IN ('prepared','submitted','unknown')""")
             self.db = db
         return self.db
 
@@ -73,6 +80,7 @@ class ReceiptCheckpoints:
             identity = digest(key)
             db.execute("DELETE FROM receipts WHERE expires <= ?", (now,))
             db.execute("DELETE FROM consumed_receipt_recoveries WHERE expires <= ?", (now,))
+            db.execute("DELETE FROM receipt_recovery_attempts WHERE expires <= ?", (now,))
             db.execute("DELETE FROM native_receipt_inputs WHERE actor NOT IN (SELECT actor FROM receipts)")
             db.execute("DELETE FROM cc_receipt_fork_scopes WHERE actor NOT IN (SELECT actor FROM receipts)")
             db.execute("DELETE FROM parked_receipts WHERE actor NOT IN (SELECT actor FROM receipts)")
@@ -119,7 +127,7 @@ class ReceiptCheckpoints:
         if row:
             if not for_fork and row[4] == "tool_started" and row[7] is None:
                 raise InputRejection("outstanding_tool")
-            if not for_fork and row[4] == "recovered":
+            if not for_fork and row[4] in ("recovered", "recovery_prepared"):
                 raise InputRejection("recovery_used")
             return row[0], row[1], json.loads(row[2]), row[3], row[5], json.loads(row[6]) if row[6] else None
         return None
@@ -199,29 +207,103 @@ class ReceiptCheckpoints:
         with self.lock:
             row = self._connect().execute("""SELECT i.native_limit FROM interrupted_tool_receipts i
                 JOIN receipts r ON r.actor=i.actor AND r.revision=i.revision
-                WHERE i.actor=? AND i.revision=? AND r.expires>? AND r.state='tool_started'""",
+                WHERE i.actor=? AND i.revision=? AND r.expires>? AND r.state IN ('tool_started','recovery_ready')""",
                 (digest(key), revision, time.time())).fetchone()
         return int(row[0]) if row and row[0] is not None else None
 
-    def submit(self, key, revision, request, recovered, *, recovery_preflight=False):
+    def submit(self, key, revision, request, recovered, *, recovery_preflight=False, attempt_id=None):
         """冻结实际回执参数并消费单次恢复许可。@param key 身份。@param revision 原声明修订。@param request 参数摘要。
-        @param recovered 是否消费已确认的恢复许可。@param recovery_preflight 是否预检恢复。@return 条件写入是否成功。
+        @param recovered 是否消费已确认的恢复许可。@param recovery_preflight 是否预检恢复。
+        @param attempt_id 当前预留身份，旧调用使用原请求摘要。@return 条件写入是否成功。
         """
         with self.lock, self._connect() as db:
-            recorded = db.execute("""UPDATE receipts SET request=?, state=CASE WHEN ? THEN 'recovered' ELSE state END
-                WHERE actor=? AND revision=? AND expires>? AND (request IS NULL OR request=?)
-                AND (state='open' OR (? AND state='tool_started' AND EXISTS (
-                    SELECT 1 FROM interrupted_tool_receipts i WHERE i.actor=receipts.actor AND i.revision=receipts.revision
-                )))""",
-                (request, recovered, digest(key), revision, time.time(), request,
-                 recovered or recovery_preflight)).rowcount == 1
-            if recorded and recovered:
-                # 下一工具组会替换 receipts；原修订的消费事实仍覆盖迟到的另一种响应表示。
-                db.execute("""INSERT OR IGNORE INTO consumed_receipt_recoveries
-                    SELECT r.actor,r.revision,r.request,i.native_limit,r.expires FROM receipts r
-                    LEFT JOIN interrupted_tool_receipts i ON i.actor=r.actor AND i.revision=r.revision
-                    WHERE r.actor=? AND r.revision=?""", (digest(key), revision))
-            return recorded
+            identity, now = digest(key), time.time()
+            if recovered or recovery_preflight:
+                attempt = attempt_id or request
+                row = db.execute("SELECT state,expires FROM receipts WHERE actor=? AND revision=? AND expires>?",
+                                 (identity, revision, now)).fetchone()
+                if row is None:
+                    return False
+                active = db.execute("""SELECT attempt,request,state FROM receipt_recovery_attempts
+                    WHERE actor=? AND revision=? AND state IN ('prepared','submitted','unknown')""",
+                    (identity, revision)).fetchone()
+                if active is not None:
+                    if active != (attempt, request, 'prepared'):
+                        return False
+                    if recovery_preflight:
+                        return True
+                prior = row[0]
+                recorded = db.execute("""UPDATE receipts SET request=?,state=?
+                    WHERE actor=? AND revision=? AND expires>? AND (request IS NULL OR request=?) AND state=?
+                    AND (state='open' OR (state='tool_started' AND EXISTS (
+                        SELECT 1 FROM interrupted_tool_receipts i WHERE i.actor=receipts.actor AND i.revision=receipts.revision
+                    )) OR (state='recovery_ready' AND EXISTS (
+                        SELECT 1 FROM receipt_recovery_attempts a WHERE a.actor=receipts.actor AND a.revision=receipts.revision
+                        AND a.state='failed'
+                    )) OR (state='recovery_prepared' AND EXISTS (
+                        SELECT 1 FROM receipt_recovery_attempts a WHERE a.actor=receipts.actor AND a.revision=receipts.revision
+                        AND a.attempt=? AND a.request=? AND a.state='prepared'
+                    )))""", (request, 'recovered' if recovered else 'recovery_prepared', identity, revision,
+                             now, request, prior, attempt, request)).rowcount == 1
+                if not recorded:
+                    return False
+                if active is None:
+                    db.execute("INSERT INTO receipt_recovery_attempts VALUES (?,?,?,?,?,?,?)",
+                               (identity, revision, attempt, request,
+                                'submitted' if recovered else 'prepared', prior, row[1]))
+                else:
+                    db.execute("UPDATE receipt_recovery_attempts SET state='submitted' "
+                               "WHERE actor=? AND revision=? AND attempt=?", (identity, revision, attempt))
+                if recovered:
+                    # 原修订的提交事实继续保留，每次尝试另外保存自己的收口结果。
+                    db.execute("""INSERT OR IGNORE INTO consumed_receipt_recoveries
+                        SELECT r.actor,r.revision,r.request,i.native_limit,r.expires FROM receipts r
+                        LEFT JOIN interrupted_tool_receipts i ON i.actor=r.actor AND i.revision=r.revision
+                        WHERE r.actor=? AND r.revision=?""", (identity, revision))
+                return True
+            return db.execute("""UPDATE receipts SET request=? WHERE actor=? AND revision=? AND expires>?
+                AND (request IS NULL OR request=?) AND state='open'""",
+                (request, identity, revision, now, request)).rowcount == 1
+
+    def recovery_available(self, key, revision):
+        """核对前次已确认失败的恢复是否已归还提交权。@param key 原身份。
+        @param revision 原工具修订。@return 是否允许新的恢复尝试。
+        """
+        with self.lock:
+            row = self._connect().execute("""SELECT 1 FROM receipts r WHERE actor=? AND revision=?
+                AND expires>? AND state='recovery_ready' AND EXISTS (
+                    SELECT 1 FROM receipt_recovery_attempts a WHERE a.actor=r.actor AND a.revision=r.revision AND a.state='failed'
+                ) AND NOT EXISTS (
+                    SELECT 1 FROM receipt_recovery_attempts a WHERE a.actor=r.actor AND a.revision=r.revision
+                    AND a.state IN ('prepared','submitted','unknown')
+                )""", (digest(key), revision, time.time())).fetchone()
+        return row is not None
+
+    def finish_recovery(self, key, revision, attempt, request, *, unsubmitted=False, retryable=False, completed=False):
+        """按原进程退出证明收口指定恢复。@param key 原身份。@param revision 原修订。
+        @param attempt 原预留。@param request 原请求摘要。@param unsubmitted 是否确定未提交。
+        @param retryable 是否已确认中断且工具边界可恢复。@param completed 是否成功完成。@return 是否记录。
+        """
+        with self.lock, self._connect() as db:
+            identity = digest(key)
+            row = db.execute("SELECT state,prior_state FROM receipt_recovery_attempts "
+                             "WHERE actor=? AND revision=? AND attempt=? AND request=?",
+                             (identity, revision, attempt, request)).fetchone()
+            if row is None or row[0] not in ('prepared','submitted'):
+                return False
+            released = row[0] == 'prepared' and unsubmitted
+            failed = row[0] == 'submitted' and retryable and not completed
+            state = 'released' if released else 'failed' if failed else 'complete' if completed else 'unknown'
+            if db.execute("UPDATE receipt_recovery_attempts SET state=? "
+                          "WHERE actor=? AND revision=? AND attempt=? AND state=?",
+                          (state, identity, revision, attempt, row[0])).rowcount != 1:
+                return False
+            if released or failed:
+                # 条件写入只恢复原修订；迟到终态不能覆盖下一工具组。
+                db.execute("""UPDATE receipts SET state=? WHERE actor=? AND revision=? AND request=? AND state=?""",
+                           (row[1] if released else 'recovery_ready', identity, revision, request,
+                            'recovery_prepared' if released else 'recovered'))
+            return True
 
     def consumed_recovery(self, key, revision):
         """读取已消费原修订的请求。@param key 原 actor。@param revision 原工具组修订。

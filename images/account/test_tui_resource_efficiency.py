@@ -7,11 +7,11 @@ from tempfile import TemporaryDirectory
 from threading import Condition, Event
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from runtime_files import atomic_text
 from tui_direct import DirectModel
-from tui_messages import history_digest
+from tui_messages import history_and_prefix_digest, history_digest
 from tui_session import SessionDriver, _Actor, _Reserved
 
 
@@ -19,7 +19,7 @@ class ResourceEfficiencyTests(TestCase):
     """覆盖合法大输入、Unicode、旧内部调用及终态消费者的兼容。"""
 
     def test_history_digest_matches_existing_canonical_bytes_and_keeps_input(self):
-        """逐消息编码保持旧规范化摘要，嵌套缓存标记和扩展字段参与归属。@return 无。"""
+        """大消息保持旧规范化摘要，嵌套缓存标记和扩展字段参与归属。@return 无。"""
         for size in (0, 1, 9, 257):
             with self.subTest(size=size):
                 messages = [{
@@ -42,6 +42,50 @@ class ResourceEfficiencyTests(TestCase):
                 self.assertEqual(json.dumps(messages, ensure_ascii=False), original)
         self.assertEqual(history_digest([{"role": "user", "content": "中文😀"}]),
                          history_digest([{"role": "user", "content": [{"type": "text", "text": "中文😀"}]}]))
+
+    def test_short_batches_and_receipt_prefix_write_canonical_bytes(self):
+        """对照普通、批次边界与混合历史原字节，并核对同一遍计算的前缀。@return 无。"""
+        short_text = "消息😀\n\\\"" * 9
+        history = [
+            {"role": "user", "content": short_text} if index % 2 else
+            {"role": "assistant", "content": [{"type": "text", "text": short_text + str(index)}]}
+            for index in range(128)
+        ]
+        history.insert(32, {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "tool-mixed",
+                 "content": [{"type": "image",
+                              "source": {"type": "base64", "media_type": "image/png", "data": "aGVsbG8="},
+                              "cache_control": {"type": "ephemeral"}}]},
+                {"type": "text", "text": "长\x00😀\n" * 10000, "cache_control": {"type": "ephemeral"}},
+            ],
+            "extension": {"float": 1e30, "negative_zero": -0.0, "escaped": "\t\""},
+        })
+        canonical = []
+        for row in history:
+            blocks = row["content"]
+            if isinstance(blocks, str):
+                blocks = [{"type": "text", "text": blocks}]
+            canonical.append({**row, "content": [
+                {key: value for key, value in block.items() if key != "cache_control"} for block in blocks
+            ]})
+
+        def encode(rows):
+            return json.dumps(rows, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+
+        original = encode(history)
+        recorded = Mock(wraps=sha256(b"["))
+        with patch("tui_messages.hashlib.sha256", return_value=recorded):
+            actual = history_digest(history)
+        actual_bytes = b"[" + b"".join(bytes(call.args[0]) for call in recorded.update.call_args_list)
+        self.assertEqual(actual_bytes, encode(canonical))
+        self.assertEqual(actual, sha256(actual_bytes).hexdigest())
+        for end in (0, 1, 31, 32, 33, 34, 64, -1, len(history), len(history) + 1):
+            with self.subTest(end=end):
+                self.assertEqual(history_and_prefix_digest(history, end),
+                                 (actual, sha256(encode(canonical[:end])).hexdigest()))
+        self.assertEqual(encode(history), original)
 
     def test_preencoded_replies_keep_legacy_objects_and_unicode_chunk_positions(self):
         """HTTP 路径复用编码，旧对象调用和大回执的字符位置保持原协议。@return 无。"""

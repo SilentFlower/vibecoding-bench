@@ -3021,6 +3021,19 @@ impl GatewayService {
                 }
                 let codings = response_content_codings(response.headers());
                 let status = response.status().as_u16();
+                if let Some(partial) = response
+                    .extensions()
+                    .get::<runtime_transport::TuiPartialUsage>()
+                {
+                    let mut capture = UsageCapture::new(
+                        self.usage_store.clone(),
+                        account.id,
+                        &body_map,
+                        usage_started_at,
+                    );
+                    capture.observe_partial_usage(&partial.0);
+                    capture.finish(false);
+                }
                 let mut usage = response.status().is_success().then(|| {
                     let mut capture = UsageCapture::new(
                         self.usage_store.clone(),
@@ -3765,6 +3778,9 @@ impl GatewayService {
                 );
             }
         }
+        let partial_usage = (!fixture)
+            .then(|| runtime_transport::TuiPartialUsage::from_response(&response))
+            .flatten();
         let mut response =
             runtime_transport::tui_public_response(response, (!fixture).then_some(account.id))
                 .await
@@ -3773,6 +3789,9 @@ impl GatewayService {
                         trace.transport_error();
                     }
                 })?;
+        if let Some(usage) = &partial_usage {
+            response.extensions_mut().insert(usage.clone());
+        }
         let refusal_projection = response
             .extensions_mut()
             .remove::<RefusalProjectionFailure>()
@@ -3847,6 +3866,9 @@ impl GatewayService {
                     attempt.ignore_opening_usage();
                 }
                 attempt.tui_capture(attempt_id, capture_state);
+                if let Some(usage) = &partial_usage {
+                    attempt.tui_partial_usage(&usage.0);
+                }
                 attempt.commit_native(started);
                 if !submission_unknown && refusal_projection.is_none() {
                     attempt.headers(

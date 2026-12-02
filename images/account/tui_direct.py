@@ -46,8 +46,8 @@ def _proxy(url):
                        unquote(target.password or ''))
 
 
-def _cli_peer(actor, http):
-    if http.client_address[0] != '127.0.0.1' or actor.process is None:
+def _cli_peer(process, http):
+    if http.client_address[0] != '127.0.0.1' or process is None:
         return False
     source = f'0100007F:{http.client_address[1]:04X}'
     destination = f'0100007F:{http.server.server_port:04X}'
@@ -56,7 +56,7 @@ def _cli_peer(actor, http):
         matches = [row[9] for row in rows if row[1:4] == [source, destination, '01']]
         if len(matches) == 1:
             expected = Path(f'socket:[{matches[0]}]')
-            for descriptor in Path(f'/proc/{actor.process.pid}/fd').iterdir():
+            for descriptor in Path(f'/proc/{process.pid}/fd').iterdir():
                 with suppress(FileNotFoundError):
                     if descriptor.readlink() == expected:
                         return True
@@ -422,15 +422,20 @@ class DirectModel:
             end = min(len(self.history_text), offset + 256 * 1024)
             return {'part': self.history_text[offset:end], 'next': end if end < len(self.history_text) else None}
 
-    def _startup_claim(self, http):
+    def _check_startup_claim(self, process, handle, token):
         actor = self.actor
-        handle = actor.claim
         now = time_ns() // 1_000_000
-        if (not _cli_peer(actor, http) or actor.dead.is_set() or not actor.oauth_file
-                or handle is None or not handle.account_token or not handle.expires_at
-                or handle.expires_at <= now or handle.reservation['deadline_unix_ms'] <= now):
+        if (process is None or actor.process is not process or actor.dead.is_set() or not actor.oauth_file
+                or handle is None or actor.claim is not handle or not token or handle.account_token != token
+                or not handle.expires_at or handle.expires_at <= now or handle.reservation['deadline_unix_ms'] <= now
+                or process.poll() is not None):
             raise DirectRejected('官方启动连接的原预留已结束')
-        return handle
+
+    def _startup_claim(self):
+        process, handle = self.actor.process, self.actor.claim
+        token = handle.account_token if handle is not None else None
+        self._check_startup_claim(process, handle, token)
+        return process, handle, token
 
     def connect(self, http):
         """沿原进程的启动读取或已花费模型许可建立账号代理隧道。@param http 当前 CONNECT。@return 无。"""
@@ -438,18 +443,30 @@ class DirectModel:
         http.close_connection = True
         supplied = http.headers.get('Proxy-Authorization')
         if supplied is not None:
-            with actor.changed:
-                try:
+            try:
+                with actor.changed:
                     if (http.path != f'{MODEL_HOST}:443' or not supplied.isascii()
                             or not hmac.compare_digest(supplied, 'Bearer ' + self.startup_bearer)):
                         raise DirectRejected('官方启动隧道不属于当前进程')
-                    handle = self._startup_claim(http)
-                    proxy = _proxy(actor.driver.launcher.direct_proxy(handle.reservation))
-                    if proxy != self.startup_proxy:
-                        raise DirectRejected('官方启动代理配置已更新，请重新取得许可')
-                except ValueError:
-                    http.send_error(403)
-                    return
+                    process, handle, token = self._startup_claim()
+                # CONNECT 有自己的源 socket，必须独立核验。配置读取期间允许取消和换票。
+                if not _cli_peer(process, http):
+                    raise DirectRejected('官方启动隧道不属于当前进程')
+                while True:
+                    url, current_config = actor.driver.launcher.startup_proxy(handle.reservation)
+                    proxy = _proxy(url)
+                    with actor.changed:
+                        self._check_startup_claim(process, handle, token)
+                        if not hmac.compare_digest(supplied, 'Bearer ' + self.startup_bearer):
+                            raise DirectRejected('官方启动代理配置已更新，请重新取得许可')
+                        if not current_config():
+                            continue
+                        if proxy != self.startup_proxy:
+                            raise DirectRejected('官方启动代理配置已更新，请重新取得许可')
+                        break
+            except (OSError, ValueError):
+                http.send_error(403)
+                return
             try:
                 asyncio.run(_relay(http, proxy))
             except (OSError, RelayError, asyncio.IncompleteReadError):
@@ -459,7 +476,7 @@ class DirectModel:
             try:
                 step, _ = self._current(sending=True)
                 if (http.path != f'{MODEL_HOST}:443' or step is not self.step or not step.claimed
-                        or self.tunnel_open or self.tunnel_step is step or not _cli_peer(actor, http)):
+                        or self.tunnel_open or self.tunnel_step is step or not _cli_peer(actor.process, http)):
                     raise DirectRejected('直发隧道不属于原模型请求')
                 proxy = self.proxy
                 self.tunnel_open, self.tunnel_step = True, step
@@ -486,30 +503,38 @@ class DirectModel:
         critical = target == POLICY_PATH
         supplied = http.headers.get('X-Flower-Policy-Bearer', '')
         authorization = http.headers.get('Authorization', '')
-        with actor.changed:
-            try:
-                handle = self._startup_claim(http)
-            except ValueError:
-                http.send_error(403)
-                return
-            if (not supplied.isascii() or not hmac.compare_digest(supplied, self.bearer)
-                    or not authorization.isascii()
-                    or not hmac.compare_digest(authorization, 'Bearer ' + handle.account_token)):
-                http.send_error(403)
-                return
-            token = handle.account_token
+        try:
+            with actor.changed:
+                process, handle, token = self._startup_claim()
+                if (not supplied.isascii() or not hmac.compare_digest(supplied, self.bearer)
+                        or not authorization.isascii() or not hmac.compare_digest(authorization, 'Bearer ' + token)):
+                    raise DirectRejected('官方启动读取缺少当前凭据')
+                observed_bearer = self.startup_bearer
+            # 同一 GET 只扫描这次连接。用这份归属证明前仍须核对原进程、预留和凭据。
+            if not _cli_peer(process, http):
+                raise DirectRejected('官方启动读取不属于当前进程')
+        except ValueError:
+            http.send_error(403)
+            return
+        permit = http.headers.get('X-Flower-Startup-Permit') == '1'
         failure = None
         try:
-            proxy = actor.driver.launcher.direct_proxy(handle.reservation)
-            configured_proxy = _proxy(proxy)
-            if http.headers.get('X-Flower-Startup-Permit') == '1':
+            while True:
+                proxy, current_config = actor.driver.launcher.startup_proxy(handle.reservation)
+                configured_proxy = _proxy(proxy)
                 with actor.changed:
-                    if self._startup_claim(http) is not handle or handle.account_token != token:
-                        raise DirectRejected('官方启动读取所属预留已结束')
-                    if self.startup_proxy != configured_proxy:
+                    self._check_startup_claim(process, handle, token)
+                    if (not current_config() or
+                            (self.startup_bearer != observed_bearer and self.startup_proxy != configured_proxy)):
+                        # 并发许可已经安装不同代次。先重新读配置，避免较早的读取覆盖新代理。
+                        observed_bearer = self.startup_bearer
+                        continue
+                    if permit and self.startup_proxy != configured_proxy:
                         self.startup_proxy = configured_proxy
                         self.startup_bearer = token_urlsafe(32)
                     bearer = self.startup_bearer
+                    break
+            if permit:
                 # 新预加载只领取本机隧道许可，真实 HTTPS 和响应由原 CLI 自行持有。
                 body = encode({'tunnel_bearer': bearer})
                 http.send_response(200)
@@ -520,10 +545,7 @@ class DirectModel:
                 return
             status, headers, body = _policy_response(proxy, list(http.headers.items()), path=target)
             with actor.changed:
-                now = time_ns() // 1_000_000
-                if (actor.claim is not handle or actor.dead.is_set() or handle.account_token != token
-                        or handle.expires_at <= now or handle.reservation['deadline_unix_ms'] <= now):
-                    raise DirectRejected('组织策略查询所属预留已结束')
+                self._check_startup_claim(process, handle, token)
             if critical and status not in (200, 304):
                 failure = f'官方组织策略查询返回 HTTP {status}'
             elif critical and status == 200:
@@ -549,7 +571,7 @@ class DirectModel:
         finally:
             if failure is not None:
                 with actor.changed:
-                    if actor.claim is handle:
+                    if actor.claim is handle and actor.process is process and handle.account_token == token:
                         before_send = actor.step is None or not actor.step.claimed
                         actor.abort(ModelResponseError(503 if before_send else 502, encode({'type': 'error', 'error': {
                             'type': 'api_error', 'message': failure,

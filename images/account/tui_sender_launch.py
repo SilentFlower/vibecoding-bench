@@ -1,6 +1,6 @@
 """从 sender 的受管安装和原生工作区启动同容器交互式 Claude Code。"""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager, suppress
 from ctypes import CDLL, c_int, c_ushort
 from datetime import datetime, timezone
@@ -235,8 +235,12 @@ def direct_model_enabled() -> bool:
     return os.environ.get("V3_TUI_DIRECT") == "1"
 
 
+def _sender_config_path():
+    return Path(os.environ.get("V3_SENDER_CONFIG", "/run/v3/sender.json"))
+
+
 def _sender_config():
-    return json.loads(Path(os.environ.get("V3_SENDER_CONFIG", "/run/v3/sender.json")).read_bytes())
+    return json.loads(_sender_config_path().read_bytes())
 
 
 def _check_direct_policy(config):
@@ -252,8 +256,7 @@ def _check_direct_policy(config):
         raise ValueError("账号直发缺少同发行的管理员 Mod")
 
 
-def _bound_sender(reservation: dict) -> tuple[dict, dict]:
-    config = _sender_config()
+def _bound_sender(reservation: dict, config: dict) -> tuple[dict, dict]:
     binding = config["binding"]
     identity = {name: reservation[name] for name in ("account_id", "environment_id", "generation")}
     if any(binding[name] != value for name, value in identity.items()) or config.get("allowed_origin") != ACCOUNT_ORIGIN:
@@ -261,13 +264,34 @@ def _bound_sender(reservation: dict) -> tuple[dict, dict]:
     return config, identity
 
 
-def direct_proxy(reservation: dict) -> str:
-    """取本轮已校验账号的冻结代理配置。@param reservation 同轮预留。@return 账号代理 URL。"""
-    config, _ = _bound_sender(reservation)
+def _direct_proxy(config):
     if not direct_model_enabled():
         raise ValueError("当前账号环境缺少直发能力")
     _check_direct_policy(config)
     return config["proxy_url"]
+
+
+def direct_proxy(reservation: dict) -> str:
+    """取本轮已校验账号的冻结代理配置。@param reservation 同轮预留。@return 账号代理 URL。"""
+    config, _ = _bound_sender(reservation, _sender_config())
+    return _direct_proxy(config)
+
+
+def _config_identity(info):
+    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns
+
+
+def startup_proxy(reservation: dict) -> tuple[str, Callable[[], bool]]:
+    """读取本轮启动代理及配置身份。@param reservation 同轮预留。
+    @return 账号代理 URL 和检查配置仍为原版本的函数。
+    """
+    path = _sender_config_path()
+    with path.open("rb") as source:
+        identity = _config_identity(os.fstat(source.fileno()))
+        config, _ = _bound_sender(reservation, json.load(source))
+    proxy = _direct_proxy(config)
+    # 使用点只核对元数据。编排原子换掉配置时，读取旧 inode 的线程须重新取配置。
+    return proxy, lambda: _config_identity(path.stat()) == identity
 
 
 class _ObservedHTTPConnection(HTTPConnection):
@@ -570,7 +594,7 @@ def launch_session(
     if managed_oauth_enabled():
         if not oauth_file:
             raise ValueError("Claude 托管策略需要本轮的完整账号凭据")
-        config, _ = _bound_sender(reservation)
+        config, _ = _bound_sender(reservation, _sender_config())
         if not direct_model_enabled():
             raise ValueError("受管账号需要已授权的 CLI 直发")
         _check_direct_policy(config)

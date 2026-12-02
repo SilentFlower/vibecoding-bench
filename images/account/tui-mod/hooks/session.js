@@ -1,20 +1,59 @@
 // 绑定文件由发送器在本次会话专属目录生成，服务端地址和授权均不取自 Messages。
-import { endpoint, bearer, direct, startupFailurePath } from './binding.js'
+import { endpoint, bearer, direct, startupFailurePath, controlPath, failurePath, startupTracePath } from './binding.js'
 
-async function post($, action, value = {}) {
-  const response = await $.http.fetch(endpoint + '/' + action, {
+async function controlScope($) {
+  return JSON.parse(await $.fs.read(controlPath))
+}
+
+async function reportFailure($, scope, action, error) {
+  if (!scope) return
+  try {
+    let prior
+    try { prior = JSON.parse(await $.fs.read(failurePath)) } catch {}
+    if (prior?.id === scope.id) return
+    // 通知保留捕获时的预留，迟到错误由监护按该归属处理。
+    await $.fs.write(failurePath, JSON.stringify({id:scope.id, at:Date.now(), action, error:String(error)}))
+  } catch {}
+}
+
+async function controlFetch($, scope, url, init) {
+  for (;;) {
+    try { return await $.http.fetch(url, init) }
+    catch (error) {
+      if (!String(error).includes("Couldn't verify your organization's policy")) throw error
+      if (!scope) throw error
+      const current = await controlScope($)
+      if (current.id !== scope.id || current.cancelled || Date.now() >= current.deadline_unix_ms) throw error
+      let trace
+      try { trace = JSON.parse(await $.fs.read(startupTracePath))['/policy-limits'] } catch {}
+      if (trace?.id === scope.id && trace.failed) throw error
+      // 只在官方明确拒绝发送前让出调度；下一次调用仍由官方策略判定。
+      await new Promise(resolve => setTimeout(resolve, Math.min(100, current.deadline_unix_ms - Date.now())))
+      const resumed = await controlScope($)
+      if (resumed.id !== scope.id || resumed.cancelled || Date.now() >= resumed.deadline_unix_ms) throw error
+    }
+  }
+}
+
+async function post($, scope, action, value = {}) {
+  let response
+  try { response = await controlFetch($, scope, endpoint + '/' + action, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + bearer },
     body: JSON.stringify(value),
   })
-  if (!response.ok) throw new Error('发送器已结束本次会话')
+    if (!response.ok) throw new Error('发送器已结束本次会话')
+  } catch (error) {
+    await reportFailure($, scope, action, error)
+    throw error
+  }
   const reply = JSON.parse(response.text)
   if (typeof reply.reply !== 'string') return reply
   // 大历史和图像回执沿同一回调分段读取，完整参数仍只应用一次。
   const parts = [reply.part]
   let offset = reply.next
   while (Number.isSafeInteger(offset)) {
-    const more = await post($, 'reply', { reply: reply.reply, offset })
+    const more = await post($, scope, 'reply', { reply: reply.reply, offset })
     parts.push(more.part)
     offset = more.next
   }
@@ -25,10 +64,12 @@ async function post($, action, value = {}) {
 export function register(on) {
   let pendingBlocks = null
   let directStep = null
+  let stepScope = null
   on('session.start', async ($, e, next) => {
     try {
+      const scope = await controlScope($)
       const result = await next(e)
-      await post($, 'ready')
+      await post($, scope, 'ready')
       return result
     } catch (error) {
       // 启动回调本身失联时，独立文件仍可唤醒监护线程。
@@ -38,7 +79,8 @@ export function register(on) {
   })
   on('prompt.submit', async ($, e, next) => {
     // 终端只输入发送器产生的固定标记。客户文本到达这里时已经越过终端命令解析。
-    const { prompt, guard, blocks, media } = await post($, 'prompt', { marker: e.text })
+    const scope = await controlScope($)
+    const { prompt, guard, blocks, media } = await post($, scope, 'prompt', { marker: e.text })
     if (blocks) pendingBlocks = { marker: prompt, blocks, media }
     return next({ ...e, text: prompt, context: [...(e.context ?? []), guard] })
   }).catch(() => ({ drop: '交互请求归属已失效' }))
@@ -63,15 +105,17 @@ export function register(on) {
   on('session.append', { door: 'response' }, async ($, e, next) => {
     if (direct && directStep && !e.agentId && e.message.role === 'assistant') {
       const blocks = e.message.content.filter(b => ['thinking', 'redacted_thinking'].includes(b.type))
-      if (blocks.length) await post($, 'direct-signed', { ...directStep, blocks })
+      if (blocks.length) await post($, directStep.scope, 'direct-signed', { turn:directStep.turn, step:directStep.step, blocks })
     }
     return next(e)
   })
 
   on('turn.step', async function* ($, e, next) {
     if (e.agentId) throw new Error('当前会话不接受子代理回合')
-    const { modelOptions, modelBetas } = await post($, 'begin', { turn: e.turnId, step: e.index, model: e.model })
-    if (direct) directStep = { turn: e.turnId, step: e.index }
+    const scope = await controlScope($)
+    stepScope = {turn:e.turnId, step:e.index, scope}
+    const { modelOptions, modelBetas } = await post($, scope, 'begin', { turn: e.turnId, step: e.index, model: e.model })
+    if (direct) directStep = { turn: e.turnId, step: e.index, scope }
     // 提供方参数由引擎在组装时读取。下一步须用本轮原回执的参数，不能继承上一步的选择。
     let originalOptions, originalBetas, repairedOptions = false
     try {
@@ -90,13 +134,13 @@ export function register(on) {
       let stream = next(e), retrying = false
       async function retryHistory() {
         if (!direct || retrying) return false
-        const repair = await post($, 'repair-history', directStep)
+        const repair = await post($, scope, 'repair-history', {turn:directStep.turn, step:directStep.step})
         let messages = repair.messages
         if (typeof repair.part === 'string') {
           const parts = [repair.part]
           let offset = repair.next
           while (Number.isSafeInteger(offset)) {
-            const more = await post($, 'repair-history', {...directStep, offset})
+            const more = await post($, scope, 'repair-history', {turn:directStep.turn, step:directStep.step, offset})
             if (typeof more.part !== 'string' || (more.next !== null && more.next <= offset)) throw new Error('修复历史分段无效')
             parts.push(more.part)
             offset = more.next
@@ -124,7 +168,7 @@ export function register(on) {
         catch (error) { if (await retryHistory()) continue; throw error }
         if (item.done) {
           const response = item.value
-          const ended = await post($, 'end', { turn: e.turnId, step: e.index, reason: response.stopReason,
+          const ended = await post($, scope, 'end', { turn: e.turnId, step: e.index, reason: response.stopReason,
             ...(direct ? { answer: response.answer, stopSequence: response.stopSequence } : {}),
             usage: response.usage, serverTools: response.serverToolUses?.length ?? 0 })
           if (ended?.repair && await retryHistory()) continue
@@ -134,7 +178,7 @@ export function register(on) {
         }
         const chunk = item.value
         if (direct && ['text', 'tool', 'input', 'thinking', 'stop'].includes(chunk.kind)) {
-          const observed = await post($, 'direct-chunk', { ...directStep, chunk })
+          const observed = await post($, scope, 'direct-chunk', { turn:directStep.turn, step:directStep.step, chunk })
           if (observed?.repair) {
             await stream.return()
             if (await retryHistory()) continue
@@ -155,13 +199,18 @@ export function register(on) {
     }
   }).catch(async function* ($, e) {
     // 失败前如已提交，这里绝不再调用 next() 触发第二个模型请求。
-    try { await post($, 'failed') } catch (_) {}
+    const scope = stepScope?.turn === e.turnId && stepScope?.step === e.index ? stepScope.scope : null
+    await reportFailure($, scope, 'turn.step', new Error('原生模型步骤失败'))
+    try { await post($, scope, 'failed') } catch (_) {}
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: null, usage: null }
   })
 
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
-    if (!e.agentId) await post($, 'complete', { turn: e.turnId, aborted: e.isAborted })
+    if (!e.agentId) {
+      const scope = stepScope?.turn === e.turnId ? stepScope.scope : await controlScope($)
+      await post($, scope, 'complete', { turn: e.turnId, aborted: e.isAborted })
+    }
     return result
   })
 
@@ -172,9 +221,9 @@ export function register(on) {
     .catch(() => ({ decision: 'deny' }))
   on('session.append', { door: 'tool-result' }, async ($, e, next) => {
     const ids = e.message.content.filter(b => b.type === 'tool_result').map(b => b.tool_use_id)
-    let reply = await post($, 'results', { ids })
+    let reply = await post($, await controlScope($), 'results', { ids })
     while (reply.pending) {
-      reply = await post($, 'results', { ids, ticket: reply.pending })
+      reply = await post($, await controlScope($), 'results', { ids, ticket: reply.pending })
     }
     const { results } = reply
     const content = e.message.content.map(b => {

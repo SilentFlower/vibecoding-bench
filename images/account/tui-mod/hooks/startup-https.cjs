@@ -2,7 +2,7 @@
 const http = require('node:http')
 const https = require('node:https')
 const net = require('node:net')
-const { readFileSync } = require('node:fs')
+const { readFileSync, writeFileSync, renameSync, unlinkSync } = require('node:fs')
 const { urlToHttpOptions } = require('node:url')
 
 const origin = 'https://api.anthropic.com'
@@ -11,6 +11,42 @@ const reads = new Map([
   ['/api/oauth/profile', '/oauth-profile'],
   ['/api/claude_code/settings', '/managed-settings'],
 ])
+const startupContext = Symbol('flowerStartupContext')
+let startupSerial = 0
+
+/** 保存启动读取的阶段元数据。@param req 原请求。@param stage 当前阶段。
+ * @param fields 受控状态字段。@return 无。
+ */
+function observe(req, stage, fields = {}) {
+  const context = req[startupContext]
+  const path = context?.binding.startupTracePath
+  if (!path) return
+  const group = context.group
+  if (context.registry.get(context.path) !== group) return
+  if (fields.failed) group.failed = true
+  if (stage === 'response' && (fields.status === 200 || fields.status === 304)) group.succeeded = true
+  if ((stage === 'response' || stage === 'error') && !context.settled) {
+    context.settled = true
+    group.pending--
+  }
+  const temporary = path + '.' + process.pid + '.' + context.serial + '.tmp'
+  try {
+    let records = {}
+    try { records = JSON.parse(readFileSync(path, 'utf8')) } catch {}
+    const previous = records[context.path]
+    const prior = previous?.serial === context.serial ? previous : {}
+    const elapsed = Date.now() - context.startedAt
+    records[context.path] = {...prior, id:context.scope?.id, reservation_id:context.scope?.reservation_id,
+      started_at:context.startedAt, serial:context.serial, at:Date.now(), stage, duration_ms:elapsed,
+      timings_ms:{...prior.timings_ms, [stage]:elapsed}, ...fields,
+      pending:group.pending, failed:group.pending === 0 && group.failed && !group.succeeded}
+    // 只保存三个固定 GET 的状态，原请求头、凭据和正文始终留在原客户端。
+    writeFileSync(temporary, JSON.stringify(records), {mode:0o600, flag:'wx'})
+    renameSync(temporary, path)
+  } catch {} finally {
+    try { unlinkSync(temporary) } catch {}
+  }
+}
 
 /** 为本会话的官方启动 GET 管理 HTTPS 连接。@param binding 本机绑定。
  * @param options 原客户端的连接选项。@return 独立启动 Agent。
@@ -51,6 +87,7 @@ class StartupAgent extends https.Agent {
         return
       }
       const endpoint = new URL(this.binding.endpoint)
+      observe(req, 'permit')
       permit = http.request({
         hostname: endpoint.hostname, port: endpoint.port, path: localPath, method: 'GET', agent: false,
         headers: {
@@ -65,7 +102,11 @@ class StartupAgent extends https.Agent {
         response.on('end', () => {
           if (settled) return
           try {
-            if (response.statusCode !== 200) throw new Error('官方启动读取未取得账号许可')
+            if (response.statusCode !== 200) {
+              observe(req, 'permit_denied', {failed:true, permit_status:response.statusCode})
+              throw new Error('官方启动读取未取得账号许可')
+            }
+            observe(req, 'permit_ok', {permit_status:response.statusCode})
             const value = JSON.parse(Buffer.concat(parts).toString())
             if (typeof value.tunnel_bearer !== 'string') throw new Error('官方启动连接缺少本机许可')
             if (this.tunnelBearer && this.tunnelBearer !== value.tunnel_bearer) {
@@ -105,6 +146,7 @@ class StartupAgent extends https.Agent {
     const endpoint = new URL(this.binding.endpoint)
     const socket = net.connect({ host: endpoint.hostname, port: Number(endpoint.port) })
     const { flowerStartupRequest: request, ...connectionOptions } = options
+    observe(request, 'connect')
     const destroy = request.destroy
     let replied = false
     let buffered = Buffer.alloc(0)
@@ -136,6 +178,8 @@ class StartupAgent extends https.Agent {
       const end = buffered.indexOf('\r\n\r\n')
       if (end < 0) return
       if (!/^HTTP\/1\.[01] 200(?: |\r\n)/.test(buffered.subarray(0, end + 2).toString('latin1'))) {
+        const status = /^HTTP\/1\.[01] (\d{3})/.exec(buffered.subarray(0, end + 2).toString('latin1'))
+        observe(request, 'connect_denied', {failed:true, connect_status:status ? Number(status[1]) : null})
         fail(new Error('账号代理拒绝官方启动连接'))
         return
       }
@@ -143,6 +187,7 @@ class StartupAgent extends https.Agent {
       socket.off('error', fail)
       socket.off('close', closed)
       const tail = buffered.subarray(end + 4)
+      observe(request, 'connect_ok', {connect_status:200})
       if (tail.length) socket.unshift(tail)
       try {
         // TLS 连接可能长期复用，握手期的原请求引用在交接后退出连接选项。
@@ -162,6 +207,7 @@ class StartupAgent extends https.Agent {
 function installStartupHTTPS(bindingPath) {
   const original = https.request
   const agents = new WeakMap()
+  const registry = new Map()
   https.request = function(input, options, callback) {
     const extra = options && typeof options === 'object' ? options : {}
     const target = typeof input === 'string' || input instanceof URL
@@ -185,8 +231,28 @@ function installStartupHTTPS(bindingPath) {
       if (target.agent !== false) agents.set(previous, agent)
     }
     // 请求头与原路径直接进入原客户端。私有授权仅在本机 GET 和 CONNECT 中使用。
-    return original.call(this, { ...target, agent, createConnection: undefined },
+    const request = original.call(this, { ...target, agent, createConnection: undefined },
       typeof options === 'function' ? options : callback)
+    let scope
+    if (binding.controlPath) {
+      try { scope = JSON.parse(readFileSync(binding.controlPath, 'utf8')) } catch {}
+    }
+    const path = reads.get(pathname)
+    let group = registry.get(path)
+    if (!group || group.id !== scope?.id || group.pending === 0) {
+      group = {id:scope?.id, pending:0, failed:false, succeeded:false}
+      registry.set(path, group)
+    }
+    group.pending++
+    request[startupContext] = {binding, scope, path, group, registry, serial:++startupSerial, startedAt:Date.now()}
+    observe(request, 'request')
+    request.once('response', response => observe(request, 'response', {
+      status:response.statusCode, failed:response.statusCode >= 400,
+    }))
+    request.once('error', error => observe(request, 'error', {failed:true,
+      error_code:typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(error.code) ? error.code : 'local_error',
+    }))
+    return request
   }
 }
 

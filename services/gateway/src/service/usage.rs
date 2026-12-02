@@ -276,6 +276,14 @@ impl UsageCapture {
         }
     }
 
+    /// 合并同一次响应在投影前已观察到的计数。@param usage 可信数值摘要。@return 保留不完整终态。
+    pub(super) fn observe_partial_usage(&mut self, usage: &Value) {
+        if let Some(parser) = self.decoder.sink_mut() {
+            parser.observe_value(&serde_json::json!({"usage": usage}));
+            parser.record.partial = true;
+        }
+    }
+
     /// 标记采样超限，不把缺失数据记成精确零费用。
     /// @return 无返回值。
     pub fn mark_partial(&mut self) {
@@ -822,6 +830,19 @@ mod tests {
             &json!({"model":"claude-sonnet-5"}),
             Utc::now(),
         )
+    }
+
+    #[test]
+    fn partial_usage_before_projection_preserves_known_and_unknown_counts() {
+        let mut capture = UsageCapture::observer(&json!({}));
+        capture.observe_partial_usage(&json!({"input_tokens":37,"cache_read_input_tokens":100}));
+        capture.observe(br#"{"type":"error","error":{"type":"api_error"}}"#);
+        let observed = capture.observation(true);
+        assert_eq!(observed.tokens[0], Some(37));
+        assert_eq!(observed.tokens[1], None);
+        assert_eq!(observed.tokens[2], Some(100));
+        assert!(observed.partial);
+        assert!(observed.first_output_at.is_none());
     }
 
     /// 已完成和待拼接声明共用预算，失效后整组丢弃且后续事件不会重新开始收集。

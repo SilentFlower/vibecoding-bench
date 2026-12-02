@@ -119,6 +119,10 @@ def _model_head(handle, status, content_type):
             fields["instruction_location"] = instruction_location
         if content_type == "text/event-stream" and getattr(handle, "opening_usage_placeholder", False) is True:
             fields["opening_usage_placeholder"] = True
+    if status != 200 and (usage := getattr(handle, "partial_usage", None)) is not None:
+        fields["partial_usage"] = usage
+        fields["body_source"] = "interactive_cli"
+        fields["session_origin"] = handle.session_origin
     return fields
 
 

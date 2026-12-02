@@ -9,6 +9,7 @@ from functools import partial
 import gzip
 from hashlib import sha256
 from io import BytesIO
+from math import isfinite
 import hmac
 from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -56,6 +57,7 @@ from tui_messages import (
     SubagentCapacityError,
     WireStep,
     _blocks,
+    history_and_prefix_digest,
     history_digest,
     input_message,
     prompt_text,
@@ -304,7 +306,7 @@ class _Callback(BaseHTTPRequestHandler):
             bearer = None
         if target.path.startswith('/transport/'):
             direct = actor.direct
-            bearer = direct.transport_bearer if direct and _cli_peer(actor, self) else None
+            bearer = direct.transport_bearer if direct and _cli_peer(actor.process, self) else None
         authorization = self.headers.get("Authorization", "")
         if bearer is None or not authorization.isascii() or not hmac.compare_digest(
             authorization, "Bearer " + bearer
@@ -416,6 +418,13 @@ class _Actor:
         self.expected = None
         self.receipt_revision = None
         self.continuation_retry = None
+        self.recovery_attempt = None
+        self.control_path = None
+        self.control_id = None
+        self.control_failure_paths = ()
+        self.startup_trace_path = None
+        self.startup_trace_mtime = None
+        self.startup_traces_seen = {}
         self.handed_back = False
         self.parked_at = None
         self.wait_until = None
@@ -450,7 +459,7 @@ class _Actor:
                 if not isinstance(failure, ModelResponseError):
                     before_send = self.step is None or not self.step.claimed
                     print(_json({"event": "tui_session_failure", "stage": stage,
-                                 "reservation_id": self.reservation.get("reservation_id"),
+                                 "reservation_id": getattr(self.claim, "reservation", self.reservation).get("reservation_id"),
                                  "exception_type": type(failure).__name__, "before_send": before_send,
                                  **({"reason": reason} if reason else {})}),
                           file=sys.stderr, flush=True)
@@ -465,9 +474,97 @@ class _Actor:
                         "type": "api_error", "message": message,
                     }}).encode(), source="tui_session_before_model" if before_send else "tui_session_error",
                         before_send=before_send)
+                if (self.claim is not None and self.direct is not None and self.direct.http_ok
+                        and self.direct.step is self.step):
+                    # 回收前保存同一模型响应的旁读事实，JSON 投影可能尚未形成首帧。
+                    self.claim.partial_usage = self.direct.opening_usage() or {}
                 self.failure = failure
             self.dead.set()
+            with suppress(OSError):
+                self._publish_control()
             self.changed.notify_all()
+
+    def _publish_control(self):
+        """发布当前预留的私有等待归属。@return 无。"""
+        if self.control_path is None:
+            return
+        reservation = getattr(self.claim, "reservation", self.reservation)
+        deadline = reservation["deadline_unix_ms"]
+        if not self.startup_complete.is_set():
+            deadline = min(deadline, int((time.time() + _STARTUP_READY_SECONDS) * 1000))
+        atomic_text(self.control_path, _json({"id": self.control_id,
+            "reservation_id": reservation.get("reservation_id"), "deadline_unix_ms": deadline,
+            "cancelled": self.dead.is_set() or self.claim is None}))
+
+    def _observe_control_failure(self):
+        """读取属于当前预留的独立失败通知。@return 无。"""
+        for stage, path in self.control_failure_paths:
+            try:
+                with ExitStack() as stack:
+                    directory = _owned_dir(stack, path.parent)
+                    with _owned_file(directory, path.name) as source:
+                        record = json.load(source)
+                if record.get("id") != self.control_id or self.control_id is None:
+                    continue
+                message = record.get("error", "")
+                if not isinstance(message, str):
+                    continue
+                reason = "hook_error"
+                if "Couldn't verify your organization's policy" in message:
+                    reason = "policy_unverified"
+                elif "disabled by your organization's policy" in message or "policy disallows" in message:
+                    reason = "policy_denied"
+                self.abort(RuntimeError("原生控制钩子失败"), stage=stage, reason=reason)
+                return
+            except (OSError, ValueError, AttributeError, TypeError):
+                continue
+
+    def _observe_startup_trace(self):
+        """投影官方读取的脱敏阶段，省略原始错误及请求正文。@return 无。"""
+        if self.startup_trace_path is None:
+            return
+        try:
+            modified = self.startup_trace_path.stat().st_mtime_ns
+            if modified == self.startup_trace_mtime:
+                return
+            with ExitStack() as stack:
+                directory = _owned_dir(stack, self.startup_trace_path.parent)
+                with _owned_file(directory, self.startup_trace_path.name) as source:
+                    records = json.load(source)
+            self.startup_trace_mtime = modified
+            for path, value in records.items():
+                if path not in STARTUP_READS or not isinstance(value, dict) or value.get("id") != self.control_id:
+                    continue
+                phases = ('request', 'permit', 'permit_ok', 'permit_denied', 'connect', 'connect_ok',
+                          'connect_denied', 'response', 'error')
+                if value.get("stage") not in phases:
+                    continue
+                stamp = (value.get("started_at"), value.get("at"), value.get("stage"))
+                if self.startup_traces_seen.get(path) == stamp:
+                    continue
+                self.startup_traces_seen[path] = stamp
+                fields = {"stage":value["stage"],
+                          "reservation_id":getattr(self.claim, "reservation", self.reservation).get("reservation_id")}
+                for key in ("status", "permit_status", "connect_status"):
+                    if type(value.get(key)) is int and 100 <= value[key] <= 599:
+                        fields[key] = value[key]
+                if type(value.get("failed")) is bool:
+                    fields["failed"] = value["failed"]
+                if type(value.get("duration_ms")) in (int, float) and isfinite(value["duration_ms"]) and value["duration_ms"] >= 0:
+                    fields["duration_ms"] = value["duration_ms"]
+                if isinstance(value.get("timings_ms"), dict):
+                    fields["timings_ms"] = {key: elapsed for key, elapsed in value["timings_ms"].items()
+                        if key in phases and type(elapsed) in (int, float) and isfinite(elapsed) and elapsed >= 0}
+                if "error_code" in value:
+                    known = ('ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EPIPE', 'ENOTFOUND', 'EAI_AGAIN',
+                             'ENETUNREACH', 'EHOSTUNREACH', 'ERR_STREAM_DESTROYED', 'ERR_TLS_CERT_ALTNAME_INVALID',
+                             'CERT_HAS_EXPIRED', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'local_error')
+                    fields["error_code"] = value["error_code"] if value["error_code"] in known else "unknown"
+                print(_json({"event":"tui_startup_https", "path":path, "account_id":self.identity[0],
+                             "environment_id":self.identity[1], "generation":self.identity[2], **fields}),
+                      file=sys.stderr, flush=True)
+        except (OSError, ValueError, AttributeError, TypeError, OverflowError):
+            pass
 
     def chunk_reply(self, reply, *, encoded=False):
         """分段交付大回执。@param reply 原始回复。@param encoded 是否直接交付已编码的 HTTP 载荷。
@@ -564,6 +661,15 @@ class _Actor:
         master, slave = None, None
         try:
             home, mod = self.driver.launcher.session_paths(command)
+            self.control_path = home / ".claude/flower-control.json"
+            self.startup_trace_path = home / ".claude/flower-startup-https.json"
+            self.control_failure_paths = tuple((stage, home / ".claude" / name) for stage, name in (
+                ("control_session", "flower-session-error.json"),
+                ("control_direct", "flower-direct-error.json"),
+            ))
+            for _, path in self.control_failure_paths:
+                path.unlink(missing_ok=True)
+            self._publish_control()
             self.startup_failure_paths = tuple((stage, home / ".claude" / name) for stage, name in (
                 ("startup_session", "flower-session-start-error.json"),
                 ("startup_direct", "flower-direct-start-error.json"),
@@ -585,11 +691,17 @@ class _Actor:
                         f"export const endpoint = {_json(endpoint)}\nexport const bearer = {_json(self.bearer)}\n"
                         f"export const direct = {_json(self.direct is not None)}\n"
                         f"export const startupFailurePath = {_json(str(self.startup_failure_paths[0][1]))}\n"
+                        f"export const controlPath = {_json(str(self.control_path))}\n"
+                        f"export const failurePath = {_json(str(self.control_failure_paths[0][1]))}\n"
+                        f"export const startupTracePath = {_json(str(home / '.claude/flower-startup-https.json'))}\n"
                     )
                     if self.direct is not None:
                         self.direct.opening_path = home / ".claude/flower-agent-opening.json"
                         atomic_text(direct_binding, _json({'endpoint': endpoint, 'bearer': self.direct.bearer,
-                                                          'authorize_turn': bool(self.direct.transport_bearer)}))
+                                                          'authorize_turn': bool(self.direct.transport_bearer),
+                                                          'controlPath': str(self.control_path),
+                                                          'failurePath': str(self.control_failure_paths[1][1]),
+                                                          'startupTracePath': str(home / '.claude/flower-startup-https.json')}))
                     # 第二层拒绝用于 Mod 未能截获工具的情况，客户端从不触达服务器工具。
                     classic = {
                         "hooks": {
@@ -725,6 +837,10 @@ class _Actor:
                         seen, tail, submitted = False, b"", False
                         media_index, waiting_for_image = 0, False
                         while not self.dead.is_set() and self.process.poll() is None:
+                            self._observe_startup_trace()
+                            self._observe_control_failure()
+                            if self.dead.is_set():
+                                break
                             if not self.startup_complete.is_set():
                                 self._observe_startup_failure()
                                 if self.dead.is_set():
@@ -734,8 +850,10 @@ class _Actor:
                                     break
                             elif self.direct is not None:
                                 with self.changed:
-                                    if (self.direct.pending_client_tool()
-                                            and self.direct.recoverable_tool(self.step, interrupted=True)):
+                                    if (self.direct.recoverable_tool(self.step, interrupted=True)
+                                            and not (self.direct.projection is not None
+                                                     and self.direct.projection.tools_delivered
+                                                     and self.direct.projection.handle.stream)):
                                         # 两版 CLI 共用旁读事实，已结束的工具流无需等待下一次模型事件。
                                         self.abort(RuntimeError("上游工具流在交付前中断"), stage="tool_stream")
                                         break
@@ -767,6 +885,7 @@ class _Actor:
                             if initialized and not self.startup_complete.is_set():
                                 with self.changed:
                                     self.startup_complete.set()
+                                    self._publish_control()
                                     self.changed.notify_all()
                             if (
                                 initialized and not submitted
@@ -794,6 +913,8 @@ class _Actor:
                         self.abort(error, stage="process")
                         raise
                     finally:
+                        self._observe_startup_trace()
+                        self._observe_control_failure()
                         if not self.startup_complete.is_set():
                             self._observe_startup_failure()
                         if not self.dead.is_set() and self.process.poll() is not None:
@@ -815,6 +936,10 @@ class _Actor:
                         direct_binding.unlink(missing_ok=True)
                     for _, path in self.startup_failure_paths:
                         path.unlink(missing_ok=True)
+                    for _, path in self.control_failure_paths:
+                        path.unlink(missing_ok=True)
+                    self.control_path.unlink(missing_ok=True)
+                    self.control_path = None
                     if self.cold_history is not None:
                         (plugin / "mcp.json").unlink(missing_ok=True)
                         (plugin / "instructions.md").unlink(missing_ok=True)
@@ -1085,7 +1210,8 @@ class _Actor:
     def _claim_model_step(self, step):
         handle = self.claim
         if handle.kind == "recovered" and not self.driver.checkpoints.submit(
-            self.identity, self.receipt_revision, handle.request_digest, True
+            self.identity, self.receipt_revision, handle.request_digest, True,
+            attempt_id=handle.reservation.get("reservation_id"),
         ):
             raise InputRejection("recovery_used")
         if self.room_lease is not None:
@@ -1506,13 +1632,15 @@ class _Actor:
             if self.claim is not handle or self.dead.is_set():
                 raise RuntimeError("交互会话已失效")
             self.finished = False
+            self.control_id = uuid4().hex
+            self._publish_control()
             self.agent_offers = {}
             self.step = WireStep(handle.tools)
             self.outgoing_replies.clear()
             self.continuation_retry = (
                 (self.receipt_revision, handle.request_digest, handle.native_stream_limit,
                  handle.reservation.get("reservation_id"))
-                if handle.kind == "continuation" else None
+                if handle.kind in ("continuation", "recovered") else None
             )
             self.history = handle.history
             self.answers = {} if handle.kind == "recovered" else handle.answers
@@ -1578,8 +1706,8 @@ def _receipt_question(replies):
     return False
 
 
-def _fork_key(identity, messages):
-    return (*identity, "receipt-fork", history_digest(messages))
+def _fork_key(identity, history):
+    return (*identity, "receipt-fork", history)
 
 
 def _cc_fork_scope(body, reservation):
@@ -1833,9 +1961,13 @@ class _Reserved:
                 recorded = actor.driver.checkpoints.submit(
                     actor.identity, actor.receipt_revision, self.request_digest, False,
                     recovery_preflight=self.kind == "recovered",
+                    **({"attempt_id":self.reservation.get("reservation_id")} if self.kind == "recovered" else {}),
                 )
                 if self.kind == "recovered" and not recorded:
                     raise ValueError("此恢复许可已消费或过期")
+                if self.kind == "recovered":
+                    actor.recovery_attempt = (actor.receipt_revision, self.request_digest,
+                                              self.reservation.get("reservation_id") or self.request_digest)
             else:
                 actor.driver.checkpoints.discard(actor.identity)
             if self.kind != "continuation":
@@ -2015,14 +2147,16 @@ class SessionDriver:
             if self.sessions.get(actor.identity) is actor:
                 with actor.changed:
                     step = actor.step
+                    interrupted = False
                     if actor.continuation_retry is not None and step is not None and step.claimed:
                         interrupted = step.partial_client_tool and (step.source_cut or (
                             actor.direct is not None and actor.direct.interrupted_tool(step)))
                         if (not interrupted and actor.direct is not None
-                                and actor.direct.pending_client_tool()):
+                                and not (actor.direct.projection is not None and actor.direct.projection.tools_delivered
+                                         and actor.direct.projection.handle.stream)):
                             # 监护线程已回收原进程。原生内部闭合不会代替公开的工具交付资格。
                             interrupted = actor.direct.recoverable_tool(step)
-                        if interrupted:
+                        if interrupted and actor.recovery_attempt is None:
                             revision, request, native_limit, reservation_id = actor.continuation_retry
                             try:
                                 recorded = self.checkpoints.mark_interrupted_tool(actor.identity, revision, request, native_limit)
@@ -2030,6 +2164,19 @@ class SessionDriver:
                                 recorded = False
                             print(_json({"event": "tui_interrupted_tool_receipt", "reservation_id": reservation_id,
                                          "recorded": recorded}), file=sys.stderr, flush=True)
+                    if actor.recovery_attempt is not None:
+                        revision, request, attempt = actor.recovery_attempt
+                        exited = actor.process is None or actor.process.poll() is not None
+                        text_cut = (step is not None and not step.stopped and not step.tool_ids
+                                    and not step.protect_tool_replay and actor.direct is not None
+                                    and actor.direct.http_ok and bool(actor.direct.request_id))
+                        try:
+                            self.checkpoints.finish_recovery(actor.identity, revision, attempt, request,
+                                unsubmitted=step is None or not step.claimed,
+                                retryable=exited and (interrupted or text_cut), completed=actor.completed_normally)
+                        except (OSError, SQLiteError):
+                            print(_json({"event":"tui_recovery_finalization", "reservation_id":attempt,
+                                         "result":"unavailable"}), file=sys.stderr, flush=True)
                 del self.sessions[actor.identity]
                 try:
                     actor.slot.release_after_close()
@@ -2354,7 +2501,6 @@ class SessionDriver:
         if check_wait is not None:
             check_wait()
         messages = body["messages"]
-        history = history_digest(messages)
         identity = tuple(
             reservation[key]
             for key in (
@@ -2382,6 +2528,12 @@ class SessionDriver:
             actor_key = (*actor_key, f"auto-mode-classifier-{uuid4().hex}")
         compaction = is_native and identity[4].startswith(COMPACT_SESSION_PREFIX)
         side_query = summary or classifier or compaction
+        receipt_prefix = None
+        if returned and not side_query:
+            # 回执查询和认领使用同一冻结正文。进入 actor 锁前一次算出两份摘要。
+            history, receipt_prefix = history_and_prefix_digest(messages, offered)
+        else:
+            history = history_digest(messages)
         policy = reservation.get("body_policy")
         # input_message 已归一顶层思考参数。直发按实际模型的原生计划校验该参数。
         native_body_policy = not policy or not (policy["sub2api"] or (policy["adaptive"] and not self.direct_mode))
@@ -2422,11 +2574,10 @@ class SessionDriver:
         public_history = can_import and not reservation["continuation_only"]
         history_branch = bool(returned and not side_query and public_history)
         if returned and not side_query and can_import:
-            previous = history_digest(messages[:offered])
             receipt_question = history_branch or (not reservation["continuation_only"]
                                                    and _receipt_question(messages[offered + 1:]))
             receipt_group = self.checkpoints.agent_tool(
-                session_scope, previous, [b["tool_use_id"] for b in returned], fork=receipt_question,
+                session_scope, receipt_prefix, [b["tool_use_id"] for b in returned], fork=receipt_question,
             )
             if receipt_group is not None:
                 actor_key = receipt_group[0]
@@ -2435,16 +2586,24 @@ class SessionDriver:
                     original, native_limit = consumed
                     if (_receipt_request(body, reservation, previous=original) == original
                             or _native_receipt_fallback(body, reservation, native_limit) == original):
-                        raise InputRejection("recovery_used")
+                        with self.lock:
+                            while (pending := self.sessions.get(actor_key)) is not None:
+                                recovery = pending.recovery_attempt
+                                if (recovery is None or recovery[0] != receipt_group[2]
+                                        or pending.receipt_revision != receipt_group[2] or pending.completed_normally):
+                                    break
+                                # 私有响应可先于监护退场交付；先等同一次尝试完成持久收口。
+                                self.lock.wait(min(remaining(), 0.05))
+                        if not self.checkpoints.recovery_available(actor_key, receipt_group[2]):
+                            raise InputRejection("recovery_used")
         if returned and fork_allowed and not side_query and receipt_group is None:
             # 有后续工具调用的分支沿当前回执所证明的历史定位自己的账号工作区。
-            previous = history_digest(messages[:offered])
             for index in range(offered - 1, 0, -1):
                 if messages[index - 1]["role"] != "assistant" or not _fork_instruction(messages[index]):
                     continue
-                candidate = _fork_key(identity, messages[:index + 1])
+                candidate = _fork_key(identity, history_digest(messages[:index + 1]))
                 proof = self.checkpoints.find(candidate, for_fork=True)
-                if proof is not None and proof[1] == previous:
+                if proof is not None and proof[1] == receipt_prefix:
                     if reservation.get("receipt_fork_session_protocol") is not True:
                         raise InputRejection("unsupported_parameter")
                     actor_key = candidate
@@ -2455,7 +2614,8 @@ class SessionDriver:
             proof = self.checkpoints.find(actor_key, for_fork=True)
             if proof is not None:
                 try:
-                    tool_receipts(messages, proof[1], proof[2], input_format=input_format, checkpoint=True)
+                    tool_receipts(messages, proof[1], proof[2], input_format=input_format, checkpoint=True,
+                                  prefix_digest=receipt_prefix)
                 except ValueError:
                     pass
                 else:
@@ -2464,8 +2624,8 @@ class SessionDriver:
             if receipt_group is not None:
                 parent_key, expected, revision = receipt_group
                 try:
-                    fork_results = tool_receipts(messages, previous, expected, input_format=input_format,
-                                                 checkpoint=True, calls_only=True)
+                    fork_results = tool_receipts(messages, receipt_prefix, expected, input_format=input_format,
+                                                 checkpoint=True, calls_only=True, prefix_digest=receipt_prefix)
                     fork_origin = (parent_key, revision)
                 except ValueError:
                     if not history_branch:
@@ -2514,7 +2674,7 @@ class SessionDriver:
             ):
                 raise InputRejection("unsupported_parameter")
             fork_origin = (actor_key, revision)
-            actor_key = _fork_key(identity, messages)
+            actor_key = _fork_key(identity, history)
         elif not side_query and (returned or reservation["continuation_only"]):
             if not returned:
                 raise ValueError("缺少原轮工具结果")
@@ -2577,7 +2737,8 @@ class SessionDriver:
                             raise InputRejection("tool_history_changed")
                         raise ValueError("原会话未准备接收该工具结果")
                     try:
-                        answers = tool_receipts(messages, actor.history, actor.expected, input_format=input_format)
+                        answers = tool_receipts(messages, actor.history, actor.expected, input_format=input_format,
+                                                prefix_digest=receipt_prefix)
                     except ValueError:
                         if can_import:
                             raise InputRejection("tool_history_changed") from None
@@ -2626,7 +2787,8 @@ class SessionDriver:
             if checkpoint is not None:
                 branch, previous, expected, prior_request, revision, native_checkpoint = checkpoint
                 try:
-                    answers = tool_receipts(messages, previous, expected, input_format=input_format, checkpoint=True)
+                    answers = tool_receipts(messages, previous, expected, input_format=input_format, checkpoint=True,
+                                            prefix_digest=receipt_prefix)
                 except ValueError:
                     if can_import and prior_request is None:
                         raise InputRejection("tool_history_changed") from None

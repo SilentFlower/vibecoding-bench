@@ -329,6 +329,22 @@ class SourceTests(unittest.TestCase):
             self.assertEqual(rejected["type"], "error")
         self.assertEqual(self.driver.submitted, 4)
 
+    def test_json_failure_keeps_partial_usage_in_private_control_only(self):
+        """已确认的开场计数随私有头交付，公开错误沿原信封。@return 无。"""
+        def failed():
+            self.driver.partial_usage = {"input_tokens": 37, "output_tokens": 0}
+            self.driver.session_origin = "external_import"
+            yield from ()
+            raise ModelResponseError(502, b"", source="tui_session_error")
+
+        status, payload = self._nonstream(failed(), expected_headers={
+            "error_source": "tui_session_error", "partial_usage": {"input_tokens": 37, "output_tokens": 0},
+            "body_source": "interactive_cli", "session_origin": "external_import",
+        })
+        self.assertEqual(status, 502)
+        self.assertEqual(payload["type"], "error")
+        self.assertNotIn("usage", payload)
+
     def test_before_model_failure_is_forwarded_with_explicit_stage(self):
         """源端首包前失败的事实随私有头交付，模型计数保持原值。@return 无。"""
         def failed():

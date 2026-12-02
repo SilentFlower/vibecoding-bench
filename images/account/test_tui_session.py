@@ -26,6 +26,7 @@ from tui_messages import (
     SubagentCapacityError,
     WireStep,
     encode,
+    history_and_prefix_digest,
     history_digest,
     input_message,
     provider_session,
@@ -2129,7 +2130,12 @@ class SessionTests(unittest.TestCase):
                         driver.prepare(identity, encode(bad))
                     driver.launcher.local_model_response.assert_not_called()
                     self.assertEqual(actor.expected, group)
-                with closing(driver.prepare(identity, encode(request))) as follow:
+                with patch("tui_session.history_and_prefix_digest", wraps=history_and_prefix_digest) as combined, \
+                        patch("tui_messages.history_digest", wraps=history_digest) as repeated:
+                    prepared = driver.prepare(identity, encode(request))
+                with closing(prepared) as follow:
+                    combined.assert_called_once()
+                    repeated.assert_not_called()
                     self.assertEqual(json.loads(follow.raw)["messages"][-1]["content"][0],
                                      {**result, "cache_control": {"type": "ephemeral", "ttl": identity["body_policy"]["ttl"]}})
                     self.assertEqual(follow.history, history_digest(request["messages"]))

@@ -800,14 +800,16 @@ def check_agent_cache(manage, token, account_id, received, homes, final, deliver
 class InterruptedAgentTool:
     """在原生闭合和公开交付之间复现子代理工具的中断。"""
 
-    def __init__(self, boundary="partial", cli_version="2.1.293"):
+    def __init__(self, boundary="partial", cli_version="2.1.293", interruptions=1):
         """等待公开端实际读取参数再注入故障。@param boundary 中断边界。
-        @param cli_version 账号内部固定版本。@return 无。
+        @param cli_version 账号内部固定版本。@param interruptions 连续截断次数。@return 无。
         """
         self.boundary = boundary
         self.cli_version = cli_version
         self.prefix = Event()
         self.cut = False
+        self.interruptions = interruptions
+        self.cut_count = 0
         self.live_prefix = Event()
         self.live_replayed = Event()
         self.replacement_received = Event()
@@ -829,6 +831,7 @@ class InterruptedAgentTool:
             handler.wfile.flush()
             assert self.prefix.wait(30), "公开客户端没有看到半段工具参数"
             self.cut = True
+            self.cut_count += 1
             if self.boundary == "timeout":
                 # 模型连接保持打开，沿原生 Mod 和发送器各自既有的等待预算收口。
                 sleep(125)
@@ -860,13 +863,14 @@ class InterruptedAgentTool:
         if fixture.RECONNECT_ID in receipts:
             return agent_cache_reply(body, homes, final)
         identifier = BASH_ID if BASH_ID not in receipts else (
-            fixture.RECONNECT_ID if self.cut else INTERRUPTED_TOOL_ID
+            fixture.RECONNECT_ID if self.cut_count >= self.interruptions else
+            INTERRUPTED_TOOL_ID + ("_" + str(self.cut_count) if self.cut_count else "")
         )
         (home,) = homes
         command = join([executable, str(home / "fixture-bash.py"), identifier])
         block = {"type": "tool_use", "id": identifier, "name": "Bash", "input": {"command": command}}
         wire = fixture.message_sse(block, "tool_use", "msg_" + identifier)
-        if identifier != INTERRUPTED_TOOL_ID:
+        if not identifier.startswith(INTERRUPTED_TOOL_ID):
             return wire
         events = [event for _, event in wire_events(BytesIO(wire))]
         events[0]["message"]["usage"]["input_tokens"] = fixture.INTERRUPTED_USAGE[0]
@@ -956,7 +960,7 @@ class InterruptedAgentTool:
             observer = _observe_ingress(stack, requests, before_send=observe_agent, on_event=observe_prefix)
             environment = {**_stock_environment(home, token, observer), "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "128000"}
             result = run(command, cwd=home, env=environment, capture_output=True, text=True, timeout=165)
-        assert result.returncode == 0 and self.cut and len(received) == 6 and len(agent_ids) == 1, (
+        assert result.returncode == 0 and self.cut_count == self.interruptions and len(received) == 5 + self.interruptions and len(agent_ids) == 1, (
             result.returncode, len(received), [(row[2], row[3]) for row in requests], result.stderr,
         )
         (completion,) = [event for line in result.stdout.splitlines() if (event := json.loads(line)).get("type") == "result"]
@@ -966,7 +970,7 @@ class InterruptedAgentTool:
         assert sorted(path.stem for path in home.glob("*.called")) == sorted(callbacks)
         child_models = [model for _, model, _ in received if _agent_round(model) == "child"]
         assert [[block["tool_use_id"] for block in _tool_blocks(model, "tool_result")] for model in child_models] == [
-            [], [BASH_ID], [BASH_ID], [BASH_ID, fixture.RECONNECT_ID],
+            [], *[[BASH_ID] for _ in range(self.interruptions + 1)], [BASH_ID, fixture.RECONNECT_ID],
         ]
         attempts = []
         bodies = []
@@ -982,14 +986,17 @@ class InterruptedAgentTool:
                              "retry_reason": attempt.get("retry_reason"), "error_event": b"event: error" in public})
         assert len(attempts) == len(received) == len(deliveries)
         assert attempts[2]["outcome"] == "body_error" and attempts[2]["error_event"], attempts[2]
-        assert attempts[3]["retry_reason"] == "tui_reconnect_regenerated" and attempts[3]["outcome"] == "success", attempts[3]
+        recovered = 2 + self.interruptions
+        for attempt in attempts[3:recovered]:
+            assert attempt["retry_reason"] == "tui_reconnect_regenerated" and attempt["outcome"] in ('body_error','upstream_rejected','transport_error'), attempt
+        assert attempts[recovered]["retry_reason"] == "tui_reconnect_regenerated" and attempts[recovered]["outcome"] == "success", attempts[recovered]
         assert bodies[2]["stream"] is True and bodies[2]["max_tokens"] == 128000
         same_representation = bodies[3] == bodies[2]
         assert same_representation or bodies[3] == {**bodies[2], "stream": False, "max_tokens": 64000}
         assert received[3][1]["max_tokens"] == attempts[3]["max_tokens"] == bodies[3]["max_tokens"]
         assert replay is not None
         replay_id, replay_frames = replay.result()
-        live_reply, = [row[5] for row in requests if row[3] == attempts[4]["request_id"]]
+        live_reply, = [row[5] for row in requests if row[3] == attempts[recovered + 1]["request_id"]]
         assert replay_frames == [line for line in live_reply.splitlines(keepends=True) if line.startswith(b"data:")]
         reused = fixture.wait_for(lambda: _finished_request(manage, replay_id))
         assert reused["request"]["outcome"] == "tui_reconnect_stream" and not reused["attempts"], reused
@@ -1012,13 +1019,13 @@ class InterruptedAgentTool:
             return rows if len(rows) >= len(attempts) else None
 
         usage = fixture.wait_for(usage_records)
-        assert [row[2] for row in usage] == [0, 0, 1, 0, 0, 0], usage
+        assert [row[2] for row in usage] == [0, 0, *([1] * self.interruptions), 0, 0, 0], usage
         return {"attempts": attempts, "client_tool_calls": callbacks, "child_completed": True, "usage": usage,
                 "live_replay_request_id": replay_id, "live_replay_new_attempts": 0,
                 "competing_retry_status": competing_status, "competing_retry_new_attempts": 0,
                 "recovery_representation": "sse" if same_representation else "json",
                 "sender_restarted": self.restart_sender is not None, "boundary": self.boundary,
-                "inner_cli_version": self.cli_version}
+                "inner_cli_version": self.cli_version, "interruptions":self.cut_count}
 
     def bind_restart(self, restart):
         """接入隔离发送器的重启入口。@param restart 以同账号卷启动新发送器。@return 无。"""
@@ -1050,6 +1057,8 @@ def main():
     parser.add_argument("--restart-sender-on-recovery", action="store_true", help="在子代理的非流式回退前重启隔离发送器")
     parser.add_argument("--tool-stream-boundary", choices=("partial", "native-closed", "timeout"), default="partial",
                         help="工具半段参数、原生已闭合或保持连接后等待原生超时")
+    parser.add_argument("--interruptions", type=int, choices=(1, 2), default=1,
+                        help="真实子代理验收连续一次或两次断流")
     parser.add_argument("--inner-cli-version", choices=tuple(core.PROGRAMS), default="2.1.293",
                         help="工具断流场景中账号实际运行的固定 CLI")
     parser.add_argument("--gateway", type=Path, default=Path("/verification/claude-code-gateway"))
@@ -1086,7 +1095,7 @@ def main():
     if args.case == "ttl-agent":
         reply, check_client = agent_cache_reply, partial(check_agent_cache, cache_ttl=args.cache_ttl)
     elif args.case == "interrupted-agent-tool":
-        measure = InterruptedAgentTool(args.tool_stream_boundary, args.inner_cli_version)
+        measure = InterruptedAgentTool(args.tool_stream_boundary, args.inner_cli_version, args.interruptions)
         reply, check_client, model_handler = measure.reply, measure.check, InterruptedAgentModel
     elif managed:
         bash = args.case == "ttl-bash"

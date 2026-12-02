@@ -1,10 +1,11 @@
 """验证正式直发的许可、代理归属和同一步公开事件。"""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Condition, Event
+from threading import Condition, Event, Lock
 from time import time_ns
 from types import MethodType, SimpleNamespace
 from unittest import TestCase
@@ -31,9 +32,11 @@ class DirectModelTests(TestCase):
         self.step.native = ('turn', 2)
         self.step.native_model = 'claude-sonnet-4-6'
         launcher = SimpleNamespace(direct_proxy=Mock(return_value='socks5h://192.0.2.8:1090'))
+        launcher.startup_proxy = Mock(side_effect=lambda reservation: (launcher.direct_proxy(reservation), lambda: True))
+        process = SimpleNamespace(pid=123, poll=Mock(return_value=None))
         self.actor = SimpleNamespace(claim=self.claim, step=self.step, oauth_file=True, dead=Event(),
                                      changed=Condition(), driver=SimpleNamespace(lock=Condition(), launcher=launcher),
-                                     agent_offer=None, process=None, _main_request=Mock(return_value=True), _advance_tool_receipts=Mock(),
+                                     agent_offer=None, process=process, _main_request=Mock(return_value=True), _advance_tool_receipts=Mock(),
                                      room_lease=Mock(),
                                      _publish=self.publish, _observe=lambda step, frame: step.observe(frame), abort=Mock())
         self.actor._claim_model_step = MethodType(_Actor._claim_model_step, self.actor)
@@ -118,6 +121,168 @@ class DirectModelTests(TestCase):
             self.direct.connect(fresh)
             relay.assert_awaited_once()
             self.assertEqual(relay.await_args.args[1].host, '192.0.2.9')
+
+    def test_each_startup_request_scans_its_socket_once_and_reads_config_without_actor_lock(self):
+        """两个 GET 和独立 CONNECT 各检查一次本连接，两个同步查询均允许会话锁被取得。@return 无。"""
+        self.actor.changed = Condition(Lock())
+        first = self.policy_http()
+        second = self.policy_http()
+        first.headers['X-Flower-Startup-Permit'] = second.headers['X-Flower-Startup-Permit'] = '1'
+        proxy = self.actor.driver.launcher.direct_proxy
+
+        def check_lock(*_):
+            acquired = self.actor.changed.acquire(blocking=False)
+            self.assertTrue(acquired)
+            self.actor.changed.release()
+
+        def read_proxy(reservation):
+            check_lock()
+            self.assertIs(reservation, self.claim.reservation)
+            return proxy.return_value
+
+        def check_peer(process, http):
+            check_lock()
+            self.assertIs(process, self.actor.process)
+            self.assertIn(http, (first, second, tunnel))
+            return True
+
+        tunnel = SimpleNamespace(path='api.anthropic.com:443', headers={}, send_error=Mock())
+        proxy.side_effect = read_proxy
+        with patch('tui_direct._cli_peer', side_effect=check_peer) as peer, patch('tui_direct._relay') as relay:
+            self.direct.policy(first)
+            self.direct.policy(second)
+            bearer = json.loads(first.wfile.getvalue())['tunnel_bearer']
+            self.assertEqual(json.loads(second.wfile.getvalue())['tunnel_bearer'], bearer)
+            tunnel.headers['Proxy-Authorization'] = 'Bearer ' + bearer
+            self.direct.connect(tunnel)
+        self.assertEqual([call.args[1] for call in peer.call_args_list], [first, second, tunnel])
+        self.assertEqual(proxy.call_count, 3)
+        relay.assert_awaited_once()
+        self.assertFalse(self.step.claimed)
+
+    def test_startup_observation_loses_authority_when_original_state_changes(self):
+        """扫描后进程、预留、AT 或期限发生变化时，GET 与 CONNECT 都拒绝使用旧证明。@return 无。"""
+        for request in ('permit', 'legacy', 'connect'):
+            for change in ('replacement', 'exit', 'claim', 'access_token', 'credential_expiry', 'deadline'):
+                with self.subTest(request=request, change=change):
+                    self.setUp()
+                    permit = self.policy_http()
+                    permit.headers['X-Flower-Startup-Permit'] = '1'
+                    with patch('tui_direct._cli_peer', return_value=True):
+                        self.direct.policy(permit)
+                    if request == 'connect':
+                        http = SimpleNamespace(path='api.anthropic.com:443', send_error=Mock(),
+                            headers={'Proxy-Authorization': 'Bearer ' + self.direct.startup_bearer})
+                        entry = self.direct.connect
+                    else:
+                        http, entry = self.policy_http(), self.direct.policy
+                        if request == 'permit':
+                            http.headers['X-Flower-Startup-Permit'] = '1'
+                    proxy = self.actor.driver.launcher.direct_proxy
+
+                    def changed_proxy(_):
+                        with self.actor.changed:
+                            if change == 'replacement':
+                                # 同一 PID 对应的新对象也不能继承旧 socket 证明。
+                                self.actor.process = SimpleNamespace(pid=123, poll=Mock(return_value=None))
+                            elif change == 'exit':
+                                self.actor.process.poll.return_value = 0
+                            elif change == 'claim':
+                                self.actor.claim = SimpleNamespace(**vars(self.claim))
+                            elif change == 'access_token':
+                                self.claim.account_token = 'new-test-at'
+                            elif change == 'credential_expiry':
+                                self.claim.expires_at = 1
+                            else:
+                                self.claim.reservation['deadline_unix_ms'] = 1
+                        return proxy.return_value
+
+                    proxy.side_effect = changed_proxy
+                    with patch('tui_direct._cli_peer', return_value=True) as peer, \
+                            patch('tui_direct._policy_response') as fetch, patch('tui_direct._relay') as relay:
+                        entry(http)
+                    peer.assert_called_once()
+                    http.send_error.assert_called_once_with(403 if request == 'connect' else 503)
+                    fetch.assert_not_called()
+                    relay.assert_not_awaited()
+                    if change in ('replacement', 'claim', 'access_token'):
+                        self.actor.abort.assert_not_called()
+
+    def test_unobserved_config_replacement_invalidates_startup_tunnel(self):
+        """配置先换代时，独立 CONNECT 读新配置，GET 重用同一连接归属证明后发新许可。@return 无。"""
+        permit = self.policy_http()
+        permit.headers['X-Flower-Startup-Permit'] = '1'
+        launcher = self.actor.driver.launcher
+        original = launcher.direct_proxy.return_value
+        updated = 'socks5h://192.0.2.9:1090'
+        with patch('tui_direct._cli_peer', return_value=True) as peer, patch('tui_direct._relay') as relay:
+            self.direct.policy(permit)
+            stale = self.direct.startup_bearer
+            launcher.startup_proxy.side_effect = [(original, lambda: False), (updated, lambda: True)]
+            tunnel = SimpleNamespace(path='api.anthropic.com:443', send_error=Mock(),
+                headers={'Proxy-Authorization': 'Bearer ' + stale})
+            self.direct.connect(tunnel)
+            tunnel.send_error.assert_called_once_with(403)
+            relay.assert_not_awaited()
+            peer.assert_called_with(self.actor.process, tunnel)
+            self.assertEqual(self.direct.startup_bearer, stale)
+
+            fresh = self.policy_http()
+            fresh.headers['X-Flower-Startup-Permit'] = '1'
+            launcher.startup_proxy.side_effect = [(original, lambda: False), (updated, lambda: True)]
+            self.direct.policy(fresh)
+            self.assertNotEqual(json.loads(fresh.wfile.getvalue())['tunnel_bearer'], stale)
+            self.assertEqual(peer.call_count, 3)
+
+    def test_concurrent_proxy_change_cannot_publish_a_stale_startup_generation(self):
+        """慢 GET 的配置观测在另一请求发出新许可后失效，旧 CONNECT 也拒绝继续。@return 无。"""
+        entered, resume = Event(), Event()
+        proxy = self.actor.driver.launcher.direct_proxy
+        previous = proxy.return_value
+        updated = 'socks5h://192.0.2.9:1090'
+
+        def read_proxy(_):
+            if not entered.is_set():
+                entered.set()
+                self.assertTrue(resume.wait(5))
+                return previous
+            return updated
+
+        def permit():
+            http = self.policy_http()
+            http.headers['X-Flower-Startup-Permit'] = '1'
+            self.direct.policy(http)
+            return json.loads(http.wfile.getvalue())['tunnel_bearer']
+
+        with patch('tui_direct._cli_peer', return_value=True) as peer, patch('tui_direct._relay') as relay, \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            first = permit()
+            proxy.side_effect = read_proxy
+            earlier = pool.submit(permit)
+            try:
+                self.assertTrue(entered.wait(5))
+                current = permit()
+                self.assertNotEqual(first, current)
+            finally:
+                resume.set()
+            self.assertEqual(earlier.result(5), current)
+            self.assertEqual(peer.call_count, 3)
+            self.assertEqual(self.direct.startup_proxy.host, '192.0.2.9')
+            previous = updated
+            entered.clear()
+            resume.clear()
+            tunnel = SimpleNamespace(path='api.anthropic.com:443', send_error=Mock(),
+                headers={'Proxy-Authorization': 'Bearer ' + current})
+            connecting = pool.submit(self.direct.connect, tunnel)
+            try:
+                self.assertTrue(entered.wait(5))
+                updated = 'socks5h://192.0.2.10:1090'
+                self.assertNotEqual(permit(), current)
+            finally:
+                resume.set()
+            connecting.result(5)
+            tunnel.send_error.assert_called_once_with(403)
+            relay.assert_not_awaited()
 
     def test_policy_transport_preserves_conditional_reply_without_exposing_credentials_in_argv(self):
         """原生缓存的空 304 保留 ETag，代理和 AT 只经子进程 stdin 交付。@return 无。"""
@@ -397,6 +562,7 @@ class DirectModelTests(TestCase):
             self.direct.permit(self.offer)
         with self.assertRaises(DirectRejected):
             self.direct.response({'ticket': 'other-round', 'status': 200})
+        self.actor.process = None
         connection = SimpleNamespace(path='api.anthropic.com:443', headers={}, client_address=('127.0.0.1', 8042),
                                      send_error=Mock())
         self.direct.connect(connection)

@@ -11,6 +11,7 @@ from time import monotonic
 
 
 _CANCEL_POLL_SECONDS = 0.05
+_SENDER_CGROUP = Path("/sys/fs/cgroup")
 TUI_PROCESS_MEMORY = 256 * 1024**2
 # 官方 CLI 隔离连续启动曾增加 41 个 cgroup 任务，留出首帧前的回调余量。
 TUI_START_TASKS = 48
@@ -80,19 +81,36 @@ def _cgroup_number(path):
         return None
 
 
+def _sender_memory_limit(cgroup):
+    limits = [value for name in ("memory.max", "memory.high")
+              if (value := _cgroup_number(cgroup / name)) is not None]
+    return min(limits) if limits else None
+
+
+def _insufficient_headroom(current, ceiling, reserve):
+    return current is not None and ceiling is not None and current + reserve > ceiling
+
+
+def tui_sender_memory_pressure(cgroup=_SENDER_CGROUP):
+    """观测当前 sender 能否容纳下一原生进程的启动份额。
+    @param cgroup sender 角色资源目录。@return 已知有限额且单次启动份额不足时为真。
+    """
+    limit = _sender_memory_limit(cgroup)
+    return limit is not None and _insufficient_headroom(
+        _cgroup_number(cgroup / "memory.current"), limit, TUI_PROCESS_MEMORY)
+
+
 class TuiProcessRoom:
     """依据本地资源提供账号上限，并在同一节点的账号之间核对启动余量。"""
 
-    def __init__(self, *, meminfo=Path("/proc/meminfo"), cgroup=Path("/sys/fs/cgroup"),
+    def __init__(self, *, meminfo=Path("/proc/meminfo"), cgroup=_SENDER_CGROUP,
                  directory=TUI_ROOM_PATH, configured=None):
         """读取容量来源。@param meminfo 节点内存。@param cgroup sender 角色资源。@param directory 节点锁。
         @param configured 显式账号上限。@return 无。
         """
         self.meminfo, self.cgroup, self.directory = meminfo, cgroup, directory
         self.node_slots = tui_process_limit(self._memory("MemTotal"), None, None)
-        limits = [value for name in ("memory.max", "memory.high")
-                  if (value := _cgroup_number(cgroup / name)) is not None]
-        self.sender_memory = min(limits) if limits else None
+        self.sender_memory = _sender_memory_limit(cgroup)
         self.limit = tui_process_limit(self._memory("MemTotal"), self.sender_memory, configured)
         self.shared = directory.is_dir()
         self._start_lock = Lock()
@@ -120,12 +138,10 @@ class TuiProcessRoom:
                  TUI_START_TASKS, "sender_pids"),
             )
             for current, ceiling, reserve, reason in resources:
-                if ceiling is None or current is None:
-                    continue
-                if current + reserve > ceiling:
+                if _insufficient_headroom(current, ceiling, reserve):
                     return None, reason
                 # 即将启动的 CLI 尚未把瞬时线程或子进程全部计入 cgroup。
-                if current + (1 + starting) * reserve > ceiling:
+                if _insufficient_headroom(current, ceiling, (1 + starting) * reserve):
                     return None, "sender_starting"
             if self.shared:
                 locks, reason = self._take_shared()

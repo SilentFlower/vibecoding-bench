@@ -21,6 +21,9 @@ const net = require('node:net')
 const assert = require('node:assert/strict')
 const [modulePath, certPath, keyPath, bindingPath] = process.argv.slice(2)
 const ca = fs.readFileSync(certPath)
+const startupTracePath = bindingPath + '.trace'
+const controlPath = bindingPath + '.scope'
+fs.writeFileSync(controlPath,JSON.stringify({id:'fixture-scope',reservation_id:'fixture-reservation'}))
 const sockets = new Set()
 let currentToken = 'fixture-at-one', allow = true, connects = 0, handshakes = 0, lookups = 0
 let tunnelBearer = 'fixture-connect', actorSecret = 'fixture-private', secondProxy
@@ -88,7 +91,7 @@ const get = (path,extra={},created) => new Promise((resolve,reject)=>{
 module.exports=(async()=>{
   try {
     await listen(upstream);await listen(proxy)
-    fs.writeFileSync(bindingPath,JSON.stringify({endpoint:'http://127.0.0.1:'+proxy.address().port,bearer:'fixture-private'}))
+    fs.writeFileSync(bindingPath,JSON.stringify({endpoint:'http://127.0.0.1:'+proxy.address().port,bearer:'fixture-private',startupTracePath,controlPath}))
     require(modulePath).installStartupHTTPS(bindingPath)
     const first=await get('/api/claude_code/policy_limits')
     assert.equal(first.status,200);assert.equal(JSON.parse(first.body).source,'原生HTTPS😀')
@@ -135,7 +138,7 @@ module.exports=(async()=>{
     await listen(secondProxy)
     actorSecret='fixture-node-two-actor'
     tunnelBearer='fixture-node-two-connect'
-    fs.writeFileSync(bindingPath,JSON.stringify({endpoint:'http://127.0.0.1:'+secondProxy.address().port,bearer:actorSecret}))
+    fs.writeFileSync(bindingPath,JSON.stringify({endpoint:'http://127.0.0.1:'+secondProxy.address().port,bearer:actorSecret,startupTracePath,controlPath}))
     assert.equal((await get('/api/oauth/profile')).status,200)
     assert.equal(connects,3);assert.equal(handshakes,3)
     assert.equal(permits.length,10)
@@ -152,6 +155,14 @@ module.exports=(async()=>{
     ])
     assert.equal(connects,4);assert.equal(handshakes,3)
     assert.equal(permits.length,11);assert.equal(received.length,8)
+    const trace=JSON.parse(fs.readFileSync(startupTracePath,'utf8'))
+    assert.equal(trace['/policy-limits'].status,304)
+    assert.equal(trace['/managed-settings'].status,404)
+    assert.equal(trace['/oauth-profile'].id,'fixture-scope')
+    assert.equal(trace['/oauth-profile'].failed,true)
+    for(const secret of [currentToken,actorSecret,tunnelBearer,'fixture-private','原生HTTPS']) {
+      assert.equal(JSON.stringify(trace).includes(secret),false)
+    }
     process.stdout.write(JSON.stringify({connects,handshakes,permits:permits.length,requests:received.length,
       query:received[1].path,lookups}))
   } finally {

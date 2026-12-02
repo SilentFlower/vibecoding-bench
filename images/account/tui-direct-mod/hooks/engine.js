@@ -3,13 +3,47 @@ const modelURLs = new Set([
   'https://api.anthropic.com/v1/messages?beta=true',
 ])
 
-async function post($, binding, action, payload) {
-  const response = await $.http.fetch(binding.endpoint + '/direct/' + action, {
+async function controlScope($, binding) {
+  return typeof binding.controlPath === 'string' ? JSON.parse(await $.fs.read(binding.controlPath)) : null
+}
+
+async function controlFetch($, binding, scope, url, init) {
+  for (;;) {
+    try { return await $.http.fetch(url, init) }
+    catch (error) {
+      if (!scope || !String(error).includes("Couldn't verify your organization's policy")) throw error
+      const current = await controlScope($, binding)
+      if (current.id !== scope.id || current.cancelled || Date.now() >= current.deadline_unix_ms) throw error
+      let trace
+      try { trace = JSON.parse(await $.fs.read(binding.startupTracePath))['/policy-limits'] } catch {}
+      if (trace?.id === scope.id && trace.failed) throw error
+      // 受管 Mod 独立分发；等待仅重验本次未发出的控制消息。
+      await new Promise(resolve => setTimeout(resolve, Math.min(100, current.deadline_unix_ms - Date.now())))
+      const resumed = await controlScope($, binding)
+      if (resumed.id !== scope.id || resumed.cancelled || Date.now() >= resumed.deadline_unix_ms) throw error
+    }
+  }
+}
+
+async function post($, binding, scope, action, payload) {
+  let response
+  try { response = await controlFetch($, binding, scope, binding.endpoint + '/direct/' + action, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + binding.bearer },
     body: JSON.stringify(payload),
   })
-  if (!response.ok) throw new Error(`直发回调 ${action} 返回 HTTP ${response.status}`)
+    if (!response.ok) throw new Error(`直发回调 ${action} 返回 HTTP ${response.status}`)
+  } catch (error) {
+    if (scope && typeof binding.failurePath === 'string') {
+      try {
+        let prior
+        try { prior = JSON.parse(await $.fs.read(binding.failurePath)) } catch {}
+        if (prior?.id !== scope.id) await $.fs.write(binding.failurePath,
+          JSON.stringify({id:scope.id, at:Date.now(), action, error:String(error)}))
+      } catch {}
+    }
+    throw error
+  }
   return JSON.parse(response.text)
 }
 
@@ -22,7 +56,7 @@ export function register(on) {
       const result = await next(e)
       if (typeof path === 'string') {
         const binding = JSON.parse(await $.fs.read(path))
-        await post($, binding, 'ready', {})
+        await post($, binding, await controlScope($, binding), 'ready', {})
         if (binding.authorize_turn === true) scopedBinding = binding
       }
       return result
@@ -43,9 +77,10 @@ export function register(on) {
       throw new Error('只允许原版 CLI 的主模型步骤申请账号传输')
     }
     const scope = {turn: e.turnId, step: e.index}
-    await post($, scopedBinding, 'turn', scope)
+    const control = await controlScope($, scopedBinding)
+    await post($, scopedBinding, control, 'turn', scope)
     try { return yield* next(e) }
-    finally { await post($, scopedBinding, 'turn', {...scope, close: true}) }
+    finally { await post($, scopedBinding, control, 'turn', {...scope, close: true}) }
   })
   on('http.fetch', { url: /^https?:\/\/(?:[^/?#]*@)?api\.anthropic\.com\.?(?::\d+)?(?:[/?#]|$)/i }, async ($, e, next) => {
     const address = String(e.url ?? e.init?.url)
@@ -61,9 +96,10 @@ export function register(on) {
     }
     if (typeof path !== 'string') return { deny: '当前账号缺少直发绑定' }
     const binding = JSON.parse(await $.fs.read(path))
+    const control = await controlScope($, binding)
     let permitted
     if (e.init.body.length <= 256 * 1024) {
-      permitted = await post($, binding, 'permit', { url: address, body: e.init.body })
+      permitted = await post($, binding, control, 'permit', { url: address, body: e.init.body })
     } else {
       // 分段只交付许可副本，原版 CLI 的实际 HTTPS 正文保持完整。
       for (let offset = 0, part = 0; offset < e.init.body.length; part++) {
@@ -71,7 +107,7 @@ export function register(on) {
         // UTF-16 代理对随同一段交付，避免 JSON 解码后改变签名或用户文字。
         const tail = e.init.body.charCodeAt(end - 1)
         if (tail >= 0xD800 && tail <= 0xDBFF) end--
-        permitted = await post($, binding, 'permit', { url: address,
+        permitted = await post($, binding, control, 'permit', { url: address,
           body_part: e.init.body.slice(offset, end), part, last: end === e.init.body.length })
         offset = end
       }
@@ -96,7 +132,7 @@ export function register(on) {
         quotaHeaders.push([lower, value])
       }
     }
-    await post($, binding, 'response', { ticket, status: value?.status ?? null,
+    await post($, binding, control, 'response', { ticket, status: value?.status ?? null,
       streaming: value?.isStreaming === true, requestId, quotaHeaders })
     return reply
   }).catch(() => ({ deny: '当前模型请求的受管直发校验失败' }))

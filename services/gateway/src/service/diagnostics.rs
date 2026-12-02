@@ -1043,6 +1043,13 @@ impl AttemptTrace {
         }
     }
 
+    /// 合并同一模型已确认的开场用量。@param usage 私有受信摘要。@return 保持部分用量标志。
+    pub(super) fn tui_partial_usage(&mut self, usage: &Value) {
+        if let Some(capture) = self.capture.as_mut() {
+            capture.observe_partial_usage(usage);
+        }
+    }
+
     fn observe(&mut self, bytes: &[u8]) {
         if let Some(capture) = self.capture.as_mut() {
             capture.observe(bytes);

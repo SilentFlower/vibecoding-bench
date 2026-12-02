@@ -12,7 +12,7 @@ import unittest
 
 from tui_capacity import (
     TUI_PROCESS_MEMORY, TuiCapacity, TuiCapacityError, TuiCapacitySnapshot,
-    TuiProcessRoom, provision_tui_room, tui_configured_processes, tui_process_override,
+    TuiProcessRoom, provision_tui_room, tui_configured_processes, tui_process_override, tui_sender_memory_pressure,
 )
 
 
@@ -94,6 +94,32 @@ class TuiCapacityTests(unittest.TestCase):
                 for lease in leases:
                     if lease is not None:
                         lease.release_after_close()
+
+    def test_sender_memory_pressure_matches_the_single_start_gate(self):
+        """两类 cgroup 上限、启动份额等值边界和未知占用均与准入一致。@return 无。"""
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            meminfo = root / "meminfo"
+            meminfo.write_text("MemTotal: 8388608 kB\nMemAvailable: 8388608 kB\n")
+            maximum, high, current = (root / name for name in ("memory.max", "memory.high", "memory.current"))
+            units = TUI_PROCESS_MEMORY
+            for hard, soft in ((str(2 * units), "max"), (str(4 * units), str(2 * units)), ("max", str(2 * units))):
+                maximum.write_text(hard)
+                high.write_text(soft)
+                room = TuiProcessRoom(meminfo=meminfo, cgroup=root, directory=root / "room", configured=4)
+                for value, shortage in ((str(units), False), (str(units + 1), True), ("未知", False)):
+                    with self.subTest(hard=hard, soft=soft, value=value):
+                        current.write_text(value)
+                        self.assertIs(tui_sender_memory_pressure(root), shortage)
+                        self.assertEqual(room.limit, 1)
+                        lease, reason = room.take()
+                        self.assertEqual(reason, "sender_memory" if shortage else None)
+                        if lease is not None:
+                            lease.release_after_close()
+            for ceiling in maximum, high:
+                ceiling.write_text("max")
+            current.write_text(str(3 * units))
+            self.assertFalse(tui_sender_memory_pressure(root))
 
     def test_provision_tui_room_keeps_locks_readable_under_ssh_umask(self):
         """核对 SSH 节点限制掩码下新建和修复共享空锁。@return 无。"""

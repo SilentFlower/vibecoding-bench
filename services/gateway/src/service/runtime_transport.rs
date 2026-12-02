@@ -86,6 +86,7 @@ pub(super) const TUI_V2_STATUS_PROTOCOL: u8 = 1;
 pub(super) const TUI_GATEWAY_ID_HEADER: &str = "x-v3-tui-message-id-mode";
 pub(super) const TUI_CAPTURE: &str = "x-v3-tui-http-capture";
 pub(super) const TUI_BODY_SOURCE: &str = "x-v3-tui-body-source";
+pub(super) const TUI_PARTIAL_USAGE: &str = "x-v3-tui-partial-usage";
 pub(super) const TUI_OPENING_USAGE_PLACEHOLDER: &str = "x-v3-tui-opening-usage-placeholder";
 pub(super) const TUI_CLI_VERSION: &str = "x-v3-tui-cli-version";
 pub(super) const TUI_SESSION_ORIGIN: &str = "x-v3-tui-session-origin";
@@ -252,6 +253,75 @@ pub(super) struct TuiGatewayIds;
 /// 已鉴权直发响应的首帧用量由投影补齐。
 #[derive(Clone, Copy)]
 pub(super) struct TuiOpeningUsagePlaceholder;
+
+/// 已鉴权事件源在 JSON 投影失败前旁读的实际开场用量，终态始终不完整。
+#[derive(Clone)]
+pub(super) struct TuiPartialUsage(pub Value);
+
+impl TuiPartialUsage {
+    /// 只投影固定数值摘要，忽略与用量无关的扩展。@param value 私有旁读值。@return 安全用量。
+    pub(super) fn from_wire(value: &Value) -> Option<Self> {
+        let source = value.as_object()?;
+        let mut usage = Map::new();
+        for key in [
+            "input_tokens",
+            "output_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        ] {
+            if let Some(count) = source.get(key).and_then(Value::as_u64) {
+                usage.insert(key.into(), count.into());
+            }
+        }
+        if let Some(split) = source.get("cache_creation").and_then(Value::as_object) {
+            let mut selected = Map::new();
+            for key in ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"] {
+                if let Some(count) = split.get(key).and_then(Value::as_u64) {
+                    selected.insert(key.into(), count.into());
+                }
+            }
+            if !selected.is_empty() {
+                usage.insert("cache_creation".into(), Value::Object(selected));
+            }
+        }
+        Some(Self(Value::Object(usage)))
+    }
+
+    /// 读取已绑定 sender 的单值私有用量头。@param response 交互来源回包。@return 部分用量证据。
+    pub(super) fn from_response(response: &reqwest::Response) -> Option<Self> {
+        if response.status() != StatusCode::BAD_GATEWAY
+            || !tui_delegates_json(response.headers())
+            || !tui_projection_marker(response.headers(), TUI_BODY_SOURCE, "interactive_cli")
+        {
+            return None;
+        }
+        let mut values = response.headers().get_all(TUI_PARTIAL_USAGE).iter();
+        let raw = values.next()?;
+        if values.next().is_some() {
+            return None;
+        }
+        let value: Value = serde_json::from_slice(&STANDARD.decode(raw.as_bytes()).ok()?).ok()?;
+        Self::from_wire(&value)
+    }
+}
+
+#[cfg(test)]
+mod partial_usage_tests {
+    use super::TuiPartialUsage;
+    use serde_json::json;
+
+    #[test]
+    fn numeric_projection_drops_secrets_and_keeps_missing_counts_unknown() {
+        let value = json!({"input_tokens":37,"output_tokens":-1,"authorization":"synthetic-secret",
+            "cache_creation":{"ephemeral_5m_input_tokens":5,"unknown":"synthetic-secret"}});
+        assert_eq!(
+            TuiPartialUsage::from_wire(&value).unwrap().0,
+            json!({"input_tokens":37,"cache_creation":{"ephemeral_5m_input_tokens":5}})
+        );
+        assert!(TuiPartialUsage::from_wire(&json!(null)).is_none());
+        assert_eq!(TuiPartialUsage::from_wire(&json!({})).unwrap().0, json!({}));
+    }
+}
 
 const META_HEADER: &str = "x-v3-request";
 const ERROR_HEADER: &str = "x-v3-transport-error";
@@ -1085,6 +1155,33 @@ fn tui_candidate_client(binding: &TransportBinding) -> Result<Client, AppError> 
 }
 
 const TUI_RECEIPT_PROBE_HEADER: &str = "x-v3-tui-receipt-probe";
+const TUI_READINESS_DEADLINE_HEADER: &str = "x-v3-tui-readiness-deadline-ms";
+
+#[cfg(target_os = "linux")]
+fn tui_source_deadline(headers: &HeaderMap) -> Result<Option<Instant>, AppError> {
+    let mut values = headers.get_all(TUI_READINESS_DEADLINE_HEADER).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let invalid = || AppError::BadRequest("V2 业务就绪期限无效".into());
+    if values.next().is_some() {
+        return Err(invalid());
+    }
+    let expires = value
+        .to_str()
+        .ok()
+        .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .ok_or_else(invalid)?;
+    let remaining = expires
+        .checked_sub(now_ms())
+        .filter(|value| *value > 0)
+        .ok_or(AppError::AdmissionLimited { retry_after: 1 })?;
+    Ok(Some(
+        Instant::now() + Duration::from_millis(remaining.min(REQUEST_BUDGET_MS)),
+    ))
+}
 
 /// 只在原 sender 的内部状态请求中使用的会话身份。
 #[derive(Deserialize, Serialize)]
@@ -1148,14 +1245,25 @@ async fn tui_status(
     binding: &TransportBinding,
     fixture: bool,
     probe: Option<&TuiReceiptProbe>,
+    request_deadline: Option<Instant>,
 ) -> Result<TuiSenderStatus, TuiV2Unavailable> {
     let mut request = client
         .get(format!(
             "{}/internal/status",
             binding.endpoint.trim_end_matches('/')
         ))
-        .bearer_auth(&binding.secret)
-        .timeout(Duration::from_secs(2));
+        .bearer_auth(&binding.secret);
+    if let Some(deadline) = request_deadline {
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(REQUEST_BUDGET_MS));
+        let expires = now_ms().saturating_add(remaining.as_millis() as u64);
+        request = request
+            .header(TUI_READINESS_DEADLINE_HEADER, expires.to_string())
+            .timeout(remaining);
+    } else {
+        request = request.timeout(Duration::from_secs(2));
+    }
     if let Some(probe) = probe {
         let value = serde_json::to_vec(probe).expect("纯会话身份可编码");
         request = request.header(TUI_RECEIPT_PROBE_HEADER, STANDARD.encode(value));
@@ -1302,7 +1410,7 @@ async fn probe_tui_account(
             predecessors,
             ..
         } = tui_transport(account, None, registered, false).await?;
-        let status = tui_status(&client, &binding, fixture, probe).await?;
+        let status = tui_status(&client, &binding, fixture, probe, None).await?;
         Ok(TuiBindingStatus {
             key: tui_sender_key(&binding, fixture),
             current_release: fixture || binding.release_id == configured_account_release(),
@@ -1670,6 +1778,7 @@ pub(super) async fn ready_tui_sender(
             &transport.binding,
             transport.fixture,
             None,
+            Some(deadline),
         )
         .await?;
         if !transport.fixture && !status.direct_https {
@@ -3947,9 +4056,15 @@ async fn status(
         if status["reason"] == json!(TuiV2Unavailable::MessagesToolAndUsageEventsUnavailable)
             && let Some(configuration) = document.tui_v2.as_ref()
         {
+            let source_deadline = tui_source_deadline(&headers)?;
             match state
                 .tui
-                .status(&config.binding, Some(configuration), receipt_probe.as_ref())
+                .status(
+                    &config.binding,
+                    Some(configuration),
+                    receipt_probe.as_ref(),
+                    source_deadline,
+                )
                 .await
             {
                 Ok(TuiSenderStatus {
@@ -4859,6 +4974,42 @@ mod tests {
     use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// 业务期限只接受单值毫秒，过期拒绝，最长沿现有请求预算。@return 无。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tui_business_status_checks_private_deadline() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(tui_source_deadline(&headers).unwrap(), None);
+        for value in ["invalid", "+42", "0"] {
+            headers.insert(
+                TUI_READINESS_DEADLINE_HEADER,
+                HeaderValue::from_static(value),
+            );
+            assert!(matches!(
+                tui_source_deadline(&headers),
+                Err(AppError::BadRequest(_))
+            ));
+        }
+        headers.insert(TUI_READINESS_DEADLINE_HEADER, HeaderValue::from_static("1"));
+        assert!(matches!(
+            tui_source_deadline(&headers),
+            Err(AppError::AdmissionLimited { retry_after: 1 })
+        ));
+        headers.insert(
+            TUI_READINESS_DEADLINE_HEADER,
+            HeaderValue::from_str(&(now_ms() + REQUEST_BUDGET_MS + 1_000).to_string()).unwrap(),
+        );
+        let before = Instant::now();
+        let deadline = tui_source_deadline(&headers).unwrap().unwrap();
+        let limit = Duration::from_millis(REQUEST_BUDGET_MS);
+        assert!(deadline >= before + limit && deadline <= Instant::now() + limit);
+        headers.append(TUI_READINESS_DEADLINE_HEADER, HeaderValue::from_static("1"));
+        assert!(matches!(
+            tui_source_deadline(&headers),
+            Err(AppError::BadRequest(_))
+        ));
+    }
 
     #[test]
     fn direct_claude_metadata_guard_only_allows_non_generation_requests() {
