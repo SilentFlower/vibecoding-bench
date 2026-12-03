@@ -41,7 +41,7 @@ from tui_cold_history import (
     current_cache_markers, direct_input_rejection, native_dialogue, paired_provider_messages, terminal_dialogue, tool_result_has_images,
     tool_result_has_text_blocks, tool_result_is_empty,
 )
-from tui_direct import DirectModel, DirectRejected, STARTUP_READS, _cli_peer
+from tui_direct import DirectModel, DirectRejected, STARTUP_READS, _cli_peer, _frame
 from tui_reconnect import ReceiptCheckpoints, digest
 from tui_input_policy import (
     CONTEXT_BETA, NATIVE_PROVIDER_FIELDS, SYSTEM_CLEAR_AT_BETA, SYSTEM_EFFORT_BETA, InputRejection,
@@ -68,6 +68,7 @@ from tui_messages import (
     valid_model_header_value,
     wire_events,
 )
+from tui_websearch import WebSearch, search_events
 from tui_workspace_launch import WorkspaceLaunchObservation, _owned_dir, _owned_file, read_bound_history
 
 # 与网关的 BINDING_TTL_MS 一致，客户端确认工具时原进程和资源名额仍随会话保留。
@@ -132,6 +133,7 @@ class _Waiting:
     # 已安装的宿主用此字段区分辅助查询与真正的子代理派工。
     agent_summary: bool = False
     classifier: bool = False
+    search_query: str | None = None
     recovering: bool = False
     fork: bool = False
     fork_origin: tuple[tuple, str] | None = None
@@ -333,8 +335,8 @@ class _Callback(BaseHTTPRequestHandler):
                 self.send_response(202)
                 self.end_headers()
                 return
-            payload = (actor.chunk_reply(reply, encoded=True) if target.path in ("/begin", "/results")
-                       else _json(reply).encode())
+            fragmented = target.path in ("/begin", "/results") or target.path == "/prompt" and "webSearch" in reply
+            payload = actor.chunk_reply(reply, encoded=True) if fragmented else _json(reply).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
@@ -435,6 +437,7 @@ class _Actor:
         self.port = None
         self.worker = None
         self.cold_history = None
+        self.web_search = None
         self.recovery_history = None
         self.fork_session = None
         self.fork_borrowed_slot = False
@@ -718,6 +721,9 @@ class _Actor:
                             ]
                         }
                     }
+                    if self.web_search is not None:
+                        # 工具名单和两层权限钩子都只在这个搜索进程开放 WebSearch。
+                        classic["hooks"]["PreToolUse"][0]["matcher"] = "^(?!WebSearch$).+$"
                     plan = self.cold_history
                     launch_plan = self.recovery_history or plan
                     if plan is not None and (plan.thinking or {}).get("display") == "summarized":
@@ -736,10 +742,12 @@ class _Actor:
                         "--settings",
                         _json(classic),
                         "--tools",
-                        "",
+                        "WebSearch" if self.web_search is not None else "",
                         "--plugin-dir",
                         str(plugin),
                     ]
+                    if self.web_search is not None:
+                        opts.extend(["--allowedTools", "WebSearch"])
                     launch_options = {}
                     resume = None
                     wait_for_mcp = False
@@ -1001,6 +1009,8 @@ class _Actor:
                 and data.get("marker") == self._terminal_marker()
             ):
                 prompt, self.prompt = self.prompt, None
+                if self.web_search is not None:
+                    return {"webSearch": self.direct.begin_web_search()}
                 if self.cold_history is not None and self.cold_history.current_blocks and self.recovery_history is None:
                     blocks = self.cold_history.submitted_blocks()
                     if self.media_paths:
@@ -1009,6 +1019,8 @@ class _Actor:
                     return {"prompt": data["marker"], "guard": self.guard_text, "blocks": blocks,
                             "media": bool(self.media_paths)}
                 return {"prompt": prompt, "guard": self.guard_text}
+            elif path == "/web-search-result" and self.web_search is not None:
+                self._finish_web_search(data)
             elif path == "/results":
                 return self._tool_results(data)
             elif path == "/begin":
@@ -1068,6 +1080,25 @@ class _Actor:
             else:
                 raise ValueError("非法原生步骤状态")
         return {}
+
+    def _finish_web_search(self, data):
+        step, _ = self.direct.current_web_search()
+        usage, observed = self.direct.web_search_evidence()
+        try:
+            if data.get("failed") is True or not step.claimed or not self.direct.http_ok or observed is None:
+                raise ValueError("缺少原版 WebSearch 的真实模型回应")
+            blocks, count = self.web_search.blocks(data.get("receipt"), observed)
+        except ValueError:
+            self.abort(ModelResponseError(502, b"", source="local_provider_event"))
+            return
+        usage = usage or {"input_tokens": 0, "output_tokens": 0}
+        wire = []
+        for event in search_events(step.native_model, blocks, count, usage):
+            step.observe(event)
+            wire.append(_frame(event))
+        step.final = wire
+        step.terminal_seen = True
+        self._finish_step()
 
     def _tool_results(self, data):
         """在持有 actor 条件锁时等待本步工具。@param data 私有查询。@return 原始回执或下次查询编号。"""
@@ -2427,6 +2458,13 @@ class SessionDriver:
             owners = (self.sessions.get(key[:-1]),)
             if ticket.classifier:
                 owners = self._waiting_tools_in_scope(key)
+            elif ticket.search_query is not None:
+                # 同主体同会话的已交付外层 WebSearch 可以借用既有的物理余位。
+                owners = (actor for actor in self._waiting_tools_in_scope(key)
+                          if any(block["type"] == "tool_use" and block["name"] == "WebSearch"
+                                 and isinstance(query := block.get("input", {}).get("query"), str)
+                                 and query.strip() == ticket.search_query
+                                 for block in actor.expected or ()))
             return ordinary_room or (
                 any(owner is not None and owner.expected and not owner.dead.is_set() for owner in owners)
                 and not any(w.offer and any(w.offer.waiting_ancestors()) for w in self.waiters)
@@ -2462,10 +2500,11 @@ class SessionDriver:
                 if identity[:5] == key[:5] and actor.expected and not actor.dead.is_set())
 
     def _waiter_dependency(self, ticket):
-        # 需要原工具的三种请求各有一个等待入口，普通请求仍按原传输上限排队。
+        # 需要原工具的辅助请求优先，普通请求仍按原传输上限排队。
         if ticket.recovering:
             return 3
-        if ticket.classifier and any(self._waiting_tools_in_scope(ticket.actor_key)):
+        if (ticket.classifier and any(self._waiting_tools_in_scope(ticket.actor_key))
+                or ticket.search_query is not None and self._eligible(ticket, False)):
             return 2
         return int(len(ticket.actor_key) == 6 and not ticket.agent_summary)
 
@@ -2493,6 +2532,12 @@ class SessionDriver:
         )
         input_format = reservation.get("input_format")
         is_native = native_input(body, input_format)
+        web_search = WebSearch.from_request(body) if self.direct_mode else None
+        if web_search is not None:
+            if reservation["continuation_only"] or not reservation.get("receipt_fork_session_protocol"):
+                raise InputRejection("unsupported_parameter")
+            # 终端由原生工具提交搜索，公开服务器声明不进入普通对话的客户端工具映射。
+            body = {key: value for key, value in body.items() if key not in ("tools", "tool_choice")}
         direct_options = direct_model_options(body, native=is_native) if self.direct_mode else None
         if self.direct_mode and is_native and native_dialogue(body) is None:
             raise InputRejection(direct_input_rejection(body["messages"], native_cc=True))
@@ -2527,7 +2572,9 @@ class SessionDriver:
             # 不同的权限请求可各自等待和提交，父子轮继续持有原工具回执。
             actor_key = (*actor_key, f"auto-mode-classifier-{uuid4().hex}")
         compaction = is_native and identity[4].startswith(COMPACT_SESSION_PREFIX)
-        side_query = summary or classifier or compaction
+        if web_search is not None:
+            actor_key = (*actor_key, "web-search", uuid4().hex)
+        side_query = summary or classifier or compaction or web_search is not None
         receipt_prefix = None
         if returned and not side_query:
             # 回执查询和认领使用同一冻结正文。进入 actor 锁前一次算出两份摘要。
@@ -2859,7 +2906,7 @@ class SessionDriver:
                     raise ValueError("原工具回执已被认领")
         launch_plan = recovery_history or cold
         prompt = launch_plan.submitted_prompt() if launch_plan is not None else prompt_text(messages)
-        fork_actor = actor_key != session_scope
+        fork_actor = actor_key != session_scope or web_search is not None
         needs_offer = agent_hint is not None and not side_query and not fork_actor
         notices = _completed_children(messages) if is_native and not side_query else {}
         with self.lock:
@@ -2900,6 +2947,7 @@ class SessionDriver:
             offer = None
             ticket = _Waiting(actor_key, agent_summary=side_query, classifier=classifier, recovering=checkpoint is not None,
                               fork=fork_actor, fork_origin=fork_origin,
+                              search_query=web_search.query if web_search is not None else None,
                               pressure_reclaim_secs=reservation.get("pressure_reclaim_secs", _PRESSURE_PARK_SECONDS))
             handoff_limit = time.monotonic() + _AGENT_HANDOFF_SECONDS
             reported_room_wait = None
@@ -3017,11 +3065,14 @@ class SessionDriver:
                         actor.room_lease = node_lease
                         actor.classifier = classifier
                         actor.cold_history = cold
+                        actor.web_search = web_search
                         actor.recovery_history = recovery_history
                         if fork_actor or classifier:
                             # 通知 sender 为本次独立进程绑定分支目录，避免写入正在等回执的父目录。
                             actor.fork_session = actor_reservation["session_id"]
-                            actor.fork_borrowed_slot = (fork_origin is not None or classifier) and not ordinary_room
+                            actor.fork_borrowed_slot = (
+                                (fork_origin is not None or classifier or web_search is not None) and not ordinary_room
+                            )
                             actor.fork_origin = fork_origin
                             actor.fork_results = fork_results
                         actor.signed_tool_models = signed_tool_models

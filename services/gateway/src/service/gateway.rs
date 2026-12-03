@@ -75,8 +75,8 @@ use crate::service::runtime_transport::{self, PreparedRequest};
 use crate::service::system_update::{InferenceCutover, UpdateActivity};
 use crate::service::tui_backend::{self, TUI_V2};
 use crate::service::tui_native_drain::{
-    NATIVE_FORK_BINDING, NativeTurn, ReceiptFork, active_agent_account, continuation_account,
-    receipt_fork, recovery_row, summary_account,
+    NATIVE_FORK_BINDING, NativeTurn, ReceiptFork, active_agent_account, active_session_account,
+    continuation_account, receipt_fork, recovery_row, summary_account,
 };
 use crate::service::tui_reconnect::{self, BeforeHeaders, Reconnects, Reservation};
 use crate::service::tui_sender_response::RefusalProjectionFailure;
@@ -1901,6 +1901,12 @@ impl GatewayService {
         let client_type = detect_client_type(&ua, &path, &body_map);
 
         let original_session = session.as_ref().and_then(RequestSession::original);
+        let web_search = messages_request
+            && body_map["tools"].as_array().is_some_and(|tools| {
+                tools
+                    .iter()
+                    .any(|tool| tool["type"] == "web_search_20250305")
+            });
         let auxiliary_session_prefix = if method == "POST"
             && path == "/v1/messages"
             && client_type == ClientType::ClaudeCode
@@ -2138,14 +2144,29 @@ impl GatewayService {
                 "V2 子代理和工具结果的原账号不符".into(),
             ));
         }
+        let search_account = if web_search
+            && runtime_transport::tui_runtime_configured()
+            && let (Some(principal), Some(session)) = (api_token, original_session)
+        {
+            if let Some(owner) = agent_account {
+                Some(owner)
+            } else {
+                active_session_account(&self.account_svc.tui_database(), principal.id, session)
+                    .await?
+            }
+        } else {
+            None
+        };
         // 分叉用请求自带的完整历史新开一轮，仍需验证原工具组归属。
         let portable_fork = scheduling_request.is_some()
             && fork.as_ref().is_some_and(|fork| !fork.source_claimed)
             && summary.is_none()
             && replay_route.is_none()
             && agent_account.is_none();
-        let can_reselect = agent_account.is_none() && (tool_owner.is_none() || portable_fork);
-        let allowed_ids = if let Some(owner) = tool_owner.or(agent_account) {
+        let can_reselect = agent_account.is_none()
+            && search_account.is_none()
+            && (tool_owner.is_none() || portable_fork);
+        let allowed_ids = if let Some(owner) = tool_owner.or(agent_account).or(search_account) {
             if blocked_ids.contains(&owner)
                 || (!allowed_ids.is_empty() && !allowed_ids.contains(&owner))
             {
@@ -2153,7 +2174,7 @@ impl GatewayService {
                     "工具结果的原账号已超出入口授权范围".into(),
                 ));
             }
-            if portable_fork {
+            if portable_fork && search_account.is_none() {
                 allowed_ids
             } else {
                 vec![owner]
@@ -2324,6 +2345,9 @@ impl GatewayService {
             if tool_owner.is_some() && !selected_v2 && !portable_fork && !replay_native_fork {
                 return Err(AppError::BadRequest("工具结果的原执行路径已退场".into()));
             }
+            if search_account.is_some() && !selected_v2 {
+                return Err(AppError::BadRequest("WebSearch 的原执行路径已退场".into()));
+            }
             if (agent_account.is_some() || native_summary) && account.request_backend != TUI_V2 {
                 return Err(AppError::BadRequest("V2 子代理的原执行路径已退场".into()));
             }
@@ -2357,7 +2381,10 @@ impl GatewayService {
                     return Err(AppError::BadRequest("V2 服务端会话不可由客户端声明".into()));
                 }
                 let fixture = runtime_transport::tui_fixture(&account);
-                let auxiliary = native_summary || auxiliary_session_prefix.is_some() || permission_classifier;
+                let auxiliary = native_summary
+                    || auxiliary_session_prefix.is_some()
+                    || permission_classifier
+                    || web_search;
                 let owner = (!auxiliary && (original_session.is_none() || !fixture))
                     .then_some((principal.id, original_session));
                 let local_fork = fork.as_ref().filter(|fork| fork.account == account.id);
@@ -2511,10 +2538,13 @@ impl GatewayService {
                 let auxiliary_session = auxiliary_session_prefix
                     .zip(original_session)
                     .map(|(prefix, session)| format!("{prefix}{session}"));
+                let standalone_search = (web_search && original_session.is_none())
+                    .then(|| format!("{SERVER_SESSION_PREFIX}{}", Uuid::new_v4()));
                 let sender_session = auxiliary_session
                     .as_deref()
                     .or(original_session)
                     .or(assigned_session.as_deref())
+                    .or(standalone_search.as_deref())
                     .ok_or_else(|| AppError::Internal("V2 会话登记缺失".into()))
                     .inspect_err(reject_classifier)?;
                 let mut owned_tool_group = turn.as_ref().is_some_and(NativeTurn::owns_continuation);

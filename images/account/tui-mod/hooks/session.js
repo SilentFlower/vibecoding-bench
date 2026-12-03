@@ -60,11 +60,38 @@ async function post($, scope, action, value = {}) {
   return JSON.parse(parts.join(''))
 }
 
+// 由原版 SDK 用本轮选项组装正文及签名。发送仍由 CLI 的受管出站许可控制。
+async function search($, scope, webSearch) {
+  const original = await $.env.get('CLAUDE_CODE_EXTRA_BODY')
+  const originalBetas = await $.env.get('ANTHROPIC_BETAS')
+  let result, failed = false
+  try {
+    const options = { ...webSearch.options, ...JSON.parse(original ?? '{}') }
+    const change = await $.env.set('CLAUDE_CODE_EXTRA_BODY', JSON.stringify(options))
+    if (change?.deny) throw new Error('搜索参数与账号策略冲突')
+    if (webSearch.betas.length) {
+      const configured = (originalBetas ?? '').split(',').map(value => value.trim()).filter(Boolean)
+      const change = await $.env.set('ANTHROPIC_BETAS', [...new Set([...configured, ...webSearch.betas])].join(','))
+      if (change?.deny) throw new Error('搜索能力与账号策略冲突')
+    }
+    const reply = await $.tool.call(webSearch.arguments)
+    failed = Boolean(reply?.deny || reply?.isError)
+    result = reply?.result
+  } catch {
+    failed = true
+  } finally {
+    await $.env.set('CLAUDE_CODE_EXTRA_BODY', original)
+    if (webSearch.betas.length) await $.env.set('ANTHROPIC_BETAS', originalBetas)
+  }
+  await post($, scope, 'web-search-result', { failed, receipt: result })
+}
+
 /** 安装该进程的回合观察和外部工具回执钩子。@param on 官方事件注册器。@return 无。 */
 export function register(on) {
   let pendingBlocks = null
   let directStep = null
   let stepScope = null
+  let activeSearch = null
   on('session.start', async ($, e, next) => {
     try {
       const scope = await controlScope($)
@@ -80,7 +107,17 @@ export function register(on) {
   on('prompt.submit', async ($, e, next) => {
     // 终端只输入发送器产生的固定标记。客户文本到达这里时已经越过终端命令解析。
     const scope = await controlScope($)
-    const { prompt, guard, blocks, media } = await post($, scope, 'prompt', { marker: e.text })
+    const { prompt, guard, blocks, media, webSearch } = await post($, scope, 'prompt', { marker: e.text })
+    if (webSearch) {
+      activeSearch = webSearch.arguments
+      try {
+        await search($, scope, webSearch)
+      } finally {
+        activeSearch = null
+      }
+      // 该输入已经交给原版 WebSearch，避免引擎再提交一笔普通生成。
+      return { drop: 'WebSearch 已接收' }
+    }
     if (blocks) pendingBlocks = { marker: prompt, blocks, media }
     return next({ ...e, text: prompt, context: [...(e.context ?? []), guard] })
   }).catch(() => ({ drop: '交互请求归属已失效' }))
@@ -214,10 +251,14 @@ export function register(on) {
     return result
   })
 
-  // 内建工具在此直接拒绝。即使回执不可用也不进入服务器工具实现。
-  on('tool.call', () => ({ deny: '工具由客户端执行' }))
+  // 独立搜索仅开放给已消费本轮 PTY 标记的插件调用，仍由原版权限链核准。
+  on('tool.call', ($, e, next) => activeSearch && next.origin?.plugin === 'flower-tui-session'
+    && !e.agentId && e.tool === 'WebSearch' && e.query === activeSearch.query
+    ? next(e) : { deny: '工具由客户端执行' })
     .catch(() => ({ deny: '工具由客户端执行' }))
-  on('tool.check', () => ({ decision: 'deny', reason: '工具由客户端执行' }))
+  on('tool.check', ($, e, next) => activeSearch && next.origin?.plugin === 'flower-tui-session'
+    && !e.agentId && e.tool === 'WebSearch' && e.input?.query === activeSearch.query
+    ? next(e) : { decision: 'deny', reason: '工具由客户端执行' })
     .catch(() => ({ decision: 'deny' }))
   on('session.append', { door: 'tool-result' }, async ($, e, next) => {
     const ids = e.message.content.filter(b => b.type === 'tool_result').map(b => b.tool_use_id)

@@ -2021,6 +2021,52 @@ transport.submit(prepared, body, ttfb_timeout).await
 - 原生OOB启动/取消与合成身份回执分别记证据。真实Google登录、身份及刷新由具备授权测试账号的外部验收独立记录，不能用合成通过冒充真实验收，模型提交预算为0。
 - `verify_agy_accounts_api.py --slow-refresh` 验证先发刷新跨越普通等待时间与缓存锁租期、维护关闸和等待中断连。成功链接绑定新代次，原刷新只执行一次。
 
+## Scenario: Claude V2 交互式 WebSearch
+
+### 1. Scope / Trigger
+
+- 适用于 Claude V2 的公开 Messages 独立搜索。账号选择、模型和网络许可沿现有 V2 入口。
+
+### 2. Signatures
+
+- `POST /v1/messages` 接收唯一工具 `{"type":"web_search_20250305","name":"web_search"}` 和一条文本用户消息。查询支持 Claude Code 原版的 `Perform a web search for the query: ` 前缀。
+- `max_uses` 为可选正整数。`allowed_domains` 与 `blocked_domains` 是互斥的可选域规则数组。规则可以是域名或带路径前缀的域名。`*` 可放在路径中。`stream` 决定公开 JSON 或 SSE。[Claude 域过滤契约](https://platform.claude.com/docs/en/agents-and-tools/tool-use/server-tools#domain-filtering)
+
+### 3. Contracts
+
+- 主体、公开会话和已登记的 V2 账号用于搜索选号，网关仍核验当前入口授权。已登记原轮的搜索使用独立的原生执行身份，原轮工具组继续等待外层回执。
+- 受管内层 PTY 消费本次标记后经原版 `$.tool.call` 执行 WebSearch。发送器只许可一次相同模型、查询和冻结工具声明的原生模型 HTTPS。普通进程仍按原权限向客户端交付工具。
+- 搜索结果使用原版回执的真实标题和 URL。固定 2.1.293 的原始响应观察由受信原进程在放行终帧前交付。账号发送器核对本轮已经开流的单次 HTTPS 票据，保留调用顺序、工具错误码及实收用量。对照回执的搜索次数与上限。
+- 域规则原样送入原版工具。公开来源按规范化主机名及路径复核。域名按完整标签匹配子域。路径按分段边界匹配，并核对路径中的通配符和 URL 点段归一化。
+- `server_tool_use.id` 和对应 `web_search_tool_result.tool_use_id` 相同。成功空结果的 `content` 为数组。原始工具错误以 `web_search_tool_result_error` 交付。
+- 原版 CLI 在 `toolUseResult.results` 中同时使用字符串记录模型摘要和工具错误。错误码取自本轮已配对的原始 `web_search_tool_result_error`。成功空结果保留原工具 ID 及空数组。`searchCount` 记录 CLI 观察到的工具调用数，公开 `usage.server_tool_use.web_search_requests` 优先保留本轮上游的计量。
+- 公开 JSON 和 SSE 按同轮原始响应的块顺序交付真实文本及工具结果。`auto` 零次搜索带有真实模型文本时，输出文本块及零搜索用量。显式要求工具调用的请求依照声明核对调用次数。
+
+### 4. Validation & Error Matrix
+
+| 条件 | 结果 |
+| --- | --- |
+| 空查询、非独立工具、无效域规则、域列表冲突、无效次数或禁用调用 | 400，`invalid_web_search`，零新增模型提交 |
+| 原账号超出当前入口授权或归属有歧义 | 沿 V2 账号或会话门禁拒绝 |
+| 模型 HTTP 失败 | 经原 V2 上游错误路径交付状态 |
+| `auto` 零次搜索且本轮含有效文本 | 200，保留真实文本及零搜索用量 |
+| 原版回执缺失、工具未完成、错绑、违反强制调用或报告的尝试超过允许次数 | 502 |
+| 实际工具错误 | 按发送票据保留已核验的工具调用 ID 和错误码，支持上游省略 `request-id` |
+| 客户端取消 | 收回搜索进程许可。原会话按原工具处理路径继续 |
+
+### 5. Scenarios and Examples
+
+- 原版 Claude Code 的外层 `WebSearch` 调用发出独立搜索请求。搜索结果返回后，外层以原 `tool_use_id` 把工具结果交回主会话。
+- 本轮 `auto` 由原版 CLI 返回零次搜索时，外层收到模型写出的正文和 `web_search_requests: 0`，沿用原工具续轮。
+- 请求允许 `example.org` 时，保留 `docs.example.org` 的来源。对后缀相似的 `example.org.evil.test` 应声明它自己的完整来源域。
+- 请求允许 `example.org/blog` 时，保留 `example.org/blog/pty-proof`。请求禁止 `example.org/blog/*` 时，排除该目录下的来源。
+- 同时提交两种域列表会被拒绝。保留本次需要的那一种约束后重试。
+
+### 6. Tests Required
+
+- `images/account/test_tui_websearch.py` 核对独立声明、调用归属、次数、域路径和非流式聚合。`images/account/test_tui_direct.py` 核对原生回包票据的开流、错绑和重复回执。
+- `deploy/flower2api/verify_tui_websearch_pty.py` 用固定版的外层和内层真实 PTY、公开网关及仅回环的 TLS 夹具，核对账号、模型、原生请求次数、零次和有搜索时的文本、两种响应、路径过滤、`request-id` 缺省时的工具错误、取消和普通 Read 续轮。
+
 ## Scenario: 反重力 Messages 与 WebSearch
 
 ### 1. Scope / Trigger

@@ -322,17 +322,7 @@ pub(super) async fn active_agent_account(
     .fetch_all(&pool)
     .await?;
     let accounts = if recorded.is_empty() {
-        sqlx::query_scalar::<_, i64>(
-            "SELECT DISTINCT t.account_id FROM tui_native_turns t JOIN accounts a ON a.id=t.account_id
-             WHERE t.principal_id=$1 AND t.session_id=$2 AND t.version=$3 AND t.tools NOT LIKE '#%'
-             AND a.request_backend=$4 LIMIT 2",
-        )
-        .bind(principal)
-        .bind(session)
-        .bind(TUI_V2_RECEIPT_VERSION)
-        .bind(TUI_V2)
-        .fetch_all(&pool)
-        .await?
+        active_session_accounts(&pool, principal, session).await?
     } else {
         recorded
     };
@@ -343,6 +333,44 @@ pub(super) async fn active_agent_account(
             "V2 子代理的原会话账号归属有歧义".into(),
         )),
     }
+}
+
+/// 查询同一入口主体和显式会话的活动 V2 账号。
+/// @param pool 账号数据库。
+/// @param principal 已认证主体。
+/// @param session 公开会话。
+/// @return 已登记的账号，多个不同账号时拒绝歧义。
+pub(super) async fn active_session_account(
+    pool: &AnyPool,
+    principal: i64,
+    session: &str,
+) -> Result<Option<i64>, AppError> {
+    match active_session_accounts(pool, principal, session)
+        .await?
+        .as_slice()
+    {
+        [] => Ok(None),
+        [account] => Ok(Some(*account)),
+        _ => Err(AppError::BadRequest("V2 原会话账号归属有歧义".into())),
+    }
+}
+
+async fn active_session_accounts(
+    pool: &AnyPool,
+    principal: i64,
+    session: &str,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT DISTINCT t.account_id FROM tui_native_turns t JOIN accounts a ON a.id=t.account_id
+         WHERE t.principal_id=$1 AND t.session_id=$2 AND t.version=$3 AND t.tools NOT LIKE '#%'
+         AND a.request_backend=$4 LIMIT 2",
+    )
+    .bind(principal)
+    .bind(session)
+    .bind(TUI_V2_RECEIPT_VERSION)
+    .bind(TUI_V2)
+    .fetch_all(pool)
+    .await
 }
 
 fn tool_digest(tools: &str) -> String {
@@ -1961,6 +1989,18 @@ mod tests {
         let parent = open(1).await.unwrap();
         let sibling = open(1).await.unwrap();
         assert_eq!(
+            super::active_session_account(&pool, 9, "session")
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            super::active_session_account(&pool, 10, "session")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
             active_agent_account(pool.clone(), 9, "session", "agent")
                 .await
                 .unwrap(),
@@ -1979,6 +2019,11 @@ mod tests {
             None
         );
         let other = open(2).await.unwrap();
+        assert!(
+            super::active_session_account(&pool, 9, "session")
+                .await
+                .is_err()
+        );
         assert!(
             active_agent_account(pool.clone(), 9, "session", "agent")
                 .await

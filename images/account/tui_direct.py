@@ -147,6 +147,8 @@ class DirectModel:
         self.step = None
         self.ticket = None
         self.http_ok = False
+        self.web_search_ticket = None
+        self.web_search_reply = None
         self.transcript = self.request_id = None
         self.transcript_offset = 0
         self.opening_path = None
@@ -170,31 +172,45 @@ class DirectModel:
         self.transcript = _project_history_dir(config, work) / (self.session_id + ".jsonl")
         return selected
 
-    def opening_usage(self):
-        """读取同一 CLI 本次 HTTPS 响应首帧的用量。@return 实测计数或空值。"""
-        if not self.read_opening or not self.request_id or self.actor.process is None:
+    def _response_record(self, limit):
+        if not self.read_opening or not self.request_id or self.actor.process is None or self.opening_path is None:
             return None
         try:
             with ExitStack() as stack:
                 directory = _owned_dir(stack, self.opening_path.parent)
                 with _owned_file(directory, self.opening_path.name) as source:
-                    data = json.loads(source.read(1025))
-            if (data["pid"] != self.actor.process.pid or data["request"] != self.request_id
-                    or not isinstance(data["usage"], dict)):
-                return None
-            keys = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
-            usage = {key: data["usage"][key] for key in keys if key in data["usage"]}
-            if ("input_tokens" in usage and "output_tokens" in usage
-                    and all(type(n) is int and 0 <= n <= (1 << 53) - 1 for n in usage.values())):
-                split = data["usage"].get("cache_creation")
-                lifetimes = ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")
-                if (isinstance(split, dict) and all(type(split.get(k)) is int and split[k] >= 0 for k in lifetimes)
-                        and sum(split[k] for k in lifetimes) == usage.get("cache_creation_input_tokens")):
-                    usage["cache_creation"] = {k: split[k] for k in lifetimes}
-                return usage
+                    data = json.loads(source.read(limit + 1))
+            if (data["pid"] == self.actor.process.pid and data["request"] == self.request_id
+                    and isinstance(data["usage"], dict)):
+                return data
         except (OSError, ValueError, KeyError, TypeError):
             pass
         return None
+
+    @staticmethod
+    def _record_usage(data):
+        if data is None:
+            return None
+        keys = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+        usage = {key: data["usage"][key] for key in keys if key in data["usage"]}
+        if ("input_tokens" not in usage or "output_tokens" not in usage
+                or not all(type(n) is int and 0 <= n <= (1 << 53) - 1 for n in usage.values())):
+            return None
+        split = data["usage"].get("cache_creation")
+        lifetimes = ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")
+        if (isinstance(split, dict) and all(type(split.get(k)) is int and split[k] >= 0 for k in lifetimes)
+                and sum(split[k] for k in lifetimes) == usage.get("cache_creation_input_tokens")):
+            usage["cache_creation"] = {k: split[k] for k in lifetimes}
+        return usage
+
+    def opening_usage(self):
+        """读取同一 CLI 本次 HTTPS 响应首帧的用量。@return 实测计数或空值。"""
+        return self._record_usage(self._response_record(1024))
+
+    def web_search_evidence(self):
+        """取得当前原生 HTTPS 票据确认的搜索终态。@return 用量、服务器工具结果索引。"""
+        data = self.web_search_reply
+        return self._record_usage(data), data.get("search") if data is not None else None
 
     def _signature_error(self, request_id, quota_headers):
         if not self.read_opening or not request_id or self.actor.process is None:
@@ -286,6 +302,34 @@ class DirectModel:
             raise DirectRejected('本轮发送许可或账号凭据已过期')
         return step, handle
 
+    def begin_web_search(self):
+        """在真实 PTY 消费本轮标记后开放一次原版搜索。@return 核对过的工具调用参数。"""
+        actor = self.actor
+        step, handle = actor.step, actor.claim
+        if (step is None or step.native is not None or handle is None or not handle.sent
+                or actor.web_search is None or self.authorized_turn is not None):
+            raise DirectRejected("缺少有效的 WebSearch 预留")
+        step.native = (actor.control_id, 0)
+        step.native_model = actor.settings["model"]
+        self._current(sending=True)
+        self.authorized_turn = (step, step.native)
+        return actor.web_search.invocation(self._web_search_options(handle), handle.model_betas)
+
+    def _web_search_options(self, handle):
+        options = {key: handle.direct_options[key] for key in (
+            "max_tokens", "temperature", "top_p", "top_k", "service_tier",
+        ) if key in handle.direct_options}
+        if "max_tokens" not in options and "max_tokens" in self.actor.settings:
+            options["max_tokens"] = self.actor.settings["max_tokens"]
+        return options
+
+    def current_web_search(self):
+        """取得当前独立搜索步骤。@return 所属模型步骤及提交预留。"""
+        step, handle = self._current()
+        if self.actor.web_search is None or step.stopped or self.authorized_turn != (step, step.native):
+            raise DirectRejected("当前回执与本轮 WebSearch 不符")
+        return step, handle
+
     def authorize_turn(self, data):
         """由账号的受管 Mod 绑定 293 核心回合。@param data 原版步骤事件。@return 确认。"""
         with self.actor.changed:
@@ -306,9 +350,19 @@ class DirectModel:
     def transport(self, action, data):
         """接收原进程传输观察器的私有认领。@param action 发送或回包。@param data 模型事实。@return 同轮许可。"""
         with self.actor.changed:
-            step, handle = self._current(sending=action != '/transport/interrupted-tool')
+            step, handle = self._current(sending=action in ('/transport/offer', '/transport/status'))
             if not self.transport_bearer or self.authorized_turn != (step, step.native):
                 raise DirectRejected('该模型请求没有对应的受管核心回合')
+            if action == '/transport/web-search-reply':
+                reply = data.get('reply')
+                if (getattr(self.actor, 'web_search', None) is None or not self.http_ok or step is not self.step
+                        or self.web_search_ticket is None or data.get('ticket') != self.web_search_ticket
+                        or not isinstance(reply, dict) or not isinstance(reply.get('usage'), dict)
+                        or not isinstance(reply.get('search'), dict)):
+                    raise DirectRejected('搜索终态与当前模型响应不符')
+                self.web_search_ticket = None
+                self.web_search_reply = reply
+                return {}
             if action == '/transport/interrupted-tool':
                 if (handle.kind == 'continuation' and self.request_id == data.get('request')
                         and ((step.partial_client_tool and self.interrupted_tool(step)) or (
@@ -362,9 +416,17 @@ class DirectModel:
                 self.retry_history = self.repair_tools = self.history_text = self.original_rejection = None
                 _audit('tui_direct_model_permitted', handle, step=step.native[1], repair_attempt_id=self.retry_attempt)
                 return {'ticket': self.ticket}
-            if step.claimed or not actor._main_request(body, handle):
-                raise DirectRejected('模型输入不匹配或本步骤已取得许可')
-            for key, expected in handle.direct_options.items():
+            web_search = getattr(actor, "web_search", None)
+            if web_search is not None:
+                self.current_web_search()
+                if step.claimed or not web_search.matches_request(body, step.native_model):
+                    raise DirectRejected("原生搜索的声明、查询或模型不符")
+                options = self._web_search_options(handle)
+            else:
+                if step.claimed or not actor._main_request(body, handle):
+                    raise DirectRejected('模型输入不匹配或本步骤已取得许可')
+                options = handle.direct_options
+            for key, expected in options.items():
                 value = body.get(key)
                 if key == 'output_config' and isinstance(value, dict):
                     value = {option: value[option] for option in expected if option in value}
@@ -383,6 +445,8 @@ class DirectModel:
             self.repair_tools = (body.get('tools'), body.get('tool_choice')) if self.repair_input else None
             self.retry_attempt = None
             self.step, self.ticket = step, token_urlsafe(32)
+            if web_search is not None:
+                self.web_search_ticket = self.ticket
             self.http_ok, self.projection = False, None
             self.request_id = None
             self.read_opening = False
@@ -403,7 +467,7 @@ class DirectModel:
             actor._claim_model_step(step)
             _audit('tui_direct_model_permitted', handle, step=step.native[1],
                    model_tools_count=len(body.get('tools') or []))
-            return {'ticket': self.ticket}
+            return {'ticket': self.ticket, 'webSearch': True} if web_search is not None else {'ticket': self.ticket}
 
     def recovery(self, data):
         """向当前 CLI 的原生步骤交付已获准重试的历史。@param data 原步骤标识。@return 修复决定。"""
@@ -624,7 +688,7 @@ class DirectModel:
                 actor.abort(ModelResponseError(status, b'', source='managed_oauth_http', quota_headers=handle.quota_headers))
             elif status == 200 and payload.get('streaming') is True:
                 self.http_ok = True
-                if getattr(handle, 'stream', False):
+                if getattr(handle, 'stream', False) and getattr(actor, 'web_search', None) is None:
                     # 只有同次上游 200/SSE 才开放公开响应。注释不计入首输出或模型用量。
                     handle.upstream_sse_opened = True
                     handle.opening_usage_placeholder = not (self.read_opening and self.request_id)

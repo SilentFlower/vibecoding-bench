@@ -2328,6 +2328,11 @@ pub(super) fn tui_input_rejection(reason: &str) -> Option<AppError> {
         ("invalid_content", S::BAD_REQUEST, "消息 content 必须为文本或内容块数组"),
         ("invalid_system", S::BAD_REQUEST, "system 必须为文本或文本块数组"),
         ("invalid_tools", S::BAD_REQUEST, "tools 必须为对象数组"),
+        (
+            "invalid_web_search",
+            S::BAD_REQUEST,
+            "WebSearch 需要有效的独立声明、文本查询及搜索约束",
+        ),
         ("invalid_max_tokens", S::BAD_REQUEST, "max_tokens 必须为有限数值"),
         ("invalid_temperature", S::BAD_REQUEST, "temperature 必须为有限数值"),
         ("invalid_stream", S::BAD_REQUEST, "stream 必须为布尔值"),

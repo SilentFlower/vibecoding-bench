@@ -9,7 +9,9 @@ if (process.env.FLOWER_TUI_DIRECT_REQUIRED === '1') {
   require('./startup-https.cjs').installStartupHTTPS(process.env.FLOWER_TUI_DIRECT_BINDING)
 }
 
-/** 将同一子进程的开场用量原子交给投影器。@param request 上游回执 ID。@param value 原始开场。 */
+/** 将同一子进程的开场用量原子交给投影器。@param request 上游回执 ID。
+ * @param value 用量所在的消息。@return 无。
+ */
 function save(request, value) {
   if (value?.type !== 'message_start' || value.message?.type !== 'message') return
   const source = value.message.usage
@@ -45,14 +47,16 @@ function store(name, record) {
 }
 
 /** 旁读同一响应的计数和工具边界。@param body 原始字节流。@param request 上游回执 ID。
- * @param signal 原请求的取消信号。@return 原字节流。
+ * @param signal 原请求的取消信号。@param searchTicket 获准搜索的原生响应票据。@return 原字节流。
  */
-function opening(body, request, signal) {
+function opening(body, request, signal, searchTicket) {
   const decoder = new TextDecoder()
-  let prefix = '', thinking = null
+  let prefix = '', thinking = null, searchUsage = null, searchReply = null
   let started = false, observedTool = false, blocked = false, nextIndex = 0, cancelled = false
   let legacyBlocked = false, complete = false, ended = false, lastProgress
   const openBlocks = new Map()
+  const searchBlocks = searchTicket ? [] : null
+  const searchText = searchBlocks ? new Map() : null
   function observeToolBoundary(event) {
     if (blocked || event.type === 'ping') return
     if (complete) { blocked = true; return }
@@ -100,6 +104,45 @@ function opening(body, request, signal) {
     const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')
     if (!data) return
     const event = JSON.parse(data)
+    if (searchBlocks) {
+      if (event.type === 'ping') return
+      if (complete) { blocked = true; return }
+      if (event.type === 'message_start') searchUsage = event.message?.usage ?? {}
+      else if (event.type === 'content_block_start') {
+        const block = event.content_block
+        if (block?.type === 'server_tool_use' && block.name === 'web_search') {
+          searchBlocks.push({ type: block.type, id: block.id })
+        } else if (block?.type === 'web_search_tool_result') {
+          const error = Array.isArray(block.content) ? null : block.content?.error_code
+          if (error !== null && (block.content?.type !== 'web_search_tool_result_error' || typeof error !== 'string')) {
+            throw new Error('搜索结果类型无效')
+          }
+          searchBlocks.push({ type: block.type, tool_use_id: block.tool_use_id, error_code: error })
+        } else if (block?.type === 'text') {
+          if (!Number.isSafeInteger(event.index) || searchText.has(event.index) || typeof block.text !== 'string') {
+            throw new Error('搜索文本开场无效')
+          }
+          const text = { type: 'text', text: block.text }
+          searchText.set(event.index, text)
+          searchBlocks.push(text)
+        }
+      } else if (event.type === 'content_block_delta' && event.delta?.type === 'text_delta') {
+        const text = searchText.get(event.index)
+        if (!text || typeof event.delta.text !== 'string') throw new Error('搜索文本分片无效')
+        text.text += event.delta.text
+      } else if (event.type === 'content_block_stop') {
+        searchText.delete(event.index)
+      } else if (searchUsage && event.type === 'message_delta') {
+        searchUsage = { ...searchUsage, ...event.usage }
+      } else if (searchUsage && event.type === 'message_stop') {
+        complete = true
+        // 原始块顺序区分模型文本和工具错误。终帧放行前将两者一并绑定到本轮票据。
+        if (!searchText.size) {
+          searchReply = { usage: searchUsage, search: { blocks: searchBlocks, requests: searchUsage.server_tool_use?.web_search_requests } }
+        }
+      }
+      return
+    }
     observeToolBoundary(event)
     if (event.type === 'message_start') return save(request, event)
     if (event.type === 'content_block_start' && event.content_block?.type === 'thinking') {
@@ -175,6 +218,14 @@ function opening(body, request, signal) {
         return
       }
       inspect(part.value)
+      if (searchReply) {
+        const reply = searchReply
+        searchReply = null
+        if (!blocked && !signal?.aborted) {
+          await transport('web-search-reply', { ticket: searchTicket, reply }).catch(() => {})
+        }
+      }
+      if (cancelled) return
       controller.enqueue(part.value)
     },
     cancel(reason) {
@@ -259,10 +310,12 @@ if (NativeSession && process.env.FLOWER_TUI_DIRECT_REQUIRED === '1') {
     async fetch(input, init) {
       const url = String(input?.url ?? input)
       const model = url === 'https://api.anthropic.com/v1/messages' || url === 'https://api.anthropic.com/v1/messages?beta=true'
-      let ticket
+      let ticket, webSearch
       if (processEgress && new URL(url).hostname.toLowerCase().replace(/\.$/, '') === 'api.anthropic.com') {
         if (!model || init?.method !== 'POST' || typeof init.body !== 'string') throw new Error('模型目标未获准')
-        ticket = (await transport('offer', {url, body: init.body})).ticket
+        const permit = await transport('offer', {url, body: init.body})
+        ticket = permit.ticket
+        webSearch = permit.webSearch
         if (typeof ticket !== 'string') throw new Error('模型步骤缺少传输票据')
       }
       const response = await super.fetch(input, init)
@@ -272,12 +325,12 @@ if (NativeSession && process.env.FLOWER_TUI_DIRECT_REQUIRED === '1') {
             && /^application\/json\b/i.test(response.headers.get('content-type') ?? '') && response.body) {
           await observeSignatureError(response, id)
         }
-        if (model && response.status === 200 && /^req_[A-Za-z0-9]{1,124}$/.test(id ?? '')
+        if (model && response.status === 200 && (webSearch || /^req_[A-Za-z0-9]{1,124}$/.test(id ?? ''))
             && /^text\/event-stream\b/i.test(response.headers.get('content-type') ?? '') && response.body) {
           let delivered = response.body
           // 先确认响应接受此只读属性，再接入原流。观察端失败时 CLI 仍可直接读取原字节。
           Object.defineProperty(response, 'body', { get: () => delivered, configurable: true })
-          delivered = opening(delivered, id, init?.signal ?? input?.signal)
+          delivered = opening(delivered, id, init?.signal ?? input?.signal, webSearch ? ticket : undefined)
         }
       } catch {}
       if (ticket !== undefined) {

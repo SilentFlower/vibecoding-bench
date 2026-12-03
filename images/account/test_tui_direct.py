@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 from tui_direct import DirectModel, DirectRejected, MODEL_PATHS, _policy_response
 from tui_messages import ModelResponseError, WireStep
 from tui_session import _Actor
+from tui_websearch import WebSearch
 
 
 class DirectModelTests(TestCase):
@@ -388,6 +389,38 @@ class DirectModelTests(TestCase):
         direct.authorize_turn({**self.scope, 'close':True})
         with self.assertRaises(DirectRejected):
             direct.transport('/transport/status', {**granted, 'status':200})
+
+    def test_web_search_reply_requires_its_started_transport_ticket(self):
+        """搜索终态绑定已开流的单次出站票据。@return 无。"""
+        body = {"model": self.step.native_model, "stream": True, "messages": [{"role": "user", "content": "查找来源"}],
+                "tools": [{"type": "web_search_20250305", "name": "web_search"}]}
+        self.actor.cli_version = "2.1.293"
+        self.actor.web_search = WebSearch.from_request(body)
+        self.actor.control_id = "search"
+        self.actor.settings = {"model": body["model"]}
+        self.claim.sent = True
+        self.claim.model_betas = []
+        self.step.native = None
+        direct = DirectModel(self.actor)
+        direct.started.set()
+        direct.begin_web_search()
+        permit = direct.transport("/transport/offer", {"url": MODEL_PATHS[0], "body": json.dumps(body)})
+        ticket = permit["ticket"]
+        observed = {"blocks": [{"type": "server_tool_use", "id": "srvtoolu_fixture"},
+                               {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_fixture", "error_code": "unavailable"}],
+                    "requests": 0}
+        payload = {"ticket": ticket, "reply": {"usage": self.usage, "search": observed}}
+        action = "/transport/web-search-reply"
+        with self.assertRaises(DirectRejected):
+            direct.transport(action, payload)
+        direct.transport("/transport/status", {"ticket": ticket, "status": 200, "streaming": True})
+        with self.assertRaises(DirectRejected):
+            direct.transport(action, {**payload, "ticket": "stale"})
+        direct.transport(action, payload)
+        self.assertIsNone(direct.request_id)
+        self.assertEqual(direct.web_search_evidence(), (self.usage, observed))
+        with self.assertRaises(DirectRejected):
+            direct.transport(action, payload)
 
     def test_repaired_history_pages_preserve_unicode_and_scope(self):
         """大回执按同一步分段取回，错误步骤无法读到历史。@return 无。"""
