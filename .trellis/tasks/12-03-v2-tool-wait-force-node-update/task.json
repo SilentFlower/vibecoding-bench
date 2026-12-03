@@ -1,0 +1,43 @@
+{
+  "id": "v2-tool-wait-force-node-update",
+  "name": "v2-tool-wait-force-node-update",
+  "title": "缩短 V2 工具等待并在系统升级时停止旧运行环境",
+  "description": "",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "platform",
+  "priority": "P2",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-12-03",
+  "completedAt": "2026-12-03",
+  "closeout": {
+    "status": "closed",
+    "closedAt": "2026-12-03T12:26:41Z",
+    "blockers": []
+  },
+  "branch": "flower2api",
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {},
+  "progress": {
+    "updatedAt": "2026-12-03T12:26:41.469616+00:00",
+    "completedSteps": [
+      "工具等待与升级强制换版的实现及双节点验收通过",
+      "已将分支已有的交互式搜索、反重力账号选核与本次修复一并发行",
+      "签名目录和实际镜像核验通过，生产管理页已完成 v1.52.0 安装",
+      "两个远端节点恢复就绪，7 个环境的 21 个账号角色均已按目标镜像运行"
+    ],
+    "partialStep": null,
+    "nextStep": "任务已完成",
+    "notes": "生产系统更新期间暂停接单 14 秒，两库快照核验通过。节点就绪后观测到实际请求成功。点击升级时待回执为零，带待回执中断和迟到回传由独立双节点升级演练覆盖。"
+  }
+}
