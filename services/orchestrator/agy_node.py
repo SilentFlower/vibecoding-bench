@@ -12,7 +12,7 @@ from account_runtime import RuntimeCapacityUnavailable, _read_json, active_accou
 from account_update_identity import configured_release
 from agy_capacity import CapacityError, _receipt as capacity_receipt, change_capacity
 from agy_environment import account_input, capture, lookup, sender_config, stop_environment, summary, transport
-from agy_kernel import activate, catalog, selection, verify_candidate
+from agy_kernel import kernel_control, selection, verify_candidate
 from agy_node_contract import AgyCapacity, AgyCapture, AgyControl, AgyIngress, AgyLocation, AgyPreparation
 from agy_runtime.capture import read_snapshot, save_ingress
 from cluster_archive import AgyArchiveIdentity
@@ -239,13 +239,8 @@ class AgyNode:
                 result = read_cpu_resources(runtime, row)
             elif action == 'cpu-set':
                 result = set_cpu_resources(runtime, row, body['expected_generation'], body['expected_revision'], body['cpus'])
-            elif action == 'kernel-read':
-                result = catalog(runtime, row)
-            elif action == 'kernel-set':
-                sender = role_container(runtime, row, 'sender') if row.get('sender_container_id') else None
-                if sender is not None:
-                    sender.reload()
-                result = activate(runtime, row, body, sender if sender is not None and sender.status == 'running' else None)
+            elif action in ('kernel-read', 'kernel-set', 'kernel-stage', 'kernel-apply'):
+                result = kernel_control(runtime, row, action, body)
             else:
                 if runtime._running_sender_active(row) and (action != 'reconcile'
                         or summary(runtime, row).get('reconcile_allowed') is not True):

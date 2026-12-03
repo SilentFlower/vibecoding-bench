@@ -755,9 +755,45 @@ export interface ProxyRoute {
   users: { kind: 'gateway' | 'task' | 'draft' | 'authorization'; id: string; name: string; status: string; in_flight: number | null }[];
   sync_pending?: boolean; references_complete: boolean; active_accounts: number; in_flight: number;
 }
+/** 反重力账号可从同批发行选择的产品内核。 */
+export type AgyKernelPreset = '1.5.9' | '1.5.20-v1' | '1.5.20-v2'
+
+/** 实际生效的配置身份，历史摘要或待核对身份可能缺少产品预设。 */
+export interface AgyKernelIdentity {
+  kernel: string | null
+  preset: AgyKernelPreset | null
+  source_version?: string
+  backend?: 'agy' | 'agy_tui'
+}
+
+/** 来自账号所属环境及中央待切记录的公开状态。 */
+export interface AgyKernelState {
+  current: AgyKernelIdentity | null
+  pending: AgyKernelPreset | null
+  revision: string | null
+  error: string | null
+}
+
+/** 编辑时核对的环境内核及代次。 */
+export interface AgyKernelView {
+  generation: number
+  kernel: string | null
+  selection?: AgyKernelState
+}
+
+/** 带原读回快照的显式选择。 */
+export interface AgyKernelChange {
+  expected_generation: number
+  expected_kernel: string | null
+  expected_revision: string | null
+  expected_account_id: number
+  preset: AgyKernelPreset
+}
+
 /** 账号诊断读取的环境公开摘要，身份匹配采用网关账号ID。 */
 export interface RuntimeEnvironmentSummary {
   environment_id: string; gateway_account_id?: number | null; state: string;
+  agy_kernel?: AgyKernelState;
   cli_versions?: string[]; native_kernel?: { current?: { release?: string } | null } | null;
   run_window?: { message?: string } | null;
 }
@@ -784,8 +820,16 @@ export const api = {
   /** 读取系统更新底座及实际安装。@param signal 取消信号。@return 更新状态。 */
   /** 读取任务运行数量，使用数据库聚合避免下载运行列表。@param signal 取消信号。@return 活动运行数。 */
   runtimeSummary: (signal?: AbortSignal) => request<{active_runs:number}>('GET','/runtime/api/summary',undefined,signal),
-  /** 读取账号诊断摘要。@param signal 取消信号。@return 环境公开列表。 */
-  runtimeEnvironments: (signal: AbortSignal) => request<RuntimeEnvironmentSummary[]>('GET', '/runtime/api/environments', undefined, signal),
+  /** 读取环境公开摘要。@param signal 取消信号。@param agyAccounts 本批反重力网关账号。@return 环境公开列表。 */
+  runtimeEnvironments: (signal: AbortSignal, agyAccounts?: number[]) => {
+    const query = new URLSearchParams()
+    for (const id of agyAccounts ?? []) query.append('agy_accounts', String(id))
+    return request<RuntimeEnvironmentSummary[]>('GET', '/runtime/api/environments' + (query.size ? `?${query}` : ''), undefined, signal)
+  },
+  /** 从原管理入口读取账号所属环境的选择。@param id 逻辑环境。@param signal 取消读取。@return 生效和待切。 */
+  agyKernel: (id: string, signal: AbortSignal) => request<AgyKernelView>('GET', `/runtime/api/environments/${encodeURIComponent(id)}/agy-kernel`, undefined, signal),
+  /** 保存带代次核验的产品选择。@param id 逻辑环境。@param change 显式选择及原状态。@return 实际回执。 */
+  selectAgyKernel: (id: string, change: AgyKernelChange) => request<AgyKernelView>('POST', `/runtime/api/environments/${encodeURIComponent(id)}/agy-kernel`, change),
   /** 读取当前控制端版本，独立于宿主更新器。@param signal 取消信号。@return 版本或未知值。 */
   systemPlatformVersion: (signal?: AbortSignal) => request<SystemPlatformVersion>('GET', '/runtime/api/system-updates/version', undefined, signal),
   systemUpdateStatus: (signal?: AbortSignal) => request<SystemUpdateStatus>('GET', '/runtime/api/system-updates/status', undefined, signal),

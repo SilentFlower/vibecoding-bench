@@ -2,12 +2,17 @@
 import asyncio
 import copy
 import json
+import sys
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.async_api import async_playwright, expect
 from verify_accounts_design import AccountDesignFixture
 from verify_environment_ui import BASE, ROOT
+from source_layout import source_path
+
+sys.path.insert(0, str(source_path(ROOT, 'orchestrator')))
+from agy_kernel_release import PRESET_KERNELS
 
 
 async def token_color(page, name):
@@ -50,10 +55,50 @@ class PlatformFixture(AccountDesignFixture):
         self.accounts[0].update(current_concurrency=1, active_requests=1, rpm_current=5, queued_requests=2)
         self.oauth_sessions = {}
         self.held_generate = None
+        self.kernels = {i: {'current': self.kernel_identity('1.5.9'), 'pending': None,
+            'revision': None, 'error': None} for i in (1, 2)}
+        self.busy_kernels = set()
+        self.broken_kernels = set()
+
+    @staticmethod
+    def kernel_identity(preset):
+        """生成与产品目录一致的版本身份。@param preset 当前选项。@return 生效身份。"""
+        return {'kernel': PRESET_KERNELS[preset], 'preset': preset, 'source_version': preset.split('-')[0],
+            'backend': 'agy_tui' if preset.endswith('-v2') else 'agy'}
+
+    def settle_kernel(self, account):
+        """释放原工作后应用已受理的选择。@param account 原账号。@return 无。"""
+        self.busy_kernels.discard(account)
+        state = self.kernels[account]
+        state.update(current=self.kernel_identity(state['pending']), pending=None, revision=None)
 
     async def route(self, route):
         """模拟平台授权和取消，记录准确请求。@param route 请求。@return 无。"""
-        path = urlsplit(route.request.url).path
+        parsed = urlsplit(route.request.url)
+        path = parsed.path
+        if path == '/runtime/api/environments':
+            query = parse_qs(parsed.query)
+            visible = set(map(int, query.get('agy_accounts', self.kernels)))
+            rows = [{'environment_id': str(i)*32, 'gateway_account_id': i, 'state': 'ready', 'generation': 4,
+                'agy_kernel': state} for i, state in self.kernels.items() if i in visible]
+            return await self.respond(route, rows)
+        if path.endswith('/agy-kernel'):
+            account = int(path.split('/')[-2][0])
+            state = self.kernels[account]
+            if route.request.method == 'POST':
+                body = route.request.post_data_json
+                self.writes.append(dict(path=path, method='POST', body=body))
+                assert body == {'expected_account_id': account, 'expected_generation': 4,
+                    'expected_revision': state['revision'], 'expected_kernel': state['current']['kernel'],
+                    'preset': body['preset']}, body
+                if account in self.broken_kernels:
+                    state.update(pending=None, revision='a'*32, error='账号镜像的内核归档摘要失配')
+                    return await self.respond(route, {'detail': state['error']}, 409)
+                if account in self.busy_kernels:
+                    state.update(pending=body['preset'], revision='b'*32, error=None)
+                else:
+                    state.update(current=self.kernel_identity(body['preset']), pending=None, revision=None, error=None)
+            return await self.respond(route, {'generation':4, 'kernel':state['current']['kernel'], 'selection':state})
         if path == '/admin/proxies':
             return await self.respond(route, {'data': [self.selected_proxy],
                 'total': 1, 'page': 1, 'page_size': 20, 'total_pages': 1})
@@ -80,6 +125,65 @@ class PlatformFixture(AccountDesignFixture):
             return await self.respond(route, dict(access_token='synthetic-at',refresh_token='synthetic-rt',
                 expires_at=4070908800,expires_in=3600,email_address=email))
         return await super().route(route)
+
+
+async def verify_kernels(page, fixture, first, second):
+    """使用实际账号表单验收选项、保存载荷、失败与新会话读回。@param page 页面。@param fixture 合成接口。@param first 主账号卡。@param second 隔离卡。@return 无。"""
+    dialog = page.get_by_role('dialog')
+    group = dialog.get_by_role('radiogroup', name='请求内核')
+    save = dialog.get_by_role('button', name='保存修改', exact=True)
+    routing = first.locator('.account-routing')
+
+    async def open_editor():
+        await first.get_by_role('button', name='编辑', exact=True).click()
+        await expect(group.get_by_role('radio', name='1.5.20 V1（原生）')).to_be_enabled()
+
+    await open_editor()
+    await expect(group.get_by_role('radio')).to_have_count(3)
+    await expect(group.get_by_role('radio', name='1.5.9（内置默认）')).to_be_checked()
+    await group.get_by_role('radio', name='1.5.20 V1（原生）').click()
+    await save.click()
+    await expect(dialog).to_have_count(0)
+    await expect(routing).to_contain_text('1.5.20 V1（原生）')
+    await expect(second.locator('.account-routing')).to_contain_text('1.5.9（内置默认）')
+
+    fixture.busy_kernels.add(1)
+    await open_editor()
+    await group.get_by_role('radio', name='1.5.20 V2（交互终端）').click()
+    await save.click()
+    await expect(dialog).to_have_count(0)
+    await expect(routing).to_contain_text('1.5.20 V1（原生）')
+    await expect(routing).to_contain_text('待切换至 1.5.20 V2（交互终端）')
+    await page.reload()
+    await open_editor()
+    await expect(dialog).to_contain_text('等待切换到 1.5.20 V2（交互终端）')
+    await dialog.get_by_role('button', name='取消', exact=True).click()
+    fixture.settle_kernel(1)
+    await page.reload()
+    await expect(routing).to_contain_text('1.5.20 V2（交互终端）')
+    await expect(routing).not_to_contain_text('待切换至')
+
+    fixture.broken_kernels.add(1)
+    await open_editor()
+    await group.get_by_role('radio', name='1.5.20 V1（原生）').click()
+    await save.click()
+    await expect(dialog.get_by_role('alert').filter(has_text='归档摘要失配')).to_be_visible()
+    await expect(dialog).to_contain_text('当前生效 1.5.20 V2（交互终端）')
+    await expect(group.get_by_role('radio', name='1.5.20 V1（原生）')).to_be_checked()
+    fixture.broken_kernels.discard(1)
+    await save.click()
+    await expect(dialog).to_have_count(0)
+
+    fixture.kernels[2]['current'] = {'kernel':'f'*64, 'preset':None, 'source_version':'1.5.20', 'backend':'agy'}
+    await page.reload()
+    await expect(second.locator('.account-routing')).to_contain_text('原生历史登记')
+    await second.get_by_role('button', name='编辑', exact=True).click()
+    await expect(dialog).to_contain_text('ffffffffffff')
+    await expect(group.get_by_role('radio', checked=True)).to_have_count(0)
+    writes = len([write for write in fixture.writes if write['path'].endswith('/agy-kernel')])
+    await save.click()
+    await expect(dialog).to_have_count(0)
+    assert writes == len([write for write in fixture.writes if write['path'].endswith('/agy-kernel')])
 
 
 async def main():
@@ -112,31 +216,32 @@ async def main():
         await expect(second.locator('.agy-account-usage')).to_contain_text('未刷新')
         # 反重力账号与 CC 账号同样按调度优先级展示并进入调度详情（主线 aa2ad36e 起不再显示「低负载优先」）。
         await expect(first.locator('.account-routing')).to_contain_text('调度优先级')
-        await expect(first.locator('.account-routing')).to_contain_text('原生运行时 Antigravity')
+        await expect(first.locator('.account-routing')).to_contain_text('1.5.9（内置默认）')
         await expect(first.locator('.account-live-metrics button')).to_have_count(4)
         await expect(first.locator('.account-live-metrics button').nth(1)).to_contain_text('5')
         await expect(first.locator('.account-live-metrics button').nth(3)).to_contain_text('在途请求')
         await first.get_by_role('button',name='编辑',exact=True).click()
         dialog = page.get_by_role('dialog')
         switch = dialog.get_by_role('checkbox',name='系统提示词同形体转换')
-        reminder = dialog.get_by_role('checkbox', name='系统提示词移入用户消息（试验）')
+        policy = dialog.get_by_role('combobox', name='客户端系统提示词')
         await expect(switch).not_to_be_checked()
-        await expect(reminder).not_to_be_checked()
+        await expect(policy).to_contain_text('作为独立系统指令发送（默认）')
         await expect(dialog.get_by_role('combobox',name='账号平台')).to_be_disabled()
         await switch.check()
-        await reminder.check()
+        await policy.click()
+        await page.get_by_role('option', name='放入用户提醒', exact=True).click()
         await asyncio.sleep(5.2)
         await expect(switch).to_be_checked()
-        await expect(reminder).to_be_checked()
+        await expect(policy).to_contain_text('放入用户提醒')
         await dialog.get_by_role('button',name='保存修改',exact=True).click()
         await expect(dialog).to_have_count(0)
         assert fixture.writes[-1]['body'] == {
             'agy_system_prompt_homoglyph_enabled': True,
-            'agy_system_prompt_as_user_reminder': True,
+            'client_system_prompt_policy': 'user_reminder',
         }, fixture.writes[-1]
         await second.get_by_role('button',name='编辑',exact=True).click()
         await expect(switch).not_to_be_checked()
-        await expect(reminder).not_to_be_checked()
+        await expect(policy).to_contain_text('作为独立系统指令发送（默认）')
         await dialog.get_by_role('button',name='取消',exact=True).click()
         await first.get_by_role('button',name='详情',exact=True).click()
         await expect(dialog.locator('.account-model-list')).to_be_hidden()
@@ -209,7 +314,8 @@ async def main():
         await expect(page.locator('.account-card')).to_have_count(1)
         await expect(page.locator('.account-card')).to_contain_text('CC兼容账号')
         await page.locator('.account-card').get_by_role('button', name='编辑', exact=True).click()
-        await expect(reminder).to_have_count(0)
+        await expect(dialog.get_by_role('radiogroup', name='转发方式')).to_be_visible()
+        await expect(dialog.get_by_role('radiogroup', name='请求内核')).to_have_count(0)
         await dialog.get_by_role('button', name='取消', exact=True).click()
         await page.get_by_role('combobox',name='平台筛选').click()
         await page.get_by_role('option',name='Antigravity',exact=True).click()
@@ -235,17 +341,18 @@ async def main():
             await page.reload()
             await expect(second.get_by_role('status').filter(has_text=label)).to_contain_text('首次失败阶段 核对账号身份')
             await expect(first.get_by_text('首次失败阶段', exact=False)).to_have_count(0)
+        await verify_kernels(page, fixture, first, second)
         await page.set_viewport_size({'width':390,'height':844})
         await first.get_by_role('button',name='编辑',exact=True).click()
         assert await dialog.evaluate('e=>e.scrollWidth<=e.clientWidth+1')
         await expect(switch).to_be_checked()
-        await expect(reminder).to_be_checked()
+        await expect(policy).to_contain_text('放入用户提醒')
         output = ROOT/'.trellis/.runtime/agy-account-ui-390.png'
         output.parent.mkdir(parents=True, exist_ok=True)
         await page.screenshot(path=str(output))
         assert not errors,errors
         print(json.dumps({'passed':True,'platform_filter':True,'independent_switches':True,'draft_survives_poll':True,'late_native_session_cancelled':True,
-            'reauth_original_account':True,'mobile_390':True,'model_submissions':0},ensure_ascii=False))
+            'reauth_original_account':True,'kernel_selection':True,'mobile_390':True,'model_submissions':0},ensure_ascii=False))
         await browser.close()
 
 

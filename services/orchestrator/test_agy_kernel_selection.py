@@ -1,0 +1,366 @@
+"""用隔离账号、真实发行归档和公开路由核对反重力内核选择。"""
+
+import asyncio
+import hashlib
+import io
+import os
+import sqlite3
+import tarfile
+import tempfile
+import time
+import unittest
+from contextlib import nullcontext
+from pathlib import Path
+from shutil import copytree
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import docker
+from docker.errors import NotFound
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+import main
+from account_isolation import ISOLATION_VERSION, role_labels
+from account_runtime import AccountRuntime, derive_v3_fingerprint
+from agy_artifact import REPO, prepare_registration
+from agy_auth import CANDIDATE_LABEL, CANDIDATE_SHA256, SOURCE_SHA256
+from agy_environment import lookup_environment, register, transport
+from agy_kernel import candidate_receipt, configured_paths, kernel_control, selection, stage
+from agy_kernel_release import PRESET_KERNELS, REGISTRATION_ARCHIVE, REGISTRATION_IMAGE_PATH, REGISTRATION_SHA256
+from agy_kernel_selection import reconcile
+from cluster_ssh import NodeSshError
+from database_migrations import apply_migrations
+from runtime_files import atomic_json
+
+
+class AgyKernelSelectionTests(unittest.TestCase):
+    """从公开读写路由驱动各个账号的实际持久状态。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """重建同批登记归档，或者读取已核对的发行制品。@return 无。"""
+        temporary = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temporary.cleanup)
+        path = (Path(os.environ['AGY_KERNEL_TEST_ARCHIVE']) if 'AGY_KERNEL_TEST_ARCHIVE' in os.environ
+            else prepare_registration(REPO, Path(temporary.name)))
+        cls.archive = path.read_bytes()
+        if hashlib.sha256(cls.archive).hexdigest() != REGISTRATION_SHA256:
+            raise ValueError('验收归档与发行摘要不符')
+
+    def setUp(self) -> None:
+        """创建临时数据库、两个独立账号和受控准入快照。@return 无。"""
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.active = {17: 0, 18: 0}
+        self.leases = {}
+        self.gateway = Mock()
+        self.gateway._request.side_effect = self.gateway_request
+        self.image_name = os.environ.get('AGY_KERNEL_TEST_IMAGE')
+        self.labels = {'vibebench.product': 'v3', 'vibebench.role': 'account',
+            'vibebench.release': 'synthetic-agy', 'vibebench.isolation-version': str(ISOLATION_VERSION),
+            CANDIDATE_LABEL: 'agy,agy_tui', 'vibebench.agy-tool-continuation-protocol': '1',
+            'vibebench.agy-runtime-protocol': '1', 'vibebench.agy-runtime-source-sha256': SOURCE_SHA256}
+        if self.image_name:
+            self.docker = docker.DockerClient(base_url='unix:///var/run/docker.sock')
+            self.addCleanup(self.docker.close)
+            self.labels = self.docker.images.get(self.image_name).attrs['Config']['Labels']
+        else:
+            self.docker = Mock()
+            self.docker.images.get.return_value = SimpleNamespace(id='synthetic-image', attrs={'Config': {'Labels': self.labels}})
+            self.docker.containers.create.return_value.get_archive.side_effect = self.docker_archive
+        self.enterContext(patch.dict(os.environ, {'V3_DEPLOYMENT_ID':'synthetic-agy-kernels',
+            'V3_ACCOUNT_IMAGE': self.image_name or 'synthetic-image', 'V3_RELEASE': self.labels['vibebench.release'],
+            'V3_UPDATE_GATE_DIR': '', 'V3_NETWORK': 'synthetic-agy-kernels'}))
+        connection = self.database()
+        try:
+            apply_migrations(connection)
+        finally:
+            connection.close()
+        self.runtime = self.make_runtime(self.root)
+        self.rows = {account: register(self.runtime, account) for account in self.active}
+        gate = Mock()
+        gate.admission.side_effect = lambda _: nullcontext()
+        self.enterContext(patch.multiple(main, UPDATE_GATE=gate, V3_ENABLED=True, account_runtime=self.runtime,
+            agy_placement=None, get_db=self.database, cc2api_client=None, credential_ownership=None))
+        self.runtime.native_preparation_snapshots = Mock(return_value=({}, None))
+        self.runtime.role_status = Mock(return_value={'sender': 'stopped'})
+        app = FastAPI()
+        app.add_api_route('/api/environments', main.v3_environments, methods=['GET'])
+        path = '/api/environments/{environment_id}/agy-kernel'
+        app.add_api_route(path, main.v3_agy_kernel_catalog, methods=['GET'])
+        app.add_api_route(path, main.v3_select_agy_kernel, methods=['POST'])
+        self.client = TestClient(app)
+        self.addCleanup(self.client.close)
+
+    def database(self) -> sqlite3.Connection:
+        """连接隔离数据库。@return 含命名行的连接。"""
+        connection = sqlite3.connect(self.root / 'bench.sqlite')
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    def make_runtime(self, data: Path) -> AccountRuntime:
+        """创建共享测试数据库的一个节点运行时。@param data 节点数据根。@return 实际运行时。"""
+        runtime = AccountRuntime(self.docker, data, data, self.database, derive_v3_fingerprint, self.gateway)
+        self.addCleanup(runtime.heartbeat_pool.shutdown)
+        # 用同样的原子落盘验证配置更新，方便普通用户执行无 Docker 的测试。
+        runtime._write_sender_config = lambda row, config: atomic_json(runtime._sender_config(row), config)
+        return runtime
+
+    def docker_archive(self, path: str) -> tuple:
+        """封装 Docker 的单文件归档协议。@param path 镜像内路径。@return 分块归档及元数据。"""
+        self.assertEqual(path, REGISTRATION_IMAGE_PATH)
+        raw = io.BytesIO()
+        with tarfile.open(fileobj=raw, mode='w') as archive:
+            member = tarfile.TarInfo(REGISTRATION_ARCHIVE)
+            member.size = len(self.archive)
+            archive.addfile(member, io.BytesIO(self.archive))
+        return (chunk for chunk in (raw.getvalue(),)), {'size': len(self.archive), 'linkTarget': ''}
+
+    def gateway_request(self, method: str, path: str, body: dict | None = None) -> dict:
+        """模拟原网关按账号确认活动、许可及代次。@param method 方法。@param path 账号路由。@param body 许可动作。@return 实际夹具快照。"""
+        account = int(path.split('/')[-2])
+        self.assertEqual(path, f'/admin/runtime/accounts/{account}/lease')
+        if body:
+            current = self.leases.get(account)
+            operation = body['operation']
+            if operation == 'prepare':
+                self.assertIsNone(current)
+                self.leases[account] = {'owner': body['owner'], 'generation': 'lease-fixture',
+                    'phase': 'draining', 'expires_at': int(time.time()) + 30, 'exclusive': True}
+            else:
+                self.assertEqual(body['owner'], current['owner'])
+                self.assertEqual(body['generation'], current['generation'])
+                if operation == 'release':
+                    self.leases.pop(account)
+                elif operation == 'claim':
+                    self.assertEqual(0, self.active[account])
+                    current['phase'] = 'claimed'
+                else:
+                    self.assertEqual('heartbeat', operation)
+        return {'lease': dict(self.leases[account]) if account in self.leases else None,
+            'active': self.active[account], 'waiting': 0}
+
+    def path(self, account: int) -> str:
+        """返回账号的环境入口。@param account 网关账号。@return 内核管理路径。"""
+        return '/api/environments/' + self.rows[account]['environment_id'] + '/agy-kernel'
+
+    def read(self, account: int) -> dict:
+        """核对公开读回。@param account 网关账号。@return 内核目录。"""
+        response = self.client.get(self.path(account))
+        self.assertEqual(200, response.status_code, response.text)
+        return response.json()
+
+    def submit(self, account: int, preset: str, **overrides):
+        """保存选择，允许替换一项原读回值以覆盖冲突。@param account 网关账号。@param preset 目标。@param overrides 冻结字段覆盖。@return 实际 HTTP 响应。"""
+        saved = self.read(account)
+        return self.client.post(self.path(account), json={**{'expected_generation': saved['generation'],
+            'expected_kernel': saved['kernel'], 'expected_revision': saved['selection']['revision'],
+            'expected_account_id': account, 'preset': preset}, **overrides})
+
+    def apply(self, account: int, preset: str) -> dict:
+        """核对已接纳修改。@param account 网关账号。@param preset 目标。@return 公开切换状态。"""
+        response = self.submit(account, preset)
+        self.assertEqual(200, response.status_code, response.text)
+        return response.json()['selection']
+
+    def assert_preset(self, account: int, preset: str) -> None:
+        """比较读回状态与持久选择。@param account 网关账号。@param preset 生效目标。@return 无。"""
+        self.assertEqual(preset, self.read(account)['selection']['current']['preset'])
+        row = lookup_environment(self.runtime, self.rows[account]['environment_id'])
+        self.assertEqual(PRESET_KERNELS[preset], selection(self.runtime, row))
+        self.assertEqual(None, self.read(account)['selection']['pending'])
+
+    def attach_configuration(self, account: int) -> None:
+        """把冷环境选择置入原发送配置合同。@param account 网关账号。@return 无。"""
+        row = self.rows[account]
+        current = selection(self.runtime, row)
+        metadata = candidate_receipt(self.runtime._root(row), current, verify=True)
+        options = configured_paths({'max_workers': 1, 'memory_mib': 768}, current, metadata, self.labels)
+        self.runtime._write_sender_config(row, {'binding': {'account_id': account,
+            'environment_id': row['environment_id'], 'generation': row['generation'],
+            'release_id': self.labels['vibebench.release']}, 'agy': options})
+
+    def test_release_first_choice_bidirectional_restore_and_account_isolation(self) -> None:
+        """冷环境自动登记两个预设，已配置环境互切并恢复内置。@return 无。"""
+        self.assertEqual([], self.read(17)['candidates'])
+        self.assertEqual([], self.read(18)['candidates'])
+        self.apply(17, '1.5.20-v1')
+        self.assertEqual([PRESET_KERNELS['1.5.20-v1']], self.read(17)['candidates'])
+        self.assertEqual([], self.read(18)['candidates'])
+        self.apply(18, '1.5.20-v2')
+        self.assert_preset(17, '1.5.20-v1')
+        self.assert_preset(18, '1.5.20-v2')
+        self.attach_configuration(17)
+        for preset in ('1.5.20-v2', '1.5.20-v1', '1.5.9'):
+            self.apply(17, preset)
+            self.assert_preset(17, preset)
+        self.assertNotIn('adapter_revision', self.runtime.read_sender_configuration(self.rows[17])['agy'])
+        self.assert_preset(18, '1.5.20-v2')
+        rows = self.client.get('/api/environments', params={'agy_accounts': 18}).json()
+        self.assertEqual([18], [row['gateway_account_id'] for row in rows])
+        self.assertEqual('1.5.20-v2', rows[0]['agy_kernel']['current']['preset'])
+        self.assertEqual({}, self.leases)
+
+    def test_cold_product_choice_enters_first_transport_binding(self) -> None:
+        """首次创建角色时复用已保存内核，并返回对应真实配置。@return 无。"""
+        self.apply(17, '1.5.20-v2')
+        row = self.rows[17]
+        configuration = {'account_id':17, 'platform':'antigravity', 'auth_type':'oauth', 'status':'active',
+            'credential_state': {'phase':'ready'}, 'proxy_url':'http://127.0.0.1:9', 'concurrency':1}
+
+        def create(runtime, environment, account, _name, _write):
+            options = account['agy_sender']
+            self.assertEqual(PRESET_KERNELS['1.5.20-v2'], options['adapter_revision'])
+            runtime._update(environment, generation=1)
+            runtime._write_sender_config(environment, {'binding': {'account_id':17,
+                'environment_id':environment['environment_id'], 'generation':1,
+                'release_id': self.labels['vibebench.release']}, 'agy':options})
+
+        with patch.object(self.runtime.gateway, '_request', return_value=configuration), \
+                patch.object(self.runtime, '_make_room'), patch.object(self.runtime, '_wait_network'), \
+                patch.object(self.runtime, '_sender_active', return_value=0), \
+                patch('agy_environment.create_environment', side_effect=create) as create_roles:
+            binding = transport(self.runtime, row['gateway_account_id'], allow_eviction=False)
+        create_roles.assert_called_once()
+        self.assertEqual('agy_tui', binding['agy_request_backend'])
+        self.assertEqual(1, binding['generation'])
+        self.assert_preset(17, '1.5.20-v2')
+
+    def test_active_generation_and_sender_tool_wait_reconcile(self) -> None:
+        """原请求和工具等待分别阻止切换，后台排空后自动提交。@return 无。"""
+        self.apply(17, '1.5.20-v1')
+        self.attach_configuration(17)
+        original = self.runtime.read_sender_configuration(self.rows[17])
+        self.active[17] = 1
+        physical = Mock(return_value=0)
+        self.runtime._running_sender_active = physical
+        saved = self.apply(17, '1.5.20-v2')
+        self.assertEqual('1.5.20-v2', saved['pending'])
+        self.assertEqual(saved, self.read(17)['selection'])
+        self.assertEqual(original, self.runtime.read_sender_configuration(self.rows[17]))
+        self.assertEqual({}, self.leases)
+        self.active[17] = 0
+        physical.return_value = 1
+        reconcile(self.runtime, None, main._agy_kernel_control)
+        self.assertEqual(saved, self.read(17)['selection'])
+        self.assertEqual(original, self.runtime.read_sender_configuration(self.rows[17]))
+        physical.return_value = 0
+
+        async def wait_for_reconcile() -> None:
+            while self.read(17)['selection']['revision'] is not None:
+                await asyncio.sleep(0.05)
+
+        async def run_background() -> None:
+            worker = asyncio.create_task(main._agy_kernel_reconcile_loop())
+            try:
+                await asyncio.wait_for(wait_for_reconcile(), timeout=8)
+            finally:
+                worker.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await worker
+
+        asyncio.run(run_background())
+        self.assert_preset(17, '1.5.20-v2')
+        self.assertEqual({}, self.leases)
+
+    def test_reject_stale_revision_generation_and_cross_account_scope(self) -> None:
+        """两个编辑者、过时代次与其他账号均只能变更当前授权选择。@return 无。"""
+        self.assertEqual(409, self.submit(17, '1.5.20-v1', expected_account_id=18).status_code)
+        self.assertEqual(409, self.submit(17, '1.5.20-v1', expected_generation=99).status_code)
+        self.active[17] = 1
+        self.apply(17, '1.5.20-v1')
+        self.assertEqual(409, self.submit(17, '1.5.20-v2', expected_revision=None).status_code)
+        self.assertEqual('1.5.20-v1', self.read(17)['selection']['pending'])
+        self.assert_preset(18, '1.5.9')
+
+    def test_missing_or_changed_archive_fails_without_fictitious_selection(self) -> None:
+        """缺档与同长度篡改均保留实际选择，恢复配套后可重试。@return 无。"""
+        if self.image_name:
+            self.skipTest('归档注入故障使用合成 Docker 响应')
+        image = self.docker.containers.create.return_value
+        image.get_archive.side_effect = NotFound('synthetic missing')
+        response = self.submit(17, '1.5.20-v1')
+        self.assertEqual(409, response.status_code)
+        self.assertIn('缺少', response.json()['detail'])
+        self.assert_preset(17, '1.5.9')
+        original = self.archive
+        self.archive = original[:-1] + bytes([original[-1] ^ 1])
+        image.get_archive.side_effect = self.docker_archive
+        self.assertEqual(409, self.submit(17, '1.5.20-v1').status_code)
+        self.assertIn('摘要失配', self.read(17)['selection']['error'])
+        self.assertEqual([], self.read(17)['candidates'])
+        self.archive = original
+        self.apply(17, '1.5.20-v1')
+        self.assert_preset(17, '1.5.20-v1')
+
+    def test_historical_digest_remains_distinct_from_product_preset(self) -> None:
+        """基线手工登记的同版摘要保持真实身份。@return 无。"""
+        self.apply(17, '1.5.20-v1')
+        self.attach_configuration(17)
+        row = self.rows[17]
+        folder = self.runtime._root(row) / 'runtime/sender'
+        package = self.root / 'history'
+        source = folder / 'agy-kernels' / PRESET_KERNELS['1.5.20-v1'] / 'agy_runtime'
+        copytree(source, package)
+        with (package / 'kernel.py').open('a') as stream:
+            stream.write('\n# 历史登记版本标记\n')
+        historical = stage(package, folder)
+        response = self.client.post(self.path(17), json={'expected_generation': row['generation'],
+            'expected_kernel': PRESET_KERNELS['1.5.20-v1'], 'kernel': historical})
+        self.assertEqual(200, response.status_code, response.text)
+        current = self.read(17)['selection']['current']
+        self.assertEqual({'kernel':historical, 'preset':None, 'source_version':'1.5.20', 'backend':'agy'}, current)
+        (folder / 'agy-kernels' / historical / 'kernel.json').unlink()
+        self.assertEqual({'kernel':historical, 'preset':None}, self.read(17)['selection']['current'])
+        self.apply(17, '1.5.9')
+        self.assert_preset(17, '1.5.9')
+
+    def test_remote_scope_and_lost_apply_receipt_recover_actual_state(self) -> None:
+        """所属节点执行登记及配置写入，中央恢复原租约和实际结果。@return 无。"""
+        remote = self.make_runtime(self.root / 'remote')
+        remote.gateway = Mock()
+        remote.gateway._request.side_effect = AssertionError('节点仅接受中央许可')
+        placement = Mock()
+        placement.store.agy_assignment.return_value = {'phase':'ready','revision':3}
+        def call(row, action, body):
+            result = kernel_control(remote, row, action, body)
+            if action == 'kernel-apply':
+                raise NodeSshError('timeout')
+            return True, result
+        placement.control.side_effect = call
+        with patch.object(main, 'agy_placement', placement):
+            self.apply(17, '1.5.20-v1')
+            self.assertIn(17, self.leases)
+            self.assertEqual('1.5.20-v1', self.read(17)['selection']['current']['preset'])
+            self.assertFalse(self.runtime._root(self.rows[17]).exists())
+            self.assertEqual(PRESET_KERNELS['1.5.20-v1'], selection(remote, self.rows[17]))
+            self.leases[17]['expires_at'] = int(time.time()) - 1
+            reconcile(self.runtime, placement, main._agy_kernel_control)
+            self.assertEqual({}, self.leases)
+            self.assertIsNone(self.read(17)['selection']['revision'])
+
+    @unittest.skipUnless(os.environ.get('AGY_KERNEL_TEST_IMAGE'), '需要带同批归档与两个内核依赖的本地镜像')
+    def test_running_image_probes_both_official_kernels(self) -> None:
+        """在禁止联网的 Docker 发送器内执行两份启动探针和官方二进制核验。@return 无。"""
+        self.apply(17, '1.5.20-v1')
+        self.attach_configuration(17)
+        row = self.rows[17]
+        self.runtime._running_sender_active = Mock(return_value=0)
+        sender_root = self.runtime._root(row) / 'runtime/sender'
+        container = self.docker.containers.run(self.image_name, detach=True, network_disabled=True,
+            entrypoint=['/bin/sleep'], command=['infinity'], labels=role_labels(self.runtime, row, 'sender'),
+            volumes={str(sender_root): {'bind':'/run/v3', 'mode':'ro'}})
+        self.addCleanup(container.remove, force=True)
+        self.runtime._update(row, sender_container_id=container.id)
+        for preset in ('1.5.20-v2', '1.5.20-v1', '1.5.9'):
+            self.apply(17, preset)
+            self.assert_preset(17, preset)
+            config = self.runtime.read_sender_configuration(row)['agy']
+            if preset != '1.5.9':
+                self.assertEqual(CANDIDATE_SHA256, config['source_sha256'])
+        with patch('agy_kernel._probe_running', side_effect=ValueError('合成发送器启动检查失败')):
+            response = self.submit(17, '1.5.20-v2')
+        self.assertEqual(409, response.status_code, response.text)
+        self.assertIn('启动检查失败', self.read(17)['selection']['error'])
+        self.assert_preset(17, '1.5.9')
+        self.assertEqual({}, self.leases)

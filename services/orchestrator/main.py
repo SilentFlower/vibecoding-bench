@@ -70,6 +70,7 @@ from starlette.websockets import WebSocketState
 from quota_protocol import merge_quota_observation, passive_recovery_decision, quota_decision, quota_observation, quota_timestamp, warmup_quota_decision, warmup_sample_used
 from account_environment_deletion import archive_environment, remember_deletion
 from account_runtime import AccountRuntime, RuntimeBusy, RuntimeCapacityUnavailable, V3_DEFAULT_TIMEZONE, atomic_json, derive_v3_fingerprint
+from agy_kernel_release import KernelPreset
 from account_work_control import AccountWorkCoordinator
 from oauth_refresh_probe import OAUTH_REFRESH_SCRIPT, execute_oauth_refresh_probe
 from account_update_identity import role_release
@@ -8725,14 +8726,15 @@ async def lifespan(app: FastAPI):
     if account_runtime and cluster_service:
         cluster_service.start_synchronization(account_runtime, cc2api_client, _quota_identity,
             lambda account: _resolve_account_cli_version(account)[0])
-    agy_cleanup_task = asyncio.create_task(_agy_auth_cleanup_loop()) if V3_ENABLED else None
+    agy_tasks = [asyncio.create_task(loop()) for loop in (_agy_auth_cleanup_loop, _agy_kernel_reconcile_loop)] if V3_ENABLED else []
     try:
         yield
     finally:
-        if agy_cleanup_task:
-            agy_cleanup_task.cancel()
+        for task in agy_tasks:
+            task.cancel()
+        for task in agy_tasks:
             try:
-                await agy_cleanup_task
+                await task
             except asyncio.CancelledError:
                 pass
         if migration_operations:
@@ -14601,9 +14603,11 @@ def _v3_environment_summary(row: dict, ownerships: dict, native_preparations: di
     :return: 原合同的公开环境投影。
     """
     from agy_environment import lookup_environment, summary as agy_summary
+    from agy_kernel_selection import state as agy_kernel_state
     agy = lookup_environment(account_runtime, row['environment_id'])
     if agy:
         result = agy_placement.summary(agy) if agy_placement else agy_summary(account_runtime, agy)
+        result['agy_kernel'] = agy_kernel_state(account_runtime, agy, result.pop('agy_effective_kernel', None))
         gateway_id = agy['gateway_account_id']
         observation = native_preparations.get(gateway_id, {})
         runtime = result.setdefault('agy_runtime', {})
@@ -14725,10 +14729,11 @@ def _v3_environment_summary(row: dict, ownerships: dict, native_preparations: di
 
 
 @app.get("/api/environments")
-def v3_environments() -> list[dict]:
+def v3_environments(agy_accounts: Annotated[list[int] | None, Query()] = None) -> list[dict]:
     """列出未删除账号和登录草稿的环境，排除服务秘密和凭据。
 
-    :return: 按名称排序的环境状态及固化基础参数
+    :param agy_accounts: 账号页本批需要读取的反重力网关账号。
+    :return: 按名称排序的环境状态及固化基础参数。
     """
     if not account_runtime:
         return []
@@ -14738,9 +14743,15 @@ def v3_environments() -> list[dict]:
         active_agy = ("AND NOT EXISTS (SELECT 1 FROM platform_api_environments p JOIN agy_node_assignments b "
             "ON b.account_id=p.gateway_account_id WHERE p.environment_id=e.environment_id AND b.phase='retired') "
             if agy_placement is not None else "")
+        scope = ''
+        if agy_accounts:
+            scope = (" AND EXISTS (SELECT 1 FROM platform_api_environments p WHERE p.environment_id=e.environment_id"
+                " AND p.platform='antigravity' AND p.gateway_account_id IN ("
+                + ','.join('?' for _ in agy_accounts) + ')) ')
         rows = [dict(row) for row in connection.execute(
             "SELECT e.* FROM account_environments e WHERE e.state<>'retired' AND (e.account_id IS NULL OR EXISTS ("
-            "SELECT 1 FROM accounts a WHERE a.id=e.account_id AND a.deleted_at IS NULL)) " + active_agy + "ORDER BY e.name"
+            "SELECT 1 FROM accounts a WHERE a.id=e.account_id AND a.deleted_at IS NULL)) " + active_agy + scope
+            + "ORDER BY e.name", tuple(agy_accounts or ())
         )]
     finally:
         connection.close()
@@ -15094,6 +15105,51 @@ class AgyKernelSelection(BaseModel):
     kernel: StrictStr | None
 
 
+class AgyKernelPresetSelection(BaseModel):
+    """冻结账号编辑页的原环境、原选择、待切版本及目标预设。"""
+
+    model_config = ConfigDict(extra='forbid')
+    expected_generation: StrictInt
+    expected_kernel: StrictStr | None
+    expected_revision: StrictStr | None
+    expected_account_id: StrictInt
+    preset: KernelPreset
+
+
+def _agy_kernel_control(row: dict, action: str, body: dict) -> dict:
+    from agy_kernel import kernel_control
+
+    if agy_placement:
+        try:
+            handled, value = agy_placement.control(row, action, body)
+        except (DockerException, RequestException, OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+            if action != 'kernel-apply':
+                raise
+            # SSH 可能在写入配置之后才丢失回执。此时原许可留到节点写入期限结束。
+            raise ConnectionError('所属节点的内核切换回执待核对') from error
+        if handled:
+            return value
+    return kernel_control(account_runtime, row, action, body)
+
+
+async def _agy_kernel_reconcile_loop() -> None:
+    """按服务生命周期推进已保存的内核切换。@return 无。"""
+    from agy_kernel_selection import reconcile
+
+    def settle():
+        with UPDATE_GATE.admission('agy-kernel'):
+            reconcile(account_runtime, agy_placement, _agy_kernel_control)
+
+    while True:
+        if account_runtime:
+            try:
+                await asyncio.to_thread(settle)
+            except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                # 平台维护或暂时失联时保留待切及原配置。
+                pass
+        await asyncio.sleep(2)
+
+
 def _agy_kernel_environment(environment_id: str) -> dict:
     from agy_environment import lookup_environment
 
@@ -15107,37 +15163,35 @@ def _agy_kernel_environment(environment_id: str) -> dict:
 @app.get('/api/environments/{environment_id}/agy-kernel')
 def v3_agy_kernel_catalog(environment_id: str) -> dict:
     """查询目标环境的候选摘要。@param environment_id 固定环境。@return 当前选择及同环境候选。"""
-    from agy_kernel import catalog
+    from agy_kernel_selection import state
 
+    _agy_kernel_environment(environment_id)
     try:
-        row = _agy_kernel_environment(environment_id)
         with account_runtime.environment_lock(environment_id):
-            handled, value = agy_placement.control(row, 'kernel-read') if agy_placement else (False, None)
-            return value if handled else catalog(account_runtime, row)
+            row = _agy_kernel_environment(environment_id)
+            catalog = _agy_kernel_control(row, 'kernel-read', {})
+            return {**catalog, 'selection': state(account_runtime, row, catalog.get('current'))}
     except (DockerException, OSError, ValueError, RuntimeError):
         raise HTTPException(409, '当前环境的内核登记需要核对') from None
 
 
 @app.post('/api/environments/{environment_id}/agy-kernel')
-def v3_select_agy_kernel(environment_id: str, body: AgyKernelSelection) -> dict:
+def v3_select_agy_kernel(environment_id: str, body: AgyKernelSelection | AgyKernelPresetSelection) -> dict:
     """切换指定反重力环境的请求内核。@param environment_id 固定环境。@param body 冻结选择。@return 新选择。"""
-    from account_isolation import role_container
-    from agy_kernel import activate
+    from agy_kernel_selection import request, state
 
     _agy_kernel_environment(environment_id)
     try:
         with UPDATE_GATE.admission('agy-kernel'), account_runtime.environment_lock(environment_id):
             row = _agy_kernel_environment(environment_id)
-            handled, value = agy_placement.control(row, 'kernel-set', body.model_dump()) if agy_placement else (False, None)
-            if handled:
-                return value
-            sender = None
-            if row.get('sender_container_id'):
-                sender = role_container(account_runtime, row, 'sender')
-                sender.reload()
-                if sender.status != 'running':
-                    sender = None
-            return activate(account_runtime, row, body.model_dump(), sender)
+            if isinstance(body, AgyKernelPresetSelection):
+                result = request(account_runtime, row, agy_placement, _agy_kernel_control, body.model_dump())
+                if result['selection']['error']:
+                    raise ValueError(result['selection']['error'])
+                return result
+            if state(account_runtime, row, None)['pending']:
+                raise ValueError('反重力账号已有待切内核，请在账号编辑页核对')
+            return _agy_kernel_control(row, 'kernel-set', body.model_dump())
     except (ValueError, RuntimeError) as error:
         raise HTTPException(409, str(error)) from None
     except (DockerException, RequestException, OSError):

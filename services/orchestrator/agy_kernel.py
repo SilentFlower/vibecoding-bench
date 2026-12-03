@@ -1,20 +1,30 @@
 """登记、核验并切换单个反重力环境的请求内核。"""
 import hashlib
+import io
 import json
 import os
 import re
 import shutil
 import stat
+import tarfile
 import tempfile
+import time
 import uuid
+from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
+
+from docker.errors import DockerException, NotFound
 
 from agy_auth import (
     BINARY, CANDIDATE_BINARY, CANDIDATE_BYTES, CANDIDATE_LABEL, CANDIDATE_SHA256, CANDIDATE_VERSION, SOURCE_BYTES,
     TUI_BACKEND,
 )
+from account_update_identity import configured_release
+from agy_kernel_release import PRESET_KERNELS, REGISTRATION_ARCHIVE, REGISTRATION_BYTES, REGISTRATION_IMAGE_PATH, REGISTRATION_SHA256
 from agy_runtime.storage import SOURCE_SHA, digest
-from runtime_files import atomic_json, directory_fd
+from runtime_files import atomic_json, directory_fd, private_directory
+from system_update_contract import safe_read
 
 PLATFORM_ROOT = '/opt/v3/python'
 KERNEL_FOLDER = 'agy-kernels'
@@ -28,6 +38,10 @@ MAX_BUNDLE_BYTES = 64 * 1024 ** 2
 NATIVE_SOURCES = {SOURCE_SHA: ('1.5.9', SOURCE_BYTES, BINARY),
                   CANDIDATE_SHA256: (CANDIDATE_VERSION, CANDIDATE_BYTES, CANDIDATE_BINARY)}
 TUI_MODULES = ('__init__.py', 'adapter.py', 'interactive.py', 'storage.py', 'tui_catalog.py', 'tui_supervisor.py')
+
+
+class KernelBusy(ValueError):
+    """当前账号仍在工作或由其他操作持有维护许可。"""
 
 
 def _ordinary(path, *, deployed=False, directory=False):
@@ -218,7 +232,17 @@ def selection(runtime, row: dict, *, release: str | None = None) -> str | None:
     try:
         config = runtime.read_sender_configuration(row)
     except FileNotFoundError:
-        return None
+        if row.get('sender_container_id'):
+            raise ValueError('发送器内核配置缺失，请核对环境') from None
+        try:
+            saved = json.loads(safe_read(runtime._root(row) / 'runtime/agy-kernel-startup.json', private=True))
+        except FileNotFoundError:
+            return None
+        if not isinstance(saved, dict) or set(saved) != {'account_id', 'generation', 'release', 'module_root'}:
+            raise ValueError('启动内核配置需要核对')
+        if saved['account_id'] != row['gateway_account_id'] or saved['generation'] != row['generation']:
+            return None
+        return kernel_id(saved['module_root']) if saved.get('release') == (release or configured_release(runtime)) else None
     if release is not None and config.get('binding', {}).get('release_id') != release:
         return None
     options = config.get('agy')
@@ -242,9 +266,36 @@ def catalog(runtime, row: dict) -> dict:
                     continue
                 candidates[folder.name] = {'backend': metadata.get('backend', 'agy'),
                     'source_version': NATIVE_SOURCES[metadata['source_sha256']][0]}
+    supported = (current is None or current in candidates) and supports_tool_continuation(runtime, row, current)
     return {'generation': row['generation'], 'kernel': current, 'candidates': list(candidates),
-        'candidate_implementations': candidates,
-        'tool_continuation_supported': supports_tool_continuation(runtime, row, current)}
+        'candidate_implementations': candidates, 'current': kernel_identity(current, candidates.get(current)),
+        'tool_continuation_supported': supported}
+
+
+def kernel_identity(identifier: str | None, candidate: dict | None) -> dict:
+    """投影已应用内核及产品选项。@param identifier 实际摘要或内置标志。@param candidate 历史候选身份。@return 生效内核身份。"""
+    if identifier is None:
+        return {'kernel': None, 'preset': '1.5.9', 'source_version': '1.5.9', 'backend': 'agy'}
+    preset = next((name for name, kernel in PRESET_KERNELS.items() if kernel == identifier), None)
+    return {'kernel': identifier, 'preset': preset if candidate is not None else None, **(candidate or {})}
+
+
+def effective_kernel(runtime, row: dict) -> dict | None:
+    """只读实际环境配置与清单。@param runtime 所属运行时。@param row 账号环境。@return 生效身份或空。"""
+    try:
+        identifier = selection(runtime, row)
+    except (KeyError, OSError, ValueError):
+        return None
+    candidate = None
+    if identifier is not None:
+        try:
+            metadata = candidate_receipt(runtime._root(row), identifier)
+            candidate = {'backend': metadata.get('backend', 'agy'),
+                'source_version': NATIVE_SOURCES[metadata['source_sha256']][0]}
+        except (OSError, ValueError):
+            # 保留实际配置引用，历史或破损清单只影响版本判定。
+            pass
+    return kernel_identity(identifier, candidate)
 
 
 def supports_tool_continuation(runtime, row: dict, kernel: str | None, labels: dict | None = None) -> bool:
@@ -267,14 +318,91 @@ def supports_tool_continuation(runtime, row: dict, kernel: str | None, labels: d
     return marker == hashlib.sha256(b'1\n').hexdigest()
 
 
-def _image_labels(runtime, row: dict) -> dict:
-    """读取环境目标镜像能力。@param runtime 环境运行时。@param row 环境行。@return 镜像标签。"""
+def _account_image(runtime, row: dict):
     from account_isolation import role_container
 
-    image = (role_container(runtime, row, 'sender').image if row.get('sender_container_id')
-             else runtime.client.images.get(runtime.image))
+    return (role_container(runtime, row, 'sender').image if row.get('sender_container_id')
+            else runtime.client.images.get(runtime.image))
+
+
+def _image_labels(runtime, row: dict) -> dict:
+    """读取环境目标镜像能力。@param runtime 环境运行时。@param row 环境行。@return 镜像标签。"""
+    image = _account_image(runtime, row)
     config = image.attrs.get('Config') if isinstance(image.attrs, dict) else None
     return (config.get('Labels') or {}) if isinstance(config, dict) else {}
+
+
+def _read_registration(runtime, image) -> bytes:
+    # 只把已核对 image ID 的文件系统用于提取配套，避开发送器的可写层和挂载。
+    container = runtime.client.containers.create(image.id, entrypoint=['/bin/true'], network_disabled=True)
+    try:
+        try:
+            stream, info = container.get_archive(REGISTRATION_IMAGE_PATH)
+        except NotFound:
+            raise ValueError('账号环境的发行镜像缺少 1.5.20 内核配套') from None
+        with closing(stream):
+            if info.get('size') != REGISTRATION_BYTES or info.get('linkTarget'):
+                raise ValueError('账号镜像的内核归档长度或文件类型失配')
+            archive = bytearray()
+            for chunk in stream:
+                archive.extend(chunk)
+                # Docker 返回一份包住固定文件的 tar，记录块对齐会带少量开销。
+                if len(archive) > REGISTRATION_BYTES + tarfile.RECORDSIZE:
+                    raise ValueError('账号镜像的内核归档长度失配')
+        with tarfile.open(fileobj=io.BytesIO(archive), mode='r:') as outer:
+            member = outer.next()
+            if (member is None or member.name != REGISTRATION_ARCHIVE or not member.isfile()
+                    or member.size != REGISTRATION_BYTES or outer.next() is not None):
+                raise ValueError('账号镜像的内核归档条目失配')
+            with outer.extractfile(member) as contents:
+                raw = contents.read()
+        if len(raw) != REGISTRATION_BYTES or hashlib.sha256(raw).hexdigest() != REGISTRATION_SHA256:
+            raise ValueError('账号镜像的内核归档摘要失配')
+        return raw
+    except tarfile.TarError:
+        raise ValueError('账号镜像的内核归档格式失配') from None
+    finally:
+        container.remove()
+
+
+def prepare_preset(runtime, row: dict, preset: str) -> None:
+    """从所属环境的账号镜像准备一个官方候选。@param runtime 所属运行时。@param row 当前环境。@param preset 产品选择。@return 无。"""
+    target = PRESET_KERNELS[preset]
+    if target is None:
+        return
+    from account_isolation import ISOLATION_VERSION
+    from account_update_identity import role_release
+
+    image = _account_image(runtime, row)
+    labels = image.attrs['Config'].get('Labels') or {}
+    release = role_release(runtime, row) if row.get('sender_container_id') else configured_release(runtime)
+    backend = TUI_BACKEND if preset == '1.5.20-v2' else 'agy'
+    if (any(labels.get(key) != value for key, value in {
+            'vibebench.product': 'v3', 'vibebench.role': 'account', 'vibebench.release': release,
+            'vibebench.isolation-version': str(ISOLATION_VERSION)}.items())
+            or backend not in (labels.get(CANDIDATE_LABEL) or '').split(',')):
+        raise ValueError('账号环境的发行镜像未声明所选 1.5.20 内核能力')
+    root = runtime._root(row)
+    sender = root / 'runtime/sender'
+    try:
+        verify_candidate(root, target)
+        return
+    except FileNotFoundError:
+        pass
+    raw = _read_registration(runtime, image)
+    with tempfile.TemporaryDirectory(prefix='agy-kernel-') as temporary:
+        # 归档身份已核对，只提取本次使用的实际模块目录。
+        prefix = target + '/agy_runtime'
+        with tarfile.open(fileobj=io.BytesIO(raw), mode='r:gz') as inner:
+            entries = [item for item in inner if item.name == prefix or item.name.startswith(prefix + '/')]
+            if not entries or any(not (item.isdir() or item.isfile()) for item in entries):
+                raise ValueError('账号镜像的内核归档内缺少所选配套')
+            inner.extractall(temporary, members=entries, filter='data')
+        if not root.exists():
+            private_directory(root)
+        os.close(directory_fd(sender, create=True))
+        if stage(Path(temporary) / prefix, sender) != target:
+            raise ValueError('账号镜像的内核登记身份失配')
 
 
 def candidate_receipt(root: Path, identifier: str, *, verify: bool = False) -> dict:
@@ -315,8 +443,52 @@ def _probe_running(sender, options: dict) -> None:
         raise ValueError('候选包未通过目标发送器的启动检查，保留当前内核')
 
 
-def activate(runtime, row: dict, change: dict, running_sender) -> dict:
-    """在环境锁和网关排空许可内热切换。@param runtime 运行时。@param row 最新环境记录。@param change 前端冻结选择。@param running_sender 当前发送器或空。@return 更新后的选择。"""
+def recover_switch_lease(runtime, row: dict, owner: str) -> dict:
+    """对账本操作的网关许可。@param runtime 中央运行时。@param row 账号归属。@param owner 原许可身份。@return 账号活动和占用快照。"""
+    path = f"/admin/runtime/accounts/{row['gateway_account_id']}/lease"
+    snapshot = runtime.gateway._request('GET', path)
+    before = snapshot.get('lease')
+    if isinstance(before, dict) and before.get('owner') == owner:
+        # 不确定的节点回执先保留排他门禁。节点会按到期时间拒绝迟到的写入。
+        if before['expires_at'] > time.time():
+            raise KernelBusy('内核切换许可待核对')
+        return runtime.gateway._request('POST', path, {'operation': 'release', 'owner': owner,
+            'generation': before['generation']})
+    return snapshot
+
+
+def switch_lease(runtime, row: dict, owner: str, apply: Callable[[dict], dict], *, recover: bool = False) -> dict:
+    """取得原账号的排他许可并提交切换。@param runtime 中央运行时。@param row 环境归属。@param owner 本操作。@param apply 受保护的写入。@param recover 是否对账持久操作。@return 实际结果。"""
+    path = f"/admin/runtime/accounts/{row['gateway_account_id']}/lease"
+    if recover:
+        snapshot = recover_switch_lease(runtime, row, owner)
+        if snapshot.get('lease') or snapshot.get('active') or snapshot.get('waiting'):
+            raise KernelBusy('当前环境仍有请求或工具结果待处理')
+    lease = runtime.gateway._request('POST', path, {'operation': 'prepare', 'owner': owner})
+    proof = lease.get('lease')
+    if not isinstance(proof, dict) or proof.get('owner') != owner or not proof.get('generation'):
+        raise ValueError('当前环境维护许可未就绪')
+    control = {'owner': owner, 'generation': proof['generation']}
+    release = True
+    try:
+        if lease.get('active') or lease.get('waiting') or (not recover and runtime._running_sender_active(row)):
+            raise KernelBusy('当前环境仍有请求或工具结果待处理')
+        claimed = runtime.gateway._request('POST', path, {'operation': 'claim', **control}).get('lease')
+        if not isinstance(claimed, dict) or claimed.get('phase') != 'claimed' or any(claimed.get(key) != value for key, value in control.items()):
+            raise ValueError('当前环境维护许可未取得')
+        try:
+            return apply(claimed)
+        except (ConnectionError, TimeoutError, RuntimeError):
+            release = not recover
+            raise
+    finally:
+        if release:
+            runtime.gateway._request('POST', path, {'operation': 'release', **control})
+
+
+def activate(runtime, row: dict, change: dict, running_sender, *, lease: dict | None = None,
+             startup: bool = False) -> dict:
+    """在环境锁和网关排空许可内热切换。@param runtime 运行时。@param row 最新环境记录。@param change 冻结选择。@param running_sender 当前发送器或空。@param lease 中央已认领许可。@param startup 允许在首次创建前保存。@return 更新后的选择。"""
     if (set(change) != {'expected_generation', 'expected_kernel', 'kernel'}
             or type(change['expected_generation']) is not int or change['expected_generation'] != row['generation']):
         raise ValueError('环境代次已变化，请刷新后重试')
@@ -336,29 +508,73 @@ def activate(runtime, row: dict, change: dict, running_sender) -> dict:
             raise ValueError('当前环境的候选内核不存在或校验失败') from None
     candidate = metadata is not None and metadata['source_sha256'] == CANDIDATE_SHA256
     labels = _image_labels(runtime, row) if candidate else {}
-    owner = 'maintenance:' + uuid.uuid4().hex
-    lease_path = f"/admin/runtime/accounts/{row['gateway_account_id']}/lease"
-    lease = runtime.gateway._request('POST', lease_path, {'operation': 'prepare', 'owner': owner})
-    proof = lease.get('lease')
-    if not isinstance(proof, dict) or proof.get('owner') != owner or not proof.get('generation'):
-        raise ValueError('当前环境维护许可未就绪')
-    control = {'owner': owner, 'generation': proof['generation']}
-    try:
-        if lease.get('active') or lease.get('waiting') or runtime._running_sender_active(row):
-            raise ValueError('当前环境仍有请求或工具结果待处理')
-        claimed = runtime.gateway._request('POST', lease_path, {'operation': 'claim', **control}).get('lease')
-        if not isinstance(claimed, dict) or claimed.get('phase') != 'claimed' or any(claimed.get(key) != value for key, value in control.items()):
-            raise ValueError('当前环境维护许可未取得')
+
+    def apply(proof: dict) -> dict:
+        if lease is not None and runtime._running_sender_active(row):
+            raise KernelBusy('当前环境仍有请求或工具结果待处理')
+        options = configured_paths({}, target, metadata, labels)
         if target is not None and running_sender is not None:
-            _probe_running(running_sender, configured_paths({}, target, metadata, labels))
-            runtime.gateway._request('POST', lease_path, {'operation': 'heartbeat', **control})
-        config = runtime.read_sender_configuration(row)
-        binding = config['binding']
-        if (binding['environment_id'] != row['environment_id'] or binding['account_id'] != row['gateway_account_id']
-                or binding['generation'] != row['generation'] or kernel_id(config['agy']['module_root']) != current):
-            raise ValueError('发送器归属或当前内核已变化，请刷新')
-        config['agy'] = configured_paths(config['agy'], target, metadata, labels)
-        runtime._write_sender_config(row, config)
-    finally:
-        runtime.gateway._request('POST', lease_path, {'operation': 'release', **control})
-    return catalog(runtime, row)
+            _probe_running(running_sender, options)
+            if lease is None:
+                path = f"/admin/runtime/accounts/{row['gateway_account_id']}/lease"
+                runtime.gateway._request('POST', path, {'operation': 'heartbeat',
+                    'owner': proof['owner'], 'generation': proof['generation']})
+        if lease is not None and (proof.get('phase') != 'claimed' or proof.get('exclusive') is not True
+                or type(proof.get('expires_at')) is not int or proof['expires_at'] <= time.time()):
+            raise KernelBusy('当前环境维护许可已变化')
+        try:
+            config = runtime.read_sender_configuration(row)
+        except FileNotFoundError:
+            if not startup or row.get('sender_container_id'):
+                raise
+            atomic_json(runtime._root(row) / 'runtime/agy-kernel-startup.json', {
+                'account_id': row['gateway_account_id'], 'generation': row['generation'],
+                'release': configured_release(runtime), 'module_root': options['module_root'],
+            })
+        else:
+            binding = config['binding']
+            if (binding['environment_id'] != row['environment_id'] or binding['account_id'] != row['gateway_account_id']
+                    or binding['generation'] != row['generation'] or kernel_id(config['agy']['module_root']) != current):
+                raise ValueError('发送器归属或当前内核已变化，请刷新')
+            config['agy'] = configured_paths(config['agy'], target, metadata, labels)
+            runtime._write_sender_config(row, config)
+        return catalog(runtime, row)
+
+    if lease is not None:
+        return apply(lease)
+    return switch_lease(runtime, row, 'maintenance:' + uuid.uuid4().hex, apply)
+
+
+def kernel_control(runtime, row: dict, action: str, body: dict) -> dict:
+    """在真实执行节点核对并处理内核管理。@param runtime 所属运行时。@param row 环境归属。@param action 内核动作。@param body 私有操作参数。@return 实际目录或操作回执。"""
+    from account_isolation import role_container
+
+    if action == 'kernel-read':
+        return catalog(runtime, row)
+    if action == 'kernel-set':
+        sender = role_container(runtime, row, 'sender') if row.get('sender_container_id') else None
+        if sender is not None:
+            sender.reload()
+        return activate(runtime, row, body, sender if sender is not None and sender.status == 'running' else None)
+    try:
+        if action == 'kernel-stage':
+            preset = body.get('preset')
+            if not isinstance(preset, str) or preset not in PRESET_KERNELS:
+                raise ValueError('反重力请求内核选项无效')
+            prepare_preset(runtime, row, preset)
+            return {}
+        if action != 'kernel-apply' or not isinstance(body.get('lease'), dict):
+            raise ValueError('反重力内核操作凭证无效')
+        sender = role_container(runtime, row, 'sender') if row.get('sender_container_id') else None
+        if sender is not None:
+            sender.reload()
+        result = activate(runtime, row, body['change'],
+            sender if sender is not None and sender.status == 'running' else None,
+            lease=body['lease'], startup=body['startup'])
+        return {'catalog': result}
+    except KernelBusy:
+        return {'busy': True}
+    except ValueError as error:
+        return {'error': str(error)}
+    except (DockerException, OSError):
+        return {'error': '账号环境的内核配套或发送器暂不可用，请核对后重试'}

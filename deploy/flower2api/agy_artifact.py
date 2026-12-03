@@ -18,6 +18,9 @@ from source_layout import source_path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(source_path(REPO, 'orchestrator')))
 from agy_auth import CANDIDATE_BINARY, CANDIDATE_BYTES, CANDIDATE_SHA256, CANDIDATE_VERSION, SOURCE_BYTES, SOURCE_SHA256
+from agy_kernel_release import (
+    REGISTRATION_ARCHIVE, REGISTRATION_BYTES, REGISTRATION_IMAGE_PATH, REGISTRATION_KERNELS, REGISTRATION_SHA256,
+)
 
 TAG = 'agy-runtime-1.5.9-v1'
 ASSET = 'agy-execution-linux-x64.xz'
@@ -28,14 +31,6 @@ CANDIDATE_ARCHIVE = 'agy_cli_linux_x64.tar.gz'
 CANDIDATE_ARCHIVE_BYTES = 103733851
 CANDIDATE_ARCHIVE_SHA256 = '7a29d559fed896471a846e067023eee84e4bed60654f1dd0c9e00f70671565eb'
 CANDIDATE_URL = f'https://github.com/google-antigravity/antigravity-cli/releases/download/{CANDIDATE_VERSION}/{CANDIDATE_ARCHIVE}'
-REGISTRATION_ARCHIVE = 'agy-1.5.20-registered-candidates.tar.gz'
-REGISTRATION_IMAGE_PATH = f'/opt/v3/agy-registration/{REGISTRATION_ARCHIVE}'
-REGISTRATION_BYTES = 251553
-REGISTRATION_SHA256 = 'c467553af56e8d1866f8191f78b82b5353661e063e4af4afeeb0645f0627c468'
-REGISTRATION_KERNELS = (
-    '0cb31c82bccbe260862311e25bf4c2bad8d8ef49d920c43de1572285754320c5',
-    'c5288c9236739ca124df631665dd6cae6aa1fcf767f07a983a0df91e998619df',
-)
 BLOCK = 1024 * 1024
 
 

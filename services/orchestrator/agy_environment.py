@@ -15,7 +15,7 @@ from docker.errors import NotFound
 from account_isolation import ISOLATION_VERSION, ROLE_COLUMNS, create_environment, role_container
 from account_update_identity import compatible_account_origin, configured_release, role_release
 from agy_auth import TUI_BACKEND
-from agy_kernel import IDENTIFIER, NATIVE_SOURCES, candidate_receipt, configured_paths, kernel_id, selection, supports_tool_continuation
+from agy_kernel import IDENTIFIER, NATIVE_SOURCES, candidate_receipt, configured_paths, effective_kernel, kernel_id, selection, supports_tool_continuation
 from native_capture_policy import capture_enabled
 from native_criu_settings import read_settings as read_criu
 from resource_budget import account_limits, agy_worker_limits, default_account_memory
@@ -116,6 +116,7 @@ def summary(runtime, row: dict) -> dict:
         platform_release=runtime.release_id,content_capture=capture(runtime,row),busy=False)
     state = 'unprepared' if initial_preparation else 'sleeping' if row['state'] == 'stopped' else 'unknown'
     result['agy_runtime']={'version':'1.5.9','source_sha256':SOURCE_SHA256,'state':state}
+    result['agy_effective_kernel'] = effective_kernel(runtime, row)
     criu_observation = None
     if result['role_status'].get('sender')=='running':
         try:

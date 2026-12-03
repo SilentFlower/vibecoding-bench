@@ -1,0 +1,160 @@
+"""在中央记录反重力产品改选，按当前环境归属收口。"""
+
+import json
+import re
+import uuid
+from collections.abc import Callable
+from pathlib import Path
+
+from docker.errors import DockerException
+from requests.exceptions import RequestException
+
+from account_update_identity import configured_release
+from agy_environment import lookup_environment
+from agy_kernel import IDENTIFIER, KernelBusy, recover_switch_lease, switch_lease
+from agy_kernel_release import PRESET_KERNELS
+from runtime_files import atomic_json
+from system_update_contract import safe_read
+
+ENVIRONMENT_ID = re.compile(r'[0-9a-f]{32}')
+
+
+def _folder(runtime) -> Path:
+    return runtime.data / 'agy-kernel-selections'
+
+
+def _path(runtime, row: dict) -> Path:
+    return _folder(runtime) / (row['environment_id'] + '.json')
+
+
+def _read(runtime, row: dict) -> dict | None:
+    try:
+        record = json.loads(safe_read(_path(runtime, row), private=True))
+    except FileNotFoundError:
+        return None
+    if (not isinstance(record, dict) or set(record) != {'account_id', 'generation', 'assignment_revision',
+            'release', 'expected_kernel', 'preset', 'revision', 'error'}
+            or type(record['account_id']) is not int or record['account_id'] != row['gateway_account_id']
+            or type(record['generation']) is not int or record['generation'] < 0
+            or type(record['assignment_revision']) is not int or record['assignment_revision'] < 0
+            or not isinstance(record['release'], str)
+            or (record['expected_kernel'] is not None and (not isinstance(record['expected_kernel'], str)
+                or not IDENTIFIER.fullmatch(record['expected_kernel'])))
+            or not isinstance(record['preset'], str) or record['preset'] not in PRESET_KERNELS
+            or not isinstance(record['revision'], str) or not ENVIRONMENT_ID.fullmatch(record['revision'])
+            or record['error'] is not None and not isinstance(record['error'], str)):
+        raise ValueError('内核切换记录需要核对')
+    return record
+
+
+def _owner(record: dict) -> str:
+    return 'maintenance:agy-kernel:' + record['revision']
+
+
+def state(runtime, row: dict, current: dict | None) -> dict:
+    """组合已应用内核与中央待切。@param runtime 中央运行时。@param row 账号环境。@param current 节点返回的生效身份。@return 公开状态。"""
+    try:
+        record = _read(runtime, row)
+    except (ValueError, OSError):
+        return {'current': current, 'pending': None, 'revision': None, 'error': '内核切换记录需要核对'}
+    pending = record['preset'] if record and record['error'] is None else None
+    return {'current': current, 'revision': record['revision'] if record else None,
+        'pending': pending if pending != (current or {}).get('preset') else None,
+        'error': record['error'] if record else None}
+
+
+def _assignment(row: dict, placement) -> int:
+    if placement is None:
+        return 0
+    assignment = placement.store.agy_assignment(row['gateway_account_id'])
+    if assignment['phase'] != 'ready':
+        raise KernelBusy('反重力账号节点归属正在调整')
+    return assignment['revision']
+
+
+def _advance(runtime, row: dict, placement, dispatch: Callable, record: dict, observed: dict) -> dict:
+    path = _path(runtime, row)
+    owner = _owner(record)
+    target = PRESET_KERNELS[record['preset']]
+    try:
+        current = observed['kernel']
+        stale = (record['generation'] != row['generation'] or record['release'] != configured_release(runtime)
+            or record['assignment_revision'] != _assignment(row, placement) or row['state'] == 'retired'
+            or 'agy_account_deletion' in json.loads(row['fingerprint_json']))
+        if stale or current == target or current != record['expected_kernel']:
+            recover_switch_lease(runtime, row, owner)
+            if stale or current != target:
+                raise ValueError('账号环境或生效内核已变化，请刷新后重试')
+            path.unlink(missing_ok=True)
+            return observed
+        staged = dispatch(row, 'kernel-stage', {'preset': record['preset']})
+        if staged.get('error'):
+            raise ValueError(staged['error'])
+        change = {'expected_generation': row['generation'], 'expected_kernel': current, 'kernel': target}
+        result = switch_lease(runtime, row, owner,
+            lambda lease: dispatch(row, 'kernel-apply', {'change': change, 'lease': lease, 'startup': True}),
+            recover=True)
+        if result.get('busy'):
+            return observed
+        if result.get('error'):
+            # 写入后回执或目录读取也可能失败，重新读取实际生效值收口。
+            observed = dispatch(row, 'kernel-read', {})
+            if observed['kernel'] != target:
+                raise ValueError(result['error'])
+        else:
+            observed = result['catalog']
+        path.unlink(missing_ok=True)
+    except (KernelBusy, ConnectionError, TimeoutError, RuntimeError, RequestException):
+        # 阻塞或节点回执不明时留给后台按原操作和实际配置继续核对。
+        pass
+    except (ValueError, OSError, DockerException) as error:
+        detail = str(error) if isinstance(error, ValueError) else '请求内核准备失败，请核对账号环境后重试'
+        atomic_json(path, {**record, 'error': detail})
+    return observed
+
+
+def request(runtime, row: dict, placement, dispatch: Callable, change: dict) -> dict:
+    """按展示的环境及待切版本保存显式选择。@param runtime 中央运行时。@param row 当前账号环境。@param placement 归属路由。@param dispatch 节点控制。@param change 已校验请求。@return 实际目录与改选状态。"""
+    if change['expected_account_id'] != row['gateway_account_id']:
+        raise ValueError('反重力账号与环境归属不一致')
+    observed = dispatch(row, 'kernel-read', {})
+    record = _read(runtime, row)
+    if (change['expected_generation'] != row['generation'] or change['expected_kernel'] != observed['kernel']
+            or change['expected_revision'] != (record['revision'] if record else None)):
+        raise ValueError('环境内核状态已变化，请刷新后重试')
+    revision = _assignment(row, placement)
+    if row['state'] == 'retired' or 'agy_account_deletion' in json.loads(row['fingerprint_json']):
+        raise ValueError('反重力账号环境正在退役')
+    if record:
+        recover_switch_lease(runtime, row, _owner(record))
+    record = {'account_id': row['gateway_account_id'], 'generation': row['generation'],
+        'assignment_revision': revision, 'release': configured_release(runtime), 'expected_kernel': observed['kernel'],
+        'preset': change['preset'], 'revision': uuid.uuid4().hex, 'error': None}
+    atomic_json(_path(runtime, row), record)
+    observed = _advance(runtime, row, placement, dispatch, record, observed)
+    return {**observed, 'selection': state(runtime, row, observed['current'])}
+
+
+def reconcile(runtime, placement, dispatch: Callable) -> None:
+    """推进已经保存的待切，账号之间独立恢复。@param runtime 中央运行时。@param placement 归属路由。@param dispatch 节点控制。@return 无。"""
+    for path in _folder(runtime).glob('*.json'):
+        environment = path.stem
+        if not ENVIRONMENT_ID.fullmatch(environment):
+            continue
+        lock = runtime.environment_lock(environment)
+        if not lock.acquire(blocking=False):
+            continue
+        try:
+            row = lookup_environment(runtime, environment)
+            if row is None:
+                continue
+            record = _read(runtime, row)
+            if record is not None and record['error'] is None:
+                # 所属节点离线时也能对账原租约，避免网络恢复后旧许可继续阻塞账号。
+                recover_switch_lease(runtime, row, _owner(record))
+                _advance(runtime, row, placement, dispatch, record, dispatch(row, 'kernel-read', {}))
+        except (ValueError, RuntimeError, OSError, DockerException, RequestException):
+            # 单个环境离线或正在维护时保留记录，下一轮按实际归属重读。
+            continue
+        finally:
+            lock.release()

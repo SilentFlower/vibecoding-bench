@@ -9,7 +9,7 @@ import ExecutionNodeBadge from './runtime/ExecutionNodeBadge.vue';
 import { tuiV2UnavailableLabel } from './runtime/environmentLabels';
 import PlatformBadge from './PlatformBadge.vue';
 import { nodeApi, type AccountNodeAssignment, type AccountNodeSummary } from './runtime/nodeApi';
-import { api, type ProxyRoute, type Account, type RequestBackend, type OAuthExchangeResult, type UsageWindow, type RuntimeEnvironmentSummary, type OverallWorkStatus } from '../api';
+import { api, type ProxyRoute, type Account, type AgyKernelIdentity, type AgyKernelPreset, type AgyKernelView, type RequestBackend, type OAuthExchangeResult, type UsageWindow, type RuntimeEnvironmentSummary, type OverallWorkStatus } from '../api';
 import AgyAccountUsage from './AgyAccountUsage.vue';
 import UsageWindowStats from './UsageWindowStats.vue';
 import SchedulingDetails from './SchedulingDetails.vue';
@@ -85,6 +85,93 @@ const nodeReadFailed = ref(false);
 const nodeLoaded = ref(false);
 let nodeController: AbortController | undefined;
 let nodeGeneration = 0;
+const agyKernelRows = ref(new Map<number, RuntimeEnvironmentSummary>());
+let agyRowsController: AbortController | undefined;
+let agyEditorController: AbortController | undefined;
+const agyEditor = ref<{ environment: RuntimeEnvironmentSummary; catalog: AgyKernelView }>();
+const agyKernelDraft = ref<AgyKernelPreset>();
+const agyKernelReadError = ref('');
+const agyKernelLoading = ref(false);
+const agyKernelOptions = [
+  { value: '1.5.9', label: '1.5.9（内置默认）' },
+  { value: '1.5.20-v1', label: '1.5.20 V1（原生）' },
+  { value: '1.5.20-v2', label: '1.5.20 V2（交互终端）' },
+] as const;
+const agyEditSelection = computed(() => agyEditor.value?.catalog.selection);
+const agySelectedPreset = computed(() => agyKernelDraft.value
+  ?? agyEditSelection.value?.pending ?? agyEditSelection.value?.current?.preset ?? '');
+
+/** 把产品预设转换为同一套界面标签。@param preset 已校验产品选项。@return 中文标签。 */
+function agyPresetLabel(preset?: AgyKernelPreset | null): string {
+  return agyKernelOptions.find(option => option.value === preset)?.label ?? '待核对';
+}
+
+/** 显示已生效配置或可追溯的历史登记。@param current 环境回执。@return 账号内核标签。 */
+function agyKernelLabel(current?: AgyKernelIdentity | null): string {
+  if (!current) return '待核对';
+  if (current.preset) return agyPresetLabel(current.preset);
+  if (!current.source_version) return `待核对 · ${current.kernel?.slice(0, 12) ?? ''}`;
+  const backend = current.backend === 'agy_tui' ? '交互终端' : '原生';
+  return `${current.source_version}（${backend}历史登记） · ${current.kernel?.slice(0, 12) ?? ''}`;
+}
+
+/** 批量更新在账号页可见的环境内核，单次慢读取跨越轮询期间继续使用同一请求。@return 读取结束。 */
+async function loadAgyKernelRows(): Promise<void> {
+  const ids = accounts.value.filter(account => account.platform === 'antigravity').map(account => account.id);
+  if (agyRowsController || !ids.length) return;
+  const controller = new AbortController();
+  agyRowsController = controller;
+  try {
+    await api.openRuntime();
+    if (controller.signal.aborted) return;
+    const rows = await api.runtimeEnvironments(controller.signal, ids);
+    if (controller.signal.aborted) return;
+    const result = new Map<number, RuntimeEnvironmentSummary>();
+    for (const row of rows) {
+      if (row.gateway_account_id != null && row.agy_kernel) result.set(row.gateway_account_id, row);
+    }
+    agyKernelRows.value = result;
+  } catch {
+    if (!controller.signal.aborted) agyKernelRows.value = new Map();
+  } finally {
+    if (agyRowsController === controller) agyRowsController = undefined;
+  }
+}
+
+/** 读取当前账号的精准改选基线，并保留待重试草稿。@param account 当前反重力账号。@return 读取后的编辑快照。 */
+async function loadAgyKernelEditor(account: Account): Promise<void> {
+  agyEditorController?.abort();
+  const controller = new AbortController();
+  agyEditorController = controller;
+  const generation = editorGeneration;
+  agyKernelLoading.value = true;
+  agyKernelReadError.value = '';
+  try {
+    await api.openRuntime();
+    if (controller.signal.aborted) return;
+    const row = agyKernelRows.value.get(account.id)
+      ?? (await api.runtimeEnvironments(controller.signal, [account.id])).find(item => item.gateway_account_id === account.id && item.agy_kernel);
+    if (!row) throw new Error('反重力账号环境待登记，请刷新状态');
+    const catalog = await api.agyKernel(row.environment_id, controller.signal);
+    if (!catalog.selection) throw new Error('所属环境的内核状态待核对');
+    if (!controller.signal.aborted && generation === editorGeneration) {
+      agyEditor.value = { environment: row, catalog };
+      agyKernelRows.value.set(account.id, { ...row, agy_kernel: catalog.selection });
+    }
+  } catch (error) {
+    if (!controller.signal.aborted && generation === editorGeneration) {
+      agyEditor.value = undefined;
+      agyKernelReadError.value = (error as Error).message || '读取请求内核失败';
+    }
+  } finally {
+    if (agyEditorController === controller) agyKernelLoading.value = false;
+  }
+}
+
+/** 仅将显式点击写入草稿，历史登记与普通字段保存互相独立。@param value 选项值。@return 无。 */
+function selectAgyPreset(value: string): void {
+  agyKernelDraft.value = agyKernelOptions.find(option => option.value === value)?.value;
+}
 
 /** 批量读取已保存归属，旧页面及迟到回执不能覆盖当前节点。@return 读取结束。 */
 async function loadAccountNodes(): Promise<void> {
@@ -456,7 +543,7 @@ async function load() {
   try {
     if (props.workspaceAccountId) {
       const account = await api.accountById(props.workspaceAccountId);
-      if (generation === accountLoadGeneration) { accounts.value = [account]; accountLoadFailed.value = false; void loadOverallStates([account]); void loadAccountNodes(); }
+      if (generation === accountLoadGeneration) { accounts.value = [account]; accountLoadFailed.value = false; void loadOverallStates([account]); void loadAccountNodes(); void loadAgyKernelRows(); }
       return;
     }
     const [res, overview] = await Promise.all([api.listAccounts(currentPage.value, pageSize.value, accountQuery.value.trim(), accountFilter.value === 'all' ? '' : accountFilter.value, undefined, platformFilter.value), api.getDashboard().catch(() => null)]);
@@ -465,6 +552,7 @@ async function load() {
     accounts.value = res.data ?? [];
     void loadOverallStates(accounts.value);
     void loadAccountNodes();
+    void loadAgyKernelRows();
     accountCounts.value = res.account_counts ?? overview?.accounts ?? null;
     profileSelectionMode.value = res.claude_code_profile_selection_mode ?? null;
     defaultVersionProfile.value = res.claude_code_version_profile ?? null;
@@ -484,7 +572,7 @@ async function load() {
 
 /** 页面恢复可见时立即更新，隐藏时不继续拉取。@return 无。 */
 function refreshVisibleAccounts() {
-  if (document.hidden) { nodeGeneration++; nodeController?.abort(); }
+  if (document.hidden) { nodeGeneration++; nodeController?.abort(); agyRowsController?.abort(); }
   if (!document.hidden) void load();
 }
 
@@ -530,6 +618,8 @@ onMounted(() => {
 onUnmounted(() => {
   nodeGeneration++;
   nodeController?.abort();
+  agyRowsController?.abort();
+  agyEditorController?.abort();
   linkedGeneration++;
   accountLoadGeneration++;
   clearTimeout(searchTimer);
@@ -590,6 +680,11 @@ function openCreate() {
  */
 function openEdit(a: Account) {
   editorGeneration++;
+  agyEditorController?.abort();
+  agyEditor.value = undefined;
+  agyKernelDraft.value = undefined;
+  agyKernelReadError.value = '';
+  if (a.platform === 'antigravity') void loadAgyKernelEditor(a);
   backendSaveIssue.value = null;
   proxyChoice.value = undefined;
   editing.value = a;
@@ -778,7 +873,43 @@ async function save() {
       const revision = account.request_backend_revision;
       const candidateChange = backend === 'tui_v2' || account.request_backend === 'tui_v2'
         || account.request_backend_pending != null || (revision ?? 0) > 0;
-      if (backend && revision !== undefined && candidateChange) {
+      if (isAgyForm.value && agyKernelDraft.value) {
+        const preset = agyKernelDraft.value;
+        const editor = agyEditor.value;
+        const selection = editor?.catalog.selection;
+        if (!editor || !selection || agyKernelLoading.value) throw new Error('请先读取账号的请求内核状态');
+        let otherSaved = backendSaveIssue.value?.otherSaved ?? false;
+        if (Object.keys(updates).length) {
+          const saved = await api.updateAccount(account.id, updates);
+          if (generation !== editorGeneration) return;
+          acceptSavedSettings(saved, updates, submitted, selectedProxy);
+          otherSaved = true;
+        }
+        try {
+          await api.openRuntime();
+          if (generation !== editorGeneration) return;
+          const view = await api.selectAgyKernel(editor.environment.environment_id, {
+            expected_generation: editor.catalog.generation, expected_kernel: editor.catalog.kernel,
+            expected_revision: selection.revision, expected_account_id: account.id, preset,
+          });
+          if (generation !== editorGeneration) return;
+          if (!view.selection) throw new Error('请求内核保存回执待核对');
+          agyRowsController?.abort();
+          agyRowsController = undefined;
+          agyKernelRows.value.set(account.id, { ...editor.environment, agy_kernel: view.selection });
+          agyKernelDraft.value = undefined;
+          backendSaveIssue.value = null;
+        } catch (error) {
+          if (generation !== editorGeneration) return;
+          backendSaveIssue.value = { otherSaved, detail: (error as Error).message || '请求内核保存待核对' };
+          await loadAgyKernelEditor(account);
+          if (generation !== editorGeneration) return;
+          const actual = agyEditSelection.value;
+          if (!actual || actual.error || (actual.pending ?? actual.current?.preset) !== preset) return;
+          agyKernelDraft.value = undefined;
+          backendSaveIssue.value = null;
+        }
+      } else if (backend && revision !== undefined && candidateChange) {
         delete updates.request_backend;
         let otherSaved = backendSaveIssue.value?.otherSaved ?? false;
         if (Object.keys(updates).length) {
@@ -1572,9 +1703,13 @@ async function copyText(text: string) {
           <p v-if="a.credential_ownership" class="account-note" role="status">{{ a.credential_ownership.phase === 'ready' ? (a.credential_ownership.owner === 'local' ? '本地管理凭据 · 网关已暂停' : '网关管理凭据') : (a.credential_ownership.phase === 'reauth' ? '重新授权中 · 上游活动暂停' : '凭据交接待确认 · 请在账号环境页对账') }}</p>
           <EntityBlock v-if="!a.platform || a.platform === 'claude_code' || a.platform === 'antigravity'" class="account-routing">
             <div>
-              <span>转发方式</span>
+              <span>{{ a.platform === 'antigravity' ? '请求内核' : '转发方式' }}</span>
               <strong>
-                <template v-if="a.platform === 'antigravity'">原生运行时 <small v-if="agyVersion(a)">Antigravity {{ agyVersion(a) }}</small></template>
+                <template v-if="a.platform === 'antigravity'">
+                  {{ agyKernelLabel(agyKernelRows.get(a.id)?.agy_kernel?.current) }}
+                  <small v-if="agyKernelRows.get(a.id)?.agy_kernel?.pending">待切换至 {{ agyPresetLabel(agyKernelRows.get(a.id)?.agy_kernel?.pending) }}</small>
+                  <small v-else-if="agyKernelRows.get(a.id)?.agy_kernel?.error">内核切换失败，详情见账号编辑</small>
+                </template>
                 <template v-else>
                   {{ backendName(a.request_backend) }}
                   <small v-if="a.request_backend === 'native293'">Claude Code 2.1.293</small>
@@ -1706,6 +1841,22 @@ async function copyText(text: string) {
               <NoticeStrip v-if="backendSaveIssue" tone="warning" role="alert">
                 <AlertCircle /><span><strong v-if="backendSaveIssue.otherSaved">其他设置已保存。 </strong>{{ backendSaveIssue.detail }}</span>
               </NoticeStrip>
+            </div>
+            <div v-else-if="editing" class="forwarding-field">
+              <span class="fui-label">请求内核</span>
+              <RadioCardGroup :model-value="agySelectedPreset" class="forwarding-options" name="agy_request_kernel" label="请求内核"
+                :options="agyKernelOptions" :disabled="!agyEditSelection || agyKernelLoading || savingAccount" @update:model-value="selectAgyPreset" />
+              <p v-if="agyKernelLoading" class="form-help" role="status">正在读取请求内核…</p>
+              <template v-else-if="agyEditSelection">
+                <p class="form-help">当前生效 {{ agyKernelLabel(agyEditSelection.current) }}</p>
+                <p v-if="agyEditSelection.pending" class="form-help" role="status">
+                  等待切换到 {{ agyPresetLabel(agyEditSelection.pending) }}。原请求和工具轮结束后自动生效。
+                </p>
+              </template>
+              <NoticeStrip v-if="backendSaveIssue || agyKernelReadError || agyEditSelection?.error" tone="warning" role="alert">
+                <AlertCircle /><span><strong v-if="backendSaveIssue?.otherSaved">其他设置已保存。 </strong>{{ backendSaveIssue?.detail || agyKernelReadError || agyEditSelection?.error }}</span>
+              </NoticeStrip>
+              <Button type="button" variant="outline" :disabled="savingAccount || agyKernelLoading" @click="loadAgyKernelEditor(editing)">刷新内核状态</Button>
             </div>
             <ProxyPicker v-model="proxyChoice" :current-label="editingProxyLabel" /></section>
           <section v-if="!isAgyForm && systemPromptBackend === 'native293'" class="account-form-section">
