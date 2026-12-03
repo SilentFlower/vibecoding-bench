@@ -2,6 +2,8 @@
 import hashlib
 import io
 import lzma
+import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -104,11 +106,13 @@ class AgyRegistrationTests(unittest.TestCase):
     """验证正式源码交付的登记配套及原子输出。"""
 
     def test_registration_rebuild_matches_frozen_release(self) -> None:
-        """实际编译V1并登记两个候选，核对两份收据。@return 无。"""
+        """禁用站点依赖后实际编译并登记两个候选，核对归档和收据。@return 无。"""
         with tempfile.TemporaryDirectory() as temporary:
-            target = artifact.prepare_registration(artifact.REPO, Path(temporary))
-            self.assertEqual(artifact.REGISTRATION_ARCHIVE, target.name)
+            subprocess.run([sys.executable, '-B', '-E', '-S', artifact.__file__,
+                'prepare-registration', '--directory', temporary], check=True, stdout=subprocess.DEVNULL)
+            target = Path(temporary) / artifact.REGISTRATION_ARCHIVE
             self.assertEqual(artifact.REGISTRATION_BYTES, target.stat().st_size)
+            self.assertEqual(artifact.REGISTRATION_SHA256, hashlib.sha256(target.read_bytes()).hexdigest())
             with tarfile.open(target, 'r:gz') as archive:
                 files = {item.name for item in archive.getmembers() if item.isfile()}
             self.assertEqual(71, len(files))

@@ -14,8 +14,6 @@ from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 
-from docker.errors import DockerException, NotFound
-
 from agy_auth import (
     BINARY, CANDIDATE_BINARY, CANDIDATE_BYTES, CANDIDATE_LABEL, CANDIDATE_SHA256, CANDIDATE_VERSION, SOURCE_BYTES,
     TUI_BACKEND,
@@ -333,6 +331,8 @@ def _image_labels(runtime, row: dict) -> dict:
 
 
 def _read_registration(runtime, image) -> bytes:
+    from docker.errors import NotFound
+
     # 只把已核对 image ID 的文件系统用于提取配套，避开发送器的可写层和挂载。
     container = runtime.client.containers.create(image.id, entrypoint=['/bin/true'], network_disabled=True)
     try:
@@ -547,6 +547,8 @@ def activate(runtime, row: dict, change: dict, running_sender, *, lease: dict | 
 
 def kernel_control(runtime, row: dict, action: str, body: dict) -> dict:
     """在真实执行节点核对并处理内核管理。@param runtime 所属运行时。@param row 环境归属。@param action 内核动作。@param body 私有操作参数。@return 实际目录或操作回执。"""
+    from docker.errors import DockerException
+
     from account_isolation import role_container
 
     if action == 'kernel-read':
