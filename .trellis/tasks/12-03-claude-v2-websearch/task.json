@@ -1,0 +1,40 @@
+{
+  "id": "claude-v2-websearch",
+  "name": "claude-v2-websearch",
+  "title": "Flower2API Claude V2 支持交互式 WebSearch",
+  "description": "",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "platform",
+  "priority": "P2",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-12-03",
+  "completedAt": "2026-12-03",
+  "closeout": {
+    "status": "closed",
+    "closedAt": "2026-12-03T10:14:06Z",
+    "blockers": []
+  },
+  "branch": "feat/claude-v2-websearch",
+  "base_branch": "flower2api",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {},
+  "progress": {
+    "updatedAt": "2026-12-03T10:14:05+00:00",
+    "completedSteps": [
+      "实现和验收完成"
+    ],
+    "partialStep": null,
+    "nextStep": "任务关闭",
+    "notes": ""
+  }
+}
