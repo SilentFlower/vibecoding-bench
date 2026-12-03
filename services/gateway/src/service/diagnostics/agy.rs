@@ -13,7 +13,7 @@ use crate::model::request_diagnostics::{
     SystemPromptDiagnostic, ToolTurnDiagnostic,
 };
 use crate::service::agy_contract::{
-    AGY_SOURCE_SHA256, AgyModelId, AgySystemPromptPolicy, AgyToolContinuationMode,
+    AGY_CANDIDATE_SHA256, AgyModelId, AgySystemPromptPolicy, AgyToolContinuationMode, source_version,
 };
 use crate::service::v3_scheduling::SchedulingRequest;
 
@@ -57,11 +57,14 @@ impl AgyAttemptTrace {
             execution_location,
             context: Some(DiagnosticContext {
                 platform: Some("antigravity".into()),
-                entry_protocol: Some("gemini".into()),
+                entry_protocol: state
+                    .request
+                    .context
+                    .as_ref()
+                    .and_then(|context| context.entry_protocol.clone()),
                 requested_model: Some(model.into()),
-                kernel: Some("agy".into()),
-                kernel_version: Some("1.5.9".into()),
-                source_sha256: Some(AGY_SOURCE_SHA256.into()),
+                kernel_version: None,
+                source_sha256: None,
                 submitted_model: Some(submitted_model),
                 credential_generation: Some(generation),
                 system_prompt_policy: Some(SystemPromptDiagnostic {
@@ -85,7 +88,7 @@ impl AgyAttemptTrace {
             account_id: account.id,
             account_name: None,
             account_email: None,
-            profile_version: "1.5.9".into(),
+            profile_version: "history_unknown".into(),
             profile_selection: "agy_native".into(),
             parameters: DiagnosticParameters {
                 model: Some(model.into()),
@@ -142,6 +145,89 @@ impl AgyAttemptTrace {
         self.publish();
     }
 
+    /// 记录发送器核对的 V2 实际来源。@param envelope 已核对账号和环境的尝试回执。@return 无。
+    pub(crate) fn source(&mut self, envelope: &Value) {
+        let Some(revision) = envelope["adapter_revision"].as_str().filter(|value| {
+            value.len() == 64 && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        }) else {
+            return;
+        };
+        let context = self.record.context.as_mut().expect("AGY固定上下文");
+        if context.kernel.is_none()
+            && envelope["backend"] == "agy_tui"
+            && envelope["protocol_version"] == 2
+            && envelope["source_sha256"] == AGY_CANDIDATE_SHA256
+        {
+            context.kernel = Some("agy_tui".into());
+            context.kernel_version = Some("1.5.20".into());
+            context.source_sha256 = Some(AGY_CANDIDATE_SHA256.into());
+            context.agy_protocol_version = Some(2);
+            context.agy_adapter_revision = Some(revision.into());
+            context.submitted_model = None;
+            self.record.profile_version = "1.5.20".into();
+            self.publish();
+        }
+    }
+
+    /// 保留已认证 TUI 正文或取消回执中的实际执行身份。
+    /// @param envelope 原尝试已解析的正文事件或取消回执。@return 无。
+    pub(crate) fn tui_execution_identity(&mut self, envelope: &Value) {
+        let native = &envelope["event"];
+        let context = self.record.context.as_mut().expect("AGY固定上下文");
+        let Some(revision) = context.agy_adapter_revision.as_deref() else {
+            return;
+        };
+        let location_matches = self
+            .record
+            .execution_location
+            .as_ref()
+            .is_some_and(|location| {
+                envelope["environment_id"] == location.environment_id
+                    && envelope["environment_generation"].as_u64() == Some(location.generation)
+            });
+        if envelope["type"] != "native_event"
+            || !matches!(
+                native["type"].as_str(),
+                Some("gemini_response" | "cancelled")
+            )
+            || envelope["request_id"] != self.record.attempt_id
+            || envelope["account_id"].as_i64() != Some(self.record.account_id)
+            || !location_matches
+            || envelope["backend"] != "agy_tui"
+            || envelope["protocol_version"] != 2
+            || envelope["source_sha256"] != AGY_CANDIDATE_SHA256
+            || context.kernel.as_deref() != Some("agy_tui")
+            || envelope["adapter_revision"].as_str() != Some(revision)
+            || envelope["credential_generation"].as_i64() != context.credential_generation
+        {
+            return;
+        }
+        let mut changed = false;
+        if context.environment_id.is_none()
+            && let Some(id) = uuid(envelope["environment_id"].as_str())
+        {
+            context.environment_id = Some(id);
+            context.environment_generation = envelope["environment_generation"].as_u64();
+            changed = true;
+        }
+        if context.worker_id.is_none()
+            && let Some(id) = uuid(native["worker_id"].as_str())
+        {
+            context.worker_id = Some(id);
+            changed = true;
+        }
+        if context.conversation_id.is_none()
+            && let Some(id) = uuid(native["native_cascade_id"].as_str())
+        {
+            context.conversation_id = Some(id);
+            changed = true;
+        }
+        if changed {
+            // 收尾期间只补原尝试身份；冻结的终态和模型观察仍由原路径持久化。
+            self.publish();
+        }
+    }
+
     /// 接收已核对归属的控制事件白名单。@param native 原生事件。@param envelope 监督器身份。@return 无。
     pub(crate) fn native(&mut self, native: &Value, envelope: &Value) {
         if let Some(status) = native["capture_status"]
@@ -162,6 +248,16 @@ impl AgyAttemptTrace {
                         && native["worker_id"].as_str() == Some(runtime.worker_id.as_str())
                         && native["generation"].as_str() == runtime.kernel_generation.as_deref()
                     {
+                        if let Some(digest) = envelope["source_sha256"].as_str()
+                            && let Some(version) = source_version(digest)
+                            && let Some(context) = self.record.context.as_mut()
+                        {
+                            context.kernel = Some("agy".into());
+                            context.agy_protocol_version = Some(1);
+                            context.kernel_version = Some(version.into());
+                            context.source_sha256 = Some(digest.into());
+                            self.record.profile_version = version.into();
+                        }
                         self.record.runtime = Some(runtime);
                         self.publish();
                     }
@@ -174,6 +270,38 @@ impl AgyAttemptTrace {
                     if let Some(request) = &self.scheduling {
                         request.submitted(self.record.account_id);
                     }
+                }
+                // 源错误可能先于 completed 收口。仅用本次已就绪进程的同代观察补记会话。
+                if envelope["request_id"].as_str() == Some(self.record.attempt_id.as_str())
+                    && envelope["account_id"].as_i64() == Some(self.record.account_id)
+                    && native["request_id"].as_str() == Some(self.record.attempt_id.as_str())
+                    && self
+                        .record
+                        .execution_location
+                        .as_ref()
+                        .is_none_or(|location| {
+                            envelope["environment_id"].as_str()
+                                == Some(location.environment_id.as_str())
+                                && envelope["environment_generation"].as_u64()
+                                    == Some(location.generation)
+                        })
+                    && self.record.runtime.as_ref().is_some_and(|runtime| {
+                        native["worker_id"].as_str() == Some(runtime.worker_id.as_str())
+                            && runtime
+                                .kernel_generation
+                                .as_deref()
+                                .is_some_and(|generation| {
+                                    native["generation"].as_str() == Some(generation)
+                                        && native["data"]["generation"].as_str() == Some(generation)
+                                })
+                    })
+                    && let Some(id) =
+                        uuid(native["data"]["native_context"]["ConversationID"].as_str())
+                    && let Some(context) = self.record.context.as_mut()
+                    && context.conversation_id.is_none()
+                {
+                    context.conversation_id = Some(id);
+                    self.publish();
                 }
                 return;
             }
@@ -193,6 +321,11 @@ impl AgyAttemptTrace {
             return;
         }
         let context = self.record.context.as_mut().expect("AGY固定上下文");
+        if context.kernel.as_deref() == Some("agy_tui")
+            && let Some(model) = label(native["cli_model"].as_str())
+        {
+            context.submitted_model = Some(model);
+        }
         context.environment_id = uuid(envelope["environment_id"].as_str());
         context.environment_generation = envelope["environment_generation"].as_u64();
         context.worker_id = uuid(native["worker_id"].as_str());
@@ -305,8 +438,9 @@ impl AgyAttemptTrace {
         self.publish();
     }
 
-    /// 观察源帧，累计计数取最大值并保留未知。@param frame 已解析Gemini帧。@return 无。
-    pub(crate) fn frame(&mut self, frame: &Value) {
+    /// 观察源帧，累计计数取最大值并保留未知。@param frame 已解析Gemini帧。
+    /// @param archive_output TUI 原生档案的输出合计。@return 无。
+    pub(crate) fn frame(&mut self, frame: &Value, archive_output: Option<u64>) {
         if self.finished {
             return;
         }
@@ -359,6 +493,10 @@ impl AgyAttemptTrace {
             self.record.response_model = Some(version.clone());
             self.record.context.as_mut().unwrap().response_model_version = Some(version);
         }
+        if let Some(output) = archive_output {
+            let previous = self.record.tokens.output_tokens.unwrap_or(0);
+            self.record.tokens.output_tokens = Some(previous.max(output));
+        }
         if let Some(usage) = frame["usageMetadata"].as_object() {
             for (key, target) in [
                 ("promptTokenCount", &mut self.record.tokens.input_tokens),
@@ -400,6 +538,7 @@ impl AgyAttemptTrace {
         if first_output != self.record.first_output_ms
             || terminal != self.source_terminal
             || frame.get("usageMetadata").is_some()
+            || archive_output.is_some()
             || frame.get("error").is_some()
         {
             self.publish();
@@ -731,20 +870,27 @@ mod tests {
 
     use axum::body::{Body, to_bytes};
     use axum::response::Response;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use sqlx::any::AnyPoolOptions;
     use uuid::Uuid;
 
     use super::{AgyAttemptTrace, usage_metadata};
     use crate::model::account::Account;
     use crate::model::request_diagnostics::ExecutionLocation;
-    use crate::service::agy_contract::{AgyModelId, AgySystemPromptPolicy};
+    use crate::service::agy_contract::{AGY_CANDIDATE_SHA256, AgyModelId, AgySystemPromptPolicy};
     use crate::service::diagnostics::{RequestTraceGuard, TraceContext};
     use crate::store::db::migrate;
     use crate::store::diagnostics_store::DiagnosticsStore;
 
     /// 建立真实SQLite诊断和合成提交。@return 观察器、存储与HTTP根。
     async fn fixture() -> (AgyAttemptTrace, Arc<DiagnosticsStore>, TraceContext) {
+        fixture_protocol(Some("gemini")).await
+    }
+
+    /// 按根协议建立独立诊断。@param protocol 已冻结的实际入口或未知值。@return 观察器、存储与HTTP根。
+    async fn fixture_protocol(
+        protocol: Option<&str>,
+    ) -> (AgyAttemptTrace, Arc<DiagnosticsStore>, TraceContext) {
         sqlx::any::install_default_drivers();
         let pool = AnyPoolOptions::new()
             .max_connections(1)
@@ -754,6 +900,7 @@ mod tests {
         migrate(&pool, "sqlite").await.unwrap();
         let store = Arc::new(DiagnosticsStore::new(pool));
         let trace = TraceContext::for_protocol(store.clone(), "antigravity", "gemini");
+        trace.lock().request.context.as_mut().unwrap().entry_protocol = protocol.map(str::to_owned);
         let account: Account = serde_json::from_value(json!({
             "id":7,"name":"合成测试","email":"fixture@example.invalid","status":"active","device_id":"synthetic-device",
             "canonical_env":{},"canonical_prompt_env":{},"canonical_process":{},"billing_mode":"strip",
@@ -779,6 +926,245 @@ mod tests {
         )
         .unwrap();
         (observer, store, trace)
+    }
+
+    /// 尝试冻结根的入口协议，后续根更新与缺省值各保持自身归属。@return 无。
+    #[tokio::test]
+    async fn attempt_protocol_is_frozen_from_the_root() {
+        for protocol in [Some("gemini"), Some("anthropic_messages"), None] {
+            let (mut observer, store, trace) = fixture_protocol(protocol).await;
+            let later = if protocol == Some("gemini") {
+                "anthropic_messages"
+            } else {
+                "gemini"
+            };
+            trace
+                .lock()
+                .request
+                .context
+                .as_mut()
+                .unwrap()
+                .entry_protocol = Some(later.into());
+            observer.finish("upstream_error", Some("native_execution"));
+            store.flush().await.unwrap();
+            let detail = store.detail(&observer.record.request_id).await.unwrap();
+            assert_eq!(
+                detail.attempts[0]
+                    .context
+                    .as_ref()
+                    .unwrap()
+                    .entry_protocol
+                    .as_deref(),
+                protocol
+            );
+        }
+    }
+
+    /// Messages 源错提前收口时，同时保留实际协议和同尝试的原生会话。@return 无。
+    #[tokio::test]
+    async fn messages_source_error_keeps_protocol_and_verified_conversation() {
+        let (mut observer, store, _) = fixture_protocol(Some("anthropic_messages")).await;
+        let (event, envelope) = prepared_model_start(&mut observer);
+        observer.native(&event, &envelope);
+        observer.frame(&json!({"error": {"code": 400, "status": "INVALID_ARGUMENT"}}), None);
+        observer.finish("upstream_error", Some("native_execution"));
+        store.flush().await.unwrap();
+        let detail = store.detail(&observer.record.request_id).await.unwrap();
+        let attempt = &detail.attempts[0];
+        let context = attempt.context.as_ref().unwrap();
+        assert_eq!(
+            context.entry_protocol.as_deref(),
+            Some("anthropic_messages")
+        );
+        assert_eq!(
+            context.conversation_id.as_deref(),
+            event["data"]["native_context"]["ConversationID"].as_str()
+        );
+        assert_eq!(attempt.outcome, "upstream_error");
+        assert!(attempt.partial);
+    }
+
+    /// 建立同尝试的已就绪进程及原生模型观察。@param observer 当前诊断。@return 模型事件与监督器信封。
+    fn prepared_model_start(observer: &mut AgyAttemptTrace) -> (Value, Value) {
+        let worker = Uuid::new_v4().to_string();
+        let generation = Uuid::new_v4().to_string();
+        let envelope = json!({
+            "request_id": observer.record.attempt_id, "account_id": observer.record.account_id,
+            "environment_id": "synthetic-agy", "environment_generation": 3
+        });
+        observer.native(
+            &json!({
+                "type": "request_accepted", "request_id": observer.record.attempt_id,
+                "worker_id": worker, "generation": generation
+            }),
+            &envelope,
+        );
+        observer.native(
+            &json!({
+                "type": "request_prepared", "worker_id": worker, "generation": generation,
+                "runtime": {"worker_id": worker, "worker_pid": 12, "kernel_generation": generation,
+                    "warm_hit": false, "preparation_wait_ms": 2, "checkout_ms": 310,
+                    "worker_start_ms": 300, "prepared_ms": 330}
+            }),
+            &envelope,
+        );
+        (
+            json!({
+                "type": "model_start", "request_id": observer.record.attempt_id,
+                "worker_id": worker, "generation": generation,
+                "data": {"event": "model_start", "generation": generation, "request_id": "r-1", "call_id": "r-1.1",
+                    "native_context": {"ConversationID": Uuid::new_v4().to_string(), "RequestID": "",
+                        "RequestType": "agent", "Model": 1036, "Messages": 1, "Tools": 0}}
+            }),
+            envelope,
+        )
+    }
+
+    /// 源错误先于控制终态时，会话已按本次原生观察写入SQLite。@return 无。
+    #[tokio::test]
+    async fn model_start_persists_conversation_before_source_error() {
+        let (mut observer, store, _) = fixture().await;
+        let (event, envelope) = prepared_model_start(&mut observer);
+        let id = event["data"]["native_context"]["ConversationID"]
+            .as_str()
+            .unwrap();
+        observer.native(&event, &envelope);
+        store.flush().await.unwrap();
+        let before = store.detail(&observer.record.request_id).await.unwrap();
+        assert_eq!(
+            before.attempts[0]
+                .context
+                .as_ref()
+                .unwrap()
+                .conversation_id
+                .as_deref(),
+            Some(id)
+        );
+        assert_eq!(before.attempts[0].outcome, "in_progress");
+        observer.frame(&json!({"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "私有错误正文"}}), None);
+        observer.finish("upstream_error", Some("native_execution"));
+        store.flush().await.unwrap();
+        let after = store.detail(&observer.record.request_id).await.unwrap();
+        let attempt = &after.attempts[0];
+        assert_eq!(
+            attempt.context.as_ref().unwrap().conversation_id.as_deref(),
+            Some(id)
+        );
+        assert_eq!(attempt.outcome, "upstream_error");
+        assert_eq!(attempt.error_type.as_deref(), Some("gemini_source_error"));
+        assert!(attempt.partial);
+        assert!(attempt.stop_reason.is_none());
+        let persisted = serde_json::to_string(&after).unwrap();
+        assert!(!persisted.contains("私有错误正文"));
+        assert!(!persisted.contains("native_context"));
+    }
+
+    /// 异尝试、worker、代次与环境的模型观察均不能污染当前会话。@return 无。
+    #[tokio::test]
+    async fn model_start_requires_matching_attempt_worker_and_generation() {
+        for field in [
+            "envelope_attempt",
+            "native_attempt",
+            "account",
+            "worker",
+            "generation",
+            "observed_generation",
+            "environment",
+            "environment_generation",
+            "unprepared",
+            "unknown_generation",
+            "missing_id",
+            "invalid_id",
+        ] {
+            let (mut observer, store, _) = fixture().await;
+            let (event, envelope) = prepared_model_start(&mut observer);
+            let mut wrong_event = event.clone();
+            let mut wrong_envelope = envelope.clone();
+            let original_runtime = observer.record.runtime.clone();
+            match field {
+                "envelope_attempt" => {
+                    wrong_envelope["request_id"] = json!(Uuid::new_v4().to_string())
+                }
+                "native_attempt" => wrong_event["request_id"] = json!(Uuid::new_v4().to_string()),
+                "account" => wrong_envelope["account_id"] = json!(8),
+                "worker" => wrong_event["worker_id"] = json!(Uuid::new_v4().to_string()),
+                "generation" => wrong_event["generation"] = json!(Uuid::new_v4().to_string()),
+                "observed_generation" => {
+                    wrong_event["data"]["generation"] = json!(Uuid::new_v4().to_string())
+                }
+                "environment" => {
+                    wrong_envelope["environment_id"] = json!(Uuid::new_v4().to_string())
+                }
+                "environment_generation" => wrong_envelope["environment_generation"] = json!(4),
+                "unprepared" => observer.record.runtime = None,
+                "unknown_generation" => {
+                    observer.record.runtime.as_mut().unwrap().kernel_generation = None
+                }
+                "missing_id" => {
+                    wrong_event["data"]["native_context"]["ConversationID"] =
+                        serde_json::Value::Null
+                }
+                "invalid_id" => {
+                    wrong_event["data"]["native_context"]["ConversationID"] = json!("私有正文")
+                }
+                _ => unreachable!(),
+            }
+            observer.native(&wrong_event, &wrong_envelope);
+            store.flush().await.unwrap();
+            let rejected = store.detail(&observer.record.request_id).await.unwrap();
+            assert!(
+                rejected.attempts[0]
+                    .context
+                    .as_ref()
+                    .unwrap()
+                    .conversation_id
+                    .is_none(),
+                "{field}"
+            );
+            observer.record.runtime = original_runtime;
+            observer.native(&event, &envelope);
+            wrong_event["data"]["native_context"]["ConversationID"] =
+                json!(Uuid::new_v4().to_string());
+            observer.native(&wrong_event, &wrong_envelope);
+            observer.finish("upstream_error", Some("native_execution"));
+            store.flush().await.unwrap();
+            let final_record = store.detail(&observer.record.request_id).await.unwrap();
+            assert_eq!(
+                final_record.attempts[0]
+                    .context
+                    .as_ref()
+                    .unwrap()
+                    .conversation_id
+                    .as_deref(),
+                event["data"]["native_context"]["ConversationID"].as_str(),
+                "{field}"
+            );
+        }
+    }
+
+    /// 已收口且缺会话的旧记录保持原值，迟到观察不补写。@return 无。
+    #[tokio::test]
+    async fn model_start_does_not_rewrite_finished_unknown_conversation() {
+        let (mut observer, store, _) = fixture().await;
+        let (event, envelope) = prepared_model_start(&mut observer);
+        observer.finish("upstream_error", Some("native_execution"));
+        store.flush().await.unwrap();
+        let before = store.detail(&observer.record.request_id).await.unwrap();
+        observer.native(&event, &envelope);
+        store.flush().await.unwrap();
+        let after = store.detail(&observer.record.request_id).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&after).unwrap(),
+            serde_json::to_value(&before).unwrap()
+        );
+        assert!(
+            after.attempts[0]
+                .context
+                .as_ref()
+                .unwrap()
+                .conversation_id
+                .is_none()
+        );
     }
 
     /// 保存 AGY 真实恢复观测，兼容版本较旧的执行记录。@return 无。
@@ -812,6 +1198,182 @@ mod tests {
         }
     }
 
+    /// 版本归属取本次已就绪进程的回执。@return 无。
+    #[tokio::test]
+    async fn native_version_requires_a_matching_prepared_worker() {
+        for (digest, expected) in [
+            ("39816d49d5ab92229952987225c23ea3fed7580699dcb4a444e0388e0ac1ce43", Some("1.5.9")),
+            ("f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48", Some("1.5.20")),
+            ("unknown", None),
+        ] {
+            let (mut observer, _, _) = fixture().await;
+            assert_eq!(observer.record.profile_version, "history_unknown");
+            let worker = Uuid::new_v4().to_string();
+            let generation = Uuid::new_v4().to_string();
+            let mut event = json!({
+                "type": "request_prepared", "worker_id": worker, "generation": generation,
+                "runtime": {"worker_id": Uuid::new_v4().to_string(), "worker_pid": 12,
+                    "kernel_generation": generation, "warm_hit": false, "preparation_wait_ms": 2,
+                    "checkout_ms": 310, "worker_start_ms": 300, "prepared_ms": 330}
+            });
+            let receipt = json!({"source_sha256": digest});
+            observer.native(&event, &receipt);
+            assert_eq!(observer.record.profile_version, "history_unknown");
+            event["runtime"]["worker_id"] = json!(worker);
+            observer.native(&event, &receipt);
+            let context = observer.record.context.as_ref().unwrap();
+            assert_eq!(context.kernel_version.as_deref(), expected);
+            assert_eq!(context.source_sha256.as_deref(), expected.map(|_| digest));
+        }
+    }
+
+    /// 正文和取消回执各自可保留同尝试身份，晚到回执保持已冻结的诊断。@return 无。
+    #[tokio::test]
+    async fn tui_identity_uses_only_the_authenticated_attempt() {
+        for body_has_identity in [true, false] {
+            let (mut observer, store, _) = fixture_protocol(Some("anthropic_messages")).await;
+            let environment = Uuid::new_v4();
+            let worker = Uuid::new_v4().to_string();
+            let conversation = Uuid::new_v4().to_string();
+            let revision = "a".repeat(64);
+            observer
+                .record
+                .execution_location
+                .as_mut()
+                .unwrap()
+                .environment_id = environment.simple().to_string();
+            let mut receipt = json!({
+                "type": "native_event",
+                "request_id": observer.record.attempt_id,
+                "account_id": observer.record.account_id,
+                "environment_id": environment.simple().to_string(),
+                "environment_generation": 3,
+                "backend": "agy_tui",
+                "protocol_version": 2,
+                "source_sha256": AGY_CANDIDATE_SHA256,
+                "adapter_revision": revision,
+                "credential_generation": 1,
+                "event": {"type": "gemini_response", "worker_id": worker,
+                    "native_cascade_id": conversation, "native_model_calls": 99},
+            });
+            observer.source(&receipt);
+            for (key, value) in [
+                ("request_id", json!(Uuid::new_v4().to_string())),
+                ("account_id", json!(8)),
+                ("environment_id", json!(Uuid::new_v4().to_string())),
+                ("environment_generation", json!(4)),
+                ("adapter_revision", json!("b".repeat(64))),
+                ("credential_generation", json!(2)),
+                ("type", json!("rejected")),
+            ] {
+                let mut different = receipt.clone();
+                different[key] = value;
+                observer.tui_execution_identity(&different);
+            }
+            let context = observer.record.context.as_ref().unwrap();
+            assert!(context.environment_id.is_none() && context.environment_generation.is_none());
+            assert!(context.worker_id.is_none() && context.conversation_id.is_none());
+            observer.frame(
+                &json!({"candidates":[{"content":{"parts":[{"text":"合成前缀"}]}}]}),
+                None,
+            );
+            if body_has_identity {
+                observer.tui_execution_identity(&receipt);
+            }
+            observer.finish("cancelled", Some("downstream_body"));
+            store.flush().await.unwrap();
+            let before = store.detail(&observer.record.request_id).await.unwrap();
+            let old_context = before.attempts[0].context.as_ref().unwrap();
+            assert_eq!(old_context.worker_id.is_some(), body_has_identity);
+            assert_eq!(old_context.conversation_id.is_some(), body_has_identity);
+            receipt["event"]["type"] = json!("cancelled");
+            if body_has_identity {
+                // 迟到事件有缺失或冲突字段时，保留首个已验证身份。
+                receipt["event"]["worker_id"] = json!(Uuid::new_v4().to_string());
+                receipt["event"]["native_cascade_id"] = json!(null);
+            }
+            observer.tui_execution_identity(&receipt);
+            observer.finalized("cancelled");
+            store.flush().await.unwrap();
+            let after = store.detail(&observer.record.request_id).await.unwrap();
+            let attempt = &after.attempts[0];
+            let context = attempt.context.as_ref().unwrap();
+            assert_eq!(context.environment_id, Some(environment.to_string()));
+            assert_eq!(context.environment_generation, Some(3));
+            assert_eq!(context.worker_id, Some(worker));
+            assert_eq!(context.conversation_id, Some(conversation));
+            assert_eq!(context.control_state.as_deref(), Some("cancelled"));
+            assert!(context.native_model_calls.is_none());
+            let mut after_summary = serde_json::to_value(attempt).unwrap();
+            let before_summary = serde_json::to_value(&before.attempts[0]).unwrap();
+            for key in [
+                "environment_id",
+                "environment_generation",
+                "worker_id",
+                "conversation_id",
+                "control_state",
+                "control_observed_at",
+            ] {
+                after_summary["context"][key] = before_summary["context"][key].clone();
+            }
+            assert_eq!(after_summary, before_summary);
+        }
+    }
+
+    /// 缺少合法修订的正文和取消回执均保留未知执行身份。@return 无。
+    #[tokio::test]
+    async fn tui_identity_requires_an_authenticated_revision() {
+        let (mut observer, store, _) = fixture_protocol(Some("anthropic_messages")).await;
+        let environment = Uuid::new_v4().simple().to_string();
+        observer
+            .record
+            .execution_location
+            .as_mut()
+            .unwrap()
+            .environment_id = environment.clone();
+        let mut receipt = json!({
+            "type": "native_event",
+            "request_id": observer.record.attempt_id,
+            "account_id": observer.record.account_id,
+            "environment_id": environment,
+            "environment_generation": 3,
+            "backend": "agy_tui",
+            "protocol_version": 2,
+            "source_sha256": AGY_CANDIDATE_SHA256,
+            "credential_generation": 1,
+            "event": {"type": "gemini_response", "worker_id": Uuid::new_v4().to_string(),
+                "native_cascade_id": Uuid::new_v4().to_string()},
+        });
+        observer.source(&receipt);
+        observer.tui_execution_identity(&receipt);
+        let context = observer.record.context.as_ref().unwrap();
+        assert!(context.kernel.is_none());
+        assert!(context.kernel_version.is_none() && context.source_sha256.is_none());
+        assert!(context.agy_protocol_version.is_none());
+        assert!(context.agy_adapter_revision.is_none());
+        assert!(context.worker_id.is_none() && context.conversation_id.is_none());
+        assert!(context.environment_id.is_none() && context.environment_generation.is_none());
+
+        observer.finish("cancelled", Some("downstream_body"));
+        receipt["event"]["type"] = json!("cancelled");
+        observer.source(&receipt);
+        observer.tui_execution_identity(&receipt);
+        observer.finalized("cancelled");
+        store.flush().await.unwrap();
+        let detail = store.detail(&observer.record.request_id).await.unwrap();
+        let attempt = &detail.attempts[0];
+        let context = attempt.context.as_ref().unwrap();
+        assert!(context.kernel.is_none());
+        assert!(context.kernel_version.is_none() && context.source_sha256.is_none());
+        assert!(context.agy_protocol_version.is_none());
+        assert!(context.agy_adapter_revision.is_none());
+        assert!(context.worker_id.is_none() && context.conversation_id.is_none());
+        assert!(context.environment_id.is_none() && context.environment_generation.is_none());
+        assert_eq!(attempt.outcome, "cancelled");
+        assert_eq!(context.control_state.as_deref(), Some("cancelled"));
+        assert!(attempt.partial);
+    }
+
     /// 重复累计帧保留真实零值，异常扩展保持缺口并拒绝字符串。@return 无。
     #[tokio::test]
     async fn source_usage_keeps_zero_maximum_and_unknown_separate() {
@@ -838,12 +1400,12 @@ mod tests {
         assert_eq!(observer.record.tokens.input_tokens, None);
         assert!(observer.record.context.as_ref().unwrap().usage.is_none());
         let frame = json!({"usageMetadata":{"promptTokenCount":0,"candidatesTokenCount":4,"totalTokenCount":4,"cachedContentTokenCount":0,"thoughtsTokenCount":0}});
-        observer.frame(&frame);
-        observer.frame(&frame);
+        observer.frame(&frame, None);
+        observer.frame(&frame, None);
         assert_eq!(observer.record.tokens.input_tokens, Some(0));
         assert_eq!(observer.record.tokens.output_tokens, Some(4));
         assert_eq!(observer.record.tokens.cache_read_tokens, Some(0));
-        observer.frame(&json!({"usageMetadata":{"promptTokenCount":0,"candidatesTokenCount":2,"totalTokenCount":2}}));
+        observer.frame(&json!({"usageMetadata":{"promptTokenCount":0,"candidatesTokenCount":2,"totalTokenCount":2}}), None);
         assert_eq!(observer.record.tokens.output_tokens, Some(4));
         assert_eq!(
             observer
@@ -857,7 +1419,7 @@ mod tests {
                 .total_tokens,
             Some(4)
         );
-        observer.frame(&json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":-1,"candidatesTokenCount":"synthetic-secret"}}));
+        observer.frame(&json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":-1,"candidatesTokenCount":"synthetic-secret"}}), None);
         observer.completed(false, &[]);
         assert!(observer.record.partial);
         assert_eq!(observer.record.outcome, "success");
@@ -873,7 +1435,7 @@ mod tests {
     async fn tool_completion_waits_for_job_receipt_and_preserves_http_result() {
         for status in ["completed", "error"] {
             let (mut observer, store, trace) = fixture().await;
-            observer.frame(&json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}));
+            observer.frame(&json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}), None);
             observer.completed(true, &[json!({"id":"synthetic-tool"})]);
             let response = RequestTraceGuard::new(trace).wrap(Response::new(Body::empty()));
             to_bytes(response.into_body(), 1024).await.unwrap();
@@ -940,7 +1502,7 @@ mod tests {
                 .is_none()
         );
         observer.frame(&json!({"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"合成模型结果"}]}}],
-            "usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":2,"totalTokenCount":14}}));
+            "usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":2,"totalTokenCount":14}}), None);
         observer.native(&json!({"type":"completed","control_error_code":"native_request_failed","control_recovery":"kept","native_model_calls":1}), &json!({}));
         observer.completed(false, &[]);
         let response = RequestTraceGuard::new(trace).wrap(Response::new(Body::empty()));

@@ -2533,7 +2533,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 账号发送器POST `/internal/agy/prepare`、`/internal/agy/generate`、`/internal/agy/tools`，复用Bearer、TransportBinding、原请求ID和截止校验；只接受冻结的POST `https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent`目标。
 - `AgyAccessSnapshot`为account_id、credential_generation、access_token、expires_at、email，拒绝refresh_token。`AgyToolCompletion`为request、api_token_id、previous_request_id、body；旧工具控制不携带凭据。
 - `agy_runtime.tool_schema.normalize(schema, path='', changes=None)` 返回独立工具 Schema，接收 `functionDeclarations[].parameters` 与 `parametersJsonSchema`。`changes` 可记录 `{path, action}`，原工具定义保持原样。
-- `AgySenderConfig`包含protocol_version=1、完整source_sha256、module_root、binary_path、work_root、max_workers和memory_mib。内部监督协议schema_version=1，命令submit/prepare/finish_tools/status/cancel/shutdown，事件持续到job_finalized。
+- `AgySenderConfig`包含protocol_version、完整source_sha256、module_root、binary_path、work_root、max_workers和memory_mib。原生V1使用协议1，内部监督信封schema_version=1，命令submit/prepare/finish_tools/status/cancel/shutdown，事件持续到job_finalized。V2配置和回执见[候选登记与改选](#agy-candidate-selection)。
 - AGY 监督器 `restore.failure` 和环境摘要 `criu.failure` 可包含 `{stage:string,reason:string}`。`agy_runtime.criu.read_failure` 核对允许的阶段和原因组合。历史回执可省略该字段。
 - `AgyController(sender, root, criu, work_root)` 由可信入口传入 `agy.work_root`，在账号发送器容器内处理已核验的观察器与原生进程。
 - `native_event.event.control_http_status` 是可选整数，记录失败终态已收到的 AGY 控制 HTTP 4xx/5xx。旧内核可省略该字段。Gemini 公开 `error.code` 使用已核对的状态码。
@@ -2541,14 +2541,14 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 
 ### 3. Contracts
 
-- 候选复用API令牌账号白黑名单、平台、active、凭据ready、已观测model_mappings、冷却、原队列/RPM/并发许可和维护门禁。AGY账号的Gemini/Claude模型都进入固定AGY 1.5.9；公开名与原生MODEL_*或整数ID由受信目录映射，不能按名称猜测。
+- 候选复用API令牌账号白黑名单、平台、active、凭据ready、已观测model_mappings、冷却、原队列/RPM/并发许可和维护门禁。AGY账号默认使用内置1.5.9，显式选择已登记候选后按[候选登记与改选](#agy-candidate-selection)使用对应执行体及后端。公开名与原生MODEL_*或整数ID由受信目录映射，禁止按名称猜测。
 - 公共目录把令牌可见且可用的 `gemini-*` 模型的 `low`、`medium`、`high`、`tiered`、`xhigh` 后缀版本合并为一条基础名称。相同基础名称跨账号去重。Claude、GPT 和管理端账号原生目录保留实际名称。
 - 带档位的 Gemini 名称仍按完整名称匹配。基础名称显式给出有效档位时先匹配该档位，再匹配真实的同名无后缀型号。`thinkingLevel` 优先于 `thinkingBudget`，`MINIMAL` 视为 `low`，预算 `0–1024`、`1025–8192`、`-1` 或 `8193` 及以上分别对应 `low`、`medium`、`high`。省略档位时先找真实同名型号，再按 `high`、`medium`、`low`、`tiered`、`xhigh` 匹配目录。相同优先级继续按原账号负载排序。
 - 基础名称和变体都只从令牌权限内账号的真实目录映射到原生执行 ID。目录存在且没有有效映射返回 Gemini 404。当前令牌无可见目录或已知模型暂不可用时沿原 503 路径。网关在原始入站采集后消费 `thinkingConfig`，通过已有私有协议发送目录型号及其执行 ID。请求诊断保留客户端模型名和实际提交的原生 ID，认证恢复和工具续轮沿用选定型号。
-- temperature/topP兼容接收后忽略，记录字段及policy=native_default；maxOutputTokens映射原生maxTokens。工具、签名及其他输入继续按实际能力校验。SSE即时交付首个 `functionCall` 前的源帧。原生确认工具轮待回填后，网关登记归属，将缓冲的后续帧聚合成一条 SSE 事件，按原顺序保留 Part、签名、终态和用量。非流式沿同一执行路径聚合 Parts、未知扩展及 usage；禁止伪造 STOP、[DONE] 或成功用量。
+- 原生V1兼容接收后忽略temperature/topP，记录字段及policy=native_default，并将maxOutputTokens映射为原生maxTokens。V2的输出上限拒绝沿[候选登记与改选](#agy-candidate-selection)。工具、签名及其他输入继续按实际能力校验。原生V1的SSE即时交付首个 `functionCall` 前的源帧。原生确认工具轮待回填后，网关登记归属，将缓冲的后续帧聚合成一条 SSE 事件，按原顺序保留 Part、签名、终态和用量。非流式沿同一执行路径聚合 Parts、未知扩展及 usage。禁止伪造 STOP、[DONE] 或成功用量。
 - 外部小写 web_search 的无属性限制空声明补字符串 query。显式字段和闭合 Schema 保留。入站采集保存实际客户端正文，原生 MCP 列表与出站参数一致。
 - 数组 `items` 缺失、为 `null`、`true` 或裸 `{}` 时，规范化为 `{"anyOf":[{}]}`，使 AGY 1.5.9 出站包含 `items:{}`。`items:false` 以 `maxItems:0` 表示。`prefixItems` 与旧式 `items:[]` 投影为单个元素 Schema，闭合元组保留 `maxItems` 上限，已有更小上限优先。原生接口按统一元素 Schema 表达元组，位置约束会丢失。工具调用和结果仍使用原 JSON 值。字符串 `const` 与已有 `enum` 取交集并输出单值 `enum`。
-- 正式OAuth观察器核对完整原版SHA、映像身份及四个指令指纹。原生路由为0xa098532，channelModelResponseStream.Receive接收返回位置0x95d1e90，遥测0x89ed91f，codeassist Scanner栈检查后0x95f3212。Receive在AL给出接收结果、RCX给出已核对的GetChatMessageResponse；Scanner原块先私有归档，再解开SSE及response信封。EOF保留错误未知标记，业务成功同时要求源finishReason/安全拦截终态及真实控制RPC成功。部分文本、usage或通道关闭单独出现均不算成功。
+- 内置1.5.9的OAuth观察器核对完整原版SHA、映像身份及四个指令指纹。原生路由为0xa098532，channelModelResponseStream.Receive接收返回位置0x95d1e90，遥测0x89ed91f，codeassist Scanner栈检查后0x95f3212。Receive在AL给出接收结果、RCX给出已核对的GetChatMessageResponse。Scanner原块先私有归档，再解开SSE及response信封。EOF保留错误未知标记，业务成功同时要求源finishReason/安全拦截终态及真实控制RPC成功。部分文本、usage或通道关闭单独出现均不算成功。
 - 管理侧锁内冻结ready状态和AT-only快照。新代采用新worker，最高代次单调，同代不同AT拒绝；旧在途及原工具轮保留归属。工具结果匹配调用方、账号、原历史和函数身份，先回填原MCP并收口，再读当前ready快照开始下一模型轮。concurrency=1复用原许可；pending/reconcile期间可独立收口旧工具，普通发布继续关闭。同结果回执仅在原截止内幂等，副作用只回填一次。
 - 同轮多个 `functionCall` 可使用同一函数名。原生 ID 复用时按真实规划器和步骤位置路由结果，公开 ID 保持唯一。相同观察身份的重投只处理一次。不同源块的相同调用按原生真实步骤数核对。先为带 `functionResponse.id` 或使用已支持 ID 别名的结果保留对应位置，支持反序回填。其余结果按出现顺序与同名组内尚未匹配的调用依次配对。不同函数名的结果可以交错。要求整轮数量一致、每个调用至多匹配一次，原生回填与历史步骤按原调用顺序消费。活跃续轮继续核对完整原历史与调用参数。历史导入可从连续用户内容收齐同一批结果。
 - 导入历史时，模型轮开头的空 `{}` 可作为一个或多个连续 `functionCall` 的占位，实际调用保留原 Part 下标。相邻用户轮以 `call_<数字>` 作为结果名回填多个同名调用时，数量须相等、整组省略显式 ID、每个别名在历史中唯一，并与函数名及已有 ID 区分。按同名组内顺序恢复调用与结果的 ID，保留原入站内容。需要交给当前等待方的异名并行结果按原回执核对。最后一条模型消息之前的工具轮视为已结束。旧单调用和单结果都省略 ID 时可按唯一关系导入。旧批次配对有歧义时按原角色、顺序和正文将调用与结果作为历史数据送给模型。回归 `test_parallel_history_placeholder_and_numeric_result_aliases` 核对原历史位置、参数、ID、结果和冲突拒绝。
@@ -2562,13 +2562,13 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 控制响应头已返回 4xx/5xx 时保留状态码，错误正文解析失败时同样适用。普通 HTTP 和 SSE 首帧前用该状态结束请求，已开始的 SSE 通过尾帧 `error.code` 交付同一状态。尝试记录使用真实控制状态和 `native_control` 阶段，根记录保留实际客户端 HTTP 状态。已确证的上游配额 429 优先，已保留的成功结果继续按成功收尾。
 - 原生控制关闭失败时，结果保留要求同一模型调用的完整 EOF、可交付候选、可核对用量及交付链完整。`STOP` 要求可见文本和完整常规计数。`MAX_TOKENS` 可保留文本、思考文本或内联媒体。省略 `candidatesTokenCount` 时，以合法的 `promptTokenCount`、`totalTokenCount` 和正数 `thoughtsTokenCount` 核对截断结果，原用量字段按源帧交付。源错误、待续工具、未确认归属、交付失败及缺少 EOF 继续进入原错误路径。
 - 保留截断结果时完成事件使用 `finish_reason=max_tokens`，并记录已知 `observed_control_http_status` 和 `control_recovery=kept`。控制失败的工作进程仍按原路径排空和退役。原生控制成功且轨迹确认 `CASCADE_RUN_STATUS_IDLE` 时，结果可按既有工作进程轮换条件复用热进程。主调用的 `STOP` 或 `MAX_TOKENS` 配合 EOF 为独立旁路调用提供隔离依据。
-- 账号内共享完整265700040字节封存映像，核对SHA和四封存，decode计数、分发大小、控制/内核/观察器/原生RSS/PSS/USS与cgroup独立展示。max_workers等于账号concurrency，范围1..64，跨模型和凭据代次共用物理上限。有限sender RAM为512+256×workers MiB，network 256MiB、CLI至少512MiB，总量受原预算约束；零沿明确无限策略。
+- 内置1.5.9在账号内共享完整265700040字节封存映像，核对SHA和四封存，decode计数、分发大小、控制/内核/观察器/原生RSS/PSS/USS与cgroup独立展示。max_workers等于账号concurrency，范围1..64，跨模型和凭据代次共用物理上限。有限sender RAM为512+256×workers MiB，network 256MiB、CLI至少512MiB，总量受原预算约束。零沿明确无限策略。
 - AGY 启动快照与同身份热进程分别回收。快照占用原缓存池名额，优先复用正在运行的热进程。控制器在线时，`restore.state` 的 `waiting` 表示尚无快照，`preparing` 表示后台准备中，`ready` 以当前代次的可恢复快照为准。准备失败以 `unavailable` 和 `template_failed` 表达，普通启动继续可用。
 - 文件型模板观察器使用同一个 `/proc/PID/exe` 文件描述符核对实际文件身份和完整 SHA256。通过短暂的私有不可读映射取得内核报告的背板设备号和 inode，再按该组合核对目标进程映射。封存 memfd 按原设备号和 inode 核验。启动和恢复均要求唯一零偏移基址、非可写共享映射和四个固定指令指纹。模板启动固定 `GODEBUG=multipathtcp=0`，使当前 CRIU 4.2 能保存 AGY 的监听套接字。
 - 保存时从已核验内核的实际父监督进程读取 `TMPDIR`，要求其为 `<agy.work_root>/<代次ID>`。内核的 `TMPDIR` 必须是该代次下的 `state/workers/<worker ID>`。两个 ID 均为 32 位小写十六进制，worker 工作目录须为实际目录且路径解析结果一致。将该目录传给 CRIU `--irmap-scan-path`，以定位绑定挂载里的 inotify 对象。快照保存后通过原生进程的 pidfd 回收由本容器 PID 1 接管的退出子进程，使原进程组 ID 可用于恢复。
 - 模板和恢复失败在原 worker 清理前记录阶段和白名单原因，普通回退继承原单调截止。仅同一凭据代次的真实失败进入监督器状态，模板成功或凭据换代清除旧诊断。管理端在环境、代次、模块根和新鲜度核验后投影白名单诊断。原始异常路径、令牌及正文留在诊断字段之外。
 - cgroup v2读取memory.max、memory.current、memory.peak和memory.swap.current；v1支持memory子目录或挂载根的memory.limit_in_bytes、memory.usage_in_bytes、memory.max_usage_in_bytes，memory.memsw.usage_in_bytes减RAM占用才是swap。v1限制大于等于2^60沿既有规则按无限处理；缺失/损坏为未知，监督器与冻结RAM不一致时拒绝，不能把未知当作无限。
-- 正式模块根为/opt/v3/python，共享runtime_files位于/usr/local/bin。监督器和worker都冻结这两个搜索路径。AT HOME随worker私有发布，退役删除；采集复用账号开关与HTTP日志模式，长期有界脱敏快照位于flows/api/agy-prepared，原始执行材料沿临时worker目录和关闭清理。历史已退役采集保留七天；统一容量、内部旁路及读取合同由网关settings-database的AGY请求记录场景持有。普通输出采用有界匿名暂存，私有事件读取按帧及总字节控制背压。
+- 内置模块根为/opt/v3/python，候选模块根按[候选登记与改选](#agy-candidate-selection)绑定。共享runtime_files位于/usr/local/bin，监督器和worker冻结所选模块根与共享搜索路径。AT HOME随worker私有发布，退役删除。采集复用账号开关与HTTP日志模式，长期有界脱敏快照位于flows/api/agy-prepared，原始执行材料沿临时worker目录和关闭清理。历史已退役采集保留七天。统一容量、内部旁路及读取合同由网关settings-database的AGY请求记录场景持有。普通输出采用有界匿名暂存，私有事件读取按帧及总字节控制背压。
 - 旧工具和实际Root active纳入维护/升级排空。未知退出阻止新准备，显式对账停止本环境三角色后只清派生缓存和AT副本，保留权威凭据及身份。环境维护回执核对expected_generation；读取不唤醒，UI轮询保留草稿和焦点。存在AGY映射时目标control/account都须声明agy-runtime-protocol=1。
 
 ### 4. Validation & Error Matrix
@@ -2643,6 +2643,57 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - `test_agy_runtime` 用 293 条合成历史验证五个空占位、原始索引和工具配对。工具续轮核对显式调用 ID、旧式别名及前缀一致性。用户空 Part 与非法函数对象按实际位置拒绝。
 - `verify_agy_native_loopback.py --tool-deadlines` 验证生成响应到期后重读返回 400，下一轮长工具仍按原监督器等待完成。`verify_agy_gemini.py` 核对发送前凭据对账、单次 MCP 回填与原失败终态。`gemini::replay` 单测核对原终态、有序多读者与容量回收。
 - `verify_agy_runtime.py --native-image <明确镜像> [--crash]`保持零模型准备、两代、单次映像解码及正常/异常物理退出；`verify_agy_gemini.py`继续单独标记发送器替身证据；`verify_agy_environment_ui.py`覆盖1440/720/390px及实际控件边界、草稿、焦点和离页清理。制品资源须从当前受管理源码构建。
+
+<a id="agy-candidate-selection"></a>
+
+## Scenario: AGY 1.5.20 候选登记与改选
+
+### 1. Scope / Trigger
+
+- 修改账号「请求内核」、候选配套构建、镜像恢复、发送器执行配置或 V2 回执时适用。业务选择按明确登记的摘要冻结，OAuth 授权继续使用内置 1.5.9。
+
+### 2. Signatures
+
+- `python3 -B deploy/flower2api/agy_artifact.py prepare-registration --directory <目录>` 从当前源码重建归档，返回 `{path:string,sha256:string}`。`manage.py build --agy-candidate-version 1.5.20` 调用相同构建逻辑，`V3_AGY_AUTH_ASSET` 和 `V3_AGY_NATIVE_CANDIDATE_ASSET` 分别提供已核对的 1.5.9 和 1.5.20 执行体。
+- 宿主管理员运行 `sudo python3 -B deploy/flower2api/manage.py stage-agy-kernel --env <部署配置> --environment-id <环境> --source <agy_runtime目录>`，返回 `{environment_id:string,kernel:string}`。登记写入该部署 `bench/environments/<环境>/runtime/sender/agy-kernels/<摘要>`。
+- 管理入口 GET／POST `/runtime/api/environments/{environment_id}/agy-kernel` 桥接到编排 `/api/environments/{environment_id}/agy-kernel`，环境标识为 32 位小写十六进制。POST 必填 `expected_generation:StrictInt`、`expected_kernel:StrictStr|null`、`kernel:StrictStr|null`，额外字段由请求体校验拒绝。非空 `kernel` 为 64 位小写十六进制，`null` 选择内置。
+- GET 与成功 POST 返回 `generation:int`、`kernel:string|null`、`candidates:string[]`、`candidate_implementations:Record<string,{backend:"agy"|"agy_tui",source_version:string}>` 和 `tool_continuation_supported:boolean`。`candidate_implementations` 的键为本环境候选的完整摘要。版本由已登记来源映射，`tool_continuation_supported` 表示历史续轮策略可用。
+
+### 3. Contracts
+
+- 内置 1.5.9 使用 `/usr/local/bin/agy-1.5.9`、`/opt/v3/python`、`/native/agy` 和协议 1。显式选择 1.5.20 时，两个候选使用 `/usr/local/bin/agy-1.5.20`，执行体为 281662176 字节，SHA-256 `f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48`。模块根 `/run/v3/agy-kernels/<摘要>` 与工作根 `/native/agy/kernels/<摘要>` 必须成对。
+- 普通 V1 `0cb31c82bccbe260862311e25bf4c2bad8d8ef49d920c43de1572285754320c5` 投影 `backend=agy`，使用协议 1。其三字段 `kernel.json` 包含 `protocol_version`、`source_sha256`、`files`。V2 `c5288c9236739ca124df631665dd6cae6aa1fcf767f07a983a0df91e998619df` 的清单另含 `backend=agy_tui` 和 `source_version=1.5.20`，协议为 2。将清单按键排序并用紧凑 JSON 序列化，再计算 SHA-256 作为登记摘要。V2 发送器配置及回执以该摘要作 `adapter_revision`。切回内置或 V1 时清除 V2 专用配置字段。
+- 带两份 1.5.20 配套的账号镜像声明 `vibebench.agy-runtime-1520-candidates=agy,agy_tui`。改选时校验目标后端标签、候选清单及实际文件。改选事务冻结环境代次和当前摘要，领取排空许可后重读账号、环境及发送器配置再写入。同选择重提交返回当前目录。已有工具回填使用原账号、尝试及内核归属。
+- V2 监督事件沿 `protocol=agy-account-supervisor`、`schema_version=1` 核对原账号、环境、代次、来源、后端、协议和适配修订。就绪核对环境登记摘要。配置受信账号目录后，只有带具体作业 UUID 的 `native_event`、`job_finalized` 或 `rejected` 可报告该作业的其他有效修订。诊断只按合法修订建立执行身份。缺少该证据的尝试保持未知。
+- 构建快照的 `runtime-build/agy-registration` 向账号镜像交付 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz`。归档由 0cb 的 34 项、c528 的 35 项及两份 `kernel.json` 组成，固定 251553 字节，SHA-256 `c467553af56e8d1866f8191f78b82b5353661e063e4af4afeeb0645f0627c468`。默认构建导出空登记目录。已验签同批镜像与离线包的恢复流程见[系统更新 SOP](../../../../deploy/flower2api/SYSTEM-UPDATES.md)。9492 沿独立源码及恢复配套。
+
+### 4. Validation & Error Matrix
+
+| 条件 | 结果 |
+| --- | --- |
+| 改选时有在途请求、待工具或运行中发送器活动 | 管理 POST 返回 409，保留原选择并释放本次维护许可 |
+| 环境代次或原选择过期，本环境缺目标登记，清单或实际配套不符 | 管理 POST 返回 409，沿当前目录重新读取或登记 |
+| 目标账号镜像缺少对应 1.5.20 后端标签 | 管理 POST 返回 409，使用声明该后端的同批镜像 |
+| 选中 F4 的二进制路径、两个摘要目录或 V2 修订错配 | 发送器配置校验返回 503，拒绝启动该配置 |
+| V2 显式指定输出上限 | Gemini 显式传入 `generationConfig.maxOutputTokens` 时返回 HTTP 400，`error.details` 中的 `ErrorInfo.reason=AGY_MAX_OUTPUT_TOKENS_UNSUPPORTED`。Messages 显式传入 `max_tokens` 时返回 HTTP 400，`error` 对象仅含 `type=invalid_request_error` 和原错误说明 `message`。两条路径的本次原生生成计数均为 0 |
+| 同批登记归档缺失、链接、长度或摘要不符，或普通归档生成时识别到 9492 | 镜像验收或归档生成退出非零，按对应已核验配套处理 |
+
+### 5. Scenarios and Examples
+
+- 正常。先验证同批签名发行并拉取或离线加载账号镜像，提取归档并核对 SHA-256，再向同一环境分别登记。若 GET 返回代次 `3` 和当前 `null`，排空后用下列正文选择 V2。
+
+```json
+{"expected_generation":3,"expected_kernel":null,"kernel":"c5288c9236739ca124df631665dd6cae6aa1fcf767f07a983a0df91e998619df"}
+```
+
+- 缺省。只登记时账号保持当前选择，未选择候选的环境使用内置 1.5.9。排空后以实际代次和当前摘要提交 `kernel:null` 回内置。
+- 错误用法。待工具时直接改选会收到 409。先按原调用归属完成工具回填，再重新 GET 并提交当前代次和摘要。对选中 V2 提交显式输出上限会收到 400，纯文本请求省略该字段。
+
+### 6. Tests Required
+
+- `test_agy_artifact`、`test_agy_images`、`test_system_workflow` 覆盖固定归档重建、校验失败保全既有输出、账号镜像内执行体与归档探针及发布构建接线。用产品 Dockerfile 实际导出 `agy-registration` 两臂，断言候选只含 c467，缺省输入及导出目录均为空。
+- `test_agy_environment` 与隔离的正常宿主管理登记核对 34／35 项身份、`candidate_implementations`、缺标签拒绝、在途与待工具保护、排空双向改选及回内置。用同批镜像离线提取后复验两个实际登记摘要。
+- Rust `agy_sender_test`、`agy_runtime`、`diagnostics::agy` 及 `gemini` 的 Messages 用量和工具回执测试核对错配配置拒绝、V2 来源标识、旧修订回执归属、未知执行身份、原作业终态和取消释放。用 V2 参数探针核对显式输出上限的私有拒绝及公开 400 映射。真实源 STOP 和缺少可信回执时的同流源错各按实际源回执验收。
 
 ## Scenario: AGY账号系统文本同形体策略
 

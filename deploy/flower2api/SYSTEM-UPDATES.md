@@ -43,6 +43,42 @@ v1 的 `updates/v3` 保持原发行格式并续签三十天有效期。新通道
 
 兼容演练通过后，两路镜像推送与离线归档并行执行。任一路失败会等待其余作业退出，保留本attempt的已开始标记；全部通过后才发布完整交付清单。大镜像包只进入正式Release，Actions发行artifact保留诊断清单和兼容证据。签名发行及原子目录发布完成即具备安装条件，构建缓存的后续保存独立收尾。
 
+### 提取 AGY 1.5.20 两个请求内核的登记包
+
+带 AGY 1.5.20 配套的账号镜像在 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz` 交付普通 V1 和 V2 两份配套。正常 `v3-build` 手动构建和 `v3-release` 同批构建由 `manage.py build` 编译并核验归档，发布前验收账号镜像内的实际字节。通过已验签发行的 `v3.json` 按仓库摘要拉取账号镜像，或从同批 `v3-images.tar.gz` 校验加载，两者均可恢复这份归档。
+
+在同批发行的源码目录操作。`AGY_RELEASE_MANIFEST` 指向已核验的 `v3.json`，`AGY_ENV_FILE` 和 `AGY_ENVIRONMENT_ID` 对应目标部署与反重力环境。在线或离线镜像加载沿上文入口。以下命令从已加载的同批镜像提取、校验并登记。
+
+```bash
+set -eu
+agy_account_image="$(python3 -B -c 'import json, sys; print(json.load(open(sys.argv[1]))["images"]["account"]["reference"])' "$AGY_RELEASE_MANIFEST")"
+agy_registration_dir="$(mktemp -d)"
+agy_registration_archive=agy-1.5.20-registered-candidates.tar.gz
+(
+    agy_container="$(docker create --entrypoint /bin/true "$agy_account_image")"
+    trap 'docker rm "$agy_container" > /dev/null' EXIT
+    docker cp "$agy_container:/opt/v3/agy-registration/$agy_registration_archive" "$agy_registration_dir/"
+)
+(
+    cd "$agy_registration_dir"
+    printf '%s  %s\n' c467553af56e8d1866f8191f78b82b5353661e063e4af4afeeb0645f0627c468 "$agy_registration_archive" | sha256sum -c -
+    tar --no-same-owner -xzf "$agy_registration_archive"
+)
+for agy_kernel in \
+    0cb31c82bccbe260862311e25bf4c2bad8d8ef49d920c43de1572285754320c5 \
+    c5288c9236739ca124df631665dd6cae6aa1fcf767f07a983a0df91e998619df; do
+    sudo python3 -B deploy/flower2api/manage.py stage-agy-kernel --env "$AGY_ENV_FILE" \
+        --environment-id "$AGY_ENVIRONMENT_ID" --source "$agy_registration_dir/$agy_kernel/agy_runtime"
+done
+```
+
+登记后管理员在账号的「请求内核」入口选择。在途请求和待回填工具沿原排空规则处理。需要从正式标签的源码包恢复归档时，在 Ubuntu 24.04 x86_64 上使用 GCC 13.3、OpenSSL 开发包及 GNU tar/gzip，执行以下命令。重建会核对两个登记摘要及完整归档摘要。
+
+```bash
+agy_registration_dir="$(mktemp -d)"
+python3 -B deploy/flower2api/agy_artifact.py prepare-registration --directory "$agy_registration_dir"
+```
+
 ### 构建缓存与兼容演练提速
 
 手动构建与正式发布共用 `.github/actions/flower2api-build-cache`。Docker 层缓存按平台和编译产物、control、account 三个构建目标分开保存。Cargo 的 registry、git 和 target 挂载通过独立缓存恢复。缓存键包含平台、依赖配方和源码指纹，恢复前缀限定同一依赖配方。可信目标分支的手动构建与正式发布按原缓存配置保存。

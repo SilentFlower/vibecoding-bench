@@ -1233,6 +1233,7 @@ impl RequestTraceGuard {
             | AppError::TuiInput { .. }
             | AppError::TuiInputUnsupported
             | AppError::TuiSubagentAmbiguous => "request",
+            AppError::AgyTuiSession { .. } => "agy_tui_session",
             AppError::Unauthorized | AppError::PermanentCredential(_) => "credentials",
             AppError::TooManyRequests(_) => "admission",
             AppError::AgyUpstreamQuota | AppError::TuiProviderBackoff { .. } => "upstream_model",

@@ -32,7 +32,12 @@ export interface EnvironmentKernel {
   image_sha256?: string; warmup?: unknown;
 }
 /** 反重力环境内核选择与本环境已登记制品。 */
-export interface AgyKernelCatalog { generation: number; kernel: string | null; candidates: string[] }
+export interface AgyKernelCatalog {
+  generation: number;
+  kernel: string | null;
+  candidates: string[];
+  candidate_implementations?: Record<string, { backend: 'agy' | 'agy_tui'; source_version: string }>;
+}
 /** 环境当前工具续轮策略、版本和历史能力。 */
 export interface AgyToolContinuationPolicy { generation: number; revision: number; mode: string; supported: boolean }
 export const agyToolContinuationLabels: Record<string, string> = {

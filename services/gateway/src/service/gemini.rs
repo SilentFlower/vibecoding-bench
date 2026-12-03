@@ -35,7 +35,8 @@ use crate::service::account::{
     AccountService, AccountSlotPermit, CredentialActivity, DEFAULT_REQUEST_SLOT_UNITS,
 };
 use crate::service::agy_contract::{
-    AGY_REQUEST_SECONDS, AGY_SOURCE_SHA256, AgyAccessSnapshot, AgyModelId, AgyOperation,
+    AGY_CANDIDATE_SHA256, AGY_REQUEST_SECONDS, AgyAccessSnapshot,
+    AgyModelId, AgyOperation,
     AgySystemPromptPolicy, AgyToolContinuationMode,
 };
 use crate::service::diagnostics::agy::AgyAttemptTrace;
@@ -143,6 +144,7 @@ struct ToolTurn {
     admission: Option<Arc<Admission>>,
     transport: Arc<PreparedTransport>,
     previous_request_id: String,
+    tui_revision: Option<String>,
     receipt_body: Option<Value>,
     retained: bool,
     claimed: bool,
@@ -406,7 +408,7 @@ impl ContinuationClaim {
         {
             return Err(AppError::AgyToolReplayUnavailable);
         }
-        let scope = session_scope(self.replay.session_scope.as_deref());
+        let scope = tool_scope(self.receipt.scope.starts_with("tui:"), self.replay.session_scope.as_deref());
         let started = self
             .service
             .receipts
@@ -602,6 +604,8 @@ fn invalid(message: &str) -> AppError {
     AppError::BadRequest(message.into())
 }
 
+const AGY_TUI_CALLER_TOOLS_UNSUPPORTED: &str = "AGY_TUI_CALLER_TOOLS_UNSUPPORTED";
+
 fn gemini_error(error: AppError) -> Response {
     let (status, body) = gemini_error_body(error);
     (status, Json(body)).into_response()
@@ -609,6 +613,16 @@ fn gemini_error(error: AppError) -> Response {
 
 /// 普通响应与 SSE 错误帧使用同一个公开错误合同。@param error 已分类错误。@return HTTP 状态及安全正文。
 fn gemini_error_body(error: AppError) -> (StatusCode, Value) {
+    if let AppError::AgyTuiSession { reason, .. } = &error {
+        return (
+            StatusCode::CONFLICT,
+            json!({"error": {
+                "code":409,"status":"ABORTED","message":error.to_string(),
+                "details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason":reason,"domain":"flower2api"}]
+            }}),
+        );
+    }
     if let AppError::AgyToolContinuationTerminal { request_id, reason } = &error {
         return (
             StatusCode::BAD_REQUEST,
@@ -1294,7 +1308,6 @@ impl GeminiService {
         };
         let key = BatchKey::new(token.id, model, batch.prefix(), &batch.calls);
         let body_key = batch.body_key(token.id, model, body)?;
-        let scope = session_scope(explicit_session);
         let mut receipt = self.receipts.find(&key).await?;
         let allowed = token.allowed_account_ids();
         let blocked = token.blocked_account_ids();
@@ -1305,7 +1318,7 @@ impl GeminiService {
         let validate_receipt = |receipt: &Receipt| {
             if receipt.token != token.id
                 || !eligible(receipt.account)
-                || !receipt.scope.is_empty() && receipt.scope != scope
+                || !receipt.scope.is_empty() && receipt.scope != tool_scope(receipt.scope.starts_with("tui:"), explicit_session)
                 || receipt.shape != key.shape
                 || !receipt.body.is_empty() && receipt.body != body_key
             {
@@ -1848,13 +1861,7 @@ pub(super) async fn generate_messages(
     .await;
     match result {
         Ok(response) => response,
-        Err(error) => {
-            let (status, body) = gemini_error_body(error);
-            messages::error_response(
-                status,
-                body["error"]["message"].as_str().unwrap_or("AGY 请求失败"),
-            )
-        }
+        Err(error) => messages::error_response(error),
     }
 }
 
@@ -2129,7 +2136,13 @@ async fn execute(
             ));
         }
         diagnostics::error_stage("runtime_prepare");
-        let transport = if let Some(binding) = &search_binding {
+        let waiting_tui = claim.as_ref().and_then(|claim| claim.key.as_ref()).and_then(|key| {
+            let registry = service.registry();
+            registry.turns.get(key).filter(|turn| turn.tui_revision.is_some()).map(|turn| turn.transport.clone())
+        });
+        let transport = if let Some(original) = waiting_tui {
+            original
+        } else if let Some(binding) = &search_binding {
             binding.transport.clone()
         } else {
             Arc::new(
@@ -2251,7 +2264,7 @@ async fn execute(
                     &request_id, token.id, snapshot, &model.resolved, native_model,
                     json!({"query":search.query,"previous_request_id":previous}),
                     AgySystemPromptPolicy::default(), deadline, false, false, false, false,
-                    AgyOperation::Search,
+                    AgyOperation::Search, None, None, false,
                 ).await.ok()?;
                 websearch::read_receipt(upstream, &request_id, current.id, deadline).await
             } => result,
@@ -2295,7 +2308,7 @@ async fn execute(
                 .registry()
                 .turns
                 .get(key)
-                .map(|turn| (key.clone(), turn.previous_request_id.clone()))
+                .map(|turn| (key.clone(), turn.previous_request_id.clone(), turn.tui_revision.clone()))
         });
     let client_contents = claim
         .as_ref()
@@ -2317,14 +2330,14 @@ async fn execute(
     if let Some(observer) = observation.as_mut() {
         observer.track_scheduling(scheduling.clone());
     }
-    if let (Some(observer), Some((root, attempt))) = (observation.as_mut(), previous_turn) {
-        observer.continuation(&root, &attempt);
+    if let (Some(observer), Some((root, attempt, revision))) = (observation.as_mut(), previous_turn.as_ref()) {
+        observer.continuation(root, attempt);
         if let Some(claim) = &claim {
             let reason =
                 if claim.used_history && claim.mode == AgyToolContinuationMode::ClaimWithHistory {
                     Some("original_closed")
                 } else if claim.configured_mode != claim.mode {
-                    Some("web_search")
+                    Some(if revision.is_some() { "tui_waiting" } else { "web_search" })
                 } else {
                     None
                 };
@@ -2357,7 +2370,8 @@ async fn execute(
                 upstream = transport.send_agy(
                     &request_id, token.id, snapshot.clone(), &model.resolved, native_model.clone(),
                     wire_body, system_prompt_policy.clone(), deadline, capture_requested,
-                    full_egress, gif_frames, disable_safety_filtering, AgyOperation::Generate,
+                    full_egress, gif_frames, disable_safety_filtering, AgyOperation::Generate, explicit_session.as_deref(),
+                    previous_turn.as_ref().map(|(_, attempt, revision)| (attempt.as_str(), revision.as_deref())), streaming,
                 ) => upstream,
             };
             let upstream = match upstream {
@@ -2564,6 +2578,7 @@ async fn gemini_response(
                 Err(
                     error @ (AppError::AgyUpstreamQuota
                     | AppError::AgyControl(_)
+                    | AppError::AgyTuiSession { .. }
                     | AppError::AgyToolContinuationTerminal { .. }
                     | AppError::AgyToolResponseExpired
                     | AppError::AgyToolReplayUnavailable),
@@ -2876,6 +2891,35 @@ fn event_environment_matches(event: &Value, location: Option<&ExecutionLocation>
     })
 }
 
+fn tool_scope(tui: bool, session: Option<&str>) -> String {
+    let scope = session_scope(session);
+    if tui { format!("tui:{scope}") } else { scope }
+}
+
+fn tui_adapter_revision(event: &Value) -> Option<&str> {
+    if event["backend"] != "agy_tui"
+        || event["protocol_version"] != 2
+        || event["source_sha256"] != AGY_CANDIDATE_SHA256
+    {
+        return None;
+    }
+    event["adapter_revision"].as_str().filter(|revision| {
+        revision.len() == 64
+            && revision
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn tui_tool_owner(event: &Value, location: Option<&ExecutionLocation>, generation: i64) -> Option<(String, Uuid, Uuid)> {
+    if !event_environment_matches(event, location) || event["credential_generation"].as_i64() != Some(generation) {
+        return None;
+    }
+    let native = &event["event"];
+    Some((tui_adapter_revision(event)?.into(), native["native_cascade_id"].as_str()?.parse().ok()?,
+          native["worker_id"].as_str()?.parse().ok()?))
+}
+
 fn rejected_before_registration(event: &Value, location: Option<&ExecutionLocation>) -> bool {
     event["type"] == "rejected"
         && event_environment_matches(event, location)
@@ -3165,6 +3209,8 @@ async fn drive(
     let mut pending_tool_frames = Vec::new();
     let mut pending_tool_bytes = 0;
     let mut completed = false;
+    let mut tui_completed_revision = None;
+    let mut tui_call_owner = None;
     let mut attempt_id = initial_attempt_id;
     let mut attempted_recovery = false;
     let mut forwarded = 0;
@@ -3202,9 +3248,6 @@ async fn drive(
                 continue;
             }
             _ = output.closed() => {
-                if let Some(observer) = observation.as_mut() {
-                    observer.finish("cancelled", Some("downstream_body"));
-                }
                 return Err(AppError::BadGateway("客户端已取消".into()));
             }
             event = reader.next() => event?,
@@ -3215,13 +3258,33 @@ async fn drive(
         if event["request_id"] != attempt_id || event["account_id"].as_i64() != Some(account.id) {
             return Err(AppError::BadGateway("AGY事件归属错误".into()));
         }
+        if event_environment_matches(&event, location.as_ref())
+            && let Some(observer) = observation.as_mut()
+        {
+            observer.source(&event);
+        }
         if event["type"] == "job_finalized" {
             if !job_close_matches(&event, &attempt_id, account.id, location.as_ref()) {
                 return Err(AppError::BadGateway("AGY作业收口归属不符".into()));
             }
             finalized = true;
+            let status = event["status"].as_str().unwrap_or("error");
+            if let Some(revision) = tui_completed_revision.as_deref().filter(|_| !cutting_over) {
+                // TUI 本轮完成只确认正文。公开成功收口须等原作业的认证回执。
+                if status != "completed" || tui_adapter_revision(&event) != Some(revision) {
+                    if let Some(observer) = observation.as_mut() {
+                        observer.control_failed(None, status == "cancelled");
+                        observer.finalized(status);
+                    }
+                    return Err(AppError::BadGateway("AGY TUI 作业收口失败".into()));
+                }
+                if let Some(observer) = observation.as_mut() {
+                    observer.completed(false, &calls);
+                }
+                output.complete(claim.as_deref_mut()).await;
+            }
             if let Some(observer) = observation.as_mut() {
-                observer.finalized(event["status"].as_str().unwrap_or("error"));
+                observer.finalized(status);
             }
             if !completed && !cutting_over {
                 return Err(AppError::BadGateway("AGY缺少原生终态".into()));
@@ -3253,6 +3316,42 @@ async fn drive(
                 return Err(AppError::ServiceUnavailable(
                     "AGY凭据代次已更新，请重新请求".into(),
                 ));
+            }
+            if event["backend"] == "agy_tui" && event["source_sha256"] == AGY_CANDIDATE_SHA256 {
+                let code = event["code"].as_str().unwrap_or_default();
+                if code.starts_with("agy_tui_caller_tools_unsupported:")
+                    || matches!(
+                        code,
+                        "agy_tui_history_cancelled"
+                            | "agy_tui_history_mismatch"
+                            | "agy_tui_history_unverified"
+                            | "agy_tui_external_history_unsupported"
+                    )
+                {
+                    let error = agy_input_rejection(code);
+                    if let Some(observer) = observation.as_mut() {
+                        observer.input_rejected(&error);
+                    }
+                    return Err(error);
+                }
+                if let Some(error) = agy_tui_session_error(code) {
+                    if let Some(observer) = observation.as_mut() {
+                        observer.finish("local_rejected", Some("agy_tui_session"));
+                    }
+                    return Err(error);
+                }
+            }
+            if event["source_sha256"] == AGY_CANDIDATE_SHA256
+                && event["backend"] == "agy_tui"
+                && let Some(code) = event["code"]
+                    .as_str()
+                    .filter(|code| code.starts_with("agy_max_output_tokens_unsupported:"))
+            {
+                let error = agy_input_rejection(code);
+                if let Some(observer) = observation.as_mut() {
+                    observer.input_rejected(&error);
+                }
+                return Err(error);
             }
             return Err(invalid("AGY请求结构被拒绝"));
         }
@@ -3296,7 +3395,10 @@ async fn drive(
             credential_generation = event["credential_generation"].as_i64(),
             environment_id = event["environment_id"].as_str(),
             environment_generation = event["environment_generation"].as_u64(),
-            source_sha256 = AGY_SOURCE_SHA256,
+            kernel = event["backend"].as_str(),
+            protocol_version = event["protocol_version"].as_u64(),
+            source_sha256 = event["source_sha256"].as_str(),
+            adapter_revision = event["adapter_revision"].as_str(),
             worker_id = native["worker_id"].as_str(),
             worker_generation = native["generation"].as_str(),
             request_seq = native["request_seq"].as_u64(),
@@ -3347,10 +3449,28 @@ async fn drive(
                             .ok_or_else(|| invalid("AGY帧缺失"))?,
                     )
                     .map_err(|_| invalid("AGY帧编码错误"))?;
-                let frame: Value =
+                let mut frame: Value =
                     serde_json::from_slice(&raw).map_err(|_| invalid("AGY帧格式错误"))?;
+                let archive_output = if event["backend"] == "agy_tui"
+                    && event["protocol_version"] == 2
+                    && event_environment_matches(&event, location.as_ref())
+                {
+                    native["data"]["output_tokens"].as_u64()
+                } else {
+                    None
+                };
                 if let Some(observer) = observation.as_mut() {
-                    observer.frame(&frame);
+                    observer.frame(&frame, archive_output);
+                    observer.tui_execution_identity(&event);
+                }
+                if let Some(object) = frame.as_object_mut() {
+                    // 合计只由已归属的发送器事件提供，并只流入 Messages 转换。
+                    object.remove(messages::ARCHIVE_OUTPUT_TOKENS);
+                    if matches!(protocol, ResponseProtocol::Messages) {
+                        if let Some(tokens) = archive_output {
+                            object.insert(messages::ARCHIVE_OUTPUT_TOKENS.into(), tokens.into());
+                        }
+                    }
                 }
                 if frame.get("error").is_some() {
                     if frame["error"]["code"] == 429
@@ -3455,6 +3575,9 @@ async fn drive(
                             gif_frames,
                             disable_safety_filtering,
                             AgyOperation::Generate,
+                            explicit_session.as_deref(),
+                            None,
+                            streaming,
                         )
                         .await?;
                     if let Some(observer) = observation.as_mut() {
@@ -3483,6 +3606,14 @@ async fn drive(
                         .flatten()
                     {
                         if let Some(call) = part.get("functionCall") {
+                            if event["backend"] == "agy_tui" {
+                                let owner = tui_tool_owner(&event, location.as_ref(), snapshot.credential_generation)
+                                    .ok_or_else(|| AppError::BadGateway("AGY TUI 工具来源不符".into()))?;
+                                if tui_call_owner.as_ref().is_some_and(|original| original != &owner) {
+                                    return Err(AppError::BadGateway("AGY TUI 工具来源发生变化".into()));
+                                }
+                                tui_call_owner = Some(owner);
+                            }
                             calls.push(call.clone());
                             call_signatures.push(part["thoughtSignature"].as_str().map(str::to_owned));
                         }
@@ -3502,8 +3633,28 @@ async fn drive(
                     forwarded += 1;
                 }
             }
+            Some("completed") if event["backend"] == "agy_tui" && native["native_tool_pending"] != true => {
+                let revision = tui_adapter_revision(&event)
+                    .filter(|_| {
+                        event_environment_matches(&event, location.as_ref())
+                            && event["credential_generation"].as_i64()
+                                == Some(snapshot.credential_generation)
+                    })
+                    .ok_or_else(|| AppError::BadGateway("AGY TUI 完成回执归属不符".into()))?;
+                if completed || !calls.is_empty() {
+                    return Err(AppError::BadGateway("AGY TUI 完成回执失配".into()));
+                }
+                completed = true;
+                tui_completed_revision = Some(revision.to_string());
+            }
             Some("completed") => {
                 let tool_pending = native["native_tool_pending"] == true;
+                let tui = event["backend"] == "agy_tui";
+                if tui && (completed || tui_call_owner.is_none() || native["native_tui_tool_wait"] != true
+                    || tui_call_owner != tui_tool_owner(&event, location.as_ref(), snapshot.credential_generation))
+                {
+                    return Err(AppError::BadGateway("AGY TUI 工具等待身份失配".into()));
+                }
                 let has_calls = !calls.is_empty();
                 if tool_pending != has_calls {
                     return Err(AppError::BadGateway("AGY工具调用归属未确认".into()));
@@ -3532,7 +3683,7 @@ async fn drive(
                         .then(|| explicit_session.clone())
                         .flatten()
                         .and_then(|session| SearchTurn::new(session, &calls));
-                    let mode = if search.is_some() {
+                    let mode = if tui || search.is_some() {
                         AgyToolContinuationMode::Claim
                     } else {
                         configured_mode
@@ -3578,7 +3729,7 @@ async fn drive(
                         observer.continuation_path(
                             configured_mode,
                             mode == AgyToolContinuationMode::History,
-                            (configured_mode != mode).then_some("web_search"),
+                            (configured_mode != mode).then_some(if tui { "tui_waiting" } else { "web_search" }),
                         );
                     }
                     let contents = client_contents.as_ref().unwrap_or(&body["contents"]);
@@ -3586,7 +3737,7 @@ async fn drive(
                         contents.as_array().ok_or_else(|| invalid("AGY工具批次缺少历史"))?, &calls);
                     let signatures: Vec<_> = call_signatures.iter().map(|signature|
                         signature.as_deref().map(receipts::digest)).collect();
-                    let receipt = Receipt::new(&key, account.id, session_scope(explicit_session.as_deref()), Some(request_id), signatures);
+                    let receipt = Receipt::new(&key, account.id, tool_scope(tui, explicit_session.as_deref()), Some(request_id), signatures);
                     if !service.receipts.insert(&key, &receipt).await? {
                         return Err(tool_mismatch(None));
                     }
@@ -3612,6 +3763,7 @@ async fn drive(
                                 .then(|| admission.clone()),
                             transport: transport.clone(),
                             previous_request_id: attempt_id.clone(),
+                            tui_revision: tui_call_owner.as_ref().map(|(revision, _, _)| revision.clone()),
                             receipt_body: None,
                             retained: false,
                             claimed: false,
@@ -3705,11 +3857,17 @@ async fn drive(
     }
     Err(AppError::BadGateway("AGY原生作业提前结束".into()))
     }.await;
+    let downstream_closed = result.is_err()
+        && output.replay.is_none()
+        && output.primary.as_ref().is_some_and(mpsc::Sender::is_closed);
+    if downstream_closed && let Some(observer) = observation.as_mut() {
+        observer.finish("cancelled", Some("downstream_body"));
+    }
     if result.is_err()
         && !finalized
         && !cutting_over
         && !unsent_rejection
-        && (claim.is_some() || published_batch.is_some())
+        && (downstream_closed || claim.is_some() || published_batch.is_some())
     {
         // 保留发送器原流读取物理收口。生成预算到期仍可等待有界的取消回执。
         reader.deadline = Instant::now() + AGY_JOB_CLOSE_LIMIT;
@@ -3722,7 +3880,22 @@ async fn drive(
                 .await;
         });
         while let Ok(Some(event)) = reader.next().await {
-            if job_close_matches(&event, &attempt_id, account.id, location.as_ref()) {
+            let job_closed = job_close_matches(&event, &attempt_id, account.id, location.as_ref());
+            // 下游可能先于已提交作业的回执断开。只用原作业回执补写执行身份，保留取消时刻。
+            if downstream_closed
+                && (job_closed
+                    || (event["type"] == "native_event"
+                        && event["request_id"] == attempt_id
+                        && event["account_id"].as_i64() == Some(account.id)
+                        && event_environment_matches(&event, location.as_ref())))
+                && let Some(observer) = observation.as_mut()
+            {
+                observer.source(&event);
+                if event["event"]["type"] == "cancelled" {
+                    observer.tui_execution_identity(&event);
+                }
+            }
+            if job_closed {
                 if let Some(observer) = observation.as_mut() {
                     observer.finalized(event["status"].as_str().unwrap_or("error"));
                 }
@@ -3765,7 +3938,7 @@ async fn drive(
                         || matches!(error, AppError::AgyControl(status) if status.is_server_error())
                 });
             let spent = claim.receipt.recovered || claim.receipt.phase == "retry";
-            let retry = finalized && transient && !spent && published_batch.is_none();
+            let retry = finalized && transient && !spent && published_batch.is_none() && !claim.receipt.scope.starts_with("tui:");
             claim.finish_failure(retry).await?;
             if !retry && spent {
                 return Err(AppError::AgyToolContinuationTerminal {
@@ -3778,10 +3951,57 @@ async fn drive(
     result
 }
 
+fn agy_tui_session_error(code: &str) -> Option<AppError> {
+    let (reason, message) = match code {
+        "agy_tui_turn_cancelled" => (
+            "AGY_TUI_TURN_CANCELLED",
+            "原轮已取消。请在当前会话提交新的问题。发起同文新轮时请使用新的客户端会话标识。",
+        ),
+        "agy_tui_session_uncertain" => (
+            "AGY_TUI_SESSION_UNCERTAIN",
+            "原模型提交状态待核对。请保留原请求编号。确需继续时，请使用新的客户端会话标识提交明确的新问题。",
+        ),
+        "agy_tui_session_busy" => (
+            "AGY_TUI_SESSION_BUSY",
+            "本会话的上一轮正在运行或收口。请等待原轮结束后提交新问题。",
+        ),
+        "agy_tui_session_model_changed" => (
+            "AGY_TUI_SESSION_MODEL_CHANGED",
+            "本会话已绑定模型。请使用原模型继续，或换用新的客户端会话标识。",
+        ),
+        _ => return None,
+    };
+    Some(AppError::AgyTuiSession { reason, message })
+}
+
 /// 投影受信发送器的输入错误。@param code 私有分类和字段。@return 允许公开的错误。
 pub(crate) fn agy_input_rejection(code: &str) -> AppError {
     let (kind, field) = code.split_once(':').map_or((code, ""), |parts| parts);
     let (reason, message) = match kind {
+        "agy_tui_caller_tools_unsupported" => (
+            AGY_TUI_CALLER_TOOLS_UNSUPPORTED,
+            "当前受管 AGY V2 候选尚未开放调用方工具和外部回填",
+        ),
+        "agy_tui_history_cancelled" => (
+            "AGY_TUI_HISTORY_CANCELLED",
+            "当前原生会话含已取消的轮次，请使用新的会话标识发起明确的新问题",
+        ),
+        "agy_tui_history_mismatch" => (
+            "AGY_TUI_HISTORY_MISMATCH",
+            "所附历史与该会话中已完成的原生历史不一致",
+        ),
+        "agy_tui_history_unverified" => (
+            "AGY_TUI_HISTORY_UNVERIFIED",
+            "该会话当前的原生历史需要核对",
+        ),
+        "agy_tui_external_history_unsupported" => (
+            "AGY_TUI_EXTERNAL_HISTORY_UNSUPPORTED",
+            "当前 AGY V2 候选仅支持已绑定会话的原生历史",
+        ),
+        "agy_max_output_tokens_unsupported" => (
+            "AGY_MAX_OUTPUT_TOKENS_UNSUPPORTED",
+            "当前 AGY 1.5.20 候选无法向原生模型传递调用方的输出上限",
+        ),
         "invalid_gemini_media" => ("AGY_INVALID_MEDIA", "内嵌媒体的结构或数据无效"),
         "unsupported_gemini_media_type" => {
             ("AGY_UNSUPPORTED_MEDIA_TYPE", "AGY 入口不支持该媒体类型")

@@ -14,7 +14,8 @@ from docker.errors import NotFound
 
 from account_isolation import ISOLATION_VERSION, ROLE_COLUMNS, create_environment, role_container
 from account_update_identity import compatible_account_origin, configured_release, role_release
-from agy_kernel import kernel_id, module_root, selection, supports_tool_continuation, verify_candidate, work_root
+from agy_auth import TUI_BACKEND
+from agy_kernel import IDENTIFIER, NATIVE_SOURCES, candidate_receipt, configured_paths, kernel_id, selection, supports_tool_continuation
 from native_capture_policy import capture_enabled
 from native_criu_settings import read_settings as read_criu
 from resource_budget import account_limits, agy_worker_limits, default_account_memory
@@ -136,6 +137,10 @@ def summary(runtime, row: dict) -> dict:
                 result['agy_runtime'].update(observed)
                 if loaded is not None:
                     result['agy_runtime']['loaded_kernel'] = kernel_id(loaded)
+                    agy = configuration.get('agy') or {}
+                    source = agy.get('source_sha256')
+                    if loaded == agy.get('module_root') and isinstance(source, str) and source in NATIVE_SOURCES:
+                        result['agy_runtime'].update(version=NATIVE_SOURCES[source][0], source_sha256=source)
                 if value['agy'].get('state') in ('unknown','reconcile'):
                     result['state']='reconcile'
                     result['reconcile_allowed']=True
@@ -272,12 +277,15 @@ def transport(runtime, gateway_id: int, *, wake: bool = True, system_maintenance
             raise ValueError('AGY账号镜像身份或批次不一致')
         desired = sender_config(configuration,json.loads(row['fingerprint_json']),labels)
         current_kernel = selection(runtime, row, release=release)
+        metadata = None
         if selected_kernel is not None:
-            verify_candidate(runtime._root(row), selected_kernel)
+            metadata = candidate_receipt(runtime._root(row), selected_kernel, verify=True)
             if any(row.get(column) for column in ROLE_COLUMNS.values()) and current_kernel != selected_kernel:
                 raise ValueError('目标 AGY 角色选择与归档内核身份不一致')
             current_kernel = selected_kernel
-        desired.update(module_root=module_root(current_kernel), work_root=work_root(current_kernel))
+        elif current_kernel is not None:
+            metadata = candidate_receipt(runtime._root(row), current_kernel)
+        desired = configured_paths(desired, current_kernel, metadata, labels)
         present = [bool(row.get(column)) for column in ROLE_COLUMNS.values()]
         if any(present) and not all(present):
             runtime._update(row,state='reconcile')
@@ -293,6 +301,10 @@ def transport(runtime, gateway_id: int, *, wake: bool = True, system_maintenance
                 runtime._update(row,state='reconcile')
                 raise ValueError('AGY环境角色缺失') from None
             config = runtime.read_sender_configuration(row)
+            previous_agy = config.get('agy') or {}
+            if (desired.get('backend') == TUI_BACKEND and 'tui_catalog' in previous_agy
+                    and previous_agy.get('adapter_revision') == desired['adapter_revision']):
+                desired['tui_catalog'] = previous_agy['tui_catalog']
             old_image = any(container.attrs.get('Image') != image.attrs['Id'] for container in containers.values())
             running = [container.status == 'running' for container in containers.values()]
             from agy_capacity import pending_layout
@@ -345,7 +357,10 @@ def transport(runtime, gateway_id: int, *, wake: bool = True, system_maintenance
             raise ValueError('AGY传输绑定代次不一致')
         if supports_tool_continuation(runtime, row, current_kernel, labels):
             binding = {**binding, 'agy_tool_continuation_protocol': 1}
-        if current_kernel is None and labels.get('vibebench.agy-generation-seconds') == '240':
+        tui = desired.get('backend') == TUI_BACKEND
+        if tui:
+            binding = {**binding, 'agy_request_backend': TUI_BACKEND}
+        if (current_kernel is None or tui) and labels.get('vibebench.agy-generation-seconds') == '240':
             binding = {**binding, 'agy_generation_seconds': 240}
         return binding
 
@@ -357,6 +372,22 @@ def clear_work_copies(runtime, row: dict) -> None:
         shutil.rmtree(root/'runtime/native/agy')
     except FileNotFoundError:
         pass
+    sessions = root / 'runtime/native/agy-tui-sessions'
+    if sessions.is_dir() and not sessions.is_symlink():
+        for revision in sessions.iterdir():
+            if not IDENTIFIER.fullmatch(revision.name) or revision.is_symlink() or not revision.is_dir():
+                continue
+            for scope in revision.iterdir():
+                if not IDENTIFIER.fullmatch(scope.name) or scope.is_symlink() or not scope.is_dir():
+                    continue
+                # 清除原厂 HOME 和工具进程派生文件。保留原轮待核对与已取消的防重凭据。
+                for path in scope.iterdir():
+                    if path.name in ('session.json', 'cancelled', 'unresolved'):
+                        continue
+                    if path.is_dir() and not path.is_symlink():
+                        shutil.rmtree(path)
+                    else:
+                        path.unlink()
     captures=root/'flows/api/agy-prepared'
     if captures.is_dir() and not captures.is_symlink():
         for folder in captures.iterdir():

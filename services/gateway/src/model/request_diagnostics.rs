@@ -439,6 +439,12 @@ pub struct DiagnosticContext {
     pub kernel: Option<String>,
     pub kernel_version: Option<String>,
     pub source_sha256: Option<String>,
+    /// 发送器核验的实际 AGY 执行协议。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_protocol_version: Option<u8>,
+    /// 原厂执行体固定时，单轮实际运行的 AGY 交互适配摘要。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_adapter_revision: Option<String>,
     pub submitted_model: Option<String>,
     pub response_model_version: Option<String>,
     pub credential_generation: Option<i64>,

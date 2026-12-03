@@ -5,7 +5,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agy_auth import SOURCE_BYTES, SOURCE_SHA256
+from agy_artifact import REGISTRATION_IMAGE_PATH, REGISTRATION_SHA256
+from agy_auth import CANDIDATE_BINARY, CANDIDATE_BYTES, CANDIDATE_SHA256, SOURCE_BYTES, SOURCE_SHA256
 import verify_agy_images as verifier
 
 
@@ -45,3 +46,21 @@ class AgyImageTests(unittest.TestCase):
                 verifier.verify_images(self.manifest)
             command.assert_not_called()
             probe.assert_not_called()
+
+    def test_candidate_image_checks_executable_and_registration_bundle(self) -> None:
+        """账号镜像验收核对执行体和可提取的登记归档。@return 无。"""
+        self.value['agy_native_candidate'] = {'available': True, 'source_version': '1.5.20',
+            'bytes': CANDIDATE_BYTES, 'sha256': CANDIDATE_SHA256}
+        self.manifest.write_text(json.dumps(self.value))
+        with patch.object(verifier.manage, 'inspect_images'), patch.object(verifier.manage, 'command') as command, \
+                patch.object(verifier, 'native_probe', return_value={'passed': True}):
+            self.assertTrue(verifier.verify_images(self.manifest)['passed'])
+        self.assertEqual(command.call_count, 2)
+        control, account = [call.args[-1] for call in command.call_args_list]
+        self.assertNotIn(CANDIDATE_BINARY, control)
+        self.assertNotIn(REGISTRATION_IMAGE_PATH, control)
+        self.assertIn(CANDIDATE_BINARY, account)
+        self.assertIn(CANDIDATE_SHA256, account)
+        self.assertIn(REGISTRATION_IMAGE_PATH, account)
+        self.assertIn(REGISTRATION_SHA256, account)
+        compile(account, '<account-verify>', 'exec')

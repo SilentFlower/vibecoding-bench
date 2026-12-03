@@ -1,5 +1,5 @@
 name: flower2api AGY 固定处理产物
-description: 复用本仓已验收的AGY执行映像，核对压缩与解码双层身份
+description: 核对内置 AGY 授权执行体及两个内核共用的官方 1.5.20 执行体
 runs:
   using: composite
   steps:
@@ -11,3 +11,6 @@ runs:
     - name: 核验处理产物并准备镜像输入
       shell: bash
       run: python3 deploy/flower2api/agy_artifact.py prepare --directory "$RUNNER_TEMP/agy159"
+    - name: 准备两个内核共用的官方 AGY 1.5.20 执行体
+      shell: bash
+      run: python3 deploy/flower2api/agy_artifact.py prepare-candidate --directory "$RUNNER_TEMP/agy1520"

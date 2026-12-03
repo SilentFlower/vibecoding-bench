@@ -2,6 +2,7 @@
 import hashlib
 import io
 import lzma
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -97,3 +98,31 @@ class AgyArtifactTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 artifact.prepare(self.root / 'prepared')
         self.assertEqual([], list((self.root / 'prepared').iterdir()))
+
+
+class AgyRegistrationTests(unittest.TestCase):
+    """验证正式源码交付的登记配套及原子输出。"""
+
+    def test_registration_rebuild_matches_frozen_release(self) -> None:
+        """实际编译V1并登记两个候选，核对两份收据。@return 无。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            target = artifact.prepare_registration(artifact.REPO, Path(temporary))
+            self.assertEqual(artifact.REGISTRATION_ARCHIVE, target.name)
+            self.assertEqual(artifact.REGISTRATION_BYTES, target.stat().st_size)
+            with tarfile.open(target, 'r:gz') as archive:
+                files = {item.name for item in archive.getmembers() if item.isfile()}
+            self.assertEqual(71, len(files))
+            self.assertEqual({f'{identifier}/kernel.json' for identifier in artifact.REGISTRATION_KERNELS},
+                {name for name in files if name.endswith('/kernel.json')})
+
+    def test_registration_digest_failure_preserves_prior_output(self) -> None:
+        """归档摘要不符时保全已存在的输出。@return 无。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            output = directory / artifact.REGISTRATION_ARCHIVE
+            output.write_bytes(b'prior-registration')
+            with patch.object(artifact, 'REGISTRATION_SHA256', '0' * 64):
+                with self.assertRaisesRegex(ValueError, '登记归档摘要不符'):
+                    artifact.prepare_registration(artifact.REPO, directory)
+            self.assertEqual(b'prior-registration', output.read_bytes())
+            self.assertEqual([output], list(directory.iterdir()))

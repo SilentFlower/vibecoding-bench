@@ -3,6 +3,7 @@ import json
 import re
 from pathlib import Path
 
+from agy_auth import TUI_BACKEND
 from runtime_files import atomic_json
 
 MODES = {'claim', 'history', 'claim_with_history'}
@@ -49,4 +50,7 @@ def configured_binding(data: Path, binding: dict | None) -> dict | None:
     if binding is None:
         return None
     mode = read_policy(data, binding['environment_id'])['mode']
+    # V2 只回填原 PTY 的待工具作业，保留环境原策略供 V1 恢复后使用。
+    if binding.get('agy_request_backend') == TUI_BACKEND:
+        return binding
     return {**binding, 'agy_tool_continuation_mode': mode} if mode != 'claim' else binding

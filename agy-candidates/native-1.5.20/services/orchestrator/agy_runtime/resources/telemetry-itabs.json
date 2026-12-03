@@ -1,0 +1,26 @@
+[
+  {
+    "itab": "0xd9bd3d0",
+    "concrete": "telemetryinterface.CompositeTelemetryClient",
+    "element_type": "0xd59c878",
+    "interface": "trajectorystore.StepTelemetryRecorder"
+  },
+  {
+    "itab": "0xda34fc8",
+    "concrete": "telemetryinterface.CompositeTelemetryClient",
+    "element_type": "0xd59c878",
+    "interface": "sharedenv.ProductTelemetry"
+  },
+  {
+    "itab": "0xda41790",
+    "concrete": "telemetry.Client",
+    "element_type": "0xd493550",
+    "interface": "telemetryinterface.Client"
+  },
+  {
+    "itab": "0xda41950",
+    "concrete": "telemetryinterface.CompositeTelemetryClient",
+    "element_type": "0xd59c878",
+    "interface": "telemetryinterface.Client"
+  }
+]

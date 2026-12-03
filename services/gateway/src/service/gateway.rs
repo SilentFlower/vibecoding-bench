@@ -5444,6 +5444,9 @@ fn count_tokens_app_error_response(err: AppError) -> Response {
         AppError::Conflict(message) => {
             anthropic_error_response(StatusCode::CONFLICT, "api_error", &message)
         }
+        error @ AppError::AgyTuiSession { .. } => {
+            anthropic_error_response(StatusCode::CONFLICT, "api_error", &error.to_string())
+        }
         AppError::AgyInput { message, .. } => {
             anthropic_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", message)
         }

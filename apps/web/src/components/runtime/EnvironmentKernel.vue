@@ -16,12 +16,16 @@ const loading = ref(false);
 const applying = ref(false);
 const kernelPath = computed(() => `/environments/${props.environment.environment_id}/agy-kernel`);
 const loaded = computed(() => props.environment.agy_runtime?.loaded_kernel);
-/** 可选内核：平台内置、未登记的现选值（待核对）与宿主机已准备的候选，均显示摘要前 12 位。 */
+/** 标示候选的内核和执行版本，实际切换继续提交完整登记摘要。 */
 const kernelOptions = computed<ChoiceOption[]>(() => {
   const observed = catalog.value;
   if (!observed) return [];
   const pending = observed.kernel && !observed.candidates.includes(observed.kernel) ? [{ value: observed.kernel, label: `${observed.kernel.slice(0, 12)}（待核对）` }] : [];
-  return [{ value: '', label: '平台内置' }, ...pending, ...observed.candidates.map(item => ({ value: item, label: item.slice(0, 12) }))];
+  return [{ value: '', label: '平台内置' }, ...pending, ...observed.candidates.map(item => {
+    const identity = observed.candidate_implementations?.[item];
+    const kernel = identity?.backend === 'agy_tui' ? '内核 2' : '内核 1';
+    return { value: item, label: identity ? [kernel, identity.source_version, item.slice(0, 12)].join(' · ') : item.slice(0, 12) };
+  })];
 });
 const toolPolicyPath = computed(() => `/environments/${props.environment.environment_id}/agy-tool-continuation`);
 const toolPolicy = ref<AgyToolContinuationPolicy>();

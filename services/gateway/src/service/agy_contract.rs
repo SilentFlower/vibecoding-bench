@@ -9,6 +9,17 @@ use crate::service::runtime_transport::PreparedRequest;
 /// 固定原版执行体身份，适配资源与业务来源分别记录。
 pub const AGY_SOURCE_SHA256: &str =
     "39816d49d5ab92229952987225c23ea3fed7580699dcb4a444e0388e0ac1ce43";
+pub(crate) const AGY_CANDIDATE_SHA256: &str =
+    "f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48";
+
+/// 根据已核验发送器摘要读取固定版本。@param digest 执行体摘要。@return 支持的版本。
+pub(super) fn source_version(digest: &str) -> Option<&'static str> {
+    match digest {
+        AGY_SOURCE_SHA256 => Some("1.5.9"),
+        AGY_CANDIDATE_SHA256 => Some("1.5.20"),
+        _ => None,
+    }
+}
 
 /// 公共生成请求共用的原生执行预算。
 pub(super) const AGY_REQUEST_SECONDS: i64 = 240;
@@ -154,13 +165,55 @@ pub struct AgySenderConfig {
     pub max_workers: usize,
     /// 显式零沿现有资源策略表示无限，正数为sender实际限额。
     pub memory_mib: u64,
+    /// 宿主在账号内配置的只读 TUI 候选目录。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tui_catalog: Option<String>,
+    /// V2 实际加载的登记摘要。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_revision: Option<String>,
+    /// 已登记的交互后端。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
 }
 
 impl AgySenderConfig {
+    /// 判断是否选择 V2 交互协议。@return V2 时为真。
+    pub(super) fn is_tui(&self) -> bool {
+        self.protocol_version == 2
+    }
+
+    /// 返回已核对的监督器后端。@return 私有后端名。
+    pub(super) fn backend(&self) -> &'static str {
+        if self.is_tui() { "agy_tui" } else { "agy" }
+    }
+
     /// 核对固定协议与受控绝对路径。@return 配置校验结果。
     pub fn validate(&self) -> Result<(), AppError> {
-        if self.protocol_version != 1
-            || self.source_sha256 != AGY_SOURCE_SHA256
+        let registered = match self.source_sha256.as_str() {
+            AGY_SOURCE_SHA256 => self.protocol_version == 1,
+            AGY_CANDIDATE_SHA256 => {
+                // 新版只沿已登记内核加载，并绑定同一摘要的独立工作根。
+                self.binary_path == "/usr/local/bin/agy-1.5.20"
+                    && self
+                        .module_root
+                        .strip_prefix("/run/v3/agy-kernels/")
+                        .is_some_and(|id| {
+                            id.len() == 64
+                                && id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                                && self.work_root.strip_prefix("/native/agy/kernels/") == Some(id)
+                                && match self.protocol_version {
+                                    1 => true,
+                                    2 => self.backend.as_deref() == Some("agy_tui")
+                                        && self.adapter_revision.as_deref() == Some(id),
+                                    _ => false,
+                                }
+                        })
+            }
+            _ => false,
+        };
+        if !registered
+            || (!self.is_tui() && (self.backend.is_some() || self.adapter_revision.is_some()))
+            || self.tui_catalog.as_deref().is_some_and(|path| !self.is_tui() || !Path::new(path).is_absolute())
             || self.max_workers == 0
             || self.max_workers > 64
             || [&self.module_root, &self.binary_path, &self.work_root]

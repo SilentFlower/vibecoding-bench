@@ -5,12 +5,53 @@ use std::path::PathBuf;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use claude_code_gateway::service::agy_contract::{
-    AGY_SOURCE_SHA256, AgyAccessSnapshot, AgySubmission,
+    AGY_SOURCE_SHA256, AgyAccessSnapshot, AgySenderConfig, AgySubmission,
 };
 use claude_code_gateway::service::runtime_transport::sender_router;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
+
+/// 核对 1.5.20 只能使用成对的内核登记和工作目录。@return 无。
+#[test]
+fn candidate_requires_the_same_registered_kernel_in_both_paths() {
+    let id = "a".repeat(64);
+    let candidate = AgySenderConfig {
+        protocol_version: 1,
+        source_sha256: "f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48".into(),
+        binary_path: "/usr/local/bin/agy-1.5.20".into(),
+        module_root: format!("/run/v3/agy-kernels/{id}"),
+        work_root: format!("/native/agy/kernels/{id}"),
+        max_workers: 1,
+        memory_mib: 768,
+        tui_catalog: None,
+        adapter_revision: None,
+        backend: None,
+    };
+    assert!(candidate.validate().is_ok());
+    for (module_root, work_root, binary_path) in [
+        ("/opt/v3/python", candidate.work_root.as_str(), candidate.binary_path.as_str()),
+        (candidate.module_root.as_str(), "/native/agy", candidate.binary_path.as_str()),
+        (candidate.module_root.as_str(), candidate.work_root.as_str(), "/usr/local/bin/agy-1.5.9"),
+    ] {
+        let mismatch = AgySenderConfig {
+            module_root: module_root.into(),
+            work_root: work_root.into(),
+            binary_path: binary_path.into(),
+            ..candidate.clone()
+        };
+        assert!(mismatch.validate().is_err());
+    }
+    let mut tui = AgySenderConfig {
+        protocol_version: 2,
+        backend: Some("agy_tui".into()),
+        adapter_revision: Some(id),
+        ..candidate
+    };
+    assert!(tui.validate().is_ok());
+    tui.adapter_revision = Some("b".repeat(64));
+    assert!(tui.validate().is_err());
+}
 
 /// 创建单账号配置和受信提交。@return 配置路径、独立工作根与原请求。
 fn fixture() -> (PathBuf, PathBuf, Value) {

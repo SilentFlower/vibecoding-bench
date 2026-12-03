@@ -32,7 +32,10 @@ sys.path.insert(0, str(source_path(REPO, "orchestrator")))
 from resource_budget import account_limits, default_account_memory, isolated_account_limits
 from tui_capacity import tui_process_override
 from native_sender import prewarm_account_id, stage_asset
-from agy_auth import auth_asset_identity, stage_auth_asset
+from agy_auth import (
+    CANDIDATE_BACKENDS, CANDIDATE_LABEL, CANDIDATE_VERSION, auth_asset_identity, native_candidate_asset_identity,
+    stage_auth_asset, stage_native_candidate,
+)
 from cpu_resources import default_cpu_limits
 from cli_telemetry_policy import cli_telemetry_mode
 from platform_version import read_version
@@ -103,6 +106,7 @@ def inspect_images(values: dict) -> dict:
         raise ValueError("配置批次与清单不一致")
     values["V3_RELEASE"] = manifest["release"]
     agy_asset = auth_asset_identity(manifest.get('agy_auth'))
+    candidate = native_candidate_asset_identity(manifest.get('agy_native_candidate'), builtin=manifest.get('agy_auth'))
     for role in ("control", "account"):
         name = values[f"V3_{role.upper()}_IMAGE"]
         if name.endswith(":latest") or ":v3-" not in name:
@@ -122,6 +126,8 @@ def inspect_images(values: dict) -> dict:
             if role == 'account' and any(labels.get(key) != agy_asset['sha256'] for key in
                     ('vibebench.agy-auth-source-sha256', 'vibebench.agy-runtime-source-sha256')):
                 raise ValueError('账号镜像AGY制品身份与清单不符')
+        if role == 'account' and candidate is not None and labels.get(CANDIDATE_LABEL) != CANDIDATE_BACKENDS:
+            raise ValueError('账号镜像缺少固定 AGY 1.5.20 候选执行能力')
         if manifest["layout_version"] == 2 and labels.get("vibebench.isolation-version") != "2":
             raise ValueError("联合镜像缺少三角色隔离能力")
         if manifest.get('credential_ownership_protocol') == 1 and labels.get('vibebench.credential-ownership-protocol') != '1':
@@ -526,12 +532,14 @@ def _build_source_digests(snapshot: Path) -> tuple[str, str]:
     return source.hexdigest(), library.hexdigest()
 
 
-def build(release: str, manifest_path: Path, *, prebuilt: bool = True) -> None:
+def build(release: str, manifest_path: Path, *, prebuilt: bool = True,
+          agy_candidate_version: str | None = None) -> None:
     """构建两个最终镜像，完成后生成可核对的联合清单。
 
     :param release: 仅用于 v3 的唯一批次名
     :param manifest_path: 新清单路径
     :param prebuilt: 从当次源码快照先导出编译产物，再封装两个镜像。
+    :param agy_candidate_version: 可选的 AGY 双内核配套版本。
     :return: None
     """
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", release):
@@ -563,6 +571,13 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True) -> None:
         version_file.write_text(json.dumps({'version': platform_version}) + '\n')
         native_runtime = stage_asset(snapshot / "native-runtime/ccrb-runtime")
         agy_auth = stage_auth_asset(snapshot / 'agy-auth')
+        candidate = stage_native_candidate(snapshot / 'agy-native-candidate', agy_candidate_version, builtin=agy_auth)
+        registration = version_file.parent / 'agy-registration'
+        registration.mkdir()
+        if candidate:
+            from agy_artifact import prepare_registration
+
+            prepare_registration(REPO, registration)
         restore_upstream_checkout_bytes(snapshot)
         # 与独立热核共用生成器；账号镜像随身携带同批运行件，节点离线也能恢复。
         from build_tui_kernel import build as build_tui_kernel
@@ -607,6 +622,8 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True) -> None:
                 "--build-arg", f"V3_RELEASE={release}", "--build-arg", f"V3_PARENT_REV={parent}",
                 "--build-arg", f"V3_GATEWAY_REV={gateway}",
                 "--build-arg", f"V3_AGY_AUTH_SHA256={agy_auth['sha256']}",
+                "--build-arg", f"V3_AGY_NATIVE_CANDIDATE_SHA256={candidate['sha256'] if candidate else ''}",
+                "--build-arg", f"V3_AGY_NATIVE_CANDIDATE_BACKENDS={CANDIDATE_BACKENDS if candidate else ''}",
                 "-t", reference, str(snapshot))
             print(json.dumps({'event': 'flower2api-build-role', 'role': role,
                 'seconds': round(time.monotonic() - started, 3)}, ensure_ascii=False), flush=True)
@@ -627,7 +644,8 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True) -> None:
     with manifest_path.open("x") as output:
         json.dump({"schema": 3, "bridge_protocol": 1, "credential_ownership_protocol": 1, "system_update_protocol": 1, "layout_version": 2, "default_cli_version": "2.1.293",
             "release": release, "parent_revision": parent, "gateway_revision": gateway,
-            "dirty_worktree": dirty, "source_content_sha256": source_hash, "native_runtime": native_runtime, "agy_auth": agy_auth, "images": images}, output, indent=2)
+            "dirty_worktree": dirty, "source_content_sha256": source_hash, "native_runtime": native_runtime, "agy_auth": agy_auth,
+            **({'agy_native_candidate': candidate} if candidate else {}), "images": images}, output, indent=2)
         output.write("\n")
     print(json.dumps({'event': 'flower2api-build-complete', 'prebuilt': prebuilt,
         'revision': parent, 'source_content_sha256': source_hash,
@@ -1307,6 +1325,7 @@ def main() -> None:
     parser.add_argument("action", choices=("build", "publish", "pull", "load", "check", "up", "status", "stop", "backup", "verify-backup", "storage", "import-offline", "stage-agy-kernel"))
     parser.add_argument("--env", type=Path)
     parser.add_argument("--release")
+    parser.add_argument('--agy-candidate-version', choices=(CANDIDATE_VERSION,), help='安装可供 AGY V1、V2 选择的官方执行体')
     parser.add_argument("--manifest", type=Path)
     parser.add_argument('--prebuilt', action=argparse.BooleanOptionalAction, default=True,
         help='默认先编译同源前端和二进制，再封装镜像；使用 --no-prebuilt 切回普通构建')
@@ -1321,7 +1340,8 @@ def main() -> None:
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
     if args.action == "build":
-        build(args.release or uuid.uuid4().hex, args.manifest or REPO / "releases" / "v3.json", prebuilt=args.prebuilt)
+        build(args.release or uuid.uuid4().hex, args.manifest or REPO / "releases" / "v3.json",
+              prebuilt=args.prebuilt, agy_candidate_version=args.agy_candidate_version)
         return
     if args.action in ("publish", "pull", "load"):
         if not args.manifest:

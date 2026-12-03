@@ -74,6 +74,9 @@ COPY --from=frontend /source/cc2api/web/dist/ /web/dist/
 COPY --from=frontend /terminal/xterm/ /terminal/xterm/
 COPY --from=frontend /terminal/fit/ /terminal/fit/
 
+FROM scratch AS agy-registration
+COPY runtime-build/agy-registration/ /opt/v3/agy-registration/
+
 FROM python:3.12-slim-bookworm AS control
 RUN apt-get update && apt-get install -y --no-install-recommends tini ca-certificates openssl openssh-client sshpass \
     && rm -rf /var/lib/apt/lists/*
@@ -136,6 +139,8 @@ ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/v3-control"]
 FROM python:3.12-slim-bookworm AS account
 ARG HEV_VERSION=2.15.0
 ARG V3_AGY_AUTH_SHA256=""
+ARG V3_AGY_NATIVE_CANDIDATE_SHA256=""
+ARG V3_AGY_NATIVE_CANDIDATE_BACKENDS=""
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential pkg-config git curl wget unzip \
@@ -155,6 +160,15 @@ RUN if [ -n "$V3_AGY_AUTH_SHA256" ]; then \
       && echo "$V3_AGY_AUTH_SHA256  /usr/local/bin/agy-1.5.9" | sha256sum -c - \
       && chmod 755 /usr/local/bin/agy-1.5.9; \
     else test -f /usr/local/bin/agy-auth-unavailable; fi
+COPY agy-native-candidate/ /usr/local/bin/
+RUN case "$V3_AGY_NATIVE_CANDIDATE_SHA256:$V3_AGY_NATIVE_CANDIDATE_BACKENDS" in \
+      :) test -f /usr/local/bin/agy-native-candidate-unavailable ;; \
+      f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48:agy,agy_tui) \
+        test "$(stat -c %s /usr/local/bin/agy-1.5.20)" = 281662176 \
+        && echo "$V3_AGY_NATIVE_CANDIDATE_SHA256  /usr/local/bin/agy-1.5.20" | sha256sum -c - \
+        && chmod 755 /usr/local/bin/agy-1.5.20 ;; \
+      *) exit 1 ;; \
+    esac
 RUN python3 -m venv /opt/mitm && /opt/mitm/bin/pip install --no-cache-dir mitmproxy==11.1.3
 ENV PATH="/opt/mitm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 RUN case "$(uname -m)" in x86_64) arch=x86_64;; aarch64) arch=arm64;; *) exit 1;; esac \
@@ -196,6 +210,12 @@ COPY orchestrator/process_metrics.py /usr/local/bin/process_metrics.py
 COPY orchestrator/process_metrics.py /usr/local/bin/v3-process-metrics
 COPY --from=compiled-artifacts /out/account-sender /usr/local/bin/account-sender
 COPY --from=agy-runtime-build /opt/v3/python/ /opt/v3/python/
+COPY --from=agy-registration /opt/v3/agy-registration/ /opt/v3/agy-registration/
+COPY images/v3/agy-tui-requirements.txt /tmp/agy-tui-requirements.txt
+RUN if [ -n "$V3_AGY_NATIVE_CANDIDATE_BACKENDS" ]; then \
+      python3 -m pip install --no-cache-dir --no-deps --only-binary=:all: --require-hashes \
+        --target /opt/v3/python -r /tmp/agy-tui-requirements.txt; \
+    fi && rm /tmp/agy-tui-requirements.txt
 COPY --from=tls-observer-build /opt/ccrb-tls-observer/ /opt/ccrb-tls-observer/
 COPY --from=criu-build /opt/ccrb-criu/ /opt/ccrb-criu/
 # iproute2已有libbpf运行依赖；在镜像内验证真实动态库，避免重复刷新整层系统依赖。
@@ -215,6 +235,7 @@ ARG V3_GATEWAY_REV
 LABEL vibebench.product="v3" vibebench.role="account" vibebench.release=$V3_RELEASE \
     vibebench.agy-runtime-protocol="1" vibebench.agy-runtime-source-sha256=$V3_AGY_AUTH_SHA256 \
     vibebench.agy-tool-continuation-protocol="1" \
+    vibebench.agy-runtime-1520-candidates=$V3_AGY_NATIVE_CANDIDATE_BACKENDS \
     vibebench.agy-generation-seconds="240" \
     vibebench.account-platforms="1" vibebench.agy-auth-source-sha256=$V3_AGY_AUTH_SHA256 \
     vibebench.tui-sender-protocol="1" \

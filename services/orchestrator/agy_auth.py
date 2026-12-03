@@ -23,6 +23,13 @@ from runtime_files import atomic_json, directory_fd
 SOURCE_SHA256 = '39816d49d5ab92229952987225c23ea3fed7580699dcb4a444e0388e0ac1ce43'
 SOURCE_BYTES = 265700040
 BINARY = '/usr/local/bin/agy-1.5.9'
+CANDIDATE_VERSION = '1.5.20'
+CANDIDATE_BYTES = 281662176
+CANDIDATE_SHA256 = 'f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48'
+CANDIDATE_BINARY = '/usr/local/bin/agy-1.5.20'
+CANDIDATE_LABEL = 'vibebench.agy-runtime-1520-candidates'
+TUI_BACKEND = 'agy_tui'
+CANDIDATE_BACKENDS = 'agy,' + TUI_BACKEND
 TOKEN_PATH = Path('.gemini/antigravity-cli/antigravity-oauth-token')
 TTL_SECONDS = 1800
 
@@ -53,6 +60,49 @@ def require_auth_asset(value: dict | None) -> dict:
     return identity
 
 
+def native_candidate_asset_identity(value: dict | None, *, builtin: dict | None) -> dict | None:
+    """核对候选清单。@param value 候选身份。@param builtin 原授权身份。@return 已核验候选或空值。"""
+    if value is None:
+        return None
+    require_auth_asset(builtin)
+    expected = {'available': True, 'source_version': CANDIDATE_VERSION,
+                'bytes': CANDIDATE_BYTES, 'sha256': CANDIDATE_SHA256}
+    if (not isinstance(value, dict) or type(value.get('bytes')) is not int
+            or value.get('available') is not True or value != expected):
+        raise ValueError('AGY 1.5.20 候选制品身份不匹配')
+    return expected
+
+
+def _stage_executable(source: str, target: Path, size: int, sha256: str, description: str) -> None:
+    """复制并核对冻结输入。@param source 输入。@param target 快照文件。@param size 长度。@param sha256 摘要。@param description 诊断名称。@return 无。"""
+    shutil.copyfile(source, target)
+    with target.open('rb') as stream:
+        valid = target.stat().st_size == size and hashlib.file_digest(stream, 'sha256').hexdigest() == sha256
+    if not valid:
+        target.unlink()
+        raise ValueError(f'AGY {description}身份不匹配')
+    target.chmod(0o755)
+
+
+def stage_native_candidate(destination: Path, version: str | None, *, builtin: dict) -> dict | None:
+    """装配两个已选内核共用的官方执行体。@param destination 快照目录。@param version 候选版本。@param builtin 已装配授权身份。@return 候选清单或空。"""
+    destination.mkdir(mode=0o700)
+    if version is None:
+        (destination / 'agy-native-candidate-unavailable').touch(mode=0o600)
+        return None
+    if version != CANDIDATE_VERSION:
+        raise ValueError('AGY V1 候选版本无效')
+    value = native_candidate_asset_identity(
+        {'available': True, 'source_version': version, 'bytes': CANDIDATE_BYTES, 'sha256': CANDIDATE_SHA256},
+        builtin=builtin)
+    source = os.environ.get('V3_AGY_NATIVE_CANDIDATE_ASSET')
+    if not source:
+        raise ValueError('请设置 V3_AGY_NATIVE_CANDIDATE_ASSET 提供官方 1.5.20 执行体')
+    _stage_executable(source, destination / Path(CANDIDATE_BINARY).name, CANDIDATE_BYTES,
+                      CANDIDATE_SHA256, '1.5.20 候选执行体')
+    return value
+
+
 def stage_auth_asset(destination: Path, source: str | None = None) -> dict:
     """冻结可选原生授权制品。@param destination 本次快照目录。@param source 私有固定原版。@return 已核验能力记录。"""
     destination.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -60,14 +110,7 @@ def stage_auth_asset(destination: Path, source: str | None = None) -> dict:
     if not source:
         (destination / 'agy-auth-unavailable').touch(mode=0o600)
         return {'available': False, 'source_version': '1.5.9', 'sha256': ''}
-    target = destination / 'agy-1.5.9'
-    shutil.copyfile(source, target)
-    with target.open('rb') as stream:
-        valid = target.stat().st_size == SOURCE_BYTES and hashlib.file_digest(stream, 'sha256').hexdigest() == SOURCE_SHA256
-    if not valid:
-        target.unlink()
-        raise ValueError('AGY 原版授权制品身份不匹配')
-    target.chmod(0o755)
+    _stage_executable(source, destination / Path(BINARY).name, SOURCE_BYTES, SOURCE_SHA256, '原版授权制品')
     return {'available': True, 'source_version': '1.5.9', 'sha256': SOURCE_SHA256, 'bytes': SOURCE_BYTES}
 
 

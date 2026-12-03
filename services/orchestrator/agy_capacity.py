@@ -7,6 +7,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 from docker.errors import DockerException
 
 from account_isolation import ROLE_COLUMNS, role_container
+from agy_auth import TUI_BACKEND
 from agy_environment import lookup
 from native_criu_policy import restore_policy
 from resource_budget import agy_worker_limits, default_account_memory, sender_pid_limit
@@ -135,6 +136,9 @@ def _apply(runtime, row, target):
     desired['sender']['PidsLimit'] = sender_pid_limit(target, agy=True)
     if before['network'] != desired['network']:
         raise CapacityError('capacity_changed')
+    if live and original.get('backend') == TUI_BACKEND:
+        # 交互会话的物理额度在监督器启动时固定。停机后沿既有角色更新事务调整。
+        return target == original['max_workers'] and before == desired
     status = _sender(row, config['binding']) if live else None
     memory_before = before['sender']['Memory'] // MIB
 
@@ -223,6 +227,9 @@ def change_capacity(runtime, account_id: int, operation_id: str, before: int, ta
             _budget(target, json.loads(row['fingerprint_json']))
         if not _ready_row(row):
             return
+        if phase == 'prepare' and row['state'] == 'ready' and target != before:
+            if runtime.read_sender_configuration(row)['agy'].get('backend') == TUI_BACKEND:
+                raise CapacityError('capacity_busy')
         if receipt and receipt['operation_id'] != operation_id:
             previous = _gateway(runtime, account_id, receipt['operation_id'])
             if previous['capacity_edit_active']:

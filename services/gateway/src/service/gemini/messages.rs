@@ -399,13 +399,19 @@ fn agent_summary(contents: &[Value]) -> Option<String> {
     ))
 }
 
-fn usage(source: &Value) -> Value {
+pub(super) const ARCHIVE_OUTPUT_TOKENS: &str = "agy_archive_output_tokens";
+
+fn usage(frame: &Value) -> Value {
+    let source = &frame["usageMetadata"];
     let count = |field: &str| source[field].as_u64().unwrap_or(0);
     let cached = count("cachedContentTokenCount");
+    let output = frame[ARCHIVE_OUTPUT_TOKENS].as_u64().unwrap_or_else(|| {
+        count("candidatesTokenCount").saturating_add(count("thoughtsTokenCount"))
+    });
     json!({
         "input_tokens": count("promptTokenCount").saturating_sub(cached),
         "cache_read_input_tokens": cached,
-        "output_tokens": count("candidatesTokenCount").saturating_add(count("thoughtsTokenCount")),
+        "output_tokens": output,
     })
 }
 
@@ -511,17 +517,27 @@ pub(super) fn json_response(output: &Value, model: &str) -> Response {
     Json(json!({
         "id": message_id(), "type": "message", "role": "assistant", "model": model,
         "stop_reason": stop_reason(reason, used_tool), "stop_sequence": null,
-        "content": content, "usage": usage(&output["usageMetadata"]),
+        "content": content, "usage": usage(output),
     }))
     .into_response()
 }
 
-/// 输出 Messages 入口的协议错误。@param status HTTP 状态。@param message 脱敏文案。@return 错误 JSON。
-pub(super) fn error_response(status: StatusCode, message: &str) -> Response {
-    (status, Json(error_payload(status, message))).into_response()
+/// 输出 Messages 入口的协议错误。@param error 已分类错误。@return 错误 JSON。
+pub(super) fn error_response(error: AppError) -> Response {
+    let (status, body) = error_payload(error);
+    (status, Json(body)).into_response()
 }
 
-fn error_payload(status: StatusCode, message: &str) -> Value {
+fn error_payload(error: AppError) -> (StatusCode, Value) {
+    let code = match &error {
+        AppError::AgyTuiSession { reason, .. } => Some(*reason),
+        AppError::AgyInput { reason, .. } if *reason == super::AGY_TUI_CALLER_TOOLS_UNSUPPORTED => {
+            Some(*reason)
+        }
+        _ => None,
+    };
+    let (status, body) = super::gemini_error_body(error);
+    let message = body["error"]["message"].as_str().unwrap_or("AGY 请求失败");
     let kind = match status {
         StatusCode::BAD_REQUEST => "invalid_request_error",
         StatusCode::UNAUTHORIZED => "authentication_error",
@@ -531,7 +547,11 @@ fn error_payload(status: StatusCode, message: &str) -> Value {
         StatusCode::SERVICE_UNAVAILABLE => "overloaded_error",
         _ => "api_error",
     };
-    json!({"type": "error", "error": {"type": kind, "message": message}})
+    let mut payload = json!({"type": "error", "error": {"type": kind, "message": message}});
+    if let Some(code) = code {
+        payload["error"]["code"] = json!(code);
+    }
+    (status, payload)
 }
 
 fn event(buffer: &mut String, name: &str, value: Value) {
@@ -634,8 +654,8 @@ impl MessageStream {
     }
 
     fn push(&mut self, frame: Value, output: &mut String) {
-        if frame["usageMetadata"].is_object() {
-            self.usage = usage(&frame["usageMetadata"]);
+        if frame["usageMetadata"].is_object() || frame[ARCHIVE_OUTPUT_TOKENS].is_u64() {
+            self.usage = usage(&frame);
         }
         if !self.started {
             self.started = true;
@@ -737,11 +757,7 @@ pub(super) fn stream_response(
                 Some(Ok(frame)) if !state.failed => state.push(frame, &mut output),
                 Some(Err(error)) if !state.failed => {
                     state.failed = true;
-                    let (status, body) = super::gemini_error_body(error);
-                    let message = body["error"]["message"]
-                        .as_str()
-                        .unwrap_or("AGY 原生响应失败");
-                    event(&mut output, "error", error_payload(status, message));
+                    event(&mut output, "error", error_payload(error).1);
                 }
                 None if state.started && !state.failed => state.finish(&mut output),
                 _ => {}
@@ -761,8 +777,8 @@ pub(super) fn stream_response(
 #[cfg(test)]
 mod tests {
     use super::{
-        agent_summary_response, json_response, response_text, stream_response,
-        system_reminder_target, thinking_tier,
+        ARCHIVE_OUTPUT_TOKENS, agent_summary_response, json_response, response_text,
+        stream_response, system_reminder_target, thinking_tier, usage,
     };
     use crate::error::AppError;
     use crate::service::agent_summary::{AGENT_SUMMARY_EXAMPLES, AGENT_SUMMARY_HEADER};
@@ -773,6 +789,22 @@ mod tests {
 
     fn convert_request(request: &Value) -> Result<Value, AppError> {
         super::convert_request(request).map(|converted| converted.body)
+    }
+
+    /// Messages 可使用档案的合计输出，标准帧仍分别读取正文和思考计数。@return 无。
+    #[test]
+    fn usage_accepts_verified_archive_output() {
+        let projected = json!({
+            "usageMetadata":{"promptTokenCount":57,"cachedContentTokenCount":7},
+            (ARCHIVE_OUTPUT_TOKENS): 33,
+        });
+        let source = json!({
+            "usageMetadata":{"promptTokenCount":57,"cachedContentTokenCount":7,
+                             "candidatesTokenCount":14,"thoughtsTokenCount":19},
+        });
+        let expected = json!({"input_tokens":50,"cache_read_input_tokens":7,"output_tokens":33});
+        assert_eq!(usage(&projected), expected);
+        assert_eq!(usage(&source), expected);
     }
 
     #[tokio::test]

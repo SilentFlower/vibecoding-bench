@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use crate::error::AppError;
 use crate::service::agy_contract::{
-    AgyOperation, AgySubmission, AgyToolCompletion, AgyWarmPreparation,
+    AGY_SOURCE_SHA256, AgyOperation, AgySubmission, AgyToolCompletion, AgyWarmPreparation,
 };
 use crate::service::runtime_transport::{SenderConfig, now_ms, read_config};
 
@@ -50,6 +50,7 @@ struct Controller {
     requests: Mutex<HashMap<String, Subscriber>>,
     active: Mutex<HashSet<String>>,
     closed: AtomicBool,
+    tool_handoff: AtomicBool,
     byte_budget: Arc<Semaphore>,
 }
 
@@ -392,17 +393,35 @@ impl AgyPool {
         fs::create_dir(&generation_root).map_err(|_| unavailable())?;
         fs::set_permissions(&generation_root, fs::Permissions::from_mode(0o700))
             .map_err(|_| unavailable())?;
+        let session_root = if native.is_tui() {
+            // 管理停机可以清理派生进程，待核对会话仍须保存原作业归属。
+            Path::new("/native/agy-tui-sessions")
+                .join(native.adapter_revision.as_deref().ok_or_else(unavailable)?)
+        } else {
+            root.join("sessions")
+        };
         let path = generation_root.join("supervisor.json");
         write_private(
             &path,
             &json!({"account_id":config.binding.account_id,"environment_id":config.binding.environment_id,
             "environment_generation":config.binding.generation,"binary_path":native.binary_path,
+            "source_sha256":native.source_sha256,"session_root":session_root,
+            "tui_catalog":native.tui_catalog,"adapter_revision":native.adapter_revision,
             "work_root":generation_root.join("state"),"max_workers":native.max_workers,"memory_mib":native.memory_mib,
             "restore_allowed":restore_allowed(config_path)?,
             "proxy_url":config.proxy_url,"capture_enabled":false,"capture_root":"/flows/api/agy-prepared"}),
         )?;
         let mut child = Command::new("python3")
-            .args(["-P", "-m", "agy_runtime.supervisor", "--config"])
+            .args([
+                "-P",
+                "-m",
+                if native.is_tui() {
+                    "agy_runtime.tui_supervisor"
+                } else {
+                    "agy_runtime.supervisor"
+                },
+                "--config",
+            ])
             .arg(&path)
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
@@ -436,6 +455,7 @@ impl AgyPool {
             requests: Mutex::new(HashMap::new()),
             active: Mutex::new(HashSet::new()),
             closed: AtomicBool::new(false),
+            tool_handoff: AtomicBool::new(false),
             byte_budget: Arc::new(Semaphore::new(64 * 1024)),
         });
         let (ready_sender, ready_receiver) = oneshot::channel();
@@ -443,6 +463,12 @@ impl AgyPool {
         let account_id = config.binding.account_id;
         let environment_id = config.binding.environment_id.clone();
         let generation = config.binding.generation;
+        let source = native.source_sha256.clone();
+        let backend = native.backend();
+        let protocol_version = native.protocol_version;
+        let expected_revision = native.adapter_revision.clone();
+        let tui = native.is_tui();
+        let tui_catalog = native.tui_catalog.is_some();
         tokio::spawn(async move {
             let mut output = BufReader::new(output);
             let mut ready = Some(ready_sender);
@@ -453,8 +479,23 @@ impl AgyPool {
                 let Some(controller) = weak.upgrade() else {
                     break;
                 };
-                let Ok(event) = serde_json::from_slice::<Value>(&line) else {
+                let Ok(mut event) = serde_json::from_slice::<Value>(&line) else {
                     break;
+                };
+                let observed_source = event["source_sha256"].as_str();
+                // V2 在每条回执上自证来源，V1 的监督器就绪事件沿用自己的版本字段。
+                let identity_matches = if tui {
+                    observed_source == Some(source.as_str())
+                        && event["backend"] == backend
+                        && event["protocol_version"] == protocol_version
+                        && tui_reply_revision_matches(&event, expected_revision.as_deref(), tui_catalog)
+                } else {
+                    observed_source.is_none_or(|observed| observed == source)
+                        && (event["type"] != "supervisor_ready"
+                            || source == AGY_SOURCE_SHA256
+                            || event["runtime_source_sha256"].as_str() == Some(source.as_str()))
+                        && (event["type"] != "native_event" || source == AGY_SOURCE_SHA256
+                            || observed_source == Some(source.as_str()))
                 };
                 if line.len() > 64 * 1024 * 1024
                     || event["protocol"] != "agy-account-supervisor"
@@ -462,11 +503,21 @@ impl AgyPool {
                     || event["account_id"].as_i64() != Some(account_id)
                     || event["environment_id"].as_str() != Some(environment_id.as_str())
                     || event["environment_generation"].as_u64() != Some(generation)
+                    || !identity_matches
                 {
                     break;
                 }
+                // 只有通过账号、环境和执行体验证的回执才携带发送器确认的身份。
+                if observed_source.is_some() {
+                    event["backend"] = json!(backend);
+                    event["protocol_version"] = json!(protocol_version);
+                }
                 if event["type"] == "supervisor_ready" {
                     if let Some(sender) = ready.take() {
+                        controller.tool_handoff.store(
+                            backend == "agy_tui" && event["tui_tool_handoff"] == true,
+                            Ordering::Release,
+                        );
                         let _ = sender.send(());
                     }
                 } else if controller.dispatch(event, line.len()).await.is_err() {
@@ -486,7 +537,7 @@ impl AgyPool {
         Ok(controller)
     }
 
-    /// 发送独立AGY请求并交付原生私有事件流。@param config 原账号配置。@param config_path 私有配置入口。@param submission 已准入信封。@param deadline 原单调截止。@param operation 冻结的操作。@return 私有NDJSON响应。
+    /// 发送独立AGY请求并交付原生私有事件流。@param config 原账号配置。@param config_path 私有配置入口。@param submission 已准入信封。@param deadline 原单调截止。@param operation 冻结的操作。@param session 已按客户隔离的会话键。@param previous_tool_attempt 原工具等待尝试。@param project_text 是否转发已归属的 TUI 正文。@return 私有NDJSON响应。
     pub(super) async fn submit(
         &self,
         config: &SenderConfig,
@@ -494,6 +545,9 @@ impl AgyPool {
         submission: AgySubmission,
         deadline: Instant,
         operation: AgyOperation,
+        session: Option<&str>,
+        previous_tool_attempt: Option<(&str, Option<&str>)>,
+        project_text: bool,
     ) -> Result<Response, AppError> {
         submission.validate(now_ms())?;
         let mut value = json!({"schema_version":1,"type":operation.supervisor_command(),
@@ -502,6 +556,18 @@ impl AgyPool {
             "api_token_id":submission.api_token_id,"credential_snapshot":submission.credential_snapshot,
             "model":submission.model,"native_model":submission.native_model,"body":submission.body,
             "deadline_unix_ms":submission.request.deadline_unix_ms,"capture_enabled":submission.capture_enabled});
+        if let Some(session) = session {
+            value["client_session"] = json!(session);
+        }
+        if let Some((previous, revision)) = previous_tool_attempt {
+            value["previous_tool_attempt"] = json!(previous);
+            if let Some(revision) = revision {
+                value["previous_tool_revision"] = json!(revision);
+            }
+        }
+        if project_text {
+            value["tui_projection"] = Value::Bool(true);
+        }
         if !submission.system_prompt_policy.is_disabled() {
             value["system_prompt_policy"] = serde_json::to_value(&submission.system_prompt_policy)
                 .map_err(|_| unavailable())?;
@@ -556,6 +622,10 @@ impl AgyPool {
         let controller = timeout_at(deadline, self.controller(config, config_path))
             .await
             .map_err(|_| unavailable())??;
+        // 只向已声明工具交接能力的原进程传递前一尝试。
+        if value.get("previous_tool_attempt").is_some() && !controller.tool_handoff.load(Ordering::Acquire) {
+            return Err(unavailable());
+        }
         let (sender, receiver) = mpsc::channel(16);
         {
             let mut requests = controller.requests.lock().await;
@@ -624,7 +694,11 @@ impl AgyPool {
         let _change = self.capacity_lock.lock().await;
         let config = read_config(config_path)?;
         authorize(&config)?;
-        let target = config.agy.as_ref().ok_or_else(unavailable)?.max_workers;
+        let selected = config.agy.as_ref().ok_or_else(unavailable)?;
+        if selected.is_tui() {
+            return Err(AppError::Conflict("AGY V2 环境停止后可调整容量".into()));
+        }
+        let target = selected.max_workers;
         let controller = self.controller(&config, config_path).await?;
         let result = controller
             .query(
@@ -651,22 +725,50 @@ impl AgyPool {
             });
             return json!({"state":if stale {"reconcile"} else {"unprepared"},
                 "capacity_protocol":1,"workers":0,"allocated_workers":0,"active":0,"idle_workers":0,
+                "selected_backend":config.agy.as_ref().map(|agy| agy.backend()),
                 "max_workers":config.agy.as_ref().map(|agy| agy.max_workers)});
         };
         if controller.closed.load(Ordering::Acquire) {
-            return json!({"state":"unknown","active":controller.active.lock().await.len()});
+            return json!({"state":"unknown","active":controller.active.lock().await.len(),
+                "selected_backend":config.agy.as_ref().map(|agy| agy.backend())});
         }
         let result = controller
             .query(json!({"schema_version":1,"type":"status"}))
             .await;
         let mut status = result
+            .as_ref()
             .map(|event| event["status"].clone())
             .unwrap_or(json!({"state":"unknown"}));
         if let Some(fields) = status.as_object_mut() {
             fields.insert("module_root".into(), json!(controller.module_root));
+            fields.insert("selected_backend".into(), json!(config.agy.as_ref().map(|agy| agy.backend())));
+            if let Ok(event) = result {
+                for field in ["backend", "protocol_version", "source_sha256", "adapter_revision"] {
+                    if let Some(value) = event.get(field) {
+                        fields.insert(field.into(), value.clone());
+                    }
+                }
+            }
         }
         status
     }
+}
+
+/// 核对监督器登记及账号内目录热换后的原轮摘要。
+/// @param event 已绑定的监督器回执。@param registered 环境登记摘要。@param catalog 已配置受信目录。@return 摘要是否可接受。
+fn tui_reply_revision_matches(event: &Value, registered: Option<&str>, catalog: bool) -> bool {
+    let (Some(actual), Some(registered)) = (event["adapter_revision"].as_str(), registered) else {
+        return false;
+    };
+    if actual == registered {
+        return true;
+    }
+    // 有受信目录时，监督器已按账号和清单摘要加载模块。只有归属具体作业的回执可以报告该模块。
+    catalog
+        && matches!(event["type"].as_str(), Some("native_event" | "job_finalized" | "rejected"))
+        && event["request_id"].as_str().is_some_and(|id| Uuid::parse_str(id).is_ok())
+        && actual.len() == 64
+        && actual.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// 有界读取私有NDJSON，先限制分配再解析。@param reader 唯一协议读取器。@return 完整行、EOF或协议错误。
@@ -701,6 +803,25 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> IoResult<
 mod tests {
     use super::*;
 
+    /// 目录热换只允许原作业报告另一个适配摘要，就绪仍核对环境登记。@return 无。
+    #[test]
+    fn tui_catalog_revisions_are_scoped_to_owned_jobs() {
+        let registered = "a".repeat(64);
+        let actual = "b".repeat(64);
+        let mut receipt = json!({
+            "type": "supervisor_ready", "adapter_revision": actual, "request_id": Uuid::new_v4().to_string()
+        });
+        assert!(!tui_reply_revision_matches(&receipt, Some(&registered), true));
+        receipt["type"] = json!("native_event");
+        assert!(!tui_reply_revision_matches(&receipt, Some(&registered), false));
+        assert!(tui_reply_revision_matches(&receipt, Some(&registered), true));
+        receipt["request_id"] = Value::Null;
+        assert!(!tui_reply_revision_matches(&receipt, Some(&registered), true));
+        receipt["type"] = json!("supervisor_ready");
+        receipt["adapter_revision"] = json!(registered);
+        assert!(tui_reply_revision_matches(&receipt, Some(&registered), true));
+    }
+
     /// 取消只交给原监督器，活动直到真实终态才释放。@return 无。
     #[tokio::test]
     async fn cancel_checks_owner_and_keeps_activity_until_supervisor_finalizes() {
@@ -728,6 +849,7 @@ mod tests {
             )])),
             active: Mutex::new(HashSet::from([request_id.clone()])),
             closed: AtomicBool::new(false),
+            tool_handoff: AtomicBool::new(false),
             byte_budget: Arc::new(Semaphore::new(1)),
         });
         let pool = AgyPool {

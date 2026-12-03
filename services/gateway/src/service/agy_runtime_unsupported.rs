@@ -27,7 +27,7 @@ impl AgyPool {
             "AGY内核需要Linux x86_64环境".into(),
         ))
     }
-    /// 拒绝不支持的平台执行。@param config 账号配置。@param config_path 私有配置。@param submission 原请求。@param deadline 原截止。@param operation 原操作。@return 固定不可用错误。
+    /// 拒绝不支持的平台执行。@param config 账号配置。@param config_path 私有配置。@param submission 原请求。@param deadline 原截止。@param operation 原操作。@param session 已验证的会话键。@param project_text 是否转发已归属正文。@return 固定不可用错误。
     pub(super) async fn submit(
         &self,
         _config: &SenderConfig,
@@ -35,6 +35,9 @@ impl AgyPool {
         _submission: AgySubmission,
         _deadline: Instant,
         _operation: AgyOperation,
+        _session: Option<&str>,
+        _previous_tool_attempt: Option<(&str, Option<&str>)>,
+        _project_text: bool,
     ) -> Result<Response, AppError> {
         Err(AppError::ServiceUnavailable(
             "AGY内核需要Linux x86_64环境".into(),

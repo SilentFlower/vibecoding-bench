@@ -653,6 +653,11 @@ async fn check_agy(
         observation["state"] = json!("busy");
         return Ok(observation);
     }
+    if status["agy"]["selected_backend"] == "agy_tui" {
+        observation["state"] = json!("unprepared");
+        observation["reason"] = json!("agy_tui_prepare_on_demand");
+        return Ok(observation);
+    }
     let capture = policy
         .as_ref()
         .is_some_and(|policy| policy.agy_capture_enabled)

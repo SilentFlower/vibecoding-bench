@@ -78,7 +78,6 @@ use crate::service::tui_tool_history::{SUGGESTION_SESSION_PREFIX, auxiliary_orig
 use crate::tlsfp::{
     TlsProfileId, get_background_request_client_for_profile, get_request_client_for_profile,
 };
-
 const AGY_TOOL_INPUT_REJECTION: &str = "x-flower2api-agy-input-rejection";
 const AGY_TOOL_FINALIZATION_FAILED: &str = "x-flower2api-agy-finalization-failed";
 pub(super) const TUI_V2_STATUS_PROTOCOL: u8 = 1;
@@ -325,6 +324,11 @@ mod partial_usage_tests {
 
 const META_HEADER: &str = "x-v3-request";
 const ERROR_HEADER: &str = "x-v3-transport-error";
+const AGY_TUI_PREVIOUS_HEADER: &str = "x-v3-agy-tui-previous-attempt";
+const AGY_TUI_REVISION_HEADER: &str = "x-v3-agy-tui-previous-revision";
+const AGY_TUI_SESSION_HEADER: &str = "x-v3-agy-tui-session";
+const AGY_TUI_PROJECTION_HEADER: &str = "x-v3-agy-tui-projection";
+const AGY_NATIVE_DEFAULTS_HEADER: &str = "x-v3-agy-native-defaults";
 /// 核对可信 sender 在原生提交前的显式拒绝。@param response 绑定的私有响应。@return 未进入发送边界。
 pub(super) fn agy_rejected_before_send(response: &reqwest::Response) -> bool {
     response
@@ -898,7 +902,7 @@ impl PreparedTransport {
         }
         Ok(())
     }
-    /// 在既有受信绑定中提交AGY请求。@param request_id 公共请求身份。@param api_token_id 调用方。@param snapshot AT-only快照。@param model 公开模型。@param native_model 观测枚举。@param body 操作正文。@param system_prompt_policy 本HTTP冻结的账号策略。@param deadline 原单调截止。@param capture 采集策略。@param full_egress 保存完整脱敏出站正文。@param gif_frames 冻结的 GIF 策略。@param disable_safety_filtering 冻结的原生安全策略。@param operation 目标操作。@return 持续到原生作业收口的私有事件流。
+    /// 在既有受信绑定中提交AGY请求。@param request_id 公共请求身份。@param api_token_id 调用方。@param snapshot AT-only快照。@param model 公开模型。@param native_model 观测枚举。@param body 操作正文。@param system_prompt_policy 本HTTP冻结的账号策略。@param deadline 原单调截止。@param capture 采集策略。@param full_egress 保存完整脱敏出站正文。@param gif_frames 冻结的 GIF 策略。@param disable_safety_filtering 冻结的原生安全策略。@param operation 目标操作。@param session 私有调用方会话键。@param previous_tool_attempt 已核验的原工具尝试。@param streaming 公开入口是否为 SSE。@return 持续到原生作业收口的私有事件流。
     pub(super) async fn send_agy(
         &self,
         request_id: &str,
@@ -914,6 +918,9 @@ impl PreparedTransport {
         gif_frames: bool,
         disable_safety_filtering: bool,
         operation: AgyOperation,
+        session: Option<&str>,
+        previous_tool_attempt: Option<(&str, Option<&str>)>,
+        streaming: bool,
     ) -> Result<reqwest::Response, AppError> {
         if system_prompt_policy.use_native_defaults && body.get("systemInstruction").is_some() {
             return Err(AppError::Internal("AGY 默认系统段投影不完整".into()));
@@ -962,6 +969,22 @@ impl PreparedTransport {
             .post(format!("{}{}", binding.endpoint, operation.path()))
             .bearer_auth(&binding.secret)
             .json(&submission);
+        if let Some(session) = session {
+            request = request.header(AGY_TUI_SESSION_HEADER, session);
+        }
+        if streaming {
+            request = request.header(AGY_TUI_PROJECTION_HEADER, "1");
+        }
+        if operation == AgyOperation::Generate
+            && let Some((attempt, Some(revision))) = previous_tool_attempt
+        {
+            request = request
+                .header(AGY_TUI_PREVIOUS_HEADER, attempt)
+                .header(AGY_TUI_REVISION_HEADER, revision);
+        }
+        if submission.system_prompt_policy.use_native_defaults {
+            request = request.header(AGY_NATIVE_DEFAULTS_HEADER, "1");
+        }
         if full_egress {
             request = request.header("x-v3-agy-egress-body", "full");
         }
@@ -4544,11 +4567,45 @@ async fn agy_operation(
         let transition = state.native_transition.clone().read_owned().await;
         let config = read_config(&state.config_path)?;
         authenticate(&headers, &config)?;
-        if config.agy.is_none() {
+        let Some(native) = config.agy.as_ref() else {
             return Err(AppError::ServiceUnavailable(
                 "该账号环境未配置AGY内核".into(),
             ));
+        };
+        let tui_generation = native.is_tui() && operation == AgyOperation::Generate;
+        if native.is_tui() && !tui_generation {
+            return Err(AppError::BadRequest("AGY V2 按需启动并执行对话请求".into()));
         }
+        if tui_generation && headers.contains_key(AGY_NATIVE_DEFAULTS_HEADER) {
+            return Err(AppError::BadRequest("AGY TUI 的账号系统策略待适配".into()));
+        }
+        let session = headers
+            .get(AGY_TUI_SESSION_HEADER)
+            .filter(|_| tui_generation)
+            .map(|value| {
+                value.to_str().ok().filter(|id| {
+                    id.len() == 64 && id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                }).ok_or_else(|| AppError::BadRequest("AGY TUI 会话身份无效".into()))
+            })
+            .transpose()?;
+        let tui_attempt = headers.get(AGY_TUI_PREVIOUS_HEADER);
+        let tui_revision = headers.get(AGY_TUI_REVISION_HEADER).map(|value| {
+            value.to_str().ok().filter(|id| id.len() == 64 && id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
+                .ok_or_else(|| AppError::BadRequest("AGY TUI 工具修订无效".into()))
+        }).transpose()?;
+        if tui_attempt.is_some() != tui_revision.is_some()
+            || tui_attempt.is_some() && (!native.is_tui() || operation != AgyOperation::Generate)
+        {
+            return Err(AppError::BadRequest("AGY TUI 原工具绑定已变化".into()));
+        }
+        let previous_tool_attempt = tui_attempt
+            .map(|value| {
+                value.to_str().ok().filter(|id| Uuid::parse_str(id).is_ok())
+                    .ok_or_else(|| AppError::BadRequest("AGY TUI 工具尝试身份无效".into()))
+            })
+            .transpose()?;
+        let project_text = tui_generation
+            && headers.get(AGY_TUI_PROJECTION_HEADER).is_some_and(|value| value == "1");
         let budget_ms = if operation == AgyOperation::Generate {
             AGY_REQUEST_SECONDS as u64 * 1000
         } else {
@@ -4579,7 +4636,7 @@ async fn agy_operation(
         started = true;
         let response = state
             .agy_pool
-            .submit(&config, &state.config_path, submission, deadline, operation)
+            .submit(&config, &state.config_path, submission, deadline, operation, session, previous_tool_attempt.map(|attempt| (attempt, tui_revision)), project_text)
             .await?;
         Ok::<Response, AppError>(hold_agy_stream(response, guard, transition))
     }
@@ -4628,6 +4685,9 @@ async fn agy_warm(
         return Err(AppError::ServiceUnavailable(
             "该账号环境未配置AGY内核".into(),
         ));
+    }
+    if config.agy.as_ref().is_some_and(|agy| agy.is_tui()) {
+        return Err(AppError::Conflict("AGY V2 随对话按需启动".into()));
     }
     let monotonic_now = Instant::now();
     let wall_now_ms = now_ms();

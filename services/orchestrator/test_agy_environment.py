@@ -81,6 +81,9 @@ class AgyEnvironmentTests(unittest.TestCase):
             save_policy(self.root,first,0,'claim_with_history',supported=True)
         self.assertEqual(save_policy(self.root,first,1,'claim_with_history',supported=True)['revision'],2)
         self.assertEqual(configured_binding(self.root,binding)['agy_tool_continuation_mode'],'claim_with_history')
+        selected_tui = {'environment_id': first, 'agy_request_backend': 'agy_tui'}
+        self.assertEqual(configured_binding(self.root, selected_tui), selected_tui)
+        self.assertEqual(read_policy(self.root, first)['mode'], 'claim_with_history')
 
     def test_stopped_environment_shows_configured_local_node(self):
         """停止的环境也显示本机归属，实际进程状态沿原取值。@return 无。"""
@@ -99,6 +102,25 @@ class AgyEnvironmentTests(unittest.TestCase):
         self.assertEqual(result['node'], {'node_id': node_id, 'node_key': 'local',
             'node_name': '合成中央节点', 'kind': 'local', 'enabled': True})
         self.assertEqual(result['agy_runtime']['state'], 'sleeping')
+
+    def test_managed_stop_keeps_tui_replay_guards_and_removes_derived_copies(self):
+        """受管停机保留旧SID的防重记录，并清理原厂工作目录。@return 无。"""
+        row = register(self.runtime, 17)
+        native = self.runtime._root(row) / 'runtime/native'
+        (native / 'agy/worker').mkdir(parents=True)
+        scope = native / 'agy-tui-sessions' / ('a' * 64) / ('b' * 64)
+        (scope / 'home').mkdir(parents=True)
+        (scope / 'home/token').write_text('合成旧凭据')
+        (scope / 'workspaces/fixture').mkdir(parents=True)
+        (scope / 'session.json').write_text('{"phase":"active"}')
+        for name in ('cancelled', 'unresolved'):
+            (scope / name).mkdir()
+            (scope / name / 'receipt.json').write_text('{}')
+        with patch.object(self.runtime, '_stop_environment'):
+            stop_environment(self.runtime, row, remove=False)
+        self.assertFalse((native / 'agy').exists())
+        self.assertEqual((scope / 'session.json').read_text(), '{"phase":"active"}')
+        self.assertEqual(sorted(path.name for path in scope.iterdir()), ['cancelled', 'session.json', 'unresolved'])
 
     def test_ready_gateway_accounts_share_default_binding_and_stop_retires_initial_preparation(self):
         """并发默认登记及业务登记复用唯一环境，显式停止收口首启资格。@return 无。"""

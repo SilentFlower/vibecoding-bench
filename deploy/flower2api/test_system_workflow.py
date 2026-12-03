@@ -94,6 +94,11 @@ class WorkflowTests(unittest.TestCase):
             delivery = next(i for i, step in enumerate(steps) if (
                 step.get('uses') == 'actions/upload-artifact@v4' if filename == 'v3-build.yml'
                 else 'manage.py publish' in step.get('run', '')))
+            self.assertIn('--agy-candidate-version 1.5.20', steps[build]['run'])
+            action = yaml.load((ROOT / '.github/actions/flower2api-agy-artifact/action.yml').read_text(),
+                               Loader=yaml.BaseLoader)
+            self.assertTrue(any('agy_artifact.py prepare-candidate' in step.get('run', '')
+                                for step in action['runs']['steps']))
             self.assertLess(prepare, build)
             self.assertLess(build, verify)
             self.assertLess(verify, delivery)
@@ -135,8 +140,9 @@ class WorkflowTests(unittest.TestCase):
         for step in steps:
             if step.get('id') != 'flower2api-cache' and step['name'] != '记录缓存准备回退':
                 self.assertNotIn('if', step)
-            self.assertNotIn('candidate', str(step))
             self.assertNotIn('--reuse', step.get('run', ''))
+            self.assertNotIn('actions/download-artifact', step.get('uses', ''))
+            self.assertNotIn('candidate', step['name'])
         diagnostic = next(step for step in steps if step.get('uses') == 'actions/upload-artifact@v4')
         self.assertNotIn('v3-images.tar.gz', diagnostic['with']['path'])
         for filename in ('v3-build.yml', 'v3-release.yml'):

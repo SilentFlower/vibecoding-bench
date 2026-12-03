@@ -148,6 +148,25 @@ class AgyCapacityTests(unittest.TestCase):
         self.assertEqual(json.loads(self.config_path.read_text())['agy']['max_workers'], 64)
         self.assertEqual(self.containers['sender'].attrs['HostConfig']['PidsLimit'], sender_pid_limit(64, agy=True))
 
+    def test_selected_tui_capacity_adjustment_uses_the_stopped_path(self):
+        """V2 停机后写入并发，运行期间保留原配置和资源。@return 无。"""
+        config = json.loads(self.config_path.read_text())
+        config['agy'].update(backend='agy_tui', protocol_version=2)
+        atomic_json(self.config_path, config)
+        with self.assertRaisesRegex(CapacityError, 'capacity_busy'):
+            self.change('prepare')
+        self.assertEqual(self.changes, [])
+        self.assertEqual(json.loads(self.config_path.read_text()), config)
+        self.runtime._update(self.row, state='stopped')
+        for container in self.containers.values():
+            container.attrs['State']['Running'] = False
+        self.change('prepare')
+        self.authority['concurrency'] = 4
+        self.change('settle')
+        self.mock_sender.assert_not_called()
+        updated = json.loads(self.config_path.read_text())['agy']
+        self.assertEqual((updated['backend'], updated['max_workers']), ('agy_tui', 4))
+
     def test_expand_again_before_shrink_resources_finish_reclaiming(self):
         """已有进程仍在收尾时复用原额度，连续调整以新目标为准。@return 无。"""
         self.configure(6, '4g')

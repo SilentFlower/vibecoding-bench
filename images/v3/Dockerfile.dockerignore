@@ -1,6 +1,9 @@
 *
 !runtime-build
 !runtime-build/platform-version.json
+!runtime-build/agy-registration
+runtime-build/agy-registration/**
+!runtime-build/agy-registration/agy-1.5.20-registered-candidates.tar.gz
 !runtime-build/tui-release-kernel
 !runtime-build/tui-release-kernel/**
 !runtime-build/tui-release-kernel.zip
@@ -9,6 +12,9 @@
 !agy-auth
 !agy-auth/agy-1.5.9
 !agy-auth/agy-auth-unavailable
+!agy-native-candidate
+!agy-native-candidate/agy-1.5.20
+!agy-native-candidate/agy-native-candidate-unavailable
 !cc2api
 !cc2api/Cargo.toml
 !cc2api/Cargo.lock
