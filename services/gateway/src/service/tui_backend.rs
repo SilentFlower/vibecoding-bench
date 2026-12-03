@@ -88,8 +88,9 @@ impl TuiRequestRoute {
             return Err(AppError::AdmissionLimited { retry_after: 1 });
         }
         let same = tui_same_binding(&state.binding, &sender.key);
+        let install = sender.install_generation(&state.binding).is_some();
         if !same
-            && (continuation
+            && ((continuation && !install)
                 || state.binding != self.binding
                 || !sender.can_advance(&state.binding))
         {
@@ -97,7 +98,7 @@ impl TuiRequestRoute {
             return Err(unavailable());
         }
         if state.binding != sender.key
-            && !continuation
+            && (!continuation || install)
             && sender.idle
             && let Some(saved) =
                 advance_binding(service, account, &state, &sender.key, false).await?
@@ -112,7 +113,17 @@ impl TuiRequestRoute {
         if !body["messages"].is_array() {
             return Err(tui_input_rejection("invalid_messages").expect("固定 Messages 输入分类"));
         }
-        let turn = if let (Some(fork), Some(owner)) = (fork, owner) {
+        let old_receipt = if continuation && fork.is_none() && recovery.is_none() && let Some(owner) = owner {
+            tui_native_drain::install_waiting_binding(
+                &service.tui_database(), account.id, owner, body, |binding| sender.install_generation(binding),
+            ).await?
+        } else {
+            None
+        };
+        let turn = if let (Some((binding, generation)), Some(owner)) = (old_receipt, owner) {
+            let turn = tui_native_drain::claim(service.tui_database(), account.id, owner, body, binding, draining).await?;
+            Some(turn.with_install_handoff(generation, state.binding.clone()))
+        } else if let (Some(fork), Some(owner)) = (fork, owner) {
             Some(fork.claim(service.tui_database(), account.id, &state.binding, owner).await?)
         } else if let (Some(row), Some(owner)) = (recovery, owner) {
             Some(row.pending(
@@ -260,12 +271,18 @@ async fn idle_binding(
     require_direct: bool,
     require_current: bool,
 ) -> Option<String> {
+    idle_binding_status(account, registered, require_direct, require_current).await.map(|status| status.key)
+}
+
+async fn idle_binding_status(
+    account: &Account, registered: &str, require_direct: bool, require_current: bool,
+) -> Option<TuiBindingStatus> {
     let status = tui_transition_status(account).await.ok()?;
     (status.idle
         && (!require_current || status.current_release)
         && status.can_advance(registered)
         && (!require_direct || status.direct_https))
-        .then_some(status.key)
+        .then_some(status)
 }
 
 /// 在已持有账号配置序列时推进已核验的绑定。后台调用同时持有账号路由写锁。
@@ -282,11 +299,12 @@ async fn advance_binding(
     let Ok(_permit) = account_route_config_permit(service, account).await else {
         return Ok(None);
     };
-    if tui_native_drain::occupied_v2(service.tui_database(), account.id).await?
-        || idle_binding(account, &state.binding, !tui_fixture(account), background)
-            .await
-            .as_deref()
-            != Some(candidate)
+    let Some(status) = idle_binding_status(account, &state.binding, !tui_fixture(account), background).await else {
+        return Ok(None);
+    };
+    if status.key != candidate
+        || (status.install_generation(&state.binding).is_none()
+            && tui_native_drain::occupied_v2(service.tui_database(), account.id).await?)
     {
         return Ok(None);
     }

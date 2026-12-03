@@ -882,6 +882,7 @@ impl PrimePollerService {
                 },
                 deadline,
                 false,
+                None,
             )
             .await?;
             if prepared.continuation {

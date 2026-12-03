@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 from re import findall, fullmatch
 from secrets import token_hex
+from shlex import quote
 from shutil import copy2, copytree
 from signal import SIGKILL
 from socket import SHUT_RDWR, create_connection, if_nameindex
@@ -204,9 +205,9 @@ def install_prompt_rollback(previous):
     return lambda: catalog.change("rollback", current, old)
 
 
-def build_cutover_record(temporary, old, deployment, release):
+def build_cutover_record(temporary, old, deployment, release, *, install=False):
     """建立隔离演练的本地准入记录。@param temporary 私有目录。@param old 原账号绑定。
-    @param deployment 测试部署。@param release 目标发行标识。@return 准入目录。
+    @param deployment 测试部署。@param release 目标发行标识。@param install 测试本次安装交接。@return 准入目录。
     """
     gate = temporary / "update-gate"
     gate.mkdir(mode=0o700)
@@ -218,6 +219,8 @@ def build_cutover_record(temporary, old, deployment, release):
                    "account_id": 1, "gateway_account_id": old["account_id"], "generation": old["generation"],
                    "origin": {"release": old["release_id"], "environment_id": old["environment_id"], "protocol": 1},
                }}}
+    if install:
+        rollout.update(operation_id=str(uuid4()), epoch=admission["epoch"], tui_install_nodes={})
     for name, value in (("admission.json", admission), (f"account-rollout-{release}.json", rollout)):
         path = gate / name
         path.write_text(json.dumps(value))
@@ -372,6 +375,7 @@ def fixture_thinking_display_sse(body, *, message_id="msg_cold_thinking_display"
 def verify(gateway, sender, temporary, *, restart_history=False, text_input=False, system_policy=False,
            ignore_system_prompt=False, ignore_system_rollback=None, direct_versions=False,
            toggle_pending_policy=False, tool_policy=None, recover_pending=False, output_effort=False,
+           tool_result_delay=None, install_handoff=False,
            history_png=False, history_images=False, history_tool_blocks=False, previous=None, mixed_context_keep_all=None,
            failure_boundaries=False,
            current_text_blocks=False, signed_tool_history=False, signed_tool_response=None, split_history_tools=False,
@@ -404,6 +408,8 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
            tool_receipt_outer_cache=None, model_stream_probe=None):
     """核对公开工具回执、CLI 正文与 HTTPS 实收。@param gateway 验证网关。@param sender 验证发送器。
     @param temporary 本次测试私有目录。@param restart_history 是否验证进程重启和历史分支。
+    @param tool_result_delay 原组公开后等待的真实秒数。
+    @param install_handoff 是否核对首次安装换代后接回原回执。
     @param text_input 是否验证四种文本系统提示词形状。
     @param system_policy 是否按账号验证原生正文的三种动作。
     @param ignore_system_prompt 是否对照忽略动作的实际模型出站。
@@ -536,6 +542,15 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
     auxiliary_received = []
     auxiliary_provider_sessions = []
     suggestion = auxiliary_kind == "suggestion"
+    client_tool, client_args = TOOL, ARGS
+    if tool_result_delay:
+        client_log = temporary / "client-bash-executions"
+        client_nonce = uuid4().hex
+        client_tool = {"name": "Bash", "description": "在隔离客户端执行定时 Bash",
+                       "input_schema": {"type": "object", "properties": {"command": {"type": "string"}},
+                                        "required": ["command"], "additionalProperties": False}}
+        client_args = {"command": f"printf '%s\\n' {client_nonce} >> {quote(str(client_log))}; "
+                                  f"sleep {tool_result_delay}; printf %s {quote(REPLY)}"}
     auxiliary_reply = SUGGESTION_REPLY if suggestion else TITLE_REPLY
     auxiliary_text = SUGGESTION_REPLY if suggestion else TITLE_TEXT
     slow_model_arrivals = []
@@ -606,7 +621,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                     response_json(self, {"error": "invalid_grant"}, status=400)
                 return
             accepted_path = (self.path == "/v1/messages"
-                             or ((v1_runtime is not None or ignore_system_prompt or direct_versions or image_cache_contract or startup_policy is not None or oauth_rotation
+                             or ((v1_runtime is not None or stock_managed_policy is not None or startup_policy is not None or oauth_rotation
                                   or system_update_cancel)
                                  and self.path == "/v1/messages?beta=true"))
             bearer = self.headers.get("Authorization")
@@ -703,7 +718,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                     "type": "invalid_request_error", "message": "隔离模型明确拒绝合成请求",
                 }}, status=400)
                 return
-            tool = next((t for t in body.get("tools", []) if t.get("description") == TOOL["description"]), None)
+            tool = next((t for t in body.get("tools", []) if t.get("description") == client_tool["description"]), None)
             results = find_blocks(body, "tool_use_id", NEW_ID)
             paused_receipt = retained_receipt and results and len(received) == 2
             withheld_headers = lost_receipt and results and len(received) == 2
@@ -788,7 +803,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                             {'type': 'tool_use', 'id': SECOND_ID, 'name': tool['name'], 'input': ARGS},
                             with_signature=False))
             elif not results and tool and not restart and (v1_runtime is None or ignore_system_prompt):
-                content = {"type": "tool_use", "id": NEW_ID, "name": tool["name"], "input": ARGS}
+                content = {"type": "tool_use", "id": NEW_ID, "name": tool["name"], "input": client_args}
                 second = None
                 if parallel_tools:
                     other, = [t for t in body["tools"] if t.get("description") == PARALLEL_SECOND_TOOL["description"]]
@@ -1087,7 +1102,10 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                 state = sender_state()
                 return state if state.get("ready") and (not require_idle or state.get("idle")) else None
 
-            state = wait_for(observe)
+            try:
+                state = wait_for(observe)
+            except AssertionError as error:
+                raise AssertionError(("账号发送器未就绪", phase, process.poll(), sender_state())) from error
             if trace_startup:
                 startup_event("sender_ready", phase=phase, sender_pid=process.pid,
                               ready=state["ready"], idle=state.get("idle"))
@@ -1502,7 +1520,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
             messages[0]["content"] = [{"type": "text", "text": messages[0]["content"]},
                                       {"type": "text", "text": SIGNED_FORK_PROJECT}]
         # 历史中的旧工具结果和当前问题之间保留完成边界，CLI 启动后只提交当前问题。
-        declared = [TOOL, PARALLEL_SECOND_TOOL] if parallel_tools or auto_tool_direct_text else [TOOL]
+        declared = [client_tool, PARALLEL_SECOND_TOOL] if parallel_tools or auto_tool_direct_text else [client_tool]
         if explicit_custom_tool_type:
             declared = [{**tool, "type": "custom"} for tool in declared]
         expected_ids = [NEW_ID, SECOND_ID] if parallel_tools else [NEW_ID]
@@ -1540,6 +1558,9 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                 assert len(received) == 1
         events = [json.loads(line[5:]) for line in raw.splitlines() if line.startswith(b"data:")]
         assert events[-1]["type"] == "message_stop", events
+        tool_delivered = monotonic()
+        timing = None
+        returned_text = REPLY
         if auto_tool_direct_text:
             ((_, model_request, _),) = received
             names = verify_automatic_model_tools(model_request, declared)
@@ -1570,15 +1591,49 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
         assert [block["id"] for block in offered] == expected_ids, offered
         assert [block["name"] for block in offered] == [item["name"] for item in declared], offered
         public_inputs = [block["input"] for block in offered]
-        assert same_json_value(public_inputs, [ARGS, PARALLEL_SECOND_ARGS] if parallel_tools else [ARGS]), offered
+        assert same_json_value(public_inputs, [client_args, PARALLEL_SECOND_ARGS] if parallel_tools else [client_args]), offered
         tool = offered[0]
+        if tool_result_delay:
+            marker = ("--name=" + headers["x-session-id"]).encode()
+            (pid,) = [int(path.parent.name) for path in Path("/proc").glob("[0-9]*/cmdline")
+                      if fixture_command_has(path, marker)]
+            pid_file = Path(f"/proc/{pid}/cmdline")
+            with Popen(["bash", "-c", tool["input"]["command"]], stdout=PIPE, start_new_session=True) as client_bash:
+                try:
+                    sleep(max(0, tool_delivered + 43 - monotonic()))
+                    assert fixture_command_has(pid_file, marker), "43 秒时原工具进程已退出"
+                    assert client_log.read_text().splitlines() == [client_nonce]
+                    timing = {"tool": tool["name"], "server_pid": pid, "client_pid": client_bash.pid,
+                              "live_at_seconds": monotonic() - tool_delivered}
+                    print(json.dumps({"tool_wait_live": timing}), file=stderr, flush=True)
+                    if recover_pending:
+                        sleep(max(0, tool_delivered + 295 - monotonic()))
+                        assert fixture_command_has(pid_file, marker), "原工具进程提前退出"
+                        while fixture_command_has(pid_file, marker):
+                            assert monotonic() < tool_delivered + 305, "原工具进程未按五分钟释放"
+                            sleep(0.1)
+                        timing["retired_after_seconds"] = monotonic() - tool_delivered
+                        assert client_bash.poll() is None, "原进程退场时客户端仍在运行 Bash"
+                        assert wait_for(lambda: sender_state().get("idle")), "原发送器容量尚未归还"
+                        receipts = manage("GET", "runtime/system-update/tui-receipts")
+                        assert any(item["account_id"] == identifier and item["state"] == "parked"
+                                   for item in receipts["items"]), receipts
+                        print(json.dumps({"tool_wait_parked": timing}), file=stderr, flush=True)
+                    stdout, _ = client_bash.communicate(timeout=max(5, tool_delivered + tool_result_delay + 5 - monotonic()))
+                    returned_text = stdout.decode()
+                    assert returned_text == REPLY and client_bash.returncode == 0
+                    timing["returned_after_seconds"] = monotonic() - tool_delivered
+                finally:
+                    if client_bash.poll() is None:
+                        with suppress(ProcessLookupError):
+                            os.killpg(client_bash.pid, SIGKILL)
         if parallel_tools:
             result = {"role": "user", "content": fixture_parallel_results(offered, callbacks)}
         elif interrupted_tool_stream:
             result = {"role": "user", "content": [interrupted_stream_tool_result(tool, callbacks)]}
         else:
             callbacks.append(tool["id"])
-            result = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool["id"], "content": REPLY}]}
+            result = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool["id"], "content": returned_text}]}
         if empty_tool_receipt:
             shape, _, flag = empty_tool_receipt.partition("-")
             (block,) = [item for item in result["content"] if item["tool_use_id"] == NEW_ID]
@@ -1621,7 +1676,10 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                 if tool_receipt_images == "explicit-success":
                     block["is_error"] = False
         if previous:
-            assert received[0][1]["tools"][0]["name"] == TOOL["name"]
+            if install_handoff:
+                assert any(tool["description"] == client_tool["description"] for tool in received[0][1]["tools"])
+            else:
+                assert received[0][1]["tools"][0]["name"] == TOOL["name"]
             assert not sender_state().get("idle")
             old_binding = {key: binding[key] for key in ("account_id", "environment_id", "generation", "release_id", "endpoint")}
             if mixed_context_keep_all:
@@ -1632,7 +1690,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                 ), (original_scope, identifier, principal, session_id)
                 assert original_scope["generation"] == old_binding["generation"]
                 assert original_scope["environment_id"] == old_binding["environment_id"]
-            gate = build_cutover_record(temporary, old_binding, deployment, next_release)
+            gate = build_cutover_record(temporary, old_binding, deployment, next_release, install=install_handoff)
             stop(control)
             start_gateway(gateway, next_release, V3_UPDATE_GATE_DIR=str(gate), V3_ACCOUNT_RELEASE=next_release)
             fresh = {**body, "stream": False, "messages": [{"role": "user", "content": AFTER_RESTART}]}
@@ -1643,6 +1701,21 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
             )
             assert premature == 503 and len(received) == 1, (premature, refuse, len(received))
             assert any("tui_previous_release" not in lookup for lookup in lookups[lookup_boundary:])
+            if install_handoff:
+                marker = ("--name=" + headers["x-session-id"]).encode()
+                (original_process,) = [path for path in Path("/proc").glob("[0-9]*/cmdline")
+                                       if fixture_command_has(path, marker)]
+                stop(source)
+                wait_for(lambda: not fixture_command_has(original_process, marker))
+                install_source()
+                binding.update(generation=2, release_id=next_release)
+                write_sender_config()
+                binding["tui_predecessors"] = [{**old_binding, "system_install": True}]
+                start_sender()
+                wait_for(lambda: sender_state().get("ready") and sender_state().get("idle"))
+                receipt = manage("GET", "runtime/system-update/tui-receipts")
+                assert [(item["account_id"], item["state"]) for item in receipt["items"]] == [
+                    (identifier, "parked")], receipt
         if toggle_pending_policy:
             changed = manage("PUT", f"accounts/{identifier}", {"client_system_prompt_policy": "replace"})
             assert changed["client_system_prompt_policy"] == "replace"
@@ -1768,11 +1841,14 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
         wrong_session, _ = call(18090, "POST", "/v1/messages", token, follow,
                                 {**headers, "x-session-id": str(uuid4())})
         changed_arguments_body = {**follow, "messages": [*messages, {"role": "assistant", "content": [
-            {**block, "input": {**ARGS, "key": "another-note"}} if block is tool else block
+            {**block, "input": {"command": "true"} if tool_result_delay else {**ARGS, "key": "another-note"}}
+            if block is tool else block
             for block in offered]}, result]}
-        wrong_arguments, rejection = call(18090, "POST", "/v1/messages", token, changed_arguments_body, headers)
+        # 日常受管直发允许携带修改过的前文另开分支。定时用例保留原组给实际 Bash 输出。
+        wrong_arguments, rejection = (None, b"") if tool_result_delay else call(
+            18090, "POST", "/v1/messages", token, changed_arguments_body, headers)
         rejected = wrong_subject, wrong_session, wrong_arguments, len(received)
-        assert rejected == (400, 400, 422, 1), (rejected, rejection)
+        assert rejected == (400, 400, None if tool_result_delay else 422, 1), (rejected, rejection)
         if mixed_context_keep_all:
             assert pending_mixed_tool_scope(temporary / "gateway.db", session_id) == original_scope
         partial_statuses = {}
@@ -1804,19 +1880,22 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
             startup_event("oauth_credential_rotated", model_posts=len(received), refresh_count=len(refresh_calls))
         if recover_pending or tool_receipt_images or exact_tool_receipts or replay_unknown_receipt:
             marker = ("--name=" + headers["x-session-id"]).encode()
-            original, = [int(path.parent.name) for path in Path("/proc").glob("[0-9]*/cmdline")
-                         if fixture_command_has(path, marker)]
-            if recover_pending:
-                os.kill(original, SIGKILL)
-                source = restart(source, "recovered_receipt")
-                assert not Path(f"/proc/{original}").exists()
+            if tool_result_delay and recover_pending:
+                original = pid
+            else:
+                original, = [int(path.parent.name) for path in Path("/proc").glob("[0-9]*/cmdline")
+                             if fixture_command_has(path, marker)]
+                if recover_pending:
+                    os.kill(original, SIGKILL)
+                    source = restart(source, "recovered_receipt")
+                    assert not Path(f"/proc/{original}").exists()
             (binding_file,) = Path("/native/tui-workspaces").glob("*.json")
             original_binding = binding_file.read_bytes()
             original_id = json.loads(original_binding)["native_session_id"]
             projects = Path("/native/tui-sessions") / original_id / "home/.claude/projects"
             (original_file,) = projects.glob("*/" + original_id + ".jsonl")
             original_history = original_file.read_bytes()
-        if recover_pending:
+        if recover_pending and not tool_result_delay:
             manage("PUT", f"accounts/{identifier}", {"client_system_prompt_policy": "user_reminder"})
             modified_system = {**follow, "system": "更改已经冻结的指令"}
             changed_policy, response, _ = checked_messages(
@@ -2318,9 +2397,30 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
         duplicate_body = with_auto_tool_choice(follow, auto_tool_choice) if auto_tool_choice else follow
         if custom_type_receipt:
             duplicate_body = {**duplicate_body, "tools": declared}
-        duplicate, _ = call(18090, "POST", "/v1/messages", token, duplicate_body, headers)
-        assert duplicate == 400 and len(received) == 2, (duplicate, len(received))
+        duplicate, reused = call(18090, "POST", "/v1/messages", token, duplicate_body, headers)
+        cached = (tool_result_delay or install_handoff) and duplicate == 200 and reused == raw
+        assert (duplicate == 400 or cached) and len(received) == 2, (duplicate, len(received))
         assert callbacks == expected_ids
+        if timing:
+            assert client_log.read_text().splitlines() == [client_nonce]
+            ((role, delivered_result),) = find_blocks(received[-1][1], "tool_use_id", tool["id"])
+            assert role == "user" and returned_text in json.dumps(delivered_result, ensure_ascii=False)
+            def receipt_attempt():
+                """取完成的原续轮尝试和进程来源。@return 原轮实际尝试。"""
+                return next(iter(manage("GET", "request-diagnostics/" + continuation_request_id)["attempts"]), None)
+            attempt = wait_for(receipt_attempt)
+            origin = (attempt.get("context") or {}).get("tui_session_origin")
+            assert origin == ("disk_resume" if recover_pending else "live_process"), attempt
+            return {"tool_result_timing": {**timing, "client_executions": 1}, "receipt_origin": origin,
+                    "receipt_status": status, "duplicate_receipt_status": duplicate, "model_posts": len(received)}
+        if install_handoff:
+            status, reply, new_request_id = checked_messages(manage, token, fresh, fresh_headers, received,
+                                                              "install_first_new_round")
+            assert status == 200 and len(received) == 3 and FINAL.encode() in reply
+            return {"previous_release": release, "target_release": next_release, "old_pid": int(original_process.parent.name),
+                    "old_wait_stopped_before_receipt": True, "parked": True, "receipt_status": 200,
+                    "duplicate_receipt_status": duplicate, "first_new_request_status": status,
+                    "model_posts": len(received), "client_tool_calls": callbacks, "new_request_id": new_request_id}
         if previous:
             ((role, old_receipt),) = find_blocks(received[1][1], "tool_use_id", NEW_ID)
             assert role == "user" and REPLY in json.dumps(old_receipt, ensure_ascii=False)
@@ -6657,6 +6757,8 @@ def main():
     scenario.add_argument("--toggle-pending-policy", action="store_true")
     scenario.add_argument("--tool-policy", choices=("replace", "user_reminder"))
     scenario.add_argument("--recover-pending-tool", action="store_true")
+    scenario.add_argument("--tool-result-delay", type=int, choices=(43, 720),
+                          help="真实等待原工具进程，43 秒热续或 12 分钟冷续")
     scenario.add_argument("--model-connection-contract", choices=("live", "server-close", "restart"),
                           help="经账号代理核对两轮模型请求的 TLS 连接归属")
     scenario.add_argument("--oauth-rotation", choices=("live", "restart"))
@@ -6704,6 +6806,8 @@ def main():
     scenario.add_argument("--mixed-release", nargs=3, type=Path,
                           metavar=("OLD_SOURCE", "OLD_GATEWAY", "OLD_SENDER"))
     scenario.add_argument("--mixed-image-peers", nargs=2, type=Path, help=argparse.SUPPRESS)
+    scenario.add_argument("--install-handoff", nargs=3, type=Path, metavar=("OLD_SOURCE", "OLD_GATEWAY", "OLD_SENDER"),
+                          help="从原版真实发送器和回执账本切换账号代次并接回工具")
     parser.add_argument("--mixed-context-keep-all", choices=tuple(THINKING_DISPLAY_DEFAULTS),
                         help="混版排空时核对显式 keep:all 的原回执和同会话新轮")
     scenario.add_argument("--failure-boundaries", action="store_true")
@@ -6711,7 +6815,7 @@ def main():
     parser.add_argument("--v1-ignore-rollback", nargs=2, type=Path, metavar=("OLD_SENDER", "OLD_RUNTIME"),
                         help="在已保存忽略策略的 V1 工具往返中切回上一发行发送器及配套启动器")
     args = parser.parse_args()
-    recover_pending_tool = args.recover_pending_tool or args.parallel_new_tools == "restart"
+    recover_pending_tool = args.recover_pending_tool or args.parallel_new_tools == "restart" or args.tool_result_delay == 720
     if args.receipt_auto_tool_choice is not None and (
             args.auto_tool_choice is None or args.auto_tool_choice == args.receipt_auto_tool_choice):
         parser.error("--receipt-auto-tool-choice 需要不同形状的 --auto-tool-choice")
@@ -6775,7 +6879,7 @@ def main():
     if (not Path("/.dockerenv").exists() or {name for _, name in if_nameindex()} != {"lo"}
             or Path("/run/v3/sender.json").exists() or any(Path("/native").glob("*"))):
         raise RuntimeError("请在空白的 docker --network none 账号容器中运行")
-    previous = args.mixed_release
+    previous = args.mixed_release or args.install_handoff
     if args.mixed_context_keep_all and not (previous or args.mixed_image_peers):
         parser.error("--mixed-context-keep-all 需要混版排空场景")
     if args.mixed_context_keep_all and (args.fixed_thinking_model or args.adaptive_thinking_model):
@@ -6822,7 +6926,8 @@ def main():
         if sha256(args.v1_ignore_rollback[1].read_bytes()).hexdigest() != PREVIOUS_V1_RUNTIME_SHA256:
             parser.error("上一发行 V1 启动器摘要不符")
     stock_policy = ignore_rollback = None
-    if (args.ignore_system_prompt or args.direct_versions or args.image_cache_contract or args.system_update_cancel) and args.v1_runtime is None:
+    if (args.ignore_system_prompt or args.direct_versions or args.image_cache_contract or args.system_update_cancel
+            or args.tool_result_delay or args.install_handoff) and args.v1_runtime is None:
         from verify_tui_installed_direct_stock import install_stock_policy
 
         # V2 本场景使用受管直发，固定 CLI 按生产策略向本地 HTTPS 模型请求。
@@ -6843,6 +6948,8 @@ def main():
                        tool_policy="replace" if args.bound_signed_history else args.tool_policy,
                        recover_pending=(recover_pending_tool or args.oauth_rotation == "restart"
                                         or args.model_connection_contract == "restart"),
+                       tool_result_delay=args.tool_result_delay,
+                       install_handoff=bool(args.install_handoff),
                        model_connection_contract=args.model_connection_contract,
                        external_signed_history=args.external_signed_history,
                        bound_signed_history=args.bound_signed_history,

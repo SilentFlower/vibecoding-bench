@@ -6,6 +6,7 @@ import shlex
 import subprocess
 import sys
 import unittest
+import uuid
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -95,6 +96,30 @@ class NodeSynchronizationTests(unittest.TestCase):
         self.assertNotIn('backup', job)
         self.remote.containers.run.assert_not_called()
         self.assertTrue(self.service.store.get(self.row['id'])['enabled'])
+
+    def test_old_node_install_gate_freezes_actual_agent_before_source_stop(self) -> None:
+        """老代理登记一次冻结意图，真实活动或外来门禁保留原客户端。@return 无。"""
+        operation = str(uuid.uuid4())
+        job = {'job_id': uuid.uuid4().hex, 'node_key': self.row['node_key'], 'target_release': 'ci-42-1',
+            'journal': str(self.node.private / 'installation-gate.json'),
+            'tui_install': {'operation_id': operation, 'epoch': str(uuid.uuid4())}}
+        original = {'protocol': 1, 'node_key': self.row['node_key'], 'deployment': self.runtime.deployment,
+            'active': 0, 'phase': 'idle', 'revision': str(uuid.uuid4())}
+        installed = {**original, 'phase': 'blocked', 'operation_id': operation,
+            'epoch': str(uuid.UUID(job['job_id']))}
+        old = 'a' * 64
+        self.node.execution_environment = Mock(side_effect=[{**original, 'active': 1},
+            original, installed, {**installed, 'phase': 'idle', 'operation_id': None}])
+        with self.assertRaisesRegex(NodeSynchronizationWait, '工作或维护'):
+            self.sync._install_gate(self.node, old, job, 'freeze')
+        scope = self.sync._install_gate(self.node, old, job, 'freeze')
+        self.assertEqual({'operation_id': operation, 'epoch': installed['epoch']}, scope)
+        stored = json.loads((self.node.private / 'installation-gate.json').read_text())
+        self.assertEqual({'revision': original['revision'], 'released': False}, stored['tui_install_gate'])
+        self.sync._install_gate(self.node, 'b' * 64, job, 'release')
+        self.assertTrue(job['tui_install_gate']['released'])
+        self.assertEqual(['read', 'read', 'freeze', 'release'], [call.args[1]['action']
+            for call in self.node.execution_environment.call_args_list])
 
     def test_paired_kernel_is_verified_before_stop_and_restored_on_failure(self) -> None:
         """配套账号内容在原节点预取，换版失败先恢复活动内核再启动原组件。@return 无。"""

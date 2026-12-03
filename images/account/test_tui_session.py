@@ -133,8 +133,8 @@ class SessionTests(unittest.TestCase):
 
     def test_terminal_tools_release_the_worker_but_preserve_the_receipt(self):
         """终结工具只占用短暂错误回传窗口，普通工具和原回执继续有效。@return 无。"""
-        for names, child, seconds in ((["StructuredOutput"], False, 30), (["SubagentHandback"], True, 3600),
-                                      (["Read", "SubagentHandback"], True, 3600), (["Read"], False, 3600)):
+        for names, child, seconds in ((["StructuredOutput"], False, 30), (["SubagentHandback"], True, 300),
+                                      (["Read", "SubagentHandback"], True, 300), (["Read"], False, 300)):
             with self.subTest(names=names, child=child):
                 actor = Mock()
                 actor.identity = (13, "env", 1, 4, "public", "child")
@@ -149,6 +149,102 @@ class SessionTests(unittest.TestCase):
                 self.assertIs(actor.handed_back, child and names == ["SubagentHandback"])
                 self.assertEqual(actor.wait_until, 100 + seconds)
                 self.assertEqual(actor.driver.checkpoints.offer.call_args.args[4], 3600)
+
+    def test_bash_after_process_deadline_recovers_once_before_receipt_deadline(self):
+        """推进实际工具驻留计时并核对 12 分钟后的单次冷续。@return 无。"""
+        identity, body = self._identity("slow-bash"), self._body()
+        group = {"type": "tool_use", "id": "slow", "name": "Bash", "input": {"command": "true"}}
+        with closing(self._driver(limit=1)) as driver:
+            started = time.time()
+            handle = driver.prepare(identity, encode(body))
+            with patch("tui_session.time.monotonic", return_value=100):
+                actor = self._offered(handle, group)
+            scope, digest_group = actor.identity[:5], digest(["slow"])
+            with actor.changed, patch("tui_session.time.monotonic", return_value=399.999):
+                self.assertFalse(actor._retire_expired_receipt())
+            self.assertEqual(driver.receipt_group_status(scope, digest_group), "live")
+            with actor.changed, patch("tui_session.time.monotonic", return_value=400):
+                self.assertTrue(actor._retire_expired_receipt())
+            self.assertEqual(driver.capacity.snapshot().in_use, 1)
+            driver._retire(actor)
+            self.assertEqual(driver.capacity.snapshot().in_use, 0)
+            self.assertEqual(driver.receipt_group_status(scope, digest_group), "parked")
+            raw = self._returning(body, [group], "slow")
+            with patch("tui_reconnect.time.time", return_value=started + 12 * 60):
+                late_identity = {**identity, "continuation_only": True,
+                                 "deadline_unix_ms": int(1000 * (time.time() + 5))}
+                with closing(driver.prepare(late_identity, raw)) as late:
+                    self.assertEqual(late.kind, "recovered")
+                    self.assertTrue(driver.checkpoints.submit(
+                        late.actor.identity, late.actor.receipt_revision, late.request_digest, True,
+                    ))
+                with self.assertRaises(ValueError):
+                    driver.prepare(late_identity, raw)
+
+    def test_expired_process_keeps_valid_receipt_until_park_write_succeeds(self):
+        """有效回执必须先落盘，过期本身不证明冷续记录存在。@return 无。"""
+        identity, body = self._identity("park-retry"), self._body()
+        group = {"type": "tool_use", "id": "tool", "name": "Read", "input": {}}
+        with closing(self._driver(limit=1)) as driver:
+            handle = driver.prepare(identity, encode(body))
+            actor = self._offered(handle, group)
+            actor.wait_until = time.monotonic() - 1
+            with actor.changed, patch.object(actor, "_park_receipt", return_value=False):
+                self.assertFalse(actor._retire_expired_receipt())
+                self.assertFalse(actor.dead.is_set())
+            with actor.changed:
+                self.assertTrue(actor._retire_expired_receipt())
+            driver._retire(actor)
+            self.assertEqual(driver.capacity.snapshot().in_use, 0)
+
+    def test_install_transfers_only_unclaimed_bash_and_reuses_original_expiry(self):
+        """用原格式核对换版后第 12 分钟的迟到回填，沿用原修订并且只消费一次。@return 无。"""
+        identity, body = self._identity("install-bash"), self._body()
+        group = {"type": "tool_use", "id": "install", "name": "Bash", "input": {"command": "true"}}
+        raw = self._returning(body, [group], "install")
+        with TemporaryDirectory() as root, closing(self._driver()) as old, closing(self._driver()) as new:
+            old.checkpoints = ReceiptCheckpoints(root)
+            started = time.time()
+            actor = self._offered(old.prepare(identity, encode(body)), group)
+            original = actor.identity
+            revision = actor.receipt_revision
+            expiry, = old.checkpoints._connect().execute("SELECT expires FROM receipts WHERE revision=?", (revision,)).fetchone()
+            old.close()
+            new.checkpoints = ReceiptCheckpoints(root)
+            target = {**identity, "generation": 2, "receipt_generation": 1, "continuation_only": True}
+            bad = json.loads(raw)
+            bad["messages"][-2]["content"][0]["input"]["command"] = "false"
+            with self.assertRaises(ValueError):
+                new.prepare(target, encode(bad))
+            self.assertEqual(new.checkpoints.find(original)[4], revision)
+            returned_at = started + 12 * 60
+            target["deadline_unix_ms"] = int(1000 * (returned_at + 5))
+            with patch("tui_reconnect.time.time", return_value=returned_at):
+                with closing(new.prepare(target, raw)) as handoff:
+                    self.assertEqual(handoff.kind, "recovered")
+                    self.assertEqual(handoff.actor.receipt_revision, revision)
+                    self.assertEqual(handoff.actor.identity[2], 2)
+                    self.assertIsNone(new.checkpoints.find(original))
+                    self.assertEqual((expiry,), new.checkpoints._connect().execute(
+                        "SELECT expires FROM receipts WHERE revision=?", (revision,)).fetchone())
+                    self.assertTrue(new.checkpoints.submit(handoff.actor.identity, revision, handoff.request_digest, True))
+                with self.assertRaises(ValueError):
+                    new.prepare(target, raw)
+
+    def test_install_keeps_receipt_with_unknown_submission_on_the_original_binding(self):
+        """已记录提交摘要的旧组继续留在原代次。@return 无。"""
+        source = (13, "env", 1, 4, "unknown")
+        target = (*source[:2], 2, *source[3:])
+        tool = {"type": "tool_use", "id": "original", "name": "Bash", "input": {"command": "true"}}
+        with TemporaryDirectory() as directory, closing(ReceiptCheckpoints(directory)) as checkpoints:
+            revision = checkpoints.offer(source, "private", "original-history", [tool], 3600)
+            group = digest([tool["id"]])
+            submitted = digest("original-submission")
+            self.assertTrue(checkpoints.submit(source, revision, submitted, False))
+            self.assertFalse(checkpoints.install_waiting(source, group))
+            self.assertFalse(checkpoints.move_install_waiting(source, target, revision, source, target, group))
+            self.assertEqual(checkpoints.find(source)[3:5], (submitted, revision))
+            self.assertIsNone(checkpoints.find(target))
 
     def test_parked_children_are_released_by_the_owning_notification(self):
         """完成通知匹配子任务和父派工两者；兄弟的普通工具继续驻留。@return 无。"""
@@ -2315,6 +2411,7 @@ class SessionTests(unittest.TestCase):
                 actor.receipt_key = b"next-step"
                 with self.assertRaises(ValueError):
                     actor.callback("/results", query)
+                actor.claim = None
                 actor.wait_until = time.monotonic() - 1
                 with self.assertRaises(ValueError):
                     actor.callback("/results", {"ids": ["a"]})

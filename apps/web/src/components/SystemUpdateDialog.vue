@@ -33,6 +33,7 @@ const ROLLOUT_STATES: Record<RolloutState, string> = { queued: '待更新', upda
 const ROLLOUT_TONES: Record<RolloutState, string> = { queued: 'info', updating: 'info', updated: 'success', stopped: 'neutral', waiting: 'warning', needs_check: 'warning' };
 const RECEIPT_STATES: Record<SystemTuiReceipt['state'], string> = {
   waiting: '原 V2 会话仍有活动',
+  parked: '原进程已释放，仍可回传工具结果',
   recoverable: '原会话已退出，可恢复',
   deferred: '该账号延期、平台可继续',
   binding_changed: '原账号或运行代次待核对',

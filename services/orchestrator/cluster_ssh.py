@@ -438,6 +438,62 @@ class SshNode:
         """
         return self._execute_environment(container, payload, 'fence')
 
+    def fence_environment_for_install(self, container: str, payload: dict, gate: dict, *, stop_tui: bool) -> dict:
+        """由中央持原安装许可调用旧节点停止环境。@param container 已冻结旧控制容器。
+        @param payload 原账号、节点及环境代次。@param gate 原代理已经冻结的节点门禁。
+        @param stop_tui 本账号与原代次是否在宿主允许范围中。@return 实际停止回执。
+        """
+        from inspect import getsource
+        from cluster_environment import fence_environment, sender_install_busy
+
+        if not re.fullmatch(r'[a-f0-9]{64}', container):
+            raise ValueError('系统安装的旧节点控制容器身份无效')
+        # 首升的原节点没有新入口。只给本次独立执行加载新版停止判断，继续使用原锁和持久记录。
+        source = "\n".join((getsource(sender_install_busy), getsource(fence_environment)))
+        runner = """
+import json, os, sys
+from pathlib import Path
+from docker import DockerClient
+import cluster_environment
+import cluster_execution
+from account_runtime import RuntimeBusy
+from cluster_environment import EnvironmentFence
+from system_update_gate import read_gate
+
+assert os.environ['V3_ROLE'] == 'node-control'
+body = json.load(sys.stdin)
+data = Path(os.environ['BENCH_DATA'])
+deployment = os.environ['V3_DEPLOYMENT_ID']
+gate = read_gate(data / 'system-update-gate', deployment)
+if gate['phase'] != 'blocked' or any(gate[key] != body['gate'][key] for key in ('operation_id', 'epoch')):
+    raise ValueError('旧节点安装门禁已经变化')
+namespace = vars(cluster_environment).copy()
+exec(sys.argv[1], namespace)
+def authorized_fence(runtime, row, request):
+    return namespace['fence_environment'](runtime, row, request, system_install=body['stop_tui'] is True)
+cluster_execution.fence_environment = authorized_fence
+request = EnvironmentFence.model_validate(body['fence'])
+client = DockerClient.from_env()
+try:
+    executor = cluster_execution.NodeExecution(
+        data, Path(os.environ['HOST_BENCH_DATA']), os.environ['V3_NODE_KEY'], deployment, client)
+    try:
+        result = executor.fence(request)
+    except RuntimeBusy:
+        result = {'busy': True}
+finally:
+    client.close()
+print(json.dumps(result))
+"""
+        command = shlex.join(['docker', 'exec', '-i', container, 'python3', '-c', runner, source])
+        body = json.dumps({'fence': payload, 'gate': gate, 'stop_tui': stop_tui}, allow_nan=False).encode()
+        result = json.loads(self._command(command, data=body, timeout=120, maximum_output=response_limit('fence')))
+        if result == {'busy': True}:
+            raise MigrationFailure('busy', 'fence')
+        if not isinstance(result, dict) or result.get('phase') != 'fenced':
+            raise ValueError('旧节点系统安装停机回执无效')
+        return result
+
     def agent_health(self, container: str) -> dict:
         """经固定SSH入口核对原长驻进程，保持账号执行状态。
 
@@ -485,7 +541,8 @@ class SshNode:
                 'terminal-send', 'terminal-input', 'terminal-control', 'terminal-conversation', 'terminal-usage',
                 'terminal-passive', 'terminal-passive-ack', 'terminal-quota-state', 'terminal-quota-read', 'api-quota-read', 'project-history-capture', 'terminal-capture', 'terminal-maintenance', 'terminal-recover', 'terminal-reconcile', 'terminal-snapshot', 'terminal-snapshot-get', 'terminal-verification-start', 'terminal-verification-get', 'terminal-verification-cancel', 'run-verification-start', 'run-verification-get', 'run-verification-cancel', 'run-review-input-stage', 'run-review-input-commit', 'run-review-input-facts', 'run-scenario-input-stage', 'run-scenario-input-commit', 'run-scenario-input-facts', 'run-scenario-input-archive', 'run-project-prepare', 'run-project-configure', 'run-project-decision', 'run-project-facts', 'run-project-native', 'run-project-permit', 'run-snapshot', 'run-snapshot-get', 'run-start', 'run-get', 'run-poll', 'run-control', 'run-recover', 'run-quota-state', 'run-quota-read', 'run-artifact', 'run-files', 'run-file', 'run-stats', 'run-capture', 'run-session', 'run-refresh', 'run-refresh-get', 'run-owner-refresh-defer', 'continue-start', 'continue-get', 'continue-input', 'continue-control', 'continue-recover', 'continue-quota-state', 'continue-quota-read', 'continue-quota-control', 'continue-credentials') and operation not in DRAFT_LOGIN_OPERATIONS and operation not in OWNER_OPERATIONS and operation not in ENVIRONMENT_OPERATIONS and operation not in AGY_NODE_OPERATIONS and operation not in KERNEL_OPERATIONS:
             raise ValueError('节点执行操作无效')
-        if not re.fullmatch('flower2api-node-[a-f0-9]{24}', container):
+        if (not re.fullmatch('flower2api-node-[a-f0-9]{24}', container)
+                and not (operation == 'platform-gate' and re.fullmatch('[a-f0-9]{64}', container))):
             raise ValueError('节点控制容器身份无效')
         body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
         if len(body) > node_input_limit(operation):

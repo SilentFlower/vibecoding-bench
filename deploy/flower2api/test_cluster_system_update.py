@@ -1,14 +1,18 @@
 """平台原维护操作串联Node备份、同步和取消的合同回归。"""
 from __future__ import annotations
 
+import sqlite3
 import unittest
+from contextlib import closing
 from io import BytesIO
 from urllib.error import HTTPError
 from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from system_update_host import HostDeployment
+from system_update_rollout import read_rollout
 import test_system_updater
 
 
@@ -23,6 +27,44 @@ class ClusterHostUpdateTests(unittest.TestCase):
             'control': {'release': 'new-control', 'reference': 'trusted-control'},
             'account': {'release': 'original-account', 'reference': 'trusted-account'}}}
         self.save = Mock()
+
+    def test_install_freezes_only_original_ready_node_accounts(self) -> None:
+        """固定宿主从冻结的中央归属读取原代次，回退沿旧规则。@return 无。"""
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.host.data = self.host.gate = root
+            self.host.policy = {'deployment': 'synthetic'}
+            (root / 'bench').mkdir()
+            with closing(sqlite3.connect(root / 'bench/db.sqlite')) as db, db:
+                db.executescript("""
+                    CREATE TABLE accounts(id,cc2api_account_id,deleted_at);
+                    CREATE TABLE account_node_assignments(account_id,node_id,phase);
+                    CREATE TABLE account_environments(account_id,environment_id,generation);
+                    INSERT INTO accounts VALUES(1,9,NULL),(2,10,NULL),(3,11,'deleted');
+                    INSERT INTO account_node_assignments VALUES(1,2,'ready'),(2,2,'maintenance'),(3,2,'ready');
+                    INSERT INTO account_environments VALUES(1,'original',4),(2,'foreign',5),(3,'deleted',6);
+                """)
+            def images(selection):
+                """返回该组合的候选能力及可区分镜像身份。@return 原始标签。"""
+                return {role: {'Id': row['release'],
+                    'Config': {'Labels': {'vibebench.tui-install-handoff': '1'}}} for role, row in selection.items()}
+            self.host.verify_images = images
+            original = {'selection': {'control': {'release': 'ci-41-1'}, 'account': {'release': 'ci-41-1'}}}
+            target = {'selection': {'control': {'release': 'ci-42-1'}, 'account': {'release': 'ci-42-1'}}}
+            operation = {**self.operation, 'original': original, 'action': 'install', 'rolling_accounts': True,
+                'before': {'environments': [], 'nodes': [{'id': 2, 'node_key': 'a' * 32, 'revision': 1,
+                    'preparation': {'release': 'ci-41-1', 'account_release': 'ci-41-1'}}]}}
+            self.host.stage_local_rollout(operation, target)
+            record = read_rollout(root, 'synthetic', 'ci-42-1', 'ci-42-1')
+            self.assertEqual({'original': {'account_id': 1, 'gateway_account_id': 9, 'generation': 4}},
+                record['tui_install_nodes']['2']['environments'])
+            reused = {'selection': {**target['selection'], 'account': original['selection']['account']}}
+            self.host.stage_local_rollout(operation, reused)
+            record = read_rollout(root, 'synthetic', 'ci-42-1', 'ci-41-1')
+            self.assertEqual('ci-41-1', record['tui_install_nodes']['2']['release'])
+            self.assertEqual(4, record['tui_install_nodes']['2']['environments']['original']['generation'])
+            self.host.stage_local_rollout({**operation, 'action': 'rollback'}, target)
+            self.assertNotIn('tui_install_nodes', read_rollout(root, 'synthetic', 'ci-42-1', 'ci-42-1'))
 
     def test_preparation_collects_complete_same_epoch_backup_before_central_switch(self) -> None:
         """原目标组件与冻结Node一致，完整备份回执落盘后才返回。:return: None。"""

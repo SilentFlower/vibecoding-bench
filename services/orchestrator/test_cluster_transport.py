@@ -21,7 +21,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fastapi import FastAPI, Request
-from httpx import AsyncClient, ConnectError
+from httpx import AsyncClient, ConnectError, RemoteProtocolError
 from starlette.responses import Response, StreamingResponse
 from uvicorn import Config, Server
 
@@ -30,6 +30,7 @@ from cluster_transport import NodeTransport, NodeTransports, node_transport_rout
 from database_migrations import apply_migrations
 from system_update_gate import DeploymentGate
 from runtime_files import atomic_json
+from system_update_rollout import rollout_path
 import test_cluster_ssh as ssh_fixture
 
 
@@ -154,6 +155,51 @@ class ClusterTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual('Bearer ' + self.secret, headers['authorization'])
         self.assertNotIn('x-v3-relay-token', headers)
         self.assertNotIn('x-private-hop', headers)
+
+    async def test_system_install_cancels_original_stream_and_rejects_late_dispatch(self) -> None:
+        """安装只停止已授权节点的旧流，后续流在进入旧 sender 之前拒绝。@return 无。"""
+        self.registry.register(replace(self.entry, release_id='ci-41-1'))
+        route = self.path.replace('/internal/send', '/internal/tui-v2/send')
+        headers = {**self.headers(), 'x-synthetic-mode': 'stream'}
+        atomic_json(self.root / 'admission.json', {'schema_version': 1, 'deployment': 'synthetic',
+            'phase': 'idle', 'operation_id': None, 'target_release': None, 'epoch': str(uuid.uuid4()),
+            'revision': str(uuid.uuid4()), 'created_at': 'synthetic'})
+        with patch.dict(os.environ, {'V3_RELEASE': 'ci-42-1', 'V3_ACCOUNT_RELEASE': 'ci-42-1',
+                                    'V3_UPDATE_GATE_DIR': str(self.root)}):
+            async with self.client.stream('POST', route, headers=headers, content=b'{}') as response:
+                self.assertEqual(200, response.status_code)
+                events = response.aiter_lines()
+                self.assertEqual('data: synthetic', await anext(events))
+                self.assertEqual(1, self.registry.account_streams(1))
+                rollout = {
+                    'schema_version': 1, 'deployment': 'synthetic', 'control_release': 'ci-42-1',
+                    'account_release': 'ci-42-1', 'environments': {},
+                    'tui_install_nodes': {str(self.node_id): {'node_key': self.entry.node_key,
+                        'revision': 1, 'release': 'ci-41-1'}},
+                }
+                path = rollout_path(self.root, 'ci-42-1')
+                atomic_json(path, rollout)
+                blocked = await self.client.post(route, headers=self.headers(), content=b'{}')
+                self.assertEqual(503, blocked.status_code)
+                self.assertEqual('before-send', blocked.headers['x-v3-transport-error'])
+                atomic_json(path, {**rollout, 'account_release': 'ci-41-1'})
+                with patch.dict(os.environ, {'V3_ACCOUNT_RELEASE': 'ci-41-1'}):
+                    reused = await self.client.post(route, headers=self.headers(), content=b'{}')
+                    self.assertEqual(503, reused.status_code)
+                    self.assertEqual('before-send', reused.headers['x-v3-transport-error'])
+                atomic_json(path, rollout)
+                self.assertEqual(1, len(self.requests))
+                self.registry.cancel_install_inference(self.node_id + 1, 'ci-41-1')
+                self.registry.cancel_install_inference(self.node_id, 'ci-40-1')
+                self.assertEqual('', await anext(events))
+                self.assertFalse(self.stream_closed.is_set())
+                self.registry.cancel_install_inference(self.node_id, 'ci-41-1')
+                self.registry.cancel_install_inference(self.node_id, 'ci-41-1')
+                with self.assertRaises(RemoteProtocolError):
+                    async for _ in events:
+                        pass
+            await asyncio.wait_for(self.stream_closed.wait(), timeout=5)
+            self.assertEqual(0, self.registry.account_streams(1))
 
     async def test_tui_control_frames_are_reencoded_by_relay(self) -> None:
         """真实中继重建分块边界并保留数据。:return: None。"""

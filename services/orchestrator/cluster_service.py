@@ -27,7 +27,7 @@ from cluster_nodes import NodeConfiguration, NodeCreate
 from cluster_ssh import NodeSshError, SshNode
 from cluster_store import ClusterStore
 from cluster_deployment import NodeDeployment, NodeImagePreparationError, node_container_name
-from system_update_rollout import read_rollout
+from system_update_rollout import local_install_sources, read_rollout
 from cluster_synchronization import NodeSynchronization, NodeSynchronizationWait
 from cluster_preparation_files import PreparationFiles, PreparationFileScope
 from cluster_removal import NodeRemoval, NodeRemovalError
@@ -706,7 +706,7 @@ class ClusterService:
         gateway_id = account['cc2api_account_id']
         result = []
 
-        def add(node, revision, previous, release):
+        def add(node, revision, previous, release, install=False):
             if (type(previous) is not int or not 0 < previous <= generation
                     or (previous == generation and not stopped) or not release):
                 return
@@ -717,7 +717,8 @@ class ClusterService:
             else:
                 endpoints = [self._remote_transport_endpoint(runtime, node, environment, revision)]
             result.extend({'account_id': gateway_id, 'environment_id': environment,
-                'generation': previous, 'release_id': release, 'endpoint': endpoint} for endpoint in endpoints)
+                'generation': previous, 'release_id': release, 'endpoint': endpoint,
+                **({'system_install': True} if install else {})} for endpoint in endpoints)
 
         if current['kind'] == 'local' and os.environ.get('V3_UPDATE_GATE_DIR'):
             try:
@@ -726,6 +727,17 @@ class ClusterService:
             except (OSError, ValueError):
                 rollout = None
             rollout = rollout or {}
+            install_sources = set()
+            if not stopped and re.fullmatch(r'[a-f0-9]{32}', environment):
+                checkpoint = runtime.data / 'environments' / environment / 'runtime/account-rollout.json'
+                try:
+                    completed = strict_json(safe_read(checkpoint, private=True))
+                except (OSError, ValueError):
+                    completed = None
+                for source in local_install_sources(completed, environment, account['id'], gateway_id,
+                        generation, binding['release_id']):
+                    install_sources.add((source['generation'], source['release_id']))
+                    add('local', current['revision'], source['generation'], source['release_id'], install=True)
             entry = rollout.get('environments', {}).get(environment)
             if entry is None:
                 entry = rollout.get('rebuilt_environments', {}).get(environment)
@@ -733,11 +745,12 @@ class ClusterService:
                 entry = rollout.get('stopped_environments', {}).get(environment, {})
             origin = entry.get('origin', {})
             if (entry.get('account_id') == account['id'] and entry.get('gateway_account_id') == gateway_id
-                    and origin.get('environment_id') == environment and origin.get('protocol') == 1):
+                    and origin.get('environment_id') == environment and origin.get('protocol') == 1
+                    and (entry.get('generation'), origin.get('release')) not in install_sources):
                 add('local', current['revision'], entry.get('generation'), origin.get('release'))
         elif current['kind'] == 'ssh':
-            for previous, release in self._tui_node_predecessors(account, runtime, current, binding, rollback_from):
-                add(current['node_key'], current['revision'], previous, release)
+            for previous, release, install in self._tui_node_predecessors(account, runtime, current, binding, rollback_from):
+                add(current['node_key'], current['revision'], previous, release, install=not stopped and install)
 
         connection = self.store.database()
         try:
@@ -813,7 +826,7 @@ class ClusterService:
             'release_id': release, 'endpoint': endpoint}
 
     def _tui_node_predecessors(self, account: dict, runtime, assignment: dict, binding: dict,
-                               first: int | None) -> list[tuple[int, str]]:
+                               first: int | None) -> list[tuple[int, str, bool]]:
         environment = binding['environment_id']
         generation = binding['generation']
         try:
@@ -831,17 +844,28 @@ class ClusterService:
             release = job.get('old_account_release')
             if type(previous) is not int or not 0 < previous <= generation or not isinstance(release, str) or not release:
                 return None
-            return previous, release
+            scope = (job.get('tui_install_environments') or {}).get(environment)
+            installed = (job.get('tui_install_targets') or {}).get(str(account['id']))
+            target_generation = installed.get('generation') if isinstance(installed, dict) else None
+            install = (job.get('tui_install') and scope and scope['account_id'] == account['id']
+                and scope['gateway_account_id'] == account['cc2api_account_id'] and scope['generation'] == previous
+                and type(target_generation) is int and previous <= target_generation <= generation
+                and (target_generation > previous or release == job.get('target_account_release'))
+                and (installed.get('account_id'), installed.get('environment_id'), installed.get('release_id'))
+                == (account['cc2api_account_id'], environment, job.get('target_account_release')))
+            return previous, release, target_generation if install else None
 
         previous = source_binding(journal)
         if previous is None:
             return []
         phase = journal.get('phase')
         if phase == 'completed' and _matches_upgrade_account_release(journal, node, configured_release(runtime)):
-            result = [previous]
+            install = previous[2] == generation
+            result = [(previous[0], previous[1], install)]
         elif first is not None and phase == 'rolled_back' and previous[1] == binding['release_id']:
             # 恢复原发行只确定回查起点，发行之间的前驱仍来自已完成换版。
             result = []
+            install = False
         else:
             return []
         # 账号可能跨过多次换版才发起新轮。普通绑定和回退都沿用已完成的连续升级证据。
@@ -866,7 +890,9 @@ class ClusterService:
                 continue
         for source_generation, _, target, predecessor in sorted(candidates, key=lambda item: item[:2], reverse=True):
             if source_generation <= previous[0] and target == previous[1]:
-                result.append(predecessor)
+                # 系统安装回执仅沿实测目标代次连续承接，常规绑定仍可按原规则回查。
+                install = install and predecessor[2] == previous[0]
+                result.append((predecessor[0], predecessor[1], install))
                 previous = predecessor
         return result
 

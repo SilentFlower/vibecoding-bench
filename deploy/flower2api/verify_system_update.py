@@ -22,9 +22,11 @@ import tempfile
 import time
 import uuid
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime
 from http.client import HTTPConnection
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from source_layout import source_path
 from urllib.error import HTTPError
@@ -36,12 +38,15 @@ import system_update_host
 from install_system_updater import finalize_installation, prepare_installation
 from manage import REPO, _image_config_digest
 from runtime_files import atomic_json, atomic_text
+from build_tui_kernel import HOST as TUI_KERNEL_HOST_MODULES, build as build_tui_kernel
+from package_tui_kernel import package_kernel
 from system_release import create_index, create_release, migration_registries, sign_file
 from system_update_contract import safe_read, strict_json
 from system_update_gate import read_gate
 from system_update_host import HostDeployment
 from system_updater import SystemUpdater, UpdateHTTPHandler, UpdateServer
-from tui_kernel_update import image_kernel_identity
+from tui_kernel_catalog import ABI as TUI_KERNEL_ABI
+from tui_kernel_update import KERNEL_LABEL, image_kernel_identity
 from verify_forwarding import certificates
 from verify_database_compatibility import verify as verify_database_compatibility
 from upgrade_system_updater import upgrade
@@ -136,17 +141,24 @@ def verify_retention(output: Path) -> dict:
             client.close()
 
 
-def worker(policy_path: Path, fault: str | None) -> None:
+def worker(policy_path: Path, fault: str | None, *, fixed_host: bool = False) -> None:
     """在独立进程执行正式状态机，以明确测试入口注入一次故障。
 
     :param policy_path: 仅本次隔离策略。
     :param fault: health 或 switched-crash。
+    :param fixed_host: 首升按隔离安装根加载宿主固定副本。
     :return: 运行至进程停止。
     """
     policy = strict_json(safe_read(policy_path, private=True))
     root = Path(policy['state_root'])
     descriptor = os.open(root / 'service.lock', os.O_CREAT | os.O_RDWR, 0o600)
     fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    host_module = system_update_host
+    if fixed_host:
+        spec = spec_from_file_location('fixture_installed_host', root / 'source/deploy/v3/system_update_host.py')
+        host_module = module_from_spec(spec)
+        sys.modules[spec.name] = host_module
+        spec.loader.exec_module(host_module)
     def diagnostic_docker(*arguments, timeout=120):
         """保留隔离 Docker 失败事实。:param arguments: 固定参数。:param timeout: 秒。@return 标准输出。"""
         result = subprocess.run(['docker', *arguments], capture_output=True, text=True, timeout=timeout)
@@ -155,8 +167,8 @@ def worker(policy_path: Path, fault: str | None) -> None:
                 'stderr': result.stderr[-16000:], 'stdout': '' if arguments[0] == 'inspect' else result.stdout[-16000:]})
             raise RuntimeError('隔离 Docker 部署动作失败')
         return result.stdout
-    system_update_host.docker = diagnostic_docker
-    class FaultHost(HostDeployment):
+    host_module.docker = diagnostic_docker
+    class FaultHost(host_module.HostDeployment):
         """正式宿主动作之后注入故障，保留真实持久现场。"""
 
         def drained(self, operation):
@@ -270,7 +282,9 @@ def verify(output: Path, gateway_binary: Path, sender_binary: Path, migration_ma
            native_root: Path | None = None, control_base: str | None = None,
            account_base: str | None = None, fast_transition: bool = False, *,
            native_history_control: str | None = None, native_history_account: str | None = None,
-           native_history_source: Path | None = None, native_transition_only: bool = False) -> dict:
+           native_history_source: Path | None = None, native_transition_only: bool = False,
+           tui_install_inputs: tuple[Path, Path] | None = None, tui_install_chain: bool = False,
+           tui_install_reuse_account: bool = False) -> dict:
     """运行实际底座、控制复用、账号重建、回退及进程恢复并清理专属资源。
 
     :param output: 脱敏证据目录。
@@ -285,8 +299,15 @@ def verify(output: Path, gateway_binary: Path, sender_binary: Path, migration_ma
     :param native_history_account: 含原历史 sender 和双版执行体的账号镜像。
     :param native_history_source: 历史镜像所用的可信源码检出，用于签名源版本数据合同。
     :param native_transition_only: 只执行双版到 293 的真实安装、回退和公开请求。
+    :param tui_install_inputs: v1.51.0 隔离二进制目录和固定 CLI 卷。
+    :param tui_install_chain: 在第二次安装后才回填 v1.51.0 的原工具。
+    :param tui_install_reuse_account: 第二次只更换控制组件，验证原账号镜像复用。
     :return: 场景结果。
     """
+    if tui_install_inputs:
+        if native_root or migration_manifest or not control_base or not account_base:
+            raise ValueError('V2 首升演练需要明确的 v1.51.0 双镜像底座')
+        fast_transition = True
     if fast_transition and (os.geteuid() != 0 or not shutil.which('sshd') or not shutil.which('ssh-keygen')):
         raise RuntimeError('隔离快速换版验收需要本机 sshd、ssh-keygen 和 Docker 节点启动权限')
     if native_transition_only and (not native_root or migration_manifest or fast_transition):
@@ -318,10 +339,12 @@ def verify(output: Path, gateway_binary: Path, sender_binary: Path, migration_ma
     session = requests.Session()
     session.trust_env = False
     results, references = [], []
-    initial_index = 1 if native_transition_only else 0
-    initial_prefix = 'flower2api-' if native_transition_only else 'vibebench-v3-'
+    initial_index = 1 if native_transition_only or tui_install_inputs else 0
+    initial_prefix = 'flower2api-' if initial_index else 'vibebench-v3-'
     child = None
     node_process = None
+    history_revision = None
+    continuation_source = None
     with tempfile.TemporaryDirectory(prefix='v3-update-', dir='/tmp') as temporary:
         root = Path(temporary)
         data, update_root = root / 'v3-data', root / 'updates'
@@ -384,15 +407,6 @@ LABEL vibebench.fast-system-update=$FAST_SWITCH
                 raise ValueError('历史双版控制与账号镜像必须来自同一有效源码提交')
             if history_labels.get('vibebench.native-runtime-versions') != '2.1.280,2.1.293':
                 raise ValueError('历史账号底座须提供真实 280/293 和原双版 sender，请指定 --native-history-account')
-            if native_history_source is None:
-                # 从受信旧镜像的提交读取旧源码，避免把目标数据库版本写入历史清单。
-                native_history_source = root / 'native-history-source'
-                native_history_source.mkdir()
-                archive = root / 'history-source.tar'
-                subprocess.run(['git', 'archive', '--output', str(archive), history_revision, 'apps', 'deploy/flower2api',
-                    'images', 'services'], cwd=REPO, check=True)
-                with tarfile.open(archive) as source:
-                    source.extractall(native_history_source, filter='data')
             shutil.copy2(native_root / '293-a/ccrb-runtime', context / 'ccrb-runtime')
             dockerfile = context / 'Dockerfile'
             dockerfile.write_text(dockerfile.read_text() + '''COPY ccrb-runtime /usr/local/bin/ccrb-runtime
@@ -421,6 +435,80 @@ LABEL vibebench.release=$RELEASE vibebench.parent-revision=$REVISION vibebench.v
                 ' AS control\nRUN command -v ssh-keygen && command -v ssh || '
                 '(apt-get update && apt-get install -y --no-install-recommends openssh-client '
                 '&& rm -rf /var/lib/apt/lists/*)\n', 1))
+        if tui_install_inputs:
+            old_bins, cli_directory = tui_install_inputs
+            history_revision = '7f7c5966418fe594c7db23698802ae6a34b7bd7f'
+            for reference in (control_base, account_base):
+                if client.images.get(reference).labels.get('vibebench.parent-revision') != history_revision:
+                    raise ValueError('V2 首升演练须从 v1.51.0 正式镜像开始')
+            shutil.copy2(old_bins / 'claude-code-gateway', context / 'old-gateway')
+            shutil.copy2(old_bins / 'account-sender', context / 'old-sender')
+            proxy_data = root / 'proxy'
+            proxy_data.mkdir()
+            certificates(proxy_data)
+            shutil.copy2(proxy_data / 'ca.crt', context / 'isolation-ca.crt')
+            account_ca = '''
+COPY isolation-ca.crt /usr/local/share/ca-certificates/flower-isolated-model.crt
+RUN update-ca-certificates
+'''
+            (context / 'Dockerfile.tui-history').write_text('''ARG CONTROL_BASE
+ARG ACCOUNT_BASE
+FROM ${CONTROL_BASE} AS control
+COPY old-gateway /app/claude-code-gateway
+ARG RELEASE
+LABEL vibebench.release=$RELEASE
+ENV PROJECT_LIBRARY_DIR=/isolated-empty-library
+FROM ${ACCOUNT_BASE} AS account
+COPY old-sender /usr/local/bin/account-sender
+ARG RELEASE
+LABEL vibebench.release=$RELEASE
+''' + account_ca)
+            current_kernel = build_tui_kernel(REPO, context)
+            (context / current_kernel).rename(context / 'tui-release-kernel')
+            archive = context / 'tui-release-kernel.zip'
+            assert package_kernel(REPO, archive) == current_kernel
+            kernel_label = {'abi': TUI_KERNEL_ABI, 'manifest_sha256': current_kernel,
+                'size': archive.stat().st_size, 'sha256': hashlib.sha256(archive.read_bytes()).hexdigest()}
+            # 复用正式内核的完整模块与 Mod，并补上正式镜像共用的入口模块。
+            shutil.copytree(context / 'tui-release-kernel', context / 'tui')
+            (context / 'tui/manifest.json').unlink()
+            for name in sorted(TUI_KERNEL_HOST_MODULES):
+                shutil.copy2(REPO / 'images/account' / name, context / 'tui' / name)
+            dockerfile = context / 'Dockerfile'
+            contents = dockerfile.read_text().replace('RUN pip install --no-cache-dir -r /tmp/verify-requirements.txt\n', '')
+            contents = contents.replace('FROM ${ACCOUNT_BASE} AS account', 'ENV PROJECT_LIBRARY_DIR=/isolated-empty-library\n'
+                'LABEL vibebench.tui-install-handoff="1" vibebench.project-library-prepare="0"\n'
+                'FROM ${ACCOUNT_BASE} AS account')
+            dockerfile.write_text(contents + account_ca + '''
+COPY tui/ /opt/flower/tui/
+RUN rm -rf /opt/flower/tui-release-kernel
+COPY tui-release-kernel/ /opt/flower/tui-release-kernel/
+COPY tui-release-kernel.zip /opt/flower/tui-release-kernel.zip
+LABEL vibebench.tui-install-handoff="1"
+''')
+            if tui_install_chain and not tui_install_reuse_account:
+                # 第二次真实替换账号角色需要组件内容变化，单换发布标签会沿原规则复用账号镜像。
+                continuation_source = root / 'tui-continuation-source'
+                for name in ('apps', 'deploy/flower2api', 'images', 'services'):
+                    shutil.copytree(REPO / name, continuation_source / name, symlinks=True,
+                        ignore=shutil.ignore_patterns('__pycache__', 'target', 'node_modules', '.git'))
+                marker = continuation_source / 'images/account/tui-install-fixture-build'
+                marker.write_text('第二次系统安装的账号组件\n')
+                shutil.copy2(marker, context / marker.name)
+                (context / 'Dockerfile.tui-continuation').write_text(dockerfile.read_text()
+                    + f'COPY {marker.name} /opt/flower/{marker.name}\n')
+        history_source = native_history_source
+        if history_revision is not None and history_source is None:
+            # 历史镜像、签名父提交及数据合同取同一原始源码，整合检出只提供目标发行。
+            history_source = root / 'history-source'
+            history_source.mkdir()
+            archive = root / 'history-source.tar'
+            subprocess.run(['git', 'archive', '--output', str(archive), history_revision, 'apps', 'deploy/flower2api',
+                'images', 'services'], cwd=REPO, check=True)
+            with tarfile.open(archive) as source:
+                source.extractall(history_source, filter='data')
+        if native_root:
+            native_history_source = history_source
         if native_root:
             # 历史阶段继承整套旧程序与镜像登记，避免新控制器或 sender 伪装成双版基线。
             (context / 'Dockerfile.history').write_text('''ARG CONTROL_BASE
@@ -486,10 +574,32 @@ LABEL vibebench.release=$RELEASE vibebench.parent-revision=$REVISION vibebench.f
                 child.terminate()
                 child.wait(timeout=10)
             arguments = [sys.executable, str(Path(__file__).resolve()), '--worker', '--policy', str(update_root / 'policy.json')]
+            if tui_install_inputs:
+                arguments.append('--fixed-host')
             if fault:
                 arguments += ['--fault', fault]
             child = subprocess.Popen(arguments, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             wait_for(lambda: status().get('installed'), '独立更新服务未就绪')
+
+        def refresh_fixed_host():
+            """核对 v1.51.0 已安装源和同协议刷新后的原门禁。@return 源码摘要及原 gate。"""
+            source = update_root / 'source/deploy/v3/system_update_host.py'
+            target = safe_read(source, 512 * 1024).decode()
+            previous = safe_read(history_source / 'deploy/flower2api/system_update_host.py', 512 * 1024).decode()
+            original_gate = read_gate(update_root / 'gate', deployment)
+            original_state = safe_read(update_root / 'state.json')
+            atomic_text(source, previous)
+            start_worker()
+            installed = status()['installed']
+            child.terminate()
+            child.wait(timeout=10)
+            atomic_text(source, target)
+            start_worker()
+            assert status()['installed'] == installed and read_gate(update_root / 'gate', deployment) == original_gate
+            assert safe_read(update_root / 'state.json') == original_state
+            passed('首升固定宿主部署 v1.51.0 原源码并按同协议刷新',
+                old_sha256=hashlib.sha256(previous.encode()).hexdigest(),
+                new_sha256=hashlib.sha256(target.encode()).hexdigest(), gate=original_gate['phase'])
 
         def submit(index, action='install', prepared=None):
             """冻结实际 revision 和签名摘要提交。:param index: 夹具版本。:param action: 操作。@return 冻结请求。"""
@@ -672,15 +782,262 @@ finally:r.heartbeat_pool.shutdown()
                 assert all(row['state'] == 'ready' for row in rows[:-1]) and rows[-1]['state'] == 'stopped'
             assert all(rows[0][key] for key in ('container_id', 'sender_container_id', 'network_container_id'))
 
+        def seed_install_tools(subnet):
+            """在真正旧版的本机与 SSH 上各交付一个待返回工具。@param subnet 远程隔离网段。@return 原组及节点证明。"""
+            network = client.networks.get(initial_prefix + deployment)
+            address = network.attrs['IPAM']['Config'][0]['Gateway']
+            created = request('POST', '/runtime/api/nodes', json=start_node(address))
+            assert created.status_code == 201, created.text[:512]
+            node = created.json()
+            client.networks.create(initial_prefix + deployment + '-node-' + node['node_key'][:12], driver='bridge',
+                labels={'vibebench.product': 'v3', 'vibebench.deployment': deployment, 'vibebench.cluster-node': node['node_key']},
+                ipam=docker.types.IPAMConfig(pool_configs=[docker.types.IPAMPool(subnet=str(subnet))]))
+            response = request('POST', f'/runtime/api/nodes/{node["id"]}/prepare', json={'revision': node['revision']})
+            assert response.status_code == 202, response.text[:512]
+            wait_for(lambda: prepared_node(node['id'], releases[initial_index]['control']['release']), '旧版 SSH 节点未就绪')
+            (proxy_data / 'tui-install-tools').touch()
+            (proxy_data / 'evidence.jsonl').touch()
+            upstream = client.containers.run(values['V3_CONTROL_IMAGE'], ['/fixtures/forwarding_network.py'],
+                entrypoint='python3', detach=True, network=network.name, ports={'1081/tcp': (address, 0)},
+                labels={'vibebench.product': 'v3', 'vibebench.deployment': deployment, 'vibebench.role': 'verification'},
+                volumes={str(REPO / 'deploy/flower2api/fixtures'): {'bind': '/fixtures', 'mode': 'ro'},
+                    str(proxy_data): {'bind': '/fixtures-data', 'mode': 'rw'}})
+            wait_for(lambda: (proxy_data / 'ready').exists(), '隔离上游未就绪')
+            upstream.reload()
+            proxy_port = int(upstream.attrs['NetworkSettings']['Ports']['1081/tcp'][0]['HostPort'])
+            proxy_url = f'http://{address}:{proxy_port}'
+            settings = request('PUT', '/admin/settings', json={'allowed_user_agents': ''})
+            assert settings.ok, settings.text[:512]
+            pending = {}
+            for side in ('local', 'ssh'):
+                name = 'install-' + side
+                created = request('POST', '/admin/accounts', json={'name': name, 'email': name + '@example.invalid',
+                    'auth_type': 'oauth', 'access_token': 'synthetic-access', 'refresh_token': 'synthetic-refresh',
+                    'expires_at': int((time.time() + 7200) * 1000), 'subscription_type': 'max',
+                    'proxy_url': proxy_url, 'auto_poll_usage': False, 'auto_telemetry': False, 'concurrency': 2,
+                    'request_backend': 'legacy'})
+                assert created.status_code == 201, created.text[:512]
+                gateway_id = created.json()['id']
+                # 夹具账号只写本次独立 SQLite。执行环境、节点分配及请求均通过原应用入口准备。
+                with closing(sqlite3.connect(data / 'bench/db.sqlite')) as db, db:
+                    bench_id = db.execute('INSERT INTO accounts(name,profile_path,timezone,cc2api_account_id,enabled,warmup_enabled) '
+                        'VALUES(?,?,?,?,1,0)', (name, 'profiles/' + name, 'Asia/Tokyo', gateway_id)).lastrowid
+                runtime = controls()['orchestrator']
+                result = runtime.exec_run(['python3', '-c', 'import json,sys,main,docker;'
+                    'from account_runtime import AccountRuntime;'
+                    'r=AccountRuntime(docker.from_env(),main.BENCH_DATA,main.HOST_BENCH_DATA,main.get_db,'
+                    'main.derive_v3_fingerprint,main.cc2api_client);'
+                    'print(json.dumps(r._row(sys.argv[1],int(sys.argv[2]),"Asia/Tokyo")))'
+                    , name, str(bench_id)])
+                assert result.exit_code == 0, result.output.decode(errors='replace')[-800:]
+                row = json.loads(result.output.splitlines()[-1])
+                if side == 'ssh':
+                    placed = request('PUT', f'/runtime/api/accounts/{bench_id}/node',
+                        json={'node_id': node['id'], 'revision': 1})
+                    assert placed.status_code == 200, placed.text[:512]
+                folder = (root / 'remote-node' if side == 'ssh' else data / 'bench') / 'environments' / row['environment_id']
+                if side == 'ssh':
+                    # 预置离线 CLI 文件前登记刚通过原入口取得的归属，沿用节点夹具的受证数据布局。
+                    atomic_json(folder / 'runtime/node-assignment.json', {'protocol': 1, 'node_key': node['node_key'],
+                        'account_id': bench_id, 'environment_id': row['environment_id'],
+                        'revision': placed.json()['revision'], 'phase': 'ready'})
+                shutil.copytree(cli_directory, folder / 'cli', symlinks=True)
+                identity = {'userID': 'a' * 64,
+                    'oauthAccount': {'accountUuid': 'synthetic-account', 'organizationUuid': 'synthetic-org'}}
+                atomic_json(data / 'bench/profiles' / name / '.claude.json', identity)
+                if side == 'ssh':
+                    atomic_json(root / 'remote-node/profiles' / name / '.claude.json', identity)
+                atomic_json(folder / 'home/.claude.json', identity)
+                os.chown(folder / 'home/.claude.json', 1000, 1000)
+                if side == 'local':
+                    prepared = runtime.exec_run(['python3', '-c', 'import sys,main,docker;'
+                        'from account_runtime import AccountRuntime;'
+                        'r=AccountRuntime(docker.from_env(),main.BENCH_DATA,main.HOST_BENCH_DATA,main.get_db,'
+                        'main.derive_v3_fingerprint,main.cc2api_client);'
+                        'account=dict(main.get_db().execute("SELECT * FROM accounts WHERE id=?",'
+                        '(int(sys.argv[1]),)).fetchone());'
+                        'r.transport(account,"2.1.293",prepare_tui=True)', str(bench_id)])
+                    assert prepared.exit_code == 0, prepared.output.decode(errors='replace')[-1600:]
+                settings = request('GET', f'/admin/accounts/{gateway_id}')
+                assert settings.ok, settings.text[:512]
+                configured = request('PUT', f'/admin/accounts/{gateway_id}', json={'request_backend': 'tui_v2',
+                    'request_backend_revision': settings.json()['request_backend_revision']})
+                assert configured.status_code == 200, configured.text[:512]
+                token = request('POST', '/admin/tokens', json={'name': name, 'allowed_accounts': str(gateway_id)})
+                assert token.status_code == 201, token.text[:512]
+                headers = {'Authorization': 'Bearer ' + token.json()['token'],
+                    'User-Agent': 'claude-cli/2.1.293 (external, cli)', 'anthropic-version': '2023-06-01',
+                    'x-session-id': str(uuid.uuid4())}
+                body = {'model': 'claude-sonnet-4-5-20250929', 'max_tokens': 128, 'stream': True,
+                    'messages': [{'role': 'user', 'content': 'install-tool-' + side}],
+                    'tools': [{'name': 'Bash', 'description': '隔离安装 Bash', 'input_schema': {'type': 'object',
+                        'properties': {'command': {'type': 'string'}}, 'required': ['command']}}]}
+                def offer():
+                    """只重试发出前的就绪拒绝。@return 已公开的原工具组。"""
+                    sent = request('POST', '/v1/messages', headers=headers, json=body)
+                    if sent.status_code == 503 and b'install-tool-' + side.encode() not in (
+                            proxy_data / 'evidence.jsonl').read_bytes():
+                        return None
+                    assert sent.ok, sent.text[:512]
+                    return sent
+                sent = wait_for(offer, '原版 V2 未完成启动准备', timeout=30)
+                events = [json.loads(line[5:]) for line in sent.text.splitlines() if line.startswith('data:')]
+                (tool,) = [item['content_block'] for item in events if item.get('type') == 'content_block_start'
+                    and item['content_block'].get('type') == 'tool_use']
+                tool['input'] = json.loads(''.join(item['delta']['partial_json'] for item in events
+                    if item.get('delta', {}).get('type') == 'input_json_delta'))
+                assert tool['name'] == 'Bash' and events[-1]['type'] == 'message_stop', events
+                holder = next(item for item in account_rows() if item['environment_id'] == row['environment_id'])
+                command = tool['input']['command']
+                assert command == 'printf %s isolated-result'
+                tool_output = subprocess.check_output(['bash', '-c', command], text=True, timeout=5)
+                assert tool_output == 'isolated-result'
+                pending[side] = {'headers': headers, 'installed': holder, 'tool': tool, 'body': body,
+                    'gateway_id': gateway_id, 'output': tool_output}
+            receipts = request('GET', '/admin/runtime/system-update/tui-receipts')
+            assert receipts.ok and len(receipts.json()['items']) == 2, receipts.text[:512]
+            passed('v1.51.0 本机与 SSH 已交付原 Bash 并保留原待回执', accounts=sorted(pending))
+            return pending, node
+
+        def install_while_tools_pending(index, pending, node, previous):
+            """用统一入口停止原环境并核对新请求。@param index 目标版本索引。@param pending 原组。
+            @param node 原 SSH 节点。@param previous 此轮物理容器。@return 安装操作、现有角色和验收记录。"""
+            downloaded = submit(index, 'prepare')
+
+            def ready_to_install():
+                """等候本次下载准备完成。@return 独立准备回执。"""
+                ready = status().get('prepared_candidate')
+                return ready if ready and ready['operation_id'] == downloaded['operation_id'] else None
+
+            ready = wait_for(ready_to_install, 'V2 安装材料未就绪')
+            assert read_gate(update_root / 'gate', deployment)['phase'] == 'idle'
+            receipts = request('GET', '/admin/runtime/system-update/tui-receipts')
+            assert receipts.ok and len(receipts.json()['items']) == len(pending), receipts.text[:512]
+            held = pending['ssh']
+            request_headers = {**held['headers'], 'x-session-id': str(uuid.uuid4())}
+            payload = {**held['body'], 'tools': [], 'messages': [{'role': 'user', 'content': 'slow-cancel-install-ssh'}]}
+            with request('POST', '/v1/messages', headers=request_headers, json=payload, stream=True) as stream:
+                assert stream.status_code == 200, (stream.status_code, stream.text[:512])
+                lines = stream.iter_lines(chunk_size=1)
+                first = next(line for line in lines if line.startswith(b'data: '))
+                assert json.loads(first[6:])['type'] == 'message_start', first
+                assert request('GET', '/admin/runtime/system-update/status').json()['active'] > 0
+                submitted = submit(index, prepared=ready['operation_id'])
+                operation = wait_for(finished, 'V2 有待回执时中央安装未结束')
+                try:
+                    assert all(json.loads(line[6:]).get('type') != 'message_stop'
+                        for line in lines if line.startswith(b'data: '))
+                except requests.exceptions.ChunkedEncodingError:
+                    pass
+            assert operation['phase'] in ('succeeded', 'succeeded_cleanup_pending'), operation
+            assert read_gate(update_root / 'gate', deployment)['phase'] == 'idle'
+            reuse = tui_install_reuse_account and index == 3
+            target = releases[2 if reuse else index]['account']['release']
+            control_release = releases[index]['control']['release']
+            wait_for(lambda: prepared_node(node['id'], control_release), '仍有原工具时 SSH 节点未换版')
+
+            def roles_updated():
+                """确认两个账号已实际换成目标镜像。@return 已换代角色或空。"""
+                rows = {row['environment_id']: row for row in account_rows()}
+                selected = {}
+                for side, old in previous.items():
+                    current = rows[old['environment_id']]
+                    if current['generation'] < old['generation'] or not reuse and current['generation'] == old['generation']:
+                        return None
+                    for role in ('container_id', 'sender_container_id', 'network_container_id'):
+                        actual = client.containers.get(current[role])
+                        if actual.labels.get('vibebench.release') != target or actual.status != 'running':
+                            return None
+                        if reuse:
+                            assert current['generation'] == old['generation'] and actual.id == old[role]
+                            continue
+                        assert actual.id != old[role]
+                        try:
+                            original = client.containers.get(old[role])
+                        except docker.errors.NotFound:
+                            continue
+                        assert not original.attrs['State']['Running'] and original.attrs['State']['Pid'] == 0
+                    selected[side] = current
+                return selected
+
+            current = wait_for(roles_updated, '原回执待返回时本机与 SSH 三角色未完成换版')
+            upgraded = {}
+            for side, item in pending.items():
+                headers, body = item['headers'], item['body']
+                availability = {}
+
+                def sender_ready():
+                    """记录判断就绪所需的脱敏事实。@return 当前 V2 是否可用。"""
+                    response = request('GET', f'/admin/accounts/{item["gateway_id"]}')
+                    availability['http_status'] = response.status_code
+                    if not response.ok:
+                        return False
+                    value = response.json()
+                    availability['reason'] = value.get('tui_v2_unavailable_reason')
+                    return value.get('tui_v2_available')
+
+                try:
+                    wait_for(sender_ready, f'{side} 新代次的 V2 sender 未就绪', timeout=30)
+                except AssertionError as error:
+                    raise AssertionError(f'{error}，观察 {availability}') from None
+                fresh = request('POST', '/v1/messages', headers={**headers, 'x-session-id': str(uuid.uuid4())},
+                    json={**body, 'tools': [], 'stream': False,
+                        'messages': [{'role': 'user', 'content': 'first-new-' + side}]})
+                assert fresh.status_code == 200 and 'first-new-' + side in fresh.text, fresh.text[:512]
+                upgraded[side] = {'old_generation': previous[side]['generation'], 'generation': current[side]['generation'],
+                    'sender': current[side]['sender_container_id'], 'first_new_request': fresh.status_code}
+            passed('工具回执待交时两侧已完成安装并恢复接单', operation_id=submitted['operation_id'],
+                target=control_release, account_release=target, reused_account_image=reuse, accounts=upgraded,
+                cancelled_old_stream=True, database_snapshot=operation['database_snapshot'], cleanup_phase=operation['phase'])
+            return current
+
+        def check_install_tools(pending, node):
+            """核对第一次或连续两次安装后原工具仍只被消费一次。@param pending 原组。
+            @param node 旧 SSH 节点。@return 本次安装证据。"""
+            current = {side: item['installed'] for side, item in pending.items()}
+            target = 3 if tui_install_chain else 2
+            for index in range(2, target + 1):
+                current = install_while_tools_pending(index, pending, node, current)
+            delivered = {}
+            for side, item in pending.items():
+                headers, body, tool = (item[key] for key in ('headers', 'body', 'tool'))
+                follow = {**body, 'stream': False, 'messages': [*body['messages'], {'role': 'assistant', 'content': [tool]},
+                    {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': tool['id'], 'content': item['output']}]}]}
+                with ThreadPoolExecutor(max_workers=2) as workers:
+                    responses = list(workers.map(
+                        lambda _: request('POST', '/v1/messages', headers=headers, json=follow), range(2)))
+                response = next((item for item in responses if item.status_code == 200), None)
+                assert response is not None, [item.status_code for item in responses]
+                assert all(item.status_code in (400, 409) or item.status_code == 200 and item.content == response.content
+                    for item in responses)
+                duplicate = request('POST', '/v1/messages', headers=headers, json=follow)
+                assert duplicate.status_code == 400 or (duplicate.status_code == 200 and duplicate.content == response.content)
+                delivered[side] = {'original_generation': item['installed']['generation'],
+                    'generation': current[side]['generation'], 'receipt': response.status_code,
+                    'concurrent': [item.status_code for item in responses], 'duplicate': duplicate.status_code, 'tool': tool['id']}
+            model_log = [json.loads(line) for line in (proxy_data / 'evidence.jsonl').read_text().splitlines()]
+            deliveries = [tool for event in model_log if event['kind'] == 'tui-install-receipt' for tool in event['tools']]
+            assert sorted(deliveries) == sorted(item['tool']['id'] for item in pending.values()), deliveries
+            passed('本机与 SSH 各接回一次 v1.51.0 的原 Bash', source='v1.51.0',
+                target=releases[target]['account']['release'], accounts=delivered, model_receipts=deliveries)
+            return {'deployment': deployment, 'scenes': results, 'real_model_calls': 0}
+
         try:
-            for index in range(3 if native_transition_only else 4):
+            for index in range(3 if native_transition_only or tui_install_inputs and not tui_install_chain else 4):
                 release = f'ci-{counter + index}-1'
                 images = {}
-                build_revision = history_revision if native_root and index <= 1 else revision
+                historical = history_revision is not None and index <= 1
+                build_revision = history_revision if historical else revision
+                release_source = history_source if historical else REPO
                 extra_arguments = ['--build-arg', 'CONTROL_BASE=' + control_base, '--build-arg', 'ACCOUNT_BASE=' + account_base]
                 if fast_transition and not candidate:
                     extra_arguments += ['--build-arg', 'FAST_SWITCH=' + str(int(index > 0)),
-                        '--build-arg', 'LOCAL_ROLLOUT=' + str(int(index in (1, 2)))]
+                        '--build-arg', 'LOCAL_ROLLOUT=' + str(int(index in (1, 2) or tui_install_chain and index == 3))]
+                if tui_install_inputs and index < 2:
+                    extra_arguments += ['-f', str(context / 'Dockerfile.tui-history')]
+                if continuation_source is not None and index == 3:
+                    release_source = continuation_source
+                    extra_arguments += ['-f', str(context / 'Dockerfile.tui-continuation')]
                 if candidate:
                     bases = ({'control': control_base, 'account': account_base} if index == 0
                         else {role: candidate['images'][role]['reference'] for role in ('control', 'account')})
@@ -695,10 +1052,13 @@ finally:r.heartbeat_pool.shutdown()
                     reference = f'ghcr.io/silentflower/{prefix}-{role}:v3-{release}'
                     references.append(reference)
                     build_metadata = root / f'build-{index}-{role}.json'
+                    labels = ['--label', KERNEL_LABEL + '=' + json.dumps(kernel_label, separators=(',', ':'))] if (
+                        tui_install_inputs and index >= 2 and role == 'account') else []
                     built = subprocess.run(['docker', 'build', '--pull=false', '--progress=plain', '--target', role,
                         '--metadata-file', str(build_metadata), '--build-arg', 'RELEASE=' + release,
                         '--build-arg', 'REVISION=' + build_revision, '--build-arg', 'CONTENT=' + ('new' if index >= 2 else 'old'),
-                        *extra_arguments, '-t', reference, str(context)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                        *extra_arguments, *labels, '-t', reference, str(context)], check=True,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                     image = client.images.get(reference)
                     # 容器镜像仓库驱动可能只在明确导出的进度行公布原始配置摘要。
                     config_digest = strict_json(build_metadata.read_bytes()).get('containerimage.config.digest')
@@ -726,7 +1086,7 @@ finally:r.heartbeat_pool.shutdown()
                     verify_database_compatibility(manifest, public, evidence_path, history_root=root / 'history')
                 value = create_release(manifest, REPO / 'deploy/flower2api/system-update-policy.json', folder, key,
                     [counter + index, 1], '隔离平台更新验证',
-                    root=native_history_source if native_root and index <= 1 else REPO, migration_evidence=evidence_path)
+                    root=release_source, migration_evidence=evidence_path)
                 if candidate and index == 0:
                     # 合成历史发行绑定真实旧镜像，旧合同取自已归档的预热版本。
                     for name, digest in {'bench': 'e7232926f126ec2a3ad60b3f346c4a7ad473d66497617acc6773c0c05117674b',
@@ -744,7 +1104,7 @@ finally:r.heartbeat_pool.shutdown()
                     history.mkdir()
                     shutil.copytree(folder, history / value['release'])
                     create_index(folder / 'system-release.json', None, history / 'index.json', key)
-                if index >= 2 and not native_root:
+                if index >= 2 and not native_root and not tui_install_inputs:
                     value['account']['content_sha256'] = hashlib.sha256(b'isolated-account-new-content').hexdigest()
                     atomic_json(folder / 'system-release.json', value)
                     (folder / 'system-release.sig').unlink()
@@ -757,6 +1117,11 @@ finally:r.heartbeat_pool.shutdown()
                         shutil.copy2(evidence_path, output / ('compatibility-' + str(index) + '.json'))
             if candidate:
                 atomic_json(output / 'provenance.json', {'verification_only': True, 'public_key': public, 'candidate': candidate})
+            if tui_install_inputs:
+                contents = [value['account']['content_sha256'] for value in releases[initial_index:]]
+                assert contents[0] != contents[1], '首升的原账号与目标账号内容应当实际不同'
+                if tui_install_chain:
+                    assert (contents[1] == contents[2]) == tui_install_reuse_account, '第二次安装的账号内容与所选场景不符'
             passed('真实镜像、独立签名和原始构建清单准备', releases=[item['release'] for item in releases])
             with socket.socket() as port:
                 port.bind(('127.0.0.1', 0))
@@ -766,8 +1131,11 @@ finally:r.heartbeat_pool.shutdown()
                 'V3_RELEASE': initial['control']['release'],
                 'V3_CONTROL_IMAGE': initial['control']['reference'], 'V3_ACCOUNT_IMAGE': initial['account']['reference'],
                 'V3_ADMIN_PASSWORD': uuid.uuid4().hex * 2, 'V3_INTERNAL_TOKEN': uuid.uuid4().hex * 2,
-                'V3_SESSION_SECRET': uuid.uuid4().hex * 2, 'V3_ACCOUNT_MEMORY': 'unlimited' if native_root else '1536m',
+                'V3_SESSION_SECRET': uuid.uuid4().hex * 2,
+                'V3_ACCOUNT_MEMORY': 'unlimited' if native_root else '4g' if tui_install_inputs else '1536m',
                 'V3_MAX_ACTIVE_ACCOUNTS': '3' if fast_transition and not candidate else '2'}
+            if tui_install_inputs:
+                values['V3_NATIVE_SENDER_MEMORY'] = '1g'
             atomic_text(env, ''.join(key + '=' + value + '\n' for key, value in values.items()))
             for directory in (data, data / 'gateway', data / 'bench'):
                 directory.mkdir(mode=0o700, exist_ok=True)
@@ -795,7 +1163,10 @@ finally:r.heartbeat_pool.shutdown()
                 '-f', str(override), 'up', '-d'], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             wait_for(runtime_ready, '底座控制服务未就绪')
             finalize_installation(update_root / 'policy.json', apply=True)
-            seed_accounts()
+            if tui_install_inputs:
+                pending_tools, install_node = seed_install_tools(subnets[2])
+            else:
+                seed_accounts()
             catalog_path = None
             for index, folder in enumerate(folders):
                 destination = update_root / 'releases' / releases[index]['release']
@@ -807,6 +1178,11 @@ finally:r.heartbeat_pool.shutdown()
             state = strict_json(safe_read(update_root / 'state.json'))
             state['catalog'] = strict_json(catalog_path.read_bytes())
             atomic_json(update_root / 'state.json', state)
+            if tui_install_inputs:
+                refresh_fixed_host()
+                report = check_install_tools(pending_tools, install_node)
+                atomic_json(output / 'results.json', report)
+                return report
             start_worker()
             if candidate or native_root:
                 def control(*arguments):
@@ -1153,15 +1529,24 @@ def main() -> None:
     parser.add_argument('--account-base', help='隔离旧版账号镜像')
     parser.add_argument('--migration-manifest', type=Path, help='使用真实旧/新镜像验收迁移底座接入及故障恢复')
     parser.add_argument('--fast-transition', action='store_true', help='验收首次兼容换版、推理关断和离线节点恢复')
+    parser.add_argument('--tui-install', nargs=2, type=Path, metavar=('OLD_BINARIES', 'CLI_DIRECTORY'),
+        help='从明确指定的 v1.51.0 正式底座演练本机及 SSH 上带旧 V2 工具回执的首次安装')
+    parser.add_argument('--tui-install-chain', action='store_true', help='配合 --tui-install，在连续两次换版后回填最早原组')
+    parser.add_argument('--tui-install-reuse-account', action='store_true', help='配合 --tui-install-chain，第二次复用账号镜像')
     parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--fixed-host', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--policy', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--fault', choices=('health', 'switched-crash', 'partial-account', 'first-database-crash', 'restoring-crash', 'rolling-accounts'), help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.worker:
-        worker(args.policy, args.fault)
+        worker(args.policy, args.fault, fixed_host=args.fixed_host)
         return
     if not args.output:
         parser.error('需要 --output 脱敏证据目录')
+    if args.tui_install_chain and not args.tui_install:
+        parser.error('--tui-install-chain 需要 --tui-install')
+    if args.tui_install_reuse_account and not args.tui_install_chain:
+        parser.error('--tui-install-reuse-account 需要 --tui-install-chain')
     if args.retention_only:
         report = verify_retention(args.output)
         print(json.dumps({'passed': report['passed'], 'real_model_calls': 0}, ensure_ascii=False))
@@ -1169,7 +1554,9 @@ def main() -> None:
     report = verify(args.output, args.gateway_binary, args.sender_binary, args.migration_manifest, args.native_runtime_root,
         args.control_base, args.account_base, fast_transition=args.fast_transition,
         native_history_control=args.native_history_control, native_history_account=args.native_history_account,
-        native_history_source=args.native_history_source, native_transition_only=args.native_transition_only)
+        native_history_source=args.native_history_source, native_transition_only=args.native_transition_only,
+        tui_install_inputs=tuple(path.resolve() for path in args.tui_install) if args.tui_install else None,
+        tui_install_chain=args.tui_install_chain, tui_install_reuse_account=args.tui_install_reuse_account)
     print(json.dumps({'passed': len(report['scenes']), 'real_model_calls': 0}, ensure_ascii=False))
 
 

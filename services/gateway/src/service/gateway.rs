@@ -2570,6 +2570,7 @@ impl GatewayService {
                         self.native_signature_repairs.contains(session, &body_map)
                     })),
                 };
+                let receipt_generation = turn.as_ref().and_then(NativeTurn::receipt_generation);
                 let mut prepared = runtime_transport::prepare_tui(
                     sender.clone(),
                     principal.id,
@@ -2577,6 +2578,7 @@ impl GatewayService {
                     input,
                     request.deadline(),
                     draining || owned_tool_group,
+                    receipt_generation,
                 )
                 .await;
                 // 原组在本账号，但本次历史属于另一条分支。只在首次准备且模型尚未许可时转换。
@@ -2586,7 +2588,7 @@ impl GatewayService {
                         code: "tool_history_changed",
                         ..
                     })
-                ) && owned_tool_group
+                ) && owned_tool_group && receipt_generation.is_none()
                     && !draining
                     && let (Some(session), Some(key), Some(original)) =
                         (original_session, reconnect_key.as_ref(), turn.as_ref())
@@ -2621,6 +2623,7 @@ impl GatewayService {
                         input,
                         request.deadline(),
                         false,
+                        None,
                     )
                     .await;
                 }

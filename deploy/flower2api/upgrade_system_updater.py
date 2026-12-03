@@ -19,10 +19,25 @@ from install_system_updater import REPO, SOURCE_FILES
 from source_layout import source_path
 from runtime_files import atomic_json, atomic_text, directory_fd
 from storage_maintenance import acquire_storage_lock
-from system_update_contract import safe_read, strict_json
+from system_update_contract import MANIFEST_LIMIT, safe_read, strict_json
 from system_update_gate import read_gate
 from system_update_connection import UnixUpdateConnection
 from system_updater import STATE_LIMIT, SystemUpdater, validate_policy
+
+
+# 只放宽固定 Python 源文件。实际宿主已超过 128 KiB，给单个源码预留到 256 KiB。
+_FIXED_PYTHON_SOURCE_LIMIT = 256 * 1024
+
+
+def _read_fixed_source(path: Path, *, private: bool = False) -> bytes:
+    """用源码预算读取 SOURCE_FILES 指定的文件。
+
+    :param path: 已由固定源码清单封闭的文件路径。
+    :param private: 是否执行原私有副本的属主、权限及链接检查。
+    :return: 用于原值比较和摘要核对的完整字节。
+    """
+    limit = _FIXED_PYTHON_SOURCE_LIMIT if path.suffix == '.py' else MANIFEST_LIMIT
+    return safe_read(path, limit, private=private)
 
 
 def _systemctl(*arguments: str) -> str:
@@ -130,8 +145,8 @@ def _upgrade(policy_path: Path, source_root: Path, service: str, *, apply: bool,
     before, after = {}, {}
     for name in SOURCE_FILES:
         target = root / 'source' / name
-        before[name] = safe_read(target) if target.exists() or target.is_symlink() else None
-        after[name] = safe_read(source_path(source_root, name))
+        before[name] = _read_fixed_source(target) if target.exists() or target.is_symlink() else None
+        after[name] = _read_fixed_source(source_path(source_root, name))
     plan = {'status': 'planned', 'deployment': policy['deployment'], 'service': service,
         'from_protocol': 1, 'to_protocol': 2, 'previous_upgrades': sorted(journals),
         'before_policy_sha256': hashlib.sha256(original_policy).hexdigest(),
@@ -175,7 +190,7 @@ def _upgrade(policy_path: Path, source_root: Path, service: str, *, apply: bool,
             raise ValueError('停止服务后现场发生变化，保留原操作恢复权')
         for name in SOURCE_FILES:
             target = root / 'source' / name
-            actual = safe_read(target) if target.exists() or target.is_symlink() else None
+            actual = _read_fixed_source(target) if target.exists() or target.is_symlink() else None
             if actual != before[name]:
                 raise ValueError('底座源码在预览后发生变化')
             # 意图先记录；文件替换中断时保留精确的原、新 SHA 和恢复副本。
@@ -231,7 +246,7 @@ def _upgrade(policy_path: Path, source_root: Path, service: str, *, apply: bool,
                 raise ValueError('停止服务后发现后来操作，保留当前源码与安装状态')
             for name in reversed(changed):
                 target = root / 'source' / name
-                actual = safe_read(target) if target.exists() or target.is_symlink() else None
+                actual = _read_fixed_source(target) if target.exists() or target.is_symlink() else None
                 if actual not in (before[name], after[name]):
                     raise ValueError('底座恢复遇到外来源码变更，保留恢复材料')
                 if before[name] is None:
@@ -299,7 +314,7 @@ def recover_upgrade(policy_path: Path, service: str, identifier: str, *, apply: 
         target_policy, target_state = {**policy, 'schema_version': 2}, _target_state(state)
         before = {}
         for entry in files:
-            raw = None if entry['before_sha256'] is None else safe_read(folder / 'before' / entry['path'], private=True)
+            raw = None if entry['before_sha256'] is None else _read_fixed_source(folder / 'before' / entry['path'], private=True)
             if (raw is not None and hashlib.sha256(raw).hexdigest() != entry['before_sha256']
                     or not re.fullmatch(r'[0-9a-f]{64}', entry['after_sha256'])):
                 raise ValueError('底座恢复源码副本摘要无效')
@@ -315,7 +330,7 @@ def recover_upgrade(policy_path: Path, service: str, identifier: str, *, apply: 
                 raise ValueError('底座恢复发现后来操作或外来状态，保留现场')
             for entry in files:
                 target = root / 'source' / entry['path']
-                actual = safe_read(target) if target.exists() or target.is_symlink() else None
+                actual = _read_fixed_source(target) if target.exists() or target.is_symlink() else None
                 digest = hashlib.sha256(actual).hexdigest() if actual is not None else None
                 if digest not in (entry['before_sha256'], entry['after_sha256']):
                     raise ValueError('底座恢复遇到外来源码变更，保留恢复材料')

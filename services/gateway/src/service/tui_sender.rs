@@ -92,6 +92,8 @@ struct Identity {
     deadline_unix_ms: u64,
     continuation_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     agent_hint: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     agent_summary: bool,
@@ -111,6 +113,9 @@ impl Identity {
             || binding.generation == 0
             || binding.release_id.is_empty()
             || identity.principal_id <= 0
+            || identity.receipt_generation.is_some_and(|source| {
+                source == 0 || source >= binding.generation || !identity.continuation_only
+            })
             || (identity.agent_summary
                 && (identity.agent_hint.is_none() || identity.continuation_only))
             || !valid_id(&identity.session_id)
@@ -443,6 +448,7 @@ struct VerifiedSource {
     proof: Value,
     idle: bool,
     receipt_idle: Option<bool>,
+    receipt_parked: bool,
     cli_version: Option<String>,
     model_headers: bool,
     model_header_policy: bool,
@@ -486,6 +492,7 @@ async fn verify_source(
         proof,
         idle,
         receipt_idle: reply["receipt_idle"].as_bool(),
+        receipt_parked: reply["receipt_idle"] == false && reply["receipt_parked"] == true,
         cli_version: tui_status_cli_version(&reply),
         capture_http: reply["capture_http_protocol"].as_u64() == Some(1),
         model_headers: reply["model_headers_protocol"].as_u64() == Some(1),
@@ -561,6 +568,7 @@ impl TuiSender {
         Ok(TuiSenderStatus {
             idle: source.idle && inactive,
             receipt_idle: source.receipt_idle.map(|idle| idle && inactive),
+            receipt_parked: source.receipt_parked,
             agent_summary: source.agent_summary,
             system_prompt_policy: source.managed_oauth && source.system_prompt_policy,
             direct_https: source.managed_oauth && source.oauth_file && source.direct_https,
@@ -2148,6 +2156,7 @@ mod tests {
                 reservation_id: Uuid::new_v4().to_string(),
                 deadline_unix_ms: now_ms() + 30_000,
                 continuation_only: false,
+                receipt_generation: None,
                 agent_summary: false,
                 agent_hint: None,
             }
@@ -3264,6 +3273,7 @@ mod tests {
         let source = Source::new();
         let probe = TuiReceiptProbe {
             tool_group: Some("a".repeat(64)),
+            previous_generation: None,
             principal_id: 1,
             session_id: "original".into(),
         };

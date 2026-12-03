@@ -1730,6 +1730,31 @@ class HostDeployment:
             'control_release': target['control']['release'], 'account_release': target['account']['release'],
             'target_image_id': target_id, 'environments': entries, 'stopped_environments': stopped_entries,
             'rebuilt_environments': rebuilt_entries}
+        if operation.get('action') == 'install' and operation.get('rolling_accounts'):
+            images = self.verify_images(target)
+            if all((image.get('Config', {}).get('Labels') or {}).get('vibebench.tui-install-handoff') == '1'
+                    for image in (images['control'], images['account'])):
+                # 节点独立更新仍需从同一次安装获得授权，普通同步不取得此范围。
+                nodes = {}
+                for node in operation['before'].get('nodes', []):
+                    prepared = node['preparation']
+                    control = prepared.get('current_release') or prepared.get('release')
+                    if control and (control != record['control_release']
+                            or prepared.get('account_release') != record['account_release']):
+                        nodes[str(node['id'])] = {'node_key': node['node_key'], 'revision': node['revision'],
+                            'release': control, 'environments': {}}
+                if nodes:
+                    with closing(sqlite3.connect((self.data / 'bench/db.sqlite').as_uri() + '?mode=ro', uri=True)) as db:
+                        for node_id, environment, account_id, gateway_id, generation in db.execute(
+                                'SELECT b.node_id,e.environment_id,a.id,a.cc2api_account_id,e.generation '
+                                'FROM account_node_assignments b JOIN accounts a ON a.id=b.account_id '
+                                'JOIN account_environments e ON e.account_id=a.id WHERE b.phase=? '
+                                'AND a.deleted_at IS NULL AND a.cc2api_account_id IS NOT NULL AND e.generation>0',
+                                ('ready',)):
+                            if str(node_id) in nodes:
+                                nodes[str(node_id)]['environments'][environment] = {'account_id': account_id,
+                                    'gateway_account_id': gateway_id, 'generation': generation}
+                record['tui_install_nodes'] = nodes
         atomic_json(rollout_path(self.gate, record['control_release']), record)
         return accounts
 

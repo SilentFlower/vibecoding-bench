@@ -109,6 +109,11 @@ class Upstream(BaseHTTPRequestHandler):
         tool_fixture = self.path.startswith('/v1/messages') and (ROOT / 'cli-tools').exists()
         tool_result = any(isinstance(item, dict) and item.get('type') == 'tool_result'
             for message in payload.get('messages', []) for item in (message.get('content') if isinstance(message.get('content'), list) else []))
+        install_tools = (ROOT / 'tui-install-tools').exists()
+        if install_tools and b'slow-cancel-install-ssh' in body:
+            marker = 'slow-cancel-install-ssh'
+        install_tool = next((tool for tool in payload.get('tools', [])
+            if tool.get('description') == '隔离安装 Bash'), None) if install_tools else None
         if tool_fixture:
             marker = 'isolation-tool-complete' if tool_result else 'isolation-tool-start'
         record('upstream', marker=marker, path=self.path, body_sha256=hashlib.sha256(body).hexdigest(),
@@ -159,6 +164,18 @@ class Upstream(BaseHTTPRequestHandler):
                     "printf 'int main(void){return 0;}\\n' > isolation.c && cc isolation.c -o isolation-program && ./isolation-program && id -u > official-cli-tool.txt",
                     'description': '执行本地隔离构建夹具'})}})
             sequence[-2][1]['delta']['stop_reason'] = 'tool_use'
+        if install_tool and not tool_result and str(marker).startswith('install-tool-'):
+            sequence[1] = ('content_block_start', {'type': 'content_block_start', 'index': 0,
+                'content_block': {'type': 'tool_use', 'id': 'toolu_' + marker.removeprefix('install-tool-'),
+                    'name': install_tool['name'], 'input': {}}})
+            sequence[2] = ('content_block_delta', {'type': 'content_block_delta', 'index': 0,
+                'delta': {'type': 'input_json_delta', 'partial_json': json.dumps({'command': 'printf %s isolated-result'})}})
+            sequence[-2][1]['delta']['stop_reason'] = 'tool_use'
+        if install_tools and tool_result:
+            groups = [item['tool_use_id'] for message in payload.get('messages', [])
+                for item in (message.get('content') if isinstance(message.get('content'), list) else [])
+                if isinstance(item, dict) and item.get('type') == 'tool_result']
+            record('tui-install-receipt', tools=groups)
         slow = str(marker).startswith('slow-')
         repeats = 600 if str(marker).startswith('slow-cancel') else 1800 if marker in ('slow-restart', 'slow-kernel') else 1
 

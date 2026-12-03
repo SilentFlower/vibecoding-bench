@@ -345,7 +345,9 @@ async fn maintenance_waits_without_failure_and_reopens_promptly() {
     drop(prewarmer);
     yield_now().await;
     let prewarmer = NativePrewarmer::new(accounts.clone(), Default::default());
-    prewarmer.start_with_retries([0, 1, 2]);
+    // 首轮已经立即排队。补偿留出间隔，下面的计数可以区分首轮与自动恢复。
+    let retries_after_first_probe = [1, 2, 3];
+    prewarmer.start_with_retries(retries_after_first_probe);
     wait_state(&prewarmer, account.id, "failed", None).await;
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     // 控制面首次启动迟到，继续沿原启动补偿恢复，保持原有启动速度。
@@ -357,7 +359,7 @@ async fn maintenance_waits_without_failure_and_reopens_promptly() {
     yield_now().await;
     failing.store(true, Ordering::SeqCst);
     let prewarmer = NativePrewarmer::new(accounts.clone(), Default::default());
-    prewarmer.start_with_retries([0, 1, 2]);
+    prewarmer.start_with_retries(retries_after_first_probe);
     let failed = wait_state(&prewarmer, account.id, "failed", None).await;
     assert_eq!(calls.load(Ordering::SeqCst), 4);
     gate["phase"] = json!("blocked");

@@ -34,13 +34,28 @@ class EnvironmentFence(BaseModel):
     generation: StrictInt = Field(ge=0)
 
 
-def fence_environment(runtime, row: dict, request: EnvironmentFence, *, agy: bool = False) -> dict:
+def sender_install_busy(runtime, row: dict, system_install: bool) -> bool:
+    """核对已经取得排他许可的原 sender。@param runtime 原运行时。@param row 原环境。
+    @param system_install 经系统安装授权停止等待工具的进程。@return 是否仍需等待其它活动。
+    """
+    active = runtime._running_sender_active(row)
+    if not active or not system_install:
+        return bool(active)
+    # 旧 sender 把原工具等待计作一个活动。其它连接仍按原停止条件处理。
+    value = runtime._sender_status(row)
+    tui = value.get('tui_v2') or {}
+    return value.get('active') != 1 or tui.get('ready') is not True or tui.get('idle') is not False
+
+
+def fence_environment(runtime, row: dict, request: EnvironmentFence, *, agy: bool = False,
+                      system_install: bool = False) -> dict:
     """在中央排空门禁及环境锁内停止原角色，持久拒绝旧源唤醒。
 
     :param runtime: 原节点的实际AccountRuntime。
     :param row: 原节点实际环境行。
     :param request: 中央按原分配冻结的身份。
     :param agy: 源是已经核对的独立 AGY 网关环境。
+    :param system_install: 已取得原账号排他许可的系统安装。
     :return: 包含真实停止容器的隔离回执，未知或活动状态抛错保留现场。
     """
     if (request.node_key != (getattr(runtime, 'node_key', None) or 'local')
@@ -93,7 +108,7 @@ def fence_environment(runtime, row: dict, request: EnvironmentFence, *, agy: boo
                 value = json.loads(observed.output)
                 if not isinstance(value, dict) or value.get('orphans') != []:
                     raise RuntimeBusy('源CLI仍有未登记的实际进程，请先收口')
-    if runtime._running_sender_active(row):
+    if sender_install_busy(runtime, row, system_install and not agy):
         raise RuntimeBusy('源发送器仍有活动请求，请等待原请求完成')
     # 隔离意图先于Docker停止持久化，崩溃后普通准备也会因该记录拒绝旧源唤醒。
     atomic_json(path, {**identity, 'phase': 'fencing'})

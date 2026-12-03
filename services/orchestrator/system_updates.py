@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import time
 from sqlite3 import Error as DatabaseError
 from contextlib import ExitStack, contextmanager
 from threading import Event, Thread
@@ -28,7 +29,8 @@ from native_sender import builtin_config
 from runtime_files import atomic_json
 from system_update_contract import MANIFEST_LIMIT, safe_read, strict_json, validate_operation
 from system_update_gate import CONTROL_HEALTH_TIMEOUT_SECONDS, UPDATE_GATE
-from system_update_rollout import read_rollout
+from system_update_rollout import local_install_sources, read_rollout, tui_install_scope
+from cluster_environment import sender_install_busy
 from system_update_stopped import HOST_READ_PATH, stopped_environment
 from cluster_migration_maintenance import paused_migration_lease
 from cluster_store import ClusterStore
@@ -534,7 +536,8 @@ def environment_sources(runtime, *, observe_remote: bool = True) -> list[dict]:
 
 
 def partial_restore_ready(runtime, row: dict, account: dict | None, allowed_image_ids: list[str], *,
-                          lease_proof: dict | None = None, rolling: bool = False) -> None:
+                          lease_proof: dict | None = None, rolling: bool = False,
+                          system_install: bool = False) -> None:
     """核验本操作造成的部分角色可安全收口，外来镜像和未知活动保持阻断。
 
     :param runtime: 原版运行时。
@@ -543,6 +546,7 @@ def partial_restore_ready(runtime, row: dict, account: dict | None, allowed_imag
     :param allowed_image_ids: 宿主持久意图固定的原／候选真实镜像 ID。
     :param lease_proof: 本账号滚动持有的排他许可。
     :param rolling: 账号滚动在平台开放期间使用自己的活动登记。
+    :param system_install: 已核对本次安装及原角色许可。
     :return: None；证据异常拒绝恢复。
     """
     if (not 1 <= len(allowed_image_ids) <= 2 or any(not re.fullmatch(r'sha256:[a-f0-9]{64}', value) for value in allowed_image_ids)
@@ -579,7 +583,7 @@ def partial_restore_ready(runtime, row: dict, account: dict | None, allowed_imag
             result = container.exec_run(['python3', '-I', '/usr/local/bin/v3-cli-control', 'orphans'])
             if result.exit_code or len(result.output) > 65536 or strict_json(result.output, 65536).get('orphans') != []:
                 raise ValueError('部分恢复存在实际 CLI 活动')
-    if runtime._running_sender_active(row):
+    if sender_install_busy(runtime, row, system_install):
         raise ValueError('部分恢复存在发送器活动')
 
 
@@ -592,7 +596,7 @@ class AccountRolloutWaitingForReceipt(AccountRolloutWaiting):
 
 
 @contextmanager
-def _rollout_lease(runtime, gateway_id: int | None, owner: str):
+def _rollout_lease(runtime, gateway_id: int | None, owner: str, *, install_scope: dict | None = None):
     if gateway_id is None:
         yield None
         return
@@ -604,15 +608,15 @@ def _rollout_lease(runtime, gateway_id: int | None, owner: str):
         for holder in snapshot.get('holders', []))
     if snapshot.get('active') or snapshot.get('importing') or foreign or (previous and previous['owner'] != owner):
         # 原回执仍在时登记专属续办。其他活动先结束也不会丢失本账号的自动重试。
-        if snapshot.get('tui_pending') is True:
+        if not install_scope and snapshot.get('tui_pending') is True:
             raise AccountRolloutWaitingForReceipt()
         raise AccountRolloutWaiting()
     # 环境锁保证只有本次尝试能收回同一维护所有者。进程重启后租约会进入对账。
     if previous:
         gateway._request('POST', path, {'operation': 'release', 'owner': owner, 'generation': previous['generation']})
-    if snapshot.get('tui_pending') is True:
+    if not install_scope and snapshot.get('tui_pending') is True:
         raise AccountRolloutWaitingForReceipt()
-    if snapshot.get('waiting'):
+    if snapshot.get('waiting') and not install_scope:
         raise AccountRolloutWaiting()
     proof = gateway._request('POST', path, {'operation': 'prepare', 'owner': owner}).get('lease')
     if not proof or proof['owner'] != owner or not proof['exclusive']:
@@ -631,7 +635,8 @@ def _rollout_lease(runtime, gateway_id: int | None, owner: str):
 
     heartbeat = Thread(target=renew, daemon=True, name='v3-update-account-lease')
     try:
-        claimed = gateway._request('POST', path, {'operation': 'claim', **identity}).get('lease')
+        scope = {'system_install': install_scope} if install_scope else {}
+        claimed = gateway._request('POST', path, {'operation': 'claim', **identity, **scope}).get('lease')
         if not claimed or claimed.get('phase') != 'claimed' or any(claimed.get(key) != value for key, value in identity.items()):
             raise AccountRolloutWaiting()
         heartbeat.start()
@@ -678,22 +683,26 @@ def rollout_account(runtime, body: EnvironmentUpdate, record: dict) -> str:
         checkpoint = runtime._root(row) / 'runtime/account-rollout.json'
         identity = {'operation_id': body.operation_id, 'environment_id': body.environment_id, 'original_generation': body.generation}
         try:
-            attempt = strict_json(safe_read(checkpoint, private=True))
+            previous = strict_json(safe_read(checkpoint, private=True))
         except FileNotFoundError:
-            attempt = None
-        if attempt and any(attempt.get(key) != value for key, value in identity.items()):
-            attempt = None
+            previous = None
+        attempt = previous if isinstance(previous, dict) and all(
+            previous.get(key) == value for key, value in identity.items()) else None
         previous_ids = entry['roles']
         target_image = record['target_image_id']
+        install_scope = tui_install_scope(record, {**row, 'generation': entry['generation']}) if (
+            'tui_install_nodes' in record and gateway_id is not None and not agy) else None
+        keep_stopped = (row['state'] == 'stopped' and not attempt) or bool(account and not account['enabled'])
         if not attempt:
             if row['generation'] != body.generation:
                 return 'needs_check'
-            if row['state'] == 'stopped' or (account and not account['enabled']):
+            if keep_stopped and not install_scope:
                 return 'stopped'
+            roles = {role: row[column] for role, column in ROLE_COLUMNS.items()}
             if (image_origin(runtime, row) != entry['origin']
-                    or {role: row[column] for role, column in ROLE_COLUMNS.items()} != previous_ids):
+                    or (roles != previous_ids and (row['state'] != 'stopped' or any(roles.values())))):
                 return 'needs_check'
-            if row['state'] not in ('ready', 'cli_reconcile'):
+            if row['state'] not in ('ready', 'cli_reconcile', 'stopped'):
                 return 'needs_check'
         elif row['generation'] not in (attempt['generation'], attempt['next_generation']):
             return 'needs_check'
@@ -701,32 +710,45 @@ def rollout_account(runtime, body: EnvironmentUpdate, record: dict) -> str:
             return 'waiting'
 
         owner = f'maintenance:system-update:{body.operation_id}:{body.environment_id}'
-        with _rollout_lease(runtime, gateway_id, owner) as proof:
+        with _rollout_lease(runtime, gateway_id, owner, install_scope=install_scope) as proof:
             binding = {'cc2api_account_id': gateway_id} if gateway_id is not None else None
             if gateway_id is not None:
                 control = runtime.gateway._request('GET', f'/admin/accounts/{gateway_id}/work-control')
                 configuration = runtime.gateway._request('GET', f'/admin/runtime/accounts/{gateway_id}/config')
-                if not control['work_enabled'] or configuration['status'] != 'active':
+                keep_stopped = keep_stopped or not control['work_enabled'] or configuration['status'] != 'active'
+                if keep_stopped and not install_scope:
                     return 'stopped'
                 if agy and configuration.get('credential_state', {}).get('phase') != 'ready':
                     return 'waiting'
             if attempt and attempt.get('completed') and row['state'] == 'stopped':
                 return 'stopped'
-            if runtime._running_sender_active(row):
+            stop_tui = bool(install_scope and row.get('sender_container_id') == previous_ids.get('sender'))
+            if sender_install_busy(runtime, row, stop_tui):
                 return 'waiting'
             current_image = image_origin(runtime, row) if any(row.get(column) for column in ROLE_COLUMNS.values()) else None
             finished = bool(attempt and row['generation'] == attempt['next_generation'] and row['state'] == 'ready'
                 and current_image and current_image['image_id'] == target_image)
             if not finished:
-                partial_restore_ready(runtime, row, binding, [entry['origin']['image_id'], target_image], lease_proof=proof, rolling=True)
+                partial_restore_ready(runtime, row, binding, [entry['origin']['image_id'], target_image],
+                    lease_proof=proof, rolling=True, system_install=stop_tui)
                 if gateway_id is not None and not agy:
                     validate_records(runtime._root(row), gateway_id)
-                resources = None if attempt else read_resources(runtime, row)
-                cpus = attempt['cpus'] if attempt else resources['cpus']
+                resources = None if attempt or keep_stopped else read_resources(runtime, row)
+                cpus = attempt['cpus'] if attempt else resources['cpus'] if resources else {}
                 if resources and resources['persisted_cpus'] and any(value < 0.01 for value in cpus.values()):
                     raise ValueError('原环境实际 CPU 额度与已保存策略不符')
                 with runtime.rollout_capacity(row):
+                    install_proof = (attempt or {}).get('tui_install')
+                    if not attempt and install_scope:
+                        source_release = entry['origin']['release']
+                        # 下一次安装覆盖检查点前，只承接已完成且与实际旧环境完全吻合的回执。
+                        install_proof = {'account_id': row['account_id'], 'gateway_account_id': gateway_id,
+                            'source_release': source_release, 'target_release': record['account_release'],
+                            'predecessors': local_install_sources(previous, body.environment_id, row['account_id'],
+                                gateway_id, row['generation'], source_release)}
                     attempt = {**identity, 'cpus': cpus, 'generation': row['generation'], 'next_generation': row['generation'] + 1}
+                    if install_proof:
+                        attempt['tui_install'] = install_proof
                     atomic_json(checkpoint, attempt)
                     try:
                         if agy:
@@ -738,6 +760,10 @@ def rollout_account(runtime, body: EnvironmentUpdate, record: dict) -> str:
                             runtime._update(row, state='stopped')
                             if gateway_id is not None:
                                 migrate_records(runtime._root(row), gateway_id)
+                            if keep_stopped:
+                                atomic_json(checkpoint, {**attempt, 'completed': True, 'stopped': True,
+                                    'completed_at': int(time.time())})
+                                return 'stopped'
                             row, _ = runtime.ensure(account, prepare_sender=gateway_id is not None, capacity_reserved=True)
                     except Exception:
                         runtime._update(row, state='reconcile')
@@ -747,11 +773,12 @@ def rollout_account(runtime, body: EnvironmentUpdate, record: dict) -> str:
                     or any(state != 'running' for state in runtime.role_status(row).values())):
                 raise ValueError('新环境代次或实际组件未通过验收')
             cpus = attempt['cpus']
-            if all(value >= 0.01 for value in cpus.values()):
+            if cpus and all(value >= 0.01 for value in cpus.values()):
                 resources = read_resources(runtime, row)
                 if resources['cpus'] != cpus:
                     set_resources(runtime, row, row['generation'], resources['revision'], cpus)
-            atomic_json(checkpoint, {**attempt, 'completed': True})
+            if attempt.get('completed') is not True:
+                atomic_json(checkpoint, {**attempt, 'completed': True, 'completed_at': int(time.time())})
         # 许可归还后保留无敏感字段的完成意图，重复回执可核对同一代次。
         return 'updated'
     finally:

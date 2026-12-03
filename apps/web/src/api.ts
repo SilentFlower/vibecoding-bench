@@ -435,7 +435,7 @@ export interface SystemTuiReceipt {
   account_id: number
   account_name: string
   revision: string
-  state: 'waiting' | 'recoverable' | 'deferred' | 'binding_changed' | 'recovered' | 'recovered_delivery_unknown'
+  state: 'waiting' | 'parked' | 'recoverable' | 'deferred' | 'binding_changed' | 'recovered' | 'recovered_delivery_unknown'
 }
 
 /** 待核对的 V2 回执页及下一页游标。 */

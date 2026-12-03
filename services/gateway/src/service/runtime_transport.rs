@@ -372,7 +372,10 @@ struct RuntimeBinding {
 
 /// 编排器核对过的源位置，仅用于比较原绑定，不能访问源发送器。
 #[derive(Deserialize)]
+#[derive(Clone)]
 struct TuiBindingProof {
+    #[serde(default)]
+    system_install: bool,
     account_id: i64,
     environment_id: String,
     generation: u64,
@@ -1151,6 +1154,8 @@ struct TuiReservationIdentity<'a> {
     deadline_unix_ms: u64,
     continuation_only: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    receipt_generation: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     agent_hint: Option<&'a str>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     agent_summary: bool,
@@ -1207,11 +1212,13 @@ fn tui_source_deadline(headers: &HeaderMap) -> Result<Option<Instant>, AppError>
 }
 
 /// 只在原 sender 的内部状态请求中使用的会话身份。
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TuiReceiptProbe {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) tool_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) previous_generation: Option<u64>,
     pub(super) principal_id: i64,
     pub(super) session_id: String,
 }
@@ -1246,6 +1253,7 @@ impl TuiReceiptProbe {
 pub(super) struct TuiSenderStatus {
     pub(super) idle: bool,
     pub(super) receipt_idle: Option<bool>,
+    pub(super) receipt_parked: bool,
     pub(super) agent_summary: bool,
     pub(super) system_prompt_policy: bool,
     pub(super) direct_https: bool,
@@ -1321,6 +1329,7 @@ async fn tui_status(
     Ok(TuiSenderStatus {
         idle: receipt_idle.unwrap_or(idle),
         receipt_idle,
+        receipt_parked: probe.is_some() && receipt_idle == Some(false) && tui["receipt_parked"] == true,
         agent_summary: tui["agent_summary_protocol"] == 1,
         system_prompt_policy: tui["client_system_prompt_policy_protocol"] == 1,
         direct_https: !fixture && tui["direct_https_protocol"] == 1,
@@ -1368,6 +1377,7 @@ struct TuiTransport {
     binding: TransportBinding,
     fixture: bool,
     predecessors: Vec<String>,
+    install_predecessors: Vec<String>,
     tui_oauth_profile: Option<Map<String, Value>>,
 }
 
@@ -1405,16 +1415,19 @@ async fn tui_transport(
     } else {
         client
     };
-    let predecessors = if fixture {
-        Vec::new()
+    let (predecessors, install_predecessors) = if fixture {
+        (Vec::new(), Vec::new())
     } else {
-        tui_predecessor_keys(&binding, tui_predecessors)
+        let install = tui_predecessor_keys(&binding, tui_predecessors.iter()
+            .filter(|proof| proof.system_install).cloned().collect());
+        (tui_predecessor_keys(&binding, tui_predecessors), install)
     };
     Ok(TuiTransport {
         client,
         binding,
         fixture,
         predecessors,
+        install_predecessors,
         tui_oauth_profile,
     })
 }
@@ -1431,17 +1444,24 @@ async fn probe_tui_account(
             binding,
             fixture,
             predecessors,
+            install_predecessors,
             ..
         } = tui_transport(account, None, registered, false).await?;
-        let status = tui_status(&client, &binding, fixture, probe, None).await?;
+        let proof = probe.cloned().map(|mut probe| {
+            probe.previous_generation = registered.and_then(|key| install_generation(&install_predecessors, key));
+            probe
+        });
+        let status = tui_status(&client, &binding, fixture, proof.as_ref(), None).await?;
         Ok(TuiBindingStatus {
             key: tui_sender_key(&binding, fixture),
             current_release: fixture || binding.release_id == configured_account_release(),
             idle: status.idle,
+            receipt_parked: status.receipt_parked,
             system_prompt_policy: status.system_prompt_policy,
             direct_https: status.direct_https,
             cli_version: status.cli_version,
             predecessors,
+            install_predecessors,
         })
     })
     .await
@@ -1462,13 +1482,20 @@ pub(super) struct TuiBindingStatus {
     pub(super) key: String,
     pub(super) current_release: bool,
     pub(super) idle: bool,
+    pub(super) receipt_parked: bool,
     pub(super) system_prompt_policy: bool,
     pub(super) direct_https: bool,
     pub(super) cli_version: Option<String>,
     predecessors: Vec<String>,
+    install_predecessors: Vec<String>,
 }
 
 impl TuiBindingStatus {
+    /// 核对原工具回执的安装前驱。@param registered 原绑定。@return 经证实的源代次。
+    pub(super) fn install_generation(&self, registered: &str) -> Option<u64> {
+        install_generation(&self.install_predecessors, registered)
+    }
+
     /// 判断原绑定已获准推进。@param registered 原绑定。@return 本次证据覆盖原登记。
     pub(super) fn can_advance(&self, registered: &str) -> bool {
         tui_binding_reaches(registered, &self.key)
@@ -1610,10 +1637,12 @@ pub(super) async fn tui_switch_status(account: &Account) -> Result<TuiBindingSta
         key: sender.key,
         current_release: true,
         idle: sender.idle,
+        receipt_parked: false,
         system_prompt_policy: sender.system_prompt_policy,
         direct_https: sender.direct_https,
         cli_version: sender.cli_version,
         predecessors: sender.predecessors,
+        install_predecessors: sender.install_predecessors,
     })
 }
 
@@ -1735,6 +1764,11 @@ fn tui_binding_reaches(registered: &str, verified: &str) -> bool {
     tui_same_binding(registered, verified) || tui_later_generation(registered, verified)
 }
 
+fn install_generation(predecessors: &[String], registered: &str) -> Option<u64> {
+    predecessors.iter().find(|key| tui_same_binding(registered, key))
+        .and_then(|key| tui_sender_key_parts(key).map(|(_, generation, _, _)| generation))
+}
+
 /// 已核验能力的当前 sender。后续准备直接复用同一已认证传输。
 #[derive(Clone)]
 pub(super) struct TuiReadySender {
@@ -1748,10 +1782,16 @@ pub(super) struct TuiReadySender {
     cli_version: Option<String>,
     direct_required: bool,
     predecessors: Vec<String>,
+    install_predecessors: Vec<String>,
     tui_oauth_profile: Option<Map<String, Value>>,
 }
 
 impl TuiReadySender {
+    /// 核对安装授权覆盖的原回执绑定。@param registered 原键。@return 原进程代次。
+    pub(super) fn install_generation(&self, registered: &str) -> Option<u64> {
+        install_generation(&self.install_predecessors, registered)
+    }
+
     /// 核对当前受信传输是否允许推进原登记。@param registered 旧键。@return 有已授权前驱时为真。
     pub(super) fn can_advance(&self, registered: &str) -> bool {
         tui_later_generation(registered, &self.key)
@@ -1821,6 +1861,7 @@ pub(super) async fn ready_tui_sender(
         binding,
         fixture,
         predecessors,
+        install_predecessors,
         tui_oauth_profile,
     } = transport;
     let key = tui_sender_key(&binding, fixture);
@@ -1835,6 +1876,7 @@ pub(super) async fn ready_tui_sender(
         cli_version: status.cli_version,
         direct_required: !fixture,
         predecessors,
+        install_predecessors,
         tui_oauth_profile,
     })
 }
@@ -2622,6 +2664,7 @@ pub(super) async fn prepare_tui(
     input: TuiMessagesInput<'_>,
     deadline: Instant,
     continuation_only: bool,
+    receipt_generation: Option<u64>,
 ) -> Result<TuiReservation, AppError> {
     let limited = || AppError::AdmissionLimited { retry_after: 1 };
     let remaining = || {
@@ -2678,6 +2721,7 @@ pub(super) async fn prepare_tui(
                 .as_millis() as u64,
         ),
         continuation_only,
+        receipt_generation,
         agent_hint,
         agent_summary: input.agent_summary,
     };
@@ -3635,17 +3679,9 @@ fn configured_account_release() -> String {
 }
 
 #[cfg(unix)]
-fn authorized_previous_release(
-    binding: &TransportBinding,
-    deployment: &str,
-    release: &str,
-) -> bool {
-    let Ok(directory) = std::env::var("V3_UPDATE_GATE_DIR") else {
-        return false;
-    };
-    let Ok(control) = std::env::var("V3_RELEASE") else {
-        return false;
-    };
+fn read_account_rollout() -> Option<(String, Value)> {
+    let directory = std::env::var("V3_UPDATE_GATE_DIR").ok()?;
+    let control = std::env::var("V3_RELEASE").ok()?;
     let valid_build = control
         .strip_prefix("ci-")
         .and_then(|build| build.split_once('-'))
@@ -3658,15 +3694,69 @@ fn authorized_previous_release(
             })
         });
     if directory.is_empty() || !valid_build {
-        return false;
+        return None;
     }
     let path = Path::new(&directory).join(format!("account-rollout-{control}.json"));
-    let Ok(record) =
-        crate::service::system_update::read_update_record::<Value>(&path, 8 * 1024 * 1024)
-    else {
-        return false;
-    };
-    rollout_matches(&record, binding, deployment, &control, release)
+    let record = crate::service::system_update::read_update_record::<Value>(&path, 8 * 1024 * 1024).ok()?;
+    Some((control, record))
+}
+
+#[cfg(unix)]
+fn authorized_previous_release(binding: &TransportBinding, deployment: &str, release: &str) -> bool {
+    read_account_rollout().is_some_and(|(control, record)| {
+        rollout_matches(&record, binding, deployment, &control, release)
+    })
+}
+
+/// 由宿主安装和原环境证明限定的账号停止许可。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SystemInstallScope {
+    operation_id: String,
+    epoch: String,
+    environment_id: String,
+    generation: u64,
+    node_id: Option<i64>,
+}
+
+impl SystemInstallScope {
+    /// 按当前发行的宿主记录核对原账号许可。@param account 网关账号。@param owner 租约归属。@return 是否可停止旧环境。
+    pub(crate) fn authorized(&self, account: i64, owner: &str) -> bool {
+        #[cfg(unix)]
+        if let Some((control, record)) = read_account_rollout() {
+            let deployment = std::env::var("V3_DEPLOYMENT_ID").unwrap_or_default();
+            return record["deployment"] == deployment
+                && record["control_release"] == control
+                && record["account_release"] == configured_account_release()
+                && self.matches(&record, account, owner);
+        }
+        false
+    }
+
+    #[cfg(any(unix, test))]
+    fn matches(&self, record: &Value, account: i64, owner: &str) -> bool {
+        if record["schema_version"] != 1
+            || record["operation_id"] != self.operation_id
+            || record["epoch"] != self.epoch
+            || !record["tui_install_nodes"].is_object()
+            || self.generation == 0
+        {
+            return false;
+        }
+        if let Some(node) = self.node_id {
+            let entry = &record["tui_install_nodes"][node.to_string()]["environments"][&self.environment_id];
+            return entry["gateway_account_id"] == account
+                && entry["generation"] == self.generation
+                && owner.strip_prefix("node-sync:").and_then(|scope| scope.split_once(':'))
+                    .is_some_and(|(job, account)| job.len() == 32
+                        && Uuid::parse_str(job).is_ok()
+                        && account.parse::<i64>().is_ok_and(|owner| entry["account_id"] == owner));
+        }
+        let entry = &record["environments"][&self.environment_id];
+        entry["gateway_account_id"] == account
+            && entry["generation"] == self.generation
+            && owner == format!("maintenance:system-update:{}:{}", self.operation_id, self.environment_id)
+    }
 }
 
 #[cfg(any(unix, test))]
@@ -4072,6 +4162,12 @@ async fn status(
     authenticate(&headers, config)?;
     #[cfg(target_os = "linux")]
     let receipt_probe = TuiReceiptProbe::from_headers(&headers)?;
+    #[cfg(target_os = "linux")]
+    if receipt_probe.as_ref().and_then(|probe| probe.previous_generation)
+        .is_some_and(|source| source == 0 || source >= config.binding.generation)
+    {
+        return Err(AppError::BadRequest("V2 回执探测代次无效".into()));
+    }
     let tui_v2 = tui_v2_sender_status(config);
     let active = state
         .active
@@ -4098,6 +4194,7 @@ async fn status(
                 Ok(TuiSenderStatus {
                     idle,
                     receipt_idle,
+                    receipt_parked,
                     agent_summary,
                     system_prompt_policy,
                     direct_https,
@@ -4119,6 +4216,9 @@ async fn status(
                     status["idle"] = json!(idle);
                     if let Some(receipt_idle) = receipt_idle {
                         status["receipt_idle"] = json!(receipt_idle && active == 0);
+                    }
+                    if receipt_parked {
+                        status["receipt_parked"] = json!(true);
                     }
                     status["event_source"] = json!("local_unix");
                     status.as_object_mut().unwrap().remove("reason");
@@ -5040,6 +5140,31 @@ mod tests {
     use std::process::{Child, Command, Stdio};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    /// 本机与 SSH 租约只接受宿主在本次安装冻结的账号和环境代次。@return 无。
+    #[test]
+    fn system_install_scope_requires_the_original_account_and_generation() {
+        let scope = SystemInstallScope {
+            operation_id: Uuid::new_v4().to_string(),
+            epoch: Uuid::new_v4().to_string(),
+            environment_id: "e".repeat(32),
+            generation: 3,
+            node_id: Some(9),
+        };
+        let entry = json!({"gateway_account_id":7,"account_id":8,"generation":3});
+        let record = json!({"schema_version":1,"operation_id":scope.operation_id,"epoch":scope.epoch,
+            "environments":{(scope.environment_id.clone()):entry},
+            "tui_install_nodes":{"9":{"environments":{(scope.environment_id.clone()):entry}}}});
+        let job = Uuid::new_v4().simple().to_string();
+        assert!(scope.matches(&record, 7, &format!("node-sync:{job}:8")));
+        assert!(!scope.matches(&record, 9, &format!("node-sync:{job}:8")));
+        assert!(!scope.matches(&record, 7, &format!("node-sync:{job}:9")));
+        let local = SystemInstallScope { node_id: None, ..scope };
+        let owner = format!("maintenance:system-update:{}:{}", local.operation_id, local.environment_id);
+        assert!(local.matches(&record, 7, &owner));
+        assert!(!local.matches(&record, 7, &format!("node-sync:{job}:8")));
+        assert!(!SystemInstallScope { generation: 4, ..local }.matches(&record, 7, &owner));
+    }
+
     /// 业务期限只接受单值毫秒，过期拒绝，最长沿现有请求预算。@return 无。
     #[cfg(target_os = "linux")]
     #[test]
@@ -5124,6 +5249,7 @@ mod tests {
         ] {
             let current = binding(17, &environment, 8, release, endpoint);
             let proof = |account_id, environment_id: &str, generation| TuiBindingProof {
+                system_install: false,
                 account_id,
                 environment_id: environment_id.into(),
                 generation,
@@ -5131,9 +5257,11 @@ mod tests {
                 endpoint: old.endpoint.clone(),
             };
             let mut state = TuiBindingStatus {
+                install_predecessors: Vec::new(),
                 key: tui_sender_key(&current, false),
                 current_release: true,
                 idle: true,
+                receipt_parked: false,
                 system_prompt_policy: false,
                 direct_https: false,
                 cli_version: None,
@@ -5153,6 +5281,7 @@ mod tests {
             );
             let mut history = (3..8)
                 .map(|generation| TuiBindingProof {
+                    system_install: false,
                     release_id: format!("intermediate-{generation}"),
                     ..proof(17, &environment, generation)
                 })
@@ -5335,6 +5464,7 @@ mod tests {
         let environment = "a".repeat(32);
         let endpoint = format!("http://flower2api-0123456789ab-{environment}:8091");
         let binding = |generation, release: &str| TuiBindingProof {
+            system_install: false,
             account_id: 7,
             environment_id: environment.clone(),
             generation,
@@ -7024,6 +7154,7 @@ mod tests {
                 cli_version: None,
                 direct_required: false,
                 predecessors: Vec::new(),
+                install_predecessors: Vec::new(),
                 tui_oauth_profile: None,
             };
             let input = TuiMessagesInput {
@@ -7046,6 +7177,7 @@ mod tests {
                 input,
                 Instant::now() + Duration::from_secs(2),
                 false,
+                None,
             )
             .await;
             let (option, original) = requests.recv().await.unwrap();
@@ -7129,6 +7261,7 @@ mod tests {
                 cli_version: None,
                 direct_required: true,
                 predecessors: Vec::new(),
+                install_predecessors: Vec::new(),
                 tui_oauth_profile: None,
             };
             let input = TuiMessagesInput {
@@ -7151,6 +7284,7 @@ mod tests {
                 input,
                 Instant::now() + Duration::from_secs(2),
                 false,
+                None,
             )
             .await;
             if allowed {

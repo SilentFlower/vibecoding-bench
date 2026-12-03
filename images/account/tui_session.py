@@ -71,7 +71,7 @@ from tui_messages import (
 from tui_websearch import WebSearch, search_events
 from tui_workspace_launch import WorkspaceLaunchObservation, _owned_dir, _owned_file, read_bound_history
 
-# 与网关的 BINDING_TTL_MS 一致，客户端确认工具时原进程和资源名额仍随会话保留。
+# 回执有效期与网关的 BINDING_TTL_MS 一致。进程驻留另行计时。
 _RECEIPT_SECONDS = 60 * 60
 _PARK_SECONDS = 5 * 60
 _PRESSURE_PARK_SECONDS = 60
@@ -430,6 +430,7 @@ class _Actor:
         self.handed_back = False
         self.parked_at = None
         self.wait_until = None
+        self.park_failed = False
         self.answers = {}
         self.delivered = set()
         self.receipt_key = secrets.token_bytes(32)
@@ -517,7 +518,10 @@ class _Actor:
                     reason = "policy_unverified"
                 elif "disabled by your organization's policy" in message or "policy disallows" in message:
                     reason = "policy_denied"
-                self.abort(RuntimeError("原生控制钩子失败"), stage=stage, reason=reason)
+                with self.changed:
+                    # 进程正常退场时回调会收到原等待结束，已保存的工具组继续沿冷续读取。
+                    if not (self.completed_normally and self.dead.is_set()):
+                        self.abort(RuntimeError("原生控制钩子失败"), stage=stage, reason=reason)
                 return
             except (OSError, ValueError, AttributeError, TypeError):
                 continue
@@ -869,12 +873,7 @@ class _Actor:
                                 if self.claim and self.claim.disconnected and self.claim.disconnected.is_set():
                                     # 网关已释放这次私有发送。空闲模型也随监护循环退出。
                                     break
-                                if (
-                                    self.wait_until is not None
-                                    and self.claim is None and time.monotonic() >= self.wait_until
-                                ):
-                                    # 只回收等结果的进程，已经启动的子任务可继续独立交付。
-                                    self.completed_normally = self.finished and bool(self.expected)
+                                if self._retire_expired_receipt():
                                     break
                             if select.select([master], [], [], 0.1)[0]:
                                 data = os.read(master, 65536)
@@ -1116,17 +1115,18 @@ class _Actor:
         if "ticket" in data and data["ticket"] != ticket:
             raise _StaleReceipt("工具等待编号已失效")
         timeout = _RECEIPT_POLL_SECONDS
-        if self.wait_until is not None:
+        if self.wait_until is not None and self.claim is None:
+            if self._retire_expired_receipt():
+                raise _StaleReceipt("原进程已结束等待")
             remaining = self.wait_until - time.monotonic()
-            if remaining <= 0:
-                raise _StaleReceipt("已超过会话工具绑定有效期")
-            timeout = min(timeout, remaining)
+            if remaining > 0:
+                timeout = min(timeout, remaining)
         if not self.changed.wait_for(
             lambda: self.dead.is_set() or delivered is not self.delivered or requested <= self.answers.keys(),
             timeout,
         ):
-            if self.wait_until is not None and time.monotonic() >= self.wait_until:
-                raise _StaleReceipt("已超过会话工具绑定有效期")
+            if self._retire_expired_receipt():
+                raise _StaleReceipt("原进程已结束等待")
             return {"pending": ticket}
         if self.dead.is_set() or delivered is not self.delivered or requested & delivered:
             raise _StaleReceipt("原生工具回执已取消、已交付或已换轮")
@@ -1173,6 +1173,32 @@ class _Actor:
                 self.driver._record_message(self, arguments)
             self.driver.lock.notify_all()
 
+    def _park_receipt(self):
+        # 回执先落盘，原进程才能退出。网关的逐组对账依赖这个标记区分冷续和孤立回执。
+        ids = sorted(block["id"] for block in self.expected if block["type"] == "tool_use")
+        return bool(ids) and self.driver.checkpoints.park(
+            self.identity, self.receipt_revision, self.identity[:5], digest(ids),
+        )
+
+    def _retire_expired_receipt(self):
+        if (self.dead.is_set() or self.wait_until is None or self.claim is not None or self.receipt_lookups
+                or time.monotonic() < self.wait_until):
+            return False
+        if self.finished and self.expected:
+            try:
+                ready = self._park_receipt() or not self.driver.checkpoints.waiting_revision(
+                    self.identity, self.receipt_revision)
+            except (OSError, SQLiteError, ValueError):
+                ready = False
+            if not ready:
+                if not self.park_failed:
+                    print(_json({"event": "tui_receipt_park_failed"}), file=sys.stderr, flush=True)
+                    self.park_failed = True
+                return False
+            self.completed_normally = True
+        self.abort()
+        return True
+
     def _finish_step(self):
         self.expected = self.step.blocks if self.step.reason == "tool_use" else None
         if self.expected:
@@ -1198,9 +1224,11 @@ class _Actor:
             # StructuredOutput 给校验错误留出即时回传窗口。原生子任务交接可凭原组恢复，
             # 即使父通知完全在客户端消化，交付终帧后也无需保留正在等工具的 CLI。
             self.parked_at = time.monotonic()
-            self.wait_until = self.parked_at + (30 if native and tools == {"StructuredOutput"} else _RECEIPT_SECONDS)
+            self.park_failed = False
+            terminal = native and tools == {"StructuredOutput"}
+            self.wait_until = self.parked_at + (30 if terminal else _PARK_SECONDS)
             for offer in self.agent_offers.values():
-                offer.until = self.wait_until
+                offer.until = self.parked_at + (30 if terminal else _RECEIPT_SECONDS)
         self._publish(self.step.final)
         self.finished = True
         self.changed.notify_all()
@@ -2141,22 +2169,52 @@ class SessionDriver:
                         or any(waiter.actor_key[:5] == identity for waiter in self.waiters))
 
     def receipt_group_idle(self, identity, group):
-        """按工具组探测驻留进程，供网关在原修订上对账。@param identity 原身份。@param group 组摘要。@return 是否已退出。"""
+        """沿原状态协议探测工具组。@param identity 原身份。@param group 组摘要。@return 是否可按退出对账。"""
+        return self.receipt_group_status(identity, group) == "idle"
+
+    def receipt_group_status(self, identity, group):
+        """核对工具组的进程和冷续证明。@param identity 原身份。@param group 组摘要。@return 进程、冷续或空闲状态。"""
         with self.lock:
-            if self.checkpoints.parked(identity, group):
-                return False
             if any(ticket.actor_key[:5] == identity for ticket in self.waiters):
-                return False
+                return "live"
             for actor in self.sessions.values():
                 if actor.identity[:5] != identity:
                     continue
                 with actor.changed:
                     if actor.claim is not None or not actor.expected or not actor.finished:
-                        return False
+                        return "live"
                     ids = sorted(b["id"] for b in actor.expected if b["type"] == "tool_use")
                     if digest(ids) == group:
-                        return False
-            return True
+                        return "live"
+            return "parked" if self.checkpoints.parked(identity, group) else "idle"
+
+    def _take_install_receipt(self, reservation, key, messages, prefix, returned, input_format):
+        previous = reservation["receipt_generation"]
+        if (type(previous) is not int or not 0 < previous < key[2]
+                or not reservation["continuation_only"] or not returned):
+            raise InputRejection("unrecoverable_tool")
+        old_key = (*key[:2], previous, *key[3:])
+        ids = [block["tool_use_id"] for block in returned]
+        old_group = self.checkpoints.agent_tool(old_key, prefix, ids)
+        source = old_group[0] if old_group else old_key
+        target = (*source[:2], key[2], *source[3:])
+        proof = self.checkpoints.find(source)
+        if proof is None:
+            # 准备请求可能在转交后断开。同一目标检查点仍由原回执单次认领。
+            current_group = self.checkpoints.agent_tool(key, prefix, ids)
+            target = current_group[0] if current_group else key
+            proof = self.checkpoints.find(target)
+            if proof:
+                tool_receipts(messages, proof[1], proof[2], input_format=input_format, checkpoint=True,
+                              prefix_digest=prefix)
+                return target
+            raise InputRejection("unrecoverable_tool")
+        tool_receipts(messages, proof[1], proof[2], input_format=input_format, checkpoint=True, prefix_digest=prefix)
+        with self.lock:
+            if (target in self.sessions or not self.checkpoints.move_install_waiting(
+                    source, target, proof[4], old_key, key, digest(sorted(ids)))):
+                raise InputRejection("unrecoverable_tool")
+        return target
 
     def _retire(self, actor):
         with actor.changed:
@@ -2296,9 +2354,7 @@ class SessionDriver:
                                     actor.cold_history.receipt_boundary() is not None)
                             or any(not offer.receipt_received for offer in actor.agent_offers.values())):
                         continue
-                    ids = sorted(b["id"] for b in actor.expected if b["type"] == "tool_use")
-                    if not ids or not self.checkpoints.park(actor.identity, actor.receipt_revision,
-                                                          actor.identity[:5], digest(ids)):
+                    if not actor._park_receipt():
                         continue
                 actor.completed_normally = True
                 actor.abort()
@@ -2620,6 +2676,8 @@ class SessionDriver:
                       and (native_history_allowed or is_native and input_format == "claude_code"))
         public_history = can_import and not reservation["continuation_only"]
         history_branch = bool(returned and not side_query and public_history)
+        if reservation.get("receipt_generation") is not None and not side_query:
+            actor_key = self._take_install_receipt(reservation, actor_key, messages, receipt_prefix, returned, input_format)
         if returned and not side_query and can_import:
             receipt_question = history_branch or (not reservation["continuation_only"]
                                                    and _receipt_question(messages[offered + 1:]))
@@ -2731,6 +2789,7 @@ class SessionDriver:
             with self.lock:
                 while (actor := self.sessions.get(actor_key)) is not None:
                     with actor.changed:
+                        actor._retire_expired_receipt()
                         root = actor.cold_history
                         frozen_ttl = root.cache_ttl if root is not None else native_cache_ttl
                         if frozen_ttl != active_ttl:

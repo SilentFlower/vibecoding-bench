@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from system_updates import _rollout_lease, partial_restore_ready
+from system_updates import AccountRolloutWaiting, AccountRolloutWaitingForReceipt, _rollout_lease, partial_restore_ready
 
 
 class PartialRecoveryTests(unittest.TestCase):
@@ -75,6 +75,30 @@ class PartialRecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '账号租约'):
             partial_restore_ready(self.runtime, self.row, {'cc2api_account_id': 7},
                 [self.image], lease_proof=proof, rolling=True)
+
+    def test_install_lease_skips_only_its_open_receipt(self) -> None:
+        """安装范围只影响旧回执阻断，真实活动与外来许可均拒绝。@return 无。"""
+        owner = 'maintenance:system-update:operation:environment'
+        original = {'tui_pending': True, 'active': 0, 'importing': 0, 'holders': []}
+        lease = {'owner': owner, 'generation': 'proof', 'exclusive': True, 'phase': 'claimed'}
+        scope = {'operation_id': 'operation', 'epoch': 'epoch', 'environment_id': 'environment',
+            'generation': 2, 'node_id': None}
+        self.runtime.gateway = Mock()
+        request = self.runtime.gateway._request
+        request.return_value = original
+        with self.assertRaises(AccountRolloutWaitingForReceipt):
+            with _rollout_lease(self.runtime, 7, owner):
+                self.fail('普通滚动更新错误取得原回执')
+        for active in ({'active': 1}, {'importing': 1}, {'holders': [{**lease, 'owner': 'foreign'}]}):
+            request.return_value = {**original, **active}
+            with self.assertRaises(AccountRolloutWaiting):
+                with _rollout_lease(self.runtime, 7, owner, install_scope=scope):
+                    self.fail('活跃账号错误取得安装许可')
+        request.side_effect = [original, {'lease': lease}, {'lease': lease}, {}]
+        with _rollout_lease(self.runtime, 7, owner, install_scope=scope) as claimed:
+            self.assertEqual({'owner': owner, 'generation': 'proof'}, claimed)
+        request.assert_any_call('POST', '/admin/runtime/accounts/7/lease',
+            {'operation': 'claim', 'owner': owner, 'generation': 'proof', 'system_install': scope})
 
 
 if __name__ == '__main__':

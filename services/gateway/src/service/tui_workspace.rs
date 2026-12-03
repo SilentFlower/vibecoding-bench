@@ -286,6 +286,7 @@ mod tests {
             reservation_id: Uuid::new_v4().to_string(),
             deadline_unix_ms: 0,
             continuation_only: false,
+            receipt_generation: None,
             agent_hint: None,
             agent_summary: false,
         }

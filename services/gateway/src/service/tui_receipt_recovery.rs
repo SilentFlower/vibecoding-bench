@@ -23,6 +23,7 @@ const PROBE_CONCURRENCY: usize = 8;
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ReceiptState {
     Waiting,
+    Parked,
     Recoverable,
     Deferred,
     BindingChanged,
@@ -88,22 +89,20 @@ async fn inspect(
     let queue = service
         .get_or_create_queue(account.id, account.concurrency)
         .await;
-    let generation = {
-        let Ok(_route) = queue.tui_route.try_write() else {
-            return Ok(view(ReceiptState::Waiting));
-        };
-        if queue.active_request_count() != 0 {
-            return Ok(view(ReceiptState::Waiting));
-        }
-        queue.tui_turn_generation.load(Ordering::Relaxed)
-    };
+    let generation = queue.tui_route.try_write().ok().and_then(|_route| {
+        (queue.active_request_count() == 0).then(|| queue.tui_turn_generation.load(Ordering::Relaxed))
+    });
+    if recover && generation.is_none() {
+        return Ok(view(ReceiptState::Waiting));
+    }
     let state = service.tui_backend(account.id).await?;
-    if state.active != "tui_v2" || state.binding != row.binding || state.binding.is_empty() {
+    if state.active != "tui_v2" || state.binding.is_empty() {
         return Ok(view(ReceiptState::BindingChanged));
     }
     let (principal_id, session_id) = row.sender_identity();
     let probe = (principal_id > 0 && valid_id(&session_id)).then_some(TuiReceiptProbe {
         tool_group: row.waiting_group(),
+        previous_generation: None,
         principal_id,
         session_id,
     });
@@ -111,12 +110,18 @@ async fn inspect(
     let Ok(sender) = tui_receipt_status(&account, &row.binding, probe.as_ref()).await else {
         return Ok(view(ReceiptState::Deferred));
     };
-    if !tui_same_binding(&row.binding, &sender.key) {
+    let install = sender.install_generation(&row.binding).is_some();
+    if !(state.binding == row.binding && tui_same_binding(&row.binding, &sender.key)
+        || install && (state.binding == row.binding || tui_same_binding(&state.binding, &sender.key)))
+    {
         return Ok(view(ReceiptState::BindingChanged));
     }
-    if !sender.idle {
-        return Ok(view(ReceiptState::Waiting));
+    if sender.receipt_parked {
+        return Ok(view(ReceiptState::Parked));
     }
+    let Some(generation) = generation.filter(|_| sender.idle) else {
+        return Ok(view(ReceiptState::Waiting));
+    };
     if !recover {
         return Ok(view(ReceiptState::Recoverable));
     }

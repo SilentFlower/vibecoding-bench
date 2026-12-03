@@ -4,6 +4,7 @@ use crate::model::proxy::ProxyConnection;
 use crate::service::account::AccountCapacityInfo;
 use crate::service::oauth_flow::GenerateAuthUrlRequest;
 use crate::service::proxy::ProxyService;
+use crate::service::runtime_transport::SystemInstallScope;
 use crate::service::session_policy_block::SessionPolicyBlockConfig;
 use crate::store::settings_store::{
     DEFAULT_SESSION_POLICY_BLOCK_DURATION_MINUTES, DEFAULT_SESSION_POLICY_BLOCK_ENABLED,
@@ -849,6 +850,7 @@ struct RuntimeLeaseInput {
     operation: String,
     owner: String,
     generation: Option<String>,
+    system_install: Option<SystemInstallScope>,
 }
 
 /// 查询账号门禁，便于在服务重启后对账。
@@ -1009,6 +1011,7 @@ async fn commit_task_proxy_selection(
 async fn runtime_lease_update(
     State(state): State<AppState>,
     Path(id): Path<i64>,
+    headers: HeaderMap,
     Json(input): Json<RuntimeLeaseInput>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     if std::env::var("V3_RUNTIME_URL")
@@ -1026,6 +1029,15 @@ async fn runtime_lease_update(
         None
     };
     let account = state.account_svc.get_account(id).await?;
+    let system_install = if let Some(scope) = input.system_install.as_ref() {
+        require_v3_credential_service(&headers)?;
+        if input.operation != "claim" || !account.is_claude_code() || !scope.authorized(id, &input.owner) {
+            return Err(AppError::Conflict("账号安装许可与当前维护范围不符".into()));
+        }
+        true
+    } else {
+        false
+    };
     let agy_migration = account.is_antigravity()
         && input
             .owner
@@ -1079,6 +1091,7 @@ async fn runtime_lease_update(
         queue.runtime_gate.prepare_shared_cli(&input.owner)?;
     } else {
         if input.operation == "claim"
+            && !system_install
             && account.is_claude_code()
             && (crate::service::runtime_lease::node_migration_owner(&input.owner)
                 || input.owner.starts_with("node-sync:")

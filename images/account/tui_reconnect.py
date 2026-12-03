@@ -182,6 +182,14 @@ class ReceiptCheckpoints:
                 AND state='open' AND request IS NULL""",
                 (digest(scope), group, digest(key), revision, time.time())).rowcount == 1
 
+    def waiting_revision(self, key, revision):
+        """核对原修订仍待首次回填。@param key 原身份。@param revision 原修订。@return 是否仍有效。"""
+        with self.lock:
+            row = self._connect().execute("""SELECT 1 FROM receipts WHERE actor=? AND revision=?
+                AND expires>? AND state='open' AND request IS NULL""",
+                (digest(key), revision, time.time())).fetchone()
+        return row is not None
+
     def parked(self, scope, group):
         """对账时保留仍待真实回执的精确工具组。@param scope 公开归属。@param group 工具摘要。@return 是否仍待回执。"""
         with self.lock:
@@ -190,6 +198,40 @@ class ReceiptCheckpoints:
                 AND r.state='open' LIMIT 1""",
                 (digest(scope), group, time.time())).fetchone()
         return row is not None
+
+    def install_waiting(self, scope, group):
+        """只读核对已停止旧代次的回执。@param scope 原身份。@param group 原组摘要。@return 是否仍可接回。"""
+        with self.lock:
+            db = self._connect()
+            rows = db.execute("""SELECT r.blocks FROM receipts r WHERE r.actor=? AND r.expires>?
+                AND r.state='open' AND r.request IS NULL
+                UNION ALL SELECT r.blocks FROM receipts r JOIN agent_tool_history a ON r.revision=a.revision
+                WHERE a.scope=? AND a.tools=? AND r.expires>? AND r.state='open' AND r.request IS NULL""",
+                (digest(scope), time.time(), digest(scope), group, time.time())).fetchall()
+        return any(digest(sorted(block["id"] for block in json.loads(blocks) if block["type"] == "tool_use")) == group
+                   for (blocks,) in rows)
+
+    def move_install_waiting(self, source, target, revision, old_scope, scope, group):
+        """原子移交已核对的未认领原组。@param source 原 actor。@param target 新 actor。
+        @param revision 原修订。@param old_scope 原会话范围。@param scope 新会话范围。
+        @param group 原工具组摘要。@return 同一原回执已归属目标。
+        """
+        before, after = digest(source), digest(target)
+        with self.lock, self._connect() as db:
+            changed = db.execute("""UPDATE receipts SET actor=? WHERE actor=? AND revision=? AND expires>?
+                AND state='open' AND request IS NULL AND NOT EXISTS (SELECT 1 FROM receipts WHERE actor=?)""",
+                (after, before, revision, time.time(), after)).rowcount
+            if changed != 1:
+                return False
+            # 只移动当前原修订，旧消费账本和其防重记录继续留在原代次。
+            for table in ("receipt_cli_versions", "native_receipt_inputs", "cc_receipt_fork_scopes"):
+                db.execute(f"UPDATE {table} SET actor=? WHERE actor=? AND revision=?", (after, before, revision))
+            db.execute("DELETE FROM parked_receipts WHERE actor=? AND revision=?", (before, revision))
+            db.execute("INSERT INTO parked_receipts VALUES (?,?,?,?)", (after, revision, digest(scope[:5]), group))
+            db.execute("""UPDATE agent_tool_history SET scope=?,actor_key=?
+                WHERE scope=? AND tools=? AND revision=? AND actor_key=?""",
+                (digest(scope), json.dumps(target), digest(old_scope), group, revision, json.dumps(source)))
+            return True
 
     def mark_interrupted_tool(self, key, revision, request, native_limit):
         """保留已退场续轮的半截工具证据。@param key 原 actor。@param revision 原回执。

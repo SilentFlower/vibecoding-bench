@@ -132,6 +132,7 @@ from projects_verification import ProjectsVerification
 from pi_owners import AccountPiOwners
 from warmup_pi_api import warmup_pi_router
 from system_update_gate import UPDATE_GATE, background_activity, scheduled_activity, startup_database_verified, update_open
+from system_update_rollout import tui_install_node, tui_install_record
 from system_updates import SystemUpdateAdmissionMiddleware, system_updates_router, wait_for_gateway_start
 from projects_warmup import migrate_warmup_configuration, warmup_migration_blocker
 from topic_library import (decode_followup_timing, decode_followups, encode_followups, parse_topics,
@@ -890,6 +891,7 @@ class Cc2ApiClient:
                 **({"x-v3-service-token": os.environ.get("V3_INTERNAL_TOKEN", "")} if
                     (path == "/admin/accounts" and body and body.get("cli_identity"))
                     or path == '/admin/runtime/credential-capabilities'
+                    or (body and body.get('system_install') and re.fullmatch(r'/admin/runtime/accounts/[0-9]+/lease', path))
                     or re.fullmatch(r'/admin/runtime/accounts/[0-9]+/proxy-selection', path)
                     or re.fullmatch(r'/admin/accounts/[0-9]+/work-control', path)
                     or re.fullmatch(r'/admin/runtime/task-proxy-operations/[a-f0-9]{32}/claim', path)
@@ -14520,6 +14522,48 @@ def v3_agy_environment(account_id: int, prepare: bool = False) -> dict:
         raise HTTPException(503, 'AGY 环境登记暂不可用') from None
 
 
+def _transport_install_blocked(account: dict) -> bool:
+    # 中央开放后各环境仍处于原安装范围。旧调度请求和迟到回执都等候新绑定就绪。
+    record = tui_install_record(account_runtime)
+    if not record:
+        return False
+    if cluster_service:
+        assignment = cluster_service.store.assignment(account['id'])
+        if assignment['kind'] == 'ssh':
+            node = cluster_service.store.get(assignment['node_id'])
+            if not tui_install_node(record, node):
+                return False
+            prepared = json.loads(node['preparation_json'] or '{}')
+            return prepared.get('state') != 'prepared' or prepared.get('release') != record['control_release']
+    entry = next((identifier for identifier, origin in record['environments'].items()
+        if origin['account_id'] == account['id'] and origin['gateway_account_id'] == account['cc2api_account_id']), None)
+    if entry is None:
+        return False
+    from system_update_contract import safe_read, strict_json
+    connection = account_runtime.database()
+    try:
+        row = connection.execute('SELECT * FROM account_environments WHERE environment_id=? AND account_id=?',
+            (entry, account['id'])).fetchone()
+    finally:
+        connection.close()
+    if row is None:
+        return True
+    try:
+        done = strict_json(safe_read(account_runtime._root(dict(row)) / 'runtime/account-rollout.json', private=True))
+    except FileNotFoundError:
+        return True
+    if (done.get('operation_id') != record['operation_id'] or done.get('environment_id') != entry
+            or done.get('original_generation') != record['environments'][entry]['generation']
+            or done.get('completed') is not True):
+        return True
+    if (done.get('stopped') is True and row['state'] == 'stopped' and row['generation'] == done.get('generation')
+            and not any(row[key] for key in ('container_id', 'sender_container_id', 'network_container_id'))):
+        return False
+    generation = done.get('next_generation')
+    return (type(generation) is not int or generation <= done['original_generation']
+        or generation > row['generation'])
+
+
 @app.get("/internal/v3/transport/{account_id}")
 def v3_transport(account_id: int, wake: bool = True, tui_previous_release: bool = False,
                  tui_oauth_profile: bool = False, prepare_tui: bool = False,
@@ -14559,6 +14603,8 @@ def v3_transport(account_id: int, wake: bool = True, tui_previous_release: bool 
     account = dict(rows[0])
     preparation = {'prepare_tui': True} if prepare_tui else {}
     try:
+        if tui_rollback_generation is None and _transport_install_blocked(account):
+            raise HTTPException(503, '账号环境正在安装系统更新')
         if cluster_service and cluster_service.store.assignment(account['id'])['kind'] == 'ssh':
             if not wake:
                 binding = cluster_service.existing_remote_transport(account, account_runtime,

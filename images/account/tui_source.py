@@ -231,7 +231,16 @@ class AccountSource:
             if type(principal) is int and principal >= 0 and isinstance(session, str) and session:
                 scope = (proof["account_id"], proof["environment_id"], proof["generation"], principal, session)
                 group = receipt.get("tool_group")
-                if isinstance(group, str) and len(group) == 64 and hasattr(driver, "receipt_group_idle"):
+                previous = receipt.get("previous_generation")
+                if isinstance(group, str) and len(group) == 64 and hasattr(driver, "receipt_group_status"):
+                    status = driver.receipt_group_status(scope, group)
+                    if status == "idle" and type(previous) is int and 0 < previous < scope[2]:
+                        original = (*scope[:2], previous, *scope[3:])
+                        if driver.checkpoints.install_waiting(original, group):
+                            status = "parked"
+                    state["receipt_idle"] = status == "idle"
+                    state["receipt_parked"] = status == "parked"
+                elif isinstance(group, str) and len(group) == 64 and hasattr(driver, "receipt_group_idle"):
                     state["receipt_idle"] = driver.receipt_group_idle(scope, group)
                 else:
                     state["receipt_idle"] = inspect(scope)

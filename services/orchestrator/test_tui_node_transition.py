@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 from threading import Lock
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -21,7 +22,7 @@ from database_migrations import apply_migrations
 from runtime_files import atomic_json
 from runtime_names import account_container_prefix
 from system_update_host import HostDeployment
-from system_update_rollout import read_rollout
+from system_update_rollout import local_install_sources, read_rollout
 from tui_node_source import inspect_tui_node_source
 
 
@@ -68,7 +69,7 @@ class TuiNodeTransitionTests(unittest.TestCase):
                     connection.execute("INSERT INTO accounts(id,name,profile_path) VALUES(1,'synthetic','profiles/synthetic')")
             service = object.__new__(ClusterService)
             service.store = ClusterStore(database, Lock())
-            runtime = SimpleNamespace(deployment='test', release_id=target_release)
+            runtime = SimpleNamespace(deployment='test', release_id=target_release, data=root)
             binding = {'environment_id': environment, 'generation': 3, 'release_id': target_release}
             account = {'id': 1, 'cc2api_account_id': 17}
             proof = service.tui_transport_predecessors(account, runtime, binding)
@@ -89,6 +90,44 @@ class TuiNodeTransitionTests(unittest.TestCase):
             self.assertEqual(proof, service.tui_transport_predecessors(account, runtime, binding))
             host.stage_local_rollout(operation, {'selection': target}, rebuilt=[{**rebuilt, 'generation': 2}])
             self.assertEqual([], service.tui_transport_predecessors(account, runtime, binding))
+
+    def test_local_install_sources_require_contiguous_completed_generations(self) -> None:
+        """两次原安装保留最早原组，失效或其他环境的检查点无法承接。@return 无。"""
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'V3_UPDATE_GATE_DIR': directory}):
+            root = Path(directory)
+            old_release, middle_release, new_release = ('ci-100-1', 'ci-101-1', 'ci-102-1')
+            environment = 'a' * 32
+            account = {'id': 1, 'cc2api_account_id': 17}
+            service = object.__new__(ClusterService)
+            assignment = {'phase': 'ready', 'enabled': True, 'kind': 'local', 'revision': 1}
+            service.store = SimpleNamespace(assignment=lambda _: assignment,
+                database=lambda: sqlite3.connect(root / 'bench.db'))
+            with closing(service.store.database()) as connection, connection:
+                connection.execute('CREATE TABLE node_migrations (account_id,phase,updated_at,operation_id)')
+            runtime = SimpleNamespace(deployment='test', release_id=new_release, data=root)
+            binding = {'environment_id': environment, 'generation': 4, 'release_id': new_release}
+            path = root / 'environments' / environment / 'runtime/account-rollout.json'
+            now = int(time.time())
+            first = {'completed': True, 'completed_at': now - 60, 'environment_id': environment,
+                'original_generation': 2, 'next_generation': 3, 'tui_install': {'account_id': 1,
+                    'gateway_account_id': 17, 'source_release': old_release, 'target_release': middle_release,
+                    'predecessors': []}}
+            second = {**first, 'completed_at': now, 'original_generation': 3, 'next_generation': 4,
+                'tui_install': {**first['tui_install'], 'source_release': middle_release, 'target_release': new_release}}
+
+            def proofs(previous):
+                """将相邻回执传给新一轮后读取实际公开证明。@param previous 前一轮磁盘记录。@return 已授权代次。"""
+                sources = local_install_sources(previous, environment, 1, 17, 3, middle_release)
+                atomic_json(path, {**second, 'tui_install': {**second['tui_install'], 'predecessors': sources}})
+                return {(item['generation'], item['release_id']) for item in
+                    service.tui_transport_predecessors(account, runtime, binding) if item.get('system_install')}
+
+            self.assertEqual({(3, middle_release), (2, old_release)}, proofs(first))
+            for change in ({'completed': False}, {'completed_at': now - 3600}, {'next_generation': 2},
+                           {'environment_id': 'b' * 32}, {'tui_install': {**first['tui_install'], 'gateway_account_id': 18}}):
+                with self.subTest(change=change):
+                    self.assertEqual({(3, middle_release)}, proofs({**first, **change}))
+            self.assertEqual([], service.tui_transport_predecessors(account, runtime, {**binding, 'generation': 5}))
 
     @unittest.skipUnless(os.geteuid() == 0, '节点私有提供方检查使用实际 root 归属')
     def test_target_provider_keeps_loopback_and_path_ownership(self) -> None:
@@ -212,6 +251,32 @@ class TuiNodeTransitionTests(unittest.TestCase):
             expected = [(172, 'ci-103-1'), (171, 'ci-102-1')]
             self.assertEqual([*expected, (167, 'ci-100-1')],
                              compact(service.tui_transport_predecessors(account, runtime, scope)))
+
+            def installed(job, next_generation):
+                """登记精确受证的 SSH 目标。@param job 已完成作业。@param next_generation 已发布绑定。@return 原作业。"""
+                return {**job, 'tui_install': {'operation_id': job['job_id']},
+                    'tui_install_environments': {environment: {'account_id': 1, 'gateway_account_id': 17,
+                        'generation': job['fences']['1']['generation']}},
+                    'tui_install_targets': {'1': {'account_id': 17, 'environment_id': environment,
+                        'generation': next_generation, 'release_id': job['target_account_release']}}}
+
+            atomic_json(current, installed(completed, 174))
+            atomic_json(historical, installed(good, 172))
+            self.assertEqual(expected, compact(proof for proof in service.tui_transport_predecessors(account, runtime, scope)
+                                               if proof.get('system_install')))
+            archived = maintenance / (completed['job_id'] + '.json')
+            atomic_json(archived, installed(completed, 174))
+            control_only = journal('6' * 32, 174, 'ci-104-1', 'ci-104-1')
+            atomic_json(current, installed(control_only, 174))
+            self.assertEqual(expected, compact(proof for proof in service.tui_transport_predecessors(account, runtime, scope)
+                                               if proof.get('system_install')))
+            archived.unlink()
+            atomic_json(current, installed(completed, 174))
+            atomic_json(historical, installed(good, 173))
+            self.assertEqual(expected[:1], compact(proof for proof in service.tui_transport_predecessors(account, runtime, scope)
+                                                   if proof.get('system_install')))
+            atomic_json(current, completed)
+            atomic_json(historical, good)
             reply = service.tui_rollback_status(account, runtime, {**scope, 'secret': 'synthetic'}, 168)
             self.assertEqual(scope, reply['scope'])
             self.assertFalse(reply['stopped'])

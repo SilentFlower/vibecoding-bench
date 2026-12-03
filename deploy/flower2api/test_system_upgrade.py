@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+from traceback import print_exc
 from unittest.mock import patch
 import unittest
 from pathlib import Path
@@ -9,6 +10,7 @@ from source_layout import source_path
 
 from install_system_updater import REPO, SOURCE_FILES
 from runtime_files import atomic_json, atomic_text
+from system_update_contract import MANIFEST_LIMIT
 from system_update_gate import read_gate
 from upgrade_system_updater import recover_upgrade, upgrade
 import upgrade_system_updater as upgrade_module
@@ -26,8 +28,17 @@ class UpdaterUpgradeTests(unittest.TestCase):
         self.root, self.fixture = base.root, base.fixture
         self.policy = base.policy
         atomic_json(self.root / 'policy.json', self.policy)
+        self.source_root = self.fixture.root / 'candidate-source'
+        self.large_source = 'deploy/v3/system_update_host.py'
         for name in SOURCE_FILES:
-            atomic_text(self.root / 'source' / name, (source_path(REPO, name)).read_text())
+            candidate = source_path(REPO, name).read_text()
+            original = candidate
+            if name == self.large_source:
+                # 大小边界不依赖当前真实源码长度；原安装与候选都保留独立摘要。
+                candidate += '\n#' + ' ' * max(1, MANIFEST_LIMIT - len(candidate.encode())) + '\n'
+                original = candidate + '# 原固定宿主源码\n'
+            atomic_text(self.source_root / name, candidate)
+            atomic_text(self.root / 'source' / name, original)
         marker = self.root / 'source/deploy/v3/system_updater.py'
         atomic_text(marker, marker.read_text() + '\n# 合成旧安装标记，用于验证精确恢复。\n')
         self.before = {name: (self.root / 'source' / name).read_bytes() for name in SOURCE_FILES}
@@ -67,7 +78,7 @@ class UpdaterUpgradeTests(unittest.TestCase):
 
     def apply(self, enabled=True, probe=None) -> dict:
         """执行同一精确接入入口。:param enabled: 是否应用。:param probe: 接口边界。@return 结果。"""
-        return upgrade(self.root / 'policy.json', REPO, 'synthetic-updater.service', apply=enabled,
+        return upgrade(self.root / 'policy.json', self.source_root, 'synthetic-updater.service', apply=enabled,
             control=self.control, probe=probe or self.probe)
 
     def test_preview_keeps_current_files_and_state(self) -> None:
@@ -75,8 +86,25 @@ class UpdaterUpgradeTests(unittest.TestCase):
         value = self.apply(False)
         self.assertEqual(value['status'], 'planned')
         self.assertEqual({entry['path'] for entry in value['files']}, set(SOURCE_FILES))
+        before = self.before[self.large_source]
+        after = (self.source_root / self.large_source).read_bytes()
+        self.assertGreater(min(len(before), len(after)), MANIFEST_LIMIT)
+        self.assertIn({'path': self.large_source, 'before_sha256': hashlib.sha256(before).hexdigest(),
+            'after_sha256': hashlib.sha256(after).hexdigest()}, value['files'])
         self.assertEqual(json.loads((self.root / 'state.json').read_text()), self.state)
         self.assertFalse(any(args[0] == 'stop' for args in self.calls))
+
+    def test_fixed_source_budget_keeps_manifest_limit_and_rejects_oversize_python(self) -> None:
+        """固定源码仍有大小上限，清单独自沿用原预算。@return 无。"""
+        for name, maximum in ((self.large_source, upgrade_module._FIXED_PYTHON_SOURCE_LIMIT),
+                              ('orchestrator/database-migration-registry.json', MANIFEST_LIMIT)):
+            with self.subTest(name=name):
+                path = self.source_root / name
+                original = path.read_text()
+                atomic_text(path, ' ' * (maximum + 1))
+                with self.assertRaisesRegex(ValueError, '文件类型或大小无效'):
+                    self.apply(False)
+                atomic_text(path, original)
 
     def test_upgrade_preserves_installation_and_switches_capability(self) -> None:
         """升级源码和通道能力，当前安装、历史和代次保持。@return None。"""
@@ -87,7 +115,7 @@ class UpdaterUpgradeTests(unittest.TestCase):
         self.assertEqual(json.loads((self.root / 'policy.json').read_text())['schema_version'], 2)
         self.assertEqual(state['catalog'], {})
         for name in SOURCE_FILES:
-            self.assertEqual((self.root / 'source' / name).read_bytes(), (source_path(REPO, name)).read_bytes())
+            self.assertEqual((self.root / 'source' / name).read_bytes(), (self.source_root / name).read_bytes())
         self.assertTrue(self.active)
 
     def test_failed_start_restores_exact_sources_and_policy(self) -> None:
@@ -130,12 +158,26 @@ class UpdaterUpgradeTests(unittest.TestCase):
             atomic_json(path, {'active': arguments[0] == 'start'})
         return ''
 
+    @staticmethod
+    def _fork_status(action) -> int:
+        """在子进程执行故障注入并返回原始等待状态。@param action 子进程入口。@return 父进程取得的等待状态。"""
+        pid = os.fork()
+        if pid == 0:
+            try:
+                action()
+            except BaseException:
+                print_exc()
+            finally:
+                # 注入点之前出错也由子进程退出，避免回到 fork 继承的测试运行器。
+                os._exit(1)
+        return os.waitpid(pid, 0)[1]
+
     def _interrupt_upgrade(self, point: str) -> str:
         atomic_json(self.root / 'synthetic-service.json', {'active': True})
         target = self.root / {'source': 'source/deploy/v3/system_updater.py',
             'policy': 'policy.json', 'state': 'state.json'}[point]
-        pid = os.fork()
-        if pid == 0:
+
+        def interrupted():
             def write_text(path, value, *args, **kwargs):
                 atomic_text(path, value, *args, **kwargs)
                 if path == target:
@@ -147,10 +189,10 @@ class UpdaterUpgradeTests(unittest.TestCase):
                     os._exit(93)
 
             with patch.object(upgrade_module, 'atomic_text', write_text), patch.object(upgrade_module, 'atomic_json', write_json):
-                upgrade(self.root / 'policy.json', REPO, 'synthetic-updater.service', apply=True,
+                upgrade(self.root / 'policy.json', self.source_root, 'synthetic-updater.service', apply=True,
                     control=self._file_control, probe=self.probe)
-            os._exit(1)
-        self.assertEqual(os.waitpid(pid, 0)[1], 93 << 8)
+
+        self.assertEqual(self._fork_status(interrupted), 93 << 8)
         self.assertFalse(json.loads((self.root / 'synthetic-service.json').read_text())['active'])
         identifier = next((self.root / 'updater-upgrades').iterdir()).name
         with self.assertRaisesRegex(ValueError, '--recover.*' + identifier):
@@ -193,19 +235,27 @@ class UpdaterUpgradeTests(unittest.TestCase):
         self.assertEqual(self._recover(identifier)['status'], 'recovered')
         self._assert_original()
 
+    def test_error_before_injection_exits_its_child(self) -> None:
+        """注入前的异常仅结束子进程，父进程仍得到明确失败码。@return 无。"""
+        def fail_before_injection():
+            raise RuntimeError('synthetic-before-injection')
+
+        with patch(__name__ + '.print_exc'):
+            self.assertEqual(self._fork_status(fail_before_injection), 1 << 8)
+
     def test_recovery_process_kill_resumes_original_uuid(self) -> None:
         """恢复自身在文件替换后终止仍沿原 UUID 完成。@return None。"""
         identifier = self._interrupt_upgrade('state')
-        pid = os.fork()
-        if pid == 0:
+
+        def interrupted():
             def write_text(path, value, *args, **kwargs):
                 atomic_text(path, value, *args, **kwargs)
                 if path == self.root / 'source/deploy/v3/system_updater.py':
                     os._exit(94)
             with patch.object(upgrade_module, 'atomic_text', write_text):
                 self._recover(identifier)
-            os._exit(1)
-        self.assertEqual(os.waitpid(pid, 0)[1], 94 << 8)
+
+        self.assertEqual(self._fork_status(interrupted), 94 << 8)
         self.assertEqual(json.loads((self.root / 'updater-upgrades' / identifier / 'upgrade.json').read_text())['state'], 'recovering')
         self.assertEqual(self._recover(identifier)['status'], 'recovered')
         self._assert_original()
@@ -240,6 +290,12 @@ class UpdaterUpgradeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '副本摘要'):
             self._recover(identifier)
         atomic_text(backup, original)
+        source_backup = backup.parent / 'before' / self.large_source
+        original = source_backup.read_text()
+        atomic_text(source_backup, original + '# 外来源码\n')
+        with self.assertRaisesRegex(ValueError, '源码副本摘要无效'):
+            self._recover(identifier)
+        atomic_text(source_backup, original)
         self._recover(identifier)
         self.apply()
         with self.assertRaisesRegex(ValueError, '后续接入'):

@@ -445,14 +445,22 @@ class KernelMux:
                             continue
                         old_sock, old = other.connect(hello)
                         old_sock.close()
-                        for key in ("idle", "receipt_idle"):
-                            if key in ready:
-                                ready[key] = bool(ready[key] and old.get(key))
+                        if "receipt_idle" in ready:
+                            proved_exit = (ready.get("receipt_idle") or ready.get("receipt_parked")) and (
+                                old.get("receipt_idle") or old.get("receipt_parked"))
+                            ready["receipt_parked"] = bool(proved_exit and (
+                                ready.get("receipt_parked") or old.get("receipt_parked")))
+                            ready["receipt_idle"] = bool(proved_exit and not ready["receipt_parked"])
+                        ready["idle"] = bool(ready["idle"] and old.get("idle"))
                 if ready.get("receipt_idle") and isinstance((receipt := hello.get("receipt")), dict):
                     principal, session, group = (receipt.get(key) for key in ("principal_id", "session_id", "tool_group"))
                     if type(principal) is int and isinstance(session, str) and isinstance(group, str):
                         scope = (binding["account_id"], binding["environment_id"], binding["generation"], principal, session)
-                        ready["receipt_idle"] = not self.checkpoints.parked(scope, group)
+                        previous = receipt.get("previous_generation")
+                        waiting_for_install = (type(previous) is int and 0 < previous < scope[2]
+                            and self.checkpoints.install_waiting((*scope[:2], previous, *scope[3:]), group))
+                        if waiting_for_install or self.checkpoints.parked(scope, group):
+                            ready.update(receipt_idle=False, receipt_parked=True)
                 _reply(writer, ready)
                 return
             _reply(writer, ready)
@@ -466,7 +474,9 @@ class KernelMux:
                 return
             if not isinstance(reservation.get("session_id"),str) or not reservation["session_id"] or type(reservation.get("principal_id")) is not int:
                 return
-            with self._route(reservation, current) as owner:
+            # 本机账号可先于节点级内核激活完成换代。镜像配套内核已支持读取旧代次。
+            fallback = catalog.image_kernel()[0] if "receipt_generation" in reservation else current
+            with self._route(reservation, fallback) as owner:
                 if owner != current:
                     opened.close()
                     if not recovered:

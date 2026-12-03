@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import secrets
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -15,6 +17,7 @@ from starlette.responses import StreamingResponse
 
 from cluster_store import ClusterStore
 from system_update_gate import UPDATE_GATE
+from system_update_rollout import tui_install_node, tui_install_record
 
 
 _TUI_METHODS = {
@@ -29,6 +32,8 @@ _METHODS = {'internal/send': 'POST', 'internal/native/status': 'GET', 'internal/
     'internal/native/messages': 'POST', 'internal/status': 'GET', **_TUI_METHODS}
 _AGY_METHODS = {'internal/agy/prepare': 'POST', 'internal/agy/generate': 'POST',
     'internal/agy/tools': 'POST', 'internal/agy/cancel': 'POST', 'internal/agy/warm': 'POST', 'internal/status': 'GET'}
+_INSTALL_INFERENCE = frozenset(('internal/send', 'internal/native/messages',
+    'internal/tui-v2/prepare', 'internal/tui-v2/send', 'internal/tui-v2/repair'))
 _HOP_HEADERS = {b'connection', b'keep-alive', b'proxy-authenticate', b'proxy-authorization',
     b'te', b'trailer', b'transfer-encoding', b'upgrade', b'host', b'x-v3-relay-token'}
 
@@ -86,6 +91,7 @@ class NodeTransports:
         self.entries: dict[tuple[str, str, int], NodeTransport] = {}
         self.active: dict[int, int] = {}
         self.account_active: dict[tuple[bool, int], int] = {}
+        self.inference: dict[Callable[[], None], NodeTransport] = {}
 
     def register(self, entry: NodeTransport) -> None:
         """登记本次已核对通道，拒绝较旧 sender 覆盖。
@@ -152,32 +158,60 @@ class NodeTransports:
                 return None
             return self.authorize(node_key, environment_id, revision, 'Bearer ' + entry.secret, path='internal/status')
 
-    def acquire(self, node_key: str, environment_id: str, revision: int, authorization: str, *, path: str = '') -> NodeTransport:
+    def acquire(self, node_key: str, environment_id: str, revision: int, authorization: str, *,
+                path: str = '', cancel: Callable[[], None] | None = None) -> NodeTransport:
         """与迁移关闭准入共用短锁，原子核对绑定并计入实际流。
 
         :param node_key: 冻结节点。
         :param environment_id: 固定环境。
         :param revision: 分配版本。
         :param authorization: 原发送器认证。
-        :return: 已登记活动的冻结通道，调用方必须用end释放。
+        :param path: 本次经白名单核对的内部操作。
+        :param cancel: 受管推理的原任务取消回调。
+        :return: 已登记活动的冻结通道，调用方必须用 end 释放。
         """
         with self.store.lock:
             entry = self.authorize(node_key, environment_id, revision, authorization, path=path)
+            inference = not entry.agy and path in _INSTALL_INFERENCE
+            if inference and os.environ.get('V3_UPDATE_GATE_DIR'):
+                control = os.environ.get('V3_RELEASE')
+                account = os.environ.get('V3_ACCOUNT_RELEASE') or control
+                node = self.store.get(entry.node_id)
+                prepared = json.loads(node.get('preparation_json') or '{}')
+                # 复用账号镜像时，节点也会实际停止旧角色并核对后启动。
+                if entry.release_id != account or prepared.get('state') != 'prepared' or prepared.get('release') != control:
+                    record = tui_install_record()
+                    if record and tui_install_node(record, node):
+                        raise ValueError('原节点正在安装系统更新')
             with self.lock:
+                if inference and cancel is not None:
+                    self.inference[cancel] = entry
                 self.active[entry.node_id] = self.active.get(entry.node_id, 0) + 1
                 key = entry.agy, entry.account_id
                 self.account_active[key] = self.account_active.get(key, 0) + 1
         return entry
 
-    def end(self, entry: NodeTransport) -> None:
-        """释放一个实际流及账号排空计数。:param entry: 原已取得通道。:return: None。"""
+    def end(self, entry: NodeTransport, cancel: Callable[[], None] | None = None) -> None:
+        """释放实际流及账号计数。@param entry 原通道。@param cancel 同一次流的回调。@return 无。"""
         with self.lock:
+            if cancel is not None:
+                self.inference.pop(cancel, None)
             for counts, key in ((self.active, entry.node_id), (self.account_active, (entry.agy, entry.account_id))):
                 remaining = counts.get(key, 0) - 1
                 if remaining > 0:
                     counts[key] = remaining
                 else:
                     counts.pop(key, None)
+
+    def cancel_install_inference(self, node_id: int, release: str) -> None:
+        """取消经原安装核对的旧节点推理。@param node_id 原节点。@param release 原账号批次。@return 无。"""
+        with self.lock:
+            callbacks = [cancel for cancel, entry in self.inference.items()
+                if entry.node_id == node_id and entry.release_id == release]
+            for cancel in callbacks:
+                del self.inference[cancel]
+        for cancel in callbacks:
+            cancel()
 
     def account_streams(self, account_id: int, *, agy: bool = False) -> int:
         """读取账号仍在传输的实际流数。@param account_id 中央账号。@param agy 网关账号域。@return 实际活动计数。"""
@@ -222,10 +256,16 @@ def node_transport_router(registry) -> APIRouter:
             raise HTTPException(503, '节点传输尚未就绪', headers={'x-v3-transport-error': 'before-send'})
         activity = None
         acquisition = None
+        task = asyncio.current_task()
+        loop = asyncio.get_running_loop()
+
+        def cancel():
+            loop.call_soon_threadsafe(task.cancel)
+
         try:
             activity = UPDATE_GATE.reserve('node-stream:' + environment_id)
             acquisition = asyncio.create_task(asyncio.to_thread(transports.acquire, node_key, environment_id,
-                revision, request.headers.get('authorization', ''), path=path))
+                revision, request.headers.get('authorization', ''), path=path, cancel=cancel))
             entry = await asyncio.shield(acquisition)
         except asyncio.CancelledError:
             # 线程内的短事务不会随协程取消；等待其结果后收口，防止留下永久活动计数。
@@ -235,7 +275,7 @@ def node_transport_router(registry) -> APIRouter:
                 except Exception:
                     pass
                 else:
-                    transports.end(acquired)
+                    transports.end(acquired, cancel)
             if activity is not None:
                 UPDATE_GATE.release_reserved(activity)
             raise
@@ -244,7 +284,7 @@ def node_transport_router(registry) -> APIRouter:
                 UPDATE_GATE.release_reserved(activity)
             raise HTTPException(503, '节点传输绑定已失效或正在维护', headers={'x-v3-transport-error': 'before-send'}) from None
         if (_AGY_METHODS if entry.agy else _METHODS).get(path) != request.method:
-            transports.end(entry)
+            transports.end(entry, cancel)
             UPDATE_GATE.release_reserved(activity)
             raise HTTPException(404, '节点转发路径无效', headers={'x-v3-transport-error': 'before-send'})
         client = None
@@ -261,7 +301,7 @@ def node_transport_router(registry) -> APIRouter:
                     if client is not None:
                         await client.aclose()
                 finally:
-                    transports.end(entry)
+                    transports.end(entry, cancel)
                     UPDATE_GATE.release_reserved(activity)
 
         async def cleanup() -> None:

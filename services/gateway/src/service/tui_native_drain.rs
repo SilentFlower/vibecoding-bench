@@ -124,6 +124,7 @@ pub(super) struct NativeTurn {
     released: bool,
     recovery: Option<ReceiptRow>,
     delivery: Option<Arc<Delivery>>,
+    install_handoff: Option<(u64, String)>,
 }
 
 /// 判断账号的 V2 进程是否仍有在途轮次。@param pool 数据库。@param account 账号。@return 有待回执或未知提交。
@@ -732,6 +733,7 @@ impl ReceiptFork {
             released: false,
             recovery: None,
             delivery: None,
+            install_handoff: None,
         })
     }
 }
@@ -901,8 +903,37 @@ impl ReceiptRow {
             released: false,
             recovery: Some(self),
             delivery: None,
+            install_handoff: None,
         })
     }
+}
+
+/// 只定位本次系统安装可交接的未认领工具组。@param pool 归属库。@param account 原账号。
+/// @param owner 原主体与会话。@param body 完整回传。@param source_generation 目标接受的原绑定查询。@return 原绑定和源代次。
+pub(super) async fn install_waiting_binding(
+    pool: &AnyPool,
+    account: i64,
+    owner: (i64, Option<&str>),
+    body: &Value,
+    source_generation: impl FnOnce(&str) -> Option<u64>,
+) -> Result<Option<(String, u64)>, AppError> {
+    let Some(ids) = result_ids(body) else {
+        return Ok(None);
+    };
+    let (principal, session) = owner;
+    let tools = serde_json::to_string(&ids).expect("纯字符串集合可编码");
+    let candidates = sqlx::query_scalar::<_, String>(
+        "SELECT t.binding FROM tui_native_turns t
+         LEFT JOIN tui_stateless_turn_proofs p ON p.turn_id=t.id
+         WHERE t.account_id=$1 AND t.principal_id=$2 AND t.version=$3 AND t.tools=$4
+         AND (($5='' AND p.turn_id IS NOT NULL) OR ($5<>'' AND t.session_id=$5 AND p.turn_id IS NULL))
+         LIMIT 2",
+    ).bind(account).bind(principal).bind(TUI_V2_RECEIPT_VERSION).bind(tools)
+        .bind(session.unwrap_or("")).fetch_all(pool).await?;
+    let [binding] = candidates.as_slice() else {
+        return Ok(None);
+    };
+    Ok(source_generation(binding).map(|generation| (binding.clone(), generation)))
 }
 
 /// 认领受信的 V2 工具组或登记新 V2 请求。调用方已持原账号配置锁。
@@ -1007,6 +1038,7 @@ pub(super) async fn claim(
                 released: false,
                 recovery: None,
                 delivery: None,
+                install_handoff: None,
             });
         }
         if !candidates.is_empty() {
@@ -1046,6 +1078,7 @@ pub(super) async fn claim(
         released: false,
         recovery: None,
         delivery: None,
+        install_handoff: None,
     })
 }
 
@@ -1094,6 +1127,17 @@ async fn release_open_turn(
 }
 
 impl NativeTurn {
+    /// 固定被认领的安装前驱。@param generation 原代次。@param target 目标绑定。@return 带交接范围的原轮。
+    pub(super) fn with_install_handoff(mut self, generation: u64, target: String) -> Self {
+        self.install_handoff = Some((generation, target));
+        self
+    }
+
+    /// 给受信 sender 提供旧检查点代次。@return 仅安装交接轮具有的代次。
+    pub(super) fn receipt_generation(&self) -> Option<u64> {
+        self.install_handoff.as_ref().map(|(generation, _)| *generation)
+    }
+
     /// 将已获准的 V2 工具续轮关联到真实响应读者。@return 持久交付状态。
     pub(super) fn track_delivery(&mut self) -> Arc<Delivery> {
         let until = now_ms().saturating_add(BINDING_TTL_MS);
@@ -1280,8 +1324,9 @@ impl NativeTurn {
                 sqlx::query("UPDATE tui_stateless_turn_proofs SET history=$1,declarations=$2 WHERE turn_id=$3")
                     .bind(history).bind(declarations).bind(&self.id).execute(&mut *tx).await?;
             }
-            sqlx::query("UPDATE tui_native_turns SET tools=$1 WHERE id=$2 AND tools=$3")
+            sqlx::query("UPDATE tui_native_turns SET tools=$1,binding=COALESCE($2,binding) WHERE id=$3 AND tools=$4")
                 .bind(serde_json::to_string(&tools).expect("纯字符串集合可编码"))
+                .bind(self.install_handoff.as_ref().map(|(_, binding)| binding.as_str()))
                 .bind(&self.id)
                 .bind(&open)
                 .execute(&mut *tx)
@@ -1397,7 +1442,7 @@ mod tests {
 
     use super::{
         Body, BodyExt, Ordering, Response, TUI_V2_RECEIPT_VERSION, Value, active_agent_account,
-        awaiting_v2_tools, claim, continuation_account, occupied_v2, prune_terminal,
+        awaiting_v2_tools, claim, continuation_account, install_waiting_binding, occupied_v2, prune_terminal,
     };
     use crate::service::request_body_codec::REQUEST_BODY_LIMIT;
     use crate::store::db::migrate;
@@ -2255,6 +2300,19 @@ mod tests {
                 .finish(Some((vec![tool_id], Some(declarations))))
                 .await
                 .unwrap();
+            let original = |binding: &str| (binding == "binding-1").then_some(3);
+            assert_eq!(
+                install_waiting_binding(&pool, 1, (7, explicit), &follow, original).await.unwrap(),
+                Some(("binding-1".into(), 3))
+            );
+            for (account, owner) in [(2, (7, explicit)), (1, (8, explicit)), (1, (7, Some("other-session")))] {
+                assert_eq!(
+                    install_waiting_binding(&pool, account, owner, &follow, original).await.unwrap(), None
+                );
+            }
+            assert_eq!(
+                install_waiting_binding(&pool, 1, (7, explicit), &follow, |_| None).await.unwrap(), None
+            );
             assert!(occupied_v2(pool.clone(), 1).await.unwrap());
             assert_eq!(
                 continuation_account(pool.clone(), (7, explicit), &follow)
@@ -2324,6 +2382,9 @@ mod tests {
             .unwrap();
             assert!(continuation.owns_continuation());
             assert_eq!(continuation.session_id, server_session);
+            assert_eq!(
+                install_waiting_binding(&pool, 1, (7, explicit), &follow, original).await.unwrap(), None
+            );
             assert_eq!(
                 continuation_account(pool.clone(), (7, explicit), &follow)
                     .await

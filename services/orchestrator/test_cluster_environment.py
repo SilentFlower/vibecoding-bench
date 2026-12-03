@@ -90,6 +90,25 @@ class EnvironmentFenceTests(unittest.TestCase):
             container.stop.assert_not_called()
         self.assertFalse((self.root / 'runtime/node-fence.json').exists())
 
+    def test_system_install_stops_old_v2_wait_after_other_activity_finishes(self) -> None:
+        """已授权安装仅放行旧 sender 的 V2 等待，其它活动继续阻止停止。@return 无。"""
+        with patch.object(self.runtime, '_running_sender_active', return_value=2), patch.object(
+                self.runtime, '_sender_status', return_value={'active': 2, 'tui_v2': {'ready': True, 'idle': False}}) as probe:
+            with self.assertRaisesRegex(RuntimeBusy, '活动请求'):
+                fence_environment(self.runtime, self.row, self.request, system_install=True)
+            self.runtime._running_sender_active.return_value = 1
+            probe.return_value['active'] = 1
+            with self.assertRaisesRegex(RuntimeBusy, '活动请求'):
+                fence_environment(self.runtime, self.row, self.request)
+            self.containers[0].exec_run.return_value.output = b'{"orphans":[321]}'
+            with self.assertRaisesRegex(RuntimeBusy, '未登记'):
+                fence_environment(self.runtime, self.row, self.request, system_install=True)
+            self.containers[0].exec_run.return_value.output = b'{"orphans":[]}'
+            result = fence_environment(self.runtime, self.row, self.request, system_install=True)
+        self.assertEqual(['source-cli', 'source-network', 'source-sender'], result['stopped_containers'])
+        for container in self.containers:
+            container.stop.assert_called_once_with(timeout=5)
+
     def test_partial_stop_keeps_fencing_intent_and_retries_same_operation(self) -> None:
         """Docker停止中断后保留隔离意图，同操作核对后可继续停止。:return: None。"""
         sender = self.containers[1]

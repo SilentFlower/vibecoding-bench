@@ -27,8 +27,10 @@ from cluster_migration_maintenance import paused_migration_lease, paused_migrati
 from cluster_node_recovery import RESTORE_NODE_DATA
 from cluster_profile_reader import profile_reader_source
 from cluster_execution_store import NodeExecutions
+from cluster_update_gate import NodeGateCommand
 from runtime_files import atomic_json, private_directory
 from system_update_gate import UPDATE_GATE
+from system_update_rollout import tui_install_node, tui_install_record, tui_install_scope
 from tui_kernel_catalog import DIRECTORY as TUI_KERNEL_DIRECTORY
 from tui_kernel_update import KERNEL_TIMEOUT, image_kernel_identity, kernel_command, kernel_receipt, rollout_request
 
@@ -421,6 +423,44 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 or gate.get('epoch') != job['platform_epoch'] or peer.get('epoch') != job['platform_epoch']):
             raise NodeSynchronizationWait('节点平台维护的原门禁或代次已变化')
 
+    def _install_gate(self, node, container: str, job: dict, action: str) -> dict:
+        # 旧代理先关闭本地准入并确认自身计数为零，首升停止程序才可借用原磁盘锁。
+        identity = {'operation_id': job['tui_install']['operation_id'], 'epoch': str(uuid.UUID(job['job_id']))}
+        gate = job.get('tui_install_gate')
+        if gate is not None and gate.get('released'):
+            if action == 'release':
+                return identity
+            raise ValueError('本次节点安装门禁已释放')
+        command = NodeGateCommand(action='read', deployment=self.runtime.deployment, node_key=job['node_key'],
+            **identity, target_release=job['target_release'], created_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
+        if gate is None:
+            observed = node.execution_environment(container, command.model_dump(), 'platform-gate')
+            if (observed.get('phase') != 'idle' or observed.get('node_key') != job['node_key']
+                    or observed.get('deployment') != self.runtime.deployment or observed.get('active') != 0):
+                raise NodeSynchronizationWait('原节点仍有已登记工作或维护，等待实际活动结束')
+            gate = job['tui_install_gate'] = {'revision': observed['revision'], 'released': False}
+            self._save(job)
+        command = NodeGateCommand.model_validate({**command.model_dump(), 'action': action,
+            'expected_revision': gate['revision']})
+        result = node.execution_environment(container, command.model_dump(), 'platform-gate')
+        phase = 'blocked' if action == 'freeze' else 'idle'
+        owner = identity['operation_id'] if action == 'freeze' else None
+        if (result.get('phase') != phase or result.get('operation_id') != owner
+                or result.get('epoch') != identity['epoch'] or result.get('active') != 0
+                or result.get('node_key') != job['node_key'] or result.get('deployment') != self.runtime.deployment):
+            raise NodeSynchronizationWait('原节点安装门禁正在等待实际活动结束')
+        if action == 'release':
+            gate['released'] = True
+            self._save(job)
+        return identity
+
+    def _install_account_scope(self, job: dict, account: dict, environment: dict) -> dict | None:
+        entry = (job.get('tui_install_environments') or {}).get(environment['environment_id'])
+        if (entry and entry['account_id'] == account['id'] and entry['gateway_account_id'] == account['cc2api_account_id']
+                and entry['generation'] == environment['generation']):
+            return tui_install_scope(job['tui_install'], environment, node_id=job['node_id'])
+        return None
+
     @contextmanager
     def _lease(self, account: dict, job: dict):
         if job.get('platform_operation'):
@@ -434,8 +474,15 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
         path = f'/admin/runtime/accounts/{remote_id}/lease'
         owner = 'node-sync:' + job['job_id'] + ':' + str(account['id'])
         proof = job.setdefault('leases', {}).get(str(account['id']))
+        install = job.get('tui_install')
+        scope = {}
+        if install:
+            environment = next(item['environment'] for item in job['accounts'] if item['account']['id'] == account['id'])
+            authorized = self._install_account_scope(job, account, environment)
+            if authorized:
+                scope['system_install'] = authorized
         snapshot = self.gateway._request('GET', path)
-        if snapshot.get('tui_pending') is True:
+        if not scope and snapshot.get('tui_pending') is True:
             if proof and any(all(holder.get(key) == value for key, value in proof.items())
                              for holder in snapshot.get('holders', [])):
                 self.gateway._request('POST', path, {'operation': 'release', **proof})
@@ -456,10 +503,10 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
         if snapshot.get('active') != 0 or snapshot.get('importing') != 0:
             raise NodeSynchronizationWait('节点API排空尚未确认，继续等待')
         try:
-            self.gateway._request('POST', path, {'operation': 'claim', **proof})
+            self.gateway._request('POST', path, {'operation': 'claim', **proof, **scope})
         except Exception:
             latest = self.gateway._request('GET', path)
-            if latest.get('tui_pending') is True and any(
+            if not scope and latest.get('tui_pending') is True and any(
                     all(holder.get(key) == value for key, value in proof.items())
                     for holder in latest.get('holders', [])):
                 self.gateway._request('POST', path, {'operation': 'release', **proof})
@@ -561,6 +608,19 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 raise ValueError('原节点维护目标或配置已变化，请核对原任务')
             if job.get('platform_operation'):
                 self._check_platform(job)
+            elif maintenance is None:
+                record = tui_install_record(self.runtime)
+                planned = tui_install_node(record, row) if record else None
+                approved = (planned and planned['release'] == job['old_release']
+                    and installer.release == record['control_release']
+                    and (job['old_release'] != record['control_release']
+                        or job['old_account_release'] != record['account_release']))
+                scope = {key: record[key] for key in ('operation_id', 'epoch')} if approved else None
+                if job.get('tui_install') and job['tui_install'] != scope:
+                    raise NodeSynchronizationWait('节点的系统安装归属已变化')
+                if scope:
+                    job['tui_install'] = scope
+                    job['tui_install_environments'] = planned['environments']
             prefetched = None
             if job['phase'] in ('draining', 'fenced', 'backed_up', 'switching'):
                 self.status(node_id, revision, 'prefetching', current_release=job['old_release'])
@@ -577,17 +637,22 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                     atomic_json(directory / (previous_job['job_id'] + '.json'), previous_job)
                 atomic_json(directory / (job['job_id'] + '-container.json'), control.attrs)
                 self._save(job)
-            elif prefetched is not None and job.get('tui_kernel'):
+            elif prefetched is not None and (job.get('tui_kernel') or job.get('tui_install')):
                 self._save(job)
             with ExitStack() as leases:
                 checks = []
                 if job['phase'] == 'draining':
                     self.status(node_id, revision, 'draining', current_release=job['old_release'])
+                    if job.get('tui_install'):
+                        self.service.transports.cancel_install_inference(node_id, job['old_account_release'])
                     accounts = self._rows(node_id)
                     job['accounts'] = accounts
                     self._save(job)
                     for item in accounts:
                         checks.append(leases.enter_context(self._lease(item['account'], job)))
+                    install_gate = None
+                    if job.get('tui_install'):
+                        install_gate = self._install_gate(node, job['old_container'], job, 'freeze')
                     for item in accounts:
                         account, environment = item['account'], item['environment']
                         if environment['generation'] == 0 or environment['state'] == 'retired' or account.get('deleted_at') is not None:
@@ -605,12 +670,18 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                         for check in checks:
                             check()
                         try:
-                            receipt = node.fence_environment(name, scope.model_dump())
+                            if install_gate:
+                                receipt = node.fence_environment_for_install(job['old_container'], scope.model_dump(),
+                                    install_gate, stop_tui=bool(self._install_account_scope(job, account, environment)))
+                            else:
+                                receipt = node.fence_environment(name, scope.model_dump())
                         except MigrationFailure as error:
                             if error.code == 'busy':
                                 raise NodeSynchronizationWait('节点仍有实际工作或凭据维护，等待原操作完成') from None
                             raise
-                        if receipt.get('phase') != 'fenced' or receipt.get('operation_id') != job['job_id']:
+                        if (receipt.get('phase') != 'fenced' or receipt.get('operation_id') != job['job_id']
+                                or job.get('tui_install') and any(
+                                    receipt.get(key) != value for key, value in scope.model_dump().items())):
                             raise NodeSynchronizationWait('节点原角色实际停止回执需要核对')
                         job['fences'][str(account['id'])] = scope.model_dump()
                         self._save(job)
@@ -714,6 +785,8 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 job['target_account_release'] = result['account_release']
                 job['phase'] = 'restoring'
                 self._save(job)
+                if job.get('tui_install_gate'):
+                    self._install_gate(node, result['container_id'], job, 'release')
                 self._restore_accounts(node, name, job)
                 try:
                     remote.containers.get(job['old_container']).remove()
@@ -819,9 +892,14 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
             assignment = self.service.store.assignment(account['id'])
             if assignment['node_id'] != job['node_id'] or assignment['revision'] != account['assignment_revision']:
                 raise ValueError('节点恢复期间原账号归属已变化')
-            self.service._adopt_remote(account, environment, assignment, self.service.store.get(job['node_id']), peer,
+            binding = self.service._adopt_remote(account, environment, assignment, self.service.store.get(job['node_id']), peer,
                 self.runtime, self.gateway, cli_only=account.get('cc2api_account_id') is None, maintenance=True,
                 expected_release=selected_release)
+            if preserve and self._install_account_scope(job, account, environment):
+                # 只登记已核验并发布的目标绑定，下一次安装据此核对相邻代次。
+                job.setdefault('tui_install_targets', {})[str(account['id'])] = {key: binding[key] for key in
+                    ('account_id', 'environment_id', 'generation', 'release_id')}
+                self._save(job)
 
     def _rollback_control(self, remote, node, name: str, job: dict) -> None:
         try:
@@ -867,6 +945,8 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                     if time.monotonic() >= deadline:
                         raise
                     time.sleep(.2)
+            if job.get('tui_install_gate'):
+                self._install_gate(node, original.id, job, 'release')
             self._restore_accounts(node, name, job, preserve=False)
         job['phase'] = 'rolled_back'
         self._save(job)
