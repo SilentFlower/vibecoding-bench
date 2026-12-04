@@ -1,5 +1,6 @@
 """验证请求详情四分区、阶段证据和窄屏布局（第二版靠右抽屉，旧原型比对已移除）。"""
 import asyncio,json
+from urllib.parse import parse_qs, urlsplit
 from playwright.async_api import async_playwright,expect
 from verify_environment_ui import ROOT,BASE
 from verify_native_diagnostics_cpu import DiagnosticsCpuFixture,REQUEST
@@ -100,6 +101,40 @@ async def verify_tui_stages(page, dialog):
     await expect(stages.locator('pre')).to_have_count(0)
 
 
+async def verify_agy_completion(page, dialog):
+    """核对已完成与真实中断的筛选、颜色及停止原因。@param page 浏览器页。@param dialog 请求详情。@return 无。"""
+    endpoint = BASE + '/admin/request-diagnostics'
+    completed = {'request_id': REQUEST, 'status_code': 200, 'outcome': 'completed', 'attempt_count': 1}
+    interrupted = dict(completed, request_id='55555555-5555-4555-8555-555555555555', outcome='incomplete')
+    attempt = {'attempt_id': '44444444-4444-4444-8444-444444444444', 'ordinal': 1,
+               'outcome': 'completed', 'status_code': 200, 'context': {'kernel': 'agy_tui'}}
+
+    async def list_rows(route):
+        """使用请求携带的结果条件返回合成记录。@param route 浏览器请求。@return 无。"""
+        outcome = parse_qs(urlsplit(route.request.url).query).get('outcome', [''])[0]
+        rows = [row for row in (completed, interrupted) if not outcome or row['outcome'] == outcome]
+        await route.fulfill(json={'items': rows, 'total': len(rows), 'health': {}})
+
+    await page.route(endpoint + '?*', list_rows)
+    await page.route(endpoint + '/' + REQUEST, lambda route: route.fulfill(json={'request': completed, 'attempts': [attempt]}))
+    await page.goto(BASE + '/requests')
+    results = page.locator('.request-result-button')
+    await expect(results.locator('.fui-badge-success')).to_have_text('已完成')
+    await expect(results.locator('.fui-badge-destructive')).to_have_text('未完整结束')
+    await results.filter(has_text='已完成').click()
+    for tab in ('概览', '请求链路'):
+        await dialog.get_by_role('tab', name=tab, exact=True).click()
+        await expect(dialog.locator('dt').filter(has_text='模型停止原因').locator('+ dd')).to_have_text('未上报')
+        await expect(dialog.locator('.request-detail-outcome .fui-badge-success')).to_have_text('已完成')
+    await page.keyboard.press('Escape')
+    await page.get_by_role('button', name='筛选', exact=True).click()
+    await page.get_by_role('combobox', name='具体结果').click()
+    await page.get_by_role('option', name='已完成', exact=True).click()
+    await page.get_by_role('button', name='查询', exact=True).click()
+    await expect(results).to_have_count(1)
+    await expect(results).to_contain_text('已完成')
+
+
 async def main():
     """核对真实组件及字体尺寸，所有请求使用合成证据。@return 无。"""
     fixture=DiagnosticsCpuFixture(ROOT/'apps/web/dist');errors=[];out=ROOT/'.deploy/frontend-sidebar-refresh/request-deep';out.mkdir(parents=True,exist_ok=True)
@@ -119,11 +154,12 @@ async def main():
         await verify_tui_stages(page, dialog)
         await page.keyboard.press('Escape')
         await expect(dialog).to_have_count(0)
+        await verify_agy_completion(page, dialog)
         assert not errors, errors
         assert not fixture.unexpected, fixture.unexpected
         print(json.dumps({'status': 'passed', 'screens': [1440, 720, 390],
                           'flows': ['概览与链路', '性能', '采集与动作筛选', '原文阶段', '历史缺失',
-                                    'V2 提供方请求与 TLS 缺口', 'HTML转义', '关闭']}, ensure_ascii=False))
+                                    'V2 提供方请求与 TLS 缺口', 'AGY 完成与中断', 'HTML转义', '关闭']}, ensure_ascii=False))
         await browser.close()
 
 

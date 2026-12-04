@@ -23,13 +23,60 @@ const QUEUE_CAPACITY: usize = 1024;
 const MAX_RECORD_BYTES: usize = 16 * 1024;
 const FILTER: &str = "WHERE ($1=0 OR r.account_id=$1 OR EXISTS(SELECT 1 FROM request_diagnostic_attempts a WHERE a.request_id=r.request_id AND a.account_id=$1))
  AND ($2='' OR r.request_id=$2 OR r.response_request_id=$2 OR EXISTS(SELECT 1 FROM request_diagnostic_attempts a WHERE a.request_id=r.request_id AND a.upstream_request_id=$2))
- AND ($3='' OR r.outcome=$3 OR ($3='errors' AND r.outcome IN ('incomplete','upstream_error','upstream_rejected','local_rejected','transport_error','body_error'))) AND ($4='' OR r.started_at >= $4) AND ($5='' OR r.started_at < $5)
+ AND ($3='' OR r.display_outcome=$3 OR ($3='errors' AND r.display_outcome IN ('incomplete','upstream_error','upstream_rejected','local_rejected','transport_error','body_error'))) AND ($4='' OR r.started_at >= $4) AND ($5='' OR r.started_at < $5)
  AND (r.started_at >= $6 OR $7 LIKE '%\"' || r.request_id || '\"%')
  AND ($8='' OR COALESCE(r.platform,'history_unknown')=$8)
  AND ($9='' OR COALESCE(r.entry_protocol,'history_unknown')=$9)
  AND ($10='' OR EXISTS(SELECT 1 FROM request_diagnostic_attempts k WHERE k.request_id=r.request_id AND COALESCE(k.kernel_version,'history_unknown')=$10) OR ($10='history_unknown' AND NOT EXISTS(SELECT 1 FROM request_diagnostic_attempts k WHERE k.request_id=r.request_id)))
  AND ($11='' OR COALESCE(r.requested_model,'history_unknown')=$11)
  AND ($12='' OR EXISTS(SELECT 1 FROM request_diagnostic_attempts m WHERE m.request_id=r.request_id AND COALESCE(m.actual_model,'history_unknown')=$12) OR ($12='history_unknown' AND NOT EXISTS(SELECT 1 FROM request_diagnostic_attempts m WHERE m.request_id=r.request_id)))";
+
+/// 管理读取在同一条 SQL 中选择末次尝试、核对事实并分类，分页和快捷计数共享该结果。
+/// @param pool 当前数据库连接池。@return 兼容 SQLite 和 PostgreSQL 的查询前缀。
+fn admin_projection(pool: &AnyPool) -> String {
+    // 摘要列在两种数据库均为 TEXT。PostgreSQL 需要先转为 JSON 才支持取键运算。
+    let (root, attempt) = if pool.connect_options().database_url.scheme() == "sqlite" {
+        ("r.summary_json", "d.summary_json")
+    } else {
+        (
+            "CAST(r.summary_json AS JSONB)",
+            "CAST(d.summary_json AS JSONB)",
+        )
+    };
+    // 旧版 1.5.20 只在 completed 事件报告 cli_model，网关据此回填 submitted_model。
+    // 同轮档案带回 usageMetadata，先行文本分块只有首输出。旧摘要的环境 UUID 带横线，执行位置沿用原串。
+    format!("WITH diagnostic_rows AS (
+        SELECT r.*, d.summary_json AS last_attempt, d.ordinal AS last_ordinal,
+               d.finished_at AS last_finished_at,
+               {root} AS root_data, {attempt} AS attempt_data, {attempt}->'context' AS ctx
+        FROM request_diagnostics r LEFT JOIN request_diagnostic_attempts d ON d.attempt_id=(
+            SELECT latest.attempt_id FROM request_diagnostic_attempts latest
+            WHERE latest.request_id=r.request_id ORDER BY latest.ordinal DESC,latest.attempt_id DESC LIMIT 1)
+    ), admin_diagnostics AS (
+        SELECT diagnostic_rows.*, CASE WHEN outcome='incomplete' AND platform='antigravity'
+            AND finished_at IS NOT NULL AND last_finished_at IS NOT NULL
+            AND CAST(root_data->>'attempt_count' AS BIGINT)=last_ordinal
+            AND CAST(root_data->>'status_code' AS TEXT)='200' AND root_data->>'error_stage'='native_control'
+            AND attempt_data->>'outcome'='incomplete' AND attempt_data->>'error_stage'='native_control'
+            AND CAST(attempt_data->>'status_code' AS TEXT)='200' AND attempt_data->>'error_type' IS NULL
+            AND attempt_data->>'first_output_ms' IS NOT NULL AND attempt_data->>'stop_reason' IS NULL
+            AND ctx->>'platform'='antigravity' AND ctx->>'kernel'='agy_tui'
+            AND CAST(ctx->>'agy_protocol_version' AS TEXT)='2'
+            AND ctx->>'control_state'='completed' AND NULLIF(ctx->>'control_observed_at','') IS NOT NULL
+            AND ctx->>'control_error_code' IS NULL AND ctx->>'control_error_detail' IS NULL
+            AND (ctx->>'observed_control_http_status' IS NULL OR CAST(ctx->>'observed_control_http_status' AS INTEGER) BETWEEN 200 AND 299)
+            AND (ctx->'tool_turn'->>'state' IS NULL OR ctx->'tool_turn'->>'state' IN ('completed','continuation'))
+            AND (CAST(ctx->'tui_completed_without_stop' AS TEXT)='true'
+                OR (ctx->>'tui_completed_without_stop' IS NULL
+                    AND ctx->>'kernel_version'='1.5.20'
+                    AND LENGTH(REPLACE(ctx->>'environment_id','-',''))=32
+                    AND LOWER(REPLACE(ctx->>'environment_id','-',''))=LOWER(REPLACE(attempt_data->'execution_location'->>'environment_id','-',''))
+                    AND ctx->>'environment_generation'=attempt_data->'execution_location'->>'generation'
+                    AND NULLIF(ctx->>'submitted_model','') IS NOT NULL
+                    AND ctx->'usage'->>'source'='gemini_usage_metadata'))
+            THEN 'completed' ELSE outcome END AS display_outcome
+        FROM diagnostic_rows)")
+}
 
 /// 当前进程真实请求的保留许可，终结与异常 Drop 均释放。
 pub(crate) struct ActiveDiagnostic {
@@ -69,6 +116,7 @@ enum WriteCommand {
         account_id: i64,
         status: String,
         observed_at: String,
+        tui_turn_verified: bool,
     },
     Flush(oneshot::Sender<()>),
 }
@@ -122,8 +170,8 @@ impl DiagnosticsStore {
                         Some(WriteCommand::CaptureStatus {attempt_id,account_id,status}) => {
                             if update_attempt_fact(&writer_pool,&attempt_id,account_id,None,Some(&status),None).await.is_err() {writer_failures.fetch_add(1,Ordering::Relaxed);}
                         }
-                        Some(WriteCommand::ControlState {attempt_id,account_id,status,observed_at}) => {
-                            if update_attempt_fact(&writer_pool,&attempt_id,account_id,None,None,Some((&status,&observed_at))).await.is_err() {writer_failures.fetch_add(1,Ordering::Relaxed);}
+                        Some(WriteCommand::ControlState {attempt_id,account_id,status,observed_at,tui_turn_verified}) => {
+                            if update_attempt_fact(&writer_pool,&attempt_id,account_id,None,None,Some((&status,&observed_at,tui_turn_verified))).await.is_err() {writer_failures.fetch_add(1,Ordering::Relaxed);}
                         }
                         Some(WriteCommand::Flush(done)) => { let _ = done.send(()); }
                         None => break,
@@ -315,13 +363,14 @@ impl DiagnosticsStore {
         }
     }
 
-    /// 独立记录原生物理控制收口，保留HTTP与模型结果。@param attempt_id 尝试。@param account_id 账号。@param status 控制终态。@param observed_at 实际观测时刻。@return 无。
+    /// 独立记录原生物理控制收口，保留HTTP与模型结果。@param attempt_id 尝试。@param account_id 账号。@param status 控制终态。@param observed_at 实际观测时刻。@param tui_turn_verified TUI 交付与收口核验结果。@return 无。
     pub(crate) fn control_state(
         &self,
         attempt_id: &str,
         account_id: i64,
         status: &str,
         observed_at: &str,
+        tui_turn_verified: bool,
     ) {
         if self
             .sender
@@ -330,6 +379,7 @@ impl DiagnosticsStore {
                 account_id,
                 status: status.into(),
                 observed_at: observed_at.into(),
+                tui_turn_verified,
             })
             .is_err()
         {
@@ -397,6 +447,7 @@ impl DiagnosticsStore {
                 "errors",
                 "in_progress",
                 "success",
+                "completed",
                 "local_rejected",
                 "local_response",
                 "mock",
@@ -420,7 +471,10 @@ impl DiagnosticsStore {
         let account = query.account_id.unwrap_or(0);
         let cutoff = retention_cutoff(Utc::now());
         let active = active_json(&self.active);
-        let sql = format!("SELECT CAST(COUNT(*) AS BIGINT) FROM request_diagnostics r {FILTER}");
+        let projection = admin_projection(&self.pool);
+        let sql = format!(
+            "{projection} SELECT CAST(COUNT(*) AS BIGINT) FROM admin_diagnostics r {FILTER}"
+        );
         let total: i64 = sqlx::query_scalar(&sql)
             .bind(account)
             .bind(&id)
@@ -438,8 +492,8 @@ impl DiagnosticsStore {
             .await
             .map_err(|_| unavailable())?;
         let sql = format!(
-            "SELECT r.summary_json,COALESCE((SELECT latest.summary_json FROM request_diagnostic_attempts latest WHERE latest.request_id=r.request_id ORDER BY latest.ordinal DESC LIMIT 1),'') AS last_attempt,COALESCE(a.name,'') AS account_name,COALESCE(a.email,'') AS account_email
-             FROM request_diagnostics r LEFT JOIN accounts a ON a.id=r.account_id
+            "{projection} SELECT r.summary_json,r.display_outcome,COALESCE(r.last_attempt,'') AS last_attempt,COALESCE(a.name,'') AS account_name,COALESCE(a.email,'') AS account_email
+             FROM admin_diagnostics r LEFT JOIN accounts a ON a.id=r.account_id
              {FILTER} ORDER BY r.started_at DESC,r.request_id DESC LIMIT $13 OFFSET $14"
         );
         let rows = sqlx::query(&sql)
@@ -465,17 +519,20 @@ impl DiagnosticsStore {
             .map(|row| {
                 let mut item: RequestDiagnostic =
                     decode(row.try_get("summary_json").map_err(|_| unavailable())?)?;
-                (item.account_name, item.account_email) = account_display(row)?;
+                (item.account_name, item.account_email) =
+                    account_display(row, "account_name", "account_email")?;
                 let attempt: String = row.try_get("last_attempt").map_err(|_| unavailable())?;
-                item.last_attempt = if attempt.is_empty() {
+                let mut last = if attempt.is_empty() {
                     None
                 } else {
                     Some(Box::new(decode(attempt)?))
                 };
+                apply_admin_outcome(row, &mut item, last.as_deref_mut())?;
+                item.last_attempt = last;
                 Ok(item)
             })
             .collect::<Result<_, AppError>>()?;
-        let counts = sqlx::query(&format!("SELECT CAST(COUNT(*) AS BIGINT) AS total,CAST(COALESCE(SUM(CASE WHEN r.outcome IN ('incomplete','upstream_error','upstream_rejected','local_rejected','transport_error','body_error') THEN 1 ELSE 0 END),0) AS BIGINT) AS errors,CAST(COALESCE(SUM(CASE WHEN r.outcome='in_progress' THEN 1 ELSE 0 END),0) AS BIGINT) AS processing FROM request_diagnostics r {FILTER}"))
+        let counts = sqlx::query(&format!("{projection} SELECT CAST(COUNT(*) AS BIGINT) AS total,CAST(COALESCE(SUM(CASE WHEN r.display_outcome IN ('incomplete','upstream_error','upstream_rejected','local_rejected','transport_error','body_error') THEN 1 ELSE 0 END),0) AS BIGINT) AS errors,CAST(COALESCE(SUM(CASE WHEN r.display_outcome='in_progress' THEN 1 ELSE 0 END),0) AS BIGINT) AS processing FROM admin_diagnostics r {FILTER}"))
             .bind(account).bind(&id).bind("").bind(&since).bind(&until).bind(&cutoff).bind(&active)
             .bind(&platform).bind(&protocol).bind(&kernel).bind(&requested_model).bind(&actual_model)
             .fetch_one(&self.pool).await.map_err(|_| unavailable())?;
@@ -501,41 +558,68 @@ impl DiagnosticsStore {
     /// @param request_id 列表或响应返回的内部请求 UUID。
     /// @return 请求详情；不存在时返回 NotFound。
     pub async fn detail(&self, request_id: &str) -> Result<DiagnosticDetail, AppError> {
-        let row =
-            sqlx::query("SELECT r.summary_json,COALESCE(a.name,'') AS account_name,COALESCE(a.email,'') AS account_email
-                FROM request_diagnostics r LEFT JOIN accounts a ON a.id=r.account_id
-                WHERE r.request_id=$1 AND (r.started_at >= $2 OR $3 LIKE '%\"' || r.request_id || '\"%')")
-                .bind(request_id)
-                .bind(retention_cutoff(Utc::now()))
-                .bind(active_json(&self.active))
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|_| unavailable())?;
-        let row = row.ok_or(AppError::NotFound)?;
+        let projection = admin_projection(&self.pool);
+        // 详情的根与所有尝试沿同一读取快照，避免迟到的收口回执夹在两次查询之间。
+        let rows = sqlx::query(&format!("{projection}
+            SELECT r.summary_json,r.display_outcome,COALESCE(a.name,'') AS account_name,COALESCE(a.email,'') AS account_email,
+                COALESCE(d.summary_json,'') AS attempt_json,COALESCE(da.name,'') AS attempt_name,COALESCE(da.email,'') AS attempt_email
+            FROM admin_diagnostics r LEFT JOIN accounts a ON a.id=r.account_id
+            LEFT JOIN request_diagnostic_attempts d ON d.request_id=r.request_id LEFT JOIN accounts da ON da.id=d.account_id
+            WHERE r.request_id=$1 AND (r.started_at >= $2 OR $3 LIKE '%\"' || r.request_id || '\"%')
+            ORDER BY d.ordinal,d.attempt_id"))
+            .bind(request_id)
+            .bind(retention_cutoff(Utc::now()))
+            .bind(active_json(&self.active))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|_| unavailable())?;
+        let row = rows.first().ok_or(AppError::NotFound)?;
         let mut request: RequestDiagnostic =
             decode(row.try_get("summary_json").map_err(|_| unavailable())?)?;
-        (request.account_name, request.account_email) = account_display(&row)?;
-        let rows = sqlx::query("SELECT d.summary_json,COALESCE(a.name,'') AS account_name,COALESCE(a.email,'') AS account_email
-            FROM request_diagnostic_attempts d LEFT JOIN accounts a ON a.id=d.account_id
-            WHERE d.request_id=$1 ORDER BY d.ordinal,d.attempt_id")
-            .bind(request_id).fetch_all(&self.pool).await.map_err(|_| unavailable())?;
-        let attempts = rows
-            .iter()
-            .map(|row| {
-                let mut item: AttemptDiagnostic =
-                    decode(row.try_get("summary_json").map_err(|_| unavailable())?)?;
-                (item.account_name, item.account_email) = account_display(row)?;
-                Ok(item)
-            })
-            .collect::<Result<_, AppError>>()?;
+        (request.account_name, request.account_email) =
+            account_display(row, "account_name", "account_email")?;
+        let mut attempts = Vec::new();
+        for row in &rows {
+            let raw: String = row.try_get("attempt_json").map_err(|_| unavailable())?;
+            if !raw.is_empty() {
+                let mut item: AttemptDiagnostic = decode(raw)?;
+                (item.account_name, item.account_email) =
+                    account_display(row, "attempt_name", "attempt_email")?;
+                attempts.push(item);
+            }
+        }
+        apply_admin_outcome(row, &mut request, attempts.last_mut())?;
         Ok(DiagnosticDetail { request, attempts })
     }
 }
 
-fn account_display(row: &AnyRow) -> Result<(Option<String>, Option<String>), AppError> {
+/// 将数据库核验的完成状态用于本次管理响应。原始模型与用量观察继续沿各自字段返回。
+/// @param row 同一读取快照中的分类。@param request 根请求。@param last 末次尝试。@return 投影结果。
+fn apply_admin_outcome(
+    row: &AnyRow,
+    request: &mut RequestDiagnostic,
+    last: Option<&mut AttemptDiagnostic>,
+) -> Result<(), AppError> {
+    let display: String = row.try_get("display_outcome").map_err(|_| unavailable())?;
+    if display == "completed"
+        && let Some(last) = last
+    {
+        request.outcome = display;
+        request.error_stage = None;
+        last.outcome = "completed".into();
+        last.error_stage = None;
+    }
+    Ok(())
+}
+
+fn account_display(
+    row: &AnyRow,
+    name_col: &str,
+    email_col: &str,
+) -> Result<(Option<String>, Option<String>), AppError> {
     // 只投影读取时的安全资料；持久摘要及业务热路径继续保持原来的匿名边界。
-    let name: String = row.try_get("account_name").map_err(|_| unavailable())?;
-    let email: String = row.try_get("account_email").map_err(|_| unavailable())?;
+    let name: String = row.try_get(name_col).map_err(|_| unavailable())?;
+    let email: String = row.try_get(email_col).map_err(|_| unavailable())?;
     Ok((
         (!name.trim().is_empty()).then_some(name),
         (!email.trim().is_empty()).then_some(email),
@@ -587,7 +671,7 @@ async fn update_attempt_fact(
     account_id: i64,
     turn: Option<&ToolTurnDiagnostic>,
     capture: Option<&str>,
-    control: Option<(&str, &str)>,
+    control: Option<(&str, &str, bool)>,
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     if pool.connect_options().database_url.scheme() == "sqlite" {
@@ -615,8 +699,13 @@ async fn update_attempt_fact(
                 changed = true;
             }
         }
-        if let (Some(context), Some((status, observed_at))) = (attempt.context.as_mut(), control) {
+        if let (Some(context), Some((status, observed_at, tui_turn_verified))) =
+            (attempt.context.as_mut(), control)
+        {
             if context.control_state.is_none() {
+                if status == "completed" && context.kernel.as_deref() == Some("agy_tui") {
+                    context.tui_completed_without_stop = Some(tui_turn_verified);
+                }
                 context.control_state = Some(status.into());
                 context.control_observed_at = Some(observed_at.into());
                 changed = true;
@@ -732,8 +821,8 @@ mod tests {
     use crate::error::AppError;
     use crate::model::request_diagnostics::{
         AttemptDiagnostic, DiagnosticContext, DiagnosticParameters, DiagnosticQuery,
-        DiagnosticSessions, DiagnosticTokens, GeminiDiagnosticUsage, RequestDiagnostic,
-        ToolTurnDiagnostic,
+        DiagnosticSessions, DiagnosticTokens, ExecutionLocation, GeminiDiagnosticUsage,
+        RequestDiagnostic, ToolTurnDiagnostic,
     };
     use crate::store::db::migrate;
     use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
@@ -1217,7 +1306,7 @@ mod tests {
             7,
             None,
             None,
-            Some(("completed", &turn.observed_at)),
+            Some(("completed", &turn.observed_at, false)),
         )
         .await
         .unwrap();
@@ -1227,7 +1316,7 @@ mod tests {
             7,
             None,
             None,
-            Some(("error", &turn.observed_at)),
+            Some(("error", &turn.observed_at, false)),
         )
         .await
         .unwrap();
@@ -1279,8 +1368,206 @@ mod tests {
         assert!(unknown.request.original_session_id.is_none());
         assert!(unknown.request.account_id.is_none() && unknown.request.account_name.is_none());
         agy_usage_contract(&reopened, &reader, now).await;
+        tui_outcome_contract(&reopened, &reader, now).await;
         drop(reopened);
         reader.close().await;
+    }
+
+    /// 核对两种数据库上的旧摘要、明确的新回执、拒绝条件及分页前分类。
+    /// @param store 管理读取入口。@param pool 临时库。@param now 测试时间。@return 无。
+    async fn tui_outcome_contract(
+        store: &DiagnosticsStore,
+        pool: &sqlx::AnyPool,
+        now: DateTime<Utc>,
+    ) {
+        let mut completed_ids = Vec::new();
+        let cases = [
+            "历史正文",
+            "历史续轮",
+            "已交付工具",
+            "新版双回执",
+            "新版未核验",
+            "旧版无完成事件",
+            "旧版只有先行文本",
+            "只有用量",
+            "缺收口",
+            "缺观察时间",
+            "模型错误帧",
+            "控制错误",
+            "失败状态码",
+            "客户端断流",
+            "工具等待",
+            "非末次尝试",
+            "较新尝试丢失",
+            "旧版环境串线",
+            "旧版代次错配",
+            "非TUI内核",
+        ];
+        for (index, case) in cases.iter().enumerate() {
+            let mut root = request(now + ChronoDuration::milliseconds(index as i64));
+            root.account_id = Some(40404);
+            root.context = Some(DiagnosticContext {
+                platform: Some("antigravity".into()),
+                ..Default::default()
+            });
+            root.outcome = "incomplete".into();
+            root.error_stage = Some("native_control".into());
+            let mut last = attempt(&root);
+            last.account_id = 40404;
+            last.outcome = root.outcome.clone();
+            last.error_stage = root.error_stage.clone();
+            last.stop_reason = None;
+            last.partial = true;
+            last.first_output_ms = Some(8780);
+            last.tokens.output_tokens = Some(641);
+            let environment = Uuid::new_v4();
+            last.execution_location = Some(ExecutionLocation {
+                node_key: "local".into(),
+                environment_id: environment.simple().to_string(),
+                generation: 3,
+                assignment_revision: None,
+            });
+            let mut ctx = DiagnosticContext {
+                platform: Some("antigravity".into()),
+                kernel: Some("agy_tui".into()),
+                kernel_version: Some("1.5.20".into()),
+                agy_protocol_version: Some(2),
+                environment_id: Some(environment.to_string()),
+                environment_generation: Some(3),
+                submitted_model: Some("synthetic".into()),
+                control_state: Some("completed".into()),
+                control_observed_at: root.finished_at.clone(),
+                usage: Some(GeminiDiagnosticUsage {
+                    source: "gemini_usage_metadata".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            match *case {
+                "历史正文" => {}
+                "历史续轮" | "已交付工具" | "工具等待" => {
+                    let state = match *case {
+                        "历史续轮" => "continuation",
+                        "已交付工具" => "completed",
+                        _ => "waiting",
+                    };
+                    ctx.tool_turn = Some(ToolTurnDiagnostic {
+                        state: state.into(),
+                        ..Default::default()
+                    });
+                }
+                "新版双回执" => {
+                    ctx.tui_completed_without_stop = Some(true);
+                    ctx.usage = None;
+                }
+                "新版未核验" => ctx.tui_completed_without_stop = Some(false),
+                "旧版无完成事件" => ctx.submitted_model = None,
+                "旧版只有先行文本" => ctx.usage = None,
+                "只有用量" => last.first_output_ms = None,
+                "缺收口" => ctx.control_state = None,
+                "缺观察时间" => ctx.control_observed_at = None,
+                "模型错误帧" => last.error_type = Some("gemini_source_error".into()),
+                "控制错误" => ctx.control_error_detail = Some("unexpected_eof".into()),
+                "失败状态码" => last.status_code = Some(400),
+                "客户端断流" => root.outcome = "cancelled".into(),
+                "非末次尝试" => {
+                    root.attempt_count = 2;
+                    let mut earlier = last.clone();
+                    earlier.context = Some(ctx.clone());
+                    write_event(
+                        pool,
+                        &DiagnosticEvent {
+                            request: root.clone(),
+                            attempt: Some(earlier),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    last.attempt_id = Uuid::new_v4().to_string();
+                    last.ordinal = 2;
+                    ctx.control_state = Some("error".into());
+                }
+                "较新尝试丢失" => root.attempt_count = 2,
+                "旧版环境串线" => ctx.environment_id = Some(Uuid::new_v4().to_string()),
+                "旧版代次错配" => ctx.environment_generation = Some(4),
+                "非TUI内核" => ctx.kernel = Some("agy".into()),
+                _ => unreachable!(),
+            }
+            last.context = Some(ctx);
+            write_event(
+                pool,
+                &DiagnosticEvent {
+                    request: root.clone(),
+                    attempt: Some(last.clone()),
+                },
+            )
+            .await
+            .unwrap();
+            let detail = store.detail(&root.request_id).await.unwrap();
+            let projected = detail.attempts.last().unwrap();
+            let complete = matches!(*case, "历史正文" | "历史续轮" | "已交付工具" | "新版双回执");
+            if complete {
+                completed_ids.push(root.request_id.clone());
+                assert_eq!(detail.request.outcome, "completed", "{case}");
+                assert_eq!(projected.outcome, "completed", "{case}");
+                assert!(detail.request.error_stage.is_none() && projected.error_stage.is_none());
+                assert_eq!(projected.tokens.output_tokens, Some(641));
+                assert!(projected.stop_reason.is_none() && projected.partial);
+                let raw: String = sqlx::query_scalar(
+                    "SELECT summary_json FROM request_diagnostic_attempts WHERE attempt_id=$1",
+                )
+                .bind(&last.attempt_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+                assert_eq!(raw, serde_json::to_string(&last).unwrap());
+                let raw: String = sqlx::query_scalar(
+                    "SELECT summary_json FROM request_diagnostics WHERE request_id=$1",
+                )
+                .bind(&root.request_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+                assert_eq!(raw, serde_json::to_string(&root).unwrap());
+            } else {
+                assert_eq!(detail.request.outcome, root.outcome, "{case}");
+                assert!(
+                    detail
+                        .attempts
+                        .iter()
+                        .all(|item| item.outcome == "incomplete"),
+                    "{case}"
+                );
+            }
+        }
+        let filter = |outcome: &str, page| DiagnosticQuery {
+            account_id: Some(40404),
+            outcome: Some(outcome.into()),
+            page: Some(page),
+            page_size: Some(1),
+            ..Default::default()
+        };
+        let errors = cases.len() - completed_ids.len() - 1; // 下游取消单列，不计入异常。
+        for (index, id) in completed_ids.iter().rev().enumerate() {
+            let page = store
+                .list(filter("completed", index as u32 + 1))
+                .await
+                .unwrap();
+            assert_eq!(page.total, completed_ids.len() as i64);
+            assert_eq!(page.counts.all, cases.len() as i64);
+            assert_eq!(page.counts.errors, errors as i64);
+            assert_eq!(&page.items[0].request_id, id);
+            assert_eq!(page.items[0].outcome, "completed");
+            assert_eq!(
+                page.items[0].last_attempt.as_ref().unwrap().outcome,
+                "completed"
+            );
+        }
+        for outcome in ["incomplete", "errors"] {
+            let page = store.list(filter(outcome, 1)).await.unwrap();
+            assert_eq!(page.total, errors as i64);
+            assert_eq!(page.items[0].outcome, "incomplete");
+        }
     }
 
     async fn agy_usage_contract(

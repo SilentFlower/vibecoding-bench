@@ -477,6 +477,9 @@ pub struct DiagnosticContext {
     pub input_rejection_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_rejection_field: Option<String>,
+    /// AGY TUI 已核对原轮有效输出、同版完成及作业收口，且模型未报告停止原因。旧记录无此字段。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tui_completed_without_stop: Option<bool>,
     pub control_state: Option<String>,
     pub control_observed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

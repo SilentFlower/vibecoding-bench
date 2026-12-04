@@ -25,6 +25,8 @@ pub(crate) struct AgyAttemptTrace {
     finished: bool,
     source_terminal: bool,
     source_error: bool,
+    tui_visible_content: bool,
+    reported_finish_reason: bool,
     policy: AgySystemPromptPolicy,
     scheduling: Option<SchedulingRequest>,
     model_started_ms: Option<u64>,
@@ -132,6 +134,8 @@ impl AgyAttemptTrace {
             finished: false,
             source_terminal: false,
             source_error: false,
+            tui_visible_content: false,
+            reported_finish_reason: false,
             policy: policy.clone(),
             scheduling: None,
             model_started_ms: None,
@@ -170,8 +174,8 @@ impl AgyAttemptTrace {
     }
 
     /// 保留已认证 TUI 正文或取消回执中的实际执行身份。
-    /// @param envelope 原尝试已解析的正文事件或取消回执。@return 无。
-    pub(crate) fn tui_execution_identity(&mut self, envelope: &Value) {
+    /// @param envelope 原尝试已解析的正文事件或取消回执。@param frame 同一事件解码后的模型帧。@return 无。
+    pub(crate) fn tui_execution_identity(&mut self, envelope: &Value, frame: Option<&Value>) {
         let native = &envelope["event"];
         let context = self.record.context.as_mut().expect("AGY固定上下文");
         let Some(revision) = context.agy_adapter_revision.as_deref() else {
@@ -201,6 +205,24 @@ impl AgyAttemptTrace {
             || envelope["credential_generation"].as_i64() != context.credential_generation
         {
             return;
+        }
+        if let Some(frame) = frame {
+            // 先行思考和纯用量帧均不能证明本轮已经交付正文。只采用原尝试与原修订的模型帧。
+            for candidate in frame["candidates"].as_array().into_iter().flatten() {
+                self.reported_finish_reason |= candidate["finishReason"]
+                    .as_str()
+                    .is_some_and(|reason| !reason.is_empty());
+                self.tui_visible_content |=
+                    candidate["content"]["parts"]
+                        .as_array()
+                        .is_some_and(|parts| {
+                            parts.iter().any(|part| {
+                                (part["thought"] != true
+                                    && part["text"].as_str().is_some_and(|text| !text.is_empty()))
+                                    || part["functionCall"].is_object()
+                            })
+                        });
+            }
         }
         let mut changed = false;
         if context.environment_id.is_none()
@@ -656,6 +678,12 @@ impl AgyAttemptTrace {
 
     /// 仅由实际job_finalized回执登记物理收口。@param status 实际控制终态。@return 无。
     pub(crate) fn finalized(&mut self, status: &str) {
+        self.finalized_with_tui_receipt(status, None);
+    }
+
+    /// 持久化同一原作业的物理收口及本轮回执核验结果。
+    /// @param status 作业终态。@param revision 已交付的 TUI 轮次与收口回执共同核验的修订。@return 无。
+    pub(crate) fn finalized_with_tui_receipt(&mut self, status: &str, revision: Option<&str>) {
         let status = match status {
             "completed" => "completed",
             "cancelled" => "cancelled",
@@ -670,6 +698,15 @@ impl AgyAttemptTrace {
             self.record.account_id,
             status,
             &now(),
+            revision.is_some_and(|revision| {
+                self.record
+                    .context
+                    .as_ref()
+                    .and_then(|ctx| ctx.agy_adapter_revision.as_deref())
+                    == Some(revision)
+            }) && self.tui_visible_content
+                && !self.reported_finish_reason
+                && !self.source_error,
         );
     }
 
@@ -1268,7 +1305,9 @@ mod tests {
             ] {
                 let mut different = receipt.clone();
                 different[key] = value;
-                observer.tui_execution_identity(&different);
+                let frame = json!({"candidates":[{"content":{"parts":[{"text":"其他轮次正文"}]}}]});
+                observer.tui_execution_identity(&different, Some(&frame));
+                assert!(!observer.tui_visible_content);
             }
             let context = observer.record.context.as_ref().unwrap();
             assert!(context.environment_id.is_none() && context.environment_generation.is_none());
@@ -1278,7 +1317,7 @@ mod tests {
                 None,
             );
             if body_has_identity {
-                observer.tui_execution_identity(&receipt);
+                observer.tui_execution_identity(&receipt, None);
             }
             observer.finish("cancelled", Some("downstream_body"));
             store.flush().await.unwrap();
@@ -1292,7 +1331,7 @@ mod tests {
                 receipt["event"]["worker_id"] = json!(Uuid::new_v4().to_string());
                 receipt["event"]["native_cascade_id"] = json!(null);
             }
-            observer.tui_execution_identity(&receipt);
+            observer.tui_execution_identity(&receipt, None);
             observer.finalized("cancelled");
             store.flush().await.unwrap();
             let after = store.detail(&observer.record.request_id).await.unwrap();
@@ -1345,7 +1384,7 @@ mod tests {
                 "native_cascade_id": Uuid::new_v4().to_string()},
         });
         observer.source(&receipt);
-        observer.tui_execution_identity(&receipt);
+        observer.tui_execution_identity(&receipt, None);
         let context = observer.record.context.as_ref().unwrap();
         assert!(context.kernel.is_none());
         assert!(context.kernel_version.is_none() && context.source_sha256.is_none());
@@ -1357,7 +1396,7 @@ mod tests {
         observer.finish("cancelled", Some("downstream_body"));
         receipt["event"]["type"] = json!("cancelled");
         observer.source(&receipt);
-        observer.tui_execution_identity(&receipt);
+        observer.tui_execution_identity(&receipt, None);
         observer.finalized("cancelled");
         store.flush().await.unwrap();
         let detail = store.detail(&observer.record.request_id).await.unwrap();
@@ -1372,6 +1411,76 @@ mod tests {
         assert_eq!(attempt.outcome, "cancelled");
         assert_eq!(context.control_state.as_deref(), Some("cancelled"));
         assert!(attempt.partial);
+    }
+
+    /// 通过原生观察、作业回执及 HTTP 终结验证新轮次的管理结果。
+    /// @return 无。
+    #[tokio::test]
+    async fn tui_completion_requires_visible_output_and_matched_receipts() {
+        for (part, reason, matched, expected) in [
+            (json!({"text":"正文"}), None, true, "completed"),
+            (json!({"text":"仅有先行正文"}), None, false, "incomplete"),
+            (
+                json!({"functionCall":{"name":"synthetic","args":{}}}),
+                None,
+                true,
+                "completed",
+            ),
+            (
+                json!({"thought":true,"text":"思考"}),
+                None,
+                true,
+                "incomplete",
+            ),
+            (json!({"text":""}), None, true, "incomplete"),
+            (
+                json!({"text":"正文"}),
+                Some("FUTURE_REASON"),
+                true,
+                "incomplete",
+            ),
+            (json!({"text":"正文"}), Some("STOP"), true, "success"),
+        ] {
+            let (mut observer, store, trace) = fixture().await;
+            observer.headers(200);
+            let revision = "a".repeat(64);
+            let envelope = json!({"type":"native_event","request_id":observer.record.attempt_id,
+                "account_id":observer.record.account_id,"environment_id":"synthetic-agy",
+                "environment_generation":3,"credential_generation":1,"event":{"type":"gemini_response"},
+                "backend":"agy_tui","protocol_version":2,"source_sha256":AGY_CANDIDATE_SHA256,
+                "adapter_revision":revision});
+            observer.source(&envelope);
+            let frame = json!({
+                "candidates":[{"content":{"parts":[part]},"finishReason":reason}],
+                "usageMetadata":{"promptTokenCount": 1}
+            });
+            observer.frame(&frame, None);
+            observer.tui_execution_identity(&envelope, Some(&frame));
+            let calls = if let Some(call) = part.get("functionCall") {
+                vec![call.clone()]
+            } else {
+                vec![]
+            };
+            observer.native(
+                &json!({"type":"completed","cli_model":"synthetic"}),
+                &json!({}),
+            );
+            observer.completed(!calls.is_empty(), &calls);
+            observer.finalized_with_tui_receipt("completed", matched.then_some(revision.as_str()));
+            let response = RequestTraceGuard::new(trace).wrap(Response::new(Body::empty()));
+            to_bytes(response.into_body(), 1024).await.unwrap();
+            store.flush().await.unwrap();
+            let detail = store.detail(&observer.record.request_id).await.unwrap();
+            let last = &detail.attempts[0];
+            assert_eq!(detail.request.outcome, expected);
+            assert_eq!(last.outcome, expected);
+            assert!(last.partial);
+            assert_eq!(
+                last.context.as_ref().unwrap().tui_completed_without_stop,
+                Some(expected == "completed")
+            );
+            assert_eq!(last.stop_reason.as_deref(), reason.filter(|r| *r == "STOP"));
+        }
     }
 
     /// 重复累计帧保留真实零值，异常扩展保持缺口并拒绝字符串。@return 无。

@@ -3210,7 +3210,7 @@ async fn drive(
     let mut pending_tool_bytes = 0;
     let mut completed = false;
     let mut tui_completed_revision = None;
-    let mut tui_call_owner = None;
+    let mut tui_call_owner: Option<(String, Uuid, Uuid)> = None;
     let mut attempt_id = initial_attempt_id;
     let mut attempted_recovery = false;
     let mut forwarded = 0;
@@ -3284,7 +3284,12 @@ async fn drive(
                 output.complete(claim.as_deref_mut()).await;
             }
             if let Some(observer) = observation.as_mut() {
-                observer.finalized(status);
+                // 普通正文及已交付的工具轮各自持有原轮版本。诊断只采用同版成功收口。
+                let turn_revision = tui_completed_revision.as_deref()
+                    .or_else(|| tui_call_owner.as_ref().map(|(revision, _, _)| revision.as_str()));
+                let matched = turn_revision.filter(|&revision| !cutting_over && completed
+                    && status == "completed" && tui_adapter_revision(&event) == Some(revision));
+                observer.finalized_with_tui_receipt(status, matched);
             }
             if !completed && !cutting_over {
                 return Err(AppError::BadGateway("AGY缺少原生终态".into()));
@@ -3461,7 +3466,7 @@ async fn drive(
                 };
                 if let Some(observer) = observation.as_mut() {
                     observer.frame(&frame, archive_output);
-                    observer.tui_execution_identity(&event);
+                    observer.tui_execution_identity(&event, Some(&frame));
                 }
                 if let Some(object) = frame.as_object_mut() {
                     // 合计只由已归属的发送器事件提供，并只流入 Messages 转换。
@@ -3892,7 +3897,7 @@ async fn drive(
             {
                 observer.source(&event);
                 if event["event"]["type"] == "cancelled" {
-                    observer.tui_execution_identity(&event);
+                    observer.tui_execution_identity(&event, None);
                 }
             }
             if job_closed {
