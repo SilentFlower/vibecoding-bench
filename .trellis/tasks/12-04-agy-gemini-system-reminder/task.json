@@ -1,0 +1,42 @@
+{
+  "id": "agy-gemini-system-reminder",
+  "name": "agy-gemini-system-reminder",
+  "title": "反重力 Gemini 支持放入用户提醒",
+  "description": "让 Gemini 原生请求沿用账号现有的放入用户提醒选项，保留已绑定会话和原工具轮。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "gateway",
+  "priority": "P2",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-12-04",
+  "completedAt": "2026-12-04",
+  "closeout": {
+    "status": "closed",
+    "closedAt": "2026-12-04T05:28:21Z",
+    "blockers": []
+  },
+  "branch": "fix/agy-v2-ignore-max-output-tokens",
+  "base_branch": "flower2api",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {},
+  "progress": {
+    "updatedAt": "2026-12-04T05:28:20Z",
+    "completedSteps": [
+      "接通 Gemini 普通与流式请求的账号用户提醒",
+      "覆盖 V2 旧会话接续和工具结果回填",
+      "完成原厂 CLI 隔离验收与规范同步"
+    ],
+    "partialStep": null,
+    "nextStep": "已完成",
+    "notes": ""
+  }
+}
