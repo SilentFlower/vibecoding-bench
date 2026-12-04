@@ -81,9 +81,6 @@ def text_turn(body, *, contents_offset=0, parts_offset=0, current_images=None):
     generation = body.get('generationConfig', {})
     generation_path = '/body/generationConfig'
     unsupported = 'agy_tui_input_unsupported'
-    if isinstance(generation, dict) and 'maxOutputTokens' in generation:
-        raise InputError('agy_max_output_tokens_unsupported:/body/generationConfig/maxOutputTokens',
-                         field=generation_path + '/maxOutputTokens')
     if 'contents' not in body:
         raise InputError(unsupported, field='/body/contents')
     if set(body) - {'contents', 'generationConfig', 'safetySettings'}:
@@ -92,7 +89,8 @@ def text_turn(body, *, contents_offset=0, parts_offset=0, current_images=None):
         raise InputError(unsupported, field='/body/safetySettings')
     if not isinstance(generation, dict):
         raise InputError(unsupported, field=generation_path)
-    if set(generation) - {'responseModalities', 'candidateCount', 'responseMimeType', 'stopSequences'}:
+    # 接收调用方的输出上限以兼容 Messages 和 Gemini。交互终端使用原厂上限。
+    if set(generation) - {'maxOutputTokens', 'responseModalities', 'candidateCount', 'responseMimeType', 'stopSequences'}:
         known = ('temperature', 'topP', 'topK', 'thinkingConfig', 'responseSchema', 'responseJsonSchema', 'seed',
                  'presencePenalty', 'frequencyPenalty', 'responseLogprobs', 'logprobs', 'mediaResolution')
         field = next((key for key in known if key in generation), None)

@@ -124,13 +124,16 @@ split = {'parts': [{'text': '甲', 'thought': False}, {'text': '乙\r'}, {'text'
 body = {'contents': [split], 'safetySettings': [], 'generationConfig': {
     'candidateCount': 1, 'responseMimeType': 'text/plain', 'stopSequences': []}}
 assert text_turn(body) == ('甲乙\n丙', [])
+for limit in (1, 65536):
+    config = {**body['generationConfig'], 'maxOutputTokens': limit}
+    assert text_turn({**body, 'generationConfig': config}) == ('甲乙\n丙', [])
 assert _history_key([simple]) == _history_key([split])
 call = {'role': 'model', 'parts': [{'functionCall': {'name': 'lookup', 'id': 'original'}}]}
 other = {'role': 'model', 'parts': [{'functionCall': {'name': 'lookup', 'id': 'other'}}]}
 assert _history_key([simple, call]) == _history_key([split, call])
 assert _history_key([simple, call]) != _history_key([split, other])
 for invalid in ({**body, 'generationConfig': {'candidateCount': True}},
-                {**body, 'generationConfig': {'stopSequences': ['停止']}},
+                {**body, 'generationConfig': {'maxOutputTokens': 65536, 'stopSequences': ['停止']}},
                 {**body, 'contents': [{'parts': [{'text': '甲', 'thoughtSignature': 'YWJj'}]}]}):
     try:
         text_turn(invalid)
