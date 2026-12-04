@@ -2758,6 +2758,8 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - `request_accepted.system_prompt_policy` 复用 `cortex_custom_system`、`cortex_user_reminder`、`cortex_native_default`，对应独立系统段、用户提醒或无客户端系统文本。
 - 管理员在 `POST /api/environments/{environment_id}/agy-kernel` 传 `expected_generation`、`expected_kernel` 和 `kernel`。由所属发送器排空、加载预检及绑定校验完成切换。
 
+- Messages 网关向已鉴权的账号发送器发私有头 `x-v3-agy-messages-history: 1`。支持 `tui_messages_history.py` 的 V2 候选接收私有布尔值 `messages_history`。Gemini 的普通工具 JSON 沿原字段传递。
+
 ### 3. Contracts
 
 - 独立系统文本进入官方自定义 Agent 的正文。网关指定用户提醒时，仅把处理后的文本附到首次匹配的用户输入。规则从账号镜像只读路径加载并验证原固定摘要。发送前确认 Agent 已就绪及实际输入，旧工具续轮核对已应用指令。
@@ -2767,11 +2769,14 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - V2 在原私有 `rejected` 事件之后记录具备 Debug 授权且匹配账号环境绑定的拒绝。`/native/agy-tui-sessions/<adapter_revision>/input-rejections.json` 原子保留最近 16 条，文件权限 0600。条目只含网关尝试 UUID、允许的错误码和标准 Gemini 路径。工具 schema 的归因止于 `parameters` 或 `parametersJsonSchema`，省略其子树的动态字段。诊断写入失败时原拒绝照常交付。
 - AGY 1.5.20 V2 接受省略或空 `safetySettings`。受信账号 `disable_safety_filtering=true` 时，确认为有效的逐类安全阈值采用原厂默认过滤。原 Gemini 正文保留，交互 CLI 不接收阈值或禁用过滤参数。无覆盖授权的显式设置在发送前拒绝，沿原注册和重试边界。实际模型响应后，Debug 授权的 `/native/agy-tui-sessions/<adapter_revision>/safety-policy.json` 保留最近 16 笔尝试的允许清单请求枚举、`effective=native_default` 和 `custom_thresholds_applied=false`。
 
-- 没有原生检查点的正常客户端历史作为调用方资料进入一笔全新受管 TUI。只携带用户可见文本、已结束的工具记录及可验证的内嵌图片。首次访问不沿调用方的签名、工具 ID 或路径查找其他会话。当前模型和账号系统策略沿正常准入快照。
+- 没有原生检查点的正常客户端历史作为调用方资料进入一笔全新受管 TUI。携带用户可见文本、原序工具记录及可验证的内嵌图片。历史中尚未配对的调用仍按只读资料保存。首次访问不沿调用方的签名、工具 ID 或路径查找其他会话。当前模型和账号系统策略沿正常准入快照。
 - 原厂编辑区确认接收服务端生成的图片附件后提交当前问题。原厂可能转码图片。长资料按完整 Unicode 边界分页，当前 TUI 的固定本地 MCP 提供只读全文检索和读页。历史文本不参与命令或工具执行。禁止工具或明确限制函数集合的请求，在需要额外历史读页时按字段拒绝。只传当前问题会丢失已结束的资料，不能作为降级。
 - 显式绑定沿账号、令牌、环境和代次核对。原生检查点保存完整公共历史身份、历史页摘要和原生会话标识。资料页读取遵从同一私有会话目录。已挂起的业务工具回填仍核对原模型批次、MCP 真实执行和原尝试，只有客户端工具可对外等待回填。
 
 - 当前用户可提交文字与合法内嵌图像，或仅提交图片。PNG、JPEG（含 image/jpg）、GIF、WebP、BMP、TIFF 经已有媒体校验后作为正常终端附件交付。原厂可能转码。纯图输入的适配说明为“本轮用户仅提交图片附件。”。首次导入的旧图排在当前图片之前。后续轮仅附本轮新图，挂起工具结果沿原轮配对。无效字节和不支持的 MIME 在模型提交前按原始 Part 索引记录标准字段。
+
+- 冷导入按原序记录旧调用和结果的原始 ID、名字、调度标记和业务数据。最后一次回填后的新问题及图片进入当轮。历史中的重复、缺失或错配保留为只读资料。工具策略禁止分页时，能完整、安全放入原厂输入预算的历史走正文。需要读页时诊断为 `agy_tui_history_reader_required`。
+- Gemini 的结果附件从 `functionResponse.parts[].inlineData` 读取。Messages 的结果附件从原工具结果的 `content[].source` 读取，只在冷导入时转换。公共结果原文参与活跃工具身份、重放键及旧会话前缀核对。普通工具 JSON 中的同名字段保持原值。
 
 ### 4. Validation & Error Matrix
 
@@ -2781,6 +2786,8 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 | 同会话的 Agent 正文失配、历史提醒失配 | 分别用 `agy_tui_system_prompt_session_changed`、`agy_tui_system_reminder_history_mismatch` 拒绝 |
 | 不同原工具 ID、结果、归属或应用提示词 | 沿原回执校验拒绝，不再次提交工具结果 |
 | 非默认输出、硬预算或 GIF 配置 | 保留具体的能力拒绝 |
+| MCP 声明显式 BLOCKING，回填显式 `willContinue: false`、`scheduling: WHEN_IDLE` 或空附件 | 原 ID 收到一次最终结果 |
+| 结果后附恢复提示、旧思考或不属于原调用的 ID | 真实等待中的调用仍按原批次核验 |
 
 ### 5. Scenarios and Examples
 
@@ -2788,9 +2795,12 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 客户端把 `甲乙` 由一个文本段改成相邻的两个段，已核对历史摘要仍匹配。签名和工具字段参与摘要，不使用纯文本的等价规则。
 - 请求完整出站采集的调试样本仍可生成。检查采集回执确认正文是否归档，成功生成只证明业务交付。
 
+- 同一张 PNG 置于 Messages 旧工具结果。原调用已知或丢失时，模型各收到一张真实附件。Gemini 业务对象的 `result` 数组即使长得像相同的图片块，也保持业务 JSON。
+
 ### 6. Tests Required
 
 - `test_agy_artifact` 核对独立解释器的纯文本形态、原工具身份和规则摘要，并重建两份固定候选及登记包。
+- `verify_agy_gemini.py` 核对两个入站协议的私有来源、错 ID 与一次消费。历史图片的回环同时核对真实像素、原检查点恢复及新工具回填。
 - 官方固定 ELF 的隔离回环覆盖模型实际系统段及用户文本、开关对照、冷热会话、原 MCP ID 及去重、采集状态和非默认拒绝。生产只按目标账号的实际摘要、绑定和健康回执验收。
 
 ## Scenario: 节点迁移后的额度交接、上传续接与历史抓包

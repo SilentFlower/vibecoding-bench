@@ -169,7 +169,9 @@ pub(super) fn convert_request(request: &Value) -> Result<ConvertedRequest, AppEr
         .map(system_parts)
         .transpose()?
         .unwrap_or_default();
-    for message in messages {
+    let last_assistant = messages.iter().rposition(|row| row["role"] == "assistant");
+    for (index, message) in messages.iter().enumerate() {
+        let historical = last_assistant.is_some_and(|last| index < last);
         let role = match message["role"].as_str() {
             Some("user") => "user",
             Some("assistant") => {
@@ -224,11 +226,22 @@ pub(super) fn convert_request(request: &Value) -> Result<ConvertedRequest, AppEr
                         }
                         part
                     }
+                    ("model", Some("redacted_thinking")) => {
+                        // 不可见的旧思考只进入历史身份摘要，原样保留签名，模型不会接收到这段数据。
+                        json!({"thoughtSignature": text(&block["data"])?})
+                    }
                     ("model", Some("tool_use")) => {
                         let id = required_name(&block["id"])?;
                         let name = required_name(&block["name"])?;
-                        if !block["input"].is_object() || call_names.insert(id, name).is_some() {
+                        let previous = call_names.insert(id, (index, Some(name), false));
+                        if !block["input"].is_object()
+                            || !historical && previous.is_some_and(|(row, _, _)| row == index)
+                        {
                             return Err(invalid("Messages 函数参数无效或调用 ID 重复"));
+                        }
+                        if previous.is_some_and(|(_, _, resolved)| !resolved) {
+                            // 历史中重用 ID 时保留原始记录，后续结果不能据此猜测工具名。
+                            call_names.insert(id, (index, None, false));
                         }
                         let mut part = json!({"functionCall": {"id": id, "name": name, "args": block["input"]}});
                         if let Some(signature) =
@@ -240,9 +253,10 @@ pub(super) fn convert_request(request: &Value) -> Result<ConvertedRequest, AppEr
                     }
                     ("user", Some("tool_result")) => {
                         let id = required_name(&block["tool_use_id"])?;
-                        let name = call_names
-                            .get(id)
-                            .ok_or_else(|| invalid("Messages 工具结果缺少原调用"))?;
+                        let name = call_names.get_mut(id).and_then(|(_, name, resolved)| {
+                            *resolved = true;
+                            *name
+                        });
                         let result = match block.get("content") {
                             None => json!(""),
                             Some(v) if v.is_string() || v.is_array() => v.clone(),
@@ -257,7 +271,12 @@ pub(super) fn convert_request(request: &Value) -> Result<ConvertedRequest, AppEr
                             );
                         }
                         turn_has_tool_result = true;
-                        json!({"functionResponse": {"id": id, "name": name, "response": response}})
+                        // 保持历史及实时回执的原始投影。图片只在 Messages 冷导入时提取。
+                        let mut record = json!({"id": id, "response": response});
+                        if let Some(name) = name {
+                            record["name"] = json!(name);
+                        }
+                        json!({"functionResponse": record})
                     }
                     _ => return Err(invalid("反重力 Messages 暂不支持此类内容块")),
                 };
@@ -781,6 +800,7 @@ mod tests {
         stream_response, system_reminder_target, thinking_tier, usage,
     };
     use crate::error::AppError;
+    use crate::service::gemini::ToolBatch;
     use crate::service::agent_summary::{AGENT_SUMMARY_EXAMPLES, AGENT_SUMMARY_HEADER};
     use axum::body::to_bytes;
     use axum::http::StatusCode;
@@ -789,6 +809,55 @@ mod tests {
 
     fn convert_request(request: &Value) -> Result<Value, AppError> {
         super::convert_request(request).map(|converted| converted.body)
+    }
+
+    /// 核对旧工具资料、只读附件及实时回填沿用的身份。@return 无。
+    #[test]
+    fn old_messages_tool_results_remain_read_only_and_keep_images() {
+        let result = json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"old-id",
+            "content":[{"type":"text","text":"旧结果标记"},{"type":"image",
+                "source":{"type":"base64","media_type":"image/png","data":"fixture"}}]}]});
+        let mut request = json!({"messages":[
+            result.clone(), {"role":"assistant","content":"后来的答复"}, {"role":"user","content":"本轮问题"}
+        ]});
+        let converted = convert_request(&request).unwrap();
+        let first = &converted["contents"][0]["parts"];
+        let archived = &first[0]["functionResponse"];
+        assert_eq!(archived["id"], "old-id");
+        assert!(archived.get("name").is_none());
+        assert_eq!(archived["response"]["result"][0]["text"], "旧结果标记");
+        assert_eq!(archived["response"]["result"][1]["source"]["data"], "fixture");
+        assert!(archived.get("parts").is_none());
+        assert_eq!(converted["contents"][2]["parts"][0]["text"], "本轮问题");
+        request["messages"] = json!([{"role":"assistant","content":[
+            {"type":"tool_use","id":"live","name":"lookup","input":{}}
+        ]}, result.clone()]);
+        let converted = convert_request(&request).unwrap();
+        let batch = ToolBatch::read(&converted).unwrap().unwrap();
+        assert!(batch.pair(&batch.calls).is_none());
+        request["messages"] = json!([result.clone()]);
+        assert!(ToolBatch::read(&convert_request(&request).unwrap()).is_err());
+        request["messages"][0]["content"].as_array_mut().unwrap().push(json!({"type":"text","text":"新问题"}));
+        assert!(ToolBatch::read(&convert_request(&request).unwrap()).unwrap().is_none());
+    }
+
+    /// 已结束的调用可以重用 ID；后续新轮保持同一份原历史，旧思考只保留身份。
+    #[test]
+    fn closed_messages_call_id_can_be_reused_without_changing_prefix() {
+        let call = |name: &str| json!({"role":"assistant","content":[
+            {"type":"redacted_thinking","data":"opaque-original"},
+            {"type":"tool_use","name":name,"id":"repeat","input":{}}]});
+        let result = json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"repeat","content":"完成"}]});
+        let mut request = json!({"messages":[call("first"), result.clone(), call("second"), result]});
+        let before = convert_request(&request).unwrap();
+        assert_eq!(before["contents"][0]["parts"][0], json!({"thoughtSignature":"opaque-original"}));
+        assert_eq!(before["contents"][1]["parts"][0]["functionResponse"]["name"], "first");
+        assert_eq!(before["contents"][3]["parts"][0]["functionResponse"]["name"], "second");
+        request["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":"结束"}), json!({"role":"user","content":"下一轮"})
+        ]);
+        let after = convert_request(&request).unwrap();
+        assert_eq!(&after["contents"].as_array().unwrap()[..4], before["contents"].as_array().unwrap());
     }
 
     /// Messages 可使用档案的合计输出，标准帧仍分别读取正文和思考计数。@return 无。

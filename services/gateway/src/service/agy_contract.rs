@@ -334,6 +334,9 @@ pub struct AgySubmission {
     /// 来自受信发送请求头的正文显示策略，对旧发送器保持兼容。
     #[serde(skip)]
     pub full_egress: bool,
+    /// 由受信私有请求头标识 Messages 工具图，在支持的内核冷导入时生效。
+    #[serde(skip)]
+    pub messages_history: bool,
     /// 本次模型生成冻结的账号原生安全开关。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disable_safety_filtering: bool,

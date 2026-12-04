@@ -327,6 +327,7 @@ const ERROR_HEADER: &str = "x-v3-transport-error";
 const AGY_TUI_PREVIOUS_HEADER: &str = "x-v3-agy-tui-previous-attempt";
 const AGY_TUI_REVISION_HEADER: &str = "x-v3-agy-tui-previous-revision";
 const AGY_TUI_SESSION_HEADER: &str = "x-v3-agy-tui-session";
+const AGY_MESSAGES_HISTORY_HEADER: &str = "x-v3-agy-messages-history";
 const AGY_TUI_PROJECTION_HEADER: &str = "x-v3-agy-tui-projection";
 const AGY_NATIVE_DEFAULTS_HEADER: &str = "x-v3-agy-native-defaults";
 /// 核对可信 sender 在原生提交前的显式拒绝。@param response 绑定的私有响应。@return 未进入发送边界。
@@ -924,6 +925,7 @@ impl PreparedTransport {
         session: Option<&str>,
         previous_tool_attempt: Option<(&str, Option<&str>)>,
         streaming: bool,
+        messages_history: bool,
     ) -> Result<reqwest::Response, AppError> {
         if system_prompt_policy.use_native_defaults && body.get("systemInstruction").is_some() {
             return Err(AppError::Internal("AGY 默认系统段投影不完整".into()));
@@ -965,6 +967,7 @@ impl PreparedTransport {
             system_prompt_policy,
             capture_enabled: capture,
             full_egress: false,
+            messages_history: false,
             gif_frames,
             disable_safety_filtering,
         };
@@ -974,6 +977,9 @@ impl PreparedTransport {
             .json(&submission);
         if let Some(session) = session {
             request = request.header(AGY_TUI_SESSION_HEADER, session);
+        }
+        if messages_history {
+            request = request.header(AGY_MESSAGES_HISTORY_HEADER, "1");
         }
         if streaming {
             request = request.header(AGY_TUI_PROJECTION_HEADER, "1");
@@ -4709,6 +4715,10 @@ async fn agy_operation(
                     .ok_or_else(|| AppError::BadRequest("AGY TUI 工具尝试身份无效".into()))
             })
             .transpose()?;
+        // 协议来源取自已鉴权的网关。旧登记目录没有此适配模块，沿用原提交形状。
+        submission.messages_history = tui_generation
+            && headers.get(AGY_MESSAGES_HISTORY_HEADER).is_some_and(|value| value == "1")
+            && Path::new(&native.module_root).join("agy_runtime/tui_messages_history.py").is_file();
         let project_text = tui_generation
             && headers.get(AGY_TUI_PROJECTION_HEADER).is_some_and(|value| value == "1");
         let budget_ms = if operation == AgyOperation::Generate {

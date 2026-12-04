@@ -1057,6 +1057,7 @@ struct ToolBatch<'a> {
     model_index: usize,
     calls: Vec<Value>,
     responses: Vec<(usize, usize, &'a Value)>,
+    archive_only: bool,
     rewrite: Option<(usize, usize)>,
 }
 
@@ -1080,6 +1081,30 @@ fn continuation_terminal(receipt: &Receipt, reason: &'static str) -> AppError {
     }
 }
 
+/// 尾部是否另有新的用户输入。@param contents 原始 Gemini 消息。@return 新文字或图片位于最后一项结果之后时为真。
+fn has_followup_after_results(contents: &[Value]) -> bool {
+    for row in contents.iter().rev() {
+        if row.get("role").is_some_and(|role| role != "user") {
+            break;
+        }
+        for part in row["parts"].as_array().into_iter().flatten().rev() {
+            if part.get("functionResponse").is_some() {
+                return false;
+            }
+            let Some(fields) = part.as_object() else { continue };
+            let user_text = fields.keys().all(|key| matches!(key.as_str(), "text" | "thought"))
+                && fields.get("thought").is_none_or(|value| value == false)
+                && part["text"].as_str().is_some_and(|s| !s.trim().is_empty() && s != CUT_OFF_REWRITE);
+            let image = fields.len() == 1 && fields.get("inlineData").or_else(|| fields.get("inline_data"))
+                .is_some_and(Value::is_object);
+            if user_text || image {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl<'a> ToolBatch<'a> {
     fn read(body: &'a Value) -> Result<Option<Self>, AppError> {
         let Some(contents) = body["contents"].as_array() else {
@@ -1095,7 +1120,7 @@ impl<'a> ToolBatch<'a> {
             .iter()
             .rposition(|content| content["role"] == "model")
         else {
-            return if has_tool_result(body) {
+            return if has_tool_result(body) && !has_followup_after_results(contents) {
                 Err(tool_mismatch(Some(end)))
             } else {
                 Ok(None)
@@ -1110,6 +1135,7 @@ impl<'a> ToolBatch<'a> {
         let mut responses = Vec::new();
         let mut rewrite = None;
         let mut text_seen = false;
+        let mut interleaved = false;
         for (index, content) in contents.iter().enumerate().skip(model_index + 1) {
             if content.get("role").is_some_and(|role| role != "user") {
                 return Err(tool_mismatch(Some(index)));
@@ -1119,9 +1145,7 @@ impl<'a> ToolBatch<'a> {
                 .ok_or_else(|| tool_mismatch(Some(index)))?;
             for (part_index, part) in parts.iter().enumerate() {
                 if let Some(response) = part.get("functionResponse") {
-                    if text_seen {
-                        return Err(tool_mismatch(Some(index)));
-                    }
+                    interleaved |= text_seen;
                     responses.push((index, part_index, response));
                 } else if part.get("text").is_some() {
                     text_seen = true;
@@ -1135,16 +1159,15 @@ impl<'a> ToolBatch<'a> {
             return Ok(None);
         }
         let mut ids = BTreeSet::new();
-        if calls.len() != responses.len()
-            || !calls.iter().all(|call| {
-                call["name"].as_str().is_some_and(|name| !name.is_empty())
-                    && call.get("args").is_none_or(Value::is_object)
-                    && call.get("id").is_none_or(|id| {
-                        id.as_str()
-                            .is_some_and(|id| !id.is_empty() && ids.insert(id))
-                    })
-            })
-        {
+        let valid_calls = calls.iter().all(|call| {
+            call["name"].as_str().is_some_and(|name| !name.is_empty())
+                && call.get("args").is_none_or(Value::is_object)
+                && call.get("id").is_none_or(|id| {
+                    id.as_str().is_some_and(|id| !id.is_empty() && ids.insert(id))
+                })
+        });
+        let archive_only = interleaved || !valid_calls || calls.len() != responses.len();
+        if archive_only && !has_followup_after_results(contents) {
             return Err(tool_mismatch(Some(end)));
         }
         Ok(Some(Self {
@@ -1152,6 +1175,7 @@ impl<'a> ToolBatch<'a> {
             model_index,
             calls,
             responses,
+            archive_only,
             rewrite,
         }))
     }
@@ -1178,6 +1202,9 @@ impl<'a> ToolBatch<'a> {
     }
 
     fn pair(&self, calls: &[Value]) -> Option<Vec<usize>> {
+        if self.archive_only {
+            return None;
+        }
         let results: Vec<_> = self.responses.iter().map(|(_, _, value)| *value).collect();
         pair_tool_responses(calls, &results)
     }
@@ -1348,6 +1375,9 @@ impl GeminiService {
             }
         };
         if let Some(receipt) = &receipt {
+            if batch.archive_only {
+                return Err(mismatch());
+            }
             validate_receipt(receipt)?;
         }
         let closing = receipt
@@ -1525,8 +1555,13 @@ impl GeminiService {
                         _ => {}
                     }
                     if batch.pair(&batch.calls).is_none() {
+                        if receipt.is_none() && has_followup_after_results(batch.contents) {
+                            // 上面已排除活跃原工具和持久回执；归属未知的结果只随新问题作历史资料。
+                            return Ok(None);
+                        }
                         // 旧 Gemini 中转会用结果名称承载省略的调用 ID，最终由 Python 完整历史校验。
                         let legacy = batch.calls.len() == 1
+                            && batch.responses.len() == 1
                             && batch.calls[0].get("id").is_none()
                             && batch.responses[0].2.get("id").is_none();
                         if !legacy {
@@ -2264,7 +2299,7 @@ async fn execute(
                     &request_id, token.id, snapshot, &model.resolved, native_model,
                     json!({"query":search.query,"previous_request_id":previous}),
                     AgySystemPromptPolicy::default(), deadline, false, false, false, false,
-                    AgyOperation::Search, None, None, false,
+                    AgyOperation::Search, None, None, false, false,
                 ).await.ok()?;
                 websearch::read_receipt(upstream, &request_id, current.id, deadline).await
             } => result,
@@ -2371,7 +2406,7 @@ async fn execute(
                     &request_id, token.id, snapshot.clone(), &model.resolved, native_model.clone(),
                     wire_body, system_prompt_policy.clone(), deadline, capture_requested,
                     full_egress, gif_frames, disable_safety_filtering, AgyOperation::Generate, explicit_session.as_deref(),
-                    previous_turn.as_ref().map(|(_, attempt, revision)| (attempt.as_str(), revision.as_deref())), streaming,
+                    previous_turn.as_ref().map(|(_, attempt, revision)| (attempt.as_str(), revision.as_deref())), streaming, matches!(protocol, ResponseProtocol::Messages),
                 ) => upstream,
             };
             let upstream = match upstream {
@@ -2937,6 +2972,28 @@ fn rejected_before_registration(event: &Value, location: Option<&ExecutionLocati
                     | "invalid_model_or_body"
             )
         )
+}
+
+#[cfg(test)]
+#[test]
+fn old_incomplete_batch_requires_real_followup_and_cannot_match_a_live_call() {
+    let mut body = json!({"contents":[
+        {"role":"model","parts":[{"functionCall":{"name":"read","id":"a"}},
+                                 {"functionCall":{"name":"read","id":"b"}}]},
+        {"role":"user","parts":[{"functionResponse":{"name":"read","id":"unrelated","response":{}}}]}
+    ]});
+    assert!(ToolBatch::read(&body).is_err());
+    body["contents"][1]["parts"].as_array_mut().unwrap().push(json!({"text":CUT_OFF_REWRITE}));
+    assert!(ToolBatch::read(&body).is_err());
+    body["contents"][1]["parts"][1] = json!({"text":"旧思考","thought":true});
+    assert!(ToolBatch::read(&body).is_err());
+    body["contents"][1]["parts"][1] = json!({"text":"继续原来的问题"});
+    let batch = ToolBatch::read(&body).unwrap().unwrap();
+    assert!(batch.pair(&batch.calls).is_none());
+    body["contents"].as_array_mut().unwrap().remove(0);
+    assert!(ToolBatch::read(&body).unwrap().is_none());
+    body["contents"][0]["parts"].as_array_mut().unwrap().pop();
+    assert!(ToolBatch::read(&body).is_err());
 }
 
 #[cfg(test)]
@@ -3583,6 +3640,7 @@ async fn drive(
                             explicit_session.as_deref(),
                             None,
                             streaming,
+                            matches!(protocol, ResponseProtocol::Messages),
                         )
                         .await?;
                     if let Some(observer) = observation.as_mut() {

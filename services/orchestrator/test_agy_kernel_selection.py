@@ -26,7 +26,7 @@ from account_runtime import AccountRuntime, derive_v3_fingerprint
 from agy_artifact import REPO, prepare_registration
 from agy_auth import CANDIDATE_LABEL, CANDIDATE_SHA256, SOURCE_SHA256
 from agy_environment import lookup_environment, register, transport
-from agy_kernel import candidate_receipt, configured_paths, kernel_control, selection, stage
+from agy_kernel import _read_registration, candidate_receipt, configured_paths, kernel_control, selection, stage
 from agy_kernel_release import PRESET_KERNELS, REGISTRATION_ARCHIVE, REGISTRATION_IMAGE_PATH, REGISTRATION_SHA256
 from agy_kernel_selection import reconcile
 from cluster_ssh import NodeSshError
@@ -292,6 +292,27 @@ class AgyKernelSelectionTests(unittest.TestCase):
         self.archive = original
         self.apply(17, '1.5.20-v1')
         self.assert_preset(17, '1.5.20-v1')
+
+    def test_registration_outer_tar_keeps_padding_and_bounds_excess(self) -> None:
+        """文件靠近 tar 记录末端时接受正常补齐，多余整条记录仍拒绝。@return 无。"""
+        raw = b'x' * (tarfile.RECORDSIZE - tarfile.BLOCKSIZE)
+        member = tarfile.TarInfo(REGISTRATION_ARCHIVE)
+        member.size = len(raw)
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode='w') as writer:
+            writer.addfile(member, io.BytesIO(raw))
+        frame = archive.getvalue()
+        self.assertGreater(len(frame), len(raw) + tarfile.RECORDSIZE)
+        runtime = Mock()
+        container = runtime.client.containers.create.return_value
+        with patch('agy_kernel.REGISTRATION_BYTES', len(raw)), patch('agy_kernel.REGISTRATION_SHA256', hashlib.sha256(raw).hexdigest()):
+            for data in (frame, frame + bytes(tarfile.RECORDSIZE)):
+                container.get_archive.return_value = ((chunk for chunk in (data,)), {'size': len(raw)})
+                if data == frame:
+                    self.assertEqual(raw, _read_registration(runtime, SimpleNamespace(id='test')))
+                else:
+                    with self.assertRaisesRegex(ValueError, '长度失配'):
+                        _read_registration(runtime, SimpleNamespace(id='test'))
 
     def test_historical_digest_remains_distinct_from_product_preset(self) -> None:
         """基线手工登记的同版摘要保持真实身份。@return 无。"""

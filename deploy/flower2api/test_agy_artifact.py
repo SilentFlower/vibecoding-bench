@@ -129,6 +129,16 @@ call = {'role': 'model', 'parts': [{'functionCall': {'name': 'lookup', 'id': 'or
 other = {'role': 'model', 'parts': [{'functionCall': {'name': 'lookup', 'id': 'other'}}]}
 assert _history_key([simple, call]) == _history_key([split, call])
 assert _history_key([simple, call]) != _history_key([split, other])
+from agy_runtime.tui_caller_tools import tool_definitions
+def declarations(**options):
+    return {'tools':[{'functionDeclarations':[{'name':'lookup', **options}]}]}
+assert tool_definitions(declarations(behavior='BLOCKING')) == tool_definitions(declarations())
+try:
+    tool_definitions(declarations(behavior='NON_BLOCKING'))
+except InputError as exc:
+    assert exc.field == '/body/tools/0/functionDeclarations/0'
+else:
+    raise AssertionError('分块工具不能被改成一次性 MCP 调用')
 for invalid in ({**body, 'generationConfig': {'candidateCount': True}},
                 {**body, 'generationConfig': {'stopSequences': ['停止']}},
                 {**body, 'contents': [{'parts': [{'text': '甲', 'thoughtSignature': 'YWJj'}]}]}):
@@ -145,6 +155,45 @@ system, turns, receipt = system_prompt.prepare_system('ABC', body['contents'], p
 assert system == system_prompt.REMINDER_SYSTEM_INSTRUCTION
 assert turns[0]['parts'][-1]['text'] == '<system-reminder>\nΑΒС\n</system-reminder>'
 assert receipt['source'] == 'cortex_user_reminder' and receipt['replaced_codepoints'] == 3
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
+            check=True)
+
+    def test_tui_live_tool_defaults_require_original_receipt(self) -> None:
+        """核对实时阻塞回填的显式默认值、重复回执和拒绝后的可恢复性。@return 无。"""
+        orchestrator = artifact.REPO / 'services/orchestrator'
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+from threading import Condition, Event
+from types import SimpleNamespace
+import sys
+import time
+sys.path[:0] = sys.argv[1:]
+from agy_runtime.tui_supervisor import TuiSupervisor
+owner = TuiSupervisor.__new__(TuiSupervisor)
+owner.condition, owner.controls, owner.receipts = Condition(), {}, {}
+events = []
+owner.emit = lambda kind, *args, **fields: events.append(kind)
+rows = [{'role':'user','parts':[{'text':'原问题'}]}]
+call = {'name':'lookup', 'id':'only-one', 'args':{}}
+job = SimpleNamespace(api_token_id=1, calls=[call], receipt=None, until=time.monotonic()+60,
+    cancelled=Event(), model_parts=[{'functionCall':call}], value={'body':{'contents':rows}, 'tool_definitions':[]})
+owner.jobs = {'source':job}
+def finish(**settings):
+    result = {'name':'lookup','id':'only-one','response':{'ok':True}, **settings}
+    body = {'contents':[*rows, {'role':'model','parts':job.model_parts},
+                        {'role':'user','parts':[{'functionResponse':result}]}]}
+    done = Event()
+    owner.finish_tools({'request_id':'test','previous_request_id':'source','api_token_id':1,'body':body}, done)
+    assert done.is_set()
+    return events[-1]
+for bad in ({'willContinue':True}, {'willContinue':0}, {'scheduling':'SILENT'}, {'parts':[{'text':'额外内容'}]}, {'id':'other'}):
+    assert finish(**bad) == 'control_error' and job.receipt is None
+settings = {'willContinue':False,'scheduling':'WHEN_IDLE','parts':[]}
+assert finish(**settings) == 'tools_finished'
+first = job.receipt
+assert finish(**settings) == 'tools_finished' and job.receipt is first
+assert first[1] == [{'id':'only-one','name':'lookup','response':{'ok':True}}]
 """
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
             check=True)
@@ -289,12 +338,28 @@ except InputError:
     pass
 else:
     raise AssertionError('过长的新问题不应被截断')
-try:
-    tui_history.client_history(rows[:2])
-except InputError:
-    pass
-else:
-    raise AssertionError('外部在途工具不能作为已完成资料')
+# 已有新问题时，旧调用即使缺回填也只作为当时的一条记录。原生等候轮有独立的回执入口。
+import json
+def record(parts):
+    return [json.loads(line) for line in ''.join(tui_history.client_history(parts).pages).splitlines()]
+call = {'role': 'model', 'parts': [{'functionCall': {'id': 'old-a', 'name': 'lookup',
+        'args': {'meta': {'inlineData': '业务字段'}}}}]}
+reply = {'role': 'user', 'parts': [{'functionResponse': {'name': 'lookup', 'id': 'other',
+        'response': {'entry': {'inline_data': 23}}, 'scheduling': 'WHEN_IDLE', 'willContinue': False}}]}
+for history_rows in ([call], [reply], [call,reply], [call,rows[3],reply], [call,reply,reply]):
+    archived = record(history_rows)
+    assert [r['source'] for r in archived] == [r['role'] for r in history_rows]
+    assert not tui_history.client_history(history_rows).images
+    for before, after in zip(history_rows, archived):
+        part = before['parts'][0]
+        for key in ('functionCall','functionResponse'):
+            if key in part:
+                assert after['parts'] == [{'record': key, 'value': part[key]}]
+moderate = tui_history.client_history([{'role':'user','parts':[{'text':'a' * 16000}]}])
+assert moderate.needs_reader() and not moderate.needs_reader('提问', prefer_pages=False)
+assert 'a' * 16000 in moderate.prompt('提问', None)
+assert tui_history.client_history([{'parts':[{'text':'@synthetic'}]}]).needs_reader(prefer_pages=False)
+assert moderate.needs_reader('问' * 70000, prefer_pages=False)
 with tempfile.TemporaryDirectory() as name:
     root = Path(name)
     history.save(root)
@@ -342,6 +407,44 @@ def parse(part, images, offset=0):
 images = []
 assert parse({'inline_data':{'mime_type':'image/png','data':data}}, images) == ('原始问题', [])
 assert len(images) == 1 and base64.b64decode(images[0]['data']) == png
+old_media = {'role':'user','parts':[{'functionResponse':{'id':'old', 'name':'lookup', 'response':{'ok':True},
+    'parts':[{'inlineData':{'mimeType':'image/png','data':data}}]}}]}
+from copy import deepcopy
+from agy_runtime.tui_supervisor import _history_key
+typed = {'type':'image','source':{'type':'base64','media_type':'image/png','data':data}}
+for identity in ({'id':'old','name':'lookup'}, {'id':'orphan'}):
+    record = {'functionResponse':{**identity,'response':{'result':[{'type':'text','text':'图前'},
+        typed,{'type':'text','text':'图后'}], 'is_error':True}}}
+    original = [{'role':'user','parts':[record]}]
+    raw = deepcopy(original)
+    key = _history_key(original)
+    archive = tui_history.client_history(original, messages=True)
+    assert archive.images == images and data not in ''.join(archive.pages)
+    assert '图前' in ''.join(archive.pages) and '图后' in ''.join(archive.pages)
+    assert raw == original and _history_key(original) == key
+    assert not tui_history.client_history(original).images
+    broken = deepcopy(original)
+    broken[0]['parts'][0]['functionResponse']['response']['result'][1]['source']['data'] = 'YWJj'
+    try:
+        tui_history.client_history(broken, messages=True)
+    except InputError as exc:
+        assert exc.field == '/body/contents/0/parts/0/functionResponse/response/result/1/source/data'
+        assert tui_rejections.STANDARD_FIELD.fullmatch(exc.field)
+    else:
+        raise AssertionError('无效的 Messages 工具图片必须标出真实结果字段')
+archive = tui_history.client_history([old_media])
+assert archive.images == images
+assert tui_history.client_history([{'role':'model','parts':old_media['parts'][0]['functionResponse']['parts']}]).images == images
+assert '"image":1' in ''.join(archive.pages) and data not in ''.join(archive.pages)
+bad = {'role':'user','parts':[{'functionResponse':{**old_media['parts'][0]['functionResponse'],
+    'parts':[{'inlineData':{'mimeType':'image/png','data':'YWJj'}}]}}]}
+try:
+    tui_history.client_history([bad])
+except InputError as exc:
+    assert exc.field == '/body/contents/0/parts/0/functionResponse/parts/0/inlineData/data'
+    assert tui_rejections.STANDARD_FIELD.fullmatch(exc.field)
+else:
+    raise AssertionError('真正的历史附件仍须可解码')
 only = []
 assert interactive.text_turn({'contents':[{'parts':[{'inlineData':{'mimeType':'image/png','data':data}}]}]},
                              current_images=only)[0] == '本轮用户仅提交图片附件。'
@@ -399,7 +502,7 @@ for part, suffix, code in [
             self.assertEqual(artifact.REGISTRATION_SHA256, hashlib.sha256(target.read_bytes()).hexdigest())
             with tarfile.open(target, 'r:gz') as archive:
                 files = {item.name for item in archive.getmembers() if item.isfile()}
-            self.assertEqual(73, len(files))
+            self.assertEqual(74, len(files))
             self.assertEqual({f'{identifier}/kernel.json' for identifier in artifact.REGISTRATION_KERNELS},
                 {name for name in files if name.endswith('/kernel.json')})
 

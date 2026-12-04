@@ -170,7 +170,8 @@ class TuiSupervisor:
         if type(projection) is not bool:
             raise InputError('agy_tui_projection_invalid')
         value = validate_submission({key: item for key, item in raw.items()
-            if key not in ('client_session', 'tui_projection', 'previous_tool_attempt', 'previous_tool_revision')}, self.config)
+            if key not in ('client_session', 'tui_projection', 'messages_history', 'previous_tool_attempt', 'previous_tool_revision')}, self.config)
+        value['messages_history'] = raw.get('messages_history') is True
         value['tui_projection'] = projection
         body = value['body']
         original = raw.get('previous_tool_attempt')
@@ -212,11 +213,12 @@ class TuiSupervisor:
             count = 0
             # 从旧客户端恢复时，末条用户消息可能先附已结束的回填，再提出新问题。
             # 真正等待中的作业由 previous_tool_attempt 进入独立的 _attach，始终核对原批次。
-            if history and isinstance(current, dict) and current.get('role', 'user') == 'user':
+            if isinstance(current, dict) and current.get('role', 'user') == 'user':
                 parts = current.get('parts')
                 if isinstance(parts, list):
-                    while count < len(parts) and isinstance(parts[count], dict) and 'functionResponse' in parts[count]:
-                        count += 1
+                    # 较早的备注和回填可以交错。最后一个回填之后的独立输入才是本轮，保留原始顺序。
+                    count = next((i + 1 for i in range(len(parts) - 1, -1, -1)
+                                  if isinstance(parts[i], dict) and 'functionResponse' in parts[i]), 0)
                 if count and count < len(parts):
                     history = [*history, {**current, 'parts': parts[:count]}]
                     current = {**current, 'parts': parts[count:]}
@@ -351,8 +353,13 @@ class TuiSupervisor:
                     for user in users:
                         for part in user['parts']:
                             result = part.get('functionResponse', {})
-                            if (set(part) != {'functionResponse'} or set(result) != {'id', 'name', 'response'}
-                                    or identities.pop(result['id'], None) != result['name']):
+                            # 单次阻塞 MCP 调用可显式结束，并携带空附件。有效载荷仍只投递给原 ID 一次。
+                            if (set(part) != {'functionResponse'}
+                                    or set(result) - {'id', 'name', 'response', 'willContinue', 'scheduling', 'parts'}
+                                    or result.get('willContinue', False) is not False
+                                    or result.get('scheduling', 'WHEN_IDLE') != 'WHEN_IDLE'
+                                    or result.get('parts', []) != []
+                                    or not result.get('id') or identities.pop(result['id'], None) != result['name']):
                                 raise InputError('gemini_pending_results_mismatch')
                     if identities:
                         raise InputError('gemini_pending_results_mismatch')
@@ -709,12 +716,15 @@ class TuiSupervisor:
                 try:
                     previous_key = (chosen[0] or {}).get('history_key')
                     if (chosen[0] or {}).get('phase') != 'ready':
-                        archive = tui_history.client_history(history)
+                        archive = tui_history.client_history(history, messages=value['messages_history'])
                         archive.reminder = value['history_reminder']
-                        if archive.needs_reader(prompt):
-                            policy = value['body'].get('toolConfig', {}).get('functionCallingConfig', {})
-                            if policy.get('mode') == 'NONE' or 'allowedFunctionNames' in policy:
-                                raise InputError('agy_tui_input_unsupported', field='/body/toolConfig/functionCallingConfig')
+                        policy = value['body'].get('toolConfig', {}).get('functionCallingConfig', {})
+                        reader_allowed = policy.get('mode') != 'NONE' and 'allowedFunctionNames' not in policy
+                        if archive.needs_reader(prompt, prefer_pages=reader_allowed,
+                                                current_image_count=len(value['current_images'])):
+                            if not reader_allowed:
+                                raise InputError('agy_tui_input_unsupported', field='/body/toolConfig/functionCallingConfig',
+                                                 diagnostic_code='agy_tui_history_reader_required')
                             archive.reader = archive.tool_name(value['tool_definitions'])
                         # 预检当前问题与摘录的真实大小。失败时仍在模型提交之前。
                         archive.prompt(prompt, archive.reader, current_image_count=len(value['current_images']))

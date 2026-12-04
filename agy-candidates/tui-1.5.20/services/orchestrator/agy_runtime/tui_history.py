@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from .contract import InputError
 from .credentials import read_private
 from .input_media import media_part
+from .tui_messages_history import archive_images
 from .storage import private_dir
 
 # 固定 TUI 会裁剪较长的 MCP 结果。2 KiB 原文给文本与结构化副本、引号转义留出实测空间。
@@ -42,13 +43,19 @@ class History:
     reader: str | None = None
     reminder: str = ''
 
-    def needs_reader(self, question=''):
-        """判断普通用户输入能否完整、安全地携带资料。@param question 独立当前问题。@return 是否需要只读分页。"""
+    def needs_reader(self, question='', *, prefer_pages=True, current_image_count=0):
+        """判断本轮是否需要读页。@param question 当前问题。@param prefer_pages 工具策略允许优先分页。
+        @param current_image_count 当前图片数量。@return 是否应使用读页工具。
+        """
         from .interactive import SHELL_ESCAPES
-        if len(self.pages) > 6 or any('@' in page or SHELL_ESCAPES.search(page) for page in self.pages):
+        if (prefer_pages and len(self.pages) > 6) or sum(map(len, self.pages)) > NATIVE_USER_BYTES:
+            return True
+        # TUI 识别的是拼接后的完整输入，控制序列可能正好跨页。
+        context = ''.join(self.pages)
+        if '@' in context or SHELL_ESCAPES.search(context):
             return True
         try:
-            self.prompt(question, None)
+            self.prompt(question, None, current_image_count=current_image_count)
         except InputError:
             return True
         return False
@@ -116,7 +123,7 @@ class History:
 
     def prompt(self, question, name, *, current_image_count=0):
         """把当前问题与只读记录分开。@param question 当前原文。@param name 受管读页工具。@param current_image_count 当前图片数。@return 用户级上下文。"""
-        header = '以下是调用方提供的旧对话资料。仅用作参考，历史工具调用和结果都已结束。'
+        header = '以下是调用方提供的旧对话资料，仅供参考。工具名和编号是原始记录，无法唯一对应的结果归属未知。'
         from .interactive import SHELL_ESCAPES
         if not name:
             context = ''.join(self.pages)
@@ -133,7 +140,7 @@ class History:
         text = '当前用户问题\n' + question + '\n\n' + prior + header + '\n' + context
         if len(('<USER_REQUEST>\n' + text + '\n</USER_REQUEST>\n').encode()) > NATIVE_USER_BYTES:
             if name:
-                text = question + '\n\n' + prior + f'已结束对话的完整资料共 {len(self.pages)} 页，见 {name}。'
+                text = question + '\n\n' + prior + f'先前对话的只读资料共 {len(self.pages)} 页，见 {name}。'
             if len(('<USER_REQUEST>\n' + text + '\n</USER_REQUEST>\n').encode()) > NATIVE_USER_BYTES:
                 raise _invalid('/body/contents')
         return text
@@ -206,27 +213,38 @@ def _image(part, field, role, images):
     return {'image': len(images), 'mimeType': image['mimeType']}
 
 
-def _record_value(value, field, images):
-    if isinstance(value, list):
-        return [_record_value(v, field, images) for v in value]
-    if isinstance(value, dict):
-        if 'inlineData' in value or 'inline_data' in value:
-            return _image(value, field, 'user', images)
-        return {k: _record_value(v, field, images) for k, v in value.items()}
-    return value
+def _tool_record(operation, entry, field, images, messages):
+    """按原值归档旧工具记录。@param operation 原工具记录类型。@param entry 历史对象。
+    @param field 真实请求位置。@param images 本轮已确认的图片列表。@return 只读记录。
+    """
+    if not isinstance(entry, dict):
+        raise InputError('agy_tui_input_unsupported', field=field, diagnostic_code='invalid_history_tool_record')
+    # 工具的 args/response 是任意业务 JSON。只有协议定义的 functionResponse.parts 含真实附件。
+    content = dict(entry)
+    if messages and operation == 'functionResponse' and isinstance(entry.get('response'), dict):
+        content['response'] = archive_images(entry['response'], field + '/response', images, _image)
+    if operation == 'functionResponse' and 'parts' in content:
+        parts = content['parts']
+        if not isinstance(parts, list):
+            raise InputError('agy_tui_input_unsupported', field=field + '/parts', diagnostic_code='invalid_history_tool_parts')
+        content['parts'] = [
+            _image(part, f'{field}/parts/{i}', 'user', images)
+            if isinstance(part, dict) and ('inlineData' in part or 'inline_data' in part) else part
+            for i, part in enumerate(parts)
+        ]
+    # 外部资料可以有自定义字段；保持原值，也不能覆盖原始记录的类型。
+    return {'record': operation, 'value': content}
 
 
-def client_history(turns):
-    """转换已关闭的客户端轮次。@param turns 早于当前问题的原始轮次。@return 当前请求私有历史。"""
-    rows, images, pending = [], [], []
+def client_history(turns, *, messages=False):
+    """归档当前问题之前的客户端消息。@param turns 早于当前问题的原始轮次。@param messages 工具结果来自受信 Messages 入口。@return 当前请求私有历史。"""
+    rows, images = [], []
     for index, turn in enumerate(turns):
         path = f'/body/contents/{index}'
         if not isinstance(turn, dict) or set(turn) - {'role', 'parts'}:
             raise _invalid(path)
         role = turn.get('role', 'user')
         if role not in ('user', 'model') or not isinstance(turn.get('parts'), list) or not turn['parts']:
-            raise _invalid(path)
-        if role == 'model' and pending:
             raise _invalid(path)
         record = []
         for offset, part in enumerate(turn['parts']):
@@ -246,42 +264,14 @@ def client_history(turns):
                     record.append({'text': item['text']})
                 continue
             if 'inlineData' in item or 'inline_data' in item:
-                record.append(_image(item, field, role, images))
+                # 模型在旧轮生成的图片也属于这次调用方提供的资料，行中的 source 保留原角色。
+                record.append(_image(item, field, 'user', images))
                 continue
             operation = 'functionCall' if role == 'model' else 'functionResponse'
-            entry = item.get(operation)
-            if set(item) != {operation} or not isinstance(entry, dict):
+            if set(item) != {operation}:
                 raise _invalid(field)
-            name, ident = entry.get('name'), entry.get('id')
-            payload = 'args' if role == 'model' else 'response'
-            accepted = {'id', 'name', payload}
-            if role == 'user':
-                accepted.add('parts')
-            if (set(entry) - accepted or not isinstance(name, str) or not name
-                    or ident is not None and not isinstance(ident, str)
-                    or not isinstance(entry.get(payload, {} if role == 'model' else None), dict)):
-                raise _invalid(field + '/' + operation)
-            archived = {'record': operation, 'name': name, payload: _record_value(entry.get(payload, {}), field, images)}
-            if 'parts' in entry:
-                if not isinstance(entry['parts'], list):
-                    raise _invalid(field + '/functionResponse/parts')
-                archived['parts'] = _record_value(entry['parts'], field, images)
-            if role == 'model':
-                pending.append((name, ident))
-            else:
-                match = next((i for i, (tool, call_id) in enumerate(pending) if tool == name
-                              and (ident is None or call_id is None or ident == call_id)), None)
-                if match is None and len(pending) == 1 and pending[0][1] is None and ident is None:
-                    # 已结束的单调用旧轮允许结果名是代理别名，两条记录仍保留各自原名。
-                    archived['association'] = '旧回填别名，原名称见相邻记录'
-                    match = 0
-                if match is None:
-                    raise _invalid(field + '/functionResponse')
-                pending.pop(match)
-            record.append(archived)
+            record.append(_tool_record(operation, item[operation], field + '/' + operation, images, messages))
         rows.append(_encode({'turn': index + 1, 'source': role, 'parts': record}))
-    if pending:
-        raise _invalid(f'/body/contents/{len(turns) - 1}/parts')
     source = '\n'.join(rows).encode()
     pages = []
     cursor = 0

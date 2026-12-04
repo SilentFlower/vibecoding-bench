@@ -17,7 +17,7 @@ STANDARD_FIELD = re.compile(
     r'|temperature|topP|topK|thinkingConfig|responseSchema|responseJsonSchema|seed|presencePenalty|frequencyPenalty'
     r'|responseLogprobs|logprobs|mediaResolution))?'
     rf'|/contents(?:/{INDEX}(?:/role|/parts(?:/{INDEX}(?:/(?:text|thought|(?:inlineData|inline_data)(?:/(?:mimeType|mime_type|data))?|fileData|functionCall'
-    r'|functionResponse|thoughtSignature|executableCode|codeExecutionResult|videoMetadata))?)?)?)?'
+    rf'|functionResponse(?:/parts(?:/{INDEX}/(?:inlineData|inline_data)(?:/(?:mimeType|mime_type|data))?)?|/response/result/{INDEX}/source(?:/(?:data|media_type))?)?|thoughtSignature|executableCode|codeExecutionResult|videoMetadata))?)?)?)?'
     rf'|/systemInstruction(?:/role|/parts(?:/{INDEX}(?:/text)?)?)?'
     rf'|/tools(?:/{INDEX}(?:/functionDeclarations(?:/{INDEX}(?:/(?:name|description|parameters|parametersJsonSchema))?)?)?)?'
     r'|/toolConfig(?:/functionCallingConfig(?:/(?:mode|allowedFunctionNames))?)?)?')
@@ -30,6 +30,9 @@ CODE_FIELDS = {
     'agy_tui_history_mismatch': '/body/contents',
     'agy_tui_history_unverified': '/body/contents',
     'agy_tui_input_unsupported': '/body',
+    'invalid_history_tool_record': '/body/contents',
+    'invalid_history_tool_parts': '/body/contents',
+    'agy_tui_history_reader_required': '/body/toolConfig/functionCallingConfig',
     'agy_tui_operation_unsupported': None,
     'agy_tui_projection_invalid': None,
     'agy_tui_session_busy': None,

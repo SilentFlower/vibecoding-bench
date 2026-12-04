@@ -29,6 +29,7 @@ def require(condition, message):
 class Fixture(BaseHTTPRequestHandler):
     """提供内部环境绑定和可阻塞的原生工具轮事件。"""
     calls=[]
+    messages_history_attempts=set()
     waiting=threading.Event()
     tool_finished=threading.Event()
     tool_drained=threading.Event()
@@ -46,8 +47,9 @@ class Fixture(BaseHTTPRequestHandler):
 
     def do_GET(self):
         """返回唯一合成账号的受信运行绑定。@return 无。"""
-        require(self.path in ['/internal/v3/transport/1','/internal/v3/transport/2'],'请求偏离合成运行时')
-        account=int(self.path.rsplit('/',1)[1]);environment=ENVIRONMENT if account==1 else 'b'*32
+        path = self.path.partition('?')[0]
+        require(path in ['/internal/v3/transport/1','/internal/v3/transport/2'],'请求偏离合成运行时')
+        account=int(path.rsplit('/',1)[1]);environment=ENVIRONMENT if account==1 else 'b'*32
         gate = Fixture.binding_gate
         if gate is not None:
             Fixture.binding_candidates.append(account)
@@ -76,6 +78,15 @@ class Fixture(BaseHTTPRequestHandler):
             Fixture.refreshes+=1
             self.send_response(200);self.send_header('content-type','application/json');self.end_headers()
             self.wfile.write(json.dumps({'email_address':'synthetic@example.test','document':document}).encode());return
+        if self.path=='/internal/agy/cancel':
+            require(self.headers.get('Authorization')=='Bearer '+SECRET,'取消证明错误')
+            value=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            source=next((item for item in Fixture.calls if item['request']['request_id']==value['request_id']
+                         and item['api_token_id']==value['api_token_id']),None)
+            require(source is not None,'取消缺少原尝试')
+            if source['body']['contents'][0]['parts'][0].get('text')=='cancel-stream':
+                Fixture.cancelled.set()
+            self.send_response(204);self.end_headers();return
         if self.path=='/internal/agy/tools':
             require(self.headers.get('Authorization')=='Bearer '+SECRET,'内部证明错误')
             value=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
@@ -93,6 +104,8 @@ class Fixture(BaseHTTPRequestHandler):
         account=value['request']['account_id'];environment=ENVIRONMENT if account==1 else 'b'*32
         require(account in [1,2] and value['request']['environment_id']==environment,'私有归属错误')
         Fixture.calls.append(copy.deepcopy(value))
+        if self.headers.get('x-v3-agy-messages-history') == '1':
+            Fixture.messages_history_attempts.add(value['request']['request_id'])
         request=value['request']['request_id']
         def emit(kind,**fields):
             event={'protocol':'agy-account-supervisor','schema_version':1,'type':kind,'request_id':request,
@@ -102,7 +115,8 @@ class Fixture(BaseHTTPRequestHandler):
             emit('native_event',credential_generation=value['credential_snapshot']['credential_generation'],
                 event={'type':kind,'request_id':request,'generation':'synthetic-worker',**fields})
         body=value['body'];contents=body['contents']
-        results=any('functionResponse' in part for part in contents[-1]['parts'])
+        # 夹具里的真实续轮仅包含回填，带独立新问题的历史资料按普通生成应答。
+        results=bool(contents[-1]['parts']) and all('functionResponse' in part for part in contents[-1]['parts'])
         tools=body.get('tools') and not results
         self.send_response(200);self.send_header('content-type','application/x-ndjson');self.end_headers()
         mode=contents[0]['parts'][0].get('text','')
@@ -146,7 +160,9 @@ class Fixture(BaseHTTPRequestHandler):
             try:
                 for _ in range(200):
                     native('stream_event',data={'event':'synthetic_keepalive'})
-                    time.sleep(.05)
+                    if Fixture.cancelled.wait(.05):
+                        emit('job_finalized',status='cancelled')
+                        break
             except OSError:
                 Fixture.cancelled.set()
             return
@@ -344,6 +360,32 @@ def inside() -> dict:
             require(status==expected,'Gemini 无可用档位或无效参数的错误不符')
         require(len(Fixture.calls)==before,'未匹配的型号进入发送边界')
 
+        # 两个公开协议分别验证新问题与旧结果的共同入口，并核对实际交给发送器的内容。
+        old_result = {'id':'old-b','name':'lookup','response':{'value':'历史标记','inlineData':'业务原文'}}
+        rows = [{'role':'user','parts':[{'text':'历史起点'}]},
+                {'role':'model','parts':[{'functionCall':{'id':'old-a','name':'lookup','args':{}}}]},
+                {'role':'user','parts':[{'text':'旧回填备注'},{'functionResponse':old_result},{'text':'当前新问题'}]}]
+        for streaming in (False, True):
+            previous = len(Fixture.calls)
+            operation = 'streamGenerateContent?alt=sse' if streaming else 'generateContent'
+            status, raw = request(base+operation, {'contents':rows})
+            require(status == 200 and '合成回复' in raw.decode(), 'Gemini 旧工具结果及新问题未完成')
+            require(Fixture.calls[-1]['request']['request_id'] not in Fixture.messages_history_attempts,
+                    'Gemini 业务 JSON 被标为 Messages 协议块')
+            require(len(Fixture.calls) == previous+1 and Fixture.calls[-1]['body']['contents'] == rows,
+                    '旧资料丢失或重复生成')
+            orphan = {'type':'tool_result','tool_use_id':'old-b','content':'历史标记'}
+            status, raw = request('/v1/messages', {'model':'gemini-synthetic','stream':streaming,
+                'messages':[{'role':'user','content':[orphan,{'type':'text','text':'当前新问题'}]}]})
+            require(status == 200 and '合成回复' in raw.decode(), 'Messages 孤立历史及新问题未完成')
+            require(Fixture.calls[-1]['request']['request_id'] in Fixture.messages_history_attempts,
+                    'Messages 工具结果缺少受信入站来源')
+            sent = Fixture.calls[-1]['body']['contents'][-1]['parts']
+            require(len(Fixture.calls) == previous+2 and sent[0]['functionResponse'] ==
+                    {'id':'old-b','response':{'result':'历史标记'}} and sent[1] == {'text':'当前新问题'},
+                    'Messages 孤立结果被误配、丢失或重复生成')
+        require(not Fixture.tool_completions, '旧记录被用作活跃工具回填')
+
         tool_base='/v1beta/models/gemini-4-neon:generateContent'
         tool=copy.deepcopy(body);tool['tools']=[{'functionDeclarations':[{'name':'synthetic_tool','parameters':{'type':'OBJECT','properties':{'x':{'type':'INTEGER'}}}}]}]
         tool['generationConfig']['thinkingConfig']={'thinkingLevel':'LOW'}
@@ -357,6 +399,9 @@ def inside() -> dict:
         require(request(tool_base,continuation,key='synthetic-other')[0]==400,'跨调用方结果被接纳')
         wrong=copy.deepcopy(continuation);wrong['contents'][-1]['parts'][0]['functionResponse']['id']='other'
         require(request(tool_base,wrong)[0]==400,'错误工具ID被接纳')
+        wrong['contents'][-1]['parts'].append({'text':'另外一个真实问题'})
+        require(request(tool_base,wrong)[0]==400 and not Fixture.tool_completions,
+                '额外用户文字改变了真实在途工具的归属')
         require(len(Fixture.calls)==previous,'错误结果进入模型发送边界')
         with database:
             database.execute("UPDATE account_credential_states SET phase='reconcile' WHERE account_id=1")
@@ -385,8 +430,12 @@ def inside() -> dict:
             path=tool_base.rsplit(':',1)[0]+':'+operation
             first=request(path,failed)
             require(first[0]==expected and b'AGY' in first[1],'接续错误未返回实际原生终态')
-            require(request(path,failed)==first and len(Fixture.calls)==before+1
-                and len(Fixture.tool_completions)==before_tools+1,'失败续轮重试改变终态或重复发送')
+            # 夹具使用普通 AGY 模式。物理收口后，首帧前的暂时错误有一次历史恢复机会。
+            retry_status, retry_body = request(path,failed)
+            submissions = 2 if mode == 'control-502' else 1
+            require(retry_status == 400 and b'AGY_TOOL_CONTINUATION_TERMINAL' in retry_body
+                and len(Fixture.calls) == before+submissions and len(Fixture.tool_completions) == before_tools+1,
+                '失败续轮恢复预算、首帧边界或原工具回填次数错误')
         for mode,expected,attempts,refreshes in [('auth-recover',200,2,1),('capacity-error',429,1,0),('auth-always',503,2,1),('auth-after-frame',200,1,0)]:
             current=copy.deepcopy(body);current['contents'][0]['parts'][0]['text']=mode
             before=len(Fixture.calls);before_refresh=Fixture.refreshes
@@ -522,9 +571,13 @@ def inside() -> dict:
         for attempt in attempts:
             source=by_id[attempt['attempt_id']];context=attempt.get('context',{})
             mode = source['body']['contents'][0]['parts'][0].get('text')
-            if mode in ('reminder-role-fixture', 'reminder-auth-recover'):
+            first_part = source['body']['contents'][0]['parts'][0]
+            messages_entry = mode in ('reminder-role-fixture', 'reminder-auth-recover') or first_part.get('functionResponse',{}).get('id') == 'old-b'
+            if messages_entry:
                 message_roots.add(attempt['request_id'])
-            require(context.get('platform')=='antigravity' and context.get('entry_protocol')=='gemini','持久平台或协议被模型名覆盖')
+            expected_protocol = 'anthropic_messages' if messages_entry else 'gemini'
+            require(context.get('platform') == 'antigravity' and context.get('entry_protocol') == expected_protocol,
+                    '持久尝试的账号平台或公开入站协议不符')
             require(context.get('credential_generation')==source['credential_snapshot']['credential_generation'],'尝试凭据代次漂移')
             require(attempt['account_id']==source['request']['account_id'],'持久尝试跨账号')
             if mode in ('control-400', 'control-502', 'control-after-frame'):
@@ -536,7 +589,7 @@ def inside() -> dict:
         recovered=[a for a in attempts if a.get('retry_reason')=='oauth_recovery']
         require(len(recovered)>=3,'401恢复尝试原因缺失')
         roots={row[0]:json.loads(row[1]) for row in database.execute('SELECT request_id,summary_json FROM request_diagnostics')}
-        require(len(message_roots) == 4 and all(
+        require(len(message_roots) == 6 and all(
             roots[root].get('context', {}).get('entry_protocol') == 'anthropic_messages'
             for root in message_roots), 'Messages 原始 HTTP 协议记录错误')
         replayed = [root for root in roots.values() if root.get('context', {}).get('replay_of_request_id')]

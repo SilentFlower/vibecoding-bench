@@ -39,7 +39,11 @@ def definitions(body, changes):
         if not isinstance(values,list):raise InputError('invalid_function_declarations:'+path, field=path+'/functionDeclarations')
         for j,value in enumerate(values):
             location=path+'/functionDeclarations/'+str(j)
-            checked_fields(value,{'name','description','parameters','parametersJsonSchema'},location)
+            fields = {'name', 'description', 'parameters', 'parametersJsonSchema'}
+            # 固定 CLI 的普通 MCP 调用等待原结果。显式选择同一模式与省略该字段等价。
+            if isinstance(value, dict) and value.get('behavior') == 'BLOCKING':
+                fields.add('behavior')
+            checked_fields(value, fields, location)
             if 'parameters' in value and 'parametersJsonSchema' in value:
                 raise InputError('conflicting_function_schema:'+location, field=location)
             schema_field = location + ('/parametersJsonSchema' if 'parametersJsonSchema' in value else '/parameters')

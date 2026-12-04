@@ -344,11 +344,13 @@ def _read_registration(runtime, image) -> bytes:
             if info.get('size') != REGISTRATION_BYTES or info.get('linkTarget'):
                 raise ValueError('账号镜像的内核归档长度或文件类型失配')
             archive = bytearray()
+            # 单文件 tar 有一个文件头、两个结束块、文件尾补齐和整条记录补齐。
+            # 仅预留一个记录时，部分合法文件长度会把这两类开销跨到下一条记录。
+            limit = REGISTRATION_BYTES + 4 * tarfile.BLOCKSIZE + tarfile.RECORDSIZE
             for chunk in stream:
-                archive.extend(chunk)
-                # Docker 返回一份包住固定文件的 tar，记录块对齐会带少量开销。
-                if len(archive) > REGISTRATION_BYTES + tarfile.RECORDSIZE:
+                if len(archive) + len(chunk) > limit:
                     raise ValueError('账号镜像的内核归档长度失配')
+                archive.extend(chunk)
         with tarfile.open(fileobj=io.BytesIO(archive), mode='r:') as outer:
             member = outer.next()
             if (member is None or member.name != REGISTRATION_ARCHIVE or not member.isfile()

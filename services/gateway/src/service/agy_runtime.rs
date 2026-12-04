@@ -565,6 +565,9 @@ impl AgyPool {
                 value["previous_tool_revision"] = json!(revision);
             }
         }
+        if submission.messages_history {
+            value["messages_history"] = Value::Bool(true);
+        }
         if project_text {
             value["tui_projection"] = Value::Bool(true);
         }
