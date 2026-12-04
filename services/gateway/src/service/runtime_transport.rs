@@ -120,6 +120,12 @@ pub(super) const TUI_SSE_PROJECTION_HEADER: &str = "x-v3-tui-sse-projection";
 pub(super) const TUI_SSE_PROJECTION_V1: &str = "gateway-sse-v1";
 const TUI_LEDGER_REPLY_WINDOW: Duration = Duration::from_millis(250);
 
+/// 核对原生上游会话 UUID，接受十六进制大小写并保留原写法。
+/// @param value 已认证来源的会话值。@return 是否为 36 位连字符 UUID。
+pub(super) fn tui_session_uuid(value: &str) -> bool {
+    value.len() == 36 && Uuid::parse_str(value).is_ok()
+}
+
 /// 限制私有 V2 帧的 Bearer 令牌格式。@param token 账号凭据。@return 是否可安全编码。
 pub(super) fn valid_tui_account_token(token: &str) -> bool {
     !token.is_empty()
@@ -2907,10 +2913,7 @@ pub(super) async fn prepare_tui(
                     .map(|v| {
                         v.to_str()
                             .ok()
-                            .filter(|v| {
-                                *v == "legacy"
-                                    || Uuid::parse_str(v).is_ok_and(|id| id.to_string() == *v)
-                            })
+                            .filter(|v| *v == "legacy" || tui_session_uuid(v))
                             .map(str::to_owned)
                             .ok_or_else(|| AppError::BadGateway("V2 上游绑定响应无效".into()))
                     })

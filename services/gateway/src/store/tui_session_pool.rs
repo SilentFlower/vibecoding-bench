@@ -165,6 +165,10 @@ async fn resolve_at(
     policy: UpstreamSessionRefreshPolicy,
     now: i64,
 ) -> Result<Option<UpstreamSessionPoolResolve>, AppError> {
+    if size <= 0 && session.bound.is_none() {
+        // 关闭池的新普通会话不依赖池存储；固定原绑定继续走下方的保护排空事务。
+        return Ok(None);
+    }
     let mut tx = pool.begin().await?;
     lock(&mut tx, account).await?;
     // 热进程的已确认身份先保护再清理，状态查询与本次分配争用也不会改掉它。
@@ -177,11 +181,6 @@ async fn resolve_at(
     let old: Option<Binding> = sqlx::query_as(
         "SELECT id,upstream_session_id FROM tui_upstream_pool_bindings WHERE account_id=$1 AND principal_id=$2 AND scope=$3",
     ).bind(account).bind(session.principal).bind(session.scope).fetch_optional(&mut *tx).await?;
-    if size <= 0 && session.bound.is_none() {
-        // 关闭后新 actor 恢复普通身份；原进程和有效回执由来源已核验的 bound 继续排空。
-        tx.commit().await?;
-        return Ok(None);
-    }
     let target = if let Some(bound) = session.bound {
         bound.to_owned()
     } else if let Some(binding) = &old {
@@ -393,6 +392,83 @@ mod tests {
     async fn turn(pool: &AnyPool, id: &str, session: &str, tools: &str) {
         sqlx::query("INSERT INTO tui_native_turns(id,account_id,principal_id,session_id,binding,version,tools) VALUES($1,1,1,$2,'sender',$3,$4)")
             .bind(id).bind(session).bind(TUI_V2_RECEIPT_VERSION).bind(tools).execute(pool).await.unwrap();
+    }
+
+    /// 关闭的新会话在连接被占用或池已关闭时仍直接返回，状态表保持为空。@return 无。
+    #[tokio::test]
+    async fn v2_pool_disabled_new_session_avoids_storage_and_lock() {
+        let pool = database("sqlite::memory:").await;
+        let real = Uuid::new_v4().to_string();
+        let held = pool.begin().await.unwrap();
+        let resolve_disabled = || {
+            resolve(
+                &pool,
+                1,
+                PoolSession {
+                    principal: 1,
+                    scope: &real,
+                    real_session: &real,
+                    turn: None,
+                    bound: None,
+                },
+                0,
+                Duration::from_secs(300),
+                UpstreamSessionRefreshPolicy::OwnerOnly,
+            )
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), resolve_disabled())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        drop(held);
+        let accounts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tui_upstream_pool_accounts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(accounts, 0);
+        pool.close().await;
+        assert!(resolve_disabled().await.unwrap().is_none());
+    }
+
+    /// 兼容数据库已有的大写 UUID，关闭后有效工具/子代理仍恢复原写法。@return 无。
+    #[tokio::test]
+    async fn v2_pool_uppercase_persistent_binding_drains_when_disabled() {
+        let pool = database("sqlite::memory:").await;
+        let base = now_ms();
+        let owner = "AB12CD34-EF56-4789-8ABC-0123DEF45678";
+        allocate(&pool, owner, 1, base, None).await;
+        for name in ["tool", "agent"] {
+            let real = Uuid::new_v4().to_string().to_ascii_uppercase();
+            turn(&pool, name, &real, "").await;
+            let initial = allocate(&pool, &real, 1, base, Some(name)).await;
+            assert_eq!(initial.upstream_session_id.as_deref(), Some(owner));
+            let restored = resolve_at(
+                &pool,
+                1,
+                PoolSession {
+                    principal: 1,
+                    scope: &real,
+                    real_session: &real,
+                    turn: Some(name),
+                    bound: Some(owner),
+                },
+                0,
+                Duration::from_secs(300),
+                UpstreamSessionRefreshPolicy::OwnerOnly,
+                base + 600_001,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(restored.upstream_session_id.as_deref(), Some(owner));
+            let read = lookup(&pool, 1, &real, Duration::from_secs(300))
+                .await
+                .unwrap();
+            assert_eq!(read.upstream_session_id.as_deref(), Some(owner));
+        }
     }
 
     #[tokio::test]

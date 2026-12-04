@@ -28,7 +28,7 @@ class NativeWorkspaceTests(TestCase):
 
     def test_pooled_classifiers_use_distinct_storage_and_same_runtime_identity(self):
         """两个判定共用池 ID，实际启动和清理分别归属自己的临时目录。@return 无。"""
-        target = str(uuid4())
+        target = str(uuid4()).upper()
         reservation = {"account_id": 3, "environment_id": "合成环境", "principal_id": 8,
                        "session_id": str(uuid4()), "reservation_id": str(uuid4())}
         commands = [{"action": "send", "reservation_id": reservation["reservation_id"],

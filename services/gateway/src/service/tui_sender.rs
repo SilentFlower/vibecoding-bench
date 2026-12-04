@@ -39,8 +39,8 @@ use crate::service::runtime_transport::{
     TUI_JSON_PROJECTION_V1, TUI_MANAGED_OAUTH, TUI_OAUTH_FILE, TUI_OAUTH_FILE_LIMIT,
     TUI_SSE_PROJECTION_HEADER, TUI_SSE_PROJECTION_V1, TUI_UPSTREAM_SESSION, TUI_V2_STATUS_PROTOCOL,
     TransportBinding, TuiBodyPolicy, TuiOAuthFile, now_ms, request_budget, tui_delegates_json,
-    tui_input_rejection, tui_model_headers, tui_projection_marker, tui_status_cli_version,
-    valid_tui_account_token,
+    tui_input_rejection, tui_model_headers, tui_projection_marker, tui_session_uuid,
+    tui_status_cli_version, valid_tui_account_token,
 };
 use crate::service::runtime_transport::{
     TUI_BODY_SOURCE, TUI_CAPTURE, TUI_CLI_INPUT_GUARD, TUI_CLI_PREFERENCE, TUI_CLI_SUBMISSION,
@@ -928,10 +928,7 @@ impl TuiSender {
                     .get("upstream_session_binding")
                     .map(|v| {
                         v.as_str()
-                            .filter(|id| {
-                                *id == "legacy"
-                                    || Uuid::parse_str(id).is_ok_and(|v| v.to_string() == *id)
-                            })
+                            .filter(|id| *id == "legacy" || tui_session_uuid(id))
                             .map(str::to_owned)
                             .ok_or_else(invalid_identity)
                     })
@@ -1320,10 +1317,8 @@ impl TuiSender {
                 let original = auxiliary_original_session(&identity.session_id)
                     .unwrap_or(&identity.session_id);
                 if session_headers.next().is_some()
-                    || value.len() != 36
-                    || Uuid::parse_str(value).is_err()
-                    || original.len() != 36
-                    || Uuid::parse_str(original).is_err()
+                    || !tui_session_uuid(value)
+                    || !tui_session_uuid(original)
                 {
                     return Err(invalid_identity());
                 }
@@ -1459,6 +1454,13 @@ impl TuiSender {
             observe("sender_workspace_bind", "transient");
         } else {
             observe("sender_workspace_bind", "skipped");
+        }
+        if session_mapping == 2
+            && upstream_session.is_some()
+            && let Some(actual) = command["workspace"].get("upstream_session_id").cloned()
+        {
+            // 已有绑定的 UUID 写法优先，控制帧和实际 CLI 恢复采用同一个持久运行 ID。
+            command["upstream_session_id"] = actual;
         }
         let mut capture = capture.filter(|_| capture_mode != CaptureMode::Off).and_then(|(directory, input)| {
             let id = Uuid::parse_str(&reservation_id).ok()?;
@@ -2959,12 +2961,30 @@ mod tests {
     /// 映射只随已协商的 send 到达，旧源和重复头不消费预留。@return 无。
     #[tokio::test]
     async fn upstream_session_mapping_requires_same_reserved_source() {
-        for protocol in [0, 1, 2] {
+        for (protocol, uppercase) in [(0, false), (1, false), (2, false), (2, true)] {
             let supported = protocol != 0;
             let source = Source::new();
             let mut id = source.identity();
             id.session_id = Uuid::new_v4().to_string();
-            let mapped = Uuid::new_v4().to_string();
+            let mapped = if uppercase {
+                id.session_id.make_ascii_uppercase();
+                "AB12CD34-EF56-4789-8ABC-0123DEF45678".to_owned()
+            } else {
+                Uuid::new_v4().to_string()
+            };
+            let requested = if protocol != 2 {
+                mapped.clone()
+            } else if uppercase {
+                mapped.to_ascii_lowercase()
+            } else {
+                mapped.to_ascii_uppercase()
+            };
+            if protocol == 2 {
+                workspace::Candidate::from_request(b"{}", true, None)
+                    .unwrap()
+                    .bind_upstream(&source.sender.submission_storage, &id, Some(&mapped))
+                    .unwrap();
+            }
             let (prepared, mut socket) = tokio::join!(source.prepare(&id, b"{}"), async {
                 let (socket, _) = source.listener.accept().await.unwrap();
                 let mut socket = BufReader::new(socket);
@@ -2979,6 +2999,7 @@ mod tests {
                     reply["upstream_session_protocol"] = json!(protocol);
                     if protocol == 2 {
                         reply["workspace_protocol"] = json!(1);
+                        reply["upstream_session_binding"] = json!(mapped);
                     }
                 }
                 write_json(&mut socket, &reply).await.unwrap();
@@ -2991,16 +3012,20 @@ mod tests {
                 write_json(&mut socket, &reply).await.unwrap();
                 socket
             });
+            let prepared = prepared.unwrap();
             assert_eq!(
-                prepared
-                    .unwrap()
-                    .headers()
-                    .contains_key(TUI_UPSTREAM_SESSION),
+                prepared.headers().contains_key(TUI_UPSTREAM_SESSION),
                 supported
             );
+            if protocol == 2 {
+                assert_eq!(
+                    prepared.headers()[TUI_UPSTREAM_BOUND].to_str().unwrap(),
+                    mapped
+                );
+            }
             let mut send_headers = headers(&id);
-            send_headers.append(TUI_UPSTREAM_SESSION, mapped.parse().unwrap());
-            send_headers.append(TUI_UPSTREAM_SESSION, mapped.parse().unwrap());
+            send_headers.append(TUI_UPSTREAM_SESSION, requested.parse().unwrap());
+            send_headers.append(TUI_UPSTREAM_SESSION, requested.parse().unwrap());
             assert!(
                 source
                     .sender
@@ -3008,7 +3033,7 @@ mod tests {
                     .await
                     .is_err()
             );
-            send_headers.insert(TUI_UPSTREAM_SESSION, mapped.parse().unwrap());
+            send_headers.insert(TUI_UPSTREAM_SESSION, requested.parse().unwrap());
             if !supported {
                 assert_stage(
                     source

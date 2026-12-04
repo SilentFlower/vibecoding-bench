@@ -73,7 +73,9 @@ use crate::service::rewriter::{
     merge_anthropic_beta, order_context_1m_after_oauth, ordered_anthropic_headers,
     rewrite_disabled_thinking_to_adaptive, strip_empty_text_blocks,
 };
-use crate::service::runtime_transport::{self, PreparedRequest};
+use crate::service::runtime_transport::{
+    self, PreparedRequest, tui_session_uuid as native_session_uuid,
+};
 use crate::service::system_update::{InferenceCutover, UpdateActivity};
 use crate::service::tui_backend::{self, TUI_V2};
 use crate::service::tui_native_drain::{
@@ -5025,10 +5027,6 @@ fn native_session_candidate<'a, H: 'a>(
     native_session_uuid(&session).then_some(session)
 }
 
-fn native_session_uuid(value: &str) -> bool {
-    value.len() == 36 && Uuid::parse_str(value).is_ok()
-}
-
 fn map_native_session<'a>(
     body: &'a JsonValue,
     headers: &'a [(String, String)],
@@ -8231,8 +8229,9 @@ mod tests {
     include!("gateway_stream_delivery_tests.rs");
 
     use super::{
-        map_native_session, native_pool_session, prepare_native_system_ignore,
-        prepare_native_system_reminder, validate_native_account_features,
+        map_native_session, native_pool_session, native_session_candidate,
+        prepare_native_system_ignore, prepare_native_system_reminder,
+        validate_native_account_features,
     };
     use crate::service::rewriter::{DisabledThinkingRewrite, MessageCacheControlRewrite};
 
@@ -16358,6 +16357,24 @@ data: {"type":"message_delta","delta":{"safeguard_results":[{"type":"dangerous_t
         let edits = value["context_management"]["edits"].as_array().unwrap();
         assert_eq!(edits.len(), 1);
         assert_eq!(edits[0]["type"], "other_strategy");
+    }
+
+    /// 大小写 UUID 在原生池入口保持真实入站写法。@return 无。
+    #[test]
+    fn native_pool_session_accepts_uuid_case_without_changing_real_identity() {
+        for session in [
+            "ab12cd34-ef56-4789-8abc-0123def45678",
+            "AB12CD34-EF56-4789-8ABC-0123DEF45678",
+            "Ab12Cd34-Ef56-4789-8AbC-0123Def45678",
+        ] {
+            let header = session.to_owned();
+            let body = json!({"metadata":{"user_id":json!({"session_id":session}).to_string()}});
+            assert_eq!(
+                native_session_candidate(std::iter::once(&header), |v| Some(v.as_str()), &body)
+                    .as_deref(),
+                Some(session)
+            );
+        }
     }
 
     #[test]

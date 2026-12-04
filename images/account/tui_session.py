@@ -2042,11 +2042,17 @@ class _Reserved:
                     if storage is not None:
                         from tui_workspace_launch import bound_upstream_session
                         selected = bound_upstream_session(actor.reservation, storage)
-                if self.upstream_session_id is not None and self.upstream_session_id != selected:
+                if self.upstream_session_id is not None and (
+                        selected is None or UUID(self.upstream_session_id) != UUID(selected)):
                     raise ValueError("V2 上游会话与可信工作区绑定不符")
-                if actor.process is not None and actor.upstream_session_id != selected:
-                    raise ValueError("V2 热进程的上游会话已固定")
+                if actor.process is not None:
+                    if ((actor.upstream_session_id is None) != (selected is None)
+                            or selected is not None and UUID(actor.upstream_session_id) != UUID(selected)):
+                        raise ValueError("V2 热进程的上游会话已固定")
+                    selected = actor.upstream_session_id
                 actor.upstream_session_id = selected
+                if self.upstream_session_id is not None:
+                    self.upstream_session_id = selected
             if self.answers:
                 recorded = actor.driver.checkpoints.submit(
                     actor.identity, actor.receipt_revision, self.request_digest, False,

@@ -111,6 +111,16 @@ def _binding_path(reservation: dict, storage: Path):
     return scope, session, key, storage / "tui-workspaces" / (key + ".json")
 
 
+def _session_uuid(value: object) -> bool:
+    """核对会话 UUID 的连字符格式，保留原有大小写。@param value 待核对值。@return 是否合法。"""
+    if not isinstance(value, str) or len(value) != 36:
+        return False
+    try:
+        return str(UUID(value)) == value.lower()
+    except ValueError:
+        return False
+
+
 def bind_transient_workspace(reservation: dict, storage: Path, *, upstream_session_id: str | None = None) -> dict:
     """在一次性账号目录内建立可由原启动器核对的绑定。
     @param reservation 已认领的独立判定预留。@param storage 本轮独占的空目录。@return 固定启动位置。
@@ -124,7 +134,7 @@ def bind_transient_workspace(reservation: dict, storage: Path, *, upstream_sessi
     atomic_json(binding, {"session_key": key, "client_path": None, "native_session_id": native_id})
     launch = {"version": 1, "work_dir": str(work), "binding_file": str(binding), "native_session_id": native_id}
     if upstream_session_id is not None:
-        if str(UUID(upstream_session_id)) != upstream_session_id:
+        if not _session_uuid(upstream_session_id):
             raise ValueError("临时会话的上游 UUID 无效")
         atomic_json(binding.with_suffix(".pool.json"), {"version": 1, "native_session_id": native_id,
             "upstream_session_id": upstream_session_id, "history_session_ids": [native_id, upstream_session_id]})
@@ -153,15 +163,20 @@ def _pool_record(stack: ExitStack, binding: Path, native_id: str) -> dict:
     except FileNotFoundError:
         return {"upstream_session_id": None, "history_session_ids": [native_id]}
     if (not isinstance(record, dict)
-            or record.keys() != {"version", "native_session_id", "upstream_session_id", "history_session_ids"}
+            or not {"version", "native_session_id", "upstream_session_id", "history_session_ids"}.issubset(record)
             or type(record["version"]) is not int or record["version"] != 1
-            or record["native_session_id"] != native_id
+            or not _session_uuid(record["native_session_id"])
+            or record["native_session_id"].lower() != native_id.lower()
             or not isinstance(record["history_session_ids"], list)):
         raise ValueError("V2 上游会话绑定无效")
     ids = record["history_session_ids"]
     upstream = record["upstream_session_id"]
-    if (native_id not in ids or any(not isinstance(value, str) or str(UUID(value)) != value for value in ids)
-            or upstream is not None and (not isinstance(upstream, str) or upstream not in ids)):
+    if any(not _session_uuid(value) for value in ids):
+        raise ValueError("V2 上游会话绑定与私有历史不符")
+    history_ids = {value.lower() for value in ids}
+    if (native_id.lower() not in history_ids
+            or upstream is not None and (not _session_uuid(upstream)
+                                         or upstream.lower() not in history_ids)):
         raise ValueError("V2 上游会话绑定与私有历史不符")
     return record
 
@@ -191,7 +206,7 @@ def read_bound_history(
             fields = _binding_path(reservation, storage)
             native_id, work = _read_binding(stack, *fields)
             pool = _pool_record(stack, fields[-1], native_id)
-            history_ids = pool["history_session_ids"]
+            history_ids = {value.lower() for value in pool["history_session_ids"]}
             config = storage / "tui-sessions" / native_id / "home" / ".claude"
             project = _owned_dir(stack, _project_history_dir(config, work))
             names = set(os.listdir(project))
@@ -201,16 +216,16 @@ def read_bound_history(
                 if candidate == name:
                     continue
                 try:
-                    archived = re.fullmatch(r"pool-([0-9a-f-]{36})-([0-9a-f-]{36})", candidate)
+                    archived = re.fullmatch(r"pool-([0-9a-fA-F-]{36})-([0-9a-fA-F-]{36})", candidate)
                     runtime_id = archived[1] if archived is not None else candidate
-                    if (str(UUID(runtime_id)) != runtime_id
-                            or archived is not None and (runtime_id not in history_ids
-                                                         or str(UUID(archived[2])) != archived[2])):
+                    if (not _session_uuid(runtime_id)
+                            or archived is not None and (runtime_id.lower() not in history_ids
+                                                         or not _session_uuid(archived[2]))):
                         continue
                     with _owned_file(project, name) as stream:
                         rows = _main_history(stream, work, runtime_id)
                         first = next(rows)
-                        if archived is None and candidate not in history_ids:
+                        if archived is None and candidate.lower() not in history_ids:
                             boundary = first.get(IMPORT_BOUNDARY)
                             if not isinstance(boundary, str) or not re.fullmatch(r"[0-9a-f]{64}", boundary):
                                 continue
@@ -280,7 +295,7 @@ def publish_workspace_history(
     """
     # 回滚到旧会话内核时，宿主仍从可信绑定施加运行 ID，旧导入函数继续使用原签名。
     fixed_session = fixed_session or _FIXED_SESSION.get() == native_id
-    if str(UUID(native_id)) != native_id or not fixed_session and UUID(native_id).version != 4:
+    if not _session_uuid(native_id) or not fixed_session and UUID(native_id).version != 4:
         raise ValueError("冷导入需要已绑定的原生会话 UUID")
     project = _project_history_dir(config, work)
     private_directory(project.parent)
@@ -399,8 +414,12 @@ def launch_workspace_cli(
             pool = {**pool, "upstream_session_id": None}
             atomic_json(path.with_suffix(".pool.json"), pool)
             upstream = None
-        if "upstream_session_id" in launch and launch["upstream_session_id"] != upstream:
-            raise ValueError("V2 提交上游身份与持久绑定不符")
+        if "upstream_session_id" in launch:
+            submitted = launch["upstream_session_id"]
+            if ((submitted is None) != (upstream is None)
+                    or submitted is not None and (not _session_uuid(submitted)
+                                                   or submitted.lower() != upstream.lower())):
+                raise ValueError("V2 提交上游身份与持久绑定不符")
         if upstream is not None:
             native_id = upstream
         replay = None
@@ -414,10 +433,12 @@ def launch_workspace_cli(
                 native_id, replay = selected.native_id, selected.path
             else:
                 native_id = selected
-            if str(UUID(native_id)) != native_id or upstream is None and UUID(native_id).version != 4:
+            if not _session_uuid(native_id) or upstream is None and UUID(native_id).version != 4:
                 raise ValueError("V2 导入历史未返回原生会话 UUID")
-            if upstream is not None and native_id != upstream:
-                raise ValueError("V2 导入历史改变了已固定的上游身份")
+            if upstream is not None:
+                if native_id.lower() != upstream.lower():
+                    raise ValueError("V2 导入历史改变了已固定的上游身份")
+                native_id = upstream
             if resume is None:
                 resume = True
         session_args = ["--session-id", native_id]

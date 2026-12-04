@@ -6,12 +6,13 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{Identity, submission_log};
 use crate::error::AppError;
+use crate::service::runtime_transport::tui_session_uuid;
 
 /// 首次提交前的目录线索。取消预留时随连接释放。
 pub(super) struct Candidate {
@@ -32,16 +33,13 @@ struct Binding {
 
 /// 上游 ID 单独保存，原工作区记录继续兼容旧发送器的严格解析。
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 struct PoolBinding {
     version: u32,
     native_session_id: String,
     upstream_session_id: Option<String>,
     history_session_ids: Vec<String>,
-}
-
-fn canonical_uuid(value: &str) -> bool {
-    Uuid::parse_str(value).is_ok_and(|id| id.to_string() == value)
+    #[serde(flatten)]
+    extensions: Map<String, Value>,
 }
 
 fn pool_binding(
@@ -61,15 +59,17 @@ fn pool_binding(
             let record: PoolBinding =
                 serde_json::from_reader(BufReader::new(file)).map_err(|_| super::unavailable())?;
             if record.version != 1
-                || record.native_session_id != binding.native_session_id
+                || !record
+                    .native_session_id
+                    .eq_ignore_ascii_case(&binding.native_session_id)
                 || record
                     .upstream_session_id
                     .as_deref()
-                    .is_some_and(|id| !canonical_uuid(id))
+                    .is_some_and(|id| !tui_session_uuid(id))
                 || record
                     .history_session_ids
                     .iter()
-                    .any(|id| !canonical_uuid(id))
+                    .any(|id| !tui_session_uuid(id))
             {
                 return Err(super::unavailable());
             }
@@ -84,24 +84,41 @@ fn pool_binding(
                 native_session_id: binding.native_session_id.clone(),
                 upstream_session_id: None,
                 history_session_ids: vec![binding.native_session_id.clone()],
+                extensions: Map::new(),
             }
         }
         Err(_) => return Err(super::unavailable()),
     };
     if !new_turn {
-        if target.is_some() && target != record.upstream_session_id.as_deref() {
+        if target.is_some_and(|target| {
+            !record
+                .upstream_session_id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(target))
+        }) {
             return Err(AppError::ServiceUnavailable(
                 "V2 上游绑定与原进程不符".into(),
             ));
         }
         return Ok(record.upstream_session_id);
     }
-    if target.is_some_and(|id| !canonical_uuid(id)) {
+    if target.is_some_and(|id| !tui_session_uuid(id)) {
         return Err(super::invalid_identity());
     }
-    record.upstream_session_id = target.map(str::to_owned);
-    if let Some(id) = target
-        && !record.history_session_ids.iter().any(|old| old == id)
+    // 相同 UUID 的写法差异不改变已落盘的运行 ID，保证旧历史文件仍按原名称恢复。
+    record.upstream_session_id = target.map(|id| {
+        record
+            .upstream_session_id
+            .as_deref()
+            .filter(|old| old.eq_ignore_ascii_case(id))
+            .unwrap_or(id)
+            .to_owned()
+    });
+    if let Some(id) = record.upstream_session_id.as_deref()
+        && !record
+            .history_session_ids
+            .iter()
+            .any(|old| old.eq_ignore_ascii_case(id))
     {
         record.history_session_ids.push(id.to_owned());
     }
@@ -393,6 +410,50 @@ impl Candidate {
 mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
+
+    /// 大写旧绑定及扩展字段继续可读，同值大小写续轮保留原运行 ID。@return 无。
+    #[test]
+    fn pooled_binding_accepts_uuid_case_and_preserves_extensions() {
+        let root = std::env::temp_dir().join(format!("pooled-case-{}", Uuid::new_v4()));
+        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let who = turn(1, &Uuid::new_v4().to_string());
+        let target = "AB12CD34-EF56-4789-8ABC-0123DEF45678";
+        let bind = |new, id: &str| {
+            Candidate::from_request(br#"{"messages":[]}"#, new, None)
+                .unwrap()
+                .with_pool_admission(new)
+                .bind_upstream(&root, &who, Some(id))
+        };
+        let original = bind(true, target).unwrap();
+        let side =
+            Path::new(original["binding_file"].as_str().unwrap()).with_extension("pool.json");
+        let mut record: Value = serde_json::from_slice(&fs::read(&side).unwrap()).unwrap();
+        record["future"] = json!({"nested": [1, {"enabled": true}], "label": "扩展元数据"});
+        record["native_session_id"] = json!(
+            record["native_session_id"]
+                .as_str()
+                .unwrap()
+                .to_ascii_uppercase()
+        );
+        fs::write(&side, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert_eq!(bind(false, &target.to_ascii_lowercase()).unwrap(), original);
+        assert_eq!(bind(true, &target.to_ascii_lowercase()).unwrap(), original);
+        let saved: Value = serde_json::from_slice(&fs::read(&side).unwrap()).unwrap();
+        assert_eq!(saved["future"], record["future"]);
+        assert_eq!(saved["upstream_session_id"], target);
+        assert_eq!(saved["history_session_ids"].as_array().unwrap().len(), 2);
+        assert!(bind(false, &Uuid::new_v4().to_string()).is_err());
+        for (field, value) in [
+            ("version", json!(2)),
+            ("native_session_id", json!(Uuid::new_v4().to_string())),
+        ] {
+            let mut invalid = saved.clone();
+            invalid[field] = value;
+            fs::write(&side, serde_json::to_vec(&invalid).unwrap()).unwrap();
+            assert!(bind(false, target).is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     /// 多个聊天共享上游 ID 时保留不同存储与旧记录格式，续轮拒绝更换 ID。@return 无。
     #[test]

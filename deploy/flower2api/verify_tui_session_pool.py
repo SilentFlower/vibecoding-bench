@@ -30,15 +30,18 @@ from verify_tui_http_handoff import message_sse
 class PoolProof:
     """维护合成聊天、实际模型收件与工具等待屏障。"""
 
-    def __init__(self, directory: Path, version: str, restart: bool):
+    def __init__(self, directory: Path, version: str, restart: bool, uppercase: bool = False):
         """创建一次验收。@param directory 私有临时目录。@param version 内层版本。
-        @param restart 是否在工具等待期间重启发送器。@return 无。
+        @param restart 是否在工具等待期间重启发送器。@param uppercase 是否使用大写入站 UUID。@return 无。
         """
         self.directory, self.version, self.restart = directory, version, restart
         self.nonce = uuid4().hex
         self.labels = ("warm0", "warm1", "warm2", "warm3", "A", "B", "warm4", "warm5")
         self.homes = {label: directory / label for label in self.labels}
         self.sessions = {label: str(uuid4()) for label in self.labels}
+        self.uppercase = uppercase
+        if uppercase:
+            self.sessions = {label: value.upper() for label, value in self.sessions.items()}
         self.received = []
         self.headers = []
         self.lock = Lock()
@@ -194,6 +197,8 @@ class PoolProof:
             for label in ("A", "B"):
                 while True:
                     candidate = str(uuid4())
+                    if self.uppercase:
+                        candidate = candidate.upper()
                     slot = (int.from_bytes(sha256(candidate.encode()).digest()[:4], "big") & 0x7fffffff) % 4
                     if slot == 0:
                         self.sessions[label] = candidate
@@ -223,6 +228,8 @@ class PoolProof:
                 cli(label, resume=True)
         initial = {row["upstream"] for row in self.received}
         assert len(initial) <= 4 and len(self.headers) == len(self.received), (len(initial), len(self.headers), len(self.received))
+        if self.uppercase:
+            assert initial.issubset(set(self.sessions.values())) and all(value == value.upper() for value in initial)
         targets = {}
         for label in self.labels:
             rows = [row for row in self.received if row["label"] == label]
@@ -241,7 +248,7 @@ class PoolProof:
                 "model_posts": len(self.received), "isolated_histories": True, "shared_target_pair": True,
                 "tool_wait_cross_ttl": True, "agent_wait_cross_ttl": True, "unique_tool_executions": 4,
                 "restart_during_wait": self.restart, "cli_version": self.version,
-                "native_header_metadata_match": True}
+                "native_header_metadata_match": True, "uppercase_sessions": self.uppercase}
 
 
 def main():
@@ -251,6 +258,7 @@ def main():
     parser.add_argument("--sender", type=Path, required=True)
     parser.add_argument("--inner-cli-version", choices=tuple(core.PROGRAMS), default="2.1.293")
     parser.add_argument("--restart-sender", action="store_true")
+    parser.add_argument("--uppercase-sessions", action="store_true")
     args = parser.parse_args()
     assert Path("/.dockerenv").is_file() and {name for _, name in if_nameindex()} == {"lo"}
     fixture.install_source(trace_startup=True)
@@ -266,7 +274,7 @@ def main():
         assert digests[relative] == sha256((fixture.ROOT / relative).read_bytes()).hexdigest()
     with TemporaryDirectory() as folder:
         temporary = Path(folder)
-        proof = PoolProof(temporary, args.inner_cli_version, args.restart_sender)
+        proof = PoolProof(temporary, args.inner_cli_version, args.restart_sender, args.uppercase_sessions)
         with patch.multiple(fixture, STOCK_POLICIES=("append",), stock_model_reply=proof.reply,
                             verify_stock_client=proof.check, QuietHandler=proof.observe_model(),
                             observe_stock_delivery=stock.observe_stock_proxy):
