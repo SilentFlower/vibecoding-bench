@@ -1,0 +1,41 @@
+{
+  "id": "agy-1520-request-compatibility",
+  "name": "agy-1520-request-compatibility",
+  "title": "修复 AGY 1.5.20 两个内核的请求兼容与参数交付",
+  "description": "基于两版 79 项对照与真实网关和监督器证据，修复普通正文、冷历史、生成默认值、命名附件、工具声明及参数交付。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "gateway",
+  "priority": "P1",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-12-04",
+  "completedAt": "2026-12-04",
+  "closeout": {
+    "status": "closed",
+    "closedAt": "2026-12-04T06:43:12Z",
+    "blockers": []
+  },
+  "branch": "fix/agy-1520-request-compatibility",
+  "base_branch": "flower2api",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {},
+  "progress": {
+    "completedSteps": [
+      "修复并验证 AGY 1.5.20 V1、V2 的本地输入兼容与会话续接",
+      "核验 Gemini、Messages 的普通和流式入口，重建双核登记包并验证切换回退"
+    ],
+    "partialStep": null,
+    "nextStep": "任务完成",
+    "notes": "修复前后逐项实测见 research/after.md。",
+    "updatedAt": "2026-12-04T06:43:12Z"
+  }
+}
