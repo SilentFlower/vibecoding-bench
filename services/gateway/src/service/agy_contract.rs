@@ -68,7 +68,7 @@ pub struct AgySystemPromptPolicy {
     /// 网关已省略自定义系统段时，用于核对空段回执。跨进程只传原有协议字段。
     #[serde(default, skip_serializing)]
     pub use_native_defaults: bool,
-    /// 普通 Messages 用户段的受信位置。未选择时沿独立系统段。
+    /// 普通用户段的受信位置。未选择时沿独立系统段。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_reminder_index: Option<usize>,
 }
