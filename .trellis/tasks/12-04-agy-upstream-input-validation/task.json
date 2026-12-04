@@ -1,0 +1,41 @@
+{
+  "id": "agy-upstream-input-validation",
+  "name": "agy-upstream-input-validation",
+  "title": "AGY 双核按实际传输能力交付请求并保留上游拒绝",
+  "description": "",
+  "status": "in_progress",
+  "dev_type": null,
+  "scope": null,
+  "package": "platform",
+  "priority": "P2",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-12-04",
+  "completedAt": null,
+  "closeout": {
+    "status": "pending",
+    "closedAt": null,
+    "blockers": []
+  },
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {},
+  "progress": {
+    "completedSteps": [
+      "双核输入兼容和上游错误投影已合入 flower2api",
+      "US 账号 14 的 V2 已热更，通过正式 Gemini 请求验收"
+    ],
+    "partialStep": "CHK-001：V1 新参数组合已验至原生消息和 MCP 工具声明，模型侧回执待补",
+    "nextStep": "补验 V1 模型侧回执；在配套网关上线后核对公开 400 字段",
+    "notes": "用户确认合入并保留 V1 待验事项。",
+    "updatedAt": "2026-12-04T08:02:54Z"
+  }
+}
