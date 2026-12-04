@@ -48,3 +48,28 @@
 - 编排完整测试执行 2357 项：2344 项通过，12 项跳过，1 项失败。失败为 `test_main.ClaudeCodeVersionTests.test_capture_webui_exposes_independent_effort_selector_and_details`，断言旧抓包 CSS 文本。固定基线相同的测试、HTML、JS 和 CSS 四份原始文件重新执行，复现同一失败。当前 V2 改动范围的最后状态由上方 63 项与兼容专项覆盖。
 - `cargo fmt --check` 在固定基线有 334 个差异段，当前为 321 个。逐段比较实际删除/新增文本，当前 321 段全部存在于基线；本任务新增区段的格式差异为 0。全仓格式命令仍返回 1。
 - 真实生产流量、缓存命中及上线后的管理计数采样按 `../rollout.md` 由部署阶段执行。
+
+## 本轮兼容修复验证
+
+本轮从原功能分支的 `48386cdf84f790932cec307d5aa4663e0f410091` 接续。以下命令均在 `/root/project/flower2api-v2-upstream-session-pool` 执行。
+
+- UUID：网关、prepare 响应与发送器共用 36 位连字符 UUID 校验，接受十六进制大小写。Rust/Python 持久记录和热续轮按 UUID 等值核对，实际 CLI 采用已有运行 ID 的原写法。原入站身份、私有目录和回执归属保持原作用域。
+- 扩展字段：Rust 用扁平映射保存无关字段，Python 保留完整记录。新测试覆盖嵌套扩展的读取与写回、大写旧记录、错误版本、错误私有归属和错误绑定。
+- 关闭路径：在 `pool.begin()` 和账号锁之前检查 `size<=0 && bound=None`。新测试在单连接被事务占用和数据库池已关闭时均直接返回；大写的旧工具及子代理绑定在关闭、跨 TTL 后保持原 ID。
+- Git 范围：上次即时脚本的核验由 `research/scoped_git_check.py` 承接。只核对本次文件及实际 commit 文件集，逐项保护原有范围外暂存内容。无关 staged/unstaged/untracked 及后来新增的其他暂存项均可共存。Git 写入继续由精确计划确认门禁授权。
+
+| 验证 | 实际结果 | 证据 |
+| --- | --- | --- |
+| Rust 完整 `cargo test --locked --manifest-path services/gateway/Cargo.toml --no-fail-fast -- --test-threads=8` | 返回 0；790 个库单测和 107 个集成测试通过，23 项按原夹具条件跳过 | `/tmp/v2-pool-repair-rust-status.json`、`/tmp/v2-pool-repair-rust-all.log` |
+| 发送器旧记录大小写互换补测 `cargo test --locked --manifest-path services/gateway/Cargo.toml --lib upstream_session_mapping_requires_same_reserved_source -- --test-threads=1` | 1 项通过；协议 2 同时覆盖旧小写/新大写与旧大写/新小写，控制帧保留持久写法 | `/tmp/v2-pool-repair-sender-case.log` |
+| 账号 `PYTHONPATH=services/orchestrator:images/account python3 -m unittest discover -s images/account -p 'test_tui_*.py'` | 288 项通过 | `/tmp/v2-pool-repair-account-all.log` |
+| 编排 TUI `PYTHONPATH=services/orchestrator:deploy/flower2api /root/project/vibecoding-bench/.venv/bin/python -m unittest discover -s services/orchestrator -p 'test_tui_*.py'` | 65 项通过 | `/tmp/v2-pool-repair-orchestrator-tui.log` |
+| 兼容专项 `python -m unittest services.orchestrator.test_tui_workspace_launch images.account.test_tui_source images.account.test_tui_sender_launch` | 51 项通过，包含在上述覆盖中 | `/tmp/v2-pool-repair-python-focused.log` |
+| 独立临时 Git 仓库 `python3 -m unittest discover -s .trellis/tasks/12-04-claude-v2-upstream-session-pool/research -p 'test_scoped_git_check.py'` | 4 项通过；覆盖共存、后来新增暂存、实际提交越界及原暂存内容保护 | `/tmp/v2-pool-repair-git-tests.log` |
+| 真实 CLI 2.1.293、2.1.321，`verify_tui_session_pool.py --restart-sender --uppercase-sessions` | 每版 8 个聊天、18 笔模型请求、4 个上游 ID；工具和子代理分别跨 TTL、反序交回、发送器重启、独立历史及 4 次工具单次执行均通过 | `repair-native-293.json`、`repair-native-321.json` |
+
+两份原生报告中的 Python 源码摘要与最终源码一致，网关/发送器摘要与实际 Bookworm 验收二进制一致。Rust 完整测试之后只补充发送器测试并调整测试导入格式，相关补测通过。
+
+两版最终容器的 Docker `die` 事件均为 `exitCode=0`。原窗口存在其他任务工作区改动时，使用同一只读核验工具检查本任务 PRD 的指定范围返回 `verified=true`。
+
+`py_compile` 与指定范围 `git diff --check` 通过。全仓 Rust 格式命令仍返回 1；相对功能分支原状态的 321 个继承差异，本轮新增差异为 0。原编排全仓 CSS 失败的独立复现见上节，本轮 TUI 回归为 65 项通过。原 PostgreSQL SQL、迁移与绑定作用域保持原合同，复用上节隔离 PostgreSQL 的原子分配验收；关闭快速返回在数据库操作之前生效。

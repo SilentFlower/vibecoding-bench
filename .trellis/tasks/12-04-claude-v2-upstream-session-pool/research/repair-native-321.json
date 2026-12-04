@@ -1,0 +1,26 @@
+{
+  "pool_capacity": 4,
+  "real_chats": 8,
+  "upstream_ids": 4,
+  "model_posts": 18,
+  "isolated_histories": true,
+  "shared_target_pair": true,
+  "tool_wait_cross_ttl": true,
+  "agent_wait_cross_ttl": true,
+  "unique_tool_executions": 4,
+  "restart_during_wait": true,
+  "cli_version": "2.1.321",
+  "native_header_metadata_match": true,
+  "uppercase_sessions": true,
+  "source_sha256": {
+    "images/account/tui_source.py": "1287c1e36f79ab6d502429c16c417fdeba074b988f2cc056d0a2c07854ca04c7",
+    "images/account/tui_session.py": "be71d5f95debb2dca02ea48662e2dc53c38bf708b2c1101c3f0bfb75b84544d4",
+    "images/account/tui_sender_launch.py": "66e9773c1538eb4d85a2408d20fe10777184285f15f8196cb076d002e32bd48c",
+    "images/account/tui_cold_history.py": "a25ba3480ded772daec60c3352b565ceb391b27665987286845e60a7bf1889f3",
+    "services/orchestrator/tui_workspace_launch.py": "b06c491e5d4d9b7d4d401ab722ee90eb228b6bf09b45eac1a52e8aba71fa5064"
+  },
+  "binary_sha256": {
+    "gateway": "28982fb5867bc4dbe8d8b292430a08f0107948e210f40d76a37562e2c9a34205",
+    "sender": "0dc5ae355c3ff3b2a31b591b63c85431fec5e0df62043fb0bfb4032db4920848"
+  }
+}
