@@ -2978,6 +2978,8 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 原工具组等待期间，受信管理入口 `POST /admin/accounts/{id}/oauth-credentials/resolve` 可用 `force_refresh: true` 验证原账号刷新通道。合法回执保留原工具归属和原轮输入，实际模型续轮按同一账号已落库的新 AT 重新解析。原进程内续轮和原进程丢失后的磁盘恢复均适用完整 OAuth 文件协议。模型请求调试快照保留正文摘要与会话归属，凭据值须脱敏。
 - 受管模型的 HTTP 429 在公开 Messages 保留状态、错误正文和有效 `Retry-After`。诊断以同一预留记录一次确认的模型响应及 `upstream_rejected / upstream_headers`。受管模型的 200 和真实 429 都可从完整响应额度头被动更新原账号对应窗口，比例换算为百分比，缺省窗口保留已记录值。账本和工作区的本地拒绝各沿原阶段记录。
 - 现行账号发送路径的首帧前 HTTP 模型错误保留既有状态、类型和消息。完整的上游 Messages 错误信封可保留顶层 `request_id` 和 `error.details.error_code`。请求 ID 沿现有关联格式 `req_` 加 ASCII 字母数字，总长至多 128。结构化错误码接受非空 ASCII 字母、数字或下划线；其它详情字段继续过滤。返回的 JSON 请求 ID 属于上游，`X-CC2API-Request-Id` 仍属于公开网关。格式错误、截断及本地拒绝继续使用已有错误信封。用 `verify_tui_http_error_contract.py --path account --error-metadata valid|invalid` 在公开 JSON 和 SSE 首帧前验证模型一次投递、绑定预留及错误字段。[Claude API 错误合同](https://platform.claude.com/docs/en/api/errors#request-id)
+- Claude V2 受管直发收到 4xx 或 5xx 时，按当前预留、模型步骤和进程核对响应。首帧前交付实际 HTTP 状态，已经打开的流交付终止错误事件。合法的模型 `request-id` 在开流前的错误 JSON、HTTP 头和尝试诊断中一致。标准 JSON 错误仅旁读 16 KiB、最多 300 毫秒，公开说明使用固定类别及可识别的参数位置。停滞、越界、错配或缺失正文时保留已确定的状态与受信响应头编号。
+- 账号内核 worker 使用无缓冲 Unix 套接字。每个控制帧、长度字段和载荷均须完整写出，才可读取对端的下一项决定。`test_unbuffered_worker_writes_complete_large_frame_before_reading_decision` 用受限套接字缓冲验证短写。`verify_tui_terminal_error.py` 用真实发送器和网关验证首轮、原工具续轮、大入参和停滞正文。
 - 账户、会话、模型、替代的调用方参数或连接归属变更均沿原预留和回执门槛处理。冷导入只协商当前支持的普通输入形状。其他形状继续沿该发行既有入口合同。
 
 ### 4. Validation & Error Matrix

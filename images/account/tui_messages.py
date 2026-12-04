@@ -156,12 +156,12 @@ class ModelResponseError(RuntimeError):
 
     def __init__(
         self, status, raw, *, source=None, retry_after=None, quota_headers=None,
-        complete=False, before_send=False,
+        complete=False, before_send=False, upstream_request_id=None,
     ):
         """过滤错误扩展并保存私有观察。@param status 模型 HTTP 状态。@param raw 上游错误正文。
         @param source 受信传输归属。@param retry_after 已核验的退避秒数。
         @param quota_headers 已提取的受管模型额度头。@param complete 提供方确认错误正文完整。
-        @param before_send 账号发送器确认未提交模型。@return 无。
+        @param before_send 账号发送器确认未提交模型。@param upstream_request_id 已核对的受管响应头请求号。@return 无。
         """
         self.status = status if 400 <= status < 600 else 502
         self.source = source
@@ -194,6 +194,9 @@ class ModelResponseError(RuntimeError):
             code = details.get("error_code") if isinstance(details, dict) else None
             if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_]+", code):
                 error["details"] = {"error_code": code}
+        if (source == "managed_oauth_http" and isinstance(upstream_request_id, str)
+                and re.fullmatch(r"req_[A-Za-z0-9]{1,124}", upstream_request_id)):
+            envelope["request_id"] = upstream_request_id
         self.body = encode(envelope)
         if not isinstance(data, dict):
             data = value if isinstance(value, dict) and value.get("type") == "error" else {}

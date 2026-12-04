@@ -542,6 +542,33 @@ class DirectModelTests(TestCase):
         error, = self.actor.abort.call_args.args
         self.assertEqual(error.quota_headers, self.claim.quota_headers)
 
+    def test_model_error_is_bound_to_process_step_and_request_id(self):
+        """核对脱敏字段、空错误体及与当前步骤无关的旧回执。@return 无。"""
+        for case in ('match', 'stale_pid', 'stale_id', 'stale_status', 'missing', 'invalid_id'):
+            with self.subTest(case=case), TemporaryDirectory() as folder:
+                self.setUp()
+                self.direct.opening_path = Path(folder) / 'flower-agent-opening.json'
+                self.direct.started.set()
+                ticket = self.direct.permit(self.offer)['ticket']
+                record = {'pid': 123, 'request': 'req_Example', 'status': 400, 'type': 'invalid_request_error',
+                          'reason': 'tool_pair', 'field': 'messages.1.content.0', 'private': 'synthetic-secret'}
+                record.update({'stale_pid': {'pid': 124}, 'stale_id': {'request': 'req_Old'},
+                               'stale_status': {'status': 429}}.get(case, {}))
+                path = Path(folder) / 'flower-model-error.json'
+                if case != 'missing':
+                    path.write_text(json.dumps(record))
+                    path.chmod(0o600)
+                rid = 'invalid id' if case == 'invalid_id' else 'req_Example'
+                self.direct.response({'ticket': ticket, 'status': 400, 'requestId': rid})
+                (error,) = self.actor.abort.call_args.args
+                body = json.loads(error.body)
+                self.assertEqual(error.status, 400)
+                self.assertEqual(body.get('request_id'), None if case == 'invalid_id' else rid)
+                self.assertEqual(body['error']['type'], 'invalid_request_error' if case == 'match' else 'api_error')
+                if case == 'match':
+                    self.assertEqual(body['error']['message'], 'messages.1.content.0：工具调用与工具结果不匹配')
+                self.assertNotIn(b'synthetic-secret', error.private_body)
+
     def _text(self, value):
         self.direct.observe({**self.scope, 'chunk': {'kind': 'text', 'index': 0, 'text': value}})
 

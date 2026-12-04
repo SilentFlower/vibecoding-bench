@@ -33,6 +33,22 @@ _HOP_HEADERS = {'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authori
                 'te', 'trailer', 'transfer-encoding', 'upgrade'}
 
 
+_ERROR_TYPES = {
+    'invalid_request_error': '上游拒绝了请求参数', 'authentication_error': '上游认证失败',
+    'permission_error': '上游拒绝访问', 'not_found_error': '上游资源不存在',
+    'request_too_large': '请求超过上游大小限制', 'rate_limit_error': '上游请求受到限流',
+    'overloaded_error': '上游服务过载', 'billing_error': '上游报告计费错误',
+    'timeout_error': '上游处理超时', 'gateway_timeout': '上游网关超时',
+    'api_error': '上游服务返回错误',
+}
+
+_ERROR_REASONS = {
+    'signature': '内容块签名校验失败', 'tool_pair': '工具调用与工具结果不匹配',
+    'context_length': '输入超过模型上下文长度', 'token_limit': 'max_tokens 超出允许范围',
+    'schema': 'JSON 或 schema 格式无效', 'required': '缺少必填字段',
+}
+
+
 class DirectRejected(ValueError):
     """迟到或重复的许可不改变已经认领的模型结果。"""
 
@@ -212,22 +228,53 @@ class DirectModel:
         data = self.web_search_reply
         return self._record_usage(data), data.get("search") if data is not None else None
 
-    def _signature_error(self, request_id, quota_headers):
+    def _take_error_record(self, name, request_id):
         if not self.read_opening or not request_id or self.actor.process is None:
             return None
         try:
             with ExitStack() as stack:
                 directory = _owned_dir(stack, self.opening_path.parent)
-                with _owned_file(directory, 'flower-signature-error.json') as stream:
+                with _owned_file(directory, name) as stream:
                     record = json.loads(stream.read(32769))
-                os.unlink('flower-signature-error.json', dir_fd=directory)
+                os.unlink(name, dir_fd=directory)
             if record['pid'] == self.actor.process.pid and record['request'] == request_id:
-                return ModelResponseError(400, encode({'type': 'error', 'error': record['error'],
-                    'request_id': request_id}), source='managed_oauth_http', complete=True,
-                    quota_headers=quota_headers)
+                return record
         except (OSError, ValueError, TypeError, KeyError):
             pass
         return None
+
+    def _signature_error(self, request_id, quota_headers):
+        record = self._take_error_record('flower-signature-error.json', request_id)
+        if record and isinstance(record.get('error'), dict):
+            return ModelResponseError(400, encode({'type': 'error', 'error': record['error'],
+                'request_id': request_id}), source='managed_oauth_http', complete=True,
+                quota_headers=quota_headers)
+        return None
+
+    def _model_error(self, status, request_id, quota_headers):
+        record = self._take_error_record('flower-model-error.json', request_id)
+        raw = b''
+        if record and record.get('status') == status:
+            # 仅消费固定分类与结构位置。用户正文、工具参数及凭据可能出现在上游的自由文本里。
+            error_type = record.get('type')
+            if not isinstance(error_type, str) or error_type not in _ERROR_TYPES:
+                error_type = 'api_error'
+            reason = record.get('reason')
+            message = _ERROR_REASONS.get(reason) if isinstance(reason, str) else None
+            message = message or _ERROR_TYPES[error_type]
+            field = record.get('field')
+            if isinstance(field, str) and re.fullmatch(
+                    r'(?:messages|tools|system|tool_choice|thinking|output_config|max_tokens|model|metadata|temperature|cache_control)'
+                    r'(?:\.(?:[0-9]{1,7}|content|tool_use_id|input_schema|type|name|signature)|\[[0-9]{1,7}\])*', field):
+                message = f'{field}：{message}'
+            error = {'type': error_type, 'message': message}
+            policy = record.get('policy')
+            if policy in ('content_policy', 'content_filter', 'content_filter_refusal', 'cyber_policy',
+                          'moderation_blocked', 'safety_violation', 'usage_policy', 'reasoning_extraction'):
+                error.update(code=policy, message='上游按内容政策拒绝了请求')
+            raw = encode({'type': 'error', 'error': error})
+        return ModelResponseError(status, raw, source='managed_oauth_http', upstream_request_id=request_id,
+                                  quota_headers=quota_headers)
 
     def thinking_progress(self, index, ordinal):
         """读取本次响应、同一块同一分片的上游进度。@return 供应商计数及可选显示方式。"""
@@ -456,6 +503,7 @@ class DirectModel:
                     self.opening_path.unlink(missing_ok=True)
                     self.opening_path.with_name('flower-thinking-progress.json').unlink(missing_ok=True)
                     self.opening_path.with_name('flower-signature-error.json').unlink(missing_ok=True)
+                    self.opening_path.with_name('flower-model-error.json').unlink(missing_ok=True)
                     self.opening_path.with_name('flower-interrupted-tool.json').unlink(missing_ok=True)
                     self.opening_path.with_name('flower-tool-progress.json').unlink(missing_ok=True)
                     self.read_opening = True
@@ -685,7 +733,7 @@ class DirectModel:
                 self.request_id = None
                 return {}
             if type(status) is int and 400 <= status < 600:
-                actor.abort(ModelResponseError(status, b'', source='managed_oauth_http', quota_headers=handle.quota_headers))
+                actor.abort(self._model_error(status, request_id, handle.quota_headers))
             elif status == 200 and payload.get('streaming') is True:
                 self.http_ok = True
                 if getattr(handle, 'stream', False) and getattr(actor, 'web_search', None) is None:

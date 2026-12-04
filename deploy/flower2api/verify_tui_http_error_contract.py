@@ -190,6 +190,7 @@ def check(manage, token, identifier, received, sender_status, restart, *, source
         assert public == expected, public
         assert row["diagnostic_context"]["tui_confirmed_model_responses"] == 1, row
     elif candidate:
+        # 这个固定夹具没有模型 request-id 响应头，错误正文中的标识独立于受管步骤。
         assert public == {"type": "error", "error": CANDIDATE_ERROR}, public
         assert row["diagnostic_context"]["tui_confirmed_model_responses"] == 1, row
         assert (row["outcome"], row["error_stage"]) == ("upstream_rejected", "upstream_headers"), row

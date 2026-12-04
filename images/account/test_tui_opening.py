@@ -73,3 +73,43 @@ const cases = {
         self.assertFalse(states["closed"]["legacy"])
         self.assertFalse(states["complete"]["interrupted"])
         self.assertFalse(states["stalled"]["interrupted"])
+
+    def test_error_metadata_is_bounded_redacted_and_bound_to_response(self):
+        """核对错误体停滞、越界、错配及正确错误的脱敏摘要。@return 无。"""
+        script = r"""
+const fs = require('node:fs')
+const Module = require('node:module')
+const assert = require('node:assert/strict')
+const file = process.argv[2], mod = new Module(file, module)
+mod.filename=file
+mod.paths=module.paths
+mod._compile(fs.readFileSync(file,'utf8')+'\nmodule.exports=observeModelError;', file)
+const id='req_Example', path=process.env.CLAUDE_CONFIG_DIR+'/flower-model-error.json'
+const payload={type:'error',request_id:id,error:{type:'invalid_request_error',
+    message:'messages.4.content.0: tool_use without tool_result: private-fixture',details:{secret:'private-fixture'}}}
+;(async()=>{
+  for(const [name,make] of Object.entries({
+    valid:()=>new Response(JSON.stringify(payload),{status:400}),
+    stale:()=>new Response(JSON.stringify({...payload,request_id:'req_Old'}),{status:400}),
+    malformed:()=>new Response('{',{status:400}),
+    excessive:()=>new Response('x'.repeat(17000),{status:400}),
+    stalled:()=>new Response(new ReadableStream({start(c){c.enqueue(Buffer.from('{'))}}),{status:400}),
+  })) {
+    fs.rmSync(path,{force:true})
+    const response=make(), start=Date.now()
+    try {await mod.exports(response,id)} catch(e){if(name!=='malformed') throw e}
+    if(name==='valid') {
+      const body=JSON.parse(fs.readFileSync(path))
+      assert.deepEqual(body,{pid:process.pid,request:id,status:400,type:'invalid_request_error',reason:'tool_pair',field:'messages.4.content.0'})
+      assert.deepEqual(await response.json(),payload)
+    } else assert.ok(!fs.existsSync(path),name)
+    if(name==='stalled') assert.ok(Date.now()-start<2000)
+  }
+  process.exit(0)
+})().catch(e=>{console.error(e);process.exit(1)})
+"""
+        with TemporaryDirectory() as folder:
+            result = run(["node", "-", str(Path(__file__).with_name("tui-mod") / "hooks/opening-usage.cjs")],
+                         input=script, text=True, capture_output=True, timeout=8,
+                         env={**os.environ, "CLAUDE_CONFIG_DIR": folder, "FLOWER_TUI_DIRECT_REQUIRED": "0"})
+        self.assertEqual(result.returncode, 0, result.stderr)

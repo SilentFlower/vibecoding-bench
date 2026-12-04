@@ -11,6 +11,7 @@ from subprocess import run
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
+from types import SimpleNamespace
 import time
 import unittest
 from uuid import uuid4
@@ -310,6 +311,33 @@ class SourceTests(unittest.TestCase):
                 body.extend(stream.read(size))
             return head["status"], json.loads(body)
 
+    def test_unbuffered_worker_writes_complete_large_frame_before_reading_decision(self):
+        """原生进程保持在线时，接收端能读全大帧并立即拒绝恢复。@return 无。"""
+        raw = b"x" * (2 * 1024 * 1024)
+        error = ModelResponseError(400, b'{"type":"error","error":{"type":"invalid_request_error","message":"invalid signature"}}',
+                                   source="managed_oauth_http", complete=True)
+        handle = SimpleNamespace(actor=SimpleNamespace(direct=True), cli_version="2.1.293", capture=None)
+        left, right = socket.socketpair()
+        with left, right, left.makefile("rb") as replies, left.makefile("wb", buffering=0) as out, right.makefile("rb") as frames:
+            left.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
+            right.settimeout(3)
+            results = []
+            def write():
+                results.append(AccountSource._signature_exchange(
+                    self, replies, out, left, handle, time.monotonic() + 5, None, raw, error))
+            worker = Thread(target=write)
+            worker.start()
+            try:
+                header = json.loads(frames.readline())
+                self.assertEqual(frames.read(header["body_len"]), raw)
+                self.assertEqual(frames.read(header["error_len"]), error.signature_evidence)
+                right.sendall(b'{"body_len":0}\n')
+                worker.join(2)
+                self.assertEqual(results, [None])
+            finally:
+                right.shutdown(socket.SHUT_RDWR)
+                worker.join(3)
+
     def test_json_uses_same_single_submission_and_terminal_errors(self):
         """检查非流式 JSON 完整返回、源错误及缺终态时的标准错误信封。@return 无。"""
         opening = b'data: {"type":"message_start","message":{"type":"message","id":"msg_source","content":[],"role":"assistant","usage":{"input_tokens":5}}}\n\n'
@@ -382,6 +410,31 @@ class SourceTests(unittest.TestCase):
             self.assertEqual(json.loads(stream.read(size)), upstream_error)
             self.assertEqual(int.from_bytes(stream.read(4), "big"), 0)
         self.assertEqual(self.driver.submitted, 2)
+
+    def test_confirmed_stream_delivers_sanitized_model_error_after_opening(self):
+        """已交付 200 的流继续交付同次错误和关联号。@return 无。"""
+        refusal = {'type': 'error', 'error': {'type': 'invalid_request_error',
+                                              'message': '上游按内容政策拒绝了请求', 'code': 'content_policy'}}
+        error = ModelResponseError(400, json.dumps(refusal).encode(), source='managed_oauth_http',
+                                   upstream_request_id='req_AfterOpening')
+
+        def events():
+            yield b': ping\n\n'
+            raise error
+
+        self.driver.upstream_sse_opened = True
+        self.driver.frames = events()
+        with self._connect() as (proof, stream):
+            command = self._prepare(proof, stream, b'{}')
+            self.assertEqual(json.loads(stream.readline())['kind'], 'new')
+            self._write(stream, command)
+            self.assertEqual(json.loads(stream.readline())['status'], 200)
+            self.assertEqual(stream.read(int.from_bytes(stream.read(4), 'big')), b': ping\n\n')
+            event = stream.read(int.from_bytes(stream.read(4), 'big'))
+            self.assertEqual(event, b'event: error\ndata: ' + error.body + b'\n\n')
+            self.assertIn(b'req_AfterOpening', event)
+            self.assertNotIn(b'content_policy', event)
+            self.assertEqual(stream.read(4), b'\0' * 4)
 
     def test_private_error_keeps_policy_fields_and_upstream_origin(self):
         """真实模型事件发生于非流式聚合时，只有分类字段穿过私有链路。@return 无。"""

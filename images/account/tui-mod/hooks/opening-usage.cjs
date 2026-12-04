@@ -236,8 +236,36 @@ function opening(body, request, signal, searchTicket) {
   }, { highWaterMark: 0 })
 }
 
-/** 只旁读短小的 Messages 错误，按实际返回的请求 ID 交付签名错误依据。 */
-async function observeSignatureError(response, request) {
+/** 标记可公开的错误原因。自由文本可能包含用户输入，跨进程只传固定类别和字段位置。
+ * @param error 模型返回的标准错误。@return 脱敏摘要。
+ */
+function errorSummary(error) {
+  const types = ['invalid_request_error', 'authentication_error', 'permission_error', 'not_found_error',
+    'request_too_large', 'rate_limit_error', 'api_error', 'overloaded_error', 'billing_error',
+    'timeout_error', 'gateway_timeout']
+  const type = types.includes(error.type) ? error.type : 'api_error'
+  const codes = [error.code, error.upstream_code, error.type]
+  if (codes.includes('authentication_error')) return { type: 'authentication_error' }
+  // 结构化策略拒绝优先于说明中提到的参数错误，与网关对同一标准信封的分类一致。
+  const policy = codes.find(code => ['content_policy', 'content_filter', 'content_filter_refusal',
+    'cyber_policy', 'moderation_blocked', 'safety_violation', 'usage_policy', 'reasoning_extraction'].includes(code))
+  if (policy) return { type, policy }
+  const text = error.message
+  const reasons = [
+    ['signature', /(?:invalid|missing|required|incorrect|mismatch)[^\n]{0,48}signature|signature[^\n]{0,32}(?:invalid|required|mismatch)/i],
+    ['tool_pair', /tool_use[^\n]{0,128}(?:without|followed by|match)[^\n]{0,64}tool_result|unexpected .*tool_use_id|tool_result[^\n]{0,96}(?:correspond|match|without)[^\n]{0,48}tool_use/i],
+    ['context_length', /context (?:window|length).*(?:exceed|too (?:large|long))|(?:prompt|input) is too long|exceeds? the context window/i],
+    ['token_limit', /max_tokens[^\n]{0,64}(?:greater|less|least|most|exceed|must|range)/i],
+    ['schema', /(?:invalid|malformed) (?:json|schema)|(?:input_schema|schema) (?:is invalid|must)/i],
+    ['required', /field (?:is )?required|missing required (?:field|parameter)/i],
+  ]
+  const reason = reasons.find(([, pattern]) => pattern.test(text))?.[0]
+  const field = /^(messages|tools|system|tool_choice|thinking|output_config|max_tokens|model|metadata|temperature|cache_control)(?:(?:\.(?:[0-9]{1,7}|content|tool_use_id|input_schema|type|name|signature))|(?:\[[0-9]{1,7}\]))*(?=\s*:)/.exec(text)?.[0]
+  return { type, reason, field }
+}
+
+/** 在既有时间和字节预算内读取同一响应的错误。@param response 上游响应。@param request 响应头中的请求号。@return 无。 */
+async function observeModelError(response, request) {
   const limit = 16384
   const length = response.headers.get('content-length')
   if (length !== null && (!/^\d+$/.test(length) || Number(length) > limit)) return
@@ -259,9 +287,11 @@ async function observeSignatureError(response, request) {
     // 带拒答内容或其他流信封的消息不能作为单纯的签名错误修复。
     if (data?.stop_reason === 'refusal' || data?.delta?.stop_reason === 'refusal'
         || data?.content_block?.type === 'refusal' || (Array.isArray(data?.content) && data.content.some(b => b?.type === 'refusal'))) return
-    if (data?.type !== 'error' || data.error?.type !== 'invalid_request_error'
-        || typeof data.error.message !== 'string' || !/signature/i.test(data.error.message)
+    if (data?.type !== 'error' || typeof data.error?.type !== 'string' || typeof data.error.message !== 'string'
         || (data.request_id !== undefined && data.request_id !== request)) return
+    store('flower-model-error.json', { pid: process.pid, request, status: response.status,
+      ...errorSummary(data.error) })
+    if (response.status !== 400 || data.error.type !== 'invalid_request_error' || !/signature/i.test(data.error.message)) return
     // 原提供方正文只在当前进程中解码。策略拒绝的判据跟随同一错误传递。
     const {type, message, code, upstream_code, details} = data.error
     store('flower-signature-error.json', { pid: process.pid, request,
@@ -321,9 +351,9 @@ if (NativeSession && process.env.FLOWER_TUI_DIRECT_REQUIRED === '1') {
       const response = await super.fetch(input, init)
       try {
         const id = response.headers.get('request-id')
-        if (model && response.status === 400 && /^req_[A-Za-z0-9]{1,124}$/.test(id ?? '')
+        if (model && response.status >= 400 && response.status < 600 && /^req_[A-Za-z0-9]{1,124}$/.test(id ?? '')
             && /^application\/json\b/i.test(response.headers.get('content-type') ?? '') && response.body) {
-          await observeSignatureError(response, id)
+          await observeModelError(response, id)
         }
         if (model && response.status === 200 && (webSearch || /^req_[A-Za-z0-9]{1,124}$/.test(id ?? ''))
             && /^text\/event-stream\b/i.test(response.headers.get('content-type') ?? '') && response.body) {

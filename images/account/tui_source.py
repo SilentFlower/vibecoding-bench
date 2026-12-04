@@ -86,6 +86,17 @@ def _control(stream):
     return value
 
 
+def _write_all(stream, data):
+    """完整写出一个私有帧或其载荷。@param stream 同一预留的写端。@param data 字节。@return 无。"""
+    # 内核 worker 使用无缓冲 SocketIO，成功的 write 也可能只送达部分字节。
+    remaining = memoryview(data)
+    while remaining:
+        count = stream.write(remaining)
+        if not count:
+            raise OSError("V2 私有帧写入中断")
+        remaining = remaining[count:]
+
+
 def _reply(stream, fields, *, quota_headers=None):
     data = json_bytes(fields)
     if quota_headers:
@@ -99,7 +110,7 @@ def _reply(stream, fields, *, quota_headers=None):
                 data = encoded
             else:
                 del selected[name]
-    stream.write(data + b"\n")
+    _write_all(stream, data + b"\n")
 
 
 def _model_head(handle, status, content_type):
@@ -483,9 +494,9 @@ class AccountSource:
                     # 正常客户端流已发出结束符，私有尾帧由 sender 后台收取。
                     pairs, raw = handle.capture[0] if handle.capture else ([], b"")
                     headers = json_bytes(pairs)
-                    writer.write(struct.pack("!II", len(headers), len(raw)))
-                    writer.write(headers)
-                    writer.write(raw)
+                    _write_all(writer, struct.pack("!II", len(headers), len(raw)))
+                    _write_all(writer, headers)
+                    _write_all(writer, raw)
             finally:
                 if capturing:
                     # 等待工具的进程可继续存活，本轮采集的正文随本次发送释放。
@@ -510,10 +521,10 @@ class AccountSource:
             # 该交互发生在首个业务事件发布前，发送循环此时只等待原进程的事件。
             connection.settimeout(remaining)
             _reply(writer, fields)
-            writer.write(raw)
+            _write_all(writer, raw)
             if error is not None:
-                writer.write(error.signature_evidence)
-                writer.write(pairs)
+                _write_all(writer, error.signature_evidence)
+                _write_all(writer, pairs)
             decision = _control(reader)
             if decision == {"body_len": 0}:
                 return None
@@ -563,6 +574,11 @@ class AccountSource:
             try:
                 for event in events:
                     self._chunks(writer, event)
+            except ModelResponseError as exc:
+                if not getattr(handle, 'upstream_sse_opened', False):
+                    raise
+                # 响应头已交付。模型错误沿同一条流返回公开字段，私有恢复依据留在发送器。
+                self._chunks(writer, b"event: error\ndata: " + exc.body + b"\n\n")
             except (RuntimeError, ValueError, TimeoutError):
                 if not getattr(handle, 'upstream_sse_opened', False):
                     raise
@@ -570,7 +586,7 @@ class AccountSource:
                 failure = json_bytes({"type": "error", "error": {"type": "api_error",
                                       "message": "模型响应流在完成前中断"}})
                 self._chunks(writer, b"event: error\ndata: " + failure + b"\n\n")
-            writer.write(struct.pack("!I", 0))
+            _write_all(writer, struct.pack("!I", 0))
 
     def _message_json(self, writer, events, connection, handle):
         # 只聚合最终模型流。与下游网关已有的 JSON 正常化容量一致。
@@ -618,7 +634,7 @@ class AccountSource:
                     head["retry_after"] = error.retry_after
             _reply(writer, head, quota_headers=error.quota_headers if error else None)
         self._chunks(writer, payload)
-        writer.write(struct.pack("!I", 0))
+        _write_all(writer, struct.pack("!I", 0))
 
     @staticmethod
     def _chunks(stream, data):
@@ -626,7 +642,7 @@ class AccountSource:
             raise ValueError("会话事件不是有效字节")
         for offset in range(0, len(data), CHUNK_LIMIT):
             piece = data[offset:offset + CHUNK_LIMIT]
-            stream.write(struct.pack("!I", len(piece)) + piece)
+            _write_all(stream, struct.pack("!I", len(piece)) + piece)
 
     def close(self):
         """收回该进程持有的会话资源。@return 无。"""

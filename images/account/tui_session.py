@@ -939,6 +939,7 @@ class _Actor:
                             self.process.wait()
                     (plugin / "hooks/binding.js").unlink(missing_ok=True)
                     (home / ".claude/flower-signature-error.json").unlink(missing_ok=True)
+                    (home / ".claude/flower-model-error.json").unlink(missing_ok=True)
                     if self.direct is not None:
                         direct_binding.unlink(missing_ok=True)
                     for _, path in self.startup_failure_paths:

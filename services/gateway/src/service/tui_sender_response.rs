@@ -8,7 +8,7 @@ use std::mem::take;
 use std::ops::Range;
 
 use axum::body::{Body, Bytes, to_bytes};
-use axum::http::{StatusCode, header::CONTENT_TYPE};
+use axum::http::{HeaderValue, StatusCode, header::CONTENT_TYPE};
 use axum::response::{IntoResponse, Response};
 use bytes::Buf;
 use futures_util::{StreamExt, stream::unfold};
@@ -135,6 +135,7 @@ pub(super) async fn project_observed(
         .filter(|_| !matches!(status.as_u16(), 401 | 429))
         .zip(evidence.and_then(session_policy_block::classify));
     let mut public = messages_error(error.as_ref(), error_status);
+    let mut provider_request_id = None;
     if !status.is_success()
         && policy_account.is_some()
         && let Some(source) = error.as_ref().filter(|value| value["type"] == "error")
@@ -144,6 +145,7 @@ pub(super) async fn project_observed(
             .filter(|id| is_anthropic_request_id(id))
         {
             public["request_id"] = json!(request_id);
+            provider_request_id = HeaderValue::from_str(request_id).ok();
         }
         if let Some(code) = source
             .pointer("/error/details/error_code")
@@ -156,6 +158,10 @@ pub(super) async fn project_observed(
         }
     }
     let mut response = (error_status, axum::Json(public)).into_response();
+    // 尝试诊断从标准响应头提取关联号，沿用上面已核对的同一次模型回包。
+    if let Some(request_id) = provider_request_id {
+        response.headers_mut().insert("request-id", request_id);
+    }
     if status == StatusCode::BAD_GATEWAY
         && policy_account.is_some()
         && private_evidence.and_then(|value| value["stop_reason"].as_str()) == Some("refusal")
@@ -805,6 +811,10 @@ data: "usage":{"output_tokens":4,"cache_read_input_tokens":5,"cache_creation_inp
             .await
             .unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                response.headers().get("request-id").and_then(|v| v.to_str().ok()),
+                preserve.then_some(request_id)
+            );
             let body = response.into_body().collect().await.unwrap().to_bytes();
             let public: Value = serde_json::from_slice(&body).unwrap();
             let mut expected = error_body("invalid_request_error", "合成拒绝");
