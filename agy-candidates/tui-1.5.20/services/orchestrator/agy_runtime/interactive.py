@@ -20,11 +20,13 @@ from uuid import UUID, uuid4
 from runtime_files import atomic_json, atomic_text
 
 from .contract import InputError
+from .gemini_contract import transport_body
 from .credentials import TOKEN_PATH, publish_access_document, read_private
 from .headless_search import PERMISSIONS
 from .storage import private_dir
 from . import tui_history
 from .tui_caller_tools import CallerTools, tool_definitions
+from .tui_rejections import STANDARD_FIELD
 from .tui_caller_stdio import SERVER
 
 SOURCE_SHA = 'f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48'
@@ -83,23 +85,26 @@ def editor_prompt(prompt):
 def text_turn(body, *, contents_offset=0, parts_offset=0, current_images=None):
     """解析交替的纯文本历史及新轮。@param body Gemini 正文。@param contents_offset 正文中首轮下标。
     @param parts_offset 拆分旧回填后的当前 Part 起点。@param current_images 可选，本轮验证后的附件列表。@return 新问题与待核对前缀。"""
+    body = transport_body(body)
     generation = body.get('generationConfig', {})
     generation_path = '/body/generationConfig'
     unsupported = 'agy_tui_input_unsupported'
     if 'contents' not in body:
         raise InputError(unsupported, field='/body/contents')
     if set(body) - {'contents', 'generationConfig', 'safetySettings'}:
-        raise InputError(unsupported, field='/body/cachedContent' if 'cachedContent' in body else '/body')
+        field = next((key for key in ('cachedContent', 'labels') if key in body), None)
+        raise InputError(unsupported, field='/body/' + field if field else '/body')
     if body.get('safetySettings', []) != []:
         raise InputError(unsupported, field='/body/safetySettings')
     if not isinstance(generation, dict):
         raise InputError(unsupported, field=generation_path)
     # 接收调用方的输出上限以兼容 Messages 和 Gemini。交互终端使用原厂上限。
-    if set(generation) - {'maxOutputTokens', 'responseModalities', 'candidateCount', 'responseMimeType', 'stopSequences',
-                          'temperature', 'topP', 'topK', 'responseLogprobs'}:
+    extra = set(generation) - {'maxOutputTokens', 'responseModalities', 'candidateCount', 'responseMimeType', 'stopSequences',
+                               'temperature', 'topP', 'topK', 'responseLogprobs'}
+    if extra:
         known = ('temperature', 'topP', 'topK', 'thinkingConfig', 'responseSchema', 'responseJsonSchema', 'seed',
                  'presencePenalty', 'frequencyPenalty', 'responseLogprobs', 'logprobs', 'mediaResolution')
-        field = next((key for key in known if key in generation), None)
+        field = next((key for key in known if key in extra), None)
         raise InputError(unsupported, field=f'{generation_path}/{field}' if field else generation_path)
     defaults = {'responseModalities': generation.get('responseModalities', []) in ([], ['TEXT']),
                 'candidateCount': type(generation.get('candidateCount', 1)) is int and generation.get('candidateCount', 1) == 1,
@@ -288,6 +293,67 @@ def _paths(folder, snapshot, caller=None, *, system=''):
     return home, work
 
 
+class ModelInputError(InputError):
+    """本轮模型参数错误，已由原厂编辑器终态和本轮诊断同时确认。"""
+
+    def __init__(self, canonical, field=None):
+        """保存已归属的模型错误。@param canonical 原厂分类。@param field 可公开字段。@return 无。"""
+        super().__init__('agy_tui_provider_request_error')
+        self.canonical = canonical
+        self.public_field = field
+
+
+def _log_cursor(home, projection):
+    folder = home / TRANSCRIPT.parent / 'log'
+    if not folder.is_dir() or folder.resolve() != folder:
+        return None
+    try:
+        logs = sorted(folder.glob('cli-*.log'), reverse=True)
+        if logs and not logs[0].is_symlink() and logs[0].is_file():
+            info = logs[0].stat()
+            old_ids = {row for row in projection._visible_rows() if row.startswith('Error ID: ')}
+            return logs[0], info.st_dev, info.st_ino, info.st_size, old_ids
+    except OSError:
+        pass
+    return None
+
+
+def _model_input_error(projection, cursor):
+    if cursor is None:
+        return
+    path, device, inode, offset, old_ids = cursor
+    rows = [row for row in projection._visible_rows() if row]
+    prefix = '⚠ agent executor error: generating and executing: Error 400, Message: '
+    start = next((i for i in reversed(range(len(rows))) if rows[i].startswith(prefix)), None)
+    if start is None:
+        return
+    border = '─' * projection.screen.columns
+    end = next((i for i in range(start + 1, len(rows) - 3)
+                if re.fullmatch(r'Error ID: [0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}-[0-9]+', rows[i])
+                and rows[i] not in old_ids and rows[i + 1:i + 4] == [border, '>', border]), None)
+    if end is None:
+        return
+    # 已回到编辑器的错误卡还须与提交之后追加的原厂执行器诊断一致，模型正文不能充当错误回执。
+    try:
+        with open(path, 'rb', opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
+            info = os.fstat(stream.fileno())
+            if (info.st_dev, info.st_ino) != (device, inode) or info.st_size <= offset:
+                return
+            stream.seek(max(offset, info.st_size - 65536))
+            lines = stream.read(65536).splitlines()
+    except OSError:
+        return
+    card = ''.join(''.join(rows[start:end]).split())[1:]
+    for line in reversed(lines):
+        record = re.fullmatch(rb'E[0-9]{4} [0-9:.]+ +[0-9]+ errorreport\.go:[0-9]+\] (agent executor error: generating and executing: Error 400, Message: (.*), Status: (INVALID_ARGUMENT|FAILED_PRECONDITION|OUT_OF_RANGE), Details: .*)', line)
+        if record and ''.join(record[1].decode('utf-8', 'replace').split()) == card:
+            field = re.fullmatch(rb'Invalid value at (generationConfig\.[a-zA-Z]+)', record[2])
+            # 网关进一步核对固定的 Gemini 字段名；原始错误正文和详情不进入事件。
+            name = field[1].decode() if field else ''
+            public = name if STANDARD_FIELD.fullmatch('/body/' + name.replace('.', '/')) else None
+            raise ModelInputError(record[3].decode(), public)
+
+
 class TextProjection:
     """根据当前助手正文行投影可安全逐字恢复的短前缀。"""
 
@@ -450,6 +516,8 @@ class Terminal:
                 self.pending.extend(reply * incoming.count(query, offset))
             self.partial = incoming[-32:]
             self.recent = (self.recent + block)[-16384:]
+            if b'Error ID:' in incoming:
+                self.has_error_card = True
             self.projection.feed(block)
         if writable:
             if self.before_prompt_write is not None:
@@ -690,6 +758,8 @@ class Conversation:
         projection = terminal.projection if project and not self.caller else None
         if projection:
             projection.begin(prompt)
+        terminal.has_error_card = False
+        self.error_cursor = _log_cursor(self.home, self.terminal.projection)
         terminal.send(prompt, before_write=before_write)
         try:
             return self._wait(until, cancelled, projection, project)
@@ -750,6 +820,8 @@ class Conversation:
                 prefix = projection.prefix() if projection else ''
                 owner, answer, projectable = _answer(self.home, self.resume, self.cursor, self.prompt, self.model,
                                                      prefix, after_planner=self.after_planner, image_count=self.input_image_count)
+                if owner and not answer and terminal.has_error_card:
+                    _model_input_error(terminal.projection, self.error_cursor)
                 if answer:
                     if not answer['text'].startswith(sent):
                         raise InputError('agy_tui_stream_mismatch')
@@ -783,6 +855,8 @@ class Conversation:
         """
         if not self.caller or self.prompt is None or self.after_planner is None:
             raise InputError('gemini_pending_results_mismatch')
+        self.terminal.has_error_card = False
+        self.error_cursor = _log_cursor(self.home, self.terminal.projection)
         self._deliver(results, until, cancelled, on_delivered)
         return self._wait(until, cancelled, None, project)
 

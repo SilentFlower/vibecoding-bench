@@ -690,6 +690,7 @@ fn gemini_error_body(error: AppError) -> (StatusCode, Value) {
         error @ AppError::AgyToolResponseExpired => {
             (StatusCode::GONE, "FAILED_PRECONDITION", error.to_string())
         }
+        AppError::AgyProvider { status, canonical, message } => (status, canonical, message),
         error @ AppError::AgyControl(code) => {
             let status = match code {
                 StatusCode::BAD_REQUEST => "INVALID_ARGUMENT",
@@ -2635,6 +2636,7 @@ async fn gemini_response(
                 Err(
                     error @ (AppError::AgyUpstreamQuota
                     | AppError::AgyControl(_)
+                    | AppError::AgyProvider { .. }
                     | AppError::AgyTuiSession { .. }
                     | AppError::AgyToolContinuationTerminal { .. }
                     | AppError::AgyToolResponseExpired
@@ -3625,7 +3627,12 @@ async fn drive(
                 }
                 return Err(error);
             }
-            return Err(invalid("AGY请求结构被拒绝"));
+            if event_environment_matches(&event, location.as_ref()) {
+                let error = agy_input_rejection(event["code"].as_str().unwrap_or_default());
+                if let Some(observer) = observation.as_mut() { observer.input_rejected(&error); }
+                return Err(error);
+            }
+            return Err(AppError::BadGateway("AGY 输入拒绝回执的环境归属待核对".into()));
         }
         if event["type"] == "error" {
             if completed && history_closure.is_some() {
@@ -3762,7 +3769,17 @@ async fn drive(
                         || !calls.is_empty()
                         || has_tool_result(&body)
                     {
-                        return Err(AppError::BadGateway("AGY上游返回错误".into()));
+                        // 用于登录上游的账号凭据与调用方的 API 令牌分别归属。沿用既有认证恢复结果。
+                        if verified_auth_failure(&frame) {
+                            return Err(AppError::BadGateway("AGY 上游账号认证失败".into()));
+                        }
+                        let error = provider_frame_error(&frame);
+                        if let (Some(observer), AppError::AgyProvider { status, canonical, .. }) =
+                            (observation.as_mut(), &error)
+                        {
+                            observer.provider_failed(status.as_u16(), canonical);
+                        }
+                        return Err(error);
                     }
                     attempted_recovery = true;
                     if let Some(observer) = observation.as_mut() {
@@ -4082,6 +4099,15 @@ async fn drive(
             }
             Some("error" | "cancelled") => {
                 let cancelled = native["type"] == "cancelled";
+                if !cancelled && let Some(source) = native.get("upstream_error") {
+                    let error = provider_frame_error(&json!({"error": source}));
+                    if let (Some(observer), AppError::AgyProvider { status, canonical, .. }) =
+                        (observation.as_mut(), &error)
+                    {
+                        observer.provider_failed(status.as_u16(), canonical);
+                    }
+                    return Err(error);
+                }
                 if !cancelled && native["upstream_http_status"] == 429 {
                     if let Some(observer) = observation.as_mut() {
                         observer.upstream_quota();
@@ -4184,12 +4210,12 @@ async fn drive(
             let transient = cutting_over
                 || result.as_ref().err().is_some_and(|error| {
                     matches!(error, AppError::BadGateway(_) | AppError::AgyUpstreamQuota)
-                        || matches!(error, AppError::AgyControl(status) if status.is_server_error())
+                        || matches!(error, AppError::AgyControl(status) | AppError::AgyProvider { status, .. } if status.is_server_error())
                 });
             let spent = claim.receipt.recovered || claim.receipt.phase == "retry";
             let retry = finalized && transient && !spent && published_batch.is_none() && !claim.receipt.scope.starts_with("tui:");
             claim.finish_failure(retry).await?;
-            if !retry && spent {
+            if !retry && spent && !matches!(result, Err(AppError::AgyProvider { .. })) {
                 return Err(AppError::AgyToolContinuationTerminal {
                     request_id: request_id.to_owned(),
                     reason: "AGY历史恢复已结束，工具批次的重试额度已用尽",
@@ -4255,6 +4281,9 @@ pub(crate) fn agy_input_rejection(code: &str) -> AppError {
             "AGY_MAX_OUTPUT_TOKENS_UNSUPPORTED",
             "当前 AGY 1.5.20 候选无法向原生模型传递调用方的输出上限",
         ),
+        "agy_tui_input_unsupported" | "unsupported_gemini_field" | "unsupported_gemini_generation_parameter"
+        | "unsupported_gemini_output_modality" => ("AGY_UNSUPPORTED_INPUT", "当前 AGY 内核的原生入口无法传递此参数"),
+        "invalid_gemini_contents" => ("AGY_UNSUPPORTED_INPUT", "当前 AGY 内核需要一条可提交的消息"),
         "agy_tui_terminal_text_unsupported" => ("AGY_INVALID_TERMINAL_TEXT", "本轮正文包含终端控制字符"),
         "agy_tui_history_reader_required" => ("AGY_HISTORY_READER_REQUIRED", "完整历史超过单次终端输入容量，需要启用历史读页"),
         "unsupported_gemini_tool_mode" => ("AGY_UNSUPPORTED_TOOL_MODE", "所选工具调用模式无法由当前内核执行"),
@@ -4284,6 +4313,10 @@ pub(crate) fn agy_input_rejection(code: &str) -> AppError {
         }
         _ => ("AGY_UNSUPPORTED_INPUT", "AGY请求包含当前内核不支持的结构"),
     };
+    AppError::AgyInput { reason, message, field: public_input_field(kind, field) }
+}
+
+fn public_input_field(kind: &str, field: &str) -> Option<String> {
     // 私有异常可能含调用方自定义字段，公开路径仅投影固定前缀和数组位置。
     let content_field = field.strip_prefix("/body/contents/").and_then(|rest| {
         let mut parts = rest.split('/');
@@ -4293,7 +4326,7 @@ pub(crate) fn agy_input_rejection(code: &str) -> AppError {
             let part = parts.next()?.parse::<usize>().ok()?;
             field.push_str(&format!(".parts[{part}]"));
             if let Some(
-                key @ ("inlineData" | "inline_data" | "functionCall" | "functionResponse"),
+                key @ ("inlineData" | "inline_data" | "fileData" | "functionCall" | "functionResponse"),
             ) = parts.next()
             {
                 field.push('.');
@@ -4302,7 +4335,7 @@ pub(crate) fn agy_input_rejection(code: &str) -> AppError {
         }
         Some(field)
     });
-    let field = content_field.or_else(|| {
+    content_field.or_else(|| {
         let mut parts = field.strip_prefix("/body/").unwrap_or_default().split('/');
         let known = match parts.next().unwrap_or_default() {
             "generationConfig" => match parts.next() {
@@ -4334,12 +4367,33 @@ pub(crate) fn agy_input_rejection(code: &str) -> AppError {
                 _ => "generationConfig",
             },
             "cachedContent" => "cachedContent",
+            "labels" => "labels",
             "contents" => "contents",
             "requests" => "requests",
             "safetySettings" => "safetySettings",
-            "systemInstruction" => "systemInstruction",
-            "toolConfig" => "toolConfig",
-            "tools" => "tools",
+            "systemInstruction" => {
+                if let (Some("parts"), Some(index)) = (parts.next(), parts.next())
+                    && let Ok(index) = index.parse::<usize>() {
+                    return Some(format!("systemInstruction.parts[{index}]"));
+                }
+                "systemInstruction"
+            }
+            "toolConfig" => match (parts.next(), parts.next()) {
+                (Some("functionCallingConfig"), Some(key @ ("mode" | "allowedFunctionNames"))) =>
+                    return Some(format!("toolConfig.functionCallingConfig.{key}")),
+                _ => "toolConfig",
+            },
+            "tools" => {
+                if let (Some(group), Some("functionDeclarations"), Some(index)) = (parts.next(), parts.next(), parts.next())
+                    && let (Ok(group), Ok(index)) = (group.parse::<usize>(), index.parse::<usize>()) {
+                    let mut path = format!("tools[{group}].functionDeclarations[{index}]");
+                    if let Some(key @ ("behavior" | "parameters" | "parametersJsonSchema")) = parts.next() {
+                        path.push('.'); path.push_str(key);
+                    }
+                    return Some(path);
+                }
+                "tools"
+            },
             _ => match kind {
                 "invalid_gemini_max_output_tokens" => "generationConfig.maxOutputTokens",
                 "invalid_gemini_safety_settings"
@@ -4355,12 +4409,65 @@ pub(crate) fn agy_input_rejection(code: &str) -> AppError {
             },
         };
         Some(known.into())
-    });
-    AppError::AgyInput {
-        reason,
-        message,
-        field,
+    })
+}
+
+/// 从独立的模型错误帧提取公开分类。模型提供的自由文本及调试详情可能携带请求数据。
+fn provider_frame_error(frame: &Value) -> AppError {
+    let invalid = || AppError::BadGateway("AGY 上游错误帧格式无效".into());
+    if frame.get("candidates").is_some() || frame.get("usageMetadata").is_some() {
+        return invalid();
     }
+    let error = &frame["error"];
+    let Some(status) = error["code"].as_u64()
+        .and_then(|code| u16::try_from(code).ok())
+        .and_then(|code| StatusCode::from_u16(code).ok())
+        .filter(|code| code.is_client_error() || code.is_server_error())
+    else { return invalid() };
+    let canonical = match (status.as_u16(), error["status"].as_str()) {
+        (400, Some("INVALID_ARGUMENT")) => "INVALID_ARGUMENT",
+        (400 | 412, Some("FAILED_PRECONDITION")) => "FAILED_PRECONDITION",
+        (400, Some("OUT_OF_RANGE")) => "OUT_OF_RANGE",
+        (401, Some("UNAUTHENTICATED")) => "UNAUTHENTICATED",
+        (403, Some("PERMISSION_DENIED")) => "PERMISSION_DENIED",
+        (404, Some("NOT_FOUND")) => "NOT_FOUND",
+        (409, Some("ABORTED")) => "ABORTED",
+        (409, Some("ALREADY_EXISTS")) => "ALREADY_EXISTS",
+        (429, Some("RESOURCE_EXHAUSTED")) => "RESOURCE_EXHAUSTED",
+        (499, Some("CANCELLED")) => "CANCELLED",
+        (500, Some("INTERNAL")) => "INTERNAL",
+        (500, Some("UNKNOWN")) => "UNKNOWN",
+        (500, Some("DATA_LOSS")) => "DATA_LOSS",
+        (501, Some("UNIMPLEMENTED")) => "UNIMPLEMENTED",
+        (502 | 503, Some("UNAVAILABLE")) => "UNAVAILABLE",
+        (504, Some("DEADLINE_EXCEEDED")) => "DEADLINE_EXCEEDED",
+        (400 | 422, _) => "INVALID_ARGUMENT",
+        (403, _) => "PERMISSION_DENIED",
+        (404, _) => "NOT_FOUND",
+        (409, _) => "ABORTED",
+        (413 | 429, _) => "RESOURCE_EXHAUSTED",
+        (500, _) => "INTERNAL",
+        (502 | 503, _) => "UNAVAILABLE",
+        (504, _) => "DEADLINE_EXCEEDED",
+        _ => "UNKNOWN",
+    };
+    let public_field = |path: &str| {
+        // 复用本地字段投影，只有完整匹配的标准路径可以出现在公开错误中。
+        let pointer = path.replace('.', "/").replace('[', "/").replace(']', "");
+        let field = public_input_field("", &format!("/body/{pointer}"))?;
+        (field == path).then_some(field)
+    };
+    let field = error["details"].as_array().into_iter().flatten()
+        .filter(|item| item["@type"] == "type.googleapis.com/google.rpc.BadRequest")
+        .flat_map(|item| item["fieldViolations"].as_array().into_iter().flatten())
+        .filter_map(|violation| violation["field"].as_str().and_then(public_field))
+        .next()
+        .or_else(|| error["message"].as_str()?.strip_prefix("Invalid value at ").and_then(public_field));
+    let message = match field {
+        Some(field) => format!("AGY 上游返回 {canonical}（{field}）"),
+        None => format!("AGY 上游返回 {canonical}"),
+    };
+    AppError::AgyProvider { status, canonical, message }
 }
 
 /// 只识别原生Google源帧的完整认证错误。@param frame 原始Gemini逻辑帧。@return 是否明确401认证失败。

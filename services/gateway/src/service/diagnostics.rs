@@ -1236,7 +1236,7 @@ impl RequestTraceGuard {
             AppError::AgyTuiSession { .. } => "agy_tui_session",
             AppError::Unauthorized | AppError::PermanentCredential(_) => "credentials",
             AppError::TooManyRequests(_) => "admission",
-            AppError::AgyUpstreamQuota | AppError::TuiProviderBackoff { .. } => "upstream_model",
+            AppError::AgyUpstreamQuota | AppError::AgyProvider { .. } | AppError::TuiProviderBackoff { .. } => "upstream_model",
             AppError::AgyControl(_) => "native_control",
             AppError::AgyToolTurnFailed
             | AppError::AgyToolReplayUnavailable

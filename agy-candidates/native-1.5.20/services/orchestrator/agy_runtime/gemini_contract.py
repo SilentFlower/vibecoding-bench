@@ -24,6 +24,22 @@ def checked_fields(value, allowed, path):
     if unknown:raise InputError('unsupported_gemini_field:'+path+'/'+unknown[0])
 
 
+def transport_body(body):
+    """生成供固定原厂消费的正文副本。@param body 原始 Gemini 正文。@return 已处理等价缺省的副本。"""
+    if not isinstance(body, dict):
+        return body
+    result = body.copy()
+    if result.get('labels') in (None, {}):
+        result.pop('labels', None)
+    if result.get('cachedContent') is None:
+        result.pop('cachedContent', None)
+    config = result.get('generationConfig')
+    if isinstance(config, dict):
+        result['generationConfig'] = {name: value for name, value in config.items()
+            if not (name in ('presencePenalty', 'frequencyPenalty') and type(value) in (int, float) and value == 0)}
+    return result
+
+
 def encode(value):
     """生成稳定的参数 JSON。@param value 对象。@return JSON 文本。"""
     return json.dumps(value,ensure_ascii=False,separators=(',',':'))
@@ -42,7 +58,7 @@ def definitions(body, changes, allowed=None):
                 continue
             location=path+'/functionDeclarations/'+str(j)
             fields = {'name', 'description', 'parameters', 'parametersJsonSchema', 'response', 'responseJsonSchema'}
-            if isinstance(value, dict) and value.get('behavior') == 'BLOCKING':
+            if isinstance(value, dict) and value.get('behavior') in ('BLOCKING', 'UNSPECIFIED'):
                 fields.add('behavior')
             checked_fields(value, fields, location)
             if 'parameters' in value and 'parametersJsonSchema' in value:raise InputError('conflicting_function_schema:'+location)
@@ -365,7 +381,7 @@ def decode_request(raw, *, fixed_model: tuple[str, str | int] | None = None):
         public_model, native_model = fixed_model
         if raw.get('model') != public_model or 'native_model' in raw:
             raise InputError('unsupported_gemini_model')
-    body=raw.get('body');checked_fields(body,{'contents','systemInstruction','generationConfig','tools','safetySettings','toolConfig'},'/body')
+    body=transport_body(raw.get('body'));checked_fields(body,{'contents','systemInstruction','generationConfig','tools','safetySettings','toolConfig'},'/body')
     enabled=raw.get('gif_frames',False)
     if type(enabled) is not bool:raise InputError('invalid_media_policy')
     native_safety=raw.get('disable_safety_filtering',False)
@@ -390,7 +406,6 @@ def decode_request(raw, *, fixed_model: tuple[str, str | int] | None = None):
     system=[]
     if 'systemInstruction' in body:
         value=body['systemInstruction'];checked_fields(value,{'role','parts'},'/body/systemInstruction')
-        if value.get('role','user') not in ['user','system']:raise InputError('unsupported_system_role')
         if not isinstance(value.get('parts'),list):raise InputError('invalid_system_parts')
         for part in value['parts']:checked_fields(part,{'text'},'/body/systemInstruction/parts');system.append(text(part.get('text')))
     policy = raw.get('system_prompt_policy', default_policy())
@@ -447,7 +462,7 @@ def decode_request(raw, *, fixed_model: tuple[str, str | int] | None = None):
         completion['disableParallelToolCalls']=True
         notices.append({'field':'parallel_tool_calls','policy':'native_disable_requested;ordered_same_name_results','reason':'new-api removes function IDs'})
     return {'request_id':ident,'prompt':'','messages':[],'history_id':None,'system':submitted,'system_prompt_policy':report,'model':native_model,'tools':declared,'max_generations':1,
-        'request_format':'gemini','gemini_body':copy.deepcopy(body),'native_completion':completion,'native_steps':steps,'schema_changes':changes,'compatibility_notes':notices,
+        'request_format':'gemini','gemini_body':copy.deepcopy(raw['body']),'native_completion':completion,'native_steps':steps,'schema_changes':changes,'compatibility_notes':notices,
         'safety_egress_rules':safety_egress_rules,'full_egress':full_egress,'execution_deadline':execution_deadline}
 def _blocking_result(value, path):
     """核对真实阻塞回填可表达的标准元数据。@param value 本轮业务结果。@param path 请求字段。@return 无。"""

@@ -192,7 +192,10 @@ def media_part(part, path, role, gif=None):
     if not field:
         return None
     path += '/' + field
-    if role != 'user' or len(part) != 1 or not isinstance(value, dict):
+    fields = set(part)
+    if part.get('thought') is False:
+        fields.discard('thought')
+    if role != 'user' or fields != {field} or not isinstance(value, dict):
         raise InputError('invalid_gemini_media:' + path)
     if (set(value) - {'displayName'} not in ({'mimeType', 'data'}, {'mime_type', 'data'})
             or not isinstance(value.get('displayName', ''), str)):

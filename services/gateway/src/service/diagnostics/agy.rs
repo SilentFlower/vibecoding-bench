@@ -742,6 +742,15 @@ impl AgyAttemptTrace {
         }
     }
 
+    /// 保存模型实际返回的状态和协议分类。@param status 模型错误码。@param canonical 公开分类。@return 无。
+    pub(crate) fn provider_failed(&mut self, status: u16, canonical: &str) {
+        if !self.finished {
+            self.record.status_code = Some(status);
+            self.record.error_type = Some(canonical.into());
+            self.finish("upstream_error", Some("upstream_model"));
+        }
+    }
+
     /// 将控制错误记为实际尝试状态。@param status 已核对的控制 HTTP 状态。@param cancelled 是否取消。@return 无。
     pub(crate) fn control_failed(&mut self, status: Option<u16>, cancelled: bool) {
         if self.finished {

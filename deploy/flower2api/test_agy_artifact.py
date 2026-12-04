@@ -139,7 +139,7 @@ assert tool_definitions(declarations(behavior='BLOCKING')) == tool_definitions(d
 try:
     tool_definitions(declarations(behavior='NON_BLOCKING'))
 except InputError as exc:
-    assert exc.field == '/body/tools/0/functionDeclarations/0'
+    assert exc.field == '/body/tools/0/functionDeclarations/0/behavior'
 else:
     raise AssertionError('分块工具不能被改成一次性 MCP 调用')
 for invalid in ({**body, 'generationConfig': {'candidateCount': True}},
@@ -263,7 +263,7 @@ with tempfile.TemporaryDirectory() as folder:
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
     schema = {'type': 'object', 'properties': {'synthetic-private-property': {
-        'type': 'array', 'items': {'type': 'object', 'properties': {'synthetic-child-field': True}}}}}
+        'type': 'array', 'items': {'type': 'object', 'properties': {'synthetic-child-field': 7}}}}}
     decl = {'name': 'synthetic_tool', 'parametersJsonSchema': schema, 'description': 'synthetic-description'}
     tool = {'tools': [{'functionDeclarations': [decl]}]}
     safety = [{'category': f'HARM_CATEGORY_{category}', 'threshold': 'BLOCK_MEDIUM_AND_ABOVE'}
@@ -504,8 +504,20 @@ from pathlib import Path
 import sys
 sys.path[:0] = sys.argv[1:3]
 from agy_runtime.contract import InputError
-from agy_runtime.gemini_contract import continuation_results, definitions
+from agy_runtime.gemini_contract import continuation_results, definitions, transport_body
 from agy_runtime.tool_schema import caller_arguments, mcp_declarations
+request = {'generationConfig':{'frequencyPenalty':0.0, 'presencePenalty':0, 'temperature':0.8},
+           'labels':{}, 'cachedContent':None, 'contents':[{'parts':[{'text':'测试'}]}]}
+original_request = copy.deepcopy(request)
+assert transport_body(request) == {'generationConfig':{'temperature':0.8}, 'contents':request['contents']}
+assert request == original_request
+for penalty in (False, 1, -0.5, '0'):
+    assert transport_body({'generationConfig':{'presencePenalty':penalty}})['generationConfig']['presencePenalty'] is penalty
+assert transport_body({'labels':{'user':'tag'},'cachedContent':'cachedContents/123'}) == {
+    'labels':{'user':'tag'},'cachedContent':'cachedContents/123'}
+props = {'all':True, 'none':False}
+assert definitions({'tools':[{'functionDeclarations':[{'name':'inspect','behavior':'UNSPECIFIED',
+    'parametersJsonSchema':{'type':'object','properties':props}}]}]}, [])[0]['input_schema']['properties'] == props
 tool = 'docs:find'
 collision = 'fn_' + sha256(tool.encode()).hexdigest()[:32]
 definition = {'name':tool, 'parametersJsonSchema':{'$ref':'#/$defs/Args',
@@ -552,6 +564,34 @@ else:
     for message in ('请 @小明 看', 'help@example.com','/v1/models 是什么？','! 是什么？'):
         assert text_turn({'contents':[{'parts':[{'text':message}]}]}) == (message, [])
         assert message in editor_prompt(message)
+    from tempfile import TemporaryDirectory
+    from types import SimpleNamespace
+    from agy_runtime.interactive import ModelInputError, TRANSCRIPT, _log_cursor, _model_input_error
+    message = 'agent executor error: generating and executing: Error 400, Message: Invalid value at generationConfig.responseSchema, Status: INVALID_ARGUMENT, Details: []'
+    receipt = 'Error ID: 00000000-0000-4000-8000-000000000000-1'
+    border = '─' * 80
+    rows = []
+    view = SimpleNamespace(screen=SimpleNamespace(columns=80), _visible_rows=lambda:rows)
+    with TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        logs = home / TRANSCRIPT.parent / 'log'
+        logs.mkdir(parents=True)
+        log = logs / 'cli-20261204_000000.log'
+        line = 'E1204 12:00:00.000000  1 errorreport.go:282] ' + message + '\n'
+        log.write_text(line)
+        cursor = _log_cursor(home, view)
+        rows[:] = ['⚠ ' + message, receipt, '', border, '>', border]
+        _model_input_error(view, cursor)
+        stale = _log_cursor(home, view)
+        with log.open('a') as stream:
+            stream.write(line)
+        _model_input_error(view, stale)
+        try:
+            _model_input_error(view, cursor)
+        except ModelInputError as exc:
+            assert (exc.canonical, exc.public_field) == ('INVALID_ARGUMENT', 'generationConfig.responseSchema')
+        else:
+            raise AssertionError('原厂本轮拒绝缺失')
     disabled = {'toolConfig':{'functionCallingConfig':{'mode':'NONE'}},'tools':[{'unused':True}]}
     assert tool_definitions(disabled)==[]
     from tempfile import TemporaryDirectory

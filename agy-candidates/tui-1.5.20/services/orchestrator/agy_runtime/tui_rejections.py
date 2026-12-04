@@ -12,14 +12,14 @@ ATTEMPT_ID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
 # 数组下标来自受私有协议 64 MiB 上限约束的请求。
 INDEX = r'(?:0|[1-9][0-9]{0,7})'
 STANDARD_FIELD = re.compile(
-    r'/body(?:/cachedContent|/safetySettings'
+    r'/body(?:/cachedContent|/labels|/safetySettings'
     r'|/generationConfig(?:/(?:maxOutputTokens|responseModalities|candidateCount|responseMimeType|stopSequences'
     r'|temperature|topP|topK|thinkingConfig|responseSchema|responseJsonSchema|seed|presencePenalty|frequencyPenalty'
     r'|responseLogprobs|logprobs|mediaResolution))?'
     rf'|/contents(?:/{INDEX}(?:/role|/parts(?:/{INDEX}(?:/(?:text|thought|(?:inlineData|inline_data)(?:/(?:mimeType|mime_type|data))?|fileData|functionCall'
     rf'|functionResponse(?:/parts(?:/{INDEX}/(?:inlineData|inline_data)(?:/(?:mimeType|mime_type|data))?)?|/response/result/{INDEX}/source(?:/(?:data|media_type))?)?|thoughtSignature|executableCode|codeExecutionResult|videoMetadata))?)?)?)?'
     rf'|/systemInstruction(?:/role|/parts(?:/{INDEX}(?:/text)?)?)?'
-    rf'|/tools(?:/{INDEX}(?:/functionDeclarations(?:/{INDEX}(?:/(?:name|description|parameters|parametersJsonSchema))?)?)?)?'
+    rf'|/tools(?:/{INDEX}(?:/functionDeclarations(?:/{INDEX}(?:/(?:name|description|behavior|parameters|parametersJsonSchema))?)?)?)?'
     r'|/toolConfig(?:/functionCallingConfig(?:/(?:mode|allowedFunctionNames))?)?)?')
 
 CODE_FIELDS = {

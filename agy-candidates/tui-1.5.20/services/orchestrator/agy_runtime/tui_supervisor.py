@@ -883,8 +883,14 @@ class TuiSupervisor:
             if code == 'agy_tui_session_uncertain':
                 local_rejection = error
             else:
+                upstream = {}
+                if status == 'error' and isinstance(error, interactive.ModelInputError):
+                    details = {'code': 400, 'status': error.canonical}
+                    if error.public_field:
+                        details['message'] = 'Invalid value at ' + error.public_field
+                    upstream['upstream_error'] = details
                 self.emit('native_event', request_id, adapter_revision=revision, credential_generation=generation,
-                          event={'type': status, 'code': code, **observed})
+                          event={'type': status, 'code': code, **upstream, **observed})
         finally:
             with self.condition:
                 self.running -= int(active)

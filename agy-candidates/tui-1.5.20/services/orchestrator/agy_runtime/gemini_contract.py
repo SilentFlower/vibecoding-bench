@@ -21,7 +21,27 @@ def checked_fields(value, allowed, path):
     """核对当前支持的 JSON 字段。@param value 对象。@param allowed 字段集合。@param path 路径。@return 无。"""
     if not isinstance(value,dict):raise InputError('invalid_gemini_object:'+path, field=path)
     unknown=sorted(set(value)-set(allowed))
-    if unknown:raise InputError('unsupported_gemini_field:'+path+'/'+unknown[0], field=path)
+    if unknown:
+        child = path + '/' + unknown[0]
+        # 标准字段细化到具体参数，自定义键只标记所属协议结构。
+        public = child if unknown[0] in ('behavior', 'labels', 'cachedContent') else path
+        raise InputError('unsupported_gemini_field:' + child, field=public)
+
+
+def transport_body(body):
+    """生成供固定原厂消费的正文副本。@param body 原始 Gemini 正文。@return 已处理等价缺省的副本。"""
+    if not isinstance(body, dict):
+        return body
+    result = body.copy()
+    if result.get('labels') in (None, {}):
+        result.pop('labels', None)
+    if result.get('cachedContent') is None:
+        result.pop('cachedContent', None)
+    config = result.get('generationConfig')
+    if isinstance(config, dict):
+        result['generationConfig'] = {name: value for name, value in config.items()
+            if not (name in ('presencePenalty', 'frequencyPenalty') and type(value) in (int, float) and value == 0)}
+    return result
 
 
 def encode(value):
@@ -43,7 +63,7 @@ def definitions(body, changes, allowed=None):
             location=path+'/functionDeclarations/'+str(j)
             fields = {'name', 'description', 'parameters', 'parametersJsonSchema', 'response', 'responseJsonSchema'}
             # 固定 CLI 的普通 MCP 调用等待原结果。显式选择同一模式与省略该字段等价。
-            if isinstance(value, dict) and value.get('behavior') == 'BLOCKING':
+            if isinstance(value, dict) and value.get('behavior') in ('BLOCKING', 'UNSPECIFIED'):
                 fields.add('behavior')
             checked_fields(value, fields, location)
             if 'parameters' in value and 'parametersJsonSchema' in value:
@@ -334,8 +354,6 @@ def system_instruction(body: dict) -> str:
         return ''
     value = body['systemInstruction']
     checked_fields(value, {'role', 'parts'}, '/body/systemInstruction')
-    if value.get('role', 'user') not in ('user', 'system'):
-        raise InputError('unsupported_system_role', field='/body/systemInstruction/role')
     parts = value.get('parts')
     if not isinstance(parts, list):
         raise InputError('invalid_system_parts', field='/body/systemInstruction/parts')
@@ -385,7 +403,7 @@ def decode_request(raw, *, fixed_model: tuple[str, str | int] | None = None):
         public_model, native_model = fixed_model
         if raw.get('model') != public_model or 'native_model' in raw:
             raise InputError('unsupported_gemini_model')
-    body=raw.get('body');checked_fields(body,{'contents','systemInstruction','generationConfig','tools','safetySettings','toolConfig'},'/body')
+    body=transport_body(raw.get('body'));checked_fields(body,{'contents','systemInstruction','generationConfig','tools','safetySettings','toolConfig'},'/body')
     enabled=raw.get('gif_frames',False)
     if type(enabled) is not bool:raise InputError('invalid_media_policy')
     native_safety=raw.get('disable_safety_filtering',False)
@@ -438,7 +456,7 @@ def decode_request(raw, *, fixed_model: tuple[str, str | int] | None = None):
         completion['disableParallelToolCalls']=True
         notices.append({'field':'parallel_tool_calls','policy':'native_disable_requested;ordered_same_name_results','reason':'new-api removes function IDs'})
     return {'request_id':ident,'prompt':'','messages':[],'history_id':None,'system':submitted,'system_prompt_policy':report,'model':native_model,'tools':declared,'max_generations':1,
-        'request_format':'gemini','gemini_body':copy.deepcopy(body),'native_completion':completion,'native_steps':steps,'schema_changes':changes,'compatibility_notes':notices,
+        'request_format':'gemini','gemini_body':copy.deepcopy(raw['body']),'native_completion':completion,'native_steps':steps,'schema_changes':changes,'compatibility_notes':notices,
         'safety_egress_rules':safety_egress_rules,'full_egress':full_egress,'execution_deadline':execution_deadline}
 def continuation_results(previous, calls, incoming):
     """把续轮结果绑定到本 worker 唯一待回填工具轮。@param previous 原始入站正文。@param calls 实际模型调用。@param incoming 新正文。@return 按原调用顺序排列的真实结果。"""

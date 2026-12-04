@@ -133,6 +133,19 @@ class Fixture(BaseHTTPRequestHandler):
             **({} if mode=='policy-no-receipt' else {'system_prompt_policy':report}))
         if mode in ['policy-no-receipt','policy-wrong-receipt']:
             emit('job_finalized',status='error');return
+        if mode.startswith(('provider-gemini-', 'provider-messages-')):
+            if mode.endswith('after'):
+                first = {'candidates':[{'content':{'role':'model','parts':[{'text':'公开首段'}]}}]}
+                native('gemini_response', data={'data_base64':base64.b64encode(json.dumps(first).encode()).decode()})
+            error = {'code':400, 'status':'INVALID_ARGUMENT', 'message':'fixture-private',
+                'details':[{'@type':'type.googleapis.com/google.rpc.BadRequest',
+                            'fieldViolations':[{'field':'generationConfig.responseSchema','description':'fixture-private'}]}]}
+            if mode.endswith('terminal'):
+                native('error', code='agy_tui_provider_invalid_argument', upstream_error=error)
+            else:
+                native('gemini_response', data={'data_base64':base64.b64encode(json.dumps({'error':error}).encode()).decode()})
+            emit('job_finalized', status='error')
+            return
         control_cases = {'control-400': 400, 'control-502': 502, 'control-200': 200,
             'control-legacy': None, 'control-after-frame': 400}
         if results and mode.startswith('replay-control-'):
@@ -510,6 +523,30 @@ def inside() -> dict:
                 error = json.loads(raw)['error']
             require((status, error['code'], error['status']) == (expected, code, reason)
                 and len(Fixture.calls) == before + 1, '原生控制状态投影或提交次数错误：' + mode)
+        for protocol in ('gemini', 'messages'):
+            for case in ('ordinary', 'terminal', 'after'):
+                mode = f'provider-{protocol}-{case}'
+                streaming = case != 'ordinary'
+                before = len(Fixture.calls)
+                if protocol == 'messages':
+                    path = '/v1/messages'
+                    current = {'model':'gemini-synthetic', 'stream':streaming,
+                               'messages':[{'role':'user','content':mode}]}
+                else:
+                    path = base + ('streamGenerateContent?alt=sse' if streaming else 'generateContent')
+                    current = {'contents':[{'role':'user','parts':[{'text':mode}]}]}
+                status, raw = request(path, current)
+                if case == 'after':
+                    events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b'data: ')]
+                    require('公开首段' in raw.decode() and b'message_stop' not in raw, '首帧或流错误终态错误')
+                    projected = events[-1]['error']
+                else:
+                    projected = json.loads(raw)['error']
+                require(status == (200 if case == 'after' else 400) and len(Fixture.calls) == before + 1,
+                        '上游参数错误状态或派发次数错误：' + mode)
+                require('generationConfig.responseSchema' in projected['message'] and b'fixture-private' not in raw
+                        and (projected.get('status') == 'INVALID_ARGUMENT' if protocol == 'gemini'
+                             else projected.get('type') == 'invalid_request_error'), '上游拒绝字段或隐私边界错误')
         current=copy.deepcopy(body);current['contents'][0]['parts'][0]['text']='cancel-stream'
         stream=Request('http://127.0.0.1:5674'+base+'streamGenerateContent?alt=sse',data=json.dumps(current).encode(),
             headers={'x-api-key':'synthetic-key','content-type':'application/json'})
@@ -621,6 +658,7 @@ def inside() -> dict:
             first_part = source['body']['contents'][0]['parts'][0]
             messages_entry = mode in ('reminder-role-fixture', 'reminder-auth-recover') or first_part.get('functionResponse',{}).get('id') == 'old-b'
             messages_entry |= mode == 'visible-stop' and source['body']['generationConfig'].get('topK') == 32
+            messages_entry |= isinstance(mode, str) and mode.startswith('provider-messages-')
             if messages_entry:
                 message_roots.add(attempt['request_id'])
             expected_protocol = 'anthropic_messages' if messages_entry else 'gemini'
@@ -628,6 +666,9 @@ def inside() -> dict:
                     '持久尝试的账号平台或公开入站协议不符')
             require(context.get('credential_generation')==source['credential_snapshot']['credential_generation'],'尝试凭据代次漂移')
             require(attempt['account_id']==source['request']['account_id'],'持久尝试跨账号')
+            if isinstance(mode, str) and mode.startswith('provider-'):
+                require(attempt['status_code'] == 400 and attempt['error_stage'] == 'upstream_model',
+                        '模型拒绝的诊断状态或阶段错误')
             if mode in ('control-400', 'control-502', 'control-after-frame'):
                 require(attempt['status_code'] == (502 if mode == 'control-502' else 400)
                     and attempt['error_stage'] == 'native_control', '请求记录遗漏控制状态或阶段')
@@ -637,7 +678,7 @@ def inside() -> dict:
         recovered=[a for a in attempts if a.get('retry_reason')=='oauth_recovery']
         require(len(recovered)>=3,'401恢复尝试原因缺失')
         roots={row[0]:json.loads(row[1]) for row in database.execute('SELECT request_id,summary_json FROM request_diagnostics')}
-        require(len(message_roots) == 8 and all(
+        require(len(message_roots) == 11 and all(
             roots[root].get('context', {}).get('entry_protocol') == 'anthropic_messages'
             for root in message_roots), 'Messages 原始 HTTP 协议记录错误')
         replayed = [root for root in roots.values() if root.get('context', {}).get('replay_of_request_id')]

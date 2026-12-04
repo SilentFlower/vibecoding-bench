@@ -215,7 +215,7 @@ def inline_image(part, field, role):
     path = field + '/' + key
     inline = part[key]
     mime_key = 'mime_type' if isinstance(inline, dict) and 'mime_type' in inline else 'mimeType'
-    if not isinstance(inline, dict) or len(part) != 1 or role != 'user':
+    if not isinstance(inline, dict) or role != 'user':
         raise InputError('agy_tui_input_unsupported', field=path, diagnostic_code='invalid_gemini_media')
     mime = inline.get(mime_key)
     if not isinstance(mime, str) or not mime:

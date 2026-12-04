@@ -290,12 +290,14 @@ pub(super) fn convert_request(request: &Value) -> Result<ConvertedRequest, AppEr
         }
     }
     if let Some(choice) = request.get("tool_choice") {
-        let mode = match choice["type"].as_str() {
-            Some("auto") => "AUTO",
-            Some("none") => "NONE",
-            _ => return Err(invalid("反重力 Messages 仅支持 auto 和 none 工具选择")),
+        let config = match choice["type"].as_str() {
+            Some("auto") => json!({"mode":"AUTO"}),
+            Some("none") => json!({"mode":"NONE"}),
+            Some("any") => json!({"mode":"ANY"}),
+            Some("tool") => json!({"mode":"ANY","allowedFunctionNames":[required_name(&choice["name"])?]}),
+            _ => return Err(invalid("Messages 工具选择类型无效")),
         };
-        body["toolConfig"] = json!({"functionCallingConfig": {"mode": mode}});
+        body["toolConfig"] = json!({"functionCallingConfig": config});
     }
     let mut config = Map::new();
     for (source, target) in [
@@ -793,6 +795,18 @@ mod tests {
 
     fn convert_request(request: &Value) -> Result<Value, AppError> {
         super::convert_request(request).map(|converted| converted.body)
+    }
+
+    /// 转换两种强制选择，保留调用方实际要求的函数名。@return 无。
+    #[test]
+    fn forced_tool_choice_keeps_the_original_mode() {
+        let mut request = json!({"messages":[{"role":"user","content":"查天气"}],
+            "tools":[{"name":"weather","input_schema":{"type":"object"}}], "tool_choice":{"type":"any"}});
+        assert_eq!(convert_request(&request).unwrap()["toolConfig"]["functionCallingConfig"],
+            json!({"mode":"ANY"}));
+        request["tool_choice"] = json!({"type":"tool","name":"weather"});
+        assert_eq!(convert_request(&request).unwrap()["toolConfig"]["functionCallingConfig"],
+            json!({"mode":"ANY","allowedFunctionNames":["weather"]}));
     }
 
     /// 核对旧工具资料、只读附件及实时回填沿用的身份。@return 无。

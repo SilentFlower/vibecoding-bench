@@ -60,6 +60,8 @@ def _normalize_array_items(schema, path, changes):
 def normalize(schema, path='', changes=None):
     """规范化类型及 AGY 不支持的工具约束。@param schema 参数 schema。@param path JSON 路径。@param changes 变更账本。@return 独立 schema。"""
     if changes is None:changes=[]
+    if type(schema) is bool:
+        return schema
     if not isinstance(schema,dict):raise InputError('invalid_tool_schema:'+path)
     result=copy.deepcopy(schema)
     # MCP 参数根必须是对象。本地引用的对象也可提供该类型及字段，引用约束仍保留。

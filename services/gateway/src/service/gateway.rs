@@ -5501,7 +5501,7 @@ fn count_tokens_app_error_response(err: AppError) -> Response {
             "rate_limit_error",
             &error.to_string(),
         ),
-        error @ AppError::AgyControl(status) => {
+        error @ AppError::AgyControl(status) | error @ AppError::AgyProvider { status, .. } => {
             anthropic_error_response(status, "upstream_error", &error.to_string())
         }
         error @ AppError::AgyToolTurnFailed => anthropic_error_response(

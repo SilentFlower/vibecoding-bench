@@ -51,6 +51,13 @@ pub enum AppError {
     /// AGY 模型返回的确证限流或配额耗尽。
     #[error("AGY 上游额度不足或触发限流")]
     AgyUpstreamQuota,
+    /// 已归属的模型错误帧，只包含公开状态和标准字段。
+    #[error("{message}")]
+    AgyProvider {
+        status: StatusCode,
+        canonical: &'static str,
+        message: String,
+    },
     /// AGY 本地控制接口实际返回的 HTTP 错误状态。
     #[error("AGY 控制接口请求失败")]
     AgyControl(StatusCode),
@@ -158,7 +165,7 @@ impl IntoResponse for AppError {
                 (StatusCode::TOO_MANY_REQUESTS, "")
             }
             AppError::BadGateway(_) | AppError::AgyToolTurnFailed => (StatusCode::BAD_GATEWAY, ""),
-            AppError::AgyControl(status) => (*status, ""),
+            AppError::AgyControl(status) | AppError::AgyProvider { status, .. } => (*status, ""),
             AppError::AgyToolResponseExpired => (StatusCode::GONE, ""),
             AppError::AgyToolContinuationTerminal { .. } => (StatusCode::BAD_REQUEST, ""),
             AppError::ServiceUnavailable(_) | AppError::AgyToolReplayUnavailable => {
