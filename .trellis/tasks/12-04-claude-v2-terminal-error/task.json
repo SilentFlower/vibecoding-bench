@@ -1,0 +1,41 @@
+{
+  "id": "claude-v2-terminal-error",
+  "name": "claude-v2-terminal-error",
+  "title": "Claude V2 及时回传模型拒绝和脱敏原因",
+  "description": "",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "gateway",
+  "priority": "P1",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-12-04",
+  "completedAt": "2026-12-04",
+  "closeout": {
+    "status": "closed",
+    "closedAt": "2026-12-04T03:17:38Z",
+    "blockers": []
+  },
+  "branch": "fix/claude-v2-terminal-error",
+  "base_branch": "flower2api",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {},
+  "progress": {
+    "completedSteps": [
+      "修复 Claude V2 私有通道短写、错误脱敏和请求号回传",
+      "完成内核与网关定向回归及真实接口离线验收"
+    ],
+    "partialStep": null,
+    "nextStep": "由后续独立发布验证生产效果",
+    "notes": "上游已返回错误的路径覆盖八组。超长历史冷启动的模型提交前等待已单独记录。",
+    "updatedAt": "2026-12-04T03:17:38Z"
+  }
+}
