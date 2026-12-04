@@ -105,6 +105,43 @@ class AgyArtifactTests(unittest.TestCase):
 class AgyRegistrationTests(unittest.TestCase):
     """验证正式源码交付的登记配套及原子输出。"""
 
+    def test_supervisors_receive_a_full_gateway_request(self) -> None:
+        """核对 100 MiB 正文及其额外元数据能完整到达每个监督器的提交入口。@return 无。"""
+        program = r"""
+import importlib
+import sys
+from unittest.mock import Mock, patch
+sys.path[:0] = sys.argv[1:3]
+module = importlib.import_module('agy_runtime.' + sys.argv[3])
+name = 'TuiSupervisor' if sys.argv[3] == 'tui_supervisor' else 'Supervisor'
+owner = Mock()
+with patch.object(module, name, return_value=owner), patch.object(module, 'read_private'), patch.object(sys, 'argv', ['supervisor', '--config', 'unused']):
+    assert module.main() == 0
+owner.submit.assert_called_once()
+value = owner.submit.call_args.args[0]
+assert len(value['body']['contents'][0]['parts'][0]['text']) == int(sys.argv[4])
+assert not any(call.args[0] == 'rejected' for call in owner.emit.call_args_list)
+"""
+        prefix = b'{"contents":[{"parts":[{"text":"'
+        suffix = b'"}]}]}'
+        text_bytes = 100 * 1024 * 1024 - len(prefix) - len(suffix)
+        platform = artifact.REPO / 'services/orchestrator'
+        with tempfile.TemporaryFile() as stream:
+            stream.write(b'{"schema_version":1,"type":"submit","body":' + prefix)
+            block = b'x' * (1024 * 1024)
+            blocks, tail = divmod(text_bytes, len(block))
+            for _ in range(blocks):
+                stream.write(block)
+            stream.write(block[:tail] + suffix + b'}\n')
+            for candidate, module in [(None, 'supervisor'), ('native', 'supervisor'),
+                                      ('tui', 'supervisor'), ('tui', 'tui_supervisor')]:
+                root = (artifact.REPO / f'agy-candidates/{candidate}-1.5.20/services/orchestrator'
+                        if candidate else platform)
+                with self.subTest(candidate=candidate, module=module):
+                    stream.seek(0)
+                    subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program,
+                                    str(root), str(platform), module, str(text_bytes)], stdin=stream, check=True)
+
     def test_tui_candidate_keeps_equivalent_text_and_tool_identity(self) -> None:
         """在独立解释器核对候选的提示词、正文和回填前缀合同。@return 无。"""
         orchestrator = artifact.REPO / 'services/orchestrator'

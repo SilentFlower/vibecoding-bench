@@ -412,7 +412,8 @@ src/tlsfp/
 
 ### 2. Signatures
 
-- 请求专用模块：`service/request_body_codec.rs`；`REQUEST_BODY_LIMIT: usize = 10 * 1024 * 1024`。
+- 请求专用模块：`service/request_body_codec.rs`；`INGRESS_BODY_LIMIT: usize = 100 * 1024 * 1024`。
+- AGY 接收内部请求信封的 HTTP 接口和监督器标准输入均允许 128 MiB，包含路由元数据与换行。公共 Messages 正文独立按 100 MiB 计量。TUI 响应与诊断沿各自预算读取。
 - `RequestBodyEncoding` 实现 Clone／Default；`from_headers(&HeaderMap) -> Result<Self, RequestBodyCodecError>`、`is_encoded(&self) -> bool`、`content_encoding(&self) -> Option<String>`。
 - async `decode(&self, body: Bytes) -> Result<Bytes, RequestBodyCodecError>`；async `encode<'a>(&self, body: &'a [u8]) -> Result<Cow<'a, [u8]>, RequestBodyCodecError>`。
 - `RequestBodyCodecError` 为无字段分类：`InvalidEncoding`／`UnsupportedEncoding`／`TooLarge`／`InvalidBody`／`Internal`；Gateway 的 `request_body_codec_error_response` 映射为 Anthropic error object。
@@ -422,11 +423,11 @@ src/tlsfp/
 
 - Router API token 鉴权、count_tokens POST 检查和 Gateway 原始 UA 准入／画像快照保持既有优先级；编码解析和解码必须先于正文策略、账号选择、slot／RPM、Session 池和 Hello。
 - 编码源是原始 `HeaderMap::get_all(Content-Encoding)`，不使用有损的 `extract_headers` 结果。按字段顺序及逗号列表收集，仅去 SP／HTAB，完整 ASCII token 大小写无关；容忍空项／identity，累计最多 32 个列表片段、4 个实际编码层。先验证完整声明，再逆序解码；出站省略空项／identity、小写化并保留有效顺序和 x-gzip 别名。
-- 支持 gzip／x-gzip、zlib／raw-deflate 兼容、标准 br、zstd。原始字节及每层解码结果各不超过 10 MiB；标准 br 不接 large-window 扩展，zstd 首次读取前设 `window_log_max(24)`，后续 frame 同样受 16 MiB 窗口限制。窗口和输出上限不是总内存或可取消 CPU 时限。
-- gzip 必须完整校验所有 member 的 CRC／ISIZE；deflate 必须 StreamEnd 且耗尽输入，zlib 格式失败才尝试严格 raw，超限不回退；br 必须严格结束且耗尽输入；zstd 支持完整多 frame／skippable frame。恰好上限仍读取并验证结尾，不能只取第一 member、宽松 EOF 或前 10 MiB。请求不复用宽松响应 helper。
+- 支持 gzip／x-gzip、zlib／raw-deflate 兼容、标准 br、zstd。原始字节及每层解码结果各不超过 100 MiB；标准 br 不接 large-window 扩展，zstd 首次读取前设 `window_log_max(24)`，后续 frame 同样受 16 MiB 窗口限制。窗口和输出上限不是总内存或可取消 CPU 时限。
+- gzip 必须完整校验所有 member 的 CRC／ISIZE；deflate 必须 StreamEnd 且耗尽输入，zlib 格式失败才尝试严格 raw，超限不回退；br 必须严格结束且耗尽输入；zstd 支持完整多 frame／skippable frame。恰好上限仍读取并验证结尾，不能只取第一 member、宽松 EOF 或前 100 MiB。请求不复用宽松响应 helper。
 - 解码后的原始逻辑字节用于客户端识别、策略、真实 Session、调度和缓存。现有身份、根键清理、池映射、有限 Session 头对齐及最终 CCH 的顺序保持；count_tokens 仍严格验证 JSON object／model，通用非 JSON 继续按原规则处理，不新增全局 schema 校验。
 - 实际 codec 工作进入 blocking worker；无有效编码的 decode 保留原 Bytes，encode 借用原字节，不嗅探 magic、不根据 Accept-Encoding、UA 或画像版本主动压缩。无编码读体／非法 JSON 的原状态及错误形状保留。
-- CCH 完成后，每次真正发送前按有效链正序重编码。gzip 容器可以重建，deflate 统一标准 zlib；不承诺原压缩字节、member 数量或容器参数相同。编码结果容许容器膨胀超过入站 10 MiB 读取上限，所有 encoder 完整成功后才提交。
+- CCH 完成后，每次真正发送前按有效链正序重编码。gzip 容器可以重建，deflate 统一标准 zlib；不承诺原压缩字节、member 数量或容器参数相同。编码结果容许容器膨胀超过入站 100 MiB 读取上限，所有 encoder 完整成功后才提交。
 - 出站头副本移除 Content-Length／Transfer-Encoding／Content-Encoding 的全部大小写变体，再写入唯一规范 Content-Encoding；无编码不写该头。长度由现有 transport 依据最终 bytes 自动生成，保留既有 HTTP/1 头名机制和画像顺序，不用未经抓包的新版头序替换。
 - 诊断、日志、usage、缓存与 signature repair 持续使用逻辑正文；冻结编码链贯穿首次、401、signature 各阶段及换号发送，每次编码当前正文，不能复用首包压缩体。缓存不按压缩容器分裂，不新增上游 400／415 后改明文的回退重试。
 - 入站拒绝没有账号相关副作用或上游请求。发送阶段本地编码失败只保证本次业务请求不提交，不回滚此前已有 admission／Hello。PreparedRequest 与 v3 sender 继续传最终原始 bytes，既有 origin／路径许可及内部接收上限不变。
@@ -440,7 +441,7 @@ src/tlsfp/
 | 非法 token／不可转字符串／超过 32 片段 | 400 `invalid_request_error` |
 | 未知合法编码／超过 4 个实际层 | 415 `invalid_request_error` |
 | 损坏、截断、尾随内容、超支持窗口或扩展 | 400 `invalid_request_error`，不使用部分解码结果 |
-| 压缩原字节或任一层结果超过 10 MiB | 413 `invalid_request_error`，先于账号副作用 |
+| 压缩原字节或任一层结果超过 100 MiB | 413 `invalid_request_error`，先于账号副作用 |
 | worker／本地编码异常 | 500 `api_error`，本次业务请求不提交 |
 | 合法编码的非 JSON | 通用转发沿用原字节语义，count_tokens 保留原严格拒绝 |
 | 上游返回 415 | 沿用原上游错误，不增加明文回退发送 |
@@ -450,7 +451,7 @@ src/tlsfp/
 ### 5. Scenarios and Examples
 
 - 正常：入站 `Content-Encoding: gzip, br`，先 br 再 gzip 解码，完成身份与 CCH 后先 gzip 再 br 编码；最终长度对应双层压缩字节。
-- 边界：raw-deflate 入站在 10 MiB 内，改写后按标准 zlib 包装略超 10 MiB，仍发送并使用实际长度；空项／identity 不增加压缩层。
+- 边界：raw-deflate 入站在 100 MiB 内，改写后按标准 zlib 包装略超 100 MiB，仍发送并使用实际长度；空项／identity 不增加压缩层。
 - 错误：在 signature 修复前压缩 `final_body`，随后 JSON 修复失效；或重建头丢掉 Content-Encoding 后继续发旧压缩体。
 - 正确：业务始终处理逻辑正文，在每次网络提交边界单独生成匹配的 wire body 和头；真实上游编码支持由响应决定，不用本地合成成功冒充真实推理。
 

@@ -24,7 +24,7 @@ from .gemini_contract import continuation_results, system_instruction, validate_
 from .image_pool import ImagePool
 from .process_memory import cgroup_memory
 from .storage import Output, digest, private_dir
-from .supervisor import EXTRA_WORKER_IDLE_SECONDS, GENERATION_SECONDS, TOOL_WAIT_SECONDS, Supervisor, deadline, validate_submission
+from .supervisor import EXTRA_WORKER_IDLE_SECONDS, GENERATION_SECONDS, SUPERVISOR_COMMAND_LIMIT, TOOL_WAIT_SECONDS, Supervisor, deadline, validate_submission
 from .system_prompt import NATIVE_DEFAULT_SOURCE, prepare_system
 from .tui_catalog import BUILTIN, Catalog
 
@@ -971,10 +971,10 @@ def main():
     owner = TuiSupervisor(read_private(args.config))
     owner.emit('supervisor_ready', tui_tool_handoff=True)
     try:
-        while line := sys.stdin.buffer.readline(67108865):
+        while line := sys.stdin.buffer.readline(SUPERVISOR_COMMAND_LIMIT + 1):
             value = {}
             try:
-                if len(line) > 67108864 or not line.endswith(b'\n'):
+                if len(line) > SUPERVISOR_COMMAND_LIMIT or not line.endswith(b'\n'):
                     raise InputError('supervisor_input_limit')
                 value = json.loads(line)
                 if not isinstance(value, dict) or value.get('schema_version') != 1:

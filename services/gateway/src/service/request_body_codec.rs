@@ -14,7 +14,9 @@ use flate2::{Compression, Decompress, FlushDecompress, Status};
 use tokio::task::spawn_blocking;
 use zstd::stream::{encode_all, read::Decoder as ZstdDecoder};
 
-/// 压缩请求原字节及每层解码结果的大小上限。
+/// 公共请求的原始字节和各解码层使用同一入站上限。
+pub(crate) const INGRESS_BODY_LIMIT: usize = 100 * 1024 * 1024;
+/// TUI 内部消息、工具记录及诊断读取沿用独立预算。
 pub(crate) const REQUEST_BODY_LIMIT: usize = 10 * 1024 * 1024;
 
 const MAX_ENCODING_FRAGMENTS: usize = 32;
@@ -129,7 +131,7 @@ impl RequestBodyEncoding {
         if !self.is_encoded() {
             return Ok(body);
         }
-        if body.len() > REQUEST_BODY_LIMIT {
+        if body.len() > INGRESS_BODY_LIMIT {
             return Err(RequestBodyCodecError::TooLarge);
         }
         let layers = self.layers.clone();
@@ -242,9 +244,9 @@ fn read_limited(reader: &mut impl Read) -> Result<Vec<u8>, RequestBodyCodecError
     let mut decoded = Vec::new();
     // 多读一个字节区分超限；恰好达到上限仍需验证 CRC、校验和及完整结尾。
     let result = reader
-        .take((REQUEST_BODY_LIMIT + 1) as u64)
+        .take((INGRESS_BODY_LIMIT + 1) as u64)
         .read_to_end(&mut decoded);
-    if decoded.len() > REQUEST_BODY_LIMIT {
+    if decoded.len() > INGRESS_BODY_LIMIT {
         return Err(RequestBodyCodecError::TooLarge);
     }
     result.map_err(|_| RequestBodyCodecError::InvalidBody)?;
@@ -258,7 +260,7 @@ fn decode_flate(body: &[u8], zlib_header: bool) -> Result<Vec<u8>, RequestBodyCo
     loop {
         let before_in = decoder.total_in();
         let before_out = decoder.total_out();
-        let available = chunk.len().min(REQUEST_BODY_LIMIT + 1 - decoded.len());
+        let available = chunk.len().min(INGRESS_BODY_LIMIT + 1 - decoded.len());
         let result = decoder.decompress(
             &body[before_in as usize..],
             &mut chunk[..available],
@@ -266,7 +268,7 @@ fn decode_flate(body: &[u8], zlib_header: bool) -> Result<Vec<u8>, RequestBodyCo
         );
         let produced = (decoder.total_out() - before_out) as usize;
         decoded.extend_from_slice(&chunk[..produced]);
-        if decoded.len() > REQUEST_BODY_LIMIT {
+        if decoded.len() > INGRESS_BODY_LIMIT {
             return Err(RequestBodyCodecError::TooLarge);
         }
         match result.map_err(|_| RequestBodyCodecError::InvalidBody)? {
@@ -295,7 +297,7 @@ fn decode_brotli(body: &[u8]) -> Result<Vec<u8>, RequestBodyCodecError> {
     let mut chunk = [0; CODEC_BUFFER_SIZE];
     loop {
         let before_in = input_offset;
-        let mut available_out = chunk.len().min(REQUEST_BODY_LIMIT + 1 - decoded.len());
+        let mut available_out = chunk.len().min(INGRESS_BODY_LIMIT + 1 - decoded.len());
         let mut output_offset = 0;
         let result = BrotliDecompressStream(
             &mut available_in,
@@ -308,7 +310,7 @@ fn decode_brotli(body: &[u8]) -> Result<Vec<u8>, RequestBodyCodecError> {
             &mut state,
         );
         decoded.extend_from_slice(&chunk[..output_offset]);
-        if decoded.len() > REQUEST_BODY_LIMIT {
+        if decoded.len() > INGRESS_BODY_LIMIT {
             return Err(RequestBodyCodecError::TooLarge);
         }
         match result {
@@ -369,7 +371,7 @@ mod tests {
     use zstd::stream::{read::Decoder as ZstdDecoder, write::Encoder as ZstdEncoder};
 
     use super::{
-        ContentCoding, REQUEST_BODY_LIMIT, RequestBodyCodecError, RequestBodyEncoding, encode_layer,
+        ContentCoding, INGRESS_BODY_LIMIT, RequestBodyCodecError, RequestBodyEncoding, encode_layer,
     };
 
     fn encoding(value: &str) -> RequestBodyEncoding {
@@ -762,8 +764,8 @@ mod tests {
 
     #[tokio::test]
     async fn decoded_limit_is_inclusive_and_still_validates_stream_end() {
-        let exact = vec![b'x'; REQUEST_BODY_LIMIT];
-        let too_large = vec![b'x'; REQUEST_BODY_LIMIT + 1];
+        let exact = vec![b'x'; INGRESS_BODY_LIMIT];
+        let too_large = vec![b'x'; INGRESS_BODY_LIMIT + 1];
         for value in ["gzip", "x-gzip", "deflate", "br", "zstd", "raw"] {
             let plan = encoding(if value == "raw" { "deflate" } else { value });
             let wire = if value == "raw" {
@@ -810,22 +812,22 @@ mod tests {
     #[tokio::test]
     async fn wire_size_limit_is_inclusive_and_checked_before_decoding() {
         let plan = encoding("zstd");
-        // skippable payload 允许精确构造合法的 10 MiB 原始流，解码结果为空。
+        // skippable payload 允许精确构造合法的 100 MiB 原始流，解码结果为空。
         assert!(
-            plan.decode(Bytes::from(skippable_frame(REQUEST_BODY_LIMIT)))
+            plan.decode(Bytes::from(skippable_frame(INGRESS_BODY_LIMIT)))
                 .await
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(
-            plan.decode(Bytes::from(skippable_frame(REQUEST_BODY_LIMIT + 1)))
+            plan.decode(Bytes::from(skippable_frame(INGRESS_BODY_LIMIT + 1)))
                 .await
                 .unwrap_err(),
             RequestBodyCodecError::TooLarge
         );
         assert_eq!(
             encoding("gzip")
-                .decode(Bytes::from(vec![0; REQUEST_BODY_LIMIT + 1]))
+                .decode(Bytes::from(vec![0; INGRESS_BODY_LIMIT + 1]))
                 .await
                 .unwrap_err(),
             RequestBodyCodecError::TooLarge
@@ -835,15 +837,15 @@ mod tests {
     #[tokio::test]
     async fn intermediate_layer_limit_is_enforced_even_when_final_body_is_empty() {
         let plan = encoding("zstd, gzip");
-        for size in [REQUEST_BODY_LIMIT, REQUEST_BODY_LIMIT + 1] {
+        for size in [INGRESS_BODY_LIMIT, INGRESS_BODY_LIMIT + 1] {
             let intermediate = skippable_frame(size);
             assert!(
                 read_all(ZstdDecoder::with_buffer(intermediate.as_slice()).unwrap()).is_empty()
             );
             let wire = encode_layer(ContentCoding::Gzip, &intermediate).unwrap();
-            assert!(wire.len() < REQUEST_BODY_LIMIT);
+            assert!(wire.len() < INGRESS_BODY_LIMIT);
             let decoded = plan.decode(Bytes::from(wire)).await;
-            if size == REQUEST_BODY_LIMIT {
+            if size == INGRESS_BODY_LIMIT {
                 assert!(decoded.unwrap().is_empty());
             } else {
                 assert_eq!(decoded.unwrap_err(), RequestBodyCodecError::TooLarge);
@@ -855,7 +857,7 @@ mod tests {
     async fn reencoding_allows_actual_container_expansion_beyond_inbound_limit() {
         // 确定性噪声确保编码结果实际超过上限，避免可压缩样本掩盖错误的出站限制。
         let mut state = 0x4d65_9218_e32a_3268_u64;
-        let body: Vec<u8> = (0..REQUEST_BODY_LIMIT)
+        let body: Vec<u8> = (0..INGRESS_BODY_LIMIT)
             .map(|_| {
                 state ^= state << 13;
                 state ^= state >> 7;
@@ -864,7 +866,7 @@ mod tests {
             })
             .collect();
         let wire = encoding("gzip").encode(&body).await.unwrap();
-        assert!(wire.len() > REQUEST_BODY_LIMIT);
+        assert!(wire.len() > INGRESS_BODY_LIMIT);
         assert_eq!(read_all(MultiGzDecoder::new(wire.as_ref())), body);
     }
 }

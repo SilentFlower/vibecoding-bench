@@ -59,7 +59,7 @@ use crate::service::native_signature_repair::{
     SignatureRejection, ThinkingRewrite, is_signature_rejection, thinking_rewrite,
 };
 use crate::service::request_body_codec::{
-    REQUEST_BODY_LIMIT, RequestBodyCodecError, RequestBodyEncoding,
+    INGRESS_BODY_LIMIT, RequestBodyCodecError, RequestBodyEncoding,
 };
 use crate::service::request_session::{RequestSession, SESSION_HEADER};
 use crate::service::rewriter::{
@@ -1419,7 +1419,7 @@ impl GatewayService {
             Ok(encoding) => encoding,
             Err(error) => return Ok(request_body_codec_error_response(error)),
         };
-        let body_bytes = match axum::body::to_bytes(req.into_body(), REQUEST_BODY_LIMIT).await {
+        let body_bytes = match axum::body::to_bytes(req.into_body(), INGRESS_BODY_LIMIT).await {
             Ok(bytes) => bytes,
             Err(error) if request_encoding.is_encoded() => {
                 return Ok(request_body_codec_error_response(
@@ -1770,7 +1770,7 @@ impl GatewayService {
                     let observe = async {
                         if let Ok(encoding) = RequestBodyEncoding::from_headers(&native_header_map)
                             && let Ok(raw) =
-                                axum::body::to_bytes(req.into_body(), REQUEST_BODY_LIMIT).await
+                                axum::body::to_bytes(req.into_body(), INGRESS_BODY_LIMIT).await
                             && let Ok(decoded) = encoding.decode(raw).await
                         {
                             diagnostics::remember_ingress_body(&decoded);
@@ -1794,7 +1794,7 @@ impl GatewayService {
             Ok(encoding) => encoding,
             Err(error) => return Ok(request_body_codec_error_response(error)),
         };
-        let body_bytes = match axum::body::to_bytes(req.into_body(), REQUEST_BODY_LIMIT).await {
+        let body_bytes = match axum::body::to_bytes(req.into_body(), INGRESS_BODY_LIMIT).await {
             Ok(bytes) => bytes,
             Err(error) if request_encoding.is_encoded() => {
                 return Ok(request_body_codec_error_response(
@@ -5423,7 +5423,7 @@ fn request_body_codec_error_response(error: RequestBodyCodecError) -> Response {
         RequestBodyCodecError::TooLarge => (
             StatusCode::PAYLOAD_TOO_LARGE,
             "invalid_request_error",
-            "压缩请求原始正文或任一解码层超过 10 MiB",
+            "压缩请求原始正文或任一解码层超过 100 MiB",
         ),
         RequestBodyCodecError::InvalidBody => (
             StatusCode::BAD_REQUEST,
@@ -8207,7 +8207,7 @@ mod tests {
     };
     use crate::service::oauth::TokenTester;
     use crate::service::oauth_flow::OAuthFlowService;
-    use crate::service::request_body_codec::{REQUEST_BODY_LIMIT, RequestBodyEncoding};
+    use crate::service::request_body_codec::{INGRESS_BODY_LIMIT, RequestBodyEncoding};
     use crate::service::rewriter::{
         CLAUDE_CODE_SYSTEM_PROMPT, ClientType, Rewriter,
         UpstreamSessionRewrite, extract_session_id_from_body,
@@ -12705,10 +12705,10 @@ mod tests {
         corrupt[crc_offset] ^= 1;
         let mut trailing = gzip.clone();
         trailing.extend_from_slice(b"trailing");
-        let oversized = Bytes::from(vec![b'a'; REQUEST_BODY_LIMIT + 1]);
+        let oversized = Bytes::from(vec![b'a'; INGRESS_BODY_LIMIT + 1]);
         let bomb = Bytes::from(encode_gateway_test_body(&oversized, &["gzip"]));
         let empty_member = encode_gateway_test_body(b"", &["gzip"]);
-        let inner = empty_member.repeat(REQUEST_BODY_LIMIT / empty_member.len() + 1);
+        let inner = empty_member.repeat(INGRESS_BODY_LIMIT / empty_member.len() + 1);
         let intermediate_bomb = Bytes::from(encode_gateway_test_body(&inner, &["gzip"]));
         let cases = vec![
             (
@@ -12901,7 +12901,7 @@ mod tests {
             assert!(serde_json::from_slice::<Value>(&logical).is_ok());
         }
 
-        let exact = vec![b'x'; REQUEST_BODY_LIMIT];
+        let exact = vec![b'x'; INGRESS_BODY_LIMIT];
         let mut request =
             profile_request("/artifact/publish", Some("claude-code/2.1.293"), json!({}));
         *request.body_mut() = Body::from(exact.clone());
@@ -12911,11 +12911,11 @@ mod tests {
         body::to_bytes(response.into_body(), 1024).await.unwrap();
         let (_, headers, wire) = captured.recv().await.unwrap();
         let decoded = decode_upstream_error_body(&wire, &headers);
-        assert_eq!(decoded.len(), REQUEST_BODY_LIMIT);
+        assert_eq!(decoded.len(), INGRESS_BODY_LIMIT);
         assert_eq!(Sha256::digest(&decoded), Sha256::digest(&exact));
 
-        // raw-deflate 与标准 zlib 只差容器开销；调整合成噪声长度使入站合法而出站略超 10 MiB。
-        let mut noise = vec![0u8; REQUEST_BODY_LIMIT];
+        // raw-deflate 与标准 zlib 只差容器开销；调整合成噪声长度使入站合法而出站略超 100 MiB。
+        let mut noise = vec![0u8; INGRESS_BODY_LIMIT];
         let mut noise_state = 0x4a3b_2c1d_98ab_7654u64;
         for byte in &mut noise {
             noise_state ^= noise_state << 13;
@@ -12923,24 +12923,24 @@ mod tests {
             noise_state ^= noise_state << 17;
             *byte = noise_state as u8;
         }
-        let mut logical_len = REQUEST_BODY_LIMIT;
+        let mut logical_len = INGRESS_BODY_LIMIT;
         let mut near_limit = None;
         for _ in 0..8 {
             let raw = encode_gateway_test_body(&noise[..logical_len], &["raw-deflate"]);
-            if raw.len() > REQUEST_BODY_LIMIT {
-                logical_len -= raw.len() - REQUEST_BODY_LIMIT;
+            if raw.len() > INGRESS_BODY_LIMIT {
+                logical_len -= raw.len() - INGRESS_BODY_LIMIT;
                 continue;
             }
             let zlib = encode_gateway_test_body(&noise[..logical_len], &["deflate"]);
-            if zlib.len() > REQUEST_BODY_LIMIT {
+            if zlib.len() > INGRESS_BODY_LIMIT {
                 near_limit = Some((raw, zlib.len()));
                 break;
             }
-            logical_len += REQUEST_BODY_LIMIT - raw.len();
+            logical_len += INGRESS_BODY_LIMIT - raw.len();
         }
         let (raw, expected_wire_len) = near_limit.expect("应能构造近上限 raw-deflate 合法输入");
-        assert!(raw.len() <= REQUEST_BODY_LIMIT);
-        assert!(logical_len <= REQUEST_BODY_LIMIT);
+        assert!(raw.len() <= INGRESS_BODY_LIMIT);
+        assert!(logical_len <= INGRESS_BODY_LIMIT);
         let request = Request::builder()
             .method("POST")
             .uri("/artifact/publish")
@@ -12955,7 +12955,7 @@ mod tests {
         let (_, headers, wire) = captured.recv().await.unwrap();
         assert_eq!(headers[CONTENT_ENCODING], "deflate");
         assert_eq!(wire.len(), expected_wire_len);
-        assert!(wire.len() > REQUEST_BODY_LIMIT);
+        assert!(wire.len() > INGRESS_BODY_LIMIT);
         assert_eq!(headers[CONTENT_LENGTH], wire.len().to_string());
         let decoded = decode_upstream_error_body(&wire, &headers);
         assert_eq!(decoded.len(), logical_len);
@@ -12982,7 +12982,7 @@ mod tests {
                             .insert(CONTENT_ENCODING, encoding.parse().unwrap());
                     }
                     *request.body_mut() = if oversized {
-                        Body::from(vec![0u8; REQUEST_BODY_LIMIT + 1])
+                        Body::from(vec![0u8; INGRESS_BODY_LIMIT + 1])
                     } else {
                         Body::from_stream(tokio_stream::iter(vec![Err::<Bytes, _>(
                             IoError::other("合成读取失败"),

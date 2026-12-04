@@ -314,7 +314,8 @@ def inside() -> dict:
             headers['user-agent'] = 'python-httpx/0.28.1'
         if body is not None:headers['content-type']='application/json'
         if session_id is not None:headers['x-session-id']=session_id
-        value=Request('http://127.0.0.1:5674'+path,data=json.dumps(body).encode() if body is not None else None,headers=headers,method=method)
+        data = body if isinstance(body, bytes) else (json.dumps(body).encode() if body is not None else None)
+        value=Request('http://127.0.0.1:5674'+path,data=data,headers=headers,method=method)
         try:
             with urlopen(value,timeout=8) as response:
                 if request_ids is not None:request_ids.append(response.headers['x-cc2api-request-id'])
@@ -692,8 +693,16 @@ def inside() -> dict:
             require(len(same)==2 and roots[attempt['request_id']]['attempt_count']==2,'401恢复未保留同根两尝试')
             require(same[0]['context']['credential_generation']!=same[1]['context']['credential_generation'],'401恢复代次未分别记录')
         database.close()
+        # 用 JSON 尾随空格精确控制公网正文长度，避免合成模型的用量影响读体断言。
+        limit = 100 * 1024 * 1024
+        payload = json.dumps({'model':'gemini-synthetic','messages':[{'role':'user','content':'核对长度'}]}).encode()
+        for size, expected, submissions in [(limit, 200, 1), (limit + 1, 400, 0)]:
+            before = len(Fixture.calls)
+            status, _ = request('/v1/messages', payload.ljust(size, b' '))
+            require(status == expected and len(Fixture.calls) - before == submissions,
+                    f'Messages 读取 {size} 字节的状态或派发次数错误')
         return {'passed':True,'evidence':'real_http_sqlite_synthetic_sender','network':'none','real_model_submissions':0,
-            'synthetic_submissions':len(Fixture.calls),'checks':['真实Gemini目录与令牌','按档位匹配目录、保留精确型号与令牌范围','非流式源usage','SSE','函数签名和结果','错调用方和ID拒绝',
+            'synthetic_submissions':len(Fixture.calls),'checks':['Messages 100 MiB 边界及超限零派发','真实Gemini目录与令牌','按档位匹配目录、保留精确型号与令牌范围','非流式源usage','SSE','函数签名和结果','错调用方和ID拒绝',
                 '待对账期间旧工具独立收口和新模型拒绝','concurrency=1原许可接续','新AT代次','重复回填复用原响应','禁用令牌',
                 '明确401仅恢复一次','容量错误零恢复','SSE首帧后零重放','SSE断连关闭原发送和释放许可',
                 '原生控制状态在HTTP、SSE尾帧及诊断中一致',

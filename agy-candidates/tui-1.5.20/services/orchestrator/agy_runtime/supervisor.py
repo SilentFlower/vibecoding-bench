@@ -37,6 +37,8 @@ from .system_prompt import decode_policy, default_policy
 
 
 TOOL_WAIT_SECONDS = 3600
+# 账号发送器 HTTP 入口接收 128 MiB 信封，其中包含公共请求正文和路由元数据。
+SUPERVISOR_COMMAND_LIMIT = 128 * 1024 * 1024
 EXTRA_WORKER_IDLE_SECONDS = 120
 REQUEST_SECONDS = 120
 GENERATION_SECONDS = 240
@@ -1211,12 +1213,12 @@ def main():
     supervisor.emit('supervisor_ready')
     try:
         while True:
-            line = sys.stdin.buffer.readline(67108865)
+            line = sys.stdin.buffer.readline(SUPERVISOR_COMMAND_LIMIT + 1)
             if not line:
                 break
             value = None
             try:
-                if len(line) > 67108864 or not line.endswith(b'\n'):
+                if len(line) > SUPERVISOR_COMMAND_LIMIT or not line.endswith(b'\n'):
                     raise InputError('supervisor_input_limit')
                 value = json.loads(line)
                 if not isinstance(value, dict) or type(value.get('schema_version')) is not int or value['schema_version'] != 1:
