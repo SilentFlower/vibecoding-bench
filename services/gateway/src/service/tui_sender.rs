@@ -26,9 +26,9 @@ use crate::error::AppError;
 use crate::model::account::TuiSystemPromptPolicy;
 use crate::model::request_diagnostics::{TuiBodySource, TuiInstructionLocation, TuiSessionOrigin};
 use crate::service::diagnostics::tui_startup_event;
-use crate::service::native_contract::parse_tui_pressure_reclaim_secs;
 use crate::service::gateway::is_passive_usage_header;
 use crate::service::native_capture::{TuiCaptureInput, tui_writer};
+use crate::service::native_contract::parse_tui_pressure_reclaim_secs;
 use crate::service::native_signature_repair::{
     SIGNATURE_ERROR_BODY_LIMIT, is_signature_rejection, wire::repair_history,
 };
@@ -43,19 +43,22 @@ use crate::service::runtime_transport::{
     valid_tui_account_token,
 };
 use crate::service::runtime_transport::{
-    TUI_BODY_SOURCE, TUI_CAPTURE, TUI_CLI_INPUT_GUARD, TUI_CLI_SUBMISSION, TUI_CLI_VERSION, TUI_DIRECT_HTTPS,
-    TUI_DIRECT_UNAVAILABLE, TUI_ERROR_SOURCE, TUI_INGRESS_CAPTURE, TUI_INSTRUCTION_LOCATION,
-    TUI_MODEL_ACCEPT_OMITTED, TUI_MODEL_HEADER_POLICY,
-    TUI_CLI_PREFERENCE, TUI_PERMISSION_CLASSIFIER, TUI_PRESSURE_RECLAIM,
-    TUI_OPENING_USAGE_PLACEHOLDER, TUI_PREPARE_BIND, TUI_PREPARE_EXCHANGE, TUI_PREPARE_LEDGER,
+    TUI_BODY_SOURCE, TUI_CAPTURE, TUI_CLI_INPUT_GUARD, TUI_CLI_PREFERENCE, TUI_CLI_SUBMISSION,
+    TUI_CLI_VERSION, TUI_DIRECT_HTTPS, TUI_DIRECT_UNAVAILABLE, TUI_ERROR_SOURCE,
+    TUI_INGRESS_CAPTURE, TUI_INSTRUCTION_LOCATION, TUI_MODEL_ACCEPT_OMITTED,
+    TUI_MODEL_HEADER_POLICY, TUI_OPENING_USAGE_PLACEHOLDER, TUI_PERMISSION_CLASSIFIER,
+    TUI_PREPARE_BIND, TUI_PREPARE_EXCHANGE, TUI_PREPARE_LEDGER, TUI_PRESSURE_RECLAIM,
     TUI_PROMPT_SUGGESTION, TUI_REPAIR_ATTEMPT, TUI_SEND_CLAIM, TUI_SENDER_CONFIG,
     TUI_SESSION_ORIGIN, TUI_SIGNATURE_REPAIR, TUI_SUBMISSION_LEDGER, TUI_SYSTEM_PROMPT_POLICY,
-    TUI_TITLE_SESSION_MAPPING, TUI_WORKSPACE_BIND, TuiReceiptProbe, TuiSenderStatus, TuiV2Unavailable,
+    TUI_TITLE_SESSION_MAPPING, TUI_UPSTREAM_BOUND, TUI_WORKSPACE_BIND, TuiReceiptProbe,
+    TuiSenderStatus, TuiV2Unavailable,
 };
 use crate::service::runtime_transport::{TUI_PARTIAL_USAGE, TuiPartialUsage};
 use crate::service::session_policy_block;
 use crate::service::tui_sender_response;
-use crate::service::tui_tool_history::{SERVER_SESSION_PREFIX, SUGGESTION_SESSION_PREFIX, auxiliary_original_session};
+use crate::service::tui_tool_history::{
+    SERVER_SESSION_PREFIX, SUGGESTION_SESSION_PREFIX, auxiliary_original_session,
+};
 use axum::http::header::RETRY_AFTER;
 #[path = "tui_submission_log.rs"]
 mod submission_log;
@@ -170,7 +173,7 @@ enum Phase {
     Ready {
         connection: BufReader<UnixStream>,
         workspace: Option<PreparedWorkspace>,
-        session_mapping: bool,
+        session_mapping: u8,
         managed_oauth: bool,
         oauth_file: bool,
         signature_repair: Option<bool>,
@@ -457,7 +460,7 @@ struct VerifiedSource {
     input_policy: bool,
     agent_scope: bool,
     agent_summary: bool,
-    session_mapping: bool,
+    session_mapping: u8,
     title_session_mapping: bool,
     prompt_suggestion: bool,
     managed_oauth: bool,
@@ -501,8 +504,15 @@ async fn verify_source(
         input_policy: reply["input_policy_protocol"].as_u64() == Some(1),
         agent_scope: reply["agent_scope_protocol"].as_u64() == Some(1),
         agent_summary: reply["agent_summary_protocol"].as_u64() == Some(1),
-        session_mapping: reply["upstream_session_protocol"].as_u64() == Some(1),
-        title_session_mapping: reply["title_session_mapping_protocol"].as_u64() == Some(1),
+        session_mapping: match reply["upstream_session_protocol"].as_u64() {
+            Some(1) => 1,
+            Some(2) => 2,
+            _ => 0,
+        },
+        title_session_mapping: matches!(
+            reply["title_session_mapping_protocol"].as_u64(),
+            Some(1 | 2)
+        ),
         prompt_suggestion: reply["prompt_suggestion_protocol"].as_u64() == Some(1),
         managed_oauth: reply["managed_oauth_protocol"].as_u64() == Some(1),
         oauth_file: reply["oauth_file_protocol"].as_u64() == Some(1),
@@ -752,6 +762,7 @@ impl TuiSender {
                 None
             };
         let mut stage = TUI_PREPARE_LEDGER;
+        let mut upstream_binding = None;
         let prepared = async {
             observe(stage, "started");
             if submission_log::was_consumed(
@@ -909,8 +920,28 @@ impl TuiSender {
                 .await
                 .map_err(|_| unavailable())?;
             verify_reply(&reply, &proof).map_err(|_| unavailable())?;
-            if direct_required && version.as_deref() == Some("2.1.293")
-                && reply["cli_version_selection"].as_u64() != Some(1) {
+            if session_mapping == 2 {
+                if reply["upstream_session_protocol"].as_u64() != Some(2) {
+                    return Err(unavailable());
+                }
+                upstream_binding = reply
+                    .get("upstream_session_binding")
+                    .map(|v| {
+                        v.as_str()
+                            .filter(|id| {
+                                *id == "legacy"
+                                    || Uuid::parse_str(id).is_ok_and(|v| v.to_string() == *id)
+                            })
+                            .map(str::to_owned)
+                            .ok_or_else(invalid_identity)
+                    })
+                    .transpose()?;
+            }
+
+            if direct_required
+                && version.as_deref() == Some("2.1.293")
+                && reply["cli_version_selection"].as_u64() != Some(1)
+            {
                 return Err(unavailable());
             }
             let cold = reply["native_cold_history_protocol"].as_u64() == Some(1);
@@ -1028,11 +1059,14 @@ impl TuiSender {
                         {
                             PreparedWorkspace::TransientClassifier
                         }
-                        None => PreparedWorkspace::Bound(workspace::Candidate::from_request(
-                            &body,
-                            kind == "new" && !resume,
-                            branch,
-                        )?),
+                        None => PreparedWorkspace::Bound(
+                            workspace::Candidate::from_request(
+                                &body,
+                                kind == "new" && !resume,
+                                branch,
+                            )?
+                            .with_pool_admission(kind == "new"),
+                        ),
                         _ => return Err(invalid_identity()),
                     })
                 }
@@ -1139,15 +1173,23 @@ impl TuiSender {
                 .headers_mut()
                 .insert(TUI_MODEL_HEADER_POLICY, HeaderValue::from_static("1"));
         }
-        if session_mapping {
-            response
-                .headers_mut()
-                .insert(TUI_UPSTREAM_SESSION, HeaderValue::from_static("1"));
+        if session_mapping != 0 {
+            response.headers_mut().insert(
+                TUI_UPSTREAM_SESSION,
+                HeaderValue::from_static(if session_mapping == 2 { "2" } else { "1" }),
+            );
         }
-        if session_mapping && title_session_mapping {
-            response
-                .headers_mut()
-                .insert(TUI_TITLE_SESSION_MAPPING, HeaderValue::from_static("1"));
+        if let Some(id) = upstream_binding {
+            response.headers_mut().insert(
+                TUI_UPSTREAM_BOUND,
+                HeaderValue::from_str(&id).map_err(|_| invalid_identity())?,
+            );
+        }
+        if session_mapping != 0 && title_session_mapping {
+            response.headers_mut().insert(
+                TUI_TITLE_SESSION_MAPPING,
+                HeaderValue::from_static(if session_mapping == 2 { "2" } else { "1" }),
+            );
         }
         if managed_oauth {
             response
@@ -1199,6 +1241,7 @@ impl TuiSender {
             Option<PreparedWorkspace>,
             Option<bool>,
             CaptureMode,
+            u8,
         ),
         AppError,
     > {
@@ -1219,7 +1262,7 @@ impl TuiSender {
         else {
             return Err(consumed());
         };
-        if (requires_session_mapping && !session_mapping)
+        if (requires_session_mapping && *session_mapping == 0)
             || *managed_oauth != (has_account_token || has_oauth_file)
             || *oauth_file != has_oauth_file
             || (has_account_token && has_oauth_file)
@@ -1231,6 +1274,7 @@ impl TuiSender {
             workspace,
             signature_repair,
             capture_mode,
+            session_mapping,
             ..
         } = std::mem::replace(&mut record.phase, Phase::Submitted)
         else {
@@ -1247,6 +1291,7 @@ impl TuiSender {
             workspace,
             signature_repair,
             capture_mode,
+            session_mapping,
         ))
     }
 
@@ -1298,26 +1343,27 @@ impl TuiSender {
             .transpose()?;
         let oauth_file = oauth_file_payload(headers)?;
         observe("sender_send_claim", "started");
-        let (slot, mut connection, workspace, signature_repair, capture_mode) = match self.claim(
-            binding,
-            &identity,
-            upstream_session.is_some(),
-            account_token.is_some(),
-            oauth_file.is_some(),
-        ) {
-            Ok(claimed) => {
-                observe("sender_send_claim", "accepted");
-                claimed
-            }
-            Err(error @ AppError::ServiceUnavailable(_)) => {
-                observe("sender_send_claim", "rejected");
-                return Ok(stage_response(error, TUI_SEND_CLAIM));
-            }
-            Err(error) => {
-                observe("sender_send_claim", "rejected");
-                return Err(error);
-            }
-        };
+        let (slot, mut connection, workspace, signature_repair, capture_mode, session_mapping) =
+            match self.claim(
+                binding,
+                &identity,
+                upstream_session.is_some(),
+                account_token.is_some(),
+                oauth_file.is_some(),
+            ) {
+                Ok(claimed) => {
+                    observe("sender_send_claim", "accepted");
+                    claimed
+                }
+                Err(error @ AppError::ServiceUnavailable(_)) => {
+                    observe("sender_send_claim", "rejected");
+                    return Ok(stage_response(error, TUI_SEND_CLAIM));
+                }
+                Err(error) => {
+                    observe("sender_send_claim", "rejected");
+                    return Err(error);
+                }
+            };
         // 先同步提交事实。进程退出或回包丢失后，重放的 prepare 与 send 仍无法触发第二次提交。
         observe("sender_submission_ledger", "started");
         let committed = timeout_at(
@@ -1377,7 +1423,13 @@ impl TuiSender {
         if let Some(PreparedWorkspace::Bound(candidate)) = workspace {
             observe("sender_workspace_bind", "started");
             let root = self.submission_storage.clone();
-            let launch = tokio::task::spawn_blocking(move || candidate.bind(&root, &identity));
+            let target = (session_mapping == 2)
+                .then_some(upstream_session)
+                .flatten()
+                .map(str::to_owned);
+            let launch = tokio::task::spawn_blocking(move || {
+                candidate.bind_upstream(&root, &identity, target.as_deref())
+            });
             let resolved = timeout_at(deadline, async { launch.await.map_err(|_| unavailable())? })
                 .await
                 .unwrap_or_else(|_| Err(limited()));
@@ -2907,7 +2959,8 @@ mod tests {
     /// 映射只随已协商的 send 到达，旧源和重复头不消费预留。@return 无。
     #[tokio::test]
     async fn upstream_session_mapping_requires_same_reserved_source() {
-        for supported in [false, true] {
+        for protocol in [0, 1, 2] {
+            let supported = protocol != 0;
             let source = Source::new();
             let mut id = source.identity();
             id.session_id = Uuid::new_v4().to_string();
@@ -2923,7 +2976,10 @@ mod tests {
                 reply["ready"] = json!(true);
                 reply["idle"] = json!(true);
                 if supported {
-                    reply["upstream_session_protocol"] = json!(1);
+                    reply["upstream_session_protocol"] = json!(protocol);
+                    if protocol == 2 {
+                        reply["workspace_protocol"] = json!(1);
+                    }
                 }
                 write_json(&mut socket, &reply).await.unwrap();
                 let prepare = read_json(&mut socket).await.unwrap();
@@ -2976,6 +3032,10 @@ mod tests {
                         send["upstream_session_id"].as_str(),
                         supported.then_some(mapped.as_str())
                     );
+                    if protocol == 2 {
+                        assert_eq!(send["workspace"]["upstream_session_id"], mapped);
+                        assert_ne!(send["workspace"]["native_session_id"], mapped);
+                    }
                     write_json(
                         &mut socket,
                         &json!({"status":200,"content_type":"text/event-stream"}),

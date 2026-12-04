@@ -24,9 +24,7 @@ use axum::Router;
 use axum::body::to_bytes;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::header::{
-    CONNECTION, CONTENT_ENCODING, CONTENT_TYPE, RETRY_AFTER, USER_AGENT,
-};
+use axum::http::header::{CONNECTION, CONTENT_ENCODING, CONTENT_TYPE, RETRY_AFTER, USER_AGENT};
 use axum::http::{HeaderMap, HeaderValue, Method};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
@@ -94,6 +92,7 @@ pub(super) const TUI_FINAL_CAPTURE: &str = "x-v3-tui-final-capture";
 pub(super) const TUI_INGRESS_CAPTURE: &str = "x-v3-tui-ingress-capture";
 pub(super) const TUI_CLI_SUBMISSION: &str = "x-v3-tui-cli-submission";
 pub(super) const TUI_UPSTREAM_SESSION: &str = "x-v3-tui-upstream-session";
+pub(super) const TUI_UPSTREAM_BOUND: &str = "x-v3-tui-upstream-bound";
 pub(super) const TUI_TITLE_SESSION_MAPPING: &str = "x-v3-tui-title-session-mapping";
 pub(super) const TUI_PROMPT_SUGGESTION: &str = "x-v3-tui-prompt-suggestion";
 pub(super) const TUI_MANAGED_OAUTH: &str = "x-v3-tui-managed-oauth";
@@ -1904,6 +1903,8 @@ pub(super) struct TuiReservation {
     input_policy: bool,
     model_header_policy: bool,
     session_mapping: bool,
+    native_session_pool: bool,
+    pool_binding: Option<String>,
     title_session_mapping: bool,
     upstream_session: Option<String>,
     pub(super) managed_oauth: bool,
@@ -1943,6 +1944,21 @@ impl TuiReservation {
     /// 查询原来源是否确认出站会话映射协议。@return 是否支持本轮映射。
     pub(super) fn supports_session_mapping(&self) -> bool {
         self.session_mapping
+    }
+
+    /// 判断本轮已确认正式原生池协议。@return 同一源声明版本 2。
+    pub(super) fn supports_native_pool(&self) -> bool {
+        self.native_session_pool
+    }
+
+    /// 读取热进程或有效回执的已绑定 ID。@return 旧会话标记或原生 UUID，新分配时为空。
+    pub(super) fn upstream_binding(&self) -> Option<&str> {
+        self.pool_binding.as_deref()
+    }
+
+    /// 读取稳定的账号环境作用域。@return 环境 ID，进程代次变化不改变它。
+    pub(super) fn pool_environment(&self) -> &str {
+        &self.binding.environment_id
     }
 
     /// 查询来源是否可从标题的执行键恢复出站映射的原会话。@return 是否支持标题映射。
@@ -2750,6 +2766,8 @@ pub(super) async fn prepare_tui(
         input_policy: false,
         model_header_policy: false,
         session_mapping: false,
+        native_session_pool: false,
+        pool_binding: None,
         title_session_mapping: false,
         upstream_session: None,
         managed_oauth: false,
@@ -2878,9 +2896,31 @@ pub(super) async fn prepare_tui(
             reservation.model_header_policy =
                 tui_projection_marker(response.headers(), TUI_MODEL_HEADER_POLICY, "1");
             reservation.session_mapping =
-                tui_projection_marker(response.headers(), TUI_UPSTREAM_SESSION, "1");
+                tui_projection_marker(response.headers(), TUI_UPSTREAM_SESSION, "1")
+                    || tui_projection_marker(response.headers(), TUI_UPSTREAM_SESSION, "2");
+            reservation.native_session_pool =
+                tui_projection_marker(response.headers(), TUI_UPSTREAM_SESSION, "2");
+            reservation.pool_binding = if reservation.native_session_pool {
+                response
+                    .headers()
+                    .get(TUI_UPSTREAM_BOUND)
+                    .map(|v| {
+                        v.to_str()
+                            .ok()
+                            .filter(|v| {
+                                *v == "legacy"
+                                    || Uuid::parse_str(v).is_ok_and(|id| id.to_string() == *v)
+                            })
+                            .map(str::to_owned)
+                            .ok_or_else(|| AppError::BadGateway("V2 上游绑定响应无效".into()))
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
             reservation.title_session_mapping =
-                tui_projection_marker(response.headers(), TUI_TITLE_SESSION_MAPPING, "1");
+                tui_projection_marker(response.headers(), TUI_TITLE_SESSION_MAPPING, "1")
+                    || tui_projection_marker(response.headers(), TUI_TITLE_SESSION_MAPPING, "2");
             reservation.signature_repair = input.signature_repair.is_some()
                 && tui_projection_marker(response.headers(), TUI_SIGNATURE_REPAIR, "1");
             if observe {
@@ -5652,6 +5692,8 @@ mod tests {
             input_policy: false,
             model_header_policy: false,
             session_mapping: false,
+            native_session_pool: false,
+            pool_binding: None,
             title_session_mapping: false,
             upstream_session: None,
             managed_oauth: false,

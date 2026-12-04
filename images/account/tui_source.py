@@ -267,6 +267,9 @@ class AccountSource:
             for incompatible in ('upstream_session_protocol',
                                  'title_session_mapping_protocol', 'capture_http_protocol'):
                 state.pop(incompatible)
+            if getattr(driver, "native_session_pool_protocol", None) == 2:
+                state["upstream_session_protocol"] = 2
+                state["title_session_mapping_protocol"] = 2
         _reply(writer, state)
         if not ready or action == "status":
             return
@@ -404,6 +407,10 @@ class AccountSource:
                 "workspace_protocol": 1,
                 "workspace_resume": getattr(handle, "workspace_resume", False),
             }
+            if direct and state.get("upstream_session_protocol") == 2:
+                binding = handle.upstream_session_binding
+                if binding is not None:
+                    reply["upstream_session_binding"] = binding
             if "client_system_prompt_policy" in reservation:
                 reply["client_system_prompt_policy"] = reservation["client_system_prompt_policy"]
             cold = bool(getattr(getattr(handle, "actor", None), "cold_history", None))
@@ -445,8 +452,9 @@ class AccountSource:
                 return
             if "oauth_file" in command:
                 return
-            if direct and any(key in command for key in ('upstream_session_id',
-                                                          'capture_http', 'capture_assembly', 'capture_cli_submission')):
+            if direct and "upstream_session_id" in command and state.get("upstream_session_protocol") != 2:
+                return
+            if direct and any(key in command for key in ('capture_http', 'capture_assembly', 'capture_cli_submission')):
                 return
             if cold and (
                 ("signature_repair" in command and not direct) or command.get("capture_http") is True

@@ -121,7 +121,7 @@ class SourceTests(unittest.TestCase):
         stream.flush()
 
     def _prepare(self, proof, stream, body, *, headers=None, input_format=None, body_policy=None,
-                 send_body=True, oauth_file=False, model_header_policy=False):
+                 send_body=True, oauth_file=False, model_header_policy=False, direct=False):
         self.assertTrue(json.loads(stream.readline())["ready"])
         identity = {**self.binding, "reservation_id": str(uuid4()), "continuation_only": False,
                     "deadline_unix_ms": int(time.time() * 1000) + 5000}
@@ -131,6 +131,7 @@ class SourceTests(unittest.TestCase):
                              **({"model_header_policy": 1} if model_header_policy else {}),
                              **({"input_format": input_format} if input_format is not None else {}),
                              **({"oauth_file_protocol": 1} if oauth_file else {}),
+                             **({"direct_https_protocol": 1} if direct else {}),
                              **({"body_policy": body_policy} if body_policy is not None else {})})
         if send_body:
             stream.write(body)
@@ -183,6 +184,35 @@ class SourceTests(unittest.TestCase):
             with self._connect("status") as (_, stream):
                 if not stream.readline():
                     raise EOFError
+
+    def test_native_pool_protocol_preserves_original_binding_and_passes_only_negotiated_target(self):
+        """正式直发声明版本 2，原热绑定随 prepare 返回且目标随同一 send 交付。@return 无。"""
+        self.driver.managed_oauth = self.driver.direct_mode = self.driver.oauth_file_available = True
+        self.driver.native_session_pool_protocol = 2
+        target = str(uuid4())
+        self.driver.upstream_session_binding = target
+        send = self.driver.send
+        observed = []
+
+        def record(command):
+            observed.append(command["upstream_session_id"])
+            return send(command)
+
+        self.driver.send = record
+        with self._connect() as (proof, stream):
+            command = self._prepare(proof, stream, b"{}", oauth_file=True, direct=True)
+            prepared = json.loads(stream.readline())
+            self.assertEqual(prepared["upstream_session_protocol"], 2)
+            self.assertEqual(prepared["upstream_session_binding"], target)
+            snapshot = json.dumps({"access_token": "synthetic", "refresh_token": "synthetic",
+                                   "expires_at": time.time_ns() // 1_000_000 + 30_000}).encode()
+            self._write(stream, {**command, "upstream_session_id": target, "oauth_file_len": len(snapshot)})
+            stream.write(snapshot)
+            stream.flush()
+            self.assertEqual(json.loads(stream.readline())["status"], 200)
+            while size := int.from_bytes(stream.read(4), "big"):
+                stream.read(size)
+        self.assertEqual(observed, [target])
 
     def test_file_mode_is_selected_before_private_credential_delivery(self):
         """旧组合只交付 AT，新组合另收完整快照。@return 无。"""

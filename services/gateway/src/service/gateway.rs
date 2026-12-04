@@ -50,7 +50,9 @@ use crate::service::diagnostics::{
 };
 use crate::service::gemini::{self, GeminiService, MessagesIngress};
 use crate::service::native_contract::NativeSourceVersion;
-use crate::service::native_contract::{DEFAULT_TUI_V2_PRESSURE_RECLAIM_SECS, validate_idle_timeout};
+use crate::service::native_contract::{
+    DEFAULT_TUI_V2_PRESSURE_RECLAIM_SECS, validate_idle_timeout,
+};
 use crate::service::native_error::{REJECTION_CAPTURE_HEADER, REJECTION_HEADER, rejection_reason};
 use crate::service::native_prewarm::NativePrewarmer;
 use crate::service::native_runtime::NativeSubmission;
@@ -63,13 +65,13 @@ use crate::service::request_body_codec::{
 };
 use crate::service::request_session::{RequestSession, SESSION_HEADER};
 use crate::service::rewriter::{
-    CLAUDE_CODE_SYSTEM_PROMPT, CacheControlTtlRewrite, ClientType, DisabledThinkingRewrite, FAST_MODE_BETA_TOKEN,
-    MessageCacheControlRewrite, Rewriter, UpstreamSessionRewrite, collect_telemetry_session_ids,
-    detect_client_type, extract_session_id_from_body, filter_account_beta_tokens,
-    is_claude_code_billing_system_block, is_claude_code_identity_system_block,
-    is_structured_haiku_title_request_for_profile, merge_anthropic_beta,
-    order_context_1m_after_oauth, ordered_anthropic_headers, rewrite_disabled_thinking_to_adaptive,
-    strip_empty_text_blocks,
+    CLAUDE_CODE_SYSTEM_PROMPT, CacheControlTtlRewrite, ClientType, DisabledThinkingRewrite,
+    FAST_MODE_BETA_TOKEN, MessageCacheControlRewrite, Rewriter, UpstreamSessionRewrite,
+    collect_telemetry_session_ids, detect_client_type, extract_session_id_from_body,
+    filter_account_beta_tokens, is_claude_code_billing_system_block,
+    is_claude_code_identity_system_block, is_structured_haiku_title_request_for_profile,
+    merge_anthropic_beta, order_context_1m_after_oauth, ordered_anthropic_headers,
+    rewrite_disabled_thinking_to_adaptive, strip_empty_text_blocks,
 };
 use crate::service::runtime_transport::{self, PreparedRequest};
 use crate::service::system_update::{InferenceCutover, UpdateActivity};
@@ -81,7 +83,8 @@ use crate::service::tui_native_drain::{
 use crate::service::tui_reconnect::{self, BeforeHeaders, Reconnects, Reservation};
 use crate::service::tui_sender_response::RefusalProjectionFailure;
 use crate::service::tui_tool_history::{
-    self, COMPACT_SESSION_PREFIX, SERVER_SESSION_PREFIX, SUGGESTION_SESSION_PREFIX, TITLE_SESSION_PREFIX,
+    self, COMPACT_SESSION_PREFIX, SERVER_SESSION_PREFIX, SUGGESTION_SESSION_PREFIX,
+    TITLE_SESSION_PREFIX,
 };
 use crate::service::usage::{ReconnectUsage, UsageCapture};
 use crate::service::v3_scheduling::{RequestPhase, SchedulingRequest};
@@ -90,34 +93,27 @@ use crate::service::version_profile::{
     ClaudeCodeProfileSelectionConfig, ClaudeCodeProfileSelectionMode, account_for_request_profile,
     default_profile, is_event_logging_path, profile_for_key, tls_profile_for_account,
 };
+use crate::store::cache::{UpstreamSessionPoolAction, UpstreamSessionPoolResolve};
 use crate::store::diagnostics_store::DiagnosticsStore;
 use crate::store::settings_store::DEFAULT_NATIVE_IDLE_TIMEOUT_SECS;
 use crate::store::settings_store::{
     CACHE_CONTROL_TTL_REWRITE_KEY, DEFAULT_ALLOW_SYSTEM_ROLE_MODELS,
-    DEFAULT_CACHE_CONTROL_TTL_REWRITE,
-    DEFAULT_CLAUDE_CODE_PROFILE_SELECTION_MODE_SETTING,
+    DEFAULT_CACHE_CONTROL_TTL_REWRITE, DEFAULT_CLAUDE_CODE_PROFILE_SELECTION_MODE_SETTING,
     DEFAULT_CLAUDE_CODE_VERSION_PROFILE_SETTING, DEFAULT_FABLE_STICKY_QUOTA_FALLBACK_ENABLED,
     DEFAULT_FABLE_WEEKLY_USAGE_LIMIT_PERCENT, DEFAULT_INTERCEPT_ASSISTANT_PREFILL_ENABLED,
     DEFAULT_INTERCEPT_ASSISTANT_PREFILL_MODELS, DEFAULT_INTERCEPT_AUTO_MODE_CLASSIFIER_STAGE1_MODE,
     DEFAULT_INTERCEPT_AUTO_MODE_CLASSIFIER_STAGE2_MODE,
-
     DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODE,
     DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODELS,
     DEFAULT_INTERCEPT_WARMUP_HAIKU_PROBE_ENABLED, DEFAULT_INTERCEPT_WARMUP_SUGGESTION_ENABLED,
-    DEFAULT_INTERCEPT_WARMUP_TITLE_ENABLED,
-
-    DEFAULT_MESSAGE_CACHE_CONTROL_REWRITE,
-
-
+    DEFAULT_INTERCEPT_WARMUP_TITLE_ENABLED, DEFAULT_MESSAGE_CACHE_CONTROL_REWRITE,
     DEFAULT_REQUEST_DIAGNOSTICS_LOG_MODE, DEFAULT_REQUEST_DIAGNOSTICS_REJECTED_BODY,
     DEFAULT_REWRITE_DISABLED_THINKING_ENABLED, DEFAULT_REWRITE_DISABLED_THINKING_MODELS,
-
-
-    DEFAULT_STREAM_KEEPALIVE_ENABLED,
-    DEFAULT_STREAM_KEEPALIVE_INTERVAL_SECS, DEFAULT_STREAM_UPSTREAM_IDLE_TIMEOUT_SECS,
-    SUBAGENT_CACHE_CONTROL_TTL_REWRITE_KEY, SettingsStore,
-
+    DEFAULT_STREAM_KEEPALIVE_ENABLED, DEFAULT_STREAM_KEEPALIVE_INTERVAL_SECS,
+    DEFAULT_STREAM_UPSTREAM_IDLE_TIMEOUT_SECS, SUBAGENT_CACHE_CONTROL_TTL_REWRITE_KEY,
+    SettingsStore,
 };
+use crate::store::tui_session_pool::PoolSession;
 use crate::store::usage_store::UsageStore;
 use crate::tlsfp::{
     TlsProfileId, configured_default_tls_profile, get_request_client_for_profile,
@@ -731,8 +727,8 @@ impl GatewayService {
                 }
             }
         } else if is_event_logging_path(path)
-            && account.upstream_session_pool_enabled
-            && account.upstream_session_pool_size > 0
+            && ((account.upstream_session_pool_enabled && account.upstream_session_pool_size > 0)
+                || account.request_backend == TUI_V2)
         {
             for real_session_id in collect_telemetry_session_ids(body_map) {
                 match self
@@ -2729,7 +2725,24 @@ impl GatewayService {
                     return Ok(response);
                 }
                 let mut rewrite = UpstreamSessionRewrite::default();
-                // 直发 CLI 持有自己的真实会话。旧上游池不能重写其标题或主会话。
+                if !fixture
+                    && account.upstream_session_pool_enabled
+                    && account.upstream_session_pool_size > 0
+                    && client_type == ClientType::ClaudeCode
+                {
+                    let mode = if !prepared.supports_native_pool() {
+                        "sender_upgrade_required"
+                    } else if prepared.upstream_binding() == Some("legacy") {
+                        "legacy_hot_session"
+                    } else {
+                        "native_protocol_ready"
+                    };
+                    if mode != "native_protocol_ready" {
+                        warn!(account_id = account.id, mode, "V2 上游池沿兼容路径发送");
+                    }
+                    diagnostics::tui_reply_event("gateway_session_pool", mode);
+                }
+                // 旧 fixture 保留正文映射；正式原生池在能力协商后固定 CLI 运行身份。
                 if fixture
                     && account.upstream_session_pool_enabled
                     && account.upstream_session_pool_size > 0
@@ -2775,6 +2788,72 @@ impl GatewayService {
                             );
                             rewrite.message = None;
                         }
+                    }
+                }
+                if !fixture
+                    && prepared.supports_native_pool()
+                    && client_type == ClientType::ClaudeCode
+                    && prepared.upstream_binding() != Some("legacy")
+                    && let Some(real_session) = native_session_candidate(
+                        native_header_map.get_all("x-claude-code-session-id").iter(),
+                        |value| value.to_str().ok(),
+                        &body_map,
+                    )
+                    && Some(real_session.as_str()) == original_session
+                {
+                    let scope = serde_json::to_string(&(
+                        prepared.pool_environment(),
+                        real_session.as_str(),
+                    ))
+                    .expect("已核验的字符串作用域可编码");
+                    let bound = prepared.upstream_binding().map(str::to_owned);
+                    let resolved = await_preparation(
+                        Some(request),
+                        self.account_svc.resolve_native_upstream_pool(
+                            &account,
+                            PoolSession {
+                                principal: principal.id,
+                                scope: &scope,
+                                real_session: &real_session,
+                                turn: turn.as_ref().map(NativeTurn::pool_turn_id),
+                                bound: bound.as_deref(),
+                            },
+                        ),
+                    )
+                    .await
+                    .inspect_err(reject_classifier)?;
+                    match resolved {
+                        Ok(resolved) => {
+                            rewrite.message = resolved;
+                            if rewrite.message.is_some()
+                                && let Some(turn) = turn.as_mut()
+                            {
+                                turn.mark_pool_bound();
+                            }
+                        }
+                        Err(error) => {
+                            warn!(account_id=account.id, error=%error, "V2 上游池解析失败开放，保留已核验的运行身份");
+                            // 原生热绑定来自同一已鉴权源。池暂不可用时继续固定该身份，避免工具续轮换 ID。
+                            rewrite.message = bound.map(|target| UpstreamSessionPoolResolve {
+                                action: if target == real_session {
+                                    UpstreamSessionPoolAction::OwnerHit
+                                } else {
+                                    UpstreamSessionPoolAction::Mapped
+                                },
+                                real_session_id: real_session.clone(),
+                                upstream_session_id: Some(target),
+                                active_count: 0,
+                                oldest_last_seen_ms: None,
+                                newest_last_seen_ms: None,
+                            });
+                        }
+                    }
+                    if let Some(target) = rewrite
+                        .message
+                        .as_ref()
+                        .and_then(|value| value.upstream_session_id.as_deref())
+                    {
+                        prepared.set_upstream_session(target);
                     }
                 }
                 diagnostics::session_context(
@@ -13140,6 +13219,95 @@ mod tests {
             }
         }
         assert_eq!(state.requests.lock().await.len(), 3);
+        server.abort();
+    }
+
+    /// V2 显式遥测通过真实 Router 只读复用持久绑定，关闭开关后的有效原轮仍使用同一映射。@return 无。
+    #[tokio::test]
+    async fn v2_pool_telemetry_reuses_persistent_mapping_without_admission_or_refresh() {
+        use crate::store::tui_session_pool::PoolSession;
+        let (base, state, server) = spawn_auth_mock_server().await;
+        let service = Arc::new(test_gateway_service_with_urls(base, String::new()).await);
+        let account = create_setup_gateway_account(
+            &service,
+            "pool-events@example.invalid",
+            "synthetic-pool-events",
+            3,
+        )
+        .await;
+        let pool = service.settings_store.database_pool();
+        sqlx::query("UPDATE accounts SET request_backend='tui_v2',upstream_session_pool_enabled=1,upstream_session_pool_size=1 WHERE id=$1")
+            .bind(account.id).execute(&pool).await.unwrap();
+        let fresh = service.account_svc.get_account(account.id).await.unwrap();
+        let owner = Uuid::new_v4().to_string();
+        let real = Uuid::new_v4().to_string();
+        for session in [&owner, &real] {
+            service
+                .account_svc
+                .resolve_native_upstream_pool(
+                    &fresh,
+                    PoolSession {
+                        principal: 1,
+                        scope: session,
+                        real_session: session,
+                        turn: None,
+                        bound: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let revision: i64 = sqlx::query_scalar(
+            "SELECT revision FROM tui_upstream_pool_accounts WHERE account_id=$1",
+        )
+        .bind(account.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let (router, token) = authenticated_gateway_router(service.clone()).await;
+        for enabled in [1_i64, 0] {
+            sqlx::query("UPDATE accounts SET upstream_session_pool_enabled=$1 WHERE id=$2")
+                .bind(enabled)
+                .bind(account.id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let incoming = json!({"session_id": real, "metadata": {"parentSessionId": real},
+                "events":[{"session_id":real,"event_data":{"parent_session_id":real,"nested":{"sessionId":real}}}]});
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/event_logging/v2/batch")
+                .header("x-api-key", &token.token)
+                .header("user-agent", "claude-code/2.1.293")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&incoming).unwrap()))
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let requests = state.requests.lock().await;
+            let payload: Value = serde_json::from_slice(&requests.last().unwrap().1).unwrap();
+            for pointer in [
+                "/session_id",
+                "/metadata/parentSessionId",
+                "/events/0/session_id",
+                "/events/0/event_data/parent_session_id",
+                "/events/0/event_data/nested/sessionId",
+            ] {
+                assert_eq!(
+                    payload.pointer(pointer).and_then(Value::as_str),
+                    Some(owner.as_str())
+                );
+            }
+        }
+        let after: i64 = sqlx::query_scalar(
+            "SELECT revision FROM tui_upstream_pool_accounts WHERE account_id=$1",
+        )
+        .bind(account.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(revision, after);
+        assert_eq!(state.requests.lock().await.len(), 2);
         server.abort();
     }
 

@@ -514,6 +514,8 @@ ResponseBodyDecoder<W>::finish(&mut self) -> Result<(), ResponseDecodeError>
 
 ## Scenario: 账号级上游 session 池
 
+下文 CacheStore 合同适用于 V1 与旧 fixture。正式 V2 的持久绑定与排空规则见[原生上游 Session 池](#scenario-claude-v2-原生上游-session-池)。
+
 ### 1. Scope / Trigger
 
 - Trigger：修改账号级 upstream session pool、Claude Code `/v1/messages` session 改写、event_logging 遥测 session、stateful message cache、Redis/Memory cache 状态或 Accounts 管理 UI 时适用。
@@ -635,6 +637,63 @@ account_svc
     .resolve_upstream_session_pool(&account, telemetry_session_id, false)
     .await?;
 ```
+
+## Scenario: Claude V2 原生上游 Session 池
+
+### 1. Scope / Trigger
+
+修改正式 V2 账号池、原生运行身份、工具续轮、私有历史或组件协商时适用。账号开关、容量、TTL、刷新策略沿既有字段。V1 与 fixture 继续采用前述 CacheStore 合同。
+
+### 2. Signatures
+
+- `AccountService::resolve_native_upstream_pool(account, PoolSession).await -> Result<Option<UpstreamSessionPoolResolve>, AppError>`。
+- `PoolSession<'a> { principal: i64, scope: &'a str, real_session: &'a str, turn: Option<&'a str>, bound: Option<&'a str> }`。作用域为环境与真实入站 UUID 的 JSON 元组，账号与主体单独隔离。
+- `store/tui_session_pool.rs::{resolve, lookup, inspect, protect, retain_agent}` 分别负责分配、遥测只读、管理状态、原轮保护及后台代理引用。
+- 追加迁移 `gateway.tui-session-pool.21`，结构与摘要源为 `store/tui_session_pool_schema.rs`。账号表保存 `account_id/revision`；成员表保存 `(account_id,session_id)/last_seen_ms`；绑定表保存唯一 `id`、账号/主体/scope/真实 ID/上游 ID/活跃与停车期限；引用表保存 `turn_id/binding_id/protected_until_ms`。四表名称前缀为 `tui_upstream_pool_`，后缀分别为 `accounts/members/bindings/turns`。账号、成员及原轮删除沿外键级联。
+- 私有准备能力为 `upstream_session_protocol=2` 与 `title_session_mapping_protocol=2`。Rust 准备响应的 `x-v3-tui-upstream-session: 2` 声明能力，发送阶段同名头承载选定 UUID。可选 `x-v3-tui-upstream-bound` 为已固定 UUID 或 `legacy`。状态与 prepare 必须来自同一已认证源并共同支持版本 2。
+
+### 3. Contracts
+
+- 准入、调度、缓存、回执和子代理继续使用真实身份。池满时稳定映射到现有成员，池本身即时分配。账号行先写入并更新 revision，使 SQLite 与 PostgreSQL 对同账号分配串行化。两种 CacheStore 配置均以同一 SQL 来源保存正式 V2 状态。
+- 首次映射使用现有稳定哈希和按 ID 排序的成员；持久映射有效时沿用原目标。成员策略时间按 `owner_only/mapped_request` 刷新。SQLite Any 毫秒时间以 `CAST(... AS TEXT)` 读取并解析 i64，避免结果解码截断。
+- 三种身份分别是入口真实 ID、唯一私有目录号 `Binding.native_session_id`、池运行 ID。原三字段 Binding 保持严格旧格式。新增 `<session_key>.pool.json` 保存 `version=1/native_session_id/upstream_session_id/history_session_ids`，私有归属、canonical UUID、原子发布与发送器锁沿原工作区合同执行。
+- CLI 在独立 HOME 内以池 ID 启动或恢复，由原生 SDK 生成会话元数据、请求头及请求/结果事件。热进程和有效续轮核对固定 ID。原生 TLS 封口继续由原发送链所有。
+- 冷分支先完整归档旧主档为 `pool-<池 ID>-<归档 UUID>.jsonl`，再以相同池 ID 发布本次确认历史。可信历史读取仅访问目录号对应的私有 HOME，并核对伴随文件的历次运行 ID。临时权限判定也独立分配目录号，运行 ID 可复用池成员。
+- 执行中的原轮通过 `tools=''` 或已认领阶段保持引用。工具及后台代理引用沿原 60 分钟回执期限保护。普通 actor 停车保护复用 5 分钟。`protect` 同时核对原轮、版本和观察器已认领阶段，迟到阶段不能覆盖新阶段。后台代理路由在父轮结束前复制绑定引用。
+- TTL 清理和缩容只释放无有效引用的绑定与成员。缩容期间受保护成员可以暂时高于新容量；新聊天继续复用现有成员，排空后收敛。关闭后，来源未固定的新 actor 采用普通身份，已固定进程与有效回执保持原 ID。
+- `lookup` 只读复用既有映射，涵盖关闭开关后仍有效的原绑定。明确的客户端会话与父会话字段递归映射，查询不创建成员或刷新 TTL。`inspect` 懒清理并返回受保护排空成员。
+- 旧源和旧宿主沿原协议。升级前热会话标记 `legacy`，完成原生命周期后纳池。兼容诊断使用 `sender_upgrade_required/legacy_hot_session`。SQL 失败时记录脱敏 warn 并沿原可用性合同发送，来源已经固定的 ID 优先保持。
+
+### 4. Validation & Error Matrix
+
+| 条件 | 结果 |
+| --- | --- |
+| 容量 4，超过 4 个新聊天 | 复用至多 4 个池 ID，真实聊天继续独立 |
+| 工具或子代理等待跨池 TTL | 原绑定受保护，续轮沿首次 ID |
+| 原检查点年龄 3599 秒 / 满 3600 秒 | 沿原规则可恢复 / 到期拒绝，池不延长工具授权 |
+| 容量缩小或关闭 | 原绑定排空，新 actor 按当前配置运行 |
+| 新旧组件混用 | 仅共同确认协议 2 时分配新池身份；旧热会话沿兼容模式 |
+| 热进程提交目标、私有绑定或历史导入 ID 不符 | 提交或启动边界拒绝 |
+| 存储暂不可用 | 显式记录失败开放，已核验固定身份保持 |
+
+### 5. Scenarios and Examples
+
+两个聊天 A/B 映射到相同 P 时，分别使用 N1/N2 的 HOME。伴随记录示例：
+
+```json
+{"version":1,"native_session_id":"11111111-1111-4111-8111-111111111111","upstream_session_id":"22222222-2222-4222-8222-222222222222","history_session_ids":["11111111-1111-4111-8111-111111111111","22222222-2222-4222-8222-222222222222"]}
+```
+
+错误用法是将共享 P 直接写入原 Binding 的目录号，或让冷历史分叉生成新运行 UUID。正确处理是独立目录、固定 P 与旧主档归档。回退整个宿主/账号镜像前沿原门禁排空有效工具和后台代理；单独回退旧内核时保留新宿主的固定 ID 导入兼容。
+
+### 6. Tests Required
+
+- SQLite 双连接并发分配、持久重启与 PostgreSQL 隔离实例分别核对容量、原子性和账号级联。
+- `v2_pool_*` 覆盖稳定映射、只读 revision、两种刷新策略、工具跨 TTL、消费后清理、关闭/缩容及后台代理与迟到阶段。
+- `v2_pool_migration_preserves_v20_accounts_and_tool_receipts` 保留旧账号/待工具轮和旧计划兼容；旧迁移登记摘要逐项保持。
+- `upstream_session_mapping_requires_same_reserved_source` 覆盖协议 0/1/2；工作区及 Python 测试核对旧严格 Binding、独立目录、固定历史、旧控制帧、旧导入签名与临时权限判定。
+- `v2_pool_telemetry_reuses_persistent_mapping_without_admission_or_refresh` 通过实际 Router 核对根/嵌套/父会话字段及开关关闭后的只读映射。
+- `deploy/flower2api/verify_tui_session_pool.py --inner-cli-version 2.1.293|2.1.321 --restart-sender` 逐版经过真实网关、发送器与 CLI，核对 8 聊天、容量 4、实际头/元数据同值、共享 ID 的历史隔离、工具及子代理跨 TTL、反序交回、重启和单次工具执行。TTL 夹具将策略时间放到窗口末端后等待真实跨界；回执 60 分钟边界另用精确时钟核对。
 
 ## Scenario: 普通 CC Messages Session header 对齐
 

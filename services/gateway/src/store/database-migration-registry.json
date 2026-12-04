@@ -181,6 +181,15 @@
       "predecessor": 19,
       "rollback_mode": "compatible",
       "version": 20
+    },
+    {
+      "checksum": "b168aa94c9cd623272545bfb9ce126fa42d77d205a920e91517b4b71ee1c8b46",
+      "engine": "sqlite",
+      "id": "gateway.tui-session-pool.21",
+      "kind": "schema",
+      "predecessor": 20,
+      "rollback_mode": "compatible",
+      "version": 21
     }
   ]
 }

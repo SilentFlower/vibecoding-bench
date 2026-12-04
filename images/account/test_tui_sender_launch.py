@@ -17,8 +17,40 @@ from threading import Event, Thread
 import time
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
+from uuid import uuid4
 
 import tui_sender_launch as launch
+from tui_workspace_launch import bound_upstream_session
+
+
+class NativeWorkspaceTests(TestCase):
+    """核对权限判定的临时存储与原生池身份。"""
+
+    def test_pooled_classifiers_use_distinct_storage_and_same_runtime_identity(self):
+        """两个判定共用池 ID，实际启动和清理分别归属自己的临时目录。@return 无。"""
+        target = str(uuid4())
+        reservation = {"account_id": 3, "environment_id": "合成环境", "principal_id": 8,
+                       "session_id": str(uuid4()), "reservation_id": str(uuid4())}
+        commands = [{"action": "send", "reservation_id": reservation["reservation_id"],
+                     "upstream_session_id": target} for _ in range(2)]
+        with TemporaryDirectory() as directory, patch.object(launch, "STORAGE", Path(directory)):
+            with launch.transient_workspace(reservation, commands[0]) as first, \
+                    launch.transient_workspace(reservation, commands[1]) as second, \
+                    patch("tui_workspace_launch.Popen") as spawn:
+                self.assertNotEqual(first, second)
+                self.assertNotEqual(commands[0]["workspace"]["native_session_id"],
+                                    commands[1]["workspace"]["native_session_id"])
+                for command in commands:
+                    storage = command["_classifier_storage"]
+                    home, _ = launch.session_paths(command)
+                    self.assertEqual(bound_upstream_session(reservation, storage), target)
+                    self.assertNotEqual(command["workspace"]["native_session_id"], target)
+                    launch.launch_workspace_cli(reservation, command, program=Path("/fixture/official"),
+                        arguments=[], config_dir=home / ".claude", environment={}, resume=False,
+                        terminal_fd=0, storage=storage)
+                    self.assertEqual(spawn.call_args.args[0][-2:], ["--session-id", target])
+            self.assertFalse(Path(first).exists())
+            self.assertFalse(Path(second).exists())
 
 
 @skipUnless(os.geteuid() == 0, "需要核对安装程序与回执的 root 归属")

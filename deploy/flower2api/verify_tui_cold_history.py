@@ -405,9 +405,10 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
            tool_receipt_images=None, explicit_custom_tool_type=False, receipt_explicit_custom_tool_type=False,
            prior_custom_source=None, history_empty_tool_result=None,
            empty_tool_receipt=None, tool_receipt_text_blocks=None, tool_receipt_nested_cache=None,
-           tool_receipt_outer_cache=None, model_stream_probe=None):
+           tool_receipt_outer_cache=None, model_stream_probe=None, account_concurrency=2):
     """核对公开工具回执、CLI 正文与 HTTPS 实收。@param gateway 验证网关。@param sender 验证发送器。
     @param temporary 本次测试私有目录。@param restart_history 是否验证进程重启和历史分支。
+    @param account_concurrency 合成账号并发，同时为每个并发预留两个私有传输名额。
     @param tool_result_delay 原组公开后等待的真实秒数。
     @param install_handoff 是否核对首次安装换代后接回原回执。
     @param text_input 是否验证四种文本系统提示词形状。
@@ -1028,7 +1029,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
             if not inspect_model_body or stock_content_capture:
                 state["native_capture_dir"] = "/flows/api/cc-prepared"
             if v1_runtime is None:
-                state["tui_v2"] = {"max_reservations": 4}
+                state["tui_v2"] = {"max_reservations": account_concurrency * 2}
             else:
                 state.update(native={"binary_path": str(native_binary), "work_root": "/native/workers",
                                      "memory_mib": 0, "max_workers": 4}, native_adaptive_prewarm=False)
@@ -1225,7 +1226,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
         account = manage("POST", "accounts", {
             "email": "cold-history@example.invalid", "request_backend": "native293", "proxy_url": proxy_url,
             **credentials,
-            "auto_telemetry": False, "auto_poll_usage": False, "concurrency": 2, "rpm_limit": 0,
+            "auto_telemetry": False, "auto_poll_usage": False, "concurrency": account_concurrency, "rpm_limit": 0,
         })
         identifier = account["id"]
         if auxiliary_mode in ("pooled", "pool-unsupported"):

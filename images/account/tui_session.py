@@ -412,6 +412,7 @@ class _Actor:
         self.failure = None
         self.master = None
         self.process = None
+        self.upstream_session_id = None
         self.launch_observation = WorkspaceLaunchObservation()
         self.step = None
         self.frame_batch = []
@@ -774,11 +775,14 @@ class _Actor:
                                 },
                             }}}))
                             opts.extend(["--mcp-config", str(mcp)])
-                        launch_options["prepare_history"] = launch_plan.import_session
+                        launch_options["prepare_history"] = partial(
+                            launch_plan.import_session, fixed_session=self.upstream_session_id is not None,
+                        )
                         if self.recovery_history is None:
                             launch_options["prepare_history"] = partial(
                                 launch_plan.import_session, replay_resources=history_resources,
                                 observation=self.launch_observation,
+                                fixed_session=self.upstream_session_id is not None,
                             )
                             if (media := self._stage_current_images(home, history_resources)) is not None:
                                 launch_options["media_fd"] = media
@@ -1975,6 +1979,20 @@ class _Reserved:
         return self.actor.cli_version if self.body_source == "interactive_cli" else None
 
     @property
+    def upstream_session_binding(self) -> str | None:
+        """报告原生热会话或有效回执已固定的身份。@return 池 ID、旧会话标记，或新分配状态。"""
+        if self.kind == "new":
+            return None
+        if self.actor.process is not None:
+            return self.actor.upstream_session_id or "legacy"
+        storage = getattr(self.actor.driver.launcher, "STORAGE", None)
+        if storage is None:
+            return "legacy"
+        # 能力版本同时核对宿主启动器；旧宿主继续沿原协议加载新内核。
+        from tui_workspace_launch import bound_upstream_session
+        return bound_upstream_session(self.actor.reservation, storage) or "legacy"
+
+    @property
     def session_origin(self) -> str | None:
         """返回本次尝试对应的实际会话来源。@return 复用或启动来源。"""
         if self.kind == "continuation":
@@ -2017,6 +2035,18 @@ class _Reserved:
                 actor.agent_offer.submitted_messages = actor.agent_messages.copy()
             self.capture_assembly = command.get("capture_assembly") is True
             self.upstream_session_id = command.get("upstream_session_id")
+            if self.actor.driver.native_session_pool_protocol == 2:
+                selected = command["workspace"].get("upstream_session_id")
+                if "upstream_session_id" not in command["workspace"] and self.kind != "new":
+                    storage = getattr(actor.driver.launcher, "STORAGE", None)
+                    if storage is not None:
+                        from tui_workspace_launch import bound_upstream_session
+                        selected = bound_upstream_session(actor.reservation, storage)
+                if self.upstream_session_id is not None and self.upstream_session_id != selected:
+                    raise ValueError("V2 上游会话与可信工作区绑定不符")
+                if actor.process is not None and actor.upstream_session_id != selected:
+                    raise ValueError("V2 热进程的上游会话已固定")
+                actor.upstream_session_id = selected
             if self.answers:
                 recorded = actor.driver.checkpoints.submit(
                     actor.identity, actor.receipt_revision, self.request_digest, False,
@@ -2095,6 +2125,7 @@ class SessionDriver:
         self.managed_oauth = getattr(launcher, "managed_oauth_enabled", lambda: False)()
         self.oauth_file_available = getattr(launcher, "file_oauth_enabled", lambda: False)()
         self.direct_mode = getattr(launcher, 'direct_model_enabled', lambda: False)()
+        self.native_session_pool_protocol = 2 if getattr(launcher, "SESSION_POOL_PROTOCOL", None) == 2 else None
         self.cli_version = getattr(launcher, "configured_cli_version", lambda: None)()
         # 编排每个 HTTP 并发配置两个预留。等待新 TUI 的队列必须留下至少一个传输名额还工具。
         limit = max(1, config["max_reservations"] // 2)

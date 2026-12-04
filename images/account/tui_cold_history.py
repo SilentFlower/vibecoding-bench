@@ -1000,11 +1000,13 @@ class ColdHistory:
     def import_session(
         self, config, work, native_id, *, replay_resources: ExitStack | None = None,
         observation: WorkspaceLaunchObservation | None = None,
+        fixed_session: bool = False,
     ):
         """在已绑定的工作区选择新会话或发布已完成的外部历史。
         @param config 私有配置。@param work 已核验工作目录。@param native_id 绑定的原生会话。
         @param replay_resources 可选，交互进程退出后清理本轮使用的临时确认前缀。
         @param observation 可选，本轮使用外部输入发布历史时更新本机来源。
+        @param fixed_session 池绑定要求冷分支继续使用原生运行 ID，旧历史单独归档。
         @return 本次启动的原生会话 UUID，或 UUID 与本轮临时确认前缀。
         """
         history = self._grouped_history()
@@ -1041,6 +1043,7 @@ class ColdHistory:
             (lambda session_id: _history_payload(self._transcript(work, session_id, history, boundary))) if history else None,
             boundary=boundary, replay=replay if history and replay_resources is not None else None,
             observation=observation,
+            **({"fixed_session": True} if fixed_session else {}),
         )
 
     def _matches_history(self, rows, history, boundary):

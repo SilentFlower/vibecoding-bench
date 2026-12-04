@@ -26,8 +26,9 @@ use crate::service::tui_tool_history::{
 use crate::service::usage::UsageCapture;
 use crate::service::v3_scheduling::now_ms;
 use crate::store::scheduling_store::BINDING_TTL_MS;
+use crate::store::tui_session_pool::{self, ACTOR_PARK_MS};
 
-pub(super) const TUI_V2_RECEIPT_VERSION: &str = "tui-v2:2.1.293:1";
+pub(crate) const TUI_V2_RECEIPT_VERSION: &str = "tui-v2:2.1.293:1";
 const BACKGROUND_AGENT_LIMIT: usize = 1024;
 const RECEIPT_MISMATCH: &str = "工具回执与登记轮次不符，请使用原入口令牌、原会话和完整工具组继续";
 const RECEIPT_COMPLETE: &str = "该工具组的回执已处理，请从上一条响应继续";
@@ -121,6 +122,7 @@ pub(super) struct NativeTurn {
     stateless_history: Option<String>,
     session_id: String,
     submitted: AtomicBool,
+    pool_bound: bool,
     released: bool,
     recovery: Option<ReceiptRow>,
     delivery: Option<Arc<Delivery>>,
@@ -730,6 +732,7 @@ impl ReceiptFork {
             stateless_history: None,
             session_id: session.to_owned(),
             submitted: AtomicBool::new(false),
+            pool_bound: false,
             released: false,
             recovery: None,
             delivery: None,
@@ -900,6 +903,7 @@ impl ReceiptRow {
             },
             session_id: self.session_id.clone(),
             submitted: AtomicBool::new(false),
+            pool_bound: false,
             released: false,
             recovery: Some(self),
             delivery: None,
@@ -1035,6 +1039,7 @@ pub(super) async fn claim(
                 stateless_history: next_history,
                 session_id,
                 submitted: AtomicBool::new(false),
+                pool_bound: false,
                 released: false,
                 recovery: None,
                 delivery: None,
@@ -1075,6 +1080,7 @@ pub(super) async fn claim(
         stateless_history: next_history,
         session_id,
         submitted: AtomicBool::new(false),
+        pool_bound: false,
         released: false,
         recovery: None,
         delivery: None,
@@ -1127,6 +1133,16 @@ async fn release_open_turn(
 }
 
 impl NativeTurn {
+    /// 读取池保护关联的原轮。@return 当前唯一原轮 ID。
+    pub(super) fn pool_turn_id(&self) -> &str {
+        &self.id
+    }
+
+    /// 标记原轮已经绑定持久上游池。@return 无。
+    pub(super) fn mark_pool_bound(&mut self) {
+        self.pool_bound = true;
+    }
+
     /// 固定被认领的安装前驱。@param generation 原代次。@param target 目标绑定。@return 带交接范围的原轮。
     pub(super) fn with_install_handoff(mut self, generation: u64, target: String) -> Self {
         self.install_handoff = Some((generation, target));
@@ -1259,6 +1275,15 @@ impl NativeTurn {
         }
         let open = self.open_tools();
         let mut tx = self.pool.begin().await?;
+        if self.pool_bound {
+            let lifetime = if tools.is_empty() && self.background_agents.is_empty() {
+                ACTOR_PARK_MS
+            } else {
+                BINDING_TTL_MS
+            };
+            tui_session_pool::protect(&mut tx, &self.id, &open, now_ms().saturating_add(lifetime))
+                .await?;
+        }
         if let Some(previous) = &self.previous_tools {
             // 已交付 V2 回执保留持久摘要，防止重启后再次认领。
             let until = now_ms().saturating_add(BINDING_TTL_MS);
@@ -1284,6 +1309,7 @@ impl NativeTurn {
             }
             for hint in &self.background_agents {
                 // 只给已收口的原工具回执保留路由线索，不改变源端的代次或工具授权。
+                let agent_turn = Uuid::new_v4().to_string();
                 sqlx::query(
                     "INSERT INTO tui_native_turns (id,account_id,principal_id,session_id,binding,version,tools)
                      SELECT $1,t.account_id,t.principal_id,t.session_id,t.binding,t.version,$2
@@ -1292,7 +1318,7 @@ impl NativeTurn {
                           WHERE a.account_id=t.account_id AND a.tools LIKE '#%'
                           AND substr(a.tools,22,1)='A' AND substr(a.tools,2,20)>$5)<$6",
                 )
-                .bind(Uuid::new_v4().to_string())
+                .bind(&agent_turn)
                 .bind(format!("#{until:020}A{hint}"))
                 .bind(&self.id)
                 .bind(&open)
@@ -1300,6 +1326,9 @@ impl NativeTurn {
                 .bind(BACKGROUND_AGENT_LIMIT as i64)
                 .execute(&mut *tx)
                 .await?;
+                if self.pool_bound {
+                    tui_session_pool::retain_agent(&mut tx, &self.id, &agent_turn, until).await?;
+                }
             }
         }
         if tools.is_empty()
