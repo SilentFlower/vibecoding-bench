@@ -19,9 +19,9 @@ LEGACY_UUID_ID = re.compile(r'call_[0-9a-f]{32}')
 
 def checked_fields(value, allowed, path):
     """核对当前支持的 JSON 字段。@param value 对象。@param allowed 字段集合。@param path 路径。@return 无。"""
-    if not isinstance(value,dict):raise InputError('invalid_gemini_object:'+path)
+    if not isinstance(value,dict):raise InputError('invalid_gemini_object:'+path, field=path)
     unknown=sorted(set(value)-set(allowed))
-    if unknown:raise InputError('unsupported_gemini_field:'+path+'/'+unknown[0])
+    if unknown:raise InputError('unsupported_gemini_field:'+path+'/'+unknown[0], field=path)
 
 
 def encode(value):
@@ -31,16 +31,18 @@ def encode(value):
 
 def definitions(body, changes):
     """读取普通函数声明。@param body Gemini 请求。@param changes schema 账本。@return 工具定义。"""
-    result=[];groups=body.get('tools',[])
+    result=[];locations=[];groups=body.get('tools',[])
     if not isinstance(groups,list):raise InputError('invalid_gemini_tools')
     for i,group in enumerate(groups):
         path='/body/tools/'+str(i);checked_fields(group,{'functionDeclarations'},path)
         values=group.get('functionDeclarations',[])
-        if not isinstance(values,list):raise InputError('invalid_function_declarations:'+path)
+        if not isinstance(values,list):raise InputError('invalid_function_declarations:'+path, field=path+'/functionDeclarations')
         for j,value in enumerate(values):
             location=path+'/functionDeclarations/'+str(j)
             checked_fields(value,{'name','description','parameters','parametersJsonSchema'},location)
-            if 'parameters' in value and 'parametersJsonSchema' in value:raise InputError('conflicting_function_schema:'+location)
+            if 'parameters' in value and 'parametersJsonSchema' in value:
+                raise InputError('conflicting_function_schema:'+location, field=location)
+            schema_field = location + ('/parametersJsonSchema' if 'parametersJsonSchema' in value else '/parameters')
             schema=value.get('parametersJsonSchema',value.get('parameters',{'type':'object','properties':{}}))
             if schema=={}:
                 schema={'type':'object','properties':{}}
@@ -52,8 +54,15 @@ def definitions(body, changes):
                 # AGY 在 MCP 调用前拒绝未声明的 query。仅补全可接纳任意属性的旧版声明。
                 schema={**schema,'type':'object','properties':{'query':{'type':'string'}}}
                 changes.append({'path':location+'/parameters/properties/query','action':'legacy_web_search_query'})
-            result.append({'name':value.get('name'),'description':value.get('description',''),'input_schema':normalize(schema,location+'/parameters',changes)})
-    return tools(result)
+            try:
+                normalized = normalize(schema,location+'/parameters',changes)
+            except InputError as error:
+                # 归因只到标准参数字段，子树路径可能含调用方自定义属性名。
+                error.field = schema_field
+                raise
+            result.append({'name':value.get('name'),'description':value.get('description',''),'input_schema':normalized})
+            locations.append((location, schema_field))
+    return tools(result, locations=locations)
 
 
 def call_signature(value, native):
@@ -304,6 +313,46 @@ def native_history(contents, tool_names=(), gif=None, *, native_model):
     return steps
 
 
+def system_instruction(body: dict) -> str:
+    """读取原顺序的客户端系统指令。@param body 已解码正文。@return 合并后的系统文本。"""
+    if 'systemInstruction' not in body:
+        return ''
+    value = body['systemInstruction']
+    checked_fields(value, {'role', 'parts'}, '/body/systemInstruction')
+    if value.get('role', 'user') not in ('user', 'system'):
+        raise InputError('unsupported_system_role', field='/body/systemInstruction/role')
+    parts = value.get('parts')
+    if not isinstance(parts, list) or not parts:
+        raise InputError('invalid_system_parts', field='/body/systemInstruction/parts')
+    texts = []
+    for index, part in enumerate(parts):
+        try:
+            checked_fields(part, {'text'}, '/body/systemInstruction/parts')
+            texts.append(text(part.get('text')))
+        except InputError as error:
+            path = f'/body/systemInstruction/parts/{index}'
+            error.field = path + '/text' if str(error) == 'invalid_text' else path
+            raise
+    return '\n'.join(texts)
+
+
+def validate_safety_settings(values):
+    """校验 Gemini 逐类安全阈值。@param values 客户端声明。@return 已校验的类别与阈值集合。"""
+    field = '/body/safetySettings'
+    if not isinstance(values, list):
+        raise InputError('invalid_gemini_safety_settings', field=field)
+    categories, thresholds = set(), set()
+    for value in values:
+        checked_fields(value, {'category', 'threshold'}, field)
+        category, threshold = value.get('category'), value.get('threshold')
+        if not isinstance(category, str) or category not in SAFETY_CATEGORIES or category in categories or threshold not in (
+                'OFF', 'BLOCK_NONE', 'BLOCK_LOW_AND_ABOVE', 'BLOCK_MEDIUM_AND_ABOVE', 'BLOCK_ONLY_HIGH', 'HARM_BLOCK_THRESHOLD_UNSPECIFIED'):
+            raise InputError('unsupported_gemini_safety_settings', field=field)
+        categories.add(category)
+        thresholds.add(threshold)
+    return categories, thresholds
+
+
 def decode_request(raw, *, fixed_model: tuple[str, str | int] | None = None):
     """校验 Gemini 业务输入。@param raw 私有信封。@param fixed_model 独立内核的固定映射。@return 本轮原生执行参数。"""
     checked_fields(raw,{'schema_version','type','request_id','model','native_model','body','system_prompt_policy','gif_frames','disable_safety_filtering','full_egress','execution_deadline'},'')
@@ -329,14 +378,8 @@ def decode_request(raw, *, fixed_model: tuple[str, str | int] | None = None):
     full_egress=raw.get('full_egress',False)
     if type(full_egress) is not bool:raise InputError('invalid_capture_policy')
     changes=[];notices=[];declared=definitions(body,changes)
-    system=[]
-    if 'systemInstruction' in body:
-        value=body['systemInstruction'];checked_fields(value,{'role','parts'},'/body/systemInstruction')
-        if value.get('role','user') not in ['user','system']:raise InputError('unsupported_system_role')
-        if not isinstance(value.get('parts'),list) or not value['parts']:raise InputError('invalid_system_parts')
-        for part in value['parts']:checked_fields(part,{'text'},'/body/systemInstruction/parts');system.append(text(part.get('text')))
     policy = raw.get('system_prompt_policy', default_policy())
-    submitted, contents, report = prepare_system('\n'.join(system), body.get('contents'), policy)
+    submitted, contents, report = prepare_system(system_instruction(body), body.get('contents'), policy)
     if 'systemInstruction' not in body:
         # 省略指令是新旧发送器共同的输入形状，原生配置无需放入空的自定义段。
         report['source'] = NATIVE_DEFAULT_SOURCE
@@ -361,15 +404,7 @@ def decode_request(raw, *, fixed_model: tuple[str, str | int] | None = None):
         notices.append({'field':'safetySettings','policy':'account_native_safety','native_field':'disableSafetyFiltering'})
     if 'safetySettings' in body:
         values=body['safetySettings']
-        if not isinstance(values,list):raise InputError('invalid_gemini_safety_settings')
-        categories=set();thresholds=set()
-        for value in values:
-            checked_fields(value,{'category','threshold'},'/body/safetySettings')
-            category,threshold=value.get('category'),value.get('threshold')
-            if not isinstance(category,str) or category not in SAFETY_CATEGORIES or category in categories or threshold not in (
-                    'OFF','BLOCK_NONE','BLOCK_LOW_AND_ABOVE','BLOCK_MEDIUM_AND_ABOVE','BLOCK_ONLY_HIGH','HARM_BLOCK_THRESHOLD_UNSPECIFIED'):
-                raise InputError('unsupported_gemini_safety_settings')
-            categories.add(category);thresholds.add(threshold)
+        categories, thresholds = validate_safety_settings(values)
         if not native_safety and thresholds-{'OFF','BLOCK_NONE'}:
             # 原生布尔开关表达不了逐类阈值，保留全部规则到同次原生请求的出站边界。
             safety_egress_rules=copy.deepcopy(values)

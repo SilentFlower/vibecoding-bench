@@ -105,6 +105,290 @@ class AgyArtifactTests(unittest.TestCase):
 class AgyRegistrationTests(unittest.TestCase):
     """验证正式源码交付的登记配套及原子输出。"""
 
+    def test_tui_candidate_keeps_equivalent_text_and_tool_identity(self) -> None:
+        """在独立解释器核对候选的提示词、正文和回填前缀合同。@return 无。"""
+        orchestrator = artifact.REPO / 'services/orchestrator'
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+import sys
+from pathlib import Path
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import system_prompt
+from agy_runtime.contract import InputError
+from agy_runtime.interactive import text_turn
+from agy_runtime.tui_supervisor import _history_key
+
+simple = {'role': 'user', 'parts': [{'text': '甲乙\n丙'}]}
+split = {'parts': [{'text': '甲', 'thought': False}, {'text': '乙\r'}, {'text': '\n丙'}]}
+body = {'contents': [split], 'safetySettings': [], 'generationConfig': {
+    'candidateCount': 1, 'responseMimeType': 'text/plain', 'stopSequences': []}}
+assert text_turn(body) == ('甲乙\n丙', [])
+assert _history_key([simple]) == _history_key([split])
+call = {'role': 'model', 'parts': [{'functionCall': {'name': 'lookup', 'id': 'original'}}]}
+other = {'role': 'model', 'parts': [{'functionCall': {'name': 'lookup', 'id': 'other'}}]}
+assert _history_key([simple, call]) == _history_key([split, call])
+assert _history_key([simple, call]) != _history_key([split, other])
+for invalid in ({**body, 'generationConfig': {'candidateCount': True}},
+                {**body, 'generationConfig': {'stopSequences': ['停止']}},
+                {**body, 'contents': [{'parts': [{'text': '甲', 'thoughtSignature': 'YWJj'}]}]}):
+    try:
+        text_turn(invalid)
+    except InputError:
+        pass
+    else:
+        raise AssertionError('有业务含义的参数不能当作默认值')
+
+system_prompt.RULE_FILE = Path(sys.argv[2]) / 'agy_runtime/resources/system-prompt-homoglyph-v1.json'
+policy = {**system_prompt.default_policy(), 'enabled': True, 'user_reminder_index': 0}
+system, turns, receipt = system_prompt.prepare_system('ABC', body['contents'], policy)
+assert system == system_prompt.REMINDER_SYSTEM_INSTRUCTION
+assert turns[0]['parts'][-1]['text'] == '<system-reminder>\nΑΒС\n</system-reminder>'
+assert receipt['source'] == 'cortex_user_reminder' and receipt['replaced_codepoints'] == 3
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
+            check=True)
+
+    def test_tui_rejections_are_private_bounded_and_keep_control_events(self) -> None:
+        """通过实际监督器协议核对拒绝归因、授权、持久化与原回执。@return 无。"""
+        orchestrator = artifact.REPO / 'services/orchestrator'
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+import io
+import json
+import stat
+import sys
+import tempfile
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+from uuid import UUID
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import tui_supervisor as supervisor
+from runtime_files import atomic_json
+
+with tempfile.TemporaryDirectory() as folder:
+    root = Path(folder)
+    binding = {'account_id': 14, 'environment_id': '1' * 32, 'environment_generation': 68}
+    config = {**binding, 'source_sha256': supervisor.interactive.SOURCE_SHA, 'memory_mib': 0,
+              'work_root': str(root / 'work'), 'session_root': str(root / 'sessions'),
+              'binary_path': str(root / 'synthetic-binary')}
+    config_path = root / 'config.json'
+    atomic_json(config_path, config)
+    path = root / 'sessions' / 'input-rejections.json'
+    row = {'role': 'user', 'parts': [{'text': 'synthetic-prompt-marker'}]}
+
+    def submission(n, body, **flags):
+        now = int(time.time() * 1000)
+        return {'type': 'submit', 'schema_version': 1, **binding, 'request_id': str(UUID(int=n)),
+                'credential_snapshot': {'account_id': 14, 'credential_generation': 1,
+                    'access_token': 'synthetic-access-marker', 'expires_at': now + 60000,
+                    'email': 'synthetic-marker@example.invalid'},
+                'api_token_id': 3, 'model': 'gemini-3.8-flash-low', 'native_model': 'MODEL_GEMINI_3_8_FLASH',
+                'deadline_unix_ms': now + 12000, 'capture_enabled': True, 'body': {'contents': [row], **body}, **flags}
+
+    def run(*requests):
+        incoming = io.BytesIO(b''.join(json.dumps(request).encode() + b'\n' for request in requests))
+        with (patch.object(sys, 'argv', ['supervisor', '--config', str(config_path)]),
+              patch.object(sys, 'stdin', SimpleNamespace(buffer=incoming)),
+              patch.object(supervisor, 'cgroup_memory', return_value={'max_bytes': 'unlimited'}),
+              patch.object(supervisor, 'ImagePool'), patch.object(supervisor, 'Output') as output):
+            assert supervisor.main() == 0
+            events = [call.args[0] for call in output.return_value.emit.call_args_list]
+        assert [event['type'] for event in events] == ['supervisor_ready', *['rejected'] * len(requests)]
+        return [event['code'] for event in events[1:]]
+
+    setting = {'generationConfig': {'temperature': 0.5}}
+    run(submission(1, setting, capture_enabled=False), submission(2, setting, account_id=15),
+        submission(3, setting, request_id='synthetic-private-id'))
+    assert not path.exists()
+    run(*(submission(n, setting) for n in range(4, 24)))
+    first = json.loads(path.read_bytes())['recent']
+    assert len(first) == 16 and first[0]['request_id'] == str(UUID(int=8))
+    assert all(item['field'] == '/body/generationConfig/temperature' for item in first)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+    schema = {'type': 'object', 'properties': {'synthetic-private-property': {
+        'type': 'array', 'items': {'type': 'object', 'properties': {'synthetic-child-field': True}}}}}
+    decl = {'name': 'synthetic_tool', 'parametersJsonSchema': schema, 'description': 'synthetic-description'}
+    tool = {'tools': [{'functionDeclarations': [decl]}]}
+    safety = [{'category': f'HARM_CATEGORY_{category}', 'threshold': 'BLOCK_MEDIUM_AND_ABOVE'}
+              for category in ('HARASSMENT', 'HATE_SPEECH', 'SEXUALLY_EXPLICIT', 'DANGEROUS_CONTENT')]
+    codes = run(submission(24, tool), submission(25, {'safetySettings': safety}),
+        submission(26, {'contents': [row, row, {'parts': [{'inlineData': {'data': 'synthetic-inline'}}]}]}),
+        submission(27, {'toolConfig': {'functionCallingConfig': {'mode': 'ANY'}}}),
+        submission(28, {'contents': [{'parts': [{'text': '@synthetic-prompt'}]}]}),
+        submission(29, {'tools': [{'functionDeclarations': [{'name': 'not a standard tool'}]}]}),
+        submission(30, {'systemInstruction': {'parts': [{'synthetic-unknown-key': 'synthetic-unknown-value'}]}}))
+    assert codes[0].startswith('invalid_tool_schema:/body/tools/0/functionDeclarations/0/parameters/')
+    assert codes[1:5] == ['agy_tui_input_unsupported', 'agy_tui_input_unsupported',
+                          'unsupported_gemini_tool_mode', 'agy_tui_input_unsupported']
+    assert codes[5] == 'invalid_tool_name'
+    raw = path.read_text()
+    assert 'synthetic' not in raw and 'BLOCK_MEDIUM_AND_ABOVE' not in raw
+    recent = json.loads(raw)['recent']
+    assert len(recent) == 16 and recent[0]['request_id'] == str(UUID(int=15))
+    assert [(item['code'], item['field']) for item in recent[-7:]] == [
+        ('invalid_tool_schema', '/body/tools/0/functionDeclarations/0/parametersJsonSchema'),
+        ('agy_tui_input_unsupported', '/body/safetySettings'),
+        ('invalid_gemini_media', '/body/contents/2/parts/0/inlineData/mimeType'),
+        ('unsupported_gemini_tool_mode', '/body/toolConfig/functionCallingConfig/mode'),
+        ('agy_tui_terminal_text_unsupported', '/body/contents/0/parts'),
+        ('invalid_tool_name', '/body/tools/0/functionDeclarations/0/name'),
+        ('unsupported_gemini_field', '/body/systemInstruction/parts/0')]
+    with patch.object(supervisor.tui_rejections, 'atomic_json', side_effect=OSError('synthetic write failure')):
+        assert run(submission(31, setting)) == ['agy_tui_input_unsupported']
+    assert path.read_text() == raw
+
+    history = [row, {**row, 'role': 'model'}, {'role':'user','parts':[{'functionResponse':{
+        'name':'synthetic-unknown','response':{}}}]}]
+    assert run(submission(32, {'safetySettings': safety, 'contents': history}, disable_safety_filtering=True),
+               submission(33, {'safetySettings': None}, disable_safety_filtering=True),
+               submission(34, {'safetySettings': [safety[0], safety[0]]}, disable_safety_filtering=True),
+               submission(35, {'safetySettings': [{'category': safety[0]['category'], 'threshold': 'synthetic-invalid'}]},
+                          disable_safety_filtering=True)) == [
+        'agy_tui_input_unsupported', 'invalid_gemini_safety_settings',
+        'unsupported_gemini_safety_settings', 'unsupported_gemini_safety_settings']
+    assert not (root / 'sessions' / 'safety-policy.json').exists()
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
+            check=True)
+
+    def test_client_history_is_read_only_scoped_and_complete(self) -> None:
+        """覆盖历史角色、旧别名、主问题和跨页完整性。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+import sys
+import tempfile
+from pathlib import Path
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import tui_history
+from agy_runtime.contract import InputError
+from runtime_files import atomic_json
+source = '早期独有词' + ('史料abc' * 13000) + '近轮独有词'
+rows = [{'role':'user','parts':[{'text':source}]},
+        {'role':'model','parts':[{'functionCall':{'name':'old','args':{'p':'first'}},'thoughtSignature':'private-opaque'}]},
+        {'role':'user','parts':[{'functionResponse':{'name':'legacy-alias','response':{'value':'完成标记'}}}]},
+        {'role':'model','parts':[{'text':'此前的最新一句。'}]}]
+history = tui_history.client_history(rows)
+text = ''.join(history.pages)
+assert source in text and '完成标记' in text and 'private-opaque' not in text
+assert all(len(page.encode()) <= tui_history.PAGE_BYTES for page in history.pages)
+assert history.needs_reader() and history.tool_name([{'name':'read_client_history'}]) != 'read_client_history'
+history.reader = history.tool_name([])
+prompt = history.prompt('继续', history.reader)
+assert '继续' in prompt and '此前的最新一句。' in prompt
+assert history.lookup({'page':1})['client_history'] == history.pages[0]
+assert history.lookup({'search':'完成标记'})['pages']
+assert history.lookup({'page':'../secret'}).get('error')
+try:
+    history.prompt('超' * 100000, history.reader)
+except InputError:
+    pass
+else:
+    raise AssertionError('过长的新问题不应被截断')
+try:
+    tui_history.client_history(rows[:2])
+except InputError:
+    pass
+else:
+    raise AssertionError('外部在途工具不能作为已完成资料')
+with tempfile.TemporaryDirectory() as name:
+    root = Path(name)
+    history.save(root)
+    assert tui_history.restore(root, history.digest()).pages == history.pages
+    atomic_json(root/'client-history-pages/0.json', {'text':'不同资料'})
+    try:
+        tui_history.restore(root, history.digest())
+    except InputError:
+        pass
+    else:
+        raise AssertionError('已绑定的会话不可取用被替换的资料')
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
+                        str(artifact.REPO / 'services/orchestrator')], check=True)
+
+    def test_tui_current_inline_images_keep_text_and_validation_paths(self) -> None:
+        """验证当前多段文字、真实图片和私有错误字段归属。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+import base64
+import struct
+import sys
+import zlib
+sys.path[:0] = sys.argv[1:]
+from types import SimpleNamespace
+from agy_runtime import interactive, tui_history, tui_rejections
+from agy_runtime.contract import InputError
+
+rows = ['上轮回复', '  ▸ 📎 2 media attached (2 files)', '', '', '─' * 24, '>', '─' * 24, '? for shortcuts']
+terminal = SimpleNamespace(projection=SimpleNamespace(_visible_rows=lambda: rows))
+assert tui_history._attachment_count(terminal) == 2
+rows.insert(2, '本轮普通正文')
+assert tui_history._attachment_count(terminal) == 0
+
+def chunk(kind, raw):
+    return struct.pack('>I', len(raw)) + kind + raw + struct.pack('>I', zlib.crc32(kind + raw))
+png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 1, 1, 8, 2, 0, 0, 0)) +
+       chunk(b'IDAT', zlib.compress(b'\0\x01\x02\x03')) + chunk(b'IEND', b''))
+data = base64.b64encode(png).decode()
+
+def parse(part, images, offset=0):
+    return interactive.text_turn({'contents': [{'role':'user','parts':[{'text':'原'},{'text':'始'},{'text':'问题'},part]}]},
+                                 contents_offset=360, parts_offset=offset, current_images=images)
+
+images = []
+assert parse({'inline_data':{'mime_type':'image/png','data':data}}, images) == ('原始问题', [])
+assert len(images) == 1 and base64.b64decode(images[0]['data']) == png
+only = []
+assert interactive.text_turn({'contents':[{'parts':[{'inlineData':{'mimeType':'image/png','data':data}}]}]},
+                             current_images=only)[0] == '本轮用户仅提交图片附件。'
+assert only == images
+# 原编辑框在重绘前看不到刚粘贴的指示。一次正常重绘必须保留同一份已写入附件。
+import tempfile
+from pathlib import Path
+pending = bytearray()
+paths = []
+resizes = []
+rows[:] = ['旧内容', '─' * 24, '>', '─' * 24, '? for shortcuts']
+def advance(until, cancelled):
+    if pending:
+        raw = bytes(pending)
+        assert raw.startswith(b'\x1b[200~') and raw.endswith(b'\x1b[201~')
+        path = Path(raw[6:-6].decode())
+        assert path.read_bytes() == png
+        paths.append(path)
+        pending.clear()
+def redraw():
+    resizes.append(True)
+    rows[:] = ['  ▸ 📎 1 media attached (file)', '', '', '─' * 24, '>', '─' * 24, '? for shortcuts']
+terminal.pending, terminal.advance, terminal.redraw = pending, advance, redraw
+with tempfile.TemporaryDirectory() as root:
+    tui_history.attach_images(images, Path(root), terminal, None, None)
+assert len(paths) == len(resizes) == 1 and not paths[0].exists()
+
+for part, suffix, code in [
+        ({'inlineData':{'mimeType':'application/pdf','data':data}}, 'inlineData/mimeType','unsupported_gemini_media_type'),
+        ({'inline_data':{'mime_type':'video/mp4','data':data}}, 'inline_data/mime_type','unsupported_gemini_media_type'),
+        ({'inlineData':{'data':data}}, 'inlineData/mimeType','invalid_gemini_media'),
+        ({'inlineData':{'mimeType':'image/png','data':'YWJj'}}, 'inlineData/data','invalid_gemini_png'),
+        ({'inlineData':{'mimeType':'image/jpeg','data':data}}, 'inlineData/data','invalid_gemini_media'),
+        ({'fileData':{'fileUri':'file:///private/sample.png'}}, 'fileData',None)]:
+    target = []
+    try:
+        parse(part, target, offset=2)
+    except InputError as error:
+        assert str(error) == 'agy_tui_input_unsupported' and error.diagnostic_code == code
+        assert error.field == '/body/contents/360/parts/5/' + suffix and tui_rejections.STANDARD_FIELD.fullmatch(error.field)
+    else:
+        raise AssertionError('输入校验应在提交前拒绝')
+    assert not target
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
+                        str(artifact.REPO / 'services/orchestrator')], check=True)
+
     def test_registration_rebuild_matches_frozen_release(self) -> None:
         """禁用站点依赖后实际编译并登记两个候选，核对归档和收据。@return 无。"""
         with tempfile.TemporaryDirectory() as temporary:
@@ -115,7 +399,7 @@ class AgyRegistrationTests(unittest.TestCase):
             self.assertEqual(artifact.REGISTRATION_SHA256, hashlib.sha256(target.read_bytes()).hexdigest())
             with tarfile.open(target, 'r:gz') as archive:
                 files = {item.name for item in archive.getmembers() if item.isfile()}
-            self.assertEqual(71, len(files))
+            self.assertEqual(73, len(files))
             self.assertEqual({f'{identifier}/kernel.json' for identifier in artifact.REGISTRATION_KERNELS},
                 {name for name in files if name.endswith('/kernel.json')})
 

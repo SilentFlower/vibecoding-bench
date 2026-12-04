@@ -17,12 +17,13 @@ from threading import Event
 from unicodedata import category
 from uuid import UUID, uuid4
 
-from runtime_files import atomic_json
+from runtime_files import atomic_json, atomic_text
 
 from .contract import InputError
 from .credentials import TOKEN_PATH, publish_access_document, read_private
 from .headless_search import PERMISSIONS
 from .storage import private_dir
+from . import tui_history
 from .tui_caller_tools import CallerTools, tool_definitions
 from .tui_caller_stdio import SERVER
 
@@ -30,6 +31,9 @@ SOURCE_SHA = 'f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48'
 SOURCE_BYTES = 281662176
 TEXT_PROJECTION = True
 TRACKS_SUBMISSION = True
+SYSTEM_PROMPT_POLICY = True
+CLIENT_HISTORY = True
+CURRENT_IMAGES = True
 TRANSCRIPT = Path('.gemini/antigravity-cli/brain')
 READY = b'? for shortcuts'
 TERMINAL_STOP_SECONDS = 2
@@ -58,33 +62,89 @@ BUSY_CAPTION = 'esc to cancel'
 INTERRUPTED_EDITOR = '  ⎿  Interrupted · What should Antigravity CLI do instead?'
 
 
-def text_turn(body):
-    """解析交替的纯文本历史及新轮。@param body 已冻结的 Gemini 正文。@return 新问题和待核对前缀。"""
+def plain_text(part):
+    """识别可无损交给终端的普通文本。@param part 原始消息分片。@return 文本或空标记。"""
+    if (isinstance(part, dict) and set(part) <= {'text', 'thought'}
+            and part.get('thought', False) is False and isinstance(part.get('text'), str)):
+        return part['text']
+    return None
+
+
+def combine_text(fragments):
+    """合并纯文本并采用终端换行。@param fragments 相邻文本段。@return 合并后的文本。"""
+    return ''.join(fragments).replace('\r\n', '\n')
+
+
+def text_turn(body, *, contents_offset=0, parts_offset=0, current_images=None):
+    """解析交替的纯文本历史及新轮。@param body Gemini 正文。@param contents_offset 正文中首轮下标。
+    @param parts_offset 拆分旧回填后的当前 Part 起点。@param current_images 可选，本轮验证后的附件列表。@return 新问题与待核对前缀。"""
     generation = body.get('generationConfig', {})
+    generation_path = '/body/generationConfig'
+    unsupported = 'agy_tui_input_unsupported'
     if isinstance(generation, dict) and 'maxOutputTokens' in generation:
-        raise InputError('agy_max_output_tokens_unsupported:/body/generationConfig/maxOutputTokens')
-    if ('contents' not in body or set(body) - {'contents', 'generationConfig'}
-            or not isinstance(generation, dict) or set(generation) - {'responseModalities'}
-            or generation.get('responseModalities', []) not in ([], ['TEXT'])):
-        raise InputError('agy_tui_input_unsupported')
+        raise InputError('agy_max_output_tokens_unsupported:/body/generationConfig/maxOutputTokens',
+                         field=generation_path + '/maxOutputTokens')
+    if 'contents' not in body:
+        raise InputError(unsupported, field='/body/contents')
+    if set(body) - {'contents', 'generationConfig', 'safetySettings'}:
+        raise InputError(unsupported, field='/body/cachedContent' if 'cachedContent' in body else '/body')
+    if body.get('safetySettings', []) != []:
+        raise InputError(unsupported, field='/body/safetySettings')
+    if not isinstance(generation, dict):
+        raise InputError(unsupported, field=generation_path)
+    if set(generation) - {'responseModalities', 'candidateCount', 'responseMimeType', 'stopSequences'}:
+        known = ('temperature', 'topP', 'topK', 'thinkingConfig', 'responseSchema', 'responseJsonSchema', 'seed',
+                 'presencePenalty', 'frequencyPenalty', 'responseLogprobs', 'logprobs', 'mediaResolution')
+        field = next((key for key in known if key in generation), None)
+        raise InputError(unsupported, field=f'{generation_path}/{field}' if field else generation_path)
+    defaults = {'responseModalities': generation.get('responseModalities', []) in ([], ['TEXT']),
+                'candidateCount': type(generation.get('candidateCount', 1)) is int and generation.get('candidateCount', 1) == 1,
+                'responseMimeType': generation.get('responseMimeType', 'text/plain') == 'text/plain',
+                'stopSequences': generation.get('stopSequences', []) == []}
+    for key, supported in defaults.items():
+        if not supported:
+            raise InputError(unsupported, field=f'{generation_path}/{key}')
     contents = body['contents']
     if not isinstance(contents, list) or len(contents) % 2 != 1:
-        raise InputError('agy_tui_input_unsupported')
+        raise InputError(unsupported, field='/body/contents')
     texts = []
     for index, turn in enumerate(contents):
+        location = f'/body/contents/{contents_offset + index}'
         role = 'model' if index % 2 else 'user'
-        if not isinstance(turn, dict) or set(turn) != {'role', 'parts'} or turn['role'] != role:
-            raise InputError('agy_tui_input_unsupported')
-        parts = turn['parts']
-        if not isinstance(parts, list) or len(parts) != 1:
-            raise InputError('agy_tui_input_unsupported')
-        part = parts[0]
-        text = part.get('text') if isinstance(part, dict) and set(part) == {'text'} else None
-        if not isinstance(text, str) or not text.strip():
-            raise InputError('agy_tui_input_unsupported')
+        if not isinstance(turn, dict) or set(turn) - {'role', 'parts'}:
+            raise InputError(unsupported, field=location)
+        if turn.get('role', 'user') != role:
+            raise InputError(unsupported, field=location + '/role')
+        parts = turn.get('parts')
+        if not isinstance(parts, list) or not parts:
+            raise InputError(unsupported, field=location + '/parts')
+        fragments = []
+        for part_index, part in enumerate(parts, start=parts_offset):
+            if (current_images is not None and index == len(contents) - 1 and isinstance(part, dict)
+                    and ('inlineData' in part or 'inline_data' in part)):
+                current_images.append(tui_history.inline_image(part, f'{location}/parts/{part_index}', role))
+                continue
+            fragment = plain_text(part)
+            if fragment is None:
+                part_path = f'{location}/parts/{part_index}'
+                if isinstance(part, dict):
+                    known = ('inlineData', 'fileData', 'functionCall', 'functionResponse', 'thoughtSignature',
+                             'executableCode', 'codeExecutionResult', 'videoMetadata', 'thought', 'text')
+                    field = next((key for key in known if key in part and (key != 'text' or not isinstance(part[key], str))
+                                  and (key != 'thought' or part[key] is not False)), None)
+                    if field is not None:
+                        part_path += '/' + field
+                raise InputError(unsupported, field=part_path)
+            fragments.append(fragment)
+        text = combine_text(fragments)
+        if not text.strip():
+            if not (current_images and index == len(contents) - 1):
+                raise InputError(unsupported, field=location + '/parts')
+            # 原厂终端单独回车只保留附件；中性说明使其提交真实图片，不添加用户问题。
+            text = '本轮用户仅提交图片附件。'
         texts.append(text)
     if SHELL_ESCAPES.search(texts[-1]):
-        raise InputError('agy_tui_input_unsupported')
+        raise InputError(unsupported, field=location + '/parts', diagnostic_code='agy_tui_terminal_text_unsupported')
     return texts[-1], texts[:-1]
 
 
@@ -197,11 +257,12 @@ def verify_history(folder, previous, history):
         raise InputError('agy_tui_history_mismatch')
 
 
-def _paths(folder, snapshot, caller=None):
+def _paths(folder, snapshot, caller=None, *, system=''):
     home, work = private_dir(folder / 'home'), private_dir(folder / 'work')
     agents = private_dir(work / '.agents' / 'agents')
     spec = AGENT.replace('inheritMcp: false', 'inheritMcp: true') if caller else AGENT
-    (agents / (AGENT_NAME + '.md')).write_text(spec, encoding='utf-8')
+    # 客户指令留在固定 frontmatter 之后，工具许可和继承选项继续由受管配置提供。
+    atomic_text(agents / (AGENT_NAME + '.md'), spec + system)
     app = home / '.gemini/antigravity-cli'
     atomic_json(app / 'cache/onboarding.json', {'consumerOnboardingComplete': True, 'onboardingComplete': True})
     settings = {'trustedWorkspaces': [str(work)], 'altScreenMode': 'always', **PERMISSIONS}
@@ -330,6 +391,7 @@ class Terminal:
         work_width = len(os.fsencode(work))
         if work_width + 20 > columns:
             columns = work_width + 40
+        self.base_columns = columns
         size = struct.pack('HHHH', rows, columns, 0, 0)
         self.projection = TextProjection(columns, rows)
         self.master, slave = os.openpty()
@@ -392,6 +454,13 @@ class Terminal:
                 return
             del self.pending[:count]
 
+    def redraw(self):
+        """沿正常 PTY 尺寸通知请求原厂重绘当前编辑区。@return 无。"""
+        screen = self.projection.screen
+        columns = self.base_columns + 1 if screen.columns == self.base_columns else self.base_columns
+        screen.resize(lines=screen.lines, columns=columns)
+        fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack('HHHH', screen.lines, columns, 0, 0))
+
     def send(self, prompt, *, before_write=None):
         """将业务文本作为一次 bracketed paste 送入已就绪编辑区。
         @param prompt 已核验文本。@param before_write 首次尝试写入本轮正文前调用。@return 无。
@@ -435,7 +504,8 @@ def _model_usage(row):
     return usage
 
 
-def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_planner=None, cancel_receipt=False):
+def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_planner=None, cancel_receipt=False,
+            image_count=None):
     brain = home / TRANSCRIPT
     if not brain.is_dir():
         return None, None, False
@@ -477,6 +547,12 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                     if matched:
                         raise InputError('agy_tui_turn_ownership_changed')
                     matched = explicit_input and (not cancel_receipt or row['status'] == 'DONE')
+                    if matched and image_count is not None:
+                        media = row.get('media', [])
+                        if (not isinstance(media, list) or len(media) != image_count
+                                or any(not isinstance(item, dict) or not str(item.get('mime_type', '')).startswith('image/')
+                                       for item in media)):
+                            raise InputError('agy_tui_unverified_answer')
                 elif matched and after_planner is not None and step <= after_planner:
                     continue
                 elif cancelled_step is not None and kind != 'ERROR_MESSAGE':
@@ -526,14 +602,23 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
 class Conversation:
     """保留同一受管会话的真实 PTY 和当前档案坐标。"""
 
-    def __init__(self, image, folder, snapshot, proxy, model, previous, *, tools=None):
+    def __init__(self, image, folder, snapshot, proxy, model, previous, *, tools=None, system='', history=None):
         """在原生目录新建或恢复进程。@param image 已验执行体。@param folder 原会话目录。
         @param snapshot 当前受管 AT。@param proxy 原账号代理。@param model 已选模型。
-        @param previous 已确认上轮坐标。@param tools 标准 MCP 声明。@return 无。
+        @param previous 已确认上轮坐标。@param tools 标准 MCP 声明。@param system 冻结系统文本。
+        @param history 首次导入的调用方只读资料。@return 无。
         """
         self.tools = tools or []
-        self.caller = CallerTools(folder, self.tools) if self.tools else None
+        self.importing = history is not None
+        self.history = history or (tui_history.restore(folder, previous['client_history']) if previous and previous.get('client_history') else None)
+        self.page_reader = self.history.reader if self.history else None
+        if self.page_reader and any(item['name'] == self.page_reader for item in self.tools):
+            raise InputError('agy_tui_history_mismatch')
+        declarations = [*self.tools, self.history.definition(self.page_reader)] if self.page_reader else self.tools
+        self.caller = CallerTools(folder, declarations) if declarations else None
+        self.planned_calls = None
         self.prompt = None
+        self.input_image_count = 0
         self.after_planner = None
         self.model = model
         self.resume = previous['session'] if previous else None
@@ -543,7 +628,10 @@ class Conversation:
         self.ready = False
         self.interrupted_step = None
         try:
-            self.home, work = _paths(folder, snapshot, self.caller) if self.caller else _paths(folder, snapshot)
+            if self.importing:
+                self.history.save(folder)
+            self.home, work = _paths(folder, snapshot, self.caller, system=system)
+            self.work = work
             if self.resume and not (self.home / '.gemini/antigravity-cli/conversations' / (self.resume + '.db')).is_file():
                 raise InputError('agy_tui_session_missing')
             self.terminal = Terminal(image, self.home, work, model, proxy, self.resume)
@@ -557,10 +645,10 @@ class Conversation:
         """确认原厂进程仍存活。@return 原终端是否可复用。"""
         return not self.closed and self.terminal.process.poll() is None
 
-    def ask(self, prompt, until, cancelled, *, project=None, before_write=None):
+    def ask(self, prompt, until, cancelled, *, project=None, before_write=None, images=()):
         """提交新的本会话文字并读取原生档案。@param prompt 冻结正文。
         @param until 原单调截止。@param cancelled 原取消通知。
-        @param project SSE 正文回调或空。@param before_write 首次写入本轮输入前的宿主回调。
+        @param project SSE 正文回调或空。@param before_write 首次写入本轮输入前的宿主回调。@param images 本轮新图。
         @return 同轮未发正文与用量。
         """
         terminal = self.terminal
@@ -575,6 +663,14 @@ class Conversation:
             self._continue_interrupted(until, cancelled)
         if self.prompt is not None:
             raise InputError('agy_tui_session_busy')
+        if self.importing:
+            prompt = self.history.prompt(prompt, self.page_reader, current_image_count=len(images))
+            images = [*self.history.images, *images]
+            self.history.images.clear()
+            self.importing = False
+        tui_history.attach_images(images, self.work, terminal, until, cancelled,
+                                  clear_previous=self.input_image_count > 0)
+        self.input_image_count = len(images)
         self.prompt = prompt
         self.after_planner = None
         # 工具卡片和批准提示有独立的终端重绘。使用原生步骤的精确正文。
@@ -606,7 +702,7 @@ class Conversation:
             while True:
                 terminal.advance(until, closing)
                 _, receipt, _ = _answer(self.home, self.resume, self.cursor, self.prompt, self.model,
-                                         after_planner=self.after_planner, cancel_receipt=True)
+                                         after_planner=self.after_planner, cancel_receipt=True, image_count=self.input_image_count)
                 if receipt:
                     if not can_continue:
                         return
@@ -621,7 +717,7 @@ class Conversation:
             # 空闲期间可能出现重绘或迟到步骤。写入新问题前再核对原 PTY。
             while terminal.pending or select.select([terminal.master], [], [], 0)[0]:
                 terminal.advance(until, cancelled)
-            _, receipt, _ = _answer(self.home, self.resume, self.cursor, self.prompt, self.model, cancel_receipt=True)
+            _, receipt, _ = _answer(self.home, self.resume, self.cursor, self.prompt, self.model, cancel_receipt=True, image_count=self.input_image_count)
         except (OSError, ValueError, KeyError, TypeError) as error:
             if isinstance(error, InputError) and str(error) in ('request_cancelled', 'request_deadline_exceeded'):
                 raise
@@ -640,7 +736,7 @@ class Conversation:
             if not terminal.pending:
                 prefix = projection.prefix() if projection else ''
                 owner, answer, projectable = _answer(self.home, self.resume, self.cursor, self.prompt, self.model,
-                                                     prefix, after_planner=self.after_planner)
+                                                     prefix, after_planner=self.after_planner, image_count=self.input_image_count)
                 if answer:
                     if not answer['text'].startswith(sent):
                         raise InputError('agy_tui_stream_mismatch')
@@ -652,6 +748,12 @@ class Conversation:
                             continue
                         answer.pop('native_calls')
                         self.resume, self.after_planner = owner, answer['step']
+                        if self.page_reader:
+                            self.planned_calls = calls
+                            calls = [call for call in calls if call['name'] != self.page_reader]
+                            if not calls:
+                                self._deliver([], until, cancelled, None)
+                                continue
                         return {**answer, 'calls': calls, 'worker_id': self.worker_id}
                     self.resume, self.cursor = answer['session'], answer['step']
                     self.prompt = None
@@ -668,13 +770,34 @@ class Conversation:
         """
         if not self.caller or self.prompt is None or self.after_planner is None:
             raise InputError('gemini_pending_results_mismatch')
+        self._deliver(results, until, cancelled, on_delivered)
+        return self._wait(until, cancelled, None, project)
+
+    def _deliver(self, results, until, cancelled, on_delivered):
+        if self.page_reader:
+            if not self.planned_calls:
+                raise InputError('gemini_pending_results_mismatch')
+            incoming = iter(results)
+            ordered = []
+            for call in self.planned_calls:
+                if call['name'] == self.page_reader:
+                    ordered.append({'id': call['id'], 'name': self.page_reader, 'response': self.history.lookup(call['args'])})
+                else:
+                    result = next(incoming, None)
+                    if result is None:
+                        raise InputError('gemini_pending_results_mismatch')
+                    ordered.append(result)
+            if next(incoming, None) is not None:
+                raise InputError('gemini_pending_results_mismatch')
+            results = ordered
         self.caller.accept(results)
         while True:
             self.terminal.advance(until, cancelled)
             if self.caller.deliver():
+                self.planned_calls = None
                 if on_delivered:
                     on_delivered()
-                return self._wait(until, cancelled, None, project)
+                return
 
     def close(self):
         """收口实际原生进程并移除 AT 副本。@return 无。"""
@@ -689,15 +812,17 @@ class Conversation:
             (self.home / TOKEN_PATH).unlink(missing_ok=True)
 
 
-def run_turn(image, folder, snapshot, proxy, model, prompt, until, cancelled, previous, *, project=None):
+def run_turn(image, folder, snapshot, proxy, model, prompt, until, cancelled, previous, *,
+             project=None, system='', before_write=None):
     """运行独立原厂交互轮并核对结束档案。
     @param image 固定 ELF FD。@param folder 会话根。@param snapshot 同代 AT-only 快照。
     @param proxy 账号代理。@param model 已选公开模型。@param prompt 原文本。
     @param until 原单调截止。@param cancelled 取消通知。@param previous 历史原厂坐标或空。
-    @param project SSE 正文回调或空。@return 原厂会话、步骤、未发正文和实际用量。
+    @param project SSE 正文回调或空。@param system 冻结系统文本。@param before_write 提交边界回调。
+    @return 原厂会话、步骤、未发正文和实际用量。
     """
-    actor = Conversation(image, folder, snapshot, proxy, model, previous)
+    actor = Conversation(image, folder, snapshot, proxy, model, previous, system=system)
     try:
-        return actor.ask(prompt, until, cancelled, project=project)
+        return actor.ask(prompt, until, cancelled, project=project, before_write=before_write)
     finally:
         actor.close()

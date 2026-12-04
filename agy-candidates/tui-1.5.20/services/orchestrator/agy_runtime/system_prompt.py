@@ -7,6 +7,8 @@ from pathlib import Path
 from .contract import InputError
 
 RULE_VERSION = 'new-api-homoglyph-v1'
+RULE_FILE = Path('/opt/v3/python/agy_runtime/resources/system-prompt-homoglyph-v1.json')
+RULE_SHA256 = '5f54c46b6971a51d6199d208afecaa262e792a8a28524c4db48a9bb859106a5f'
 POLICY_SOURCE = 'cortex_custom_system'
 USER_REMINDER_SOURCE = 'cortex_user_reminder'
 NATIVE_DEFAULT_SOURCE = 'cortex_native_default'
@@ -47,14 +49,21 @@ def decode_policy(value) -> dict:
 @lru_cache(maxsize=1)
 def _rule() -> tuple[dict, str]:
     """读取已随镜像核验的单一字符表。@return 固定映射与资源摘要。"""
-    raw = (Path(__file__).parent / 'resources/system-prompt-homoglyph-v1.json').read_bytes()
+    # 交互候选只登记 Python 源码，复用只读账号镜像中的冻结规则。
+    try:
+        raw = RULE_FILE.read_bytes()
+    except OSError:
+        raise InputError('invalid_system_prompt_rule') from None
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != RULE_SHA256:
+        raise InputError('invalid_system_prompt_rule')
     value = json.loads(raw)
     mapping = value.get('mapping')
     if value.get('schema_version') != 1 or value.get('rule_version') != RULE_VERSION or not isinstance(mapping, dict) or len(mapping) != 26:
         raise InputError('invalid_system_prompt_rule')
     if any(len(key) != 1 or not key.isascii() or not key.isalpha() or not isinstance(target, str) or len(target) != 1 or target.isascii() or target in mapping for key, target in mapping.items()):
         raise InputError('invalid_system_prompt_rule')
-    return mapping, hashlib.sha256(raw).hexdigest()
+    return mapping, digest
 
 
 def transform_system(system: str, policy: dict) -> tuple[str, dict]:
@@ -87,7 +96,7 @@ def prepare_system(system: str, contents, policy: dict) -> tuple[str, list, dict
         raise InputError('invalid_system_reminder_target')
     message = contents[index]
     parts = message.get('parts') if isinstance(message, dict) else None
-    if not isinstance(parts, list) or not parts or message.get('role') != 'user' or any(
+    if not isinstance(parts, list) or not parts or message.get('role', 'user') != 'user' or any(
         not isinstance(part, dict) or 'functionResponse' in part for part in parts
     ):
         raise InputError('invalid_system_reminder_target')
