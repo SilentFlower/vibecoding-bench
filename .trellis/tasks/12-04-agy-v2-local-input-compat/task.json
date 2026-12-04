@@ -1,0 +1,42 @@
+{
+  "id": "agy-v2-local-input-compat",
+  "name": "agy-v2-local-input-compat",
+  "title": "对照 Claude Code V2 修复 AGY V2 本地输入误拒",
+  "description": "",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "orchestrator",
+  "priority": "P1",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-12-04",
+  "completedAt": "2026-12-04",
+  "closeout": {
+    "status": "closed",
+    "closedAt": "2026-12-04T05:05:52Z",
+    "blockers": []
+  },
+  "branch": "fix/agy-v2-local-input-compat",
+  "base_branch": "flower2api",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {},
+  "progress": {
+    "updatedAt": "2026-12-04T05:05:52.586859+00:00",
+    "completedSteps": [
+      "修复 AGY V2 外部历史和工具回填误拒并验证固定 CLI 与两个公开协议",
+      "完成历史工具图片与归档边界修复、US 单账号热更和正式 Gemini 验收",
+      "推送独立修复分支并更新运行时规范"
+    ],
+    "partialStep": null,
+    "nextStep": "配套网关和账号发送器可随后续系统发行上线",
+    "notes": "US 账号 14 第 69 代已使用 ebe9120a。"
+  }
+}
