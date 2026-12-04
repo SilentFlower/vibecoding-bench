@@ -2549,7 +2549,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 公共目录把令牌可见且可用的 `gemini-*` 模型的 `low`、`medium`、`high`、`tiered`、`xhigh` 后缀版本合并为一条基础名称。相同基础名称跨账号去重。Claude、GPT 和管理端账号原生目录保留实际名称。
 - 带档位的 Gemini 名称仍按完整名称匹配。基础名称显式给出有效档位时先匹配该档位，再匹配真实的同名无后缀型号。`thinkingLevel` 优先于 `thinkingBudget`，`MINIMAL` 视为 `low`，预算 `0–1024`、`1025–8192`、`-1` 或 `8193` 及以上分别对应 `low`、`medium`、`high`。省略档位时先找真实同名型号，再按 `high`、`medium`、`low`、`tiered`、`xhigh` 匹配目录。相同优先级继续按原账号负载排序。
 - 基础名称和变体都只从令牌权限内账号的真实目录映射到原生执行 ID。目录存在且没有有效映射返回 Gemini 404。当前令牌无可见目录或已知模型暂不可用时沿原 503 路径。网关在原始入站采集后消费 `thinkingConfig`，通过已有私有协议发送目录型号及其执行 ID。请求诊断保留客户端模型名和实际提交的原生 ID，认证恢复和工具续轮沿用选定型号。
-- 原生V1兼容接收后忽略temperature/topP，记录字段及policy=native_default，并将maxOutputTokens映射为原生maxTokens。V2的输出上限拒绝沿[候选登记与改选](#agy-candidate-selection)。工具、签名及其他输入继续按实际能力校验。原生V1的SSE即时交付首个 `functionCall` 前的源帧。原生确认工具轮待回填后，网关登记归属，将缓冲的后续帧聚合成一条 SSE 事件，按原顺序保留 Part、签名、终态和用量。非流式沿同一执行路径聚合 Parts、未知扩展及 usage。禁止伪造 STOP、[DONE] 或成功用量。
+- 1.5.20 的 V1、V2 接收 `temperature`、`topP`、`topK`，分别记录 `policy=native_default`。V1 将 `maxOutputTokens` 映射为原生 `maxTokens`，V2 记录交互 CLI 使用原厂上限。工具、签名及其他输入继续按实际能力校验。原生V1的SSE即时交付首个 `functionCall` 前的源帧。原生确认工具轮待回填后，网关登记归属，将缓冲的后续帧聚合成一条 SSE 事件，按原顺序保留 Part、签名、终态和用量。非流式沿同一执行路径聚合 Parts、未知扩展及 usage。禁止伪造 STOP、[DONE] 或成功用量。
 - 外部小写 web_search 的无属性限制空声明补字符串 query。显式字段和闭合 Schema 保留。入站采集保存实际客户端正文，原生 MCP 列表与出站参数一致。
 - 数组 `items` 缺失、为 `null`、`true` 或裸 `{}` 时，规范化为 `{"anyOf":[{}]}`，使 AGY 1.5.9 出站包含 `items:{}`。`items:false` 以 `maxItems:0` 表示。`prefixItems` 与旧式 `items:[]` 投影为单个元素 Schema，闭合元组保留 `maxItems` 上限，已有更小上限优先。原生接口按统一元素 Schema 表达元组，位置约束会丢失。工具调用和结果仍使用原 JSON 值。字符串 `const` 与已有 `enum` 取交集并输出单值 `enum`。
 - 内置1.5.9的OAuth观察器核对完整原版SHA、映像身份及四个指令指纹。原生路由为0xa098532，channelModelResponseStream.Receive接收返回位置0x95d1e90，遥测0x89ed91f，codeassist Scanner栈检查后0x95f3212。Receive在AL给出接收结果、RCX给出已核对的GetChatMessageResponse。Scanner原块先私有归档，再解开SSE及response信封。EOF保留错误未知标记，业务成功同时要求源finishReason/安全拦截终态及真实控制RPC成功。部分文本、usage或通道关闭单独出现均不算成功。
@@ -2765,6 +2765,9 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 独立系统文本进入官方自定义 Agent 的正文。网关指定用户提醒时，仅把处理后的文本附到首次匹配的用户输入。规则从账号镜像只读路径加载并验证原固定摘要。发送前确认 Agent 已就绪及实际输入，旧工具续轮核对已应用指令。
 - 受管会话保存已应用 Agent 正文和提醒的身份。冷恢复沿原厂会话保存的 Agent。会话中途改变系统指令时，使用新会话。工具回填保留原作业、主体、会话和适配修订。
 - 普通文本可用默认用户角色和多个相邻片段。仅 `thought:false` 等同于缺省，纯文本按顺序连接，合并后的 CRLF 用 LF。历史摘要采用同一规则。工具调用和结果身份及签名继续按原字段核对。
+- V1、V2 均在处理 `functionCallingConfig.mode=NONE` 后跳过声明登记。已启用的函数在 MCP 声明、模型历史调用及结果中共享同一名称和参数映射。公开回填沿用原始名称、业务参数与调用 ID。返回 Schema 以声明说明交付给模型。命名图片的 `displayName` 作为数据随对应附件进入模型输入。
+- `POST /v1/messages` 的 `top_k` 和 `stop_sequences` 分别映射为 `generationConfig.topK` 和 `generationConfig.stopSequences`。网关跨分片匹配可见正文，保留实际模型用量。命中后 Messages 返回 `stop_reason=stop_sequence` 及命中的原字符串。原作业完成或停止后工具作业确认取消，才向调用方交付成功终态。
+- V2 将已确认的公开输入和可见回答保存于原账号、令牌和会话所属的私有目录。小检查点引用增量历史段的摘要及精确长度。命中停止词后，同一公开会话从可见前缀恢复。只有摘要的旧版会话可通过补发原前缀继续。
 - Messages 的 `max_tokens` 由网关转换为 `generationConfig.maxOutputTokens`。AGY 1.5.20 V2 将它和 Gemini 直接传入的同一字段作为兼容参数接收。交互 CLI 使用原厂输出上限。
 - 交互 CLI 使用原厂安全过滤。V1 安全选项只在回执标记 `native_default`。完整出站采集请求正常生成；获授权且该功能不受支持时，交互内核发送 `capture_status=failed` 和原因 `agy_tui_full_egress_unsupported`。采集关闭时报告 `disabled`。两种情况都不进入后台采集队列。
 - V2 在原私有 `rejected` 事件之后记录具备 Debug 授权且匹配账号环境绑定的拒绝。`/native/agy-tui-sessions/<adapter_revision>/input-rejections.json` 原子保留最近 16 条，文件权限 0600。条目只含网关尝试 UUID、允许的错误码和标准 Gemini 路径。工具 schema 的归因止于 `parameters` 或 `parametersJsonSchema`，省略其子树的动态字段。诊断写入失败时原拒绝照常交付。
@@ -2786,13 +2789,16 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 | `candidateCount=1`、`responseMimeType=text/plain`、空 `stopSequences` 或空 `safetySettings` | 按原厂默认的单条纯文本请求执行 |
 | 同会话的 Agent 正文失配、历史提醒失配 | 分别用 `agy_tui_system_prompt_session_changed`、`agy_tui_system_reminder_history_mismatch` 拒绝 |
 | 不同原工具 ID、结果、归属或应用提示词 | 沿原回执校验拒绝，不再次提交工具结果 |
-| 非默认输出类型、非空停止序列或 GIF 配置 | 保留具体的能力拒绝 |
+| 客户端停止词跨两个可见文本分片 | 返回第一个完整命中之前的正文。思考与工具参数各自保持原义 |
+| 非默认输出类型或 V2 请求对实际 GIF 拆帧 | 返回对应能力错误。纯文本轮可携带空操作的拆帧配置 |
+| 普通 @ 提及、邮箱、行首 / 或 !、禁工具的短邮箱历史 | 作为用户文字投递。可执行的终端控制字符沿原输入边界处理 |
 | MCP 声明显式 BLOCKING，回填显式 `willContinue: false`、`scheduling: WHEN_IDLE` 或空附件 | 原 ID 收到一次最终结果 |
 | 结果后附恢复提示、旧思考或不属于原调用的 ID | 真实等待中的调用仍按原批次核验 |
 
 ### 5. Scenarios and Examples
 
 - 普通 Gemini 提交 `systemInstruction`，模型在独立系统段收到文本。Messages 同一账号选择用户提醒时，工具续轮继续承接第一次交付的提醒。
+- 若 V1 旧调用和返回的 ID 错配，其原始值均以只读资料进入新问题。正在等待的工具只接纳原调用的回填。V2 收到“正文结”“束后缀”且客户端指定“结束”时，后续增量请求的模型历史仅含可见回答“正文”。
 - 客户端把 `甲乙` 由一个文本段改成相邻的两个段，已核对历史摘要仍匹配。签名和工具字段参与摘要，不使用纯文本的等价规则。
 - 请求完整出站采集的调试样本仍可生成。检查采集回执确认正文是否归档，成功生成只证明业务交付。
 
@@ -2800,6 +2806,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 
 ### 6. Tests Required
 
+- `test_registered_tool_schema_and_history_compatibility` 核对名称碰撞、根引用、原生回放及跨 2 MiB 的历史恢复。`verify_agy_gemini.py` 通过实际 HTTP 核对两个协议的停止词、原用量和工具作业收口。
 - `test_agy_artifact` 核对独立解释器的纯文本形态、原工具身份和规则摘要，并重建两份固定候选及登记包。
 - `test_agy_artifact` 验证 `maxOutputTokens=1` 和 `65536` 都可提交文本。原厂回环核对 `gemini-4-hydrogen-high` 的主模型请求仍使用原厂上限 `16384`，每轮主模型只提交一次。
 - `verify_agy_gemini.py` 核对两个入站协议的私有来源、错 ID 与一次消费。历史图片的回环同时核对真实像素、原检查点恢复及新工具回填。

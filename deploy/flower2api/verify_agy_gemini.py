@@ -36,6 +36,7 @@ class Fixture(BaseHTTPRequestHandler):
     tool_completions=[]
     refreshes=0
     cancelled=threading.Event()
+    stopped_tool=threading.Event()
     policy_failed=False
     reminder_failed=False
     binding_gate = None
@@ -86,6 +87,8 @@ class Fixture(BaseHTTPRequestHandler):
             require(source is not None,'取消缺少原尝试')
             if source['body']['contents'][0]['parts'][0].get('text')=='cancel-stream':
                 Fixture.cancelled.set()
+            if source['body']['contents'][0]['parts'][0].get('text') == 'visible-stop-tool':
+                Fixture.stopped_tool.set()
             self.send_response(204);self.end_headers();return
         if self.path=='/internal/agy/tools':
             require(self.headers.get('Authorization')=='Bearer '+SECRET,'内部证明错误')
@@ -154,6 +157,24 @@ class Fixture(BaseHTTPRequestHandler):
             Fixture.reminder_failed = True
             with sqlite3.connect('/state/gateway.sqlite') as database:
                 database.execute('UPDATE accounts SET agy_system_prompt_as_user_reminder=0 WHERE id=1')
+        if mode in ('visible-stop', 'visible-stop-tool'):
+            for text in ('原文结', '束隐藏'):
+                frame = {'candidates':[{'index':0,'content':{'role':'model','parts':[{'text':text}]}}]}
+                native('gemini_response',data={'data_base64':base64.b64encode(json.dumps(frame).encode()).decode()})
+            frame = {'candidates':[{'index':0,'finishReason':'STOP'}],
+                     'usageMetadata':{'promptTokenCount':5,'candidatesTokenCount':6,'totalTokenCount':11}}
+            native('gemini_response', data={'data_base64':base64.b64encode(json.dumps(frame).encode()).decode()})
+            if mode == 'visible-stop-tool':
+                call = {'functionCall':{'id':'late','name':'lookup','args':{}}}
+                frame = {'candidates':[{'content':{'role':'model','parts':[call]}}]}
+                native('gemini_response', data={'data_base64':base64.b64encode(json.dumps(frame).encode()).decode()})
+                native('completed',native_tool_pending=True)
+                require(Fixture.stopped_tool.wait(10), '停止后的工具等待未取消')
+                emit('job_finalized',status='cancelled')
+                return
+            native('completed',native_tool_pending=False)
+            emit('job_finalized',status='completed')
+            return
         if mode=='cancel-stream':
             frame={'candidates':[{'content':{'role':'model','parts':[{'text':'合成首帧'}]}}]}
             native('gemini_response',data={'data_base64':base64.b64encode(json.dumps(frame).encode()).decode()})
@@ -359,6 +380,32 @@ def inside() -> dict:
             status,_=request('/v1beta/models/'+model+':generateContent',candidate)
             require(status==expected,'Gemini 无可用档位或无效参数的错误不符')
         require(len(Fixture.calls)==before,'未匹配的型号进入发送边界')
+
+        for streaming in (False, True):
+            payload = {'contents':[{'parts':[{'text':'visible-stop'}]}],'generationConfig':{'stopSequences':['结束']}}
+            route = 'streamGenerateContent?alt=sse' if streaming else 'generateContent'
+            status, raw = request(base+route, payload)
+            frames = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b'data: ')] if streaming else [json.loads(raw)]
+            text = ''.join(p.get('text','') for f in frames for c in f.get('candidates',[]) for p in c.get('content',{}).get('parts',[]))
+            require(status == 200 and text == '原文' and any(f.get('usageMetadata',{}).get('totalTokenCount') == 11 for f in frames),
+                    'Gemini 跨帧停止词、用量或普通结果不符')
+            status, raw = request('/v1/messages', {'model':'gemini-synthetic','stream':streaming,'stop_sequences':['结束'],'top_k':32,
+                'messages':[{'role':'user','content':'visible-stop'}]})
+            if streaming:
+                events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b'data: ')]
+                result = next(e['delta'] for e in events if e['type']=='message_delta')
+                text = ''.join(e.get('delta',{}).get('text','') for e in events)
+            else:
+                result = json.loads(raw)
+                text = ''.join(b.get('text','') for b in result['content'])
+            require(status == 200 and text == '原文' and result['stop_sequence'] == '结束' and result['stop_reason'] == 'stop_sequence',
+                    'Messages 停止词或终态错误')
+            require(Fixture.calls[-1]['body']['generationConfig']['topK']==32, 'Messages 遗失 top_k')
+
+        status, raw = request(base+'generateContent', {'contents':[{'parts':[{'text':'visible-stop-tool'}]}],
+            'generationConfig':{'stopSequences':['结束']}})
+        require(status == 200 and Fixture.stopped_tool.is_set() and b'functionCall' not in raw,
+                '命中停止词后仍发布了工具或原轮未收口')
 
         # 两个公开协议分别验证新问题与旧结果的共同入口，并核对实际交给发送器的内容。
         old_result = {'id':'old-b','name':'lookup','response':{'value':'历史标记','inlineData':'业务原文'}}
@@ -573,6 +620,7 @@ def inside() -> dict:
             mode = source['body']['contents'][0]['parts'][0].get('text')
             first_part = source['body']['contents'][0]['parts'][0]
             messages_entry = mode in ('reminder-role-fixture', 'reminder-auth-recover') or first_part.get('functionResponse',{}).get('id') == 'old-b'
+            messages_entry |= mode == 'visible-stop' and source['body']['generationConfig'].get('topK') == 32
             if messages_entry:
                 message_roots.add(attempt['request_id'])
             expected_protocol = 'anthropic_messages' if messages_entry else 'gemini'
@@ -589,7 +637,7 @@ def inside() -> dict:
         recovered=[a for a in attempts if a.get('retry_reason')=='oauth_recovery']
         require(len(recovered)>=3,'401恢复尝试原因缺失')
         roots={row[0]:json.loads(row[1]) for row in database.execute('SELECT request_id,summary_json FROM request_diagnostics')}
-        require(len(message_roots) == 6 and all(
+        require(len(message_roots) == 8 and all(
             roots[root].get('context', {}).get('entry_protocol') == 'anthropic_messages'
             for root in message_roots), 'Messages 原始 HTTP 协议记录错误')
         replayed = [root for root in roots.values() if root.get('context', {}).get('replay_of_request_id')]

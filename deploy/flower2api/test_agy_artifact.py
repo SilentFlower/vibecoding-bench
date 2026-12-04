@@ -143,7 +143,7 @@ except InputError as exc:
 else:
     raise AssertionError('分块工具不能被改成一次性 MCP 调用')
 for invalid in ({**body, 'generationConfig': {'candidateCount': True}},
-                {**body, 'generationConfig': {'maxOutputTokens': 65536, 'stopSequences': ['停止']}},
+                {**body, 'generationConfig': {'maxOutputTokens': 65536, 'stopSequences': ['']}},
                 {**body, 'contents': [{'parts': [{'text': '甲', 'thoughtSignature': 'YWJj'}]}]}):
     try:
         text_turn(invalid)
@@ -252,14 +252,14 @@ with tempfile.TemporaryDirectory() as folder:
         assert [event['type'] for event in events] == ['supervisor_ready', *['rejected'] * len(requests)]
         return [event['code'] for event in events[1:]]
 
-    setting = {'generationConfig': {'temperature': 0.5}}
+    setting = {'generationConfig': {'candidateCount': 2}}
     run(submission(1, setting, capture_enabled=False), submission(2, setting, account_id=15),
         submission(3, setting, request_id='synthetic-private-id'))
     assert not path.exists()
     run(*(submission(n, setting) for n in range(4, 24)))
     first = json.loads(path.read_bytes())['recent']
     assert len(first) == 16 and first[0]['request_id'] == str(UUID(int=8))
-    assert all(item['field'] == '/body/generationConfig/temperature' for item in first)
+    assert all(item['field'] == '/body/generationConfig/candidateCount' for item in first)
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
     schema = {'type': 'object', 'properties': {'synthetic-private-property': {
@@ -271,7 +271,7 @@ with tempfile.TemporaryDirectory() as folder:
     codes = run(submission(24, tool), submission(25, {'safetySettings': safety}),
         submission(26, {'contents': [row, row, {'parts': [{'inlineData': {'data': 'synthetic-inline'}}]}]}),
         submission(27, {'toolConfig': {'functionCallingConfig': {'mode': 'ANY'}}}),
-        submission(28, {'contents': [{'parts': [{'text': '@synthetic-prompt'}]}]}),
+        submission(28, {'contents': [{'parts': [{'text': 'synthetic\x07prompt'}]}]}),
         submission(29, {'tools': [{'functionDeclarations': [{'name': 'not a standard tool'}]}]}),
         submission(30, {'systemInstruction': {'parts': [{'synthetic-unknown-key': 'synthetic-unknown-value'}]}}))
     assert codes[0].startswith('invalid_tool_schema:/body/tools/0/functionDeclarations/0/parameters/')
@@ -361,7 +361,7 @@ for history_rows in ([call], [reply], [call,reply], [call,rows[3],reply], [call,
 moderate = tui_history.client_history([{'role':'user','parts':[{'text':'a' * 16000}]}])
 assert moderate.needs_reader() and not moderate.needs_reader('提问', prefer_pages=False)
 assert 'a' * 16000 in moderate.prompt('提问', None)
-assert tui_history.client_history([{'parts':[{'text':'@synthetic'}]}]).needs_reader(prefer_pages=False)
+assert not tui_history.client_history([{'parts':[{'text':'@synthetic'}]}]).needs_reader(prefer_pages=False)
 assert moderate.needs_reader('问' * 70000, prefer_pages=False)
 with tempfile.TemporaryDirectory() as name:
     root = Path(name)
@@ -494,6 +494,89 @@ for part, suffix, code in [
 """
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
                         str(artifact.REPO / 'services/orchestrator')], check=True)
+
+    def test_registered_tool_schema_and_history_compatibility(self) -> None:
+        """从每份候选实际导入，核对可逆工具、只读历史和活跃回填。@return 无。"""
+        program = r"""
+import copy
+from hashlib import sha256
+from pathlib import Path
+import sys
+sys.path[:0] = sys.argv[1:3]
+from agy_runtime.contract import InputError
+from agy_runtime.gemini_contract import continuation_results, definitions
+from agy_runtime.tool_schema import caller_arguments, mcp_declarations
+tool = 'docs:find'
+collision = 'fn_' + sha256(tool.encode()).hexdigest()[:32]
+definition = {'name':tool, 'parametersJsonSchema':{'$ref':'#/$defs/Args',
+    '$defs':{'Args':{'type':'object','properties':{'toolSummary':{'type':'string'}}}}},
+    'responseJsonSchema':{'type':'string'}}
+original = copy.deepcopy(definition)
+parsed = definitions({'tools':[{'functionDeclarations':[definition,{'name':collision}]}]}, [])
+wire, aliases = mcp_declarations([{'name':d['name'],'description':d['description'],'inputSchema':d['input_schema']} for d in parsed])
+assert definition == original and len(aliases) == len(wire) == 2
+assert wire[1]['name'] == collision and wire[0]['name'] != collision
+assert '返回值 Schema' in wire[0]['description']
+assert caller_arguments(aliases, wire[0]['name'], {'arguments':{'toolSummary':'业务'}}) == (tool, {'toolSummary':'业务'})
+if sys.argv[3] == 'native':
+    from agy_runtime.gemini_contract import native_history
+    from agy_runtime.tool_broker import Broker
+    from types import SimpleNamespace
+    named = {'name':tool,'id':'one','args':{'toolSummary':'业务'}}
+    history = [{'role':'model','parts':[{'functionCall':named}]},
+               {'parts':[{'functionResponse':{'name':tool,'id':'one','response':{'ok':True}}}]}]
+    mapped = native_history(history,native_model='MODEL_GEMINI_3_8_FLASH')
+    Broker.map_history(SimpleNamespace(names=aliases), mapped)
+    assert mapped[0]['plannerResponse']['toolCalls'][0] == mapped[1]['metadata']['toolCall']
+    assert mapped[1]['metadata']['toolCall']['name'] == wire[0]['name']
+    import json
+    assert json.loads(mapped[1]['metadata']['toolCall']['argumentsJson']) == {'arguments':{'toolSummary':'业务'}}
+    call = {'role':'model','parts':[{'functionCall':{'name':'read','id':'first','args':{}}}]}
+    reply = {'parts':[{'functionResponse':{'name':'read','id':'other','response':{'raw':True}}}]}
+    question = {'parts':[{'text':'当前'},{'text':'问题'}]}
+    records = [call, reply, question]
+    steps = native_history(records, native_model='MODEL_GEMINI_3_8_FLASH')
+    assert not any('generic' in item for item in steps)
+    assert 'first' in steps[0]['plannerResponse']['response'] and 'other' in steps[1]['userInput']['userResponse']
+    assert steps[-1]['userInput']['userResponse']=='当前问题'
+    value = {'name':'read','id':'first','args':{}}
+    try:
+        continuation_results({'contents':[question]},[value],{'contents':[question,call,reply]})
+    except InputError as exc:
+        assert str(exc)=='gemini_pending_results_mismatch'
+    else:
+        raise AssertionError('历史兼容破坏了原轮回填归属')
+else:
+    from agy_runtime.interactive import editor_prompt, text_turn
+    from agy_runtime.tui_caller_tools import tool_definitions
+    for message in ('请 @小明 看', 'help@example.com','/v1/models 是什么？','! 是什么？'):
+        assert text_turn({'contents':[{'parts':[{'text':message}]}]}) == (message, [])
+        assert message in editor_prompt(message)
+    disabled = {'toolConfig':{'functionCallingConfig':{'mode':'NONE'}},'tools':[{'unused':True}]}
+    assert tool_definitions(disabled)==[]
+    from tempfile import TemporaryDirectory
+    from agy_runtime.tui_supervisor import _restore_visible_history, _save_visible_history
+    with TemporaryDirectory() as folder:
+        folder = Path(folder)
+        seed = [{'parts':[{'text':'大' * 1050000}]}]
+        answer = {'role':'model','parts':[{'text':'公开回复'}]}
+        first = _save_visible_history(folder,None,seed,seed,answer)
+        later = [{'parts':[{'text':'增量'}]}]
+        next_head = _save_visible_history(folder,{'history_key':first['key'],'visible_history':first},later,later,answer)
+        assert first['bytes'] > 2 * 1024**2 and next_head['bytes'] < 1024
+        assert _restore_visible_history(folder,next_head,next_head['key']) == [*seed,answer,*later,answer]
+        try:
+            _restore_visible_history(folder,next_head,'0'*64)
+        except InputError as error:
+            assert str(error)=='agy_tui_history_unverified'
+        else:
+            raise AssertionError('接受了其他前缀的历史记录')
+"""
+        for candidate in ('native', 'tui'):
+            with self.subTest(candidate=candidate):
+                root = artifact.REPO / f'agy-candidates/{candidate}-1.5.20/services/orchestrator'
+                subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program,
+                                str(root), str(artifact.REPO / 'services/orchestrator'), candidate], check=True)
 
     def test_registration_rebuild_matches_frozen_release(self) -> None:
         """禁用站点依赖后实际编译并登记两个候选，核对归档和收据。@return 无。"""

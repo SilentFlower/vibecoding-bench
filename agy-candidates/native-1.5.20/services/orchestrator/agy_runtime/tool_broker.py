@@ -7,6 +7,7 @@ import threading
 import time
 import uuid
 from .contract import InputError, fields, text
+from .tool_schema import mcp_declarations
 
 
 def _identity(call):
@@ -42,7 +43,11 @@ class Broker:
         """创建只监听回环的私有工具端点。@param owner 内核。@param scope 归属。@param folder 私有归档。@return 无返回值。"""
         self.owner=owner;self.scope=scope;self.folder=folder;self.condition=threading.Condition();self.pending={};self.closed=False;self.failure=None
         self.gemini_results=None;self.trajectory_id=None
-        self.definitions=copy.deepcopy(scope.value['tools']);self.path='/mcp/'+secrets.token_urlsafe(32);self.archive_lock=threading.Lock()
+        definitions = [{'name': item['name'], 'description': item.get('description', ''), 'inputSchema': item['input_schema']}
+                       for item in scope.value['tools']]
+        self.definitions, self.names = mcp_declarations(definitions) if scope.value.get('request_format') == 'gemini' else (definitions, {})
+        scope.frames.tool_names = self.names
+        self.path='/mcp/'+secrets.token_urlsafe(32);self.archive_lock=threading.Lock()
         self.server=ThreadingHTTPServer(('127.0.0.1',0),Handler);self.server.broker=self;self.server.daemon_threads=True
         self.url='http://127.0.0.1:'+str(self.server.server_port)+self.path
         self.thread=threading.Thread(target=self.server.serve_forever,daemon=True);self.thread.start()
@@ -62,6 +67,23 @@ class Broker:
         mixin=planner['declarativeMixinConfig'];mixin['providers']=[{'name':name,'url':self.url,'protocol':'PROTOCOL_MCP'}]
         mixin['tools']=[{'name':d['name'],'providerName':name} for d in self.definitions]
         planner['toolConfig']['descriptionOverrideMap']={'toolOverrides':{d['name']:{'argumentValueOverrides':{'toolSummary':{'omit':True}}} for d in self.definitions}}
+
+    def map_history(self, steps):
+        """将可关联的历史步骤映射为本轮登记名称及参数。@param steps 本次执行私有的步骤副本。@return 无。"""
+        names = {name: (wire, wrapped) for wire, (name, wrapped) in self.names.items() if wire != name or wrapped}
+        for step in steps:
+            result_call = step.get('metadata', {}).get('toolCall')
+            calls = step.get('plannerResponse', {}).get('toolCalls', [])
+            for call in ([result_call] if result_call else calls):
+                mapped = names.get(call['name'])
+                if mapped is None:
+                    continue
+                call['name'], wrapped = mapped
+                if wrapped:
+                    args = {'arguments': json.loads(call['argumentsJson'])}
+                    call['argumentsJson'] = json.dumps(args, separators=(',', ':'), ensure_ascii=False)
+                    if result_call and 'generic' in step:
+                        step['generic']['args'] = {'arguments':json.dumps(args['arguments'], separators=(',', ':'), ensure_ascii=False)}
 
     def invoke(self, params):
         """从真实MCP元数据核对轨迹并交给外部执行方。@param params 原生参数。@return MCP结果。"""
@@ -160,7 +182,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             method=request.get('method')
             if method=='initialize':result={'protocolVersion':request['params']['protocolVersion'],'capabilities':{'tools':{}},'serverInfo':{'name':'agy-caller-tools','version':'1'}}
-            elif method=='tools/list':result={'tools':[{'name':d['name'],'description':d.get('description',''),'inputSchema':d['input_schema']} for d in broker.definitions]}
+            elif method=='tools/list':result={'tools':broker.definitions}
             elif method=='tools/call':result=broker.invoke(request['params'])
             elif method=='ping':result={}
             else:raise RuntimeError('unsupported_mcp_method')

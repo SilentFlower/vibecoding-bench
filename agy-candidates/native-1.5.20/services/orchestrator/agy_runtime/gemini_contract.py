@@ -29,8 +29,8 @@ def encode(value):
     return json.dumps(value,ensure_ascii=False,separators=(',',':'))
 
 
-def definitions(body, changes):
-    """读取普通函数声明。@param body Gemini 请求。@param changes schema 账本。@return 工具定义。"""
+def definitions(body, changes, allowed=None):
+    """读取普通函数声明。@param body Gemini 请求。@param changes schema 账本。@param allowed 本轮可见的原名集合。@return 工具定义。"""
     result=[];groups=body.get('tools',[])
     if not isinstance(groups,list):raise InputError('invalid_gemini_tools')
     for i,group in enumerate(groups):
@@ -38,8 +38,13 @@ def definitions(body, changes):
         values=group.get('functionDeclarations',[])
         if not isinstance(values,list):raise InputError('invalid_function_declarations:'+path)
         for j,value in enumerate(values):
+            if allowed is not None and not (isinstance(value, dict) and isinstance(value.get('name'), str) and value['name'] in allowed):
+                continue
             location=path+'/functionDeclarations/'+str(j)
-            checked_fields(value,{'name','description','parameters','parametersJsonSchema'},location)
+            fields = {'name', 'description', 'parameters', 'parametersJsonSchema', 'response', 'responseJsonSchema'}
+            if isinstance(value, dict) and value.get('behavior') == 'BLOCKING':
+                fields.add('behavior')
+            checked_fields(value, fields, location)
             if 'parameters' in value and 'parametersJsonSchema' in value:raise InputError('conflicting_function_schema:'+location)
             schema=value.get('parametersJsonSchema',value.get('parameters',{'type':'object','properties':{}}))
             if schema=={}:
@@ -52,8 +57,17 @@ def definitions(body, changes):
                 # AGY 在 MCP 调用前拒绝未声明的 query。仅补全可接纳任意属性的旧版声明。
                 schema={**schema,'type':'object','properties':{'query':{'type':'string'}}}
                 changes.append({'path':location+'/parameters/properties/query','action':'legacy_web_search_query'})
-            result.append({'name':value.get('name'),'description':value.get('description',''),'input_schema':normalize(schema,location+'/parameters',changes)})
-    return tools(result)
+            description = value.get('description', '')
+            if 'response' in value or 'responseJsonSchema' in value:
+                if ('response' in value and 'responseJsonSchema' in value) or not isinstance(description, str):
+                    raise InputError('invalid_function_response_schema:' + location)
+                returned = value.get('responseJsonSchema', value.get('response'))
+                if not isinstance(returned, dict):
+                    raise InputError('invalid_function_response_schema:' + location)
+                # Gemini 返回值还可以是标量，MCP 的结构化响应固定为对象。保留完整声明供模型读取。
+                description += '\n返回值 Schema ' + encode(returned)
+            result.append({'name':value.get('name'),'description':description,'input_schema':normalize(schema,location+'/parameters',changes)})
+    return tools(result, gemini=True)
 
 
 def call_signature(value, native):
@@ -174,24 +188,101 @@ def _ordered_tool_results(calls, values):
     return results
 
 
+def _archive_tool_parts(contents):
+    """找出应按原始资料展示的旧工具分片。@param contents 规范化历史。@return 不具备唯一原生配对的历史位置。"""
+    last = contents[-1]
+    if not isinstance(last, dict):
+        return set()
+    # 末尾只有结果时仍按正在回填处理。独立的新用户文字已越过前轮的输入边界。
+    last_model = next((i for i in reversed(range(len(contents)))
+                       if isinstance(contents[i], dict) and contents[i].get('role') == 'model'), -1)
+    parts = last.get('parts')
+    last_result = max((j for j, _ in _turn_parts(last, 'functionResponse')), default=-1)
+    new_question = (last.get('role', 'user') == 'user' and isinstance(parts, list)
+                    and any(isinstance(p, dict) and ('text' in p or 'inlineData' in p or 'inline_data' in p)
+                            for p in parts[last_result + 1:]))
+    end = len(contents) if new_question else max(0, last_model)
+    id_counts = Counter(call['id'] for turn in contents for _, call in _turn_parts(turn, 'functionCall')
+                        if isinstance(call.get('id'), str))
+    archive, paired = set(), set()
+    for i, turn in enumerate(contents[:end]):
+        replies = _turn_parts(turn, 'functionResponse')
+        archive.update((i, j) for j, _ in replies if (i, j) not in paired)
+        calls = _turn_parts(turn, 'functionCall')
+        if not calls:
+            continue
+        found = []
+        interleaved = False
+        for k in range(i + 1, end):
+            if not isinstance(contents[k], dict) or contents[k].get('role', 'user') != 'user':
+                break
+            row_replies = _turn_parts(contents[k], 'functionResponse')
+            if row_replies:
+                before = contents[k]['parts'][:row_replies[-1][0]]
+                interleaved |= any(isinstance(p, dict) and 'text' in p for p in before)
+            found.extend((k, j, value) for j, value in row_replies)
+            if any(isinstance(p, dict) and 'text' in p for p in contents[k].get('parts') or []):
+                break
+        originals = [{**call, 'id': call.get('id', f'gemini-history-{i}-{j}')} for j, call in calls]
+        simple = all(not (set(reply) - {'id', 'name', 'response'}) for _, _, reply in found)
+        if (simple and not interleaved and all(isinstance(c.get('name'), str) and isinstance(c.get('id'), str) for c in originals)
+                and all(id_counts[c['id']] < 2 and isinstance(c.get('args', {}), dict) for c in originals)
+                and len({c['id'] for c in originals}) == len(originals)
+                and _ordered_tool_results(originals, [value for _, _, value in found]) is not None):
+            paired.update((k, j) for k, j, _ in found)
+        else:
+            archive.update((i, j) for j, _ in calls)
+    return archive
+
+
+def _archive_record(part, location, media, gif):
+    """保存工具记录和标准附件的位置。@param part 原记录。@param location 原位置。@param media 本行附件。@param gif 图片预算。@return 历史资料文本。"""
+    entry = part.get('functionResponse')
+    if isinstance(entry, dict) and isinstance(entry.get('parts'), list):
+        parts = []
+        for i, item in enumerate(entry['parts']):
+            value = media_part(item, f'{location}/functionResponse/parts/{i}', 'user', gif) if isinstance(item, dict) else None
+            if value is None:
+                parts.append(item)
+                continue
+            inline = item.get('inlineData', item.get('inline_data'))
+            parts.append({'attachment': len(media) + 1, 'mimeType': value[0]['mimeType'],
+                          **({'displayName': inline['displayName']} if 'displayName' in inline else {})})
+            media.extend(value)
+        part = {**part, 'functionResponse': {**entry, 'parts': parts}}
+    return '历史工具记录 ' + encode(part) + '\n'
+
+
 def native_history(contents, tool_names=(), gif=None, *, native_model):
     """映射多 Part 和完整函数结果。@param contents Gemini 内容。@param tool_names 工具名。@param gif GIF 预算。@param native_model 本轮执行ID。@return 原生步骤。"""
     if not isinstance(contents,list) or not contents:raise InputError('invalid_gemini_contents')
     contents = _legacy_tool_history(contents, tool_names)
-    steps=[];pending=[];used=set();tool_results=[]
+    archive = _archive_tool_parts(contents)
+    steps=[];pending=[];tool_results=[]
     for i,content in enumerate(contents):
         path='/body/contents/'+str(i);checked_fields(content,{'role','parts'},path)
         role=content.get('role','user');parts=content.get('parts')
         if role not in ['user','model'] or not isinstance(parts,list) or not parts:raise InputError('invalid_gemini_content:'+path)
         response=[];thinking=[];calls=[];thinking_signature=None;media=[]
         for j,part in enumerate(parts):
-            location=path+'/parts/'+str(j);checked_fields(part,{'text','thought','thoughtSignature','functionCall','functionResponse','inlineData','inline_data'},location)
+            location=path+'/parts/'+str(j);checked_fields(part,{'text','thought','thoughtSignature','functionCall','functionResponse','inlineData','inline_data','executableCode','codeExecutionResult'},location)
             if (not part and role == 'model' and j == 0 and len(parts) > 1
                     and all(isinstance(item, dict) and 'functionCall' in item for item in parts[1:])):
                 # 保留 Part 原位，避免合成调用 ID 和校验错误路径中的索引左移。
                 continue
-            image = media_part(part, location, role, gif)
+            if role == 'model' and set(part) in ({'executableCode'}, {'codeExecutionResult'}):
+                response.append('历史代码记录 ' + encode(part))
+                continue
+            if (i, j) in archive:
+                response.append(_archive_record(part, location, media, gif))
+                continue
+            if role == 'model' and set(part) == {'thoughtSignature'} and isinstance(part['thoughtSignature'], str):
+                continue
+            image = media_part(part, location, 'user' if role == 'model' else role, gif)
             if image is not None:
+                inline = part.get('inlineData', part.get('inline_data'))
+                if 'displayName' in inline:
+                    response.append('附件 ' + str(len(media) + 1) + ' 名称 ' + encode(inline['displayName']))
                 media.extend(image)
                 continue
             if type(part.get('thought',False)) is not bool:raise InputError('invalid_gemini_thought:'+location)
@@ -207,11 +298,12 @@ def native_history(contents, tool_names=(), gif=None, *, native_model):
                 call=part['functionCall'];checked_fields(call,{'name','args','id'},location+'/functionCall')
                 name=text(call.get('name'));args=call.get('args',{})
                 ident=text(call.get('id','gemini-history-'+str(i)+'-'+str(j)))
-                if not name or not ident or ident in used or not isinstance(args,dict):raise InputError('invalid_gemini_function_call:'+location)
-                used.add(ident);native={'id':ident,'name':name,'argumentsJson':encode(args)};call_signature(part.get('thoughtSignature'),native);calls.append(native)
+                if not name or not ident or any(c['id'] == ident for c in calls) or not isinstance(args,dict):raise InputError('invalid_gemini_function_call:'+location)
+                native={'id':ident,'name':name,'argumentsJson':encode(args)};call_signature(part.get('thoughtSignature'),native);calls.append(native)
             else:
                 if role!='user' or response:raise InputError('invalid_gemini_function_response_order:'+location)
-                value=part['functionResponse'];checked_fields(value,{'name','response','id'},location+'/functionResponse')
+                value=part['functionResponse']
+                _blocking_result(value, location+'/functionResponse')
                 text(value.get('name'));result=value.get('response')
                 if not isinstance(result,dict):raise InputError('invalid_function_response:'+location)
                 if not pending or len(tool_results) == len(pending):
@@ -243,9 +335,12 @@ def native_history(contents, tool_names=(), gif=None, *, native_model):
                 planner['toolCalls'] = calls
                 pending = calls
             steps.append({'type':'CORTEX_STEP_TYPE_PLANNER_RESPONSE','status':'CORTEX_STEP_STATUS_DONE','metadata':{'source':'CORTEX_STEP_SOURCE_MODEL','generatorModel':native_model},'plannerResponse':planner})
+            if media:
+                steps.append({'type':'CORTEX_STEP_TYPE_USER_INPUT','status':'CORTEX_STEP_STATUS_DONE','metadata':{},
+                              'userInput':{'userResponse':'调用方提供的上一条模型回复附件。','media':media}})
         elif response or media:
             if pending:raise InputError('missing_function_response:'+path)
-            user_input = {'userResponse':'\n'.join(response)}
+            user_input = {'userResponse':''.join(response)}
             if media:user_input['media'] = media
             steps.append({'type':'CORTEX_STEP_TYPE_USER_INPUT','status':'CORTEX_STEP_STATUS_DONE','metadata':{},'userInput':user_input})
     if pending:raise InputError('missing_function_response')
@@ -277,12 +372,26 @@ def decode_request(raw, *, fixed_model: tuple[str, str | int] | None = None):
     if type(native_safety) is not bool:raise InputError('invalid_safety_policy')
     full_egress=raw.get('full_egress',False)
     if type(full_egress) is not bool:raise InputError('invalid_capture_policy')
-    changes=[];notices=[];declared=definitions(body,changes)
+    changes=[];notices=[]
+    config = body.get('toolConfig', {})
+    checked_fields(config, {'functionCallingConfig'}, '/body/toolConfig')
+    fn = config.get('functionCallingConfig', {})
+    checked_fields(fn, {'mode','allowedFunctionNames'}, '/body/toolConfig/functionCallingConfig')
+    mode = fn.get('mode', 'AUTO')
+    if mode not in ('NONE', 'AUTO', 'MODE_UNSPECIFIED'):
+        raise InputError('unsupported_gemini_tool_mode')
+    allowed = fn.get('allowedFunctionNames')
+    if mode != 'NONE' and allowed is not None and (not isinstance(allowed, list) or not all(isinstance(name, str) for name in allowed)):
+        raise InputError('unsupported_gemini_tool_mode:/body/toolConfig/functionCallingConfig/allowedFunctionNames')
+    names = set(allowed) if mode != 'NONE' and allowed is not None else None
+    declared = [] if mode == 'NONE' or names == set() else definitions(body, changes, names)
+    if names is not None and names != {d['name'] for d in declared}:
+        raise InputError('unsupported_gemini_tool_mode:/body/toolConfig/functionCallingConfig/allowedFunctionNames')
     system=[]
     if 'systemInstruction' in body:
         value=body['systemInstruction'];checked_fields(value,{'role','parts'},'/body/systemInstruction')
         if value.get('role','user') not in ['user','system']:raise InputError('unsupported_system_role')
-        if not isinstance(value.get('parts'),list) or not value['parts']:raise InputError('invalid_system_parts')
+        if not isinstance(value.get('parts'),list):raise InputError('invalid_system_parts')
         for part in value['parts']:checked_fields(part,{'text'},'/body/systemInstruction/parts');system.append(text(part.get('text')))
     policy = raw.get('system_prompt_policy', default_policy())
     submitted, contents, report = prepare_system('\n'.join(system), body.get('contents'), policy)
@@ -291,10 +400,19 @@ def decode_request(raw, *, fixed_model: tuple[str, str | int] | None = None):
     )
     completion={}
     if 'generationConfig' in body:
-        value=body['generationConfig'];checked_fields(value,{'maxOutputTokens','temperature','topP','responseModalities'},'/body/generationConfig')
+        value=body['generationConfig'];checked_fields(value,{'maxOutputTokens','temperature','topP','topK','responseModalities','candidateCount','responseLogprobs','responseMimeType','stopSequences'},'/body/generationConfig')
         if value.get('responseModalities',[]) not in ([],['TEXT']):
             raise InputError('unsupported_gemini_output_modality:/body/generationConfig/responseModalities')
-        for name in ['temperature','topP']:
+        for key, expected in {'candidateCount':1,'responseMimeType':'text/plain','responseLogprobs':False}.items():
+            actual = value.get(key, expected)
+            if type(actual) is not type(expected) or actual != expected:
+                raise InputError('unsupported_gemini_generation_parameter:/body/generationConfig/' + key)
+        stops = value.get('stopSequences', [])
+        if not isinstance(stops, list) or any(not isinstance(word, str) or not word for word in stops):
+            raise InputError('invalid_gemini_stop_sequences:/body/generationConfig/stopSequences')
+        if stops:
+            notices.append({'field':'generationConfig.stopSequences','policy':'gateway_visible_text'})
+        for name in ['temperature','topP','topK']:
             if name in value:
                 notices.append({'field':'generationConfig.'+name,'policy':'native_default'})
         if 'maxOutputTokens' in value:
@@ -324,11 +442,6 @@ def decode_request(raw, *, fixed_model: tuple[str, str | int] | None = None):
             if categories!=SAFETY_CATEGORIES:raise InputError('unsupported_partial_safety_settings')
             completion['disableSafetyFiltering']=True
             notices.append({'field':'safetySettings','policy':'native_completion_mapping','native_field':'disableSafetyFiltering','native_wire_categories':['HARM_CATEGORY_DANGEROUS_CONTENT'],'requested_categories':sorted(categories)})
-    if 'toolConfig' in body:
-        cfg=body['toolConfig'];checked_fields(cfg,{'functionCallingConfig'},'/body/toolConfig')
-        fn=cfg.get('functionCallingConfig',{});checked_fields(fn,{'mode'},'/body/toolConfig/functionCallingConfig')
-        if fn.get('mode','AUTO')=='NONE':declared=[]
-        elif fn.get('mode','AUTO')!='AUTO':raise InputError('unsupported_gemini_tool_mode')
     if declared:
         # 现有 new-api 会丢弃历史函数 ID；请求单工具生成可避免同名并发结果错配。
         completion['disableParallelToolCalls']=True
@@ -336,6 +449,13 @@ def decode_request(raw, *, fixed_model: tuple[str, str | int] | None = None):
     return {'request_id':ident,'prompt':'','messages':[],'history_id':None,'system':submitted,'system_prompt_policy':report,'model':native_model,'tools':declared,'max_generations':1,
         'request_format':'gemini','gemini_body':copy.deepcopy(body),'native_completion':completion,'native_steps':steps,'schema_changes':changes,'compatibility_notes':notices,
         'safety_egress_rules':safety_egress_rules,'full_egress':full_egress,'execution_deadline':execution_deadline}
+def _blocking_result(value, path):
+    """核对真实阻塞回填可表达的标准元数据。@param value 本轮业务结果。@param path 请求字段。@return 无。"""
+    checked_fields(value, {'name','response','id','willContinue','scheduling','parts'}, path)
+    if value.get('willContinue', False) is not False or value.get('scheduling','WHEN_IDLE') != 'WHEN_IDLE' or value.get('parts', []) != []:
+        raise InputError('unsupported_gemini_tool_result_metadata:' + path)
+
+
 def continuation_results(previous, calls, incoming):
     """把续轮结果绑定到本 worker 唯一待回填工具轮。@param previous 原始入站正文。@param calls 实际模型调用。@param incoming 新正文。@return 按原调用顺序排列的真实结果。"""
     original=previous['contents'];contents=incoming['contents'];count=len(original)
@@ -356,6 +476,7 @@ def continuation_results(previous, calls, incoming):
             media_part(part, f'/body/contents/{user_index}/parts/{index}', 'user')
             if 'functionResponse' in part:
                 if seen_text:raise InputError('gemini_pending_results_mismatch')
+                _blocking_result(part['functionResponse'], f'/body/contents/{user_index}/parts/{index}/functionResponse')
                 values.append(part['functionResponse'])
             seen_text |= 'text' in part
     ordered = _ordered_tool_results(calls, values)

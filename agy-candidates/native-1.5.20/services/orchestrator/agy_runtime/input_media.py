@@ -194,7 +194,8 @@ def media_part(part, path, role, gif=None):
     path += '/' + field
     if role != 'user' or len(part) != 1 or not isinstance(value, dict):
         raise InputError('invalid_gemini_media:' + path)
-    if set(value) not in ({'mimeType', 'data'}, {'mime_type', 'data'}):
+    if (set(value) - {'displayName'} not in ({'mimeType', 'data'}, {'mime_type', 'data'})
+            or not isinstance(value.get('displayName', ''), str)):
         raise InputError('invalid_gemini_media:' + path)
     mime = value.get('mimeType', value.get('mime_type'))
     if not isinstance(mime, str) or mime not in INPUT_MIMES:

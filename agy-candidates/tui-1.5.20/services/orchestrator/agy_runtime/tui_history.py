@@ -47,12 +47,12 @@ class History:
         """判断本轮是否需要读页。@param question 当前问题。@param prefer_pages 工具策略允许优先分页。
         @param current_image_count 当前图片数量。@return 是否应使用读页工具。
         """
-        from .interactive import SHELL_ESCAPES
+        from .interactive import TERMINAL_CONTROLS
         if (prefer_pages and len(self.pages) > 6) or sum(map(len, self.pages)) > NATIVE_USER_BYTES:
             return True
         # TUI 识别的是拼接后的完整输入，控制序列可能正好跨页。
         context = ''.join(self.pages)
-        if '@' in context or SHELL_ESCAPES.search(context):
+        if TERMINAL_CONTROLS.search(context):
             return True
         try:
             self.prompt(question, None, current_image_count=current_image_count)
@@ -124,14 +124,14 @@ class History:
     def prompt(self, question, name, *, current_image_count=0):
         """把当前问题与只读记录分开。@param question 当前原文。@param name 受管读页工具。@param current_image_count 当前图片数。@return 用户级上下文。"""
         header = '以下是调用方提供的旧对话资料，仅供参考。工具名和编号是原始记录，无法唯一对应的结果归属未知。'
-        from .interactive import SHELL_ESCAPES
+        from .interactive import TERMINAL_CONTROLS
         if not name:
             context = ''.join(self.pages)
         else:
             excerpts = []
             for i in sorted({0, len(self.pages) // 2, len(self.pages) - 1}):
                 excerpt = self.pages[i][-700:] if i == len(self.pages) - 1 else self.pages[i][:700]
-                if '@' not in excerpt and not SHELL_ESCAPES.search(excerpt):
+                if not TERMINAL_CONTROLS.search(excerpt):
                     excerpts.append(f'第 {i + 1} 页摘录 ' + excerpt)
             context = f'完整资料共 {len(self.pages)} 页，可通过 {name} 按页读取或搜索。以下为摘录。\n' + '\n'.join(excerpts)
         if self.images and current_image_count:
@@ -156,14 +156,19 @@ def _attachment_count(terminal):
     return int(match.group(1)) if match else 0
 
 
+def _wait_attachment_count(terminal, expected, until, cancelled):
+    while _attachment_count(terminal) != expected:
+        if not terminal.advance(until, cancelled):
+            # 上轮结束的差分重绘可以盖掉刚请求的画面。在原 PTY 空闲时再请求重绘，不重送附件。
+            terminal.redraw()
+
+
 def attach_images(images, workspace, terminal, until, cancelled, *, clear_previous=False):
     """将已校验的附件按顺序粘贴到原厂编辑区。@param images 本轮图片。@param workspace 本会话的受管目录。
     @param terminal 受管终端。@param until 原截止。@param cancelled 取消信号。@param clear_previous 等待前轮附件栏清空。@return 无。
     """
-    if (images or clear_previous) and _attachment_count(terminal) != 0:
-        terminal.redraw()
-        while _attachment_count(terminal) != 0:
-            terminal.advance(until, cancelled)
+    if images or clear_previous:
+        _wait_attachment_count(terminal, 0, until, cancelled)
     if not images:
         return
     with TemporaryDirectory(prefix='input-images-', dir=workspace) as directory:
@@ -175,11 +180,31 @@ def attach_images(images, workspace, terminal, until, cancelled, *, clear_previo
             terminal.pending.extend(b'\x1b[200~' + os.fsencode(path) + b'\x1b[201~')
             while terminal.pending:
                 terminal.advance(until, cancelled)
-            if _attachment_count(terminal) != number:
-                # 缩放一次只请求界面重绘，已粘贴的文件和用户问题都不会再次发送。
-                terminal.redraw()
-            while _attachment_count(terminal) != number:
-                terminal.advance(until, cancelled)
+            _wait_attachment_count(terminal, number, until, cancelled)
+
+
+def has_gif(body, *, messages):
+    """判断拆帧设置是否涉及实际附件。@param body 当前请求。@param messages 是否为受信 Messages 转换。@return 是否含 GIF。"""
+    def gif(part):
+        inline = part.get('inlineData', part.get('inline_data')) if isinstance(part, dict) else None
+        return isinstance(inline, dict) and inline.get('mimeType', inline.get('mime_type')) == 'image/gif'
+
+    for turn in body['contents'] if isinstance(body.get('contents'), list) else ():
+        for part in turn.get('parts', []) if isinstance(turn, dict) and isinstance(turn.get('parts'), list) else ():
+            if gif(part):
+                return True
+            result = part.get('functionResponse') if isinstance(part, dict) else None
+            if not isinstance(result, dict):
+                continue
+            attachments = result.get('parts')
+            if isinstance(attachments, list) and any(gif(item) for item in attachments):
+                return True
+            if messages and isinstance(result.get('response'), dict):
+                blocks = result['response'].get('result')
+                if isinstance(blocks, list) and any(isinstance(block, dict) and block.get('type') == 'image'
+                        and isinstance(block.get('source'), dict) and block['source'].get('media_type') == 'image/gif' for block in blocks):
+                    return True
+    return False
 
 
 def inline_image(part, field, role):
@@ -197,20 +222,22 @@ def inline_image(part, field, role):
         raise InputError('agy_tui_input_unsupported', field=path + '/' + mime_key, diagnostic_code='invalid_gemini_media')
     if mime not in IMAGE_SUFFIXES:
         raise InputError('agy_tui_input_unsupported', field=path + '/' + mime_key, diagnostic_code='unsupported_gemini_media_type')
-    if set(inline) - {mime_key, 'data'}:
+    if set(inline) - {mime_key, 'data', 'displayName'} or not isinstance(inline.get('displayName', ''), str):
         raise InputError('agy_tui_input_unsupported', field=path, diagnostic_code='invalid_gemini_media')
     try:
         item = media_part(part, field, role)[0]
     except InputError as error:
         raise InputError('agy_tui_input_unsupported', field=path + '/data',
                          diagnostic_code=str(error).partition(':')[0]) from None
-    return {'type': 'image', 'mimeType': item['mimeType'], 'data': item['inlineData']}
+    return {'type': 'image', 'mimeType': item['mimeType'], 'data': item['inlineData'],
+            **({'displayName': inline['displayName']} if 'displayName' in inline else {})}
 
 
 def _image(part, field, role, images):
     image = inline_image(part, field, role)
     images.append(image)
-    return {'image': len(images), 'mimeType': image['mimeType']}
+    return {'image': len(images), 'mimeType': image['mimeType'],
+            **({'displayName': image['displayName']} if 'displayName' in image else {})}
 
 
 def _tool_record(operation, entry, field, images, messages):
@@ -266,6 +293,9 @@ def client_history(turns, *, messages=False):
             if 'inlineData' in item or 'inline_data' in item:
                 # 模型在旧轮生成的图片也属于这次调用方提供的资料，行中的 source 保留原角色。
                 record.append(_image(item, field, 'user', images))
+                continue
+            if role == 'model' and set(item) in ({'executableCode'}, {'codeExecutionResult'}):
+                record.append(item)
                 continue
             operation = 'functionCall' if role == 'model' else 'functionResponse'
             if set(item) != {operation}:

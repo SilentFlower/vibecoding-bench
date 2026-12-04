@@ -29,8 +29,8 @@ def encode(value):
     return json.dumps(value,ensure_ascii=False,separators=(',',':'))
 
 
-def definitions(body, changes):
-    """读取普通函数声明。@param body Gemini 请求。@param changes schema 账本。@return 工具定义。"""
+def definitions(body, changes, allowed=None):
+    """读取普通函数声明。@param body Gemini 请求。@param changes schema 账本。@param allowed 本轮可见的原名集合。@return 工具定义。"""
     result=[];locations=[];groups=body.get('tools',[])
     if not isinstance(groups,list):raise InputError('invalid_gemini_tools')
     for i,group in enumerate(groups):
@@ -38,8 +38,10 @@ def definitions(body, changes):
         values=group.get('functionDeclarations',[])
         if not isinstance(values,list):raise InputError('invalid_function_declarations:'+path, field=path+'/functionDeclarations')
         for j,value in enumerate(values):
+            if allowed is not None and not (isinstance(value, dict) and isinstance(value.get('name'), str) and value['name'] in allowed):
+                continue
             location=path+'/functionDeclarations/'+str(j)
-            fields = {'name', 'description', 'parameters', 'parametersJsonSchema'}
+            fields = {'name', 'description', 'parameters', 'parametersJsonSchema', 'response', 'responseJsonSchema'}
             # 固定 CLI 的普通 MCP 调用等待原结果。显式选择同一模式与省略该字段等价。
             if isinstance(value, dict) and value.get('behavior') == 'BLOCKING':
                 fields.add('behavior')
@@ -64,7 +66,16 @@ def definitions(body, changes):
                 # 归因只到标准参数字段，子树路径可能含调用方自定义属性名。
                 error.field = schema_field
                 raise
-            result.append({'name':value.get('name'),'description':value.get('description',''),'input_schema':normalized})
+            description = value.get('description', '')
+            if 'response' in value or 'responseJsonSchema' in value:
+                if ('response' in value and 'responseJsonSchema' in value) or not isinstance(description, str):
+                    raise InputError('invalid_function_response_schema:' + location)
+                returned = value.get('responseJsonSchema', value.get('response'))
+                if not isinstance(returned, dict):
+                    raise InputError('invalid_function_response_schema:' + location)
+                # Gemini 返回值还可以是标量，MCP 的结构化响应固定为对象。保留完整声明供模型读取。
+                description += '\n返回值 Schema ' + encode(returned)
+            result.append({'name':value.get('name'),'description':description,'input_schema':normalized})
             locations.append((location, schema_field))
     return tools(result, locations=locations)
 
@@ -326,7 +337,7 @@ def system_instruction(body: dict) -> str:
     if value.get('role', 'user') not in ('user', 'system'):
         raise InputError('unsupported_system_role', field='/body/systemInstruction/role')
     parts = value.get('parts')
-    if not isinstance(parts, list) or not parts:
+    if not isinstance(parts, list):
         raise InputError('invalid_system_parts', field='/body/systemInstruction/parts')
     texts = []
     for index, part in enumerate(parts):

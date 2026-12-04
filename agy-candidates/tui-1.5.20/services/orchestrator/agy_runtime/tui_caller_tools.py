@@ -7,6 +7,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 from . import tui_caller_stdio
+from .tool_schema import caller_arguments, mcp_declarations
 from .contract import InputError
 from .gemini_contract import checked_fields, definitions
 from .headless_search import FRAME_LIMIT, _fields, _only
@@ -15,25 +16,31 @@ from .tui_caller_stdio import SERVER, publish
 
 def tool_definitions(body):
     """生成当前轮唯一可见的 MCP 声明。@param body 调用方 Gemini 输入。@return 标准 MCP 列表。"""
-    items = definitions(body, [])
     config = body.get('toolConfig', {})
     checked_fields(config, {'functionCallingConfig'}, '/body/toolConfig')
     policy = config.get('functionCallingConfig', {})
     checked_fields(policy, {'mode', 'allowedFunctionNames'}, '/body/toolConfig/functionCallingConfig')
-    names = {item['name'] for item in items}
-    allowed = policy.get('allowedFunctionNames', list(names))
-    if policy.get('mode', 'AUTO') not in ('AUTO', 'NONE'):
-        raise InputError('unsupported_gemini_tool_mode', field='/body/toolConfig/functionCallingConfig/mode')
-    if not isinstance(allowed, list) or any(not isinstance(name, str) or name not in names for name in allowed):
-        raise InputError('unsupported_gemini_tool_mode', field='/body/toolConfig/functionCallingConfig/allowedFunctionNames')
     if policy.get('mode') == 'NONE':
         return []
+    if policy.get('mode', 'AUTO') not in ('AUTO', 'MODE_UNSPECIFIED'):
+        raise InputError('unsupported_gemini_tool_mode', field='/body/toolConfig/functionCallingConfig/mode')
+    allowed = policy.get('allowedFunctionNames')
+    if allowed is not None and (not isinstance(allowed, list) or not all(isinstance(name, str) for name in allowed)):
+        raise InputError('unsupported_gemini_tool_mode', field='/body/toolConfig/functionCallingConfig/allowedFunctionNames')
+    if allowed == []:
+        return []
+    names = set(allowed) if allowed is not None else None
+    items = definitions(body, [], names)
+    if names is not None and names != {item['name'] for item in items}:
+        raise InputError('unsupported_gemini_tool_mode', field='/body/toolConfig/functionCallingConfig/allowedFunctionNames')
     # 普通 Gemini Schema 沿现有适配的类型映射。显式 JSON Schema 本身就是 MCP 输入格式。
     originals = {entry['name']: entry['parametersJsonSchema'] for group in body.get('tools', [])
-                 for entry in group.get('functionDeclarations', []) if entry.get('parametersJsonSchema')}
+                 for entry in group.get('functionDeclarations', []) if isinstance(entry, dict) and isinstance(entry.get('name'), str)
+                 and (names is None or entry['name'] in names) and entry.get('parametersJsonSchema')}
     return [{'name': item['name'], 'description': item['description'],
-             'inputSchema': originals.get(item['name'], item['input_schema'])}
-            for item in items if item['name'] in allowed]
+             'inputSchema': (originals[item['name']] if item['name'] in originals and '$ref' not in originals[item['name']]
+                             else item['input_schema'])}
+            for item in items]
 
 
 def _same_json(first, second):
@@ -55,7 +62,8 @@ def _public_call(native, names):
         raise InputError('agy_tui_native_tool_mismatch')
     if not isinstance(tool, str) or tool not in names or not isinstance(args, dict):
         raise InputError('agy_tui_native_tool_mismatch')
-    return {'name': tool, 'args': args}
+    original, arguments = caller_arguments(names, tool, args)
+    return {'name': original, 'args': arguments}
 
 
 def _native_call(raw):
@@ -71,8 +79,8 @@ class CallerTools:
         """准备一次进程私有目录。@param folder 本会话根。@param tools 标准声明。@return 无。"""
         self.temp = TemporaryDirectory(dir=folder, prefix='caller-')
         self.folder = Path(self.temp.name)
-        publish(self.folder / 'definitions.json', tools)
-        self.names = {entry['name'] for entry in tools}
+        registered, self.names = mcp_declarations(tools)
+        publish(self.folder / 'definitions.json', registered)
         self.handled = set()
         self.used_ids = set()
         self.batch = None
@@ -147,9 +155,13 @@ class CallerTools:
                     continue
                 actual = _native_call(_only(_fields(receipt[0]), 4))
                 index = step - batch['step'] - 1
+                wire_name, wire_args = params.get('name'), params.get('arguments', {})
+                if wire_name not in self.names or not isinstance(wire_args, dict):
+                    raise InputError('agy_tui_native_tool_mismatch')
+                name, args = caller_arguments(self.names, wire_name, wire_args)
                 if (not _same_json(actual, planned[index]) or index in batch['bound']
-                        or params.get('name') != calls[index]['name']
-                        or not _same_json(params.get('arguments', {}), calls[index]['args'])):
+                        or name != calls[index]['name']
+                        or not _same_json(args, calls[index]['args'])):
                     raise InputError('agy_tui_native_tool_mismatch')
                 batch['bound'][index] = path
 

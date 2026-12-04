@@ -273,7 +273,7 @@ pub(super) fn convert_request(request: &Value) -> Result<ConvertedRequest, AppEr
     if !system.is_empty() {
         body["systemInstruction"] = json!({"parts": system});
     }
-    if let Some(tools) = request.get("tools") {
+    if request["tool_choice"]["type"] != "none" && let Some(tools) = request.get("tools") {
         let definitions = tools.as_array().ok_or_else(|| invalid("Messages 工具声明无效"))?
             .iter().map(|tool| {
                 if tool.get("type").is_some_and(|kind| kind != "custom") || !tool["input_schema"].is_object() {
@@ -302,6 +302,8 @@ pub(super) fn convert_request(request: &Value) -> Result<ConvertedRequest, AppEr
         ("max_tokens", "maxOutputTokens"),
         ("temperature", "temperature"),
         ("top_p", "topP"),
+        ("top_k", "topK"),
+        ("stop_sequences", "stopSequences"),
     ] {
         if let Some(value) = request.get(source) {
             config.insert(target.into(), value.clone());
@@ -509,7 +511,8 @@ pub(super) fn json_response(output: &Value, model: &str) -> Response {
     let used_tool = content.iter().any(|block| block["type"] == "tool_use");
     Json(json!({
         "id": message_id(), "type": "message", "role": "assistant", "model": model,
-        "stop_reason": stop_reason(reason, used_tool), "stop_sequence": null,
+        "stop_reason": if output["flowerStopSequence"].is_string() { "stop_sequence" } else { stop_reason(reason, used_tool) },
+        "stop_sequence": output["flowerStopSequence"],
         "content": content, "usage": usage(output),
     }))
     .into_response()
@@ -613,6 +616,7 @@ struct MessageStream {
     failed: bool,
     used_tool: bool,
     finish: Option<String>,
+    stop_sequence: Option<String>,
     usage: Value,
 }
 
@@ -660,6 +664,9 @@ impl MessageStream {
                     "stop_reason":null,"stop_sequence":null,"usage":self.usage,
                 }}),
             );
+        }
+        if let Some(word) = frame["flowerStopSequence"].as_str() {
+            self.stop_sequence = Some(word.to_owned());
         }
         let candidate = &frame["candidates"][0];
         if let Some(reason) = candidate["finishReason"].as_str() {
@@ -718,7 +725,8 @@ impl MessageStream {
             output,
             "message_delta",
             json!({"type":"message_delta","delta":{
-            "stop_reason":stop_reason(self.finish.as_deref(),self.used_tool),"stop_sequence":null,
+            "stop_reason":if self.stop_sequence.is_some() { "stop_sequence" } else { stop_reason(self.finish.as_deref(),self.used_tool) },
+            "stop_sequence":self.stop_sequence,
         },"usage":self.usage}),
         );
         event(output, "message_stop", json!({"type":"message_stop"}));
@@ -739,6 +747,7 @@ pub(super) fn stream_response(
         failed: false,
         used_tool: false,
         finish: None,
+        stop_sequence: None,
         usage: usage(&Value::Null),
     };
     let stream = frames

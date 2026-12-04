@@ -130,17 +130,18 @@ def request(value, *, fixed_model: tuple[str, str | int] | None = None):
         'system':value.get('system'),'model':native_model}
 
 
-def tools(value, changes=None):
+def tools(value, changes=None, *, gemini=False):
     """校验工具实体并记录等价 schema 改写。@param value 定义数组。@param changes 改写账本。@return 独立工具列表。"""
     if not isinstance(value,list):raise InputError('invalid_tools')
     seen=set()
     for item in value:
         fields(item,{'name','description','input_schema'})
         name=text(item.get('name'));text(item.get('description',''));schema=item.get('input_schema')
-        if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,63}',name) or name in seen:raise InputError('invalid_tool_name')
+        pattern = r'[A-Za-z0-9_.:-]+' if gemini else r'[A-Za-z_][A-Za-z0-9_-]{0,63}'
+        if not re.fullmatch(pattern,name) or name in seen:raise InputError('invalid_tool_name')
         seen.add(name)
         if not isinstance(schema,dict) or schema.get('type')!='object' or not isinstance(schema.get('properties',{}),dict):raise InputError('unsupported_tool_schema')
-        if 'toolSummary' in schema.get('properties',{}):raise InputError('reserved_tool_summary')
+        if not gemini and 'toolSummary' in schema.get('properties', {}):raise InputError('reserved_tool_summary')
     from .tool_schema import normalize
     result=copy.deepcopy(value)
     for i,item in enumerate(result):item['input_schema']=normalize(item['input_schema'],'/tools/'+str(i)+'/input_schema',changes)

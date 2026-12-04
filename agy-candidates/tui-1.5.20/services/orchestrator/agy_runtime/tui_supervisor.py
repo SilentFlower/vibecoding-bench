@@ -12,7 +12,7 @@ import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from runtime_files import atomic_json, atomic_text, private_directory
 
@@ -58,6 +58,55 @@ def _history_key(contents, seed=''):
             parts.append({'text': interactive.combine_text(text)})
         seed = _digest([seed, {'role': 'user', **turn, 'parts': parts}])
     return seed
+
+
+def _save_visible_history(folder, previous, submitted, current, last):
+    """保存本轮新增的公开历史。@param folder 会话位置。@param previous 最近确认点。@param submitted 首次入站轮次。
+    @param current 最终回填后的轮次。@param last 对外文本。@return 含累计身份、文件摘要及长度的引用。"""
+    prior = previous or {}
+    parent = prior.get('visible_history')
+    seed = prior.get('history_key') or prior.get('stop_history_key') or ''
+    # 完整重发的前缀已经过原身份核对。旧版会话第一次收到完整历史时可在此建立可恢复的根。
+    if len(submitted) == 1:
+        delta = [*current, last]
+    elif parent and parent.get('complete') and seed and _history_key(submitted[:-1]) == seed:
+        delta = [*current[len(submitted) - 1:], last]
+    else:
+        seed, parent, delta = '', None, [*current, last]
+    end = _history_key(delta, seed)
+    entry = {'parent':parent, 'seed':seed, 'rows':delta}
+    payload = json.dumps(entry, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+    encoded = payload.encode()
+    digest = hashlib.sha256(encoded).hexdigest()
+    directory = folder / 'visible-history'
+    private_directory(directory)
+    atomic_text(directory / digest, payload)
+    return {'key':end, 'digest':digest, 'bytes':len(encoded), 'complete':not seed or bool(parent and parent.get('complete'))}
+
+
+def _restore_visible_history(folder, head, expected):
+    """在同一账号会话目录逐段恢复。@param folder 会话根。@param head 冻结引用。@param expected 客户端前缀身份。@return 原序历史。"""
+    segments, seen = [], set()
+    try:
+        while head:
+            digest = head['digest']
+            if (not isinstance(digest, str) or not SESSION_KEY.fullmatch(digest) or digest in seen or head['key'] != expected):
+                raise ValueError
+            seen.add(digest)
+            entry = read_private(folder / 'visible-history' / digest, expected_bytes=head['bytes'])
+            raw = json.dumps(entry, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode()
+            if hashlib.sha256(raw).hexdigest() != digest or _history_key(entry['rows'], entry['seed']) != expected:
+                raise ValueError
+            segments.append(entry['rows'])
+            expected, head = entry['seed'], entry['parent']
+        if expected:
+            # 旧版只保存了摘要，调用方完整前缀能补齐该段。保留原身份，避免静默舍弃旧消息。
+            raise InputError('agy_tui_visible_history_required', field='/body/contents')
+    except (OSError, TypeError, KeyError, ValueError) as error:
+        if isinstance(error, InputError):
+            raise
+        raise InputError('agy_tui_history_unverified', field='/body/contents') from None
+    return [row for segment in reversed(segments) for row in segment]
 
 
 @dataclass
@@ -164,7 +213,7 @@ class TuiSupervisor:
 
     def submit(self, raw):
         """确认请求能力和独立会话后登记作业。@param raw 已鉴权的私有提交。@return 无。"""
-        if raw.get('type') != 'submit' or raw.get('gif_frames'):
+        if raw.get('type') != 'submit':
             raise InputError('agy_tui_operation_unsupported')
         projection = raw.get('tui_projection', False)
         if type(projection) is not bool:
@@ -178,6 +227,8 @@ class TuiSupervisor:
         expected_revision = raw.get('previous_tool_revision')
         if (original is None) != (expected_revision is None):
             raise InputError('tool_continuation_identity')
+        if value.get('gif_frames') and tui_history.has_gif(body, messages=value['messages_history']):
+            raise InputError('agy_tui_operation_unsupported', field='/body/contents')
         value['tool_definitions'] = interactive.tool_definitions(body)
         value.update(agent_system='', agent_system_sha256=None, reminder=None, reminder_sha256=None, policy_report=None)
         policy = value['system_prompt_policy']
@@ -263,7 +314,7 @@ class TuiSupervisor:
                     chosen[3], 'SYSTEM_PROMPT_POLICY', False):
                 raise InputError('agy_tui_system_prompt_unsupported')
             # 固定版恢复会话时使用档案中的原 Agent 正文，须在投递前核对实际能用的指令。
-            if previous.get('phase') == 'ready' and previous.get('agent_system_sha256') != value['agent_system_sha256']:
+            if (previous.get('phase') == 'ready' or previous.get('stop_history_key')) and previous.get('agent_system_sha256') != value['agent_system_sha256']:
                 raise InputError('agy_tui_system_prompt_session_changed')
             importing = bool(history) and previous.get('phase') != 'ready'
             if importing and not getattr(chosen[3], 'CLIENT_HISTORY', False):
@@ -332,7 +383,8 @@ class TuiSupervisor:
                     if not saved or saved[0:2] != (value['api_token_id'], key) or time.monotonic() >= saved[2]:
                         raise InputError('tool_completion_failed')
                 elif (job.api_token_id != value['api_token_id'] or not job.calls
-                        or job.cancelled.is_set() or time.monotonic() >= job.until or value.get('gif_frames')):
+                        or job.cancelled.is_set() or time.monotonic() >= job.until
+                        or value.get('gif_frames') and tui_history.has_gif(body, messages=job.value['messages_history'])):
                     raise InputError('tool_completion_failed')
                 elif job.receipt:
                     if job.receipt[0] != key:
@@ -526,12 +578,19 @@ class TuiSupervisor:
                     options['images'] = value['current_images']
                 answer = actor.ask(prompt, until, cancelled, **options)
             else:
-                if agent_options or value.get('disable_safety_filtering'):
+                if agent_options or value.get('disable_safety_filtering') or (value['body'].get('generationConfig') and getattr(module, 'TRACKS_SUBMISSION', False)):
                     options['before_write'] = before_write
                 answer = module.run_turn(image, native_root, value['credential_snapshot'], self.config['proxy_url'],
                     value['model'], prompt, until, cancelled, ready, **agent_options, **options)
             current = value
             while answer.get('calls'):
+                text = ''.join(projected) + answer['text']
+                stops = current['body'].get('generationConfig', {}).get('stopSequences', [])
+                if any(word in text for word in stops):
+                    # 原厂已经提出动作，公开停止词先于动作。关闭信箱和 PTY，绝不产生外部工具回执。
+                    actor.close()
+                    actor = None
+                    break
                 current, until, results = follow(answer, actor)
                 try:
                     answer = actor.resume_tools(results, until, cancelled,
@@ -540,25 +599,35 @@ class TuiSupervisor:
                 except Exception:
                     retire('cancelled' if cancelled.is_set() else 'error')
                     raise
+            if scoped and not cancelled.is_set():
+                contents = current['body']['contents']
+                text = ''.join(projected) + answer['text']
+                stops = current['body'].get('generationConfig', {}).get('stopSequences', [])
+                hits = [(start + len(word), index, start) for index, word in enumerate(stops) if (start := text.find(word)) >= 0]
+                last = {'role':'model', 'parts':[{'text':text[:min(hits)[2]] if hits else text}]}
+                # 历史段先落盘。小检查点原子引用完整数据，磁盘 I/O 不占据其他会话的调度锁。
+                public = _save_visible_history(folder, previous, value['body']['contents'], contents, last)
+                checkpoint = {'model':value['model'], 'kernel':kernel, 'visible_history':public,
+                              'agent_system_sha256':value['agent_system_sha256'], 'reminder_sha256':value['applied_reminder']}
+                if hits:
+                    if actor:
+                        actor.close()
+                        actor = None
+                    checkpoint.update(phase='empty', workspace=uuid4().hex, stop_history_key=public['key'])
+                else:
+                    checkpoint.update(phase='ready', session=answer['session'], step=answer['step'], workspace=workspace,
+                        structured_history=bool(imported or interactive.editor_prompt(prompt) != prompt or value['current_images']
+                                                or current is not value or value['applied_reminder']
+                                                or ready and ready.get('structured_history')), history_key=public['key'])
+                    if imported:
+                        checkpoint['client_history'] = actor.history.digest()
             with self.condition:
                 if scoped:
                     if cancelled.is_set():
                         self._record_cancelled(folder, value, ready)
                         atomic_json(state, restore)
                     else:
-                        # 从已确认的公共输入及原生回答生成前缀凭据，后续包含工具的完整历史据此接回原 SID。
-                        contents = current['body']['contents']
-                        seed = ready.get('history_key', '') if ready and len(value['body']['contents']) == 1 else ''
-                        last = {'role': 'model', 'parts': [{'text': ''.join(projected) + answer['text']}]}
-                        atomic_json(state, {'phase': 'ready', 'session': answer['session'], 'step': answer['step'],
-                            'model': value['model'], 'kernel': kernel, 'workspace': workspace,
-                            **({'client_history': actor.history.digest()} if imported else {}),
-                            'structured_history': bool(imported or value['current_images'] or current is not value or value['applied_reminder']
-                                                       or ready and ready.get('structured_history')),
-                            'history_key': _history_key([*contents, last], seed),
-                            **({'agent_system_sha256': value['agent_system_sha256']} if value['agent_system_sha256'] else {}),
-                            **({'reminder_sha256': value['applied_reminder']} if value['applied_reminder'] else {})})
-                # 模型与本轮状态已收口，迟到的取消不能再改变已发布的结果。
+                        atomic_json(state, checkpoint)
                 self.jobs[current['request_id']].cancellable = False
         except Exception as error:
             if (scoped and ready and may_have_submitted and cancelled.is_set()
@@ -631,6 +700,11 @@ class TuiSupervisor:
                 applied['parameter_policy'] = [{'field': 'disable_safety_filtering', 'policy': 'native_default'}]
                 if value['requested_safety_settings']:
                     applied['parameter_policy'].append(tui_rejections.safety_policy(value['requested_safety_settings']))
+            if value['body'].get('generationConfig', {}).get('stopSequences'):
+                applied.setdefault('parameter_policy', []).append({'field':'generationConfig.stopSequences','policy':'gateway_visible_text'})
+            for key in ('temperature', 'topP', 'topK', 'maxOutputTokens'):
+                if key in value['body'].get('generationConfig', {}):
+                    applied.setdefault('parameter_policy', []).append({'field':'generationConfig.' + key, 'policy':'native_default'})
             if applied or continuation:
                 self.emit('native_event', request_id, adapter_revision=revision, credential_generation=generation,
                           event={'type': 'request_accepted', **observed, **applied})
@@ -711,6 +785,17 @@ class TuiSupervisor:
             self._response(value, revision, session, worker_id, text)
 
         try:
+            stopped = chosen[0] or {}
+            if stopped.get('stop_history_key'):
+                if not history:
+                    try:
+                        history = _restore_visible_history(self.sessions / scope, stopped.get('visible_history'), stopped['stop_history_key'])
+                    except InputError as error:
+                        local_rejection = error
+                        return
+                if not history or _history_key(history) != stopped['stop_history_key']:
+                    local_rejection = InputError('agy_tui_history_mismatch', field='/body/contents')
+                    return
             if history:
                 # 同一作用域已占位，扫描旧档案时仍允许其他会话处理取消和新轮。
                 try:
@@ -777,6 +862,10 @@ class TuiSupervisor:
                     with tempfile.TemporaryDirectory(prefix='agy-tui-', dir=self.root) as directory:
                         answer, actor, interruption = self._turn(Path(directory), False, image, value, prompt,
                             until, cancelled, chosen, None, project, follow, retire, projected, accept_policy)
+                        # 让原进程先停止写档，再回收其临时目录。
+                        if actor:
+                            actor.close()
+                            actor = None
             finally:
                 os.close(image)
             if cancelled.is_set():
@@ -819,7 +908,8 @@ class TuiSupervisor:
                 self.jobs.pop(request_id)
                 self.finished.append(request_id)
                 if local_rejection:
-                    self.emit('rejected', request_id, adapter_revision=revision, code=str(local_rejection))
+                    self.emit('rejected', request_id, adapter_revision=revision, code=str(local_rejection),
+                              **tui_rejections.public_fields(local_rejection))
                 else:
                     self.emit('job_finalized', request_id, adapter_revision=revision, status=status)
                 self.condition.notify_all()
@@ -898,7 +988,8 @@ def main():
                     raise InputError('agy_tui_operation_unsupported')
             except Exception as error:
                 owner.emit('rejected', value.get('request_id') if isinstance(value, dict) else None,
-                    code=str(error) if isinstance(error, InputError) else 'invalid_supervisor_input')
+                    code=str(error) if isinstance(error, InputError) else 'invalid_supervisor_input',
+                    **tui_rejections.public_fields(error))
                 if isinstance(value, dict):
                     owner._record_rejection(value, error)
     finally:

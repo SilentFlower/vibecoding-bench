@@ -3,6 +3,7 @@ mod messages;
 use messages::agent_summary_response;
 mod receipts;
 mod replay;
+mod stops;
 mod websearch;
 
 use std::collections::{BTreeSet, HashMap};
@@ -941,30 +942,38 @@ fn requested_media(body: &Value) -> Result<BTreeSet<&str>, AppError> {
             .flatten()
             .enumerate()
         {
-            for name in ["inlineData", "inline_data"] {
-                if let Some(value) = part.get(name) {
-                    let mime = value
-                        .get("mimeType")
-                        .or_else(|| value.get("mime_type"))
-                        .and_then(Value::as_str);
-                    let field = Some(format!("contents[{index}].parts[{part_index}].{name}"));
-                    let Some(mime) = mime else {
-                        return Err(AppError::AgyInput {
-                            reason: "AGY_INVALID_MEDIA",
-                            message: "内嵌媒体缺少 MIME 类型",
-                            field,
+            let nested = part.pointer("/functionResponse/parts").and_then(Value::as_array)
+                .into_iter().flatten().enumerate().map(|(n, item)| (Some(n), item));
+            // Gemini 只在这些标准位置声明附件。业务结果中的同名 JSON 字段保持普通数据。
+            for (attachment, part) in std::iter::once((None, part)).chain(nested) {
+                for name in ["inlineData", "inline_data"] {
+                    if let Some(value) = part.get(name) {
+                        let mime = value
+                            .get("mimeType")
+                            .or_else(|| value.get("mime_type"))
+                            .and_then(Value::as_str);
+                        let field = Some(match attachment {
+                            None => format!("contents[{index}].parts[{part_index}].{name}"),
+                            Some(n) => format!("contents[{index}].parts[{part_index}].functionResponse.parts[{n}].{name}"),
                         });
-                    };
-                    if !AGY_IMAGE_MIME_TYPES.contains(&mime)
-                        && !supported_non_images.contains(&mime)
-                    {
-                        return Err(AppError::AgyInput {
-                            reason: "AGY_UNSUPPORTED_MEDIA_TYPE",
-                            message: "AGY 入口不支持该媒体类型",
-                            field,
-                        });
+                        let Some(mime) = mime else {
+                            return Err(AppError::AgyInput {
+                                reason: "AGY_INVALID_MEDIA",
+                                message: "内嵌媒体缺少 MIME 类型",
+                                field,
+                            });
+                        };
+                        if !AGY_IMAGE_MIME_TYPES.contains(&mime)
+                            && !supported_non_images.contains(&mime)
+                        {
+                            return Err(AppError::AgyInput {
+                                reason: "AGY_UNSUPPORTED_MEDIA_TYPE",
+                                message: "AGY 入口不支持该媒体类型",
+                                field,
+                            });
+                        }
+                        media.insert(mime);
                     }
-                    media.insert(mime);
                 }
             }
         }
@@ -1943,6 +1952,7 @@ async fn execute(
                 .map(|value| (name.as_str().to_string(), value.to_string()))
         })
         .collect::<Vec<_>>();
+    let stop_sequences = stops::VisibleStops::new(&body)?;
     let media = requested_media(&body)?;
     let thinking_config = body
         .pointer("/generationConfig/thinkingConfig")
@@ -2481,6 +2491,7 @@ async fn execute(
                 cutover,
                 claim.as_mut(),
                 &mut output,
+                stop_sequences,
             )
             .await
         }
@@ -3343,6 +3354,7 @@ async fn drive(
     mut cutover: Option<InferenceCutover>,
     mut claim: Option<&mut ContinuationClaim>,
     output: &mut GeminiOutput,
+    mut stops: stops::VisibleStops,
 ) -> Result<(), AppError> {
     let mut reader = EventReader {
         stream: Box::pin(upstream.bytes_stream()),
@@ -3354,6 +3366,7 @@ async fn drive(
     let mut pending_tool_frames = Vec::new();
     let mut pending_tool_bytes = 0;
     let mut completed = false;
+    let mut stopping_tool = false;
     let mut tui_completed_revision = None;
     let mut tui_call_owner: Option<(String, Uuid, Uuid)> = None;
     let mut attempt_id = initial_attempt_id;
@@ -3472,6 +3485,20 @@ async fn drive(
             }
             finalized = true;
             let status = event["status"].as_str().unwrap_or("error");
+            if (stopping_tool || completed && stops.matched() && tui_completed_revision.is_none()) && !cutting_over {
+                if status != "completed" && !(stopping_tool && status == "cancelled") {
+                    return Err(AppError::BadGateway("AGY 停止词命中后的工具作业收口失败".into()));
+                }
+                if let Some(frame) = stops.finish(matches!(protocol, ResponseProtocol::Messages)) {
+                    output.send(frame, deadline).await?;
+                }
+                if let Some(observer) = observation.as_mut() {
+                    observer.completed(false, &[]);
+                    observer.finalized(status);
+                }
+                output.complete(claim.as_deref_mut()).await;
+                return Ok(());
+            }
             if let Some(revision) = tui_completed_revision.as_deref().filter(|_| !cutting_over) {
                 // TUI 本轮完成只确认正文。公开成功收口须等原作业的认证回执。
                 if status != "completed" || tui_adapter_revision(&event) != Some(revision) {
@@ -3483,6 +3510,9 @@ async fn drive(
                 }
                 if let Some(observer) = observation.as_mut() {
                     observer.completed(false, &calls);
+                }
+                if let Some(frame) = stops.finish(matches!(protocol, ResponseProtocol::Messages)) {
+                    output.send(frame, deadline).await?;
                 }
                 output.complete(claim.as_deref_mut()).await;
             }
@@ -3509,7 +3539,7 @@ async fn drive(
             }
             return Ok(());
         }
-        if cutting_over {
+        if cutting_over || stopping_tool {
             if event["type"] == "native_event"
                 && event["event"]["type"] == "tool_turn_finalized"
                 && let Some(observer) = observation.as_mut()
@@ -3573,6 +3603,13 @@ async fn drive(
                     if let Some(observer) = observation.as_mut() {
                         observer.finish("local_rejected", Some("agy_tui_session"));
                     }
+                    return Err(error);
+                }
+                if tui_adapter_revision(&event).is_some() && event_environment_matches(&event, location.as_ref())
+                    && let (Some(kind), Some(path)) = (event["input_code"].as_str(), event["input_field"].as_str())
+                {
+                    let error = agy_input_rejection(&format!("{kind}:{path}"));
+                    if let Some(observer) = observation.as_mut() { observer.input_rejected(&error); }
                     return Err(error);
                 }
             }
@@ -3788,6 +3825,12 @@ async fn drive(
                     ingress_sent = false;
                     continue;
                 }
+                let was_discarded = stops.discarded_call;
+                stops.project(&mut frame);
+                if !was_discarded && stops.discarded_call && event["backend"] == "agy_tui" {
+                    tui_call_owner = Some(tui_tool_owner(&event, location.as_ref(), snapshot.credential_generation)
+                        .ok_or_else(|| AppError::BadGateway("AGY 停止词后的工具归属不符".into()))?);
+                }
                 for candidate in frame["candidates"].as_array().into_iter().flatten() {
                     for part in candidate["content"]["parts"]
                         .as_array()
@@ -3838,6 +3881,18 @@ async fn drive(
             }
             Some("completed") => {
                 let tool_pending = native["native_tool_pending"] == true;
+                if tool_pending && stops.discarded_call && calls.is_empty() {
+                    // 命中后的工具尚未向调用方发布。沿原作业取消并等待物理收口，避免悬挂回填。
+                    if event["backend"] == "agy_tui" && (tui_call_owner.is_none()
+                        || tui_call_owner != tui_tool_owner(&event, location.as_ref(), snapshot.credential_generation)) {
+                        return Err(AppError::BadGateway("AGY 停止词后的工具等待归属不符".into()));
+                    }
+                    stopping_tool = true;
+                    reader.deadline = Instant::now() + AGY_JOB_CLOSE_LIMIT;
+                    let (transport, id, until) = (transport.clone(), attempt_id.clone(), reader.deadline);
+                    tokio::spawn(async move { let _ = transport.cancel_agy(&id, token_id, until).await; });
+                    continue;
+                }
                 let tui = event["backend"] == "agy_tui";
                 if tui && (completed || tui_call_owner.is_none() || native["native_tui_tool_wait"] != true
                     || tui_call_owner != tui_tool_owner(&event, location.as_ref(), snapshot.credential_generation))
@@ -4006,6 +4061,10 @@ async fn drive(
                     continue;
                 }
                 completed = true;
+                if stops.matched() { continue; }
+                if let Some(frame) = stops.finish(matches!(protocol, ResponseProtocol::Messages)) {
+                    output.send(frame, deadline).await?;
+                }
                 output.complete(claim.as_deref_mut()).await;
             }
             Some("rejected") => {
@@ -4184,6 +4243,10 @@ pub(crate) fn agy_input_rejection(code: &str) -> AppError {
             "AGY_TUI_HISTORY_UNVERIFIED",
             "该会话当前的原生历史需要核对",
         ),
+        "agy_tui_visible_history_required" => (
+            "AGY_TUI_VISIBLE_HISTORY_REQUIRED",
+            "该旧会话只保存了历史摘要，请携带此前完整的公开对话继续使用原会话",
+        ),
         "agy_tui_external_history_unsupported" => (
             "AGY_TUI_EXTERNAL_HISTORY_UNSUPPORTED",
             "当前 AGY V2 候选仅支持已绑定会话的原生历史",
@@ -4192,6 +4255,9 @@ pub(crate) fn agy_input_rejection(code: &str) -> AppError {
             "AGY_MAX_OUTPUT_TOKENS_UNSUPPORTED",
             "当前 AGY 1.5.20 候选无法向原生模型传递调用方的输出上限",
         ),
+        "agy_tui_terminal_text_unsupported" => ("AGY_INVALID_TERMINAL_TEXT", "本轮正文包含终端控制字符"),
+        "agy_tui_history_reader_required" => ("AGY_HISTORY_READER_REQUIRED", "完整历史超过单次终端输入容量，需要启用历史读页"),
+        "unsupported_gemini_tool_mode" => ("AGY_UNSUPPORTED_TOOL_MODE", "所选工具调用模式无法由当前内核执行"),
         "invalid_gemini_media" => ("AGY_INVALID_MEDIA", "内嵌媒体的结构或数据无效"),
         "unsupported_gemini_media_type" => {
             ("AGY_UNSUPPORTED_MEDIA_TYPE", "AGY 入口不支持该媒体类型")

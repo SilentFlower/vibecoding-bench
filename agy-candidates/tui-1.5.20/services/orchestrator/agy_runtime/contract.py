@@ -148,12 +148,13 @@ def tools(value, changes=None, *, locations=None):
             raise InputError('invalid_text', field=location + '/name' if location else None)
         if not isinstance(description, str):
             raise InputError('invalid_text', field=location + '/description' if location else None)
-        if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,63}',name) or name in seen:
+        pattern = r'[A-Za-z0-9_.:-]+' if locations is not None else r'[A-Za-z_][A-Za-z0-9_-]{0,63}'
+        if not re.fullmatch(pattern,name) or name in seen:
             raise InputError('invalid_tool_name', field=location + '/name' if location else None)
         seen.add(name)
         if not isinstance(schema,dict) or schema.get('type')!='object' or not isinstance(schema.get('properties',{}),dict):
             raise InputError('unsupported_tool_schema', field=schema_field)
-        if 'toolSummary' in schema.get('properties',{}):raise InputError('reserved_tool_summary', field=schema_field)
+        if locations is None and 'toolSummary' in schema.get('properties', {}):raise InputError('reserved_tool_summary')
     from .tool_schema import normalize
     result=copy.deepcopy(value)
     for i,item in enumerate(result):

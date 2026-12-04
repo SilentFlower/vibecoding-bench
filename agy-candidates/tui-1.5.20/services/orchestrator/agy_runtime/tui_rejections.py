@@ -29,6 +29,7 @@ CODE_FIELDS = {
     'agy_tui_history_cancelled': '/body/contents',
     'agy_tui_history_mismatch': '/body/contents',
     'agy_tui_history_unverified': '/body/contents',
+    'agy_tui_visible_history_required': '/body/contents',
     'agy_tui_input_unsupported': '/body',
     'invalid_history_tool_record': '/body/contents',
     'invalid_history_tool_parts': '/body/contents',
@@ -95,6 +96,16 @@ def _safe_row(row):
     if not isinstance(field, str) or not STANDARD_FIELD.fullmatch(field):
         field = CODE_FIELDS[code]
     return {'request_id': request_id, 'code': code, 'field': field}
+
+
+def public_fields(error):
+    """提取可随拒绝事件发送的标准字段和分类。@param error 当前输入错误。@return 公开字段字典。"""
+    if not isinstance(error, InputError) or not isinstance(error.field, str) or not STANDARD_FIELD.fullmatch(error.field):
+        return {}
+    code = error.diagnostic_code or str(error).partition(':')[0]
+    if code not in CODE_FIELDS:
+        return {}
+    return {'input_field': error.field, 'input_code': code}
 
 
 def record(path, request_id, error):

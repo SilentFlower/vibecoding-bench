@@ -17,6 +17,7 @@ import threading
 import time
 import traceback
 import uuid
+from .tool_schema import caller_arguments
 from .contract import CAPABILITIES, InputError, fields, history_steps, request
 from .storage import ROOT, Output, binary, config, private_dir
 from .stream_controller import DrainBridge, NativeJob, DeliverySpool
@@ -87,7 +88,7 @@ class Scope:
         steps = value['native_steps'] if 'native_steps' in value else history_steps(value['messages'], native_model=value['model'])
         self.history_count=len(steps);self.value=value;self.seq=seq;self.worker=worker;self.route=f'r-{seq}';self.root=None;self.job=None
         previous_ids=(call['id'] for content in value.get('gemini_body',{}).get('contents',[])
-            for part in content['parts'] if (call:=part.get('functionCall')) and 'id' in call)
+            for part in content['parts'] if isinstance(call:=part.get('functionCall'), dict) and isinstance(call.get('id'), str))
         self.frames=Frames(previous_ids);self.native_tool_calls=None;self.native_tool_steps=();self.tool_protocol_detail=None;self.compatibility_error=None;self.tool_wait_ready=threading.Event();self.tool_wait_published=False;self.resume_claimed=False;self.final_status=None;self.yield_tools=threading.Event();self.yield_cancelled=threading.Event();self.yield_started=None;self.yield_rpc=None
         self.broker=None;self.cancel=threading.Event();self.cancel_started=None;self.cancel_sent=False;self.finished=threading.Event()
         self.safety_egress=None;self.tls_trace=None
@@ -439,7 +440,8 @@ class Kernel:
     def publish_tool_wait(self, scope):
         """完成公开响应并保留原生工具轮直到真实结果到达。@param scope 当前轮次。@return 无。"""
         source=[(c['name'],c.get('args',{})) for c in scope.frames.calls]
-        native=[(c['name'],json.loads(c['argumentsJson'])) for c in scope.native_tool_calls]
+        native=[caller_arguments(scope.frames.tool_names, c['name'], json.loads(c['argumentsJson']))
+                for c in scope.native_tool_calls]
         ids=tuple(c.get('id') for c in scope.native_tool_calls)
         if (source!=native or len(scope.native_tool_steps)!=len(source)
                 or len(scope.frames.source_call_ids)!=len(ids)
@@ -515,6 +517,7 @@ class Kernel:
             cfg['executorConfig']['maxGeneratorInvocations']=scope.value['max_generations']
             if scope.value['tools']:
                 scope.broker=Broker(self,scope,folder);scope.broker.configure(cfg)
+                scope.broker.map_history(steps)
             cfg['trajectoryConversionConfig'].update(useStructuredToolResponses=True,wrapToolResponses=False)
             if worker.bridge.capture_tls and not scope.value.get('safety_egress_rules'):
                 scope.tls_trace = NativeTlsTrace()

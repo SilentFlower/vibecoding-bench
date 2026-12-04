@@ -10,8 +10,8 @@ from runtime_files import atomic_json, directory_fd
 TOKEN_PATH = Path('.gemini/antigravity-cli/antigravity-oauth-token')
 
 
-def read_private(path: Path) -> dict:
-    """读取当前身份所有的私有普通JSON。@param path 受控文件。@return 解析后的对象。"""
+def read_private(path: Path, *, expected_bytes: int | None = None) -> dict:
+    """读取当前身份所有的私有普通JSON。@param path 受控文件。@param expected_bytes 已确认历史段的精确字节数。@return 解析后的对象。"""
     parent = directory_fd(path.parent)
     try:
         descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
@@ -19,9 +19,16 @@ def read_private(path: Path) -> dict:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077:
                 raise ValueError('AGY私有文件归属或权限无效')
-            raw = stream.read(2 * 1024 * 1024 + 1)
-        if len(raw) > 2 * 1024 * 1024:
-            raise ValueError('AGY私有文件超限')
+            if expected_bytes is None:
+                raw = stream.read(2 * 1024 * 1024 + 1)
+                if len(raw) > 2 * 1024 * 1024:
+                    raise ValueError('AGY私有文件超限')
+            else:
+                if type(expected_bytes) is not int or expected_bytes != info.st_size:
+                    raise ValueError('已确认的历史段长度不符')
+                raw = stream.read(expected_bytes + 1)
+                if len(raw) != expected_bytes:
+                    raise ValueError('历史段读取时长度发生变化')
         value = json.loads(raw)
         if not isinstance(value, dict):
             raise ValueError('AGY私有文件结构无效')

@@ -37,7 +37,7 @@ CURRENT_IMAGES = True
 TRANSCRIPT = Path('.gemini/antigravity-cli/brain')
 READY = b'? for shortcuts'
 TERMINAL_STOP_SECONDS = 2
-SHELL_ESCAPES = re.compile(r'(^\s*[/!]|(?<!\S)@|[\x00-\x08\x0b-\x1f\x7f])')
+TERMINAL_CONTROLS = re.compile(r'[\x00-\x08\x0b-\x1f\x7f]')
 ANSI = re.compile(rb'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Za-z0-9])')
 QUERIES = {
     b'\x1b[6n': b'\x1b[1;1R', b'\x1b[c': b'\x1b[?1;2c', b'\x1b[>c': b'\x1b[>0;10;0c',
@@ -75,6 +75,11 @@ def combine_text(fragments):
     return ''.join(fragments).replace('\r\n', '\n')
 
 
+def editor_prompt(prompt):
+    """将可能占据编辑器命令或文件位置的开头放入正文。@param prompt 原文。@return 本轮终端输入。"""
+    return '当前用户问题\n' + prompt if prompt.lstrip().startswith(('/', '!', '@', './', '../', '~/', 'file:')) else prompt
+
+
 def text_turn(body, *, contents_offset=0, parts_offset=0, current_images=None):
     """解析交替的纯文本历史及新轮。@param body Gemini 正文。@param contents_offset 正文中首轮下标。
     @param parts_offset 拆分旧回填后的当前 Part 起点。@param current_images 可选，本轮验证后的附件列表。@return 新问题与待核对前缀。"""
@@ -90,7 +95,8 @@ def text_turn(body, *, contents_offset=0, parts_offset=0, current_images=None):
     if not isinstance(generation, dict):
         raise InputError(unsupported, field=generation_path)
     # 接收调用方的输出上限以兼容 Messages 和 Gemini。交互终端使用原厂上限。
-    if set(generation) - {'maxOutputTokens', 'responseModalities', 'candidateCount', 'responseMimeType', 'stopSequences'}:
+    if set(generation) - {'maxOutputTokens', 'responseModalities', 'candidateCount', 'responseMimeType', 'stopSequences',
+                          'temperature', 'topP', 'topK', 'responseLogprobs'}:
         known = ('temperature', 'topP', 'topK', 'thinkingConfig', 'responseSchema', 'responseJsonSchema', 'seed',
                  'presencePenalty', 'frequencyPenalty', 'responseLogprobs', 'logprobs', 'mediaResolution')
         field = next((key for key in known if key in generation), None)
@@ -98,7 +104,9 @@ def text_turn(body, *, contents_offset=0, parts_offset=0, current_images=None):
     defaults = {'responseModalities': generation.get('responseModalities', []) in ([], ['TEXT']),
                 'candidateCount': type(generation.get('candidateCount', 1)) is int and generation.get('candidateCount', 1) == 1,
                 'responseMimeType': generation.get('responseMimeType', 'text/plain') == 'text/plain',
-                'stopSequences': generation.get('stopSequences', []) == []}
+                'stopSequences': isinstance(generation.get('stopSequences', []), list) and
+                                 all(isinstance(word, str) and word for word in generation.get('stopSequences', [])),
+                'responseLogprobs': generation.get('responseLogprobs', False) is False}
     for key, supported in defaults.items():
         if not supported:
             raise InputError(unsupported, field=f'{generation_path}/{key}')
@@ -141,7 +149,11 @@ def text_turn(body, *, contents_offset=0, parts_offset=0, current_images=None):
             # 原厂终端单独回车只保留附件；中性说明使其提交真实图片，不添加用户问题。
             text = '本轮用户仅提交图片附件。'
         texts.append(text)
-    if SHELL_ESCAPES.search(texts[-1]):
+    labels = {str(i): item['displayName'] for i, item in enumerate(current_images or [], 1) if 'displayName' in item}
+    if labels:
+        # 标签随正文一同计入历史输入容量，磁盘路径始终由会话生成。
+        texts[-1] += '\n本轮附件名称（按序号）' + json.dumps(labels, ensure_ascii=False)
+    if TERMINAL_CONTROLS.search(texts[-1]):
         raise InputError(unsupported, field=location + '/parts', diagnostic_code='agy_tui_terminal_text_unsupported')
     return texts[-1], texts[:-1]
 
@@ -414,7 +426,7 @@ class Terminal:
             os.close(slave)
 
     def advance(self, until, cancelled):
-        """推进 PTY 输入和读取，使用原请求截止。@param until 单调截止。@param cancelled 原取消通知。@return 无。"""
+        """推进 PTY 输入和读取，使用原请求截止。@param until 单调截止。@param cancelled 原取消通知。@return 是否收到新的终端输出。"""
         if cancelled.is_set():
             raise InputError('request_cancelled')
         remaining = until - time.monotonic()
@@ -449,8 +461,9 @@ class Terminal:
             try:
                 count = os.write(self.master, self.pending)
             except BlockingIOError:
-                return
+                return bool(readable)
             del self.pending[:count]
+        return bool(readable)
 
     def redraw(self):
         """沿正常 PTY 尺寸通知请求原厂重绘当前编辑区。@return 无。"""
@@ -669,6 +682,8 @@ class Conversation:
         tui_history.attach_images(images, self.work, terminal, until, cancelled,
                                   clear_previous=self.input_image_count > 0)
         self.input_image_count = len(images)
+        # 固定说明占据编辑器命令位，原始问题仍完整出现在同一条用户输入里。
+        prompt = editor_prompt(prompt)
         self.prompt = prompt
         self.after_planner = None
         # 工具卡片和批准提示有独立的终端重绘。使用原生步骤的精确正文。

@@ -1,5 +1,7 @@
 """把 Gemini 工具参数映射到原生 JSON Schema，并保留约束改写账本。"""
 import copy
+from hashlib import sha256
+import re
 from .contract import InputError
 
 TOKEN_PATTERN='^[A-Za-z0-9_=-]{1,4096}$'
@@ -60,6 +62,25 @@ def normalize(schema, path='', changes=None):
     if changes is None:changes=[]
     if not isinstance(schema,dict):raise InputError('invalid_tool_schema:'+path)
     result=copy.deepcopy(schema)
+    # MCP 参数根必须是对象。本地引用的对象也可提供该类型及字段，引用约束仍保留。
+    target, visited = schema, set()
+    while isinstance(target, dict) and isinstance(target.get('$ref'), str):
+        ref = target['$ref']
+        if not ref.startswith('#/') or ref in visited:
+            break
+        visited.add(ref)
+        target = schema
+        for token in ref[2:].split('/'):
+            target = target.get(token.replace('~1', '/').replace('~0', '~')) if isinstance(target, dict) else None
+    if visited and isinstance(target, dict) and str(target.get('type')).lower() == 'object':
+        result.setdefault('type', 'object')
+        if isinstance(target.get('properties'), dict):
+            properties = result.get('properties', {})
+            if not isinstance(properties, dict):
+                raise InputError('invalid_schema_properties:' + path)
+            result['properties'] = {**target['properties'], **properties}
+        if 'required' in target and 'required' not in result:
+            result['required'] = copy.deepcopy(target['required'])
     kind=result.get('type')
     if isinstance(kind,str) and kind.lower() in ['object','array','string','number','integer','boolean','null']:
         result['type']=kind.lower()
@@ -113,3 +134,77 @@ def normalize(schema, path='', changes=None):
     if is_array:
         _normalize_array_items(result, path, changes)
     return result
+
+
+def _wrap_caller_schema(schema):
+    inner = copy.deepcopy(schema)
+    outer = {k: inner.pop(k) for k in ('$id', '$schema', '$defs', 'definitions') if k in inner}
+
+    def relocate(node):
+        if not isinstance(node, dict) or '$id' in node:
+            return
+        # 只重定位本资源内的 Schema 指针。业务示例、默认值和有独立标识的子文档保持原值。
+        for key in ('$ref', '$dynamicRef', '$recursiveRef'):
+            ref = node.get(key)
+            if isinstance(ref, str) and (ref == '#' or ref.startswith('#/')):
+                first = ref[2:].split('/', 1)[0]
+                if first not in outer:
+                    node[key] = '#/properties/arguments' + ref[1:]
+        for key in ('properties','patternProperties','$defs','definitions','dependentSchemas'):
+            if isinstance(node.get(key), dict):
+                for child in node[key].values():
+                    relocate(child)
+        for key in ('items','not','if','then','else','additionalProperties','contains','propertyNames',
+                    'unevaluatedProperties','unevaluatedItems','additionalItems','anyOf','allOf','oneOf','prefixItems'):
+            children = node.get(key)
+            for child in children if isinstance(children, list) else (children,):
+                relocate(child)
+
+    relocate(inner)
+    for key in ('$defs','definitions'):
+        for child in outer.get(key, {}).values():
+            relocate(child)
+    return {**outer, 'type':'object', 'properties':{'arguments':inner}, 'required':['arguments']}
+
+
+def mcp_declarations(definitions):
+    """为固定原厂登记独立的工具名称和参数。@param definitions MCP 格式的公开声明。@return 原厂声明和本轮可逆名称表。"""
+    occupied = {d['name'] for d in definitions}
+    aliases = {}
+    for name in sorted(occupied):
+        if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,63}', name):
+            aliases[name] = name
+        else:
+            base = 'fn_' + sha256(name.encode()).hexdigest()[:32]
+            alias = base
+            suffix = 0
+            while alias in occupied:
+                suffix += 1
+                alias = f'{base}_{suffix}'
+            occupied.add(alias)
+            aliases[name] = alias
+    registered, public = [], {}
+    for tool in definitions:
+        name = tool['name']
+        wire = aliases[name]
+        schema = tool['inputSchema']
+        wrapped = 'toolSummary' in schema.get('properties', {})
+        description = tool['description']
+        if name != wire:
+            description = '调用方工具 ' + name + '\n' + description
+        if wrapped:
+            # 整个业务对象放入独立参数，同名摘要和嵌套业务键均能按原值往返。
+            schema = _wrap_caller_schema(schema)
+        registered.append({**tool, 'name':wire, 'description':description, 'inputSchema':schema})
+        public[wire] = (name, wrapped)
+    return registered, public
+
+
+def caller_arguments(mapping, name, arguments):
+    """还原原工具名和业务入参。@param mapping 本轮冻结名称表。@param name 原厂工具名。@param arguments 实收参数。@return 原名和原参数。"""
+    original, wrapped = mapping[name]
+    if wrapped:
+        if set(arguments) != {'arguments'} or not isinstance(arguments['arguments'], dict):
+            raise InputError('invalid_caller_arguments')
+        arguments = arguments['arguments']
+    return original, arguments

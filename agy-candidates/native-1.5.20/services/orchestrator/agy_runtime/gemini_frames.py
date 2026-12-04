@@ -5,6 +5,8 @@ import hashlib
 import json
 from uuid import uuid4
 
+from .tool_schema import caller_arguments
+
 
 RESULT_FINISH_REASONS = ('STOP', 'MAX_TOKENS')
 
@@ -19,6 +21,7 @@ class Frames:
     def __init__(self, previous_ids=()):
         """创建独立帧状态。@param previous_ids 原历史的公开调用 ID。@return 无。"""
         self.calls=[];self.sequence=0;self.terminal=False;self.finish_reason=None
+        self.tool_names = {}
         self.call_ids=set(previous_ids)
         self.source_call_ids=[]
         self.last_source_frame=None
@@ -99,6 +102,14 @@ class Frames:
         calls=[p['functionCall'] for p in parts if 'functionCall' in p]
         assigned_id=False
         for call in calls:
+            if call.get('name') in self.tool_names:
+                try:
+                    name, args = caller_arguments(self.tool_names, call['name'], call.get('args', {}))
+                except ValueError as error:
+                    raise RuntimeError('tool_protocol_error') from error
+                if call['name'] != name or call.get('args', {}) != args:
+                    call.update(name=name, args=args)
+                    assigned_id=True
             identifier=call.get('id')
             if identifier is not None and not isinstance(identifier,str):
                 raise RuntimeError('invalid_native_tool_id')

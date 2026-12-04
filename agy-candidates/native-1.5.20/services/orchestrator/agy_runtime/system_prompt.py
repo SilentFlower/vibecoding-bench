@@ -77,7 +77,7 @@ def prepare_system(system: str, contents, policy: dict) -> tuple[str, list, dict
         raise InputError('invalid_system_reminder_target')
     message = contents[index]
     parts = message.get('parts') if isinstance(message, dict) else None
-    if not isinstance(parts, list) or not parts or message.get('role') != 'user' or any(
+    if not isinstance(parts, list) or not parts or message.get('role', 'user') != 'user' or any(
         not isinstance(part, dict) or 'functionResponse' in part for part in parts
     ):
         raise InputError('invalid_system_reminder_target')
