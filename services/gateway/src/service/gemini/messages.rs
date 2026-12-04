@@ -67,32 +67,6 @@ fn system_parts(value: &Value) -> Result<Vec<Value>, AppError> {
         .collect()
 }
 
-/// 选择可承载客户端系统文本的首条普通用户消息。
-/// @param body 转换后的 Messages 正文。
-/// @return 仅在有系统文本及普通用户消息时返回内容索引。
-pub(super) fn system_reminder_target(body: &Value) -> Option<usize> {
-    let has_system = body["systemInstruction"]["parts"]
-        .as_array()?
-        .iter()
-        .any(|part| {
-            part["text"]
-                .as_str()
-                .is_some_and(|text| !text.trim().is_empty())
-        });
-    if !has_system {
-        return None;
-    }
-    // 工具结果可能分多条用户消息交付。普通提醒不能插入它们之间。
-    body["contents"].as_array()?.iter().position(|content| {
-        content["role"] == "user"
-            && content["parts"].as_array().is_some_and(|parts| {
-                parts
-                    .iter()
-                    .all(|part| part.get("functionResponse").is_none())
-            })
-    })
-}
-
 /// 已合入用户消息的系统角色文本所在范围。
 pub(super) struct TurnSystemContext {
     message: usize,
@@ -795,9 +769,10 @@ pub(super) fn stream_response(
 
 #[cfg(test)]
 mod tests {
+    use super::super::system_reminder_target;
     use super::{
         ARCHIVE_OUTPUT_TOKENS, agent_summary_response, json_response, response_text,
-        stream_response, system_reminder_target, thinking_tier, usage,
+        stream_response, thinking_tier, usage,
     };
     use crate::error::AppError;
     use crate::service::gemini::ToolBatch;

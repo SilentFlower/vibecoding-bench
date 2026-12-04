@@ -1895,7 +1895,7 @@ async function copyText(text: string) {
               ignoreSystemPromptOption,
             ]" />
             <p v-if="form.client_system_prompt_policy === 'ignore'" class="form-help">Messages 和 Gemini 原生请求均使用原生默认指令和身份。用户消息、工具及回执照常发送。</p>
-            <p v-else class="form-help">Messages 的非空指令可移入首条适合的用户消息。省略或传空时使用独立系统段。Gemini 原生请求沿用独立系统段。</p>
+            <p v-else class="form-help">Messages 和 Gemini 原生请求都支持用户提醒。选择后，非空系统词附在首条合适且无工具结果的用户消息中。</p>
             <Checkbox v-model="form.agy_gif_frames_enabled" class="account-check"><strong>GIF 抽帧兼容</strong><small>开启后每张 GIF 最多抽取 8 帧 PNG。</small></Checkbox>
             <Checkbox v-model="form.agy_disable_safety_filtering" class="account-check"><strong>使用 AGY 原生安全开关</strong><small>启用 disableSafetyFiltering，由 AGY 生成安全字段。客户端逐类阈值在关闭时应用。</small></Checkbox>
             <div class="account-edit-grid three"><NumberInput v-model="numberDrafts.concurrency" label="并发上限" :min="1" required /><NumberInput v-model="numberDrafts.rpm_limit" label="RPM 上限" :min="0" required /><NumberInput v-model="numberDrafts.priority" label="调度优先级" :min="1" required /></div>

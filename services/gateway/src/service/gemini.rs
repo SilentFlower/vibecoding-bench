@@ -145,6 +145,7 @@ struct ToolTurn {
     transport: Arc<PreparedTransport>,
     previous_request_id: String,
     tui_revision: Option<String>,
+    system_prompt_policy: AgySystemPromptPolicy,
     receipt_body: Option<Value>,
     retained: bool,
     claimed: bool,
@@ -2323,15 +2324,6 @@ async fn execute(
             config.remove("thinkingConfig");
         }
     }
-    let mut system_prompt_policy =
-        AgySystemPromptPolicy::new(current.agy_system_prompt_homoglyph_enabled);
-    system_prompt_policy.use_native_defaults = current.ignore_client_system_prompt;
-    if matches!(protocol, ResponseProtocol::Messages)
-        && current.agy_system_prompt_as_user_reminder
-        && !current.ignore_client_system_prompt
-    {
-        system_prompt_policy.user_reminder_index = messages::system_reminder_target(&body);
-    }
     let disable_safety_filtering = current.agy_disable_safety_filtering;
     let request_id = Uuid::new_v4().to_string();
     let trace = diagnostics::current_trace();
@@ -2339,17 +2331,33 @@ async fn execute(
         .as_ref()
         .and_then(|claim| claim.key.as_ref())
         .and_then(|key| {
-            service
-                .registry()
-                .turns
-                .get(key)
-                .map(|turn| (key.clone(), turn.previous_request_id.clone(), turn.tui_revision.clone()))
+            service.registry().turns.get(key).map(|turn| {
+                (
+                    key.clone(),
+                    turn.previous_request_id.clone(),
+                    turn.tui_revision.clone(),
+                    turn.system_prompt_policy.clone(),
+                )
+            })
         });
     let client_contents = claim
         .as_ref()
         .and_then(|claim| claim.runtime_contents.as_deref())
         .map(|contents| replace(&mut body["contents"], contents.clone()));
-    let wire_body = agy_model_body(&body, &current, &system_context)?;
+    let system_prompt_policy = previous_turn
+        .as_ref()
+        .filter(|(_, _, revision, _)| revision.is_some())
+        .map(|(_, _, _, policy)| policy.clone())
+        .unwrap_or_else(|| {
+            let mut policy =
+                AgySystemPromptPolicy::new(current.agy_system_prompt_homoglyph_enabled);
+            policy.use_native_defaults = current.ignore_client_system_prompt;
+            if current.agy_system_prompt_as_user_reminder && !policy.use_native_defaults {
+                policy.user_reminder_index = system_reminder_target(&body);
+            }
+            policy
+        });
+    let wire_body = agy_model_body(&body, &system_prompt_policy, &system_context)?;
     let mut observation = AgyAttemptTrace::begin(
         trace.as_ref(),
         &current,
@@ -2365,7 +2373,9 @@ async fn execute(
     if let Some(observer) = observation.as_mut() {
         observer.track_scheduling(scheduling.clone());
     }
-    if let (Some(observer), Some((root, attempt, revision))) = (observation.as_mut(), previous_turn.as_ref()) {
+    if let (Some(observer), Some((root, attempt, revision, _))) =
+        (observation.as_mut(), previous_turn.as_ref())
+    {
         observer.continuation(root, attempt);
         if let Some(claim) = &claim {
             let reason =
@@ -2406,7 +2416,8 @@ async fn execute(
                     &request_id, token.id, snapshot.clone(), &model.resolved, native_model.clone(),
                     wire_body, system_prompt_policy.clone(), deadline, capture_requested,
                     full_egress, gif_frames, disable_safety_filtering, AgyOperation::Generate, explicit_session.as_deref(),
-                    previous_turn.as_ref().map(|(_, attempt, revision)| (attempt.as_str(), revision.as_deref())), streaming, matches!(protocol, ResponseProtocol::Messages),
+                    previous_turn.as_ref().map(|(_, attempt, revision, _)| (attempt.as_str(), revision.as_deref())),
+                    streaming, matches!(protocol, ResponseProtocol::Messages),
                 ) => upstream,
             };
             let upstream = match upstream {
@@ -3206,19 +3217,96 @@ async fn history_preparation_does_not_bind_the_database_or_lose_the_original_rep
     assert!(original.runtime_contents().is_some());
 }
 
+/// 从两种入口共用的正文中定位首条能承载系统词的普通用户消息。
+/// @param body 待派发的 Gemini 正文。@return 原内容下标。
+fn system_reminder_target(body: &Value) -> Option<usize> {
+    let has_system = body["systemInstruction"]["parts"]
+        .as_array()?
+        .iter()
+        .any(|part| {
+            part["text"]
+                .as_str()
+                .is_some_and(|text| !text.trim().is_empty())
+        });
+    if !has_system {
+        return None;
+    }
+    body["contents"].as_array()?.iter().position(|content| {
+        content.get("role").is_none_or(|role| role == "user")
+            && content["parts"].as_array().is_some_and(|parts| {
+                // 工具结果可分段回填，提醒必须放在普通用户消息。
+                parts
+                    .iter()
+                    .all(|part| part.is_object() && part.get("functionResponse").is_none())
+                    && parts.iter().any(|part| {
+                        part["text"]
+                            .as_str()
+                            .is_some_and(|text| !text.trim().is_empty())
+                            || ["inlineData", "inline_data", "fileData", "file_data"]
+                                .iter()
+                                .any(|key| part[*key].is_object())
+                    })
+            })
+    })
+}
+
 /// 创建发送副本，工具匹配继续使用原始归一化历史。
-/// @param body 已校验正文。@param account 本次账号配置。
+/// @param body 已校验正文。@param policy 本次冻结的系统词策略。
 /// @param system_context 转换自 Messages 系统角色的内容范围。@return 实际发送正文。
 fn agy_model_body(
     body: &Value,
-    account: &Account,
+    policy: &AgySystemPromptPolicy,
     system_context: &[messages::TurnSystemContext],
 ) -> Result<Value, AppError> {
     let mut wire_body = body.clone();
-    if account.ignore_client_system_prompt {
+    if policy.use_native_defaults {
         messages::omit_system_prompt(&mut wire_body, system_context)?;
+    } else if let Some(index) = policy.user_reminder_index
+        && let Some(target) = wire_body["contents"]
+            .get_mut(index)
+            .and_then(Value::as_object_mut)
+    {
+        // V1 在提醒目标要求明确角色，发送副本补齐 Gemini 的默认用户角色。
+        target.entry("role").or_insert_with(|| json!("user"));
     }
     Ok(wire_body)
+}
+
+#[cfg(test)]
+#[test]
+fn gemini_reminder_targets_content_and_normalizes_only_the_wire_copy() {
+    let mut body = json!({
+        "systemInstruction": {"parts": [{"text": "原始客服规则"}]},
+        "contents": [
+            {"role": "user", "parts": []},
+            {"parts": [{"text": " \t "}]},
+            {"role": null, "parts": [{"text": "显式空角色"}]},
+            {"role": "model", "parts": [{"text": "模型历史"}]},
+            {"parts": [{"functionResponse": {"name": "lookup"}}, {"text": "结果备注"}]},
+            {"parts": [{"inlineData": {"mimeType": "image/png", "data": "AA=="}}]},
+            {"role": "user", "parts": [{"text": "当前问题"}]},
+        ],
+    });
+    assert_eq!(system_reminder_target(&body), Some(5));
+    let mut policy = AgySystemPromptPolicy::default();
+    policy.user_reminder_index = system_reminder_target(&body);
+    let wire = agy_model_body(&body, &policy, &[]).unwrap();
+    assert!(body["contents"][5].get("role").is_none());
+    let mut expected = body.clone();
+    expected["contents"][5]["role"] = json!("user");
+    assert_eq!(wire, expected);
+
+    body["systemInstruction"]["parts"][0]["text"] = json!(" \n ");
+    assert_eq!(system_reminder_target(&body), None);
+    body["systemInstruction"]["parts"][0]["text"] = json!("原始客服规则");
+    body["contents"].as_array_mut().unwrap().truncate(5);
+    assert_eq!(system_reminder_target(&body), None);
+
+    let mut ignore = AgySystemPromptPolicy::default();
+    ignore.use_native_defaults = true;
+    let wire = agy_model_body(&body, &ignore, &[]).unwrap();
+    assert!(wire.get("systemInstruction").is_none());
+    assert_eq!(wire["contents"], body["contents"]);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3245,7 +3333,7 @@ async fn drive(
     account_service: Arc<AccountService>,
     mut snapshot: AgyAccessSnapshot,
     native_model: AgyModelId,
-    system_prompt_policy: AgySystemPromptPolicy,
+    mut system_prompt_policy: AgySystemPromptPolicy,
     gif_frames: bool,
     disable_safety_filtering: bool,
     scheduling: SchedulingRequest,
@@ -3281,6 +3369,64 @@ async fn drive(
     let mut unsent_rejection = false;
     let mut registered = false;
     let location = transport.execution_location();
+    let resend_generation = async |id: &str,
+                                   credentials: &AgyAccessSnapshot,
+                                   policy: &AgySystemPromptPolicy,
+                                   attempt: &mut Option<AgyAttemptTrace>,
+                                   rejection: &'static str|
+           -> Result<EventReader, AppError> {
+        let wire_body = agy_model_body(&body, policy, &system_context)?;
+        *attempt = AgyAttemptTrace::begin(
+            trace.as_ref(),
+            &account,
+            &model.requested,
+            &native_model,
+            location.clone(),
+            credentials.credential_generation,
+            policy,
+            id,
+            &wire_body,
+            streaming,
+        );
+        if let Some(observer) = attempt.as_mut() {
+            observer.track_scheduling(scheduling.clone());
+        }
+        let retry = transport
+            .send_agy(
+                id,
+                token_id,
+                credentials.clone(),
+                &model.resolved,
+                native_model.clone(),
+                wire_body,
+                policy.clone(),
+                deadline,
+                capture_requested,
+                full_egress,
+                gif_frames,
+                disable_safety_filtering,
+                AgyOperation::Generate,
+                explicit_session.as_deref(),
+                None,
+                streaming,
+                matches!(protocol, ResponseProtocol::Messages),
+            )
+            .await?;
+        if let Some(observer) = attempt.as_mut() {
+            observer.headers(retry.status().as_u16());
+        }
+        if !retry.status().is_success() {
+            if let Some(observer) = attempt.as_mut() {
+                observer.finish("upstream_error", Some("sender_rejection"));
+            }
+            return Err(AppError::ServiceUnavailable(rejection.into()));
+        }
+        Ok(EventReader {
+            stream: Box::pin(retry.bytes_stream()),
+            pending: Vec::new(),
+            deadline,
+        })
+    };
     let result = async {
     loop {
         let event = tokio::select! {
@@ -3381,6 +3527,33 @@ async fn drive(
             }
             if event["backend"] == "agy_tui" && event["source_sha256"] == AGY_CANDIDATE_SHA256 {
                 let code = event["code"].as_str().unwrap_or_default();
+                if code == "agy_tui_system_prompt_session_changed"
+                    && !registered
+                    && !attempted_recovery
+                    && claim.is_none()
+                    && explicit_session.is_some()
+                    && matches!(protocol, ResponseProtocol::Gemini)
+                    && tui_adapter_revision(&event).is_some()
+                    && event_environment_matches(&event, location.as_ref())
+                    && system_prompt_policy.user_reminder_index.take().is_some()
+                {
+                    // 旧 V2 在登记前拒绝更换 Agent 正文。由原生端核对原独立系统段摘要后才能接续。
+                    if let Some(observer) = observation.as_mut() {
+                        observer.finish("local_rejected", Some("agy_tui_session"));
+                    }
+                    attempt_id = Uuid::new_v4().to_string();
+                    reader = tokio::select! {
+                        biased;
+                        _ = output.closed() => return Err(AppError::BadGateway("客户端已取消".into())),
+                        result = resend_generation(
+                            &attempt_id, &snapshot, &system_prompt_policy, &mut observation,
+                            "AGY 原系统段续接提交失败",
+                        ) => result?,
+                    };
+                    unsent_rejection = false;
+                    policy_acknowledged = system_prompt_policy.is_disabled();
+                    continue;
+                }
                 if code.starts_with("agy_tui_caller_tools_unsupported:")
                     || matches!(
                         code,
@@ -3598,22 +3771,6 @@ async fn drive(
                         .acquire_account_rpm(&account, false, "")
                         .await?;
                     attempt_id = Uuid::new_v4().to_string();
-                    let wire_body = agy_model_body(&body, &account, &system_context)?;
-                    observation = AgyAttemptTrace::begin(
-                        trace.as_ref(),
-                        &account,
-                        &model.requested,
-                        &native_model,
-                        transport.execution_location(),
-                        refreshed.credential_generation,
-                        &system_prompt_policy,
-                        &attempt_id,
-                        &wire_body,
-                        streaming,
-                    );
-                    if let Some(observer) = observation.as_mut() {
-                        observer.track_scheduling(scheduling.clone());
-                    }
                     tracing::info!(
                         platform = "antigravity",
                         account_id = account.id,
@@ -3622,44 +3779,13 @@ async fn drive(
                         reason = "oauth_recovery",
                         "AGY有界认证恢复"
                     );
-                    let retry = transport
-                        .send_agy(
-                            &attempt_id,
-                            token_id,
-                            refreshed.clone(),
-                            &model.resolved,
-                            native_model.clone(),
-                            wire_body,
-                            system_prompt_policy.clone(),
-                            deadline,
-                            capture_requested,
-                            full_egress,
-                            gif_frames,
-                            disable_safety_filtering,
-                            AgyOperation::Generate,
-                            explicit_session.as_deref(),
-                            None,
-                            streaming,
-                            matches!(protocol, ResponseProtocol::Messages),
-                        )
-                        .await?;
-                    if let Some(observer) = observation.as_mut() {
-                        observer.headers(retry.status().as_u16());
-                    }
-                    if !retry.status().is_success() {
-                        if let Some(observer) = observation.as_mut() {
-                            observer.finish("upstream_error", Some("sender_rejection"));
-                        }
-                        return Err(AppError::ServiceUnavailable("AGY认证恢复提交失败".into()));
-                    }
+                    reader = resend_generation(
+                        &attempt_id, &refreshed, &system_prompt_policy, &mut observation,
+                        "AGY认证恢复提交失败",
+                    ).await?;
                     snapshot = refreshed;
                     policy_acknowledged = system_prompt_policy.is_disabled();
                     ingress_sent = false;
-                    reader = EventReader {
-                        stream: Box::pin(retry.bytes_stream()),
-                        pending: Vec::new(),
-                        deadline,
-                    };
                     continue;
                 }
                 for candidate in frame["candidates"].as_array().into_iter().flatten() {
@@ -3827,6 +3953,7 @@ async fn drive(
                             transport: transport.clone(),
                             previous_request_id: attempt_id.clone(),
                             tui_revision: tui_call_owner.as_ref().map(|(revision, _, _)| revision.clone()),
+                            system_prompt_policy: system_prompt_policy.clone(),
                             receipt_body: None,
                             retained: false,
                             claimed: false,

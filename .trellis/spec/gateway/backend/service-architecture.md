@@ -2117,11 +2117,11 @@ transport.submit(prepared, body, ttfb_timeout).await
 - 同一回环核对思考选号、目录缺档、显式档位和改 effort 后的同账号工具续轮。用同一图片源核对 Messages JSON 和 SSE 的 Markdown 数据及顺序，以及原生 Gemini 两种响应的原始 `inlineData` 和终态。
 - 加 `--claude-code <可执行文件>` 核对真实客户端 `searchCount=1`、来源链接和后续生成。真实 Google 联网由有授权的测试账号单独验收。
 
-## Scenario: AGY Messages 账号级系统提示词位置
+## Scenario: AGY 账号级系统提示词位置
 
 ### 1. Scope / Trigger
 
-- 修改 AGY 账号的 Messages 系统提示词位置、同形体组合、私有策略或相应采集来源时适用。未选择用户提醒时，沿[独立系统段的同形体合同](../../orchestrator/backend/account-runtime-v3.md#scenario-agy账号系统文本同形体策略)。
+- 修改 AGY 账号的 Messages 或 Gemini 系统提示词位置、同形体组合、私有策略或相应采集来源时适用。独立系统段沿[同形体合同](../../orchestrator/backend/account-runtime-v3.md#scenario-agy账号系统文本同形体策略)。
 
 ### 2. Signatures
 
@@ -2131,11 +2131,12 @@ transport.submit(prepared, body, ttfb_timeout).await
 
 ### 3. Contracts
 
-- 账号管理页提供一个客户端系统提示词选择，默认独立系统段。同形体、GIF 和安全选项独立保存。网关按实际选中的 AGY 账号冻结设置。普通 Messages 生成有独立系统文本时选择第一条不含函数结果的用户内容，公开请求正文不提供策略索引。
-- 原生入口以换行合并系统文本，先执行现有 `transform_system`，再按可选索引追加一个 `<system-reminder>` 文本块。此时独立系统段使用 `REMINDER_SYSTEM_INSTRUCTION`。字符映射只处理原系统文本。标签、固定英文指令和已有消息逐字保留。Gemini 原生直连沿独立系统段。
-- 忽略覆盖匹配 Messages 和 Gemini 原生入口。网关保留用于识别工具回执的原历史，实际发送副本移除 `systemInstruction` 及转换时合入对话的系统角色文本。私有信封沿用原策略字段。适配器省略系统指令时可以回报 `cortex_native_default`，旧适配器仍能回报空的 `cortex_custom_system`。忽略动作的回执要求系统文本长度为零。原工具回执按原次发送的提示词动作校验前缀，后续模型提交读取当前账号值。
+- 账号管理页提供一个客户端系统提示词选择，默认独立系统段。同形体、GIF 和安全选项独立保存。网关按实际选中的 AGY 账号冻结设置。`POST /v1/messages` 和 Gemini 的 `generateContent`、`streamGenerateContent` 共用 `system_reminder_target`。非空系统文本选择首条有内容且无 `functionResponse` 的用户消息。Gemini 的默认用户角色只在私有发送副本的目标消息上补齐。策略索引由网关产生。
+- 原生入口以换行合并系统文本，先执行现有 `transform_system`，再按可选索引追加一个 `<system-reminder>` 文本块。此时独立系统段使用 `REMINDER_SYSTEM_INSTRUCTION`。字符映射只处理原系统文本。标签、固定英文指令和已有消息逐字保留。
+- V1 的忽略覆盖匹配 Messages 和 Gemini 原生入口。网关保留用于识别工具回执的原历史，实际发送副本移除 `systemInstruction` 及转换时合入对话的系统角色文本。适配器可以回报 `cortex_native_default` 或空的 `cortex_custom_system`。忽略动作的回执要求系统文本长度为零。现有 V2 发送器在模型派发前拒绝忽略动作的 `x-v3-agy-native-defaults`。
 - `REMINDER_SYSTEM_INSTRUCTION` 为 `Use the provided context to answer the user's request. When working on multi-step tasks or calling tools, briefly share your progress and explain what you are doing and why. For strict-format requests such as JSON-only output, or auxiliary tasks such as compaction, summaries, titles, and classification, return only the requested output.`
-- 领取和历史续轮依据投影前正文及原有工具签名、调用 ID 和结果定位。新生成采用当前账号值。同一 HTTP 的认证恢复复用首次策略。开启位置或同形体时，网关先核对实际落点和转换回执再交付源帧。
+- 领取和历史续轮依据投影前正文及原有工具签名、调用 ID 和结果定位。仍等待回填的 V2 `ToolTurn` 冻结实际派发策略。新生成采用当前账号值。同一 HTTP 的认证恢复复用冻结策略和发送投影。开启位置或同形体时，网关先核对实际落点和转换回执再交付源帧。
+- 已绑定的 Gemini 会话请求提醒时，旧 V2 可能在注册前拒绝改变原 Agent 系统段。网关只采纳同账号、环境代次及尝试的 `agy_tui_system_prompt_session_changed`，并核对 V2 来源和适配摘要。该情况下可在原截止内向同绑定试用一次独立系统段，由原生端核对原摘要后接续。请求记录按成功尝试的实收回执标记 `cortex_custom_system`。
 
 ### 4. Validation & Error Matrix
 
@@ -2145,12 +2146,14 @@ transport.submit(prepared, body, ttfb_timeout).await
 | 系统文本为空或缺少普通用户内容 | 沿独立系统段，保留同形体开关语义 |
 | 当前账号不支持提交的动作，或更新字段类型无效 | 管理请求受控拒绝 |
 | 私有索引畸形、越界或指向工具结果 | 原生组装前拒绝 |
+| V2 发送器收到 `x-v3-agy-native-defaults` | 在模型派发前拒绝，当前公开入口返回 HTTP 503 |
 | 运行组件缺少位置策略支持或回执不符 | 受控失败，公开响应不交付未经验证的源帧 |
 
 ### 5. Scenarios and Examples
 
 - 两项开启时，`system = "ABC system"` 在用户消息追加 `<system-reminder>\nΑΒС ѕуѕtеm\n</system-reminder>`，独立系统段留下中性指令。仅启用位置时，同一标签承载 `ABC system` 原文。
-- 工具等待期间关闭位置开关。原工具结果按既有归属收口，回填后的新模型请求使用独立系统段，同一回填重读复用原终态。
+- V2 工具等待期间关闭位置开关。原工具回填沿首轮实际策略，同一回填重读复用原终态。下一次新会话生成读取已关闭的账号值。
+- 已绑定的 Gemini V2 会话继续使用相同系统词时，可在核对原检查点后保留原 SID 和此前的独立系统段。系统词变化沿原生检查点内容校验返回错误，使用新会话标识提交明确的新请求。
 - 直接对整个用户消息执行同形体替换会改变原输入。配套实现先转换独立系统文本，再将结果作为新文本块追加。
 
 ### 6. Tests Required
@@ -2159,6 +2162,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 - `verify_agy_native_loopback.py --system-reminder` 在断网容器核对四种组合的实际原生 TLS 体和回执来源。覆盖领取、历史续轮、历史兜底、待回填切换、签名及单次回填。
 - 候选镜像同一用例使用 `--image <账号镜像> --installed-adapter --control-image <控制镜像> --system-reminder`。账号容器使用内置适配器、发送器和运行文件。网关取自同批控制镜像，验收报告记录两个镜像 ID。默认挂载源码的结果单独记录。
 - `verify_agy_gemini.py` 覆盖两个账号的私有快照、首次冻结及认证恢复。Python 单测覆盖已存在提醒、工具历史、非法索引及快照读回。
+- `gemini_reminder_targets_content_and_normalizes_only_the_wire_copy` 验证默认角色、内容选择、工具混排及发送副本。隔离回环经固定 V1 和 V2 核对 Gemini 普通及流式出站，验收提醒恰好一次、同形体只处理系统词、V2 旧 SID 冷热续接每次只投递一次，以及原工具策略和回填重读。
 
 ## Scenario: 反重力工具续轮与开流失败边界
 

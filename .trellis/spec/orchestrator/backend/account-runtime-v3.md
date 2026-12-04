@@ -2666,10 +2666,10 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 ### 3. Contracts
 
 - 内置 1.5.9 使用 `/usr/local/bin/agy-1.5.9`、`/opt/v3/python`、`/native/agy` 和协议 1。显式选择 1.5.20 时，两个候选使用 `/usr/local/bin/agy-1.5.20`，执行体为 281662176 字节，SHA-256 `f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48`。模块根 `/run/v3/agy-kernels/<摘要>` 与工作根 `/native/agy/kernels/<摘要>` 必须成对。
-- 普通 V1 `0cb31c82bccbe260862311e25bf4c2bad8d8ef49d920c43de1572285754320c5` 投影 `backend=agy`，使用协议 1。其三字段 `kernel.json` 包含 `protocol_version`、`source_sha256`、`files`。V2 `c5288c9236739ca124df631665dd6cae6aa1fcf767f07a983a0df91e998619df` 的清单另含 `backend=agy_tui` 和 `source_version=1.5.20`，协议为 2。将清单按键排序并用紧凑 JSON 序列化，再计算 SHA-256 作为登记摘要。V2 发送器配置及回执以该摘要作 `adapter_revision`。切回内置或 V1 时清除 V2 专用配置字段。
+- 普通 V1 `0cb31c82bccbe260862311e25bf4c2bad8d8ef49d920c43de1572285754320c5` 投影 `backend=agy`，使用协议 1。其三字段 `kernel.json` 包含 `protocol_version`、`source_sha256`、`files`。V2 清单另含 `backend=agy_tui` 和 `source_version=1.5.20`，协议为 2。将清单按键排序并用紧凑 JSON 序列化，再计算 SHA-256 作为登记摘要。V2 发送器配置及回执以该摘要作 `adapter_revision`。切回内置或 V1 时清除 V2 专用配置字段。
 - 带两份 1.5.20 配套的账号镜像声明 `vibebench.agy-runtime-1520-candidates=agy,agy_tui`。改选时校验目标后端标签、候选清单及实际文件。改选事务冻结环境代次和当前摘要，领取排空许可后重读账号、环境及发送器配置再写入。同选择重提交返回当前目录。已有工具回填使用原账号、尝试及内核归属。
 - V2 监督事件沿 `protocol=agy-account-supervisor`、`schema_version=1` 核对原账号、环境、代次、来源、后端、协议和适配修订。就绪核对环境登记摘要。配置受信账号目录后，只有带具体作业 UUID 的 `native_event`、`job_finalized` 或 `rejected` 可报告该作业的其他有效修订。诊断只按合法修订建立执行身份。缺少该证据的尝试保持未知。
-- 构建快照的 `runtime-build/agy-registration` 向账号镜像交付 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz`。归档由 0cb 的 34 项、c528 的 35 项及两份 `kernel.json` 组成，固定 251553 字节，SHA-256 `c467553af56e8d1866f8191f78b82b5353661e063e4af4afeeb0645f0627c468`。默认构建导出空登记目录。已验签同批镜像与离线包的恢复流程见[系统更新 SOP](../../../../deploy/flower2api/SYSTEM-UPDATES.md)。9492 沿独立源码及恢复配套。
+- 构建快照的 `runtime-build/agy-registration` 向账号镜像交付 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz`。两份模块及各自的 `kernel.json` 共同归档。当前批次的内核摘要、归档长度与 SHA-256 由 `services/orchestrator/agy_kernel_release.py` 固定。默认构建导出空登记目录。已验签同批镜像与离线包的恢复流程见[系统更新 SOP](../../../../deploy/flower2api/SYSTEM-UPDATES.md)。9492 沿独立源码及恢复配套。
 
 ### 4. Validation & Error Matrix
 
@@ -2679,7 +2679,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 | 环境代次或原选择过期，本环境缺目标登记，清单或实际配套不符 | 管理 POST 返回 409，沿当前目录重新读取或登记 |
 | 目标账号镜像缺少对应 1.5.20 后端标签 | 管理 POST 返回 409，使用声明该后端的同批镜像 |
 | 选中 F4 的二进制路径、两个摘要目录或 V2 修订错配 | 发送器配置校验返回 503，拒绝启动该配置 |
-| V2 显式指定输出上限 | Gemini 显式传入 `generationConfig.maxOutputTokens` 时返回 HTTP 400，`error.details` 中的 `ErrorInfo.reason=AGY_MAX_OUTPUT_TOKENS_UNSUPPORTED`。Messages 显式传入 `max_tokens` 时返回 HTTP 400，`error` 对象仅含 `type=invalid_request_error` 和原错误说明 `message`。两条路径的本次原生生成计数均为 0 |
+| 旧版 V2 候选 `9fab3eae` 显式指定输出上限 | Gemini 显式传入 `generationConfig.maxOutputTokens` 时返回 HTTP 400，`error.details` 中的 `ErrorInfo.reason=AGY_MAX_OUTPUT_TOKENS_UNSUPPORTED`。Messages 显式传入 `max_tokens` 时返回 HTTP 400，`error` 对象仅含 `type=invalid_request_error` 和原错误说明 `message`。两条路径的本次原生生成计数均为 0 |
 | 同批登记归档缺失、链接、长度或摘要不符，或普通归档生成时识别到 9492 | 镜像验收或归档生成退出非零，按对应已核验配套处理 |
 
 ### 5. Scenarios and Examples
@@ -2687,17 +2687,17 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 正常。先验证同批签名发行并拉取或离线加载账号镜像，提取归档并核对 SHA-256，再向同一环境分别登记。若 GET 返回代次 `3` 和当前 `null`，排空后用下列正文选择 V2。
 
 ```json
-{"expected_generation":3,"expected_kernel":null,"kernel":"c5288c9236739ca124df631665dd6cae6aa1fcf767f07a983a0df91e998619df"}
+{"expected_generation":3,"expected_kernel":null,"kernel":"43cb8d43a746f211c0dcb2656d7a486ad51739bfa7b2f650b512b3ba797a2e92"}
 ```
 
 - 缺省。只登记时账号保持当前选择，未选择候选的环境使用内置 1.5.9。排空后以实际代次和当前摘要提交 `kernel:null` 回内置。
-- 错误用法。待工具时直接改选会收到 409。先按原调用归属完成工具回填，再重新 GET 并提交当前代次和摘要。对选中 V2 提交显式输出上限会收到 400，纯文本请求省略该字段。
+- 错误用法。待工具时直接改选会收到 409。先按原调用归属完成工具回填，再重新 GET 并提交当前代次和摘要。旧候选 `9fab3eae` 遇到显式输出上限会返回 400，已更新候选沿用[请求兼容规则](#scenario-agy-1520-v2-账号提示词和请求兼容)。
 
 ### 6. Tests Required
 
-- `test_agy_artifact`、`test_agy_images`、`test_system_workflow` 覆盖固定归档重建、校验失败保全既有输出、账号镜像内执行体与归档探针及发布构建接线。用产品 Dockerfile 实际导出 `agy-registration` 两臂，断言候选只含 c467，缺省输入及导出目录均为空。
-- `test_agy_environment` 与隔离的正常宿主管理登记核对 34／35 项身份、`candidate_implementations`、缺标签拒绝、在途与待工具保护、排空双向改选及回内置。用同批镜像离线提取后复验两个实际登记摘要。
-- Rust `agy_sender_test`、`agy_runtime`、`diagnostics::agy` 及 `gemini` 的 Messages 用量和工具回执测试核对错配配置拒绝、V2 来源标识、旧修订回执归属、未知执行身份、原作业终态和取消释放。用 V2 参数探针核对显式输出上限的私有拒绝及公开 400 映射。真实源 STOP 和缺少可信回执时的同流源错各按实际源回执验收。
+- `test_agy_artifact`、`test_agy_images`、`test_system_workflow` 覆盖固定归档重建、校验失败保全既有输出、账号镜像内执行体与归档探针及发布构建接线。用产品 Dockerfile 实际导出 `agy-registration` 两臂，核对候选归档的当前固定摘要及缺省目录为空。
+- `test_agy_environment` 与隔离的正常宿主管理登记核对两份模块的清单和内容摘要、`candidate_implementations`、缺标签拒绝、在途与待工具保护、排空双向改选及回内置。用同批镜像离线提取后复验两个实际登记摘要。
+- Rust `agy_sender_test`、`agy_runtime`、`diagnostics::agy` 及 `gemini` 的 Messages 用量和工具回执测试核对错配配置拒绝、V2 来源标识、旧修订回执归属、未知执行身份、原作业终态和取消释放。用旧 V2 参数探针核对旧候选的私有拒绝及公开 400 映射。真实源 STOP 和缺少可信回执时的同流源错各按实际源回执验收。
 
 ## Scenario: AGY账号系统文本同形体策略
 
@@ -2765,6 +2765,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 独立系统文本进入官方自定义 Agent 的正文。网关指定用户提醒时，仅把处理后的文本附到首次匹配的用户输入。规则从账号镜像只读路径加载并验证原固定摘要。发送前确认 Agent 已就绪及实际输入，旧工具续轮核对已应用指令。
 - 受管会话保存已应用 Agent 正文和提醒的身份。冷恢复沿原厂会话保存的 Agent。会话中途改变系统指令时，使用新会话。工具回填保留原作业、主体、会话和适配修订。
 - 普通文本可用默认用户角色和多个相邻片段。仅 `thought:false` 等同于缺省，纯文本按顺序连接，合并后的 CRLF 用 LF。历史摘要采用同一规则。工具调用和结果身份及签名继续按原字段核对。
+- Messages 的 `max_tokens` 由网关转换为 `generationConfig.maxOutputTokens`。AGY 1.5.20 V2 将它和 Gemini 直接传入的同一字段作为兼容参数接收。交互 CLI 使用原厂输出上限。
 - 交互 CLI 使用原厂安全过滤。V1 安全选项只在回执标记 `native_default`。完整出站采集请求正常生成；获授权且该功能不受支持时，交互内核发送 `capture_status=failed` 和原因 `agy_tui_full_egress_unsupported`。采集关闭时报告 `disabled`。两种情况都不进入后台采集队列。
 - V2 在原私有 `rejected` 事件之后记录具备 Debug 授权且匹配账号环境绑定的拒绝。`/native/agy-tui-sessions/<adapter_revision>/input-rejections.json` 原子保留最近 16 条，文件权限 0600。条目只含网关尝试 UUID、允许的错误码和标准 Gemini 路径。工具 schema 的归因止于 `parameters` 或 `parametersJsonSchema`，省略其子树的动态字段。诊断写入失败时原拒绝照常交付。
 - AGY 1.5.20 V2 接受省略或空 `safetySettings`。受信账号 `disable_safety_filtering=true` 时，确认为有效的逐类安全阈值采用原厂默认过滤。原 Gemini 正文保留，交互 CLI 不接收阈值或禁用过滤参数。无覆盖授权的显式设置在发送前拒绝，沿原注册和重试边界。实际模型响应后，Debug 授权的 `/native/agy-tui-sessions/<adapter_revision>/safety-policy.json` 保留最近 16 笔尝试的允许清单请求枚举、`effective=native_default` 和 `custom_thresholds_applied=false`。
@@ -2785,7 +2786,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 | `candidateCount=1`、`responseMimeType=text/plain`、空 `stopSequences` 或空 `safetySettings` | 按原厂默认的单条纯文本请求执行 |
 | 同会话的 Agent 正文失配、历史提醒失配 | 分别用 `agy_tui_system_prompt_session_changed`、`agy_tui_system_reminder_history_mismatch` 拒绝 |
 | 不同原工具 ID、结果、归属或应用提示词 | 沿原回执校验拒绝，不再次提交工具结果 |
-| 非默认输出、硬预算或 GIF 配置 | 保留具体的能力拒绝 |
+| 非默认输出类型、非空停止序列或 GIF 配置 | 保留具体的能力拒绝 |
 | MCP 声明显式 BLOCKING，回填显式 `willContinue: false`、`scheduling: WHEN_IDLE` 或空附件 | 原 ID 收到一次最终结果 |
 | 结果后附恢复提示、旧思考或不属于原调用的 ID | 真实等待中的调用仍按原批次核验 |
 
@@ -2800,6 +2801,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 ### 6. Tests Required
 
 - `test_agy_artifact` 核对独立解释器的纯文本形态、原工具身份和规则摘要，并重建两份固定候选及登记包。
+- `test_agy_artifact` 验证 `maxOutputTokens=1` 和 `65536` 都可提交文本。原厂回环核对 `gemini-4-hydrogen-high` 的主模型请求仍使用原厂上限 `16384`，每轮主模型只提交一次。
 - `verify_agy_gemini.py` 核对两个入站协议的私有来源、错 ID 与一次消费。历史图片的回环同时核对真实像素、原检查点恢复及新工具回填。
 - 官方固定 ELF 的隔离回环覆盖模型实际系统段及用户文本、开关对照、冷热会话、原 MCP ID 及去重、采集状态和非默认拒绝。生产只按目标账号的实际摘要、绑定和健康回执验收。
 
