@@ -1,0 +1,46 @@
+{
+  "id": "claude-v2-upstream-session-pool",
+  "name": "claude-v2-upstream-session-pool",
+  "title": "Claude V2 上游 Session 池与续轮隔离",
+  "description": "",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "platform",
+  "priority": "P2",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-12-04",
+  "completedAt": "2026-12-04",
+  "closeout": {
+    "status": "closed",
+    "closedAt": "2026-12-04T08:50:01Z",
+    "blockers": []
+  },
+  "branch": "feat/claude-v2-upstream-session-pool",
+  "base_branch": "flower2api",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "sourceTaskWorkspace": "/root/project/vibecoding-bench",
+    "implementationBaseline": "fc986626a7d900028221c2f752a6349145ea6bcb"
+  },
+  "progress": {
+    "updatedAt": "2026-12-04T08:50:01+00:00",
+    "completedSteps": [
+      "实现账号级 V2 上游池与原子持久绑定",
+      "完成私有工作区和历史隔离、工具及子代理续轮保护",
+      "通过双库、两版真实 CLI 与相关回归验收",
+      "完成 Check-All、规范同步和业务代码交付"
+    ],
+    "partialStep": null,
+    "nextStep": "按上线说明安排生产发布与上线后观察",
+    "notes": "已知全仓 CSS 断言和格式基线差异记录在研究证据。生产切换与真实流量采样由后续发布流程承接。"
+  }
+}
