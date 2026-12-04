@@ -1,0 +1,3 @@
+{"_example": "Fill with {\"file\": \"<path>\", \"reason\": \"<why>\"}. Put spec/research files only — no code paths. Run `python3 .trellis/scripts/get_context.py --mode packages` to list available specs. Delete this line once real entries are added."}
+{"file":".trellis/spec/orchestrator/backend/account-runtime-v3.md","reason":"提示词策略回执、内核选择与工具归属检查"}
+{"file":".trellis/spec/platform/deploy/agy-credential-contract.md","reason":"候选内核运行与生产账号边界"}

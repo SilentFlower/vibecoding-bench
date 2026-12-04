@@ -21,6 +21,12 @@ CAPABILITIES = {
 class InputError(ValueError):
     """表示模型发送前发现的输入合同错误。"""
 
+    def __init__(self, message, *, field=None, diagnostic_code=None):
+        """保留原错误。@param message 原错误。@param field 标准输入位置。@param diagnostic_code 内部分类。@return 无。"""
+        super().__init__(message)
+        self.field = field
+        self.diagnostic_code = diagnostic_code
+
 
 def fields(value, allowed):
     """核对对象字段。@param value 输入对象。@param allowed 字段集合。@return 无返回值。"""
@@ -130,18 +136,31 @@ def request(value, *, fixed_model: tuple[str, str | int] | None = None):
         'system':value.get('system'),'model':native_model}
 
 
-def tools(value, changes=None):
-    """校验工具实体并记录等价 schema 改写。@param value 定义数组。@param changes 改写账本。@return 独立工具列表。"""
+def tools(value, changes=None, *, locations=None):
+    """校验工具实体。@param value 定义数组。@param changes 改写账本。@param locations Gemini 声明及参数位置。@return 独立列表。"""
     if not isinstance(value,list):raise InputError('invalid_tools')
     seen=set()
-    for item in value:
+    for index, item in enumerate(value):
         fields(item,{'name','description','input_schema'})
-        name=text(item.get('name'));text(item.get('description',''));schema=item.get('input_schema')
-        if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,63}',name) or name in seen:raise InputError('invalid_tool_name')
+        location, schema_field = locations[index] if locations is not None else (None, None)
+        name, description, schema = item.get('name'), item.get('description',''), item.get('input_schema')
+        if not isinstance(name, str):
+            raise InputError('invalid_text', field=location + '/name' if location else None)
+        if not isinstance(description, str):
+            raise InputError('invalid_text', field=location + '/description' if location else None)
+        if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,63}',name) or name in seen:
+            raise InputError('invalid_tool_name', field=location + '/name' if location else None)
         seen.add(name)
-        if not isinstance(schema,dict) or schema.get('type')!='object' or not isinstance(schema.get('properties',{}),dict):raise InputError('unsupported_tool_schema')
-        if 'toolSummary' in schema.get('properties',{}):raise InputError('reserved_tool_summary')
+        if not isinstance(schema,dict) or schema.get('type')!='object' or not isinstance(schema.get('properties',{}),dict):
+            raise InputError('unsupported_tool_schema', field=schema_field)
+        if 'toolSummary' in schema.get('properties',{}):raise InputError('reserved_tool_summary', field=schema_field)
     from .tool_schema import normalize
     result=copy.deepcopy(value)
-    for i,item in enumerate(result):item['input_schema']=normalize(item['input_schema'],'/tools/'+str(i)+'/input_schema',changes)
+    for i,item in enumerate(result):
+        try:
+            item['input_schema']=normalize(item['input_schema'],'/tools/'+str(i)+'/input_schema',changes)
+        except InputError as error:
+            if locations is not None:
+                error.field = locations[i][1]
+            raise
     return result

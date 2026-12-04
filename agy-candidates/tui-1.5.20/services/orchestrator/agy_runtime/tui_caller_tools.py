@@ -22,9 +22,10 @@ def tool_definitions(body):
     checked_fields(policy, {'mode', 'allowedFunctionNames'}, '/body/toolConfig/functionCallingConfig')
     names = {item['name'] for item in items}
     allowed = policy.get('allowedFunctionNames', list(names))
-    if (policy.get('mode', 'AUTO') not in ('AUTO', 'NONE') or not isinstance(allowed, list)
-            or any(not isinstance(name, str) or name not in names for name in allowed)):
-        raise InputError('unsupported_gemini_tool_mode')
+    if policy.get('mode', 'AUTO') not in ('AUTO', 'NONE'):
+        raise InputError('unsupported_gemini_tool_mode', field='/body/toolConfig/functionCallingConfig/mode')
+    if not isinstance(allowed, list) or any(not isinstance(name, str) or name not in names for name in allowed):
+        raise InputError('unsupported_gemini_tool_mode', field='/body/toolConfig/functionCallingConfig/allowedFunctionNames')
     if policy.get('mode') == 'NONE':
         return []
     # 普通 Gemini Schema 沿现有适配的类型映射。显式 JSON Schema 本身就是 MCP 输入格式。

@@ -1,0 +1,66 @@
+{
+  "id": "agy-v2-account-system-prompt",
+  "name": "agy-v2-account-system-prompt",
+  "title": "修复 AGY V2 账号级系统提示词策略",
+  "description": "频道第63条，基于 v1.52.0 官方 1.5.20 V2，维持 Gemini 与 Messages 语义并验证单个 US 测试账号的可回退切换。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "orchestrator",
+  "priority": "P1",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-12-03",
+  "completedAt": "2026-12-04",
+  "closeout": {
+    "status": "closed",
+    "closedAt": "2026-12-04T03:34:53Z",
+    "blockers": []
+  },
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "intentRouting": {
+      "autoCreated": true,
+      "createdAt": "2026-12-03T14:31:39Z",
+      "contextKey": "codex_01a23b3d-07aa-74d3-8e5b-62c57607513f",
+      "implementationStarted": false,
+      "baseline": {
+        "head": "e968cbda0a8978b8db9fd12547d4c925bdb146b5",
+        "status": [],
+        "repositories": [
+          {
+            "root": ".",
+            "head": "e968cbda0a8978b8db9fd12547d4c925bdb146b5",
+            "status": [],
+            "worktreeDiffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "indexDiffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "untracked": [],
+            "conflicts": [],
+            "integration": [],
+            "fingerprint": "b5eb38c7cd393eda4ac7804ddf80a7b438a4c41550cfe6188778c214789942c4"
+          }
+        ],
+        "fingerprint": "4882c484b6932a881f300c3439bde4655fa29e105aa60fd033e0e1e36bb76329"
+      }
+    }
+  },
+  "progress": {
+    "completedSteps": [
+      "修复单账号系统提示兼容、请求定位、外部历史和当轮图片接续",
+      "同批登记包与 US 账号 14 验收包逐字节一致，固定 CLI 和定向回归已复验"
+    ],
+    "partialStep": null,
+    "nextStep": "随产品版本发布并按账号核验实际生效内核",
+    "notes": "内核 9fab3eae；镜像内探针依赖同批本地账号镜像，另随发行验收。",
+    "updatedAt": "2026-12-04T03:34:53Z"
+  }
+}
