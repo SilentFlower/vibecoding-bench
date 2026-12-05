@@ -154,6 +154,11 @@ def _read_binding(stack: ExitStack, scope, session: str, key: str, path: Path) -
     return native_id, path.parent / project
 
 
+def _history_ids(record: dict) -> set[str]:
+    # 旧条目只用于选择可恢复的档案，单条损坏不应阻断其它历史或本次启动。
+    return {value.lower() for value in record["history_session_ids"] if _session_uuid(value)}
+
+
 def _pool_record(stack: ExitStack, binding: Path, native_id: str) -> dict:
     path = binding.with_suffix(".pool.json")
     directory = _owned_dir(stack, path.parent)
@@ -169,14 +174,8 @@ def _pool_record(stack: ExitStack, binding: Path, native_id: str) -> dict:
             or record["native_session_id"].lower() != native_id.lower()
             or not isinstance(record["history_session_ids"], list)):
         raise ValueError("V2 上游会话绑定无效")
-    ids = record["history_session_ids"]
     upstream = record["upstream_session_id"]
-    if any(not _session_uuid(value) for value in ids):
-        raise ValueError("V2 上游会话绑定与私有历史不符")
-    history_ids = {value.lower() for value in ids}
-    if (native_id.lower() not in history_ids
-            or upstream is not None and (not _session_uuid(upstream)
-                                         or upstream.lower() not in history_ids)):
+    if upstream is not None and not _session_uuid(upstream):
         raise ValueError("V2 上游会话绑定与私有历史不符")
     return record
 
@@ -206,7 +205,9 @@ def read_bound_history(
             fields = _binding_path(reservation, storage)
             native_id, work = _read_binding(stack, *fields)
             pool = _pool_record(stack, fields[-1], native_id)
-            history_ids = {value.lower() for value in pool["history_session_ids"]}
+            history_ids = _history_ids(pool) | {native_id.lower()}
+            if pool["upstream_session_id"] is not None:
+                history_ids.add(pool["upstream_session_id"].lower())
             config = storage / "tui-sessions" / native_id / "home" / ".claude"
             project = _owned_dir(stack, _project_history_dir(config, work))
             names = set(os.listdir(project))
@@ -411,7 +412,10 @@ def launch_workspace_cli(
         if (upstream is not None and "upstream_session_id" not in launch
                 and not reservation.get("continuation_only", False)):
             # 旧发送器启动新的普通 actor 时恢复原行为；有效工具回执仍保留原池身份。
-            pool = {**pool, "upstream_session_id": None}
+            history = pool["history_session_ids"]
+            if upstream.lower() not in _history_ids(pool):
+                history = [*history, upstream]
+            pool = {**pool, "upstream_session_id": None, "history_session_ids": history}
             atomic_json(path.with_suffix(".pool.json"), pool)
             upstream = None
         if "upstream_session_id" in launch:

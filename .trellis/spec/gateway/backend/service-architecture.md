@@ -650,15 +650,18 @@ account_svc
 - `PoolSession<'a> { principal: i64, scope: &'a str, real_session: &'a str, turn: Option<&'a str>, bound: Option<&'a str> }`。作用域为环境与真实入站 UUID 的 JSON 元组，账号与主体单独隔离。
 - `store/tui_session_pool.rs::{resolve, lookup, inspect, protect, retain_agent}` 分别负责分配、遥测只读、管理状态、原轮保护及后台代理引用。
 - 追加迁移 `gateway.tui-session-pool.21`，结构与摘要源为 `store/tui_session_pool_schema.rs`。账号表保存 `account_id/revision`；成员表保存 `(account_id,session_id)/last_seen_ms`；绑定表保存唯一 `id`、账号/主体/scope/真实 ID/上游 ID/活跃与停车期限；引用表保存 `turn_id/binding_id/protected_until_ms`。四表名称前缀为 `tui_upstream_pool_`，后缀分别为 `accounts/members/bindings/turns`。账号、成员及原轮删除沿外键级联。
-- 私有准备能力为 `upstream_session_protocol=2` 与 `title_session_mapping_protocol=2`。Rust 准备响应的 `x-v3-tui-upstream-session: 2` 声明能力，发送阶段同名头承载选定 UUID。可选 `x-v3-tui-upstream-bound` 为已固定 UUID 或 `legacy`。状态与 prepare 必须来自同一已认证源并共同支持版本 2。
+- 私有准备能力为 `upstream_session_protocol=2` 与 `title_session_mapping_protocol=2`。Rust 准备响应的 `x-v3-tui-upstream-session: 2` 声明能力，发送阶段同名头承载选定 UUID。可选 `x-v3-tui-upstream-bound` 为已固定 UUID 或 `legacy`。状态与 prepare 来自同一已认证源，共同支持版本 2 时启用原生池。prepare 漏报或返回其它版本时，无固定绑定的普通新聊天沿原发送路径完成，热续轮与工具恢复继续核对已有身份。
+- 状态初报 2，而 prepare 漏报或版本不同，仅 `kind=new`、无分支、`workspace_resume!=true` 且绑定缺省或为 null 的普通请求改按原兼容模式单次提交。已有固定绑定、热续轮和工具恢复在矛盾准备状态下返回原准备阶段错误，原绑定保持。协议 0/1 继续沿既有路径。
 - `runtime_transport::tui_session_uuid(value: &str) -> bool` 为池入口、准备回执与发送器共用的 UUID 校验。接受 36 位连字符格式中的十六进制大小写。
 
 ### 3. Contracts
 
 - 准入、调度、缓存、回执和子代理继续使用真实身份。池满时稳定映射到现有成员，池本身即时分配。账号行先写入并更新 revision，使 SQLite 与 PostgreSQL 对同账号分配串行化。两种 CacheStore 配置均以同一 SQL 来源保存正式 V2 状态。
 - 首次映射使用现有稳定哈希和按 ID 排序的成员；持久映射有效时沿用原目标。成员策略时间按 `owner_only/mapped_request` 刷新。SQLite Any 毫秒时间以 `CAST(... AS TEXT)` 读取并解析 i64，避免结果解码截断。
-- 三种身份分别是入口真实 ID、唯一私有目录号 `Binding.native_session_id`、池运行 ID。原三字段 Binding 保持严格旧格式。新增 `<session_key>.pool.json` 保存 `version=1/native_session_id/upstream_session_id/history_session_ids`。Rust 与 Python 接受并在写回时保留无关扩展字段；版本、私有归属、核心字段和绑定关系继续核对。原子发布与发送器锁沿原工作区合同执行。
+- 三种身份分别是入口真实 ID、唯一私有目录号 `Binding.native_session_id`、池运行 ID。原三字段 Binding 保持严格旧格式。新增 `<session_key>.pool.json` 保存 `version=1/native_session_id/upstream_session_id/history_session_ids`。Rust 与 Python 接受并在写回时保留无关扩展字段；版本、私有归属、核心字段和绑定关系继续核对。无关的损坏历史条目不影响其它有效历史或当前启动，归档恢复仍按可信 UUID 选择。原子发布与发送器锁沿原工作区合同执行。
+- `history_session_ids` 保存原始 JSON 数组，旧条目按项筛选合法 UUID。当前启动独立核对版本、私有目录号与当前运行 ID。恢复来源同时纳入已核验的当前目录号和运行 ID，实际文件继续核对权限、工作目录与 `sessionId`。解绑或切换前补记已核验旧 ID，以保留其私有历史来源。
 - 合法运行 UUID 接受大写、小写与混合大小写。与已持久绑定比较时按 UUID 等值处理，实际 CLI 启动、恢复与控制帧保留已绑定 ID 的原写法，避免改变旧历史档名。真实入站身份仍按原值参与调度和回执归属。
+- 共享 `native_session_candidate` 沿开发前的头与正文原字符串一致性规则。池伴随文件与协议 2 新增分支的兼容处理限定在本功能路径。
 - CLI 在独立 HOME 内以池 ID 启动或恢复，由原生 SDK 生成会话元数据、请求头及请求/结果事件。热进程和有效续轮核对固定 ID。原生 TLS 封口继续由原发送链所有。
 - 冷分支先完整归档旧主档为 `pool-<池 ID>-<归档 UUID>.jsonl`，再以相同池 ID 发布本次确认历史。可信历史读取仅访问目录号对应的私有 HOME，并核对伴随文件的历次运行 ID。临时权限判定也独立分配目录号，运行 ID 可复用池成员。
 - 执行中的原轮通过 `tools=''` 或已认领阶段保持引用。工具及后台代理引用沿原 60 分钟回执期限保护。普通 actor 停车保护复用 5 分钟。`protect` 同时核对原轮、版本和观察器已认领阶段，迟到阶段不能覆盖新阶段。后台代理路由在父轮结束前复制绑定引用。
@@ -678,6 +681,9 @@ account_svc
 | 热进程提交目标、私有绑定或历史导入 ID 不符 | 提交或启动边界拒绝 |
 | 合法 UUID 仅大小写变化 | 核对等值并保留已有运行 ID 的原写法 |
 | `.pool.json` 含无关扩展字段 | 读取和写回保留，版本、私有归属与绑定仍须有效 |
+| 历史数组含坏旧条目或缺少当前 ID，核心绑定有效 | 当前启动和可信私有主档恢复继续，真实档案仍核对归属 |
+| 初报协议 2、prepare 漏报或版本不同，普通未绑定新请求 | 沿原兼容路径提交一次 |
+| 矛盾准备状态涉及固定绑定、热续轮或工具恢复 | 在发送前返回准备阶段错误，保留原绑定 |
 | 池关闭且无固定绑定，池连接被占用或已关闭 | 在池数据库操作之前返回 `Ok(None)` |
 | 存储暂不可用 | 显式记录失败开放，已核验固定身份保持 |
 
@@ -693,12 +699,15 @@ account_svc
 
 旧记录若已绑定 `AB12CD34-EF56-4789-8ABC-0123DEF45678`，新提交的同值小写 UUID 继续使用该大写 ID 启动或恢复。把无关扩展字段视为格式错误会阻断合法旧绑定；正确处理是保留扩展并核对原核心关系。
 
+当前核心绑定有效，而历史数组仅为 `[null,17,"坏旧条目"]` 时，当前运行 ID 继续从私有绑定读取。恢复选择包含已核验当前 ID 的私有主档。将旧条目完整性用作普通启动门槛会误拦该记录。正确处理是按项筛选历史来源，并在真正恢复时核对文件归属。
+
 ### 6. Tests Required
 
 - SQLite 双连接并发分配、持久重启与 PostgreSQL 隔离实例分别核对容量、原子性和账号级联。
 - `v2_pool_*` 覆盖稳定映射、只读 revision、两种刷新策略、工具跨 TTL、消费后清理、关闭/缩容及后台代理与迟到阶段。
 - `v2_pool_migration_preserves_v20_accounts_and_tool_receipts` 保留旧账号/待工具轮和旧计划兼容；旧迁移登记摘要逐项保持。
-- `upstream_session_mapping_requires_same_reserved_source` 覆盖协议 0/1/2；工作区及 Python 测试核对旧严格 Binding、独立目录、固定历史、旧控制帧、旧导入签名与临时权限判定。
+- `upstream_session_mapping_requires_same_reserved_source` 覆盖协议 0/1/2、初报 2 后漏报或返回 1/3、null/缺省绑定及单次发送；`missing_pool_protocol_cannot_rebind_an_existing_turn` 覆盖固定 new/continuation/recovered 的原绑定保护。工作区及 Python 测试核对旧严格 Binding、独立目录、固定历史、旧控制帧、旧导入签名与临时权限判定。
+- `pool_binding_accepts_bad_old_history_and_keeps_current_recovery_source` 核对坏条目、当前绑定及解绑后的可信旧 ID。Python `test_bad_old_history_allows_current_launch`、`test_current_history_still_requires_its_bound_session_and_work_directory` 覆盖启动兼容和真实恢复文件的错会话、错目录与异常权限。
 - `native_pool_session_accepts_uuid_case_without_changing_real_identity` 与 `pooled_binding_accepts_uuid_case_and_preserves_extensions` 覆盖入口大小写、旧绑定原写法、嵌套扩展保留及错误版本/归属拒绝；发送器测试覆盖持久与提交 UUID 的大小写互换。Python 对应 `test_uppercase_pool_binding_accepts_extensions_and_preserves_runtime_spelling` 和 `test_pool_extensions_keep_version_owner_and_binding_validation`。
 - `v2_pool_disabled_new_session_avoids_storage_and_lock` 在连接占用和数据库池关闭时核对快速返回；`v2_pool_uppercase_persistent_binding_drains_when_disabled` 核对关闭后大写旧工具及子代理绑定跨 TTL 排空。
 - `v2_pool_telemetry_reuses_persistent_mapping_without_admission_or_refresh` 通过实际 Router 核对根/嵌套/父会话字段及开关关闭后的只读映射。

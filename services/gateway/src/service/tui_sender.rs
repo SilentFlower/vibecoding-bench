@@ -790,7 +790,7 @@ impl TuiSender {
                 input_policy,
                 agent_scope,
                 agent_summary,
-                session_mapping,
+                mut session_mapping,
                 title_session_mapping,
                 prompt_suggestion,
                 managed_oauth,
@@ -920,21 +920,6 @@ impl TuiSender {
                 .await
                 .map_err(|_| unavailable())?;
             verify_reply(&reply, &proof).map_err(|_| unavailable())?;
-            if session_mapping == 2 {
-                if reply["upstream_session_protocol"].as_u64() != Some(2) {
-                    return Err(unavailable());
-                }
-                upstream_binding = reply
-                    .get("upstream_session_binding")
-                    .map(|v| {
-                        v.as_str()
-                            .filter(|id| *id == "legacy" || tui_session_uuid(id))
-                            .map(str::to_owned)
-                            .ok_or_else(invalid_identity)
-                    })
-                    .transpose()?;
-            }
-
             if direct_required
                 && version.as_deref() == Some("2.1.293")
                 && reply["cli_version_selection"].as_u64() != Some(1)
@@ -1042,6 +1027,31 @@ impl TuiSender {
                         .ok_or_else(invalid_identity)
                 })
                 .transpose()?;
+            if session_mapping == 2 {
+                if reply["upstream_session_protocol"].as_u64() == Some(2) {
+                    upstream_binding = reply
+                        .get("upstream_session_binding")
+                        .filter(|value| !value.is_null())
+                        .map(|v| {
+                            v.as_str()
+                                .filter(|id| *id == "legacy" || tui_session_uuid(id))
+                                .map(str::to_owned)
+                                .ok_or_else(invalid_identity)
+                        })
+                        .transpose()?;
+                } else if kind == "new"
+                    && branch.is_none()
+                    && reply["workspace_resume"] != true
+                    && reply
+                        .get("upstream_session_binding")
+                        .is_none_or(Value::is_null)
+                {
+                    // 普通新会话没有需要接回的原轮，沿同一账号的常规发送路径继续。
+                    session_mapping = 0;
+                } else {
+                    return Err(unavailable());
+                }
+            }
             let workspace = match reply.get("workspace_protocol") {
                 None if branch.is_none() => None,
                 Some(version) if version.as_u64() == Some(1) => {
@@ -2157,8 +2167,9 @@ async fn read_chunk(connection: &mut BufReader<UnixStream>) -> io::Result<Option
 mod tests {
     use super::*;
 
-    use std::fs::{Permissions, create_dir, remove_dir_all, set_permissions};
+    use std::fs::{Permissions, create_dir, read as read_file, remove_dir_all, set_permissions};
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
 
     use http_body_util::BodyExt;
     use tokio::net::UnixListener;
@@ -2961,8 +2972,19 @@ mod tests {
     /// 映射只随已协商的 send 到达，旧源和重复头不消费预留。@return 无。
     #[tokio::test]
     async fn upstream_session_mapping_requires_same_reserved_source() {
-        for (protocol, uppercase) in [(0, false), (1, false), (2, false), (2, true)] {
-            let supported = protocol != 0;
+        for (offered, protocol, uppercase, empty_binding) in [
+            (0, 0, false, false),
+            (1, 1, false, false),
+            (2, 2, false, false),
+            (2, 2, true, false),
+            (2, 0, false, false),
+            (2, 1, false, false),
+            (2, 3, false, false),
+            (2, 0, false, true),
+            (2, 1, false, true),
+            (2, 2, false, true),
+        ] {
+            let supported = offered == protocol && protocol != 0;
             let source = Source::new();
             let mut id = source.identity();
             id.session_id = Uuid::new_v4().to_string();
@@ -2995,11 +3017,10 @@ mod tests {
                 );
                 reply["ready"] = json!(true);
                 reply["idle"] = json!(true);
-                if supported {
-                    reply["upstream_session_protocol"] = json!(protocol);
-                    if protocol == 2 {
+                if offered != 0 {
+                    reply["upstream_session_protocol"] = json!(offered);
+                    if offered == 2 {
                         reply["workspace_protocol"] = json!(1);
-                        reply["upstream_session_binding"] = json!(mapped);
                     }
                 }
                 write_json(&mut socket, &reply).await.unwrap();
@@ -3009,6 +3030,19 @@ mod tests {
                 assert!(prepare.get("upstream_session_id").is_none());
                 socket.read_exact(&mut [0; 2]).await.unwrap();
                 reply["kind"] = json!("new");
+                if protocol == 0 {
+                    reply
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("upstream_session_protocol");
+                } else {
+                    reply["upstream_session_protocol"] = json!(protocol);
+                }
+                if empty_binding {
+                    reply["upstream_session_binding"] = Value::Null;
+                } else if protocol == 2 {
+                    reply["upstream_session_binding"] = json!(mapped);
+                }
                 write_json(&mut socket, &reply).await.unwrap();
                 socket
             });
@@ -3017,11 +3051,13 @@ mod tests {
                 prepared.headers().contains_key(TUI_UPSTREAM_SESSION),
                 supported
             );
-            if protocol == 2 {
+            if protocol == 2 && !empty_binding {
                 assert_eq!(
                     prepared.headers()[TUI_UPSTREAM_BOUND].to_str().unwrap(),
                     mapped
                 );
+            } else {
+                assert!(!prepared.headers().contains_key(TUI_UPSTREAM_BOUND));
             }
             let mut send_headers = headers(&id);
             send_headers.append(TUI_UPSTREAM_SESSION, requested.parse().unwrap());
@@ -3075,6 +3111,55 @@ mod tests {
         }
     }
 
+    /// 已有绑定和工具续轮遇到缺失的池能力时，保留原轮归属。@return 无。
+    #[tokio::test]
+    async fn missing_pool_protocol_cannot_rebind_an_existing_turn() {
+        for (kind, protocol) in [
+            ("new", 0),
+            ("continuation", 0),
+            ("recovered", 0),
+            ("new", 1),
+            ("continuation", 1),
+            ("recovered", 1),
+        ] {
+            let source = Source::new();
+            let mut id = source.identity();
+            id.session_id = Uuid::new_v4().to_string();
+            id.continuation_only = kind == "recovered";
+            let fixed = Uuid::new_v4().to_string();
+            let launch = workspace::Candidate::from_request(b"{}", true, None)
+                .unwrap()
+                .bind_upstream(&source.sender.submission_storage, &id, Some(&fixed))
+                .unwrap();
+            let path =
+                Path::new(launch["binding_file"].as_str().unwrap()).with_extension("pool.json");
+            let original = read_file(&path).unwrap();
+            let (prepared, ()) = tokio::join!(source.prepare(&id, b"{}"), async {
+                let (socket, _) = source.listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut reply = read_json(&mut socket).await.unwrap();
+                reply.as_object_mut().unwrap().remove("action");
+                reply["ready"] = json!(true);
+                reply["idle"] = json!(true);
+                reply["upstream_session_protocol"] = json!(2);
+                write_json(&mut socket, &reply).await.unwrap();
+                read_json(&mut socket).await.unwrap();
+                socket.read_exact(&mut [0; 2]).await.unwrap();
+                reply
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("upstream_session_protocol");
+                if protocol != 0 {
+                    reply["upstream_session_protocol"] = json!(protocol);
+                }
+                reply["kind"] = json!(kind);
+                reply["upstream_session_binding"] = json!(fixed);
+                write_json(&mut socket, &reply).await.unwrap();
+            });
+            assert_stage(prepared.unwrap(), TUI_PREPARE_EXCHANGE);
+            assert_eq!(read_file(path).unwrap(), original);
+        }
+    }
     /// 老账号源遇到启用的正文策略在提交前拒绝并释放预留。@return 无。
     #[tokio::test]
     async fn body_policy_requires_source_support_before_body_transfer() {

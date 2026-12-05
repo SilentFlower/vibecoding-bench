@@ -37,7 +37,7 @@ struct PoolBinding {
     version: u32,
     native_session_id: String,
     upstream_session_id: Option<String>,
-    history_session_ids: Vec<String>,
+    history_session_ids: Vec<Value>,
     #[serde(flatten)]
     extensions: Map<String, Value>,
 }
@@ -66,10 +66,6 @@ fn pool_binding(
                     .upstream_session_id
                     .as_deref()
                     .is_some_and(|id| !tui_session_uuid(id))
-                || record
-                    .history_session_ids
-                    .iter()
-                    .any(|id| !tui_session_uuid(id))
             {
                 return Err(super::unavailable());
             }
@@ -83,7 +79,7 @@ fn pool_binding(
                 version: 1,
                 native_session_id: binding.native_session_id.clone(),
                 upstream_session_id: None,
-                history_session_ids: vec![binding.native_session_id.clone()],
+                history_session_ids: vec![json!(binding.native_session_id)],
                 extensions: Map::new(),
             }
         }
@@ -106,7 +102,7 @@ fn pool_binding(
         return Err(super::invalid_identity());
     }
     // 相同 UUID 的写法差异不改变已落盘的运行 ID，保证旧历史文件仍按原名称恢复。
-    record.upstream_session_id = target.map(|id| {
+    let next = target.map(|id| {
         record
             .upstream_session_id
             .as_deref()
@@ -114,14 +110,18 @@ fn pool_binding(
             .unwrap_or(id)
             .to_owned()
     });
-    if let Some(id) = record.upstream_session_id.as_deref()
-        && !record
+    // 变更当前身份之前保存已核对的旧 ID，旧条目缺失时仍能查验其私有归档。
+    for id in record.upstream_session_id.iter().chain(next.iter()) {
+        if !record
             .history_session_ids
             .iter()
+            .filter_map(Value::as_str)
             .any(|old| old.eq_ignore_ascii_case(id))
-    {
-        record.history_session_ids.push(id.to_owned());
+        {
+            record.history_session_ids.push(json!(id));
+        }
     }
+    record.upstream_session_id = next;
     let pending = base.join(".pool-binding.pending");
     match fs::remove_file(&pending) {
         Ok(()) => (),
@@ -409,7 +409,53 @@ impl Candidate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env::temp_dir;
     use std::sync::{Arc, Barrier};
+
+    /// 坏旧条目兼容当前绑定，解绑后保留已核验的恢复来源。@return 无。
+    #[test]
+    fn pool_binding_accepts_bad_old_history_and_keeps_current_recovery_source() {
+        let root = temp_dir().join(format!("pooled-old-history-{}", Uuid::new_v4()));
+        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let who = turn(1, &Uuid::new_v4().to_string());
+        let target = "AB12CD34-EF56-4789-8ABC-0123DEF45678";
+        let lower = target.to_ascii_lowercase();
+        let bind = |id| {
+            Candidate::from_request(b"{}", true, None)
+                .unwrap()
+                .bind_upstream(&root, &who, id)
+        };
+        let original = bind(Some(target)).unwrap();
+        let side =
+            Path::new(original["binding_file"].as_str().unwrap()).with_extension("pool.json");
+        let mut record: Value = serde_json::from_slice(&fs::read(&side).unwrap()).unwrap();
+        let bad = json!([null, 17, {"old":true}, "旧的坏条目"]);
+        record["history_session_ids"] = bad.clone();
+        fs::write(&side, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert_eq!(bind(Some(&lower)).unwrap(), original);
+        let cleared = bind(None).unwrap();
+        assert!(cleared.get("upstream_session_id").is_none());
+        let mut saved: Value = serde_json::from_slice(&fs::read(&side).unwrap()).unwrap();
+        assert!(saved["upstream_session_id"].is_null());
+        assert_eq!(
+            &saved["history_session_ids"].as_array().unwrap()[..4],
+            bad.as_array().unwrap().as_slice()
+        );
+        assert_eq!(
+            saved["history_session_ids"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap(),
+            target
+        );
+        saved["history_session_ids"] = bad.clone();
+        fs::write(&side, serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert_eq!(bind(None).unwrap(), cleared);
+        let saved: Value = serde_json::from_slice(&fs::read(&side).unwrap()).unwrap();
+        assert_eq!(saved["history_session_ids"], bad);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     /// 大写旧绑定及扩展字段继续可读，同值大小写续轮保留原运行 ID。@return 无。
     #[test]
@@ -429,6 +475,8 @@ mod tests {
             Path::new(original["binding_file"].as_str().unwrap()).with_extension("pool.json");
         let mut record: Value = serde_json::from_slice(&fs::read(&side).unwrap()).unwrap();
         record["future"] = json!({"nested": [1, {"enabled": true}], "label": "扩展元数据"});
+        let history = record["history_session_ids"].as_array_mut().unwrap();
+        history.extend([json!("损坏的旧记录"), Value::Null]);
         record["native_session_id"] = json!(
             record["native_session_id"]
                 .as_str()
@@ -441,7 +489,7 @@ mod tests {
         let saved: Value = serde_json::from_slice(&fs::read(&side).unwrap()).unwrap();
         assert_eq!(saved["future"], record["future"]);
         assert_eq!(saved["upstream_session_id"], target);
-        assert_eq!(saved["history_session_ids"].as_array().unwrap().len(), 2);
+        assert_eq!(saved["history_session_ids"], record["history_session_ids"]);
         assert!(bind(false, &Uuid::new_v4().to_string()).is_err());
         for (field, value) in [
             ("version", json!(2)),
@@ -488,8 +536,8 @@ mod tests {
         assert_eq!(changed["upstream_session_id"], next);
         let side = Path::new(a["binding_file"].as_str().unwrap()).with_extension("pool.json");
         let record: PoolBinding = serde_json::from_slice(&fs::read(side).unwrap()).unwrap();
-        assert!(record.history_session_ids.contains(&pooled));
-        assert!(record.history_session_ids.contains(&next));
+        assert!(record.history_session_ids.contains(&json!(pooled)));
+        assert!(record.history_session_ids.contains(&json!(next)));
         fs::remove_dir_all(root).unwrap();
     }
 
