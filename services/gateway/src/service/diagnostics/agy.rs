@@ -460,6 +460,14 @@ impl AgyAttemptTrace {
         self.publish();
     }
 
+    /// 记录首个经归属校验的 Messages 工具开始事件。@return 无。
+    pub(crate) fn tool_start(&mut self) {
+        if !self.finished && self.record.first_output_ms.is_none() {
+            self.record.first_output_ms = Some(self.elapsed());
+            self.publish();
+        }
+    }
+
     /// 观察源帧，累计计数取最大值并保留未知。@param frame 已解析Gemini帧。
     /// @param archive_output TUI 原生档案的输出合计。@return 无。
     pub(crate) fn frame(&mut self, frame: &Value, archive_output: Option<u64>) {

@@ -101,6 +101,17 @@ class CallerTools:
         cached = home / '.gemini/antigravity-cli/mcp' / SERVER
         return (self.folder / 'listed').is_file() and all((cached / (name + '.json')).is_file() for name in self.names)
 
+    def live_call(self, raw):
+        """读取生成中已落库的首调用。@param raw 原生工具字段。@return 经本轮声明核对的完整调用或空。"""
+        try:
+            call = _native_call(raw)
+            if not call['id'] or call['id'] in self.used_ids:
+                return None
+            return {'id': call['id'], **_public_call(call, self.names)}
+        except (TypeError, ValueError):
+            # 生成态尚可继续更新，等到完成档案后再判定不完整字段。
+            return None
+
     def observe(self, home, answer):
         """交叉核对当前模型步骤、执行步骤与 stdio 调用。@param home 会话 HOME。
         @param answer 已匹配本轮的转录步骤。@return 已有真实执行的完整模型调用批次或空。

@@ -397,6 +397,8 @@ fn agent_summary(contents: &[Value]) -> Option<String> {
 }
 
 pub(super) const ARCHIVE_OUTPUT_TOKENS: &str = "agy_archive_output_tokens";
+/// 仅由已鉴权的 TUI 工具开始事件构造的私有帧字段。
+pub(super) const TOOL_START: &str = "agy_tool_start";
 
 fn usage(frame: &Value) -> Value {
     let source = &frame["usageMetadata"];
@@ -644,6 +646,14 @@ impl MessageStream {
         );
     }
 
+    fn start_tool(&mut self, output: &mut String, call: &Value) {
+        self.start_block(
+            output,
+            "tool_use",
+            json!({"type":"tool_use","id":call["id"],"name":call["name"],"input":{}}),
+        );
+    }
+
     fn delta(&self, output: &mut String, delta: Value) {
         event(
             output,
@@ -683,9 +693,10 @@ impl MessageStream {
         {
             if let Some(call) = part.get("functionCall") {
                 self.used_tool = true;
-                let mut block = content_block(part).expect("函数帧可映射为工具块");
-                block["input"] = json!({});
-                self.start_block(output, "tool_use", block);
+                // 如果原生工具开始帧已开块，完整批次继续使用同一索引。
+                if self.open != Some("tool_use") {
+                    self.start_tool(output, call);
+                }
                 let arguments = call["args"]
                     .as_object()
                     .map_or_else(|| "{}".into(), |a| json!(a).to_string());
@@ -719,9 +730,18 @@ impl MessageStream {
                 self.delta(output, json!({"type":"text_delta","text":text}));
             }
         }
+        // 首输出检测可能把前面的空白正文和用量并入这个开始帧。
+        if let Some(call) = frame.get(TOOL_START) {
+            self.start_tool(output, call);
+        }
     }
 
     fn finish(&mut self, output: &mut String) {
+        if self.open == Some("tool_use") {
+            let error = AppError::BadGateway("AGY 工具开始后缺少完成批次".into());
+            event(output, "error", error_payload(error).1);
+            return;
+        }
         self.close_block(output);
         event(
             output,

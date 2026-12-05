@@ -2285,6 +2285,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 - 管理 GET 和 POST `/runtime/api/environments/{environment_id}/agy-tool-continuation`。POST 接受 `{"expected_generation":0,"expected_revision":0,"mode":"claim_with_history"}`。返回 `mode`、`revision`、`generation` 和 `supported`。环境代次由实际管理目录提供。版本 `0` 表示缺省记录。
 - 内部传输绑定可携带 `agy_tool_continuation_mode` 与 `agy_tool_continuation_protocol`。包含历史的策略要求协议 `1`。`job_finalized.history_closed` 可包含 `{request_id,generation,request_seq}`，其中 `generation` 是原工作进程代次。
 - 回填重读诊断的 `replay_of_request_id` 关联原 HTTP 根。`replay_of_attempt_id` 关联已进入发送边界的尝试。`replay_submission_state` 取 `preparing`、`sending` 或 `model_observed`。历史记录可省略新增字段。
+- AGY TUI V2 的 `native_event.event` 可发送 `{"type":"tool_start","native_cascade_id":"<UUID>","worker_id":"<UUID>","call":{"id":"<原 ID>","name":"<公开工具名>"}}`。外层保留原环境、凭据代次、适配修订、账号与尝试标识。
 
 ### 3. Contracts
 
@@ -2292,6 +2293,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 - 历史续轮在完整工具批次交付后触发原生取消。用同账号、环境与工作进程归属核验原作业的实际退出证明，再导入原前缀、真实调用 ID、签名与完整结果。已有显式会话标识时按原值校验。领取优先仅在旧轮退出已确认且真实结果尚未向旧轮派发时允许历史兜底。两条路径共用一次提交权与正文重读记录。有原生 WebSearch 回调绑定的批次使用领取。
 - 已鉴权的 AGY Messages 请求匹配 Claude Code 固定后台摘要模板、可选 `Previous:` 行和完整工具配对时，本地生成 3–5 词状态。匹配在合入当轮系统补充文本之前进行。原工具归属与发送许可由真实回填持有。普通追加文字继续走生成路径。
 - 首块有效内容、完整工具批次或确认成功的明确终态才提交公开首帧。用量和元数据先累计。原生接收先结束且源终态缺失时，在原预算内等待同一次控制结果。诊断分别记录 `native_receive_ended`、`native_source_terminal`、`observed_control_http_status` 与可选 `control_error_detail`。`tool_continuation_mode`、`tool_continuation_path` 和 `tool_continuation_reason` 分别记录配置、实际路径及原因。
+- 流式 Messages 在系统文本策略确认后核对首个 `tool_start` 的全部归属及非空调用身份。有效事件可以开流，并记录 `first_output_ms`。先发同一索引的 `content_block_start`，其中 `input={}`。完整批次到达后先核对首调用 ID、名称及原执行归属，再登记回填并补参数和结束帧。重读为 Gemini 或非流式 Messages 时只投递完整内容。
 - 固定 AGY 1.5.9 的观察器按调用 goroutine 的 `g.goid` 关联 Receive，按 Scanner 的 `g.parentGoid` 和同一活动作业关联原始帧。已验证映像中的槽为 `0x98` 和 `0x118`。主调用 STOP 并收到 EOF 后，与主根独立的原生调用沿各自 `call_id` 隔离。空会话的侧调用沿主工具等待阶段和独立调用身份核验。同根再次启动或无法定位归属的主帧仍进入原生失败路径。
 - SQLite 的 gateway.agy-tool-receipts.11 和 PostgreSQL 初始化持久登记工具批次。记录正文、调用、签名和会话摘要，以及账号、尝试归属、阶段和恢复额度。正文和成功响应帧只走有界内存。重读权限仍按令牌、账号及会话核对。严格身份优先，省略 ID 时仅用唯一的前缀与参数别名。
 - 准备中的续轮使用进程内位置，同正文重读附着到该位置。选号冲突和准备取消同步释放该位置，并归还仍可用的旧快照。数据库在原生外发前比较原阶段及尝试所有者。首次历史在这一步才绑定选中的账号。选定 sender 的实际预算约束会话认领、RPM 等待和发送边界。
@@ -2314,16 +2316,19 @@ transport.submit(prepared, body, ttfb_timeout).await
 | 首块前缺少源终态，控制结果为 200 | 503，诊断保留实际控制 200 |
 | 首块前确认控制 HTTP 500 或源配额 429 | 保留实际错误状态 |
 | Messages 已交付正文后失败 | 保留原 HTTP 响应头，发送 SSE `error` |
+| 首工具开始后收到失配批次、原轮失败或异常终止 | 已开流时发送 SSE `error`，原尝试按失败收口。回填登记只接受核验后的批次 |
 
 ### 5. Scenarios and Examples
 
 - 正常领取优先收到匹配结果后直接收口。原轮先确认退出且未领取结果时，同一回填从历史生成一次。客户端在实际生成预算内可重读该成功响应。回执持久保留原状态及恢复额度。
 - 连接断开只表示传输状态未知。收到匹配的 `history_closed` 后才具备历史接续的退出依据。网关重启会丢失进程内的待续轮归属。
+- 并行两工具的首块已开始时，完成批次用原索引补 `input_json_delta` 和 `content_block_stop`，再依原序交付第二块。收到开始帧的客户端等待工具块结束后再提交结果。
 
 ### 6. Tests Required
 
 - `verify_agy_native_loopback.py --continuation-modes` 核对原版 1.5.9 四条接续路径、配置冻结、错误会话与签名拒绝、正文重读、缓存前缀及首帧前后错误。`--messages-search` 核对历史偏好下的 WebSearch 回调与 Read 截断前缀。
 - `usage_prefix_retains_http_error_until_the_first_deliverable_frame` 核对首帧之前的错误、开流后 SSE 终态和缓存用量保留。`history_closure_requires_the_original_worker_and_request` 核对回执归属和缺失证明。
+- `messages_tool_start_precedes_the_confirmed_batch` 核对首帧、合并前缀、原索引和其他响应格式。`messages_open_tool_requires_a_confirmed_batch` 核对已开始工具收到错误或提前结束时的 SSE 终态。
 - `verify_agy_native_loopback.py --tool-receipts` 以两笔重叠的原版调用验证 Scanner 帧归属，并重放一笔侧调用的空会话。核对真实 EOF 失败的 16 次重试、一次历史恢复、恢复用尽的 400、跨重启回执、维护收口恢复与成功记录存储异常。`--continuation-modes` 同时核对 Gemini Claim 占位签名。`--tool-deadlines` 核对长工具等待和已回收响应的 410。
 
 ## Scenario: 工具进度的原生与本地响应

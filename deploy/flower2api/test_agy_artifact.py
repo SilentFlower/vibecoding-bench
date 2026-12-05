@@ -239,7 +239,7 @@ assert first[1] == [{'id':'only-one','name':'lookup','response':{'ok':True}}]
             check=True)
 
     def test_tui_streams_current_wal_text_before_archive_and_preserves_tool_tail(self) -> None:
-        """核对原生步骤归属、早发正文、工具续轮去重及读库故障回退。@return 无。"""
+        """核对生成中步骤的正文和首工具、完成档案的归属及读库故障回退。@return 无。"""
         orchestrator = artifact.REPO / 'services/orchestrator'
         candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
         program = r"""
@@ -279,9 +279,11 @@ with TemporaryDirectory() as tmp:
                 value = dict(step_index=step, type=kind, source=source, model=model, status='DONE', **fields)
                 output.write(json.dumps(value) + '\n')
 
-        def store(step, text):
+        def store(step, text, raw_call=None):
             raw = text.encode()
             planner = b'\x0a' + bytes([len(raw)]) + raw + b'\x1a\x06hidden'
+            if raw_call is not None:
+                planner += b'\x3a' + bytes([len(raw_call)]) + raw_call
             payload = b'\xa2\x01' + bytes([len(planner)]) + planner
             db.execute('INSERT OR REPLACE INTO steps VALUES (?, 15, 8, 0, ?)', (step, payload))
             db.commit()
@@ -299,11 +301,11 @@ with TemporaryDirectory() as tmp:
         actor.caller.observe.return_value = [tool]
         project = Mock()
 
-        def run(actions):
+        def run(actions, project_tool=None):
             actor.terminal = SimpleNamespace(pending=False, has_error_card=False,
                 advance=lambda *_: next(actions)())
             with patch.object(tui, 'LIVE_TEXT_POLL_SECONDS', 0):
-                return actor._wait(None, None, None, project)
+                return actor._wait(None, None, None, project, project_tool)
 
         def tool_finish():
             assert [c.args for c in project.call_args_list] == [
@@ -329,6 +331,43 @@ with TemporaryDirectory() as tmp:
             done = run(iter([lambda: store(8, '锁住的部分'), lambda: row(8, content='原档交付')]))
         project.assert_not_called()
         assert done['text'] == '原档交付' and actor.cursor == 8
+
+        native = ('mcp_' + tui.SERVER + '_read').encode()
+        raw_call = b'\x0a\x09source-id\x12' + bytes([len(native)]) + native + b'\x1a\x02{}'
+        project.reset_mock()
+        project_tool = Mock()
+        actor.prompt = prompt
+        row(9, 'USER_INPUT', 'USER_EXPLICIT', content=same_user)
+        caller = tui.CallerTools(home, [{'name': 'read', 'description': '查记录',
+            'inputSchema': {'type': 'object', 'properties': {}}}])
+        actor.caller = caller
+        try:
+            def store_current():
+                project_tool.assert_not_called()
+                store(11, '', raw_call)
+
+            def finish_calls():
+                project_tool.assert_called_once_with(session, 'worker', tool)
+                row(11, tool_calls=[tool])
+
+            with patch.object(caller, 'observe', return_value=[tool]):
+                done = run(iter([lambda: store(8, '', raw_call), lambda: store(11, '', raw_call[:-1]),
+                    store_current, lambda: store(11, '', raw_call), finish_calls]), project_tool)
+            project.assert_not_called()
+            assert done['text'] == '' and done['calls'] == [tool] and actor.after_planner == 11
+
+            project_tool.reset_mock()
+            changed = {**tool, 'args': {'slot': 1}}
+            with patch.object(caller, 'observe', return_value=[changed]):
+                try:
+                    run(iter([lambda: store(13, '', raw_call), lambda: row(13, tool_calls=[changed])]), project_tool)
+                except tui.InputError as error:
+                    assert str(error) == 'agy_tui_stream_mismatch'
+                else:
+                    raise AssertionError('工具参数变化后不得交付完成批次')
+            project_tool.assert_called_once_with(session, 'worker', tool)
+        finally:
+            caller.close()
 """
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
             check=True)

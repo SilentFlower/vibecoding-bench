@@ -26,13 +26,14 @@ from .credentials import TOKEN_PATH, publish_access_document, read_private
 from .headless_search import PERMISSIONS, _fields, _only
 from .storage import private_dir
 from . import tui_history
-from .tui_caller_tools import CallerTools, tool_definitions
+from .tui_caller_tools import CallerTools, _same_json, tool_definitions
 from .tui_rejections import STANDARD_FIELD
 from .tui_caller_stdio import SERVER
 
 SOURCE_SHA = 'f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48'
 SOURCE_BYTES = 281662176
 TEXT_PROJECTION = True
+TOOL_PROJECTION = True
 TRACKS_SUBMISSION = True
 SYSTEM_PROMPT_POLICY = True
 CLIENT_HISTORY = True
@@ -682,7 +683,7 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
     return None, None, False, None
 
 
-def _live_text(home, session, after_step):
+def _live_planner(home, session, after_step):
     database = home / TRANSCRIPT.parent / 'conversations' / (session + '.db')
     try:
         if not database.is_file() or database.resolve() != database:
@@ -694,8 +695,9 @@ def _live_text(home, session, after_step):
                 ORDER BY idx DESC LIMIT 1''', (after_step, session)).fetchone()
         # 8 是生成中，0 是原生 protobuf。先取最新步骤，避免在新步骤已结束时重读旧的活动记录。
         if row is not None and row[1:3] == (8, 0) and isinstance(row[3], bytes):
-            # CortexStep.planner_response 的 1 号字段才是正文，思考和工具调用各有自己的字段。
-            return row[0], _only(_fields(_only(_fields(row[3]), 20)), 1).decode()
+            planner = _fields(_only(_fields(row[3]), 20))
+            text = _only(planner, 1).decode() if 1 in planner else None
+            return row[0], text, next(iter(planner.get(7, ())), None)
     except (OSError, ValueError, sqlite3.Error):
         pass
     return None
@@ -747,10 +749,11 @@ class Conversation:
         """确认原厂进程仍存活。@return 原终端是否可复用。"""
         return not self.closed and self.terminal.process.poll() is None
 
-    def ask(self, prompt, until, cancelled, *, project=None, before_write=None, images=()):
+    def ask(self, prompt, until, cancelled, *, project=None, project_tool=None, before_write=None, images=()):
         """提交新的本会话文字并读取原生档案。@param prompt 冻结正文。
         @param until 原单调截止。@param cancelled 原取消通知。
-        @param project SSE 正文回调或空。@param before_write 首次写入本轮输入前的宿主回调。@param images 本轮新图。
+        @param project SSE 正文回调或空。@param project_tool 生成态工具开始回调或空。
+        @param before_write 首次写入本轮输入前的宿主回调。@param images 本轮新图。
         @return 同轮未发正文与用量。
         """
         terminal = self.terminal
@@ -785,7 +788,7 @@ class Conversation:
         self.error_cursor = _log_cursor(self.home, self.terminal.projection)
         terminal.send(prompt, before_write=before_write)
         try:
-            return self._wait(until, cancelled, projection, project)
+            return self._wait(until, cancelled, projection, project, project_tool)
         except InputError as error:
             if str(error) == 'request_cancelled':
                 self._interrupt()
@@ -834,10 +837,11 @@ class Conversation:
             raise InputError('agy_tui_session_uncertain')
         self.cursor, self.interrupted_step, self.prompt = self.interrupted_step, None, None
 
-    def _wait(self, until, cancelled, projection, project):
+    def _wait(self, until, cancelled, projection, project, project_tool=None):
         terminal = self.terminal
         sent = ''
         live_step = None
+        started_tool = None
         next_read = 0.
         while True:
             terminal.advance(until, cancelled)
@@ -852,12 +856,17 @@ class Conversation:
                 if answer:
                     if not answer['text'].startswith(sent):
                         raise InputError('agy_tui_stream_mismatch')
+                    if started_tool and ((owner, answer['step']) != started_tool[0]
+                                         or answer['text'] != sent or 'native_calls' not in answer):
+                        raise InputError('agy_tui_stream_mismatch')
                     if 'native_calls' in answer:
                         if not self.caller:
                             raise InputError('agy_tui_native_tool_mismatch')
                         calls = self.caller.observe(self.home, answer)
                         if not calls:
                             continue
+                        if started_tool and not _same_json(started_tool[1], calls[0]):
+                            raise InputError('agy_tui_stream_mismatch')
                         answer.pop('native_calls')
                         self.resume, self.after_planner = owner, answer['step']
                         if self.page_reader:
@@ -871,24 +880,35 @@ class Conversation:
                         self.resume, self.cursor = answer['session'], answer['step']
                         self.prompt = None
                     return {**answer, 'text': answer['text'][len(sent):], 'worker_id': self.worker_id}
-                if owner and project:
+                if owner and project and started_tool is None:
                     step = None
+                    raw_call = None
                     prefix = visible if live_step is None and projectable else ''
                     # 读页工具可能吞掉整个中间模型步。该步骤仍由完成档案决定是否公开。
                     if not self.page_reader and (not sent or live_step is not None) and time.monotonic() >= next_read:
                         next_read = time.monotonic() + LIVE_TEXT_POLL_SECONDS
                         after_step = self.after_planner if self.after_planner is not None else user_step
-                        live = _live_text(self.home, owner, after_step)
-                        if live is not None:
-                            step, prefix = live
+                        live = _live_planner(self.home, owner, after_step)
+                        # 库里尚无正文时，保留原终端正文回退及其顺序。
+                        if live is not None and (live[1] is not None or not prefix):
+                            step, text, raw_call = live
+                            prefix = text or ''
                     if (live_step is None or live_step == step) and len(prefix) > len(sent) and prefix.startswith(sent):
                         project(owner, self.worker_id, prefix[len(sent):])
                         sent, live_step = prefix, step
+                    if (project_tool and self.caller and raw_call is not None and prefix == sent
+                            and (live_step is None or live_step == step)):
+                        call = self.caller.live_call(raw_call)
+                        if call:
+                            # 先绑定本步的原调用。完成档案仍须核对已展示的首块及正文顺序。
+                            project_tool(owner, self.worker_id, call)
+                            started_tool = (owner, step), call
 
-    def resume_tools(self, results, until, cancelled, *, project=None, on_delivered=None):
+    def resume_tools(self, results, until, cancelled, *, project=None, project_tool=None, on_delivered=None):
         """向同一批原生调用交付一次结果并等待后续模型步骤。
         @param results 含原调用 ID、名称和结构化回填的有序列表。@param until 原单调截止。
-        @param cancelled 本轮取消通知。@param project 正文回调。@param on_delivered 原 RPC 结果交付回调。
+        @param cancelled 本轮取消通知。@param project 正文回调。@param project_tool 生成态工具开始回调或空。
+        @param on_delivered 原 RPC 结果交付回调。
         @return 下一批工具或完成档案。
         """
         if not self.caller or self.prompt is None or self.after_planner is None:
@@ -896,7 +916,7 @@ class Conversation:
         self.terminal.has_error_card = False
         self.error_cursor = _log_cursor(self.home, self.terminal.projection)
         self._deliver(results, until, cancelled, on_delivered)
-        return self._wait(until, cancelled, None, project)
+        return self._wait(until, cancelled, None, project, project_tool)
 
     def _deliver(self, results, until, cancelled, on_delivered):
         if self.page_reader:

@@ -532,8 +532,8 @@ class TuiSupervisor:
                         item.actor.close()
                 self.condition.wait(1)
 
-    def _turn(self, folder, scoped, image, value, prompt, until, cancelled, chosen, actor, project, follow, retire,
-              projected, accept_policy):
+    def _turn(self, folder, scoped, image, value, prompt, until, cancelled, chosen, actor, project, project_tool,
+              follow, retire, projected, accept_policy):
         previous, kernel, _, module, required_actor = chosen
         ready = previous if previous and previous['phase'] == 'ready' else None
         if ready and value['current_images'] and ready.get('history_key'):
@@ -562,6 +562,13 @@ class TuiSupervisor:
             active_state = {'phase': 'active', 'model': value['model'], 'kernel': kernel, **checkpoint,
                 'workspace': workspace, 'request_id': value['request_id'], 'prompt_sha256': value['prompt_sha256']}
             atomic_json(state, active_state)
+        def tool_projection(current):
+            # 停止词可能压住正文及后续工具。只有能按原序立即展示时才开始工具块。
+            if (current['tui_projection'] and current['messages_history'] and getattr(module, 'TOOL_PROJECTION', False)
+                    and not current['body'].get('generationConfig', {}).get('stopSequences')):
+                return {'project_tool': project_tool}
+            return {}
+
         try:
             options = {'project': project} if value['tui_projection'] and getattr(module, 'TEXT_PROJECTION', False) else {}
             agent_options = {'system': value['agent_system']} if value['policy_report'] is not None else {}
@@ -576,7 +583,7 @@ class TuiSupervisor:
                     options['before_write'] = before_write
                 if value['current_images']:
                     options['images'] = value['current_images']
-                answer = actor.ask(prompt, until, cancelled, **options)
+                answer = actor.ask(prompt, until, cancelled, **options, **tool_projection(value))
             else:
                 if agent_options or value.get('disable_safety_filtering') or (value['body'].get('generationConfig') and getattr(module, 'TRACKS_SUBMISSION', False)):
                     options['before_write'] = before_write
@@ -595,7 +602,7 @@ class TuiSupervisor:
                 try:
                     answer = actor.resume_tools(results, until, cancelled,
                                                 project=project if current['tui_projection'] else None,
-                                                on_delivered=lambda: retire('completed'))
+                                                on_delivered=lambda: retire('completed'), **tool_projection(current))
                 except Exception:
                     retire('cancelled' if cancelled.is_set() else 'error')
                     raise
@@ -788,6 +795,14 @@ class TuiSupervisor:
             projected.append(text)
             self._response(value, revision, session, worker_id, text)
 
+        def project_tool(session, worker_id, call):
+            if cancelled.is_set():
+                raise InputError('request_cancelled')
+            observed.update(native_cascade_id=session, worker_id=worker_id)
+            self.emit('native_event', request_id, adapter_revision=revision, credential_generation=generation,
+                      event={'type': 'tool_start', 'native_cascade_id': session, 'worker_id': worker_id,
+                             'call': {'id': call['id'], 'name': call['name']}})
+
         try:
             stopped = chosen[0] or {}
             if stopped.get('stop_history_key'):
@@ -864,11 +879,11 @@ class TuiSupervisor:
                 report_capture()
                 if scope:
                     answer, actor, interruption = self._turn(private_dir(self.sessions / scope), True, image, value, prompt,
-                        until, cancelled, chosen, actor, project, follow, retire, projected, accept_policy)
+                        until, cancelled, chosen, actor, project, project_tool, follow, retire, projected, accept_policy)
                 else:
                     with tempfile.TemporaryDirectory(prefix='agy-tui-', dir=self.root) as directory:
                         answer, actor, interruption = self._turn(Path(directory), False, image, value, prompt,
-                            until, cancelled, chosen, None, project, follow, retire, projected, accept_policy)
+                            until, cancelled, chosen, None, project, project_tool, follow, retire, projected, accept_policy)
                         # 让原进程先停止写档，再回收其临时目录。
                         if actor:
                             actor.close()

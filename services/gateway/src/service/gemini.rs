@@ -7,6 +7,7 @@ mod stops;
 mod websearch;
 
 use std::collections::{BTreeSet, HashMap};
+use std::future::ready;
 use std::io::Error as IoError;
 use std::mem::replace;
 use std::pin::Pin;
@@ -2624,7 +2625,20 @@ async fn gemini_response(
     protocol: ResponseProtocol,
     model: &str,
 ) -> Result<Response, AppError> {
-    let mut frames = Box::pin(frames.fuse());
+    let messages_stream = streaming && matches!(protocol, ResponseProtocol::Messages);
+    // 同一续轮可能改用另一种响应格式重读。私有工具开始帧只交给 Messages SSE。
+    let mut frames = Box::pin(
+        frames
+            .filter(move |frame| {
+                ready(
+                    messages_stream
+                        || !frame
+                            .as_ref()
+                            .is_ok_and(|frame| frame.get(messages::TOOL_START).is_some()),
+                )
+            })
+            .fuse(),
+    );
     let mut output = Value::Null;
     let mut size = 0;
     loop {
@@ -2701,6 +2715,9 @@ async fn gemini_response(
 }
 
 fn response_ready(frame: &Value, protocol: ResponseProtocol) -> bool {
+    if matches!(protocol, ResponseProtocol::Messages) && frame.get(messages::TOOL_START).is_some() {
+        return true;
+    }
     frame["candidates"][0]["content"]["parts"]
         .as_array()
         .into_iter()
@@ -2795,6 +2812,122 @@ async fn usage_prefix_retains_http_error_until_the_first_deliverable_frame() {
     let body = String::from_utf8(bytes.to_vec()).unwrap();
     assert!(body.contains("\"cache_read_input_tokens\":9") && body.contains("合成结果"));
     assert!(body.contains("event: error") && !body.contains("event: message_stop"));
+}
+
+/// 首个工具可单独开流，等完整批次后才交付参数并结束。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn messages_tool_start_precedes_the_confirmed_batch() {
+    use axum::body::to_bytes;
+    use futures_util::stream::iter;
+    use http_body_util::BodyExt;
+    use std::str::from_utf8;
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let (tx, rx) = mpsc::channel(4);
+    let mut output = GeminiOutput {
+        primary: Some(tx),
+        replay: None,
+        protocol: ResponseProtocol::Messages,
+        first_output_deadline: Some(deadline),
+    };
+    let early = json!({(messages::TOOL_START):{"id":"first","name":"lookup"}});
+    let complete = json!({"candidates":[{"content":{"parts":[
+        {"functionCall":{"id":"first","name":"lookup","args":{"slot":1}}},
+        {"functionCall":{"id":"second","name":"lookup","args":{"slot":2}}}
+    ]},"finishReason":"STOP"}]});
+    let usage = json!({"usageMetadata":{"promptTokenCount":14,"cachedContentTokenCount":9}});
+    let whitespace = json!({"candidates":[{"content":{"parts":[{"text":" "}]}}]});
+    output.send(usage, deadline).await.unwrap();
+    output.send(whitespace, deadline).await.unwrap();
+    assert_eq!(output.first_output_deadline, Some(deadline));
+    output.send(early.clone(), deadline).await.unwrap();
+    assert_eq!(output.first_output_deadline, None);
+    let response = gemini_response(
+        ReceiverStream::new(rx),
+        deadline,
+        Some(deadline),
+        true,
+        ResponseProtocol::Messages,
+        "fixture",
+    )
+    .await
+    .unwrap();
+    let mut body = response.into_body();
+    let prefix = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    let prefix = from_utf8(&prefix).unwrap();
+    assert!(prefix.contains("\"cache_read_input_tokens\":9"));
+    assert!(prefix.contains("\"text\":\" \""));
+    assert!(prefix.contains("\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"first\",\"name\":\"lookup\",\"input\":{}}"));
+    assert!(!prefix.contains("input_json_delta"));
+    assert!(!prefix.contains("message_stop"));
+
+    output.send(complete.clone(), deadline).await.unwrap();
+    drop(output);
+    let tail = to_bytes(body, 8192).await.unwrap();
+    let events: Vec<Value> = from_utf8(&tail)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events[0]["index"], 1);
+    assert_eq!(events[0]["delta"]["partial_json"], r#"{"slot":1}"#);
+    assert_eq!(events[1], json!({"type":"content_block_stop","index":1}));
+    assert_eq!(events[2]["index"], 2);
+    assert_eq!(events[2]["content_block"]["id"], "second");
+    assert_eq!(events[3]["delta"]["partial_json"], r#"{"slot":2}"#);
+    assert_eq!(events[4], json!({"type":"content_block_stop","index":2}));
+    assert_eq!(events[5]["delta"]["stop_reason"], "tool_use");
+    assert_eq!(events[6]["type"], "message_stop");
+
+    // 同一结果可按其他格式重读。开始帧只供 Messages SSE 使用。
+    for (streaming, protocol) in [
+        (true, ResponseProtocol::Gemini),
+        (false, ResponseProtocol::Gemini),
+        (false, ResponseProtocol::Messages),
+    ] {
+        let frames = iter([Ok(early.clone()), Ok(complete.clone())]);
+        let response = gemini_response(frames, deadline, None, streaming, protocol, "fixture")
+            .await
+            .unwrap();
+        let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+        let body = from_utf8(&bytes).unwrap();
+        assert!(!body.contains(messages::TOOL_START));
+        assert_eq!(body.matches("\"first\"").count(), 1);
+        assert_eq!(body.matches("\"second\"").count(), 1);
+    }
+}
+
+/// 开始块之后出现终止故障时结束流，并保留未完成块。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn messages_open_tool_requires_a_confirmed_batch() {
+    use axum::body::to_bytes;
+    use futures_util::stream::iter;
+    use std::iter::once;
+    use std::str::from_utf8;
+
+    let early = json!({(messages::TOOL_START):{"id":"first","name":"lookup"}});
+    for error in [None, Some(AppError::BadGateway("工具身份失配".into()))] {
+        let frames = iter(once(Ok(early.clone())).chain(error.map(Err)));
+        let response = gemini_response(
+            frames,
+            Instant::now() + Duration::from_secs(2),
+            None,
+            true,
+            ResponseProtocol::Messages,
+            "fixture",
+        )
+        .await
+        .unwrap();
+        let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+        let body = from_utf8(&bytes).unwrap();
+        assert!(body.contains("event: content_block_start"));
+        assert!(body.contains("event: error"));
+        assert!(!body.contains("event: content_block_stop"));
+        assert!(!body.contains("event: message_stop"));
+    }
 }
 
 #[cfg(test)]
@@ -3480,6 +3613,7 @@ async fn drive(
     let mut stopping_tool = false;
     let mut tui_completed_revision = None;
     let mut tui_call_owner: Option<(String, Uuid, Uuid)> = None;
+    let mut early_tool = None;
     let mut attempt_id = initial_attempt_id;
     let mut attempted_recovery = false;
     let mut forwarded = 0;
@@ -3830,6 +3964,25 @@ async fn drive(
                     return Err(AppError::BadGateway("AGY执行端缺少系统文本策略支持".into()));
                 }
             }
+            Some("tool_start") if streaming && matches!(protocol, ResponseProtocol::Messages) => {
+                if !policy_acknowledged || completed || early_tool.is_some() || !calls.is_empty() {
+                    return Err(AppError::BadGateway("AGY TUI 工具起始顺序失配".into()));
+                }
+                let owner = tui_tool_owner(&event, location.as_ref(), snapshot.credential_generation)
+                    .ok_or_else(|| AppError::BadGateway("AGY TUI 工具起始归属不符".into()))?;
+                let call = &native["call"];
+                let id = call["id"].as_str().filter(|id| !id.is_empty());
+                let name = call["name"].as_str().filter(|name| !name.is_empty());
+                let (Some(id), Some(name)) = (id, name) else {
+                    return Err(AppError::BadGateway("AGY TUI 工具起始缺少身份".into()));
+                };
+                early_tool = Some((id.to_owned(), name.to_owned(), owner));
+                output.send(json!({(messages::TOOL_START):{"id":id,"name":name}}), deadline).await?;
+                forwarded += 1;
+                if let Some(observer) = observation.as_mut() {
+                    observer.tool_start();
+                }
+            }
             Some("gemini_response") => {
                 if !policy_acknowledged {
                     return Err(AppError::BadGateway("AGY系统文本策略尚未确认".into()));
@@ -3858,6 +4011,7 @@ async fn drive(
                 if let Some(object) = frame.as_object_mut() {
                     // 合计只由已归属的发送器事件提供，并只流入 Messages 转换。
                     object.remove(messages::ARCHIVE_OUTPUT_TOKENS);
+                    object.remove(messages::TOOL_START);
                     if matches!(protocol, ResponseProtocol::Messages) {
                         if let Some(tokens) = archive_output {
                             object.insert(messages::ARCHIVE_OUTPUT_TOKENS.into(), tokens.into());
@@ -3957,6 +4111,15 @@ async fn drive(
                 }
                 let was_discarded = stops.discarded_call;
                 stops.project(&mut frame);
+                // 已开始的块只能接完整工具。用量帧没有 Part，可以继续交付。
+                if early_tool.is_some()
+                    && calls.is_empty()
+                    && frame["candidates"][0]["content"]["parts"]
+                        .get(0)
+                        .is_some_and(|part| !part["functionCall"].is_object())
+                {
+                    return Err(AppError::BadGateway("AGY TUI 工具起始后的内容顺序失配".into()));
+                }
                 if !was_discarded && stops.discarded_call && event["backend"] == "agy_tui" {
                     tui_call_owner = Some(tui_tool_owner(&event, location.as_ref(), snapshot.credential_generation)
                         .ok_or_else(|| AppError::BadGateway("AGY 停止词后的工具归属不符".into()))?);
@@ -4003,7 +4166,7 @@ async fn drive(
                                 == Some(snapshot.credential_generation)
                     })
                     .ok_or_else(|| AppError::BadGateway("AGY TUI 完成回执归属不符".into()))?;
-                if completed || !calls.is_empty() {
+                if completed || !calls.is_empty() || early_tool.is_some() {
                     return Err(AppError::BadGateway("AGY TUI 完成回执失配".into()));
                 }
                 completed = true;
@@ -4028,6 +4191,12 @@ async fn drive(
                     || tui_call_owner != tui_tool_owner(&event, location.as_ref(), snapshot.credential_generation))
                 {
                     return Err(AppError::BadGateway("AGY TUI 工具等待身份失配".into()));
+                }
+                if let Some((id, name, owner)) = early_tool.as_ref()
+                    && (tui_call_owner.as_ref() != Some(owner)
+                        || !calls.first().is_some_and(|call| call["id"] == *id && call["name"] == *name))
+                {
+                    return Err(AppError::BadGateway("AGY TUI 工具起始与完成批次失配".into()));
                 }
                 let has_calls = !calls.is_empty();
                 if tool_pending != has_calls {
@@ -4264,7 +4433,11 @@ async fn drive(
         && !finalized
         && !cutting_over
         && !unsent_rejection
-        && (first_output_timed_out || downstream_closed || claim.is_some() || published_batch.is_some())
+        && (first_output_timed_out
+            || downstream_closed
+            || claim.is_some()
+            || published_batch.is_some()
+            || early_tool.is_some())
     {
         // 保留发送器原流读取物理收口。生成预算到期仍可等待有界的取消回执。
         reader.deadline = Instant::now() + AGY_JOB_CLOSE_LIMIT;
