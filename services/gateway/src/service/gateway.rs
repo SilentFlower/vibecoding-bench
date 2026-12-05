@@ -680,6 +680,7 @@ impl GatewayService {
     /// @param body_map 原始下游请求体。
     /// @param client_type 当前客户端类型。
     /// @param explicit_session 原生入口已校验的头部会话；legacy 传空。
+    /// @param telemetry_principal 事件请求的已鉴权主体。
     /// @return 返回主请求 override 和 telemetry 只读映射表。
     async fn build_upstream_session_rewrite(
         &self,
@@ -688,6 +689,7 @@ impl GatewayService {
         body_map: &serde_json::Value,
         client_type: ClientType,
         explicit_session: Option<&str>,
+        telemetry_principal: Option<i64>,
     ) -> UpstreamSessionRewrite {
         let mut rewrite = UpstreamSessionRewrite::default();
         if path == "/v1/messages" && client_type == ClientType::ClaudeCode {
@@ -735,22 +737,17 @@ impl GatewayService {
             for real_session_id in collect_telemetry_session_ids(body_map) {
                 match self
                     .account_svc
-                    .resolve_upstream_session_pool(account, &real_session_id, false)
+                    .lookup_upstream_session_for_event(
+                        account,
+                        &real_session_id,
+                        telemetry_principal,
+                    )
                     .await
                 {
-                    Ok(Some(resolved)) => {
-                        if let Some(upstream_session_id) = resolved.upstream_session_id {
-                            rewrite
-                                .telemetry_session_map
-                                .insert(real_session_id, upstream_session_id);
-                        } else {
-                            warn!(
-                                "upstream session pool telemetry map skipped: account={} real={} reason={}",
-                                account.id,
-                                short_hash_for_log(real_session_id.as_bytes()),
-                                resolved.action.as_str()
-                            );
-                        }
+                    Ok(Some(upstream_session_id)) => {
+                        rewrite
+                            .telemetry_session_map
+                            .insert(real_session_id, upstream_session_id);
                     }
                     Ok(None) => {}
                     Err(e) => {
@@ -2975,6 +2972,7 @@ impl GatewayService {
                             &body_map,
                             client_type,
                             Some(&real_session),
+                            None,
                         ),
                     )
                     .await
@@ -2996,9 +2994,7 @@ impl GatewayService {
                     }
                 }
                 if !fixture
-                    && prepared.supports_native_pool()
                     && client_type == ClientType::ClaudeCode
-                    && prepared.upstream_binding() != Some("legacy")
                     && let Some(real_session) = native_session_candidate(
                         native_header_map.get_all("x-claude-code-session-id").iter(),
                         |value| value.to_str().ok(),
@@ -3006,57 +3002,71 @@ impl GatewayService {
                     )
                     && Some(real_session.as_str()) == original_session
                 {
-                    let scope = serde_json::to_string(&(
-                        prepared.pool_environment(),
-                        real_session.as_str(),
-                    ))
-                    .expect("已核验的字符串作用域可编码");
-                    let bound = prepared.upstream_binding().map(str::to_owned);
-                    let resolved = await_preparation(
-                        Some(request),
-                        self.account_svc.resolve_native_upstream_pool(
-                            &account,
-                            PoolSession {
-                                principal: principal.id,
-                                scope: &scope,
-                                real_session: &real_session,
-                                turn: turn.as_ref().map(NativeTurn::pool_turn_id),
-                                bound: bound.as_deref(),
-                            },
-                        ),
-                    )
-                    .await
-                    .inspect_err(reject_classifier)?;
-                    match resolved {
-                        Ok(resolved) => {
-                            rewrite.message = resolved;
-                            if let Some(turn) = turn.as_mut() {
-                                if rewrite.message.is_some() {
-                                    turn.mark_pool_bound();
-                                } else if !auxiliary
-                                    && !prepared.continuation
-                                    && !prepared.recovered
+                    let unpooled = if prepared.supports_native_pool()
+                        && prepared.upstream_binding() != Some("legacy")
+                    {
+                        let scope = serde_json::to_string(&(
+                            prepared.pool_environment(),
+                            real_session.as_str(),
+                        ))
+                        .expect("已核验的字符串作用域可编码");
+                        let bound = prepared.upstream_binding().map(str::to_owned);
+                        let resolved = await_preparation(
+                            Some(request),
+                            self.account_svc.resolve_native_upstream_pool(
+                                &account,
+                                PoolSession {
+                                    principal: principal.id,
+                                    scope: &scope,
+                                    real_session: &real_session,
+                                    turn: turn.as_ref().map(NativeTurn::pool_turn_id),
+                                    bound: bound.as_deref(),
+                                },
+                            ),
+                        )
+                        .await
+                        .inspect_err(reject_classifier)?;
+                        match resolved {
+                            Ok(resolved) => {
+                                rewrite.message = resolved;
+                                if rewrite.message.is_some()
+                                    && let Some(turn) = turn.as_mut()
                                 {
-                                    turn.mark_unpooled(account.id, principal.id);
+                                    turn.mark_pool_bound();
                                 }
+                                rewrite.message.is_none()
+                            }
+                            Err(error) => {
+                                warn!(account_id=account.id, error=%error, "V2 上游池解析失败开放，保留已核验的运行身份");
+                                // 原生热绑定来自同一已鉴权源。池暂不可用时继续固定该身份，避免工具续轮换 ID。
+                                rewrite.message = bound.map(|target| UpstreamSessionPoolResolve {
+                                    action: if target == real_session {
+                                        UpstreamSessionPoolAction::OwnerHit
+                                    } else {
+                                        UpstreamSessionPoolAction::Mapped
+                                    },
+                                    real_session_id: real_session.clone(),
+                                    upstream_session_id: Some(target),
+                                    active_count: 0,
+                                    oldest_last_seen_ms: None,
+                                    newest_last_seen_ms: None,
+                                });
+                                false
                             }
                         }
-                        Err(error) => {
-                            warn!(account_id=account.id, error=%error, "V2 上游池解析失败开放，保留已核验的运行身份");
-                            // 原生热绑定来自同一已鉴权源。池暂不可用时继续固定该身份，避免工具续轮换 ID。
-                            rewrite.message = bound.map(|target| UpstreamSessionPoolResolve {
-                                action: if target == real_session {
-                                    UpstreamSessionPoolAction::OwnerHit
-                                } else {
-                                    UpstreamSessionPoolAction::Mapped
-                                },
-                                real_session_id: real_session.clone(),
-                                upstream_session_id: Some(target),
-                                active_count: 0,
-                                oldest_last_seen_ms: None,
-                                newest_last_seen_ms: None,
-                            });
-                        }
+                    } else {
+                        // 普通会话协商回退后，当前轮的运行身份仍是客户端 UUID。
+                        true
+                    };
+                    if unpooled
+                        && !auxiliary
+                        && !returning_tool
+                        && fork.is_none()
+                        && !prepared.continuation
+                        && !prepared.recovered
+                        && let Some(turn) = turn.as_mut()
+                    {
+                        turn.mark_unpooled(account.id, principal.id);
                     }
                     if let Some(target) = rewrite
                         .message
@@ -3644,7 +3654,14 @@ impl GatewayService {
             // 遥测继续使用只读会话映射。普通 HTTP 保留自己的画像和传输编码。
             let upstream_session_rewrite = await_preparation(
                 scheduling_request.as_ref(),
-                self.build_upstream_session_rewrite(&account, &path, &body_map, client_type, None),
+                self.build_upstream_session_rewrite(
+                    &account,
+                    &path,
+                    &body_map,
+                    client_type,
+                    None,
+                    api_token.map(|token| token.id),
+                ),
             )
             .await?;
             let final_body = self.rewriter.rewrite_non_generation_body(
@@ -4755,6 +4772,7 @@ impl GatewayService {
                     body_map,
                     client_type,
                     pool_session.as_deref(),
+                    None,
                 ),
             )
             .await?
@@ -13477,7 +13495,7 @@ mod tests {
     /// V2 显式遥测只读复用池绑定，普通轮接替后保留客户端的会话字段。@return 无。
     #[tokio::test]
     async fn v2_pool_telemetry_reuses_persistent_mapping_without_admission_or_refresh() {
-        use crate::store::tui_session_pool::{PoolSession, retire_idle_bindings};
+        use crate::store::tui_session_pool::{PoolSession, retire_before_unpooled_turn};
         let (base, state, server) = spawn_auth_mock_server().await;
         let service = Arc::new(test_gateway_service_with_urls(base, String::new()).await);
         let account = create_setup_gateway_account(
@@ -13525,7 +13543,7 @@ mod tests {
                 .await
                 .unwrap();
             if expected == &real {
-                retire_idle_bindings(&pool, account.id, token.id, &real, i64::MAX)
+                retire_before_unpooled_turn(&pool, account.id, token.id, &real, i64::MAX)
                     .await
                     .unwrap();
             }

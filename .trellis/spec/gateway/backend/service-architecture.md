@@ -643,16 +643,18 @@ account_svc
 
 ### 1. Scope / Trigger
 
-修改正式 V2 账号池、原生运行身份、工具续轮、私有历史或组件协商时适用。账号开关、容量、TTL、刷新策略沿既有字段。V1 与 fixture 继续采用前述 CacheStore 合同。
+修改正式 V2 账号池、原生运行身份、工具续轮、私有历史、事件身份或组件协商时适用。账号开关、容量、TTL、刷新策略沿既有字段。V1 与 fixture 继续采用前述 CacheStore 合同。
 
 ### 2. Signatures
 
 - `AccountService::resolve_native_upstream_pool(account, PoolSession).await -> Result<Option<UpstreamSessionPoolResolve>, AppError>`。
 - `PoolSession<'a> { principal: i64, scope: &'a str, real_session: &'a str, turn: Option<&'a str>, bound: Option<&'a str> }`。作用域为环境与真实入站 UUID 的 JSON 元组，账号与主体单独隔离。
 - `store/tui_session_pool.rs::{resolve, lookup, inspect, protect, retain_agent}` 分别负责分配、遥测只读、管理状态、原轮保护及后台代理引用。
-- `retire_idle_bindings(pool, account, principal, real, started_ms)` 清理成功普通轮接替的旧遥测映射。以账号、入口主体、真实会话和本轮准备时刻定位旧记录。
+- `lookup(pool, account, principal, real, ttl) -> Result<Option<String>, AppError>` 读取已鉴权主体的事件映射。空值保留客户端会话字段。
+- `retire_before_unpooled_turn(pool, account, principal, real, started_ms)` 在普通无池轮成功交付时收回旧事件映射。以账号、入口主体、真实会话和本轮准备时刻定位旧记录。
 - 追加迁移 `gateway.tui-session-pool.21`，结构与摘要源为 `store/tui_session_pool_schema.rs`。账号表保存 `account_id/revision`；成员表保存 `(account_id,session_id)/last_seen_ms`；绑定表保存唯一 `id`、账号/主体/scope/真实 ID/上游 ID/活跃与停车期限；引用表保存 `turn_id/binding_id/protected_until_ms`。四表名称前缀为 `tui_upstream_pool_`，后缀分别为 `accounts/members/bindings/turns`。账号、成员及原轮删除沿外键级联。
-- 发布端在 `deploy/flower2api/system_release.py::GATEWAY_SCHEMA_SOURCES` 登记迁移 21 的源码路径。定义扫描与签发共用该登记。
+- 迁移 `gateway.tui-pool-telemetry.22` 追加 `tui_upstream_pool_bindings.telemetry_retired_before_ms BIGINT NOT NULL DEFAULT 0`。定义归 `store/tui_pool_telemetry_schema.rs`。已有绑定按缺省值继续参与事件映射。
+- 发布端在 `deploy/flower2api/system_release.py::GATEWAY_SCHEMA_SOURCES` 登记迁移 21 和 22 的源码。定义扫描与签发共用该登记。
 - 私有准备能力为 `upstream_session_protocol=2` 与 `title_session_mapping_protocol=2`。Rust 准备响应的 `x-v3-tui-upstream-session: 2` 声明能力，发送阶段同名头承载选定 UUID。可选 `x-v3-tui-upstream-bound` 为已固定 UUID 或 `legacy`。状态与 prepare 来自同一已认证源，共同支持版本 2 时启用原生池。
 - 状态初报 2 而 prepare 漏报或返回其它版本时，普通新聊天和携带已核验 `receipt_fork_session` 的独立历史工作区可按原兼容模式单次提交。该路径要求 `kind=new`、`workspace_resume!=true` 且 `upstream_session_binding` 缺省或为 null。工作区继续沿原字段校验。协议 0/1 继续沿既有路径。
 - 固定绑定、热续轮或工具恢复的协议矛盾在送模型前返回私有 `503`，带单值 `x-v3-tui-error-source: tui_prepare_pool_protocol`。网关将该阶段识别为准备不可用，在授权范围内沿完整历史回退。可回退的续轮在同一个公开 HTTP 请求中归还原准备并认领独立历史。普通准备 503 保持原错误路径。
@@ -672,8 +674,10 @@ account_svc
 - 交换落盘后，改名失败时继续核对暂存旧档的原摘要。可读的旧档留在暂存名供独立读取，新主档可用原 ID 启动。再次导入已匹配的主档可直接恢复，归档维护错误以 errno 记录并留待后续重试。
 - 执行中的原轮通过 `tools=''` 或已认领阶段保持引用。工具及后台代理引用沿原 60 分钟回执期限保护。普通 actor 停车保护复用 5 分钟。`protect` 同时核对原轮、版本和观察器已认领阶段，迟到阶段不能覆盖新阶段。后台代理路由在父轮结束前复制绑定引用。
 - TTL 清理和缩容只释放无有效引用的绑定与成员。缩容期间受保护成员可以暂时高于新容量；新聊天继续复用现有成员，排空后收敛。关闭后，来源未固定的新 actor 采用普通身份，已固定进程与有效回执保持原 ID。`size<=0 && PoolSession.bound=None` 在开始池事务和取得账号锁之前返回 `Ok(None)`；来源提供已核验固定 ID 时继续保护及排空事务。
-- `lookup` 只读复用既有映射，涵盖关闭开关后仍有效的原绑定。明确的客户端会话与父会话字段递归映射，查询不创建成员或刷新 TTL。`inspect` 懒清理并返回受保护排空成员。
-- 关闭池后的普通新轮正常交付时，在原轮账本提交后清理同账号、入口主体和真实会话的早期闲置映射。仍被执行中轮次、工具或后台代理引用的绑定，以及本轮准备后刷新的绑定继续有效。清理失败记录告警并继续交付原响应。
+- V2 事件按已选账号、已鉴权入口主体和客户端会话只读查询。在同一读快照内，符合成员有效期的本主体绑定均指向同一未退场上游会话时才递归改写客户端会话与父会话字段。无可信主体、无匹配记录、存在歧义或池查询失败时保留客户端会话字段并转发。`lookup` 沿成员原有效期，`inspect` 懒清理并返回受保护排空成员。
+- 经既有入口核验的普通新轮走无池路径时，判定包含池关闭、老 sender、prepare 协商回退和 `legacy` 热会话。普通新轮成功后收回准备前的本主体事件映射。原工具续轮、独立历史续轮及辅助请求沿各自归属。
+- 常规回执先提交。清理前只读确认存在旧映射。空结果直接交付响应。存在旧映射时，在同一清理事务中回收旧闲置绑定，并登记仍受回执保护的绑定的事件退场时刻。绑定的 `last_seen_ms` 早于该时刻时，其事件保留客户端身份。池分配和回退期间的旧网关更新 `last_seen_ms` 后，较新活动的绑定仍可用于事件。
+- 清理查询失败沿既有日志路径收口，客户端继续取得已完成的响应。
 - 旧源和旧宿主沿原协议。升级前热会话标记 `legacy`，完成原生命周期后纳池。兼容诊断使用 `sender_upgrade_required/legacy_hot_session`。SQL 失败时记录脱敏 warn 并沿原可用性合同发送，来源已经固定的 ID 优先保持。
 
 ### 4. Validation & Error Matrix
@@ -689,7 +693,10 @@ account_svc
 | 合法 UUID 仅大小写变化 | 核对等值并保留已有运行 ID 的原写法 |
 | `.pool.json` 含无关扩展字段 | 读取和写回保留，版本、私有归属与绑定仍须有效 |
 | 历史列表缺失、非数组或含坏旧条目，核心绑定有效 | 当前启动和可信私有主档恢复继续，真实档案仍核对归属 |
-| 无池普通新轮正常交付并接替闲置映射 | 后续遥测保留客户端会话字段 |
+| 无池普通新轮正常交付，旧绑定仍受回执保护 | 事件保留客户端会话字段，旧工具可以按原池会话继续 |
+| 同账号复用客户端 UUID，事件主体找不到自己的唯一有效目标 | 保留客户端会话字段并照常转发 |
+| 从未开池且零绑定，常规回执提交后其他连接持 SQLite 写锁 | 只读确认空结果，终帧继续交付 |
+| 从 21 升到 22 后回退旧网关 | 已登记的迁移、绑定和工具回执可继续读取 |
 | 初报协议 2、prepare 漏报或版本不同，无固定绑定的普通新轮或已核验的独立新历史 | 沿原兼容路径提交一次 |
 | 矛盾准备状态涉及固定绑定、热续轮或工具恢复 | 在发送前标记 `tui_prepare_pool_protocol`，保留原绑定。已核验的完整历史可在本次 HTTP 请求内另开工作区 |
 | 固定 ID 的新档写入或原子交换失败 | 原主档保留在原 ID 路径，可直接恢复 |
@@ -716,11 +723,15 @@ account_svc
 
 单账号热续轮中，状态探测确认协议 2，prepare 漏报。去掉绑定后继续发送到原热进程会改变原生身份。持有完整工具历史的请求可使用同账号的独立工作区，保留原进程的实际运行 ID。
 
+同账号两个入口主体复用 UUID 时，按账号和 UUID 选最近记录会把事件归到另一个主体。按请求的鉴权主体查询后，两边分别使用自己的有效池号。只有其它主体存在绑定时，当前事件保留客户端 UUID。
+
+客户端已有池号 P 的待回执工具，同 UUID 的普通轮因 prepare 漏报走客户端 UUID 并成功。旧工具绑定仍在，普通轮的事件使用客户端 UUID。网关重启后仍可读到退场时刻。后来原工具按 P 续轮，较新池活动允许后续事件重新使用 P。
+
 ### 6. Tests Required
 
 - SQLite 双连接并发分配、持久重启与 PostgreSQL 隔离实例分别核对容量、原子性和账号级联。
 - `v2_pool_*` 覆盖稳定映射、只读 revision、两种刷新策略、工具跨 TTL、消费后清理、关闭/缩容及后台代理与迟到阶段。
-- `v2_pool_migration_preserves_v20_accounts_and_tool_receipts` 保留旧账号/待工具轮和旧计划兼容；旧迁移登记摘要逐项保持。
+- `v2_pool_migration_preserves_v20_accounts_and_tool_receipts` 覆盖 20→21→22、旧账号、旧绑定缺省值、工具引用及旧计划兼容。
 - `upstream_session_mapping_requires_same_reserved_source` 覆盖协议 0/1/2、初报 2 后漏报或返回 1/3、null/缺省绑定及单次发送；`missing_pool_protocol_cannot_rebind_an_existing_turn` 覆盖固定 new/continuation/recovered 的原绑定保护。工作区及 Python 测试核对旧严格 Binding、独立目录、固定历史、旧控制帧、旧导入签名与临时权限判定。
 - `missing_pool_protocol_allows_new_receipt_fork_workspace` 核对独立目录、独立 UUID 与原绑定内容。回环 `tui_quota_and_account_failover` 覆盖单账号完整历史回退一次及普通 503 零次提交。
 - `pool_binding_accepts_bad_old_history_and_keeps_current_recovery_source` 核对缺失或损坏的旧索引、当前绑定及解绑后的可信旧 ID。Python `test_missing_or_malformed_pool_history_preserves_current_binding`、`test_current_history_still_requires_its_bound_session_and_work_directory` 覆盖启动兼容和真实恢复文件的错会话、错目录与异常权限。
@@ -729,6 +740,9 @@ account_svc
 - `native_pool_session_accepts_uuid_case_without_changing_real_identity` 与 `pooled_binding_accepts_uuid_case_and_preserves_extensions` 覆盖入口大小写、旧绑定原写法、嵌套扩展保留及错误版本/归属拒绝；发送器测试覆盖持久与提交 UUID 的大小写互换。Python 对应 `test_uppercase_pool_binding_accepts_extensions_and_preserves_runtime_spelling` 和 `test_pool_extensions_keep_version_owner_and_binding_validation`。
 - `v2_pool_disabled_new_session_avoids_storage_and_lock` 在连接占用和数据库池关闭时核对快速返回；`v2_pool_uppercase_persistent_binding_drains_when_disabled` 核对关闭后大写旧工具及子代理绑定跨 TTL 排空。
 - `v2_pool_telemetry_reuses_persistent_mapping_without_admission_or_refresh` 通过实际 Router 核对根、嵌套和父会话字段的只读映射与普通轮接替。`v2_pool_unpooled_completion_retires_only_idle_older_bindings` 核对入口主体、有效工具引用和较新绑定。
+- `v2_pool_event_lookup_isolates_principals_and_requires_one_target` 核对同 UUID 跨主体、同主体多目标和多个一致绑定。
+- `v2_unpooled_terminal_survives_empty_pool_write_lock_and_lookup_error` 在常规回执提交后取得独立 SQLite 写锁或模拟池查询失败，逐字节比对末帧。
+- 回环网关验收在同一会话的旧工具仍有效时交付普通无池轮。重启网关后核对事件继续用客户端 UUID，随后旧工具沿原池号续轮并恢复该池号的事件映射。
 - `deploy/flower2api/verify_tui_session_pool.py --inner-cli-version 2.1.293|2.1.321 --restart-sender` 逐版经过真实网关、发送器与 CLI，核对 8 聊天、容量 4、实际头/元数据同值、共享 ID 的历史隔离、工具及子代理跨 TTL、反序交回、重启和单次工具执行。追加 `--uppercase-sessions` 核对完整大写 UUID 链路。TTL 夹具将策略时间放到窗口末端后等待真实跨界；回执 60 分钟边界另用精确时钟核对。
 
 ## Scenario: 普通 CC Messages Session header 对齐

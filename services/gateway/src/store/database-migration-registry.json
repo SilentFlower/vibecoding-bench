@@ -190,6 +190,15 @@
       "predecessor": 20,
       "rollback_mode": "compatible",
       "version": 21
+    },
+    {
+      "checksum": "10c99a217292a06add9ec7fecdfd48120fe0729817126202c378d6a985e0025d",
+      "engine": "sqlite",
+      "id": "gateway.tui-pool-telemetry.22",
+      "kind": "schema",
+      "predecessor": 21,
+      "rollback_mode": "compatible",
+      "version": 22
     }
   ]
 }

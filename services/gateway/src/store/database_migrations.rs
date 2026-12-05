@@ -16,8 +16,8 @@ use crate::store::{
     agy_recovery_schema, agy_safety_schema, agy_system_reminder_schema, agy_tool_receipts_schema,
     claude_legacy_retirement, native_system_reminder_schema, proxy_schema, proxy_sync_schema,
     request_records_schema, session_policy_block_schema, tui_backend_schema,
-    tui_cli_version_schema, tui_oauth_refresh_schema, tui_session_pool_schema,
-    tui_system_prompt_schema, usage_history_schema,
+    tui_cli_version_schema, tui_oauth_refresh_schema, tui_pool_telemetry_schema,
+    tui_session_pool_schema, tui_system_prompt_schema, usage_history_schema,
 };
 
 /// 返回初始迁移源码摘要，测试代码不进入持久合同。
@@ -44,6 +44,13 @@ fn registry() -> Result<Value, sqlx::Error> {
         return Err(sqlx::Error::Protocol("迁移定义与登记不符".into()));
     }
     for (index, step) in steps.iter().enumerate() {
+        if step["id"] == "gateway.tui-pool-telemetry.22"
+            && step["checksum"] != tui_pool_telemetry_schema::checksum()
+        {
+            return Err(sqlx::Error::Protocol(
+                "V2 事件退场迁移定义与登记不符".into(),
+            ));
+        }
         if step["id"] == "gateway.tui-session-pool.21"
             && step["checksum"] != tui_session_pool_schema::checksum()
         {
@@ -392,6 +399,9 @@ async fn plan_database(
     if rows.len() >= 19 {
         tui_cli_version_schema::verify(pool).await?;
     }
+    if rows.len() >= 22 {
+        tui_pool_telemetry_schema::verify(pool).await?;
+    }
     if rows.len() >= 21 {
         tui_session_pool_schema::verify(pool).await?;
     }
@@ -445,6 +455,7 @@ pub async fn migrate(pool: &AnyPool, driver: &str) -> Result<(), sqlx::Error> {
         tui_cli_version_schema::apply(&mut transaction, driver).await?;
         native_system_reminder_schema::apply(&mut transaction, driver).await?;
         tui_session_pool_schema::apply(&mut transaction).await?;
+        tui_pool_telemetry_schema::apply(&mut transaction, driver).await?;
         transaction.commit().await?;
         return Ok(());
     }
@@ -522,7 +533,8 @@ async fn apply_database(
                 | "gateway.account-system-prompt.18"
                 | "gateway.tui-cli-version.19"
                 | "gateway.native-system-reminder.20"
-                | "gateway.tui-session-pool.21",
+                | "gateway.tui-session-pool.21"
+                | "gateway.tui-pool-telemetry.22",
             ) => {}
             _ => return Err(sqlx::Error::Protocol("迁移实现尚未登记".into())),
         }
@@ -588,6 +600,9 @@ async fn apply_database(
         }
         if step["id"] == "gateway.tui-session-pool.21" {
             tui_session_pool_schema::apply(&mut transaction).await?;
+        }
+        if step["id"] == "gateway.tui-pool-telemetry.22" {
+            tui_pool_telemetry_schema::apply(&mut transaction, "sqlite").await?;
         }
         if step["id"] == "gateway.native-system-reminder.20" {
             native_system_reminder_schema::apply(&mut transaction, "sqlite").await?;
@@ -689,10 +704,35 @@ mod tests {
         sqlx::query("INSERT INTO tui_native_turns(id,account_id,principal_id,session_id,binding,version,tools)
                      VALUES('pending',51,1,'original','sender','tui-v2:2.1.293:1','[\"tool_original\"]')")
             .execute(&database).await.unwrap();
+        apply(&database, &Uuid::new_v4().to_string(), Some(21))
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO tui_upstream_pool_accounts(account_id,revision) VALUES(51,7)")
+            .execute(&database)
+            .await
+            .unwrap();
+        let now = Utc::now().timestamp_millis();
+        sqlx::query("INSERT INTO tui_upstream_pool_members VALUES(51,'mapped',$1)")
+            .bind(now)
+            .execute(&database)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO tui_upstream_pool_bindings
+                     VALUES('legacy',51,1,'scope','original','mapped',$1,$1)",
+        )
+        .bind(now)
+        .execute(&database)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO tui_upstream_pool_turns VALUES('pending','legacy',0)")
+            .execute(&database)
+            .await
+            .unwrap();
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 21);
+        assert_eq!(result["current_version"], 22);
         let enabled: i64 =
             sqlx::query_scalar("SELECT upstream_session_pool_enabled FROM accounts WHERE id=51")
                 .fetch_one(&database)
@@ -705,8 +745,30 @@ mod tests {
                 .unwrap();
         assert_eq!(enabled, 1);
         assert_eq!(tools, "[\"tool_original\"]");
+        let binding: (String, String) = sqlx::query_as(
+            "SELECT b.upstream_session_id,CAST(b.telemetry_retired_before_ms AS TEXT)
+             FROM tui_upstream_pool_bindings b JOIN tui_upstream_pool_turns r ON r.binding_id=b.id
+             WHERE r.turn_id='pending'",
+        )
+        .fetch_one(&database)
+        .await
+        .unwrap();
+        assert_eq!(binding, ("mapped".into(), "0".into()));
         assert_eq!(
-            plan(&database, Some(20)).await.unwrap()["state"],
+            crate::store::tui_session_pool::lookup(
+                &database,
+                51,
+                1,
+                "original",
+                std::time::Duration::from_secs(300)
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some("mapped")
+        );
+        assert_eq!(
+            plan(&database, Some(21)).await.unwrap()["state"],
             "compatible_newer"
         );
         apply(&database, &Uuid::new_v4().to_string(), None)
@@ -727,7 +789,7 @@ mod tests {
             .execute(&database).await.unwrap();
         assert_eq!(
             apply(&database, &operation, None).await.unwrap()["current_version"],
-            21
+            22
         );
         let store = AccountStore::new(database.clone(), "sqlite".into());
         let account = store.get_by_id(41).await.unwrap();
@@ -752,7 +814,7 @@ mod tests {
             apply(&database, &Uuid::new_v4().to_string(), None)
                 .await
                 .unwrap()["current_version"],
-            21
+            22
         );
         assert_eq!(
             plan(&database, Some(13)).await.unwrap()["state"],
@@ -813,7 +875,7 @@ mod tests {
         let upgrade = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(upgrade["current_version"], 21);
+        assert_eq!(upgrade["current_version"], 22);
         let value: (i64, String, i32) = sqlx::query_as(
             "SELECT id,platform,agy_system_prompt_as_user_reminder FROM accounts WHERE id=17",
         )
@@ -880,7 +942,7 @@ mod tests {
 
         assert_eq!(
             apply(&database, &operation, None).await.unwrap()["current_version"],
-            21
+            22
         );
         let accounts = AccountStore::new(database.clone(), "sqlite".into());
         for (id, active, target, binding, revision) in [
@@ -1138,7 +1200,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 21);
+        assert_eq!(result["current_version"], 22);
         let preserved: Vec<(String, String, String, String)> = sqlx::query_as(
             "SELECT migration_id,CAST(version AS TEXT),checksum,operation_id FROM system_schema_migrations WHERE version<=6 ORDER BY version",
         )
@@ -1169,7 +1231,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 21);
+        assert_eq!(result["current_version"], 22);
         let duration: String = sqlx::query_scalar(
             "SELECT value FROM settings WHERE key='session_policy_block_duration_minutes'",
         )
@@ -1207,7 +1269,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 21);
+        assert_eq!(result["current_version"], 22);
         let original: String =
             sqlx::query_scalar("SELECT operation_id FROM system_schema_migrations")
                 .fetch_one(&database)

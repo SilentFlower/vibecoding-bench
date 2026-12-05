@@ -47,13 +47,8 @@ async fn lock(connection: &mut AnyConnection, account: i64) -> Result<(), sqlx::
     Ok(())
 }
 
-async fn members(
-    connection: &mut AnyConnection,
-    account: i64,
-    now: i64,
-) -> Result<Vec<Member>, sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT m.session_id,CAST(m.last_seen_ms AS TEXT) AS last_seen_ms,
+// 事件查询与分配共用成员保护定义，等待中的回执和子代理跨 TTL 仍有效。
+const MEMBER_ROWS: &str = "SELECT m.session_id,CAST(m.last_seen_ms AS TEXT) AS last_seen_ms,
          CAST(CASE WHEN EXISTS (
              SELECT 1 FROM tui_upstream_pool_bindings b
              WHERE b.account_id=m.account_id AND b.upstream_session_id=m.session_id
@@ -63,8 +58,19 @@ async fn members(
                  AND (t.tools='' OR t.tools LIKE '!%' OR (r.protected_until_ms>$2
                      AND (t.tools NOT LIKE '#%' OR substr(t.tools,22,1)='A')))
              ))) THEN 1 ELSE 0 END AS BIGINT) AS protected
-         FROM tui_upstream_pool_members m WHERE m.account_id=$1 ORDER BY m.last_seen_ms,m.session_id",
-    ).bind(account).bind(now).bind(TUI_V2_RECEIPT_VERSION).fetch_all(connection).await?;
+         FROM tui_upstream_pool_members m WHERE m.account_id=$1 ORDER BY m.last_seen_ms,m.session_id";
+
+async fn members(
+    connection: &mut AnyConnection,
+    account: i64,
+    now: i64,
+) -> Result<Vec<Member>, sqlx::Error> {
+    let rows = sqlx::query(MEMBER_ROWS)
+        .bind(account)
+        .bind(now)
+        .bind(TUI_V2_RECEIPT_VERSION)
+        .fetch_all(connection)
+        .await?;
     // Any/SQLite 的 INTEGER 结果可能按 32 位解码。毫秒时间使用文本读取以保留完整精度。
     rows.into_iter()
         .map(|row| {
@@ -233,16 +239,31 @@ async fn resolve_at(
     )))
 }
 
-/// 清理已被普通新轮替代的闲置映射。@param pool 账号数据库。@param account 账号。
+/// 收回普通无池轮之前的事件映射。@param pool 账号数据库。@param account 账号。
 /// @param principal 入口主体。@param real 真实会话。@param started_ms 新轮准备时刻。
 /// @return 清理结果。
-pub(crate) async fn retire_idle_bindings(
+pub(crate) async fn retire_before_unpooled_turn(
     pool: &AnyPool,
     account: i64,
     principal: i64,
     real: &str,
     started_ms: i64,
 ) -> Result<(), sqlx::Error> {
+    let previous: Option<i64> = sqlx::query_scalar(
+        "SELECT CAST(1 AS BIGINT) FROM tui_upstream_pool_bindings
+         WHERE account_id=$1 AND principal_id=$2 AND real_session_id=$3 AND last_seen_ms<$4 LIMIT 1",
+    )
+    .bind(account)
+    .bind(principal)
+    .bind(real)
+    .bind(started_ms)
+    .fetch_optional(pool)
+    .await?;
+    if previous.is_none() {
+        // 从未入池的普通轮可在其他连接持写锁时完成响应。
+        return Ok(());
+    }
+    let mut tx = pool.begin().await?;
     // 普通轮已经以自己的身份完成。并发重开的入池轮、仍在执行的轮次和有效回执继续保留。
     sqlx::query("DELETE FROM tui_upstream_pool_bindings
         WHERE account_id=$1 AND principal_id=$2 AND real_session_id=$3 AND last_seen_ms<$4
@@ -256,41 +277,58 @@ pub(crate) async fn retire_idle_bindings(
         .bind(started_ms)
         .bind(TUI_V2_RECEIPT_VERSION)
         .bind(now_ms())
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    // 原工具继续保留绑定。比较原活动时间，旧网关回退期间更新的绑定也可恢复事件映射。
+    sqlx::query(
+        "UPDATE tui_upstream_pool_bindings SET telemetry_retired_before_ms=$4
+         WHERE account_id=$1 AND principal_id=$2 AND real_session_id=$3
+           AND last_seen_ms<$4 AND telemetry_retired_before_ms<$4",
+    )
+    .bind(account)
+    .bind(principal)
+    .bind(real)
+    .bind(started_ms)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(())
 }
 
-/// 只读查询真实会话的现有映射。@param pool 数据库。@param account 账号。@param real 入站会话。
-/// @param ttl 策略有效期。@return 命中绑定或空池动作，查询不创建或刷新状态。
+/// 只读查询同一主体的有效事件映射。@param pool 数据库。@param account 账号。
+/// @param principal 已鉴权入口主体。@param real 入站会话。@param ttl 策略有效期。
+/// @return 仅返回仍有效且无歧义的上游会话。
 pub(crate) async fn lookup(
     pool: &AnyPool,
     account: i64,
+    principal: i64,
     real: &str,
     ttl: Duration,
-) -> Result<UpstreamSessionPoolResolve, AppError> {
+) -> Result<Option<String>, AppError> {
     let now = now_ms();
-    let mut connection = pool.acquire().await?;
-    let live: Vec<_> = members(&mut connection, account, now)
-        .await?
-        .into_iter()
-        .filter(|m| {
-            m.protected != 0
-                || m.last_seen_ms > now.saturating_sub(ttl.as_millis().min(i64::MAX as u128) as i64)
-        })
-        .collect();
-    let targets: Vec<String> = sqlx::query_scalar(
-        "SELECT upstream_session_id FROM tui_upstream_pool_bindings WHERE account_id=$1 AND real_session_id=$2 ORDER BY last_seen_ms DESC,id",
-    ).bind(account).bind(real).fetch_all(&mut *connection).await?;
-    let target = targets
-        .into_iter()
-        .find(|t| live.iter().any(|m| m.session_id == *t));
-    let action = match target.as_deref() {
-        Some(t) if t == real => UpstreamSessionPoolAction::LookupOwnerHit,
-        Some(_) => UpstreamSessionPoolAction::LookupMapped,
-        None => UpstreamSessionPoolAction::Empty,
-    };
-    Ok(resolved(real, target, action, &live))
+    let cutoff = now.saturating_sub(ttl.as_millis().min(i64::MAX as u128) as i64);
+    // 同一读快照判定身份和成员有效期，避免并发退场或重绑时拼接不同版本的读结果。
+    let targets: Vec<(String, i64)> = sqlx::query_as(&format!(
+        "WITH members AS ({MEMBER_ROWS})
+         SELECT DISTINCT b.upstream_session_id,
+           CAST(CASE WHEN b.last_seen_ms<b.telemetry_retired_before_ms THEN 1 ELSE 0 END AS BIGINT)
+         FROM tui_upstream_pool_bindings b JOIN members m ON m.session_id=b.upstream_session_id
+         WHERE b.account_id=$1 AND b.principal_id=$4 AND b.real_session_id=$5
+           AND (m.protected<>0 OR CAST(m.last_seen_ms AS BIGINT)>$6)
+         LIMIT 2",
+    ))
+    .bind(account)
+    .bind(now)
+    .bind(TUI_V2_RECEIPT_VERSION)
+    .bind(principal)
+    .bind(real)
+    .bind(cutoff)
+    .fetch_all(pool)
+    .await?;
+    Ok(match targets.as_slice() {
+        [(target, 0)] => Some(target.clone()),
+        _ => None,
+    })
 }
 
 /// 清理并返回实际 V2 池状态。@param pool 数据库。@param account 账号。@param size 当前容量。
@@ -360,7 +398,7 @@ pub(crate) async fn retain_agent(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{tui_backend_schema, tui_session_pool_schema};
+    use crate::store::{tui_backend_schema, tui_pool_telemetry_schema, tui_session_pool_schema};
     use sqlx::any::{AnyPoolOptions, install_default_drivers};
     use std::collections::BTreeSet;
 
@@ -386,6 +424,9 @@ mod tests {
         let mut tx = pool.begin().await.unwrap();
         tui_backend_schema::apply(&mut tx).await.unwrap();
         tui_session_pool_schema::apply(&mut tx).await.unwrap();
+        tui_pool_telemetry_schema::apply(&mut tx, "sqlite")
+            .await
+            .unwrap();
         tx.commit().await.unwrap();
         pool
     }
@@ -461,7 +502,7 @@ mod tests {
         assert!(resolve_disabled().await.unwrap().is_none());
     }
 
-    /// 普通轮只清理自己的旧闲置映射，保留有效工具和准备后产生的新映射。@return 无。
+    /// 无池轮收回旧事件身份，保留有效工具和准备后产生的新映射。@return 无。
     #[tokio::test]
     async fn v2_pool_unpooled_completion_retires_only_idle_older_bindings() {
         let pool = database("sqlite::memory:").await;
@@ -482,28 +523,91 @@ mod tests {
             .await
             .unwrap();
         tx.commit().await.unwrap();
-        retire_idle_bindings(&pool, 1, 2, &idle, started)
+        retire_before_unpooled_turn(&pool, 1, 2, &idle, started)
             .await
             .unwrap();
         assert_eq!(
-            lookup(&pool, 1, &idle, Duration::from_secs(300))
+            lookup(&pool, 1, 1, &idle, Duration::from_secs(300))
                 .await
                 .unwrap()
-                .upstream_session_id
                 .as_deref(),
             Some(owner.as_str())
         );
         for session in [&idle, &active, &renewed] {
-            retire_idle_bindings(&pool, 1, 1, session, started)
+            retire_before_unpooled_turn(&pool, 1, 1, session, started)
                 .await
                 .unwrap();
-            let found = lookup(&pool, 1, session, Duration::from_secs(300))
+            let found = lookup(&pool, 1, 1, session, Duration::from_secs(300))
                 .await
-                .unwrap()
-                .upstream_session_id;
-            let expected = (session != &idle).then_some(owner.as_str());
+                .unwrap();
+            let expected = (session == &renewed).then_some(owner.as_str());
             assert_eq!(found.as_deref(), expected);
         }
+        let preserved: (String, String, String) = sqlx::query_as(
+            "SELECT b.upstream_session_id,t.tools,CAST(b.telemetry_retired_before_ms AS TEXT)
+             FROM tui_upstream_pool_bindings b JOIN tui_upstream_pool_turns r ON r.binding_id=b.id
+             JOIN tui_native_turns t ON t.id=r.turn_id WHERE t.id='waiting'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            preserved,
+            (owner.clone(), "[\"tool_wait\"]".into(), started.to_string())
+        );
+        allocate(&pool, &active, 1, started + 1, Some("waiting")).await;
+        assert_eq!(
+            lookup(&pool, 1, 1, &active, Duration::from_secs(300))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(owner.as_str())
+        );
+    }
+
+    /// 相同 UUID 的事件只读核对本主体，歧义时沿客户端身份。@return 无。
+    #[tokio::test]
+    async fn v2_pool_event_lookup_isolates_principals_and_requires_one_target() {
+        let pool = database("sqlite::memory:").await;
+        let [real, first, second] = [(); 3].map(|_| Uuid::new_v4().to_string());
+        let base = now_ms();
+        let ttl = Duration::from_secs(300);
+        let bind = |principal, scope, target, seen| {
+            resolve_at(
+                &pool,
+                1,
+                PoolSession {
+                    principal,
+                    scope,
+                    real_session: &real,
+                    turn: None,
+                    bound: Some(target),
+                },
+                4,
+                ttl,
+                UpstreamSessionRefreshPolicy::MappedRequest,
+                seen,
+            )
+        };
+        bind(1, "第一环境", &first, base).await.unwrap();
+        assert_eq!(lookup(&pool, 1, 2, &real, ttl).await.unwrap(), None);
+
+        bind(2, "第一环境", &second, base + 1).await.unwrap();
+        assert_eq!(
+            lookup(&pool, 1, 1, &real, ttl).await.unwrap().as_deref(),
+            Some(first.as_str())
+        );
+        assert_eq!(
+            lookup(&pool, 1, 2, &real, ttl).await.unwrap().as_deref(),
+            Some(second.as_str())
+        );
+        bind(1, "第二环境", &second, base + 2).await.unwrap();
+        assert_eq!(lookup(&pool, 1, 1, &real, ttl).await.unwrap(), None);
+        bind(1, "第二环境", &first, base + 3).await.unwrap();
+        assert_eq!(
+            lookup(&pool, 1, 1, &real, ttl).await.unwrap().as_deref(),
+            Some(first.as_str())
+        );
     }
 
     /// 兼容数据库已有的大写 UUID，关闭后有效工具/子代理仍恢复原写法。@return 无。
@@ -537,10 +641,10 @@ mod tests {
             .unwrap()
             .unwrap();
             assert_eq!(restored.upstream_session_id.as_deref(), Some(owner));
-            let read = lookup(&pool, 1, &real, Duration::from_secs(300))
+            let read = lookup(&pool, 1, 1, &real, Duration::from_secs(300))
                 .await
                 .unwrap();
-            assert_eq!(read.upstream_session_id.as_deref(), Some(owner));
+            assert_eq!(read.as_deref(), Some(owner));
         }
     }
 
@@ -573,11 +677,10 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        let mapped = lookup(&pool, 1, &sessions[8], Duration::from_secs(300))
+        let mapped = lookup(&pool, 1, 1, &sessions[8], Duration::from_secs(300))
             .await
             .unwrap();
-        assert!(mapped.upstream_session_id.is_some());
-        assert_eq!(mapped.action, UpstreamSessionPoolAction::LookupMapped);
+        assert!(mapped.is_some_and(|target| target != sessions[8]));
         let after: i64 = sqlx::query_scalar(
             "SELECT revision FROM tui_upstream_pool_accounts WHERE account_id=1",
         )
@@ -874,15 +977,39 @@ mod tests {
             bindings.push((real, target));
         }
         assert_eq!(ids.len(), 4);
+        let (real, target) = bindings.last().unwrap();
+        let started = base + 10;
+        let (retired, restored) = tokio::join!(
+            retire_before_unpooled_turn(&first, 1, 1, real, started),
+            resolve_at(
+                &second,
+                1,
+                PoolSession {
+                    principal: 1,
+                    scope: real,
+                    real_session: real,
+                    turn: None,
+                    bound: Some(target),
+                },
+                4,
+                Duration::from_secs(300),
+                UpstreamSessionRefreshPolicy::MappedRequest,
+                started + 1,
+            ),
+        );
+        retired.unwrap();
+        assert_eq!(
+            restored.unwrap().unwrap().upstream_session_id.as_deref(),
+            Some(target.as_str())
+        );
         first.close().await;
         second.close().await;
         let reopened = database(&url).await;
         for (real, target) in bindings {
             assert_eq!(
-                lookup(&reopened, 1, &real, Duration::from_secs(300))
+                lookup(&reopened, 1, 1, &real, Duration::from_secs(300))
                     .await
                     .unwrap()
-                    .upstream_session_id
                     .as_deref(),
                 Some(target.as_str())
             );
@@ -940,6 +1067,9 @@ mod tests {
         let mut tx = first.begin().await.unwrap();
         tui_backend_schema::apply(&mut tx).await.unwrap();
         tui_session_pool_schema::apply(&mut tx).await.unwrap();
+        tui_pool_telemetry_schema::apply(&mut tx, "postgres")
+            .await
+            .unwrap();
         tx.commit().await.unwrap();
         let second = AnyPoolOptions::new()
             .max_connections(1)
@@ -979,10 +1109,9 @@ mod tests {
         assert_eq!(ids.len(), 4);
         for (real, target) in &bindings {
             assert_eq!(
-                lookup(&first, 1, real, Duration::from_secs(300))
+                lookup(&first, 1, 1, real, Duration::from_secs(300))
                     .await
                     .unwrap()
-                    .upstream_session_id
                     .as_deref(),
                 Some(target.as_str())
             );

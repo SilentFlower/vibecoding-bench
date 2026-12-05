@@ -1467,7 +1467,7 @@ impl NativeTurn {
             principal,
             started_ms,
         } = self.upstream_pool
-            && let Err(error) = tui_session_pool::retire_idle_bindings(
+            && let Err(error) = tui_session_pool::retire_before_unpooled_turn(
                 &self.pool,
                 account,
                 principal,
@@ -1596,6 +1596,138 @@ mod tests {
 
     fn sse(value: Value) -> Bytes {
         Bytes::from(format!("data: {value}\n\n"))
+    }
+
+    /// 原回执提交后，池空或池状态查询失败时终帧继续交付。@return 无。
+    #[tokio::test]
+    async fn v2_unpooled_terminal_survives_empty_pool_write_lock_and_lookup_error() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+        use tokio::sync::Notify;
+        use tokio::time::timeout;
+        use uuid::Uuid;
+
+        #[derive(Default)]
+        struct ReceiptCommit {
+            armed: AtomicBool,
+            observed: Notify,
+            resume: Notify,
+        }
+
+        install_default_drivers();
+        let path = std::env::temp_dir().join(format!("v2-unpooled-{}.sqlite", Uuid::new_v4()));
+        let url = format!("sqlite://{}?mode=rwc", path.display());
+        let gate = Arc::new(ReceiptCommit::default());
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .after_release({
+                let gate = gate.clone();
+                move |connection, _| {
+                    let gate = gate.clone();
+                    Box::pin(async move {
+                        if gate.armed.load(Ordering::Acquire)
+                            && sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM tui_native_turns")
+                                .fetch_one(connection)
+                                .await?
+                                == 0
+                            && gate.armed.swap(false, Ordering::AcqRel)
+                        {
+                            // 单一连接归还前，确认真正的回执事务已写完。
+                            gate.observed.notify_one();
+                            gate.resume.notified().await;
+                        }
+                        Ok(true)
+                    })
+                }
+            })
+            .connect(&url)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA journal_mode=WAL")
+            .execute(&pool)
+            .await
+            .unwrap();
+        migrate(&pool, "sqlite").await.unwrap();
+        sqlx::query("INSERT INTO accounts(id,email,token,device_id,request_backend) VALUES(1,'pool@example.invalid','synthetic','fixture','tui_v2')")
+            .execute(&pool).await.unwrap();
+        let separate = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
+        let mut writer = separate.acquire().await.unwrap();
+        let input = json!({"messages":[{"role":"user","content":"合成普通请求"}]});
+        let session = Uuid::new_v4().to_string();
+        for lookup_fails in [false, true] {
+            let mut turn = claim(
+                pool.clone(),
+                1,
+                (1, Some(&session)),
+                &input,
+                "fixture:1".into(),
+                false,
+            )
+            .await
+            .unwrap();
+            turn.mark_unpooled(1, 1);
+            turn.mark_submitted();
+            let stop = sse(json!({"type":"message_stop"}));
+            let frames = [
+                sse(
+                    json!({"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":0}}}),
+                ),
+                sse(
+                    json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}),
+                ),
+                stop.clone(),
+            ];
+            let response = Response::new(Body::from_stream(iter(
+                frames.into_iter().map(Ok::<_, Error>),
+            )));
+            let mut body = turn.observe_v2_response(response, &[], None).into_body();
+            for _ in 0..2 {
+                assert!(body.frame().await.unwrap().unwrap().is_data());
+            }
+            gate.armed.store(true, Ordering::Release);
+            let mut terminal = tokio::spawn(async move {
+                let bytes = body.frame().await.unwrap().unwrap().into_data().unwrap();
+                assert!(body.frame().await.is_none());
+                bytes
+            });
+            timeout(Duration::from_secs(5), gate.observed.notified())
+                .await
+                .unwrap();
+            if lookup_fails {
+                sqlx::query(
+                    "ALTER TABLE tui_upstream_pool_bindings RENAME TO unavailable_test_bindings",
+                )
+                .execute(&mut *writer)
+                .await
+                .unwrap();
+            } else {
+                sqlx::query("BEGIN IMMEDIATE")
+                    .execute(&mut *writer)
+                    .await
+                    .unwrap();
+                let rows: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM tui_upstream_pool_bindings")
+                        .fetch_one(&mut *writer)
+                        .await
+                        .unwrap();
+                assert_eq!(rows, 0);
+            }
+            gate.resume.notify_one();
+            let delivered = timeout(Duration::from_secs(2), &mut terminal).await;
+            if !lookup_fails {
+                sqlx::query("ROLLBACK").execute(&mut *writer).await.unwrap();
+            }
+            assert_eq!(delivered.unwrap().unwrap(), stop);
+        }
+        drop(writer);
+        separate.close().await;
+        pool.close().await;
+        std::fs::remove_file(path).unwrap();
     }
 
     /// 并发或完成后的分叉只核销自己的输入，父原组仍可领用。

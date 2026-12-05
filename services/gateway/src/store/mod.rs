@@ -26,6 +26,7 @@ pub mod token_store;
 pub mod tui_backend_schema;
 pub mod tui_cli_version_schema;
 pub mod tui_oauth_refresh_schema;
+mod tui_pool_telemetry_schema;
 pub(crate) mod tui_session_pool;
 pub(crate) mod tui_session_pool_schema;
 pub mod tui_system_prompt_schema;

@@ -1380,20 +1380,6 @@ impl AccountService {
         real_session_id: &str,
         allow_insert: bool,
     ) -> Result<Option<UpstreamSessionPoolResolve>, AppError> {
-        if !allow_insert
-            && !real_session_id.trim().is_empty()
-            && account.request_backend == TUI_V2
-            && !tui_fixture(account)
-        {
-            return tui_session_pool::lookup(
-                &self.tui_database(),
-                account.id,
-                real_session_id,
-                Self::upstream_pool_ttl(account),
-            )
-            .await
-            .map(Some);
-        }
         if real_session_id.trim().is_empty()
             || !account.upstream_session_pool_enabled
             || account.upstream_session_pool_size <= 0
@@ -1418,6 +1404,32 @@ impl AccountService {
             )
             .await
             .map(Some)
+    }
+
+    /// 解析事件出站身份。@param account 已选账号。@param real_session_id 事件中的真实会话。
+    /// @param principal 已鉴权入口主体。@return 唯一可信的上游会话，空值保留原事件会话。
+    pub(super) async fn lookup_upstream_session_for_event(
+        &self,
+        account: &Account,
+        real_session_id: &str,
+        principal: Option<i64>,
+    ) -> Result<Option<String>, AppError> {
+        if account.request_backend == TUI_V2 && !tui_fixture(account) {
+            let Some(principal) = principal else {
+                return Ok(None);
+            };
+            return tui_session_pool::lookup(
+                &self.tui_database(),
+                account.id,
+                principal,
+                real_session_id,
+                Self::upstream_pool_ttl(account),
+            )
+            .await;
+        }
+        self.resolve_upstream_session_pool(account, real_session_id, false)
+            .await
+            .map(|resolved| resolved.and_then(|value| value.upstream_session_id))
     }
 
     /// 读取账号级上游 session 池展示状态。
