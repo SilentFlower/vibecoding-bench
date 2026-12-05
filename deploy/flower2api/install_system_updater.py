@@ -49,7 +49,7 @@ SOURCE_FILES += ('deploy/v3/platform_version.py', 'deploy/v3/release_ci.py', 'de
 SOURCE_FILES += ('orchestrator/runtime_names.py',)
 SOURCE_FILES += ('orchestrator/cluster_backup_index.py',)
 SOURCE_FILES += ('orchestrator/cli_telemetry_policy.py',)
-SOURCE_FILES += ('orchestrator/agy_auth.py',)
+SOURCE_FILES += ('orchestrator/agy_auth.py', 'orchestrator/agy_kernel_release.py')
 SOURCE_FILES += ('deploy/v3/system_update_stopped_host.py', 'deploy/v3/stopped_node_observation.py')
 SOURCE_FILES += ('deploy/v3/system_update_download.py',)
 
