@@ -304,6 +304,10 @@ class SessionTests(unittest.TestCase):
                 old = [{"type": "tool_use", "id": "legacy", "name": "Read", "digest": "old"}]
                 store.offer(scope, "private0", "h0", old, 60)
                 self.assertEqual(store.agent_tool(scope, "h0", ["legacy"])[1], old)
+                reused = {**old[0], "id": "tool1"}
+                store.offer(scope, "private0", "h3", [reused], 60, agent_scope=scope)
+                self.assertIsNone(store.agent_tool(scope, "compacted", ["tool1"], fork=True))
+                self.assertEqual(store.agent_tool(scope, "h1", ["tool1"], fork=True)[0], branch)
 
     def test_direct_preserves_current_and_historical_cache_markers(self):
         """当前和历史文本断点按原位保留在模型业务请求。@return 无。"""

@@ -149,6 +149,8 @@ class ReceiptCheckpoints:
                 candidates = db.execute(
                     "SELECT actor_key,blocks,revision FROM agent_tool_history "
                     "WHERE scope=? AND tools=? AND expires>? LIMIT 2", (identity, tools, now)).fetchall()
+                if len(candidates) > 1:
+                    return None
                 if len(candidates) == 1:
                     row = candidates[0]
         if row:

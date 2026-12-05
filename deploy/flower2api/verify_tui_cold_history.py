@@ -82,6 +82,10 @@ SECOND_ID = "toolu_second_cold_fixture"
 SIGNED_FORK_TOOL_ID = "toolu_signed_fork_fixture"
 RECONNECT_ID = "toolu_reconnect_cold_fixture"
 RECONNECT_MESSAGE_ID = "msg_cold_reconnect"
+COMPACTED_MODEL = "claude-opus-5-5"
+COMPACTED_READ = {"name": "Read", "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}},
+                                                     "required": ["file_path"]}}
+COMPACTED_FILES = {NEW_ID: "/synthetic/first.png", SECOND_ID: "/synthetic/second.jpg", RECONNECT_ID: "/synthetic/next.txt"}
 INTERRUPTED_PREFIX = "第一条续轮已交付、随后中断的合成文本。"
 INTERRUPTED_USAGE = (17, 2)
 REGENERATED_USAGE = (19, 11)
@@ -405,10 +409,11 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
            tool_receipt_images=None, explicit_custom_tool_type=False, receipt_explicit_custom_tool_type=False,
            prior_custom_source=None, history_empty_tool_result=None,
            empty_tool_receipt=None, tool_receipt_text_blocks=None, tool_receipt_nested_cache=None,
-           tool_receipt_outer_cache=None, model_stream_probe=None, account_concurrency=2):
+           tool_receipt_outer_cache=None, model_stream_probe=None, account_concurrency=2, compacted_receipts=None):
     """核对公开工具回执、CLI 正文与 HTTPS 实收。@param gateway 验证网关。@param sender 验证发送器。
     @param temporary 本次测试私有目录。@param restart_history 是否验证进程重启和历史分支。
     @param account_concurrency 合成账号并发，同时为每个并发预留两个私有传输名额。
+    @param compacted_receipts 压缩后工具回执的公开响应格式。
     @param tool_result_delay 原组公开后等待的真实秒数。
     @param install_handoff 是否核对首次安装换代后接回原回执。
     @param text_input 是否验证四种文本系统提示词形状。
@@ -535,6 +540,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
     config = Path("/run/v3/sender.json")
     copy2(temporary / "ca.der", config.with_name("verification-ca.der"))
     received, callbacks, proxy_targets = [], [], []
+    compacted_model_waiting, release_compacted_model = Event(), Event()
     model_tunnels, model_client_hellos, model_connection_posts = {}, [], []
     model_deliveries = {}
     quota_reads = []
@@ -740,6 +746,21 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                 wire = b""
             elif stock_client:
                 wire = stock_model_reply(body, stock_homes, FINAL)
+            elif compacted_receipts:
+                def read_tool(identifier):
+                    return {"type": "tool_use", "id": identifier, "name": "Read",
+                            "input": {"file_path": COMPACTED_FILES[identifier]}}
+
+                if find_blocks(body, "tool_use_id", RECONNECT_ID):
+                    wire = message_sse({"type": "text", "text": FINAL}, "end_turn", "msg_compacted_final")
+                elif results:
+                    compacted_model_waiting.set()
+                    assert release_compacted_model.wait(30), "并发重发尚未写入"
+                    wire = fixture_tool_sse(read_tool(RECONNECT_ID), with_signature=False, model=body["model"],
+                                            message_id="msg_compacted_next")
+                else:
+                    wire = fixture_tool_sse(read_tool(NEW_ID), second=read_tool(SECOND_ID), with_signature=False,
+                                            model=body["model"])
             elif agent_progress:
                 wire = agent_progress_model_reply(len(received) - 1, body, agent_progress, fixture_tool_sse, message_sse, frame)
             elif is_auxiliary:
@@ -1255,6 +1276,9 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                "request_backend_revision": account["request_backend_revision"]})
         token, foreign = (manage("POST", "tokens", {"name": name, "allowed_accounts": str(identifier)})["token"]
                           for name in ("cold-history-owner", "cold-history-foreign"))
+        if compacted_receipts:
+            return verify_compacted_receipts(token, foreign, received, compacted_model_waiting, release_compacted_model,
+                                             stream=compacted_receipts == "sse")
         if startup_policy is not None:
             from fixtures.native_model_send.startup_policy import verify_startup_policy
 
@@ -3008,6 +3032,116 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
             proof["new_round_after_ttl_change"] = {"http_status": fresh_status, "same_session": True,
                                                     "model_posts": 1, "markers": markers, "attempt": capture}
         return proof
+
+
+def verify_compacted_receipts(token, foreign, received, model_waiting, release_model, *, stream):
+    """验证压缩后的回执经公开同请求续轮。@param token 原合成令牌。@param foreign 另一合成令牌。
+    @param received 隔离模型实收记录。@param model_waiting 模型等待放行。@param release_model 放行模型。
+    @param stream 是否使用 SSE。@return 公开状态、实际投递及收口证据。
+    """
+    session = str(uuid4())
+    headers = {"User-Agent": "claude-cli/2.1.293 (external, cli)", "x-app": "cli",
+               "x-session-id": session, "x-claude-code-session-id": session}
+    earlier = {"type": "tool_use", "id": "toolu_compacted_earlier", "name": "Read",
+               "input": {"file_path": "/synthetic/earlier.txt"}}
+    opening = {"role": "user", "content": "原历史的合成问题。"}
+    body = {"model": COMPACTED_MODEL, "max_tokens": 128, "stream": False, "tools": [COMPACTED_READ],
+            "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.293.abc; cc_entrypoint=cli;"},
+                       {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}],
+            "metadata": {"user_id": json.dumps({"device_id": "c" * 64, "account_uuid": "", "session_id": session})},
+            "messages": [opening, {"role": "assistant", "content": [earlier]}, {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": earlier["id"], "content": "此前结果"},
+                {"type": "text", "text": "处理两张合成图片。"},
+            ]}]}
+
+    def post(request, owner=token, **observers):
+        return call(18090, "POST", "/v1/messages", owner, request, headers, **observers)
+
+    status, raw = post(body)
+    assert status == 200 and len(received) == 1, (status, raw, len(received))
+    offered = json.loads(raw)["content"]
+    callbacks = []
+    results = []
+    png, jpeg, _, _ = fixture_image_blocks(all_formats=True)
+    for offered_call in offered:
+        identifier = offered_call["id"]
+        assert offered_call["name"] == "Read" and offered_call["input"] == {"file_path": COMPACTED_FILES[identifier]}
+        picture = {NEW_ID: png, SECOND_ID: jpeg}[identifier]
+        results.append({"type": "tool_result", "tool_use_id": identifier, "content": [picture]})
+        callbacks.append(identifier)
+    assert callbacks == [NEW_ID, SECOND_ID]
+
+    module_path.insert(0, "/opt/flower/tui")
+    try:
+        from tui_messages import history_digest, receipt_snapshot
+        from tui_reconnect import ReceiptCheckpoints
+    finally:
+        module_path.pop(0)
+
+    source_db = Path("/native/tui-reconnect/receipts.db")
+    with closing(ReceiptCheckpoints(None)) as ledger:
+        # 夹具复用账号已经初始化的私有库，保留目录和文件的真实归属。
+        database = ledger.db = connect(source_db)
+        ((original_key, original_revision, original_session),) = database.execute(
+            "SELECT a.actor_key,a.revision,r.session FROM agent_tool_history a JOIN receipts r ON a.revision=r.revision"
+        ).fetchall()
+        original = tuple(json.loads(original_key))
+        scope = original[:5]
+        assert original != scope and scope[4] == session
+        marker = ("--name=" + original_session).encode()
+        (original_process,) = [path for path in Path("/proc").glob("[0-9]*/cmdline") if fixture_command_has(path, marker)]
+        # 同一会话的旧修订重现现场准备时的检查点选择。
+        revision = ledger.offer(scope, session, history_digest([opening]), [receipt_snapshot(earlier)], 60)
+        assert ledger.submit(scope, revision, "fixture-earlier-request", False)
+
+        compressed = {**body, "stream": stream, "messages": [
+            {"role": "user", "content": "此前对话的压缩摘要。"},
+            {"role": "assistant", "content": offered}, {"role": "user", "content": results},
+            {"role": "system", "content": "合成图片的附带说明。"},
+        ]}
+        assert post(compressed, foreign)[0] == 400 and len(received) == 1
+        bad = deepcopy(compressed)
+        bad["messages"][1]["content"][0]["input"]["file_path"] = "/synthetic/changed.png"
+        bad_status, bad_body = post(bad)
+        assert bad_status in (400, 422) and len(received) == 1, (bad_status, bad_body, len(received))
+        assert original_process.exists(), "原工具进程应仍在等待回执"
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            first = workers.submit(post, compressed)
+            try:
+                wait_for(lambda: model_waiting.is_set() or first.done())
+                if first.done():
+                    first_status, early = first.result()
+                    raise AssertionError(("压缩回执未到达隔离模型", first_status, early, len(received)))
+                duplicate_sent = Event()
+                duplicate = workers.submit(post, compressed, observe_request_sent=duplicate_sent.set)
+                wait_for(duplicate_sent.is_set)
+            finally:
+                release_model.set()
+            status, raw = first.result()
+            assert (status, raw) == duplicate.result() and status == 200, (status, raw)
+        assert len(received) == 2 and received[-1][1]["messages"] == compressed["messages"], len(received)
+        wait_for(lambda: database.execute("SELECT 1 FROM parked_receipts WHERE revision=?", (original_revision,)).fetchone())
+        wait_for(lambda: not original_process.exists())
+
+    if stream:
+        events = [json.loads(line[5:]) for line in raw.splitlines() if line.startswith(b"data:")]
+        assert events[-1]["type"] == "message_stop", events
+        (next_call,) = [event["content_block"] for event in events if event["type"] == "content_block_start"]
+        next_call["input"] = json.loads("".join(event["delta"]["partial_json"] for event in events
+                                             if event.get("delta", {}).get("type") == "input_json_delta"))
+    else:
+        (next_call,) = json.loads(raw)["content"]
+    assert next_call["id"] == RECONNECT_ID and next_call["input"] == {"file_path": COMPACTED_FILES[RECONNECT_ID]}, next_call
+    result = {"type": "tool_result", "tool_use_id": RECONNECT_ID, "content": "新轮工具已执行"}
+    following = {**compressed, "stream": False, "messages": [*compressed["messages"],
+                 {"role": "assistant", "content": [next_call]}, {"role": "user", "content": [result]}]}
+    next_status, raw = post(following)
+    assert next_status == 200 and len(received) == 3, (next_status, raw, len(received))
+    assert json.loads(raw)["content"] == [{"type": "text", "text": FINAL}]
+    assert find_blocks(received[-1][1], "tool_use_id", RECONNECT_ID) == [("user", result)]
+    return {"format": "sse" if stream else "json", "status": status, "duplicate_status": status,
+            "model_posts_after_compaction": 1, "original_tool_calls": len(callbacks), "old_process_exited": True,
+            "next_status": next_status, "total_model_posts": len(received)}
 
 
 def checked_messages(manage, token, body, headers, received, phase, *, expected_status=200, trace_startup=False,
@@ -6794,6 +6928,7 @@ def main():
     scenario.add_argument("--split-history-tools", action="store_true")
     scenario.add_argument("--parallel-new-tools", nargs="?", const="live", choices=("live", "restart"),
                           help="核对双工具逆序回执；restart 结束原 CLI 并重启发送器")
+    scenario.add_argument("--compacted-receipts", choices=("sse", "json"), help="验证压缩后带两张图片的工具回执")
     scenario.add_argument("--reconnect-tool-stream", action="store_true")
     scenario.add_argument("--interrupted-tool-stream", nargs="?", const="before-tool",
                           choices=("before-tool", "after-tool-start"),
@@ -6888,7 +7023,7 @@ def main():
     cache_markers = args.cache_markers or args.cache_marker_capabilities is not None
     trace_startup = (args.initial_idle_model_connection or args.trace_initial_startup or args.trace_recovery_resend or cache_markers
                      or args.cancel_before_response_headers is not None
-                     or args.stock_client
+                     or args.stock_client or args.compacted_receipts is not None
                      or args.model_connection_contract is not None or bool(args.external_signed_history)
                      or args.bound_signed_history is not None
                      or args.history_tool_images is not None or args.tool_receipt_images is not None
@@ -6928,6 +7063,7 @@ def main():
             parser.error("上一发行 V1 启动器摘要不符")
     stock_policy = ignore_rollback = None
     if (args.ignore_system_prompt or args.direct_versions or args.image_cache_contract or args.system_update_cancel
+            or args.compacted_receipts is not None
             or args.tool_result_delay or args.install_handoff) and args.v1_runtime is None:
         from verify_tui_installed_direct_stock import install_stock_policy
 
@@ -6950,6 +7086,7 @@ def main():
                        recover_pending=(recover_pending_tool or args.oauth_rotation == "restart"
                                         or args.model_connection_contract == "restart"),
                        tool_result_delay=args.tool_result_delay,
+                       compacted_receipts=args.compacted_receipts,
                        install_handoff=bool(args.install_handoff),
                        model_connection_contract=args.model_connection_contract,
                        external_signed_history=args.external_signed_history,
