@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/orchestrator/backend/index.md", "reason": "从账号运行时规范读取 V2 慢工具回执、后台派工和工具回执原轮续接，按小节加载大文件"}
+{"file": ".trellis/spec/gateway/backend/testing-quality.md", "reason": "公开错误体、现有调度和离线验证约束"}

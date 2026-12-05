@@ -1,0 +1,50 @@
+{
+  "id": "claude-v2-compacted-receipts",
+  "name": "claude-v2-compacted-receipts",
+  "title": "修复 Claude V2 压缩历史后的工具回执 422",
+  "description": "",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "platform",
+  "priority": "P2",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-12-06",
+  "completedAt": "2026-12-05",
+  "closeout": {
+    "status": "closed",
+    "closedAt": "2026-12-05T17:43:34Z",
+    "blockers": []
+  },
+  "branch": "fix/claude-v2-compacted-receipts",
+  "base_branch": "flower2api",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "intentRouting": {
+      "autoCreated": true,
+      "createdAt": "2026-12-05T17:16:45Z",
+      "contextKey": "codex_01a24733-0336-7cf2-a7c8-be005067f45d",
+      "implementationStarted": true
+    }
+  },
+  "progress": {
+    "completedSteps": [
+      "复现公开入口 422",
+      "修复压缩回执续轮和旧进程收口",
+      "通过 SSE、JSON、Python 与 Rust 回归",
+      "更新回执规范"
+    ],
+    "partialStep": null,
+    "nextStep": "按发布流程在原 Claude Code 窗口复验",
+    "notes": "同形请求的 SSE 和 JSON 均为 200，两次并发重发合并为一次模型投递，原工具 ID 和两张图片随新轮送达，旧 CLI 已退出。",
+    "updatedAt": "2026-12-05T17:43:34Z"
+  }
+}

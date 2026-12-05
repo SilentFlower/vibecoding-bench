@@ -80,8 +80,10 @@ _RECEIPT_POLL_SECONDS = 20
 # 与 Magpie 的原生就绪及初始化消费分层一致，只约束启动握手。
 _STARTUP_READY_SECONDS = 45
 _STARTUP_INITIALIZATION_SECONDS = 65
-# 同步父链占满物理进程时，给在途回执留出短暂释放机会。后台配对使用原请求期限。
-_AGENT_HANDOFF_SECONDS = 2.0
+# 与 Magpie 的进程容量等待一致。客户端断开和原请求截止仍优先。
+_AGENT_CAPACITY_WAIT_SECONDS = 120
+# 默认网关预算也是 120 秒，给私有帧转成公开 503 留出回传时间。
+_AGENT_CAPACITY_REPLY_SECONDS = 1
 # 只在原工具有效期内留历史配对，耗尽时不再发放后台认领权限。
 _BACKGROUND_AGENT_LIMIT = 1024
 # 与网关保留的服务端会话命名空间一致，对外自报不能打开子代理私有工作区。
@@ -105,11 +107,11 @@ class _AgentOffer:
     receipt_received: bool = False
     background_id: str | None = None
     conflicted: bool = False
-    asynchronous: bool = False
     messages: Counter = field(default_factory=Counter)
     confirmed_messages: Counter = field(default_factory=Counter)
     submitted_messages: Counter | None = None
     parent_identity: tuple | None = None
+    parked_revision: str | None = None
 
     def waiting_ancestors(self):
         """枚举因本次同步依赖驻留的进程。@return 尚未收到回执的父链。"""
@@ -122,6 +124,17 @@ class _AgentOffer:
         ):
             yield offer.parent
             offer = offer.parent.agent_offer
+
+
+@dataclass(frozen=True)
+class _ParkedAgents:
+    """保存原父轮退场后的派工证明。@param revision 原工具修订。
+    @param offers 尚待回执的 Agent 派工。@param directed 同组的定向消息工具。
+    """
+
+    revision: str
+    offers: dict[str, _AgentOffer]
+    directed: tuple[dict, ...]
 
 
 @dataclass(eq=False)
@@ -137,6 +150,7 @@ class _Waiting:
     recovering: bool = False
     fork: bool = False
     fork_origin: tuple[tuple, str] | None = None
+    replaces_receipt: bool = False
     exact_receipt_only: bool = False
     groups: frozenset | None = None
     pressure_reclaim_secs: int = _PRESSURE_PARK_SECONDS
@@ -418,6 +432,7 @@ class _Actor:
         self.frame_batch = []
         self.finished = False
         self.history = None
+        self.opening_history = None
         self.expected = None
         self.receipt_revision = None
         self.continuation_retry = None
@@ -444,6 +459,7 @@ class _Actor:
         self.fork_session = None
         self.fork_borrowed_slot = False
         self.fork_origin = None
+        self.replaces_receipt = False
         self.fork_results = {}
         self.signed_tool_models = {}
         self.outgoing_replies = {}
@@ -1172,7 +1188,6 @@ class _Actor:
                     self.agent_offers[block["id"]] = _AgentOffer(
                         self, step.offer_group, sha256(block["id"].encode()).digest(), sha256(prompt.encode()).digest(),
                         time.monotonic() + _RECEIPT_SECONDS,
-                        asynchronous=arguments.get("run_in_background") is True,
                     )
             elif block["name"] == "SendMessage":
                 self.driver._record_message(self, arguments)
@@ -1189,9 +1204,12 @@ class _Actor:
         if (self.dead.is_set() or self.wait_until is None or self.claim is not None or self.receipt_lookups
                 or time.monotonic() < self.wait_until):
             return False
+        return self._retire_waiting_receipt(expired=True)
+
+    def _retire_waiting_receipt(self, *, expired=False):
         if self.finished and self.expected:
             try:
-                ready = self._park_receipt() or not self.driver.checkpoints.waiting_revision(
+                ready = self._park_receipt() or expired and not self.driver.checkpoints.waiting_revision(
                     self.identity, self.receipt_revision)
             except (OSError, SQLiteError, ValueError):
                 ready = False
@@ -1915,7 +1933,8 @@ class _Reserved:
             )
             if "cache_control" in self.direct_options:
                 self.direct_options["cache_control"] = json.loads(raw)["cache_control"]
-            if (receipt_input or actor.cold_history.projected_messages or actor.fork_results or current_cache_markers(messages) or any(row["role"] == "system" for row in messages)
+            if (receipt_input or input_observation.projected_documents or actor.cold_history.projected_messages
+                    or actor.fork_results or current_cache_markers(messages) or any(row["role"] == "system" for row in messages)
                     or messages[-1]["role"] == "assistant"
                     or any(b["type"] == "tool_result" and b.get("is_error") and tool_result_has_images(b)
                            for row in messages for b in _blocks(row))):
@@ -2086,6 +2105,7 @@ class _Reserved:
     def close(self):
         """取消未提交预留，或在终态归还原进程。@return 无。"""
         actor = self.actor
+        replaced = None
         with actor.changed:
             self.account_token = None
             cleanup = self.completed or actor.retired.is_set()
@@ -2096,6 +2116,8 @@ class _Reserved:
             if cleanup and actor.direct is not None:
                 actor.direct.release_completed(self)
             actor.claim = None
+            if self.completed and self.kind == "new" and actor.replaces_receipt:
+                replaced = actor.fork_origin
             if self.sent and (not self.completed or not actor.expected or actor.handed_back or actor.classifier
                               or self.reservation.get("agent_summary")):
                 step = actor.step
@@ -2109,6 +2131,9 @@ class _Reserved:
             if not self.sent and self.kind != "continuation":
                 actor.abort()
             actor.changed.notify_all()
+        if replaced is not None:
+            with actor.driver.lock:
+                actor.driver._park_replaced_receipt(replaced)
         if actor.dead.is_set() and actor.worker is None:
             actor.driver._retire(actor)
 
@@ -2170,6 +2195,7 @@ class SessionDriver:
         self.max_waiters = config["max_reservations"] - 1
         self.sessions = {}
         self.background_agents = {}
+        self.parked_agents: dict[tuple, _ParkedAgents] = {}
         self.closed = False
 
     def observed_cli_version(self):
@@ -2226,33 +2252,54 @@ class SessionDriver:
                         return "live"
             return "parked" if self.checkpoints.parked(identity, group) else "idle"
 
-    def _take_install_receipt(self, reservation, key, messages, prefix, returned, input_format):
+    def _take_install_receipt(self, reservation, key, messages, prefix, returned, input_format, *, allow_rewrite):
+        """核对并转交同一安装前驱的回执。
+        @param reservation 受信准备身份。@param key 新代次完整身份。@param messages 本次完整历史。
+        @param prefix 回执前缀摘要。@param returned 本次结果。@param input_format 客户端布局。
+        @param allow_rewrite 是否可按原生计划导入改写历史。@return 目标身份及已核对的前缀改写修订。
+        """
         previous = reservation["receipt_generation"]
         if (type(previous) is not int or not 0 < previous < key[2]
                 or not reservation["continuation_only"] or not returned):
             raise InputRejection("unrecoverable_tool")
         old_key = (*key[:2], previous, *key[3:])
         ids = [block["tool_use_id"] for block in returned]
-        old_group = self.checkpoints.agent_tool(old_key, prefix, ids)
-        source = old_group[0] if old_group else old_key
-        target = (*source[:2], key[2], *source[3:])
-        proof = self.checkpoints.find(source)
-        if proof is None:
-            # 准备请求可能在转交后断开。同一目标检查点仍由原回执单次认领。
-            current_group = self.checkpoints.agent_tool(key, prefix, ids)
-            target = current_group[0] if current_group else key
-            proof = self.checkpoints.find(target)
-            if proof:
-                tool_receipts(messages, proof[1], proof[2], input_format=input_format, checkpoint=True,
-                              prefix_digest=prefix)
-                return target
-            raise InputRejection("unrecoverable_tool")
-        tool_receipts(messages, proof[1], proof[2], input_format=input_format, checkpoint=True, prefix_digest=prefix)
-        with self.lock:
-            if (target in self.sessions or not self.checkpoints.move_install_waiting(
-                    source, target, proof[4], old_key, key, digest(sorted(ids)))):
-                raise InputRejection("unrecoverable_tool")
-        return target
+        # 转交后准备可能中断。按同一工具组查询两代，旧代的其它历史检查点不能挡住重试。
+        for scope in (old_key, key):
+            group = self.checkpoints.agent_tool(scope, prefix, ids, fork=allow_rewrite)
+            if group is None:
+                continue
+            source, _, revision = group
+            proof = self.checkpoints.find(source)
+            if proof is None or proof[4] != revision:
+                continue
+            rewritten = allow_rewrite and proof[1] != prefix
+            tool_receipts(messages, prefix if rewritten else proof[1], proof[2], input_format=input_format,
+                          checkpoint=True, calls_only=rewritten, prefix_digest=prefix)
+            if scope == key:
+                return source, revision if rewritten else None
+            target = (*source[:2], key[2], *source[3:])
+            with self.lock:
+                if (target in self.sessions or not self.checkpoints.move_install_waiting(
+                        source, target, revision, old_key, key, digest(sorted(ids)))):
+                    raise InputRejection("unrecoverable_tool")
+            return target, revision if rewritten else None
+        raise InputRejection("unrecoverable_tool")
+
+    def _rewritten_receipt(self, messages, prefix, group, input_format):
+        if group is None:
+            return False
+        original, expected, revision = group
+        proof = self.checkpoints.find(original, for_fork=True)
+        if proof is None or proof[4] != revision or proof[1] == prefix:
+            return False
+        try:
+            # 允许新轮使用改写过的前文，原组的调用参数和完整回执仍须匹配。
+            tool_receipts(messages, prefix, expected, input_format=input_format, checkpoint=True,
+                          calls_only=True, prefix_digest=prefix)
+        except ValueError:
+            return False
+        return self.checkpoints.waiting_revision(original, revision)
 
     def _retire(self, actor):
         with actor.changed:
@@ -2371,10 +2418,32 @@ class SessionDriver:
                     actor.completed_normally = True
                     actor.abort()
 
+    def _park_replaced_receipt(self, origin):
+        # 调用点持有驱动锁。只停放被新前文接替的同一修订，晚到的原回执仍可冷恢复。
+        parent = self.sessions.get(origin[0])
+        if parent is None or not parent.changed.acquire(blocking=False):
+            return None
+        try:
+            if (parent.receipt_revision != origin[1] or parent.claim is not None or parent.receipt_lookups
+                    or not parent.finished or not parent.expected or parent.dead.is_set()
+                    or parent.parked_at is None or parent.handed_back
+                    or any(not offer.receipt_received for offer in parent.agent_offers.values())):
+                return None
+            return parent if parent._retire_waiting_receipt() else None
+        finally:
+            parent.changed.release()
+
     def _relieve_pressure(self, ticket):
         # 每次只选一个进程，已在退场的进程继续计入占用直至回收完成。
         if any(actor.dead.is_set() for actor in self.sessions.values()):
             return
+        if ticket.fork_origin is not None and any(
+                item.actor_key == ticket.actor_key and item.fork_origin == ticket.fork_origin and item.replaces_receipt
+                for item in self.waiters):
+            # 已确认的压缩续轮可以先停放自己的旧进程，以便在物理位用尽时接手。
+            actor = self._park_replaced_receipt(ticket.fork_origin)
+            if actor is not None:
+                return actor
         now = time.monotonic()
         candidates = sorted(self.sessions.values(), key=lambda actor: (bool(actor.expected), actor.parked_at or 0))
         for actor in candidates:
@@ -2393,11 +2462,23 @@ class SessionDriver:
                             or actor.wait_until is None or now >= actor.wait_until or actor.handed_back
                             or actor.cold_history is None
                             or not (self.direct_mode and actor.cold_history.native_cc or
-                                    actor.cold_history.receipt_boundary() is not None)
-                            or any(not offer.receipt_received for offer in actor.agent_offers.values())):
+                                    actor.cold_history.receipt_boundary() is not None)):
+                        continue
+                    offers = {key: offer for key, offer in actor.agent_offers.items() if not offer.receipt_received}
+                    if offers and not (self.direct_mode and actor.cold_history.native_cc
+                                       and actor.reservation.get("receipt_fork_session_protocol") is True):
                         continue
                     if not actor._park_receipt():
                         continue
+                    if offers:
+                        # 原父轮先落盘。子轮只保留已确认的派工摘要，物理名额仍等原进程真正退出。
+                        for offer in offers.values():
+                            offer.parent = None
+                            offer.parent_identity = actor.identity
+                            offer.parked_revision = actor.receipt_revision
+                        directed = tuple(b for b in actor.expected if b["type"] == "tool_use" and b["name"] == "SendMessage")
+                        self._prune_background()
+                        self.parked_agents[actor.identity] = _ParkedAgents(actor.receipt_revision, offers, directed)
                 actor.completed_normally = True
                 actor.abort()
                 return actor
@@ -2410,6 +2491,9 @@ class SessionDriver:
             key for key, offer in self.background_agents.items() if now >= offer.until
         ]:
             del self.background_agents[key]
+        for key, parked in list(self.parked_agents.items()):
+            if all(now >= offer.until for offer in parked.offers.values()):
+                del self.parked_agents[key]
 
     def _record_message(self, actor, arguments, *, failed=False, confirmed=False):
         recipient, message = arguments.get("to"), arguments.get("message")
@@ -2432,6 +2516,12 @@ class SessionDriver:
 
     def _acknowledge_agents(self, actor, answers):
         self._prune_background()
+        expected = actor.expected or ()
+        parked = self.parked_agents.get(actor.identity)
+        if answers and parked is not None and parked.revision == actor.receipt_revision:
+            del self.parked_agents[actor.identity]
+            actor.agent_offers.update(parked.offers)
+            expected = parked.directed
         newly_bound = set()
         for tool_id in answers.keys() & actor.agent_offers.keys():
             offer = actor.agent_offers[tool_id]
@@ -2459,7 +2549,7 @@ class SessionDriver:
                     offer.claimed = None
                 newly_bound.add(hint)
         # 同一父轮可以同时发出启动与追加消息。收到启动回执才有可核对的收件人。
-        for block in actor.expected or ():
+        for block in expected:
             if block["type"] != "tool_use" or block["name"] != "SendMessage" or block["id"] not in answers:
                 continue
             arguments = block.get("input")
@@ -2503,6 +2593,12 @@ class SessionDriver:
                     for offer in actor.agent_offers.values()
                     if not offer.receipt_received and offer.prompt in prompts
                 )
+        for key, parked in self.parked_agents.items():
+            if key[:5] != identity:
+                continue
+            offers = [offer for offer in parked.offers.values() if offer.prompt in prompts and not offer.receipt_received]
+            if offers and self.checkpoints.waiting_revision(key, parked.revision):
+                matching.extend(offers)
         # CLI 有时在后台首轮多附一个 LF。这种匹配必须等原工具的启动回执核对子 ID。
         if not matching:
             raise SubagentBindingError("子代理缺少原父轮的派工")
@@ -2520,16 +2616,16 @@ class SessionDriver:
             raise SubagentBindingError("子代理需要同一会话中唯一待交接的 Agent 工具")
         (offer,) = matching
         # 流还可能给出同提示兄弟。只在原模型已封闭该组时按唯一完整提示认领。
-        with offer.parent.changed:
-            if not offer.parent.step.stopped:
-                return None
-            if offer.parent.step.reason != "tool_use":
-                raise SubagentBindingError("父轮没有完成该工具组")
+        if offer.parent is not None:
+            with offer.parent.changed:
+                if not offer.parent.step.stopped:
+                    return None
+                if offer.parent.step.reason != "tool_use":
+                    raise SubagentBindingError("父轮没有完成该工具组")
         offer.claimed = hint
         return offer
 
-    @staticmethod
-    def _valid_agent(offer, hint, messages):
+    def _valid_agent(self, offer, hint, messages):
         if offer.conflicted or time.monotonic() >= offer.until or not messages <= offer.messages:
             return False
         parent = offer.parent
@@ -2543,7 +2639,11 @@ class SessionDriver:
                     or parent.completed_normally
                 )
             )
-        return parent is not None and not parent.dead.is_set()
+        if parent is not None:
+            return not parent.dead.is_set()
+        return offer.parked_revision is not None and self.checkpoints.waiting_revision(
+            offer.parent_identity, offer.parked_revision,
+        )
 
     def _eligible(self, ticket, ordinary_room):
         key, offer = ticket.actor_key, ticket.offer
@@ -2606,18 +2706,6 @@ class SessionDriver:
             return 2
         return int(len(ticket.actor_key) == 6 and not ticket.agent_summary)
 
-    def _blocked_dependency(self, ticket):
-        # 多棵树也可能合占所有物理位；每个等待子轮单独计算自身深度会漏掉这种互等。
-        candidates = list(self.waiters)
-        if ticket not in candidates:
-            candidates.append(ticket)
-        parents = set()
-        for candidate in candidates:
-            offer = candidate.offer
-            if offer is not None:
-                parents.update(offer.waiting_ancestors())
-        return all(actor in parents for actor in self.sessions.values())
-
     def prepare(self, reservation, raw, *, cancel_event=None):
         """只预留身份和物理容量，收到 send 才启动。@param reservation 身份。@param raw 正文。
         @param cancel_event 准备连接断开信号。@return 可单次提交的预留。
@@ -2630,7 +2718,7 @@ class SessionDriver:
         )
         input_format = reservation.get("input_format")
         is_native = native_input(body, input_format)
-        web_search = WebSearch.from_request(body) if self.direct_mode else None
+        web_search = WebSearch.from_request(body) if self.direct_mode and len(body["messages"]) == 1 else None
         if web_search is not None:
             if reservation["continuation_only"] or not reservation.get("receipt_fork_session_protocol"):
                 raise InputRejection("unsupported_parameter")
@@ -2718,14 +2806,23 @@ class SessionDriver:
                       and (native_history_allowed or is_native and input_format == "claude_code"))
         public_history = can_import and not reservation["continuation_only"]
         history_branch = bool(returned and not side_query and public_history)
+        install_revision = None
         if reservation.get("receipt_generation") is not None and not side_query:
-            actor_key = self._take_install_receipt(reservation, actor_key, messages, receipt_prefix, returned, input_format)
-        if returned and not side_query and can_import:
+            actor_key, install_revision = self._take_install_receipt(
+                reservation, actor_key, messages, receipt_prefix, returned, input_format, allow_rewrite=can_import and is_native,
+            )
+        if returned and not side_query and can_import and install_revision is None:
             receipt_question = history_branch or (not reservation["continuation_only"]
                                                    and _receipt_question(messages[offered + 1:]))
+            receipt_ids = [b["tool_use_id"] for b in returned]
             receipt_group = self.checkpoints.agent_tool(
-                session_scope, receipt_prefix, [b["tool_use_id"] for b in returned], fork=receipt_question,
+                session_scope, receipt_prefix, receipt_ids, fork=receipt_question,
             )
+            if (receipt_group is None and is_native and reservation["continuation_only"]
+                    and reservation.get("receipt_generation") is None):
+                original_group = self.checkpoints.agent_tool(session_scope, receipt_prefix, receipt_ids, fork=True)
+                if self._rewritten_receipt(messages, receipt_prefix, original_group, input_format):
+                    raise InputRejection("tool_history_changed")
             if receipt_group is not None:
                 actor_key = receipt_group[0]
                 consumed = self.checkpoints.consumed_recovery(actor_key, receipt_group[2])
@@ -2747,7 +2844,7 @@ class SessionDriver:
                             # 已中断的生成保留原回执消费记录，独立历史须由网关另取分支认领。
                             if not history_branch:
                                 raise InputRejection("tool_history_changed")
-        if returned and fork_allowed and not side_query and receipt_group is None:
+        if returned and fork_allowed and not side_query and receipt_group is None and install_revision is None:
             # 有后续工具调用的分支沿当前回执所证明的历史定位自己的账号工作区。
             for index in range(offered - 1, 0, -1):
                 if messages[index - 1]["role"] != "assistant" or not _fork_instruction(messages[index]):
@@ -2927,8 +3024,13 @@ class SessionDriver:
                     actor.changed.release()
             if checkpoint is not None:
                 branch, previous, expected, prior_request, revision, native_checkpoint = checkpoint
+                if install_revision is not None and install_revision != revision:
+                    raise InputRejection("unrecoverable_tool")
+                rewritten = install_revision is not None
                 try:
-                    answers = tool_receipts(messages, previous, expected, input_format=input_format, checkpoint=True,
+                    # 安装交接仍消费原修订。仅用已在两代之间核对过的前缀改写建立本轮恢复。
+                    answers = tool_receipts(messages, receipt_prefix if rewritten else previous, expected,
+                                            input_format=input_format, checkpoint=True, calls_only=rewritten,
                                             prefix_digest=receipt_prefix)
                 except ValueError:
                     if can_import and prior_request is None:
@@ -3003,7 +3105,14 @@ class SessionDriver:
         fork_actor = actor_key != session_scope or web_search is not None
         needs_offer = agent_hint is not None and not side_query and not fork_actor
         notices = _completed_children(messages) if is_native and not side_query else {}
+        opening_history = None
+        if cold is not None and cold.native_cc and not side_query:
+            opening = next(row for row in messages if row["role"] != "system")
+            opening_history = history if len(messages) == 1 else history_digest([opening])
         with self.lock:
+            parent = self.sessions.get(fork_origin[0]) if history_branch and fork_origin is not None else None
+            replaces_receipt = (opening_history is not None and parent is not None and parent.opening_history is not None
+                                and opening_history != parent.opening_history)
             # 子任务已归还时先释放其终结工具占用的位置，父通知本身可能正等这个位置。
             self._release_parked(actor_key, None, notices)
             if agent_hint is not None and not side_query:
@@ -3040,10 +3149,10 @@ class SessionDriver:
                 fork_actor = True
             offer = None
             ticket = _Waiting(actor_key, agent_summary=side_query, classifier=classifier, recovering=checkpoint is not None,
-                              fork=fork_actor, fork_origin=fork_origin,
+                              fork=fork_actor, fork_origin=fork_origin, replaces_receipt=replaces_receipt,
                               search_query=web_search.query if web_search is not None else None,
                               pressure_reclaim_secs=reservation.get("pressure_reclaim_secs", _PRESSURE_PARK_SECONDS))
-            handoff_limit = time.monotonic() + _AGENT_HANDOFF_SECONDS
+            capacity_deadline = None
             reported_room_wait = None
             try:
                 while True:
@@ -3076,20 +3185,9 @@ class SessionDriver:
                     if offer is not None:
                         if not self._valid_agent(offer, agent_hint, extras):
                             raise SubagentBindingError("子代理所属原轮已结束或取消")
-                        physical_limit = self.ordinary_limit if self.unlimited_memory else capacity.limit
-                        if (
-                            capacity.in_use >= physical_limit
-                            and not offer.asynchronous
-                            and self._blocked_dependency(ticket)
-                        ):
-                            left = handoff_limit - time.monotonic()
-                            if left <= 0:
-                                raise SubagentCapacityError(
-                                    "同步子代理所在父链已占满物理容量"
-                                )
-                            timeout = min(timeout, left)
                         # 回执状态在原 actor 锁下推进，短轮询避免反向持有两个锁。
-                        timeout = min(timeout, 0.05)
+                        if offer.parent is not None:
+                            timeout = min(timeout, 0.05)
                     if capacity.limit == 0:
                         raise TimeoutError("当前账号没有可用的交互进程额度")
                     ordinary_limit = self.ordinary_limit if capacity.ordinary is None else capacity.ordinary
@@ -3159,6 +3257,7 @@ class SessionDriver:
                         actor.room_lease = node_lease
                         actor.classifier = classifier
                         actor.cold_history = cold
+                        actor.opening_history = opening_history
                         actor.web_search = web_search
                         actor.recovery_history = recovery_history
                         if fork_actor or classifier:
@@ -3168,6 +3267,7 @@ class SessionDriver:
                                 (fork_origin is not None or classifier or web_search is not None) and not ordinary_room
                             )
                             actor.fork_origin = fork_origin
+                            actor.replaces_receipt = replaces_receipt
                             actor.fork_results = fork_results
                         actor.signed_tool_models = signed_tool_models
                         if checkpoint is not None:
@@ -3190,6 +3290,15 @@ class SessionDriver:
                         )
                         actor.claim = handle
                         return handle
+                    if agent_hint is not None and not side_query and (offer is not None or not needs_offer or ticket.recovering):
+                        if capacity_deadline is None:
+                            wait_for_room = min(_AGENT_CAPACITY_WAIT_SECONDS, deadline - time.time()
+                                                - _AGENT_CAPACITY_REPLY_SECONDS)
+                            capacity_deadline = time.monotonic() + wait_for_room
+                        capacity_left = capacity_deadline - time.monotonic()
+                        if capacity_left <= 0:
+                            raise SubagentCapacityError("子代理等候交互进程名额超时")
+                        timeout = min(timeout, capacity_left)
                     if ticket not in self.waiters:
                         dependency = self._waiter_dependency(ticket)
                         reserved = {kind for item in self.waiters if (kind := self._waiter_dependency(item))}
@@ -3220,6 +3329,7 @@ class SessionDriver:
         with self.lock:
             self.closed = True
             self.background_agents.clear()
+            self.parked_agents.clear()
             actors = list(self.sessions.values())
             self.lock.notify_all()
         for actor in actors:

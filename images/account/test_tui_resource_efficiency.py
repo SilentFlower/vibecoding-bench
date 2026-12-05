@@ -126,6 +126,7 @@ class ResourceEfficiencyTests(TestCase):
                                 handed_back=False, classifier=False, dead=Event(), retired=Event(), worker=object())
         direct = actor.direct = DirectModel(actor)
         handle = _Reserved.__new__(_Reserved)
+        handle.kind = "continuation"
         handle.actor, handle.completed, handle.sent = actor, True, True
         handle.raw, handle.account_token, handle.reservation = b"large-original-body", "token", {}
         actor.claim = handle
