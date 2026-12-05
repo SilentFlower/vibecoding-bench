@@ -115,7 +115,7 @@ def summary(runtime, row: dict) -> dict:
         native_preparation=None,native_kernel=None,native_kernels=None,cli_versions=[],criu=None,
         platform_release=runtime.release_id,content_capture=capture(runtime,row),busy=False)
     state = 'unprepared' if initial_preparation else 'sleeping' if row['state'] == 'stopped' else 'unknown'
-    result['agy_runtime']={'version':'1.5.9','source_sha256':SOURCE_SHA256,'state':state}
+    result['agy_runtime']={'state':state}
     result['agy_effective_kernel'] = effective_kernel(runtime, row)
     criu_observation = None
     if result['role_status'].get('sender')=='running':
@@ -139,8 +139,10 @@ def summary(runtime, row: dict) -> dict:
                 if loaded is not None:
                     result['agy_runtime']['loaded_kernel'] = kernel_id(loaded)
                     agy = configuration.get('agy') or {}
-                    source = agy.get('source_sha256')
-                    if loaded == agy.get('module_root') and isinstance(source, str) and source in NATIVE_SOURCES:
+                    source = observed.get('source_sha256')
+                    if source is None and loaded == agy.get('module_root'):
+                        source = agy.get('source_sha256')
+                    if isinstance(source, str) and source in NATIVE_SOURCES:
                         result['agy_runtime'].update(version=NATIVE_SOURCES[source][0], source_sha256=source)
                 if value['agy'].get('state') in ('unknown','reconcile'):
                     result['state']='reconcile'
@@ -277,7 +279,7 @@ def transport(runtime, gateway_id: int, *, wake: bool = True, system_maintenance
                 'vibebench.isolation-version':str(ISOLATION_VERSION)}.items()):
             raise ValueError('AGY账号镜像身份或批次不一致')
         desired = sender_config(configuration,json.loads(row['fingerprint_json']),labels)
-        current_kernel = selection(runtime, row, release=release)
+        current_kernel = selection(runtime, row)
         metadata = None
         if selected_kernel is not None:
             metadata = candidate_receipt(runtime._root(row), selected_kernel, verify=True)

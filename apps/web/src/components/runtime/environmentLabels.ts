@@ -25,6 +25,11 @@ export function requestBackendLabel(backend: RuntimeEnvironment['request_backend
   return '未观测';
 }
 
+/** 显示发送器实际报告的反重力版本。@param runtime 当前代次的运行观测。@return 版本或未观测。 */
+export function agyVersionLabel(runtime: RuntimeEnvironment['agy_runtime']): string {
+  return runtime?.loaded_kernel === undefined ? '未观测' : runtime.version || '未观测';
+}
+
 /** 既有运行时状态的中文含义。 */
 export const criuStates:Record<string,string> = {disabled: '已关闭', not_installed: '镜像待升级', requires_rebuild: '待应用',
   preparing: '模板准备中', waiting: '等待准备模板', ready: '模板已就绪', unavailable: '当前使用普通启动', unknown: '状态待核对'};

@@ -52,7 +52,7 @@ export interface NativePreparationSnapshot {
 /** 环境列表的真实公开投影，所有身份继续由服务端解释。 */
 export interface RuntimeEnvironment {
   platform?: 'claude_code' | 'antigravity';
-  agy_runtime?: { version: string; source_sha256: string; state: string; workers?: number; active?: number;
+  agy_runtime?: { version?: string; source_sha256?: string; state: string; workers?: number; active?: number;
     idle_workers?: number; idle_pid?: number | null; warming_workers?: number; preparation_reason?: string | null;
     tool_waiting?: number; max_workers?: number; image_bytes?: number; image_decode_calls?: number;
     controller?: { Rss?: number; Pss?: number; USS?: number }; processes?: unknown[]; loaded_kernel?: string | null };

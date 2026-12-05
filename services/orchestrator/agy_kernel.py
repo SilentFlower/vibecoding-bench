@@ -225,8 +225,8 @@ def configured_paths(agy: dict, identifier: str | None, metadata: dict | None, l
     return result
 
 
-def selection(runtime, row: dict, *, release: str | None = None) -> str | None:
-    """读取持久配置，更新到另一平台批次时采用内置版本。@param runtime 运行时。@param row 环境记录。@param release 目标镜像批次。@return 所选候选摘要。"""
+def selection(runtime, row: dict) -> str | None:
+    """读取账号环境已保存的内核选择。@param runtime 运行时。@param row 环境记录。@return 所选候选摘要。"""
     try:
         config = runtime.read_sender_configuration(row)
     except FileNotFoundError:
@@ -240,9 +240,8 @@ def selection(runtime, row: dict, *, release: str | None = None) -> str | None:
             raise ValueError('启动内核配置需要核对')
         if saved['account_id'] != row['gateway_account_id'] or saved['generation'] != row['generation']:
             return None
-        return kernel_id(saved['module_root']) if saved.get('release') == (release or configured_release(runtime)) else None
-    if release is not None and config.get('binding', {}).get('release_id') != release:
-        return None
+        # 选中的制品属于账号环境，目标镜像的能力在重建时单独核对。
+        return kernel_id(saved['module_root'])
     options = config.get('agy')
     if not isinstance(options, dict):
         raise ValueError('发送器的反重力内核配置缺失')
@@ -417,6 +416,16 @@ def candidate_receipt(root: Path, identifier: str, *, verify: bool = False) -> d
 def verify_candidate(root: Path, identifier: str) -> None:
     """校验选中候选的实际字节。@param root 环境根。@param identifier 候选摘要。@return 无。"""
     candidate_receipt(root, identifier, verify=True)
+
+
+def verify_rebuild_kernel(runtime, row: dict, image_reference: str) -> None:
+    """在停止旧角色前核对目标镜像与已选内核。@param runtime 所属运行时。@param row 环境记录。@param image_reference 目标镜像。@return 无。"""
+    # 按移除旧发送器后的状态读选择，兼容只剩角色记录的历史重建。
+    identifier = selection(runtime, {**row, 'sender_container_id': None})
+    if identifier is not None:
+        metadata = candidate_receipt(runtime._root(row), identifier, verify=True)
+        labels = runtime.client.images.get(image_reference).attrs['Config'].get('Labels') or {}
+        configured_paths({}, identifier, metadata, labels)
 
 
 def _probe_running(sender, options: dict) -> None:

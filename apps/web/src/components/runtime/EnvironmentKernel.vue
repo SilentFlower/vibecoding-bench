@@ -3,7 +3,7 @@ import { computed, onMounted, ref, watch } from 'vue';
 import { Button } from '../ui/button';
 import { ChoiceSelect, type ChoiceOption } from '../ui/controls';
 import { agyToolContinuationLabels, runtimeRequest, type AgyKernelCatalog, type AgyToolContinuationPolicy, type RuntimeEnvironment } from './runtimeApi';
-import { requestBackendLabel, tuiRuntimeLabel } from './environmentLabels';
+import { agyVersionLabel, requestBackendLabel, tuiRuntimeLabel } from './environmentLabels';
 import EnvironmentBasics from './EnvironmentBasics.vue';
 
 /** 读取内核的实际运行状态，并按同一环境代次切换已登记的反重力候选。 */
@@ -133,7 +133,7 @@ const observation = computed(() => props.environment.native_preparation?.version
 <template>
   <section class="environment-kernel">
     <template v-if="environment.platform === 'antigravity'">
-      <div class="kernel-version"><strong>Antigravity {{ environment.agy_runtime?.version || '1.5.9' }}</strong><span>{{ states[environment.agy_runtime?.state ?? 'unknown'] || '运行状态待核对' }}</span></div>
+      <div class="kernel-version"><strong>Antigravity {{ agyVersionLabel(environment.agy_runtime) }}</strong><span>{{ states[environment.agy_runtime?.state ?? 'unknown'] || '运行状态待核对' }}</span></div>
       <div class="workspace-properties">
         <div class="kv"><span>当前已加载</span><strong>{{ loaded === undefined ? '等待进程报告' : loaded?.slice(0, 12) || '平台内置' }}</strong></div>
         <div class="kv"><span>运行进程 / 上限</span><strong>{{ environment.agy_runtime?.workers ?? '未观测' }} / {{ environment.agy_runtime?.max_workers ?? '未观测' }}</strong></div>
@@ -158,7 +158,7 @@ const observation = computed(() => props.environment.native_preparation?.version
       <p v-if="toolError" role="alert" class="runtime-error">{{ toolError }}</p>
       <p v-else-if="toolPolicy && !toolPolicy.supported">当前发送器或请求内核暂不支持历史续轮。</p>
       <p v-else-if="toolPolicy">保存后对新派发的请求生效。</p>
-      <details class="runtime-technical"><summary>固定原版身份</summary><code>{{ environment.agy_runtime?.source_sha256 || '未提供' }}</code></details>
+      <details class="runtime-technical"><summary>固定原版身份</summary><code>{{ (loaded !== undefined && environment.agy_runtime?.source_sha256) || '未提供' }}</code></details>
     </template>
     <template v-else>
       <div class="kernel-version">

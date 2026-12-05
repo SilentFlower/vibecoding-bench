@@ -276,8 +276,7 @@ class AgyEnvironmentTests(unittest.TestCase):
         self.assertEqual(activate(self.runtime, first, change, sender)['kernel'], candidate)
         self.assertEqual(sender.exec_run.call_args.kwargs['user'], '1001:1001')
         self.assertEqual(self.runtime.read_sender_configuration(first)['agy']['work_root'], work_root(candidate))
-        self.assertEqual(selection(self.runtime, first, release='original'), candidate)
-        self.assertIsNone(selection(self.runtime, first, release='new-platform'))
+        self.assertEqual(selection(self.runtime, first), candidate)
         self.assertIsNone(selection(self.runtime, second))
         with self.assertRaisesRegex(ValueError, '内核已变化'):
             activate(self.runtime, first, change, sender)

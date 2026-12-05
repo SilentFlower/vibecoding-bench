@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import io
+import json
 import os
 import sqlite3
 import tarfile
@@ -32,6 +33,7 @@ from agy_kernel_selection import reconcile
 from cluster_ssh import NodeSshError
 from database_migrations import apply_migrations
 from runtime_files import atomic_json
+from system_updates import EnvironmentUpdate, rollout_account
 
 
 class AgyKernelSelectionTests(unittest.TestCase):
@@ -225,6 +227,98 @@ class AgyKernelSelectionTests(unittest.TestCase):
         self.assertEqual('agy_tui', binding['agy_request_backend'])
         self.assertEqual(1, binding['generation'])
         self.assert_preset(17, '1.5.20-v2')
+
+    def test_new_release_first_wake_preserves_existing_and_cold_choices(self) -> None:
+        """跨批次首次启动沿用已有发送器和未首启账号的各自选择。@return 无。"""
+        self.apply(17, '1.5.20-v2')
+        self.attach_configuration(17)
+        self.apply(18, '1.5.20-v1')
+        register(self.runtime, 19)
+        target_release = 'synthetic-agy-next'
+        target_image = SimpleNamespace(attrs={'Config': {'Labels': {
+            **self.labels, 'vibebench.release': target_release}}})
+        target_docker = Mock()
+        target_docker.images.get.return_value = target_image
+
+        def configuration(_method, path):
+            return {'account_id': int(path.split('/')[-2]), 'platform': 'antigravity', 'auth_type': 'oauth',
+                'status': 'active', 'credential_state': {'phase': 'ready'},
+                'proxy_url': 'http://127.0.0.1:9', 'concurrency': 1}
+
+        def create(runtime, environment, account, _name, _write):
+            runtime._update(environment, generation=environment['generation'] + 1)
+            runtime._write_sender_config(environment, {'binding': {
+                'account_id': account['cc2api_account_id'], 'environment_id': environment['environment_id'],
+                'generation': environment['generation'], 'release_id': target_release},
+                'agy': account['agy_sender']})
+
+        with patch.object(self.runtime, 'release_id', target_release), \
+                patch.object(self.runtime, 'client', target_docker), \
+                patch.object(self.runtime.gateway, '_request', side_effect=configuration), \
+                patch.object(self.runtime, '_make_room'), patch.object(self.runtime, '_wait_network'), \
+                patch.object(self.runtime, '_sender_active', return_value=0), \
+                patch('agy_environment.create_environment', side_effect=create):
+            for account, preset, backend in ((17, '1.5.20-v2', 'agy_tui'), (18, '1.5.20-v1', None), (19, '1.5.9', None)):
+                with self.subTest(account=account, preset=preset):
+                    binding = transport(self.runtime, account)
+                    self.assertEqual(target_release, binding['release_id'])
+                    self.assertEqual(backend, binding.get('agy_request_backend'))
+                    row = self.client.get('/api/environments', params={'agy_accounts': account}).json()[0]
+                    self.assertEqual(PRESET_KERNELS[preset], row['agy_kernel']['current']['kernel'])
+                    self.assertEqual(preset, row['agy_kernel']['current']['preset'])
+
+    def test_insufficient_target_image_leaves_the_original_sender_running(self) -> None:
+        """缺少已选 V2 能力的镜像在旧角色拆除前退出。@return 无。"""
+        self.apply(17, '1.5.20-v2')
+        self.attach_configuration(17)
+        row = self.rows[17]
+        self.runtime._update(row, state='ready', container_id='old-cli',
+            network_container_id='old-network', sender_container_id='old-sender')
+        body = EnvironmentUpdate(operation_id='update', epoch='update-epoch', environment_id=row['environment_id'],
+            generation=row['generation'], action='rollout')
+        origin = {'image_id': 'sha256:' + 'a' * 64}
+        target = 'sha256:' + 'b' * 64
+        record = {'target_image_id': target, 'environments': {row['environment_id']: {
+            'generation': row['generation'], 'account_id': None, 'gateway_account_id': 17, 'origin': origin,
+            'roles': {'cli': 'old-cli', 'network': 'old-network', 'sender': 'old-sender'}}}}
+        target_docker = Mock()
+        target_docker.images.get.return_value = SimpleNamespace(attrs={'Config': {'Labels': {
+            **self.labels, CANDIDATE_LABEL: 'agy'}}})
+        configuration = {'work_enabled': True, 'status': 'active', 'credential_state': {'phase': 'ready'}}
+        with patch.object(self.runtime, 'client', target_docker), \
+                patch.object(self.runtime.gateway, '_request', return_value=configuration), \
+                patch('system_updates._rollout_lease', return_value=nullcontext()), \
+                patch('system_updates.image_origin', return_value=origin), \
+                patch('system_updates.sender_install_busy', return_value=False), \
+                patch('system_updates.partial_restore_ready'), patch.object(self.runtime, '_stop_environment') as stop:
+            with self.assertRaisesRegex(ValueError, '未声明所选 1.5.20 内核能力'):
+                rollout_account(self.runtime, body, record)
+        stop.assert_not_called()
+        current = lookup_environment(self.runtime, row['environment_id'])
+        self.assertEqual(('old-sender', 'ready', row['generation']),
+            (current['sender_container_id'], current['state'], current['generation']))
+        self.assertEqual(PRESET_KERNELS['1.5.20-v2'], selection(self.runtime, current))
+
+    def test_configured_v2_is_distinct_from_an_unobserved_running_version(self) -> None:
+        """发送器还未报告时，保留已选 V2 并显示运行版本待观测。@return 无。"""
+        self.apply(17, '1.5.20-v2')
+        self.attach_configuration(17)
+        row = self.client.get('/api/environments', params={'agy_accounts': 17}).json()[0]
+        self.assertEqual('1.5.20-v2', row['agy_kernel']['current']['preset'])
+        self.assertIsNone(row['agy_runtime'].get('version'))
+        self.assertIsNone(row['agy_runtime'].get('source_sha256'))
+        self.assertNotIn('loaded_kernel', row['agy_runtime'])
+        stored = self.runtime.read_sender_configuration(self.rows[17])
+        stored['binding'].update(endpoint='http://127.0.0.1:9', secret='synthetic')
+        self.runtime._write_sender_config(self.rows[17], stored)
+        status = {'environment_id': row['environment_id'], 'generation': row['generation'], 'active': 0,
+            'agy': {'state': 'ready', 'module_root': stored['agy']['module_root'], 'source_sha256': CANDIDATE_SHA256}}
+        with patch.object(self.runtime, 'role_status', return_value={'sender': 'running'}), \
+                patch('agy_environment.build_opener') as opener:
+            opener.return_value.open.return_value.__enter__.return_value.read.return_value = json.dumps(status).encode()
+            row = self.client.get('/api/environments', params={'agy_accounts': 17}).json()[0]
+        self.assertEqual('1.5.20', row['agy_runtime']['version'])
+        self.assertEqual(PRESET_KERNELS['1.5.20-v2'], row['agy_runtime']['loaded_kernel'])
 
     def test_active_generation_and_sender_tool_wait_reconcile(self) -> None:
         """原请求和工具等待分别阻止切换，后台排空后自动提交。@return 无。"""

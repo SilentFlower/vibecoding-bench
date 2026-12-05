@@ -653,6 +653,7 @@ def _rollout_lease(runtime, gateway_id: int | None, owner: str, *, install_scope
 def rollout_account(runtime, body: EnvironmentUpdate, record: dict) -> str:
     """以原身份与账号排他许可重建一个本机环境。@param runtime 当前运行时。@param body 冻结的环境范围。@param record 宿主授权。@return 单账号状态。"""
     from agy_environment import lookup_environment, stop_environment as stop_agy_environment, transport as agy_transport
+    from agy_kernel import verify_rebuild_kernel
 
     entry = record['environments'].get(body.environment_id)
     if not entry or entry['generation'] != body.generation:
@@ -731,6 +732,8 @@ def rollout_account(runtime, body: EnvironmentUpdate, record: dict) -> str:
             if not finished:
                 partial_restore_ready(runtime, row, binding, [entry['origin']['image_id'], target_image],
                     lease_proof=proof, rolling=True, system_install=stop_tui)
+                if agy:
+                    verify_rebuild_kernel(runtime, agy, target_image)
                 if gateway_id is not None and not agy:
                     validate_records(runtime._root(row), gateway_id)
                 resources = None if attempt or keep_stopped else read_resources(runtime, row)
@@ -1018,12 +1021,19 @@ def system_updates_router(runtime_provider) -> APIRouter:
                     raise HTTPException(409, '部分角色恢复证据尚未完整核验') from error
             if body.action != 'inspect':
                 from agy_environment import lookup_environment, stop_environment as stop_agy_environment, transport as agy_transport
+                from agy_kernel import verify_rebuild_kernel
                 agy=lookup_environment(runtime,row['environment_id'])
                 if account and dict(account).get('cc2api_account_id'):
                     validate_records(runtime._root(row), account['cc2api_account_id'])
                 # 历史回退先由新解析器收口角色；retire 保留账号行及 HOME，随后由旧生命周期重建。
                 remove=body.action in ('rebuild', 'restore', 'retire')
                 if agy:
+                    if body.action in ('rebuild', 'restore'):
+                        try:
+                            verify_rebuild_kernel(runtime, agy, runtime.image)
+                        except (OSError, ValueError, DockerException) as error:
+                            detail = str(error) if isinstance(error, ValueError) else '账号环境的内核配套需要核对'
+                            raise HTTPException(409, detail) from error
                     stop_agy_environment(runtime,row,remove=remove)
                 else:
                     runtime._stop_environment(row, remove=remove)
