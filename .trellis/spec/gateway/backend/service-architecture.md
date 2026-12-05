@@ -2242,7 +2242,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 
 - 账号管理页提供一个客户端系统提示词选择，默认独立系统段。同形体、GIF 和安全选项独立保存。网关按实际选中的 AGY 账号冻结设置。`POST /v1/messages` 和 Gemini 的 `generateContent`、`streamGenerateContent` 共用 `system_reminder_target`。非空系统文本选择首条有内容且无 `functionResponse` 的用户消息。Gemini 的默认用户角色只在私有发送副本的目标消息上补齐。策略索引由网关产生。
 - 原生入口以换行合并系统文本，先执行现有 `transform_system`，再按可选索引追加一个 `<system-reminder>` 文本块。此时独立系统段使用 `REMINDER_SYSTEM_INSTRUCTION`。字符映射只处理原系统文本。标签、固定英文指令和已有消息逐字保留。
-- V1 的忽略覆盖匹配 Messages 和 Gemini 原生入口。网关保留用于识别工具回执的原历史，实际发送副本移除 `systemInstruction` 及转换时合入对话的系统角色文本。适配器可以回报 `cortex_native_default` 或空的 `cortex_custom_system`。忽略动作的回执要求系统文本长度为零。现有 V2 发送器在模型派发前拒绝忽略动作的 `x-v3-agy-native-defaults`。
+- V1、V2 的忽略策略适用于 Messages 和 Gemini。网关保留用于识别工具回执的原历史，实际发送副本移除 `systemInstruction` 及转换时合入对话的系统角色文本。V2 发送器从受信私有头 `x-v3-agy-native-defaults: 1` 恢复忽略标记。同形体关闭时仍保留版本 `1` 的策略信封，供监督器回报 `cortex_native_default`。忽略动作要求客户端系统文本及替换计数都为零，网关兼容旧适配器的空 `cortex_custom_system` 回执。
 - `REMINDER_SYSTEM_INSTRUCTION` 为 `Use the provided context to answer the user's request. When working on multi-step tasks or calling tools, briefly share your progress and explain what you are doing and why. For strict-format requests such as JSON-only output, or auxiliary tasks such as compaction, summaries, titles, and classification, return only the requested output.`
 - 领取和历史续轮依据投影前正文及原有工具签名、调用 ID 和结果定位。仍等待回填的 V2 `ToolTurn` 冻结实际派发策略。新生成采用当前账号值。同一 HTTP 的认证恢复复用冻结策略和发送投影。开启位置或同形体时，网关先核对实际落点和转换回执再交付源帧。
 - 已绑定的 Gemini 会话请求提醒时，旧 V2 可能在注册前拒绝改变原 Agent 系统段。网关只采纳同账号、环境代次及尝试的 `agy_tui_system_prompt_session_changed`，并核对 V2 来源和适配摘要。该情况下可在原截止内向同绑定试用一次独立系统段，由原生端核对原摘要后接续。请求记录按成功尝试的实收回执标记 `cortex_custom_system`。
@@ -2251,11 +2251,11 @@ transport.submit(prepared, body, ttfb_timeout).await
 
 | 条件 | 结果 |
 | --- | --- |
-| 省略位置字段或保存关闭 | 私有信封省略索引。两个策略均关闭时省略策略扩展 |
+| 独立系统段且同形体关闭 | 私有信封省略策略扩展 |
 | 系统文本为空或缺少普通用户内容 | 沿独立系统段，保留同形体开关语义 |
 | 当前账号不支持提交的动作，或更新字段类型无效 | 管理请求受控拒绝 |
 | 私有索引畸形、越界或指向工具结果 | 原生组装前拒绝 |
-| V2 发送器收到 `x-v3-agy-native-defaults` | 在模型派发前拒绝，当前公开入口返回 HTTP 503 |
+| V2 发送器收到 `x-v3-agy-native-defaults: 1` | 沿原有私有信封提交原厂默认系统段，保留空系统词回执 |
 | 运行组件缺少位置策略支持或回执不符 | 受控失败，公开响应不交付未经验证的源帧 |
 
 ### 5. Scenarios and Examples
@@ -2272,6 +2272,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 - 候选镜像同一用例使用 `--image <账号镜像> --installed-adapter --control-image <控制镜像> --system-reminder`。账号容器使用内置适配器、发送器和运行文件。网关取自同批控制镜像，验收报告记录两个镜像 ID。默认挂载源码的结果单独记录。
 - `verify_agy_gemini.py` 覆盖两个账号的私有快照、首次冻结及认证恢复。Python 单测覆盖已存在提醒、工具历史、非法索引及快照读回。
 - `gemini_reminder_targets_content_and_normalizes_only_the_wire_copy` 验证默认角色、内容选择、工具混排及发送副本。隔离回环经固定 V1 和 V2 核对 Gemini 普通及流式出站，验收提醒恰好一次、同形体只处理系统词、V2 旧 SID 冷热续接每次只投递一次，以及原工具策略和回填重读。
+- 固定 V2 的隔离回环覆盖两个入口的普通及流式请求和同形体两种状态。`ignore` 时核对模型实收的原厂默认系统段、未进入实收正文的客户端系统词和零长度回执。工具等待期间修改账号设置后，原回填沿已冻结的策略交付一次。
 
 ## Scenario: 反重力工具续轮与开流失败边界
 
