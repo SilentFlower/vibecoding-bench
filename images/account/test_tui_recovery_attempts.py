@@ -42,7 +42,7 @@ class RecoveryAttemptTests(TestCase):
             self.assertTrue(checkpoints.submit(key, revision, 'request', True, attempt_id='third'))
             self.assertTrue(checkpoints.finish_recovery(key, revision, 'third', 'request', completed=True))
             self.assertFalse(checkpoints.recovery_available(key, revision))
-            self.assertFalse(checkpoints.recovery_outcome_unknown(key, revision))
+            self.assertFalse(checkpoints.recovery_can_fork(key, revision))
             self.assertEqual(checkpoints.db.execute('SELECT state FROM receipt_recovery_attempts ORDER BY attempt').fetchall(),
                              [('failed',), ('failed',), ('complete',)])
 
@@ -80,11 +80,11 @@ class RecoveryAttemptTests(TestCase):
             reopened = ReceiptCheckpoints(folder)
             self.addCleanup(reopened.close)
             self.assertFalse(reopened.recovery_available(key, revision))
-            self.assertTrue(reopened.recovery_outcome_unknown(key, revision))
+            self.assertTrue(reopened.recovery_can_fork(key, revision))
             self.assertFalse(reopened.submit(key, revision, 'request', False,
                 recovery_preflight=True, attempt_id='duplicate'))
             reopened.offer(key, 'next-session', 'next-history', [{'id': 'new-tool'}], 3600)
-            self.assertFalse(reopened.recovery_outcome_unknown(key, revision))
+            self.assertFalse(reopened.recovery_can_fork(key, revision))
 
     def test_known_failure_survives_reopening_and_late_old_result(self):
         """失败可恢复，旧终态保持原尝试归属。@return 无。"""
@@ -101,17 +101,26 @@ class RecoveryAttemptTests(TestCase):
             self.assertFalse(reopened.finish_recovery(key, revision, 'old', 'request', completed=True))
             self.assertTrue(reopened.submit(key, revision, 'request', True, attempt_id='current'))
 
-    def test_delivered_tool_keeps_the_recovery_owned(self):
-        """新工具已流式交付时，终帧中断后仍保留已交付事实。@return 无。"""
+    def test_delivered_tool_allows_independent_history_without_reusing_recovery(self):
+        """新工具已交付后中断，独立历史与两代工具归属分离。@return 无。"""
         with TemporaryDirectory() as folder:
             checkpoints, key, revision = self.checkpoints(folder)
             self.assertTrue(checkpoints.submit(key, revision, 'request', True, attempt_id='once'))
+            self.assertFalse(checkpoints.recovery_can_fork(key, revision))
             self.assertTrue(checkpoints.finish_recovery(key, revision, 'once', 'request',
                                                        retryable=True, tool_delivered=True))
             self.assertFalse(checkpoints.recovery_available(key, revision))
-            self.assertFalse(checkpoints.recovery_outcome_unknown(key, revision))
             self.assertFalse(checkpoints.submit(key, revision, 'request', False,
                                                 recovery_preflight=True, attempt_id='duplicate'))
+            current = checkpoints.offer(key, 'next-session', 'next-history', [{'id': 'new-tool'}], 3600)
+            checkpoints.close()
+            reopened = ReceiptCheckpoints(folder)
+            self.addCleanup(reopened.close)
+            self.assertTrue(reopened.recovery_can_fork(key, revision))
+            self.assertEqual(reopened.consumed_recovery(key, revision), ('request', 128000))
+            self.assertEqual(reopened.find(key)[4], current)
+            self.assertEqual(reopened.db.execute('SELECT state FROM receipt_recovery_attempts').fetchall(),
+                             [('tool_delivered',)])
 
     def test_wrong_owner_and_old_revision_keep_current_tool_group(self):
         """错误归属无法改变当前工具组或其他尝试。@return 无。"""

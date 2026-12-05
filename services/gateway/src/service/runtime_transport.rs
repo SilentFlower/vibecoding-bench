@@ -112,6 +112,7 @@ pub(super) const TUI_SENDER_CONFIG: &str = "tui_sender_config";
 pub(super) const TUI_PREPARE_LEDGER: &str = "tui_prepare_ledger";
 pub(super) const TUI_PREPARE_BIND: &str = "tui_prepare_bind";
 pub(super) const TUI_PREPARE_EXCHANGE: &str = "tui_prepare_exchange";
+pub(super) const TUI_PREPARE_POOL_PROTOCOL: &str = "tui_prepare_pool_protocol";
 pub(super) const TUI_SEND_CLAIM: &str = "tui_send_claim";
 pub(super) const TUI_SUBMISSION_LEDGER: &str = "tui_submission_ledger";
 pub(super) const TUI_WORKSPACE_BIND: &str = "tui_workspace_bind";
@@ -2859,6 +2860,7 @@ pub(super) async fn prepare_tui(
                 TUI_PREPARE_LEDGER,
                 TUI_PREPARE_BIND,
                 TUI_PREPARE_EXCHANGE,
+                TUI_PREPARE_POOL_PROTOCOL,
                 TUI_DIRECT_UNAVAILABLE,
             ],
         );
@@ -2866,6 +2868,13 @@ pub(super) async fn prepare_tui(
             (response.status() == StatusCode::SERVICE_UNAVAILABLE).then_some("tui_prepare")
         }) {
             super::diagnostics::error_stage(stage);
+        }
+        if stage == Some(TUI_PREPARE_POOL_PROTOCOL)
+            && response.status() == StatusCode::SERVICE_UNAVAILABLE
+        {
+            return Err(AppError::TuiSenderUnavailable(
+                "V2 sender 未确认本轮上游会话协议".into(),
+            ));
         }
     }
     if let Some(error @ AppError::TuiInput { status, .. }) = response

@@ -297,7 +297,9 @@ Bash 在第 43 秒结束时跨过两次分段等待，第三次查询立即获�
 
 `receipt_recovery_attempts(actor,revision,attempt,request,state,prior_state,expires)` 保存每次恢复；`attempt` 使用本次预留 ID。`receipt_recovery_active` 唯一索引仅覆盖 `prepared/submitted/unknown`，同一 `(actor,revision)` 至多一笔活动尝试。`submit(..., recovery_preflight=True, attempt_id=...)` 条件取得准备权；`submit(..., recovered=True, attempt_id=...)` 在实际模型认领处消费单次提交权。相同准备可重复查询，实际提交只能成功一次。
 
-`finish_recovery(key,revision,attempt,request,unsubmitted=False,retryable=False,completed=False)` 只对匹配请求和仍处准备/已提交状态的记录条件写入。确定未提交的准备变为 `released` 并归还原状态；已提交且在原进程退出后确认工具交付边界允许恢复的失败变为 `failed`，对应原修订置 `recovery_ready`；成功变为 `complete`；其它保留 `unknown`。迟到旧结果不能改写终态或下一修订。到期清理沿原 `offer()`。旧库未消费组保持原入口；仅有旧消费标记且缺少尝试终态的记录保持提交未知保护。
+`finish_recovery(key,revision,attempt,request,unsubmitted=False,retryable=False,completed=False,tool_delivered=False)` 只对匹配请求和仍处准备或已提交状态的记录条件写入。成功为 `complete`。发布可执行工具后中断为 `tool_delivered` 并保留原消费记录。确定未提交的准备变为 `released` 并归还原状态。确认可恢复的失败变为 `failed`，原修订置 `recovery_ready`。其它收口为 `unknown`。迟到旧结果不能改写终态或下一修订。到期清理沿原 `offer()`。旧库未消费组保持原入口。仅有旧消费标记且缺少尝试终态的记录保持提交未知保护。
+
+`recovery_can_fork(key, revision)` 只读检查仍有效的中断尝试。原修订上存在 `prepared`、`submitted` 或 `complete` 时，按原恢复状态处理。`unknown` 只有在没有有效后续修订时才允许导入历史。`tool_delivered` 允许独立导入历史，后续工具回执仍由其自身修订承接。
 
 两版 CLI 的旁读器在会话配置目录写入 `flower-tool-progress.json`，字段为 `{pid,request,recoverable,interrupted}`。快照在业务字节交回 CLI 前更新，只在边界状态改变时落盘；新许可先清理旧快照。原始流已经闭合的客户端工具与已执行服务端工具分别归因。大参数沿完整 SSE 帧解析。293 还可由 `POST /transport/interrupted-tool` 提交 `{"request":"<上游响应 ID>"}` 主动唤醒；两版监护线程均可读取同进程、同响应的中断快照。旧 `flower-interrupted-tool.json` 仍按半截工具规则核对。最终恢复依据在原进程退场后写入原修订。
 
@@ -313,7 +315,7 @@ Bash 在第 43 秒结束时跨过两次分段等待，第三次查询立即获�
 
 ### 4. 错误处理
 
-新工具指令已开始交付且当前修订没有可信的半截中断依据时，返回 `409 outstanding_tool`。原修订的尝试仍运行、已成功或已交付可执行工具时，原恢复许可继续返回 `409 recovery_used`。发送器用 `receipt_recovery_attempts.state=tool_delivered` 记录已经发布新工具的中断。已确认失败且回执为 `recovery_ready` 时，可认领下一笔恢复。前次替代生成以 `unknown` 收口且没有运行中、已完成或已交付的新工具证据时，可由新 HTTP 请求使用完整历史登记独立执行。
+新工具指令已开始交付且当前修订没有可信的半截中断依据时，返回 `409 outstanding_tool`。原修订仍在恢复或已成功时，重复使用原恢复许可返回 `409 recovery_used`。已确认失败且回执为 `recovery_ready` 时，可认领下一笔恢复。原回复失去可读性后，符合 `recovery_can_fork` 的原样重发可另取一次完整历史执行。原轮准备返回 `409 tool_history_changed`，供网关核对本次完整历史并认领独立工作区。原修订的消费与交付记录保留。
 
 已定位待恢复的原步骤且发送器仅返回通用输入拒绝时，网关返回 `409 tool_recovery_unconfirmed`。原账本已确认发送器进程退出时，网关可用本次完整历史重新准备独立执行。发送器的具体输入错误沿用原状态与分类。
 
@@ -321,11 +323,15 @@ Bash 在第 43 秒结束时跨过两次分段等待，第三次查询立即获�
 
 同一子代理交回 Bash 结果后，客户端在大回复生成结束时继续读取 12 秒，断开 6 秒后并发重试。两条连接应收到相同的完整消息，模型投递一次。原进程和回复均已丢失时，可在同一子代理增加一次模型投递。若客户端已经交回下一组工具的结果，应从最新回复继续。
 
+例如，恢复轮发布了新工具的 `content_block_stop`，随后在公开 `message_stop` 前中断。原样重发以完整历史启动另一轮生成。直接归还原回执提交权会丢失工具已交付的事实。原修订保持 `tool_delivered`，独立轮使用自己的工作区和回执。
+
 例如，原请求为 `{"stream":true,"max_tokens":128000}`。同一回执遇到已证实的半截工具中断后，可用 `{"stream":false,"max_tokens":64000}` 接续。输出上限上调、替换工具结果或更换模型均按原摘要拒绝。需要修改模型参数时，由客户端发起下一次合法请求。
 
 ### 6. 回归
 
 `test_tui_recovery_attempts.py` 覆盖连续失败、并发准备、准备取消、未知提交、重启、旧账本、错误归属和迟到旧修订。`verify_tui_installed_direct_stock.py --case interrupted-agent-tool --interruptions 2` 核对原流断、替代也断、后续成功，7 笔模型与用量、原 Bash 一次和截断工具零次；可叠加原 `--restart-sender-on-recovery`。错误用法是清掉旧消费标记后盲目重投；正确做法是保留事实并核对独立尝试终态。
+
+`test_delivered_tool_allows_independent_history_without_reusing_recovery` 核对运行中防重、旧修订的单次提交、跨重启的 `tool_delivered` 和新修订归属。隔离真 CLI 验收在公开工具关闭帧与终帧之间截断，核对原样重发完成独立生成且保留原尝试状态。
 
 `reconnect_preserves_completed_reply_for_slow_reader` 和 `rejected_reconnect_preserves_idle_deadline` 分别核对慢读与无效订阅。用隔离公开路由验证首包前 JSON、SSE、网关重启、并发恢复、旧发送器提示和撤权。对照原消息 ID、旧工具的实际执行次数、下一轮工具结果和两次生成各自的用量记录。
 

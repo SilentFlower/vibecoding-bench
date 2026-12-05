@@ -2742,9 +2742,9 @@ class SessionDriver:
                                 # 私有响应可先于监护退场交付；先等同一次尝试完成持久收口。
                                 self.lock.wait(min(remaining(), 0.05))
                         if not self.checkpoints.recovery_available(actor_key, receipt_group[2]):
-                            if not self.checkpoints.recovery_outcome_unknown(actor_key, receipt_group[2]):
+                            if not self.checkpoints.recovery_can_fork(actor_key, receipt_group[2]):
                                 raise InputRejection("recovery_used")
-                            # 未知提交已收口，独立历史仍需网关另取一次公开请求的分支认领。
+                            # 已中断的生成保留原回执消费记录，独立历史须由网关另取分支认领。
                             if not history_branch:
                                 raise InputRejection("tool_history_changed")
         if returned and fork_allowed and not side_query and receipt_group is None:
