@@ -6,11 +6,12 @@ import os
 import re
 import select
 import signal
+import sqlite3
 import struct
 import subprocess
 import termios
 import time
-from contextlib import suppress
+from contextlib import closing, suppress
 from hashlib import sha256
 from pathlib import Path
 from threading import Event
@@ -22,7 +23,7 @@ from runtime_files import atomic_json, atomic_text
 from .contract import InputError
 from .gemini_contract import transport_body
 from .credentials import TOKEN_PATH, publish_access_document, read_private
-from .headless_search import PERMISSIONS
+from .headless_search import PERMISSIONS, _fields, _only
 from .storage import private_dir
 from . import tui_history
 from .tui_caller_tools import CallerTools, tool_definitions
@@ -39,6 +40,7 @@ CURRENT_IMAGES = True
 TRANSCRIPT = Path('.gemini/antigravity-cli/brain')
 READY = b'? for shortcuts'
 TERMINAL_STOP_SECONDS = 2
+LIVE_TEXT_POLL_SECONDS = .05
 TERMINAL_CONTROLS = re.compile(r'[\x00-\x08\x0b-\x1f\x7f]')
 ANSI = re.compile(rb'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Za-z0-9])')
 QUERIES = {
@@ -587,7 +589,7 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
             image_count=None):
     brain = home / TRANSCRIPT
     if not brain.is_dir():
-        return None, None, False
+        return None, None, False, None
     roots = [brain / resume] if resume else list(brain.iterdir())
     for root in roots:
         if not _native_id(root):
@@ -596,7 +598,7 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
         if not transcript.is_file() or not transcript.resolve().is_relative_to(home):
             continue
         user = f'<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n'
-        matched = False
+        user_step = None
         projectable = True
         answer = None
         failed_step = None
@@ -606,7 +608,7 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
             for line in stream:
                 if not line.endswith(b'\n'):
                     if cancel_receipt:
-                        return root.name, None, False
+                        return root.name, None, False, user_step
                     break
                 row = json.loads(line)
                 step = row['step_index']
@@ -623,27 +625,28 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                         projectable = False
                     continue
                 if kind == 'USER_INPUT':
-                    if matched:
+                    if user_step is not None:
                         raise InputError('agy_tui_turn_ownership_changed')
-                    matched = explicit_input and (not cancel_receipt or row['status'] == 'DONE')
-                    if matched and image_count is not None:
+                    if explicit_input and (not cancel_receipt or row['status'] == 'DONE'):
+                        user_step = step
+                    if user_step is not None and image_count is not None:
                         media = row.get('media', [])
                         if (not isinstance(media, list) or len(media) != image_count
                                 or any(not isinstance(item, dict) or not str(item.get('mime_type', '')).startswith('image/')
                                        for item in media)):
                             raise InputError('agy_tui_unverified_answer')
-                elif matched and after_planner is not None and step <= after_planner:
+                elif user_step is not None and after_planner is not None and step <= after_planner:
                     continue
                 elif cancelled_step is not None and kind != 'ERROR_MESSAGE':
                     # 原厂若在中断后继续写入业务步骤，本轮已不具备安全的热续依据。
                     raise InputError('agy_tui_turn_ownership_changed')
-                elif matched and kind == 'ERROR_MESSAGE':
+                elif user_step is not None and kind == 'ERROR_MESSAGE':
                     if (answer is not None or failed_step != step - 1
                             or row.get('source') != 'SYSTEM' or row.get('status') != 'DONE'):
                         raise InputError('agy_tui_native_error')
                     # 已归属的失败模型步骤之后可有原厂重试提示。先等待该轮的后续步骤。
                     projectable = False
-                elif matched and kind == 'PLANNER_RESPONSE' and row['status'] == 'ERROR':
+                elif user_step is not None and kind == 'PLANNER_RESPONSE' and row['status'] == 'ERROR':
                     if answer is not None or row['source'] != 'MODEL' or row.get('model') != model:
                         raise InputError('agy_tui_unverified_answer')
                     if cancel_receipt and row.get('error') == 'context canceled by user':
@@ -651,7 +654,7 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                     failed_step = step
                     usage_by_step[step] = _model_usage(row)
                     projectable = False
-                elif matched and kind == 'PLANNER_RESPONSE' and row['status'] == 'DONE':
+                elif user_step is not None and kind == 'PLANNER_RESPONSE' and row['status'] == 'DONE':
                     native_calls = row.get('tool_calls', [])
                     if (answer is not None or row['source'] != 'MODEL' or row.get('model') != model
                             or not isinstance(native_calls, list) or not native_calls and not content
@@ -668,14 +671,34 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                     if native_calls:
                         answer['native_calls'] = native_calls
                         projectable = False
-                elif matched and kind not in ('SYSTEM_MESSAGE', 'PLANNER_RESPONSE'):
+                elif user_step is not None and kind not in ('SYSTEM_MESSAGE', 'PLANNER_RESPONSE'):
                     # 额外原生步骤可能有各自的界面区块，正文归属此时由完成档案确认。
                     projectable = False
-        if matched:
+        if user_step is not None:
             if cancel_receipt:
-                return root.name, {'cancelled_step': cancelled_step} if cancelled_step is not None else None, False
-            return root.name, answer, projectable
-    return None, None, False
+                receipt = {'cancelled_step': cancelled_step} if cancelled_step is not None else None
+                return root.name, receipt, False, user_step
+            return root.name, answer, projectable, user_step
+    return None, None, False, None
+
+
+def _live_text(home, session, after_step):
+    database = home / TRANSCRIPT.parent / 'conversations' / (session + '.db')
+    try:
+        if not database.is_file() or database.resolve() != database:
+            return None
+        # 1.5.20 生成中的模型步先写入 WAL。读库失败时由原完成档案交付，不能等写锁。
+        with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
+            row = db.execute('''SELECT idx, status, step_format, step_payload FROM steps
+                WHERE idx>? AND step_type=15 AND EXISTS (SELECT 1 FROM trajectory_meta WHERE cascade_id=?)
+                ORDER BY idx DESC LIMIT 1''', (after_step, session)).fetchone()
+        # 8 是生成中，0 是原生 protobuf。先取最新步骤，避免在新步骤已结束时重读旧的活动记录。
+        if row is not None and row[1:3] == (8, 0) and isinstance(row[3], bytes):
+            # CortexStep.planner_response 的 1 号字段才是正文，思考和工具调用各有自己的字段。
+            return row[0], _only(_fields(_only(_fields(row[3]), 20)), 1).decode()
+    except (OSError, ValueError, sqlite3.Error):
+        pass
+    return None
 
 
 class Conversation:
@@ -784,8 +807,8 @@ class Conversation:
         with suppress(OSError, ValueError, KeyError, TypeError):
             while True:
                 terminal.advance(until, closing)
-                _, receipt, _ = _answer(self.home, self.resume, self.cursor, self.prompt, self.model,
-                                         after_planner=self.after_planner, cancel_receipt=True, image_count=self.input_image_count)
+                _, receipt, _, _ = _answer(self.home, self.resume, self.cursor, self.prompt, self.model,
+                                            after_planner=self.after_planner, cancel_receipt=True, image_count=self.input_image_count)
                 if receipt:
                     if not can_continue:
                         return
@@ -800,7 +823,8 @@ class Conversation:
             # 空闲期间可能出现重绘或迟到步骤。写入新问题前再核对原 PTY。
             while terminal.pending or select.select([terminal.master], [], [], 0)[0]:
                 terminal.advance(until, cancelled)
-            _, receipt, _ = _answer(self.home, self.resume, self.cursor, self.prompt, self.model, cancel_receipt=True, image_count=self.input_image_count)
+            _, receipt, _, _ = _answer(self.home, self.resume, self.cursor, self.prompt, self.model,
+                                        cancel_receipt=True, image_count=self.input_image_count)
         except (OSError, ValueError, KeyError, TypeError) as error:
             if isinstance(error, InputError) and str(error) in ('request_cancelled', 'request_deadline_exceeded'):
                 raise
@@ -813,13 +837,16 @@ class Conversation:
     def _wait(self, until, cancelled, projection, project):
         terminal = self.terminal
         sent = ''
+        live_step = None
+        next_read = 0.
         while True:
             terminal.advance(until, cancelled)
             # 同进程差分重绘可能没有再次输出快捷键提示。以本轮原生完成档案确认回复。
             if not terminal.pending:
-                prefix = projection.prefix() if projection else ''
-                owner, answer, projectable = _answer(self.home, self.resume, self.cursor, self.prompt, self.model,
-                                                     prefix, after_planner=self.after_planner, image_count=self.input_image_count)
+                visible = projection.prefix() if projection else ''
+                owner, answer, projectable, user_step = _answer(
+                    self.home, self.resume, self.cursor, self.prompt, self.model, visible,
+                    after_planner=self.after_planner, image_count=self.input_image_count)
                 if owner and not answer and terminal.has_error_card:
                     _model_input_error(terminal.projection, self.error_cursor)
                 if answer:
@@ -839,13 +866,24 @@ class Conversation:
                             if not calls:
                                 self._deliver([], until, cancelled, None)
                                 continue
-                        return {**answer, 'calls': calls, 'worker_id': self.worker_id}
-                    self.resume, self.cursor = answer['session'], answer['step']
-                    self.prompt = None
+                        answer['calls'] = calls
+                    else:
+                        self.resume, self.cursor = answer['session'], answer['step']
+                        self.prompt = None
                     return {**answer, 'text': answer['text'][len(sent):], 'worker_id': self.worker_id}
-                if owner and projectable and len(prefix) > len(sent) and prefix.startswith(sent):
-                    project(owner, self.worker_id, prefix[len(sent):])
-                    sent = prefix
+                if owner and project:
+                    step = None
+                    prefix = visible if live_step is None and projectable else ''
+                    # 读页工具可能吞掉整个中间模型步。该步骤仍由完成档案决定是否公开。
+                    if not self.page_reader and (not sent or live_step is not None) and time.monotonic() >= next_read:
+                        next_read = time.monotonic() + LIVE_TEXT_POLL_SECONDS
+                        after_step = self.after_planner if self.after_planner is not None else user_step
+                        live = _live_text(self.home, owner, after_step)
+                        if live is not None:
+                            step, prefix = live
+                    if (live_step is None or live_step == step) and len(prefix) > len(sent) and prefix.startswith(sent):
+                        project(owner, self.worker_id, prefix[len(sent):])
+                        sent, live_step = prefix, step
 
     def resume_tools(self, results, until, cancelled, *, project=None, on_delivered=None):
         """向同一批原生调用交付一次结果并等待后续模型步骤。

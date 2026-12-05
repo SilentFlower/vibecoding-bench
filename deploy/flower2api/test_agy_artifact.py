@@ -238,6 +238,101 @@ assert first[1] == [{'id':'only-one','name':'lookup','response':{'ok':True}}]
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
             check=True)
 
+    def test_tui_streams_current_wal_text_before_archive_and_preserves_tool_tail(self) -> None:
+        """核对原生步骤归属、早发正文、工具续轮去重及读库故障回退。@return 无。"""
+        orchestrator = artifact.REPO / 'services/orchestrator'
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+from contextlib import closing
+import json
+from pathlib import Path
+import sqlite3
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive as tui
+
+prompt = '同字面问题'
+model = '合成型号'
+session = str(uuid4())
+tool = {'name': 'read', 'id': 'source-id', 'args': {}}
+
+with TemporaryDirectory() as tmp:
+    home = Path(tmp)
+    transcript = home / tui.TRANSCRIPT / session / '.system_generated/logs/transcript_full.jsonl'
+    database = home / tui.TRANSCRIPT.parent / 'conversations' / (session + '.db')
+    transcript.parent.mkdir(parents=True)
+    database.parent.mkdir()
+    with closing(sqlite3.connect(database)) as db:
+        db.executescript('PRAGMA journal_mode=WAL;'
+            'CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB);'
+            'CREATE TABLE trajectory_meta (cascade_id TEXT);')
+        db.execute('INSERT INTO trajectory_meta VALUES (?)', (session,))
+        db.commit()
+
+        def row(step, kind='PLANNER_RESPONSE', source='MODEL', **fields):
+            with transcript.open('a', encoding='utf-8') as output:
+                value = dict(step_index=step, type=kind, source=source, model=model, status='DONE', **fields)
+                output.write(json.dumps(value) + '\n')
+
+        def store(step, text):
+            raw = text.encode()
+            planner = b'\x0a' + bytes([len(raw)]) + raw + b'\x1a\x06hidden'
+            payload = b'\xa2\x01' + bytes([len(planner)]) + planner
+            db.execute('INSERT OR REPLACE INTO steps VALUES (?, 15, 8, 0, ?)', (step, payload))
+            db.commit()
+
+        same_user = '<USER_REQUEST>\n' + prompt + '\n</USER_REQUEST>\n'
+        row(0, 'USER_INPUT', 'USER_EXPLICIT', content=same_user)
+        row(1, content='历史答复')
+        row(3, 'USER_INPUT', 'USER_EXPLICIT', content=same_user)
+
+        actor = tui.Conversation.__new__(tui.Conversation)
+        actor.home, actor.resume, actor.cursor = home, session, 1
+        actor.prompt, actor.model, actor.worker_id = prompt, model, 'worker'
+        actor.after_planner, actor.page_reader, actor.input_image_count = None, None, 0
+        actor.caller = Mock()
+        actor.caller.observe.return_value = [tool]
+        project = Mock()
+
+        def run(actions):
+            actor.terminal = SimpleNamespace(pending=False, has_error_card=False,
+                advance=lambda *_: next(actions)())
+            with patch.object(tui, 'LIVE_TEXT_POLL_SECONDS', 0):
+                return actor._wait(None, None, None, project)
+
+        def tool_finish():
+            assert [c.args for c in project.call_args_list] == [
+                (session, 'worker', '甲**乙**'), (session, 'worker', '丙')]
+            row(4, content='甲**乙**丙。', tool_calls=[tool])
+
+        waiting = run(iter([lambda: store(2, '旧活动步'), lambda: store(4, '甲**乙**'),
+                            lambda: store(4, '甲**乙**丙'), tool_finish]))
+        assert waiting['text'] == '。' and waiting['calls'] == [tool] and actor.after_planner == 4
+
+        project.reset_mock()
+        def following_finish():
+            project.assert_called_once_with(session, 'worker', '续轮')
+            row(6, content='续轮尾部')
+
+        done = run(iter([lambda: store(4, '旧工具正文'), lambda: store(6, '续轮'), following_finish]))
+        assert done['text'] == '尾部' and actor.cursor == 6
+
+        actor.prompt, actor.after_planner = '下一问', None
+        row(7, 'USER_INPUT', 'USER_EXPLICIT', content='<USER_REQUEST>\n下一问\n</USER_REQUEST>\n')
+        project.reset_mock()
+        with patch.object(tui.sqlite3, 'connect', side_effect=sqlite3.OperationalError('database is locked')):
+            done = run(iter([lambda: store(8, '锁住的部分'), lambda: row(8, content='原档交付')]))
+        project.assert_not_called()
+        assert done['text'] == '原档交付' and actor.cursor == 8
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
+            check=True)
+
     def test_tui_rejections_are_private_bounded_and_keep_control_events(self) -> None:
         """通过实际监督器协议核对拒绝归因、授权、持久化与原回执。@return 无。"""
         orchestrator = artifact.REPO / 'services/orchestrator'
