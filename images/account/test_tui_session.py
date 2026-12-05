@@ -1221,7 +1221,7 @@ class SessionTests(unittest.TestCase):
                     SessionDriver({"max_reservations": 2 * concurrency}, object())
                 ) as driver,
                 ThreadPoolExecutor(max_workers=len(sessions)) as pool,
-                patch("tui_session._AGENT_HANDOFF_SECONDS", 0),
+                patch("tui_session._AGENT_CAPACITY_WAIT_SECONDS", 0),
             ):
                 for session in sessions:
                     self._offered(
@@ -1368,7 +1368,7 @@ class SessionTests(unittest.TestCase):
         child = {**parent, "messages": [{"role": "user", "content": "子轮"}]}
         grandchild = {**parent, "messages": [{"role": "user", "content": "孙轮"}]}
         ident = self._identity("same")
-        with patch("tui_session._AGENT_HANDOFF_SECONDS", 0.0):
+        with patch("tui_session._AGENT_CAPACITY_WAIT_SECONDS", 0.0):
             for limit in (1, 2):
                 with self.subTest(limit=limit), closing(self._driver(limit)) as driver:
                     parent_actor = self._offered(
@@ -1387,6 +1387,62 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual(driver.capacity.snapshot().in_use, limit)
                     self.assertEqual(len(driver.waiters), 0)
                     self.assertFalse(parent_actor.dead.is_set())
+
+    def test_native_pressure_parks_parent_and_keeps_sync_siblings_bound(self):
+        """单进程满载时，已交付的父工具停放后允许两个同步子代理依次进入。@return 无。"""
+        identity = {**self._identity("410ebf12-e3f7-4f2f-8641-6ecba5db26ee"),
+                    "input_format": "claude_code", "receipt_fork_session_protocol": True}
+        body = {**self._body(),
+                "system": [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}],
+                "metadata": {"user_id": json.dumps({"session_id": identity["session_id"],
+                                                     "account_uuid": "", "device_id": "a" * 64})},
+                "tools": [{"name": "Agent", "input_schema": {"type": "object"}}]}
+        group = [self._agent(name, f"任务 {name}") for name in ("first", "second")]
+
+        def child_request(name):
+            return encode({**body, "messages": [{"role": "user", "content": f"任务 {name}"}]})
+
+        with closing(self._driver()) as driver, ThreadPoolExecutor(1) as pool:
+            driver.direct_mode = driver.managed_oauth = True
+            parent = self._offered(driver.prepare(identity, encode(body)), *group)
+            revision = parent.receipt_revision
+            cancelled = Event()
+            with patch("tui_session._AGENT_CAPACITY_WAIT_SECONDS", 1):
+                pending = pool.submit(driver.prepare, {**identity, "agent_hint": "cancel"}, child_request("first"),
+                                      cancel_event=cancelled)
+                end = time.monotonic() + 1
+                while not driver.waiters and time.monotonic() < end:
+                    time.sleep(0.005)
+                self.assertTrue(driver.waiters)
+                self.assertFalse(parent.dead.is_set())
+                cancelled.set()
+                with self.assertRaises(TimeoutError):
+                    pending.result(1)
+
+                pending = pool.submit(driver.prepare, {**identity, "agent_hint": "a"}, child_request("first"))
+                with parent.changed:
+                    parent.parked_at -= 61
+                self.assertTrue(parent.dead.wait(1))
+                self.assertFalse(pending.done())
+                self.assertEqual(driver.capacity.snapshot().in_use, 1)
+                self.assertTrue(driver.checkpoints.parked(parent.identity, digest(["first", "second"])))
+                driver._retire(parent)
+                with closing(pending.result(1)) as first:
+                    self.assertEqual(first.actor.agent_offer.parked_revision, revision)
+                    with closing(first.send({})):
+                        pass
+
+            with closing(driver.prepare({**identity, "agent_hint": "b"}, child_request("second"))) as second:
+                self.assertEqual(second.actor.agent_offer.tool_digest, sha256(b"second").digest())
+                with closing(second.send({})):
+                    pass
+            returned = {**identity, "continuation_only": True}
+            with closing(driver.prepare(returned, self._returning(body, group, "first", "second"))) as receipt:
+                self.assertEqual(receipt.kind, "recovered")
+                self.assertEqual(receipt.actor.receipt_revision, revision)
+                self.assertEqual(set(receipt.answers), {"first", "second"})
+                with closing(receipt.send({})):
+                    self.assertFalse(driver.parked_agents)
 
     def test_single_ordinary_slot_can_lend_only_to_a_verified_waiting_child(self):
         """并发一时保留普通槽限制，父轮待回执期间仅已登记子轮可借物理余量。@return 无。"""
@@ -1795,7 +1851,7 @@ class SessionTests(unittest.TestCase):
                 step.observe({"type": "content_block_start", "index": index, "content_block": block})
                 actor._observe(step, {"type": "content_block_stop", "index": index})
             candidate = {**identity, "agent_hint": hint}
-            with patch("tui_session._AGENT_HANDOFF_SECONDS", 0.01):
+            with patch("tui_session._AGENT_CAPACITY_WAIT_SECONDS", 0.01):
                 pending = pool.submit(driver.prepare, candidate, child(text))
                 end = time.monotonic() + 1
                 while not driver.waiters and not pending.done() and time.monotonic() < end:
@@ -1877,7 +1933,7 @@ class SessionTests(unittest.TestCase):
         with closing(self._driver(3)) as driver:
             parent = self._offered(driver.prepare(identity, encode(body)), *group)
             candidate = {**identity, "agent_hint": "agentB"}
-            with patch("tui_session._AGENT_HANDOFF_SECONDS", 0.02):
+            with patch("tui_session._AGENT_CAPACITY_WAIT_SECONDS", 0.02):
                 with self.assertRaises(SubagentAmbiguousError):
                     driver.prepare(
                         {

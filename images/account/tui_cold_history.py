@@ -15,6 +15,7 @@ from runtime_files import atomic_text
 from tui_cache_policy import ephemeral_marker, model_body
 from tui_input_policy import (
     DIRECT_API_FIELDS, NATIVE_PROVIDER_FIELDS, custom_tool_type, legacy_custom_tool_lists, native_system_text, ordinary_custom_tool,
+    project_documents,
 )
 from tui_messages import encode, same_json_value
 from tui_reconnect import digest
@@ -488,6 +489,10 @@ class ColdHistory:
         """
         options = dict(cache_ttl=cache_ttl, read_history=read_history, signed_models=signed_models,
                        direct_options=direct_options, native_cc=native_cc)
+        if direct_options is not None and not native_cc:
+            messages = project_documents(body["messages"], for_terminal=True)
+            if messages is not body["messages"]:
+                body = {**body, "messages": messages}
         plan = cls._from_terminal(body, system_policy, **options)
         if plan is not None or direct_options is None or signed_models:
             return plan
@@ -844,6 +849,8 @@ class ColdHistory:
             messages = terminal_dialogue(messages)
             if messages is None:
                 return None
+        if self.client_mark_ttls and not self.native_cc:
+            messages = project_documents(messages, for_terminal=True)
         if self.projected_messages:
             # 摘要已确认根输入。恢复时复用同一段终端投影，新工具及当前回执保持原文。
             messages = [*self.history, *messages[len(self.history):]]

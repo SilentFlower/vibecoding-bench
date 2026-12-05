@@ -3008,7 +3008,7 @@ pub(super) async fn prepare_tui(
             }
         }
         StatusCode::TOO_MANY_REQUESTS => Err(limited()),
-        StatusCode::UNPROCESSABLE_ENTITY
+        StatusCode::SERVICE_UNAVAILABLE | StatusCode::UNPROCESSABLE_ENTITY
             if response
                 .headers()
                 .get(TUI_PREPARE_REASON)

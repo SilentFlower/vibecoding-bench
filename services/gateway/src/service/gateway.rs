@@ -1896,7 +1896,11 @@ impl GatewayService {
         let client_type = detect_client_type(&ua, &path, &body_map);
 
         let original_session = session.as_ref().and_then(RequestSession::original);
+        // 受管 WebSearch 只承接独立查询。会话中的供应商声明留给普通交互续轮筛选。
         let web_search = messages_request
+            && body_map["messages"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 1)
             && body_map["tools"].as_array().is_some_and(|tools| {
                 tools
                     .iter()
@@ -2817,6 +2821,22 @@ impl GatewayService {
                 });
                 let mut prepared = match prepared {
                     Ok(prepared) => prepared,
+                    Err(error @ AppError::TuiSubagentCapacity)
+                        if can_reselect
+                            && !auxiliary
+                            && !owned_tool_group
+                            && !returning_tool
+                            && replay_route.is_none() =>
+                    {
+                        // 只在未投递且没有原账号约束时尝试其他候选，保留原容量错误作为兜底。
+                        if let Some(turn) = turn.take() {
+                            turn.release_rejected_prepare().await?;
+                        }
+                        diagnostics::retry_reason("tui_subagent_capacity");
+                        last_resp = Some(error.into_response());
+                        exclude_ids.push(account.id);
+                        continue;
+                    }
                     Err(AppError::TuiSenderUnavailable(_))
                         if replay_route.is_none()
                             && (history_fallback

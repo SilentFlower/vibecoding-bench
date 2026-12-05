@@ -5,17 +5,77 @@ from contextlib import ExitStack, closing, redirect_stderr
 from copy import deepcopy
 from io import StringIO
 import json
+from tempfile import TemporaryDirectory
 import unittest
 
 import test_tui_session
 from tui_cold_history import ColdHistory
 from tui_messages import ModelResponseError, WireStep, encode, history_digest, receipt_snapshot
 from tui_input_policy import InputRejection
+from tui_reconnect import ReceiptCheckpoints
 from tui_session import _receipt_request, _receipt_retry
 
 
 class ContinuationTests(unittest.TestCase):
     """复用原会话夹具核对输入与实际提交归属。"""
+
+    def test_ordinary_documents_and_server_declarations_keep_tool_receipt(self):
+        """普通文档和额外可选声明在热回填及原修订冷回填中保持可用。@return 无。"""
+        fixture = test_tui_session.SessionTests()
+        identity = {**fixture._identity("ordinary"), "native_cold_history": True, "receipt_fork_session_protocol": True}
+        echo = {"name": "Echo", "input_schema": {"type": "object"}}
+        sources = [
+            {"type": "text", "media_type": "text/plain", "data": "合成文档"},
+            {"type": "base64", "media_type": "application/pdf", "data": "JVBERg=="},
+            {"type": "url", "media_type": "application/pdf", "url": "https://files.example.test/test.pdf"},
+        ]
+        expected = ["合成文档", "[attachment application/pdf]",
+                    "[attachment application/pdf: https://files.example.test/test.pdf]"]
+        docs = [{"type": "document", "source": source} for source in sources]
+        docs[1]["cache_control"] = {"type": "ephemeral"}
+        body = {**fixture._body(), "tools": [echo], "messages": [
+            {"role": "user", "content": "开始"},
+            {"role": "assistant", "content": "收到"},
+            {"role": "user", "content": [{"type": "text", "text": "继续"}, *docs]},
+        ]}
+        tool = {"type": "tool_use", "id": "original", "name": "Echo", "input": {"value": 1}}
+        server_declarations = [
+            {"type": "web_fetch_20250910", "name": "web_fetch"},
+            {"type": "web_search_20250305", "name": "web_search"},
+            {"type": "mcp_toolset", "name": "remote_tools"},
+        ]
+        for cold in (False, True):
+            with self.subTest(cold=cold), closing(fixture._driver()) as driver:
+                driver.direct_mode = driver.managed_oauth = True
+                opening = driver.prepare(identity, encode(body))
+                projected = opening.direct_options["messages"][-1]["content"]
+                self.assertEqual([b["text"] for b in projected], ["继续", *expected])
+                self.assertEqual(projected[2]["cache_control"], {"type": "ephemeral"})
+                parent = fixture._offered(opening, tool)
+                revision = parent.receipt_revision
+                if cold:
+                    with parent.changed:
+                        self.assertTrue(parent._retire_waiting_receipt())
+                    driver._retire(parent)
+                receipt = json.loads(fixture._returning(body, [tool], "original"))
+                receipt["tools"] = [server_declarations[0], echo, *server_declarations[1:]]
+                receipt["mcp_servers"] = [{"type": "url", "url": "https://mcp.example.test",
+                                          "name": "remote_tools", "authorization_token": "synthetic-token"}]
+                continuation = {**identity, "continuation_only": True}
+                with self.assertRaisesRegex(InputRejection, "invalid_parameter"):
+                    driver.prepare(continuation, encode({**receipt, "tool_choice": {"type": "tool", "name": "web_fetch"}}))
+                changed = deepcopy(receipt)
+                changed["messages"][2]["content"][2]["source"]["data"] = "JVBERi0x"
+                with self.assertRaisesRegex(InputRejection, "tool_history_changed"):
+                    driver.prepare(continuation, encode(changed))
+                with closing(driver.prepare(continuation, encode(receipt))) as returned:
+                    self.assertEqual(returned.kind, "recovered" if cold else "continuation")
+                    self.assertEqual(returned.actor.receipt_revision, revision)
+                    self.assertEqual(returned.tools, [echo])
+                    self.assertEqual(set(returned.answers), {"original"})
+                    self.assertNotIn("mcp_servers", json.loads(returned.raw))
+                    self.assertEqual(returned.direct_options["messages"][-1], receipt["messages"][-1])
+                    self.assertEqual(returned.direct_options["messages"][2]["content"], projected)
 
     def _compacted_receipts(self, driver):
         fixture = test_tui_session.SessionTests()
@@ -80,6 +140,66 @@ class ContinuationTests(unittest.TestCase):
             with closing(driver.prepare(continuation, encode(follow))) as handle:
                 self.assertIs(handle.actor, new)
                 self.assertEqual(handle.answers, {next_call["id"]: result})
+
+    def test_install_handoff_keeps_compacted_receipts_available_after_cancel(self):
+        """换代使用原修订导入压缩历史，取消和未投递失败后可接回。@return 无。"""
+        fixture = test_tui_session.SessionTests()
+        with TemporaryDirectory() as directory, closing(fixture._driver(2)) as prior, closing(fixture._driver(2)) as driver:
+            prior.checkpoints = ReceiptCheckpoints(directory)
+            identity, old, original, compressed = self._compacted_receipts(prior)
+            scope, revision = old.identity, old.receipt_revision
+            target = (*scope[:2], scope[2] + 1, *scope[3:])
+            prior.close()
+            driver.checkpoints = ReceiptCheckpoints(directory)
+            driver.managed_oauth = driver.direct_mode = True
+            handoff = {**identity, "generation": target[2], "receipt_generation": scope[2], "continuation_only": True}
+
+            changed = deepcopy(compressed)
+            changed["messages"][1]["content"][0]["input"]["file_path"] = "other.png"
+            with self.assertRaisesRegex(ValueError, "工具声明发生变化"):
+                driver.prepare(handoff, encode(changed))
+            self.assertEqual(driver.checkpoints.find(scope)[4], revision)
+            self.assertIsNone(driver.checkpoints.find(target))
+
+            with closing(driver.prepare(handoff, encode(compressed))) as cancelled:
+                self.assertEqual(cancelled.kind, "recovered")
+                self.assertEqual(cancelled.actor.identity, target)
+                self.assertEqual(cancelled.actor.receipt_revision, revision)
+                self.assertEqual(cancelled.direct_options["messages"], compressed["messages"])
+            self.assertIsNone(driver.checkpoints.find(scope))
+            self.assertIsNotNone(driver.checkpoints.find(scope[:5]))
+            with closing(driver.prepare(handoff, encode(original))) as recovered:
+                self.assertEqual(recovered.actor.receipt_revision, revision)
+
+            with closing(driver.prepare(handoff, encode(compressed))) as interrupted:
+                request = interrupted.request_digest
+                with closing(interrupted.send({})):
+                    self.assertFalse(driver.checkpoints.waiting_revision(target, revision))
+
+            with closing(driver.prepare(handoff, encode(compressed))) as recovered:
+                self.assertEqual((recovered.actor.receipt_revision, recovered.request_digest), (revision, request))
+                self.assertEqual(recovered.answers, {
+                    block["tool_use_id"]: block for block in compressed["messages"][2]["content"]
+                })
+
+    def test_install_handoff_requires_unique_compacted_receipt(self):
+        """压缩后存在两个候选时拒绝转交，原历史仍可精确识别。@return 无。"""
+        fixture = test_tui_session.SessionTests()
+        with TemporaryDirectory() as directory, closing(fixture._driver(2)) as prior, closing(fixture._driver(2)) as driver:
+            prior.checkpoints = ReceiptCheckpoints(directory)
+            identity, old, original, compressed = self._compacted_receipts(prior)
+            scope, revision = old.identity, old.receipt_revision
+            proof = prior.checkpoints.find(scope)
+            prior.checkpoints.offer((*scope[:5], "other"), proof[0], "other-history", proof[2], 60, agent_scope=scope[:5])
+            prior.close()
+            driver.checkpoints = ReceiptCheckpoints(directory)
+            driver.managed_oauth = driver.direct_mode = True
+            handoff = {**identity, "generation": scope[2] + 1, "receipt_generation": scope[2], "continuation_only": True}
+            with self.assertRaisesRegex(InputRejection, "unrecoverable_tool"):
+                driver.prepare(handoff, encode(compressed))
+            self.assertEqual(driver.checkpoints.find(scope)[4], revision)
+            with closing(driver.prepare(handoff, encode(original))) as recovered:
+                self.assertEqual(recovered.actor.receipt_revision, revision)
 
     def test_compacted_receipts_park_the_original_when_the_only_slot_is_full(self):
         """只有一个物理位时先保存原回执，独立准备失败后仍可接回。@return 无。"""

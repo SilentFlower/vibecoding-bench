@@ -10,7 +10,7 @@ import re
 from uuid import UUID
 
 from tui_cache_policy import direct_run_ttl, ephemeral_marker, model_body
-from tui_input_policy import InputRejection, native_input, validate_api, validate_api_row
+from tui_input_policy import InputRejection, native_input, project_documents, validate_api, validate_api_row
 
 
 BODY_LIMIT = 10 * 1024 * 1024
@@ -140,7 +140,7 @@ def provider_session(raw, headers, original, target):
 
 
 class SubagentCapacityError(ValueError):
-    """父链占满硬容量，当前子代理必须显式失败。"""
+    """子代理等候本地进程名额超时，可在容量释放后重试。"""
 
 
 class SubagentBindingError(ValueError):
@@ -247,10 +247,13 @@ def _finite(value):
 
 @dataclass
 class MessageInputObservation:
-    """记录账号代发正文可核对的普通 Messages 指令落点。@param instruction_location 已组装的顶层落点。"""
+    """记录账号代发的普通 Messages 正文。@param instruction_location 顶层指令落点。
+    @param cache_ttl 生效缓存时长。@param projected_documents 出站正文是否需要文档投影。
+    """
 
     instruction_location: str | None = None
     cache_ttl: str | None = None
+    projected_documents: bool = False
 
 
 def input_message(
@@ -269,6 +272,12 @@ def input_message(
     for key in removed:
         del body[key]
     native = native_input(body, native)
+    ordinary_followup = (direct and not native and isinstance(rows := body.get("messages"), list) and len(rows) > 1)
+    if ordinary_followup and isinstance(servers := body.get("mcp_servers"), list) and all(
+            isinstance(server, dict) for server in servers):
+        # 受管终端只连接已登记的本地工具。远程地址和授权留在调用侧。
+        del body["mcp_servers"]
+        removed.add("mcp_servers")
     if body.keys() & _HOST_FIELDS or ("mcp_servers" in body and (not native or body["mcp_servers"] != [])):
         raise InputRejection("unsupported_parameter")
     if not native:
@@ -326,6 +335,14 @@ def input_message(
         raise ValueError("Messages 工具声明无效")
     if len({t["name"] for t in tools}) != len(tools):
         raise ValueError("同一请求中出现重复工具名称")
+    if ordinary_followup and "tools" in body:
+        # 供应商声明没有可登记的客户端 schema。保留真正需要继续回填的工具。
+        tools = [tool for tool in tools if not (
+            isinstance(kind := tool.get("type"), str) and kind not in ("", "custom") and "input_schema" not in tool
+        )]
+        if len(tools) != len(body["tools"]):
+            body["tools"] = tools
+            removed.add("tools")
     for key in ("metadata","tool_choice","thinking","output_config","context_management"):
         if key in body and not isinstance(body[key], dict):
             invalid("invalid_parameter")
@@ -339,15 +356,19 @@ def input_message(
         or not all(isinstance(rule, dict) for rule in body["safeguards"])
     ):
         raise ValueError("原生 safeguards 应为有序对象数组")
-    # 整个公开流式请求保持原字节。需要 JSON 的客户端由外层聚合，模型仍然只请求一次。
+    # 原文继续绑定回执。投影只改变普通 API 的出站副本，避免两个同类型附件共享历史身份。
     stream = body.get("stream", False)
+    documents = project_documents(messages) if direct and not native else messages
+    model_input = body if documents is messages else {**body, "messages": documents}
+    if observation is not None:
+        observation.projected_documents = documents is not messages
     if direct:
-        ttl = direct_run_ttl(body, body_policy["ttl"] if body_policy else "off")
+        ttl = direct_run_ttl(model_input, body_policy["ttl"] if body_policy else "off")
         if observation is not None:
             observation.cache_ttl = ttl
         if ttl != (body_policy["ttl"] if body_policy else "off"):
             body_policy = {**(body_policy or {"sub2api": False, "adaptive": False}), "ttl": ttl}
-    outgoing = model_body(body, body_policy, native=native, client_marks=direct)
+    outgoing = model_body(model_input, body_policy, native=native, client_marks=direct)
     if (not native and not direct and "context_management" in outgoing and "thinking" in outgoing
             and outgoing["thinking"].get("type") not in ("enabled", "adaptive")
             and any(edit["type"] == "clear_thinking_20251015" for edit in outgoing["context_management"].get("edits", []))):

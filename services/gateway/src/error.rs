@@ -26,10 +26,8 @@ pub enum AppError {
         code: &'static str,
         message: &'static str,
     },
-    /// 当前账号的物理容量已经被此子代理所依赖的父链占满。
-    #[error(
-        "当前 V2 账号没有可供同步子代理的交互进程额度。请提高账号并发及内存额度，或改用后台 Agent"
-    )]
+    /// 子代理在本地交互进程等待期内未取得名额。
+    #[error("当前 V2 账号的交互进程名额暂满，请稍后重试")]
     TuiSubagentCapacity,
     /// 同形工具等不到可核验的 Agent 配对，必须在投递模型前拒绝。
     #[error("同提示子代理缺少可核验的工具归属。请使用不同提示，或等待后台启动配对")]
@@ -142,11 +140,13 @@ impl IntoResponse for AppError {
         }
         if matches!(&self, AppError::TuiSubagentCapacity) {
             return (
-                StatusCode::UNPROCESSABLE_ENTITY,
+                StatusCode::SERVICE_UNAVAILABLE,
+                [("retry-after", "1")],
                 axum::Json(json!({"type":"error","error":{
-                    "type":"invalid_request_error", "code":"tui_subagent_capacity", "message":self.to_string()
+                    "type":"api_error", "code":"tui_subagent_capacity", "message":self.to_string()
                 }})),
-            ).into_response();
+            )
+                .into_response();
         }
         if matches!(&self, AppError::TuiSubagentAmbiguous) {
             return (

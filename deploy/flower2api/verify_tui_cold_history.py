@@ -86,6 +86,10 @@ COMPACTED_MODEL = "claude-opus-5-5"
 COMPACTED_READ = {"name": "Read", "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}},
                                                      "required": ["file_path"]}}
 COMPACTED_FILES = {NEW_ID: "/synthetic/first.png", SECOND_ID: "/synthetic/second.jpg", RECONNECT_ID: "/synthetic/next.txt"}
+CAPACITY_AGENTS = tuple(
+    {"type": "tool_use", "id": f"toolu_capacity_{index}", "name": "Agent", "input": {"prompt": f"合成子任务 {index}"}}
+    for index in (1, 2)
+)
 INTERRUPTED_PREFIX = "第一条续轮已交付、随后中断的合成文本。"
 INTERRUPTED_USAGE = (17, 2)
 REGENERATED_USAGE = (19, 11)
@@ -409,11 +413,14 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
            tool_receipt_images=None, explicit_custom_tool_type=False, receipt_explicit_custom_tool_type=False,
            prior_custom_source=None, history_empty_tool_result=None,
            empty_tool_receipt=None, tool_receipt_text_blocks=None, tool_receipt_nested_cache=None,
-           tool_receipt_outer_cache=None, model_stream_probe=None, account_concurrency=2, compacted_receipts=None):
+           tool_receipt_outer_cache=None, model_stream_probe=None, account_concurrency=2, compacted_receipts=None,
+           compacted_install=False, magpie_compatibility=None):
     """核对公开工具回执、CLI 正文与 HTTPS 实收。@param gateway 验证网关。@param sender 验证发送器。
     @param temporary 本次测试私有目录。@param restart_history 是否验证进程重启和历史分支。
     @param account_concurrency 合成账号并发，同时为每个并发预留两个私有传输名额。
     @param compacted_receipts 压缩后工具回执的公开响应格式。
+    @param compacted_install 是否在压缩回执前完成发送器安装交接。
+    @param magpie_compatibility 公开验证普通兼容输入或同步子代理容量。
     @param tool_result_delay 原组公开后等待的真实秒数。
     @param install_handoff 是否核对首次安装换代后接回原回执。
     @param text_input 是否验证四种文本系统提示词形状。
@@ -513,7 +520,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
     oauth_host = "platform.claude.com"
     nonce = uuid4().hex
     deployment = "cold-history-" + nonce
-    release, next_release = ("ci-4311-1", "ci-4312-1") if previous else ("cold-history-fixture", None)
+    release, next_release = ("ci-4311-1", "ci-4312-1") if previous or compacted_install else ("cold-history-fixture", None)
     if v1_ignore_rollback:
         release = "ci-4312-1"
     host = "flower2api-" + sha256(deployment.encode()).hexdigest()[:12] + "-" + nonce
@@ -761,6 +768,13 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                 else:
                     wire = fixture_tool_sse(read_tool(NEW_ID), second=read_tool(SECOND_ID), with_signature=False,
                                             model=body["model"])
+            elif magpie_compatibility in ("sync-capacity", "capacity-timeout"):
+                if body["messages"][0]["content"] == "派出两个合成子任务。" and not find_blocks(
+                        body, "tool_use_id", CAPACITY_AGENTS[0]["id"]):
+                    wire = fixture_tool_sse(CAPACITY_AGENTS[0], second=CAPACITY_AGENTS[1],
+                                            with_signature=False, model=body["model"])
+                else:
+                    wire = message_sse({"type": "text", "text": FINAL}, "end_turn", "msg_capacity_done")
             elif agent_progress:
                 wire = agent_progress_model_reply(len(received) - 1, body, agent_progress, fixture_tool_sse, message_sse, frame)
             elif is_auxiliary:
@@ -1065,6 +1079,9 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
             tui = {"V3_TUI_SESSION_HOST": "1", "V3_TUI_MANAGED_OAUTH": "1"} if v1_runtime is None else {}
             if managed_policy is not None:
                 tui.update(V3_TUI_MANAGED_POLICY="1", V3_TUI_DIRECT="1")
+            if magpie_compatibility in ("sync-capacity", "capacity-timeout"):
+                # 只给隔离账号一个 CLI 位以制造父子依赖，没有修改准入实现。
+                tui["V3_TUI_MAX_CLI_PROCESSES"] = "1"
             process = Popen([program], user=1001, group=1001, extra_groups=[], stdout=stderr if trace_startup else None, env={
                 **common, **tui, "RUST_LOG": "warn", "V3_SENDER_CONFIG": str(config),
                 "FLOWER_V2_STARTUP_TRACE": str(int(trace_startup)),
@@ -1276,9 +1293,50 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                "request_backend_revision": account["request_backend_revision"]})
         token, foreign = (manage("POST", "tokens", {"name": name, "allowed_accounts": str(identifier)})["token"]
                           for name in ("cold-history-owner", "cold-history-foreign"))
+
+        def install_successor(old_binding, original_process):
+            """停止原发送器并核验新发送器接住原回执。
+            @param old_binding 安装前驱。@param original_process 原进程的只读探针。@return 无。
+            """
+            nonlocal source
+            stop(source)
+            wait_for(lambda: not original_process.exists())
+            if previous:
+                install_source()
+            binding.update(generation=2, release_id=next_release)
+            write_sender_config()
+            binding["tui_predecessors"] = [{**old_binding, "system_install": True}]
+            source = start_sender()
+            ready_sender(source, "install_successor", require_idle=True)
+            receipt = manage("GET", "runtime/system-update/tui-receipts")
+            assert [(item["account_id"], item["state"]) for item in receipt["items"]] == [
+                (identifier, "parked")], receipt
+
         if compacted_receipts:
+            def advance_install(original_process):
+                """让压缩回执进入与实际安装相同的前驱准入。@param original_process 原 CLI 探针。@return 无。"""
+                nonlocal control
+                old_binding = {key: binding[key] for key in ("account_id", "environment_id", "generation", "release_id", "endpoint")}
+                gate = build_cutover_record(temporary, old_binding, deployment, next_release, install=True)
+                stop(control)
+                control = start_gateway(gateway, next_release, V3_UPDATE_GATE_DIR=str(gate), V3_ACCOUNT_RELEASE=next_release)
+                install_successor(old_binding, original_process)
+
             return verify_compacted_receipts(token, foreign, received, compacted_model_waiting, release_compacted_model,
-                                             stream=compacted_receipts == "sse")
+                                             stream=compacted_receipts == "sse",
+                                             advance_install=advance_install if compacted_install else None)
+        if magpie_compatibility in ("live", "restart"):
+            def restart_ordinary():
+                nonlocal source
+                source = restart(source, "ordinary_compatibility", require_idle=False)
+
+            return verify_ordinary_compatibility(token, received,
+                                                 restart_ordinary if magpie_compatibility == "restart" else None)
+        if magpie_compatibility in ("sync-capacity", "capacity-timeout"):
+            capacity_timeout = magpie_compatibility == "capacity-timeout"
+            if capacity_timeout:
+                manage("PUT", "settings", {"v3_admission_wait_seconds": "10"})
+            return verify_sync_agent_capacity(token, received, capacity_timeout=capacity_timeout)
         if startup_policy is not None:
             from fixtures.native_model_send.startup_policy import verify_startup_policy
 
@@ -1730,17 +1788,7 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
                 marker = ("--name=" + headers["x-session-id"]).encode()
                 (original_process,) = [path for path in Path("/proc").glob("[0-9]*/cmdline")
                                        if fixture_command_has(path, marker)]
-                stop(source)
-                wait_for(lambda: not fixture_command_has(original_process, marker))
-                install_source()
-                binding.update(generation=2, release_id=next_release)
-                write_sender_config()
-                binding["tui_predecessors"] = [{**old_binding, "system_install": True}]
-                start_sender()
-                wait_for(lambda: sender_state().get("ready") and sender_state().get("idle"))
-                receipt = manage("GET", "runtime/system-update/tui-receipts")
-                assert [(item["account_id"], item["state"]) for item in receipt["items"]] == [
-                    (identifier, "parked")], receipt
+                install_successor(old_binding, original_process)
         if toggle_pending_policy:
             changed = manage("PUT", f"accounts/{identifier}", {"client_system_prompt_policy": "replace"})
             assert changed["client_system_prompt_policy"] == "replace"
@@ -3034,10 +3082,10 @@ def verify(gateway, sender, temporary, *, restart_history=False, text_input=Fals
         return proof
 
 
-def verify_compacted_receipts(token, foreign, received, model_waiting, release_model, *, stream):
+def verify_compacted_receipts(token, foreign, received, model_waiting, release_model, *, stream, advance_install=None):
     """验证压缩后的回执经公开同请求续轮。@param token 原合成令牌。@param foreign 另一合成令牌。
     @param received 隔离模型实收记录。@param model_waiting 模型等待放行。@param release_model 放行模型。
-    @param stream 是否使用 SSE。@return 公开状态、实际投递及收口证据。
+    @param stream 是否使用 SSE。@param advance_install 可选的原进程换代交接。@return 公开状态与实际投递证据。
     """
     session = str(uuid4())
     headers = {"User-Agent": "claude-cli/2.1.293 (external, cli)", "x-app": "cli",
@@ -3079,6 +3127,7 @@ def verify_compacted_receipts(token, foreign, received, model_waiting, release_m
         module_path.pop(0)
 
     source_db = Path("/native/tui-reconnect/receipts.db")
+    late_status = None
     with closing(ReceiptCheckpoints(None)) as ledger:
         # 夹具复用账号已经初始化的私有库，保留目录和文件的真实归属。
         database = ledger.db = connect(source_db)
@@ -3099,12 +3148,22 @@ def verify_compacted_receipts(token, foreign, received, model_waiting, release_m
             {"role": "assistant", "content": offered}, {"role": "user", "content": results},
             {"role": "system", "content": "合成图片的附带说明。"},
         ]}
+        assert original_process.exists(), "原工具进程应仍在等待回执"
+        if advance_install is not None:
+            advance_install(original_process)
         assert post(compressed, foreign)[0] == 400 and len(received) == 1
+        alternate_session = str(uuid4())
+        alternate_body = deepcopy(compressed)
+        metadata = json.loads(alternate_body["metadata"]["user_id"])
+        alternate_body["metadata"]["user_id"] = json.dumps({**metadata, "session_id": alternate_session})
+        alternate_headers = {**headers, "x-session-id": alternate_session, "x-claude-code-session-id": alternate_session}
+        assert call(18090, "POST", "/v1/messages", token, alternate_body, alternate_headers)[0] == 400
+        assert len(received) == 1
         bad = deepcopy(compressed)
         bad["messages"][1]["content"][0]["input"]["file_path"] = "/synthetic/changed.png"
         bad_status, bad_body = post(bad)
         assert bad_status in (400, 422) and len(received) == 1, (bad_status, bad_body, len(received))
-        assert original_process.exists(), "原工具进程应仍在等待回执"
+        assert original_process.exists() is (advance_install is None)
         with ThreadPoolExecutor(max_workers=2) as workers:
             first = workers.submit(post, compressed)
             try:
@@ -3120,7 +3179,18 @@ def verify_compacted_receipts(token, foreign, received, model_waiting, release_m
             status, raw = first.result()
             assert (status, raw) == duplicate.result() and status == 200, (status, raw)
         assert len(received) == 2 and received[-1][1]["messages"] == compressed["messages"], len(received)
-        wait_for(lambda: database.execute("SELECT 1 FROM parked_receipts WHERE revision=?", (original_revision,)).fetchone())
+        if advance_install is None:
+            wait_for(lambda: database.execute("SELECT 1 FROM parked_receipts WHERE revision=?", (original_revision,)).fetchone())
+        else:
+            # 安装交接继续消费旧修订。双请求共用这份凭据。
+            (consumed,) = database.execute(
+                "SELECT COUNT(*) FROM consumed_receipt_recoveries WHERE revision=?", (original_revision,)
+            ).fetchone()
+            assert consumed == 1, consumed
+            late_status, late_body = post(compressed)
+            assert len(received) == 2, (late_status, late_body, len(received))
+            # 已发布下一组工具或缓存已退出时，旧回执仍可被明确拒绝。
+            assert (late_status, late_body) == (status, raw) or late_status == 409, (late_status, late_body)
         wait_for(lambda: not original_process.exists())
 
     if stream:
@@ -3139,9 +3209,116 @@ def verify_compacted_receipts(token, foreign, received, model_waiting, release_m
     assert next_status == 200 and len(received) == 3, (next_status, raw, len(received))
     assert json.loads(raw)["content"] == [{"type": "text", "text": FINAL}]
     assert find_blocks(received[-1][1], "tool_use_id", RECONNECT_ID) == [("user", result)]
-    return {"format": "sse" if stream else "json", "status": status, "duplicate_status": status,
+    return {"format": "sse" if stream else "json", "install_handoff": advance_install is not None,
+            "status": status, "duplicate_status": status,
+            "completed_receipt_retry_status": late_status,
             "model_posts_after_compaction": 1, "original_tool_calls": len(callbacks), "old_process_exited": True,
             "next_status": next_status, "total_model_posts": len(received)}
+
+
+def verify_ordinary_compatibility(token, received, restart):
+    """核对真实普通续问、附件以及同一工具回填。@param token 合成令牌。
+    @param received 隔离模型实收。@param restart 可选的发送器重启。@return 状态与实际投递数。
+    """
+    request = {"model": MODEL, "max_tokens": 128, "stream": False,
+               "messages": [{"role": "user", "content": "这是合成文档问答。"}]}
+    headers = {"User-Agent": "fixture-ordinary-api/1", "x-session-id": str(uuid4())}
+
+    def post(body, status=200):
+        actual, raw = call(18090, "POST", "/v1/messages", token, body, headers)
+        assert actual == status, (actual, raw, len(received))
+        return json.loads(raw)
+
+    first = post(request)
+    docs = [{"type": "document", "source": source} for source in (
+        {"type": "text", "media_type": "text/plain", "data": "合成文档全文"},
+        {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK"},
+        {"type": "url", "media_type": "application/pdf", "url": "https://files.example.test/sample.pdf"},
+    )]
+    followup = {**request, "tools": [TOOL], "messages": [*request["messages"],
+        {"role": "assistant", "content": first["content"]},
+        {"role": "user", "content": [{"type": "text", "text": "读取材料后使用合成工具。"}, *docs]}]}
+    (tool,) = post(followup)["content"]
+    assert tool["name"] == TOOL["name"] and tool["id"] == NEW_ID, tool
+    projected = ["读取材料后使用合成工具。", "合成文档全文", "[attachment application/pdf]",
+                 "[attachment application/pdf: https://files.example.test/sample.pdf]"]
+    assert [block["text"] for block in received[-1][1]["messages"][-1]["content"]] == projected
+    if restart is not None:
+        restart()
+    answer = {"type": "tool_result", "tool_use_id": tool["id"], "content": REPLY}
+    receipt = {**followup, "messages": [*followup["messages"], {"role": "assistant", "content": [tool]},
+               {"role": "user", "content": [answer]}], "tools": [
+                   {"type": "web_fetch_20250910", "name": "web_fetch"}, TOOL,
+                   {"type": "web_search_20250305", "name": "web_search"},
+               ], "mcp_servers": [{"type": "url", "name": "fixture", "url": "https://mcp.example.test/service",
+                                   "authorization_token": "synthetic-remote-token"}]}
+    assert post(receipt)["content"] == [{"type": "text", "text": FINAL}]
+    assert len(received) == 3
+    model = received[-1][1]
+    assert find_blocks(model, "tool_use_id", tool["id"]) == [("user", answer)]
+    assert [block["text"] for block in model["messages"][2]["content"]] == projected
+    assert "mcp_servers" not in model and "synthetic-remote-token" not in json.dumps(model)
+    assert [t["name"] for t in model["tools"]] == [NATIVE_TOOL_NAME]
+    return {"document_followup": 200, "tool_receipt": 200, "cold": restart is not None, "model_posts": len(received)}
+
+
+def verify_sync_agent_capacity(token, received, *, capacity_timeout):
+    """以真实 CLI 单进程名额验证父子轮。@param token 合成令牌。@param received 模型实收。
+    @param capacity_timeout 是否以较短的网关截止验证满载时的公开 503。@return 公开结果。
+    """
+    session = str(uuid4())
+    headers = {"User-Agent": "claude-cli/2.1.293 (external, cli)", "x-app": "cli",
+               "x-session-id": session, "x-claude-code-session-id": session}
+    billing = "x-anthropic-billing-header: cc_version=2.1.293.abc; cc_entrypoint=cli;"
+    request = {"model": COMPACTED_MODEL, "max_tokens": 128, "stream": False,
+               "tools": [{"name": "Agent", "input_schema": {"type": "object"}}],
+               "system": [{"type": "text", "text": billing},
+                          {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}],
+               "metadata": {"user_id": json.dumps({"device_id": "c" * 64, "account_uuid": "", "session_id": session})},
+               "messages": [{"role": "user", "content": "派出两个合成子任务。"}]}
+    status, raw = call(18090, "POST", "/v1/messages", token, request, headers)
+    assert status == 200 and len(received) == 1, (status, raw)
+    calls = json.loads(raw)["content"]
+    assert calls == list(CAPACITY_AGENTS), calls
+    marker = ("--name=" + session).encode()
+    (parent,) = [path for path in Path("/proc").glob("[0-9]*/cmdline") if fixture_command_has(path, marker)]
+
+    def child(tool):
+        body = {**request, "messages": [{"role": "user", "content": tool["input"]["prompt"]}],
+                "system": [{**request["system"][0], "text": billing + " cc_is_subagent=true;"},
+                           request["system"][1]]}
+        with closing(HTTPConnection("127.0.0.1", 18090, timeout=100)) as connection:
+            connection.request("POST", "/v1/messages", encoded(body), {
+                **headers, "Authorization": "Bearer " + token, "Content-Type": "application/json",
+                "anthropic-version": "2023-06-01", "x-claude-code-agent-id": tool["id"],
+            })
+            response = connection.getresponse()
+            return response.status, json.loads(response.read()), response.getheader("Retry-After")
+
+    began = monotonic()
+    if capacity_timeout:
+        status, error, retry = child(calls[0])
+        elapsed = monotonic() - began
+        assert (status, error["error"]["code"], retry) == (503, "tui_subagent_capacity", "1"), (status, error, retry)
+        assert elapsed > 2 and parent.exists() and len(received) == 1
+        return {"child": status, "waited_seconds": round(elapsed, 2), "before_model": True}
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(child, calls))
+    elapsed = monotonic() - began
+    assert all(status == 200 and body["content"] == [{"type": "text", "text": FINAL}]
+               for status, body, _ in responses), responses
+    assert len(received) == 3 and not parent.exists() and elapsed >= 55
+    results = [{"type": "tool_result", "tool_use_id": tool["id"], "content": f"已完成 {tool['input']['prompt']}"}
+               for tool in calls]
+    receipt = {**request, "messages": [*request["messages"], {"role": "assistant", "content": calls},
+                                      {"role": "user", "content": results}]}
+    status, raw = call(18090, "POST", "/v1/messages", token, receipt, headers)
+    assert status == 200 and len(received) == 4, (status, raw, len(received))
+    assert [find_blocks(received[-1][1], "tool_use_id", tool["id"]) for tool in calls] == [
+        [("user", result)] for result in results]
+    return {"child": [row[0] for row in responses], "parent_receipt": status,
+            "original_parent_exited": True, "waited_seconds": round(elapsed, 2), "model_posts": len(received)}
 
 
 def checked_messages(manage, token, body, headers, received, phase, *, expected_status=200, trace_startup=False,
@@ -6886,6 +7063,7 @@ def main():
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--restart-history", action="store_true")
     scenario.add_argument("--text-input", action="store_true")
+    scenario.add_argument("--magpie-tui-compatibility", choices=("live", "restart", "sync-capacity", "capacity-timeout"))
     scenario.add_argument("--cache-markers", action="store_true")
     scenario.add_argument("--cache-marker-capabilities", choices=("baseline", "native-default", "native-no-auto"))
     scenario.add_argument("--system-policy", action="store_true")
@@ -6929,6 +7107,8 @@ def main():
     scenario.add_argument("--parallel-new-tools", nargs="?", const="live", choices=("live", "restart"),
                           help="核对双工具逆序回执；restart 结束原 CLI 并重启发送器")
     scenario.add_argument("--compacted-receipts", choices=("sse", "json"), help="验证压缩后带两张图片的工具回执")
+    scenario.add_argument("--compacted-install-handoff", choices=("sse", "json"),
+                          help="验证换代时带两张图片的压缩工具回执")
     scenario.add_argument("--reconnect-tool-stream", action="store_true")
     scenario.add_argument("--interrupted-tool-stream", nargs="?", const="before-tool",
                           choices=("before-tool", "after-tool-start"),
@@ -6951,6 +7131,7 @@ def main():
     parser.add_argument("--v1-ignore-rollback", nargs=2, type=Path, metavar=("OLD_SENDER", "OLD_RUNTIME"),
                         help="在已保存忽略策略的 V1 工具往返中切回上一发行发送器及配套启动器")
     args = parser.parse_args()
+    compacted_receipts = args.compacted_receipts or args.compacted_install_handoff
     recover_pending_tool = args.recover_pending_tool or args.parallel_new_tools == "restart" or args.tool_result_delay == 720
     if args.receipt_auto_tool_choice is not None and (
             args.auto_tool_choice is None or args.auto_tool_choice == args.receipt_auto_tool_choice):
@@ -7023,7 +7204,8 @@ def main():
     cache_markers = args.cache_markers or args.cache_marker_capabilities is not None
     trace_startup = (args.initial_idle_model_connection or args.trace_initial_startup or args.trace_recovery_resend or cache_markers
                      or args.cancel_before_response_headers is not None
-                     or args.stock_client or args.compacted_receipts is not None
+                     or args.stock_client or compacted_receipts is not None
+                     or args.magpie_tui_compatibility is not None
                      or args.model_connection_contract is not None or bool(args.external_signed_history)
                      or args.bound_signed_history is not None
                      or args.history_tool_images is not None or args.tool_receipt_images is not None
@@ -7063,7 +7245,7 @@ def main():
             parser.error("上一发行 V1 启动器摘要不符")
     stock_policy = ignore_rollback = None
     if (args.ignore_system_prompt or args.direct_versions or args.image_cache_contract or args.system_update_cancel
-            or args.compacted_receipts is not None
+            or compacted_receipts is not None or args.magpie_tui_compatibility is not None
             or args.tool_result_delay or args.install_handoff) and args.v1_runtime is None:
         from verify_tui_installed_direct_stock import install_stock_policy
 
@@ -7086,7 +7268,8 @@ def main():
                        recover_pending=(recover_pending_tool or args.oauth_rotation == "restart"
                                         or args.model_connection_contract == "restart"),
                        tool_result_delay=args.tool_result_delay,
-                       compacted_receipts=args.compacted_receipts,
+                       compacted_receipts=compacted_receipts, compacted_install=args.compacted_install_handoff is not None,
+                       magpie_compatibility=args.magpie_tui_compatibility,
                        install_handoff=bool(args.install_handoff),
                        model_connection_contract=args.model_connection_contract,
                        external_signed_history=args.external_signed_history,
