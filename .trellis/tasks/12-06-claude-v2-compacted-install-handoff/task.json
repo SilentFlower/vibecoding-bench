@@ -1,0 +1,50 @@
+{
+  "id": "claude-v2-compacted-install-handoff",
+  "name": "claude-v2-compacted-install-handoff",
+  "title": "修复 Claude V2 工具续轮和普通 Messages 兼容性",
+  "description": "换代后的压缩回执、同步子代理容量、普通文档续问和可选服务端声明均沿现有 Claude V2 入口续接。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "gateway",
+  "priority": "P2",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-12-06",
+  "completedAt": "2026-12-05",
+  "closeout": {
+    "status": "closed",
+    "closedAt": "2026-12-05T18:22:02Z",
+    "blockers": []
+  },
+  "branch": "fix/claude-v2-compacted-receipts",
+  "base_branch": "flower2api",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "intentRouting": {
+      "autoCreated": true,
+      "createdAt": "2026-12-05T17:57:41Z",
+      "contextKey": "codex_01a24733-0336-7cf2-a7c8-be005067f45d",
+      "implementationStarted": true
+    }
+  },
+  "progress": {
+    "completedSteps": [
+      "修复发送器换代中的压缩双图回执",
+      "接通单名额下同步子代理与父轮恢复",
+      "补齐普通 Messages 文档与可选服务端声明兼容",
+      "完成公开回放、回归和运行时规范同步"
+    ],
+    "partialStep": null,
+    "nextStep": "按发布流程在原 Claude Code 窗口复验换代双图续轮",
+    "notes": "隔离公开回放通过，包括 SSE 与 JSON 换代、单进程串行父子、可重试 503、热冷普通回执及独立 WebSearch。",
+    "updatedAt": "2026-12-05T18:22:02Z"
+  }
+}
