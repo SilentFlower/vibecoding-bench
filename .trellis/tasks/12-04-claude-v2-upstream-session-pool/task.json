@@ -1,0 +1,51 @@
+{
+  "id": "claude-v2-upstream-session-pool",
+  "name": "claude-v2-upstream-session-pool",
+  "title": "Claude V2 上游 Session 池与续轮隔离",
+  "description": "",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "platform",
+  "priority": "P2",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-12-04",
+  "completedAt": "2026-12-05",
+  "closeout": {
+    "status": "closed",
+    "closedAt": "2026-12-05T03:31:26Z",
+    "blockers": []
+  },
+  "branch": "feat/claude-v2-upstream-session-pool",
+  "base_branch": "flower2api",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "sourceTaskWorkspace": "/root/project/vibecoding-bench",
+    "implementationBaseline": "fc986626a7d900028221c2f752a6349145ea6bcb"
+  },
+  "progress": {
+    "updatedAt": "2026-12-05T03:31:26.541713+00:00",
+    "completedSteps": [
+      "实现并交付账号级 V2 上游池、持久绑定及续轮隔离",
+      "统一 UUID 大小写并兼容池绑定扩展字段，保留旧运行 ID",
+      "关闭池的新普通会话跳过写事务与账号锁，原固定绑定排空",
+      "收尾按精确范围核验并保护范围外暂存和工作区内容",
+      "通过针对性回归、两版真实 CLI 重检，完成规范同步及修复交付",
+      "兼容无关损坏历史条目，保留当前绑定和真实历史归属",
+      "可选池协议漏报或降版时，普通未绑定请求沿常规路径单次完成",
+      "保留开发前共享入口及原同步查询行为，收回越界草稿",
+      "原窗口完成本轮审查、回归证据复核和规范同步"
+    ],
+    "partialStep": null,
+    "nextStep": "按既有发布流程核对上线及生产采样",
+    "notes": "本轮范围为两处 V2 池新增误拦。Rust 899 项、Python TUI 355 项、协议协商 10 组和共享入口 17 组对照通过。两版真实 CLI 各覆盖 8 聊天、18 笔模型请求、4 个上游 ID，以及历史隔离、工具和子代理跨 TTL、重启与单次交付。当前源码摘要与验证记录对应。共享入口保持开发前原字符串规则，性能优化草稿已收回。全仓继承格式差异及上线后采样见研究证据。"
+  }
+}

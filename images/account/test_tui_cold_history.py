@@ -397,6 +397,25 @@ class ColdHistoryTests(TestCase):
             self.assertEqual(len(list(archive.parent.glob("*.jsonl"))), 3)
             self.assertEqual(archive.read_bytes(), completed)
 
+    def test_pool_cold_branches_keep_runtime_id_and_original_bytes(self):
+        """两个冷历史分支共享上游身份，各自保留确认历史及原档案。@return 无。"""
+        work, target = Path("/native/pool-workspace"), str(uuid4())
+        first = ColdHistory.from_request(self.body)
+        other = deepcopy(self.body)
+        other["messages"][0]["content"] = "独立历史分支"
+        second = ColdHistory.from_request(other)
+        with TemporaryDirectory() as directory:
+            config = Path(directory)
+            self.assertEqual(first.import_session(config, work, target, fixed_session=True), target)
+            active = _project_history_dir(config, work) / (target + ".jsonl")
+            original = active.read_bytes()
+            self.assertEqual(second.import_session(config, work, target, fixed_session=True), target)
+            archives = list(active.parent.glob("pool-*.jsonl"))
+            self.assertEqual([p.read_bytes() for p in archives], [original])
+            current = list(map(json.loads, active.read_text().splitlines()))
+            self.assertEqual({r["sessionId"] for r in current}, {target})
+            self.assertEqual(current[0]["message"]["content"], [{"type": "text", "text": "独立历史分支"}])
+
     def test_mismatched_disk_owner_is_not_replaced_or_used(self):
         """已有文件的原生会话或目录发生变化时拒绝恢复并保留文件。@return 无。"""
         plan = ColdHistory.from_request(self.body)

@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 
 from tui_workspace_launch import (
     IMPORT_BOUNDARY, HistoryReplay, WorkspaceLaunchObservation, _key, _project_history_dir,
-    launch_workspace_cli, publish_workspace_history, read_bound_history,
+    bound_upstream_session, launch_workspace_cli, publish_workspace_history, read_bound_history,
 )
 
 
@@ -103,6 +103,195 @@ class BoundLaunchTests(TestCase):
                 with self.subTest(field=field), self.assertRaises(ValueError):
                     self._start(launch={**self.launch, field: value})
             spawn.assert_not_called()
+
+    def test_pool_runtime_identity_keeps_private_storage_and_rejects_mismatched_submit(self):
+        """池 ID 只参与原生启动，错误提交及历史分支改号在 spawn 前被拒绝。@return 无。"""
+        target = str(uuid4())
+        pool = self.record.with_suffix(".pool.json")
+        pool.write_text(json.dumps({"version": 1, "native_session_id": self.native,
+                                    "upstream_session_id": target, "history_session_ids": [self.native, target]}))
+        pool.chmod(0o600)
+        self.assertEqual(bound_upstream_session(self.who, self.root), target)
+        launch = {**self.launch, "upstream_session_id": target}
+        with patch("tui_workspace_launch.Popen") as spawn:
+            self._start(launch=launch)
+            self.assertEqual(spawn.call_args.args[0][-2:], ["--session-id", target])
+            # 旧发送器的控制帧没有新增字段，宿主仍从可信伴随记录恢复原运行 ID。
+            self._start(launch=self.launch, who={**self.who, "continuation_only": True})
+            self.assertEqual(spawn.call_args.args[0][-2:], ["--session-id", target])
+            spawn.reset_mock()
+            with self.assertRaises(ValueError):
+                self._start(launch={**launch, "upstream_session_id": str(uuid4())})
+            with self.assertRaises(ValueError):
+                self._start(launch=launch, prepare_history=lambda *_: str(uuid4()))
+            spawn.assert_not_called()
+        original = json.loads(self.record.read_text())
+        self.assertEqual(original["native_session_id"], self.native)
+
+    def test_uppercase_pool_binding_accepts_extensions_and_preserves_runtime_spelling(self):
+        """大小写提交恢复旧运行 ID，旧控制帧写回时保留未知扩展。@return 无。"""
+        target = "AB12CD34-EF56-4789-8ABC-0123DEF45678"
+        side = self.record.with_suffix(".pool.json")
+        record = {"version": 1, "native_session_id": self.native.upper(),
+                  "upstream_session_id": target, "history_session_ids": [self.native.upper(), target, "旧记录", None],
+                  "future": {"nested": [1, {"enabled": True}], "label": "扩展元数据"}}
+        side.write_text(json.dumps(record))
+        side.chmod(0o600)
+        self.assertEqual(bound_upstream_session(self.who, self.root), target)
+        launch = {**self.launch, "upstream_session_id": target.lower()}
+        with patch("tui_workspace_launch.Popen") as spawn:
+            self._start(launch=launch)
+            self.assertEqual(spawn.call_args.args[0][-2:], ["--session-id", target])
+            self.history.parent.chmod(0o700)
+            self.history.parent.parent.chmod(0o700)
+            publish_workspace_history(self.config, self.cwd, target, lambda rows: False,
+                lambda sid: json.dumps({"type": "user", "cwd": str(self.cwd), "sessionId": sid,
+                                       "message": {"role": "user", "content": "私有历史"}}) + "\n",
+                boundary="confirmed", fixed_session=True)
+            self._start(launch=launch, resume=True, prepare_history=lambda *_: target.lower())
+            expected = _project_history_dir(self.config, self.cwd) / (target + ".jsonl")
+            self.assertEqual(spawn.call_args.args[0][-2:], ["--resume", str(expected)])
+            self._start()
+        saved = json.loads(side.read_text())
+        self.assertIsNone(saved["upstream_session_id"])
+        self.assertEqual(saved["future"], record["future"])
+        self.assertEqual(saved["history_session_ids"], record["history_session_ids"])
+        with patch("tui_workspace_launch.Popen") as spawn:
+            self._start()
+            self.assertEqual(spawn.call_args.args[0][-2:], ["--session-id", self.native])
+
+    def test_pool_extensions_keep_version_owner_and_binding_validation(self):
+        """扩展字段兼容时仍拒绝已知核心字段的错误值与错误归属。@return 无。"""
+        target = "AB12CD34-EF56-4789-8ABC-0123DEF45678"
+        record = {"version": 1, "native_session_id": self.native,
+                  "upstream_session_id": target, "history_session_ids": [self.native, target],
+                  "future": {"anything": [False, None, {}]}}
+        side = self.record.with_suffix(".pool.json")
+        for field, value in (("version", 2), ("native_session_id", str(uuid4())),
+                             ("history_session_ids", {"invalid": "container"}),
+                             ("upstream_session_id", True), ("upstream_session_id", "bad-uuid")):
+            with self.subTest(field=field, value=value):
+                side.write_text(json.dumps({**record, field: value}))
+                side.chmod(0o600)
+                with self.assertRaises(ValueError):
+                    bound_upstream_session(self.who, self.root)
+
+    def test_bad_old_history_allows_current_launch(self):
+        """当前绑定独立核对，坏旧条目兼容启动，解绑保留可信旧 ID。@return 无。"""
+        side = self.record.with_suffix(".pool.json")
+        for target in (None, "AB12CD34-EF56-4789-8ABC-0123DEF45678"):
+            with self.subTest(target=target):
+                record = {"version": 1, "native_session_id": self.native,
+                          "upstream_session_id": target,
+                          "history_session_ids": [None, 17, {"old": True}, "坏旧条目"]}
+                side.write_text(json.dumps(record))
+                side.chmod(0o600)
+                launch = {**self.launch, "upstream_session_id": target} if target else self.launch
+                with patch("tui_workspace_launch.Popen") as spawn:
+                    self.assertEqual(bound_upstream_session(self.who, self.root), target)
+                    self._start(launch=launch)
+                    self.assertEqual(spawn.call_args.args[0][-2:], ["--session-id", target or self.native])
+                if target is not None:
+                    with patch("tui_workspace_launch.Popen"):
+                        self._start()
+                    saved = json.loads(side.read_text())
+                    self.assertIsNone(saved["upstream_session_id"])
+                    self.assertEqual(saved["history_session_ids"], [*record["history_session_ids"], target])
+                    with patch("tui_workspace_launch.Popen"):
+                        self._start()
+
+    def test_current_history_still_requires_its_bound_session_and_work_directory(self):
+        """有效当前档案可恢复，错会话、错目录和异常权限各自退出来源核对。@return 无。"""
+        target = str(uuid4()).upper()
+        side = self.record.with_suffix(".pool.json")
+        side.write_text(json.dumps({"version": 1, "native_session_id": self.native,
+                                   "upstream_session_id": target, "history_session_ids": [None, "坏旧条目"]}))
+        side.chmod(0o600)
+        config = self.root / "tui-sessions" / self.native / "home" / ".claude"
+        config.mkdir(mode=0o700, parents=True)
+        row = {"type": "user", "cwd": str(self.cwd), "sessionId": target,
+               "message": {"role": "user", "content": "本会话历史"}}
+        publish_workspace_history(config, self.cwd, target, lambda _: False,
+                                  lambda _: json.dumps(row) + "\n", boundary="confirmed", fixed_session=True)
+        read = lambda rows: [item["message"]["content"] for item in rows]
+        self.assertEqual(list(read_bound_history(self.who, self.root, read)), [["本会话历史"]])
+        active = _project_history_dir(config, self.cwd) / (target + ".jsonl")
+        for key, value in (("sessionId", str(uuid4())), ("cwd", str(self.root))):
+            active.write_text(json.dumps({**row, key: value}) + "\n")
+            self.assertEqual(list(read_bound_history(self.who, self.root, read)), [])
+        active.write_text(json.dumps(row) + "\n")
+        active.chmod(0o666)
+        self.assertEqual(list(read_bound_history(self.who, self.root, read)), [])
+
+    def test_legacy_cold_import_inherits_pool_identity_from_host(self):
+        """旧内核沿原函数签名导入时，由兼容宿主固定 UUID 并归档历史分叉。@return 无。"""
+        self.history.parent.chmod(0o700)
+        self.history.parent.parent.chmod(0o700)
+        target = str(uuid4())
+        side = self.record.with_suffix(".pool.json")
+        side.write_text(json.dumps({"version": 1, "native_session_id": self.native,
+                                   "upstream_session_id": target, "history_session_ids": [self.native, target]}))
+        side.chmod(0o600)
+        self.who["continuation_only"] = True
+
+        def legacy_import(config, work, session):
+            return publish_workspace_history(config, work, session, lambda rows: False,
+                lambda sid: json.dumps({"type": "user", "cwd": str(work), "sessionId": sid,
+                                       "message": {"role": "user", "content": "旧版确认历史"}}) + "\n",
+                boundary="legacy-confirmed")
+
+        with patch("tui_workspace_launch.Popen") as spawn:
+            self._start(launch=self.launch, prepare_history=legacy_import, resume=True)
+            expected = _project_history_dir(self.config, self.cwd) / (target + ".jsonl")
+            self.assertEqual(spawn.call_args.args[0][-2:], ["--resume", str(expected)])
+            self._start(launch=self.launch, prepare_history=legacy_import, resume=True)
+            self.assertEqual(spawn.call_args.args[0][-2:], ["--resume", str(expected)])
+            self.assertEqual(len(list(expected.parent.glob("pool-*.jsonl"))), 1)
+
+    def test_legacy_sender_new_actor_releases_old_pool_identity_and_keeps_history_sources(self):
+        """旧发送器新建普通 actor 时恢复目录号，历次可信历史仍可读取。@return 无。"""
+        target = str(uuid4())
+        side = self.record.with_suffix(".pool.json")
+        side.write_text(json.dumps({"version": 1, "native_session_id": self.native,
+                                   "upstream_session_id": target, "history_session_ids": [self.native, target]}))
+        side.chmod(0o600)
+        with patch("tui_workspace_launch.Popen") as spawn:
+            with self.assertRaises(ValueError):
+                self._start(launch={**self.launch, "work_dir": str(self.root)})
+            self.assertEqual(bound_upstream_session(self.who, self.root), target)
+            self._start()
+            self.assertEqual(spawn.call_args.args[0][-2:], ["--session-id", self.native])
+        self.assertIsNone(bound_upstream_session(self.who, self.root))
+        self.assertEqual(json.loads(side.read_text())["history_session_ids"], [self.native, target])
+
+    def test_pool_fixed_history_preserves_old_branch_and_exposes_each_owned_archive(self):
+        """冷分支保持池 ID，旧历史完整归档并参与同一私有绑定的来源验证。@return 无。"""
+        target = str(uuid4()).upper()
+        pool = self.record.with_suffix(".pool.json")
+        pool.write_text(json.dumps({"version": 1, "native_session_id": self.native,
+                                    "upstream_session_id": target, "history_session_ids": [self.native, target, None]}))
+        pool.chmod(0o600)
+        config = self.root / "tui-sessions" / self.native / "home" / ".claude"
+        config.mkdir(mode=0o700, parents=True)
+        work = self.cwd
+
+        def render(text):
+            return lambda sid: json.dumps({"type": "user", "cwd": str(work), "sessionId": sid,
+                                           "message": {"role": "user", "content": text}}) + "\n"
+
+        publish_workspace_history(config, work, target, lambda rows: False, render("历史 A"),
+                                  boundary="a", fixed_session=True)
+        active = _project_history_dir(config, work) / (target + ".jsonl")
+        before = active.read_bytes()
+        selected = publish_workspace_history(config, work, target, lambda rows: False, render("历史 B"),
+                                             boundary="b", fixed_session=True)
+        self.assertEqual(selected, target)
+        archives = list(active.parent.glob("pool-*.jsonl"))
+        self.assertEqual(len(archives), 1)
+        self.assertEqual(archives[0].read_bytes(), before)
+        observed = list(read_bound_history(self.who, self.root,
+                        lambda rows: [r["message"]["content"] for r in rows]))
+        self.assertCountEqual(observed, [["历史 A"], ["历史 B"]])
 
     def test_read_history_uses_the_original_binding_to_verify_branches(self):
         """同项目的相邻会话分叉仍由各自绑定确定。@return 无。"""

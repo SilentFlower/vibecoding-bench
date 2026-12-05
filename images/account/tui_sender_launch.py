@@ -29,6 +29,7 @@ from tui_messages import (
     ModelResponseError, encode, valid_model_header_value,
 )
 from tui_workspace_launch import WorkspaceLaunchObservation, bind_transient_workspace, launch_workspace_cli
+import tui_workspace_launch
 
 
 VERSION = "2.1.293"
@@ -438,7 +439,9 @@ def transient_workspace(reservation: dict, command: dict) -> TemporaryDirectory:
     temporary = TemporaryDirectory(dir=parent)
     try:
         storage = Path(temporary.name)
-        command["workspace"] = bind_transient_workspace(reservation, storage)
+        pooled = command.get("upstream_session_id")
+        options = {"upstream_session_id": pooled} if SESSION_POOL_PROTOCOL == 2 and pooled is not None else {}
+        command["workspace"] = bind_transient_workspace(reservation, storage, **options)
         command["_classifier_storage"] = storage
         return temporary
     except BaseException:
@@ -450,6 +453,9 @@ def _session_storage(command):
     # 私有协议原帧是 JSON。只有当前事件源能注入这个受控的 Path 实例。
     storage = command.get("_classifier_storage")
     return storage if isinstance(storage, Path) else STORAGE
+
+
+SESSION_POOL_PROTOCOL = getattr(tui_workspace_launch, "SESSION_POOL_PROTOCOL", None)
 
 
 def session_paths(command: dict) -> tuple[Path, Path]:

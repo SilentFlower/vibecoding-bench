@@ -49,6 +49,7 @@ pub(crate) mod task_proxy_ticket;
 pub mod telemetry;
 pub(crate) mod tui_backend;
 mod tui_native_drain;
+pub(crate) use tui_native_drain::TUI_V2_RECEIPT_VERSION;
 pub(crate) mod tui_receipt_recovery;
 mod tui_reconnect;
 #[cfg(target_os = "linux")]

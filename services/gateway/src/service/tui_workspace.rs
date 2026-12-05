@@ -6,18 +6,20 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{Identity, submission_log};
 use crate::error::AppError;
+use crate::service::runtime_transport::tui_session_uuid;
 
 /// 首次提交前的目录线索。取消预留时随连接释放。
 pub(super) struct Candidate {
     client_path: Option<String>,
     new_turn: bool,
     branch: Option<String>,
+    pool_mutable: bool,
 }
 
 /// 身份与目录保存在账号私有文件中，原生会话号由服务端创建。
@@ -27,6 +29,118 @@ struct Binding {
     session_key: String,
     client_path: Option<String>,
     native_session_id: String,
+}
+
+/// 上游 ID 单独保存，原工作区记录继续兼容旧发送器的严格解析。
+#[derive(Deserialize, Serialize)]
+struct PoolBinding {
+    version: u32,
+    native_session_id: String,
+    upstream_session_id: Option<String>,
+    history_session_ids: Vec<Value>,
+    #[serde(flatten)]
+    extensions: Map<String, Value>,
+}
+
+fn pool_binding(
+    base: &Path,
+    binding: &Binding,
+    new_turn: bool,
+    target: Option<&str>,
+) -> Result<Option<String>, AppError> {
+    let path = base.join(format!("{}.pool.json", binding.session_key));
+    let mut record = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => {
+            submission_log::private_file(&file).map_err(|_| super::unavailable())?;
+            let record: PoolBinding =
+                serde_json::from_reader(BufReader::new(file)).map_err(|_| super::unavailable())?;
+            if record.version != 1
+                || !record
+                    .native_session_id
+                    .eq_ignore_ascii_case(&binding.native_session_id)
+                || record
+                    .upstream_session_id
+                    .as_deref()
+                    .is_some_and(|id| !tui_session_uuid(id))
+            {
+                return Err(super::unavailable());
+            }
+            record
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if target.is_none() {
+                return Ok(None);
+            }
+            PoolBinding {
+                version: 1,
+                native_session_id: binding.native_session_id.clone(),
+                upstream_session_id: None,
+                history_session_ids: vec![json!(binding.native_session_id)],
+                extensions: Map::new(),
+            }
+        }
+        Err(_) => return Err(super::unavailable()),
+    };
+    if !new_turn {
+        if target.is_some_and(|target| {
+            !record
+                .upstream_session_id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(target))
+        }) {
+            return Err(AppError::ServiceUnavailable(
+                "V2 上游绑定与原进程不符".into(),
+            ));
+        }
+        return Ok(record.upstream_session_id);
+    }
+    if target.is_some_and(|id| !tui_session_uuid(id)) {
+        return Err(super::invalid_identity());
+    }
+    // 相同 UUID 的写法差异不改变已落盘的运行 ID，保证旧历史文件仍按原名称恢复。
+    let next = target.map(|id| {
+        record
+            .upstream_session_id
+            .as_deref()
+            .filter(|old| old.eq_ignore_ascii_case(id))
+            .unwrap_or(id)
+            .to_owned()
+    });
+    // 变更当前身份之前保存已核对的旧 ID，旧条目缺失时仍能查验其私有归档。
+    for id in record.upstream_session_id.iter().chain(next.iter()) {
+        if !record
+            .history_session_ids
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|old| old.eq_ignore_ascii_case(id))
+        {
+            record.history_session_ids.push(json!(id));
+        }
+    }
+    record.upstream_session_id = next;
+    let pending = base.join(".pool-binding.pending");
+    match fs::remove_file(&pending) {
+        Ok(()) => (),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(_) => return Err(super::unavailable()),
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&pending)
+        .map_err(|_| super::unavailable())?;
+    file.write_all(&serde_json::to_vec(&record).map_err(|_| super::unavailable())?)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| super::unavailable())?;
+    fs::rename(&pending, &path)
+        .and_then(|_| File::open(base)?.sync_all())
+        .map_err(|_| super::unavailable())?;
+    Ok(record.upstream_session_id)
 }
 
 fn absolute_client_path(text: &str) -> bool {
@@ -138,6 +252,11 @@ fn create_private(path: &Path) -> io::Result<File> {
 }
 
 impl Candidate {
+    /// 标记已确认冷启动可更新上游绑定。@param mutable 是否创建新的原生 actor。@return 当前目录候选。
+    pub(super) fn with_pool_admission(mut self, mutable: bool) -> Self {
+        self.pool_mutable = mutable;
+        self
+    }
     /// 仅解析投递到支持工作区的事件源的 Messages 正文。
     /// @param body 已冻结的入站正文。@param new_turn 是否允许首次创建。
     /// @param branch 由已绑定源生成的子会话 UUID。@return 准备阶段的目录线索。
@@ -152,6 +271,7 @@ impl Candidate {
                 client_path: None,
                 new_turn,
                 branch,
+                pool_mutable: new_turn,
             });
         }
         let parsed: Value = serde_json::from_slice(body).map_err(|_| super::invalid_identity())?;
@@ -159,12 +279,25 @@ impl Candidate {
             client_path: initial_path(&parsed).map(str::to_owned),
             new_turn,
             branch,
+            pool_mutable: new_turn,
         })
     }
 
     /// 原子绑定或读取已有会话。跨进程争用时采用已落盘的首轮目录。
     /// @param root 账号私有卷。@param identity 已校验的账号、主体与会话。@return 交给源的启动资料位置及原生会话号。
+    #[cfg(test)]
     pub(super) fn bind(self, root: &Path, identity: &Identity) -> Result<Value, AppError> {
+        self.bind_upstream(root, identity, None)
+    }
+
+    /// 将运行 ID 与独立存储目录绑定。@param root 账号卷。@param identity 已鉴权身份。
+    /// @param upstream 本轮选定的池 ID。@return 从实际持久绑定读回的启动资料。
+    pub(super) fn bind_upstream(
+        self,
+        root: &Path,
+        identity: &Identity,
+        upstream: Option<&str>,
+    ) -> Result<Value, AppError> {
         let unavailable = |_| AppError::ServiceUnavailable("V2 工作区绑定存储不可用".into());
         let missing = || {
             if identity.continuation_only {
@@ -176,8 +309,7 @@ impl Candidate {
         };
         submission_log::directory(root).map_err(unavailable)?;
         // 已发布的绑定只在首次创建时原子写入。续轮读取不应等待不相关的提交或取消写入账本。
-        let _lock = self
-            .new_turn
+        let _lock = (self.new_turn || self.pool_mutable)
             .then(|| submission_log::lock(root))
             .transpose()
             .map_err(unavailable)?;
@@ -265,16 +397,149 @@ impl Candidate {
             submission_log::directory(&cwd).map_err(unavailable)?;
         }
         // 原文可能超过控制帧预算。源可从私有绑定文件读取完整目录，控制通道只传固定长度字段。
-        Ok(
-            json!({"version":1, "work_dir":cwd, "binding_file":path, "native_session_id":binding.native_session_id}),
-        )
+        let upstream = pool_binding(&base, &binding, self.pool_mutable, upstream)?;
+        let mut launch = json!({"version":1, "work_dir":cwd, "binding_file":path, "native_session_id":binding.native_session_id});
+        if let Some(id) = upstream {
+            launch["upstream_session_id"] = json!(id);
+        }
+        Ok(launch)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env::temp_dir;
     use std::sync::{Arc, Barrier};
+
+    /// 坏旧条目兼容当前绑定，解绑后保留已核验的恢复来源。@return 无。
+    #[test]
+    fn pool_binding_accepts_bad_old_history_and_keeps_current_recovery_source() {
+        let root = temp_dir().join(format!("pooled-old-history-{}", Uuid::new_v4()));
+        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let who = turn(1, &Uuid::new_v4().to_string());
+        let target = "AB12CD34-EF56-4789-8ABC-0123DEF45678";
+        let lower = target.to_ascii_lowercase();
+        let bind = |id| {
+            Candidate::from_request(b"{}", true, None)
+                .unwrap()
+                .bind_upstream(&root, &who, id)
+        };
+        let original = bind(Some(target)).unwrap();
+        let side =
+            Path::new(original["binding_file"].as_str().unwrap()).with_extension("pool.json");
+        let mut record: Value = serde_json::from_slice(&fs::read(&side).unwrap()).unwrap();
+        let bad = json!([null, 17, {"old":true}, "旧的坏条目"]);
+        record["history_session_ids"] = bad.clone();
+        fs::write(&side, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert_eq!(bind(Some(&lower)).unwrap(), original);
+        let cleared = bind(None).unwrap();
+        assert!(cleared.get("upstream_session_id").is_none());
+        let mut saved: Value = serde_json::from_slice(&fs::read(&side).unwrap()).unwrap();
+        assert!(saved["upstream_session_id"].is_null());
+        assert_eq!(
+            &saved["history_session_ids"].as_array().unwrap()[..4],
+            bad.as_array().unwrap().as_slice()
+        );
+        assert_eq!(
+            saved["history_session_ids"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap(),
+            target
+        );
+        saved["history_session_ids"] = bad.clone();
+        fs::write(&side, serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert_eq!(bind(None).unwrap(), cleared);
+        let saved: Value = serde_json::from_slice(&fs::read(&side).unwrap()).unwrap();
+        assert_eq!(saved["history_session_ids"], bad);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 大写旧绑定及扩展字段继续可读，同值大小写续轮保留原运行 ID。@return 无。
+    #[test]
+    fn pooled_binding_accepts_uuid_case_and_preserves_extensions() {
+        let root = std::env::temp_dir().join(format!("pooled-case-{}", Uuid::new_v4()));
+        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let who = turn(1, &Uuid::new_v4().to_string());
+        let target = "AB12CD34-EF56-4789-8ABC-0123DEF45678";
+        let bind = |new, id: &str| {
+            Candidate::from_request(br#"{"messages":[]}"#, new, None)
+                .unwrap()
+                .with_pool_admission(new)
+                .bind_upstream(&root, &who, Some(id))
+        };
+        let original = bind(true, target).unwrap();
+        let side =
+            Path::new(original["binding_file"].as_str().unwrap()).with_extension("pool.json");
+        let mut record: Value = serde_json::from_slice(&fs::read(&side).unwrap()).unwrap();
+        record["future"] = json!({"nested": [1, {"enabled": true}], "label": "扩展元数据"});
+        let history = record["history_session_ids"].as_array_mut().unwrap();
+        history.extend([json!("损坏的旧记录"), Value::Null]);
+        record["native_session_id"] = json!(
+            record["native_session_id"]
+                .as_str()
+                .unwrap()
+                .to_ascii_uppercase()
+        );
+        fs::write(&side, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert_eq!(bind(false, &target.to_ascii_lowercase()).unwrap(), original);
+        assert_eq!(bind(true, &target.to_ascii_lowercase()).unwrap(), original);
+        let saved: Value = serde_json::from_slice(&fs::read(&side).unwrap()).unwrap();
+        assert_eq!(saved["future"], record["future"]);
+        assert_eq!(saved["upstream_session_id"], target);
+        assert_eq!(saved["history_session_ids"], record["history_session_ids"]);
+        assert!(bind(false, &Uuid::new_v4().to_string()).is_err());
+        for (field, value) in [
+            ("version", json!(2)),
+            ("native_session_id", json!(Uuid::new_v4().to_string())),
+        ] {
+            let mut invalid = saved.clone();
+            invalid[field] = value;
+            fs::write(&side, serde_json::to_vec(&invalid).unwrap()).unwrap();
+            assert!(bind(false, target).is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 多个聊天共享上游 ID 时保留不同存储与旧记录格式，续轮拒绝更换 ID。@return 无。
+    #[test]
+    fn pooled_runtime_is_separate_from_storage_and_cold_rebinding() {
+        let root = std::env::temp_dir().join(format!("pooled-workspace-{}", Uuid::new_v4()));
+        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let pooled = Uuid::new_v4().to_string();
+        let first = turn(1, &Uuid::new_v4().to_string());
+        let second = turn(1, &Uuid::new_v4().to_string());
+        let bind = |who: &Identity, new, mutable, id: Option<&str>| {
+            Candidate::from_request(br#"{"messages":[]}"#, new, None)
+                .unwrap()
+                .with_pool_admission(mutable)
+                .bind_upstream(&root, who, id)
+        };
+        let a = bind(&first, true, true, Some(&pooled)).unwrap();
+        let b = bind(&second, true, true, Some(&pooled)).unwrap();
+        assert_ne!(a["native_session_id"], b["native_session_id"]);
+        assert_eq!(a["upstream_session_id"], b["upstream_session_id"]);
+        let old: Binding =
+            serde_json::from_slice(&fs::read(a["binding_file"].as_str().unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(
+            old.native_session_id,
+            a["native_session_id"].as_str().unwrap()
+        );
+        assert_eq!(bind(&first, false, false, Some(&pooled)).unwrap(), a);
+        let next = Uuid::new_v4().to_string();
+        assert!(bind(&first, false, false, Some(&next)).is_err());
+        let changed = bind(&first, false, true, Some(&next)).unwrap();
+        assert_eq!(changed["native_session_id"], a["native_session_id"]);
+        assert_eq!(changed["upstream_session_id"], next);
+        let side = Path::new(a["binding_file"].as_str().unwrap()).with_extension("pool.json");
+        let record: PoolBinding = serde_json::from_slice(&fs::read(side).unwrap()).unwrap();
+        assert!(record.history_session_ids.contains(&json!(pooled)));
+        assert!(record.history_session_ids.contains(&json!(next)));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     fn turn(principal: i64, session: &str) -> Identity {
         Identity {
@@ -398,6 +663,7 @@ mod tests {
                     client_path: Some(p.into()),
                     new_turn: true,
                     branch: None,
+                    pool_mutable: true,
                 }
                 .bind(&root, &turn(1, "same"))
                 .unwrap()
@@ -414,6 +680,7 @@ mod tests {
                 client_path: p,
                 new_turn,
                 branch: None,
+                pool_mutable: new_turn,
             }
             .bind(&root, &turn(who, session))
         };

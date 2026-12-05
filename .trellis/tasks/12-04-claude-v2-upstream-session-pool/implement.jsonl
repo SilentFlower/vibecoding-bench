@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/gateway/backend/service-architecture.md", "reason": "账号池、准入和遥测映射合同"}
+{"file": ".trellis/spec/gateway/backend/settings-database.md", "reason": "追加迁移、协议协商与最终写出诊断"}
+{"file": ".trellis/spec/gateway/backend/testing-quality.md", "reason": "Rust 质量与回归验证要求"}
+{"file": ".trellis/spec/orchestrator/backend/account-runtime-v3.md", "reason": "原生 CLI、工作区、回执和恢复合同"}
+{"file": ".trellis/spec/orchestrator/backend/quality-guidelines.md", "reason": "Python 质量与隔离验收要求"}
+{"file": ".trellis/tasks/12-04-claude-v2-upstream-session-pool/research/pool-evidence.md", "reason": "生产基线及真实 CLI 跨 TTL 实验证据"}

@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack
+from contextvars import ContextVar
 from dataclasses import dataclass
 from fcntl import LOCK_EX, flock
 from hashlib import sha256
@@ -19,6 +20,8 @@ from runtime_files import atomic_json, atomic_text, directory_fd, private_direct
 
 
 IMPORT_BOUNDARY = "flower2apiImportBoundary"
+SESSION_POOL_PROTOCOL = 2
+_FIXED_SESSION = ContextVar("tui_fixed_session", default=None)
 _ReadResult = TypeVar("_ReadResult")
 
 
@@ -108,9 +111,20 @@ def _binding_path(reservation: dict, storage: Path):
     return scope, session, key, storage / "tui-workspaces" / (key + ".json")
 
 
-def bind_transient_workspace(reservation: dict, storage: Path) -> dict:
+def _session_uuid(value: object) -> bool:
+    """核对会话 UUID 的连字符格式，保留原有大小写。@param value 待核对值。@return 是否合法。"""
+    if not isinstance(value, str) or len(value) != 36:
+        return False
+    try:
+        return str(UUID(value)) == value.lower()
+    except ValueError:
+        return False
+
+
+def bind_transient_workspace(reservation: dict, storage: Path, *, upstream_session_id: str | None = None) -> dict:
     """在一次性账号目录内建立可由原启动器核对的绑定。
     @param reservation 已认领的独立判定预留。@param storage 本轮独占的空目录。@return 固定启动位置。
+    @param upstream_session_id 可选，已认证的池运行 ID，临时存储仍独立分配。
     """
     scope, session, key, binding = _binding_path(reservation, storage)
     private_directory(binding.parent)
@@ -118,7 +132,14 @@ def bind_transient_workspace(reservation: dict, storage: Path) -> dict:
     private_directory(work)
     native_id = str(uuid4())
     atomic_json(binding, {"session_key": key, "client_path": None, "native_session_id": native_id})
-    return {"version": 1, "work_dir": str(work), "binding_file": str(binding), "native_session_id": native_id}
+    launch = {"version": 1, "work_dir": str(work), "binding_file": str(binding), "native_session_id": native_id}
+    if upstream_session_id is not None:
+        if not _session_uuid(upstream_session_id):
+            raise ValueError("临时会话的上游 UUID 无效")
+        atomic_json(binding.with_suffix(".pool.json"), {"version": 1, "native_session_id": native_id,
+            "upstream_session_id": upstream_session_id, "history_session_ids": [native_id, upstream_session_id]})
+        launch["upstream_session_id"] = upstream_session_id
+    return launch
 
 
 def _read_binding(stack: ExitStack, scope, session: str, key: str, path: Path) -> tuple[str, Path]:
@@ -133,6 +154,45 @@ def _read_binding(stack: ExitStack, scope, session: str, key: str, path: Path) -
     return native_id, path.parent / project
 
 
+def _history_ids(record: dict) -> set[str]:
+    # 旧条目只用于选择可恢复的档案，单条损坏不应阻断其它历史或本次启动。
+    return {value.lower() for value in record["history_session_ids"] if _session_uuid(value)}
+
+
+def _pool_record(stack: ExitStack, binding: Path, native_id: str) -> dict:
+    path = binding.with_suffix(".pool.json")
+    directory = _owned_dir(stack, path.parent)
+    try:
+        with _owned_file(directory, path.name) as stream:
+            record = json.load(stream)
+    except FileNotFoundError:
+        return {"upstream_session_id": None, "history_session_ids": [native_id]}
+    if (not isinstance(record, dict)
+            or not {"version", "native_session_id", "upstream_session_id", "history_session_ids"}.issubset(record)
+            or type(record["version"]) is not int or record["version"] != 1
+            or not _session_uuid(record["native_session_id"])
+            or record["native_session_id"].lower() != native_id.lower()
+            or not isinstance(record["history_session_ids"], list)):
+        raise ValueError("V2 上游会话绑定无效")
+    upstream = record["upstream_session_id"]
+    if upstream is not None and not _session_uuid(upstream):
+        raise ValueError("V2 上游会话绑定与私有历史不符")
+    return record
+
+
+def bound_upstream_session(reservation: dict, storage: Path) -> str | None:
+    """读取已恢复原轮的持久上游身份。@param reservation 已鉴权执行键。@param storage 账号卷。
+    @return 已绑定的池 ID，旧格式或尚未建立工作区时为空。
+    """
+    with ExitStack() as stack:
+        scope, session, key, path = _binding_path(reservation, storage)
+        try:
+            native_id, _ = _read_binding(stack, scope, session, key, path)
+        except FileNotFoundError:
+            return None
+        return _pool_record(stack, path, native_id)["upstream_session_id"]
+
+
 def read_bound_history(
     reservation: dict, storage: Path, read: Callable[[Iterator[dict]], _ReadResult],
 ) -> Iterator[_ReadResult]:
@@ -142,7 +202,12 @@ def read_bound_history(
     """
     try:
         with ExitStack() as stack:
-            native_id, work = _read_binding(stack, *_binding_path(reservation, storage))
+            fields = _binding_path(reservation, storage)
+            native_id, work = _read_binding(stack, *fields)
+            pool = _pool_record(stack, fields[-1], native_id)
+            history_ids = _history_ids(pool) | {native_id.lower()}
+            if pool["upstream_session_id"] is not None:
+                history_ids.add(pool["upstream_session_id"].lower())
             config = storage / "tui-sessions" / native_id / "home" / ".claude"
             project = _owned_dir(stack, _project_history_dir(config, work))
             names = set(os.listdir(project))
@@ -152,12 +217,16 @@ def read_bound_history(
                 if candidate == name:
                     continue
                 try:
-                    if str(UUID(candidate)) != candidate or UUID(candidate).version != 4:
+                    archived = re.fullmatch(r"pool-([0-9a-fA-F-]{36})-([0-9a-fA-F-]{36})", candidate)
+                    runtime_id = archived[1] if archived is not None else candidate
+                    if (not _session_uuid(runtime_id)
+                            or archived is not None and (runtime_id.lower() not in history_ids
+                                                         or not _session_uuid(archived[2]))):
                         continue
                     with _owned_file(project, name) as stream:
-                        rows = _main_history(stream, work, candidate)
+                        rows = _main_history(stream, work, runtime_id)
                         first = next(rows)
-                        if candidate != native_id:
+                        if archived is None and candidate.lower() not in history_ids:
                             boundary = first.get(IMPORT_BOUNDARY)
                             if not isinstance(boundary, str) or not re.fullmatch(r"[0-9a-f]{64}", boundary):
                                 continue
@@ -210,6 +279,7 @@ def publish_workspace_history(
     render: Callable[[str], str | Iterable[str]] | None,
     *, boundary: str, replay: Callable[[Iterator[dict], str], Path | None] | None = None,
     observation: WorkspaceLaunchObservation | None = None,
+    fixed_session: bool = False,
 ) -> str | HistoryReplay:
     """按工作区绑定选择新会话或发布已核对的历史。
 
@@ -221,9 +291,12 @@ def publish_workspace_history(
     @param boundary 规范化确认历史和生效设置的摘要。
     @param replay 可选，在已推进的同一分叉上为本次启动保存确认前缀。
     @param observation 可选，同一 CLI 启动的外部历史发布记录。
+    @param fixed_session 原生池固定运行 ID，历史分支归档到同一私有目录。
     @return 本次会话 UUID，或带临时确认前缀的同一分叉。
     """
-    if str(UUID(native_id)) != native_id or UUID(native_id).version != 4:
+    # 回滚到旧会话内核时，宿主仍从可信绑定施加运行 ID，旧导入函数继续使用原签名。
+    fixed_session = fixed_session or _FIXED_SESSION.get() == native_id
+    if not _session_uuid(native_id) or not fixed_session and UUID(native_id).version != 4:
         raise ValueError("冷导入需要已绑定的原生会话 UUID")
     project = _project_history_dir(config, work)
     private_directory(project.parent)
@@ -232,6 +305,26 @@ def publish_workspace_history(
         directory = _owned_dir(stack, project)
         # 所有导入者在同一个目录内完成比较和原子发布。原有会话记录可能仍是恢复或分支的依据。
         flock(directory, LOCK_EX)
+        if fixed_session:
+            # 冷分支保留旧档，再用同一运行 ID 发布当前确认历史。CLI 从原生 sessionId 选择出站 ID。
+            name = native_id + ".jsonl"
+            try:
+                with _owned_file(directory, name) as stream:
+                    try:
+                        if matches(_main_history(stream, work, native_id)):
+                            return native_id
+                    except _MissingMainHistory:
+                        pass
+                archive = f"pool-{native_id}-{uuid4()}.jsonl"
+                os.rename(name, archive, src_dir_fd=directory, dst_dir_fd=directory)
+                os.fsync(directory)
+            except FileNotFoundError:
+                pass
+            if render is not None:
+                atomic_text(project / name, render(native_id), replace=False)
+                if observation is not None:
+                    observation.history_published = True
+            return native_id
         candidate = native_id
         for revision in count():
             name = candidate + ".jsonl"
@@ -314,15 +407,42 @@ def launch_workspace_cli(
         if str(work) != launch["work_dir"]:
             raise ValueError("V2 提交工作目录不属于当前绑定")
         cwd = _owned_dir(stack, work)
+        pool = _pool_record(stack, path, native_id)
+        upstream = pool["upstream_session_id"]
+        if (upstream is not None and "upstream_session_id" not in launch
+                and not reservation.get("continuation_only", False)):
+            # 旧发送器启动新的普通 actor 时恢复原行为；有效工具回执仍保留原池身份。
+            history = pool["history_session_ids"]
+            if upstream.lower() not in _history_ids(pool):
+                history = [*history, upstream]
+            pool = {**pool, "upstream_session_id": None, "history_session_ids": history}
+            atomic_json(path.with_suffix(".pool.json"), pool)
+            upstream = None
+        if "upstream_session_id" in launch:
+            submitted = launch["upstream_session_id"]
+            if ((submitted is None) != (upstream is None)
+                    or submitted is not None and (not _session_uuid(submitted)
+                                                   or submitted.lower() != upstream.lower())):
+                raise ValueError("V2 提交上游身份与持久绑定不符")
+        if upstream is not None:
+            native_id = upstream
         replay = None
         if prepare_history is not None:
-            selected = prepare_history(config_dir, work, native_id)
+            fixed = _FIXED_SESSION.set(upstream)
+            try:
+                selected = prepare_history(config_dir, work, native_id)
+            finally:
+                _FIXED_SESSION.reset(fixed)
             if isinstance(selected, HistoryReplay):
                 native_id, replay = selected.native_id, selected.path
             else:
                 native_id = selected
-            if str(UUID(native_id)) != native_id or UUID(native_id).version != 4:
+            if not _session_uuid(native_id) or upstream is None and UUID(native_id).version != 4:
                 raise ValueError("V2 导入历史未返回原生会话 UUID")
+            if upstream is not None:
+                if native_id.lower() != upstream.lower():
+                    raise ValueError("V2 导入历史改变了已固定的上游身份")
+                native_id = upstream
             if resume is None:
                 resume = True
         session_args = ["--session-id", native_id]
@@ -334,7 +454,10 @@ def launch_workspace_cli(
                 if not recover_incomplete_history or prepare_history is not None or resume is not None:
                     raise
                 # 旧回执的正文已由账本核对。写主轮前退出的原档不参与恢复，另开会话保留原档和绑定。
-                session_args = ["--session-id", str(uuid4())]
+                if upstream is not None:
+                    publish_workspace_history(config_dir, work, upstream, lambda rows: False, None,
+                                              boundary="", fixed_session=True)
+                session_args = ["--session-id", upstream or str(uuid4())]
         if history is not None:
             if resume is False:
                 raise ValueError("V2 新会话 UUID 已有历史记录")

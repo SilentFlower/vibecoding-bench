@@ -24,7 +24,7 @@ use crate::service::account_work::{AccountWorkAdmission, AccountWorkControls};
 use crate::service::rewriter::ClientType;
 use crate::service::runtime_bridge::agy_environment;
 use crate::service::runtime_lease::RuntimeGate;
-use crate::service::runtime_transport::TuiOAuthFile;
+use crate::service::runtime_transport::{TuiOAuthFile, tui_fixture};
 use crate::service::tui_backend::TUI_V2;
 use crate::service::v3_scheduling::{
     PhaseCounts, SchedulingAccountSummary, SchedulingCandidate, SchedulingConfig,
@@ -36,6 +36,7 @@ use crate::service::version_profile::{
 use crate::store::account_store::AccountStore;
 use crate::store::account_store::{TuiBackendSnapshot, TuiOAuthRefreshState};
 use crate::store::scheduling_store::SchedulingStore;
+use crate::store::tui_session_pool::{self, PoolSession};
 
 #[path = "agy_account.rs"]
 mod agy_account;
@@ -1332,6 +1333,41 @@ impl AccountService {
             .await
     }
 
+    /// 绑定正式 V2 的原生运行会话。@param account 账号配置。@param session 已核验的真实身份与原轮。
+    /// @return 本次选定或恢复的持久池绑定。
+    pub(crate) async fn resolve_native_upstream_pool(
+        &self,
+        account: &Account,
+        session: PoolSession<'_>,
+    ) -> Result<Option<UpstreamSessionPoolResolve>, AppError> {
+        let size = if account.upstream_session_pool_enabled {
+            account.upstream_session_pool_size
+        } else {
+            0
+        };
+        let policy = UpstreamSessionRefreshPolicy::parse(&account.upstream_session_refresh_policy)
+            .unwrap_or(UpstreamSessionRefreshPolicy::MappedRequest);
+        tui_session_pool::resolve(
+            &self.tui_database(),
+            account.id,
+            session,
+            size,
+            Self::upstream_pool_ttl(account),
+            policy,
+        )
+        .await
+    }
+
+    fn upstream_pool_ttl(account: &Account) -> Duration {
+        Duration::from_secs(
+            account.upstream_session_ttl_minutes.clamp(
+                MIN_UPSTREAM_SESSION_TTL_MINUTES,
+                MAX_UPSTREAM_SESSION_TTL_MINUTES,
+            ) as u64
+                * 60,
+        )
+    }
+
     /// 解析账号级上游 session 池。
     ///
     /// @param account 当前账号配置。
@@ -1344,6 +1380,20 @@ impl AccountService {
         real_session_id: &str,
         allow_insert: bool,
     ) -> Result<Option<UpstreamSessionPoolResolve>, AppError> {
+        if !allow_insert
+            && !real_session_id.trim().is_empty()
+            && account.request_backend == TUI_V2
+            && !tui_fixture(account)
+        {
+            return tui_session_pool::lookup(
+                &self.tui_database(),
+                account.id,
+                real_session_id,
+                Self::upstream_pool_ttl(account),
+            )
+            .await
+            .map(Some);
+        }
         if real_session_id.trim().is_empty()
             || !account.upstream_session_pool_enabled
             || account.upstream_session_pool_size <= 0
@@ -1378,6 +1428,20 @@ impl AccountService {
         &self,
         account: &Account,
     ) -> Result<UpstreamSessionPoolStatus, AppError> {
+        if account.request_backend == TUI_V2 && !tui_fixture(account) {
+            let size = if account.upstream_session_pool_enabled {
+                account.upstream_session_pool_size
+            } else {
+                0
+            };
+            return tui_session_pool::inspect(
+                &self.tui_database(),
+                account.id,
+                size,
+                Self::upstream_pool_ttl(account),
+            )
+            .await;
+        }
         if !account.upstream_session_pool_enabled || account.upstream_session_pool_size <= 0 {
             return Ok(UpstreamSessionPoolStatus {
                 active_count: 0,

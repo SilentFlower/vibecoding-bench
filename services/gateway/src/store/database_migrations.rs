@@ -15,9 +15,9 @@ use crate::store::{
     account_platform_schema, account_system_prompt_schema, account_work_schema, agy_media_schema,
     agy_recovery_schema, agy_safety_schema, agy_system_reminder_schema, agy_tool_receipts_schema,
     claude_legacy_retirement, native_system_reminder_schema, proxy_schema, proxy_sync_schema,
-    request_records_schema,
-    session_policy_block_schema, tui_backend_schema, tui_oauth_refresh_schema,
-    tui_cli_version_schema, tui_system_prompt_schema, usage_history_schema,
+    request_records_schema, session_policy_block_schema, tui_backend_schema,
+    tui_cli_version_schema, tui_oauth_refresh_schema, tui_session_pool_schema,
+    tui_system_prompt_schema, usage_history_schema,
 };
 
 /// 返回初始迁移源码摘要，测试代码不进入持久合同。
@@ -44,6 +44,11 @@ fn registry() -> Result<Value, sqlx::Error> {
         return Err(sqlx::Error::Protocol("迁移定义与登记不符".into()));
     }
     for (index, step) in steps.iter().enumerate() {
+        if step["id"] == "gateway.tui-session-pool.21"
+            && step["checksum"] != tui_session_pool_schema::checksum()
+        {
+            return Err(sqlx::Error::Protocol("V2 上游池迁移定义与登记不符".into()));
+        }
         if step["id"] == "gateway.native-system-reminder.20"
             && step["checksum"] != native_system_reminder_schema::checksum()
         {
@@ -387,6 +392,9 @@ async fn plan_database(
     if rows.len() >= 19 {
         tui_cli_version_schema::verify(pool).await?;
     }
+    if rows.len() >= 21 {
+        tui_session_pool_schema::verify(pool).await?;
+    }
     if rows.len() >= 20 {
         native_system_reminder_schema::verify(pool).await?;
     }
@@ -436,6 +444,7 @@ pub async fn migrate(pool: &AnyPool, driver: &str) -> Result<(), sqlx::Error> {
         account_system_prompt_schema::apply(&mut transaction, driver).await?;
         tui_cli_version_schema::apply(&mut transaction, driver).await?;
         native_system_reminder_schema::apply(&mut transaction, driver).await?;
+        tui_session_pool_schema::apply(&mut transaction).await?;
         transaction.commit().await?;
         return Ok(());
     }
@@ -512,7 +521,8 @@ async fn apply_database(
                 | "gateway.claude-legacy-retirement.17"
                 | "gateway.account-system-prompt.18"
                 | "gateway.tui-cli-version.19"
-                | "gateway.native-system-reminder.20",
+                | "gateway.native-system-reminder.20"
+                | "gateway.tui-session-pool.21",
             ) => {}
             _ => return Err(sqlx::Error::Protocol("迁移实现尚未登记".into())),
         }
@@ -575,6 +585,9 @@ async fn apply_database(
         }
         if step["id"] == "gateway.account-system-prompt.18" {
             account_system_prompt_schema::apply(&mut transaction, "sqlite").await?;
+        }
+        if step["id"] == "gateway.tui-session-pool.21" {
+            tui_session_pool_schema::apply(&mut transaction).await?;
         }
         if step["id"] == "gateway.native-system-reminder.20" {
             native_system_reminder_schema::apply(&mut transaction, "sqlite").await?;
@@ -663,6 +676,44 @@ mod tests {
             .unwrap()
     }
 
+    /// 从上线前结构追加池状态，保留旧账号和待交回原轮，旧版计划可读取新库。@return 无。
+    #[tokio::test]
+    async fn v2_pool_migration_preserves_v20_accounts_and_tool_receipts() {
+        let database = pool().await;
+        apply(&database, &Uuid::new_v4().to_string(), Some(20))
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO accounts(id,email,token,device_id,upstream_session_pool_enabled,upstream_session_pool_size)
+                     VALUES(51,'pool@example.invalid','synthetic','synthetic',1,4)")
+            .execute(&database).await.unwrap();
+        sqlx::query("INSERT INTO tui_native_turns(id,account_id,principal_id,session_id,binding,version,tools)
+                     VALUES('pending',51,1,'original','sender','tui-v2:2.1.293:1','[\"tool_original\"]')")
+            .execute(&database).await.unwrap();
+        let result = apply(&database, &Uuid::new_v4().to_string(), None)
+            .await
+            .unwrap();
+        assert_eq!(result["current_version"], 21);
+        let enabled: i64 =
+            sqlx::query_scalar("SELECT upstream_session_pool_enabled FROM accounts WHERE id=51")
+                .fetch_one(&database)
+                .await
+                .unwrap();
+        let tools: String =
+            sqlx::query_scalar("SELECT tools FROM tui_native_turns WHERE id='pending'")
+                .fetch_one(&database)
+                .await
+                .unwrap();
+        assert_eq!(enabled, 1);
+        assert_eq!(tools, "[\"tool_original\"]");
+        assert_eq!(
+            plan(&database, Some(20)).await.unwrap()["state"],
+            "compatible_newer"
+        );
+        apply(&database, &Uuid::new_v4().to_string(), None)
+            .await
+            .unwrap();
+    }
+
     /// v1.34.0 的在途刷新升级后仍保留原账号、操作和代次。@return 无。
     #[tokio::test]
     async fn agy_recovery_migration_preserves_v13_in_flight_operation() {
@@ -676,7 +727,7 @@ mod tests {
             .execute(&database).await.unwrap();
         assert_eq!(
             apply(&database, &operation, None).await.unwrap()["current_version"],
-            20
+            21
         );
         let store = AccountStore::new(database.clone(), "sqlite".into());
         let account = store.get_by_id(41).await.unwrap();
@@ -701,7 +752,7 @@ mod tests {
             apply(&database, &Uuid::new_v4().to_string(), None)
                 .await
                 .unwrap()["current_version"],
-            20
+            21
         );
         assert_eq!(
             plan(&database, Some(13)).await.unwrap()["state"],
@@ -762,7 +813,7 @@ mod tests {
         let upgrade = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(upgrade["current_version"], 20);
+        assert_eq!(upgrade["current_version"], 21);
         let value: (i64, String, i32) = sqlx::query_as(
             "SELECT id,platform,agy_system_prompt_as_user_reminder FROM accounts WHERE id=17",
         )
@@ -829,7 +880,7 @@ mod tests {
 
         assert_eq!(
             apply(&database, &operation, None).await.unwrap()["current_version"],
-            20
+            21
         );
         let accounts = AccountStore::new(database.clone(), "sqlite".into());
         for (id, active, target, binding, revision) in [
@@ -1087,7 +1138,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 20);
+        assert_eq!(result["current_version"], 21);
         let preserved: Vec<(String, String, String, String)> = sqlx::query_as(
             "SELECT migration_id,CAST(version AS TEXT),checksum,operation_id FROM system_schema_migrations WHERE version<=6 ORDER BY version",
         )
@@ -1118,7 +1169,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 20);
+        assert_eq!(result["current_version"], 21);
         let duration: String = sqlx::query_scalar(
             "SELECT value FROM settings WHERE key='session_policy_block_duration_minutes'",
         )
@@ -1156,7 +1207,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 20);
+        assert_eq!(result["current_version"], 21);
         let original: String =
             sqlx::query_scalar("SELECT operation_id FROM system_schema_migrations")
                 .fetch_one(&database)
