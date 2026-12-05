@@ -775,41 +775,61 @@ class ColdHistory:
             boundary["bound_signature_models"] = [list(item) for item in self.recovered_models]
         return boundary
 
+    @staticmethod
+    def _receipt_roots(body, system_policy, prompt_index):
+        messages = body["messages"]
+        if system_policy == "ignore":
+            messages = terminal_dialogue(messages)
+        if messages:
+            yield {**body, "messages": messages[:prompt_index]}
+        dialogue = terminal_dialogue(body["messages"])
+        prefix = dialogue[:prompt_index - 1] if dialogue else []
+        if prefix and prefix[-1]["role"] == "user" and any(
+                block["type"] == "tool_result" for block in _blocks(prefix[-1])):
+            # 独立历史的启动提示仅交给终端。根摘要用同一投影复算，公开回执无需带回该提示。
+            yield {**body, "messages": [*prefix, {"role": "user", "content": RESUME_PROMPT}]}
+
+    def receipt_plan(self, body, *, direct_options=None):
+        """用已绑定的根输入核对续轮。@param body 公开回执。@param direct_options 逐步提供方参数。
+        @return 已匹配的计划或空。
+        """
+        for root in self._receipt_roots(body, self.system_policy, len(self.history) + 1):
+            plan = self.from_request(root, self.system_policy, cache_ttl=self.cache_ttl,
+                                     signed_models=dict(self.recovered_models), direct_options=direct_options)
+            if self.matches_receipt_plan(plan):
+                return plan
+        return None
+
     @classmethod
     def from_receipt_boundary(cls, body, boundary, *, direct_options=None):
         """从持久摘要恢复已冻结的根轮。@param body 回执原始输入。@param boundary 原生根轮边界。
         @param direct_options 已校验的逐步提供方参数。@return 已匹配计划或空。"""
-        messages = body["messages"]
-        if boundary["system_policy"] == "ignore":
-            messages = terminal_dialogue(messages)
-            if messages is None:
-                return None
-        root = {**body, "messages": messages[:boundary["prompt_index"]]}
         signed_models = dict(boundary.get("bound_signature_models", ()))
         # TTL 已参与旧摘要。按私有协议的三个取值核对原始输入，持久格式继续兼容已有回执。
-        for ttl in ("off", "5m", "1h"):
-            plan = cls.from_request(root, boundary["system_policy"], cache_ttl=ttl, signed_models=signed_models,
-                                    direct_options=direct_options)
-            if plan is None:
-                continue
-            alternatives = [plan]
-            if plan.tools:
-                alternatives.extend(replace(plan, tool_choice=choice)
-                                    for choice in equivalent_auto_tool_choices(plan.tool_choice)
-                                    if choice != plan.tool_choice)
-            for candidate in alternatives:
-                if candidate.receipt_boundary() == boundary:
-                    return candidate
-            canonical = plan._comparison_tools()
-            # 旧摘要只接受可复算的原表示。命中后沿用旧计划的工作区摘要。
-            for tools in legacy_custom_tool_lists(list(plan.tools.values())):
-                declarations = dict(zip(plan.tools, tools, strict=True))
-                if declarations == canonical:
+        for root in cls._receipt_roots(body, boundary["system_policy"], boundary["prompt_index"]):
+            for ttl in ("off", "5m", "1h"):
+                plan = cls.from_request(root, boundary["system_policy"], cache_ttl=ttl, signed_models=signed_models,
+                                        direct_options=direct_options)
+                if plan is None:
                     continue
+                alternatives = [plan]
+                if plan.tools:
+                    alternatives.extend(replace(plan, tool_choice=choice)
+                                        for choice in equivalent_auto_tool_choices(plan.tool_choice)
+                                        if choice != plan.tool_choice)
                 for candidate in alternatives:
-                    original = replace(candidate, tools=declarations)
-                    if original.receipt_boundary(legacy=True) == boundary:
-                        return original
+                    if candidate.receipt_boundary() == boundary:
+                        return candidate
+                canonical = plan._comparison_tools()
+                # 旧摘要只接受可复算的原表示。命中后沿用旧计划的工作区摘要。
+                for tools in legacy_custom_tool_lists(list(plan.tools.values())):
+                    declarations = dict(zip(plan.tools, tools, strict=True))
+                    if declarations == canonical:
+                        continue
+                    for candidate in alternatives:
+                        original = replace(candidate, tools=declarations)
+                        if original.receipt_boundary(legacy=True) == boundary:
+                            return original
         return None
 
     def resume_receipts(self, messages, *, signed_tool_models=None, prompt=RESUME_PROMPT):

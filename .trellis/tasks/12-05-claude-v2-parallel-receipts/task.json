@@ -1,0 +1,67 @@
+{
+  "id": "claude-v2-parallel-receipts",
+  "name": "claude-v2-parallel-receipts",
+  "title": "Claude V2：扩大并发工具回执的续接覆盖",
+  "description": "扩展同一工具组的合法并发续问与原轮不可用后的历史接续，保护原轮归属和同一请求的实际投递次数。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "gateway",
+  "priority": "P2",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-12-05",
+  "completedAt": "2026-12-05",
+  "closeout": {
+    "status": "closed",
+    "closedAt": "2026-12-05T05:05:59Z",
+    "blockers": []
+  },
+  "branch": "fix/claude-v2-parallel-receipt-coverage",
+  "base_branch": "flower2api",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "intentRouting": {
+      "autoCreated": true,
+      "createdAt": "2026-12-05T03:29:06Z",
+      "contextKey": "codex_01a23f54-5f63-7121-a3f3-a147292b0194",
+      "implementationStarted": false,
+      "baseline": {
+        "head": "9000577b0016a185f91040b45507c59c39c5cb87",
+        "status": [],
+        "repositories": [
+          {
+            "root": ".",
+            "head": "9000577b0016a185f91040b45507c59c39c5cb87",
+            "status": [],
+            "worktreeDiffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "indexDiffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "untracked": [],
+            "conflicts": [],
+            "integration": [],
+            "fingerprint": "c3c1c7d0d8a84ab493f93940a33983e1b2e8f1aa8778d905994201496e359f5a"
+          }
+        ],
+        "fingerprint": "6dd67159cde636dda70d674c94d4d6994a955039013c959a6537c396eac7e415"
+      }
+    }
+  },
+  "progress": {
+    "updatedAt": "2026-12-05T05:05:59Z",
+    "completedSteps": [
+      "扩展 Claude V2 并发工具回执续接，覆盖原轮认领、独立历史及未知结果后的原样重发。",
+      "完成 Rust 全量回归、账号源测试、三组 V2 回环和断网真实 CLI 验证。",
+      "同步账号运行时规范并推送开发分支的功能提交。"
+    ],
+    "partialStep": null,
+    "nextStep": "开发分支待合入 flower2api。",
+    "notes": "部署后按同一会话的请求日志核对首次状态和模型投递次数。"
+  }
+}

@@ -1229,6 +1229,7 @@ impl RequestTraceGuard {
             | AppError::TuiSubagentCapacity => "admission",
             AppError::BadRequest(_)
             | AppError::TuiReceiptCompleted(_)
+            | AppError::TuiReceiptChanged(_)
             | AppError::Conflict(_)
             | AppError::AgyInput { .. }
             | AppError::TuiInput { .. }
@@ -1245,7 +1246,7 @@ impl RequestTraceGuard {
             | AppError::AgyToolResponseExpired => "tool_continuation",
             AppError::BadGateway(_) => "transport",
             // 503 可来自凭据、环境或原生准备，具体阶段由失败边界记录。
-            AppError::ServiceUnavailable(_) => "gateway",
+            AppError::ServiceUnavailable(_) | AppError::TuiSenderUnavailable(_) => "gateway",
             AppError::Internal(_) | AppError::NotFound => "gateway",
         };
         let mut state = self.trace.lock();

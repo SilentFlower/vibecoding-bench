@@ -6,6 +6,7 @@ import json
 import unittest
 
 import test_tui_session
+from tui_cold_history import ColdHistory
 from tui_messages import ModelResponseError, WireStep, encode
 from tui_input_policy import InputRejection
 from tui_session import _receipt_request, _receipt_retry
@@ -88,8 +89,8 @@ class ContinuationTests(unittest.TestCase):
             self.assertEqual(actor.outgoing_replies, {})
             self.assertEqual(actor.chunk_reply({"pending": "原轮"}), {"pending": "原轮"})
 
-    def test_busy_original_routes_a_different_question_to_existing_history_fallback(self):
-        """已领用原组先识别本次输入，独立问题沿原历史分支承接。@return 无。"""
+    def test_busy_original_and_new_branch_each_receive_their_tools(self):
+        """原轮在途时，独立历史和它后续的工具回执使用同一子轮。@return 无。"""
         fixture = test_tui_session.SessionTests()
         with closing(fixture._driver(3)) as driver:
             driver.managed_oauth = driver.direct_mode = True
@@ -104,10 +105,26 @@ class ContinuationTests(unittest.TestCase):
             with closing(driver.prepare(continuation, encode(body))) as handle:
                 events = handle.send({})
                 handle.actor.finished = False
-                changed = {**body, "messages": [*body["messages"], {"role": "user", "content": "另一个问题"}]}
+                changed = {**body, "messages": [*body["messages"][:-1], {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "owned", "content": "独立历史的结果"}]}]}
                 with self.assertRaises(InputRejection) as independent:
                     driver.prepare(continuation, encode(changed))
                 self.assertEqual(independent.exception.code, "tool_history_changed")
+                next_tool = {**call, "id": "next_read"}
+                branch = fixture._offered(driver.prepare(identity, encode(changed)), next_tool)
+                self.assertNotEqual(branch.identity, handle.actor.identity)
+                self.assertIs(handle.actor.claim, handle)
+                next_result = {"type": "tool_result", "tool_use_id": "next_read", "content": "子轮结果"}
+                follow = {**changed, "messages": [*changed["messages"],
+                          {"role": "assistant", "content": [next_tool]},
+                          {"role": "user", "content": [next_result]}]}
+                with closing(driver.prepare(continuation, encode(follow))) as child:
+                    self.assertIs(child.actor, branch)
+                    self.assertEqual(child.answers, {"next_read": next_result})
+                    boundary = branch.cold_history.receipt_boundary()
+                    self.assertEqual(ColdHistory.from_receipt_boundary(follow, boundary,
+                                                                       direct_options=child.direct_options),
+                                     branch.cold_history)
                 events.close()
 
     def test_native_json_fallback_keeps_original_receipt_digest(self):

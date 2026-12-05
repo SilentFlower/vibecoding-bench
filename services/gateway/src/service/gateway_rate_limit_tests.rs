@@ -372,10 +372,12 @@ mod tui_quota_tests {
     #[cfg(unix)]
     use crate::service::tui_backend::append_view;
     use crate::service::tui_native_drain::{TUI_V2_RECEIPT_VERSION, claim};
+    use crate::service::tui_tool_history::SERVER_SESSION_PREFIX;
     use crate::store::memory::MemoryStore;
     use axum::body::{Body, to_bytes};
     use axum::extract::Request;
     use axum::http::StatusCode;
+    use axum::response::Response;
     use chrono::{Duration, Utc};
     use reqwest::Client;
     use serde_json::{Value, json};
@@ -422,11 +424,15 @@ mod tui_quota_tests {
     async fn tui_completed_receipt_race() {
         assert_eq!(std::env::var("FLOWER_RATE_LIMIT_FIXTURE").unwrap(), "v2");
         let client = Client::builder().no_proxy().build().unwrap();
-        let observations = format!("{}/observations", std::env::var("V3_RUNTIME_URL").unwrap());
+        let runtime = std::env::var("V3_RUNTIME_URL").unwrap();
+        let observations = format!("{runtime}/observations");
         for (scenario, phase, new_text) in [
-            ("owner", ReceiptRace::BeforeOwnerLookup, true),
-            ("claim", ReceiptRace::BeforeClaim, true),
-            ("only-reminder", ReceiptRace::BeforeClaim, false),
+            ("owner", Some(ReceiptRace::BeforeOwnerLookup), true),
+            ("claim", Some(ReceiptRace::BeforeClaim), true),
+            ("only-result", Some(ReceiptRace::BeforeClaim), false),
+            ("stateless", Some(ReceiptRace::BeforeClaim), false),
+            ("occupied", None, true),
+            ("active", None, false),
         ] {
             let (service, _) = test_gateway_service_with_scheduling(
                 Arc::new(MemoryStore::new()),
@@ -435,8 +441,17 @@ mod tui_quota_tests {
                 true,
             )
             .await;
-            let (account, binding) = configure_v2(&service, 1, 10).await;
-            let session = Uuid::new_v4().to_string();
+            let (mut account, binding) = configure_v2(&service, 1, 10).await;
+            if scenario == "active" {
+                account.concurrency = 2;
+                service
+                    .account_svc
+                    .update_account_options(&account, &["concurrency"])
+                    .await
+                    .unwrap();
+            }
+            let stateless = scenario == "stateless";
+            let mut session = Uuid::new_v4().to_string();
             let token = ApiToken {
                 id: 123,
                 name: "合成令牌".into(),
@@ -462,44 +477,98 @@ mod tui_quota_tests {
             });
             let pool = service.account_svc.tui_database();
             let group = r#"["tool_race"]"#;
-            sqlx::query("INSERT INTO tui_native_turns VALUES('parent',1,$1,$2,$3,$4,$5)")
-                .bind(token.id)
-                .bind(&session)
-                .bind(&binding)
-                .bind(TUI_V2_RECEIPT_VERSION)
-                .bind(group)
+            if stateless {
+                let fields = payload.as_object_mut().unwrap();
+                fields.remove("metadata");
+                fields.remove("system");
+                let mut original = payload.clone();
+                original["messages"].as_array_mut().unwrap().truncate(1);
+                let parent = claim(
+                    pool.clone(),
+                    account.id,
+                    (token.id, None),
+                    &original,
+                    binding.clone(),
+                    false,
+                )
+                .await
+                .unwrap();
+                session = parent.stateless_session().unwrap().to_owned();
+                parent.mark_submitted();
+                let tool_response = Response::new(Body::from(json!({
+                    "id":"msg_fixture_tool_race","type":"message","role":"assistant","stop_reason":"tool_use",
+                    "content":payload["messages"][1]["content"],
+                    "usage":{"input_tokens":2,"output_tokens":1}
+                }).to_string()));
+                to_bytes(
+                    parent
+                        .observe_v2_response(tool_response, &[], None)
+                        .into_body(),
+                    8192,
+                )
+                .await
+                .unwrap();
+            } else {
+                sqlx::query("INSERT INTO tui_native_turns VALUES('parent',1,$1,$2,$3,$4,$5)")
+                    .bind(token.id)
+                    .bind(&session)
+                    .bind(&binding)
+                    .bind(TUI_V2_RECEIPT_VERSION)
+                    .bind(group)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            let finish_parent = if let Some(phase) = phase {
+                let parent = claim(
+                    pool.clone(),
+                    account.id,
+                    (token.id, (!stateless).then_some(session.as_str())),
+                    &payload,
+                    binding,
+                    false,
+                )
+                .await
+                .unwrap();
+                assert!(parent.owns_continuation());
+                parent.mark_submitted();
+                Some((phase, parent))
+            } else if scenario == "occupied" {
+                // 在 B 读取等待记录后，用触发器模拟另一网关在条件写入前领用父轮。
+                sqlx::query(
+                    "CREATE TRIGGER receipt_race_occupied BEFORE UPDATE OF tools ON tui_native_turns
+                     WHEN OLD.id='parent' AND substr(NEW.tools,1,1)='!'
+                     BEGIN
+                         UPDATE tui_native_turns SET tools=NEW.tools WHERE id=OLD.id;
+                         SELECT RAISE(IGNORE);
+                     END",
+                )
                 .execute(&pool)
                 .await
                 .unwrap();
-            let parent = claim(
-                pool.clone(),
-                account.id,
-                (token.id, Some(&session)),
-                &payload,
-                binding,
-                false,
-            )
-            .await
-            .unwrap();
-            assert!(parent.owns_continuation());
-            parent.mark_submitted();
-            let text = if new_text {
-                "根据这个结果回答下一个问题"
+                None
             } else {
-                "<system-reminder>合成提醒</system-reminder>"
+                None
             };
-            payload["messages"][2]["content"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!({"type": "text", "text": text}));
+            if new_text {
+                payload["messages"][2]["content"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"type": "text", "text": "根据这个结果回答下一个问题"}));
+            }
             let send = |payload: &Value, session_id: &str| {
                 let request = Request::builder()
                     .method("POST")
                     .uri("/v1/messages")
-                    .header("user-agent", "claude-cli/2.1.293 (external, cli)")
-                    .header("x-claude-code-session-id", session_id)
-                    .header("x-claude-code-agent-id", "synthetic-agent")
-                    .header("content-type", "application/json")
+                    .header("content-type", "application/json");
+                let request = if stateless {
+                    request.header("user-agent", "AI-Hub-Monitor/1.0")
+                } else {
+                    request
+                        .header("user-agent", "claude-cli/2.1.293 (external, cli)")
+                        .header("x-claude-code-session-id", session_id)
+                        .header("x-claude-code-agent-id", "synthetic-agent")
+                }
                     .body(Body::from(payload.to_string()))
                     .unwrap();
                 let service = &service;
@@ -512,51 +581,107 @@ mod tui_quota_tests {
                 }
             };
             let finished = Arc::new(Notify::new());
-            let first = RECEIPT_RACE.scope(
-                (phase, RefCell::new(Some(parent)), finished.clone()),
-                send(&payload, &session),
-            );
-            if new_text {
-                // 让相同请求在父轮刚完成时到达，核对两位读者只触发一次模型投递。
-                let (first, second) = timeout(TestDuration::from_secs(10), async {
-                    tokio::join!(first, async {
-                        finished.notified().await;
-                        send(&payload, &session).await
-                    })
+            let first = async {
+                if let Some((phase, parent)) = finish_parent {
+                    RECEIPT_RACE
+                        .scope(
+                            (phase, RefCell::new(Some(parent)), finished.clone()),
+                            send(&payload, &session),
+                        )
+                        .await
+                } else if scenario == "active" {
+                    let mut original = payload.clone();
+                    original["messages"][2]["content"][0]["content"] = json!("原结果");
+                    let (original_reply, (fork_reply, original_retry)) =
+                        tokio::join!(send(&original, &session), async {
+                            client
+                                .get(format!("{runtime}/receipt-started/{label}"))
+                                .send()
+                                .await
+                                .unwrap()
+                                .error_for_status()
+                                .unwrap();
+                            finished.notify_one();
+                            tokio::join!(
+                                async {
+                                    let branch = send(&payload, &session).await;
+                                    let held: String = sqlx::query_scalar(
+                                        "SELECT tools FROM tui_native_turns WHERE id='parent'",
+                                    )
+                                    .fetch_one(&pool)
+                                    .await
+                                    .unwrap();
+                                    assert_eq!(held, format!("!{group}"));
+                                    client
+                                        .post(format!("{runtime}/receipt-release/{label}"))
+                                        .send()
+                                        .await
+                                        .unwrap()
+                                        .error_for_status()
+                                        .unwrap();
+                                    branch
+                                },
+                                send(&original, &session)
+                            )
+                        },);
+                    assert_eq!(original_reply.0, StatusCode::OK, "{}", original_reply.1);
+                    assert_eq!(original_retry.0, StatusCode::OK, "{}", original_retry.1);
+                    assert_eq!(original_reply.1["id"], original_retry.1["id"]);
+                    fork_reply
+                } else {
+                    finished.notify_one();
+                    send(&payload, &session).await
+                }
+            };
+            // 让相同请求在父轮交接时到达，核对两位读者只触发一次模型投递。
+            let (first, second) = timeout(TestDuration::from_secs(10), async {
+                tokio::join!(first, async {
+                    finished.notified().await;
+                    send(&payload, &session).await
                 })
-                .await
-                .expect("回执竞争测试超时");
-                assert_eq!(first.0, StatusCode::OK, "{scenario}: {}", first.1);
-                assert_eq!(second.0, StatusCode::OK, "{scenario}: {}", second.1);
-                assert_eq!(first.1["id"], second.1["id"], "{scenario}");
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{scenario}: 回执竞争测试超时 {error}"));
+            assert_eq!(first.0, StatusCode::OK, "{scenario}: {}", first.1);
+            assert_eq!(second.0, StatusCode::OK, "{scenario}: {}", second.1);
+            assert_eq!(first.1["id"], second.1["id"], "{scenario}");
 
-                let other_session = Uuid::new_v4().to_string();
-                let mut other = payload.clone();
+            let other_session = Uuid::new_v4().to_string();
+            let mut other = payload.clone();
+            if stateless {
+                other["messages"][0]["content"] = json!("合成的另一个历史");
+            } else {
                 other["metadata"]["user_id"] =
                     json!(json!({"session_id":other_session}).to_string());
-                let (status, body) = send(&other, &other_session).await;
-                assert_eq!(status, StatusCode::BAD_REQUEST, "{scenario}: {body}");
-            } else {
-                let (status, body) = first.await;
-                assert_eq!(status, StatusCode::BAD_REQUEST, "{scenario}: {body}");
-                assert_eq!(
-                    body["error"]["message"],
-                    "该工具组的回执已处理，请从上一条响应继续"
-                );
             }
+            let (status, body) = send(&other, &other_session).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{scenario}: {body}");
 
             let settled: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM tui_native_turns WHERE principal_id=$1 AND session_id=$2
-                 AND account_id=$3 AND substr(tools,22,1)='E' AND substr(tools,23)=$4",
+                 AND account_id=$3 AND substr(tools,22,1)=$4 AND substr(tools,23)=$5",
             )
             .bind(token.id)
             .bind(&session)
             .bind(account.id)
+            .bind(if stateless { ":" } else { "E" })
             .bind(format!("{:x}", Sha256::digest(group)))
             .fetch_one(&pool)
             .await
             .unwrap();
-            assert_eq!(settled, 1, "{scenario}");
+            assert_eq!(
+                settled,
+                i64::from(phase.is_some() || scenario == "active"),
+                "{scenario}"
+            );
+            if scenario == "occupied" {
+                let held: String =
+                    sqlx::query_scalar("SELECT tools FROM tui_native_turns WHERE id='parent'")
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                assert_eq!(held, format!("!{group}"));
+            }
             let all: Vec<Value> = client
                 .get(&observations)
                 .send()
@@ -569,17 +694,28 @@ mod tui_quota_tests {
                 .iter()
                 .filter(|record| record["label"] == label)
                 .collect();
-            assert_eq!(sent.len(), usize::from(new_text), "{scenario}");
-            if let Some(record) = sent.first() {
-                assert_eq!(record["account_id"], account.id, "{scenario}");
-                assert_eq!(record["session_id"], session, "{scenario}");
-                assert_eq!(record["continuation_only"], false, "{scenario}");
-                assert_eq!(record["handoff"], "new", "{scenario}");
-                assert_eq!(
-                    record["last_content"], payload["messages"][2]["content"],
-                    "{scenario}"
-                );
-            }
+            assert_eq!(
+                sent.len(),
+                if scenario == "active" { 2 } else { 1 },
+                "{scenario}"
+            );
+            let record = sent
+                .into_iter()
+                .find(|record| record["handoff"] == "new")
+                .unwrap();
+            assert_eq!(record["account_id"], account.id, "{scenario}");
+            let sender_session = if stateless {
+                format!("{SERVER_SESSION_PREFIX}{session}")
+            } else {
+                session
+            };
+            assert_eq!(record["session_id"], sender_session, "{scenario}");
+            assert_eq!(record["continuation_only"], false, "{scenario}");
+            assert_eq!(record["handoff"], "new", "{scenario}");
+            assert_eq!(
+                record["last_content"], payload["messages"][2]["content"],
+                "{scenario}"
+            );
         }
     }
 
@@ -724,7 +860,8 @@ mod tui_quota_tests {
     async fn tui_quota_and_account_failover() {
         assert_eq!(std::env::var("FLOWER_RATE_LIMIT_FIXTURE").unwrap(), "v2");
         let client = Client::builder().no_proxy().build().unwrap();
-        let observations = format!("{}/observations", std::env::var("V3_RUNTIME_URL").unwrap());
+        let runtime = std::env::var("V3_RUNTIME_URL").unwrap();
+        let observations = format!("{runtime}/observations");
         for (scenario, expected_status, expected_accounts, expect_cooldown) in [
             ("quota-5h", 200, &[1, 2][..], true),
             ("quota-7d", 200, &[1, 2][..], true),
@@ -737,14 +874,19 @@ mod tui_quota_tests {
             ("both-closed", 503, &[][..], false),
             ("fork-closed", 200, &[2][..], false),
             ("fork-blocked", 503, &[][..], false),
+            ("fork-forbidden-owner", 400, &[][..], false),
             ("fork-bad-history", 400, &[][..], false),
+            ("fork-sender-dead", 200, &[2][..], false),
+            ("fork-sender-alone", 503, &[][..], false),
+            ("fork-workspace-missing", 200, &[1][..], false),
+            ("fork-exited", 200, &[1][..], false),
             ("fork-quota", 200, &[1, 2][..], true),
             ("fork-quota-v1", 200, &[1, 2][..], true),
             ("fork-closed-v1", 200, &[2][..], false),
             ("fork-sealed-closed-v1", 200, &[2][..], false),
-            ("fork-unknown-v1", 502, &[1][..], false),
-            ("fork-unknown", 502, &[1][..], false),
-            ("receipt-closed", 503, &[][..], false),
+            ("fork-unknown-v1", 502, &[1, 2][..], false),
+            ("fork-unknown", 502, &[1, 2][..], false),
+            ("receipt-closed", 200, &[2][..], false),
             ("receipt-quota", 429, &[1][..], true),
         ] {
             let (service, store) = test_gateway_service_with_scheduling(
@@ -756,6 +898,20 @@ mod tui_quota_tests {
             .await;
             let (primary, binding) = configure_v2(&service, 1, 10).await;
             let (backup, _) = configure_v2(&service, 2, 20).await;
+            let set_sender_offline = |offline| {
+                client
+                    .post(format!("{runtime}/sender-offline/{}", primary.id))
+                    .json(&json!({"offline": offline}))
+                    .send()
+            };
+            let sender_offline = matches!(scenario, "fork-sender-dead" | "fork-sender-alone");
+            if sender_offline {
+                set_sender_offline(true)
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+            }
             if scenario.ends_with("-v1") {
                 let current = service.account_svc.tui_backend(backup.id).await.unwrap();
                 service
@@ -770,15 +926,15 @@ mod tui_quota_tests {
                 id: 123,
                 name: "合成令牌".into(),
                 token: "synthetic-secret".into(),
-                allowed_accounts: if scenario == "restricted" {
+                allowed_accounts: if matches!(scenario, "restricted" | "fork-sender-alone") {
                     "1".into()
                 } else {
                     "1,2".into()
                 },
-                blocked_accounts: if scenario == "fork-blocked" {
-                    "2".into()
-                } else {
-                    String::new()
+                blocked_accounts: match scenario {
+                    "fork-blocked" => "2".into(),
+                    "fork-forbidden-owner" => "1".into(),
+                    _ => String::new(),
                 },
                 status: ApiTokenStatus::Active,
                 created_at: Utc::now(),
@@ -830,8 +986,9 @@ mod tui_quota_tests {
             });
             let pool = service.account_svc.tui_database();
             let sealed = scenario == "fork-sealed-closed-v1";
+            let exited = scenario == "fork-exited";
             let group = r#"["tool_quota_case"]"#;
-            let parent_tools = if sealed {
+            let parent_tools = if sealed || exited {
                 let until = (Utc::now() + Duration::hours(1)).timestamp_millis();
                 format!("#{until:020}E{:x}", Sha256::digest(group))
             } else {
@@ -842,7 +999,11 @@ mod tui_quota_tests {
                     .bind(token.id)
                     .bind(&session)
                     .bind(&binding)
-                    .bind(TUI_V2_RECEIPT_VERSION)
+                    .bind(if exited {
+                        "tui-v2:orphan:waiting"
+                    } else {
+                        TUI_V2_RECEIPT_VERSION
+                    })
                     .bind(&parent_tools)
                     .execute(&pool)
                     .await
@@ -888,7 +1049,10 @@ mod tui_quota_tests {
                     .unwrap();
                 service.handle_request(request, Some(&token))
             };
-            let response = if matches!(scenario, "fork-closed" | "fork-closed-v1") {
+            let response = if matches!(
+                scenario,
+                "fork-closed" | "fork-closed-v1" | "fork-sender-dead"
+            ) {
                 let (first, second) = tokio::join!(send(&payload), send(&payload));
                 assert_eq!(second.status().as_u16(), expected_status, "{scenario}");
                 to_bytes(second.into_body(), 8192).await.unwrap();
@@ -917,10 +1081,43 @@ mod tui_quota_tests {
                 assert_eq!(error["error"]["message"], "合成模型 429");
             }
             if scenario.starts_with("fork-unknown") {
+                let sealed: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM tui_native_turns WHERE principal_id=$1 AND session_id=$2
+                     AND version='tui-v2:orphan:delivery_unknown'",
+                )
+                .bind(token.id)
+                .bind(&session)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(sealed, 1, "{scenario}");
+                let all: Vec<Value> = client
+                    .get(&observations)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    all.iter().filter(|record| record["label"] == label).count(),
+                    1,
+                    "{scenario}"
+                );
                 set_accepting(primary.id, false).await.unwrap();
-                let second = send(&payload).await;
-                assert!(second.status().is_client_error(), "{scenario}");
-                to_bytes(second.into_body(), 8192).await.unwrap();
+                let (second, duplicate) = tokio::join!(send(&payload), send(&payload));
+                assert_eq!(second.status(), StatusCode::OK, "{scenario}");
+                assert_eq!(duplicate.status(), StatusCode::OK, "{scenario}");
+                let result = to_bytes(second.into_body(), 8192).await.unwrap();
+                let shared = to_bytes(duplicate.into_body(), 8192).await.unwrap();
+                assert_eq!(result, shared, "{scenario}");
+            }
+            if sender_offline {
+                set_sender_offline(false)
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
             }
             let all: Vec<Value> = client
                 .get(&observations)

@@ -2297,10 +2297,14 @@ class SessionDriver:
                         text_cut = (step is not None and not step.stopped and not step.tool_ids
                                     and not step.protect_tool_replay and actor.direct is not None
                                     and actor.direct.http_ok and bool(actor.direct.request_id))
+                        projection = actor.direct.projection if actor.direct is not None else None
+                        tool_delivered = (projection is not None and projection.handle.stream
+                                          and projection.tools_delivered)
                         try:
                             self.checkpoints.finish_recovery(actor.identity, revision, attempt, request,
                                 unsubmitted=step is None or not step.claimed,
-                                retryable=exited and (interrupted or text_cut), completed=actor.completed_normally)
+                                retryable=exited and (interrupted or text_cut), completed=actor.completed_normally,
+                                tool_delivered=tool_delivered)
                         except (OSError, SQLiteError):
                             print(_json({"event":"tui_recovery_finalization", "reservation_id":attempt,
                                          "result":"unavailable"}), file=sys.stderr, flush=True)
@@ -2738,7 +2742,11 @@ class SessionDriver:
                                 # 私有响应可先于监护退场交付；先等同一次尝试完成持久收口。
                                 self.lock.wait(min(remaining(), 0.05))
                         if not self.checkpoints.recovery_available(actor_key, receipt_group[2]):
-                            raise InputRejection("recovery_used")
+                            if not self.checkpoints.recovery_outcome_unknown(actor_key, receipt_group[2]):
+                                raise InputRejection("recovery_used")
+                            # 未知提交已收口，独立历史仍需网关另取一次公开请求的分支认领。
+                            if not history_branch:
+                                raise InputRejection("tool_history_changed")
         if returned and fork_allowed and not side_query and receipt_group is None:
             # 有后续工具调用的分支沿当前回执所证明的历史定位自己的账号工作区。
             for index in range(offered - 1, 0, -1):
@@ -2890,20 +2898,9 @@ class SessionDriver:
                     if actor.cold_history is not None and actor.cold_history.native_cc and not is_native:
                         raise InputRejection("tool_history_changed" if can_import else "unsupported_parameter")
                     if actor.cold_history is not None and not actor.cold_history.native_cc:
-                        prompt_index = len(actor.cold_history.history) + 1
-                        system_policy = actor.cold_history.system_policy
-                        # 原轮的终端索引按对话消息计数，忽略的系统行不能占用根轮位置。
-                        planned_messages = terminal_dialogue(messages) if system_policy == "ignore" else messages
-                        if planned_messages is None:
-                            raise InputRejection("unsupported_parameter")
                         # 继续使用原进程的生效设置，校验通过后才把回执交给等待工具。
-                        plan = ColdHistory.from_request(
-                            {**body, "messages": planned_messages[:prompt_index]}, system_policy,
-                            cache_ttl=actor.cold_history.cache_ttl,
-                            signed_models=dict(actor.cold_history.recovered_models),
-                            direct_options=direct_options,
-                        )
-                        if not native_body_policy or not actor.cold_history.matches_receipt_plan(plan):
+                        plan = actor.cold_history.receipt_plan(body, direct_options=direct_options)
+                        if not native_body_policy or plan is None:
                             raise InputRejection("tool_history_changed" if can_import else "unsupported_parameter")
                         requires_recovery = any(tool_result_has_images(answer) or tool_result_is_empty(answer)
                                                 for answer in answers.values())

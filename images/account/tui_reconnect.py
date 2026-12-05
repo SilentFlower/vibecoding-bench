@@ -321,10 +321,27 @@ class ReceiptCheckpoints:
                 )""", (digest(key), revision, time.time())).fetchone()
         return row is not None
 
-    def finish_recovery(self, key, revision, attempt, request, *, unsubmitted=False, retryable=False, completed=False):
+    def recovery_outcome_unknown(self, key, revision):
+        """核对替代生成已经以未知结果退出。@param key 原 actor。@param revision 原工具修订。
+        @return 是否有未知投递且当前无可领用的后续工具修订。
+        """
+        with self.lock:
+            row = self._connect().execute("""SELECT 1 FROM receipt_recovery_attempts a
+                WHERE a.actor=? AND a.revision=? AND a.expires>? AND a.state='unknown'
+                AND NOT EXISTS (SELECT 1 FROM receipt_recovery_attempts live
+                    WHERE live.actor=a.actor AND live.revision=a.revision
+                    AND live.state IN ('prepared','submitted','complete','tool_delivered'))
+                AND NOT EXISTS (SELECT 1 FROM receipts next
+                    WHERE next.actor=a.actor AND next.revision<>a.revision AND next.expires>?)""",
+                (digest(key), revision, time.time(), time.time())).fetchone()
+        return row is not None
+
+    def finish_recovery(self, key, revision, attempt, request, *, unsubmitted=False, retryable=False,
+                        completed=False, tool_delivered=False):
         """按原进程退出证明收口指定恢复。@param key 原身份。@param revision 原修订。
         @param attempt 原预留。@param request 原请求摘要。@param unsubmitted 是否确定未提交。
-        @param retryable 是否已确认中断且工具边界可恢复。@param completed 是否成功完成。@return 是否记录。
+        @param retryable 是否已确认中断且工具边界可恢复。@param completed 是否成功完成。
+        @param tool_delivered 是否已经发布可执行的新工具。@return 是否记录。
         """
         with self.lock, self._connect() as db:
             identity = digest(key)
@@ -334,8 +351,13 @@ class ReceiptCheckpoints:
             if row is None or row[0] not in ('prepared','submitted'):
                 return False
             released = row[0] == 'prepared' and unsubmitted
-            failed = row[0] == 'submitted' and retryable and not completed
-            state = 'released' if released else 'failed' if failed else 'complete' if completed else 'unknown'
+            failed = row[0] == 'submitted' and retryable and not completed and not tool_delivered
+            if completed:
+                state = 'complete'
+            elif tool_delivered:
+                state = 'tool_delivered'
+            else:
+                state = 'released' if released else 'failed' if failed else 'unknown'
             if db.execute("UPDATE receipt_recovery_attempts SET state=? "
                           "WHERE actor=? AND revision=? AND attempt=? AND state=?",
                           (state, identity, revision, attempt, row[0])).rowcount != 1:

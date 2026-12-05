@@ -166,9 +166,14 @@ struct Output {
     disconnected: bool,
 }
 
-pub(super) struct Reply {
+struct ReplyRoute {
     account: i64,
     binding: String,
+    handoff: bool,
+}
+
+pub(super) struct Reply {
+    route: Mutex<ReplyRoute>,
     live_only: bool,
     output: Mutex<Output>,
     changed: watch::Sender<()>,
@@ -191,13 +196,19 @@ impl Reconnects {
     /// @param key 请求摘要。@return 原账号和生效后端。
     pub(super) fn route(&self, key: &Key) -> Option<(i64, &'static str)> {
         self.entries.lock().unwrap().get(key).map(|reply| {
-            let backend = if reply.binding == NATIVE_FORK_BINDING {
+            let route = reply.route.lock().unwrap();
+            let backend = if route.binding == NATIVE_FORK_BINDING {
                 NATIVE_FORK_BINDING
             } else {
                 TUI_V2
             };
-            (reply.account, backend)
+            (route.account, backend)
         })
+    }
+
+    /// 查询同请求的已有交付。@param key 已认证请求摘要。@return 本次重读目标。
+    pub(super) fn existing(&self, key: &Key) -> Option<Arc<Reply>> {
+        self.entries.lock().unwrap().get(key).cloned()
     }
 
     /// 只撤下已经交付工具调用的这一代回复，现有读者继续持有原回复。
@@ -258,7 +269,8 @@ impl Reconnects {
     ) -> Result<Reservation, AppError> {
         let mut entries = self.entries.lock().unwrap();
         if let Some(entry) = entries.get(&key) {
-            if entry.account != account || entry.binding != binding {
+            let route = entry.route.lock().unwrap();
+            if !route.handoff && (route.account != account || route.binding != binding) {
                 return Err(AppError::BadRequest("原工具轮的账号绑定已变化".into()));
             }
             return Ok(Reservation::Existing(entry.clone()));
@@ -270,8 +282,11 @@ impl Reconnects {
         })
         .0;
         let reply = Arc::new(Reply {
-            account,
-            binding: binding.to_owned(),
+            route: Mutex::new(ReplyRoute {
+                account,
+                binding: binding.to_owned(),
+                handoff: false,
+            }),
             live_only,
             output: Mutex::new(Output {
                 original: Some(Interest(readers.clone(), if live_only { Duration::ZERO } else { GRACE })),
@@ -590,6 +605,23 @@ impl Output {
 }
 
 impl Reply {
+    /// 核对同次交付的实际发送账号。@param allowed 允许账号。@param blocked 拒绝账号。
+    /// @return 已获准的交付账号。
+    pub(super) fn authorized_account(
+        &self,
+        allowed: &[i64],
+        blocked: &[i64],
+    ) -> Result<i64, AppError> {
+        // 账号只在成功发布前切换，等待中的重复请求需要核对最终的发送账号。
+        let account = self.route.lock().unwrap().account;
+        if blocked.contains(&account) || (!allowed.is_empty() && !allowed.contains(&account)) {
+            return Err(AppError::BadRequest(
+                "工具结果的原账号已超出入口授权范围".into(),
+            ));
+        }
+        Ok(account)
+    }
+
     /// 客户端已经收到后续工具，或后续结果已经提交时，旧工具指令不能再次派发。
     /// @return 是否可从调用方本次携带的历史另开生成。
     pub(super) async fn spent_tool_reply(&self) -> Result<bool, AppError> {
@@ -714,6 +746,16 @@ impl Drop for Writer {
 }
 
 impl Writer {
+    /// 旧发送器无法准备时沿原订阅切换独立历史的目标。@param account 获准账号。
+    /// @param binding 已核验绑定。@return 无返回值。
+    pub(super) fn move_to(&self, account: i64, binding: &str) {
+        *self.reply.route.lock().unwrap() = ReplyRoute {
+            account,
+            binding: binding.to_owned(),
+            handoff: true,
+        };
+    }
+
     fn release_entry(&self) {
         let mut entries = self.index.entries.lock().unwrap();
         if entries
@@ -741,7 +783,10 @@ impl Writer {
         activity: Option<Arc<UpdateActivity>>,
         mut usage: Option<ReconnectUsage>,
     ) -> Result<Response, AppError> {
-        if delivery.is_some() && response.status() != StatusCode::OK {
+        if let Some(delivery) = &delivery
+            && response.status() != StatusCode::OK
+        {
+            delivery.retire_unreadable_fork().await;
             return Ok(response);
         }
         let (parts, body) = response.into_parts();
@@ -810,9 +855,18 @@ impl Writer {
                 }
             };
             let (complete, cancelled) = tokio::select! {biased; _=cancel=>(false,true),_=abandoned=>(false,false),complete=copy=>(complete,false)};
-            if (cancelled || !complete && cutover.as_ref().is_some_and(|s| s.interrupted() || s.is_cancelled()))
-                && let Some(delivery) = &delivery && let Err(error) = delivery.cancel(&self.key).await {
-                tracing::warn!(%error,"维护取消的工具回执待核对");
+            if !complete && let Some(delivery) = &delivery {
+                if cancelled
+                    || cutover
+                        .as_ref()
+                        .is_some_and(|s| s.interrupted() || s.is_cancelled())
+                {
+                    if let Err(error) = delivery.cancel(&self.key).await {
+                        tracing::warn!(%error,"维护取消的工具回执待核对");
+                    }
+                } else {
+                    delivery.retire_unreadable_fork().await;
+                }
             }
             if self.reply.live_only {
                 self.release_entry();
