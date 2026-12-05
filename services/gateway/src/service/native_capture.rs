@@ -25,7 +25,7 @@ use crate::model::request_diagnostics::RequestLogMode;
 use crate::service::gemini::BODY_LIMIT as GEMINI_BODY_LIMIT;
 use crate::service::native_contract::NativeSubmission;
 use axum::body::Bytes;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderName};
 
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
 const INGRESS_PREVIEW_LIMIT: usize = 1024 * 1024;
@@ -364,6 +364,58 @@ pub(crate) fn header_policy(decisions: &[Value]) -> Value {
     }
     json!({"source":"native_header_policy","status":if stored.len()==decisions.len(){"complete"}else{"truncated"},
         "observed_count":decisions.len(),"stored_count":stored.len(),"decisions":stored})
+}
+
+/// 从已确认的 AGY V2 入口补出网关逐字段决策。@param snapshot 脱敏快照。
+/// @param entry_protocol 本次尝试的入口协议。@return 无。
+pub(crate) fn agy_tui_ingress_header_policy(snapshot: &mut Value, entry_protocol: Option<&str>) {
+    if snapshot["stage"] != "agy_ingress" || snapshot["header_policy"].is_object() {
+        return;
+    }
+    let ingress = &snapshot["ingress"];
+    let Some(headers) = ingress["headers"].as_array() else {
+        return;
+    };
+    let names: BTreeSet<_> = headers
+        .iter()
+        .filter_map(|pair| {
+            let name = HeaderName::from_bytes(pair[0].as_str()?.as_bytes()).ok()?;
+            Some(name.as_str().to_owned())
+        })
+        .collect();
+    let decisions: Vec<_> = names
+        .into_iter()
+        .map(|name| {
+            // AGY 发送信封使用空的调用方头列表。会话候选与鉴权在网关单独处理。
+            let (action, reason) = match name.as_str() {
+                "authorization" => ("runtime", "AGY 运行时使用账号凭据生成上游授权"),
+                "x-api-key" => ("context", "网关将该头作为入口鉴权候选"),
+                "x-goog-api-key" if entry_protocol == Some("gemini") => {
+                    ("context", "网关将该头作为入口鉴权候选")
+                }
+                "x-session-id" => ("context", "网关将该头作为入口会话标识候选"),
+                "x-claude-code-session-id" if entry_protocol == Some("anthropic_messages") => {
+                    ("context", "网关将该头作为入口会话标识候选")
+                }
+                _ => ("drop", "网关的 AGY 请求信封不转发此入口头"),
+            };
+            json!({"name":name, "action":action, "reason":reason, "stage":"ingress"})
+        })
+        .collect();
+    let mut policy = header_policy(&decisions);
+    policy["source"] = json!("gateway_header_policy");
+    if ingress["headers_truncated"] == true {
+        policy["status"] = json!("truncated");
+        policy
+            .as_object_mut()
+            .expect("头部处理为对象")
+            .remove("observed_count");
+    }
+    if let Some(stages) = snapshot.get_mut("stages").and_then(Value::as_array_mut) {
+        stages.push(json!({"stage":"header_policy", "source":policy["source"], "representation":"json",
+            "status":policy["status"], "note":"网关入口到反重力请求信封的逐字段处理"}));
+    }
+    snapshot["header_policy"] = policy;
 }
 
 /// 仅生成有界字段路径差异，字段值由脱敏阶段原文提供。@param before 入口JSON。@param after 组装JSON。@return 观察差异及完整性。
@@ -1540,6 +1592,55 @@ pub(crate) async fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 仅有入口的 AGY V2 快照可显示鉴权、会话候选及删除动作，头部截断时保留未知总数。
+    #[test]
+    fn agy_tui_ingress_policy_uses_protocol_and_saved_header_names() {
+        let snapshot = json!({"stage":"agy_ingress", "ingress":{
+            "headers":[["X-Goog-Api-Key","synthetic-value"],["X-Session-Id","session"],
+                ["x-session-id","duplicate"],["X-Claude-Code-Session-Id","other-session"],
+                ["Authorization","[REDACTED]"],["X-Astrbot-Conversation-Id","conversation"]],
+            "body":"{}", "headers_truncated":false},
+            "stages":[{"stage":"ingress","status":"complete"}]});
+        let actions = |value: &Value| {
+            value["header_policy"]["decisions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    (
+                        row["name"].as_str().unwrap().to_owned(),
+                        row["action"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let mut gemini = snapshot.clone();
+        agy_tui_ingress_header_policy(&mut gemini, Some("gemini"));
+        agy_tui_ingress_header_policy(&mut gemini, Some("gemini"));
+        let gemini_actions = actions(&gemini);
+        assert_eq!(gemini_actions["x-goog-api-key"], "context");
+        assert_eq!(gemini_actions["x-session-id"], "context");
+        assert_eq!(gemini_actions["x-claude-code-session-id"], "drop");
+        assert_eq!(gemini_actions["x-astrbot-conversation-id"], "drop");
+        assert_eq!(gemini_actions["authorization"], "runtime");
+        assert_eq!(gemini["header_policy"]["observed_count"], 5);
+        assert!(!gemini["header_policy"].to_string().contains("synthetic-value"));
+        assert_eq!(gemini["ingress"], snapshot["ingress"]);
+        assert_eq!(gemini["stages"].as_array().unwrap().len(), 2);
+        assert_eq!(gemini["stages"][1]["stage"], "header_policy");
+        assert!(gemini.get("wire_final").is_none());
+
+        let mut messages = snapshot;
+        messages["ingress"]["headers_truncated"] = json!(true);
+        agy_tui_ingress_header_policy(&mut messages, Some("anthropic_messages"));
+        let messages_actions = actions(&messages);
+        assert_eq!(messages_actions["x-goog-api-key"], "drop");
+        assert_eq!(messages_actions["x-claude-code-session-id"], "context");
+        assert_eq!(messages["header_policy"]["status"], "truncated");
+        assert!(messages["header_policy"].get("observed_count").is_none());
+        assert_eq!(messages["stages"][1]["status"], "truncated");
+    }
 
     /// 相同入口头只在实际选为归属线索时标记为上下文，代理来头仍按实际选择记录。
     #[test]

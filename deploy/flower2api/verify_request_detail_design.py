@@ -100,6 +100,17 @@ async def verify_tui_stages(page, dialog):
     await expect(stages.locator('.request-empty-capture strong')).to_have_text('不支持')
     await expect(stages.locator('pre')).to_have_count(0)
 
+    # AGY V2 原有入口文件可在详情同时呈现网关逐字段决策。
+    await page.keyboard.press('Escape')
+    observed.update(context={'kernel': 'agy_tui', 'platform': 'antigravity'}, profile_selection='agy_native')
+    snapshot.update(stage='agy_ingress', stages=snapshot['stages'][:2])
+    await page.get_by_role('button', name='详情', exact=True).first.click()
+    await dialog.get_by_role('button', name='阶段证据', exact=True).click()
+    await expect(stages.get_by_role('heading', name='头部处理', exact=True)).to_be_visible()
+    await expect(stages.get_by_role('columnheader')).to_have_text(['字段', '动作', '原因'])
+    await expect(stages.locator('.request-header-drop')).to_contain_text('x-trace')
+    await expect(stages.locator('pre').last).to_contain_text('audit_label')
+
 
 async def verify_agy_completion(page, dialog):
     """核对已完成与真实中断的筛选、颜色及停止原因。@param page 浏览器页。@param dialog 请求详情。@return 无。"""

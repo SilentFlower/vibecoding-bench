@@ -135,7 +135,7 @@ function bodyText(): string {
 <template>
   <div data-native-stages>
     <div class="request-stages"><article v-for="stage in stages" :key="stage.stage"><span>{{ label(stage.stage) }}</span><strong :class="{ready:stage.status==='complete'}">{{ label(stage.status) }}</strong><small>{{ stage.source }} · {{ stage.representation }}</small><small v-if="stage.note">{{ stage.note }}</small></article></div>
-    <section v-if="!ingressOnly" class="request-section">
+    <section v-if="!ingressOnly || (snapshot.stage === 'agy_ingress' && snapshot.header_policy)" class="request-section">
       <div class="request-section-head"><h3>头部处理</h3><ChoiceSelect v-model="action" label="筛选头部处理动作" :options="actionOptions" /></div>
       <template v-if="tuiProvider || (snapshot.header_policy && snapshot.header_policy.status !== 'unavailable')">
         <p v-if="snapshot.header_policy" class="request-header-summary">{{ label(snapshot.header_policy.status) }} · 保存 {{ snapshot.header_policy.stored_count ?? '未观测' }} / 实际 {{ snapshot.header_policy.observed_count ?? '未观测' }} 项<span>删除 {{ snapshot.header_policy.decisions.filter(item=>item.action==='drop').length }} 项</span></p>

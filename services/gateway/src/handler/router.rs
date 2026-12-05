@@ -3380,7 +3380,16 @@ async fn request_native_capture(
     } else if attempt.log_mode == Some(RequestLogMode::Info) {
         serde_json::json!({"state":"summary", "message":"本次请求仅保存摘要"})
     } else if attempt.context.as_ref().and_then(|c| c.platform.as_deref()) == Some("antigravity") {
-        runtime_bridge::agy_capture(attempt.account_id, &attempt.attempt_id).await?
+        let mut capture = runtime_bridge::agy_capture(attempt.account_id, &attempt.attempt_id).await?;
+        if let Some(context) = attempt
+            .context
+            .as_ref()
+            .filter(|c| c.kernel.as_deref() == Some("agy_tui"))
+            && let Some(snapshot) = capture.get_mut("snapshot")
+        {
+            native_capture::agy_tui_ingress_header_policy(snapshot, context.entry_protocol.as_deref());
+        }
+        capture
     } else if matches!(
         attempt.profile_selection.as_str(),
         "native280_cc_prepared" | "native293_cc_prepared"
