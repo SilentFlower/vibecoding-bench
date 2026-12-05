@@ -133,6 +133,16 @@ impl Delivery {
     }
 }
 
+enum TurnPool {
+    None,
+    Pooled,
+    Unpooled {
+        account: i64,
+        principal: i64,
+        started_ms: i64,
+    },
+}
+
 /// 一次已登记的公开请求。提交未知时保留原记录供对账。
 pub(super) struct NativeTurn {
     pool: AnyPool,
@@ -143,7 +153,7 @@ pub(super) struct NativeTurn {
     stateless_history: Option<String>,
     session_id: String,
     submitted: AtomicBool,
-    pool_bound: bool,
+    upstream_pool: TurnPool,
     released: bool,
     recovery: Option<ReceiptRow>,
     delivery: Option<Arc<Delivery>>,
@@ -790,7 +800,7 @@ impl ReceiptFork {
             stateless_history: self.stateless_history.clone(),
             session_id: session.clone(),
             submitted: AtomicBool::new(false),
-            pool_bound: false,
+            upstream_pool: TurnPool::None,
             released: false,
             recovery: None,
             delivery: None,
@@ -965,7 +975,7 @@ impl ReceiptRow {
             },
             session_id: self.session_id.clone(),
             submitted: AtomicBool::new(false),
-            pool_bound: false,
+            upstream_pool: TurnPool::None,
             released: false,
             recovery: Some(self),
             delivery: None,
@@ -1102,7 +1112,7 @@ pub(super) async fn claim(
                 stateless_history: next_history,
                 session_id,
                 submitted: AtomicBool::new(false),
-                pool_bound: false,
+                upstream_pool: TurnPool::None,
                 released: false,
                 recovery: None,
                 delivery: None,
@@ -1143,7 +1153,7 @@ pub(super) async fn claim(
         stateless_history: next_history,
         session_id,
         submitted: AtomicBool::new(false),
-        pool_bound: false,
+        upstream_pool: TurnPool::None,
         released: false,
         recovery: None,
         delivery: None,
@@ -1203,7 +1213,17 @@ impl NativeTurn {
 
     /// 标记原轮已经绑定持久上游池。@return 无。
     pub(super) fn mark_pool_bound(&mut self) {
-        self.pool_bound = true;
+        self.upstream_pool = TurnPool::Pooled;
+    }
+
+    /// 记录新轮采用普通身份，成功交付后才清理旧遥测映射。
+    /// @param account 发送账号。@param principal 入口主体。@return 无。
+    pub(super) fn mark_unpooled(&mut self, account: i64, principal: i64) {
+        self.upstream_pool = TurnPool::Unpooled {
+            account,
+            principal,
+            started_ms: now_ms(),
+        };
     }
 
     /// 固定被认领的安装前驱。@param generation 原代次。@param target 目标绑定。@return 带交接范围的原轮。
@@ -1328,6 +1348,9 @@ impl NativeTurn {
     pub(super) async fn retire_rejection(&mut self) -> Result<(), AppError> {
         self.background_agents.clear();
         self.delivery = None;
+        if matches!(self.upstream_pool, TurnPool::Unpooled { .. }) {
+            self.upstream_pool = TurnPool::None;
+        }
         self.finish(Some((Vec::new(), None))).await
     }
 
@@ -1343,7 +1366,7 @@ impl NativeTurn {
         }
         let open = self.open_tools();
         let mut tx = self.pool.begin().await?;
-        if self.pool_bound {
+        if matches!(self.upstream_pool, TurnPool::Pooled) {
             let lifetime = if tools.is_empty() && self.background_agents.is_empty() {
                 ACTOR_PARK_MS
             } else {
@@ -1403,7 +1426,7 @@ impl NativeTurn {
                 .bind(BACKGROUND_AGENT_LIMIT as i64)
                 .execute(&mut *tx)
                 .await?;
-                if self.pool_bound {
+                if matches!(self.upstream_pool, TurnPool::Pooled) {
                     tui_session_pool::retain_agent(&mut tx, &self.id, &agent_turn, until).await?;
                 }
             }
@@ -1439,6 +1462,23 @@ impl NativeTurn {
                 .await?;
         }
         tx.commit().await?;
+        if let TurnPool::Unpooled {
+            account,
+            principal,
+            started_ms,
+        } = self.upstream_pool
+            && let Err(error) = tui_session_pool::retire_idle_bindings(
+                &self.pool,
+                account,
+                principal,
+                &self.session_id,
+                started_ms,
+            )
+            .await
+        {
+            // 映射清理失败时已经保存本轮的交付事实，客户端继续收到原响应。
+            tracing::warn!(account_id = account, %error, "V2 旧遥测映射清理失败");
+        }
         if let Some(delivery) = &self.delivery {
             if !tools.is_empty() {
                 let _ = delivery

@@ -3030,10 +3030,15 @@ impl GatewayService {
                     match resolved {
                         Ok(resolved) => {
                             rewrite.message = resolved;
-                            if rewrite.message.is_some()
-                                && let Some(turn) = turn.as_mut()
-                            {
-                                turn.mark_pool_bound();
+                            if let Some(turn) = turn.as_mut() {
+                                if rewrite.message.is_some() {
+                                    turn.mark_pool_bound();
+                                } else if !auxiliary
+                                    && !prepared.continuation
+                                    && !prepared.recovered
+                                {
+                                    turn.mark_unpooled(account.id, principal.id);
+                                }
                             }
                         }
                         Err(error) => {
@@ -13377,6 +13382,11 @@ mod tests {
             updated_at: Utc::now(),
         };
         token_store.create(&mut token).await.unwrap();
+        let token = token_store
+            .get_by_token(&token.token)
+            .await
+            .unwrap()
+            .unwrap();
         let config = Config {
             server: ServerConfig {
                 port: 0,
@@ -13464,10 +13474,10 @@ mod tests {
         server.abort();
     }
 
-    /// V2 显式遥测通过真实 Router 只读复用持久绑定，关闭开关后的有效原轮仍使用同一映射。@return 无。
+    /// V2 显式遥测只读复用池绑定，普通轮接替后保留客户端的会话字段。@return 无。
     #[tokio::test]
     async fn v2_pool_telemetry_reuses_persistent_mapping_without_admission_or_refresh() {
-        use crate::store::tui_session_pool::PoolSession;
+        use crate::store::tui_session_pool::{PoolSession, retire_idle_bindings};
         let (base, state, server) = spawn_auth_mock_server().await;
         let service = Arc::new(test_gateway_service_with_urls(base, String::new()).await);
         let account = create_setup_gateway_account(
@@ -13481,6 +13491,7 @@ mod tests {
         sqlx::query("UPDATE accounts SET request_backend='tui_v2',upstream_session_pool_enabled=1,upstream_session_pool_size=1 WHERE id=$1")
             .bind(account.id).execute(&pool).await.unwrap();
         let fresh = service.account_svc.get_account(account.id).await.unwrap();
+        let (router, token) = authenticated_gateway_router(service.clone()).await;
         let owner = Uuid::new_v4().to_string();
         let real = Uuid::new_v4().to_string();
         for session in [&owner, &real] {
@@ -13489,7 +13500,7 @@ mod tests {
                 .resolve_native_upstream_pool(
                     &fresh,
                     PoolSession {
-                        principal: 1,
+                        principal: token.id,
                         scope: session,
                         real_session: session,
                         turn: None,
@@ -13506,14 +13517,18 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        let (router, token) = authenticated_gateway_router(service.clone()).await;
-        for enabled in [1_i64, 0] {
+        for (enabled, expected) in [(1_i64, &owner), (0, &owner), (0, &real)] {
             sqlx::query("UPDATE accounts SET upstream_session_pool_enabled=$1 WHERE id=$2")
                 .bind(enabled)
                 .bind(account.id)
                 .execute(&pool)
                 .await
                 .unwrap();
+            if expected == &real {
+                retire_idle_bindings(&pool, account.id, token.id, &real, i64::MAX)
+                    .await
+                    .unwrap();
+            }
             let incoming = json!({"session_id": real, "metadata": {"parentSessionId": real},
                 "events":[{"session_id":real,"event_data":{"parent_session_id":real,"nested":{"sessionId":real}}}]});
             let request = Request::builder()
@@ -13537,7 +13552,7 @@ mod tests {
             ] {
                 assert_eq!(
                     payload.pointer(pointer).and_then(Value::as_str),
-                    Some(owner.as_str())
+                    Some(expected.as_str())
                 );
             }
         }
@@ -13549,7 +13564,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(revision, after);
-        assert_eq!(state.requests.lock().await.len(), 2);
+        assert_eq!(state.requests.lock().await.len(), 3);
         server.abort();
     }
 

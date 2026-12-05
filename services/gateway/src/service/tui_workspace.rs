@@ -5,7 +5,7 @@ use std::io::{self, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -37,9 +37,21 @@ struct PoolBinding {
     version: u32,
     native_session_id: String,
     upstream_session_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_pool_history_ids")]
     history_session_ids: Vec<Value>,
     #[serde(flatten)]
     extensions: Map<String, Value>,
+}
+
+fn deserialize_pool_history_ids<'de, D>(deserializer: D) -> Result<Vec<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    // 旧历史列表只用来查找档案。当前目录与运行身份按各自字段核对。
+    Ok(match Value::deserialize(deserializer)? {
+        Value::Array(ids) => ids,
+        _ => Vec::new(),
+    })
 }
 
 fn pool_binding(
@@ -454,6 +466,27 @@ mod tests {
         assert_eq!(bind(None).unwrap(), cleared);
         let saved: Value = serde_json::from_slice(&fs::read(&side).unwrap()).unwrap();
         assert_eq!(saved["history_session_ids"], bad);
+        for history in [Some(Value::Null), Some(json!({"old": true})), None] {
+            let mut damaged = saved.clone();
+            damaged["upstream_session_id"] = json!(target);
+            if let Some(history) = history {
+                damaged["history_session_ids"] = history;
+            } else {
+                damaged
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("history_session_ids");
+            }
+            fs::write(&side, serde_json::to_vec(&damaged).unwrap()).unwrap();
+            let continued = Candidate::from_request(b"{}", false, None)
+                .unwrap()
+                .bind_upstream(&root, &who, Some(&lower))
+                .unwrap();
+            assert_eq!(continued, original);
+            assert_eq!(bind(None).unwrap(), cleared);
+            let normalized: Value = serde_json::from_slice(&fs::read(&side).unwrap()).unwrap();
+            assert_eq!(normalized["history_session_ids"], json!([target]));
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

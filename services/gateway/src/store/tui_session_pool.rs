@@ -233,6 +233,34 @@ async fn resolve_at(
     )))
 }
 
+/// 清理已被普通新轮替代的闲置映射。@param pool 账号数据库。@param account 账号。
+/// @param principal 入口主体。@param real 真实会话。@param started_ms 新轮准备时刻。
+/// @return 清理结果。
+pub(crate) async fn retire_idle_bindings(
+    pool: &AnyPool,
+    account: i64,
+    principal: i64,
+    real: &str,
+    started_ms: i64,
+) -> Result<(), sqlx::Error> {
+    // 普通轮已经以自己的身份完成。并发重开的入池轮、仍在执行的轮次和有效回执继续保留。
+    sqlx::query("DELETE FROM tui_upstream_pool_bindings
+        WHERE account_id=$1 AND principal_id=$2 AND real_session_id=$3 AND last_seen_ms<$4
+        AND NOT EXISTS (SELECT 1 FROM tui_upstream_pool_turns r JOIN tui_native_turns t ON t.id=r.turn_id
+            WHERE r.binding_id=tui_upstream_pool_bindings.id AND t.version=$5
+            AND (t.tools='' OR t.tools LIKE '!%' OR (r.protected_until_ms>$6
+                AND (t.tools NOT LIKE '#%' OR substr(t.tools,22,1)='A'))))")
+        .bind(account)
+        .bind(principal)
+        .bind(real)
+        .bind(started_ms)
+        .bind(TUI_V2_RECEIPT_VERSION)
+        .bind(now_ms())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// 只读查询真实会话的现有映射。@param pool 数据库。@param account 账号。@param real 入站会话。
 /// @param ttl 策略有效期。@return 命中绑定或空池动作，查询不创建或刷新状态。
 pub(crate) async fn lookup(
@@ -431,6 +459,51 @@ mod tests {
         assert_eq!(accounts, 0);
         pool.close().await;
         assert!(resolve_disabled().await.unwrap().is_none());
+    }
+
+    /// 普通轮只清理自己的旧闲置映射，保留有效工具和准备后产生的新映射。@return 无。
+    #[tokio::test]
+    async fn v2_pool_unpooled_completion_retires_only_idle_older_bindings() {
+        let pool = database("sqlite::memory:").await;
+        let [owner, idle, active, renewed] = [(); 4].map(|_| Uuid::new_v4().to_string());
+        let base = now_ms() - 5_000;
+        let started = base + 1_000;
+        allocate(&pool, &owner, 1, base, None).await;
+        allocate(&pool, &idle, 1, base, None).await;
+        allocate(&pool, &renewed, 1, started + 1, None).await;
+        turn(&pool, "waiting", &active, "").await;
+        allocate(&pool, &active, 1, base, Some("waiting")).await;
+        let mut tx = pool.begin().await.unwrap();
+        protect(&mut tx, "waiting", "", now_ms() + 60_000)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE tui_native_turns SET tools='[\"tool_wait\"]' WHERE id='waiting'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        retire_idle_bindings(&pool, 1, 2, &idle, started)
+            .await
+            .unwrap();
+        assert_eq!(
+            lookup(&pool, 1, &idle, Duration::from_secs(300))
+                .await
+                .unwrap()
+                .upstream_session_id
+                .as_deref(),
+            Some(owner.as_str())
+        );
+        for session in [&idle, &active, &renewed] {
+            retire_idle_bindings(&pool, 1, 1, session, started)
+                .await
+                .unwrap();
+            let found = lookup(&pool, 1, session, Duration::from_secs(300))
+                .await
+                .unwrap()
+                .upstream_session_id;
+            let expected = (session != &idle).then_some(owner.as_str());
+            assert_eq!(found.as_deref(), expected);
+        }
     }
 
     /// 兼容数据库已有的大写 UUID，关闭后有效工具/子代理仍恢复原写法。@return 无。

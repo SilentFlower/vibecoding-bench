@@ -168,7 +168,6 @@ class BoundLaunchTests(TestCase):
                   "future": {"anything": [False, None, {}]}}
         side = self.record.with_suffix(".pool.json")
         for field, value in (("version", 2), ("native_session_id", str(uuid4())),
-                             ("history_session_ids", {"invalid": "container"}),
                              ("upstream_session_id", True), ("upstream_session_id", "bad-uuid")):
             with self.subTest(field=field, value=value):
                 side.write_text(json.dumps({**record, field: value}))
@@ -199,6 +198,26 @@ class BoundLaunchTests(TestCase):
                     self.assertEqual(saved["history_session_ids"], [*record["history_session_ids"], target])
                     with patch("tui_workspace_launch.Popen"):
                         self._start()
+
+    def test_missing_or_malformed_pool_history_preserves_current_binding(self):
+        """缺失或非数组旧档索引仍可读取当前身份，关闭池可继续普通启动。@return 无。"""
+        side = self.record.with_suffix(".pool.json")
+        target = str(uuid4())
+        launch = {**self.launch, "upstream_session_id": target}
+        for history in ({}, {"history_session_ids": None}, {"history_session_ids": {"old": True}}):
+            with self.subTest(history=history):
+                record = {"version": 1, "native_session_id": self.native, "upstream_session_id": target, **history}
+                side.write_text(json.dumps(record))
+                side.chmod(0o600)
+                with patch("tui_workspace_launch.Popen") as spawn:
+                    self.assertEqual(bound_upstream_session(self.who, self.root), target)
+                    self._start(launch=launch)
+                    self.assertEqual(spawn.call_args.args[0][-2:], ["--session-id", target])
+                    self._start()
+                    self.assertEqual(spawn.call_args.args[0][-2:], ["--session-id", self.native])
+                saved = json.loads(side.read_text())
+                self.assertIsNone(saved["upstream_session_id"])
+                self.assertEqual(saved["history_session_ids"], [target])
 
     def test_current_history_still_requires_its_bound_session_and_work_directory(self):
         """有效当前档案可恢复，错会话、错目录和异常权限各自退出来源核对。@return 无。"""
