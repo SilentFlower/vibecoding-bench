@@ -1,12 +1,18 @@
 """核对账号进程启动前的工作区、原生历史和身份绑定。"""
 
+from errno import ENOSPC
 import json
+from multiprocessing import get_context
+import os
 from pathlib import Path
+from shutil import copytree
+from stat import S_ISREG
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
+from runtime_files import _exchange_files, _rename_without_replace, _write_text_at
 from tui_workspace_launch import (
     IMPORT_BOUNDARY, HistoryReplay, WorkspaceLaunchObservation, _key, _project_history_dir,
     bound_upstream_session, launch_workspace_cli, publish_workspace_history, read_bound_history,
@@ -283,34 +289,200 @@ class BoundLaunchTests(TestCase):
         self.assertIsNone(bound_upstream_session(self.who, self.root))
         self.assertEqual(json.loads(side.read_text())["history_session_ids"], [self.native, target])
 
-    def test_pool_fixed_history_preserves_old_branch_and_exposes_each_owned_archive(self):
-        """冷分支保持池 ID，旧历史完整归档并参与同一私有绑定的来源验证。@return 无。"""
+    def _fixed_history_pool(self):
         target = str(uuid4()).upper()
         pool = self.record.with_suffix(".pool.json")
         pool.write_text(json.dumps({"version": 1, "native_session_id": self.native,
                                     "upstream_session_id": target, "history_session_ids": [self.native, target, None]}))
         pool.chmod(0o600)
-        config = self.root / "tui-sessions" / self.native / "home" / ".claude"
-        config.mkdir(mode=0o700, parents=True)
-        work = self.cwd
+        self.config = self.root / "tui-sessions" / self.native / "home" / ".claude"
+        self.config.mkdir(mode=0o700, parents=True)
+        launch = {**self.launch, "upstream_session_id": target.lower()}
+        active = _project_history_dir(self.config, self.cwd) / (target + ".jsonl")
+        return launch, active, pool
 
-        def render(text):
-            return lambda sid: json.dumps({"type": "user", "cwd": str(work), "sessionId": sid,
-                                           "message": {"role": "user", "content": text}}) + "\n"
+    @staticmethod
+    def _read_history_text(rows):
+        return [row["message"]["content"] for row in rows]
 
-        publish_workspace_history(config, work, target, lambda rows: False, render("历史 A"),
-                                  boundary="a", fixed_session=True)
-        active = _project_history_dir(config, work) / (target + ".jsonl")
-        before = active.read_bytes()
-        selected = publish_workspace_history(config, work, target, lambda rows: False, render("历史 B"),
-                                             boundary="b", fixed_session=True)
-        self.assertEqual(selected, target)
-        archives = list(active.parent.glob("pool-*.jsonl"))
-        self.assertEqual(len(archives), 1)
-        self.assertEqual(archives[0].read_bytes(), before)
-        observed = list(read_bound_history(self.who, self.root,
-                        lambda rows: [r["message"]["content"] for r in rows]))
-        self.assertCountEqual(observed, [["历史 A"], ["历史 B"]])
+    def _import_history(self, text, observation=None):
+        def publish(config, work, sid):
+            history = {"type": "user", "cwd": str(work), "sessionId": sid,
+                       "message": {"role": "user", "content": text}}
+            return publish_workspace_history(config, work, sid, lambda rows: self._read_history_text(rows) == [text],
+                                             lambda _: [json.dumps(history), "\n"], boundary=text,
+                                             observation=observation)
+        return publish
+
+    def test_pool_fixed_history_preserves_old_branch_and_exposes_each_owned_archive(self):
+        """故障后恢复原主档，重试后两份历史各归原绑定。@return 无。"""
+        launch, active, pool = self._fixed_history_pool()
+        binding_bytes = (self.record.read_bytes(), pool.read_bytes())
+        read = self._read_history_text
+
+        def fail_file_sync(descriptor):
+            if S_ISREG(os.fstat(descriptor).st_mode):
+                raise OSError(ENOSPC, "合成新档写入失败")
+            return sync(descriptor)
+
+        sync = os.fsync
+        with patch("tui_workspace_launch.Popen") as spawn:
+            self._start(launch=launch, resume=True, prepare_history=self._import_history("历史 A"))
+            before = active.read_bytes()
+            original_inode = active.stat().st_ino
+            for operation, fault in (
+                ("写入", patch.object(os, "fsync", side_effect=fail_file_sync)),
+                ("交换", patch("tui_workspace_launch._exchange_files",
+                              side_effect=OSError(ENOSPC, "合成主档交换失败"))),
+            ):
+                with self.subTest(operation=operation):
+                    spawn.reset_mock()
+                    observation = WorkspaceLaunchObservation()
+                    with fault, self.assertRaises(OSError) as error:
+                        self._start(launch=launch, resume=True,
+                                    prepare_history=self._import_history("历史 B", observation))
+                    self.assertEqual(error.exception.errno, ENOSPC)
+                    self.assertFalse(observation.history_published)
+                    spawn.assert_not_called()
+                    self._start(launch=launch, resume=True, observation=observation)
+                    self.assertEqual(spawn.call_args.args[0][-2:], ["--resume", str(active)])
+                    self.assertEqual(observation.origin, "disk_resume")
+                    self.assertEqual(active.read_bytes(), before)
+                    self.assertEqual(active.stat().st_ino, original_inode)
+                    self.assertEqual({path.name for path in active.parent.iterdir()}, {active.name})
+                    self.assertEqual(list(read_bound_history(self.who, self.root, read)), [["历史 A"]])
+
+            observation = WorkspaceLaunchObservation()
+            self._start(launch=launch, resume=True, prepare_history=self._import_history("历史 B", observation),
+                        observation=observation)
+            self.assertEqual(observation.origin, "external_import")
+            self.assertEqual(spawn.call_args.args[0][-2:], ["--resume", str(active)])
+            (archive,) = active.parent.glob("pool-*.jsonl")
+            self.assertEqual(archive.read_bytes(), before)
+            self.assertEqual(archive.stat().st_ino, original_inode)
+            self.assertEqual(json.loads(active.read_bytes())["sessionId"], active.stem)
+            self.assertCountEqual(list(read_bound_history(self.who, self.root, read)), [["历史 A"], ["历史 B"]])
+
+            observation = WorkspaceLaunchObservation()
+            self._start(launch=launch, resume=True, prepare_history=self._import_history("历史 B", observation),
+                        observation=observation)
+            self.assertFalse(observation.history_published)
+            self.assertEqual(observation.origin, "disk_resume")
+            self.assertEqual({path.name for path in active.parent.iterdir()}, {active.name, archive.name})
+            with self.assertRaises(ValueError):
+                self._start(launch=launch, resume=True, who={**self.who, "principal_id": 9})
+        self.assertEqual(list(read_bound_history({**self.who, "principal_id": 9}, self.root, read)), [])
+        self.assertEqual((self.record.read_bytes(), pool.read_bytes()), binding_bytes)
+
+    def test_pool_fixed_history_reuses_same_id_while_archive_rename_fails(self):
+        """归档改名失败时，两份已落盘的历史可读，同一输入可恢复。@return 无。"""
+        launch, active, pool = self._fixed_history_pool()
+        binding_bytes = pool.read_bytes()
+        read = self._read_history_text
+        with patch("tui_workspace_launch.Popen") as spawn:
+            self._start(launch=launch, resume=True, prepare_history=self._import_history("历史 A"))
+            before = active.read_bytes()
+            observation = WorkspaceLaunchObservation()
+            with patch("tui_workspace_launch._rename_without_replace",
+                       side_effect=OSError(ENOSPC, "合成归档改名失败")):
+                self._start(launch=launch, resume=True, prepare_history=self._import_history("历史 B", observation),
+                            observation=observation)
+                self.assertEqual(observation.origin, "external_import")
+                (pending,) = active.parent.glob("*.swap-*")
+                self.assertEqual(pending.read_bytes(), before)
+                self.assertCountEqual(list(read_bound_history(self.who, self.root, read)), [["历史 A"], ["历史 B"]])
+                self._start(launch=launch, resume=True)
+                self.assertEqual(spawn.call_args.args[0][-2:], ["--resume", str(active)])
+                self._start(launch=launch, resume=True, prepare_history=self._import_history("历史 B"))
+
+            with patch.object(os, "fsync", side_effect=OSError(ENOSPC, "合成归档目录同步失败")):
+                self._start(launch=launch, resume=True, prepare_history=self._import_history("历史 B"))
+                self.assertEqual(spawn.call_args.args[0][-2:], ["--resume", str(active)])
+            self.assertEqual({path.name for path in active.parent.iterdir()}, {active.name, pending.name})
+
+            observation = WorkspaceLaunchObservation()
+            self._start(launch=launch, resume=True, prepare_history=self._import_history("历史 B", observation),
+                        observation=observation)
+            self.assertEqual(observation.origin, "disk_resume")
+            (archive,) = active.parent.glob("pool-*.jsonl")
+            self.assertEqual(archive.read_bytes(), before)
+            self.assertEqual(set(active.parent.iterdir()), {active, archive})
+            self.assertEqual(pool.read_bytes(), binding_bytes)
+
+    def test_pool_fixed_history_recovers_at_each_process_interruption(self):
+        """中断及文件级恢复后可读取主档，重试补齐一次归档。@return 无。"""
+        launch, active, _ = self._fixed_history_pool()
+        history = ["历史 0"]
+        crash = 87
+
+        def partial_write(directory, name, _, mode):
+            def fragments():
+                yield " " * 16384 + "{"
+                os._exit(crash)
+            _write_text_at(directory, name, fragments(), mode)
+
+        def stop_after(operation):
+            def invoke(*args):
+                operation(*args)
+                os._exit(crash)
+            return invoke
+
+        def stop_before(*_):
+            os._exit(crash)
+
+        with patch("tui_workspace_launch.Popen") as spawn:
+            self._start(launch=launch, resume=True, prepare_history=self._import_history(history[-1]))
+            for index, (stage, fault, exchanged) in enumerate((
+                ("写入中", patch("tui_workspace_launch._write_text_at", side_effect=partial_write), False),
+                ("交换前", patch("tui_workspace_launch._exchange_files", side_effect=stop_before), False),
+                ("交换后", patch("tui_workspace_launch._exchange_files", side_effect=stop_after(_exchange_files)), True),
+                ("归档后", patch("tui_workspace_launch._rename_without_replace",
+                                side_effect=stop_after(_rename_without_replace)), True),
+            ), 1):
+                with self.subTest(stage=stage):
+                    current = f"历史 {index}"
+                    def attempt():
+                        with fault:
+                            self._start(launch=launch, resume=True, prepare_history=self._import_history(current))
+
+                    process = get_context("fork").Process(target=attempt)
+                    process.start()
+                    try:
+                        process.join(5)
+                        self.assertEqual(process.exitcode, crash)
+                    finally:
+                        if process.is_alive():
+                            process.kill()
+                            process.join()
+                        process.close()
+
+                    self._start(launch=launch, resume=True)
+                    self.assertEqual(spawn.call_args.args[0][-2:], ["--resume", str(active)])
+                    self.assertEqual(json.loads(active.read_bytes())["message"]["content"],
+                                     current if exchanged else history[-1])
+                    visible = [*history, current] if exchanged else history
+                    self.assertCountEqual(list(read_bound_history(self.who, self.root, self._read_history_text)),
+                                          [[text] for text in visible])
+
+                    # 备份按文件复制，两个目录内的内容一致，实际 inode 不同。
+                    inode = active.stat().st_ino
+                    previous_volume = self.config.with_name(f"前卷-{index}")
+                    self.config.rename(previous_volume)
+                    copytree(previous_volume, self.config, symlinks=True)
+                    self.assertNotEqual(active.stat().st_ino, inode)
+                    self.assertCountEqual(list(read_bound_history(self.who, self.root, self._read_history_text)),
+                                          [[text] for text in visible])
+
+                    observation = WorkspaceLaunchObservation()
+                    self._start(launch=launch, resume=True, prepare_history=self._import_history(current, observation),
+                                observation=observation)
+                    self.assertEqual(observation.origin, "disk_resume" if exchanged else "external_import")
+                    history.append(current)
+                    archives = list(active.parent.glob("pool-*.jsonl"))
+                    self.assertEqual(len(archives), index)
+                    self.assertEqual(set(active.parent.iterdir()), {active, *archives})
+                    self.assertCountEqual(list(read_bound_history(self.who, self.root, self._read_history_text)),
+                                          [[text] for text in history])
 
     def test_read_history_uses_the_original_binding_to_verify_branches(self):
         """同项目的相邻会话分叉仍由各自绑定确定。@return 无。"""

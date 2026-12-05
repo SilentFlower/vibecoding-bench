@@ -666,7 +666,9 @@ account_svc
 - 合法运行 UUID 接受大写、小写与混合大小写。与已持久绑定比较时按 UUID 等值处理，实际 CLI 启动、恢复与控制帧保留已绑定 ID 的原写法，避免改变旧历史档名。真实入站身份仍按原值参与调度和回执归属。
 - 共享 `native_session_candidate` 沿开发前的头与正文原字符串一致性规则。池伴随文件与协议 2 新增分支的兼容处理限定在本功能路径。
 - CLI 在独立 HOME 内以池 ID 启动或恢复，由原生 SDK 生成会话元数据、请求头及请求/结果事件。热进程和有效续轮核对固定 ID。原生 TLS 封口继续由原发送链所有。
-- 冷分支先完整归档旧主档为 `pool-<池 ID>-<归档 UUID>.jsonl`，再以相同池 ID 发布本次确认历史。可信历史读取仅访问目录号对应的私有 HOME，并核对伴随文件的历次运行 ID。临时权限判定也独立分配目录号，运行 ID 可复用池成员。
+- 冷分支在目录锁内同步新主档，通过同目录的 `RENAME_EXCHANGE` 交换两个文件名。旧主档沿用原 inode，最终归档为 `pool-<池 ID>-<归档 UUID>.jsonl`。两份档案保留原池 ID 的写法。可信历史读取仅访问目录号对应的私有 HOME，并核对伴随文件的历次运行 ID。临时权限判定也独立分配目录号，运行 ID 可复用池成员。
+- 交换暂存名在归档名后加 `.swap-<原主档 SHA-256>`。交换前原主档匹配摘要，重试可释放草稿。交换后暂存文件匹配旧摘要，可信读取及重试可处理原归档。读取继续核对权限、目录和 JSONL 会话身份。文件级备份恢复沿用同一内容摘要。
+- 交换落盘后，改名失败时继续核对暂存旧档的原摘要。可读的旧档留在暂存名供独立读取，新主档可用原 ID 启动。再次导入已匹配的主档可直接恢复，归档维护错误以 errno 记录并留待后续重试。
 - 执行中的原轮通过 `tools=''` 或已认领阶段保持引用。工具及后台代理引用沿原 60 分钟回执期限保护。普通 actor 停车保护复用 5 分钟。`protect` 同时核对原轮、版本和观察器已认领阶段，迟到阶段不能覆盖新阶段。后台代理路由在父轮结束前复制绑定引用。
 - TTL 清理和缩容只释放无有效引用的绑定与成员。缩容期间受保护成员可以暂时高于新容量；新聊天继续复用现有成员，排空后收敛。关闭后，来源未固定的新 actor 采用普通身份，已固定进程与有效回执保持原 ID。`size<=0 && PoolSession.bound=None` 在开始池事务和取得账号锁之前返回 `Ok(None)`；来源提供已核验固定 ID 时继续保护及排空事务。
 - `lookup` 只读复用既有映射，涵盖关闭开关后仍有效的原绑定。明确的客户端会话与父会话字段递归映射，查询不创建成员或刷新 TTL。`inspect` 懒清理并返回受保护排空成员。
@@ -689,6 +691,9 @@ account_svc
 | 无池普通新轮正常交付并接替闲置映射 | 后续遥测保留客户端会话字段 |
 | 初报协议 2、prepare 漏报或版本不同，普通未绑定新请求 | 沿原兼容路径提交一次 |
 | 矛盾准备状态涉及固定绑定、热续轮或工具恢复 | 在发送前返回准备阶段错误，保留原绑定 |
+| 固定 ID 的新档写入或原子交换失败 | 原主档保留在原 ID 路径，可直接恢复 |
+| 主档交换后进程中断 | 新主档可按原 ID 恢复。旧档按内容摘要可读，重试完成原归档 |
+| 主档交换落盘后归档改名失败，暂存旧档通过摘要校验 | 两份历史均可读，同一输入可按原 ID 恢复 |
 | 池关闭且无固定绑定，池连接被占用或已关闭 | 在池数据库操作之前返回 `Ok(None)` |
 | 存储暂不可用 | 显式记录失败开放，已核验固定身份保持 |
 
@@ -706,6 +711,8 @@ account_svc
 
 核心绑定有效时，`history_session_ids: null` 或 `[null,17,"坏旧条目"]` 均可启动。恢复选择包含已核验当前 ID 的私有主档。将旧索引完整性用作普通启动门槛会误拦该记录。读取时按项筛选可信历史来源，实际恢复时核对文件归属。
 
+固定池会话写新 JSONL 遇到 `ENOSPC` 时，直接恢复继续使用 `--resume <池 ID>.jsonl`。提前移走旧主档会破坏这个入口。原文件保留到原子交换。成功后相同确认历史复用当前主档。
+
 ### 6. Tests Required
 
 - SQLite 双连接并发分配、持久重启与 PostgreSQL 隔离实例分别核对容量、原子性和账号级联。
@@ -713,6 +720,8 @@ account_svc
 - `v2_pool_migration_preserves_v20_accounts_and_tool_receipts` 保留旧账号/待工具轮和旧计划兼容；旧迁移登记摘要逐项保持。
 - `upstream_session_mapping_requires_same_reserved_source` 覆盖协议 0/1/2、初报 2 后漏报或返回 1/3、null/缺省绑定及单次发送；`missing_pool_protocol_cannot_rebind_an_existing_turn` 覆盖固定 new/continuation/recovered 的原绑定保护。工作区及 Python 测试核对旧严格 Binding、独立目录、固定历史、旧控制帧、旧导入签名与临时权限判定。
 - `pool_binding_accepts_bad_old_history_and_keeps_current_recovery_source` 核对缺失或损坏的旧索引、当前绑定及解绑后的可信旧 ID。Python `test_missing_or_malformed_pool_history_preserves_current_binding`、`test_current_history_still_requires_its_bound_session_and_work_directory` 覆盖启动兼容和真实恢复文件的错会话、错目录与异常权限。
+- `test_pool_fixed_history_preserves_old_branch_and_exposes_each_owned_archive` 核对写入及交换的 `ENOSPC`、原 ID 恢复、旧档 inode、两份档案独立读取、相同历史重试和跨主体隔离。`test_pool_fixed_history_recovers_at_each_process_interruption` 核对写入中、交换前后、归档后的进程中断，覆盖文件级备份恢复及重试。
+- `test_pool_fixed_history_reuses_same_id_while_archive_rename_fails` 核对持续改名失败、已匹配主档遇归档同步错误、同 ID 恢复以及故障解除后的归档收口。
 - `native_pool_session_accepts_uuid_case_without_changing_real_identity` 与 `pooled_binding_accepts_uuid_case_and_preserves_extensions` 覆盖入口大小写、旧绑定原写法、嵌套扩展保留及错误版本/归属拒绝；发送器测试覆盖持久与提交 UUID 的大小写互换。Python 对应 `test_uppercase_pool_binding_accepts_extensions_and_preserves_runtime_spelling` 和 `test_pool_extensions_keep_version_owner_and_binding_validation`。
 - `v2_pool_disabled_new_session_avoids_storage_and_lock` 在连接占用和数据库池关闭时核对快速返回；`v2_pool_uppercase_persistent_binding_drains_when_disabled` 核对关闭后大写旧工具及子代理绑定跨 TTL 排空。
 - `v2_pool_telemetry_reuses_persistent_mapping_without_admission_or_refresh` 通过实际 Router 核对根、嵌套和父会话字段的只读映射与普通轮接替。`v2_pool_unpooled_completion_retires_only_idle_older_bindings` 核对入口主体、有效工具引用和较新绑定。

@@ -73,14 +73,41 @@ def atomic_json(path: Path, value: dict, mode: int = 0o600) -> None:
     atomic_text(path, json.dumps(value, ensure_ascii=False), mode)
 
 
-def _rename_without_replace(directory: int, source: str, destination: str) -> None:
-    # 账号容器使用 Linux 原子的 RENAME_NOREPLACE。断电或退出时目标文件也只有一条链接。
+def _rename_at(directory: int, source: str, destination: str, flags: int) -> None:
     rename = CDLL(None, use_errno=True).renameat2
     rename.argtypes = (c_int, c_char_p, c_int, c_char_p, c_uint)
     rename.restype = c_int
-    if rename(directory, os.fsencode(source), directory, os.fsencode(destination), 1) != 0:
+    if rename(directory, os.fsencode(source), directory, os.fsencode(destination), flags) != 0:
         error = get_errno()
         raise OSError(error, os.strerror(error), destination)
+
+
+def _rename_without_replace(directory: int, source: str, destination: str) -> None:
+    # 账号容器使用 Linux 原子的 RENAME_NOREPLACE。断电或退出时目标文件也只有一条链接。
+    _rename_at(directory, source, destination, 1)
+
+
+def _exchange_files(directory: int, first: str, second: str) -> None:
+    # RENAME_EXCHANGE 同时切换两个名称，主档路径始终有一份完整文件。
+    _rename_at(directory, first, second, 2)
+
+
+def _write_text_at(directory: int, name: str, value: str | Iterable[str], mode: int) -> None:
+    """新建并同步临时文本文件，调用方负责发布或清理。
+    @param directory 已固定的目录描述符。@param name 尚未使用的暂存名。
+    @param value 按顺序写入的文本。@param mode 文件权限。@return 无。
+    """
+    descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                         mode, dir_fd=directory)
+    with os.fdopen(descriptor, 'w') as output:
+        os.fchmod(output.fileno(), mode)
+        if isinstance(value, str):
+            output.write(value)
+        else:
+            # 大历史逐行写入同一临时文件，迭代失败仍由原发布边界保留旧档案。
+            output.writelines(value)
+        output.flush()
+        os.fsync(output.fileno())
 
 
 def atomic_text(path: Path, value: str | Iterable[str], mode: int = 0o600, *, replace: bool = True) -> None:
@@ -96,17 +123,7 @@ def atomic_text(path: Path, value: str | Iterable[str], mode: int = 0o600, *, re
     temporary = path.name + '.' + uuid.uuid4().hex
     try:
         # 目录逐级以 fd 固定；不能先检查链接、随后再沿可被业务进程替换的路径写入。
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-            mode, dir_fd=directory)
-        with os.fdopen(descriptor, 'w') as output:
-            os.fchmod(output.fileno(), mode)
-            if isinstance(value, str):
-                output.write(value)
-            else:
-                # 大历史逐行写入同一临时文件，迭代失败仍由原发布边界保留旧档案。
-                output.writelines(value)
-            output.flush()
-            os.fsync(output.fileno())
+        _write_text_at(directory, temporary, value, mode)
         if replace:
             os.replace(temporary, path.name, src_dir_fd=directory, dst_dir_fd=directory)
         else:

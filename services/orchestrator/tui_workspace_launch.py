@@ -5,24 +5,33 @@ from contextlib import ExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass
 from fcntl import LOCK_EX, flock
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from itertools import chain, count
 import json
+from logging import getLogger
 import os
 from pathlib import Path
 import re
 from stat import S_IMODE, S_ISREG
 from subprocess import Popen
-from typing import TypeVar
+from typing import BinaryIO, TypeVar
 from uuid import UUID, uuid4
 
-from runtime_files import atomic_json, atomic_text, directory_fd, private_directory
+from runtime_files import (
+    _exchange_files, _rename_without_replace, _write_text_at, atomic_json, atomic_text, directory_fd,
+    private_directory,
+)
 
 
 IMPORT_BOUNDARY = "flower2apiImportBoundary"
 SESSION_POOL_PROTOCOL = 2
 _FIXED_SESSION = ContextVar("tui_fixed_session", default=None)
 _ReadResult = TypeVar("_ReadResult")
+_LOG = getLogger(__name__)
+_POOL_ARCHIVE = re.compile(
+    r"(?P<archive>pool-(?P<session>[0-9a-fA-F-]{36})-(?P<revision>[0-9a-fA-F-]{36})\.jsonl)"
+    r"(?:\.swap-(?P<digest>[0-9a-f]{64}))?"
+)
 
 
 class _MissingMainHistory(ValueError):
@@ -215,17 +224,20 @@ def read_bound_history(
             names = set(os.listdir(project))
             branches = {}
             for name in sorted(names):
+                archived = _POOL_ARCHIVE.fullmatch(name)
                 candidate = name.removesuffix(".jsonl")
-                if candidate == name:
+                if archived is None and candidate == name:
                     continue
                 try:
-                    archived = re.fullmatch(r"pool-([0-9a-fA-F-]{36})-([0-9a-fA-F-]{36})", candidate)
-                    runtime_id = archived[1] if archived is not None else candidate
+                    runtime_id = archived["session"] if archived is not None else candidate
                     if (not _session_uuid(runtime_id)
                             or archived is not None and (runtime_id.lower() not in history_ids
-                                                         or not _session_uuid(archived[2]))):
+                                                         or not _session_uuid(archived["revision"]))):
                         continue
                     with _owned_file(project, name) as stream:
+                        if (archived is not None and (digest := archived["digest"]) is not None
+                                and _fixed_archive_exchanged(project, runtime_id, stream, digest) is not True):
+                            continue
                         rows = _main_history(stream, work, runtime_id)
                         first = next(rows)
                         if archived is None and candidate.lower() not in history_ids:
@@ -275,6 +287,88 @@ def _resume_path(stack: ExitStack, config: Path, work: Path, native_id: str, req
     return project / name
 
 
+def _history_digest(stream: BinaryIO) -> str:
+    stream.seek(0)
+    digest = file_digest(stream, "sha256").hexdigest()
+    stream.seek(0)
+    return digest
+
+
+def _fixed_archive_exchanged(directory: int, native_id: str, stream: BinaryIO, digest: str) -> bool | None:
+    # 文件级恢复会改变 inode。只按已核验旧主档的内容判断交换阶段。
+    try:
+        with _owned_file(directory, native_id + ".jsonl") as primary:
+            if _history_digest(primary) == digest:
+                # 即使草稿恰好等于原档，主档仍已保存这份历史，可安全收走草稿。
+                return False
+    except (OSError, ValueError):
+        pass
+    return True if _history_digest(stream) == digest else None
+
+
+def _finish_fixed_archive(directory: int, pending: str, archive: str, digest: str) -> None:
+    # 先同步交换，再把原主档移到旧内核也认识的归档名。
+    os.fsync(directory)
+    try:
+        _rename_without_replace(directory, pending, archive)
+    except OSError as error:
+        # 交换已落盘。旧档仍可经暂存名和原摘要读取时，改名可以留给下一次归档。
+        try:
+            with _owned_file(directory, pending) as stream:
+                preserved = _history_digest(stream) == digest
+        except (OSError, ValueError):
+            preserved = False
+        if not preserved:
+            raise
+        _LOG.warning("固定池会话旧档已保留，归档改名待重试 errno=%s", error.errno)
+        return
+    os.fsync(directory)
+
+
+def _recover_fixed_archives(directory: int, native_id: str) -> None:
+    for name in os.listdir(directory):
+        match = _POOL_ARCHIVE.fullmatch(name)
+        if (match is None or match["session"] != native_id or (digest := match["digest"]) is None
+                or not _session_uuid(match["revision"])):
+            continue
+        try:
+            with _owned_file(directory, name) as stream:
+                exchanged = _fixed_archive_exchanged(directory, native_id, stream, digest)
+        except (OSError, ValueError):
+            continue
+        if exchanged is True:
+            _finish_fixed_archive(directory, name, match["archive"], digest)
+        elif exchanged is False:
+            os.unlink(name, dir_fd=directory)
+
+
+def _replace_fixed_history(
+    directory: int, native_id: str, archive: str, original: BinaryIO, value: str | Iterable[str],
+) -> None:
+    """在已锁定的私有目录中交换两个完整档案。
+    @param directory 已核验并锁定的目录描述符。@param native_id 固定的原生运行 ID。
+    @param archive 本次归档名。@param original 已核验的原主档。
+    @param value 待发布的 JSONL 文本。@return 无。
+    """
+    digest = _history_digest(original)
+    pending = f"{archive}.swap-{digest}"
+    try:
+        _write_text_at(directory, pending, value, 0o600)
+        os.fsync(original.fileno())
+        os.fsync(directory)
+        _exchange_files(directory, pending, native_id + ".jsonl")
+    except BaseException:
+        # 系统调用返回至 Python 之前也可能中断。只清理原主档仍完整留存的草稿。
+        try:
+            with _owned_file(directory, pending) as stream:
+                if _fixed_archive_exchanged(directory, native_id, stream, digest) is False:
+                    os.unlink(pending, dir_fd=directory)
+        except (OSError, ValueError):
+            pass
+        raise
+    _finish_fixed_archive(directory, pending, archive, digest)
+
+
 def publish_workspace_history(
     config: Path, work: Path, native_id: str,
     matches: Callable[[Iterator[dict]], bool],
@@ -308,24 +402,39 @@ def publish_workspace_history(
         # 所有导入者在同一个目录内完成比较和原子发布。原有会话记录可能仍是恢复或分支的依据。
         flock(directory, LOCK_EX)
         if fixed_session:
-            # 冷分支保留旧档，再用同一运行 ID 发布当前确认历史。CLI 从原生 sessionId 选择出站 ID。
             name = native_id + ".jsonl"
             try:
-                with _owned_file(directory, name) as stream:
-                    try:
-                        if matches(_main_history(stream, work, native_id)):
-                            return native_id
-                    except _MissingMainHistory:
-                        pass
-                archive = f"pool-{native_id}-{uuid4()}.jsonl"
-                os.rename(name, archive, src_dir_fd=directory, dst_dir_fd=directory)
-                os.fsync(directory)
+                stream = stack.enter_context(_owned_file(directory, name))
             except FileNotFoundError:
-                pass
-            if render is not None:
+                stream = None
+            matched = False
+            if stream is not None:
+                try:
+                    matched = matches(_main_history(stream, work, native_id))
+                except _MissingMainHistory:
+                    pass
+            try:
+                _recover_fixed_archives(directory, native_id)
+            except OSError as error:
+                # 与输入吻合的主档可直接恢复。补齐旧归档的写入失败由下一次尝试处理。
+                if not matched:
+                    raise
+                _LOG.warning("固定池会话沿原主档恢复，待补归档 errno=%s", error.errno)
+            if matched:
+                return native_id
+            if stream is None:
+                if render is None:
+                    return native_id
                 atomic_text(project / name, render(native_id), replace=False)
-                if observation is not None:
-                    observation.history_published = True
+            else:
+                archive = f"pool-{native_id}-{uuid4()}.jsonl"
+                if render is None:
+                    os.rename(name, archive, src_dir_fd=directory, dst_dir_fd=directory)
+                    os.fsync(directory)
+                    return native_id
+                _replace_fixed_history(directory, native_id, archive, stream, render(native_id))
+            if observation is not None:
+                observation.history_published = True
             return native_id
         candidate = native_id
         for revision in count():
