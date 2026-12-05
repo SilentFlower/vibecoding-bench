@@ -14,7 +14,7 @@ from unittest.mock import patch
 from system_release import REPO, create_index, create_release, data_contracts, sign_file
 from system_update_contract import REPOSITORY, ReleaseRedirect, compatible_data, fetch_bytes, fetch_repository_file, safe_read, strict_json, validate_index, validate_operation, validate_release, verify_signed
 from runtime_names import image_reference, account_rebuild_required
-from agy_auth import SOURCE_BYTES, SOURCE_SHA256
+from agy_auth import CANDIDATE_BYTES, CANDIDATE_SHA256, CANDIDATE_VERSION, SOURCE_BYTES, SOURCE_SHA256
 
 
 class SystemReleaseTests(unittest.TestCase):
@@ -37,6 +37,22 @@ class SystemReleaseTests(unittest.TestCase):
             raw = (self.root / ('with-asset' if available else 'without-asset') / 'system-release.json').read_bytes()
             signature = (self.root / ('with-asset' if available else 'without-asset') / 'system-release.sig').read_bytes()
             self.assertEqual(validate_release(verify_signed(raw, signature, self.public)), release)
+
+    def test_agy_registration_change_selects_new_account_image(self) -> None:
+        """仅登记包变化时应选用新的账号镜像。@return 无。"""
+        build = copy.deepcopy(self.build)
+        build['agy_auth'] = {'available': True, 'source_version': '1.5.9',
+            'bytes': SOURCE_BYTES, 'sha256': SOURCE_SHA256}
+        build['agy_native_candidate'] = {'available': True, 'source_version': CANDIDATE_VERSION,
+            'bytes': CANDIDATE_BYTES, 'sha256': CANDIDATE_SHA256}
+        self.manifest.write_text(json.dumps(build))
+        original = create_release(self.manifest, self.policy, self.root / 'original-registration',
+            self.key, [11, 1], '合成原内核登记包')
+        with patch('system_release.REGISTRATION_SHA256', 'a' * 64):
+            updated = create_release(self.manifest, self.policy, self.root / 'updated-registration',
+                self.key, [12, 1], '合成新内核登记包')
+        self.assertTrue(account_rebuild_required(original['account'], updated['account']))
+        self.assertEqual(original['control']['content_sha256'], updated['control']['content_sha256'])
 
     def test_agy_asset_invalid_identity_blocks_release(self) -> None:
         """错误制品声明在签发前拒绝。@return 无。"""
