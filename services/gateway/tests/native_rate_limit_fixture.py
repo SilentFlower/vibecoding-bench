@@ -178,6 +178,12 @@ class TuiQuotaHandler(RateLimitHandler):
             if label.startswith('prepare-limited-'):
                 self.reply(429, {})
                 return
+            if identity['continuation_only'] and label.startswith(('receipt-pool-protocol-',
+                                                                  'receipt-prepare-unavailable-')):
+                stage = ('tui_prepare_pool_protocol' if label.startswith('receipt-pool-protocol-')
+                         else 'tui_prepare_exchange')
+                self.reply(503, {}, {'x-v3-tui-error-source': stage})
+                return
             active_original = (label.startswith('receipt-race-active-')
                                and body['messages'][-1]['content'][0]['content'] == '原结果')
             if label.startswith('fork-workspace-missing-') and identity['continuation_only']:

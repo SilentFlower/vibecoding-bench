@@ -653,8 +653,9 @@ account_svc
 - `retire_idle_bindings(pool, account, principal, real, started_ms)` 清理成功普通轮接替的旧遥测映射。以账号、入口主体、真实会话和本轮准备时刻定位旧记录。
 - 追加迁移 `gateway.tui-session-pool.21`，结构与摘要源为 `store/tui_session_pool_schema.rs`。账号表保存 `account_id/revision`；成员表保存 `(account_id,session_id)/last_seen_ms`；绑定表保存唯一 `id`、账号/主体/scope/真实 ID/上游 ID/活跃与停车期限；引用表保存 `turn_id/binding_id/protected_until_ms`。四表名称前缀为 `tui_upstream_pool_`，后缀分别为 `accounts/members/bindings/turns`。账号、成员及原轮删除沿外键级联。
 - 发布端在 `deploy/flower2api/system_release.py::GATEWAY_SCHEMA_SOURCES` 登记迁移 21 的源码路径。定义扫描与签发共用该登记。
-- 私有准备能力为 `upstream_session_protocol=2` 与 `title_session_mapping_protocol=2`。Rust 准备响应的 `x-v3-tui-upstream-session: 2` 声明能力，发送阶段同名头承载选定 UUID。可选 `x-v3-tui-upstream-bound` 为已固定 UUID 或 `legacy`。状态与 prepare 来自同一已认证源，共同支持版本 2 时启用原生池。prepare 漏报或返回其它版本时，无固定绑定的普通新聊天沿原发送路径完成，热续轮与工具恢复继续核对已有身份。
-- 状态初报 2，而 prepare 漏报或版本不同，仅 `kind=new`、无分支、`workspace_resume!=true` 且绑定缺省或为 null 的普通请求改按原兼容模式单次提交。已有固定绑定、热续轮和工具恢复在矛盾准备状态下返回原准备阶段错误，原绑定保持。协议 0/1 继续沿既有路径。
+- 私有准备能力为 `upstream_session_protocol=2` 与 `title_session_mapping_protocol=2`。Rust 准备响应的 `x-v3-tui-upstream-session: 2` 声明能力，发送阶段同名头承载选定 UUID。可选 `x-v3-tui-upstream-bound` 为已固定 UUID 或 `legacy`。状态与 prepare 来自同一已认证源，共同支持版本 2 时启用原生池。
+- 状态初报 2 而 prepare 漏报或返回其它版本时，普通新聊天和携带已核验 `receipt_fork_session` 的独立历史工作区可按原兼容模式单次提交。该路径要求 `kind=new`、`workspace_resume!=true` 且 `upstream_session_binding` 缺省或为 null。工作区继续沿原字段校验。协议 0/1 继续沿既有路径。
+- 固定绑定、热续轮或工具恢复的协议矛盾在送模型前返回私有 `503`，带单值 `x-v3-tui-error-source: tui_prepare_pool_protocol`。网关将该阶段识别为准备不可用，在授权范围内沿完整历史回退。可回退的续轮在同一个公开 HTTP 请求中归还原准备并认领独立历史。普通准备 503 保持原错误路径。
 - `runtime_transport::tui_session_uuid(value: &str) -> bool` 为池入口、准备回执与发送器共用的 UUID 校验。接受 36 位连字符格式中的十六进制大小写。
 
 ### 3. Contracts
@@ -687,8 +688,8 @@ account_svc
 | `.pool.json` 含无关扩展字段 | 读取和写回保留，版本、私有归属与绑定仍须有效 |
 | 历史列表缺失、非数组或含坏旧条目，核心绑定有效 | 当前启动和可信私有主档恢复继续，真实档案仍核对归属 |
 | 无池普通新轮正常交付并接替闲置映射 | 后续遥测保留客户端会话字段 |
-| 初报协议 2、prepare 漏报或版本不同，普通未绑定新请求 | 沿原兼容路径提交一次 |
-| 矛盾准备状态涉及固定绑定、热续轮或工具恢复 | 在发送前返回准备阶段错误，保留原绑定 |
+| 初报协议 2、prepare 漏报或版本不同，无固定绑定的普通新轮或已核验的独立新历史 | 沿原兼容路径提交一次 |
+| 矛盾准备状态涉及固定绑定、热续轮或工具恢复 | 在发送前标记 `tui_prepare_pool_protocol`，保留原绑定。已核验的完整历史可在本次 HTTP 请求内另开工作区 |
 | 池关闭且无固定绑定，池连接被占用或已关闭 | 在池数据库操作之前返回 `Ok(None)` |
 | 存储暂不可用 | 显式记录失败开放，已核验固定身份保持 |
 
@@ -700,11 +701,13 @@ account_svc
 {"version":1,"native_session_id":"11111111-1111-4111-8111-111111111111","upstream_session_id":"22222222-2222-4222-8222-222222222222","history_session_ids":["11111111-1111-4111-8111-111111111111","22222222-2222-4222-8222-222222222222"]}
 ```
 
-错误用法是将共享 P 直接写入原 Binding 的目录号，或让冷历史分叉生成新运行 UUID。正确处理是独立目录、固定 P 与旧主档归档。回退整个宿主/账号镜像前沿原门禁排空有效工具和后台代理；单独回退旧内核时保留新宿主的固定 ID 导入兼容。
+错误用法是将共享 P 直接写入原 Binding 的目录号，或在原绑定的冷恢复中切换运行 UUID。正确处理是独立目录、固定 P 与旧主档归档。回退整个宿主或账号镜像前沿原门禁排空有效工具和后台代理。单独回退旧内核时保留新宿主的固定 ID 导入兼容。
 
 旧记录若已绑定 `AB12CD34-EF56-4789-8ABC-0123DEF45678`，新提交的同值小写 UUID 继续使用该大写 ID 启动或恢复。把无关扩展字段视为格式错误会阻断合法旧绑定；正确处理是保留扩展并核对原核心关系。
 
 核心绑定有效时，`history_session_ids: null` 或 `[null,17,"坏旧条目"]` 均可启动。恢复选择包含已核验当前 ID 的私有主档。将旧索引完整性用作普通启动门槛会误拦该记录。读取时按项筛选可信历史来源，实际恢复时核对文件归属。
+
+单账号热续轮中，状态探测确认协议 2，prepare 漏报。去掉绑定后继续发送到原热进程会改变原生身份。持有完整工具历史的请求可使用同账号的独立工作区，保留原进程的实际运行 ID。
 
 ### 6. Tests Required
 
@@ -712,6 +715,7 @@ account_svc
 - `v2_pool_*` 覆盖稳定映射、只读 revision、两种刷新策略、工具跨 TTL、消费后清理、关闭/缩容及后台代理与迟到阶段。
 - `v2_pool_migration_preserves_v20_accounts_and_tool_receipts` 保留旧账号/待工具轮和旧计划兼容；旧迁移登记摘要逐项保持。
 - `upstream_session_mapping_requires_same_reserved_source` 覆盖协议 0/1/2、初报 2 后漏报或返回 1/3、null/缺省绑定及单次发送；`missing_pool_protocol_cannot_rebind_an_existing_turn` 覆盖固定 new/continuation/recovered 的原绑定保护。工作区及 Python 测试核对旧严格 Binding、独立目录、固定历史、旧控制帧、旧导入签名与临时权限判定。
+- `missing_pool_protocol_allows_new_receipt_fork_workspace` 核对独立目录、独立 UUID 与原绑定内容。回环 `tui_quota_and_account_failover` 覆盖单账号完整历史回退一次及普通 503 零次提交。
 - `pool_binding_accepts_bad_old_history_and_keeps_current_recovery_source` 核对缺失或损坏的旧索引、当前绑定及解绑后的可信旧 ID。Python `test_missing_or_malformed_pool_history_preserves_current_binding`、`test_current_history_still_requires_its_bound_session_and_work_directory` 覆盖启动兼容和真实恢复文件的错会话、错目录与异常权限。
 - `native_pool_session_accepts_uuid_case_without_changing_real_identity` 与 `pooled_binding_accepts_uuid_case_and_preserves_extensions` 覆盖入口大小写、旧绑定原写法、嵌套扩展保留及错误版本/归属拒绝；发送器测试覆盖持久与提交 UUID 的大小写互换。Python 对应 `test_uppercase_pool_binding_accepts_extensions_and_preserves_runtime_spelling` 和 `test_pool_extensions_keep_version_owner_and_binding_validation`。
 - `v2_pool_disabled_new_session_avoids_storage_and_lock` 在连接占用和数据库池关闭时核对快速返回；`v2_pool_uppercase_persistent_binding_drains_when_disabled` 核对关闭后大写旧工具及子代理绑定跨 TTL 排空。

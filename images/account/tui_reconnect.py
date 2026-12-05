@@ -321,19 +321,20 @@ class ReceiptCheckpoints:
                 )""", (digest(key), revision, time.time())).fetchone()
         return row is not None
 
-    def recovery_outcome_unknown(self, key, revision):
-        """核对替代生成已经以未知结果退出。@param key 原 actor。@param revision 原工具修订。
-        @return 是否有未知投递且当前无可领用的后续工具修订。
+    def recovery_can_fork(self, key, revision):
+        """核对中断后能否独立导入历史。@param key 原 actor。@param revision 原工具修订。
+        @return 是否已收口且允许启动独立生成。
         """
+        now = time.time()
         with self.lock:
             row = self._connect().execute("""SELECT 1 FROM receipt_recovery_attempts a
-                WHERE a.actor=? AND a.revision=? AND a.expires>? AND a.state='unknown'
+                WHERE a.actor=? AND a.revision=? AND a.expires>? AND a.state IN ('unknown','tool_delivered')
                 AND NOT EXISTS (SELECT 1 FROM receipt_recovery_attempts live
                     WHERE live.actor=a.actor AND live.revision=a.revision
-                    AND live.state IN ('prepared','submitted','complete','tool_delivered'))
-                AND NOT EXISTS (SELECT 1 FROM receipts next
-                    WHERE next.actor=a.actor AND next.revision<>a.revision AND next.expires>?)""",
-                (digest(key), revision, time.time(), time.time())).fetchone()
+                    AND live.state IN ('prepared','submitted','complete'))
+                AND (a.state='tool_delivered' OR NOT EXISTS (SELECT 1 FROM receipts next
+                    WHERE next.actor=a.actor AND next.revision<>a.revision AND next.expires>?))""",
+                (digest(key), revision, now, now)).fetchone()
         return row is not None
 
     def finish_recovery(self, key, revision, attempt, request, *, unsubmitted=False, retryable=False,

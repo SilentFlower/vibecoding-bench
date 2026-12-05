@@ -888,6 +888,8 @@ mod tui_quota_tests {
             ("fork-unknown-v1", 502, &[1, 2][..], false),
             ("fork-unknown", 502, &[1, 2][..], false),
             ("receipt-closed", 200, &[2][..], false),
+            ("receipt-pool-protocol", 200, &[1][..], false),
+            ("receipt-prepare-unavailable", 503, &[][..], false),
             ("receipt-quota", 429, &[1][..], true),
         ] {
             let (service, store) = test_gateway_service_with_scheduling(
@@ -927,7 +929,13 @@ mod tui_quota_tests {
                 id: 123,
                 name: "合成令牌".into(),
                 token: "synthetic-secret".into(),
-                allowed_accounts: if matches!(scenario, "restricted" | "fork-sender-alone") {
+                allowed_accounts: if matches!(
+                    scenario,
+                    "restricted"
+                        | "fork-sender-alone"
+                        | "receipt-pool-protocol"
+                        | "receipt-prepare-unavailable"
+                ) {
                     "1".into()
                 } else {
                     "1,2".into()
@@ -1137,6 +1145,9 @@ mod tui_quota_tests {
                 .map(|record| record["account_id"].as_i64().unwrap())
                 .collect();
             assert_eq!(account_ids, expected_accounts, "{scenario}");
+            if scenario == "receipt-pool-protocol" {
+                assert_eq!(sent[0]["handoff"], "new");
+            }
             if let [first, second] = sent.as_slice() {
                 assert_ne!(
                     &first["reservation"],
@@ -1172,7 +1183,12 @@ mod tui_quota_tests {
                 let bound = scheduler.lookup_binding(Some(&key)).await.unwrap().unwrap();
                 assert_eq!(bound.account_id, backup.id, "{scenario}");
             }
-            if scenario.starts_with("fork-") || scenario == "receipt-closed" {
+            if scenario.starts_with("fork-")
+                || matches!(
+                    scenario,
+                    "receipt-closed" | "receipt-pool-protocol" | "receipt-prepare-unavailable"
+                )
+            {
                 let parent: String =
                     sqlx::query_scalar("SELECT tools FROM tui_native_turns WHERE id='parent'")
                         .fetch_one(&pool)

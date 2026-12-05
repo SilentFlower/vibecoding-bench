@@ -47,11 +47,11 @@ use crate::service::runtime_transport::{
     TUI_CLI_VERSION, TUI_DIRECT_HTTPS, TUI_DIRECT_UNAVAILABLE, TUI_ERROR_SOURCE,
     TUI_INGRESS_CAPTURE, TUI_INSTRUCTION_LOCATION, TUI_MODEL_ACCEPT_OMITTED,
     TUI_MODEL_HEADER_POLICY, TUI_OPENING_USAGE_PLACEHOLDER, TUI_PERMISSION_CLASSIFIER,
-    TUI_PREPARE_BIND, TUI_PREPARE_EXCHANGE, TUI_PREPARE_LEDGER, TUI_PRESSURE_RECLAIM,
-    TUI_PROMPT_SUGGESTION, TUI_REPAIR_ATTEMPT, TUI_SEND_CLAIM, TUI_SENDER_CONFIG,
-    TUI_SESSION_ORIGIN, TUI_SIGNATURE_REPAIR, TUI_SUBMISSION_LEDGER, TUI_SYSTEM_PROMPT_POLICY,
-    TUI_TITLE_SESSION_MAPPING, TUI_UPSTREAM_BOUND, TUI_WORKSPACE_BIND, TuiReceiptProbe,
-    TuiSenderStatus, TuiV2Unavailable,
+    TUI_PREPARE_BIND, TUI_PREPARE_EXCHANGE, TUI_PREPARE_LEDGER, TUI_PREPARE_POOL_PROTOCOL,
+    TUI_PRESSURE_RECLAIM, TUI_PROMPT_SUGGESTION, TUI_REPAIR_ATTEMPT, TUI_SEND_CLAIM,
+    TUI_SENDER_CONFIG, TUI_SESSION_ORIGIN, TUI_SIGNATURE_REPAIR, TUI_SUBMISSION_LEDGER,
+    TUI_SYSTEM_PROMPT_POLICY, TUI_TITLE_SESSION_MAPPING, TUI_UPSTREAM_BOUND, TUI_WORKSPACE_BIND,
+    TuiReceiptProbe, TuiSenderStatus, TuiV2Unavailable,
 };
 use crate::service::runtime_transport::{TUI_PARTIAL_USAGE, TuiPartialUsage};
 use crate::service::session_policy_block;
@@ -1040,15 +1040,16 @@ impl TuiSender {
                         })
                         .transpose()?;
                 } else if kind == "new"
-                    && branch.is_none()
+                    && (branch.is_none() || reply.get("receipt_fork_session").is_some())
                     && reply["workspace_resume"] != true
                     && reply
                         .get("upstream_session_binding")
                         .is_none_or(Value::is_null)
                 {
-                    // 普通新会话没有需要接回的原轮，沿同一账号的常规发送路径继续。
+                    // 普通新会话与独立历史工作区都可沿兼容路径启动。
                     session_mapping = 0;
                 } else {
+                    stage = TUI_PREPARE_POOL_PROTOCOL;
                     return Err(unavailable());
                 }
             }
@@ -3156,10 +3157,77 @@ mod tests {
                 reply["upstream_session_binding"] = json!(fixed);
                 write_json(&mut socket, &reply).await.unwrap();
             });
-            assert_stage(prepared.unwrap(), TUI_PREPARE_EXCHANGE);
+            assert_stage(prepared.unwrap(), TUI_PREPARE_POOL_PROTOCOL);
             assert_eq!(read_file(path).unwrap(), original);
         }
     }
+
+    /// 缺失的池能力不影响已核验的独立历史工作区。@return 无。
+    #[tokio::test]
+    async fn missing_pool_protocol_allows_new_receipt_fork_workspace() {
+        let source = Source::new();
+        let mut id = source.identity();
+        id.session_id = Uuid::new_v4().to_string();
+        let fixed = Uuid::new_v4().to_string();
+        let parent = workspace::Candidate::from_request(b"{}", true, None)
+            .unwrap()
+            .bind_upstream(&source.sender.submission_storage, &id, Some(&fixed))
+            .unwrap();
+        let path = Path::new(parent["binding_file"].as_str().unwrap()).with_extension("pool.json");
+        let original = read_file(&path).unwrap();
+        let (prepared, mut socket) = tokio::join!(source.prepare(&id, b"{}"), async {
+            let (mut socket, mut reply) = source.receive("bind").await;
+            reply["managed_oauth_protocol"] = json!(1);
+            reply["upstream_session_protocol"] = json!(2);
+            write_json(&mut socket, &reply).await.unwrap();
+            let prepare = read_json(&mut socket).await.unwrap();
+            assert_eq!(prepare["receipt_fork_session_protocol"], 1);
+            socket.read_exact(&mut [0; 2]).await.unwrap();
+            reply
+                .as_object_mut()
+                .unwrap()
+                .remove("upstream_session_protocol");
+            reply["kind"] = json!("new");
+            reply["native_cold_history_protocol"] = json!(1);
+            reply["workspace_protocol"] = json!(1);
+            reply["receipt_fork_session"] =
+                json!(format!("{SERVER_SESSION_PREFIX}{}", Uuid::new_v4()));
+            write_json(&mut socket, &reply).await.unwrap();
+            socket
+        });
+        let prepared = prepared.unwrap();
+        assert_eq!(prepared.status(), StatusCode::NO_CONTENT);
+        assert!(!prepared.headers().contains_key(TUI_UPSTREAM_SESSION));
+        let mut send_headers = headers(&id);
+        send_headers.insert(
+            TUI_MANAGED_OAUTH,
+            HeaderValue::from_static("synthetic-token"),
+        );
+        let (sent, ()) = tokio::join!(
+            source
+                .sender
+                .send(&source.binding, Some(&source.config), &send_headers, None),
+            async {
+                let send = read_json(&mut socket).await.unwrap();
+                assert_eq!(send["action"], "send");
+                assert!(send.get("upstream_session_id").is_none());
+                let workspace = send["workspace"].as_object().unwrap();
+                assert!(workspace.get("upstream_session_id").is_none());
+                assert_ne!(workspace["binding_file"], parent["binding_file"]);
+                assert_ne!(workspace["native_session_id"], parent["native_session_id"]);
+                write_json(
+                    &mut socket,
+                    &json!({"status":200,"content_type":"text/event-stream"}),
+                )
+                .await
+                .unwrap();
+                socket.write_all(&0u32.to_be_bytes()).await.unwrap();
+            }
+        );
+        assert_eq!(sent.unwrap().status(), StatusCode::OK);
+        assert_eq!(read_file(path).unwrap(), original);
+    }
+
     /// 老账号源遇到启用的正文策略在提交前拒绝并释放预留。@return 无。
     #[tokio::test]
     async fn body_policy_requires_source_support_before_body_transfer() {
