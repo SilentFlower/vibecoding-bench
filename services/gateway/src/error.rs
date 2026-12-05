@@ -13,6 +13,9 @@ pub enum AppError {
     /// 原 V2 工具回执已完成，准备阶段可重新核对该轮的历史分支资格。
     #[error("bad request: {0}")]
     TuiReceiptCompleted(String),
+    /// V2 工具组已改变，原请求可以重新核对恢复凭据。
+    #[error("bad request: {0}")]
+    TuiReceiptChanged(String),
     /// 账号交互 CLI 无法保留此请求的输入语义，准备阶段拒绝且未提交模型。
     #[error("此请求的内容或工具约定尚不受当前交互式 V2 支持")]
     TuiInputUnsupported,
@@ -92,6 +95,9 @@ pub enum AppError {
     BadGateway(String),
     #[error("service unavailable: {0}")]
     ServiceUnavailable(String),
+    /// 原发送器的准备通道或绑定失效，模型仍未提交。
+    #[error("service unavailable: {0}")]
+    TuiSenderUnavailable(String),
     /// 账号凭据已永久失效，需要停用账号并由管理员重新授权。
     #[error("permanent credential failure: {0}")]
     PermanentCredential(String),
@@ -155,6 +161,7 @@ impl IntoResponse for AppError {
             AppError::NotFound => (StatusCode::NOT_FOUND, "not found"),
             AppError::BadRequest(_)
             | AppError::TuiReceiptCompleted(_)
+            | AppError::TuiReceiptChanged(_)
             | AppError::AgyInput { .. } => (StatusCode::BAD_REQUEST, ""),
             AppError::TuiInputUnsupported => (StatusCode::UNPROCESSABLE_ENTITY, ""),
             AppError::TuiInput { .. } | AppError::TuiSubagentCapacity | AppError::TuiSubagentAmbiguous => unreachable!(),
@@ -173,9 +180,9 @@ impl IntoResponse for AppError {
             AppError::AgyControl(status) | AppError::AgyProvider { status, .. } => (*status, ""),
             AppError::AgyToolResponseExpired => (StatusCode::GONE, ""),
             AppError::AgyToolContinuationTerminal { .. } => (StatusCode::BAD_REQUEST, ""),
-            AppError::ServiceUnavailable(_) | AppError::AgyToolReplayUnavailable => {
-                (StatusCode::SERVICE_UNAVAILABLE, "")
-            }
+            AppError::ServiceUnavailable(_)
+            | AppError::TuiSenderUnavailable(_)
+            | AppError::AgyToolReplayUnavailable => (StatusCode::SERVICE_UNAVAILABLE, ""),
             AppError::PermanentCredential(_) => (StatusCode::SERVICE_UNAVAILABLE, ""),
             AppError::Internal(detail) => {
                 error!("internal error: {}", detail);

@@ -88,6 +88,27 @@ impl Delivery {
         Ok(())
     }
 
+    /// 封存已结束但缺少可读回复的独立生成。@return 无。
+    pub(super) async fn retire_unreadable_fork(&self) {
+        if self.open.starts_with("!fork:")
+            // 保留旧行和提交事实。只有下一条公开请求能领用新的分支生成。
+            && let Err(error) = sqlx::query(
+                "UPDATE tui_native_turns SET version=$1,tools=$2 WHERE id=$3 AND tools=$4
+                 AND version IN ($5,$6)",
+            )
+            .bind(ORPHANED_UNKNOWN)
+            .bind(&self.marker)
+            .bind(&self.id)
+            .bind(&self.open)
+            .bind(TUI_V2_RECEIPT_VERSION)
+            .bind(NATIVE_FORK_VERSION)
+            .execute(&self.pool)
+            .await
+        {
+            warn!(%error, "未取得回复的独立工具轮待对账");
+        }
+    }
+
     /// 管理取消后封存原回执和本次生成身份。@param key 原请求摘要。@return 持久收口结果。
     pub(super) async fn cancel(&self, key: &[u8; 32]) -> Result<(), AppError> {
         let mut tx = self.pool.begin().await?;
@@ -556,22 +577,24 @@ pub(super) async fn summary_account(
 }
 
 /// 同主体原工具组可授权一份独立的分叉输入。
+#[derive(Clone)]
 pub(super) struct ReceiptFork {
     pub(super) account: i64,
-    pub(super) source_claimed: bool,
     binding: String,
     principal: i64,
     session: String,
+    stateless_history: Option<String>,
     intent: String,
+    retry_unknown: bool,
 }
 
-/// 只读定位显式会话中的原 V2 工具组。@param pool 归属库。@param principal 入口主体。
-/// @param session 原会话。@param body 分叉输入。@param key 本次请求摘要。
-/// @param include_open 是否显式追问，允许从待回执组分叉。@return 唯一原归属。
+/// 只读定位有显式会话或历史证明的原 V2 工具组。@param pool 归属库。@param principal 入口主体。
+/// @param session 原客户端会话。@param body 分支输入。@param key 本次请求摘要。
+/// @param include_open 是否同时查在途及可尝试恢复的原轮。@return 唯一原归属。
 pub(super) async fn receipt_fork(
     pool: &AnyPool,
     principal: i64,
-    session: &str,
+    session: Option<&str>,
     body: &Value,
     key: &[u8; 32],
     include_open: bool,
@@ -579,27 +602,29 @@ pub(super) async fn receipt_fork(
     let Some(ids) = result_ids(body) else {
         return Ok(None);
     };
-    if continuation_proof(body, &ids).is_none() {
+    let Some((history, declarations)) = continuation_proof(body, &ids) else {
         return Ok(None);
-    }
+    };
     let tools = serde_json::to_string(&ids).expect("纯字符串集合可编码");
-    let scopes: Vec<(i64, String, String, i32)> = sqlx::query_as(
-        "SELECT t.account_id,COALESCE(MIN(CASE WHEN t.tools NOT LIKE '#%' THEN t.binding END),''),
-                COALESCE(MAX(CASE WHEN t.tools NOT LIKE '#%' THEN t.binding END),''),
-                MAX(CASE WHEN t.tools=$6 OR t.version=$7 THEN 1 ELSE 0 END) FROM tui_native_turns t
+    let scopes: Vec<(i64, String, String, String)> = sqlx::query_as(
+        "SELECT t.account_id,t.session_id,COALESCE(MIN(CASE WHEN t.tools NOT LIKE '#%' THEN t.binding END),''),
+                COALESCE(MAX(CASE WHEN t.tools NOT LIKE '#%' THEN t.binding END),'') FROM tui_native_turns t
          JOIN accounts a ON a.id=t.account_id
-         WHERE t.principal_id=$1 AND t.session_id=$2 AND a.request_backend=$3
-         AND NOT EXISTS (SELECT 1 FROM tui_stateless_turn_proofs p WHERE p.turn_id=t.id)
-         AND ((t.version=$4 AND $10=1 AND t.tools IN ($5,$6)) OR (t.version IN ($4,$7,$11)
-             AND t.tools LIKE '#%' AND substr(t.tools,22,1)='E'
+         LEFT JOIN tui_stateless_turn_proofs p ON p.turn_id=t.id
+         WHERE t.principal_id=$1 AND a.request_backend=$3
+         AND (($2<>'' AND p.turn_id IS NULL AND t.session_id=$2)
+             OR ($2='' AND p.history=$12 AND p.declarations=$13))
+         AND ((t.version=$4 AND $10=1 AND t.tools IN ($5,$6))
+             OR ((t.version=$4 OR ($10=1 AND t.version IN ($7,$11,$14)))
+             AND t.tools LIKE '#%' AND substr(t.tools,22,1)=CASE WHEN p.turn_id IS NULL THEN 'E' ELSE ':' END
              AND substr(t.tools,2,20)>$8 AND substr(t.tools,23)=$9))
          AND ($10=1 OR NOT EXISTS (SELECT 1 FROM tui_native_turns live WHERE live.account_id=t.account_id
              AND live.principal_id=t.principal_id AND live.session_id=t.session_id AND live.version=$4
              AND live.tools IN ($5,$6)))
-         GROUP BY t.account_id LIMIT 2",
+         GROUP BY t.account_id,t.session_id LIMIT 2",
     )
     .bind(principal)
-    .bind(session)
+    .bind(session.unwrap_or(""))
     .bind(super::tui_backend::TUI_V2)
     .bind(TUI_V2_RECEIPT_VERSION)
     .bind(&tools)
@@ -609,17 +634,23 @@ pub(super) async fn receipt_fork(
     .bind(tool_digest(&tools))
     .bind(i64::from(include_open))
     .bind(ORPHANED_WAITING)
+    .bind(history)
+    .bind(declarations)
+    .bind(ORPHANED_UNKNOWN)
     .fetch_all(pool)
     .await?;
     match scopes.as_slice() {
         [] => Ok(None),
-        [(account, binding, last, claimed)] if binding == last => Ok(Some(ReceiptFork {
+        [(account, stored_session, binding, last)] if binding == last => Ok(Some(ReceiptFork {
             account: *account,
-            source_claimed: *claimed != 0,
             binding: binding.clone(),
             principal,
-            session: session.to_owned(),
+            session: stored_session.clone(),
+            stateless_history: session
+                .is_none()
+                .then(|| history_key(body["messages"].as_array().expect("历史证明来自消息数组"))),
             intent: format!("fork:{}", hex::encode(key)),
+            retry_unknown: false,
         })),
         _ => Err(AppError::ServiceUnavailable("工具组归属有歧义".into())),
     }
@@ -636,12 +667,27 @@ impl ReceiptFork {
     ) -> Self {
         Self {
             account,
-            source_claimed: false,
             binding: String::new(),
             principal,
             session: session.to_owned(),
+            stateless_history: None,
             intent: format!("fork:{}", hex::encode(key)),
+            retry_unknown: false,
         }
+    }
+
+    /// 允许新客户端请求使用完整历史接过已封存的未知生成。@return 独立分支凭证。
+    pub(super) fn retry_unreadable(mut self) -> Self {
+        self.retry_unknown = true;
+        self
+    }
+
+    /// 将已核验的历史用于本次获准的账号。@param account 本次执行账号。@return 独立分支凭证。
+    pub(super) fn on_account(&self, account: i64) -> Self {
+        let mut fork = self.clone();
+        fork.account = account;
+        fork.binding.clear();
+        fork
     }
 
     /// 登记独立生成，保留父回执当前状态。@param pool 归属库。@param account 已授权账号。
@@ -653,23 +699,24 @@ impl ReceiptFork {
         binding: &str,
         owner: (i64, Option<&str>),
     ) -> Result<NativeTurn, AppError> {
-        let (principal, Some(session)) = owner else {
-            return Err(AppError::BadRequest(RECEIPT_MISMATCH.into()));
-        };
+        let (principal, explicit) = owner;
+        let session = &self.session;
+        let stateless = self.stateless_history.is_some();
         if self.account != account
             || (!self.binding.is_empty() && self.binding != binding)
             || self.principal != principal
-            || self.session != session
+            || explicit != (!stateless).then_some(session.as_str())
         {
             return Err(AppError::BadRequest(RECEIPT_MISMATCH.into()));
         }
         let intent_digest = tool_digest(&self.intent);
         let claimed_tools = format!("!{}", self.intent);
+        let separator = if stateless { ":" } else { "E" };
         // 认领键跨账号保持一致。换号、并发选号与旧账号上的未决写入共用同一次生成身份。
         let (latest, count): (String, i64) = sqlx::query_as(
             "SELECT COALESCE(MAX(tools || id),''),COUNT(*) FROM tui_native_turns
-             WHERE principal_id=$1 AND session_id=$2 AND version IN ($3,$4,$5)
-               AND substr(tools,22,1)='E' AND substr(tools,23)=$6",
+             WHERE principal_id=$1 AND session_id=$2 AND version IN ($3,$4,$5,$7)
+               AND substr(tools,22,1)=$8 AND substr(tools,23)=$6",
         )
         .bind(principal)
         .bind(session)
@@ -677,6 +724,8 @@ impl ReceiptFork {
         .bind(UNDELIVERED)
         .bind(NATIVE_FORK_VERSION)
         .bind(&intent_digest)
+        .bind(ORPHANED_UNKNOWN)
+        .bind(separator)
         .fetch_one(&pool)
         .await?;
         let mut digest = Sha256::new();
@@ -690,13 +739,15 @@ impl ReceiptFork {
         let id = Builder::from_random_bytes(hash[..16].try_into().expect("摘要含 16 字节"))
             .into_uuid()
             .to_string();
+        let mut tx = pool.begin().await?;
         let inserted = sqlx::query(
             "INSERT INTO tui_native_turns (id,account_id,principal_id,session_id,binding,version,tools)
              SELECT $1,$2,$3,$4,$5,$6,$7 WHERE NOT EXISTS (SELECT 1 FROM tui_native_turns
                  WHERE principal_id=$3 AND session_id=$4 AND (tools=$7
-                     OR (version IN ($8,$9) AND substr(tools,2,20)>$10
-                         AND (version=$8 OR account_id<>$2 OR binding=$12)
-                         AND substr(tools,22,1)='E' AND substr(tools,23)=$11)))
+                     OR (((version=$8 AND $13=0)
+                             OR (version=$9 AND (account_id<>$2 OR binding=$12)))
+                         AND substr(tools,2,20)>$10
+                         AND substr(tools,22,1)=$14 AND substr(tools,23)=$11)))
              ON CONFLICT(id) DO NOTHING",
         )
         .bind(&id)
@@ -716,19 +767,26 @@ impl ReceiptFork {
         .bind(format!("{:020}", now_ms()))
         .bind(intent_digest)
         .bind(NATIVE_FORK_BINDING)
-        .execute(&pool)
+        .bind(i64::from(self.retry_unknown))
+        .bind(separator)
+        .execute(&mut *tx)
         .await?;
         if inserted.rows_affected() != 1 {
             return Err(AppError::BadRequest(RECEIPT_COMPLETE.into()));
         }
+        if let Some(history) = &self.stateless_history {
+            sqlx::query("INSERT INTO tui_stateless_turn_proofs (turn_id,history,declarations) VALUES ($1,$2,'')")
+                .bind(&id).bind(history).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
         Ok(NativeTurn {
             pool,
             id,
             previous_tools: Some(self.intent.clone()),
             fork: true,
             background_agents: Vec::new(),
-            stateless_history: None,
-            session_id: session.to_owned(),
+            stateless_history: self.stateless_history.clone(),
+            session_id: session.clone(),
             submitted: AtomicBool::new(false),
             released: false,
             recovery: None,
@@ -876,11 +934,15 @@ impl ReceiptRow {
         body: &Value,
     ) -> Result<NativeTurn, AppError> {
         if self.account_id != account
-            || self.binding != binding
             || self.principal_id != owner.0
             || (self.stateless == 0 && owner.1 != Some(self.session_id.as_str()))
         {
             return Err(AppError::BadRequest(RECEIPT_MISMATCH.into()));
+        }
+        if self.binding != binding {
+            return Err(AppError::TuiSenderUnavailable(
+                "V2 原轮环境代次待核对".into(),
+            ));
         }
         let ids = result_ids(body).ok_or_else(|| AppError::BadRequest(RECEIPT_MISMATCH.into()))?;
         Ok(NativeTurn {
@@ -1020,16 +1082,8 @@ pub(super) async fn claim(
                     .execute(&pool)
                     .await?;
             if claimed.rows_affected() != 1 {
-                // 查询后的竞争只能凭同一归属的已完成记录转历史，抢占中的回执仍由原请求持有。
-                if explicit.is_some()
-                    && matches!(
-                        terminal_receipt(&pool, &tools, Some(owner)).await?,
-                        Some(AppError::TuiReceiptCompleted(_))
-                    )
-                {
-                    return Err(AppError::TuiReceiptCompleted(RECEIPT_MISMATCH.into()));
-                }
-                return Err(rejected());
+                // 抢占中的原回执仍由原请求持有，由调用方复查本归属的恢复或终态。
+                return Err(AppError::TuiReceiptChanged(RECEIPT_MISMATCH.into()));
             }
             return Ok(NativeTurn {
                 pool,
@@ -1053,7 +1107,7 @@ pub(super) async fn claim(
         if !candidates.is_empty() {
             return Err(AppError::ServiceUnavailable("候选工具组归属有歧义".into()));
         }
-        return Err(rejected());
+        return Err(AppError::TuiReceiptChanged(RECEIPT_MISMATCH.into()));
     }
     let id = Uuid::new_v4().to_string();
     let session_id = explicit.unwrap_or(&id).to_owned();
@@ -1243,6 +1297,11 @@ impl NativeTurn {
         self.submitted.store(true, Ordering::Release);
     }
 
+    /// 核对当前生成是否进入提交边界。@return 是否已发起提交。
+    pub(super) fn submitted(&self) -> bool {
+        self.submitted.load(Ordering::Acquire)
+    }
+
     fn open_tools(&self) -> String {
         self.previous_tools
             .as_ref()
@@ -1279,17 +1338,26 @@ impl NativeTurn {
             };
             let marker = format!("#{until:020}{separator}{}", tool_digest(previous));
             if self.delivery.is_none() || !tools.is_empty() {
-                sqlx::query(
-                "INSERT INTO tui_native_turns (id,account_id,principal_id,session_id,binding,version,tools)
-                 SELECT $1,account_id,principal_id,session_id,binding,version,$2 FROM tui_native_turns
-                 WHERE id=$3 AND tools=$4",
-            )
-            .bind(Uuid::new_v4().to_string())
-            .bind(marker)
-            .bind(&self.id)
-            .bind(&open)
-            .execute(&mut *tx)
-            .await?;
+                let terminal_id = Uuid::new_v4().to_string();
+                let marked = sqlx::query(
+                    "INSERT INTO tui_native_turns (id,account_id,principal_id,session_id,binding,version,tools)
+                     SELECT $1,account_id,principal_id,session_id,binding,version,$2 FROM tui_native_turns
+                     WHERE id=$3 AND tools=$4",
+                )
+                .bind(&terminal_id)
+                .bind(marker)
+                .bind(&self.id)
+                .bind(&open)
+                .execute(&mut *tx)
+                .await?;
+                if marked.rows_affected() == 1 && self.stateless_history.is_some() {
+                    // 后续工具需要更新原行的历史。终态保留先前的历史证明供同一客户端核对。
+                    sqlx::query(
+                        "INSERT INTO tui_stateless_turn_proofs (turn_id,history,declarations)
+                         SELECT $1,history,declarations FROM tui_stateless_turn_proofs WHERE turn_id=$2",
+                    )
+                    .bind(terminal_id).bind(&self.id).execute(&mut *tx).await?;
+                }
             }
             for hint in &self.background_agents {
                 // 只给已收口的原工具回执保留路由线索，不改变源端的代次或工具授权。
@@ -1495,7 +1563,7 @@ mod tests {
             .unwrap();
         for (principal, session) in [(8, "scope"), (7, "sibling")] {
             assert!(
-                super::receipt_fork(&pool, principal, session, &child, &[1; 32], true)
+                super::receipt_fork(&pool, principal, Some(session), &child, &[1; 32], true)
                     .await
                     .unwrap()
                     .is_none()
@@ -1503,7 +1571,7 @@ mod tests {
         }
         let owner = (7, Some("scope"));
         assert!(
-            super::receipt_fork(&pool, 7, "scope", &child, &[2; 32], false)
+            super::receipt_fork(&pool, 7, Some("scope"), &child, &[2; 32], false)
                 .await
                 .unwrap()
                 .is_none()
@@ -1514,7 +1582,7 @@ mod tests {
                 .unwrap(),
             Some(1)
         );
-        let fork = super::receipt_fork(&pool, 7, "scope", &child, &[1; 32], true)
+        let fork = super::receipt_fork(&pool, 7, Some("scope"), &child, &[1; 32], true)
             .await.unwrap().unwrap();
         for (account, binding, owner) in [
             (2, "binding", owner), (1, "changed", owner), (1, "binding", (8, Some("scope"))),
@@ -1563,7 +1631,7 @@ mod tests {
             claim(pool.clone(), 1, owner, &child, "binding".into(), false).await,
             Err(AppError::TuiReceiptCompleted(message)) if message == super::RECEIPT_COMPLETE
         ));
-        let next = super::receipt_fork(&pool, 7, "scope", &child, &[2; 32], false)
+        let next = super::receipt_fork(&pool, 7, Some("scope"), &child, &[2; 32], false)
             .await
             .unwrap()
             .unwrap();
@@ -1591,7 +1659,7 @@ mod tests {
         delivery.cancel(&[1; 32]).await.unwrap();
         assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM tui_native_turns")
             .fetch_one(&pool).await.unwrap(), 2);
-        let repeated = super::receipt_fork(&pool, 7, "scope", &body, &[1; 32], false)
+        let repeated = super::receipt_fork(&pool, 7, Some("scope"), &body, &[1; 32], false)
             .await.unwrap().unwrap();
         assert!(repeated.claim(pool.clone(), 1, "binding", owner).await.is_err());
         assert!(super::ReceiptFork::from_history(1, 7, "scope", &[1; 32])
@@ -1600,7 +1668,7 @@ mod tests {
         let mut question = body.clone();
         question["messages"][2]["content"].as_array_mut().unwrap()
             .push(json!({"type":"text","text":"新的问题"}));
-        let next = super::receipt_fork(&pool, 7, "scope", &question, &[2; 32], true)
+        let next = super::receipt_fork(&pool, 7, Some("scope"), &question, &[2; 32], true)
             .await.unwrap().unwrap();
         next.claim(pool, 1, "binding", owner).await.unwrap().release_rejected_prepare().await.unwrap();
     }

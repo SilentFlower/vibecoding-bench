@@ -87,6 +87,9 @@ class TuiQuotaHandler(RateLimitHandler):
     pending = {}
     records = []
     binding_updates = {}
+    offline_senders = set()
+    receipt_started = {}
+    receipt_release = {}
     lock = threading.Lock()
 
     def endpoint(self, environment, revision):
@@ -97,7 +100,12 @@ class TuiQuotaHandler(RateLimitHandler):
 
     def do_GET(self):
         """按账号返回各自独立的正式路径和 V2 能力。@return None。"""
-        if self.path.startswith('/internal/v3/transport/'):
+        if self.path.startswith('/receipt-started/'):
+            label = self.path.rsplit('/', 1)[1]
+            with self.lock:
+                started = self.receipt_started.setdefault(label, threading.Event())
+            self.reply(200 if started.wait(15) else 504, {})
+        elif self.path.startswith('/internal/v3/transport/'):
             account = int(self.path.rsplit('/', 1)[1].split('?')[0])
             environment = f'{account:032x}'
             with self.lock:
@@ -113,6 +121,11 @@ class TuiQuotaHandler(RateLimitHandler):
             self.reply(200, binding)
         elif self.path.endswith('/internal/status'):
             environment, revision = self.path.split('/')[-4:-2]
+            with self.lock:
+                offline = int(environment, 16) in self.offline_senders
+            if offline:
+                self.reply(503, {})
+                return
             self.reply(200, {'environment_id': environment, 'generation': 1 if revision == '1' else 3, 'active': 0,
                 'tui_v2': {'account_id': int(environment, 16), 'release_id': 'native-repair-fixture',
                            'protocol': 1, 'ready': True, 'idle': True, 'event_source': 'local_unix',
@@ -138,6 +151,21 @@ class TuiQuotaHandler(RateLimitHandler):
                 self.binding_updates[account] = update['confirmed']
             self.reply(200, {})
             return
+        if self.path.startswith('/sender-offline/'):
+            account = int(self.path.rsplit('/', 1)[1])
+            update = json.loads(self.rfile.read(int(self.headers['content-length'])))
+            with self.lock:
+                if update['offline']:
+                    self.offline_senders.add(account)
+                else:
+                    self.offline_senders.discard(account)
+            self.reply(200, {})
+            return
+        if self.path.startswith('/receipt-release/'):
+            with self.lock:
+                self.receipt_release[self.path.rsplit('/', 1)[1]].set()
+            self.reply(200, {})
+            return
         if '/internal/tui-v2/' not in self.path:
             return super().do_POST()
         action = self.path.rsplit('/', 1)[1]
@@ -150,7 +178,21 @@ class TuiQuotaHandler(RateLimitHandler):
             if label.startswith('prepare-limited-'):
                 self.reply(429, {})
                 return
-            handoff = 'continuation' if label.startswith(('receipt-quota-', 'receipt-closed-')) else 'new'
+            active_original = (label.startswith('receipt-race-active-')
+                               and body['messages'][-1]['content'][0]['content'] == '原结果')
+            if label.startswith('fork-workspace-missing-') and identity['continuation_only']:
+                self.reply(400, {}, {'x-v3-tui-prepare-reason': 'unrecoverable_tool'})
+                return
+            if label.startswith('fork-exited-') and identity['continuation_only']:
+                self.reply(422, {})
+                return
+            if (label.startswith(('receipt-race-occupied-', 'receipt-race-active-', 'fork-'))
+                    and identity['continuation_only'] and not active_original):
+                self.reply(409, {}, {'x-v3-tui-prepare-reason': 'tool_history_changed'})
+                return
+            handoff = ('continuation' if identity['continuation_only']
+                       and (active_original or label.startswith(('receipt-quota-', 'receipt-closed-')))
+                       else 'new')
             with self.lock:
                 self.pending[reservation] = (label, body, handoff)
             self.send_response(204)
@@ -181,6 +223,13 @@ class TuiQuotaHandler(RateLimitHandler):
                 record.update(session_id=identity['session_id'], continuation_only=identity['continuation_only'],
                               last_content=body['messages'][-1]['content'])
             self.records.append(record)
+            release = None
+            if label.startswith('receipt-race-active-') and handoff == 'continuation':
+                release = self.receipt_release.setdefault(label, threading.Event())
+                self.receipt_started.setdefault(label, threading.Event()).set()
+        if release is not None and not release.wait(15):
+            self.reply(504, {})
+            return
         headers = {'x-v3-tui-message-id-mode': 'gateway'}
         if label.startswith('fork-unknown-') and account == 1:
             self.reply(502, {'error': {'message': '合成提交状态未知'}}, {})
@@ -211,7 +260,7 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--v2', action='store_true', help='验证正式 V2 额度切换与停接')
     modes.add_argument('--v2-binding', action='store_true', help='验证 V2 换版后后台承接')
-    modes.add_argument('--v2-receipt-race', action='store_true', help='验证 V2 原回执完成后的追问')
+    modes.add_argument('--v2-receipt-race', action='store_true', help='验证 V2 并发工具回执续接')
     args = parser.parse_args()
     v2 = args.v2 or args.v2_binding or args.v2_receipt_race
     server = ThreadingHTTPServer(('127.0.0.1', 0), TuiQuotaHandler if v2 else RateLimitHandler)

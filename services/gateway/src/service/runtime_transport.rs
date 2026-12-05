@@ -1808,7 +1808,10 @@ impl TuiReadySender {
     }
     /// 报告真实 sender 与账号原绑定之间的冲突。@return 提交前的不可用错误。
     pub(super) fn binding_unavailable(&self) -> AppError {
-        reject_tui(self.binding.account_id, TuiV2Unavailable::BindingUnverified)
+        match reject_tui(self.binding.account_id, TuiV2Unavailable::BindingUnverified) {
+            AppError::ServiceUnavailable(message) => AppError::TuiSenderUnavailable(message),
+            error => error,
+        }
     }
 }
 
@@ -2818,7 +2821,7 @@ pub(super) async fn prepare_tui(
             if error.is_timeout() {
                 limited()
             } else {
-                AppError::ServiceUnavailable("V2 sender 准备通道不可用".into())
+                AppError::TuiSenderUnavailable("V2 sender 准备通道不可用".into())
             }
         })?;
     if matches!(
