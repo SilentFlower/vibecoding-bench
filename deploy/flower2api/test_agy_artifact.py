@@ -510,6 +510,123 @@ with tempfile.TemporaryDirectory() as name:
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
                         str(artifact.REPO / 'services/orchestrator')], check=True)
 
+    def test_tui_streaming_import_uses_full_history_within_native_budget(self) -> None:
+        """核对监督器按流式能力和真实字节预算选择历史读页。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+from unittest.mock import patch
+from uuid import UUID
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import tui_supervisor as supervisor
+
+with tempfile.TemporaryDirectory() as folder:
+    root = Path(folder)
+    binding = {'account_id': 14, 'environment_id': '1' * 32, 'environment_generation': 68}
+    config = {**binding, 'source_sha256': supervisor.interactive.SOURCE_SHA, 'memory_mib': 0,
+              'work_root': str(root / 'work'), 'session_root': str(root / 'sessions'),
+              'binary_path': str(root / 'synthetic-binary'), 'max_workers': 1}
+    reply = {'session': str(UUID(int=123)), 'text': '合成回答', 'usage': {}}
+    with (patch.object(supervisor, 'cgroup_memory', return_value={'max_bytes': 'unlimited'}),
+          patch.object(supervisor, 'ImagePool'), patch.object(supervisor, 'Output'),
+          patch.object(supervisor.TuiSupervisor, '_turn', return_value=(reply, None, None)) as turn):
+        owner = supervisor.TuiSupervisor(config)
+        owner.pool.acquire.side_effect = lambda: os.open(os.devnull, os.O_RDONLY)
+        try:
+            def import_history(number, text, streaming):
+                now = int(time.time() * 1000)
+                request_id = str(UUID(int=number))
+                owner.submit({'type': 'submit', 'schema_version': 1, **binding, 'request_id': request_id,
+                    'credential_snapshot': {'account_id': 14, 'credential_generation': 1,
+                        'access_token': 'synthetic-access-marker', 'expires_at': now + 60000,
+                        'email': 'synthetic-marker@example.invalid'},
+                    'api_token_id': 3, 'model': 'gemini-3.8-flash-low', 'native_model': 'MODEL_GEMINI_3_8_FLASH',
+                    'deadline_unix_ms': now + 12000, 'capture_enabled': False, 'tui_projection': streaming,
+                    'body': {'contents': [{'role': 'user', 'parts': [{'text': text}]},
+                                          {'role': 'user', 'parts': [{'text': '当前问题'}]}]}})
+                with owner.condition:
+                    assert owner.condition.wait_for(lambda: request_id in owner.finished, timeout=3)
+                assert turn.call_count == number
+                return turn.call_args.args[3]['client_history']
+
+            complete = '历史开头' + '字' * 16000 + '历史末尾'
+            inline = import_history(1, complete, True)
+            assert len(inline.pages) > 6 and inline.reader is None
+            assert complete in inline.prompt('当前问题', inline.reader)
+            assert import_history(2, complete, False).reader == 'read_client_history'
+            assert import_history(3, '字' * 64000, True).reader == 'read_client_history'
+        finally:
+            owner.close()
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
+                        str(artifact.REPO / 'services/orchestrator')], check=True)
+
+    def test_tui_ingress_capture_is_independent_of_full_egress(self) -> None:
+        """核对入口采集回执、首次建目录及采集故障下的生成收口。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+from unittest.mock import patch
+from uuid import UUID
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import tui_supervisor as supervisor
+
+with tempfile.TemporaryDirectory() as folder:
+    root = Path(folder)
+    capture = root / 'flows/api/agy-prepared'
+    binding = {'account_id': 14, 'environment_id': '1' * 32, 'environment_generation': 68}
+    config = {**binding, 'source_sha256': supervisor.interactive.SOURCE_SHA, 'memory_mib': 0,
+              'work_root': str(root / 'work'), 'session_root': str(root / 'sessions'),
+              'binary_path': str(root / 'synthetic-binary'), 'max_workers': 1, 'capture_root': str(capture)}
+    reply = {'session': str(UUID(int=123)), 'text': '合成回答', 'usage': {}}
+    with (patch.object(supervisor, 'cgroup_memory', return_value={'max_bytes': 'unlimited'}),
+          patch.object(supervisor, 'ImagePool'), patch.object(supervisor, 'Output') as output,
+          patch.object(supervisor.TuiSupervisor, '_turn', return_value=(reply, None, None))):
+        owner = supervisor.TuiSupervisor(config)
+        owner.pool.acquire.side_effect = lambda: os.open(os.devnull, os.O_RDONLY)
+        try:
+            def submit(number, enabled, full_egress, expected):
+                now = int(time.time() * 1000)
+                request_id = str(UUID(int=number))
+                owner.submit({'type': 'submit', 'schema_version': 1, **binding, 'request_id': request_id,
+                    'credential_snapshot': {'account_id': 14, 'credential_generation': 1,
+                        'access_token': 'synthetic-access-marker', 'expires_at': now + 60000,
+                        'email': 'synthetic-marker@example.invalid'},
+                    'api_token_id': 3, 'model': 'gemini-3.8-flash-low', 'native_model': 'MODEL_GEMINI_3_8_FLASH',
+                    'deadline_unix_ms': now + 12000, 'capture_enabled': enabled, 'full_egress': full_egress,
+                    'body': {'contents': [{'role': 'user', 'parts': [{'text': '合成请求'}]}]}})
+                with owner.condition:
+                    assert owner.condition.wait_for(lambda: request_id in owner.finished, timeout=3)
+                events = [call.args[0] for call in output.return_value.emit.call_args_list
+                          if call.args[0].get('request_id') == request_id]
+                assert [event['event']['capture_status'] for event in events
+                        if event.get('event', {}).get('type') == 'capture_status'] == [expected]
+                assert events[-1]['type'] == 'job_finalized' and events[-1]['status'] == 'completed'
+
+            submit(1, False, False, 'disabled')
+            assert not capture.exists()
+            submit(2, True, False, 'queued')
+            assert capture.is_dir() and capture.stat().st_mode & 0o777 == 0o700
+            submit(3, True, True, 'queued')
+            capture.rmdir()
+            capture.touch()
+            submit(4, True, False, 'failed')
+        finally:
+            owner.close()
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
+                        str(artifact.REPO / 'services/orchestrator')], check=True)
+
     def test_tui_current_inline_images_keep_text_and_validation_paths(self) -> None:
         """验证当前多段文字、真实图片和私有错误字段归属。@return 无。"""
         candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'

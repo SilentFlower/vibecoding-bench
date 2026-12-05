@@ -710,13 +710,17 @@ class TuiSupervisor:
                           event={'type': 'request_accepted', **observed, **applied})
 
         def report_capture():
-            if value.get('full_egress'):
-                # 调试采集与模型交付相互独立。交互内核没有完整出站写入能力，保持原有采集边界。
-                event = {'type': 'capture_status', 'capture_status': 'disabled'}
-                if value['capture_enabled']:
-                    event.update(capture_status='failed', reason='agy_tui_full_egress_unsupported')
-                self.emit('native_event', request_id, adapter_revision=revision,
-                          credential_generation=generation, event=event)
+            # 网关已有脱敏入口旁路。独立确认其保存目录，避免出站能力影响入站记录。
+            status = 'disabled'
+            if value['capture_enabled']:
+                try:
+                    private_directory(Path(self.config['capture_root']))
+                except (KeyError, OSError, TypeError, ValueError):
+                    status = 'failed'
+                else:
+                    status = 'queued'
+            self.emit('native_event', request_id, adapter_revision=revision, credential_generation=generation,
+                      event={'type': 'capture_status', 'capture_status': status})
 
         def retire(result):
             nonlocal retiring
@@ -805,7 +809,10 @@ class TuiSupervisor:
                         archive.reminder = value['history_reminder']
                         policy = value['body'].get('toolConfig', {}).get('functionCallingConfig', {})
                         reader_allowed = policy.get('mode') != 'NONE' and 'allowedFunctionNames' not in policy
-                        if archive.needs_reader(prompt, prefer_pages=reader_allowed,
+                        # 全文能安全提交时优先直接导入，避免隐藏读页工具阻塞正文增量。
+                        prefer_pages = reader_allowed and not (
+                            value['tui_projection'] and getattr(chosen[3], 'TEXT_PROJECTION', False))
+                        if archive.needs_reader(prompt, prefer_pages=prefer_pages,
                                                 current_image_count=len(value['current_images'])):
                             if not reader_allowed:
                                 raise InputError('agy_tui_input_unsupported', field='/body/toolConfig/functionCallingConfig',
