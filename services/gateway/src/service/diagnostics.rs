@@ -1228,6 +1228,7 @@ impl RequestTraceGuard {
             | AppError::SchedulingConflict
             | AppError::TuiSubagentCapacity => "admission",
             AppError::BadRequest(_)
+            | AppError::TuiReceiptCompleted(_)
             | AppError::Conflict(_)
             | AppError::AgyInput { .. }
             | AppError::TuiInput { .. }

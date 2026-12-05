@@ -2065,7 +2065,7 @@ impl GatewayService {
             && has_billing
             && runtime_transport::tui_cli_format(&native_header_map) == Some("claude_code");
         let ordinary_fork = client_type != ClientType::ClaudeCode && !has_billing;
-        let fork = if (native_receipt || ordinary_fork)
+        let fork_input = if (native_receipt || ordinary_fork)
             && let (Some(key), Some(token), Some(session)) =
                 (reconnect_key.as_ref(), api_token, original_session)
             && !session.starts_with(SERVER_SESSION_PREFIX)
@@ -2081,9 +2081,16 @@ impl GatewayService {
             {
                 return Err(AppError::BadRequest("V2 分叉的原生会话不符".into()));
             }
+            Some((key, token.id, session))
+        } else {
+            None
+        };
+        let completed_fork_input =
+            || fork_input.filter(|_| tui_tool_history::agent_receipt_question(&body_map));
+        let mut fork = if let Some((key, principal, session)) = fork_input {
             receipt_fork(
                 &self.account_svc.tui_database(),
-                token.id,
+                principal,
                 session,
                 &body_map,
                 key,
@@ -2093,6 +2100,8 @@ impl GatewayService {
         } else {
             None
         };
+        #[cfg(test)]
+        tests::ReceiptRace::BeforeOwnerLookup.finish_parent().await;
         let tool_owner = if let Some(owner) = summary {
             Some(owner)
         } else if let Some((owner, _)) = replay_route {
@@ -2115,6 +2124,15 @@ impl GatewayService {
                     .inspect_err(|_| diagnostics::tui_admission_rejected("tui_recovery_lookup"))?
             {
                 Some(row.account_id)
+            } else if matches!(&current, Err(AppError::TuiReceiptCompleted(_)))
+                && let Some((key, principal, session)) = completed_fork_input()
+                && let Some(completed) =
+                    receipt_fork(&pool, principal, session, &body_map, key, false).await?
+            {
+                // 原工具轮可能在两次查询间刚收口。本次追问沿已验证的历史归属继续选号。
+                let account = completed.account;
+                fork = Some(completed);
+                Some(account)
             } else {
                 current.inspect_err(|error| {
                     if matches!(error, AppError::ServiceUnavailable(_)) {
@@ -2495,6 +2513,8 @@ impl GatewayService {
                 .await
                 .inspect_err(reject_classifier)?;
                 // 选号与就绪检查期间原进程可能已退出。持原账号路由读锁时按最新回执阶段准备。
+                #[cfg(test)]
+                tests::ReceiptRace::BeforeClaim.finish_parent().await;
                 let fork = fresh.as_ref().or(local_fork);
                 let recovery = if reconnect.is_some() && fork.is_none() {
                     recovery_row(
@@ -2512,7 +2532,7 @@ impl GatewayService {
                     None
                 };
                 let mut checking_recovery = recovery.is_some();
-                let (mut binding, mut turn, draining) = route
+                let started = route
                     .begin_v2(
                         &self.account_svc,
                         &account,
@@ -2523,13 +2543,46 @@ impl GatewayService {
                         recovery,
                         fork,
                     )
+                    .await;
+                let started = if matches!(&started, Err(AppError::TuiReceiptCompleted(_)))
+                    && returning_tool
+                    && !checking_recovery
+                    && fork.is_none()
+                    && let Some((key, principal, session)) = completed_fork_input()
+                    && let Some(completed) = receipt_fork(
+                        &self.account_svc.tui_database(),
+                        principal,
+                        session,
+                        &body_map,
+                        key,
+                        false,
+                    )
                     .await
-                    .inspect_err(|error| {
-                        reject_classifier(error);
-                        if matches!(error, AppError::ServiceUnavailable(_)) {
-                            diagnostics::error_stage("tui_v2_binding");
-                        }
-                    })?;
+                    .inspect_err(reject_classifier)?
+                    && completed.account == account.id
+                {
+                    // 选号后才收口时，沿同账号和本次请求的重读预留开历史分支。
+                    route
+                        .begin_v2(
+                            &self.account_svc,
+                            &account,
+                            owner,
+                            &body_map,
+                            &sender,
+                            false,
+                            None,
+                            Some(&completed),
+                        )
+                        .await
+                } else {
+                    started
+                };
+                let (mut binding, mut turn, draining) = started.inspect_err(|error| {
+                    reject_classifier(error);
+                    if matches!(error, AppError::ServiceUnavailable(_)) {
+                        diagnostics::error_stage("tui_v2_binding");
+                    }
+                })?;
                 let assigned_session = turn
                     .as_ref()
                     .and_then(NativeTurn::stateless_session)
@@ -5471,7 +5524,7 @@ fn count_tokens_app_error_response(err: AppError) -> Response {
             "api_error",
             "会话绑定已更新，请重试",
         ),
-        AppError::BadRequest(message) => {
+        AppError::BadRequest(message) | AppError::TuiReceiptCompleted(message) => {
             anthropic_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
         }
         AppError::Conflict(message) => {

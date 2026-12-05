@@ -459,13 +459,13 @@ fn background_agent_hashes(body: &Value) -> Vec<String> {
     agents.into_iter().take(BACKGROUND_AGENT_LIMIT).collect()
 }
 
-/// 查询待拒绝的历史回执。@param pool 网关数据库。@param tools 规范工具组。
-/// @param owner 已验证的候选归属。@return 匹配回执的安全续接提示。
+/// 查询原回执终态。@param pool 网关数据库。@param tools 规范工具组。
+/// @param owner 已验证的候选归属。@return 对应完成或进程退出状态的公开错误。
 async fn terminal_receipt(
     pool: &AnyPool,
     tools: &str,
     owner: Option<(i64, Option<&str>)>,
-) -> Result<Option<&'static str>, AppError> {
+) -> Result<Option<AppError>, AppError> {
     let found = sqlx::query_scalar::<_, i64>(
         "SELECT CAST(CASE WHEN t.version IN ($6,$7) THEN 1 ELSE 0 END AS BIGINT)
          FROM tui_native_turns t JOIN accounts a ON a.id=t.account_id
@@ -490,9 +490,9 @@ async fn terminal_receipt(
     .await?;
     Ok(found.map(|orphaned| {
         if orphaned == 1 {
-            RECEIPT_ORPHANED
+            AppError::BadRequest(RECEIPT_ORPHANED.into())
         } else {
-            RECEIPT_COMPLETE
+            AppError::TuiReceiptCompleted(RECEIPT_COMPLETE.into())
         }
     }))
 }
@@ -789,10 +789,10 @@ pub(super) async fn continuation_account(
     .bind(TUI_V2_RECEIPT_VERSION)
     .fetch_all(&pool)
     .await?;
-    if let Some(message) =
+    if let Some(error) =
         terminal_receipt(&pool, &tools, (!candidates.is_empty()).then_some(owner)).await?
     {
-        return Err(AppError::BadRequest(message.into()));
+        return Err(error);
     }
     match candidates.as_slice() {
         [] => {
@@ -994,10 +994,10 @@ pub(super) async fn claim(
              LIMIT 2",
         ).bind(account).bind(principal).bind(&binding).bind(TUI_V2_RECEIPT_VERSION).bind(&tools).bind(explicit.unwrap_or(""))
             .fetch_all(&pool).await?;
-        if let Some(message) =
+        if let Some(error) =
             terminal_receipt(&pool, &tools, (!candidates.is_empty()).then_some(owner)).await?
         {
-            return Err(AppError::BadRequest(message.into()));
+            return Err(error);
         }
         if let [row] = candidates.as_slice() {
             if explicit.is_none() {
@@ -1020,6 +1020,15 @@ pub(super) async fn claim(
                     .execute(&pool)
                     .await?;
             if claimed.rows_affected() != 1 {
+                // 查询后的竞争只能凭同一归属的已完成记录转历史，抢占中的回执仍由原请求持有。
+                if explicit.is_some()
+                    && matches!(
+                        terminal_receipt(&pool, &tools, Some(owner)).await?,
+                        Some(AppError::TuiReceiptCompleted(_))
+                    )
+                {
+                    return Err(AppError::TuiReceiptCompleted(RECEIPT_MISMATCH.into()));
+                }
                 return Err(rejected());
             }
             return Ok(NativeTurn {
@@ -1444,6 +1453,7 @@ mod tests {
         Body, BodyExt, Ordering, Response, TUI_V2_RECEIPT_VERSION, Value, active_agent_account,
         awaiting_v2_tools, claim, continuation_account, install_waiting_binding, occupied_v2, prune_terminal,
     };
+    use crate::error::AppError;
     use crate::service::request_body_codec::REQUEST_BODY_LIMIT;
     use crate::store::db::migrate;
 
@@ -1492,6 +1502,18 @@ mod tests {
             );
         }
         let owner = (7, Some("scope"));
+        assert!(
+            super::receipt_fork(&pool, 7, "scope", &child, &[2; 32], false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            continuation_account(pool.clone(), owner, &child)
+                .await
+                .unwrap(),
+            Some(1)
+        );
         let fork = super::receipt_fork(&pool, 7, "scope", &child, &[1; 32], true)
             .await.unwrap().unwrap();
         for (account, binding, owner) in [
@@ -1501,7 +1523,10 @@ mod tests {
         }
         let first = fork.claim(pool.clone(), 1, "binding", owner).await.unwrap();
         assert!(!first.owns_continuation());
-        assert!(fork.claim(pool.clone(), 1, "binding", owner).await.is_err());
+        assert!(matches!(
+            fork.claim(pool.clone(), 1, "binding", owner).await,
+            Err(AppError::BadRequest(message)) if message == super::RECEIPT_COMPLETE
+        ));
         let backup = super::ReceiptFork::from_history(2, 7, "scope", &[1; 32]);
         assert!(
             backup
@@ -1530,10 +1555,19 @@ mod tests {
         assert!(original.owns_continuation());
         original.mark_submitted();
         original.finish(Some((Vec::new(), None))).await.unwrap();
-        let next = super::receipt_fork(&pool, 7, "scope", &child, &[2; 32], true)
-            .await.unwrap().unwrap();
+        assert!(matches!(
+            continuation_account(pool.clone(), owner, &child).await,
+            Err(AppError::TuiReceiptCompleted(message)) if message == super::RECEIPT_COMPLETE
+        ));
+        assert!(matches!(
+            claim(pool.clone(), 1, owner, &child, "binding".into(), false).await,
+            Err(AppError::TuiReceiptCompleted(message)) if message == super::RECEIPT_COMPLETE
+        ));
+        let next = super::receipt_fork(&pool, 7, "scope", &child, &[2; 32], false)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(next.claim(pool.clone(), 1, "binding", owner).await.is_ok());
-        assert!(continuation_account(pool, owner, &parent).await.is_err());
     }
 
     /// 维护取消只封存当前生成，同历史的不同新问题继续拥有独立意图。
@@ -1973,12 +2007,12 @@ mod tests {
             .unwrap();
         assert_eq!(recovered.revision(), claimed.revision());
         assert_eq!(recovered.recovered(), Some(true));
-        assert_eq!(
+        assert!(matches!(
             super::terminal_receipt(&pool, tools, Some((20, Some("original"))))
                 .await
                 .unwrap(),
-            Some(super::RECEIPT_ORPHANED)
-        );
+            Some(AppError::BadRequest(message)) if message == super::RECEIPT_ORPHANED
+        ));
         assert!(
             super::terminal_receipt(&pool, tools, Some((20, Some("still-running"))))
                 .await

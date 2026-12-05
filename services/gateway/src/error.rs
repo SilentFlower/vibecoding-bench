@@ -10,6 +10,9 @@ pub enum AppError {
     NotFound,
     #[error("bad request: {0}")]
     BadRequest(String),
+    /// 原 V2 工具回执已完成，准备阶段可重新核对该轮的历史分支资格。
+    #[error("bad request: {0}")]
+    TuiReceiptCompleted(String),
     /// 账号交互 CLI 无法保留此请求的输入语义，准备阶段拒绝且未提交模型。
     #[error("此请求的内容或工具约定尚不受当前交互式 V2 支持")]
     TuiInputUnsupported,
@@ -150,7 +153,9 @@ impl IntoResponse for AppError {
 
         let (status, msg) = match &self {
             AppError::NotFound => (StatusCode::NOT_FOUND, "not found"),
-            AppError::BadRequest(_) | AppError::AgyInput { .. } => (StatusCode::BAD_REQUEST, ""),
+            AppError::BadRequest(_)
+            | AppError::TuiReceiptCompleted(_)
+            | AppError::AgyInput { .. } => (StatusCode::BAD_REQUEST, ""),
             AppError::TuiInputUnsupported => (StatusCode::UNPROCESSABLE_ENTITY, ""),
             AppError::TuiInput { .. } | AppError::TuiSubagentCapacity | AppError::TuiSubagentAmbiguous => unreachable!(),
             AppError::Conflict(_) | AppError::AgyTuiSession { .. } => (StatusCode::CONFLICT, ""),

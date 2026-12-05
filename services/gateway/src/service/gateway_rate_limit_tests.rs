@@ -1,3 +1,54 @@
+use super::NativeTurn;
+use std::cell::RefCell;
+use tokio::sync::Notify;
+
+/// 固定工具回执收口的时点。测试通过实际响应观察器更新父轮账本。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReceiptRace {
+    BeforeOwnerLookup,
+    BeforeClaim,
+}
+
+tokio::task_local! {
+    static RECEIPT_RACE: (ReceiptRace, RefCell<Option<NativeTurn>>, Arc<Notify>);
+}
+
+impl ReceiptRace {
+    /// 在当前请求指定的位置交付父轮响应。@return 无。
+    pub(super) async fn finish_parent(self) {
+        let completion = RECEIPT_RACE
+            .try_with(|(phase, parent, finished)| {
+                if *phase == self {
+                    parent
+                        .borrow_mut()
+                        .take()
+                        .map(|turn| (turn, finished.clone()))
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten();
+        if let Some((turn, finished)) = completion {
+            let response = Response::new(Body::from(
+                json!({
+                    "type": "message", "role": "assistant", "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "合成父轮响应"}],
+                    "usage": {"input_tokens": 2, "output_tokens": 1}
+                })
+                .to_string(),
+            ));
+            body::to_bytes(
+                turn.observe_v2_response(response, &[], None).into_body(),
+                8192,
+            )
+            .await
+            .unwrap();
+            finished.notify_one();
+        }
+    }
+}
+
 /// 隔离sender夹具驱动真实网关，核对分类、身份、绑定与资源生命周期。
 mod rate_limit_tests {
     use super::{create_setup_gateway_account, test_gateway_service_with_scheduling};
@@ -307,7 +358,7 @@ mod rate_limit_tests {
 /// 通过已鉴权的回环 sender 覆盖 V2 额度拒绝与暂停接收。
 mod tui_quota_tests {
     use super::{
-        GatewayService, create_oauth_gateway_account_with_credentials,
+        GatewayService, RECEIPT_RACE, ReceiptRace, create_oauth_gateway_account_with_credentials,
         test_gateway_service_with_scheduling,
     };
     use crate::model::account::Account;
@@ -320,17 +371,21 @@ mod tui_quota_tests {
     use crate::service::tui_backend::TUI_V2;
     #[cfg(unix)]
     use crate::service::tui_backend::append_view;
-    use crate::service::tui_native_drain::TUI_V2_RECEIPT_VERSION;
+    use crate::service::tui_native_drain::{TUI_V2_RECEIPT_VERSION, claim};
     use crate::store::memory::MemoryStore;
     use axum::body::{Body, to_bytes};
     use axum::extract::Request;
+    use axum::http::StatusCode;
     use chrono::{Duration, Utc};
     use reqwest::Client;
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
+    use std::cell::RefCell;
     use std::sync::Arc;
+    use tokio::sync::Notify;
     #[cfg(unix)]
-    use tokio::time::{Duration as TestDuration, sleep, timeout};
+    use tokio::time::sleep;
+    use tokio::time::{Duration as TestDuration, timeout};
     use uuid::Uuid;
 
     async fn configure_v2(
@@ -359,6 +414,173 @@ mod tui_quota_tests {
             .unwrap();
         assert_eq!(account.id, index);
         (account, binding)
+    }
+
+    /// 覆盖首次 HTTP 响应、同请求重读及原回执归属。@return 无。
+    #[tokio::test]
+    #[ignore = "由 tests/native_rate_limit_fixture.py --v2-receipt-race 提供回环 sender"]
+    async fn tui_completed_receipt_race() {
+        assert_eq!(std::env::var("FLOWER_RATE_LIMIT_FIXTURE").unwrap(), "v2");
+        let client = Client::builder().no_proxy().build().unwrap();
+        let observations = format!("{}/observations", std::env::var("V3_RUNTIME_URL").unwrap());
+        for (scenario, phase, new_text) in [
+            ("owner", ReceiptRace::BeforeOwnerLookup, true),
+            ("claim", ReceiptRace::BeforeClaim, true),
+            ("only-reminder", ReceiptRace::BeforeClaim, false),
+        ] {
+            let (service, _) = test_gateway_service_with_scheduling(
+                Arc::new(MemoryStore::new()),
+                "http://127.0.0.1:1".into(),
+                "http://127.0.0.1:1".into(),
+                true,
+            )
+            .await;
+            let (account, binding) = configure_v2(&service, 1, 10).await;
+            let session = Uuid::new_v4().to_string();
+            let token = ApiToken {
+                id: 123,
+                name: "合成令牌".into(),
+                token: "synthetic-secret".into(),
+                allowed_accounts: account.id.to_string(),
+                blocked_accounts: String::new(),
+                status: ApiTokenStatus::Active,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            };
+            let label = format!("receipt-race-{scenario}-{session}");
+            let mut payload = json!({
+                "model": "claude-sonnet-4-6", "max_tokens": 128, "stream": false,
+                "metadata": {"user_id": json!({"session_id":session}).to_string()},
+                "system": [{"type":"text",
+                    "text":"x-anthropic-billing-header: cc_version=2.1.293.abc; cc_entrypoint=cli; cch=00000;"}],
+                "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+                "messages": [
+                    {"role": "user", "content": label},
+                    {"role": "assistant", "content": [{"type":"tool_use","id":"tool_race","name":"Read","input":{}}]},
+                    {"role": "user", "content": [{"type":"tool_result","tool_use_id":"tool_race","content":"合成工具结果"}]},
+                ]
+            });
+            let pool = service.account_svc.tui_database();
+            let group = r#"["tool_race"]"#;
+            sqlx::query("INSERT INTO tui_native_turns VALUES('parent',1,$1,$2,$3,$4,$5)")
+                .bind(token.id)
+                .bind(&session)
+                .bind(&binding)
+                .bind(TUI_V2_RECEIPT_VERSION)
+                .bind(group)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let parent = claim(
+                pool.clone(),
+                account.id,
+                (token.id, Some(&session)),
+                &payload,
+                binding,
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(parent.owns_continuation());
+            parent.mark_submitted();
+            let text = if new_text {
+                "根据这个结果回答下一个问题"
+            } else {
+                "<system-reminder>合成提醒</system-reminder>"
+            };
+            payload["messages"][2]["content"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"type": "text", "text": text}));
+            let send = |payload: &Value, session_id: &str| {
+                let request = Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header("user-agent", "claude-cli/2.1.293 (external, cli)")
+                    .header("x-claude-code-session-id", session_id)
+                    .header("x-claude-code-agent-id", "synthetic-agent")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap();
+                let service = &service;
+                let token = &token;
+                async move {
+                    let response = service.handle_request(request, Some(token)).await;
+                    let status = response.status();
+                    let body = to_bytes(response.into_body(), 8192).await.unwrap();
+                    (status, serde_json::from_slice::<Value>(&body).unwrap())
+                }
+            };
+            let finished = Arc::new(Notify::new());
+            let first = RECEIPT_RACE.scope(
+                (phase, RefCell::new(Some(parent)), finished.clone()),
+                send(&payload, &session),
+            );
+            if new_text {
+                // 让相同请求在父轮刚完成时到达，核对两位读者只触发一次模型投递。
+                let (first, second) = timeout(TestDuration::from_secs(10), async {
+                    tokio::join!(first, async {
+                        finished.notified().await;
+                        send(&payload, &session).await
+                    })
+                })
+                .await
+                .expect("回执竞争测试超时");
+                assert_eq!(first.0, StatusCode::OK, "{scenario}: {}", first.1);
+                assert_eq!(second.0, StatusCode::OK, "{scenario}: {}", second.1);
+                assert_eq!(first.1["id"], second.1["id"], "{scenario}");
+
+                let other_session = Uuid::new_v4().to_string();
+                let mut other = payload.clone();
+                other["metadata"]["user_id"] =
+                    json!(json!({"session_id":other_session}).to_string());
+                let (status, body) = send(&other, &other_session).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{scenario}: {body}");
+            } else {
+                let (status, body) = first.await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{scenario}: {body}");
+                assert_eq!(
+                    body["error"]["message"],
+                    "该工具组的回执已处理，请从上一条响应继续"
+                );
+            }
+
+            let settled: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM tui_native_turns WHERE principal_id=$1 AND session_id=$2
+                 AND account_id=$3 AND substr(tools,22,1)='E' AND substr(tools,23)=$4",
+            )
+            .bind(token.id)
+            .bind(&session)
+            .bind(account.id)
+            .bind(format!("{:x}", Sha256::digest(group)))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(settled, 1, "{scenario}");
+            let all: Vec<Value> = client
+                .get(&observations)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let sent: Vec<_> = all
+                .iter()
+                .filter(|record| record["label"] == label)
+                .collect();
+            assert_eq!(sent.len(), usize::from(new_text), "{scenario}");
+            if let Some(record) = sent.first() {
+                assert_eq!(record["account_id"], account.id, "{scenario}");
+                assert_eq!(record["session_id"], session, "{scenario}");
+                assert_eq!(record["continuation_only"], false, "{scenario}");
+                assert_eq!(record["handoff"], "new", "{scenario}");
+                assert_eq!(
+                    record["last_content"], payload["messages"][2]["content"],
+                    "{scenario}"
+                );
+            }
+        }
     }
 
     /// 验证启动补偿、环境就绪、原工具轮和无前驱账号的绑定交接。@return 无。

@@ -177,6 +177,9 @@ class TuiQuotaHandler(RateLimitHandler):
         with self.lock:
             label, body, handoff = self.pending.pop(reservation)
             record = {'label': label, 'account_id': account, 'reservation': reservation, 'handoff': handoff}
+            if label.startswith('receipt-race-'):
+                record.update(session_id=identity['session_id'], continuation_only=identity['continuation_only'],
+                              last_content=body['messages'][-1]['content'])
             self.records.append(record)
         headers = {'x-v3-tui-message-id-mode': 'gateway'}
         if label.startswith('fork-unknown-') and account == 1:
@@ -208,8 +211,9 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--v2', action='store_true', help='验证正式 V2 额度切换与停接')
     modes.add_argument('--v2-binding', action='store_true', help='验证 V2 换版后后台承接')
+    modes.add_argument('--v2-receipt-race', action='store_true', help='验证 V2 原回执完成后的追问')
     args = parser.parse_args()
-    v2 = args.v2 or args.v2_binding
+    v2 = args.v2 or args.v2_binding or args.v2_receipt_race
     server = ThreadingHTTPServer(('127.0.0.1', 0), TuiQuotaHandler if v2 else RateLimitHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     env = {**os.environ, 'V3_RUNTIME_URL': f'http://127.0.0.1:{server.server_port}',
@@ -220,6 +224,8 @@ def main():
         test = 'tui_quota_and_account_failover' if v2 else 'native_rate_limit_gateway_roundtrip'
         if args.v2_binding:
             test = 'tui_binding_advances_before_model_requests'
+        if args.v2_receipt_race:
+            test = 'tui_completed_receipt_race'
         with tempfile.TemporaryDirectory(prefix='v2-binding-gate-') as directory:
             if args.v2_binding:
                 server.gate = directory
