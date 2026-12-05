@@ -4743,7 +4743,8 @@ async fn agy_operation(
             return Err(AppError::BadRequest("AGY V2 按需启动并执行对话请求".into()));
         }
         if tui_generation && headers.contains_key(AGY_NATIVE_DEFAULTS_HEADER) {
-            return Err(AppError::BadRequest("AGY TUI 的账号系统策略待适配".into()));
+            // 忽略动作沿私有请求头传递。同形体关闭时也要保留策略信封，以取得空系统段回执。
+            submission.system_prompt_policy.use_native_defaults = true;
         }
         let session = headers
             .get(AGY_TUI_SESSION_HEADER)
