@@ -56,6 +56,7 @@ use websearch::{SearchRequest, SearchTurn};
 
 pub(crate) const BODY_LIMIT: usize = 16 * 1024 * 1024;
 const FRAME_LIMIT: usize = 64 * 1024 * 1024;
+const AGY_TUI_FIRST_OUTPUT_TIMEOUT: Duration = Duration::from_secs(120);
 const AGY_TOOL_WAIT_LIMIT: Duration = Duration::from_secs(3600);
 const AGY_JOB_CLOSE_LIMIT: Duration = Duration::from_secs(25);
 const AGY_IMAGE_MIME_TYPES: [&str; 8] = [
@@ -128,6 +129,7 @@ struct PreparedGeneration {
     gif_frames: bool,
     ingress: Option<Value>,
     deadline: Instant,
+    first_output_deadline: Option<Instant>,
 }
 
 /// 仍在等待客户端工具结果的原生请求归属。
@@ -2050,6 +2052,7 @@ async fn execute(
         gif_frames,
         ingress,
         deadline,
+        first_output_deadline,
     } = loop {
         diagnostics::error_stage("account_selection");
         let (account, admission, claim, resolved_model, scheduling) =
@@ -2218,12 +2221,15 @@ async fn execute(
         } else {
             deadline.min(started + transport.agy_generation_budget())
         };
-        ensure_generation_time(send_deadline)?;
+        let first_output_deadline = (streaming && search.is_none() && transport.is_agy_tui())
+            .then(|| send_deadline.min(started + AGY_TUI_FIRST_OUTPUT_TIMEOUT));
+        let admission_deadline = first_output_deadline.unwrap_or(send_deadline);
+        ensure_generation_time(admission_deadline)?;
         let sticky = scheduling.key().is_some();
         if sticky {
             diagnostics::error_stage("account_selection");
             scheduling.phase(RequestPhase::WaitingSend);
-            match timeout_at(send_deadline, scheduling.claim_binding(current.id)).await {
+            match timeout_at(admission_deadline, scheduling.claim_binding(current.id)).await {
                 Ok(Err(AppError::SchedulingConflict)) => {
                     drop(claim);
                     if history.is_some() {
@@ -2261,7 +2267,7 @@ async fn execute(
         }
         // 绑定竞争失败的候选不会占用发送次数，已有绑定等本账号的临时限流。
         timeout_at(
-            send_deadline,
+            admission_deadline,
             account_svc.acquire_account_rpm(&current, sticky, scheduling.key().unwrap_or("")),
         )
         .await
@@ -2281,6 +2287,7 @@ async fn execute(
             gif_frames,
             ingress,
             deadline: send_deadline,
+            first_output_deadline,
         };
     };
     if let Some(search) = search {
@@ -2405,18 +2412,32 @@ async fn execute(
     let mut output = GeminiOutput {
         primary: Some(sender),
         replay,
+        protocol,
+        first_output_deadline,
     };
     let response_model = model.requested.clone();
     let explicit_session = explicit_session.map(str::to_owned);
     tokio::spawn(async move {
         let closing = cutover.clone();
         let result = async {
-            ensure_generation_time(deadline)?;
+            ensure_generation_time(first_output_deadline.unwrap_or(deadline))?;
             if let Some(claim) = claim.as_mut() {
                 claim.begin_submission(&request_id, deadline).await?;
             }
+            if output.first_output_expired() {
+                if let Some(claim) = claim.as_mut() {
+                    claim.restore_unsent().await?;
+                }
+                return Err(agy_first_output_timeout());
+            }
             let upstream = tokio::select! {
                 biased;
+                _ = output.wait_first_output_timeout() => {
+                    if let Some(observer) = observation.as_mut() {
+                        observer.finish("transport_error", Some("first_output_timeout"));
+                    }
+                    return Err(agy_first_output_timeout());
+                }
                 _ = output.closed() => {
                     if let Some(observer) = observation.as_mut() {
                         observer.finish("cancelled", Some("downstream_body"));
@@ -2526,6 +2547,7 @@ async fn execute(
     gemini_response(
         ReceiverStream::new(receiver),
         deadline,
+        first_output_deadline,
         streaming,
         protocol,
         &response_model,
@@ -2587,15 +2609,17 @@ async fn replay_response(
             trace.agy_replay_failed();
         }
     });
-    gemini_response(stream, deadline, streaming, protocol, model).await
+    gemini_response(stream, deadline, None, streaming, protocol, model).await
 }
 
 /// 首发与重读使用相同的公开 SSE 和 JSON 聚合。
-/// @param frames 响应帧。@param deadline 原截止。@param streaming 是否返回事件流。
+/// @param frames 响应帧。@param deadline 原截止。@param first_output_deadline 首个有效帧截止。
+/// @param streaming 是否返回事件流。
 /// @param protocol 入口协议。@param model 公开模型。@return HTTP 响应或首帧前错误。
 async fn gemini_response(
     frames: impl Stream<Item = Result<Value, AppError>> + Send + 'static,
     deadline: Instant,
+    first_output_deadline: Option<Instant>,
     streaming: bool,
     protocol: ResponseProtocol,
     model: &str,
@@ -2604,9 +2628,16 @@ async fn gemini_response(
     let mut output = Value::Null;
     let mut size = 0;
     loop {
-        let frame = timeout_at(deadline, frames.next())
+        let frame = timeout_at(first_output_deadline.unwrap_or(deadline), frames.next())
             .await
-            .map_err(|_| AppError::ServiceUnavailable("AGY响应超时".into()))?;
+            .map_err(|_| {
+                if first_output_deadline.is_some() {
+                    diagnostics::error_stage("first_output_timeout");
+                    agy_first_output_timeout()
+                } else {
+                    AppError::ServiceUnavailable("AGY响应超时".into())
+                }
+            })?;
         let Some(frame) = frame else {
             if response_terminal(&output) {
                 break;
@@ -2688,6 +2719,10 @@ fn response_ready(frame: &Value, protocol: ResponseProtocol) -> bool {
         })
 }
 
+fn agy_first_output_timeout() -> AppError {
+    AppError::ServiceUnavailable("AGY首帧等待超时".into())
+}
+
 fn response_terminal(frame: &Value) -> bool {
     prompt_blocked(frame)
         || frame["candidates"][0]["finishReason"]
@@ -2727,7 +2762,7 @@ async fn usage_prefix_retains_http_error_until_the_first_deliverable_frame() {
                 Err(AppError::AgyControl(StatusCode::INTERNAL_SERVER_ERROR)),
             ]);
             assert!(matches!(
-                gemini_response(prefix, deadline, streaming, protocol, "fixture").await,
+                gemini_response(prefix, deadline, None, streaming, protocol, "fixture").await,
                 Err(AppError::AgyControl(StatusCode::INTERNAL_SERVER_ERROR))
             ));
             let terminator = iter(vec![
@@ -2735,7 +2770,7 @@ async fn usage_prefix_retains_http_error_until_the_first_deliverable_frame() {
                 Err(AppError::AgyControl(StatusCode::INTERNAL_SERVER_ERROR)),
             ]);
             assert!(matches!(
-                gemini_response(terminator, deadline, streaming, protocol, "fixture").await,
+                gemini_response(terminator, deadline, None, streaming, protocol, "fixture").await,
                 Err(AppError::AgyControl(StatusCode::INTERNAL_SERVER_ERROR))
             ));
         }
@@ -2748,6 +2783,7 @@ async fn usage_prefix_retains_http_error_until_the_first_deliverable_frame() {
     let response = gemini_response(
         stream,
         deadline,
+        None,
         true,
         ResponseProtocol::Messages,
         "fixture",
@@ -2759,6 +2795,50 @@ async fn usage_prefix_retains_http_error_until_the_first_deliverable_frame() {
     let body = String::from_utf8(bytes.to_vec()).unwrap();
     assert!(body.contains("\"cache_read_input_tokens\":9") && body.contains("合成结果"));
     assert!(body.contains("event: error") && !body.contains("event: message_stop"));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn first_output_timeout_distinguishes_usage_from_a_live_stream() {
+    use axum::body::to_bytes;
+    use futures_util::stream::{once, pending};
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let usage = once(async { Ok(json!({"usageMetadata":{"promptTokenCount":14}})) });
+    assert!(matches!(
+        gemini_response(
+            usage.chain(pending()),
+            deadline,
+            Some(Instant::now()),
+            true,
+            ResponseProtocol::Gemini,
+            "fixture",
+        )
+        .await,
+        Err(AppError::ServiceUnavailable(message)) if message == "AGY首帧等待超时"
+    ));
+
+    let first_output_deadline = Instant::now() + Duration::from_millis(50);
+    let frames = once(async {
+        Ok(json!({"candidates":[{"content":{"parts":[{"text":"先到的正文"}]}}]}))
+    })
+    .chain(once(async move {
+        sleep_until(first_output_deadline).await;
+        Ok(json!({"candidates":[{"content":{"parts":[{"text":"稍后的正文"}]},"finishReason":"STOP"}]}))
+    }));
+    let response = gemini_response(
+        frames,
+        deadline,
+        Some(first_output_deadline),
+        true,
+        ResponseProtocol::Gemini,
+        "fixture",
+    )
+    .await
+    .unwrap();
+    let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+    let body = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(body.contains("先到的正文") && body.contains("稍后的正文"));
 }
 
 #[cfg(test)]
@@ -2839,9 +2919,24 @@ fn tool_wait_deadline(event: &Value, request_deadline: Instant) -> Result<Instan
 struct GeminiOutput {
     primary: Option<mpsc::Sender<Result<Value, AppError>>>,
     replay: Option<Arc<ToolReplay>>,
+    protocol: ResponseProtocol,
+    first_output_deadline: Option<Instant>,
 }
 
 impl GeminiOutput {
+    fn first_output_expired(&self) -> bool {
+        self.first_output_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    async fn wait_first_output_timeout(&self) {
+        if let Some(deadline) = self.first_output_deadline {
+            sleep_until(deadline).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    }
+
     async fn closed(&self) {
         if self.replay.is_some() {
             // 已受理的续轮按原生截止继续，断开的首个客户端可以用同一回执重连。
@@ -2853,10 +2948,16 @@ impl GeminiOutput {
         }
     }
 
-    async fn send(&self, frame: Value, deadline: Instant) -> Result<(), AppError> {
+    async fn send(&mut self, frame: Value, deadline: Instant) -> Result<(), AppError> {
         let Some(primary) = &self.primary else {
             return Ok(());
         };
+        if self.first_output_expired() {
+            return Err(agy_first_output_timeout());
+        }
+        let first_ready =
+            self.first_output_deadline.is_some() && response_ready(&frame, self.protocol);
+        let deadline = deadline.min(self.first_output_deadline.unwrap_or(deadline));
         if let Some(replay) = &self.replay {
             replay.push(&frame);
         }
@@ -2864,12 +2965,17 @@ impl GeminiOutput {
             .await
             .map_err(|_| AppError::BadGateway("客户端背压超时".into()))?;
         if sent.is_ok() || self.replay.is_some() {
+            if first_ready {
+                // 服务端控制帧和仅用量帧继续等正文，已发送的有效帧切回本轮原截止。
+                self.first_output_deadline = None;
+            }
             return Ok(());
         }
         Err(AppError::BadGateway("客户端已取消".into()))
     }
 
     fn finish(&mut self, terminal: Result<(), AppError>) {
+        self.first_output_deadline = None;
         self.primary.take();
         if let Some(replay) = self.replay.take() {
             replay.finish(terminal);
@@ -2884,6 +2990,7 @@ impl GeminiOutput {
     }
 
     async fn fail(&mut self, error: AppError) {
+        self.first_output_deadline = None;
         if let Some(replay) = self.replay.take() {
             replay.finish(Err(error.clone()));
         }
@@ -2912,9 +3019,11 @@ async fn replay_reader_keeps_the_original_output_alive_after_disconnect() {
         Arc::new(Semaphore::new(8192)),
     ));
     let (primary, receiver) = mpsc::channel(2);
-    let output = GeminiOutput {
+    let mut output = GeminiOutput {
         primary: Some(primary),
         replay: Some(replay.clone()),
+        protocol: ResponseProtocol::Gemini,
+        first_output_deadline: None,
     };
     let mut reader = Box::pin(replay.read());
     drop(receiver);
@@ -3442,7 +3551,7 @@ async fn drive(
             deadline,
         })
     };
-    let result = async {
+    let mut result = async {
     loop {
         let event = tokio::select! {
             biased;
@@ -3464,6 +3573,9 @@ async fn drive(
                     let _ = transport.cancel_agy(&id, token_id, until).await;
                 });
                 continue;
+            }
+            _ = output.wait_first_output_timeout() => {
+                return Err(agy_first_output_timeout());
             }
             _ = output.closed() => {
                 return Err(AppError::BadGateway("客户端已取消".into()));
@@ -3576,6 +3688,7 @@ async fn drive(
                     attempt_id = Uuid::new_v4().to_string();
                     reader = tokio::select! {
                         biased;
+                        _ = output.wait_first_output_timeout() => return Err(agy_first_output_timeout()),
                         _ = output.closed() => return Err(AppError::BadGateway("客户端已取消".into())),
                         result = resend_generation(
                             &attempt_id, &snapshot, &system_prompt_policy, &mut observation,
@@ -4135,14 +4248,23 @@ async fn drive(
     let downstream_closed = result.is_err()
         && output.replay.is_none()
         && output.primary.as_ref().is_some_and(mpsc::Sender::is_closed);
-    if downstream_closed && let Some(observer) = observation.as_mut() {
+    let first_output_timed_out = result.is_err() && output.first_output_expired();
+    if first_output_timed_out {
+        if let Some(observer) = observation.as_mut() {
+            observer.finish("transport_error", Some("first_output_timeout"));
+        }
+        let error = agy_first_output_timeout();
+        // 首次请求和重读都立刻取到失败，原私有流继续接收取消确认。
+        output.fail(error.clone()).await;
+        result = Err(error);
+    } else if downstream_closed && let Some(observer) = observation.as_mut() {
         observer.finish("cancelled", Some("downstream_body"));
     }
     if result.is_err()
         && !finalized
         && !cutting_over
         && !unsent_rejection
-        && (downstream_closed || claim.is_some() || published_batch.is_some())
+        && (first_output_timed_out || downstream_closed || claim.is_some() || published_batch.is_some())
     {
         // 保留发送器原流读取物理收口。生成预算到期仍可等待有界的取消回执。
         reader.deadline = Instant::now() + AGY_JOB_CLOSE_LIMIT;
