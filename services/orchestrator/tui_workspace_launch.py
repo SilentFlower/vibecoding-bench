@@ -168,15 +168,17 @@ def _pool_record(stack: ExitStack, binding: Path, native_id: str) -> dict:
     except FileNotFoundError:
         return {"upstream_session_id": None, "history_session_ids": [native_id]}
     if (not isinstance(record, dict)
-            or not {"version", "native_session_id", "upstream_session_id", "history_session_ids"}.issubset(record)
+            or not {"version", "native_session_id", "upstream_session_id"}.issubset(record)
             or type(record["version"]) is not int or record["version"] != 1
             or not _session_uuid(record["native_session_id"])
-            or record["native_session_id"].lower() != native_id.lower()
-            or not isinstance(record["history_session_ids"], list)):
+            or record["native_session_id"].lower() != native_id.lower()):
         raise ValueError("V2 上游会话绑定无效")
     upstream = record["upstream_session_id"]
     if upstream is not None and not _session_uuid(upstream):
         raise ValueError("V2 上游会话绑定与私有历史不符")
+    # 旧档索引缺失或损坏时，当前目录与运行身份仍可单独核对。
+    if not isinstance(record.get("history_session_ids"), list):
+        record["history_session_ids"] = []
     return record
 
 

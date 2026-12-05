@@ -356,6 +356,7 @@ mod rate_limit_tests {
 }
 
 /// 通过已鉴权的回环 sender 覆盖 V2 额度拒绝与暂停接收。
+#[cfg(test)]
 mod tui_quota_tests {
     use super::{
         GatewayService, RECEIPT_RACE, ReceiptRace, create_oauth_gateway_account_with_credentials,
