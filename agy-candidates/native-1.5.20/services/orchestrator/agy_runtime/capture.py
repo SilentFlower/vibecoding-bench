@@ -15,6 +15,7 @@ import zlib
 from pathlib import Path
 
 from runtime_files import atomic_json, directory_fd
+from .progress_prompt import PROGRESS_MODES
 from .system_prompt import POLICY_SOURCE, RULE_VERSION, USER_REMINDER_SOURCE
 
 BODY_LIMIT = 2 * 1024 * 1024
@@ -262,7 +263,14 @@ def _read(root, account_id, attempt_id, stage, allow_expired=False):
         if set(decoded)-PREVIEW_KEYS or decoded.get('source')!='decoded_gemini_input' or decoded.get('representation')!='decoded_gemini_input':raise ValueError('解码输入来源无效')
         policy=value.get('system_prompt_policy')
         if policy is not None:
-            if not isinstance(policy,dict) or set(policy)!={'schema_version','enabled','rule_version','rule_sha256','source','changed','replaced_codepoints','system_codepoints'}:raise ValueError('策略回执字段无效')
+            fields = {'schema_version','enabled','rule_version','rule_sha256','source','changed','replaced_codepoints','system_codepoints'}
+            if not isinstance(policy, dict):
+                raise ValueError('策略回执字段无效')
+            if set(policy) != fields and (
+                set(policy) != fields | {'progress_prompt', 'progress_prompt_applied'}
+                or any(policy[key] not in PROGRESS_MODES for key in ('progress_prompt', 'progress_prompt_applied'))
+            ):
+                raise ValueError('策略回执字段无效')
             if type(policy['schema_version']) is not int or policy['schema_version']!=1 or type(policy['enabled']) is not bool or type(policy['changed']) is not bool or policy['rule_version']!=RULE_VERSION or policy['source'] not in (POLICY_SOURCE, USER_REMINDER_SOURCE) or not isinstance(policy['rule_sha256'],str) or not re.fullmatch('[0-9a-f]{64}',policy['rule_sha256']):raise ValueError('策略回执来源无效')
             if any(type(policy[key]) is not int or policy[key]<0 for key in ['replaced_codepoints','system_codepoints']):raise ValueError('策略回执计数无效')
         if value.get('source')!='cortex_submission' or value.get('representation')!='native_cascade_prompt_sections':raise ValueError('原生提交来源无效')

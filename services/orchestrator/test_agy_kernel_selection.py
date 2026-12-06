@@ -61,6 +61,7 @@ class AgyKernelSelectionTests(unittest.TestCase):
         self.labels = {'vibebench.product': 'v3', 'vibebench.role': 'account',
             'vibebench.release': 'synthetic-agy', 'vibebench.isolation-version': str(ISOLATION_VERSION),
             CANDIDATE_LABEL: 'agy,agy_tui', 'vibebench.agy-tool-continuation-protocol': '1',
+            'vibebench.agy-progress-prompt-protocol': '1',
             'vibebench.agy-runtime-protocol': '1', 'vibebench.agy-runtime-source-sha256': SOURCE_SHA256}
         if self.image_name:
             self.docker = docker.DockerClient(base_url='unix:///var/run/docker.sock')
@@ -225,6 +226,10 @@ class AgyKernelSelectionTests(unittest.TestCase):
             binding = transport(self.runtime, row['gateway_account_id'], allow_eviction=False)
         create_roles.assert_called_once()
         self.assertEqual('agy_tui', binding['agy_request_backend'])
+        if self.labels.get('vibebench.agy-progress-prompt-protocol') == '1':
+            self.assertEqual(1, binding['agy_progress_prompt_protocol'])
+        else:
+            self.assertNotIn('agy_progress_prompt_protocol', binding)
         self.assertEqual(1, binding['generation'])
         self.assert_preset(17, '1.5.20-v2')
 

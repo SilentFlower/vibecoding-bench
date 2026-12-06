@@ -199,6 +199,15 @@
       "predecessor": 21,
       "rollback_mode": "compatible",
       "version": 22
+    },
+    {
+      "checksum": "1e37b52c533b6a3d613f53f0013d771fe0a421a69aadaa23bc68e4b3e504737a",
+      "engine": "sqlite",
+      "id": "gateway.agy-progress-prompt.23",
+      "kind": "schema",
+      "predecessor": 22,
+      "rollback_mode": "compatible",
+      "version": 23
     }
   ]
 }

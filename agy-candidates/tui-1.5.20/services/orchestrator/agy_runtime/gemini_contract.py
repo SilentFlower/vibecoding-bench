@@ -412,7 +412,7 @@ def decode_request(raw, *, fixed_model: tuple[str, str | int] | None = None):
     if type(full_egress) is not bool:raise InputError('invalid_capture_policy')
     changes=[];notices=[];declared=definitions(body,changes)
     policy = raw.get('system_prompt_policy', default_policy())
-    submitted, contents, report = prepare_system(system_instruction(body), body.get('contents'), policy)
+    submitted, contents, report, _ = prepare_system(system_instruction(body), body.get('contents'), policy)
     if 'systemInstruction' not in body:
         # 省略指令是新旧发送器共同的输入形状，原生配置无需放入空的自定义段。
         report['source'] = NATIVE_DEFAULT_SOURCE

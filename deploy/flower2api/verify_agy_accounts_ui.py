@@ -239,7 +239,25 @@ async def main():
             'agy_system_prompt_homoglyph_enabled': True,
             'client_system_prompt_policy': 'user_reminder',
         }, fixture.writes[-1]
+        await first.get_by_role('button',name='编辑',exact=True).click()
+        progress = dialog.get_by_role('checkbox', name='进度提示')
+        position = dialog.get_by_role('combobox', name='进度提示位置')
+        await expect(progress).not_to_be_checked()
+        await expect(position).to_have_count(0)
+        await progress.check()
+        await expect(position).to_contain_text('追加到用户提醒')
+        await position.click()
+        await page.get_by_role('option', name='追加到系统提示词').click()
+        await dialog.get_by_role('button',name='保存修改',exact=True).click()
+        await expect(dialog).to_have_count(0)
+        assert fixture.writes[-1]['body'] == {'agy_progress_prompt': 'system'}, fixture.writes[-1]
+        await first.get_by_role('button',name='编辑',exact=True).click()
+        await expect(progress).to_be_checked()
+        await expect(position).to_contain_text('追加到系统提示词')
+        await expect(policy).to_contain_text('放入用户提醒')
+        await dialog.get_by_role('button',name='取消',exact=True).click()
         await second.get_by_role('button',name='编辑',exact=True).click()
+        await expect(progress).not_to_be_checked()
         await expect(switch).not_to_be_checked()
         await expect(policy).to_contain_text('作为独立系统指令发送（默认）')
         await dialog.get_by_role('button',name='取消',exact=True).click()

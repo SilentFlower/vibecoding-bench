@@ -360,6 +360,9 @@ def transport(runtime, gateway_id: int, *, wake: bool = True, system_maintenance
             raise ValueError('AGY传输绑定代次不一致')
         if supports_tool_continuation(runtime, row, current_kernel, labels):
             binding = {**binding, 'agy_tool_continuation_protocol': 1}
+        if (labels.get('vibebench.agy-progress-prompt-protocol') == '1'
+                and (metadata is None or 'progress_prompt.py' in metadata['files'])):
+            binding = {**binding, 'agy_progress_prompt_protocol': 1}
         tui = desired.get('backend') == TUI_BACKEND
         if tui:
             binding = {**binding, 'agy_request_backend': TUI_BACKEND}

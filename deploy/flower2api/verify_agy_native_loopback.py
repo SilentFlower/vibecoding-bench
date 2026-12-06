@@ -363,6 +363,7 @@ class Binding(BaseHTTPRequestHandler):
     """复用真实网关传输准备边界，返回唯一合成环境。"""
     continuation_mode = 'claim'
     long_generation = False
+    progress_prompt_protocol = False
     hold_preparation = None
 
     def log_message(self,*args):
@@ -383,6 +384,8 @@ class Binding(BaseHTTPRequestHandler):
                 'secret':SECRET,'release_id':'synthetic-release'}
             if self.long_generation:
                 value['agy_generation_seconds']=240
+            if self.progress_prompt_protocol:
+                value['agy_progress_prompt_protocol'] = 1
             if self.continuation_mode != 'claim':
                 value.update(agy_tool_continuation_protocol=1, agy_tool_continuation_mode=self.continuation_mode)
         else:
@@ -2073,15 +2076,73 @@ def verify_system_reminder(request, wait_idle, database, request_ids, rollback=N
     wait_idle()
     require(status == 200 and len(Upstream.calls) == start + 1, 'Gemini 原生直连接口执行异常')
     wire = Upstream.calls[-1]['body']['request']
-    require(wire['systemInstruction']['parts'] == [{'text': converted[0]}],
-        'Messages 账号开关改变了 Gemini 直连系统段')
+    require(wire['systemInstruction']['parts'] == [{'text': neutral}]
+        and f'<system-reminder>\n{converted[0]}\n</system-reminder>' in '\n'.join(
+            part.get('text', '') for part in wire['contents'][0]['parts']),
+        'Gemini 直连请求未应用账号的系统词提醒策略')
     ignored = verify_ignored_system_prompt(request, wait_idle, request_ids, declarations[0])
     result = {'system_reminder': observed, 'gemini_direct': True, 'ignored': ignored, 'real_model_submissions': 0}
+    result['progress_prompt'] = verify_progress_prompt(request, wait_idle, request_ids)
     if rollback:
         rollback()
         result['rollback'] = verify_ignored_system_prompt(request, wait_idle, request_ids, declarations[0],
             source='cortex_custom_system', persisted=True)
     return result
+
+
+def verify_progress_prompt(request, wait_idle, request_ids):
+    """核对独立提示的实际原生落点。@param request 网关入口。@param wait_idle 原生收口。
+    @param request_ids 公开请求根 ID。@return 各组合的有效回执。
+    """
+    account = '/admin/accounts/1'
+    client_system = '原始系统词 Fixture-Progress-A19'
+    instruction = 'When working on multi-step tasks or calling tools, briefly share your progress'
+    prompt = '核对本次真实落点'
+    observed = {}
+    Binding.progress_prompt_protocol = True
+    try:
+        for label, mode, policy in (
+            ('off', 'off', 'user_reminder'),
+            ('system', 'system', 'independent'),
+            ('reminder', 'user_reminder', 'ignore'),
+        ):
+            options = {'agy_progress_prompt': mode, 'client_system_prompt_policy': policy,
+                       'agy_system_prompt_homoglyph_enabled': False}
+            status, saved = request(account, options, admin=True)
+            require(status == 200 and all(json.loads(saved)[key] == value for key, value in options.items()),
+                f'{label} 账号保存失败')
+            status, saved = request(account, admin=True)
+            require(status == 200 and json.loads(saved)['agy_progress_prompt'] == mode, f'{label} 账号回读失败')
+            if label == 'reminder':
+                path = f'/v1beta/models/{MODEL}:generateContent'
+                body = {'systemInstruction': {'parts': [{'text': client_system}]},
+                        'contents': [{'role': 'user', 'parts': [{'text': prompt}]}]}
+            else:
+                path = '/v1/messages'
+                body = {'model': MODEL, 'max_tokens': 128, 'system': client_system,
+                        'messages': [{'role': 'user', 'content': prompt}]}
+            count = len(Upstream.calls)
+            status, raw = request(path, body)
+            require(status == 200 and len(Upstream.calls) == count + 1, f'{label} 原生提交异常 {status} {raw[:180]!r}')
+            wait_idle()
+            wire = Upstream.calls[-1]['body']['request']
+            system = '\n'.join(part['text'] for part in wire['systemInstruction']['parts'])
+            user = json.dumps(wire['contents'][0]['parts'], ensure_ascii=False)
+            require(system.count(instruction) == (mode == 'system')
+                and user.count(instruction) == (mode == 'user_reminder'), f'{label} 提示落点异常')
+            if policy == 'ignore':
+                require('<identity>' in system and client_system not in user and client_system not in system,
+                    '独立进度提醒改变了原生默认系统段或泄漏客户端系统词')
+            else:
+                require(client_system in (user if policy == 'user_reminder' else system),
+                    f'{label} 客户端系统词位置变化')
+            report = model_attempt(request, request_ids[-1])['context']['system_prompt_policy']
+            require(report['progress_prompt'] == report['progress_prompt_applied'] == mode,
+                f'{label} 实际提示回执无效')
+            observed[label] = report['progress_prompt_applied']
+    finally:
+        Binding.progress_prompt_protocol = False
+    return observed
 
 
 def verify_ignored_system_prompt(request, wait_idle, request_ids, original_tools, *, source='cortex_native_default', persisted=False):

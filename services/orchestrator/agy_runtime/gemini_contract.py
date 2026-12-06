@@ -336,7 +336,7 @@ def decode_request(raw, *, fixed_model: tuple[str, str | int] | None = None):
         if not isinstance(value.get('parts'),list) or not value['parts']:raise InputError('invalid_system_parts')
         for part in value['parts']:checked_fields(part,{'text'},'/body/systemInstruction/parts');system.append(text(part.get('text')))
     policy = raw.get('system_prompt_policy', default_policy())
-    submitted, contents, report = prepare_system('\n'.join(system), body.get('contents'), policy)
+    submitted, contents, report, _ = prepare_system('\n'.join(system), body.get('contents'), policy)
     if 'systemInstruction' not in body:
         # 省略指令是新旧发送器共同的输入形状，原生配置无需放入空的自定义段。
         report['source'] = NATIVE_DEFAULT_SOURCE

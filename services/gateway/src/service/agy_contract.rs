@@ -4,6 +4,7 @@ use serde_json::Value;
 use std::path::Path;
 
 use crate::error::AppError;
+use crate::model::account::AgyProgressPrompt;
 use crate::service::runtime_transport::PreparedRequest;
 
 /// 固定原版执行体身份，适配资源与业务来源分别记录。
@@ -71,6 +72,9 @@ pub struct AgySystemPromptPolicy {
     /// 普通用户段的受信位置。未选择时沿独立系统段。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_reminder_index: Option<usize>,
+    /// 账号的进度提示独立于客户端系统词的处理。缺省保留旧适配器的行为。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_prompt: Option<AgyProgressPrompt>,
 }
 
 impl Default for AgySystemPromptPolicy {
@@ -89,12 +93,16 @@ impl AgySystemPromptPolicy {
             rule_version: AGY_SYSTEM_PROMPT_RULE.into(),
             use_native_defaults: false,
             user_reminder_index: None,
+            progress_prompt: None,
         }
     }
 
     /// 关闭策略省略私有扩展以保持历史默认发送兼容。@return 是否关闭。
     pub fn is_disabled(&self) -> bool {
-        !self.enabled && !self.use_native_defaults && self.user_reminder_index.is_none()
+        !self.enabled
+            && !self.use_native_defaults
+            && self.user_reminder_index.is_none()
+            && self.progress_prompt.is_none()
     }
 
     /// 拒绝未知规则并保持发送前失败。@return 合同校验结果。
@@ -128,6 +136,13 @@ impl AgySystemPromptPolicy {
             && report["enabled"].as_bool() == Some(self.enabled)
             && report["rule_version"].as_str() == Some(self.rule_version.as_str())
             && source_matches
+            && self.progress_prompt.is_none_or(|mode| {
+                report["progress_prompt"].as_str() == Some(mode.as_str())
+                    && report["progress_prompt_applied"]
+                        .as_str()
+                        .and_then(AgyProgressPrompt::parse)
+                        .is_some()
+            })
             && report["changed"].as_bool() == Some(replaced > 0)
             && (!self.use_native_defaults || system == 0)
             && (self.enabled || replaced == 0)

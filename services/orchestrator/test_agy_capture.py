@@ -46,7 +46,7 @@ class AgyCaptureTests(unittest.TestCase):
         """管理快照保留原生适配器确认的用户提醒来源。@return 无。"""
         contents = [{'role': 'user', 'parts': [{'text': '合成用户消息'}]}]
         policy = {**default_policy(), 'enabled': True, 'user_reminder_index': 0}
-        _, _, report = prepare_system('ABC 中文', contents, policy)
+        _, _, report, _ = prepare_system('ABC 中文', contents, policy)
         save_submission(self.capture, 7, self.attempt, self.decoded, self.submitted, 'synthetic-at', report)
         value = read_snapshot(self.root, 7, self.attempt)
         self.assertEqual(value['system_prompt_policy']['source'], USER_REMINDER_SOURCE)

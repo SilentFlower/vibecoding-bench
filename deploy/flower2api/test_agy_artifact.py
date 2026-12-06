@@ -191,8 +191,8 @@ for invalid in ({**body, 'generationConfig': {'candidateCount': True}},
 
 system_prompt.RULE_FILE = Path(sys.argv[2]) / 'agy_runtime/resources/system-prompt-homoglyph-v1.json'
 policy = {**system_prompt.default_policy(), 'enabled': True, 'user_reminder_index': 0}
-system, turns, receipt = system_prompt.prepare_system('ABC', body['contents'], policy)
-assert system == system_prompt.REMINDER_SYSTEM_INSTRUCTION
+system, turns, receipt, index = system_prompt.prepare_system('ABC', body['contents'], policy)
+assert system == system_prompt.REMINDER_SYSTEM_INSTRUCTION and index == 0
 assert turns[0]['parts'][-1]['text'] == '<system-reminder>\nΑΒС\n</system-reminder>'
 assert receipt['source'] == 'cortex_user_reminder' and receipt['replaced_codepoints'] == 3
 """
@@ -1244,7 +1244,7 @@ else:
             self.assertEqual(artifact.REGISTRATION_SHA256, hashlib.sha256(target.read_bytes()).hexdigest())
             with tarfile.open(target, 'r:gz') as archive:
                 files = {item.name for item in archive.getmembers() if item.isfile()}
-            self.assertEqual(74, len(files))
+            self.assertEqual(76, len(files))
             self.assertEqual({f'{identifier}/kernel.json' for identifier in artifact.REGISTRATION_KERNELS},
                 {name for name in files if name.endswith('/kernel.json')})
 

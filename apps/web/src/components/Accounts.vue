@@ -9,7 +9,7 @@ import ExecutionNodeBadge from './runtime/ExecutionNodeBadge.vue';
 import { tuiV2UnavailableLabel } from './runtime/environmentLabels';
 import PlatformBadge from './PlatformBadge.vue';
 import { nodeApi, type AccountNodeAssignment, type AccountNodeSummary } from './runtime/nodeApi';
-import { api, type ProxyRoute, type Account, type AgyKernelIdentity, type AgyKernelPreset, type AgyKernelView, type RequestBackend, type OAuthExchangeResult, type UsageWindow, type RuntimeEnvironmentSummary, type OverallWorkStatus } from '../api';
+import { api, type ProxyRoute, type Account, type AgyProgressPrompt, type AgyKernelIdentity, type AgyKernelPreset, type AgyKernelView, type RequestBackend, type OAuthExchangeResult, type UsageWindow, type RuntimeEnvironmentSummary, type OverallWorkStatus } from '../api';
 import AgyAccountUsage from './AgyAccountUsage.vue';
 import UsageWindowStats from './UsageWindowStats.vue';
 import SchedulingDetails from './SchedulingDetails.vue';
@@ -359,6 +359,7 @@ const backendSaveIssue = ref<{ otherSaved: boolean; detail: string } | null>(nul
 const form = ref({
   platform: 'claude_code',
   agy_system_prompt_homoglyph_enabled: false,
+  agy_progress_prompt: 'off' as AgyProgressPrompt,
   client_system_prompt_policy: 'replace',
   agy_gif_frames_enabled: false,
   agy_disable_safety_filtering: false,
@@ -397,6 +398,7 @@ function selectAccountPlatform(value:string): void {
   form.value.request_backend='native293';
   form.value.setup_token=''; form.value.access_token=''; form.value.refresh_token=''; form.value.expires_at='';
   form.value.agy_system_prompt_homoglyph_enabled=false;
+  form.value.agy_progress_prompt='off';
   form.value.client_system_prompt_policy=value==='antigravity'?'independent':'replace';
   form.value.agy_gif_frames_enabled=false;
   form.value.agy_disable_safety_filtering=false;
@@ -639,6 +641,7 @@ function openCreate() {
   form.value = {
     platform: 'claude_code',
     agy_system_prompt_homoglyph_enabled: false,
+    agy_progress_prompt: 'off',
     client_system_prompt_policy: 'replace',
     agy_gif_frames_enabled: false,
     agy_disable_safety_filtering: false,
@@ -691,6 +694,7 @@ function openEdit(a: Account) {
   form.value = {
     platform: a.platform ?? 'claude_code',
     agy_system_prompt_homoglyph_enabled: a.agy_system_prompt_homoglyph_enabled ?? false,
+    agy_progress_prompt: a.agy_progress_prompt ?? 'off',
     client_system_prompt_policy: a.client_system_prompt_policy
       ?? (a.platform === 'antigravity' ? (a.agy_system_prompt_as_user_reminder ? 'user_reminder' : 'independent')
         : a.request_backend === 'tui_v2' ? 'append' : 'replace'),
@@ -744,6 +748,16 @@ const backendOptions = computed(() => {
 });
 
 const systemPromptBackend = computed(() => editing.value?.request_backend ?? form.value.request_backend);
+const agyProgressPromptPositions = [
+  {value: 'system', label: '追加到系统提示词'},
+  {value: 'user_reminder', label: '追加到用户提醒'},
+];
+
+/** 保存表单选中的进度提示位置。@param value 选中的位置。@return 无。 */
+function selectAgyProgressPromptPosition(value: string): void {
+  if (value === 'system' || value === 'user_reminder') form.value.agy_progress_prompt = value;
+}
+
 const ignoreSystemPromptOption = { value: 'ignore', label: '忽略客户端系统提示词' };
 
 /** 显示账号实际使用的转发方式。@param backend 持久值。@return 中文标签。 */
@@ -766,6 +780,12 @@ async function reloadBackend(keepDraft = backendSaveIssue.value !== null): Promi
     const selected = fresh.request_backend_pending ?? fresh.request_backend ?? 'native293';
     if (!keepDraft) form.value.request_backend = selected;
     editBaseline.value.request_backend = selected;
+    if (fresh.agy_progress_prompt !== undefined) {
+      if (form.value.agy_progress_prompt === editBaseline.value.agy_progress_prompt) {
+        form.value.agy_progress_prompt = fresh.agy_progress_prompt;
+      }
+      editBaseline.value.agy_progress_prompt = fresh.agy_progress_prompt;
+    }
     if (fresh.client_system_prompt_policy !== undefined) {
       if (fresh.request_backend !== current.request_backend
         || form.value.client_system_prompt_policy === editBaseline.value.client_system_prompt_policy) {
@@ -831,7 +851,7 @@ function usageLimitInput(value: unknown, label: string): number {
   return number;
 }
 
-const agyFormKeys = ['platform','agy_system_prompt_homoglyph_enabled','client_system_prompt_policy','agy_gif_frames_enabled','agy_disable_safety_filtering','name','email','auth_type','access_token','refresh_token','expires_at','proxy_url','proxy_id','proxy_revision','concurrency','priority','rpm_limit'];
+const agyFormKeys = ['platform','agy_system_prompt_homoglyph_enabled','agy_progress_prompt','client_system_prompt_policy','agy_gif_frames_enabled','agy_disable_safety_filtering','name','email','auth_type','access_token','refresh_token','expires_at','proxy_url','proxy_id','proxy_revision','concurrency','priority','rpm_limit'];
 
 /** 保存账号（新建或更新）。@return 保存完成后的空结果。 */
 async function save() {
@@ -971,6 +991,7 @@ async function save() {
         upstream_session_refresh_policy: form.value.upstream_session_refresh_policy,
       };
       payload.client_system_prompt_policy = form.value.client_system_prompt_policy;
+      if (isAgyForm.value) payload.agy_progress_prompt = form.value.agy_progress_prompt;
       if (expiresAt) payload.expires_at = Number(expiresAt);
       applyProxyChoice(payload);
       if (isAgyForm.value) for (const key of Object.keys(payload)) if (!agyFormKeys.includes(key)) delete payload[key];
@@ -1551,6 +1572,7 @@ function applyOAuthResult() {
   form.value = {
     platform: oauthPlatform.value,
     agy_system_prompt_homoglyph_enabled: false,
+    agy_progress_prompt: 'off',
     client_system_prompt_policy: oauthPlatform.value === 'antigravity' ? 'independent' : 'replace',
     agy_gif_frames_enabled: false,
     agy_disable_safety_filtering: false,
@@ -1896,6 +1918,15 @@ async function copyText(text: string) {
             ]" />
             <p v-if="form.client_system_prompt_policy === 'ignore'" class="form-help">Messages 和 Gemini 原生请求均使用原生默认指令和身份。用户消息、工具及回执照常发送。</p>
             <p v-else class="form-help">Messages 和 Gemini 原生请求都支持用户提醒。选择后，非空系统词附在首条合适且无工具结果的用户消息中。</p>
+            <Checkbox :model-value="form.agy_progress_prompt !== 'off'"
+              @update:model-value="enabled => form.agy_progress_prompt = enabled ? 'user_reminder' : 'off'" class="account-check">
+              <strong>进度提示</strong><small>提示模型在执行多步任务或调用工具时简短反馈进度。</small>
+            </Checkbox>
+            <template v-if="form.agy_progress_prompt !== 'off'">
+              <ChoiceSelect :model-value="form.agy_progress_prompt" label="进度提示位置"
+                :options="agyProgressPromptPositions" @update:model-value="selectAgyProgressPromptPosition" />
+              <p class="form-help">在支持此设置的内核上，新会话使用保存后的位置。使用原生默认系统词时，选择「追加到用户提醒」应用进度提示。</p>
+            </template>
             <Checkbox v-model="form.agy_gif_frames_enabled" class="account-check"><strong>GIF 抽帧兼容</strong><small>开启后每张 GIF 最多抽取 8 帧 PNG。</small></Checkbox>
             <Checkbox v-model="form.agy_disable_safety_filtering" class="account-check"><strong>使用 AGY 原生安全开关</strong><small>启用 disableSafetyFiltering，由 AGY 生成安全字段。客户端逐类阈值在关闭时应用。</small></Checkbox>
             <div class="account-edit-grid three"><NumberInput v-model="numberDrafts.concurrency" label="并发上限" :min="1" required /><NumberInput v-model="numberDrafts.rpm_limit" label="RPM 上限" :min="0" required /><NumberInput v-model="numberDrafts.priority" label="调度优先级" :min="1" required /></div>

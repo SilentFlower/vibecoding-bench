@@ -73,12 +73,15 @@ export interface OverallWorkStatus {
 
 export type RequestBackend = 'legacy' | 'native293' | 'tui_v2'
 export type ClientSystemPromptPolicy = 'append' | 'replace' | 'independent' | 'user_reminder' | 'ignore'
+/** AGY 账号的进度提示位置，off 表示关闭。 */
+export type AgyProgressPrompt = 'off' | 'system' | 'user_reminder'
 
 export interface Account {
   id: number
   platform?: string
   agy_system_prompt_homoglyph_enabled?: boolean
   agy_system_prompt_as_user_reminder?: boolean
+  agy_progress_prompt?: AgyProgressPrompt
   client_system_prompt_policy?: ClientSystemPromptPolicy
   agy_gif_frames_enabled?: boolean
   agy_disable_safety_filtering?: boolean
@@ -648,7 +651,8 @@ export interface DiagnosticContext {
   response_headers_source?: string | null
   usage?: { source: string; usage_metadata: unknown; total_tokens: number | null; thoughts_tokens: number | null; complete: boolean } | null
   system_prompt_policy?: { enabled: boolean; rule_version: string; rule_sha256: string | null; source: string | null;
-    changed: boolean | null; replaced_codepoints: number | null; system_codepoints: number | null } | null
+    changed: boolean | null; replaced_codepoints: number | null; system_codepoints: number | null
+    progress_prompt?: AgyProgressPrompt; progress_prompt_applied?: AgyProgressPrompt } | null
   tool_turn?: { continuation_of_request_id: string | null; previous_attempt_id: string | null; state: string;
     observed_at: string; call_hashes: string[] } | null
 }

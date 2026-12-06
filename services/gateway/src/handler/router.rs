@@ -30,10 +30,11 @@ use crate::config::Config;
 use crate::error::AppError;
 use crate::middleware::auth::{admin_auth, extract_key};
 use crate::model::account::{
-    Account, AccountAuthType, AccountStatus, CanonicalEnvData, CanonicalProcessData,
-    CanonicalPromptEnvData, CliProcessImport, DEFAULT_UPSTREAM_SESSION_POOL_SIZE,
-    DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY, DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
-    OAuthCredentialImport, TuiCliVersion, TuiSystemPromptPolicy,
+    Account, AccountAuthType, AccountStatus, AgyProgressPrompt, CanonicalEnvData,
+    CanonicalProcessData, CanonicalPromptEnvData, CliProcessImport,
+    DEFAULT_UPSTREAM_SESSION_POOL_SIZE, DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY,
+    DEFAULT_UPSTREAM_SESSION_TTL_MINUTES, OAuthCredentialImport, TuiCliVersion,
+    TuiSystemPromptPolicy,
 };
 use crate::model::api_token::{self, ApiToken};
 use crate::model::credential_ownership::CredentialOwnershipInput;
@@ -698,6 +699,9 @@ fn account_api_value(account: &Account) -> Value {
         };
         value["client_system_prompt_policy"] = json!(policy);
     } else if account.is_claude_code() {
+        if let Some(row) = value.as_object_mut() {
+            row.remove("agy_progress_prompt");
+        }
         crate::service::tui_backend::append_v1_system_prompt(
             &mut value,
             account,
@@ -713,6 +717,7 @@ struct CreateAccountRequest {
     platform: Option<String>,
     agy_system_prompt_homoglyph_enabled: Option<bool>,
     agy_system_prompt_as_user_reminder: Option<bool>,
+    agy_progress_prompt: Option<AgyProgressPrompt>,
     client_system_prompt_policy: Option<ClientSystemPromptPolicy>,
     agy_gif_frames_enabled: Option<bool>,
     agy_disable_safety_filtering: Option<bool>,
@@ -1286,6 +1291,9 @@ async fn create_account(
     if platform == "claude_code" && req.agy_system_prompt_homoglyph_enabled == Some(true) {
         return Err(AppError::BadRequest("同形体开关仅适用于 AGY 账号".into()));
     }
+    if platform != "antigravity" && req.agy_progress_prompt.is_some() {
+        return Err(AppError::BadRequest("进度提示仅适用于 AGY 账号".into()));
+    }
     if platform != "antigravity" && req.agy_system_prompt_as_user_reminder == Some(true) {
         return Err(AppError::BadRequest(
             "提示词位置试验仅适用于 AGY 账号".into(),
@@ -1369,6 +1377,7 @@ async fn create_account(
             .agy_system_prompt_homoglyph_enabled
             .unwrap_or(false),
         agy_system_prompt_as_user_reminder: agy_user_reminder,
+        agy_progress_prompt: req.agy_progress_prompt.unwrap_or_default(),
         ignore_client_system_prompt: matches!(policy, Some(ClientSystemPromptPolicy::Ignore)),
         native_system_prompt_as_user_reminder: backend == "native293"
             && matches!(policy, Some(ClientSystemPromptPolicy::UserReminder)),
@@ -1785,6 +1794,9 @@ async fn update_account(
     }
     if updates.get("agy_disable_safety_filtering").is_some() {
         return Err(AppError::BadRequest("原生安全开关仅适用于 AGY 账号".into()));
+    }
+    if updates.get("agy_progress_prompt").is_some() {
+        return Err(AppError::BadRequest("进度提示仅适用于 AGY 账号".into()));
     }
     if updates.get("agy_system_prompt_as_user_reminder").is_some() {
         return Err(AppError::BadRequest(

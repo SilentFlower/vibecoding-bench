@@ -183,6 +183,37 @@ impl From<String> for AccountAuthType {
     }
 }
 
+/// AGY 账号独立的进度提示落点。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgyProgressPrompt {
+    #[default]
+    Off,
+    System,
+    UserReminder,
+}
+
+impl AgyProgressPrompt {
+    /// 读取账号持久层的提示位置。@param value 已保存的值。@return 位置枚举。
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "off" => Some(Self::Off),
+            "system" => Some(Self::System),
+            "user_reminder" => Some(Self::UserReminder),
+            _ => None,
+        }
+    }
+
+    /// 返回持久层和私有回执共用的线协议值。@return 固定位置。
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::System => "system",
+            Self::UserReminder => "user_reminder",
+        }
+    }
+}
+
 /// 网关账号的身份、运行配置、凭据和最近观测用量。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
@@ -196,6 +227,9 @@ pub struct Account {
     /// AGY Messages 提示词位置试验，缺省关闭。
     #[serde(default)]
     pub agy_system_prompt_as_user_reminder: bool,
+    /// 账号的进度提示位置，缺省关闭。
+    #[serde(default)]
+    pub agy_progress_prompt: AgyProgressPrompt,
     /// 账号级覆盖：让当前内核生成默认系统提示词。
     #[serde(default, skip_serializing)]
     pub ignore_client_system_prompt: bool,

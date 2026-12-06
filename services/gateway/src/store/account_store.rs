@@ -7,7 +7,7 @@ use sqlx::{AnyPool, Arguments};
 
 use crate::error::AppError;
 use crate::model::account::{
-    Account, AccountStatus, DEFAULT_UPSTREAM_SESSION_POOL_SIZE,
+    Account, AccountStatus, AgyProgressPrompt, DEFAULT_UPSTREAM_SESSION_POOL_SIZE,
     DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY, DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
     OAuthCredentialImport, TuiSystemPromptPolicy,
 };
@@ -378,6 +378,11 @@ impl AccountStore {
                 .try_get::<i32, _>("agy_system_prompt_as_user_reminder")
                 .unwrap_or(0)
                 != 0,
+            agy_progress_prompt: row
+                .try_get::<String, _>("agy_progress_prompt")
+                .ok()
+                .and_then(|value| AgyProgressPrompt::parse(&value))
+                .unwrap_or_default(),
             ignore_client_system_prompt: row
                 .try_get::<i32, _>("ignore_client_system_prompt")
                 .unwrap_or(0)
@@ -524,8 +529,8 @@ impl AccountStore {
                 account_uuid, organization_uuid, subscription_type,
                 concurrency, priority, rpm_limit, auto_poll_usage,
                 allow_fast_mode, upstream_session_pool_enabled, upstream_session_pool_size, upstream_session_ttl_minutes,
-                upstream_session_refresh_policy, five_hour_usage_limit_percent, seven_day_usage_limit_percent, rate_limit_tier, request_backend, platform, agy_system_prompt_homoglyph_enabled, agy_gif_frames_enabled, agy_disable_safety_filtering, agy_system_prompt_as_user_reminder, ignore_client_system_prompt, tui_cli_version, native_system_prompt_as_user_reminder)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,{},{},{},$12,{},{},{},$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39)
+                upstream_session_refresh_policy, five_hour_usage_limit_percent, seven_day_usage_limit_percent, rate_limit_tier, request_backend, platform, agy_system_prompt_homoglyph_enabled, agy_gif_frames_enabled, agy_disable_safety_filtering, agy_system_prompt_as_user_reminder, ignore_client_system_prompt, tui_cli_version, native_system_prompt_as_user_reminder, agy_progress_prompt)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,{},{},{},$12,{},{},{},$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40)
             RETURNING id, CAST(created_at AS TEXT) AS created_at, CAST(updated_at AS TEXT) AS updated_at"#,
             self.ts(9),
             self.ts(10),
@@ -577,6 +582,7 @@ impl AccountStore {
             .bind(i32::from(a.ignore_client_system_prompt))
             .bind(a.tui_cli_version.as_str())
             .bind(i32::from(a.native_system_prompt_as_user_reminder))
+            .bind(a.agy_progress_prompt.as_str())
             .fetch_all(&mut *transaction)
             .await?;
         let row = rows.first().ok_or(AppError::NotFound)?;
@@ -715,6 +721,7 @@ impl AccountStore {
         for field in fields {
             let text = match *field {
                 "name" => Some(Some(account.name.clone())),
+                "agy_progress_prompt" => Some(Some(account.agy_progress_prompt.as_str().into())),
                 "proxy_url" => Some(Some(account.proxy_url.clone())),
                 "request_backend" => Some(Some(account.request_backend.clone())),
                 "tui_cli_version" => Some(Some(account.tui_cli_version.as_str().into())),
@@ -1463,7 +1470,7 @@ impl AccountStore {
 }
 
 // 将原生 JSON/时间列统一投影为文本，避免 SQLx Any 无法解码 PostgreSQL 类型。
-const ACCOUNT_COLS: &str = r#"id, platform, agy_system_prompt_homoglyph_enabled, agy_system_prompt_as_user_reminder, ignore_client_system_prompt, native_system_prompt_as_user_reminder, tui_cli_version, tui_system_prompt_policy, agy_gif_frames_enabled, agy_disable_safety_filtering, name, email, status, token, auth_type, access_token, refresh_token,
+const ACCOUNT_COLS: &str = r#"id, platform, agy_system_prompt_homoglyph_enabled, agy_system_prompt_as_user_reminder, agy_progress_prompt, ignore_client_system_prompt, native_system_prompt_as_user_reminder, tui_cli_version, tui_system_prompt_policy, agy_gif_frames_enabled, agy_disable_safety_filtering, name, email, status, token, auth_type, access_token, refresh_token,
     CAST(oauth_expires_at AS TEXT) AS oauth_expires_at,
     CAST(oauth_refreshed_at AS TEXT) AS oauth_refreshed_at, auth_error, proxy_url, device_id,
     CAST(canonical_env AS TEXT) AS canonical_env,

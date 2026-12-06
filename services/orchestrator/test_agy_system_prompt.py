@@ -5,9 +5,10 @@ import unittest
 
 from agy_runtime.contract import InputError
 from agy_runtime.gemini_contract import decode_request
+from agy_runtime.progress_prompt import PROGRESS_INSTRUCTION
 from agy_runtime.system_prompt import (
     POLICY_SOURCE, REMINDER_SYSTEM_INSTRUCTION, RULE_VERSION, USER_REMINDER_SOURCE,
-    decode_policy, default_policy, transform_system,
+    decode_policy, default_policy, prepare_system, transform_system,
 )
 
 
@@ -65,6 +66,43 @@ class AgySystemPromptTests(unittest.TestCase):
         report = json.dumps(after['system_prompt_policy'])
         self.assertNotIn('ABC system', report)
         self.assertNotIn('ABC-id', report)
+
+    def test_progress_prompt_is_independent_of_client_system_policy(self):
+        """核对独立开关、真实落点和工具结果边界。@return 无。"""
+        contents = [
+            {'role': 'user', 'parts': [{'text': ' '}]},
+            {'role': 'user', 'parts': [{'functionResponse': {'name': 'fixture'}}, {'text': '结果备注'}]},
+            {'parts': [{'text': '用户问题'}]},
+        ]
+        original = copy.deepcopy(contents)
+        policy = {**self.enabled, 'use_native_defaults': True, 'progress_prompt': 'user_reminder'}
+        system, projected, report, index = prepare_system('', contents, policy)
+        self.assertEqual(system, '')
+        self.assertEqual(contents, original)
+        self.assertEqual(projected[:2], original[:2])
+        self.assertEqual(index, 2)
+        self.assertEqual(projected[2]['parts'][-1]['text'], f'<system-reminder>\n{PROGRESS_INSTRUCTION}\n</system-reminder>')
+        self.assertEqual(report['source'], 'cortex_native_default')
+        self.assertEqual(report['progress_prompt_applied'], 'user_reminder')
+        self.assertEqual(report['system_codepoints'], 0)
+
+        system, projected, report, index = prepare_system('', contents, {**policy, 'progress_prompt': 'system'})
+        self.assertEqual((system, projected, index), ('', contents, None))
+        self.assertEqual(report['progress_prompt_applied'], 'off')
+
+        policy = {**self.enabled, 'progress_prompt': 'system'}
+        system, projected, report, index = prepare_system('ABC', contents, policy)
+        self.assertEqual(system, f'ΑΒС\n\n{PROGRESS_INSTRUCTION}')
+        self.assertEqual(report['progress_prompt_applied'], 'system')
+        self.assertEqual((projected, index), (contents, None))
+
+        policy.update(progress_prompt='off', user_reminder_index=2)
+        system, projected, report, index = prepare_system('ABC', contents, policy)
+        self.assertEqual(system, "Use the provided context to answer the user's request.")
+        self.assertEqual(projected[index]['parts'][-1]['text'], '<system-reminder>\nΑΒС\n</system-reminder>')
+        self.assertEqual(report['progress_prompt_applied'], 'off')
+        with self.assertRaisesRegex(InputError, 'invalid_system_prompt_policy'):
+            decode_policy({**policy, 'progress_prompt': 'other'})
 
     def test_reminder_and_homoglyph_policies_compose_before_native_history(self):
         """核对四种组合、原始历史、工具和回执来源。@return 无。"""

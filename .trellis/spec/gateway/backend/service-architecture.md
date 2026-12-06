@@ -2239,29 +2239,34 @@ transport.submit(prepared, body, ttfb_timeout).await
 
 ### 1. Scope / Trigger
 
-- 修改 AGY 账号的 Messages 或 Gemini 系统提示词位置、同形体组合、私有策略或相应采集来源时适用。独立系统段沿[同形体合同](../../orchestrator/backend/account-runtime-v3.md#scenario-agy账号系统文本同形体策略)。
+- 修改 AGY 账号的 Messages 或 Gemini 系统提示词位置、进度提示、同形体组合、私有策略或相应采集来源时适用。独立系统段沿[同形体合同](../../orchestrator/backend/account-runtime-v3.md#scenario-agy账号系统文本同形体策略)。
 
 ### 2. Signatures
 
 - `POST /admin/accounts`、`PUT /admin/accounts/{id}`、账号详情和列表使用 `client_system_prompt_policy`。AGY 的值为 `independent`、`user_reminder` 或 `ignore`。兼容旧管理字段 `agy_system_prompt_as_user_reminder: boolean`。同次保存同时传两个字段时，显式动作优先。第 10 版列的 0 对应独立系统段，1 对应用户提醒。忽略覆盖由第 18 版列独立保存。
+- AGY 账号创建、局部更新及回读使用独立字段 `agy_progress_prompt`，取值为 `off`、`system` 或 `user_reminder`。创建缺省为 `off`，局部更新省略时保留已存选择。
 - AGY 1.5.9 在省略客户端指令或选择 `ignore` 时由原生运行时生成默认 CLI 提示段，按本次运行填充环境信息。工具声明沿用调用方工具；同形体设置只处理调用方提交的系统文本。
 - `AgySubmission.system_prompt_policy` 的 `schema_version=1` 增加可选 `user_reminder_index`，为 `contents` 的非负下标。启用同形体仍由 `enabled` 表示。原生回执沿现有字段，用户提醒落点使用 `source="cortex_user_reminder"`。
+- 私有绑定中的 `agy_progress_prompt_protocol=1` 表示发送镜像及已选内核支持可选字段 `system_prompt_policy.progress_prompt`。回执以 `progress_prompt` 记录请求选择，以 `progress_prompt_applied` 记录实际位置。两个字段使用相同枚举。
 
 ### 3. Contracts
 
 - 账号管理页提供一个客户端系统提示词选择，默认独立系统段。同形体、GIF 和安全选项独立保存。网关按实际选中的 AGY 账号冻结设置。`POST /v1/messages` 和 Gemini 的 `generateContent`、`streamGenerateContent` 共用 `system_reminder_target`。非空系统文本选择首条有内容且无 `functionResponse` 的用户消息。Gemini 的默认用户角色只在私有发送副本的目标消息上补齐。策略索引由网关产生。
-- 原生入口以换行合并系统文本，先执行现有 `transform_system`，再按可选索引追加一个 `<system-reminder>` 文本块。此时独立系统段使用 `REMINDER_SYSTEM_INSTRUCTION`。字符映射只处理原系统文本。标签、固定英文指令和已有消息逐字保留。
+- 原生入口以换行合并系统文本，先执行现有 `transform_system`，再按可选索引追加一个 `<system-reminder>` 文本块。客户端系统词移入提醒后，基础系统段使用 `REMINDER_CONTEXT`。私有策略省略进度字段时，该动作沿用带进度指令的 `REMINDER_SYSTEM_INSTRUCTION`。字符映射只处理原系统文本。标签、固定英文指令和已有消息逐字保留。
+- `system` 将固定进度指令追加到自定义系统段。`user_reminder` 复用已有提醒位置，或选择首条含正文或媒体且无工具结果的用户消息。已有提醒合并成一个文本块。采用原生默认系统段时可以选择用户提醒。
+- SQLite 迁移 `gateway.agy-progress-prompt.23` 和 PostgreSQL 初始化增加同一枚举列。原 AGY 账号启用旧提醒且未开启忽略覆盖时迁移为 `system`，其余默认 `off`。重跑按已存在的列保留保存值。
 - V1、V2 的忽略策略适用于 Messages 和 Gemini。网关保留用于识别工具回执的原历史，实际发送副本移除 `systemInstruction` 及转换时合入对话的系统角色文本。V2 发送器从受信私有头 `x-v3-agy-native-defaults: 1` 恢复忽略标记。同形体关闭时仍保留版本 `1` 的策略信封，供监督器回报 `cortex_native_default`。忽略动作要求客户端系统文本及替换计数都为零，网关兼容旧适配器的空 `cortex_custom_system` 回执。
 - `REMINDER_SYSTEM_INSTRUCTION` 为 `Use the provided context to answer the user's request. When working on multi-step tasks or calling tools, briefly share your progress and explain what you are doing and why. For strict-format requests such as JSON-only output, or auxiliary tasks such as compaction, summaries, titles, and classification, return only the requested output.`
-- 领取和历史续轮依据投影前正文及原有工具签名、调用 ID 和结果定位。仍等待回填的 V2 `ToolTurn` 冻结实际派发策略。新生成采用当前账号值。同一 HTTP 的认证恢复复用冻结策略和发送投影。开启位置或同形体时，网关先核对实际落点和转换回执再交付源帧。
+- 领取和历史续轮依据投影前正文及原有工具签名、调用 ID 和结果定位。已建立的 V2 会话及待回填批次复用已冻结的进度模式。新会话读取当前账号选择。网关识别的压缩和 V2 识别的标题、建议等辅助请求使用关闭模式。同一 HTTP 的认证恢复复用冻结策略和发送投影。网关先核对策略回执再交付源帧。
 - 已绑定的 Gemini 会话请求提醒时，旧 V2 可能在注册前拒绝改变原 Agent 系统段。网关只采纳同账号、环境代次及尝试的 `agy_tui_system_prompt_session_changed`，并核对 V2 来源和适配摘要。该情况下可在原截止内向同绑定试用一次独立系统段，由原生端核对原摘要后接续。请求记录按成功尝试的实收回执标记 `cortex_custom_system`。
 
 ### 4. Validation & Error Matrix
 
 | 条件 | 结果 |
 | --- | --- |
-| 独立系统段且同形体关闭 | 私有信封省略策略扩展 |
+| 独立系统段、同形体关闭且绑定缺少进度提示能力 | 私有信封省略策略扩展 |
 | 系统文本为空或缺少普通用户内容 | 沿独立系统段，保留同形体开关语义 |
+| 进度提示选择系统段且采用原生默认系统词，或选择提醒且缺少合适用户消息 | 回执记录 `progress_prompt_applied=off` |
 | 当前账号不支持提交的动作，或更新字段类型无效 | 管理请求受控拒绝 |
 | 私有索引畸形、越界或指向工具结果 | 原生组装前拒绝 |
 | V2 发送器收到 `x-v3-agy-native-defaults: 1` | 沿原有私有信封提交原厂默认系统段，保留空系统词回执 |
@@ -2271,6 +2276,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 
 - 两项开启时，`system = "ABC system"` 在用户消息追加 `<system-reminder>\nΑΒС ѕуѕtеm\n</system-reminder>`，独立系统段留下中性指令。仅启用位置时，同一标签承载 `ABC system` 原文。
 - V2 工具等待期间关闭位置开关。原工具回填沿首轮实际策略，同一回填重读复用原终态。下一次新会话生成读取已关闭的账号值。
+- 使用原生默认系统词时，选择 `user_reminder` 可在首条合适的用户内容加入进度提示。误选 `system` 时实际落点为 `off`，切换到用户提醒后在新会话生效。
 - 已绑定的 Gemini V2 会话继续使用相同系统词时，可在核对原检查点后保留原 SID 和此前的独立系统段。系统词变化沿原生检查点内容校验返回错误，使用新会话标识提交明确的新请求。
 - 直接对整个用户消息执行同形体替换会改变原输入。配套实现先转换独立系统文本，再将结果作为新文本块追加。
 
@@ -2282,6 +2288,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 - `verify_agy_gemini.py` 覆盖两个账号的私有快照、首次冻结及认证恢复。Python 单测覆盖已存在提醒、工具历史、非法索引及快照读回。
 - `gemini_reminder_targets_content_and_normalizes_only_the_wire_copy` 验证默认角色、内容选择、工具混排及发送副本。隔离回环经固定 V1 和 V2 核对 Gemini 普通及流式出站，验收提醒恰好一次、同形体只处理系统词、V2 旧 SID 冷热续接每次只投递一次，以及原工具策略和回填重读。
 - 固定 V2 的隔离回环覆盖两个入口的普通及流式请求和同形体两种状态。`ignore` 时核对模型实收的原厂默认系统段、未进入实收正文的客户端系统词和零长度回执。工具等待期间修改账号设置后，原回填沿已冻结的策略交付一次。
+- `agy_progress_prompt_migration_keeps_legacy_reminders` 核对旧模式迁移与重跑。账号页和固定候选回环核对开关独立保存、两个实际落点、原生默认系统词、辅助请求及修改配置后的原 ID 回填。
 
 ## Scenario: 反重力工具续轮与开流失败边界
 
@@ -2295,6 +2302,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 - 内部传输绑定可携带 `agy_tool_continuation_mode` 与 `agy_tool_continuation_protocol`。包含历史的策略要求协议 `1`。`job_finalized.history_closed` 可包含 `{request_id,generation,request_seq}`，其中 `generation` 是原工作进程代次。
 - 回填重读诊断的 `replay_of_request_id` 关联原 HTTP 根。`replay_of_attempt_id` 关联已进入发送边界的尝试。`replay_submission_state` 取 `preparing`、`sending` 或 `model_observed`。历史记录可省略新增字段。
 - AGY TUI V2 的 `native_event.event` 可发送 `{"type":"tool_start","native_cascade_id":"<UUID>","worker_id":"<UUID>","call":{"id":"<原 ID>","name":"<公开工具名>"}}`。外层保留原环境、凭据代次、适配修订、账号与尝试标识。
+- AGY TUI V2 原 RPC 交付回填后，续答的 `native_event.event` 使用 `{"type":"tool_results_delivered","previous_request_id":"<原工具尝试 UUID>"}`，沿用同一受信私有信封。已保存可恢复历史的退出回执以 `job_finalized.tool_history_ready=true` 声明能力。
 
 ### 3. Contracts
 
@@ -2307,6 +2315,8 @@ transport.submit(prepared, body, ttfb_timeout).await
 - SQLite 的 gateway.agy-tool-receipts.11 和 PostgreSQL 初始化持久登记工具批次。记录正文、调用、签名和会话摘要，以及账号、尝试归属、阶段和恢复额度。正文和成功响应帧只走有界内存。重读权限仍按令牌、账号及会话核对。严格身份优先，省略 ID 时仅用唯一的前缀与参数别名。
 - 准备中的续轮使用进程内位置，同正文重读附着到该位置。选号冲突和准备取消同步释放该位置，并归还仍可用的旧快照。数据库在原生外发前比较原阶段及尝试所有者。首次历史在这一步才绑定选中的账号。选定 sender 的实际预算约束会话认领、RPM 等待和发送边界。
 - 已受理续轮保留实际 sender 生成截止，客户端断开后仍可读取原生成。成功帧在该截止回收，轻量回执有独立的工具等待窗口。只有实际 model_start 才标记 model_observed。失败后的请求不从头重放部分正文及用量。
+- V2 流式 Messages 核对工具结果送达事件的原工具尝试、当前续答尝试、账号、环境、凭据代次和适配修订。核验后内部作业继续使用已协商的生成截止，支持长预算时为 240 秒。公开首输出仍从请求开始计 120 秒。同令牌、会话和回填身份的重试订阅原作业及其有界响应缓存。
+- V2 到期后，未交付有效响应且未登记新工具批次时，凭原作业的匹配退出回执和 `tool_history_ready=true` 登记一次历史恢复。旧首输出截止后的取消和总生成到期各自核对终态。候选按完整工具历史摘要校验，已送达的结果从历史导入。
 - 同一账号、环境代次及实际尝试的可信 job_finalized 确认关闭后，暂时性失败、超时或取消可以原样历史恢复一次。维护取消适用同一证明。原工具结果只导入历史。明确未发送时恢复原阶段和额度。已登记的重复请求、送达未知以及不匹配的环境回执保留实际发送保护。原样重试及追加固定 Claude Code 断流提示的请求共用额度。实际派发时保留新请求中的提示。恢复会产生实际模型用量。
 - 活跃 Gemini Claim 接受合法回填的旧式占位签名，并用原生签名组装已核对的历史。Messages 和历史路径核对签名。恢复使用仍可用的受信快照或经过校验的客户端记录。可选恢复快照使用独立的 64 MiB 预算，最长保留到生成截止加 25 秒收口和 240 秒恢复窗口。待回填工具轮保持自己的预算。
 - 成功响应先发布完整终态，再写持久成功记录。写入异常进入诊断，进程内完整响应继续可重读。
@@ -2324,6 +2334,8 @@ transport.submit(prepared, body, ttfb_timeout).await
 | 已知在作业登记前拒绝 | 原失败原因，恢复此前回执阶段 |
 | 首块前缺少源终态，控制结果为 200 | 503，诊断保留实际控制 200 |
 | 首块前确认控制 HTTP 500 或源配额 429 | 保留实际错误状态 |
+| V2 已确认送达，公开等候首输出到 120 秒 | 公开返回 503。同批重试复用仍在执行的原作业 |
+| V2 内部生成到期，已送达回填仍在收口 | 返回可重试的 503。接到可信退出回执后按账本核对一次恢复 |
 | Messages 已交付正文后失败 | 保留原 HTTP 响应头，发送 SSE `error` |
 | 首工具开始后收到失配批次、原轮失败或异常终止 | 已开流时发送 SSE `error`，原尝试按失败收口。回填登记只接受核验后的批次 |
 
@@ -2332,6 +2344,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 - 正常领取优先收到匹配结果后直接收口。原轮先确认退出且未领取结果时，同一回填从历史生成一次。客户端在实际生成预算内可重读该成功响应。回执持久保留原状态及恢复额度。
 - 连接断开只表示传输状态未知。收到匹配的 `history_closed` 后才具备历史接续的退出依据。网关重启会丢失进程内的待续轮归属。
 - 并行两工具的首块已开始时，完成批次用原索引补 `input_json_delta` 和 `content_block_stop`，再依原序交付第二块。收到开始帧的客户端等待工具块结束后再提交结果。
+- 原作业在 120 秒时仍在生成，收到 503 后重发原会话的同批工具结果即可接回。修改工具结果会破坏回填身份并按失配拒绝。重试应携带原结果。
 
 ### 6. Tests Required
 
@@ -2339,6 +2352,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 - `usage_prefix_retains_http_error_until_the_first_deliverable_frame` 核对首帧之前的错误、开流后 SSE 终态和缓存用量保留。`history_closure_requires_the_original_worker_and_request` 核对回执归属和缺失证明。
 - `messages_tool_start_precedes_the_confirmed_batch` 核对首帧、合并前缀、原索引和其他响应格式。`messages_open_tool_requires_a_confirmed_batch` 核对已开始工具收到错误或提前结束时的 SSE 终态。
 - `verify_agy_native_loopback.py --tool-receipts` 以两笔重叠的原版调用验证 Scanner 帧归属，并重放一笔侧调用的空会话。核对真实 EOF 失败的 16 次重试、一次历史恢复、恢复用尽的 400、跨重启回执、维护收口恢复与成功记录存储异常。`--continuation-modes` 同时核对 Gemini Claim 占位签名。`--tool-deadlines` 核对长工具等待和已回收响应的 410。
+- `tui_tool_delivery_requires_the_original_environment_and_revision` 核对送达归属。`delivered_tool_replay_remains_retryable_during_expired_generation_settlement` 区分在收口的 503 与成功缓存过期的 410。固定 V2 回环跨过 120 秒验证同一作业重连，再以 240 秒对照验证退出证明、一次历史恢复、新工具及重复回填。
 
 ## Scenario: 工具进度的原生与本地响应
 

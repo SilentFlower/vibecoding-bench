@@ -309,21 +309,7 @@ class TuiSupervisor:
         if value.get('gif_frames') and tui_history.has_gif(body, messages=value['messages_history']):
             raise InputError('agy_tui_operation_unsupported', field='/body/contents')
         value['tool_definitions'] = interactive.tool_definitions(body)
-        value.update(agent_system='', agent_system_sha256=None, reminder=None, reminder_sha256=None, policy_report=None)
-        policy = value['system_prompt_policy']
-        reminder_index = policy.get('user_reminder_index')
-        if 'system_prompt_policy' in raw or 'systemInstruction' in body:
-            system = system_instruction(body)
-            agent_system, projected, report = prepare_system(system, body.get('contents'), policy)
-            if not system:
-                report['source'] = NATIVE_DEFAULT_SOURCE
-            value['agent_system'] = agent_system
-            value['agent_system_sha256'] = hashlib.sha256(agent_system.encode()).hexdigest() if agent_system else None
-            value['policy_report'] = report
-            if reminder_index is not None:
-                reminder = projected[reminder_index]['parts'][-1]['text']
-                value['reminder'] = reminder
-                value['reminder_sha256'] = hashlib.sha256(reminder.encode()).hexdigest()
+        value['has_system_policy'] = 'system_prompt_policy' in raw or 'systemInstruction' in body
         plain = {key: item for key, item in body.items() if key not in ('tools', 'toolConfig', 'systemInstruction')}
         requested_safety_settings = []
         if value.get('disable_safety_filtering') and 'safetySettings' in plain:
@@ -400,8 +386,12 @@ class TuiSupervisor:
             chosen = self._choose(checkpoint_scope, value['model'], value.get('prompt_sha256'))
             previous = chosen[0] or {}
             parked = previous.get('parked_tool')
-            if cold_receipt:
-                if not parked or (parked['credential_generation'] != generation
+            if cold_receipt and not parked:
+                # 已送达的工具结果只能从同一历史快照导入。核对后直接触发模型续答。
+                if previous.get('tool_recovery_key') != value['prompt_sha256']:
+                    raise InputError('gemini_pending_results_mismatch')
+            elif cold_receipt:
+                if (parked['credential_generation'] != generation
                         or parked['expires_at_ms'] <= time.time_ns() // 1_000_000
                         or ('tools' in body or 'toolConfig' in body)
                         and _digest(value['tool_definitions']) != _digest(parked['tool_definitions'])):
@@ -413,19 +403,29 @@ class TuiSupervisor:
                 value['tool_definitions'] = parked['tool_definitions']
             elif parked:
                 raise InputError('agy_tui_history_mismatch', field='/body/contents')
+            pinned_prompt = previous.get('phase') == 'ready' or 'stop_history_key' in previous or parked
+            mode = value['system_prompt_policy'].get('progress_prompt')
+            if auxiliary and mode is not None:
+                mode = 'off'
+            elif pinned_prompt:
+                # 原厂恢复会话时复用原提示。账号的新设置留给新会话，避免续问时误判系统段变化。
+                mode = previous.get('effective_progress_prompt')
+            self._project_system(value, mode)
+            reminder_index = value['reminder_index']
             if value['current_images'] and not getattr(chosen[3], 'CURRENT_IMAGES', False):
                 raise InputError('agy_tui_input_unsupported', field=f"/body/contents/{len(body['contents']) - 1}/parts")
             if (value['policy_report'] is not None or value.get('disable_safety_filtering')) and not getattr(
                     chosen[3], 'SYSTEM_PROMPT_POLICY', False):
                 raise InputError('agy_tui_system_prompt_unsupported')
             # 固定版恢复会话时使用档案中的原 Agent 正文，须在投递前核对实际能用的指令。
-            if (previous.get('phase') == 'ready' or 'stop_history_key' in previous or parked) and previous.get('agent_system_sha256') != value['agent_system_sha256']:
+            if pinned_prompt and previous.get('agent_system_sha256') != value['agent_system_sha256']:
                 raise InputError('agy_tui_system_prompt_session_changed')
             importing = bool(history) and previous.get('phase') != 'ready'
             if importing and not getattr(chosen[3], 'CLIENT_HISTORY', False):
                 raise InputError('agy_tui_external_history_unsupported')
             value['history_reminder'] = ''
-            applied_reminder = previous.get('reminder_sha256')
+            # 冷导入从公开历史重建，提醒需要写进新档案。
+            applied_reminder = None if importing else previous.get('reminder_sha256')
             if value['reminder'] is not None and value['reminder_sha256'] != applied_reminder:
                 if applied_reminder or reminder_index != len(body['contents']) - 1 and not importing:
                     raise InputError('agy_tui_system_reminder_history_mismatch')
@@ -452,6 +452,31 @@ class TuiSupervisor:
                 self.attached.discard(checkpoint_scope)
                 raise InputError('agy_tui_start_failed') from None
 
+    def _project_system(self, value, mode):
+        """生成本次原生提示。@param value 已验证的提交。@param mode 会话实际采用的位置。@return 无。"""
+        value.update(agent_system='', agent_system_sha256=None, reminder=None, reminder_sha256=None,
+                     reminder_index=None, policy_report=None, effective_progress_prompt=mode)
+        if not value['has_system_policy'] and mode is None:
+            return
+        body = value['body']
+        policy = dict(value['system_prompt_policy'])
+        requested = policy.pop('progress_prompt', None)
+        if mode is not None:
+            policy['progress_prompt'] = mode
+        system = system_instruction(body)
+        agent_system, projected, report, index = prepare_system(system, body.get('contents'), policy)
+        if not system:
+            report['source'] = NATIVE_DEFAULT_SOURCE
+        if requested is not None:
+            # 同时报告账号本次选择和已有会话实际应用的落点。
+            report['progress_prompt'] = requested
+            report.setdefault('progress_prompt_applied', 'system' if index is not None else 'off')
+        value.update(agent_system=agent_system, policy_report=report, reminder_index=index,
+                     agent_system_sha256=hashlib.sha256(agent_system.encode()).hexdigest() if agent_system else None)
+        if index is not None:
+            reminder = projected[index]['parts'][-1]['text']
+            value.update(reminder=reminder, reminder_sha256=hashlib.sha256(reminder.encode()).hexdigest())
+
     def _attach(self, previous, value, until, scope, revision):
         original = self.jobs.get(previous) if isinstance(previous, str) else None
         if (not original or not original.calls or not original.receipt or original.following
@@ -463,6 +488,7 @@ class TuiSupervisor:
             raise InputError('tool_continuation_identity')
         if ('tools' in value['body'] or 'toolConfig' in value['body']) and value['tool_definitions'] != original.value['tool_definitions']:
             raise InputError('gemini_pending_results_mismatch')
+        self._project_system(value, original.value['effective_progress_prompt'])
         if (any(value[key] != original.value[key] for key in ('agent_system', 'reminder'))
                 or value['system_prompt_policy'].get('user_reminder_index')
                 != original.value['system_prompt_policy'].get('user_reminder_index')):
@@ -632,7 +658,7 @@ class TuiSupervisor:
                 self.condition.wait(1)
 
     def _turn(self, folder, scoped, image, value, prompt, history, until, cancelled, chosen, actor, project, project_tool,
-              follow, retire, projected, accept_policy):
+              follow, delivered, retire, projected, accept_policy):
         previous, kernel, _, module, required_actor = chosen
         ready = previous if previous and previous['phase'] == 'ready' else None
         if ready and value['current_images'] and ready.get('history_key'):
@@ -707,7 +733,7 @@ class TuiSupervisor:
                 try:
                     answer = actor.resume_tools(results, until, cancelled,
                                                 project=project if current['tui_projection'] else None,
-                                                on_delivered=lambda: retire('completed'), **tool_projection(current))
+                                                on_delivered=delivered, **tool_projection(current))
                 except Exception:
                     retire('cancelled' if cancelled.is_set() else 'error')
                     raise
@@ -720,7 +746,8 @@ class TuiSupervisor:
                 # 历史段先落盘。小检查点原子引用完整数据，磁盘 I/O 不占据其他会话的调度锁。
                 public = _save_visible_history(folder, previous, value['body']['contents'], contents, last)
                 checkpoint = {'model':value['model'], 'kernel':kernel, 'visible_history':public,
-                              'agent_system_sha256':value['agent_system_sha256'], 'reminder_sha256':value['applied_reminder']}
+                              'agent_system_sha256':value['agent_system_sha256'], 'reminder_sha256':value['applied_reminder'],
+                              'effective_progress_prompt': value['effective_progress_prompt']}
                 if hits:
                     if actor:
                         actor.close()
@@ -748,7 +775,8 @@ class TuiSupervisor:
             # 只有进程和信箱真正退出后才确认停放。入站前缀和调用身份足以验证日后的原批次。
             atomic_json(state, {'phase': 'empty', 'model': value['model'], 'kernel': kernel,
                 'workspace': uuid4().hex, 'parked_tool': parked.args[0],
-                'agent_system_sha256': value['agent_system_sha256'], 'reminder_sha256': value['applied_reminder']})
+                'agent_system_sha256': value['agent_system_sha256'], 'reminder_sha256': value['applied_reminder'],
+                'effective_progress_prompt': value['effective_progress_prompt']})
             raise
         except Exception as error:
             if (scoped and ready and current is value and not waiting_tools and may_have_submitted and cancelled.is_set()
@@ -788,11 +816,20 @@ class TuiSupervisor:
                     prefix = visible['key']
                 unresolved = private_dir(folder / 'unresolved') / (value['prompt_sha256'] + '.json')
                 atomic_json(unresolved, {'request_id': value['request_id']})
-                atomic_json(state, {'phase': 'empty', 'model': value['model'], 'kernel': kernel,
+                checkpoint = {'phase': 'empty', 'model': value['model'], 'kernel': kernel,
                     'workspace': UUID(value['request_id']).hex, 'stop_history_key': prefix,
                     'visible_history': visible,
                     'agent_system_sha256': (previous or value).get('agent_system_sha256'),
-                    'reminder_sha256': prior.get('reminder_sha256')})
+                    'effective_progress_prompt': value['effective_progress_prompt'],
+                    'reminder_sha256': prior.get('reminder_sha256')}
+                deadline_exceeded = isinstance(error, InputError) and str(error) == 'request_deadline_exceeded'
+                recoverable = (current is not value and current.get('tool_results_delivered')
+                               and (cancelled.is_set() or deadline_exceeded))
+                if recoverable:
+                    checkpoint['tool_recovery_key'] = prefix
+                atomic_json(state, checkpoint)
+                if recoverable:
+                    current['tool_history_ready'] = True
             raise
         return answer, actor, None
 
@@ -949,6 +986,14 @@ class TuiSupervisor:
                 report_capture()
                 return value, original.until, results
 
+        def delivered():
+            # 原 RPC 已取走整批结果。跟随轮可以按原生成截止运行，公开连接可独立超时。
+            value['tool_results_delivered'] = True
+            self.emit('native_event', request_id, adapter_revision=revision, credential_generation=generation,
+                      event={'type': 'tool_results_delivered', 'previous_request_id': retiring.value['request_id'],
+                             **observed})
+            retire('completed')
+
         def project(session, worker_id, text):
             if cancelled.is_set():
                 raise InputError('request_cancelled')
@@ -1040,11 +1085,11 @@ class TuiSupervisor:
                 report_capture()
                 if scope:
                     answer, actor, interruption = self._turn(private_dir(self.sessions / scope), True, image, value, prompt, history,
-                        until, cancelled, chosen, actor, project, project_tool, follow, retire, projected, accept_policy)
+                        until, cancelled, chosen, actor, project, project_tool, follow, delivered, retire, projected, accept_policy)
                 else:
                     with tempfile.TemporaryDirectory(prefix='agy-tui-', dir=self.root) as directory:
                         answer, actor, interruption = self._turn(Path(directory), False, image, value, prompt, history,
-                            until, cancelled, chosen, None, project, project_tool, follow, retire, projected, accept_policy)
+                            until, cancelled, chosen, None, project, project_tool, follow, delivered, retire, projected, accept_policy)
                         # 让原进程先停止写档，再回收其临时目录。
                         if actor:
                             actor.close()
@@ -1109,7 +1154,10 @@ class TuiSupervisor:
                     terminal_event('rejected', request_id, code=str(local_rejection),
                                    **tui_rejections.public_fields(local_rejection))
                 else:
-                    terminal_event('job_finalized', request_id, status=status, **(parked_proof or {}))
+                    proof = parked_proof or {}
+                    if status in ('cancelled', 'error') and value.get('tool_history_ready'):
+                        proof = {'tool_history_ready': True, 'credential_generation': generation}
+                    terminal_event('job_finalized', request_id, status=status, **proof)
             if local_rejection:
                 self._record_rejection(value, local_rejection)
 

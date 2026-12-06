@@ -373,6 +373,8 @@ struct RuntimeBinding {
     #[serde(default)]
     agy_generation_seconds: u64,
     #[serde(default)]
+    agy_progress_prompt_protocol: u32,
+    #[serde(default)]
     agy_request_backend: Option<String>,
     #[serde(default)]
     tui_predecessors: Vec<TuiBindingProof>,
@@ -672,6 +674,7 @@ pub struct PreparedTransport {
     tool_continuation_mode: AgyToolContinuationMode,
     long_agy_generation: bool,
     agy_tui: bool,
+    agy_progress_prompt: bool,
     tui_predecessors: Vec<TuiBindingProof>,
     tui_oauth_profile: Option<Map<String, Value>>,
 }
@@ -680,6 +683,11 @@ impl PreparedTransport {
     /// 返回编排器为本次派发确认的交互内核身份。@return 是否使用 AGY V2。
     pub(super) fn is_agy_tui(&self) -> bool {
         self.agy_tui
+    }
+
+    /// 核对发送器与当前内核是否共同支持进度提示。@return 已核验能力。
+    pub(super) fn supports_agy_progress_prompt(&self) -> bool {
+        self.agy_progress_prompt
     }
 
     /// 读取发送器和已选内核共同支持的生成预算。@return 原生生成时长。
@@ -714,6 +722,7 @@ impl PreparedTransport {
             tool_continuation_mode: AgyToolContinuationMode::Claim,
             long_agy_generation: false,
             agy_tui: false,
+            agy_progress_prompt: false,
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
         })
@@ -1061,6 +1070,7 @@ async fn prepare_transport(
             tool_continuation_mode: AgyToolContinuationMode::Claim,
             long_agy_generation: false,
             agy_tui: false,
+            agy_progress_prompt: false,
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
         });
@@ -3204,6 +3214,7 @@ async fn prepare_existing_binding(
         .map_err(|_| AppError::ServiceUnavailable("运行绑定无效".into()))?;
     let Some(RuntimeBinding {
         binding,
+        agy_progress_prompt_protocol,
         agy_request_backend,
         tui_predecessors,
         tui_oauth_profile,
@@ -3227,6 +3238,7 @@ async fn prepare_existing_binding(
         tool_continuation_mode: AgyToolContinuationMode::Claim,
         long_agy_generation: false,
         agy_tui: agy_request_backend.as_deref() == Some("agy_tui"),
+        agy_progress_prompt: agy_progress_prompt_protocol == 1,
         tui_predecessors,
         tui_oauth_profile,
     }))
@@ -3288,6 +3300,7 @@ async fn prepare_from_runtime(
         agy_tool_continuation_mode,
         agy_tool_continuation_protocol,
         agy_generation_seconds,
+        agy_progress_prompt_protocol,
         agy_request_backend,
         tui_predecessors,
         tui_oauth_profile,
@@ -3311,6 +3324,7 @@ async fn prepare_from_runtime(
         tool_continuation_mode: agy_tool_continuation_mode,
         long_agy_generation: agy_generation_seconds == AGY_REQUEST_SECONDS as u64,
         agy_tui: agy_request_backend.as_deref() == Some("agy_tui"),
+        agy_progress_prompt: agy_progress_prompt_protocol == 1,
         tui_predecessors,
         tui_oauth_profile,
     })
@@ -6120,6 +6134,7 @@ mod tests {
             tool_continuation_mode: AgyToolContinuationMode::Claim,
             long_agy_generation: false,
             agy_tui: false,
+            agy_progress_prompt: false,
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
             account_id: 7,
@@ -6187,6 +6202,7 @@ mod tests {
             tool_continuation_mode: AgyToolContinuationMode::Claim,
             long_agy_generation: false,
             agy_tui: false,
+            agy_progress_prompt: false,
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
             account_id: 7,
@@ -6225,6 +6241,7 @@ mod tests {
             tool_continuation_mode: AgyToolContinuationMode::Claim,
             long_agy_generation: false,
             agy_tui: false,
+            agy_progress_prompt: false,
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
             account_id: 7,
@@ -6288,6 +6305,7 @@ mod tests {
                 tool_continuation_mode: AgyToolContinuationMode::Claim,
                 long_agy_generation: false,
                 agy_tui: false,
+                agy_progress_prompt: false,
                 tui_predecessors: Vec::new(),
                 tui_oauth_profile: None,
                 account_id: 7,
@@ -6570,6 +6588,7 @@ mod tests {
             tool_continuation_mode: AgyToolContinuationMode::Claim,
             long_agy_generation: false,
             agy_tui: false,
+            agy_progress_prompt: false,
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
             account_id: 7,
@@ -6605,6 +6624,7 @@ mod tests {
                 tool_continuation_mode: AgyToolContinuationMode::Claim,
                 long_agy_generation: false,
                 agy_tui: false,
+                agy_progress_prompt: false,
                 tui_predecessors: Vec::new(),
                 tui_oauth_profile: None,
                 account_id: 7,

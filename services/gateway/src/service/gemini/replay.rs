@@ -13,7 +13,7 @@ use tokio::time::{Instant, timeout_at};
 use crate::error::AppError;
 use crate::service::system_update::InferenceCutover;
 
-use super::AGY_TOOL_WAIT_LIMIT;
+use super::{AGY_TOOL_WAIT_LIMIT, agy_generation_timeout};
 
 /// 重试比对使用入站 JSON，原生历史的归一化不改变它。
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -92,6 +92,7 @@ struct ReplayState {
 pub(super) struct ReplayAttempt {
     pub(super) id: String,
     pub(super) model_observed: bool,
+    tool_results_delivered: bool,
 }
 
 /// 同一生成的已交付帧、出站边界和读者进度。
@@ -221,7 +222,21 @@ impl ToolReplay {
             .attempt = Some(ReplayAttempt {
             id: id.to_owned(),
             model_observed: false,
+            tool_results_delivered: false,
         });
+    }
+
+    /// 确认原生工具结果实际送达。@param id 已发送的续答尝试 ID。@return 命中该尝试时为真。
+    pub(super) fn mark_tool_results_delivered(&self, id: &str) -> bool {
+        let mut state = self
+            .frames
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(attempt) = state.attempt.as_mut().filter(|attempt| attempt.id == id) else {
+            return false;
+        };
+        attempt.tool_results_delivered = true;
+        true
     }
 
     /// 以受信原生事件确认已开始模型调用。@param id 原生尝试 ID。@return 无。
@@ -316,6 +331,15 @@ impl ToolReplay {
         }
         Some(match state.terminal.as_ref() {
             Some(Err(error)) => error.clone(),
+            None if expired
+                && state
+                    .attempt
+                    .as_ref()
+                    .is_some_and(|attempt| attempt.tool_results_delivered) =>
+            {
+                // 作业仍在等收口。让客户端可重试并核对账本中的一次历史恢复权。
+                agy_generation_timeout()
+            }
             _ if expired => AppError::AgyToolResponseExpired,
             _ => AppError::AgyToolReplayUnavailable,
         })
@@ -507,6 +531,32 @@ mod tests {
         assert!(succeeded.retained(now));
         assert!(matches!(
             succeeded.response_error(),
+            Some(AppError::AgyToolResponseExpired)
+        ));
+    }
+
+    /// 区分生成到期后的可重试等待和已成功但过期的响应。@return 无。
+    #[test]
+    fn delivered_tool_replay_remains_retryable_during_expired_generation_settlement() {
+        let replay = response(
+            Arc::new(Semaphore::new(8192)),
+            Instant::now() - Duration::from_secs(1),
+        );
+        replay.mark_sending("continuation-attempt");
+        assert!(!replay.mark_tool_results_delivered("foreign-attempt"));
+        assert!(matches!(
+            replay.response_error(),
+            Some(AppError::AgyToolResponseExpired)
+        ));
+        assert!(replay.mark_tool_results_delivered("continuation-attempt"));
+        replay.expire_frames();
+        assert!(matches!(
+            replay.response_error(),
+            Some(AppError::ServiceUnavailable(_))
+        ));
+        replay.finish(Ok(()));
+        assert!(matches!(
+            replay.response_error(),
             Some(AppError::AgyToolResponseExpired)
         ));
     }

@@ -77,6 +77,8 @@ impl AgyAttemptTrace {
                     changed: None,
                     replaced_codepoints: None,
                     system_codepoints: None,
+                    progress_prompt: policy.progress_prompt.map(|mode| mode.as_str().to_owned()),
+                    progress_prompt_applied: None,
                 }),
                 response_headers_source: Some("agy_account_sender".into()),
                 ..Default::default()
@@ -455,6 +457,15 @@ impl AgyAttemptTrace {
                 changed: report["changed"].as_bool(),
                 replaced_codepoints: report["replaced_codepoints"].as_u64(),
                 system_codepoints: report["system_codepoints"].as_u64(),
+                progress_prompt: self
+                    .policy
+                    .progress_prompt
+                    .map(|mode| mode.as_str().to_owned()),
+                progress_prompt_applied: self.policy.progress_prompt.and_then(|_| {
+                    report["progress_prompt_applied"]
+                        .as_str()
+                        .map(str::to_owned)
+                }),
             });
         }
         self.publish();

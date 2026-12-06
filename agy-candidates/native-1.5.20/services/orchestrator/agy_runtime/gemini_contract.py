@@ -409,7 +409,7 @@ def decode_request(raw, *, fixed_model: tuple[str, str | int] | None = None):
         if not isinstance(value.get('parts'),list):raise InputError('invalid_system_parts')
         for part in value['parts']:checked_fields(part,{'text'},'/body/systemInstruction/parts');system.append(text(part.get('text')))
     policy = raw.get('system_prompt_policy', default_policy())
-    submitted, contents, report = prepare_system('\n'.join(system), body.get('contents'), policy)
+    submitted, contents, report, _ = prepare_system('\n'.join(system), body.get('contents'), policy)
     steps = native_history(
         contents, (tool['name'] for tool in declared), gif_budget(body, enabled), native_model=native_model,
     )
