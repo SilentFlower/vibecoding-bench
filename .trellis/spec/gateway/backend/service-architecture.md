@@ -2066,6 +2066,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 ### 1. Scope / Trigger
 
 - 修改账号平台、AGY授权/刷新、能力保存或授权制品交付时适用。权威实现为AccountService、OAuthFlowService、AccountStore及services/orchestrator/agy_auth.py。
+- 本节的选号等待适用于 Messages 和 Gemini 的 AGY 模型请求。
 - CC既有管理接口和凭据返回保持兼容。AGY业务worker、Gemini路由及同形体转换由后续任务承接。AGY与工程/养号的交互属于范围外。
 
 ### 2. Signatures
@@ -2077,6 +2078,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 - 内部POST /internal/v3/agy-auth/{action}：start/exchange/cancel/verify/refresh/prepare/recover/retire/proxy-references。start 在重授权换线时携带 replace_proxy=true。refresh、prepare 输入 operation_id/account_id/generation/document/proxy_url，recover、retire 输入前三项。proxy-references 接收原操作 ID 列表 operations，回传 `{references: [[operation_id, proxy_url]]}` 供网关内部引用。
 - gateway.account-platforms.5追加accounts.platform、INTEGER开关、UNIQUE(platform,email)及account_credential_states(account_id,generation,phase,operation_id,updated_at_ms)。阶段为ready/refresh_pending/reauth/reconcile；元数据表不存令牌。
 - 网关迁移 `gateway.agy-recovery.14` 为 `account_credential_states` 增加 `first_failure` 与 `recovery_status`。私有接口 `POST /internal/v3/agy-auth/recover-status` 按账号、操作 ID 和代次返回恢复结果。
+- `AccountService::select_agy_smart(AgySelectionRequest)` 接收已鉴权的令牌、目标模型与媒体、会话键、可选的回执账号、流式标志和原 HTTP 截止时间。
 
 ### 3. Contracts
 
@@ -2094,6 +2096,8 @@ transport.submit(prepared, body, ttfb_timeout).await
 - UI在既有账号页显式选择平台，保持草稿及焦点；平台/账号切换、关闭和旧回执按generation隔离。平台筛选保留读屏标签，桌面与状态组同高，390px平台/搜索首行、状态组次行。能力目录、套餐及额度按真实来源展示，未知、过期和零分别表达。
 - 启动与周期巡检用原操作已落盘的访问凭据核验账号身份。身份核对成功后按原代次提交一次。首次故障用受控阶段记录。
 - 绑定账号的授权链接在登记操作 ID 与代次后建立。刷新先发时，等待原操作收尾。缓存锁到期后仍以原生写者状态为准。
+- 按现有模型档位优先级选号。同档位的会话绑定可以等原账号刷新，历史回执限定候选为原账号。无绑定的独立请求优先使用就绪账号。缺少合资格的就绪候选时，可等待一个已登记的刷新。
+- 选号等待先于模型准入，只读核对 `refresh_pending` 对应的原操作 ID 和代次。原操作提交新代后，重新核对同一账号及模型能力，再进行准入和读取权威凭据。
 
 ### 4. Validation & Error Matrix
 
@@ -2102,6 +2106,8 @@ transport.submit(prepared, body, ttfb_timeout).await
 | 未知平台、修改平台、AGY Setup Token、错账号身份 | 400且保持权威账号归属 |
 | 重复同平台邮箱或历史迁移冲突 | 拒绝创建/迁移，保留原行 |
 | 非ready发起刷新、未知回执、驱动未就绪 | 阻止新RT消费，保持可恢复阶段 |
+| 选号等待中，原刷新进入待对账或操作身份被替代 | HTTP 503，公开凭据刷新失败或待核对，诊断阶段为 `credentials` |
+| 选号等待达到本次请求的截止时间 | HTTP 503，公开凭据刷新等待超时，原刷新按其自身生命周期继续 |
 | 驱动尚未落盘即失败 | 保存同归属终止记录后允许恢复或新重授权 |
 | 代理刷新已轮换RT后核验/回执失败 | 保留同操作新RT，恢复核验后原子提交 |
 | 重授权候选目录修订过期或原生结果线路不符 | 拒绝生成或提交，保留原账号状态 |
@@ -2117,6 +2123,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 - 边界：旧AT到期且旧代理不可用，候选新代理在唯一操作内刷新。回执丢失后recover读取已轮换材料，代理、凭据和能力同代保存。
 - 正常：重授权显示实际线路，管理员可以另选目录或直连。仅成功核验原账号的授权应用该线路。
 - 错误使用：只清数据库pending后重发旧RT，或把新代理单独先保存再提交凭据。正确处理：先取得持久终止证明，或按同操作恢复，并以原子CAS发布一致结果。
+- 自动标题先启动 OAuth 刷新，原账号的续问随后到达。按原操作等到新代就绪，再通过普通选号和准入继续。候选暂时没有就绪账号时，直接按缺失模型账号返回 503 会耗尽客户端的重试。
 - 错误使用：源码相同就复用未携带AGY的旧账号镜像。正确处理：签发时纳入已校验制品身份，由既有内容身份比较选择镜像。
 
 ### 6. Tests Required
@@ -2129,6 +2136,8 @@ transport.submit(prepared, body, ttfb_timeout).await
 - 前端构建与verify_accounts_design.py、verify_agy_accounts_ui.py、verify_account_filters_ui.py：旧CC载荷、两账号开关、草稿/焦点、取消与迟到结果、组合筛选及390/720/1440/1920px。
 - 原生OOB启动/取消与合成身份回执分别记证据。真实Google登录、身份及刷新由具备授权测试账号的外部验收独立记录，不能用合成通过冒充真实验收，模型提交预算为0。
 - `verify_agy_accounts_api.py --slow-refresh` 验证先发刷新跨越普通等待时间与缓存锁租期、维护关闸和等待中断连。成功链接绑定新代次，原刷新只执行一次。
+- `agy_selection_*` 验证绑定、历史回执、唯一候选、备选账号及权限模型门禁。并发请求在新代提交后复用同一凭据，等候时占用并发单位为零。测试也验证截止后原刷新状态仍在。
+- `refresh_failure_is_reported_by_gemini_and_messages` 用 SQLite 和真实入口验证待对账错误的 HTTP 状态及公开消息。
 
 ## Scenario: Claude V2 交互式 WebSearch
 

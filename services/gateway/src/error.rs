@@ -65,6 +65,12 @@ pub enum AppError {
     /// AGY 本地控制接口实际返回的 HTTP 错误状态。
     #[error("AGY 控制接口请求失败")]
     AgyControl(StatusCode),
+    /// 选号等待的原刷新操作离开可恢复的进行中状态。
+    #[error("AGY 账号凭据刷新失败或结果待核对")]
+    AgyCredentialRefreshFailed,
+    /// 当前请求等候原刷新操作时达到自己的截止时间。
+    #[error("等待 AGY 账号凭据刷新超时，请重试")]
+    AgyCredentialRefreshTimeout,
     /// 已经接纳回填的原生工具轮未能正常收尾。
     #[error("AGY已接纳回填，但原工具轮收尾失败")]
     AgyToolTurnFailed,
@@ -182,7 +188,9 @@ impl IntoResponse for AppError {
             AppError::AgyToolContinuationTerminal { .. } => (StatusCode::BAD_REQUEST, ""),
             AppError::ServiceUnavailable(_)
             | AppError::TuiSenderUnavailable(_)
-            | AppError::AgyToolReplayUnavailable => (StatusCode::SERVICE_UNAVAILABLE, ""),
+            | AppError::AgyToolReplayUnavailable
+            | AppError::AgyCredentialRefreshFailed
+            | AppError::AgyCredentialRefreshTimeout => (StatusCode::SERVICE_UNAVAILABLE, ""),
             AppError::PermanentCredential(_) => (StatusCode::SERVICE_UNAVAILABLE, ""),
             AppError::Internal(detail) => {
                 error!("internal error: {}", detail);

@@ -119,6 +119,32 @@ pub(super) fn is_compaction(body: &Value) -> bool {
             })))
 }
 
+/// 读取原版 Claude Code 压缩后的首条历史。@param body 已核对客户端会话的正文。
+/// @return 用于派生执行键的完整摘要文本。
+pub(super) fn compacted_summary(body: &Value) -> Option<&str> {
+    const INTRO: &str = concat!(
+        "This session is being continued from a previous conversation that ran out of context. ",
+        "The summary below covers the earlier portion of the conversation.\n\n",
+    );
+    let first = body["messages"]
+        .as_array()?
+        .iter()
+        .find(|row| row["role"] != "system")?;
+    if first["role"] != "user" {
+        return None;
+    }
+    let content = &first["content"];
+    let text = content.as_str().or_else(|| {
+        let block = content.as_array()?.first()?;
+        if block["type"] == "text" {
+            block["text"].as_str()
+        } else {
+            None
+        }
+    })?;
+    (!text.strip_prefix(INTRO)?.trim().is_empty()).then_some(text)
+}
+
 fn nonempty(value: &Value) -> Option<&str> {
     value.as_str().filter(|text| !text.is_empty())
 }

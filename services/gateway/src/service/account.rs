@@ -46,6 +46,7 @@ mod credential_ownership;
 use crate::store::cache::{
     CacheStore, UpstreamSessionPoolResolve, UpstreamSessionPoolStatus, UpstreamSessionRefreshPolicy,
 };
+pub(crate) use agy_account::AgySelectionRequest;
 pub use credential_ownership::CredentialActivity;
 use credential_ownership::CredentialGate;
 
@@ -3799,12 +3800,15 @@ mod tests {
         AccountStatus, DEFAULT_UPSTREAM_SESSION_POOL_SIZE, DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY,
         DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
     };
+    use crate::model::api_token::{ApiToken, ApiTokenStatus};
     use crate::store::account_store::AccountStore;
     use crate::store::memory::MemoryStore;
     use crate::store::settings_store::SettingsStore;
     use chrono::Duration as ChronoDuration;
     use serde_json::json;
     use sqlx::AnyPool;
+    use std::collections::BTreeSet;
+    use tokio::time::timeout;
 
     async fn setup_account_service() -> (Arc<AccountStore>, Arc<AccountService>) {
         sqlx::any::install_default_drivers();
@@ -4138,6 +4142,152 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
+    }
+
+    async fn agy_selection_account(store: &AccountStore, email: &str) -> Account {
+        let mut account = new_account_request(email);
+        account.platform = "antigravity".into();
+        account.expires_at = Some(Utc::now() + ChronoDuration::hours(1));
+        account.usage_data = json!({
+            "capabilities": {"model_mappings": {"gemini-synthetic": "MODEL_PLACEHOLDER_M36"}}
+        });
+        store.create(&mut account).await.unwrap();
+        account
+    }
+
+    fn agy_selection_token(allowed_accounts: String) -> ApiToken {
+        ApiToken {
+            id: 1,
+            name: "synthetic".into(),
+            token: "synthetic".into(),
+            allowed_accounts,
+            blocked_accounts: String::new(),
+            status: ApiTokenStatus::Active,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    /// 有替代账号时保留会话和工具回执绑定。并发等待者共享同一代凭据。@return 无。
+    #[tokio::test]
+    async fn agy_selection_waits_for_the_original_refresh_and_reuses_new_credentials() {
+        let (store, svc) = setup_account_service().await;
+        let original = agy_selection_account(&store, "original@example.test").await;
+        let alternative = agy_selection_account(&store, "other@example.test").await;
+        let models = [String::from("gemini-synthetic")];
+        let media = BTreeSet::new();
+        let bound = svc.begin_agy_scheduling(Some("synthetic-session"), &models[0], true);
+        bound.selected(&original, None);
+        bound.claim_binding(original.id).await.unwrap();
+        drop(bound);
+        let generation = store
+            .begin_agy_credentials(&original, "refresh", "refresh_pending")
+            .await
+            .unwrap();
+        let token = agy_selection_token(String::new());
+        let limited = agy_selection_token(original.id.to_string());
+        let request = || AgySelectionRequest {
+            token: &token,
+            models: &models,
+            media: &media,
+            session_key: None,
+            receipt_account: None,
+            streaming: true,
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
+
+        let (_, independent, _) = svc.select_agy_smart(request()).await.unwrap();
+        assert_eq!(independent.id, alternative.id);
+        let mut bound = Box::pin(svc.select_agy_smart(AgySelectionRequest {
+            session_key: Some("synthetic-session"),
+            ..request()
+        }));
+        let mut receipt = Box::pin(svc.select_agy_smart(AgySelectionRequest {
+            receipt_account: Some(original.id),
+            ..request()
+        }));
+        let mut only_candidate = Box::pin(svc.select_agy_smart(AgySelectionRequest {
+            token: &limited,
+            ..request()
+        }));
+        let until = Duration::from_millis(100);
+        let (bound_wait, receipt_wait, only_wait) = tokio::join!(
+            timeout(until, bound.as_mut()),
+            timeout(until, receipt.as_mut()),
+            timeout(until, only_candidate.as_mut()),
+        );
+        assert!(bound_wait.is_err() && receipt_wait.is_err() && only_wait.is_err());
+        let capacity = svc.get_account_capacity_info(&original).await;
+        assert_eq!(capacity.current_concurrency_units, 0);
+        assert_eq!(capacity.queued_request_units, 0);
+
+        let mut refreshed = original.clone();
+        refreshed.access_token = "refreshed-synthetic-at".into();
+        refreshed.refresh_token = "refreshed-synthetic-rt".into();
+        store
+            .complete_agy_observation(&original, "refresh", generation, &refreshed)
+            .await
+            .unwrap();
+        let (bound, receipt, only_candidate) = tokio::join!(bound, receipt, only_candidate);
+        for selection in [bound, receipt, only_candidate] {
+            let (_, account, _) = selection.unwrap();
+            assert_eq!(account.id, original.id);
+            assert_eq!(account.access_token, refreshed.access_token);
+        }
+        let snapshot = svc.resolve_agy_access(original.id, false).await.unwrap();
+        assert_eq!(snapshot.credential_generation, generation + 1);
+        assert_eq!(snapshot.access_token, refreshed.access_token);
+    }
+
+    /// 只有具备权限和模型能力的账号会进入刷新等待，截止后保留原刷新归属。@return 无。
+    #[tokio::test]
+    async fn agy_selection_refresh_wait_is_bounded_and_requires_eligibility() {
+        let (store, svc) = setup_account_service().await;
+        let account = agy_selection_account(&store, "timeout@example.test").await;
+        let generation = store
+            .begin_agy_credentials(&account, "refresh", "refresh_pending")
+            .await
+            .unwrap();
+        let token = agy_selection_token(account.id.to_string());
+        let blocked = ApiToken {
+            blocked_accounts: account.id.to_string(),
+            ..token.clone()
+        };
+        let models = [String::from("gemini-synthetic")];
+        let media = BTreeSet::new();
+        let request = || AgySelectionRequest {
+            token: &token,
+            models: &models,
+            media: &media,
+            session_key: None,
+            receipt_account: None,
+            streaming: false,
+            deadline: Instant::now() + Duration::from_secs(1),
+        };
+        assert!(matches!(
+            svc.select_agy_smart(AgySelectionRequest {
+                token: &blocked,
+                ..request()
+            })
+            .await,
+            Err(AppError::ServiceUnavailable(_)),
+        ));
+        assert!(matches!(
+            svc.select_agy_smart(AgySelectionRequest {
+                models: &["gemini-missing".into()],
+                ..request()
+            })
+            .await,
+            Err(AppError::NotFound),
+        ));
+        assert!(matches!(
+            svc.select_agy_smart(request()).await,
+            Err(AppError::AgyCredentialRefreshTimeout),
+        ));
+        let pending = store.agy_credential_state(account.id).await.unwrap();
+        assert_eq!(pending.generation, generation);
+        assert_eq!(pending.phase, "refresh_pending");
+        assert_eq!(pending.operation_id.as_deref(), Some("refresh"));
     }
 
     async fn wait_until_queue_waiting(queue: &AccountQueue, expected: i64, expected_units: i64) {

@@ -1,14 +1,16 @@
 //! 真实SQLite和Axum下的AGY平台、权限及AT-only快照回归。
 use axum::{
     Router,
-    body::Body,
+    body::{Body, to_bytes},
     http::{Request, StatusCode},
-    routing::get,
+    routing::{get, post},
 };
 use chrono::Utc;
 use serde_json::{Value, json};
 use sqlx::AnyPool;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::timeout;
 use tower::ServiceExt;
 
 use claude_code_gateway::handler::router::AppState;
@@ -151,6 +153,89 @@ async fn access_snapshot_is_generation_bound_and_pending_blocks_publication() {
             .await
             .is_err()
     );
+    pool.close().await;
+    std::fs::remove_file(path).unwrap();
+}
+
+/// 两种模型入口等待原刷新。原操作进入待对账后都返回凭据阶段错误。@return 无。
+#[tokio::test]
+async fn refresh_failure_is_reported_by_gemini_and_messages() {
+    let (state, pool, path) = fixture().await;
+    let store = AccountStore::new(pool.clone(), "sqlite".into());
+    let account = store.get_by_id(1).await.unwrap();
+    store
+        .begin_agy_credentials(&account, "fixture-refresh", "refresh_pending")
+        .await
+        .unwrap();
+    let token = state
+        .token_store
+        .get_by_token("synthetic-key")
+        .await
+        .unwrap()
+        .unwrap();
+    let request = |uri: &str, body: Value| {
+        Request::post(uri)
+            .header("content-type", "application/json")
+            .header("x-api-key", "synthetic-key")
+            .header("user-agent", "python-httpx/0.28.1")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let mut messages = request(
+        "/v1/messages",
+        json!({
+            "model": "gemini-synthetic", "stream": true, "max_tokens": 32,
+            "messages": [{"role": "user", "content": "合成续问"}]
+        }),
+    );
+    messages.extensions_mut().insert(state.gemini_svc.clone());
+    let mut messages = Box::pin(
+        state
+            .gateway_svc
+            .clone()
+            .handle_authenticated(messages, token),
+    );
+    let router = Router::new()
+        .route("/v1beta/models/:action", post(gemini::generate))
+        .with_state(state);
+    let mut gemini = Box::pin(router.oneshot(request(
+        "/v1beta/models/gemini-synthetic:generateContent",
+        json!({"contents":[{"role":"user","parts":[{"text":"合成续问"}]}]}),
+    )));
+    let until = Duration::from_millis(100);
+    let (messages_wait, gemini_wait) = tokio::join!(
+        timeout(until, messages.as_mut()),
+        timeout(until, gemini.as_mut()),
+    );
+    for (entry, result) in [
+        ("Messages", messages_wait),
+        ("Gemini", gemini_wait.map(Result::unwrap)),
+    ] {
+        if let Ok(response) = result {
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 8192).await.unwrap();
+            panic!(
+                "{entry} 入口应等待刷新，实际返回 {status} {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+    }
+
+    store
+        .reconcile_agy_credentials(account.id, "fixture-refresh")
+        .await
+        .unwrap();
+    let (messages, gemini) = timeout(Duration::from_secs(3), async {
+        tokio::join!(messages, gemini)
+    })
+    .await
+    .unwrap();
+    for response in [messages, gemini.unwrap()] {
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+        assert_eq!(body["error"]["message"], "AGY 账号凭据刷新失败或结果待核对");
+    }
     pool.close().await;
     std::fs::remove_file(path).unwrap();
 }

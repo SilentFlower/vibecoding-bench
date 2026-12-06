@@ -72,6 +72,25 @@ impl RequestSession {
         })())
     }
 
+    /// 按既有会话及历史摘要派生 AGY 执行键。@param summary 压缩后首条摘要。
+    /// @return 保留公开会话 ID 的独立执行上下文。
+    pub(super) fn agy_compacted(mut self, summary: &str) -> Self {
+        if let Some(key) = self.key.as_mut() {
+            let mut hash = Sha256::new();
+            hash.update(b"cc2api:v3:agy:compacted\0");
+            hash.update(key.as_bytes());
+            hash.update(summary.as_bytes());
+            *key = hex::encode(hash.finalize());
+        }
+        self
+    }
+
+    /// 去掉独立辅助轮的会话绑定。@return 保留诊断 ID 的临时执行上下文。
+    pub(super) fn without_binding(mut self) -> Self {
+        self.key = None;
+        self
+    }
+
     /// 解析 Gemini 入口头与稳定首轮内容。
     /// @param token_id 入口令牌 ID。@param headers 原始头。@param model URL 请求模型。@param body 入站正文。
     /// @return 在账号选择、改写和重试间共用的会话。

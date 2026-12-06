@@ -2,6 +2,7 @@
 import errno
 import fcntl
 import json
+import logging
 import os
 import re
 import select
@@ -34,6 +35,9 @@ SOURCE_SHA = 'f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48'
 SOURCE_BYTES = 281662176
 TEXT_PROJECTION = True
 TOOL_PROJECTION = True
+EMPTY_SUGGESTION = True
+EMPTY_MODEL_OUTPUT_ERROR = ('model output error: model output must contain either output text or tool calls, '
+                            'these cannot both be empty, please try again')
 TRACKS_SUBMISSION = True
 SYSTEM_PROMPT_POLICY = True
 CLIENT_HISTORY = True
@@ -587,7 +591,7 @@ def _model_usage(row):
 
 
 def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_planner=None, cancel_receipt=False,
-            image_count=None):
+            image_count=None, allow_empty_suggestion=False):
     brain = home / TRANSCRIPT
     if not brain.is_dir():
         return None, None, False, None
@@ -602,6 +606,7 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
         user_step = None
         projectable = True
         answer = None
+        empty_suggestion = None
         failed_step = None
         cancelled_step = None
         usage_by_step = {}
@@ -642,6 +647,13 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                     # 原厂若在中断后继续写入业务步骤，本轮已不具备安全的热续依据。
                     raise InputError('agy_tui_turn_ownership_changed')
                 elif user_step is not None and kind == 'ERROR_MESSAGE':
+                    if (answer and answer.get('empty_suggestion') and step == answer['step'] + 1
+                            and row.get('source') == 'SYSTEM' and row.get('status') == 'DONE'
+                            and row.get('error') == EMPTY_MODEL_OUTPUT_ERROR):
+                        # 1.5.20 会把业务允许的留空记成无输出错误，并可能重复生成。
+                        # 已确认的空结果仍可结束建议。如果已写入后续模型结果，就用最新结果及累计用量。
+                        empty_suggestion, answer, projectable = answer, None, False
+                        continue
                     if (answer is not None or failed_step != step - 1
                             or row.get('source') != 'SYSTEM' or row.get('status') != 'DONE'):
                         raise InputError('agy_tui_native_error')
@@ -652,13 +664,15 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                         raise InputError('agy_tui_unverified_answer')
                     if cancel_receipt and row.get('error') == 'context canceled by user':
                         cancelled_step = step
+                    empty_suggestion = None
                     failed_step = step
                     usage_by_step[step] = _model_usage(row)
                     projectable = False
                 elif user_step is not None and kind == 'PLANNER_RESPONSE' and row['status'] == 'DONE':
                     native_calls = row.get('tool_calls', [])
+                    empty = not native_calls and not content
                     if (answer is not None or row['source'] != 'MODEL' or row.get('model') != model
-                            or not isinstance(native_calls, list) or not native_calls and not content
+                            or not isinstance(native_calls, list) or empty and not allow_empty_suggestion
                             or content is not None and not isinstance(content, str)):
                         raise InputError('agy_tui_unverified_answer')
                     usage_by_step[step] = _model_usage(row)
@@ -672,6 +686,9 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                     if native_calls:
                         answer['native_calls'] = native_calls
                         projectable = False
+                    elif empty:
+                        # 建议指令允许留空。归属及成功终态已沿当前模型步骤核对。
+                        answer['empty_suggestion'] = True
                 elif user_step is not None and kind not in ('SYSTEM_MESSAGE', 'PLANNER_RESPONSE'):
                     # 额外原生步骤可能有各自的界面区块，正文归属此时由完成档案确认。
                     projectable = False
@@ -679,7 +696,7 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
             if cancel_receipt:
                 receipt = {'cancelled_step': cancelled_step} if cancelled_step is not None else None
                 return root.name, receipt, False, user_step
-            return root.name, answer, projectable, user_step
+            return root.name, answer or empty_suggestion, projectable, user_step
     return None, None, False, None
 
 
@@ -749,11 +766,13 @@ class Conversation:
         """确认原厂进程仍存活。@return 原终端是否可复用。"""
         return not self.closed and self.terminal.process.poll() is None
 
-    def ask(self, prompt, until, cancelled, *, project=None, project_tool=None, before_write=None, images=()):
+    def ask(self, prompt, until, cancelled, *, project=None, project_tool=None, before_write=None, images=(),
+            allow_empty_suggestion=False):
         """提交新的本会话文字并读取原生档案。@param prompt 冻结正文。
         @param until 原单调截止。@param cancelled 原取消通知。
         @param project SSE 正文回调或空。@param project_tool 生成态工具开始回调或空。
         @param before_write 首次写入本轮输入前的宿主回调。@param images 本轮新图。
+        @param allow_empty_suggestion 已核验的建议轮可以使用无正文成功终态。
         @return 同轮未发正文与用量。
         """
         terminal = self.terminal
@@ -788,7 +807,8 @@ class Conversation:
         self.error_cursor = _log_cursor(self.home, self.terminal.projection)
         terminal.send(prompt, before_write=before_write)
         try:
-            return self._wait(until, cancelled, projection, project, project_tool)
+            return self._wait(until, cancelled, projection, project, project_tool,
+                              allow_empty_suggestion=allow_empty_suggestion)
         except InputError as error:
             if str(error) == 'request_cancelled':
                 self._interrupt()
@@ -837,7 +857,7 @@ class Conversation:
             raise InputError('agy_tui_session_uncertain')
         self.cursor, self.interrupted_step, self.prompt = self.interrupted_step, None, None
 
-    def _wait(self, until, cancelled, projection, project, project_tool=None):
+    def _wait(self, until, cancelled, projection, project, project_tool=None, *, allow_empty_suggestion=False):
         terminal = self.terminal
         sent = ''
         live_step = None
@@ -850,7 +870,8 @@ class Conversation:
                 visible = projection.prefix() if projection else ''
                 owner, answer, projectable, user_step = _answer(
                     self.home, self.resume, self.cursor, self.prompt, self.model, visible,
-                    after_planner=self.after_planner, image_count=self.input_image_count)
+                    after_planner=self.after_planner, image_count=self.input_image_count,
+                    allow_empty_suggestion=allow_empty_suggestion)
                 if owner and not answer and terminal.has_error_card:
                     _model_input_error(terminal.projection, self.error_cursor)
                 if answer:
@@ -948,13 +969,23 @@ class Conversation:
         """收口实际原生进程并移除 AT 副本。@return 无。"""
         if self.closed:
             return
-        self.closed = True
         try:
             self.terminal.close()
-        finally:
+        except OSError as error:
+            if self.terminal.process.poll() is None:
+                raise
+            logging.getLogger(__name__).warning('AGY 原进程已退出，终端清理失败：%s', type(error).__name__)
+        self.closed = True
+        try:
             if self.caller:
                 self.caller.close()
-            (self.home / TOKEN_PATH).unlink(missing_ok=True)
+        except OSError as error:
+            logging.getLogger(__name__).warning('AGY 工具信箱清理失败：%s', type(error).__name__)
+        finally:
+            try:
+                (self.home / TOKEN_PATH).unlink(missing_ok=True)
+            except OSError as error:
+                logging.getLogger(__name__).warning('AGY 凭据副本清理失败：%s', type(error).__name__)
 
 
 def run_turn(image, folder, snapshot, proxy, model, prompt, until, cancelled, previous, *,

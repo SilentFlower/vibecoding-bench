@@ -20,11 +20,11 @@ use crate::model::proxy::ProxyConnection;
 use crate::model::request_diagnostics::DiagnosticParameters;
 use crate::service::agy_contract::{AGY_ACCESS_VALIDITY_SECONDS, AgyAccessSnapshot, AgyModelId};
 use crate::service::runtime_bridge::{AGY_MANAGEMENT_TIMEOUT, agy_capacity, agy_request};
-use crate::service::system_update;
 use crate::service::v3_scheduling::{SchedulingCandidate, SchedulingRequest};
+use crate::service::{diagnostics, system_update};
 use crate::store::account_store::AgyCredentialState;
 use crate::store::cache::CacheStore;
-use tokio::time::sleep;
+use tokio::time::{Instant as TokioInstant, sleep, timeout_at};
 
 /// 重授权等待被取消时也归还本次缓存租约。
 struct AgyReauthLease {
@@ -53,6 +53,28 @@ impl Drop for AgyReauthLease {
 enum AgyRecoveryAttempt {
     InFlight,
     Observed(Option<i64>),
+}
+
+/// 同一模型请求的选号条件和剩余时间。
+pub(crate) struct AgySelectionRequest<'a> {
+    pub token: &'a ApiToken,
+    pub models: &'a [String],
+    pub media: &'a BTreeSet<&'a str>,
+    pub session_key: Option<&'a str>,
+    pub receipt_account: Option<i64>,
+    pub streaming: bool,
+    pub deadline: TokioInstant,
+}
+
+struct AgyCandidate {
+    model_index: usize,
+    account: Account,
+    refresh: Option<AgyCredentialState>,
+}
+
+enum AgySelection {
+    Ready(usize, Account, SchedulingRequest),
+    Refreshing(i64, AgyCredentialState),
 }
 
 /// 在网关提交期间持有本账号操作，丢失调用方或进程重启后可按已保存值收口。
@@ -267,6 +289,21 @@ impl AccountService {
         models: &[String],
         media: &BTreeSet<&str>,
     ) -> Result<Vec<(usize, Account)>, AppError> {
+        Ok(self
+            .agy_model_candidates(token, models, media, false)
+            .await?
+            .into_iter()
+            .map(|candidate| (candidate.model_index, candidate.account))
+            .collect())
+    }
+
+    async fn agy_model_candidates(
+        &self,
+        token: &ApiToken,
+        models: &[String],
+        media: &BTreeSet<&str>,
+        include_refreshing: bool,
+    ) -> Result<Vec<AgyCandidate>, AppError> {
         let allowed = token.allowed_account_ids();
         let blocked = token.blocked_account_ids();
         let mut result = Vec::new();
@@ -304,9 +341,14 @@ impl AccountService {
             {
                 continue;
             }
-            if self.store.agy_credential_state(account.id).await?.phase != "ready" {
-                continue;
-            }
+            let credentials = self.store.agy_credential_state(account.id).await?;
+            let refresh = match credentials.phase.as_str() {
+                "ready" => None,
+                "refresh_pending" if include_refreshing && credentials.operation_id.is_some() => {
+                    Some(credentials)
+                }
+                _ => continue,
+            };
             let model_index = if !media.is_empty() {
                 let supported =
                     models
@@ -337,7 +379,11 @@ impl AccountService {
             } else {
                 model_index
             };
-            result.push((model_index, account));
+            result.push(AgyCandidate {
+                model_index,
+                account,
+                refresh,
+            });
         }
         if has_catalog && !has_model {
             return Err(AppError::NotFound);
@@ -345,7 +391,7 @@ impl AccountService {
         if result.is_empty() && media_rejected {
             return Err(Self::agy_media_error(media, media_unknown));
         }
-        result.sort_by_key(|(model_index, _)| *model_index);
+        result.sort_by_key(|candidate| candidate.model_index);
         Ok(result)
     }
 
@@ -366,20 +412,69 @@ impl AccountService {
         )
     }
 
-    /// 在可接单的模型档位内优先使用原绑定，再按优先级、容量和智能评分择号。
-    /// @param session_key 匿名会话。@param models 已排序模型名。@param accounts 已通过模型和权限校验的候选。
-    /// @param streaming 是否流式。@return 实际档位、账号和调度租约。
+    /// 在可接单的模型档位内选择账号，必要时等待已存在的凭据刷新。
+    /// @param request 本次请求的令牌、模型、归属和截止时间。@return 实际档位、账号和调度租约。
     pub(crate) async fn select_agy_smart(
         &self,
-        session_key: Option<&str>,
-        models: &[String],
-        accounts: Vec<(usize, Account)>,
-        streaming: bool,
+        request: AgySelectionRequest<'_>,
     ) -> Result<(usize, Account, SchedulingRequest), AppError> {
+        let mut account_scope = request.receipt_account;
+        let mut include_refreshing = true;
+        loop {
+            let selection = timeout_at(request.deadline, async {
+                let mut candidates = self
+                    .agy_model_candidates(
+                        request.token,
+                        request.models,
+                        request.media,
+                        include_refreshing,
+                    )
+                    .await?;
+                if let Some(id) = account_scope {
+                    candidates.retain(|candidate| candidate.account.id == id);
+                }
+                self.rank_agy_candidates(&request, candidates).await
+            })
+            .await
+            .map_err(|_| AppError::AdmissionLimited { retry_after: 1 })??;
+            match selection {
+                AgySelection::Ready(index, account, scheduling) => {
+                    return Ok((index, account, scheduling));
+                }
+                AgySelection::Refreshing(id, state) => {
+                    diagnostics::error_stage("credentials");
+                    self.wait_for_agy_refresh(id, &state, request.deadline)
+                        .await?;
+                    diagnostics::error_stage("account_selection");
+                    // 提交后重读账号和模型能力。限定原账号可防止等待后迁移会话。
+                    account_scope = Some(id);
+                    include_refreshing = false;
+                }
+            }
+        }
+    }
+
+    async fn rank_agy_candidates(
+        &self,
+        request: &AgySelectionRequest<'_>,
+        accounts: Vec<AgyCandidate>,
+    ) -> Result<AgySelection, AppError> {
+        let AgySelectionRequest {
+            session_key,
+            models,
+            streaming,
+            ..
+        } = *request;
         let binding = self.selection_scheduler.lookup_binding(session_key).await?;
         let mut tier = None;
         let mut candidates = Vec::new();
-        for (index, account) in accounts {
+        let mut refreshing = None;
+        for AgyCandidate {
+            model_index: index,
+            account,
+            refresh,
+        } in accounts
+        {
             if tier.is_some_and(|first| first != index) {
                 break;
             }
@@ -394,12 +489,19 @@ impl AccountService {
                 continue;
             }
             if bound {
+                if let Some(state) = refresh {
+                    return Ok(AgySelection::Refreshing(account.id, state));
+                }
                 // 既有会话在绑定账号等并发和 RPM，临时负载不应造成换号。
                 let request = self.begin_agy_scheduling(session_key, &models[index], streaming);
                 request.selected(&account, binding);
-                return Ok((index, account, request));
+                return Ok(AgySelection::Ready(index, account, request));
             }
             if self.get_account_rpm_status(&account).await?.saturated {
+                continue;
+            }
+            if let Some(state) = refresh {
+                refreshing.get_or_insert(AgySelection::Refreshing(account.id, state));
                 continue;
             }
             tier = Some(index);
@@ -413,14 +515,42 @@ impl AccountService {
                 next_send_ms: 0,
             });
         }
-        let index =
-            tier.ok_or_else(|| AppError::ServiceUnavailable("没有支持该模型的AGY账号".into()))?;
+        let Some(index) = tier else {
+            return refreshing
+                .ok_or_else(|| AppError::ServiceUnavailable("没有支持该模型的AGY账号".into()));
+        };
         let request = self.begin_agy_scheduling(session_key, &models[index], streaming);
         let account =
             self.selection_scheduler
                 .choose(candidates, &request, DEFAULT_REQUEST_SLOT_UNITS)?;
         request.selected(&account, binding);
-        Ok((index, account, request))
+        Ok(AgySelection::Ready(index, account, request))
+    }
+
+    async fn wait_for_agy_refresh(
+        &self,
+        id: i64,
+        expected: &AgyCredentialState,
+        deadline: TokioInstant,
+    ) -> Result<(), AppError> {
+        // 权威操作状态跨网关进程可见。等待方只读状态，由原刷新者独占凭据操作。
+        timeout_at(deadline, async {
+            loop {
+                let current = self.store.agy_credential_state(id).await?;
+                if current.operation_id != expected.operation_id {
+                    return Err(AppError::AgyCredentialRefreshFailed);
+                }
+                match current.phase.as_str() {
+                    "ready" if current.generation > expected.generation => return Ok(()),
+                    "refresh_pending" if current.generation == expected.generation => {
+                        sleep(OAUTH_WAIT_RETRY).await;
+                    }
+                    _ => return Err(AppError::AgyCredentialRefreshFailed),
+                }
+            }
+        })
+        .await
+        .map_err(|_| AppError::AgyCredentialRefreshTimeout)?
     }
 
     /// 读取已观测的公开模型和原生枚举对应。@param account 原账号。@param model 公开名。@return 经结构校验的原生ID。

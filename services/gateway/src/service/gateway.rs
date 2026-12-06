@@ -1825,6 +1825,7 @@ impl GatewayService {
         });
         if let Some((service, token)) = agy {
             let session = RequestSession::agy_messages(token.id, &native_header_map, &body_map);
+            let (session, auxiliary) = agy_messages_session(session, &native_header_map, &body_map);
             diagnostics::request_context(
                 "antigravity",
                 "anthropic_messages",
@@ -1847,6 +1848,7 @@ impl GatewayService {
                     raw: body_bytes,
                     headers: native_header_map,
                     session,
+                    auxiliary,
                     started: req_start.into(),
                     cutover,
                     full_egress,
@@ -5875,6 +5877,13 @@ fn count_tokens_app_error_response(err: AppError) -> Response {
         error @ AppError::AgyToolResponseExpired => {
             anthropic_error_response(StatusCode::GONE, "api_error", &error.to_string())
         }
+        error @ (AppError::AgyCredentialRefreshFailed | AppError::AgyCredentialRefreshTimeout) => {
+            anthropic_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "overloaded_error",
+                &error.to_string(),
+            )
+        }
         error @ AppError::AgyToolContinuationTerminal { .. } => anthropic_error_response(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
@@ -7260,6 +7269,36 @@ fn is_tui_prompt_suggestion(body: &JsonValue) -> bool {
             text.starts_with("[SUGGESTION MODE:")
                 && format!("{:x}", Sha256::digest(text.as_bytes())) == SUGGESTION_SHA
         })
+}
+
+fn agy_messages_session(
+    session: RequestSession,
+    headers: &HeaderMap,
+    body: &JsonValue,
+) -> (RequestSession, gemini::MessagesAuxiliary) {
+    use gemini::MessagesAuxiliary;
+
+    if session.original().is_none()
+        || runtime_transport::tui_cli_format(headers) != Some("claude_code")
+        || headers.contains_key("x-claude-code-agent-id")
+        || !runtime_transport::has_tui_billing_marker(body)
+        || native_session_candidate(
+            headers.get_all("x-claude-code-session-id").iter(),
+            |value| value.to_str().ok(),
+            body,
+        )
+        .as_deref() != session.original()
+    {
+        return (session, MessagesAuxiliary::None);
+    }
+    if tui_tool_history::is_compaction(body) {
+        return (session.without_binding(), MessagesAuxiliary::Compaction);
+    }
+    let session = match tui_tool_history::compacted_summary(body) {
+        Some(summary) => session.agy_compacted(summary),
+        None => session,
+    };
+    (session, MessagesAuxiliary::None)
 }
 
 fn is_text_title_or_warmup_request(body: &JsonValue, user_text: &str) -> bool {
@@ -16572,6 +16611,46 @@ data: {"type":"message_delta","delta":{"safeguard_results":[{"type":"dangerous_t
         assert!(body.contains(r#""text":"""#));
         assert!(body.contains(r#""stop_reason":"end_turn""#));
         assert!(body.contains("event: message_stop"));
+    }
+
+    #[test]
+    fn agy_compaction_changes_only_the_verified_history_binding() {
+        use super::{agy_messages_session, gemini::MessagesAuxiliary, RequestSession};
+
+        let id = "42f70455-8f39-485a-9ccc-e2ce30be7aa5";
+        let mut headers = HeaderMap::new();
+        headers.insert("x-claude-code-session-id", HeaderValue::from_static(id));
+        headers.insert("user-agent", HeaderValue::from_static("claude-cli/2.1.293 (external, cli)"));
+        let mut body = json!({
+            "model":"gemini-4-neon", "system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.293.fixture;"}],
+            "messages":[{"role":"user","content":"早期历史"},
+                {"role":"assistant","content":"助手正文"}, {"role":"user","content":"继续"}],
+        });
+        let original = RequestSession::agy_messages(3, &headers, &body).key().unwrap().to_string();
+        body["messages"][2]["content"] = json!("Your task is to create a detailed summary of the conversation so far.\nCRITICAL: Respond with TEXT ONLY.");
+        let (summary, auxiliary) = agy_messages_session(RequestSession::agy_messages(3, &headers, &body), &headers, &body);
+        assert!(auxiliary == MessagesAuxiliary::Compaction && summary.key().is_none());
+        assert_eq!(summary.original(), Some(id));
+
+        let carryover = concat!(
+            "This session is being continued from a previous conversation that ran out of context. ",
+            "The summary below covers the earlier portion of the conversation.\n\n",
+            "已经完成第一步。",
+        );
+        body["messages"][0]["content"] = json!([{"type":"text","text":carryover,"cache_control":{"type":"ephemeral"}}]);
+        body["messages"][2]["content"] = json!("请继续处理第二步");
+        let (compacted, auxiliary) = agy_messages_session(RequestSession::agy_messages(3, &headers, &body), &headers, &body);
+        assert!(auxiliary == MessagesAuxiliary::None);
+        assert_eq!(compacted.original(), Some(id));
+        assert_ne!(compacted.key(), Some(original.as_str()));
+        body["messages"][0]["content"] = json!(carryover);
+        let (followup, _) = agy_messages_session(RequestSession::agy_messages(3, &headers, &body), &headers, &body);
+        assert_eq!(followup.key(), compacted.key());
+        let (other_token, _) = agy_messages_session(RequestSession::agy_messages(4, &headers, &body), &headers, &body);
+        assert_ne!(other_token.key(), compacted.key());
+        headers.insert("user-agent", HeaderValue::from_static("other-client"));
+        let (ordinary, _) = agy_messages_session(RequestSession::agy_messages(3, &headers, &body), &headers, &body);
+        assert_eq!(ordinary.key(), Some(original.as_str()));
     }
 
     #[test]

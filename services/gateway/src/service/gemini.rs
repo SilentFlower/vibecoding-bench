@@ -34,7 +34,8 @@ use crate::model::account::Account;
 use crate::model::api_token::{ApiToken, ApiTokenStatus};
 use crate::model::request_diagnostics::{ExecutionLocation, RequestLogMode};
 use crate::service::account::{
-    AccountService, AccountSlotPermit, CredentialActivity, DEFAULT_REQUEST_SLOT_UNITS,
+    AccountService, AccountSlotPermit, AgySelectionRequest, CredentialActivity,
+    DEFAULT_REQUEST_SLOT_UNITS,
 };
 use crate::service::agy_contract::{
     AGY_CANDIDATE_SHA256, AGY_REQUEST_SECONDS, AgyAccessSnapshot,
@@ -97,9 +98,17 @@ pub(super) struct MessagesIngress {
     pub raw: Bytes,
     pub headers: HeaderMap,
     pub session: RequestSession,
+    pub auxiliary: MessagesAuxiliary,
     pub started: Instant,
     pub cutover: Option<InferenceCutover>,
     pub full_egress: bool,
+}
+
+/// 已按原客户端协议核对的 AGY Messages 辅助请求。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MessagesAuxiliary {
+    None,
+    Compaction,
 }
 
 struct GenerationInput {
@@ -115,6 +124,7 @@ struct GenerationInput {
     protocol: ResponseProtocol,
     messages_tier: Option<&'static str>,
     search: Option<SearchRequest>,
+    compaction: bool,
 }
 
 /// 完成账号、凭据与发送器准备的生成请求。
@@ -168,18 +178,40 @@ struct ToolTurn {
 struct HistoryClosure {
     signal: watch::Sender<bool>,
     environment: ExecutionLocation,
-    generation: String,
-    request_seq: u64,
+    identity: HistoryCloseIdentity,
+}
+
+enum HistoryCloseIdentity {
+    Worker {
+        generation: String,
+        request_seq: u64,
+    },
+    Tui {
+        revision: String,
+        session: Uuid,
+        worker: Uuid,
+        credential_generation: i64,
+    },
 }
 
 impl HistoryClosure {
     fn confirmed(&self, envelope: &Value, attempt_id: &str) -> bool {
         let proof = &envelope["history_closed"];
-        envelope["environment_id"] == self.environment.environment_id
-            && envelope["environment_generation"].as_u64() == Some(self.environment.generation)
+        event_environment_matches(envelope, Some(&self.environment))
             && proof["request_id"] == attempt_id
-            && proof["generation"] == self.generation
-            && proof["request_seq"].as_u64() == Some(self.request_seq)
+            && match &self.identity {
+                HistoryCloseIdentity::Worker { generation, request_seq } => {
+                    proof["generation"] == *generation
+                        && proof["request_seq"].as_u64() == Some(*request_seq)
+                }
+                HistoryCloseIdentity::Tui { revision, session, worker, credential_generation } => {
+                    envelope["status"] == "completed"
+                        && tui_adapter_revision(envelope) == Some(revision)
+                        && envelope["credential_generation"].as_i64() == Some(*credential_generation)
+                        && proof["native_cascade_id"].as_str().and_then(|id| id.parse::<Uuid>().ok()) == Some(*session)
+                        && proof["worker_id"].as_str().and_then(|id| id.parse::<Uuid>().ok()) == Some(*worker)
+                }
+            }
     }
 }
 
@@ -413,7 +445,7 @@ impl ContinuationClaim {
         {
             return Err(AppError::AgyToolReplayUnavailable);
         }
-        let scope = tool_scope(self.receipt.scope.starts_with("tui:"), self.replay.session_scope.as_deref());
+        let scope = receipt_scope(&self.receipt.scope, self.replay.session_scope.as_deref());
         let started = self
             .service
             .receipts
@@ -686,6 +718,11 @@ fn gemini_error_body(error: AppError) -> (StatusCode, Value) {
             (StatusCode::BAD_GATEWAY, "UNAVAILABLE", error.to_string())
         }
         error @ AppError::AgyToolReplayUnavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "UNAVAILABLE",
+            error.to_string(),
+        ),
+        error @ (AppError::AgyCredentialRefreshFailed | AppError::AgyCredentialRefreshTimeout) => (
             StatusCode::SERVICE_UNAVAILABLE,
             "UNAVAILABLE",
             error.to_string(),
@@ -1359,7 +1396,7 @@ impl GeminiService {
         let validate_receipt = |receipt: &Receipt| {
             if receipt.token != token.id
                 || !eligible(receipt.account)
-                || !receipt.scope.is_empty() && receipt.scope != tool_scope(receipt.scope.starts_with("tui:"), explicit_session)
+                || !receipt.scope.is_empty() && receipt.scope != receipt_scope(&receipt.scope, explicit_session)
                 || receipt.shape != key.shape
                 || !receipt.body.is_empty() && receipt.body != body_key
             {
@@ -1630,7 +1667,11 @@ impl GeminiService {
         cutover: Option<InferenceCutover>,
         body: &Value,
     ) -> Result<Continuation, AppError> {
-        let scope = session_scope(explicit_session);
+        let scope = if receipt.as_ref().is_some_and(|receipt| receipt.scope.starts_with(TUI_PARKED_SCOPE)) {
+            receipt_scope(TUI_PARKED_SCOPE, explicit_session)
+        } else {
+            session_scope(explicit_session)
+        };
         let batch = ToolBatch::read(body)?.ok_or_else(|| tool_mismatch(None))?;
         let fresh_batch = receipt.is_none().then(|| key.clone());
         let receipt = receipt.unwrap_or_else(|| {
@@ -1825,6 +1866,7 @@ async fn generate_inner(
             protocol: ResponseProtocol::Gemini,
             messages_tier: None,
             search: None,
+            compaction: false,
         },
     )
     .await
@@ -1846,7 +1888,12 @@ pub(super) async fn generate_messages(
         let model = input.request["model"].as_str().unwrap_or_default();
         validate_model(model)?;
         let streaming = messages::streaming(&input.request)?;
-        let search = SearchRequest::from_messages(&input.request)?;
+        let compaction = input.auxiliary == MessagesAuxiliary::Compaction;
+        let search = if compaction {
+            None
+        } else {
+            SearchRequest::from_messages(&input.request)?
+        };
         let (converted, messages_tier) = if search.is_some() {
             (
                 messages::ConvertedRequest {
@@ -1863,10 +1910,15 @@ pub(super) async fn generate_messages(
             )
         };
         let messages::ConvertedRequest {
-            body,
+            mut body,
             summary,
             system_context,
         } = converted;
+        if compaction && let Some(fields) = body.as_object_mut() {
+            // 压缩读取已有工具记录生成正文。只读历史读页仍可以由候选自行声明。
+            fields.remove("tools");
+            fields.remove("toolConfig");
+        }
         if let Some(summary) = summary {
             let models = gemini_model_names(model, None);
             let media = requested_media(&body)?;
@@ -1903,6 +1955,7 @@ pub(super) async fn generate_messages(
                 protocol: ResponseProtocol::Messages,
                 messages_tier,
                 search,
+                compaction,
             },
         )
         .await
@@ -1946,6 +1999,7 @@ async fn execute(
         protocol,
         messages_tier,
         search,
+        compaction,
     } = input;
     let ingress_headers = headers
         .iter()
@@ -1998,18 +2052,22 @@ async fn execute(
     }
     let http_request_id =
         diagnostics::current_request_id().unwrap_or_else(|| Uuid::new_v4().to_string());
-    let continuation = service
-        .continuation(
-            &token,
-            model,
-            &body,
-            explicit_session,
-            protocol,
-            &http_request_id,
-            deadline,
-            cutover.clone(),
-        )
-        .await;
+    let continuation = if compaction {
+        Ok(None)
+    } else {
+        service
+            .continuation(
+                &token,
+                model,
+                &body,
+                explicit_session,
+                protocol,
+                &http_request_id,
+                deadline,
+                cutover.clone(),
+            )
+            .await
+    };
     let derived_session_id = match &continuation {
         Ok(Some(Continuation::Replay(replay))) => replay.derived_session_id.clone(),
         Ok(Some(Continuation::Generate(_, _, claim))) => claim.replay.derived_session_id.clone(),
@@ -2099,19 +2157,19 @@ async fn execute(
                     scheduling,
                 )
             } else {
-                let (model_index, account, scheduling) = timeout_at(deadline, async {
-                    let mut accounts = account_svc
-                        .agy_candidates(&token, &model_names, &media)
-                        .await?;
-                    if let Some((_, _, Some(receipt))) = &history {
-                        accounts.retain(|(_, account)| account.id == receipt.account);
-                    }
-                    account_svc
-                        .select_agy_smart(session.key(), &model_names, accounts, streaming)
-                        .await
-                })
-                .await
-                .map_err(|_| AppError::AdmissionLimited { retry_after: 1 })??;
+                let (model_index, account, scheduling) = account_svc
+                    .select_agy_smart(AgySelectionRequest {
+                        token: &token,
+                        models: &model_names,
+                        media: &media,
+                        session_key: session.key(),
+                        receipt_account: history.as_ref().and_then(|(_, _, receipt)| {
+                            receipt.as_ref().map(|value| value.account)
+                        }),
+                        streaming,
+                        deadline,
+                    })
+                    .await?;
                 let resolved = &model_names[model_index];
                 let claim = if let Some((key, body_key, receipt)) = &history {
                     let native =
@@ -2418,6 +2476,8 @@ async fn execute(
     };
     let response_model = model.requested.clone();
     let explicit_session = explicit_session.map(str::to_owned);
+    let native_agent = runtime_transport::tui_cli_format(&headers).is_some()
+        && runtime_transport::tui_agent_header(&headers).is_ok_and(|hint| hint.is_some());
     tokio::spawn(async move {
         let closing = cutover.clone();
         let result = async {
@@ -2449,7 +2509,8 @@ async fn execute(
                     &request_id, token.id, snapshot.clone(), &model.resolved, native_model.clone(),
                     wire_body, system_prompt_policy.clone(), deadline, capture_requested,
                     full_egress, gif_frames, disable_safety_filtering, AgyOperation::Generate, explicit_session.as_deref(),
-                    previous_turn.as_ref().map(|(_, attempt, revision, _)| (attempt.as_str(), revision.as_deref())),
+                    previous_turn.as_ref().filter(|_| claim.as_ref().is_none_or(|claim| !claim.used_history))
+                        .map(|(_, attempt, revision, _)| (attempt.as_str(), revision.as_deref())),
                     streaming, matches!(protocol, ResponseProtocol::Messages),
                 ) => upstream,
             };
@@ -2511,6 +2572,7 @@ async fn execute(
                 derived_session_id,
                 protocol,
                 explicit_session,
+                native_agent,
                 cutover,
                 claim.as_mut(),
                 &mut output,
@@ -2986,8 +3048,7 @@ async fn history_closure_requires_the_original_worker_and_request() {
             generation: 7,
             assignment_revision: None,
         },
-        generation: "fixture-worker".into(),
-        request_seq: 1,
+        identity: HistoryCloseIdentity::Worker { generation: "fixture-worker".into(), request_seq: 1 },
     };
     let mut envelope = json!({"environment_id":"fixture-environment","environment_generation":7,
         "history_closed":{"request_id":"fixture-attempt","generation":"fixture-worker","request_seq":1}});
@@ -3001,6 +3062,41 @@ async fn history_closure_requires_the_original_worker_and_request() {
     );
     let (_signal, closed) = watch::channel(true);
     assert!(!wait_for_history_closure(Some(closed), Instant::now()).await);
+}
+
+#[cfg(test)]
+#[test]
+fn tui_park_closure_requires_the_completed_original_worker_and_revision() {
+    let (signal, _) = watch::channel(false);
+    let revision = "d".repeat(64);
+    let worker = Uuid::new_v4();
+    let session = Uuid::new_v4();
+    let closure = HistoryClosure {
+        signal,
+        environment: ExecutionLocation {
+            node_key: "local".into(), environment_id: "fixture-environment".into(), generation: 7,
+            assignment_revision: None,
+        },
+        identity: HistoryCloseIdentity::Tui { revision: revision.clone(), session, worker, credential_generation: 5 },
+    };
+    let envelope = json!({"type":"job_finalized","backend":"agy_tui","protocol_version":2,
+        "source_sha256":AGY_CANDIDATE_SHA256,"adapter_revision":revision,"status":"completed",
+        "environment_id":"fixture-environment","environment_generation":7,"credential_generation":5,
+        "history_closed":{"request_id":"fixture-attempt","native_cascade_id":session.to_string(),"worker_id":worker.to_string()}});
+    assert!(closure.confirmed(&envelope, "fixture-attempt"));
+    assert!(!closure.confirmed(&envelope, "wrong-attempt"));
+    for (pointer, replacement) in [
+        ("/environment_generation", json!(8)),
+        ("/credential_generation", json!(6)),
+        ("/adapter_revision", json!("e".repeat(64))),
+        ("/history_closed/worker_id", json!(Uuid::new_v4().to_string())),
+        ("/history_closed/native_cascade_id", json!(Uuid::new_v4().to_string())),
+        ("/status", json!("cancelled")),
+    ] {
+        let mut wrong = envelope.clone();
+        *wrong.pointer_mut(pointer).unwrap() = replacement;
+        assert!(!closure.confirmed(&wrong, "fixture-attempt"));
+    }
 }
 
 struct EventReader {
@@ -3195,6 +3291,16 @@ fn event_environment_matches(event: &Value, location: Option<&ExecutionLocation>
 fn tool_scope(tui: bool, session: Option<&str>) -> String {
     let scope = session_scope(session);
     if tui { format!("tui:{scope}") } else { scope }
+}
+
+const TUI_PARKED_SCOPE: &str = "tui:parked:";
+
+fn receipt_scope(recorded: &str, session: Option<&str>) -> String {
+    if recorded.starts_with(TUI_PARKED_SCOPE) {
+        format!("{TUI_PARKED_SCOPE}{}", session_scope(session))
+    } else {
+        tool_scope(recorded.starts_with("tui:"), session)
+    }
 }
 
 fn tui_adapter_revision(event: &Value) -> Option<&str> {
@@ -3595,6 +3701,7 @@ async fn drive(
     derived_session_id: Option<String>,
     protocol: ResponseProtocol,
     explicit_session: Option<String>,
+    native_agent: bool,
     mut cutover: Option<InferenceCutover>,
     mut claim: Option<&mut ContinuationClaim>,
     output: &mut GeminiOutput,
@@ -3621,6 +3728,8 @@ async fn drive(
     let mut ingress_sent = false;
     let mut cutting_over = false;
     let mut history_closure: Option<HistoryClosure> = None;
+    let mut tui_park_requested = false;
+    let mut tui_park_confirmed = false;
     let mut published_batch = None;
     let mut finalized = false;
     let mut input_rejected = false;
@@ -3782,6 +3891,7 @@ async fn drive(
                 && let Some(turn) = service.registry().turns.get_mut(request_id)
             {
                 // 保留工具归属的同时归还账号许可。历史续轮提交时重新准入。
+                tui_park_confirmed = tui_park_requested;
                 turn.admission.take();
                 closure.signal.send_replace(true);
             }
@@ -4226,7 +4336,14 @@ async fn drive(
                         .then(|| explicit_session.clone())
                         .flatten()
                         .and_then(|session| SearchTurn::new(session, &calls));
-                    let mode = if tui || search.is_some() {
+                    let park_tui = tui && search.is_none() && explicit_session.is_some()
+                        && matches!(protocol, ResponseProtocol::Messages)
+                        && native["native_tui_tool_parkable"] == true
+                        && (calls.iter().any(|call| call["name"] == "Agent")
+                            || native_agent && calls.len() == 1 && calls[0]["name"] == "SubagentHandback");
+                    let mode = if park_tui {
+                        AgyToolContinuationMode::History
+                    } else if tui || search.is_some() {
                         AgyToolContinuationMode::Claim
                     } else {
                         configured_mode
@@ -4245,15 +4362,21 @@ async fn drive(
                             .ok_or_else(|| {
                                 AppError::BadGateway("AGY历史工具轮环境归属缺失".into())
                             })?;
-                        let generation = native["generation"]
-                            .as_str()
-                            .filter(|id| !id.is_empty())
-                            .ok_or_else(|| {
-                                AppError::BadGateway("AGY历史工具轮内核身份缺失".into())
+                        let identity = if park_tui {
+                            let (revision, session, worker) = tui_call_owner.as_ref().ok_or_else(|| {
+                                AppError::BadGateway("AGY TUI 待停放的工具归属缺失".into())
                             })?;
-                        let request_seq = native["request_seq"].as_u64().ok_or_else(|| {
-                            AppError::BadGateway("AGY历史工具轮请求序号缺失".into())
-                        })?;
+                            HistoryCloseIdentity::Tui {
+                                revision: revision.clone(), session: *session, worker: *worker,
+                                credential_generation: snapshot.credential_generation,
+                            }
+                        } else {
+                            let generation = native["generation"].as_str().filter(|id| !id.is_empty())
+                                .ok_or_else(|| AppError::BadGateway("AGY历史工具轮内核身份缺失".into()))?;
+                            let request_seq = native["request_seq"].as_u64()
+                                .ok_or_else(|| AppError::BadGateway("AGY历史工具轮请求序号缺失".into()))?;
+                            HistoryCloseIdentity::Worker { generation: generation.into(), request_seq }
+                        };
                         let bytes = service.reserve_history(
                             &body["contents"],
                             client_contents.as_ref(),
@@ -4263,8 +4386,7 @@ async fn drive(
                         history_closure = Some(HistoryClosure {
                             signal,
                             environment,
-                            generation: generation.into(),
-                            request_seq,
+                            identity,
                         });
                         (Some(receiver), Some(bytes))
                     };
@@ -4272,7 +4394,9 @@ async fn drive(
                         observer.continuation_path(
                             configured_mode,
                             mode == AgyToolContinuationMode::History,
-                            (configured_mode != mode).then_some(if tui { "tui_waiting" } else { "web_search" }),
+                            if park_tui { Some("tui_parked") } else if configured_mode != mode {
+                                Some(if tui { "tui_waiting" } else { "web_search" })
+                            } else { None },
                         );
                     }
                     let contents = client_contents.as_ref().unwrap_or(&body["contents"]);
@@ -4280,11 +4404,17 @@ async fn drive(
                         contents.as_array().ok_or_else(|| invalid("AGY工具批次缺少历史"))?, &calls);
                     let signatures: Vec<_> = call_signatures.iter().map(|signature|
                         signature.as_deref().map(receipts::digest)).collect();
-                    let receipt = Receipt::new(&key, account.id, tool_scope(tui, explicit_session.as_deref()), Some(request_id), signatures);
+                    let scope = if park_tui {
+                        receipt_scope(TUI_PARKED_SCOPE, explicit_session.as_deref())
+                    } else {
+                        tool_scope(tui, explicit_session.as_deref())
+                    };
+                    let receipt = Receipt::new(&key, account.id, scope, Some(request_id), signatures);
                     if !service.receipts.insert(&key, &receipt).await? {
                         return Err(tool_mismatch(None));
                     }
                     published_batch = Some(key.exact);
+                    tui_park_requested = park_tui;
                     service.registry().turns.insert(
                         request_id.into(),
                         ToolTurn {
@@ -4342,18 +4472,19 @@ async fn drive(
                     completed = true;
                     output.complete(claim.as_deref_mut()).await;
                     if mode == AgyToolContinuationMode::History {
-                        // 取消登记与关闭证明使用独立连接。登记回包丢失时继续读取原作业。
-                        reader.deadline = tool_deadline
-                            .min(Instant::now() + Duration::from_secs(AGY_REQUEST_SECONDS as u64));
+                        // 停放控制与关闭证明使用独立连接。登记回包丢失时继续读取原作业。
+                        let close_limit = if park_tui { AGY_JOB_CLOSE_LIMIT } else { Duration::from_secs(AGY_REQUEST_SECONDS as u64) };
+                        reader.deadline = tool_deadline.min(Instant::now() + close_limit);
                         let (transport, original, until) =
                             (transport.clone(), attempt_id.clone(), reader.deadline);
                         tokio::spawn(async move {
-                            if transport
-                                .cancel_agy(&original, token_id, until)
-                                .await
-                                .is_err()
-                            {
-                                tracing::warn!(attempt_id = %original, "AGY历史续轮取消登记待核对");
+                            let result = if park_tui {
+                                transport.finish_agy_tools(&original, token_id, json!({"tuiPark":true}), until, false).await
+                            } else {
+                                transport.cancel_agy(&original, token_id, until).await
+                            };
+                            if result.is_err() {
+                                tracing::warn!(attempt_id = %original, "AGY历史续轮停放待核对");
                             }
                         });
                     }
@@ -4470,16 +4601,21 @@ async fn drive(
                     observer.finalized(event["status"].as_str().unwrap_or("error"));
                 }
                 finalized = true;
+                if !cutting_over && completed && tui_park_requested
+                    && let Some(closure) = history_closure.take().filter(|closure| closure.confirmed(&event, &attempt_id))
+                    && service.registry().turns.get(request_id).is_some_and(|turn| turn.retained)
+                {
+                    tui_park_confirmed = true;
+                    closure.signal.send_replace(true);
+                }
                 break;
             }
         }
     }
     if finalized && let Some(key) = published_batch.as_deref() {
-        if service
-            .receipts
-            .source_closed(key, request_id)
-            .await
-            .is_err()
+        // 物理退出仍可释放账号。凭据或档案失配时，工具账本继续保留待核对状态。
+        if (!tui_park_requested || tui_park_confirmed)
+            && service.receipts.source_closed(key, request_id).await.is_err()
         {
             tracing::warn!(request_id, "AGY已收口工具轮的持久回执待核对");
         }
