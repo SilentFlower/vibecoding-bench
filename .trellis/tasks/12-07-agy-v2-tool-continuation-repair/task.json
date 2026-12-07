@@ -1,0 +1,41 @@
+{
+  "id": "agy-v2-tool-continuation-repair",
+  "name": "agy-v2-tool-continuation-repair",
+  "title": "修复 AGY V2 工具回填与续轮恢复的 400",
+  "description": "修复 Claude Code 的回填追加输入、活跃续轮凭据换代和超时后的续问，并补齐可归属的诊断。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "platform",
+  "priority": "P2",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-12-07",
+  "completedAt": "2026-12-07",
+  "closeout": {
+    "status": "closed",
+    "closedAt": "2026-12-07T04:31:06Z",
+    "blockers": []
+  },
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "progress": {
+    "completedSteps": [
+      "修复 AGY V2 工具回填与续轮恢复",
+      "完成 AGY V2 隔离回环及定向验证",
+      "将 AGY V2 修复合入 flower2api"
+    ],
+    "partialStep": null,
+    "nextStep": "配套网关和账号发送器随系统发布上线",
+    "notes": "AGY V1 完整多轮回放触及总限时，V1 并行回填与响应重读定向验证通过。",
+    "updatedAt": "2026-12-07T04:31:05Z"
+  }
+}
