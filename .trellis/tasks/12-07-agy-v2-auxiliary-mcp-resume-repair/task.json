@@ -1,0 +1,115 @@
+{
+  "id": "agy-v2-auxiliary-mcp-resume-repair",
+  "name": "agy-v2-auxiliary-mcp-resume-repair",
+  "title": "修复 AGY V2 标题旁路与 MCP 会话恢复",
+  "description": "保留 manage_task 回读修复，一并处理标题与建议隔离、工具名别名、MCP 能力变更后的会话恢复和受控失败诊断。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "gateway",
+  "priority": "P2",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-12-07",
+  "completedAt": "2026-12-07",
+  "closeout": {
+    "status": "closed",
+    "closedAt": "2026-12-07T08:00:24Z",
+    "blockers": []
+  },
+  "branch": null,
+  "base_branch": "flower2api",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "intentRouting": {
+      "autoCreated": true,
+      "createdAt": "2026-12-07T06:04:51Z",
+      "contextKey": "codex_01a24e35-fe8d-7f90-a3b0-bc353e2a715e",
+      "implementationStarted": false,
+      "baseline": {
+        "head": "31683ea422ed04417ff268331543d9c40a0b64d6",
+        "status": [
+          {
+            "status": " M",
+            "path": ".trellis/spec/orchestrator/backend/account-runtime-v3.md"
+          },
+          {
+            "status": " M",
+            "path": "agy-candidates/tui-1.5.20/services/orchestrator/agy_runtime/interactive.py"
+          },
+          {
+            "status": " M",
+            "path": "agy-candidates/tui-1.5.20/services/orchestrator/agy_runtime/tui_caller_tools.py"
+          },
+          {
+            "status": " M",
+            "path": "deploy/flower2api/SYSTEM-UPDATES.md"
+          },
+          {
+            "status": " M",
+            "path": "deploy/flower2api/test_agy_artifact.py"
+          },
+          {
+            "status": " M",
+            "path": "services/orchestrator/agy_kernel_release.py"
+          }
+        ],
+        "repositories": [
+          {
+            "root": ".",
+            "head": "31683ea422ed04417ff268331543d9c40a0b64d6",
+            "status": [
+              {
+                "status": " M",
+                "path": ".trellis/spec/orchestrator/backend/account-runtime-v3.md"
+              },
+              {
+                "status": " M",
+                "path": "agy-candidates/tui-1.5.20/services/orchestrator/agy_runtime/interactive.py"
+              },
+              {
+                "status": " M",
+                "path": "agy-candidates/tui-1.5.20/services/orchestrator/agy_runtime/tui_caller_tools.py"
+              },
+              {
+                "status": " M",
+                "path": "deploy/flower2api/SYSTEM-UPDATES.md"
+              },
+              {
+                "status": " M",
+                "path": "deploy/flower2api/test_agy_artifact.py"
+              },
+              {
+                "status": " M",
+                "path": "services/orchestrator/agy_kernel_release.py"
+              }
+            ],
+            "worktreeDiffSha256": "6fa3280db916186bf6bd20ec717680f896fce351c0cd8361e5ad6000ee274ec8",
+            "indexDiffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "untracked": [],
+            "conflicts": [],
+            "integration": [],
+            "fingerprint": "a67e9e99db8984e8e83acda5d8b6993cdfdf8e96cd9b9dce5c1eac6ee033dd33"
+          }
+        ],
+        "fingerprint": "e1c425b9644f48d0ba6a494ef32fa1882addad9f26c45faac4e34360b1f69655"
+      }
+    }
+  },
+  "progress": {
+    "updatedAt": "2026-12-07T08:00:23Z",
+    "completedSteps": [
+      "完成并推送 AGY V2 辅助请求、MCP 会话恢复和受控诊断修复，复核候选登记包并通过本地回归"
+    ],
+    "partialStep": null,
+    "nextStep": "确认 v1.55.2 正式发版预览后启动签名发布",
+    "notes": "已确认本次推送范围和当前验收状态。真实账号的模型工具回填待现场验收。"
+  }
+}
