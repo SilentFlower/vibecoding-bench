@@ -13,6 +13,7 @@ import subprocess
 import termios
 import time
 from contextlib import closing, suppress
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from threading import Event
@@ -27,7 +28,7 @@ from .credentials import TOKEN_PATH, publish_access_document, read_private
 from .headless_search import PERMISSIONS, _fields, _only
 from .storage import private_dir
 from . import tui_history
-from .tui_caller_tools import CallerTools, _same_json, tool_definitions
+from .tui_caller_tools import CallerTools, _same_json, internal_tools_completed, tool_definitions
 from .tui_rejections import STANDARD_FIELD
 from .tui_caller_stdio import SERVER
 
@@ -46,6 +47,7 @@ TRANSCRIPT = Path('.gemini/antigravity-cli/brain')
 READY = b'? for shortcuts'
 TERMINAL_STOP_SECONDS = 2
 LIVE_TEXT_POLL_SECONDS = .05
+INTERNAL_TOOLS = frozenset(('manage_task', 'list_resources', 'read_resource'))
 TERMINAL_CONTROLS = re.compile(r'[\x00-\x08\x0b-\x1f\x7f]')
 ANSI = re.compile(rb'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Za-z0-9])')
 QUERIES = {
@@ -192,6 +194,38 @@ def _cancelled_receipt(cancelled, prompt):
     raise InputError('agy_tui_history_unverified')
 
 
+def _internal_tool_calls(row: dict) -> list[dict] | None:
+    calls = row.get('tool_calls')
+    if (isinstance(calls, list) and calls and all(isinstance(call, dict)
+            and isinstance(call.get('name'), str) and call['name'] in INTERNAL_TOOLS
+            and isinstance(call.get('args', {}), dict) for call in calls)):
+        return calls
+    return None
+
+
+@dataclass
+class _ToolProgress:
+    """保存本轮已核对的内置步骤正文及仍等执行回执的计划。"""
+
+    step: int | None = None
+    text: str = ''
+    pending: tuple[int, list[dict], str] | None = None
+
+    def confirm(self, home, session, following):
+        """累计与下个模型步配对的进度文字。@param home 原生 HOME。@param session 本轮会话。
+        @param following 后续模型步。@return 已核对待确认步骤时为真。
+        """
+        if self.pending is None:
+            return True
+        step, calls, text = self.pending
+        if not internal_tools_completed(home, session, step, following, calls):
+            return False
+        self.step = step
+        self.text += text
+        self.pending = None
+        return True
+
+
 def verify_history(folder, previous, history):
     """核对同会话原生档案的已完成用户和模型正文。@param folder 原调用方作用域。
     @param previous 实际确认的原生会话及末步。@param history 调用方完整前缀。@return 无。
@@ -213,6 +247,7 @@ def verify_history(folder, previous, history):
     home = (folder / 'workspaces' / workspace if workspace else folder) / 'home'
     checked = 0
     pending = None
+    progress = _ToolProgress()
     final_step = None
 
     def skip_cancelled(turn):
@@ -256,15 +291,27 @@ def verify_history(folder, previous, history):
                     if step > checkpoint and not recorded:
                         raise InputError('agy_tui_history_mismatch')
                     pending = prompt, recorded, legacy
+                    progress = _ToolProgress()
                 else:
                     if not pending or row['source'] != 'MODEL' or row['model'] != previous['model']:
                         raise InputError('agy_tui_history_unverified')
                     if pending[1]:
                         continue
-                    if row['status'] == 'ERROR':
+                    status = row['status']
+                    if status not in ('ERROR', 'DONE') or (status == 'DONE' and step > checkpoint):
+                        raise InputError('agy_tui_history_mismatch')
+                    if not progress.confirm(home, session, step):
+                        raise InputError('agy_tui_history_mismatch')
+                    if status == 'ERROR':
                         continue
-                    if (step > checkpoint or row['status'] != 'DONE' or not isinstance(text, str)
-                            or history[checked:checked + 2] != [pending[0], text]):
+                    calls = _internal_tool_calls(row)
+                    if calls is not None and (text is None or isinstance(text, str)):
+                        # 原生中间步和下一段正文对外按同一用户轮保存。
+                        progress.pending = step, calls, text or ''
+                        continue
+                    if text is None and progress.text and row.get('tool_calls', []) == []:
+                        text = ''
+                    if not isinstance(text, str) or history[checked:checked + 2] != [pending[0], progress.text + text]:
                         raise InputError('agy_tui_history_mismatch')
                     pending = None
                     checked += 2
@@ -594,7 +641,7 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
             image_count=None, allow_empty_suggestion=False):
     brain = home / TRANSCRIPT
     if not brain.is_dir():
-        return None, None, False, None
+        return None, None, False, None, None
     roots = [brain / resume] if resume else list(brain.iterdir())
     for root in roots:
         if not _native_id(root):
@@ -608,13 +655,14 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
         answer = None
         empty_suggestion = None
         failed_step = None
+        progress = _ToolProgress()
         cancelled_step = None
         usage_by_step = {}
         with transcript.open('rb') as stream:
             for line in stream:
                 if not line.endswith(b'\n'):
                     if cancel_receipt:
-                        return root.name, None, False, user_step
+                        return root.name, None, False, user_step, None
                     break
                 row = json.loads(line)
                 step = row['step_index']
@@ -659,29 +707,37 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                         raise InputError('agy_tui_native_error')
                     # 已归属的失败模型步骤之后可有原厂重试提示。先等待该轮的后续步骤。
                     projectable = False
-                elif user_step is not None and kind == 'PLANNER_RESPONSE' and row['status'] == 'ERROR':
+                elif user_step is not None and kind == 'PLANNER_RESPONSE' and row['status'] in ('ERROR', 'DONE'):
                     if answer is not None or row['source'] != 'MODEL' or row.get('model') != model:
                         raise InputError('agy_tui_unverified_answer')
-                    if cancel_receipt and row.get('error') == 'context canceled by user':
-                        cancelled_step = step
-                    empty_suggestion = None
-                    failed_step = step
-                    usage_by_step[step] = _model_usage(row)
-                    projectable = False
-                elif user_step is not None and kind == 'PLANNER_RESPONSE' and row['status'] == 'DONE':
-                    native_calls = row.get('tool_calls', [])
-                    empty = not native_calls and not content
-                    if (answer is not None or row['source'] != 'MODEL' or row.get('model') != model
-                            or not isinstance(native_calls, list) or empty and not allow_empty_suggestion
-                            or content is not None and not isinstance(content, str)):
+                    if not progress.confirm(home, root.name, step):
                         raise InputError('agy_tui_unverified_answer')
                     usage_by_step[step] = _model_usage(row)
+                    if row['status'] == 'ERROR':
+                        if cancel_receipt and row.get('error') == 'context canceled by user':
+                            cancelled_step = step
+                        empty_suggestion = None
+                        failed_step = step
+                        projectable = False
+                        continue
+                    native_calls = row.get('tool_calls', [])
+                    empty = not native_calls and not content and not progress.text
+                    if (not isinstance(native_calls, list) or empty and not allow_empty_suggestion
+                            or content is not None and not isinstance(content, str)):
+                        raise InputError('agy_tui_unverified_answer')
+                    # 内置工具由 CLI 自行消费，继续同一用户轮前须核对同批执行回执。
+                    internal_calls = _internal_tool_calls(row)
+                    if internal_calls is not None:
+                        progress.pending = step, internal_calls, content or ''
+                        empty_suggestion = None
+                        projectable = False
+                        continue
                     # 只累计归属本轮且每一步都有观测值的字段，同一步最多记一次。
                     usage = {key: sum(attempt[key] for attempt in usage_by_step.values())
                              for key in usage_by_step[step] if all(key in attempt for attempt in usage_by_step.values())}
                     # 原厂输出计数含思考量。把合计单独交给宿主，保留 Gemini 分项未知。
                     output_tokens = usage.pop('output_tokens', None)
-                    answer = {'session': root.name, 'step': step, 'text': content or '', 'usage': usage,
+                    answer = {'session': root.name, 'step': step, 'text': progress.text + (content or ''), 'usage': usage,
                               'output_tokens': output_tokens}
                     if native_calls:
                         answer['native_calls'] = native_calls
@@ -695,9 +751,9 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
         if user_step is not None:
             if cancel_receipt:
                 receipt = {'cancelled_step': cancelled_step} if cancelled_step is not None else None
-                return root.name, receipt, False, user_step
-            return root.name, answer or empty_suggestion, projectable, user_step
-    return None, None, False, None
+                return root.name, receipt, False, user_step, None
+            return root.name, answer or empty_suggestion, projectable, user_step, progress
+    return None, None, False, None, None
 
 
 def _live_planner(home, session, after_step):
@@ -737,6 +793,8 @@ class Conversation:
             raise InputError('agy_tui_history_mismatch')
         declarations = [*self.tools, self.history.definition(self.page_reader)] if self.page_reader else self.tools
         self.caller = CallerTools(folder, declarations) if declarations else None
+        # 恢复会话时原厂保留创建时的 Agent 选项，不能从这一轮的声明推断已继承能力。
+        self.inherit_mcp = previous.get('inherit_mcp') if previous else bool(declarations)
         self.planned_calls = None
         self.prompt = None
         self.input_image_count = 0
@@ -830,7 +888,7 @@ class Conversation:
         with suppress(OSError, ValueError, KeyError, TypeError):
             while True:
                 terminal.advance(until, closing)
-                _, receipt, _, _ = _answer(self.home, self.resume, self.cursor, self.prompt, self.model,
+                _, receipt, _, _, _ = _answer(self.home, self.resume, self.cursor, self.prompt, self.model,
                                             after_planner=self.after_planner, cancel_receipt=True, image_count=self.input_image_count)
                 if receipt:
                     if not can_continue:
@@ -846,7 +904,7 @@ class Conversation:
             # 空闲期间可能出现重绘或迟到步骤。写入新问题前再核对原 PTY。
             while terminal.pending or select.select([terminal.master], [], [], 0)[0]:
                 terminal.advance(until, cancelled)
-            _, receipt, _, _ = _answer(self.home, self.resume, self.cursor, self.prompt, self.model,
+            _, receipt, _, _, _ = _answer(self.home, self.resume, self.cursor, self.prompt, self.model,
                                         cancel_receipt=True, image_count=self.input_image_count)
         except (OSError, ValueError, KeyError, TypeError) as error:
             if isinstance(error, InputError) and str(error) in ('request_cancelled', 'request_deadline_exceeded'):
@@ -868,7 +926,7 @@ class Conversation:
             # 同进程差分重绘可能没有再次输出快捷键提示。以本轮原生完成档案确认回复。
             if not terminal.pending:
                 visible = projection.prefix() if projection else ''
-                owner, answer, projectable, user_step = _answer(
+                owner, answer, projectable, user_step, progress = _answer(
                     self.home, self.resume, self.cursor, self.prompt, self.model, visible,
                     after_planner=self.after_planner, image_count=self.input_image_count,
                     allow_empty_suggestion=allow_empty_suggestion)
@@ -904,16 +962,24 @@ class Conversation:
                 if owner and project and started_tool is None:
                     step = None
                     raw_call = None
-                    prefix = visible if live_step is None and projectable else ''
+                    prefix = visible if live_step is None and projectable else progress.text
                     # 读页工具可能吞掉整个中间模型步。该步骤仍由完成档案决定是否公开。
-                    if not self.page_reader and (not sent or live_step is not None) and time.monotonic() >= next_read:
+                    if (not self.page_reader and (not sent or live_step is not None or progress.step is not None
+                                                  or progress.pending is not None) and time.monotonic() >= next_read):
                         next_read = time.monotonic() + LIVE_TEXT_POLL_SECONDS
                         after_step = self.after_planner if self.after_planner is not None else user_step
+                        if progress.pending is not None:
+                            after_step = progress.pending[0]
+                        elif progress.step is not None:
+                            after_step = progress.step
                         live = _live_planner(self.home, owner, after_step)
-                        # 库里尚无正文时，保留原终端正文回退及其顺序。
-                        if live is not None and (live[1] is not None or not prefix):
+                        # 回执先归属原批次，再从下一步继续输出。提前读库失败时等正式完成档案。
+                        if (live is not None and (live[1] is not None or not projectable or not prefix)
+                                and progress.confirm(self.home, owner, live[0])):
                             step, text, raw_call = live
-                            prefix = text or ''
+                            prefix = progress.text + (text or '')
+                    if progress.step is not None and live_step is not None and live_step <= progress.step:
+                        live_step = None
                     if (live_step is None or live_step == step) and len(prefix) > len(sent) and prefix.startswith(sent):
                         project(owner, self.worker_id, prefix[len(sent):])
                         sent, live_step = prefix, step

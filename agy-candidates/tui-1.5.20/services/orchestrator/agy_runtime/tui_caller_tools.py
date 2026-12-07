@@ -5,6 +5,8 @@ from pathlib import Path
 import sqlite3
 import sys
 from tempfile import TemporaryDirectory
+from time import monotonic, sleep
+from uuid import UUID
 
 from . import tui_caller_stdio
 from .tool_schema import caller_arguments, mcp_declarations
@@ -12,6 +14,11 @@ from .contract import InputError
 from .gemini_contract import checked_fields, definitions
 from .headless_search import FRAME_LIMIT, _fields, _only
 from .tui_caller_stdio import SERVER, publish
+
+
+CALLER_DB_TIMEOUT = .1
+INTERNAL_TOOL_DB_TIMEOUT = .5
+MCP_PREFIX = 'mcp_' + SERVER + '_'
 
 
 def tool_definitions(body):
@@ -52,9 +59,8 @@ def _public_call(native, names):
     name, args = native['name'], native['args']
     if not isinstance(args, dict):
         raise InputError('agy_tui_native_tool_mismatch')
-    prefix = 'mcp_' + SERVER + '_'
-    if name.startswith(prefix):
-        tool = name[len(prefix):]
+    if name.startswith(MCP_PREFIX):
+        tool = name[len(MCP_PREFIX):]
         args = {key: value for key, value in args.items() if key != 'toolSummary'}
     elif name == 'call_mcp_tool' and args.get('ServerName') == SERVER:
         tool, args = args.get('ToolName'), args.get('Arguments')
@@ -72,6 +78,123 @@ def _native_call(raw):
             'args': json.loads(_only(fields, 3))}
 
 
+def _creation_inherit_mcp(blob, session, agent):
+    fields = _fields(blob)
+    if _only(fields, 6) != session.encode() or _only(_fields(_only(fields, 4)), 1) != agent.encode():
+        return None
+    # 1.5.20 在轨迹 10.18.4.3.1 冻结有效继承选项。改写 Agent 文件后恢复仍保留创会值。
+    blob = _only(fields, 10)
+    for number in (18, 4, 3):
+        blob = _only(_fields(blob), number)
+    flag = _fields(blob).get(1)
+    return flag == [1] if flag in ([0], [1]) else None
+
+
+def session_mcp_capability(home: Path, session: str, checkpoint: int, agent: str) -> bool | None:
+    """读取旧会话的实际 MCP 能力。
+    @param home 原检查点的私有 HOME。@param session 原生会话。@param checkpoint 已确认的末步。
+    @param agent 固定原生 Agent 名称。@return 创会能力、旧档案中真实执行的证明或未知。
+    """
+    if not isinstance(session, str) or type(checkpoint) is not int or checkpoint < 0:
+        return None
+    try:
+        if str(UUID(session)) != session:
+            return None
+        database = home / '.gemini/antigravity-cli/conversations' / (session + '.db')
+        if not database.is_file() or database.resolve() != database:
+            return None
+        # 此处只读取已结束会话。库暂忙时保留原会话，避免拖住监督器调度锁。
+        with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
+            db.execute('BEGIN')
+            if not db.execute('SELECT 1 FROM trajectory_meta WHERE cascade_id=?', (session,)).fetchone():
+                return None
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trajectory_metadata_blob'").fetchone():
+                row = db.execute("SELECT data FROM trajectory_metadata_blob WHERE id='main' AND length(data)<=?",
+                                 (FRAME_LIMIT,)).fetchone()
+                if row and isinstance(row[0], bytes):
+                    try:
+                        capability = _creation_inherit_mcp(row[0], session, agent)
+                    except (TypeError, ValueError):
+                        capability = None
+                    if capability is not None:
+                        return capability
+            # 早期档案也可以用已确认的真实执行证明能力。用户文案和计划中的工具名不构成证据。
+            rows = db.execute("""SELECT metadata FROM steps
+                WHERE idx<=? AND step_type=132 AND status=3 AND step_format=0 AND length(metadata)<=?
+                AND (instr(metadata, ?) > 0 OR instr(metadata, ?) > 0)""",
+                (checkpoint, FRAME_LIMIT, MCP_PREFIX.encode(), b'call_mcp_tool'))
+            for (metadata,) in rows:
+                try:
+                    call = _native_call(_only(_fields(metadata), 4))
+                except (TypeError, ValueError):
+                    continue
+                name, args = call['name'], call['args']
+                if call['id'] and isinstance(args, dict) and (
+                        name.startswith(MCP_PREFIX) and len(name) > len(MCP_PREFIX)
+                        or name == 'call_mcp_tool' and args.get('ServerName') == SERVER
+                        and isinstance(args.get('ToolName'), str) and args['ToolName']
+                        and isinstance(args.get('Arguments'), dict)):
+                    return True
+    except (OSError, sqlite3.Error, ValueError):
+        pass
+    return None
+
+
+def _task_completion(database, session, step, following, transcript, timeout):
+    if not database.is_file():
+        return None
+    if database.resolve() != database:
+        return False
+    # 同一读快照绑定模型计划和工具执行。转录的 GENERIC 行本身没有调用 ID。
+    with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=timeout)) as db:
+        db.execute('BEGIN')
+        row = db.execute("""SELECT step_payload FROM steps
+            WHERE idx=? AND step_type=15 AND status=3 AND step_format=0 AND length(step_payload)<=?
+            AND EXISTS (SELECT 1 FROM trajectory_meta WHERE cascade_id=?)""",
+            (step, FRAME_LIMIT, session)).fetchone()
+        if not row:
+            return None
+        planned = [_native_call(value) for value in _fields(_only(_fields(row[0]), 20)).get(7, [])]
+        # 1.5.20 已向模型返回的执行结果包括 DONE、INVALID 和 ERROR。
+        rows = db.execute("""SELECT metadata FROM steps
+            WHERE idx>? AND idx<? AND step_type=132 AND status IN (3, 4, 7) AND step_format=0 AND length(metadata)<=?""",
+            (step, following, FRAME_LIMIT))
+        executed = [_native_call(_only(_fields(metadata), 4)) for (metadata,) in rows]
+    expected = {call['id']: call for call in planned}
+    actual = {call['id']: call for call in executed}
+    listed = [{'name': call.get('name'), 'args': call.get('args', {})} for call in transcript]
+    if (not expected or '' in expected or len(planned) != len(expected) or len(executed) != len(actual)
+            or not _same_json(listed, [{key: call[key] for key in ('name', 'args')} for call in planned])
+            or not _same_json(actual, {call_id: expected.get(call_id) for call_id in actual})):
+        return False
+    return True if len(actual) == len(expected) else None
+
+
+def internal_tools_completed(home: Path, session: str, step: int, following: int, transcript: list[dict]) -> bool:
+    """确认 CLI 已在同一会话完成中间工具步骤。
+    @param home 原生 HOME。@param session 会话。@param step 工具计划。@param following 后续模型步骤。
+    @param transcript 转录中的调用。@return 原生库证实同批调用已全部执行。
+    """
+    database = home / '.gemini/antigravity-cli/conversations' / (session + '.db')
+    deadline = monotonic() + INTERNAL_TOOL_DB_TIMEOUT
+    while (remaining := deadline - monotonic()) > 0:
+        try:
+            completed = _task_completion(database, session, step, following, transcript, remaining)
+            if completed is not None:
+                return completed
+        except sqlite3.OperationalError as error:
+            code = getattr(error, 'sqlite_errorcode', 0)
+            if (code & 0xff) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                return False
+        except (OSError, sqlite3.Error, TypeError, ValueError):
+            return False
+        # 转录与执行库分别写入。释放旧快照后再读取，两个写入次序都能核对。
+        remaining = deadline - monotonic()
+        if remaining > 0:
+            sleep(min(.01, remaining))
+    return False
+
+
 class CallerTools:
     """保管单个 PTY 的 stdio 信箱、模型调用批次及真实执行步。"""
 
@@ -79,7 +202,8 @@ class CallerTools:
         """准备一次进程私有目录。@param folder 本会话根。@param tools 标准声明。@return 无。"""
         self.temp = TemporaryDirectory(dir=folder, prefix='caller-')
         self.folder = Path(self.temp.name)
-        registered, self.names = mcp_declarations(tools)
+        # CLI 按拼接了服务名的完整名称检查 64 字符上限。
+        registered, self.names = mcp_declarations(tools, max_name_length=64 - len(MCP_PREFIX))
         publish(self.folder / 'definitions.json', registered)
         self.handled = set()
         self.used_ids = set()
@@ -130,7 +254,7 @@ class CallerTools:
 
     def _bind(self):
         batch = self.batch
-        with closing(sqlite3.connect(batch['database'].as_uri() + '?mode=ro', uri=True, timeout=.1)) as db:
+        with closing(sqlite3.connect(batch['database'].as_uri() + '?mode=ro', uri=True, timeout=CALLER_DB_TIMEOUT)) as db:
             # 同一只读快照避免在原厂提交下一步的同时混用两个时间点的轨迹内容。
             db.execute('BEGIN')
             row = db.execute('SELECT step_payload FROM steps WHERE idx=? AND step_type=15 AND status=3 '

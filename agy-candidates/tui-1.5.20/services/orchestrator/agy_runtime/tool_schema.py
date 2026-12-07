@@ -169,12 +169,14 @@ def _wrap_caller_schema(schema):
     return {**outer, 'type':'object', 'properties':{'arguments':inner}, 'required':['arguments']}
 
 
-def mcp_declarations(definitions):
-    """为固定原厂登记独立的工具名称和参数。@param definitions MCP 格式的公开声明。@return 原厂声明和本轮可逆名称表。"""
+def mcp_declarations(definitions, max_name_length=64):
+    """为固定原厂登记独立的工具名称和参数。@param definitions MCP 格式的公开声明。
+    @param max_name_length 留给 MCP 声明中的工具名的长度。@return 原厂声明和本轮可逆名称表。
+    """
     occupied = {d['name'] for d in definitions}
     aliases = {}
     for name in sorted(occupied):
-        if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,63}', name):
+        if len(name) <= max_name_length and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]*', name):
             aliases[name] = name
         else:
             base = 'fn_' + sha256(name.encode()).hexdigest()[:32]

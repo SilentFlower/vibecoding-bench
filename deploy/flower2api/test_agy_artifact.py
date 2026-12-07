@@ -265,12 +265,13 @@ planner = {'step_index': 2, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'stat
 def classify(text, messages=True):
     body = {'contents': [{'role': 'model', 'parts': [{'text': '此前回复'}]},
                          {'role': 'user', 'parts': [{'text': text}]}]}
-    return tui_supervisor._messages_auxiliary({'body': body, 'messages_history': messages}, text)
+    return tui_supervisor._messages_auxiliary({'body': body, 'messages_history': messages, 'tool_definitions': []}, text)
 
 with patch.object(tui_supervisor, 'SUGGESTION_SHA', sha256(prompt.encode()).hexdigest()):
     assert classify(prompt) == 'suggestion'
     assert classify(prompt, messages=False) is None
     assert classify('[SUGGESTION MODE: 用户自己的问题]') is None
+assert classify(tui_supervisor.LEGACY_SUGGESTION) == 'suggestion'
 
 with tempfile.TemporaryDirectory() as directory:
     home = Path(directory)
@@ -451,6 +452,426 @@ with TemporaryDirectory() as tmp:
 """
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
             check=True)
+
+    def test_tui_mcp_names_reserve_space_for_the_cli_prefix(self) -> None:
+        """验证长工具名登记、原工具身份、参数及 stdio 回填。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+from contextlib import closing
+from hashlib import sha256
+import json
+from pathlib import Path
+from select import select
+import sqlite3
+from subprocess import PIPE, Popen
+import sys
+from tempfile import TemporaryDirectory
+from time import monotonic, sleep
+from uuid import uuid4
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime.tool_schema import mcp_declarations
+from agy_runtime.tui_caller_tools import CallerTools, MCP_PREFIX
+from agy_runtime.tui_caller_stdio import __file__ as stdio_script
+
+long_names = ['mcp__' + 'n' * (size - 5) for size in (47, 48, 54, 64, 65)]
+collision = 'fn_' + sha256(long_names[1].encode()).hexdigest()[:32]
+definitions = [{'name': name, 'description': '合成工具',
+    'inputSchema': {'type': 'object', 'properties': {'toolSummary': {'type': 'string'}}}}
+    for name in [*long_names, collision]]
+registered, _ = mcp_declarations(definitions)
+assert [tool['name'] for tool in registered[:4]] == long_names[:4]
+assert registered[4]['name'] != long_names[4]
+
+def field(tag, value):
+    size = len(value)
+    length = bytearray()
+    while size >= 128:
+        length.append(size & 127 | 128)
+        size >>= 7
+    return tag + length + bytes([size]) + value
+
+with TemporaryDirectory() as folder:
+    home = Path(folder)
+    caller = CallerTools(home, definitions)
+    try:
+        registered = json.loads((caller.folder / 'definitions.json').read_bytes())
+        wire_names = [tool['name'] for tool in registered]
+        assert len(wire_names) == len(set(wire_names))
+        assert wire_names[0] == long_names[0] and wire_names[-1] == collision
+        assert all(name != wire for name, wire in zip(long_names[1:], wire_names[1:]))
+        session, trajectory = str(uuid4()), str(uuid4())
+        database = home / '.gemini/antigravity-cli/conversations' / (session + '.db')
+        database.parent.mkdir(parents=True)
+        planned, executions, wire_calls, expected = [], [], [], []
+        for index, (declared, original) in enumerate(zip(registered, definitions), 1):
+            full = MCP_PREFIX + declared['name']
+            assert len(full) <= 64
+            arguments = {'toolSummary': '原始业务参数'}
+            wired = {'arguments': arguments, 'toolSummary': '原厂摘要'}
+            identity = f'fixture-call-{index}'
+            raw = (field(b'\x0a', identity.encode()) + field(b'\x12', full.encode())
+                   + field(b'\x1a', json.dumps(wired, ensure_ascii=False).encode()))
+            public = {'id': identity, 'name': original['name'], 'args': arguments}
+            assert caller.live_call(raw) == public
+            planned.append(field(b'\x3a', raw))
+            executions.append((index, field(b'\x22', raw)))
+            expected.append(public)
+            wire_calls.append({'name': full, 'args': wired})
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_format INTEGER,'
+                'status INTEGER, metadata BLOB, step_payload BLOB); CREATE TABLE trajectory_meta(cascade_id TEXT, trajectory_id TEXT);')
+            db.execute('INSERT INTO trajectory_meta VALUES (?, ?)', (session, trajectory))
+            db.execute('INSERT INTO steps VALUES (0, 15, 0, 3, NULL, ?)', (field(b'\xa2\x01', b''.join(planned)),))
+            db.executemany('INSERT INTO steps VALUES (?, 132, 0, 3, ?, NULL)', executions)
+            db.commit()
+
+        with Popen([sys.executable, '-I', '-B', stdio_script, str(caller.folder)], stdin=PIPE, stdout=PIPE) as process:
+            try:
+                for index, (wire, call) in enumerate(zip(wire_names, wire_calls), 1):
+                    packet = {'jsonrpc':'2.0','id':index,'method':'tools/call','params':{'name':wire,
+                        'arguments':{'arguments':call['args']['arguments']},'_meta':{'antigravity.google/conversation_id':session,
+                        'antigravity.google/root_conversation_id':session,'progressToken':f'{trajectory}:{index}'}}}
+                    process.stdin.write((json.dumps(packet) + '\n').encode())
+                process.stdin.flush()
+                until = monotonic() + 3
+                while len(list(caller.folder.glob('call-*'))) < len(expected):
+                    assert monotonic() < until, '原始 stdio 调用未全部到达'
+                    sleep(.01)
+                assert caller.observe(home, {'session':session,'step':0,'native_calls':wire_calls}) == expected
+                caller.accept([{**call,'response':{'content':call['name']}} for call in expected])
+                while not caller.deliver():
+                    assert monotonic() < until, '原始 stdio 回填未全部送达'
+                    sleep(.01)
+                assert select([process.stdout], [], [], 1)[0]
+                returned = [json.loads(process.stdout.readline()) for _ in expected]
+                assert {item['id']:item['result']['structuredContent'] for item in returned} == {
+                    index:{'content':call['name']} for index, call in enumerate(expected,1)}
+            finally:
+                process.terminate()
+    finally:
+        caller.close()
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
+                        str(artifact.REPO / 'services/orchestrator')], check=True)
+
+    def test_tui_legacy_capability_uses_frozen_agent_or_completed_native_tool(self) -> None:
+        """核对缺少字段的旧会话能力、SQLite 归属及已确认末步。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import sys
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive as tui
+from agy_runtime.tui_caller_tools import session_mcp_capability
+
+def field(tag, value):
+    return tag + bytes([len(value)]) + value
+
+def creation(flag, session, agent=tui.AGENT_NAME):
+    mode = b'\x08' + bytes([flag])
+    options = field(b'\x1a', mode)
+    effective = field(b'\x22', options)
+    config = field(b'\x92\x01', effective)
+    return field(b'\x22', field(b'\x0a', agent.encode())) + field(b'\x32', session.encode()) + field(b'\x52', config)
+
+def receipt(name, args=b'{}'):
+    return field(b'\x22', field(b'\x0a', b'fixture-call')+field(b'\x12', name)+field(b'\x1a', args))
+
+with TemporaryDirectory() as folder:
+    home, session = Path(folder) / 'home', str(uuid4())
+    database = home / tui.TRANSCRIPT.parent / 'conversations' / (session + '.db')
+    database.parent.mkdir(parents=True)
+    work = home.parent / 'work/.agents/agents'
+    work.mkdir(parents=True)
+    (work / (tui.AGENT_NAME + '.md')).write_text('inheritMcp: true\n')
+    with closing(sqlite3.connect(database)) as db:
+        db.executescript('CREATE TABLE trajectory_meta(cascade_id TEXT);'
+                         'CREATE TABLE trajectory_metadata_blob(id TEXT PRIMARY KEY, data BLOB);'
+                         'CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER,'
+                         'step_format INTEGER, metadata BLOB);')
+        db.execute('INSERT INTO trajectory_meta VALUES (?)', (session,))
+
+        def set_frozen(flag, owner=session, agent=tui.AGENT_NAME):
+            db.execute("INSERT OR REPLACE INTO trajectory_metadata_blob VALUES ('main', ?)",
+                       (creation(flag, owner, agent),))
+            db.commit()
+
+        def check():
+            return session_mcp_capability(home, session, 10, tui.AGENT_NAME)
+
+        set_frozen(0)
+        assert check() is False
+        set_frozen(1)
+        assert check() is True
+        set_frozen(1, str(uuid4()))
+        assert check() is None
+        set_frozen(1, agent='foreign-agent')
+        assert check() is None
+        db.execute('DROP TABLE trajectory_metadata_blob')
+        # 仅在参数里提及名称、生成中的调用及确认点之后的动作均不提供能力证明。
+        rows = [(2, 132, 3, 0, receipt(b'manage_task', b'{"text":"mcp_flowercaller_Read"}')),
+                (4, 132, 8, 0, receipt(b'mcp_flowercaller_Read')),
+                (6, 132, 3, 0, receipt(b'call_mcp_tool', b'{"ServerName":"foreign"}')),
+                (11, 132, 3, 0, receipt(b'mcp_flowercaller_Read'))]
+        db.executemany('INSERT INTO steps VALUES (?,?,?,?,?)', rows)
+        db.commit()
+        assert check() is None
+        db.execute('UPDATE steps SET status=3 WHERE idx=4')
+        db.commit()
+        assert check() is True
+        db.execute('UPDATE steps SET status=8 WHERE idx=4')
+        db.execute('UPDATE steps SET metadata=? WHERE idx=6',
+                   (receipt(b'call_mcp_tool', b'{"ServerName":"flowercaller","ToolName":"Read","Arguments":{}}'),))
+        db.commit()
+        assert check() is True
+        db.execute('UPDATE trajectory_meta SET cascade_id=?', (str(uuid4()),))
+        db.commit()
+        assert check() is None
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
+                        str(artifact.REPO / 'services/orchestrator')], check=True)
+
+    def test_tui_reads_final_reply_after_verified_manage_task(self) -> None:
+        """核对 CLI 工具回执晚到、读库锁忙及旧纯文本检查点的续轮。@return 无。"""
+        orchestrator = artifact.REPO / 'services/orchestrator'
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+from contextlib import closing
+import json
+from pathlib import Path
+import sqlite3
+import sys
+from tempfile import TemporaryDirectory
+from threading import Timer
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive as tui, tui_caller_tools
+
+prompt, model, session = '合成问题', '合成型号', str(uuid4())
+user = {'step_index': 4, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+        'content': f'<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n'}
+tool = {'name': 'manage_task', 'args': {'status': 'done'}}
+planner = {'step_index': 6, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+           'model': model, 'content': None, 'tool_calls': [tool], 'input_tokens': 10, 'cache_read_tokens': 2,
+           'output_tokens': 3}
+execution = {'step_index': 7, 'type': 'GENERIC', 'source': 'MODEL', 'status': 'DONE'}
+reply = {'step_index': 8, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+         'model': model, 'content': '最终正文', 'input_tokens': 13, 'cache_read_tokens': 3, 'output_tokens': 5}
+
+def field(tag, value):
+    return tag + bytes([len(value)]) + value
+
+def call(identity):
+    return (field(b'\x0a', identity) + field(b'\x12', b'manage_task')
+            + field(b'\x1a', b'{"status":"done"}'))
+
+with TemporaryDirectory() as tmp:
+    folder = Path(tmp)
+    home = folder / 'home'
+    transcript = home / tui.TRANSCRIPT / session / '.system_generated/logs/transcript_full.jsonl'
+    database = home / tui.TRANSCRIPT.parent / 'conversations' / (session + '.db')
+    transcript.parent.mkdir(parents=True)
+    database.parent.mkdir()
+    with closing(sqlite3.connect(database)) as db:
+        db.executescript('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER,'
+            'step_format INTEGER, metadata BLOB, step_payload BLOB); CREATE TABLE trajectory_meta (cascade_id TEXT);')
+        db.execute('INSERT INTO trajectory_meta VALUES (?)', (session,))
+        db.execute('INSERT INTO steps VALUES (6, 15, 3, 0, NULL, ?)',
+                   (field(b'\xa2\x01', field(b'\x3a', call(b'cli-call'))),))
+        db.commit()
+
+        def append(*rows):
+            with transcript.open('a', encoding='utf-8') as output:
+                output.writelines(json.dumps(row) + '\n' for row in rows)
+
+        def record_execution(identity):
+            db.execute('INSERT INTO steps VALUES (7, 132, 3, 0, ?, NULL)', (field(b'\x22', call(identity)),))
+            db.commit()
+
+        def finish():
+            record_execution(b'cli-call')
+            append(execution, reply)
+
+        append(user)
+        actor = tui.Conversation.__new__(tui.Conversation)
+        actor.home, actor.resume, actor.cursor = home, session, 3
+        actor.prompt, actor.model, actor.worker_id = prompt, model, 'worker'
+        actor.after_planner, actor.page_reader, actor.input_image_count = None, None, 0
+        actor.caller = Mock()
+        actor.caller.observe.return_value = None
+        actor.caller.live_call.return_value = None
+        project_tool = Mock()
+        actions = iter([lambda: append(planner), finish])
+        actor.terminal = SimpleNamespace(pending=False, has_error_card=False, advance=lambda *_: next(actions)())
+        done = actor._wait(None, None, None, Mock(), project_tool)
+        assert done['text'] == '最终正文' and done['step'] == 8 and actor.cursor == 8
+        assert done['usage'] == {'promptTokenCount': 28, 'cachedContentTokenCount': 5}
+        assert done['output_tokens'] == 8
+        actor.caller.observe.assert_not_called()
+        project_tool.assert_not_called()
+
+        previous = {'phase': 'ready', 'session': session, 'step': 8, 'model': model, 'structured_history': False}
+        history = [prompt, '最终正文']
+        with patch.object(tui_caller_tools, 'sleep') as wait:
+            tui.verify_history(folder, previous, history)
+            wait.assert_not_called()
+
+        db.execute('DELETE FROM steps WHERE idx=7')
+        db.commit()
+        with patch.object(tui_caller_tools, 'sleep', side_effect=lambda _: record_execution(b'cli-call')) as wait:
+            assert tui._answer(home, session, 3, prompt, model)[1]['text'] == '最终正文'
+            wait.assert_called_once()
+
+        with closing(sqlite3.connect(database, check_same_thread=False)) as writer:
+            writer.execute('BEGIN EXCLUSIVE')
+            unlock = Timer(.2, writer.rollback)
+            unlock.start()
+            try:
+                assert tui._answer(home, session, 3, prompt, model)[1]['text'] == '最终正文'
+            finally:
+                unlock.join()
+
+        db.execute('DELETE FROM steps WHERE idx=7')
+        db.commit()
+        try:
+            tui._answer(home, session, 3, prompt, model)
+        except tui.InputError as error:
+            assert str(error) == 'agy_tui_unverified_answer'
+        else:
+            raise AssertionError('缺少执行证明时不得交付后续模型正文')
+
+        record_execution(b'other-call')
+        with patch.object(tui_caller_tools, 'sleep') as wait:
+            try:
+                tui.verify_history(folder, previous, history)
+            except tui.InputError as error:
+                assert str(error) == 'agy_tui_history_mismatch'
+            else:
+                raise AssertionError('错配的执行证明不得进入历史')
+            wait.assert_not_called()
+        db.execute('DELETE FROM steps WHERE idx=7')
+        db.commit()
+        record_execution(b'cli-call')
+
+        # 下一轮按旧纯文本检查点校验前缀，随后仍在同一原生会话交付。
+        tui.verify_history(folder, previous, history)
+        follow_prompt = '下一轮用户问题'
+        append({**user, 'step_index': 9, 'content': f'<USER_REQUEST>\n{follow_prompt}\n</USER_REQUEST>\n'},
+               {**reply, 'step_index': 10, 'content': '下一轮最终正文'})
+        actor.prompt = follow_prompt
+        actor.terminal.advance = lambda *_: None
+        following = actor._wait(None, None, None, Mock(), project_tool)
+        assert following['text'] == '下一轮最终正文' and actor.cursor == 10
+        tui.verify_history(folder, {**previous, 'step': 10}, [*history, follow_prompt, following['text']])
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
+            check=True)
+
+    def test_tui_streams_after_verified_read_only_tool_errors(self) -> None:
+        """核对原厂 ERROR 和 INVALID 回执后流式正文、留空终步及历史。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+from contextlib import closing
+from itertools import product
+import json
+from pathlib import Path
+import sqlite3
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive as tui
+
+def field(tag, value):
+    return tag + bytes([len(value)]) + value
+
+for (name, status, result_status, args), final_text in product((
+    ('list_resources', 7, 'ERROR', {'ServerName':'fixture'}),
+    ('read_resource', 4, 'INVALID', {}),
+), ('恢复后正文。', '', None)):
+    with TemporaryDirectory() as directory:
+        folder, session = Path(directory), str(uuid4())
+        home = folder / 'home'
+        transcript = home / tui.TRANSCRIPT / session / '.system_generated/logs/transcript_full.jsonl'
+        database = home / tui.TRANSCRIPT.parent / 'conversations' / (session + '.db')
+        transcript.parent.mkdir(parents=True)
+        database.parent.mkdir()
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript('PRAGMA journal_mode=WAL; CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER,'
+                'status INTEGER, step_format INTEGER, metadata BLOB, step_payload BLOB);'
+                'CREATE TABLE trajectory_meta(cascade_id TEXT);')
+            db.execute('INSERT INTO trajectory_meta VALUES (?)', (session,))
+            db.commit()
+            call = (field(b'\x0a', b'fixture-call') + field(b'\x12', name.encode())
+                    + field(b'\x1a', json.dumps(args).encode()))
+
+            def row(idx, kind='PLANNER_RESPONSE', source='MODEL', status='DONE', **values):
+                with transcript.open('a') as out:
+                    out.write(json.dumps(dict(step_index=idx, type=kind, model='fixture-model',
+                        source=source, status=status, **values)) + '\n')
+
+            def planner(idx, text, status=8, raw=None):
+                payload = field(b'\x0a', text.encode())
+                if raw:
+                    payload += field(b'\x3a', raw)
+                db.execute('INSERT OR REPLACE INTO steps VALUES (?, 15, ?, 0, NULL, ?)',
+                    (idx, status, field(b'\xa2\x01', payload)))
+                db.commit()
+
+            def execute():
+                planner(1, '正在读取。', 3, call)
+                tool = {'name': name}
+                if args:
+                    tool['args'] = args
+                row(1, content='正在读取。', tool_calls=[tool])
+                db.execute('INSERT INTO steps VALUES(2, 132, ?, 0, ?, NULL)', (status, field(b'\x22', call)))
+                db.commit()
+                row(2, 'GENERIC', status=result_status)
+                planner(3, '恢复后正文' if final_text else '')
+
+            def finish():
+                assert [call.args[2] for call in project.call_args_list] == [
+                    '正在', '读取。' + ('恢复后正文' if final_text else '')]
+                row(3, content=final_text)
+
+            row(0, 'USER_INPUT', 'USER_EXPLICIT', content='<USER_REQUEST>\n合成问题\n</USER_REQUEST>\n')
+            actor = tui.Conversation.__new__(tui.Conversation)
+            actor.home, actor.resume, actor.cursor = home, session, -1
+            actor.prompt, actor.model, actor.worker_id = '合成问题', 'fixture-model', 'worker'
+            actor.after_planner, actor.page_reader, actor.input_image_count = None, None, 0
+            actor.caller = None
+            actions = iter([lambda: planner(1, '正在'), execute, finish])
+            actor.terminal = SimpleNamespace(pending=False, has_error_card=False, advance=lambda *_: next(actions)())
+            project = Mock()
+            with patch.object(tui, 'LIVE_TEXT_POLL_SECONDS', 0):
+                result = actor._wait(None, None, None, project)
+            assert result['text'] == ('。' if final_text else '') and result['step'] == 3
+            checkpoint = {'phase':'ready', 'session':session, 'model':actor.model, 'step':3, 'structured_history':False}
+            public = ['合成问题', '正在读取。' + (final_text or '')]
+            tui.verify_history(folder, checkpoint, public)
+            db.execute('UPDATE steps SET status=8 WHERE idx=2')
+            db.commit()
+            try:
+                tui.verify_history(folder, checkpoint, public)
+            except tui.InputError as error:
+                assert str(error) == 'agy_tui_history_mismatch'
+            else:
+                raise AssertionError('生成中步骤不得当作已返回的执行结果')
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
+                        str(artifact.REPO / 'services/orchestrator')], check=True)
 
     def test_tui_rejections_are_private_bounded_and_keep_control_events(self) -> None:
         """通过实际监督器协议核对拒绝归因、授权、持久化与原回执。@return 无。"""
@@ -755,6 +1176,7 @@ with tempfile.TemporaryDirectory() as folder:
         """覆盖进程退出、终态暂存失败和同会话的安全冷恢复。@return 无。"""
         candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
         program = r"""
+import json
 import os
 import sys
 import tempfile
@@ -770,6 +1192,8 @@ sys.path[:0] = sys.argv[1:]
 from agy_runtime import system_prompt
 from agy_runtime import tui_supervisor as supervisor
 from agy_runtime.contract import InputError
+from agy_runtime.progress_prompt import PROGRESS_INSTRUCTION
+from runtime_files import atomic_json
 
 system_prompt.RULE_FILE = Path(sys.argv[2]) / 'agy_runtime/resources/system-prompt-homoglyph-v1.json'
 submitted, exit_process, tool_waiting = Event(), Event(), Event()
@@ -790,6 +1214,9 @@ class Actor(supervisor.interactive.Conversation):
         self.home = folder
         self.tools = tools or []
         self.history = history
+        self.previous = previous
+        self.system = system
+        self.inherit_mcp = previous.get('inherit_mcp') if previous else bool(self.tools or history and history.reader)
         self.closed = False
         self.caller = None
         self.terminal = SimpleNamespace(process=Mock())
@@ -801,8 +1228,12 @@ class Actor(supervisor.interactive.Conversation):
         self.terminal.process.poll.return_value = 1
 
     def ask(self, prompt, until, cancelled, *, before_write, **options):
+        if prompt == '新工作区在提交前失败':
+            raise InputError('agy_tui_start_failed')
         before_write()
         prompts.append((prompt, options.get('images')))
+        if prompt == '升级后提交超时':
+            raise InputError('request_deadline_exceeded')
         answer = {'session': str(UUID(int=len(actors))), 'worker_id': str(UUID(int=99)),
                   'step': 1, 'text': '合成回复', 'usage': {}}
         if prompt == '原厂失败':
@@ -844,14 +1275,16 @@ with tempfile.TemporaryDirectory() as folder:
         owner = supervisor.TuiSupervisor(config)
         owner.pool.acquire.side_effect = lambda: os.open(os.devnull, os.O_RDONLY)
 
-        def submit(number, contents, session='a' * 64, tools=None, generation=1, **handoff):
+        def submit(number, contents, session='a' * 64, tools=None, generation=1, system=None, tool_config=None, **handoff):
             request = str(UUID(int=number))
             owner.submit({'type': 'submit', 'schema_version': 1, **binding, 'request_id': request,
                 'client_session': session, 'credential_snapshot': {'account_id': 14, 'credential_generation': generation,
                     'access_token': f'synthetic-token-{generation}', 'expires_at': now + 60000, 'email': 'agent@example.invalid'},
                 'api_token_id': 3, 'model': 'gemini-3.8-flash-low', 'native_model': 'MODEL_GEMINI_3_8_FLASH',
                 'deadline_unix_ms': now + 20000, 'capture_enabled': False,
-                'body': {'contents': contents, **({'tools': tools} if tools else {})}, **handoff})
+                'body': {'contents': contents, **({'tools': tools} if tools else {}),
+                         **({'toolConfig': tool_config} if tool_config else {}),
+                         **({'systemInstruction': {'parts': [{'text': system}]}} if system else {})}, **handoff})
             return request
 
         def settle(request):
@@ -941,6 +1374,16 @@ with tempfile.TemporaryDirectory() as folder:
             assert state.read_bytes() == checkpoint and actors[-1].closed and actors[-1].home != main.actor.home
             title = ("<session>\n合成记录\n</session>\n\nWrite the title in the predominant language of the session "
                      "— a stray word or code token in another language doesn't change it, and neither does the English of these instructions.")
+            instruction = '合成标题指令'
+            title_parts = [{'text': supervisor.CLAUDE_IDENTITY}, {'text': instruction}]
+            titled_value = {'body': {'contents': [row(title)], 'systemInstruction': {'parts': title_parts}},
+                            'tool_definitions': []}
+            with patch.object(supervisor, 'TITLE_SYSTEM_SHA', sha256(instruction.encode()).hexdigest()):
+                assert supervisor._messages_auxiliary(titled_value, title) == 'title'
+                title_parts.insert(0, {'text': 'x-anthropic-billing-header: cc_version=2.1.311.abc;'})
+                assert supervisor._messages_auxiliary(titled_value, title) == 'title'
+                title_parts[1] = {'text': '普通系统身份'}
+                assert supervisor._messages_auxiliary(titled_value, title) is None
             policy = {**system_prompt.default_policy(), 'use_native_defaults': True}
             titled = submit(15, [row(title)], session='d' * 64, model='gemini-3.8-flash-high', system_prompt_policy=policy)
             assert settle(titled)[-1]['status'] == 'completed'
@@ -955,6 +1398,21 @@ with tempfile.TemporaryDirectory() as folder:
                 assert settle(resumed)[-1]['status'] == 'completed'
                 assert state.read_bytes() != checkpoint
             assert owner.idle[main_scope].actor is main.actor
+
+            title_policy = {**system_prompt.default_policy(), 'progress_prompt': 'system'}
+            legacy_titles = (
+                ('Please write a 5-10 word title for the following conversation: 合成记录', '普通系统提示'),
+                ('合成主题', 'Analyze if this message indicates a new conversation topic. If it does, extract a 2-3 word title.'),
+            )
+            for number, (question, instruction) in enumerate(legacy_titles, 60):
+                legacy_title = submit(number, [row(question)], session=None, messages_history=True,
+                                      system=instruction, system_prompt_policy=title_policy)
+                assert settle(legacy_title)[-1]['status'] == 'completed'
+                assert actors[-1].closed and actors[-1].system == (instruction or '')
+            plain = submit(62, [row(legacy_titles[0][0])], session='5' * 64, messages_history=True,
+                           system=legacy_titles[0][1], system_prompt_policy=title_policy)
+            assert settle(plain)[-1]['status'] == 'completed'
+            assert PROGRESS_INSTRUCTION in actors[-1].system
 
             owner.config['max_workers'] = 1
             # 清空此前的空闲进程，让这一段只占用一个物理位。
@@ -1047,6 +1505,127 @@ with tempfile.TemporaryDirectory() as folder:
             assert settle(next_request)[-1]['status'] == 'completed'
             assert '有一个 env' in prompts[-1][0] and '合成补充' in prompts[-1][0] and prompts[-1][1]
             assert '合成工具回执' in ''.join(actors[-1].history.pages) and len(delivered) == 2
+
+            owner.config['max_workers'] = 2
+            upgrade_index = '9' * 64
+            first_text = [row('无工具旧轮')]
+            assert settle(submit(50, first_text, session=upgrade_index, generation=3))[-1]['status'] == 'completed'
+            scope, retained = next(reversed(owner.idle.items()))
+            path = owner.sessions / scope / 'session.json'
+            legacy = json.loads(path.read_bytes())
+            assert legacy.pop('inherit_mcp') is False and legacy['structured_history'] is False
+            atomic_json(path, legacy)
+            supplied = [*first_text, row('经内置工具后交付的旧答复', 'model')]
+            system = '迁移后原生会话使用当前系统指令。'
+            system_policy = system_prompt.default_policy()
+            with patch.object(supervisor.tui_caller_tools, 'session_mcp_capability', return_value=False) as probe:
+                failed_start = submit(51, [*supplied, row('新工作区在提交前失败')], session=upgrade_index,
+                                      tools=bash_tools, generation=3)
+                assert settle(failed_start)[-1]['status'] == 'error' and json.loads(path.read_bytes()) == legacy
+                assert retained.actor.closed
+                upgraded = submit(52, [*supplied, row('新会话保留调用方历史')], session=upgrade_index,
+                                  tools=bash_tools, generation=3, system=system, system_prompt_policy=system_policy)
+                assert settle(upgraded)[-1]['status'] == 'completed'
+                assert probe.call_count == 2
+                assert probe.call_args.args == (path.parent / 'home', legacy['session'], legacy['step'],
+                                                supervisor.interactive.AGENT_NAME)
+            migrated = owner.idle[scope].actor
+            checkpoint = json.loads(path.read_bytes())
+            assert migrated.previous is None and migrated.home != retained.actor.home
+            assert system in migrated.system and checkpoint['agent_system_sha256'] != legacy['agent_system_sha256']
+            assert '经内置工具后交付的旧答复' in ''.join(migrated.history.pages)
+            assert checkpoint['session'] != legacy['session'] and checkpoint['inherit_mcp'] is True
+            resumed = submit(53, [*supplied, row('新会话保留调用方历史'), row('合成回复', 'model'), row('带工具热续')],
+                             session=upgrade_index, tools=bash_tools, generation=3,
+                             system=system, system_prompt_policy=system_policy)
+            assert settle(resumed)[-1]['status'] == 'completed' and owner.idle[scope].actor is migrated
+
+            recover_index = '8' * 64
+            assert settle(submit(54, [row('无工具已保存的旧轮')], session=recover_index, generation=3))[-1]['status'] == 'completed'
+            recover_scope, recover_old = next(reversed(owner.idle.items()))
+            assert settle(submit(55, [row('只发当前输入也能新增工具')], session=recover_index,
+                                 tools=bash_tools, generation=3))[-1]['status'] == 'completed'
+            recovered = owner.idle[recover_scope].actor
+            assert recovered.previous is None and recover_old.actor.closed
+            assert '无工具已保存的旧轮' in ''.join(recovered.history.pages)
+
+            fallback_index = '7' * 64
+            assert settle(submit(56, [row('旧公开历史缺失')], session=fallback_index, generation=3))[-1]['status'] == 'completed'
+            fallback_scope, old_actor = next(reversed(owner.idle.items()))
+            path = owner.sessions / fallback_scope / 'session.json'
+            original_checkpoint = path.read_bytes()
+            workers = len(actors)
+            restore_error = InputError('agy_tui_history_unverified', field='/body/contents')
+            with patch.object(supervisor, '_restore_visible_history', side_effect=restore_error):
+                fallback = submit(57, [row('只补发当前问题')], session=fallback_index, tools=bash_tools, generation=3)
+                assert settle(fallback)[-1]['code'] == 'agy_tui_history_unverified'
+            with patch.object(supervisor.interactive, 'CLIENT_HISTORY', False):
+                fallback = submit(58, [*supplied, row('缺少导入能力')], session=fallback_index,
+                                  tools=bash_tools, generation=3)
+                assert settle(fallback)[-1]['code'] == 'agy_tui_external_history_unsupported'
+            known_prefix = [row('旧公开历史缺失'), row('x' * supervisor.tui_history.NATIVE_USER_BYTES, 'model')]
+            fallback = submit(59, [*known_prefix, row('原工具范围限制读页')], session=fallback_index,
+                              tools=bash_tools, generation=3,
+                              tool_config={'functionCallingConfig': {'allowedFunctionNames': ['Bash']}})
+            refusal = settle(fallback)[-1]
+            assert refusal['code'] == 'agy_tui_input_unsupported' and refusal['input_code'] == 'agy_tui_history_reader_required'
+            assert refusal['input_field'] == '/body/toolConfig/functionCallingConfig'
+            assert path.read_bytes() == original_checkpoint and len(actors) == workers and not old_actor.actor.closed
+            assert not (path.parent / 'workspaces').exists()
+            bare = json.loads(original_checkpoint)
+            del bare['visible_history'], bare['history_key']
+            atomic_json(path, bare)
+            before = path.read_bytes()
+            fallback = submit(63, [row('旧检查点仅保存原生坐标')], session=fallback_index, tools=bash_tools, generation=3)
+            assert settle(fallback)[-1]['code'] == 'agy_tui_visible_history_required'
+            assert path.read_bytes() == before and len(actors) == workers and not old_actor.actor.closed
+
+            for index, evidence in enumerate((True, None), 64):
+                enabled_session = f'{index:02x}' * 32
+                first = submit(index, [row('旧会话已启用工具')], session=enabled_session, tools=bash_tools, generation=3)
+                assert settle(first)[-1]['status'] == 'completed'
+                enabled_scope, retained = next(reversed(owner.idle.items()))
+                path = owner.sessions / enabled_scope / 'session.json'
+                previous = json.loads(path.read_bytes())
+                assert previous.pop('inherit_mcp') is True
+                atomic_json(path, previous)
+                retained.actor.inherit_mcp = None
+                with patch.object(supervisor.tui_caller_tools, 'session_mcp_capability', return_value=evidence) as probe:
+                    again = submit(index + 10, [row('继续同一工具会话')], session=enabled_session,
+                                   tools=bash_tools, generation=3)
+                    assert settle(again)[-1]['status'] == 'completed'
+                    assert owner.idle[enabled_scope].actor is retained.actor
+                    assert json.loads(path.read_bytes()).get('inherit_mcp') == evidence
+                    probe.assert_called_once()
+
+            recovering = '6' * 64
+            old_policy = {**system_policy, 'progress_prompt': 'off'}
+            new_policy = {**system_policy, 'progress_prompt': 'system'}
+            original_prompt = [row('系统模式切换前的首轮')]
+            common = {'session': recovering, 'generation': 3, 'system': system}
+            assert settle(submit(76, original_prompt, **common, system_prompt_policy=old_policy))[-1]['status'] == 'completed'
+            scope, _ = next(reversed(owner.idle.items()))
+            path = owner.sessions / scope / 'session.json'
+            previous = json.loads(path.read_bytes())
+            prefix = [*original_prompt, row('合成回复', 'model')]
+            failed_contents = [*prefix, row('升级后提交超时')]
+            upgrade = {**common, 'tools': bash_tools, 'system_prompt_policy': new_policy}
+            failure = settle(submit(77, failed_contents, **upgrade))
+            assert failure[-1]['status'] == 'error'
+            assert any(item.get('event', {}).get('code') == 'request_deadline_exceeded' for item in failure)
+            stopped = json.loads(path.read_bytes())
+            assert stopped['phase'] == 'empty' and stopped['stop_history_key'] == previous['history_key']
+            assert stopped['agent_system_sha256'] == sha256(actors[-1].system.encode()).hexdigest()
+            assert stopped['agent_system_sha256'] != previous['agent_system_sha256']
+            assert stopped['effective_progress_prompt'] == 'system'
+            try:
+                submit(78, failed_contents, **upgrade)
+            except InputError as error:
+                assert str(error) == 'agy_tui_session_uncertain'
+            else:
+                raise AssertionError('可能已经提交的升级问题被再次投给模型')
+            followup = submit(79, [*prefix, row('超时后提出新的问题')], **upgrade)
+            assert settle(followup)[-1]['status'] == 'completed'
         finally:
             exit_process.set()
             owner.close()

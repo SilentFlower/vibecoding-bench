@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 use crate::error::AppError;
 use crate::model::account::{Account, AccountAuthType, AccountStatus, TuiSystemPromptPolicy};
-use crate::model::api_token::ApiToken;
+use crate::model::api_token::{ApiToken, ApiTokenStatus};
 use crate::model::request_diagnostics::{
     DiagnosticParameters, NATIVE_OBSERVATION_HEADER, NativeRequestObservation, RequestLogMode,
     TuiBodySource, TuiInstructionLocation, TuiSessionOrigin,
@@ -1690,33 +1690,32 @@ impl GatewayService {
                 let Some(kind) = kind else {
                     return Ok(None);
                 };
-                let config = *self.warmup_intercept_config.read().await;
-                let local = match kind {
-                    WarmupInterceptType::TextTitle | WarmupInterceptType::JsonTitle => {
-                        config.title_enabled
-                    }
-                    WarmupInterceptType::Suggestion => config.suggestion_enabled,
-                    WarmupInterceptType::HaikuProbe => config.haiku_probe_enabled,
-                    WarmupInterceptType::AutoModeClassifierStage1
-                    | WarmupInterceptType::AutoModeClassifierStage2 => {
-                        auto_mode_classifier_mode_for_type(config, kind).intercepts_upstream()
-                    }
-                };
-                let response = local
-                    .then(|| warmup_intercept_response(kind, config, body))
-                    .transpose()?;
-                (kind.as_str(), response)
+                return self.preprocess_warmup(kind, body).await;
             }
         };
-        diagnostics::settings_preprocessing(policy, response.is_some());
-        if let Some(result) = response.as_ref() {
-            if result.status().is_success() {
-                diagnostics::local_outcome("mock");
-            } else {
-                diagnostics::error_stage("request_policy");
-                diagnostics::local_outcome("local_rejected");
+        record_preprocessing(policy, response.as_ref());
+        Ok(response)
+    }
+
+    async fn preprocess_warmup(
+        &self,
+        kind: WarmupInterceptType,
+        body: &JsonValue,
+    ) -> Result<Option<Response>, AppError> {
+        let config = *self.warmup_intercept_config.read().await;
+        let enabled = match kind {
+            WarmupInterceptType::TextTitle | WarmupInterceptType::JsonTitle => config.title_enabled,
+            WarmupInterceptType::Suggestion => config.suggestion_enabled,
+            WarmupInterceptType::HaikuProbe => config.haiku_probe_enabled,
+            WarmupInterceptType::AutoModeClassifierStage1
+            | WarmupInterceptType::AutoModeClassifierStage2 => {
+                auto_mode_classifier_mode_for_type(config, kind).intercepts_upstream()
             }
-        }
+        };
+        let response = enabled
+            .then(|| warmup_intercept_response(kind, config, body))
+            .transpose()?;
+        record_preprocessing(kind.as_str(), response.as_ref());
         Ok(response)
     }
 
@@ -1839,6 +1838,19 @@ impl GatewayService {
             {
                 return Ok(response);
             }
+            use gemini::MessagesAuxiliary;
+            let warmup = match auxiliary {
+                MessagesAuxiliary::JsonTitle => Some(WarmupInterceptType::JsonTitle),
+                MessagesAuxiliary::TextTitle => Some(WarmupInterceptType::TextTitle),
+                MessagesAuxiliary::Suggestion => Some(WarmupInterceptType::Suggestion),
+                MessagesAuxiliary::None | MessagesAuxiliary::Compaction => None,
+            };
+            if token.status == ApiTokenStatus::Active
+                && let Some(kind) = warmup
+                && let Some(response) = self.preprocess_warmup(kind, &body_map).await?
+            {
+                return Ok(response);
+            }
             return Ok(gemini::generate_messages(
                 service,
                 self.account_svc.clone(),
@@ -1922,9 +1934,9 @@ impl GatewayService {
             .as_deref()
                 == original_session
         {
-            if is_tui_session_title(&body_map) {
+            if is_tui_session_title(&body_map, false, TITLE_SYSTEM_SHA) {
                 Some(TITLE_SESSION_PREFIX)
-            } else if is_tui_prompt_suggestion(&body_map) {
+            } else if is_tui_prompt_suggestion(&body_map, false, SUGGESTION_SHA) {
                 Some(SUGGESTION_SESSION_PREFIX)
             } else if tui_tool_history::is_compaction(&body_map) {
                 Some(COMPACT_SESSION_PREFIX)
@@ -6521,6 +6533,18 @@ fn record_upstream_stream_chunk<S>(state: &mut StreamForwardState<S>, bytes_len:
     state.last_chunk_at = Some(now);
 }
 
+fn record_preprocessing(policy: &'static str, response: Option<&Response>) {
+    diagnostics::settings_preprocessing(policy, response.is_some());
+    if let Some(result) = response {
+        if result.status().is_success() {
+            diagnostics::local_outcome("mock");
+        } else {
+            diagnostics::error_stage("request_policy");
+            diagnostics::local_outcome("local_rejected");
+        }
+    }
+}
+
 fn detect_warmup_intercept(
     body: &serde_json::Value,
     client_type: ClientType,
@@ -7194,48 +7218,41 @@ fn is_json_title_request(body: &serde_json::Value, profile: &ClaudeCodeProfile) 
         })
 }
 
-/// 核对固定客户端自动生成的结构化标题。@param body 已核对来源的公开 Messages。
+const TITLE_SYSTEM_SHA: &str = "765b5ba2fa0a315a3c749c7e54bf5cef450084a745eb01e66371b8b6359d4752";
+const SUGGESTION_SHA: &str = "848ab6d7d37cb9e01ff58d81467438a21ff26e5287bbf510e76d387df592fb0d";
+
+/// 核对固定客户端自动生成的结构化标题。@param body 公开 Messages。
+/// @param forwarded 是否兼容省略传输元数据的转发形态。@param instruction_sha 固定标题指令摘要。
 /// @return 是否可使用不拥有主轮的标题预留。
-fn is_tui_session_title(body: &JsonValue) -> bool {
-    if body["stream"] != true
-        || body.get("tool_choice").is_some()
-        || body
-            .get("tools")
-            .is_some_and(|tools| tools.as_array().is_none_or(|tools| !tools.is_empty()))
-    {
+fn is_tui_session_title(body: &JsonValue, forwarded: bool, instruction_sha: &str) -> bool {
+    if (!forwarded && body["stream"] != true) || !messages_without_tools(body) {
         return false;
     }
-    let Some([billing, identity, title_system]) = body["system"].as_array().map(Vec::as_slice)
-    else {
-        return false;
+    let (identity, title_system) = match body["system"].as_array().map(Vec::as_slice) {
+        Some([billing, identity, title]) if is_claude_code_billing_system_block(billing) => {
+            (identity, title)
+        }
+        Some([identity, title]) if forwarded => (identity, title),
+        _ => return false,
     };
-    // 模型和预算随客户端配置而变。摘要与运行时固定 2.1.293 的标题提示词一致。
-    const TITLE_SYSTEM_SHA: &str =
-        "765b5ba2fa0a315a3c749c7e54bf5cef450084a745eb01e66371b8b6359d4752";
-    if !is_claude_code_billing_system_block(billing)
-        || !is_claude_code_identity_system_block(identity)
+    // 固定提示词及独立会话包装识别业务用途。可选的 billing 和结构化格式用于兼容原版。
+    if !is_claude_code_identity_system_block(identity)
         || title_system["type"] != "text"
         || !title_system["text"].as_str().is_some_and(|text| {
-            format!("{:x}", Sha256::digest(text.as_bytes())) == TITLE_SYSTEM_SHA
+            format!("{:x}", Sha256::digest(text.as_bytes())) == instruction_sha
         })
-    {
-        return false;
-    }
-    let Some([message]) = body["messages"].as_array().map(Vec::as_slice) else {
-        return false;
-    };
-    let Some([content]) = message["content"].as_array().map(Vec::as_slice) else {
-        return false;
-    };
-    let format = &body["output_config"]["format"];
-    let schema = &format["schema"];
-    message["role"] == "user"
-        && content["type"] == "text"
-        && content["text"].as_str().is_some_and(|text| {
+        || !single_user_text(body).is_some_and(|text| {
             text.strip_prefix("<session>\n")
                 .is_some_and(|transcript| transcript.contains("\n</session>\n\n"))
         })
-        && format["type"] == "json_schema"
+    {
+        return false;
+    }
+    let Some(format) = body.pointer("/output_config/format") else {
+        return forwarded;
+    };
+    let schema = &format["schema"];
+    format["type"] == "json_schema"
         && schema["type"] == "object"
         && schema["required"] == serde_json::json!(["title"])
         && schema["additionalProperties"] == false
@@ -7247,10 +7264,10 @@ fn is_tui_session_title(body: &JsonValue) -> bool {
         })
 }
 
-/// 核对固定 2.1.293 建议请求。@param body 已核对来源的公开 Messages。
+/// 核对固定建议请求。@param body 公开 Messages。
+/// @param forwarded 是否兼容非流式转发。@param instruction_sha 固定建议指令摘要。
 /// @return 是否为已经观测的独立建议输入。
-fn is_tui_prompt_suggestion(body: &JsonValue) -> bool {
-    const SUGGESTION_SHA: &str = "848ab6d7d37cb9e01ff58d81467438a21ff26e5287bbf510e76d387df592fb0d";
+fn is_tui_prompt_suggestion(body: &JsonValue, forwarded: bool, instruction_sha: &str) -> bool {
     let Some((last, history)) = body["messages"]
         .as_array()
         .and_then(|rows| rows.split_last())
@@ -7258,17 +7275,44 @@ fn is_tui_prompt_suggestion(body: &JsonValue) -> bool {
         return false;
     };
     // 原版保留普通对话与工具声明用于缓存。独立建议指令是最后一条完整 user 消息。
-    body["stream"] == true
+    (forwarded || body["stream"] == true)
         && last["role"] == "user"
         && history.last().is_some_and(|row| row["role"] == "assistant")
-        && body
-            .pointer("/system/0/text")
-            .and_then(JsonValue::as_str)
-            .is_some_and(|text| text.starts_with("x-anthropic-billing-header: cc_version=2.1.293."))
-        && last["content"].as_str().is_some_and(|text| {
-            text.starts_with("[SUGGESTION MODE:")
-                && format!("{:x}", Sha256::digest(text.as_bytes())) == SUGGESTION_SHA
-        })
+        && last
+            .get("content")
+            .and_then(strict_single_text_content)
+            .is_some_and(|text| {
+                text.starts_with("[SUGGESTION MODE:")
+                    && format!("{:x}", Sha256::digest(text.as_bytes())) == instruction_sha
+            })
+}
+
+fn agy_warmup(headers: &HeaderMap, body: &JsonValue) -> Option<gemini::MessagesAuxiliary> {
+    use gemini::MessagesAuxiliary;
+
+    // 原工具回执归原作业。辅助请求形状识别失败时由原入口继续处理。
+    if tui_tool_history::has_result(body) || body.get("stream").is_some_and(|v| !v.is_boolean()) {
+        return None;
+    }
+    if is_tui_session_title(body, true, TITLE_SYSTEM_SHA) {
+        return Some(MessagesAuxiliary::JsonTitle);
+    }
+    if is_tui_prompt_suggestion(body, true, SUGGESTION_SHA) {
+        return Some(MessagesAuxiliary::Suggestion);
+    }
+    let claude = runtime_transport::tui_cli_format(headers).is_some()
+        || body["system"]
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(is_claude_code_identity_system_block));
+    if !claude || !messages_without_tools(body) {
+        return None;
+    }
+    if is_legacy_suggestion_request(body) {
+        return Some(MessagesAuxiliary::Suggestion);
+    }
+    single_user_text(body)
+        .filter(|text| is_text_title_or_warmup_request(body, text))
+        .map(|_| MessagesAuxiliary::TextTitle)
 }
 
 fn agy_messages_session(
@@ -7278,6 +7322,9 @@ fn agy_messages_session(
 ) -> (RequestSession, gemini::MessagesAuxiliary) {
     use gemini::MessagesAuxiliary;
 
+    if let Some(auxiliary) = agy_warmup(headers, body) {
+        return (session.without_binding(), auxiliary);
+    }
     if session.original().is_none()
         || runtime_transport::tui_cli_format(headers) != Some("claude_code")
         || headers.contains_key("x-claude-code-agent-id")
@@ -16612,6 +16659,178 @@ data: {"type":"message_delta","delta":{"safeguard_results":[{"type":"dangerous_t
         assert!(body.contains(r#""text":"""#));
         assert!(body.contains(r#""stop_reason":"end_turn""#));
         assert!(body.contains("event: message_stop"));
+    }
+
+    /// 固定标题和建议的转发兼容性由完整用途信号决定。@return 无。
+    #[test]
+    fn agy_warmup_shapes_tolerate_translated_transport_metadata() {
+        use super::{CLAUDE_CODE_SYSTEM_PROMPT, is_tui_prompt_suggestion, is_tui_session_title};
+        use sha2::{Digest, Sha256};
+
+        let title = "合成标题生成指令";
+        let title_sha = format!("{:x}", Sha256::digest(title.as_bytes()));
+        let mut forwarded = json!({
+            "model": "gemini-4-neon", "stream": true, "tools": [],
+            "system": [{"type":"text","text":CLAUDE_CODE_SYSTEM_PROMPT},{"type":"text","text":title}],
+            "output_config": {"effort":"high"},
+            "messages": [{"role":"user","content":[{"type":"text","text":"<session>\n合成历史\n</session>\n\n生成标题"}]}],
+        });
+        assert!(is_tui_session_title(&forwarded, true, &title_sha));
+        assert!(!is_tui_session_title(&forwarded, false, &title_sha));
+        for (field, value) in [
+            (
+                "system",
+                json!([{"type":"text","text":"普通身份"},{"type":"text","text":title}]),
+            ),
+            (
+                "messages",
+                json!([{"role":"user","content":"<session>\n包装缺少收尾"}]),
+            ),
+            (
+                "tools",
+                json!([{"name":"Read","input_schema":{"type":"object"}}]),
+            ),
+            ("tool_choice", json!({"type":"auto"})),
+        ] {
+            let mut mixed = forwarded.clone();
+            mixed[field] = value;
+            assert!(!is_tui_session_title(&mixed, true, &title_sha));
+        }
+        assert!(!is_tui_session_title(
+            &forwarded,
+            true,
+            super::TITLE_SYSTEM_SHA
+        ));
+        let billing = json!({"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.311.abc; cc_entrypoint=cli;"});
+        forwarded["system"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, billing.clone());
+        forwarded["output_config"]["format"] = json!({"type":"json_schema","schema":{
+            "type":"object","properties":{"title":{"type":"string"}},
+            "required":["title"],"additionalProperties":false,
+        }});
+        assert!(is_tui_session_title(&forwarded, true, &title_sha));
+        assert!(is_tui_session_title(&forwarded, false, &title_sha));
+        forwarded["output_config"]["format"]["schema"]["required"] = json!(["different"]);
+        assert!(!is_tui_session_title(&forwarded, true, &title_sha));
+
+        let suggestion = "[SUGGESTION MODE: 合成固定建议]";
+        let suggestion_sha = format!("{:x}", Sha256::digest(suggestion.as_bytes()));
+        let mut request = json!({"stream":true,"messages":[
+            {"role":"assistant","content":"合成回答"}, {"role":"user","content":suggestion},
+        ]});
+        assert!(is_tui_prompt_suggestion(&request, false, &suggestion_sha));
+        request["system"] = json!([billing]);
+        assert!(is_tui_prompt_suggestion(&request, true, &suggestion_sha));
+        request["stream"] = json!(false);
+        assert!(is_tui_prompt_suggestion(&request, true, &suggestion_sha));
+        assert!(!is_tui_prompt_suggestion(&request, false, &suggestion_sha));
+        request.as_object_mut().unwrap().remove("stream");
+        assert!(is_tui_prompt_suggestion(&request, true, &suggestion_sha));
+        request["messages"][1]["content"] =
+            json!([{"type":"text","text":format!("{suggestion} 用户问题")}]);
+        assert!(!is_tui_prompt_suggestion(&request, true, &suggestion_sha));
+    }
+
+    /// 已鉴权的 AGY 标题和建议共用拦截设置。@return 无。
+    #[tokio::test]
+    async fn agy_messages_warmup_reuses_settings_and_leaves_unmatched_requests_bound() {
+        use super::{
+            GeminiService, RequestSession, agy_messages_session, gemini::MessagesAuxiliary,
+        };
+
+        let gateway = test_gateway_service().await;
+        gateway
+            .settings_store
+            .upsert_many(&HashMap::from([(
+                "allowed_claude_code_versions".into(),
+                "2.1.311".into(),
+            )]))
+            .await
+            .unwrap();
+        gateway.reload_access_policy().await.unwrap();
+        let gemini = Arc::new(GeminiService::new(gateway.account_svc.tui_database()));
+        {
+            let mut config = gateway.warmup_intercept_config.write().await;
+            config.title_enabled = true;
+            config.suggestion_enabled = true;
+        }
+        let api = ApiToken {
+            id: 1,
+            name: "合成调用方".into(),
+            token: "synthetic-agy-warmup".into(),
+            allowed_accounts: String::new(),
+            blocked_accounts: String::new(),
+            status: ApiTokenStatus::Active,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-session-id",
+            HeaderValue::from_static("42f70455-8f39-485a-9ccc-e2ce30be7aa5"),
+        );
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_static("claude-cli/2.1.311 (external, cli)"),
+        );
+        let title = json!({
+            "model":"gemini-4-neon", "max_tokens":64,
+            "messages":[{"role":"user","content":"Please write a 5-10 word title for the following conversation: 合成主题"}],
+        });
+        let suggestion = json!({
+            "model":"gemini-4-neon", "max_tokens":64, "stream":true,
+            "messages":[{"role":"assistant","content":"合成回答"},{"role":"user",
+                "content":[{"type":"text","text":"[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]"}]}],
+        });
+        for (payload, expected, message_id) in [
+            (&title, MessagesAuxiliary::TextTitle, "msg_mock_warmup"),
+            (
+                &suggestion,
+                MessagesAuxiliary::Suggestion,
+                "msg_mock_suggestion",
+            ),
+        ] {
+            let session = RequestSession::agy_messages(api.id, &headers, payload);
+            let (session, auxiliary) = agy_messages_session(session, &headers, payload);
+            assert!(
+                auxiliary == expected && session.key().is_none() && session.original().is_some()
+            );
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .extension(gemini.clone())
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            *request.headers_mut() = headers.clone();
+            let response = gateway.handle_request(request, Some(&api)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let wire = body::to_bytes(response.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&wire).contains(message_id));
+        }
+
+        let mut with_tool = title.clone();
+        with_tool["tools"] = json!([{"name":"Read","input_schema":{"type":"object"}}]);
+        let mut with_receipt = suggestion.clone();
+        with_receipt["messages"].as_array_mut().unwrap().insert(1, json!({
+            "role":"user","content":[{"type":"tool_result","tool_use_id":"call_fixture","content":"回执"}],
+        }));
+        let wrong_hash = json!({
+            "model":"gemini-4-neon","stream":true,"system":[
+                {"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."},
+                {"type":"text","text":"普通提示"}],
+            "messages":[{"role":"user","content":"<session>\n实例\n</session>\n\n说明格式"}],
+        });
+        for payload in [with_tool, with_receipt, wrong_hash] {
+            let session = RequestSession::agy_messages(api.id, &headers, &payload);
+            let previous_key = session.key().unwrap().to_owned();
+            let (session, auxiliary) = agy_messages_session(session, &headers, &payload);
+            assert!(auxiliary == MessagesAuxiliary::None);
+            assert_eq!(session.key(), Some(previous_key.as_str()));
+        }
     }
 
     #[test]

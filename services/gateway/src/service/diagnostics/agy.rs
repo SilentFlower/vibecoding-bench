@@ -175,39 +175,43 @@ impl AgyAttemptTrace {
         }
     }
 
+    fn owns_tui_event(&self, envelope: &Value) -> bool {
+        let context = self.record.context.as_ref().expect("AGY固定上下文");
+        let Some(revision) = context.agy_adapter_revision.as_deref() else {
+            return false;
+        };
+        envelope["type"] == "native_event"
+            && envelope["request_id"] == self.record.attempt_id
+            && envelope["account_id"].as_i64() == Some(self.record.account_id)
+            && self
+                .record
+                .execution_location
+                .as_ref()
+                .is_some_and(|location| {
+                    envelope["environment_id"] == location.environment_id
+                        && envelope["environment_generation"].as_u64() == Some(location.generation)
+                })
+            && envelope["backend"] == "agy_tui"
+            && envelope["protocol_version"] == 2
+            && envelope["source_sha256"] == AGY_CANDIDATE_SHA256
+            && context.kernel.as_deref() == Some("agy_tui")
+            && envelope["adapter_revision"].as_str() == Some(revision)
+            && envelope["credential_generation"].as_i64() == context.credential_generation
+    }
+
     /// 保留已认证 TUI 正文或取消回执中的实际执行身份。
     /// @param envelope 原尝试已解析的正文事件或取消回执。@param frame 同一事件解码后的模型帧。@return 无。
     pub(crate) fn tui_execution_identity(&mut self, envelope: &Value, frame: Option<&Value>) {
         let native = &envelope["event"];
-        let context = self.record.context.as_mut().expect("AGY固定上下文");
-        let Some(revision) = context.agy_adapter_revision.as_deref() else {
-            return;
-        };
-        let location_matches = self
-            .record
-            .execution_location
-            .as_ref()
-            .is_some_and(|location| {
-                envelope["environment_id"] == location.environment_id
-                    && envelope["environment_generation"].as_u64() == Some(location.generation)
-            });
-        if envelope["type"] != "native_event"
+        if !self.owns_tui_event(envelope)
             || !matches!(
                 native["type"].as_str(),
                 Some("gemini_response" | "cancelled")
             )
-            || envelope["request_id"] != self.record.attempt_id
-            || envelope["account_id"].as_i64() != Some(self.record.account_id)
-            || !location_matches
-            || envelope["backend"] != "agy_tui"
-            || envelope["protocol_version"] != 2
-            || envelope["source_sha256"] != AGY_CANDIDATE_SHA256
-            || context.kernel.as_deref() != Some("agy_tui")
-            || envelope["adapter_revision"].as_str() != Some(revision)
-            || envelope["credential_generation"].as_i64() != context.credential_generation
         {
             return;
         }
+        let context = self.record.context.as_mut().expect("AGY固定上下文");
         if let Some(frame) = frame {
             // 先行思考和纯用量帧均不能证明本轮已经交付正文。只采用原尝试与原修订的模型帧。
             for candidate in frame["candidates"].as_array().into_iter().flatten() {
@@ -344,6 +348,26 @@ impl AgyAttemptTrace {
         ) {
             return;
         }
+        let tui_failure = native["code"].as_str().filter(|code| {
+            native["type"] == "error"
+                && matches!(
+                    *code,
+                    "agy_tui_unverified_answer"
+                        | "agy_tui_native_tool_mismatch"
+                        | "agy_tui_stream_mismatch"
+                        | "agy_tui_turn_ownership_changed"
+                        | "agy_tui_native_error"
+                        | "agy_tui_process_ended"
+                        | "agy_tui_start_failed"
+                        | "agy_tui_execution_failed"
+                        | "request_deadline_exceeded"
+                )
+                && self.owns_tui_event(envelope)
+        });
+        if let Some(code) = tui_failure {
+            // 受信控制码填补失败归因。模型返回的分类在收口时仍有优先权。
+            self.record.error_type.get_or_insert_with(|| code.into());
+        }
         let context = self.record.context.as_mut().expect("AGY固定上下文");
         if context.kernel.as_deref() == Some("agy_tui")
             && let Some(model) = label(native["cli_model"].as_str())
@@ -393,8 +417,8 @@ impl AgyAttemptTrace {
             Some("completed") => native["control_error_code"].as_str(),
             Some("error" | "cancelled" | "tool_turn_finalized") => native["code"].as_str(),
             _ => None,
-        };
-        if let Some(code) = control_code.filter(|code| {
+        }
+        .filter(|code| {
             matches!(
                 *code,
                 "cancelled"
@@ -420,7 +444,9 @@ impl AgyAttemptTrace {
                     | "native_safety_egress_unobserved"
                     | "kernel_internal_error"
             )
-        }) {
+        })
+        .or(tui_failure);
+        if let Some(code) = control_code {
             context.control_error_code = Some(code.into());
             context.control_recovery = native["control_recovery"]
                 .as_str()
@@ -1704,6 +1730,69 @@ mod tests {
         );
         assert_eq!(context.native_model_calls, Some(1));
         assert_eq!(context.control_recovery.as_deref(), Some("kept"));
+    }
+
+    /// 控制失败仅为同一尝试记录受控原因，真实上游失败优先。@return 无。
+    #[tokio::test]
+    async fn verified_tui_control_failure_persists_the_bounded_reason() {
+        for (changed, provider, expected) in [
+            (None, false, Some("agy_tui_unverified_answer")),
+            (Some(("account_id", json!(8))), false, None),
+            (Some(("environment_generation", json!(4))), false, None),
+            (Some(("credential_generation", json!(2))), false, None),
+            (
+                Some(("adapter_revision", json!("f".repeat(64)))),
+                false,
+                None,
+            ),
+            (
+                Some(("request_id", json!(Uuid::new_v4().to_string()))),
+                false,
+                None,
+            ),
+            (
+                Some((
+                    "event",
+                    json!({"type":"error","code":"synthetic-private-detail"}),
+                )),
+                false,
+                None,
+            ),
+            (None, true, Some("UNAVAILABLE")),
+        ] {
+            let (mut observer, store, _) = fixture().await;
+            let mut event = json!({
+                "type":"native_event","request_id":observer.record.attempt_id,"account_id":7,
+                "environment_id":"synthetic-agy","environment_generation":3,"credential_generation":1,
+                "adapter_revision":"a".repeat(64),"source_sha256":AGY_CANDIDATE_SHA256,
+                "protocol_version":2,"backend":"agy_tui",
+                "event":{"type":"error","code":"agy_tui_unverified_answer","control_http_status":503},
+            });
+            observer.source(&event);
+            if let Some((field, value)) = changed {
+                event[field] = value;
+            }
+            observer.native(&event["event"], &event);
+            if provider {
+                observer.provider_failed(503, "UNAVAILABLE");
+            } else {
+                observer.control_failed(Some(503), false);
+            }
+            store.flush().await.unwrap();
+            let detail = store.detail(&observer.record.request_id).await.unwrap();
+            let attempt = &detail.attempts[0];
+            assert_eq!(attempt.status_code, Some(503));
+            assert_eq!(attempt.error_type.as_deref(), expected);
+            assert_eq!(
+                attempt
+                    .context
+                    .as_ref()
+                    .unwrap()
+                    .control_error_code
+                    .as_deref(),
+                expected.map(|_| "agy_tui_unverified_answer")
+            );
+        }
     }
 
     /// 原生取消先于idle时，只记录已观测的尝试取消。@return 无。

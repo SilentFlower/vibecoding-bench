@@ -38,6 +38,12 @@ AWAY_SUMMARY_PROMPT = (
 )
 TITLE_SYSTEM_SHA = '765b5ba2fa0a315a3c749c7e54bf5cef450084a745eb01e66371b8b6359d4752'
 SUGGESTION_SHA = '848ab6d7d37cb9e01ff58d81467438a21ff26e5287bbf510e76d387df592fb0d'
+LEGACY_SUGGESTION = '[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]'
+CLAUDE_IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude."
+LEGACY_TITLE_PREFIX = 'Please write a 5-10 word title for the following conversation:'
+TOPIC_TITLE_INSTRUCTION = (
+    'nalyze if this message indicates a new conversation topic. If it does, extract a 2-3 word title'
+)
 TITLE_PROMPT_SUFFIX = (
     '\n</session>\n\nWrite the title in the predominant language of the session — a stray word or code token '
     "in another language doesn't change it, and neither does the English of these instructions."
@@ -49,9 +55,9 @@ def _digest(value):
                                      ensure_ascii=False, allow_nan=False).encode()).hexdigest()
 
 
-def _messages_auxiliary(value, prompt):
+def _messages_auxiliary(value, prompt, *, unbound=False):
     """识别 Claude Code 的辅助轮。@param value 已核验提交。@param prompt 当前独立问题。
-    @return 需要临时档案的请求类型或空。
+    @param unbound 是否已经走无绑定入口。@return 需要临时档案的请求类型或空。
     """
     if prompt is None:
         return None
@@ -65,17 +71,29 @@ def _messages_auxiliary(value, prompt):
             return None
         if prompt == AWAY_SUMMARY_PROMPT:
             return 'away_summary'
-        if prompt.startswith('[SUGGESTION MODE:') and hashlib.sha256(prompt.encode()).hexdigest() == SUGGESTION_SHA:
+        if (prompt == LEGACY_SUGGESTION and not value['tool_definitions']
+                or prompt.startswith('[SUGGESTION MODE:') and hashlib.sha256(prompt.encode()).hexdigest() == SUGGESTION_SHA):
             return 'suggestion'
         return None
-    if (value['tool_definitions'] or not prompt.startswith('<session>\n')
-            or not prompt.endswith(TITLE_PROMPT_SUFFIX)):
+    if value['tool_definitions']:
+        return None
+    # 旧标题模板只在已分流的 Messages 轮核对，避免同名普通请求脱离原会话。
+    if unbound and value['messages_history']:
+        if prompt == 'Warmup' or prompt.startswith(LEGACY_TITLE_PREFIX):
+            return 'title'
+        system = body.get('systemInstruction')
+        if isinstance(system, dict) and isinstance(parts := system.get('parts'), list) and any(
+                isinstance(part, dict) and isinstance(text := part.get('text'), str)
+                and TOPIC_TITLE_INSTRUCTION in text for part in parts):
+            return 'title'
+    if not prompt.startswith('<session>\n') or not prompt.endswith(TITLE_PROMPT_SUFFIX):
         return None
     if 'systemInstruction' not in body:
         # 无工具的固定标题不依赖历史协议标志。账号移除客户端系统段后仍使用完整正文包装核对。
         return 'title'
     parts = body['systemInstruction']['parts']
-    if (len(parts) == 3 and parts[0]['text'].startswith('x-anthropic-billing-header: cc_version=2.1.293.')
+    if (len(parts) in (2, 3) and parts[-2]['text'] == CLAUDE_IDENTITY
+            and (len(parts) == 2 or parts[0]['text'].startswith('x-anthropic-billing-header:'))
             and hashlib.sha256(parts[-1]['text'].encode()).hexdigest() == TITLE_SYSTEM_SHA):
         return 'title'
     return None
@@ -382,7 +400,7 @@ class TuiSupervisor:
                 value['prompt_sha256'] = (_digest([prompt, value['current_images']]) if value['current_images']
                                           else hashlib.sha256(prompt.encode()).hexdigest())
         # 客户端的辅助请求独立展示，后续主轮不会重发它们。原工具回执仍按调用方身份核对。
-        auxiliary = _messages_auxiliary(value, prompt)
+        auxiliary = _messages_auxiliary(value, prompt, unbound=scope is None)
         value['allow_empty_suggestion'] = auxiliary == 'suggestion'
         checkpoint_scope = None if auxiliary else scope
         snapshot = value['credential_snapshot']
@@ -439,7 +457,21 @@ class TuiSupervisor:
                     raise InputError('agy_tui_history_mismatch', field='/body/contents')
                 _tool_results({**body, 'contents': receipt_contents}, prefix, parked['calls'], parked['model_key'])
                 value['tool_definitions'] = parked['tool_definitions']
-            pinned_prompt = previous.get('phase') == 'ready' or 'stop_history_key' in previous or parked
+            inherit_mcp = previous.get('inherit_mcp')
+            value['mcp_upgrade'] = False
+            if previous.get('phase') == 'ready' and chosen[4] is None and value['tool_definitions']:
+                if type(inherit_mcp) is not bool:
+                    folder = self.sessions / checkpoint_scope
+                    workspace = previous.get('workspace')
+                    home = (folder / 'workspaces' / workspace if workspace else folder) / 'home'
+                    inherit_mcp = tui_caller_tools.session_mcp_capability(
+                        home, previous.get('session'), previous.get('step'), interactive.AGENT_NAME)
+                # 旧检查点缺少证据时仍保留原会话与缓存，只有已知冻结为关闭时才迁移。
+                value['mcp_upgrade'] = inherit_mcp is False
+            value['previous_inherit_mcp'] = inherit_mcp
+            # 能力升级会创建新的原生 Agent。本轮使用已核对的当前设置，旧 Agent 摘要只约束恢复。
+            pinned_prompt = (not value['mcp_upgrade']
+                             and (previous.get('phase') == 'ready' or 'stop_history_key' in previous or parked))
             mode = value['system_prompt_policy'].get('progress_prompt')
             if auxiliary and mode is not None:
                 mode = 'off'
@@ -456,8 +488,8 @@ class TuiSupervisor:
             # 固定版恢复会话时使用档案中的原 Agent 正文，须在投递前核对实际能用的指令。
             if pinned_prompt and previous.get('agent_system_sha256') != value['agent_system_sha256']:
                 raise InputError('agy_tui_system_prompt_session_changed')
-            importing = bool(history) and previous.get('phase') != 'ready'
-            if importing and not getattr(chosen[3], 'CLIENT_HISTORY', False):
+            importing = value['mcp_upgrade'] or bool(history) and previous.get('phase') != 'ready'
+            if importing and not value['mcp_upgrade'] and not getattr(chosen[3], 'CLIENT_HISTORY', False):
                 raise InputError('agy_tui_external_history_unsupported')
             value['history_reminder'] = ''
             # 冷导入从公开历史重建，提醒需要写进新档案。
@@ -696,11 +728,13 @@ class TuiSupervisor:
     def _turn(self, folder, scoped, image, value, prompt, history, until, cancelled, chosen, actor, project, project_tool,
               follow, delivered, retire, projected, accept_policy, progress):
         previous, kernel, _, module, required_actor = chosen
-        ready = previous if previous and previous['phase'] == 'ready' else None
+        mcp_upgrade = value.get('mcp_upgrade', False)
+        ready = previous if not mcp_upgrade and previous and previous['phase'] == 'ready' else None
         if ready and value['current_images'] and ready.get('history_key'):
             # 中断图轮可能只在原厂档案中留下相同图注。仍以此前确认的公共前缀校验接续。
             ready = {**ready, 'structured_history': True}
-        workspace = previous.get('workspace') if previous else None
+        # 冻结为不继承 MCP 的原生会话只能留作原确认点，能力升级使用同域的新目录。
+        workspace = UUID(value['request_id']).hex if mcp_upgrade else (previous or {}).get('workspace')
         native_root = private_dir(private_dir(folder / 'workspaces') / workspace) if workspace else folder
         state = folder / 'session.json'
         imported = value.get('client_history') is not None or bool(ready and ready.get('client_history'))
@@ -793,8 +827,16 @@ class TuiSupervisor:
                 else:
                     checkpoint.update(phase='ready', session=answer['session'], step=answer['step'], workspace=workspace,
                         structured_history=bool(imported or interactive.editor_prompt(prompt) != prompt or value['current_images']
-                                                or current is not value or value['applied_reminder']
+                                                or current is not value or value['applied_reminder'] or mcp_upgrade
                                                 or ready and ready.get('structured_history')), history_key=public['key'])
+                    capability = value['previous_inherit_mcp'] if ready else None
+                    if capability is None:
+                        capability = getattr(actor, 'inherit_mcp', None)
+                    if capability is None and not ready and hasattr(actor, 'caller'):
+                        # 旧版适配器在新会话创建时也由固定 caller 决定 Agent 继承选项。
+                        capability = actor.caller is not None
+                    if type(capability) is bool:
+                        checkpoint['inherit_mcp'] = capability
                     if imported:
                         checkpoint['client_history'] = actor.history.digest()
             with self.condition:
@@ -853,11 +895,12 @@ class TuiSupervisor:
                     prefix = visible['key']
                 unresolved = private_dir(folder / 'unresolved') / (value['prompt_sha256'] + '.json')
                 atomic_json(unresolved, {'request_id': value['request_id']})
+                prompt_state = value if mcp_upgrade or previous is None else prior
                 checkpoint = {'phase': 'empty', 'model': value['model'], 'kernel': kernel,
                     'workspace': UUID(value['request_id']).hex, 'stop_history_key': prefix,
                     'visible_history': visible,
-                    'agent_system_sha256': (previous or value).get('agent_system_sha256'),
-                    'effective_progress_prompt': value['effective_progress_prompt'],
+                    'agent_system_sha256': prompt_state.get('agent_system_sha256'),
+                    'effective_progress_prompt': prompt_state.get('effective_progress_prompt'),
                     'reminder_sha256': prior.get('reminder_sha256')}
                 deadline_exceeded = isinstance(error, InputError) and str(error) == 'request_deadline_exceeded'
                 recoverable = (current is not value and current.get('tool_results_delivered')
@@ -914,6 +957,7 @@ class TuiSupervisor:
         original = self.jobs[request_id]
         retiring = None
         parked_proof = None
+        mcp_upgrade = value.get('mcp_upgrade', False)
 
         def accept_policy(*, continuation=False):
             applied = {}
@@ -1057,11 +1101,23 @@ class TuiSupervisor:
                 if _history_key(history) != stopped['stop_history_key']:
                     local_rejection = InputError('agy_tui_history_mismatch', field='/body/contents')
                     return
+            if mcp_upgrade and not history:
+                try:
+                    expected = stopped.get('history_key')
+                    if expected is None:
+                        # 已确认的旧会话至少有一轮。旧检查点只有原生坐标时由调用方补回公开前缀。
+                        raise InputError('agy_tui_visible_history_required', field='/body/contents')
+                    history = _restore_visible_history(self.sessions / scope, stopped.get('visible_history'), expected)
+                except InputError as error:
+                    local_rejection = error
+                    return
             if history:
                 # 同一作用域已占位，扫描旧档案时仍允许其他会话处理取消和新轮。
                 try:
                     previous_key = (chosen[0] or {}).get('history_key')
-                    if (chosen[0] or {}).get('phase') != 'ready':
+                    if mcp_upgrade or stopped.get('phase') != 'ready':
+                        if mcp_upgrade and not getattr(chosen[3], 'CLIENT_HISTORY', False):
+                            raise InputError('agy_tui_external_history_unsupported')
                         archive = tui_history.client_history(history, messages=value['messages_history'])
                         archive.reminder = value['history_reminder']
                         policy = value['body'].get('toolConfig', {}).get('functionCallingConfig', {})
@@ -1101,7 +1157,7 @@ class TuiSupervisor:
                     local_rejection = InputError('stale_credential_generation')
                     return
                 retained = self.idle.get(scope)
-                reusable = (retained and retained.revision == revision and retained.generation == generation
+                reusable = (retained and not mcp_upgrade and retained.revision == revision and retained.generation == generation
                             and retained.expires_at > time.time_ns() // 1_000_000 and retained.actor.alive()
                             and (getattr(retained.actor, 'tools', None) or []) == value['tool_definitions'])
                 if required_actor and (retained is not required_actor or not reusable):

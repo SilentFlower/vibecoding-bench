@@ -110,6 +110,9 @@ pub(super) struct MessagesIngress {
 pub(super) enum MessagesAuxiliary {
     None,
     Compaction,
+    JsonTitle,
+    TextTitle,
+    Suggestion,
 }
 
 struct GenerationInput {
@@ -125,7 +128,7 @@ struct GenerationInput {
     protocol: ResponseProtocol,
     messages_tier: Option<&'static str>,
     search: Option<SearchRequest>,
-    compaction: bool,
+    auxiliary: MessagesAuxiliary,
 }
 
 /// 完成账号、凭据与发送器准备的生成请求。
@@ -2003,7 +2006,7 @@ async fn generate_inner(
             protocol: ResponseProtocol::Gemini,
             messages_tier: None,
             search: None,
-            compaction: false,
+            auxiliary: MessagesAuxiliary::None,
         },
     )
     .await
@@ -2092,7 +2095,7 @@ pub(super) async fn generate_messages(
                 protocol: ResponseProtocol::Messages,
                 messages_tier,
                 search,
-                compaction,
+                auxiliary: input.auxiliary,
             },
         )
         .await
@@ -2136,8 +2139,9 @@ async fn execute(
         protocol,
         messages_tier,
         search,
-        compaction,
+        auxiliary,
     } = input;
+    let compaction = auxiliary == MessagesAuxiliary::Compaction;
     let ingress_headers = headers
         .iter()
         .filter_map(|(name, value)| {
@@ -2585,7 +2589,8 @@ async fn execute(
                 AgySystemPromptPolicy::new(current.agy_system_prompt_homoglyph_enabled);
             policy.use_native_defaults = current.ignore_client_system_prompt;
             if transport.supports_agy_progress_prompt() {
-                policy.progress_prompt = Some(if compaction {
+                // 辅助用途在 Messages 转换前核对，账号移除客户端系统正文后仍保留该结果。
+                policy.progress_prompt = Some(if auxiliary != MessagesAuxiliary::None {
                     AgyProgressPrompt::Off
                 } else {
                     current.agy_progress_prompt
