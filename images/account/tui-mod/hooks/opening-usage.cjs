@@ -46,10 +46,38 @@ function store(name, record) {
   }
 }
 
+const observedEvents = new Set(['message_start', 'content_block_start', 'content_block_delta',
+  'content_block_stop', 'message_delta', 'message_stop', 'error'])
+let activeReadScope
+
+function streamObservation(scope) {
+  activeReadScope = scope
+  if (typeof scope !== 'string' || !/^[a-f0-9]{32}$/.test(scope)) return
+  const state = {scope, pid:process.pid, bytes_read:0, tool_blocks_opened:0, tool_blocks_closed:0,
+    input_deltas:0, input_bytes:0}
+  let timer
+  function flush() {
+    timer = undefined
+    if (activeReadScope !== scope) return
+    try { store('flower-stream-read.json', {...state, sampled_at_ms:Date.now()}) } catch {}
+  }
+  return { state, sample(immediate = false) {
+    // 连续分片共用一次取样。待读即使一直不返回，也会被定时写出。
+    if (immediate) {
+      clearTimeout(timer)
+      flush()
+    } else if (timer === undefined) {
+      timer = setTimeout(flush, 1000)
+      timer.unref?.()
+    }
+  } }
+}
+
 /** 旁读同一响应的计数和工具边界。@param body 原始字节流。@param request 上游回执 ID。
- * @param signal 原请求的取消信号。@param searchTicket 获准搜索的原生响应票据。@return 原字节流。
+ * @param signal 原请求的取消信号。@param searchTicket 获准搜索的原生响应票据。
+ * @param observation 本次模型许可的流观测。@return 原字节流。
  */
-function opening(body, request, signal, searchTicket) {
+function opening(body, request, signal, searchTicket, observation) {
   const decoder = new TextDecoder()
   let prefix = '', thinking = null, searchUsage = null, searchReply = null
   let started = false, observedTool = false, blocked = false, nextIndex = 0, cancelled = false
@@ -57,6 +85,8 @@ function opening(body, request, signal, searchTicket) {
   const openBlocks = new Map()
   const searchBlocks = searchTicket ? [] : null
   const searchText = searchBlocks ? new Map() : null
+  const progress = observation?.state
+  if (progress) progress.request = request
   function observeToolBoundary(event) {
     if (blocked || event.type === 'ping') return
     if (complete) { blocked = true; return }
@@ -104,6 +134,25 @@ function opening(body, request, signal, searchTicket) {
     const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')
     if (!data) return
     const event = JSON.parse(data)
+    if (progress && event && typeof event.type === 'string') {
+      const at = Date.now()
+      if (event.type === 'ping') progress.last_ping_at_ms = at
+      else {
+        progress.last_event_at_ms = at
+        progress.last_event = observedEvents.has(event.type) ? event.type : 'other'
+      }
+      if (event.type === 'content_block_start' && event.content_block?.type === 'tool_use') progress.tool_blocks_opened++
+      if (event.type === 'content_block_stop' && openBlocks.get(event.index) === 'tool_use') progress.tool_blocks_closed++
+      if (event.type === 'content_block_delta' && event.delta?.type === 'input_json_delta'
+          && typeof event.delta.partial_json === 'string') {
+        progress.input_deltas++
+        progress.input_bytes += Buffer.byteLength(event.delta.partial_json)
+      }
+      if (event.type === 'message_stop' && progress.message_stop_at_ms === undefined) {
+        progress.message_stop_at_ms = at
+        observation.sample(true)
+      }
+    }
     if (searchBlocks) {
       if (event.type === 'ping') return
       if (complete) { blocked = true; return }
@@ -203,19 +252,38 @@ function opening(body, request, signal, searchTicket) {
     }
   }
   const reader = body.getReader()
+  function readEnd(end) {
+    if (!progress) return
+    progress.read_state = 'returned'
+    progress.end = end
+    progress.ended_at_ms = Date.now()
+    observation.sample(true)
+  }
   return new ReadableStream({
     async pull(controller) {
       let part
+      if (progress) {
+        progress.read_started_at_ms = Date.now()
+        progress.read_state = 'waiting'
+        observation.sample()
+      }
       try { part = await reader.read() } catch (error) {
+        if (!cancelled) readEnd(signal?.aborted ? 'cancelled' : 'read_error')
         recordCut()
         controller.error(error)
         return
       }
       if (cancelled) return
       if (part.done) {
+        readEnd('eof')
         recordCut()
         controller.close()
         return
+      }
+      if (progress) {
+        progress.last_read_at_ms = Date.now()
+        progress.bytes_read += part.value.byteLength
+        progress.read_state = 'returned'
       }
       inspect(part.value)
       if (searchReply) {
@@ -230,6 +298,7 @@ function opening(body, request, signal, searchTicket) {
     },
     cancel(reason) {
       cancelled = true
+      if (!ended) readEnd('cancelled')
       if (!ended) publishProgress()
       return reader.cancel(reason)
     },
@@ -340,12 +409,13 @@ if (NativeSession && process.env.FLOWER_TUI_DIRECT_REQUIRED === '1') {
     async fetch(input, init) {
       const url = String(input?.url ?? input)
       const model = url === 'https://api.anthropic.com/v1/messages' || url === 'https://api.anthropic.com/v1/messages?beta=true'
-      let ticket, webSearch
+      let ticket, webSearch, observation
       if (processEgress && new URL(url).hostname.toLowerCase().replace(/\.$/, '') === 'api.anthropic.com') {
         if (!model || init?.method !== 'POST' || typeof init.body !== 'string') throw new Error('模型目标未获准')
         const permit = await transport('offer', {url, body: init.body})
         ticket = permit.ticket
         webSearch = permit.webSearch
+        observation = streamObservation(permit.streamDiagnostics)
         if (typeof ticket !== 'string') throw new Error('模型步骤缺少传输票据')
       }
       const response = await super.fetch(input, init)
@@ -360,7 +430,7 @@ if (NativeSession && process.env.FLOWER_TUI_DIRECT_REQUIRED === '1') {
           let delivered = response.body
           // 先确认响应接受此只读属性，再接入原流。观察端失败时 CLI 仍可直接读取原字节。
           Object.defineProperty(response, 'body', { get: () => delivered, configurable: true })
-          delivered = opening(delivered, id, init?.signal ?? input?.signal, webSearch ? ticket : undefined)
+          delivered = opening(delivered, id, init?.signal ?? input?.signal, webSearch ? ticket : undefined, observation)
         }
       } catch {}
       if (ticket !== undefined) {

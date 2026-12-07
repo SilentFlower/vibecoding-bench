@@ -5186,6 +5186,8 @@ pub async fn serve_sender(listener: TcpListener, config_path: String) -> std::io
 fn sender_components(config_path: String) -> (Router, Arc<AgyPool>) {
     let agy_pool = Arc::new(AgyPool::default());
     let state = SenderState {
+        #[cfg(target_os = "linux")]
+        tui: Arc::new(TuiSender::new(Path::new(&config_path))),
         config_path,
         native_pool: Arc::new(NativePool::default()),
         agy_pool: agy_pool.clone(),
@@ -5193,8 +5195,6 @@ fn sender_components(config_path: String) -> (Router, Arc<AgyPool>) {
         active: Arc::new(AtomicU64::new(0)),
         evidence_error: Arc::new(AtomicBool::new(false)),
         evidence_lock: Arc::new(Mutex::new(())),
-        #[cfg(target_os = "linux")]
-        tui: Arc::new(TuiSender::default()),
     };
     let router = Router::new()
         .route("/internal/send", post(forward))

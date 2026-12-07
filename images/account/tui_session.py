@@ -68,6 +68,7 @@ from tui_messages import (
     valid_model_header_value,
     wire_events,
 )
+from tui_stream_diagnostics import StreamDiagnostics
 from tui_websearch import WebSearch, search_events
 from tui_workspace_launch import WorkspaceLaunchObservation, _owned_dir, _owned_file, read_bound_history
 
@@ -477,6 +478,12 @@ class _Actor:
         """
         with self.changed:
             if self.failure is None and failure is not None:
+                if trace := getattr(self.claim, "stream_diagnostics", None):
+                    kind = ("timeout" if isinstance(failure, TimeoutError)
+                            else "model_response" if isinstance(failure, ModelResponseError)
+                            else "io_error" if isinstance(failure, OSError) else "process_error")
+                    trace.failure = {"stage": stage, "kind": kind, "reason": reason,
+                                     "at_ms": time.time_ns() // 1_000_000}
                 if not isinstance(failure, ModelResponseError):
                     before_send = self.step is None or not self.step.claimed
                     print(_json({"event": "tui_session_failure", "stage": stage,
@@ -515,7 +522,8 @@ class _Actor:
             deadline = min(deadline, int((time.time() + _STARTUP_READY_SECONDS) * 1000))
         atomic_text(self.control_path, _json({"id": self.control_id,
             "reservation_id": reservation.get("reservation_id"), "deadline_unix_ms": deadline,
-            "cancelled": self.dead.is_set() or self.claim is None}))
+            "cancelled": self.dead.is_set() or self.claim is None,
+            **({"stream_diagnostics": True} if getattr(self.claim, "stream_diagnostics", None) else {})}))
 
     def _observe_control_failure(self):
         """读取属于当前预留的独立失败通知。@return 无。"""
@@ -1084,6 +1092,8 @@ class _Actor:
                 ):
                     raise ValueError("模型响应未完整结束")
                 self.step.terminal_seen = True
+                if trace := getattr(self.claim, "stream_diagnostics", None):
+                    trace.end_accepted_at_ms = time.time_ns() // 1_000_000
                 # 2.1.293 确认模型拒答后会尝试开启下一步。原响应已完整结束，此时即可交付。
                 if self.step.reason in ("tool_use", "refusal") or self.direct is not None and self.step.reason in ("max_tokens", "stop_sequence"):
                     self._finish_step()
@@ -1715,6 +1725,8 @@ class _Actor:
                 raise RuntimeError("交互会话已失效")
             self.finished = False
             self.control_id = uuid4().hex
+            if command.get("stream_diagnostics") is True:
+                handle.stream_diagnostics = StreamDiagnostics(self.control_id)
             self._publish_control()
             self.agent_offers = {}
             self.step = WireStep(handle.tools)
@@ -1981,6 +1993,7 @@ class _Reserved:
         self.signature_exchange = None
         self.signature_known = False
         self.repair_attempt_id = None
+        self.stream_diagnostics = None
         self.body_source = None
         self.input_observation = input_observation
         self.instruction_location = None

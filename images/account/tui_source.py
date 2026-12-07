@@ -407,6 +407,10 @@ class AccountSource:
                 "workspace_protocol": 1,
                 "workspace_resume": getattr(handle, "workspace_resume", False),
             }
+            actor = getattr(handle, "actor", None)
+            if (direct and getattr(handle, "stream", False) and getattr(actor, "cli_version", None) == "2.1.293"
+                    and getattr(actor, "web_search", None) is None):
+                reply["stream_diagnostics_protocol"] = 1
             if direct and state.get("upstream_session_protocol") == 2:
                 binding = handle.upstream_session_binding
                 if binding is not None:
@@ -452,6 +456,8 @@ class AccountSource:
                 return
             if "oauth_file" in command:
                 return
+            if "stream_diagnostics_protocol" not in reply or command.get("stream_diagnostics") is not True:
+                command.pop("stream_diagnostics", None)
             if direct and "upstream_session_id" in command and state.get("upstream_session_protocol") != 2:
                 return
             if direct and any(key in command for key in ('capture_http', 'capture_assembly', 'capture_cli_submission')):
@@ -494,10 +500,12 @@ class AccountSource:
             capturing = command.get("capture_http") is True or command.get("capture_cli_submission") is True
             if capturing:
                 handle.capture = []
+            source_end = "source_error"
             try:
                 if reply.get("classifier_workspace_protocol") == 1 and command["workspace"] == {}:
                     handle.bind_classifier_workspace(command)
                 self._send_handle(writer, connection, handle, command)
+                source_end = "source_returned"
                 if capturing:
                     # 正常客户端流已发出结束符，私有尾帧由 sender 后台收取。
                     pairs, raw = handle.capture[0] if handle.capture else ([], b"")
@@ -505,7 +513,12 @@ class AccountSource:
                     _write_all(writer, struct.pack("!II", len(headers), len(raw)))
                     _write_all(writer, headers)
                     _write_all(writer, raw)
+            except OSError:
+                source_end = "source_io_error"
+                raise
             finally:
+                if trace := getattr(handle, "stream_diagnostics", None):
+                    trace.emit(handle, actor.direct, source_end)
                 if capturing:
                     # 等待工具的进程可继续存活，本轮采集的正文随本次发送释放。
                     handle.capture = None

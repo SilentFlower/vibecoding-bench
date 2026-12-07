@@ -86,6 +86,47 @@ async function search($, scope, webSearch) {
   await post($, scope, 'web-search-result', { failed, receipt: result })
 }
 
+const callbackPath = controlPath.replace(/[^/]+$/, 'flower-stream-callback.json')
+let activeCallback, pendingCallback, callbackWriting = false
+
+function observeCallback($, scope, event) {
+  activeCallback = undefined
+  if (!direct || scope.stream_diagnostics !== true) return
+  const identity = {id:scope.id, turn:event.turnId, step:event.index}
+  let timer
+  const observation = { record: {...identity, retrying:false},
+    update(phase, fields, immediate = false) {
+      Object.assign(observation.record, {phase}, fields)
+      // 迭代器或回调挂起时仍可落盘。高频分片在同一秒合并，终态优先保留。
+      if (immediate) {
+        clearTimeout(timer)
+        void flush()
+      } else if (timer === undefined) timer = setTimeout(flush, 1000)
+    },
+    retry() { observation.record = {...identity, retrying:true} },
+  }
+  async function flush() {
+    timer = undefined
+    if (activeCallback !== observation) return
+    // 同一路径只有一个在途写入。等旧步骤写完后才允许更新当前快照。
+    if (callbackWriting) {
+      pendingCallback = flush
+      return
+    }
+    callbackWriting = true
+    try { await $.fs.write(callbackPath, JSON.stringify({...observation.record, sampled_at_ms:Date.now()})) }
+    catch {}
+    finally {
+      callbackWriting = false
+      const nextWrite = pendingCallback
+      pendingCallback = undefined
+      if (nextWrite) void nextWrite()
+    }
+  }
+  activeCallback = observation
+  return observation
+}
+
 /** 安装该进程的回合观察和外部工具回执钩子。@param on 官方事件注册器。@return 无。 */
 export function register(on) {
   let pendingBlocks = null
@@ -153,6 +194,7 @@ export function register(on) {
     stepScope = {turn:e.turnId, step:e.index, scope}
     const { modelOptions, modelBetas } = await post($, scope, 'begin', { turn: e.turnId, step: e.index, model: e.model })
     if (direct) directStep = { turn: e.turnId, step: e.index, scope }
+    const callback = observeCallback($, scope, e)
     // 提供方参数由引擎在组装时读取。下一步须用本轮原回执的参数，不能继承上一步的选择。
     let originalOptions, originalBetas, repairedOptions = false
     try {
@@ -186,6 +228,7 @@ export function register(on) {
         }
         if (!Array.isArray(messages)) return false
         retrying = true
+        callback?.retry()
         const current = await $.env.get('CLAUDE_CODE_EXTRA_BODY')
         if (!modelOptions) originalOptions = current
         repairedOptions = true
@@ -201,21 +244,32 @@ export function register(on) {
       let pendingUnits = 0
       for (;;) {
         let item
+        callback?.update('iterator_wait', {iterator_wait_at_ms:Date.now()})
         try { item = await stream.next() }
-        catch (error) { if (await retryHistory()) continue; throw error }
+        catch (error) {
+          callback?.update('iterator_error', {}, true)
+          if (await retryHistory()) continue
+          throw error
+        }
         if (item.done) {
           const response = item.value
+          callback?.update('end_wait', {iterator_returned_at_ms:Date.now(), end_sent_at_ms:Date.now()}, true)
           const ended = await post($, scope, 'end', { turn: e.turnId, step: e.index, reason: response.stopReason,
             ...(direct ? { answer: response.answer, stopSequence: response.stopSequence } : {}),
             usage: response.usage, serverTools: response.serverToolUses?.length ?? 0 })
+          callback?.update('end_ack', {end_ack_at_ms:Date.now()}, true)
           if (ended?.repair && await retryHistory()) continue
           if (direct) directStep = null
           if (pending) for (const part of pending) yield part
           return item.value
         }
         const chunk = item.value
-        if (direct && ['text', 'tool', 'input', 'thinking', 'stop'].includes(chunk.kind)) {
+        const projected = direct && ['text', 'tool', 'input', 'thinking', 'stop'].includes(chunk.kind)
+        callback?.update('chunk_returned', {iterator_returned_at_ms:Date.now(), last_chunk:projected ? chunk.kind : 'other'})
+        if (projected) {
+          callback?.update('chunk_wait', {chunk_sent_at_ms:Date.now()})
           const observed = await post($, scope, 'direct-chunk', { turn:directStep.turn, step:directStep.step, chunk })
+          callback?.update('chunk_ack', {chunk_ack_at_ms:Date.now()})
           if (observed?.repair) {
             await stream.return()
             if (await retryHistory()) continue

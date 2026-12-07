@@ -20,8 +20,8 @@ const file = process.argv[2]
 const plugin = new Module(file, module)
 plugin.filename = file
 plugin.paths = module.paths
-plugin._compile(fs.readFileSync(file, 'utf8') + '\nmodule.exports = opening', file)
-const opening = plugin.exports
+plugin._compile(fs.readFileSync(file, 'utf8') + '\nmodule.exports = { opening, streamObservation }', file)
+const { opening, streamObservation } = plugin.exports
 const start = {type:'message_start',message:{type:'message',content:[],usage:{input_tokens:1,output_tokens:0}}}
 const tool = {type:'content_block_start',index:0,content_block:{type:'tool_use',id:'tool-fixture',name:'Bash',input:{}}}
 const delta = {type:'content_block_delta',index:0,delta:{type:'input_json_delta',partial_json:'{}'}}
@@ -35,26 +35,42 @@ const cases = {
   invalid:[start,tool,{...delta,index:1}],
   fragment:[start,tool,'data: {"type":'],
   cancelled:[start,tool,delta],
-  stalled:[start,tool,delta],
+  stalled:[start,tool,delta,{type:'ping'}],
   large:[start,tool,{...delta,delta:{type:'input_json_delta',partial_json:'x'.repeat(256*1024)}}],
 }
 ;(async () => {
   const result = {}
+  const tracePath = process.env.CLAUDE_CONFIG_DIR+'/flower-stream-read.json'
+  let prior
   for (const [name, events] of Object.entries(cases)) {
     for (const entry of fs.readdirSync(process.env.CLAUDE_CONFIG_DIR)) fs.unlinkSync(process.env.CLAUDE_CONFIG_DIR+'/'+entry)
     const parts = events.map(e => Buffer.from(typeof e === 'string' ? e : 'data: '+JSON.stringify(e)+'\n\n'))
     const raw = new ReadableStream({start(c) {for (const bytes of parts) c.enqueue(bytes); if(name !== 'stalled') c.close()}})
-    const reader = opening(raw, 'req_fixture').getReader()
+    const scope = Object.keys(result).length.toString(16).padStart(32, '0')
+    const reader = opening(raw, 'req_fixture', undefined, undefined, streamObservation(scope)).getReader()
     const received = []
     for (const bytes of parts) received.push((await reader.read()).value)
     if (!Buffer.concat(received).equals(Buffer.concat(parts))) throw Error('原字节发生变化')
     if (name === 'cancelled') await reader.cancel()
     else if(name !== 'stalled') await reader.read()
+    else {
+      prior = { reader, pending: reader.read() }
+      await new Promise(resolve => setTimeout(resolve, 1050))
+    }
     const progress = JSON.parse(fs.readFileSync(process.env.CLAUDE_CONFIG_DIR+'/flower-tool-progress.json'))
+    if (name === 'large') {
+      // 旧轮仍可取消，迟到的取消不能替换新许可的原始快照。
+      await prior.reader.cancel()
+      await prior.pending
+    }
     result[name] = {recoverable:progress.recoverable,interrupted:progress.interrupted,
-      legacy:fs.existsSync(process.env.CLAUDE_CONFIG_DIR+'/flower-interrupted-tool.json')}
-    if(name === 'stalled') await reader.cancel()
+      legacy:fs.existsSync(process.env.CLAUDE_CONFIG_DIR+'/flower-interrupted-tool.json'),
+      trace:JSON.parse(fs.readFileSync(tracePath)), scope}
   }
+  fs.unlinkSync(tracePath)
+  const disabled = opening(new ReadableStream({start(c){c.close()}}), 'req_fixture').getReader()
+  await disabled.read()
+  if (fs.existsSync(tracePath)) throw Error('未开启的旁读产生了额外快照')
   process.stdout.write(JSON.stringify(result))
 })().catch(error => {process.stderr.write(String(error));process.exitCode=1})
 """
@@ -73,6 +89,20 @@ const cases = {
         self.assertFalse(states["closed"]["legacy"])
         self.assertFalse(states["complete"]["interrupted"])
         self.assertFalse(states["stalled"]["interrupted"])
+        stalled = states["stalled"]["trace"]
+        self.assertEqual(stalled["read_state"], "waiting")
+        self.assertEqual(stalled["last_event"], "content_block_delta")
+        self.assertGreaterEqual(stalled["last_ping_at_ms"], stalled["last_event_at_ms"])
+        self.assertEqual((stalled["input_deltas"], stalled["input_bytes"]), (1, 2))
+        self.assertNotIn("message_stop_at_ms", stalled)
+        complete = states["complete"]["trace"]
+        self.assertEqual(complete["last_event"], "message_stop")
+        self.assertEqual(complete["end"], "eof")
+        self.assertEqual(complete["tool_blocks_closed"], 1)
+        self.assertIn("message_stop_at_ms", complete)
+        self.assertEqual(states["cancelled"]["trace"]["end"], "cancelled")
+        self.assertEqual(states["large"]["trace"]["scope"], states["large"]["scope"])
+        self.assertEqual(states["large"]["trace"]["input_bytes"], 256 * 1024)
 
     def test_error_metadata_is_bounded_redacted_and_bound_to_response(self):
         """核对错误体停滞、越界、错配及正确错误的脱敏摘要。@return 无。"""

@@ -27,7 +27,7 @@ class KernelReleaseTest(unittest.TestCase):
         self.git("config", "user.email", "kernel-test@invalid.example")
         self.modules = self.repo / "images/account"
         self.modules.mkdir(parents=True)
-        for name in ("tui_source.py", "tui_session.py", "tui_direct.py"):
+        for name in ("tui_source.py", "tui_session.py", "tui_direct.py", "passthrough.py"):
             (self.modules / name).write_text("# 隔离测试运行件\n")
         self.git("add", "images/account")
         self.git("commit", "-qm", "初始隔离内核")
@@ -54,6 +54,7 @@ class KernelReleaseTest(unittest.TestCase):
         self.assertEqual({p.name for p in first.iterdir()}, {PACKAGE, "release.json"})
         self.assertEqual(verify_release(first, "tui-kernel-12-1"), old)
         with ZipFile(first / PACKAGE) as archive:
+            self.assertIn("passthrough.py", archive.namelist())
             self.assertNotIn("tui_extra.py", archive.namelist())
             self.assertNotIn("本地改动".encode(), archive.read("tui_source.py"))
         self.git("add", "images/account/tui_source.py")

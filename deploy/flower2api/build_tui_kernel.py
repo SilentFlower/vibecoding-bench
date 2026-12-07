@@ -13,6 +13,8 @@ def build(source, output):
     """构建不可变运行包。@param source 源码根。@param output 目标制品库。@return 清单摘要。"""
     root = source / "images/account"
     modules = [p for p in root.glob("tui_*.py") if p.name not in HOST]
+    # 模型 CONNECT 与当前内核一起加载，热更新时不依赖旧宿主的转发接口。
+    modules.append(root / "passthrough.py")
     for name in ("tui-mod", "tui-direct-mod"):
         modules.extend(p for p in (root / name).rglob("*") if p.is_file())
     if not {"tui_session.py", "tui_source.py", "tui_direct.py"} <= {p.name for p in modules}:

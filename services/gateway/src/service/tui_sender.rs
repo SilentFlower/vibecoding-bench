@@ -1,6 +1,7 @@
 //! 账号 sender 持有单次预留及同容器 Unix 事件通道。
 
 use std::collections::HashMap;
+use std::fs::symlink_metadata;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -178,6 +179,7 @@ enum Phase {
         oauth_file: bool,
         signature_repair: Option<bool>,
         capture_mode: CaptureMode,
+        stream_diagnostics: bool,
     },
     Submitted,
     RepairPending(oneshot::Sender<RepairPermit>),
@@ -238,6 +240,82 @@ struct SourceOptions {
     oauth_file: bool,
     cli_submission: Option<&'static str>,
     captured: bool,
+    stream_diagnostics: Option<StreamDiagnostics>,
+}
+
+/// 本机读取日志的受信预留和尝试身份。
+#[derive(Clone, Copy)]
+struct StreamDiagnostics {
+    account_id: i64,
+    reservation_id: Uuid,
+    attempt_id: Uuid,
+}
+
+#[derive(Default)]
+struct SourceProgress {
+    chunks: u64,
+    bytes: u64,
+    last_chunk_at_ms: Option<u64>,
+}
+
+impl SourceProgress {
+    async fn read(
+        &mut self,
+        connection: &mut BufReader<UnixStream>,
+        wait: Duration,
+        diagnostics: Option<StreamDiagnostics>,
+    ) -> io::Result<Option<Bytes>> {
+        let read_started_at_ms = diagnostics.map(|_| now_ms());
+        match timeout(wait, read_chunk(connection)).await {
+            Ok(Ok(chunk)) => {
+                if diagnostics.is_some()
+                    && let Some(bytes) = &chunk
+                {
+                    self.chunks += 1;
+                    self.bytes += bytes.len() as u64;
+                    self.last_chunk_at_ms = Some(now_ms());
+                }
+                Ok(chunk)
+            }
+            Ok(Err(error)) => {
+                if let Some(trace) = diagnostics {
+                    trace.read_failure("read_error", Some(error.kind()), self, read_started_at_ms);
+                }
+                Err(error)
+            }
+            Err(_) => {
+                if let Some(trace) = diagnostics {
+                    trace.read_failure("read_timeout", None, self, read_started_at_ms);
+                }
+                Err(source_error())
+            }
+        }
+    }
+}
+
+impl StreamDiagnostics {
+    fn read_failure(
+        self,
+        end: &'static str,
+        kind: Option<io::ErrorKind>,
+        progress: &SourceProgress,
+        read_started_at_ms: Option<u64>,
+    ) {
+        tracing::warn!(
+            event = "tui_sender_stream",
+            account_id = self.account_id,
+            reservation_id = %self.reservation_id,
+            attempt_id = %self.attempt_id,
+            end,
+            error_kind = ?kind,
+            chunks = progress.chunks,
+            bytes = progress.bytes,
+            last_chunk_at_ms = progress.last_chunk_at_ms,
+            read_started_at_ms,
+            observed_at_ms = now_ms(),
+            "V2 本机分块读取中断"
+        );
+    }
 }
 
 struct Record {
@@ -286,14 +364,17 @@ impl Drop for Slot {
 pub(super) struct TuiSender {
     path: PathBuf,
     submission_storage: PathBuf,
+    stream_diagnostics_marker: PathBuf,
     book: Book,
 }
 
-impl Default for TuiSender {
-    fn default() -> Self {
+impl TuiSender {
+    /// 绑定账号私有运行目录。@param config_path 当前发送器配置。@return 该账号的事件发送器。
+    pub(super) fn new(config_path: &Path) -> Self {
         Self {
             path: SOCKET.into(),
             submission_storage: SUBMISSION_STORAGE.into(),
+            stream_diagnostics_marker: config_path.with_file_name("tui-stream-diagnostics"),
             book: Book::default(),
         }
     }
@@ -1092,6 +1173,7 @@ impl TuiSender {
                 managed_oauth,
                 oauth_file,
                 fork_borrowed_slot,
+                reply["stream_diagnostics_protocol"].as_u64() == Some(1),
                 if signature_repair {
                     repair_requested
                 } else {
@@ -1119,6 +1201,7 @@ impl TuiSender {
             managed_oauth,
             oauth_file,
             fork_borrowed_slot,
+            stream_diagnostics,
             signature_repair,
         ) = match result {
             Ok(prepared) => {
@@ -1154,6 +1237,7 @@ impl TuiSender {
             oauth_file,
             signature_repair,
             capture_mode,
+            stream_diagnostics,
         };
         slot.armed = false;
         observe("sender_private_prepare", "accepted");
@@ -1250,6 +1334,7 @@ impl TuiSender {
             Option<bool>,
             CaptureMode,
             u8,
+            bool,
         ),
         AppError,
     > {
@@ -1283,6 +1368,7 @@ impl TuiSender {
             signature_repair,
             capture_mode,
             session_mapping,
+            stream_diagnostics,
             ..
         } = std::mem::replace(&mut record.phase, Phase::Submitted)
         else {
@@ -1300,6 +1386,7 @@ impl TuiSender {
             signature_repair,
             capture_mode,
             session_mapping,
+            stream_diagnostics,
         ))
     }
 
@@ -1349,27 +1436,34 @@ impl TuiSender {
             .transpose()?;
         let oauth_file = oauth_file_payload(headers)?;
         observe("sender_send_claim", "started");
-        let (slot, mut connection, workspace, signature_repair, capture_mode, session_mapping) =
-            match self.claim(
-                binding,
-                &identity,
-                upstream_session.is_some(),
-                account_token.is_some(),
-                oauth_file.is_some(),
-            ) {
-                Ok(claimed) => {
-                    observe("sender_send_claim", "accepted");
-                    claimed
-                }
-                Err(error @ AppError::ServiceUnavailable(_)) => {
-                    observe("sender_send_claim", "rejected");
-                    return Ok(stage_response(error, TUI_SEND_CLAIM));
-                }
-                Err(error) => {
-                    observe("sender_send_claim", "rejected");
-                    return Err(error);
-                }
-            };
+        let (
+            slot,
+            mut connection,
+            workspace,
+            signature_repair,
+            capture_mode,
+            session_mapping,
+            diagnostics_offered,
+        ) = match self.claim(
+            binding,
+            &identity,
+            upstream_session.is_some(),
+            account_token.is_some(),
+            oauth_file.is_some(),
+        ) {
+            Ok(claimed) => {
+                observe("sender_send_claim", "accepted");
+                claimed
+            }
+            Err(error @ AppError::ServiceUnavailable(_)) => {
+                observe("sender_send_claim", "rejected");
+                return Ok(stage_response(error, TUI_SEND_CLAIM));
+            }
+            Err(error) => {
+                observe("sender_send_claim", "rejected");
+                return Err(error);
+            }
+        };
         // 先同步提交事实。进程退出或回包丢失后，重放的 prepare 与 send 仍无法触发第二次提交。
         observe("sender_submission_ledger", "started");
         let committed = timeout_at(
@@ -1492,12 +1586,31 @@ impl TuiSender {
         if let Some(known) = signature_repair {
             command["signature_repair"] = json!(known);
         }
+        // 仅采纳真实账号目录中的普通文件，冻结到此预留及获准的签名修复。
+        let stream_diagnostics = if diagnostics_offered
+            && symlink_metadata(&self.stream_diagnostics_marker)
+                .is_ok_and(|metadata| metadata.is_file())
+        {
+            Uuid::parse_str(&reservation_id)
+                .ok()
+                .map(|id| StreamDiagnostics {
+                    account_id: binding.account_id,
+                    reservation_id: id,
+                    attempt_id: id,
+                })
+        } else {
+            None
+        };
+        if stream_diagnostics.is_some() {
+            command["stream_diagnostics"] = json!(true);
+        }
         let options = SourceOptions {
             projection: ResponseProjection::from_headers(headers),
             managed: managed_oauth,
             oauth_file: oauth_file.is_some(),
             cli_submission: (capture_mode == CaptureMode::CliSubmission).then_some("request_from_interactive_cli"),
             captured: capture.is_some(),
+            stream_diagnostics,
         };
         let ingress_queued = capture_mode == CaptureMode::Ingress && capture.is_some();
         if ingress_queued && let Some((directory, input, account, attempt, permit)) = capture.take() {
@@ -1647,6 +1760,12 @@ impl TuiSender {
                     SourceOptions {
                         projection,
                         captured,
+                        stream_diagnostics: options.stream_diagnostics.map(|trace| {
+                            StreamDiagnostics {
+                                attempt_id: attempt,
+                                ..trace
+                            }
+                        }),
                         ..options
                     },
                 )
@@ -1751,14 +1870,16 @@ impl TuiSender {
             }
         };
         let body = Body::from_stream(unfold(
-            Some((connection, slot, capture)),
+            Some((connection, slot, capture, SourceProgress::default())),
             move |state| async move {
-                let (mut connection, slot, capture) = state?;
-                let chunk = timeout(IO_TIMEOUT, read_chunk(&mut connection))
+                let (mut connection, slot, capture, mut progress) = state?;
+                match progress
+                    .read(&mut connection, IO_TIMEOUT, options.stream_diagnostics)
                     .await
-                    .unwrap_or_else(|_| Err(source_error()));
-                match chunk {
-                    Ok(Some(bytes)) => Some((Ok(bytes), Some((connection, slot, capture)))),
+                {
+                    Ok(Some(bytes)) => {
+                        Some((Ok(bytes), Some((connection, slot, capture, progress))))
+                    }
                     Ok(None) => {
                         if let Some(capture) = capture {
                             let (_, _, account, id, _) = &capture;
@@ -2168,9 +2289,12 @@ async fn read_chunk(connection: &mut BufReader<UnixStream>) -> io::Result<Option
 mod tests {
     use super::*;
 
-    use std::fs::{Permissions, create_dir, read as read_file, remove_dir_all, set_permissions};
+    use std::fs::{
+        File, Permissions, create_dir, read as read_file, remove_dir_all, set_permissions,
+    };
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+    use std::str::from_utf8;
 
     use http_body_util::BodyExt;
     use tokio::net::UnixListener;
@@ -2203,6 +2327,7 @@ mod tests {
             Self {
                 sender: TuiSender {
                     path,
+                    stream_diagnostics_marker: folder.join("tui-stream-diagnostics"),
                     submission_storage: folder,
                     book: Book::default(),
                 },
@@ -4065,6 +4190,118 @@ mod tests {
         assert!(source.send(&identity).await.is_err());
     }
 
+    /// 仅支持新协议且账号私有标记已开启时交付观察选项。@return 无。
+    #[tokio::test]
+    async fn stream_diagnostics_requires_source_and_private_account_marker() {
+        for (offered, marked) in [(false, true), (true, false), (true, true)] {
+            let source = Source::new();
+            let identity = source.identity();
+            let (prepared, mut socket) = tokio::join!(source.prepare(&identity, b"{}"), async {
+                let (mut socket, mut reply) = source.receive("prepare").await;
+                socket.read_exact(&mut [0; 2]).await.unwrap();
+                reply["kind"] = json!("new");
+                if offered {
+                    reply["stream_diagnostics_protocol"] = json!(1);
+                }
+                write_json(&mut socket, &reply).await.unwrap();
+                socket
+            });
+            assert!(prepared.is_ok());
+            // 开关冻结在实际认领，准备成功后可为这个账号修改开关。
+            if marked {
+                File::create(&source.sender.stream_diagnostics_marker).unwrap();
+            }
+            let (sent, ()) = tokio::join!(source.send(&identity), async {
+                let command = read_json(&mut socket).await.unwrap();
+                assert_eq!(
+                    command.get("stream_diagnostics"),
+                    (offered && marked).then_some(&Value::Bool(true))
+                );
+                write_json(
+                    &mut socket,
+                    &json!({"status":200,"content_type":"text/event-stream"}),
+                )
+                .await
+                .unwrap();
+                chunk(&mut socket, b"wire").await;
+                chunk(&mut socket, b"").await;
+            });
+            let bytes = sent
+                .unwrap()
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes();
+            assert_eq!(bytes, "wire");
+        }
+    }
+
+    /// 本机真实读错与等待到期记录各自的结束原因。@return 无。
+    #[tokio::test]
+    async fn stream_diagnostics_counts_completed_reads_and_classifies_failures() {
+        let source = Source::new();
+        let log_path = source.sender.submission_storage.join("trace.jsonl");
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(File::create(&log_path).unwrap())
+            .finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let reservation_id = Uuid::new_v4();
+        let attempt_id = Uuid::new_v4();
+        let trace = Some(StreamDiagnostics {
+            account_id: 42,
+            reservation_id,
+            attempt_id,
+        });
+        let (reader, writer) = UnixStream::pair().unwrap();
+        let mut reader = BufReader::new(reader);
+        let mut writer = BufReader::new(writer);
+        let mut progress = SourceProgress::default();
+        chunk(&mut writer, b"private-fixture").await;
+        let bytes = progress
+            .read(&mut reader, IO_TIMEOUT, trace)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, "private-fixture");
+        assert_eq!(
+            progress
+                .read(&mut reader, Duration::from_millis(1), trace)
+                .await
+                .unwrap_err()
+                .kind(),
+            source_error().kind()
+        );
+        drop(writer);
+        assert_eq!(
+            progress
+                .read(&mut reader, IO_TIMEOUT, trace)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        let raw = read_file(log_path).unwrap();
+        let output = from_utf8(&raw).unwrap();
+        let logs: Vec<Value> = output
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(logs.len(), 2);
+        assert!(!output.contains("private-fixture"));
+        for (log, end) in logs.iter().zip(["read_timeout", "read_error"]) {
+            let fields = &log["fields"];
+            assert_eq!(fields["event"], "tui_sender_stream");
+            assert_eq!(fields["end"], end);
+            assert_eq!(fields["reservation_id"], reservation_id.to_string());
+            assert_eq!(fields["attempt_id"], attempt_id.to_string());
+            assert_eq!(fields["chunks"], 1);
+            assert_eq!(fields["bytes"], bytes.len());
+            assert!(fields["last_chunk_at_ms"].is_u64());
+        }
+    }
+
     /// 同 UID 的错绑事件源只能见到绑定握手。@return 无。
     #[tokio::test]
     async fn wrong_bind_receives_neither_reservation_nor_body() {
@@ -4118,6 +4355,7 @@ mod tests {
         source.sender = TuiSender {
             path: source.sender.path.clone(),
             submission_storage: source.sender.submission_storage.clone(),
+            stream_diagnostics_marker: source.sender.stream_diagnostics_marker.clone(),
             book: Book::default(),
         };
         assert!(identity.deadline_unix_ms > now_ms());

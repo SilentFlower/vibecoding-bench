@@ -226,6 +226,12 @@ done
 
 账号固化配置 `native_capture_enabled` 控制私有 CC 组装后头与正文采集。缺省开启，显式 `false` 保持关闭。管理员在「请求记录 → 详情」读取已脱敏内容。每账号保留至多 50 份、100 MiB，单份正文 2 MiB、请求头 128 KiB，超限截断及采集失败单独显示。原始凭据和完整正文均不进入普通服务日志。
 
+### Claude Code V2 工具流停滞诊断
+
+配套账号发送器和 Claude 2.1.293 内核可按账号开启诊断。默认关闭。管理员在目标账号宿主机的 `runtime/sender` 目录中创建普通空文件 `tui-stream-diagnostics`。实际目录以 `V3_SENDER_CONFIG` 所指配置的父目录为准。移除标记后，后续发送恢复关闭。每笔已认领的请求沿用开始发送时的选择。
+
+在该账号发送器的容器日志中按 `reservation_id` 或 `upstream_request_id` 查询 `tui_v2_stream_diagnostics`。`raw` 记录最后一次 SSE 读、心跳和本轮 `message_stop`。`callback` 记录 CLI 等待迭代器、回调发出与确认。`end_accepted_at_ms` 记录事件源接受 `/end` 的时刻。该时刻可能早于 CLI 收到回执。`tunnel.to_cli` 分别统计从账号代理读到的字节和本地 socket 写缓冲排空时已转交的字节。`tui_sender_stream` 补记本机分块读取失败，可用原预留 ID 和签名修复的尝试 ID 关联。诊断摘要以查询时实际采集到的字段为准，缺失证据显示为 `null` 或空缺字段。
+
 ## Claude Code 请求内核随平台版本管理
 
 每个 flower2api 版本交付固定的 2.1.280／2.1.293 请求内核。账号按请求画像自动匹配源版本，升级或回退平台时采用目标镜像配套的组合。环境页只读展示配套版本、固定摘要及实际原生准备观察。

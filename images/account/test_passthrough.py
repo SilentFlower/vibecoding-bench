@@ -4,9 +4,9 @@ import base64
 import os
 import socket
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
-from passthrough import ProxyConfig, handle_client
+from passthrough import ProxyConfig, handle_client, relay_streams
 
 
 async def _open_relay(config: ProxyConfig, idle_timeout: float = 300):
@@ -216,6 +216,24 @@ class PassthroughRelayTests(unittest.IsolatedAsyncioTestCase):
             upstream.close()
             await relay.wait_closed()
             await upstream.wait_closed()
+
+    async def test_stream_observation_distinguishes_proxy_read_and_stalled_cli_write(self) -> None:
+        """代理字节已到且 CLI 写侧受阻时保留各自计数和结束原因。@return 无。"""
+        client, upstream = asyncio.StreamReader(), asyncio.StreamReader()
+        cli_writer = Mock(drain=AsyncMock(side_effect=asyncio.Event().wait), wait_closed=AsyncMock())
+        proxy_writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
+        observed = {}
+        client.feed_data(b"request")
+        upstream.feed_data(b"opaque-reply")
+        await relay_streams(client, cli_writer, upstream, proxy_writer, idle_timeout=0.05, observation=observed)
+        proxy_writer.write.assert_called_once_with(b"request")
+        cli_writer.write.assert_called_once_with(b"opaque-reply")
+        self.assertEqual(observed["end"], "idle_timeout")
+        self.assertEqual(observed["to_proxy"]["bytes_written"], len(b"request"))
+        self.assertEqual(observed["to_cli"]["bytes_read"], len(b"opaque-reply"))
+        self.assertEqual(observed["to_cli"]["bytes_written"], 0)
+        self.assertIsInstance(observed["to_cli"]["last_read_at_ms"], int)
+        self.assertNotIn("last_written_at_ms", observed["to_cli"])
 
     def test_environment_requires_configured_proxy(self) -> None:
         """生产环境缺代理时应在监听前失败。@return None。"""

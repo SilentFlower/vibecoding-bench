@@ -36,7 +36,8 @@ class KernelDeliveryTest(unittest.TestCase):
         self.source = self.root / "source"
         self.modules = self.source / "images/account"
         self.modules.mkdir(parents=True)
-        for name in ("tui_source.py", "tui_session.py", "tui_direct.py", "tui-mod/.claude-plugin/plugin.json"):
+        for name in ("tui_source.py", "tui_session.py", "tui_direct.py", "passthrough.py",
+                     "tui-mod/.claude-plugin/plugin.json"):
             path = self.modules / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("fixture")

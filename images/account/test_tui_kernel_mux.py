@@ -43,7 +43,7 @@ class KernelLifecycleTests(unittest.TestCase):
         source = root / "images/account"
         hook = source / mux.DIRECT_HOOK
         hook.parent.mkdir(parents=True)
-        for name in ("tui_source.py", "tui_session.py", "tui_direct.py"):
+        for name in ("tui_source.py", "tui_session.py", "tui_direct.py", "passthrough.py"):
             (source / name).write_text("# 隔离运行件")
         hook.write_bytes(b"old")
         library = root / "library"

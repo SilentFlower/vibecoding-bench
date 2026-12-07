@@ -233,6 +233,7 @@ async def _copy_stream(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
     activity: list[float],
+    observation: dict | None = None,
 ) -> None:
     """
     原样复制单向字节流并传播半关闭。
@@ -240,18 +241,39 @@ async def _copy_stream(
     :param reader: 来源流
     :param writer: 目标流
     :param activity: 两个方向共享的最近活动时刻
+    :param observation: 本连接、单一方向的可选进度
     :return: None
     """
+    end = "eof"
+    phase = "read"
     try:
         while chunk := await reader.read(64 * 1024):
             activity[0] = time.monotonic()
+            if observation is not None:
+                observation.update(bytes_read=observation["bytes_read"] + len(chunk),
+                                   last_read_at_ms=time.time_ns() // 1_000_000)
+            phase = "write"
             writer.write(chunk)
             await writer.drain()
+            if observation is not None:
+                # drain 返回只说明本端写缓冲已释放，CLI 的消费由原始读流另行观察。
+                observation.update(bytes_written=observation["bytes_written"] + len(chunk),
+                                   last_written_at_ms=time.time_ns() // 1_000_000)
+            phase = "read"
         if writer.can_write_eof():
+            phase = "half_close"
             writer.write_eof()
             await writer.drain()
-    except (ConnectionError, asyncio.CancelledError):
-        return
+    except asyncio.CancelledError:
+        end = "cancelled"
+    except ConnectionError:
+        end = phase + "_error"
+    except OSError:
+        end = phase + "_error"
+        raise
+    finally:
+        if observation is not None:
+            observation.update(end=end, ended_at_ms=time.time_ns() // 1_000_000)
 
 
 async def relay_streams(
@@ -260,6 +282,7 @@ async def relay_streams(
     upstream_reader: asyncio.StreamReader,
     upstream_writer: asyncio.StreamWriter,
     idle_timeout: float = _DEFAULT_IDLE_TIMEOUT,
+    observation: dict | None = None,
 ) -> None:
     """
     双向复制连接且在任一方向结束后安全收口。
@@ -269,17 +292,25 @@ async def relay_streams(
     :param upstream_reader: 上游代理输入
     :param upstream_writer: 上游代理输出
     :param idle_timeout: 任一方向均无字节活动的最长秒数
+    :param observation: 已核验连接的可选隧道进度
     :return: None
     """
     activity = [time.monotonic()]
+    to_proxy = to_cli = None
+    if observation is not None:
+        to_proxy = {"bytes_read": 0, "bytes_written": 0}
+        to_cli = {"bytes_read": 0, "bytes_written": 0}
+        observation.update(to_proxy=to_proxy, to_cli=to_cli, relay_started_at_ms=time.time_ns() // 1_000_000)
     tasks = {
-        asyncio.create_task(_copy_stream(client_reader, upstream_writer, activity)),
-        asyncio.create_task(_copy_stream(upstream_reader, client_writer, activity)),
+        asyncio.create_task(_copy_stream(client_reader, upstream_writer, activity, to_proxy)),
+        asyncio.create_task(_copy_stream(upstream_reader, client_writer, activity, to_cli)),
     }
+    end = "directions_ended"
     try:
         while tasks:
             remaining = idle_timeout - (time.monotonic() - activity[0])
             if remaining <= 0:
+                end = "idle_timeout"
                 break
             done, tasks = await asyncio.wait(
                 tasks,
@@ -291,7 +322,15 @@ async def relay_streams(
                 # 只有下一轮确认整个窗口都静默时才关闭隧道。
                 continue
             await asyncio.gather(*done)
+    except asyncio.CancelledError:
+        end = "cancelled"
+        raise
+    except OSError:
+        end = "transfer_error"
+        raise
     finally:
+        if observation is not None:
+            observation.update(end=end, ended_at_ms=time.time_ns() // 1_000_000)
         for task in tasks:
             task.cancel()
         upstream_writer.close()

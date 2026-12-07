@@ -289,6 +289,40 @@ Bash 在第 43 秒结束时跨过两次分段等待，第三次查询立即获�
 - 两版真实 CLI：启动回调断开和组织策略延迟；核对私有文件异常及公开 503 的零模型收件，再核对下一次同窗口请求成功。
 - `test_tui_direct.py` 与网关既有 `session_failure_stage_requires_bound_before_send_fact`：只有已绑定的提交前事实可触发相应网关收口。
 
+## V2 工具流停滞诊断
+
+### 1. 适用范围
+
+修改 Claude Code 2.1.293 受管流式直发的原始 SSE、原生回调、模型隧道或发送器分块读取时，核对这四处的独立进展。
+
+### 2. 接口与日志
+
+- 账号私有 `V3_SENDER_CONFIG` 相邻的普通文件 `tui-stream-diagnostics` 控制启用，缺省关闭。事件源确认新预留时声明 `stream_diagnostics_protocol: 1`。发送器在原 `send` 命令中传 `stream_diagnostics: true`，会话原控制文件沿用该开关，受管 `/transport/offer` 另返回本次原始读流许可 `streamDiagnostics`。
+- 账号容器日志 `tui_v2_stream_diagnostics` 以 `reservation_id`、`attempt_id`、`upstream_request_id` 关联。`tui_sender_stream` 在私有分块读错或到期时补记 `read_error` 或 `read_timeout` 和已经读取的分块数。
+
+### 3. 合同
+
+- 原始快照核对实际模型许可、CLI PID 与受信上游请求 ID。回调快照核对 `control_id`、原生轮和步骤以及此次是否发生签名修复。修复再次取得模型许可后使用独立观测。原始流与回调采用合并采样，日志每次预留收尾至多一条摘要，独立读取失败至多补一条。字段采用固定枚举、受信 ID、计数与毫秒时间。
+- `raw.message_stop_at_ms` 表示原流收到终帧。`end_accepted_at_ms` 表示事件源完成 `/end` 验证。CLI 收到回执的时间由 `callback.end_ack_at_ms` 记录。`tunnel.to_cli.bytes_written` 统计本地 `drain` 完成的字节量。
+- Claude Code 2.1.293 会静态检查 Mod 对 `$` 的使用。接收 `$` 实参的辅助函数必须声明在模块顶层，文件写入在钩子的词法作用域中直接调用 `$.fs.write`。修改这条路径时以实际 CLI 成功加载 Mod 为准。
+
+### 4. 校验与错误矩阵
+
+| 条件 | 结果 |
+| --- | --- |
+| 缺少标记、源能力或实际适用的 CLI 流式直发 | 原请求沿既有路径交付 |
+| 停流或终结 | 源端记录收尾时实际可读的同轮事实，缺失或归属不符的快照对应 `null` |
+| 私有流终止符、提前 EOF、读取到期 | 终止符正常收口。提前 EOF 为 `read_error`。读取到期为 `read_timeout` |
+
+### 5. 场景与纠正
+
+工具正常闭合时同时核对原始 `message_stop`、`/end` 的接受时间和后续工具回填。只剩心跳时对照 `raw.last_event_at_ms`、`raw.last_ping_at_ms` 与 `callback.phase`。如果把隧道的写入计数当作 CLI 已交付模型终态，需要改用实际原始终帧和 `/end` 证据。
+
+### 6. 必需验证
+
+- `test_tui_opening`、`test_tui_stream_diagnostics`、`test_passthrough` 与 `tui_sender::tests` 核对半截工具、心跳、原始终帧、回调挂起、快照归属、代理读写停点与本机超时。
+- 在断网容器用实际 2.1.293 核对开关两态、工具调用及原回执，并确认停流的两种日志可按预留关联。内核构建须将 `passthrough.py` 与诊断观察器一并收录并校验清单摘要。
+
 ## V2 工具续轮断线恢复
 
 ### 1. 适用范围

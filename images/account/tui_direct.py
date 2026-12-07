@@ -81,14 +81,24 @@ def _cli_peer(process, http):
     return False
 
 
-async def _relay(http, proxy):
-    async with asyncio.timeout(10):
-        upstream_reader, upstream_writer = await open_upstream(proxy, MODEL_HOST, 443)
+async def _relay(http, proxy, observation=None):
+    try:
+        async with asyncio.timeout(10):
+            upstream_reader, upstream_writer = await open_upstream(proxy, MODEL_HOST, 443)
+    except (OSError, RelayError, asyncio.IncompleteReadError) as error:
+        if observation is not None:
+            observation.update(end='proxy_open_timeout' if isinstance(error, TimeoutError) else 'proxy_open_error',
+                               ended_at_ms=time_ns() // 1_000_000)
+        raise
     try:
         http.send_response_only(200)
         http.end_headers()
         reader, writer = await asyncio.open_connection(sock=http.connection)
-        await relay_streams(reader, writer, upstream_reader, upstream_writer, idle_timeout=120)
+        await relay_streams(reader, writer, upstream_reader, upstream_writer, idle_timeout=120, observation=observation)
+    except OSError:
+        if observation is not None and 'end' not in observation:
+            observation.update(end='cli_open_error', ended_at_ms=time_ns() // 1_000_000)
+        raise
     finally:
         upstream_writer.close()
         with suppress(OSError):
@@ -462,7 +472,7 @@ class DirectModel:
                 self.ticket, self.tunnel_step = token_urlsafe(32), None
                 self.retry_history = self.repair_tools = self.history_text = self.original_rejection = None
                 _audit('tui_direct_model_permitted', handle, step=step.native[1], repair_attempt_id=self.retry_attempt)
-                return {'ticket': self.ticket}
+                return self._permit_reply(step, handle, scoped, repair_id=self.retry_attempt)
             web_search = getattr(actor, "web_search", None)
             if web_search is not None:
                 self.current_web_search()
@@ -515,7 +525,17 @@ class DirectModel:
             actor._claim_model_step(step)
             _audit('tui_direct_model_permitted', handle, step=step.native[1],
                    model_tools_count=len(body.get('tools') or []))
-            return {'ticket': self.ticket, 'webSearch': True} if web_search is not None else {'ticket': self.ticket}
+            if web_search is not None:
+                return {'ticket': self.ticket, 'webSearch': True}
+            return self._permit_reply(step, handle, scoped)
+
+    def _permit_reply(self, step, handle, scoped, *, repair_id=None):
+        reply = {'ticket': self.ticket}
+        if scoped and (trace := getattr(handle, 'stream_diagnostics', None)) is not None:
+            read_scope = uuid4().hex
+            trace.permit(step, self.actor.process.pid, read_scope, repair_id)
+            reply['streamDiagnostics'] = read_scope
+        return reply
 
     def recovery(self, data):
         """向当前 CLI 的原生步骤交付已获准重试的历史。@param data 原步骤标识。@return 修复决定。"""
@@ -586,17 +606,21 @@ class DirectModel:
             return
         with actor.changed:
             try:
-                step, _ = self._current(sending=True)
+                step, handle = self._current(sending=True)
                 if (http.path != f'{MODEL_HOST}:443' or step is not self.step or not step.claimed
                         or self.tunnel_open or self.tunnel_step is step or not _cli_peer(actor.process, http)):
                     raise DirectRejected('直发隧道不属于原模型请求')
                 proxy = self.proxy
                 self.tunnel_open, self.tunnel_step = True, step
+                trace = getattr(handle, 'stream_diagnostics', None)
+                tunnel = None
+                if trace is not None and trace.step is step:
+                    tunnel = trace.tunnel = {'connect_at_ms': time_ns() // 1_000_000}
             except ValueError:
                 http.send_error(403)
                 return
         try:
-            asyncio.run(_relay(http, proxy))
+            asyncio.run(_relay(http, proxy, tunnel) if tunnel is not None else _relay(http, proxy))
         except (OSError, RelayError, asyncio.IncompleteReadError):
             # 连接失败保留已花费的许可。CLI 的重试仍由引擎回调拒绝。
             return
@@ -704,6 +728,10 @@ class DirectModel:
             upstream = payload.get('requestId')
             request_id = upstream if isinstance(upstream, str) and re.fullmatch(r'req_[A-Za-z0-9]{1,124}', upstream) else None
             self.request_id = request_id
+            if scoped and (trace := getattr(handle, 'stream_diagnostics', None)) is not None:
+                trace.request_id = request_id
+                trace.response_at_ms = time_ns() // 1_000_000
+                trace.http_status = status if type(status) is int and 100 <= status <= 599 else None
             _audit('tui_direct_model_http_response', handle, status=status if type(status) is int else None,
                    upstream_request_id=request_id)
             quota = Message()
