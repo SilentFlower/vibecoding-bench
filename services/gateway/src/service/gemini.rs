@@ -3111,11 +3111,11 @@ async fn messages_tool_start_precedes_the_confirmed_batch() {
     ]},"finishReason":"STOP"}]});
     let usage = json!({"usageMetadata":{"promptTokenCount":14,"cachedContentTokenCount":9}});
     let whitespace = json!({"candidates":[{"content":{"parts":[{"text":" "}]}}]});
-    output.send(usage, deadline).await.unwrap();
-    output.send(whitespace, deadline).await.unwrap();
+    assert!(!output.send(usage, deadline).await.unwrap());
+    assert!(!output.send(whitespace, deadline).await.unwrap());
     assert_eq!(output.first_output_deadline, Some(deadline));
     assert!(!output.first_output_ready);
-    output.send(early.clone(), deadline).await.unwrap();
+    assert!(output.send(early.clone(), deadline).await.unwrap());
     assert_eq!(output.first_output_deadline, None);
     assert!(output.first_output_ready);
     let response = gemini_response(
@@ -3137,7 +3137,7 @@ async fn messages_tool_start_precedes_the_confirmed_batch() {
     assert!(!prefix.contains("input_json_delta"));
     assert!(!prefix.contains("message_stop"));
 
-    output.send(complete.clone(), deadline).await.unwrap();
+    assert!(!output.send(complete.clone(), deadline).await.unwrap());
     drop(output);
     let tail = to_bytes(body, 8192).await.unwrap();
     let events: Vec<Value> = from_utf8(&tail)
@@ -3433,9 +3433,9 @@ impl GeminiOutput {
         }
     }
 
-    async fn send(&mut self, frame: Value, deadline: Instant) -> Result<(), AppError> {
+    async fn send(&mut self, frame: Value, deadline: Instant) -> Result<bool, AppError> {
         let Some(primary) = &self.primary else {
-            return Ok(());
+            return Ok(false);
         };
         if self.first_output_expired() {
             return Err(agy_first_output_timeout());
@@ -3455,9 +3455,23 @@ impl GeminiOutput {
                 // 服务端控制帧和仅用量帧继续等正文，已发送的有效帧切回本轮原截止。
                 self.first_output_deadline = None;
             }
-            return Ok(());
+            return Ok(first_ready && sent.is_ok());
         }
         Err(AppError::BadGateway("客户端已取消".into()))
+    }
+
+    async fn send_observed(
+        &mut self,
+        frame: Value,
+        deadline: Instant,
+        observer: Option<&mut AgyAttemptTrace>,
+    ) -> Result<(), AppError> {
+        if self.send(frame, deadline).await?
+            && let Some(observer) = observer
+        {
+            observer.agy_tui_progress("public_output");
+        }
+        Ok(())
     }
 
     fn finish(&mut self, terminal: Result<(), AppError>) {
@@ -4194,6 +4208,7 @@ async fn drive(
     let mut confirmed_history = None;
     let mut published_batch = None;
     let mut finalized = false;
+    let mut tui_terminal_reported = false;
     let mut input_rejected = false;
     let mut unsent_rejection = false;
     let mut registered = false;
@@ -4313,11 +4328,14 @@ async fn drive(
         if event["request_id"] != attempt_id || event["account_id"].as_i64() != Some(account.id) {
             return Err(AppError::BadGateway("AGY事件归属错误".into()));
         }
-        if event_environment_matches(&event, location.as_ref())
+        let tui_diagnostic_received = if event_environment_matches(&event, location.as_ref())
             && let Some(observer) = observation.as_mut()
         {
             observer.source(&event);
-        }
+            observer.tui_diagnostic(&event)
+        } else {
+            false
+        };
         if event["type"] == "job_finalized" {
             if !job_close_matches(&event, &attempt_id, account.id, location.as_ref()) {
                 return Err(AppError::BadGateway("AGY作业收口归属不符".into()));
@@ -4329,7 +4347,7 @@ async fn drive(
                     return Err(AppError::BadGateway("AGY 停止词命中后的工具作业收口失败".into()));
                 }
                 if let Some(frame) = stops.finish(matches!(protocol, ResponseProtocol::Messages)) {
-                    output.send(frame, deadline).await?;
+                    output.send_observed(frame, deadline, observation.as_mut()).await?;
                 }
                 if let Some(observer) = observation.as_mut() {
                     observer.completed(false, &[]);
@@ -4351,7 +4369,7 @@ async fn drive(
                     observer.completed(false, &calls);
                 }
                 if let Some(frame) = stops.finish(matches!(protocol, ResponseProtocol::Messages)) {
-                    output.send(frame, deadline).await?;
+                    output.send_observed(frame, deadline, observation.as_mut()).await?;
                 }
                 output.complete(claim.as_deref_mut()).await;
             }
@@ -4651,13 +4669,16 @@ async fn drive(
                     return Err(AppError::BadGateway("AGY TUI 工具起始缺少身份".into()));
                 };
                 early_tool = Some((id.to_owned(), name.to_owned(), owner));
-                output.send(json!({(messages::TOOL_START):{"id":id,"name":name}}), deadline).await?;
+                if !output.first_output_ready
+                    && first_output_limit.is_some_and(|limit| Instant::now() >= limit)
+                    && let Some(observer) = observation.as_mut()
+                {
+                    observer.agy_tui_progress("late_output");
+                }
+                output.send_observed(json!({(messages::TOOL_START):{"id":id,"name":name}}), deadline, observation.as_mut()).await?;
                 forwarded += 1;
                 if let Some(observer) = observation.as_mut() {
                     observer.tool_start();
-                    if first_output_limit.is_some_and(|limit| Instant::now() >= limit) {
-                        observer.agy_tui_progress("late_output");
-                    }
                 }
             }
             Some("gemini_response") => {
@@ -4741,6 +4762,7 @@ async fn drive(
                         }
                         if ending["type"] == "job_finalized" {
                             if let Some(observer) = observation.as_mut() {
+                                observer.tui_diagnostic(&ending);
                                 observer.finalized(ending["status"].as_str().unwrap_or("error"));
                             }
                             finalized = true;
@@ -4833,7 +4855,7 @@ async fn drive(
                     continue;
                 }
                 if output.primary.is_some() {
-                    output.send(frame, deadline).await?;
+                    output.send_observed(frame, deadline, observation.as_mut()).await?;
                     forwarded += 1;
                 }
             }
@@ -5033,7 +5055,7 @@ async fn drive(
                         }
                     });
                     for frame in pending_tool_frames.drain(..) {
-                        output.send(frame, deadline).await?;
+                        output.send_observed(frame, deadline, observation.as_mut()).await?;
                     }
                     if mode != AgyToolContinuationMode::Claim
                         && let Some(turn) = service.registry().turns.get_mut(request_id)
@@ -5065,7 +5087,7 @@ async fn drive(
                 completed = true;
                 if stops.matched() { continue; }
                 if let Some(frame) = stops.finish(matches!(protocol, ResponseProtocol::Messages)) {
-                    output.send(frame, deadline).await?;
+                    output.send_observed(frame, deadline, observation.as_mut()).await?;
                 }
                 output.complete(claim.as_deref_mut()).await;
             }
@@ -5083,6 +5105,7 @@ async fn drive(
                 }
             }
             Some("error" | "cancelled") => {
+                tui_terminal_reported = tui_diagnostic_received;
                 let cancelled = native["type"] == "cancelled";
                 native_generation_expired = tui_results_delivered
                     && !cancelled
@@ -5160,28 +5183,40 @@ async fn drive(
     } else if downstream_closed && let Some(observer) = observation.as_mut() {
         observer.finish("cancelled", Some("downstream_body"));
     }
+    let cancel_pending = first_output_timed_out
+        || downstream_closed
+        || claim.is_some()
+        || published_batch.is_some()
+        || early_tool.is_some();
     if result.is_err()
         && !finalized
         && !cutting_over
         && !unsent_rejection
-        && (first_output_timed_out
-            || downstream_closed
-            || claim.is_some()
-            || published_batch.is_some()
-            || early_tool.is_some())
+        && (cancel_pending || tui_terminal_reported)
     {
-        // 保留发送器原流读取物理收口。生成预算到期仍可等待有界的取消回执。
+        // 原生失败可以先回给调用方。保留原私有流核对独立的物理收口。
+        if tui_terminal_reported
+            && !cancel_pending
+            && let Err(error) = &result
+        {
+            output.fail(error.clone()).await;
+        }
         reader.deadline = Instant::now() + AGY_JOB_CLOSE_LIMIT;
-        let cancel_transport = transport.clone();
-        let cancel_id = attempt_id.clone();
-        let cancel_deadline = reader.deadline;
-        tokio::spawn(async move {
-            let _ = cancel_transport
-                .cancel_agy(&cancel_id, token_id, cancel_deadline)
-                .await;
-        });
+        if cancel_pending {
+            let cancel_transport = transport.clone();
+            let cancel_id = attempt_id.clone();
+            let cancel_deadline = reader.deadline;
+            tokio::spawn(async move {
+                let _ = cancel_transport
+                    .cancel_agy(&cancel_id, token_id, cancel_deadline)
+                    .await;
+            });
+        }
         while let Ok(Some(event)) = reader.next().await {
             let job_closed = job_close_matches(&event, &attempt_id, account.id, location.as_ref());
+            if !job_closed && let Some(observer) = observation.as_mut() {
+                observer.tui_diagnostic(&event);
+            }
             if first_output_timed_out
                 && !output.first_output_ready
                 && event["type"] == "native_event"
@@ -5193,10 +5228,23 @@ async fn drive(
                 && let Some(observer) = observation.as_mut()
             {
                 let native = &event["event"];
-                if native["type"] == "gemini_response"
-                    && decode_native_frame(native)
-                        .is_ok_and(|(frame, _)| response_ready(&frame, protocol))
-                {
+                let deliverable = match native["type"].as_str() {
+                    Some("gemini_response") => decode_native_frame(native)
+                        .is_ok_and(|(frame, _)| response_ready(&frame, protocol)),
+                    Some("tool_start")
+                        if streaming && matches!(protocol, ResponseProtocol::Messages) =>
+                    {
+                        tui_tool_owner(&event, location.as_ref(), snapshot.credential_generation)
+                            .is_some()
+                            && ["id", "name"].iter().all(|&key| {
+                                native["call"][key]
+                                    .as_str()
+                                    .is_some_and(|value| !value.is_empty())
+                            })
+                    }
+                    _ => false,
+                };
+                if deliverable {
                     observer.agy_tui_progress("late_output");
                 }
             }
@@ -5216,6 +5264,8 @@ async fn drive(
             }
             if job_closed {
                 if let Some(observer) = observation.as_mut() {
+                    observer.source(&event);
+                    observer.tui_diagnostic(&event);
                     observer.finalized(event["status"].as_str().unwrap_or("error"));
                 }
                 finalized = true;

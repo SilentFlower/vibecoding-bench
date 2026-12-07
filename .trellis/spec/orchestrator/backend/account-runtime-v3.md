@@ -2818,6 +2818,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - Messages 网关向已鉴权的账号发送器发私有头 `x-v3-agy-messages-history: 1`。支持 `tui_messages_history.py` 的 V2 候选接收私有布尔值 `messages_history`。Gemini 的普通工具 JSON 沿原字段传递。
 - 流式正文由候选的 `project(session, worker_id, text)` 作为既有 `gemini_response` 交给网关。`session` 为本轮已核对的原生 UUID，`text` 为当次新增正文。
 - 支持 `TOOL_PROJECTION` 的候选可在 `ask` 和 `resume_tools` 接收可选 `project_tool(session, worker_id, call)`。监督器从 `call` 提取原 ID 和公开名称。
+- 支持 `ATTEMPT_DIAGNOSTICS` 的候选接收本轮 `diagnostic`。监督器可在私有失败事件的 `event.tui_diagnostic` 及 `job_finalized.tui_diagnostic` 附带已观测的子集，并随信封提供凭据代次。字段按[AGY 请求诊断合同](../../gateway/backend/settings-database.md#scenario-agy多平台请求记录与受控阶段采集)解释。
 
 ### 3. Contracts
 
@@ -2831,6 +2832,8 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 冷导入的已知历史读回、工具读页准入和正文预检在启动前完成。预检失败时返回原受控原因并保留原检查点。只有原生坐标的旧检查点需要调用方补发公开前缀。新会话已提交后失败时，后继检查点的 Agent 摘要与进度模式同时沿本次启动值。原生恢复失败时两项同取原确认值。
 - Messages 的 `max_tokens` 由网关转换为 `generationConfig.maxOutputTokens`。AGY 1.5.20 V2 将它和 Gemini 直接传入的同一字段作为兼容参数接收。交互 CLI 使用原厂输出上限。
 - 交互 CLI 使用原厂安全过滤。V1 安全选项只在回执标记 `native_default`。获授权的调试请求在确认私有目录后报告 `capture_status=queued`，由网关按尝试和环境代次后台保存脱敏入口。采集关闭或目录异常时分别报告 `disabled` 或 `failed`。交互内核不支持最终 TLS 写出采集。
+- V2 的 `prompt_write` 继续表示首次写入前的边界。原生诊断按实际写入字节直到提交键，另记原厂确认本轮输入、已归属模型步骤和首个非空白正文或可交付工具。热工具续轮从本次尝试重新计量，原工具结果送达沿既有事件记录。
+- 用户取消或作业失败时，在清理临时目录前提取同轮日志中的受控错误。可选 `tui_diagnostic` 随失败或 `job_finalized` 回执发送。仅返回阶段、耗时、允许的错误码与对应上游状态，正文、工具参数及原厂日志原文保持在私有运行目录。
 - V2 在原私有 `rejected` 事件之后记录具备 Debug 授权且匹配账号环境绑定的拒绝。`/native/agy-tui-sessions/<adapter_revision>/input-rejections.json` 原子保留最近 16 条，文件权限 0600。条目只含网关尝试 UUID、允许的错误码和标准 Gemini 路径。工具 schema 的归因止于 `parameters` 或 `parametersJsonSchema`，省略其子树的动态字段。诊断写入失败时原拒绝照常交付。
 - AGY 1.5.20 V2 接受省略或空 `safetySettings`。受信账号 `disable_safety_filtering=true` 时，确认为有效的逐类安全阈值采用原厂默认过滤。原 Gemini 正文保留，交互 CLI 不接收阈值或禁用过滤参数。无覆盖授权的显式设置在发送前拒绝，沿原注册和重试边界。实际模型响应后，Debug 授权的 `/native/agy-tui-sessions/<adapter_revision>/safety-policy.json` 保留最近 16 笔尝试的允许清单请求枚举、`effective=native_default` 和 `custom_thresholds_applied=false`。
 
@@ -2861,6 +2864,8 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 | 普通 @ 提及、邮箱、行首 / 或 !、禁工具的短邮箱历史 | 作为用户文字投递。可执行的终端控制字符沿原输入边界处理 |
 | MCP 声明显式 BLOCKING，回填显式 `willContinue: false`、`scheduling: WHEN_IDLE` 或空附件 | 原 ID 收到一次最终结果 |
 | 结果后附恢复提示、旧思考或不属于原调用的 ID | 真实等待中的调用仍按原批次核验 |
+| 终端部分写入、暂不可写或取消清空写入队列 | 实际写入到提交键后才记录写完阶段 |
+| 原厂日志游标前的历史错误、端点预览或日志读取失败 | 保留当前已确认阶段，故障或上游状态保持未知 |
 
 ### 5. Scenarios and Examples
 
@@ -2873,9 +2878,11 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 原生当前模型步的正文从“甲”增长为“甲乙”时，公开流依次交付“甲”和“乙”。该步结束于调用方工具时，工具块接在未发正文之后。重复输入同字面的问题按本轮原生步骤读取。
 - 本轮档案先记录 `manage_task` 等内置调用的计划，再记录执行结果和最终正文。内置工具返回业务错误时，模型仍可继续作答。须从原生会话库核对实际调用的执行身份，转录的 `GENERIC` 步骤缺少调用 ID。
 - 模型先写出第一项调用，第二项出现后第一项进入生成态记录时，可以提前发布首工具开始。即使生成态参数已经齐全，参数交付仍等待完成批次通过核验。
+- 原厂为本轮报告 OAuth 令牌过期时，摘要记录本地错误。固定 1.5.20 重试日志报告 ResourceExhausted HTTP 429 时，摘要记录 `provider_rate_limit` 和 429。仅把端点预览当作实际发包，会把这些阶段混在一起。
 
 ### 6. Tests Required
 
+- `test_tui_diagnostic_uses_written_bytes_and_current_cli_log` 核对部分写入、旧日志隔离和可归属错误。监督器测试核对热续轮各自保留阶段，原作业的诊断随实际收口送达。
 - `test_registered_tool_schema_and_history_compatibility` 核对名称碰撞、根引用、原生回放及跨 2 MiB 的历史恢复。`verify_agy_gemini.py` 通过实际 HTTP 核对两个协议的停止词、原用量和工具作业收口。
 - `test_tui_streams_current_wal_text_before_archive_and_preserves_tool_tail` 核对同字面旧输入、WAL 正文、工具前后偏移及 SQLite 写锁回退。真实 PTY 回环让合成源等 Gemini 和 Messages 的公开正文再发尾帧，检查带工具声明、工具回填、同会话冷恢复和完整正文。
 - `test_tui_reads_final_reply_after_verified_manage_task` 核对最终正文、累计用量及旧纯文本检查点的后续轮次。分别模拟执行晚落盘、真实 SQLite 写锁、缺失执行和执行 ID 错配。`test_tui_streams_after_verified_read_only_tool_errors` 核对业务错误、进度与最终步的流式顺序及后续历史核验。

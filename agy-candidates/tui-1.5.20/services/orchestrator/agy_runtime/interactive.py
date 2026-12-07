@@ -40,6 +40,7 @@ EMPTY_SUGGESTION = True
 EMPTY_MODEL_OUTPUT_ERROR = ('model output error: model output must contain either output text or tool calls, '
                             'these cannot both be empty, please try again')
 TRACKS_SUBMISSION = True
+ATTEMPT_DIAGNOSTICS = True
 SYSTEM_PROMPT_POLICY = True
 CLIENT_HISTORY = True
 CURRENT_IMAGES = True
@@ -372,10 +373,25 @@ def _log_cursor(home, projection):
     return None
 
 
+def _current_log_lines(cursor):
+    if cursor is None:
+        return ()
+    path, device, inode, offset, _ = cursor
+    try:
+        with open(path, 'rb', opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
+            info = os.fstat(stream.fileno())
+            if (info.st_dev, info.st_ino) != (device, inode) or info.st_size <= offset:
+                return ()
+            stream.seek(max(offset, info.st_size - 65536))
+            return stream.read(65536).splitlines()
+    except OSError:
+        return ()
+
+
 def _model_input_error(projection, cursor):
     if cursor is None:
         return
-    path, device, inode, offset, old_ids = cursor
+    old_ids = cursor[-1]
     rows = [row for row in projection._visible_rows() if row]
     prefix = '⚠ agent executor error: generating and executing: Error 400, Message: '
     start = next((i for i in reversed(range(len(rows))) if rows[i].startswith(prefix)), None)
@@ -388,17 +404,8 @@ def _model_input_error(projection, cursor):
     if end is None:
         return
     # 已回到编辑器的错误卡还须与提交之后追加的原厂执行器诊断一致，模型正文不能充当错误回执。
-    try:
-        with open(path, 'rb', opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
-            info = os.fstat(stream.fileno())
-            if (info.st_dev, info.st_ino) != (device, inode) or info.st_size <= offset:
-                return
-            stream.seek(max(offset, info.st_size - 65536))
-            lines = stream.read(65536).splitlines()
-    except OSError:
-        return
     card = ''.join(''.join(rows[start:end]).split())[1:]
-    for line in reversed(lines):
+    for line in reversed(_current_log_lines(cursor)):
         record = re.fullmatch(rb'E[0-9]{4} [0-9:.]+ +[0-9]+ errorreport\.go:[0-9]+\] (agent executor error: generating and executing: Error 400, Message: (.*), Status: (INVALID_ARGUMENT|FAILED_PRECONDITION|OUT_OF_RANGE), Details: .*)', line)
         if record and ''.join(record[1].decode('utf-8', 'replace').split()) == card:
             field = re.fullmatch(rb'Invalid value at (generationConfig\.[a-zA-Z]+)', record[2])
@@ -406,6 +413,85 @@ def _model_input_error(projection, cursor):
             name = field[1].decode() if field else ''
             public = name if STANDARD_FIELD.fullmatch('/body/' + name.replace('.', '/')) else None
             raise ModelInputError(record[3].decode(), public)
+
+
+class AttemptDiagnostics:
+    """保留同一次原生尝试的阶段耗时和受控故障元数据。"""
+
+    def __init__(self):
+        """冻结原生尝试的单调时间起点。@return 无。"""
+        self.started = time.monotonic()
+        self.facts = {}
+
+    def observe(self, stage):
+        """记录本轮首次到达的阶段。@param stage 固定阶段对应的耗时字段。@return 无。"""
+        if stage not in self.facts:
+            self.facts[stage] = int((time.monotonic() - self.started) * 1000)
+
+    def failure(self, error, cursor=None):
+        """保留本轮已观测的原厂错误。@param error 实际异常。
+        @param cursor 提交前记录的同进程日志坐标。@return 无。
+        """
+        if 'error_code' in self.facts:
+            return
+        if isinstance(error, ModelInputError):
+            self.facts.update(error_code='provider_rejected_input', provider_http_status=400)
+            return
+        # 只识别本轮追加的原厂执行器错误。端点预览和取消不提供模型发送证据。
+        for line in reversed(_current_log_lines(cursor)):
+            # 原厂重试日志包含失败的 HTTP 状态。后续重试的结果仍由本轮实际输出决定。
+            if re.fullmatch(
+                    rb'I[0-9]{4} [0-9:.]+ +[0-9]+ run\.go:[0-9]+\] Run: attempt [0-9]+ failed '
+                    rb'\(transport error \(ResourceExhausted, HTTP 429\): .+\), retrying in .+', line):
+                self.facts.update(error_code='provider_rate_limit', provider_http_status=429)
+                return
+            event = re.fullmatch(
+                rb'E[0-9]{4} [0-9:.]+ +[0-9]+ errorreport\.go:[0-9]+\] '
+                rb'agent executor error: generating and executing: (.+)', line)
+            if not event:
+                continue
+            source = event[1]
+            transport = re.fullmatch(
+                rb'(?:request failed: )?Post "https://(?:daily-)?cloudcode-pa\.googleapis\.com/v1internal:streamGenerateContent'
+                rb'(?:\?alt=sse)?": (.+)', source)
+            if transport:
+                for marker, code in (
+                        (b'oauth2: token expired and refresh token is not set', 'oauth_token_expired'),
+                        (b'no such host', 'model_dns_error'),
+                        (b'x509:', 'model_tls_error'),
+                        (b'tls handshake timeout', 'model_tls_error'),
+                        (b'proxyconnect tcp:', 'model_proxy_error'),
+                        (b'connection refused', 'model_connection_error'),
+                        (b'connection reset by peer', 'model_connection_error'),
+                        (b'i/o timeout', 'model_io_timeout')):
+                    if marker in transport[1]:
+                        self.facts['error_code'] = code
+                        return
+                continue
+            provider = re.fullmatch(
+                rb'Error ([0-9]{3}), Message: .*, Status: ([A-Z_]+), Details: .*', source)
+            if provider:
+                status = int(provider[1])
+                code = {
+                    (401, b'UNAUTHENTICATED'): 'provider_authentication',
+                    (403, b'PERMISSION_DENIED'): 'provider_permission',
+                    (429, b'RESOURCE_EXHAUSTED'): 'provider_rate_limit',
+                    (500, b'INTERNAL'): 'provider_internal',
+                    (503, b'UNAVAILABLE'): 'provider_unavailable',
+                    (504, b'DEADLINE_EXCEEDED'): 'provider_timeout',
+                }.get((status, provider[2]))
+                if code:
+                    self.facts.update(error_code=code, provider_http_status=status)
+                    return
+        code = {
+            'agy_tui_process_ended': 'cli_process_exited',
+            'agy_tui_native_error': 'cli_execution_error',
+            'agy_tui_stream_mismatch': 'cli_protocol_error',
+            'agy_tui_turn_ownership_changed': 'cli_protocol_error',
+            'agy_tui_unverified_answer': 'cli_protocol_error',
+        }.get(str(error)) if isinstance(error, InputError) else None
+        if code:
+            self.facts['error_code'] = code
 
 
 class TextProjection:
@@ -512,6 +598,7 @@ class Terminal:
         """
         self.pending = bytearray()
         self.before_prompt_write = None
+        self.prompt_write_diagnostic = None
         self.recent = b''
         self.partial = b''
         rows = 32
@@ -585,6 +672,12 @@ class Terminal:
             except BlockingIOError:
                 return bool(readable)
             del self.pending[:count]
+            if self.prompt_write_diagnostic is not None:
+                remaining, diagnostic = self.prompt_write_diagnostic
+                # 查询回包可以排在提交键之后，只等待本次输入自己的实际写入边界。
+                self.prompt_write_diagnostic = (remaining - count, diagnostic) if count < remaining else None
+                if count >= remaining:
+                    diagnostic.observe('prompt_written_ms')
         return bool(readable)
 
     def redraw(self):
@@ -594,13 +687,15 @@ class Terminal:
         screen.resize(lines=screen.lines, columns=columns)
         fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack('HHHH', screen.lines, columns, 0, 0))
 
-    def send(self, prompt, *, before_write=None):
+    def send(self, prompt, *, before_write=None, diagnostic=None):
         """将业务文本作为一次 bracketed paste 送入已就绪编辑区。
-        @param prompt 已核验文本。@param before_write 首次尝试写入本轮正文前调用。@return 无。
+        @param prompt 已核验文本。@param before_write 首次尝试写入本轮正文前调用。
+        @param diagnostic 本轮诊断或空。@return 无。
         """
         self.recent = b''
         self.before_prompt_write = before_write
         self.pending.extend(b'\x1b[200~' + prompt.encode() + b'\x1b[201~\r')
+        self.prompt_write_diagnostic = (len(self.pending), diagnostic) if diagnostic is not None else None
 
     def close(self):
         """关闭原 PTY 并收口原进程组。@return 进程退出码。"""
@@ -638,7 +733,7 @@ def _model_usage(row):
 
 
 def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_planner=None, cancel_receipt=False,
-            image_count=None, allow_empty_suggestion=False):
+            image_count=None, allow_empty_suggestion=False, diagnostic=None):
     brain = home / TRANSCRIPT
     if not brain.is_dir():
         return None, None, False, None, None
@@ -689,6 +784,8 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                                 or any(not isinstance(item, dict) or not str(item.get('mime_type', '')).startswith('image/')
                                        for item in media)):
                             raise InputError('agy_tui_unverified_answer')
+                    if diagnostic is not None and user_step is not None and after_planner is None:
+                        diagnostic.observe('cli_input_ms')
                 elif user_step is not None and after_planner is not None and step <= after_planner:
                     continue
                 elif cancelled_step is not None and kind != 'ERROR_MESSAGE':
@@ -712,6 +809,8 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                         raise InputError('agy_tui_unverified_answer')
                     if not progress.confirm(home, root.name, step):
                         raise InputError('agy_tui_unverified_answer')
+                    if diagnostic is not None:
+                        diagnostic.observe('native_model_step_ms')
                     usage_by_step[step] = _model_usage(row)
                     if row['status'] == 'ERROR':
                         if cancel_receipt and row.get('error') == 'context canceled by user':
@@ -825,12 +924,13 @@ class Conversation:
         return not self.closed and self.terminal.process.poll() is None
 
     def ask(self, prompt, until, cancelled, *, project=None, project_tool=None, before_write=None, images=(),
-            allow_empty_suggestion=False):
+            allow_empty_suggestion=False, diagnostic=None):
         """提交新的本会话文字并读取原生档案。@param prompt 冻结正文。
         @param until 原单调截止。@param cancelled 原取消通知。
         @param project SSE 正文回调或空。@param project_tool 生成态工具开始回调或空。
         @param before_write 首次写入本轮输入前的宿主回调。@param images 本轮新图。
         @param allow_empty_suggestion 已核验的建议轮可以使用无正文成功终态。
+        @param diagnostic 本轮诊断或空。
         @return 同轮未发正文与用量。
         """
         terminal = self.terminal
@@ -863,14 +963,18 @@ class Conversation:
             projection.begin(prompt)
         terminal.has_error_card = False
         self.error_cursor = _log_cursor(self.home, self.terminal.projection)
-        terminal.send(prompt, before_write=before_write)
+        terminal.send(prompt, before_write=before_write, diagnostic=diagnostic)
         try:
             return self._wait(until, cancelled, projection, project, project_tool,
-                              allow_empty_suggestion=allow_empty_suggestion)
-        except InputError as error:
-            if str(error) == 'request_cancelled':
+                              allow_empty_suggestion=allow_empty_suggestion, diagnostic=diagnostic)
+        except Exception as error:
+            if diagnostic is not None:
+                diagnostic.failure(error, self.error_cursor if 'prompt_written_ms' in diagnostic.facts else None)
+            if isinstance(error, InputError) and str(error) == 'request_cancelled':
                 self._interrupt()
             raise
+        finally:
+            terminal.prompt_write_diagnostic = None
 
     def _interrupt(self):
         # 结束进程本身可能让原厂在 --resume 时继续已取消的轮次。
@@ -878,6 +982,7 @@ class Conversation:
         unsubmitted = terminal.before_prompt_write is not None
         terminal.pending.clear()
         terminal.before_prompt_write = None
+        terminal.prompt_write_diagnostic = None
         if unsubmitted or not self.alive():
             return
         can_continue = self.resume is not None and self.caller is None and not terminal.projection.interrupted_editor()
@@ -915,7 +1020,8 @@ class Conversation:
             raise InputError('agy_tui_session_uncertain')
         self.cursor, self.interrupted_step, self.prompt = self.interrupted_step, None, None
 
-    def _wait(self, until, cancelled, projection, project, project_tool=None, *, allow_empty_suggestion=False):
+    def _wait(self, until, cancelled, projection, project, project_tool=None, *, allow_empty_suggestion=False,
+              diagnostic=None):
         terminal = self.terminal
         sent = ''
         live_step = None
@@ -929,7 +1035,7 @@ class Conversation:
                 owner, answer, projectable, user_step, progress = _answer(
                     self.home, self.resume, self.cursor, self.prompt, self.model, visible,
                     after_planner=self.after_planner, image_count=self.input_image_count,
-                    allow_empty_suggestion=allow_empty_suggestion)
+                    allow_empty_suggestion=allow_empty_suggestion, diagnostic=diagnostic)
                 if owner and not answer and terminal.has_error_card:
                     _model_input_error(terminal.projection, self.error_cursor)
                 if answer:
@@ -958,6 +1064,8 @@ class Conversation:
                     else:
                         self.resume, self.cursor = answer['session'], answer['step']
                         self.prompt = None
+                    if diagnostic is not None and (answer['text'].strip() or answer.get('calls')):
+                        diagnostic.observe('native_output_ms')
                     return {**answer, 'text': answer['text'][len(sent):], 'worker_id': self.worker_id}
                 if owner and project and started_tool is None:
                     step = None
@@ -976,26 +1084,34 @@ class Conversation:
                         # 回执先归属原批次，再从下一步继续输出。提前读库失败时等正式完成档案。
                         if (live is not None and (live[1] is not None or not projectable or not prefix)
                                 and progress.confirm(self.home, owner, live[0])):
+                            if diagnostic is not None:
+                                diagnostic.observe('native_model_step_ms')
                             step, text, raw_call = live
                             prefix = progress.text + (text or '')
                     if progress.step is not None and live_step is not None and live_step <= progress.step:
                         live_step = None
                     if (live_step is None or live_step == step) and len(prefix) > len(sent) and prefix.startswith(sent):
-                        project(owner, self.worker_id, prefix[len(sent):])
+                        delta = prefix[len(sent):]
+                        if diagnostic is not None and delta.strip():
+                            diagnostic.observe('native_output_ms')
+                        project(owner, self.worker_id, delta)
                         sent, live_step = prefix, step
                     if (project_tool and self.caller and raw_call is not None and prefix == sent
                             and (live_step is None or live_step == step)):
                         call = self.caller.live_call(raw_call)
                         if call:
                             # 先绑定本步的原调用。完成档案仍须核对已展示的首块及正文顺序。
+                            if diagnostic is not None:
+                                diagnostic.observe('native_output_ms')
                             project_tool(owner, self.worker_id, call)
                             started_tool = (owner, step), call
 
-    def resume_tools(self, results, until, cancelled, *, project=None, project_tool=None, on_delivered=None):
+    def resume_tools(self, results, until, cancelled, *, project=None, project_tool=None, on_delivered=None,
+                     diagnostic=None):
         """向同一批原生调用交付一次结果并等待后续模型步骤。
         @param results 含原调用 ID、名称和结构化回填的有序列表。@param until 原单调截止。
         @param cancelled 本轮取消通知。@param project 正文回调。@param project_tool 生成态工具开始回调或空。
-        @param on_delivered 原 RPC 结果交付回调。
+        @param on_delivered 原 RPC 结果交付回调。@param diagnostic 本次续轮诊断或空。
         @return 下一批工具或完成档案。
         """
         if not self.caller or self.prompt is None or self.after_planner is None:
@@ -1003,7 +1119,12 @@ class Conversation:
         self.terminal.has_error_card = False
         self.error_cursor = _log_cursor(self.home, self.terminal.projection)
         self._deliver(results, until, cancelled, on_delivered)
-        return self._wait(until, cancelled, None, project, project_tool)
+        try:
+            return self._wait(until, cancelled, None, project, project_tool, diagnostic=diagnostic)
+        except Exception as error:
+            if diagnostic is not None:
+                diagnostic.failure(error, self.error_cursor)
+            raise
 
     def _deliver(self, results, until, cancelled, on_delivered):
         if self.page_reader:
@@ -1055,16 +1176,17 @@ class Conversation:
 
 
 def run_turn(image, folder, snapshot, proxy, model, prompt, until, cancelled, previous, *,
-             project=None, system='', before_write=None):
+             project=None, system='', before_write=None, diagnostic=None):
     """运行独立原厂交互轮并核对结束档案。
     @param image 固定 ELF FD。@param folder 会话根。@param snapshot 同代 AT-only 快照。
     @param proxy 账号代理。@param model 已选公开模型。@param prompt 原文本。
     @param until 原单调截止。@param cancelled 取消通知。@param previous 历史原厂坐标或空。
     @param project SSE 正文回调或空。@param system 冻结系统文本。@param before_write 提交边界回调。
+    @param diagnostic 本轮诊断或空。
     @return 原厂会话、步骤、未发正文和实际用量。
     """
     actor = Conversation(image, folder, snapshot, proxy, model, previous, system=system)
     try:
-        return actor.ask(prompt, until, cancelled, project=project, before_write=before_write)
+        return actor.ask(prompt, until, cancelled, project=project, before_write=before_write, diagnostic=diagnostic)
     finally:
         actor.close()

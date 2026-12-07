@@ -436,9 +436,29 @@ pub struct AgyTuiTiming {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_results_delivered_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_output_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub late_output_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery_attempts: Option<u8>,
+}
+
+/// 原生作业在清理前取得的同次诊断。耗时从原生作业开始计量。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgyTuiDiagnostic {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_written_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_input_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_model_step_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_output_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_http_status: Option<u16>,
 }
 
 /// 跨平台入口、执行身份及源事实；不保存正文、凭据或任意原生事件。
@@ -462,6 +482,8 @@ pub struct DiagnosticContext {
     pub agy_adapter_revision: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agy_tui_timing: Option<AgyTuiTiming>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agy_tui_diagnostic: Option<AgyTuiDiagnostic>,
     pub submitted_model: Option<String>,
     pub response_model_version: Option<String>,
     pub credential_generation: Option<i64>,

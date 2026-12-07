@@ -634,8 +634,17 @@ export interface DiagnosticContext {
     worker_acquired_ms?: number | null
     prompt_write_ms?: number | null
     tool_results_delivered_ms?: number | null
+    public_output_ms?: number | null
     late_output_ms?: number | null
     recovery_attempts?: number | null
+  } | null
+  agy_tui_diagnostic?: {
+    prompt_written_ms?: number | null
+    cli_input_ms?: number | null
+    native_model_step_ms?: number | null
+    native_output_ms?: number | null
+    error_code?: string | null
+    provider_http_status?: number | null
   } | null
   tui_reservation_id?: string | null
   tui_body_source?: 'interactive_cli' | 'account_sender' | null

@@ -1172,6 +1172,72 @@ with tempfile.TemporaryDirectory() as folder:
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
                         str(artifact.REPO / 'services/orchestrator')], check=True)
 
+    def test_tui_diagnostic_uses_written_bytes_and_current_cli_log(self) -> None:
+        """部分写入、历史日志和私有错误正文都不能成为新的提交证据。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+import sys
+import tempfile
+import time
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive
+from agy_runtime.contract import InputError
+
+terminal = interactive.Terminal.__new__(interactive.Terminal)
+terminal.pending = bytearray(b'prior-terminal-reply')
+terminal.process = SimpleNamespace(poll=lambda: None)
+terminal.master = 3
+attempt = interactive.AttemptDiagnostics()
+started = Mock()
+terminal.send('合成提示', before_write=started, diagnostic=attempt)
+end_of_prompt = len(terminal.pending)
+terminal.pending.extend(b'following-terminal-reply')
+with (patch.object(interactive.select, 'select', return_value=([], [3], [])),
+      patch.object(interactive.os, 'write', side_effect=[2, BlockingIOError(), end_of_prompt - 2])):
+    deadline = time.monotonic() + 5
+    cancel = Event()
+    terminal.advance(deadline, cancel)
+    terminal.advance(deadline, cancel)
+    assert 'prompt_written_ms' not in attempt.facts
+    terminal.advance(deadline, cancel)
+    assert 'prompt_written_ms' in attempt.facts
+    assert terminal.pending == b'following-terminal-reply'
+    started.assert_called_once()
+
+with tempfile.TemporaryDirectory() as directory:
+    home = Path(directory)
+    log = home / interactive.TRANSCRIPT.parent / 'log' / 'cli-20261207_090000.log'
+    log.parent.mkdir(parents=True)
+    prefix = b'E1207 09:00:00.000001 9 errorreport.go:282] agent executor error: generating and executing: '
+    rate_limit = prefix + b'Error 429, Message: synthetic-private-detail, Status: RESOURCE_EXHAUSTED, Details: []\n'
+    log.write_bytes(rate_limit)
+    projection = SimpleNamespace(_visible_rows=lambda: [])
+    cursor = interactive._log_cursor(home, projection)
+    silent = interactive.AttemptDiagnostics()
+    silent.failure(InputError('request_cancelled'), cursor)
+    assert silent.facts == {}
+    with log.open('ab') as stream:
+        stream.write(prefix + b'request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": '
+                     b'oauth2: token expired and refresh token is not set\n')
+    attempt.failure(InputError('request_cancelled'), cursor)
+    assert attempt.facts['error_code'] == 'oauth_token_expired'
+    assert set(attempt.facts) == {'prompt_written_ms', 'error_code'}
+    cursor = interactive._log_cursor(home, projection)
+    with log.open('ab') as stream:
+        stream.write(b'I1207 09:00:01.000001 9 run.go:308] Run: attempt 1 failed '
+                     b'(transport error (ResourceExhausted, HTTP 429): synthetic-private-message), retrying in 4s\n')
+    limited = interactive.AttemptDiagnostics()
+    limited.failure(InputError('request_deadline_exceeded'), cursor)
+    assert limited.facts == {'error_code': 'provider_rate_limit', 'provider_http_status': 429}
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
+                        str(artifact.REPO / 'services/orchestrator')], check=True)
+
     def test_tui_releases_failed_session_and_keeps_submitted_prompt_guard(self) -> None:
         """覆盖进程退出、终态暂存失败和同会话的安全冷恢复。@return 无。"""
         candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
@@ -1231,6 +1297,7 @@ class Actor(supervisor.interactive.Conversation):
         if prompt == '新工作区在提交前失败':
             raise InputError('agy_tui_start_failed')
         before_write()
+        options['diagnostic'].observe('prompt_written_ms')
         prompts.append((prompt, options.get('images')))
         if prompt == '升级后提交超时':
             raise InputError('request_deadline_exceeded')
@@ -1255,6 +1322,7 @@ class Actor(supervisor.interactive.Conversation):
     def resume_tools(self, results, until, cancelled, *, on_delivered, **options):
         delivered.extend(results)
         on_delivered()
+        options['diagnostic'].observe('native_model_step_ms')
         cancelled.set()
         raise InputError('request_cancelled')
 
@@ -1305,7 +1373,10 @@ with tempfile.TemporaryDirectory() as folder:
             else:
                 raise AssertionError('实际运行的会话被新请求占用')
             exit_process.set()
-            assert settle(failed)[-1]['status'] == 'error'
+            receipt = settle(failed)[-1]
+            assert receipt['status'] == 'error'
+            assert receipt['tui_diagnostic']['error_code'] == 'cli_process_exited'
+            assert receipt['tui_diagnostic']['prompt_written_ms'] >= 0
             assert actors[0].closed and actors[0].caller.close.called
             try:
                 submit(4, [*confirmed, row('原厂失败')])
@@ -1336,7 +1407,12 @@ with tempfile.TemporaryDirectory() as folder:
                 'api_token_id': 3, 'body': {'contents': history}}, Event())
             handoff = {'previous_tool_attempt': first, 'previous_tool_revision': owner.revision}
             timed_out = submit(9, history, session='c' * 64, tools=tools, **handoff)
-            assert settle(timed_out)[-1]['status'] == 'cancelled'
+            continuation = settle(timed_out)[-1]
+            assert continuation['status'] == 'cancelled'
+            assert set(continuation['tui_diagnostic']) == {'native_model_step_ms'}
+            original, = [item for item in events if item['request_id'] == first and item['type'] == 'job_finalized']
+            assert original['status'] == 'completed'
+            assert set(original['tui_diagnostic']) == {'prompt_written_ms'}
             assert delivered == [result] and actors[-1].closed
             try:
                 submit(10, history, session='c' * 64, tools=tools, **handoff)

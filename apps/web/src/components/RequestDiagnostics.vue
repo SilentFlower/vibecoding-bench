@@ -122,6 +122,7 @@ function forwardingLabel(attempt?: DiagnosticAttempt | null): string {
     cc: '原生运行时 V1',
     tui_v2: '交互运行时 V2',
     agy: 'AGY 原生运行时',
+    agy_tui: 'AGY 交互运行时 V2',
     legacy: '旧版 HTTP 转发',
   };
   const label = kernel && Object.hasOwn(labels, kernel) ? labels[kernel] : undefined;
@@ -359,6 +360,49 @@ function requestStageLabel(stage: string): string {
     downstream_headers: '生成响应头前'} as Record<string, string>)[stage] ?? stage;
 }
 
+/** 找到本次 AGY V2 尝试已确认的最后处理阶段。@param attempt 原尝试。@return 阶段名称。 */
+function agyTuiStage(attempt: DiagnosticAttempt): string {
+  const timing = attempt.context?.agy_tui_timing;
+  const diagnostic = attempt.context?.agy_tui_diagnostic;
+  const stages: [number | null | undefined, string][] = [
+    [timing?.public_output_ms, '首帧已进入公开响应'],
+    [timing?.late_output_ms, '超时后收到有效输出'],
+    [attempt.first_output_ms, '网关已观察到有效输出'],
+    [diagnostic?.native_output_ms, '原生侧已观察到有效输出'],
+    [diagnostic?.provider_http_status, '已观测到上游 HTTP 响应'],
+    [diagnostic?.native_model_step_ms, '已观察到原厂模型步骤'],
+    [timing?.tool_results_delivered_ms, '工具结果已交付 CLI'],
+    [diagnostic?.cli_input_ms, 'CLI 已确认本轮输入'],
+    [diagnostic?.prompt_written_ms, '终端已写完提示'],
+    [timing?.prompt_write_ms, '开始写入 CLI 提示'],
+    [timing?.worker_acquired_ms, '原生工作进程资源就绪'],
+  ];
+  return stages.find(([value]) => value != null)?.[1] ?? '未观测';
+}
+
+/** 显示受控的原厂诊断。@param code 网关确认的错误码。@return 原厂错误说明。 */
+function agyTuiErrorLabel(code: string): string {
+  const labels: Record<string, string> = {
+    provider_rejected_input: '上游拒绝请求参数',
+    provider_authentication: '上游认证失败',
+    provider_permission: '上游拒绝访问',
+    provider_rate_limit: '上游限流或额度不足',
+    provider_internal: '上游内部错误',
+    provider_unavailable: '上游服务暂不可用',
+    provider_timeout: '上游响应超时',
+    oauth_token_expired: '原厂 CLI 的 OAuth 令牌已过期',
+    model_dns_error: '模型地址解析失败',
+    model_tls_error: '模型连接 TLS 失败',
+    model_proxy_error: '模型代理连接失败',
+    model_connection_error: '模型连接异常',
+    model_io_timeout: '模型连接读写超时',
+    cli_process_exited: '原厂 CLI 退出',
+    cli_execution_error: '原厂 CLI 执行失败',
+    cli_protocol_error: '原厂 CLI 响应归属或内容异常',
+  };
+  return Object.hasOwn(labels, code) ? labels[code] : '原厂执行异常';
+}
+
 /** 按诊断接口确认的请求结果选择徽标颜色。@param value 诊断结果。@return 徽标变体。 */
 function outcomeVariant(value: string): BadgeVariants['variant'] {
   return ['success', 'completed', 'cache_hit'].includes(value) ? 'success' : value === 'in_progress' ? 'info' : 'destructive';
@@ -555,16 +599,30 @@ onUnmounted(() => { mounted = false; listGeneration++; detailGeneration++; listC
             <dt>开始写入 CLI 提示</dt><dd>{{ milliseconds(attempt.context.agy_tui_timing.prompt_write_ms) }}</dd>
             <dt>工具结果送达原生作业</dt><dd>{{ milliseconds(attempt.context.agy_tui_timing.tool_results_delivered_ms) }}</dd>
             <dt>首次有效输出</dt><dd>{{ milliseconds(attempt.first_output_ms) }}</dd>
+            <dt>首帧进入公开响应</dt><dd>{{ milliseconds(attempt.context.agy_tui_timing.public_output_ms) }}</dd>
             <dt v-if="attempt.context.agy_tui_timing.late_output_ms != null">超过首输出截止后观察到输出</dt>
             <dd v-if="attempt.context.agy_tui_timing.late_output_ms != null">{{ milliseconds(attempt.context.agy_tui_timing.late_output_ms) }}</dd>
             <dt v-if="attempt.context.agy_tui_timing.recovery_attempts != null">工具续轮恢复次数</dt>
             <dd v-if="attempt.context.agy_tui_timing.recovery_attempts != null">{{ attempt.context.agy_tui_timing.recovery_attempts }}</dd>
           </template>
+          <template v-if="attempt.context?.kernel === 'agy_tui'">
+            <dt>最后确认阶段</dt><dd data-agy-tui-stage>{{ agyTuiStage(attempt) }}</dd>
+            <dt>原生侧写完提示</dt><dd>{{ milliseconds(attempt.context.agy_tui_diagnostic?.prompt_written_ms) }}</dd>
+            <dt>原生侧确认输入</dt><dd>{{ milliseconds(attempt.context.agy_tui_diagnostic?.cli_input_ms) }}</dd>
+            <dt>原生侧观察到模型步骤</dt><dd>{{ milliseconds(attempt.context.agy_tui_diagnostic?.native_model_step_ms) }}</dd>
+            <dt>原生侧首个有效输出</dt><dd>{{ milliseconds(attempt.context.agy_tui_diagnostic?.native_output_ms) }}</dd>
+            <dt>模型出站</dt><dd>{{ attempt.context.agy_tui_diagnostic?.provider_http_status != null ? '已取得上游回执' : '未观测' }}</dd>
+            <dt>上游 HTTP 状态</dt><dd>{{ attempt.context.agy_tui_diagnostic?.provider_http_status ?? '未观测' }}</dd>
+            <dt>上游首包耗时</dt><dd>未观测</dd>
+            <template v-if="attempt.context.agy_tui_diagnostic?.error_code">
+              <dt>原厂错误</dt><dd data-agy-tui-error>{{ agyTuiErrorLabel(attempt.context.agy_tui_diagnostic.error_code) }}</dd>
+            </template>
+          </template>
           <dt>实际提交模型</dt><dd>{{ attempt.context?.submitted_model ?? '历史未记录' }}</dd><dt>凭据代次</dt><dd>{{ attempt.context?.credential_generation ?? '未观测' }}</dd><dt>工作进程</dt><dd>{{ attempt.context?.worker_id ?? '未观测' }}</dd><dt>原生会话</dt><dd>{{ attempt.context?.conversation_id ?? '未观测' }}</dd><dt>原生控制收口</dt><dd>{{ ({completed:'已收口',cancelled:'已取消',error:'收口异常'} as Record<string,string>)[attempt.context?.control_state ?? ''] ?? '未观测' }} · {{ formatLocalTime(attempt.context?.control_observed_at) }}<span v-if="attempt.context?.control_error_code"> · <code>{{ attempt.context.control_error_code }}</code></span><span v-if="attempt.context?.control_recovery"> · 恢复判定 <code>{{ attempt.context.control_recovery }}</code></span><span v-if="attempt.context?.observed_control_http_status != null"> · 控制 HTTP {{ attempt.context.observed_control_http_status }}</span><span v-if="attempt.context?.control_error_detail === 'unexpected_eof'"> · 响应读取中断</span></dd><template v-if="attempt.context?.native_receive_ended != null"><dt>原生流状态</dt><dd>{{ attempt.context.native_receive_ended ? '接收已结束' : '接收未结束' }} · {{ attempt.context.native_source_terminal ? '已收到模型终态' : '未收到模型终态' }}</dd></template><template v-if="attempt.context?.tool_continuation_path"><dt>工具续轮</dt><dd>{{ agyToolContinuationLabels[attempt.context.tool_continuation_mode ?? ''] ?? '未观测' }} → {{ agyToolContinuationLabels[attempt.context.tool_continuation_path] ?? '未观测' }}<span v-if="attempt.context.tool_continuation_reason === 'original_closed'"> · 原工具轮已确认关闭</span><span v-else-if="attempt.context.tool_continuation_reason === 'web_search'"> · 沿用 WebSearch 回调</span></dd></template><dt>系统提示词转换</dt><dd>{{ policyLabel(attempt) }}</dd><template v-if="attempt.context?.system_prompt_policy?.progress_prompt"><dt>进度提示</dt><dd>{{ progressPromptLabel(attempt) }}</dd></template><dt v-if="attempt.context?.system_prompt_policy">规则 / 来源</dt><dd v-if="attempt.context?.system_prompt_policy">{{ attempt.context.system_prompt_policy.rule_version }} · {{ attempt.context.system_prompt_policy.source ?? '未观测' }}</dd><template v-if="attempt.context?.tool_turn"><dt>工具最近观测</dt><dd>{{ ({waiting:'等待结果',completed:'已收口',cancelled:'已取消',error:'收口异常',continuation:'后续HTTP'} as Record<string,string>)[attempt.context.tool_turn.state] ?? '未观测' }} · {{ formatLocalTime(attempt.context.tool_turn.observed_at) }}</dd><dt>前驱HTTP请求</dt><dd>{{ attempt.context.tool_turn.continuation_of_request_id ?? '首轮' }}</dd></template><dt>真实会话摘要</dt><dd>{{ attempt.sessions?.real_session_hash ?? '未观测' }}</dd><dt>上游会话摘要</dt><dd>{{ attempt.sessions?.upstream_session_hash ?? '未观测' }}</dd></dl></article>
           <div v-if="!attempts.length && !detailLoading" class="request-empty-capture">没有已记录的上游尝试。</div>
         </template>
         <template v-else-if="activeTab === 'performance'">
-          <section v-for="attempt in attempts" :key="attempt.attempt_id" class="request-performance-card"><header><h3><InfoTooltip :label="'账号 ' + accountLabel(attempt)" title="尝试账号" portal-target=".request-workspace"><template #trigger>尝试 {{ attempt.ordinal }} · {{ attempt.account_name || attempt.account_email || accountLabel(attempt) }}</template><p>{{ attempt.account_name || '名称未提供' }}</p><p>{{ attempt.account_email || '邮箱未提供' }}</p><p>账号 ID：{{ attempt.account_id ?? '未知' }}</p></InfoTooltip></h3><span>{{ attempt.response_model || '模型未观测' }}</span></header><div class="request-performance-metrics"><div><span>{{ attempt.context?.kernel === 'agy' ? '发送器响应头耗时' : '响应头耗时' }}</span><strong>{{ milliseconds(attempt.ttft_ms) }}</strong></div><div><span>首次有效输出</span><strong>{{ milliseconds(attempt.first_output_ms) }}</strong></div><div><span>本次尝试耗时</span><strong>{{ milliseconds(attempt.duration_ms) }}</strong></div><div :title="tpsDescription"><span>平均 TPS</span><strong data-average-tps>{{ averageTps(attempt) }}</strong></div></div>
+          <section v-for="attempt in attempts" :key="attempt.attempt_id" class="request-performance-card"><header><h3><InfoTooltip :label="'账号 ' + accountLabel(attempt)" title="尝试账号" portal-target=".request-workspace"><template #trigger>尝试 {{ attempt.ordinal }} · {{ attempt.account_name || attempt.account_email || accountLabel(attempt) }}</template><p>{{ attempt.account_name || '名称未提供' }}</p><p>{{ attempt.account_email || '邮箱未提供' }}</p><p>账号 ID：{{ attempt.account_id ?? '未知' }}</p></InfoTooltip></h3><span>{{ attempt.response_model || '模型未观测' }}</span></header><div class="request-performance-metrics"><div><span>{{ attempt.context?.response_headers_source === 'agy_account_sender' || attempt.context?.kernel === 'agy' ? '发送器响应头耗时' : '响应头耗时' }}</span><strong>{{ milliseconds(attempt.ttft_ms) }}</strong></div><div><span>首次有效输出</span><strong>{{ milliseconds(attempt.first_output_ms) }}</strong></div><div><span>本次尝试耗时</span><strong>{{ milliseconds(attempt.duration_ms) }}</strong></div><div :title="tpsDescription"><span>平均 TPS</span><strong data-average-tps>{{ averageTps(attempt) }}</strong></div></div>
             <div v-if="attempt.runtime" class="request-runtime" data-native-runtime><div class="request-runtime-head"><strong v-if="attempt.runtime.warm_hit">命中热进程</strong><strong v-else-if="attempt.runtime.start_source === 'criu_restore'">本次 CRIU 恢复</strong><strong v-else-if="attempt.runtime.start_source === 'exec'">本次普通启动</strong><strong v-else>本次等待初始化</strong><span>PID {{ attempt.runtime.worker_pid }}<template v-if="attempt.runtime.warm_hit && attempt.runtime.start_source"> · {{ attempt.runtime.start_source === 'criu_restore' ? 'CRIU 恢复启动' : '普通启动' }}</template></span></div><div class="request-runtime-metrics"><span>准备等待<b>{{ milliseconds(attempt.runtime.preparation_wait_ms) }}</b></span><span>获取进程<b>{{ milliseconds(attempt.runtime.checkout_ms) }}</b></span><span>{{ !attempt.runtime.warm_hit && attempt.runtime.start_source === 'criu_restore' ? '进程恢复' : '进程启动' }}<b>{{ attempt.runtime.worker_start_ms == null ? '沿用现有进程' : milliseconds(attempt.runtime.worker_start_ms) }}</b></span><span>本地准备合计<b>{{ milliseconds(attempt.runtime.prepared_ms) }}</b></span></div><p>本地准备包含等待与获取进程，各项存在包含关系。</p></div><p v-else class="form-help">原生进程与本地阶段：未观测</p>
             <div class="request-token-metrics"><div><span>输入 Token</span><strong>{{ attempt.tokens?.input_tokens?.toLocaleString('zh-CN') ?? '未观测' }}</strong></div><div><span>输出 Token</span><strong>{{ attempt.tokens?.output_tokens?.toLocaleString('zh-CN') ?? '未观测' }}</strong></div><div><span>缓存读取</span><strong>{{ attempt.tokens?.cache_read_tokens?.toLocaleString('zh-CN') ?? '未观测' }}</strong></div><div><span>缓存写入</span><strong>{{ attempt.tokens?.cache_write_tokens?.toLocaleString('zh-CN') ?? '未观测' }}</strong></div></div><div v-if="attempt.context?.usage" class="request-token-metrics" data-gemini-usage><div><span>源总 Token</span><strong>{{ attempt.context.usage.total_tokens ?? '未观测' }}</strong></div><div><span>思考 Token</span><strong>{{ attempt.context.usage.thoughts_tokens ?? '未观测' }}</strong></div><div><span>来源</span><strong>Gemini usageMetadata</strong></div></div><details v-if="attempt.context?.usage" class="request-code-block"><summary>平台原始用量 · {{ attempt.context.usage.complete ? '完整' : '有界观察存在缺口' }}</summary><pre>{{ JSON.stringify(attempt.context.usage.usage_metadata,null,2) }}</pre></details>
           </section>

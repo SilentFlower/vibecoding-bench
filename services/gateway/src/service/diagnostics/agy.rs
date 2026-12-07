@@ -8,9 +8,9 @@ use super::{TraceContext, identity_hash, now};
 use crate::error::AppError;
 use crate::model::account::Account;
 use crate::model::request_diagnostics::{
-    AttemptDiagnostic, DiagnosticContext, DiagnosticParameters, DiagnosticSessions,
-    DiagnosticTokens, ExecutionLocation, GeminiDiagnosticUsage, NativeRuntimeObservation,
-    SystemPromptDiagnostic, ToolTurnDiagnostic,
+    AgyTuiDiagnostic, AttemptDiagnostic, DiagnosticContext, DiagnosticParameters,
+    DiagnosticSessions, DiagnosticTokens, ExecutionLocation, GeminiDiagnosticUsage,
+    NativeRuntimeObservation, SystemPromptDiagnostic, ToolTurnDiagnostic,
 };
 use crate::service::agy_contract::{
     AGY_CANDIDATE_SHA256, AgyModelId, AgySystemPromptPolicy, AgyToolContinuationMode, source_version,
@@ -176,12 +176,15 @@ impl AgyAttemptTrace {
     }
 
     fn owns_tui_event(&self, envelope: &Value) -> bool {
+        envelope["type"] == "native_event" && self.owns_tui_attempt(envelope)
+    }
+
+    fn owns_tui_attempt(&self, envelope: &Value) -> bool {
         let context = self.record.context.as_ref().expect("AGY固定上下文");
         let Some(revision) = context.agy_adapter_revision.as_deref() else {
             return false;
         };
-        envelope["type"] == "native_event"
-            && envelope["request_id"] == self.record.attempt_id
+        envelope["request_id"] == self.record.attempt_id
             && envelope["account_id"].as_i64() == Some(self.record.account_id)
             && self
                 .record
@@ -197,6 +200,74 @@ impl AgyAttemptTrace {
             && context.kernel.as_deref() == Some("agy_tui")
             && envelope["adapter_revision"].as_str() == Some(revision)
             && envelope["credential_generation"].as_i64() == context.credential_generation
+    }
+
+    /// 记录同一 V2 原作业在清理前取得的诊断。
+    /// @param envelope 已接收的私有失败或收尾回执。@return 是否接收了本轮摘要。
+    pub(crate) fn tui_diagnostic(&mut self, envelope: &Value) -> bool {
+        let report = match envelope["type"].as_str() {
+            Some("job_finalized") => &envelope["tui_diagnostic"],
+            Some("native_event")
+                if matches!(
+                    envelope["event"]["type"].as_str(),
+                    Some("error" | "cancelled")
+                ) =>
+            {
+                &envelope["event"]["tui_diagnostic"]
+            }
+            _ => return false,
+        };
+        if !report.is_object() || !self.owns_tui_attempt(envelope) {
+            return false;
+        }
+        let (code, status) = match report["error_code"].as_str() {
+            Some(code @ "provider_rejected_input") => (Some(code), Some(400)),
+            Some(code @ "provider_authentication") => (Some(code), Some(401)),
+            Some(code @ "provider_permission") => (Some(code), Some(403)),
+            Some(code @ "provider_rate_limit") => (Some(code), Some(429)),
+            Some(code @ "provider_internal") => (Some(code), Some(500)),
+            Some(code @ "provider_unavailable") => (Some(code), Some(503)),
+            Some(code @ "provider_timeout") => (Some(code), Some(504)),
+            Some(
+                code @ ("oauth_token_expired"
+                | "model_dns_error"
+                | "model_tls_error"
+                | "model_proxy_error"
+                | "model_connection_error"
+                | "model_io_timeout"
+                | "cli_process_exited"
+                | "cli_execution_error"
+                | "cli_protocol_error"),
+            ) => (Some(code), None),
+            _ => (None, None),
+        };
+        let provider_http_status = status
+            .filter(|&status| report["provider_http_status"].as_u64() == Some(u64::from(status)));
+        let diagnostic = AgyTuiDiagnostic {
+            prompt_written_ms: report["prompt_written_ms"].as_u64(),
+            cli_input_ms: report["cli_input_ms"].as_u64(),
+            native_model_step_ms: report["native_model_step_ms"].as_u64(),
+            native_output_ms: report["native_output_ms"].as_u64(),
+            error_code: code
+                .filter(|_| status.is_none() || provider_http_status.is_some())
+                .map(str::to_owned),
+            provider_http_status,
+        };
+        let context = self.record.context.as_mut().expect("AGY固定上下文");
+        if diagnostic == AgyTuiDiagnostic::default() || context.agy_tui_diagnostic.is_some() {
+            return false;
+        }
+        context.agy_tui_diagnostic = Some(diagnostic.clone());
+        if self.finished {
+            self.trace.store.agy_tui_diagnostic(
+                &self.record.attempt_id,
+                self.record.account_id,
+                diagnostic,
+            );
+        } else {
+            self.publish();
+        }
+        true
     }
 
     /// 保留已认证 TUI 正文或取消回执中的实际执行身份。
@@ -508,18 +579,17 @@ impl AgyAttemptTrace {
     /// 记录受信 V2 事件的首次到达时间。@param stage 已核验的阶段。@return 无。
     pub(crate) fn agy_tui_progress(&mut self, stage: &str) {
         let elapsed = self.elapsed();
-        let timing = self
-            .record
-            .context
-            .as_mut()
-            .unwrap()
-            .agy_tui_timing
-            .get_or_insert_default();
+        let context = self.record.context.as_mut().expect("AGY固定上下文");
+        if stage == "public_output" && context.kernel.as_deref() != Some("agy_tui") {
+            return;
+        }
+        let timing = context.agy_tui_timing.get_or_insert_default();
         let time = match stage {
             "worker_acquired" => &mut timing.worker_acquired_ms,
             "prompt_write" => &mut timing.prompt_write_ms,
             "tool_results_delivered" => &mut timing.tool_results_delivered_ms,
             "late_output" => &mut timing.late_output_ms,
+            "public_output" => &mut timing.public_output_ms,
             _ => return,
         };
         if time.is_none() {
@@ -1456,6 +1526,87 @@ mod tests {
             }
             assert_eq!(after_summary, before_summary);
         }
+    }
+
+    /// 公开 503 后补写原作业摘要，保留公开结果和独立的原生作业终态。@return 无。
+    #[tokio::test]
+    async fn tui_diagnostic_survives_a_finished_http_attempt() {
+        let (mut observer, store, trace) = fixture_protocol(Some("anthropic_messages")).await;
+        let mut receipt = json!({
+            "type": "job_finalized", "status": "cancelled",
+            "request_id": observer.record.attempt_id, "account_id": 7,
+            "environment_id": "synthetic-agy", "environment_generation": 3,
+            "backend": "agy_tui", "protocol_version": 2, "source_sha256": AGY_CANDIDATE_SHA256,
+            "adapter_revision": "a".repeat(64), "credential_generation": 1,
+            "tui_diagnostic": {
+                "prompt_written_ms": 0, "cli_input_ms": 48, "native_model_step_ms": 51,
+                "error_code": "oauth_token_expired", "provider_http_status": 401,
+                "log": "合成私有日志"
+            }
+        });
+        observer.source(&receipt);
+        observer.headers(200);
+        observer.finish("transport_error", Some("first_output_timeout"));
+        let response = RequestTraceGuard::new(trace)
+            .wrap(Response::builder().status(503).body(Body::empty()).unwrap());
+        to_bytes(response.into_body(), 1024).await.unwrap();
+        store.flush().await.unwrap();
+        let finished = store.detail(&observer.record.request_id).await.unwrap();
+        assert_eq!(finished.request.status_code, Some(503));
+        for (key, value) in [
+            ("request_id", json!(Uuid::new_v4().to_string())),
+            ("account_id", json!(8)),
+            ("environment_generation", json!(4)),
+            ("credential_generation", json!(2)),
+            ("adapter_revision", json!("b".repeat(64))),
+        ] {
+            let mut different = receipt.clone();
+            different[key] = value;
+            assert!(!observer.tui_diagnostic(&different));
+            assert!(
+                observer
+                    .record
+                    .context
+                    .as_ref()
+                    .unwrap()
+                    .agy_tui_diagnostic
+                    .is_none()
+            );
+        }
+        let mut different = receipt.clone();
+        different["tui_diagnostic"] =
+            json!({"error_code": "provider_rate_limit", "provider_http_status": 403});
+        assert!(!observer.tui_diagnostic(&different));
+        assert!(observer.tui_diagnostic(&receipt));
+        receipt["tui_diagnostic"]["error_code"] = json!("provider_rate_limit");
+        receipt["tui_diagnostic"]["provider_http_status"] = json!(429);
+        assert!(!observer.tui_diagnostic(&receipt));
+        observer.finalized("cancelled");
+        store.flush().await.unwrap();
+        let detail = store.detail(&observer.record.request_id).await.unwrap();
+        assert_eq!(detail.request.status_code, Some(503));
+        assert_eq!(detail.request.finished_at, finished.request.finished_at);
+        assert_eq!(
+            detail.request.error_stage.as_deref(),
+            Some("first_output_timeout")
+        );
+        let attempt = &detail.attempts[0];
+        assert_eq!(attempt.status_code, Some(200));
+        let context = attempt.context.as_ref().unwrap();
+        assert_eq!(context.control_state.as_deref(), Some("cancelled"));
+        let diagnostic = context.agy_tui_diagnostic.as_ref().unwrap();
+        assert_eq!(diagnostic.prompt_written_ms, Some(0));
+        assert_eq!(diagnostic.cli_input_ms, Some(48));
+        assert_eq!(
+            diagnostic.error_code.as_deref(),
+            Some("oauth_token_expired")
+        );
+        assert!(diagnostic.native_output_ms.is_none() && diagnostic.provider_http_status.is_none());
+        assert!(
+            !serde_json::to_string(diagnostic)
+                .unwrap()
+                .contains("合成私有日志")
+        );
     }
 
     /// 缺少合法修订的正文和取消回执均保留未知执行身份。@return 无。

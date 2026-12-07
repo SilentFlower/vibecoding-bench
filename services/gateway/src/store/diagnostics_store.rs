@@ -13,9 +13,9 @@ use tracing::warn;
 
 use crate::error::AppError;
 use crate::model::request_diagnostics::{
-    AgyRequestUsage, AgyUsageWindow, AttemptDiagnostic, DiagnosticCounts, DiagnosticDetail,
-    DiagnosticHealth, DiagnosticPage, DiagnosticQuery, RequestDiagnostic, ToolTurnDiagnostic,
-    normalize_correlation_id,
+    AgyRequestUsage, AgyTuiDiagnostic, AgyUsageWindow, AttemptDiagnostic, DiagnosticCounts,
+    DiagnosticDetail, DiagnosticHealth, DiagnosticPage, DiagnosticQuery, RequestDiagnostic,
+    ToolTurnDiagnostic, normalize_correlation_id,
 };
 use crate::service::native_capture;
 
@@ -118,6 +118,11 @@ enum WriteCommand {
         observed_at: String,
         tui_turn_verified: bool,
     },
+    AgyTuiDiagnostic {
+        attempt_id: String,
+        account_id: i64,
+        diagnostic: AgyTuiDiagnostic,
+    },
     Flush(oneshot::Sender<()>),
 }
 
@@ -162,16 +167,22 @@ impl DiagnosticsStore {
                             }
                         }
                         Some(WriteCommand::ToolTurn {attempt_id, account_id, turn}) => {
-                            if update_attempt_fact(&writer_pool, &attempt_id, account_id, Some(&turn),None,None).await.is_err() {
+                            if update_attempt_fact(&writer_pool, &attempt_id, account_id, Some(&turn),None,None,None).await.is_err() {
                                 writer_failures.fetch_add(1, Ordering::Relaxed);
                                 warn!("原生工具诊断更新失败");
                             }
                         }
                         Some(WriteCommand::CaptureStatus {attempt_id,account_id,status}) => {
-                            if update_attempt_fact(&writer_pool,&attempt_id,account_id,None,Some(&status),None).await.is_err() {writer_failures.fetch_add(1,Ordering::Relaxed);}
+                            if update_attempt_fact(&writer_pool,&attempt_id,account_id,None,Some(&status),None,None).await.is_err() {writer_failures.fetch_add(1,Ordering::Relaxed);}
                         }
                         Some(WriteCommand::ControlState {attempt_id,account_id,status,observed_at,tui_turn_verified}) => {
-                            if update_attempt_fact(&writer_pool,&attempt_id,account_id,None,None,Some((&status,&observed_at,tui_turn_verified))).await.is_err() {writer_failures.fetch_add(1,Ordering::Relaxed);}
+                            if update_attempt_fact(&writer_pool,&attempt_id,account_id,None,None,Some((&status,&observed_at,tui_turn_verified)),None).await.is_err() {writer_failures.fetch_add(1,Ordering::Relaxed);}
+                        }
+                        Some(WriteCommand::AgyTuiDiagnostic {attempt_id,account_id,diagnostic}) => {
+                            if update_attempt_fact(&writer_pool,&attempt_id,account_id,None,None,None,Some(&diagnostic)).await.is_err() {
+                                writer_failures.fetch_add(1, Ordering::Relaxed);
+                                warn!("AGY 交互尝试诊断补写失败");
+                            }
                         }
                         Some(WriteCommand::Flush(done)) => { let _ = done.send(()); }
                         None => break,
@@ -380,6 +391,27 @@ impl DiagnosticsStore {
                 status: status.into(),
                 observed_at: observed_at.into(),
                 tui_turn_verified,
+            })
+            .is_err()
+        {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// 按原尝试补写原生诊断，保留公开状态与实际收口。
+    /// @param attempt_id 原尝试。@param account_id 原账号。@param diagnostic 已验证摘要。@return 无。
+    pub(crate) fn agy_tui_diagnostic(
+        &self,
+        attempt_id: &str,
+        account_id: i64,
+        diagnostic: AgyTuiDiagnostic,
+    ) {
+        if self
+            .sender
+            .try_send(WriteCommand::AgyTuiDiagnostic {
+                attempt_id: attempt_id.into(),
+                account_id,
+                diagnostic,
             })
             .is_err()
         {
@@ -672,6 +704,7 @@ async fn update_attempt_fact(
     turn: Option<&ToolTurnDiagnostic>,
     capture: Option<&str>,
     control: Option<(&str, &str, bool)>,
+    tui_diagnostic: Option<&AgyTuiDiagnostic>,
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     if pool.connect_options().database_url.scheme() == "sqlite" {
@@ -711,9 +744,15 @@ async fn update_attempt_fact(
                 changed = true;
             }
         }
+        if let (Some(context), Some(diagnostic)) = (attempt.context.as_mut(), tui_diagnostic)
+            && context.agy_tui_diagnostic.is_none()
+        {
+            context.agy_tui_diagnostic = Some(diagnostic.clone());
+            changed = true;
+        }
         if changed {
             let raw = serde_json::to_string(&attempt)
-                .map_err(|_| sqlx::Error::Protocol("工具诊断编码失败".into()))?;
+                .map_err(|_| sqlx::Error::Protocol("原生尝试诊断编码失败".into()))?;
             if raw.len() > MAX_RECORD_BYTES {
                 return Err(sqlx::Error::Protocol("工具诊断超限".into()));
             }
@@ -820,9 +859,9 @@ mod tests {
     };
     use crate::error::AppError;
     use crate::model::request_diagnostics::{
-        AttemptDiagnostic, DiagnosticContext, DiagnosticParameters, DiagnosticQuery,
-        DiagnosticSessions, DiagnosticTokens, ExecutionLocation, GeminiDiagnosticUsage,
-        RequestDiagnostic, ToolTurnDiagnostic,
+        AgyTuiDiagnostic, AttemptDiagnostic, DiagnosticContext, DiagnosticParameters,
+        DiagnosticQuery, DiagnosticSessions, DiagnosticTokens, ExecutionLocation,
+        GeminiDiagnosticUsage, RequestDiagnostic, ToolTurnDiagnostic,
     };
     use crate::store::db::migrate;
     use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
@@ -1248,7 +1287,8 @@ mod tests {
         let mut sent = attempt(&agy);
         sent.context = Some(DiagnosticContext {
             platform: Some("antigravity".into()),
-            kernel_version: Some("1.5.9".into()),
+            kernel: Some("agy_tui".into()),
+            kernel_version: Some("1.5.20".into()),
             submitted_model: Some("MODEL_SYNTHETIC".into()),
             tool_turn: Some(ToolTurnDiagnostic {
                 state: "waiting".into(),
@@ -1270,7 +1310,7 @@ mod tests {
             .list(DiagnosticQuery {
                 platform: Some("antigravity".into()),
                 entry_protocol: Some("gemini".into()),
-                kernel_version: Some("1.5.9".into()),
+                kernel_version: Some("1.5.20".into()),
                 requested_model: Some("claude-synthetic".into()),
                 actual_model: Some("MODEL_SYNTHETIC".into()),
                 ..Default::default()
@@ -1294,10 +1334,7 @@ mod tests {
             observed_at: agy.finished_at.clone().unwrap(),
             ..Default::default()
         };
-        update_attempt_fact(&reader, &sent.attempt_id, 7, Some(&turn), None, None)
-            .await
-            .unwrap();
-        update_attempt_fact(&reader, &sent.attempt_id, 7, None, Some("saved"), None)
+        update_attempt_fact(&reader, &sent.attempt_id, 7, Some(&turn), None, None, None)
             .await
             .unwrap();
         update_attempt_fact(
@@ -1305,8 +1342,20 @@ mod tests {
             &sent.attempt_id,
             7,
             None,
+            Some("saved"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        update_attempt_fact(
+            &reader,
+            &sent.attempt_id,
+            7,
+            None,
             None,
             Some(("completed", &turn.observed_at, false)),
+            None,
         )
         .await
         .unwrap();
@@ -1317,6 +1366,7 @@ mod tests {
             None,
             None,
             Some(("error", &turn.observed_at, false)),
+            None,
         )
         .await
         .unwrap();
@@ -1324,10 +1374,40 @@ mod tests {
             state: "waiting".into(),
             ..turn.clone()
         };
-        update_attempt_fact(&reader, &sent.attempt_id, 7, Some(&late), None, None)
+        update_attempt_fact(&reader, &sent.attempt_id, 7, Some(&late), None, None, None)
             .await
             .unwrap();
+        let diagnostic = AgyTuiDiagnostic {
+            prompt_written_ms: Some(0),
+            cli_input_ms: Some(23),
+            error_code: Some("provider_rate_limit".into()),
+            provider_http_status: Some(429),
+            ..Default::default()
+        };
+        reopened.agy_tui_diagnostic(&sent.attempt_id, 8, diagnostic.clone());
+        reopened.flush().await.unwrap();
+        let original = reopened.detail(&agy.request_id).await.unwrap();
+        assert!(
+            original.attempts[0]
+                .context
+                .as_ref()
+                .unwrap()
+                .agy_tui_diagnostic
+                .is_none()
+        );
+        reopened.agy_tui_diagnostic(&sent.attempt_id, 7, diagnostic.clone());
+        reopened.agy_tui_diagnostic(
+            &sent.attempt_id,
+            7,
+            AgyTuiDiagnostic {
+                cli_input_ms: Some(24),
+                ..Default::default()
+            },
+        );
+        reopened.flush().await.unwrap();
         let finalized = reopened.detail(&agy.request_id).await.unwrap();
+        let context = finalized.attempts[0].context.as_ref().unwrap();
+        assert_eq!(context.agy_tui_diagnostic.as_ref(), Some(&diagnostic));
         assert_eq!(finalized.request.finished_at, agy.finished_at);
         assert_eq!(finalized.request.outcome, "success");
         assert_eq!(finalized.request.attempt_count, 1);

@@ -146,6 +146,51 @@ async def verify_agy_completion(page, dialog):
     await expect(results).to_contain_text('已完成')
 
 
+async def verify_agy_timeout(page, dialog):
+    """验证超时后详情能按原尝试读取补写的原生证据。@param page 隔离浏览器页。@param dialog 请求详情。@return 无。"""
+    endpoint = BASE + '/admin/request-diagnostics'
+    request_id = '66666666-6666-4666-8666-666666666666'
+    request = {'request_id': request_id, 'status_code': 503, 'outcome': 'transport_error',
+               'error_stage': 'first_output_timeout', 'attempt_count': 1}
+    attempt = {'attempt_id': '77777777-7777-4777-8777-777777777777', 'ordinal': 1,
+               'outcome': 'transport_error', 'status_code': 200, 'error_stage': 'first_output_timeout',
+               'context': {'kernel': 'agy_tui', 'kernel_version': '1.5.20', 'agy_tui_timing': {'prompt_write_ms': 12}}}
+    await page.route(endpoint + '?*', lambda route: route.fulfill(json={'items': [request], 'total': 1, 'health': {}}))
+    await page.route(endpoint + '/' + request_id,
+                     lambda route: route.fulfill(json={'request': request, 'attempts': [attempt]}))
+    await page.goto(BASE + '/requests')
+    open_detail = page.get_by_role('button', name='详情', exact=True)
+    await open_detail.click()
+    await dialog.get_by_role('tab', name='请求链路', exact=True).click()
+    await expect(dialog.locator('[data-agy-tui-stage]')).to_have_text('开始写入 CLI 提示')
+    await expect(dialog.locator('[data-agy-tui-error]')).to_have_count(0)
+    await page.keyboard.press('Escape')
+    attempt['context']['agy_tui_diagnostic'] = {
+        'prompt_written_ms': 0, 'cli_input_ms': 42, 'error_code': 'oauth_token_expired'}
+    await open_detail.click()
+    await dialog.get_by_role('tab', name='请求链路', exact=True).click()
+    await expect(dialog.locator('[data-agy-tui-stage]')).to_have_text('CLI 已确认本轮输入')
+    await expect(dialog.locator('[data-agy-tui-error]')).to_have_text('原厂 CLI 的 OAuth 令牌已过期')
+    await expect(dialog.get_by_text('原生侧写完提示', exact=True).locator('+ dd')).to_have_text('0 ms')
+    await expect(dialog.get_by_text('上游 HTTP 状态', exact=True).locator('+ dd')).to_have_text('未观测')
+    await expect(dialog.get_by_text('模型出站', exact=True).locator('+ dd')).to_have_text('未观测')
+    await expect(dialog.get_by_text('上游首包耗时', exact=True).locator('+ dd')).to_have_text('未观测')
+    await page.keyboard.press('Escape')
+    attempt['context']['agy_tui_diagnostic'].update(error_code='provider_rate_limit', provider_http_status=429)
+    await open_detail.click()
+    await dialog.get_by_role('tab', name='请求链路', exact=True).click()
+    await expect(dialog.locator('[data-agy-tui-stage]')).to_have_text('已观测到上游 HTTP 响应')
+    await expect(dialog.get_by_text('模型出站', exact=True).locator('+ dd')).to_have_text('已取得上游回执')
+    await expect(dialog.get_by_text('上游 HTTP 状态', exact=True).locator('+ dd')).to_have_text('429')
+    await expect(dialog.get_by_text('上游首包耗时', exact=True).locator('+ dd')).to_have_text('未观测')
+    await page.keyboard.press('Escape')
+    attempt['context']['agy_tui_timing']['late_output_ms'] = 120006
+    await open_detail.click()
+    await dialog.get_by_role('tab', name='请求链路', exact=True).click()
+    await expect(dialog.locator('[data-agy-tui-stage]')).to_have_text('超时后收到有效输出')
+    await expect(dialog.get_by_text('首帧进入公开响应', exact=True).locator('+ dd')).to_have_text('未观测')
+
+
 async def main():
     """核对真实组件及字体尺寸，所有请求使用合成证据。@return 无。"""
     fixture=DiagnosticsCpuFixture(ROOT/'apps/web/dist');errors=[];out=ROOT/'.deploy/frontend-sidebar-refresh/request-deep';out.mkdir(parents=True,exist_ok=True)
@@ -166,11 +211,12 @@ async def main():
         await page.keyboard.press('Escape')
         await expect(dialog).to_have_count(0)
         await verify_agy_completion(page, dialog)
+        await verify_agy_timeout(page, dialog)
         assert not errors, errors
         assert not fixture.unexpected, fixture.unexpected
         print(json.dumps({'status': 'passed', 'screens': [1440, 720, 390],
                           'flows': ['概览与链路', '性能', '采集与动作筛选', '原文阶段', '历史缺失',
-                                    'V2 提供方请求与 TLS 缺口', 'AGY 完成与中断', 'HTML转义', '关闭']}, ensure_ascii=False))
+                                    'V2 提供方请求与 TLS 缺口', 'AGY 完成与中断', 'AGY 超时诊断补写', 'HTML转义', '关闭']}, ensure_ascii=False))
         await browser.close()
 
 

@@ -856,7 +856,8 @@ V2 的 `POST /v1/messages` 调用方协议头与 V1 `services/runtime/src/contro
 - `gateway.request-records.6`由`request_records_schema.rs`定义：根表追加可空TEXT列`platform/entry_protocol/requested_model`，尝试表追加`platform/kernel_version/actual_model`及对应查询索引。步骤1—5保持原摘要，发布精确源码映射同步。
 - `RequestDiagnostic.context.replay_of_request_id`为可缺省字符串，关联已受理工具续轮的 HTTP 根 UUID。
 - `AgyAttemptTrace::tool_finalized(status)`只更新工具结果；`finalized(status)`仅由已核对的`job_finalized`调用，限定更新`control_state/control_observed_at`。
-- AGY V2 `AttemptDiagnostic.context.agy_tui_timing` 按本次尝试记录可选的 `worker_acquired_ms`、`prompt_write_ms`、`tool_results_delivered_ms`、`late_output_ms` 和 `recovery_attempts`。请求详情在处理链路展示这些时间点和私有响应头、首次有效输出。
+- AGY V2 `AttemptDiagnostic.context.agy_tui_timing` 按本次尝试记录可选的 `worker_acquired_ms`、`prompt_write_ms`、`tool_results_delivered_ms`、`public_output_ms`、`late_output_ms` 和 `recovery_attempts`。请求详情在处理链路展示这些时间点和私有响应头、首次有效输出。
+- `GET /admin/request-diagnostics/:request_id` 中的尝试可带 `context.agy_tui_diagnostic`。原生侧计时字段为 `prompt_written_ms`、`cli_input_ms`、`native_model_step_ms`、`native_output_ms`，均为可选非负整毫秒。另有可选 `error_code` 和 `provider_http_status`。
 - 列表支持 `outcome=completed`。列表与详情中的根请求及末次尝试可返回 `outcome: "completed"`。
 - 管理采集沿`GET /admin/request-diagnostics/:request_id/captures/:attempt_id`。受信内部读取为`GET /internal/v3/native-captures/:account_id/:attempt_id?platform=antigravity`；独立入站发布为`POST /internal/v3/agy-ingress/:account_id/:attempt_id`，正文精确包含`environment_generation:StrictInt`与`ingress:dict`。
 
@@ -870,6 +871,9 @@ V2 的 `POST /v1/messages` 调用方协议头与 V1 `services/runtime/src/contro
 - 源用量来自Gemini usageMetadata，输入/输出/缓存读取/思考/总量分别保留，累计字段取最大值。缺省为未知，真实零保持零。原始用量最多32字段、每数组32项及4096字节，字符串扩展被移除；缺失必要计数、畸形或截断标记不完整。源模型版本使用安全标识。私有响应头耗时标记agy_account_sender来源；首次有效输出另计。
 - 摘要仅存显式元数据、受控状态及账号域工具散列；正文和工具参数留在权限控制的内容视图。模式在HTTP入口冻结，debug与账号目录共同决定采集；同HTTP恢复复用原策略。诊断队列及采集故障只形成缺口，保持原业务提交、重试、字节及许可语义。
 - AGY V2 的阶段时间由已核对尝试、环境、修订及凭据代次的私有回执填充。登记前拒绝可在同一受信回执携带 `capture_status`。`queued` 配合 Debug 脱敏完整正文策略时，管理端使用根请求关联查询拒绝入口。可信凭据修正前的拒绝归原尝试，实际重发使用独立尝试。
+- AGY V2 的 `agy_tui_diagnostic` 可选保存原生侧写完提示、核对输入、观察模型步骤和首次有效输出的单调耗时，以及受控错误码和有证据的上游 HTTP 状态。失败或收尾回执按原尝试、账号、环境、凭据代次和适配修订核验。晚到摘要沿尝试限定字段补写，保留公开状态及原生控制终态。
+- `agy_tui_timing.public_output_ms` 从网关本次发送尝试计量，取首个有效帧进入本次公开响应通道的时刻。重读缓存、控制帧、用量帧和未进入公开通道的结果各自保持原有语义。原厂出站证据和上游首包耗时分别显示。可信的上游 HTTP 回执可确认模型出站，上游首包耗时仍缺省。
+- 已收到本轮受信失败摘要时，网关可先向调用方交付业务错误，再在原私有响应流内限时等候物理收口。统计依据为各自的公开响应和同作业认证回执。
 - 快照来源分别为gateway_http_ingress/http_logical_bytes、decoded_gemini_input和cortex_submission/native_cascade_prompt_sections。原始HTTP长度/摘要在脱敏前计算；显示副本脱敏重复秘密。入口保留既有captured_at_ms；入站旁路缺失显示unavailable。最终TLS线字节沿未采集状态，不以Cortex提交替代。
 - 私有快照位于固定账号环境的flows/api/agy-prepared/snapshots及ingress/snapshots；读取先核对持久请求/尝试/平台，再核对唯一AGY环境和文件归属。服务Bearer、代次、标准UUID、目录FD、NOFOLLOW、单硬链接、0600文件、白名单和七天期限共同保护。读取保持环境休眠，管理响应no-store。
 - 正文预览共享2MiB，头128KiB，单快照6MiB；每账号原生/入口快照及历史调试材料共同计入1GiB。共享非阻塞文件锁串行容量淘汰，空间不足丢弃采集。后台按实际AGY映射清理过期快照；历史原始目录仅在账号匹配、worker已退役且过期后清理。新原始执行材料沿临时worker目录与原关闭清理。
@@ -890,6 +894,8 @@ V2 的 `POST /v1/messages` 调用方协议头与 V1 `services/runtime/src/contro
 | info / 账号关闭 / 文件缺失或过期 | 摘要 / 已关闭 / missing或expired；读取不触发模型 |
 | 入站发布超时或旧组件不支持 | 缺口可见，业务继续原单次提交 |
 | 送达确认后处于首输出等待 / 首输出已超期 | `ping` 和送达耗时可观测 / 超期后观察到的有效帧单独记录 |
+| 诊断归属错配 / 已知上游错误码与 HTTP 状态不匹配 | 忽略错配摘要 / 仅保留可信的阶段耗时 |
+| 原厂准备后静默或仅报告本地 OAuth 过期 | 保留实际阶段和本地错误。模型出站、上游状态和首包耗时显示未观测 |
 
 ### 5. Scenarios and Examples
 
@@ -898,10 +904,12 @@ V2 的 `POST /v1/messages` 调用方协议头与 V1 `services/runtime/src/contro
 - 示例：固定 1.5.20 旧记录带首输出、原生完成事件写回的 `submitted_model`、档案 `gemini_usage_metadata` 和同一作业的完成回执，可识别为「已完成」。只有 HTTP 200、部分文字或 token 数时，保留原分类。
 - 例：回填请求 A 产出下一轮工具调用，重复 HTTP B 在原截止内得到同一响应。查询 B 的 `context.replay_of_request_id` 可定位 A 的实际尝试。
 - 错误用法：工具完成时写入物理completed，或把每帧累计token求和。正确处理：分离工具和job回执，源计数取最大值并保留未知。
+- 首输出等待到期时，根请求可为 503，尝试保留账号发送器的 200，实际作业终态为已取消。上游限流时，详情另列经原厂回执确认的 429。将私有 200 用作上游状态会抹掉这一区别。
 
 ### 6. Tests Required
 
 - `tui_completion_requires_visible_output_and_matched_receipts` 核对正常输出与串线回执；双库存储合同核对旧记录、新记录、异常筛选和原始摘要。浏览器 `verify_request_detail_design.py` 核对列表颜色、结果筛选及详情停止原因。
+- `tui_diagnostic_survives_a_finished_http_attempt` 核对迟到补写仍保留原 503、拒绝错归属与剔除原始文本。双库存储合同核对重复及错账号补写。浏览器核对迟到输出、零毫秒与独立上游状态。
 - Rust诊断/存储覆盖双库组合筛选、全量计数、历史未知、真实0、重复源用量、限定晚补写及并行凭据CAS。顺序测试覆盖工具完成后控制失败、取消先于回执、重复回执及HTTP起止保持。
 - test_agy_capture及test_agy_capture_api覆盖三种来源、重复秘密、入站时间、共享预算、过期清理、活跃保护、链接/硬链接、嵌套白名单、服务鉴权和环境代次。
 - `verify_agy_native_loopback.py --parallel-tools` 核对并发重读、响应后重读的 SQLite 原根关联及零尝试，并确认原根记录一次接续模型尝试。

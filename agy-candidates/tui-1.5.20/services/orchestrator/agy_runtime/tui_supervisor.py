@@ -726,7 +726,7 @@ class TuiSupervisor:
                 self.condition.wait(1)
 
     def _turn(self, folder, scoped, image, value, prompt, history, until, cancelled, chosen, actor, project, project_tool,
-              follow, delivered, retire, projected, accept_policy, progress):
+              follow, delivered, retire, projected, accept_policy, progress, diagnostic):
         previous, kernel, _, module, required_actor = chosen
         mcp_upgrade = value.get('mcp_upgrade', False)
         ready = previous if not mcp_upgrade and previous and previous['phase'] == 'ready' else None
@@ -770,6 +770,8 @@ class TuiSupervisor:
 
         try:
             options = {'project': project} if value['tui_projection'] and getattr(module, 'TEXT_PROJECTION', False) else {}
+            if diagnostic is not None:
+                options['diagnostic'] = diagnostic
             agent_options = {'system': value['agent_system']} if value['policy_report'] is not None else {}
             if keep_actor:
                 if actor is None:
@@ -799,12 +801,15 @@ class TuiSupervisor:
                     actor = None
                     break
                 waiting_tools = True
-                current, until, results = follow(answer, actor)
+                current, until, results, diagnostic = follow(answer, actor)
                 waiting_tools = False
                 try:
+                    options = tool_projection(current)
+                    if diagnostic is not None:
+                        options['diagnostic'] = diagnostic
                     answer = actor.resume_tools(results, until, cancelled,
                                                 project=project if current['tui_projection'] else None,
-                                                on_delivered=delivered, **tool_projection(current))
+                                                on_delivered=delivered, **options)
                 except Exception:
                     retire('cancelled' if cancelled.is_set() else 'error')
                     raise
@@ -956,6 +961,8 @@ class TuiSupervisor:
         projected = []
         original = self.jobs[request_id]
         retiring = None
+        diagnostic = interactive.AttemptDiagnostics() if getattr(chosen[3], 'ATTEMPT_DIAGNOSTICS', False) else None
+        retiring_diagnostic = None
         parked_proof = None
         mcp_upgrade = value.get('mcp_upgrade', False)
 
@@ -993,8 +1000,13 @@ class TuiSupervisor:
                 # 回执暂存失败时仍须完成本地账本和物理名额交接。
                 logging.getLogger(__name__).warning('AGY 作业终态输出失败：%s %s', kind, type(error).__name__)
 
+        def job_finalized(target, result, evidence, **proof):
+            if evidence is not None and evidence.facts:
+                proof.update(credential_generation=generation, tui_diagnostic=evidence.facts)
+            terminal_event('job_finalized', target, status=result, **proof)
+
         def retire(result):
-            nonlocal retiring
+            nonlocal retiring, retiring_diagnostic
             if retiring is None:
                 return
             with self.condition:
@@ -1009,10 +1021,11 @@ class TuiSupervisor:
                 self.condition.notify_all()
                 terminal_event('native_event', old_id, credential_generation=generation,
                                event={'type': 'tool_turn_finalized', 'status': result, **observed})
-                terminal_event('job_finalized', old_id, status=result)
+                job_finalized(old_id, result, retiring_diagnostic)
+                retiring_diagnostic = None
 
         def follow(answer, actor):
-            nonlocal original, retiring, request_id, value
+            nonlocal original, retiring, request_id, value, diagnostic, retiring_diagnostic
             self._record_safety_policy(value)
             with self.condition:
                 if cancelled.is_set():
@@ -1061,10 +1074,14 @@ class TuiSupervisor:
                 results = retiring.receipt[1]
                 value = original.value
                 request_id = value['request_id']
+                # 热续轮共用原厂进程。计时和错误从当前尝试重新记录。
+                retiring_diagnostic = diagnostic
+                if diagnostic is not None:
+                    diagnostic = interactive.AttemptDiagnostics()
                 projected.clear()
                 accept_policy(continuation=True)
                 report_capture()
-                return value, original.until, results
+                return value, original.until, results, diagnostic
 
         def delivered():
             # 原 RPC 已取走整批结果。跟随轮可以按原生成截止运行，公开连接可独立超时。
@@ -1180,11 +1197,13 @@ class TuiSupervisor:
                 report_capture()
                 if scope:
                     answer, actor, interruption = self._turn(private_dir(self.sessions / scope), True, image, value, prompt, history,
-                        until, cancelled, chosen, actor, project, project_tool, follow, delivered, retire, projected, accept_policy, progress)
+                        until, cancelled, chosen, actor, project, project_tool, follow, delivered, retire, projected, accept_policy,
+                        progress, diagnostic)
                 else:
                     with tempfile.TemporaryDirectory(prefix='agy-tui-', dir=self.root) as directory:
                         answer, actor, interruption = self._turn(Path(directory), False, image, value, prompt, history,
-                            until, cancelled, chosen, None, project, project_tool, follow, delivered, retire, projected, accept_policy, progress)
+                            until, cancelled, chosen, None, project, project_tool, follow, delivered, retire, projected,
+                            accept_policy, progress, diagnostic)
                         # 让原进程先停止写档，再回收其临时目录。
                         if actor:
                             actor.close()
@@ -1206,6 +1225,8 @@ class TuiSupervisor:
             parked_proof = {'history_closed': {'request_id': request_id, **observed},
                             'credential_generation': generation}
         except Exception as error:
+            if diagnostic is not None:
+                diagnostic.failure(error)
             status = 'cancelled' if cancelled.is_set() else 'error'
             code = str(error) if isinstance(error, InputError) else 'agy_tui_execution_failed'
             if code == 'agy_tui_session_uncertain':
@@ -1239,6 +1260,8 @@ class TuiSupervisor:
                 self.finished.append(request_id)
                 self.condition.notify_all()
                 if failure_event:
+                    if diagnostic is not None and diagnostic.facts:
+                        failure_event['tui_diagnostic'] = diagnostic.facts
                     terminal_event('native_event', request_id, credential_generation=generation, event=failure_event)
                 if original.calls and original.cancellable:
                     terminal_event('native_event', request_id, credential_generation=generation,
@@ -1253,7 +1276,7 @@ class TuiSupervisor:
                     proof = parked_proof or {}
                     if status in ('cancelled', 'error') and value.get('tool_history_ready'):
                         proof = {'tool_history_ready': True, 'credential_generation': generation}
-                    terminal_event('job_finalized', request_id, status=status, **proof)
+                    job_finalized(request_id, status, diagnostic, **proof)
             if local_rejection:
                 self._record_rejection(value, local_rejection)
 
