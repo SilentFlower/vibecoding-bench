@@ -24,6 +24,7 @@
 - 已完成节点迁移的原发送器可以接到后续换版。迁移目标的账号、环境、节点和分配修订须与当前归属一致。迁移目标发行须有当前发送器或同一位置的可信换版前驱覆盖，对应代次至少达到迁移目标代次。满足这些条件才公开迁移前的发送器坐标。
 - 隔离程序读取运行内核的 Landlock ABI。ABI 2 组合目录授权和进程过滤器保护私有文件，允许 CLI 通过本会话获准写入的文件描述符保存配置与历史。已授权的项目工作区可以共享。ABI 3 及以上使用内核的文件截短权限。
 - 原 `NodeInspection`、`BoundIdentityRead` 与 `CredentialStatusRead` 保持现有字段。节点 `inspect` 仅在收到 `transport_gateway_account` 时按 `NodeTransportInspection` 解析。其他请求使用各自原模型。
+- 节点的 Unix socket HTTP 中继在首个通过归属校验的请求内初始化证书上下文。一个路由实例共享该上下文。每条请求独立核验节点、账号和分配修订，并随响应或断连释放本次连接和活动许可。
 
 ### 4. Validation & Error Matrix
 
@@ -60,6 +61,7 @@ SSH 节点完成更新后，日志中的 `target_account_release` 来自实际�
 - `native_v1_receipt_gateway_roundtrip` 核对显式及缺省会话下的工具结果重发、两次实际转发与持久回执行数。`old_receipts_do_not_route_to_the_retired_backend` 核对历史回执和 V2 原账号隔离。
 - `deploy/flower2api/verify_tui_guard.py` 验证私有配置、共享工作区、终端描述符及初始化失败。兼容性变更须在真实 ABI 2 与 ABI 3 或更高版本分别验证管理端切换、发送和重启后的原历史续写。
 - `test_cluster_credential_refresh`、`test_cluster_owner_runner` 核对旧节点凭据与身份回执。`test_cluster_transport` 核对排空时原 V2 路由可用和源隔离后的拒绝。
+- `test_status_relay_reuses_ssl_context_and_releases_each_stream` 核对两次状态转发只初始化一次，以及各次收尾。
 
 ## V2 后台派工的流式交接
 

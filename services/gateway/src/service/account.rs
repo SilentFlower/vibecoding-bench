@@ -1214,7 +1214,11 @@ impl AccountService {
 
     /// 启动账号转发切换意向对账。@param self 同一 Gateway 账号服务。@return 无。
     pub fn start_tui_backend_reconciliation(self: &Arc<Self>) {
-        tokio::spawn(super::tui_receipt_recovery::reconcile(self.clone()));
+        tokio::spawn(super::tui_receipt_recovery::reconcile(
+            self.clone(),
+            self.tui_sender_ready.subscribe(),
+            self.tui_retirements.subscribe(),
+        ));
         let service = self.clone();
         let retirements = self.tui_retirements.subscribe();
         tokio::spawn(crate::service::tui_backend::reconcile_intents(

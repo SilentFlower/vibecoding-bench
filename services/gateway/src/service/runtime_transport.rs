@@ -31,8 +31,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use futures_util::StreamExt;
+use futures_util::future::{BoxFuture, Shared, WeakShared};
 use futures_util::stream::{empty, unfold};
+use futures_util::{FutureExt, StreamExt};
 use regex::Regex;
 use reqwest::redirect::Policy;
 use reqwest::{Body as RequestBody, Client, Response as PrivateResponse, StatusCode};
@@ -1406,6 +1407,7 @@ fn tui_status_snapshot(
     Ok(idle && active == 0)
 }
 
+#[derive(Clone)]
 struct TuiTransport {
     client: Client,
     binding: TransportBinding,
@@ -1413,6 +1415,40 @@ struct TuiTransport {
     predecessors: Vec<String>,
     install_predecessors: Vec<String>,
     tui_oauth_profile: Option<Map<String, Value>>,
+}
+
+type TuiBindingRead = BoxFuture<'static, Result<TuiTransport, TuiV2Unavailable>>;
+type PendingTuiBinding = Shared<TuiBindingRead>;
+
+/// 同批后台回执可共享正在执行的绑定查询。
+#[derive(Default)]
+pub(super) struct TuiReceiptLookups {
+    pending: Mutex<BTreeMap<(i64, i64, String), WeakShared<TuiBindingRead>>>,
+}
+
+impl TuiReceiptLookups {
+    fn begin(
+        &self,
+        scope: (i64, i64, String),
+        start: impl FnOnce() -> TuiBindingRead,
+    ) -> PendingTuiBinding {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        // 只利用请求重叠的时间窗口，后到的对账应取当时的实际绑定。
+        if let Some(lookup) = pending.get(&scope).and_then(WeakShared::upgrade)
+            && lookup.peek().is_none()
+        {
+            return lookup;
+        }
+        let lookup = start().shared();
+        // 最后一位调用者取消时，允许原查询随之取消。
+        if let Some(weak) = lookup.downgrade() {
+            pending.insert(scope, weak);
+        }
+        lookup
+    }
 }
 
 async fn tui_transport(
@@ -1471,8 +1507,21 @@ async fn probe_tui_account(
     budget: Duration,
     registered: Option<&str>,
     probe: Option<&TuiReceiptProbe>,
+    background: Option<(&TuiReceiptLookups, i64)>,
 ) -> Result<TuiBindingStatus, TuiV2Unavailable> {
     timeout(budget, async {
+        let transport =
+            match (background, registered) {
+                (Some((lookups, revision)), Some(registered)) => lookups
+                    .begin((account.id, revision, registered.to_owned()), || {
+                        let account = account.clone();
+                        let registered = registered.to_owned();
+                        async move { tui_transport(&account, None, Some(&registered), false).await }
+                            .boxed()
+                    })
+                    .await?,
+                _ => tui_transport(account, None, registered, false).await?,
+            };
         let TuiTransport {
             client,
             binding,
@@ -1480,7 +1529,7 @@ async fn probe_tui_account(
             predecessors,
             install_predecessors,
             ..
-        } = tui_transport(account, None, registered, false).await?;
+        } = transport;
         let proof = probe.cloned().map(|mut probe| {
             probe.previous_generation = registered.and_then(|key| install_generation(&install_predecessors, key));
             probe
@@ -1504,7 +1553,7 @@ async fn probe_tui_account(
 
 /// 只探测已经登记的账号 sender。@param account 已授权账号。@return 可核验的绑定和空闲状态。
 pub(crate) async fn tui_account_status(account: &Account) -> Result<(String, bool), AppError> {
-    probe_tui_account(account, Duration::from_secs(2), None, None)
+    probe_tui_account(account, Duration::from_secs(2), None, None, None)
         .await
         .map(|status| (status.key, status.idle))
         .map_err(TuiV2Unavailable::into_error)
@@ -1544,7 +1593,7 @@ impl TuiBindingStatus {
 pub(super) async fn tui_transition_status(
     account: &Account,
 ) -> Result<TuiBindingStatus, TuiV2Unavailable> {
-    probe_tui_account(account, Duration::from_secs(2), None, None).await
+    probe_tui_account(account, Duration::from_secs(2), None, None, None).await
 }
 
 /// 检查账号自身的直发前置条件。@param account 原账号。@return 未满足的条件。
@@ -1567,7 +1616,7 @@ pub(super) async fn tui_rollback_readiness(
     account: &Account,
     registered: &str,
 ) -> Result<Option<TuiRollbackReadiness>, AppError> {
-    let current = match probe_tui_account(account, Duration::from_secs(2), None, None).await {
+    let current = match probe_tui_account(account, Duration::from_secs(2), None, None, None).await {
         Ok(status) if !status.idle => return Ok(None),
         Ok(status) if status.can_advance(registered) => {
             return Ok(Some(TuiRollbackReadiness::Running));
@@ -1631,15 +1680,23 @@ impl TuiRollbackProof {
 }
 
 /// 只核对本轮登记过的实际 sender，包括滚动期间受限保留的旧远端。
-/// @param account 原账号。@param registered 回执绑定。@param probe 原轮身份。@return 已认证的 sender 状态。
+/// @param account 原账号。@param registered 回执绑定。@param probe 原轮身份。
+/// @param background 同批后台绑定查询及后端修订。@return 已认证的 sender 状态。
 pub(super) async fn tui_receipt_status(
     account: &Account,
     registered: &str,
     probe: Option<&TuiReceiptProbe>,
+    background: Option<(&TuiReceiptLookups, i64)>,
 ) -> Result<TuiBindingStatus, AppError> {
-    probe_tui_account(account, Duration::from_secs(4), Some(registered), probe)
-        .await
-        .map_err(TuiV2Unavailable::into_error)
+    probe_tui_account(
+        account,
+        Duration::from_secs(4),
+        Some(registered),
+        probe,
+        background,
+    )
+    .await
+    .map_err(TuiV2Unavailable::into_error)
 }
 
 /// 保存切换时按需唤醒同一账号，以实际 sender 状态核对绑定。
@@ -1649,7 +1706,7 @@ pub(super) async fn tui_switch_status(account: &Account) -> Result<TuiBindingSta
         return Err(reason.into_error());
     }
     // 保存可以等待远端只读检查完成，列表和详情仍沿用短预算。
-    let status = probe_tui_account(account, Duration::from_secs(12), None, None).await;
+    let status = probe_tui_account(account, Duration::from_secs(12), None, None, None).await;
     if tui_fixture(account) {
         return status.map_err(TuiV2Unavailable::into_error);
     }
@@ -1692,7 +1749,7 @@ fn reject_tui(account: i64, reason: TuiV2Unavailable) -> AppError {
 
 /// 诊断未由管理动作绑定的 V2 账号。@param account 已授权账号。@return 发送前的不可用原因。
 pub(super) async fn tui_unbound(account: &Account) -> AppError {
-    let reason = probe_tui_account(account, Duration::from_secs(2), None, None)
+    let reason = probe_tui_account(account, Duration::from_secs(2), None, None, None)
         .await
         .err()
         .unwrap_or(TuiV2Unavailable::BindingUnverified);
@@ -5244,6 +5301,33 @@ mod tests {
     use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// 后台只共享同一绑定修订且仍在等待的查询。完成和取消后必须重新查询。@return 无。
+    #[tokio::test]
+    async fn tui_receipt_lookups_join_only_current_pending_scope() {
+        let lookups = TuiReceiptLookups::default();
+        let scope = (1, 2, "original-binding".to_owned());
+        let start = || async { Err(TuiV2Unavailable::NotRunning) }.boxed();
+        let first = lookups.begin(scope.clone(), start);
+        let joined = lookups.begin(scope.clone(), || panic!("同范围应复用正在等待的查询"));
+        let other_account = lookups.begin((2, scope.1, scope.2.clone()), start);
+        let other_revision = lookups.begin((scope.0, 3, scope.2.clone()), start);
+        let other_binding = lookups.begin((scope.0, scope.1, "previous-binding".into()), start);
+        assert!(matches!(first.await, Err(TuiV2Unavailable::NotRunning)));
+        assert!(joined.peek().is_some());
+        assert!(other_account.peek().is_none());
+        assert!(other_revision.peek().is_none());
+        assert!(other_binding.peek().is_none());
+        let fresh = lookups.begin(scope.clone(), || {
+            async { Err(TuiV2Unavailable::BindingUnverified) }.boxed()
+        });
+        drop(fresh);
+        let after_cancel = lookups.begin(scope, start);
+        assert!(matches!(
+            after_cancel.await,
+            Err(TuiV2Unavailable::NotRunning)
+        ));
+    }
 
     /// 本机与 SSH 租约只接受宿主在本次安装冻结的账号和环境代次。@return 无。
     #[test]

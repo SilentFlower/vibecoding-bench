@@ -10,9 +10,10 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from ssl import SSLContext
 
 from fastapi import APIRouter, HTTPException, Request
-from httpx import AsyncClient, AsyncHTTPTransport, RequestError, Timeout
+from httpx import AsyncClient, AsyncHTTPTransport, RequestError, Timeout, create_ssl_context
 from starlette.responses import StreamingResponse
 
 from cluster_store import ClusterStore
@@ -234,6 +235,7 @@ def node_transport_router(registry) -> APIRouter:
     :return: 受限内部路由。
     """
     router = APIRouter()
+    ssl_context: SSLContext | None = None
 
     @router.api_route('/cluster-transports/v2/{deployment_key}/{node_key}/{environment_id}/{revision}/{path:path}', methods=['GET', 'POST'])
     async def forward(deployment_key: str, node_key: str, environment_id: str, revision: int, path: str, request: Request):
@@ -247,6 +249,7 @@ def node_transport_router(registry) -> APIRouter:
         :param request: 网关内部请求。
         :return: 保留响应状态和原始压缩内容的流式响应。
         """
+        nonlocal ssl_context
         deployment = os.environ.get('V3_DEPLOYMENT_ID', '')
         if (not deployment or deployment_key != hashlib.sha256(deployment.encode()).hexdigest()[:12]
                 or request.method not in (_METHODS.get(path), _AGY_METHODS.get(path)) or request.url.query):
@@ -331,7 +334,11 @@ def node_transport_router(registry) -> APIRouter:
 
         sending = watcher = None
         try:
-            client = AsyncClient(transport=AsyncHTTPTransport(uds=str(entry.socket_path), retries=0),
+            # 通过校验后再初始化证书上下文。每条流的连接仍随自己的响应释放。
+            if ssl_context is None:
+                ssl_context = create_ssl_context()
+            client = AsyncClient(transport=AsyncHTTPTransport(
+                uds=str(entry.socket_path), retries=0, verify=ssl_context),
                 trust_env=False, follow_redirects=False, timeout=Timeout(connect=8, read=None, write=30, pool=8))
             operation = client.build_request(request.method, 'http://node-sender/' + path,
                 headers=_forward_headers(request.scope['headers']), content=body())

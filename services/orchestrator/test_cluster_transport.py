@@ -21,7 +21,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fastapi import FastAPI, Request
-from httpx import AsyncClient, ConnectError, RemoteProtocolError
+from httpx import AsyncClient, ConnectError, RemoteProtocolError, create_ssl_context
 from starlette.responses import Response, StreamingResponse
 from uvicorn import Config, Server
 
@@ -155,6 +155,19 @@ class ClusterTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual('Bearer ' + self.secret, headers['authorization'])
         self.assertNotIn('x-v3-relay-token', headers)
         self.assertNotIn('x-private-hop', headers)
+
+    async def test_status_relay_reuses_ssl_context_and_releases_each_stream(self) -> None:
+        """同一路由连续转发时复用证书上下文，并按次释放原节点活动。:return: None。"""
+        path = self.path.rsplit('/', 1)[0] + '/status'
+        with patch('cluster_transport.create_ssl_context', wraps=create_ssl_context) as context:
+            first = await self.client.get(path, headers=self.headers())
+            second = await self.client.get(path, headers=self.headers())
+            self.assertEqual([201, 201], [first.status_code, second.status_code])
+            self.assertEqual(first.content, second.content)
+            self.assertEqual(['status', 'status'], [request[0] for request in self.requests])
+            self.assertEqual({}, self.registry.active)
+            self.assertEqual({}, self.gate.active)
+            context.assert_called_once_with()
 
     async def test_system_install_cancels_original_stream_and_rejects_late_dispatch(self) -> None:
         """安装只停止已授权节点的旧流，后续流在进入旧 sender 之前拒绝。@return 无。"""
