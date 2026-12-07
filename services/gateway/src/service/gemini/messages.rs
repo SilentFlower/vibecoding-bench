@@ -79,6 +79,7 @@ pub(super) struct ConvertedRequest {
     pub body: Value,
     pub summary: Option<String>,
     pub system_context: Vec<TurnSystemContext>,
+    pub user_followup: bool,
 }
 
 fn append_turn_context(
@@ -264,6 +265,7 @@ pub(super) fn convert_request(request: &Value) -> Result<ConvertedRequest, AppEr
     }
     // 当轮系统补充文本会追加到用户消息尾部。先用已校验的客户端消息识别摘要。
     let summary = agent_summary(&contents);
+    let user_followup = super::has_followup_after_results(&contents);
     append_turn_context(&mut contents, &mut turn_context, &mut system_context);
 
     if contents.is_empty() {
@@ -318,6 +320,7 @@ pub(super) fn convert_request(request: &Value) -> Result<ConvertedRequest, AppEr
         body,
         summary,
         system_context,
+        user_followup,
     })
 }
 

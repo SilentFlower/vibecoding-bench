@@ -355,6 +355,9 @@ pub struct AgySubmission {
     /// 独立追问引用已回填的结果，V2 必须核对已关闭的同会话检查点。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tui_tool_followup: bool,
+    /// 从已鉴权的发送请求头取得，表示网关已核对旧工具结果的正文。
+    #[serde(skip)]
+    pub tui_tool_history_verified: bool,
     /// 本次模型生成冻结的账号原生安全开关。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disable_safety_filtering: bool,

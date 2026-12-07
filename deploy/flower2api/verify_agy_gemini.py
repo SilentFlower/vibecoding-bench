@@ -39,6 +39,7 @@ class Fixture(BaseHTTPRequestHandler):
     stopped_tool=threading.Event()
     policy_failed=False
     reminder_failed=False
+    recovery_backend=False
     binding_gate = None
     binding_prepared = threading.Event()
     binding_candidates = []
@@ -60,6 +61,8 @@ class Fixture(BaseHTTPRequestHandler):
         host='flower2api-'+hashlib.sha256(b'synthetic').hexdigest()[:12]+'-'+environment
         value={'account_id':account,'environment_id':environment,'generation':1,'endpoint':f'http://{host}:8091',
             'secret':SECRET,'release_id':'synthetic-release'}
+        if Fixture.recovery_backend:
+            value['agy_request_backend'] = 'agy_tui'
         self.send_response(200);self.send_header('content-type','application/json');self.end_headers()
         self.wfile.write(json.dumps(value).encode())
 
@@ -123,6 +126,7 @@ class Fixture(BaseHTTPRequestHandler):
         tools=body.get('tools') and not results
         self.send_response(200);self.send_header('content-type','application/x-ndjson');self.end_headers()
         mode=contents[0]['parts'][0].get('text','')
+        recovery_case = mode.startswith('tui-session-recovery-')
         policy=value.get('system_prompt_policy',{'schema_version':1,'enabled':False,'rule_version':'new-api-homoglyph-v1'})
         prompt_source = 'cortex_user_reminder' if 'user_reminder_index' in policy else 'cortex_custom_system'
         report={**policy,'source':prompt_source,'rule_sha256':'c'*64,'changed':False,
@@ -131,6 +135,22 @@ class Fixture(BaseHTTPRequestHandler):
         if mode=='policy-wrong-receipt':report['rule_version']='unknown'
         native('request_accepted',parameter_policy=[{'field':'generationConfig.temperature','policy':'native_default'}],
             **({} if mode=='policy-no-receipt' else {'system_prompt_policy':report}))
+        if recovery_case:
+            if results:
+                emit('rejected', backend='agy_tui', protocol_version=2, adapter_revision='a' * 64,
+                     source_sha256='f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48',
+                     code='agy_tui_session_uncertain')
+                return
+            if value.get('tui_tool_followup'):
+                require(self.headers.get('x-v3-agy-tui-tool-history-verified') == '1',
+                        '新轮缺少受信旧结果证明')
+                parts = [part for row in contents[2:] for part in row['parts']]
+                receipts = [part['functionResponse'] for part in parts if 'functionResponse' in part]
+                require([(receipt['id'], receipt['response']['result']) for receipt in receipts]
+                        == [(f'{mode}-read-0', '合成甲'), (f'{mode}-read-1', '合成乙')]
+                        and parts[-1] == {'text':'继续'},
+                        '新轮收到的工具结果或用户输入变化')
+                tools = False
         if mode in ['policy-no-receipt','policy-wrong-receipt']:
             emit('job_finalized',status='error');return
         if mode.startswith(('provider-gemini-', 'provider-messages-')):
@@ -210,7 +230,9 @@ class Fixture(BaseHTTPRequestHandler):
             native('error',code='native_stream_incomplete',native_model_calls=1)
             emit('job_finalized',status='error');return
         part={'functionCall':{'id':'synthetic-call','name':'synthetic_tool','args':{'x':1}},'thoughtSignature':'synthetic-signature'} if tools else {'text':'合成回复'}
-        frame={'candidates':[{'content':{'role':'model','parts':[part]},'finishReason':'STOP'}],'usageMetadata':{'totalTokenCount':7}}
+        parts = ([{'functionCall':{'id':f'{mode}-read-{i}','name':'Read','args':{'file_path':f'{i}.txt'}}}
+                  for i in range(2)] if recovery_case and tools else [part])
+        frame={'candidates':[{'content':{'role':'model','parts':parts},'finishReason':'STOP'}],'usageMetadata':{'totalTokenCount':7}}
         native('gemini_response',data={'data_base64':base64.b64encode(json.dumps(frame).encode()).decode()})
         native('completed',native_tool_pending=bool(tools),native_model_calls=1)
         if tools:
@@ -299,6 +321,64 @@ def verify_session_affinity(database, request, base, body):
     require(set(Fixture.binding_candidates) == {1, 2}, '并发测试需要两个不同的初选账号')
     sent = Fixture.calls[before:]
     require(len(sent) == 2 and len({call['request']['account_id'] for call in sent}) == 1, '并发首轮提交到了多个账号')
+
+
+def verify_tui_session_recovery(database, request):
+    """在公开 Messages 入口验证旧作业未知时的独立追问。@param database 隔离 SQLite。@param request 真实 HTTP 夹具。@return 无。"""
+    for streaming in (False, True):
+        session = f'synthetic-recovery-{streaming}'
+        mode = f'tui-session-recovery-{streaming}'
+        opening = {'model':'gemini-synthetic','stream':False,
+                   'messages':[{'role':'user','content':mode}],
+                   'tools':[{'name':'Read','input_schema':{'type':'object'}}]}
+        Fixture.tool_finished.clear()
+        Fixture.tool_drained.clear()
+        roots = []
+        status, raw = request('/v1/messages', opening, session_id=session, request_ids=roots)
+        require(status == 200, '合成原轮缺少已完成的 Read 调用')
+        source = roots[0]
+        calls = json.loads(raw)['content']
+        require([call['name'] for call in calls] == ['Read', 'Read'], '初始工具组投影错误')
+        backfill = {**opening,'messages':[
+            *opening['messages'], {'role':'assistant','content':calls},
+            {'role':'user','content':[{'type':'tool_result','tool_use_id':call['id'],'content':text}
+                                      for call, text in zip(calls, ('合成甲','合成乙'), strict=True)]}]}
+        status, raw = request('/v1/messages', backfill, session_id=session)
+        require(status == 409 and json.loads(raw)['error']['code'] == 'AGY_TUI_SESSION_UNCERTAIN',
+                '原轮没有交付提交状态未知的 409')
+        prior = database.execute('SELECT batch_key,session_scope,attempt_id,body_key FROM agy_tool_receipts WHERE source_id=?',
+                                 (source,)).fetchone()
+        require(prior and prior[2] and prior[3], '合成原轮缺少持久回填正文')
+        # 模拟断线后仍待核对的 V2 回执。原始结果和尝试所有者沿真实回填写入。
+        with database:
+            database.execute("UPDATE agy_tool_receipts SET session_scope=?, phase='sending' WHERE batch_key=?",
+                             ('tui:' + prior[1], prior[0]))
+        before = len(Fixture.calls)
+        require(request('/v1/messages', backfill, session_id=session)[0] in (400, 409), '原样回填重投了旧请求')
+        system_only = {**backfill, 'messages':[*backfill['messages'], {'role':'system','content':'合成补充'}]}
+        require(request('/v1/messages', system_only, session_id=session)[0] == 400, '系统补充领取了独立恢复')
+        resumed = {**backfill, 'stream':streaming, 'messages':[*backfill['messages'], {'role':'user','content':'继续'}]}
+        changed = copy.deepcopy(resumed)
+        changed['messages'][-2]['content'][0]['content'] = '被替换的结果'
+        require(request('/v1/messages', resumed, session_id='different-' + session)[0] == 400
+                and request('/v1/messages', resumed, session_id=session, key='synthetic-both-key')[0] == 400
+                and request('/v1/messages', changed, session_id=session)[0] == 400,
+                '不匹配的会话、调用方或结果通过旧工具归属核对')
+        require(len(Fixture.calls) == before, '受控拒绝进入原生发送边界')
+        Fixture.recovery_backend = True
+        try:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                requests = [executor.submit(request, '/v1/messages', resumed, session_id=session) for _ in range(2)]
+                replies = [item.result() for item in requests]
+        finally:
+            Fixture.recovery_backend = False
+        require(all(s == 200 and '合成回复' in body.decode() for s, body in replies)
+                and len(Fixture.calls) == before + 1,
+                f'原会话的并发追问应共享一次实际派发：{len(Fixture.calls) - before}，'
+                f'{[(status, body.decode()[:240]) for status, body in replies]}')
+        require(database.execute('SELECT phase,attempt_id,body_key FROM agy_tool_receipts WHERE batch_key=?',
+                                 (prior[0],)).fetchone() == ('sending', prior[2], prior[3]),
+                '独立追问改变了原轮待核对回执')
 
 
 def inside() -> dict:
@@ -692,6 +772,7 @@ def inside() -> dict:
             same=[a for a in attempts if a['request_id']==attempt['request_id']]
             require(len(same)==2 and roots[attempt['request_id']]['attempt_count']==2,'401恢复未保留同根两尝试')
             require(same[0]['context']['credential_generation']!=same[1]['context']['credential_generation'],'401恢复代次未分别记录')
+        verify_tui_session_recovery(database, request)
         database.close()
         # 用 JSON 尾随空格精确控制公网正文长度，避免合成模型的用量影响读体断言。
         limit = 100 * 1024 * 1024
@@ -709,7 +790,8 @@ def inside() -> dict:
                 '两账号策略隔离','认证恢复冻结策略','后续HTTP采用新开关','缺失和错误策略回执拒绝','原始入站视图保持',
                 'Messages 提示词位置按账号隔离并冻结到同一 HTTP 的认证恢复',
                 '真实SQLite尝试计数和凭据代次','401同根两尝试及恢复原因','AGY调用Claude平台保持',
-                '双账号会话绑定、并发首轮、显式头、Token隔离、暂停和过期','工具重放保留派生会话']}
+                '双账号会话绑定、并发首轮、显式头、Token隔离、暂停和过期','工具重放保留派生会话',
+                'AGY V2 409 后同会话并发追问、旧回填防重与已核验历史']}
     finally:
         child.terminate()
         try:child.wait(timeout=5)

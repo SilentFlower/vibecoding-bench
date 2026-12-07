@@ -51,6 +51,7 @@ struct Controller {
     active: Mutex<HashSet<String>>,
     closed: AtomicBool,
     tool_handoff: AtomicBool,
+    tool_history_recovery: AtomicBool,
     byte_budget: Arc<Semaphore>,
 }
 
@@ -456,6 +457,7 @@ impl AgyPool {
             active: Mutex::new(HashSet::new()),
             closed: AtomicBool::new(false),
             tool_handoff: AtomicBool::new(false),
+            tool_history_recovery: AtomicBool::new(false),
             byte_budget: Arc::new(Semaphore::new(64 * 1024)),
         });
         let (ready_sender, ready_receiver) = oneshot::channel();
@@ -518,6 +520,10 @@ impl AgyPool {
                             backend == "agy_tui" && event["tui_tool_handoff"] == true,
                             Ordering::Release,
                         );
+                        controller.tool_history_recovery.store(
+                            backend == "agy_tui" && event["tui_tool_history_recovery"] == true,
+                            Ordering::Release,
+                        );
                         let _ = sender.send(());
                     }
                 } else if controller.dispatch(event, line.len()).await.is_err() {
@@ -572,6 +578,9 @@ impl AgyPool {
             // 标记是提交信封的一部分，旧内核的严格字段校验会在模型派发前拒绝。
             value["tui_tool_followup"] = Value::Bool(true);
         }
+        if submission.tui_tool_history_verified {
+            value["tui_tool_history_verified"] = Value::Bool(true);
+        }
         if project_text {
             value["tui_projection"] = Value::Bool(true);
         }
@@ -623,7 +632,7 @@ impl AgyPool {
         config_path: &str,
         request_id: String,
         api_token_id: i64,
-        value: Value,
+        mut value: Value,
         deadline: Instant,
     ) -> Result<Response, AppError> {
         let controller = timeout_at(deadline, self.controller(config, config_path))
@@ -632,6 +641,15 @@ impl AgyPool {
         // 只向已声明工具交接能力的原进程传递前一尝试。
         if value.get("previous_tool_attempt").is_some() && !controller.tool_handoff.load(Ordering::Acquire) {
             return Err(unavailable());
+        }
+        if value.get("tui_tool_history_verified").is_some()
+            && !controller.tool_history_recovery.load(Ordering::Acquire)
+        {
+            // 已部署的旧适配器继续按其本地检查点验证独立追问。
+            value
+                .as_object_mut()
+                .unwrap()
+                .remove("tui_tool_history_verified");
         }
         let (sender, receiver) = mpsc::channel(16);
         {
@@ -857,6 +875,7 @@ mod tests {
             active: Mutex::new(HashSet::from([request_id.clone()])),
             closed: AtomicBool::new(false),
             tool_handoff: AtomicBool::new(false),
+            tool_history_recovery: AtomicBool::new(false),
             byte_budget: Arc::new(Semaphore::new(1)),
         });
         let pool = AgyPool {
