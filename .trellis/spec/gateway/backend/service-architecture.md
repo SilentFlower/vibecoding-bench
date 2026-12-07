@@ -1677,7 +1677,8 @@ SchedulingStore::claim_binding(&self, account_id: i64, key: &str, expected: Opti
 - 普通请求 2 单位、Haiku 1 单位及 `2 × concurrency` 个等待请求的 FIFO 保持。请求租约随并发许可和响应流存活，取消／结束 Drop 回收；不把长流与准入超时混为一类。
 - 配置和绝对准入期限在请求开始时冻结。默认 120 秒，可配置 1–120；并发、退避、凭据、池／Hello、环境准备、发送及既有重试共用期限，不重置。实际提交后使用原 TTFB／流生命周期。
 - 环境与身份验证完成后才进发送 FIFO；绑定 CAS 与当前发送许可同事务。CAS 冲突回滚预算、释放当前资源并跟随最新绑定；响应结束不把旧账号写回。
-- 反重力普通生成先按 Token、模型档位和附件资格筛选，在可接单档位内优先使用原绑定。原账号临时繁忙时等待其并发和 RPM，暂停接单时返回 503 并保留绑定。准备凭据及传输后调用 `claim_binding`，获胜后进入原 RPM；CAS 冲突释放候选资源，在同一请求截止前重新选号。已核验的工具接续或重读沿原工具轮账号和许可处理，不用会话键重新选号。
+- 反重力普通生成先按 Token、模型档位和附件资格筛选。原生共享额度观测明确为零且重置时间仍在未来时，普通生成跳过对应模型组耗尽的账号，包含原黏性绑定。Gemini 与 Claude/GPT 各自判断 5 小时及每周窗口。可接单候选的对应组全数耗尽时返回 429。过期或未知额度沿原资格判断。
+- 可接单档位内优先使用仍具备资格的原绑定。原账号临时繁忙时等待其并发和 RPM，暂停接单时返回 503 并保留绑定。准备凭据及传输后调用 `claim_binding`，获胜后进入原 RPM。CAS 冲突释放候选资源，在同一请求截止前重新选号。已核验的工具接续或重读沿原工具轮账号和许可处理。
 - 取得发送行写锁后读取账号表当前 RPM 并采样时间。间隔 `ceil(60000/RPM)` 毫秒，非正值不限；绑定 CAS 后、提交事务前记录认领时间。等待不持数据库锁，不积攒空闲名额或分钟补发。
 - `SendPermit` 持有公平队首至真实提交记点，释放时保存单调时钟；下一裁决同时检查持久时间和真实已过间隔。不能把数据库／提交准备耗时抵扣后一个请求的间隔。已认领但取消／发送失败保守消耗名额，不生成假提交点；空闲队列至少保留最大间隔 60 秒后才可回收。
 - `AccountService::update_account`／`update_account_options` 成功保存后通知对应发送队首；等待者重新读取 RPM，支持调低和调高，但原截止时间、协议身份快照不变。仅重新传入旧 `Account` 不能覆盖当前 RPM。
@@ -2079,6 +2080,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 - gateway.account-platforms.5追加accounts.platform、INTEGER开关、UNIQUE(platform,email)及account_credential_states(account_id,generation,phase,operation_id,updated_at_ms)。阶段为ready/refresh_pending/reauth/reconcile；元数据表不存令牌。
 - 网关迁移 `gateway.agy-recovery.14` 为 `account_credential_states` 增加 `first_failure` 与 `recovery_status`。私有接口 `POST /internal/v3/agy-auth/recover-status` 按账号、操作 ID 和代次返回恢复结果。
 - `AccountService::select_agy_smart(AgySelectionRequest)` 接收已鉴权的令牌、目标模型与媒体、会话键、可选的回执账号、流式标志和原 HTTP 截止时间。
+- AGY 账号列表和详情的 `agy_quota_exhaustion` 复用选号判断。可选字段 `gemini_until`、`claude_gpt_until` 为对应组所有已耗尽窗口中最晚的有效重置时间。
 
 ### 3. Contracts
 
@@ -2086,9 +2088,10 @@ transport.submit(prepared, body, ttfb_timeout).await
 - AGY使用完整OAuth凭据及带时区expiry，通过AT-only原生已认证状态核对邮箱，不能信任文件id_token_email作为认证证明。CC专用调度、绑定、额度、遥测和预热均按平台守卫。
 - 复用账号刷新锁，锁内重读权威账号，先以原AT/RT/邮箱条件持久关闭门禁再调用唯一RT所有者。驱动按账号文件锁串行，原操作请求摘要冻结账号、代次、凭据及代理；结果未知保留同操作材料进入reconcile，不重放RT。
 - complete_agy_observation按原身份、原AT/RT、操作和代次CAS，在同一事务保存新AT、RT、expiry、代理、能力和新代次。失败整体回滚。同操作已提交仅确认当前同结果，禁止回写覆盖后续编辑。
-- 重授权默认继承账号当前线路。显式候选随同一原生会话冻结，经过 AT-only 账号核验后，与凭据和能力同事务提交。提交重试校验已保存线路。原生私有回执携带实际核验路线，网关重启后可按持久操作恢复。迁移持有者仍优先。
+- 重授权默认继承账号当前线路。显式候选随同一原生会话冻结，经过 AT-only 账号核验后，与凭据同事务提交。提交重试校验已保存线路。原生私有回执携带实际核验路线，网关重启后可按持久操作恢复。迁移持有者仍优先。
 - 待提交的候选连接通过持久操作关联到原生授权材料，在代理目录投影为授权引用。连接修改和删除遵循引用保护，目录名称等元数据独立更新。目录引用失败时返回待核对。公开交换响应不包含代理连接。
-- 创建能力同事务保存；重授权和刷新传递同次capabilities并持久到usage_data.capabilities，保留source/observed_at_ms；usage_fetched_at为UTC观测时间。SQLite和历史PG的usage_data及usage_fetched_at均为TEXT，OAuth专用PG时间列沿TIMESTAMPTZ转换。
+- 交换授权码及恢复同次授权以原生 `GetUserStatus` 核验的已认证身份为准。创建账号、手工导入和用量刷新沿管理流程探测模型目录。管理探测先查原生状态服务和目录枚举，回收该容器后在独立同线路 AT-only 容器执行固定 CLI 的 `models`。可发送映射须同时得到两个来源的确认。
+- 创建能力同事务保存。目录暂不可用时，新账号以 `model_mapping_status=unavailable` 保存，映射留空，已有账号保留其已核验映射。额度沿原生独立观测更新。能力保存在 `usage_data.capabilities`，保留 `source` 和 `observed_at_ms`，`usage_fetched_at` 为 UTC 观测时间。SQLite 和历史 PG 的这两列均为 TEXT，OAuth 专用 PG 时间列沿 TIMESTAMPTZ 转换。
 - prepare先持久保存手工候选。有效AT采用AT-only核验；到期AT在同操作内用候选代理执行一次原生models刷新，再核验身份。恢复停止原RT进程，优先采用当前私有文件的新RT，原生省略RT时沿用同操作input，代理和能力取同操作回执。
 - 缺失操作的recover在账号锁→操作锁内先保存not_started终止记录。显式retire核对同账号、代次和操作，停止原进程并持久retired记录，网关取得完整终止证明后才以CAS解除旧门禁。终止记录跨重启保留，迟到refresh/prepare/exchange拒绝。重新授权替代reconcile之前先走retire。
 - AGY固定1.5.9、私有HOME、OOB与PKCE白名单；制品身份沿[AGY凭据研究合同](../../platform/deploy/agy-credential-contract.md)。内部操作沿Bearer及UPDATE_GATE认证准入，公开错误脱敏，完整材料不进入日志或浏览器持久缓存。

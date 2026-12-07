@@ -172,6 +172,7 @@ export interface Account {
   usage_fetched_at?: string
   request_usage?: RequestUsage | null
   agy_request_usage?: AgyRequestUsage | null
+  agy_quota_exhaustion?: { gemini_until?: string; claude_gpt_until?: string }
   created_at: string
   updated_at: string
 }
@@ -316,7 +317,7 @@ export interface AgyPlatformQuota {
 
 export interface UsageData {
   platform?: string
-  capabilities?: {source:string; observed_at_ms:number; models:string[]; provider?:Record<string,unknown>}
+  capabilities?: {source:string; observed_at_ms:number; models:string[]; model_mapping_status?:'observed' | 'unavailable'; provider?:Record<string,unknown>}
   platform_quota?: AgyPlatformQuota
   five_hour?: UsageWindow | null
   seven_day?: UsageWindow

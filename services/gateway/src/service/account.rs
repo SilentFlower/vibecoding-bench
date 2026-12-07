@@ -4170,6 +4170,88 @@ mod tests {
         }
     }
 
+    /// 额度按模型组约束新生成。同账号回执与到期后的普通续轮保持可用。@return 无。
+    #[tokio::test]
+    async fn agy_selection_skips_exhausted_group_without_moving_tool_receipts() {
+        let (store, svc) = setup_account_service().await;
+        let mut original = agy_selection_account(&store, "depleted@example.test").await;
+        let alternative = agy_selection_account(&store, "alternative@example.test").await;
+        let models = ["gemini-synthetic".into()];
+        let claude = [String::from("claude-synthetic")];
+        let media = BTreeSet::new();
+        let token = agy_selection_token(String::new());
+        let limited = agy_selection_token(original.id.to_string());
+        let request = || AgySelectionRequest {
+            token: &token,
+            models: &models,
+            media: &media,
+            session_key: Some("quota-session"),
+            receipt_account: None,
+            streaming: true,
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
+        original.usage_data["capabilities"]["model_mappings"][claude[0].as_str()] =
+            json!("MODEL_PLACEHOLDER_M36");
+        original.usage_data["platform_quota"] = json!({
+            "groups": {"observed_at_ms": Utc::now().timestamp_millis(), "items": [{
+                "name": "Gemini Models",
+                "windows": [
+                    {"id": "gemini-5h", "period": "5h", "remaining_fraction": 0.0,
+                     "reset_at": rfc3339_at(ChronoDuration::hours(1))},
+                    {"id": "gemini-weekly", "period": "weekly", "remaining_fraction": 0.35,
+                     "reset_at": rfc3339_at(ChronoDuration::days(2))}
+                ]
+            }]}
+        });
+        store
+            .update_usage(original.id, &original.usage_data.to_string())
+            .await
+            .unwrap();
+        let bound = svc.begin_agy_scheduling(request().session_key, &models[0], true);
+        bound.selected(&original, None);
+        bound.claim_binding(original.id).await.unwrap();
+        drop(bound);
+
+        let (_, fresh, switching) = svc.select_agy_smart(request()).await.unwrap();
+        assert_eq!(fresh.id, alternative.id);
+        let (_, owner, _) = svc
+            .select_agy_smart(AgySelectionRequest {
+                receipt_account: Some(original.id),
+                ..request()
+            })
+            .await
+            .unwrap();
+        assert_eq!(owner.id, original.id);
+        let (_, other_group, _) = svc
+            .select_agy_smart(AgySelectionRequest {
+                models: &claude,
+                ..request()
+            })
+            .await
+            .unwrap();
+        assert_eq!(other_group.id, original.id);
+        assert!(matches!(
+            svc.select_agy_smart(AgySelectionRequest {
+                token: &limited,
+                ..request()
+            })
+            .await,
+            Err(AppError::TooManyRequests(_))
+        ));
+
+        for reset in [json!(rfc3339_at(ChronoDuration::minutes(-1))), Value::Null] {
+            original.usage_data["platform_quota"]["groups"]["items"][0]["windows"][0]["reset_at"] =
+                reset;
+            let usage = original.usage_data.to_string();
+            store.update_usage(original.id, &usage).await.unwrap();
+            let (_, selected, _) = svc.select_agy_smart(request()).await.unwrap();
+            assert_eq!(selected.id, original.id);
+        }
+        switching.claim_binding(alternative.id).await.unwrap();
+        let (_, selected, _) = svc.select_agy_smart(request()).await.unwrap();
+        assert_eq!(selected.id, alternative.id);
+    }
+
     /// 有替代账号时保留会话和工具回执绑定。并发等待者共享同一代凭据。@return 无。
     #[tokio::test]
     async fn agy_selection_waits_for_the_original_refresh_and_reuses_new_credentials() {

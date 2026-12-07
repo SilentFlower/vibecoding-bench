@@ -209,7 +209,7 @@ onUnmounted(() => { stop(); document.removeEventListener('visibilitychange', syn
         <div class="scheduling-factors">
           <div v-for="factor in factors" :key="factor[0]"><div class="scheduling-factor-label"><span>{{ factor[0] }}</span><span>{{ (factor[1] * 100).toFixed(0) }}</span></div><div class="scheduling-factor-bar"><i :style="{ width: Math.max(0, Math.min(100, factor[1] * 100)) + '%' }" /></div></div>
         </div>
-        <p v-if="antigravity" class="scheduling-note">优先级数值越小越先接单。同优先级比较负载、健康和首输出延迟。额度不计分，工具回填保留原账号。</p>
+        <p v-if="antigravity" class="scheduling-note">新生成会跳过对应模型组额度耗尽的账号。优先级数值越小越先接单。同优先级比较负载、健康和首输出延迟。工具回填保留原账号。</p>
         <p v-else class="scheduling-note">归一化偏好越高越优，仅影响新会话。延迟取成功请求的首个有效文字、思考或工具输出；图中为账号汇总，实际选号按模型、思考参数和流式方式分别比较。未知健康与延迟按满分起步，额度未知按中性计算。</p>
         <p v-if="summary.config.queue_weight && summary.factors.wait_score != null" class="scheduling-note">基础偏好 {{ (summary.factors.score * 100).toFixed(1) }} · 等待排序偏好 {{ (summary.factors.wait_score * 100).toFixed(1) }} · {{ waitBasisLabel }}<span v-if="summary.factors.estimated_wait_ms != null"> · 预计等待 {{ (summary.factors.estimated_wait_ms / 1000).toFixed(1) }} 秒</span>。等待排序单独计算运行负载和等待代价。</p>
         <p v-if="!antigravity && summary.factors.quota_state === 'reset_pending'" class="scheduling-note is-warning">旧额度周期已结束，等待自动刷新用量。</p>

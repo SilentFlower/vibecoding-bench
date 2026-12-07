@@ -40,14 +40,15 @@ class PlatformFixture(AccountDesignFixture):
         self.accounts[1]['usage_data']['capabilities']['provider']['userTier'] = 'Google AI Pro'
         self.accounts[0]['usage_data']['platform_quota'] = {
             'status': 'ok', 'plan': 'Pro', 'tier': 'Google AI Ultra', 'checked_at_ms': now,
-            'groups': {'observed_at_ms': now, 'items': [{'name': 'Gemini Pro', 'windows': [
-                {'id': 'pro-5h', 'period': '5h', 'remaining_fraction': 0, 'reset_at': '2099-01-01T05:00:00Z'},
-                {'id': 'pro-week', 'period': 'weekly', 'remaining_fraction': None, 'reset_at': None},
+            'groups': {'observed_at_ms': now, 'items': [{'name': 'Gemini Models', 'windows': [
+                {'id': 'gemini-5h', 'period': '5h', 'remaining_fraction': 0, 'reset_at': '2099-01-01T05:00:00Z'},
+                {'id': 'gemini-weekly', 'period': 'weekly', 'remaining_fraction': None, 'reset_at': None},
             ]}]},
             'models': {'observed_at_ms': now, 'items': [
                 {'model': 'gemini-synthetic', 'remaining_fraction': 0.4, 'reset_at': None},
             ]},
         }
+        self.accounts[0]['agy_quota_exhaustion'] = {'gemini_until': '2099-01-01T05:00:00Z'}
         self.accounts[0]['agy_request_usage'] = {
             'five_hour': {'requests': 1, 'tokens': 0, 'partial_requests': 0},
             'seven_day': {'requests': 2, 'tokens': 1200, 'partial_requests': 1},
@@ -204,6 +205,10 @@ async def main():
         await expect(first.locator('.account-usage-windows')).to_have_count(0)
         await expect(first.locator('.account-plan')).to_have_text('Ultra')
         await expect(second.locator('.account-plan')).to_have_text('Pro')
+        health = first.locator('.account-health')
+        await expect(health).to_have_attribute('data-tone', 'warning')
+        await expect(health.locator('.account-health-message')).to_have_text('Gemini 额度已用尽 · 在途 1 个请求')
+        await expect(second.locator('.account-health')).not_to_contain_text('额度已用尽')
         windows = first.locator('.agy-quota-window')
         await expect(windows.first).to_contain_text('5 小时')
         await expect(windows.first.locator('.agy-quota-value')).to_have_text('已用 100% · 剩余 0%')

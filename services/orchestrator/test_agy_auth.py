@@ -44,12 +44,13 @@ class AgyAuthTests(unittest.TestCase):
         os.chown(path, 1001, 1001)
 
     def test_management_verify_reads_quota_on_native_loopback(self):
-        """管理刷新复用原生进程与绑定出口，并区分已知零和缺失。@return 无。"""
+        """目录独立限内存读取，保留已验证身份及额度，区分已知零和缺失。@return 无。"""
         driver = Mock()
-        driver.exec_run.side_effect = [
+        model_driver = Mock()
+        model_driver.logs.return_value = b'gemini-synthetic\nclaude-without-verified-enum'
+        rpc_results = [
             SimpleNamespace(exit_code=0, output=json.dumps({'GetUserStatus': {'userStatus': {
                 'email': 'synthetic@example.test', 'planStatus': {'planInfo': {'planName': 'Pro'}}}}})),
-            SimpleNamespace(exit_code=0, output=b'gemini-synthetic'),
             SimpleNamespace(exit_code=0, output=json.dumps({
                 'GetAvailableModels': {'response': json.dumps({'models': {
                     'gemini-synthetic': {'model': 36, 'quotaInfo': {'remainingFraction': 0.25}}}})},
@@ -61,10 +62,19 @@ class AgyAuthTests(unittest.TestCase):
             })),
         ]
 
-        def launch(folder, state, *, interactive, document):
-            """为本地语言服务提供合成监听记录。@param folder 当前私有目录。@return 驱动替身。"""
+        folders = []
+
+        def launch(folder, state, *, interactive, document, native_args=None):
+            """模拟先读状态再启动目录探测。@param folder 当前私有目录。@return 驱动替身。"""
             self.assertEqual('socks5h://synthetic.test:1080', state['proxy_url'])
             self.assertNotIn('refresh_token', document['token'])
+            if native_args is not None:
+                self.assertEqual(['models'], native_args)
+                self.manager._stop.assert_called_once()
+                self.assertFalse(folders[-1].exists())
+                self.assertNotEqual(folders[-1], folder)
+                return model_driver
+            folders.append(folder)
             logs = folder / 'home/.gemini/antigravity-cli/log'
             logs.mkdir(parents=True)
             (logs / 'synthetic.log').write_text('Language server listening on random port at 12345 for HTTP')
@@ -72,16 +82,27 @@ class AgyAuthTests(unittest.TestCase):
 
         with patch.object(self.manager, '_launch', side_effect=launch), patch.object(
                 self.manager, 'verify', wraps=AgyAuthManager.verify.__get__(self.manager)):
-            result = self.manager.handle('verify', {'document': document(), 'proxy_url': 'socks5h://synthetic.test:1080'})
-        self.assertEqual(['12345', '{"forceRefresh":true}', 'GetAvailableModels', 'RetrieveUserQuotaSummary'],
-            driver.exec_run.call_args_list[-1].args[0][-4:])
-        self.assertEqual({'gemini-synthetic': 36}, result['capabilities']['model_mappings'])
-        snapshot = result['platform_quota']
-        self.assertEqual(('ok', 'Pro'), (snapshot['status'], snapshot['plan']))
-        self.assertEqual(0.25, snapshot['models']['items'][0]['remaining_fraction'])
-        windows = snapshot['groups']['items'][0]['windows']
-        self.assertEqual(0, windows[0]['remaining_fraction'])
-        self.assertIsNone(windows[1]['remaining_fraction'])
+            for outcome in ({'StatusCode': 0}, {'StatusCode': 137}, ReadTimeout()):
+                with self.subTest(outcome=outcome):
+                    self.manager._stop.reset_mock()
+                    driver.exec_run.side_effect = rpc_results
+                    model_driver.wait.side_effect = [outcome]
+                    result = self.manager.handle('verify', {'document': document(),
+                        'proxy_url': 'socks5h://synthetic.test:1080'})
+                    self.assertEqual('synthetic@example.test', result['email_address'])
+                    self.assertEqual(['12345', '{"forceRefresh":true}', 'GetAvailableModels',
+                        'RetrieveUserQuotaSummary'], driver.exec_run.call_args.args[0][-4:])
+                    success = outcome == {'StatusCode': 0}
+                    capabilities = result['capabilities']
+                    self.assertEqual({'gemini-synthetic': 36} if success else {}, capabilities['model_mappings'])
+                    self.assertEqual('observed' if success else 'unavailable', capabilities['model_mapping_status'])
+                    snapshot = result['platform_quota']
+                    self.assertEqual(('ok', 'Pro'), (snapshot['status'], snapshot['plan']))
+                    self.assertEqual(0.25, snapshot['models']['items'][0]['remaining_fraction'])
+                    windows = snapshot['groups']['items'][0]['windows']
+                    self.assertEqual(0, windows[0]['remaining_fraction'])
+                    self.assertIsNone(windows[1]['remaining_fraction'])
+                    self.assertEqual(2, self.manager._stop.call_count)
 
     def test_identity_only_verification_uses_at_without_model_catalog(self):
         """续期收尾只核验来源身份，避免再等待目录。@return 无。"""
@@ -352,7 +373,7 @@ class AgyAuthTests(unittest.TestCase):
         self.manager._send = Mock(side_effect=lambda *_: self.token_file(folder, document()))
         result = self.manager.exchange(identity, 'synthetic-code')
         self.assertEqual(result['proxy_url'], state['proxy_url'])
-        self.manager.verify.assert_called_once_with(document(), state['proxy_url'])
+        self.manager.verify.assert_called_once_with(document(), state['proxy_url'], identity_only=True)
         self.assertEqual(self.manager.exchange(identity, 'synthetic-code'), result)
         self.assertEqual(self.manager._send.call_count, 1)
         with self.assertRaises(ValueError): self.manager.exchange(identity, 'other-code')
@@ -408,6 +429,25 @@ class AgyAuthTests(unittest.TestCase):
         self.token_file(folder,document())
         self.manager.exchange(identity,'synthetic-code')
         self.assertEqual(self.manager._send.call_count,1)
+
+    def test_recover_authorization_verifies_the_saved_identity_only(self):
+        """已落盘的原授权同线路核验，恢复过程无需模型目录或再次提交授权码。@return 无。"""
+        identity = '2' * 32
+        proxy = 'http://original.example.test:8080'
+        folder = self.manager._folder(identity)
+        folder.mkdir(mode=0o700)
+        atomic_json(folder / 'state.json', dict(kind='authorization', operation_id=identity,
+            created_at=time.time(), phase='reconcile', code_digest='synthetic-digest',
+            proxy_url=proxy, container='synthetic', account_id=1, generation=1))
+        self.token_file(folder, document())
+        self.manager._send = Mock()
+        self.manager.verify.return_value = {'email_address': 'synthetic@example.test'}
+        result = self.manager.recover(identity, 1, 1)
+        self.assertEqual('synthetic@example.test', result['email_address'])
+        self.assertEqual(proxy, result['proxy_url'])
+        self.manager.verify.assert_called_once_with(document(), proxy, identity_only=True)
+        self.manager._send.assert_not_called()
+        self.assertEqual(result, self.manager.recover(identity, 1, 1))
 
     def test_import_survives_lost_ack_without_refreshing_or_replaying_rt(self):
         """手工候选在确认丢失后可按原代次恢复。@return 无。"""
@@ -479,7 +519,7 @@ class AgyAuthTests(unittest.TestCase):
         recovered=self.manager.recover(identity,1,1)
         self.assertEqual(recovered['document'],updated)
         self.assertEqual(recovered['proxy_url'],proxy)
-        self.manager.verify.assert_called_with(updated,proxy)
+        self.manager.verify.assert_called_with(updated, proxy, identity_only=False)
         self.assertEqual(self.manager._launch.call_count,1)
 
 

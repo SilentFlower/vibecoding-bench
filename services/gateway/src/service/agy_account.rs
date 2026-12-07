@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use futures_util::{StreamExt, stream};
+use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -70,6 +71,27 @@ struct AgyCandidate {
     model_index: usize,
     account: Account,
     refresh: Option<AgyCredentialState>,
+}
+
+/// 供应商共享额度已耗尽的模型组及其生效截止。
+#[derive(Default, Serialize)]
+pub(crate) struct AgyQuotaExhaustion {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gemini_until: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claude_gpt_until: Option<DateTime<Utc>>,
+}
+
+impl AgyQuotaExhaustion {
+    fn blocks_model(&self, model: &str) -> bool {
+        if model.starts_with("gemini-") {
+            self.gemini_until.is_some()
+        } else if model.starts_with("claude-") || model.starts_with("gpt-") {
+            self.claude_gpt_until.is_some()
+        } else {
+            false
+        }
+    }
 }
 
 enum AgySelection {
@@ -144,6 +166,14 @@ fn verify_identity(account: &Account, result: &Value) -> Result<(), AppError> {
 }
 
 fn apply_capabilities(account: &mut Account, capabilities: &Value) {
+    // 同一已核验身份的目录探测暂时失败时，继续使用最后一次可用映射。
+    if capabilities["model_mapping_status"].as_str() == Some("unavailable")
+        && account.usage_data["capabilities"]["model_mappings"]
+            .as_object()
+            .is_some_and(|mapped| !mapped.is_empty())
+    {
+        return;
+    }
     // 原生凭据续期不查询平台额度，保留最近一次管理侧读数。
     let mut usage = json!({"platform":"antigravity","capabilities":capabilities});
     if let Some(quota) = account.usage_data.get("platform_quota") {
@@ -297,6 +327,59 @@ impl AccountService {
             .collect())
     }
 
+    /// 从当前原生共享额度判定各模型组的耗尽窗口。
+    /// @param account 待判断账号。@param now 观测比较时刻。@return 仍生效的各组重置时间。
+    pub(crate) fn agy_quota_exhaustion(
+        account: &Account,
+        now: DateTime<Utc>,
+    ) -> AgyQuotaExhaustion {
+        let mut exhaustion = AgyQuotaExhaustion::default();
+        let groups = &account.usage_data["platform_quota"]["groups"];
+        if !groups["observed_at_ms"]
+            .as_i64()
+            .is_some_and(|observed| observed > 0 && observed <= now.timestamp_millis())
+        {
+            return exhaustion;
+        }
+        for group in groups["items"].as_array().into_iter().flatten() {
+            for window in group["windows"].as_array().into_iter().flatten() {
+                let Some(period @ ("5h" | "weekly")) = window["period"].as_str() else {
+                    continue;
+                };
+                let exhausted = match window["remaining_fraction"].as_f64() {
+                    Some(fraction) => fraction == 0.0,
+                    None => window["remaining_amount"].as_u64() == Some(0),
+                };
+                let Some(reset) = window["reset_at"]
+                    .as_str()
+                    .filter(|_| exhausted)
+                    .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+                    .map(|at| at.with_timezone(&Utc))
+                    .filter(|at| *at > now)
+                else {
+                    continue;
+                };
+                // 桶 ID 用于识别供应商模型组，同时兼容已知组名下合法的窗口。
+                let slot = match window["id"].as_str().unwrap_or("").split_once('-') {
+                    Some(("gemini", id_period)) if id_period == period => {
+                        &mut exhaustion.gemini_until
+                    }
+                    Some(("3p", id_period)) if id_period == period => {
+                        &mut exhaustion.claude_gpt_until
+                    }
+                    _ => match group["name"].as_str() {
+                        Some("Gemini Models") => &mut exhaustion.gemini_until,
+                        Some("Claude and GPT models") => &mut exhaustion.claude_gpt_until,
+                        _ => continue,
+                    },
+                };
+                // 同组有多个耗尽窗口时，须等最后一个窗口到重置时间。
+                *slot = (*slot).max(Some(reset));
+            }
+        }
+        exhaustion
+    }
+
     async fn agy_model_candidates(
         &self,
         token: &ApiToken,
@@ -433,7 +516,8 @@ impl AccountService {
                 if let Some(id) = account_scope {
                     candidates.retain(|candidate| candidate.account.id == id);
                 }
-                self.rank_agy_candidates(&request, candidates).await
+                self.rank_agy_candidates(&request, candidates, account_scope.is_none())
+                    .await
             })
             .await
             .map_err(|_| AppError::AdmissionLimited { retry_after: 1 })??;
@@ -458,6 +542,7 @@ impl AccountService {
         &self,
         request: &AgySelectionRequest<'_>,
         accounts: Vec<AgyCandidate>,
+        check_quota: bool,
     ) -> Result<AgySelection, AppError> {
         let AgySelectionRequest {
             session_key,
@@ -469,6 +554,9 @@ impl AccountService {
         let mut tier = None;
         let mut candidates = Vec::new();
         let mut refreshing = None;
+        let now = Utc::now();
+        let mut quota_depleted = false;
+        let mut quota_available = false;
         for AgyCandidate {
             model_index: index,
             account,
@@ -487,6 +575,15 @@ impl AccountService {
                     return Err(AppError::ServiceUnavailable("原会话账号暂停接单".into()));
                 }
                 continue;
+            }
+            if check_quota {
+                if models.get(index).is_some_and(|model| {
+                    Self::agy_quota_exhaustion(&account, now).blocks_model(model)
+                }) {
+                    quota_depleted = true;
+                    continue;
+                }
+                quota_available = true;
             }
             if bound {
                 if let Some(state) = refresh {
@@ -516,8 +613,19 @@ impl AccountService {
             });
         }
         let Some(index) = tier else {
-            return refreshing
-                .ok_or_else(|| AppError::ServiceUnavailable("没有支持该模型的AGY账号".into()));
+            if let Some(refreshing) = refreshing {
+                return Ok(refreshing);
+            }
+            if quota_depleted {
+                return if quota_available {
+                    Err(AppError::AdmissionLimited { retry_after: 1 })
+                } else {
+                    Err(AppError::TooManyRequests("AGY 对应模型组额度已用尽".into()))
+                };
+            }
+            return Err(AppError::ServiceUnavailable(
+                "没有支持该模型的AGY账号".into(),
+            ));
         };
         let request = self.begin_agy_scheduling(session_key, &models[index], streaming);
         let account =

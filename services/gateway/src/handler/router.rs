@@ -1183,9 +1183,10 @@ async fn append_account_live_metrics(
     capacity
 }
 
-/// 附加反重力账号的实时容量和评分。@param service 账号服务。@param account 当前账号。@param view 账号视图。@return 无。
+/// 附加反重力账号的实时容量、评分和模型组额度。@param service 账号服务。@param account 当前账号。@param view 账号视图。@return 无。
 async fn append_agy_account_metrics(service: &AccountService, account: &Account, view: &mut Value) {
     let capacity = append_account_live_metrics(service, account, view).await;
+    view["agy_quota_exhaustion"] = json!(AccountService::agy_quota_exhaustion(account, Utc::now()));
     if service.scheduler().is_some() {
         match service.v3_summary(account, &capacity, 0).await {
             Ok(summary) => view["v3_scheduling"] = json!(summary),
@@ -4324,7 +4325,7 @@ mod tests {
         }
     }
 
-    /// 反重力账号列表和详情复用实际网关槽位、RPM 和评分。@return 无。
+    /// 反重力账号列表和详情复用实际网关槽位、RPM、评分和模型组额度。@return 无。
     #[tokio::test]
     async fn agy_account_views_report_live_capacity() {
         let (app, _, _, pool, service) = test_router_with_scheduling(true).await;
@@ -4344,6 +4345,28 @@ mod tests {
             .unwrap();
         sqlx::query("INSERT INTO account_credential_states(account_id,generation,phase,updated_at_ms) VALUES($1,1,'ready',0)")
             .bind(id).execute(&pool).await.unwrap();
+        let reset = Utc::now() + ChronoDuration::hours(1);
+        let week_reset = Utc::now() + ChronoDuration::days(2);
+        let usage = json!({"platform_quota": {"groups": {
+            "observed_at_ms": Utc::now().timestamp_millis(),
+            "items": [
+                {"name": "Gemini Models", "windows": [
+                    {"id": "gemini-5h", "period": "5h", "remaining_fraction": 0, "reset_at": reset},
+                    {"id": "gemini-weekly", "period": "weekly", "remaining_amount": 0, "reset_at": week_reset}
+                ]},
+                {"name": "Claude and GPT models", "windows": [
+                    {"id": "3p-5h", "period": "5h", "remaining_fraction": 1, "reset_at": reset},
+                    {"id": "3p-weekly", "period": "weekly", "remaining_fraction": 0,
+                     "reset_at": Utc::now() - ChronoDuration::hours(1)}
+                ]}
+            ]
+        }}});
+        sqlx::query("UPDATE accounts SET usage_data=$1 WHERE id=$2")
+            .bind(usage.to_string())
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
         let account = service.get_account(id).await.unwrap();
         let queue = service.get_or_create_queue(id, account.concurrency).await;
         let _held = queue.acquire(Duration::from_secs(1), 2).await.unwrap();
@@ -4373,6 +4396,10 @@ mod tests {
             assert_eq!(view["queued_requests"], 0);
             assert_eq!(view["rpm_current"], 1);
             assert_eq!(view["agy_request_usage"]["seven_day"]["requests"], 0);
+            assert_eq!(
+                view["agy_quota_exhaustion"],
+                json!({"gemini_until": week_reset})
+            );
             let summary = &view["v3_scheduling"];
             assert_eq!(summary["config"]["weights"][1], 0.0);
             assert_eq!(summary["config"]["reset_weight"], 0.0);

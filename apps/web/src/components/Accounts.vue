@@ -1240,14 +1240,30 @@ function statusStyle(a: Account): { label: string } {
 }
 
 /**
- * 健康条语义色调：停用为中性；异常与认证错误为危险；限流、短冷却与调度观测错误为警示；其余为成功。
+ * 显示仍处于耗尽窗口的 AGY 模型组。
+ * @param a 账号对象
+ * @return 卡片状态，额度正常或未知时为空。
+ */
+function agyQuotaNote(a: Account): string {
+  if (a.status !== 'active' || a.auth_error || isRateLimited(a) || !a.agy_quota_exhaustion) return '';
+  const { gemini_until, claude_gpt_until } = a.agy_quota_exhaustion;
+  const now = Date.now();
+  const groups = [
+    [gemini_until, 'Gemini'],
+    [claude_gpt_until, 'Claude/GPT'],
+  ].filter(([reset]) => reset && Date.parse(reset) > now).map(([, name]) => name);
+  return groups.length ? `${groups.join('、')} 额度已用尽` : '';
+}
+
+/**
+ * 健康条语义色调：停用为中性；异常与认证错误为危险；额度耗尽、限流、短冷却与调度观测错误为警示；其余为成功。
  * @param a 账号对象
  * @return NoticeStrip 色调
  */
 function accountHealthTone(a: Account): 'success' | 'warning' | 'danger' | 'neutral' {
   if (a.status === 'disabled') return 'neutral';
   if (a.status === 'error' || a.auth_error) return 'danger';
-  if (isRateLimited(a) || a.v3_scheduling_error) return 'warning';
+  if (isRateLimited(a) || a.v3_scheduling_error || agyQuotaNote(a)) return 'warning';
   return 'success';
 }
 
@@ -1716,7 +1732,10 @@ async function copyText(text: string) {
           <p v-if="overallStates.get(a.id)?.message" class="account-note" role="status">{{ overallStates.get(a.id)?.message }}</p>
           <NoticeStrip class="account-health" :tone="accountHealthTone(a)">
             <Check v-if="accountHealthTone(a) === 'success'" /><AlertCircle v-else-if="accountHealthTone(a) !== 'neutral'" /><i v-else class="account-health-dot" />
-            <span class="account-health-message">{{ a.status === 'disabled' ? '已停用' : a.v3_scheduling ? schedulingReasonLabel(a.v3_scheduling.capacity.reason) : statusStyle(a).label }}<template v-if="a.v3_scheduling"> · {{ a.v3_scheduling.phases.running > 0 ? `正在处理 ${a.v3_scheduling.phases.running} 个请求` : '当前空闲' }}</template><template v-else-if="a.platform === 'antigravity' && a.status === 'active' && a.active_requests != null"> · {{ a.active_requests > 0 ? `在途 ${a.active_requests} 个请求` : '当前空闲' }}</template></span>
+            <span class="account-health-message">
+              <template v-if="agyQuotaNote(a)">{{ agyQuotaNote(a) }}<template v-if="(a.active_requests ?? 0) > 0"> · 在途 {{ a.active_requests }} 个请求</template></template>
+              <template v-else>{{ a.status === 'disabled' ? '已停用' : a.v3_scheduling ? schedulingReasonLabel(a.v3_scheduling.capacity.reason) : statusStyle(a).label }}<template v-if="a.v3_scheduling"> · {{ a.v3_scheduling.phases.running > 0 ? `正在处理 ${a.v3_scheduling.phases.running} 个请求` : '当前空闲' }}</template><template v-else-if="a.platform === 'antigravity' && a.status === 'active' && a.active_requests != null"> · {{ a.active_requests > 0 ? `在途 ${a.active_requests} 个请求` : '当前空闲' }}</template></template>
+            </span>
             <template v-if="(a.queued_requests ?? 0)>0" #end><button type="button" class="account-queue-alert" @click="openAccountCapacity(a)">排队 {{ a.queued_requests }}</button></template>
           </NoticeStrip>
           <NoticeStrip v-if="a.auth_error" tone="danger" role="alert" class="account-strip-text">{{ a.auth_error }}</NoticeStrip>
@@ -1799,7 +1818,7 @@ async function copyText(text: string) {
       <template v-if="detailAccount" #nav><Segmented class="account-workspace-tabs" :model-value="workspaceTab" :options="workspaceTabOptions" label="账号工作区" @update:model-value="selectWorkspaceTab" /></template>
       <div v-if="detailAccount" v-show="workspaceTab === 'overview'" class="account-workspace-scroll account-overview">
         <div class="account-overview-context"><div class="account-overview-status">
-          <Badge :variant="healthBadgeVariant(detailAccount)" dot>{{ statusStyle(detailAccount).label }}</Badge>
+          <Badge :variant="healthBadgeVariant(detailAccount)" dot>{{ agyQuotaNote(detailAccount) || statusStyle(detailAccount).label }}</Badge>
           <Badge v-if="detailAccount.platform !== 'antigravity'" :variant="detailAccount.v3_scheduling ? 'default' : 'secondary'" class="account-score">{{ activeSchedulingScore(detailAccount) }}</Badge>
         </div>
         <ExecutionNodeBadge :node="accountNode(detailAccount)" :status="nodeStatus(detailAccount)" :attention="nodeAttention(detailAccount)" /></div>
@@ -1811,7 +1830,7 @@ async function copyText(text: string) {
           <EntityBlock class="account-capabilities">
             <header><h3>平台能力</h3><Badge :variant="detailAccount.credential_state?.phase !== 'ready' ? 'warning' : 'success'" :class="{'is-warning':detailAccount.credential_state?.phase !== 'ready'}">{{ agyPhaseLabel(detailAccount) }}</Badge></header>
             <p v-if="agyFirstFailure(detailAccount)" class="account-note">首次失败阶段 {{ agyFirstFailure(detailAccount) }}</p>
-            <dl><div><dt>模型目录</dt><dd>{{ overviewCapabilities?.models ? `${overviewCapabilities.models.length} 个模型` : '未观测' }}</dd></div><div><dt>能力快照</dt><dd>{{ !overviewCapabilities ? '未观测' : Date.now() - overviewCapabilities.observed_at_ms > 300000 ? '待刷新' : '已更新' }}</dd></div><div class="capability-observed"><dt>观测时间</dt><dd>{{ overviewCapabilities?.observed_at_ms ? new Date(overviewCapabilities.observed_at_ms).toLocaleString('zh-CN') : '未提供' }}</dd></div></dl>
+            <dl><div><dt>模型目录</dt><dd>{{ overviewCapabilities?.model_mapping_status === 'unavailable' ? '待刷新' : overviewCapabilities?.models ? `${overviewCapabilities.models.length} 个模型` : '未观测' }}</dd></div><div><dt>能力快照</dt><dd>{{ !overviewCapabilities ? '未观测' : Date.now() - overviewCapabilities.observed_at_ms > 300000 ? '待刷新' : '已更新' }}</dd></div><div class="capability-observed"><dt>观测时间</dt><dd>{{ overviewCapabilities?.observed_at_ms ? new Date(overviewCapabilities.observed_at_ms).toLocaleString('zh-CN') : '未提供' }}</dd></div></dl>
             <details class="account-capability-details"><summary>可用模型<ChevronRight :size="14" /></summary><div class="account-model-list"><code v-for="model in overviewCapabilities?.models" :key="model">{{ model }}</code><p v-if="!overviewCapabilities?.models?.length">{{ overviewCapabilities?.models ? '目录为空' : '模型目录未观测' }}</p></div></details>
             <details class="account-capability-details">
               <summary>套餐与来源<ChevronRight :size="14" /></summary>

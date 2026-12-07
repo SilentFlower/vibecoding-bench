@@ -348,10 +348,10 @@ import type { ChoiceOption } from '@/components/ui/controls';
 ### 正式控制台与账号首批迁移
 
 - 账号卡片顶部展示平台徽标（名称旁），其下控制行右对齐展示“接收请求”开关与“停用账号／启用账号”按钮；开关只改变 API 准入，账号按钮沿整体工作控制。卡片及概览在正常启用时省略整体状态提示。收尾时显示「正在收尾」及尚未结束的已接纳请求数，已停用和待核对各自显示对应状态。
-- 反重力卡片展示平台额度及重置时间。网关请求数和 Token 在账号概览的「网关用量」展示。记录缺口随实际窗口标识，真实零保留为零。
+- 反重力卡片展示平台额度及重置时间。账号卡片和概览按网关返回的 `agy_quota_exhaustion` 警示相应模型组额度耗尽，卡片同时保留在途请求数。接单开关继续表达管理员设置。网关请求数和 Token 在账号概览的「网关用量」展示。记录缺口随实际窗口标识，真实零保留为零。
 - 反重力账号（主线移植）：
   - 首次 `load()` 后 `refreshEntryUsage` 逐个刷新当前页可用（active、未停用工作、凭据 ready）的反重力账号额度，批次结束有成功才回读一次；失败只经 `AgyAccountUsage` 的 `refresh-error` 在卡片 `.agy-quota-note` 提示，不弹提示。`refreshingUsage` 为 `Set`，手动刷新可并发。
-  - 调度入口与 Claude Code 一致：卡片「调度优先级」、概览「调度详情」、工作区「调度」页签；`SchedulingDetails` 传 `:antigravity`，不读会话列表、不显示额度分、已绑定会话与额度提示，说明改为「优先级数值越小越先接单…」，提交点说明为「已观测到原生模型启动」。
+  - 调度入口与 Claude Code 一致，使用卡片「调度优先级」、概览「调度详情」及工作区「调度」页签。`SchedulingDetails` 传 `:antigravity`，分数依据负载、健康与首输出延迟。说明普通生成跳过对应组额度耗尽的账号。提交点为「已观测到原生模型启动」。
   - 反重力配置分区新增 `Checkbox`「GIF 抽帧兼容」（`agy_gif_frames_enabled`）与「使用 AGY 原生安全开关」（`agy_disable_safety_filtering`），默认值、编辑回填、`agyFormKeys` 与保存载荷同步。
 - `ExecutionNodeBadge` 统一为 `i-server` 图标加单行节点名称的 `/nodes` 链接。账号页并入代理与环境信息栏，环境卡片并入标题下的账号信息栏。节点 key、类型与观察说明放入提示框，异常图标保留提醒。历史请求沿自身 `execution_location` 展示；本机缺名称时显示“默认本机”，其它节点缺名称时使用原节点 key；缺节点时保留未观测或无执行尝试。
 - 反重力账号卡片和账号概览按网关账号 ID 读取 `/runtime/api/agy-accounts/nodes` 的持久归属。读取失败时保留已观察的节点和「归属待刷新」，还未取得归属时显示未观测状态。节点管理通过 `/runtime/api/agy-accounts/{account_id}/node` 核对分配版本，由原迁移入口跟踪进度。Claude Code 账号沿任务账号绑定及缓存观察展示。

@@ -439,7 +439,8 @@ class AgyAuthManager:
                 if path.exists():
                     document = native_document(self._read(path))
                     self._stop(state)
-                    verified = self.verify(document, state['proxy_url'])
+                    # 授权成功以同线路的已认证身份为准，目录由账号管理流程另行读取。
+                    verified = self.verify(document, state['proxy_url'], identity_only=True)
                     # 对账读取同一份核验回执，避免依赖重启后丢失的网关会话。
                     result = {'document': document, **verified, 'proxy_url': state['proxy_url']}
                     atomic_json(folder / 'result.json', result)
@@ -448,6 +449,27 @@ class AgyAuthManager:
                     return result
                 time.sleep(.1)
             raise ValueError('AGY 原生认证仍待完成，请查询原会话')
+
+    def _model_names(self, access: dict, proxy_url: str) -> list[str]:
+        """在独立受限容器内读取已认证凭据可见的 CLI 模型名。"""
+        from docker.errors import APIError
+        from requests.exceptions import RequestException
+
+        identity = uuid.uuid4().hex
+        folder = self._folder(identity)
+        folder.mkdir(mode=0o700)
+        state = {'kind': 'verification', 'operation_id': identity, 'created_at': time.time(), 'proxy_url': proxy_url}
+        try:
+            container = self._launch(folder, state, interactive=False, document=access, native_args=['models'])
+            if container.wait(timeout=25).get('StatusCode') != 0:
+                return []
+            output = container.logs()[:1048576].decode(errors='replace')
+            return sorted(set(re.findall(r'\b(?:gemini|claude|gpt)-[A-Za-z0-9_.-]+', output)))
+        except (APIError, RequestException, TimeoutError):
+            return []
+        finally:
+            self._stop(state)
+            shutil.rmtree(folder)
 
     def verify(self, document: dict, proxy_url: str, *, include_quota: bool = False, identity_only: bool = False) -> dict:
         """使用 AT-only 原生进程读取账号状态。@param document 原生凭据。@param proxy_url 固定代理。@param include_quota 同时读取平台额度。@param identity_only 只核验认证身份。@return 真实身份及所请求的观测。"""
@@ -510,44 +532,50 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
                 raise ValueError('AGY 已认证身份缺失')
             if identity_only:
                 return {'email_address': email.strip()}
-            model_code = 'import subprocess,sys; r=subprocess.run([sys.argv[1],"models"],capture_output=True,timeout=25); sys.stdout.buffer.write((r.stdout+bytes([10])+r.stderr)[:1048576]); sys.exit(r.returncode)'
-            models = container.exec_run(['python3', '-c', model_code, BINARY], user='1001:1001')
-            if models.exit_code != 0:
-                raise ValueError('AGY 原生模型目录读取失败')
-            names = sorted(set(re.findall(r'\b(?:gemini|claude|gpt)-[A-Za-z0-9_.-]+', models.output.decode(errors='replace'))))
-            # CLI名称和原生枚举分别观测，运行层只使用两者已核对的交集。
+            from docker.errors import APIError
+            from requests.exceptions import RequestException
+
             methods = ['GetAvailableModels', 'RetrieveUserQuotaSummary'] if include_quota else ['GetAvailableModels']
-            catalog = container.exec_run([*rpc, '{"forceRefresh":true}' if include_quota else '{}', *methods],
-                user='1001:1001')
-            mapping = {}
-            media_inputs = {}
             responses = {}
-            if catalog.exit_code == 0:
-                try:
-                    from agy_runtime.models import decode_catalog, decode_media_support
-                    responses = json.loads(catalog.output)
-                    raw_catalog = responses.get('GetAvailableModels')
-                    observed = decode_catalog(raw_catalog)
-                    mapping = {name: observed[name] for name in names if name in observed}
-                    media_inputs = decode_media_support(raw_catalog, mapping)
-                except (ValueError, TypeError, KeyError):
-                    # 身份核验仍独立成立；未知模型映射保持未就绪，不猜测枚举发送业务。
-                    mapping = {}
-            verified = {'email_address': email.strip(), 'capabilities': {'source': 'agy:1.5.9:native',
-                'observed_at_ms': observed_at_ms, 'models': names,
-                'model_mappings': mapping, 'model_mapping_status': 'observed' if mapping else 'unavailable',
-                'media_inputs': media_inputs, 'png_inputs': {name: formats['image/png']
-                    for name, formats in media_inputs.items() if 'image/png' in formats},
-                'provider': {key: status[key] for key in ('planStatus', 'userTier') if key in status}}}
-            if include_quota:
-                from agy_runtime.models import decode_quota
-                verified['platform_quota'] = decode_quota(responses.get('RetrieveUserQuotaSummary'),
-                    responses.get('GetAvailableModels'), status, observed_at_ms)
-            return verified
+            try:
+                catalog = container.exec_run([*rpc, '{"forceRefresh":true}' if include_quota else '{}', *methods],
+                    user='1001:1001')
+                if catalog.exit_code == 0:
+                    decoded = json.loads(catalog.output)
+                    if isinstance(decoded, dict):
+                        responses = decoded
+            except (APIError, RequestException, TimeoutError, ValueError):
+                # 账号身份已核验。暂时无法读取目录和额度时保留观测缺口。
+                pass
         finally:
             self._stop(state)
-            state['phase'] = 'stopped'
             shutil.rmtree(folder)
+
+        # 状态服务先退出，避免两份 CLI 争用同一容器的内存。发送模型仍需目录交叉确认。
+        names = self._model_names(access, proxy_url)
+        from agy_runtime.models import decode_catalog, decode_media_support, decode_quota
+
+        mapping = {}
+        media_inputs = {}
+        raw_catalog = responses.get('GetAvailableModels')
+        if names and raw_catalog is not None:
+            try:
+                observed = decode_catalog(raw_catalog)
+                mapping = {name: observed[name] for name in names if name in observed}
+                media_inputs = decode_media_support(raw_catalog, mapping)
+            except (ValueError, TypeError, KeyError):
+                # 缺失的枚举不能用模型名猜测，身份和额度仍采用各自已观测的数据。
+                mapping = {}
+        verified = {'email_address': email.strip(), 'capabilities': {'source': 'agy:1.5.9:native',
+            'observed_at_ms': observed_at_ms, 'models': names,
+            'model_mappings': mapping, 'model_mapping_status': 'observed' if mapping else 'unavailable',
+            'media_inputs': media_inputs, 'png_inputs': {name: formats['image/png']
+                for name, formats in media_inputs.items() if 'image/png' in formats},
+            'provider': {key: status[key] for key in ('planStatus', 'userTier') if key in status}}}
+        if include_quota:
+            verified['platform_quota'] = decode_quota(responses.get('RetrieveUserQuotaSummary'),
+                responses.get('GetAvailableModels'), status, observed_at_ms)
+        return verified
 
     def refresh(self, identity: str, account_id: int, generation: int, document: dict, proxy_url: str) -> dict:
         """在同账号锁内执行一次原生刷新并保存回执。@param identity 操作ID。@param account_id 账号。@param generation 原代次。@param document 权威凭据。@param proxy_url 代理。@return 私有刷新结果。"""
@@ -754,7 +782,7 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
                 document = self._refresh_document(folder) if (folder / 'home' / TOKEN_PATH).exists() else native_document(self._read(folder / 'input.json'))
             else:
                 document = self._refresh_document(folder) if state['kind'] == 'refresh' else native_document(self._read(folder / 'home' / TOKEN_PATH))
-            verified = self.verify(document, state['proxy_url'])
+            verified = self.verify(document, state['proxy_url'], identity_only=state['kind'] == 'authorization')
             outcome = {'document': document, **verified, 'proxy_url': state['proxy_url'], 'account_id': account_id,
                 'generation': generation, 'operation_id': identity}
             atomic_json(folder / 'result.json', outcome)
