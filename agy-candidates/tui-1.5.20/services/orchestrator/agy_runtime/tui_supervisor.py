@@ -326,13 +326,16 @@ class TuiSupervisor:
             raise InputError('agy_tui_operation_unsupported')
         projection = raw.get('tui_projection', False)
         followup = raw.get('tui_tool_followup', False)
-        if type(projection) is not bool or type(followup) is not bool:
+        verified_history = raw.get('tui_tool_history_verified', False)
+        if (type(projection) is not bool or type(followup) is not bool
+                or type(verified_history) is not bool or verified_history and not followup):
             raise InputError('agy_tui_projection_invalid')
         value = validate_submission({key: item for key, item in raw.items()
             if key not in ('client_session', 'tui_projection', 'messages_history', 'previous_tool_attempt',
-                           'previous_tool_revision', 'tui_tool_followup')}, self.config)
+                           'previous_tool_revision', 'tui_tool_followup', 'tui_tool_history_verified')}, self.config)
         value['messages_history'] = raw.get('messages_history') is True
         value['tui_projection'] = projection
+        value['history_prompt_key'] = verified_history
         body = value['body']
         original = raw.get('previous_tool_attempt')
         expected_revision = raw.get('previous_tool_revision')
@@ -393,7 +396,8 @@ class TuiSupervisor:
                 raise InputError('agy_tui_session_invalid')
             identity = [value[key] for key in ('account_id', 'environment_id', 'environment_generation', 'api_token_id')]
             scope = hashlib.sha256(json.dumps([*identity, session]).encode()).hexdigest()
-            if cold_receipt:
+            if cold_receipt or verified_history:
+                # 新轮用完整历史定位，避免两次独立的「继续」共用旧文字的待核对回执。
                 value['prompt_sha256'] = _history_key(body['contents'])
             elif prompt is not None:
                 # 无图旧回执继续按原文命中。同一图注或纯附件说明的不同图片使用各自的取消回执。
@@ -403,6 +407,8 @@ class TuiSupervisor:
         auxiliary = _messages_auxiliary(value, prompt, unbound=scope is None)
         value['allow_empty_suggestion'] = auxiliary == 'suggestion'
         checkpoint_scope = None if auxiliary else scope
+        if followup and (not checkpoint_scope or not value['messages_history'] or cold_receipt or not history):
+            raise InputError('agy_tui_history_mismatch', field='/body/contents')
         snapshot = value['credential_snapshot']
         generation = snapshot['credential_generation']
         token = hashlib.sha256(snapshot['access_token'].encode()).digest()
@@ -418,16 +424,21 @@ class TuiSupervisor:
                 raise InputError('stale_credential_generation')
             if checkpoint_scope in self.attached:
                 raise InputError('agy_tui_session_busy')
-            chosen = self._choose(checkpoint_scope, value['model'], value.get('prompt_sha256'))
+            chosen = self._choose(checkpoint_scope, value, history, verified_history=verified_history)
             previous = chosen[0] or {}
+            uncertain_attempt = previous.pop('uncertain_attempt', None)
+            cold_followup = verified_history and (chosen[0] is None or uncertain_attempt is not None)
             parked = previous.get('parked_tool')
             if followup:
-                # 旧网关可能只记了失败。已关闭且摘要相同的原会话历史才可触发独立追问。
-                if not checkpoint_scope or not value['messages_history'] or cold_receipt or not history:
-                    raise InputError('agy_tui_history_mismatch', field='/body/contents')
-                if previous.get('phase') != 'empty' or not previous.get('stop_history_key'):
+                history_key = _history_key(history)
+                if cold_followup:
+                    # 本机缺少可接续档案时，才使用网关按持久回执核验过的完整结果。
+                    previous.update(phase='empty', model=value['model'], kernel=chosen[1],
+                                    workspace=uuid4().hex, stop_history_key=history_key, history_prompt_key=True)
+                    chosen = (previous, *chosen[1:])
+                elif previous.get('phase') != 'empty' or not previous.get('stop_history_key'):
                     raise InputError('agy_tui_history_unverified', field='/body/contents')
-                if _history_key(history) != previous['stop_history_key']:
+                elif history_key != previous['stop_history_key']:
                     raise InputError('agy_tui_history_mismatch', field='/body/contents')
             if cold_receipt and not parked:
                 # 已送达的工具结果只能从同一历史快照导入。核对后直接触发模型续答。
@@ -470,7 +481,7 @@ class TuiSupervisor:
                 value['mcp_upgrade'] = inherit_mcp is False
             value['previous_inherit_mcp'] = inherit_mcp
             # 能力升级会创建新的原生 Agent。本轮使用已核对的当前设置，旧 Agent 摘要只约束恢复。
-            pinned_prompt = (not value['mcp_upgrade']
+            pinned_prompt = (not cold_followup and not value['mcp_upgrade']
                              and (previous.get('phase') == 'ready' or 'stop_history_key' in previous or parked))
             mode = value['system_prompt_policy'].get('progress_prompt')
             if auxiliary and mode is not None:
@@ -505,6 +516,11 @@ class TuiSupervisor:
                         {'text': prompt + '\n\n' + value['reminder']}]}]}, contents_offset=len(body['contents']) - 1)
                 applied_reminder = value['reminder_sha256']
             value['applied_reminder'] = applied_reminder
+            if cold_followup:
+                previous.update(agent_system_sha256=value['agent_system_sha256'],
+                                effective_progress_prompt=value['effective_progress_prompt'])
+                value['cold_followup'] = True
+                value['uncertain_attempt'] = uncertain_attempt
             self.credential_generation, self.credential_identity = generation, token
             if value['tool_definitions'] and not callable(getattr(chosen[3], 'tool_definitions', None)):
                 raise InputError('agy_tui_caller_tools_unsupported:/body/tools')
@@ -622,9 +638,11 @@ class TuiSupervisor:
                 self.controls.pop(request_id, None)
                 self.condition.notify_all()
 
-    def _choose(self, scope, model, prompt_sha256):
+    def _choose(self, scope, value, history, *, verified_history=False):
         previous = None
         required_actor = None
+        model = value['model']
+        prompt_sha256 = value.get('prompt_sha256')
         if scope:
             folder = self.sessions / scope
             try:
@@ -635,23 +653,49 @@ class TuiSupervisor:
                 raise InputError('agy_tui_session_uncertain') from None
             legacy_pending = previous == {'phase': 'active', 'model': model}
             if previous is not None and not legacy_pending:
+                workspace = previous.get('workspace')
+                if workspace is not None and (
+                        not isinstance(workspace, str) or not WORKSPACE_KEY.fullmatch(workspace)):
+                    raise InputError('agy_tui_session_uncertain')
                 if previous.get('phase') == 'active':
                     required_actor = self.idle.get(scope)
                     if (not required_actor or not required_actor.interruption
                             or required_actor.interruption.active != previous or not required_actor.actor.alive()):
-                        raise InputError('agy_tui_session_uncertain')
-                    # 仅内存中的原进程可使用此检查点。磁盘上的 active 继续阻止冷启动。
-                    previous = required_actor.interruption.checkpoint
+                        old_prompt = previous.get('prompt_sha256')
+                        if (not verified_history or (required_actor and required_actor.actor.alive())
+                                or not isinstance(old_prompt, str) or not SESSION_KEY.fullmatch(old_prompt)
+                                or old_prompt == prompt_sha256 or not isinstance(previous.get('request_id'), str)):
+                            raise InputError('agy_tui_session_uncertain')
+                        # 原作业的写入状态仍待核对，新问题只能使用独立的工作区。
+                        previous = {'phase': 'empty', 'model': previous.get('model'),
+                                    'kernel': previous.get('kernel', BUILTIN), 'uncertain_attempt': previous}
+                        required_actor = None
+                    else:
+                        previous = required_actor.interruption.checkpoint
                 workspace = previous.get('workspace')
                 if (previous.get('phase') not in ('ready', 'empty')
                         or workspace is not None and (not isinstance(workspace, str) or not WORKSPACE_KEY.fullmatch(workspace))):
                     raise InputError('agy_tui_session_uncertain')
                 if previous.get('model') != model:
                     raise InputError('agy_tui_session_model_changed')
+            keys = [prompt_sha256]
+            if (not verified_history and previous and previous.get('history_prompt_key') is True
+                    and value['messages_history']):
+                full_key = _history_key(value['body']['contents'])
+                known_history = previous.get('history_key') or previous.get('stop_history_key')
+                if history and known_history and _history_key(history) == known_history:
+                    # 只有衔接当前检查点的完整历史能区分字面相同的新问题。
+                    keys = [full_key]
+                    value['prompt_sha256'] = full_key
+                else:
+                    # 缺少当前前缀的请求仍受旧版短指令回执保护。
+                    keys.append(full_key)
+                value['history_prompt_key'] = True
             for name, code in (('cancelled', 'agy_tui_turn_cancelled'), ('unresolved', 'agy_tui_session_uncertain')):
-                receipt = folder / name / (prompt_sha256 + '.json')
-                if receipt.exists() or receipt.is_symlink():
-                    raise InputError(code)
+                for key in keys:
+                    receipt = folder / name / (key + '.json')
+                    if receipt.exists() or receipt.is_symlink():
+                        raise InputError(code)
             if legacy_pending:
                 if scope in self.idle:
                     raise InputError('agy_tui_session_uncertain')
@@ -756,10 +800,19 @@ class TuiSupervisor:
             accept_policy()
 
         if scoped:
+            if pending := value.get('uncertain_attempt'):
+                marker = private_dir(folder / 'unresolved') / (pending['prompt_sha256'] + '.json')
+                # 先保留原防重依据。任一步中断时，原问题都无法再从磁盘状态重新提交。
+                try:
+                    atomic_text(marker, json.dumps(pending), replace=False)
+                except FileExistsError:
+                    pass
             # 未确认的原轮进入对账状态，防止崩溃后把同一用户轮再次投给模型。
             checkpoint = {'session': ready['session'], 'step': ready['step']} if ready else {}
             active_state = {'phase': 'active', 'model': value['model'], 'kernel': kernel, **checkpoint,
                 'workspace': workspace, 'request_id': value['request_id'], 'prompt_sha256': value['prompt_sha256']}
+            if value['history_prompt_key']:
+                active_state['history_prompt_key'] = True
             atomic_json(state, active_state)
         def tool_projection(current):
             # 停止词可能压住正文及后续工具。只有能按原序立即展示时才开始工具块。
@@ -824,6 +877,8 @@ class TuiSupervisor:
                 checkpoint = {'model':value['model'], 'kernel':kernel, 'visible_history':public,
                               'agent_system_sha256':value['agent_system_sha256'], 'reminder_sha256':value['applied_reminder'],
                               'effective_progress_prompt': value['effective_progress_prompt']}
+                if value['history_prompt_key']:
+                    checkpoint['history_prompt_key'] = True
                 if hits:
                     if actor:
                         actor.close()
@@ -860,7 +915,8 @@ class TuiSupervisor:
             atomic_json(state, {'phase': 'empty', 'model': value['model'], 'kernel': kernel,
                 'workspace': uuid4().hex, 'parked_tool': parked.args[0],
                 'agent_system_sha256': value['agent_system_sha256'], 'reminder_sha256': value['applied_reminder'],
-                'effective_progress_prompt': value['effective_progress_prompt']})
+                'effective_progress_prompt': value['effective_progress_prompt'],
+                **({'history_prompt_key': True} if value['history_prompt_key'] else {})})
             raise
         except Exception as error:
             if (scoped and ready and current is value and not waiting_tools and may_have_submitted and cancelled.is_set()
@@ -907,6 +963,8 @@ class TuiSupervisor:
                     'agent_system_sha256': prompt_state.get('agent_system_sha256'),
                     'effective_progress_prompt': prompt_state.get('effective_progress_prompt'),
                     'reminder_sha256': prior.get('reminder_sha256')}
+                if value['history_prompt_key']:
+                    checkpoint['history_prompt_key'] = True
                 deadline_exceeded = isinstance(error, InputError) and str(error) == 'request_deadline_exceeded'
                 recoverable = (current is not value and current.get('tool_results_delivered')
                                and (cancelled.is_set() or deadline_exceeded))
@@ -1175,6 +1233,7 @@ class TuiSupervisor:
                     return
                 retained = self.idle.get(scope)
                 reusable = (retained and not mcp_upgrade and retained.revision == revision and retained.generation == generation
+                            and not value.get('cold_followup')
                             and retained.expires_at > time.time_ns() // 1_000_000 and retained.actor.alive()
                             and (getattr(retained.actor, 'tools', None) or []) == value['tool_definitions'])
                 if required_actor and (retained is not required_actor or not reusable):
@@ -1327,7 +1386,7 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     owner = TuiSupervisor(read_private(args.config))
-    owner.emit('supervisor_ready', tui_tool_handoff=True)
+    owner.emit('supervisor_ready', tui_tool_handoff=True, tui_tool_history_recovery=True)
     try:
         while line := sys.stdin.buffer.readline(SUPERVISOR_COMMAND_LIMIT + 1):
             value = {}

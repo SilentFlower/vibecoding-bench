@@ -129,6 +129,7 @@ struct GenerationInput {
     messages_tier: Option<&'static str>,
     search: Option<SearchRequest>,
     auxiliary: MessagesAuxiliary,
+    user_followup: bool,
 }
 
 /// 完成账号、凭据与发送器准备的生成请求。
@@ -316,6 +317,14 @@ impl ContinuationClaim {
 
     fn tui_tool_followup(&self) -> bool {
         self.history_only && self.fresh_batch.as_ref().is_some_and(|key| key.followup)
+    }
+
+    fn tui_tool_history_verified(&self) -> bool {
+        self.history_only
+            && self
+                .fresh_batch
+                .as_ref()
+                .is_some_and(|key| key.verified_history)
     }
 
     async fn finish_success(&mut self) {
@@ -1472,6 +1481,7 @@ impl GeminiService {
         body: &Value,
         explicit_session: Option<&str>,
         protocol: ResponseProtocol,
+        user_followup: bool,
         request_id: &str,
         deadline: Instant,
         cutover: Option<InferenceCutover>,
@@ -1558,30 +1568,33 @@ impl GeminiService {
                 && has_followup_after_results(batch.contents)
                 && batch.pair(&batch.calls).is_some()
                 && batch.matches_signatures(&entry.signatures)
-                && (entry.scope.starts_with(TUI_PARKED_SCOPE)
-                    || entry.body == batch.results_body_key(token.id, model, body)?)
             {
-                if entry.phase == "sending" {
-                    return Err(continuation_terminal(entry, "原尝试仍在生成或收口"));
+                let original_results =
+                    entry.body == batch.results_body_key(token.id, model, body)?;
+                if original_results || entry.scope.starts_with(TUI_PARKED_SCOPE) {
+                    // 待核对的旧轮继续受原回执保护。只有已核验历史和真实新增输入可领取新回执。
+                    let verified_history = original_results && user_followup;
+                    if entry.phase == "sending" && !verified_history {
+                        return Err(continuation_terminal(entry, "原尝试仍在生成或收口"));
+                    }
+                    let next = key.followup(&body_key, verified_history);
+                    let receipt = self.receipts.find(&next).await?.unwrap_or_else(|| {
+                        Receipt::new(
+                            &next,
+                            entry.account,
+                            entry.scope.clone(),
+                            None,
+                            entry.signatures.clone(),
+                        )
+                    });
+                    if receipt.account != entry.account
+                        || receipt.token != entry.token
+                        || receipt.scope != entry.scope
+                    {
+                        return Err(mismatch());
+                    }
+                    return Ok(Some(Continuation::History(next, body_key, Some(receipt))));
                 }
-                // 停放续轮的正文摘要可能含旧的追加文字。发送端按已退出检查点核对工具历史。
-                let next = key.followup(&body_key);
-                let receipt = self.receipts.find(&next).await?.unwrap_or_else(|| {
-                    Receipt::new(
-                        &next,
-                        entry.account,
-                        entry.scope.clone(),
-                        None,
-                        entry.signatures.clone(),
-                    )
-                });
-                if receipt.account != entry.account
-                    || receipt.token != entry.token
-                    || receipt.scope != entry.scope
-                {
-                    return Err(mismatch());
-                }
-                return Ok(Some(Continuation::History(next, body_key, Some(receipt))));
             }
             validate_receipt(entry)?;
         }
@@ -2007,6 +2020,7 @@ async fn generate_inner(
             messages_tier: None,
             search: None,
             auxiliary: MessagesAuxiliary::None,
+            user_followup: false,
         },
     )
     .await
@@ -2040,6 +2054,7 @@ pub(super) async fn generate_messages(
                     body: Value::Null,
                     summary: None,
                     system_context: Vec::new(),
+                    user_followup: false,
                 },
                 None,
             )
@@ -2053,6 +2068,7 @@ pub(super) async fn generate_messages(
             mut body,
             summary,
             system_context,
+            user_followup,
         } = converted;
         if compaction && let Some(fields) = body.as_object_mut() {
             // 压缩读取已有工具记录生成正文。只读历史读页仍可以由候选自行声明。
@@ -2096,6 +2112,7 @@ pub(super) async fn generate_messages(
                 messages_tier,
                 search,
                 auxiliary: input.auxiliary,
+                user_followup: user_followup && input.auxiliary == MessagesAuxiliary::None,
             },
         )
         .await
@@ -2140,6 +2157,7 @@ async fn execute(
         messages_tier,
         search,
         auxiliary,
+        user_followup,
     } = input;
     let compaction = auxiliary == MessagesAuxiliary::Compaction;
     let ingress_headers = headers
@@ -2203,6 +2221,7 @@ async fn execute(
                 &body,
                 explicit_session,
                 protocol,
+                user_followup,
                 &http_request_id,
                 deadline,
                 cutover.clone(),
@@ -2458,6 +2477,7 @@ async fn execute(
                                 &body,
                                 explicit_session,
                                 protocol,
+                                user_followup,
                                 &http_request_id,
                                 deadline,
                                 cutover.clone(),
@@ -2536,7 +2556,7 @@ async fn execute(
                     &request_id, token.id, snapshot, &model.resolved, native_model,
                     json!({"query":search.query,"previous_request_id":previous}),
                     AgySystemPromptPolicy::default(), deadline, false, false, false, false,
-                    AgyOperation::Search, None, None, false, false, false,
+                    AgyOperation::Search, None, None, false, false, false, false,
                 ).await.ok()?;
                 websearch::read_receipt(upstream, &request_id, current.id, deadline).await
             } => result,
@@ -2704,6 +2724,7 @@ async fn execute(
                     previous_tool,
                     streaming, matches!(protocol, ResponseProtocol::Messages),
                     claim.as_ref().is_some_and(ContinuationClaim::tui_tool_followup),
+                    claim.as_ref().is_some_and(ContinuationClaim::tui_tool_history_verified),
                 ) => upstream,
             };
             let upstream = match upstream {
@@ -3923,7 +3944,7 @@ async fn history_preparation_does_not_bind_the_database_or_lose_the_original_rep
 /// 核对旧终态后的追问与原样重试分别持有独立回执。@return 无。
 #[cfg(test)]
 #[tokio::test]
-async fn tui_failed_tool_receipt_admits_only_a_scoped_followup_with_the_original_results() {
+async fn tui_uncertain_tool_receipt_admits_only_a_scoped_followup_with_the_original_results() {
     use chrono::Utc;
     use sqlx::any::{AnyPoolOptions, install_default_drivers};
 
@@ -3981,7 +4002,7 @@ async fn tui_failed_tool_receipt_admits_only_a_scoped_followup_with_the_original
         .unwrap()
         .push(json!({"text":"根据结果追问"}));
     let deadline = Instant::now() + Duration::from_secs(10);
-    let read = async |token: &ApiToken, body: &Value, session: &str| {
+    let read = async |token: &ApiToken, body: &Value, session: &str, user_followup| {
         service
             .continuation(
                 token,
@@ -3989,20 +4010,37 @@ async fn tui_failed_tool_receipt_admits_only_a_scoped_followup_with_the_original
                 body,
                 Some(session),
                 ResponseProtocol::Messages,
+                user_followup,
                 "new-root",
                 deadline,
                 None,
             )
             .await
     };
-    assert!(matches!(read(&token, &original, "fixture").await,
+    assert!(matches!(read(&token, &original, "fixture", false).await,
+        Err(AppError::AgyToolContinuationTerminal { request_id, .. }) if request_id == failed.attempt));
+    assert!(
+        service
+            .receipts
+            .transition(&key.exact, &failed.attempt, "failed", "sending")
+            .await
+            .unwrap()
+    );
+    assert!(matches!(read(&token, &continued, "fixture", false).await,
+        Err(AppError::AgyToolContinuationTerminal { request_id, .. }) if request_id == failed.attempt));
+    let mut rewrite = original.clone();
+    rewrite["contents"][2]["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"text":CUT_OFF_REWRITE}));
+    assert!(matches!(read(&token, &rewrite, "fixture", false).await,
         Err(AppError::AgyToolContinuationTerminal { request_id, .. }) if request_id == failed.attempt));
     let mut changed = continued.clone();
     changed["contents"][2]["parts"][1]["functionResponse"]["response"]["result"] =
         json!("更换的内容");
     for (body, session) in [(&changed, "fixture"), (&continued, "foreign")] {
         assert!(matches!(
-            read(&token, body, session).await,
+            read(&token, body, session, true).await,
             Err(AppError::AgyInput {
                 reason: "AGY_TOOL_RESULT_MISMATCH",
                 ..
@@ -4010,9 +4048,9 @@ async fn tui_failed_tool_receipt_admits_only_a_scoped_followup_with_the_original
         ));
     }
     let Some(Continuation::History(next, body_key, receipt)) =
-        read(&token, &continued, "fixture").await.unwrap()
+        read(&token, &continued, "fixture", true).await.unwrap()
     else {
-        panic!("已结束同批次应允许独立追问")
+        panic!("已核对同批次应允许独立追问")
     };
     assert!(next.followup && next.exact != key.exact);
     let prepare = |request| {
@@ -4037,6 +4075,7 @@ async fn tui_failed_tool_receipt_admits_only_a_scoped_followup_with_the_original
         panic!("独立追问取得一次发送权")
     };
     assert!(claim.tui_tool_followup());
+    assert!(claim.tui_tool_history_verified());
     assert!(matches!(prepare("duplicate"), Continuation::Replay(_)));
     claim
         .begin_submission("native-followup", deadline)
@@ -4044,7 +4083,14 @@ async fn tui_failed_tool_receipt_admits_only_a_scoped_followup_with_the_original
         .unwrap();
     assert_eq!(
         service.receipts.find(&key).await.unwrap().unwrap().phase,
-        "failed"
+        "sending"
+    );
+    assert!(
+        service
+            .receipts
+            .transition(&key.exact, &failed.attempt, "sending", "failed")
+            .await
+            .unwrap()
     );
     assert_eq!(
         service.receipts.find(&next).await.unwrap().unwrap().phase,
@@ -4220,6 +4266,9 @@ async fn drive(
     let guarded_followup = claim
         .as_ref()
         .is_some_and(|claim| claim.tui_tool_followup());
+    let verified_followup = claim
+        .as_ref()
+        .is_some_and(|claim| claim.tui_tool_history_verified());
     let resend_generation = async |id: &str,
                                    credentials: &AgyAccessSnapshot,
                                    policy: &AgySystemPromptPolicy,
@@ -4263,6 +4312,7 @@ async fn drive(
                 streaming,
                 matches!(protocol, ResponseProtocol::Messages),
                 guarded_followup,
+                verified_followup,
             )
             .await?;
         if let Some(observer) = attempt.as_mut() {
@@ -4406,6 +4456,7 @@ async fn drive(
             unsent_rejection = !registered && (rejected_before_registration(&event, location.as_ref())
                 || guarded_followup && trusted_tui && matches!(event["code"].as_str(), Some(
                     "agy_tui_history_mismatch" | "agy_tui_history_unverified" | "agy_tui_session_busy"
+                    | "agy_tui_session_uncertain"
                 )));
             if capture_requested
                 && !registered

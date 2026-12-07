@@ -333,6 +333,7 @@ const ERROR_HEADER: &str = "x-v3-transport-error";
 const AGY_TUI_PREVIOUS_HEADER: &str = "x-v3-agy-tui-previous-attempt";
 const AGY_TUI_REVISION_HEADER: &str = "x-v3-agy-tui-previous-revision";
 const AGY_TUI_SESSION_HEADER: &str = "x-v3-agy-tui-session";
+const AGY_TUI_TOOL_HISTORY_VERIFIED_HEADER: &str = "x-v3-agy-tui-tool-history-verified";
 const AGY_MESSAGES_HISTORY_HEADER: &str = "x-v3-agy-messages-history";
 const AGY_TUI_PROJECTION_HEADER: &str = "x-v3-agy-tui-projection";
 const AGY_NATIVE_DEFAULTS_HEADER: &str = "x-v3-agy-native-defaults";
@@ -930,7 +931,7 @@ impl PreparedTransport {
         }
         Ok(())
     }
-    /// 在既有受信绑定中提交AGY请求。@param request_id 公共请求身份。@param api_token_id 调用方。@param snapshot AT-only快照。@param model 公开模型。@param native_model 观测枚举。@param body 操作正文。@param system_prompt_policy 本HTTP冻结的账号策略。@param deadline 原单调截止。@param capture 采集策略。@param full_egress 保存完整脱敏出站正文。@param gif_frames 冻结的 GIF 策略。@param disable_safety_filtering 冻结的原生安全策略。@param operation 目标操作。@param session 私有调用方会话键。@param previous_tool_attempt 已核验的原工具尝试。@param streaming 公开入口是否为 SSE。@param messages_history 是否为 Messages 历史。@param tui_tool_followup 是否必须核对已关闭的 V2 工具历史。@return 持续到原生作业收口的私有事件流。
+    /// 在既有受信绑定中提交AGY请求。@param request_id 公共请求身份。@param api_token_id 调用方。@param snapshot AT-only快照。@param model 公开模型。@param native_model 观测枚举。@param body 操作正文。@param system_prompt_policy 本HTTP冻结的账号策略。@param deadline 原单调截止。@param capture 采集策略。@param full_egress 保存完整脱敏出站正文。@param gif_frames 冻结的 GIF 策略。@param disable_safety_filtering 冻结的原生安全策略。@param operation 目标操作。@param session 私有调用方会话键。@param previous_tool_attempt 已核验的原工具尝试。@param streaming 公开入口是否为 SSE。@param messages_history 是否为 Messages 历史。@param tui_tool_followup 是否为 V2 独立追问。@param tui_tool_history_verified 旧工具结果是否已与持久回执核对。@return 持续到原生作业收口的私有事件流。
     pub(super) async fn send_agy(
         &self,
         request_id: &str,
@@ -951,6 +952,7 @@ impl PreparedTransport {
         streaming: bool,
         messages_history: bool,
         tui_tool_followup: bool,
+        tui_tool_history_verified: bool,
     ) -> Result<reqwest::Response, AppError> {
         if system_prompt_policy.use_native_defaults && body.get("systemInstruction").is_some() {
             return Err(AppError::Internal("AGY 默认系统段投影不完整".into()));
@@ -994,6 +996,7 @@ impl PreparedTransport {
             full_egress: false,
             messages_history: false,
             tui_tool_followup,
+            tui_tool_history_verified: false,
             gif_frames,
             disable_safety_filtering,
         };
@@ -1006,6 +1009,9 @@ impl PreparedTransport {
         }
         if messages_history {
             request = request.header(AGY_MESSAGES_HISTORY_HEADER, "1");
+        }
+        if tui_tool_history_verified {
+            request = request.header(AGY_TUI_TOOL_HISTORY_VERIFIED_HEADER, "1");
         }
         if streaming {
             request = request.header(AGY_TUI_PROJECTION_HEADER, "1");
@@ -4805,10 +4811,14 @@ async fn agy_operation(
         submission.messages_history = tui_generation
             && headers.get(AGY_MESSAGES_HISTORY_HEADER).is_some_and(|value| value == "1")
             && Path::new(&native.module_root).join("agy_runtime/tui_messages_history.py").is_file();
-        if submission.tui_tool_followup
-            && (!submission.messages_history
-                || session.is_none()
-                || previous_tool_attempt.is_some())
+        submission.tui_tool_history_verified = headers
+            .get(AGY_TUI_TOOL_HISTORY_VERIFIED_HEADER)
+            .is_some_and(|value| value == "1");
+        if submission.tui_tool_history_verified && !submission.tui_tool_followup
+            || submission.tui_tool_followup
+                && (!submission.messages_history
+                    || session.is_none()
+                    || previous_tool_attempt.is_some())
         {
             return Err(AppError::BadRequest(
                 "AGY 独立追问需要原 V2 会话历史".into(),

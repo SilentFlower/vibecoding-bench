@@ -19,6 +19,7 @@ pub(super) struct BatchKey {
     prefix: String,
     pub(super) shape: String,
     pub(super) followup: bool,
+    pub(super) verified_history: bool,
 }
 
 impl BatchKey {
@@ -49,11 +50,12 @@ impl BatchKey {
             prefix: by_prefix,
             shape: digest(&arguments),
             followup: false,
+            verified_history: false,
         }
     }
 
-    /// 为同一已回填批次之后的新问题创建可重读身份。@param body 完整新正文摘要。@return 独立且无旧批次别名的键。
-    pub(super) fn followup(&self, body: &str) -> Self {
+    /// 为同一已回填批次之后的新问题创建可重读身份。@param body 完整新正文摘要。@param verified_history 原结果是否已按正文核对。@return 独立且无旧批次别名的键。
+    pub(super) fn followup(&self, body: &str, verified_history: bool) -> Self {
         let exact = digest(("tui_tool_followup", &self.exact, body));
         Self {
             prefix: exact.clone(),
@@ -62,6 +64,7 @@ impl BatchKey {
             calls: String::new(),
             shape: self.shape.clone(),
             followup: true,
+            verified_history,
         }
     }
 }

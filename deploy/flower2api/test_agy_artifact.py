@@ -1279,7 +1279,10 @@ class Actor(supervisor.interactive.Conversation):
     def __init__(self, image, folder, snapshot, proxy, model, previous, *, tools=None, history=None, system=''):
         self.home = folder
         self.tools = tools or []
-        self.history = history
+        self.history = history or (supervisor.tui_history.restore(folder, previous['client_history'])
+                                   if previous and previous.get('client_history') else None)
+        if history is not None:
+            history.save(folder)
         self.previous = previous
         self.system = system
         self.inherit_mcp = previous.get('inherit_mcp') if previous else bool(self.tools or history and history.reader)
@@ -1315,6 +1318,8 @@ class Actor(supervisor.interactive.Conversation):
             answer['calls'] = [{'id': 'native-call', 'name': 'Agent', 'args': {'prompt': '合成派工'}}]
         if prompt == '普通工具等待':
             answer['calls'] = [{'id': 'bash-call', 'name': 'Bash', 'args': {'command': 'printf synthetic'}}]
+        if prompt == '恢复后调用工具':
+            answer['calls'] = [{'id': 'recovery-read', 'name': 'Read', 'args': {'file_path': 'synthetic.txt'}}]
         if prompt == '子轮交接':
             answer['calls'] = [{'id': 'child-result', 'name': 'SubagentHandback', 'args': {'summary': '合成子轮结果'}}]
         return answer
@@ -1323,6 +1328,9 @@ class Actor(supervisor.interactive.Conversation):
         delivered.extend(results)
         on_delivered()
         options['diagnostic'].observe('native_model_step_ms')
+        if results[0]['id'] == 'recovery-read':
+            return {'session': str(UUID(int=len(actors))), 'worker_id': str(UUID(int=99)),
+                    'step': 2, 'text': '恢复后工具完成', 'usage': {}}
         cancelled.set()
         raise InputError('request_cancelled')
 
@@ -1702,6 +1710,64 @@ with tempfile.TemporaryDirectory() as folder:
                 raise AssertionError('可能已经提交的升级问题被再次投给模型')
             followup = submit(79, [*prefix, row('超时后提出新的问题')], **upgrade)
             assert settle(followup)[-1]['status'] == 'completed'
+
+            tool_deliveries = len(delivered)
+            pending_session = 'cd' * 32
+            identity = [binding[key] for key in ('account_id', 'environment_id', 'environment_generation')]
+            pending_scope = sha256(json.dumps([*identity, 3, pending_session]).encode()).hexdigest()
+            folder = supervisor.private_dir(owner.sessions / pending_scope)
+            old_prompt = sha256('继续'.encode()).hexdigest()
+            pending = {'phase': 'active', 'model': 'gemini-3.8-flash-low',
+                       'request_id': str(UUID(int=144)), 'prompt_sha256': old_prompt, 'workspace': 'c' * 32}
+            atomic_json(folder / 'session.json', pending)
+            recovery = {'session': pending_session, 'generation': 3, 'messages_history': True, 'tui_tool_followup': True}
+            try:
+                submit(145, continued, **recovery)
+            except InputError as error:
+                assert str(error) == 'agy_tui_session_uncertain'
+            else:
+                raise AssertionError('缺少受信旧结果证明的追问进入模型')
+            assert supervisor.read_private(folder / 'session.json') == pending
+            recovered = submit(146, continued, **recovery, tui_tool_history_verified=True)
+            assert settle(recovered)[-1]['status'] == 'completed' and prompts[-1][0] == '继续'
+            assert '合成工具结果' in ''.join(actors[-1].history.pages)
+            assert supervisor.read_private(folder / 'unresolved' / (old_prompt + '.json')) == pending
+            ready = supervisor.read_private(folder / 'session.json')
+            assert ready['phase'] == 'ready' and ready['workspace'] != pending['workspace']
+            assert len(delivered) == tool_deliveries
+            owner.close()
+            owner = supervisor.TuiSupervisor(config)
+            owner.pool.acquire.side_effect = lambda: os.open(os.devnull, os.O_RDONLY)
+            assert settle(submit(147, continued, **{**recovery, 'session': 'ab' * 32},
+                                 tui_tool_history_verified=True))[-1]['status'] == 'completed'
+
+            try:
+                submit(152, [row('继续')], session=pending_session, generation=3, messages_history=True)
+            except InputError as error:
+                assert str(error) == 'agy_tui_session_uncertain'
+            else:
+                raise AssertionError('恢复后的会话重新提交了待核对的旧问题')
+            public = [*continued, row('合成回复', 'model')]
+            repeated = [*public, row('继续')]
+            assert settle(submit(148, repeated, session=pending_session, generation=3,
+                                 messages_history=True))[-1]['status'] == 'completed'
+            read_tools = [{'functionDeclarations': [{'name': 'Read', 'parametersJsonSchema': {'type': 'object'}}]}]
+            read_input = [*repeated, row('合成回复', 'model'), row('恢复后调用工具')]
+            tool_waiting.clear()
+            read_round = submit(149, read_input, session=pending_session, generation=3,
+                                tools=read_tools, messages_history=True)
+            assert tool_waiting.wait(3)
+            read_call = {'id': 'recovery-read', 'name': 'Read', 'args': {'file_path': 'synthetic.txt'}}
+            read_result = {'id': 'recovery-read', 'name': 'Read', 'response': {'result': '新工具结果'}}
+            read_history = [*read_input, {'role': 'model', 'parts': [{'text': '合成回复'}, {'functionCall': read_call}]},
+                            {'role': 'user', 'parts': [{'functionResponse': read_result}]}]
+            owner.finish_tools({'request_id': str(UUID(int=150)), 'previous_request_id': read_round,
+                'api_token_id': 3, 'body': {'contents': read_history}}, Event())
+            read_response = submit(151, read_history, session=pending_session, generation=3, tools=read_tools,
+                messages_history=True, previous_tool_attempt=read_round, previous_tool_revision=owner.revision)
+            assert settle(read_response)[-1]['status'] == 'completed'
+            assert delivered[-1] == read_result and len(delivered) == tool_deliveries + 1
+            assert supervisor.read_private(folder / 'unresolved' / (old_prompt + '.json')) == pending
         finally:
             exit_process.set()
             owner.close()
