@@ -204,6 +204,43 @@ def _restore_visible_history(folder, head, expected):
     return [row for segment in reversed(segments) for row in segment]
 
 
+def _guard_prompt_receipts(folder, keys):
+    for name, code in (('cancelled', 'agy_tui_turn_cancelled'), ('unresolved', 'agy_tui_session_uncertain')):
+        for key in keys:
+            receipt = folder / name / (key + '.json')
+            if receipt.exists() or receipt.is_symlink():
+                raise InputError(code)
+
+
+def _text_timeout_history(folder, previous, history, value):
+    """恢复超时前已核对的历史。@param folder 会话目录。@param previous 已关闭的原轮记录。
+    @param history 本次客户端前文。@param value 独立的新请求。@return 用于新原生轮的前文。
+    """
+    original = previous['timed_out_input']
+    expected = previous['stop_history_key']
+    current = value['body']['contents'][-1]
+    original_key = original['key']
+    history_key = _history_key(history) if history else expected
+    if history_key != expected:
+        tail = history[-1:]
+        if _history_key(tail) != original_key or _history_key(tail, expected) != history_key:
+            raise InputError('agy_tui_history_mismatch', field='/body/contents')
+    else:
+        current_key = _history_key([current])
+        if current_key == original_key:
+            raise InputError('agy_tui_session_uncertain', diagnostic_code='agy_tui_text_timeout_replay')
+        if not history:
+            # 后续超时期间，较早的无前文重发仍须遵守原防重回执。
+            _guard_prompt_receipts(folder, (value['prompt_sha256'], 'recovery-' + current_key))
+            history = _restore_visible_history(folder, previous.get('visible_history'), expected)
+        original_input = _restore_visible_history(folder, original, original_key)
+        history = [*history, *original_input]
+        history_key = _history_key(original_input, expected)
+    # 随新轮导入原输入作为历史资料。公开历史仍按客户端实发内容保存，供下一问核对。
+    value['prompt_sha256'] = _history_key([current], history_key)
+    return history
+
+
 @dataclass
 class TurnJob:
     """冻结调用方和原轮取消信号，直到物理收口完成。"""
@@ -679,7 +716,13 @@ class TuiSupervisor:
                 if previous.get('model') != model:
                     raise InputError('agy_tui_session_model_changed')
             keys = [prompt_sha256]
-            if (not verified_history and previous and previous.get('history_prompt_key') is True
+            if previous and 'timed_out_input' in previous:
+                if not value['messages_history']:
+                    raise InputError('agy_tui_session_uncertain')
+                # 待恢复轮先核对完整前文，再区分原样重发和字面相同的独立消息。
+                keys = []
+                value['history_prompt_key'] = True
+            elif (not verified_history and previous and previous.get('history_prompt_key') is True
                     and value['messages_history']):
                 full_key = _history_key(value['body']['contents'])
                 known_history = previous.get('history_key') or previous.get('stop_history_key')
@@ -690,12 +733,12 @@ class TuiSupervisor:
                 else:
                     # 缺少当前前缀的请求仍受旧版短指令回执保护。
                     keys.append(full_key)
+                    replay_key = _history_key(value['body']['contents'][-1:])
+                    replay = folder / 'unresolved' / ('recovery-' + replay_key + '.json')
+                    if replay.exists() or replay.is_symlink():
+                        raise InputError('agy_tui_history_mismatch', field='/body/contents')
                 value['history_prompt_key'] = True
-            for name, code in (('cancelled', 'agy_tui_turn_cancelled'), ('unresolved', 'agy_tui_session_uncertain')):
-                for key in keys:
-                    receipt = folder / name / (key + '.json')
-                    if receipt.exists() or receipt.is_symlink():
-                        raise InputError(code)
+            _guard_prompt_receipts(folder, keys)
             if legacy_pending:
                 if scope in self.idle:
                     raise InputError('agy_tui_session_uncertain')
@@ -795,6 +838,11 @@ class TuiSupervisor:
 
         def before_write():
             nonlocal may_have_submitted
+            if previous and 'timed_out_input' in previous:
+                # 无前文的同字重发须等客户端提供新确认点，避免重复投递恢复轮。
+                key = _history_key(value['body']['contents'][-1:])
+                directory = private_dir(folder / 'unresolved')
+                atomic_json(directory / ('recovery-' + key + '.json'), {'request_id': value['request_id']})
             may_have_submitted = True
             progress('prompt_write')
             accept_policy()
@@ -930,6 +978,18 @@ class TuiSupervisor:
                 return None, actor, InterruptedConversation(active_state, ready)
             if actor:
                 actor.close()
+            deadline_exceeded = isinstance(error, InputError) and str(error) == 'request_deadline_exceeded'
+            timeout_cancelled = (value.get('first_output_timeout') is True and cancelled.is_set()
+                                 and isinstance(error, InputError) and str(error) == 'request_cancelled')
+            text_timeout = (scoped and ready and actor and not waiting_tools and current is value
+                            and (deadline_exceeded or timeout_cancelled)
+                            and value['messages_history'] and 'history_key' in ready
+                            and diagnostic is not None and 'prompt_written_ms' in diagnostic.facts
+                            and not diagnostic.facts.keys() & {'cli_input_ms', 'native_model_step_ms', 'native_output_ms',
+                                                               'provider_http_status', 'error_code'}
+                            and all(interactive.plain_text(part) is not None
+                                    for part in value['body']['contents'][-1]['parts'])
+                            and interactive.checkpoint_unchanged(actor.home, ready['session'], ready['step'], value['model']))
             # 1.5.20 写下本轮取消错误后，冷启动仍可能重投原轮。输入可能已写入时保留 active 待核对。
             if scoped and not may_have_submitted:
                 with self.condition:
@@ -940,7 +1000,7 @@ class TuiSupervisor:
                 if required_actor and isinstance(error, InputError) and str(error) == 'agy_tui_process_ended':
                     raise InputError('agy_tui_session_uncertain') from None
             elif (scoped and not waiting_tools and (not ready or 'history_key' in ready)
-                    and (current is not value or not cancelled.is_set())):
+                    and (text_timeout or current is not value or not cancelled.is_set())):
                 # 原进程已经停止。先封存可能提交的原问题，再从此前确认的公开前文为新问题另建工作区。
                 prior = previous or {}
                 prefix = prior.get('history_key')
@@ -965,7 +1025,14 @@ class TuiSupervisor:
                     'reminder_sha256': prior.get('reminder_sha256')}
                 if value['history_prompt_key']:
                     checkpoint['history_prompt_key'] = True
-                deadline_exceeded = isinstance(error, InputError) and str(error) == 'request_deadline_exceeded'
+                if text_timeout:
+                    original_input = value['body']['contents'][-1:]
+                    checkpoint['timed_out_input'] = _save_visible_history(folder, None, original_input, original_input, None)
+                    checkpoint['history_prompt_key'] = True
+                    # 旧适配器以已确认前缀拼接正文查防重，保留对应的完整身份。
+                    full_key = _history_key(original_input, prefix)
+                    if full_key != value['prompt_sha256']:
+                        atomic_json(unresolved.with_name(full_key + '.json'), {'request_id': value['request_id']})
                 recoverable = (current is not value and current.get('tool_results_delivered')
                                and (cancelled.is_set() or deadline_exceeded))
                 if recoverable:
@@ -1166,7 +1233,13 @@ class TuiSupervisor:
 
         try:
             stopped = chosen[0] or {}
-            if 'stop_history_key' in stopped:
+            if 'timed_out_input' in stopped:
+                try:
+                    history = _text_timeout_history(self.sessions / scope, stopped, history, value)
+                except InputError as error:
+                    local_rejection = error
+                    return
+            elif 'stop_history_key' in stopped:
                 if not history and stopped['stop_history_key']:
                     try:
                         history = _restore_visible_history(self.sessions / scope, stopped.get('visible_history'), stopped['stop_history_key'])
@@ -1339,12 +1412,16 @@ class TuiSupervisor:
             if local_rejection:
                 self._record_rejection(value, local_rejection)
 
-    def cancel(self, request_id, api_token_id):
-        """取消同一调用方的原会话作业。@param request_id 原作业。@param api_token_id 原调用方。@return 是否已登记。"""
+    def cancel(self, request_id, api_token_id, *, first_output_timeout=False):
+        """取消同一调用方的原会话作业。@param request_id 原作业。@param api_token_id 原调用方。
+        @param first_output_timeout 是否由网关的普通轮首输出截止触发。@return 是否已登记。
+        """
         with self.condition:
             job = self.jobs.get(request_id)
             if job is None or job.api_token_id != api_token_id or not job.cancellable:
                 return False
+            if first_output_timeout and not job.cancelled.is_set():
+                job.value['first_output_timeout'] = True
             job.cancelled.set()
             self.condition.notify_all()
             return True
@@ -1386,7 +1463,7 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     owner = TuiSupervisor(read_private(args.config))
-    owner.emit('supervisor_ready', tui_tool_handoff=True, tui_tool_history_recovery=True)
+    owner.emit('supervisor_ready', tui_tool_handoff=True, tui_tool_history_recovery=True, tui_text_timeout_recovery=True)
     try:
         while line := sys.stdin.buffer.readline(SUPERVISOR_COMMAND_LIMIT + 1):
             value = {}
@@ -1402,7 +1479,11 @@ def main():
                 elif kind == 'finish_tools':
                     Supervisor.finish_tools_command(owner, value)
                 elif kind == 'cancel':
-                    owner.emit('cancel_ack', request_id, accepted=owner.cancel(request_id, value['api_token_id']))
+                    timeout = value.get('first_output_timeout', False)
+                    if type(timeout) is not bool:
+                        raise InputError('invalid_supervisor_input')
+                    owner.emit('cancel_ack', request_id, accepted=owner.cancel(
+                        request_id, value['api_token_id'], first_output_timeout=timeout))
                 elif kind == 'status':
                     owner.emit('status', request_id, status=owner.status())
                 elif kind == 'shutdown':

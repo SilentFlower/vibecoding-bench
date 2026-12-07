@@ -2843,7 +2843,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 
 ### 1. Scope / Trigger
 
-- 修改 AGY 1.5.20 V2 终端投递、SSE 正文和首工具、账号系统文本、工具回填或出站采集状态时适用。
+- 修改 AGY 1.5.20 V2 终端投递、SSE 正文和首工具、账号系统文本、工具回填、普通文本超时恢复或出站采集状态时适用。
 
 ### 2. Signatures
 
@@ -2855,6 +2855,8 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 流式正文由候选的 `project(session, worker_id, text)` 作为既有 `gemini_response` 交给网关。`session` 为本轮已核对的原生 UUID，`text` 为当次新增正文。
 - 支持 `TOOL_PROJECTION` 的候选可在 `ask` 和 `resume_tools` 接收可选 `project_tool(session, worker_id, call)`。监督器从 `call` 提取原 ID 和公开名称。
 - 支持 `ATTEMPT_DIAGNOSTICS` 的候选接收本轮 `diagnostic`。监督器可在私有失败事件的 `event.tui_diagnostic` 及 `job_finalized.tui_diagnostic` 附带已观测的子集，并随信封提供凭据代次。字段按[AGY 请求诊断合同](../../gateway/backend/settings-database.md#scenario-agy多平台请求记录与受控阶段采集)解释。
+- 普通 Messages 轮由网关首输出截止触发取消时，受信 `POST /internal/agy/cancel` 可带 `x-v3-agy-first-output-timeout: 1`，原取消 JSON 继续按账号、环境、代次、尝试和调用方校验。发送器核对 V2 的 `supervisor_ready.tui_text_timeout_recovery=true` 后才向原作业发送可选布尔值 `cancel.first_output_timeout=true`。旧发送器沿原取消读入请求，旧监督器接收原 NDJSON。
+- 原样重发可恢复的超时文本轮时，候选以 `rejected.code=agy_tui_session_uncertain` 返回，另带可选 `tui_text_timeout_replay=true`。网关核对原生信封后可用该字段给出同会话提示。公开状态和错误码为 `409 AGY_TUI_SESSION_UNCERTAIN`。
 
 ### 3. Contracts
 
@@ -2864,12 +2866,14 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - V1、V2 均在处理 `functionCallingConfig.mode=NONE` 后跳过声明登记。已启用的函数在 MCP 声明、模型历史调用及结果中共享同一名称和参数映射。公开回填沿用原始名称、业务参数与调用 ID。返回 Schema 以声明说明交付给模型。命名图片的 `displayName` 作为数据随对应附件进入模型输入。
 - `POST /v1/messages` 的 `top_k` 和 `stop_sequences` 分别映射为 `generationConfig.topK` 和 `generationConfig.stopSequences`。网关跨分片匹配可见正文，保留实际模型用量。命中后 Messages 返回 `stop_reason=stop_sequence` 及命中的原字符串。原作业完成或停止后工具作业确认取消，才向调用方交付成功终态。
 - V2 将已确认的公开输入和可见回答保存于原账号、令牌和会话所属的私有目录。小检查点引用增量历史段的摘要及精确长度。命中停止词后，同一公开会话从可见前缀恢复。只有摘要的旧版会话可通过补发原前缀继续。
+- 显式绑定的普通 Messages 文本轮收到受信首输出超时取消或原生截止时，完整写入 PTY、无本轮原生进展、旧作业已退出以及可核对的上一轮确认点共同授予恢复资格。退出后，同会话转录和含 WAL 的 SQLite 只读视图须都停在原已完成模型步骤。先保存原轮防重回执和原输入引用，再发布 `stop_history_key` 与 `timed_out_input`。手动取消、在途工具和普通历史失配沿既有保护处理。诊断采样结果独立于恢复判定。
+- 真实的新输入在原公开会话内使用新原生工作区。调用方可提供与确认点对应的历史，随后可附可核对的原超时输入。缺省历史时读回同一会话的私有资料。原超时输入只进入恢复上下文。原样重发仍受保护。无前文的同字重发保留防重，新一轮同字输入凭已经推进的确认前缀区分。原会话目录沿账号、环境代次、令牌与候选修订隔离。
 - 已确认会话的 `session.json.inherit_mcp` 表示原厂创会能力。旧字段未写入时，从同会话 `conversations/<session>.db` 只读确认冻结 Agent 继承选项。只有执行记录的旧档案可用确认点以内、同一会话的已完成 `flowercaller` 调用证明能力。能力未知时继续使用原会话。有工具的新问题遇到冻结为关闭的会话时，带已知公开历史冷导入新的原生会话。
 - 冷导入的已知历史读回、工具读页准入和正文预检在启动前完成。预检失败时返回原受控原因并保留原检查点。只有原生坐标的旧检查点需要调用方补发公开前缀。新会话已提交后失败时，后继检查点的 Agent 摘要与进度模式同时沿本次启动值。原生恢复失败时两项同取原确认值。
 - Messages 的 `max_tokens` 由网关转换为 `generationConfig.maxOutputTokens`。AGY 1.5.20 V2 将它和 Gemini 直接传入的同一字段作为兼容参数接收。交互 CLI 使用原厂输出上限。
 - 交互 CLI 使用原厂安全过滤。V1 安全选项只在回执标记 `native_default`。获授权的调试请求在确认私有目录后报告 `capture_status=queued`，由网关按尝试和环境代次后台保存脱敏入口。采集关闭或目录异常时分别报告 `disabled` 或 `failed`。交互内核不支持最终 TLS 写出采集。
 - V2 的 `prompt_write` 继续表示首次写入前的边界。原生诊断按实际写入字节直到提交键，另记原厂确认本轮输入、已归属模型步骤和首个非空白正文或可交付工具。热工具续轮从本次尝试重新计量，原工具结果送达沿既有事件记录。
-- 用户取消或作业失败时，在清理临时目录前提取同轮日志中的受控错误。可选 `tui_diagnostic` 随失败或 `job_finalized` 回执发送。仅返回阶段、耗时、允许的错误码与对应上游状态，正文、工具参数及原厂日志原文保持在私有运行目录。
+- 用户取消或作业失败时，在清理临时目录前提取同轮日志中的受控错误。已完整写入且仍缺原厂输入确认的取消或到期轮，在提交 Escape 和关停前采样进程状态与非规范模式的终端待取字节。可选 `tui_diagnostic` 随失败或 `job_finalized` 回执发送。只返回阶段、耗时、受控采样、允许的错误码与上游状态。正文、工具参数及原厂日志原文留在私有运行目录。
 - V2 在原私有 `rejected` 事件之后记录具备 Debug 授权且匹配账号环境绑定的拒绝。`/native/agy-tui-sessions/<adapter_revision>/input-rejections.json` 原子保留最近 16 条，文件权限 0600。条目只含网关尝试 UUID、允许的错误码和标准 Gemini 路径。工具 schema 的归因止于 `parameters` 或 `parametersJsonSchema`，省略其子树的动态字段。诊断写入失败时原拒绝照常交付。
 - AGY 1.5.20 V2 接受省略或空 `safetySettings`。受信账号 `disable_safety_filtering=true` 时，确认为有效的逐类安全阈值采用原厂默认过滤。原 Gemini 正文保留，交互 CLI 不接收阈值或禁用过滤参数。无覆盖授权的显式设置在发送前拒绝，沿原注册和重试边界。实际模型响应后，Debug 授权的 `/native/agy-tui-sessions/<adapter_revision>/safety-policy.json` 保留最近 16 笔尝试的允许清单请求枚举、`effective=native_default` 和 `custom_thresholds_applied=false`。
 
@@ -2901,6 +2905,8 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 | MCP 声明显式 BLOCKING，回填显式 `willContinue: false`、`scheduling: WHEN_IDLE` 或空附件 | 原 ID 收到一次最终结果 |
 | 结果后附恢复提示、旧思考或不属于原调用的 ID | 真实等待中的调用仍按原批次核验 |
 | 终端部分写入、暂不可写或取消清空写入队列 | 实际写入到提交键后才记录写完阶段 |
+| 已核验的普通轮首输出超时、原正文重发 | 维持 409。受信提示位指向原会话的新消息。旧网关按原错误码处理 |
+| 取消来源或上一轮确认点缺失 | 沿原会话保护处理。持久记录具备原机制可核验证据时继续适用 |
 | 原厂日志游标前的历史错误、端点预览或日志读取失败 | 保留当前已确认阶段，故障或上游状态保持未知 |
 
 ### 5. Scenarios and Examples
@@ -2908,6 +2914,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 普通 Gemini 提交 `systemInstruction`，模型在独立系统段收到文本。Messages 同一账号选择用户提醒时，工具续轮继续承接第一次交付的提醒。
 - 若 V1 旧调用和返回的 ID 错配，其原始值均以只读资料进入新问题。正在等待的工具只接纳原调用的回填。V2 收到“正文结”“束后缀”且客户端指定“结束”时，后续增量请求的模型历史仅含可见回答“正文”。
 - 客户端把 `甲乙` 由一个文本段改成相邻的两个段，已核对历史摘要仍匹配。签名和工具字段参与摘要，不使用纯文本的等价规则。
+- `A` 完整写入但原生档案停在上一轮时，网关返回 503。作业关闭并核对确认点后，在同一会话发送「继续」。输入作为一笔独立的新轮提交，并保留原选择和已完成工具结果。原样重发 `A` 仍返回 409。
 - 调试请求可分别核对生成结果和脱敏入口快照。完整出站选项不影响独立入口保存。
 
 - 同一张 PNG 置于 Messages 旧工具结果。原调用已知或丢失时，模型各收到一张真实附件。Gemini 业务对象的 `result` 数组即使长得像相同的图片块，也保持业务 JSON。
@@ -2923,6 +2930,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - `test_tui_streams_current_wal_text_before_archive_and_preserves_tool_tail` 核对同字面旧输入、WAL 正文、工具前后偏移及 SQLite 写锁回退。真实 PTY 回环让合成源等 Gemini 和 Messages 的公开正文再发尾帧，检查带工具声明、工具回填、同会话冷恢复和完整正文。
 - `test_tui_reads_final_reply_after_verified_manage_task` 核对最终正文、累计用量及旧纯文本检查点的后续轮次。分别模拟执行晚落盘、真实 SQLite 写锁、缺失执行和执行 ID 错配。`test_tui_streams_after_verified_read_only_tool_errors` 核对业务错误、进度与最终步的流式顺序及后续历史核验。
 - `test_tui_legacy_capability_uses_frozen_agent_or_completed_native_tool` 核对旧工件冻结位、已执行的调用、外来轨迹及确认点边界。`test_tui_releases_failed_session_and_keeps_submitted_prompt_guard` 核对冷导入失败时的原检查点、新系统模式下的超时接续与重复提交防护。
+- `verify_agy_native_loopback.py --text-timeout-recovery --capture-off` 暂停固定原厂进程并等待真实首输出截止。核对普通日志下的终端队列和进程状态、原样重发零派发、同会话继续只派发一次以及后续追问。
 - 上述用例同时核对截断调用、空参数对象、重复采样和参数失配。双工具 PTY 回环在扣留尾帧时验证 Messages 已开首块，完整批次使用原 ID 回填一次。另核对开流后批次失配与客户端断开时的原作业收口。
 - `test_agy_artifact` 核对独立解释器的纯文本形态、原工具身份和规则摘要，并重建两份固定候选及登记包。
 - `test_agy_artifact` 验证 `maxOutputTokens=1` 和 `65536` 都可提交文本。原厂回环核对 `gemini-4-hydrogen-high` 的主模型请求仍使用原厂上限 `16384`，每轮主模型只提交一次。

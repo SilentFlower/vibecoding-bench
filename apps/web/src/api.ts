@@ -640,6 +640,9 @@ export interface DiagnosticContext {
   } | null
   agy_tui_diagnostic?: {
     prompt_written_ms?: number | null
+    pty_output_after_write_ms?: number | null
+    pty_pending_input_bytes?: number | null
+    cli_process_state?: string | null
     cli_input_ms?: number | null
     native_model_step_ms?: number | null
     native_output_ms?: number | null

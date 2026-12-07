@@ -79,6 +79,7 @@ use crate::tlsfp::{
 };
 const AGY_TOOL_INPUT_REJECTION: &str = "x-flower2api-agy-input-rejection";
 const AGY_TOOL_FINALIZATION_FAILED: &str = "x-flower2api-agy-finalization-failed";
+const AGY_FIRST_OUTPUT_TIMEOUT: &str = "x-v3-agy-first-output-timeout";
 pub(super) const TUI_V2_STATUS_PROTOCOL: u8 = 1;
 // 仅由已绑定 sender 的私有 HTTP 回包转递。公开响应白名单不会交付此头。
 pub(super) const TUI_GATEWAY_ID_HEADER: &str = "x-v3-tui-message-id-mode";
@@ -815,33 +816,37 @@ impl PreparedTransport {
         self.tool_continuation_mode
     }
 
-    /// 向原发送器登记取消，原事件流负责接收实际收口。@param request_id 原尝试。@param api_token_id 原调用方。@param deadline 截止。@return 取消已登记。
+    /// 向原发送器登记取消，原事件流负责接收实际收口。
+    /// @param request_id 原尝试。@param api_token_id 原调用方。@param deadline 截止。
+    /// @param first_output_timeout 是否由普通轮首输出截止触发。@return 取消已登记。
     pub(crate) async fn cancel_agy(
         &self,
         request_id: &str,
         api_token_id: i64,
         deadline: Instant,
+        first_output_timeout: bool,
     ) -> Result<(), AppError> {
         let PreparedRoute::V3 { client, binding } = &self.route else {
             return Err(AppError::ServiceUnavailable("原AGY环境不可用".into()));
         };
-        let response = timeout_at(
-            deadline,
-            client
-                .post(format!("{}/internal/agy/cancel", binding.endpoint))
-                .bearer_auth(&binding.secret)
-                .json(&AgyCancellation {
-                    account_id: self.account_id,
-                    environment_id: binding.environment_id.clone(),
-                    generation: binding.generation,
-                    request_id: request_id.into(),
-                    api_token_id,
-                })
-                .send(),
-        )
-        .await
-        .map_err(|_| AppError::ServiceUnavailable("AGY取消登记超时".into()))?
-        .map_err(|_| AppError::ServiceUnavailable("AGY取消登记待核对".into()))?;
+        let mut request = client
+            .post(format!("{}/internal/agy/cancel", binding.endpoint))
+            .bearer_auth(&binding.secret)
+            .json(&AgyCancellation {
+                account_id: self.account_id,
+                environment_id: binding.environment_id.clone(),
+                generation: binding.generation,
+                request_id: request_id.into(),
+                api_token_id,
+            });
+        if first_output_timeout {
+            // 旧发送器继续按原 JSON 登记取消，忽略这个私有头。
+            request = request.header(AGY_FIRST_OUTPUT_TIMEOUT, "1");
+        }
+        let response = timeout_at(deadline, request.send())
+            .await
+            .map_err(|_| AppError::ServiceUnavailable("AGY取消登记超时".into()))?
+            .map_err(|_| AppError::ServiceUnavailable("AGY取消登记待核对".into()))?;
         if response.status() != StatusCode::NO_CONTENT {
             return Err(AppError::ServiceUnavailable("AGY发送器拒绝取消登记".into()));
         }
@@ -5094,7 +5099,13 @@ async fn agy_cancel(
     }
     state
         .agy_pool
-        .cancel(&input.request_id, input.api_token_id)
+        .cancel(
+            &input.request_id,
+            input.api_token_id,
+            headers
+                .get(AGY_FIRST_OUTPUT_TIMEOUT)
+                .is_some_and(|value| value == "1"),
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

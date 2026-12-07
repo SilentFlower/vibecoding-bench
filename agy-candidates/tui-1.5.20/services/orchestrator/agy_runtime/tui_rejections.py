@@ -39,6 +39,7 @@ CODE_FIELDS = {
     'agy_tui_session_busy': None,
     'agy_tui_session_invalid': None,
     'agy_tui_session_uncertain': None,
+    'agy_tui_text_timeout_replay': None,
     'agy_tui_start_failed': None,
     'agy_tui_system_prompt_session_changed': '/body/systemInstruction',
     'agy_tui_system_prompt_unsupported': '/body/systemInstruction',
@@ -100,7 +101,12 @@ def _safe_row(row):
 
 def public_fields(error):
     """提取可随拒绝事件发送的标准字段和分类。@param error 当前输入错误。@return 公开字段字典。"""
-    if not isinstance(error, InputError) or not isinstance(error.field, str) or not STANDARD_FIELD.fullmatch(error.field):
+    if not isinstance(error, InputError):
+        return {}
+    if str(error) == 'agy_tui_session_uncertain' and error.diagnostic_code == 'agy_tui_text_timeout_replay':
+        # 原拒绝码继续供旧网关投影 409。新网关凭可选字段选择同会话提示。
+        return {'tui_text_timeout_replay': True}
+    if not isinstance(error.field, str) or not STANDARD_FIELD.fullmatch(error.field):
         return {}
     code = error.diagnostic_code or str(error).partition(':')[0]
     if code not in CODE_FIELDS:

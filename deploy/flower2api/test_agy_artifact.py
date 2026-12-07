@@ -1176,9 +1176,13 @@ with tempfile.TemporaryDirectory() as folder:
         """部分写入、历史日志和私有错误正文都不能成为新的提交证据。@return 无。"""
         candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
         program = r"""
+import os
+import select
 import sys
 import tempfile
+import termios
 import time
+import tty
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -1208,6 +1212,30 @@ with (patch.object(interactive.select, 'select', return_value=([], [3], [])),
     assert 'prompt_written_ms' in attempt.facts
     assert terminal.pending == b'following-terminal-reply'
     started.assert_called_once()
+
+master, slave = os.openpty()
+try:
+    terminal.master = master
+    terminal.process = SimpleNamespace(pid=os.getpid())
+    settings = termios.tcgetattr(slave)
+    tty.setraw(slave)
+    payload = b'queued terminal input'
+    os.write(master, payload)
+    assert select.select([slave], [], [], 1)[0]
+    snapshot = interactive.AttemptDiagnostics()
+    terminal.observe_input_stall(snapshot)
+    assert snapshot.facts['pty_pending_input_bytes'] == len(payload)
+    assert os.read(slave, len(payload)) == payload
+    terminal.observe_input_stall(snapshot)
+    assert snapshot.facts['pty_pending_input_bytes'] == 0
+    settings[3] |= termios.ICANON
+    termios.tcsetattr(slave, termios.TCSANOW, settings)
+    canonical = interactive.AttemptDiagnostics()
+    terminal.observe_input_stall(canonical)
+    assert 'pty_pending_input_bytes' not in canonical.facts
+finally:
+    os.close(slave)
+    os.close(master)
 
 with tempfile.TemporaryDirectory() as directory:
     home = Path(directory)
@@ -1244,6 +1272,7 @@ with tempfile.TemporaryDirectory() as directory:
         program = r"""
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import time
@@ -1263,6 +1292,7 @@ from runtime_files import atomic_json
 
 system_prompt.RULE_FILE = Path(sys.argv[2]) / 'agy_runtime/resources/system-prompt-homoglyph-v1.json'
 submitted, exit_process, tool_waiting = Event(), Event(), Event()
+text_waiting, recovery_writing, finish_recovery = Event(), Event(), Event()
 events, actors, delivered, prompts = [], [], [], []
 
 def capture(event):
@@ -1277,13 +1307,14 @@ def capture(event):
 
 class Actor(supervisor.interactive.Conversation):
     def __init__(self, image, folder, snapshot, proxy, model, previous, *, tools=None, history=None, system=''):
-        self.home = folder
+        self.home = folder / 'home'
         self.tools = tools or []
         self.history = history or (supervisor.tui_history.restore(folder, previous['client_history'])
                                    if previous and previous.get('client_history') else None)
         if history is not None:
             history.save(folder)
         self.previous = previous
+        self.model = model
         self.system = system
         self.inherit_mcp = previous.get('inherit_mcp') if previous else bool(self.tools or history and history.reader)
         self.closed = False
@@ -1302,10 +1333,39 @@ class Actor(supervisor.interactive.Conversation):
         before_write()
         options['diagnostic'].observe('prompt_written_ms')
         prompts.append((prompt, options.get('images')))
-        if prompt == '升级后提交超时':
+        if prompt in ('升级后提交超时', '原生预算先到'):
             raise InputError('request_deadline_exceeded')
         answer = {'session': str(UUID(int=len(actors))), 'worker_id': str(UUID(int=99)),
                   'step': 1, 'text': '合成回复', 'usage': {}}
+        if prompt == '已完成文本问题':
+            app = self.home / supervisor.interactive.TRANSCRIPT.parent
+            archive = app / 'brain' / answer['session'] / '.system_generated/logs/transcript_full.jsonl'
+            archive.parent.mkdir(parents=True)
+            old_steps = (
+                {'step_index': 0, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+                 'content': f'<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n'},
+                {'step_index': 1, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+                 'model': self.model, 'content': answer['text']},
+            )
+            archive.write_text(''.join(json.dumps(item) + '\n' for item in old_steps))
+            conversations = app / 'conversations'
+            conversations.mkdir()
+            self.database = conversations / (answer['session'] + '.db')
+            with sqlite3.connect(self.database) as db:
+                db.executescript('CREATE TABLE steps(idx INTEGER,step_type INTEGER,status INTEGER);'
+                                 'CREATE TABLE trajectory_meta(cascade_id TEXT); INSERT INTO steps VALUES (1,15,3);')
+                db.execute('INSERT INTO trajectory_meta VALUES (?)', (answer['session'],))
+        if prompt in ('方案 A', '方案 B', '用户已取消', '有新原生步骤'):
+            if prompt == '有新原生步骤':
+                # 原厂库比终态转录更早记录输入，不能只凭旧转录放行。
+                with sqlite3.connect(self.database) as db:
+                    db.execute('INSERT INTO steps VALUES (2,15,8)')
+            text_waiting.set()
+            assert cancelled.wait(3)
+            raise InputError('request_cancelled')
+        if prompt == '继续文本轮':
+            recovery_writing.set()
+            assert finish_recovery.wait(3)
         if prompt == '原厂失败':
             submitted.set()
             assert exit_process.wait(3)
@@ -1396,6 +1456,120 @@ with tempfile.TemporaryDirectory() as folder:
             assert mismatch[-1]['code'] == 'agy_tui_history_mismatch' and len(actors) == 1
             assert settle(submit(6, [row('新问题')]))[-1]['status'] == 'completed'
             assert len(actors) == 2 and actors[1].home != actors[0].home and actors[1].history
+
+            for index, original_input in enumerate(('方案 A', '方案 A', '方案 A', '原生预算先到', '用户已取消', '有新原生步骤')):
+                case = 200 + 12 * index
+                flags = {'session': f'{0xe1 + index:02x}' * 32, 'messages_history': True}
+                old_tool_result = '已完成的旧读取结果'
+                tool_history = [row('先读取文件'), {'role': 'model', 'parts': [{'functionCall': {
+                    'id': 'completed-read', 'name': 'Read', 'args': {'file_path': 'old.txt'}}}]},
+                    {'role': 'user', 'parts': [{'functionResponse': {
+                        'id': 'completed-read', 'name': 'Read', 'response': {'result': old_tool_result}}}]}]
+                confirmed_text = [*(tool_history if index == 0 else []), row('已完成文本问题'), row('合成回复', 'model')]
+                assert settle(submit(case, confirmed_text[:-1], **flags))[-1]['status'] == 'completed'
+                scope, _ = next(reversed(owner.idle.items()))
+                state = owner.sessions / scope / 'session.json'
+                text_waiting.clear()
+                timed_out = submit(case + 1, [*confirmed_text, row(original_input)], **flags)
+                native_deadline = original_input == '原生预算先到'
+                if not native_deadline:
+                    assert text_waiting.wait(3), [item for item in events if item.get('request_id') == timed_out]
+                    assert not owner.cancel(timed_out, 4, first_output_timeout=True)
+                    assert owner.cancel(timed_out, 3, first_output_timeout=original_input != '用户已取消')
+                timeout_receipt = settle(timed_out)[-1]
+                assert timeout_receipt['status'] == ('error' if native_deadline else 'cancelled')
+                assert set(timeout_receipt['tui_diagnostic']) == {'prompt_written_ms'}
+                if original_input in ('用户已取消', '有新原生步骤'):
+                    active = supervisor.read_private(state)
+                    assert active['phase'] == 'active'
+                    try:
+                        submit(case + 2, [*confirmed_text, row('继续文本轮')], **flags)
+                    except InputError as error:
+                        assert str(error) == 'agy_tui_session_uncertain'
+                    else:
+                        raise AssertionError('没有可信退出与输入证明的普通轮获得恢复许可')
+                    if original_input == '用户已取消':
+                        actor = actors[-1]
+                        assert actor.closed and active['workspace'] is None
+                        # 旧版精简状态有受信恢复文件时仍可接上原生确认点。
+                        atomic_json(state, {'phase': 'active', 'model': active['model']})
+                        archive = (actor.home / supervisor.interactive.TRANSCRIPT / active['session']
+                                   / '.system_generated/logs/transcript_full.jsonl')
+                        proof = {key: active[key] for key in ('model', 'request_id', 'prompt_sha256', 'session', 'step')}
+                        atomic_json(state.with_name('legacy-recovery.json'), {**proof, 'schema_version': 1,
+                            'scope': scope, 'source_sha256': config['source_sha256'],
+                            'archive_sha256': sha256(archive.read_bytes()).hexdigest(),
+                            'database_sha256': sha256(actor.database.read_bytes()).hexdigest()})
+                        restored = submit(case + 3, [row('从已核验旧确认点继续')], **flags)
+                        assert settle(restored)[-1]['status'] == 'completed'
+                        assert actors[-1].previous['session'] == active['session']
+                        assert supervisor.read_private(state.parent / 'unresolved'
+                            / (active['prompt_sha256'] + '.json'))['request_id'] == timed_out
+                    continue
+                saved = supervisor.read_private(state)['timed_out_input']
+                assert supervisor._restore_visible_history(state.parent, saved, saved['key']) == [row(original_input)]
+                replay = settle(submit(case + 2, [*confirmed_text, row(original_input)], **flags))[-1]
+                assert replay['code'] == 'agy_tui_session_uncertain' and replay['tui_text_timeout_replay'] is True
+                assert settle(submit(case + 3, [row('失配前文'), row('继续文本轮')], **flags))[-1]['code'] == 'agy_tui_history_mismatch'
+                owner.close()
+                owner = supervisor.TuiSupervisor(config)
+                owner.pool.acquire.side_effect = lambda: os.open(os.devnull, os.O_RDONLY)
+                before = len(prompts)
+                recovery_writing.clear()
+                finish_recovery.clear()
+                prefix = [*confirmed_text, row(original_input)] if index == 0 else confirmed_text if index == 1 else []
+                continued = [*prefix, row('继续文本轮')]
+                resumed = submit(case + 4, continued, **flags)
+                assert recovery_writing.wait(3)
+                try:
+                    submit(case + 5, continued, **flags)
+                except InputError as error:
+                    assert str(error) == 'agy_tui_session_busy'
+                else:
+                    raise AssertionError('并发重发取得第二个物理执行许可')
+                finish_recovery.set()
+                assert settle(resumed)[-1]['status'] == 'completed'
+                assert [item[0] for item in prompts[before:]] == ['继续文本轮']
+                assert ''.join(actors[-1].history.pages).count(original_input) == 1
+                if index == 0:
+                    assert ''.join(actors[-1].history.pages).count(old_tool_result) == 1
+                try:
+                    submit(case + 6, [row('继续文本轮')], **flags)
+                except InputError as error:
+                    assert str(error) == 'agy_tui_history_mismatch'
+                else:
+                    raise AssertionError('已恢复消息在缺少新前文时再次提交')
+                visible = [*(prefix or confirmed_text), row('继续文本轮'), row('合成回复', 'model')]
+                assert settle(submit(case + 7, [*visible, row('继续文本轮')], **flags))[-1]['status'] == 'completed'
+                if index == 1:
+                    stable = [*visible, row('继续文本轮'), row('合成回复', 'model'), row('已完成文本问题')]
+                    assert settle(submit(400, stable, **flags))[-1]['status'] == 'completed'
+                    text_waiting.clear()
+                    second = submit(401, [*stable, row('合成回复', 'model'), row('方案 B')], **flags)
+                    assert text_waiting.wait(3)
+                    assert owner.cancel(second, 3, first_output_timeout=True)
+                    assert settle(second)[-1]['status'] == 'cancelled'
+                    before = len(prompts)
+                    for number, replay in enumerate(('方案 A', '继续文本轮'), 402):
+                        assert settle(submit(number, [row(replay)], **flags))[-1]['code'] == 'agy_tui_session_uncertain'
+                    assert len(prompts) == before
+                    assert settle(submit(404, [row('接着处理方案 B')], **flags))[-1]['status'] == 'completed'
+                if index == 0:
+                    read_tools = [{'functionDeclarations': [{'name': 'Read', 'parametersJsonSchema': {'type': 'object'}}]}]
+                    read_input = [*visible, row('继续文本轮'), row('合成回复', 'model'), row('恢复后调用工具')]
+                    tool_waiting.clear()
+                    read_round = submit(case + 8, read_input, tools=read_tools, **flags)
+                    assert tool_waiting.wait(3)
+                    read_call = {'id': 'recovery-read', 'name': 'Read', 'args': {'file_path': 'synthetic.txt'}}
+                    read_result = {'id': 'recovery-read', 'name': 'Read', 'response': {'result': '文本恢复后的工具结果'}}
+                    read_history = [*read_input, {'role': 'model', 'parts': [{'text': '合成回复'}, {'functionCall': read_call}]},
+                                    {'role': 'user', 'parts': [{'functionResponse': read_result}]}]
+                    owner.finish_tools({'request_id': str(UUID(int=case+9)), 'previous_request_id': read_round,
+                        'api_token_id': 3, 'body': {'contents': read_history}}, Event())
+                    read_response = submit(case + 10, read_history, tools=read_tools,
+                        previous_tool_attempt=read_round, previous_tool_revision=owner.revision, **flags)
+                    assert settle(read_response)[-1]['status'] == 'completed'
+                    assert delivered.pop() == read_result
 
             tools = [{'functionDeclarations': [{'name': 'Agent', 'parametersJsonSchema': {'type': 'object'}}]}]
             waiting = submit(7, [row('工具等待')], session='b' * 64, tools=tools)
@@ -1770,6 +1944,7 @@ with tempfile.TemporaryDirectory() as folder:
             assert supervisor.read_private(folder / 'unresolved' / (old_prompt + '.json')) == pending
         finally:
             exit_process.set()
+            finish_recovery.set()
             owner.close()
 """
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),

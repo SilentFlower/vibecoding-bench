@@ -245,6 +245,12 @@ impl AgyAttemptTrace {
             .filter(|&status| report["provider_http_status"].as_u64() == Some(u64::from(status)));
         let diagnostic = AgyTuiDiagnostic {
             prompt_written_ms: report["prompt_written_ms"].as_u64(),
+            pty_output_after_write_ms: report["pty_output_after_write_ms"].as_u64(),
+            pty_pending_input_bytes: report["pty_pending_input_bytes"].as_u64(),
+            cli_process_state: report["cli_process_state"]
+                .as_str()
+                .filter(|state| matches!(*state, "R" | "S" | "D" | "T" | "t" | "Z" | "X" | "I"))
+                .map(str::to_owned),
             cli_input_ms: report["cli_input_ms"].as_u64(),
             native_model_step_ms: report["native_model_step_ms"].as_u64(),
             native_output_ms: report["native_output_ms"].as_u64(),
@@ -1539,7 +1545,8 @@ mod tests {
             "backend": "agy_tui", "protocol_version": 2, "source_sha256": AGY_CANDIDATE_SHA256,
             "adapter_revision": "a".repeat(64), "credential_generation": 1,
             "tui_diagnostic": {
-                "prompt_written_ms": 0, "cli_input_ms": 48, "native_model_step_ms": 51,
+                "prompt_written_ms": 0, "pty_output_after_write_ms": 21,
+                "pty_pending_input_bytes": 0, "cli_process_state": "T",
                 "error_code": "oauth_token_expired", "provider_http_status": 401,
                 "log": "合成私有日志"
             }
@@ -1574,8 +1581,8 @@ mod tests {
             );
         }
         let mut different = receipt.clone();
-        different["tui_diagnostic"] =
-            json!({"error_code": "provider_rate_limit", "provider_http_status": 403});
+        different["tui_diagnostic"] = json!({"error_code": "provider_rate_limit", "provider_http_status": 403,
+            "pty_pending_input_bytes": -2, "cli_process_state":"合成私有进程状态"});
         assert!(!observer.tui_diagnostic(&different));
         assert!(observer.tui_diagnostic(&receipt));
         receipt["tui_diagnostic"]["error_code"] = json!("provider_rate_limit");
@@ -1596,7 +1603,10 @@ mod tests {
         assert_eq!(context.control_state.as_deref(), Some("cancelled"));
         let diagnostic = context.agy_tui_diagnostic.as_ref().unwrap();
         assert_eq!(diagnostic.prompt_written_ms, Some(0));
-        assert_eq!(diagnostic.cli_input_ms, Some(48));
+        assert_eq!(diagnostic.pty_output_after_write_ms, Some(21));
+        assert_eq!(diagnostic.pty_pending_input_bytes, Some(0));
+        assert_eq!(diagnostic.cli_process_state.as_deref(), Some("T"));
+        assert!(diagnostic.cli_input_ms.is_none());
         assert_eq!(
             diagnostic.error_code.as_deref(),
             Some("oauth_token_expired")

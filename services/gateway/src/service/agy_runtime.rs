@@ -52,6 +52,7 @@ struct Controller {
     closed: AtomicBool,
     tool_handoff: AtomicBool,
     tool_history_recovery: AtomicBool,
+    text_timeout_recovery: AtomicBool,
     byte_budget: Arc<Semaphore>,
 }
 
@@ -264,8 +265,14 @@ impl AgyPool {
         }
     }
 
-    /// 请求监督器取消原私有请求。@param request_id 原尝试身份。@param api_token_id 原调用方。@return 取消指令是否已登记。
-    pub(crate) async fn cancel(&self, request_id: &str, api_token_id: i64) -> Result<(), AppError> {
+    /// 请求监督器取消原私有请求。@param request_id 原尝试身份。@param api_token_id 原调用方。
+    /// @param first_output_timeout 首输出超时来源。@return 取消指令是否已登记。
+    pub(crate) async fn cancel(
+        &self,
+        request_id: &str,
+        api_token_id: i64,
+        first_output_timeout: bool,
+    ) -> Result<(), AppError> {
         let controller = self.controller.lock().await.clone();
         let Some(controller) = controller else {
             return Ok(());
@@ -282,10 +289,12 @@ impl AgyPool {
                 return Err(AppError::Unauthorized);
             }
         }
-        controller
-            .send(&json!({"schema_version":1,"type":"cancel",
-            "request_id":request_id,"api_token_id":api_token_id}))
-            .await
+        let mut command = json!({"schema_version":1,"type":"cancel",
+            "request_id":request_id,"api_token_id":api_token_id});
+        if first_output_timeout && controller.text_timeout_recovery.load(Ordering::Acquire) {
+            command["first_output_timeout"] = Value::Bool(true);
+        }
+        controller.send(&command).await
     }
 
     /// 沿原监督器完成工具回填，保持零模型发送。@param input 原归属和真实结果。@param deadline 原单调截止。@return 已核验的收口回执。
@@ -458,6 +467,7 @@ impl AgyPool {
             closed: AtomicBool::new(false),
             tool_handoff: AtomicBool::new(false),
             tool_history_recovery: AtomicBool::new(false),
+            text_timeout_recovery: AtomicBool::new(false),
             byte_budget: Arc::new(Semaphore::new(64 * 1024)),
         });
         let (ready_sender, ready_receiver) = oneshot::channel();
@@ -522,6 +532,10 @@ impl AgyPool {
                         );
                         controller.tool_history_recovery.store(
                             backend == "agy_tui" && event["tui_tool_history_recovery"] == true,
+                            Ordering::Release,
+                        );
+                        controller.text_timeout_recovery.store(
+                            backend == "agy_tui" && event["tui_text_timeout_recovery"] == true,
                             Ordering::Release,
                         );
                         let _ = sender.send(());
@@ -876,6 +890,7 @@ mod tests {
             closed: AtomicBool::new(false),
             tool_handoff: AtomicBool::new(false),
             tool_history_recovery: AtomicBool::new(false),
+            text_timeout_recovery: AtomicBool::new(false),
             byte_budget: Arc::new(Semaphore::new(1)),
         });
         let pool = AgyPool {
@@ -884,10 +899,10 @@ mod tests {
         };
 
         assert!(matches!(
-            pool.cancel(&request_id, 8).await,
+            pool.cancel(&request_id, 8, true).await,
             Err(AppError::Unauthorized)
         ));
-        pool.cancel(&request_id, 7).await.unwrap();
+        pool.cancel(&request_id, 7, true).await.unwrap();
         let line = timeout(Duration::from_secs(1), read_bounded_line(&mut output))
             .await
             .unwrap()
@@ -896,6 +911,20 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<Value>(&line).unwrap(),
             json!({"schema_version":1,"type":"cancel","request_id":request_id,"api_token_id":7})
+        );
+        controller
+            .text_timeout_recovery
+            .store(true, Ordering::Release);
+        pool.cancel(&request_id, 7, true).await.unwrap();
+        let line = timeout(Duration::from_secs(1), read_bounded_line(&mut output))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&line).unwrap(),
+            json!({"schema_version":1,"type":"cancel","request_id":request_id,"api_token_id":7,
+                "first_output_timeout":true})
         );
         assert_eq!(pool.active().await, 1);
 

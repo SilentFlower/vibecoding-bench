@@ -450,6 +450,12 @@ pub struct AgyTuiDiagnostic {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_written_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub pty_output_after_write_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pty_pending_input_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_process_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cli_input_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_model_step_ms: Option<u64>,

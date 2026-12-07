@@ -373,11 +373,19 @@ function agyTuiStage(attempt: DiagnosticAttempt): string {
     [diagnostic?.native_model_step_ms, '已观察到原厂模型步骤'],
     [timing?.tool_results_delivered_ms, '工具结果已交付 CLI'],
     [diagnostic?.cli_input_ms, 'CLI 已确认本轮输入'],
+    [diagnostic?.pty_output_after_write_ms, '写入后读到终端字节'],
     [diagnostic?.prompt_written_ms, '终端已写完提示'],
     [timing?.prompt_write_ms, '开始写入 CLI 提示'],
     [timing?.worker_acquired_ms, '原生工作进程资源就绪'],
   ];
   return stages.find(([value]) => value != null)?.[1] ?? '未观测';
+}
+
+/** 显示采样时的 Linux 进程状态。@param state 内核状态码。@return 中文标签。 */
+function agyCliProcessState(state: string): string {
+  const labels: Record<string, string> = { R: '运行或可运行', S: '可中断睡眠', D: '不可中断睡眠',
+    T: '已暂停', t: '调试暂停', Z: '僵尸进程', X: '已终止', I: '空闲' };
+  return labels[state] ?? '未观测';
 }
 
 /** 显示受控的原厂诊断。@param code 网关确认的错误码。@return 原厂错误说明。 */
@@ -608,6 +616,15 @@ onUnmounted(() => { mounted = false; listGeneration++; detailGeneration++; listC
           <template v-if="attempt.context?.kernel === 'agy_tui'">
             <dt>最后确认阶段</dt><dd data-agy-tui-stage>{{ agyTuiStage(attempt) }}</dd>
             <dt>原生侧写完提示</dt><dd>{{ milliseconds(attempt.context.agy_tui_diagnostic?.prompt_written_ms) }}</dd>
+            <template v-if="attempt.context.agy_tui_diagnostic?.pty_output_after_write_ms != null">
+              <dt>写入后首次读到终端字节</dt><dd>{{ milliseconds(attempt.context.agy_tui_diagnostic.pty_output_after_write_ms) }}</dd>
+            </template>
+            <template v-if="attempt.context.agy_tui_diagnostic?.pty_pending_input_bytes != null">
+              <dt>清理前终端待取输入</dt><dd>{{ attempt.context.agy_tui_diagnostic.pty_pending_input_bytes }} 字节</dd>
+            </template>
+            <template v-if="attempt.context.agy_tui_diagnostic?.cli_process_state">
+              <dt>清理前 CLI 进程状态</dt><dd>{{ agyCliProcessState(attempt.context.agy_tui_diagnostic.cli_process_state) }}</dd>
+            </template>
             <dt>原生侧确认输入</dt><dd>{{ milliseconds(attempt.context.agy_tui_diagnostic?.cli_input_ms) }}</dd>
             <dt>原生侧观察到模型步骤</dt><dd>{{ milliseconds(attempt.context.agy_tui_diagnostic?.native_model_step_ms) }}</dd>
             <dt>原生侧首个有效输出</dt><dd>{{ milliseconds(attempt.context.agy_tui_diagnostic?.native_output_ms) }}</dd>

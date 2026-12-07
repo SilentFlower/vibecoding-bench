@@ -12,6 +12,7 @@ import struct
 import subprocess
 import termios
 import time
+from collections import deque
 from contextlib import closing, suppress
 from dataclasses import dataclass
 from hashlib import sha256
@@ -48,6 +49,8 @@ TRANSCRIPT = Path('.gemini/antigravity-cli/brain')
 READY = b'? for shortcuts'
 TERMINAL_STOP_SECONDS = 2
 LIVE_TEXT_POLL_SECONDS = .05
+# Linux 原子打开同一 PTY 的从端，避免重新按路径定位终端。
+TIOCGPTPEER = 0x5441
 INTERNAL_TOOLS = frozenset(('manage_task', 'list_resources', 'read_resource'))
 TERMINAL_CONTROLS = re.compile(r'[\x00-\x08\x0b-\x1f\x7f]')
 ANSI = re.compile(rb'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Za-z0-9])')
@@ -697,6 +700,24 @@ class Terminal:
         self.pending.extend(b'\x1b[200~' + prompt.encode() + b'\x1b[201~\r')
         self.prompt_write_diagnostic = (len(self.pending), diagnostic) if diagnostic is not None else None
 
+    def observe_input_stall(self, diagnostic):
+        """记录停止前的进程状态和终端队列长度。@param diagnostic 本轮诊断。@return 无。"""
+        try:
+            state = Path(f'/proc/{self.process.pid}/stat').read_bytes().rsplit(b')', 1)[-1].split()[0]
+            if state in (b'R', b'S', b'D', b'T', b't', b'Z', b'X', b'I'):
+                diagnostic.facts['cli_process_state'] = state.decode('ascii')
+        except (OSError, IndexError):
+            pass
+        with suppress(OSError, termios.error):
+            peer = fcntl.ioctl(self.master, TIOCGPTPEER, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK | os.O_CLOEXEC)
+            try:
+                # 规范模式会隐藏尚未成行的输入，省略该情况下的队列读数。
+                if not termios.tcgetattr(peer)[3] & termios.ICANON:
+                    queued, = struct.unpack('I', fcntl.ioctl(peer, termios.FIONREAD, struct.pack('I', 0)))
+                    diagnostic.facts['pty_pending_input_bytes'] = queued
+            finally:
+                os.close(peer)
+
     def close(self):
         """关闭原 PTY 并收口原进程组。@return 进程退出码。"""
         if self.process.poll() is None:
@@ -875,6 +896,37 @@ def _live_planner(home, session, after_step):
     return None
 
 
+def checkpoint_unchanged(home, session, step, model):
+    """核对退出进程的最后原生步骤。@param home 原进程目录。@param session 已确认会话。
+    @param step 已确认模型步骤。@param model 已绑定模型。@return 两处档案均停在该步骤。
+    """
+    try:
+        if str(UUID(session)) != session or type(step) is not int or step < 0:
+            return False
+        root = home / TRANSCRIPT / session
+        transcript = root / '.system_generated/logs/transcript_full.jsonl'
+        database = home / TRANSCRIPT.parent / 'conversations' / (session + '.db')
+        if (not _native_id(root) or not transcript.is_file() or transcript.resolve() != transcript
+                or not database.is_file() or database.resolve() != database):
+            return False
+        with transcript.open('rb') as stream:
+            tail = deque(stream, maxlen=1)
+        if not tail or not tail[0].endswith(b'\n'):
+            return False
+        last = json.loads(tail[0])
+        if not isinstance(last, dict) or (last.get('step_index'), last.get('type'), last.get('source'),
+                last.get('status'), last.get('model')) != (step, 'PLANNER_RESPONSE', 'MODEL', 'DONE', model):
+            return False
+        # WAL 里的新输入或生成步骤可能还未进入终态转录，两处都要核对。
+        with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
+            latest = db.execute('''SELECT idx, step_type, status FROM steps
+                WHERE EXISTS (SELECT 1 FROM trajectory_meta WHERE cascade_id=?)
+                ORDER BY idx DESC LIMIT 1''', (session,)).fetchone()
+        return latest == (step, 15, 3)
+    except (OSError, AttributeError, TypeError, ValueError, sqlite3.Error):
+        return False
+
+
 class Conversation:
     """保留同一受管会话的真实 PTY 和当前档案坐标。"""
 
@@ -969,6 +1021,9 @@ class Conversation:
                               allow_empty_suggestion=allow_empty_suggestion, diagnostic=diagnostic)
         except Exception as error:
             if diagnostic is not None:
+                if (isinstance(error, InputError) and str(error) in ('request_cancelled', 'request_deadline_exceeded')
+                        and 'prompt_written_ms' in diagnostic.facts and 'cli_input_ms' not in diagnostic.facts):
+                    terminal.observe_input_stall(diagnostic)
                 diagnostic.failure(error, self.error_cursor if 'prompt_written_ms' in diagnostic.facts else None)
             if isinstance(error, InputError) and str(error) == 'request_cancelled':
                 self._interrupt()
@@ -1028,7 +1083,10 @@ class Conversation:
         started_tool = None
         next_read = 0.
         while True:
-            terminal.advance(until, cancelled)
+            written = diagnostic is not None and 'prompt_written_ms' in diagnostic.facts
+            if terminal.advance(until, cancelled) and written:
+                # 同次推进先读再写，只采纳完整写入之后的读取。
+                diagnostic.observe('pty_output_after_write_ms')
             # 同进程差分重绘可能没有再次输出快捷键提示。以本轮原生完成档案确认回复。
             if not terminal.pending:
                 visible = projection.prefix() if projection else ''

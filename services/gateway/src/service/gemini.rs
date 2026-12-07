@@ -4349,7 +4349,7 @@ async fn drive(
                 cutting_over = true;
                 let (transport, id, until) = (transport.clone(), attempt_id.clone(), reader.deadline);
                 tokio::spawn(async move {
-                    let _ = transport.cancel_agy(&id, token_id, until).await;
+                    let _ = transport.cancel_agy(&id, token_id, until, false).await;
                 });
                 continue;
             }
@@ -4564,7 +4564,8 @@ async fn drive(
                     }
                     return Err(error);
                 }
-                if let Some(error) = agy_tui_session_error(code) {
+                let text_timeout_replay = trusted_tui && event["tui_text_timeout_replay"] == true;
+                if let Some(error) = agy_tui_session_error(code, text_timeout_replay) {
                     if let Some(observer) = observation.as_mut() {
                         observer.finish("local_rejected", Some("agy_tui_session"));
                     }
@@ -4935,7 +4936,7 @@ async fn drive(
                     stopping_tool = true;
                     reader.deadline = Instant::now() + AGY_JOB_CLOSE_LIMIT;
                     let (transport, id, until) = (transport.clone(), attempt_id.clone(), reader.deadline);
-                    tokio::spawn(async move { let _ = transport.cancel_agy(&id, token_id, until).await; });
+                    tokio::spawn(async move { let _ = transport.cancel_agy(&id, token_id, until, false).await; });
                     continue;
                 }
                 let tui = event["backend"] == "agy_tui";
@@ -5126,7 +5127,7 @@ async fn drive(
                             let result = if park_tui {
                                 transport.finish_agy_tools(&original, token_id, json!({"tuiPark":true}), until, false).await
                             } else {
-                                transport.cancel_agy(&original, token_id, until).await
+                                transport.cancel_agy(&original, token_id, until, false).await
                             };
                             if result.is_err() {
                                 tracing::warn!(attempt_id = %original, "AGY历史续轮停放待核对");
@@ -5257,9 +5258,12 @@ async fn drive(
             let cancel_transport = transport.clone();
             let cancel_id = attempt_id.clone();
             let cancel_deadline = reader.deadline;
+            let text_timeout = first_output_timed_out
+                && claim.is_none()
+                && matches!(protocol, ResponseProtocol::Messages);
             tokio::spawn(async move {
                 let _ = cancel_transport
-                    .cancel_agy(&cancel_id, token_id, cancel_deadline)
+                    .cancel_agy(&cancel_id, token_id, cancel_deadline, text_timeout)
                     .await;
             });
         }
@@ -5418,11 +5422,15 @@ async fn drive(
     result
 }
 
-fn agy_tui_session_error(code: &str) -> Option<AppError> {
+fn agy_tui_session_error(code: &str, text_timeout_replay: bool) -> Option<AppError> {
     let (reason, message) = match code {
         "agy_tui_turn_cancelled" => (
             "AGY_TUI_TURN_CANCELLED",
             "原轮已取消。请在当前会话提交新的问题。发起同文新轮时请使用新的客户端会话标识。",
+        ),
+        "agy_tui_session_uncertain" if text_timeout_replay => (
+            "AGY_TUI_SESSION_UNCERTAIN",
+            "原模型提交状态待核对。请保留原请求编号，并在当前会话发一条新消息，例如「继续」。",
         ),
         "agy_tui_session_uncertain" => (
             "AGY_TUI_SESSION_UNCERTAIN",
@@ -5439,6 +5447,22 @@ fn agy_tui_session_error(code: &str) -> Option<AppError> {
         _ => return None,
     };
     Some(AppError::AgyTuiSession { reason, message })
+}
+
+#[test]
+fn agy_text_timeout_replay_keeps_conflict_and_directs_a_new_message() {
+    for (hint, expected) in [
+        (false, "新的客户端会话标识"),
+        (true, "在当前会话发一条新消息"),
+    ] {
+        let error = agy_tui_session_error("agy_tui_session_uncertain", hint).unwrap();
+        assert!(matches!(
+            &error,
+            AppError::AgyTuiSession { reason: "AGY_TUI_SESSION_UNCERTAIN", message }
+                if message.contains(expected)
+        ));
+        assert_eq!(error.into_response().status(), StatusCode::CONFLICT);
+    }
 }
 
 /// 投影受信发送器的输入错误。@param code 私有分类和字段。@return 允许公开的错误。

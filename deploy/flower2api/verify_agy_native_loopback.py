@@ -14,6 +14,7 @@ import sqlite3
 import ssl
 import struct
 import subprocess
+import tarfile
 import tempfile
 import threading
 import time
@@ -69,6 +70,7 @@ class Upstream(BaseHTTPRequestHandler):
     held_requests = {}
     messages_search = False
     system_reminder = False
+    text_timeout_recovery = False
     search_held = threading.Event()
     search_release = threading.Event()
     receipt_side_barrier = threading.Barrier(2)
@@ -296,9 +298,11 @@ class Upstream(BaseHTTPRequestHandler):
             value={'cloudaicompanionProject':'synthetic-project','currentTier':{'id':'standard-tier','name':'Standard'}}
         elif ':fetchAvailableModels' in self.path:
             value = {'models': {name: {'model': native, 'displayName': name} for name, native in self.model_mappings.items()}}
-            if self.messages_search:
-                value.update(defaultAgentModelId=MODEL, webSearchModelIds=[MODEL], agentModelSorts=[{
+            if self.messages_search or self.text_timeout_recovery:
+                value.update(defaultAgentModelId=MODEL, agentModelSorts=[{
                     'displayName':'Gemini','groups':[{'displayName':'Gemini','modelIds':[MODEL]}]}])
+            if self.messages_search:
+                value['webSearchModelIds'] = [MODEL]
                 value['models'][MODEL]['supportedMimeTypes'] = {'image/png':True}
             if self.png_support:
                 value['models'][MODEL]['supportedMimeTypes']={mime:True for mime in ('image/png','image/jpeg','image/gif','audio/wav')}
@@ -332,6 +336,9 @@ class Upstream(BaseHTTPRequestHandler):
 
     def do_GET(self):
         """提供固定原版启动所需的合成身份，禁止读取真实账号。@return 无。"""
+        if self.text_timeout_recovery and self.path != '/oauth2/v2/userinfo':
+            self.send_error(404)
+            return
         require(self.path=='/oauth2/v2/userinfo','原生GET偏离合成身份入口')
         raw=json.dumps({'id':'synthetic-user','email':'synthetic@example.test','verified_email':True}).encode()
         self.send_response(200);self.send_header('Content-Type','application/json')
@@ -364,6 +371,7 @@ class Binding(BaseHTTPRequestHandler):
     continuation_mode = 'claim'
     long_generation = False
     progress_prompt_protocol = False
+    agy_request_backend = None
     hold_preparation = None
 
     def log_message(self,*args):
@@ -386,6 +394,8 @@ class Binding(BaseHTTPRequestHandler):
                 value['agy_generation_seconds']=240
             if self.progress_prompt_protocol:
                 value['agy_progress_prompt_protocol'] = 1
+            if self.agy_request_backend:
+                value['agy_request_backend'] = self.agy_request_backend
             if self.continuation_mode != 'claim':
                 value.update(agy_tool_continuation_protocol=1, agy_tool_continuation_mode=self.continuation_mode)
         else:
@@ -2502,19 +2512,125 @@ def verify_reliability(request, wait_idle, base):
         'history_without_turn':True,'elapsed_seconds':round(elapsed,3),'real_model_submissions':0}
 
 
+def verify_text_timeout_recovery(request, wait_idle, request_ids, log_mode):
+    """核对真实终端写入后静默和同会话恢复。@param request 网关入口。
+    @param wait_idle 原执行退出检查。@param request_ids 请求根列表。@param log_mode 预期日志级别。
+    @return 脱敏结果。
+    """
+    def user_generations():
+        """按原厂提交标记识别主对话调用。@return 已发送的主对话请求。"""
+        generations = []
+        for call in Upstream.calls:
+            contents = call['body']['request']['contents']
+            if contents and contents[-1]['role'] == 'user' and any(
+                    part.get('text', '').startswith('<USER_REQUEST>\n') for part in contents[-1]['parts']):
+                generations.append(contents)
+        return generations
+
+    path, sid = '/v1/messages', str(uuid.uuid4())
+    previous_result = 'TLS_PREVIOUS_READ_RESULT'
+    first = {'model': MODEL, 'max_tokens': 1024, 'messages': [
+        {'role': 'user', 'content': '先读取合成文件。'},
+        {'role': 'assistant', 'content': [{'type': 'tool_use', 'id': 'call_finished_read',
+                                           'name': 'Read', 'input': {'file_path': 'synthetic.txt'}}]},
+        {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'call_finished_read',
+                                      'content': previous_result}]},
+        {'role': 'assistant', 'content': '已读取合成文件。'},
+        {'role': 'user', 'content': 'TLS_SYNTHETIC_TEXT'},
+    ]}
+    status, raw = request(path, first, session_id=sid)
+    require(status == 200, '确认前文请求失败。'+str(status)+' '+raw.decode()[:250])
+    wait_idle()
+    confirmed = [*first['messages'], {'role': 'assistant', 'content': json.loads(raw)['content']}]
+    checkpoint, = Path('/native/agy-tui-sessions').glob('*/*/session.json')
+    ready = json.loads(checkpoint.read_bytes())
+    require(ready['phase'] == 'ready', '原厂前文未写入确认点')
+    workspace = ready.get('workspace')
+    work = (checkpoint.parent / 'workspaces' / workspace if workspace else checkpoint.parent) / 'work'
+    pids = []
+    for process in Path('/proc').iterdir():
+        if process.name.isdecimal():
+            try:
+                if (process / 'cwd').readlink() == work and b'flower-agy-tui\0' in (process / 'cmdline').read_bytes():
+                    pids.append(int(process.name))
+            except OSError:
+                continue
+    require(len(pids) == 1, '无法定位已确认会话的交互进程')
+    original = {'role': 'user', 'content': '选择方案 A'}
+    stalled = {**first, 'stream': True, 'messages': [*confirmed, original]}
+    calls = len(Upstream.calls)
+    main_calls = len(user_generations())
+    require(main_calls == 1, '夹具应观察到一次原厂主对话请求')
+    try:
+        # 暂停的原厂进程仍持有 PTY。网关可完成写入，但原生档案不会新增用户步骤。
+        os.kill(pids[0], signal.SIGSTOP)
+        status, raw = request(path, stalled, session_id=sid)
+        require(status == 503, '静默请求没有按首输出截止结束。'+str(status)+' '+raw.decode()[:250])
+        timed_out = request_ids[-1]
+        wait_idle()
+    finally:
+        try:
+            os.kill(pids[0], signal.SIGCONT)
+        except ProcessLookupError:
+            pass
+    diagnostic_deadline = time.monotonic() + 10
+    while True:
+        status, raw = request('/admin/request-diagnostics/'+timed_out, admin=True)
+        if status == 200 and (attempts := (detail := json.loads(raw))['attempts']):
+            context = attempts[-1]['context']
+            if context.get('control_state') == 'cancelled':
+                break
+        require(time.monotonic() < diagnostic_deadline, '缺少原生取消诊断')
+        time.sleep(.1)
+    diagnostic = context['agy_tui_diagnostic']
+    pending_input = len(original['content'].encode()) + len(b'\x1b[200~\x1b[201~\r')
+    require(detail['request']['error_stage'] == 'first_output_timeout' and detail['request']['log_mode'] == log_mode
+            and diagnostic['prompt_written_ms'] >= 0 and diagnostic['cli_process_state'] == 'T'
+            and diagnostic['pty_pending_input_bytes'] == pending_input
+            and not diagnostic.keys() & {'cli_input_ms', 'native_model_step_ms', 'native_output_ms'},
+            '真实终端在取消前的输入队列、进程状态或超时归属不符')
+    status, raw = request(path, stalled, session_id=sid)
+    require(status == 409 and len(Upstream.calls) == calls, '原样重试重新触发了模型')
+    rejection = json.loads(raw)['error']
+    require(rejection['code'] == 'AGY_TUI_SESSION_UNCERTAIN' and '在当前会话发一条新消息' in rejection['message'],
+            '原样重试没有引导在原会话发新消息')
+    continued = {**first, 'messages': [*confirmed, original, {'role': 'user', 'content': '继续'}]}
+    status, raw = request(path, continued, session_id=sid)
+    require(status == 200 and '本地TLS回复'.encode() in raw, '新消息无法在原会话恢复。'+str(status)+' '+raw.decode()[:300])
+    wait_idle()
+    generations = user_generations()
+    wire = json.dumps(generations[-1], ensure_ascii=False)
+    require(len(generations) == main_calls + 1 and wire.count(original['content']) == 1
+            and wire.count(previous_result) == 1 and '继续' in wire,
+            '新轮未保留原选择或已完成的工具结果，或重复触发了模型')
+    after_recovery = len(Upstream.calls)
+    require(request(path, continued, session_id=sid)[0] >= 400 and len(Upstream.calls) == after_recovery,
+            '同一恢复轮被再次派发')
+    following = {**first, 'messages': [*continued['messages'], {'role': 'assistant', 'content': json.loads(raw)['content']},
+                                     {'role': 'user', 'content': '恢复后再问'}]}
+    require(request(path, following, session_id=sid)[0] == 200 and len(user_generations()) == main_calls + 2,
+            '恢复后原会话无法接下一问')
+    wait_idle()
+    return {'log_mode': log_mode, 'timeout_status': 503, 'old_replay_status': 409, 'same_session_reply': True,
+            'pty_pending_input_bytes': pending_input, 'cli_process_state': 'T',
+            'new_round_submissions': 1, 'following_question': True}
+
+
 def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,kernel_selection=False,tool_deadlines=False,parallel_tools=False,
            *, shared_models=False, live_capacity=False, messages_search=False, continuation_modes=False,
            tool_receipts=False, system_reminder=False, reliability=False, candidate_runtime=False,
-           system_reminder_rollback_source=None):
+           system_reminder_rollback_source=None, text_timeout_recovery=False):
     """执行真实公共业务。@param homoglyph 检验系统策略。@param capture_off 验证关闭采集。@param png 核对图片与工具历史。@param installed_adapter 使用镜像内适配器。@param kernel_selection 验证内核切换。@param tool_deadlines 验证跨首轮期限的工具链。@param parallel_tools 验证同名工具。
     @param candidate_runtime 使用候选镜像内置发送器及同批控制网关。
-    @param system_reminder_rollback_source 隔离挂载的旧 AGY Python 模块。@return 脱敏验证摘要。
+    @param system_reminder_rollback_source 隔离挂载的旧 AGY Python 模块。
+    @param text_timeout_recovery 核对真实交互终端静默后的原会话恢复。@return 脱敏验证摘要。
     """
     require(os.geteuid()==1001,'原生业务探针必须使用UID1001')
     os.umask(0o077)
     Upstream.png_support=png
     Upstream.messages_search=messages_search
     Upstream.system_reminder=system_reminder
+    Upstream.text_timeout_recovery=text_timeout_recovery
     if messages_search:
         Upstream.model_mappings = {**Upstream.model_mappings, MESSAGES_LOW_MODEL: SHARED_MODELS['gemini-3.8-flash-low']}
     if shared_models:
@@ -2532,6 +2648,14 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
         'agy':{'protocol_version':1,'source_sha256':SOURCE_SHA,'module_root':'/opt/v3/python' if installed_adapter else '/opt/orchestrator',
             'binary_path':'/usr/local/bin/agy-1.5.9','work_root':'/state/native',
             'max_workers':3 if live_capacity else 1,'memory_mib':1536 if png or live_capacity or Path('/opt/claude-code').is_file() else 768}}
+    if text_timeout_recovery:
+        candidate, = Path('/run/v3/agy-kernels').iterdir()
+        registration = json.loads((candidate / 'kernel.json').read_bytes())
+        config['agy'].update(protocol_version=2, backend='agy_tui', adapter_revision=candidate.name,
+            source_sha256=registration['source_sha256'], module_root=str(candidate),
+            binary_path='/usr/local/bin/agy-1.5.20', work_root='/native/agy/kernels/'+candidate.name)
+        Binding.agy_request_backend = 'agy_tui'
+        Binding.long_generation = True
     if capture_off:config.pop('native_capture_dir')
     Path('/state/sender.json').write_text(json.dumps(config))
     if tool_receipts:
@@ -2552,7 +2676,7 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
         headers={'x-api-key':'synthetic-admin' if admin else token,'content-type':'application/json'}
         if not admin:headers['X-Synthetic-Ingress']='never-upstream'
         if session_id is not None:headers['X-Session-Id']=session_id
-        if (messages_search or continuation_modes or tool_receipts or system_reminder) and path=='/v1/messages':
+        if (messages_search or continuation_modes or tool_receipts or system_reminder or text_timeout_recovery) and path=='/v1/messages':
             headers['user-agent']='claude-cli/2.1.293 (external, cli)' if body.get('stream') else 'python-httpx/0.28.1'
         value=Request('http://127.0.0.1:5674'+path,data=json.dumps(body).encode() if body is not None else None,headers=headers,
             method='PUT' if body is not None and (path=='/admin/settings' or path.startswith('/admin/accounts/')) else None)
@@ -2622,8 +2746,13 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
                 database.execute("INSERT INTO api_tokens(name,token,allowed_accounts,status) VALUES('other','synthetic-other','1','active')")
             if live_capacity:
                 database.execute('UPDATE accounts SET concurrency=3 WHERE id=1')
-        require(request('/admin/settings',{'request_diagnostics_log_mode':'debug'},admin=True)[0]==200,'测试日志模式设置失败')
+        log_mode = 'info' if text_timeout_recovery and capture_off else 'debug'
+        require(request('/admin/settings',{'request_diagnostics_log_mode':log_mode},admin=True)[0]==200,'测试日志模式设置失败')
         base='/v1beta/models/'+MODEL+':'
+        if text_timeout_recovery:
+            result = verify_text_timeout_recovery(request, wait_idle, request_ids, log_mode)
+            database.close()
+            return result
         if system_reminder:
             def rollback():
                 """等待原监督器收口，让同一 sender 加载挂载的旧适配。@return 无。"""
@@ -2895,6 +3024,7 @@ def main():
     parser.add_argument('--reliability', action='store_true')
     parser.add_argument('--system-reminder', action='store_true')
     parser.add_argument('--system-reminder-rollback-source', type=Path)
+    parser.add_argument('--text-timeout-recovery', action='store_true')
     parser.add_argument('--claude-code', type=Path)
     args=parser.parse_args()
     installed_adapter=args.installed_adapter or args.png or args.kernel_selection
@@ -2907,7 +3037,8 @@ def main():
             shared_models=args.shared_models,live_capacity=args.live_capacity,messages_search=args.messages_search,
             continuation_modes=args.continuation_modes,tool_receipts=args.tool_receipts,
             system_reminder=args.system_reminder,reliability=args.reliability,candidate_runtime=bool(args.control_image),
-            system_reminder_rollback_source=args.system_reminder_rollback_source)
+            system_reminder_rollback_source=args.system_reminder_rollback_source,
+            text_timeout_recovery=args.text_timeout_recovery)
         print(json.dumps(result, ensure_ascii=False))
         return
     require(bool(args.image),'需要明确的固定原版测试镜像')
@@ -2948,6 +3079,20 @@ def main():
             str(folder):{'bind':'/state','mode':'rw'},
             str(folder/'capture'):{'bind':'/flows','mode':'rw'},
             str(folder/'trust.pem'):{'bind':'/etc/ssl/certs/ca-certificates.crt','mode':'ro'}}
+        if args.text_timeout_recovery:
+            from agy_artifact import prepare_registration
+            from agy_kernel_release import REGISTRATION_KERNELS
+
+            registration = folder / 'registration'
+            archive = prepare_registration(root, registration)
+            with tarfile.open(archive, 'r:gz') as packed:
+                packed.extractall(registration, filter='data')
+            candidate = registration / REGISTRATION_KERNELS[1]
+            volumes[str(candidate)] = {'bind': '/run/v3/agy-kernels/'+candidate.name, 'mode': 'ro'}
+            native = folder / 'native'
+            native.mkdir(mode=0o700)
+            os.chown(native, 1001, 1001)
+            volumes[str(native)] = {'bind': '/native', 'mode': 'rw'}
         if installed_adapter:
             del volumes[str(package/'agy_runtime')]
         if args.control_image:
@@ -2992,7 +3137,8 @@ def main():
                 ('--tool-deadlines',args.tool_deadlines),('--shared-models',args.shared_models),
                 ('--live-capacity',args.live_capacity),('--messages-search',args.messages_search),
                 ('--continuation-modes',args.continuation_modes),('--tool-receipts',args.tool_receipts),
-                ('--system-reminder', args.system_reminder),('--reliability',args.reliability)):
+                ('--system-reminder', args.system_reminder),('--reliability',args.reliability),
+                ('--text-timeout-recovery', args.text_timeout_recovery)):
             if enabled:probe.append(flag)
         account_image = candidate_images['account'] if candidate_images else args.image
         container=client.containers.run(account_image,probe,entrypoint=['python3'],detach=True,
@@ -3009,6 +3155,7 @@ def main():
         if args.tool_receipts:evidence=root/'.trellis/.runtime/agy-tool-receipts-private'
         if args.reliability:evidence=root/'.trellis/.runtime/agy-tool-reliability-private'
         if args.system_reminder:evidence=root/'.trellis/.runtime/agy-system-reminder-private'
+        if args.text_timeout_recovery:evidence=root/'.trellis/.runtime/agy-text-timeout-recovery-private'
         if candidate_images:
             evidence = evidence.with_name(evidence.name + '-candidate')
         if evidence.exists():shutil.rmtree(evidence)
