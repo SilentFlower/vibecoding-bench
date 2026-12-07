@@ -18,6 +18,7 @@ pub(super) struct BatchKey {
     calls: String,
     prefix: String,
     pub(super) shape: String,
+    pub(super) followup: bool,
 }
 
 impl BatchKey {
@@ -47,6 +48,20 @@ impl BatchKey {
             calls: ids.map_or_else(String::new, |ids| digest((model, ids))),
             prefix: by_prefix,
             shape: digest(&arguments),
+            followup: false,
+        }
+    }
+
+    /// 为同一已回填批次之后的新问题创建可重读身份。@param body 完整新正文摘要。@return 独立且无旧批次别名的键。
+    pub(super) fn followup(&self, body: &str) -> Self {
+        let exact = digest(("tui_tool_followup", &self.exact, body));
+        Self {
+            prefix: exact.clone(),
+            exact,
+            token: self.token,
+            calls: String::new(),
+            shape: self.shape.clone(),
+            followup: true,
         }
     }
 }
@@ -273,6 +288,30 @@ impl ReceiptStore {
         .bind(key).bind(source).execute(&self.0).await.map_err(storage_error)?;
         Ok(())
     }
+
+    /// 持久化原作业的停放证明。@param key 批次。@param source 原 HTTP 根。
+    /// @param active 原会话作用域。@param parked 停放后作用域。@return 同批次已可用历史续轮。
+    pub(super) async fn source_parked(
+        &self,
+        key: &str,
+        source: &str,
+        active: &str,
+        parked: &str,
+    ) -> Result<bool, AppError> {
+        let row = sqlx::query(
+            "UPDATE agy_tool_receipts SET source_closed=1,phase='ready',session_scope=$4
+             WHERE batch_key=$1 AND source_id=$2 AND session_scope IN ($3,$4)
+                AND phase IN ('waiting','ready')",
+        )
+        .bind(key)
+        .bind(source)
+        .bind(active)
+        .bind(parked)
+        .execute(&self.0)
+        .await
+        .map_err(storage_error)?;
+        Ok(row.rows_affected() == 1)
+    }
 }
 
 #[cfg(test)]
@@ -310,12 +349,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(store.find(&key).await.unwrap().unwrap().phase, "waiting");
-        store.source_closed(&key.exact, &source).await.unwrap();
+        assert!(!store.source_parked(&key.exact, &source, "other", "parked").await.unwrap());
+        assert!(!store.source_parked(&key.exact, "different-source", "session", "parked").await.unwrap());
+        assert!(store.source_parked(&key.exact, &source, "session", "parked").await.unwrap());
         let ready = store.find(&key).await.unwrap().unwrap();
         assert_eq!(ready.phase, "ready");
+        assert_eq!(ready.scope, "parked");
+        assert!(!store.start_sending(&waiting, None, "stale", "same-body", "session").await.unwrap());
         let (left, right) = tokio::join!(
-            store.start_sending(&ready, None, "first", "same-body", "session"),
-            store.start_sending(&ready, None, "parallel", "same-body", "session"),
+            store.start_sending(&ready, None, "first", "same-body", "parked"),
+            store.start_sending(&ready, None, "parallel", "same-body", "parked"),
         );
         let winner = if left.unwrap() {
             assert!(!right.unwrap());
@@ -342,13 +385,13 @@ mod tests {
         assert_eq!(retry.body, "same-body");
         assert!(
             restarted
-                .start_sending(&retry, None, "recovery-unsent", "same-body", "session")
+                .start_sending(&retry, None, "recovery-unsent", "same-body", "parked")
                 .await
                 .unwrap()
         );
         assert!(
             !restarted
-                .start_sending(&retry, None, "duplicate", "same-body", "session")
+                .start_sending(&retry, None, "duplicate", "same-body", "parked")
                 .await
                 .unwrap()
         );
@@ -362,7 +405,7 @@ mod tests {
         assert!(!restored.recovered);
         assert!(
             restarted
-                .start_sending(&restored, None, "recovery", "same-body", "session")
+                .start_sending(&restored, None, "recovery", "same-body", "parked")
                 .await
                 .unwrap()
         );

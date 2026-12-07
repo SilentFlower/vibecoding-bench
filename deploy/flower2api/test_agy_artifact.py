@@ -477,7 +477,7 @@ with tempfile.TemporaryDirectory() as folder:
     binding = {'account_id': 14, 'environment_id': '1' * 32, 'environment_generation': 68}
     config = {**binding, 'source_sha256': supervisor.interactive.SOURCE_SHA, 'memory_mib': 0,
               'work_root': str(root / 'work'), 'session_root': str(root / 'sessions'),
-              'binary_path': str(root / 'synthetic-binary')}
+              'binary_path': str(root / 'synthetic-binary'), 'capture_root': str(root / 'capture')}
     config_path = root / 'config.json'
     atomic_json(config_path, config)
     path = root / 'sessions' / 'input-rejections.json'
@@ -501,6 +501,11 @@ with tempfile.TemporaryDirectory() as folder:
             assert supervisor.main() == 0
             events = [call.args[0] for call in output.return_value.emit.call_args_list]
         assert [event['type'] for event in events] == ['supervisor_ready', *['rejected'] * len(requests)]
+        for request, event in zip(requests, events[1:], strict=True):
+            if request['account_id'] == binding['account_id']:
+                assert event['capture_status'] == ('queued' if request['capture_enabled'] else 'disabled')
+            else:
+                assert 'capture_status' not in event
         return [event['code'] for event in events[1:]]
 
     setting = {'generationConfig': {'candidateCount': 2}}
@@ -768,7 +773,7 @@ from agy_runtime.contract import InputError
 
 system_prompt.RULE_FILE = Path(sys.argv[2]) / 'agy_runtime/resources/system-prompt-homoglyph-v1.json'
 submitted, exit_process, tool_waiting = Event(), Event(), Event()
-events, actors, delivered = [], [], []
+events, actors, delivered, prompts = [], [], [], []
 
 def capture(event):
     native = event.get('event', {})
@@ -797,6 +802,7 @@ class Actor(supervisor.interactive.Conversation):
 
     def ask(self, prompt, until, cancelled, *, before_write, **options):
         before_write()
+        prompts.append((prompt, options.get('images')))
         answer = {'session': str(UUID(int=len(actors))), 'worker_id': str(UUID(int=99)),
                   'step': 1, 'text': '合成回复', 'usage': {}}
         if prompt == '原厂失败':
@@ -809,6 +815,8 @@ class Actor(supervisor.interactive.Conversation):
             raise InputError('agy_tui_process_ended')
         if prompt in ('工具等待', '回填超时'):
             answer['calls'] = [{'id': 'native-call', 'name': 'Agent', 'args': {'prompt': '合成派工'}}]
+        if prompt == '普通工具等待':
+            answer['calls'] = [{'id': 'bash-call', 'name': 'Bash', 'args': {'command': 'printf synthetic'}}]
         if prompt == '子轮交接':
             answer['calls'] = [{'id': 'child-result', 'name': 'SubagentHandback', 'args': {'summary': '合成子轮结果'}}]
         return answer
@@ -836,11 +844,11 @@ with tempfile.TemporaryDirectory() as folder:
         owner = supervisor.TuiSupervisor(config)
         owner.pool.acquire.side_effect = lambda: os.open(os.devnull, os.O_RDONLY)
 
-        def submit(number, contents, session='a' * 64, tools=None, **handoff):
+        def submit(number, contents, session='a' * 64, tools=None, generation=1, **handoff):
             request = str(UUID(int=number))
             owner.submit({'type': 'submit', 'schema_version': 1, **binding, 'request_id': request,
-                'client_session': session, 'credential_snapshot': {'account_id': 14, 'credential_generation': 1,
-                    'access_token': 'synthetic-token', 'expires_at': now + 60000, 'email': 'agent@example.invalid'},
+                'client_session': session, 'credential_snapshot': {'account_id': 14, 'credential_generation': generation,
+                    'access_token': f'synthetic-token-{generation}', 'expires_at': now + 60000, 'email': 'agent@example.invalid'},
                 'api_token_id': 3, 'model': 'gemini-3.8-flash-low', 'native_model': 'MODEL_GEMINI_3_8_FLASH',
                 'deadline_unix_ms': now + 20000, 'capture_enabled': False,
                 'body': {'contents': contents, **({'tools': tools} if tools else {})}, **handoff})
@@ -906,7 +914,17 @@ with tempfile.TemporaryDirectory() as folder:
             changed = [{**result, 'response': {'content': '被替换的工具结果'}}]
             wrong = [*history[:-1], {'parts': [{'functionResponse': changed[0]}]}, row('继续')]
             assert settle(submit(11, wrong, session='c' * 64))[-1]['code'] == 'agy_tui_history_mismatch'
-            assert settle(submit(12, [*history, row('继续')], session='c' * 64))[-1]['status'] == 'completed'
+            flags = {'session': 'c' * 64, 'tui_tool_followup': True, 'messages_history': True}
+            for n, contents, overrides in ((32, wrong, {}), (33, [*history, row('继续')], {'session': '0' * 64})):
+                try:
+                    submit(n, contents, **{**flags, **overrides})
+                except InputError as error:
+                    assert str(error) in ('agy_tui_history_mismatch', 'agy_tui_history_unverified')
+                else:
+                    raise AssertionError('追问缺少同批次的退出证明')
+            continued = [*history[:2], {'role': 'user', 'parts': [*history[-1]['parts'], {'text': '继续'}]}]
+            assert settle(submit(12, continued, **flags))[-1]['status'] == 'completed'
+            assert prompts[-1][0] == '继续'
             assert len(delivered) == 1 and actors[-1].history
 
             owner.config['max_workers'] = 2
@@ -987,6 +1005,48 @@ with tempfile.TemporaryDirectory() as folder:
                 assert str(error) == 'gemini_pending_results_mismatch'
             else:
                 raise AssertionError('已恢复的原批次被重复提交')
+
+            tool_waiting.clear()
+            bash = {'id': 'bash-call', 'name': 'Bash', 'args': {'command': 'printf synthetic'}}
+            bash_tools = [{'functionDeclarations': [{'name': 'Bash', 'parametersJsonSchema': {'type': 'object'}}]}]
+            bash_input = [row('普通工具等待')]
+            bash_history = [*bash_input, {'role': 'model', 'parts': [{'text': '合成回复'}, {'functionCall': bash}]},
+                            {'role': 'user', 'parts': [{'functionResponse': {'id': bash['id'], 'name': bash['name'],
+                                                             'response': {'result': '合成工具回执'}}}]}]
+            hot = submit(34, bash_input, session='1' * 64, tools=bash_tools, messages_history=True)
+            assert tool_waiting.wait(3)
+            assert events[-1]['event']['native_tui_tool_can_park'] is True
+            assert events[-1]['event']['native_tui_tool_parkable'] is False
+            rotated = submit(35, [row('其它会话使用新代')], session='2' * 64, generation=2)
+            owner.finish_tools({**parked, 'request_id': str(UUID(int=42)), 'previous_request_id': hot,
+                                'body': {'contents': bash_history}}, Event())
+            hot_binding = {'previous_tool_attempt': hot, 'previous_tool_revision': owner.revision}
+            try:
+                submit(36, bash_history, session='1' * 64, tools=bash_tools, generation=2, **hot_binding)
+            except InputError as error:
+                assert str(error) == 'tool_continuation_identity'
+            else:
+                raise AssertionError('新代抢占了仍有效的原生工具作业')
+            hot_next = submit(37, bash_history, session='1' * 64, tools=bash_tools, **hot_binding)
+            with owner.condition:
+                assert owner.condition.wait_for(lambda: hot_next in owner.finished and rotated in owner.finished, timeout=3)
+            assert len(delivered) == 2
+            assert [item['credential_generation'] for item in events if item.get('request_id') == hot_next
+                    and item.get('event', {}).get('type') == 'tool_results_delivered'] == [1]
+
+            tool_waiting.clear()
+            cold = submit(38, bash_input, session='3' * 64, tools=bash_tools, generation=2, messages_history=True)
+            assert tool_waiting.wait(3)
+            owner.finish_tools({**parked, 'request_id': str(UUID(int=43)), 'previous_request_id': cold}, Event())
+            assert settle(cold)[-1]['history_closed']['request_id'] == cold
+            png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgZGIGAAAOAAfXb+R4AAAAAElFTkSuQmCC'
+            suffix = [{'text': '有一个 env'}, {'inlineData': {'mimeType': 'image/png', 'data': png}},
+                      {'text': 'UserPromptSubmit hook additional context: 合成补充'}]
+            continuation = [*bash_history[:2], {'role': 'user', 'parts': [*bash_history[-1]['parts'], *suffix]}]
+            next_request = submit(39, continuation, session='3' * 64, tools=bash_tools, generation=3, messages_history=True)
+            assert settle(next_request)[-1]['status'] == 'completed'
+            assert '有一个 env' in prompts[-1][0] and '合成补充' in prompts[-1][0] and prompts[-1][1]
+            assert '合成工具回执' in ''.join(actors[-1].history.pages) and len(delivered) == 2
         finally:
             exit_process.set()
             owner.close()

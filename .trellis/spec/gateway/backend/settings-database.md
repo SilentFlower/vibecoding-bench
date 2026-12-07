@@ -856,6 +856,7 @@ V2 的 `POST /v1/messages` 调用方协议头与 V1 `services/runtime/src/contro
 - `gateway.request-records.6`由`request_records_schema.rs`定义：根表追加可空TEXT列`platform/entry_protocol/requested_model`，尝试表追加`platform/kernel_version/actual_model`及对应查询索引。步骤1—5保持原摘要，发布精确源码映射同步。
 - `RequestDiagnostic.context.replay_of_request_id`为可缺省字符串，关联已受理工具续轮的 HTTP 根 UUID。
 - `AgyAttemptTrace::tool_finalized(status)`只更新工具结果；`finalized(status)`仅由已核对的`job_finalized`调用，限定更新`control_state/control_observed_at`。
+- AGY V2 `AttemptDiagnostic.context.agy_tui_timing` 按本次尝试记录可选的 `worker_acquired_ms`、`prompt_write_ms`、`tool_results_delivered_ms`、`late_output_ms` 和 `recovery_attempts`。请求详情在处理链路展示这些时间点和私有响应头、首次有效输出。
 - 列表支持 `outcome=completed`。列表与详情中的根请求及末次尝试可返回 `outcome: "completed"`。
 - 管理采集沿`GET /admin/request-diagnostics/:request_id/captures/:attempt_id`。受信内部读取为`GET /internal/v3/native-captures/:account_id/:attempt_id?platform=antigravity`；独立入站发布为`POST /internal/v3/agy-ingress/:account_id/:attempt_id`，正文精确包含`environment_generation:StrictInt`与`ingress:dict`。
 
@@ -868,6 +869,7 @@ V2 的 `POST /v1/messages` 调用方协议头与 V1 `services/runtime/src/contro
 - 工具回填重读保留自身 HTTP 根和状态，记录原账号及 `replay_of_request_id`。成功重读标记 `cache_hit`，已发 SSE 响应头后读到错误终态标记 `incomplete`。重读根的尝试数为 0，源用量归原发送。响应帧在网关内存随原截止回收，诊断不保存额外的响应副本。
 - 源用量来自Gemini usageMetadata，输入/输出/缓存读取/思考/总量分别保留，累计字段取最大值。缺省为未知，真实零保持零。原始用量最多32字段、每数组32项及4096字节，字符串扩展被移除；缺失必要计数、畸形或截断标记不完整。源模型版本使用安全标识。私有响应头耗时标记agy_account_sender来源；首次有效输出另计。
 - 摘要仅存显式元数据、受控状态及账号域工具散列；正文和工具参数留在权限控制的内容视图。模式在HTTP入口冻结，debug与账号目录共同决定采集；同HTTP恢复复用原策略。诊断队列及采集故障只形成缺口，保持原业务提交、重试、字节及许可语义。
+- AGY V2 的阶段时间由已核对尝试、环境、修订及凭据代次的私有回执填充。登记前拒绝可在同一受信回执携带 `capture_status`。`queued` 配合 Debug 脱敏完整正文策略时，管理端使用根请求关联查询拒绝入口。可信凭据修正前的拒绝归原尝试，实际重发使用独立尝试。
 - 快照来源分别为gateway_http_ingress/http_logical_bytes、decoded_gemini_input和cortex_submission/native_cascade_prompt_sections。原始HTTP长度/摘要在脱敏前计算；显示副本脱敏重复秘密。入口保留既有captured_at_ms；入站旁路缺失显示unavailable。最终TLS线字节沿未采集状态，不以Cortex提交替代。
 - 私有快照位于固定账号环境的flows/api/agy-prepared/snapshots及ingress/snapshots；读取先核对持久请求/尝试/平台，再核对唯一AGY环境和文件归属。服务Bearer、代次、标准UUID、目录FD、NOFOLLOW、单硬链接、0600文件、白名单和七天期限共同保护。读取保持环境休眠，管理响应no-store。
 - 正文预览共享2MiB，头128KiB，单快照6MiB；每账号原生/入口快照及历史调试材料共同计入1GiB。共享非阻塞文件锁串行容量淘汰，空间不足丢弃采集。后台按实际AGY映射清理过期快照；历史原始目录仅在账号匹配、worker已退役且过期后清理。新原始执行材料沿临时worker目录与原关闭清理。
@@ -887,6 +889,7 @@ V2 的 `POST /v1/messages` 调用方协议头与 V1 `services/runtime/src/contro
 | 匿名 / 错请求或账号 / 链接或越界 | 鉴权拒绝 / 归属拒绝 / 受控采集失败 |
 | info / 账号关闭 / 文件缺失或过期 | 摘要 / 已关闭 / missing或expired；读取不触发模型 |
 | 入站发布超时或旧组件不支持 | 缺口可见，业务继续原单次提交 |
+| 送达确认后处于首输出等待 / 首输出已超期 | `ping` 和送达耗时可观测 / 超期后观察到的有效帧单独记录 |
 
 ### 5. Scenarios and Examples
 

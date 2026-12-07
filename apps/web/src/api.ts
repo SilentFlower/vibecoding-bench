@@ -629,6 +629,13 @@ export interface DiagnosticContext {
   conversation_id?: string | null
   trajectory_id?: string | null
   native_model_calls?: number | null
+  agy_tui_timing?: {
+    worker_acquired_ms?: number | null
+    prompt_write_ms?: number | null
+    tool_results_delivered_ms?: number | null
+    late_output_ms?: number | null
+    recovery_attempts?: number | null
+  } | null
   tui_reservation_id?: string | null
   tui_body_source?: 'interactive_cli' | 'account_sender' | null
   tui_model_response_received?: boolean | null

@@ -426,6 +426,21 @@ pub struct DiagnosticPreprocessing {
     pub action: DiagnosticPreprocessingAction,
 }
 
+/// 已认证的 AGY V2 阶段耗时，从本次发送尝试开始计时。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgyTuiTiming {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_acquired_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_write_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_results_delivered_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub late_output_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_attempts: Option<u8>,
+}
+
 /// 跨平台入口、执行身份及源事实；不保存正文、凭据或任意原生事件。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -445,6 +460,8 @@ pub struct DiagnosticContext {
     /// 原厂执行体固定时，单轮实际运行的 AGY 交互适配摘要。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_adapter_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agy_tui_timing: Option<AgyTuiTiming>,
     pub submitted_model: Option<String>,
     pub response_model_version: Option<String>,
     pub credential_generation: Option<i64>,

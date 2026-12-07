@@ -269,10 +269,22 @@ class TuiSupervisor:
             'source_sha256': interactive.SOURCE_SHA, 'backend': INTERACTIVE, 'protocol_version': 2,
             'adapter_revision': self.revision, **fields})
 
+    def _owns_submission(self, value):
+        return value.get('type') == 'submit' and all(
+            type(value.get(key)) is type(self.config[key]) and value[key] == self.config[key]
+            for key in ('account_id', 'environment_id', 'environment_generation'))
+
+    def _capture_status(self, enabled):
+        if enabled is not True:
+            return 'disabled'
+        try:
+            private_directory(Path(self.config['capture_root']))
+        except (KeyError, OSError, TypeError, ValueError):
+            return 'failed'
+        return 'queued'
+
     def _record_rejection(self, value, error):
-        if (value.get('type') != 'submit' or value.get('capture_enabled') is not True
-                or any(type(value.get(key)) is not type(self.config[key]) or value[key] != self.config[key]
-                       for key in ('account_id', 'environment_id', 'environment_generation'))):
+        if not self._owns_submission(value) or value.get('capture_enabled') is not True:
             return
         # 诊断单独持锁，文件系统故障不改变已发出的私有拒绝及作业状态。
         with self.diagnostic_lock:
@@ -295,10 +307,12 @@ class TuiSupervisor:
         if raw.get('type') != 'submit':
             raise InputError('agy_tui_operation_unsupported')
         projection = raw.get('tui_projection', False)
-        if type(projection) is not bool:
+        followup = raw.get('tui_tool_followup', False)
+        if type(projection) is not bool or type(followup) is not bool:
             raise InputError('agy_tui_projection_invalid')
         value = validate_submission({key: item for key, item in raw.items()
-            if key not in ('client_session', 'tui_projection', 'messages_history', 'previous_tool_attempt', 'previous_tool_revision')}, self.config)
+            if key not in ('client_session', 'tui_projection', 'messages_history', 'previous_tool_attempt',
+                           'previous_tool_revision', 'tui_tool_followup')}, self.config)
         value['messages_history'] = raw.get('messages_history') is True
         value['tui_projection'] = projection
         body = value['body']
@@ -306,6 +320,8 @@ class TuiSupervisor:
         expected_revision = raw.get('previous_tool_revision')
         if (original is None) != (expected_revision is None):
             raise InputError('tool_continuation_identity')
+        if followup and original is not None:
+            raise InputError('agy_tui_history_unverified', field='/body/contents')
         if value.get('gif_frames') and tui_history.has_gif(body, messages=value['messages_history']):
             raise InputError('agy_tui_operation_unsupported', field='/body/contents')
         value['tool_definitions'] = interactive.tool_definitions(body)
@@ -376,22 +392,31 @@ class TuiSupervisor:
         with self.condition:
             if self.closed or request_id in self.jobs or request_id in self.finished:
                 raise InputError('request_already_registered')
-            if generation < self.credential_generation or generation == self.credential_generation and token != self.credential_identity:
-                raise InputError('stale_credential_generation')
             if original is not None:
+                # 同一作业用原快照完成接续。新作业的凭据高水位只约束新进程。
                 self._attach(original, value, until, scope, expected_revision)
                 return
+            if generation < self.credential_generation or generation == self.credential_generation and token != self.credential_identity:
+                raise InputError('stale_credential_generation')
             if checkpoint_scope in self.attached:
                 raise InputError('agy_tui_session_busy')
             chosen = self._choose(checkpoint_scope, value['model'], value.get('prompt_sha256'))
             previous = chosen[0] or {}
             parked = previous.get('parked_tool')
+            if followup:
+                # 旧网关可能只记了失败。已关闭且摘要相同的原会话历史才可触发独立追问。
+                if not checkpoint_scope or not value['messages_history'] or cold_receipt or not history:
+                    raise InputError('agy_tui_history_mismatch', field='/body/contents')
+                if previous.get('phase') != 'empty' or not previous.get('stop_history_key'):
+                    raise InputError('agy_tui_history_unverified', field='/body/contents')
+                if _history_key(history) != previous['stop_history_key']:
+                    raise InputError('agy_tui_history_mismatch', field='/body/contents')
             if cold_receipt and not parked:
                 # 已送达的工具结果只能从同一历史快照导入。核对后直接触发模型续答。
                 if previous.get('tool_recovery_key') != value['prompt_sha256']:
                     raise InputError('gemini_pending_results_mismatch')
-            elif cold_receipt:
-                if (parked['credential_generation'] != generation
+            elif parked:
+                if (generation < parked['credential_generation']
                         or parked['expires_at_ms'] <= time.time_ns() // 1_000_000
                         or ('tools' in body or 'toolConfig' in body)
                         and _digest(value['tool_definitions']) != _digest(parked['tool_definitions'])):
@@ -399,10 +424,21 @@ class TuiSupervisor:
                 prefix = history[:parked['prefix_count']]
                 if _history_key(prefix) != parked['prefix_key']:
                     raise InputError('gemini_pending_history_mismatch')
-                _tool_results(body, prefix, parked['calls'], parked['model_key'])
+                # 回填之外的用户输入已留给提示或历史。原批次只核对到最后一项结果。
+                receipt_contents = body['contents'] if cold_receipt else None
+                if not cold_receipt:
+                    for index in range(len(history) - 1, len(prefix), -1):
+                        user = history[index]
+                        parts = user['parts']
+                        last = next((offset for offset in range(len(parts) - 1, -1, -1)
+                                     if 'functionResponse' in parts[offset]), None)
+                        if last is not None:
+                            receipt_contents = [*history[:index], {**user, 'parts': parts[:last + 1]}]
+                            break
+                if receipt_contents is None:
+                    raise InputError('agy_tui_history_mismatch', field='/body/contents')
+                _tool_results({**body, 'contents': receipt_contents}, prefix, parked['calls'], parked['model_key'])
                 value['tool_definitions'] = parked['tool_definitions']
-            elif parked:
-                raise InputError('agy_tui_history_mismatch', field='/body/contents')
             pinned_prompt = previous.get('phase') == 'ready' or 'stop_history_key' in previous or parked
             mode = value['system_prompt_policy'].get('progress_prompt')
             if auxiliary and mode is not None:
@@ -479,7 +515,7 @@ class TuiSupervisor:
 
     def _attach(self, previous, value, until, scope, revision):
         original = self.jobs.get(previous) if isinstance(previous, str) else None
-        if (not original or not original.calls or not original.receipt or original.following
+        if (not original or not original.calls or not original.receipt or original.following or original.park_requested
                 or original.cancelled.is_set() or time.monotonic() >= original.until
                 or original.scope != scope or original.revision != revision
                 or any(value[key] != original.value[key] for key in ('api_token_id', 'model', 'native_model'))
@@ -510,10 +546,10 @@ class TuiSupervisor:
                 with self.condition:
                     job = self.jobs.get(previous)
                     if (not job or job.api_token_id != value['api_token_id'] or not job.parkable
-                            or job.receipt or job.following or job.cancelled.is_set()
+                            or job.following or job.cancelled.is_set()
                             or time.monotonic() >= job.until):
                         raise InputError('tool_completion_failed')
-                    # 只有已登记工具批次的网关会走停放控制。普通取消保留原行为。
+                    # 回填可能已暂存。只有未登记跟随轮时，原生工具信箱才仍未消费它。
                     job.park_requested = True
                     self.condition.notify_all()
                 self.emit('tools_finished', request_id, previous_request_id=previous)
@@ -658,7 +694,7 @@ class TuiSupervisor:
                 self.condition.wait(1)
 
     def _turn(self, folder, scoped, image, value, prompt, history, until, cancelled, chosen, actor, project, project_tool,
-              follow, delivered, retire, projected, accept_policy):
+              follow, delivered, retire, projected, accept_policy, progress):
         previous, kernel, _, module, required_actor = chosen
         ready = previous if previous and previous['phase'] == 'ready' else None
         if ready and value['current_images'] and ready.get('history_key'):
@@ -671,7 +707,7 @@ class TuiSupervisor:
         keep_actor = (scoped or imported or bool(value['tool_definitions']) or bool(value['current_images'])) and hasattr(module, 'Conversation')
         tracks_submission = keep_actor and getattr(module, 'TRACKS_SUBMISSION', False) is True
         may_have_submitted = not tracks_submission
-        restore = ready or (previous if previous and previous.get('parked_tool') else None) or {
+        restore = ready or previous or {
                             'phase': 'empty', 'model': value['model'], 'kernel': kernel,
                             'workspace': UUID(value['request_id']).hex}
         if required_actor:
@@ -682,6 +718,7 @@ class TuiSupervisor:
         def before_write():
             nonlocal may_have_submitted
             may_have_submitted = True
+            progress('prompt_write')
             accept_policy()
 
         if scoped:
@@ -898,16 +935,12 @@ class TuiSupervisor:
 
         def report_capture():
             # 网关已有脱敏入口旁路。独立确认其保存目录，避免出站能力影响入站记录。
-            status = 'disabled'
-            if value['capture_enabled']:
-                try:
-                    private_directory(Path(self.config['capture_root']))
-                except (KeyError, OSError, TypeError, ValueError):
-                    status = 'failed'
-                else:
-                    status = 'queued'
             self.emit('native_event', request_id, adapter_revision=revision, credential_generation=generation,
-                      event={'type': 'capture_status', 'capture_status': status})
+                      event={'type': 'capture_status', 'capture_status': self._capture_status(value['capture_enabled'])})
+
+        def progress(stage):
+            self.emit('native_event', request_id, adapter_revision=revision, credential_generation=generation,
+                      event={'type': stage})
 
         def terminal_event(kind, target, **fields):
             try:
@@ -952,16 +985,19 @@ class TuiSupervisor:
                 original.model_parts = ([{'text': full_text}] if full_text else []) + [{'functionCall': c} for c in calls]
                 original.calls = calls
                 names = {call['name'] for call in calls}
-                original.parkable = bool(scope and value['messages_history'] and (
+                park_when_offered = bool(scope and value['messages_history'] and (
                     names == {'SubagentHandback'} or 'Agent' in names and 'WebSearch' not in names
                     and self.running >= self.config['max_workers']))
+                # 客户端工具已交付后，网关可以按需停放原生作业。原生搜索仍需留在原进程。
+                original.parkable = bool(scope and value['messages_history'] and 'WebSearch' not in names)
                 expires = min(expires_at, time.time_ns() // 1_000_000 + TOOL_WAIT_SECONDS * 1000)
                 original.until = time.monotonic() + max(0, (expires - time.time_ns() // 1_000_000) / 1000)
                 self._response(value, revision, session, worker, answer['text'], answer['usage'],
                                output_tokens=answer.get('output_tokens'), calls=calls)
                 self.emit('native_event', request_id, adapter_revision=revision, credential_generation=generation,
                     event={'type': 'completed', 'native_tool_pending': True, 'native_tui_tool_wait': True,
-                           'native_tui_tool_parkable': original.parkable,
+                           'native_tui_tool_parkable': park_when_offered,
+                           'native_tui_tool_can_park': original.parkable,
                            'tool_wait_expires_at_ms': expires, 'cli_model': value['model'], **observed})
                 while original.following is None and not cancelled.is_set() and not original.park_requested:
                     remaining = original.until - time.monotonic()
@@ -1061,7 +1097,9 @@ class TuiSupervisor:
                 if time.monotonic() >= until:
                     raise InputError('request_deadline_exceeded')
                 if generation != self.credential_generation:
-                    raise InputError('stale_credential_generation')
+                    # 排队期间发生换代，工作进程和模型输入均未开始，可以按同账号最新代次修正。
+                    local_rejection = InputError('stale_credential_generation')
+                    return
                 retained = self.idle.get(scope)
                 reusable = (retained and retained.revision == revision and retained.generation == generation
                             and retained.expires_at > time.time_ns() // 1_000_000 and retained.actor.alive()
@@ -1082,14 +1120,15 @@ class TuiSupervisor:
                 active = True
             image = self.pool.acquire()
             try:
+                progress('worker_acquired')
                 report_capture()
                 if scope:
                     answer, actor, interruption = self._turn(private_dir(self.sessions / scope), True, image, value, prompt, history,
-                        until, cancelled, chosen, actor, project, project_tool, follow, delivered, retire, projected, accept_policy)
+                        until, cancelled, chosen, actor, project, project_tool, follow, delivered, retire, projected, accept_policy, progress)
                 else:
                     with tempfile.TemporaryDirectory(prefix='agy-tui-', dir=self.root) as directory:
                         answer, actor, interruption = self._turn(Path(directory), False, image, value, prompt, history,
-                            until, cancelled, chosen, None, project, project_tool, follow, delivered, retire, projected, accept_policy)
+                            until, cancelled, chosen, None, project, project_tool, follow, delivered, retire, projected, accept_policy, progress)
                         # 让原进程先停止写档，再回收其临时目录。
                         if actor:
                             actor.close()
@@ -1152,6 +1191,7 @@ class TuiSupervisor:
                     terminal_event('job_finalized', abandoned, status=status)
                 if local_rejection:
                     terminal_event('rejected', request_id, code=str(local_rejection),
+                                   capture_status=self._capture_status(value['capture_enabled']),
                                    **tui_rejections.public_fields(local_rejection))
                 else:
                     proof = parked_proof or {}
@@ -1232,9 +1272,13 @@ def main():
                 else:
                     raise InputError('agy_tui_operation_unsupported')
             except Exception as error:
+                fields = tui_rejections.public_fields(error)
+                if isinstance(value, dict) and owner._owns_submission(value):
+                    # 登记前拒绝等不到运行线程的采集回执，授权状态随本次拒绝一起交付。
+                    fields['capture_status'] = owner._capture_status(value.get('capture_enabled'))
                 owner.emit('rejected', value.get('request_id') if isinstance(value, dict) else None,
                     code=str(error) if isinstance(error, InputError) else 'invalid_supervisor_input',
-                    **tui_rejections.public_fields(error))
+                    **fields)
                 if isinstance(value, dict):
                     owner._record_rejection(value, error)
     finally:

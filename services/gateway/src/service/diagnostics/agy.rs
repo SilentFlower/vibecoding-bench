@@ -479,6 +479,41 @@ impl AgyAttemptTrace {
         }
     }
 
+    /// 记录受信 V2 事件的首次到达时间。@param stage 已核验的阶段。@return 无。
+    pub(crate) fn agy_tui_progress(&mut self, stage: &str) {
+        let elapsed = self.elapsed();
+        let timing = self
+            .record
+            .context
+            .as_mut()
+            .unwrap()
+            .agy_tui_timing
+            .get_or_insert_default();
+        let time = match stage {
+            "worker_acquired" => &mut timing.worker_acquired_ms,
+            "prompt_write" => &mut timing.prompt_write_ms,
+            "tool_results_delivered" => &mut timing.tool_results_delivered_ms,
+            "late_output" => &mut timing.late_output_ms,
+            _ => return,
+        };
+        if time.is_none() {
+            *time = Some(elapsed);
+            self.publish();
+        }
+    }
+
+    /// 记录工具续轮的实际恢复序号。@param attempt 已进入发送边界的恢复次数。@return 无。
+    pub(crate) fn agy_tui_recovery(&mut self, attempt: u8) {
+        self.record
+            .context
+            .as_mut()
+            .unwrap()
+            .agy_tui_timing
+            .get_or_insert_default()
+            .recovery_attempts = Some(attempt);
+        self.publish();
+    }
+
     /// 观察源帧，累计计数取最大值并保留未知。@param frame 已解析Gemini帧。
     /// @param archive_output TUI 原生档案的输出合计。@return 无。
     pub(crate) fn frame(&mut self, frame: &Value, archive_output: Option<u64>) {
@@ -731,6 +766,16 @@ impl AgyAttemptTrace {
 
     /// 记录模型提交前的受控输入拒绝。@param error 已投影的错误。@return 无。
     pub(crate) fn input_rejected(&mut self, error: &AppError) {
+        self.record_input_rejection(error, true);
+    }
+
+    /// 记录等待换代的原尝试，后续尝试独立登记。@param error 已核对的提交前拒绝。@return 无。
+    pub(crate) fn agy_tool_credential_retry(&mut self, error: &AppError) {
+        self.record_input_rejection(error, false);
+        self.trace.lock().next_retry = Some("agy_tool_credential_generation");
+    }
+
+    fn record_input_rejection(&mut self, error: &AppError, save_ingress: bool) {
         if let (AppError::AgyInput { reason, field, .. }, Some(context)) =
             (error, self.record.context.as_mut())
         {
@@ -739,7 +784,7 @@ impl AgyAttemptTrace {
             context.input_rejection_field = field.clone();
             context.native_model_calls = Some(0);
             // 账号侧确认内容采集后，才允许网关持久化该次完整入口。
-            if matches!(
+            if save_ingress && matches!(
                 self.record.capture_status.as_deref(),
                 Some("queued" | "saved")
             ) {

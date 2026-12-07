@@ -568,6 +568,10 @@ impl AgyPool {
         if submission.messages_history {
             value["messages_history"] = Value::Bool(true);
         }
+        if submission.tui_tool_followup {
+            // 标记是提交信封的一部分，旧内核的严格字段校验会在模型派发前拒绝。
+            value["tui_tool_followup"] = Value::Bool(true);
+        }
         if project_text {
             value["tui_projection"] = Value::Bool(true);
         }

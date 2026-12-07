@@ -399,6 +399,8 @@ fn agent_summary(contents: &[Value]) -> Option<String> {
 pub(super) const ARCHIVE_OUTPUT_TOKENS: &str = "agy_archive_output_tokens";
 /// 仅由已鉴权的 TUI 工具开始事件构造的私有帧字段。
 pub(super) const TOOL_START: &str = "agy_tool_start";
+/// 由网关从可信送达回执生成的 Messages SSE 进度事件。
+pub(super) const PROGRESS_PING: &str = "agy_progress_ping";
 
 fn usage(frame: &Value) -> Value {
     let source = &frame["usageMetadata"];
@@ -665,6 +667,10 @@ impl MessageStream {
     fn push(&mut self, frame: Value, output: &mut String) {
         if frame["usageMetadata"].is_object() || frame[ARCHIVE_OUTPUT_TOKENS].is_u64() {
             self.usage = usage(&frame);
+        }
+        if frame.get(PROGRESS_PING).is_some() {
+            event(output, "ping", json!({"type":"ping"}));
+            return;
         }
         if !self.started {
             self.started = true;
