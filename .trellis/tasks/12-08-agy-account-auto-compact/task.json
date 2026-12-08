@@ -1,0 +1,1664 @@
+{
+  "id": "agy-account-auto-compact",
+  "name": "agy-account-auto-compact",
+  "title": "AGY 账号级自动压缩阈值配置",
+  "description": "在 AGY 账号上配置 AGY CLI 自动压缩阈值（AGY_CLI_AUTO_COMPACT_OVERRIDE），由编排器下发到 1.5.20 V2 TUI 进程环境，未配置时保持 AGY 默认行为。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "platform",
+  "priority": "P2",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-12-08",
+  "completedAt": "2026-12-08",
+  "closeout": {
+    "status": "closed",
+    "closedAt": "2026-12-08T14:43:06Z",
+    "blockers": []
+  },
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "intentRouting": {
+      "autoCreated": true,
+      "createdAt": "2026-12-08T09:57:45Z",
+      "contextKey": "claude_8f07e430-fe4e-4d14-a40c-ac22a1827e0f",
+      "implementationStarted": false,
+      "baseline": {
+        "head": "4f4096a85c817ba78839576b62b8a625c9649572",
+        "status": [
+          {
+            "status": " M",
+            "path": ".trellis/spec/gateway/backend/service-architecture.md"
+          },
+          {
+            "status": " M",
+            "path": ".trellis/spec/gateway/backend/settings-database.md"
+          },
+          {
+            "status": " M",
+            "path": ".trellis/spec/gateway/deploy/deploy-guidelines.md"
+          },
+          {
+            "status": " M",
+            "path": ".trellis/spec/orchestrator/backend/account-runtime-v3.md"
+          },
+          {
+            "status": " M",
+            "path": ".trellis/spec/platform/deploy/platform-online-update.md"
+          },
+          {
+            "status": " M",
+            "path": ".trellis/spec/platform/deploy/remote-deploy.md"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round10/account-fixture.mjs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round10/gateway-probe/Cargo.lock"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round10/gateway-probe/Cargo.toml"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round10/gateway-probe/src/cancel.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round10/gateway-probe/src/main.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round10/gateway.stderr.log"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round11/gateway-probe/Cargo.lock"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round11/gateway-probe/Cargo.toml"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round11/gateway-probe/src/main.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round11/gateway.stderr.log"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round12/gateway-probe/Cargo.lock"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round12/gateway-probe/Cargo.toml"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round12/gateway-probe/src/cancel.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round12/gateway-probe/src/main.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round12/gateway.stderr.log"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round13/gateway.stderr.log"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round14/gateway-probe/Cargo.lock"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round14/gateway-probe/Cargo.toml"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round14/gateway-probe/src/main.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round14/gateway.stderr.log"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round15/gateway-probe/Cargo.lock"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round15/gateway-probe/Cargo.toml"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round15/gateway-probe/src/main.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round15/gateway.stderr.log"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round16/gateway.stderr.log"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/Cargo.toml"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/craftls"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/bin/account-sender.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/config.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/error.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/handler/mod.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/handler/router.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/lib.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/main.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/middleware/auth.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/middleware/mod.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/model/account.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/model/api_token.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/model/identity.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/model/mod.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/model/request_diagnostics.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/model/request_usage.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/access_policy.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/account.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/claude-pricing.json"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/diagnostics.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/gateway.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/mod.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/oauth.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/oauth_flow.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/prime_poller.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/rewriter.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/runtime_bridge.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/runtime_lease.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/runtime_transport.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/session_hello_probe.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/telemetry.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/usage.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/usage_poller.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/usage_pricing.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/version_profile.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/account_store.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/cache.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/db.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/diagnostics_store.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/memory.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/mod.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/prime_log_store.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/redis.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/settings_store.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/token_store.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/usage_store.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/tlsfp/mod.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/tlsfp/tlsfp.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/vendor"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/web"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/gateway-probe/Cargo.lock"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round3/gateway-probe/Cargo.lock"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round3/gateway.stderr.log"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round4/gateway-probe/Cargo.lock"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round4/gateway.stderr.log"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round5/gateway-probe/Cargo.lock"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round5/gateway.stderr.log"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round6/gateway-probe/Cargo.lock"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round6/gateway-probe/Cargo.toml"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round6/gateway-probe/src/main.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round6/gateway.stderr.log"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round7/gateway.stderr.log"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round8/gateway.stderr.log"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round9/gateway-probe/Cargo.lock"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round9/gateway-probe/Cargo.toml"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round9/gateway-probe/src/main.rs"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round9/gateway.stderr.log"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/12-08-agy-v2-session-error-hardening/brief.md"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/12-08-agy-v2-session-error-hardening/check.jsonl"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/12-08-agy-v2-session-error-hardening/design.md"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/12-08-agy-v2-session-error-hardening/implement.jsonl"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/12-08-agy-v2-session-error-hardening/implement.md"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/12-08-agy-v2-session-error-hardening/prd.md"
+          },
+          {
+            "status": "??",
+            "path": ".trellis/tasks/12-08-agy-v2-session-error-hardening/task.json"
+          },
+          {
+            "status": " M",
+            "path": "agy-candidates/tui-1.5.20/services/orchestrator/agy_runtime/interactive.py"
+          },
+          {
+            "status": " M",
+            "path": "agy-candidates/tui-1.5.20/services/orchestrator/agy_runtime/tui_caller_tools.py"
+          },
+          {
+            "status": " M",
+            "path": "agy-candidates/tui-1.5.20/services/orchestrator/agy_runtime/tui_supervisor.py"
+          },
+          {
+            "status": " M",
+            "path": "apps/web/src/api.ts"
+          },
+          {
+            "status": " M",
+            "path": "apps/web/src/components/Accounts.vue"
+          },
+          {
+            "status": " M",
+            "path": "apps/web/src/components/runtime/EnvironmentKernel.vue"
+          },
+          {
+            "status": " M",
+            "path": "deploy/flower2api/README.md"
+          },
+          {
+            "status": " M",
+            "path": "deploy/flower2api/SYSTEM-UPDATES.md"
+          },
+          {
+            "status": " M",
+            "path": "deploy/flower2api/fixtures/agy_tui_history.py"
+          },
+          {
+            "status": " M",
+            "path": "deploy/flower2api/manage.py"
+          },
+          {
+            "status": " M",
+            "path": "deploy/flower2api/test_agy_artifact.py"
+          },
+          {
+            "status": " M",
+            "path": "deploy/flower2api/test_agy_images.py"
+          },
+          {
+            "status": " M",
+            "path": "deploy/flower2api/test_system_agy_probe.py"
+          },
+          {
+            "status": " M",
+            "path": "deploy/flower2api/verify_agy_accounts_ui.py"
+          },
+          {
+            "status": " M",
+            "path": "deploy/flower2api/verify_agy_environment_ui.py"
+          },
+          {
+            "status": " M",
+            "path": "deploy/flower2api/verify_agy_images.py"
+          },
+          {
+            "status": " M",
+            "path": "deploy/flower2api/verify_agy_native_loopback.py"
+          },
+          {
+            "status": " M",
+            "path": "deploy/flower2api/verify_agy_runtime.py"
+          },
+          {
+            "status": " M",
+            "path": "images/account/test_tui_continuation.py"
+          },
+          {
+            "status": " M",
+            "path": "images/account/test_tui_kernel_mux.py"
+          },
+          {
+            "status": " M",
+            "path": "images/account/test_tui_startup.py"
+          },
+          {
+            "status": " M",
+            "path": "images/account/tui_kernel_mux.py"
+          },
+          {
+            "status": " M",
+            "path": "images/account/tui_kernel_worker.py"
+          },
+          {
+            "status": " M",
+            "path": "images/account/tui_session.py"
+          },
+          {
+            "status": " M",
+            "path": "services/gateway/src/service/agy_contract.rs"
+          },
+          {
+            "status": " M",
+            "path": "services/gateway/src/service/agy_runtime.rs"
+          },
+          {
+            "status": " M",
+            "path": "services/gateway/src/service/diagnostics/agy.rs"
+          },
+          {
+            "status": " M",
+            "path": "services/gateway/src/service/gateway.rs"
+          },
+          {
+            "status": " M",
+            "path": "services/gateway/src/service/gemini.rs"
+          },
+          {
+            "status": " M",
+            "path": "services/gateway/src/service/gemini/receipts.rs"
+          },
+          {
+            "status": " M",
+            "path": "services/gateway/src/service/gemini/replay.rs"
+          },
+          {
+            "status": " M",
+            "path": "services/gateway/src/service/request_session.rs"
+          },
+          {
+            "status": " M",
+            "path": "services/gateway/src/service/runtime_transport.rs"
+          },
+          {
+            "status": " M",
+            "path": "services/gateway/src/store/diagnostics_store.rs"
+          },
+          {
+            "status": " M",
+            "path": "services/gateway/tests/agy_sender_test.rs"
+          },
+          {
+            "status": " M",
+            "path": "services/orchestrator/agy_environment.py"
+          },
+          {
+            "status": " M",
+            "path": "services/orchestrator/agy_kernel.py"
+          },
+          {
+            "status": " M",
+            "path": "services/orchestrator/agy_kernel_release.py"
+          },
+          {
+            "status": " M",
+            "path": "services/orchestrator/agy_kernel_selection.py"
+          },
+          {
+            "status": " M",
+            "path": "services/orchestrator/test_agy_capacity.py"
+          },
+          {
+            "status": " M",
+            "path": "services/orchestrator/test_agy_environment.py"
+          },
+          {
+            "status": " M",
+            "path": "services/orchestrator/test_agy_kernel_selection.py"
+          },
+          {
+            "status": " M",
+            "path": "services/orchestrator/test_agy_node_migration.py"
+          }
+        ],
+        "repositories": [
+          {
+            "root": ".",
+            "head": "4f4096a85c817ba78839576b62b8a625c9649572",
+            "status": [
+              {
+                "status": " M",
+                "path": ".trellis/spec/gateway/backend/service-architecture.md"
+              },
+              {
+                "status": " M",
+                "path": ".trellis/spec/gateway/backend/settings-database.md"
+              },
+              {
+                "status": " M",
+                "path": ".trellis/spec/gateway/deploy/deploy-guidelines.md"
+              },
+              {
+                "status": " M",
+                "path": ".trellis/spec/orchestrator/backend/account-runtime-v3.md"
+              },
+              {
+                "status": " M",
+                "path": ".trellis/spec/platform/deploy/platform-online-update.md"
+              },
+              {
+                "status": " M",
+                "path": ".trellis/spec/platform/deploy/remote-deploy.md"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round10/account-fixture.mjs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round10/gateway-probe/Cargo.lock"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round10/gateway-probe/Cargo.toml"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round10/gateway-probe/src/cancel.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round10/gateway-probe/src/main.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round10/gateway.stderr.log"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round11/gateway-probe/Cargo.lock"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round11/gateway-probe/Cargo.toml"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round11/gateway-probe/src/main.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round11/gateway.stderr.log"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round12/gateway-probe/Cargo.lock"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round12/gateway-probe/Cargo.toml"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round12/gateway-probe/src/cancel.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round12/gateway-probe/src/main.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round12/gateway.stderr.log"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round13/gateway.stderr.log"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round14/gateway-probe/Cargo.lock"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round14/gateway-probe/Cargo.toml"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round14/gateway-probe/src/main.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round14/gateway.stderr.log"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round15/gateway-probe/Cargo.lock"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round15/gateway-probe/Cargo.toml"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round15/gateway-probe/src/main.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round15/gateway.stderr.log"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round16/gateway.stderr.log"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/Cargo.toml"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/craftls"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/bin/account-sender.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/config.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/error.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/handler/mod.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/handler/router.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/lib.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/main.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/middleware/auth.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/middleware/mod.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/model/account.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/model/api_token.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/model/identity.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/model/mod.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/model/request_diagnostics.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/model/request_usage.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/access_policy.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/account.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/claude-pricing.json"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/diagnostics.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/gateway.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/mod.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/oauth.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/oauth_flow.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/prime_poller.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/rewriter.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/runtime_bridge.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/runtime_lease.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/runtime_transport.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/session_hello_probe.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/telemetry.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/usage.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/usage_poller.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/usage_pricing.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/version_profile.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/account_store.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/cache.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/db.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/diagnostics_store.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/memory.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/mod.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/prime_log_store.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/redis.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/settings_store.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/token_store.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/usage_store.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/tlsfp/mod.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/tlsfp/tlsfp.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/vendor"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/web"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/gateway-probe/Cargo.lock"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round3/gateway-probe/Cargo.lock"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round3/gateway.stderr.log"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round4/gateway-probe/Cargo.lock"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round4/gateway.stderr.log"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round5/gateway-probe/Cargo.lock"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round5/gateway.stderr.log"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round6/gateway-probe/Cargo.lock"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round6/gateway-probe/Cargo.toml"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round6/gateway-probe/src/main.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round6/gateway.stderr.log"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round7/gateway.stderr.log"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round8/gateway.stderr.log"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round9/gateway-probe/Cargo.lock"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round9/gateway-probe/Cargo.toml"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round9/gateway-probe/src/main.rs"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round9/gateway.stderr.log"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/12-08-agy-v2-session-error-hardening/brief.md"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/12-08-agy-v2-session-error-hardening/check.jsonl"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/12-08-agy-v2-session-error-hardening/design.md"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/12-08-agy-v2-session-error-hardening/implement.jsonl"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/12-08-agy-v2-session-error-hardening/implement.md"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/12-08-agy-v2-session-error-hardening/prd.md"
+              },
+              {
+                "status": "??",
+                "path": ".trellis/tasks/12-08-agy-v2-session-error-hardening/task.json"
+              },
+              {
+                "status": " M",
+                "path": "agy-candidates/tui-1.5.20/services/orchestrator/agy_runtime/interactive.py"
+              },
+              {
+                "status": " M",
+                "path": "agy-candidates/tui-1.5.20/services/orchestrator/agy_runtime/tui_caller_tools.py"
+              },
+              {
+                "status": " M",
+                "path": "agy-candidates/tui-1.5.20/services/orchestrator/agy_runtime/tui_supervisor.py"
+              },
+              {
+                "status": " M",
+                "path": "apps/web/src/api.ts"
+              },
+              {
+                "status": " M",
+                "path": "apps/web/src/components/Accounts.vue"
+              },
+              {
+                "status": " M",
+                "path": "apps/web/src/components/runtime/EnvironmentKernel.vue"
+              },
+              {
+                "status": " M",
+                "path": "deploy/flower2api/README.md"
+              },
+              {
+                "status": " M",
+                "path": "deploy/flower2api/SYSTEM-UPDATES.md"
+              },
+              {
+                "status": " M",
+                "path": "deploy/flower2api/fixtures/agy_tui_history.py"
+              },
+              {
+                "status": " M",
+                "path": "deploy/flower2api/manage.py"
+              },
+              {
+                "status": " M",
+                "path": "deploy/flower2api/test_agy_artifact.py"
+              },
+              {
+                "status": " M",
+                "path": "deploy/flower2api/test_agy_images.py"
+              },
+              {
+                "status": " M",
+                "path": "deploy/flower2api/test_system_agy_probe.py"
+              },
+              {
+                "status": " M",
+                "path": "deploy/flower2api/verify_agy_accounts_ui.py"
+              },
+              {
+                "status": " M",
+                "path": "deploy/flower2api/verify_agy_environment_ui.py"
+              },
+              {
+                "status": " M",
+                "path": "deploy/flower2api/verify_agy_images.py"
+              },
+              {
+                "status": " M",
+                "path": "deploy/flower2api/verify_agy_native_loopback.py"
+              },
+              {
+                "status": " M",
+                "path": "deploy/flower2api/verify_agy_runtime.py"
+              },
+              {
+                "status": " M",
+                "path": "images/account/test_tui_continuation.py"
+              },
+              {
+                "status": " M",
+                "path": "images/account/test_tui_kernel_mux.py"
+              },
+              {
+                "status": " M",
+                "path": "images/account/test_tui_startup.py"
+              },
+              {
+                "status": " M",
+                "path": "images/account/tui_kernel_mux.py"
+              },
+              {
+                "status": " M",
+                "path": "images/account/tui_kernel_worker.py"
+              },
+              {
+                "status": " M",
+                "path": "images/account/tui_session.py"
+              },
+              {
+                "status": " M",
+                "path": "services/gateway/src/service/agy_contract.rs"
+              },
+              {
+                "status": " M",
+                "path": "services/gateway/src/service/agy_runtime.rs"
+              },
+              {
+                "status": " M",
+                "path": "services/gateway/src/service/diagnostics/agy.rs"
+              },
+              {
+                "status": " M",
+                "path": "services/gateway/src/service/gateway.rs"
+              },
+              {
+                "status": " M",
+                "path": "services/gateway/src/service/gemini.rs"
+              },
+              {
+                "status": " M",
+                "path": "services/gateway/src/service/gemini/receipts.rs"
+              },
+              {
+                "status": " M",
+                "path": "services/gateway/src/service/gemini/replay.rs"
+              },
+              {
+                "status": " M",
+                "path": "services/gateway/src/service/request_session.rs"
+              },
+              {
+                "status": " M",
+                "path": "services/gateway/src/service/runtime_transport.rs"
+              },
+              {
+                "status": " M",
+                "path": "services/gateway/src/store/diagnostics_store.rs"
+              },
+              {
+                "status": " M",
+                "path": "services/gateway/tests/agy_sender_test.rs"
+              },
+              {
+                "status": " M",
+                "path": "services/orchestrator/agy_environment.py"
+              },
+              {
+                "status": " M",
+                "path": "services/orchestrator/agy_kernel.py"
+              },
+              {
+                "status": " M",
+                "path": "services/orchestrator/agy_kernel_release.py"
+              },
+              {
+                "status": " M",
+                "path": "services/orchestrator/agy_kernel_selection.py"
+              },
+              {
+                "status": " M",
+                "path": "services/orchestrator/test_agy_capacity.py"
+              },
+              {
+                "status": " M",
+                "path": "services/orchestrator/test_agy_environment.py"
+              },
+              {
+                "status": " M",
+                "path": "services/orchestrator/test_agy_kernel_selection.py"
+              },
+              {
+                "status": " M",
+                "path": "services/orchestrator/test_agy_node_migration.py"
+              }
+            ],
+            "worktreeDiffSha256": "e5b4d67bdf80e73553e985b913c96f39433dc2e2d6941f0aa079058496231c00",
+            "indexDiffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "untracked": [
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round10/account-fixture.mjs",
+                "sha256": "1edf43a20ac144b1c1304971591c5f832252bacb178d88ad9309a6ca55d58121"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round10/gateway-probe/Cargo.lock",
+                "sha256": "ca2482f1b500a51f790a36fe2f84d5e9421fee1ac9fad8e07e5ce00e52b32f19"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round10/gateway-probe/Cargo.toml",
+                "sha256": "2a43191fd4c9d9ca8e95fba60d46357b6f0f99074c8c681d3aae3dfbd4c8be53"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round10/gateway-probe/src/cancel.rs",
+                "sha256": "d8e74ff1ba126b3750c7df19af1dc8d4457317a85e960ce3f7565291939d2915"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round10/gateway-probe/src/main.rs",
+                "sha256": "d005c9e0367c3ecf580380d0e25a3d42913c0f4445dd4990395d6b6da66a2dca"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round10/gateway.stderr.log",
+                "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round11/gateway-probe/Cargo.lock",
+                "sha256": "a3313afe468f06b43811771069a8800903bcbe3f00f3c826d1822e7402535f6e"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round11/gateway-probe/Cargo.toml",
+                "sha256": "8f9fd06d6e45fda479e97986d9ac9d30e6874c61a751fab69dedc3eeaea5d4b9"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round11/gateway-probe/src/main.rs",
+                "sha256": "bbbf6dc8f4bfaf11c0de5328d406684be2974c20b33787ff7ff05ce26b846024"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round11/gateway.stderr.log",
+                "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round12/gateway-probe/Cargo.lock",
+                "sha256": "e3504c08c4722f17f75a6960039da0e9a2f1366367df20677cc8048d2659bd5f"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round12/gateway-probe/Cargo.toml",
+                "sha256": "68decc1f8f6a85391115b9d32a77097be8a94208bc5b7cdcde05e39528781081"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round12/gateway-probe/src/cancel.rs",
+                "sha256": "e42feafce15a8d7a25f9368a173132b97e4648649dbfc4532c49a15c0743b83c"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round12/gateway-probe/src/main.rs",
+                "sha256": "6c509dbdd59f42cd38e07186cca0620d49fd5ce1ccc03e73e5f891ca3ce9a8a1"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round12/gateway.stderr.log",
+                "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round13/gateway.stderr.log",
+                "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round14/gateway-probe/Cargo.lock",
+                "sha256": "2bccae6e083042e48b9f1eb1e3ee12636f7f752934f633cddfe219cae682eb30"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round14/gateway-probe/Cargo.toml",
+                "sha256": "f06730dac29df1307701f7ce9eb6049d94fd4845d5b9528044b7fa8304ef6148"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round14/gateway-probe/src/main.rs",
+                "sha256": "aed1a316b273df4af61ff51f7cb9c02a47b37a7e9821979627243136115422c7"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round14/gateway.stderr.log",
+                "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round15/gateway-probe/Cargo.lock",
+                "sha256": "f2ee7beaf30b03597beee04c08e7fcde7a947da6144e5378f75a2c6a64fec754"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round15/gateway-probe/Cargo.toml",
+                "sha256": "3374a05a73aeab7b67ad73fa82abf9c08d17c9a75f9123acc01bfdc004711f92"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round15/gateway-probe/src/main.rs",
+                "sha256": "838198dd3aacd88f7cd8b9ee9fd3627fb39c2a23b69407dcbf53d06491a75477"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round15/gateway.stderr.log",
+                "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round16/gateway.stderr.log",
+                "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/Cargo.toml",
+                "sha256": "ed2c063f777dbca469d4d891d87cffb272a7ac7b5ea53357599959be34b213bb"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/craftls",
+                "sha256": "80c57541a2c33824adf57c649cb0e34bd82c5953fb76e0d1b4d519898dc181cc"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/bin/account-sender.rs",
+                "sha256": "45acc1d6afd17dc10c159fe54c346423518c6b43c05bac540977e5220e9604d8"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/config.rs",
+                "sha256": "ab0a09ff8595df14374f83795388857cbe3079b553657cebf1af3eb172172dd7"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/error.rs",
+                "sha256": "f53623d942c33e631e4e66f172cdae6abbe2752a61d20d2155c3d989cf4fc210"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/handler/mod.rs",
+                "sha256": "c5ae606bf43b4de602f3df6b44601408505587a4257f67d659fe6095b23c8c8d"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/handler/router.rs",
+                "sha256": "5445c4b12212b907aadeeb08690f34d489f74ec237ebc8ba54defae445ee3eed"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/lib.rs",
+                "sha256": "03a67f01593c48dcade748d20ac79e21d899a73757134b2839bbcff3a81814fb"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/main.rs",
+                "sha256": "99e7c88518801e87180c176a6bd63215bcffb711b9a91e6320f7bbe4d1dbb752"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/middleware/auth.rs",
+                "sha256": "084acaad30d12bf678dddb99fc46579f75afde71e41f8b296a61c98f4fda0f4a"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/middleware/mod.rs",
+                "sha256": "9cb6810c75d51977bf09bf3e521f62ba9d6a20185c03ff4d8d6c851d4908ce1b"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/model/account.rs",
+                "sha256": "5d3ddb76c7ac746e57971f1cdf62fe1c180ee8f3bea0405bf5ec69b537f24d36"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/model/api_token.rs",
+                "sha256": "aa327bb0b6d0759030830053ed6d16c7a756c2e3e7f554cad323cfc77d49757b"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/model/identity.rs",
+                "sha256": "251b18f72c3418d21f79f58506bb2605b973324ac538dccc7060662803a98df0"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/model/mod.rs",
+                "sha256": "19ad292c3af96a3e2ee0aaadabe39f77407f709ac388d80ad9fd381d5f78a340"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/model/request_diagnostics.rs",
+                "sha256": "34ea09042ac609335b40b76c44105c8a1bc22b0c87e35211a1a6af9d6d4ecb81"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/model/request_usage.rs",
+                "sha256": "15ab6f9035e0620537bd09922c0b19aadf9fb6ae686635d4cdc24b2433b44fc9"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/access_policy.rs",
+                "sha256": "e191f824777b9c296ecf1c870d9db79ade27af1637172c112ca6086f054b9228"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/account.rs",
+                "sha256": "37a274b06f93cd7ea40409178163a67d81f235d1ae332a3521f59b86b7c67c29"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/claude-pricing.json",
+                "sha256": "4a7e8f1b52008d55d04004d31412c082fcea7564481c62df01562765510b9945"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/diagnostics.rs",
+                "sha256": "f9a4707f4ee81f1dca4f2dba264f1efa0c9ed28448d3d456a93f44bbae8550af"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/gateway.rs",
+                "sha256": "b4a32507d1cfcb4dda47cfb3f92d13c600f32ae9d4cfaf8ad5199f253f0c4f3c"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/mod.rs",
+                "sha256": "cf5d771727b909092914d4784a6e703c3537c9d4c67b3db2342e28a4e9eacfb4"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/oauth.rs",
+                "sha256": "a9bbd90af669723717f5bdfb6fad93a86aa1eab4c2f2b5b0e3a819aa8032f281"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/oauth_flow.rs",
+                "sha256": "fd8c5fba363e664e13cd6b81a7436b5d5418afc3ae435e12defaec4ec918f16d"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/prime_poller.rs",
+                "sha256": "038ac127228af49bd7e7afc7996c87ead6845f551107c276da4c34306bd97bb7"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/rewriter.rs",
+                "sha256": "020fa604b0742775f574c005e196da6f947d6fbca296e95601d6d2e7c04d24ad"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/runtime_bridge.rs",
+                "sha256": "04ea7a38b5dea49d41da4b4260e771f4177a447e061df54a8305f2658e18a10c"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/runtime_lease.rs",
+                "sha256": "8d06085667f6b93d8243e9828243a884342cfbefcdb294f485a8e601730d17dc"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/runtime_transport.rs",
+                "sha256": "b1b4059eb1e42a4257edcae9719f231df5fdd0da0530e4e6084cfe11975cb553"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/session_hello_probe.rs",
+                "sha256": "d0d636e347c5cfb424a0ef361272a0cc88449c1b5fa854d27689f2fac063c3e9"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/telemetry.rs",
+                "sha256": "44b28dae9e9c612228865e6c19c606c03464666bd0b14f87020ea62c1995e521"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/usage.rs",
+                "sha256": "779aaf579c3e509cf4d191d5816714a559a09114abca3f77e64dd1fc9ee4960f"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/usage_poller.rs",
+                "sha256": "fb41752ba829493c48b17cf23aa2e98df45411615d2b0900e30cbadb902de8c5"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/usage_pricing.rs",
+                "sha256": "3f9443bda6a33aaf49afc11c7a012e1801c134c9c406710ab975862486e718ad"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/service/version_profile.rs",
+                "sha256": "8fcd87e3b5a385ab25f53c9f6e0dda76970f74d1f0e980a1c7041d5f3d6cfb0a"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/account_store.rs",
+                "sha256": "dcf3b12ac3818c42b0dc3ba9eec1ccfabd86f04a878cf3c7afe6c4c576347126"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/cache.rs",
+                "sha256": "d430fc4eb276c1f8b9a7eea8fe952b2f2276a1b953281182892ec1851ed2d628"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/db.rs",
+                "sha256": "0da54744b67f96b139c6e22c404908e78304fd1d047023648f166354f3beeb53"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/diagnostics_store.rs",
+                "sha256": "140ba4c146dc0b88b889fb62f523d5370974b63aa999a14ac5d3f2198f25da0d"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/memory.rs",
+                "sha256": "7bbf3acf76fc4ea2178c6388339b477eef03bc81d428033941426d05678cc767"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/mod.rs",
+                "sha256": "4c554f458c9362ae2847cfe6f1a8f16cba950e156a2cd8e80c63443da0a8bc08"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/prime_log_store.rs",
+                "sha256": "8d6ae8e2e79501bac7554064c2ed2c319d845177e92590c066b7015f2bf894d7"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/redis.rs",
+                "sha256": "39c6d319a8ba26f5d1e35b96a25c0e2d270e6a1a6ec338858169ebd43574abe1"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/settings_store.rs",
+                "sha256": "0742ab9f7aaa1ebc11e80f16bc4739c66963dc6fdbeca556b03288c242c69041"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/token_store.rs",
+                "sha256": "26b7ad72aca9327609080d5bd9ea33bf8df06e9db3c3b994eea1ec434d82877c"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/store/usage_store.rs",
+                "sha256": "5763b78ad9f6ab6ca01d3dea251e3846b2a808b432cf7d6d2df252ff6b191bba"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/tlsfp/mod.rs",
+                "sha256": "9188484e4c15014df583505d2ec2bcc5e340a3447d722100a4e48c2989945321"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/src/tlsfp/tlsfp.rs",
+                "sha256": "178aaa38cba8d22c1f223ff34652807a16deca8c97ba3c64679cc1b52b28ce2b"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/vendor",
+                "sha256": "a64fd7fda6bf9c8bb939f6ceb98743ba484619e148c83c5a739685352de7720d"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/build-snapshot/web",
+                "sha256": "64fad1f41cea9528fc94dc9c6bce4a928cdc5b0c41d11b35f5aab52edad39eda"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round2/gateway-probe/Cargo.lock",
+                "sha256": "bfd34f24bd6f91f88eed9c595b479d3fa868de19fa470083c68705b83de145f3"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round3/gateway-probe/Cargo.lock",
+                "sha256": "9fd81cb678eb9b85b9b7709c6607b5e956f55338ff97da9df548e0d90c1547d1"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round3/gateway.stderr.log",
+                "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round4/gateway-probe/Cargo.lock",
+                "sha256": "c293abf79d5699a668b196759a49b6a7fddd29ac826d829fc752ee418d9799b7"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round4/gateway.stderr.log",
+                "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round5/gateway-probe/Cargo.lock",
+                "sha256": "cdc733a5fe8db3db98bab0cee0f8bb99869ab976a961520c501c21876702fa79"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round5/gateway.stderr.log",
+                "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round6/gateway-probe/Cargo.lock",
+                "sha256": "376170f61dbd41c1d17ab9c570461ffa4632b2cadb4c1948be1c1f9ad8393395"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round6/gateway-probe/Cargo.toml",
+                "sha256": "694fe3ad4d40204057ced1dce311199f68c15797ad583f164c276e25139af52c"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round6/gateway-probe/src/main.rs",
+                "sha256": "f8a9b873f6f896ae1cec2cf38fa2c2eeee5b665ab15883c752573055d9124546"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round6/gateway.stderr.log",
+                "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round7/gateway.stderr.log",
+                "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round8/gateway.stderr.log",
+                "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round9/gateway-probe/Cargo.lock",
+                "sha256": "72e73caa430656afe0c733579b40d41c5a4904ad97564e9d218aca9005800729"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round9/gateway-probe/Cargo.toml",
+                "sha256": "b4292751b9076c60d8871b9d4b9a85fd6b6d471645ae9bf3403cfb0a715fe80c"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round9/gateway-probe/src/main.rs",
+                "sha256": "98b5b3c0aa10971f74da6ee6868b58cd9e9232fc21afbe4f3a022e2a77efe391"
+              },
+              {
+                "path": ".trellis/tasks/10-29-cc2api-vm2api-wire-differential-study/research/round9/gateway.stderr.log",
+                "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+              },
+              {
+                "path": ".trellis/tasks/12-08-agy-v2-session-error-hardening/brief.md",
+                "sha256": "42ef827022921021ffbb0c610a25b71047f1ac21edd227e0b7016c16eab53138"
+              },
+              {
+                "path": ".trellis/tasks/12-08-agy-v2-session-error-hardening/check.jsonl",
+                "sha256": "40dabff4b3e0949c79f6dbbbec55ba4d8eb31ab989ba5c77786bf2c951c88b92"
+              },
+              {
+                "path": ".trellis/tasks/12-08-agy-v2-session-error-hardening/design.md",
+                "sha256": "a33b7d839d29083b00045d5f817c3345cf47b4f7b098258ed07557ab2efe623a"
+              },
+              {
+                "path": ".trellis/tasks/12-08-agy-v2-session-error-hardening/implement.jsonl",
+                "sha256": "40dabff4b3e0949c79f6dbbbec55ba4d8eb31ab989ba5c77786bf2c951c88b92"
+              },
+              {
+                "path": ".trellis/tasks/12-08-agy-v2-session-error-hardening/implement.md",
+                "sha256": "f5211ce806367ec04291d6040fa02e0a58d7495fe0454d53a096664389fd9330"
+              },
+              {
+                "path": ".trellis/tasks/12-08-agy-v2-session-error-hardening/prd.md",
+                "sha256": "fe28ecc263bed5244b047bb2d4d9e59db9b1dfc4b9f803bf971ad63d1ffde58e"
+              },
+              {
+                "path": ".trellis/tasks/12-08-agy-v2-session-error-hardening/task.json",
+                "sha256": "c913a96a8370f05424cb6a637c695e86b9b5a29440d29cdfe6df2525e97cc06e"
+              }
+            ],
+            "conflicts": [],
+            "integration": [],
+            "fingerprint": "c74d12be4584a7cfa5bec3e172d5b365672bea8e8acb7e160b463c6a92ec11d4"
+          }
+        ],
+        "fingerprint": "e90da5c01b449edddf2ece98ad9ead5b2a62ae23aab1b4bf0682070a57cfc0bb"
+      }
+    }
+  },
+  "progress": {
+    "updatedAt": "2026-12-08T14:43:06+00:00",
+    "completedSteps": [
+      "网关阈值列、迁移 25、管理接口与私有信封",
+      "编排器能力位与 1.5.20 V2 内核注入、换进程接续与诊断",
+      "管理页与请求诊断展示",
+      "登记摘要与归档哈希、规格同步",
+      "Check-All 全量检查通过并提交推送"
+    ],
+    "partialStep": null,
+    "nextStep": "发布后在一个 AGY 账号设置阈值核对诊断，并用真实账号确认 gemini-4-neon 的默认阈值",
+    "notes": ""
+  }
+}
