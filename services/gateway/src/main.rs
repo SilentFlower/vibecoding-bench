@@ -14,6 +14,9 @@ use std::process::exit;
 use std::sync::Arc;
 use tracing::{info, warn};
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod heap_reclaim;
+
 #[tokio::main]
 async fn main() {
     let arguments: Vec<String> = env::args().collect();
@@ -287,5 +290,9 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
     // AGY 登记读取本网关配置，启动巡检前先完成设置加载并绑定监听端口。
     gateway_svc.start_native_prewarm();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if matches!(env::var("V3_ROLE").as_deref(), Ok("gateway")) {
+        tokio::spawn(heap_reclaim::run());
+    }
     axum::serve(listener, app).await.unwrap();
 }
