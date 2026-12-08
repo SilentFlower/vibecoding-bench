@@ -24,12 +24,13 @@ COPY cc2api/Cargo.toml cc2api/Cargo.lock ./
 COPY cc2api/craftls ./craftls
 COPY cc2api/vendor ./vendor
 COPY cc2api/src ./src
+COPY native-runtime/runtime-release.json /tmp/ccrb-release.json
 COPY --from=frontend /source/cc2api/web/dist /source/apps/web/dist
 # 依赖及增量产物按项目锁定缓存；交付文件复制到普通镜像层，保持来源与缓存分离。
 RUN --mount=type=cache,id=vibebench-v3-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=vibebench-v3-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=vibebench-v3-cargo-target,target=/source/services/gateway/target,sharing=locked \
-    cargo build --locked --release --bins \
+    V3_NATIVE_RUNTIME_RELEASE_JSON="$(cat /tmp/ccrb-release.json)" cargo build --locked --release --bins \
     && mkdir -p /out && cp target/release/claude-code-gateway target/release/account-sender /out/
 
 FROM debian:bookworm-slim AS tls-observer-build
@@ -91,6 +92,7 @@ COPY orchestrator/requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 RUN python -c "from zoneinfo import ZoneInfo; [ZoneInfo(name) for name in ('UTC','Asia/Tokyo','Asia/Singapore','Asia/Seoul','Australia/Sydney','Europe/London','Europe/Berlin','Europe/Paris','America/Los_Angeles','America/New_York','America/Chicago')]"
 COPY orchestrator/*.py ./
+COPY --chmod=0444 native-runtime/runtime-release.json /opt/v3/runtime-release.json
 COPY images/account/tui-direct-mod ./tui-direct-mod/
 COPY orchestrator/agy_runtime/ ./agy_runtime/
 COPY orchestrator/native_tls_seccomp.json ./
@@ -225,7 +227,8 @@ COPY --from=criu-build /opt/ccrb-criu/ /opt/ccrb-criu/
 # iproute2已有libbpf运行依赖；在镜像内验证真实动态库，避免重复刷新整层系统依赖。
 RUN python3 -c "import ctypes,hashlib,json,subprocess;from pathlib import Path;ctypes.CDLL('libbpf.so.1');p=Path('/opt/ccrb-criu');m=json.loads((p/'profile.json').read_text());assert all(hashlib.sha256((p/n).read_bytes()).hexdigest()==s for n,s in m['files'].items());assert subprocess.check_output([str(p/'criu'),'--version'],text=True).strip()=='Version: 4.2'"
 COPY native-runtime/ccrb-runtime /usr/local/bin/ccrb-runtime
-RUN echo '11b466e18b5070812d8ac6fc2ac155a0c4fa3e6ce0efb49384d1acea3f3cabd4  /usr/local/bin/ccrb-runtime' | sha256sum -c - \
+COPY --chmod=0444 native-runtime/runtime-release.json /opt/v3/runtime-release.json
+RUN python3 -c "import hashlib,json;from pathlib import Path;r=json.loads(Path('/opt/v3/runtime-release.json').read_text());b=Path('/usr/local/bin/ccrb-runtime');assert b.stat().st_size==r['bytes'] and hashlib.sha256(b.read_bytes()).hexdigest()==r['sha256'];p=Path('/opt/ccrb-criu/profile.json');m=json.loads(p.read_text());m.update({k:r[k] for k in ('image_sha256','image_bytes')});p.write_text(json.dumps(m,sort_keys=True)+'\n')" \
     && chmod 755 /usr/local/bin/ccrb-runtime
 RUN chmod 700 /usr/local/bin/v3-account-init /usr/local/bin/v3-network-context \
     /usr/local/bin/v3-cli-version /usr/local/bin/v3-passthrough /usr/local/bin/process_metrics.py \

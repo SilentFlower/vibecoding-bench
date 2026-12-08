@@ -2,7 +2,6 @@
 import hashlib
 import importlib.util
 import json
-import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,40 +15,23 @@ SPEC.loader.exec_module(prepare)
 class PrepareRuntimeTests(unittest.TestCase):
     """使用小型合成制品核对缓存拒绝边界。"""
 
-    def test_builtin_consumers_use_the_same_current_artifact_identity(self):
-        """跨语言消费者必须同步登记新分发体及映像，避免构建后才发现旧摘要。@return None。"""
-        repository = Path(__file__).resolve().parents[2]
-        read = lambda name: (repository / name).read_text()
-        compact = re.findall(
-            r"sourceVersion: '([^']+)', launcherSha256: '([^']+)', imageSha256: '([^']+)', imageBytes: (\d+)",
-            read('services/runtime/src/runtime/compact-profile.ts'))
-        gateway = read('services/gateway/src/service/native_runtime.rs')
-        docker = read('images/v3/Dockerfile')
-        action = read('.github/actions/flower2api-native-runtime/action.yml')
-        self.assertEqual(set(prepare.SOURCES), {'2.1.293'})
-        self.assertEqual({entry[0] for entry in compact}, {'2.1.293'})
-        version, launcher, image, image_bytes = compact[0]
-        current = prepare.SOURCES[version]
-        self.assertEqual((launcher, image, int(image_bytes)),
-            (current['sha256'], current['image_sha256'], current['image_bytes']))
-        self.assertIn(f"'{launcher}  /usr/local/bin/ccrb-runtime' | sha256sum -c -", docker)
-        self.assertIn(f"native293-linux-x64-{launcher}-", action)
-        self.assertNotIn('ccrb-runtime-280', docker)
-        self.assertNotIn('V3_NATIVE_RUNTIME_280_ASSET', action)
-        self.assertIn('vibebench.native-runtime-versions="2.1.293"', docker)
-        self.assertIn(f'"{launcher}"', gateway)
-        self.assertIn(f'"{image}"', gateway)
-        self.assertIn(f"{current['bytes']:_}", gateway)
-        self.assertIn(f"{current['image_bytes']:_}", gateway)
-        for name in ('services/runtime/native/tls-observer/observer.py', 'images/v3/tls-observer/observer.py'):
-            self.assertIn(f"'{image}':", read(name))
-        self.assertIn(f'"{current["image_sha256"]}"', read('services/gateway/src/service/native_criu.rs'))
-        for name in ('services/runtime/scripts/criu/package.py', 'images/v3/criu/package.py'):
-            content = read(name)
-            self.assertIn(f"'image_sha256': '{current['image_sha256']}'", content)
-            self.assertIn(f"'image_bytes': {current['image_bytes']}", content)
+    def test_manifest_published_after_admission(self):
+        """实际验收前不给候选标记身份。@return 无。"""
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / 'ccrb-runtime'
+            record = {'sha256': 'a' * 64, 'image_sha256': 'b' * 64, 'image_bytes': 70}
+            release = binary.with_name('runtime-release.json')
+            with patch.object(prepare, 'verify', return_value=record), \
+                    patch.object(prepare.subprocess, 'run', side_effect=ValueError('合成验收错误')):
+                with self.assertRaisesRegex(ValueError, '合成验收错误'):
+                    prepare.admit(binary, '2.1.293')
+                self.assertFalse(release.exists())
+            with patch.object(prepare, 'verify', return_value=record), patch.object(prepare.subprocess, 'run') as run:
+                prepare.admit(binary, '2.1.293')
+                self.assertIn('--verify-tls-offset', run.call_args.args[0])
+                self.assertEqual(json.loads(release.read_text()), record)
 
-    def test_cache_requires_matching_source_artifact_report_and_complete_inputs(self):
+    def test_admission_requires_matching_source_artifact_report_and_complete_inputs(self):
         """损坏制品、错误来源、缺报告及源码漂移分别拒绝。@return None。"""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

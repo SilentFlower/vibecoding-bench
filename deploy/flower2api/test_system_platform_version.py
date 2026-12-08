@@ -102,7 +102,7 @@ class PlatformVersionTests(unittest.TestCase):
                 if arguments[:3] == ('docker', 'image', 'inspect'):
                     labels = {'vibebench.tui-kernel-abi': ABI}
                     for argument in seen[-1]['arguments']:
-                        if argument.startswith(KERNEL_LABEL + '='):
+                        if argument.startswith((KERNEL_LABEL + '=', manage.IMAGE_LABEL + '=')):
                             key, value = argument.split('=', 1)
                             labels[key] = value
                     return json.dumps([{'Id': 'sha256:' + 'a' * 64, 'Size': 123,

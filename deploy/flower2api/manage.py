@@ -32,6 +32,7 @@ COMPOSE = Path(__file__).with_name("compose.yml")
 sys.path.insert(0, str(source_path(REPO, "orchestrator")))
 from resource_budget import account_limits, default_account_memory, isolated_account_limits
 from tui_capacity import tui_process_override
+from native_release_record import IMAGE_LABEL
 from native_sender import prewarm_account_id, stage_asset
 from agy_auth import (
     CANDIDATE_BACKENDS, CANDIDATE_LABEL, CANDIDATE_VERSION, auth_asset_identity, native_candidate_asset_identity,
@@ -624,6 +625,7 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True,
         version_file.parent.mkdir()
         version_file.write_text(json.dumps({'version': platform_version}) + '\n')
         native_runtime = stage_asset(snapshot / "native-runtime/ccrb-runtime")
+        runtime_identity = {name: value for name, value in native_runtime.items() if name != 'version'}
         agy_auth = stage_auth_asset(snapshot / 'agy-auth')
         if agy_candidate_version is None and agy_auth['available']:
             agy_candidate_version = CANDIDATE_VERSION
@@ -673,7 +675,8 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True,
                 role_labels += ['--label', PROJECT_LIBRARY_FINGERPRINT + '=' + library_hash]
                 role_labels += ['--label', ORCHESTRATOR_GATEWAY_WAIT_LABEL + '=1']
             else:
-                role_labels = ['--label', KERNEL_LABEL + '=' + json.dumps(paired_kernel, separators=(',', ':'))]
+                role_labels = ['--label', KERNEL_LABEL + '=' + json.dumps(paired_kernel, separators=(',', ':')),
+                    '--label', IMAGE_LABEL + '=' + json.dumps(runtime_identity, separators=(',', ':'))]
             role_commands[role] = [*build_commands[role], *role_labels, *contexts, "-f", dockerfile, "--target", role,
                 "--build-arg", f"V3_RELEASE={release}", "--build-arg", f"V3_PARENT_REV={parent}",
                 "--build-arg", f"V3_GATEWAY_REV={gateway}",
@@ -703,6 +706,8 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True,
             elif role == 'account':
                 if image_kernel_identity(info) != paired_kernel:
                     raise ValueError('账号镜像的配套 V2 内核标签与本次构建不符')
+                if json.loads(labels.get(IMAGE_LABEL, 'null')) != runtime_identity:
+                    raise ValueError('账号镜像的原生运行时身份与本次验收不符')
                 images[role]['cli_scratchpad_protocol'] = 1 if labels.get('vibebench.cli-scratchpad-protocol') == '1' else 0
                 images[role]['tui_kernel'] = paired_kernel
     manifest_path.parent.mkdir(parents=True, exist_ok=True)

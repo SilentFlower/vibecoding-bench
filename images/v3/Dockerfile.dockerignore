@@ -9,6 +9,7 @@ runtime-build/agy-registration/**
 !runtime-build/tui-release-kernel.zip
 !native-runtime
 !native-runtime/ccrb-runtime
+!native-runtime/runtime-release.json
 !agy-auth
 !agy-auth/agy-1.5.9
 !agy-auth/agy-auth-unavailable

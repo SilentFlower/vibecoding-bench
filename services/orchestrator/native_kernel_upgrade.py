@@ -4,6 +4,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from account_update_identity import image_origin
+from docker.errors import NotFound
+from native_release_record import from_labels
 from native_sender import SHA256, VERSION, builtin_config, installed_versions, registered_293
 from runtime_files import atomic_json
 
@@ -141,13 +144,22 @@ def status(runtime, row: dict, source_version: str = '2.1.293') -> dict | None:
             # 归属或日志异常只投影维护提示，避免把旧记录误当作当前运行身份。
             pending = True
         legacy = bool(selected.get('release') or selected.get('kernel_generation'))
+        # 滚动更换时按环境已登记的镜像读取，以免将控制端的新版身份投影到旧账号上。
+        origin = image_origin(runtime, row)
+        image = runtime.client.images.get(origin['image_id']) if origin else None
+        if image is None and row.get('sender_container_id'):
+            from account_isolation import role_container
+            image = role_container(runtime, row, 'sender').image
+        record = from_labels(image.attrs['Config'].get('Labels') or {}) if image is not None else None
         builtin = {'release': VERSION, 'launcher_sha256': SHA256}
+        if record and record['sha256'] != SHA256:
+            builtin = {'release': record['source_version'], 'launcher_sha256': record['sha256']}
         return {'management': 'platform', 'source_version': source_version,
             'state': 'reconcile' if pending else 'migration_required' if legacy else 'builtin',
             'revision': str(row['generation']), 'current': selected.get('release') if legacy else builtin,
             'builtin': builtin, 'platform_release': config['binding'].get('release_id'),
             'error': '历史内核维护需要环境对账' if pending else None}
-    except FileNotFoundError:
+    except (FileNotFoundError, NotFound):
         return None
 
 

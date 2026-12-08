@@ -1,19 +1,22 @@
 """293 原生 sender 的部署合同与构建输入。"""
-import hashlib
+import json
 import os
 import re
 import shutil
 from pathlib import Path
 
+from native_release_record import ASSET, SOURCE_SHA256, SOURCE_VERSION, read, verify_launcher
 from resource_budget import isolated_account_limits, memory_bytes
 
 VERSION = 'v0.1.0-beta.7'
-ASSET = 'ccrb-runtime-linux-x64'
 SHA256 = '11b466e18b5070812d8ac6fc2ac155a0c4fa3e6ce0efb49384d1acea3f3cabd4'
 POOL_MIB = 256
 WORKER_MIB = 192
 RESTORE_IMAGE_MIB = 108
 BYTES = 27392144
+LEGACY_RECORD = {'schema_version': 1, 'source_version': SOURCE_VERSION, 'source_sha256': SOURCE_SHA256,
+    'asset': ASSET, 'sha256': SHA256, 'bytes': BYTES,
+    'image_sha256': '32c4b0903ebe32100ff2350f32949470c58f73ad8aa63b8671048597b939094c', 'image_bytes': 112852152}
 
 
 def installed_versions(labels: dict) -> tuple[str, ...]:
@@ -163,9 +166,16 @@ def stage_asset(destination: Path, source: str | None = None, version: str = '2.
     source = source or os.environ.get('V3_NATIVE_RUNTIME_ASSET')
     if not source:
         raise ValueError('请先在本仓库准备293制品，并设置 V3_NATIVE_RUNTIME_ASSET')
+    manifest = os.environ.get('V3_NATIVE_RUNTIME_RELEASE')
+    record = read(Path(manifest)) if manifest else dict(LEGACY_RECORD)
     shutil.copyfile(source, destination)
-    if destination.stat().st_size != BYTES or hashlib.sha256(destination.read_bytes()).hexdigest() != SHA256:
+    try:
+        verify_launcher(destination, record)
+        destination.chmod(0o755)
+        with destination.with_name('runtime-release.json').open('x') as output:
+            json.dump(record, output, sort_keys=True)
+            output.write('\n')
+    except (OSError, ValueError):
         destination.unlink()
-        raise ValueError('原生运行时附件身份不匹配')
-    destination.chmod(0o755)
-    return {'version': VERSION, 'source_version': version, 'asset': ASSET, 'sha256': SHA256, 'bytes': BYTES}
+        raise
+    return {'version': SOURCE_VERSION if manifest else VERSION, **record}

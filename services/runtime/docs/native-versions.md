@@ -10,11 +10,14 @@
 | 账号镜像中的 `/usr/local/bin/ccrb-runtime` | 27392144 | `11b466e18b5070812d8ac6fc2ac155a0c4fa3e6ce0efb49384d1acea3f3cabd4` |
 | 执行映像 | 112852152 | `32c4b0903ebe32100ff2350f32949470c58f73ad8aa63b8671048597b939094c` |
 
-CI 从固定 npm 归档核验 SHA-512、官方文件 SHA-256、构建报告、当前源码输入和最终分发摘要。缓存命中时继续校验。Linux x64 本地构建需要 Bun、GCC 和建立隔离网络命名空间的权限。
+表中分发体和执行映像是历史内置版本的校验基线。当前发布身份以同批的 `v3.json` 中的 `native_runtime` 为准。
+
+CI 从固定 npm 归档核验 SHA-512 和官方文件 SHA-256。每个构建批次生成一个运行时制品，离线回环核对当前构建输入、实际执行映像和 TLS 观测位置，再输出 `runtime-release.json`。同批镜像、网关和恢复配套共用这份身份，平台签名通过 `v3.json` 绑定它。Linux x64 本地构建需要 Bun、GCC、Docker 和建立隔离网络命名空间的权限。
 
 ```bash
 python3 services/runtime/scripts/prepare-ci-runtime.py --source-version 2.1.293 --directory /绝对路径/native293
 export V3_NATIVE_RUNTIME_ASSET=/绝对路径/native293/ccrb-runtime
+export V3_NATIVE_RUNTIME_RELEASE=/绝对路径/native293/runtime-release.json
 ```
 
 ## 升级与运行

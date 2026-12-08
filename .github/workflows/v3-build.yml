@@ -38,7 +38,7 @@ jobs:
       - name: 记录缓存准备回退
         if: github.event_name == 'workflow_dispatch' && steps.flower2api-cache.outcome == 'failure'
         run: printf '%s\n' '::warning::CI缓存准备失败，本次沿普通Docker构建路径执行。'
-      - name: 准备双版本原生运行时
+      - name: 构建并验收 Claude 2.1.293 运行时
         if: github.event_name == 'workflow_dispatch'
         uses: ./.github/actions/flower2api-native-runtime
       - name: 准备AGY处理产物

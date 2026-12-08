@@ -8,7 +8,7 @@
     "client.py": "5d1a73db952111c9b4cac343f4dbf9d81735af39de33396970558e4665a4abc3",
     "http_capture.py": "8f0f60d3102d102f88147cc5dcb36e461eb995373c5ab352fd836eceb654b98a",
     "launch.c": "56aae2feab1242b4cfd9810581b1194db8fd0443573f99e18c332f86a0832f7f",
-    "observer.py": "7ac434c2f874110fca93936c68fd2f8cd49ed379b280ab841313856e96b99bec",
+    "observer.py": "be86e33b0e7274e99016fcd824fb383d35ab84ccdd16e58c2d8144deb4683e51",
     "seccomp.json": "7fe525474af2ca78ee9f2e6158c6d0672d161488b3816e1ead14d4d8b9f257a1"
   },
   "protocol_version": 1,

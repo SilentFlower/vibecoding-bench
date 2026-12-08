@@ -35,7 +35,8 @@ def read_settings(runtime, row: dict, observation: dict | None = None) -> dict:
     actual = details.get('Entrypoint') == ENTRY
     native = agy if isinstance(agy, dict) else configuration.get('native')
     supported = isinstance(native, dict)
-    policy = restore_policy(native, fingerprint, installed)
+    policy = restore_policy(native, fingerprint, installed,
+                            image_labels=None if isinstance(agy, dict) else details.get('Labels') or {})
     binding = configuration.get('binding') if isinstance(configuration.get('binding'), dict) else {}
     owned = (binding.get('account_id') == row.get('gateway_account_id')
         and binding.get('environment_id') == row['environment_id'] and binding.get('generation') == row['generation'])

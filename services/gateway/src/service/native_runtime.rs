@@ -50,16 +50,13 @@ pub use crate::service::native_contract::{
 use crate::service::native_error::{
     REJECTION_CAPTURE_HEADER, REJECTION_HEADER, project as project_native_error,
 };
-use crate::service::native_release::ReleaseArtifact;
+use crate::service::native_release::{ReleaseArtifact, native_release_identity};
 use crate::service::rewriter::{CacheControlTtlRewrite, extract_session_id_from_body};
 use crate::service::runtime_transport::{
     CLOCK_SKEW_MS, REQUEST_BUDGET_MS, SenderConfig, now_ms, validate_request,
 };
 use crate::store::settings_store::DEFAULT_NATIVE_IDLE_TIMEOUT_SECS;
 
-const LAUNCHER_SHA256: &str = "11b466e18b5070812d8ac6fc2ac155a0c4fa3e6ce0efb49384d1acea3f3cabd4";
-const IMAGE_SHA256: &str = "32c4b0903ebe32100ff2350f32949470c58f73ad8aa63b8671048597b939094c";
-const IMAGE_BYTES: u64 = 112_852_152;
 const PREVIOUS_IMAGE_SHA256: &str =
     "af4cea9e21aa959c5e39c389173ba30ebb19b354b67acfe99164946450e9776d";
 const FRAME_LIMIT: usize = 32 * 1024 * 1024;
@@ -128,12 +125,13 @@ pub(crate) fn verify_distribution(config: &NativeSenderConfig) -> Result<File, A
 
 fn artifact(config: &NativeSenderConfig) -> Result<ReleaseArtifact, AppError> {
     config.source_version.require_executable()?;
+    let identity = native_release_identity();
     Ok(ReleaseArtifact {
         path: PathBuf::from(&config.binary_path),
-        launcher_sha256: LAUNCHER_SHA256.into(),
-        launcher_bytes: 27_392_144,
-        image_sha256: IMAGE_SHA256.into(),
-        image_bytes: IMAGE_BYTES,
+        launcher_sha256: identity.launcher_sha256.clone(),
+        launcher_bytes: identity.launcher_bytes,
+        image_sha256: identity.image_sha256.clone(),
+        image_bytes: identity.image_bytes,
     })
 }
 
@@ -1639,7 +1637,7 @@ impl NativePool {
                 result["state"] = json!(status);
                 result["reason"] = json!(reason);
                 result["image_admitted"] = json!(
-                    worker.image_sha256 == IMAGE_SHA256
+                    worker.image_sha256 == native_release_identity().image_sha256
                         || worker.image_sha256
                             == "0404cca64e0e08ffe347379c543bb83dcc4b36d46cea1c1b6c570c8af14ccb56"
                         || worker.image_sha256
@@ -1668,9 +1666,7 @@ impl NativePool {
             result["reason"] = json!("kernel_unsupported");
             return result;
         };
-        if image.image_sha256 != super::native_criu::IMAGE_SHA256 {
-            result["reason"] = json!("kernel_unsupported");
-        } else if native.memory_mib != 0
+        if native.memory_mib != 0
             && native.memory_mib
                 < POOL_MEMORY_MIB.saturating_add(
                     (WORKER_MEMORY_MIB + image.image_bytes.div_ceil(1024 * 1024))

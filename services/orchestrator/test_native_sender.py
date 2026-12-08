@@ -1,10 +1,13 @@
 """原生 sender 的显式预算、加权容量及旧布局回归。"""
+import hashlib
+import json
 import unittest
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
-from native_sender import NativePreparationBlocked, sender_config, installed_versions, native_resource_layout, registered_293, stage_asset
+from native_release_record import from_labels, IMAGE_LABEL
+from native_sender import LEGACY_RECORD, NativePreparationBlocked, sender_config, installed_versions, native_resource_layout, registered_293, stage_asset
 from native_criu_policy import restore_policy
 from resource_budget import account_limits, memory_bytes, isolated_account_limits, scenario_account_limits, serial_review_limits
 
@@ -26,6 +29,30 @@ class NativeSenderTests(unittest.TestCase):
                 stage_asset(root / 'output', str(source))
             self.assertFalse((root / 'output').exists())
         self.assertEqual(installed_versions({'vibebench.native-runtime-versions':'2.1.293'}), ('2.1.293',))
+
+    def test_staging_reuses_validated_release_identity(self):
+        """镜像内清单、镜像标签及内存预算使用同一份制品身份。@return 无。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'v3/ccrb-runtime'
+            source.parent.mkdir()
+            source.write_bytes(b'synthetic native launcher')
+            record = {**LEGACY_RECORD, 'bytes': source.stat().st_size,
+                      'sha256': hashlib.sha256(source.read_bytes()).hexdigest(), 'image_bytes': 109 * 1024 ** 2}
+            release = source.with_name('runtime-release.json')
+            release.write_text(json.dumps(record))
+            target = root / 'image/ccrb-runtime'
+            with patch.dict('os.environ', {'V3_NATIVE_RUNTIME_RELEASE': str(release)}):
+                result = stage_asset(target, str(source))
+                self.assertEqual({key: result[key] for key in record}, record)
+                self.assertEqual(json.loads(target.with_name(release.name).read_text()), record)
+                source.write_bytes(b'wrong')
+                with self.assertRaisesRegex(ValueError, '身份不匹配'):
+                    stage_asset(root / 'other/ccrb-runtime', str(source))
+            labels = {IMAGE_LABEL: json.dumps(record)}
+            self.assertEqual(from_labels(labels), record)
+            policy = restore_policy({'memory_mib': 0, 'max_workers': 2}, {}, True, image_labels=labels)
+            self.assertEqual(policy['required_memory_mib'], 256 + 2 * (192 + 109))
 
     def test_historical_labels_provision_only_293_with_the_same_budget(self):
         """旧双版标签仅安装 293，保留原物理容量，并识别历史配置差异。@return None。"""

@@ -963,7 +963,8 @@ class AccountRuntime:
                     if isinstance(actual_native, dict):
                         # 内核选择属于 sender 进程代次；只有部署预算及路径变化才要求重建角色。
                         actual_native = native_resource_layout(actual_native)
-                    restore = restore_policy(native, fingerprint, image_labels.get('vibebench.native-criu') == '1')
+                    restore = restore_policy(native, fingerprint, image_labels.get('vibebench.native-criu') == '1',
+                                             image_labels=image_labels)
                     running = any(current.status == 'running' for current in containers.values())
                     policy_changed = (configuration.get('tui_managed_policy') != tui_policy
                                       or bool(configuration.get('tui_direct')) != tui_direct

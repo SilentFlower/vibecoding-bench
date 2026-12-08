@@ -22,12 +22,14 @@ LAUNCHER = '423a6a848c84e09bcc73a8b7be481ed4ead44a6644cef94bbf47d2009d3f6b80'
 EXECUTABLE = '22f26d7803f80630968caf21b6170cf9bb94d87bea6f5eef678464f3bb0d3ecd'
 
 
-def inside(launcher, executable, version='2.1.293'):
+def inside(launcher, executable, version='2.1.293', check_tls_offset=False, image_bytes=None):
     """在隔离容器中执行真实请求与满并发测量。
 
     @param launcher 待核验分发体的完整SHA256。
     @param executable 待核验实际执行映像的完整SHA256。
     @param version 目标官方源版本，缺省293；用于原生billing验收。
+    @param check_tls_offset 核对固定官方探针位置。
+    @param image_bytes 待核验执行映像大小。
     @return 可审计的合成验证结果。
     """
     assert shutil.which('bun') is None
@@ -113,7 +115,16 @@ def inside(launcher, executable, version='2.1.293'):
         ready = json.loads(process.stdout.readline())
         assert ready['type'] == 'worker_ready' and ready.get('raw_input_protocol') == 1, ready
         assert ready['pid'] == process.pid and ready['version'] == version
-        assert hashlib.sha256(Path(f'/proc/{process.pid}/exe').read_bytes()).hexdigest() == executable
+        with Path(f'/proc/{process.pid}/exe').open('rb') as image:
+            if image_bytes is not None and os.fstat(image.fileno()).st_size != image_bytes:
+                raise ValueError('原生运行时执行映像长度不一致')
+            assert hashlib.file_digest(image, 'sha256').hexdigest() == executable
+            if check_tls_offset:
+                # 验收与观测器共用已固定的官方位置和指令签名。
+                from observer import WRITE_BYTES, WRITE_OFFSET
+                image.seek(WRITE_OFFSET)
+                if image.read(len(WRITE_BYTES)) != WRITE_BYTES:
+                    raise ValueError('原生运行时 TLS 观测位置已改变')
         return process, worker_id
 
     def run(worker, count):
@@ -170,17 +181,20 @@ def main():
     """创建合成证书并在固定镜像中执行受限验收。@return None。"""
     parser = argparse.ArgumentParser()
     parser.add_argument('--inside', action='store_true')
+    parser.add_argument('--verify-tls-offset', action='store_true')
     parser.add_argument('--binary', type=Path)
     parser.add_argument('--output', type=Path)
     parser.add_argument('--expected-launcher', default=LAUNCHER)
     parser.add_argument('--expected-executable', default=EXECUTABLE)
+    parser.add_argument('--expected-executable-bytes', type=int)
     parser.add_argument('--source-version', choices=('2.1.293',), default='2.1.293')
     args = parser.parse_args()
     for digest in (args.expected_launcher, args.expected_executable):
         if len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
             parser.error('预期 SHA256 必须为 64 位小写十六进制')
     if args.inside:
-        inside(args.expected_launcher, args.expected_executable, args.source_version)
+        inside(args.expected_launcher, args.expected_executable, args.source_version,
+               args.verify_tls_offset, args.expected_executable_bytes)
         return
     output = args.output.resolve()
     output.mkdir(mode=0o700)
@@ -188,6 +202,14 @@ def main():
                     '-out',str(output/'ca.pem'),'-days','1','-subj','/CN=api.anthropic.com',
                     '-addext','subjectAltName=DNS:api.anthropic.com'], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     shutil.copyfile(Path(__file__), output/'check.py')
+    extra = []
+    if args.expected_executable_bytes is not None:
+        extra.extend(['--expected-executable-bytes', str(args.expected_executable_bytes)])
+    if args.verify_tls_offset:
+        observer = Path(__file__).resolve().parents[2] / 'native/tls-observer/observer.py'
+        shutil.copyfile(observer, output/'observer.py')
+        shutil.copyfile(observer.with_name('http_capture.py'), output/'http_capture.py')
+        extra.append('--verify-tls-offset')
     output.chmod(0o755)
     (output/'key.pem').chmod(0o644)
     subprocess.run(['docker','run','--rm','--network','none','--memory','2432m','--memory-swap','2432m',
@@ -195,7 +217,7 @@ def main():
         '--mount',f'type=bind,src={args.binary.resolve()},dst=/opt/ccrb-runtime,readonly',
         '--mount',f'type=bind,src={output},dst=/fixture,readonly',
         '--mount',f'type=bind,src={output},dst=/output',IMAGE,'python','/fixture/check.py','--inside', '--expected-launcher', args.expected_launcher,
-        '--expected-executable', args.expected_executable, '--source-version', args.source_version], check=True, timeout=240)
+        '--expected-executable', args.expected_executable, '--source-version', args.source_version, *extra], check=True, timeout=240)
     print(json.loads((output/'standalone-report.json').read_text())['cgroup'])
 
 

@@ -14,34 +14,30 @@ import urllib.request
 
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT.parent / 'orchestrator'))
-from native_sender import BYTES, SHA256
+from native_release_record import ASSET, SOURCE_SHA256, validate, verify_launcher
 
 SOURCES = {
     '2.1.293': {'integrity': 'tYTbeVuhqD0TW2WJs90Tq+JaKLLnrX5JuxYTLG3pxf4Vr3QMonqsMLu4hZkgVSfEDPZhneFuDDgULQ3/FZzAIw==',
-        'source_sha256': '8968405e26db478af44eabc4635ab5ca557057b702a54460a59c13e1b253e978', 'source_bytes': 252755128,
-        'sha256': SHA256, 'bytes': BYTES,
-        'image_sha256': '32c4b0903ebe32100ff2350f32949470c58f73ad8aa63b8671048597b939094c', 'image_bytes': 112852152},
+        'source_sha256': SOURCE_SHA256, 'source_bytes': 252755128},
 }
 
 
-def verify(path: Path, source_version: str = '2.1.293') -> None:
-    """校验制品、官方来源、执行映像及当前构建输入。
-
-    :param path: 分发体及相邻构建报告路径。
-    :param source_version: 本平台固定的官方版本。
-    :return: None；缓存损坏和输入漂移均明确失败。
-    """
-    identity = SOURCES[source_version]
-    if path.stat().st_size != identity['bytes'] or hashlib.sha256(path.read_bytes()).hexdigest() != identity['sha256']:
-        raise ValueError(f'CI的{source_version}运行时制品身份不匹配')
+def verify(path: Path, source_version: str = '2.1.293') -> dict:
+    """核对制品、官方来源及构建输入。@param path 分发文件。@param source_version 官方版本。@return 待验收身份。"""
+    source = SOURCES[source_version]
     report_path = Path(str(path) + '.manifest.json')
     if report_path.stat().st_size > 2 * 1024 ** 2:
         raise ValueError('运行时构建报告超过预算')
     report = json.loads(report_path.read_bytes())
-    if (report.get('schema_version') != 1 or report.get('source') != {'version': source_version, 'sha256': identity['source_sha256']}
-            or report.get('launcher') != {'sha256': identity['sha256'], 'bytes': identity['bytes']}
-            or report.get('image') != {'sha256': identity['image_sha256'], 'bytes': identity['image_bytes']}):
-        raise ValueError('运行时构建报告来源或制品身份不匹配')
+    if report.get('schema_version') != 1 or report.get('source') != {
+            'version': source_version, 'sha256': source['source_sha256']}:
+        raise ValueError('运行时构建报告来源不匹配')
+    launcher, image = report.get('launcher', {}), report.get('image', {})
+    record = validate({'schema_version': 1, 'source_version': source_version,
+        'source_sha256': source['source_sha256'], 'asset': ASSET,
+        'sha256': launcher.get('sha256'), 'bytes': launcher.get('bytes'),
+        'image_sha256': image.get('sha256'), 'image_bytes': image.get('bytes')}, source['source_sha256'])
+    verify_launcher(path, record)
     recipe = report.get('recipe', {})
     builder = (PROJECT / 'scripts/build-runtime.ts').read_text()
     base = re.search(r'const BRIDGE_SOURCES = \[(.*?)\];', builder)
@@ -51,7 +47,24 @@ def verify(path: Path, source_version: str = '2.1.293') -> None:
     paths = re.findall(r"'([^']+)'", base[1] + ', ' + extra[1])
     expected = {name: hashlib.sha256((PROJECT / name).read_bytes()).hexdigest() for name in paths}
     if recipe.get('version') != 10 or not expected or recipe.get('bridge_sources') != expected:
-        raise ValueError('运行时缓存构建输入与当前仓库不一致，请重新验收固定制品')
+        raise ValueError('运行时构建输入与当前仓库不一致')
+    return record
+
+
+def admit(path: Path, source_version: str) -> None:
+    """用真实执行体过离线回环后冻结身份。@param path 本次构建文件。@param source_version 官方版本。@return 无。"""
+    record = verify(path, source_version)
+    with tempfile.TemporaryDirectory(prefix='ccrb-ci-admission-') as temporary:
+        subprocess.run([sys.executable, str(PROJECT / 'scripts/testing/standalone-native.py'),
+                        '--binary', str(path), '--output', str(Path(temporary) / 'receipt'),
+                        '--expected-launcher', record['sha256'], '--expected-executable', record['image_sha256'],
+                        '--expected-executable-bytes', str(record['image_bytes']),
+                        '--source-version', source_version, '--verify-tls-offset'], check=True)
+    if verify(path, source_version) != record:
+        raise ValueError('原生运行时身份在验收期间改变')
+    with path.with_name('runtime-release.json').open('x') as output:
+        json.dump(record, output, sort_keys=True)
+        output.write('\n')
 
 
 def _download_tool(url: str, path: Path, digest: str) -> None:
@@ -77,9 +90,8 @@ def main() -> None:
     url = f'https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-{args.source_version}.tgz'
     args.directory.mkdir(parents=True, exist_ok=True)
     output = args.directory.resolve() / 'ccrb-runtime'
-    if output.exists():
-        verify(output, args.source_version)
-        return
+    if output.exists() or output.with_name('runtime-release.json').exists():
+        raise ValueError('运行时构建目录已有制品，请使用全新批次目录')
     with tempfile.TemporaryDirectory(prefix='ccrb-ci-source-') as temporary:
         root = Path(temporary)
         archive = root / 'official.tgz'
@@ -121,7 +133,7 @@ def main() -> None:
         tool.chmod(0o555)
         subprocess.run(['bun', 'scripts/build-runtime.ts', '--source', str(source), '--out', str(output),
             '--sevenzip', str(tool), '--sdk', str(sdk)], cwd=PROJECT, check=True)
-    verify(output, args.source_version)
+    admit(output, args.source_version)
 
 
 if __name__ == '__main__':

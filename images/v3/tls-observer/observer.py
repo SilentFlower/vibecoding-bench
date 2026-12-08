@@ -28,8 +28,24 @@ IMAGE_WRITE_OFFSETS = {
     RESTORE_IMAGE_SHA256: WRITE_OFFSET,
     '2b64ee7d8f0863a37bce90800226bda102387e5cff082f947b2b71e66d9a38e7': 0x2308523,
 }
+def _builtin_image():
+    # 仅从账号镜像内固定位置读取经过真实运行时与探针位置验收的身份。
+    try:
+        raw = Path('/opt/v3/runtime-release.json').read_bytes()
+        release = json.loads(raw) if len(raw) <= 4096 else {}
+        image = release['image_sha256']
+        if (release['schema_version'] == 1 and release['source_version'] == '2.1.293'
+                and isinstance(image, str) and len(image) == 64 and set(image) <= set('0123456789abcdef')):
+            return image
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return None
+
+
+builtin_image = _builtin_image()
+if builtin_image is not None:
+    IMAGE_WRITE_OFFSETS.setdefault(builtin_image, WRITE_OFFSET)
 ADMITTED_IMAGES = frozenset(IMAGE_WRITE_OFFSETS)
-SAMPLE = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_void_p, c.c_size_t)
 
 
 class CaptureError(Exception):
