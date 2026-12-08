@@ -274,6 +274,16 @@ impl ToolReplay {
             .is_none()
     }
 
+    /// 判断同文续问是否可以订阅原流或读取成功回复。@return 原响应仍可重读时为真。
+    pub(super) fn text_history_readable(&self) -> bool {
+        let state = self
+            .frames
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.terminal.is_none()
+            || matches!(state.terminal, Some(Ok(()))) && self.unavailable_error(&state).is_none()
+    }
+
     /// 保留一份紧凑帧。容量不足只关闭重读，首笔仍沿原通道交付。
     /// @param frame 可公开的源帧。@return 无。
     pub(super) fn push(&self, frame: &Value) {

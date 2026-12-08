@@ -146,6 +146,15 @@ pub(super) struct Receipt {
 }
 
 impl Receipt {
+    /// 判断回填是否尚未提交且来源作业已确认收口。@return 已关闭的 V2 工具回执为真。
+    pub(super) fn closed_tui_tool_source(&self) -> bool {
+        self.source_closed
+            && self.phase == "ready"
+            && self.scope.starts_with("tui:")
+            && !self.source.is_empty()
+            && self.attempt.is_empty()
+    }
+
     /// 构造已交付工具轮或待发送的首次历史标记。
     /// @param key 批次。@param account 账号。@param scope 会话。@param source 原轮。@param signatures 签名摘要。@return 回执初值。
     pub(super) fn new(
