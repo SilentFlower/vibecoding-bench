@@ -41,6 +41,7 @@ use crate::model::credential_ownership::CredentialOwnershipInput;
 use crate::model::request_diagnostics::{
     AgyRequestUsage, DiagnosticDetail, DiagnosticPage, DiagnosticQuery, RequestLogMode,
 };
+use crate::model::request_usage::AgyGroupRequestUsage;
 use crate::service::access_policy::{
     DEFAULT_ALLOWED_CLAUDE_CODE_VERSIONS, DEFAULT_ALLOWED_USER_AGENTS,
     DEFAULT_BLOCKED_CLAUDE_CODE_VERSIONS, validate_blocked_claude_code_versions,
@@ -124,7 +125,10 @@ pub fn build_router(
 ) -> Router {
     let proxy_svc = Arc::new(ProxyService::new(settings_store.database_pool()));
     let state = AppState {
-        gemini_svc: Arc::new(GeminiService::new(settings_store.database_pool())),
+        gemini_svc: Arc::new(GeminiService::with_usage_store(
+            settings_store.database_pool(),
+            gateway_svc.usage_store().clone(),
+        )),
         proxy_svc,
         gateway_svc,
         account_svc,
@@ -547,20 +551,17 @@ async fn list_accounts(
         .map(|account| account.id)
         .collect::<Vec<_>>();
     let agy_usage = agy_account_usage(&state, &agy_ids).await;
+    let agy_group_usage = agy_account_group_usage(&state, &accounts).await;
     let profile_selection_mode = match profile_config.mode {
         ClaudeCodeProfileSelectionMode::ClientVersion => "client_version",
         ClaudeCodeProfileSelectionMode::Account => "account",
     };
 
-    let binding_counts = if let Some(scheduler) = state.account_svc.scheduler() {
-        scheduler
-            .store
-            .counts(&accounts.iter().map(|a| a.id).collect::<Vec<_>>(), now_ms())
-            .await
-            .ok()
-    } else {
-        None
-    };
+    let ids = accounts
+        .iter()
+        .map(|account| account.id)
+        .collect::<Vec<_>>();
+    let binding_counts = account_binding_counts(&state.account_svc, &ids).await;
 
     let credential_ownerships = state.account_svc.credential_ownerships().await?;
     let connections = accounts
@@ -606,7 +607,14 @@ async fn list_accounts(
             if a.is_antigravity() {
                 obj["credential_state"] = state.account_svc.agy_state(a.id).await?;
                 obj["agy_request_usage"] = json!(agy_usage.get(&a.id));
-                append_agy_account_metrics(&state.account_svc, a, &mut obj).await;
+                obj["agy_group_request_usage"] = json!(agy_group_usage.get(&a.id));
+                append_agy_account_metrics(
+                    &state.account_svc,
+                    a,
+                    binding_counts.as_ref(),
+                    &mut obj,
+                )
+                .await;
             }
             data.push(obj);
             continue;
@@ -623,21 +631,14 @@ async fn list_accounts(
             .unwrap_or_default();
         // 附加实时调度评分和并发/排队状态
         let si = append_account_live_metrics(&state.account_svc, a, &mut obj).await;
-        if state.account_svc.scheduler().is_some() {
-            match binding_counts.as_ref() {
-                Some(counts) => match state
-                    .account_svc
-                    .v3_summary(a, &si, counts.get(&a.id).copied().unwrap_or(0))
-                    .await
-                {
-                    Ok(summary) => {
-                        obj["v3_scheduling"] = serde_json::to_value(summary).unwrap_or_default()
-                    }
-                    Err(_) => obj["v3_scheduling_error"] = serde_json::json!("调度观测不可用"),
-                },
-                None => obj["v3_scheduling_error"] = serde_json::json!("调度观测不可用"),
-            }
-        }
+        append_scheduling_view(
+            &state.account_svc,
+            a,
+            &si,
+            binding_counts.as_ref(),
+            &mut obj,
+        )
+        .await;
         match state.account_svc.get_upstream_session_pool_status(a).await {
             Ok(pool) => {
                 obj["upstream_session_pool_active_count"] = serde_json::json!(pool.active_count);
@@ -1183,14 +1184,80 @@ async fn append_account_live_metrics(
     capacity
 }
 
-/// 附加反重力账号的实时容量、评分和模型组额度。@param service 账号服务。@param account 当前账号。@param view 账号视图。@return 无。
-async fn append_agy_account_metrics(service: &AccountService, account: &Account, view: &mut Value) {
+/// 附加反重力账号的实时容量、评分和模型组额度。
+/// @param service 账号服务。@param account 当前账号。@param binding_counts 有效绑定数。
+/// @param view 账号视图。@return 无。
+async fn append_agy_account_metrics(
+    service: &AccountService,
+    account: &Account,
+    binding_counts: Option<&HashMap<i64, i64>>,
+    view: &mut Value,
+) {
     let capacity = append_account_live_metrics(service, account, view).await;
     view["agy_quota_exhaustion"] = json!(AccountService::agy_quota_exhaustion(account, Utc::now()));
-    if service.scheduler().is_some() {
-        match service.v3_summary(account, &capacity, 0).await {
-            Ok(summary) => view["v3_scheduling"] = json!(summary),
-            Err(_) => view["v3_scheduling_error"] = json!("调度观测不可用"),
+    append_scheduling_view(service, account, &capacity, binding_counts, view).await;
+}
+
+/// 批量读取管理页当前有效绑定。
+/// @param service 账号服务。@param ids 账号 ID。@return 失败和未启用时为空。
+async fn account_binding_counts(
+    service: &AccountService,
+    ids: &[i64],
+) -> Option<HashMap<i64, i64>> {
+    let scheduler = service.scheduler()?;
+    match scheduler.store.counts(ids, now_ms()).await {
+        Ok(counts) => Some(counts),
+        Err(error) => {
+            warn!(%error, "账号调度绑定数读取失败");
+            None
+        }
+    }
+}
+
+/// 将两平台共用的调度摘要写入管理视图。
+/// @param service 账号服务。@param account 当前账号。@param capacity 当前容量。
+/// @param binding_counts 有效绑定数。@param view 响应对象。@return 无。
+async fn append_scheduling_view(
+    service: &AccountService,
+    account: &Account,
+    capacity: &AccountCapacityInfo,
+    binding_counts: Option<&HashMap<i64, i64>>,
+    view: &mut Value,
+) {
+    if service.scheduler().is_none() {
+        return;
+    }
+    if let Some(counts) = binding_counts
+        && let Ok(summary) = service
+            .v3_summary(
+                account,
+                capacity,
+                counts.get(&account.id).copied().unwrap_or(0),
+            )
+            .await
+    {
+        view["v3_scheduling"] = json!(summary);
+    } else {
+        view["v3_scheduling_error"] = json!("调度观测不可用");
+    }
+}
+
+/// 读取反重力模型组的真实账本统计。
+/// @param state 网关状态。@param accounts 当前管理视图账号。@return 按账号索引的统计。
+async fn agy_account_group_usage(
+    state: &AppState,
+    accounts: &[Account],
+) -> HashMap<i64, AgyGroupRequestUsage> {
+    match state
+        .gateway_svc
+        .usage_store()
+        .agy_summaries(accounts, Utc::now())
+        .await
+    {
+        Ok(stats) => stats,
+        Err(error) => {
+            warn!(%error, "反重力模型组账本统计读取失败");
+            HashMap::new()
         }
     }
 }
@@ -1220,7 +1287,10 @@ async fn get_account(
     if account.is_antigravity() {
         value["credential_state"] = state.account_svc.agy_state(id).await?;
         value["agy_request_usage"] = json!(agy_account_usage(&state, &[id]).await.get(&id));
-        append_agy_account_metrics(&state.account_svc, &account, &mut value).await;
+        let usage = agy_account_group_usage(&state, std::slice::from_ref(&account)).await;
+        value["agy_group_request_usage"] = json!(usage.get(&id));
+        let counts = account_binding_counts(&state.account_svc, &[id]).await;
+        append_agy_account_metrics(&state.account_svc, &account, counts.as_ref(), &mut value).await;
     }
     value["work_control"] =
         serde_json::to_value(state.account_svc.work_controls.snapshot(id).await?)
@@ -2706,9 +2776,12 @@ async fn account_scheduling(
         .account_svc
         .v3_summary(&account, &score, counts.get(&id).copied().unwrap_or(0))
         .await?;
-    Ok(Json(
-        serde_json::json!({"summary":summary,"snapshot":scheduler.snapshot(id)}),
-    ))
+    let mut value = json!({"summary":summary,"snapshot":scheduler.snapshot(id)});
+    if account.is_antigravity() {
+        let usage = agy_account_group_usage(&state, std::slice::from_ref(&account)).await;
+        value["agy_group_request_usage"] = json!(usage.get(&id));
+    }
+    Ok(Json(value))
 }
 
 /// 会话查询仅接受有界分页、活跃状态和十六进制匿名摘要前缀。
@@ -3445,6 +3518,7 @@ mod tests {
     use crate::service::oauth::TokenTester;
     use crate::service::oauth_flow::OAuthFlowService;
     use crate::service::rewriter::Rewriter;
+    use crate::service::usage::MessageUsage;
     use crate::service::v3_scheduling::{RequestPhase, SchedulingConfig, V3Scheduler, now_ms};
     use crate::service::version_profile::ClaudeCodeProfileSelectionMode;
     use crate::store::account_store::AccountStore;
@@ -3457,7 +3531,7 @@ mod tests {
         SUBAGENT_CACHE_CONTROL_TTL_REWRITE_KEY, SettingsStore,
     };
     use crate::store::token_store::TokenStore;
-    use crate::store::usage_store::UsageStore;
+    use crate::store::usage_store::{UsageRecord, UsageStore};
     use axum::Router;
     use axum::body::{self, Body};
     use axum::http::{Method, Request, StatusCode, header};
@@ -4328,12 +4402,12 @@ mod tests {
     /// 反重力账号列表和详情复用实际网关槽位、RPM、评分和模型组额度。@return 无。
     #[tokio::test]
     async fn agy_account_views_report_live_capacity() {
-        let (app, _, _, pool, service) = test_router_with_scheduling(true).await;
+        let (app, gateway, _, pool, service) = test_router_with_scheduling(true).await;
         let (status, saved) = account_admin_json(
             &app,
             Method::POST,
             "/admin/accounts",
-            json!({"email":"agy-capacity@example.invalid","setup_token":"synthetic","rpm_limit":16}),
+            json!({"email":"agy-capacity@example.invalid","setup_token":"synthetic","rpm_limit":2}),
         )
         .await;
         assert!(status.is_success());
@@ -4355,7 +4429,7 @@ mod tests {
                     {"id": "gemini-weekly", "period": "weekly", "remaining_amount": 0, "reset_at": week_reset}
                 ]},
                 {"name": "Claude and GPT models", "windows": [
-                    {"id": "3p-5h", "period": "5h", "remaining_fraction": 1, "reset_at": reset},
+                    {"id": "3p-5h", "period": "5h", "remaining_fraction": 0.2, "reset_at": reset},
                     {"id": "3p-weekly", "period": "weekly", "remaining_fraction": 0,
                      "reset_at": Utc::now() - ChronoDuration::hours(1)}
                 ]}
@@ -4367,13 +4441,62 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        let path = format!("/admin/accounts/{id}");
+        let (status, saved) = account_admin_json(
+            &app,
+            Method::PUT,
+            &path,
+            json!({"five_hour_usage_limit_percent":80,"seven_day_usage_limit_percent":90}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["five_hour_usage_limit_percent"], 80);
+        assert_eq!(saved["seven_day_usage_limit_percent"], 90);
+        for invalid in [
+            json!({"five_hour_usage_limit_percent":101}),
+            json!({"seven_day_usage_limit_percent":-1}),
+            json!({"five_hour_usage_limit_percent":2.5}),
+            json!({"auto_poll_usage":false}),
+        ] {
+            assert_eq!(
+                account_admin_json(&app, Method::PUT, &path, invalid)
+                    .await
+                    .0,
+                StatusCode::BAD_REQUEST,
+            );
+        }
         let account = service.get_account(id).await.unwrap();
         let queue = service.get_or_create_queue(id, account.concurrency).await;
         let _held = queue.acquire(Duration::from_secs(1), 2).await.unwrap();
-        service
-            .acquire_account_rpm(&account, false, "")
-            .await
-            .unwrap();
+        let scheduler = service.scheduler().unwrap();
+        let config = SchedulingConfig {
+            reset_weight: 2.0,
+            ..scheduler.config()
+        };
+        scheduler.apply_config(config.clone());
+        let request =
+            service.begin_agy_scheduling(Some(&"a".repeat(64)), "gemini-synthetic", false);
+        request.selected(&account, None);
+        request.admit(&account).await.unwrap().submitted();
+        let next_send_at = scheduler.store.next_send(id, 30_000).await.unwrap();
+        for (model, tokens, cost) in [("gemini-synthetic", 10, 0.03), ("gpt-synthetic", 20, 0.06)] {
+            gateway
+                .usage_store()
+                .record(&UsageRecord {
+                    record_id: model.into(),
+                    account_id: id,
+                    started_at: Utc::now() - ChronoDuration::seconds(1),
+                    model: model.into(),
+                    usage: MessageUsage {
+                        input_tokens: tokens,
+                        ..MessageUsage::default()
+                    },
+                    cost_usd: Some(cost),
+                    partial: false,
+                })
+                .await
+                .unwrap();
+        }
         let (status, listed) = account_admin_json(
             &app,
             Method::GET,
@@ -4382,13 +4505,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        let (status, detail) = account_admin_json(
-            &app,
-            Method::GET,
-            &format!("/admin/accounts/{id}"),
-            Value::Null,
-        )
-        .await;
+        let (status, detail) = account_admin_json(&app, Method::GET, &path, Value::Null).await;
         assert_eq!(status, StatusCode::OK);
         for view in [&listed["data"][0], &detail] {
             assert_eq!(view["current_concurrency"].as_f64(), Some(1.0));
@@ -4400,10 +4517,59 @@ mod tests {
                 view["agy_quota_exhaustion"],
                 json!({"gemini_until": week_reset})
             );
-            let summary = &view["v3_scheduling"];
-            assert_eq!(summary["config"]["weights"][1], 0.0);
-            assert_eq!(summary["config"]["reset_weight"], 0.0);
         }
+        let scheduling_path = format!("{path}/scheduling");
+        let (status, scheduling) =
+            account_admin_json(&app, Method::GET, &scheduling_path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        for (summary, view) in [
+            (&listed["data"][0]["v3_scheduling"], &listed["data"][0]),
+            (&detail["v3_scheduling"], &detail),
+            (&scheduling["summary"], &scheduling),
+        ] {
+            assert_eq!(summary["bound_sessions"], 1);
+            assert_eq!(summary["submissions_last_60s"], 1);
+            assert_eq!(summary["next_send_at_ms"], next_send_at);
+            assert_eq!(summary["config"]["weights"][1], config.weights[1]);
+            assert_eq!(summary["config"]["reset_weight"], 2.0);
+            let groups = &summary["groups"];
+            assert_eq!(groups["gemini"]["capacity"]["reason"], "quota_exhausted");
+            assert_eq!(groups["gemini"]["quota_exhausted"], true);
+            assert_eq!(
+                groups["claude_gpt"]["capacity"]["reason"],
+                "usage_limit_reached"
+            );
+            assert_eq!(
+                groups["claude_gpt"]["factors"]["quota_state"],
+                "reset_pending"
+            );
+            assert_eq!(summary["capacity"]["reason"], "quota_exhausted");
+            let usage = &view["agy_group_request_usage"];
+            assert_eq!(usage["gemini"]["five_hour"]["requests"], 1);
+            assert_eq!(usage["gemini"]["five_hour"]["tokens"], 10);
+            assert_eq!(usage["gemini"]["seven_day"]["cost_usd"], 0.03);
+            assert_eq!(
+                usage["gemini"]["seven_day"]["estimated_total_cost_usd"],
+                0.03
+            );
+            assert_eq!(usage["claude_gpt"]["seven_day"]["tokens"], 20);
+            assert_eq!(usage["claude_gpt"]["seven_day"]["basis"], "rolling");
+        }
+
+        sqlx::query("DROP TABLE usage_records")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (status, listed) = account_admin_json(
+            &app,
+            Method::GET,
+            "/admin/accounts?platform=antigravity",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(listed["data"][0]["agy_group_request_usage"].is_null());
+        assert_eq!(listed["data"][0]["v3_scheduling"]["bound_sessions"], 1);
     }
 
     /// 旧 AGY 值经统一动作读回，两账号各自保存，位置更新只写入同一个持久字段。@return 无。

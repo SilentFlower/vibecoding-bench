@@ -2,6 +2,7 @@
 import asyncio
 import copy
 import json
+import re
 import sys
 import time
 from urllib.parse import parse_qs, urlsplit
@@ -43,23 +44,62 @@ class PlatformFixture(AccountDesignFixture):
             'groups': {'observed_at_ms': now, 'items': [{'name': 'Gemini Models', 'windows': [
                 {'id': 'gemini-5h', 'period': '5h', 'remaining_fraction': 0, 'reset_at': '2099-01-01T05:00:00Z'},
                 {'id': 'gemini-weekly', 'period': 'weekly', 'remaining_fraction': None, 'reset_at': None},
+            ]}, {'name': 'Claude and GPT models', 'windows': [
+                {'id': '3p-5h', 'period': '5h', 'remaining_fraction': 0.18, 'reset_at': '2099-01-01T06:00:00Z'},
+                {'id': '3p-weekly', 'period': 'weekly', 'remaining_fraction': 0.6, 'reset_at': '2025-01-01T00:00:00Z'},
             ]}]},
             'models': {'observed_at_ms': now, 'items': [
                 {'model': 'gemini-synthetic', 'remaining_fraction': 0.4, 'reset_at': None},
             ]},
         }
         self.accounts[0]['agy_quota_exhaustion'] = {'gemini_until': '2099-01-01T05:00:00Z'}
-        self.accounts[0]['agy_request_usage'] = {
-            'five_hour': {'requests': 1, 'tokens': 0, 'partial_requests': 0},
-            'seven_day': {'requests': 2, 'tokens': 1200, 'partial_requests': 1},
+        self.accounts[0]['agy_group_request_usage'] = {
+            'recorded_since': '2026-09-11T12:00:00Z',
+            'gemini': {
+                'five_hour': self.usage(128, 845000, 4.85, estimate=4.85),
+                'seven_day': self.usage(3, 1520, 0.02, basis='rolling', partial=1),
+            },
+            'claude_gpt': {
+                'five_hour': self.usage(24, 9000, 6.16, estimate=7.51),
+                'seven_day': self.usage(5, 7000, 0, basis='rolling', unpriced=5),
+            },
         }
-        self.accounts[0].update(current_concurrency=1, active_requests=1, rpm_current=5, queued_requests=2)
+        summary = copy.deepcopy(self.summary)
+        summary['config'].update(reset_weight=.2, queue_weight=.2)
+        summary['groups'] = {
+            'gemini': {
+                'label': 'Gemini Models',
+                'factors': dict(summary['factors'], score=.842, quota=0, quota_state='observed',
+                                reset=.83, queue=.9, wait_score=.86, wait_basis='pacing', estimated_wait_ms=200),
+                'capacity': dict(summary['capacity'], immediate=False, can_queue=False, reason='quota_exhausted'),
+                'quota_exhausted': True, 'usage_limit_reached': True,
+            },
+            'claude_gpt': {
+                'label': 'Claude and GPT models',
+                'factors': dict(summary['factors'], score=.615, quota=.18, quota_state='reset_pending',
+                                reset=.28, queue=.9, wait_score=.67, wait_basis='pacing', estimated_wait_ms=200),
+                'capacity': dict(summary['capacity'], immediate=False, can_queue=False, reason='usage_limit_reached'),
+                'quota_exhausted': False, 'usage_limit_reached': True,
+            },
+        }
+        summary.update(factors=summary['groups']['claude_gpt']['factors'],
+                       capacity=summary['groups']['gemini']['capacity'], submissions_last_60s=5)
+        self.accounts[0].update(current_concurrency=1, active_requests=1, rpm_current=5, queued_requests=2,
+                                v3_scheduling=summary, five_hour_usage_limit_percent=70, seven_day_usage_limit_percent=90)
         self.oauth_sessions = {}
         self.held_generate = None
         self.kernels = {i: {'current': self.kernel_identity('1.5.9'), 'pending': None,
             'revision': None, 'error': None} for i in (1, 2)}
         self.busy_kernels = set()
         self.broken_kernels = set()
+
+    @staticmethod
+    def usage(requests, tokens, cost, *, basis='quota', partial=0, unpriced=0, estimate=None):
+        """构造账本窗口。@param requests 请求数。@param tokens Token 数。@param cost 已知费用。
+        @param basis 统计口径。@param partial 部分记录。@param unpriced 未计价记录。@param estimate 估算。@return 窗口。"""
+        return dict(requests=requests, tokens=tokens, cost_usd=cost, unpriced_requests=unpriced,
+                    partial_requests=partial, starts_at='2026-09-11T12:00:00Z', ends_at='2099-01-01T05:00:00Z',
+                    basis=basis, coverage_complete=not (partial or unpriced), estimated_total_cost_usd=estimate)
 
     @staticmethod
     def kernel_identity(preset):
@@ -77,6 +117,23 @@ class PlatformFixture(AccountDesignFixture):
         """模拟平台授权和取消，记录准确请求。@param route 请求。@return 无。"""
         parsed = urlsplit(route.request.url)
         path = parsed.path
+        scheduling = re.fullmatch(r'/admin/accounts/(\d+)/scheduling(/sessions)?', path)
+        if scheduling and int(scheduling[1]) in (1, 2):
+            account_id = int(scheduling[1])
+            account = next(item for item in self.accounts if item['id'] == account_id)
+            summary = copy.deepcopy(account.get('v3_scheduling', self.summary))
+            self.scheduling_reads.append(route.request.url)
+            now = int(time.time() * 1000)
+            summary.update(observed_at_ms=now, history_available_from_ms=now-300000, next_send_at_ms=now+400)
+            if scheduling[2]:
+                return await self.respond(route, dict(page=1, page_size=20, observed_at_ms=now, total=1, items=[
+                    dict(session_key='abcdef123456'+'0'*52, account_id=account_id, created_at_ms=now-60_000,
+                         last_seen_at_ms=now-1_000, expires_at_ms=now+600_000, phases=summary['phases']),
+                ]))
+            snapshot = dict(observed_at_ms=now, history_available_from_ms=now-300000, history_truncated=False,
+                            dropped_events=0, submissions_last_60s=summary['submissions_last_60s'], requests=[],
+                            events=[dict(request_id='synthetic', account_id=account_id, submitted_at_ms=now-1_500)])
+            return await self.respond(route, dict(summary=summary, snapshot=snapshot))
         if path == '/runtime/api/environments':
             query = parse_qs(parsed.query)
             visible = set(map(int, query.get('agy_accounts', self.kernels)))
@@ -187,6 +244,93 @@ async def verify_kernels(page, fixture, first, second):
     assert writes == len([write for write in fixture.writes if write['path'].endswith('/agy-kernel')])
 
 
+async def verify_cost_windows(page, scope):
+    """通过实际气泡核对四个分组周期。@param page 浏览器页面。@param scope 卡片或概览用量区。@return 无。"""
+    await expect(scope.locator('.agy-quota-group')).to_have_count(2)
+    await expect(scope.locator('.usage-stats')).to_have_count(4)
+    for group, period, summary, expected in [
+        ('Gemini', '5 小时', '128 请求', ['845,000', '预计总费用', '$4.85']),
+        ('Gemini', '每周', '最近 7 天', ['1,520', '1 次请求用量不完整']),
+        ('Claude/GPT', '5 小时', '24 请求', ['9,000', '$6.16', '$7.51']),
+        ('Claude/GPT', '每周', '费用未知', ['7,000', '5 次请求费用未知']),
+    ]:
+        trigger = scope.get_by_role('button', name=f'查看{group} {period}完整费用统计', exact=True)
+        await expect(trigger).to_contain_text(summary)
+        await trigger.hover()
+        bubble = page.locator('.usage-cost-bubble').filter(has_text=f'{group} · {period}用量统计')
+        await expect(bubble.locator('header')).to_contain_text(f'{group} · {period}用量统计')
+        await expect(bubble).to_be_visible()
+        for text in expected:
+            await expect(bubble).to_contain_text(text)
+        await page.mouse.move(1, 1)
+        await expect(bubble).to_have_count(0)
+
+
+async def verify_group_scheduling(page, fixture, dialog, card):
+    """切换调度组只更新模型组指标。@param page 页面。@param fixture 合成接口。@param dialog 账号工作区。@param card 账号卡。@return 无。"""
+    await dialog.get_by_role('button', name='调度详情', exact=True).click()
+    group = dialog.get_by_role('radiogroup', name='调度模型组')
+    gemini = group.get_by_role('radio', name='Gemini 84.2')
+    claude = group.get_by_role('radio', name='Claude / GPT 61.5')
+    metrics = dialog.locator('.scheduling-metrics')
+    await expect(gemini).to_be_checked()
+    await expect(metrics).to_contain_text('模型组额度已用尽')
+    await expect(metrics).to_contain_text('84.2')
+    await expect(metrics.locator('.fui-entity-block')).to_have_count(4)
+    factors = dialog.locator('.scheduling-factors')
+    await expect(factors.locator('.scheduling-factor-label')).to_have_count(6)
+    await expect(factors.locator('.scheduling-factor-label').nth(1)).to_have_text('额度0')
+    phases = dialog.locator('.scheduling-phases')
+    await expect(phases).to_contain_text('已绑定／活跃会话 3 / 2')
+    sessions = dialog.locator('.scheduling-sessions')
+    await expect(sessions.get_by_text('abcdef123456', exact=True)).to_be_visible()
+    await expect(dialog.locator('.scheduling-event')).to_have_count(1)
+    reads = len(fixture.scheduling_reads)
+    await claude.click()
+    await expect(claude).to_be_checked()
+    await expect(metrics).to_contain_text('已达用量上限')
+    await expect(metrics).to_contain_text('61.5')
+    await expect(factors.locator('.scheduling-factor-label').nth(1)).to_have_text('额度18')
+    await expect(dialog.get_by_text('旧额度周期已结束，等待自动刷新用量。')).to_be_visible()
+    await expect(phases).to_contain_text('已绑定／活跃会话 3 / 2')
+    await expect(sessions.get_by_text('abcdef123456', exact=True)).to_be_visible()
+    await expect(dialog.locator('.scheduling-event')).to_have_count(1)
+    assert len(fixture.scheduling_reads) == reads, fixture.scheduling_reads[reads:]
+    await page.keyboard.press('Escape')
+    await card.locator('.account-routing > button').click()
+    await expect(gemini).to_be_checked()
+    await page.keyboard.press('Escape')
+
+
+async def verify_routing_geometry(page, card):
+    """核对小屏与多列的内核文字、评分胶囊及边界。@param page 页面。@param card AGY 账号卡。@return 无。"""
+    for scheme in ('light', 'dark'):
+        await page.emulate_media(color_scheme=scheme)
+        await expect(page.locator('html')).to_have_attribute('data-ui-scheme', scheme)
+        for width in (390, 1440, 1680):
+            await page.set_viewport_size({'width':width, 'height':1000})
+            routing = card.locator('.account-routing')
+            kernel = routing.locator('.account-routing-kernel-name')
+            await expect(kernel).to_have_text('1.5.20 V2（交互终端）')
+            geometry = await routing.evaluate("""row => {
+              const name = row.querySelector('.account-routing-kernel-name');
+              const badge = row.querySelector('.account-score-groups');
+              const button = row.querySelector('button');
+              const chars = document.createRange();
+              chars.selectNodeContents(name);
+              const text = chars.getBoundingClientRect();
+              const right = badge.getBoundingClientRect();
+              return {
+                badgeWidth: right.width,
+                badgeClipped: badge.scrollWidth > badge.clientWidth + 1,
+                kernelFits: text.right <= button.getBoundingClientRect().left + 1 && chars.getClientRects().length === 1,
+                rowFits: row.scrollWidth <= row.clientWidth + 1
+              };
+            }""")
+            assert geometry['badgeWidth'] <= 116 and geometry['kernelFits'] and geometry['rowFits'] and not geometry['badgeClipped'], (scheme, width, geometry)
+    await page.emulate_media(color_scheme='light')
+
+
 async def main():
     """验证实际DOM、差异载荷及授权目标。@return 无。"""
     fixture = PlatformFixture()
@@ -216,12 +360,22 @@ async def main():
         await expect(windows.first.locator('.usage-window-bar i')).to_have_css('background-color', await token_color(page, '--ui-color-danger'))
         await expect(windows.nth(1)).to_contain_text('额度未知')
         await expect(windows.nth(1).locator('.usage-window-bar')).to_have_count(0)
-        await expect(first.locator('.agy-gateway-windows')).to_have_count(0)
         await expect(first.locator('.account-work-status')).to_have_count(0)
         await expect(second.locator('.agy-account-usage')).to_contain_text('未刷新')
+        await expect(second.get_by_text('统计待更新', exact=True)).to_have_count(1)
+        await expect(second.locator('.agy-account-usage > header small')).to_have_count(0)
+        await expect(second.locator('.account-score')).to_have_text('评分待更新')
+        await expect(first.locator('.agy-account-usage > header small')).to_have_text(re.compile(r'^\d{2}:\d{2} 更新$'))
+        await expect(first.locator('.usage-record-start')).to_have_text('网关记录始于 09/11')
+        await expect(windows.first.locator('.agy-quota-limit')).to_contain_text('上限 70%')
+        await verify_cost_windows(page, first.locator('.agy-account-usage'))
         # 反重力账号与 CC 账号同样按调度优先级展示并进入调度详情（主线 aa2ad36e 起不再显示「低负载优先」）。
         await expect(first.locator('.account-routing')).to_contain_text('调度优先级')
         await expect(first.locator('.account-routing')).to_contain_text('1.5.9（内置默认）')
+        badge = first.locator('.account-score-groups')
+        await expect(badge).to_have_count(1)
+        await expect(badge.locator('.account-score-group-row')).to_have_text(['Gemini84.2', 'Claude/GPT61.5'])
+        await expect(badge.locator('strong').first).to_have_css('font-variant-numeric', 'tabular-nums')
         await expect(first.locator('.account-live-metrics button')).to_have_count(4)
         await expect(first.locator('.account-live-metrics button').nth(1)).to_contain_text('5')
         await expect(first.locator('.account-live-metrics button').nth(3)).to_contain_text('在途请求')
@@ -232,17 +386,30 @@ async def main():
         await expect(switch).not_to_be_checked()
         await expect(policy).to_contain_text('作为独立系统指令发送（默认）')
         await expect(dialog.get_by_role('combobox',name='账号平台')).to_be_disabled()
+        short_limit = dialog.get_by_role('spinbutton', name='5 小时用量上限（%）')
+        weekly_limit = dialog.get_by_role('spinbutton', name='7 天用量上限（%）')
+        await expect(short_limit).to_have_value('70')
+        await expect(weekly_limit).to_have_value('90')
+        editor = dialog.locator('.account-editor-form')
+        await expect(editor.get_by_text('自动轮询用量', exact=True)).to_have_count(0)
+        await expect(editor.get_by_text('允许客户端 Fast Mode', exact=True)).to_have_count(0)
+        await expect(editor.get_by_role('heading', name='上游 Session 池')).to_have_count(0)
+        await short_limit.fill('80')
+        await weekly_limit.fill('95')
         await switch.check()
         await policy.click()
         await page.get_by_role('option', name='放入用户提醒', exact=True).click()
         await asyncio.sleep(5.2)
         await expect(switch).to_be_checked()
         await expect(policy).to_contain_text('放入用户提醒')
+        await expect(short_limit).to_have_value('80')
         await dialog.get_by_role('button',name='保存修改',exact=True).click()
         await expect(dialog).to_have_count(0)
         assert fixture.writes[-1]['body'] == {
             'agy_system_prompt_homoglyph_enabled': True,
             'client_system_prompt_policy': 'user_reminder',
+            'five_hour_usage_limit_percent': 80,
+            'seven_day_usage_limit_percent': 95,
         }, fixture.writes[-1]
         await first.get_by_role('button',name='编辑',exact=True).click()
         progress = dialog.get_by_role('checkbox', name='进度提示')
@@ -271,12 +438,14 @@ async def main():
         await dialog.locator('.account-capabilities summary').filter(has_text='可用模型').click()
         await expect(dialog.locator('.account-model-list')).to_contain_text('gemini-synthetic')
         await expect(dialog).to_contain_text('平台额度')
-        await expect(dialog.locator('.agy-gateway-windows')).to_contain_text('0 Token')
-        await expect(dialog.locator('.agy-gateway-windows')).to_contain_text('部分记录')
+        await expect(dialog.locator('.account-score-inline-groups .account-score-group-row')).to_have_text(['Gemini84.2', 'Claude/GPT61.5'])
+        await verify_cost_windows(page, dialog.locator('.agy-account-usage'))
         await expect(dialog.locator('.account-overview-control .account-overview-note')).to_have_count(0)
         await dialog.locator('summary').filter(has_text='按模型查看').click()
         await expect(dialog.locator('.agy-model-quotas')).to_contain_text('已用 60% · 剩余 40%')
         await expect(dialog.locator('.agy-model-quotas .usage-window-bar i')).to_have_css('background-color', await token_color(page, '--ui-color-warning'))
+        await expect(dialog.locator('.agy-model-quotas .usage-stats')).to_have_count(0)
+        await expect(dialog.locator('.agy-model-quotas').get_by_text('统计待更新', exact=True)).to_have_count(0)
         await dialog.locator('summary').filter(has_text='套餐与来源').click()
         await expect(dialog.locator('.account-plan')).to_have_text('Ultra')
         await expect(dialog.locator('.account-provider-details')).to_contain_text('Pro')
@@ -286,7 +455,7 @@ async def main():
         await expect(dialog.locator('.account-workspace-tabs').get_by_role('radio',name='环境与诊断',exact=True)).to_have_count(1)
         await expect(dialog.locator('.account-workspace-tabs').get_by_role('radio',name='调度')).to_have_count(1)
         await expect(dialog.get_by_role('button',name='调度详情')).to_have_count(1)
-        await page.keyboard.press('Escape')
+        await verify_group_scheduling(page, fixture, dialog, first)
         await first.get_by_role('button',name='编辑',exact=True).click()
         await dialog.get_by_role('button',name='重新授权',exact=True).click()
         oauth = page.locator('.approved-oauth-dialog')
@@ -365,6 +534,17 @@ async def main():
             await expect(second.get_by_role('status').filter(has_text=label)).to_contain_text('首次失败阶段 核对账号身份')
             await expect(first.get_by_text('首次失败阶段', exact=False)).to_have_count(0)
         await verify_kernels(page, fixture, first, second)
+        # 上游有四个窗口而网关账本缺失时，页面只提示一次。
+        fixture.kernels[1]['current'] = fixture.kernel_identity('1.5.20-v2')
+        fixture.accounts[1]['usage_data']['platform_quota'] = copy.deepcopy(fixture.accounts[0]['usage_data']['platform_quota'])
+        fixture.accounts[1]['v3_scheduling'] = copy.deepcopy(fixture.accounts[0]['v3_scheduling'])
+        del fixture.accounts[1]['v3_scheduling']['groups']['gemini']
+        await page.reload()
+        await expect(second.locator('.agy-quota-window')).to_have_count(4)
+        await expect(second.locator('.usage-stats')).to_have_count(0)
+        await expect(second.get_by_text('统计待更新', exact=True)).to_have_count(1)
+        await expect(second.locator('.account-score-group-row')).to_have_text(['Claude/GPT61.5'])
+        await verify_routing_geometry(page, first)
         await page.set_viewport_size({'width':390,'height':844})
         await first.get_by_role('button',name='编辑',exact=True).click()
         assert await dialog.evaluate('e=>e.scrollWidth<=e.clientWidth+1')
@@ -375,7 +555,9 @@ async def main():
         await page.screenshot(path=str(output))
         assert not errors,errors
         print(json.dumps({'passed':True,'platform_filter':True,'independent_switches':True,'draft_survives_poll':True,'late_native_session_cancelled':True,
-            'reauth_original_account':True,'kernel_selection':True,'mobile_390':True,'model_submissions':0},ensure_ascii=False))
+            'reauth_original_account':True,'kernel_selection':True,'four_group_cost_windows':True,'usage_limits_saved':True,
+            'group_switch_keeps_shared_routes':True,'routing_widths':[390,1440,1680],'schemes':['light','dark'],
+            'mobile_390':True,'model_submissions':0},ensure_ascii=False))
         await browser.close()
 
 

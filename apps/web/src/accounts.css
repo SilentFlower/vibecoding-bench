@@ -57,6 +57,52 @@
   .account-card .account-routing:has(.account-routing-v2-version) { column-gap: var(--ui-space-unit); padding-inline-end: calc(var(--ui-space-unit) * 2); }
   .account-routing:has(.account-routing-v2-version) > button { padding-inline-start: calc(var(--ui-space-unit) * 2); }
   .account-routing-v2-version { display: inline-block; white-space: nowrap; }
+  .account-card .account-routing:has(.account-score-groups) { column-gap: var(--ui-space-unit); padding-inline: calc(var(--ui-space-unit) * 2.5); }
+  .account-routing:has(.account-score-groups) > button { padding-inline-start: calc(var(--ui-space-unit) * 2); }
+  .account-routing .account-routing-kernel-name { display: inline; color: inherit; font: inherit; }
+  .account-routing-fixed-kernel { white-space: nowrap; }
+  .account-routing .account-score-groups {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: calc(var(--ui-space-unit) * .5);
+    inline-size: calc(var(--ui-space-unit) * 28);
+    height: auto;
+    padding: var(--ui-space-unit) calc(var(--ui-space-unit) * 2);
+    border-radius: var(--ui-radius-control);
+  }
+  :is(.account-score-groups, .account-score-inline-groups) .account-score-group-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: calc(var(--ui-space-unit) * 2);
+    color: inherit;
+    line-height: 1.3;
+    white-space: nowrap;
+  }
+  :is(.account-score-groups, .account-score-inline-groups) .account-score-group-name {
+    color: inherit;
+    font-size: var(--ui-font-size-xs);
+    font-weight: 550;
+    line-height: inherit;
+  }
+  :is(.account-score-groups, .account-score-inline-groups) .account-score-group-row > strong {
+    color: inherit;
+    font-size: var(--ui-font-size-xs);
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+    line-height: inherit;
+  }
+  .account-score-inline-groups { gap: calc(var(--ui-space-unit) * 2); }
+  .account-score-inline-groups .account-score-group-row { gap: var(--ui-space-unit); }
+  .account-score-inline-groups .account-score-group-row + .account-score-group-row::before {
+    content: '';
+    inline-size: 1px;
+    block-size: calc(var(--ui-space-unit) * 2.5);
+    margin-inline-end: var(--ui-space-unit);
+    align-self: center;
+    background: color-mix(in srgb, currentColor 24%, transparent);
+  }
   .account-routing > button > strong { display: flex; align-items: center; gap: calc(var(--ui-space-unit) * 4.5); }
   .account-routing > button > strong svg { color: var(--ui-color-text-4); }
   .account-routing > button > small { color: var(--ui-color-text-3); font-size: var(--ui-font-size-sm); font-weight: 550; }
@@ -126,26 +172,31 @@
 
   /* ---------- 反重力平台额度（AgyAccountUsage / AgyQuotaRow） ---------- */
   .agy-account-usage { display: flex; flex-direction: column; gap: calc(var(--ui-space-unit) * 2.5); min-width: 0; }
-  .agy-account-usage > header { display: flex; align-items: center; justify-content: space-between; gap: calc(var(--ui-space-unit) * 2); }
+  .agy-account-usage > header { display: flex; align-items: center; gap: calc(var(--ui-space-unit) * 2); }
   .agy-account-usage h3 { margin: 0; color: var(--ui-color-text-2); font-size: var(--ui-font-size-sm); font-weight: 700; line-height: 1.55; }
-  .agy-account-usage > header a { display: inline-flex; align-items: center; gap: 4px; color: var(--ui-color-primary-text); font-size: var(--ui-font-size-sm); font-weight: 700; text-decoration: none; }
+  .agy-account-usage > header small { margin-inline-start: auto; color: var(--ui-color-text-3); font-size: var(--ui-font-size-sm); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .agy-account-usage > header a { display: inline-flex; align-items: center; gap: var(--ui-space-unit); color: var(--ui-color-primary-text); font-size: var(--ui-font-size-sm); font-weight: 700; text-decoration: none; white-space: nowrap; }
+  .agy-account-usage > header h3 + a { margin-inline-start: auto; }
   .agy-usage-section { display: flex; flex-direction: column; gap: calc(var(--ui-space-unit) * 2); min-width: 0; }
   .agy-usage-section > p, .agy-quota-note { margin: 0; color: var(--ui-color-text-3); font-size: var(--ui-font-size-sm); font-weight: 550; }
   .agy-quota-groups, .agy-quota-group { display: flex; flex-direction: column; gap: calc(var(--ui-space-unit) * 2); }
-  .agy-quota-group h4 { margin: 0; color: var(--ui-color-text-2); font-size: var(--ui-font-size-sm); font-weight: 650; }
+  .agy-quota-groups { gap: calc(var(--ui-space-unit) * 3); }
+  .agy-quota-group + .agy-quota-group { padding-top: calc(var(--ui-space-unit) * 2.5); border-top: 1px solid var(--ui-color-line); }
+  .agy-quota-group h4 { margin: 0; color: var(--ui-color-text-2); font-size: var(--ui-font-size-sm); font-weight: 700; letter-spacing: .01em; }
   .agy-quota-windows { display: flex; flex-direction: column; gap: calc(var(--ui-space-unit) * 2.5); margin: 0; padding: 0; list-style: none; }
-  .agy-quota-window { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px calc(var(--ui-space-unit) * 2); color: var(--ui-color-text-2); font-size: var(--ui-font-size-meta); font-weight: 650; line-height: 1.55; }
+  .agy-quota-window { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--ui-space-unit) calc(var(--ui-space-unit) * 2); color: var(--ui-color-text-2); font-size: var(--ui-font-size-meta); font-weight: 650; line-height: 1.55; }
   .agy-quota-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .agy-quota-limit { color: var(--ui-color-text-3); font-size: var(--ui-font-size-sm); font-weight: 550; }
   .agy-quota-value { font-variant-numeric: tabular-nums; white-space: nowrap; }
   .agy-quota-value strong, strong.agy-quota-value { color: var(--ui-color-text); font-weight: 800; }
-  .agy-quota-reset { grid-column: 1 / -1; color: var(--ui-color-text-4); font-size: var(--ui-font-size-sm); font-weight: 550; }
-  .agy-quota-window > .usage-window-bar { grid-column: 1 / -1; }
-  .agy-gateway-windows { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: calc(var(--ui-space-unit) * 2); }
-  .agy-gateway-windows > div { display: flex; flex-direction: column; gap: 4px; padding: calc(var(--ui-space-unit) * 2.5) calc(var(--ui-space-unit) * 3); border-radius: var(--ui-radius-control); background: var(--ui-color-fill-subtle); }
-  .agy-gateway-windows span { color: var(--ui-color-text-3); font-size: var(--ui-font-size-sm); font-weight: 650; }
-  .agy-gateway-reading { color: var(--ui-color-text-3); font-size: var(--ui-font-size-sm); }
-  .agy-gateway-reading strong { color: var(--ui-color-text); font: 800 calc(var(--ui-font-size-card) + 2px)/1 var(--ui-font-family-mono); }
-  .agy-gateway-reading small { display: block; margin-top: 4px; font-size: inherit; }
+  .agy-quota-reset { grid-column: 1 / -1; color: var(--ui-color-text-4); font-size: var(--ui-font-size-sm); font-weight: 550; font-variant-numeric: tabular-nums; }
+  .agy-quota-window > :is(.usage-window-bar, .usage-stats) { grid-column: 1 / -1; }
+  .agy-quota-window > .usage-window-bar { border-radius: var(--ui-radius-control); }
+  .agy-quota-window .usage-stats .fui-info-trigger:is(:hover, :focus-visible) {
+    color: var(--ui-color-primary-text);
+    text-decoration: underline dotted;
+    text-underline-offset: calc(var(--ui-space-unit) * .5);
+  }
 
   /* ---------- 账号工作区（居中弹窗 .modal） ---------- */
   /* 有页签时固定高度：切换页签只换内容区，弹窗位置不跳动；新建账号无页签时按内容高度。 */
@@ -227,6 +278,7 @@
 
   /* ---------- 调度页签（SchedulingDetails embedded） ---------- */
   .scheduling-scroll { display: flex; flex-direction: column; gap: calc(var(--ui-space-unit) * 4.5); min-width: 0; }
+  .scheduling-model-groups { align-self: flex-start; max-inline-size: 100%; }
   .scheduling-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: calc(var(--ui-space-unit) * 2); color: var(--ui-color-text-3); font-size: var(--ui-font-size-sm); font-weight: 550; }
   .scheduling-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: calc(var(--ui-space-unit) * 3); }
   .scheduling-metrics > .fui-entity-block { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
@@ -251,6 +303,9 @@
   .scheduling-label { fill: var(--ui-color-text-3); font-family: var(--ui-font-family); }
   .scheduling-note { margin: 0; color: var(--ui-color-text-3); font-size: var(--ui-font-size-sm); line-height: 1.55; }
   .scheduling-factors { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: calc(var(--ui-space-unit) * 3); }
+  @media (min-width: 761px) {
+    .scheduling-model-groups ~ .scheduling-factors { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
   .scheduling-factor-label { display: flex; justify-content: space-between; gap: calc(var(--ui-space-unit) * 2); margin-bottom: 4px; color: var(--ui-color-text-2); font-size: var(--ui-font-size-sm); font-weight: 600; }
   .scheduling-factor-bar { height: 6px; overflow: hidden; border-radius: 999px; background: var(--ui-color-track); }
   .scheduling-factor-bar > i { display: block; height: 100%; border-radius: inherit; background: var(--ui-color-primary); }

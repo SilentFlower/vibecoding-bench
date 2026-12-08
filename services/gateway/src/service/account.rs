@@ -14,10 +14,11 @@ use uuid::Uuid;
 
 use crate::error::AppError;
 use crate::model::account::{
-    Account, AccountAuthType, AccountStatus, CanonicalEnvData, CanonicalPromptEnvData,
-    CliProcessImport, DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY,
+    Account, AccountAuthType, AccountStatus, AgyQuotaGroup, CanonicalEnvData,
+    CanonicalPromptEnvData, CliProcessImport, DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY,
     DEFAULT_UPSTREAM_SESSION_TTL_MINUTES, MAX_UPSTREAM_SESSION_POOL_SIZE,
     MAX_UPSTREAM_SESSION_TTL_MINUTES, MIN_UPSTREAM_SESSION_TTL_MINUTES, OAuthCredentialImport,
+    UsageQuotaState,
 };
 use crate::model::credential_ownership::CredentialOwnershipInput;
 use crate::service::account_work::{AccountWorkAdmission, AccountWorkControls};
@@ -28,7 +29,8 @@ use crate::service::runtime_transport::{TuiOAuthFile, tui_fixture};
 use crate::service::tui_backend::TUI_V2;
 use crate::service::v3_scheduling::{
     PhaseCounts, SchedulingAccountSummary, SchedulingCandidate, SchedulingConfig,
-    SchedulingRequest, V3Scheduler, now_ms, send_interval_ms,
+    SchedulingGroupSummaries, SchedulingGroupSummary, SchedulingRequest, V3Scheduler, now_ms,
+    send_interval_ms,
 };
 use crate::service::version_profile::{
     apply_identity_to_env_json, default_profile, profile_for_key,
@@ -46,7 +48,8 @@ mod credential_ownership;
 use crate::store::cache::{
     CacheStore, UpstreamSessionPoolResolve, UpstreamSessionPoolStatus, UpstreamSessionRefreshPolicy,
 };
-pub(crate) use agy_account::AgySelectionRequest;
+use agy_account::AgyQuotaRefreshCoordinator;
+pub(crate) use agy_account::{AgyRefreshReason, AgySelectionRequest};
 pub use credential_ownership::CredentialActivity;
 use credential_ownership::CredentialGate;
 
@@ -650,6 +653,7 @@ pub struct AccountService {
     tui_sender_ready: broadcast::Sender<i64>,
     credential_gates: Mutex<HashMap<i64, Arc<CredentialGate>>>,
     agy_capacity_edits: Mutex<HashMap<i64, String>>,
+    agy_quota_refresh: Arc<AgyQuotaRefreshCoordinator>,
     scheduler: Option<Arc<V3Scheduler>>,
     v3_settings_lock: AsyncMutex<()>,
     store: Arc<AccountStore>,
@@ -798,6 +802,7 @@ impl AccountService {
             oauth_token_url,
             credential_gates: Mutex::new(HashMap::new()),
             agy_capacity_edits: Mutex::new(HashMap::new()),
+            agy_quota_refresh: Arc::default(),
             scheduler: None,
             v3_settings_lock: AsyncMutex::new(()),
             selection_scheduler: Arc::new(V3Scheduler::new(Arc::new(SchedulingStore::new(
@@ -1174,6 +1179,8 @@ impl AccountService {
             .await;
             self.cache.release_lock(&key, &owner).await;
             if result.is_ok() {
+                self.agy_quota_refresh.forget(id);
+                self.selection_scheduler.forget_account(id);
                 self.notify_native_change(id, true);
             }
             return result;
@@ -1951,23 +1958,13 @@ impl AccountService {
             .scheduler
             .as_ref()
             .ok_or_else(|| AppError::ServiceUnavailable("v3 调度未启用".into()))?;
-        let now = now_ms();
+        let observed_at = Utc::now();
+        let now = observed_at.timestamp_millis();
         let agy = account.is_antigravity();
-        let rpm_blocked = if agy {
-            let rpm = self.get_account_rpm_status(account).await?;
-            rpm.saturated
-                .then_some(rpm.window_reset_at.timestamp_millis())
-        } else {
-            None
-        };
-        let next = if agy {
-            rpm_blocked.unwrap_or(0)
-        } else {
-            scheduler
-                .store
-                .next_send(account.id, send_interval_ms(account.rpm_limit))
-                .await?
-        };
+        let next = scheduler
+            .store
+            .next_send(account.id, send_interval_ms(account.rpm_limit))
+            .await?;
         let candidate = SchedulingCandidate {
             account: account.clone(),
             active_units: score.current_concurrency_units,
@@ -1976,8 +1973,7 @@ impl AccountService {
             queued_units: score.queued_request_units,
             next_send_ms: next,
         };
-        let config = scheduler.config().for_account(account);
-        let factors = scheduler.factors(&candidate, &config, now);
+        let config = scheduler.config();
         let mut capacity = scheduler.capacity(
             &candidate,
             DEFAULT_REQUEST_SLOT_UNITS,
@@ -1989,18 +1985,67 @@ impl AccountService {
             account.status == AccountStatus::Active
                 && account
                     .rate_limit_reset_at
-                    .is_none_or(|reset| reset <= Utc::now())
+                    .is_none_or(|reset| reset <= observed_at)
                 && self.store.agy_credential_state(account.id).await?.phase == "ready"
         } else {
             account.is_schedulable() && !account_usage_limit_reached(account)
         };
-        if !available || !control.api_accepting || !control.work_enabled {
+        let available = available && control.api_accepting && control.work_enabled;
+        if !available {
             capacity.immediate = false;
             capacity.can_queue = false;
             capacity.reason = "account_unavailable".into();
-        } else if rpm_blocked.is_some() {
-            capacity.immediate = false;
-            capacity.can_queue = false;
+        }
+        let groups = agy.then(|| {
+            let summarize = |group: AgyQuotaGroup| {
+                let quota_exhausted = account
+                    .agy_group_exhausted_until(group, observed_at)
+                    .is_some();
+                let usage_limit_reached = account.agy_group_usage_limit_reached(group, observed_at);
+                let mut capacity = capacity.clone();
+                if available && (quota_exhausted || usage_limit_reached) {
+                    capacity.immediate = false;
+                    capacity.can_queue = false;
+                    capacity.reason = if quota_exhausted {
+                        "quota_exhausted".into()
+                    } else {
+                        "usage_limit_reached".into()
+                    };
+                }
+                SchedulingGroupSummary {
+                    label: group.label(),
+                    factors: scheduler.factors_for_group(&candidate, &config, now, group),
+                    capacity,
+                    quota_exhausted,
+                    usage_limit_reached,
+                }
+            };
+            SchedulingGroupSummaries {
+                gemini: summarize(AgyQuotaGroup::Gemini),
+                claude_gpt: summarize(AgyQuotaGroup::ClaudeGpt),
+            }
+        });
+        let factors = groups
+            .as_ref()
+            .and_then(|groups| {
+                [&groups.gemini.factors, &groups.claude_gpt.factors]
+                    .into_iter()
+                    .filter(|factors| factors.quota_state != UsageQuotaState::Unknown)
+                    .min_by(|left, right| left.score.total_cmp(&right.score))
+            })
+            .cloned()
+            .unwrap_or_else(|| scheduler.factors(&candidate, &config, now));
+        if let Some(groups) = &groups {
+            // 旧客户端不传模型组，摘要沿用两个组中更严格的准入状态。
+            for reason in ["quota_exhausted", "usage_limit_reached"] {
+                if let Some(group) = [&groups.gemini, &groups.claude_gpt]
+                    .into_iter()
+                    .find(|group| group.capacity.reason == reason)
+                {
+                    capacity = group.capacity.clone();
+                    break;
+                }
+            }
         }
         let snapshot = scheduler.snapshot(account.id);
         let phases = PhaseCounts::of(snapshot.requests.iter());
@@ -2025,6 +2070,7 @@ impl AccountService {
             submissions_last_60s: snapshot.submissions_last_60s,
             history_available_from_ms: snapshot.history_available_from_ms,
             history_truncated: snapshot.history_truncated,
+            groups,
         })
     }
 
@@ -2062,7 +2108,12 @@ impl AccountService {
     ) -> Result<AccountRpmStatus, AppError> {
         let (minute_ts, reset_at) = current_rpm_window();
         let limit = account.rpm_limit.max(0);
-        let current = self.cache.get_account_rpm(account.id, minute_ts).await?;
+        let current = if account.is_antigravity() {
+            self.selection_scheduler
+                .submissions_in_minute(account.id, minute_ts)
+        } else {
+            self.cache.get_account_rpm(account.id, minute_ts).await?
+        };
         let remaining = if limit > 0 {
             Some((limit as i64 - current).max(0))
         } else {
@@ -3805,6 +3856,7 @@ mod tests {
         DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
     };
     use crate::model::api_token::{ApiToken, ApiTokenStatus};
+    use crate::service::account_work::AccountWorkUpdate;
     use crate::store::account_store::AccountStore;
     use crate::store::memory::MemoryStore;
     use crate::store::settings_store::SettingsStore;
@@ -4213,7 +4265,7 @@ mod tests {
             .unwrap();
         let bound = svc.begin_agy_scheduling(request().session_key, &models[0], true);
         bound.selected(&original, None);
-        bound.claim_binding(original.id).await.unwrap();
+        bound.admit(&original).await.unwrap().submitted();
         drop(bound);
 
         let (_, fresh, switching) = svc.select_agy_smart(request()).await.unwrap();
@@ -4251,9 +4303,181 @@ mod tests {
             let (_, selected, _) = svc.select_agy_smart(request()).await.unwrap();
             assert_eq!(selected.id, original.id);
         }
-        switching.claim_binding(alternative.id).await.unwrap();
+        original.five_hour_usage_limit_percent = 80;
+        original.seven_day_usage_limit_percent = 70;
+        store.update_usage_limits(&original).await.unwrap();
+        let windows = &mut original.usage_data["platform_quota"]["groups"]["items"][0]["windows"];
+        windows[0]["remaining_fraction"] = json!(0.2);
+        windows[1]["remaining_fraction"] = json!(0.3);
+        let future = json!(rfc3339_at(ChronoDuration::hours(1)));
+        let expired = json!(rfc3339_at(ChronoDuration::minutes(-1)));
+        for (five_hour, weekly) in [(&future, &expired), (&expired, &future)] {
+            let windows =
+                &mut original.usage_data["platform_quota"]["groups"]["items"][0]["windows"];
+            windows[0]["reset_at"] = five_hour.clone();
+            windows[1]["reset_at"] = weekly.clone();
+            store
+                .update_usage(original.id, &original.usage_data.to_string())
+                .await
+                .unwrap();
+            assert_eq!(
+                svc.select_agy_smart(request()).await.unwrap().1.id,
+                alternative.id
+            );
+            assert_eq!(
+                svc.select_agy_smart(AgySelectionRequest {
+                    receipt_account: Some(original.id),
+                    ..request()
+                })
+                .await
+                .unwrap()
+                .1
+                .id,
+                original.id,
+            );
+            assert!(matches!(
+                svc.select_agy_smart(AgySelectionRequest { token: &limited, ..request() }).await,
+                Err(AppError::TooManyRequests(message)) if message.contains("配置的用量上限")
+            ));
+        }
+        switching.admit(&alternative).await.unwrap().submitted();
         let (_, selected, _) = svc.select_agy_smart(request()).await.unwrap();
         assert_eq!(selected.id, alternative.id);
+    }
+
+    /// 后台反重力刷新会重新校验窗口、账号工作状态以及当前凭据阶段。
+    #[tokio::test]
+    async fn agy_background_quota_refresh_rechecks_account_guards() {
+        let (store, svc) = setup_account_service().await;
+        let account = agy_selection_account(&store, "quota-refresh@example.test").await;
+        let expired = AgyRefreshReason::ResetExpired;
+        let exhausted = AgyRefreshReason::ResourceExhausted;
+        assert!(
+            !svc.agy_quota_refresh_allowed(account.id, expired)
+                .await
+                .unwrap()
+        );
+        assert!(
+            svc.agy_quota_refresh_allowed(account.id, exhausted)
+                .await
+                .unwrap()
+        );
+        let usage = json!({"platform_quota": {"groups": {
+            "observed_at_ms": Utc::now().timestamp_millis(),
+            "items": [{"windows": [{
+                "id": "3p-weekly", "period": "weekly", "remaining_amount": 0,
+                "reset_at": rfc3339_at(ChronoDuration::minutes(-1))
+            }]}]
+        }}});
+        store
+            .update_usage(account.id, &usage.to_string())
+            .await
+            .unwrap();
+        assert!(
+            svc.agy_quota_refresh_allowed(account.id, expired)
+                .await
+                .unwrap()
+        );
+        store
+            .update_status(account.id, AccountStatus::Disabled)
+            .await
+            .unwrap();
+        assert!(
+            !svc.agy_quota_refresh_allowed(account.id, expired)
+                .await
+                .unwrap()
+        );
+        store
+            .update_status(account.id, AccountStatus::Active)
+            .await
+            .unwrap();
+        for work_enabled in [false, true] {
+            svc.work_controls
+                .update(
+                    account.id,
+                    AccountWorkUpdate {
+                        api_accepting: Some(false),
+                        work_enabled: Some(work_enabled),
+                        expected_revision: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                svc.agy_quota_refresh_allowed(account.id, exhausted)
+                    .await
+                    .unwrap(),
+                work_enabled
+            );
+        }
+        store
+            .begin_agy_credentials(&account, "synthetic-refresh", "refresh_pending")
+            .await
+            .unwrap();
+        assert!(
+            !svc.agy_quota_refresh_allowed(account.id, exhausted)
+                .await
+                .unwrap()
+        );
+    }
+
+    /// 使用真实 SQLite 裁决验证等待取消、竞争换号及原会话重试的发送节拍。
+    #[tokio::test]
+    async fn agy_fifo_does_not_admit_conflicts_or_cancelled_waiters() {
+        let (store, svc) = setup_account_service().await;
+        let mut original = agy_selection_account(&store, "pacing-original@example.test").await;
+        let alternative = agy_selection_account(&store, "pacing-alternative@example.test").await;
+        original.rpm_limit = 600;
+        store
+            .update_options(&original, &["rpm_limit"])
+            .await
+            .unwrap();
+        let model = "gemini-synthetic";
+        let winner = svc.begin_agy_scheduling(Some("shared-fifo"), model, false);
+        winner.selected(&original, None);
+        let competitor = svc.begin_agy_scheduling(Some("shared-fifo"), model, false);
+        competitor.selected(&alternative, None);
+        let permit = winner.admit(&original).await.unwrap();
+        let scheduler = &svc.selection_scheduler;
+        let next = scheduler.store.next_send(original.id, 100).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(20), winner.admit(&original))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            scheduler.store.next_send(original.id, 100).await.unwrap(),
+            next
+        );
+        assert_eq!(scheduler.snapshot(original.id).submissions_last_60s, 0);
+        assert!(matches!(
+            competitor.admit(&alternative).await,
+            Err(AppError::SchedulingConflict)
+        ));
+        assert_eq!(
+            scheduler
+                .store
+                .next_send(alternative.id, 100)
+                .await
+                .unwrap(),
+            0
+        );
+
+        let started = Instant::now();
+        permit.submitted();
+        winner.admit(&original).await.unwrap().submitted();
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert_eq!(scheduler.snapshot(original.id).submissions_last_60s, 2);
+        assert_eq!(
+            scheduler
+                .store
+                .binding("shared-fifo", now_ms())
+                .await
+                .unwrap()
+                .unwrap()
+                .account_id,
+            original.id,
+        );
     }
 
     /// 有替代账号时保留会话和工具回执绑定。并发等待者共享同一代凭据。@return 无。
@@ -4266,7 +4490,7 @@ mod tests {
         let media = BTreeSet::new();
         let bound = svc.begin_agy_scheduling(Some("synthetic-session"), &models[0], true);
         bound.selected(&original, None);
-        bound.claim_binding(original.id).await.unwrap();
+        bound.admit(&original).await.unwrap().submitted();
         drop(bound);
         let generation = store
             .begin_agy_credentials(&original, "refresh", "refresh_pending")

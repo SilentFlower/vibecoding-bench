@@ -1073,6 +1073,11 @@ async fn prepare_transport(
 ) -> Result<PreparedTransport, AppError> {
     let base = std::env::var("V3_RUNTIME_URL").unwrap_or_default();
     if base.is_empty() {
+        if account.is_antigravity() {
+            return Err(AppError::ServiceUnavailable(
+                "AGY需要受管账号运行环境".into(),
+            ));
+        }
         if !std::env::var("V3_DEPLOYMENT_ID")
             .unwrap_or_default()
             .is_empty()

@@ -348,11 +348,14 @@ import type { ChoiceOption } from '@/components/ui/controls';
 ### 正式控制台与账号首批迁移
 
 - 账号卡片顶部展示平台徽标（名称旁），其下控制行右对齐展示“接收请求”开关与“停用账号／启用账号”按钮；开关只改变 API 准入，账号按钮沿整体工作控制。卡片及概览在正常启用时省略整体状态提示。收尾时显示「正在收尾」及尚未结束的已接纳请求数，已停用和待核对各自显示对应状态。
-- 反重力卡片展示平台额度及重置时间。账号卡片和概览按网关返回的 `agy_quota_exhaustion` 警示相应模型组额度耗尽，卡片同时保留在途请求数。接单开关继续表达管理员设置。网关请求数和 Token 在账号概览的「网关用量」展示。记录缺口随实际窗口标识，真实零保留为零。
+- 反重力卡片与账号概览（`AgyAccountUsage.vue` / `AgyQuotaRow.vue` / `UsageWindowStats.vue`）按固定双模型组顺序（`agyModelGroups`：`Gemini` / `Claude / GPT`）展示 4 个额度窗口（`5 小时` / `每周`）及重置时间，桶 ID（`gemini-5h`/`gemini-weekly`/`3p-5h`/`3p-weekly`）优先于旧组名匹配；原生读数缺失但存在滚动账本时仍保留分组行。
+  - 每个窗口行（`.agy-quota-window`）依次排布：标签（配置非零上限时附加 `.agy-quota-limit`「· 上限 X%」）与右对齐已用/剩余百分比、`.usage-window-bar` 进度条、复用 `<UsageWindowStats :stats :label :title-prefix :hide-empty-placeholder="true" />` 单行费用摘要及悬停 `.usage-cost-bubble`（气泡标题带模型组前缀，如 `Gemini · 5 小时用量统计` / `Claude/GPT · 每周用量统计`，`rolling` 文案将「每周」映射为「7 天」；CC 未传 `titlePrefix` 行为不变）、重置时间。卡片顶部按 `zh-CN` 24 小时制显示观测更新时间并按 `MM/DD` 显示 `agy_group_request_usage.recorded_since`；详情概览已移除旧「网关用量」（`.agy-gateway-windows`）纯滚动重复块，「按模型查看」折叠列表不渲染 `UsageWindowStats`。
+  - 账号卡片和概览按网关返回的 `agy_quota_exhaustion` 警示相应模型组额度耗尽，卡片同时保留在途请求数；接单开关继续表达管理员设置；真实零保留为零。
 - 反重力账号（主线移植）：
   - 首次 `load()` 后 `refreshEntryUsage` 逐个刷新当前页可用（active、未停用工作、凭据 ready）的反重力账号额度，批次结束有成功才回读一次；失败只经 `AgyAccountUsage` 的 `refresh-error` 在卡片 `.agy-quota-note` 提示，不弹提示。`refreshingUsage` 为 `Set`，手动刷新可并发。
-  - 调度入口与 Claude Code 一致，使用卡片「调度优先级」、概览「调度详情」及工作区「调度」页签。`SchedulingDetails` 传 `:antigravity`，分数依据负载、健康与首输出延迟。说明普通生成跳过对应组额度耗尽的账号。提交点为「已观测到原生模型启动」。
-  - 反重力配置分区新增 `Checkbox`「GIF 抽帧兼容」（`agy_gif_frames_enabled`）与「使用 AGY 原生安全开关」（`agy_disable_safety_filtering`），默认值、编辑回填、`agyFormKeys` 与保存载荷同步。
+  - 调度入口与双模型组展示：卡片 `.account-routing` 左侧「请求内核」固定预设名使用 `.account-routing-fixed-kernel`（`white-space: nowrap`）防截断，右侧「调度优先级」按钮在 `v3_scheduling.groups` 存在时展示紧凑两行对齐的双组评分胶囊（`.account-score.account-score-groups`，每行 `.account-score-group-row` 含 `.account-score-group-name` 与 `<strong>` 一位小数 `formatSchedulingScore(score)`）；概览头部状态行使用单行 `.account-score.account-score-inline-groups` 展示双组评分；缺 `groups` 时回退单评分或「评分待更新」。双组评分胶囊只取语义 token 且在浅色/深色模式下与 `.account-routing` 底色清晰分层、对比度均 ≥ 4.5。
+  - `SchedulingDetails`（`:antigravity`）：当 `summary.groups` 存在时在顶部通过 `Segmented` 切换 `Gemini` / `Claude / GPT`（选项带评分 `count`，默认选中 `gemini` 并在切换账号时重置），分组联动区展示该组 KPI、完整 6 项因子（含 `额度`、`重置偏好`、`排队偏好`）及准入原因（`quota_exhausted` →「模型组额度已用尽」、`usage_limit_reached` →「已达用量上限」与对应警示说明）；账号共享区（已绑定/活跃会话数、阶段计数、提交时间轴及 `api.accountSchedulingSessions` 网关绑定会话表）对反重力全面开放且切换模型组时不闪动、不重拉接口；存在 `summary.groups` 时提交点文案统一为「Gateway 向 sender 发起提交」（仅旧响应缺 `groups` 时回退「已观测到原生模型启动」）。
+  - 反重力编辑表单在「容量与优先级」分区对编辑态（`editing`）开放 `5 小时用量上限（%）`（`five_hour_usage_limit_percent`）与 `7 天用量上限（%）`（`seven_day_usage_limit_percent`）（0–100 整数，0 为不限，同步加入 `agyUpdateKeys`），同时继续隐藏并剔除 `auto_poll_usage`、`allow_fast_mode`、`upstream_session_pool_*`；反重力配置分区保留 `Checkbox`「GIF 抽帧兼容」（`agy_gif_frames_enabled`）与「使用 AGY 原生安全开关」（`agy_disable_safety_filtering`），默认值、编辑回填、`agyFormKeys` 与保存载荷同步。
 - `ExecutionNodeBadge` 统一为 `i-server` 图标加单行节点名称的 `/nodes` 链接。账号页并入代理与环境信息栏，环境卡片并入标题下的账号信息栏。节点 key、类型与观察说明放入提示框，异常图标保留提醒。历史请求沿自身 `execution_location` 展示；本机缺名称时显示“默认本机”，其它节点缺名称时使用原节点 key；缺节点时保留未观测或无执行尝试。
 - 反重力账号卡片和账号概览按网关账号 ID 读取 `/runtime/api/agy-accounts/nodes` 的持久归属。读取失败时保留已观察的节点和「归属待刷新」，还未取得归属时显示未观测状态。节点管理通过 `/runtime/api/agy-accounts/{account_id}/node` 核对分配版本，由原迁移入口跟踪进度。Claude Code 账号沿任务账号绑定及缓存观察展示。
 - 账号与环境卡片使用 `PlatformBadge(platform)` 独立标注 Claude Code／反重力，分别为棕色／蓝色，套餐独立展示。请求列表使用发生时 `context.platform`，缺失显示“平台未记录”；账号名称单行省略，资料气泡保留完整名称和邮箱。`verify_execution_node_visibility.py` 覆盖三入口跳转、历史节点、平台未知、顶部独立控制、提示框关闭与1440/720/390px布局。
@@ -459,6 +462,7 @@ const query = ref('');
   - 错误：开关滑块取 `--ui-color-surface`，深色下变成深色滑块。正确：取 `--ui-color-knob`。
   - 错误：为深色单独写 `[data-ui-scheme=dark] .xxx { … }` 覆盖，或在原生样式里加 `[data-theme]` 限定。正确：只引用语义 token，深色值只在 `ui-foundation.css` 的深色块与 `createTheme(seed, 'dark')` 里定义。
   - 错误：在主题设置页保存后 `applyTheme(root, createTheme(seed))`（丢了深浅，深色下写回浅色值）。正确：先写存储，再 `applyThemeMode(draftMode)` 按当前深浅整组重写。
+  - 错误：在反重力概览保留旧 `.agy-gateway-windows` 纯滚动「网关用量」块、在「按模型查看」里渲染 `UsageWindowStats`，或在 `SchedulingDetails` 切换模型组时重拉会话列表并遮蔽反重力绑定会话表。正确：仅在双模型组 4 个窗口行内贴行复用带 `titlePrefix` 的 `UsageWindowStats`，并在 `SchedulingDetails` 中让模型组 `Segmented` 只切换分组 KPI/因子/原因、保持下方共享时间轴与绑定会话表稳定展示。
 
 ## 6. Tests Required
 
@@ -526,6 +530,7 @@ python3 deploy/flower2api/verify_system_update_browser.py --output <证据目录
 
 - `verify_ui_controls.py`验证真实Vue组件：数字上下界、空值、小数步长、禁用；空选项原值、菜单键盘与禁用选项；搜索焦点、输入法、清空；气泡和原生dialog浮层；720/390px与触屏。测试不得发业务API请求。
 - `verify_account_queue_layout.py`使用真实构建与合成接口，在 2248/1440/390px 下切换排队数 0→1→8→0，比较全部卡片的宽高和坐标，验证页面横向边界及排队按钮打开调度详情。
+- `deploy/flower2api/verify_agy_accounts_ui.py`（`verify_cost_windows`、`verify_group_scheduling`、`verify_routing_geometry`）联合 `verify_accounts_design.py`、`verify_dark_mode.py`、`theme.test.mjs` 与 `npm --prefix apps/web run build`：验证反重力卡片与概览双组评分胶囊、4 窗 `UsageWindowStats` 悬停气泡（含模型组标题与滚动回退）、旧 `.agy-gateway-windows` 移除、编辑页 5h/7d 上限回填保存（隐藏 `auto_poll_usage`）、`SchedulingDetails` `Segmented` 切换与反重力绑定会话表、浅/深色对比度及 1680/1440/390px 几何无截断。
 - 静态稿对应检查位于当前任务的 `research/verify_concept.py`、`verify_account_controls.py`、`verify_account_workspace.py`、`verify_proxy_revision.py`、`verify_request_preview.py`、`verify_settings_preview.py`；只在改动该概念稿时运行对应范围。
 - 当前组件证据在 `.deploy/frontend-sidebar-refresh/ui-controls/verification.json`；静态稿证据在 `.deploy/frontend-sidebar-refresh/concept/`。旧截图或过期检查不能替代本次变更验证。
 - `research/verify_check_repairs.py`（当前前端任务）覆盖删除全部任务账号后创建、可选上限、跨模块历史、双入口时区与迟到授权、认证代理导入、独立任务/草稿占用及删除前复核；同时要求零浏览器异常和零外部网络请求。

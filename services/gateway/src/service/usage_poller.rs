@@ -5,8 +5,8 @@ use std::time::Duration;
 use tokio::time::{Instant, sleep};
 use tracing::{debug, info, warn};
 
-use crate::model::account::{AccountAuthType, AccountStatus, UsageQuotaState};
-use crate::service::account::AccountService;
+use crate::model::account::{Account, AccountAuthType, AccountStatus, UsageQuotaState};
+use crate::service::account::{AccountService, AgyRefreshReason};
 use crate::service::system_update;
 
 /// 账户间隔,避免瞬间打爆 Anthropic usage 端点。
@@ -21,6 +21,29 @@ enum PollMode {
     Disabled,
     ConfiguredAccounts,
     ResetWindows,
+}
+
+impl PollMode {
+    fn polls_cc_account(
+        self,
+        account: &Account,
+        now: i64,
+        attempts: &HashMap<i64, Instant>,
+    ) -> bool {
+        account.is_claude_code()
+            && account.auth_type == AccountAuthType::Oauth
+            && account.status == AccountStatus::Active
+            && match self {
+                Self::ConfiguredAccounts => account.auto_poll_usage,
+                Self::ResetWindows => {
+                    account.usage_quota(now).state == UsageQuotaState::ResetPending
+                        && attempts
+                            .get(&account.id)
+                            .is_none_or(|at| at.elapsed() >= RESET_RETRY_INTERVAL)
+                }
+                Self::Disabled => false,
+            }
+    }
 }
 
 /// 后台按账号配置或旧周期结束状态补充 OAuth 用量观测。
@@ -79,7 +102,11 @@ impl UsagePollerService {
         let Ok(_update_activity) = system_update::admission() else {
             return;
         };
-        let accounts = match self.account_svc.list_accounts().await {
+        let accounts = match if self.mode == PollMode::ResetWindows {
+            self.account_svc.list_platform_accounts().await
+        } else {
+            self.account_svc.list_accounts().await
+        } {
             Ok(list) => list,
             Err(e) => {
                 warn!("usage poller: list accounts failed: {}", e);
@@ -89,22 +116,17 @@ impl UsagePollerService {
 
         attempts.retain(|id, _| accounts.iter().any(|account| account.id == *id));
         let now = Utc::now().timestamp_millis();
+        if self.mode == PollMode::ResetWindows {
+            for account in &accounts {
+                if account.status == AccountStatus::Active && account.agy_has_reset_pending(now) {
+                    self.account_svc
+                        .trigger_agy_quota_refresh(account.id, AgyRefreshReason::ResetExpired);
+                }
+            }
+        }
         let targets: Vec<i64> = accounts
             .iter()
-            .filter(|a| {
-                a.auth_type == AccountAuthType::Oauth
-                    && a.status == AccountStatus::Active
-                    && match self.mode {
-                        PollMode::ConfiguredAccounts => a.auto_poll_usage,
-                        PollMode::ResetWindows => {
-                            a.usage_quota(now).state == UsageQuotaState::ResetPending
-                                && attempts
-                                    .get(&a.id)
-                                    .is_none_or(|at| at.elapsed() >= RESET_RETRY_INTERVAL)
-                        }
-                        PollMode::Disabled => false,
-                    }
-            })
+            .filter(|account| self.mode.polls_cc_account(account, now, attempts))
             .map(|a| a.id)
             .collect();
 
@@ -144,7 +166,7 @@ impl UsagePollerService {
 
 #[cfg(test)]
 mod tests {
-    use super::{RESET_RETRY_INTERVAL, UsagePollerService};
+    use super::{PollMode, RESET_RETRY_INTERVAL, UsagePollerService};
     use crate::service::account::AccountService;
     use crate::store::account_store::AccountStore;
     use crate::store::db;
@@ -270,6 +292,12 @@ mod tests {
             account.expires_at.is_some(),
             "fixture token must have expiry"
         );
+        let now = Utc::now().timestamp_millis();
+        let attempts = HashMap::new();
+        assert!(PollMode::ConfiguredAccounts.polls_cc_account(&account, now, &attempts));
+        let mut agy = account.clone();
+        agy.platform = "antigravity".into();
+        assert!(!PollMode::ConfiguredAccounts.polls_cc_account(&agy, now, &attempts));
         let disabled = Arc::new(UsagePollerService::new(
             account_svc.clone(),
             Duration::from_millis(1),

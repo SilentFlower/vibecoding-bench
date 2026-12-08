@@ -12,6 +12,19 @@ export function schedulingReasonLabel(reason: string): string {
     wait_budget: '预计等待超过准入期限',
     pending_submissions: '前方请求准备或等待提交',
     account_unavailable: '状态或额度不可用',
+    quota_exhausted: '模型组额度已用尽',
+    usage_limit_reached: '已达用量上限',
   }
   return labels[reason] ?? '状态待更新'
+}
+
+/** 按固定顺序展示反重力的两个模型组，并按桶 ID 核对原生读数。 */
+export const agyModelGroups = [
+  { key: 'gemini', label: 'Gemini', shortLabel: 'Gemini', quotaLabel: 'Gemini Models', bucket: 'gemini' },
+  { key: 'claude_gpt', label: 'Claude / GPT', shortLabel: 'Claude/GPT', quotaLabel: 'Claude and GPT models', bucket: '3p' },
+] as const
+
+/** 统一展示卡片和详情的综合评分。@param score 后端归一化评分。@return 一位小数。 */
+export function formatSchedulingScore(score: number): string {
+  return (score * 100).toFixed(1)
 }

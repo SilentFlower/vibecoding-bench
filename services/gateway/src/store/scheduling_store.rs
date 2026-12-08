@@ -219,9 +219,10 @@ impl SchedulingStore {
         Ok(SendClaim::Acquired(binding))
     }
 
-    /// 原子认领反重力会话绑定，发送计数仍走现有反重力准入。
+    /// 为准入前拒绝的测试预置一条持久会话绑定。
     /// @param account_id 选中的账号。@param key 匿名会话键。@param expected 选号时读取的版本。
     /// @return 当前绑定，若已被其他账号认领则为空。
+    #[cfg(test)]
     pub(crate) async fn claim_binding(
         &self,
         account_id: i64,

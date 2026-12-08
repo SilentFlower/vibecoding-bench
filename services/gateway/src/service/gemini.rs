@@ -4,6 +4,7 @@ use messages::agent_summary_response;
 mod receipts;
 mod replay;
 mod stops;
+mod usage;
 mod websearch;
 
 use std::collections::{BTreeSet, HashMap};
@@ -21,6 +22,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use chrono::{DateTime, Utc};
 use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
@@ -34,7 +36,7 @@ use crate::model::account::{Account, AccountStatus, AgyProgressPrompt};
 use crate::model::api_token::{ApiToken, ApiTokenStatus};
 use crate::model::request_diagnostics::{ExecutionLocation, RequestLogMode};
 use crate::service::account::{
-    AccountService, AccountSlotPermit, AgySelectionRequest, CredentialActivity,
+    AccountService, AccountSlotPermit, AgyRefreshReason, AgySelectionRequest, CredentialActivity,
     DEFAULT_REQUEST_SLOT_UNITS,
 };
 use crate::service::agy_contract::{
@@ -49,11 +51,13 @@ use crate::service::diagnostics::{
 use crate::service::request_session::RequestSession;
 use crate::service::runtime_transport::{self, PreparedTransport};
 use crate::service::system_update::{self, InferenceCutover, UpdateActivity};
-use crate::service::v3_scheduling::{RequestPhase, SchedulingRequest};
+use crate::service::v3_scheduling::{RequestPhase, SchedulingRequest, SendPermit};
 use crate::service::{native_capture, runtime_bridge};
+use crate::store::usage_store::UsageStore;
 use receipts::{BatchKey, Receipt, ReceiptStore, session_scope};
 use replay::{ReplayKey, ToolReplay};
 use sqlx::AnyPool;
+use usage::AgyUsageRecorder;
 use websearch::{SearchRequest, SearchTurn};
 
 pub(crate) const BODY_LIMIT: usize = 16 * 1024 * 1024;
@@ -146,6 +150,15 @@ struct PreparedGeneration {
     ingress: Option<Value>,
     deadline: Instant,
     first_output_deadline: Option<Instant>,
+    prompt: Option<PreparedGenerationPrompt>,
+    permit: SendPermit,
+}
+
+/// 发送前校验过的生成正文和工具轮提示策略。
+struct PreparedGenerationPrompt {
+    wire_body: Value,
+    system_prompt_policy: AgySystemPromptPolicy,
+    previous_turn: Option<(String, String, Option<String>, AgySystemPromptPolicy)>,
 }
 
 /// 仍在等待客户端工具结果的原生请求归属。
@@ -671,11 +684,21 @@ pub struct GeminiService {
     history_budget: Arc<Semaphore>,
     recovery_budget: Arc<Semaphore>,
     receipts: ReceiptStore,
+    usage_store: Arc<UsageStore>,
 }
 
 impl GeminiService {
     /// 初始化网关负责的工具状态。@param pool 当前数据库连接池。@return 独立服务。
     pub fn new(pool: AnyPool) -> Self {
+        let usage_store = Arc::new(UsageStore::new(pool.clone()));
+        Self::with_usage_store(pool, usage_store)
+    }
+
+    /// 接入网关进程内统一的用量账本。
+    /// @param pool 工具回执所用的数据库连接池。
+    /// @param usage_store 与 Claude 入口共享的用量存储。
+    /// @return 支持工具状态和用量记录的 Gemini 服务。
+    pub fn with_usage_store(pool: AnyPool, usage_store: Arc<UsageStore>) -> Self {
         Self {
             registry: Mutex::default(),
             replay_budget: Arc::new(Semaphore::new(FRAME_LIMIT)),
@@ -683,6 +706,7 @@ impl GeminiService {
             history_budget: Arc::new(Semaphore::new(FRAME_LIMIT)),
             recovery_budget: Arc::new(Semaphore::new(FRAME_LIMIT)),
             receipts: ReceiptStore(pool),
+            usage_store,
         }
     }
 }
@@ -2526,6 +2550,8 @@ async fn execute(
         ingress,
         deadline,
         first_output_deadline,
+        prompt,
+        permit,
     } = loop {
         diagnostics::error_stage("account_selection");
         let portable_history = history.as_ref().is_some_and(|(key, _, receipt)| {
@@ -2852,56 +2878,107 @@ async fn execute(
         };
         let first_output_deadline = (streaming && search.is_none() && transport.is_agy_tui())
             .then(|| send_deadline.min(started + AGY_TUI_FIRST_OUTPUT_TIMEOUT));
+        let prompt = if search.is_none() {
+            let previous_turn = claim
+                .as_ref()
+                .and_then(|claim| claim.key.as_ref())
+                .and_then(|key| {
+                    service.registry().turns.get(key).map(|turn| {
+                        (
+                            key.clone(),
+                            turn.previous_request_id.clone(),
+                            turn.tui_revision.clone(),
+                            turn.system_prompt_policy.clone(),
+                        )
+                    })
+                });
+            // 绑定冲突时续轮仍需核对原正文，所有校验先在发送副本上完成。
+            let mut wire_body = body.clone();
+            if let Some(contents) = claim
+                .as_ref()
+                .and_then(|claim| claim.runtime_contents.as_deref())
+            {
+                wire_body["contents"] = contents.clone();
+            }
+            remove_routed_thinking(&mut wire_body, has_thinking_config);
+            let system_prompt_policy = previous_turn
+                .as_ref()
+                .filter(|(_, _, revision, policy)| {
+                    revision.is_some() || policy.progress_prompt.is_some()
+                })
+                .map(|(_, _, _, policy)| policy.clone())
+                .unwrap_or_else(|| {
+                    let mut policy =
+                        AgySystemPromptPolicy::new(current.agy_system_prompt_homoglyph_enabled);
+                    policy.use_native_defaults = current.ignore_client_system_prompt;
+                    if transport.supports_agy_progress_prompt() {
+                        // 辅助用途已在 Messages 转换前核对，供原生策略使用。
+                        policy.progress_prompt = Some(if auxiliary != MessagesAuxiliary::None {
+                            AgyProgressPrompt::Off
+                        } else {
+                            current.agy_progress_prompt
+                        });
+                    }
+                    if current.agy_system_prompt_as_user_reminder && !policy.use_native_defaults {
+                        policy.user_reminder_index = system_reminder_target(&wire_body);
+                    }
+                    policy
+                });
+            let wire_body = agy_model_body(wire_body, &system_prompt_policy, &system_context)?;
+            Some(PreparedGenerationPrompt {
+                wire_body,
+                system_prompt_policy,
+                previous_turn,
+            })
+        } else {
+            None
+        };
         let admission_deadline = first_output_deadline.unwrap_or(send_deadline);
         ensure_generation_time(admission_deadline)?;
-        let sticky = scheduling.key().is_some();
-        if sticky {
-            diagnostics::error_stage("account_selection");
-            scheduling.phase(RequestPhase::WaitingSend);
-            match timeout_at(admission_deadline, scheduling.claim_binding(current.id)).await {
-                Ok(Err(AppError::SchedulingConflict)) => {
-                    drop(claim);
-                    if history.is_some() {
-                        match service
-                            .continuation(
-                                &token,
-                                model,
-                                &body,
-                                explicit_session,
-                                protocol,
-                                user_followup,
-                                &http_request_id,
-                                deadline,
-                                cutover.clone(),
-                            )
-                            .await?
-                        {
-                            Some(Continuation::Replay(replay)) => {
-                                return replay_response(replay, streaming, protocol, model).await;
-                            }
-                            Some(Continuation::History(key, body, receipt)) => {
-                                history = Some((key, body, receipt))
-                            }
-                            Some(Continuation::Generate(account, admission, claim)) => {
-                                history = None;
-                                tool_turn = Some((account, admission, claim));
-                            }
-                            None => return Err(AppError::AgyToolReplayUnavailable),
-                        }
-                    }
-                    continue;
-                }
-                Ok(result) => result?,
-                Err(_) => return Err(AppError::AdmissionLimited { retry_after: 1 }),
-            }
+        let admission_cutover = search_binding
+            .as_ref()
+            .and_then(|binding| binding.cutover.as_ref())
+            .or(cutover.as_ref());
+        if admission_cutover.is_some_and(InferenceCutover::is_cancelled) {
+            return Err(AppError::AgyToolReplayUnavailable);
         }
-        // 绑定竞争失败的候选不会占用发送次数，已有绑定等本账号的临时限流。
-        timeout_at(
-            admission_deadline,
-            account_svc.acquire_account_rpm(&current, sticky, scheduling.key().unwrap_or("")),
-        )
-        .await
-        .map_err(|_| AppError::AdmissionLimited { retry_after: 1 })??;
+        diagnostics::error_stage("account_selection");
+        let permit = match timeout_at(admission_deadline, scheduling.admit(&current)).await {
+            Ok(Err(AppError::SchedulingConflict)) => {
+                drop(claim);
+                if history.is_some() {
+                    match service
+                        .continuation(
+                            &token,
+                            model,
+                            &body,
+                            explicit_session,
+                            protocol,
+                            user_followup,
+                            &http_request_id,
+                            deadline,
+                            cutover.clone(),
+                        )
+                        .await?
+                    {
+                        Some(Continuation::Replay(replay)) => {
+                            return replay_response(replay, streaming, protocol, model).await;
+                        }
+                        Some(Continuation::History(key, body, receipt)) => {
+                            history = Some((key, body, receipt))
+                        }
+                        Some(Continuation::Generate(account, admission, claim)) => {
+                            history = None;
+                            tool_turn = Some((account, admission, claim));
+                        }
+                        None => return Err(AppError::AgyToolReplayUnavailable),
+                    }
+                }
+                continue;
+            }
+            Ok(result) => result?,
+            Err(_) => return Err(AppError::AdmissionLimited { retry_after: 1 }),
+        };
         break PreparedGeneration {
             account: current,
             admission,
@@ -2918,6 +2995,8 @@ async fn execute(
             ingress,
             deadline: send_deadline,
             first_output_deadline,
+            prompt,
+            permit,
         };
     };
     if let Some(search) = search {
@@ -2930,11 +3009,6 @@ async fn execute(
             .as_ref()
             .and_then(|binding| binding.cutover.clone())
             .or(cutover);
-        if let Some(receipts) = search_receipts.as_mut() {
-            // 上游接收状态不明时，同一原工具查询保留一次执行归属。
-            receipts.insert(search.query.clone(), None);
-        }
-        scheduling.phase(RequestPhase::Running);
         let result = tokio::select! {
             biased;
             _ = async {
@@ -2944,6 +3018,11 @@ async fn execute(
                 }
             } => None,
             result = async {
+                if let Some(receipts) = search_receipts.as_mut() {
+                    // 上游接收状态不明时，同一原工具查询保留一次执行归属。
+                    receipts.insert(search.query.clone(), None);
+                }
+                permit.submitted();
                 let upstream = transport.send_agy(
                     &request_id, token.id, snapshot, &model.resolved, native_model,
                     json!({"query":search.query,"previous_request_id":previous}),
@@ -2958,62 +3037,26 @@ async fn execute(
         } else {
             "agy_search_failed"
         });
-        if let Some(receipts) = search_receipts.as_mut() {
-            receipts.insert(search.query.clone(), result.clone());
+        if let Some(receipts) = search_receipts.as_mut()
+            && let Some(receipt) = receipts.get_mut(&search.query)
+        {
+            *receipt = result.clone();
         }
         return Ok(search.response(&model.requested, result.as_ref(), streaming));
     }
-    // 发送器直接执行已选的目录型号。只在原始入站采集后消费路由字段，兼容现有运行镜像。
-    if has_thinking_config {
-        if let Some(config) = body
-            .get_mut("generationConfig")
-            .and_then(Value::as_object_mut)
-        {
-            config.remove("thinkingConfig");
-        }
-    }
+    let PreparedGenerationPrompt {
+        wire_body,
+        system_prompt_policy,
+        previous_turn,
+    } = prompt.expect("模型生成已准备发送正文");
+    remove_routed_thinking(&mut body, has_thinking_config);
     let disable_safety_filtering = current.agy_disable_safety_filtering;
     let request_id = Uuid::new_v4().to_string();
     let trace = diagnostics::current_trace();
-    let previous_turn = claim
-        .as_ref()
-        .and_then(|claim| claim.key.as_ref())
-        .and_then(|key| {
-            service.registry().turns.get(key).map(|turn| {
-                (
-                    key.clone(),
-                    turn.previous_request_id.clone(),
-                    turn.tui_revision.clone(),
-                    turn.system_prompt_policy.clone(),
-                )
-            })
-        });
     let client_contents = claim
         .as_ref()
         .and_then(|claim| claim.runtime_contents.as_deref())
         .map(|contents| replace(&mut body["contents"], contents.clone()));
-    let system_prompt_policy = previous_turn
-        .as_ref()
-        .filter(|(_, _, revision, policy)| revision.is_some() || policy.progress_prompt.is_some())
-        .map(|(_, _, _, policy)| policy.clone())
-        .unwrap_or_else(|| {
-            let mut policy =
-                AgySystemPromptPolicy::new(current.agy_system_prompt_homoglyph_enabled);
-            policy.use_native_defaults = current.ignore_client_system_prompt;
-            if transport.supports_agy_progress_prompt() {
-                // 辅助用途在 Messages 转换前核对，账号移除客户端系统正文后仍保留该结果。
-                policy.progress_prompt = Some(if auxiliary != MessagesAuxiliary::None {
-                    AgyProgressPrompt::Off
-                } else {
-                    current.agy_progress_prompt
-                });
-            }
-            if current.agy_system_prompt_as_user_reminder && !policy.use_native_defaults {
-                policy.user_reminder_index = system_reminder_target(&body);
-            }
-            policy
-        });
-    let wire_body = agy_model_body(&body, &system_prompt_policy, &system_context)?;
     let mut observation = AgyAttemptTrace::begin(
         trace.as_ref(),
         &current,
@@ -3091,6 +3134,7 @@ async fn execute(
         && runtime_transport::tui_agent_header(&headers).is_ok_and(|hint| hint.is_some());
     tokio::spawn(async move {
         let closing = cutover.clone();
+        let mut permit = Some(permit);
         let previous_tool = previous_turn
             .as_ref()
             .filter(|_| claim.as_ref().is_none_or(|claim| !claim.used_history))
@@ -3106,30 +3150,41 @@ async fn execute(
                 }
                 return Err(agy_first_output_timeout());
             }
+            let attempt_started_at = Utc::now();
             let upstream = tokio::select! {
                 biased;
                 _ = output.wait_first_output_timeout() => {
+                    if permit.is_some() && let Some(claim) = claim.as_mut() {
+                        claim.restore_unsent().await?;
+                    }
                     if let Some(observer) = observation.as_mut() {
                         observer.finish("transport_error", Some("first_output_timeout"));
                     }
                     return Err(agy_first_output_timeout());
                 }
                 _ = output.closed() => {
+                    if permit.is_some() && let Some(claim) = claim.as_mut() {
+                        claim.restore_unsent().await?;
+                    }
                     if let Some(observer) = observation.as_mut() {
                         observer.finish("cancelled", Some("downstream_body"));
                     }
                     return Err(AppError::BadGateway("客户端已取消".into()));
                 }
-                upstream = transport.send_agy(
-                    &request_id, token.id, snapshot.clone(), &model.resolved, native_model.clone(),
-                    wire_body, system_prompt_policy.clone(), deadline, capture_requested,
-                    full_egress, gif_frames, disable_safety_filtering, AgyOperation::Generate, explicit_session.as_deref(),
-                    previous_tool,
-                    streaming, matches!(protocol, ResponseProtocol::Messages),
-                    claim.as_ref().is_some_and(ContinuationClaim::tui_tool_followup),
-                    claim.as_ref().is_some_and(ContinuationClaim::tui_tool_history_verified),
-                    submit_history_fork,
-                ) => upstream,
+                upstream = async {
+                    ensure_generation_time(first_output_deadline.unwrap_or(deadline))?;
+                    permit.take().expect("首次生成持有发送许可").submitted();
+                    transport.send_agy(
+                        &request_id, token.id, snapshot.clone(), &model.resolved, native_model.clone(),
+                        wire_body, system_prompt_policy.clone(), deadline, capture_requested,
+                        full_egress, gif_frames, disable_safety_filtering, AgyOperation::Generate, explicit_session.as_deref(),
+                        previous_tool,
+                        streaming, matches!(protocol, ResponseProtocol::Messages),
+                        claim.as_ref().is_some_and(ContinuationClaim::tui_tool_followup),
+                        claim.as_ref().is_some_and(ContinuationClaim::tui_tool_history_verified),
+                        submit_history_fork,
+                    ).await
+                } => upstream,
             };
             let upstream = match upstream {
                 Ok(response) => response,
@@ -3168,6 +3223,7 @@ async fn execute(
                 service.clone(),
                 &http_request_id,
                 request_id,
+                attempt_started_at,
                 trace,
                 observation,
                 streaming,
@@ -4707,15 +4763,25 @@ fn system_reminder_target(body: &Value) -> Option<usize> {
     })
 }
 
-/// 创建发送副本，工具匹配继续使用原始归一化历史。
-/// @param body 已校验正文。@param policy 本次冻结的系统词策略。
+/// 消费仅用于选择公开型号的思考路由字段。
+fn remove_routed_thinking(body: &mut Value, routed: bool) {
+    if routed
+        && let Some(config) = body
+            .get_mut("generationConfig")
+            .and_then(Value::as_object_mut)
+    {
+        config.remove("thinkingConfig");
+    }
+}
+
+/// 修改发送副本，工具匹配继续使用原始归一化历史。
+/// @param wire_body 已校验的正文副本。@param policy 本次冻结的系统词策略。
 /// @param system_context 转换自 Messages 系统角色的内容范围。@return 实际发送正文。
 fn agy_model_body(
-    body: &Value,
+    mut wire_body: Value,
     policy: &AgySystemPromptPolicy,
     system_context: &[messages::TurnSystemContext],
 ) -> Result<Value, AppError> {
-    let mut wire_body = body.clone();
     if policy.use_native_defaults {
         messages::omit_system_prompt(&mut wire_body, system_context)?;
     } else if let Some(index) = policy.user_reminder_index
@@ -4747,7 +4813,7 @@ fn gemini_reminder_targets_content_and_normalizes_only_the_wire_copy() {
     assert_eq!(system_reminder_target(&body), Some(5));
     let mut policy = AgySystemPromptPolicy::default();
     policy.user_reminder_index = system_reminder_target(&body);
-    let wire = agy_model_body(&body, &policy, &[]).unwrap();
+    let wire = agy_model_body(body.clone(), &policy, &[]).unwrap();
     assert!(body["contents"][5].get("role").is_none());
     let mut expected = body.clone();
     expected["contents"][5]["role"] = json!("user");
@@ -4761,7 +4827,7 @@ fn gemini_reminder_targets_content_and_normalizes_only_the_wire_copy() {
 
     let mut ignore = AgySystemPromptPolicy::default();
     ignore.use_native_defaults = true;
-    let wire = agy_model_body(&body, &ignore, &[]).unwrap();
+    let wire = agy_model_body(body.clone(), &ignore, &[]).unwrap();
     assert!(wire.get("systemInstruction").is_none());
     assert_eq!(wire["contents"], body["contents"]);
 }
@@ -4772,6 +4838,7 @@ async fn drive(
     service: Arc<GeminiService>,
     request_id: &str,
     initial_attempt_id: String,
+    attempt_started_at: DateTime<Utc>,
     trace: Option<TraceContext>,
     mut observation: Option<AgyAttemptTrace>,
     streaming: bool,
@@ -4820,6 +4887,13 @@ async fn drive(
     let mut tui_call_owner: Option<(String, Uuid, Uuid)> = None;
     let mut early_tool = None;
     let mut attempt_id = initial_attempt_id;
+    let mut usage_recorder = AgyUsageRecorder::new(
+        service.usage_store.clone(),
+        &attempt_id,
+        account.id,
+        &model.resolved,
+        attempt_started_at,
+    );
     let mut attempted_recovery = false;
     let mut forwarded = 0;
     let mut policy_acknowledged = system_prompt_policy.is_disabled();
@@ -4858,61 +4932,68 @@ async fn drive(
             .ok()
             .flatten()
             .is_some_and(|batch| batch.pair(&batch.calls).is_some());
-    let resend_generation = async |id: &str,
+    let resend_generation = async |current_attempt: &mut String,
+                                   current_finalized: &mut bool,
                                    credentials: &AgyAccessSnapshot,
                                    policy: &AgySystemPromptPolicy,
                                    attempt: &mut Option<AgyAttemptTrace>,
+                                   usage_recorder: &mut AgyUsageRecorder,
                                    previous: Option<(&str, &str)>,
+                                   mut retry_receipt: Option<(&ContinuationClaim, &mut bool)>,
+                                   output: &GeminiOutput,
                                    independent: bool,
                                    rejection: &'static str|
            -> Result<EventReader, AppError> {
-        let wire_body = agy_model_body(&body, policy, &system_context)?;
-        *attempt = AgyAttemptTrace::begin(
-            trace.as_ref(),
-            &account,
-            &model.requested,
-            &native_model,
-            location.clone(),
-            credentials.credential_generation,
-            policy,
-            id,
-            &wire_body,
-            streaming,
-        );
-        if let Some(observer) = attempt.as_mut() {
-            observer.track_scheduling(scheduling.clone());
-            if independent {
-                observer.continuation_path(
-                    transport.tool_continuation_mode(),
-                    true,
-                    Some("tui_history_fork"),
+        let wire_body = agy_model_body(body.clone(), policy, &system_context)?;
+        let until = output.first_output_deadline.unwrap_or(deadline);
+        let id = Uuid::new_v4().to_string();
+        let retry = tokio::select! {
+            biased;
+            _ = output.wait_first_output_timeout() => return Err(agy_first_output_timeout()),
+            _ = output.closed() => return Err(AppError::BadGateway("客户端已取消".into())),
+            reply = async {
+                // 沿用本次调度租约记录的绑定版本，重试仍须按同一账号的 FIFO 取许可。
+                let permit = timeout_at(until, scheduling.admit(&account))
+                    .await
+                    .map_err(|_| AppError::AdmissionLimited { retry_after: 1 })??;
+                ensure_generation_time(until)?;
+                *attempt = AgyAttemptTrace::begin(
+                    trace.as_ref(), &account, &model.requested, &native_model, location.clone(),
+                    credentials.credential_generation, policy, &id, &wire_body, streaming,
                 );
-            }
-        }
-        let retry = transport
-            .send_agy(
-                id,
-                token_id,
-                credentials.clone(),
-                &model.resolved,
-                native_model.clone(),
-                wire_body,
-                policy.clone(),
-                deadline,
-                capture_requested,
-                full_egress,
-                gif_frames,
-                disable_safety_filtering,
-                AgyOperation::Generate,
-                explicit_session.as_deref(),
-                previous.map(|(attempt, revision)| (attempt, Some(revision))),
-                streaming,
-                matches!(protocol, ResponseProtocol::Messages),
-                guarded_followup && !independent,
-                verified_followup && !independent,
-                independent,
-            )
-            .await?;
+                if let Some(observer) = attempt.as_mut() {
+                    observer.track_scheduling(scheduling.clone());
+                    if independent {
+                        observer.continuation_path(
+                            transport.tool_continuation_mode(),
+                            true,
+                            Some("tui_history_fork"),
+                        );
+                    }
+                }
+                // 每个实际重发有独立尝试编号，替换记录器时收口上一笔已观察的用量。
+                *usage_recorder = AgyUsageRecorder::new(
+                    service.usage_store.clone(), &id, account.id, &model.resolved, Utc::now(),
+                );
+                if let Some((claim, unsent)) = retry_receipt.as_mut() {
+                    claim.replay.mark_sending(&id);
+                    **unsent = false;
+                }
+                // 等待失败时仍保留旧尝试的身份，避免向未提交的尝试发送取消。
+                *current_attempt = id;
+                *current_finalized = false;
+                permit.submitted();
+                transport.send_agy(
+                    current_attempt, token_id, credentials.clone(), &model.resolved, native_model.clone(),
+                    wire_body, policy.clone(), deadline, capture_requested, full_egress, gif_frames,
+                    disable_safety_filtering, AgyOperation::Generate, explicit_session.as_deref(),
+                    previous.map(|(attempt, revision)| (attempt, Some(revision))),
+                    streaming, matches!(protocol, ResponseProtocol::Messages),
+                    guarded_followup && !independent, verified_followup && !independent,
+                    independent,
+                ).await
+            } => reply?,
+        };
         if let Some(observer) = attempt.as_mut() {
             observer.headers(retry.status().as_u16());
         }
@@ -4920,13 +5001,13 @@ async fn drive(
             if let Some(observer) = attempt.as_mut() {
                 observer.finish("upstream_error", Some("sender_rejection"));
             }
-            return Err(
-                if independent && runtime_transport::agy_rejected_before_send(&retry, true) {
-                    AppError::TuiSenderUnavailable(rejection.into())
-                } else {
-                    AppError::ServiceUnavailable(rejection.into())
-                },
-            );
+            if independent && runtime_transport::agy_rejected_before_send(&retry, true) {
+                if let Some((_, unsent)) = retry_receipt {
+                    *unsent = true;
+                }
+                return Err(AppError::TuiSenderUnavailable(rejection.into()));
+            }
+            return Err(AppError::ServiceUnavailable(rejection.into()));
         }
         Ok(EventReader {
             stream: Box::pin(retry.bytes_stream()),
@@ -5007,6 +5088,7 @@ async fn drive(
                     observer.completed(false, &[]);
                     observer.finalized(status);
                 }
+                usage_recorder.finish(status == "completed");
                 output.complete(claim.as_deref_mut()).await;
                 return Ok(());
             }
@@ -5025,6 +5107,7 @@ async fn drive(
                 if let Some(frame) = stops.finish(matches!(protocol, ResponseProtocol::Messages)) {
                     output.send_observed(frame, deadline, observation.as_mut()).await?;
                 }
+                usage_recorder.finish(true);
                 output.complete(claim.as_deref_mut()).await;
             }
             if let Some(observer) = observation.as_mut() {
@@ -5042,6 +5125,7 @@ async fn drive(
                 confirmed_history = history_closure
                     .take()
                     .filter(|closure| closure.confirmed(&event, &attempt_id));
+                usage_recorder.finish(status == "completed");
             }
             return Ok(());
         }
@@ -5093,20 +5177,15 @@ async fn drive(
                     None
                 };
                 if let Some(corrected) = corrected {
-                    let until = first_output_limit.unwrap_or(deadline);
-                    timeout_at(until, account_service.acquire_account_rpm(&account, false, "")).await
-                        .map_err(|_| agy_first_output_timeout())??;
-                    ensure_generation_time(until)?;
                     if let Some(observer) = observation.as_mut() {
                         observer.agy_tool_credential_retry(&agy_input_rejection(code));
                     }
                     attempted_recovery = true;
                     // 第一笔已确认未登记。修正后的尝试沿同一工具回执取得唯一发送权。
-                    attempt_id = Uuid::new_v4().to_string();
-                    claim.replay.mark_sending(&attempt_id);
-                    unsent_rejection = false;
                     reader = resend_generation(
-                        &attempt_id, &corrected, &system_prompt_policy, &mut observation, previous_tui_tool, history_fork,
+                        &mut attempt_id, &mut finalized, &corrected, &system_prompt_policy, &mut observation,
+                        &mut usage_recorder, previous_tui_tool, Some((claim, &mut unsent_rejection)), output,
+                        history_fork,
                         "AGY凭据修正提交失败",
                     ).await?;
                     if let Some(observer) = observation.as_mut() {
@@ -5139,16 +5218,11 @@ async fn drive(
                     if let Some(observer) = observation.as_mut() {
                         observer.finish("local_rejected", Some("agy_tui_session"));
                     }
-                    attempt_id = Uuid::new_v4().to_string();
-                    reader = tokio::select! {
-                        biased;
-                        _ = output.wait_first_output_timeout() => return Err(agy_first_output_timeout()),
-                        _ = output.closed() => return Err(AppError::BadGateway("客户端已取消".into())),
-                        result = resend_generation(
-                            &attempt_id, &snapshot, &system_prompt_policy, &mut observation, None, history_fork,
-                            "AGY 原系统段续接提交失败",
-                        ) => result?,
-                    };
+                    reader = resend_generation(
+                        &mut attempt_id, &mut finalized, &snapshot, &system_prompt_policy, &mut observation,
+                        &mut usage_recorder, None, None, output, history_fork,
+                        "AGY 原系统段续接提交失败",
+                    ).await?;
                     unsent_rejection = false;
                     policy_acknowledged = system_prompt_policy.is_disabled();
                     continue;
@@ -5167,19 +5241,13 @@ async fn drive(
                         observer.finish("local_rejected", Some("agy_tui_session"));
                     }
                     history_fork = true;
-                    attempt_id = Uuid::new_v4().to_string();
-                    if let Some(claim) = claim.as_deref() {
-                        claim.replay.mark_sending(&attempt_id);
-                    }
-                    reader = tokio::select! {
-                        biased;
-                        _ = output.wait_first_output_timeout() => return Err(agy_first_output_timeout()),
-                        _ = output.closed() => return Err(AppError::BadGateway("客户端已取消".into())),
-                        result = resend_generation(
-                            &attempt_id, &snapshot, &system_prompt_policy, &mut observation, None, true,
-                            "AGY 独立历史提交失败",
-                        ) => result?,
-                    };
+                    reader = resend_generation(
+                        &mut attempt_id, &mut finalized, &snapshot, &system_prompt_policy, &mut observation,
+                        &mut usage_recorder, None,
+                        claim.as_deref().map(|claim| (claim, &mut unsent_rejection)),
+                        output, true,
+                        "AGY 独立历史提交失败",
+                    ).await?;
                     unsent_rejection = false;
                     ingress_sent = false;
                     continue;
@@ -5381,6 +5449,7 @@ async fn drive(
                 } else {
                     None
                 };
+                usage_recorder.observe(&frame, archive_output);
                 if let Some(observer) = observation.as_mut() {
                     observer.frame(&frame, archive_output);
                     observer.tui_execution_identity(&event, Some(&frame));
@@ -5411,6 +5480,7 @@ async fn drive(
                         && frame.get("candidates").is_none()
                         && frame.get("usageMetadata").is_none()
                     {
+                        account_service.trigger_agy_quota_refresh(account.id, AgyRefreshReason::ResourceExhausted);
                         if let Some(observer) = observation.as_mut() {
                             observer.upstream_quota();
                         }
@@ -5440,7 +5510,6 @@ async fn drive(
                         observer.recovery();
                     }
                     // 只有源Gemini帧的明确401可恢复；先观察原作业物理收口，再换同账号新AT。
-                    let mut finalized = false;
                     while let Some(ending) = reader.next().await? {
                         if ending["request_id"] != attempt_id
                             || ending["account_id"].as_i64() != Some(account.id)
@@ -5460,7 +5529,7 @@ async fn drive(
                         return Err(AppError::BadGateway("AGY原作业待对账".into()));
                     }
                     let refreshed = timeout_at(
-                        deadline,
+                        first_output_limit.unwrap_or(deadline),
                         account_service.resolve_agy_access_with_admission(
                             account.id,
                             true,
@@ -5476,10 +5545,11 @@ async fn drive(
                             "AGY认证恢复缺少有效新代".into(),
                         ));
                     }
-                    account_service
-                        .acquire_account_rpm(&account, false, "")
-                        .await?;
-                    attempt_id = Uuid::new_v4().to_string();
+                    reader = resend_generation(
+                        &mut attempt_id, &mut finalized, &refreshed, &system_prompt_policy, &mut observation,
+                        &mut usage_recorder, None, None, output, history_fork,
+                        "AGY认证恢复提交失败",
+                    ).await?;
                     tracing::info!(
                         platform = "antigravity",
                         account_id = account.id,
@@ -5488,10 +5558,6 @@ async fn drive(
                         reason = "oauth_recovery",
                         "AGY有界认证恢复"
                     );
-                    reader = resend_generation(
-                        &attempt_id, &refreshed, &system_prompt_policy, &mut observation, None, history_fork,
-                        "AGY认证恢复提交失败",
-                    ).await?;
                     snapshot = refreshed;
                     policy_acknowledged = system_prompt_policy.is_disabled();
                     ingress_sent = false;
@@ -5751,6 +5817,8 @@ async fn drive(
                         turn.retained = true;
                     }
                     completed = true;
+                    // 工具回填可能长时间等待。模型已结束本轮并交付工具批次时即可记账。
+                    usage_recorder.finish(true);
                     output.complete(claim.as_deref_mut()).await;
                     if mode == AgyToolContinuationMode::History {
                         // 停放控制与关闭证明使用独立连接。登记回包丢失时继续读取原作业。
@@ -5801,6 +5869,9 @@ async fn drive(
                     && event["credential_generation"].as_i64() == Some(snapshot.credential_generation)
                     && event_environment_matches(&event, location.as_ref());
                 if !cancelled && let Some(source) = native.get("upstream_error") {
+                    if source["code"] == 429 && source["status"] == "RESOURCE_EXHAUSTED" {
+                        account_service.trigger_agy_quota_refresh(account.id, AgyRefreshReason::ResourceExhausted);
+                    }
                     let error = provider_frame_error(&json!({"error": source}));
                     if let (Some(observer), AppError::AgyProvider { status, canonical, .. }) =
                         (observation.as_mut(), &error)
@@ -5810,6 +5881,7 @@ async fn drive(
                     return Err(error);
                 }
                 if !cancelled && native["upstream_http_status"] == 429 {
+                    account_service.trigger_agy_quota_refresh(account.id, AgyRefreshReason::ResourceExhausted);
                     if let Some(observer) = observation.as_mut() {
                         observer.upstream_quota();
                     }

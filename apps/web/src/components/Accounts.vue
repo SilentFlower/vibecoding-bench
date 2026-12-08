@@ -14,7 +14,7 @@ import AgyAccountUsage from './AgyAccountUsage.vue';
 import UsageWindowStats from './UsageWindowStats.vue';
 import SchedulingDetails from './SchedulingDetails.vue';
 import { subscriptionLabel, fiveHourLabel, usageBarTone } from '../lib/subscription';
-import { schedulingReasonLabel } from '../lib/scheduling';
+import { agyModelGroups, formatSchedulingScore, schedulingReasonLabel } from '../lib/scheduling';
 import { accountUpdateDelta } from '../lib/accountUpdate';
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -490,10 +490,21 @@ function cardPlan(account: Account): string | null {
 function activeSchedulingScore(account: Account): string {
   const summary = account.v3_scheduling;
   if (summary) {
-    return `智能评分 ${(summary.factors.score * 100).toFixed(1)}`;
+    return `智能评分 ${formatSchedulingScore(summary.factors.score)}`;
   }
   return '评分待更新';
 }
+
+/** 读取反重力已有的模型组评分。@param account 当前账号。@return 按固定顺序排列的评分。 */
+function agyGroupScores(account: Account) {
+  const groups = account.v3_scheduling?.groups;
+  if (account.platform !== 'antigravity' || !groups) return [];
+  return agyModelGroups.flatMap(({ key, shortLabel }) => {
+    const score = groups[key]?.factors.score;
+    return typeof score === 'number' && Number.isFinite(score) ? [{ key, shortLabel, scoreText: formatSchedulingScore(score) }] : [];
+  });
+}
+
 /** 打开账号完整信息。@param account 账号。@return 无。 */
 function openAccountDetails(account: Account): void {
   detailAccountId.value = account.id;
@@ -852,6 +863,7 @@ function usageLimitInput(value: unknown, label: string): number {
 }
 
 const agyFormKeys = ['platform','agy_system_prompt_homoglyph_enabled','agy_progress_prompt','client_system_prompt_policy','agy_gif_frames_enabled','agy_disable_safety_filtering','name','email','auth_type','access_token','refresh_token','expires_at','proxy_url','proxy_id','proxy_revision','concurrency','priority','rpm_limit'];
+const agyUpdateKeys = [...agyFormKeys, 'five_hour_usage_limit_percent', 'seven_day_usage_limit_percent'];
 
 /** 保存账号（新建或更新）。@return 保存完成后的空结果。 */
 async function save() {
@@ -888,7 +900,7 @@ async function save() {
       const selectedProxy = proxyChoice.value;
       const updates = accountUpdateDelta(submitted, editBaseline.value);
       applyProxyChoice(updates);
-      if (isAgyForm.value) for (const key of Object.keys(updates)) if (!agyFormKeys.includes(key)) delete updates[key];
+      if (isAgyForm.value) for (const key of Object.keys(updates)) if (!agyUpdateKeys.includes(key)) delete updates[key];
       const backend = updates.request_backend as RequestBackend | undefined;
       const revision = account.request_backend_revision;
       const candidateChange = backend === 'tui_v2' || account.request_backend === 'tui_v2'
@@ -1747,7 +1759,7 @@ async function copyText(text: string) {
               <span>{{ a.platform === 'antigravity' ? '请求内核' : '转发方式' }}</span>
               <strong>
                 <template v-if="a.platform === 'antigravity'">
-                  {{ agyKernelLabel(agyKernelRows.get(a.id)?.agy_kernel?.current) }}
+                  <span class="account-routing-kernel-name" :class="{ 'account-routing-fixed-kernel': agyKernelRows.get(a.id)?.agy_kernel?.current?.preset }">{{ agyKernelLabel(agyKernelRows.get(a.id)?.agy_kernel?.current) }}</span>
                   <small v-if="agyKernelRows.get(a.id)?.agy_kernel?.pending">待切换至 {{ agyPresetLabel(agyKernelRows.get(a.id)?.agy_kernel?.pending) }}</small>
                   <small v-else-if="agyKernelRows.get(a.id)?.agy_kernel?.error">内核切换失败，详情见账号编辑</small>
                 </template>
@@ -1761,7 +1773,15 @@ async function copyText(text: string) {
             </div>
             <button type="button" @click="openScheduling(a)">
               <span>调度优先级</span><strong>{{ a.priority }}<ArrowRight :size="14" /></strong>
-              <Badge :variant="a.v3_scheduling ? 'default' : 'secondary'" class="account-score">{{ activeSchedulingScore(a) }}</Badge>
+              <Badge :variant="a.v3_scheduling ? 'default' : 'secondary'" class="account-score"
+                :class="{ 'account-score-groups': agyGroupScores(a).length > 0 }">
+                <template v-if="agyGroupScores(a).length">
+                  <span v-for="item in agyGroupScores(a)" :key="item.key" class="account-score-group-row">
+                    <span class="account-score-group-name">{{ item.shortLabel }}</span><strong>{{ item.scoreText }}</strong>
+                  </span>
+                </template>
+                <template v-else>{{ activeSchedulingScore(a) }}</template>
+              </Badge>
             </button>
           </EntityBlock>
 
@@ -1819,7 +1839,15 @@ async function copyText(text: string) {
       <div v-if="detailAccount" v-show="workspaceTab === 'overview'" class="account-workspace-scroll account-overview">
         <div class="account-overview-context"><div class="account-overview-status">
           <Badge :variant="healthBadgeVariant(detailAccount)" dot>{{ agyQuotaNote(detailAccount) || statusStyle(detailAccount).label }}</Badge>
-          <Badge v-if="detailAccount.platform !== 'antigravity'" :variant="detailAccount.v3_scheduling ? 'default' : 'secondary'" class="account-score">{{ activeSchedulingScore(detailAccount) }}</Badge>
+          <Badge :variant="detailAccount.v3_scheduling ? 'default' : 'secondary'" class="account-score"
+            :class="{ 'account-score-inline-groups': agyGroupScores(detailAccount).length > 0 }">
+            <template v-if="agyGroupScores(detailAccount).length">
+              <span v-for="item in agyGroupScores(detailAccount)" :key="item.key" class="account-score-group-row">
+                <span class="account-score-group-name">{{ item.shortLabel }}</span><strong>{{ item.scoreText }}</strong>
+              </span>
+            </template>
+            <template v-else>{{ activeSchedulingScore(detailAccount) }}</template>
+          </Badge>
         </div>
         <ExecutionNodeBadge :node="accountNode(detailAccount)" :status="nodeStatus(detailAccount)" :attention="nodeAttention(detailAccount)" /></div>
         <section v-if="detailAccount.platform !== 'antigravity'" class="account-usage-windows"><header><span>用量</span><small>{{ detailAccount.usage_fetched_at ? new Date(detailAccount.usage_fetched_at).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}) + ' 更新' : '未刷新' }}</small></header>
@@ -1948,12 +1976,22 @@ async function copyText(text: string) {
             </template>
             <Checkbox v-model="form.agy_gif_frames_enabled" class="account-check"><strong>GIF 抽帧兼容</strong><small>开启后每张 GIF 最多抽取 8 帧 PNG。</small></Checkbox>
             <Checkbox v-model="form.agy_disable_safety_filtering" class="account-check"><strong>使用 AGY 原生安全开关</strong><small>启用 disableSafetyFiltering，由 AGY 生成安全字段。客户端逐类阈值在关闭时应用。</small></Checkbox>
-            <div class="account-edit-grid three"><NumberInput v-model="numberDrafts.concurrency" label="并发上限" :min="1" required /><NumberInput v-model="numberDrafts.rpm_limit" label="RPM 上限" :min="0" required /><NumberInput v-model="numberDrafts.priority" label="调度优先级" :min="1" required /></div>
             <div v-if="editing" class="account-form-actions">
               <Button type="button" size="sm" variant="outline" @click="openOAuthFlow(editing)">重新授权</Button>
               <Button v-if="editing.credential_state && editing.credential_state.phase !== 'ready'" type="button" size="sm" variant="outline" @click="recoverAgy(editing.id)">核对原凭据操作</Button>
             </div>
             <details class="account-advanced" :open="!editing"><summary>OAuth 凭据<ChevronRight :size="14" /></summary><p class="form-help">新账号需要有效的原生 OAuth 凭据。编辑时留空保持当前值。</p><div class="account-edit-grid"><label class="approved-field"><span>Access Token</span><Input v-model="form.access_token" type="password" autocomplete="new-password" :required="!editing" /></label><label class="approved-field"><span>Refresh Token</span><Input v-model="form.refresh_token" type="password" autocomplete="new-password" :required="!editing" /></label></div><label class="approved-field"><span>过期时间（毫秒时间戳）</span><Input v-model="form.expires_at" inputmode="numeric" :required="!editing" /></label></details>
+          </section>
+          <section v-if="isAgyForm" class="account-form-section">
+            <h3>容量与优先级</h3>
+            <div class="account-edit-grid three"><NumberInput v-model="numberDrafts.concurrency" label="并发上限" :min="1" required /><NumberInput v-model="numberDrafts.rpm_limit" label="RPM 上限" :min="0" required /><NumberInput v-model="numberDrafts.priority" label="调度优先级" :min="1" required /></div>
+            <template v-if="editing">
+              <div class="account-edit-grid">
+                <NumberInput v-model="numberDrafts.five_hour_usage_limit_percent" label="5 小时用量上限（%）" :min="0" :max="100" required />
+                <NumberInput v-model="numberDrafts.seven_day_usage_limit_percent" label="7 天用量上限（%）" :min="0" :max="100" required />
+              </div>
+              <p class="form-help">用量上限填 0 表示不限。达到上限的模型组暂停接收新消息，窗口重置后恢复。</p>
+            </template>
           </section>
         </div>
       </form>

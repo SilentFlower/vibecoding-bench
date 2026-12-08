@@ -6,8 +6,10 @@ use serde_json::Value;
 use sqlx::{AnyPool, Row};
 
 use crate::error::AppError;
-use crate::model::account::Account;
-use crate::model::request_usage::{RequestUsage, WindowUsage};
+use crate::model::account::{Account, AgyGroupWindowReading, AgyQuotaGroup};
+use crate::model::request_usage::{
+    AgyGroupRequestUsage, AgyGroupWindowSet, RequestUsage, WindowUsage,
+};
 use crate::service::usage::MessageUsage;
 use crate::service::usage_pricing::{cache_write_tokens, price_version};
 
@@ -139,10 +141,101 @@ impl UsageStore {
         accounts: &[Account],
         now: DateTime<Utc>,
     ) -> Result<HashMap<i64, RequestUsage>, AppError> {
-        let mut result = HashMap::new();
-        if accounts.is_empty() {
-            return Ok(result);
+        let cc_accounts = accounts.iter().filter(|account| account.is_claude_code());
+        let bounds: Vec<_> = cc_accounts
+            .clone()
+            .map(|account| AccountWindowBounds {
+                account_id: account.id,
+                group: None,
+                five_hour: cc_window_bounds(
+                    &account.usage_data,
+                    "five_hour",
+                    Duration::hours(5),
+                    now,
+                ),
+                seven_day: cc_window_bounds(
+                    &account.usage_data,
+                    "seven_day",
+                    Duration::days(7),
+                    now,
+                ),
+            })
+            .collect();
+        if bounds.is_empty() {
+            return Ok(HashMap::new());
         }
+        let (recorded_since, windows) = self.aggregate_windows(&bounds, now).await?;
+        Ok(cc_accounts
+            .zip(windows)
+            .map(|(account, [five_hour, seven_day])| {
+                (
+                    account.id,
+                    RequestUsage {
+                        recorded_since,
+                        five_hour,
+                        seven_day,
+                    },
+                )
+            })
+            .collect())
+    }
+
+    /// 批量汇总反重力账号各模型组的网关用量。
+    /// @param accounts 当前页账号及其原生额度观察。
+    /// @param now 本次查询统一使用的 UTC 时间。
+    /// @return 按反重力账号 ID 索引的双组统计。
+    pub async fn agy_summaries(
+        &self,
+        accounts: &[Account],
+        now: DateTime<Utc>,
+    ) -> Result<HashMap<i64, AgyGroupRequestUsage>, AppError> {
+        let agy_accounts = accounts.iter().filter(|account| account.is_antigravity());
+        let bounds: Vec<_> = agy_accounts
+            .clone()
+            .flat_map(|account| {
+                [AgyQuotaGroup::Gemini, AgyQuotaGroup::ClaudeGpt].map(|group| {
+                    let windows = account.agy_group_windows(group, now.timestamp_millis());
+                    AccountWindowBounds {
+                        account_id: account.id,
+                        group: Some(group),
+                        five_hour: agy_window_bounds(windows.five_hour, Duration::hours(5), now),
+                        seven_day: agy_window_bounds(windows.weekly, Duration::days(7), now),
+                    }
+                })
+            })
+            .collect();
+        if bounds.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let (recorded_since, windows) = self.aggregate_windows(&bounds, now).await?;
+        let recorded_since = timestamp(recorded_since);
+        let mut groups = windows
+            .into_iter()
+            .map(|[five_hour, seven_day]| AgyGroupWindowSet {
+                five_hour,
+                seven_day,
+            });
+        let mut result = HashMap::with_capacity(bounds.len() / 2);
+        for account in agy_accounts {
+            let gemini = groups.next().ok_or_else(missing_window)?;
+            let claude_gpt = groups.next().ok_or_else(missing_window)?;
+            result.insert(
+                account.id,
+                AgyGroupRequestUsage {
+                    recorded_since: Some(recorded_since.clone()),
+                    gemini,
+                    claude_gpt,
+                },
+            );
+        }
+        Ok(result)
+    }
+
+    async fn aggregate_windows(
+        &self,
+        bounds: &[AccountWindowBounds],
+        now: DateTime<Utc>,
+    ) -> Result<(DateTime<Utc>, Vec<[WindowUsage; 2]>), AppError> {
         let recorded_since: String =
             sqlx::query_scalar("SELECT recorded_since FROM usage_stats_meta WHERE id=1")
                 .fetch_one(&self.pool)
@@ -153,24 +246,11 @@ impl UsageStore {
             .with_timezone(&Utc);
         let coverage_since = recorded_since.max(self.coverage_started_at);
         let gap_ms = self.last_gap_ms.load(Ordering::Relaxed);
-        let mut bounds = Vec::with_capacity(accounts.len() * 2);
-        for account in accounts {
-            bounds.push((
-                account.id,
-                "five_hour",
-                window_bounds(&account.usage_data, "five_hour", Duration::hours(5), now),
-            ));
-            bounds.push((
-                account.id,
-                "seven_day",
-                window_bounds(&account.usage_data, "seven_day", Duration::days(7), now),
-            ));
-        }
-        let placeholders: Vec<_> = (0..bounds.len())
-            .map(|n| {
-                let n = n * 4;
+        let placeholders: Vec<_> = (0..bounds.len() * 2)
+            .map(|index| {
+                let n = index * 4;
                 format!(
-                    "(CAST(${} AS BIGINT),${},${},${})",
+                    "({index},CAST(${} AS BIGINT),CAST(${} AS TEXT),${},${})",
                     n + 1,
                     n + 2,
                     n + 3,
@@ -180,28 +260,37 @@ impl UsageStore {
             .collect();
         // 在数据库内聚合，分页轮询不把整周原始记录拉回进程，也不逐账号查询。
         // SQLite 的 SQLx Any 会按 32 位解码整数聚合结果，改用文本传回完整精度。
-        let sql = format!("WITH windows(account_id,kind,starts_at,ends_at) AS (VALUES {})
-            SELECT w.account_id,w.kind,COUNT(r.record_id) AS requests,
+        // 组键为空时为 CC 的账号整体窗口。反重力只汇总同组目录型号。
+        let sql = format!("WITH windows(window_index,account_id,model_group,starts_at,ends_at) AS (VALUES {})
+            SELECT w.window_index,COUNT(r.record_id) AS requests,
                 CAST(COALESCE(SUM(r.input_tokens+r.output_tokens+r.cache_read_tokens+r.cache_write_tokens),0) AS TEXT) AS tokens,
                 COALESCE(SUM(r.cost_usd),CAST(0 AS DOUBLE PRECISION)) AS cost,
                 CAST(SUM(CASE WHEN r.record_id IS NOT NULL AND r.cost_usd IS NULL THEN 1 ELSE 0 END) AS BIGINT) AS unpriced,
                 CAST(COALESCE(SUM(r.partial),0) AS BIGINT) AS partial
             FROM windows w LEFT JOIN usage_records r ON r.account_id=w.account_id
                 AND r.started_at>=w.starts_at AND r.started_at<w.ends_at
-            GROUP BY w.account_id,w.kind", placeholders.join(","));
+                AND (w.model_group='' OR w.model_group=CASE
+                    WHEN LOWER(r.model) LIKE 'gemini-%' THEN 'gemini'
+                    WHEN LOWER(r.model) LIKE 'claude-%' OR LOWER(r.model) LIKE 'gpt-%' THEN 'claude_gpt'
+                    ELSE '' END)
+            GROUP BY w.window_index ORDER BY w.window_index", placeholders.join(","));
         let mut query = sqlx::query(&sql);
-        for (id, kind, bound) in &bounds {
-            query = query
-                .bind(*id)
-                .bind(*kind)
-                .bind(timestamp(bound.starts_at))
-                .bind(timestamp(bound.ends_at.min(now)));
+        for entry in bounds {
+            for bound in [&entry.five_hour, &entry.seven_day] {
+                query = query
+                    .bind(entry.account_id)
+                    .bind(entry.group.map_or("", AgyQuotaGroup::as_str))
+                    .bind(timestamp(bound.starts_at))
+                    .bind(timestamp(bound.ends_at.min(now)));
+            }
         }
-        let rows = query.fetch_all(&self.pool).await.map_err(storage_error)?;
-        let mut windows = HashMap::new();
-        for row in rows {
-            let id: i64 = row.try_get("account_id").map_err(storage_error)?;
-            let kind: String = row.try_get("kind").map_err(storage_error)?;
+        let mut rows = query
+            .fetch_all(&self.pool)
+            .await
+            .map_err(storage_error)?
+            .into_iter();
+        let mut next_window = |bound: &WindowBounds| {
+            let row = rows.next().ok_or_else(missing_window)?;
             let requests: i64 = row.try_get("requests").map_err(storage_error)?;
             let tokens: i64 = row
                 .try_get::<String, _>("tokens")
@@ -211,21 +300,6 @@ impl UsageStore {
             let cost_usd: f64 = row.try_get("cost").map_err(storage_error)?;
             let unpriced_requests: i64 = row.try_get("unpriced").map_err(storage_error)?;
             let partial_requests: i64 = row.try_get("partial").map_err(storage_error)?;
-            windows.insert(
-                (id, kind),
-                (
-                    requests,
-                    tokens,
-                    cost_usd,
-                    unpriced_requests,
-                    partial_requests,
-                ),
-            );
-        }
-        for (id, kind, bound) in bounds {
-            let (requests, tokens, cost_usd, unpriced_requests, partial_requests) = windows
-                .remove(&(id, kind.into()))
-                .ok_or_else(|| AppError::Internal("窗口统计结果缺失".into()))?;
             if !cost_usd.is_finite() {
                 return Err(AppError::Internal("窗口费用超出范围".into()));
             }
@@ -239,7 +313,7 @@ impl UsageStore {
                 .filter(|pct| *pct > 0.0 && cost_usd > 0.0)
                 .map(|pct| cost_usd * 100.0 / pct)
                 .filter(|cost| cost.is_finite());
-            let window = WindowUsage {
+            Ok(WindowUsage {
                 requests,
                 tokens,
                 cost_usd,
@@ -250,20 +324,27 @@ impl UsageStore {
                 basis: bound.basis,
                 coverage_complete,
                 estimated_total_cost_usd,
-            };
-            let item = result.entry(id).or_insert_with(|| RequestUsage {
-                recorded_since,
-                five_hour: window.clone(),
-                seven_day: window.clone(),
-            });
-            if kind == "five_hour" {
-                item.five_hour = window;
-            } else {
-                item.seven_day = window;
-            }
-        }
-        Ok(result)
+            })
+        };
+        let windows = bounds
+            .iter()
+            .map(|entry| {
+                Ok([
+                    next_window(&entry.five_hour)?,
+                    next_window(&entry.seven_day)?,
+                ])
+            })
+            .collect::<Result<Vec<_>, AppError>>()?;
+        Ok((recorded_since, windows))
     }
+}
+
+/// 同一账号及模型范围下的两个查询窗口。
+struct AccountWindowBounds {
+    account_id: i64,
+    group: Option<AgyQuotaGroup>,
+    five_hour: WindowBounds,
+    seven_day: WindowBounds,
 }
 
 /// 后端选定的窗口范围及可用于外推的官方占用率。
@@ -274,20 +355,47 @@ struct WindowBounds {
     utilization: Option<f64>,
 }
 
-fn window_bounds(data: &Value, key: &str, duration: Duration, now: DateTime<Utc>) -> WindowBounds {
+fn cc_window_bounds(
+    data: &Value,
+    key: &str,
+    duration: Duration,
+    now: DateTime<Utc>,
+) -> WindowBounds {
     let window = &data[key];
     let reset = window["resets_at"]
         .as_str()
         .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
         .map(|value| value.with_timezone(&Utc));
+    let utilization = window["utilization"]
+        .as_f64()
+        .filter(|pct| pct.is_finite() && *pct >= 0.0);
+    window_bounds(reset, utilization, duration, now)
+}
+
+fn agy_window_bounds(
+    window: Option<AgyGroupWindowReading>,
+    duration: Duration,
+    now: DateTime<Utc>,
+) -> WindowBounds {
+    let reset = window.and_then(|value| value.reset_at);
+    let utilization = window
+        .and_then(|value| value.effective_remaining_fraction())
+        .map(|remaining| (1.0 - remaining) * 100.0);
+    window_bounds(reset, utilization, duration, now)
+}
+
+fn window_bounds(
+    reset: Option<DateTime<Utc>>,
+    utilization: Option<f64>,
+    duration: Duration,
+    now: DateTime<Utc>,
+) -> WindowBounds {
     if let Some(reset) = reset.filter(|reset| *reset > now && *reset <= now + duration) {
         WindowBounds {
             starts_at: reset - duration,
             ends_at: reset,
             basis: "quota",
-            utilization: window["utilization"]
-                .as_f64()
-                .filter(|pct| pct.is_finite() && *pct >= 0.0),
+            utilization,
         }
     } else {
         WindowBounds {
@@ -297,6 +405,10 @@ fn window_bounds(data: &Value, key: &str, duration: Duration, now: DateTime<Utc>
             utilization: None,
         }
     }
+}
+
+fn missing_window() -> AppError {
+    AppError::Internal("窗口统计结果缺失".into())
 }
 
 fn timestamp(value: DateTime<Utc>) -> String {
@@ -463,6 +575,154 @@ mod tests {
             .unwrap();
         assert_eq!(stats.five_hour.tokens, 1_200_000_140);
         assert_eq!(stats.seven_day.tokens, 2_400_000_280);
+    }
+
+    #[tokio::test]
+    async fn agy_summaries_keep_independent_model_group_windows_after_restart() {
+        let (pool, store, mut account) = fixture().await;
+        let now = Utc::now();
+        let mut cc = account.clone();
+        cc.id += 1;
+        account.platform = "antigravity".into();
+        account.usage_data = json!({"platform_quota":{"groups":{
+            "observed_at_ms": now.timestamp_millis(),
+            "items": [
+                {"name":"Gemini Models","windows":[
+                    {"id":"gemini-5h","period":"5h","remaining_fraction":0.5,
+                     "reset_at":timestamp(now+Duration::hours(1))},
+                    {"id":"gemini-weekly","period":"weekly","remaining_fraction":0.75,
+                     "reset_at":timestamp(now+Duration::days(1))}
+                ]},
+                {"name":"Claude and GPT models","windows":[
+                    {"id":"3p-5h","period":"5h","remaining_fraction":0.25,
+                     "reset_at":timestamp(now+Duration::hours(4))},
+                    {"id":"3p-weekly","period":"weekly","remaining_fraction":0.25,
+                     "reset_at":timestamp(now-Duration::seconds(1))}
+                ]}
+            ]
+        }}});
+        for (model, elapsed, cost, tokens) in [
+            (
+                "gemini-4-neon",
+                Duration::hours(2),
+                Some(2.0),
+                1_200_000_000,
+            ),
+            (
+                "GEMINI-4-NEON-XHIGH",
+                Duration::days(3),
+                Some(1.0),
+                1_200_000_000,
+            ),
+            ("gemini-5-unknown", Duration::hours(5), None, 17),
+            ("claude-sonnet-5-5", Duration::hours(2), Some(3.0), 29),
+            ("gpt-future", Duration::minutes(30), None, 31),
+            ("gemini-4-argon", -Duration::minutes(10), Some(9.0), 53),
+            ("another-model", Duration::minutes(30), Some(100.0), 61),
+        ] {
+            let mut item = record(account.id, now - elapsed, cost, cost.is_none());
+            item.model = model.into();
+            item.usage = MessageUsage {
+                input_tokens: tokens,
+                ..Default::default()
+            };
+            store.record(&item).await.unwrap();
+        }
+        let mut stats = store
+            .agy_summaries(&[account.clone(), cc], now)
+            .await
+            .unwrap();
+        assert_eq!(stats.len(), 1);
+        let summary = stats.remove(&account.id).unwrap();
+        assert!(summary.recorded_since.is_some());
+        assert_eq!(summary.gemini.five_hour.requests, 1);
+        assert_eq!(summary.gemini.five_hour.tokens, 1_200_000_000);
+        assert_eq!(summary.gemini.five_hour.estimated_total_cost_usd, Some(4.0));
+        assert_eq!(summary.gemini.seven_day.requests, 3);
+        assert_eq!(summary.gemini.seven_day.tokens, 2_400_000_017);
+        assert_eq!(summary.gemini.seven_day.unpriced_requests, 1);
+        assert_eq!(
+            summary.gemini.seven_day.estimated_total_cost_usd,
+            Some(12.0)
+        );
+        assert_eq!(summary.claude_gpt.five_hour.requests, 1);
+        assert_eq!(summary.claude_gpt.five_hour.unpriced_requests, 1);
+        assert_eq!(summary.claude_gpt.five_hour.partial_requests, 1);
+        assert_eq!(summary.claude_gpt.five_hour.estimated_total_cost_usd, None);
+        assert_eq!(summary.claude_gpt.seven_day.basis, "rolling");
+        assert_eq!(summary.claude_gpt.seven_day.requests, 2);
+        assert_eq!(summary.claude_gpt.seven_day.cost_usd, 3.0);
+        assert_eq!(summary.claude_gpt.seven_day.estimated_total_cost_usd, None);
+
+        let groups = &mut account.usage_data["platform_quota"]["groups"];
+        let new_now = now + Duration::hours(1) + Duration::minutes(15);
+        groups["observed_at_ms"] = json!(new_now.timestamp_millis());
+        groups["items"][0]["windows"][0]["reset_at"] = json!(timestamp(now + Duration::hours(6)));
+        groups["items"][1]["windows"][1]["reset_at"] = Value::Null;
+        drop(store);
+        let restarted = UsageStore::new(pool);
+        let stats = restarted
+            .agy_summaries(&[account.clone()], new_now)
+            .await
+            .unwrap()
+            .remove(&account.id)
+            .unwrap();
+        assert_eq!(stats.recorded_since, summary.recorded_since);
+        assert_eq!(stats.gemini.five_hour.basis, "quota");
+        assert_eq!(stats.gemini.five_hour.requests, 0);
+        assert_eq!(stats.gemini.seven_day.requests, 4);
+        assert_eq!(stats.claude_gpt.five_hour.requests, 1);
+        assert_eq!(stats.claude_gpt.seven_day.basis, "rolling");
+        assert_eq!(stats.claude_gpt.seven_day.tokens, 60);
+        assert_eq!(stats.claude_gpt.seven_day.estimated_total_cost_usd, None);
+    }
+
+    #[tokio::test]
+    async fn agy_windows_prefer_bucket_ids_and_validate_legacy_group_observations() {
+        let (_, _, mut account) = fixture().await;
+        let now_ms = Utc::now().timestamp_millis();
+        account.platform = "antigravity".into();
+        account.usage_data = json!({"platform_quota":{"groups":{
+            "observed_at_ms":now_ms,
+            "items":[
+                {"name":"Gemini Models","windows":[
+                    {"id":"legacy-5h","period":"5h","remaining_fraction":0.4},
+                    {"id":"legacy-week","period":"weekly","remaining_fraction":1.2,
+                     "remaining_amount":0,"reset_at":"invalid"},
+                    {"id":"3p-5h","period":"5h","remaining_fraction":0.25}
+                ]},
+                {"name":"重命名的组","windows":[
+                    {"id":"gemini-5h","period":"5h","remaining_fraction":0.75}
+                ]}
+            ]
+        }}});
+        assert_eq!(
+            AgyQuotaGroup::for_model("Gemini-4-neon"),
+            Some(AgyQuotaGroup::Gemini)
+        );
+        assert_eq!(
+            AgyQuotaGroup::for_model("GPT-6.2-sol"),
+            Some(AgyQuotaGroup::ClaudeGpt)
+        );
+        assert_eq!(
+            AgyQuotaGroup::for_model("claude-fable-5-2"),
+            Some(AgyQuotaGroup::ClaudeGpt)
+        );
+        assert_eq!(AgyQuotaGroup::for_model("unknown"), None);
+        let gemini = account.agy_group_windows(AgyQuotaGroup::Gemini, now_ms);
+        assert_eq!(gemini.five_hour.unwrap().remaining_fraction, Some(0.75));
+        let weekly = gemini.weekly.unwrap();
+        assert_eq!(weekly.remaining_fraction, None);
+        assert_eq!(weekly.remaining_amount, Some(0));
+        assert_eq!(weekly.reset_at, None);
+        let claude = account.agy_group_windows(AgyQuotaGroup::ClaudeGpt, now_ms);
+        assert_eq!(claude.five_hour.unwrap().remaining_fraction, Some(0.25));
+        assert!(claude.weekly.is_none());
+        for invalid in [Value::Null, json!(0), json!(now_ms + 1)] {
+            account.usage_data["platform_quota"]["groups"]["observed_at_ms"] = invalid;
+            let window = account.agy_group_windows(AgyQuotaGroup::Gemini, now_ms);
+            assert!(window.five_hour.is_none() && window.weekly.is_none());
+        }
     }
 
     #[tokio::test]

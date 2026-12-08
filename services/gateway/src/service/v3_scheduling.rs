@@ -10,7 +10,7 @@ use tokio::time::{Instant, sleep, timeout, timeout_at};
 use uuid::Uuid;
 
 use crate::error::AppError;
-use crate::model::account::{Account, UsageQuotaState};
+use crate::model::account::{Account, AgyQuotaGroup, UsageQuotaState};
 use crate::model::request_diagnostics::DiagnosticParameters;
 use crate::service::account::DEFAULT_REQUEST_SLOT_UNITS;
 use crate::service::diagnostics;
@@ -39,15 +39,6 @@ pub struct SchedulingConfig {
 }
 
 impl SchedulingConfig {
-    /// 反重力使用独立额度观测，额度及重置偏好暂时不参与选号。@param account 候选账号。@return 实际生效的配置。
-    pub(crate) fn for_account(mut self, account: &Account) -> Self {
-        if account.is_antigravity() {
-            self.weights[1] = 0.0;
-            self.reset_weight = 0.0;
-        }
-        self
-    }
-
     /// 从完整字符串设置解析一个原子快照。
     /// @param values 已合并本次更新的完整设置。
     /// @return 合法配置；非法值在持久化前拒绝。
@@ -125,32 +116,44 @@ impl SchedulingConfig {
         }
     }
 
-    fn reset_factor(&self, account: &Account, now: i64) -> f64 {
+    fn reset_factor_for_group(
+        &self,
+        account: &Account,
+        group: Option<AgyQuotaGroup>,
+        now: i64,
+    ) -> f64 {
         if self.effective_reset_weight() == 0.0 {
             return 0.0;
         }
-        let windows = [("five_hour", 18000.0), ("seven_day", 604800.0)];
+        let resets = if account.is_antigravity() {
+            let Some(group) = group else { return 0.0 };
+            let windows = account.agy_group_windows(group, now);
+            [windows.five_hour, windows.weekly].map(|window| {
+                let reading = window?;
+                reading.effective_remaining_fraction()?;
+                reading.reset_at.map(|reset| reset.timestamp_millis())
+            })
+        } else {
+            ["five_hour", "seven_day"].map(|name| {
+                let window = account.usage_data.get(name)?;
+                window
+                    .get("utilization")
+                    .and_then(Value::as_f64)
+                    .filter(|value| value.is_finite() && *value >= 0.0)?;
+                window
+                    .get("resets_at")
+                    .and_then(Value::as_str)
+                    .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+                    .map(|reset| reset.timestamp_millis())
+            })
+        };
         let mut score = 0.0;
-        for ((name, period), weight) in windows.into_iter().zip(self.reset_window_weights) {
-            let Some(window) = account.usage_data.get(name) else {
-                continue;
-            };
-            if !window
-                .get("utilization")
-                .and_then(Value::as_f64)
-                .is_some_and(|value| value.is_finite() && value >= 0.0)
-            {
-                continue;
-            }
-            let Some(reset) = window
-                .get("resets_at")
-                .and_then(Value::as_str)
-                .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-            else {
-                continue;
-            };
-            let remaining = reset.timestamp_millis().saturating_sub(now);
-            if remaining > 0 {
+        for ((reset, period), weight) in resets
+            .into_iter()
+            .zip([18_000.0, 604_800.0])
+            .zip(self.reset_window_weights)
+        {
+            if let Some(remaining) = reset.map(|at| at.saturating_sub(now)).filter(|ms| *ms > 0) {
                 let half = period / 7.0;
                 score += weight * half / (half + remaining as f64 / 1000.0);
             }
@@ -168,6 +171,7 @@ impl Default for SchedulingConfig {
 }
 
 /// 新会话候选的硬资格和瞬时容量快照。
+#[derive(Clone)]
 pub struct SchedulingCandidate {
     pub account: Account,
     pub active_units: i64,
@@ -202,6 +206,23 @@ pub struct CapacityView {
     pub earliest_submit_at_ms: i64,
 }
 
+/// 反重力模型组的共享额度、调度因素与准入状态。
+#[derive(Serialize)]
+pub struct SchedulingGroupSummary {
+    pub label: &'static str,
+    pub factors: SmartFactors,
+    pub capacity: CapacityView,
+    pub quota_exhausted: bool,
+    pub usage_limit_reached: bool,
+}
+
+/// 反重力账号的两个独立调度摘要。
+#[derive(Serialize)]
+pub struct SchedulingGroupSummaries {
+    pub gemini: SchedulingGroupSummary,
+    pub claude_gpt: SchedulingGroupSummary,
+}
+
 /// 单个账号的管理摘要；旧评分字段保持独立。
 #[derive(Serialize)]
 pub struct SchedulingAccountSummary {
@@ -217,6 +238,8 @@ pub struct SchedulingAccountSummary {
     pub submissions_last_60s: u64,
     pub history_available_from_ms: i64,
     pub history_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub groups: Option<SchedulingGroupSummaries>,
 }
 
 /// 请求阶段的独立计数；不能当作会话数或已占槽位数。
@@ -407,6 +430,7 @@ struct RequestLease {
     key: Option<String>,
     config: SchedulingConfig,
     latency_class: LatencyClass,
+    quota_group: Option<AgyQuotaGroup>,
     deadline: Instant,
     binding: Mutex<Option<SessionBinding>>,
     attempt_started: Mutex<Option<Instant>>,
@@ -505,6 +529,18 @@ impl V3Scheduler {
         key: Option<&str>,
         parameters: &DiagnosticParameters,
     ) -> SchedulingRequest {
+        self.begin_with_quota_group(key, parameters, None)
+    }
+
+    /// 为已解析目录模型冻结额度组。
+    /// @param key 已隔离的会话键。@param parameters 实际模型参数。@param quota_group 模型组。
+    /// @return 本轮使用的请求租约。
+    pub(super) fn begin_with_quota_group(
+        self: &Arc<Self>,
+        key: Option<&str>,
+        parameters: &DiagnosticParameters,
+        quota_group: Option<AgyQuotaGroup>,
+    ) -> SchedulingRequest {
         let config = self.config();
         let key = key.map(str::to_owned);
         let id = diagnostics::current_request_id().unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -529,6 +565,7 @@ impl V3Scheduler {
             deadline: Instant::now() + Duration::from_secs(config.wait_seconds),
             config,
             latency_class: LatencyClass::from(parameters),
+            quota_group,
             binding: Mutex::new(None),
             attempt_started: Mutex::new(None),
         }))
@@ -656,6 +693,26 @@ impl V3Scheduler {
         self.factors_for_class(candidate, config, now_ms, None)
     }
 
+    /// 计算管理摘要指定模型组的因素，沿用真实选号的额度及重置公式。
+    /// @param candidate 账号容量快照。@param config 当前设置。@param now_ms 当前 UTC 毫秒。
+    /// @param group 反重力额度组。@return 使用账号级延迟汇总的评分。
+    pub fn factors_for_group(
+        &self,
+        candidate: &SchedulingCandidate,
+        config: &SchedulingConfig,
+        now_ms: i64,
+        group: AgyQuotaGroup,
+    ) -> SmartFactors {
+        self.factors_for_units(
+            candidate,
+            config,
+            now_ms,
+            None,
+            DEFAULT_REQUEST_SLOT_UNITS,
+            Some(group),
+        )
+    }
+
     fn factors_for_class(
         &self,
         candidate: &SchedulingCandidate,
@@ -663,7 +720,14 @@ impl V3Scheduler {
         now_ms: i64,
         class: Option<&LatencyClass>,
     ) -> SmartFactors {
-        self.factors_for_units(candidate, config, now_ms, class, DEFAULT_REQUEST_SLOT_UNITS)
+        self.factors_for_units(
+            candidate,
+            config,
+            now_ms,
+            class,
+            DEFAULT_REQUEST_SLOT_UNITS,
+            None,
+        )
     }
 
     fn factors_for_units(
@@ -673,13 +737,13 @@ impl V3Scheduler {
         now_ms: i64,
         class: Option<&LatencyClass>,
         slot_units: u32,
+        quota_group: Option<AgyQuotaGroup>,
     ) -> SmartFactors {
-        let config = &config.clone().for_account(&candidate.account);
         let pressure = (candidate.active_units + candidate.queued_units).max(0) as f64
             / candidate.max_units.max(1) as f64;
         let wait = (candidate.next_send_ms - now_ms).max(0) as f64;
         let load = 1.0 / (1.0 + pressure + wait / 1000.0);
-        let quota_observation = candidate.account.usage_quota(now_ms);
+        let quota_observation = candidate.account.usage_quota_for_group(quota_group, now_ms);
         let quota = quota_observation.remaining;
         let state = self.runtime();
         let feedback = state.feedback.get(&candidate.account.id);
@@ -711,7 +775,7 @@ impl V3Scheduler {
             .map(|ms| 1.0 / (1.0 + ms / 10000.0))
             .unwrap_or(1.0);
         let values = [load, quota, health, latency];
-        let reset = config.reset_factor(&candidate.account, now_ms);
+        let reset = config.reset_factor_for_group(&candidate.account, quota_group, now_ms);
         let base_weight = config.weights.iter().sum::<f64>() + config.effective_reset_weight();
         let weighted = values
             .iter()
@@ -866,6 +930,7 @@ impl V3Scheduler {
                     now,
                     Some(&request.0.latency_class),
                     slot_units,
+                    request.0.quota_group,
                 );
                 let score = if immediate {
                     factors.score
@@ -933,6 +998,21 @@ impl V3Scheduler {
                 .cloned()
                 .collect(),
         }
+    }
+
+    /// 从真实提交计点构成旧管理接口的自然分钟计数。
+    /// @param account_id 目标账号。@param minute UTC 时间戳整除 60。
+    /// @return 本分钟提交数，仅用于展示。
+    pub(super) fn submissions_in_minute(&self, account_id: i64, minute: i64) -> i64 {
+        let state = self.runtime();
+        state
+            .buckets
+            .get(&account_id)
+            .into_iter()
+            .flatten()
+            .filter(|(second, _)| *second / 60 == minute)
+            .map(|(_, count)| *count as i64)
+            .sum()
     }
 
     /// 返回当前账号中有活动请求的已绑定会话 key。
@@ -1114,24 +1194,6 @@ impl SchedulingRequest {
             state.phase = phase;
             state.phase_since_ms = now_ms();
         }
-    }
-
-    /// 反重力准备成功后认领既有或首次绑定，沿原链路另行处理 RPM。
-    /// @param account_id 已通过资格及发送器准备的账号。@return 绑定成功或冲突。
-    pub(super) async fn claim_binding(&self, account_id: i64) -> Result<(), AppError> {
-        let Some(key) = self.key() else {
-            return Ok(());
-        };
-        let expected = self.expected_binding();
-        let binding = self
-            .0
-            .scheduler
-            .store
-            .claim_binding(account_id, key, expected.as_ref())
-            .await?
-            .ok_or(AppError::SchedulingConflict)?;
-        self.record_binding(account_id, Some(binding));
-        Ok(())
     }
 
     fn expected_binding(&self) -> Option<SessionBinding> {
@@ -1414,9 +1476,9 @@ mod tests {
         }
     }
 
-    /// 反重力同档位遵守人工优先级，实际评分与任何额度窗口无关。@return 无。
+    /// 反重力保留人工优先级，聚合评分忽略 CC 顶层窗口。@return 无。
     #[tokio::test]
-    async fn antigravity_priority_and_score_ignore_quota() {
+    async fn antigravity_priority_and_neutral_summary_ignore_cc_windows() {
         let scheduler = scheduler();
         let config = SchedulingConfig {
             weights: [1.0, 100.0, 1.0, 1.0],
@@ -1464,6 +1526,63 @@ mod tests {
                 .id,
             1
         );
+    }
+
+    /// 同组评分与实际选号共用额度和重置权重，两个模型组可以选中不同账号。
+    #[tokio::test]
+    async fn antigravity_group_quota_and_reset_change_selection_independently() {
+        let scheduler = scheduler();
+        let now = Utc::now();
+        let mut first = candidate(21);
+        let mut second = candidate(22);
+        for (candidate, gemini, third_party, gemini_reset, third_party_reset) in [
+            (&mut first, 0.80, 0.20, 14_400, 300),
+            (&mut second, 0.20, 0.80, 300, 14_400),
+        ] {
+            candidate.account.platform = "antigravity".into();
+            candidate.account.usage_data = json!({"platform_quota":{"groups":{
+                "observed_at_ms": now.timestamp_millis(),
+                "items": [{"windows":[
+                    {"id":"gemini-5h","period":"5h","remaining_fraction":gemini,
+                     "reset_at":now + ChronoDuration::seconds(gemini_reset)},
+                    {"id":"3p-5h","period":"5h","remaining_fraction":third_party,
+                     "reset_at":now + ChronoDuration::seconds(third_party_reset)}
+                ]}]
+            }}});
+        }
+        let mut config = SchedulingConfig {
+            weights: [0.0, 1.0, 0.0, 0.0],
+            reset_window_weights: [1.0, 0.0],
+            ..Default::default()
+        };
+        for (reset_weight, gemini_id, claude_id) in [(0.0, 21, 22), (5.0, 22, 21)] {
+            config.reset_weight = reset_weight;
+            scheduler.apply_config(config.clone());
+            for (group, model, expected) in [
+                (AgyQuotaGroup::Gemini, "gemini-synthetic", gemini_id),
+                (AgyQuotaGroup::ClaudeGpt, "gpt-synthetic", claude_id),
+            ] {
+                let parameters = DiagnosticParameters::from_request(&json!({"model":model}));
+                let request = scheduler.begin_with_quota_group(None, &parameters, Some(group));
+                assert_eq!(
+                    scheduler
+                        .choose(vec![first.clone(), second.clone()], &request, 2)
+                        .unwrap()
+                        .id,
+                    expected,
+                );
+                let a = scheduler.factors_for_group(&first, &config, now.timestamp_millis(), group);
+                let b =
+                    scheduler.factors_for_group(&second, &config, now.timestamp_millis(), group);
+                assert_eq!(a.quota_state, UsageQuotaState::Observed);
+                assert_eq!(if a.score > b.score { 21 } else { 22 }, expected);
+                if reset_weight > 0.0 {
+                    let shorter = if a.reset > b.reset { a.reset } else { b.reset };
+                    let half = 18_000.0 / 7.0;
+                    assert!((shorter - half / (half + 300.0)).abs() < 1e-9);
+                }
+            }
+        }
     }
 
     /// 新权重兼容历史配置，非法值拒绝；仅排队权重也形成有效策略。
@@ -1570,6 +1689,7 @@ mod tests {
             now_ms(),
             Some(&request.0.latency_class),
             2,
+            None,
         );
         assert_eq!(factors.estimated_wait_ms, Some(30000));
         assert_eq!(factors.wait_basis, "sampled");
@@ -1597,6 +1717,7 @@ mod tests {
             now_ms(),
             Some(&other.0.latency_class),
             2,
+            None,
         );
         assert_eq!(unknown.estimated_wait_ms, None);
         assert_eq!(unknown.wait_basis, "pressure");
@@ -1608,7 +1729,8 @@ mod tests {
                     &scheduler.config(),
                     now_ms(),
                     Some(&request.0.latency_class),
-                    2
+                    2,
+                    None,
                 )
                 .estimated_wait_ms,
             Some(30000)

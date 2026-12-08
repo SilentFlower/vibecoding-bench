@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
@@ -43,6 +44,9 @@ class Fixture(BaseHTTPRequestHandler):
     binding_gate = None
     binding_prepared = threading.Event()
     binding_candidates = []
+    submission_times = {}
+    quota_observations = {}
+    quota_checks = []
 
     def log_message(self,*args):
         """避免把查询密钥和私有正文打印到测试日志。@param args HTTP日志参数。@return 无。"""
@@ -82,13 +86,28 @@ class Fixture(BaseHTTPRequestHandler):
             Fixture.refreshes+=1
             self.send_response(200);self.send_header('content-type','application/json');self.end_headers()
             self.wfile.write(json.dumps({'email_address':'synthetic@example.test','document':document}).encode());return
+        if self.path == '/internal/v3/agy-auth/verify':
+            require(self.headers.get('Authorization') == 'Bearer ' + SECRET, '额度查询证明错误')
+            value = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            email = value['document']['id_token_email']
+            Fixture.quota_checks.append(email)
+            observation = Fixture.quota_observations.get(email)
+            if observation is None:
+                self.send_response(503)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header('content-type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps({'email_address':email, **observation}).encode())
+            return
         if self.path=='/internal/agy/cancel':
             require(self.headers.get('Authorization')=='Bearer '+SECRET,'取消证明错误')
             value=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             source=next((item for item in Fixture.calls if item['request']['request_id']==value['request_id']
                          and item['api_token_id']==value['api_token_id']),None)
             require(source is not None,'取消缺少原尝试')
-            if source['body']['contents'][0]['parts'][0].get('text')=='cancel-stream':
+            if source['body']['contents'][0]['parts'][0].get('text') in ('cancel-stream', 'usage-ledger-cancel'):
                 Fixture.cancelled.set()
             if source['body']['contents'][0]['parts'][0].get('text') == 'visible-stop-tool':
                 Fixture.stopped_tool.set()
@@ -103,12 +122,13 @@ class Fixture(BaseHTTPRequestHandler):
             self.send_response(200);self.send_header('content-type','application/json');self.end_headers()
             self.wfile.write(json.dumps({'finished':True,'request_id':value['request']['request_id'],'previous_request_id':value['previous_request_id']}).encode())
             return
-        require(self.path=='/internal/agy/generate','请求偏离合成发送器')
+        require(self.path in ('/internal/agy/generate', '/internal/agy/search'), '请求偏离合成发送器')
         require(self.headers.get('Authorization')=='Bearer '+SECRET,'内部证明错误')
         value=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         require('refresh_token' not in value['credential_snapshot'],'业务副本包含RT')
         account=value['request']['account_id'];environment=ENVIRONMENT if account==1 else 'b'*32
         require(account in [1,2] and value['request']['environment_id']==environment,'私有归属错误')
+        Fixture.submission_times[value['request']['request_id']] = time.monotonic()
         Fixture.calls.append(copy.deepcopy(value))
         if self.headers.get('x-v3-agy-messages-history') == '1':
             Fixture.messages_history_attempts.add(value['request']['request_id'])
@@ -117,6 +137,13 @@ class Fixture(BaseHTTPRequestHandler):
             event={'protocol':'agy-account-supervisor','schema_version':1,'type':kind,'request_id':request,
                 'account_id':account,'environment_id':environment,'environment_generation':1,**fields}
             self.wfile.write((json.dumps(event)+'\n').encode());self.wfile.flush()
+        if self.path == '/internal/agy/search':
+            self.send_response(200)
+            self.send_header('content-type', 'application/x-ndjson')
+            self.end_headers()
+            emit('search_result', result={'sources':[{'url':'https://example.test/fixture','title':'合成来源'}], 'usage':{}})
+            emit('job_finalized', status='completed')
+            return
         def native(kind,**fields):
             emit('native_event',credential_generation=value['credential_snapshot']['credential_generation'],
                 event={'type':kind,'request_id':request,'generation':'synthetic-worker',**fields})
@@ -124,8 +151,11 @@ class Fixture(BaseHTTPRequestHandler):
         # 夹具里的真实续轮仅包含回填，带独立新问题的历史资料按普通生成应答。
         results=bool(contents[-1]['parts']) and all('functionResponse' in part for part in contents[-1]['parts'])
         tools=body.get('tools') and not results
-        self.send_response(200);self.send_header('content-type','application/x-ndjson');self.end_headers()
         mode=contents[0]['parts'][0].get('text','')
+        if mode == 'usage-ledger-connection-error':
+            self.close_connection = True
+            return
+        self.send_response(200);self.send_header('content-type','application/x-ndjson');self.end_headers()
         recovery_case = mode.startswith('tui-session-recovery-')
         policy=value.get('system_prompt_policy',{'schema_version':1,'enabled':False,'rule_version':'new-api-homoglyph-v1'})
         prompt_source = 'cortex_user_reminder' if 'user_reminder_index' in policy else 'cortex_custom_system'
@@ -135,6 +165,32 @@ class Fixture(BaseHTTPRequestHandler):
         if mode=='policy-wrong-receipt':report['rule_version']='unknown'
         native('request_accepted',parameter_policy=[{'field':'generationConfig.temperature','policy':'native_default'}],
             **({} if mode=='policy-no-receipt' else {'system_prompt_policy':report}))
+        if mode in ('usage-ledger-complete', 'usage-ledger-eof', 'usage-ledger-cancel'):
+            first = {
+                'candidates': [{'content': {'role': 'model', 'parts': [{'text': '合成首帧'}]}}],
+                'usageMetadata': {
+                    'promptTokenCount': 100, 'cachedContentTokenCount': 40,
+                    'candidatesTokenCount': 11, 'thoughtsTokenCount': 3, 'totalTokenCount': 114,
+                },
+            }
+            native('gemini_response', data={'data_base64': base64.b64encode(json.dumps(first).encode()).decode()})
+            if mode == 'usage-ledger-eof':
+                return
+            if mode == 'usage-ledger-cancel':
+                require(Fixture.cancelled.wait(5), '带用量的流未收到原作业取消')
+                emit('job_finalized', status='cancelled')
+                return
+            final = {
+                'candidates': [{'index': 0, 'finishReason': 'STOP'}],
+                'usageMetadata': {
+                    'promptTokenCount': 90, 'cachedContentTokenCount': 30,
+                    'candidatesTokenCount': 20, 'thoughtsTokenCount': 7, 'totalTokenCount': 117,
+                },
+            }
+            native('gemini_response', data={'data_base64': base64.b64encode(json.dumps(final).encode()).decode()})
+            native('completed', native_tool_pending=False, native_model_calls=1)
+            emit('job_finalized', status='completed')
+            return
         if recovery_case:
             if results:
                 emit('rejected', backend='agy_tui', protocol_version=2, adapter_revision='a' * 64,
@@ -381,8 +437,165 @@ def verify_tui_session_recovery(database, request):
                 '独立追问改变了原轮待核对回执')
 
 
-def inside() -> dict:
-    """在隔离容器执行真实HTTP、数据库及工具许可场景。@return 测试摘要。"""
+def verify_usage_records(database, request) -> dict:
+    """核对真实 HTTP 入口与 SQLite 账本。@param database 独立只读查询使用的连接。@param request 合成令牌的网关请求函数。@return 验证摘要。"""
+    version = 'model-price-repo-7d9f0ab97-sub2api-main'
+    attempt_ids = set()
+
+    def verify_attempt(expected_output, expected_partial, expected_cost, model=None):
+        attempt = Fixture.calls[-1]
+        attempt_id = attempt['request']['request_id']
+        attempt_ids.add(attempt_id)
+        until = time.monotonic() + 5
+        row = None
+        while row is None and time.monotonic() < until:
+            row = database.execute(
+                'SELECT account_id,model,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,partial,price_version,cost_usd '
+                'FROM usage_records WHERE record_id=?', (attempt_id,),
+            ).fetchone()
+            if row is None:
+                time.sleep(.01)
+        require(row is not None, '真实 AGY 尝试缺少账本记录')
+        require(model is None or attempt['model'] == model, '夹具没有路由到预期的实际目录型号')
+        require(row[:8] == (1, attempt['model'], 60, expected_output, 40, 0, expected_partial, version),
+                '实际型号、计量字段或完整性不符：' + str(row[:8]))
+        require(row[8] is None if expected_cost is None else row[8] is not None and abs(row[8]-expected_cost) < 1e-12,
+                '折算费用不符：' + str(row[8]))
+
+    def native_path(model, streaming):
+        action = 'streamGenerateContent?alt=sse' if streaming else 'generateContent'
+        return f'/v1beta/models/{model}:{action}'
+
+    def native_body(text):
+        return {'contents': [{'role': 'user', 'parts': [{'text': text}]}]}
+
+    model = 'gemini-4-neon'
+    for streaming in (False, True):
+        status, _ = request(native_path(model, streaming), native_body('usage-ledger-complete'))
+        require(status == 200, '原生 Gemini 入口生成失败')
+        verify_attempt(27, 0, .000591, 'gemini-4-neon-high')
+        status, _ = request('/v1/messages', {
+            'model': model, 'stream': streaming,
+            'messages': [{'role': 'user', 'content': 'usage-ledger-complete'}],
+        })
+        require(status == 200, 'Messages 入口反重力生成失败')
+        verify_attempt(27, 0, .000591)
+    status, _ = request(native_path('gemini-synthetic', False), native_body('usage-ledger-complete'))
+    require(status == 200, '目录中未定价型号的生成失败')
+    verify_attempt(27, 0, None, 'gemini-synthetic')
+
+    status, raw = request(native_path(model, True), native_body('usage-ledger-eof'))
+    require(status == 200 and '合成首帧' in raw.decode(), '意外 EOF 用例缺少首帧')
+    verify_attempt(14, 1, .000396)
+    value = Request(
+        'http://127.0.0.1:5674' + native_path(model, True),
+        data=json.dumps(native_body('usage-ledger-cancel')).encode(),
+        headers={'x-api-key': 'synthetic-key', 'content-type': 'application/json'},
+    )
+    with urlopen(value, timeout=8) as response:
+        require(response.readline().startswith(b'data: '), '取消用例缺少首帧')
+    require(Fixture.cancelled.wait(5), '取消用例缺少原作业取消信号')
+    verify_attempt(14, 1, .000396)
+
+    for mode, expected in [('usage-ledger-connection-error', 503), ('capacity-error', 429), ('auth-always', 503)]:
+        status, _ = request(native_path(model, False), native_body(mode))
+        require(status == expected, f'失败用例 {mode} 返回了 {status}')
+    require(request(native_path('gemini-unknown', False), native_body('local-rejection'))[0] == 404,
+            '未知目录型号的本地拒绝错误')
+    rows = database.execute('SELECT record_id FROM usage_records').fetchall()
+    require(len(rows) == 7 and {row[0] for row in rows} == attempt_ids,
+            '纯错误、拒绝或断连写入了账本，或实际尝试重复写入')
+    return {'passed': True, 'usage_records': len(rows), 'checks': [
+        'Gemini 与 Messages 的 JSON 和 SSE', '实际目录模型和价格版本',
+        '缓存、思考量及累计最大值', '未知单价保留空值', '意外 EOF 和取消单次部分记账',
+        '纯 401、429、连接失败和本地拒绝零账本记录',
+    ]}
+
+
+def verify_scheduling(database, request) -> dict:
+    """验证发送、搜索、同会话重试和后台刷新。@param database 隔离库。@param request HTTP 夹具。@return 验证摘要。"""
+    base = '/v1beta/models/gemini-synthetic:generateContent'
+    session = 'synthetic-paced-session'
+
+    def send(text):
+        return request(base, {'contents':[{'role':'user','parts':[{'text':text}]}]}, session_id=session)[0]
+
+    with database:
+        database.execute("UPDATE accounts SET concurrency=3,rpm_limit=300 WHERE id=1")
+        database.execute("UPDATE account_credential_states SET generation=2 WHERE account_id=1")
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        require(list(workers.map(send, ('pacing-1', 'pacing-2', 'pacing-3'))) == [200, 200, 200],
+                '同账号三个并发请求未全部平滑发送')
+    require(send('auth-recover') == 200 and Fixture.refreshes == 1, '同会话凭据恢复未完成')
+    status, raw = request('/v1/messages', {
+        'model':'gemini-synthetic',
+        'messages':[{'role':'user','content':'合成搜索'}],
+        'tools':[{'type':'web_search_20250305','name':'web_search','max_uses':1}],
+    }, session_id=session)
+    require(status == 200 and json.loads(raw)['usage']['server_tool_use']['web_search_requests'] == 1,
+            'WebSearch 未在真实私有流收口')
+    times = [Fixture.submission_times[call['request']['request_id']] for call in Fixture.calls]
+    gaps_ms = [round((second - first) * 1000, 1) for first, second in zip(times, times[1:])]
+    require(len(times) == 6 and min(gaps_ms) >= 190, f'200ms 节拍越界：{gaps_ms}')
+    status, raw = request('/admin/accounts/1/scheduling', admin=True)
+    summary = json.loads(raw)
+    require(status == 200 and len(summary['snapshot']['events']) == len(times) and
+            summary['summary']['submissions_last_60s'] == len(times) and summary['summary']['bound_sessions'] == 1,
+            '真实发送点或同会话绑定与管理观测不符')
+    next_before = database.execute('SELECT last_admitted_at_ms FROM gateway_account_send_state WHERE account_id=1').fetchone()
+    require(request('/v1beta/models/gemini-unknown:generateContent',
+                    {'contents':[{'parts':[{'text':'本地拒绝'}]}]})[0] == 404 and
+            database.execute('SELECT last_admitted_at_ms FROM gateway_account_send_state WHERE account_id=1').fetchone() == next_before,
+            '本地拒绝写入发送节拍')
+
+    original_usage = json.loads(database.execute('SELECT usage_data FROM accounts WHERE id=1').fetchone()[0])
+    now = datetime.now(timezone.utc)
+    observed_at = int(now.timestamp() * 1000)
+
+    def quota(reset):
+        return {'groups': {'observed_at_ms':observed_at, 'items': [{'windows':[
+            {'id':'gemini-5h','period':'5h','remaining_fraction':.75,'reset_at':reset.isoformat()},
+        ]}]}}
+
+    fresh = quota(now + timedelta(hours=1))
+    old = quota(now - timedelta(seconds=30))
+    for email in ('synthetic@example.test', 'reset@example.test'):
+        Fixture.quota_observations[email] = {
+            'capabilities':original_usage['capabilities'],
+            'platform_quota':fresh,
+        }
+
+    def await_quota(account_id):
+        until = time.monotonic() + 20
+        while time.monotonic() < until:
+            row = database.execute('SELECT usage_data FROM accounts WHERE id=?', (account_id,)).fetchone()
+            if json.loads(row[0]).get('platform_quota') == fresh:
+                return
+            time.sleep(.05)
+        raise ValueError(f'账号 {account_id} 的后台额度观测未写入数据库')
+
+    require(send('capacity-error') == 429, '上游配额错误的公开状态错误')
+    await_quota(1)
+    require(send('capacity-error') == 429 and Fixture.quota_checks.count('synthetic@example.test') == 1,
+            '连续上游额度错误重复触发了刷新')
+    old_usage = json.dumps({**original_usage, 'platform_quota':old})
+    with database:
+        database.execute("""INSERT INTO accounts(id,name,email,platform,token,device_id,auth_type,access_token,
+            refresh_token,oauth_expires_at,concurrency,usage_data)
+            VALUES(2,'synthetic-reset','reset@example.test','antigravity','','','oauth','synthetic-at-2',
+                   'synthetic-rt-2','2099-01-01T00:00:00Z',1,?)""", (old_usage,))
+        database.execute("INSERT INTO account_credential_states(account_id,generation,phase,updated_at_ms) VALUES(2,1,'ready',1)")
+    await_quota(2)
+    require(Fixture.quota_checks == ['synthetic@example.test', 'reset@example.test'],
+            '到期扫描刷新了无关账号或重复查询')
+    return {'passed':True, 'evidence':'real_http_sqlite_synthetic_sender', 'minimum_pacing_gap_ms':min(gaps_ms),
+            'tracked_submissions':len(times), 'quota_refreshes':len(Fixture.quota_checks),
+            'checks':['并发生成、401 同会话重试及 WebSearch 共用节拍','本地拒绝保持发送状态',
+                      '上游 429 触发刷新并去重','到期扫描将新观测写入 SQLite']}
+
+
+def inside(usage_ledger_only=False, scheduling_only=False) -> dict:
+    """在隔离容器执行真实 HTTP 与 SQLite 验证。@param usage_ledger_only 仅验证账本。@param scheduling_only 仅验证调度。@return 测试摘要。"""
     for port in (8765,8091):
         server=ThreadingHTTPServer(('127.0.0.1',port),Fixture)
         threading.Thread(target=server.serve_forever,daemon=True).start()
@@ -420,6 +633,10 @@ def inside() -> dict:
                 }}}),))
             database.execute("INSERT INTO account_credential_states(account_id,generation,phase,updated_at_ms) VALUES(1,1,'ready',1)")
             database.executemany("INSERT INTO api_tokens(name,token,allowed_accounts,status) VALUES('synthetic',?,'1','active')",[('synthetic-key',),('synthetic-other',)])
+        if usage_ledger_only:
+            return verify_usage_records(database, request)
+        if scheduling_only:
+            return verify_scheduling(database, request)
         base='/v1beta/models/gemini-synthetic:'
         body={'contents':[{'role':'user','parts':[{'text':'合成问题'}]}],'generationConfig':{'temperature':.2,'topP':.8,'maxOutputTokens':128}}
         status,raw=request('/v1beta/models')
@@ -801,9 +1018,13 @@ def inside() -> dict:
 
 def main() -> None:
     """选择明确镜像运行零真实模型的跨层探针。@return 无。"""
-    parser=argparse.ArgumentParser();parser.add_argument('--image');parser.add_argument('--inside',action='store_true');args=parser.parse_args()
+    parser=argparse.ArgumentParser();parser.add_argument('--image');parser.add_argument('--inside',action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--usage-ledger-only', action='store_true')
+    mode.add_argument('--scheduling-only', action='store_true')
+    args = parser.parse_args()
     if args.inside:
-        print(json.dumps(inside(),ensure_ascii=False));return
+        print(json.dumps(inside(args.usage_ledger_only, args.scheduling_only),ensure_ascii=False));return
     require(bool(args.image),'需要明确的测试镜像')
     import docker
     root=Path(__file__).resolve().parents[2]
@@ -811,7 +1032,12 @@ def main() -> None:
     client=docker.from_env(timeout=15);container=None
     try:
         host='flower2api-'+hashlib.sha256(b'synthetic').hexdigest()[:12]+'-'+ENVIRONMENT
-        container=client.containers.run(args.image,['/opt/probe.py','--inside'],entrypoint=['python3'],detach=True,network_mode='none',
+        command = ['/opt/probe.py', '--inside']
+        if args.usage_ledger_only:
+            command.append('--usage-ledger-only')
+        if args.scheduling_only:
+            command.append('--scheduling-only')
+        container=client.containers.run(args.image,command,entrypoint=['python3'],detach=True,network_mode='none',
             read_only=True,cap_drop=['ALL'],security_opt=['no-new-privileges:true'],mem_limit='768m',pids_limit=256,
             extra_hosts={host:'127.0.0.1',host.replace(ENVIRONMENT,'b'*32):'127.0.0.1'},tmpfs={'/tmp':'rw,nosuid,nodev,size=64m'},
             volumes={str(root/'services/gateway/target/debug/claude-code-gateway'):{'bind':'/opt/gateway','mode':'ro'},

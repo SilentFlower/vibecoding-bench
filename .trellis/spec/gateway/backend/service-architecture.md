@@ -1006,10 +1006,10 @@ let Some(model) = item.get("scope").and_then(|scope| scope.get("model")) else {
 ### 2. Signatures
 
 - `Account.five_hour_usage_limit_percent: i32`、`seven_day_usage_limit_percent: i32`，serde 缺失默认 0；SQLite/PostgreSQL 对应列为 `NOT NULL DEFAULT 0` 整数。
-- `POST /admin/accounts` 可提交两个 JSON 整数字段，缺失默认为 0；`PUT /admin/accounts/{id}` 未提交的字段保留既有值。
+- `POST /admin/accounts` 对 CC 可提交两个 JSON 整数字段（缺失默认 0），对 AGY 创建仍拒绝非零控制线；`PUT /admin/accounts/{id}` 对 CC 与 AGY 均放行两个控制线字段（0–100 整数，未提交保留既有值），对 AGY 仍拒绝 `auto_poll_usage` 等非 AGY 字段。
 - `AccountSelectionContext.usage_limits_enabled: bool` 仅在网关精确 `/v1/messages` 路径为 true，`disabled()` 为 false；普通窗口控制不依赖请求模型名。
 - `AccountService::update_account_usage_limits(&self, account: &Account) -> Result<(), AppError>` 校验后调用 `AccountStore::update_usage_limits`，只写两个控制线和 `updated_at`。
-- `account_usage_limit_reached(account)` 对普通 `five_hour`、`seven_day` 窗口进行判断；`select_account_with_selection_context` 在 sticky 与普通候选路径执行同一规则。
+- `account_usage_limit_reached(account)` 对 CC 普通 `five_hour`、`seven_day` 窗口进行判断；`Account::agy_group_usage_limit_reached(&self, group: AgyQuotaGroup, now: DateTime<Utc>) -> bool` 对 AGY 按模型组（`Gemini` / `ClaudeGpt`）独立检查 5h/weekly 窗口。`select_account_with_selection_context` 与 `rank_agy_candidates` 在各自普通候选路径执行控制线过滤（仅 AGY 原工具回执续轮经 `select_agy_smart` 且 `receipt_account.is_some()` 时 `check_quota=false` 豁免以保持原生续轮归属；常规生成与 `select_agy_history_account` 独立历史续轮均执行控制线过滤）。
 
 ### 3. Contracts
 
@@ -1040,6 +1040,8 @@ let Some(model) = item.get("scope").and_then(|scope| scope.get("model")) else {
 | 仅更新一个控制线或不提交两个字段 | 另一个值或两个既有值保留 |
 | 状态快捷操作同时提交控制线 | 状态与控制线都生效，保留新凭据和其他策略 |
 | 两次迁移或刷新凭据/指标 | 非零控制线保留 |
+| AGY 某模型组达 5h/weekly 控制线（普通生成 vs 工具回执续轮） | 普通生成跳过该账号（全达线返回本地 429，不改 `status` / `rate_limit_reset_at`）；工具回执续轮豁免以维持原生续轮归属；另一未达线模型组仍可接单 |
+| AGY `POST /admin/accounts` 非零控制线 / `PUT` 提交 `auto_poll_usage` | BadRequest 拒绝；`PUT` 仅放行 0–100 整数控制线 |
 
 ### 5. Scenarios and Examples
 
@@ -1545,7 +1547,7 @@ apps/web/src/components/Settings.vue 控件和文案
 
 ## 后台任务边界
 
-- `UsagePollerService` 负责 OAuth usage 主动刷新，不应写网关热路径状态。
+- `UsagePollerService` 负责 OAuth usage 主动刷新，不应写网关热路径状态；`PollMode::ConfiguredAccounts` 仅覆盖 `claude_code`（`auto_poll_usage` 不对反重力开放），`PollMode::ResetWindows` 额外扫描 `list_platform_accounts()` 中存在 `agy_has_reset_pending` 的活跃反重力账号并经 `AgyQuotaRefreshCoordinator` 异步触发低频刷新。
 - `PrimePollerService` 负责峰值预热调度，发出的请求也可能命中网关治理规则；新增拦截规则时必须说明是否影响预热。
 - Telemetry 自动代发必须遵守隐私边界，不发送 prompt、tool input、响应正文、token 或 cookie。
 
@@ -1649,8 +1651,8 @@ AccountService::create_cli_account(&mut Account) -> Result<(), AppError>
 
 ### 1. Scope / Trigger
 
-- 修改 `v3_scheduling`、`SchedulingStore`、Gateway 最终发送准入或管理端调度可视化时适用。`main` 在 `V3_RUNTIME_URL` 或 `V3_DEPLOYMENT_ID` 非空时装配；部分配置缺失仍由传输层失败关闭。
-- 平滑发送预算只接管 API Gateway 的精确 `/v1/messages` 到账号 sender。反重力的 `generateContent`、`streamGenerateContent` 共用持久绑定，发送准入沿反重力原 RPM。原生 CLI、项目、养号、Hello、count_tokens 和后台独立请求不共享 Claude 发送预算；非 v3 Claude 保留原调度行为。
+- 修改 `v3_scheduling`、`SchedulingStore`、Gateway 最终发送准入、反重力双模型组智能调度与低频额度刷新协调器或管理端调度可视化时适用。`main` 在 `V3_RUNTIME_URL` 或 `V3_DEPLOYMENT_ID` 非空时装配；部分配置缺失仍由传输层失败关闭。
+- 平滑发送预算统一接管 API Gateway 的精确 `/v1/messages`（含 CC 与反重力入口）以及反重力的 `generateContent`、`streamGenerateContent`、WebSearch 与重试路径到账号 sender（统一经 `SchedulingRequest::admit(&account)` 与 `permit.submitted()`）。原生 CLI、项目、养号、Hello、count_tokens 和后台独立请求不共享发送预算；非 v3 Claude 保留原调度行为。
 
 ### 2. Signatures
 
@@ -1658,16 +1660,20 @@ AccountService::create_cli_account(&mut Account) -> Result<(), AppError>
 V3Scheduler::begin(self: &Arc<Self>, token_id: i64, session_id: Option<&str>) -> SchedulingRequest
 V3Scheduler::begin_with_parameters(self: &Arc<Self>, token_id: i64, session_id: Option<&str>, parameters: &DiagnosticParameters) -> SchedulingRequest
 V3Scheduler::begin_with_key(self: &Arc<Self>, key: Option<&str>, parameters: &DiagnosticParameters) -> SchedulingRequest
+V3Scheduler::begin_with_quota_group(self: &Arc<Self>, key: Option<&str>, parameters: &DiagnosticParameters, quota_group: Option<AgyQuotaGroup>) -> SchedulingRequest
+V3Scheduler::factors_for_group(&self, candidate: &SchedulingCandidate, config: &SchedulingConfig, now_ms: i64, group: AgyQuotaGroup) -> SmartFactors
+V3Scheduler::submissions_in_minute(&self, account_id: i64, minute: i64) -> i64
 AccountService::select_v3_account(&self, request: &SchedulingRequest, exclude_ids: &[i64], allowed_ids: &[i64], context: &AccountSelectionContext, slot_units: u32) -> Result<SelectedAccount, AppError> // 异步
 SchedulingRequest::admit(&self, account: &Account) -> Result<SendPermit, AppError> // 异步
 SendPermit::submitted(self)
 SchedulingStore::claim_current(&self, account_id: i64, key: Option<&str>, expected: Option<&SessionBinding>, last_released_at: Option<Instant>) -> Result<SendClaim, AppError> // 异步
-SchedulingStore::claim_binding(&self, account_id: i64, key: &str, expected: Option<&SessionBinding>) -> Result<Option<SessionBinding>, AppError> // 异步
 ```
 
+- `SchedulingStore::claim_binding` 仅保留 `#[cfg(test)]` 供测试预置绑定；反重力生产路径统一走 `SchedulingRequest::admit(&account)`。
+- 反重力模型组与刷新协调器签名：`AgyQuotaGroup::{Gemini, ClaudeGpt}`（`for_model` / `as_str` / `label`）、`AgyGroupWindowReading`、`AgyGroupWindows`、`Account::{agy_group_windows, usage_quota_for_group, agy_has_reset_pending, agy_group_exhausted_until, agy_group_usage_limit_reached}`、`SchedulingGroupSummary { label, factors, capacity, quota_exhausted, usage_limit_reached }`、`SchedulingGroupSummaries { gemini, claude_gpt }`、`SchedulingAccountSummary.groups: Option<SchedulingGroupSummaries>`、`AgyRefreshReason::{ResetExpired, ResourceExhausted}`、`AgyQuotaRefreshCoordinator`、`AccountService::trigger_agy_quota_refresh`。
 - `SchedulingStore::claim(account_id, interval_ms, now_ms, key, expected)` 是受控时钟验证入口；生产使用 `claim_current`，不能从选号快照传入旧 RPM／旧时间。
-- 持久表：`gateway_session_bindings(session_key PK, account_id FK, revision, created_at_ms, last_seen_at_ms, expires_at_ms)`；`gateway_account_send_state(account_id PK/FK, last_admitted_at_ms)`。时间为非空 BIGINT UTC 毫秒，账号删除与两表清理同事务。
-- 管理接口：`GET /admin/accounts/:id/scheduling` 返回 `{summary,snapshot}`；`GET /admin/accounts/:id/scheduling/sessions?page=1&page_size=20&state=all&prefix=` 返回 `{items,total,page,page_size,observed_at_ms}`。复用管理员认证。
+- 持久表：`gateway_session_bindings(session_key PK, account_id FK, revision, created_at_ms, last_seen_at_ms, expires_at_ms)`；`gateway_account_send_state(account_id PK/FK, last_admitted_at_ms)`。时间为非空 BIGINT UTC 毫秒，账号删除同事务清理两表并调用 `agy_quota_refresh.forget(id)` 与 `selection_scheduler.forget_account(id)`。
+- 管理接口：`GET /admin/accounts`、`GET /admin/accounts/:id` 与 `GET /admin/accounts/:id/scheduling`（返回 `{summary,snapshot}`，AGY 附加 `agy_group_request_usage`）对 CC 与 AGY 统一返回真实 `bound_sessions`、`active_sessions`、`next_send_at_ms` 及 AGY 的 `summary.groups.{gemini,claude_gpt}`；`GET /admin/accounts/:id/scheduling/sessions?page=1&page_size=20&state=all&prefix=` 对两平台同样返回 `{items,total,page,page_size,observed_at_ms}`。复用管理员认证。
 - `AccountService::get_account_capacity_info(&Account) -> AccountCapacityInfo`（异步）只读取并发、队列与退避；`apply_scheduling_config(SchedulingConfig)` 替换统一选择器配置，`reload_scheduling_config()` 在启动时加载。独立部署只复用选择器的内存评分，v3 装配后与完整准入共享同一实例。
 
 ### 3. Contracts
@@ -1679,8 +1685,10 @@ SchedulingStore::claim_binding(&self, account_id: i64, key: &str, expected: Opti
 - 普通请求 2 单位、Haiku 1 单位及 `2 × concurrency` 个等待请求的 FIFO 保持。请求租约随并发许可和响应流存活，取消／结束 Drop 回收；不把长流与准入超时混为一类。
 - 配置和绝对准入期限在请求开始时冻结。默认 120 秒，可配置 1–120；并发、退避、凭据、池／Hello、环境准备、发送及既有重试共用期限，不重置。实际提交后使用原 TTFB／流生命周期。
 - 环境与身份验证完成后才进发送 FIFO；绑定 CAS 与当前发送许可同事务。CAS 冲突回滚预算、释放当前资源并跟随最新绑定；响应结束不把旧账号写回。
-- 反重力普通生成先按 Token、模型档位和附件资格筛选。原生共享额度观测明确为零且重置时间仍在未来时，普通生成跳过对应模型组耗尽的账号，包含原黏性绑定。Gemini 与 Claude/GPT 各自判断 5 小时及每周窗口。可接单候选的对应组全数耗尽时返回 429。过期或未知额度沿原资格判断。
-- 可接单档位内优先使用仍具备资格的原绑定。原账号临时繁忙时等待其并发和 RPM，暂停接单时返回 503 并保留绑定。准备凭据及传输后调用 `claim_binding`，获胜后进入原 RPM。CAS 冲突释放候选资源，在同一请求截止前重新选号。已核验的工具接续或重读沿原工具轮账号和许可处理。
+- 反重力普通生成先按 Token、模型档位和附件资格筛选，并按 `AgyQuotaGroup::for_model(model)`（`gemini-*` → `Gemini`，`claude-*`/`gpt-*` → `ClaudeGpt`，其余 → `None`）冻结本轮额度组。原生共享额度观测（需合法 `observed_at_ms` 满足 `0 < observed_at_ms <= now_ms`，桶 ID `gemini-5h`/`gemini-weekly`/`3p-5h`/`3p-weekly` 优先于组名 `Gemini Models`/`Claude and GPT models`）显示该组任一有效未来窗口耗尽（`remaining_fraction == 0.0` 或 `remaining_amount == Some(0)`）或达到 5h/weekly 用量控制线（`agy_group_usage_limit_reached`）时，普通生成跳过该账号（包含原黏性绑定；工具回执续轮 `receipt_account.is_some()` 豁免）；可接单候选全被额度耗尽或用量上限阻断时返回本地 429，过期或未知额度沿原资格判断。
+- 反重力已解除 `SchedulingConfig::for_account` 对额度与重置权重的屏蔽：选号与 `factors_for_group` 共用全局 `weights[1]`、`reset_weight` 与 `reset_window_weights`，经 `Account::usage_quota_for_group` 与 `reset_factor_for_group` 按模型组独立投影（无有效模型组时回退 `remaining=0.5`、`Unknown` 与 `reset=0.0`，忽略 CC 顶层窗口）。
+- 可接单档位内优先使用仍具备资格的原绑定。原账号临时繁忙时等待其并发与平滑发送许可，暂停接单时返回 503 并保留绑定。新候选由 `rank_agy_candidates` 读取真实 `store.next_send(account.id, send_interval_ms(account.rpm_limit))` 传入 `SchedulingCandidate.next_send_ms`；准备凭据及传输后在请求截止时间内统一调用 `timeout_at(admission_deadline, scheduling.admit(&current))` 完成绑定 CAS 与发送 FIFO，并在真实提交边界调用 `permit.submitted()`（覆盖首次生成、WebSearch 与重试路径）。CAS 冲突释放候选资源，在同一请求截止前重新选号；`update_agy_fields_locked` 变更 `rpm_limit` 时调用 `selection_scheduler.account_updated(id)` 唤醒等待者；已核验的工具接续或重读沿原工具轮账号和许可处理。
+- 反重力低频事件/到期驱动刷新：禁止对反重力开启高频定时拉容器轮询（`auto_poll_usage` 仅用于 CC）。当 `UsagePollerService`（`PollMode::ResetWindows`）扫描到活跃 AGY 账号存在 `agy_has_reset_pending(now)`，或 `gemini.rs` 收到上游 429 `RESOURCE_EXHAUSTED` 时，调用 `AccountService::trigger_agy_quota_refresh(account_id, reason)` 异步刷新；由 `AgyQuotaRefreshCoordinator` 保护：全局并发上限 2（`Semaphore::new(2)`）、单账号 `in_flight` 防重入、独立冷却（`ResetExpired` 300 秒 / `ResourceExhausted` 180 秒，且仅在取得全局名额后记录启动时间，满载被拒不污染冷却）、`AgyQuotaRefreshLease` RAII 释放名额与状态；后台任务执行前复核 `system_update::admission()`、账号 `Active`、`work_enabled`、`credential_state.phase == "ready"` 及（到期触发时）`agy_has_reset_pending`。
 - 取得发送行写锁后读取账号表当前 RPM 并采样时间。间隔 `ceil(60000/RPM)` 毫秒，非正值不限；绑定 CAS 后、提交事务前记录认领时间。等待不持数据库锁，不积攒空闲名额或分钟补发。
 - `SendPermit` 持有公平队首至真实提交记点，释放时保存单调时钟；下一裁决同时检查持久时间和真实已过间隔。不能把数据库／提交准备耗时抵扣后一个请求的间隔。已认领但取消／发送失败保守消耗名额，不生成假提交点；空闲队列至少保留最大间隔 60 秒后才可回收。
 - `AccountService::update_account`／`update_account_options` 成功保存后通知对应发送队首；等待者重新读取 RPM，支持调低和调高，但原截止时间、协议身份快照不变。仅重新传入旧 `Account` 不能覆盖当前 RPM。
@@ -1711,7 +1719,7 @@ SchedulingStore::claim_binding(&self, account_id: i64, key: &str, expected: Opti
 
 - 默认值由 `V3_SCHEDULING_DEFAULTS` 共用；更新在设置锁内合并、整体校验、事务保存，再原子替换已校验快照，不能二次读库使并发更新回退。有效主权重总和必须大于 0；仅排队权重启用时即时候选等偏好轮转。
 - `SettingsStore::ensure_scheduling_defaults()` 在启动时事务补齐缺失键，保留管理员新配置，并清理 `OBSOLETE_SCHEDULING_KEYS` 中的旧模式与三个旧权重。管理 GET 隐藏、PUT 忽略废弃键；冻结迁移基线保持原定义。
-- 账号列表新增可选 `v3_scheduling`／`v3_scheduling_error`，详情 `summary` 包含 config、factors、capacity、绑定／活跃会话、无当前绑定请求、各阶段及下一许可。`capacity.reason` 为 `ready/concurrency/pacing/queue_full/wait_budget/pending_submissions/account_unavailable`；无准入容量或前方有准备请求时不得显示 ready。
+- 账号列表新增可选 `v3_scheduling`／`v3_scheduling_error`，详情 `summary` 包含 config、factors、capacity、绑定／活跃会话、无当前绑定请求、各阶段、下一许可及（反重力可选）`groups.{gemini,claude_gpt}`。`capacity.reason` 为 `ready/concurrency/pacing/queue_full/wait_budget/pending_submissions/account_unavailable/quota_exhausted/usage_limit_reached`；无准入容量或前方有准备请求时不得显示 ready。反重力账号的顶层 `factors` 取已有有效观测组中较低分一组（均未知时回退中性摘要），顶层 `capacity` 沿两模型组更严格准入原因（`quota_exhausted` 优先于 `usage_limit_reached`）兼容旧读取方。
 - `snapshot` 含 observed/history_available_from、截断／丢失标记、独立 60 秒提交统计、当前请求与真实提交事件。事件最多 5 分钟、每账号 500、全局 10000；重启有历史缺口，不补造过去或未来点。实心点是 Gateway 发起 sender 提交，空心点是预计最早许可，不能宣称供应商已接收或未来已预订。
 - 会话分页 page≥1、page_size 默认 20／最大 100，state 为 all／active／idle，prefix 为最多 64 位十六进制。只返回匿名摘要及时间、阶段，不返回正文／原 SID／revision／凭据。绑定会话、不同活跃会话、请求及上游 Session 池槽位分别统计；同一会话可同时有多个阶段请求。
 - 管理读取无调度副作用，不续租、消费许可或唤醒环境。详情沿用 5 秒刷新，仅打开且页面可见时读取；关闭／隐藏取消，防重叠和旧响应覆盖。失败保留原快照并标记陈旧，倒计时在浏览器递减且标为预计。会话总数缩小致页码越界时，同轮最多回读一次第一页，成功后一起更新页码与数据；归零保持第一页。
@@ -1724,7 +1732,9 @@ SchedulingStore::claim_binding(&self, account_id: i64, key: &str, expected: Opti
 | 有效老绑定但并发繁忙／队满／等待到期 | 原账号等待或本地 429，保留绑定，`Retry-After: 1` |
 | 新会话没有有界容量 | 本地 429，不提前绑定或消费发送名额 |
 | 同 key 并发认领不同账号 | CAS 唯一赢家，失败事务预算回滚 |
-| 反重力首次绑定竞争／原绑定暂停接单 | 冲突候选释放资源并跟随现绑定／返回 503，保留绑定 |
+| 反重力首次绑定竞争／原绑定暂停接单 | 冲突候选释放资源并在同截止内重选／返回 503 并保留绑定；取消等待者不占用发送许可 |
+| 反重力目标模型组耗尽或达 5h/weekly 用量上限 | 普通生成跳过该账号（全不可用返回本地 429）；工具回执续轮豁免；另一未受限模型组不受影响 |
+| 反重力到期或 429 `RESOURCE_EXHAUSTED` 触发后台刷新 | 全局并发 ≤ 2、同账号去重并守冷却（300s/180s）；满载不写入冷却；停用/非 ready/更新阻塞或已刷新时跳过容器拉起 |
 | 写锁／环境同批就绪／分钟切换／重启 | 不积攒许可；持久与单调时钟共同控制提交间隔 |
 | 等待中调整 RPM | 当前值参与下一裁决，唤醒等待但不重置期限 |
 | 调度状态不可读写／数值非法 | 固定 503，停止新增提交，不泄露底层错误 |
@@ -1756,10 +1766,15 @@ transport.submit(prepared, body, ttfb_timeout).await
 ```
 
 - 错误用法：把同会话的两个请求算成两个会话、把池槽位当官方会话，或在绑定减少后只更新 total 而保留越界页码。正确处理：按 key 去重、阶段单独计数，页面越界回读第一页。
+- 正常（反重力双模型组）：账号 A 的 `Gemini` 余量 80% / `Claude/GPT` 余量 20%，账号 B 相反；同时来到的 `gemini-*` 与 `claude-*` 请求分别选到 A 与 B，且均经 `SchedulingRequest::admit()` 按各自 RPM 平滑提交。
+- 错误用法（反重力）：继续将反重力屏蔽在额度/重置权重之外、用 `auto_poll_usage` 定时拉起临时容器、在拿到全局并发信号量前写入刷新冷却，或让反重力重试绕过 `admit()`。正确处理：按 `AgyQuotaGroup` 共享 `V3Scheduler` 权重与 FIFO 准入，仅通过带并发上限（2）和后置冷却的 `AgyQuotaRefreshCoordinator` 响应 `ResetExpired` 与 429 `RESOURCE_EXHAUSTED`。
 
 ### 6. Tests Required
 
 - `unknown_feedback_baseline_allows_near_best_rotation`、`health_feedback_starts_from_healthy_baseline_and_decays`：未知健康／延迟为 1.0、额度为 0.5；实际近优轮换、首次成功／失败／容量拒绝、十五分钟半衰期及成功恢复。分组隔离与 SSE 错误反馈回归沿用满分未知基线。
+- `v3_scheduling::tests::{antigravity_priority_and_neutral_summary_ignore_cc_windows, antigravity_group_quota_and_reset_change_selection_independently}`：反重力中性摘要忽略 CC 窗口、同组额度与重置权重独立影响双模型组选号。
+- `agy_account::quota_refresh_tests::refresh_deduplicates_and_limits_concurrency_and_retries`、`account::tests::{agy_background_quota_refresh_rechecks_account_guards, agy_fifo_does_not_admit_conflicts_or_cancelled_waiters}`、`usage_poller::tests`（`PollMode::ConfiguredAccounts` 排除 AGY）与 `router::tests::agy_account_views_report_live_capacity`：并发上限 2、去重、300s/180s 冷却、满载不留冷却、后台守卫复核、FIFO 冲突/取消不放行、AGY 控制线 PUT 校验与列表/详情/`/scheduling` 双组摘要。
+- `deploy/flower2api/verify_agy_gemini.py --scheduling-only`：容器跨层验证反重力双模型组选号、FIFO 平滑提交、真实 `bound_sessions`/`next_send_at_ms` 与控制线拦截。
 - `tests/v3_scheduling_test.rs`：SQLite／隔离 PG 共用 CAS、回滚、完整 UTC 毫秒、续租、清理、账号删除及跨分钟／重启合同；不得只用小于 i32 上限的模拟时间证明持久精度。
 - `service::request_session` 和 `v3_messages_routes_and_records_derived_sessions` 覆盖首轮内容稳定性、非法头、Token／平台隔离、显式旧绑定及双账号优先级变化。`verify_agy_gemini.py::verify_session_affinity` 以真实 HTTP 验证两次首轮先选不同账号、实际提交同账号，以及暂停和过期后的行为。
 - `sqlite_write_lock_and_held_permit_cannot_bank_send_time`：写锁延迟后才采样；持有许可时后续不抢跑，提交后仍符合间隔。

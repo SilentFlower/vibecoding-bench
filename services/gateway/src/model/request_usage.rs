@@ -9,6 +9,21 @@ pub struct RequestUsage {
     pub seven_day: WindowUsage,
 }
 
+/// 反重力账号按模型组统计的本地用量。
+#[derive(Debug, Clone, Serialize)]
+pub struct AgyGroupRequestUsage {
+    pub recorded_since: Option<String>,
+    pub gemini: AgyGroupWindowSet,
+    pub claude_gpt: AgyGroupWindowSet,
+}
+
+/// 一个反重力模型组的两个独立统计窗口。
+#[derive(Debug, Clone, Serialize)]
+pub struct AgyGroupWindowSet {
+    pub five_hour: WindowUsage,
+    pub seven_day: WindowUsage,
+}
+
 /// 一个额度周期或滚动时间段内的请求统计。
 #[derive(Debug, Clone, Serialize)]
 pub struct WindowUsage {

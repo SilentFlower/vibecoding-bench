@@ -172,6 +172,7 @@ export interface Account {
   usage_fetched_at?: string
   request_usage?: RequestUsage | null
   agy_request_usage?: AgyRequestUsage | null
+  agy_group_request_usage?: AgyGroupRequestUsage | null
   agy_quota_exhaustion?: { gemini_until?: string; claude_gpt_until?: string }
   created_at: string
   updated_at: string
@@ -186,11 +187,44 @@ export interface SchedulingPhases {
   backoff: number
 }
 
+/** 归一化的排序因素和等待估计。 */
+export interface SmartFactors {
+  load: number
+  quota: number
+  quota_state?: 'unknown' | 'reset_pending' | 'observed'
+  health: number
+  latency: number
+  score: number
+  reset?: number
+  queue?: number
+  wait_score?: number
+  estimated_wait_ms?: number | null
+  wait_basis?: 'pacing' | 'sampled' | 'pressure'
+}
+
+/** 当前请求可立即提交或在预算内排队的裁决。 */
+export interface CapacityView {
+  immediate: boolean
+  can_queue: boolean
+  reason: string
+  earliest_submit_at_ms: number
+}
+
+/** 反重力单个模型组的评分和准入状态。 */
+export interface SchedulingGroupSummary {
+  label: string
+  factors: SmartFactors
+  capacity: CapacityView
+  quota_exhausted: boolean
+  usage_limit_reached: boolean
+}
+
 /** v3 调度器的真实生效配置和可解释容量摘要。 */
 export interface SchedulingSummary {
   config: { mode: 'smart'; reset_weight?: number; queue_weight?: number; reset_window_weights?: [number, number]; wait_seconds: number; weights: [number, number, number, number] }
-  factors: { load: number; quota: number; quota_state?: 'unknown' | 'reset_pending' | 'observed'; health: number; latency: number; score: number; reset?: number; queue?: number; wait_score?: number; estimated_wait_ms?: number | null; wait_basis?: 'pacing' | 'sampled' | 'pressure' }
-  capacity: { immediate: boolean; can_queue: boolean; reason: string; earliest_submit_at_ms: number }
+  factors: SmartFactors
+  capacity: CapacityView
+  groups?: { gemini: SchedulingGroupSummary; claude_gpt: SchedulingGroupSummary }
   observed_at_ms: number
   bound_sessions: number
   active_sessions: number
@@ -253,6 +287,19 @@ export interface RequestUsage {
   recorded_since: string
   five_hour: WindowUsageStats
   seven_day: WindowUsageStats
+}
+
+/** 反重力模型组的官方周期或滚动统计。 */
+export interface AgyGroupWindowSet {
+  five_hour: WindowUsageStats
+  seven_day: WindowUsageStats
+}
+
+/** 按反重力模型组分开的网关用量。 */
+export interface AgyGroupRequestUsage {
+  recorded_since?: string | null
+  gemini: AgyGroupWindowSet
+  claude_gpt: AgyGroupWindowSet
 }
 
 /** 本地窗口统计；basis 区分官方周期和最近滚动时间段。 */

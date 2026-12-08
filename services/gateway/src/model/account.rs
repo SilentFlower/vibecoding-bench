@@ -367,6 +367,81 @@ pub struct UsageQuota {
     pub state: UsageQuotaState,
 }
 
+/// 反重力共享额度所属的模型组。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgyQuotaGroup {
+    Gemini,
+    ClaudeGpt,
+}
+
+impl AgyQuotaGroup {
+    /// 取得实际目录型号的额度归属。@param model 已解析的型号。@return 已知模型组。
+    pub fn for_model(model: &str) -> Option<Self> {
+        let model = model.to_ascii_lowercase();
+        if model.starts_with("gemini-") {
+            Some(Self::Gemini)
+        } else if model.starts_with("claude-") || model.starts_with("gpt-") {
+            Some(Self::ClaudeGpt)
+        } else {
+            None
+        }
+    }
+
+    /// 取得统计与管理接口使用的模型组键。@return 固定组键。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gemini => "gemini",
+            Self::ClaudeGpt => "claude_gpt",
+        }
+    }
+
+    /// 取得原生额度和管理摘要共用的组名。@return 固定的公开组名。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gemini => "Gemini Models",
+            Self::ClaudeGpt => "Claude and GPT models",
+        }
+    }
+}
+
+/// 一次反重力共享额度窗口的有效字段。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AgyGroupWindowReading {
+    pub remaining_fraction: Option<f64>,
+    pub remaining_amount: Option<u64>,
+    pub reset_at: Option<DateTime<Utc>>,
+    reset_at_missing: bool,
+}
+
+impl AgyGroupWindowReading {
+    /// 读取有效剩余额度。@return 仅有明确零余量时也返回 0。
+    pub fn effective_remaining_fraction(&self) -> Option<f64> {
+        self.remaining_fraction
+            .or_else(|| (self.remaining_amount == Some(0)).then_some(0.0))
+    }
+
+    fn from_value(window: &Value) -> Self {
+        Self {
+            remaining_fraction: window["remaining_fraction"]
+                .as_f64()
+                .filter(|fraction| fraction.is_finite() && (0.0..=1.0).contains(fraction)),
+            remaining_amount: window["remaining_amount"].as_u64(),
+            reset_at: window["reset_at"]
+                .as_str()
+                .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+                .map(|value| value.with_timezone(&Utc)),
+            reset_at_missing: window.get("reset_at").is_none_or(Value::is_null),
+        }
+    }
+}
+
+/// 同一反重力模型组的两个独立额度窗口。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AgyGroupWindows {
+    pub five_hour: Option<AgyGroupWindowReading>,
+    pub weekly: Option<AgyGroupWindowReading>,
+}
+
 /// 兼容缺少平台字段的旧管理载荷。@return Claude Code 平台标识。
 fn default_account_platform() -> String {
     "claude_code".into()
@@ -402,6 +477,146 @@ impl Account {
     pub fn is_antigravity(&self) -> bool {
         self.platform == "antigravity"
     }
+
+    /// 读取反重力原生观测的两个模型组窗口。
+    /// @param group 要读取的额度组。
+    /// @param now_ms 查询时刻的 UTC 毫秒。
+    /// @return 经桶 ID 或组名匹配的窗口，缺少有效观测时为空。
+    pub fn agy_group_windows(&self, group: AgyQuotaGroup, now_ms: i64) -> AgyGroupWindows {
+        let groups = &self.usage_data["platform_quota"]["groups"];
+        if !self.is_antigravity()
+            || !groups["observed_at_ms"]
+                .as_i64()
+                .is_some_and(|observed| observed > 0 && observed <= now_ms)
+        {
+            return AgyGroupWindows::default();
+        }
+        let name = group.label();
+        let find_window = |period| {
+            let mut fallback = None;
+            for item in groups["items"].as_array().into_iter().flatten() {
+                for window in item["windows"].as_array().into_iter().flatten() {
+                    if window["period"].as_str() != Some(period) {
+                        continue;
+                    }
+                    let bucket_group = match (window["id"].as_str(), period) {
+                        (Some("gemini-5h"), "5h") | (Some("gemini-weekly"), "weekly") => {
+                            Some(AgyQuotaGroup::Gemini)
+                        }
+                        (Some("3p-5h"), "5h") | (Some("3p-weekly"), "weekly") => {
+                            Some(AgyQuotaGroup::ClaudeGpt)
+                        }
+                        _ => None,
+                    };
+                    if bucket_group == Some(group) {
+                        return Some(AgyGroupWindowReading::from_value(window));
+                    }
+                    // 历史组名可补全缺失的桶 ID。有效的其它组桶 ID 始终拥有自己的额度归属。
+                    if bucket_group.is_none() && item["name"] == name && fallback.is_none() {
+                        fallback = Some(AgyGroupWindowReading::from_value(window));
+                    }
+                }
+            }
+            fallback
+        };
+        AgyGroupWindows {
+            five_hour: find_window("5h"),
+            weekly: find_window("weekly"),
+        }
+    }
+
+    /// 投影请求所属组的可用额度，供实际选号和管理摘要共用。
+    /// @param group 请求所属的反重力模型组。
+    /// @param now_ms 当前 UTC 毫秒。
+    /// @return 当前剩余额度以及观测状态。
+    pub fn usage_quota_for_group(&self, group: Option<AgyQuotaGroup>, now_ms: i64) -> UsageQuota {
+        if self.is_claude_code() {
+            return self.usage_quota(now_ms);
+        }
+        let windows = group
+            .map(|group| self.agy_group_windows(group, now_ms))
+            .unwrap_or_default();
+        let mut remaining: Option<f64> = None;
+        let mut reset_pending = false;
+        for window in [windows.five_hour, windows.weekly].into_iter().flatten() {
+            let Some(fraction) = window.effective_remaining_fraction() else {
+                continue;
+            };
+            match window.reset_at {
+                Some(reset) if reset.timestamp_millis() <= now_ms => {
+                    reset_pending = true;
+                    continue;
+                }
+                None if fraction != 1.0 || !window.reset_at_missing => continue,
+                _ => {}
+            }
+            remaining = Some(remaining.map_or(fraction, |previous| previous.min(fraction)));
+        }
+        UsageQuota {
+            remaining: remaining.unwrap_or(0.5),
+            state: if reset_pending {
+                UsageQuotaState::ResetPending
+            } else if remaining.is_some() {
+                UsageQuotaState::Observed
+            } else {
+                UsageQuotaState::Unknown
+            },
+        }
+    }
+
+    /// 判断任一反重力模型组是否等待刷新。@param now_ms 当前 UTC 毫秒。@return 到期状态。
+    pub fn agy_has_reset_pending(&self, now_ms: i64) -> bool {
+        self.is_antigravity()
+            && [AgyQuotaGroup::Gemini, AgyQuotaGroup::ClaudeGpt]
+                .into_iter()
+                .any(|group| {
+                    self.usage_quota_for_group(Some(group), now_ms).state
+                        == UsageQuotaState::ResetPending
+                })
+    }
+
+    /// 读取同模型组仍有效的上游耗尽截止。
+    /// @param group 请求所属组。
+    /// @param now 当前 UTC 时刻。
+    /// @return 同组耗尽窗口中最晚的重置时刻。
+    pub fn agy_group_exhausted_until(
+        &self,
+        group: AgyQuotaGroup,
+        now: DateTime<Utc>,
+    ) -> Option<DateTime<Utc>> {
+        let windows = self.agy_group_windows(group, now.timestamp_millis());
+        [windows.five_hour, windows.weekly]
+            .into_iter()
+            .flatten()
+            .filter(|window| window.effective_remaining_fraction() == Some(0.0))
+            .filter_map(|window| window.reset_at.filter(|reset| *reset > now))
+            .max()
+    }
+
+    /// 判断指定组的有效窗口是否达到已配置的用量控制线。
+    /// @param group 请求所属的反重力模型组。
+    /// @param now 当前 UTC 时刻。
+    /// @return 任一窗口达线时为真。
+    pub fn agy_group_usage_limit_reached(&self, group: AgyQuotaGroup, now: DateTime<Utc>) -> bool {
+        let windows = self.agy_group_windows(group, now.timestamp_millis());
+        [
+            (windows.five_hour, self.five_hour_usage_limit_percent),
+            (windows.weekly, self.seven_day_usage_limit_percent),
+        ]
+        .into_iter()
+        .any(|(window, limit)| {
+            (1..=100).contains(&limit)
+                && window.is_some_and(|window| {
+                    window.reset_at.is_some_and(|reset| reset > now)
+                        && window
+                            .effective_remaining_fraction()
+                            .is_some_and(|fraction| {
+                                (1.0 - fraction) * 100.0 + 1e-9 >= f64::from(limit)
+                            })
+                })
+        })
+    }
+
     /// 投影已观测的普通额度；过期窗口等待刷新，明确零用量允许缺少重置时间。
     /// @param now 当前 UTC 毫秒，用于判断旧周期是否结束。
     /// @return 剩余额度与观测状态；没有有效观测时剩余值保持中性。

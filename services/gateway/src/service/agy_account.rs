@@ -15,17 +15,163 @@ use super::{
     validate_account_usage_limits,
 };
 use crate::error::AppError;
-use crate::model::account::{Account, AccountAuthType, AccountStatus};
+use crate::model::account::{Account, AccountAuthType, AccountStatus, AgyQuotaGroup};
 use crate::model::api_token::ApiToken;
 use crate::model::proxy::ProxyConnection;
 use crate::model::request_diagnostics::DiagnosticParameters;
 use crate::service::agy_contract::{AGY_ACCESS_VALIDITY_SECONDS, AgyAccessSnapshot, AgyModelId};
 use crate::service::runtime_bridge::{AGY_MANAGEMENT_TIMEOUT, agy_capacity, agy_request};
-use crate::service::v3_scheduling::{SchedulingCandidate, SchedulingRequest};
+use crate::service::v3_scheduling::{SchedulingCandidate, SchedulingRequest, send_interval_ms};
 use crate::service::{diagnostics, system_update};
 use crate::store::account_store::AgyCredentialState;
 use crate::store::cache::CacheStore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant as TokioInstant, sleep, timeout_at};
+
+/// 限制临时原生探测容器的两个后台触发来源。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AgyRefreshReason {
+    ResetExpired,
+    ResourceExhausted,
+}
+
+impl AgyRefreshReason {
+    fn cooldown(self) -> Duration {
+        match self {
+            Self::ResetExpired => Duration::from_secs(300),
+            Self::ResourceExhausted => Duration::from_secs(180),
+        }
+    }
+}
+
+/// 账号最近一次后台刷新，以及刷新任务是否仍在运行。
+struct AgyRefreshTrack {
+    in_flight: bool,
+    last_started_at: Instant,
+}
+
+/// 避免到期扫描和请求错误同时启动同一账号的后台刷新。
+pub(super) struct AgyQuotaRefreshCoordinator {
+    slots: Arc<Semaphore>,
+    tracks: Mutex<HashMap<i64, AgyRefreshTrack>>,
+}
+
+impl Default for AgyQuotaRefreshCoordinator {
+    fn default() -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(2)),
+            tracks: Mutex::default(),
+        }
+    }
+}
+
+/// 任务取消、返回或异常退出时归还账号和全局刷新名额。
+struct AgyQuotaRefreshLease {
+    coordinator: Arc<AgyQuotaRefreshCoordinator>,
+    account_id: i64,
+    _slot: OwnedSemaphorePermit,
+}
+
+#[cfg(test)]
+mod quota_refresh_tests {
+    use super::{AgyQuotaRefreshCoordinator, AgyRefreshReason};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    /// 同账号不能重入，满载不留下冷却，两个触发来源分别遵循自己的最短间隔。
+    #[test]
+    fn refresh_deduplicates_and_limits_concurrency_and_retries() {
+        let coordinator = Arc::new(AgyQuotaRefreshCoordinator::default());
+        let start = Instant::now();
+        let reset = AgyRefreshReason::ResetExpired;
+        let exhausted = AgyRefreshReason::ResourceExhausted;
+        let first = coordinator.try_start(1, reset, start).unwrap();
+        let second = coordinator.try_start(2, exhausted, start).unwrap();
+        assert!(
+            coordinator
+                .try_start(1, exhausted, start + Duration::from_secs(400))
+                .is_none()
+        );
+        assert!(coordinator.try_start(3, exhausted, start).is_none());
+        drop(second);
+        drop(coordinator.try_start(3, exhausted, start).unwrap());
+        drop(first);
+        assert!(
+            coordinator
+                .try_start(1, reset, start + Duration::from_secs(299))
+                .is_none()
+        );
+        assert!(
+            coordinator
+                .try_start(1, reset, start + Duration::from_secs(300))
+                .is_some()
+        );
+        assert!(
+            coordinator
+                .try_start(2, exhausted, start + Duration::from_secs(179))
+                .is_none()
+        );
+        assert!(
+            coordinator
+                .try_start(2, exhausted, start + Duration::from_secs(180))
+                .is_some()
+        );
+
+        let _busy = coordinator.tracks.lock().unwrap();
+        assert!(coordinator.try_start(4, reset, start).is_none());
+    }
+}
+
+impl AgyQuotaRefreshCoordinator {
+    fn try_start(
+        self: &Arc<Self>,
+        account_id: i64,
+        reason: AgyRefreshReason,
+        now: Instant,
+    ) -> Option<AgyQuotaRefreshLease> {
+        let mut tracks = self.tracks.try_lock().ok()?;
+        if tracks.get(&account_id).is_some_and(|track| {
+            track.in_flight || now.duration_since(track.last_started_at) < reason.cooldown()
+        }) {
+            return None;
+        }
+        // 取得全局名额后才更新时间，满载的账号可在下次触发时立即参加。
+        let slot = self.slots.clone().try_acquire_owned().ok()?;
+        tracks.insert(
+            account_id,
+            AgyRefreshTrack {
+                in_flight: true,
+                last_started_at: now,
+            },
+        );
+        Some(AgyQuotaRefreshLease {
+            coordinator: self.clone(),
+            account_id,
+            _slot: slot,
+        })
+    }
+
+    /// 移除已删除账号的刷新轨迹。@param id 原账号。@return 无。
+    pub(super) fn forget(&self, id: i64) {
+        self.tracks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&id);
+    }
+}
+
+impl Drop for AgyQuotaRefreshLease {
+    fn drop(&mut self) {
+        let mut tracks = self
+            .coordinator
+            .tracks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(track) = tracks.get_mut(&self.account_id) {
+            track.in_flight = false;
+        }
+    }
+}
 
 /// 重授权等待被取消时也归还本次缓存租约。
 struct AgyReauthLease {
@@ -74,24 +220,12 @@ struct AgyCandidate {
 }
 
 /// 供应商共享额度已耗尽的模型组及其生效截止。
-#[derive(Default, Serialize)]
+#[derive(Serialize)]
 pub(crate) struct AgyQuotaExhaustion {
     #[serde(skip_serializing_if = "Option::is_none")]
     gemini_until: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     claude_gpt_until: Option<DateTime<Utc>>,
-}
-
-impl AgyQuotaExhaustion {
-    fn blocks_model(&self, model: &str) -> bool {
-        if model.starts_with("gemini-") {
-            self.gemini_until.is_some()
-        } else if model.starts_with("claude-") || model.starts_with("gpt-") {
-            self.claude_gpt_until.is_some()
-        } else {
-            false
-        }
-    }
 }
 
 enum AgySelection {
@@ -333,51 +467,10 @@ impl AccountService {
         account: &Account,
         now: DateTime<Utc>,
     ) -> AgyQuotaExhaustion {
-        let mut exhaustion = AgyQuotaExhaustion::default();
-        let groups = &account.usage_data["platform_quota"]["groups"];
-        if !groups["observed_at_ms"]
-            .as_i64()
-            .is_some_and(|observed| observed > 0 && observed <= now.timestamp_millis())
-        {
-            return exhaustion;
+        AgyQuotaExhaustion {
+            gemini_until: account.agy_group_exhausted_until(AgyQuotaGroup::Gemini, now),
+            claude_gpt_until: account.agy_group_exhausted_until(AgyQuotaGroup::ClaudeGpt, now),
         }
-        for group in groups["items"].as_array().into_iter().flatten() {
-            for window in group["windows"].as_array().into_iter().flatten() {
-                let Some(period @ ("5h" | "weekly")) = window["period"].as_str() else {
-                    continue;
-                };
-                let exhausted = match window["remaining_fraction"].as_f64() {
-                    Some(fraction) => fraction == 0.0,
-                    None => window["remaining_amount"].as_u64() == Some(0),
-                };
-                let Some(reset) = window["reset_at"]
-                    .as_str()
-                    .filter(|_| exhausted)
-                    .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-                    .map(|at| at.with_timezone(&Utc))
-                    .filter(|at| *at > now)
-                else {
-                    continue;
-                };
-                // 桶 ID 用于识别供应商模型组，同时兼容已知组名下合法的窗口。
-                let slot = match window["id"].as_str().unwrap_or("").split_once('-') {
-                    Some(("gemini", id_period)) if id_period == period => {
-                        &mut exhaustion.gemini_until
-                    }
-                    Some(("3p", id_period)) if id_period == period => {
-                        &mut exhaustion.claude_gpt_until
-                    }
-                    _ => match group["name"].as_str() {
-                        Some("Gemini Models") => &mut exhaustion.gemini_until,
-                        Some("Claude and GPT models") => &mut exhaustion.claude_gpt_until,
-                        _ => continue,
-                    },
-                };
-                // 同组有多个耗尽窗口时，须等最后一个窗口到重置时间。
-                *slot = (*slot).max(Some(reset));
-            }
-        }
-        exhaustion
     }
 
     async fn agy_model_candidates(
@@ -485,13 +578,14 @@ impl AccountService {
         model: &str,
         streaming: bool,
     ) -> SchedulingRequest {
-        self.selection_scheduler.begin_with_key(
+        self.selection_scheduler.begin_with_quota_group(
             session_key,
             &DiagnosticParameters {
                 model: Some(model.into()),
                 stream: Some(streaming),
                 ..Default::default()
             },
+            AgyQuotaGroup::for_model(model),
         )
     }
 
@@ -582,7 +676,7 @@ impl AccountService {
         let mut refreshing = None;
         let now = Utc::now();
         let mut quota_depleted = false;
-        let mut quota_available = false;
+        let mut usage_limit_reached = false;
         for AgyCandidate {
             model_index: index,
             account,
@@ -602,14 +696,18 @@ impl AccountService {
                 }
                 continue;
             }
-            if check_quota {
-                if models.get(index).is_some_and(|model| {
-                    Self::agy_quota_exhaustion(&account, now).blocks_model(model)
-                }) {
+            // 原工具回执绑定了原生续轮，常规请求与独立历史续轮才按额度观测和控制线过滤。
+            if let Some(group) =
+                AgyQuotaGroup::for_model(&models[index]).filter(|_| check_quota)
+            {
+                if account.agy_group_exhausted_until(group, now).is_some() {
                     quota_depleted = true;
                     continue;
                 }
-                quota_available = true;
+                if account.agy_group_usage_limit_reached(group, now) {
+                    usage_limit_reached = true;
+                    continue;
+                }
             }
             if bound {
                 if let Some(state) = refresh {
@@ -620,34 +718,42 @@ impl AccountService {
                 request.selected(&account, binding);
                 return Ok(AgySelection::Ready(index, account, request));
             }
-            if self.get_account_rpm_status(&account).await?.saturated {
-                continue;
-            }
             if let Some(state) = refresh {
                 refreshing.get_or_insert(AgySelection::Refreshing(account.id, state));
                 continue;
             }
             tier = Some(index);
             let capacity = self.get_account_capacity_info(&account).await;
+            let next_send_ms = self
+                .selection_scheduler
+                .store
+                .next_send(account.id, send_interval_ms(account.rpm_limit))
+                .await?;
             candidates.push(SchedulingCandidate {
                 account,
                 active_units: capacity.current_concurrency_units,
                 max_units: capacity.max_concurrency_units,
                 queued: capacity.queued,
                 queued_units: capacity.queued_request_units,
-                next_send_ms: 0,
+                next_send_ms,
             });
         }
         let Some(index) = tier else {
             if let Some(refreshing) = refreshing {
                 return Ok(refreshing);
             }
+            if usage_limit_reached && quota_depleted {
+                return Err(AppError::TooManyRequests(
+                    "可用 AGY 账号对应模型组额度已耗尽或达到配置的用量上限".into(),
+                ));
+            }
+            if usage_limit_reached {
+                return Err(AppError::TooManyRequests(
+                    "所有可用 AGY 账号对应模型组均已达到配置的用量上限".into(),
+                ));
+            }
             if quota_depleted {
-                return if quota_available {
-                    Err(AppError::AdmissionLimited { retry_after: 1 })
-                } else {
-                    Err(AppError::TooManyRequests("AGY 对应模型组额度已用尽".into()))
-                };
+                return Err(AppError::TooManyRequests("AGY 对应模型组额度已用尽".into()));
             }
             return Err(AppError::ServiceUnavailable(
                 "没有支持该模型的AGY账号".into(),
@@ -1182,6 +1288,58 @@ impl AccountService {
         Ok(())
     }
 
+    /// 尝试异步刷新账号共享额度，调用方无需等待。
+    /// @param account_id 原账号 ID。@param reason 到期或上游耗尽。
+    /// @return 成功领取后台名额时为真。
+    pub(crate) fn trigger_agy_quota_refresh(
+        self: &Arc<Self>,
+        account_id: i64,
+        reason: AgyRefreshReason,
+    ) -> bool {
+        let Some(lease) = self
+            .agy_quota_refresh
+            .try_start(account_id, reason, Instant::now())
+        else {
+            return false;
+        };
+        let service = self.clone();
+        tokio::spawn(async move {
+            let _lease = lease;
+            let Ok(_update_activity) = system_update::admission() else {
+                return;
+            };
+            let refresh = async {
+                if service
+                    .agy_quota_refresh_allowed(account_id, reason)
+                    .await?
+                {
+                    service.refresh_usage(account_id).await?;
+                }
+                Ok::<_, AppError>(())
+            };
+            if let Err(error) = refresh.await {
+                tracing::debug!(account_id, ?reason, %error, "AGY 后台额度刷新失败");
+            }
+        });
+        true
+    }
+
+    /// 读取触发后最新的账号和额度状态。@param account_id 原账号。
+    /// @param reason 触发来源。@return 是否仍可进行后台刷新。
+    pub(super) async fn agy_quota_refresh_allowed(
+        &self,
+        account_id: i64,
+        reason: AgyRefreshReason,
+    ) -> Result<bool, AppError> {
+        let account = self.store.get_by_id(account_id).await?;
+        Ok(account.is_antigravity()
+            && account.status == AccountStatus::Active
+            && self.work_controls.snapshot(account_id).await?.work_enabled
+            && self.store.agy_credential_state(account_id).await?.phase == "ready"
+            && (reason != AgyRefreshReason::ResetExpired
+                || account.agy_has_reset_pending(Utc::now().timestamp_millis())))
+    }
+
     /// 刷新账号能力与平台额度。@param id 原账号。@return 同次持久化的用量视图。
     pub(super) async fn refresh_agy_usage(&self, id: i64) -> Result<Value, AppError> {
         let state = self.store.agy_credential_state(id).await?;
@@ -1310,6 +1468,8 @@ impl AccountService {
             "concurrency",
             "priority",
             "rpm_limit",
+            "five_hour_usage_limit_percent",
+            "seven_day_usage_limit_percent",
             "agy_system_prompt_homoglyph_enabled",
             "agy_system_prompt_as_user_reminder",
             "agy_progress_prompt",
@@ -1434,6 +1594,9 @@ impl AccountService {
                 .await?;
             }
             self.store.update_options(&candidate, &options).await?;
+        }
+        if current.rpm_limit != candidate.rpm_limit {
+            self.selection_scheduler.account_updated(id);
         }
         if fields.contains_key("status") {
             let status_changed = current.status != candidate.status;

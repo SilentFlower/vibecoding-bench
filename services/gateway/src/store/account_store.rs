@@ -1321,6 +1321,12 @@ impl AccountStore {
 
     pub async fn delete(&self, id: i64) -> Result<(), AppError> {
         let mut transaction = self.pool.begin().await?;
+        for table in ["gateway_session_bindings", "gateway_account_send_state"] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE account_id=$1"))
+                .bind(id)
+                .execute(&mut *transaction)
+                .await?;
+        }
         sqlx::query("DELETE FROM account_credential_states WHERE account_id=$1")
             .bind(id)
             .execute(&mut *transaction)

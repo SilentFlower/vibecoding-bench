@@ -6,8 +6,12 @@ import type { WindowUsageStats } from '../api';
 const props = defineProps<{
   stats?: WindowUsageStats | null;
   label: string;
+  titlePrefix?: string;
+  hideEmptyPlaceholder?: boolean;
 }>();
 
+const windowLabel = computed(() => props.label === '5h' ? '5 小时' : props.label === '7d' ? '7 天' : props.label);
+const rollingLabel = computed(() => props.label === '每周' ? '7 天' : props.label);
 /** 当前统计是否仍属于未到期的额度周期或最近滚动时间段。 */
 const current = computed(() => {
   const stats = props.stats;
@@ -19,7 +23,7 @@ const current = computed(() => {
 const description = computed(() => {
   const stats = current.value;
   if (!stats) return '尚未提供本地用量统计';
-  const range = stats.basis === 'quota' ? '当前额度周期' : `最近 ${props.label}`;
+  const range = stats.basis === 'quota' ? '当前额度周期' : `最近 ${rollingLabel.value}`;
   const notes = [`${range}内经过网关的请求，费用按模型 API 单价折算`];
   if (stats.unpriced_requests) notes.push(`${stats.unpriced_requests} 次请求费用未知`);
   if (stats.partial_requests) notes.push(`${stats.partial_requests} 次请求用量不完整`);
@@ -40,9 +44,9 @@ function compact(value: number): string {
 
 <template>
   <div v-if="current" class="usage-stats">
-    <InfoTooltip :label="`查看${label}完整费用统计`" content-class="usage-cost-bubble">
-      <template #trigger><span class="usage-stats-line"><template v-if="current.basis === 'rolling'">最近 {{ label }} · </template>{{ compact(current.requests) }} 请求 · {{ compact(current.tokens) }} Token · <template v-if="current.requests > 0 && current.unpriced_requests === current.requests">费用未知</template><template v-else>{{ current.unpriced_requests || current.partial_requests ? '已知' : '折算' }} ${{ current.cost_usd.toFixed(2) }}</template><template v-if="current.estimated_total_cost_usd != null"> · 预计总费用 ${{ current.estimated_total_cost_usd.toFixed(2) }}</template></span></template>
-      <header><span>{{ label === '5h' ? '5 小时' : label === '7d' ? '7 天' : label }}用量统计</span><small>网关记录</small></header>
+    <InfoTooltip :label="`查看${titlePrefix ? titlePrefix + ' ' : ''}${label}完整费用统计`" content-class="usage-cost-bubble">
+      <template #trigger><span class="usage-stats-line"><template v-if="current.basis === 'rolling'">最近 {{ rollingLabel }} · </template>{{ compact(current.requests) }} 请求 · {{ compact(current.tokens) }} Token · <template v-if="current.requests > 0 && current.unpriced_requests === current.requests">费用未知</template><template v-else>{{ current.unpriced_requests || current.partial_requests ? '已知' : '折算' }} ${{ current.cost_usd.toFixed(2) }}</template><template v-if="current.estimated_total_cost_usd != null"> · 预计总费用 ${{ current.estimated_total_cost_usd.toFixed(2) }}</template></span></template>
+      <header><span>{{ titlePrefix ? titlePrefix + ' · ' : '' }}{{ windowLabel }}用量统计</span><small>网关记录</small></header>
       <dl class="usage-bubble-grid">
         <div><dt>请求数</dt><dd>{{ current.requests.toLocaleString('zh-CN') }}</dd></div>
         <div><dt>Token</dt><dd>{{ current.tokens.toLocaleString('zh-CN') }}</dd></div>
@@ -53,5 +57,5 @@ function compact(value: number): string {
       <p v-if="current.estimated_total_cost_usd != null" class="usage-bubble-estimate">预计总费用由当前费用与官方用量比例估算。</p>
     </InfoTooltip>
   </div>
-  <p v-else class="usage-record-start">统计待更新</p>
+  <p v-else-if="!hideEmptyPlaceholder" class="usage-record-start">统计待更新</p>
 </template>

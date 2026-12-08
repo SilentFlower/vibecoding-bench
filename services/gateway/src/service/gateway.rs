@@ -674,6 +674,11 @@ impl GatewayService {
         self.usage_store.summaries(accounts, Utc::now()).await
     }
 
+    /// 取得与反重力入口共用的用量存储。@return 进程内的共享实例。
+    pub(crate) fn usage_store(&self) -> &Arc<UsageStore> {
+        &self.usage_store
+    }
+
     /// 构造本次请求的上游 session 改写上下文。
     ///
     /// @param account 已选定且通过 admission 的账号。
