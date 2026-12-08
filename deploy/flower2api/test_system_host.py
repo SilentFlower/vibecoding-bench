@@ -28,10 +28,12 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from system_update_contract import PROJECT_LIBRARY_FINGERPRINT, project_library_receipt_name
-from system_update_host import ControlHealthTimeout, HostDeployment, _database_schema_sha256, pull_image
+from system_update_host import (ControlHealthTimeout, DockerImageNotFound, HostDeployment, _database_schema_sha256,
+    _docker_read_json, pull_image)
 from runtime_files import atomic_json, atomic_text
 from system_update_gate import STARTUP_DATABASE_RECORD, read_gate
 from system_update_database import assert_quiescent, create_snapshot, restore_snapshot
+from system_update_image_records import ContainerInventoryUnavailable
 from runtime_names import account_container_prefix
 from tui_kernel_catalog import ABI, DIRECTORY as TUI_KERNEL_DIRECTORY, SENDER_MOUNT as TUI_KERNEL_MOUNT
 from tui_kernel_update import KERNEL_LABEL, KERNEL_ROLLOUT_LABEL
@@ -1555,3 +1557,179 @@ class HostMetadataTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class CandidateImageCleanupTests(unittest.TestCase):
+    """校验精确删除、其它受管部署和全部容器引用。"""
+
+    def setUp(self):
+        """建立有精确来源的旧候选镜像。@return 无。"""
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        self.host = HostDeployment({'deployment': 'synthetic', 'state_root': str(root / 'state'),
+            'data_root': str(root), 'env_file': str(root / 'env')})
+        self.reference = 'ghcr.io/silentflower/vibebench-v3-control:v3-ci-124-1'
+        self.entry = {'role': 'control', 'reference': self.reference, 'release': 'ci-124-1', 'revision': 'a' * 40,
+            'config_digest': 'sha256:' + 'b' * 64, 'registry_digest': 'sha256:' + 'c' * 64}
+        self.digest = self.reference.rsplit(':', 1)[0] + '@' + self.entry['registry_digest']
+        self.image = {'Id': self.entry['config_digest'], 'Os': 'linux', 'Architecture': 'amd64',
+            'Config': {'Labels': {'vibebench.product': 'v3', 'vibebench.role': 'control', 'vibebench.release': 'ci-124-1',
+                'vibebench.parent-revision': self.entry['revision']}}, 'RepoTags': [self.reference], 'RepoDigests': [self.digest]}
+        self.inspect_control = Mock(return_value=None)
+
+    def _exercise(self, containers=(), *, digest_only=False, networks=()):
+        if digest_only:
+            self.image['RepoTags'] = []
+        remaining = set(self.image['RepoTags'] + self.image['RepoDigests'])
+        removal = []
+
+        def read_json(path, *, missing_ok=False):
+            if path == '/containers/json?all=1':
+                return containers() if callable(containers) else list(containers)
+            if path.startswith('/networks?'):
+                self.assertFalse(missing_ok)
+                return list(networks)
+            self.assertTrue(missing_ok)
+            self.assertTrue(path.startswith('/containers/') and path.endswith('/json'), path)
+            return self.inspect_control(path.split('/')[2])
+
+        def docker(*args):
+            match args:
+                case ('image', 'inspect', ref):
+                    if ref not in remaining:
+                        raise DockerImageNotFound('合成镜像不存在')
+                    return json.dumps([self.image])
+                case ('ps', '-aq', '--filter', _):
+                    return ''
+                case ('image', 'rm', ref):
+                    removal.append(args)
+                    remaining.clear()
+                    return ''
+            raise AssertionError(args)
+
+        with patch('system_update_host.docker', side_effect=docker), \
+                patch('system_update_host._docker_read_json', side_effect=read_json):
+            result = self.host.cleanup({'selection': {}}, [], [], candidates=[self.entry])
+        return result, removal
+
+    def test_unrelated_containers_do_not_block_own_legacy_cleanup(self):
+        """第三方和无部署标签的容器只保护其自身引用。@return 无。"""
+        unrelated = {'Id': 'dead-third-party', 'ImageID': 'sha256:' + '9' * 64, 'Image': 'example/gost:test',
+            'Labels': {'vibebench.deployment': 'different'}, 'State': 'dead', 'Names': []}
+        ephemeral = {'Id': 'ephemeral', 'ImageID': 'sha256:' + '8' * 64, 'Image': 'example/short:test',
+            'Labels': {'vibebench.product': 'v3', 'vibebench.role': 'account'}, 'State': 'running'}
+        result, calls = self._exercise(Mock(side_effect=[[unrelated, ephemeral], [unrelated]]))
+        self.assertEqual([self.reference], result['removed'])
+        self.assertEqual([('image', 'rm', self.reference)], calls)
+        self.inspect_control.assert_not_called()
+
+    def test_other_managed_owner_and_stopped_container_protect_the_cache(self):
+        """外部署证据和任何仍存在的容器镜像分别保护候选。@return 无。"""
+        for item in ({'Id': 'other', 'ImageID': 'sha256:' + '9' * 64,
+                'Labels': {'vibebench.product': 'v3', 'vibebench.deployment': 'other'}},
+                {'Id': 'stopped', 'ImageID': self.image['Id'], 'State': 'exited', 'Labels': {}}):
+            with self.subTest(container=item), patch('system_update_host._local_image_matches') as verify:
+                result, calls = self._exercise([item])
+                self.assertEqual([self.reference], result['retained'])
+                self.assertEqual([], calls)
+                verify.assert_not_called()
+
+    def test_dead_container_retains_each_summary_image_identity(self):
+        """dead 容器不需 inspect 就能按标签、实际 ID 或清单摘要保护镜像。@return 无。"""
+        for identity in ({'Image': self.reference}, {'ImageID': self.image['Id']},
+                {'ImageManifestDescriptor': {'digest': self.entry['registry_digest']}}):
+            dead = {'Id': 'dead-reference', 'Image': 'example/untagged:old', 'ImageID': 'sha256:' + '9' * 64,
+                'State': 'dead', 'Names': [], 'Labels': {}, **identity}
+            with self.subTest(identity=identity), patch('system_update_host._local_image_matches') as verify:
+                result, calls = self._exercise([dead])
+                self.assertEqual([self.reference], result['retained'])
+                self.assertEqual([], calls)
+                verify.assert_not_called()
+        self.inspect_control.assert_not_called()
+
+    def _managed(self, state):
+        return {'Id': 'control', 'State': state, 'ImageID': 'sha256:' + '9' * 64,
+            'Labels': {'vibebench.product': 'v3', 'vibebench.deployment': 'synthetic', 'vibebench.role': 'gateway'}}
+
+    def test_managed_control_missing_from_inspect_and_summary_can_be_skipped(self):
+        """受管控制端在 inspect 404 后亦从摘要消失，剩余候选照常回收。@return 无。"""
+        summaries = Mock(side_effect=[[self._managed('running')], [], []])
+        result, calls = self._exercise(summaries)
+        self.assertEqual([self.reference], result['removed'])
+        self.assertEqual([('image', 'rm', self.reference)], calls)
+        self.inspect_control.assert_called_once_with('control')
+        self.assertEqual(3, summaries.call_count)
+
+    def test_managed_control_needs_readable_environment_while_present(self):
+        """摘要仍列出的受管控制端若无法核对 Env，候选延期并保留。@return 无。"""
+        for failure in (None, ContainerInventoryUnavailable('读取失败'), {'Id': 'control', 'Config': {}}):
+            with self.subTest(failure=failure):
+                self.inspect_control.side_effect = failure if isinstance(failure, RuntimeError) else None
+                self.inspect_control.return_value = failure
+                summaries = Mock(return_value=[self._managed('dead')])
+                result, calls = self._exercise(summaries)
+                self.assertEqual([self.reference], result['retained'])
+                self.assertEqual([], calls)
+                self.assertEqual(2 if failure is None else 1, summaries.call_count)
+
+    def test_managed_control_environment_still_protects_the_frozen_reference(self):
+        """补查受管控制端的 Env 继续保护未运行的镜像。@return 无。"""
+        self.inspect_control.return_value = {'Id': 'control', 'Config': {'Env': ['V3_CONTROL_IMAGE=' + self.reference]}}
+        result, calls = self._exercise([self._managed('exited')])
+        self.assertEqual([self.reference], result['retained'])
+        self.assertEqual([], calls)
+        self.inspect_control.assert_called_once_with('control')
+
+    def test_network_ownership_uses_summary_without_follow_up_inspect(self):
+        """直接按网络摘要标签判断共享 daemon，无需依赖随后仍可 inspect。@return 无。"""
+        networks = [{'Id': 'transient-network',
+            'Labels': {'vibebench.product': 'v3', 'vibebench.deployment': 'other'}}]
+        result, calls = self._exercise(networks=networks)
+        self.assertEqual([self.reference], result['retained'])
+        self.assertEqual([], calls)
+        result, calls = self._exercise()
+        self.assertEqual([self.reference], result['removed'])
+        self.assertEqual([('image', 'rm', self.reference)], calls)
+
+    def test_docker_transport_distinguishes_not_found_from_other_failures(self):
+        """仅明确的 HTTP 404 可进入控制端消失确认。@return 无。"""
+        with patch('system_update_host.subprocess.run') as command:
+            command.return_value = SimpleNamespace(stdout=b'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n')
+            self.assertIsNone(_docker_read_json('/containers/control/json', missing_ok=True))
+            self.assertEqual(['docker', 'system', 'dial-stdio'], command.call_args.args[0])
+            self.assertIn(b'GET /containers/control/json HTTP/1.1', command.call_args.kwargs['input'])
+            with self.assertRaises(ContainerInventoryUnavailable):
+                _docker_read_json('/containers/json?all=1')
+            command.return_value = SimpleNamespace(stdout=b'HTTP/1.1 500 Error\r\nContent-Length: 0\r\n\r\n')
+            with self.assertRaises(ContainerInventoryUnavailable):
+                _docker_read_json('/containers/control/json', missing_ok=True)
+
+    def test_classic_cleanup_protection_keys_exclude_missing_descriptor(self):
+        """经典存储缺少 descriptor 摘要时，前检与最终复核只使用实际保护键。@return 无。"""
+        with patch.object(self.host, '_image_protected_by_daemon', wraps=self.host._image_protected_by_daemon) as protect:
+            result, _ = self._exercise()
+        self.assertEqual([self.reference], result['removed'])
+        self.assertEqual(2, protect.call_count)
+        for call in protect.call_args_list:
+            self.assertNotIn(None, call.args[1])
+
+    def test_fresh_container_use_after_config_verification_retains_the_image(self):
+        """镜像内容核对期间出现停止容器时，最终引用复核保留原镜像。@return 无。"""
+        stopped = {'Image': self.image['Id'], 'State': {'Status': 'exited'}, 'Config': {}}
+        with patch.object(self.host, '_container_inventory', side_effect=[[], [stopped]]), \
+                patch('system_update_host._local_image_matches', return_value=True) as verify:
+            result, removed = self._exercise()
+        verify.assert_called_once()
+        self.assertEqual([self.reference], result['retained'])
+        self.assertEqual([], removed)
+
+    def test_digest_only_matches_exact_source_and_foreign_aliases_are_preserved(self):
+        """拉取中断只留仓库摘要仍可回收，外来别名保留。@return 无。"""
+        result, calls = self._exercise(digest_only=True)
+        self.assertEqual([self.reference], result['removed'])
+        self.assertEqual([('image', 'rm', self.digest)], calls)
+        self.image['RepoTags'] = [self.reference, 'another/same:foreign']
+        result, calls = self._exercise()
+        self.assertEqual([self.reference], result['retained'])
+        self.assertEqual([], calls)

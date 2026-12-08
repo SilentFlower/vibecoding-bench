@@ -41,14 +41,17 @@ class ClusterStore:
         finally:
             connection.close()
 
-    def get(self, node_id: int) -> dict:
+    def get(self, node_id: int, *, wait_for_writer: bool = True) -> dict:
         """读取内部节点记录，调用方不可直接向浏览器返回。
 
         :param node_id: 中央节点 ID。
+        :param wait_for_writer: 是否沿用 SQLite 的原数据库占用等待。
         :return: 含公开配置和已确认主机公钥的内部记录。
         """
         connection = self.database()
         try:
+            if not wait_for_writer:
+                connection.execute('PRAGMA busy_timeout=0')
             row = connection.execute('SELECT * FROM cluster_nodes WHERE id=?', (node_id,)).fetchone()
             if row is None:
                 raise ValueError('节点不存在')

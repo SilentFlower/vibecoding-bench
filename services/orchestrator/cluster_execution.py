@@ -25,6 +25,8 @@ from cluster_environment import EnvironmentFence, fence_environment, restore_fen
 from cluster_deployment import node_network_name
 from cluster_owner_state import validate_owner_preparation
 from cluster_archive import AgyArchiveIdentity, ArchiveIdentity
+from cluster_environment_operations import TRANSFER_CLEANUP
+from cluster_migration_cleanup import TransferCleanupScope, cleanup_transfer_files
 from cluster_migration_profiles import PROFILE_NAMES, ProfileReference, read_profile
 from cluster_migration_files import ArchiveExport, ImportStage, MigrationCliIdentity, MigrationFiles
 from cluster_verification import pending_run_programs
@@ -35,6 +37,7 @@ from native_kernel_upgrade import status as native_kernel_status
 from physical_features import physical_features_summary
 from runtime_files import atomic_json, directory_fd
 from system_update_contract import strict_json
+from system_update_gate import UPDATE_GATE
 
 
 class NodePreparation(BaseModel):
@@ -283,7 +286,7 @@ class NodeExecution:
                 raise ValueError('节点环境存在未登记或代次不匹配的执行记录')
 
     @contextmanager
-    def _locked(self, *, read_only: bool = False, environment_id: str | None = None):
+    def _locked(self, *, read_only: bool = False, environment_id: str | None = None, blocking: bool = True):
         if environment_id is not None and not re.fullmatch('[a-f0-9]{32}', environment_id):
             raise ValueError('节点环境操作锁身份无效')
         parent = self.data if environment_id is None else self.data / 'node-locks'
@@ -298,7 +301,8 @@ class NodeExecution:
             if not S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077 or metadata.st_nlink != 1:
                 raise ValueError('节点操作锁权限或类型无效')
             # 观察只尝试共享锁，环境列表不会等待安装或迁移；跨进程准备继续串行核对容量。
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB if read_only else fcntl.LOCK_EX)
+            flags = fcntl.LOCK_SH if read_only else fcntl.LOCK_EX
+            fcntl.flock(lock, flags | fcntl.LOCK_NB if read_only or not blocking else flags)
             yield
         finally:
             os.close(lock)
@@ -620,6 +624,24 @@ class NodeExecution:
                 raise ValueError('目标存在缺少运行目录的实际角色，请先对账')
             atomic_json(tombstone, receipt)
             return receipt
+
+    def cleanup_migration_transfer(self, scope: TransferCleanupScope) -> dict:
+        """在原环境锁内回收中央已确认终态的传输文件。
+        @param scope 中央认证并冻结的原操作。@return 精确归属及文件回收统计。
+        """
+        if (scope.deployment_id != self.deployment or scope.node_key != self.node_key
+                or (scope.direction == 'export') != (scope.source_node_key == self.node_key)):
+            raise ValueError('迁移回收节点或方向不一致')
+
+        def check():
+            if UPDATE_GATE.state()['phase'] != 'idle':
+                raise RuntimeError('节点维护期间延期迁移回收')
+
+        with self._locked(environment_id=scope.environment_id, blocking=False):
+            check()
+            return {'protocol': 1, 'node_key': self.node_key, 'deployment': self.deployment,
+                'operation_id': scope.operation_id, **cleanup_transfer_files(
+                    self.data, scope.operation_id, check, scope=scope)}
 
     def stage_import(self, request: ImportStage) -> dict:
         """建立目标节点单环境的私有上传暂存区。
@@ -1046,7 +1068,8 @@ def execute_operation(executor: NodeExecution, operation: str, raw: bytes) -> di
         'prepare-import': (ImportPreparation, executor.prepare_import),
         'activate-import': (ImportActivation, executor.activate_import),
         'restore-source': (EnvironmentFence, executor.restore_source),
-        'revoke-import': (ImportRevocation, executor.revoke_import)}
+        'revoke-import': (ImportRevocation, executor.revoke_import),
+        TRANSFER_CLEANUP: (TransferCleanupScope, executor.cleanup_migration_transfer)}
     if operation not in operations:
         raise ValueError('节点执行操作无效')
     request_type, action = operations[operation]

@@ -23,7 +23,7 @@ import time
 import uuid
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import datetime
 from http.client import HTTPConnection
 from importlib.util import module_from_spec, spec_from_file_location
@@ -99,34 +99,45 @@ def verify_retention(output: Path) -> dict:
     with tempfile.TemporaryDirectory(prefix='v3-update-retention-') as temporary:
         root = Path(temporary)
         try:
-            for index in range(4):
+            # 带一个实际层，避免经典存储拒绝仅含配置的 scratch 导出。
+            (root / 'payload').write_bytes(os.urandom(64 * 1024))
+            revision = 'a' * 40
+            for index in range(6):
                 release, selection = f'ci-{counter + index}-1', {}
                 for role in ('control', 'account'):
                     reference = f'ghcr.io/silentflower/vibebench-v3-{role}:v3-{release}'
                     references.append(reference)
-                    (root / 'Dockerfile').write_text('FROM scratch\n'
-                        f'LABEL vibebench.product="v3" vibebench.role="{role}" vibebench.release="{release}" vibebench.verification="retention"\n')
+                    (root / 'Dockerfile').write_text('FROM scratch\nCOPY payload /payload\n'
+                        f'LABEL vibebench.product="v3" vibebench.role="{role}" vibebench.release="{release}" '
+                        f'vibebench.parent-revision="{revision}" vibebench.verification="retention"\n')
                     subprocess.run(['docker', 'build', '-t', reference, str(root)], check=True, capture_output=True)
                     image = client.images.get(reference)
                     selection[role] = {'reference': reference, 'release': release, 'registry_digest': image.id,
-                        'config_digest': _image_config_digest(reference)}
+                        'config_digest': _image_config_digest(reference), 'revision': revision}
                 installations.append({'selection': selection})
             current, history = installations[3], list(reversed(installations[:3]))
             old = installations[0]['selection']['control']['reference']
             pin = client.containers.create(old, ['/synthetic-never-start'], network_mode='none',
                 labels={'vibebench.verification': 'system-update-retention'})
-            host = HostDeployment({'state_root': str(root / 'updates'), 'data_root': str(root), 'env_file': str(root / 'v3.env')})
-            first = host.cleanup(current, history, [])
+            host = HostDeployment({'state_root': str(root / 'updates'), 'data_root': str(root), 'env_file': str(root / 'v3.env'),
+                'deployment': 'system-retention-fixture'})
+            retired = [{**entry, 'role': role} for role, entry in installations[4]['selection'].items()]
+            prepared = [{**entry, 'role': role} for role, entry in installations[5]['selection'].items()]
+            prepared_references = {item['reference'] for item in prepared}
+            first = host.cleanup(current, history, [], candidates=retired + prepared,
+                live_protection=lambda: nullcontext(prepared_references))
+            assert all(item['reference'] in first['removed'] for item in retired), first
+            assert prepared_references <= set(first['retained']), first
             assert old in first['retained'], first
             assert installations[0]['selection']['account']['reference'] in first['removed'], first
             pin.remove()
             pin = None
             second = host.cleanup(current, history, [])
             assert old in second['removed'], second
-            for installation in [current, *history[:2]]:
+            for installation in [current, *history[:2], installations[5]]:
                 for entry in installation['selection'].values():
                     client.images.get(entry['reference'])
-            report = {'passed': True, 'scene': '真实容器引用保护、当前及最近两个完整组合保留、精确旧镜像回收',
+            report = {'passed': True, 'scene': '真实容器引用保护、当前及最近两组历史、最新准备保护及废弃候选回收',
                 'with_container_reference': first, 'after_container_removed': second, 'real_model_calls': 0}
             atomic_json(output / 'results.json', report)
             return report

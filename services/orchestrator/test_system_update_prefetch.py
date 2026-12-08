@@ -1,9 +1,11 @@
 """核对候选预取只处理材料，保留节点运行和原准备记录。"""
 
+import json
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from cluster_deployment import NodeImagePreparationError
 from cluster_nodes import NodeConfiguration
 from cluster_ssh import NodeSshError
 from runtime_files import atomic_json
@@ -88,3 +90,28 @@ class PrefetchTests(unittest.TestCase):
         with patch('system_update_prefetch.from_env') as client, self.assertRaises(ValueError):
             prefetch(self.request, self.fixture.root, self.fixture.root / 'prefetch', self.operation_path)
         client.assert_not_called()
+
+    def test_partial_prefetch_keeps_first_role_evidence(self):
+        """第二角色失败时，第一角色的写前记录和实际镜像已独立落盘。@return 无。"""
+        from system_update_image_records import image_record
+        records = self.fixture.root / 'prefetch-records'
+        records.mkdir(mode=0o700)
+        image = image_record('control', {'release': 'ci-123-1', 'revision': 'a' * 40,
+            'reference': 'ghcr.io/silentflower/vibebench-v3-control:v3-ci-123-1',
+            'config_digest': 'sha256:' + 'b' * 64, 'registry_digest': 'sha256:' + 'c' * 64})
+
+        def prepare(_node, *, record, selection):
+            record(image, False)
+            data = json.loads((records / self.node['node_key'] / 'control.json').read_text())
+            self.assertIsNone(data['image']['image_id'])
+            self.assertEqual(self.request['operation_id'], data['operation_id'])
+            self.assertEqual(self.node['revision'], data['node_revision'])
+            record({**image, 'image_id': image['config_digest']}, False)
+            raise NodeImagePreparationError('合成的第二角色失败')
+        with patch('system_update_prefetch.from_env', return_value=Mock()), \
+                patch('system_update_prefetch.NodeDeployment.prefetch_images', side_effect=prepare):
+            result = prefetch(self.request, self.fixture.root, self.fixture.root / 'prefetch', self.operation_path, records=records)
+        self.assertEqual('failed', result['nodes'][0]['phase'])
+        receipt = json.loads((records / self.node['node_key'] / 'control.json').read_text())
+        self.assertEqual(image['config_digest'], receipt['image']['image_id'])
+        self.assertFalse((records / self.node['node_key'] / 'account.json').exists())

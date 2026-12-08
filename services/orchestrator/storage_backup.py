@@ -15,6 +15,7 @@ import re
 
 from storage_maintenance import iter_tree_inventory, preserve_metadata, read_storage_json, tree_inventory
 from cluster_backup_index import cluster_backup_scope, verify_cluster_correspondence
+from system_update_image_records import IMAGE_CACHE_DIRECTORY
 
 
 DATABASES = ('gateway/gateway.sqlite', 'bench/db.sqlite','node-execution.sqlite','node-execution-local.sqlite',
@@ -29,7 +30,8 @@ _TUI_RUNTIME_CREDENTIAL = re.compile(
 
 
 def _backed_up_path(name: str) -> bool:
-    return _TUI_RUNTIME_CREDENTIAL.fullmatch(name) is None
+    # 协同文件只保存内核锁，离线恢复时由固定宿主重新建立。
+    return name != 'bench/' + IMAGE_CACHE_DIRECTORY and _TUI_RUNTIME_CREDENTIAL.fullmatch(name) is None
 
 
 def _database_digest(database: sqlite3.Connection) -> str:

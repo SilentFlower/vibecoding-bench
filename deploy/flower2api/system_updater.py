@@ -7,6 +7,7 @@ import copy
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -16,6 +17,7 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from source_layout import source_path
@@ -28,9 +30,12 @@ from runtime_files import atomic_json, atomic_text, directory_fd
 from runtime_names import account_rebuild_required
 from storage_maintenance import acquire_storage_lock
 from system_update_contract import (DEPLOYMENT_RE, DOWNLOAD_ROOT, INDEX_LIMIT, MANIFEST_LIMIT,
-    RELEASE_RE, REPOSITORY, SHA_RE, TERMINAL, compatible_data, compatible_scratchpad, fetch_bytes, fetch_repository_file, safe_read, strict_json,
+    RELEASE_RE, REPOSITORY, ROLES, SHA_RE, TERMINAL, compatible_data, compatible_scratchpad, fetch_bytes, fetch_repository_file, safe_read, strict_json,
     utc_now, validate_index, validate_operation, validate_release, verify_signed, validate_migration_plan, validate_migration_evidence)
 from system_update_host import ControlHealthTimeout, HostDeployment
+from system_update_image_records import (CONFIG_SHA, IMAGE_RETAINED_RETRY_SECONDS, IMAGE_RETENTION_PATH,
+    IMAGE_WRITE_RETRY_SECONDS, NODE_KEY, PAGE_SIZE, canonical_uuid, image_record, image_retention_lock,
+    image_write_grace, protection_keys)
 from system_update_gate import CONTROL_HEALTH_TIMEOUT_SECONDS
 
 DONE = TERMINAL | {'prepared'}
@@ -39,6 +44,9 @@ STATE_LIMIT = 8 * 1024 * 1024
 STEP_LIMIT = 64
 FAST_CUTOVER_SETTLE_SECONDS = 30
 ACCOUNT_ROLLOUT_RETRY_SECONDS = 15
+IMAGE_IDLE_RECHECK_SECONDS = 300
+IMAGE_PAGE_CONTINUE_SECONDS = 15
+_LOG = logging.getLogger(__name__)
 
 
 class UpdateConflict(ValueError):
@@ -81,8 +89,12 @@ class SystemUpdater:
         """
         self.policy = validate_policy(policy)
         self.root = Path(policy['state_root'])
+        self.bench = Path(policy['data_root']) / 'bench'
         self.backend = backend or HostDeployment(policy)
         self.lock = threading.RLock()
+        self.idle_image_cleanup = threading.Lock()
+        self.image_cleanup_cursor = ''
+        self.image_retry_after: dict[str, float] = {}
         self.worker = None
         self.rollout_worker = None
         self.rollout_retry = None
@@ -509,7 +521,7 @@ class SystemUpdater:
         prepared_id = body.get('prepared_operation_id')
         if prepared_id is not None and action != 'install':
             raise ValueError('仅安装可消费已准备候选')
-        with self.lock:
+        with self._retention_change():
             path = self.root / 'operations' / body['operation_id'] / 'operation.json'
             if path.exists():
                 previous = self._operation(body['operation_id'])
@@ -551,12 +563,13 @@ class SystemUpdater:
             if (action != 'prepare' and selected['release']['release'] == original['release']['release']
                     and selected['selection'] == original['selection']):
                 raise UpdateConflict('目标组合已经安装')
+            previous_operation = self.state.get('last_operation')
             revision = str(uuid.uuid4())
             operation = {'schema_version': 1, 'operation_id': body['operation_id'], 'action': action,
                 'request': copy.deepcopy(body), 'target_release': target['release'], 'target': target,
                 'original': original, 'selected': selected, 'revision': revision,
                 'epoch': str(uuid.uuid4()), 'phase': 'preparing', 'created_at': utc_now(), 'updated_at': utc_now(),
-                'error': None, 'blockers': [], 'cancel_requested': False, 'node_backup_requested': False}
+                'error': None, 'blockers': [], 'cancel_requested': False, 'node_backup_requested': False, 'image_acquisitions': {}}
             if prepared_id is not None:
                 if 'prepared_images' in prepared:
                     operation['prepared_images'] = prepared['prepared_images']
@@ -566,7 +579,8 @@ class SystemUpdater:
             folder.mkdir(mode=0o700)
             self.state.update(revision=revision, active_operation=body['operation_id'], last_operation=body['operation_id'])
             self._record(operation)
-            self.worker = threading.Thread(target=self._execute, args=(operation,), daemon=True, name='v3-system-install')
+            self.worker = threading.Thread(target=self._execute, args=(operation, previous_operation),
+                daemon=True, name='v3-system-install')
             self.worker.start()
             return self._public_operation(operation)
 
@@ -580,18 +594,19 @@ class SystemUpdater:
             return self._operation(operation['operation_id']).get('cancel_requested') is True
 
     def _finish(self, operation: dict, phase: str, **fields) -> None:
-        with self.lock:
+        with self._retention_change():
             if phase in ('cancelled', 'failed', 'restored') and (operation.get('cluster_nodes') or {}).get('phase') == 'background':
                 operation.pop('cluster_nodes')
             self.state['active_operation'] = None
             operation['completion_revision'] = self.state['revision']
             self._phase(operation, phase, **fields)
 
-    def _execute(self, operation: dict) -> None:
+    def _execute(self, operation: dict, previous_operation: str | None = None) -> None:
         descriptor = None
         try:
             selected = operation['selected']
             folder = self.root / 'releases' / operation['target_release']
+            self.cleanup_idle_images(operation['operation_id'], preferred=previous_operation)
             prepared_images = None
             if operation['request'].get('prepared_operation_id'):
                 self.backend.verify_prepared(operation['target'], selected['selection'], folder,
@@ -608,8 +623,15 @@ class SystemUpdater:
                     self._phase(operation, 'preparing', download_progress=value)
                     reported[unit] = (now, value['state'])
 
+                def record_image(role, entry, source, existed, image_id):
+                    with self.lock:
+                        record = image_record(role, entry, image_id)
+                        operation.setdefault('image_acquisitions', {})[source + ':' + role] = {
+                            'source': source, 'existed': existed, 'image': record}
+                        self._record(operation)
+
                 prepared_images = self.backend.prepare(operation['target'], selected['selection'], folder, report,
-                    original_control=operation['original']['selection']['control'])
+                    original_control=operation['original']['selection']['control'], record_image=record_image)
             if self._cancelled(operation):
                 self._finish(operation, 'cancelled')
                 return
@@ -635,7 +657,7 @@ class SystemUpdater:
                 self._finish(operation, 'prepared')
                 return
             inherited_kernel = self._pending_tui_kernel(selected)
-            descriptor = acquire_storage_lock(Path(self.policy['data_root']))
+            descriptor = self._acquire_update_storage()
             operation['fast_transition'] = fast
             operation['rolling_accounts'] = rolling
             # 只切换中央服务可以保留旧账号，主动关闭推理仍由原能力单独决定。
@@ -739,7 +761,7 @@ class SystemUpdater:
                 self.backend.update_environments(operation, selected, lambda: self._record(operation))
             self.backend.health(operation, selected)
             self._phase(operation, 'committing')
-            with self.lock:
+            with self._retention_change():
                 selected['installed_at'] = utc_now()
                 if operation.get('after'):
                     selected['data_versions'] = operation['after']
@@ -779,7 +801,7 @@ class SystemUpdater:
                 try:
                     self._phase(operation, 'restoring', error=reason)
                     self.backend.restore(operation, lambda: self._record(operation))
-                    with self.lock:
+                    with self._retention_change():
                         self.state['current'] = operation['original']
                         if 'previous_rollout' in operation:
                             self.state['account_rollout_operation'] = operation['previous_rollout']
@@ -790,11 +812,278 @@ class SystemUpdater:
         finally:
             if descriptor is not None:
                 os.close(descriptor)
+            if operation['phase'] in ('cancelled', 'failed', 'restored', 'prepared'):
+                self.cleanup_idle_images(preferred=operation['operation_id'])
             self._start_rollout()
+
+    def _acquire_update_storage(self) -> int:
+        # 等待同进程已开始的回收。对于备份或外部维护，仍沿用原存储锁的非阻塞合同。
+        with self.idle_image_cleanup:
+            return acquire_storage_lock(Path(self.policy['data_root']))
+
+    @contextmanager
+    def _retention_change(self):
+        # 先拿跨进程锁再拿状态锁，持共享锁的编排端可回读私有保护集。
+        with image_retention_lock(self.bench, exclusive=True, create=True), self.lock:
+            yield
+
+    def _image_protections(self) -> tuple[list[dict], set[str]]:
+        with self.lock:
+            installations = [(item, {}) for item in [self.state['current'], *self.state['history'][:2]]]
+            ignored = set()
+            active = self.state.get('active_operation')
+            if active:
+                ignored.add(active)
+                operation = self._operation(active)
+                installations += [(operation['original'], {}), (operation['selected'], operation.get('prepared_images') or {}),
+                    ({'selection': {role: operation['target'][role] for role in ROLES}}, {})]
+            last = self.state.get('last_operation')
+            prepared = self._operation(last) if last else None
+            if self._prepared_candidate(prepared) is not None:
+                ignored.add(last)
+                installations.append((prepared['selected'], prepared.get('prepared_images') or {}))
+            rollout = self._current_rollout()
+            if rollout is not None:
+                installations += [(rollout['original'], {}), (rollout['selected'], {})]
+            entries = [image_record(role, entry, ids.get(role))
+                for installation, ids in installations for role, entry in installation['selection'].items()]
+            return entries, ignored
+
+    def _operation_ids(self, after: str = '') -> list[str]:
+        try:
+            parent = directory_fd(self.root / 'operations')
+        except FileNotFoundError:
+            return []
+        try:
+            with os.scandir(parent) as entries:
+                return sorted(item.name for item in entries
+                    if item.name > after and canonical_uuid(item.name) and item.is_dir(follow_symlinks=False))
+        finally:
+            os.close(parent)
+
+    def _signed_artifacts(self, identifier: str) -> tuple[dict, dict, dict] | None:
+        operation = self._operation(identifier)
+        if operation['phase'] not in DONE:
+            return None
+        request = validate_operation(operation['request'])
+        if (operation['operation_id'] != identifier or request['operation_id'] != identifier
+                or operation['schema_version'] != 1 or operation['action'] not in ('prepare', 'install', 'rollback')
+                or request['target_release'] != operation['target_release'] or not canonical_uuid(operation['epoch'])):
+            raise ValueError('镜像回收操作归属无效')
+        target = self.load_release(request['target_release'], request['target_manifest_sha256'])
+        selection = operation['selected']['selection']
+        if (operation['target'] != target or operation['selected']['release'] != target or set(selection) != set(ROLES)):
+            raise ValueError('镜像回收记录与签名发行不一致')
+        for role, entry in selection.items():
+            source = self.load_release('system-' + entry['release'])
+            if entry != source[role]:
+                raise ValueError('镜像回收组件的签名来源已变化')
+        return operation, target, selection
+
+    def _acquired_images(self, identifier: str, operation: dict, target: dict, selection: dict):
+        saved = operation.get('image_acquisitions')
+        if saved is not None:
+            for value in saved.values():
+                if value['existed'] is not False or value['source'] not in ('bundle', 'registry'):
+                    continue
+                claimed = value['image']
+                role = claimed['role']
+                source = target if value['source'] == 'bundle' else selection
+                actual = image_record(role, source[role], claimed.get('image_id'))
+                if claimed == actual:
+                    yield {**actual, 'operation_id': identifier, 'write_pending': actual['image_id'] is None}
+            return
+        # 旧版提交操作先落盘，随后才写入 Docker。旧终态的已签名选择仍是合法的准备意图。
+        for role in ROLES:
+            saved_id = (operation.get('prepared_images') or {}).get(role)
+            yield {**image_record(role, selection[role], saved_id), 'operation_id': identifier}
+        if (operation.get('download_progress') or {}).get('source') == 'bundle':
+            for role in ROLES:
+                if target[role] != selection[role]:
+                    yield {**image_record(role, target[role]), 'operation_id': identifier}
+
+    def _image_cleanup_receipt(self, identifier: str) -> dict:
+        path = self.root / 'operations' / identifier / 'image-cleanup.json'
+        try:
+            recorded = strict_json(safe_read(path, STATE_LIMIT, private=True), STATE_LIMIT)
+            if recorded['operation_id'] == identifier:
+                return recorded
+        except FileNotFoundError:
+            pass
+        return {'operation_id': identifier, 'references': []}
+
+    def _retired_host_images(self, preferred: str | None, *, respect_cooldown: bool = False) -> list[dict]:
+        protections, ignored = self._image_protections()
+        protected = protection_keys(protections)
+        page = self._operation_ids(self.image_cleanup_cursor)[:PAGE_SIZE + 1]
+        self.image_cleanup_cursor = page[PAGE_SIZE - 1] if len(page) > PAGE_SIZE else ''
+        now = time.monotonic()
+        self.image_retry_after = {ref: until for ref, until in self.image_retry_after.items() if until > now}
+        result = []
+        for identifier in dict.fromkeys((preferred, *page[:PAGE_SIZE])):
+            if identifier is None or identifier in ignored:
+                continue
+            try:
+                checked = self._signed_artifacts(identifier)
+                if checked is None:
+                    continue
+                done = set(self._image_cleanup_receipt(identifier)['references'])
+                for candidate in self._acquired_images(identifier, *checked):
+                    reference = candidate['reference']
+                    if (reference not in done and not (respect_cooldown and reference in self.image_retry_after)
+                            and not protection_keys([candidate]) & protected):
+                        result.append(candidate)
+            except (ValueError, OSError, KeyError, TypeError, AttributeError) as error:
+                _LOG.debug('历史镜像记录延期核对 operation=%s error_type=%s', identifier, type(error).__name__)
+        return result
+
+    @contextmanager
+    def _live_image_protection(self):
+        with image_retention_lock(self.bench, exclusive=False):
+            check = getattr(self.backend, 'check_image_cleanup', None)
+            if check is not None:
+                check()
+            yield protection_keys(self._image_protections()[0])
+
+    def _cleanup_images(self, candidates: list[dict], *, prune_history: bool) -> dict:
+        with self.lock:
+            current, history = self.state['current'], self.state['history']
+        result = self.backend.cleanup(current, history, [], candidates=candidates,
+            live_protection=self._live_image_protection, prune_history=prune_history)
+        self._record_image_cleanup(candidates, result)
+        return result
+
+    def _record_image_cleanup(self, candidates: list[dict], result: dict) -> None:
+        removed, absent, retained = (set(result.get(key, ())) for key in ('removed', 'absent', 'retained'))
+        processed = removed | absent | retained
+        by_operation = {}
+        for item in candidates:
+            identifier, reference = item['operation_id'], item['reference']
+            if reference in processed:
+                flags = by_operation.setdefault(identifier, {})
+                flags[reference] = flags.get(reference, False) or item.get('write_pending', False)
+        now, monotonic = time.time(), time.monotonic()
+        for identifier, flags in by_operation.items():
+            recorded = self._image_cleanup_receipt(identifier)
+            references = set(recorded['references'])
+            absent_since = dict(recorded.get('absent_since') or {})
+            for reference, pending in flags.items():
+                if reference in retained and reference not in removed | absent:
+                    self.image_retry_after[reference] = monotonic + IMAGE_RETAINED_RETRY_SECONDS
+                    absent_since.pop(reference, None)
+                    continue
+                # 未确认的 Docker 写入可能在调用中断后完成。宽限后再次缺席才收口。
+                if reference in absent and reference not in removed and pending:
+                    remaining = image_write_grace(absent_since, reference, now)
+                    if remaining:
+                        self.image_retry_after[reference] = monotonic + min(IMAGE_WRITE_RETRY_SECONDS, remaining)
+                        continue
+                references.add(reference)
+                absent_since.pop(reference, None)
+                self.image_retry_after.pop(reference, None)
+            updated = {**recorded, 'references': sorted(references)}
+            if absent_since or 'absent_since' in recorded:
+                updated['absent_since'] = absent_since
+            if updated != recorded:
+                atomic_json(self.root / 'operations' / identifier / 'image-cleanup.json', updated)
+
+    def cleanup_idle_images(self, operation_id: str | None = None, *, preferred: str | None = None) -> None:
+        """在空闲门禁内顺带收口废弃候选，失败由周期重试。
+        @param operation_id 自身处于准备前的原操作。@param preferred 优先核对刚失效的原操作。@return 无。
+        """
+        if not self.idle_image_cleanup.acquire(blocking=False):
+            return
+        descriptor = None
+        try:
+            with self.lock:
+                active = self.state.get('active_operation')
+                if active and (active != operation_id or self._operation(active)['phase'] != 'preparing'):
+                    return
+            cursor = self.image_cleanup_cursor
+            candidates = self._retired_host_images(preferred, respect_cooldown=operation_id is None and preferred is None)
+            if not candidates:
+                return
+            try:
+                descriptor = acquire_storage_lock(Path(self.policy['data_root']))
+            except (OSError, ValueError):
+                self.image_cleanup_cursor = cursor
+                raise
+            result = self._cleanup_images(candidates, prune_history=False)
+            if result.get('removed'):
+                _LOG.info('已回收废弃更新镜像 references=%s', result['removed'])
+        except Exception as error:
+            _LOG.debug('宿主候选镜像延期回收 error_type=%s', type(error).__name__)
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+            self.idle_image_cleanup.release()
+
+    def _node_artifacts(self, identifier: str, body: dict, operation: dict, selection: dict) -> list[dict]:
+        if not operation.get('node_prefetch_image'):
+            return []
+        directory = self.root / 'operations' / identifier / 'prefetch-records' / body['node_key']
+        candidates = []
+        for role in ROLES:
+            try:
+                record = strict_json(safe_read(directory / (role + '.json'), private=True))
+            except FileNotFoundError:
+                continue
+            expected = {'operation_id': identifier, 'epoch': operation['epoch'], 'deployment': body['deployment'],
+                'node_id': body['node_id'], 'node_key': body['node_key'], 'config_sha256': body['config_sha256']}
+            if (any(record.get(key) != value for key, value in expected.items())
+                    or type(record.get('node_revision')) is not int or record['existed'] is not False):
+                continue
+            image = image_record(role, selection[role], record['image'].get('image_id'))
+            if image == record['image']:
+                candidates.append({**image, 'operation_id': identifier, 'write_pending': image['image_id'] is None})
+        if operation.get('node_prefetch_records') is True or directory.exists() or directory.is_symlink():
+            return candidates
+        # 已发布的旧 helper 无角色文件，仅复用已写到原操作的同节点结果。
+        for peer in (operation.get('cluster_nodes') or {}).get('nodes', ()):
+            if (peer.get('node_id') != body['node_id'] or peer.get('node_key') != body['node_key']
+                    or peer.get('revision') != body['node_revision'] or peer.get('phase') != 'prepared'):
+                continue
+            for role, image_id in (peer.get('images') or {}).items():
+                candidates.append({**image_record(role, selection[role], image_id), 'operation_id': identifier})
+        return candidates
+
+    def node_image_retention(self, body: dict) -> dict:
+        """通过固定鉴权 UDS 提供 SSH 节点的保护集及已失效来源。
+        @param body 原部署、节点配置及分页游标。@return 有界的私有保留视图。
+        """
+        if (set(body) != {'deployment', 'node_id', 'node_key', 'node_revision', 'config_sha256', 'after', 'protection_only'}
+                or body['deployment'] != self.policy['deployment']
+                or any(type(body[key]) is not int or body[key] <= 0 for key in ('node_id', 'node_revision'))
+                or not isinstance(body['node_key'], str) or not NODE_KEY.fullmatch(body['node_key'])
+                or not isinstance(body['config_sha256'], str) or not CONFIG_SHA.fullmatch(body['config_sha256'])
+                or body['after'] is not None and not canonical_uuid(body['after'])
+                or type(body['protection_only']) is not bool):
+            raise ValueError('节点镜像保留查询范围无效')
+        with self.lock:
+            protected, ignored = self._image_protections()
+            revision = self.state['revision']
+        result = {'protocol': 1, 'deployment': body['deployment'], 'node_key': body['node_key'],
+            'revision': revision, 'protected': protected, 'candidates': [], 'next': None}
+        if body['protection_only']:
+            return result
+        page = self._operation_ids(body['after'] or '')[:PAGE_SIZE + 1]
+        if len(page) > PAGE_SIZE:
+            result['next'] = page[PAGE_SIZE - 1]
+        for identifier in page[:PAGE_SIZE]:
+            if identifier in ignored:
+                continue
+            try:
+                checked = self._signed_artifacts(identifier)
+                if checked is not None:
+                    operation, _, selection = checked
+                    result['candidates'].extend(self._node_artifacts(identifier, body, operation, selection))
+            except (ValueError, OSError, KeyError, TypeError, AttributeError) as error:
+                _LOG.debug('节点历史镜像延期核对 operation=%s error_type=%s', identifier, type(error).__name__)
+        return result
 
     def _clean(self, operation: dict) -> None:
         try:
-            result = self.backend.cleanup(self.state['current'], self.state['history'], [operation['original']])
+            result = self._cleanup_images(self._retired_host_images(None), prune_history=True)
             if self.policy['schema_version'] == 2:
                 result['database_snapshots'] = self.backend.cleanup_database_snapshots({operation['operation_id']})
             self._finish(operation, 'succeeded', cleanup=result, error=None)
@@ -811,7 +1100,8 @@ class SystemUpdater:
         """
         if set(body) != {'expected_revision'} or action not in ('cancel', 'recover'):
             raise ValueError('更新控制参数无效')
-        with self.lock:
+        change = self._retention_change() if action == 'recover' else self.lock
+        with change:
             if body['expected_revision'] != self.state['revision']:
                 raise UpdateConflict('平台现场版本已经变化')
             operation = self._operation(identifier)
@@ -836,7 +1126,7 @@ class SystemUpdater:
     def _recover(self, operation: dict) -> None:
         descriptor = None
         try:
-            descriptor = acquire_storage_lock(Path(self.policy['data_root']))
+            descriptor = self._acquire_update_storage()
             if operation.get('node_prefetch_image'):
                 self.backend.cancel_node_prefetch(operation, lambda: self._record(operation))
             if operation['phase'] in ('cleaning', 'succeeded_cleanup_pending'):
@@ -866,7 +1156,7 @@ class SystemUpdater:
             if (folder / 'before.env').exists():
                 self._phase(operation, 'restoring')
                 self.backend.restore(operation, lambda: self._record(operation))
-                with self.lock:
+                with self._retention_change():
                     self.state['current'] = operation['original']
                     if 'previous_rollout' in operation:
                         self.state['account_rollout_operation'] = operation['previous_rollout']
@@ -880,6 +1170,8 @@ class SystemUpdater:
         finally:
             if descriptor is not None:
                 os.close(descriptor)
+            if operation['phase'] in ('cancelled', 'failed', 'restored'):
+                self.cleanup_idle_images(preferred=operation['operation_id'])
             self._start_rollout()
 
     def resume(self) -> None:
@@ -887,7 +1179,7 @@ class SystemUpdater:
 
         :return: None。
         """
-        with self.lock:
+        with self._retention_change():
             identifier = self.state.get('active_operation')
             if not identifier:
                 self._start_rollout()
@@ -932,6 +1224,9 @@ class UpdateHTTPHandler(BaseHTTPRequestHandler):
                 result = engine.status()
             elif self.command == 'GET' and self.path == '/releases':
                 result = engine.releases()
+            elif self.command == 'POST' and self.path == IMAGE_RETENTION_PATH:
+                self._reply(200, engine.node_image_retention(body))
+                return
             elif self.command == 'POST' and self.path == '/maintenance/stopped-environment':
                 from system_update_stopped_host import stopped_evidence
                 self._reply(200, stopped_evidence(engine, body))
@@ -1008,6 +1303,14 @@ def main() -> None:
     os.chmod(socket_path, 0o600)
     server.token, server.engine = token, engine
     engine.resume()
+
+    def cleanup_idle():
+        while True:
+            engine.cleanup_idle_images()
+            time.sleep(IMAGE_PAGE_CONTINUE_SECONDS if engine.image_cleanup_cursor else IMAGE_IDLE_RECHECK_SECONDS)
+
+    threading.Thread(target=cleanup_idle, daemon=True, name='v3-image-retention').start()
+
     def periodic():
         # 检查只更新提示；重启后的随机抖动避免多实例同步请求公开目录。
         while True:

@@ -101,7 +101,7 @@ class MigrationApiTests(unittest.TestCase):
         self.assertEqual(202, self.client.post(self.path + '/' + self.fixture.operation + '/cancel').status_code)
         self.assertEqual('cancelled', self.settled()['phase'])
         self.assertEqual('ready', self.fixture.store.assignment(1)['phase'])
-        self.assertEqual({}, self.gate.active)
+        self.assertNotIn('node-migration:' + self.fixture.operation, self.gate.active.values())
 
     def test_account_boundary_validation_and_history_omit_private_fields(self) -> None:
         """跨账号、未知字段和非法操作由公开边界拒绝。:return: None。"""

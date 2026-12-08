@@ -509,6 +509,46 @@ class NodeMigrations:
             (phase, json.dumps(record, ensure_ascii=False, allow_nan=False), time.time(), operation_id))
 
 
+def _migration_tables(connection) -> tuple[str, ...]:
+    return ('node_migrations', 'agy_node_migrations') if ClusterStore.has_agy_nodes(connection) else ('node_migrations',)
+
+
+def terminal_migration(store: ClusterStore, operation_id: str) -> dict | None:
+    """读取唯一同名且已终态的迁移，不依赖当前账号仍存在。
+    @param store 中央节点存储。@param operation_id 原迁移 ID。@return 已确认终态或空。
+    """
+    connection = store.database()
+    try:
+        statement = ' UNION ALL '.join(
+            f'SELECT *, {int(table == "agy_node_migrations")} AS agy FROM {table} WHERE operation_id=?'
+            for table in _migration_tables(connection))
+        rows = connection.execute(statement, (operation_id,) * statement.count('?')).fetchall()
+    finally:
+        connection.close()
+    if len(rows) == 1 and rows[0]['phase'] in _TERMINAL:
+        row = dict(rows[0])
+        record = json.loads(row['record_json'])
+        if (record['last_confirmed_phase'] == row['phase'] and record['operation_id'] == operation_id
+                and record['account_id'] == row['account_id']):
+            return {**row, 'record': record}
+    return None
+
+
+def terminal_migration_page(store: ClusterStore, after: str, limit: int) -> list[str]:
+    """按原主键轮转终态迁移，避免账号列表的二十条近期历史过滤。
+    @param store 中央存储。@param after 上页最后的键。@param limit 当前巡检批量。
+    @return 有序操作 ID。
+    """
+    connection = store.database()
+    try:
+        tables = _migration_tables(connection)
+        query = ' UNION '.join(f"SELECT operation_id FROM {table} WHERE operation_id>? "
+            "AND phase IN ('completed','cancelled')" for table in tables)
+        return [row[0] for row in connection.execute(query + ' ORDER BY operation_id LIMIT ?', (*((after,) * len(tables)), limit))]
+    finally:
+        connection.close()
+
+
 def pristine_target_migration(migration: dict, node_id: int) -> bool:
     """识别尚未建立目标副本的原迁移，允许先更新空目标组件。
 

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shlex
+import sqlite3
 import threading
 import time
 import uuid
@@ -15,17 +16,19 @@ from pathlib import Path
 from urllib.error import HTTPError
 
 from docker import DockerClient
-from docker.errors import NotFound
+from docker.errors import DockerException, NotFound
+from requests.exceptions import RequestException
 
 from account_runtime import RuntimeBusy
 from agy_node_contract import AgyControl, AgyLocation, AgyPreparation
-from cluster_deployment import image_config_digest, node_container_name
+from cluster_deployment import image_config_digest, node_container_name, track_node_image_writes
 from cluster_execution import NodeInspection
 from account_isolation import ISOLATION_VERSION, ROLE_COLUMNS, ROLE_LABELS
 from cluster_environment import EnvironmentFence
-from cluster_image_cleanup import cleanup_node_images
+from cluster_image_cleanup import cleanup_node_candidates, cleanup_node_images
 from cluster_migration_errors import MigrationFailure
-from cluster_migrations import pristine_target_migration
+from cluster_migration_cleanup import MigrationCleanupSchedule, cleanup_terminal_migration
+from cluster_migrations import pristine_target_migration, terminal_migration_page
 from cluster_migration_maintenance import paused_migration_lease, paused_migration_record
 from cluster_node_recovery import RESTORE_NODE_DATA
 from cluster_profile_reader import profile_reader_source
@@ -34,9 +37,14 @@ from cluster_transport import NodeTransport
 from cluster_update_gate import NodeGateCommand
 from runtime_files import atomic_json, private_directory
 from system_update_gate import UPDATE_GATE
+from system_update_image_records import node_image_view, protection_keys
 from system_update_rollout import tui_install_node, tui_install_record, tui_install_scope
 from tui_kernel_catalog import DIRECTORY as TUI_KERNEL_DIRECTORY
 from tui_kernel_update import KERNEL_TIMEOUT, image_kernel_identity, kernel_command, kernel_receipt, rollout_request
+
+
+_SYNC_INTERVAL = 15
+_MIGRATION_PAGE_SIZE = 32
 
 
 class NodeSynchronizationWait(RuntimeBusy):
@@ -52,6 +60,10 @@ class NodeSynchronization:
         self.version = version
         self.boot_id = uuid.uuid4().hex
         self.image_proofs = {}
+        self.migration_cleanup_cursor = ''
+        self.migration_cleanup_schedule = MigrationCleanupSchedule()
+        self.image_cleanup_cursors = {}
+        self.image_candidate_cooldowns = {}
         self.cancelled_platforms = set()
         self.stopping = threading.Event()
         self.slots = threading.BoundedSemaphore(2)
@@ -72,11 +84,33 @@ class NodeSynchronization:
             try:
                 self.service.resume_removals()
                 self.synchronize()
-                self._cleanup_ready_nodes()
             except Exception:
                 # 单个不可用节点的实际原因由各自安装作业持久化，扫描不会影响其他节点。
                 pass
-            self.stopping.wait(15)
+            try:
+                self._cleanup_migrations()
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError, sqlite3.Error):
+                # 某项历史证据暂不可读时，下一轮继续，镜像和组件巡检保持独立。
+                pass
+            try:
+                self._cleanup_ready_nodes()
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError, sqlite3.Error):
+                pass
+            self.stopping.wait(_SYNC_INTERVAL)
+
+    def _cleanup_migrations(self) -> None:
+        if UPDATE_GATE.state()['phase'] != 'idle':
+            return
+        page = terminal_migration_page(self.service.store, self.migration_cleanup_cursor, _MIGRATION_PAGE_SIZE)
+        deadline = time.monotonic() + _SYNC_INTERVAL
+        for operation_id in page:
+            if self.stopping.is_set() or UPDATE_GATE.state()['phase'] != 'idle' or time.monotonic() >= deadline:
+                return
+            cleanup_terminal_migration(self.service, self.runtime, operation_id, UPDATE_GATE,
+                schedule=self.migration_cleanup_schedule)
+            self.migration_cleanup_cursor = operation_id
+        if len(page) < _MIGRATION_PAGE_SIZE:
+            self.migration_cleanup_cursor = ''
 
     def _cleanup_ready_nodes(self) -> None:
         if UPDATE_GATE.state()['phase'] != 'idle':
@@ -85,7 +119,8 @@ class NodeSynchronization:
             saved = row.get('preparation') or {}
             if self.stopping.is_set():
                 return
-            if row['kind'] != 'ssh' or row.get('removal') or saved.get('state') != 'prepared' or saved.get('release') != self.runtime.release_id:
+            if row['kind'] != 'ssh' or row.get('removal') or not (saved.get('release') or saved.get('current_release')
+                    or saved.get('original_preparation')):
                 continue
             with self.service.lock:
                 lock = self.service.operation_locks.setdefault(row['id'], threading.Lock())
@@ -96,8 +131,24 @@ class NodeSynchronization:
                 if current['revision'] != row['revision']:
                     continue
                 with UPDATE_GATE.admission('cluster-node-image-cleanup'):
-                    cleanup_node_images(self.service, row['id'], self.runtime.deployment, self.runtime.release_id)
-            except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+                    host_scope, view = None, None
+                    if os.environ.get('V3_UPDATE_SOCKET_DIR'):
+                        host_scope = {**current, 'config_sha256': hashlib.sha256(current['config_json'].encode()).hexdigest()}
+                        view = node_image_view(self.runtime.deployment, host_scope, self.image_cleanup_cursors.get(row['id']))
+                        self.image_cleanup_cursors[row['id']] = view['next']
+                    try:
+                        cleanup_node_images(self.service, row['id'], self.runtime.deployment, self.runtime.release_id,
+                            host_scope=host_scope)
+                    finally:
+                        version = (current['node_key'], current['revision'], current['config_json'], current['preparation_json'],
+                            (view or {}).get('revision'), frozenset(protection_keys((view or {}).get('protected', ()))))
+                        previous, cooldowns = self.image_candidate_cooldowns.get(row['id'], (None, {}))
+                        if previous != version:
+                            cooldowns = {}
+                            self.image_candidate_cooldowns[row['id']] = (version, cooldowns)
+                        cleanup_node_candidates(self.service, current, self.runtime.deployment, self.runtime.release_id,
+                            host_scope=host_scope, view=view, cooldowns=cooldowns)
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError, DockerException, RequestException):
                 # 原维护目录暂不可读或平台正在切换时，保留原证据供下次扫描。
                 continue
             finally:
@@ -738,7 +789,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 self.status(node_id, revision, 'prefetching', current_release=job['old_release'])
                 # 平台已阻断时沿原维护证明预取，普通预取仍可让位于中央切换。
                 with UPDATE_GATE.node_image_fetch(activity) if maintenance is None else nullcontext():
-                    prefetched = installer.prefetch_images(node)
+                    prefetched = installer.prefetch_images(node, record=track_node_image_writes(node, row))
                 self._prepare_tui_kernel(node, remote, row, job, prefetched[2].attrs)
                 if job.get('platform_operation'):
                     self._check_platform(job)

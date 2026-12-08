@@ -22,12 +22,14 @@ from uvicorn import Config, Server
 
 from cluster_agent import _node_socket, create_node_app
 from cluster_agent_client import node_agent_request
-from cluster_environment_operations import ENVIRONMENT_OPERATIONS
+from cluster_environment_operations import ENVIRONMENT_OPERATIONS, TRANSFER_CLEANUP
 from cluster_execution import main as execution_main
+from cluster_migration_cleanup import TransferCleanupScope
 from cluster_draft_login_contract import DraftLoginScope, DraftLoginSettings, DraftLoginWork, draft_preparation_sha256
 from cluster_runtime_host import NodeRuntimeHost
 from cluster_deployment import node_container_name
 from cluster_ssh import _run as run_ssh_command
+from runtime_files import atomic_json, private_directory
 from test_cluster_runtime_host import _HostedRuntime
 from test_cluster_draft_login import _DraftRuntime
 import test_cluster_execution as execution_fixture
@@ -145,6 +147,30 @@ class NodeAgentTests(unittest.TestCase):
                 result = self.call(operation, {})
                 self.assertFalse(result['ok'])
                 self.assertEqual('ValidationError', result['error_type'])
+
+    def test_migration_cleanup_authenticates_and_reuses_the_environment_lock(self) -> None:
+        """真实节点 UDS 复用客户端和环境锁，拒绝错误状态及节点归属。@return 无。"""
+        scope = TransferCleanupScope(operation_id='c' * 32, deployment_id='synthetic',
+            source_node_key=self.fixture.node_key, node_key=self.fixture.node_key, account_id=1,
+            environment_id='e' * 32, assignment_revision=1, direction='export', phase='completed', platform='claude')
+        root = self.data / 'node-migrations' / scope.operation_id
+        private_directory(root)
+        private_directory(root / 'exports')
+        atomic_json(root / 'operation.json', {'node_key': scope.node_key, 'direction': scope.direction,
+            'identity': scope.model_dump(exclude={'node_key', 'direction', 'phase', 'platform'})})
+        archive = root / 'exports' / ('b' * 32 + '.tar')
+        archive.write_bytes(b'fixture')
+        payload = scope.model_dump()
+        for change in ({'phase': 'reconcile'}, {'node_key': 'f' * 32}):
+            self.assertFalse(self.call(TRANSFER_CLEANUP, {**payload, **change})['ok'])
+        with self.fixture.executor._locked(environment_id=scope.environment_id):
+            self.assertFalse(self.call(TRANSFER_CLEANUP, payload)['ok'])
+            self.assertTrue(archive.exists())
+        result = self.call(TRANSFER_CLEANUP, payload)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual((1, 7), (result['result']['files'], result['result']['bytes']))
+        self.assertFalse(archive.exists())
+        self.assertTrue((root / 'operation.json').exists())
 
     def test_private_response_budget_preserves_original_large_capture(self) -> None:
         """真实UDS保留超过旧256KiB限制的原请求快照。:return: None。"""

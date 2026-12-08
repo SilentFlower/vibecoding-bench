@@ -73,6 +73,37 @@ class EssentialBackupTests(unittest.TestCase):
         self.assertEqual({}, document['excluded'])
         self.assertEqual('full', document['mode'])
 
+    def test_shared_image_lock_is_rebuilt_after_backup_restore(self) -> None:
+        """完整备份和存储盘点保留业务数据，锁目录由恢复后服务重新创建。@return 无。"""
+        from system_update_image_records import IMAGE_CACHE_DIRECTORY, image_retention_lock
+        _, credential = self._prepare()
+        bench = self.root / 'bench'
+        locks = bench / IMAGE_CACHE_DIRECTORY
+        target = self.root.parent / 'backup'
+        with image_retention_lock(bench, exclusive=True, create=True):
+            first = (locks / 'retention.lock').stat()
+            self.assertEqual(0o700, locks.stat().st_mode & 0o777)
+            self.assertEqual(0o600, first.st_mode & 0o777)
+            self.assertEqual(0, first.st_size)
+            with self.assertRaises(BlockingIOError):
+                with image_retention_lock(bench, exclusive=False):
+                    self.fail('排他保护期间不应获得共享锁')
+            self._backup(target, full=True)
+        self.assertTrue((target / 'data' / credential.relative_to(self.root)).exists())
+        self.assertFalse((target / 'data' / locks.relative_to(self.root)).exists())
+        self.assertTrue(verify_backup_data(target)['isolated_restore'])
+        with image_retention_lock(bench, exclusive=False):
+            self.assertEqual(first.st_ino, (locks / 'retention.lock').stat().st_ino)
+        restored = self.root.parent / 'restored'
+        shutil.copytree(target / 'data', restored)
+        with image_retention_lock(restored / 'bench', exclusive=True, create=True):
+            self.assertEqual(0o600, (restored / 'bench' / IMAGE_CACHE_DIRECTORY / 'retention.lock').stat().st_mode & 0o777)
+        with patch.object(manage, 'command', return_value=''), patch.object(
+                manage, 'inspect_images', return_value={'release': 'test-only'}):
+            plan = manage.storage(self.values)
+        self.assertNotIn('cluster-image-cache', json.dumps(plan))
+        self.assertEqual(first.st_ino, (locks / 'retention.lock').stat().st_ino)
+
     def test_full_backup_keeps_native_history_and_excludes_v2_oauth_files(self) -> None:
         """完整备份保留原账号和原生历史，排除临时 RT 副本。@return 无。"""
         home, credential = self._prepare()

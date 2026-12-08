@@ -113,7 +113,7 @@ class FakeDeployment:
         self.blocked = False
         return True
 
-    def cleanup(self, *args):
+    def cleanup(self, *args, **kwargs):
         """模拟定向清理。:param args: 安装及保留记录。@return 结果。"""
         self.calls.append('cleanup')
         if self.fail == 'cleanup':
@@ -309,6 +309,178 @@ class SystemUpdaterTests(unittest.TestCase):
         self.assertEqual(self.backend.calls.count('prepare'), 1)
         self.assertEqual(self.backend.verified_prepared_images, self.backend.prepared_images)
         self.assertLess(self.backend.calls.index('verify_prepared'), self.backend.calls.index('block'))
+
+    def _historical_image_operation(self, phase, *, current=False):
+        number = 200 + len(list((self.root / 'operations').iterdir()))
+        build = copy.deepcopy(self.fixture.build)
+        build['release'] = f'ci-{number}-1'
+        for role, entry in build['images'].items():
+            entry['reference'] = f'ghcr.io/silentflower/vibebench-v3-{role}:v3-ci-{number}-1'
+            entry['registry_digest'] = 'sha256:' + hashlib.sha256(f'{number}-{role}-registry'.encode()).hexdigest()
+            entry['config_digest'] = 'sha256:' + hashlib.sha256(f'{number}-{role}-config'.encode()).hexdigest()
+        manifest = self.fixture.root / f'build-{number}.json'
+        manifest.write_text(json.dumps(build))
+        folder = self.root / 'releases' / f'system-ci-{number}-1'
+        release = create_release(manifest, self.fixture.policy, folder, self.fixture.key, [number, 1], '历史候选')
+        identifier = str(uuid.uuid4())
+        body = {**self.request(), 'operation_id': identifier, 'target_release': release['release'],
+            'target_manifest_sha256': hashlib.sha256((folder / 'system-release.json').read_bytes()).hexdigest()}
+        operation = {'operation_id': identifier, 'schema_version': 1, 'phase': phase,
+            'revision': self.engine.state['revision'], 'epoch': str(uuid.uuid4()),
+            'action': 'prepare' if phase == 'prepared' else 'install', 'target': release, 'target_release': release['release'],
+            'request': body, 'original': self.engine.state['current'],
+            'selected': {'release': release, 'selection': {role: release[role] for role in ('control', 'account')}}}
+        with self.engine._retention_change():
+            if current:
+                self.engine.state['last_operation'] = identifier
+                if phase != 'prepared':
+                    self.engine.state['active_operation'] = identifier
+            self.engine._record(operation)
+        return operation
+
+    def test_existing_operation_files_replay_and_keep_live_prepared(self) -> None:
+        """旧版四种终态直接回补，最新有效 prepared 保留到被取代。@return 无。"""
+        retired = [self._historical_image_operation(phase) for phase in ('prepared', 'failed', 'cancelled', 'restored')]
+        latest = self._historical_image_operation('prepared', current=True)
+        observed = []
+        def remove(current, history, active, *, candidates, live_protection, prune_history):
+            with live_protection() as live:
+                self.assertIn(latest['target']['control']['reference'], live)
+                observed.extend(candidates)
+            return {'removed': [entry['reference'] for entry in candidates]}
+        with patch.object(self.backend, 'cleanup', side_effect=remove):
+            self.engine.cleanup_idle_images()
+            self.engine.cleanup_idle_images()
+        self.assertEqual({item['operation_id'] for item in retired}, {item['operation_id'] for item in observed})
+        self.assertEqual(8, len(observed))
+        self.assertEqual(latest['operation_id'], self.engine.status()['prepared_candidate']['operation_id'])
+
+    def test_interrupted_image_write_is_rechecked_after_an_absent_scan(self) -> None:
+        """Docker 迟到发布的角色仍由原终态记录回收。@return 无。"""
+        from system_update_image_records import image_record
+        operation = self._historical_image_operation('failed')
+        entry = image_record('control', operation['target']['control'])
+        operation['image_acquisitions'] = {'registry:control': {'source': 'registry', 'existed': False, 'image': entry}}
+        self.engine._record(operation)
+        receipt = self.root / 'operations' / operation['operation_id'] / 'image-cleanup.json'
+        observed = []
+
+        def cleanup(current, history, active, *, candidates, **options):
+            observed.append(candidates)
+            return {'absent' if len(observed) == 1 else 'removed': [entry['reference']]}
+
+        with patch.object(self.backend, 'cleanup', side_effect=cleanup):
+            self.engine.cleanup_idle_images()
+            first = json.loads(receipt.read_text())
+            self.assertEqual([], first['references'])
+            self.assertIn(entry['reference'], first['absent_since'])
+            self.engine.cleanup_idle_images()
+            self.assertEqual(1, len(observed))
+            self.engine.cleanup_idle_images(preferred=operation['operation_id'])
+        self.assertEqual([[{**entry, 'operation_id': operation['operation_id'], 'write_pending': True}]] * 2, observed)
+        self.assertEqual([entry['reference']], json.loads(receipt.read_text())['references'])
+
+    def test_pending_failed_image_closes_after_a_fresh_absent_check(self) -> None:
+        """持续缺席达到宽限后收口，重启继承原缺席时间。@return 无。"""
+        from system_update_image_records import IMAGE_WRITE_GRACE_SECONDS, image_record
+        operation = self._historical_image_operation('failed')
+        identifier = operation['operation_id']
+        entry = image_record('control', operation['target']['control'])
+        reference = entry['reference']
+        operation['image_acquisitions'] = {'registry:control': {'source': 'registry', 'existed': False, 'image': entry}}
+        self.engine._record(operation)
+        receipt = self.root / 'operations' / identifier / 'image-cleanup.json'
+        now = 1000
+        clock = SimpleNamespace(time=lambda: now, monotonic=lambda: now)
+        with patch('system_updater.time', clock), patch.object(self.backend, 'cleanup', return_value={'absent': [reference]}) as remove:
+            self.engine.cleanup_idle_images()
+            now += IMAGE_WRITE_GRACE_SECONDS - 1
+            restored = self.new_engine(self.policy, self.backend)
+            restored.cleanup_idle_images()
+            self.assertEqual({reference: 1000}, json.loads(receipt.read_text())['absent_since'])
+            self.assertEqual([], json.loads(receipt.read_text())['references'])
+            now += 1
+            restored.cleanup_idle_images()
+            restored.cleanup_idle_images()
+        self.assertEqual(3, remove.call_count)
+        self.assertEqual([reference], json.loads(receipt.read_text())['references'])
+
+    def test_idle_cleanup_skips_storage_lock_when_no_candidate_is_due(self) -> None:
+        """空闲无到期候选时避免存储锁，生命周期事件可立即再次核对。@return 无。"""
+        with patch('system_updater.acquire_storage_lock') as storage, patch.object(self.backend, 'cleanup') as remove:
+            self.engine.cleanup_idle_images()
+            storage.assert_not_called()
+            remove.assert_not_called()
+
+        operation = self._historical_image_operation('failed')
+        retained = [operation['target'][role]['reference'] for role in ('control', 'account')]
+        with patch.object(self.backend, 'cleanup', return_value={'retained': retained}) as remove:
+            self.engine.cleanup_idle_images()
+            with patch('system_updater.acquire_storage_lock') as storage:
+                self.engine.cleanup_idle_images()
+                storage.assert_not_called()
+            remove.assert_called_once()
+            self.engine.cleanup_idle_images(preferred=operation['operation_id'])
+        self.assertEqual(2, remove.call_count)
+
+    def test_install_waits_for_its_own_cleanup_storage_lock(self) -> None:
+        """空闲回收与安装并发时，安装等待本进程释放存储锁。@return 无。"""
+        self._historical_image_operation('failed')
+        cleaning, release, switching = threading.Event(), threading.Event(), threading.Event()
+        acquire = self.engine._acquire_update_storage
+
+        def cleanup(*args, **options):
+            cleaning.set()
+            if not release.wait(5):
+                self.fail('合成回收等待超时')
+            return {'removed': []}
+
+        def transition_storage():
+            switching.set()
+            return acquire()
+
+        with patch.object(self.backend, 'cleanup', side_effect=cleanup), \
+                patch.object(self.engine, '_acquire_update_storage', side_effect=transition_storage):
+            worker = threading.Thread(target=self.engine.cleanup_idle_images)
+            worker.start()
+            try:
+                self.assertTrue(cleaning.wait(2))
+                self.engine.submit('install', self.request())
+                self.assertTrue(switching.wait(3))
+                self.assertEqual('preparing', self.engine.status()['operation']['phase'])
+            finally:
+                release.set()
+                worker.join(5)
+            self.assertEqual('succeeded', self.join()['operation']['phase'])
+
+    def test_node_retention_uses_partial_role_and_original_scope(self) -> None:
+        """旧回执与新逐角色记录来自同一节点，备选视图回读保护最新准备。@return 无。"""
+        from system_update_image_records import image_record
+        old = self._historical_image_operation('cancelled')
+        new = self._historical_image_operation('failed')
+        current = self._historical_image_operation('prepared', current=True)
+        node_key = 'a' * 32
+        operation_id = new['operation_id']
+        source_id = old['operation_id']
+        old['node_prefetch_image'] = 'fixture'
+        old['cluster_nodes'] = {'nodes': [{'node_id': 2, 'node_key': node_key, 'revision': 3,
+            'phase': 'prepared', 'images': {'control': 'sha256:' + '1' * 64}}]}
+        new.update(node_prefetch_image='fixture', node_prefetch_records=True)
+        self.engine._record(old)
+        self.engine._record(new)
+        entry = image_record('account', new['target']['account'])
+        atomic_json(self.root / 'operations' / operation_id / 'prefetch-records' / node_key / 'account.json',
+            {'operation_id': operation_id, 'deployment': 'test', 'node_id': 2, 'node_key': node_key, 'node_revision': 2,
+             'config_sha256': 'b' * 64, 'epoch': new['epoch'], 'image': entry, 'existed': False})
+        body = {'deployment': 'test', 'node_id': 2, 'node_key': node_key, 'node_revision': 3,
+            'config_sha256': 'b' * 64, 'after': None, 'protection_only': False}
+        result = self.engine.node_image_retention(body)
+        self.assertEqual({(source_id, 'control'), (operation_id, 'account')},
+            {(item['operation_id'], item['role']) for item in result['candidates']})
+        pending = [item['operation_id'] for item in result['candidates'] if item.get('write_pending')]
+        self.assertEqual([operation_id], pending)
+        self.assertIn(current['target']['control']['reference'], {item['reference'] for item in result['protected']})
+        self.assertEqual([], self.engine.node_image_retention({**body, 'node_key': 'c' * 32})['candidates'])
 
     def test_missing_prepared_material_keeps_original_in_service(self) -> None:
         """候选失效在关闭准入前返回重下载入口。@return 无。"""
@@ -657,7 +829,7 @@ class SystemUpdaterTests(unittest.TestCase):
         reading = {'source': 'registry', 'component': 'control', 'state': 'downloading',
             'downloaded_bytes': 5, 'total_bytes': 10}
 
-        def prepare(_release, _selection, _folder, report, *, original_control):
+        def prepare(_release, _selection, _folder, report, *, original_control, record_image):
             report(reading)
             visible.set()
             if release.wait(10):

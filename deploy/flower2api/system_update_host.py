@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -13,22 +14,26 @@ import subprocess
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
-from http.client import HTTPException
+from contextlib import closing, nullcontext
+from http.client import HTTPException, HTTPResponse
 from pathlib import Path
 from threading import Lock
-from urllib.parse import quote, urlsplit
+from types import SimpleNamespace
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from manage import _check_local_reference, _local_image_matches, _container_image_matches, load_bundle, load_environment
-from runtime_files import atomic_json, atomic_text, directory_fd
+from runtime_files import atomic_json, atomic_text, directory_fd, private_directory
 from runtime_names import account_container_prefix, account_rebuild_required, deployment_network_names, image_reference
 from system_update_contract import (DOWNLOAD_ROOT, PROJECT_LIBRARY_FINGERPRINT, PROJECT_LIBRARY_PREPARATION,
     PROJECT_LIBRARY_RECEIPT_LIMIT, ROLES, SHA_RE, ReleaseRedirect, compatible_scratchpad, fetch_bytes, project_library_receipt_name, safe_read,
     strict_json, validate_migration_plan, verify_prepared_metadata)
 from system_update_download import pull_image
 from system_update_gate import CONTROL_HEALTH_TIMEOUT_SECONDS, ORCHESTRATOR_GATEWAY_WAIT_LABEL, STARTUP_DATABASE_RECORD, read_gate
+from system_update_image_records import (ContainerInventoryUnavailable, PREFETCH_RECORD_LABEL, PREFETCH_RECORD_MOUNT,
+    container_image_keys, container_inventory, container_labels, image_aliases, peer_node_image_keys, pinned_reference,
+    protection_keys, shares_managed_daemon)
 from system_update_rollout import read_rollout, rollout_path
 from system_update_database import assert_quiescent, create_snapshot, restore_snapshot, rotate_snapshots, assert_gateway_platform_support
 from tui_kernel_catalog import DIRECTORY as TUI_KERNEL_DIRECTORY, SENDER_MOUNT as TUI_KERNEL_MOUNT
@@ -58,6 +63,14 @@ class ControlHealthTimeout(TimeoutError):
         self.probes = probes
 
 
+class DockerImageNotFound(RuntimeError):
+    """当前 Docker daemon 明确报告原镜像不存在。"""
+
+
+class DockerImageConflict(RuntimeError):
+    """Docker 非强制删除时发现仍在使用的引用或父子依赖。"""
+
+
 def docker(*arguments: str, timeout: int = 120) -> str:
     """执行固定 argv 的 Docker 命令，公开错误不包含原输出。
 
@@ -67,8 +80,32 @@ def docker(*arguments: str, timeout: int = 120) -> str:
     """
     result = subprocess.run(['docker', *arguments], capture_output=True, text=True, timeout=timeout, check=False)
     if result.returncode:
+        if arguments[:2] in (('image', 'inspect'), ('image', 'rm')) and 'No such image' in result.stderr:
+            raise DockerImageNotFound('原镜像已不存在')
+        if arguments[:2] == ('image', 'rm') and 'conflict:' in result.stderr.lower():
+            raise DockerImageConflict('镜像仍有 Docker 引用')
         raise RuntimeError('Docker 部署动作失败，请核对私有运行记录')
     return result.stdout
+
+
+def _docker_read_json(path: str, *, missing_ok: bool = False) -> list | dict | None:
+    # 复用 Docker CLI 的实际连接，包括管理员选定的 context 和 SSH/TLS 认证。
+    request = f'GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n'.encode('ascii')
+    try:
+        result = subprocess.run(['docker', 'system', 'dial-stdio'], input=request,
+            capture_output=True, check=True, timeout=10)
+        with HTTPResponse(SimpleNamespace(makefile=lambda _: io.BytesIO(result.stdout))) as response:
+            response.begin()
+            if response.status == 404 and missing_ok:
+                return None
+            if response.status != 200:
+                raise ContainerInventoryUnavailable('Docker 摘要或控制容器待核对')
+            payload = json.load(response)
+            if not isinstance(payload, (list, dict)):
+                raise ContainerInventoryUnavailable('Docker 摘要或控制容器待核对')
+            return payload
+    except (OSError, HTTPException, ValueError, subprocess.SubprocessError):
+        raise ContainerInventoryUnavailable('Docker 摘要或控制容器暂不可读') from None
 
 
 class HostDeployment:
@@ -261,7 +298,7 @@ class HostDeployment:
         return result
 
     def prepare(self, release: dict, selection: dict, folder: Path, report=lambda _: None, *,
-            original_control: dict | None = None) -> dict[str, str]:
+            original_control: dict | None = None, record_image=None) -> dict[str, str]:
         """按签名固定来源拉取组件，原版持续运行。
 
         :param release: 已验签完整发行。
@@ -269,6 +306,7 @@ class HostDeployment:
         :param folder: 受控发行缓存目录。
         :param report: 记录当前下载单位的进度。
         :param original_control: 本次操作冻结的原已安装控制镜像。
+        :param record_image: 镜像写入前意图和实际镜像的持久回调。
         :return: 已完成发行材料和镜像内制品校验的角色镜像 ID。
         """
         paired_kernel = self._verify_build_manifests(release, folder, download=True)
@@ -297,7 +335,10 @@ class HostDeployment:
             entry = selection[role]
             expected = {**entry, 'digest': entry['config_digest']}
             _check_local_reference(entry['reference'], expected)
-            pinned = entry['reference'].rsplit(':', 1)[0] + '@' + entry['registry_digest']
+            pinned = pinned_reference(entry)
+            if record_image is not None:
+                existed = self._image_exists(entry)
+                record_image(role, entry, 'registry', existed, None)
             try:
                 try:
                     pull_image(endpoint, pinned, role, publish, timeout=1800)
@@ -311,6 +352,8 @@ class HostDeployment:
             if not _local_image_matches(pinned, image, expected):
                 raise ValueError('拉取镜像内容不匹配')
             docker('tag', pinned, entry['reference'])
+            if record_image is not None:
+                record_image(role, entry, 'registry', existed, image['Id'])
             return True
 
         if ROLES[0] in existing:
@@ -321,7 +364,7 @@ class HostDeployment:
             with ThreadPoolExecutor(max_workers=len(missing)) as executor:
                 pulled = list(executor.map(pull, missing))
             if not all(pulled):
-                self._load_release_bundle(release, folder, publish)
+                self._load_release_bundle(release, folder, publish, **({'record_image': record_image} if record_image else {}))
         if progress is not None:
             publish({**progress, 'state': 'verifying'})
         images = self.verify_images(selection)
@@ -529,7 +572,7 @@ class HostDeployment:
         verify_prepared_metadata(bench, entry)
         atomic_json(path, {**receipt, 'entry': entry})
 
-    def _load_release_bundle(self, release: dict, folder: Path, report) -> None:
+    def _load_release_bundle(self, release: dict, folder: Path, report, *, record_image=None) -> None:
         if release['build_manifests']['control'] != release['build_manifests']['account']:
             raise ValueError('混合来源需按各自镜像摘要获取')
         bundle = release['bundle']
@@ -570,7 +613,17 @@ class HostDeployment:
             publish('loading', total)
         else:
             publish('cached', 0)
+        if record_image is not None:
+            # 同批离线包可能导入未进入实际组合的账号镜像，两个写入意图分别登记。
+            existing = {role: self._image_exists(release[role]) for role in ROLES}
+            for role in ROLES:
+                record_image(role, release[role], 'bundle', existing[role], None)
         load_bundle(folder / release['build_manifests']['control']['name'], destination)
+        if record_image is not None:
+            for role in ROLES:
+                image = self._image_inspect(release[role]['reference'])
+                if image is not None:
+                    record_image(role, release[role], 'bundle', existing[role], image['Id'])
 
     def fast_transition(self, original: dict, selected: dict) -> bool:
         """核对原程序与候选同具中央快速换版能力。:param original: 原组合。:param selected: 候选组合。:return: 能力可用。"""
@@ -901,6 +954,13 @@ class HostDeployment:
             '--mount', 'type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock',
             '--tmpfs', '/run/node-prefetch:mode=0700', '--tmpfs', '/tmp:mode=1777',
             '--entrypoint', 'python3', image['Id'], '-m', 'system_update_prefetch']
+        if (image['Config'].get('Labels') or {}).get(PREFETCH_RECORD_LABEL) == '1':
+            receipts = folder / 'prefetch-records'
+            private_directory(receipts)
+            operation['node_prefetch_records'] = True
+            save()
+            # 只有逐角色回执目录可写，节点库、SSH 凭据与原操作撤销凭证保持只读。
+            command[2:2] = ['--mount', f'type=bind,src={receipts},dst={PREFETCH_RECORD_MOUNT}']
         payload = json.dumps(request).encode()
         stopping = False
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
@@ -2053,46 +2113,124 @@ class HostDeployment:
             operation.setdefault('environment_restore_retired', {})[identifier] = result
             save()
 
-    def cleanup(self, current: dict, history: list[dict], active: list[dict]) -> dict:
-        """按精确历史来源和所有容器引用定向清理，保留完整恢复集合。
+    def _image_inspect(self, reference: str) -> dict | None:
+        try:
+            image, = json.loads(docker('image', 'inspect', reference))
+            return image
+        except DockerImageNotFound:
+            return None
 
-        :param current: 当前实际安装。
-        :param history: 最近在前的完整历史安装。
-        :param active: 仍被恢复操作引用的安装。
-        :return: 脱敏回收结果。
+    def _image_exists(self, entry: dict) -> bool:
+        return any(self._image_inspect(reference) is not None
+            for reference in (entry['reference'], pinned_reference(entry)))
+
+    def check_image_cleanup(self) -> None:
+        """读取部署归属及空闲门禁。@return 无，变化时延期回收。"""
+        self.values()
+        if read_gate(self.gate, self.policy['deployment'])['phase'] != 'idle':
+            raise RuntimeError('宿主维护门禁未空闲')
+
+    def _container_inventory(self) -> list[dict]:
+        return container_inventory(lambda: _docker_read_json('/containers/json?all=1'),
+            lambda identifier: _docker_read_json('/containers/' + quote(identifier, safe='') + '/json', missing_ok=True))
+
+    def _other_deployment(self, containers: list[dict]) -> bool:
+        deployment = self.policy['deployment']
+        if any(shares_managed_daemon(container_labels(item), deployment) for item in containers):
+            return True
+        # 列表已经给出归属标签，免去网络删除后对旧 ID 的逐个检查。
+        filters = urlencode({'filters': json.dumps({'label': ['vibebench.product=v3']})})
+        networks = _docker_read_json('/networks?' + filters)
+        if not isinstance(networks, list) or any(not isinstance(item, dict)
+                or (item.get('Labels') is not None and not isinstance(item['Labels'], dict)) for item in networks):
+            raise ContainerInventoryUnavailable('Docker 网络摘要待核对')
+        return any(shares_managed_daemon(item.get('Labels') or {}, deployment) for item in networks)
+
+    def _references_protected_parent(self, image: dict, protected: set[str]) -> bool:
+        # 经典存储默认会回收无标签父镜像，原组合的实际镜像 ID 同样保护其父项。
+        while parent := image.get('Parent'):
+            if parent in protected:
+                return True
+            image = self._image_inspect(parent)
+            if image is None:
+                return False
+        return False
+
+    def _image_protected_by_daemon(self, image: dict, keys: set[str], protected: set[str]) -> bool:
+        containers = self._container_inventory()
+        in_use = set().union(*(container_image_keys(item) for item in containers))
+        deployment = self.policy.get('deployment')
+        if deployment:
+            if self._other_deployment(containers):
+                return True
+            in_use.update(peer_node_image_keys(self.data / 'bench', containers, deployment))
+        return bool((protected | in_use) & keys) or self._references_protected_parent(image, protected | in_use)
+
+    def _remove_image(self, entry: dict, protected: set[str], *, retired: bool, live_protection) -> str:
+        reference = entry['reference']
+        image = self._image_inspect(reference)
+        if image is None and retired:
+            image = self._image_inspect(pinned_reference(entry))
+        if image is None:
+            return 'absent'
+        labels = image['Config'].get('Labels') or {}
+        keys = protection_keys([entry]) | set(filter(None, (image['Id'], (image.get('Descriptor') or {}).get('digest'))))
+        if (protected & keys or labels.get('vibebench.product') != 'v3' or labels.get('vibebench.role') != entry['role']
+                or labels.get('vibebench.release') != entry['release']
+                or entry.get('image_id') not in (None, image['Id'])
+                or entry.get('revision') and labels.get('vibebench.parent-revision') != entry['revision']
+                or retired and (image.get('Os'), image.get('Architecture')) != ('linux', 'amd64')):
+            return 'retained'
+        aliases = image_aliases(image, entry)
+        if not aliases or self._image_protected_by_daemon(image, keys, protected):
+            return 'retained'
+        chosen = reference if reference in aliases else pinned_reference(entry)
+        if not _local_image_matches(chosen, image, {**entry, 'digest': entry['config_digest']}):
+            return 'retained'
+        # 核对镜像内容可能需要流式读取归档，跨进程锁仅覆盖最终保护集核对与删除。
+        with live_protection() if live_protection is not None else nullcontext(set()) as live:
+            if self._image_protected_by_daemon(image, keys, protected | live):
+                return 'retained'
+            for alias in [chosen, *(item for item in aliases if item != chosen)]:
+                latest = self._image_inspect(alias)
+                if latest is None:
+                    continue
+                if (latest['Id'] != image['Id'] or alias not in (image_aliases(latest, entry) or ())
+                        or docker('ps', '-aq', '--filter', 'ancestor=' + alias).strip()):
+                    return 'retained'
+                # 默认非强制删除让经典存储回收无引用的无标签父镜像。
+                try:
+                    docker('image', 'rm', alias)
+                except DockerImageNotFound:
+                    continue
+        return 'removed'
+
+    def cleanup(self, current: dict, history: list[dict], active: list[dict], *,
+                candidates: list[dict] | None = None, live_protection=None, prune_history: bool = True) -> dict:
+        """清理已安装历史和已失效的可归属候选，保留完整恢复集合。
+        @param current 当前实际安装。@param history 最近在前的完整历史。
+        @param active 仍被恢复等操作引用的组合。@param candidates 本部署签名候选。
+        @param live_protection 持保留锁时提供的最新保护键。@param prune_history 是否同时处理旧安装。
+        @return 脱敏回收结果。
         """
         before = shutil.disk_usage(self.data).free
-        protected = [current, *history[:2], *active]
-        protected_refs = {item['reference'] for installation in protected for item in installation['selection'].values()}
-        ids = docker('ps', '-aq').split()
-        referenced = {item['Image'] for item in json.loads(docker('inspect', *ids))} if ids else set()
-        removed, retained = [], []
-        for installation in history[2:]:
-            for role, entry in installation['selection'].items():
-                reference = entry['reference']
-                if reference in protected_refs or reference in removed:
-                    continue
-                try:
-                    image = json.loads(docker('image', 'inspect', reference))[0]
-                except RuntimeError:
-                    continue
-                labels = image['Config'].get('Labels') or {}
-                if (image['Id'] in referenced or not _local_image_matches(reference, image, {**entry, 'digest': entry['config_digest']})
-                        or labels.get('vibebench.product') != 'v3' or labels.get('vibebench.role') != role
-                        or labels.get('vibebench.release') != entry['release']):
-                    retained.append(reference)
-                    continue
-                expected_repository = reference.rsplit(':', 1)[0]
-                references = [*(image.get('RepoTags') or []), *(image.get('RepoDigests') or [])]
-                if any(value != reference and value != expected_repository + '@' + entry['registry_digest'] for value in references):
-                    retained.append(reference)
-                    continue
-                # 最后一次引用复核紧邻删除；Docker 的引用保护继续生效。
-                if docker('ps', '-aq', '--filter', 'ancestor=' + reference).strip():
-                    retained.append(reference)
-                    continue
-                # Docker 删除最后一个 tag 时会同步移除对应 digest，重复删 digest 会将成功回收误报为失败。
-                docker('image', 'rm', reference)
-                removed.append(reference)
-        return {'status': 'passed', 'removed': removed, 'retained': retained,
+        protected = protection_keys(entry for item in [current, *history[:2], *active]
+            for entry in item['selection'].values())
+        retired = list(candidates or ())
+        historical = [{**entry, 'role': role} for item in (history[2:] if prune_history else ())
+            for role, entry in item['selection'].items()]
+        attempted, removed, retained, absent = set(), [], [], []
+        for entry, candidate in [(item, True) for item in retired] + [(item, False) for item in historical]:
+            reference = entry['reference']
+            if reference in attempted:
+                continue
+            try:
+                result = self._remove_image(entry, protected, retired=candidate, live_protection=live_protection)
+            except (BlockingIOError, DockerImageConflict, ContainerInventoryUnavailable):
+                retained.append(reference)
+                continue
+            if result != 'retained':
+                attempted.add(reference)
+            {'removed': removed, 'retained': retained, 'absent': absent}[result].append(reference)
+        return {'status': 'passed', 'removed': removed, 'retained': retained, 'absent': absent,
             'before_free_bytes': before, 'after_free_bytes': shutil.disk_usage(self.data).free}

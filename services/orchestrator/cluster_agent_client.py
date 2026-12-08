@@ -12,7 +12,7 @@ from pathlib import Path
 from tui_kernel_control import KERNEL_OPERATIONS, node_input_limit
 from cluster_draft_login_operations import DRAFT_LOGIN_OPERATIONS, DRAFT_LOGIN_SHORT_OPERATIONS
 from cluster_owner_operations import OWNER_OPERATIONS
-from cluster_environment_operations import ENVIRONMENT_OPERATIONS, response_limit
+from cluster_environment_operations import ENVIRONMENT_OPERATIONS, TRANSFER_CLEANUP, response_limit
 from agy_node_contract import AGY_NODE_LONG, AGY_NODE_OPERATIONS, AGY_NODE_SHORT
 from system_update_contract import strict_json
 
@@ -53,7 +53,7 @@ def node_agent_request(data: Path, token: str, operation: str, raw: bytes, *, ma
         'grant-create', 'grant-renew', 'grant-get', 'grant-close', 'credential-refresh-start', 'credential-refresh-get', 'credential-status', 'credential-material', 'credential-identity', 'credential-usage-get', 'account-login-get', 'account-login-observe', 'account-login-code-receipt', 'account-login-snapshot', 'account-login-input', 'account-bound-identity', 'account-bound-login-start', 'account-bound-login-get', 'account-bound-login-stop', 'account-bound-login-observe', 'account-bound-login-code', 'account-bound-login-code-receipt', 'account-bound-login-commit', 'account-bound-login-snapshot', 'account-bound-login-accept', 'account-bound-login-discard', 'account-bound-login-input', 'account-bound-login-publish', 'account-bound-login-abort', 'credential-refresh-stop', 'account-login-start', 'account-login-stop', 'account-login-code', 'account-login-commit', 'account-login-accept', 'account-login-discard', 'credential-usage-start', 'credential-usage-stop', 'terminal-assets', 'terminal-start',
         'terminal-get', 'terminal-observe', 'terminal-send', 'terminal-input', 'terminal-control',
         'terminal-conversation', 'terminal-usage', 'terminal-passive', 'terminal-passive-ack', 'terminal-quota-state', 'terminal-quota-read', 'api-quota-read', 'project-history-capture', 'terminal-capture', 'terminal-maintenance', 'terminal-recover', 'terminal-reconcile', 'terminal-snapshot', 'terminal-snapshot-get', 'terminal-verification-start', 'terminal-verification-get', 'terminal-verification-cancel', 'run-verification-start', 'run-verification-get', 'run-verification-cancel', 'run-review-input-stage', 'run-review-input-commit', 'run-review-input-facts', 'run-scenario-input-stage', 'run-scenario-input-commit', 'run-scenario-input-facts', 'run-scenario-input-archive', 'run-project-prepare', 'run-project-configure', 'run-project-decision', 'run-project-facts', 'run-project-native', 'run-project-permit', 'run-snapshot', 'run-snapshot-get', 'run-start', 'run-get', 'run-poll', 'run-control', 'run-recover', 'run-quota-state', 'run-quota-read', 'run-artifact', 'run-files', 'run-file', 'run-stats', 'run-capture', 'run-session', 'run-refresh', 'run-refresh-get', 'run-owner-refresh-defer', 'continue-start', 'continue-get', 'continue-input', 'continue-control', 'continue-recover', 'continue-quota-state', 'continue-quota-read', 'continue-quota-control', 'continue-credentials'}
-    allowed.add('platform-gate')
+    allowed.update(('platform-gate', TRANSFER_CLEANUP))
     allowed.update(DRAFT_LOGIN_OPERATIONS)
     allowed.update(OWNER_OPERATIONS)
     allowed.update(ENVIRONMENT_OPERATIONS)
@@ -72,6 +72,8 @@ def node_agent_request(data: Path, token: str, operation: str, raw: bytes, *, ma
     if operation in AGY_NODE_LONG:
         timeout = None
     elif operation in AGY_NODE_SHORT:
+        timeout = 15
+    if operation == TRANSFER_CLEANUP:
         timeout = 15
     if operation == 'platform-gate':
         timeout = 5

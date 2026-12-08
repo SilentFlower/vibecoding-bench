@@ -964,3 +964,42 @@ V2 工具结果由原账号在有效期内按原工具组接收。修改滚动�
 - `test_system_host`、`test_system_updater` 和 `test_cluster_synchronization` 覆盖探测失败、回退证据保留、以原记录归档及拒绝未恢复的作业。
 - `test_system_build_cache` 覆盖源码或校验实现变化时的指纹，以及控制镜像确定性导出参数。独立 Docker 构建对照只改控制代码时的项目库层摘要。`test_system_host` 覆盖回执复用与来源、内容指纹或本机元数据变化时回到完整准备。
 - `verify_system_update_browser.py` 验证两组探测在同一更新详情独立显示。隔离发行验收覆盖真实旧版镜像、合成 SSH 节点、连续故障回退与最终成功安装。
+
+## 平台更新候选镜像回收
+
+### 1. 范围与触发
+
+- 固定宿主在准备前、原操作终态、成功 `_clean()` 和空闲巡检中回收已失效镜像。中央节点巡检补清独立同步和宿主预取中未生效的候选。沿现有 updater v2 公开协议交付。
+
+### 2. 签名与入口
+
+- 固定宿主私有 socket 接收同 UID 和令牌认证的 `POST /maintenance/node-image-retention`。安装器把 `orchestrator/system_update_image_records.py` 纳入 `SOURCE_FILES`。已有 v2 部署执行 [同协议源码刷新](../../../../deploy/flower2api/SYSTEM-UPDATES.md#迁移包与废弃候选回收接入)。
+
+### 3. 合同
+
+- 查询体包含 `deployment`、正整数 `node_id` 和 `node_revision`、32 位十六进制 `node_key`、64 位 `config_sha256`、可空 UUID `after` 和布尔 `protection_only`。返回 `protocol=1`、`deployment`、`node_key`、状态 `revision`、`protected`、`candidates` 及可空 `next`。最终删除前持共享锁读取 `protection_only=true`。
+- `operation.json` 的可选 `image_acquisitions` 按 `registry:<role>` 或 `bundle:<role>` 保存 `source`、`existed`、`image`。`image` 固化角色、引用、批次、提交、配置与仓库摘要，实际 `image_id` 在观察到写入后补记。SSH 宿主预取写入 `prefetch-records/<node_key>/<role>.json`。独立同步写入节点私有 `maintenance/image-acquisitions/<uuid>/<role>.json`。写入前保存意图，未确认写入且镜像暂缺时继续巡检。
+- 保护 `current`、`history[:2]`、在途和滚更恢复组合、最新有效 `prepared`、所有容器、受管控制端选择和同 daemon 的其它节点冻结来源。仅确切的其它 v3 部署证据触发共享部署延期。已签名且无新增字段的旧终态操作按原选择回补。
+- 宿主与 SSH 先读取 `GET /containers/json?all=1`，按摘要的 `Image`、`ImageID`、`ImageManifestDescriptor.digest` 和 `Labels` 核对所有状态容器的引用及归属。仅对 v3 的 `gateway`、`orchestrator`、`node-control` 按 ID 补查 `Config.Env`，保护 `V3_ACCOUNT_IMAGE` 与 `V3_CONTROL_IMAGE`。补查返回 404 时，以一次新摘要确认该 ID 已消失。仍在摘要内或读取失败时延期。网络归属直接读取列表标签。
+- 保留锁位于中央 `bench/cluster-image-cache/retention.lock`，目录 0700，空锁文件 0600。固定宿主按存储锁、保留锁、状态锁顺序进入，独立状态事务可从保留锁开始。安装等候同进程回收释放存储锁，外部维护沿原互斥。中央备份排除可重建的保留锁目录。
+- 宿主空闲回收先选到期候选，再按需获取存储锁。空闲每 5 分钟检查，历史分页未完成时以 15 秒继续。被保留的候选冷却 15 分钟，生命周期触发可优先重检。SSH 先读本地回执和保护集合。节点或保留视图发生变化时清除原候选冷却。两端均先核对容器使用和同 daemon 保护，再读取流式镜像归档。
+- 缺失写入结果的候选在原回执可选 `absent_since` 字段登记首次缺席。宽限内采用 2 分钟候选冷却，30 分钟后再次缺席才收口。宿主 `image-cleanup.json` 按引用记录，节点 `image-candidate-cleanup.json` 按 `operation_id:role` 记录，兼容原回执缺少该字段。
+- SSH 在共享锁外核对门禁、组件、同 daemon 的部署及容器。锁内的最新保留视图、SQLite 和门禁复核、别名、实际容器引用与最终删除共用 4 秒总预算。锁内读取节点行使用 `ClusterStore.get(node_id, wait_for_writer=False)`。超时释放共享锁，后续按 Docker 实际状态重检。
+
+### 4. 校验与错误
+
+| 条件 | 结果 |
+| --- | --- |
+| 保护命中、镜像归属或额外别名冲突 | 保留实际对象 |
+| 按签名内容、批次、标签和引用确认的废弃候选 | 宿主 `docker image rm <reference>`，SSH Docker API 使用 `force=false&noprune=true` |
+| 旧固定宿主、远端离线、门禁或授权视图待核对 | 本轮延期，后续周期重新核对 |
+
+### 5. 场景
+
+- 两次下载目标不同，新操作在排他保留锁内持久登记后，旧准备退出可安装范围。当前下载、已有容器引用和历史组合仍受保护。手工扫描 `docker image ls` 只能提供观察信息，回收范围由本部署的签名操作或原节点证据建立。
+
+### 6. 验证
+
+- `test_system_updater`、`test_system_host`、`test_cluster_image_cleanup` 覆盖旧记录、停止容器、替代准备、迟到写入和存储锁竞争。`test_system_upgrade` 与 `test_storage_backup` 覆盖固定包隔离导入及恢复后重建锁。`verify_system_update.py --retention-only` 验证实际 Docker 对象和保留集合。
+- 回归需断言已收口候选零远程调用、停止容器零流式导出、宿主无候选零存储锁、迟到写入及持续缺席的不同结果，以及 SSH 网络超时后排他保留锁可获准。
+- 宿主与 SSH 分别覆盖第三方 `dead` 容器的引用保留、无关容器不阻塞删除、受管控制端 404 后消失或仍在列表中的分支。

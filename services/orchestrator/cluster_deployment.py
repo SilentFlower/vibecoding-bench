@@ -9,6 +9,7 @@ import re
 import secrets
 import tarfile
 import time
+import uuid
 from collections.abc import Iterator
 from contextlib import closing
 
@@ -21,8 +22,9 @@ from docker.utils import parse_repository_tag, version_gte
 from requests.exceptions import RequestException
 
 from cluster_nodes import NodeConfiguration
-from runtime_files import atomic_text
+from runtime_files import atomic_json, atomic_text, private_directory
 from system_update_contract import safe_read
+from system_update_image_records import image_record, pinned_reference
 
 
 class NodeImagePreparationError(ValueError):
@@ -227,6 +229,22 @@ class NodeInstallationConfigurationError(ValueError):
         super().__init__('管理中心缺少节点安装配置：' + '、'.join(missing) + '；请按维护流程更新宿主部署模板并重建控制端')
 
 
+def track_node_image_writes(node, row: dict):
+    """将独立同步的逐镜像写入记录保存在原节点私有维护目录。
+    @param node 已认证节点。@param row 原配置及节点身份。@return 写前及完成记录回调。
+    """
+    operation_id = str(uuid.uuid4())
+    scope = {'operation_id': operation_id, 'node_id': row['id'], 'node_key': row['node_key'],
+        'node_revision': row['revision'], 'config_sha256': hashlib.sha256(row['config_json'].encode()).hexdigest()}
+
+    def record(image, existed):
+        directory = node.private / 'maintenance' / 'image-acquisitions' / operation_id
+        private_directory(directory)
+        atomic_json(directory / (image['role'] + '.json'), {**scope, 'existed': existed, 'image': image})
+
+    return record
+
+
 class NodeDeployment:
     """同批镜像的节点安装器，不持有或分发中央管理员口令。
 
@@ -257,14 +275,20 @@ class NodeDeployment:
         self.control_image, self.account_image = control_image, account_image
         self.account_release = account_release
 
-    def prefetch_images(self, node) -> tuple[str, Image, Image]:
-        """核对并预取同批镜像。:param node: 已由节点作业核对的连接。:return: 账号批次及实际控制、账号镜像。"""
+    def prefetch_images(self, node, *, record=None, selection: dict | None = None) -> tuple[str, Image, Image]:
+        """核对并预取同批镜像。
+        @param node 已由节点作业核对的连接。@param record 持久的逐角色意图和结果回调。
+        @param selection 固定宿主传入的签名组件选择。@return 账号批次及实际镜像。
+        """
         account_release = self.account_release or os.environ.get('V3_ACCOUNT_RELEASE') or self.release
         # 导入解包可能超过日常控制请求期限，使用独立客户端。
         transfer = DockerClient(base_url='unix://' + str(node.docker_socket()), version='auto', timeout=600)
         try:
-            control = self._ensure_image(transfer, self.control_image, 'control', self.release)
-            account = self._ensure_image(transfer, self.account_image, 'account', account_release)
+            options = {'record': record, 'signed': (selection or {}).get('control')} if record is not None else {}
+            control = self._ensure_image(transfer, self.control_image, 'control', self.release, **options)
+            if record is not None:
+                options['signed'] = (selection or {}).get('account')
+            account = self._ensure_image(transfer, self.account_image, 'account', account_release, **options)
             return account_release, control, account
         finally:
             transfer.close()
@@ -284,7 +308,7 @@ class NodeDeployment:
         config = NodeConfiguration.model_validate(json.loads(row['config_json']))
         node.observe()
         node.bootstrap(self.deployment)
-        account_release, control, account = prefetched or self.prefetch_images(node)
+        account_release, control, account = prefetched or self.prefetch_images(node, record=track_node_image_writes(node, row))
         # 首次创建容器可能超过日常查询期限；安装使用独立客户端，不延长共享控制请求。
         remote = DockerClient(base_url='unix://' + str(node.docker_socket()), version='auto', timeout=120)
         try:
@@ -378,8 +402,12 @@ class NodeDeployment:
             'state': 'prepared', 'account_reference': self.account_image, 'account_release': account_release,
             'account_image_id': remote.images.get(self.account_image).attrs['Id']}
 
-    def _ensure_image(self, remote: DockerClient, reference: str, role: str, release: str) -> Image:
-        """补齐并核验节点目标镜像。:param remote: 节点Docker宿主。:param reference: 固定镜像。:param role: 预期角色。:param release: 预期批次。:return: 可用于安装的远端镜像。"""
+    def _ensure_image(self, remote: DockerClient, reference: str, role: str, release: str, *,
+                      record=None, signed: dict | None = None) -> Image:
+        """补齐并核验节点目标镜像。
+        @param remote 节点 Docker。@param reference 固定镜像。@param role 角色。@param release 批次。
+        @param record 持久写入证据。@param signed 已核对的签名组件。@return 可用于安装的远端镜像。
+        """
         local = self.service.local_client
         component = '控制' if role == 'control' else '账号'
         try:
@@ -400,10 +428,30 @@ class NodeDeployment:
         except (DockerException, RequestException) as error:
             raise NodeImagePreparationError(f'读取节点{component}镜像失败') from error
 
+        acquisition = None
+        existed = False
+
+        def observed(image):
+            if acquisition is not None:
+                record({**acquisition, 'image_id': image.id}, existed)
+            return image
+
         if image is None or not _has_image_content(image.attrs):
             # 索引可以与中央同ID但缺失真实配置或层；归属不明的同名引用仍需核对。
             if image is not None and image.id != original.id:
                 raise NodeImagePreparationError(f'节点{component}镜像的同名引用归属待核对')
+            if record is not None:
+                acquisition = self._write_source(original, reference, release, role, platform, signed)
+                if acquisition is not None:
+                    existed = image is not None
+                    if not existed:
+                        try:
+                            _inspect_image(remote, pinned_reference(acquisition))
+                        except NotFound:
+                            pass
+                        else:
+                            existed = True
+                    record(acquisition, existed)
             if not can_export:
                 if not pinned:
                     raise NodeImagePreparationError(f'中央{component}镜像缺少可导出内容与受信仓库摘要')
@@ -418,7 +466,7 @@ class NodeDeployment:
                         raise NodeImagePreparationError(f'中央{component}镜像在补齐期间发生变化')
                     can_export = _has_image_content(repaired.attrs)
                 if not can_export:
-                    return self._pull_on_node(remote, reference, pinned, original, expected, component)
+                    return observed(self._pull_on_node(remote, reference, pinned, original, expected, component))
             try:
                 with closing(_export_image(local, reference, platform)) as source:
                     for progress in _load_image(remote, source, platform):
@@ -438,7 +486,7 @@ class NodeDeployment:
         if original.id != image.id:
             if not can_export:
                 if pinned and pinned in (image.attrs.get('RepoDigests') or ()):
-                    return image
+                    return observed(image)
                 raise NodeImagePreparationError(f'中央{component}镜像无法导出配置，节点同名镜像归属待核对')
             try:
                 same_configuration = image_config_digest(local, reference, platform) == image_config_digest(remote, reference, platform)
@@ -446,7 +494,29 @@ class NodeDeployment:
                 raise NodeImagePreparationError(f'节点{component}镜像无法核对原始配置') from error
             if not same_configuration:
                 raise NodeImagePreparationError(f'节点存在不同内容的同名{component}镜像，请核对节点制品')
-        return image
+        return observed(image)
+
+    def _write_source(self, original, reference, release, role, platform, signed):
+        if signed is not None:
+            proof = image_record(role, signed)
+            if (proof['reference'] != reference or proof['release'] != release
+                    or (original.attrs['Config'].get('Labels') or {}).get('vibebench.parent-revision') != proof['revision']):
+                raise NodeImagePreparationError('节点预取的实际来源与冻结发行不符')
+            return proof
+        repository = reference.rsplit(':', 1)[0] + '@'
+        digests = [digest.removeprefix(repository) for digest in original.attrs.get('RepoDigests') or ()
+            if digest.startswith(repository)]
+        labels = original.attrs['Config'].get('Labels') or {}
+        if len(digests) != 1 or 'vibebench.parent-revision' not in labels:
+            # 旧离线安装仍可同步，缺可信仓库摘要的制品只参与原换批缓存保护。
+            return None
+        try:
+            config_digest = (image_config_digest(self.service.local_client, reference, platform)
+                if original.attrs.get('Descriptor') else original.id)
+            return image_record(role, {'reference': reference, 'release': release, 'revision': labels['vibebench.parent-revision'],
+                'registry_digest': digests[0], 'config_digest': config_digest})
+        except (ValueError, DockerException, RequestException, tarfile.TarError):
+            return None
 
     def _pull_on_node(self, remote: DockerClient, reference: str, pinned: str, original: Image,
                       expected: dict, component: str) -> Image:

@@ -2,6 +2,8 @@
 import hashlib
 import json
 import os
+import subprocess
+import sys
 from traceback import print_exc
 from unittest.mock import patch
 import unittest
@@ -117,6 +119,24 @@ class UpdaterUpgradeTests(unittest.TestCase):
         for name in SOURCE_FILES:
             self.assertEqual((self.root / 'source' / name).read_bytes(), (self.source_root / name).read_bytes())
         self.assertTrue(self.active)
+
+    def test_isolated_fixed_sources_load_without_the_checkout(self) -> None:
+        """仅使用固定源码清单，在隔离解释器中冷加载宿主及刷新入口。@return 无。"""
+        script = '''
+import importlib
+from pathlib import Path
+import sys
+source = Path(sys.argv[1])
+sys.path.insert(0, str(source / 'deploy/v3'))
+assert sys.flags.isolated
+for name in ('system_updater', 'system_update_host', 'install_system_updater', 'upgrade_system_updater',
+             'system_update_image_records', 'storage_backup'):
+    module = importlib.import_module(name)
+    assert Path(module.__file__).is_relative_to(source), module.__file__
+'''
+        result = subprocess.run([sys.executable, '-I', '-c', script, str(self.source_root)],
+            cwd=self.root, capture_output=True, text=True, timeout=15)
+        self.assertEqual(0, result.returncode, result.stderr)
 
     def test_failed_start_restores_exact_sources_and_policy(self) -> None:
         """新服务启动失败恢复旧文件、策略及原目录。@return None。"""

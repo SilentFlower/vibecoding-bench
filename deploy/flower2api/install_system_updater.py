@@ -41,7 +41,8 @@ SOURCE_FILES += ('deploy/v3/system_update_database.py', 'deploy/v3/upgrade_syste
     'orchestrator/node_login_draft_schema.py', 'orchestrator/agy_environment_schema.py',
     'orchestrator/agy_node_schema.py',
     'orchestrator/database-migration-registry.json', 'orchestrator/projects_store.py')
-SOURCE_FILES += ('orchestrator/system_update_connection.py', 'orchestrator/system_update_rollout.py')
+SOURCE_FILES += ('orchestrator/system_update_connection.py', 'orchestrator/system_update_rollout.py',
+    'orchestrator/system_update_image_records.py')
 SOURCE_FILES += ('deploy/v3/platform_version.py', 'deploy/v3/release_ci.py', 'deploy/v3/source_layout.py',
     'deploy/v3/build_tui_kernel.py', 'deploy/v3/package_tui_kernel.py',
     'orchestrator/tui_kernel_catalog.py', 'orchestrator/tui_kernel_delivery.py',

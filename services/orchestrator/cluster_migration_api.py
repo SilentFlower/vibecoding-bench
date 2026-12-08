@@ -7,6 +7,7 @@ from contextlib import nullcontext
 from fastapi import APIRouter, HTTPException, Path
 
 from cluster_api import NodeRoute
+from cluster_migration_cleanup import cleanup_terminal_migration
 from cluster_migration_runner import MigrationCoordinator, MigrationStart
 from system_update_gate import UPDATE_GATE
 from cluster_migration_errors import public_failure
@@ -113,6 +114,10 @@ class MigrationOperations:
             with self.lock:
                 self.workers.pop(operation_id, None)
                 self.accounts.pop(record['account_id'], None)
+            if not self.closing:
+                service = self.coordinator.service
+                schedule = getattr(getattr(service, 'synchronization', None), 'migration_cleanup_schedule', None)
+                cleanup_terminal_migration(service, self.coordinator.runtime, operation_id, UPDATE_GATE, schedule=schedule)
 
     def _owned(self, account_id: int, operation_id: str) -> dict:
         record = self.coordinator.ledger.get(operation_id)

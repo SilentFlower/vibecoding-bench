@@ -1,5 +1,8 @@
 """轻量 SSH 入口与 Node 共用的具体环境管理操作。"""
 
+TRANSFER_CLEANUP = 'cleanup-migration-transfer'
+TRANSFER_CLEANUP_LABEL = 'vibebench.migration-transfer-cleanup'
+
 ENVIRONMENT_OPERATIONS = (
     'environment-state', 'environment-cpu-read', 'environment-cpu-set',
     'environment-physical-refresh', 'environment-capture-read',

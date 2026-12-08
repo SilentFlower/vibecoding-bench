@@ -291,6 +291,25 @@ python3 deploy/flower2api/upgrade_system_updater.py \
 - 管理员确认安装后，配套控制与账号镜像带 `vibebench.tui-install-handoff=1` 的滚动安装按原部署、节点配置、批次、账号和代次冻结换版范围。本机及 SSH 旧环境停止接单。旧推理按原维护操作中断。账号和节点在实际活动、独占许可及归属核验后停止旧角色，即使客户端仍在运行工具也可继续换版。下载准备、普通迁移、维护和显式回退沿原许可。
 - 目标绑定就绪后，同一主体、账号、会话和工具组仍可提交原有效回执。连续安装通过实际完成的相邻代次承接原回执，沿用最初的一小时时限。已消费或投递不明的回执沿原状态收口。节点离线、实际工作占用和归属核对失败沿原进度显示，恢复后可按原操作继续。
 
+### 迁移包与废弃候选回收接入
+
+- 固定宿主继续使用 updater v2 原状态和签名合同。按前述同协议源码刷新流程备份并替换固定根 `source/deploy/v3/` 的 `system_updater.py`、`system_update_host.py` 和 `install_system_updater.py`，以及 `source/orchestrator/` 的 `system_update_image_records.py`、`storage_backup.py`。固定包的 `SOURCE_FILES` 已登记新增依赖。以原服务和 Python 解释器用 `python3 -I` 验证固定源码导入，重启后核对原状态、空闲门禁和最近已下载候选。
+- 宿主在准备前、更新收尾、失败与恢复后以及空闲巡检中，从本部署签名的历史操作回收已失效候选。控制、账号两角色独立登记写入。当前、最近两组历史、在途恢复和最新有效 `prepared` 按原安装合同保护。其它部署冲突以同 daemon 的其它 v3 受管归属为准。宿主沿用非强制 `docker image rm`，经典存储可随次回收无引用的无标签父镜像。
+- 宿主和 SSH 通过 Docker 的全量容器摘要保护镜像引用，覆盖停止及 `dead` 容器。仅对 v3 受管控制端补查环境变量中的镜像选择。受管控制端仍在列表且环境无法核对时，延期该次回收。
+- 新编排端使用原私有更新 socket 和 `bench/cluster-image-cache/retention.lock` 核对 SSH 节点的候选保护。读视图未就绪或旧固定宿主尚未刷新时，SSH 镜像回收延期。共享锁目录 0700、文件 0600，由固定宿主重建。备份保留原迁移证明与业务目录，跳过该运行时锁目录。
+- 迁移完成或取消后，中央和本机清理固定路径的 tar、已确认的传输碎片与归档临时索引。JSON 证明、撤销墓碑、`previous-environment/` 和非终态操作保留。旧 SSH 节点待其控制镜像声明 `vibebench.migration-transfer-cleanup=1` 后由巡检自动补回收。失联与维护占用在后续周期重试。
+
+```bash
+python3 -I -c 'import sys
+from pathlib import Path
+source = Path(sys.argv[1]) / "source"
+sys.path.insert(0, str(source / "deploy/v3"))
+import system_updater, system_update_host, system_update_image_records, storage_backup
+for module in (system_updater, system_update_host, system_update_image_records, storage_backup):
+    assert Path(module.__file__).is_relative_to(source)
+' "$V3_UPDATE_ROOT"
+```
+
 ## 异常与恢复
 
 执行器重启后读取原阶段和实际容器。切换前中断保留原版；切换后核对本次候选与原版后恢复；已经持久提交的版本完成验收及清理。更新服务通过 systemd 自动重启。

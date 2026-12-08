@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -15,7 +16,9 @@ from requests.exceptions import RequestException
 from cluster_deployment import NodeDeployment, NodeImagePreparationError
 from cluster_nodes import NodeConfiguration
 from cluster_ssh import NodeSshError, SshNode
+from runtime_files import atomic_json, private_directory
 from system_update_contract import MANIFEST_LIMIT, safe_read, strict_json
+from system_update_image_records import NODE_KEY, PREFETCH_RECORD_MOUNT
 
 OPERATION_LIMIT = 8 * 1024 * 1024
 
@@ -24,12 +27,12 @@ class PrefetchCancelled(ValueError):
     """原维护操作已撤销本次材料准备。"""
 
 
-def prefetch(request: dict, data: Path, sockets: Path, operation_path: Path) -> dict:
+def prefetch(request: dict, data: Path, sockets: Path, operation_path: Path, *, records: Path | None = None) -> dict:
     """使用原节点身份和固定目标预取材料。
 
     @param request 已核对发行、选择及维护操作。@param data 只读中央资料根。
     @param sockets 本维护容器自己的临时连接目录。@param operation_path 原操作目录内的记录。
-    @return 各节点的实际准备结果。
+    @param records 独立可写的逐角色记录根。@return 各节点的实际准备结果。
     """
     database = data / 'db.sqlite'
 
@@ -68,8 +71,21 @@ def prefetch(request: dict, data: Path, sockets: Path, operation_path: Path) -> 
                 return result
             node = SshNode(row['node_key'], NodeConfiguration.model_validate(json.loads(row['config_json'])),
                            data / 'cluster-private', sockets)
+            def record(image, existed):
+                require_current()
+                if not NODE_KEY.fullmatch(row['node_key']):
+                    raise ValueError('节点材料记录身份无效')
+                directory = records / row['node_key']
+                private_directory(directory)
+                scope = {key: request[key] for key in ('operation_id', 'epoch', 'deployment')}
+                atomic_json(directory / (image['role'] + '.json'), {**scope, 'node_id': row['id'],
+                    'node_key': row['node_key'], 'node_revision': row['revision'],
+                    'config_sha256': hashlib.sha256(row['config_json'].encode()).hexdigest(),
+                    'existed': existed, 'image': image})
+
             try:
-                _, control, account = deployment.prefetch_images(node)
+                options = {'record': record, 'selection': selection} if records is not None else {}
+                _, control, account = deployment.prefetch_images(node, **options)
                 result.update(phase='prepared', images={'control': control.id, 'account': account.id})
                 result['preparation'].update(state='prepared', phase='prefetched')
             except NodeSshError as error:
@@ -104,7 +120,11 @@ def main() -> None:
     """接收原宿主的私有标准输入并输出有界材料结果。@return 无。"""
     request = strict_json(sys.stdin.buffer.read(MANIFEST_LIMIT + 1), MANIFEST_LIMIT)
     try:
-        result = prefetch(request, Path('/data'), Path('/run/node-prefetch'), Path('/operation/operation.json'))
+        root = Path(PREFETCH_RECORD_MOUNT)
+        if root.is_symlink():
+            raise ValueError('预取记录目录不能为链接')
+        result = prefetch(request, Path('/data'), Path('/run/node-prefetch'), Path('/operation/operation.json'),
+            records=root if root.is_dir() else None)
     except PrefetchCancelled:
         result = {key: request[key] for key in ('operation_id', 'epoch', 'target_release')} | {'cancelled': True, 'nodes': []}
     print(json.dumps(result, ensure_ascii=False))

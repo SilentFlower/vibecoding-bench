@@ -126,6 +126,8 @@ LABEL vibebench.product="v3" vibebench.role="control" vibebench.release=$V3_RELE
     vibebench.system-update-protocol="1" \
     vibebench.fast-system-update="1" \
     vibebench.node-image-prefetch="1" \
+    vibebench.node-image-prefetch-records="1" \
+    vibebench.migration-transfer-cleanup="1" \
     vibebench.local-account-rollout="1" \
     vibebench.tui-install-handoff="1" \
     vibebench.tui-kernel-rollout="1" \

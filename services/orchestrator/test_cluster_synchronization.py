@@ -77,7 +77,7 @@ class NodeSynchronizationTests(unittest.TestCase):
         """旧控制原地停止并换批，保留数据与接单偏好。:return: None。"""
         images = self.installer.prefetch_images.return_value
 
-        def prefetch(node):
+        def prefetch(node, *, record=None):
             """镜像预取时验证原组件尚未停止。:param node: 原节点。:return: 已核对镜像。"""
             self.assertEqual(self.old.status, 'running')
             return images
