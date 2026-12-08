@@ -290,8 +290,9 @@ def runtime_snapshot(runtime, central_only: bool = False, control_only: bool = F
         rows = [dict(row) for row in connection.execute('SELECT * FROM account_environments ORDER BY environment_id')]
         accounts = {row['id']: dict(row) for row in connection.execute('SELECT * FROM accounts')}
         if ClusterStore.has_agy_nodes(connection):
-            agy_assignments = {row['environment_id']: row for row in connection.execute(
-                'SELECT p.environment_id,b.phase,b.account_id,n.kind FROM agy_node_assignments b '
+            agy_assignments = {row['environment_id']: dict(row) for row in connection.execute(
+                'SELECT p.environment_id,b.node_id,b.revision,b.phase,b.account_id,n.kind,n.node_key '
+                'FROM agy_node_assignments b '
                 'JOIN platform_api_environments p ON p.gateway_account_id=b.account_id '
                 "JOIN cluster_nodes n ON n.id=b.node_id WHERE n.kind='ssh' OR b.phase='retired'")}
             if connection.execute("SELECT 1 FROM agy_node_migrations WHERE phase NOT IN ('completed','cancelled')").fetchone():
@@ -320,14 +321,36 @@ def runtime_snapshot(runtime, central_only: bool = False, control_only: bool = F
                 and not any(row[column] for column in ROLE_COLUMNS.values()))
             if archived and assigned['kind'] == 'local':
                 continue
-            if not archived:
-                # 快速控制切换也会改变归属读取和节点版本门禁，必须保留正在使用的原组件。
-                reason = ('仍归属远程节点，请迁回本机后更新或回退平台' if assigned['kind'] == 'ssh'
-                    else '已归档的本机环境仍有运行角色，请核对原删除操作')
+            if archived:
+                environments.append({**item, 'platform': 'antigravity', 'gateway_account_id': assigned['account_id'],
+                    'node_kind': assigned['kind'], 'roles': {}, 'origin': None, 'blockers': []})
+                continue
+            if assigned['kind'] == 'local':
+                reasons = [f"AGY 账号 #{assigned['account_id']} 已归档的本机环境仍有运行角色，请核对原删除操作"]
+                agy_update_blockers.extend(reasons)
+                environments.append({**item, 'platform': 'antigravity', 'gateway_account_id': assigned['account_id'],
+                    'node_kind': 'local', 'roles': {}, 'origin': None, 'blockers': reasons})
+                continue
+            if assigned['phase'] != 'ready':
+                reason = ('已归档的远程环境仍有运行角色，请核对原删除操作' if assigned['phase'] == 'retired'
+                    else '远程节点归属正在维护，请核对原操作后更新或回退平台')
                 reasons = [f"AGY 账号 #{assigned['account_id']} {reason}"]
                 agy_update_blockers.extend(reasons)
-            environments.append({**item, 'platform': 'antigravity', 'gateway_account_id': assigned['account_id'],
-                'node_kind': assigned['kind'], 'roles': {}, 'origin': None, 'blockers': reasons})
+                environments.append({**item, 'platform': 'antigravity', 'gateway_account_id': assigned['account_id'],
+                    'node_kind': 'ssh', 'roles': {}, 'origin': None, 'blockers': reasons})
+                continue
+            if central_only:
+                # 快速或滚动更新先切换中央控制端，远程 SSH 节点上的 AGY 账号由节点同步原地换批。
+                continue
+            try:
+                if service is None or service.synchronization is None:
+                    raise ValueError('远程维护尚未接入')
+                item = service.synchronization.agy_environment_snapshot(row, assigned)
+            except Exception:
+                item.update(platform='antigravity', gateway_account_id=assigned['account_id'],
+                    roles={}, origin=None, node_kind='ssh', blockers=['节点工作、连接或同步状态仍需核对'])
+                blockers.append(row['name'] + ': 节点工作、连接或同步状态仍需核对')
+            environments.append(item)
             continue
         if row['account_id'] is None and row['environment_id'] in removed_drafts:
             # 节点清理回执已证明原草稿的远端资料与组件收口，中央行继续保存历史引用。
@@ -484,8 +507,15 @@ def environment_sources(runtime, *, observe_remote: bool = True) -> list[dict]:
     if runtime is None:
         return []
     connection = runtime.database()
+    agy_assignments = {}
     try:
         rows = [dict(row) for row in connection.execute('SELECT * FROM account_environments ORDER BY name')]
+        if ClusterStore.has_agy_nodes(connection):
+            agy_assignments = {row['environment_id']: dict(row) for row in connection.execute(
+                'SELECT p.environment_id,b.node_id,b.revision,b.phase,b.account_id,n.kind,n.node_key '
+                'FROM agy_node_assignments b '
+                'JOIN platform_api_environments p ON p.gateway_account_id=b.account_id '
+                "JOIN cluster_nodes n ON n.id=b.node_id WHERE n.kind='ssh'")}
     finally:
         connection.close()
     result = []
@@ -497,13 +527,16 @@ def environment_sources(runtime, *, observe_remote: bool = True) -> list[dict]:
             item.update(verified=False, node_kind='ssh', maintenance='节点自动同步')
             service = getattr(runtime, 'cluster_service', None)
             if observe_remote and service is not None and service.synchronization is not None:
-                connection = runtime.database()
                 try:
-                    account = connection.execute('SELECT * FROM accounts WHERE id=?', (row['account_id'],)).fetchone()
-                finally:
-                    connection.close()
-                try:
-                    actual = service.synchronization.environment_snapshot(row, dict(account), quiescent=False)
+                    if assigned := agy_assignments.get(row['environment_id']):
+                        actual = service.synchronization.agy_environment_snapshot(row, assigned, quiescent=False)
+                    else:
+                        connection = runtime.database()
+                        try:
+                            account = connection.execute('SELECT * FROM accounts WHERE id=?', (row['account_id'],)).fetchone()
+                        finally:
+                            connection.close()
+                        actual = service.synchronization.environment_snapshot(row, dict(account), quiescent=False)
                     item.update(verified=True, release=(actual.get('origin') or {}).get('release'),
                         running=any(role['state'] == 'running' for role in actual['roles'].values()), maintenance=None)
                 except Exception:

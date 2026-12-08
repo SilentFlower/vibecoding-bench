@@ -9,6 +9,7 @@ import unittest
 import uuid
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 from docker.errors import NotFound
 
@@ -598,3 +599,445 @@ class NodeSynchronizationTests(unittest.TestCase):
         projected = self.service.build_preparation.call_args.args[0]
         self.assertNotIn('assignment_phase', projected)
         self.assertNotIn('assignment_revision', projected)
+
+    def _seed_remote_agy(self, account_id: int = 26, *, state: str = 'ready', generation: int = 4) -> str:
+        """在当前 SSH 节点登记一个合成 AGY 账号及三角色容器。@param account_id 网关账号。@param state 环境状态。@param generation 代次。@return 环境 ID。"""
+        eid = f'{account_id:032x}'
+        fingerprint = json.dumps({'hostname': f'agy-{account_id}', 'machine_id': '1' * 32,
+            'mac': '02:00:00:00:00:26', 'tz': 'UTC', 'lang': 'en_US.UTF-8'})
+        with self.fixture.database() as connection:
+            connection.execute(
+                "INSERT INTO account_environments(environment_id,name,fingerprint_json,generation,isolation_version,state,"
+                "container_id,network_container_id,sender_container_id) VALUES(?,?,?, ?,2,?, ?,?,?)",
+                (eid, f'agy:{account_id}', fingerprint, generation, state,
+                 f'old-cli-{account_id}', f'old-net-{account_id}', f'old-snd-{account_id}'))
+            connection.execute(
+                "INSERT INTO platform_api_environments(gateway_account_id,environment_id,platform) VALUES(?,?,'antigravity')",
+                (account_id, eid))
+            connection.execute(
+                "UPDATE agy_node_assignments SET node_id=?,revision=2,phase='ready' WHERE account_id=?",
+                (self.row['id'], account_id))
+        return eid
+
+    def _agy_gateway_mock(self, account_id: int, *, status: str = 'active') -> list[tuple[str, str, dict | None]]:
+        """模拟网关 AGY 租约与配置读取并记录调用序列。@param account_id 网关账号。@param status 账号状态。@return 调用记录。"""
+        calls = []
+        state = {'holders': [], 'active': 0, 'importing': 0, 'waiting': 0}
+
+        def request(method, path, body=None, **kwargs):
+            calls.append((method, path, body))
+            if path == f'/admin/runtime/accounts/{account_id}/config':
+                return {'account_id': account_id, 'platform': 'antigravity', 'auth_type': 'oauth',
+                    'status': status, 'concurrency': 2, 'proxy_url': 'http://127.0.0.1:8080',
+                    'credential_state': {'phase': 'ready'}}
+            if path == f'/admin/runtime/accounts/{account_id}/lease':
+                if method == 'GET':
+                    return dict(state)
+                action = body['operation']
+                if action == 'prepare':
+                    state['holders'] = [{'owner': body['owner'], 'generation': 'lease-gen-1'}]
+                elif action == 'release':
+                    state['holders'] = []
+                return dict(state)
+            raise AssertionError(f'意外网关请求 {method} {path}')
+
+        self.sync.gateway._request.side_effect = request
+        return calls
+
+    def test_agy_remote_account_upgrades_in_place_without_migrating_to_local(self) -> None:
+        """SSH 节点承载活跃 AGY 账号时原地排空、停机、换批并重建恢复，不要求迁回本机。:return: None。"""
+        eid = self._seed_remote_agy(26, state='ready', generation=4)
+        gw_calls = self._agy_gateway_mock(26)
+        self.old.attrs['Config'] = {'Env': ['V3_ACCOUNT_IMAGE=old:account', 'V3_ACCOUNT_RELEASE=old-account']}
+        self.remote.images.get.return_value.attrs = {'Id': 'sha256:' + 'a' * 64, 'Config': {'Labels': {
+            'vibebench.product': 'v3', 'vibebench.role': 'account', 'vibebench.release': 'old-account'}}}
+        new_control = Mock(id='new-control', attrs={'Config': {'Env': ['V3_ACCOUNT_IMAGE=new:account', 'V3_ACCOUNT_RELEASE=new-account']}})
+        agy_roles = [Mock(id=cid, labels={**self.old.labels, 'vibebench.environment': eid, 'vibebench.role': role},
+            attrs={'State': {'Running': False, 'Pid': 0}})
+            for cid, role in [('old-cli-26', 'account'), ('old-net-26', 'account-network'), ('old-snd-26', 'account-sender')]]
+        switched = {'done': False}
+
+        def prepare_control(*args, **kwargs):
+            switched['done'] = True
+            self.events.append('install')
+            return {'state': 'prepared', 'release': 'new', 'account_release': 'new-account', 'protocol': 1}
+
+        self.installer.prepare.side_effect = prepare_control
+        self.remote.containers.get.side_effect = lambda key: new_control if switched['done'] and key == self.name else (
+            self.old if key in (self.old.id, self.old.name) else (_ for _ in ()).throw(NotFound('missing')))
+        self.remote.containers.list.side_effect = lambda **opts: [self.old, *agy_roles] if opts.get('all') else []
+        self.node.sender_socket = Mock(return_value=self.fixture.root / 'agy-26.sock')
+        agy_ops = []
+
+        def agy_rpc(container, payload, operation):
+            agy_ops.append((operation, payload))
+            if operation == 'agy-capacity-state':
+                return {'protocol': 1, **payload, 'receipt': None}
+            if operation == 'agy-fence':
+                return {'protocol': 1, **payload, 'phase': 'fenced', 'stopped_containers': [c.id for c in agy_roles]}
+            if operation == 'agy-restore-source':
+                return {'protocol': 1, **payload, 'phase': 'restored'}
+            if operation == 'agy-prepare':
+                updated = {**payload['environment'], 'generation': 5, 'state': 'ready',
+                    'container_id': 'new-cli-26', 'network_container_id': 'new-net-26', 'sender_container_id': 'new-snd-26'}
+                return {'protocol': 1, 'node_key': self.row['node_key'], 'assignment_revision': 2,
+                    'environment': updated, 'sender_address': '172.18.0.26',
+                    'binding': {'account_id': 26, 'environment_id': eid, 'generation': 5,
+                        'release_id': 'new-account', 'secret': 's' * 40}}
+            raise AssertionError(f'意外 AGY 操作 {operation}')
+
+        self.node.agy_environment = Mock(side_effect=agy_rpc)
+        result = self.sync.install(self.installer, self.row['id'], 1)
+        self.assertEqual('prepared', result['state'])
+        self.assertEqual(['agy-capacity-state', 'agy-fence', 'agy-restore-source', 'agy-prepare'],
+            [op for op, _ in agy_ops])
+        prepare_call = next(body for m, p, body in gw_calls if m == 'POST' and body and body.get('operation') == 'prepare')
+        self.assertTrue(prepare_call['owner'].startswith('maintenance:node-sync:'))
+        self.assertIn(':agy:26', prepare_call['owner'])
+        self.assertTrue(any(m == 'POST' and body and body.get('operation') == 'release' for m, _, body in gw_calls))
+        with self.fixture.database() as connection:
+            row = connection.execute('SELECT generation,state,container_id,network_container_id,sender_container_id '
+                'FROM account_environments WHERE environment_id=?', (eid,)).fetchone()
+            self.assertEqual(tuple(row), (5, 'ready', 'new-cli-26', 'new-net-26', 'new-snd-26'))
+        entry = self.service.transports.entries.get((self.row['node_key'], eid, 2))
+        self.assertIsNotNone(entry)
+        self.assertTrue(entry.agy)
+        self.assertEqual((entry.generation, entry.release_id), (5, 'new-account'))
+
+    def test_agy_remote_sync_rolls_back_and_restores_original_on_control_failure(self) -> None:
+        """新控制启动失败时回滚原节点控制容器并按原批次恢复 AGY 账号。:return: None。"""
+        eid = self._seed_remote_agy(27, state='ready', generation=4)
+        self._agy_gateway_mock(27)
+        self.old.attrs['Config'] = {'Env': ['V3_ACCOUNT_IMAGE=old:account', 'V3_ACCOUNT_RELEASE=old-account']}
+        self.remote.images.get.return_value.attrs = {'Id': 'sha256:' + 'a' * 64, 'Config': {'Labels': {
+            'vibebench.product': 'v3', 'vibebench.role': 'account', 'vibebench.release': 'old-account'}}}
+        agy_roles = [Mock(id=cid, labels={**self.old.labels, 'vibebench.environment': eid, 'vibebench.role': role},
+            attrs={'State': {'Running': False, 'Pid': 0}})
+            for cid, role in [('old-cli-27', 'account'), ('old-net-27', 'account-network'), ('old-snd-27', 'account-sender')]]
+        self.remote.containers.list.side_effect = lambda **opts: [self.old, *agy_roles] if opts.get('all') else []
+        self.installer.prepare.side_effect = RuntimeError('合成控制启动失败')
+        self.node.sender_socket = Mock(return_value=self.fixture.root / 'agy-27.sock')
+        agy_ops = []
+
+        def agy_rpc(container, payload, operation):
+            agy_ops.append(operation)
+            if operation == 'agy-capacity-state':
+                return {'protocol': 1, **payload, 'receipt': None}
+            if operation == 'agy-fence':
+                return {'protocol': 1, **payload, 'phase': 'fenced', 'stopped_containers': [c.id for c in agy_roles]}
+            if operation == 'agy-restore-source':
+                return {'protocol': 1, **payload, 'phase': 'restored'}
+            if operation == 'agy-prepare':
+                return {'protocol': 1, 'node_key': self.row['node_key'], 'assignment_revision': 2,
+                    'environment': payload['environment'], 'sender_address': '172.18.0.27',
+                    'binding': {'account_id': 27, 'environment_id': eid, 'generation': 4,
+                        'release_id': 'old-account', 'secret': 'r' * 40}}
+            raise AssertionError(operation)
+
+        self.node.agy_environment = Mock(side_effect=agy_rpc)
+        with self.assertRaisesRegex(RuntimeError, '合成控制启动失败'):
+            self.sync.install(self.installer, self.row['id'], 1)
+        self.assertEqual(['agy-capacity-state', 'agy-fence', 'agy-restore-source', 'agy-prepare'], agy_ops)
+        self.assertEqual('running', self.old.status)
+        self.assertEqual('rolled_back', json.loads((self.node.private / 'maintenance/current.json').read_text())['phase'])
+        entry = self.service.transports.entries.get((self.row['node_key'], eid, 2))
+        self.assertIsNotNone(entry)
+        self.assertEqual((entry.generation, entry.release_id), (4, 'old-account'))
+
+    def test_agy_remote_stopped_account_clears_stale_containers_on_image_change(self) -> None:
+        """停机中的远程 AGY 账号在账号镜像换批时原地摘除旧容器，保持停机不强制唤醒。:return: None。"""
+        eid = self._seed_remote_agy(28, state='stopped', generation=3)
+        self._agy_gateway_mock(28)
+        self.old.attrs['Config'] = {'Env': ['V3_ACCOUNT_IMAGE=old:account', 'V3_ACCOUNT_RELEASE=old-account']}
+        self.remote.images.get.return_value.attrs = {'Id': 'sha256:' + 'a' * 64, 'Config': {'Labels': {
+            'vibebench.product': 'v3', 'vibebench.role': 'account', 'vibebench.release': 'old-account'}}}
+        new_control = Mock(id='new-control', attrs={'Config': {'Env': ['V3_ACCOUNT_IMAGE=new:account', 'V3_ACCOUNT_RELEASE=new-account']}})
+        agy_roles = [Mock(id=cid, labels={**self.old.labels, 'vibebench.environment': eid, 'vibebench.role': role},
+            attrs={'State': {'Running': False, 'Pid': 0}})
+            for cid, role in [('old-cli-28', 'account'), ('old-net-28', 'account-network'), ('old-snd-28', 'account-sender')]]
+        switched = {'done': False}
+
+        def prepare_control(*args, **kwargs):
+            switched['done'] = True
+            return {'state': 'prepared', 'release': 'new', 'account_release': 'new-account', 'protocol': 1}
+
+        self.installer.prepare.side_effect = prepare_control
+        self.remote.containers.get.side_effect = lambda key: new_control if switched['done'] and key == self.name else (
+            self.old if key in (self.old.id, self.old.name) else (_ for _ in ()).throw(NotFound('missing')))
+        self.remote.containers.list.side_effect = lambda **opts: [self.old, *agy_roles] if opts.get('all') else []
+        agy_ops = []
+
+        def agy_rpc(container, payload, operation):
+            agy_ops.append((operation, payload))
+            if operation == 'agy-capacity-state':
+                return {'protocol': 1, **payload, 'receipt': None}
+            if operation == 'agy-fence':
+                return {'protocol': 1, **payload, 'phase': 'fenced', 'stopped_containers': [c.id for c in agy_roles]}
+            if operation == 'agy-restore-source':
+                return {'protocol': 1, **payload, 'phase': 'restored'}
+            if operation == 'agy-control':
+                self.assertEqual(payload['action'], 'rebuild')
+                with self.fixture.database() as connection:
+                    stored = dict(connection.execute('SELECT * FROM account_environments WHERE environment_id=?', (eid,)).fetchone())
+                return {'protocol': 1, 'node_key': self.row['node_key'], 'account_id': 28,
+                    'environment_id': eid, 'assignment_revision': 2, 'generation': 3,
+                    'value': {'ok': True},
+                    'environment': {**stored, 'gateway_account_id': 28, 'platform': 'antigravity',
+                        'state': 'stopped', 'container_id': None, 'network_container_id': None, 'sender_container_id': None}}
+            raise AssertionError(operation)
+
+        self.node.agy_environment = Mock(side_effect=agy_rpc)
+        result = self.sync.install(self.installer, self.row['id'], 1)
+        self.assertEqual('prepared', result['state'])
+        self.assertEqual(['agy-capacity-state', 'agy-fence', 'agy-restore-source', 'agy-control'], [op for op, _ in agy_ops])
+        with self.fixture.database() as connection:
+            row = connection.execute('SELECT generation,state,container_id,network_container_id,sender_container_id '
+                'FROM account_environments WHERE environment_id=?', (eid,)).fetchone()
+            self.assertEqual(tuple(row), (3, 'stopped', None, None, None))
+
+    def test_agy_remote_sync_guards_pending_migration_streams_and_uses_install_gate(self) -> None:
+        """活跃 AGY 迁移与在途流顺延换批；滚动安装门禁冻结时沿容器内专用入口隔离 AGY。:return: None。"""
+        eid = self._seed_remote_agy(29, state='ready', generation=2)
+        self._agy_gateway_mock(29)
+        self.old.id = 'a' * 64
+        self.old.attrs['Config'] = {'Env': ['V3_ACCOUNT_IMAGE=old:account', 'V3_ACCOUNT_RELEASE=old-account']}
+        self.remote.images.get.return_value.attrs = {'Id': 'sha256:' + 'a' * 64, 'Config': {'Labels': {
+            'vibebench.product': 'v3', 'vibebench.role': 'account', 'vibebench.release': 'old-account'}}}
+        self.service.transports.account_active[(True, 29)] = 1
+        with self.assertRaisesRegex(NodeSynchronizationWait, '在途连接'):
+            self.sync.install(self.installer, self.row['id'], 1)
+        self.service.transports.account_active.clear()
+        with self.fixture.database() as connection:
+            connection.execute("INSERT INTO agy_node_migrations(operation_id,account_id,source_node_id,target_node_id,phase,"
+                "record_json,created_at,updated_at) VALUES(?,29,?,1,'draining','{}',0,0)", ('a' * 32, self.row['id']))
+        with self.assertRaisesRegex(NodeSynchronizationWait, '未结束的 AGY 迁移'):
+            self.sync.install(self.installer, self.row['id'], 1)
+        with self.fixture.database() as connection:
+            connection.execute('DELETE FROM agy_node_migrations')
+
+        new_control = Mock(id='b' * 64, attrs={'Config': {'Env': ['V3_ACCOUNT_IMAGE=new:account', 'V3_ACCOUNT_RELEASE=new-account']}})
+        agy_roles = [Mock(id=cid, labels={**self.old.labels, 'vibebench.environment': eid, 'vibebench.role': role},
+            attrs={'State': {'Running': False, 'Pid': 0}})
+            for cid, role in [('old-cli-29', 'account'), ('old-net-29', 'account-network'), ('old-snd-29', 'account-sender')]]
+        switched = {'done': False}
+        self.installer.prepare.side_effect = lambda *a, **kw: switched.update(done=True) or {
+            'state': 'prepared', 'release': 'new', 'account_release': 'new-account',
+            'container_id': new_control.id, 'protocol': 1}
+        self.remote.containers.get.side_effect = lambda key: new_control if switched['done'] and key == self.name else (
+            self.old if key in (self.old.id, self.old.name) else (_ for _ in ()).throw(NotFound('missing')))
+        self.remote.containers.list.side_effect = lambda **opts: [self.old, *agy_roles] if opts.get('all') else []
+        gate_op = str(uuid.uuid4())
+        gate_rev = str(uuid.uuid4())
+
+        def gate_exec(container, payload, operation):
+            self.assertEqual(operation, 'platform-gate')
+            if payload['action'] == 'read':
+                return {'protocol': 1, 'node_key': self.row['node_key'], 'deployment': 'synthetic',
+                    'active': 0, 'phase': 'idle', 'revision': gate_rev}
+            if payload['action'] == 'freeze':
+                return {'protocol': 1, 'node_key': self.row['node_key'], 'deployment': 'synthetic',
+                    'active': 0, 'phase': 'blocked', 'operation_id': payload['operation_id'],
+                    'epoch': payload['epoch'], 'revision': str(uuid.uuid4())}
+            return {'protocol': 1, 'node_key': self.row['node_key'], 'deployment': 'synthetic',
+                'active': 0, 'phase': 'idle', 'operation_id': None, 'epoch': payload['epoch'], 'revision': str(uuid.uuid4())}
+
+        self.node.execution_environment = Mock(side_effect=gate_exec)
+        self.node.fence_agy_environment_for_install = Mock(side_effect=lambda cid, payload, gate: {
+            'protocol': 1, **payload, 'phase': 'fenced', 'stopped_containers': [c.id for c in agy_roles]})
+        self.node.sender_socket = Mock(return_value=self.fixture.root / 'agy-29.sock')
+        self.node.agy_environment = Mock(side_effect=lambda container, payload, op: (
+            {'protocol': 1, **payload, 'receipt': None} if op == 'agy-capacity-state'
+            else {'protocol': 1, **payload, 'phase': 'restored'} if op == 'agy-restore-source'
+            else {'protocol': 1, 'node_key': self.row['node_key'], 'assignment_revision': 2,
+                'environment': {**payload['environment'], 'generation': 3, 'state': 'ready',
+                    'container_id': 'new-cli-29', 'network_container_id': 'new-net-29', 'sender_container_id': 'new-snd-29'},
+                'sender_address': '172.18.0.29',
+                'binding': {'account_id': 29, 'environment_id': eid, 'generation': 3,
+                    'release_id': 'new-account', 'secret': 't' * 40}}))
+        record = {'operation_id': gate_op, 'epoch': str(uuid.uuid4()), 'control_release': 'new',
+            'account_release': 'new-account', 'tui_install_nodes': {
+                str(self.row['id']): {'node_key': self.row['node_key'], 'revision': 1, 'release': 'old', 'environments': {}}}}
+        with patch('cluster_synchronization.tui_install_record', return_value=record):
+            result = self.sync.install(self.installer, self.row['id'], 1)
+        self.assertEqual('prepared', result['state'])
+        self.node.fence_agy_environment_for_install.assert_called_once()
+
+    def test_agy_environment_snapshot_verifies_remote_roles_and_origin(self) -> None:
+        """全量平台维护与更新页读取远程 AGY 环境时，核对实际三角色标签、镜像与空闲态。:return: None。"""
+        eid = self._seed_remote_agy(30, state='ready', generation=4)
+        self._agy_gateway_mock(30)
+        image_id = 'sha256:' + 'f' * 64
+        self.service.store.save_preparation(self.row['id'], 1, {'state': 'prepared', 'release': 'new',
+            'account_reference': 'new:account', 'account_image_id': image_id})
+        containers = {cid: Mock(id=cid, status='running',
+            labels={'vibebench.product': 'v3', 'vibebench.deployment': 'synthetic', 'vibebench.environment': eid,
+                'vibebench.cluster-node': self.row['node_key'], 'vibebench.role': role, 'vibebench.release': 'new-account'},
+            attrs={'Image': image_id, 'State': {'Running': True, 'Pid': 42}})
+            for cid, role in [('old-cli-30', 'account'), ('old-net-30', 'account-network'), ('old-snd-30', 'account-sender')]}
+        self.remote.containers.get.side_effect = lambda cid: containers[cid]
+        self.node.agy_environment = Mock(side_effect=lambda container, payload, op: (
+            {'protocol': 1, **payload, 'environment': {'environment_id': eid, 'gateway_account_id': 30,
+                'generation': 4, 'busy': False, 'role_status': {'cli': 'running', 'network': 'running', 'sender': 'running'}}}
+            if op == 'agy-inspect' else {'protocol': 1, **payload, 'receipt': None}))
+        with self.fixture.database() as connection:
+            row = dict(connection.execute('SELECT * FROM account_environments WHERE environment_id=?', (eid,)).fetchone())
+        assignment = {'account_id': 30, 'node_id': self.row['id'], 'revision': 2, 'phase': 'ready',
+            'kind': 'ssh', 'node_key': self.row['node_key']}
+        with patch.dict('os.environ', {'V3_ACCOUNT_IMAGE': 'new:account'}):
+            snapshot = self.sync.agy_environment_snapshot(row, assignment, quiescent=True)
+        self.assertEqual((snapshot['node_kind'], snapshot['platform'], snapshot['gateway_account_id']), ('ssh', 'antigravity', 30))
+        self.assertEqual(snapshot['origin']['release'], 'new-account')
+        self.assertTrue(snapshot['origin']['verified'])
+        self.assertEqual(set(snapshot['roles']), {'cli', 'network', 'sender'})
+
+    def test_agy_restore_retry_skips_already_cleared_or_restored_when_inactive(self) -> None:
+        """恢复中断重试时，已清理或已恢复的 AGY 账号即使随后停用也不回写旧容器或重复重建。:return: None。"""
+        eid_cleared = self._seed_remote_agy(31, state='ready', generation=4)
+        eid_restored = self._seed_remote_agy(32, state='ready', generation=5)
+        with self.fixture.database() as connection:
+            env_cleared = dict(connection.execute('SELECT * FROM account_environments WHERE environment_id=?', (eid_cleared,)).fetchone())
+            env_restored = dict(connection.execute('SELECT * FROM account_environments WHERE environment_id=?', (eid_restored,)).fetchone())
+            # 模拟上一轮已清理 #31（容器清空）且已将 #32 升到新代次 6。
+            connection.execute("UPDATE account_environments SET state='stopped',container_id=NULL,network_container_id=NULL,"
+                "sender_container_id=NULL WHERE environment_id=?", (eid_cleared,))
+            connection.execute("UPDATE account_environments SET generation=6,container_id='new-cli-32',network_container_id='new-net-32',"
+                "sender_container_id='new-snd-32' WHERE environment_id=?", (eid_restored,))
+        env_cleared.update(account_id=None, gateway_account_id=31, platform='antigravity')
+        env_restored.update(account_id=None, gateway_account_id=32, platform='antigravity')
+        new_control = Mock(id='new-control', attrs={'Config': {'Env': ['V3_ACCOUNT_IMAGE=new:account', 'V3_ACCOUNT_RELEASE=new-account']}})
+        self.remote.containers.get.side_effect = lambda key: new_control if key == self.name else (_ for _ in ()).throw(NotFound('missing'))
+        self.sync.gateway._request.side_effect = lambda method, path, body=None, **kw: {
+            'account_id': 31 if '/31/' in path else 32, 'platform': 'antigravity', 'auth_type': 'oauth',
+            'status': 'disabled', 'concurrency': 2, 'proxy_url': 'http://127.0.0.1:8080',
+            'credential_state': {'phase': 'ready'}}
+        self.node.agy_environment = Mock(side_effect=AssertionError('不应重复调用节点 AGY 操作'))
+        job = {'job_id': uuid.uuid4().hex, 'node_id': self.row['id'], 'node_key': self.row['node_key'],
+            'old_account_release': 'old-account', 'journal': str(self.node.private / 'maintenance/current.json'),
+            'agy_fences': {}, 'agy_source_restored': ['31', '32'], 'agy_cleared': ['31'], 'agy_restored': ['32'],
+            'agy_accounts': [
+                {'account_id': 31, 'assignment_revision': 2, 'assignment_phase': 'ready', 'environment': env_cleared},
+                {'account_id': 32, 'assignment_revision': 2, 'assignment_phase': 'ready', 'environment': env_restored}]}
+        self.sync._restore_agy_accounts(self.node, self.name, job, preserve=True)
+        with self.fixture.database() as connection:
+            row31 = connection.execute('SELECT state,container_id FROM account_environments WHERE environment_id=?', (eid_cleared,)).fetchone()
+            row32 = connection.execute('SELECT generation,container_id FROM account_environments WHERE environment_id=?', (eid_restored,)).fetchone()
+            self.assertEqual(tuple(row31), ('stopped', None))
+            self.assertEqual(tuple(row32), (6, 'new-cli-32'))
+
+    def test_restore_platform_snapshot_restores_remote_agy_via_prepare(self) -> None:
+        """平台快照原地恢复时，不绕过容量与状态提前拉起 AGY 容器，而是经 agy-restore-source 与 agy-prepare 恢复。:return: None。"""
+        eid = self._seed_remote_agy(33, state='ready', generation=4)
+        self._agy_gateway_mock(33, status='disabled')
+        with self.fixture.database() as connection:
+            env = dict(connection.execute('SELECT * FROM account_environments WHERE environment_id=?', (eid,)).fetchone())
+        env.update(account_id=None, gateway_account_id=33, platform='antigravity')
+        self.old.attrs['Config'] = {'Env': ['V3_ACCOUNT_IMAGE=old:account', 'V3_ACCOUNT_RELEASE=old-account']}
+        agy_roles = [Mock(id=cid, labels={**self.old.labels, 'vibebench.environment': eid, 'vibebench.role': role},
+            attrs={'State': {'Running': False, 'Pid': 0}})
+            for cid, role in [('old-cli-33', 'account'), ('old-net-33', 'account-network'), ('old-snd-33', 'account-sender')]]
+        role_map = {c.id: c for c in agy_roles}
+        self.remote.containers.get.side_effect = lambda key: (
+            self.old if key in (self.old.id, self.old.name)
+            else role_map[key] if key in role_map else (_ for _ in ()).throw(NotFound('missing')))
+        self.remote.containers.list.side_effect = lambda **opts: [self.old, *agy_roles] if opts.get('all') else []
+        self.node.observe = Mock()
+        agy_ops = []
+        self.node.agy_environment = Mock(side_effect=lambda container, payload, op: agy_ops.append(op) or {
+            'protocol': 1, **payload, 'phase': 'restored'})
+        op_id, epoch = str(uuid.uuid4()), str(uuid.uuid4())
+        import hashlib
+        job = {'job_id': uuid.uuid4().hex, 'node_id': self.row['id'], 'node_key': self.row['node_key'],
+            'config_sha256': hashlib.sha256(self.service.store.get(self.row['id'])['config_json'].encode()).hexdigest(),
+            'old_release': 'old', 'old_account_release': 'old-account', 'old_container': self.old.id,
+            'old_image': 'old-image', 'old_running': True, 'data_policy': 'in_place', 'phase': 'backed_up',
+            'platform_operation': op_id, 'platform_epoch': epoch, 'accounts': [], 'fences': {},
+            'agy_fences': {'33': {'operation_id': 'b' * 32, 'node_key': self.row['node_key'], 'account_id': 33,
+                'environment_id': eid, 'assignment_revision': 2, 'generation': 4}},
+            'agy_accounts': [{'account_id': 33, 'assignment_revision': 2, 'assignment_phase': 'ready', 'environment': env}],
+            'journal': str(self.node.private / 'maintenance/current.json')}
+        atomic_json(self.node.private / 'maintenance/current.json', job)
+        with patch('cluster_synchronization.UPDATE_GATE.state', return_value={
+                'phase': 'blocked', 'operation_id': op_id, 'epoch': epoch, 'active': 0}):
+            orig_request = self.sync.gateway._request.side_effect
+            self.sync.gateway._request.side_effect = lambda m, p, b=None, **kw: (
+                {'phase': 'blocked', 'operation_id': op_id, 'epoch': epoch, 'active': 0}
+                if p == '/admin/runtime/system-update/status' else orig_request(m, p, b, **kw))
+            restored = self.sync.restore_platform_snapshot(self.row['id'])
+        self.assertEqual(restored['state'], 'prepared')
+        self.assertEqual(agy_ops, ['agy-restore-source'])
+        for role in agy_roles:
+            role.start.assert_not_called()
+        with self.fixture.database() as connection:
+            state = connection.execute('SELECT state FROM account_environments WHERE environment_id=?', (eid,)).fetchone()[0]
+            self.assertEqual(state, 'stopped')
+
+    def test_agy_lease_treats_post_404_as_wait(self) -> None:
+        """AGY 账号在 GET 与 POST prepare 之间并发删除时，_agy_lease 转为退役等待。:return: None。"""
+        calls = []
+
+        def gateway_request(method, path, body=None, **kw):
+            calls.append((method, path, body))
+            if method == 'GET':
+                return {'holders': [], 'active': 0, 'importing': 0}
+            raise HTTPError(path, 404, 'Not Found', {}, None)
+
+        self.sync.gateway._request.side_effect = gateway_request
+        job = {'job_id': uuid.uuid4().hex, 'node_id': self.row['id'], 'node_key': self.row['node_key'],
+            'journal': str(self.node.private / 'maintenance/current.json')}
+        with self.assertRaisesRegex(NodeSynchronizationWait, '退役清理'):
+            with self.sync._agy_lease({'account_id': 36}, job):
+                pass
+        self.assertEqual([method for method, _, _ in calls], ['GET', 'POST'])
+
+    def test_agy_restore_retry_recovers_missing_journal_marks_and_detects_image_ref_change(self) -> None:
+        """日志写盘前中断重试时，按中央库代次与角色补记状态；同批次镜像引用变更时也摘除旧停机容器。:return: None。"""
+        eid_cleared = self._seed_remote_agy(34, state='ready', generation=4)
+        eid_restored = self._seed_remote_agy(35, state='ready', generation=5)
+        eid_same_rel = self._seed_remote_agy(36, state='stopped', generation=2)
+        with self.fixture.database() as connection:
+            env_cleared = dict(connection.execute('SELECT * FROM account_environments WHERE environment_id=?', (eid_cleared,)).fetchone())
+            env_restored = dict(connection.execute('SELECT * FROM account_environments WHERE environment_id=?', (eid_restored,)).fetchone())
+            env_same_rel = dict(connection.execute('SELECT * FROM account_environments WHERE environment_id=?', (eid_same_rel,)).fetchone())
+            # 模拟上一轮已将 #34 清空容器、已将 #35 升至代次 6，但在写入维护日志前中断。
+            connection.execute("UPDATE account_environments SET state='stopped',container_id=NULL,network_container_id=NULL,"
+                "sender_container_id=NULL WHERE environment_id=?", (eid_cleared,))
+            connection.execute("UPDATE account_environments SET generation=6,container_id='new-cli-35',network_container_id='new-net-35',"
+                "sender_container_id='new-snd-35' WHERE environment_id=?", (eid_restored,))
+        for env, account_id in ((env_cleared, 34), (env_restored, 35), (env_same_rel, 36)):
+            env.update(account_id=None, gateway_account_id=account_id, platform='antigravity')
+        new_control = Mock(id='new-control', attrs={'Config': {'Env': ['V3_ACCOUNT_IMAGE=new:account', 'V3_ACCOUNT_RELEASE=same-account']}})
+        self.remote.containers.get.side_effect = lambda key: new_control if key == self.name else (_ for _ in ()).throw(NotFound('missing'))
+        self.sync.gateway._request.side_effect = lambda method, path, body=None, **kw: {
+            'account_id': 34 if '/34/' in path else 35 if '/35/' in path else 36, 'platform': 'antigravity',
+            'auth_type': 'oauth', 'status': 'disabled', 'concurrency': 2, 'proxy_url': 'http://127.0.0.1:8080',
+            'credential_state': {'phase': 'ready'}}
+        agy_calls = []
+
+        def agy_rpc(container, payload, operation):
+            agy_calls.append((operation, payload['account_id'], payload.get('action')))
+            self.assertEqual((operation, payload['account_id'], payload.get('action')), ('agy-control', 36, 'rebuild'))
+            return {'protocol': 1, 'node_key': self.row['node_key'], 'account_id': 36,
+                'environment_id': eid_same_rel, 'assignment_revision': 2, 'generation': 2, 'value': {'ok': True},
+                'environment': {**env_same_rel, 'state': 'stopped', 'container_id': None,
+                    'network_container_id': None, 'sender_container_id': None}}
+
+        self.node.agy_environment = Mock(side_effect=agy_rpc)
+        job = {'job_id': uuid.uuid4().hex, 'node_id': self.row['id'], 'node_key': self.row['node_key'],
+            'old_account_release': 'same-account', 'old_account_reference': 'old:account',
+            'journal': str(self.node.private / 'maintenance/current.json'),
+            'agy_fences': {}, 'agy_source_restored': ['34', '35', '36'],
+            'agy_accounts': [
+                {'account_id': 34, 'assignment_revision': 2, 'assignment_phase': 'ready', 'environment': env_cleared},
+                {'account_id': 35, 'assignment_revision': 2, 'assignment_phase': 'ready', 'environment': env_restored},
+                {'account_id': 36, 'assignment_revision': 2, 'assignment_phase': 'ready', 'environment': env_same_rel}]}
+        self.sync._restore_agy_accounts(self.node, self.name, job, preserve=True)
+        self.assertEqual(agy_calls, [('agy-control', 36, 'rebuild')])
+        self.assertEqual(set(job['agy_cleared']), {'34', '36'})
+        self.assertEqual(job['agy_restored'], ['35'])
+        with self.fixture.database() as connection:
+            row34 = connection.execute('SELECT state,container_id FROM account_environments WHERE environment_id=?', (eid_cleared,)).fetchone()
+            row35 = connection.execute('SELECT generation,container_id FROM account_environments WHERE environment_id=?', (eid_restored,)).fetchone()
+            row36 = connection.execute('SELECT state,container_id FROM account_environments WHERE environment_id=?', (eid_same_rel,)).fetchone()
+            self.assertEqual(tuple(row34), ('stopped', None))
+            self.assertEqual(tuple(row35), (6, 'new-cli-35'))
+            self.assertEqual(tuple(row36), ('stopped', None))

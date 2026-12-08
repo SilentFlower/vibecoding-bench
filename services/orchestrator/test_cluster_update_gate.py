@@ -263,3 +263,28 @@ class SnapshotGateScopeTests(unittest.TestCase):
               {'id':2,'node_key':'a'*32,'kind':'ssh'}]
         service=SimpleNamespace(store=SimpleNamespace(get=lambda _: {'config_json':'{}'}))
         self.assertEqual([p['id'] for p in gates.gate_peers(service,rows)],[2,3])
+
+    def test_node_admission_allows_agy_readonly_and_maintenance_continuation(self):
+        """冻结门禁下放行 AGY 只读核验，AGY 隔离与恢复操作须持同代维护续接证明。@return 无。"""
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            gate = DeploymentGate(root, 'synthetic')
+            op_id, epoch = str(uuid4()), str(uuid4())
+            atomic_json(root / 'admission.json', {'schema_version': 1, 'deployment': 'synthetic',
+                'phase': 'blocked', 'operation_id': op_id, 'epoch': epoch, 'revision': str(uuid4()),
+                'created_at': '2026-12-08T00:00:00Z', 'target_release': 'candidate'})
+            for op in ('agy-inspect', 'agy-capacity-state'):
+                with gates.node_admission(op, None, gate=gate):
+                    pass
+            for op in ('agy-fence', 'agy-restore-source', 'agy-prepare', 'agy-control'):
+                with self.assertRaises(RuntimeError):
+                    with gates.node_admission(op, None, gate=gate):
+                        pass
+                with self.assertRaises(RuntimeError):
+                    with gates.node_admission(op, (str(uuid4()), epoch), gate=gate):
+                        pass
+                with self.assertRaises(ValueError):
+                    with gates.node_admission('agy-export', (op_id, epoch), gate=gate):
+                        pass
+                with gates.node_admission(op, (op_id, epoch), gate=gate):
+                    pass

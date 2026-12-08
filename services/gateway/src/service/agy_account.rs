@@ -1424,7 +1424,30 @@ impl AccountService {
         result
     }
 
-    /// 核对原账号可安全保存配置。@param account 正式账号。@return 当前迁移没有持有门禁。
+    /// 在与账号配置相同的锁内登记节点原地同步的排他门禁。@param id 网关账号。@param sync_owner 节点同步租约来源。@return 持久门禁已登记。
+    pub(crate) async fn prepare_agy_node_sync(
+        &self,
+        id: i64,
+        sync_owner: &str,
+    ) -> Result<(), AppError> {
+        let (key, owner) = self.acquire_oauth_credential_lock(id).await?;
+        let result = async {
+            let account = self.store.get_by_id(id).await?;
+            if !account.is_antigravity() {
+                return Err(AppError::BadRequest("该账号属于其他平台".into()));
+            }
+            self.get_or_create_queue(id, account.concurrency)
+                .await
+                .runtime_gate
+                .prepare(sync_owner)?;
+            Ok(())
+        }
+        .await;
+        self.cache.release_lock(&key, &owner).await;
+        result
+    }
+
+    /// 核对原账号可安全保存配置。@param account 正式账号。@return 当前迁移或节点同步没有持有门禁。
     pub(super) async fn require_agy_configuration_open(
         &self,
         account: &Account,
@@ -1434,13 +1457,17 @@ impl AccountService {
             .await
             .runtime_gate
             .snapshot();
-        if snapshot["lease"]["owner"]
-            .as_str()
-            .is_some_and(|owner| owner.starts_with("node-migration:"))
-        {
-            return Err(AppError::BadRequest(
-                "反重力账号正在迁移，请在原操作收口后保存配置".into(),
-            ));
+        if let Some(owner) = snapshot["lease"]["owner"].as_str() {
+            if owner.starts_with("node-migration:") {
+                return Err(AppError::BadRequest(
+                    "反重力账号正在迁移，请在原操作收口后保存配置".into(),
+                ));
+            }
+            if owner.starts_with("maintenance:node-sync:") {
+                return Err(AppError::BadRequest(
+                    "反重力账号所属节点正在同步组件，请在原操作收口后保存配置".into(),
+                ));
+            }
         }
         Ok(())
     }

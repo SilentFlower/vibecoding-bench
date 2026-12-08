@@ -119,8 +119,8 @@ class AgyPlacement:
         # 排空时网关门禁拦截新请求，已取得原许可的请求及其工具仍可使用出处绑定。
         return self.store.agy_draining(assignment['account_id'], assignment['revision'])
 
-    def prepared(self, peer: dict, scope: dict, *, wake: bool) -> tuple[dict, dict | None]:
-        """核对节点的精确运行回执。@param peer 节点原回执。@param scope 原节点范围。@param wake 是否已准备。@return 实际环境和绑定。"""
+    def prepared(self, peer: dict, scope: dict, *, wake: bool, expected_release: str | None = None) -> tuple[dict, dict | None]:
+        """核对节点的精确运行回执。@param peer 节点原回执。@param scope 原节点范围。@param wake 是否已准备。@param expected_release 可选目标账号批次。@return 实际环境和绑定。"""
         actual, binding = peer.get('environment'), peer.get('binding')
         if (peer.get('protocol') != 1 or peer.get('node_key') != scope['node_key']
                 or peer.get('assignment_revision') != scope['assignment_revision']
@@ -136,7 +136,7 @@ class AgyPlacement:
             if (not isinstance(binding, dict) or binding.get('account_id') != scope['account_id']
                     or binding.get('environment_id') != scope['environment_id']
                     or binding.get('generation') != actual['generation']
-                    or binding.get('release_id') != configured_release(self.runtime)
+                    or binding.get('release_id') != (expected_release or configured_release(self.runtime))
                     or not isinstance(binding.get('secret'), str) or not 32 <= len(binding['secret']) <= 256
                     or not all(isinstance(actual.get(field), str) for field in ROLE_COLUMNS.values())):
                 raise ValueError('AGY 实际发送绑定或角色回执无效')

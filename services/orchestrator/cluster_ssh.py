@@ -494,6 +494,50 @@ print(json.dumps(result))
             raise ValueError('旧节点系统安装停机回执无效')
         return result
 
+    def fence_agy_environment_for_install(self, container: str, payload: dict, gate: dict) -> dict:
+        """由中央持原安装许可调用旧节点停止 AGY 环境。@param container 已冻结旧控制容器。
+        @param payload 原 AGY 账号、节点及环境代次。@param gate 原代理已经冻结的节点门禁。@return 实际停止回执。
+        """
+        if not re.fullmatch(r'[a-f0-9]{64}', container):
+            raise ValueError('系统安装的旧节点控制容器身份无效')
+        # 老版本节点控制容器冻结 platform-gate 后不经 HTTP 代理放行 agy-fence，沿原容器内 AgyNode 与同一锁停机。
+        runner = """
+import json, os, sys
+from pathlib import Path
+from docker import DockerClient
+import cluster_execution
+from account_runtime import RuntimeBusy
+from agy_node import AgyNode
+from system_update_gate import read_gate
+
+assert os.environ['V3_ROLE'] == 'node-control'
+body = json.load(sys.stdin)
+data = Path(os.environ['BENCH_DATA'])
+deployment = os.environ['V3_DEPLOYMENT_ID']
+gate = read_gate(data / 'system-update-gate', deployment)
+if gate['phase'] != 'blocked' or any(gate[key] != body['gate'][key] for key in ('operation_id', 'epoch')):
+    raise ValueError('旧节点安装门禁已经变化')
+client = DockerClient.from_env()
+try:
+    executor = cluster_execution.NodeExecution(
+        data, Path(os.environ['HOST_BENCH_DATA']), os.environ['V3_NODE_KEY'], deployment, client)
+    try:
+        result = AgyNode(executor).call('agy-fence', body['fence'])
+    except RuntimeBusy:
+        result = {'busy': True}
+finally:
+    client.close()
+print(json.dumps(result))
+"""
+        command = shlex.join(['docker', 'exec', '-i', container, 'python3', '-c', runner])
+        body = json.dumps({'fence': payload, 'gate': gate}, allow_nan=False).encode()
+        result = json.loads(self._command(command, data=body, timeout=120, maximum_output=response_limit('agy-fence')))
+        if result == {'busy': True}:
+            raise MigrationFailure('busy', 'fence')
+        if not isinstance(result, dict) or result.get('phase') != 'fenced':
+            raise ValueError('旧节点系统安装 AGY 停机回执无效')
+        return result
+
     def agent_health(self, container: str) -> dict:
         """经固定SSH入口核对原长驻进程，保持账号执行状态。
 
@@ -548,7 +592,8 @@ print(json.dumps(result))
         if len(body) > node_input_limit(operation):
             raise ValueError('节点准备输入超过允许大小')
         arguments = ['docker', 'exec', '-i', container, 'python3', '/app/cluster_agent_client.py', operation]
-        if operation in ('fence', 'restore-source', 'restart-preserved', 'stage-preparation-files', 'prepare-files', 'prepare'):
+        if operation in ('fence', 'restore-source', 'restart-preserved', 'stage-preparation-files', 'prepare-files', 'prepare',
+                'agy-fence', 'agy-restore-source', 'agy-prepare', 'agy-control'):
             arguments.extend(forwarding_scope(self.private) or ())
         command = shlex.join(arguments)
         timeout = 20 if operation in DRAFT_LOGIN_SHORT_OPERATIONS else 605 if operation in ('export', 'verify-import', 'terminal-assets', 'terminal-snapshot', 'terminal-snapshot-get', 'run-snapshot', 'run-snapshot-get') else 20 if operation in (

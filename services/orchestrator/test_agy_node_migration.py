@@ -20,7 +20,7 @@ from cluster_migrations import NodeMigrations
 from cluster_store import ClusterStore
 from cluster_transport import NodeTransport, NodeTransports
 from database_migrations import apply_migrations
-from system_updates import runtime_snapshot
+from system_updates import environment_sources, runtime_snapshot
 
 
 class AgyMigrationTests(unittest.TestCase):
@@ -206,27 +206,60 @@ class AgyMigrationTests(unittest.TestCase):
             self.store._require_removable(connection, 2)
         self.assertEqual(lookup(self.store, 7)['generation'], original['generation'])
 
-    def test_platform_snapshot_guards_remote_ownership_in_each_update_mode(self):
-        """平台换批按实际归属拦截，零角色归档和活跃迁移分别核对。@return 无。"""
+    def test_platform_snapshot_allows_remote_agy_in_place_and_guards_migrations(self):
+        """活跃远程 AGY 允许平台快切与节点原地同步，维护中归属、未结束迁移和异常退役仍阻断。@return 无。"""
         def unexpected_local_access(row):
             if row['environment_id'] == 'a' * 32:
                 raise AssertionError('远程 AGY 环境不应打开本机资料')
             return True
 
+        synchronization = Mock()
+        synchronization.agy_environment_snapshot.return_value = {
+            'environment_id': 'a' * 32, 'generation': 4, 'state': 'stopped', 'name': 'agy:7',
+            'account_id': None, 'platform': 'antigravity', 'gateway_account_id': 7,
+            'node_kind': 'ssh', 'node_id': 2, 'roles': {}, 'origin': None, 'blockers': []}
+        cluster_service = SimpleNamespace(store=self.store, synchronization=synchronization)
         runtime = SimpleNamespace(database=self.database, locality=unexpected_local_access,
+            cluster_service=cluster_service,
             environment_lock=lambda _: threading.RLock(), environment_jobs=lambda _: [],
             _execution_records=lambda _: [], _root=lambda _: self.root, gateway=Mock())
         with self.database() as connection:
             connection.execute('UPDATE agy_node_assignments SET node_id=2 WHERE account_id=7')
             connection.execute("UPDATE account_environments SET state='stopped' WHERE name='agy:7'")
         with patch('system_updates.UPDATE_GATE.state', return_value={'phase': 'blocked', 'active': 0}):
-            for central, control in ((False, False), (True, False), (True, True)):
+            for central, control in ((True, False), (True, True)):
                 snapshot = runtime_snapshot(runtime, central, control)
-                self.assertFalse(snapshot['ready'])
-                self.assertIn('请迁回本机后更新或回退平台', snapshot['agy_update_blockers'][0])
-                item = next(row for row in snapshot['environments'] if row['environment_id'] == 'a' * 32)
-                self.assertEqual((item['node_kind'], item['gateway_account_id']), ('ssh', 7))
+                self.assertTrue(snapshot['ready'])
+                self.assertEqual(snapshot['agy_update_blockers'], [])
+                self.assertNotIn('a' * 32, [env['environment_id'] for env in snapshot['environments']])
 
+            full = runtime_snapshot(runtime, False, False)
+            self.assertTrue(full['ready'])
+            self.assertEqual(full['agy_update_blockers'], [])
+            synchronization.agy_environment_snapshot.assert_called_once()
+            item = next(row for row in full['environments'] if row['environment_id'] == 'a' * 32)
+            self.assertEqual((item['node_kind'], item['gateway_account_id']), ('ssh', 7))
+
+            synchronization.agy_environment_snapshot.return_value = {
+                'environment_id': 'a' * 32, 'generation': 4, 'state': 'ready', 'name': 'agy:7',
+                'account_id': None, 'platform': 'antigravity', 'gateway_account_id': 7,
+                'node_kind': 'ssh', 'node_id': 2,
+                'roles': {'sender': {'id': 's', 'state': 'running', 'image_id': 'img'}},
+                'origin': {'release': 'ci-56-1', 'verified': True}, 'blockers': []}
+            runtime.locality = lambda row: row['environment_id'] != 'a' * 32
+            sources = environment_sources(runtime, observe_remote=True)
+            agy_source = next(entry for entry in sources if entry['environment_id'] == 'a' * 32)
+            self.assertEqual((agy_source['verified'], agy_source['release'], agy_source['running']), (True, 'ci-56-1', True))
+
+            runtime.locality = unexpected_local_access
+            with self.database() as connection:
+                connection.execute("UPDATE agy_node_assignments SET phase='maintenance' WHERE account_id=7")
+            maint = runtime_snapshot(runtime, True, True)
+            self.assertFalse(maint['ready'])
+            self.assertIn('远程节点归属正在维护', maint['agy_update_blockers'][0])
+
+            with self.database() as connection:
+                connection.execute("UPDATE agy_node_assignments SET phase='ready' WHERE account_id=7")
             candidate, = self.store.agy_retirement_candidates()
             self.store.retire_agy_assignment(candidate)
             snapshot = runtime_snapshot(runtime, True, True)

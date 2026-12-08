@@ -129,6 +129,7 @@ LABEL vibebench.product="v3" vibebench.role="control" vibebench.release=$V3_RELE
     vibebench.local-account-rollout="1" \
     vibebench.tui-install-handoff="1" \
     vibebench.tui-kernel-rollout="1" \
+    vibebench.agy-node-sync="1" \
     vibebench.project-library-prepare="1" \
     vibebench.credential-ownership-protocol="1" \
     vibebench.isolation-version="2" \

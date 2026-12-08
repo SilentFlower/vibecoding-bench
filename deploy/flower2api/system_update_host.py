@@ -46,6 +46,9 @@ def _database_schema_sha256(connection: sqlite3.Connection) -> str:
     return hashlib.sha256(json.dumps(schema, separators=(',', ':')).encode()).hexdigest()
 
 
+AGY_NODE_SYNC_LABEL = 'vibebench.agy-node-sync'
+
+
 class ControlHealthTimeout(TimeoutError):
     """候选或恢复验收超时，持有可公开的双端探测摘要。"""
 
@@ -1179,6 +1182,34 @@ class HostDeployment:
                 if not rolling:
                     raise
 
+    def _remote_agy_accounts(self) -> list[int]:
+        """只读核对仍归属远程 SSH 节点的活跃 AGY 网关账号，供旧版回退门禁使用。@return 最多三个账号 ID。"""
+        database = self.data / 'bench/db.sqlite'
+        if not database.is_file():
+            return []
+        with closing(sqlite3.connect('file:' + quote(str(database), safe='/') + '?mode=ro', uri=True)) as connection:
+            if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agy_node_assignments'").fetchone() is None:
+                return []
+            return [int(row[0]) for row in connection.execute(
+                'SELECT b.account_id FROM agy_node_assignments b JOIN cluster_nodes n ON n.id=b.node_id '
+                "WHERE n.kind='ssh' AND b.phase<>'retired' ORDER BY b.account_id LIMIT 3")]
+
+    def _require_remote_agy_target_support(self, selected: dict, image: dict | None = None) -> None:
+        """回退或切换到不支持远程 AGY 原地同步的旧版控制镜像前，拦截仍留在 SSH 节点的活跃 AGY 账号。
+
+        :param selected: 目标安装组合。
+        :param image: 已核验的控制镜像对象，省略时按选择读取。
+        :return: None。
+        """
+        remote_agy = self._remote_agy_accounts()
+        if not remote_agy:
+            return
+        control_image = image if image is not None else self.verify_images(selected['selection'])['control']
+        if (control_image['Config'].get('Labels') or {}).get(AGY_NODE_SYNC_LABEL) != '1':
+            raise ValueError('。'.join(
+                f'AGY 账号 #{account_id} 仍归属远程节点，目标版本不支持远程节点 AGY 原地同步，请迁回本机后再回退平台'
+                for account_id in remote_agy))
+
     def prepare_switch(self, operation: dict, selected: dict) -> None:
         """在准备阶段写好候选配置，安装在原版接单时复用。
 
@@ -1186,6 +1217,8 @@ class HostDeployment:
         :param selected: 已验证的目标组合。
         :return: None。
         """
+        if operation.get('action') != 'prepare':
+            self._require_remote_agy_target_support(selected)
         self._stage_selection(operation, selected, freeze=False)
 
     def _stage_selection(self, operation: dict, selected: dict, image: dict | None = None, *, freeze: bool = True) -> str:
@@ -1273,6 +1306,7 @@ class HostDeployment:
         """按冻结来源切换两个控制服务。:param operation: 持久操作。:param selected: 目标组合。:return: None。"""
         image = json.loads(docker('image', 'inspect', selected['selection']['control']['reference']))[0]
         assert_gateway_platform_support(self.data, image['Config'].get('Labels') or {})
+        self._require_remote_agy_target_support(selected, image=image)
         candidate = self._stage_selection(operation, selected, image)
         # 原门禁和排空证明仍被持有；通用 stop 会影响账号容器，所以仅指定控制服务。
         self._stop_controls()

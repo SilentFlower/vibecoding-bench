@@ -21,7 +21,7 @@ from native_criu_settings import read_settings as read_criu
 from resource_budget import account_limits, agy_worker_limits, default_account_memory
 from runtime_files import atomic_json
 from runtime_names import account_container_prefix
-from system_update_gate import update_open
+from system_update_gate import UPDATE_GATE, update_open
 
 SOURCE_SHA256 = '39816d49d5ab92229952987225c23ea3fed7580699dcb4a444e0388e0ac1ce43'
 INITIAL_PREPARATION = 'agy_initial_preparation_pending'
@@ -249,7 +249,7 @@ def transport(runtime, gateway_id: int, *, wake: bool = True, system_maintenance
             raise ValueError('AGY平台归属无效')
         if wake and (configuration.get('status') != 'active' and not import_preparation
                 or configuration.get('credential_state',{}).get('phase') != 'ready'
-                or not update_open() and not system_maintenance):
+                or not update_open() and not system_maintenance and not UPDATE_GATE.continuing()):
             raise ValueError('AGY账号凭据或维护状态尚未就绪')
         return configuration
     row = lookup(runtime,gateway_id)

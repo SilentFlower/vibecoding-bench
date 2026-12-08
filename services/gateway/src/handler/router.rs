@@ -1054,6 +1054,8 @@ async fn runtime_lease_update(
                         .bytes()
                         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
             });
+    let agy_node_sync =
+        account.is_antigravity() && input.owner.starts_with("maintenance:node-sync:");
     if account.is_antigravity()
         && (!(input.owner.starts_with("maintenance:") || agy_migration)
             || !matches!(
@@ -1087,6 +1089,11 @@ async fn runtime_lease_update(
             state
                 .account_svc
                 .prepare_agy_migration(id, &input.owner)
+                .await?;
+        } else if agy_node_sync {
+            state
+                .account_svc
+                .prepare_agy_node_sync(id, &input.owner)
                 .await?;
         } else {
             queue.runtime_gate.prepare(&input.owner)?;

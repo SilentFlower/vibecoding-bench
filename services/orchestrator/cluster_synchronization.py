@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -11,14 +12,16 @@ import time
 import uuid
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
+from urllib.error import HTTPError
 
 from docker import DockerClient
 from docker.errors import NotFound
 
 from account_runtime import RuntimeBusy
+from agy_node_contract import AgyControl, AgyLocation, AgyPreparation
 from cluster_deployment import image_config_digest, node_container_name
 from cluster_execution import NodeInspection
-from account_isolation import ROLE_COLUMNS, ROLE_LABELS
+from account_isolation import ISOLATION_VERSION, ROLE_COLUMNS, ROLE_LABELS
 from cluster_environment import EnvironmentFence
 from cluster_image_cleanup import cleanup_node_images
 from cluster_migration_errors import MigrationFailure
@@ -27,6 +30,7 @@ from cluster_migration_maintenance import paused_migration_lease, paused_migrati
 from cluster_node_recovery import RESTORE_NODE_DATA
 from cluster_profile_reader import profile_reader_source
 from cluster_execution_store import NodeExecutions
+from cluster_transport import NodeTransport
 from cluster_update_gate import NodeGateCommand
 from runtime_files import atomic_json, private_directory
 from system_update_gate import UPDATE_GATE
@@ -367,9 +371,9 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
         connection = self.service.store.database()
         try:
             if self.service.store.has_agy_nodes(connection) and connection.execute(
-                    "SELECT 1 FROM agy_node_assignments WHERE node_id=? AND phase<>'retired'", (node_id,)).fetchone():
-                # 现有换批作业只能重新准备 CC 环境，保留 AGY 的所属节点继续提供服务。
-                raise NodeSynchronizationWait('节点仍有 AGY 执行归属，请迁回本机后同步组件')
+                    "SELECT 1 FROM agy_node_migrations WHERE (source_node_id=? OR target_node_id=?) "
+                    "AND phase NOT IN ('completed','cancelled')", (node_id, node_id)).fetchone():
+                raise NodeSynchronizationWait('节点仍有未结束的 AGY 迁移，请先完成原迁移')
             migrations = [dict(value) for value in connection.execute("SELECT * FROM node_migrations WHERE (source_node_id=? OR target_node_id=?) "
                 "AND phase NOT IN ('completed','cancelled')", (node_id, node_id))]
             paused = [value for value in migrations if paused_migration_record(value) is not None
@@ -414,6 +418,113 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 if state and (state.get('phase') != 'ready' or state.get('refresh_pending') or state.get('gateway_refresh_pending')):
                     raise NodeSynchronizationWait('节点账号仍有凭据交接或刷新待确认')
         return result
+
+    def _agy_rows(self, node_id: int) -> list[dict]:
+        """读取节点上活跃的 AGY 网关账号归属并核对无在途流或删除操作。
+
+        :param node_id: 目标 SSH 节点 ID。
+        :return: 需随节点原地停机与恢复的 AGY 账号清单。
+        """
+        connection = self.service.store.database()
+        try:
+            if not self.service.store.has_agy_nodes(connection):
+                return []
+            if connection.execute("SELECT 1 FROM agy_node_migrations WHERE (source_node_id=? OR target_node_id=?) "
+                    "AND phase NOT IN ('completed','cancelled')", (node_id, node_id)).fetchone():
+                raise NodeSynchronizationWait('节点仍有未结束的 AGY 迁移，请先完成原迁移')
+            rows = [dict(row) for row in connection.execute(
+                'SELECT b.account_id,b.revision AS assignment_revision,b.phase AS assignment_phase,'
+                'e.*,p.gateway_account_id,p.platform FROM agy_node_assignments b '
+                'JOIN platform_api_environments p ON p.gateway_account_id=b.account_id '
+                'JOIN account_environments e ON e.environment_id=p.environment_id '
+                "WHERE b.node_id=? AND b.phase<>'retired' ORDER BY b.account_id", (node_id,))]
+        finally:
+            connection.close()
+        result = []
+        for row in rows:
+            account_id = row['account_id']
+            environment = {key: value for key, value in row.items()
+                if key not in ('account_id', 'assignment_revision', 'assignment_phase')}
+            environment['account_id'] = None
+            if row['assignment_phase'] != 'ready':
+                raise NodeSynchronizationWait('节点 AGY 账号归属正在维护，等待原操作完成')
+            if 'agy_account_deletion' in json.loads(environment.get('fingerprint_json') or '{}'):
+                raise NodeSynchronizationWait('节点 AGY 账号正在删除，等待清理完成')
+            if self.service.transports.account_streams(account_id, agy=True):
+                raise NodeSynchronizationWait('节点 AGY 账号仍有在途连接，正在等待原工作完成')
+            result.append({'account_id': account_id, 'assignment_revision': row['assignment_revision'],
+                'assignment_phase': row['assignment_phase'], 'environment': environment})
+        return result
+
+    @contextmanager
+    def _agy_lease(self, item: dict, job: dict):
+        """在节点组件换批期间持有单个 AGY 账号的网关排他维护租约。
+
+        :param item: AGY 归属条目。
+        :param job: 当前持久节点维护日志。
+        :return: 心跳健康核对回调。
+        """
+        if job.get('platform_operation'):
+            self._check_platform(job)
+            yield lambda: self._check_platform(job)
+            return
+        account_id = item['account_id']
+        path = f'/admin/runtime/accounts/{account_id}/lease'
+        # 网关对 AGY 账号仅开放 maintenance: 或 node-migration: 前缀；节点原地同步固定使用 maintenance:node-sync:。
+        owner = 'maintenance:node-sync:' + job['job_id'] + ':agy:' + str(account_id)
+        proof = job.setdefault('agy_leases', {}).get(str(account_id))
+        def request_lease(method: str, body: dict | None = None) -> dict:
+            try:
+                return self.gateway._request(method, path, body) if body is not None else self.gateway._request(method, path)
+            except Exception as error:
+                cause = error.__cause__ if not isinstance(error, HTTPError) else error
+                if isinstance(cause, HTTPError) and cause.code == 404:
+                    raise NodeSynchronizationWait('节点 AGY 账号正在退役清理，等待归档完成') from None
+                raise
+
+        snapshot = request_lease('GET')
+        holders = snapshot.get('holders')
+        if holders:
+            if (proof is None or len(holders) != 1 or any(holders[0].get(key) != proof[key] for key in ('owner', 'generation'))
+                    or snapshot.get('active') != 0):
+                raise NodeSynchronizationWait('节点 AGY 账号仍有 API 或原租约，等待原工作收口')
+            request_lease('POST', {'operation': 'release', **proof})
+        snapshot = request_lease('POST', {'operation': 'prepare', 'owner': owner})
+        holders = snapshot.get('holders')
+        if not isinstance(holders, list) or len(holders) != 1 or holders[0].get('owner') != owner:
+            raise NodeSynchronizationWait('节点 AGY 账号 API 排空尚未确认，继续等待')
+        proof = {key: holders[0][key] for key in ('owner', 'generation')}
+        job['agy_leases'][str(account_id)] = proof
+        self._save(job)
+        if snapshot.get('active') != 0 or snapshot.get('importing') != 0:
+            raise NodeSynchronizationWait('节点 AGY 账号 API 排空尚未确认，继续等待')
+        self.gateway._request('POST', path, {'operation': 'claim', **proof})
+        stopped, failed = threading.Event(), threading.Event()
+
+        def heartbeat():
+            while not stopped.wait(5):
+                try:
+                    current = self.gateway._request('POST', path, {'operation': 'heartbeat', **proof})
+                    if not any(all(entry.get(key) == value for key, value in proof.items()) for entry in current.get('holders', [])):
+                        failed.set()
+                        return
+                except Exception:
+                    failed.set()
+                    return
+
+        def check():
+            if failed.is_set() or self.stopping.is_set():
+                raise NodeSynchronizationWait('节点 AGY 维护租约已中断，原资料保留待核对')
+
+        thread = threading.Thread(target=heartbeat, name='cluster-node-sync-agy-lease', daemon=True)
+        thread.start()
+        try:
+            yield check
+        finally:
+            stopped.set()
+            thread.join(timeout=10)
+            if not failed.is_set() and not thread.is_alive():
+                self.gateway._request('POST', path, {'operation': 'release', **proof})
 
     def _check_platform(self, job: dict) -> None:
         gate = UPDATE_GATE.state()
@@ -594,7 +705,8 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                     'config_sha256': hashlib.sha256(row['config_json'].encode()).hexdigest(), 'revision': revision,
                     'target_release': installer.release, 'old_release': control.labels['vibebench.release'],
                     'old_container': control.id, 'old_image': control.attrs['Image'], 'old_running': control.status == 'running',
-                    'phase': 'draining', 'journal': str(journal), 'fences': {}, 'accounts': [], 'late_restore': late_restore,
+                    'phase': 'draining', 'journal': str(journal), 'fences': {}, 'accounts': [],
+                    'agy_fences': {}, 'agy_accounts': [], 'late_restore': late_restore,
                     'data_policy': 'in_place',
                     'preparation_before': saved.get('original_preparation') or saved}
                 old_env = dict(value.split('=', 1) for value in control.attrs.get('Config', {}).get('Env', []) if '=' in value)
@@ -646,10 +758,28 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                     if job.get('tui_install'):
                         self.service.transports.cancel_install_inference(node_id, job['old_account_release'])
                     accounts = self._rows(node_id)
+                    agy_accounts = self._agy_rows(node_id)
                     job['accounts'] = accounts
+                    job['agy_accounts'] = agy_accounts
+                    job.setdefault('agy_fences', {})
                     self._save(job)
                     for item in accounts:
                         checks.append(leases.enter_context(self._lease(item['account'], job)))
+                    for item in agy_accounts:
+                        checks.append(leases.enter_context(self._agy_lease(item, job)))
+                    gate_frozen = bool(job.get('tui_install_gate') and not job['tui_install_gate'].get('released'))
+                    if not gate_frozen:
+                        for item in agy_accounts:
+                            environment = item['environment']
+                            if environment['generation'] == 0:
+                                continue
+                            location = AgyLocation(node_key=row['node_key'], account_id=item['account_id'],
+                                environment_id=environment['environment_id'],
+                                assignment_revision=item['assignment_revision'],
+                                generation=environment['generation']).model_dump()
+                            state = node.agy_environment(name, location, 'agy-capacity-state')
+                            if state.get('receipt') is not None:
+                                raise NodeSynchronizationWait('节点 AGY 容量调整尚未收口，等待原操作完成')
                     install_gate = None
                     if job.get('tui_install'):
                         install_gate = self._install_gate(node, job['old_container'], job, 'freeze')
@@ -685,11 +815,36 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                             raise NodeSynchronizationWait('节点原角色实际停止回执需要核对')
                         job['fences'][str(account['id'])] = scope.model_dump()
                         self._save(job)
+                    for item in agy_accounts:
+                        account_id, environment = item['account_id'], item['environment']
+                        if environment['generation'] == 0:
+                            continue
+                        scope = EnvironmentFence(operation_id=job['job_id'], node_key=row['node_key'],
+                            account_id=account_id, environment_id=environment['environment_id'],
+                            assignment_revision=item['assignment_revision'], generation=environment['generation'])
+                        for check in checks:
+                            check()
+                        try:
+                            if install_gate:
+                                receipt = node.fence_agy_environment_for_install(job['old_container'], scope.model_dump(), install_gate)
+                            else:
+                                receipt = node.agy_environment(name, scope.model_dump(), 'agy-fence')
+                        except MigrationFailure as error:
+                            if error.code == 'busy':
+                                raise NodeSynchronizationWait('节点 AGY 账号仍有实际活动，等待原请求完成') from None
+                            raise
+                        if (receipt.get('phase') != 'fenced' or receipt.get('operation_id') != job['job_id']
+                                or any(receipt.get(key) != value for key, value in scope.model_dump().items())):
+                            raise NodeSynchronizationWait('节点 AGY 原角色实际停止回执需要核对')
+                        job['agy_fences'][str(account_id)] = scope.model_dump()
+                        self._save(job)
                     job['phase'] = 'fenced'
                     self._save(job)
                 if not checks:
                     for item in job['accounts']:
                         checks.append(leases.enter_context(self._lease(item['account'], job)))
+                    for item in job.get('agy_accounts', []):
+                        checks.append(leases.enter_context(self._agy_lease(item, job)))
                 for check in checks:
                     check()
                 self.status(node_id, revision, 'stopping', current_release=job['old_release'])
@@ -700,9 +855,12 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                     programs = remote.containers.list(filters={'label': ['vibebench.project-verifier=native', 'vibebench.node-key=' + row['node_key']]})
                     if programs:
                         raise NodeSynchronizationWait('节点仍有独立验收容器，等待原验收完成')
-                    known = {item['environment']['environment_id'] for item in job['accounts']}
-                    fenced = {item['environment']['environment_id'] for item in job['accounts']
+                    known = ({item['environment']['environment_id'] for item in job['accounts']}
+                        | {item['environment']['environment_id'] for item in job.get('agy_accounts', [])})
+                    fenced = ({item['environment']['environment_id'] for item in job['accounts']
                         if str(item['account']['id']) in job['fences']}
+                        | {item['environment']['environment_id'] for item in job.get('agy_accounts', [])
+                            if str(item['account_id']) in job.get('agy_fences', {})})
                     deleted = {item['environment']['environment_id'] for item in job['accounts']
                         if item['account'].get('deleted_at') is not None}
                     historical = {}
@@ -900,6 +1058,194 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 job.setdefault('tui_install_targets', {})[str(account['id'])] = {key: binding[key] for key in
                     ('account_id', 'environment_id', 'generation', 'release_id')}
                 self._save(job)
+        self._restore_agy_accounts(node, name, job, preserve=preserve)
+
+    def _mirror_agy_remote(self, account_id: int, environment: dict, assignment_revision: int,
+                           node_id: int, actual: dict) -> None:
+        """核对 AGY 身份与归属后，将节点实际环境状态原子镜像回中央库。
+
+        :param account_id: 网关 AGY 账号 ID。
+        :param environment: 维护前冻结的中央环境快照。
+        :param assignment_revision: 冻结的节点分配版本。
+        :param node_id: 当前所属 SSH 节点 ID。
+        :param actual: 节点返回的最新环境投影。
+        :return: None。
+        """
+        if (not isinstance(actual, dict) or actual.get('gateway_account_id') != account_id
+                or actual.get('platform') != 'antigravity' or actual.get('account_id') is not None
+                or actual.get('environment_id') != environment['environment_id']
+                or actual.get('name') != f'agy:{account_id}'
+                or type(actual.get('generation')) is not int or actual['generation'] < environment['generation']
+                or actual.get('state') not in ('ready', 'stopped')
+                or actual.get('isolation_version') != ISOLATION_VERSION):
+            raise ValueError('节点 AGY 环境回执与中央身份不一致')
+        before = json.loads(environment['fingerprint_json'])
+        after = json.loads(actual['fingerprint_json'])
+        if any(before.get(key) != after.get(key) for key in ('hostname', 'machine_id', 'mac', 'tz', 'lang')):
+            raise ValueError('节点 AGY 环境的持久身份发生不匹配')
+        if 'agy_account_deletion' in before:
+            # 节点镜像只返回运行指纹，中央删除意图直到账号提交和归档都必须可恢复。
+            after['agy_account_deletion'] = before['agy_account_deletion']
+            actual = {**actual, 'fingerprint_json': json.dumps(after)}
+        fields = ('fingerprint_json', 'generation', 'container_id', 'state', 'network_container_id',
+            'sender_container_id', 'isolation_version')
+        with self.service.store.lock:
+            connection = self.service.store.database()
+            try:
+                with connection:
+                    current = connection.execute('SELECT b.node_id,b.revision,b.phase FROM agy_node_assignments b '
+                        'JOIN cluster_nodes n ON n.id=b.node_id WHERE b.account_id=? AND n.deleted_at IS NULL',
+                        (account_id,)).fetchone()
+                    if current is None or tuple(current) != (node_id, assignment_revision, 'ready'):
+                        raise ValueError('节点恢复期间 AGY 账号归属已变化')
+                    result = connection.execute('UPDATE account_environments SET '
+                        + ','.join(key + '=?' for key in fields)
+                        + ' WHERE environment_id=? AND account_id IS NULL AND generation<=?',
+                        (*(actual[key] for key in fields), environment['environment_id'], actual['generation']))
+                    if result.rowcount != 1:
+                        raise ValueError('中央 AGY 环境代次已变化，请重新读取')
+            finally:
+                connection.close()
+
+    def _adopt_agy_remote(self, account_id: int, environment: dict, assignment_revision: int,
+                          node_id: int, peer: dict, selected_release: str) -> dict | None:
+        """核对 AGY 准备回执、更新中央镜像并重新登记节点中继通道。
+
+        :param account_id: 网关 AGY 账号 ID。
+        :param environment: 冻结的中央环境。
+        :param assignment_revision: 冻结分配版本。
+        :param node_id: 节点 ID。
+        :param peer: 节点 agy-prepare 回执。
+        :param selected_release: 节点当前控制容器选定的账号批次。
+        :return: 已登记发送绑定，或容量等待时返回 None。
+        """
+        node_row = self.service.store.get(node_id)
+        if (peer.get('protocol') != 1 or peer.get('node_key') != node_row['node_key']
+                or peer.get('assignment_revision') != assignment_revision):
+            raise ValueError('节点 AGY 恢复回执归属不一致')
+        actual, binding = peer.get('environment'), peer.get('binding')
+        if binding is None:
+            if peer.get('preparation_reason') == 'waiting_capacity':
+                self._mirror_agy_remote(account_id, environment, assignment_revision, node_id, actual)
+                return None
+            raise ValueError('节点 AGY 发送器恢复尚未就绪')
+        if (not isinstance(binding, dict) or binding.get('account_id') != account_id
+                or binding.get('environment_id') != environment['environment_id']
+                or not isinstance(actual, dict) or binding.get('generation') != actual.get('generation')
+                or binding.get('release_id') != selected_release
+                or not isinstance(binding.get('secret'), str) or not 32 <= len(binding['secret']) <= 256
+                or not all(isinstance(actual.get(field), str) for field in ROLE_COLUMNS.values())):
+            raise ValueError('节点 AGY 发送绑定或角色回执无效')
+        address = str(ipaddress.ip_address(peer.get('sender_address', '')))
+        self._mirror_agy_remote(account_id, environment, assignment_revision, node_id, actual)
+        node = self.service.connection(node_id)
+        path = node.sender_socket(environment['environment_id'], address)
+        self.service.transports.register(NodeTransport(node_id, node_row['node_key'], account_id,
+            environment['environment_id'], assignment_revision, actual['generation'], path, binding['secret'],
+            agy=True, gateway_account_id=account_id, release_id=binding['release_id']))
+        return binding
+
+    def _restore_agy_accounts(self, node, name: str, job: dict, *, preserve: bool = True) -> None:
+        """在节点组件切换或回滚后撤销 AGY 隔离并原地恢复运行角色。
+
+        :param node: 远程 SSH 连接。
+        :param name: 节点控制容器名称。
+        :param job: 节点维护持久日志。
+        :param preserve: 正向换批为 True，失败回滚恢复旧版为 False。
+        :return: None。
+        """
+        agy_accounts = job.get('agy_accounts') or []
+        if not agy_accounts:
+            return
+        control = self.service.docker(job['node_id']).containers.get(name)
+        values = dict(value.split('=', 1) for value in control.attrs['Config'].get('Env', []) if '=' in value)
+        selected_release = values.get('V3_ACCOUNT_RELEASE') or values.get('V3_RELEASE')
+        if not selected_release:
+            raise ValueError('节点恢复缺少实际 AGY 账号镜像来源')
+        selected_reference = values.get('V3_ACCOUNT_IMAGE')
+        old_reference = job.get('old_account_reference')
+        image_changed = preserve and (
+            selected_release != job.get('old_account_release')
+            or (bool(old_reference) and bool(selected_reference) and selected_reference != old_reference)
+        )
+        for item in agy_accounts:
+            account_id = item['account_id']
+            environment = item['environment']
+            revision = item['assignment_revision']
+            scope = job.get('agy_fences', {}).get(str(account_id))
+            if scope and str(account_id) not in job.get('agy_source_restored', []):
+                node.agy_environment(name, scope, 'agy-restore-source')
+                job.setdefault('agy_source_restored', []).append(str(account_id))
+                self._save(job)
+            wake_ready = environment['state'] == 'ready'
+            configuration = None
+            if wake_ready:
+                try:
+                    configuration = self.gateway._request('GET', f'/admin/runtime/accounts/{account_id}/config')
+                except Exception as error:
+                    cause = error.__cause__ if not isinstance(error, HTTPError) else error
+                    if isinstance(cause, HTTPError) and cause.code == 404:
+                        wake_ready = False
+                    else:
+                        raise
+                else:
+                    if (configuration.get('account_id') != account_id or configuration.get('platform') != 'antigravity'
+                            or configuration.get('auth_type') != 'oauth'):
+                        raise ValueError('AGY 网关账号身份已变化')
+                    if (configuration.get('status') != 'active'
+                            or configuration.get('credential_state', {}).get('phase') != 'ready'):
+                        wake_ready = False
+            if not wake_ready:
+                if str(account_id) in job.get('agy_cleared', []) or str(account_id) in job.get('agy_restored', []):
+                    continue
+                with self.service.store.lock:
+                    connection = self.service.store.database()
+                    try:
+                        current_row = connection.execute(
+                            'SELECT generation,state,container_id,network_container_id,sender_container_id '
+                            'FROM account_environments WHERE environment_id=? AND account_id IS NULL',
+                            (environment['environment_id'],)).fetchone()
+                    finally:
+                        connection.close()
+                current_env = dict(current_row) if current_row is not None else None
+                if current_env is not None and current_env['generation'] > environment['generation']:
+                    # 上一轮已按新批次完成恢复并镜像中央库，但在写维护日志前中断；补记已恢复，避免旧代次冲突。
+                    job.setdefault('agy_restored', []).append(str(account_id))
+                    self._save(job)
+                    continue
+                source_env = current_env if current_env is not None else environment
+                has_roles = any(source_env.get(column) for column in ROLE_COLUMNS.values())
+                needs_stop = source_env['state'] == 'ready'
+                if image_changed and has_roles:
+                    # 停机 AGY 环境的旧批次容器在换批时原地摘除，保留个人资料与内核供后续按新镜像冷启。
+                    clear_request = AgyControl(node_key=job['node_key'], account_id=account_id,
+                        environment_id=environment['environment_id'], assignment_revision=revision,
+                        generation=environment['generation'], action='rebuild', body={}).model_dump()
+                    reply = node.agy_environment(name, clear_request, 'agy-control')
+                    self._mirror_agy_remote(account_id, environment, revision, job['node_id'], reply['environment'])
+                    job.setdefault('agy_cleared', []).append(str(account_id))
+                    self._save(job)
+                elif image_changed and any(environment.get(column) for column in ROLE_COLUMNS.values()):
+                    # 上一轮已完成摘除并镜像中央库，但在写维护日志前中断；补记已清理且避免重复摘除。
+                    if needs_stop:
+                        self._mirror_agy_remote(account_id, environment, revision, job['node_id'],
+                            {**environment, 'state': 'stopped', 'container_id': None,
+                             'network_container_id': None, 'sender_container_id': None})
+                    job.setdefault('agy_cleared', []).append(str(account_id))
+                    self._save(job)
+                elif needs_stop:
+                    self._mirror_agy_remote(account_id, environment, revision, job['node_id'],
+                        {**environment, 'state': 'stopped'})
+                continue
+            request = AgyPreparation(node_key=job['node_key'], account_id=account_id,
+                environment_id=environment['environment_id'], assignment_revision=revision,
+                generation=environment['generation'], environment=environment,
+                configuration=configuration, wake=True).model_dump()
+            peer = node.agy_environment(name, request, 'agy-prepare')
+            self._adopt_agy_remote(account_id, environment, revision, job['node_id'], peer, selected_release)
+            if str(account_id) not in job.get('agy_restored', []):
+                job.setdefault('agy_restored', []).append(str(account_id))
+                self._save(job)
 
     def _rollback_control(self, remote, node, name: str, job: dict) -> None:
         try:
@@ -932,7 +1278,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
         original.reload()
         if original.name != name:
             original.rename(name)
-        if job['old_running'] or job['accounts']:
+        if job['old_running'] or job['accounts'] or job.get('agy_accounts'):
             original.start()
             deadline = time.monotonic() + 20
             while True:
@@ -1077,6 +1423,110 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
         return {**{key: row.get(key) for key in ('environment_id', 'generation', 'state', 'name', 'account_id')},
             'node_kind': 'ssh', 'node_id': node_row['id'], 'roles': roles, 'origin': origin, 'blockers': []}
 
+    def agy_environment_snapshot(self, row: dict, assignment: dict, *, quiescent: bool = True) -> dict:
+        """核对远程 SSH 节点上 AGY 环境的实际角色、镜像来源和排空状态。
+
+        :param row: 中央当前环境行。
+        :param assignment: 中央 AGY 节点分配记录。
+        :param quiescent: 冻结平台维护快照时同步核对在途活动与租约排空。
+        :return: 与中央快照格式一致的脱敏远程事实。
+        """
+        account_id = assignment['account_id']
+        base = {**{key: row.get(key) for key in ('environment_id', 'generation', 'state', 'name', 'account_id')},
+            'platform': 'antigravity', 'gateway_account_id': account_id}
+        if (assignment['phase'] == 'retired' and row['state'] == 'stopped'
+                and not any(row.get(column) for column in ROLE_COLUMNS.values())):
+            return {**base, 'node_kind': 'ssh', 'roles': {}, 'origin': None, 'blockers': []}
+        node_row = self.service.store.get(assignment['node_id'])
+        saved = json.loads(node_row['preparation_json']) if node_row['preparation_json'] else {}
+        staged = False
+        if saved.get('state') != 'prepared':
+            path = self.service.connection(node_row['id']).private / 'maintenance/current.json'
+            job = json.loads(path.read_text()) if path.exists() else {}
+            gate = UPDATE_GATE.state()
+            staged = (quiescent and job.get('phase') == 'backed_up' and gate.get('phase') == 'blocked'
+                and job.get('platform_operation') == gate.get('operation_id') and job.get('platform_epoch') == gate.get('epoch')
+                and job.get('node_key') == node_row['node_key']
+                and job.get('config_sha256') == hashlib.sha256(node_row['config_json'].encode()).hexdigest())
+            if not staged:
+                raise NodeSynchronizationWait('节点组件正在同步或等待原任务核对')
+            control = self.service.docker(node_row['id']).containers.get(job['old_container'])
+            control.reload()
+            if control.attrs.get('State', {}).get('Running') is not False or control.attrs.get('State', {}).get('Pid') != 0:
+                raise NodeSynchronizationWait('已备份原节点的控制组件重新出现活动')
+            self._check_platform(job)
+            self._rows(node_row['id'])
+            self._agy_rows(node_row['id'])
+        peer_roles = None
+        if quiescent and not staged:
+            self._rows(node_row['id'])
+            self._agy_rows(node_row['id'])
+            node = self.service.connection(node_row['id'])
+            container_name = node_container_name(self.runtime.deployment, node_row['node_key'])
+            location = AgyLocation(node_key=node_row['node_key'], account_id=account_id,
+                environment_id=row['environment_id'], assignment_revision=assignment['revision'],
+                generation=row['generation']).model_dump()
+            inspected = node.agy_environment(container_name, location, 'agy-inspect')
+            observed = inspected.get('environment') or {}
+            if (observed.get('environment_id') != row['environment_id']
+                    or observed.get('gateway_account_id') != account_id
+                    or observed.get('generation') != row['generation']
+                    or observed.get('busy') is not False):
+                raise NodeSynchronizationWait('节点 AGY 实际代次或活动仍需收口')
+            peer_roles = observed.get('role_status') or {}
+            capacity_state = node.agy_environment(container_name, location, 'agy-capacity-state')
+            if capacity_state.get('receipt') is not None:
+                raise NodeSynchronizationWait('节点 AGY 容量调整尚未收口')
+            lease = self.gateway._request('GET', f'/admin/runtime/accounts/{account_id}/lease')
+            configuration = self.gateway._request('GET', f'/admin/runtime/accounts/{account_id}/config')
+            if (lease.get('active') or lease.get('waiting') or lease.get('holders')
+                    or lease.get('importing') or lease.get('lease')
+                    or configuration.get('credential_state', {}).get('phase') != 'ready'):
+                raise NodeSynchronizationWait('节点 AGY 账号许可或凭据操作尚未收口')
+        remote = self.service.docker(node_row['id'])
+        roles, releases, images = {}, set(), set()
+        for role, column in ROLE_COLUMNS.items():
+            if not row.get(column):
+                continue
+            container = remote.containers.get(row[column])
+            container.reload()
+            expected = {'vibebench.product': 'v3', 'vibebench.deployment': self.runtime.deployment,
+                'vibebench.environment': row['environment_id'], 'vibebench.cluster-node': node_row['node_key'],
+                'vibebench.role': ROLE_LABELS[role]}
+            if any(container.labels.get(key) != value for key, value in expected.items()):
+                raise ValueError('远程 AGY 角色实际归属与中央环境不一致')
+            if staged and (container.attrs.get('State', {}).get('Running') is not False or container.attrs.get('State', {}).get('Pid') != 0):
+                raise NodeSynchronizationWait('已备份节点的 AGY 账号角色重新出现活动')
+            if peer_roles is not None and peer_roles.get(role) != container.status:
+                raise ValueError('节点 AGY 运行时角色来源与实际容器不一致')
+            roles[role] = {'id': container.id, 'state': container.status, 'image_id': container.attrs['Image']}
+            releases.add(container.labels.get('vibebench.release'))
+            images.add(container.attrs['Image'])
+        if roles and (len(roles) != 3 or len(releases) != 1 or len(images) != 1):
+            raise ValueError('远程 AGY 三角色来源尚未完整核对')
+        if row['state'] not in ('ready', 'stopped'):
+            raise ValueError('远程 AGY 环境生命周期仍需对账')
+        if not roles and row['state'] != 'stopped':
+            raise ValueError('远程 AGY 环境缺少已确认的停止状态')
+        release = next(iter(releases)) if releases else None
+        origin = None
+        if images:
+            reference = os.environ['V3_ACCOUNT_IMAGE']
+            actual = next(iter(images))
+            if saved.get('account_reference') == reference and saved.get('account_image_id') == actual:
+                verified = True
+            else:
+                original = self.service.local_client.images.get(reference)
+                key = (node_row['node_key'], reference, actual, original.attrs['Id'])
+                if key not in self.image_proofs:
+                    self.image_proofs[key] = (actual == original.attrs['Id'] or
+                        image_config_digest(remote, actual) == image_config_digest(self.service.local_client, reference))
+                verified = self.image_proofs[key]
+            if not verified:
+                raise ValueError('远程 AGY 账号镜像内容与受信来源不一致')
+            origin = {'release': release, 'image_id': actual, 'reference': reference, 'verified': True}
+        return {**base, 'node_kind': 'ssh', 'node_id': node_row['id'], 'roles': roles, 'origin': origin, 'blockers': []}
+
     def platform_status(self, operation_id: str, epoch: str) -> dict:
         """读取同一平台操作的节点备份与同步阶段。:param operation_id: 宿主操作。:param epoch: 原代次。:return: 脱敏进度。"""
         result = []
@@ -1129,7 +1579,8 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
         programs = remote.containers.list(filters={'label':['vibebench.project-verifier=native','vibebench.node-key='+row['node_key']]})
         if programs:
             raise ValueError('节点完整恢复仍有独立验收实例')
-        known = {item['environment']['environment_id'] for item in job['accounts']}
+        known = ({item['environment']['environment_id'] for item in job['accounts']}
+            | {item['environment']['environment_id'] for item in job.get('agy_accounts', [])})
         known.update(job.get('historical_environments', []))
         for container in containers:
             if (container.labels.get('vibebench.role') == 'node-control' and container.id != job['old_container']
@@ -1172,6 +1623,9 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                     helper.remove()
                     job['snapshot_restored'] = True
                     job['source_restored'] = []
+                    job['agy_source_restored'] = []
+                    job['agy_cleared'] = []
+                    job['agy_restored'] = []
                     self._save(job)
             finally:
                 client.close()
@@ -1216,7 +1670,12 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 node.migration_environment(name, scope, 'restore-source')
                 job.setdefault('source_restored', []).append(str(scope['account_id']))
                 self._save(job)
-        # 相同账号镜像仍在原容器时先恢复实际角色，原生命周期可保持原代次。
+        for scope in job.get('agy_fences', {}).values():
+            if str(scope['account_id']) not in job.get('agy_source_restored', []):
+                node.agy_environment(name, scope, 'agy-restore-source')
+                job.setdefault('agy_source_restored', []).append(str(scope['account_id']))
+                self._save(job)
+        # 相同账号镜像仍在原容器时先恢复实际角色，原生命周期可保持原代次；AGY 由 agy-prepare 按容量与状态恢复且不增代次。
         for item in job['accounts']:
             environment=item['environment']
             if environment['state']!='ready':

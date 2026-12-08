@@ -382,15 +382,15 @@ impl AccountService {
                 .get("exclusive")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            // 工具回填会再次读取 AT。迁移排空只允许仍持有原 API 许可的请求经过此处。
+            // 工具回填会再次读取 AT。迁移或节点原地换批排空只允许仍持有原 API 许可的请求经过此处。
             let original_agy = admission.is_some()
                 && account.is_antigravity()
                 && snapshot["active"].as_i64().is_some_and(|active| active > 0)
                 && lease.get("phase").and_then(Value::as_str) == Some("draining")
-                && lease
-                    .get("owner")
-                    .and_then(Value::as_str)
-                    .is_some_and(|owner| owner.starts_with("node-migration:"));
+                && lease.get("owner").and_then(Value::as_str).is_some_and(|owner| {
+                    owner.starts_with("node-migration:")
+                        || owner.starts_with("maintenance:node-sync:")
+                });
             let original_tui = original_tui_tool
                 && account.is_claude_code()
                 && snapshot["active"].as_i64().is_some_and(|active| active > 0)

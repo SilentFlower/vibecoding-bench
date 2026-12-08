@@ -1144,6 +1144,40 @@ class HostNetworkNamesTests(unittest.TestCase):
             metadata.assert_not_called()
             request.assert_not_called()
 
+    def test_rollback_to_legacy_control_without_agy_node_sync_is_blocked(self) -> None:
+        """存在活跃远程 AGY 账号时，回退到不支持远程原地同步的旧版控制镜像在切换前被拦截。@return 无。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bench = root / 'data/bench'
+            bench.mkdir(parents=True)
+            database = sqlite3.connect(bench / 'db.sqlite')
+            try:
+                database.executescript("""
+                    CREATE TABLE cluster_nodes(id INTEGER PRIMARY KEY, kind TEXT NOT NULL);
+                    CREATE TABLE agy_node_assignments(account_id INTEGER PRIMARY KEY, node_id INTEGER NOT NULL, phase TEXT NOT NULL);
+                    INSERT INTO cluster_nodes(id, kind) VALUES (1, 'local'), (2, 'ssh');
+                    INSERT INTO agy_node_assignments(account_id, node_id, phase) VALUES (26, 2, 'ready'), (27, 2, 'ready');
+                """)
+                database.commit()
+            finally:
+                database.close()
+            host = HostDeployment({'state_root': str(root / 'state'), 'data_root': str(root / 'data'),
+                'env_file': str(root / 'v3.env'), 'deployment': 'test'})
+            selected = {'selection': {'control': {'reference': 'old:control'}}}
+            legacy_image = {'control': {'Config': {'Labels': {}}}}
+            supported_image = {'control': {'Config': {'Labels': {'vibebench.agy-node-sync': '1'}}}}
+            with patch.object(host, 'verify_images', return_value=legacy_image), \
+                    patch.object(host, '_stage_selection') as stage:
+                with self.assertRaisesRegex(ValueError, 'AGY 账号 #26.*AGY 账号 #27.*不支持远程节点 AGY 原地同步'):
+                    host.prepare_switch({'action': 'rollback'}, selected)
+                stage.assert_not_called()
+                host.prepare_switch({'action': 'prepare'}, selected)
+                stage.assert_called_once()
+            with patch.object(host, 'verify_images', return_value=supported_image), \
+                    patch.object(host, '_stage_selection') as stage:
+                host.prepare_switch({'action': 'rollback'}, selected)
+                stage.assert_called_once()
+
     def test_environment_retry_only_replays_pre_action_quiescence_conflicts(self) -> None:
         """仅两种前置排空冲突可沿原请求重试，代次冲突与提交未知直接上抛。@return None。"""
         host = HostDeployment({'state_root': '/unused', 'data_root': '/unused-data',

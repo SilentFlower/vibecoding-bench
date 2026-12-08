@@ -5567,6 +5567,41 @@ mod tests {
             .acquire(Duration::from_secs(1), DEFAULT_REQUEST_SLOT_UNITS)
             .await
             .unwrap();
+        let sync_owner = format!("maintenance:node-sync:{}:agy:{}", Uuid::new_v4().simple(), account.id);
+        service
+            .prepare_agy_node_sync(account.id, &sync_owner)
+            .await
+            .unwrap();
+        let sync_generation = queue.runtime_gate.snapshot()["lease"]["generation"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(service.require_agy_configuration_open(&account).await.is_err());
+        assert!(service.delete_account(account.id).await.is_err());
+        assert!(service.upstream_activity(account.id).await.is_err());
+        assert!(service
+            .upstream_activity_with_admission(account.id, Some(&foreign))
+            .await
+            .is_err());
+        assert!(service
+            .upstream_activity_with_admission(account.id, Some(&original))
+            .await
+            .is_ok());
+        drop(slot);
+        assert!(service
+            .upstream_activity_with_admission(account.id, Some(&original))
+            .await
+            .is_err());
+        queue
+            .runtime_gate
+            .update(&sync_owner, &sync_generation, "release")
+            .unwrap();
+        assert!(service.require_agy_configuration_open(&account).await.is_ok());
+
+        let slot = queue
+            .acquire(Duration::from_secs(1), DEFAULT_REQUEST_SLOT_UNITS)
+            .await
+            .unwrap();
         let maintenance = queue.runtime_gate.prepare("maintenance:fixture").unwrap();
         assert!(service
             .upstream_activity_with_admission(account.id, Some(&original))

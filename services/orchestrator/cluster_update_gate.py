@@ -131,10 +131,11 @@ def maintenance_scope(maintenance):
 @contextmanager
 def node_admission(operation, continuation, gate=UPDATE_GATE):
     """普通操作进入实际节点计数，冻结中仅放行只读核验和原平台维护操作。@param operation 私有动作。@param continuation 原操作代次。@param gate 本地准入。"""
-    if operation in ('health', 'platform-gate', 'stopped-environment-observe', 'inspect'):
+    if operation in ('health', 'platform-gate', 'stopped-environment-observe', 'inspect', 'agy-inspect', 'agy-capacity-state'):
         yield
     elif continuation:
-        if operation not in ('fence', 'restore-source', 'restart-preserved', 'stage-preparation-files', 'prepare-files', 'prepare'):
+        if operation not in ('fence', 'restore-source', 'restart-preserved', 'stage-preparation-files', 'prepare-files', 'prepare',
+                'agy-fence', 'agy-restore-source', 'agy-prepare', 'agy-control'):
             raise ValueError('该节点操作不属于平台备份或组件恢复')
         identifier = gate.reserve_maintenance('node:' + operation, *continuation)
         try:
