@@ -100,23 +100,26 @@ impl AgyUsageRecorder {
             return;
         }
         let cached = self.cached.unwrap_or(0);
+        // archive_output 已包含思考量；与 Gemini 元数据的 candidates + thoughts 分别合计后取较大值，避免重复计入思考量。
+        let output_tokens = self
+            .candidates
+            .unwrap_or(0)
+            .saturating_add(self.thoughts.unwrap_or(0))
+            .max(self.archive_output.unwrap_or(0));
         record.usage = MessageUsage {
             input_tokens: self.prompt.unwrap_or(0).saturating_sub(cached),
             cache_read_input_tokens: cached,
-            output_tokens: self
-                .candidates
-                .max(self.archive_output)
-                .unwrap_or(0)
-                .saturating_add(self.thoughts.unwrap_or(0)),
+            output_tokens,
             ..Default::default()
         };
         if has_priced_counts {
             record.cost_usd = calculate_cost(&record.model, "", record.usage);
         }
-        record.partial = !(complete
-            && self.prompt.is_some()
-            && self.candidates.is_some()
-            && self.total.is_some());
+        // agy_tui V2 仅通过归档字段 archive_output 报告含思考总输出（不写 candidates/total）；
+        // V1 在思考阶段命中 MAX_TOKENS 时也可能仅报告 thoughtsTokenCount 与 totalTokenCount。
+        let has_complete_output = self.archive_output.is_some()
+            || ((self.candidates.is_some() || self.thoughts.is_some()) && self.total.is_some());
+        record.partial = !(complete && self.prompt.is_some() && has_complete_output);
         if let Ok(runtime) = Handle::try_current() {
             let store = self.store.clone();
             runtime.spawn(async move {
@@ -220,10 +223,10 @@ mod tests {
         let full = &rows[0];
         assert_eq!(full.get::<String, _>("record_id"), "full");
         assert_eq!(full.get::<i64, _>("input_tokens"), 60);
-        assert_eq!(full.get::<i64, _>("output_tokens"), 32);
+        assert_eq!(full.get::<i64, _>("output_tokens"), 27);
         assert_eq!(full.get::<i64, _>("cache_read_tokens"), 40);
         assert_eq!(full.get::<i64, _>("cache_write_tokens"), 0);
-        assert!((full.get::<f64, _>("cost") - 0.000666).abs() < 1e-12);
+        assert!((full.get::<f64, _>("cost") - 0.000591).abs() < 1e-12);
         assert_eq!(full.get::<i64, _>("partial"), 0);
         let partial = &rows[1];
         assert_eq!(partial.get::<String, _>("record_id"), "partial");
@@ -232,5 +235,98 @@ mod tests {
         assert_eq!(partial.get::<i64, _>("cache_read_tokens"), 20);
         assert_eq!(partial.get::<f64, _>("cost"), -1.0);
         assert_eq!(partial.get::<i64, _>("partial"), 1);
+    }
+
+    /// 核对 agy_tui V2 归档输出与 V1 纯思考截断不误标 partial，且混合输出不重复计入思考量。@return 无。
+    #[tokio::test]
+    async fn tui_archive_and_thinking_only_usage_record_as_complete_without_double_counting() {
+        install_default_drivers();
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        db::migrate(&pool, "sqlite").await.unwrap();
+        sqlx::query(
+            "INSERT INTO accounts(id,email,token,device_id) VALUES(2,'tui-usage@example.invalid','synthetic','synthetic')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let store = Arc::new(UsageStore::new(pool.clone()));
+        let now = Utc::now();
+
+        let mut tui_ok = AgyUsageRecorder::new(store.clone(), "1-tui-ok", 2, "gemini-4-neon", now);
+        tui_ok.observe(
+            &json!({"usageMetadata": {"promptTokenCount": 100, "cachedContentTokenCount": 40}}),
+            Some(25),
+        );
+        tui_ok.finish(true);
+
+        let mut tui_missing =
+            AgyUsageRecorder::new(store.clone(), "2-tui-missing", 2, "gemini-4-neon", now);
+        tui_missing.observe(
+            &json!({"usageMetadata": {"promptTokenCount": 100, "cachedContentTokenCount": 40}}),
+            None,
+        );
+        tui_missing.finish(true);
+
+        let mut thoughts_only =
+            AgyUsageRecorder::new(store.clone(), "3-thoughts-only", 2, "gemini-4-neon", now);
+        thoughts_only.observe(
+            &json!({"usageMetadata": {"promptTokenCount": 100, "thoughtsTokenCount": 18, "totalTokenCount": 118}}),
+            None,
+        );
+        thoughts_only.finish(true);
+
+        let mut archive_larger =
+            AgyUsageRecorder::new(store, "4-archive-larger", 2, "gemini-4-neon", now);
+        archive_larger.observe(
+            &json!({"usageMetadata": {
+                "promptTokenCount": 100, "cachedContentTokenCount": 40,
+                "candidatesTokenCount": 10, "thoughtsTokenCount": 5, "totalTokenCount": 115
+            }}),
+            Some(25),
+        );
+        archive_larger.finish(true);
+
+        let rows = timeout(Duration::from_secs(5), async {
+            loop {
+                let rows = sqlx::query(
+                    "SELECT record_id,input_tokens,output_tokens,cache_read_tokens,\
+                     CAST(COALESCE(cost_usd,-1.0) AS DOUBLE PRECISION) AS cost,partial\
+                     \nFROM usage_records ORDER BY record_id",
+                )
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                if rows.len() >= 4 {
+                    break rows;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 4);
+
+        assert_eq!(rows[0].get::<String, _>("record_id"), "1-tui-ok");
+        assert_eq!(rows[0].get::<i64, _>("input_tokens"), 60);
+        assert_eq!(rows[0].get::<i64, _>("cache_read_tokens"), 40);
+        assert_eq!(rows[0].get::<i64, _>("output_tokens"), 25);
+        assert!((rows[0].get::<f64, _>("cost") - 0.000561).abs() < 1e-12);
+        assert_eq!(rows[0].get::<i64, _>("partial"), 0);
+
+        assert_eq!(rows[1].get::<String, _>("record_id"), "2-tui-missing");
+        assert_eq!(rows[1].get::<i64, _>("partial"), 1);
+
+        assert_eq!(rows[2].get::<String, _>("record_id"), "3-thoughts-only");
+        assert_eq!(rows[2].get::<i64, _>("output_tokens"), 18);
+        assert_eq!(rows[2].get::<i64, _>("partial"), 0);
+
+        assert_eq!(rows[3].get::<String, _>("record_id"), "4-archive-larger");
+        assert_eq!(rows[3].get::<i64, _>("output_tokens"), 25);
+        assert!((rows[3].get::<f64, _>("cost") - 0.000561).abs() < 1e-12);
+        assert_eq!(rows[3].get::<i64, _>("partial"), 0);
     }
 }

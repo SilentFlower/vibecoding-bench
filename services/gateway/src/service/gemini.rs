@@ -2737,23 +2737,13 @@ async fn execute(
                     deadline,
                 };
                 let (model_index, account, scheduling) = if portable_history {
-                    match account_svc
-                        .select_agy_history_account(request, &unavailable_history_accounts)
-                        .await
-                    {
-                        Ok(selected) => selected,
-                        Err(error @ (AppError::ServiceUnavailable(_) | AppError::NotFound))
-                            if receipt_account.is_some() =>
-                        {
-                            unavailable_history_accounts.push(receipt_account.expect("已有原账号"));
-                            history_preparation_error = Some(error);
-                            continue;
-                        }
-                        Err(error @ AppError::ServiceUnavailable(_)) => {
-                            return Err(history_preparation_error.unwrap_or(error));
-                        }
-                        Err(error) => return Err(error),
-                    }
+                    select_portable_history_account(
+                        &account_svc,
+                        request,
+                        &mut unavailable_history_accounts,
+                        &mut history_preparation_error,
+                    )
+                    .await?
                 } else {
                     account_svc.select_agy_smart(request).await?
                 };
@@ -3419,6 +3409,52 @@ async fn execute(
         &response_model,
     )
     .await
+}
+
+/// 为具备独立许可的历史续轮选择可用账号；原回执账号因不可用、额度耗尽、
+/// 用量上限或局部准入受阻时排除原账号并回退至同令牌下其他获准账号。
+/// @param account_svc 账号与调度服务。
+/// @param request 本次选号条件（首轮可携带原回执账号提示）。
+/// @param unavailable 本次提交前已确认不可用的账号集合。
+/// @param last_error 保留上一轮具体失败原因，避免无备选时被通用 503 覆盖。
+/// @return 选中的模型档位索引、账号与调度租约。
+async fn select_portable_history_account(
+    account_svc: &AccountService,
+    mut request: AgySelectionRequest<'_>,
+    unavailable: &mut Vec<i64>,
+    last_error: &mut Option<AppError>,
+) -> Result<(usize, Account, SchedulingRequest), AppError> {
+    loop {
+        let receipt_account = request
+            .receipt_account
+            .filter(|account| !unavailable.contains(account));
+        request.receipt_account = receipt_account;
+        match account_svc
+            .select_agy_history_account(request, unavailable)
+            .await
+        {
+            Ok(selected) => return Ok(selected),
+            Err(
+                error @ (AppError::ServiceUnavailable(_)
+                | AppError::NotFound
+                | AppError::TooManyRequests(_)
+                | AppError::AdmissionLimited { .. }),
+            ) if receipt_account.is_some() => {
+                // 整体请求已到截止时刻时不再无谓重选，直接返回限流错误。
+                if matches!(error, AppError::AdmissionLimited { .. })
+                    && Instant::now() >= request.deadline
+                {
+                    return Err(error);
+                }
+                unavailable.push(receipt_account.expect("已有原账号"));
+                *last_error = Some(error);
+            }
+            Err(error @ AppError::ServiceUnavailable(_)) => {
+                return Err(last_error.take().unwrap_or(error));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 async fn acquire_admission(
@@ -5043,6 +5079,236 @@ async fn tui_uncertain_tool_receipt_admits_only_a_scoped_followup_with_the_origi
     );
 }
 
+/// 核对独立历史续轮在原账号额度耗尽、达到用量上限或局部准入排队受阻时回退健康账号，无备选时保留原 429。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn portable_history_falls_back_from_exhausted_or_limited_receipt_account() {
+    use chrono::Duration as ChronoDuration;
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+
+    use crate::store::{
+        account_store::AccountStore, db, memory::MemoryStore, settings_store::SettingsStore,
+    };
+
+    install_default_drivers();
+    let pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    db::migrate(&pool, "sqlite").await.unwrap();
+    let store = Arc::new(AccountStore::new(pool.clone(), "sqlite".into()));
+    let settings = Arc::new(SettingsStore::new(pool));
+    let account_svc = Arc::new(AccountService::new(
+        store.clone(),
+        Arc::new(MemoryStore::new()),
+        settings,
+    ));
+
+    let create_account = |email: &str| {
+        let store = store.clone();
+        let email = email.to_owned();
+        async move {
+            let mut account: Account = serde_json::from_value(json!({
+                "id": 0,
+                "name": email,
+                "email": email,
+                "platform": "antigravity",
+                "status": "active",
+                "device_id": "synthetic-device",
+                "canonical_env": {},
+                "canonical_prompt_env": {},
+                "canonical_process": {},
+                "concurrency": 1,
+                "priority": 50,
+                "created_at": Utc::now(),
+                "updated_at": Utc::now(),
+            }))
+            .unwrap();
+            account.expires_at = Some(Utc::now() + ChronoDuration::hours(1));
+            account.usage_data = json!({
+                "capabilities": {"model_mappings": {"gemini-synthetic": "MODEL_PLACEHOLDER_M36"}}
+            });
+            store.create(&mut account).await.unwrap();
+            account
+        }
+    };
+    let mut original = create_account("portable-orig@example.test").await;
+    let healthy = create_account("portable-healthy@example.test").await;
+    let models = [String::from("gemini-synthetic")];
+    let media = BTreeSet::new();
+    let all_token = ApiToken {
+        id: 21,
+        name: "all".into(),
+        token: "all".into(),
+        allowed_accounts: String::new(),
+        blocked_accounts: String::new(),
+        status: ApiTokenStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let only_original_token = ApiToken {
+        allowed_accounts: original.id.to_string(),
+        ..all_token.clone()
+    };
+    let observed_at_ms = Utc::now().timestamp_millis();
+    let reset_at = (Utc::now() + ChronoDuration::hours(2)).to_rfc3339();
+    let quota_json = |remaining: f64| {
+        json!({
+            "groups": {
+                "observed_at_ms": observed_at_ms,
+                "items": [{
+                    "name": "Gemini Models",
+                    "windows": [{
+                        "id": "gemini-5h",
+                        "period": "5h",
+                        "remaining_fraction": remaining,
+                        "reset_at": reset_at
+                    }]
+                }]
+            }
+        })
+    };
+
+    // 场景 1：原回执账号目标模型组额度耗尽 -> 切换到健康账号；若令牌仅限原账号则保留 429。
+    original.usage_data["platform_quota"] = quota_json(0.0);
+    store
+        .update_usage(original.id, &original.usage_data.to_string())
+        .await
+        .unwrap();
+    let mut unavailable = Vec::new();
+    let mut last_error = None;
+    let (_, selected, _) = select_portable_history_account(
+        &account_svc,
+        AgySelectionRequest {
+            token: &all_token,
+            models: &models,
+            media: &media,
+            session_key: Some("portable-exhausted-session"),
+            receipt_account: Some(original.id),
+            streaming: true,
+            deadline: Instant::now() + Duration::from_secs(5),
+        },
+        &mut unavailable,
+        &mut last_error,
+    )
+    .await
+    .unwrap();
+    assert_eq!(selected.id, healthy.id);
+    assert_eq!(unavailable, vec![original.id]);
+
+    let mut only_unavailable = Vec::new();
+    let mut only_error = None;
+    let exhausted_err = select_portable_history_account(
+        &account_svc,
+        AgySelectionRequest {
+            token: &only_original_token,
+            models: &models,
+            media: &media,
+            session_key: Some("portable-only-orig-session"),
+            receipt_account: Some(original.id),
+            streaming: true,
+            deadline: Instant::now() + Duration::from_secs(5),
+        },
+        &mut only_unavailable,
+        &mut only_error,
+    )
+    .await
+    .err()
+    .expect("无备选账号应返回错误");
+    assert!(matches!(exhausted_err, AppError::TooManyRequests(_)));
+
+    // 场景 2：原回执账号触发 5h 用量上限 -> 切换到健康账号。
+    original.five_hour_usage_limit_percent = 80;
+    store.update(&original).await.unwrap();
+    original.usage_data["platform_quota"] = quota_json(0.1);
+    store
+        .update_usage(original.id, &original.usage_data.to_string())
+        .await
+        .unwrap();
+    let mut limit_unavailable = Vec::new();
+    let mut limit_error = None;
+    let (_, selected_after_limit, _) = select_portable_history_account(
+        &account_svc,
+        AgySelectionRequest {
+            token: &all_token,
+            models: &models,
+            media: &media,
+            session_key: Some("portable-limit-session"),
+            receipt_account: Some(original.id),
+            streaming: true,
+            deadline: Instant::now() + Duration::from_secs(5),
+        },
+        &mut limit_unavailable,
+        &mut limit_error,
+    )
+    .await
+    .unwrap();
+    assert_eq!(selected_after_limit.id, healthy.id);
+
+    // 场景 3：原回执账号等待队列已满（choose 返回 AdmissionLimited）且请求仍有预算 -> 切换到健康账号。
+    original.five_hour_usage_limit_percent = 0;
+    store.update(&original).await.unwrap();
+    original.usage_data["platform_quota"] = quota_json(0.9);
+    store
+        .update_usage(original.id, &original.usage_data.to_string())
+        .await
+        .unwrap();
+    let queue = account_svc
+        .get_or_create_queue(original.id, original.concurrency)
+        .await;
+    let held_slot = queue
+        .acquire(Duration::from_secs(5), DEFAULT_REQUEST_SLOT_UNITS)
+        .await
+        .unwrap();
+    let waiter_1 = tokio::spawn({
+        let queue = queue.clone();
+        async move {
+            let _ = queue
+                .acquire(Duration::from_secs(5), DEFAULT_REQUEST_SLOT_UNITS)
+                .await;
+        }
+    });
+    let waiter_2 = tokio::spawn({
+        let queue = queue.clone();
+        async move {
+            let _ = queue
+                .acquire(Duration::from_secs(5), DEFAULT_REQUEST_SLOT_UNITS)
+                .await;
+        }
+    });
+    for _ in 0..50 {
+        if account_svc.get_account_capacity_info(&original).await.queued >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(account_svc.get_account_capacity_info(&original).await.queued >= 2);
+    let mut busy_unavailable = Vec::new();
+    let mut busy_error = None;
+    let (_, selected_after_busy, _) = select_portable_history_account(
+        &account_svc,
+        AgySelectionRequest {
+            token: &all_token,
+            models: &models,
+            media: &media,
+            session_key: Some("portable-busy-session"),
+            receipt_account: Some(original.id),
+            streaming: true,
+            deadline: Instant::now() + Duration::from_secs(5),
+        },
+        &mut busy_unavailable,
+        &mut busy_error,
+    )
+    .await
+    .unwrap();
+    assert_eq!(selected_after_busy.id, healthy.id);
+    assert_eq!(busy_unavailable, vec![original.id]);
+    waiter_1.abort();
+    waiter_2.abort();
+    drop(held_slot);
+}
+
 /// 从两种入口共用的正文中定位首条能承载系统词的普通用户消息。
 /// @param body 待派发的 Gemini 正文。@return 原内容下标。
 fn system_reminder_target(body: &Value) -> Option<usize> {
@@ -5270,10 +5536,8 @@ async fn drive(
             _ = output.wait_first_output_timeout() => return Err(agy_first_output_timeout()),
             _ = output.closed() => return Err(AppError::BadGateway("客户端已取消".into())),
             reply = async {
-                // 沿用本次调度租约记录的绑定版本，重试仍须按同一账号的 FIFO 取许可。
-                let permit = timeout_at(until, scheduling.admit(&account))
-                    .await
-                    .map_err(|_| AppError::AdmissionLimited { retry_after: 1 })??;
+                // 执行期重试沿用同一账号的 FIFO 节拍与本次重试截止时间，不受首轮准入窗口限制也不重抢会话绑定。
+                let permit = scheduling.admit_retry(&account, until).await?;
                 ensure_generation_time(until)?;
                 *attempt = AgyAttemptTrace::begin(
                     trace.as_ref(), &account, &model.requested, &native_model, location.clone(),

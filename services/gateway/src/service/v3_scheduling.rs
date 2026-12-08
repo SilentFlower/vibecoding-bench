@@ -350,15 +350,62 @@ struct LatencySample {
     sampled_at_ms: i64,
 }
 
-/// 进程内软反馈；健康按账号共享，首输出按请求参数隔离。
+/// 单个健康维度的指数衰减失败率状态。
+#[derive(Clone, Copy, Default)]
+struct HealthState {
+    failure: f64,
+    sampled_at_ms: i64,
+    observed: bool,
+}
+
+impl HealthState {
+    /// 计算按十五分钟半衰期衰减后的当前健康分，无样本时从满分起步。
+    /// @param now_ms 当前 UTC 毫秒。
+    /// @return 范围 `[0.0, 1.0]` 的健康分。
+    fn score(&self, now_ms: i64) -> f64 {
+        if self.observed {
+            let decay = 0.5_f64.powf((now_ms - self.sampled_at_ms).max(0) as f64 / 900000.0);
+            1.0 - self.failure * decay
+        } else {
+            1.0
+        }
+    }
+
+    /// 合并一次真实反馈并更新指数滑动失败率。
+    /// @param failure 本次是否失败。
+    /// @param capacity 是否为上游容量拒绝（使用更高权重 0.4）。
+    /// @param now_ms 当前 UTC 毫秒。
+    /// @return 无。
+    fn record(&mut self, failure: bool, capacity: bool, now_ms: i64) {
+        if !self.observed {
+            self.sampled_at_ms = now_ms;
+        }
+        let alpha = if capacity { 0.4 } else { 0.2 };
+        let decayed =
+            self.failure * 0.5_f64.powf((now_ms - self.sampled_at_ms).max(0) as f64 / 900000.0);
+        self.failure = decayed * (1.0 - alpha) + if failure { alpha } else { 0.0 };
+        self.sampled_at_ms = now_ms;
+        self.observed = true;
+    }
+}
+
+fn agy_group_index(group: AgyQuotaGroup) -> usize {
+    match group {
+        AgyQuotaGroup::Gemini => 0,
+        AgyQuotaGroup::ClaudeGpt => 1,
+    }
+}
+
+/// 进程内软反馈；账号级健康按账号共享，反重力容量拒绝按模型组隔离，首输出按请求参数隔离。
 #[derive(Default)]
 struct Feedback {
-    failure: f64,
+    account_health: HealthState,
+    /// 反重力双模型组各自的容量拒绝（RESOURCE_EXHAUSTED）健康状态，防止跨组污染。
+    group_capacity_health: [HealthState; 2],
     sampled_at_ms: i64,
     latency_ms: Option<f64>,
     service_ms: Option<f64>,
     latencies: HashMap<LatencyClass, LatencySample>,
-    observed: bool,
 }
 
 /// 有界观测索引和轮转游标，不承担持久绑定的权威。
@@ -749,11 +796,12 @@ impl V3Scheduler {
         let feedback = state.feedback.get(&candidate.account.id);
         let health = feedback
             .map(|f| {
-                let decay = 0.5_f64.powf((now_ms - f.sampled_at_ms).max(0) as f64 / 900000.0);
-                if f.observed {
-                    1.0 - f.failure * decay
-                } else {
-                    1.0
+                let base = f.account_health.score(now_ms);
+                match quota_group {
+                    Some(group) => {
+                        base * f.group_capacity_health[agy_group_index(group)].score(now_ms)
+                    }
+                    None => base,
                 }
             })
             .unwrap_or(1.0);
@@ -1079,18 +1127,30 @@ impl V3Scheduler {
         latency_ms: Option<f64>,
         service_ms: Option<f64>,
         class: &LatencyClass,
+        quota_group: Option<AgyQuotaGroup>,
     ) {
         let now = now_ms();
         let mut state = self.runtime();
         let f = state.feedback.entry(account_id).or_default();
-        if !f.observed {
-            f.sampled_at_ms = now;
+        match (capacity, quota_group) {
+            (true, Some(group)) => {
+                // 反重力上游 429 RESOURCE_EXHAUSTED 属于单模型组配额受限，仅惩罚当前组避免跨组污染。
+                f.group_capacity_health[agy_group_index(group)].record(failure, true, now);
+            }
+            _ => {
+                f.account_health.record(failure, capacity, now);
+                if !failure
+                    && let Some(group) = quota_group
+                {
+                    let group_health = &mut f.group_capacity_health[agy_group_index(group)];
+                    if group_health.observed {
+                        // 仅同模型组的真实成功逐步恢复该组容量拒绝惩罚，另一组成功不冲淡本组惩罚。
+                        group_health.record(false, false, now);
+                    }
+                }
+            }
         }
-        let alpha = if capacity { 0.4 } else { 0.2 };
-        let decayed = f.failure * 0.5_f64.powf((now - f.sampled_at_ms).max(0) as f64 / 900000.0);
-        f.failure = decayed * (1.0 - alpha) + if failure { alpha } else { 0.0 };
         f.sampled_at_ms = now;
-        f.observed = true;
         if let Some(ms) = latency_ms.filter(|ms| ms.is_finite() && *ms >= 0.0) {
             f.latency_ms = Some(f.latency_ms.map(|old| old * 0.8 + ms * 0.2).unwrap_or(ms));
             // 参数组合可能持续增长；淘汰最旧统计只使该组恢复未知基线，不限制业务准入。
@@ -1230,7 +1290,32 @@ impl SchedulingRequest {
     /// @param account 已验证身份的账号快照。
     /// @return 必须持有到真实提交记点的许可，或期限、存储、绑定竞争错误。
     pub async fn admit(&self, account: &Account) -> Result<SendPermit, AppError> {
-        self.check_deadline()?;
+        self.admit_inner(account, self.deadline(), true).await
+    }
+
+    /// 在同一账号的执行期重试路径上以 FIFO 重新获取发送许可，使用本次重试截止时间且不重新竞争会话绑定。
+    /// @param account 已完成首轮准入的原账号快照。
+    /// @param deadline 本次重试允许等待的截止时刻。
+    /// @return 必须持有到真实提交记点的许可，或期限、存储错误。
+    pub async fn admit_retry(
+        &self,
+        account: &Account,
+        deadline: Instant,
+    ) -> Result<SendPermit, AppError> {
+        // 执行期重试沿用同一账号的 FIFO 节拍，不再受首轮选号固化的 v3_admission_wait_seconds 约束；
+        // 同时跳过会话绑定 CAS，避免并发请求已迁移会话时误报 SchedulingConflict 或覆盖新绑定。
+        self.admit_inner(account, deadline, false).await
+    }
+
+    async fn admit_inner(
+        &self,
+        account: &Account,
+        deadline: Instant,
+        claim_binding: bool,
+    ) -> Result<SendPermit, AppError> {
+        if Instant::now() >= deadline {
+            return Err(limited());
+        }
         self.phase(RequestPhase::WaitingSend);
         let queue = {
             let mut queues = self
@@ -1241,17 +1326,23 @@ impl SchedulingRequest {
                 .unwrap_or_else(|error| error.into_inner());
             queues.entry(account.id).or_default().clone()
         };
-        let clock = timeout_at(self.deadline(), queue.clock.clone().lock_owned())
+        let clock = timeout_at(deadline, queue.clock.clone().lock_owned())
             .await
             .map_err(|_| limited())?;
         loop {
-            self.check_deadline()?;
-            let expected = self.expected_binding();
+            if Instant::now() >= deadline {
+                return Err(limited());
+            }
+            let (key, expected) = if claim_binding {
+                (self.key(), self.expected_binding())
+            } else {
+                (None, None)
+            };
             let claim = timeout_at(
-                self.deadline(),
+                deadline,
                 self.0.scheduler.store.claim_current(
                     account.id,
-                    self.key(),
+                    key,
                     expected.as_ref(),
                     clock.last_released_at,
                 ),
@@ -1260,7 +1351,9 @@ impl SchedulingRequest {
             .map_err(|_| limited())??;
             match claim {
                 SendClaim::Acquired(binding) => {
-                    self.record_binding(account.id, binding);
+                    if claim_binding {
+                        self.record_binding(account.id, binding);
+                    }
                     return Ok(SendPermit {
                         request: self.clone(),
                         account_id: account.id,
@@ -1271,7 +1364,7 @@ impl SchedulingRequest {
                 SendClaim::BindingConflict => return Err(AppError::SchedulingConflict),
                 SendClaim::WaitUntil(at) => {
                     let wait = Duration::from_millis((at - now_ms()).max(1) as u64);
-                    timeout_at(self.deadline(), async {
+                    timeout_at(deadline, async {
                         tokio::select! {
                             _ = sleep(wait) => {},
                             _ = queue.changed.notified() => {},
@@ -1349,6 +1442,7 @@ impl SchedulingRequest {
                     None,
                     None,
                     &self.0.latency_class,
+                    self.0.quota_group,
                 );
             }
         }
@@ -1379,6 +1473,7 @@ impl SchedulingRequest {
                 latency_ms.map(|ms| ms as f64),
                 duration_ms.map(|ms| ms as f64),
                 &self.0.latency_class,
+                self.0.quota_group,
             );
         } else if error_type != Some("session_policy_refusal")
             && !matches!(outcome, "cancelled" | "transport_error")
@@ -1394,9 +1489,15 @@ impl SchedulingRequest {
                         )
                     })))
         {
-            self.0
-                .scheduler
-                .feedback(account_id, true, false, None, None, &self.0.latency_class);
+            self.0.scheduler.feedback(
+                account_id,
+                true,
+                false,
+                None,
+                None,
+                &self.0.latency_class,
+                self.0.quota_group,
+            );
         }
     }
 
@@ -1412,9 +1513,15 @@ impl SchedulingRequest {
             .take()
             .is_some()
         {
-            self.0
-                .scheduler
-                .feedback(account_id, true, false, None, None, &self.0.latency_class);
+            self.0.scheduler.feedback(
+                account_id,
+                true,
+                false,
+                None,
+                None,
+                &self.0.latency_class,
+                self.0.quota_group,
+            );
         }
     }
 
@@ -1422,9 +1529,15 @@ impl SchedulingRequest {
     /// @param account_id 当前账号。
     /// @return 无。
     pub fn capacity_rejected(&self, account_id: i64) {
-        self.0
-            .scheduler
-            .feedback(account_id, true, true, None, None, &self.0.latency_class);
+        self.0.scheduler.feedback(
+            account_id,
+            true,
+            true,
+            None,
+            None,
+            &self.0.latency_class,
+            self.0.quota_group,
+        );
     }
 }
 
@@ -1776,6 +1889,7 @@ mod tests {
                             Some(2000.0),
                             Some(3000.0),
                             &sample,
+                            None,
                         );
                     }
                 }
@@ -2083,5 +2197,189 @@ mod tests {
                 "model":"claude-sonnet-5","thinking":{"type":"enabled","budget_tokens":65}
             }))
         )));
+    }
+
+    /// 反重力模型组容量拒绝只惩罚当前模型组健康分，不污染另一模型组，且仅同组成功或半衰期恢复。@return 无。
+    #[tokio::test]
+    async fn antigravity_capacity_rejection_isolates_model_group_health() {
+        let scheduler = scheduler();
+        let config = SchedulingConfig {
+            weights: [0.0, 0.0, 1.0, 0.0],
+            ..Default::default()
+        };
+        scheduler.apply_config(config.clone());
+        let mut first = candidate(21);
+        let mut second = candidate(22);
+        first.account.platform = "antigravity".into();
+        second.account.platform = "antigravity".into();
+        let gemini_req = scheduler.begin_with_quota_group(
+            None,
+            &DiagnosticParameters::from_request(&json!({"model":"gemini-synthetic"})),
+            Some(AgyQuotaGroup::Gemini),
+        );
+        let claude_req = scheduler.begin_with_quota_group(
+            None,
+            &DiagnosticParameters::from_request(&json!({"model":"claude-synthetic"})),
+            Some(AgyQuotaGroup::ClaudeGpt),
+        );
+
+        gemini_req.capacity_rejected(first.account.id);
+        let sampled_at = scheduler
+            .runtime()
+            .feedback
+            .get(&first.account.id)
+            .unwrap()
+            .sampled_at_ms;
+        let gemini_factors =
+            scheduler.factors_for_group(&first, &config, sampled_at, AgyQuotaGroup::Gemini);
+        let claude_factors =
+            scheduler.factors_for_group(&first, &config, sampled_at, AgyQuotaGroup::ClaudeGpt);
+        assert!((gemini_factors.health - 0.6).abs() < 1e-9);
+        assert!((claude_factors.health - 1.0).abs() < 1e-9);
+        assert_eq!(
+            scheduler
+                .choose(vec![first.clone(), second.clone()], &gemini_req, 2)
+                .unwrap()
+                .id,
+            second.account.id
+        );
+        // 另一模型组健康分不受污染，仍保持最高分可正常轮转选中账号 21。
+        assert_eq!(
+            scheduler
+                .choose(vec![first.clone(), second.clone()], &claude_req, 2)
+                .unwrap()
+                .id,
+            first.account.id
+        );
+
+        // Claude/GPT 成功不能冲淡 Gemini 的容量拒绝惩罚。
+        claude_req.finish_observed_attempt(first.account.id, Some(200), "success", None, None, None);
+        let after_other_success = scheduler.factors_for_group(
+            &first,
+            &config,
+            sampled_at,
+            AgyQuotaGroup::Gemini,
+        );
+        assert!((after_other_success.health - 0.6).abs() < 1e-9);
+
+        // 十五分钟半衰期后 Gemini 容量拒绝恢复一半；同组真实成功进一步恢复。
+        let decayed = scheduler.factors_for_group(
+            &first,
+            &config,
+            sampled_at + 900_000,
+            AgyQuotaGroup::Gemini,
+        );
+        assert!((decayed.health - 0.8).abs() < 1e-9);
+
+        gemini_req.finish_observed_attempt(first.account.id, Some(200), "success", None, None, None);
+        let recovered =
+            scheduler.factors_for_group(&first, &config, now_ms(), AgyQuotaGroup::Gemini);
+        assert!((recovered.health - 0.68).abs() < 0.01);
+
+        // 非容量 500 错误按账号级健康生效，两组同时受影响；叠加 Gemini 容量拒绝时各自保持准确乘积。
+        claude_req.finish_observed_attempt(
+            second.account.id,
+            Some(500),
+            "upstream_error",
+            None,
+            None,
+            None,
+        );
+        gemini_req.capacity_rejected(second.account.id);
+        let second_sampled = scheduler
+            .runtime()
+            .feedback
+            .get(&second.account.id)
+            .unwrap()
+            .sampled_at_ms;
+        let second_claude = scheduler.factors_for_group(
+            &second,
+            &config,
+            second_sampled,
+            AgyQuotaGroup::ClaudeGpt,
+        );
+        let second_gemini = scheduler.factors_for_group(
+            &second,
+            &config,
+            second_sampled,
+            AgyQuotaGroup::Gemini,
+        );
+        assert!((second_claude.health - 0.8).abs() < 0.001);
+        assert!((second_gemini.health - 0.48).abs() < 0.001);
+    }
+
+    /// 执行期重试准入在首轮准入窗口过期后及并发迁移会话绑定后仍可沿 FIFO 节拍放行，并保留迁移后的绑定。@return 无。
+    #[tokio::test]
+    async fn admit_retry_honors_retry_deadline_pacing_and_preserves_migrated_binding() {
+        sqlx::any::install_default_drivers();
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::store::db::migrate(&pool, "sqlite").await.unwrap();
+        sqlx::query(
+            "INSERT INTO accounts(id,name,email,platform,token,device_id,rpm_limit) VALUES \
+             (31,'retry-a','retry-a@example.invalid','antigravity','','',600),\
+             (32,'retry-b','retry-b@example.invalid','antigravity','','',600)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let store = Arc::new(SchedulingStore::new(pool));
+        let scheduler = Arc::new(V3Scheduler::new(store.clone()));
+        scheduler.apply_config(SchedulingConfig {
+            wait_seconds: 1,
+            ..Default::default()
+        });
+        let mut account_a = candidate(31).account;
+        account_a.platform = "antigravity".into();
+        account_a.rpm_limit = 600;
+        let mut account_b = candidate(32).account;
+        account_b.platform = "antigravity".into();
+        account_b.rpm_limit = 600;
+        let session_key = "retry-migrated-session";
+
+        let request = scheduler.begin_with_quota_group(
+            Some(session_key),
+            &DiagnosticParameters::from_request(&json!({"model":"gemini-synthetic"})),
+            Some(AgyQuotaGroup::Gemini),
+        );
+        request.selected(&account_a, None);
+        let initial = request.admit(&account_a).await.unwrap();
+        initial.submitted();
+
+        // 并发请求将同一会话绑定迁移到账号 32，同时首轮准入截止时间已过期。
+        let existing = store.binding(session_key, now_ms()).await.unwrap();
+        let migrated = store
+            .claim_binding(account_b.id, session_key, existing.as_ref())
+            .await
+            .unwrap()
+            .expect("会话绑定已迁移至账号 32");
+        assert_eq!(migrated.account_id, account_b.id);
+        sleep(Duration::from_millis(1050)).await;
+        assert!(matches!(
+            request.admit(&account_a).await,
+            Err(AppError::AdmissionLimited { .. })
+        ));
+
+        // 执行期重试沿用重试截止时间成功放行，不触发 SchedulingConflict 也不覆写迁移后的绑定。
+        let retry_deadline = Instant::now() + Duration::from_secs(2);
+        let retry_permit = request.admit_retry(&account_a, retry_deadline).await.unwrap();
+        retry_permit.submitted();
+        let current_binding = store
+            .binding(session_key, now_ms())
+            .await
+            .unwrap()
+            .expect("绑定应保留");
+        assert_eq!(current_binding.account_id, account_b.id);
+        assert_eq!(current_binding.revision, migrated.revision);
+
+        // 若重试自身截止时间不足以等过 RPM 间隔（600 RPM = 100ms），仍严格按 FIFO 节拍限流。
+        let tight = Instant::now() + Duration::from_millis(20);
+        assert!(matches!(
+            request.admit_retry(&account_a, tight).await,
+            Err(AppError::AdmissionLimited { .. })
+        ));
     }
 }

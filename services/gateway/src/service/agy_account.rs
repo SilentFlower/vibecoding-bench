@@ -203,6 +203,7 @@ enum AgyRecoveryAttempt {
 }
 
 /// 同一模型请求的选号条件和剩余时间。
+#[derive(Clone, Copy)]
 pub(crate) struct AgySelectionRequest<'a> {
     pub token: &'a ApiToken,
     pub models: &'a [String],

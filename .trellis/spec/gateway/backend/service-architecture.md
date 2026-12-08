@@ -1652,7 +1652,7 @@ AccountService::create_cli_account(&mut Account) -> Result<(), AppError>
 ### 1. Scope / Trigger
 
 - 修改 `v3_scheduling`、`SchedulingStore`、Gateway 最终发送准入、反重力双模型组智能调度与低频额度刷新协调器或管理端调度可视化时适用。`main` 在 `V3_RUNTIME_URL` 或 `V3_DEPLOYMENT_ID` 非空时装配；部分配置缺失仍由传输层失败关闭。
-- 平滑发送预算统一接管 API Gateway 的精确 `/v1/messages`（含 CC 与反重力入口）以及反重力的 `generateContent`、`streamGenerateContent`、WebSearch 与重试路径到账号 sender（统一经 `SchedulingRequest::admit(&account)` 与 `permit.submitted()`）。原生 CLI、项目、养号、Hello、count_tokens 和后台独立请求不共享发送预算；非 v3 Claude 保留原调度行为。
+- 平滑发送预算统一接管 API Gateway 的精确 `/v1/messages`（含 CC 与反重力入口）以及反重力的 `generateContent`、`streamGenerateContent`、WebSearch 与重试路径到账号 sender（首轮经 `SchedulingRequest::admit(&account)`，执行期同账号重试经 `SchedulingRequest::admit_retry(&account, deadline)` 并统一由 `permit.submitted()` 记点）。原生 CLI、项目、养号、Hello、count_tokens 和后台独立请求不共享发送预算；非 v3 Claude 保留原调度行为。
 
 ### 2. Signatures
 
@@ -1665,6 +1665,7 @@ V3Scheduler::factors_for_group(&self, candidate: &SchedulingCandidate, config: &
 V3Scheduler::submissions_in_minute(&self, account_id: i64, minute: i64) -> i64
 AccountService::select_v3_account(&self, request: &SchedulingRequest, exclude_ids: &[i64], allowed_ids: &[i64], context: &AccountSelectionContext, slot_units: u32) -> Result<SelectedAccount, AppError> // 异步
 SchedulingRequest::admit(&self, account: &Account) -> Result<SendPermit, AppError> // 异步
+SchedulingRequest::admit_retry(&self, account: &Account, deadline: Instant) -> Result<SendPermit, AppError> // 异步
 SendPermit::submitted(self)
 SchedulingStore::claim_current(&self, account_id: i64, key: Option<&str>, expected: Option<&SessionBinding>, last_released_at: Option<Instant>) -> Result<SendClaim, AppError> // 异步
 ```
@@ -1697,7 +1698,7 @@ SchedulingStore::claim_current(&self, account_id: i64, key: Option<&str>, expect
 - 智能因素为可用负载、有效剩余额度、真实健康、首输出延迟，均高分优先。`Account::usage_quota(now: i64) -> UsageQuota` 为评分和后台重置扫描共用投影；`remaining` 取有效普通 5h／7d 剩余额度的最小值，缺少有效观测时为 0.5。合法未来 reset 或明确 `utilization=0` 且 reset 缺失／null 的窗口参与评分；非法资料保持未知，过期窗口等待新观测，不直接推算满额。
 - `factors.quota_state` 为 `unknown/reset_pending/observed`：存在合法已到期窗口即为 `reset_pending`，其余有效窗口仍可参与评分；没有到期窗口且存在有效观测为 `observed`，否则为 `unknown`。管理页区分待自动刷新与尚无有效观测，前端以可选字段兼容旧响应。未知健康与首输出延迟均从 1.0 满分起步，让冷启动账号获得真实反馈机会；未知额度仍为 0.5。初始失败率为 0，首次成功健康为 1.0，首次普通失败健康为 0.8，首次容量拒绝健康为 0.6；后续沿既有 EWMA 与时间衰减更新。真实终态反馈复用现有观察器，HTTP 200 SSE 错误不算成功，用户输入错误、取消、本地拒绝和采样缺失不污染健康，不主动探测模型。
 - 首输出从准入后真正提交的 `AttemptTrace::commit` 开始计时，取已有有界解码观察器第一次看到的非空文字／思考 delta、工具参数 delta、有效文本／思考块或带有效 id/name 的 tool_use／server_tool_use；忽略头部、心跳、元数据、空白和签名。非流式 message JSON 在完整解析后记点。仅成功且完整并观察到有效输出时更新延迟；失败、取消、不完整、无输出或无诊断不能用响应头补值。
-- 请求开始时冻结 `model/thinking_type/thinking_budget/effort/stream` 白名单事实，缺失保持未知；每账号最多 64 组成功延迟 EWMA，淘汰最近采样最旧组恢复未知满分基线。实际选号只读取同组，管理页 `factors.latency` 为全部成功首输出的账号汇总，文案必须说明区别。健康继续按账号共享，5 分近优轮换不变。
+- 请求开始时冻结 `model/thinking_type/thinking_budget/effort/stream` 白名单事实，缺失保持未知；每账号最多 64 组成功延迟 EWMA，淘汰最近采样最旧组恢复未知满分基线。实际选号只读取同组，管理页 `factors.latency` 为全部成功首输出的账号汇总，文案必须说明区别。账号级普通健康继续按账号共享；反重力上游 429 `RESOURCE_EXHAUSTED` 容量拒绝按 `AgyQuotaGroup` 独立计入该模型组健康分（并与账号级健康分相乘），避免跨组污染，仅由同组后续成功或十五分钟半衰期恢复；5 分近优轮换不变。
 - `AttemptDiagnostic.first_output_ms: Option<u64>` 为新增可选 JSON 摘要；历史缺失为 None，不迁移、不回填。原 `ttft_ms` 保留响应头耗时语义，不改变历史与上游遥测载荷。
 - 默认四项权重 `1/0.8/1/0.5`；健康普通 EWMA 0.2、容量拒绝 0.4、失败半衰期 15 分钟、延迟尺度 10 秒。智能近优差值 0.05 内按稳定账号 ID 轮转；所有选号统一智能评分，响应 `config.mode` 固定为 `smart`。旧排序、阶梯评分、旧权重缓存及 `scheduling_score/scheduling_detail` 已退役，容量统计独立保留。
 - 重置偏好仅采用合法未来普通窗口，单窗口 `h/(h+remaining_seconds)`，`h=周期秒数/7`；按 5h／7d 窗口权重平均，缺失周期贡献 0。重置主权重或窗口权重全零时关闭，基础分按原四因素加有效重置权重归一化。
@@ -2352,7 +2353,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 - V2 工具失败先结算回执。可接回原作业或重读同正文的有效响应时优先复用。真实新增输入须在追加系统补充前识别。固定断流提示仍按去除该提示后的正文身份认领。
 - 原轮无法接回时，显式 Messages 会话可用当前合法历史打开独立工作区。已知原工具组时核对原令牌、会话、账号、调用参数和签名。合法压缩历史仍可随新执行导入。原工具源已关闭且回执失败后，完整合法工具历史和明确新增指令可携带本次合法工具目录独立生成。已占用的原作业保留自己的回执，新执行按账号正常准入。
 - V2 Messages 的完整纯回填与原批次精确匹配时，可等待同一原作业停放的持久证明。原发送器已确认普通工具作业收口时，内存与账本间的 `waiting` 可按同一来源结算为 `ready`。原回填尚未提交时，历史续轮沿原 `tui:` 作用域及发送权认领。原工具源已可信关闭、同次 V2 预检因原工作区占用或缺少冷回填依据拒绝时，可沿同一认领权改用独立工作区。
-- 原组独立历史在首次发送权认领前优先核对原账号。在原账号停接、环境准备失败或同代发送器不可达时，沿当前令牌权限、模型能力和正常容量选用其他 V2 账号。发送器状态核对环境、代次和实际 V2 后端。原组回执继续从原尝试收尾。首次独立回执及之后的新工具登记于实际发送账号。
+- 原组独立历史在首次发送权认领前优先核对原账号。在原账号停接、目标模型组额度耗尽、达到用量上限、局部准入排队受阻（且整体请求未到期）、环境准备失败或同代发送器不可达时，沿当前令牌权限、模型能力和正常容量选用其他 V2 账号；无备选账号时保留原失败原因（如 429）。发送器状态核对环境、代次和实际 V2 后端。原组回执继续从原尝试收尾。首次独立回执及之后的新工具登记于实际发送账号。
 - 显式 Messages 会话的完整纯文本追问在 V2 提交前按令牌、模型、公开会话和规范化业务正文登记。同文重发读取在途输出或仍有缓存的成功回复。成功响应到实际生成截止时释放进程内重读预算，账本继续保留发送权。已核实登记前的纯文本占用拒绝可以沿同一领取权重新准备独立工作区。失败或成功回复不可重读时，原样重发沿 409 防重。后续新问题凭完整历史区分。
 - 独立执行使用令牌、公开会话和完整正文摘要认领，数据库在派发前按精确键登记。同一正文的并发重发共享在途或可重读回复。对应原响应不可重读且可用的原生恢复已结束时，后续 HTTP 可使用已成功但字节过期的回执或已收口的 `orphaned` 回执取得新尝试。旧版已关闭且缺少工具源的普通作用域失败回执也适用。后继记录以原尝试身份指向上一回执，原状态及晚到终态仍按各自所有者更新。
 - `orphaned` 只在显式 V2 Messages 的完整工具历史路径上登记。要求本次实际作业已确认收口，失败具备超时或暂时性依据，且未交付新工具批次。现有可验证的原历史恢复优先。没有终态的原样重发继续受原发送边界约束。
