@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/guides/index.md", "reason": "跨层一致性与质量审查基线"}
+{"file": ".trellis/spec/gateway/backend/service-architecture.md", "reason": "核查 v3 智能调度、FIFO 平滑发送与低频刷新边界"}
+{"file": ".trellis/spec/gateway/backend/settings-database.md", "reason": "核查 usage_records 幂等写入、零 DDL 变更与不猜价原则"}
+{"file": ".trellis/spec/web/frontend/frontend-guidelines.md", "reason": "核查前端 API 契约与构建要求"}
+{"file": ".trellis/spec/web/frontend/ui-guidelines.md", "reason": "核查 console-v2 Token 规范、theme.test.mjs 与深浅色/响应式审美一致"}

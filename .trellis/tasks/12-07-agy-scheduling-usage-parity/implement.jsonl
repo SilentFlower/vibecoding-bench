@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/guides/index.md", "reason": "项目共享思考指南与跨层契约原则"}
+{"file": ".trellis/spec/gateway/backend/index.md", "reason": "网关后端架构与编码规范索引"}
+{"file": ".trellis/spec/gateway/backend/service-architecture.md", "reason": "v3 智能调度、平滑发送、会话绑定与反重力运行契约"}
+{"file": ".trellis/spec/gateway/backend/settings-database.md", "reason": "usage_records 持久化、离线静态价格目录与窗口费用外推契约"}
+{"file": ".trellis/spec/web/frontend/index.md", "reason": "前端规范索引"}
+{"file": ".trellis/spec/web/frontend/frontend-guidelines.md", "reason": "管理端 API 类型同步、表单校验与错误处理规范"}
+{"file": ".trellis/spec/web/frontend/ui-guidelines.md", "reason": "console-v2 视觉 Token、复用组件库（Segmented/Badge/InfoTooltip）与深浅色主题规范"}

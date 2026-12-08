@@ -1,0 +1,40 @@
+{
+  "id": "agy-scheduling-usage-parity",
+  "name": "agy-scheduling-usage-parity",
+  "title": "补齐反重力智能调度与额度预估能力",
+  "description": "",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "gateway",
+  "priority": "P2",
+  "creator": "silentflower",
+  "assignee": "silentflower",
+  "createdAt": "2026-12-07",
+  "completedAt": "2026-12-08",
+  "closeout": {
+    "status": "closed",
+    "closedAt": "2026-12-08T02:14:46Z",
+    "blockers": []
+  },
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {},
+  "progress": {
+    "updatedAt": "2026-12-08T02:14:35Z",
+    "completedSteps": [
+      "补齐反重力双模型组智能调度、多平台价格目录与用量预估、前端双组展示与管理配置，并完成远端对齐冲突融合与 270 项 Rust 定向复测"
+    ],
+    "partialStep": null,
+    "nextStep": "发布后按 release 流程验证 PostgreSQL 及真实容器低频刷新",
+    "notes": ""
+  }
+}
