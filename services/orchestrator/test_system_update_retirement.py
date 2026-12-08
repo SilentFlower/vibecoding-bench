@@ -123,10 +123,14 @@ class RetirementTests(unittest.TestCase):
                 for action in ('stop', 'rebuild'):
                     stale.parent.mkdir(parents=True)
                     stale.write_text('{}')
-                    with patch('agy_environment.transport') as transport:
+                    with patch('agy_environment.transport') as transport, \
+                            patch('agy_kernel.verify_rebuild_kernel') as kernel:
                         transport.side_effect = lambda *args, **kwargs: self.assertFalse(stale.exists())
                         response = post({**body,'action':action,'environment_id':'agy','generation':8},headers)
                     self.assertEqual(200,response.status_code)
+                    # 重建先按目标镜像核对现役 1.5.20 内核；停止不涉及目标镜像。
+                    self.assertEqual([call.args[2] for call in kernel.call_args_list],
+                        ['synthetic-account'] if action == 'rebuild' else [])
                     self.assertFalse((target / 'runtime/native/agy').exists())
                     self.assertTrue(payload.is_file())
                     self.assertFalse((archive / 'home').exists())
