@@ -265,7 +265,26 @@ def _tool_record(operation, entry, field, images, messages):
 
 def client_history(turns, *, messages=False):
     """归档当前问题之前的客户端消息。@param turns 早于当前问题的原始轮次。@param messages 工具结果来自受信 Messages 入口。@return 当前请求私有历史。"""
-    rows, images = [], []
+    images = []
+    rows = (_encode(row) for row in _client_records(turns, images, messages))
+    source = '\n'.join(rows).encode()
+    pages = []
+    cursor = 0
+    while cursor < len(source):
+        end = min(cursor + PAGE_BYTES, len(source))
+        if end < len(source):
+            while source[end] & 0xc0 == 0x80:
+                end -= 1
+            # 优先在可见记录边界分段，超长的单条记录也保持完整可逆。
+            cut = source.rfind(b'\n', cursor, end)
+            if cut > cursor:
+                end = cut + 1
+        pages.append(source[cursor:end].decode())
+        cursor = end
+    return History(pages, images)
+
+
+def _client_records(turns, images, messages):
     for index, turn in enumerate(turns):
         path = f'/body/contents/{index}'
         if not isinstance(turn, dict) or set(turn) - {'role', 'parts'}:
@@ -301,22 +320,44 @@ def client_history(turns, *, messages=False):
             if set(item) != {operation}:
                 raise _invalid(field)
             record.append(_tool_record(operation, item[operation], field + '/' + operation, images, messages))
-        rows.append(_encode({'turn': index + 1, 'source': role, 'parts': record}))
-    source = '\n'.join(rows).encode()
-    pages = []
-    cursor = 0
-    while cursor < len(source):
-        end = min(cursor + PAGE_BYTES, len(source))
-        if end < len(source):
-            while source[end] & 0xc0 == 0x80:
-                end -= 1
-            # 优先在可见记录边界分段，超长的单条记录也保持完整可逆。
-            cut = source.rfind(b'\n', cursor, end)
-            if cut > cursor:
-                end = cut + 1
-        pages.append(source[cursor:end].decode())
-        cursor = end
-    return History(pages, images)
+        yield {'turn': index + 1, 'source': role, 'parts': record}
+
+
+def native_history(turns, *, messages=False, reminder=None):
+    """将可见历史投影为原生会话的有序文字步骤。@param turns 原轮次。@param messages 是否为 Messages 工具协议。
+    @param reminder 历史提醒的下标和文字。@return 原生角色和正文列表以及引用的图片。
+    """
+    steps, images = [], []
+    for row in _client_records(turns, images, messages):
+        text = ''.join(part['text'] if 'text' in part else '\n[历史记录] ' + _encode(part) + '\n'
+                       for part in row['parts'])
+        if reminder and row['turn'] == reminder[0] + 1:
+            text += '\n\n' + reminder[1]
+        if not text:
+            continue
+        role = row['source']
+        if role == 'user':
+            # 原生重建也受每条用户步骤的输入长度约束。拆分保持原字节和角色。
+            raw = text.encode()
+            limit = NATIVE_USER_BYTES - len(b'<USER_REQUEST>\n\n</USER_REQUEST>\n')
+            for start, end in _utf8_ranges(raw, limit):
+                # 原厂恢复会合并连续的旧用户步骤。空模型步骤只断开合并，出站不产生模型文本。
+                if steps and steps[-1][0] == 'user':
+                    steps.append(('model', ''))
+                steps.append((role, raw[start:end].decode()))
+        else:
+            steps.append((role, text))
+    return steps, images
+
+
+def _utf8_ranges(raw, limit):
+    start = 0
+    while start < len(raw):
+        end = min(start + limit, len(raw))
+        while end < len(raw) and raw[end] & 0xc0 == 0x80:
+            end -= 1
+        yield start, end
+        start = end
 
 
 def restore(folder, expected):

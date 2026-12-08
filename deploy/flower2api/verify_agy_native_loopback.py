@@ -58,6 +58,19 @@ def sse_frames(raw):
     return [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b'data: ')]
 
 
+def tui_current_input(request):
+    """提取最新的原生用户正文。@param request 原版模型请求。@return 原生包装的用户正文或空字符串。"""
+    for row in reversed(request.get('contents', [])):
+        # 开启已保存的会话时，CLI 可能在当前问题之后附加自己的恢复提示。
+        if row.get('role') != 'user':
+            continue
+        for part in row['parts']:
+            text = part.get('text')
+            if isinstance(text, str) and text.startswith('<USER_REQUEST>\n'):
+                return text
+    return ''
+
+
 class Upstream(BaseHTTPRequestHandler):
     """只处理固定原版经TLS实际发送的合成请求。"""
 
@@ -140,9 +153,8 @@ class Upstream(BaseHTTPRequestHandler):
             record['entity_sha256']=entity_sha256
             self.calls.append(record)
             encoded=json.dumps(body)
-            latest = ' '.join(part['text'] for row in body.get('request', {}).get('contents', [])[-1:]
-                              for part in row.get('parts', []) if isinstance(part.get('text'), str))
-            if self.history_timeout_release is not None and COLD_TOOL_PROMPT in latest:
+            if (self.history_timeout_release is not None
+                    and COLD_TOOL_PROMPT in tui_current_input(body.get('request', {}))):
                 # 保持真实上游连接静默直到网关的首输出截止。
                 self.history_timeout_release.wait(160)
                 self.close_connection = True
@@ -2641,9 +2653,7 @@ def verify_text_timeout_recovery(request, wait_idle, request_ids, log_mode):
 
 def tui_main_generations():
     """取原版主对话实收请求。@return 原生主调用列表。"""
-    return [call for call in Upstream.calls
-            if any(part.get('text', '').startswith('<USER_REQUEST>\n')
-                   for part in call['body']['request']['contents'][-1]['parts'])]
+    return [call for call in Upstream.calls if tui_current_input(call['body']['request'])]
 
 
 def verify_same_window_text(request, database, body):
@@ -2694,9 +2704,8 @@ def verify_same_window_text(request, database, body):
                 release.set()
                 Upstream.held_requests.pop(marker, None)
         require(pending.result(timeout=20)[0] == 200, '原文本轮没有保留自己的回复')
-    new_calls = [item for item in tui_main_generations() if any(
-        new in part.get('text', '') for part in item['body']['request']['contents'][-1]['parts'])]
-    require(len(new_calls) == 1, '同一文本分支取得了多笔模型派发')
+    new_calls = [item for item in tui_main_generations() if new in tui_current_input(item['body']['request'])]
+    require(len(new_calls) == 1, f'同一文本分支的模型派发次数为 {len(new_calls)}')
     require(sum(':generateContent' in event['path'] for event in Upstream.requests) == search_count,
             '普通追问触发了额外搜索')
     return {'plain_text_submissions': len(new_calls), 'optional_search_calls': 0, 'capacity_wait': True}
@@ -2826,7 +2835,11 @@ def verify_tool_history_timeout_recovery(request, wait_idle, database, restart_g
             "UPDATE agy_tool_receipts SET phase='failed',source_id='',source_closed=1,session_scope=? WHERE batch_key=?",
             (scope.removeprefix('tui:parked:'), old_key))
     restart_gateway()
-    continued = {**body, 'messages': [{'role': 'user', 'content': '已压缩的公开前文'}, *old_tools,
+    large_user = 'AGY_HISTORY_START\n' + '历史文字\n' * 16000 + 'AGY_HISTORY_START_END'
+    large_model = 'AGY_HISTORY_MIDDLE\n' + '历史答复\n' * 14000
+    continued = {**body, 'messages': [{'role': 'user', 'content': large_user},
+                                     {'role': 'assistant', 'content': large_model},
+                                     {'role': 'user', 'content': 'AGY_HISTORY_TAIL'}, *old_tools,
                                       {'role': 'user', 'content': '继续'}]}
     initial_calls = len(tui_main_generations())
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -2841,6 +2854,19 @@ def verify_tool_history_timeout_recovery(request, wait_idle, database, restart_g
     require(len(tui_main_generations()) == initial_calls + 1 and
             json.dumps(tui_main_generations()[-1]['body'], ensure_ascii=False).count(result_text) == 1,
             '历史续轮重复派发或丢失原工具结果')
+    native = tui_main_generations()[-1]['body']['request']
+    user_texts, model_texts = [], []
+    for row in native['contents']:
+        for part in row['parts']:
+            require('functionCall' not in part, '历史函数调用进入了新会话的执行链')
+            text = part.get('text', '')
+            if row['role'] == 'model':
+                model_texts.append(text)
+            elif text.startswith('<USER_REQUEST>\n'):
+                user_texts.append(text.removeprefix('<USER_REQUEST>\n').split('\n</USER_REQUEST>', 1)[0])
+    require(''.join(user_texts[:2]) == large_user and large_model in model_texts and 'AGY_HISTORY_TAIL' in user_texts,
+            '首个原生请求缺少早、中、晚历史')
+    require('read_client_history' not in json.dumps(native), '历史仍依赖模型分页读取')
     require(json.loads(checkpoint.read_bytes()) == original, '原尝试的 active 检查点被独立执行覆盖')
 
     following = {**body, 'messages': [*continued['messages'],
@@ -2851,10 +2877,15 @@ def verify_tool_history_timeout_recovery(request, wait_idle, database, restart_g
     new_tools = tool_result(raw, 'Read', 'AGY_HISTORY_SECOND_RESULT')
     new_id = new_tools[-1]['content'][0]['tool_use_id']
     require(new_id != old_tools[-1]['content'][0]['tool_use_id'], '独立执行和原工具共用回填 ID')
-    continued_tool = {**following, 'messages': [*following['messages'], *new_tools]}
+    note = '查看最新代码后继续。'
+    continued_tool = {**following, 'messages': [*following['messages'], *new_tools, {'role': 'user', 'content': note}]}
+    before = len(Upstream.calls)
     status, raw = request(path, continued_tool, session_id=sid)
     require(status == 200, '独立工作区的新工具回填失败。'+str(status)+' '+raw.decode()[:260])
     check_text(raw)
+    notes = [json.loads(line) for line in Path('/state/history-tool-followups.jsonl').read_text().splitlines()]
+    require(len(Upstream.calls) == before and len(notes) == 1 and notes[0]['id'] == new_id and notes[0]['text'] == note,
+            '追加文字未通过原工具轮交付')
     calls = len(Upstream.calls)
     replay_status, replay_raw = request(path, continued_tool, session_id=sid)
     require(replay_status == status == 200 and json.loads(replay_raw)['content'] == json.loads(raw)['content']
@@ -2873,6 +2904,7 @@ def verify_tool_history_timeout_recovery(request, wait_idle, database, restart_g
     portable = verify_portable_tool_history(request, wait_idle, database, sid, body, old_tools, old_key, scope)
     return {'first_output_status': 503, 'same_session_reply': True, 'old_receipt_retained': True,
             'concurrent_submissions': 1, 'old_tool_replay': 0, 'new_tool_and_following_reply': True,
+            'native_history_in_first_request': True, 'live_tool_text_followup': True,
             'cli': 'fixed_1.5.20', 'tool_boundary': 'fixture', **text_result, **portable}
 
 

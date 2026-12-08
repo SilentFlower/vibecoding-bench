@@ -122,9 +122,10 @@ def _history_key(contents, seed=''):
     return seed
 
 
-def _tool_results(body, prefix, calls, model_key):
+def _tool_results(body, prefix, calls, model_key, *, text_followup=False):
     """按原生批次校验回填。@param body 入站正文。@param prefix 原提交历史。@param calls 原调用。
-    @param model_key 已交付模型消息的摘要。@return 按调用顺序排列的结果。
+    @param model_key 已交付模型消息的摘要。@param text_followup 原终端是否支持追加文本。
+    @return 按调用顺序排列的结果及末尾用户文字。
     """
     count = len(prefix)
     results = continuation_results({'contents': prefix}, calls,
@@ -133,10 +134,16 @@ def _tool_results(body, prefix, calls, model_key):
     if _history_key([model]) != model_key:
         raise InputError('gemini_pending_call_mismatch')
     identities = {call['id']: call['name'] for call in calls}
+    notes = []
     for user in users:
+        fragments = []
         for part in user['parts']:
+            text = interactive.plain_text(part) if text_followup else None
+            if text is not None and not identities:
+                fragments.append(text)
+                continue
             result = part.get('functionResponse', {})
-            # 待回填批次只接受原 ID 上的单次终结结果。其它输入不能混入这一批。
+            # 待回填批次只接受原 ID 上的单次终结结果。追加文字须位于完整批次之后。
             if (set(part) != {'functionResponse'}
                     or set(result) - {'id', 'name', 'response', 'willContinue', 'scheduling', 'parts'}
                     or result.get('willContinue', False) is not False
@@ -144,9 +151,11 @@ def _tool_results(body, prefix, calls, model_key):
                     or result.get('parts', []) != []
                     or not result.get('id') or identities.pop(result['id'], None) != result['name']):
                 raise InputError('gemini_pending_results_mismatch')
+        if fragments:
+            notes.append(interactive.combine_text(fragments))
     if identities:
         raise InputError('gemini_pending_results_mismatch')
-    return results
+    return results, '\n\n'.join(notes)
 
 
 class ParkToolTurn(Exception):
@@ -259,6 +268,7 @@ class TurnJob:
     following: 'TurnJob | None' = None
     parkable: bool = False
     park_requested: bool = False
+    text_followup: bool = False
 
 
 @dataclass
@@ -720,12 +730,17 @@ class TuiSupervisor:
                     # 首轮已经核对过纯文本。续轮允许换分片和行尾，仍将原始模型及工具结果交给既有校验。
                     if _history_key(original) != _history_key(body['contents'][:count]):
                         raise InputError('gemini_pending_history_mismatch')
-                    results = _tool_results(body, original, job.calls,
-                                            _history_key([{'role': 'model', 'parts': job.model_parts}]))
+                    results, followup = _tool_results(body, original, job.calls,
+                        _history_key([{'role': 'model', 'parts': job.model_parts}]),
+                        text_followup=job.text_followup)
                     if ('tools' in body or 'toolConfig' in body) and interactive.tool_definitions(body) != job.value['tool_definitions']:
                         raise InputError('gemini_pending_results_mismatch')
-                    job.receipt = (key, [{'id': call['id'], 'name': call['name'], 'response': result}
-                                         for call, result in zip(job.calls, results, strict=True)])
+                    ordered = [{'id': call['id'], 'name': call['name'], 'response': result}
+                               for call, result in zip(job.calls, results, strict=True)]
+                    if followup:
+                        # 用户文字只在实际 MCP 交付时附加。原结果与完整入站历史各自保留原身份。
+                        ordered[-1]['user_followup'] = followup
+                    job.receipt = (key, ordered)
             self.emit('tools_finished', request_id, previous_request_id=previous)
         except Exception as error:
             self.emit('control_error', request_id,
@@ -892,11 +907,14 @@ class TuiSupervisor:
         if ready and value['current_images'] and ready.get('history_key'):
             # 中断图轮可能只在原厂档案中留下相同图注。仍以此前确认的公共前缀校验接续。
             ready = {**ready, 'structured_history': True}
-        # 冻结为不继承 MCP 的原生会话只能留作原确认点，能力升级使用同域的新目录。
-        workspace = UUID(value['request_id']).hex if mcp_upgrade else (previous or {}).get('workspace')
+        native_history = value.pop('native_history', None)
+        # 原检查点保留在旧目录。新建的原厂历史只写本次空白工作区。
+        workspace = (UUID(value['request_id']).hex if mcp_upgrade or native_history is not None
+                     else (previous or {}).get('workspace'))
         native_root = private_dir(private_dir(folder / 'workspaces') / workspace) if workspace else folder
         state = folder / 'session.json'
-        imported = value.get('client_history') is not None or bool(ready and ready.get('client_history'))
+        legacy_history = value.get('client_history') is not None or bool(ready and ready.get('client_history'))
+        imported = native_history is not None or legacy_history
         keep_actor = (scoped or imported or bool(value['tool_definitions']) or bool(value['current_images'])) and hasattr(module, 'Conversation')
         tracks_submission = keep_actor and getattr(module, 'TRACKS_SUBMISSION', False) is True
         may_have_submitted = not tracks_submission
@@ -950,7 +968,9 @@ class TuiSupervisor:
             agent_options = {'system': value['agent_system']} if value['policy_report'] is not None else {}
             if keep_actor:
                 if actor is None:
-                    if imported:
+                    if native_history is not None:
+                        agent_options['native_history'] = native_history
+                    elif legacy_history:
                         agent_options['history'] = value.get('client_history')
                     actor = module.Conversation(image, native_root, value['credential_snapshot'], self.config['proxy_url'],
                         value['model'], ready, **agent_options,
@@ -1019,7 +1039,7 @@ class TuiSupervisor:
                         capability = actor.caller is not None
                     if type(capability) is bool:
                         checkpoint['inherit_mcp'] = capability
-                    if imported:
+                    if legacy_history:
                         checkpoint['client_history'] = actor.history.digest()
             with self.condition:
                 if scoped:
@@ -1257,6 +1277,7 @@ class TuiSupervisor:
                     and self.running >= self.config['max_workers']))
                 # 客户端工具已交付后，网关可以按需停放原生作业。原生搜索仍需留在原进程。
                 original.parkable = bool(scope and value['messages_history'] and 'WebSearch' not in names)
+                original.text_followup = getattr(chosen[3], 'TOOL_TEXT_FOLLOWUP', False) is True
                 expires = min(expires_at, time.time_ns() // 1_000_000 + TOOL_WAIT_SECONDS * 1000)
                 original.until = time.monotonic() + max(0, (expires - time.time_ns() // 1_000_000) / 1000)
                 self._response(value, revision, session, worker, answer['text'], answer['usage'],
@@ -1265,6 +1286,7 @@ class TuiSupervisor:
                     event={'type': 'completed', 'native_tool_pending': True, 'native_tui_tool_wait': True,
                            'native_tui_tool_parkable': park_when_offered,
                            'native_tui_tool_can_park': original.parkable,
+                           'native_tui_tool_text_followup': original.text_followup,
                            'tool_wait_expires_at_ms': expires, 'cli_model': value['model'], **observed})
                 while original.following is None and not cancelled.is_set() and not original.park_requested:
                     remaining = original.until - time.monotonic()
@@ -1353,22 +1375,26 @@ class TuiSupervisor:
                     if mcp_upgrade or stopped.get('phase') != 'ready':
                         if mcp_upgrade and not getattr(chosen[3], 'CLIENT_HISTORY', False):
                             raise InputError('agy_tui_external_history_unsupported')
-                        archive = tui_history.client_history(history, messages=value['messages_history'])
-                        archive.reminder = value['history_reminder']
-                        policy = value['body'].get('toolConfig', {}).get('functionCallingConfig', {})
-                        reader_allowed = policy.get('mode') != 'NONE' and 'allowedFunctionNames' not in policy
-                        # 全文能安全提交时优先直接导入，避免隐藏读页工具阻塞正文增量。
-                        prefer_pages = reader_allowed and not (
-                            value['tui_projection'] and getattr(chosen[3], 'TEXT_PROJECTION', False))
-                        if archive.needs_reader(prompt, prefer_pages=prefer_pages,
-                                                current_image_count=len(value['current_images'])):
-                            if not reader_allowed:
-                                raise InputError('agy_tui_input_unsupported', field='/body/toolConfig/functionCallingConfig',
-                                                 diagnostic_code='agy_tui_history_reader_required')
-                            archive.reader = archive.tool_name(value['tool_definitions'])
-                        # 预检当前问题与摘录的真实大小。失败时仍在模型提交之前。
-                        archive.prompt(prompt, archive.reader, current_image_count=len(value['current_images']))
-                        value['client_history'] = archive
+                        if getattr(chosen[3], 'NATIVE_HISTORY', False):
+                            reminder = (value['reminder_index'], value['reminder']) if value['history_reminder'] else None
+                            value['native_history'] = tui_history.native_history(history, messages=value['messages_history'],
+                                                                                 reminder=reminder)
+                        else:
+                            archive = tui_history.client_history(history, messages=value['messages_history'])
+                            archive.reminder = value['history_reminder']
+                            policy = value['body'].get('toolConfig', {}).get('functionCallingConfig', {})
+                            reader_allowed = policy.get('mode') != 'NONE' and 'allowedFunctionNames' not in policy
+                            # 旧适配器只能在编辑器中交付纯提示或通过读页工具读取。
+                            prefer_pages = reader_allowed and not (
+                                value['tui_projection'] and getattr(chosen[3], 'TEXT_PROJECTION', False))
+                            if archive.needs_reader(prompt, prefer_pages=prefer_pages,
+                                                    current_image_count=len(value['current_images'])):
+                                if not reader_allowed:
+                                    raise InputError('agy_tui_input_unsupported', field='/body/toolConfig/functionCallingConfig',
+                                                     diagnostic_code='agy_tui_history_reader_required')
+                                archive.reader = archive.tool_name(value['tool_definitions'])
+                            archive.prompt(prompt, archive.reader, current_image_count=len(value['current_images']))
+                            value['client_history'] = archive
                     elif previous_key is not None and chosen[0].get('structured_history'):
                         if _history_key(history) != previous_key:
                             raise InputError('agy_tui_history_mismatch')
@@ -1393,6 +1419,7 @@ class TuiSupervisor:
                     return
                 retained = self.idle.get(scope)
                 reusable = (retained and not mcp_upgrade and retained.revision == revision and retained.generation == generation
+                            and value.get('native_history') is None
                             and not value.get('cold_followup')
                             and retained.expires_at > time.time_ns() // 1_000_000 and retained.actor.alive()
                             and (getattr(retained.actor, 'tools', None) or []) == value['tool_definitions'])

@@ -217,13 +217,14 @@ owner.emit = lambda kind, *args, **fields: events.append(kind)
 rows = [{'role':'user','parts':[{'text':'原问题'}]}]
 call = {'name':'lookup', 'id':'only-one', 'args':{}}
 job = SimpleNamespace(api_token_id=1, calls=[call], receipt=None, until=time.monotonic()+60,
-    cancelled=Event(), park_requested=False, model_parts=[{'functionCall':call}],
+    cancelled=Event(), park_requested=False, text_followup=False, model_parts=[{'functionCall':call}],
     value={'body':{'contents':rows}, 'tool_definitions':[]})
 owner.jobs = {'source':job}
-def finish(**settings):
+def finish(*, notes=(), before_result=False, **settings):
     result = {'name':'lookup','id':'only-one','response':{'ok':True}, **settings}
-    body = {'contents':[*rows, {'role':'model','parts':job.model_parts},
-                        {'role':'user','parts':[{'functionResponse':result}]}]}
+    parts = [{'functionResponse':result}]
+    parts = [*notes, *parts] if before_result else [*parts, *notes]
+    body = {'contents':[*rows, {'role':'model','parts':job.model_parts}, {'role':'user','parts':parts}]}
     done = Event()
     owner.finish_tools({'request_id':'test','previous_request_id':'source','api_token_id':1,'body':body}, done)
     assert done.is_set()
@@ -235,6 +236,17 @@ assert finish(**settings) == 'tools_finished'
 first = job.receipt
 assert finish(**settings) == 'tools_finished' and job.receipt is first
 assert first[1] == [{'id':'only-one','name':'lookup','response':{'ok':True}}]
+job.receipt = None
+notes = ({'text':'请看最新代码'}, {'text':'，继续原任务。'})
+assert finish(notes=notes) == 'control_error' and job.receipt is None
+job.text_followup = True
+assert finish(notes=notes, before_result=True) == 'control_error' and job.receipt is None
+assert finish(notes=notes) == 'tools_finished'
+followup = job.receipt
+assert followup[1] == [{'id':'only-one','name':'lookup','response':{'ok':True},
+                        'user_followup':'请看最新代码，继续原任务。'}]
+assert finish(notes=notes) == 'tools_finished' and job.receipt is followup
+assert finish(notes=({'text':'另一个问题'},)) == 'control_error' and job.receipt is followup
 """
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
             check=True)
@@ -539,14 +551,21 @@ with TemporaryDirectory() as folder:
                     assert monotonic() < until, '原始 stdio 调用未全部到达'
                     sleep(.01)
                 assert caller.observe(home, {'session':session,'step':0,'native_calls':wire_calls}) == expected
-                caller.accept([{**call,'response':{'content':call['name']}} for call in expected])
+                results = [{**call,'response':{'content':call['name']}} for call in expected]
+                results[-1]['user_followup'] = '查看最新提交后继续。'
+                caller.accept(results)
                 while not caller.deliver():
                     assert monotonic() < until, '原始 stdio 回填未全部送达'
                     sleep(.01)
                 assert select([process.stdout], [], [], 1)[0]
                 returned = [json.loads(process.stdout.readline()) for _ in expected]
-                assert {item['id']:item['result']['structuredContent'] for item in returned} == {
-                    index:{'content':call['name']} for index, call in enumerate(expected,1)}
+                assert {item['id']:item['result']['structuredContent'] for item in returned if item['id'] != len(expected)} == {
+                    index:{'content':call['name']} for index, call in enumerate(expected[:-1],1)}
+                mixed, = [item['result'] for item in returned if item['id'] == len(expected)]
+                assert mixed == {'content': [
+                    {'type':'text', 'text':'[工具结果之后的用户消息]\n查看最新提交后继续。'},
+                    {'type':'text', 'text':expected[-1]['name']},
+                ], 'isError':False}
             finally:
                 process.terminate()
     finally:
@@ -1055,8 +1074,8 @@ with tempfile.TemporaryDirectory() as name:
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
                         str(artifact.REPO / 'services/orchestrator')], check=True)
 
-    def test_tui_streaming_import_uses_full_history_within_native_budget(self) -> None:
-        """核对监督器按流式能力和真实字节预算选择历史读页。@return 无。"""
+    def test_tui_import_preserves_native_history_for_streaming_and_json(self) -> None:
+        """核对原生历史分段保真。旧适配器仍按原能力选择读页。@return 无。"""
         candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
         program = r"""
 import os
@@ -1097,14 +1116,20 @@ with tempfile.TemporaryDirectory() as folder:
                 with owner.condition:
                     assert owner.condition.wait_for(lambda: request_id in owner.finished, timeout=3)
                 assert turn.call_count == number
-                return turn.call_args.args[3]['client_history']
+                return turn.call_args.args[3]
 
-            complete = '历史开头' + '字' * 16000 + '历史末尾'
-            inline = import_history(1, complete, True)
-            assert len(inline.pages) > 6 and inline.reader is None
-            assert complete in inline.prompt('当前问题', inline.reader)
-            assert import_history(2, complete, False).reader == 'read_client_history'
-            assert import_history(3, '字' * 64000, True).reader == 'read_client_history'
+            complete = '历史开头' + '字' * 80000 + '历史末尾'
+            for index, stream in enumerate((True, False), 1):
+                dispatched = import_history(index, complete, stream)
+                steps, images = dispatched['native_history']
+                assert 'client_history' not in dispatched and not images
+                assert [role for role, _ in steps] == ['user', 'model', 'user']
+                assert steps[1][1] == '' and steps[0][1] + steps[2][1] == complete
+                assert all(len(text.encode()) <= supervisor.tui_history.NATIVE_USER_BYTES for _, text in steps)
+            with patch.object(supervisor.interactive, 'NATIVE_HISTORY', False):
+                legacy = import_history(3, complete, True)['client_history']
+                assert legacy.reader == 'read_client_history'
+                assert '历史开头' in legacy.pages[0] and '历史末尾' in legacy.pages[-1]
         finally:
             owner.close()
 """
@@ -1406,7 +1431,8 @@ with tempfile.TemporaryDirectory() as folder:
               'binary_path': str(root / 'synthetic-image'), 'max_workers': 1}
     with (patch.object(supervisor, 'cgroup_memory', return_value={'max_bytes': 'unlimited'}),
           patch.object(supervisor, 'ImagePool'), patch.object(supervisor, 'Output') as output,
-          patch.object(supervisor.interactive, 'Conversation', Actor)):
+          patch.object(supervisor.interactive, 'Conversation', Actor),
+          patch.object(supervisor.interactive, 'NATIVE_HISTORY', False)):
         output.return_value.emit.side_effect = capture
         owner = supervisor.TuiSupervisor(config)
         owner.pool.acquire.side_effect = lambda: os.open(os.devnull, os.O_RDONLY)
@@ -2357,7 +2383,8 @@ else:
             self.assertEqual(artifact.REGISTRATION_SHA256, hashlib.sha256(target.read_bytes()).hexdigest())
             with tarfile.open(target, 'r:gz') as archive:
                 files = {item.name for item in archive.getmembers() if item.isfile()}
-            self.assertEqual(76, len(files))
+            self.assertEqual(77, len(files))
+            self.assertIn(f'{artifact.REGISTRATION_KERNELS[1]}/agy_runtime/tui_native_history.py', files)
             self.assertEqual({f'{identifier}/kernel.json' for identifier in artifact.REGISTRATION_KERNELS},
                 {name for name in files if name.endswith('/kernel.json')})
 

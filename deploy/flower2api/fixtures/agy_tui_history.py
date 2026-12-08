@@ -18,6 +18,7 @@ def install(conversation):
             if not prompt.startswith('AGY_HISTORY_TOOL'):
                 return answer
             self.fixture_answer = answer
+            self.fixture_pid = self.terminal.process.pid
             # 单名额的 Agent 批次能走现有自动停放，后续 Read 单独走热回填。
             name, arguments = ('Agent', {'prompt': '合成派工'}) if prompt.endswith('初始工具') else (
                 'Read', {'file_path': '/fixture/agy-history.txt'})
@@ -34,6 +35,12 @@ def install(conversation):
             assert [result['id'] for result in results] == [self.fixture_call['id']]
             with Path('/state/history-tool-deliveries.jsonl').open('a') as stream:
                 print(json.dumps([result['id'] for result in results]), file=stream)
+            for result in results:
+                if 'user_followup' in result:
+                    assert self.alive() and self.terminal.process.pid == self.fixture_pid
+                    event = {'id': result['id'], 'text': result['user_followup']}
+                    with Path('/state/history-tool-followups.jsonl').open('a') as stream:
+                        print(json.dumps(event), file=stream)
             on_delivered()
             return self.fixture_answer
 

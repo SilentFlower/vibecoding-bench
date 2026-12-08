@@ -28,7 +28,7 @@ from .gemini_contract import transport_body
 from .credentials import TOKEN_PATH, publish_access_document, read_private
 from .headless_search import PERMISSIONS, _fields, _only
 from .storage import private_dir
-from . import tui_history
+from . import tui_history, tui_native_history
 from .tui_caller_tools import CallerTools, _same_json, internal_tools_completed, tool_definitions
 from .tui_rejections import STANDARD_FIELD
 from .tui_caller_stdio import SERVER
@@ -37,6 +37,7 @@ SOURCE_SHA = 'f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48'
 SOURCE_BYTES = 281662176
 TEXT_PROJECTION = True
 TOOL_PROJECTION = True
+TOOL_TEXT_FOLLOWUP = True
 EMPTY_SUGGESTION = True
 EMPTY_MODEL_OUTPUT_ERROR = ('model output error: model output must contain either output text or tool calls, '
                             'these cannot both be empty, please try again')
@@ -44,6 +45,7 @@ TRACKS_SUBMISSION = True
 ATTEMPT_DIAGNOSTICS = True
 SYSTEM_PROMPT_POLICY = True
 CLIENT_HISTORY = True
+NATIVE_HISTORY = True
 CURRENT_IMAGES = True
 TRANSCRIPT = Path('.gemini/antigravity-cli/brain')
 READY = b'? for shortcuts'
@@ -720,6 +722,8 @@ class Terminal:
 
     def close(self):
         """关闭原 PTY 并收口原进程组。@return 进程退出码。"""
+        if self.master is None:
+            return self.process.returncode
         if self.process.poll() is None:
             with suppress(ProcessLookupError):
                 os.killpg(self.process.pid, signal.SIGTERM)
@@ -730,7 +734,8 @@ class Terminal:
                 os.killpg(self.process.pid, signal.SIGKILL)
             return self.process.wait()
         finally:
-            os.close(self.master)
+            master, self.master = self.master, None
+            os.close(master)
 
 
 def _native_id(path):
@@ -930,11 +935,12 @@ def checkpoint_unchanged(home, session, step, model):
 class Conversation:
     """保留同一受管会话的真实 PTY 和当前档案坐标。"""
 
-    def __init__(self, image, folder, snapshot, proxy, model, previous, *, tools=None, system='', history=None):
+    def __init__(self, image, folder, snapshot, proxy, model, previous, *, tools=None, system='', history=None,
+                 native_history=None):
         """在原生目录新建或恢复进程。@param image 已验执行体。@param folder 原会话目录。
         @param snapshot 当前受管 AT。@param proxy 原账号代理。@param model 已选模型。
         @param previous 已确认上轮坐标。@param tools 标准 MCP 声明。@param system 冻结系统文本。
-        @param history 首次导入的调用方只读资料。@return 无。
+        @param history 旧适配器的调用方只读资料。@param native_history 新建会话使用的历史步骤及图片。@return 无。
         """
         self.tools = tools or []
         self.importing = history is not None
@@ -957,6 +963,7 @@ class Conversation:
         self.closed = False
         self.ready = False
         self.interrupted_step = None
+        self.pending_seed = (image, proxy, *native_history) if native_history is not None else None
         try:
             if self.importing:
                 self.history.save(folder)
@@ -1002,6 +1009,18 @@ class Conversation:
             images = [*self.history.images, *images]
             self.history.images.clear()
             self.importing = False
+        elif self.pending_seed is not None:
+            image, proxy, steps, history_images = self.pending_seed
+            if history_images:
+                prompt += f'\n\n附件按顺序排列，前 {len(history_images)} 张是旧对话中编号的图片。'
+                if images:
+                    prompt += f'后 {len(images)} 张是本轮用户的图片。'
+                images = [*history_images, *images]
+            if len(('<USER_REQUEST>\n' + editor_prompt(prompt) + '\n</USER_REQUEST>\n').encode()) > tui_history.NATIVE_USER_BYTES:
+                raise InputError('agy_tui_input_unsupported', field='/body/contents')
+            if steps:
+                terminal = self._resume_seed(image, proxy, steps, until, cancelled)
+            self.pending_seed = None
         tui_history.attach_images(images, self.work, terminal, until, cancelled,
                                   clear_previous=self.input_image_count > 0)
         self.input_image_count = len(images)
@@ -1030,6 +1049,27 @@ class Conversation:
             raise
         finally:
             terminal.prompt_write_diagnostic = None
+
+    def _resume_seed(self, image, proxy, steps, until, cancelled):
+        # 空编辑器就绪时原厂已冻结本账号的 Agent 配置。关闭后才写入历史，避免并发改写原生库。
+        self.terminal.close()
+        self.resume, self.cursor = tui_native_history.seed(self.home, steps)
+        self.terminal = terminal = Terminal(image, self.home, self.work, self.model, proxy, self.resume)
+        while READY not in ANSI.sub(b'', terminal.recent):
+            terminal.advance(until, cancelled)
+        cursor = _log_cursor(self.home, terminal.projection)
+        if cursor is None or not self._seed_adopted(cursor[0]):
+            raise InputError('agy_tui_history_unverified', field='/body/contents')
+        return terminal
+
+    def _seed_adopted(self, log):
+        # CLI 可能忽略无法识别的会话库并正常显示编辑器。首次提交前须看到它选择了新建的 UUID。
+        marker = f'Resuming conversation {self.resume}'.encode()
+        try:
+            with open(log, 'rb', opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
+                return any(marker in line for line in stream)
+        except OSError:
+            return False
 
     def _interrupt(self):
         # 结束进程本身可能让原厂在 --resume 时继续已取消的轮次。

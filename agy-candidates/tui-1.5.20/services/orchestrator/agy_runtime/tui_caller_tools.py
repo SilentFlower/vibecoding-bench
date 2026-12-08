@@ -320,12 +320,18 @@ class CallerTools:
         for index, path in batch['bound'].items():
             if path in self.handled:
                 continue
-            response = batch['results'][index]['response']
+            result = batch['results'][index]
+            response = result['response']
             is_error = response.get('is_error') is True or 'error' in response
             text = (response['content'] if set(response) <= {'content', 'is_error'} and isinstance(response.get('content'), str)
                     else json.dumps(response, ensure_ascii=False, separators=(',', ':')))
-            publish(self.folder / ('reply-' + path.name[5:]), {'content': [{'type': 'text', 'text': text}],
-                                                              'structuredContent': response, 'isError': is_error})
+            reply = {'content': [{'type': 'text', 'text': text}], 'structuredContent': response, 'isError': is_error}
+            if 'user_followup' in result:
+                # 原厂会裁剪过长的 MCP 回包。把注明来源的追加文字放在正文前部，并只交付一份原工具数据。
+                note = {'type': 'text', 'text': '[工具结果之后的用户消息]\n' + result['user_followup']}
+                reply['content'].insert(0, note)
+                del reply['structuredContent']
+            publish(self.folder / ('reply-' + path.name[5:]), reply)
             self.handled.add(path)
         # 信箱写入只代表入队。全部原 JSON-RPC 响应已经从 stdio 刷出时才通知宿主完成回填。
         if (len(batch['bound']) == len(batch['calls'])

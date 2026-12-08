@@ -70,7 +70,7 @@ fn system_parts(value: &Value) -> Result<Vec<Value>, AppError> {
 
 /// 已合入用户消息的系统角色文本所在范围。
 pub(super) struct TurnSystemContext {
-    message: usize,
+    pub(super) message: usize,
     start: usize,
     end: usize,
 }

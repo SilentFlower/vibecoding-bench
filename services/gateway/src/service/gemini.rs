@@ -178,6 +178,7 @@ struct ToolTurn {
     previous_request_id: String,
     tui_revision: Option<String>,
     tui_snapshot: Option<AgyAccessSnapshot>,
+    tui_text_followup_system: Option<String>,
     system_prompt_policy: AgySystemPromptPolicy,
     receipt_body: Option<Value>,
     retained: bool,
@@ -423,10 +424,22 @@ impl ContinuationClaim {
                 .turns
                 .get_mut(key)
                 .ok_or_else(|| invalid("原工具轮已到期"))?;
+            let hot_followup = has_suffix
+                && batch.has_plain_text_suffix()
+                && turn
+                    .tui_text_followup_system
+                    .as_ref()
+                    .is_some_and(|expected| {
+                        turn.account.ignore_client_system_prompt
+                            || (!system_context
+                                .iter()
+                                .any(|span| span.message > batch.model_index)
+                                && *expected == receipts::digest(&body["systemInstruction"]))
+                    });
             let park_tui = turn.history_closed.is_some()
                 && turn.tui_snapshot.as_ref().is_some_and(|snapshot| {
                     snapshot.validate(runtime_transport::now_ms()).is_err()
-                        || turn.receipt_body.is_none() && has_suffix
+                        || turn.receipt_body.is_none() && has_suffix && !hot_followup
                 });
             if park_tui && turn.mode == AgyToolContinuationMode::Claim {
                 // 先冻结这次历史接续的预算，再由原作业确认停放。普通回填无需预留历史容量。
@@ -1409,6 +1422,30 @@ impl<'a> ToolBatch<'a> {
 
     fn prefix(&self) -> &[Value] {
         &self.contents[..self.model_index]
+    }
+
+    /// 核对最后一项工具回填之后的普通用户文本。@return 原 RPC 能携带这批追加内容时为真。
+    fn has_plain_text_suffix(&self) -> bool {
+        if self.archive_only || self.rewrite.is_some() {
+            return false;
+        }
+        let &(last, part, _) = self.responses.last().expect("工具批次含结果");
+        self.contents[last..]
+            .iter()
+            .enumerate()
+            .all(|(offset, row)| {
+                row["parts"].as_array().is_some_and(|parts| {
+                    let start = if offset == 0 { part + 1 } else { 0 };
+                    parts[start..].iter().all(|item| {
+                        item.as_object().is_some_and(|fields| {
+                            fields
+                                .keys()
+                                .all(|key| matches!(key.as_str(), "text" | "thought"))
+                        }) && item["text"].is_string()
+                            && item.get("thought").is_none_or(|value| value == false)
+                    })
+                })
+            })
     }
 
     fn signature_keys(&self) -> impl Iterator<Item = Option<String>> + '_ {
@@ -4266,6 +4303,7 @@ fn old_incomplete_batch_requires_real_followup_and_cannot_match_a_live_call() {
     body["contents"][1]["parts"][1] = json!({"text":"继续原来的问题"});
     let batch = ToolBatch::read(&body).unwrap().unwrap();
     assert!(batch.pair(&batch.calls).is_none());
+    assert!(!batch.has_plain_text_suffix());
     body["contents"].as_array_mut().unwrap().remove(0);
     assert!(ToolBatch::read(&body).unwrap().is_none());
     body["contents"][0]["parts"].as_array_mut().unwrap().pop();
@@ -4293,6 +4331,7 @@ fn cutoff_prompt_is_an_alias_only_after_a_complete_tool_batch() {
         .unwrap()
         .push(json!({"text":CUT_OFF_REWRITE}));
     assert_eq!(key(&combined), key(&original));
+    assert!(!ToolBatch::read(&combined).unwrap().unwrap().has_plain_text_suffix());
     let mut separate = original.clone();
     separate["contents"]
         .as_array_mut()
@@ -4304,6 +4343,9 @@ fn cutoff_prompt_is_an_alias_only_after_a_complete_tool_batch() {
     assert_ne!(key(&changed), key(&original));
     separate["contents"][3]["parts"][0]["text"] = json!("继续按工具结果写作");
     assert_ne!(key(&separate), key(&original));
+    assert!(ToolBatch::read(&separate).unwrap().unwrap().has_plain_text_suffix());
+    separate["contents"][3]["parts"][0] = json!({"inlineData":{"mimeType":"image/png","data":"AAAA"}});
+    assert!(!ToolBatch::read(&separate).unwrap().unwrap().has_plain_text_suffix());
     combined["contents"][2]["parts"]
         .as_array_mut()
         .unwrap()
@@ -6061,6 +6103,8 @@ async fn drive(
                             previous_request_id: attempt_id.clone(),
                             tui_revision: tui_call_owner.as_ref().map(|(revision, _, _)| revision.clone()),
                             tui_snapshot: tui_call_owner.as_ref().map(|_| snapshot.clone()),
+                            tui_text_followup_system: (tui && native["native_tui_tool_text_followup"] == true)
+                                .then(|| receipts::digest(&body["systemInstruction"])),
                             system_prompt_policy: system_prompt_policy.clone(),
                             receipt_body: None,
                             retained: false,
