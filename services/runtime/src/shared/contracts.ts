@@ -227,9 +227,15 @@ export interface RuntimeJob {
 export type WorkerCommand =
   | { type: 'worker_restore_bind'; schema_version: 2; worker_id: string; template_id: string; new_worker_id: string; nonce: string }
   | { type: 'request_start'; schema_version: 2; worker_id: string; request_id: string; prepared: PreparedInput }
-  | { type: 'request_input'; schema_version: 2; worker_id: string; request_id: string; input: unknown; cache_ttl_rewrite?: CacheTtlRewrite; message_cache_policy?: CachePolicy }
+  | { type: 'request_input'; schema_version: 2; worker_id: string; request_id: string; input: unknown; cache_ttl_rewrite?: CacheTtlRewrite; message_cache_policy?: CachePolicy; claude_subagent_prompt?: AccountSubagentPrompt }
   | { type: 'request_cancel'; schema_version: 2; worker_id: string; request_id: string }
   | { type: 'worker_shutdown'; schema_version: 2; worker_id: string };
+
+/** 私有账号提示词字段，包含本轮选定的位置与固定文本。 */
+export interface AccountSubagentPrompt {
+  position: 'system' | 'user_reminder';
+  text: string;
+}
 
 /** 常驻进程输出；请求载荷解包后继续使用外部 schema 1。 */
 export type WorkerFrame =

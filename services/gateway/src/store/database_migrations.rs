@@ -14,11 +14,11 @@ use crate::store::db::{connect_sqlite, sqlite_connection_options};
 use crate::store::{
     account_platform_schema, account_system_prompt_schema, account_work_schema, agy_media_schema,
     agy_progress_prompt_schema, agy_recovery_schema, agy_safety_schema, agy_system_reminder_schema,
-    agy_tool_receipts_schema, claude_legacy_retirement, native_system_reminder_schema,
-    proxy_schema, proxy_sync_schema, request_records_schema, session_policy_block_schema,
-    tui_backend_schema, tui_cli_version_schema, tui_oauth_refresh_schema,
-    tui_pool_telemetry_schema, tui_session_pool_schema, tui_system_prompt_schema,
-    usage_history_schema,
+    agy_tool_receipts_schema, claude_legacy_retirement, claude_subagent_prompt_schema,
+    native_system_reminder_schema, proxy_schema, proxy_sync_schema, request_records_schema,
+    session_policy_block_schema, tui_backend_schema, tui_cli_version_schema,
+    tui_oauth_refresh_schema, tui_pool_telemetry_schema, tui_session_pool_schema,
+    tui_system_prompt_schema, usage_history_schema,
 };
 
 /// 返回初始迁移源码摘要，测试代码不进入持久合同。
@@ -45,6 +45,11 @@ fn registry() -> Result<Value, sqlx::Error> {
         return Err(sqlx::Error::Protocol("迁移定义与登记不符".into()));
     }
     for (index, step) in steps.iter().enumerate() {
+        if step["id"] == "gateway.claude-subagent-prompt.24"
+            && step["checksum"] != claude_subagent_prompt_schema::checksum()
+        {
+            return Err(sqlx::Error::Protocol("Claude 子代理提示迁移摘要无效".into()));
+        }
         if step["id"] == "gateway.agy-progress-prompt.23"
             && step["checksum"] != agy_progress_prompt_schema::checksum()
         {
@@ -408,6 +413,9 @@ async fn plan_database(
     if rows.len() >= 23 {
         agy_progress_prompt_schema::verify(pool).await?;
     }
+    if rows.len() >= 24 {
+        claude_subagent_prompt_schema::verify(pool).await?;
+    }
     if rows.len() >= 22 {
         tui_pool_telemetry_schema::verify(pool).await?;
     }
@@ -466,6 +474,7 @@ pub async fn migrate(pool: &AnyPool, driver: &str) -> Result<(), sqlx::Error> {
         tui_session_pool_schema::apply(&mut transaction).await?;
         tui_pool_telemetry_schema::apply(&mut transaction, driver).await?;
         agy_progress_prompt_schema::apply(&mut transaction, driver).await?;
+        claude_subagent_prompt_schema::apply(&mut transaction, driver).await?;
         transaction.commit().await?;
         return Ok(());
     }
@@ -545,7 +554,8 @@ async fn apply_database(
                 | "gateway.native-system-reminder.20"
                 | "gateway.tui-session-pool.21"
                 | "gateway.tui-pool-telemetry.22"
-                | "gateway.agy-progress-prompt.23",
+                | "gateway.agy-progress-prompt.23"
+                | "gateway.claude-subagent-prompt.24",
             ) => {}
             _ => return Err(sqlx::Error::Protocol("迁移实现尚未登记".into())),
         }
@@ -614,6 +624,9 @@ async fn apply_database(
         }
         if step["id"] == "gateway.agy-progress-prompt.23" {
             agy_progress_prompt_schema::apply(&mut transaction, "sqlite").await?;
+        }
+        if step["id"] == "gateway.claude-subagent-prompt.24" {
+            claude_subagent_prompt_schema::apply(&mut transaction, "sqlite").await?;
         }
         if step["id"] == "gateway.tui-pool-telemetry.22" {
             tui_pool_telemetry_schema::apply(&mut transaction, "sqlite").await?;
@@ -746,7 +759,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 23);
+        assert_eq!(result["current_version"], 24);
         let enabled: i64 =
             sqlx::query_scalar("SELECT upstream_session_pool_enabled FROM accounts WHERE id=51")
                 .fetch_one(&database)
@@ -803,7 +816,7 @@ mod tests {
             .execute(&database).await.unwrap();
         assert_eq!(
             apply(&database, &operation, None).await.unwrap()["current_version"],
-            23
+            24
         );
         let store = AccountStore::new(database.clone(), "sqlite".into());
         let account = store.get_by_id(41).await.unwrap();
@@ -828,7 +841,7 @@ mod tests {
             apply(&database, &Uuid::new_v4().to_string(), None)
                 .await
                 .unwrap()["current_version"],
-            23
+            24
         );
         assert_eq!(
             plan(&database, Some(13)).await.unwrap()["state"],
@@ -871,6 +884,37 @@ mod tests {
         assert_eq!(
             plan(&database, Some(11)).await.unwrap()["state"],
             "compatible_newer"
+        );
+    }
+
+    /// 既有账号关闭新提示，重复迁移保留后续选择。@return 无。
+    #[tokio::test]
+    async fn claude_subagent_prompt_migration_preserves_saved_placement() {
+        let database = pool().await;
+        let operation = Uuid::new_v4().to_string();
+        apply(&database, &operation, Some(23)).await.unwrap();
+        sqlx::query("INSERT INTO accounts (id,email,token,device_id) VALUES (41,'subagent@example.test','synthetic','fixture')")
+            .execute(&database).await.unwrap();
+        apply(&database, &operation, None).await.unwrap();
+        let sql = "SELECT claude_subagent_prompt FROM accounts WHERE id=41";
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(sql)
+                .fetch_one(&database)
+                .await
+                .unwrap(),
+            "off"
+        );
+        sqlx::query("UPDATE accounts SET claude_subagent_prompt='system' WHERE id=41")
+            .execute(&database)
+            .await
+            .unwrap();
+        apply(&database, &operation, None).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(sql)
+                .fetch_one(&database)
+                .await
+                .unwrap(),
+            "system"
         );
     }
 
@@ -924,7 +968,7 @@ mod tests {
         let upgrade = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(upgrade["current_version"], 23);
+        assert_eq!(upgrade["current_version"], 24);
         let value: (i64, String, i32) = sqlx::query_as(
             "SELECT id,platform,agy_system_prompt_as_user_reminder FROM accounts WHERE id=17",
         )
@@ -991,7 +1035,7 @@ mod tests {
 
         assert_eq!(
             apply(&database, &operation, None).await.unwrap()["current_version"],
-            23
+            24
         );
         let accounts = AccountStore::new(database.clone(), "sqlite".into());
         for (id, active, target, binding, revision) in [
@@ -1249,7 +1293,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 23);
+        assert_eq!(result["current_version"], 24);
         let preserved: Vec<(String, String, String, String)> = sqlx::query_as(
             "SELECT migration_id,CAST(version AS TEXT),checksum,operation_id FROM system_schema_migrations WHERE version<=6 ORDER BY version",
         )
@@ -1280,7 +1324,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 23);
+        assert_eq!(result["current_version"], 24);
         let duration: String = sqlx::query_scalar(
             "SELECT value FROM settings WHERE key='session_policy_block_duration_minutes'",
         )
@@ -1318,7 +1362,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 23);
+        assert_eq!(result["current_version"], 24);
         let original: String =
             sqlx::query_scalar("SELECT operation_id FROM system_schema_migrations")
                 .fetch_one(&database)

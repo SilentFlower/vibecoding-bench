@@ -217,6 +217,43 @@ apps/web/src/components/Accounts.vue
 
 `five_hour_usage_limit_percent`、`seven_day_usage_limit_percent` 的账号字段、双库升级和局部更新合同见 [每账号 5h/7d 用量控制线](service-architecture.md#scenario-每账号-5h7d-用量控制线)。凭据刷新、进程指标更新和状态快捷操作必须保留这两个配置；状态与控制线同时提交时用独立控制线 SQL 避免旧 Account 快照覆盖新凭据或状态。
 
+## Scenario: Claude 账号减少子代理调用
+
+### 1. Scope / Trigger
+
+- 适用于 Claude 账号的子代理提醒、配置回读和两种运行时的发送投影。
+
+### 2. Signatures
+
+- 账号创建、更新、列表及详情使用 claude_subagent_prompt，取值为 off、system 或 user_reminder。账号详情以 tui_subagent_prompt_available 报告当前 V2 绑定能力。
+- SQLite 迁移 gateway.claude-subagent-prompt.24 和 PostgreSQL 初始化增加同名 TEXT 列，缺省为 off，并约束三种取值。
+- V1 账号发送器用 subagent_prompt_protocol=1 声明能传递私有字段，发送 claude_subagent_prompt 对象，包含 position 和 text。V2 以 x-v3-tui-subagent-prompt 传递位置，经同账号事件源确认后返回同名准备回执。
+
+### 3. Contracts
+
+- 「配置 → 请求与模型」沿 AGY 的勾选框和位置下拉。启用默认选择「追加到用户提醒」，关闭写 off。普通资料更新和 V1/V2 切换保留同一个账号值。
+- 主会话生成使用网关固定的英文提示。用户明确要求使用子代理时，提示要求照办。system 模式在 V1 最终系统段追加独立块，在 V2 复用 CLI 的系统提示词文件参数。user_reminder 模式把带标签的提示放在用户输入，工具结果原文与位置继续用于原回执匹配。
+- V1 在组装完默认系统词、计费和缓存布局后投影，在原生发送前封口。V2 从新会话的输入计划读取位置，活动工具轮沿用原计划。用户提醒与客户端 system 的位置各自生效。
+
+### 4. Validation & Error Matrix
+
+| 条件 | 行为 |
+| --- | --- |
+| 更新值非法或非 Claude 账号提交该字段 | 管理接口返回 400 |
+| 旧 V2 绑定缺少能力 | 保存选择并提示等待运行时就绪，旧运行时继续处理原请求 |
+| V2 已确认能力，预留没有对应回执 | 在模型提交前拒绝本次预留 |
+| 辅助请求或子代理请求 | 复用原请求处理 |
+
+### 5. Scenarios and Examples
+
+- 保存 {"claude_subagent_prompt":"user_reminder"} 后，支持该设置的主会话发送带新提醒的用户消息。保存 {"claude_subagent_prompt":"system"} 后，则投影到实际系统段。
+- 管理端使用字符串枚举保存位置。布尔值 true 属于非法更新。重新勾选时使用 user_reminder。
+
+### 6. Tests Required
+
+- claude_subagent_prompt_is_an_independent_account_setting 核对创建、更新、非法值拒绝和详情列表读回。claude_subagent_prompt_migration_preserves_saved_placement 核对迁移前账号的默认值和重跑后的保存值。
+- 原生回环按系统段与用户消息的实收位置核对一次追加和报文封口。V2 的 ColdHistory 测试核对提示词参数、原提醒顺序与公开工具回执摘要。
+
 ## 时间字段
 
 - 后端持久化时间优先使用 RFC3339 字符串。

@@ -30,8 +30,8 @@ use crate::config::Config;
 use crate::error::AppError;
 use crate::middleware::auth::{admin_auth, extract_key};
 use crate::model::account::{
-    Account, AccountAuthType, AccountStatus, AgyProgressPrompt, CanonicalEnvData,
-    CanonicalProcessData, CanonicalPromptEnvData, CliProcessImport,
+    Account, AccountAuthType, AccountPromptPlacement, AccountStatus, AgyProgressPrompt,
+    CanonicalEnvData, CanonicalProcessData, CanonicalPromptEnvData, CliProcessImport,
     DEFAULT_UPSTREAM_SESSION_POOL_SIZE, DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY,
     DEFAULT_UPSTREAM_SESSION_TTL_MINUTES, OAuthCredentialImport, TuiCliVersion,
     TuiSystemPromptPolicy,
@@ -690,6 +690,7 @@ fn account_api_value(account: &Account) -> Value {
     if account.is_antigravity() {
         if let Some(row) = value.as_object_mut() {
             row.remove("tui_cli_version");
+            row.remove("claude_subagent_prompt");
         }
         let policy = if account.ignore_client_system_prompt {
             ClientSystemPromptPolicy::Ignore
@@ -719,6 +720,7 @@ struct CreateAccountRequest {
     agy_system_prompt_homoglyph_enabled: Option<bool>,
     agy_system_prompt_as_user_reminder: Option<bool>,
     agy_progress_prompt: Option<AgyProgressPrompt>,
+    claude_subagent_prompt: Option<AccountPromptPlacement>,
     client_system_prompt_policy: Option<ClientSystemPromptPolicy>,
     agy_gif_frames_enabled: Option<bool>,
     agy_disable_safety_filtering: Option<bool>,
@@ -1372,6 +1374,9 @@ async fn create_account(
     if platform != "antigravity" && req.agy_progress_prompt.is_some() {
         return Err(AppError::BadRequest("进度提示仅适用于 AGY 账号".into()));
     }
+    if platform != "claude_code" && req.claude_subagent_prompt.is_some() {
+        return Err(AppError::BadRequest("子代理提示仅适用于 Claude 账号".into()));
+    }
     if platform != "antigravity" && req.agy_system_prompt_as_user_reminder == Some(true) {
         return Err(AppError::BadRequest(
             "提示词位置试验仅适用于 AGY 账号".into(),
@@ -1456,6 +1461,7 @@ async fn create_account(
             .unwrap_or(false),
         agy_system_prompt_as_user_reminder: agy_user_reminder,
         agy_progress_prompt: req.agy_progress_prompt.unwrap_or_default(),
+        claude_subagent_prompt: req.claude_subagent_prompt.unwrap_or_default(),
         ignore_client_system_prompt: matches!(policy, Some(ClientSystemPromptPolicy::Ignore)),
         native_system_prompt_as_user_reminder: backend == "native293"
             && matches!(policy, Some(ClientSystemPromptPolicy::UserReminder)),
@@ -1750,6 +1756,9 @@ async fn update_account(
             "请使用公开的客户端系统提示词动作".into(),
         ));
     }
+    if updates.get("claude_subagent_prompt").is_some() && !existing.is_claude_code() {
+        return Err(AppError::BadRequest("子代理提示仅适用于 Claude 账号".into()));
+    }
     if existing.is_antigravity() {
         if let Some(fields) = updates.as_object_mut()
             && let Some(value) = fields.remove("client_system_prompt_policy")
@@ -1890,6 +1899,13 @@ async fn update_account(
             .ok_or_else(|| AppError::BadRequest("同形体开关必须为布尔值".into()))?;
     }
     let mut prompt_fields = prompt_fields.to_vec();
+    if let Some(value) = updates.get("claude_subagent_prompt") {
+        existing.claude_subagent_prompt = value
+            .as_str()
+            .and_then(AccountPromptPlacement::parse)
+            .ok_or_else(|| AppError::BadRequest("子代理提示位置无效".into()))?;
+        prompt_fields.push("claude_subagent_prompt");
+    }
     if let Some(version) = updates.get("tui_cli_version") {
         if !existing.is_claude_code() {
             return Err(AppError::BadRequest("V2 CLI 版本仅适用于 Claude 账号".into()));
@@ -1903,7 +1919,12 @@ async fn update_account(
         .ok_or_else(|| AppError::BadRequest("账号更新必须是对象".into()))?
         .keys()
         .map(String::as_str)
-        .filter(|field| !matches!(*field, "client_system_prompt_policy" | "tui_cli_version"))
+        .filter(|field| {
+            !matches!(
+                *field,
+                "client_system_prompt_policy" | "tui_cli_version" | "claude_subagent_prompt"
+            )
+        })
         .chain(prompt_fields.iter().copied())
         .collect();
     if let Some(value) = updates.get("request_backend") {
@@ -4681,6 +4702,62 @@ mod tests {
             json!({"email":"cc-policy@example.invalid","setup_token":"synthetic","client_system_prompt_policy":"independent"}),
         ).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// CC 子代理提示在创建、局部保存和普通资料修改后保留独立位置。@return 无。
+    #[tokio::test]
+    async fn claude_subagent_prompt_is_an_independent_account_setting() {
+        let (app, _, _, _, _) = test_router_with_scheduling(true).await;
+        let (status, created) = account_admin_json(
+            &app,
+            Method::POST,
+            "/admin/accounts",
+            json!({"email":"subagent@example.invalid","setup_token":"synthetic","claude_subagent_prompt":"user_reminder"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(created["claude_subagent_prompt"], "user_reminder");
+        let id = created["id"].as_i64().unwrap();
+        let path = format!("/admin/accounts/{id}");
+        for value in [json!("system"), json!("off"), json!("user_reminder")] {
+            let (status, saved) = account_admin_json(
+                &app,
+                Method::PUT,
+                &path,
+                json!({"claude_subagent_prompt":value}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(saved["claude_subagent_prompt"], value);
+        }
+        let (status, _) = account_admin_json(
+            &app,
+            Method::PUT,
+            &path,
+            json!({"claude_subagent_prompt":true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, saved) = account_admin_json(
+            &app,
+            Method::PUT,
+            &path,
+            json!({"name":"已编辑","client_system_prompt_policy":"ignore"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["client_system_prompt_policy"], "ignore");
+        assert_eq!(saved["claude_subagent_prompt"], "user_reminder");
+        let (status, detail) = account_admin_json(&app, Method::GET, &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["claude_subagent_prompt"], "user_reminder");
+        let (status, list) =
+            account_admin_json(&app, Method::GET, "/admin/accounts", Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            list["data"].as_array().unwrap().iter().any(|account|
+                account["id"] == id && account["claude_subagent_prompt"] == "user_reminder")
+        );
     }
 
     /// V1 新建、编辑和重新读取均按已保存的覆盖项回报。@return 无。

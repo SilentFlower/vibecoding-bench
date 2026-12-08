@@ -24,7 +24,9 @@ use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use uuid::Uuid;
 
 use crate::error::AppError;
-use crate::model::account::TuiSystemPromptPolicy;
+use crate::model::account::{
+    AccountPromptPlacement, CLAUDE_SUBAGENT_INSTRUCTION, TuiSystemPromptPolicy,
+};
 use crate::model::request_diagnostics::{TuiBodySource, TuiInstructionLocation, TuiSessionOrigin};
 use crate::service::diagnostics::tui_startup_event;
 use crate::service::gateway::is_passive_usage_header;
@@ -51,7 +53,8 @@ use crate::service::runtime_transport::{
     TUI_PREPARE_BIND, TUI_PREPARE_EXCHANGE, TUI_PREPARE_LEDGER, TUI_PREPARE_POOL_PROTOCOL,
     TUI_PRESSURE_RECLAIM, TUI_PROMPT_SUGGESTION, TUI_REPAIR_ATTEMPT, TUI_SEND_CLAIM,
     TUI_SENDER_CONFIG, TUI_SESSION_ORIGIN, TUI_SIGNATURE_REPAIR, TUI_SUBMISSION_LEDGER,
-    TUI_SYSTEM_PROMPT_POLICY, TUI_TITLE_SESSION_MAPPING, TUI_UPSTREAM_BOUND, TUI_WORKSPACE_BIND,
+    TUI_SUBAGENT_PROMPT, TUI_SYSTEM_PROMPT_POLICY, TUI_TITLE_SESSION_MAPPING,
+    TUI_UPSTREAM_BOUND, TUI_WORKSPACE_BIND,
     TuiReceiptProbe, TuiSenderStatus, TuiV2Unavailable,
 };
 use crate::service::runtime_transport::{TUI_PARTIAL_USAGE, TuiPartialUsage};
@@ -548,6 +551,7 @@ struct VerifiedSource {
     oauth_file: bool,
     signature_repair: bool,
     system_prompt_policy: bool,
+    subagent_prompt: bool,
     direct_https: bool,
 }
 
@@ -599,6 +603,7 @@ async fn verify_source(
         oauth_file: reply["oauth_file_protocol"].as_u64() == Some(1),
         signature_repair: reply["signature_repair_protocol"].as_u64() == Some(1),
         system_prompt_policy: reply["client_system_prompt_policy_protocol"].as_u64() == Some(1),
+        subagent_prompt: reply["subagent_prompt_protocol"].as_u64() == Some(1),
         direct_https: reply["direct_https_protocol"].as_u64() == Some(1),
     })
 }
@@ -662,6 +667,7 @@ impl TuiSender {
             receipt_parked: source.receipt_parked,
             agent_summary: source.agent_summary,
             system_prompt_policy: source.managed_oauth && source.system_prompt_policy,
+            subagent_prompt: source.direct_https && source.subagent_prompt,
             direct_https: source.managed_oauth && source.oauth_file && source.direct_https,
             cli_version: source.cli_version,
         })
@@ -808,6 +814,21 @@ impl TuiSender {
                     .ok_or_else(invalid_identity)
             })
             .transpose()?;
+        let mut subagent_headers = request.headers().get_all(TUI_SUBAGENT_PROMPT).iter();
+        let subagent_prompt = subagent_headers
+            .next()
+            .map(|value| {
+                if subagent_headers.next().is_some() {
+                    return Err(invalid_identity());
+                }
+                value
+                    .to_str()
+                    .ok()
+                    .and_then(AccountPromptPlacement::parse)
+                    .filter(|placement| *placement != AccountPromptPlacement::Off)
+                    .ok_or_else(invalid_identity)
+            })
+            .transpose()?;
         let observe = |stage, result| {
             tui_startup_event(stage, Some(&identity.reservation_id), None, Some(result))
         };
@@ -878,6 +899,7 @@ impl TuiSender {
                 oauth_file,
                 signature_repair,
                 system_prompt_policy,
+                subagent_prompt: subagent_supported,
                 direct_https,
                 ..
             } = verify_source(&self.path, binding, "bind", None)
@@ -901,6 +923,9 @@ impl TuiSender {
                 return Err(unavailable());
             }
             if system_prompt.is_some() && (!managed_oauth || !system_prompt_policy) {
+                return Err(unavailable());
+            }
+            if subagent_prompt.is_some() && !subagent_supported {
                 return Err(unavailable());
             }
             observe(stage, "confirmed");
@@ -960,6 +985,10 @@ impl TuiSender {
             }
             if let Some(policy) = system_prompt {
                 control["client_system_prompt_policy"] = json!(policy);
+            }
+            if let Some(position) = subagent_prompt {
+                control["claude_subagent_prompt"] =
+                    json!({"position": position, "text": CLAUDE_SUBAGENT_INSTRUCTION});
             }
             if offer_oauth_file {
                 control["oauth_file_protocol"] = json!(1);
@@ -1074,6 +1103,11 @@ impl TuiSender {
             };
             if let Some(policy) = system_prompt
                 && reply["client_system_prompt_policy"] != policy.as_str()
+            {
+                return Err(unavailable());
+            }
+            if let Some(position) = subagent_prompt
+                && reply["claude_subagent_prompt"] != position.as_str()
             {
                 return Err(unavailable());
             }
@@ -1324,6 +1358,11 @@ impl TuiSender {
             response
                 .headers_mut()
                 .insert(TUI_SYSTEM_PROMPT_POLICY, HeaderValue::from_static("1"));
+        }
+        if subagent_prompt.is_some() {
+            response
+                .headers_mut()
+                .insert(TUI_SUBAGENT_PROMPT, HeaderValue::from_static("1"));
         }
         Ok(response)
     }

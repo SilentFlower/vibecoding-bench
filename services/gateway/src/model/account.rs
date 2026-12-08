@@ -183,17 +183,17 @@ impl From<String> for AccountAuthType {
     }
 }
 
-/// AGY 账号独立的进度提示落点。
+/// 账号附加提示的启用状态及落点。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AgyProgressPrompt {
+pub enum AccountPromptPlacement {
     #[default]
     Off,
     System,
     UserReminder,
 }
 
-impl AgyProgressPrompt {
+impl AccountPromptPlacement {
     /// 读取账号持久层的提示位置。@param value 已保存的值。@return 位置枚举。
     pub(crate) fn parse(value: &str) -> Option<Self> {
         match value {
@@ -214,6 +214,13 @@ impl AgyProgressPrompt {
     }
 }
 
+/// AGY 账号独立的进度提示落点。
+pub type AgyProgressPrompt = AccountPromptPlacement;
+
+/// Claude 账号开启减少子代理调用时使用的固定提示。
+pub(crate) const CLAUDE_SUBAGENT_INSTRUCTION: &str =
+    "When the user explicitly asks to use subagents, use them as requested. Otherwise, work directly in the current conversation and delegate only when necessary to complete the task.";
+
 /// 网关账号的身份、运行配置、凭据和最近观测用量。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
@@ -230,6 +237,9 @@ pub struct Account {
     /// 账号的进度提示位置，缺省关闭。
     #[serde(default)]
     pub agy_progress_prompt: AgyProgressPrompt,
+    /// Claude 账号减少子代理调用的提示位置，缺省关闭。
+    #[serde(default)]
+    pub claude_subagent_prompt: AccountPromptPlacement,
     /// 账号级覆盖：让当前内核生成默认系统提示词。
     #[serde(default, skip_serializing)]
     pub ignore_client_system_prompt: bool,

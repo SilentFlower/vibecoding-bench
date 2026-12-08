@@ -208,6 +208,15 @@
       "predecessor": 22,
       "rollback_mode": "compatible",
       "version": 23
+    },
+    {
+      "checksum": "30b22938a2fb3a5e585f30360b72d88823e2eb7e77591142016fb7dbf82a1348",
+      "engine": "sqlite",
+      "id": "gateway.claude-subagent-prompt.24",
+      "kind": "schema",
+      "predecessor": 23,
+      "rollback_mode": "compatible",
+      "version": 24
     }
   ]
 }

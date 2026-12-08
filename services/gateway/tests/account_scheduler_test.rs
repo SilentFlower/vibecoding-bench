@@ -44,6 +44,7 @@ async fn create_test_account(svc: &AccountService, email: &str) -> Account {
         agy_disable_safety_filtering: false,
         agy_system_prompt_as_user_reminder: false,
         agy_progress_prompt: Default::default(),
+        claude_subagent_prompt: Default::default(),
         ignore_client_system_prompt: false,
         native_system_prompt_as_user_reminder: false,
         tui_cli_version: Default::default(),

@@ -4,6 +4,7 @@ from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from copy import deepcopy
+from dataclasses import replace
 from functools import partial
 from hashlib import sha256
 import json
@@ -16,7 +17,7 @@ from unittest import TestCase
 from unittest.mock import patch
 from uuid import uuid4
 
-from tui_cold_history import IMPORT_BOUNDARY, ColdHistory, paired_provider_messages
+from tui_cold_history import IMPORT_BOUNDARY, ColdHistory, append_subagent_reminder, paired_provider_messages
 from runtime_files import atomic_text
 from tui_reconnect import digest
 from tui_workspace_launch import (
@@ -969,6 +970,27 @@ class ColdHistoryTests(TestCase):
             self.assertEqual(path.read_text().count("<system-reminder>"), 1)
         fresh = ColdHistory.from_request({**self.body, "messages": self.body["messages"][-1:]}, "user_reminder")
         self.assertEqual(fresh.submitted_prompt(), f"本轮输入\n\n{marker}")
+
+    def test_subagent_prompt_locations_preserve_original_receipt_plan(self):
+        """组合默认系统词、原有提醒和公开工具回执时核对独立落点。@return 无。"""
+        text = "Use subagents when explicitly requested."
+        body = {**self.body, "messages": self.body["messages"][-1:]}
+        plan = ColdHistory.from_request(body, "user_reminder")
+        with_reminder = replace(plan, subagent_prompt=("user_reminder", text))
+        reminder = f"<system-reminder>\n{text}\n</system-reminder>"
+        self.assertEqual(with_reminder.submitted_prompt(), f"{plan.submitted_prompt()}\n\n{reminder}")
+        self.assertEqual(with_reminder.receipt_boundary(), plan.receipt_boundary())
+        projected = append_subagent_reminder(self.body["messages"][:-2], reminder)
+        self.assertEqual(projected[-1], self.body["messages"][2])
+        self.assertIs(append_subagent_reminder(projected, reminder), projected)
+        self.assertEqual(projected[0]["content"][-1], {"type": "text", "text": reminder})
+        with_system = replace(plan, subagent_prompt=("system", text))
+        self.assertEqual(with_system.system_argument(), ("--append-system-prompt-file", text))
+        self.assertEqual(with_system.submitted_prompt(), plan.submitted_prompt())
+        replacement = ColdHistory.from_request(body, "replace")
+        combined = replace(replacement, subagent_prompt=("system", text))
+        self.assertEqual(combined.system_argument(),
+                         ("--system-prompt-file", replacement.system + "\n\n" + text))
 
     def test_mcp_only_advertises_this_sessions_declarations(self):
         """检查 MCP 只提供本次准入的定义，执行由原回执链处理。@return 无。"""

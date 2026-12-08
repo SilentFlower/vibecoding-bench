@@ -44,7 +44,9 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::error::AppError;
-use crate::model::account::{Account, AccountAuthType, TuiCliVersion, TuiSystemPromptPolicy};
+use crate::model::account::{
+    Account, AccountAuthType, AccountPromptPlacement, TuiCliVersion, TuiSystemPromptPolicy,
+};
 use crate::model::request_diagnostics::{ExecutionLocation, RequestLogMode};
 use crate::service::account::{AccountService, CredentialActivity};
 use crate::service::agy_contract::{
@@ -99,6 +101,7 @@ pub(super) const TUI_TITLE_SESSION_MAPPING: &str = "x-v3-tui-title-session-mappi
 pub(super) const TUI_PROMPT_SUGGESTION: &str = "x-v3-tui-prompt-suggestion";
 pub(super) const TUI_MANAGED_OAUTH: &str = "x-v3-tui-managed-oauth";
 pub(super) const TUI_SYSTEM_PROMPT_POLICY: &str = "x-v3-tui-system-prompt-policy";
+pub(super) const TUI_SUBAGENT_PROMPT: &str = "x-v3-tui-subagent-prompt";
 pub(super) const TUI_MODEL_HEADER_POLICY: &str = "x-v3-tui-model-header-policy";
 pub(super) const TUI_MODEL_ACCEPT_OMITTED: &str = "x-v3-tui-model-accept-omitted";
 pub(super) const TUI_OAUTH_FILE: &str = "x-v3-tui-oauth-file";
@@ -682,6 +685,12 @@ pub struct PreparedTransport {
     agy_progress_prompt: bool,
     tui_predecessors: Vec<TuiBindingProof>,
     tui_oauth_profile: Option<Map<String, Value>>,
+}
+
+/// 受信账号 sender 当前可以传递的原生提示词选项。
+pub(super) struct NativePromptCapabilities {
+    pub ignore_system_prompt: bool,
+    pub subagent_prompt: bool,
 }
 
 impl PreparedTransport {
@@ -1311,6 +1320,7 @@ pub(super) struct TuiSenderStatus {
     pub(super) receipt_parked: bool,
     pub(super) agent_summary: bool,
     pub(super) system_prompt_policy: bool,
+    pub(super) subagent_prompt: bool,
     pub(super) direct_https: bool,
     pub(super) cli_version: Option<String>,
 }
@@ -1387,6 +1397,7 @@ async fn tui_status(
         receipt_parked: probe.is_some() && receipt_idle == Some(false) && tui["receipt_parked"] == true,
         agent_summary: tui["agent_summary_protocol"] == 1,
         system_prompt_policy: tui["client_system_prompt_policy_protocol"] == 1,
+        subagent_prompt: tui["subagent_prompt_protocol"] == 1,
         direct_https: !fixture && tui["direct_https_protocol"] == 1,
         cli_version: tui_status_cli_version(tui),
     })
@@ -1561,6 +1572,7 @@ async fn probe_tui_account(
             idle: status.idle,
             receipt_parked: status.receipt_parked,
             system_prompt_policy: status.system_prompt_policy,
+            subagent_prompt: status.subagent_prompt,
             direct_https: status.direct_https,
             cli_version: status.cli_version,
             predecessors,
@@ -1587,6 +1599,7 @@ pub(super) struct TuiBindingStatus {
     pub(super) idle: bool,
     pub(super) receipt_parked: bool,
     pub(super) system_prompt_policy: bool,
+    pub(super) subagent_prompt: bool,
     pub(super) direct_https: bool,
     pub(super) cli_version: Option<String>,
     predecessors: Vec<String>,
@@ -1750,6 +1763,7 @@ pub(super) async fn tui_switch_status(account: &Account) -> Result<TuiBindingSta
         idle: sender.idle,
         receipt_parked: false,
         system_prompt_policy: sender.system_prompt_policy,
+        subagent_prompt: sender.subagent_prompt,
         direct_https: sender.direct_https,
         cli_version: sender.cli_version,
         predecessors: sender.predecessors,
@@ -1889,6 +1903,7 @@ pub(super) struct TuiReadySender {
     pub(super) idle: bool,
     agent_summary: bool,
     system_prompt_policy: bool,
+    subagent_prompt: bool,
     direct_https: bool,
     cli_version: Option<String>,
     direct_required: bool,
@@ -1986,6 +2001,7 @@ pub(super) async fn ready_tui_sender(
         idle: status.idle,
         agent_summary: status.agent_summary,
         system_prompt_policy: status.system_prompt_policy,
+        subagent_prompt: status.subagent_prompt,
         direct_https: status.direct_https,
         cli_version: status.cli_version,
         direct_required: !fixture,
@@ -2448,6 +2464,7 @@ pub(super) struct TuiMessagesInput<'a> {
     pub oauth_file: bool,
     pub body_policy: TuiBodyPolicy,
     pub system_prompt_policy: TuiSystemPromptPolicy,
+    pub claude_subagent_prompt: AccountPromptPlacement,
     pub signature_repair: Option<bool>,
 }
 
@@ -2871,6 +2888,8 @@ pub(super) async fn prepare_tui(
         (input.body.clone(), input.system_prompt_policy)
     };
     let explicit_system_policy = !input.native_cc && system_policy != TuiSystemPromptPolicy::Append;
+    let subagent_prompt =
+        sender.subagent_prompt && input.claude_subagent_prompt != AccountPromptPlacement::Off;
     if explicit_system_policy && !sender.system_prompt_policy {
         super::diagnostics::tui_admission_rejected("tui_prepare_system_prompt_capability");
         return Err(AppError::ServiceUnavailable(
@@ -2971,6 +2990,9 @@ pub(super) async fn prepare_tui(
     if explicit_system_policy {
         prepare = prepare.header(TUI_SYSTEM_PROMPT_POLICY, system_policy.as_str());
     }
+    if subagent_prompt {
+        prepare = prepare.header(TUI_SUBAGENT_PROMPT, input.claude_subagent_prompt.as_str());
+    }
     if let Some(format) = format {
         prepare = prepare.header(TUI_INPUT_FORMAT, format);
     }
@@ -3050,6 +3072,11 @@ pub(super) async fn prepare_tui(
     }
     match response.status() {
         StatusCode::NO_CONTENT => {
+            if subagent_prompt
+                && !tui_projection_marker(response.headers(), TUI_SUBAGENT_PROMPT, "1")
+            {
+                return Err(AppError::ServiceUnavailable("V2 子代理提示准备回执缺失".into()));
+            }
             if session_id.starts_with(SUGGESTION_SESSION_PREFIX)
                 && !tui_projection_marker(response.headers(), TUI_PROMPT_SUGGESTION, "1")
             {
@@ -3680,8 +3707,8 @@ impl PreparedTransport {
     }
 
     /// 在发送准入之前校验账号原生能力，准备失败不记录模型提交。
-    /// @return 是否支持忽略系统指令的私有信封字段，或明确准备错误。
-    pub async fn native_ready(&self) -> Result<bool, AppError> {
+    /// @return 账号 sender 支持的私有提示词字段，或明确准备错误。
+    pub(super) async fn native_ready(&self) -> Result<NativePromptCapabilities, AppError> {
         let PreparedRoute::V3 { client, binding } = &self.route else {
             return Err(AppError::ServiceUnavailable(
                 "原生方式需要 V3 账号 sender".into(),
@@ -3725,7 +3752,10 @@ impl PreparedTransport {
             ));
         }
         // 原始输入协议版本不代表旧进程能解析新增信封字段。
-        Ok(capability["versions"][version]["ignore_system_prompt_protocol"] == 1)
+        Ok(NativePromptCapabilities {
+            ignore_system_prompt: capability["versions"][version]["ignore_system_prompt_protocol"] == 1,
+            subagent_prompt: capability["versions"][version]["subagent_prompt_protocol"] == 1,
+        })
     }
 
     /// 向具备原始输入能力的 V3 sender 提交一次请求。
@@ -4428,6 +4458,7 @@ async fn status(
                     receipt_parked,
                     agent_summary,
                     system_prompt_policy,
+                    subagent_prompt,
                     direct_https,
                     cli_version,
                 }) => {
@@ -4436,6 +4467,9 @@ async fn status(
                     }
                     if system_prompt_policy {
                         status["client_system_prompt_policy_protocol"] = json!(1);
+                    }
+                    if subagent_prompt {
+                        status["subagent_prompt_protocol"] = json!(1);
                     }
                     if direct_https {
                         status["direct_https_protocol"] = json!(1);
@@ -4728,6 +4762,7 @@ async fn native_status(
     if available {
         // 新字段随已核验制品声明，未就绪的版本继续沿历史状态合同。
         version["ignore_system_prompt_protocol"] = json!(1);
+        version["subagent_prompt_protocol"] = json!(1);
     }
     Ok(Json(
         serde_json::json!({"raw_input_protocol":1,"version":"2.1.293","environment_id":config.binding.environment_id,"generation":config.binding.generation,
@@ -5561,6 +5596,7 @@ mod tests {
                 idle: true,
                 receipt_parked: false,
                 system_prompt_policy: false,
+                subagent_prompt: false,
                 direct_https: false,
                 cli_version: None,
                 predecessors: tui_predecessor_keys(
@@ -6580,7 +6616,11 @@ mod tests {
                     },
                 },
             };
-            assert_eq!(transport.native_ready().await.ok(), support, "{case}");
+            assert_eq!(
+                transport.native_ready().await.ok().map(|caps| caps.ignore_system_prompt),
+                support,
+                "{case}"
+            );
         }
         server.abort();
     }
@@ -7517,6 +7557,7 @@ mod tests {
                 idle: true,
                 agent_summary: false,
                 system_prompt_policy: false,
+                subagent_prompt: false,
                 direct_https: false,
                 cli_version: None,
                 direct_required: false,
@@ -7535,6 +7576,7 @@ mod tests {
                 pressure_reclaim_secs: 60,
                 oauth_file: false,
                 system_prompt_policy: TuiSystemPromptPolicy::Append,
+                claude_subagent_prompt: AccountPromptPlacement::Off,
                 body_policy,
             };
             let result = prepare_tui(
@@ -7624,6 +7666,7 @@ mod tests {
                 idle: true,
                 agent_summary: false,
                 system_prompt_policy: false,
+                subagent_prompt: false,
                 direct_https: true,
                 cli_version: None,
                 direct_required: true,
@@ -7642,6 +7685,7 @@ mod tests {
                 pressure_reclaim_secs: 60,
                 oauth_file: true,
                 system_prompt_policy: TuiSystemPromptPolicy::Append,
+                claude_subagent_prompt: AccountPromptPlacement::Off,
                 body_policy: TuiBodyPolicy::default(),
             };
             let result = prepare_tui(
@@ -7773,6 +7817,7 @@ mod tests {
                 pressure_reclaim_secs: 60,
                 oauth_file: false,
                 system_prompt_policy: TuiSystemPromptPolicy::Append,
+                claude_subagent_prompt: AccountPromptPlacement::Off,
                 body_policy: TuiBodyPolicy::default(),
             })
             .unwrap(),
@@ -7790,6 +7835,7 @@ mod tests {
                 pressure_reclaim_secs: 60,
                 oauth_file: false,
                 system_prompt_policy: TuiSystemPromptPolicy::Append,
+                claude_subagent_prompt: AccountPromptPlacement::Off,
                 body_policy: TuiBodyPolicy::default(),
             })
             .unwrap(),
@@ -7808,6 +7854,7 @@ mod tests {
                 pressure_reclaim_secs: 60,
                 oauth_file: false,
                 system_prompt_policy: TuiSystemPromptPolicy::Append,
+                claude_subagent_prompt: AccountPromptPlacement::Off,
                 body_policy: TuiBodyPolicy::default(),
             })
             .is_err()

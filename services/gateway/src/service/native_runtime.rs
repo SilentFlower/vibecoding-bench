@@ -735,6 +735,13 @@ impl Worker {
         }
         if let Some(input) = input {
             frame["input"] = input.clone();
+            // 旧 worker 会忽略未使用的指令元数据，原始输入信封仍使用原来的严格字段集。
+            if let Some(prompt) = frame["input"]
+                .as_object_mut()
+                .and_then(|fields| fields.shift_remove("claude_subagent_prompt"))
+            {
+                frame["claude_subagent_prompt"] = prompt;
+            }
         }
         if let Some(mode) = cache_ttl_rewrite {
             frame["cache_ttl_rewrite"] = json!(mode);

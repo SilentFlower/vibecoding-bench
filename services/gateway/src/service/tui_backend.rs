@@ -440,6 +440,8 @@ fn attach_status(
         value["client_system_prompt_policy"] = json!(account.effective_tui_system_prompt_policy());
         value["tui_system_prompt_policy_available"] =
             json!(bound_runtime.is_some_and(|status| status.system_prompt_policy));
+        value["tui_subagent_prompt_available"] =
+            json!(bound_runtime.is_some_and(|status| status.subagent_prompt));
     } else {
         append_v1_system_prompt(value, account, &state.active);
     }

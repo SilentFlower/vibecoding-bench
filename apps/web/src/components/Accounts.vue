@@ -9,7 +9,7 @@ import ExecutionNodeBadge from './runtime/ExecutionNodeBadge.vue';
 import { tuiV2UnavailableLabel } from './runtime/environmentLabels';
 import PlatformBadge from './PlatformBadge.vue';
 import { nodeApi, type AccountNodeAssignment, type AccountNodeSummary } from './runtime/nodeApi';
-import { api, type ProxyRoute, type Account, type AgyProgressPrompt, type AgyKernelIdentity, type AgyKernelPreset, type AgyKernelView, type RequestBackend, type OAuthExchangeResult, type UsageWindow, type RuntimeEnvironmentSummary, type OverallWorkStatus } from '../api';
+import { api, type ProxyRoute, type Account, type AccountPromptPlacement, type AgyProgressPrompt, type AgyKernelIdentity, type AgyKernelPreset, type AgyKernelView, type RequestBackend, type OAuthExchangeResult, type UsageWindow, type RuntimeEnvironmentSummary, type OverallWorkStatus } from '../api';
 import AgyAccountUsage from './AgyAccountUsage.vue';
 import UsageWindowStats from './UsageWindowStats.vue';
 import SchedulingDetails from './SchedulingDetails.vue';
@@ -360,6 +360,7 @@ const form = ref({
   platform: 'claude_code',
   agy_system_prompt_homoglyph_enabled: false,
   agy_progress_prompt: 'off' as AgyProgressPrompt,
+  claude_subagent_prompt: 'off' as AccountPromptPlacement,
   client_system_prompt_policy: 'replace',
   agy_gif_frames_enabled: false,
   agy_disable_safety_filtering: false,
@@ -399,6 +400,7 @@ function selectAccountPlatform(value:string): void {
   form.value.setup_token=''; form.value.access_token=''; form.value.refresh_token=''; form.value.expires_at='';
   form.value.agy_system_prompt_homoglyph_enabled=false;
   form.value.agy_progress_prompt='off';
+  form.value.claude_subagent_prompt='off';
   form.value.client_system_prompt_policy=value==='antigravity'?'independent':'replace';
   form.value.agy_gif_frames_enabled=false;
   form.value.agy_disable_safety_filtering=false;
@@ -653,6 +655,7 @@ function openCreate() {
     platform: 'claude_code',
     agy_system_prompt_homoglyph_enabled: false,
     agy_progress_prompt: 'off',
+    claude_subagent_prompt: 'off',
     client_system_prompt_policy: 'replace',
     agy_gif_frames_enabled: false,
     agy_disable_safety_filtering: false,
@@ -706,6 +709,7 @@ function openEdit(a: Account) {
     platform: a.platform ?? 'claude_code',
     agy_system_prompt_homoglyph_enabled: a.agy_system_prompt_homoglyph_enabled ?? false,
     agy_progress_prompt: a.agy_progress_prompt ?? 'off',
+    claude_subagent_prompt: a.claude_subagent_prompt ?? 'off',
     client_system_prompt_policy: a.client_system_prompt_policy
       ?? (a.platform === 'antigravity' ? (a.agy_system_prompt_as_user_reminder ? 'user_reminder' : 'independent')
         : a.request_backend === 'tui_v2' ? 'append' : 'replace'),
@@ -759,7 +763,7 @@ const backendOptions = computed(() => {
 });
 
 const systemPromptBackend = computed(() => editing.value?.request_backend ?? form.value.request_backend);
-const agyProgressPromptPositions = [
+const accountPromptPositions = [
   {value: 'system', label: '追加到系统提示词'},
   {value: 'user_reminder', label: '追加到用户提醒'},
 ];
@@ -767,6 +771,11 @@ const agyProgressPromptPositions = [
 /** 保存表单选中的进度提示位置。@param value 选中的位置。@return 无。 */
 function selectAgyProgressPromptPosition(value: string): void {
   if (value === 'system' || value === 'user_reminder') form.value.agy_progress_prompt = value;
+}
+
+/** 保存选中的子代理提示位置。@param value 选中的位置。@return 无。 */
+function selectClaudeSubagentPromptPosition(value: string): void {
+  if (value === 'system' || value === 'user_reminder') form.value.claude_subagent_prompt = value;
 }
 
 const ignoreSystemPromptOption = { value: 'ignore', label: '忽略客户端系统提示词' };
@@ -796,6 +805,12 @@ async function reloadBackend(keepDraft = backendSaveIssue.value !== null): Promi
         form.value.agy_progress_prompt = fresh.agy_progress_prompt;
       }
       editBaseline.value.agy_progress_prompt = fresh.agy_progress_prompt;
+    }
+    if (fresh.claude_subagent_prompt !== undefined) {
+      if (form.value.claude_subagent_prompt === editBaseline.value.claude_subagent_prompt) {
+        form.value.claude_subagent_prompt = fresh.claude_subagent_prompt;
+      }
+      editBaseline.value.claude_subagent_prompt = fresh.claude_subagent_prompt;
     }
     if (fresh.client_system_prompt_policy !== undefined) {
       if (fresh.request_backend !== current.request_backend
@@ -1004,6 +1019,7 @@ async function save() {
       };
       payload.client_system_prompt_policy = form.value.client_system_prompt_policy;
       if (isAgyForm.value) payload.agy_progress_prompt = form.value.agy_progress_prompt;
+      else payload.claude_subagent_prompt = form.value.claude_subagent_prompt;
       if (expiresAt) payload.expires_at = Number(expiresAt);
       applyProxyChoice(payload);
       if (isAgyForm.value) for (const key of Object.keys(payload)) if (!agyFormKeys.includes(key)) delete payload[key];
@@ -1601,6 +1617,7 @@ function applyOAuthResult() {
     platform: oauthPlatform.value,
     agy_system_prompt_homoglyph_enabled: false,
     agy_progress_prompt: 'off',
+    claude_subagent_prompt: 'off',
     client_system_prompt_policy: oauthPlatform.value === 'antigravity' ? 'independent' : 'replace',
     agy_gif_frames_enabled: false,
     agy_disable_safety_filtering: false,
@@ -1952,6 +1969,17 @@ async function copyText(text: string) {
           </section>
           <section v-if="!isAgyForm" class="account-form-section"><h3>用量与调度</h3><div class="account-edit-grid three"><NumberInput v-model="numberDrafts.concurrency" label="并发上限" :min="1" required /><NumberInput v-model="numberDrafts.rpm_limit" label="RPM 上限" :min="0" required /><NumberInput v-model="numberDrafts.priority" label="调度优先级" :min="1" required /></div><div class="account-edit-grid"><NumberInput v-model="numberDrafts.five_hour_usage_limit_percent" label="5 小时用量上限（%）" :min="0" :max="100" required /><NumberInput v-model="numberDrafts.seven_day_usage_limit_percent" label="7 天用量上限（%）" :min="0" :max="100" required /></div><p class="form-help">RPM 和用量上限填 0 表示不限。达到任一用量上限后停止分配新消息，窗口重置后恢复。未知用量保持可用，单次或并发请求可能越线。</p></section>
           <section v-if="!isAgyForm" class="account-form-section"><h3>请求与模型</h3>
+            <Checkbox :model-value="form.claude_subagent_prompt !== 'off'"
+              @update:model-value="enabled => form.claude_subagent_prompt = enabled ? 'user_reminder' : 'off'" class="account-check">
+              <strong>减少子代理调用</strong><small>提醒模型优先在当前会话直接完成任务。</small>
+            </Checkbox>
+            <template v-if="form.claude_subagent_prompt !== 'off'">
+              <ChoiceSelect :model-value="form.claude_subagent_prompt" label="子代理提示位置"
+                :options="accountPromptPositions" @update:model-value="selectClaudeSubagentPromptPosition" />
+              <p v-if="systemPromptBackend === 'tui_v2'" class="form-help">
+                {{ editing?.tui_subagent_prompt_available === false ? '等待支持此设置的 V2 运行时就绪。' : 'V2 新会话使用保存后的位置。' }}
+              </p>
+            </template>
             <Checkbox v-model="form.allow_fast_mode" class="account-check"><strong>允许客户端 Fast Mode</strong><small>允许后保留客户端申请，可能增加计费和限流风险。</small></Checkbox><Checkbox v-if="form.auth_type==='oauth'" v-model="form.auto_poll_usage" class="account-check"><strong>自动轮询用量</strong><small>后台定时拉取 OAuth 账号的用量数据。</small></Checkbox></section>
           <section v-if="!isAgyForm" class="account-form-section"><h3>上游 Session 池</h3><Checkbox v-model="form.upstream_session_pool_enabled" class="account-check"><strong>启用 Session 池</strong><small>仅改写发往上游的会话；内部绑定、RPM 与本地缓存仍按真实会话隔离。</small></Checkbox><div class="account-edit-grid three"><NumberInput v-model="numberDrafts.upstream_session_pool_size" label="池容量（0 表示关闭）" :min="0" :max="20" required /><NumberInput v-model="numberDrafts.upstream_session_ttl_minutes" label="活跃 TTL（分钟）" :min="5" :max="1440" required /><ChoiceSelect v-model="form.upstream_session_refresh_policy" label="TTL 刷新策略" :options="[{value:'mapped_request',label:'映射请求刷新'},{value:'owner_only',label:'仅属主刷新'}]" /></div></section>
           <details v-if="!isAgyForm" class="account-auth-fields account-advanced account-form-section" :open="!editing"><summary>认证与高级配置<ChevronRight :size="14" /></summary><p class="form-help">认证通常由任务或工程创建流程提供。凭证留空保持原值；切换认证方式需要填写对应凭证。</p><div class="account-edit-grid"><ChoiceSelect v-model="form.auth_type" label="认证方式" :options="authOptions" /><label v-if="form.auth_type==='setup_token'" class="approved-field"><span>Setup Token</span><Input v-model="form.setup_token" type="password" autocomplete="new-password" :required="!editing" :placeholder="editing ? '留空保持不变' : 'sk-ant-oat01-...'" /></label></div><template v-if="form.auth_type!=='setup_token'"><div class="account-edit-grid"><label class="approved-field"><span>Access Token（选填）</span><Input v-model="form.access_token" type="password" autocomplete="new-password" placeholder="留空保持不变" /></label><label class="approved-field"><span>Refresh Token</span><Input v-model="form.refresh_token" type="password" autocomplete="new-password" :required="!editing" placeholder="留空保持不变" /></label></div><label class="approved-field"><span>过期时间（毫秒时间戳）</span><Input v-model="form.expires_at" inputmode="numeric" placeholder="留空清除到期时间" /></label><p v-if="editing?.expires_at" class="form-help">当前过期时间：{{ formatExpiresAt(editing.expires_at) }}</p><p v-if="editing?.auth_error" class="form-help is-danger">最近认证错误：{{ editing.auth_error }}</p></template><div class="account-edit-grid"><ChoiceSelect :model-value="form.subscription_type" @update:model-value="selectSubscription" label="订阅类型" :options="[{value:'',label:'未设置'},{value:'max',label:'Max'},{value:'ultra',label:'Ultra'},{value:'pro',label:'Pro'},{value:'team',label:'Team'},{value:'enterprise',label:'Enterprise'}]" /><label class="approved-field"><span>官方分级</span><Input v-model="form.rate_limit_tier"  /></label></div><div class="account-edit-grid"><label class="approved-field"><span>Account UUID</span><Input v-model="form.account_uuid"  /></label><label class="approved-field"><span>Organization UUID</span><Input v-model="form.organization_uuid"  /></label></div><p class="form-help">修改订阅类型时清除旧分级，可填写新类型的官方分级。</p><div class="account-form-actions"><Button type="button" size="sm" variant="outline" @click="openOAuthFlow()">重新授权</Button></div></details>
@@ -1971,7 +1999,7 @@ async function copyText(text: string) {
             </Checkbox>
             <template v-if="form.agy_progress_prompt !== 'off'">
               <ChoiceSelect :model-value="form.agy_progress_prompt" label="进度提示位置"
-                :options="agyProgressPromptPositions" @update:model-value="selectAgyProgressPromptPosition" />
+                :options="accountPromptPositions" @update:model-value="selectAgyProgressPromptPosition" />
               <p class="form-help">在支持此设置的内核上，新会话使用保存后的位置。使用原生默认系统词时，选择「追加到用户提醒」应用进度提示。</p>
             </template>
             <Checkbox v-model="form.agy_gif_frames_enabled" class="account-check"><strong>GIF 抽帧兼容</strong><small>开启后每张 GIF 最多抽取 8 帧 PNG。</small></Checkbox>

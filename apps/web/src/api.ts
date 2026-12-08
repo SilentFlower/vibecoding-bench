@@ -74,7 +74,8 @@ export interface OverallWorkStatus {
 export type RequestBackend = 'legacy' | 'native293' | 'tui_v2'
 export type ClientSystemPromptPolicy = 'append' | 'replace' | 'independent' | 'user_reminder' | 'ignore'
 /** AGY 账号的进度提示位置，off 表示关闭。 */
-export type AgyProgressPrompt = 'off' | 'system' | 'user_reminder'
+export type AccountPromptPlacement = 'off' | 'system' | 'user_reminder'
+export type AgyProgressPrompt = AccountPromptPlacement
 
 export interface Account {
   id: number
@@ -82,6 +83,7 @@ export interface Account {
   agy_system_prompt_homoglyph_enabled?: boolean
   agy_system_prompt_as_user_reminder?: boolean
   agy_progress_prompt?: AgyProgressPrompt
+  claude_subagent_prompt?: AccountPromptPlacement
   client_system_prompt_policy?: ClientSystemPromptPolicy
   agy_gif_frames_enabled?: boolean
   agy_disable_safety_filtering?: boolean
@@ -132,6 +134,7 @@ export interface Account {
   tui_cli_version?: "2.1.293" | "2.1.321"
   tui_v2_cli_version?: string | null
   tui_system_prompt_policy_available?: boolean
+  tui_subagent_prompt_available?: boolean
   account_uuid?: string | null
   organization_uuid?: string | null
   subscription_type?: string | null

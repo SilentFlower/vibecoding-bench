@@ -29,7 +29,10 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::error::AppError;
-use crate::model::account::{Account, AccountAuthType, AccountStatus, TuiSystemPromptPolicy};
+use crate::model::account::{
+    Account, AccountAuthType, AccountPromptPlacement, AccountStatus, CLAUDE_SUBAGENT_INSTRUCTION,
+    TuiSystemPromptPolicy,
+};
 use crate::model::api_token::{ApiToken, ApiTokenStatus};
 use crate::model::request_diagnostics::{
     DiagnosticParameters, NATIVE_OBSERVATION_HEADER, NativeRequestObservation, RequestLogMode,
@@ -1981,6 +1984,10 @@ impl GatewayService {
         } else {
             None
         };
+        let main_prompt = messages_request
+            && auxiliary_session_prefix.is_none()
+            && !tui_subagent
+            && !permission_classifier;
         if messages_request
             && !compaction
             && summary_request.is_none()
@@ -2766,6 +2773,11 @@ impl GatewayService {
                     oauth_file: account.auth_type == AccountAuthType::Oauth,
                     body_policy,
                     system_prompt_policy: account.effective_tui_system_prompt_policy(),
+                    claude_subagent_prompt: if main_prompt {
+                        account.claude_subagent_prompt
+                    } else {
+                        AccountPromptPlacement::Off
+                    },
                     signature_repair: Some(repair_session.as_deref().is_some_and(|session| {
                         self.native_signature_repairs.contains(session, &body_map)
                     })),
@@ -3599,6 +3611,7 @@ impl GatewayService {
                         should_bind_session,
                         native_message_cache,
                         &native_disabled_thinking,
+                        main_prompt,
                         &mut native_oauth_retry_used,
                         native_fork.as_ref().map(|(_, turn, _)| turn),
                     )
@@ -4594,6 +4607,7 @@ impl GatewayService {
     /// @param bind_session 首次发送是否建立会话绑定。
     /// @param message_cache 原请求冻结的消息断点策略。
     /// @param disabled_thinking 原请求冻结的顶层thinking兼容配置。
+    /// @param main_prompt 仅主会话生成启用账号子代理提示。
     /// @param oauth_retry_used 本请求是否已实际提交过认证重试。
     /// @param native_fork V1 接手时对应的独立生成登记。
     /// @return 最多一次修复或认证重试后的原生响应。
@@ -4610,6 +4624,7 @@ impl GatewayService {
         bind_session: bool,
         message_cache: MessageCacheControlRewrite,
         disabled_thinking: &DisabledThinkingRewrite,
+        main_prompt: bool,
         oauth_retry_used: &mut bool,
         native_fork: Option<&NativeTurn>,
     ) -> Result<Response, AppError> {
@@ -4632,6 +4647,11 @@ impl GatewayService {
             None
         };
         let sending = cached.as_ref().unwrap_or(body_map);
+        let subagent_prompt = if main_prompt {
+            account.claude_subagent_prompt
+        } else {
+            AccountPromptPlacement::Off
+        };
         let (response, rejected_oauth) = self
             .forward_native_messages_once(
                 account,
@@ -4646,6 +4666,7 @@ impl GatewayService {
                 bind_session,
                 message_cache,
                 disabled_thinking,
+                subagent_prompt,
                 None,
                 native_fork,
             )
@@ -4696,6 +4717,7 @@ impl GatewayService {
                     false,
                     message_cache,
                     disabled_thinking,
+                    subagent_prompt,
                     Some(replay),
                     native_fork,
                 ),
@@ -4746,6 +4768,7 @@ impl GatewayService {
                 false,
                 message_cache,
                 disabled_thinking,
+                subagent_prompt,
                 None,
                 native_fork,
             ),
@@ -4773,6 +4796,7 @@ impl GatewayService {
     /// @param bind_session 是否提交新会话绑定。
     /// @param message_cache 原请求冻结的消息断点策略。
     /// @param disabled_thinking 原请求冻结的顶层thinking兼容配置。
+    /// @param subagent_prompt 本次账号冻结的子代理提示落点。
     /// @param oauth_retry 已核验可复用的新凭据及首发映射。
     /// @param native_fork 本次独立生成登记。
     /// @return 单次响应及仅供本请求比较的首发认证拒绝快照。
@@ -4790,6 +4814,7 @@ impl GatewayService {
         bind_session: bool,
         message_cache: MessageCacheControlRewrite,
         disabled_thinking: &DisabledThinkingRewrite,
+        subagent_prompt: AccountPromptPlacement,
         mut oauth_retry: Option<NativeOAuthRetry<'_>>,
         native_fork: Option<&NativeTurn>,
     ) -> Result<(Response, Option<RejectedNativeOAuthAttempt>), AppError> {
@@ -4871,7 +4896,7 @@ impl GatewayService {
         .await?
         .inspect_err(|_| diagnostics::error_stage("runtime_prepare"))?;
         let execution_location = transport.execution_location();
-        let supports_native_ignore = await_preparation(scheduling, transport.native_ready())
+        let native_capabilities = await_preparation(scheduling, transport.native_ready())
             .await?
             .inspect_err(|_| diagnostics::error_stage("native_prepare"))?;
         if extract_session_id_from_body(body_map).is_none()
@@ -4897,7 +4922,7 @@ impl GatewayService {
                         &mut native_body,
                         &mut context,
                         client_type,
-                        supports_native_ignore,
+                        native_capabilities.ignore_system_prompt,
                     )?,
                     false,
                 ),
@@ -4909,6 +4934,11 @@ impl GatewayService {
         input["body"] = native_body;
         if apply_native_ignore {
             input["ignore_client_system_prompt"] = JsonValue::Bool(true);
+        }
+        if subagent_prompt != AccountPromptPlacement::Off && native_capabilities.subagent_prompt {
+            input["claude_subagent_prompt"] = serde_json::json!({
+                "position": subagent_prompt, "text": CLAUDE_SUBAGENT_INSTRUCTION,
+            });
         }
         let cache_ttl = if let Some(retry) = oauth_retry.as_ref() {
             retry.first.cache_ttl
@@ -9069,6 +9099,7 @@ mod tests {
             agy_disable_safety_filtering: false,
             agy_system_prompt_as_user_reminder: false,
             agy_progress_prompt: Default::default(),
+            claude_subagent_prompt: Default::default(),
             ignore_client_system_prompt: false,
             native_system_prompt_as_user_reminder: false,
             tui_cli_version: Default::default(),
@@ -10384,6 +10415,7 @@ mod tests {
                     false,
                     MessageCacheControlRewrite::Off,
                     &DisabledThinkingRewrite::off(),
+                    true,
                     &mut false,
                     None,
                 )

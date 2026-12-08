@@ -263,6 +263,8 @@ class AccountSource:
             state["oauth_file_protocol"] = 1
         if direct:
             state['direct_https_protocol'] = 1
+            if getattr(driver, 'subagent_prompt_protocol', None) == 1:
+                state['subagent_prompt_protocol'] = 1
             state['cli_version_selection'] = 1
             for incompatible in ('upstream_session_protocol',
                                  'title_session_mapping_protocol', 'capture_http_protocol'):
@@ -335,6 +337,13 @@ class AccountSource:
             if reservation.get("native_cold_history") is not True or policy not in ("replace", "user_reminder", "ignore"):
                 return
             reservation = {**reservation, "client_system_prompt_policy": policy}
+        if "claude_subagent_prompt" in prepared:
+            prompt = prepared["claude_subagent_prompt"]
+            if (state.get("subagent_prompt_protocol") != 1 or not isinstance(prompt, dict)
+                    or prompt.keys() != {"position", "text"} or prompt["position"] not in ("system", "user_reminder")
+                    or not isinstance(prompt["text"], str) or not prompt["text"].strip()):
+                return
+            reservation = {**reservation, "claude_subagent_prompt": (prompt["position"], prompt["text"])}
         size = prepared["body_len"]
         if type(size) is not int or not 0 < size <= BODY_LIMIT:
             return
@@ -420,6 +429,8 @@ class AccountSource:
                     reply["upstream_session_binding"] = binding
             if "client_system_prompt_policy" in reservation:
                 reply["client_system_prompt_policy"] = reservation["client_system_prompt_policy"]
+            if "claude_subagent_prompt" in reservation:
+                reply["claude_subagent_prompt"] = reservation["claude_subagent_prompt"][0]
             cold = bool(getattr(getattr(handle, "actor", None), "cold_history", None))
             if cold:
                 if reservation.get("native_cold_history") is not True:

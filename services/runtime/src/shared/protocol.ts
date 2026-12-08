@@ -93,6 +93,12 @@ export function decodeWorkerCommand(value: unknown, workerId: string): WorkerCom
   if (value.type === 'request_cancel') return value as unknown as WorkerCommand;
   if (value.type === 'request_input') {
     if (!isObject(value.input) || value.input.schema_version !== 1 || value.input.request_id !== value.request_id) throw new BridgeError('runtime_protocol', '原始输入与请求归属不匹配', 502);
+    const prompt = value.claude_subagent_prompt;
+    if (prompt !== undefined && (!isObject(prompt) ||
+        (prompt.position !== 'system' && prompt.position !== 'user_reminder') ||
+        typeof prompt.text !== 'string' || !prompt.text.trim())) {
+      throw new BridgeError('runtime_protocol', '账号子代理提示词无效', 502);
+    }
     readCacheTtlRewrite(value.cache_ttl_rewrite);
     readRequestCachePolicy(value.message_cache_policy);
     return value as unknown as WorkerCommand;

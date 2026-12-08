@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { HeaderPair, JsonObject, PreparedInput, RuntimePayload } from '../../shared/contracts';
+import type { AccountSubagentPrompt, HeaderPair, JsonObject, PreparedInput, RuntimePayload } from '../../shared/contracts';
 import { BridgeError, isObject, type NativeRejectionReason } from '../../shared/errors';
 import { applyContextManagement, prepareApiSystemMessages } from '../../shared/api-compat';
 import { Redactor } from '../../control/redaction';
@@ -23,6 +23,43 @@ function systemTexts(value: PreparedInput['input']['body']['system']): string[] 
   if (values.some(text => /^\s*x-anthropic-billing-header:/.test(text))) unsupported('首版接收业务 system，不接收已经归因封口的 CC system 前缀');
   // OM 将空段落数组解释为未提供 system；显式空输入使用 CLI --system-prompt '' 的原生表示。
   return values.length ? values : [''];
+}
+
+function userPromptText(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const text = value.trim();
+  return text.length > 0 &&
+    !(text.startsWith('<system-reminder>') && text.endsWith('</system-reminder>')) &&
+    !(text.startsWith('<task-notification>') && text.endsWith('</task-notification>')) &&
+    !text.startsWith('[SYSTEM NOTIFICATION - NOT USER INPUT]');
+}
+
+/** 追加账号提示。@param body 已组装的模型正文。@param prompt 固定提醒及其落点。@return 实际发送正文。 */
+export function applySubagentPrompt(body: JsonObject, prompt: AccountSubagentPrompt): JsonObject {
+  if (prompt.position === 'system') {
+    const original = body.system;
+    const blocks = Array.isArray(original) ? original :
+      typeof original === 'string' ? [{ type: 'text', text: original }] : [];
+    if (blocks.some(block => isObject(block) && block.type === 'text' && block.text === prompt.text)) return body;
+    return { ...body, system: [...blocks, { type: 'text', text: prompt.text }] };
+  }
+  if (!Array.isArray(body.messages)) return body;
+  const reminder = '<system-reminder>\n' + prompt.text + '\n</system-reminder>';
+  for (let index = body.messages.length - 1; index >= 0; index--) {
+    const row = body.messages[index];
+    if (!isObject(row) || row.role !== 'user') continue;
+    const blocks = typeof row.content === 'string' ? [{ type: 'text', text: row.content }] : row.content;
+    if (!Array.isArray(blocks) || !blocks.some(block => isObject(block) &&
+        ((block.type === 'text' && userPromptText(block.text)) || block.type === 'image' || block.type === 'document'))) {
+      continue;
+    }
+    // 工具回执不作为提醒目标，原用户块与缓存标记沿用原顺序。
+    if (blocks.some(block => isObject(block) && block.type === 'text' && block.text === reminder)) return body;
+    const messages = [...body.messages];
+    messages[index] = { ...row, content: [...blocks, { type: 'text', text: reminder }] };
+    return { ...body, messages };
+  }
+  return body;
 }
 
 function subsetMismatch(expected: unknown, actual: unknown, path: string): string | undefined {
@@ -258,9 +295,10 @@ export async function generateNativeRequest(prepared: PreparedInput, bindings: N
  * @param cacheTtlRewrite 前置服务按本次设置冻结的已有缓存TTL覆盖。
  * @param onStage 记录实际失败边界的本地观察器。
  * @param ignoreSystemPrompt 账号选择的系统指令覆盖。
+ * @param subagentPrompt 受信账号附加的子代理提示。
  * @return 作业和流已收口。
  */
-export async function runNativeJob(prepared: PreparedInput, bindings: NativeBindings, signal: AbortSignal, redactor: Redactor, emit: (payload: RuntimePayload) => Promise<void>, cachePolicy: CachePolicy = 'preserve', cacheTtlRewrite: CacheTtlRewrite = 'off', onStage: (stage: NativeErrorStage) => void = () => {}, ignoreSystemPrompt = false): Promise<void> {
+export async function runNativeJob(prepared: PreparedInput, bindings: NativeBindings, signal: AbortSignal, redactor: Redactor, emit: (payload: RuntimePayload) => Promise<void>, cachePolicy: CachePolicy = 'preserve', cacheTtlRewrite: CacheTtlRewrite = 'off', onStage: (stage: NativeErrorStage) => void = () => {}, ignoreSystemPrompt = false, subagentPrompt?: AccountSubagentPrompt): Promise<void> {
   onStage('construction');
   redactor.register(prepared.input);
   redactor.register({ api_key: process.env.ANTHROPIC_API_KEY, token: process.env.CLAUDE_CODE_OAUTH_TOKEN });
@@ -338,7 +376,11 @@ export async function runNativeJob(prepared: PreparedInput, bindings: NativeBind
       const stream = prepared.input.body.stream === true;
       const sendingBody = !native && generated.body.stream !== stream ? { ...generated.body, stream } : generated.body;
       const cache = applyCachePolicy(prepared.input.body, sendingBody, cachePolicy);
-      const finalBody = rewriteCacheTtl(cache.body, cacheTtlRewrite);
+      let finalBody = rewriteCacheTtl(cache.body, cacheTtlRewrite);
+      if (subagentPrompt && prepared.context.requestClass === 'main' && prepared.context.agentKind === 'main') {
+        // 在客户端身份和默认指令组装完成后追加，再由原生传输封口。
+        finalBody = applySubagentPrompt(finalBody, subagentPrompt);
+      }
       // 独立TTL覆盖在选点后执行，诊断应记录本轮新增断点的最终TTL。
       if (cache.decision.action === 'applied' && cacheTtlRewrite !== 'off') cache.decision.ttl = cacheTtlRewrite;
       if (finalBody !== generated.body) init.body = JSON.stringify(finalBody);

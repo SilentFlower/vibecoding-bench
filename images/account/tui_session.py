@@ -3,7 +3,7 @@
 from base64 import b64decode
 from collections import Counter, deque
 from contextlib import ExitStack, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import fcntl
 from functools import partial
 import gzip
@@ -39,7 +39,7 @@ from tui_capacity import (
 from tui_cold_history import (
     ColdHistory, MCP_PREFIX, MCP_SERVER, RESUME_PROMPT, SIGNED_THINKING_TYPES, equivalent_auto_tool_choices, tool_result_has_cache_marker,
     current_cache_markers, direct_input_rejection, native_dialogue, paired_provider_messages, terminal_dialogue, tool_result_has_images,
-    tool_result_has_text_blocks, tool_result_is_empty,
+    tool_result_has_text_blocks, tool_result_is_empty, append_subagent_reminder,
 )
 from tui_direct import DirectModel, DirectRejected, STARTUP_READS, _cli_peer, _frame
 from tui_reconnect import ReceiptCheckpoints, digest
@@ -1949,6 +1949,7 @@ class _Reserved:
             if (receipt_input or input_observation.projected_documents or actor.cold_history.projected_messages
                     or actor.fork_results or current_cache_markers(messages) or any(row["role"] == "system" for row in messages)
                     or messages[-1]["role"] == "assistant"
+                    or kind == "recovered" and actor.cold_history.subagent_reminder()
                     or any(b["type"] == "tool_result" and b.get("is_error") and tool_result_has_images(b)
                            for row in messages for b in _blocks(row))):
                 effective = json.loads(raw)["messages"]
@@ -1958,6 +1959,8 @@ class _Reserved:
         if actor.direct is not None and actor.cold_history is not None:
             if actor.cold_history.system_policy == "ignore" and "messages" in self.direct_options:
                 self.direct_options["messages"] = _without_system_instructions(self.direct_options["messages"])
+            if "messages" in self.direct_options and (reminder := actor.cold_history.subagent_reminder()):
+                self.direct_options["messages"] = append_subagent_reminder(self.direct_options["messages"], reminder)
             self.model_betas = _native_model_betas(self.direct_options, self.model_headers)
             choice = self.direct_options.get("tool_choice", {})
             selected = choice.get("name") if choice.get("type") == "tool" else None
@@ -2158,6 +2161,8 @@ class SessionDriver:
     受管宿主切换默认内核后，首次提交已登记的会话和工具回执仍由原内核驱动处理。
     @param config 受信预留配置。@param launcher 原版账号启动器。
     """
+
+    subagent_prompt_protocol = 1
 
     def __init__(self, config, launcher=None, capacity=None, *, room=None):
         """创建该账号的进程表。@param config 源配置。@param launcher 受信启动器。
@@ -3117,6 +3122,10 @@ class SessionDriver:
             raise InputRejection(direct_input_rejection(messages, native_cc=is_native))
         if cold is None and (direct_options or system_policy != "append" and not is_native and checkpoint is None):
             raise InputRejection("unsupported_parameter")
+        if (cold is not None and agent_hint is None and not side_query and web_search is None
+                and (prompt_policy := reservation.get("claude_subagent_prompt")) is not None):
+            # 模型提示存于输入计划，公开历史和回执摘要继续比较调用方原文。
+            cold = replace(cold, subagent_prompt=prompt_policy)
         if retire_for_recovery is not None:
             # 热续轮会改写空结果和纯文本数组，或移除图片。校验完整回执后沿同一修订恢复。
             with self.lock:

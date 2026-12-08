@@ -379,6 +379,31 @@ native('官方 ' + sourceVersion + ' 的无外网回环链路', () => {
         expect(body).toEqual(before);
       }
       expect(requests.length - count).toBe(13);
+      const hint = 'When the user explicitly asks for subagents, use them as requested.';
+      for (const position of ['system', 'user_reminder'] as const) {
+        const id = 'raw-subagent-prompt-' + position;
+        await worker.send({ type: 'request_input', schema_version: 2, worker_id: workerId, request_id: id,
+          claude_subagent_prompt: { position, text: hint },
+          input: { schema_version: 1, request_id: id, body: marked } });
+        const events = await collect(id);
+        expect(events.at(-1)).toEqual(expect.objectContaining({ type: 'completed', state: 'success' }));
+        const actual = requests.at(-1)!;
+        const system = actual.body.system as { type: string; text: string }[];
+        const rows = actual.body.messages as { role: string; content: unknown }[];
+        const originalRows = marked.messages as typeof rows;
+        if (position === 'system') {
+          expect(system.at(-1)).toEqual({ type: 'text', text: hint });
+          expect(rows).toEqual(originalRows);
+        } else {
+          expect(system.at(-1)?.text).not.toBe(hint);
+          expect(rows.slice(0, -1)).toEqual(originalRows.slice(0, -1));
+          expect(rows.at(-1)?.content).toEqual([{ type: 'text', text: 'u3' },
+            { type: 'text', text: '<system-reminder>\n' + hint + '\n</system-reminder>' }]);
+        }
+        expect(actual.raw.split(hint)).toHaveLength(2);
+        assertCch(actual.raw);
+      }
+      expect(requests.length - count).toBe(15);
       await worker.send({ type: 'worker_shutdown', schema_version: 2, worker_id: workerId });
       expect(await worker.child.exited).toBe(0);
     } finally { await verified.handle.close(); await worker.close(); }

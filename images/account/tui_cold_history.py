@@ -53,6 +53,36 @@ def _blocks(row):
     return [{"type": "text", "text": content}] if isinstance(content, str) else content
 
 
+def _user_prompt_text(value):
+    text = value.strip() if isinstance(value, str) else ""
+    return (bool(text) and not (text.startswith("<system-reminder>") and text.endswith("</system-reminder>"))
+            and not (text.startswith("<task-notification>") and text.endswith("</task-notification>"))
+            and not text.startswith("[SYSTEM NOTIFICATION - NOT USER INPUT]"))
+
+
+def _user_prompt_blocks(blocks):
+    return any(block["type"] in ("image", "document")
+               or (block["type"] == "text" and _user_prompt_text(block.get("text"))) for block in blocks)
+
+
+def append_subagent_reminder(messages, reminder):
+    """追加到最近有输入的用户消息。@param messages 发送副本。@param reminder 已包装的提醒。@return 模型消息。"""
+    for index in range(len(messages) - 1, -1, -1):
+        row = messages[index]
+        if row["role"] != "user":
+            continue
+        blocks = _blocks(row)
+        if not _user_prompt_blocks(blocks):
+            continue
+        block = {"type": "text", "text": reminder}
+        if any(existing["type"] == "text" and existing.get("text") == reminder for existing in blocks):
+            return messages
+        result = list(messages)
+        result[index] = {**row, "content": [*blocks, block]}
+        return result
+    return messages
+
+
 def _plain_text(block):
     return (block.keys() == {"type", "text"} and block["type"] == "text"
             and isinstance(block["text"], str) and bool(block["text"]))
@@ -474,6 +504,7 @@ class ColdHistory:
     native_cc: bool = False
     projected_messages: bool = False
     client_mark_ttls: bool = False
+    subagent_prompt: tuple[str, str] | None = None
 
     @classmethod
     def from_request(cls, body, system_policy="append", *, cache_ttl="off", read_history=None, signed_models=None,
@@ -664,10 +695,20 @@ class ColdHistory:
 
     def system_argument(self):
         """选择原生 CLI 提示词文件选项。@return 参数和文件正文，或缺省值。"""
+        flag = None
         if self.system_policy == "replace" and self.system is not None:
-            return "--system-prompt-file", self.system
-        if self.system_policy == "append" and self.system:
-            return "--append-system-prompt-file", self.system
+            flag = "--system-prompt-file"
+        elif self.system_policy == "append" and self.system:
+            flag = "--append-system-prompt-file"
+        if self.subagent_prompt is not None and self.subagent_prompt[0] == "system":
+            text = self.subagent_prompt[1]
+            return flag or "--append-system-prompt-file", f"{self.system}\n\n{text}" if flag and self.system else text
+        return (flag, self.system) if flag else None
+
+    def subagent_reminder(self):
+        """读取本轮设置的用户提醒。@return 有标签的提示或空。"""
+        if self.subagent_prompt is not None and self.subagent_prompt[0] == "user_reminder":
+            return f"<system-reminder>\n{self.subagent_prompt[1]}\n</system-reminder>"
         return None
 
     def observed_instruction_location(self, native):
@@ -686,9 +727,11 @@ class ColdHistory:
             else:
                 return None
             # 固定 CLI 将追加文件接到原生系统文本末尾，中间使用双换行。
-            suffix = "\n\n" + self.system if self.system_policy == "append" else None
+            system = self.system_argument()
+            instruction = system[1] if system is not None else self.system
+            suffix = "\n\n" + instruction if self.system_policy == "append" else None
             for text in texts:
-                if text == self.system or (suffix and isinstance(text, str) and text.endswith(suffix)):
+                if text == instruction or (suffix and isinstance(text, str) and text.endswith(suffix)):
                     return "system"
             return None
         # 当前单文本可能整体提交到 CLI。历史和分块提交使用独立的提醒块。
@@ -707,9 +750,12 @@ class ColdHistory:
 
     def submitted_prompt(self):
         """取得单文本提交内容。@return 正文，必要时包含用户提醒。"""
+        prompt = self.prompt
         if self._reminder_index() == len(self.history):
-            return f"{self.prompt}\n\n{self._reminder()}"
-        return self.prompt
+            prompt = f"{prompt}\n\n{self._reminder()}"
+        if (reminder := self.subagent_reminder()) and _user_prompt_text(self.prompt):
+            return f"{prompt}\n\n{reminder}"
+        return prompt
 
     def submitted_blocks(self):
         """取得原生用户行的有序内容块。@return 本轮图文，以及适用的用户提醒。"""
@@ -718,6 +764,9 @@ class ColdHistory:
         blocks = list(self.current_blocks)
         if self._reminder_index() == len(self.history):
             blocks.append({"type": "text", "text": self._reminder()})
+        if (reminder := self.subagent_reminder()) and _user_prompt_blocks(blocks):
+            if not any(block["type"] == "text" and block.get("text") == reminder for block in blocks):
+                blocks.append({"type": "text", "text": reminder})
         return blocks
 
     def _comparison_tools(self):

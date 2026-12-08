@@ -170,7 +170,9 @@ export async function startWorker(bindings: NativeBindings): Promise<void> {
             await storage.run(scope, async () => {
               bindings.state.t_(job.context.sessionId, 'resume');
               await runNativeJob(job, bindings, abort.signal, redactor, emit, readRequestCachePolicy(command.type === 'request_input' ? command.message_cache_policy : undefined, cachePolicy),
-                readCacheTtlRewrite(command.type === 'request_input' ? command.cache_ttl_rewrite : undefined), stage => { failureStage = stage; }, ignoreSystemPrompt);
+                readCacheTtlRewrite(command.type === 'request_input' ? command.cache_ttl_rewrite : undefined),
+                stage => { failureStage = stage; }, ignoreSystemPrompt,
+                command.type === 'request_input' ? command.claude_subagent_prompt : undefined);
             });
           } finally { scope.telemetry = false; }
         } catch (error) {
