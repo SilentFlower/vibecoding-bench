@@ -25,6 +25,28 @@ class WorkflowTests(unittest.TestCase):
         """
         return yaml.load((ROOT / '.github/workflows' / filename).read_text(), Loader=yaml.BaseLoader)
 
+    def background_join(self, steps: list, name: str) -> int:
+        """定位后台检查的收口步骤并核对失败语义。
+
+        :param steps: 作业步骤。
+        :param name: 后台检查名。
+        :return: 收口步骤序号。
+        """
+        index = next(i for i, step in enumerate(steps)
+            if f'test "$(cat "$RUNNER_TEMP/{name}.status" 2>/dev/null)" = 0' in step.get('run', ''))
+        start = next(i for i, step in enumerate(steps) if f'> "$RUNNER_TEMP/{name}.log" 2>&1 < /dev/null &' in step.get('run', ''))
+        # 退出码先写临时文件再改名，收口只会读到完整状态；日志无论成败都原样输出。
+        self.assertIn(f'mv "$RUNNER_TEMP/{name}.status.tmp" "$RUNNER_TEMP/{name}.status"', steps[start]['run'])
+        # 后台检查自身总耗时与退出码写入日志，收口时原样输出，供新旧发布逐段对照。
+        self.assertIn(f'"event":"flower2api-background-check","check":"{name}"', steps[start]['run'])
+        self.assertLess(steps[start]['run'].index('flower2api-background-check'), steps[start]['run'].index('.status.tmp"\n'))
+        self.assertIn(f'cat "$RUNNER_TEMP/{name}.log"', steps[index]['run'])
+        for step in (steps[start], steps[index]):
+            self.assertNotIn('continue-on-error', step)
+            self.assertNotIn('if', step)
+        self.assertLess(start, index)
+        return index
+
     def test_build_has_no_publish_permissions_secrets_or_commands(self) -> None:
         """自动或手动构建均无发布步骤及写权限。@return None。"""
         value = self.workflow('v3-build.yml')
@@ -68,9 +90,18 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(job['steps'][verify]['env']['GH_TOKEN'], '${{ github.token }}')
         build_runs = [step.get('run', '') for step in self.workflow('v3-build.yml')['jobs']['build']['steps']]
         self.assertIn(runs[build], build_runs)
-        validation = next(run for run in runs if 'verify_release_tests.py --python' in run)
-        self.assertTrue(any(validation in run for run in build_runs))
-        self.assertIn('verify_database_definitions.py', validation)
+        # 合同单测在后台与缓存准备和构建同时进行，登录 GHCR 前收口；命令与日常构建一致。
+        validation = next(i for i, run in enumerate(runs) if 'verify_release_tests.py --python' in run)
+        for script in ('verify_database_definitions.py', 'verify_release_tests.py --python'):
+            line = next(line.strip() for line in runs[validation].splitlines() if script in line)
+            self.assertTrue(any(line.removesuffix(' || status=$?').removesuffix(' &&') in run for run in build_runs))
+        cache = next(i for i, step in enumerate(job['steps']) if step.get('uses') == './.github/actions/flower2api-build-cache')
+        login = next(i for i, step in enumerate(job['steps']) if step.get('uses', '').startswith('docker/login-action@'))
+        joined = self.background_join(job['steps'], 'release-tests')
+        self.assertLess(validation, cache)
+        self.assertLess(build, joined)
+        self.assertLess(joined, login)
+        self.assertLess(login, verify)
 
     def test_kernel_job_publishes_without_separate_signing_setup(self) -> None:
         """内核作业直接打包，独立于平台签名和镜像发布。@return 无。"""
@@ -105,6 +136,16 @@ class WorkflowTests(unittest.TestCase):
             # 宿主负责私有状态改属，容器身份继续由探针固定为1001。
             command = next(line.strip() for line in steps[verify]['run'].splitlines()
                 if 'verify_agy_images.py' in line)
+            if filename == 'v3-release.yml':
+                # AGY 验收在后台与旧库演练并行，收口在推送之前；后台步骤不携带签名与令牌环境。
+                self.assertTrue(command.endswith(' || status=$?'))
+                command = command.removesuffix(' || status=$?')
+                database = next(i for i, step in enumerate(steps) if 'verify_database_compatibility.py' in step.get('run', ''))
+                joined = self.background_join(steps, 'agy-images')
+                self.assertLess(verify, database)
+                self.assertLess(database, joined)
+                self.assertLess(joined, delivery)
+                self.assertNotIn('env', steps[verify])
             self.assertEqual(command, 'sudo "$RUNNER_TEMP/v3-update-venv/bin/python" '
                 'deploy/flower2api/verify_agy_images.py --manifest releases/v3-local.json')
             self.assertNotIn('continue-on-error', steps[verify])

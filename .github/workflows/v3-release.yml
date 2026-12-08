@@ -54,11 +54,19 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/v3-update-venv"
           "$RUNNER_TEMP/v3-update-venv/bin/pip" install -r services/orchestrator/requirements.txt PyYAML==6.0.3
-      - name: 验证系统更新合同与恢复状态机
+      - name: 后台验证系统更新合同与恢复状态机
         run: |
-          python3 deploy/flower2api/verify_database_definitions.py
-          # 独立测试组并行收口；宿主快照仍由入口以 root 权限验证。
-          python3 deploy/flower2api/verify_release_tests.py --python "$RUNNER_TEMP/v3-update-venv/bin/python"
+          # 与缓存准备和镜像构建同时进行，登录 GHCR 前收口；退出码先写临时文件再改名，收口步骤不会读到半截状态。
+          (
+            status=0
+            # 独立测试组并行收口；宿主快照仍由入口以 root 权限验证。
+            python3 deploy/flower2api/verify_database_definitions.py &&
+              python3 deploy/flower2api/verify_release_tests.py --python "$RUNNER_TEMP/v3-update-venv/bin/python" || status=$?
+            # 后台运行后 GitHub 步骤耗时只剩启动瞬间，自身总耗时与退出码写入日志供逐段对照。
+            printf '{"event":"flower2api-background-check","check":"release-tests","seconds":%s,"exit_code":%s}\n' "$SECONDS" "$status"
+            echo "$status" > "$RUNNER_TEMP/release-tests.status.tmp"
+            mv "$RUNNER_TEMP/release-tests.status.tmp" "$RUNNER_TEMP/release-tests.status"
+          ) > "$RUNNER_TEMP/release-tests.log" 2>&1 < /dev/null &
       - name: 准备共享构建缓存
         id: flower2api-cache
         continue-on-error: true
@@ -72,10 +80,25 @@ jobs:
         uses: ./.github/actions/flower2api-agy-artifact
       - name: 构建两个镜像并生成版本清单
         run: python3 deploy/flower2api/manage.py build --agy-candidate-version 1.5.20 --release ci-${{ github.run_id }}-${{ github.run_attempt }} --manifest releases/v3-local.json
-      - name: 验收镜像内AGY能力
+      - name: 后台验收镜像内AGY能力
         run: |
-          # 合成状态目录须归属容器UID 1001，沿宿主验证权限调用同一虚拟环境。
-          sudo "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_agy_images.py --manifest releases/v3-local.json
+          # 以等待为主，与 CPU 密集的旧库演练同时进行；不携带签名与令牌环境，推送前收口。
+          (
+            status=0
+            # 合成状态目录须归属容器UID 1001，沿宿主验证权限调用同一虚拟环境。
+            sudo "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_agy_images.py --manifest releases/v3-local.json || status=$?
+            # 后台运行后 GitHub 步骤耗时只剩启动瞬间，自身总耗时与退出码写入日志供逐段对照。
+            printf '{"event":"flower2api-background-check","check":"agy-images","seconds":%s,"exit_code":%s}\n' "$SECONDS" "$status"
+            echo "$status" > "$RUNNER_TEMP/agy-images.status.tmp"
+            mv "$RUNNER_TEMP/agy-images.status.tmp" "$RUNNER_TEMP/agy-images.status"
+          ) > "$RUNNER_TEMP/agy-images.log" 2>&1 < /dev/null &
+      - name: 收口系统更新合同与恢复状态机验证
+        run: |
+          # 最长等待 30 分钟；超时或非零退出都原样输出日志，并在推送镜像和签名发布前终止。
+          until [ -f "$RUNNER_TEMP/release-tests.status" ] || [ "$SECONDS" -ge 1800 ]; do sleep 1; done
+          cat "$RUNNER_TEMP/release-tests.log"
+          printf '{"event":"flower2api-background-wait","check":"release-tests","seconds":%s}\n' "$SECONDS"
+          test "$(cat "$RUNNER_TEMP/release-tests.status" 2>/dev/null)" = 0
       - name: 登录 GHCR
         uses: docker/login-action@v4
         with:
@@ -89,6 +112,13 @@ jobs:
         run: |
           sudo --preserve-env=V3_SYSTEM_RELEASE_PRIVATE_KEY,GITHUB_ACTIONS,GH_TOKEN "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_database_compatibility.py --manifest releases/v3-local.json --output releases/database-compatibility.json --workers 4
           sudo chown -- "$(id -u):$(id -g)" releases/database-compatibility.json
+      - name: 收口镜像内AGY能力验收
+        run: |
+          # 最长等待 30 分钟；超时或非零退出都原样输出日志，并在推送镜像和签名发布前终止。
+          until [ -f "$RUNNER_TEMP/agy-images.status" ] || [ "$SECONDS" -ge 1800 ]; do sleep 1; done
+          cat "$RUNNER_TEMP/agy-images.log"
+          printf '{"event":"flower2api-background-wait","check":"agy-images","seconds":%s}\n' "$SECONDS"
+          test "$(cat "$RUNNER_TEMP/agy-images.status" 2>/dev/null)" = 0
       - name: 发布同批镜像并保存交付包
         run: python3 deploy/flower2api/manage.py publish --manifest releases/v3-local.json --output releases/v3.json --bundle releases/v3-images.tar.gz
       - name: 保存发行诊断清单

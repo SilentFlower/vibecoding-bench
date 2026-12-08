@@ -15,6 +15,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import uuid
 import time
 import urllib.error
@@ -513,6 +514,59 @@ def _build_arguments(role: str) -> list[str]:
     return arguments
 
 
+def _run_role_builds(commands: dict[str, list[str]]) -> None:
+    """同时封装各角色镜像，任一失败即终止其余构建并报错。
+
+    :param commands: 角色到完整构建命令的映射。
+    :return: None；每个角色成功时输出耗时事件。
+    """
+    started = time.monotonic()
+    processes, relays = {}, []
+
+    def relay(role: str, stream) -> None:
+        # 两路纯文本进度交错写入同一日志，逐行加角色前缀便于区分。
+        for line in stream:
+            print(f'[{role}] {line}', end='', flush=True)
+
+    failed = None
+    try:
+        for role, arguments in commands.items():
+            processes[role] = subprocess.Popen(arguments, cwd=REPO, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, errors='replace')
+            relays.append(threading.Thread(target=relay, args=(role, processes[role].stdout)))
+            relays[-1].start()
+        pending = dict(processes)
+        while pending and failed is None:
+            for role, process in list(pending.items()):
+                if process.poll() is None:
+                    continue
+                del pending[role]
+                if process.returncode:
+                    failed = role
+                    break
+                print(json.dumps({'event': 'flower2api-build-role', 'role': role,
+                    'seconds': round(time.monotonic() - started, 3)}, ensure_ascii=False), flush=True)
+            if pending and failed is None:
+                time.sleep(0.2)
+    finally:
+        # 失败、启动异常或中断都先停掉仍在运行的构建，再等待日志转发结束，不留后台进程。
+        for process in processes.values():
+            if process.poll() is None:
+                process.terminate()
+        for process in processes.values():
+            try:
+                process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        for thread in relays:
+            thread.join()
+        for process in processes.values():
+            process.stdout.close()
+    if failed is not None:
+        raise subprocess.CalledProcessError(processes[failed].returncode, commands[failed])
+
+
 def _build_source_digests(snapshot: Path) -> tuple[str, str]:
     """在同一次读文件中计算构建身份和项目库复用身份。"""
     source, library = hashlib.sha256(), hashlib.sha256()
@@ -608,11 +662,11 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True,
             print(json.dumps({'event': 'flower2api-build-precompiled',
                 'seconds': round(time.monotonic() - started, 3)}), flush=True)
         images = {}
+        role_commands = {}
         for role in ("control", "account"):
             reference = image_reference(role, release)
             if subprocess.run(["docker", "image", "inspect", reference], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
                 raise ValueError("批次镜像标签已经存在，禁止覆盖")
-            started = time.monotonic()
             role_labels = (['--label', 'vibebench.cli-scratchpad-storage=1']
                 if role == 'control' and (snapshot / 'orchestrator/cli_scratchpad.py').is_file() else [])
             if role == 'control':
@@ -620,15 +674,24 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True,
                 role_labels += ['--label', ORCHESTRATOR_GATEWAY_WAIT_LABEL + '=1']
             else:
                 role_labels = ['--label', KERNEL_LABEL + '=' + json.dumps(paired_kernel, separators=(',', ':'))]
-            command(*build_commands[role], *role_labels, *contexts, "-f", dockerfile, "--target", role,
+            role_commands[role] = [*build_commands[role], *role_labels, *contexts, "-f", dockerfile, "--target", role,
                 "--build-arg", f"V3_RELEASE={release}", "--build-arg", f"V3_PARENT_REV={parent}",
                 "--build-arg", f"V3_GATEWAY_REV={gateway}",
                 "--build-arg", f"V3_AGY_AUTH_SHA256={agy_auth['sha256']}",
                 "--build-arg", f"V3_AGY_NATIVE_CANDIDATE_SHA256={candidate['sha256'] if candidate else ''}",
                 "--build-arg", f"V3_AGY_NATIVE_CANDIDATE_BACKENDS={CANDIDATE_BACKENDS if candidate else ''}",
-                "-t", reference, str(snapshot))
-            print(json.dumps({'event': 'flower2api-build-role', 'role': role,
-                'seconds': round(time.monotonic() - started, 3)}, ensure_ascii=False), flush=True)
+                "-t", reference, str(snapshot)]
+        if build_commands['control'][:2] == ['docker', 'buildx']:
+            # 两个封装只共享只读快照与编译产物，同一 builder 内并发可缩短关键路径；普通 Docker 保持串行。
+            _run_role_builds(role_commands)
+        else:
+            for role, arguments in role_commands.items():
+                started = time.monotonic()
+                command(*arguments)
+                print(json.dumps({'event': 'flower2api-build-role', 'role': role,
+                    'seconds': round(time.monotonic() - started, 3)}, ensure_ascii=False), flush=True)
+        for role in ("control", "account"):
+            reference = image_reference(role, release)
             info = json.loads(command("docker", "image", "inspect", reference, capture=True))[0]
             images[role] = {"reference": reference, "digest": info["Id"],
                 "config_digest": _image_config_digest(reference),

@@ -1,7 +1,8 @@
 """检查真实兼容演练入口的受信来源与镜像身份边界。"""
 import unittest
 from concurrent.futures import CancelledError
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr
+import io
 import json
 import os
 from pathlib import Path
@@ -62,21 +63,25 @@ class CompatibilitySourceTests(unittest.TestCase):
 class CompatibilityConcurrencyTests(unittest.TestCase):
     """通过真实线程调度核验并发、结果顺序和失败收口。"""
 
-    def run_verification(self, root: Path, worker, *, workers: int | None = None) -> dict:
+    def run_verification(self, root: Path, worker, *, workers: int | None = None,
+            sources: list | None = None, contracts: dict | None = None) -> dict:
         """隔离外部来源和Docker操作，运行真实协调逻辑。
 
         :param root: 合成工作目录。
         :param worker: 模拟单来源演练，实际执行于工作线程。
         :param workers: 待验证并发数。
+        :param sources: 合成受信历史，默认八个不带合同的来源。
+        :param contracts: 合成候选数据合同，默认空。
         :return: 完整协调结果。
         """
         manifest = root / 'build.json'
         manifest.write_text(json.dumps({'parent_revision': 'synthetic', 'images': {
             role: {'reference': role, 'config_digest': role} for role in ('control', 'account')}}))
-        sources = [({'release': str(index)}, b'synthetic') for index in range(8)]
+        if sources is None:
+            sources = [({'release': str(index)}, b'synthetic') for index in range(8)]
         with ExitStack() as stack:
             for name, value in (('image_identity', 'candidate'), ('migration_registries', {}),
-                    ('data_contracts', {}), ('_sources', sources)):
+                    ('data_contracts', contracts or {}), ('_sources', sources)):
                 stack.enter_context(patch.object(verifier, name, return_value=value))
             stack.enter_context(patch.object(verifier, '_verify_source', side_effect=worker))
             options = {} if workers is None else {'workers': workers}
@@ -278,6 +283,77 @@ class CompatibilityConcurrencyTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     verifier.verify(Path('/synthetic/missing'), '', Path('/synthetic/proof'), workers=workers)
                 identity.assert_not_called()
+
+
+class CompatibilitySourcePolicyTests(unittest.TestCase):
+    """核验按数据合同是否变化选择4个或8个演练来源。"""
+
+    run_verification = CompatibilityConcurrencyTests.run_verification
+
+    @staticmethod
+    def history(latest: dict | None) -> list:
+        """构造按新到旧排列的八个合成历史来源。
+
+        :param latest: 最新发行的两库合同；None 表示清单缺少合同字段。
+        :return: 与 `_sources` 返回形态一致的来源列表。
+        """
+        sources = [({'release': str(index), 'data_compatibility': {name: {'contract': 'old-' + name}
+            for name in ('bench', 'gateway')}}, b'synthetic') for index in range(8)]
+        if latest is None:
+            del sources[0][0]['data_compatibility']
+        else:
+            sources[0][0]['data_compatibility'] = {name: {'contract': value} for name, value in latest.items()}
+        return sources
+
+    def run_policy(self, latest: dict | None, contracts: dict) -> tuple[list, dict, dict]:
+        """运行真实协调逻辑并捕获完成事件。
+
+        :param latest: 最新发行的两库合同。
+        :param contracts: 候选两库合同。
+        :return: 实际演练来源、证据结果与完成事件。
+        """
+        visited = []
+        lock = Lock()
+
+        def worker(release, *arguments):
+            """记录实际演练来源。"""
+            with lock:
+                visited.append(release['release'])
+            return {'release': release['release']}, 0.01
+
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as folder, redirect_stderr(output):
+            result = self.run_verification(Path(folder), worker, workers=4,
+                sources=self.history(latest), contracts=contracts)
+        events = [json.loads(line) for line in output.getvalue().splitlines()]
+        complete = next(event for event in events if event['event'] == 'flower2api-database-complete')
+        return sorted(visited, key=int), result, complete
+
+    def test_unchanged_contracts_verify_latest_four(self) -> None:
+        """两库合同与最新发行一致时只演练最近4个，证据与事件同步记录。:return: None。"""
+        contracts = {'bench': 'same-bench', 'gateway': 'same-gateway'}
+        visited, result, complete = self.run_policy(contracts, contracts)
+        self.assertEqual(visited, ['0', '1', '2', '3'])
+        self.assertEqual([source['release'] for source in result['sources']], ['0', '1', '2', '3'])
+        self.assertEqual(set(result), {'schema_version', 'revision', 'images', 'target_contracts', 'sources'})
+        self.assertEqual((complete['source_policy'], complete['sources']), ('contracts_unchanged', 4))
+
+    def test_any_changed_or_missing_contract_verifies_all_eight(self) -> None:
+        """任一库合同变化或最新发行缺少合同时全量演练8个。:return: None。"""
+        contracts = {'bench': 'same-bench', 'gateway': 'same-gateway'}
+        for latest in ({'bench': 'same-bench', 'gateway': 'old-gateway'},
+                {'bench': 'old-bench', 'gateway': 'same-gateway'}, None):
+            with self.subTest(latest=latest):
+                visited, result, complete = self.run_policy(latest, contracts)
+                self.assertEqual(visited, list(map(str, range(8))))
+                self.assertEqual(len(result['sources']), 8)
+                self.assertEqual((complete['source_policy'], complete['sources']), ('full', 8))
+
+    def test_fewer_unchanged_history_keeps_available_sources(self) -> None:
+        """受信历史不足4个时合同一致也只演练实际存在的来源。:return: None。"""
+        contracts = {'bench': 'same-bench', 'gateway': 'same-gateway'}
+        sources = self.history(contracts)[:2]
+        self.assertEqual(verifier._select_sources(sources, contracts), (sources, 'contracts_unchanged'))
 
 
 if __name__ == '__main__':

@@ -25,6 +25,9 @@ from system_update_database import create_snapshot, restore_snapshot
 from verification_resources import VerificationResources
 
 
+# 两库数据合同与最新已签名发行一致时的演练来源数，变化时演练受信目录最近全部8个。
+UNCHANGED_SOURCES = 4
+
 BENCH_PROBE = '''
 import main
 main.init_db()
@@ -195,6 +198,23 @@ def _sources(public_key: str, history_root: Path | None) -> list[tuple[dict, byt
     return sources
 
 
+def _select_sources(sources: list[tuple[dict, bytes]], contracts: dict) -> tuple[list[tuple[dict, bytes]], str]:
+    """按两库数据合同是否变化选择实际演练来源。
+
+    合同与最新已签名发行一致时只演练最近4个；发行清单的回退兼容集合只取实际来源合同，
+    5～8个版本前且合同不同的实例需先升级到合同变化的那一版（该版必然全量演练）。
+
+    :param sources: 受信目录按新到旧排列的已验签历史发行。
+    :param contracts: 候选源码的两库数据合同。
+    :return: 实际演练来源与覆盖策略（contracts_unchanged 或 full）。
+    """
+    latest = sources[0][0].get('data_compatibility', {})
+    # 任一合同缺失或不一致都退回全量，宁可多演练也不缩小覆盖面。
+    unchanged = all(contracts.get(name) is not None and latest.get(name, {}).get('contract') == contracts[name]
+        for name in ('bench', 'gateway'))
+    return (sources[:UNCHANGED_SOURCES], 'contracts_unchanged') if unchanged else (sources, 'full')
+
+
 def _source_identity(release: dict, raw: bytes) -> dict:
     """绑定实际旧版本清单和数据合同。@param release 已验签发行。@param raw 原始清单。@return 兼容证据的来源字段。"""
     return {'release': release['release'], 'manifest_sha256': hashlib.sha256(raw).hexdigest(),
@@ -296,7 +316,7 @@ def verify(manifest: Path, public_key: str, output: Path, *, history_root: Path 
         raise ValueError('正式迁移证据需要干净同批生产镜像')
     control = build['images']['control']
     contracts = data_contracts(REPO)
-    sources = _sources(public_key, history_root)
+    sources, policy = _select_sources(_sources(public_key, history_root), contracts)
     candidate = image_identity(control['reference'], control['config_digest'], control.get('registry_digest', control.get('digest')))
     registries = migration_registries(REPO)
     proofs = [None] * len(sources)
@@ -337,8 +357,9 @@ def verify(manifest: Path, public_key: str, output: Path, *, history_root: Path 
         'target_contracts': contracts, 'sources': proofs}
     output.parent.mkdir(parents=True, exist_ok=True)
     atomic_json(output, result)
+    # 覆盖策略只进完成事件：证据文件字段由已部署实例严格校验，新增字段会让旧实例拒绝本发行。
     print(json.dumps({'event': 'flower2api-database-complete', 'workers': workers, 'sources': len(proofs),
-        'seconds': round(time.monotonic() - started, 3)}, ensure_ascii=False), file=sys.stderr, flush=True)
+        'source_policy': policy, 'seconds': round(time.monotonic() - started, 3)}, ensure_ascii=False), file=sys.stderr, flush=True)
     return result
 
 

@@ -8,18 +8,18 @@ runs:
       uses: docker/setup-buildx-action@v4
       with:
         driver: docker-container
-    - name: 生成兼容配方和源码缓存键
+    - name: 生成兼容配方和依赖缓存键
       id: config
       shell: bash
       env:
         DEPENDENCIES: ${{ hashFiles('services/gateway/Cargo.toml', 'services/gateway/Cargo.lock', 'services/gateway/vendor/**', 'services/gateway/craftls/**') }}
         LEGACY_DEPENDENCIES: ${{ hashFiles('images/v3/Dockerfile', 'services/gateway/Cargo.toml', 'services/gateway/Cargo.lock', 'services/gateway/vendor/**', 'services/gateway/craftls/**') }}
-        SOURCES: ${{ hashFiles('services/gateway/src/**', 'apps/web/**') }}
         CACHE_PLATFORM: ${{ runner.os }}-${{ runner.arch }}
         CACHE_WRITE: ${{ github.repository == 'SilentFlower/vibecoding-bench' && (github.ref == 'refs/heads/v3' || github.ref == 'refs/heads/flower2api') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
       run: |
         BACKEND_RECIPE=$(python3 deploy/flower2api/build_cache_key.py images/v3/Dockerfile)
-        printf 'key=flower2api-cargo-v2-%s-%s-%s-%s\n' "$CACHE_PLATFORM" "$BACKEND_RECIPE" "$DEPENDENCIES" "$SOURCES" >> "$GITHUB_OUTPUT"
+        # Release 构建中网关源码一变就整体重编，按源码区分的条目从不复用；键只随配方与依赖变化，命中时跳过提取与重存。
+        printf 'key=flower2api-cargo-v2-%s-%s-%s\n' "$CACHE_PLATFORM" "$BACKEND_RECIPE" "$DEPENDENCIES" >> "$GITHUB_OUTPUT"
         # 过渡时仅回读同一完整旧配方，后续恢复前缀限定 Rust 配方与依赖。
         {
           printf 'prefix<<FLOWER_CACHE_PREFIX\n'

@@ -19,14 +19,14 @@
 3. 手动运行 `v3-release.yml`，选择 v3 或 flower2api 并勾选 `publish`。流程联合构建两类镜像，在合成旧库上执行真实候选迁移、重复执行、新旧程序读写和快照恢复演练。证据通过后发布 `system-ci-<run_id>-<attempt>`。v2 发行附件包括 `system-release.json`、`system-release.sig`、`v3.json`、联合镜像包、`database-migrations.json` 和 `database-compatibility.json`。完整附件发布后，CI 原子推进 `updates/v3-migrations` 分支的签名目录。
 4. 保持发行附件与批次不可覆盖。目录有效期为三十天。发布前必须配置有效 Ed25519 签名 secret，流程在构建前核验。
 
-v1 的 `updates/v3` 保持原发行格式并续签三十天有效期。新通道首发承接旧发行引用。发行证据覆盖受支持的最近八个来源，来源清单摘要、实际镜像配置摘要和目标迁移合同一起绑定到签名发行。真实演练失败会阻断签名发布。
+v1 的 `updates/v3` 保持原发行格式并续签三十天有效期。新通道首发承接旧发行引用。发行证据按数据合同覆盖受支持的最近四个或八个来源，来源清单摘要、实际镜像配置摘要和目标迁移合同一起绑定到签名发行。真实演练失败会阻断签名发布。
 
 两库合同来自固定迁移登记。普通查询、日志及页面修改保持合同稳定。登记字段为 `id/version/predecessor/checksum/engine/kind/rollback_mode`，当前初始版本为 1。已发布迁移定义及校验和保持不可变。新增建表、补列、索引和回填应增加顺序迁移及固定执行实现，并经 CI 兼容演练。`verify_database_definitions.py` 检查数据库定义所有权和登记摘要。未知及破坏性迁移沿专项维护处理。
 
 ## 构建与手动发布
 
 1. 日常提交到 v3/flower2api，或创建目标为这些分支的 PR，运行 `v3-build.yml` 的数据库定义与发行合同测试。手动运行同一入口时，继续准备制品、构建两个镜像并验收，保存 `v3-build-<run_id>-<attempt>` 清单 artifact。手动构建用于提前发现镜像问题。
-2. 准备正式发行时更新 `deploy/flower2api/platform-release.json`，修复递增补丁，功能递增次版本。手动运行 `v3-release.yml`，通过分支选择器选择 v3 或 flower2api，并勾选 `publish`。发布端先检查来源和签名配置，再执行一次完整代码检查、双镜像构建、镜像验收和最近八来源数据库升级/回退演练，随后发布与签名。手动构建后再发版会分别执行完整验证，Docker/Cargo 缓存继续复用。
+2. 准备正式发行时更新 `deploy/flower2api/platform-release.json`，修复递增补丁，功能递增次版本。手动运行 `v3-release.yml`，通过分支选择器选择 v3 或 flower2api，并勾选 `publish`。发布端先检查来源和签名配置，再执行一次完整代码检查、双镜像构建、镜像验收和最近四或八来源（按数据合同分级）数据库升级/回退演练，随后发布与签名。手动构建后再发版会分别执行完整验证，Docker/Cargo 缓存继续复用。
 3. 命令行等价入口：
 
    ```bash
@@ -83,7 +83,7 @@ python3 -B deploy/flower2api/agy_artifact.py prepare-registration --directory "$
 
 ### 构建缓存与兼容演练提速
 
-手动构建与正式发布共用 `.github/actions/flower2api-build-cache`。Docker 层缓存按平台和编译产物、control、account 三个构建目标分开保存。Cargo 的 registry、git 和 target 挂载通过独立缓存恢复。缓存键包含平台、依赖配方和源码指纹，恢复前缀限定同一依赖配方。可信目标分支的手动构建与正式发布按原缓存配置保存。
+手动构建与正式发布共用 `.github/actions/flower2api-build-cache`。Docker 层缓存按平台和编译产物、control、account 三个构建目标分开保存。Cargo 的 registry、git 和 target 挂载通过独立缓存恢复。缓存键只包含平台、Rust 配方和依赖指纹。只改网关或前端源码时精确命中，job 结束时不再提取和重存 Cargo 挂载。恢复前缀限定同一依赖配方。可信目标分支的手动构建与正式发布按原缓存配置保存。
 
 缓存准备失败时，工作流记录告警并沿普通 Docker 构建执行。未命中时完整构建。层缓存导入和导出各限两分钟，导出错误单独告警；实际编译、迁移或发布失败继续阻断流程。
 
@@ -97,11 +97,15 @@ python3 -B deploy/flower2api/agy_artifact.py prepare-registration --directory "$
 
 builder 和 scope 仅接受最长 64 字符的字母、数字、下划线、点和连字符名称，首字符须为字母或数字。GHA 鉴权由当前 job 的 runtime 环境提供。缺少缓存 runtime 环境时使用本地 builder 缓存。
 
-`manage.py build` 默认预构建。它从同一源码快照导出 Vue、网关和发送器产物，两类镜像使用这次导出的产物封装。手动构建和正式发布使用同一默认路径。需要回退或做对照时，使用 `manage.py build --no-prebuilt`。冷暖缓存对照使用两个新建的 Buildx builder，每个 builder 连续跑两次，四次使用不同的 `--release` 和 `--manifest`，保持同一提交及制品，关闭共享 GHA 层缓存。对比 `flower2api-build-complete` 的总耗时、源码版本和源码摘要。预构建路径另用 `flower2api-build-precompiled` 标记编译耗时。
+`manage.py build` 默认预构建。它从同一源码快照导出 Vue、网关和发送器产物，两类镜像使用这次导出的产物封装。手动构建和正式发布使用同一默认路径。需要回退或做对照时，使用 `manage.py build --no-prebuilt`。冷暖缓存对照使用两个新建的 Buildx builder，每个 builder 连续跑两次，四次使用不同的 `--release` 和 `--manifest`，保持同一提交及制品，关闭共享 GHA 层缓存。对比 `flower2api-build-complete` 的总耗时、源码版本和源码摘要。预构建路径另用 `flower2api-build-precompiled` 标记编译耗时。使用 Buildx 时，control 与 account 在编译产物导出后并发封装，日志行带 `[control]`／`[account]` 前缀；任一失败会终止另一方并报错，普通 `docker build` 保持串行。Rust 1.96 官方镜像默认使用自带 rust-lld 链接，无需另配链接器。
+
+正式发布在同一个 4 核 job 内并发：合同单测在准备验证工具后转入后台，与缓存准备和构建同时进行，登录 GHCR 前收口；AGY 镜像验收在构建后转入后台，与旧库演练同时进行，推送前收口。后台日志在收口步骤原样输出，任一失败或等待超过 30 分钟都在推送镜像和签名发布之前终止。
 
 历史双库演练支持 `--workers 1|2|4`，默认串行，正式发布显式使用 `--workers 4`。每路分别拥有独立容器、临时目录、数据库和操作 ID，每个来源保留升级、两次迁移、新旧程序读写及快照恢复。单容器继续限制 768 MiB 内存和 128 个进程，沿用无网络、只读和最小权限参数。任一来源失败后停止排队项，等待已启动项收口，再传播带来源标记的错误。全部成功后按原来源顺序写入证据。
 
-性能日志使用 `flower2api-build-role`、`flower2api-database-source` 和 `flower2api-database-complete` 事件；兼容证据格式保持原合同。新增 `flower2api-database-resources` 记录 Linux 主机范围的 CPU 峰值、内存可用量最低值、内存使用峰值及相对起点增量、OOM 计数增量、CPU 数和采样有效性。`scope=host` 包含 Docker 与其它进程，不能将其等同于演练进程独占资源。读取不可用时输出 `available=false`，未知值使用 null；统计仅进入性能日志，原演练错误继续传播。
+正式发布按数据合同分级：两库合同与最新已签名发行一致时只演练最近 4 个历史发行，任一库变化或无法比对时演练最近 8 个。合同不变的发行不覆盖 5～8 个版本前且合同不同的实例直接升级。这类实例在更新页显示不可直接安装，先升级到合同变化的那一版（该版必然演练 8 个），再继续升级。
+
+性能日志使用 `flower2api-build-role`、`flower2api-database-source`、`flower2api-database-complete`（含 `source_policy`）、`flower2api-background-check`（后台检查自身耗时）和 `flower2api-background-wait`（收口等待）事件；兼容证据格式保持原合同，覆盖策略不写入证据文件。新增 `flower2api-database-resources` 记录 Linux 主机范围的 CPU 峰值、内存可用量最低值、内存使用峰值及相对起点增量、OOM 计数增量、CPU 数和采样有效性。`scope=host` 包含 Docker 与其它进程，不能将其等同于演练进程独占资源。读取不可用时输出 `available=false`，未知值使用 null；统计仅进入性能日志，原演练错误继续传播。
 
 测量需要分别记录缓存准备／保存、构建和演练耗时，并标明本地或 GitHub CI 条件。两路／四路对照使用同一候选及同一历史集合；合成八条历史必须注明真实镜像构成。正式 GitHub runner 的资源和实际八版本耗时由后续正式发行独立核对。临时恢复可使用 `--workers 1` 或 `--workers 2`；关闭新增缓存环境项可恢复普通 Docker 入口。
 

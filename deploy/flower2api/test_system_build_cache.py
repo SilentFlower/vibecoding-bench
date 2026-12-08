@@ -1,9 +1,14 @@
 """验证可选缓存驱动与实际工作流的信任、隔离和回退合同。"""
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
 import re
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 
@@ -146,9 +151,11 @@ class BuildCacheTests(unittest.TestCase):
         self.assertIn('build_cache_key.py images/v3/Dockerfile', configuration)
         self.assertIn('flower2api-cargo-v2-', configuration)
         self.assertIn('flower2api-cargo-v1-', configuration)
-        for path in ('services/gateway/src/**', 'apps/web/**'):
-            self.assertIn(path, config['SOURCES'])
-        self.assertNotIn('platform-release.json', config['SOURCES'])
+        # 源码改动不再生成新键：依赖不变时精确命中，跳过 job 结束时的提取与重存。
+        self.assertNotIn('SOURCES', config)
+        key = next(line.strip() for line in configuration.splitlines() if 'key=flower2api-cargo-v2-' in line)
+        self.assertTrue(key.endswith('"$BACKEND_RECIPE" "$DEPENDENCIES" >> "$GITHUB_OUTPUT"'))
+        self.assertIn("steps.cargo.outputs.cache-hit == 'true'", dance['with']['skip-extraction'])
 
     def test_only_cache_preparation_is_optional_in_both_workflows(self) -> None:
         """缓存准备可回退，实际构建与全部来源的演练错误阻断流程。@return None。"""
@@ -163,6 +170,63 @@ class BuildCacheTests(unittest.TestCase):
             if filename == 'v3-release.yml':
                 verify = next(step for step in steps if 'verify_database_compatibility.py --manifest' in step.get('run', ''))
                 self.assertIn('--workers 4', verify['run'])
+
+
+# 合成构建：落标记后等待两个角色都已启动，串行执行会在期限内失败。
+BARRIER_BUILD = '''
+import pathlib, sys, time
+root = pathlib.Path(sys.argv[1])
+(root / sys.argv[2]).touch()
+deadline = time.monotonic() + 10
+while not all((root / name).exists() for name in ('control', 'account')):
+    if time.monotonic() > deadline:
+        sys.exit(3)
+    time.sleep(0.05)
+print('built', sys.argv[2])
+'''
+# 合成慢构建：只有未被终止才会写出完成标记。
+SLOW_BUILD = 'import pathlib, sys, time\ntime.sleep(60)\npathlib.Path(sys.argv[1]).touch()'
+
+
+class RoleBuildConcurrencyTests(unittest.TestCase):
+    """用真实子进程核验两个角色并发封装与失败收口。"""
+
+    def test_roles_start_together_and_report_each_completion(self) -> None:
+        """两个角色同时运行才能通过共享屏障，日志带角色前缀并各自输出耗时事件。:return: None。"""
+        output = io.StringIO()
+        with TemporaryDirectory() as folder, redirect_stdout(output):
+            manage._run_role_builds({role: [sys.executable, '-c', BARRIER_BUILD, folder, role]
+                for role in ('control', 'account')})
+        lines = output.getvalue().splitlines()
+        self.assertIn('[control] built control', lines)
+        self.assertIn('[account] built account', lines)
+        events = [json.loads(line) for line in lines if line.startswith('{')]
+        self.assertEqual({event['role'] for event in events if event['event'] == 'flower2api-build-role'},
+            {'control', 'account'})
+
+    def test_failure_terminates_other_role_and_keeps_exit_code(self) -> None:
+        """一个角色失败时立即终止仍在构建的另一方，并以失败角色的退出码报错。:return: None。"""
+        with TemporaryDirectory() as folder:
+            marker = Path(folder) / 'control-finished'
+            commands = {'control': [sys.executable, '-c', SLOW_BUILD, str(marker)],
+                'account': [sys.executable, '-c', 'import sys\nsys.exit(7)']}
+            started = time.monotonic()
+            with redirect_stdout(io.StringIO()), self.assertRaises(subprocess.CalledProcessError) as caught:
+                manage._run_role_builds(commands)
+            self.assertLess(time.monotonic() - started, 30)
+            self.assertEqual((caught.exception.returncode, caught.exception.cmd), (7, commands['account']))
+            self.assertFalse(marker.exists())
+
+    def test_spawn_failure_stops_started_role(self) -> None:
+        """后一个角色无法启动时先停掉已启动的构建再传播原异常。:return: None。"""
+        with TemporaryDirectory() as folder:
+            marker = Path(folder) / 'control-finished'
+            started = time.monotonic()
+            with redirect_stdout(io.StringIO()), self.assertRaises(OSError):
+                manage._run_role_builds({'control': [sys.executable, '-c', SLOW_BUILD, str(marker)],
+                    'account': [str(Path(folder) / 'missing-builder')]})
+            self.assertLess(time.monotonic() - started, 30)
+            self.assertFalse(marker.exists())
 
 
 if __name__ == '__main__':
