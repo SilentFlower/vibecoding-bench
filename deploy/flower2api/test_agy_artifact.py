@@ -1250,15 +1250,200 @@ with TemporaryDirectory() as folder:
             listed.touch()
 
     new.advance = advance
-    actor = SimpleNamespace(terminal=old, home=home, work=home, model='fixture',
+    actor = SimpleNamespace(terminal=old, home=home, work=home, model='fixture', compact='800K',
                             caller=SimpleNamespace(folder=home, listed=lambda _: listed.is_file()),
                             _seed_adopted=lambda path: path == home / 'cli-fixture.log')
     with (patch.object(interactive.tui_native_history, 'seed', return_value=('session', 10)),
-          patch.object(interactive, 'Terminal', return_value=new),
+          patch.object(interactive, 'Terminal', return_value=new) as terminal,
           patch.object(interactive, '_log_cursor', return_value=(home / 'cli-fixture.log',))):
         assert interactive.Conversation._resume_seed(actor, None, '', [], 123, None) is new
     assert stages == [123, 123] and listed.is_file()
     old.close.assert_called_once()
+    # 冷导入换用的二次进程沿用同一账号阈值。
+    assert terminal.call_args.args[-1] == '800K'
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
+                        str(artifact.REPO / 'services/orchestrator')], check=True)
+
+    def test_tui_auto_compact_override_starts_process_and_restarts_idle_session(self) -> None:
+        """阈值写入原厂进程环境；改值后下一轮换进程接续，待回填工具批次仍由原进程完成。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from uuid import UUID
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import auto_compact, interactive
+from agy_runtime import tui_supervisor as supervisor
+from agy_runtime.contract import InputError
+
+for value in ('700000', '800K', '0.5M', '1%', '90%', '100%'):
+    assert auto_compact.normalize(value) == value
+assert auto_compact.normalize(None) == ''
+for value in ('', '0', '120%', '0%', 'abc', '800k', '0K', '0.0M', ' 80%', '123456789', 800000):
+    try:
+        auto_compact.normalize(value)
+    except InputError as error:
+        assert str(error) == 'invalid_auto_compact_override'
+    else:
+        raise AssertionError(f'接受了无效阈值：{value!r}')
+
+# 真实 PTY 启动参数：有值才写入原厂进程环境。
+with tempfile.TemporaryDirectory() as folder:
+    home = Path(folder)
+    for compact in ('800K', ''):
+        with patch.object(interactive.subprocess, 'Popen') as popen, patch.object(interactive, 'TextProjection'):
+            interactive.Terminal(0, home, folder, 'fixture', '', None, compact)
+        environment = popen.call_args.kwargs['env']
+        assert environment.get('AGY_CLI_AUTO_COMPACT_OVERRIDE') == (compact or None), environment
+
+events, actors, delivered = [], [], []
+tool_waiting = Event()
+
+def capture(event):
+    events.append(event)
+    if event.get('event', {}).get('native_tool_pending'):
+        tool_waiting.set()
+
+class Actor(supervisor.interactive.Conversation):
+    def __init__(self, image, folder, snapshot, proxy, model, previous, *, tools=None, system='', compact=''):
+        self.tools = tools or []
+        self.previous = previous
+        self.model = model
+        self.compact = compact
+        self.inherit_mcp = previous.get('inherit_mcp') if previous else bool(self.tools)
+        self.closed = False
+        self.caller = None
+        self.history = None
+        self.terminal = SimpleNamespace(process=Mock(), close=Mock())
+        self.terminal.process.poll.return_value = None
+        actors.append(self)
+
+    def close(self):
+        self.closed = True
+        self.terminal.process.poll.return_value = 1
+
+    def ask(self, prompt, until, cancelled, *, before_write, **options):
+        before_write()
+        options['diagnostic'].observe('prompt_written_ms')
+        # 原生 --resume 沿用原会话，步骤继续增长。
+        session = self.previous['session'] if self.previous else str(UUID(int=7))
+        step = self.previous['step'] + 2 if self.previous else 1
+        answer = {'session': session, 'worker_id': str(UUID(int=99)), 'step': step, 'text': '合成回复', 'usage': {}}
+        if prompt == '普通工具等待':
+            answer['calls'] = [{'id': 'bash-call', 'name': 'Bash', 'args': {'command': 'printf synthetic'}}]
+        return answer
+
+    def resume_tools(self, results, until, cancelled, *, on_delivered, **options):
+        delivered.append(self)
+        on_delivered()
+        options['diagnostic'].observe('native_model_step_ms')
+        return {'session': self.previous['session'] if self.previous else str(UUID(int=7)),
+                'worker_id': str(UUID(int=99)), 'step': 9, 'text': '工具完成', 'usage': {}}
+
+def row(text, role='user'):
+    return {'role': role, 'parts': [{'text': text}]}
+
+with tempfile.TemporaryDirectory() as folder:
+    root = Path(folder)
+    binding = {'account_id': 14, 'environment_id': '1' * 32, 'environment_generation': 68}
+    now = int(time.time() * 1000)
+    config = {**binding, 'source_sha256': supervisor.interactive.SOURCE_SHA, 'memory_mib': 0, 'proxy_url': '',
+              'work_root': str(root / 'work'), 'session_root': str(root / 'sessions'),
+              'binary_path': str(root / 'synthetic-image'), 'max_workers': 2}
+    with (patch.object(supervisor, 'cgroup_memory', return_value={'max_bytes': 'unlimited'}),
+          patch.object(supervisor, 'ImagePool'), patch.object(supervisor, 'Output') as output,
+          patch.object(supervisor.interactive, 'Conversation', Actor),
+          patch.object(supervisor.interactive, 'verify_history'),
+          patch.object(supervisor.interactive, 'NATIVE_HISTORY', False)):
+        output.return_value.emit.side_effect = capture
+        owner = supervisor.TuiSupervisor(config)
+        owner.pool.acquire.side_effect = lambda: os.open(os.devnull, os.O_RDONLY)
+
+        def submit(number, contents, compact=None, session='a' * 64, tools=None, **handoff):
+            request = str(UUID(int=number))
+            owner.submit({'type': 'submit', 'schema_version': 1, **binding, 'request_id': request,
+                'client_session': session, 'credential_snapshot': {'account_id': 14, 'credential_generation': 1,
+                    'access_token': 'synthetic-token', 'expires_at': now + 60000, 'email': 'agent@example.invalid'},
+                'api_token_id': 3, 'model': 'gemini-3.8-flash-low', 'native_model': 'MODEL_GEMINI_3_8_FLASH',
+                'deadline_unix_ms': now + 20000, 'capture_enabled': False,
+                'body': {'contents': contents, **({'tools': tools} if tools else {})},
+                **({'auto_compact_override': compact} if compact is not None else {}), **handoff})
+            return request
+
+        def settle(request):
+            with owner.condition:
+                assert owner.condition.wait_for(lambda: request in owner.finished, timeout=3)
+            finalized = [item for item in events if item.get('request_id') == request and 'status' in item]
+            assert finalized[-1]['status'] == 'completed', finalized
+            return finalized[-1]['tui_diagnostic']
+
+        try:
+            history = [row('第一轮')]
+            assert settle(submit(1, history))['auto_compact_override'] == ''
+            assert len(actors) == 1 and actors[0].compact == ''
+            history += [row('合成回复', 'model'), row('第二轮')]
+            diagnostic = settle(submit(2, history, '800K'))
+            # 改值后关闭旧进程，新进程沿 --resume 接续原会话。
+            assert diagnostic['auto_compact_override'] == '800K' and diagnostic['compact_restart'] is True
+            assert len(actors) == 2 and actors[0].closed and actors[1].compact == '800K'
+            assert actors[1].previous['session'] == str(UUID(int=7))
+            history += [row('合成回复', 'model'), row('第三轮')]
+            diagnostic = settle(submit(3, history, '800K'))
+            assert diagnostic['auto_compact_override'] == '800K' and 'compact_restart' not in diagnostic
+            assert len(actors) == 2
+
+            bash = {'id': 'bash-call', 'name': 'Bash', 'args': {'command': 'printf synthetic'}}
+            tools = [{'functionDeclarations': [{'name': 'Bash', 'parametersJsonSchema': {'type': 'object'}}]}]
+            tool_input = [row('普通工具等待')]
+            tool_history = [*tool_input, {'role': 'model', 'parts': [{'text': '合成回复'}, {'functionCall': bash}]},
+                            {'role': 'user', 'parts': [{'functionResponse': {'id': bash['id'], 'name': bash['name'],
+                                                                 'response': {'result': '合成工具回执'}}}]}]
+            waiting = submit(4, tool_input, '800K', session='b' * 64, tools=tools, messages_history=True)
+            assert tool_waiting.wait(3)
+            tool_actor = actors[-1]
+            assert tool_actor.compact == '800K'
+            # 工具等待期间改值：原批次仍交给原进程，回填不能因阈值变化拒绝。
+            owner.finish_tools({'request_id': str(UUID(int=40)), 'previous_request_id': waiting, 'api_token_id': 3,
+                                'body': {'contents': tool_history}}, Event())
+            backfill = submit(5, tool_history, '90%', session='b' * 64, tools=tools, messages_history=True,
+                              previous_tool_attempt=waiting, previous_tool_revision=owner.revision)
+            diagnostic = settle(backfill)
+            assert delivered == [tool_actor] and diagnostic['auto_compact_override'] == '800K'
+            assert 'compact_restart' not in diagnostic and not tool_actor.closed
+            following = [*tool_history, {'role': 'model', 'parts': [{'text': '工具完成'}]}, row('下一轮')]
+            diagnostic = settle(submit(6, following, '90%', session='b' * 64, tools=tools, messages_history=True))
+            assert diagnostic['auto_compact_override'] == '90%' and diagnostic['compact_restart'] is True
+            assert tool_actor.closed and actors[-1].compact == '90%' and actors[-1].previous is not None
+
+            # 清空恢复原厂默认，同样在下一轮换进程。
+            count = len(actors)
+            diagnostic = settle(submit(7, [*following, row('合成回复', 'model'), row('清空阈值')], session='b' * 64,
+                                       tools=tools, messages_history=True))
+            assert diagnostic['auto_compact_override'] == '' and diagnostic['compact_restart'] is True
+            assert len(actors) == count + 1 and actors[-1].compact == ''
+
+            try:
+                submit(8, [row('无效阈值')], '120%', session='c' * 64)
+            except InputError as error:
+                assert str(error) == 'invalid_auto_compact_override'
+            else:
+                raise AssertionError('无效阈值进入了原厂进程')
+            assert not any(item.get('request_id') == str(UUID(int=8)) for item in events)
+        finally:
+            owner.close()
+
+# 未保留会话的单轮直接按阈值启动。
+with patch.object(interactive, 'Conversation') as conversation:
+    interactive.run_turn(0, Path('/nonexistent'), {}, '', 'fixture', '问题', 0, Event(), None, compact='0.5M')
+assert conversation.call_args.kwargs['compact'] == '0.5M'
 """
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
                         str(artifact.REPO / 'services/orchestrator')], check=True)
@@ -1405,8 +1590,10 @@ def capture(event):
         tool_waiting.set()
 
 class Actor(supervisor.interactive.Conversation):
-    def __init__(self, image, folder, snapshot, proxy, model, previous, *, tools=None, history=None, system=''):
+    def __init__(self, image, folder, snapshot, proxy, model, previous, *, tools=None, history=None, system='',
+                 compact=''):
         self.home = folder / 'home'
+        self.compact = compact
         self.tools = tools or []
         self.history = history or (supervisor.tui_history.restore(folder, previous['client_history'])
                                    if previous and previous.get('client_history') else None)
@@ -1586,7 +1773,8 @@ with tempfile.TemporaryDirectory() as folder:
                     assert owner.cancel(timed_out, 3, first_output_timeout=original_input != '用户已取消')
                 timeout_receipt = settle(timed_out)[-1]
                 assert timeout_receipt['status'] == ('error' if native_deadline else 'cancelled')
-                assert set(timeout_receipt['tui_diagnostic']) == {'prompt_written_ms'}
+                # 阈值随实际进程一起记录，超时诊断不追加其它字段。
+                assert set(timeout_receipt['tui_diagnostic']) == {'prompt_written_ms', 'auto_compact_override'}
                 if original_input in ('用户已取消', '有新原生步骤'):
                     active = supervisor.read_private(state)
                     assert active['phase'] == 'active'
@@ -1699,10 +1887,10 @@ with tempfile.TemporaryDirectory() as folder:
             timed_out = submit(9, history, session='c' * 64, tools=tools, **handoff)
             continuation = settle(timed_out)[-1]
             assert continuation['status'] == 'cancelled'
-            assert set(continuation['tui_diagnostic']) == {'native_model_step_ms'}
+            assert set(continuation['tui_diagnostic']) == {'native_model_step_ms', 'auto_compact_override'}
             original, = [item for item in events if item['request_id'] == first and item['type'] == 'job_finalized']
             assert original['status'] == 'completed'
-            assert set(original['tui_diagnostic']) == {'prompt_written_ms'}
+            assert set(original['tui_diagnostic']) == {'prompt_written_ms', 'auto_compact_override'}
             assert delivered == [result] and actors[-1].closed
             try:
                 submit(10, history, session='c' * 64, tools=tools, **handoff)
@@ -2511,9 +2699,10 @@ else:
             self.assertEqual(artifact.REGISTRATION_SHA256, hashlib.sha256(target.read_bytes()).hexdigest())
             with tarfile.open(target, 'r:gz') as archive:
                 files = {item.name for item in archive.getmembers() if item.isfile()}
-            self.assertEqual(78, len(files))
+            self.assertEqual(79, len(files))
             self.assertIn(f'{artifact.REGISTRATION_KERNELS[1]}/agy_runtime/tui_native_history.py', files)
             self.assertIn(f'{artifact.REGISTRATION_KERNELS[1]}/agy_runtime/tui_stream.py', files)
+            self.assertIn(f'{artifact.REGISTRATION_KERNELS[1]}/agy_runtime/auto_compact.py', files)
             self.assertEqual({f'{identifier}/kernel.json' for identifier in artifact.REGISTRATION_KERNELS},
                 {name for name in files if name.endswith('/kernel.json')})
 

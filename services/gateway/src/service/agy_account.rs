@@ -15,7 +15,10 @@ use super::{
     validate_account_usage_limits,
 };
 use crate::error::AppError;
-use crate::model::account::{Account, AccountAuthType, AccountStatus, AgyQuotaGroup};
+use crate::model::account::{
+    AGY_AUTO_COMPACT_INVALID, Account, AccountAuthType, AccountStatus, AgyQuotaGroup,
+    normalize_agy_auto_compact,
+};
 use crate::model::api_token::ApiToken;
 use crate::model::proxy::ProxyConnection;
 use crate::model::request_diagnostics::DiagnosticParameters;
@@ -1501,6 +1504,7 @@ impl AccountService {
             "agy_system_prompt_homoglyph_enabled",
             "agy_system_prompt_as_user_reminder",
             "agy_progress_prompt",
+            "agy_auto_compact_override",
             "ignore_client_system_prompt",
             "agy_gif_frames_enabled",
             "agy_disable_safety_filtering",
@@ -1533,6 +1537,9 @@ impl AccountService {
         if !candidate.proxy_url.is_empty() {
             candidate.proxy_url = ProxyConnection::parse(&candidate.proxy_url)?.private_url;
         }
+        candidate.agy_auto_compact_override =
+            normalize_agy_auto_compact(&candidate.agy_auto_compact_override)
+                .ok_or_else(|| AppError::BadRequest(AGY_AUTO_COMPACT_INVALID.into()))?;
         if !(1..=64).contains(&candidate.concurrency)
             || candidate.rpm_limit < 0
             || candidate.priority < 0

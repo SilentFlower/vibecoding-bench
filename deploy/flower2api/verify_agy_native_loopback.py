@@ -397,6 +397,7 @@ class Binding(BaseHTTPRequestHandler):
     long_generation = False
     tui_stream = False
     progress_prompt_protocol = False
+    auto_compact_protocol = False
     agy_request_backend = None
     hold_preparation = None
     alternate = False
@@ -430,6 +431,8 @@ class Binding(BaseHTTPRequestHandler):
                 value['agy_tui_stream_seconds']=1800
             if self.progress_prompt_protocol:
                 value['agy_progress_prompt_protocol'] = 1
+            if self.auto_compact_protocol:
+                value['agy_auto_compact_protocol'] = 1
             if self.agy_request_backend:
                 value['agy_request_backend'] = self.agy_request_backend
             if self.continuation_mode != 'claim':
@@ -2704,6 +2707,120 @@ def verify_text_timeout_recovery(request, wait_idle, request_ids, log_mode):
 
 
 
+def verify_auto_compact(request, wait_idle, request_ids):
+    """核对账号阈值进入真实 V2 原厂进程，改值后下一轮换进程接续原会话，工具等待期间改值不打断原批次。
+    @param request 网关入口。@param wait_idle 原生收口。@param request_ids 公开请求编号。@return 脱敏结果。
+    """
+    marker = b'AGY_CLI_AUTO_COMPACT_OVERRIDE='
+    account = '/admin/accounts/1'
+
+    def processes():
+        """列出交互原厂进程的阈值环境与续接参数。@return PID 到（阈值，是否 --resume）的映射。"""
+        found = {}
+        for process in Path('/proc').iterdir():
+            if not process.name.isdecimal():
+                continue
+            try:
+                command = (process / 'cmdline').read_bytes()
+                if b'flower-agy-tui\0' not in command:
+                    continue
+                values = (process / 'environ').read_bytes().split(b'\0')
+            except OSError:
+                continue
+            value = next((item[len(marker):].decode() for item in values if item.startswith(marker)), None)
+            found[int(process.name)] = (value, b'--resume\0' in command)
+        return found
+
+    def save(value, expected):
+        """经管理接口保存阈值并回读。@param value 提交值。@param expected 规范值。@return 无。"""
+        status, saved = request(account, {'agy_auto_compact_override': value}, admin=True)
+        require(status == 200 and json.loads(saved)['agy_auto_compact_override'] == expected, f'阈值 {value!r} 保存失败')
+
+    def diagnostic(request_id):
+        """读取本次尝试已落库的 V2 诊断。@param request_id 公开请求。@return 诊断对象。"""
+        until = time.monotonic() + 10
+        while True:
+            status, raw = request('/admin/request-diagnostics/' + request_id, admin=True)
+            if status == 200 and (attempts := json.loads(raw)['attempts']):
+                value = attempts[-1]['context'].get('agy_tui_diagnostic') or {}
+                if 'auto_compact_override' in value:
+                    require(not json.dumps(value).count('合成'), '诊断含有正文')
+                    return value
+            require(time.monotonic() < until, '缺少阈值诊断')
+            time.sleep(.1)
+
+    def sessions():
+        """读取本会话的原生会话编号。@return 原生会话集合。"""
+        return {json.loads(item.read_bytes()).get('session') for item in Path('/native/agy-tui-sessions').glob('*/*/session.json')}
+
+    path, sid = '/v1/messages', str(uuid.uuid4())
+    # 夹具在真实原版答复的工具边界附上 Read 调用，回填沿原进程的 MCP 通道交付。
+    tools = [{'name': 'Read', 'input_schema': {'type': 'object', 'properties': {'file_path': {'type': 'string'}},
+                                                'required': ['file_path']}}]
+    messages = []
+    observed = []
+
+    def turn(text, *, tool_call=None, waiting=False):
+        """在同一调用方会话发送一轮并记录应答进程。@param text 用户正文或工具结果。@param tool_call 待回填的调用。
+        @param waiting 本轮停在工具等待，原作业收口前没有诊断。@return 响应、诊断、PID、阈值及是否 --resume。
+        """
+        content = text if tool_call is None else [{'type': 'tool_result', 'tool_use_id': tool_call['id'], 'content': text}]
+        messages.append({'role': 'user', 'content': content})
+        status, raw = request(path, {'model': MODEL, 'max_tokens': 1024, 'tools': tools, 'messages': messages},
+                              session_id=sid)
+        require(status == 200, f'第 {len(observed) + 1} 轮失败。' + str(status) + ' ' + raw.decode()[:240])
+        reply = json.loads(raw)
+        messages.append({'role': 'assistant', 'content': reply['content']})
+        live = processes()
+        require(len(live) == 1, f'应保留一个交互进程，实际 {live}')
+        pid, (value, resumed) = next(iter(live.items()))
+        observed.append({'pid': pid, 'override': value, 'resume': resumed})
+        return reply, None if waiting else diagnostic(request_ids[-1]), pid, value, resumed
+
+    # 默认账号不注入变量，沿原厂阈值启动。
+    _, report, first_pid, value, _ = turn('第一轮问题')
+    require(value is None and report['auto_compact_override'] == '' and 'compact_restart' not in report,
+            '未配置账号的原厂进程或诊断含有阈值')
+    generations = len(tui_main_generations())
+    session = sessions()
+    save('800k', '800K')
+    _, report, second_pid, value, resumed = turn('第二轮问题')
+    require(second_pid != first_pid and value == '800K' and resumed, '改值后的下一轮未由新进程按新阈值接续')
+    require(report['auto_compact_override'] == '800K' and report['compact_restart'] is True, '换进程诊断不符')
+    require(sessions() == session and len(tui_main_generations()) == generations + 1, '换进程后原生会话或模型调用次数不符')
+    _, report, third_pid, value, _ = turn('第三轮问题')
+    require(third_pid == second_pid and value == '800K' and 'compact_restart' not in report, '阈值未变时没有复用热进程')
+    # 超过模型上下文窗口的写法由原厂自行处理，作为网关是否需要上限的实证。
+    save('5M', '5M')
+    _, _, oversized_pid, value, _ = turn('超窗口阈值问题')
+    require(oversized_pid != third_pid and value == '5M', '超窗口阈值没有启动新进程')
+    # 工具等待期间改值，原批次仍由原进程收口，之后的新一轮再换进程。
+    save('800K', '800K')
+    reply, _, tool_pid, value, _ = turn('AGY_HISTORY_TOOL 读取合成文件', waiting=True)
+    call, = [part for part in reply['content'] if part['type'] == 'tool_use']
+    require(reply['stop_reason'] == 'tool_use' and value == '800K', '工具轮未按当前阈值启动')
+    save('90%', '90%')
+    _, report, backfill_pid, value, _ = turn('合成工具结果', tool_call=call)
+    require(backfill_pid == tool_pid and value == '800K' and report['auto_compact_override'] == '800K',
+            '工具回填没有交给原进程完成')
+    _, report, next_pid, value, resumed = turn('工具后的新问题')
+    require(next_pid != tool_pid and value == '90%' and resumed and report['compact_restart'] is True,
+            '工具批次结束后的新一轮未换为新阈值进程')
+    # 发送器或内核未声明能力时省略字段，请求照常完成并回到原厂默认。
+    Binding.auto_compact_protocol = False
+    try:
+        _, report, fallback_pid, value, _ = turn('能力缺失问题')
+    finally:
+        Binding.auto_compact_protocol = True
+    require(fallback_pid != next_pid and value is None and report['auto_compact_override'] == '', '能力缺失时仍注入了阈值')
+    require(sessions() == session, '原生会话在多次换进程后发生变化')
+    wait_idle()
+    return {'auto_compact': {'turns': len(observed), 'processes': len({item['pid'] for item in observed}),
+                             'thresholds': [item['override'] for item in observed],
+                             'resumed': [item['resume'] for item in observed],
+                             'oversized_accepted': True, 'session_preserved': True, 'conflicts': 0}}
+
+
 def tui_main_generations():
     """取原版主对话实收请求。@return 原生主调用列表。"""
     return [call for call in Upstream.calls if tui_current_input(call['body']['request'])]
@@ -3125,19 +3242,19 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
            *, shared_models=False, live_capacity=False, messages_search=False, continuation_modes=False,
            tool_receipts=False, system_reminder=False, reliability=False, candidate_runtime=False,
            system_reminder_rollback_source=None, text_timeout_recovery=False, tool_history_timeout_recovery=False,
-           tui_search=False):
+           tui_search=False, auto_compact=False):
     """执行真实公共业务。@param homoglyph 检验系统策略。@param capture_off 验证关闭采集。@param png 核对图片与工具历史。@param installed_adapter 使用镜像内适配器。@param kernel_selection 验证内核切换。@param tool_deadlines 验证跨首轮期限的工具链。@param parallel_tools 验证同名工具。
     @param candidate_runtime 使用候选镜像内置发送器及同批控制网关。
     @param system_reminder_rollback_source 隔离挂载的旧 AGY Python 模块。
     @param text_timeout_recovery 核对普通文本超时。@param tool_history_timeout_recovery 核对工具历史超时。
-    @param tui_search 核对 V2 独立搜索和原工具关联。@return 脱敏验证摘要。
+    @param tui_search 核对 V2 独立搜索和原工具关联。@param auto_compact 核对账号自动压缩阈值。@return 脱敏验证摘要。
     """
     require(os.geteuid()==1001,'原生业务探针必须使用UID1001')
     os.umask(0o077)
     Upstream.png_support=png
     Upstream.messages_search=messages_search or tui_search
     Upstream.system_reminder=system_reminder
-    native_v2_fixture = text_timeout_recovery or tool_history_timeout_recovery or tui_search
+    native_v2_fixture = text_timeout_recovery or tool_history_timeout_recovery or tui_search or auto_compact
     Upstream.native_v2_fixture = native_v2_fixture
     if messages_search:
         Upstream.model_mappings = {**Upstream.model_mappings, MESSAGES_LOW_MODEL: SHARED_MODELS['gemini-3.8-flash-low']}
@@ -3331,6 +3448,11 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
             return result
         if tui_search:
             result=verify_tui_search(request, wait_idle)
+            database.close()
+            return result
+        if auto_compact:
+            Binding.auto_compact_protocol = True
+            result = verify_auto_compact(request, wait_idle, request_ids)
             database.close()
             return result
         if messages_search:
@@ -3569,7 +3691,7 @@ def prepare_probe_kernels(root, folder, args, volumes, client, installed_adapter
         archive = prepare_registration(root, registration)
     with tarfile.open(archive, 'r:gz') as packed:
         packed.extractall(registration, filter='data')
-    v2 = args.text_timeout_recovery or args.tool_history_timeout_recovery or args.tui_search
+    v2 = args.text_timeout_recovery or args.tool_history_timeout_recovery or args.tui_search or args.auto_compact
     candidate = registration / REGISTRATION_KERNELS[int(v2)]
     fixtures = folder / 'fixtures'
     fixtures.mkdir()
@@ -3581,7 +3703,7 @@ def prepare_probe_kernels(root, folder, args, volumes, client, installed_adapter
         volumes[str(path)] = {'bind': target, 'mode': 'ro'}
         return target
 
-    if args.tool_history_timeout_recovery or args.tui_search:
+    if args.tool_history_timeout_recovery or args.tui_search or args.auto_compact:
         # 合成目录只下发内置工具。夹具连接调用方工具边界，其余沿真实 CLI。
         source = fixtures / 'agy_runtime'
         shutil.copytree(candidate / 'agy_runtime', source)
@@ -3671,6 +3793,7 @@ def main():
     recovery.add_argument('--text-timeout-recovery', action='store_true')
     recovery.add_argument('--tool-history-timeout-recovery', action='store_true')
     recovery.add_argument('--tui-search', action='store_true')
+    recovery.add_argument('--auto-compact', action='store_true')
     parser.add_argument('--claude-code', type=Path)
     args=parser.parse_args()
     installed_adapter=args.installed_adapter or args.png or args.kernel_selection
@@ -3685,7 +3808,8 @@ def main():
             system_reminder=args.system_reminder,reliability=args.reliability,candidate_runtime=bool(args.control_image),
             system_reminder_rollback_source=args.system_reminder_rollback_source,
             text_timeout_recovery=args.text_timeout_recovery,
-            tool_history_timeout_recovery=args.tool_history_timeout_recovery,tui_search=args.tui_search)
+            tool_history_timeout_recovery=args.tool_history_timeout_recovery,tui_search=args.tui_search,
+            auto_compact=args.auto_compact)
         print(json.dumps(result, ensure_ascii=False))
         return
     require(bool(args.image),'需要明确的固定原版测试镜像')
@@ -3761,7 +3885,8 @@ def main():
                 ('--continuation-modes',args.continuation_modes),('--tool-receipts',args.tool_receipts),
                 ('--system-reminder', args.system_reminder),('--reliability',args.reliability),
                 ('--text-timeout-recovery', args.text_timeout_recovery),
-                ('--tool-history-timeout-recovery', args.tool_history_timeout_recovery),('--tui-search',args.tui_search)):
+                ('--tool-history-timeout-recovery', args.tool_history_timeout_recovery),('--tui-search',args.tui_search),
+                ('--auto-compact', args.auto_compact)):
             if enabled:probe.append(flag)
         account_image = candidate_images['account'] if candidate_images else args.image
         container=client.containers.run(account_image,probe,entrypoint=['python3'],detach=True,
@@ -3782,6 +3907,7 @@ def main():
         if args.text_timeout_recovery:evidence=root/'.trellis/.runtime/agy-text-timeout-recovery-private'
         if args.tool_history_timeout_recovery:evidence=root/'.trellis/.runtime/agy-tool-history-timeout-recovery-private'
         if args.tui_search:evidence=root/'.trellis/.runtime/agy-tui-search-private'
+        if args.auto_compact:evidence=root/'.trellis/.runtime/agy-auto-compact-private'
         if candidate_images:
             evidence = evidence.with_name(evidence.name + '-candidate')
         if evidence.exists():shutil.rmtree(evidence)

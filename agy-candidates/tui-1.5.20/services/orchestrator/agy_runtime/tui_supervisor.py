@@ -17,7 +17,7 @@ from uuid import UUID, uuid4
 
 from runtime_files import atomic_json, atomic_text, private_directory
 
-from . import interactive, tui_caller_stdio, tui_caller_tools, tui_history, tui_rejections
+from . import auto_compact, interactive, tui_caller_stdio, tui_caller_tools, tui_history, tui_rejections
 from .adapter import INTERACTIVE, installed_revision
 from .contract import InputError
 from .credentials import read_private
@@ -400,7 +400,8 @@ class TuiSupervisor:
         value = validate_submission({key: item for key, item in raw.items()
             if key not in ('client_session', 'tui_projection', 'messages_history', 'previous_tool_attempt',
                            'previous_tool_revision', 'tui_tool_followup', 'tui_tool_history_verified',
-                           'tui_history_fork')}, self.config, generation_seconds=generation_seconds)
+                           'tui_history_fork', 'auto_compact_override')}, self.config, generation_seconds=generation_seconds)
+        value['auto_compact_override'] = auto_compact.normalize(raw.get('auto_compact_override'))
         value['messages_history'] = raw.get('messages_history') is True
         value['tui_projection'] = projection
         value['history_prompt_key'] = verified_history or history_fork
@@ -1025,6 +1026,8 @@ class TuiSupervisor:
               follow, delivered, retire, projected, accept_policy, progress, diagnostic):
         previous, kernel, _, module, required_actor = chosen
         mcp_upgrade = value.get('mcp_upgrade', False)
+        # 会话沿用的旧登记内核不认识阈值参数，此时按原厂默认启动。
+        compact = value.get('auto_compact_override', '') if getattr(module, 'AUTO_COMPACT', False) else ''
         ready = previous if not mcp_upgrade and previous and previous['phase'] == 'ready' else None
         if ready and value['current_images'] and ready.get('history_key'):
             # 中断图轮可能只在原厂档案中留下相同图注。仍以此前确认的公共前缀校验接续。
@@ -1096,7 +1099,11 @@ class TuiSupervisor:
                         agent_options['history'] = value.get('client_history')
                     actor = module.Conversation(image, native_root, value['credential_snapshot'], self.config['proxy_url'],
                         value['model'], ready, **agent_options,
-                        **({'tools': value['tool_definitions']} if value['tool_definitions'] else {}))
+                        **({'tools': value['tool_definitions']} if value['tool_definitions'] else {}),
+                        **({'compact': compact} if compact else {}))
+                if diagnostic is not None and getattr(module, 'AUTO_COMPACT', False):
+                    # 复用的进程沿用启动时的阈值，待回填工具批次可能仍是改值前的进程。
+                    diagnostic.facts['auto_compact_override'] = getattr(actor, 'compact', '')
                 if tracks_submission:
                     options['before_write'] = before_write
                 if value['current_images']:
@@ -1107,8 +1114,11 @@ class TuiSupervisor:
             else:
                 if agent_options or value.get('disable_safety_filtering') or (value['body'].get('generationConfig') and getattr(module, 'TRACKS_SUBMISSION', False)):
                     options['before_write'] = before_write
+                if diagnostic is not None and getattr(module, 'AUTO_COMPACT', False):
+                    diagnostic.facts['auto_compact_override'] = compact
                 answer = module.run_turn(image, native_root, value['credential_snapshot'], self.config['proxy_url'],
-                    value['model'], prompt, until, cancelled, ready, **agent_options, **options)
+                    value['model'], prompt, until, cancelled, ready, **agent_options, **options,
+                    **({'compact': compact} if compact else {}))
             while answer.get('calls'):
                 text = ''.join(projected) + answer['text']
                 stops = current['body'].get('generationConfig', {}).get('stopSequences', [])
@@ -1450,6 +1460,8 @@ class TuiSupervisor:
                 retiring_diagnostic = diagnostic
                 if diagnostic is not None:
                     diagnostic = interactive.AttemptDiagnostics()
+                    if getattr(chosen[3], 'AUTO_COMPACT', False):
+                        diagnostic.facts['auto_compact_override'] = getattr(actor, 'compact', '')
                 projected.clear()
                 accept_policy(continuation=True)
                 report_capture()
@@ -1559,6 +1571,13 @@ class TuiSupervisor:
                 if required_actor and (retained is not required_actor or not reusable):
                     local_rejection = InputError('agy_tui_session_uncertain')
                     return
+                compact = value.get('auto_compact_override', '') if getattr(chosen[3], 'AUTO_COMPACT', False) else ''
+                if reusable and not required_actor and getattr(retained.actor, 'compact', '') != compact:
+                    # 阈值只在原厂进程启动时读取。改值后关闭旧进程，由新进程 --resume 原会话；
+                    # 待回填的工具批次只能由原进程接收，留到该批结束后的下一轮再换。
+                    reusable = False
+                    if diagnostic is not None:
+                        diagnostic.facts['compact_restart'] = True
                 if retained:
                     self.idle.pop(scope)
                     if reusable:

@@ -429,10 +429,28 @@ async def main():
         await expect(position).to_contain_text('追加到系统提示词')
         await expect(policy).to_contain_text('放入用户提醒')
         await dialog.get_by_role('button',name='取消',exact=True).click()
+        # 自动压缩阈值：非法写法在提交前提示，合法简写规范为大写后保存并回读。
+        await first.get_by_role('button',name='编辑',exact=True).click()
+        compact = dialog.get_by_role('textbox', name='自动压缩阈值')
+        await expect(compact).to_have_value('')
+        await expect(compact).to_have_attribute('placeholder', re.compile('AGY 默认'))
+        writes = len(fixture.writes)
+        await compact.fill('120%')
+        await dialog.get_by_role('button',name='保存修改',exact=True).click()
+        await expect(page.get_by_text(re.compile('自动压缩阈值须为正整数')).first).to_be_visible()
+        assert len(fixture.writes) == writes, fixture.writes[writes:]
+        await compact.fill(' 800k ')
+        await dialog.get_by_role('button',name='保存修改',exact=True).click()
+        await expect(dialog).to_have_count(0)
+        assert fixture.writes[-1]['body'] == {'agy_auto_compact_override': '800K'}, fixture.writes[-1]
+        await first.get_by_role('button',name='编辑',exact=True).click()
+        await expect(compact).to_have_value('800K')
+        await dialog.get_by_role('button',name='取消',exact=True).click()
         await second.get_by_role('button',name='编辑',exact=True).click()
         await expect(progress).not_to_be_checked()
         await expect(switch).not_to_be_checked()
         await expect(policy).to_contain_text('作为独立系统指令发送（默认）')
+        await expect(compact).to_have_value('')
         await dialog.get_by_role('button',name='取消',exact=True).click()
         await first.get_by_role('button',name='详情',exact=True).click()
         await expect(dialog.locator('.account-model-list')).to_be_hidden()
@@ -442,6 +460,7 @@ async def main():
         await expect(dialog.locator('.account-score-inline-groups .account-score-group-row')).to_have_text(['Gemini84.2', 'Claude/GPT61.5'])
         await verify_cost_windows(page, dialog.locator('.agy-account-usage'))
         await expect(dialog.locator('.account-overview-control .account-overview-note')).to_have_count(0)
+        await expect(dialog.locator('[data-agy-auto-compact-value]')).to_have_text('800K')
         await dialog.locator('summary').filter(has_text='按模型查看').click()
         await expect(dialog.locator('.agy-model-quotas')).to_contain_text('已用 60% · 剩余 40%')
         await expect(dialog.locator('.agy-model-quotas .usage-window-bar i')).to_have_css('background-color', await token_color(page, '--ui-color-warning'))
@@ -551,13 +570,17 @@ async def main():
         assert await dialog.evaluate('e=>e.scrollWidth<=e.clientWidth+1')
         await expect(switch).to_be_checked()
         await expect(policy).to_contain_text('放入用户提醒')
+        await expect(compact).to_have_value('800K')
+        await compact.scroll_into_view_if_needed()
+        box = await compact.bounding_box()
+        assert box and box['x'] >= 0 and box['x'] + box['width'] <= 390, box
         output = ROOT/'.trellis/.runtime/agy-account-ui-390.png'
         output.parent.mkdir(parents=True, exist_ok=True)
         await page.screenshot(path=str(output))
         assert not errors,errors
         print(json.dumps({'passed':True,'platform_filter':True,'independent_switches':True,'draft_survives_poll':True,'late_native_session_cancelled':True,
             'reauth_original_account':True,'kernel_selection':True,'four_group_cost_windows':True,'usage_limits_saved':True,
-            'group_switch_keeps_shared_routes':True,'routing_widths':[390,1440,1680],'schemes':['light','dark'],
+            'auto_compact_saved':True,'group_switch_keeps_shared_routes':True,'routing_widths':[390,1440,1680],'schemes':['light','dark'],
             'mobile_390':True,'model_submissions':0},ensure_ascii=False))
         await browser.close()
 

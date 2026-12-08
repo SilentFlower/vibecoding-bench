@@ -263,6 +263,34 @@ class AgyKernelSelectionTests(unittest.TestCase):
                 # 旧镜像缺少标签时沿原生成预算，网关不开启长流。
                 self.assertNotIn('agy_tui_stream_seconds', binding)
 
+    def test_auto_compact_binding_requires_image_label_and_registered_kernel(self) -> None:
+        """自动压缩阈值能力由镜像标签与 V2 内核的阈值模块共同开启，V1 内核不开启。@return 无。"""
+        if self.image_name:
+            self.skipTest('真实镜像标签固定，本用例使用合成标签切换')
+        for account, label, preset in ((17, None, '1.5.20-v2'), (18, '1', '1.5.20-v2'), (17, '1', '1.5.20-v1')):
+            if label:
+                self.labels['vibebench.agy-auto-compact-protocol'] = label
+            self.apply(account, preset)
+            configuration = {'account_id':account, 'platform':'antigravity', 'auth_type':'oauth', 'status':'active',
+                'credential_state': {'phase':'ready'}, 'proxy_url':'http://127.0.0.1:9', 'concurrency':1}
+
+            def create(runtime, environment, sender, _name, _write, account=account):
+                runtime._update(environment, generation=environment['generation'] + 1)
+                runtime._write_sender_config(environment, {'binding': {'account_id':account,
+                    'environment_id':environment['environment_id'], 'generation':environment['generation'],
+                    'release_id': self.labels['vibebench.release']}, 'agy':sender['agy_sender']})
+
+            with patch.object(self.runtime.gateway, '_request', return_value=configuration), \
+                    patch.object(self.runtime, '_make_room'), patch.object(self.runtime, '_wait_network'), \
+                    patch.object(self.runtime, '_sender_active', return_value=0), \
+                    patch('agy_environment.create_environment', side_effect=create):
+                binding = transport(self.runtime, self.rows[account]['gateway_account_id'], allow_eviction=False)
+            if label and preset == '1.5.20-v2':
+                self.assertEqual(1, binding['agy_auto_compact_protocol'])
+            else:
+                # 旧镜像缺少标签或内核不是 V2 时省略能力位，网关不下发阈值。
+                self.assertNotIn('agy_auto_compact_protocol', binding)
+
     def test_new_release_first_wake_preserves_existing_and_cold_choices(self) -> None:
         """跨批次首次启动沿用已有发送器和未首启账号的各自选择。@return 无。"""
         self.apply(17, '1.5.20-v2')

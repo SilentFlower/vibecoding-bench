@@ -465,6 +465,12 @@ pub struct AgyTuiDiagnostic {
     pub error_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_http_status: Option<u16>,
+    /// 本轮实际应答进程启动时的自动压缩阈值，空串表示原厂默认；旧内核未报告时缺省。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_override: Option<String>,
+    /// 本轮因阈值变化关闭旧热进程并以 `--resume` 接续时为真。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_restart: Option<bool>,
 }
 
 /// 跨平台入口、执行身份及源事实；不保存正文、凭据或任意原生事件。

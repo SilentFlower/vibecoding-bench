@@ -217,6 +217,15 @@
       "predecessor": 23,
       "rollback_mode": "compatible",
       "version": 24
+    },
+    {
+      "checksum": "bd9e9d85de40fa4384f57187aa554624e13c4c20554653cdc875397e6366a7e7",
+      "engine": "sqlite",
+      "id": "gateway.agy-auto-compact.25",
+      "kind": "schema",
+      "predecessor": 24,
+      "rollback_mode": "compatible",
+      "version": 25
     }
   ]
 }

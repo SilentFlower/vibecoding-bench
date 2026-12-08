@@ -361,6 +361,10 @@ def transport(runtime, gateway_id: int, *, wake: bool = True, system_maintenance
         tui = desired.get('backend') == TUI_BACKEND
         if tui:
             binding = {**binding, 'agy_request_backend': TUI_BACKEND}
+        # 发送器透传与 V2 内核起进程注入需同时具备，否则私有信封省略阈值并保持原厂默认。
+        if (tui and labels.get('vibebench.agy-auto-compact-protocol') == '1'
+                and 'auto_compact.py' in metadata['files']):
+            binding = {**binding, 'agy_auto_compact_protocol': 1}
         if tui and labels.get('vibebench.agy-generation-seconds') == '240':
             binding = {**binding, 'agy_generation_seconds': 240}
         if (tui and labels.get('vibebench.agy-tui-stream-seconds') == '1800'

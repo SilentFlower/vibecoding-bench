@@ -626,6 +626,9 @@ impl AgyPool {
         if submission.disable_safety_filtering {
             value["disable_safety_filtering"] = Value::Bool(true);
         }
+        if let Some(compact) = submission.auto_compact_override {
+            value["auto_compact_override"] = Value::String(compact);
+        }
         self.run_job(
             config,
             config_path,

@@ -2660,7 +2660,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 并发重读跟随原生成，从首帧读取同一有序响应和终态。后续工具调用的归属先于工具帧登记。重读沿选定 sender 的 120 或 240 秒生成预算，独立于原生工具等待。共享帧缓存预算为 64 MiB，到期或维护排空清理，不持有账号许可、原生作业及凭据。发送前失败释放重读登记，原 MCP 回执可按原截止复用。进入发送边界后，匹配的物理收口证明允许暂时性失败以完整历史恢复一次。状态未知时保留原发送保护。
 - 结果省略 `id` 且 `name` 等于原工具轮的真实调用 ID 时，若没有同名函数，网关按该 ID 匹配。确认完整原工具轮后，向发送器提交的历史为对应调用和结果补真实 ID，并为结果恢复函数名。如果结果使用显式 ID 且客户端历史省略了对应调用的 ID，发送器历史也补入已核实的 ID。已归一化的前缀跨轮复用，公开入站诊断、网关归属和幂等回执比较使用客户端原始正文。
 - 公共生成在原账号刷新锁内要求 AT 剩余有效期超过 550 秒。该值保留 AGY 1.5.9 的 310 秒断网启动实测余量和原生请求最长 240 秒预算。有效期不足时，由管理侧按原代次流程续期后再发布 AT-only 快照；在途工作继续使用自己的快照。
-- 监督器将请求墙钟截止转换为单调截止，接收剩余时间范围 `(0,125]` 秒用于 120 秒准备与旧生成。双方声明支持新预算的生成可接纳 245 秒并钳制在 240 秒。1.5.20 V2 投影生成以已登记内核的 `tui_stream.TUI_STREAM_SECONDS`（1800 秒）作为 `validate_submission(generation_seconds=...)` 的上限；镜像标签 `vibebench.agy-tui-stream-seconds="1800"` 与内核文件同时存在时，绑定附 `agy_tui_stream_seconds=1800`。安全出站使用本次进程收到的原单调截止。`Supervisor.acquire(value, until)`在选择及创建worker前复核截止，旧代关闭后重新检查；`Worker.start(until)`在Popen前再次复核。退役计入原请求耗时，过期返回 `request_deadline_exceeded`，停止新代创建及原生启动。
+- 监督器将请求墙钟截止转换为单调截止，接收剩余时间范围 `(0,125]` 秒用于 120 秒准备与旧生成。双方声明支持新预算的生成可接纳 245 秒并钳制在 240 秒。1.5.20 V2 投影生成以已登记内核的 `tui_stream.TUI_STREAM_SECONDS`（1800 秒）作为 `validate_submission(generation_seconds=...)` 的上限；镜像标签 `vibebench.agy-tui-stream-seconds="1800"` 与内核文件同时存在时，绑定附 `agy_tui_stream_seconds=1800`。镜像标签 `vibebench.agy-auto-compact-protocol="1"`、V2 后端与已选内核清单中的 `auto_compact.py` 同时存在时，绑定附 `agy_auto_compact_protocol=1`，网关据此下发账号自动压缩阈值；V1 内核不附该能力位，详见 [AGY 账号自动压缩阈值](../../gateway/backend/service-architecture.md#scenario-agy-账号自动压缩阈值)。安全出站使用本次进程收到的原单调截止。`Supervisor.acquire(value, until)`在选择及创建worker前复核截止，旧代关闭后重新检查；`Worker.start(until)`在Popen前再次复核。退役计入原请求耗时，过期返回 `request_deadline_exceeded`，停止新代创建及原生启动。
 - 仅源错误code=401/status=UNAUTHENTICATED且没有候选及usage时参与有界恢复；须尚未交付、无工具结果历史、原作业实际收口、同账号ready新代且AT改变，最多一次。容量/控制失败、SSE首帧后、取消或过期均不重放。
 - 控制响应头已返回 4xx/5xx 时保留状态码，错误正文解析失败时同样适用。普通 HTTP 和 SSE 首帧前用该状态结束请求，已开始的 SSE 通过尾帧 `error.code` 交付同一状态。尝试记录使用真实控制状态和 `native_control` 阶段，根记录保留实际客户端 HTTP 状态。已确证的上游配额 429 优先，已保留的成功结果继续按成功收尾。
 - 原生控制关闭失败时，结果保留要求同一模型调用的完整 EOF、可交付候选、可核对用量及交付链完整。`STOP` 要求可见文本和完整常规计数。`MAX_TOKENS` 可保留文本、思考文本或内联媒体。省略 `candidatesTokenCount` 时，以合法的 `promptTokenCount`、`totalTokenCount` 和正数 `thoughtsTokenCount` 核对截断结果，原用量字段按源帧交付。源错误、待续工具、未确认归属、交付失败及缺少 EOF 继续进入原错误路径。
@@ -2793,7 +2793,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 正常。先验证同批签名发行并拉取或离线加载账号镜像，提取归档并核对 SHA-256，再向同一环境分别登记。若 GET 返回代次 `3` 和当前 `null`，排空后用下列正文选择 V2。
 
 ```json
-{"expected_generation":3,"expected_kernel":null,"kernel":"15ec89d621eadfb6feb760070f8162f6dda5f3feb9c73cd6c16ede62b2bea2f7"}
+{"expected_generation":3,"expected_kernel":null,"kernel":"136fa84ddd9e0156e8feab9fcd7bd313913e42b25586114eafc44a28304618e3"}
 ```
 
 - 缺省。首启和原 1.5.9 环境重建会选择现批 V2。切换现役内核须提交当前代次和目标摘要。

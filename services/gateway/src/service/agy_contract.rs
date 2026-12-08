@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::path::Path;
 
 use crate::error::AppError;
-use crate::model::account::AgyProgressPrompt;
+use crate::model::account::{AgyProgressPrompt, normalize_agy_auto_compact};
 use crate::service::runtime_transport::PreparedRequest;
 
 /// 固定原版执行体身份，适配资源与业务来源分别记录。
@@ -369,6 +369,9 @@ pub struct AgySubmission {
     /// 本次模型生成冻结的账号原生安全开关。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disable_safety_filtering: bool,
+    /// 发送器与 V2 内核均支持时冻结的账号自动压缩阈值；省略时沿用原厂默认，旧发送器不会收到该字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_override: Option<String>,
 }
 
 impl AgySubmission {
@@ -392,6 +395,12 @@ impl AgySubmission {
         {
             return Err(AppError::BadRequest("AGY请求归属或模型无效".into()));
         }
+        // 空值由省略字段表达；其余只接受管理端保存时已规范的写法。
+        if self.auto_compact_override.as_deref().is_some_and(|value| {
+            value.is_empty() || normalize_agy_auto_compact(value).as_deref() != Some(value)
+        }) {
+            return Err(AppError::BadRequest("AGY自动压缩阈值无效".into()));
+        }
         Ok(())
     }
 }
@@ -400,7 +409,59 @@ impl AgySubmission {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::AgySystemPromptPolicy;
+    use super::{AgySubmission, AgySystemPromptPolicy};
+    use crate::model::account::normalize_agy_auto_compact;
+
+    /// 阈值缺省时信封逐字节保持旧形状，携带时只接受规范写法。
+    #[test]
+    fn agy_auto_compact_override_is_optional_and_normalized() {
+        for (input, expected) in [
+            ("", Some("")),
+            ("700000", Some("700000")),
+            ("800k", Some("800K")),
+            (" 0.5m ", Some("0.5M")),
+            ("1%", Some("1%")),
+            ("100%", Some("100%")),
+            ("0", None),
+            ("0K", None),
+            ("0.0M", None),
+            ("101%", None),
+            ("80 %", None),
+            ("abc", None),
+            ("123456789", None),
+        ] {
+            assert_eq!(
+                normalize_agy_auto_compact(input).as_deref(),
+                expected,
+                "{input}"
+            );
+        }
+        let now = 1_000;
+        let mut submission: AgySubmission = serde_json::from_value(json!({
+            "request": {"account_id": 7, "environment_id": "synthetic", "generation": 1,
+                "request_id": "00000000-0000-0000-0000-000000000001", "deadline_unix_ms": 9_000,
+                "method": "POST", "target_url": "https://example.invalid", "headers": [],
+                "preserve_header_casing": false},
+            "api_token_id": 3,
+            "credential_snapshot": {"account_id": 7, "credential_generation": 1,
+                "access_token": "synthetic", "expires_at": 9_000, "email": "agy@example.invalid"},
+            "model": "gemini-3-flash", "native_model": "MODEL_GEMINI_3_FLASH", "body": {}
+        }))
+        .unwrap();
+        let legacy = serde_json::to_vec(&submission).unwrap();
+        assert!(!String::from_utf8_lossy(&legacy).contains("auto_compact_override"));
+        submission.validate(now).unwrap();
+        submission.auto_compact_override = Some("800K".into());
+        submission.validate(now).unwrap();
+        assert_eq!(
+            serde_json::to_value(&submission).unwrap()["auto_compact_override"],
+            "800K"
+        );
+        for invalid in ["", "800k", "120%"] {
+            submission.auto_compact_override = Some(invalid.into());
+            assert!(submission.validate(now).is_err(), "{invalid}");
+        }
+    }
 
     /// 忽略动作保留旧线协议，并校验新旧空系统段回执。
     #[test]

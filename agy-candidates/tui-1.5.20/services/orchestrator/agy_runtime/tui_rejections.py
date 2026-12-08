@@ -50,6 +50,7 @@ CODE_FIELDS = {
     'credential_binding_mismatch': None,
     'gemini_pending_results_mismatch': '/body/tools',
     'invalid_access_snapshot': None,
+    'invalid_auto_compact_override': None,
     'invalid_caller_identity': None,
     'invalid_capture_policy': None,
     'invalid_function_declarations': '/body/tools',

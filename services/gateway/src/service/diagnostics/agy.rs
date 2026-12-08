@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::{TraceContext, identity_hash, now};
 use crate::error::AppError;
-use crate::model::account::Account;
+use crate::model::account::{Account, normalize_agy_auto_compact};
 use crate::model::request_diagnostics::{
     AgyTuiDiagnostic, AttemptDiagnostic, DiagnosticContext, DiagnosticParameters,
     DiagnosticSessions, DiagnosticTokens, ExecutionLocation, GeminiDiagnosticUsage,
@@ -266,6 +266,14 @@ impl AgyAttemptTrace {
                 .filter(|_| status.is_none() || provider_http_status.is_some())
                 .map(str::to_owned),
             provider_http_status,
+            // 只保留规范阈值，空串表示原厂默认；不合规的私有值不进入诊断。
+            auto_compact_override: report["auto_compact_override"]
+                .as_str()
+                .filter(|value| normalize_agy_auto_compact(value).as_deref() == Some(*value))
+                .map(str::to_owned),
+            compact_restart: report["compact_restart"]
+                .as_bool()
+                .filter(|restart| *restart),
         };
         let context = self.record.context.as_mut().expect("AGY固定上下文");
         if diagnostic == AgyTuiDiagnostic::default() || context.agy_tui_diagnostic.is_some() {
@@ -1556,6 +1564,7 @@ mod tests {
                 "prompt_written_ms": 0, "pty_output_after_write_ms": 21,
                 "pty_pending_input_bytes": 0, "cli_process_state": "T",
                 "error_code": "oauth_token_expired", "provider_http_status": 401,
+                "auto_compact_override": "800K", "compact_restart": true,
                 "log": "合成私有日志"
             }
         });
@@ -1590,7 +1599,8 @@ mod tests {
         }
         let mut different = receipt.clone();
         different["tui_diagnostic"] = json!({"error_code": "provider_rate_limit", "provider_http_status": 403,
-            "pty_pending_input_bytes": -2, "cli_process_state":"合成私有进程状态"});
+            "pty_pending_input_bytes": -2, "cli_process_state":"合成私有进程状态",
+            "auto_compact_override": "800k", "compact_restart": false});
         assert!(!observer.tui_diagnostic(&different));
         assert!(observer.tui_diagnostic(&receipt));
         receipt["tui_diagnostic"]["error_code"] = json!("provider_rate_limit");
@@ -1620,6 +1630,8 @@ mod tests {
             Some("oauth_token_expired")
         );
         assert!(diagnostic.native_output_ms.is_none() && diagnostic.provider_http_status.is_none());
+        assert_eq!(diagnostic.auto_compact_override.as_deref(), Some("800K"));
+        assert_eq!(diagnostic.compact_restart, Some(true));
         assert!(
             !serde_json::to_string(diagnostic)
                 .unwrap()

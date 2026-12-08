@@ -165,6 +165,8 @@ async def verify_agy_timeout(page, dialog):
     await expect(dialog.locator('[data-agy-tui-stage]')).to_have_text('开始写入 CLI 提示')
     await expect(dialog.locator('[data-agy-tui-error]')).to_have_count(0)
     await expect(dialog.get_by_text('清理前终端待取输入', exact=True)).to_have_count(0)
+    # 旧内核未报告阈值时不显示该项。
+    await expect(dialog.locator('[data-agy-auto-compact]')).to_have_count(0)
     await page.keyboard.press('Escape')
     attempt['context']['agy_tui_diagnostic'] = {
         'prompt_written_ms': 0, 'pty_output_after_write_ms': 17,
@@ -175,6 +177,16 @@ async def verify_agy_timeout(page, dialog):
     await expect(dialog.get_by_text('写入后首次读到终端字节', exact=True).locator('+ dd')).to_have_text('17 ms')
     await expect(dialog.get_by_text('清理前终端待取输入', exact=True).locator('+ dd')).to_have_text('0 字节')
     await expect(dialog.get_by_text('清理前 CLI 进程状态', exact=True).locator('+ dd')).to_have_text('已暂停')
+    await page.keyboard.press('Escape')
+    attempt['context']['agy_tui_diagnostic'].update(auto_compact_override='800K', compact_restart=True)
+    await open_detail.click()
+    await dialog.get_by_role('tab', name='请求链路', exact=True).click()
+    await expect(dialog.locator('[data-agy-auto-compact]')).to_have_text('800K · 阈值变化后已换进程接续')
+    await page.keyboard.press('Escape')
+    attempt['context']['agy_tui_diagnostic'].update(auto_compact_override='', compact_restart=None)
+    await open_detail.click()
+    await dialog.get_by_role('tab', name='请求链路', exact=True).click()
+    await expect(dialog.locator('[data-agy-auto-compact]')).to_have_text('AGY 默认')
     await page.keyboard.press('Escape')
     attempt['context']['agy_tui_diagnostic'] = {
         'prompt_written_ms': 0, 'cli_input_ms': 42, 'error_code': 'oauth_token_expired'}

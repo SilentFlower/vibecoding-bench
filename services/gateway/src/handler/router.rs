@@ -30,11 +30,11 @@ use crate::config::Config;
 use crate::error::AppError;
 use crate::middleware::auth::{admin_auth, extract_key};
 use crate::model::account::{
-    Account, AccountAuthType, AccountPromptPlacement, AccountStatus, AgyProgressPrompt,
-    CanonicalEnvData, CanonicalProcessData, CanonicalPromptEnvData, CliProcessImport,
-    DEFAULT_UPSTREAM_SESSION_POOL_SIZE, DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY,
+    AGY_AUTO_COMPACT_INVALID, Account, AccountAuthType, AccountPromptPlacement, AccountStatus,
+    AgyProgressPrompt, CanonicalEnvData, CanonicalProcessData, CanonicalPromptEnvData,
+    CliProcessImport, DEFAULT_UPSTREAM_SESSION_POOL_SIZE, DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY,
     DEFAULT_UPSTREAM_SESSION_TTL_MINUTES, OAuthCredentialImport, TuiCliVersion,
-    TuiSystemPromptPolicy,
+    TuiSystemPromptPolicy, normalize_agy_auto_compact,
 };
 use crate::model::api_token::{self, ApiToken};
 use crate::model::credential_ownership::CredentialOwnershipInput;
@@ -703,6 +703,7 @@ fn account_api_value(account: &Account) -> Value {
     } else if account.is_claude_code() {
         if let Some(row) = value.as_object_mut() {
             row.remove("agy_progress_prompt");
+            row.remove("agy_auto_compact_override");
         }
         crate::service::tui_backend::append_v1_system_prompt(
             &mut value,
@@ -720,6 +721,7 @@ struct CreateAccountRequest {
     agy_system_prompt_homoglyph_enabled: Option<bool>,
     agy_system_prompt_as_user_reminder: Option<bool>,
     agy_progress_prompt: Option<AgyProgressPrompt>,
+    agy_auto_compact_override: Option<String>,
     claude_subagent_prompt: Option<AccountPromptPlacement>,
     client_system_prompt_policy: Option<ClientSystemPromptPolicy>,
     agy_gif_frames_enabled: Option<bool>,
@@ -1374,6 +1376,12 @@ async fn create_account(
     if platform != "antigravity" && req.agy_progress_prompt.is_some() {
         return Err(AppError::BadRequest("进度提示仅适用于 AGY 账号".into()));
     }
+    if platform != "antigravity" && req.agy_auto_compact_override.is_some() {
+        return Err(AppError::BadRequest("自动压缩阈值仅适用于 AGY 账号".into()));
+    }
+    let agy_auto_compact_override =
+        normalize_agy_auto_compact(req.agy_auto_compact_override.as_deref().unwrap_or_default())
+            .ok_or_else(|| AppError::BadRequest(AGY_AUTO_COMPACT_INVALID.into()))?;
     if platform != "claude_code" && req.claude_subagent_prompt.is_some() {
         return Err(AppError::BadRequest("子代理提示仅适用于 Claude 账号".into()));
     }
@@ -1461,6 +1469,7 @@ async fn create_account(
             .unwrap_or(false),
         agy_system_prompt_as_user_reminder: agy_user_reminder,
         agy_progress_prompt: req.agy_progress_prompt.unwrap_or_default(),
+        agy_auto_compact_override,
         claude_subagent_prompt: req.claude_subagent_prompt.unwrap_or_default(),
         ignore_client_system_prompt: matches!(policy, Some(ClientSystemPromptPolicy::Ignore)),
         native_system_prompt_as_user_reminder: backend == "native293"
@@ -1884,6 +1893,9 @@ async fn update_account(
     }
     if updates.get("agy_progress_prompt").is_some() {
         return Err(AppError::BadRequest("进度提示仅适用于 AGY 账号".into()));
+    }
+    if updates.get("agy_auto_compact_override").is_some() {
+        return Err(AppError::BadRequest("自动压缩阈值仅适用于 AGY 账号".into()));
     }
     if updates.get("agy_system_prompt_as_user_reminder").is_some() {
         return Err(AppError::BadRequest(
@@ -4701,6 +4713,129 @@ mod tests {
             &app, Method::POST, "/admin/accounts",
             json!({"email":"cc-policy@example.invalid","setup_token":"synthetic","client_system_prompt_policy":"independent"}),
         ).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// AGY 自动压缩阈值按账号独立保存、规范化与回读，非法写法和非 AGY 账号受控拒绝。@return 无。
+    #[tokio::test]
+    async fn agy_auto_compact_override_is_an_independent_account_setting() {
+        let (app, _, _, pool, service) = test_router_with_scheduling(true).await;
+        let mut ids = Vec::new();
+        for index in 0..2 {
+            let (status, saved) = account_admin_json(
+                &app,
+                Method::POST,
+                "/admin/accounts",
+                json!({"email":format!("agy-compact-{index}@example.invalid"),"setup_token":"synthetic"}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+            let id = saved["id"].as_i64().unwrap();
+            assert!(saved.get("agy_auto_compact_override").is_none());
+            sqlx::query("UPDATE accounts SET platform='antigravity',auth_type='oauth' WHERE id=$1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO account_credential_states(account_id,generation,phase,updated_at_ms) VALUES($1,1,'ready',0)")
+                .bind(id).execute(&pool).await.unwrap();
+            ids.push(id);
+        }
+        // 两个账号各自保存，简写单位统一大写，首尾空白去除。
+        for (id, input, expected) in [(ids[0], "800k", "800K"), (ids[1], " 90% ", "90%")] {
+            let (status, saved) = account_admin_json(
+                &app,
+                Method::PUT,
+                &format!("/admin/accounts/{id}"),
+                json!({"agy_auto_compact_override":input}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(saved["agy_auto_compact_override"], expected);
+        }
+        let first = format!("/admin/accounts/{}", ids[0]);
+        for invalid in [
+            json!("0"),
+            json!("120%"),
+            json!("abc"),
+            json!("0K"),
+            json!("123456789"),
+            json!(true),
+        ] {
+            let (status, _) = account_admin_json(
+                &app,
+                Method::PUT,
+                &first,
+                json!({"agy_auto_compact_override":invalid}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+        }
+        // 局部更新其他字段时保留原阈值。
+        let (status, saved) = account_admin_json(
+            &app,
+            Method::PUT,
+            &first,
+            json!({"name":"已编辑","agy_progress_prompt":"system"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["agy_auto_compact_override"], "800K");
+        // 清空即恢复原厂默认。
+        let (status, saved) = account_admin_json(
+            &app,
+            Method::PUT,
+            &format!("/admin/accounts/{}", ids[1]),
+            json!({"agy_auto_compact_override":""}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["agy_auto_compact_override"], "");
+        let (status, detail) = account_admin_json(&app, Method::GET, &first, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["agy_auto_compact_override"], "800K");
+        let (status, listed) = account_admin_json(
+            &app,
+            Method::GET,
+            "/admin/accounts?platform=antigravity",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        for (id, expected) in ids.iter().zip(["800K", ""]) {
+            let account = service.get_account(*id).await.unwrap();
+            assert_eq!(account.agy_auto_compact_override, expected);
+            let rows = listed["data"].as_array().unwrap();
+            assert!(
+                rows.iter().any(|row| {
+                    row["id"] == *id && row["agy_auto_compact_override"] == expected
+                })
+            );
+        }
+        // Claude 账号不接受也不展示该设置。
+        let (status, _) = account_admin_json(
+            &app,
+            Method::POST,
+            "/admin/accounts",
+            json!({"email":"cc-compact@example.invalid","setup_token":"synthetic","agy_auto_compact_override":"800K"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, claude) = account_admin_json(
+            &app,
+            Method::POST,
+            "/admin/accounts",
+            json!({"email":"cc-compact-plain@example.invalid","setup_token":"synthetic"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, _) = account_admin_json(
+            &app,
+            Method::PUT,
+            &format!("/admin/accounts/{}", claude["id"]),
+            json!({"agy_auto_compact_override":"800K"}),
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 

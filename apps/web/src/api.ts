@@ -83,6 +83,7 @@ export interface Account {
   agy_system_prompt_homoglyph_enabled?: boolean
   agy_system_prompt_as_user_reminder?: boolean
   agy_progress_prompt?: AgyProgressPrompt
+  agy_auto_compact_override?: string
   claude_subagent_prompt?: AccountPromptPlacement
   client_system_prompt_policy?: ClientSystemPromptPolicy
   agy_gif_frames_enabled?: boolean
@@ -698,6 +699,8 @@ export interface DiagnosticContext {
     native_output_ms?: number | null
     error_code?: string | null
     provider_http_status?: number | null
+    auto_compact_override?: string | null
+    compact_restart?: boolean | null
   } | null
   tui_reservation_id?: string | null
   tui_body_source?: 'interactive_cli' | 'account_sender' | null

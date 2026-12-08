@@ -217,6 +217,30 @@ impl AccountPromptPlacement {
 /// AGY 账号独立的进度提示落点。
 pub type AgyProgressPrompt = AccountPromptPlacement;
 
+/// 管理端与 AGY 账号服务共用的阈值格式提示。
+pub(crate) const AGY_AUTO_COMPACT_INVALID: &str =
+    "自动压缩阈值须为正整数 token 数、K/M 简写（如 800K、0.5M）或 1%～100%";
+
+/// 规范化 AGY CLI 自动压缩阈值，规则与账号内 V2 监督器一致。
+/// 原厂 1.5.20 接受 token 数、`K`/`M` 简写和 `1%～100%`；空串表示沿用原厂默认阈值。
+/// @param value 管理端提交的阈值。@return 去除首尾空白、简写单位大写后的值；格式无效时为空。
+pub(crate) fn normalize_agy_auto_compact(value: &str) -> Option<String> {
+    let value = value.trim().to_ascii_uppercase();
+    if value.is_empty() {
+        return Some(value);
+    }
+    let valid = Regex::new(
+        r"^(?:[1-9][0-9]{0,7}|(?:0|[1-9][0-9]{0,4})(?:\.[0-9]{1,3})?[KM]|(?:[1-9][0-9]?|100)%)$",
+    )
+    .unwrap()
+    .is_match(&value);
+    // 简写数值须为正；`0K` 不是关闭压缩，只会被原厂当作无效设置。
+    let positive = value
+        .strip_suffix(['K', 'M'])
+        .is_none_or(|number| number.parse::<f64>().is_ok_and(|number| number > 0.0));
+    (valid && positive).then_some(value)
+}
+
 /// Claude 账号开启减少子代理调用时使用的固定提示。
 pub(crate) const CLAUDE_SUBAGENT_INSTRUCTION: &str =
     "When the user explicitly asks to use subagents, use them as requested. Otherwise, work directly in the current conversation and delegate only when necessary to complete the task.";
@@ -237,6 +261,9 @@ pub struct Account {
     /// 账号的进度提示位置，缺省关闭。
     #[serde(default)]
     pub agy_progress_prompt: AgyProgressPrompt,
+    /// AGY V2 进程的自动压缩阈值，空串沿用原厂默认。
+    #[serde(default)]
+    pub agy_auto_compact_override: String,
     /// Claude 账号减少子代理调用的提示位置，缺省关闭。
     #[serde(default)]
     pub claude_subagent_prompt: AccountPromptPlacement,

@@ -61,12 +61,12 @@ agy_registration_archive=agy-1.5.20-registered-candidates.tar.gz
 )
 (
     cd "$agy_registration_dir"
-    printf '%s  %s\n' 497e5a5a3d4c01b5178af51a1eb036c2e0bceb6fd95a3733db4eb8196d1ebb96 "$agy_registration_archive" | sha256sum -c -
+    printf '%s  %s\n' 8d27049c9e77962996d2b8a8d106f095b205e5f889ef3b8a285021216c8a63b0 "$agy_registration_archive" | sha256sum -c -
     tar --no-same-owner -xzf "$agy_registration_archive"
 )
 for agy_kernel in \
     5b65495f5061e836ac5fae3abcf33664ac386f1cd8a341badad298b3806714a7 \
-    15ec89d621eadfb6feb760070f8162f6dda5f3feb9c73cd6c16ede62b2bea2f7; do
+    136fa84ddd9e0156e8feab9fcd7bd313913e42b25586114eafc44a28304618e3; do
     sudo python3 -B deploy/flower2api/manage.py stage-agy-kernel --env "$AGY_ENV_FILE" \
         --environment-id "$AGY_ENVIRONMENT_ID" --source "$agy_registration_dir/$agy_kernel/agy_runtime"
 done

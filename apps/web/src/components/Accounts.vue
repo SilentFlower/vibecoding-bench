@@ -361,6 +361,7 @@ const form = ref({
   platform: 'claude_code',
   agy_system_prompt_homoglyph_enabled: false,
   agy_progress_prompt: 'off' as AgyProgressPrompt,
+  agy_auto_compact_override: '',
   claude_subagent_prompt: 'off' as AccountPromptPlacement,
   client_system_prompt_policy: 'replace',
   agy_gif_frames_enabled: false,
@@ -401,6 +402,7 @@ function selectAccountPlatform(value:string): void {
   form.value.setup_token=''; form.value.access_token=''; form.value.refresh_token=''; form.value.expires_at='';
   form.value.agy_system_prompt_homoglyph_enabled=false;
   form.value.agy_progress_prompt='off';
+  form.value.agy_auto_compact_override='';
   form.value.claude_subagent_prompt='off';
   form.value.client_system_prompt_policy=value==='antigravity'?'independent':'replace';
   form.value.agy_gif_frames_enabled=false;
@@ -656,6 +658,7 @@ function openCreate() {
     platform: 'claude_code',
     agy_system_prompt_homoglyph_enabled: false,
     agy_progress_prompt: 'off',
+    agy_auto_compact_override: '',
     claude_subagent_prompt: 'off',
     client_system_prompt_policy: 'replace',
     agy_gif_frames_enabled: false,
@@ -710,6 +713,7 @@ function openEdit(a: Account) {
     platform: a.platform ?? 'claude_code',
     agy_system_prompt_homoglyph_enabled: a.agy_system_prompt_homoglyph_enabled ?? false,
     agy_progress_prompt: a.agy_progress_prompt ?? 'off',
+    agy_auto_compact_override: a.agy_auto_compact_override ?? '',
     claude_subagent_prompt: a.claude_subagent_prompt ?? 'off',
     client_system_prompt_policy: a.client_system_prompt_policy
       ?? (a.platform === 'antigravity' ? (a.agy_system_prompt_as_user_reminder ? 'user_reminder' : 'independent')
@@ -807,6 +811,12 @@ async function reloadBackend(keepDraft = backendSaveIssue.value !== null): Promi
       }
       editBaseline.value.agy_progress_prompt = fresh.agy_progress_prompt;
     }
+    if (fresh.agy_auto_compact_override !== undefined) {
+      if (form.value.agy_auto_compact_override === editBaseline.value.agy_auto_compact_override) {
+        form.value.agy_auto_compact_override = fresh.agy_auto_compact_override;
+      }
+      editBaseline.value.agy_auto_compact_override = fresh.agy_auto_compact_override;
+    }
     if (fresh.claude_subagent_prompt !== undefined) {
       if (form.value.claude_subagent_prompt === editBaseline.value.claude_subagent_prompt) {
         form.value.claude_subagent_prompt = fresh.claude_subagent_prompt;
@@ -864,6 +874,22 @@ function acceptSavedSettings(
 }
 
 /**
+ * 按网关同一规则规范化 AGY 自动压缩阈值：token 数、K/M 简写或 1%～100%，空值沿用 AGY 默认。
+ * @param value 输入框原文。
+ * @return 去除首尾空白并大写简写单位后的阈值。
+ */
+function agyAutoCompactInput(value: string): string {
+  const normalized = value.trim().toUpperCase();
+  const valid = normalized === ''
+    || /^(?:[1-9][0-9]{0,7}|(?:0|[1-9][0-9]{0,4})(?:\.[0-9]{1,3})?[KM]|(?:[1-9][0-9]?|100)%)$/.test(normalized);
+  // 简写数值须为正，0K 不是关闭压缩。
+  if (!valid || (/[KM]$/.test(normalized) && Number(normalized.slice(0, -1)) <= 0)) {
+    throw new Error('自动压缩阈值须为正整数 token 数、K/M 简写（如 800K、0.5M）或 1%～100%，留空使用 AGY 默认');
+  }
+  return normalized;
+}
+
+/**
  * 规整并校验额度输入，拒绝空值和越界数值，避免误将限制关闭。
  * @param value 输入框当前值。
  * @param label 用于错误提示的窗口名称。
@@ -878,7 +904,7 @@ function usageLimitInput(value: unknown, label: string): number {
   return number;
 }
 
-const agyFormKeys = ['platform','agy_system_prompt_homoglyph_enabled','agy_progress_prompt','client_system_prompt_policy','agy_gif_frames_enabled','agy_disable_safety_filtering','name','email','auth_type','access_token','refresh_token','expires_at','proxy_url','proxy_id','proxy_revision','concurrency','priority','rpm_limit'];
+const agyFormKeys = ['platform','agy_system_prompt_homoglyph_enabled','agy_progress_prompt','agy_auto_compact_override','client_system_prompt_policy','agy_gif_frames_enabled','agy_disable_safety_filtering','name','email','auth_type','access_token','refresh_token','expires_at','proxy_url','proxy_id','proxy_revision','concurrency','priority','rpm_limit'];
 const agyUpdateKeys = [...agyFormKeys, 'five_hour_usage_limit_percent', 'seven_day_usage_limit_percent'];
 
 /** 保存账号（新建或更新）。@return 保存完成后的空结果。 */
@@ -889,6 +915,7 @@ async function save() {
   try {
     applyNumberDrafts();
     const expiresAt = form.value.expires_at.trim();
+    if (isAgyForm.value) form.value.agy_auto_compact_override = agyAutoCompactInput(form.value.agy_auto_compact_override);
     form.value.five_hour_usage_limit_percent = usageLimitInput(form.value.five_hour_usage_limit_percent, '5 小时');
     form.value.seven_day_usage_limit_percent = usageLimitInput(form.value.seven_day_usage_limit_percent, '7 天');
     if (form.value.upstream_session_pool_size < 0 || form.value.upstream_session_pool_size > 20) {
@@ -1019,8 +1046,10 @@ async function save() {
         upstream_session_refresh_policy: form.value.upstream_session_refresh_policy,
       };
       payload.client_system_prompt_policy = form.value.client_system_prompt_policy;
-      if (isAgyForm.value) payload.agy_progress_prompt = form.value.agy_progress_prompt;
-      else payload.claude_subagent_prompt = form.value.claude_subagent_prompt;
+      if (isAgyForm.value) {
+        payload.agy_progress_prompt = form.value.agy_progress_prompt;
+        payload.agy_auto_compact_override = form.value.agy_auto_compact_override;
+      } else payload.claude_subagent_prompt = form.value.claude_subagent_prompt;
       if (expiresAt) payload.expires_at = Number(expiresAt);
       applyProxyChoice(payload);
       if (isAgyForm.value) for (const key of Object.keys(payload)) if (!agyFormKeys.includes(key)) delete payload[key];
@@ -1618,6 +1647,7 @@ function applyOAuthResult() {
     platform: oauthPlatform.value,
     agy_system_prompt_homoglyph_enabled: false,
     agy_progress_prompt: 'off',
+    agy_auto_compact_override: '',
     claude_subagent_prompt: 'off',
     client_system_prompt_policy: oauthPlatform.value === 'antigravity' ? 'independent' : 'replace',
     agy_gif_frames_enabled: false,
@@ -1891,7 +1921,7 @@ async function copyText(text: string) {
         </template>
         <div class="account-overview-section-head"><h3>请求配置</h3><button type="button" @click="changeWorkspaceTab('scheduling')">调度详情<ArrowRight :size="14" /></button></div>
         <EntityBlock class="account-overview-block">
-          <dl v-if="detailAccount.platform === 'antigravity'" class="account-overview-settings"><div><dt>并发</dt><dd>{{ detailAccount.current_concurrency ?? '—' }} / {{ detailAccount.concurrency }}</dd></div><div><dt>RPM</dt><dd>{{ cardRpm(detailAccount) ?? '—' }} / {{ detailAccount.rpm_limit || '不限' }}</dd></div><div><dt>调度优先级</dt><dd>{{ detailAccount.priority }}</dd></div></dl>
+          <dl v-if="detailAccount.platform === 'antigravity'" class="account-overview-settings"><div><dt>并发</dt><dd>{{ detailAccount.current_concurrency ?? '—' }} / {{ detailAccount.concurrency }}</dd></div><div><dt>RPM</dt><dd>{{ cardRpm(detailAccount) ?? '—' }} / {{ detailAccount.rpm_limit || '不限' }}</dd></div><div><dt>调度优先级</dt><dd>{{ detailAccount.priority }}</dd></div><div><dt>自动压缩阈值</dt><dd data-agy-auto-compact-value>{{ detailAccount.agy_auto_compact_override || 'AGY 默认' }}</dd></div></dl>
           <dl v-else class="account-overview-settings"><div><dt>并发上限</dt><dd>{{ detailAccount.concurrency }}</dd></div><div><dt>RPM 上限</dt><dd>{{ detailAccount.rpm_limit || '不限' }}</dd></div><div><dt>调度优先级</dt><dd>{{ detailAccount.priority }}</dd></div></dl>
         </EntityBlock>
         <div class="account-overview-actions">
@@ -2003,6 +2033,8 @@ async function copyText(text: string) {
                 :options="accountPromptPositions" @update:model-value="selectAgyProgressPromptPosition" />
               <p class="form-help">在支持此设置的内核上，新会话使用保存后的位置。使用原生默认系统词时，选择「追加到用户提醒」应用进度提示。</p>
             </template>
+            <label class="approved-field"><span>自动压缩阈值</span><Input v-model="form.agy_auto_compact_override" data-agy-auto-compact autocomplete="off" spellcheck="false" placeholder="留空 = AGY 默认（新模型约 512K）" /></label>
+            <p class="form-help">仅对 1.5.20 V2 生效。可填 token 数（700000）、K/M 简写（800K、0.5M）或百分比（90%），最高为模型上下文上限，无法完全关闭。保存后同账号会话的下一轮请求按新值运行。</p>
             <Checkbox v-model="form.agy_gif_frames_enabled" class="account-check"><strong>GIF 抽帧兼容</strong><small>开启后每张 GIF 最多抽取 8 帧 PNG。</small></Checkbox>
             <Checkbox v-model="form.agy_disable_safety_filtering" class="account-check"><strong>使用 AGY 原生安全开关</strong><small>启用 disableSafetyFiltering，由 AGY 生成安全字段。客户端逐类阈值在关闭时应用。</small></Checkbox>
             <div v-if="editing" class="account-form-actions">

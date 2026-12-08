@@ -2316,6 +2316,57 @@ transport.submit(prepared, body, ttfb_timeout).await
 - 固定 V2 的隔离回环覆盖两个入口的普通及流式请求和同形体两种状态。`ignore` 时核对模型实收的原厂默认系统段、未进入实收正文的客户端系统词和零长度回执。工具等待期间修改账号设置后，原回填沿已冻结的策略交付一次。
 - `agy_progress_prompt_migration_keeps_legacy_reminders` 核对旧模式迁移与重跑。账号页和固定候选回环核对开关独立保存、两个实际落点、原生默认系统词、辅助请求及修改配置后的原 ID 回填。
 
+## Scenario: AGY 账号自动压缩阈值
+
+### 1. Scope / Trigger
+
+- 修改 AGY 账号的 `agy_auto_compact_override`、V2 私有信封阈值字段、绑定能力位 `agy_auto_compact_protocol`、1.5.20 V2 起进程环境或热进程复用判定时适用。V1 与已退役的 1.5.9 不支持该设置。
+
+### 2. Signatures
+
+- `POST /admin/accounts`、`PUT /admin/accounts/{id}`、账号详情和列表使用 `agy_auto_compact_override: string`。空串表示沿用 AGY 原厂阈值（新模型约 512K）。Claude 账号的管理响应不含该字段。
+- `model::account::normalize_agy_auto_compact(value: &str) -> Option<String>`：去除首尾空白，`k`/`m` 统一大写；空串返回 `Some("")`，非法写法返回 `None`。错误文案常量为 `AGY_AUTO_COMPACT_INVALID`。
+- SQLite 迁移 `gateway.agy-auto-compact.25` 与 PostgreSQL 初始化增加 `agy_auto_compact_override TEXT NOT NULL DEFAULT ''`，见 [迁移登记](settings-database.md)。
+- 私有绑定中的 `agy_auto_compact_protocol=1` 表示账号发送器可透传、已选 V2 内核可注入阈值。`AgySubmission.auto_compact_override: Option<String>` 使用 `skip_serializing_if = "Option::is_none"`；发送器把它写为监督器提交的 `auto_compact_override`。
+- 1.5.20 V2 内核：`auto_compact.normalize(value) -> str`、`interactive.AUTO_COMPACT = True`、`Terminal(..., resume, compact='')`、`Conversation(..., compact='')` 与 `run_turn(..., compact='')`。诊断字段 `tui_diagnostic.auto_compact_override`（实际应答进程的阈值，空串为原厂默认）与 `tui_diagnostic.compact_restart`（因阈值变化换进程时为 `true`）。
+
+### 3. Contracts
+
+- 取值只接受三种写法：正整数 token 数 `^[1-9][0-9]{0,7}$`、简写 `^(0|[1-9][0-9]{0,4})(\.[0-9]{1,3})?[KM]$` 且数值大于 0、百分比 `^([1-9][0-9]?|100)%$`。网关、管理页与监督器使用同一规则；网关保存规范值，监督器只接受规范值。
+- 网关在 `prepare` 与 `prepare_existing_binding` 读取账号时冻结阈值：能力位为 1、请求后端为 `agy_tui` 且账号值非空，`PreparedTransport` 才持有该值。只有 `AgyOperation::Generate` 写入私有信封；搜索与预热不携带。字段省略时信封与旧版逐字节一致，旧发送器的 `deny_unknown_fields` 不受影响。
+- 编排器只在镜像标签 `vibebench.agy-auto-compact-protocol="1"`、V2 后端且已选内核清单含 `auto_compact.py` 时写入能力位。
+- 监督器在 `validate_submission` 之前取出并校验 `auto_compact_override`，缺省视为空串。起新进程时，有值写入 `AGY_CLI_AUTO_COMPACT_OVERRIDE`，空值不设置。会话沿用的旧登记内核没有 `AUTO_COMPACT` 时按原厂默认启动。
+- 复用空闲热进程前比较该进程启动时的阈值与本次请求值。不一致时关闭旧进程，由新进程以原生 `--resume` 接续同一会话，会话 ID、历史与工具归属不变，并在诊断记录 `compact_restart=true`。保存配置不主动重启空闲进程。
+- 待回填工具批次只能由原进程接收：热续回填沿原进程交付，诊断记录原进程阈值；中断恢复的 `required_actor` 不因阈值差异判为不可复用，避免返回 `agy_tui_session_uncertain`。批次结束后的下一轮再换进程。
+- AGY 没有完全关闭自动压缩的开关。超过模型上下文窗口的值由原厂处理，断网回环以 `5M` 验证进程正常启动并应答，网关不另设上限。
+
+### 4. Validation & Error Matrix
+
+| 条件 | 结果 |
+| --- | --- |
+| 管理端提交 `0`、`0K`、`120%`、`abc`、九位以上数字或非字符串 | 400，提示三种写法 |
+| Claude 账号创建或更新提交该字段 | 400「自动压缩阈值仅适用于 AGY 账号」 |
+| 局部更新未提交该字段 | 保留已存阈值 |
+| 绑定缺少能力位、非 V2 后端或账号值为空 | 私有信封省略字段，监督器按原厂默认启动 |
+| 私有信封携带空串或非规范值 | 发送器拒绝「AGY自动压缩阈值无效」 |
+| 监督器收到非规范值 | 起进程前拒绝 `invalid_auto_compact_override` |
+| 空闲热进程阈值与本次不同 | 关闭旧进程，新进程 `--resume` 接续，`compact_restart=true` |
+| 待回填工具批次期间改值 | 原进程交付本批结果，下一轮换进程，不返回 409 |
+
+### 5. Scenarios and Examples
+
+- 账号保存 `800k` 后回读 `800K`。同一会话下一轮由带 `AGY_CLI_AUTO_COMPACT_OVERRIDE=800K` 的新进程 `--resume` 原会话应答，诊断显示 `800K · 阈值变化后已换进程接续`；再下一轮复用该进程。
+- 清空阈值后，下一轮换回不带该变量的进程，诊断阈值为空串，管理页显示「AGY 默认」。
+- 工具等待期间改为 `90%`：回填仍由 `800K` 的原进程完成，之后的新问题才由 `90%` 的新进程接续。
+- 错误用法：在网关之外把阈值放入 `system_prompt_policy` 或在信封中总是写 `auto_compact_override: ""`。前者混入系统词回执核对，后者让旧发送器以未知字段拒绝。正确做法是独立的可选字段，空值省略。
+
+### 6. Tests Required
+
+- `agy_auto_compact_override_is_an_independent_account_setting` 核对两个 AGY 账号独立保存、规范化、非法值、局部更新保留、清空、详情列表读回与 Claude 账号拒绝。`agy_auto_compact_migration_preserves_saved_threshold` 核对迁移默认值与重跑保留。
+- `agy_auto_compact_override_is_optional_and_normalized` 核对规范化矩阵、省略字段时信封不含该键、非规范值被拒。`tui_diagnostic_survives_a_finished_http_attempt` 核对诊断字段解析与非规范值丢弃。
+- `test_tui_auto_compact_override_starts_process_and_restarts_idle_session` 核对监督器校验、PTY 环境注入、改值换进程、热续回填沿原进程、清空与单轮路径。`test_auto_compact_binding_requires_image_label_and_registered_kernel` 核对标签、V2 内核与 V1 内核三种绑定。
+- `verify_agy_native_loopback.py --auto-compact` 在断网容器使用真实 AGY 1.5.20 核对进程环境、换进程后原生会话不变、`5M` 可启动、工具等待期间改值和能力缺失回退。`verify_agy_accounts_ui.py` 核对保存、回读、非法提示与 390px 布局。
+
 ## Scenario: 反重力工具续轮与开流失败边界
 
 ### 1. Scope / Trigger

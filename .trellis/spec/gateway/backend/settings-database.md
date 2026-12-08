@@ -254,6 +254,8 @@ apps/web/src/components/Accounts.vue
 - claude_subagent_prompt_is_an_independent_account_setting 核对创建、更新、非法值拒绝和详情列表读回。claude_subagent_prompt_migration_preserves_saved_placement 核对迁移前账号的默认值和重跑后的保存值。
 - 原生回环按系统段与用户消息的实收位置核对一次追加和报文封口。V2 的 ColdHistory 测试核对提示词参数、原提醒顺序与公开工具回执摘要。
 
+`gateway.agy-auto-compact.25` 登记 `accounts.agy_auto_compact_override TEXT NOT NULL DEFAULT ''`，空串表示沿用 AGY 原厂阈值。PostgreSQL 初始化幂等补列，重跑保留已保存的阈值；只经 AGY 账号更新的 `update_options` 写入，凭据刷新和普通资料编辑不覆盖。取值规则、私有信封与换进程合同见 [AGY 账号自动压缩阈值](service-architecture.md#scenario-agy-账号自动压缩阈值)。
+
 ## 时间字段
 
 - 后端持久化时间优先使用 RFC3339 字符串。

@@ -385,6 +385,8 @@ struct RuntimeBinding {
     #[serde(default)]
     agy_progress_prompt_protocol: u32,
     #[serde(default)]
+    agy_auto_compact_protocol: u32,
+    #[serde(default)]
     agy_request_backend: Option<String>,
     #[serde(default)]
     tui_predecessors: Vec<TuiBindingProof>,
@@ -686,6 +688,8 @@ pub struct PreparedTransport {
     agy_tui_stream: bool,
     agy_tui: bool,
     agy_progress_prompt: bool,
+    /// 绑定确认发送器与 V2 内核支持时冻结的账号阈值，空值不进入私有信封。
+    agy_auto_compact_override: Option<String>,
     tui_predecessors: Vec<TuiBindingProof>,
     tui_oauth_profile: Option<Map<String, Value>>,
 }
@@ -748,6 +752,7 @@ impl PreparedTransport {
             agy_tui_stream: false,
             agy_tui: false,
             agy_progress_prompt: false,
+            agy_auto_compact_override: None,
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
         })
@@ -1029,6 +1034,10 @@ impl PreparedTransport {
             tui_history_fork,
             gif_frames,
             disable_safety_filtering,
+            // 阈值只作用于 V2 交互生成进程，搜索和预热不携带。
+            auto_compact_override: (operation == AgyOperation::Generate)
+                .then(|| self.agy_auto_compact_override.clone())
+                .flatten(),
         };
         let mut request = client
             .post(format!("{}{}", binding.endpoint, operation.path()))
@@ -1115,6 +1124,7 @@ async fn prepare_transport(
             agy_tui_stream: false,
             agy_tui: false,
             agy_progress_prompt: false,
+            agy_auto_compact_override: None,
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
         });
@@ -3399,6 +3409,7 @@ async fn prepare_existing_binding(
     let Some(RuntimeBinding {
         binding,
         agy_progress_prompt_protocol,
+        agy_auto_compact_protocol,
         agy_request_backend,
         tui_predecessors,
         tui_oauth_profile,
@@ -3424,9 +3435,22 @@ async fn prepare_existing_binding(
         agy_tui_stream: false,
         agy_tui: agy_request_backend.as_deref() == Some("agy_tui"),
         agy_progress_prompt: agy_progress_prompt_protocol == 1,
+        agy_auto_compact_override: agy_auto_compact(
+            account,
+            agy_auto_compact_protocol,
+            agy_request_backend.as_deref(),
+        ),
         tui_predecessors,
         tui_oauth_profile,
     }))
+}
+
+/// 绑定确认发送器与 V2 内核都支持时，冻结账号当前的自动压缩阈值。
+/// @param account 本次准入读取的账号。@param protocol 编排器授予的能力位。@param backend 已选请求后端。
+/// @return 非空阈值；未配置或链路不支持时为空，私有信封随之省略字段。
+fn agy_auto_compact(account: &Account, protocol: u32, backend: Option<&str>) -> Option<String> {
+    (protocol == 1 && backend == Some("agy_tui") && !account.agy_auto_compact_override.is_empty())
+        .then(|| account.agy_auto_compact_override.clone())
 }
 
 /// 分离配置来源与传输，测试可注入仅解析到回环地址的客户端。
@@ -3487,6 +3511,7 @@ async fn prepare_from_runtime(
         agy_generation_seconds,
         agy_tui_stream_seconds,
         agy_progress_prompt_protocol,
+        agy_auto_compact_protocol,
         agy_request_backend,
         tui_predecessors,
         tui_oauth_profile,
@@ -3512,6 +3537,11 @@ async fn prepare_from_runtime(
         agy_tui_stream: agy_tui_stream_seconds == AGY_TUI_STREAM_SECONDS,
         agy_tui: agy_request_backend.as_deref() == Some("agy_tui"),
         agy_progress_prompt: agy_progress_prompt_protocol == 1,
+        agy_auto_compact_override: agy_auto_compact(
+            account,
+            agy_auto_compact_protocol,
+            agy_request_backend.as_deref(),
+        ),
         tui_predecessors,
         tui_oauth_profile,
     })
@@ -5481,6 +5511,7 @@ mod tests {
             agy_tui_stream,
             agy_tui,
             agy_progress_prompt: false,
+            agy_auto_compact_override: None,
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
             account_id: 7,
@@ -6494,6 +6525,7 @@ mod tests {
             agy_tui_stream: false,
             agy_tui: false,
             agy_progress_prompt: false,
+            agy_auto_compact_override: None,
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
             account_id: 7,
@@ -6563,6 +6595,7 @@ mod tests {
             agy_tui_stream: false,
             agy_tui: false,
             agy_progress_prompt: false,
+            agy_auto_compact_override: None,
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
             account_id: 7,
@@ -6603,6 +6636,7 @@ mod tests {
             agy_tui_stream: false,
             agy_tui: false,
             agy_progress_prompt: false,
+            agy_auto_compact_override: None,
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
             account_id: 7,
@@ -6668,6 +6702,7 @@ mod tests {
                 agy_tui_stream: false,
                 agy_tui: false,
                 agy_progress_prompt: false,
+                agy_auto_compact_override: None,
                 tui_predecessors: Vec::new(),
                 tui_oauth_profile: None,
                 account_id: 7,
@@ -6956,6 +6991,7 @@ mod tests {
             agy_tui_stream: false,
             agy_tui: false,
             agy_progress_prompt: false,
+            agy_auto_compact_override: None,
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
             account_id: 7,
@@ -6993,6 +7029,7 @@ mod tests {
                 agy_tui_stream: false,
                 agy_tui: false,
                 agy_progress_prompt: false,
+                agy_auto_compact_override: None,
                 tui_predecessors: Vec::new(),
                 tui_oauth_profile: None,
                 account_id: 7,

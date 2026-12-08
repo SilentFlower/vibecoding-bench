@@ -28,7 +28,7 @@ from .gemini_contract import transport_body
 from .credentials import TOKEN_PATH, publish_access_document, read_private
 from .headless_search import PERMISSIONS, _fields, _only
 from .storage import private_dir
-from . import tui_history, tui_native_history
+from . import auto_compact, tui_history, tui_native_history
 from .tui_caller_tools import CallerTools, _same_json, internal_tools_completed, is_internal_call, tool_definitions
 from .tui_rejections import STANDARD_FIELD
 from .tui_caller_stdio import SERVER
@@ -47,6 +47,7 @@ SYSTEM_PROMPT_POLICY = True
 CLIENT_HISTORY = True
 NATIVE_HISTORY = True
 CURRENT_IMAGES = True
+AUTO_COMPACT = True
 TRANSCRIPT = Path('.gemini/antigravity-cli/brain')
 READY = b'? for shortcuts'
 TERMINAL_STOP_SECONDS = 2
@@ -606,10 +607,10 @@ class TextProjection:
 class Terminal:
     """一个由固定原厂程序占用的私有 PTY。"""
 
-    def __init__(self, image, home, work, model, proxy, resume):
+    def __init__(self, image, home, work, model, proxy, resume, compact=''):
         """建立交互进程。@param image 封存 ELF FD。@param home 账号私有目录。
         @param work 本会话工作区。@param model 已选模型。@param proxy 既有代理。
-        @param resume 原厂会话 UUID 或空。@return 无。
+        @param resume 原厂会话 UUID 或空。@param compact 已核对的自动压缩阈值，空串沿用原厂默认。@return 无。
         """
         self.pending = bytearray()
         self.before_prompt_write = None
@@ -636,6 +637,8 @@ class Terminal:
                    'NO_PROXY': '127.0.0.1,localhost'}
             if proxy:
                 env.update(HTTP_PROXY=proxy, HTTPS_PROXY=proxy, ALL_PROXY=proxy)
+            if compact:
+                env[auto_compact.ENVIRONMENT] = compact
             command = ['/usr/bin/setsid', '--ctty', f'/proc/self/fd/{image}', '--model', model, '--agent', AGENT_NAME]
             if resume:
                 command.extend(['--resume', resume])
@@ -951,11 +954,12 @@ class Conversation:
     """保留同一受管会话的真实 PTY 和当前档案坐标。"""
 
     def __init__(self, image, folder, snapshot, proxy, model, previous, *, tools=None, system='', history=None,
-                 native_history=None):
+                 native_history=None, compact=''):
         """在原生目录新建或恢复进程。@param image 已验执行体。@param folder 原会话目录。
         @param snapshot 当前受管 AT。@param proxy 原账号代理。@param model 已选模型。
         @param previous 已确认上轮坐标。@param tools 标准 MCP 声明。@param system 冻结系统文本。
-        @param history 旧适配器的调用方只读资料。@param native_history 新建会话使用的历史步骤及图片。@return 无。
+        @param history 旧适配器的调用方只读资料。@param native_history 新建会话使用的历史步骤及图片。
+        @param compact 账号自动压缩阈值，空串沿用原厂默认。@return 无。
         """
         self.tools = tools or []
         self.importing = history is not None
@@ -972,6 +976,8 @@ class Conversation:
         self.input_image_count = 0
         self.after_planner = None
         self.model = model
+        # 阈值只在原厂进程启动时读取，复用前由监督器与账号当前值比较。
+        self.compact = compact
         self.resume = previous['session'] if previous else None
         self.cursor = previous['step'] if previous else -1
         self.worker_id = str(uuid4())
@@ -986,7 +992,7 @@ class Conversation:
             self.work = work
             if self.resume and not (self.home / '.gemini/antigravity-cli/conversations' / (self.resume + '.db')).is_file():
                 raise InputError('agy_tui_session_missing')
-            self.terminal = Terminal(image, self.home, work, model, proxy, self.resume)
+            self.terminal = Terminal(image, self.home, work, model, proxy, self.resume, compact)
         except Exception:
             if self.caller:
                 self.caller.close()
@@ -1072,7 +1078,7 @@ class Conversation:
             # 工具信箱跨两次启动复用。旧进程完成的 tools/list 无法证明本次已经发现工具。
             (self.caller.folder / 'listed').unlink(missing_ok=True)
         self.resume, self.cursor = tui_native_history.seed(self.home, steps)
-        self.terminal = terminal = Terminal(image, self.home, self.work, self.model, proxy, self.resume)
+        self.terminal = terminal = Terminal(image, self.home, self.work, self.model, proxy, self.resume, self.compact)
         while READY not in ANSI.sub(b'', terminal.recent):
             terminal.advance(until, cancelled)
         while self.caller and not self.caller.listed(self.home):
@@ -1294,16 +1300,16 @@ class Conversation:
 
 
 def run_turn(image, folder, snapshot, proxy, model, prompt, until, cancelled, previous, *,
-             project=None, system='', before_write=None, diagnostic=None):
+             project=None, system='', before_write=None, diagnostic=None, compact=''):
     """运行独立原厂交互轮并核对结束档案。
     @param image 固定 ELF FD。@param folder 会话根。@param snapshot 同代 AT-only 快照。
     @param proxy 账号代理。@param model 已选公开模型。@param prompt 原文本。
     @param until 原单调截止。@param cancelled 取消通知。@param previous 历史原厂坐标或空。
     @param project SSE 正文回调或空。@param system 冻结系统文本。@param before_write 提交边界回调。
-    @param diagnostic 本轮诊断或空。
+    @param diagnostic 本轮诊断或空。@param compact 账号自动压缩阈值，空串沿用原厂默认。
     @return 原厂会话、步骤、未发正文和实际用量。
     """
-    actor = Conversation(image, folder, snapshot, proxy, model, previous, system=system)
+    actor = Conversation(image, folder, snapshot, proxy, model, previous, system=system, compact=compact)
     try:
         return actor.ask(prompt, until, cancelled, project=project, before_write=before_write, diagnostic=diagnostic)
     finally:
