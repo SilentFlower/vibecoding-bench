@@ -46,6 +46,7 @@ class ToolHistoryChangeDetail(StrEnum):
 
     REWRITTEN_RECEIPT = "rewritten_receipt"
     INTERRUPTED_RECEIPT = "interrupted_receipt"
+    INSTALL_INTERRUPTED_RECEIPT = "install_interrupted_receipt"
     ACTOR_MISSING = "actor_missing"
     ACTOR_DEAD_OR_CLAIMED = "actor_dead_or_claimed"
     RECEIPT_MISMATCH = "receipt_mismatch"

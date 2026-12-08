@@ -2507,6 +2507,7 @@ pub(super) fn tui_tool_history_detail(value: &str) -> Option<&'static str> {
     const DETAILS: &[&str] = &[
         "rewritten_receipt",
         "interrupted_receipt",
+        "install_interrupted_receipt",
         "actor_missing",
         "actor_dead_or_claimed",
         "receipt_mismatch",
@@ -3051,22 +3052,24 @@ pub(super) async fn prepare_tui(
             ));
         }
     }
-    if let Some(error @ AppError::TuiInput { status, code, .. }) = response
+    if let Some(mut error) = response
         .headers()
         .get(TUI_PREPARE_REASON)
         .and_then(|value| value.to_str().ok())
         .and_then(tui_input_rejection)
-        && response.status() == status
+        && let AppError::TuiInput { status, code, detail, .. } = &mut error
+        && response.status() == *status
     {
-        if continuation_only
-            && code == "tool_history_changed"
-            && let Some(detail) = response
-                .headers()
-                .get(TUI_PREPARE_DETAIL)
+        if continuation_only && *code == "tool_history_changed" {
+            let mut details = response.headers().get_all(TUI_PREPARE_DETAIL).iter();
+            *detail = details
+                .next()
+                .filter(|_| details.next().is_none())
                 .and_then(|value| value.to_str().ok())
-                .and_then(tui_tool_history_detail)
-        {
-            super::diagnostics::tui_tool_history_changed(detail);
+                .and_then(tui_tool_history_detail);
+            if let Some(detail) = *detail {
+                super::diagnostics::tui_tool_history_changed(detail);
+            }
         }
         return Err(error);
     }

@@ -12,6 +12,15 @@ from runtime_files import private_directory
 from tui_input_policy import InputRejection
 
 
+# 宿主换核和事件源读历史必须采用同一判断。调用方只传固定 SQLite 模式名。
+TOOL_STARTED_FOR_HISTORY = """r.state='tool_started' AND r.request IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM {schema}.interrupted_tool_receipts i
+                    WHERE i.actor=r.actor AND i.revision=r.revision)
+    AND NOT EXISTS (SELECT 1 FROM {schema}.receipt_recovery_attempts t
+                    WHERE t.actor=r.actor AND t.revision=r.revision
+                    AND t.state NOT IN ('released','failed'))"""
+
+
 def digest(value):
     """计算有序 JSON 的摘要。@param value 私有比较对象。@return 十六进制摘要。"""
     raw = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
@@ -161,6 +170,17 @@ class ReceiptCheckpoints:
                 b["id"] for b in current[2] if b["type"] == "tool_use"):
             return scope, current[2], current[4]
         return None
+
+    def tool_started_history(self, key, revision):
+        """读取指定旧修订的历史证明。@param key 原 actor。@param revision 已定位的修订。
+        @return 前缀、原工具声明和提交摘要，或空值。
+        """
+        eligible = TOOL_STARTED_FOR_HISTORY.format(schema="main")
+        with self.lock:
+            row = self._connect().execute(f"""SELECT r.history,r.blocks,r.request FROM receipts r
+                WHERE r.actor=? AND r.revision=? AND r.expires>? AND {eligible}""",
+                (digest(key), revision, time.time())).fetchone()
+        return (row[0], json.loads(row[1]), row[2]) if row else None
 
     def cc_fork_scope(self, key, revision):
         """读取同一回执修订的 CC 根轮选项。@param key 完整身份。@param revision 回执修订。

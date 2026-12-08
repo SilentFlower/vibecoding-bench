@@ -574,8 +574,8 @@ mod tui_quota_tests {
                         .header("x-claude-code-session-id", session_id)
                         .header("x-claude-code-agent-id", "synthetic-agent")
                 }
-                    .body(Body::from(payload.to_string()))
-                    .unwrap();
+                .body(Body::from(payload.to_string()))
+                .unwrap();
                 let service = &service;
                 let token = &token;
                 async move {
@@ -1002,6 +1002,166 @@ mod tui_quota_tests {
                     submitted["reservation"], prepares[0]["reservation"],
                     "{case}"
                 );
+            }
+        }
+    }
+
+    /// 核对安装后同一公开会话的多条旧回执、受信准备证明与并发单次提交。@return 无。
+    #[tokio::test]
+    #[ignore = "由 tests/native_rate_limit_fixture.py --v2-install-interrupted 提供换代后的回环发送器"]
+    async fn tui_interrupted_receipt_after_account_install() {
+        assert_eq!(std::env::var("FLOWER_RATE_LIMIT_FIXTURE").unwrap(), "v2");
+        let client = Client::builder().no_proxy().build().unwrap();
+        let runtime = std::env::var("V3_RUNTIME_URL").unwrap();
+        let (service, _) = test_gateway_service_with_scheduling(
+            Arc::new(MemoryStore::new()),
+            "http://127.0.0.1:1".into(),
+            "http://127.0.0.1:1".into(),
+            true,
+        )
+        .await;
+        let (account, binding) = configure_v2(&service, 1, 10).await;
+        let pool = service.account_svc.tui_database();
+        let token = ApiToken {
+            id: 123,
+            name: "合成令牌".into(),
+            token: "synthetic-secret".into(),
+            allowed_accounts: account.id.to_string(),
+            blocked_accounts: String::new(),
+            status: ApiTokenStatus::Active,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        client
+            .post(format!("{runtime}/binding-update/{}", account.id))
+            .json(&json!({"confirmed": true, "system_install": true}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        for (case, expected) in [
+            ("unproved", StatusCode::CONFLICT),
+            ("accepted", StatusCode::OK),
+        ] {
+            let session = Uuid::new_v4().to_string();
+            let label = format!("receipt-install-{case}-{session}");
+            let old_tools = [r#"["tool_earlier"]"#, r#"["tool_latest"]"#];
+            for tools in old_tools {
+                sqlx::query("INSERT INTO tui_native_turns VALUES($1,1,$2,$3,$4,$5,$6)")
+                    .bind(Uuid::new_v4().to_string())
+                    .bind(token.id)
+                    .bind(&session)
+                    .bind(&binding)
+                    .bind(TUI_V2_RECEIPT_VERSION)
+                    .bind(tools)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            let payload = json!({
+                "model":"claude-sonnet-4-6", "max_tokens":128, "stream":false,
+                "system":[{"type":"text", "text":CLAUDE_CODE_SYSTEM_PROMPT}],
+                "metadata":{"user_id":json!({"device_id":"a".repeat(64), "account_uuid":"", "session_id":session}).to_string()},
+                "tools":[{"name":"Read", "input_schema":{"type":"object"}}],
+                "messages":[
+                    {"role":"user", "content":label},
+                    {"role":"assistant", "content":[{"type":"tool_use", "id":"tool_latest", "name":"Read", "input":{"file_path":"test.txt"}}]},
+                    {"role":"user", "content":[
+                        {"type":"tool_result", "tool_use_id":"tool_latest", "content":"本机已经读取的结果"},
+                        {"type":"text", "text":"继续"}
+                    ]}
+                ]
+            });
+            let send = || async {
+                let request = Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header("content-type", "application/json")
+                    .header("user-agent", "claude-cli/2.1.293 (external, cli)")
+                    .header("x-claude-code-session-id", &session)
+                    .body(Body::from(payload.to_string()))
+                    .unwrap();
+                let response = service.handle_request(request, Some(&token)).await;
+                assert!(!response.headers().contains_key("x-v3-tui-prepare-detail"));
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+            };
+            let result = if expected == StatusCode::OK {
+                let (result, duplicate) = timeout(TestDuration::from_secs(10), async {
+                    tokio::join!(send(), async {
+                        client
+                            .get(format!("{runtime}/receipt-started/{label}"))
+                            .send()
+                            .await
+                            .unwrap()
+                            .error_for_status()
+                            .unwrap();
+                        let duplicate = send();
+                        tokio::pin!(duplicate);
+                        assert!(futures_util::poll!(&mut duplicate).is_pending());
+                        client
+                            .post(format!("{runtime}/receipt-release/{label}"))
+                            .send()
+                            .await
+                            .unwrap()
+                            .error_for_status()
+                            .unwrap();
+                        duplicate.await
+                    })
+                })
+                .await
+                .unwrap();
+                assert_eq!(result, duplicate);
+                result
+            } else {
+                send().await
+            };
+            assert_eq!(result.0, expected, "{case}: {}", result.1);
+            let preserved: Vec<String> = sqlx::query_scalar(
+                "SELECT tools FROM tui_native_turns WHERE session_id=$1 AND binding=$2 ORDER BY tools",
+            ).bind(&session).bind(&binding).fetch_all(&pool).await.unwrap();
+            assert_eq!(preserved, old_tools);
+
+            let prepared: Vec<Value> = client
+                .get(format!("{runtime}/receipt-prepares"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let prepared: Vec<_> = prepared
+                .iter()
+                .filter(|entry| entry["label"] == label)
+                .collect();
+            assert_eq!(
+                prepared.len(),
+                if expected == StatusCode::OK { 2 } else { 1 }
+            );
+            assert_eq!(prepared[0]["receipt_generation"], 1);
+            assert_eq!(prepared[0]["continuation_only"], true);
+            let submissions: Vec<Value> = client
+                .get(format!("{runtime}/observations"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let submissions: Vec<_> = submissions
+                .iter()
+                .filter(|entry| entry["label"] == label)
+                .collect();
+            assert_eq!(submissions.len(), usize::from(expected == StatusCode::OK));
+            if let [sent] = submissions.as_slice() {
+                assert!(prepared[1]["receipt_generation"].is_null());
+                assert_eq!(sent["reservation"], prepared[1]["reservation"]);
+                assert_eq!(sent["continuation_only"], false);
+                assert_eq!(sent["session_id"], session);
+                assert_eq!(sent["last_content"], payload["messages"][2]["content"]);
             }
         }
     }

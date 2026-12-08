@@ -21,7 +21,7 @@ from uuid import UUID, uuid4
 import tui_kernel_catalog as catalog
 import tui_kernel_admission as admission
 from tui_capacity import TUI_PROCESS_MEMORY, tui_sender_memory_pressure
-from tui_reconnect import ReceiptCheckpoints
+from tui_reconnect import TOOL_STARTED_FOR_HISTORY, ReceiptCheckpoints
 
 LIMIT = 4096
 TIMEOUT = 120
@@ -166,6 +166,14 @@ class Worker:
             _send(caller, {"scope": json.loads(scope)})
             return caller.recv(1) != b"0"
 
+    def supports_interrupted_receipt_handoff(self):
+        """核对已加载内核是否支持退场续轮交接。@return 是否支持。"""
+        try:
+            with self._connection(b"H", 1) as caller:
+                return caller.recv(1) == b"1"
+        except OSError:
+            return False
+
     def connect(self, hello):
         """打开一次实际内核握手。@param hello 原握手。@return 新连接和握手结果。"""
         caller = self._connection(b"C", TIMEOUT)
@@ -294,7 +302,7 @@ class KernelMux:
         self._finish_retirement(worker)
         return True
 
-    def _idle_for_transfer(self, db, scope, version):
+    def _idle_for_transfer(self, db, scope, version, *, interrupted=False):
         # 此 scope 正在单独选择版本。其它会话可继续准入；旧工作进程在查询期间保有租约。
         try:
             with self._lease(version, self.epoch, existing_only=True, business=False) as worker:
@@ -302,19 +310,25 @@ class KernelMux:
                     return False
             receipts = OWNERS.parent / "tui-reconnect/receipts.db"
             if not receipts.exists():
-                return True
+                return not interrupted
             db.execute("ATTACH DATABASE ? AS saved", (receipts.as_uri() + "?mode=ro",))
             # 进程退出后仍可能有未交付的工具。老库无归属索引的待回执先留给原核。
-            pending = db.execute("""SELECT 1 FROM saved.receipts r LEFT JOIN actor_scopes a ON a.actor=r.actor
-                                    WHERE r.expires>? AND (a.scope=? OR a.actor IS NULL)
-                                    AND (a.closed_revision IS NULL OR a.closed_revision != r.revision) LIMIT 1""",
-                                 (time(), scope)).fetchone()
-            return pending is None
+            unmatched = """FROM saved.receipts r LEFT JOIN actor_scopes a ON a.actor=r.actor
+                           WHERE r.expires>? AND (a.scope=? OR a.scope IS NULL)
+                           AND (a.closed_revision IS NULL OR a.closed_revision != r.revision)"""
+            now = time()
+            if not interrupted:
+                return db.execute(f"SELECT 1 {unmatched} LIMIT 1", (now, scope)).fetchone() is None
+            # 同一公开会话的多条已退场记录可以共用新核。实际接续只查本次完整原工具组。
+            eligible = TOOL_STARTED_FOR_HISTORY.format(schema="saved")
+            pending = db.execute(f"SELECT MIN(a.scope IS NOT NULL AND ({eligible})) {unmatched}",
+                                 (now, scope)).fetchone()
+            return pending == (1,)
         except (OSError, EOFError, sqlite3.Error):
             return False
 
     @contextmanager
-    def _route(self, reservation, fallback):
+    def _route(self, reservation, fallback, *, history_worker=None):
         scope = _scope(reservation)
         with self.routed:
             self.routed.wait_for(lambda: scope not in self.pending or self.pending[scope] is not None)
@@ -329,8 +343,13 @@ class KernelMux:
                 with closing(sqlite3.connect(OWNERS, timeout=10, uri=True)) as db, db:
                     row = db.execute("SELECT version FROM owners WHERE scope=?", (scope,)).fetchone()
                     version = row[0] if row else fallback
-                    if (version != fallback and reservation.get("continuation_only") is False
-                            and reservation.get("agent_hint") is None and self._idle_for_transfer(db, scope, version)
+                    continuation = reservation.get("continuation_only")
+                    interrupted = (continuation is True and history_worker is not None
+                                   and "receipt_generation" not in reservation)
+                    if (version != fallback and (continuation is False or interrupted)
+                            and reservation.get("agent_hint") is None
+                            and self._idle_for_transfer(db, scope, version, interrupted=interrupted)
+                            and (not interrupted or history_worker.supports_interrupted_receipt_handoff())
                             and self._active() == fallback):
                         changed = db.execute("UPDATE owners SET version=? WHERE scope=? AND version=?",
                                              (fallback, scope, version)).rowcount
@@ -476,7 +495,10 @@ class KernelMux:
                 return
             # 本机账号可先于节点级内核激活完成换代。镜像配套内核已支持读取旧代次。
             fallback = catalog.image_kernel()[0] if "receipt_generation" in reservation else current
-            with self._route(reservation, fallback) as owner:
+            history_worker = (active if prep.get("input_format") == "claude_code"
+                              and prep.get("receipt_fork_session_protocol") == 1
+                              and ready.get("direct_https_protocol") == 1 else None)
+            with self._route(reservation, fallback, history_worker=history_worker) as owner:
                 if owner != current:
                     opened.close()
                     if not recovered:

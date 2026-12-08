@@ -119,9 +119,11 @@ class TuiQuotaHandler(RateLimitHandler):
                        'endpoint': self.endpoint(environment, 1), 'secret': 'synthetic-private-secret' * 2,
                        'release_id': 'native-repair-fixture'}
             if update is not None:
-                if update:
+                if update['confirmed']:
+                    install = update.get('system_install', False)
                     binding['tui_predecessors'] = [{key: binding[key] for key in (
-                        'account_id', 'environment_id', 'endpoint', 'release_id')} | {'generation': 2}]
+                        'account_id', 'environment_id', 'endpoint', 'release_id')}
+                        | {'generation': 1 if install else 2, 'system_install': install}]
                 binding.update(generation=3, endpoint=self.endpoint(environment, 2))
             self.reply(200, binding)
         elif self.path.endswith('/internal/status'):
@@ -153,7 +155,7 @@ class TuiQuotaHandler(RateLimitHandler):
             account = int(self.path.rsplit('/', 1)[1])
             update = json.loads(self.rfile.read(int(self.headers['content-length'])))
             with self.lock:
-                self.binding_updates[account] = update['confirmed']
+                self.binding_updates[account] = update
             self.reply(200, {})
             return
         if self.path.startswith('/sender-offline/'):
@@ -180,6 +182,18 @@ class TuiQuotaHandler(RateLimitHandler):
         if action == 'prepare':
             body = json.loads(self.rfile.read(int(self.headers['content-length'])))
             label = body['messages'][0]['content']
+            if label.startswith('receipt-install-'):
+                original = identity['continuation_only']
+                with self.lock:
+                    self.receipt_prepares.append({'label': label, 'continuation_only': original,
+                                                 'receipt_generation': identity.get('receipt_generation'),
+                                                 'session_id': identity['session_id'], 'reservation': reservation})
+                if original:
+                    detail = ('install_interrupted_receipt' if label.startswith('receipt-install-accepted-')
+                              else 'interrupted_receipt')
+                    self.reply(409, {}, {'x-v3-tui-prepare-reason': 'tool_history_changed',
+                                         'x-v3-tui-prepare-detail': detail})
+                    return
             if label.startswith('receipt-native-'):
                 original = identity['continuation_only']
                 with self.lock:
@@ -244,13 +258,14 @@ class TuiQuotaHandler(RateLimitHandler):
         with self.lock:
             label, body, handoff = self.pending.pop(reservation)
             record = {'label': label, 'account_id': account, 'reservation': reservation, 'handoff': handoff}
-            if label.startswith('receipt-race-'):
+            if label.startswith(('receipt-race-', 'receipt-install-')):
                 record.update(session_id=identity['session_id'], continuation_only=identity['continuation_only'],
                               last_content=body['messages'][-1]['content'])
             self.records.append(record)
             release = None
             if (label.startswith('receipt-race-active-') and handoff == 'continuation'
-                    or label.startswith(('receipt-native-cli-', 'receipt-native-sdk-', 'receipt-native-vscode-'))):
+                    or label.startswith(('receipt-native-cli-', 'receipt-native-sdk-', 'receipt-native-vscode-',
+                                         'receipt-install-accepted-'))):
                 release = self.receipt_release.setdefault(label, threading.Event())
                 self.receipt_started.setdefault(label, threading.Event()).set()
         if release is not None and not release.wait(15):
@@ -287,8 +302,9 @@ def main():
     modes.add_argument('--v2', action='store_true', help='验证正式 V2 额度切换与停接')
     modes.add_argument('--v2-binding', action='store_true', help='验证 V2 换版后后台承接')
     modes.add_argument('--v2-receipt-race', action='store_true', help='验证 V2 并发工具回执续接')
+    modes.add_argument('--v2-install-interrupted', action='store_true', help='验证已开始工具的原会话换代接续')
     args = parser.parse_args()
-    v2 = args.v2 or args.v2_binding or args.v2_receipt_race
+    v2 = args.v2 or args.v2_binding or args.v2_receipt_race or args.v2_install_interrupted
     server = ThreadingHTTPServer(('127.0.0.1', 0), TuiQuotaHandler if v2 else RateLimitHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     env = {**os.environ, 'V3_RUNTIME_URL': f'http://127.0.0.1:{server.server_port}',
@@ -301,8 +317,10 @@ def main():
             test = 'tui_binding_advances_before_model_requests'
         if args.v2_receipt_race:
             test = 'tui_completed_receipt_'
+        if args.v2_install_interrupted:
+            test = 'tui_interrupted_receipt_after_account_install'
         with tempfile.TemporaryDirectory(prefix='v2-binding-gate-') as directory:
-            if args.v2_binding:
+            if args.v2_binding or args.v2_install_interrupted:
                 server.gate = directory
                 write_admission(directory, False)
                 env.update(V3_UPDATE_GATE_DIR=directory, V3_ACCOUNT_RELEASE=env['V3_RELEASE'])

@@ -158,6 +158,83 @@ class ContinuationTests(unittest.TestCase):
                 driver.prepare(continuation, encode(original))
             self.assertIs(rejected.exception.detail, ToolHistoryChangeDetail.INTERRUPTED_RECEIPT)
 
+    def test_question_after_interrupted_tool_uses_closed_history(self):
+        """旧结果已提交且下一工具未收尾时，新增用户问题沿已核验历史独立生成。@return 无。"""
+        fixture = test_tui_session.SessionTests()
+        session = "410ebf12-e3f7-4f2f-8641-6ecba5db26ee"
+        identity = {**fixture._identity(session), "input_format": "claude_code", "receipt_fork_session_protocol": True}
+        continuation = {**identity, "continuation_only": True}
+        body = {**fixture._body(),
+                "system": [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}],
+                "metadata": {"user_id": json.dumps({"session_id": session, "account_uuid": "", "device_id": "a" * 64})},
+                "tools": [{"name": "Bash", "input_schema": {"type": "object"}}]}
+        call = {"type": "tool_use", "id": "old_bash", "name": "Bash", "input": {"command": "true"}}
+        original = json.loads(fixture._returning(body, [call], call["id"]))
+        question = {"type": "text", "text": "继续"}
+        submitted = deepcopy(original)
+        submitted["messages"][-1]["content"].append({"type": "text", "text": "原指令"})
+        with TemporaryDirectory() as storage, closing(fixture._driver()) as driver:
+            driver.managed_oauth = driver.direct_mode = True
+            driver.checkpoints = ReceiptCheckpoints(storage)
+            actor = fixture._offered(driver.prepare(identity, encode(body)), call)
+            key, revision = actor.identity, actor.receipt_revision
+            self.assertTrue(driver.checkpoints.submit(key, revision, _receipt_request(submitted, continuation), False))
+            step = WireStep([{"name": "Bash"}])
+            step.observe({"type": "message_start", "message": {}})
+            actor._observe(step, {"type": "content_block_start", "index": 0, "content_block":
+                                  {**call, "id": "interrupted_bash", "input": {}}})
+            actor.abort()
+            driver._retire(actor)
+            same_message = deepcopy(original)
+            same_message["messages"][-1]["content"].append(question)
+            separate_message = {**original, "messages": [*original["messages"], {"role": "user", "content": [question]}]}
+            for follow in (same_message, separate_message):
+                with self.subTest(messages=len(follow["messages"])):
+                    with self.assertRaisesRegex(InputRejection, "^tool_history_changed$") as rejected:
+                        driver.prepare(continuation, encode(follow))
+                    self.assertIs(rejected.exception.detail, ToolHistoryChangeDetail.INTERRUPTED_RECEIPT)
+                    with closing(driver.prepare(identity, encode(follow))) as branch:
+                        self.assertEqual(branch.kind, "new")
+                        self.assertNotEqual(branch.actor.identity, key)
+                        self.assertEqual(branch.actor.cold_history.submitted_prompt(), "继续")
+                        history = branch.actor.cold_history.history
+                        self.assertEqual(history[-1]["content"], original["messages"][-1]["content"])
+
+            rewritten = deepcopy(same_message)
+            rewritten["messages"][-2]["content"][0]["input"]["command"] = "false"
+            reminder = deepcopy(original)
+            reminder["messages"][-1]["content"].append({"type": "text", "text": "<system-reminder>提示</system-reminder>"})
+            for replay in (original, submitted, rewritten, reminder):
+                with self.assertRaisesRegex(InputRejection, "^outstanding_tool$"):
+                    driver.prepare(continuation, encode(replay))
+            self.assertEqual(driver.checkpoints.find(key, for_fork=True)[4], revision)
+
+            other = (*key[:5], "earlier-branch")
+            earlier_call = {**call, "id": "earlier_bash"}
+            earlier = driver.checkpoints.offer(other, "earlier-storage", "earlier-history", [earlier_call], 60,
+                                               agent_scope=key[:5])
+            self.assertTrue(driver.checkpoints.submit(other, earlier, "earlier-request", False))
+            driver.checkpoints.new_tool(other, earlier)
+            driver.close()
+            with closing(fixture._driver()) as installed:
+                installed.managed_oauth = installed.direct_mode = True
+                installed.checkpoints = ReceiptCheckpoints(storage)
+                new_identity = {**identity, "generation": key[2] + 1}
+                handoff = {**new_identity, "receipt_generation": key[2], "continuation_only": True}
+                for replay in (original, submitted, rewritten, reminder):
+                    with self.assertRaisesRegex(InputRejection, "^outstanding_tool$"):
+                        installed.prepare(handoff, encode(replay))
+                with self.assertRaisesRegex(InputRejection, "^tool_history_changed$") as rejected:
+                    installed.prepare(handoff, encode(separate_message))
+                self.assertIs(rejected.exception.detail, ToolHistoryChangeDetail.INSTALL_INTERRUPTED_RECEIPT)
+                with closing(installed.prepare(new_identity, encode(separate_message))) as branch:
+                    self.assertEqual(branch.kind, "new")
+                    self.assertEqual(branch.actor.identity[:5], (*key[:2], key[2] + 1, *key[3:5]))
+                    self.assertEqual(branch.actor.cold_history.submitted_prompt(), "继续")
+                    self.assertEqual(branch.actor.cold_history.history[-1]["content"], original["messages"][-1]["content"])
+                self.assertEqual(installed.checkpoints.find(key, for_fork=True)[4], revision)
+                self.assertEqual(installed.checkpoints.find(other, for_fork=True)[4], earlier)
+
     def test_install_handoff_keeps_compacted_receipts_available_after_cancel(self):
         """换代使用原修订导入压缩历史，取消和未投递失败后可接回。@return 无。"""
         fixture = test_tui_session.SessionTests()

@@ -130,6 +130,10 @@ def main():
                 if operation == b"I":
                     conn.sendall(b"1" if _retirable(source) else b"0")
                     return
+                if operation == b"H":
+                    supported = getattr(SessionDriver, "interrupted_receipt_handoff", 0) == 1
+                    conn.sendall(b"1" if supported else b"0")
+                    return
                 if operation == b"S":
                     conn.settimeout(1)
                     scope = tuple(_line(conn)["scope"])

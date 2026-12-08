@@ -82,6 +82,10 @@ _RECEIPT_POLL_SECONDS = 20
 # 与 Magpie 的原生就绪及初始化消费分层一致，只约束启动握手。
 _STARTUP_READY_SECONDS = 45
 _STARTUP_INITIALIZATION_SECONDS = 65
+_STREAM_HEARTBEAT_AFTER_SECONDS = 60
+_STREAM_HEARTBEAT_INTERVAL_SECONDS = 15
+_STREAM_PING_INTERVAL_SECONDS = 60
+_STREAM_QUIET_SECONDS = 30 * 60
 # 与 Magpie 的进程容量等待一致。客户端断开和原请求截止仍优先。
 _AGENT_CAPACITY_WAIT_SECONDS = 120
 # 默认网关预算也是 120 秒，给私有帧转成公开 503 留出回传时间。
@@ -380,6 +384,40 @@ class _Callback(BaseHTTPRequestHandler):
             if not getattr(self, "model_stream_started", False):
                 with suppress(OSError):
                     self.send_error(409)
+
+
+class _StreamKeepalive:
+    """维护已确认上游 SSE 的业务静默和公开保活时钟。"""
+
+    def __init__(self, now):
+        self.eligible_at = now + _STREAM_HEARTBEAT_AFTER_SECONDS
+        self.next_at = self.eligible_at
+        self.quiet_until = now + _STREAM_QUIET_SECONDS
+        self.ping_at = self.eligible_at
+        self.message_started = False
+
+    def observe(self, batch, now):
+        """按即将交付的业务帧更新时间。@param batch 原生分帧。@param now 单调时间。@return 无。"""
+        # 直发投影以 event 首行区分帧。大工具参数只检查前缀，保活不续业务静默期限。
+        if any(frame.startswith(b"event: ") and not frame.startswith(b"event: ping\n") for frame in batch):
+            self.quiet_until = now + _STREAM_QUIET_SECONDS
+            self.next_at = max(self.eligible_at, now + _STREAM_HEARTBEAT_INTERVAL_SECONDS)
+        if any(frame.startswith(b"event: message_start\n") for frame in batch):
+            self.message_started = True
+
+    def wait(self, now):
+        """计算最近的保活或静默期限。@param now 单调时间。@return 剩余秒数。"""
+        return max(0, min(self.next_at, self.quiet_until) - now)
+
+    def frame(self, now):
+        """生成不参与工具回执的 SSE 保活。@param now 单调时间。@return 保活帧或静默到期。"""
+        if now >= self.quiet_until:
+            return None
+        self.next_at = now + _STREAM_HEARTBEAT_INTERVAL_SECONDS
+        if self.message_started and now >= self.ping_at:
+            self.ping_at = now + _STREAM_PING_INTERVAL_SECONDS
+            return _frame({"type": "ping"})
+        return b": flower2api keepalive\n\n"
 
 
 class _Actor:
@@ -1744,16 +1782,25 @@ class _Actor:
             if handle.kind != "continuation":
                 self.launch_token = None if self.oauth_file else handle.account_token
                 self.start(command)
+        keepalive = None
         while True:
+            heartbeat = None
             with self.changed:
                 initializing = not self.startup_complete.is_set() and self.startup_until is not None
-                timeout = max(0, self.startup_until - time.monotonic()) if initializing else 120
+                timeout = 120
+                if initializing:
+                    timeout = max(0, self.startup_until - time.monotonic())
+                elif keepalive is not None:
+                    timeout = keepalive.wait(time.monotonic())
                 if not self.changed.wait_for(
                     lambda: self.frame_batch or self.dead.is_set() or self.finished
                     or initializing and self.startup_complete.is_set(), timeout
                 ):
-                    self.abort(TimeoutError("原生初始化超时" if initializing else "原生事件流长时间无响应"),
-                               stage="startup_initialization" if initializing else "stream_wait")
+                    if keepalive is not None and not initializing:
+                        heartbeat = keepalive.frame(time.monotonic())
+                    if heartbeat is None:
+                        self.abort(TimeoutError("原生初始化超时" if initializing else "原生事件流长时间无响应"),
+                                   stage="startup_initialization" if initializing else "stream_wait")
                 if initializing and self.startup_complete.is_set() and not self.frame_batch and not self.dead.is_set():
                     continue
                 if self.dead.is_set() and not self.frame_batch:
@@ -1763,6 +1810,14 @@ class _Actor:
                 batch, self.frame_batch = self.frame_batch, []
                 finished = self.finished
                 self.changed.notify_all()
+            if heartbeat is not None:
+                yield heartbeat
+                continue
+            # 只有同一上游已返回 HTTP 200/SSE，才允许公开流在缺少正文时继续等待。
+            if keepalive is None and getattr(handle, "upstream_sse_opened", False):
+                keepalive = _StreamKeepalive(time.monotonic())
+            if keepalive is not None:
+                keepalive.observe(batch, time.monotonic())
             if (self.direct is not None and self.step is not None and batch is self.step.final
                     and self.direct.projection is not None and self.direct.projection.usage_event is not None):
                 yield self.direct.projection.final_usage()
@@ -2158,10 +2213,11 @@ class _Reserved:
 class SessionDriver:
     """绑定当前账号的真实 TUI 会话。
 
-    受管宿主切换默认内核后，首次提交已登记的会话和工具回执仍由原内核驱动处理。
+    受管宿主切换默认内核后，原内核继续处理尚在进行的会话和工具回执。
     @param config 受信预留配置。@param launcher 原版账号启动器。
     """
 
+    interrupted_receipt_handoff = 1
     subagent_prompt_protocol = 1
 
     def __init__(self, config, launcher=None, capacity=None, *, room=None):
@@ -2271,11 +2327,29 @@ class SessionDriver:
                         return "live"
             return "parked" if self.checkpoints.parked(identity, group) else "idle"
 
-    def _take_install_receipt(self, reservation, key, messages, prefix, returned, input_format, *, allow_rewrite):
+    def _tool_started_question(self, actor_key, group, body, reservation, prefix, cache_ttl):
+        if group is None or group[0] != actor_key:
+            return False
+        proof = self.checkpoints.tool_started_history(actor_key, group[2])
+        if proof is None or proof[0] != prefix:
+            return False
+        original, expected, request = proof
+        if _receipt_request(body, reservation, cache_ttl=cache_ttl, previous=request) == request:
+            return False
+        try:
+            tool_receipts(body["messages"], original, expected, input_format=reservation.get("input_format"),
+                          checkpoint=True, calls_only=True, prefix_digest=prefix)
+        except ValueError:
+            return False
+        return True
+
+    def _take_install_receipt(self, reservation, key, body, prefix, returned, input_format, *,
+                              allow_rewrite, question, cache_ttl):
         """核对并转交同一安装前驱的回执。
-        @param reservation 受信准备身份。@param key 新代次完整身份。@param messages 本次完整历史。
+        @param reservation 受信准备身份。@param key 新代次完整身份。@param body 本次冻结正文。
         @param prefix 回执前缀摘要。@param returned 本次结果。@param input_format 客户端布局。
-        @param allow_rewrite 是否可按原生计划导入改写历史。@return 目标身份及已核对的前缀改写修订。
+        @param allow_rewrite 是否可按原生计划导入改写历史。@param question 完整 CC 回执后有新增用户指令。
+        @param cache_ttl 本轮冻结的缓存期限。@return 目标身份及已核对的前缀改写修订。
         """
         previous = reservation["receipt_generation"]
         if (type(previous) is not int or not 0 < previous < key[2]
@@ -2289,11 +2363,19 @@ class SessionDriver:
             if group is None:
                 continue
             source, _, revision = group
-            proof = self.checkpoints.find(source)
+            try:
+                proof = self.checkpoints.find(source)
+            except InputRejection as error:
+                # 已停止的前驱仍持有防重记录。将已核对的历史交给网关另领生成，原修订留在原代次。
+                if (scope == old_key and question and error.code == "outstanding_tool"
+                        and self._tool_started_question(source, group, body, reservation, prefix, cache_ttl)):
+                    raise InputRejection("tool_history_changed",
+                                         detail=ToolHistoryChangeDetail.INSTALL_INTERRUPTED_RECEIPT) from None
+                raise
             if proof is None or proof[4] != revision:
                 continue
             rewritten = allow_rewrite and proof[1] != prefix
-            tool_receipts(messages, prefix if rewritten else proof[1], proof[2], input_format=input_format,
+            tool_receipts(body["messages"], prefix if rewritten else proof[1], proof[2], input_format=input_format,
                           checkpoint=True, calls_only=rewritten, prefix_digest=prefix)
             if scope == key:
                 return source, revision if rewritten else None
@@ -2828,7 +2910,9 @@ class SessionDriver:
         install_revision = None
         if reservation.get("receipt_generation") is not None and not side_query:
             actor_key, install_revision = self._take_install_receipt(
-                reservation, actor_key, messages, receipt_prefix, returned, input_format, allow_rewrite=can_import and is_native,
+                reservation, actor_key, body, receipt_prefix, returned, input_format,
+                allow_rewrite=can_import and is_native, cache_ttl=native_cache_ttl,
+                question=can_import and cc_fork and _receipt_question(messages[offered + 1:]),
             )
         if returned and not side_query and can_import and install_revision is None:
             receipt_question = history_branch or (not reservation["continuation_only"]
@@ -2977,7 +3061,16 @@ class SessionDriver:
                     self.lock.wait(min(remaining(), 0.05))
                 # 监护线程已经完成进程回收才会从此表删除；同一会话的其他子代理独立运行。
                 if actor is None:
-                    checkpoint = self.checkpoints.find(actor_key)
+                    try:
+                        checkpoint = self.checkpoints.find(actor_key)
+                    except InputRejection as error:
+                        # 断流后新增的用户指令可从客户端已确认的旧工具组分叉。原修订继续保护旧请求重发。
+                        if (error.code == "outstanding_tool" and is_native and _receipt_question(messages[offered + 1:])
+                                and self._tool_started_question(actor_key, receipt_group, body, reservation,
+                                                                receipt_prefix, active_ttl)):
+                            raise InputRejection("tool_history_changed",
+                                                 detail=ToolHistoryChangeDetail.INTERRUPTED_RECEIPT) from None
+                        raise
                     if checkpoint is None:
                         raise InputRejection(
                             "tool_history_changed" if can_import else "unrecoverable_tool",

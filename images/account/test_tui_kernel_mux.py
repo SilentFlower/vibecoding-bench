@@ -181,6 +181,56 @@ class KernelLifecycleTests(unittest.TestCase):
         old.close.assert_called_once()
         self.assertNotIn("old", self.kernel.workers)
 
+    def test_interrupted_receipt_can_move_after_its_worker_exits(self):
+        """同会话的多条回执均已退场且可供核对时，允许新核接续。@return 无。"""
+        request = {**self.scope, "continuation_only": True}
+        scope = tuple(self.scope[key] for key in mux.FIELDS)
+        mux.record_owner(request, "old", scope)
+        checkpoints = self.kernel.checkpoints
+        tool = {"type": "tool_use", "id": "bash_fixture", "name": "Bash", "input": {"command": "true"}}
+        revision = checkpoints.offer(scope, "storage", "history", [tool], 60)
+        self.assertTrue(checkpoints.submit(scope, revision, "original-request", False))
+        self.enterContext(patch.object(mux.catalog, "selection", return_value={"active": "new"}))
+        old = self.kernel.workers["old"] = Mock(users=0, serial=0)
+        old.process.poll.return_value = None
+        old.scope_busy.return_value = False
+        candidate = Mock()
+        candidate.supports_interrupted_receipt_handoff.return_value = True
+
+        with self.kernel._route(request, "new", history_worker=candidate) as version:
+            self.assertEqual(version, "old")
+        checkpoints.new_tool(scope, revision)
+        old.scope_busy.return_value = True
+        with self.kernel._route(request, "new", history_worker=candidate) as version:
+            self.assertEqual(version, "old")
+        old.scope_busy.return_value = False
+        candidate.supports_interrupted_receipt_handoff.return_value = False
+        with self.kernel._route(request, "new", history_worker=candidate) as version:
+            self.assertEqual(version, "old")
+        candidate.supports_interrupted_receipt_handoff.return_value = True
+        for ineligible in ({**request, "agent_hint": "child"}, {**request, "receipt_generation": 1}):
+            with self.kernel._route(ineligible, "new", history_worker=candidate) as version:
+                self.assertEqual(version, "old")
+
+        other = (*scope, "other-actor")
+        mux.record_owner(request, "old", other)
+        other_tool = {**tool, "id": "earlier_bash"}
+        other_revision = checkpoints.offer(other, "other-storage", "earlier-history", [other_tool], 60)
+        with self.kernel._route(request, "new", history_worker=candidate) as version:
+            self.assertEqual(version, "old")
+        self.assertTrue(checkpoints.submit(other, other_revision, "earlier-request", False))
+        checkpoints.new_tool(other, other_revision)
+        original = checkpoints.find(scope, for_fork=True)
+        earlier = checkpoints.find(other, for_fork=True)
+        with self.kernel._route(request, "new", history_worker=candidate) as version:
+            self.assertEqual(version, "new")
+            with self.kernel._route(request, "new") as concurrent:
+                self.assertEqual(concurrent, "new")
+        self.assertEqual(checkpoints.find(scope, for_fork=True), original)
+        self.assertEqual(checkpoints.find(other, for_fork=True), earlier)
+        with self.kernel._route(request, "new") as version:
+            self.assertEqual(version, "new")
+
     def test_driver_requires_no_connections_sessions_or_background_grants(self):
         """等待工具和未过期的后台启动授权都保持归属进程。@return 无。"""
         driver = SimpleNamespace(lock=Lock(), idle=Mock(return_value=False), background_agents={})

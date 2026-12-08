@@ -1,6 +1,8 @@
 """验证启动首错、分层等待与启动后的事件预算。"""
 
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from io import StringIO
 import json
 import os
@@ -12,6 +14,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+from tui_direct import _frame
 from tui_messages import ModelResponseError
 from tui_session import _Actor
 
@@ -174,5 +177,84 @@ class StartupTests(TestCase):
                     list(actor.events(handle, {}))
             self.assertEqual(wait_for.call_args.args[1], 120)
             self.assertFalse(failed.exception.before_send)
+            self.assertEqual(failed.exception.status, 502)
+            self.assertIn('"stage":"stream_wait"', logs.getvalue())
+
+    @contextmanager
+    def _timed_stream(self, folder, incoming):
+        actor, handle = self.actor(folder, lambda *args: None)
+        handle.completed = False
+        frames = deque(incoming)
+        now = 0
+
+        def initialized(command):
+            actor.startup_complete.set()
+            actor.step.claimed = True
+            handle.upstream_sse_opened = True
+            actor._publish([b": upstream ready\n\n"])
+
+        def wait_for(predicate, timeout):
+            nonlocal now
+            if predicate():
+                return True
+            until = now + timeout
+            if frames and frames[0][0] <= until:
+                now, actor.frame_batch, actor.finished = frames.popleft()
+                return True
+            now = until
+            return False
+
+        actor.start = initialized
+        with (
+            patch.object(actor.changed, "wait_for", side_effect=wait_for),
+            patch("tui_session.time", Mock(wraps=time, monotonic=lambda: now)),
+        ):
+            yield actor, handle, ((now, frame) for frame in actor.events(handle, {}))
+
+    def test_confirmed_sse_keeps_large_tool_open_until_actual_completion(self):
+        """首帧前只发注释。大参数间隔超过两分钟时保活并继续交付原终态。@return 无。"""
+        start = _frame({"type": "message_start", "message": {"id": "msg_fixture", "content": []}})
+        tool = _frame({"type": "content_block_start", "index": 0,
+                       "content_block": {"type": "tool_use", "id": "tool_fixture", "name": "Write", "input": {}}})
+        delta = _frame({"type": "content_block_delta", "index": 0, "delta": {
+            "type": "input_json_delta", "partial_json": json.dumps({"content": "x" * (256 * 1024)}),
+        }})
+        end = [_frame({"type": "content_block_stop", "index": 0}),
+               _frame({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}),
+               _frame({"type": "message_stop"})]
+        incoming = [(95, [start], False), (96, [tool], False), (250, [delta], False), (251, end, True)]
+        with TemporaryDirectory() as folder, self._timed_stream(folder, incoming) as (actor, handle, output):
+            frames = list(output)
+            comment = b": flower2api keepalive\n\n"
+            ping = _frame({"type": "ping"})
+            self.assertEqual(frames[:6], [(0, b": upstream ready\n\n"), (60, comment), (75, comment),
+                                          (90, comment), (95, start), (96, tool)])
+            self.assertEqual([at for at, frame in frames if frame == ping], [111, 171, 231])
+            self.assertEqual([at for at, frame in frames[6:-4]], list(range(111, 250, 15)))
+            self.assertEqual(frames[-4:], [(250, delta), *((251, frame) for frame in end)])
+            self.assertTrue(handle.completed)
+            self.assertFalse(actor.dead.is_set())
+
+    def test_confirmed_sse_quiet_limit_counts_only_business_progress(self):
+        """业务推进延后静默截止。上下游心跳不延后期限，到期走真实流错误。@return 无。"""
+        start = _frame({"type": "message_start", "message": {"id": "msg_fixture", "content": []}})
+        ping = _frame({"type": "ping"})
+        progress = _frame({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "x"}})
+        incoming = [(10, [start], False), (1790, [progress], False), (3540, [ping], False),
+                    (3591, [_frame({"type": "message_stop"})], True)]
+        with (
+            TemporaryDirectory() as folder,
+            self._timed_stream(folder, incoming) as (actor, handle, output),
+            patch("sys.stderr", new_callable=StringIO) as logs,
+        ):
+            seen = []
+            with self.assertRaises(ModelResponseError) as failed:
+                for frame in output:
+                    seen.append(frame)
+            self.assertIn((1790, progress), seen)
+            self.assertIn((3540, ping), seen)
+            self.assertEqual(seen[-1][0], 3575)
+            self.assertFalse(handle.completed)
+            self.assertTrue(actor.dead.is_set())
             self.assertEqual(failed.exception.status, 502)
             self.assertIn('"stage":"stream_wait"', logs.getvalue())

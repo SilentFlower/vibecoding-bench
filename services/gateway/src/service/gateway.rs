@@ -2802,9 +2802,18 @@ impl GatewayService {
                     })
                 ) || source_exited
                     && matches!(&prepared, Err(AppError::TuiInputUnsupported));
+                // 安装前驱上的阻塞只接受已核验原工具组的专用分流证明。
+                let install_history = matches!(
+                    &prepared,
+                    Err(AppError::TuiInput {
+                        code: "tool_history_changed",
+                        detail: Some("install_interrupted_receipt"),
+                        ..
+                    })
+                );
                 if needs_history
                     && owned_tool_group
-                    && receipt_generation.is_none()
+                    && (receipt_generation.is_none() || install_history)
                     && !draining
                     && let Some(independent) = history_for(account.id)
                 {
