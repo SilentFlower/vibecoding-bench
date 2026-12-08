@@ -10,6 +10,26 @@
 
 ---
 
+## 线上 SSH 排查入口
+
+开发机的终端和各类代理共用 `/root/.config/flower-ops/ssh <环境> '<远端命令>'`。先按服务选择 SSH 入口。
+
+| 环境 | 排查范围 | SSH 目标 | 仓库外配置 |
+| --- | --- | --- | --- |
+| `us` | US 主服务、Flower2API 网关和 Claude V2 热核 | `us.flower-cli.com:22` | `/root/.config/flower-ops/us.env` |
+| `new-api` | new-api 渠道、转发和请求日志 | `main.flower-cli.com:22` | `/root/.config/flower-ops/new-api.env` |
+
+配置目录归 root 所有，权限为 `0700`。两个 env 文件权限为 `0600`。仓库里的 `.deploy/cc2api.env` 是受 Git 忽略的 US 配置入口，可以指向仓库外的 `us.env`。在任意检出目录排查时直接使用 SSH 助手，口令由助手读取并经文件描述符交给 SSH。配置缺失或主机密钥校验失败时，按本机私有配置核对后再试。
+
+```bash
+/root/.config/flower-ops/ssh us 'docker ps --filter label=vibebench.deployment=us'
+/root/.config/flower-ops/ssh new-api 'docker ps --filter name=new-api'
+```
+
+只读验证分别确认 US 网关和编排容器、`new-api` 容器存在。涉及两层转发的故障按请求 ID 和时间对齐两侧记录。
+
+---
+
 ## 部署清单(4 件套必齐)
 
 远程主机上必须有这 4 样东西(目录建议 `~/vibecoding-bench/`):

@@ -30,7 +30,7 @@ claude-code-gateway
 
 ## 远程部署规则
 
-- 远程环境变量通常由本仓 `.deploy/cc2api.env` 记录 SSH 信息；不要把密码或 token 写入 spec、README 或任务日志。
+- US 网关和 new-api 的 SSH 入口见 [线上 SSH 排查入口](../../platform/deploy/remote-deploy.md#线上-ssh-排查入口)。不要把密码或 token 写入 spec、README 或任务日志。
 - 网关由统一仓库直接管理。构建使用当前仓库提交，原独立仓来源记录于 `docs/migrations/flower2api-sources.json`。
 - 网关独立镜像从仓库根执行 `docker build -f services/gateway/docker/Dockerfile .`；v3 两镜像使用 `deploy/flower2api/manage.py build`。
 - 镜像升级后必须 recreate 服务，不能只 `docker compose pull`。
