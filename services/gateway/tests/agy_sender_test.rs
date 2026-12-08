@@ -123,6 +123,42 @@ async fn authentication_binding_and_snapshot_fail_before_native_preparation() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// 已鉴权的旧布局仍可读取状态，新生成在启动监督器前返回退役。@return 无。
+#[tokio::test]
+async fn retired_request_kernel_rejects_new_generation_before_dispatch() {
+    let (path, root, original) = fixture();
+    let router = sender_router(path.to_string_lossy().into_owned());
+    let secret = "Bearer synthetic-service-secret-at-least-32-bytes";
+    let status = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/internal/status")
+                .header("authorization", secret)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status.status(), StatusCode::OK);
+    let response = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/internal/agy/generate")
+                .header("authorization", secret)
+                .header("content-type", "application/json")
+                .body(Body::from(original.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["x-v3-transport-error"], "before-send");
+    assert!(!root.join("native").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// 容量应用只接收服务鉴权和磁盘当前配置。@return 无。
 #[tokio::test]
 async fn capacity_requires_authenticated_current_layout() {

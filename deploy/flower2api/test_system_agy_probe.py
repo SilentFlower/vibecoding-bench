@@ -12,7 +12,7 @@ from source_layout import source_path
 
 # sudo宿主验证会清除外部PYTHONPATH，先沿统一布局解析编排源码。
 sys.path.insert(0, str(source_path(Path(__file__).resolve().parents[2], 'orchestrator')))
-from agy_auth import SOURCE_BYTES, SOURCE_SHA256
+from agy_auth import CANDIDATE_BYTES, CANDIDATE_SHA256
 from agy_runtime.supervisor import validate_submission
 import verify_agy_runtime as probe
 
@@ -137,13 +137,13 @@ class ProbeFailureTests(unittest.TestCase):
                 self.assertLessEqual(remaining, 120)
                 submissions.append(value)
                 events.extend([{'type': 'prepared', 'request_id': value['request_id'], 'native': {
-                    'observer_pid': 4, 'native_pid': 5, 'source_sha256': SOURCE_SHA256}},
+                    'observer_pid': 4, 'native_pid': 5, 'source_sha256': CANDIDATE_SHA256}},
                     {'type': 'job_finalized', 'request_id': value['request_id']}])
             elif value['type'] == 'status':
                 events.append({'type': 'status', 'request_id': value['request_id'], 'status': {
                     'image_decode_calls': 1, 'workers': 1, 'active': 0,
                     'controller': {'pid': 2}, 'processes': [{'controller': {'pid': 3}}],
-                    'image_scope': 'account_workers', 'image_bytes': SOURCE_BYTES, 'cgroup_memory': {}}})
+                    'image_scope': 'account_workers', 'image_bytes': CANDIDATE_BYTES, 'cgroup_memory': {}}})
 
         connection._sock.sendall.side_effect = transmit
         container.logs.side_effect = lambda **kwargs: b'\n'.join(json.dumps(event).encode() for event in events)

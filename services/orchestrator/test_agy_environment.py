@@ -11,8 +11,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from account_runtime import AccountRuntime, derive_v3_fingerprint
-from agy_environment import BackgroundPreparationDeferred, SOURCE_SHA256, background_wake, capture, lookup, lookup_environment, maintenance, quiesce, register, register_ready, sender_config, stop_environment, summary, transport
-from agy_kernel import activate, catalog, module_root, selection, stage, work_root
+from agy_auth import CANDIDATE_LABEL, CANDIDATE_SHA256, SOURCE_SHA256
+from agy_environment import BackgroundPreparationDeferred, background_wake, capture, lookup, lookup_environment, maintenance, quiesce, register, register_ready, sender_config, stop_environment, summary, transport
+from agy_kernel import activate, catalog, configured_paths, module_root, selection, stage, work_root
 from agy_tool_continuation import configured_binding, read_policy, save_policy
 from cluster_service import ClusterService
 from cluster_store import ClusterStore
@@ -159,9 +160,12 @@ class AgyEnvironmentTests(unittest.TestCase):
 
     def test_finite_resources_stay_inside_original_total(self):
         """AGY物理进程上限沿账号并发，有限RAM不足在创建前拒绝。@return 无。"""
-        labels={'vibebench.agy-runtime-protocol':'1','vibebench.agy-runtime-source-sha256':SOURCE_SHA256}
+        labels={'vibebench.agy-runtime-protocol':'1', CANDIDATE_LABEL:'agy,agy_tui'}
         self.assertEqual(sender_config({'concurrency':1},{'mem':'4g'},labels)['max_workers'],1)
         self.assertEqual(sender_config({'concurrency':2},{'mem':'unlimited'},labels)['memory_mib'],0)
+        with self.assertRaisesRegex(ValueError, '1.5.20'):
+            sender_config({'concurrency':1},{'mem':'4g'},
+                          {'vibebench.agy-runtime-protocol':'1', 'vibebench.agy-runtime-source-sha256':SOURCE_SHA256})
         with self.assertRaises(ValueError):
             sender_config({'concurrency':2},{'mem':'1g'},labels)
         with self.assertRaises(ValueError):
@@ -198,24 +202,28 @@ class AgyEnvironmentTests(unittest.TestCase):
         config={'account_id':17,'platform':'antigravity','auth_type':'oauth','status':'active','concurrency':1,
             'proxy_url':'http://127.0.0.1:8888','credential_state':{'phase':'ready'}}
         labels={'vibebench.product':'v3','vibebench.role':'account','vibebench.release':'synthetic-release','vibebench.isolation-version':'2',
-            'vibebench.agy-runtime-protocol':'1','vibebench.agy-runtime-source-sha256':SOURCE_SHA256}
+            'vibebench.agy-runtime-protocol':'1', CANDIDATE_LABEL:'agy,agy_tui'}
         self.runtime.gateway._request.return_value=config
         self.runtime.client.images.get.return_value=SimpleNamespace(attrs={'Id':'synthetic-image','Config':{'Labels':labels}})
         binding={'account_id':17,'environment_id':row['environment_id'],'generation':1,'release_id':'synthetic-release',
             'endpoint':'http://synthetic:8091','secret':'synthetic-secret-at-least-32-bytes'}
         folder=self.runtime._root(row)/'runtime/sender';folder.mkdir(parents=True)
-        atomic_json(folder/'sender.json',{'binding':binding,'agy':sender_config(config,json.loads(row['fingerprint_json']),labels),'proxy_source':config['proxy_url']})
+        identifier = 'a' * 64
+        metadata = {'source_sha256': CANDIDATE_SHA256, 'protocol_version': 1, 'files': {}}
+        options = configured_paths(sender_config(config, json.loads(row['fingerprint_json']), labels), identifier, metadata, labels)
+        atomic_json(folder/'sender.json',{'binding':binding,'agy':options,'proxy_source':config['proxy_url']})
         self.runtime._make_room=Mock();self.runtime._wait_network=Mock();self.runtime._sender_active=Mock(return_value=0)
         container = SimpleNamespace(status='running', attrs={'Image': 'synthetic-image'}, reload=lambda:None)
         with patch('agy_environment.configured_release',return_value='synthetic-release'),patch('agy_environment.role_release',return_value='synthetic-release'), \
-                patch('agy_environment.role_container',return_value=container):
+                patch('agy_environment.role_container',return_value=container), \
+                patch('agy_environment.request_kernel', return_value=(identifier, metadata)):
             self.assertEqual(transport(self.runtime,17),binding)
             self.assertEqual(transport(self.runtime,17),binding)
             self.assertEqual(transport(self.runtime,17,wake=False),binding)
         self.runtime._make_room.assert_not_called()
 
-    def test_kernel_stage_activation_and_rollback_are_bound_to_one_environment(self):
-        """验证另一环境隔离、旧代次、活动工具及失败探测均保持原选择。@return 无。"""
+    def test_kernel_stage_activation_and_retirement_are_bound_to_one_environment(self):
+        """验证环境隔离、活动工具、启动失败及退役选择均保护原状态。@return 无。"""
         first = register(self.runtime, 17)
         second = register(self.runtime, 18)
         self.runtime._update(first, generation=3)
@@ -239,6 +247,11 @@ class AgyEnvironmentTests(unittest.TestCase):
             hashes['resources/' + name] = hashlib.sha256(b'synthetic').hexdigest()
         atomic_json(resources / 'admission.json', {'source_sha256': SOURCE_SHA256, 'resource_hashes': hashes})
         folder = folders[first['environment_id']]
+        with self.assertRaisesRegex(ValueError, '已退役'):
+            stage(source, folder)
+        self.assertFalse((folder / 'agy-kernels').exists())
+        atomic_json(resources / 'admission.json', {'source_sha256': CANDIDATE_SHA256, 'resource_hashes': hashes})
+        self.runtime.client.images.get.return_value.attrs = {'Config': {'Labels': {CANDIDATE_LABEL: 'agy,agy_tui'}}}
         candidate = stage(source, folder)
         self.assertEqual(stage(source, folder), candidate)
         self.assertEqual(catalog(self.runtime, first)['candidates'], [candidate])
@@ -280,15 +293,16 @@ class AgyEnvironmentTests(unittest.TestCase):
         self.assertIsNone(selection(self.runtime, second))
         with self.assertRaisesRegex(ValueError, '内核已变化'):
             activate(self.runtime, first, change, sender)
-        self.assertIsNone(activate(self.runtime, first, {**change, 'expected_kernel': candidate, 'kernel': None}, sender)['kernel'])
-        self.assertEqual(self.runtime.read_sender_configuration(first)['agy']['work_root'], work_root(None))
+        with self.assertRaisesRegex(ValueError, '已退役'):
+            activate(self.runtime, first, {**change, 'expected_kernel': candidate, 'kernel': None}, sender)
+        self.assertEqual(self.runtime.read_sender_configuration(first)['agy']['work_root'], work_root(candidate))
 
         target = folder / 'agy-kernels' / candidate / 'agy_runtime/kernel.py'
         target.chmod(0o644)
         target.write_text('# 已变更\n')
         with self.assertRaisesRegex(ValueError, '校验失败'):
-            activate(self.runtime, first, change, sender)
-        self.assertIsNone(selection(self.runtime, first))
+            activate(self.runtime, first, {**change, 'expected_kernel': candidate}, sender)
+        self.assertEqual(selection(self.runtime, first), candidate)
 
     def test_configuration_quiesce_checks_native_activity_before_stopping(self):
         """配置事务沿原网关门禁，并用物理活动补充重启后计数。@return 无。"""

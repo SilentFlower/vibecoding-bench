@@ -5,7 +5,8 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from agy_capacity import CapacityError, change_capacity, pending_layout, reconcile_pending
-from agy_environment import SOURCE_SHA256, lookup, register, sender_config
+from agy_auth import CANDIDATE_LABEL
+from agy_environment import lookup, register, sender_config
 from resource_budget import agy_worker_limits, sender_pid_limit
 from runtime_files import atomic_json
 import test_agy_environment
@@ -34,7 +35,7 @@ class AgyCapacityTests(unittest.TestCase):
         self.containers = {}
         self.changes = []
         self.lose_sender_update = False
-        self.labels = {'vibebench.agy-runtime-protocol': '1', 'vibebench.agy-runtime-source-sha256': SOURCE_SHA256}
+        self.labels = {'vibebench.agy-runtime-protocol': '1', CANDIDATE_LABEL: 'agy,agy_tui'}
         self.configure(3, '4g')
         self.runtime.client.api._url.side_effect = lambda _, identifier: identifier
         self.runtime.client.api._post_json.side_effect = self.update_resource

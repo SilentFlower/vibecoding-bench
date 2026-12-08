@@ -20,8 +20,9 @@ const loaded = computed(() => props.environment.agy_runtime?.loaded_kernel);
 const kernelOptions = computed<ChoiceOption[]>(() => {
   const observed = catalog.value;
   if (!observed) return [];
-  const pending = observed.kernel && !observed.candidates.includes(observed.kernel) ? [{ value: observed.kernel, label: `${observed.kernel.slice(0, 12)}（待核对）` }] : [];
-  return [{ value: '', label: '平台内置' }, ...pending, ...observed.candidates.map(item => {
+  const pending = observed.kernel && !observed.candidates.includes(observed.kernel)
+    ? [{ value: observed.kernel, label: `${observed.kernel.slice(0, 12)}（历史登记）`, disabled: true }] : [];
+  return [...pending, ...observed.candidates.map(item => {
     const identity = observed.candidate_implementations?.[item];
     const kernel = identity?.backend === 'agy_tui' ? '内核 2' : '内核 1';
     return { value: item, label: identity ? [kernel, identity.source_version, item.slice(0, 12)].join(' · ') : item.slice(0, 12) };
@@ -95,13 +96,14 @@ async function loadKernels() {
 /** 用已展示的代次和原选择请求切换。@return 保存后的界面状态。 */
 async function applyKernel() {
   const observed = catalog.value;
-  if (!observed || applying.value || props.environment.busy) return;
+  if (!observed || applying.value || props.environment.busy
+      || !observed.candidates.includes(target.value) || target.value === observed.kernel) return;
   applying.value = true;
   error.value = '';
   emit('busy', true);
   try {
     catalog.value = await runtimeRequest<AgyKernelCatalog>(kernelPath.value, {
-      method: 'POST', body: { expected_generation: observed.generation, expected_kernel: observed.kernel, kernel: target.value || null },
+      method: 'POST', body: { expected_generation: observed.generation, expected_kernel: observed.kernel, kernel: target.value },
     });
     target.value = catalog.value.kernel ?? '';
     emit('refresh');
@@ -135,15 +137,15 @@ const observation = computed(() => props.environment.native_preparation?.version
     <template v-if="environment.platform === 'antigravity'">
       <div class="kernel-version"><strong>Antigravity {{ agyVersionLabel(environment.agy_runtime) }}</strong><span>{{ states[environment.agy_runtime?.state ?? 'unknown'] || '运行状态待核对' }}</span></div>
       <div class="workspace-properties">
-        <div class="kv"><span>当前已加载</span><strong>{{ loaded === undefined ? '等待进程报告' : loaded?.slice(0, 12) || '平台内置' }}</strong></div>
+        <div class="kv"><span>当前已加载</span><strong>{{ loaded === undefined ? '等待进程报告' : loaded?.slice(0, 12) || '原内置内核已退役' }}</strong></div>
         <div class="kv"><span>运行进程 / 上限</span><strong>{{ environment.agy_runtime?.workers ?? '未观测' }} / {{ environment.agy_runtime?.max_workers ?? '未观测' }}</strong></div>
         <div class="kv"><span>等待工具结果</span><strong>{{ environment.agy_runtime?.tool_waiting ?? '未观测' }}</strong></div>
         <div class="kv"><span>共享完整映像</span><strong>{{ environment.agy_runtime?.image_bytes == null ? '未观测' : `${Math.round(environment.agy_runtime.image_bytes / 1024 ** 2)} MiB` }}</strong></div>
         <div class="kv"><span>监督进程实际驻留</span><strong>{{ environment.agy_runtime?.controller?.Rss == null ? '未观测' : `${Math.round(environment.agy_runtime.controller.Rss / 1024)} MiB` }}</strong></div>
       </div>
       <div class="workspace-inline-actions">
-        <ChoiceSelect v-if="catalog" v-model="target" class="environment-kernel-select" label="请求内核" :options="kernelOptions" :disabled="applying" />
-        <Button v-if="catalog" variant="outline" :disabled="applying || loading || environment.busy || (target || null) === catalog.kernel" @click="applyKernel">{{ target ? '切换内核' : '恢复内置' }}</Button>
+        <ChoiceSelect v-if="catalog" v-model="target" class="environment-kernel-select" label="请求内核" :options="kernelOptions" :disabled="applying || !catalog.candidates.length" />
+        <Button v-if="catalog" variant="outline" :disabled="applying || loading || environment.busy || !catalog.candidates.includes(target) || target === catalog.kernel" @click="applyKernel">切换内核</Button>
         <Button variant="outline" :disabled="loading || applying" @click="loadKernels">刷新候选</Button>
       </div>
       <p v-if="error" role="alert" class="runtime-error">{{ error }}</p>

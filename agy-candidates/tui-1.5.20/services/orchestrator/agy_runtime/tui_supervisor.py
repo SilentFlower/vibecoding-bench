@@ -22,14 +22,18 @@ from .adapter import INTERACTIVE, installed_revision
 from .contract import InputError
 from .credentials import read_private
 from .gemini_contract import continuation_results, system_instruction, validate_safety_settings
+from .headless_search import run_search
 from .image_pool import ImagePool
 from .process_memory import cgroup_memory
 from .storage import Output, digest, private_dir
 from .supervisor import EXTRA_WORKER_IDLE_SECONDS, GENERATION_SECONDS, SUPERVISOR_COMMAND_LIMIT, TOOL_WAIT_SECONDS, Supervisor, deadline, validate_submission
 from .system_prompt import NATIVE_DEFAULT_SOURCE, prepare_system
 from .tui_catalog import BUILTIN, Catalog
+from .tui_stream import TUI_STREAM_SECONDS
 
 SESSION_KEY = re.compile('[0-9a-f]{64}')
+# 搜索收到取消后约 0.2 秒内退出并强制结束进程组，原轮最多在自身截止后再等这段收尾时间。
+SEARCH_STOP_SECONDS = 5
 WORKSPACE_KEY = re.compile('[0-9a-f]{32}')
 AWAY_SUMMARY_PROMPT = (
     'The user stepped away and is coming back. Recap in under 40 words, 1-2 plain sentences, no markdown. '
@@ -162,6 +166,17 @@ class ParkToolTurn(Exception):
     """原工具批次已经交付，关闭原进程后保存可恢复的检查点。"""
 
 
+class BeforeSendRejected(InputError):
+    """当前作业在写入模型输入前结束，可归还网关预留。"""
+
+    def __init__(self, error):
+        """保留可公开的准备失败分类。@param error 本次准备异常。@return 无。"""
+        if isinstance(error, InputError):
+            super().__init__(str(error), field=error.field, diagnostic_code=error.diagnostic_code)
+        else:
+            super().__init__('agy_tui_execution_failed')
+
+
 def _save_visible_history(folder, previous, submitted, current, last):
     """保存本轮新增的公开历史。@param folder 会话位置。@param previous 最近确认点。@param submitted 首次入站轮次。
     @param current 最终回填后的轮次。@param last 已交付的最后一轮，回填后失败时为空。
@@ -269,6 +284,7 @@ class TurnJob:
     parkable: bool = False
     park_requested: bool = False
     text_followup: bool = False
+    search_cancelled: threading.Event | None = None
 
 
 @dataclass
@@ -336,7 +352,7 @@ class TuiSupervisor:
             'adapter_revision': self.revision, **fields})
 
     def _owns_submission(self, value):
-        return value.get('type') == 'submit' and all(
+        return value.get('type') in ('submit', 'search') and all(
             type(value.get(key)) is type(self.config[key]) and value[key] == self.config[key]
             for key in ('account_id', 'environment_id', 'environment_generation'))
 
@@ -380,10 +396,11 @@ class TuiSupervisor:
                 or type(verified_history) is not bool or verified_history and not followup
                 or type(history_fork) is not bool or history_fork and followup):
             raise InputError('agy_tui_projection_invalid')
+        generation_seconds = TUI_STREAM_SECONDS if projection else GENERATION_SECONDS
         value = validate_submission({key: item for key, item in raw.items()
             if key not in ('client_session', 'tui_projection', 'messages_history', 'previous_tool_attempt',
                            'previous_tool_revision', 'tui_tool_followup', 'tui_tool_history_verified',
-                           'tui_history_fork')}, self.config)
+                           'tui_history_fork')}, self.config, generation_seconds=generation_seconds)
         value['messages_history'] = raw.get('messages_history') is True
         value['tui_projection'] = projection
         value['history_prompt_key'] = verified_history or history_fork
@@ -444,7 +461,7 @@ class TuiSupervisor:
         else:
             # 回填的最后一条是工具结果。本次业务参数仍须经过首轮相同的能力检查。
             interactive.text_turn({**plain, 'contents': [{'role': 'user', 'parts': [{'text': '工具回执'}]}]})
-        until = deadline(value['deadline_unix_ms'], GENERATION_SECONDS)
+        until = deadline(value['deadline_unix_ms'], generation_seconds)
         session = raw.get('client_session')
         scope = None
         if session is not None:
@@ -467,6 +484,7 @@ class TuiSupervisor:
             raise InputError('agy_tui_history_unverified', field='/body/contents')
         if followup and (not checkpoint_scope or not value['messages_history'] or cold_receipt or not history):
             raise InputError('agy_tui_history_mismatch', field='/body/contents')
+        value['cold_tool_receipt'] = cold_receipt or verified_history
         snapshot = value['credential_snapshot']
         generation = snapshot['credential_generation']
         token = hashlib.sha256(snapshot['access_token'].encode()).digest()
@@ -498,7 +516,17 @@ class TuiSupervisor:
                         'recovery-' + value['plain_input_key']))
                     raise InputError('agy_tui_session_busy', diagnostic_code='agy_tui_distinct_text_history')
                 raise InputError('agy_tui_session_busy')
-            chosen = self._choose(checkpoint_scope, value, history, verified_history=verified_history)
+            try:
+                chosen = self._choose(checkpoint_scope, value, history, verified_history=verified_history)
+            except InputError as error:
+                if error.diagnostic_code != 'agy_tui_new_dialogue_model' or checkpoint_scope != scope:
+                    raise
+                # 已收口的主工作区与新模型各有档案。相同模型的无历史新轮共用这一工作区。
+                checkpoint_scope = _digest([scope, 'model', value['model']])
+                if checkpoint_scope in self.attached:
+                    raise InputError('agy_tui_session_busy') from None
+                value['history_origin'] = scope
+                chosen = self._choose(checkpoint_scope, value, history)
             previous = chosen[0] or {}
             uncertain_attempt = previous.pop('uncertain_attempt', None)
             cold_followup = verified_history and (chosen[0] is None or uncertain_attempt is not None)
@@ -613,6 +641,96 @@ class TuiSupervisor:
                 self.jobs.pop(request_id)
                 self.attached.discard(checkpoint_scope)
                 raise InputError('agy_tui_start_failed') from None
+
+    def search(self, raw):
+        """登记独立搜索或关联原工具的搜索。@param raw 已鉴权的私有提交。@return 无。"""
+        value = validate_submission(raw, self.config)
+        until = deadline(value['deadline_unix_ms'])
+        request_id = value['request_id']
+        snapshot = value['credential_snapshot']
+        generation = snapshot['credential_generation']
+        token = hashlib.sha256(snapshot['access_token'].encode()).digest()
+        with self.condition:
+            if self.closed or request_id in self.jobs or request_id in self.finished:
+                raise InputError('request_already_registered')
+            previous = value['body']['previous_request_id']
+            parent = self.jobs.get(previous)
+            if previous is not None:
+                if (not parent or not parent.calls or not parent.cancellable or parent.cancelled.is_set()
+                        or parent.following or parent.park_requested or parent.search_cancelled is not None
+                        or parent.until <= time.monotonic()
+                        or any(parent.value[key] != value[key] for key in ('api_token_id', 'model', 'native_model'))
+                        or not any(call['name'] in ('WebSearch', 'web_search')
+                            and isinstance(query := call['args'].get('query'), str) and query.strip() == value['body']['query']
+                            for call in parent.calls)):
+                    raise InputError('search_parent_mismatch')
+                until = min(until, parent.until)
+            if generation < self.credential_generation or generation == self.credential_generation and token != self.credential_identity:
+                raise InputError('stale_credential_generation')
+            job = TurnJob(value['api_token_id'], threading.Event(), value, until, None, self.revision)
+            self.jobs[request_id] = job
+            if parent:
+                parent.search_cancelled = job.cancelled
+            try:
+                threading.Thread(target=self._execute_search, args=(job, parent), daemon=True).start()
+            except RuntimeError:
+                self.jobs.pop(request_id)
+                if parent:
+                    parent.search_cancelled = None
+                raise InputError('search_start_failed') from None
+            self.credential_generation, self.credential_identity = generation, token
+
+    def _wait_for_worker_slot(self, until, cancelled):
+        while self.running >= self.config['max_workers'] and not cancelled.is_set() and until > time.monotonic():
+            self.condition.wait(min(.25, max(0, until - time.monotonic())))
+        if cancelled.is_set():
+            raise InputError('request_cancelled')
+        if time.monotonic() >= until:
+            raise InputError('request_deadline_exceeded')
+
+    def _execute_search(self, job, parent):
+        value = job.value
+        request_id = value['request_id']
+        snapshot = value['credential_snapshot']
+        reserved = False
+        status = 'error'
+        try:
+            with self.condition:
+                if parent is None:
+                    self._wait_for_worker_slot(job.until, job.cancelled)
+                if snapshot['credential_generation'] != self.credential_generation:
+                    raise InputError('stale_credential_generation')
+                if parent is None:
+                    if self.running + len(self.idle) >= self.config['max_workers']:
+                        _, victim = self.idle.popitem(last=False)
+                        victim.actor.close()
+                    self.running += 1
+                    reserved = True
+            # 原工具轮等待回填时借用其许可。原轮收到续答前须等搜索归还许可。
+            image = self.pool.acquire()
+            try:
+                with tempfile.TemporaryDirectory(prefix='search-', dir=self.root) as folder:
+                    result = run_search(image, private_dir(folder), value['model'], snapshot,
+                        self.config['proxy_url'], value['body']['query'], job.until, job.cancelled)
+            finally:
+                os.close(image)
+            if job.cancelled.is_set():
+                raise InputError('request_cancelled')
+            self.emit('search_result', request_id, result=result)
+            status = 'completed'
+        except Exception as error:
+            self.emit('error', request_id, code=str(error) if isinstance(error, InputError) else 'headless_search_failed')
+        finally:
+            with self.condition:
+                self.running -= int(reserved)
+                if parent:
+                    parent.search_cancelled = None
+                self.jobs.pop(request_id)
+                self.finished.append(request_id)
+                try:
+                    self.emit('job_finalized', request_id, status=status)
+                finally:
+                    self.condition.notify_all()
 
     def _history_workspace(self, scope, history):
         routes = self.sessions / scope / 'history-workspaces'
@@ -801,6 +919,10 @@ class TuiSupervisor:
                         or workspace is not None and (not isinstance(workspace, str) or not WORKSPACE_KEY.fullmatch(workspace))):
                     raise InputError('agy_tui_session_uncertain')
                 if previous.get('model') != model:
+                    if (value['messages_history'] and not history and required_actor is None
+                            and not previous.keys() & {'uncertain_attempt', 'parked_tool', 'timed_out_input'}):
+                        _guard_prompt_receipts(folder, (prompt_sha256, _history_key(value['body']['contents'])))
+                        raise InputError('agy_tui_session_model_changed', diagnostic_code='agy_tui_new_dialogue_model')
                     raise InputError('agy_tui_session_model_changed')
             keys = [prompt_sha256]
             if previous and 'timed_out_input' in previous:
@@ -1089,17 +1211,27 @@ class TuiSupervisor:
             parked_timeout = (scoped and previous and previous.get('parked_tool') and actor
                               and not actor.alive() and not waiting_tools and current is value
                               and (deadline_exceeded or timeout_cancelled))
+            closed_tool_cancel = (actor and not actor.alive() and current is value and value['tool_definitions']
+                                  and cancelled.is_set() and not timeout_cancelled
+                                  and isinstance(error, InputError) and str(error) == 'request_cancelled')
+            recoverable_tool = (actor and not actor.alive() and not waiting_tools and current['messages_history']
+                                and (current.get('tool_results_delivered')
+                                     or current is value and value.get('cold_tool_receipt'))
+                                and not isinstance(error, interactive.ModelInputError))
             # 1.5.20 写下本轮取消错误后，冷启动仍可能重投原轮。输入可能已写入时保留 active 待核对。
-            if scoped and not may_have_submitted:
-                with self.condition:
-                    if not self.closed:
-                        if cancelled.is_set():
-                            self._record_cancelled(folder, value, ready)
-                        atomic_json(state, restore)
+            if not may_have_submitted:
+                if scoped:
+                    with self.condition:
+                        if not self.closed:
+                            if cancelled.is_set():
+                                self._record_cancelled(folder, value, ready)
+                            atomic_json(state, restore)
                 if required_actor and isinstance(error, InputError) and str(error) == 'agy_tui_process_ended':
-                    raise InputError('agy_tui_session_uncertain') from None
-            elif (scoped and not waiting_tools and (not ready or 'history_key' in ready)
-                    and (text_timeout or parked_timeout or current is not value or not cancelled.is_set())):
+                    raise BeforeSendRejected(InputError('agy_tui_session_uncertain')) from None
+                raise BeforeSendRejected(error) from error
+            elif (scoped and (closed_tool_cancel or recoverable_tool
+                    or not waiting_tools and (not ready or 'history_key' in ready)
+                    and (text_timeout or parked_timeout or current is not value or not cancelled.is_set()))):
                 # 原进程已经停止。先封存可能提交的原问题，再从此前确认的公开前文为新问题另建工作区。
                 prior = previous or {}
                 prefix = prior.get('history_key')
@@ -1113,10 +1245,12 @@ class TuiSupervisor:
                     visible = _save_visible_history(folder, previous, value['body']['contents'],
                                                     current['body']['contents'], None)
                     prefix = visible['key']
-                elif parked_timeout:
+                elif parked_timeout or recoverable_tool:
                     # 冷导入已在进入作业前核对了工具及结果，关闭后可以保存这段已知历史。
                     visible = _save_visible_history(folder, None, history, history, None)
                     prefix = visible['key']
+                if closed_tool_cancel:
+                    self._record_cancelled(folder, value, ready)
                 unresolved = private_dir(folder / 'unresolved') / (value['prompt_sha256'] + '.json')
                 atomic_json(unresolved, {'request_id': value['request_id']})
                 prompt_state = value if mcp_upgrade or previous is None else prior
@@ -1136,14 +1270,12 @@ class TuiSupervisor:
                     full_key = _history_key(original_input, prefix)
                     if full_key != value['prompt_sha256']:
                         atomic_json(unresolved.with_name(full_key + '.json'), {'request_id': value['request_id']})
-                recoverable = (current is not value and current.get('tool_results_delivered')
-                               and (cancelled.is_set() or deadline_exceeded))
-                if recoverable:
+                if recoverable_tool:
                     checkpoint['tool_recovery_key'] = prefix
                 atomic_json(state, checkpoint)
                 if parked_timeout:
                     self._remember_history_workspace(value, folder.name, prefix)
-                if recoverable:
+                if recoverable_tool:
                     current['tool_history_ready'] = True
             raise
         return answer, actor, None
@@ -1288,11 +1420,17 @@ class TuiSupervisor:
                            'native_tui_tool_can_park': original.parkable,
                            'native_tui_tool_text_followup': original.text_followup,
                            'tool_wait_expires_at_ms': expires, 'cli_model': value['model'], **observed})
-                while original.following is None and not cancelled.is_set() and not original.park_requested:
+                while ((original.following is None or original.search_cancelled is not None)
+                       and not cancelled.is_set() and not original.park_requested):
                     remaining = original.until - time.monotonic()
                     if remaining <= 0 or not actor.alive():
                         break
                     self.condition.wait(min(remaining, 1))
+                if original.search_cancelled is not None:
+                    # 原轮取消或物理退出时，先停止借用原许可的搜索，再释放原进程名额。
+                    original.search_cancelled.set()
+                    self.condition.wait_for(lambda: original.search_cancelled is None,
+                        timeout=max(0, original.until - time.monotonic()) + SEARCH_STOP_SECONDS)
                 if original.following is None or cancelled.is_set():
                     if original.park_requested and not cancelled.is_set():
                         contents = value['body']['contents']
@@ -1407,12 +1545,7 @@ class TuiSupervisor:
                     local_rejection = error
                     return
             with self.condition:
-                while self.running >= self.config['max_workers'] and not cancelled.is_set() and until > time.monotonic():
-                    self.condition.wait(min(.25, max(0, until - time.monotonic())))
-                if cancelled.is_set():
-                    raise InputError('request_cancelled')
-                if time.monotonic() >= until:
-                    raise InputError('request_deadline_exceeded')
+                self._wait_for_worker_slot(until, cancelled)
                 if generation != self.credential_generation:
                     # 排队期间发生换代，工作进程和模型输入均未开始，可以按同账号最新代次修正。
                     local_rejection = InputError('stale_credential_generation')
@@ -1475,16 +1608,19 @@ class TuiSupervisor:
                 diagnostic.failure(error)
             status = 'cancelled' if cancelled.is_set() else 'error'
             code = str(error) if isinstance(error, InputError) else 'agy_tui_execution_failed'
-            if code == 'agy_tui_session_uncertain':
+            if isinstance(error, BeforeSendRejected) or code == 'agy_tui_session_uncertain':
                 local_rejection = error
             else:
-                upstream = {}
+                upstream = None
                 if status == 'error' and isinstance(error, interactive.ModelInputError):
-                    details = {'code': 400, 'status': error.canonical}
+                    upstream = {'code': 400, 'status': error.canonical}
                     if error.public_field:
-                        details['message'] = 'Invalid value at ' + error.public_field
-                    upstream['upstream_error'] = details
-                failure_event = {'type': status, 'code': code, **upstream, **observed}
+                        upstream['message'] = 'Invalid value at ' + error.public_field
+                elif status == 'error' and diagnostic is not None:
+                    upstream = diagnostic.upstream_error()
+                failure_event = {'type': status, 'code': code, **observed}
+                if upstream:
+                    failure_event['upstream_error'] = upstream
         finally:
             with self.condition:
                 if actor:
@@ -1515,8 +1651,11 @@ class TuiSupervisor:
                 if abandoned:
                     terminal_event('job_finalized', abandoned, status=status)
                 if local_rejection:
+                    proof = ({'before_send': True, 'credential_generation': generation}
+                             if isinstance(local_rejection, BeforeSendRejected) else {})
                     terminal_event('rejected', request_id, code=str(local_rejection),
                                    capture_status=self._capture_status(value['capture_enabled']),
+                                   **proof,
                                    **tui_rejections.public_fields(local_rejection))
                 else:
                     proof = parked_proof or {}
@@ -1591,6 +1730,8 @@ def main():
                 kind, request_id = value.get('type'), value.get('request_id')
                 if kind == 'submit':
                     owner.submit(value)
+                elif kind == 'search':
+                    owner.search(value)
                 elif kind == 'finish_tools':
                     Supervisor.finish_tools_command(owner, value)
                 elif kind == 'cancel':
@@ -1606,13 +1747,18 @@ def main():
                 else:
                     raise InputError('agy_tui_operation_unsupported')
             except Exception as error:
+                code = str(error) if isinstance(error, InputError) else 'invalid_supervisor_input'
                 fields = tui_rejections.public_fields(error)
                 if isinstance(value, dict) and owner._owns_submission(value):
                     # 登记前拒绝等不到运行线程的采集回执，授权状态随本次拒绝一起交付。
                     fields['capture_status'] = owner._capture_status(value.get('capture_enabled'))
+                    snapshot = value.get('credential_snapshot')
+                    if (isinstance(error, InputError) and code != 'request_already_registered'
+                            and isinstance(snapshot, dict) and type(snapshot.get('credential_generation')) is int):
+                        # submit 的输入错误均先于作业登记，线程启动失败也已撤销登记。
+                        fields.update(before_send=True, credential_generation=snapshot['credential_generation'])
                 owner.emit('rejected', value.get('request_id') if isinstance(value, dict) else None,
-                    code=str(error) if isinstance(error, InputError) else 'invalid_supervisor_input',
-                    **fields)
+                    code=code, **fields)
                 if isinstance(value, dict):
                     owner._record_rejection(value, error)
     finally:

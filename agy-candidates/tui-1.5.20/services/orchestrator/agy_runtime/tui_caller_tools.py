@@ -19,6 +19,7 @@ from .tui_caller_stdio import SERVER, publish
 CALLER_DB_TIMEOUT = .1
 INTERNAL_TOOL_DB_TIMEOUT = .5
 MCP_PREFIX = 'mcp_' + SERVER + '_'
+INTERNAL_TOOLS = frozenset(('manage_task', 'list_resources', 'read_resource'))
 
 
 def tool_definitions(body):
@@ -56,20 +57,34 @@ def _same_json(first, second):
 
 
 def _public_call(native, names):
-    name, args = native['name'], native['args']
-    if not isinstance(args, dict):
-        raise InputError('agy_tui_native_tool_mismatch')
+    name, args = native.get('name'), native.get('args')
+    if not isinstance(name, str) or not isinstance(args, dict):
+        raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_arguments')
     if name.startswith(MCP_PREFIX):
         tool = name[len(MCP_PREFIX):]
         args = {key: value for key, value in args.items() if key != 'toolSummary'}
     elif name == 'call_mcp_tool' and args.get('ServerName') == SERVER:
         tool, args = args.get('ToolName'), args.get('Arguments')
     else:
-        raise InputError('agy_tui_native_tool_mismatch')
+        raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_declaration')
     if not isinstance(tool, str) or tool not in names or not isinstance(args, dict):
-        raise InputError('agy_tui_native_tool_mismatch')
+        raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_declaration')
     original, arguments = caller_arguments(names, tool, args)
     return {'name': original, 'args': arguments}
+
+
+def is_internal_call(call):
+    """识别不向调用方交付的原生工具。@param call 计划或转录中的工具。@return 是否为合法内置工具形态。"""
+    return (isinstance(call, dict) and isinstance(call.get('name'), str) and call['name'] in INTERNAL_TOOLS
+            and isinstance(call.get('args', {}), dict))
+
+
+def _planned_call(call, names):
+    if not isinstance(call, dict):
+        raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_plan')
+    if is_internal_call(call):
+        return {'name': call['name'], 'args': call.get('args', {})}
+    return _public_call(call, names)
 
 
 def _native_call(raw):
@@ -160,6 +175,11 @@ def _task_completion(database, session, step, following, transcript, timeout):
             WHERE idx>? AND idx<? AND step_type=132 AND status IN (3, 4, 7) AND step_format=0 AND length(metadata)<=?""",
             (step, following, FRAME_LIMIT))
         executed = [_native_call(_only(_fields(metadata), 4)) for (metadata,) in rows]
+    if not all(is_internal_call(call) for call in transcript):
+        # 同批 MCP 已单独绑定。内置工具可以排在 MCP 回包后执行，下一模型步出现时才核对。
+        planned = [call for call in planned if is_internal_call(call)]
+        executed = [call for call in executed if is_internal_call(call)]
+        transcript = [call for call in transcript if is_internal_call(call)]
     expected = {call['id']: call for call in planned}
     actual = {call['id']: call for call in executed}
     listed = [{'name': call.get('name'), 'args': call.get('args', {})} for call in transcript]
@@ -262,42 +282,47 @@ class CallerTools:
             if not row:
                 return
             planned = [_native_call(value) for value in _fields(_only(_fields(row[0]), 20)).get(7, [])]
-            calls = [{'id': call['id'], **_public_call(call, self.names)} for call in planned]
-            listed = [_public_call(item, self.names) for item in batch['transcript']]
-            ids = {call['id'] for call in calls}
+            public_plan = [_planned_call(call, self.names) for call in planned]
+            listed = [_planned_call(call, self.names) for call in batch['transcript']]
+            external = [(call, public) for call, public in zip(planned, public_plan) if not is_internal_call(call)]
+            calls = [{'id': call['id'], **public} for call, public in external]
+            ids = {call['id'] for call in planned}
             if (not calls or len(ids) != len(planned) or '' in ids or ids & self.used_ids
-                    or not _same_json(listed, [{k: c[k] for k in ('name', 'args')} for c in calls])
+                    or not _same_json(listed, public_plan)
                     or batch['calls'] and not _same_json(batch['calls'], calls)):
-                raise InputError('agy_tui_native_tool_mismatch')
+                raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_plan')
             batch['calls'] = calls
+            # 执行步可能被内置工具或其他原生步骤隔开，计划 ID 才能稳定定位回调。
+            planned_ids = {call['id']: (index, call) for index, (call, _) in enumerate(external)}
             for path in set(self.folder.glob('call-*')) - self.handled - set(batch['bound'].values()):
                 params = json.loads(path.read_bytes())
                 meta = params.get('_meta', {})
                 if (meta.get('antigravity.google/conversation_id') != batch['session']
                         or meta.get('antigravity.google/root_conversation_id') != batch['session']):
-                    raise InputError('agy_tui_native_tool_mismatch')
+                    raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_conversation')
                 trajectory, sep, suffix = str(meta.get('progressToken', '')).rpartition(':')
                 if not sep or not suffix.isascii() or not suffix.isdecimal() or len(suffix) > 9:
-                    raise InputError('agy_tui_native_tool_mismatch')
+                    raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_progress')
                 step = int(suffix)
-                if not batch['step'] < step <= batch['step'] + len(calls) or not db.execute(
+                if step <= batch['step'] or not db.execute(
                         'SELECT 1 FROM trajectory_meta WHERE cascade_id=? AND trajectory_id=?',
                         (batch['session'], trajectory)).fetchone():
-                    raise InputError('agy_tui_native_tool_mismatch')
+                    raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_trajectory')
                 receipt = db.execute('SELECT metadata FROM steps WHERE idx=? AND step_type=132 '
                                      'AND step_format=0 AND length(metadata)<=?', (step, FRAME_LIMIT)).fetchone()
                 if not receipt:
                     continue
                 actual = _native_call(_only(_fields(receipt[0]), 4))
-                index = step - batch['step'] - 1
+                matched = planned_ids.get(actual['id'])
                 wire_name, wire_args = params.get('name'), params.get('arguments', {})
-                if wire_name not in self.names or not isinstance(wire_args, dict):
-                    raise InputError('agy_tui_native_tool_mismatch')
+                if matched is None or wire_name not in self.names or not isinstance(wire_args, dict):
+                    raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_binding')
+                index, planned_call = matched
                 name, args = caller_arguments(self.names, wire_name, wire_args)
-                if (not _same_json(actual, planned[index]) or index in batch['bound']
+                if (not _same_json(actual, planned_call) or index in batch['bound']
                         or name != calls[index]['name']
                         or not _same_json(args, calls[index]['args'])):
-                    raise InputError('agy_tui_native_tool_mismatch')
+                    raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_binding')
                 batch['bound'][index] = path
 
     def accept(self, results):

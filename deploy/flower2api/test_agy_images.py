@@ -19,6 +19,8 @@ class AgyImageTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.manifest = Path(temporary.name) / 'manifest.json'
         self.value = {'agy_auth': {'available': True, 'source_version': '1.5.9', 'bytes': SOURCE_BYTES, 'sha256': SOURCE_SHA256},
+            'agy_native_candidate': {'available': True, 'source_version': '1.5.20', 'bytes': CANDIDATE_BYTES,
+                'sha256': CANDIDATE_SHA256},
             'images': {role: {'reference': 'synthetic-' + role} for role in ('control', 'account')}}
         self.manifest.write_text(json.dumps(self.value))
 
@@ -39,19 +41,17 @@ class AgyImageTests(unittest.TestCase):
 
     def test_missing_asset_stops_before_any_container(self) -> None:
         """能力声明缺失时，实际容器验收也保持零启动。@return 无。"""
-        self.value.pop('agy_auth')
-        self.manifest.write_text(json.dumps(self.value))
-        with patch.object(verifier.manage, 'command') as command, patch.object(verifier, 'native_probe') as probe:
-            with self.assertRaisesRegex(ValueError, 'AGY'):
-                verifier.verify_images(self.manifest)
-            command.assert_not_called()
-            probe.assert_not_called()
+        for key in ('agy_auth', 'agy_native_candidate'):
+            with self.subTest(key=key), patch.object(verifier.manage, 'command') as command, \
+                    patch.object(verifier, 'native_probe') as probe:
+                self.manifest.write_text(json.dumps({name: value for name, value in self.value.items() if name != key}))
+                with self.assertRaisesRegex(ValueError, 'AGY'):
+                    verifier.verify_images(self.manifest)
+                command.assert_not_called()
+                probe.assert_not_called()
 
     def test_candidate_image_checks_executable_and_registration_bundle(self) -> None:
         """账号镜像验收核对执行体和可提取的登记归档。@return 无。"""
-        self.value['agy_native_candidate'] = {'available': True, 'source_version': '1.5.20',
-            'bytes': CANDIDATE_BYTES, 'sha256': CANDIDATE_SHA256}
-        self.manifest.write_text(json.dumps(self.value))
         with patch.object(verifier.manage, 'inspect_images'), patch.object(verifier.manage, 'command') as command, \
                 patch.object(verifier, 'native_probe', return_value={'passed': True}):
             self.assertTrue(verifier.verify_images(self.manifest)['passed'])

@@ -9,12 +9,43 @@ import time
 import uuid
 from pathlib import Path
 
+from agy_artifact import (
+    CANDIDATE_BINARY, CANDIDATE_BYTES, CANDIDATE_SHA256, REGISTRATION_BYTES, REGISTRATION_IMAGE_PATH, REGISTRATION_KERNELS,
+    REGISTRATION_SHA256,
+)
 from source_layout import source_path
 
 # 使用监督器既有请求上限，覆盖换代时的旧进程收尾和新进程准备。
 PREPARE_SECONDS = 120
 # 监督器原停止窗口为85秒，另留5秒核对实际PID收口。
 SHUTDOWN_SECONDS = 90
+
+
+def _image_wrapper() -> str:
+    """以回环镜像中的已核验 1.5.20 V1 登记运行监督器。@return 容器入口。"""
+    return f"""
+import hashlib
+import os
+import subprocess
+import tarfile
+import time
+from pathlib import Path
+
+archive = Path({REGISTRATION_IMAGE_PATH!r})
+if (archive.is_symlink() or archive.stat().st_size != {REGISTRATION_BYTES}
+        or hashlib.sha256(archive.read_bytes()).hexdigest() != {REGISTRATION_SHA256!r}):
+    raise ValueError('AGY 请求内核归档身份失配')
+kernel = {REGISTRATION_KERNELS[0]!r}
+prefix = kernel + '/agy_runtime'
+with tarfile.open(archive, 'r:gz') as packed:
+    entries = [item for item in packed if item.name == prefix or item.name.startswith(prefix + '/')]
+    if not entries or any(not (item.isdir() or item.isfile()) for item in entries):
+        raise ValueError('AGY 请求内核配套缺失')
+    packed.extractall('/state', members=entries, filter='data')
+environment = dict(os.environ, PYTHONPATH='/state/' + kernel + ':/opt/v3/python:/usr/local/bin')
+subprocess.Popen(['python3', '-m', 'agy_runtime.supervisor', '--config', '/state/supervisor.json'], env=environment)
+time.sleep(600)
+"""
 
 
 def _failure_evidence(container, phase: str, generation: int) -> dict:
@@ -109,7 +140,7 @@ print(json.dumps(result))
 
 
 def native_probe(image: str, *, crash: bool = False, image_package: bool = False) -> dict:
-    """在明确镜像中执行零模型探针。@param image 已有测试镜像。@param crash 是否杀监督器。@param image_package 是否只使用镜像内包。@return 分项证据。"""
+    """验证请求内核零模型启动。@param image 已有测试镜像。@param crash 是否中断监督器。@param image_package 是否使用镜像登记的 1.5.20。@return 分项证据。"""
     import docker
     root=Path(__file__).resolve().parents[2]
     package=source_path(root,'orchestrator')
@@ -122,11 +153,13 @@ def native_probe(image: str, *, crash: bool = False, image_package: bool = False
         temporary.chmod(0o700)
         os.chown(temporary,1001,1001)
         config={'account_id':17,'environment_id':'synthetic-env','environment_generation':2,'max_workers':1,
-            'binary_path':'/usr/local/bin/agy-1.5.9','work_root':'/state/root','proxy_url':''}
+            'binary_path': CANDIDATE_BINARY if image_package else '/usr/local/bin/agy-1.5.9',
+            'work_root':'/state/root','proxy_url':''}
         path=temporary/'supervisor.json'
         path.write_text(json.dumps(config));path.chmod(0o600);os.chown(path,1001,1001)
         # PID1保留在容器内，监督器异常退出后仍能独立观察worker及Go进程的终止。
-        wrapper="import subprocess,time; subprocess.Popen(['python3','-m','agy_runtime.supervisor','--config','/state/supervisor.json']); time.sleep(600)"
+        wrapper = (_image_wrapper() if image_package else
+            "import subprocess,time; subprocess.Popen(['python3','-m','agy_runtime.supervisor','--config','/state/supervisor.json']); time.sleep(600)")
         mounts={str(temporary):{'bind':'/state','mode':'rw'}}
         if not image_package:
             mounts.update({str(package/'agy_runtime'):{'bind':'/opt/orchestrator/agy_runtime','mode':'ro'},
@@ -171,6 +204,9 @@ def native_probe(image: str, *, crash: bool = False, image_package: bool = False
         status=wait('status',request)['status']
         if status['image_decode_calls']!=1 or status['workers']!=1 or status['active']!=0:
             raise ValueError('AGY共享映像或物理并发不符合冻结配置')
+        if image_package and (status['image_bytes'] != CANDIDATE_BYTES
+                or any(worker['source_sha256'] != CANDIDATE_SHA256 for worker in ready)):
+            raise ValueError('AGY 实际准备的请求内核身份失配')
         phase='shutdown';shutdown_started=time.monotonic()
         processes=[status['controller']['pid'],status['processes'][0]['controller']['pid'],ready[-1]['observer_pid'],ready[-1]['native_pid']]
         if crash:

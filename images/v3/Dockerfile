@@ -242,6 +242,7 @@ LABEL vibebench.product="v3" vibebench.role="account" vibebench.release=$V3_RELE
     vibebench.agy-progress-prompt-protocol="1" \
     vibebench.agy-runtime-1520-candidates=$V3_AGY_NATIVE_CANDIDATE_BACKENDS \
     vibebench.agy-generation-seconds="240" \
+    vibebench.agy-tui-stream-seconds="1800" \
     vibebench.account-platforms="1" vibebench.agy-auth-source-sha256=$V3_AGY_AUTH_SHA256 \
     vibebench.tui-sender-protocol="1" \
     vibebench.tui-session-host="1" \

@@ -29,7 +29,7 @@ from .credentials import TOKEN_PATH, publish_access_document, read_private
 from .headless_search import PERMISSIONS, _fields, _only
 from .storage import private_dir
 from . import tui_history, tui_native_history
-from .tui_caller_tools import CallerTools, _same_json, internal_tools_completed, tool_definitions
+from .tui_caller_tools import CallerTools, _same_json, internal_tools_completed, is_internal_call, tool_definitions
 from .tui_rejections import STANDARD_FIELD
 from .tui_caller_stdio import SERVER
 
@@ -53,7 +53,6 @@ TERMINAL_STOP_SECONDS = 2
 LIVE_TEXT_POLL_SECONDS = .05
 # Linux 原子打开同一 PTY 的从端，避免重新按路径定位终端。
 TIOCGPTPEER = 0x5441
-INTERNAL_TOOLS = frozenset(('manage_task', 'list_resources', 'read_resource'))
 TERMINAL_CONTROLS = re.compile(r'[\x00-\x08\x0b-\x1f\x7f]')
 ANSI = re.compile(rb'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Za-z0-9])')
 QUERIES = {
@@ -202,9 +201,7 @@ def _cancelled_receipt(cancelled, prompt):
 
 def _internal_tool_calls(row: dict) -> list[dict] | None:
     calls = row.get('tool_calls')
-    if (isinstance(calls, list) and calls and all(isinstance(call, dict)
-            and isinstance(call.get('name'), str) and call['name'] in INTERNAL_TOOLS
-            and isinstance(call.get('args', {}), dict) for call in calls)):
+    if isinstance(calls, list) and calls and all(is_internal_call(call) for call in calls):
         return calls
     return None
 
@@ -423,6 +420,15 @@ def _model_input_error(projection, cursor):
 class AttemptDiagnostics:
     """保留同一次原生尝试的阶段耗时和受控故障元数据。"""
 
+    PROVIDER_FAILURES = {
+        401: ('UNAUTHENTICATED', 'provider_authentication'),
+        403: ('PERMISSION_DENIED', 'provider_permission'),
+        429: ('RESOURCE_EXHAUSTED', 'provider_rate_limit'),
+        500: ('INTERNAL', 'provider_internal'),
+        503: ('UNAVAILABLE', 'provider_unavailable'),
+        504: ('DEADLINE_EXCEEDED', 'provider_timeout'),
+    }
+
     def __init__(self):
         """冻结原生尝试的单调时间起点。@return 无。"""
         self.started = time.monotonic()
@@ -432,6 +438,14 @@ class AttemptDiagnostics:
         """记录本轮首次到达的阶段。@param stage 固定阶段对应的耗时字段。@return 无。"""
         if stage not in self.facts:
             self.facts[stage] = int((time.monotonic() - self.started) * 1000)
+
+    def upstream_error(self):
+        """投影本次日志已核验的上游状态。@return 固定 HTTP 状态和规范名，或空。"""
+        status = self.facts.get('provider_http_status')
+        failure = self.PROVIDER_FAILURES.get(status)
+        if failure and self.facts.get('error_code') == failure[1]:
+            return {'code': status, 'status': failure[0]}
+        return None
 
     def failure(self, error, cursor=None):
         """保留本轮已观测的原厂错误。@param error 实际异常。
@@ -477,17 +491,13 @@ class AttemptDiagnostics:
                 rb'Error ([0-9]{3}), Message: .*, Status: ([A-Z_]+), Details: .*', source)
             if provider:
                 status = int(provider[1])
-                code = {
-                    (401, b'UNAUTHENTICATED'): 'provider_authentication',
-                    (403, b'PERMISSION_DENIED'): 'provider_permission',
-                    (429, b'RESOURCE_EXHAUSTED'): 'provider_rate_limit',
-                    (500, b'INTERNAL'): 'provider_internal',
-                    (503, b'UNAVAILABLE'): 'provider_unavailable',
-                    (504, b'DEADLINE_EXCEEDED'): 'provider_timeout',
-                }.get((status, provider[2]))
-                if code:
-                    self.facts.update(error_code=code, provider_http_status=status)
+                failure = self.PROVIDER_FAILURES.get(status)
+                if failure and provider[2] == failure[0].encode('ascii'):
+                    self.facts.update(error_code=failure[1], provider_http_status=status)
                     return
+        if isinstance(error, InputError) and str(error) == 'agy_tui_native_tool_mismatch':
+            self.facts['error_code'] = error.diagnostic_code or 'cli_protocol_error'
+            return
         code = {
             'agy_tui_process_ended': 'cli_process_exited',
             'agy_tui_native_error': 'cli_execution_error',
@@ -813,6 +823,11 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                     if diagnostic is not None and user_step is not None and after_planner is None:
                         diagnostic.observe('cli_input_ms')
                 elif user_step is not None and after_planner is not None and step <= after_planner:
+                    calls = row.get('tool_calls')
+                    if (step == after_planner and kind == 'PLANNER_RESPONSE' and isinstance(calls, list)
+                            and any(is_internal_call(call) for call in calls)):
+                        # 混合批次已公开的正文归上一段。内置回执随下一个模型步核对。
+                        progress.pending = step, calls, ''
                     continue
                 elif cancelled_step is not None and kind != 'ERROR_MESSAGE':
                     # 原厂若在中断后继续写入业务步骤，本轮已不具备安全的热续依据。
@@ -1053,9 +1068,14 @@ class Conversation:
     def _resume_seed(self, image, proxy, steps, until, cancelled):
         # 空编辑器就绪时原厂已冻结本账号的 Agent 配置。关闭后才写入历史，避免并发改写原生库。
         self.terminal.close()
+        if self.caller:
+            # 工具信箱跨两次启动复用。旧进程完成的 tools/list 无法证明本次已经发现工具。
+            (self.caller.folder / 'listed').unlink(missing_ok=True)
         self.resume, self.cursor = tui_native_history.seed(self.home, steps)
         self.terminal = terminal = Terminal(image, self.home, self.work, self.model, proxy, self.resume)
         while READY not in ANSI.sub(b'', terminal.recent):
+            terminal.advance(until, cancelled)
+        while self.caller and not self.caller.listed(self.home):
             terminal.advance(until, cancelled)
         cursor = _log_cursor(self.home, terminal.projection)
         if cursor is None or not self._seed_adopted(cursor[0]):
@@ -1144,7 +1164,7 @@ class Conversation:
                         raise InputError('agy_tui_stream_mismatch')
                     if 'native_calls' in answer:
                         if not self.caller:
-                            raise InputError('agy_tui_native_tool_mismatch')
+                            raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_caller_missing')
                         calls = self.caller.observe(self.home, answer)
                         if not calls:
                             continue

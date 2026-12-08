@@ -64,6 +64,12 @@ fn unavailable() -> AppError {
 fn controller_identity(config: &SenderConfig) -> Result<String, AppError> {
     let mut native = config.agy.as_ref().ok_or_else(unavailable)?.clone();
     native.validate()?;
+    if native.source_sha256 == AGY_SOURCE_SHA256 {
+        // 配置仍可用于状态和原请求对账。在任何新监督器派发前落实退役。
+        return Err(AppError::TuiSenderUnavailable(
+            "AGY 1.5.9 请求内核已退役，请重建为 1.5.20".into(),
+        ));
+    }
     // 容量通过受信控制指令单独生效。池身份仍核对实际内核、代理和绑定。
     native.max_workers = 0;
     native.memory_mib = 0;

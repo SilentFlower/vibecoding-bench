@@ -12,18 +12,23 @@ pub const AGY_SOURCE_SHA256: &str =
     "39816d49d5ab92229952987225c23ea3fed7580699dcb4a444e0388e0ac1ce43";
 pub(crate) const AGY_CANDIDATE_SHA256: &str =
     "f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48";
+/// 现役请求内核的公开版本。历史执行身份仍从原尝试读取。
+pub(super) const AGY_REQUEST_VERSION: &str = "1.5.20";
 
 /// 根据已核验发送器摘要读取固定版本。@param digest 执行体摘要。@return 支持的版本。
 pub(super) fn source_version(digest: &str) -> Option<&'static str> {
     match digest {
         AGY_SOURCE_SHA256 => Some("1.5.9"),
-        AGY_CANDIDATE_SHA256 => Some("1.5.20"),
+        AGY_CANDIDATE_SHA256 => Some(AGY_REQUEST_VERSION),
         _ => None,
     }
 }
 
-/// 公共生成请求共用的原生执行预算。
+/// 普通生成及旧版 AGY V2 共用的原生执行预算。
 pub(super) const AGY_REQUEST_SECONDS: i64 = 240;
+
+/// 当前账号发送器和已登记内核共同支持的 V2 流式执行预算。
+pub(super) const AGY_TUI_STREAM_SECONDS: u64 = 30 * 60;
 
 /// 原版在 AT 剩余 310 秒时可离线启动，另预留一次完整原生请求时长。
 pub(super) const AGY_ACCESS_VALIDITY_SECONDS: i64 = 310 + AGY_REQUEST_SECONDS;

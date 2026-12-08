@@ -237,7 +237,15 @@ impl AgyAttemptTrace {
                 | "model_io_timeout"
                 | "cli_process_exited"
                 | "cli_execution_error"
-                | "cli_protocol_error"),
+                | "cli_protocol_error"
+                | "native_tool_arguments"
+                | "native_tool_declaration"
+                | "native_tool_plan"
+                | "native_tool_conversation"
+                | "native_tool_progress"
+                | "native_tool_trajectory"
+                | "native_tool_binding"
+                | "native_tool_caller_missing"),
             ) => (Some(code), None),
             _ => (None, None),
         };

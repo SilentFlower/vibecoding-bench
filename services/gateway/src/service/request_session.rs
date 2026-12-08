@@ -58,6 +58,16 @@ impl RequestSession {
             .or_else(|| header_id(headers, SESSION_HEADER));
         if let Some(id) = explicit {
             let key = explicit_key(GEMINI_EXPLICIT_DOMAIN, token_id, &id);
+            let key = if let Some(agent) = header_id(headers, "x-claude-code-agent-id") {
+                // 公开会话只用于展示。派发和工具回填使用令牌隔离后的子代理键。
+                let mut hash = Sha256::new();
+                hash.update(b"cc2api:v3:agy:agent\0");
+                hash.update(key.as_bytes());
+                hash.update(agent.as_bytes());
+                hex::encode(hash.finalize())
+            } else {
+                key
+            };
             return Self::explicit(id, Some(key));
         }
         Self::from_content((|| {
@@ -80,6 +90,19 @@ impl RequestSession {
             hash.update(b"cc2api:v3:agy:compacted\0");
             hash.update(key.as_bytes());
             hash.update(summary.as_bytes());
+            *key = hex::encode(hash.finalize());
+        }
+        self
+    }
+
+    /// 为无计费标记的 Claude Code 请求派生执行键。@param model 公开请求模型。
+    /// @return 保留公开会话 ID、按会话和模型隔离的执行上下文。
+    pub(super) fn agy_unmarked(mut self, model: &str) -> Self {
+        if let Some(key) = self.key.as_mut() {
+            let mut hash = Sha256::new();
+            hash.update(b"cc2api:v3:agy:unmarked\0");
+            hash.update(key.as_bytes());
+            hash.update(model.trim().as_bytes());
             *key = hex::encode(hash.finalize());
         }
         self
@@ -296,6 +319,38 @@ mod tests {
     use serde_json::json;
 
     use super::{RequestSession, SESSION_HEADER, claude_explicit_key};
+
+    /// 核对同会话子代理的执行键稳定性、令牌隔离和原会话显示。@return 无。
+    #[test]
+    fn agy_messages_isolates_agent_sessions() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-claude-code-session-id", "public-chat".parse().unwrap());
+        let body = json!({"model":"gemini-4-neon-xhigh","messages":[{"role":"user","content":"合成请求"}]});
+        let main = RequestSession::agy_messages(1, &headers, &body);
+        headers.insert("x-claude-code-agent-id", "child-a".parse().unwrap());
+        let child = RequestSession::agy_messages(1, &headers, &body);
+        assert_eq!(child.original(), main.original());
+        assert_eq!(child.key().map(str::len), Some(64));
+        assert_ne!(child.key(), main.key());
+        assert_eq!(
+            RequestSession::agy_messages(1, &headers, &json!({})).key(),
+            child.key()
+        );
+        assert_ne!(
+            RequestSession::agy_messages(2, &headers, &body).key(),
+            child.key()
+        );
+        headers.insert("x-claude-code-agent-id", "child-b".parse().unwrap());
+        assert_ne!(
+            RequestSession::agy_messages(1, &headers, &body).key(),
+            child.key()
+        );
+        headers.append("x-claude-code-agent-id", "ambiguous".parse().unwrap());
+        assert_eq!(
+            RequestSession::agy_messages(1, &headers, &body).key(),
+            main.key()
+        );
+    }
 
     #[test]
     fn derived_sessions_are_stable_across_turns_and_isolated_by_scope() {

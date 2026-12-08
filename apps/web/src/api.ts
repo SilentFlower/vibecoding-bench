@@ -830,7 +830,7 @@ export interface ProxyRoute {
   sync_pending?: boolean; references_complete: boolean; active_accounts: number; in_flight: number;
 }
 /** 反重力账号可从同批发行选择的产品内核。 */
-export type AgyKernelPreset = '1.5.9' | '1.5.20-v1' | '1.5.20-v2'
+export type AgyKernelPreset = '1.5.20-v1' | '1.5.20-v2'
 
 /** 实际生效的配置身份，历史摘要或待核对身份可能缺少产品预设。 */
 export interface AgyKernelIdentity {

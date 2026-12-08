@@ -82,6 +82,7 @@ pub(super) struct RuntimeContents {
 #[derive(Default)]
 struct ReplayState {
     frames: Vec<Arc<StoredFrame>>,
+    tui_sse_keepalive: bool,
     unavailable: bool,
     terminal: Option<Result<(), AppError>>,
     attempt: Option<ReplayAttempt>,
@@ -172,9 +173,8 @@ impl ToolReplay {
 
     /// 冻结实际协商的 sender 截止。@param deadline 同一生成的单调截止。@return 无。
     pub(super) fn set_sender_deadline(&self, deadline: Instant) {
-        let _ = self
-            .sender_deadline
-            .set(deadline.min(self.planned_deadline));
+        // 已选发送器的流式预算可能长于选号和准备阶段；重读须跟到同一次生成结束。
+        let _ = self.sender_deadline.set(deadline);
         self.changes.send_replace(());
     }
 
@@ -282,6 +282,22 @@ impl ToolReplay {
             .unwrap_or_else(|error| error.into_inner());
         state.terminal.is_none()
             || matches!(state.terminal, Some(Ok(()))) && self.unavailable_error(&state).is_none()
+    }
+
+    /// 为同一 V2 生成的任意 SSE 读者启用保活。@return 无。
+    pub(super) fn enable_tui_sse_keepalive(&self) {
+        self.frames
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .tui_sse_keepalive = true;
+    }
+
+    /// 读取原调用协商的保活能力。@return 已启用长流式时为真。
+    pub(super) fn tui_sse_keepalive(&self) -> bool {
+        self.frames
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .tui_sse_keepalive
     }
 
     /// 保留一份紧凑帧。容量不足只关闭重读，首笔仍沿原通道交付。

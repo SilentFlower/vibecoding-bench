@@ -662,7 +662,7 @@ sudo "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_agy_image
 
 - `export` 独占交付 `agy-execution-linux-x64.xz` 与 `agy-artifact.json`。清单含 `schema_version=1`、`source_version=1.5.9`、`archive{name,bytes,sha256}` 和 `image{bytes,sha256}`。
 - `prepare` 返回已核验的 `agy-1.5.9`，CI通过现有 `GITHUB_ENV` 写入 `V3_AGY_AUTH_ASSET`；显式输入优先，缓存身份每次核验。
-- `verify_agy_runtime.native_probe(image, *, crash=False, image_package=False)` 默认研究模式；正式验收显式设置 `image_package=True`，只挂合成状态。
+- `verify_agy_runtime.native_probe(image, *, crash=False, image_package=False)` 默认使用历史研究适配。正式验收以 `image_package=True` 验证镜像登记的 1.5.20 V1，只挂合成状态。
 - 探针失败在stderr输出 `event=agy-probe-failure`，含 `phase`、`credential_generation`、`capture_failed` 及可用的 `state/event_counts/error_codes/runtime`；清理异常另输出 `event=agy-probe-cleanup-failure,steps=[connection|container|state|client]`。
 
 ### 3. Contracts
@@ -672,7 +672,7 @@ sudo "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_agy_image
 - XZ流式解码使用1MiB输出块及512MiB解码内存上限，拒绝截断、拼接、尾随、超预算及两层摘要失配。全部核验成功后原子发布构建输入，二进制保持在Git源码之外。
 - Dockerfile专属白名单显式允许 `agy-auth/agy-1.5.9`、缺省标记与 `orchestrator/agy_runtime/**`。control内包位于 `/app`，account内包位于 `/opt/v3/python`；公共 `runtime_files` 位于 `/usr/local/bin`。
 - 自动构建及完整手动构建共用只读附件准备 action，交付前均执行镜像验收。可信候选的必需成功步骤包含“验收镜像内AGY能力”。发布换批复核文件层、平台和运行配置，全部核验后复用该验收结果。
-- 正式候选、镜像发布及系统签发使用 `require_auth_asset` 要求 `agy_auth.available=true` 及固定身份。`inspect_images` 对声明可用能力的两个角色核对 `agy-runtime-protocol=1`，account的auth/runtime源摘要须与清单一致。历史读取及通用本地可选构建沿原边界处理缺省能力。
+- 正式候选、镜像发布及系统签发使用 `require_auth_asset` 核对固定授权身份。启用 AGY 的产品构建默认配套 1.5.20 请求执行体及 V1、V2 登记。镜像验收核对两份执行体的用途、账号镜像声明及登记包。历史读取及通用本地可选构建沿原边界处理缺省能力。
 - CI宿主通过sudo调用同一虚拟环境解释器，以改属私有合成状态目录和配置。实际容器继续UID1001、断网、只读根、cap-drop及有限内存；只使用镜像自带包，验收两代凭据、单次共享解码和正常/异常物理退出。外部模型调用预算为0。
 - 每代准备请求使用既有120秒截止，prepared等待125秒，其他控制事件保持50秒；PID1观察窗口600秒覆盖两代准备与退出验证。成功结果增加两项 `prepare_seconds` 和 `prepare_deadline_seconds=120`，退役耗时计入该代准备。
 - 正常及异常退出使用90秒物理观察窗口，覆盖监督器原85秒停止窗口；逐项核对监督器、kernel、observer和native的实际PID终止。成功结果含 `shutdown_seconds` 及 `shutdown_deadline_seconds=90`；退出失败标记 `phase=shutdown`，继续原首错和清理合同。运行时退役与停止预算保持。

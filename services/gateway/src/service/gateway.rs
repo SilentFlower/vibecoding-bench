@@ -7364,7 +7364,6 @@ fn agy_messages_session(
     if session.original().is_none()
         || runtime_transport::tui_cli_format(headers) != Some("claude_code")
         || headers.contains_key("x-claude-code-agent-id")
-        || !runtime_transport::has_tui_billing_marker(body)
         || native_session_candidate(
             headers.get_all("x-claude-code-session-id").iter(),
             |value| value.to_str().ok(),
@@ -7377,6 +7376,13 @@ fn agy_messages_session(
     if tui_tool_history::is_compaction(body) {
         return (session.without_binding(), MessagesAuxiliary::Compaction);
     }
+    let session = if runtime_transport::has_tui_billing_marker(body) {
+        session
+    } else {
+        // 额度探测等无计费标记的请求不占用主会话，避免以默认档位绑定后让主窗口撞会话冲突。
+        // 同会话同模型的同类请求共用派生作用域，关闭计费头的客户端仍可正常接续。
+        session.agy_unmarked(body["model"].as_str().unwrap_or_default())
+    };
     let session = match tui_tool_history::compacted_summary(body) {
         Some(summary) => session.agy_compacted(summary),
         None => session,
@@ -16889,6 +16895,47 @@ data: {"type":"message_delta","delta":{"safeguard_results":[{"type":"dangerous_t
         let (summary, auxiliary) = agy_messages_session(RequestSession::agy_messages(3, &headers, &body), &headers, &body);
         assert!(auxiliary == MessagesAuxiliary::Compaction && summary.key().is_none());
         assert_eq!(summary.original(), Some(id));
+
+        let mut unmarked = body.clone();
+        unmarked.as_object_mut().unwrap().remove("system");
+        let (summary, auxiliary) = agy_messages_session(
+            RequestSession::agy_messages(3, &headers, &unmarked),
+            &headers,
+            &unmarked,
+        );
+        assert!(auxiliary == MessagesAuxiliary::Compaction && summary.key().is_none());
+        unmarked["messages"][2]["content"] = json!("普通无工具续问");
+        let (followup, auxiliary) = agy_messages_session(
+            RequestSession::agy_messages(3, &headers, &unmarked),
+            &headers,
+            &unmarked,
+        );
+        // 额度探测等无计费标记的请求不占主会话。同会话同模型的同类请求共用派生作用域。
+        assert!(auxiliary == MessagesAuxiliary::None);
+        let unmarked_key = followup.key().unwrap().to_owned();
+        assert_ne!(unmarked_key, original);
+        assert_eq!(followup.original(), Some(id));
+        let mut quota = json!({
+            "model":"gemini-4-neon","max_tokens":1,"messages":[{"role":"user","content":"quota"}],
+        });
+        let (probe, auxiliary) = agy_messages_session(
+            RequestSession::agy_messages(3, &headers, &quota),
+            &headers,
+            &quota,
+        );
+        assert!(auxiliary == MessagesAuxiliary::None);
+        assert_eq!(probe.key(), Some(unmarked_key.as_str()));
+        quota["model"] = json!("claude-haiku-4-5-20251001");
+        let (other_model, _) = agy_messages_session(
+            RequestSession::agy_messages(3, &headers, &quota),
+            &headers,
+            &quota,
+        );
+        assert!(
+            other_model
+                .key()
+                .is_some_and(|key| key != unmarked_key && key != original)
+        );
 
         let carryover = concat!(
             "This session is being continued from a previous conversation that ran out of context. ",

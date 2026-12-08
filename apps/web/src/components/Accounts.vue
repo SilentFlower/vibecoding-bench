@@ -93,7 +93,6 @@ const agyKernelDraft = ref<AgyKernelPreset>();
 const agyKernelReadError = ref('');
 const agyKernelLoading = ref(false);
 const agyKernelOptions = [
-  { value: '1.5.9', label: '1.5.9（内置默认）' },
   { value: '1.5.20-v1', label: '1.5.20 V1（原生）' },
   { value: '1.5.20-v2', label: '1.5.20 V2（交互终端）' },
 ] as const;
@@ -109,7 +108,9 @@ function agyPresetLabel(preset?: AgyKernelPreset | null): string {
 /** 显示已生效配置或可追溯的历史登记。@param current 环境回执。@return 账号内核标签。 */
 function agyKernelLabel(current?: AgyKernelIdentity | null): string {
   if (!current) return '待核对';
+  if (current.source_version === '1.5.9') return '1.5.9（已退役）';
   if (current.preset) return agyPresetLabel(current.preset);
+  if (!current.kernel) return '等待内核初始化';
   if (!current.source_version) return `待核对 · ${current.kernel?.slice(0, 12) ?? ''}`;
   const backend = current.backend === 'agy_tui' ? '交互终端' : '原生';
   return `${current.source_version}（${backend}历史登记） · ${current.kernel?.slice(0, 12) ?? ''}`;

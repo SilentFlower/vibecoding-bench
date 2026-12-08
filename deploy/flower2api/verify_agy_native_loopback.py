@@ -36,7 +36,6 @@ SECRET='synthetic-internal-proof-at-least-32-bytes'
 MODEL='gemini-3.1-pro-preview'
 SHARED_MODELS = {MODEL: 'MODEL_PLACEHOLDER_M36', 'gemini-3.8-flash-low': 'MODEL_PLACEHOLDER_M320'}
 MESSAGES_LOW_MODEL = MODEL + '-low'
-SOURCE_SHA='39816d49d5ab92229952987225c23ea3fed7580699dcb4a444e0388e0ac1ce43'
 SCHEMA_TOOL_ARGS = {'x': 1, 'action': 'query', 'where': [['count', '>=', 7], ['ready', '==', True]]}
 SEARCH_QUERY = 'IANA Example Domains'
 SEARCH_URL = 'https://www.iana.org/help/example-domains'
@@ -309,6 +308,7 @@ class Upstream(BaseHTTPRequestHandler):
                     self.wfile.write(('data: '+json.dumps(envelope,ensure_ascii=False)+'\n\n').encode())
                     self.wfile.flush()
                     if 'AGY_RELIABILITY_LONG' in encoded and index==0:time.sleep(121)
+                    if 'AGY_TUI_LONG_STREAM' in encoded and index==0:time.sleep(250)
                     if 'AGY_RECEIPT_DROP' in encoded and results and index==0:
                         time.sleep(5 if 'RECEIPT_GATE_CUTOVER' in encoded else .8)
                     time.sleep(.1 if cancel else .02)
@@ -395,6 +395,7 @@ class Binding(BaseHTTPRequestHandler):
     """复用真实网关传输准备边界，返回唯一合成环境。"""
     continuation_mode = 'claim'
     long_generation = False
+    tui_stream = False
     progress_prompt_protocol = False
     agy_request_backend = None
     hold_preparation = None
@@ -425,6 +426,8 @@ class Binding(BaseHTTPRequestHandler):
                 'secret':SECRET,'release_id':'synthetic-release'}
             if self.long_generation:
                 value['agy_generation_seconds']=240
+            if self.tui_stream:
+                value['agy_tui_stream_seconds']=1800
             if self.progress_prompt_protocol:
                 value['agy_progress_prompt_protocol'] = 1
             if self.agy_request_backend:
@@ -1081,20 +1084,8 @@ def verify_kernel_selection(request, wait_idle, base):
     """用真实内核验证切换、原生工作进程换代和恢复。@param request Gemini 入口。@param wait_idle 实际排空。@param base 模型入口。@return 验证摘要。"""
     configuration_path = Path('/state/sender.json')
     configuration = json.loads(configuration_path.read_bytes())
-    builtin = configuration['agy'].copy()
-    target = Path('/state/agy-kernels') / ('a' * 64)
-    target.parent.mkdir()
-    source = Path(builtin['module_root']) / 'agy_runtime'
-    shutil.copytree(source, target / 'agy_runtime')
-    mapping = target / 'agy_runtime/gemini_contract.py'
-    with mapping.open('a') as output:
-        output.write('''
-_base_history = native_history
-def native_history(*args, **kwargs):
-    steps = _base_history(*args, **kwargs)
-    steps[-1]['userInput']['userResponse'] += ' TLS_SYNTHETIC_CANDIDATE'
-    return steps
-''')
+    original = configuration['agy'].copy()
+    target = os.environ['AGY_TEST_SWITCH_KERNEL']
 
     body = {'contents': [{'role': 'user', 'parts': [{'text': 'TLS_SYNTHETIC_TEXT'}]}]}
     def check(native, uses_candidate):
@@ -1113,12 +1104,13 @@ def native_history(*args, **kwargs):
         require(state['module_root'] == native['module_root'], '进程内核来源报告不一致')
         return state['processes'][0]['native']['pid']
 
-    first = check(builtin, False)
+    first = check(original, False)
     # 使用与线上候选相同的摘要层级，覆盖监督器与 worker 共用的 Unix 端点长度。
-    second = check({**builtin, 'module_root': str(target), 'work_root': '/state/native/kernels/' + target.name}, True)
-    third = check(builtin, False)
+    second = check({**original, 'module_root': '/run/v3/agy-kernels/' + target,
+                    'work_root': '/native/agy/kernels/' + target}, True)
+    third = check(original, False)
     require(len({first, second, third}) == 3 and len(Upstream.calls) == 3, '未完成独立进程换代及单次提交')
-    return {'passed': True, 'candidate_wire_observed': True, 'builtin_restored': True,
+    return {'passed': True, 'candidate_wire_observed': True, 'original_registration_restored': True,
         'distinct_native_processes': 3, 'synthetic_submissions': len(Upstream.calls)}
 
 
@@ -1194,7 +1186,7 @@ def verify_parallel_tool_mapping(expected_count):
         for part in message['parts']]
     submitted_calls={part['functionCall']['id']:part['functionCall']['args']['x']
         for part in submitted_parts if 'functionCall' in part}
-    submitted_results={part['functionResponse']['id']:json.loads(part['functionResponse']['response']['output'])['value']
+    submitted_results={part['functionResponse']['id']:part['functionResponse']['response']['value']
         for part in submitted_parts if 'functionResponse' in part}
     require(len(submitted_calls)==expected_count and submitted_results==submitted_calls,
         '续轮出站交换或遗漏了同名工具结果')
@@ -1202,8 +1194,9 @@ def verify_parallel_tool_mapping(expected_count):
 
 def verify_closed_tool_history(request, wait_idle, base):
     """核对真实原版收到的历史与新问题。@param request 公共入口。@param wait_idle 排空。@param base 模型路径。@return 归属未知的旧历史。"""
-    for names, aliases in [(('synthetic_lookup',), ('AbCdEfGh',)),
-            (('synthetic_lookup', 'synthetic_tool', 'synthetic_lookup'), ('call_80', 'call_60', 'call_70'))]:
+    for names, aliases, recoverable in [(('synthetic_lookup',), ('A1CdEfGh',), True),
+            (('synthetic_lookup',), ('AbCdEfGh',), False),
+            (('synthetic_lookup', 'synthetic_tool', 'synthetic_lookup'), ('call_80', 'call_60', 'call_70'), False)]:
         calls = [{'functionCall': {'name': name, 'args': {'x': i}}} for i, name in enumerate(names)]
         replies = [{'functionResponse': {'name': alias, 'response': {'value': 'historical-' + alias}}} for alias in aliases]
         history = [{'role': 'user', 'parts': [{'text': '旧问题'}]},
@@ -1219,19 +1212,20 @@ def verify_closed_tool_history(request, wait_idle, base):
         wire = Upstream.calls[-1]['body']['request']['contents']
         parts = [part for row in wire for part in row['parts']]
         require(any(question in part.get('text', '') for part in wire[-1]['parts']), '出站缺少最新问题')
-        if len(names) == 1:
+        if recoverable:
             call, = [part['functionCall'] for part in parts if 'functionCall' in part]
             reply, = [part['functionResponse'] for part in parts if 'functionResponse' in part]
             require(call['name'] == names[0] and reply['id'] == call['id'] and
-                json.loads(reply['response']['output']) == replies[0]['functionResponse']['response'],
+                reply['response'] == replies[0]['functionResponse']['response'],
                 '唯一历史结果的原生归属或正文错误')
         else:
             require(all('functionCall' not in part and 'functionResponse' not in part for part in parts),
                 '向原生模型提交了猜测的调用关系')
+            marker = '历史工具记录 '
             for role, records in [('model', calls), ('user', replies)]:
                 lines = [line for row in wire if row['role'] == role for part in row['parts']
-                    for line in part.get('text', '').splitlines() if '归属未知） ' in line]
-                require([json.loads(line.split('归属未知） ', 1)[1]) for line in lines] == records,
+                    for line in part.get('text', '').splitlines() if line.startswith(marker)]
+                require([json.loads(line.removeprefix(marker)) for line in lines] == records,
                     '出站历史的角色、顺序或正文错误')
     return history
 
@@ -1609,11 +1603,15 @@ def verify_messages_read_truncation(request, wait_idle):
     status, raw = request(path, later)
     require(status == 200, f'带历史截断提示的下一轮失败：{status} {raw[:350]!r}')
     wait_idle()
-    sent = [item['body']['request'] for item in Upstream.calls[initial_count:]]
+    records = Upstream.calls[initial_count:]
+    sent = [item['body']['request'] for item in records]
     require(len(sent) == 3, 'Read 三轮的实际上游发送次数错误')
+    # V1 每轮导入独立的上游会话。账号、系统指令和已有历史仍须按原输入核对。
+    require({item['authorization'] for item in records} == {'Bearer synthetic-at-1'}
+            and all(item.get('sessionId') for item in sent), 'Read 续轮丢失了原账号或上游会话')
     for previous, current in zip(sent, sent[1:]):
-        require(all(current[key] == previous[key] for key in ('systemInstruction', 'tools', 'sessionId')),
-            '截断提示改变了出站系统提示、工具声明或会话')
+        require(all(current[key] == previous[key] for key in ('systemInstruction', 'tools')),
+            '截断提示改变了出站系统提示或工具声明')
         prefix = previous['contents']
         require(current['contents'][:len(prefix)] == prefix, 'Read 续轮改变了已发送的历史前缀')
         parts = [part for message in current['contents'] for part in message['parts']]
@@ -1624,7 +1622,7 @@ def verify_messages_read_truncation(request, wait_idle):
         after = '\n'.join(part.get('text', '') for part in parts[result_index+1:])
         require(all(text not in before and after.count(text) == 1 for text in (notice, notification))
             and after.index(notice) < after.index(notification), '补充文本未按原顺序追加在工具回填之后')
-        require(result['id'] == calls[0]['id'] and json.loads(result['response']['output'])['result'] == returned,
+        require(result['id'] == calls[0]['id'] and result['response']['result'] == returned,
             'Read 续轮改变了工具 ID 或回填正文')
     return len(sent)
 
@@ -1711,7 +1709,7 @@ def verify_messages_search(request, wait_idle, database):
     sent=Upstream.calls[-1]['body']['request']['contents']
     results=[part['functionResponse'] for message in sent for part in message['parts'] if 'functionResponse' in part]
     require([item['id'] for item in results]==[item['id'] for item in calls], '工具回填没有按原调用身份归位')
-    require([json.loads(item['response']['output'])['result'][0]['text'] for item in results]==[f'callback-{i}' for i in range(4)],
+    require([item['response']['result'][0]['text'] for item in results]==[f'callback-{i}' for i in range(4)],
         '同名工具回填串值')
     require(any(part.get('thoughtSignature')=='c3ludGhldGljLXNpZw==' and part.get('functionCall',{}).get('id')==calls[0]['id']
         for message in sent for part in message['parts']), 'Messages 回填丢失了原生函数签名')
@@ -1731,7 +1729,7 @@ def verify_messages_search(request, wait_idle, database):
         require(content==([] if success else {'type':'web_search_tool_result_error','error_code':'unavailable'}),
             f'搜索空结果和故障合同异常：{content!r}')
         wait_idle()
-    require(not list(Path('/state/native').glob('*/state/search-*')), '搜索凭据目录未回收')
+    require(not list(Path('/native/agy/kernels').glob('*/*/state/search-*')), '搜索凭据目录未回收')
     require(not Path('/state/forbidden-search-probe').exists(), '独立 WebSearch 运行了未授权的命令工具')
     verify_messages_search_cancel(search('Cancelled search fixture'))
     data=fixture_png((231,194,7))
@@ -1742,7 +1740,7 @@ def verify_messages_search(request, wait_idle, database):
         for message in Upstream.calls[-1]['body']['request']['contents'] for part in message['parts']), '图片没有进入真实 AGY 请求')
     wait_idle()
     result={'passed':True,'messages_sse_json':True,'parallel_results':4,'grounded_searches':4,'domain_filter_cases':1+len(domain_cases),
-        'single_concurrency':True,'original_session_id':True,'image/png':True,'cancellation':True,'fixed_native_version':'1.5.9'}
+        'single_concurrency':True,'original_session_id':True,'image/png':True,'cancellation':True,'fixed_native_version':'1.5.20'}
     result.update(verify_messages_thinking_and_images(request, wait_idle, database))
     result['read_truncation_rounds'] = verify_messages_read_truncation(request, wait_idle)
     if Path('/opt/claude-code').is_file():
@@ -1751,6 +1749,59 @@ def verify_messages_search(request, wait_idle, database):
     require(status==200 and any(row.get('original_session_id')=='synthetic-messages-session' for row in json.loads(raw)['items']),
         'Messages 诊断没有原始 Session ID')
     return result
+
+
+def verify_tui_search(request, wait_idle):
+    """在默认 V2 核对真实独立搜索和工具回填。@param request 公共入口。
+    @param wait_idle 等待发送器回收。@return 验证摘要。
+    """
+    path = '/v1/messages'
+    common = {'model': MODEL, 'max_tokens': 128}
+    session = 'synthetic-v2-websearch'
+
+    def search(query, **options):
+        return {**common, 'messages': [{'role': 'user', 'content': 'Perform a web search for the query: ' + query}],
+                'tools': [{'type': 'web_search_20250305', 'name': 'web_search', **options}]}
+
+    main = {**common, 'stream': True, 'messages': [{'role': 'user', 'content': 'AGY_SEARCH_TOOL ' + SEARCH_QUERY}],
+            'tools': [{'name': 'WebSearch', 'input_schema': {'type': 'object', 'properties': {'query': {'type': 'string'}}}}]}
+    status, raw = request(path, main, session_id=session)
+    require(status == 200, f'V2 工具请求失败：{status} {raw[:350]!r}')
+    events = sse_frames(raw)
+    tool, = [item['content_block'] for item in events if item['type'] == 'content_block_start'
+             and item['content_block']['type'] == 'tool_use']
+    tool['input'] = json.loads(''.join(item['delta']['partial_json'] for item in events
+        if item['type'] == 'content_block_delta' and item['delta']['type'] == 'input_json_delta'))
+    require(tool['name'] == 'WebSearch' and tool['input'] == {'query': SEARCH_QUERY}, 'V2 搜索工具归属或参数错误')
+    require(request(path, search('Other query'), session_id=session)[0] == 400, 'V2 接受了同一会话的异文查询')
+
+    status, raw = request(path, search(SEARCH_QUERY, allowed_domains=['iana.org']), session_id=session)
+    require(status == 200, f'V2 关联搜索失败：{status} {raw[:350]!r}')
+    opened, search_result = json.loads(raw)['content']
+    require(opened['id'] == search_result['tool_use_id'] and [(item['title'], item['url']) for item in
+        search_result['content']] == [(SEARCH_QUERY, SEARCH_URL)], 'V2 未使用已核验的原生搜索来源')
+    status, raw = request(path, search(SEARCH_QUERY, blocked_domains=['iana.org']), session_id=session)
+    require(status == 200 and json.loads(raw)['content'][1]['content'] == [], 'V2 搜索重读未按本次域名规则过滤')
+    grounded = [entry for entry in Upstream.requests if ':generateContent' in entry['path']]
+    require(len(grounded) == 1 and grounded[0]['authorization'] == 'Bearer synthetic-at-1', 'V2 搜索重投或串账号')
+
+    text = ''.join(item['delta']['text'] for item in events if item['type'] == 'content_block_delta'
+                   and item['delta']['type'] == 'text_delta')
+    follow = {**main, 'messages': [*main['messages'], {'role': 'assistant', 'content': [
+        *([{'type': 'text', 'text': text}] if text else []), tool]}, {'role': 'user', 'content': [
+        {'type': 'tool_result', 'tool_use_id': tool['id'], 'content': '搜索回执'}]}]}
+    status, raw = request(path, follow, session_id=session)
+    require(status == 200 and sse_frames(raw)[-1]['type'] == 'message_stop', f'V2 搜索后原工具无法续答：{raw[:350]!r}')
+    wait_idle()
+    deliveries = Path('/state/history-tool-deliveries.jsonl').read_text().splitlines()
+    require([json.loads(line) for line in deliveries] == [[tool['id']]], 'V2 关联工具回填未恰好送达一次')
+
+    status, raw = request(path, search('Empty search fixture'))
+    require(status == 200 and json.loads(raw)['content'][1]['content'] == [], f'V2 独立搜索空回执异常：{raw[:350]!r}')
+    wait_idle()
+    verify_messages_search_cancel(search('Cancelled search fixture'))
+    return {'passed': True, 'v2_websearch': True, 'linked_calls': len(grounded), 'independent_search': True,
+            'cancelled_search_cleaned': True, 'original_tool_delivered': True}
 
 
 def verify_messages_search_cancel(body):
@@ -1770,7 +1821,7 @@ def verify_messages_search_cancel(body):
             time.sleep(.1)
         else:
             raise ValueError('客户端断开后发送器仍持有搜索活动')
-        require(not list(Path('/state/native').glob('*/state/search-*')), '取消搜索留下凭据工作目录')
+        require(not list(Path('/native/agy/kernels').glob('*/*/state/search-*')), '取消搜索留下凭据工作目录')
     finally:
         connection.close()
         Upstream.search_release.set()
@@ -2383,7 +2434,8 @@ def verify_tool_receipts(request, wait_idle, database, request_ids, restart_gate
     with ThreadPoolExecutor(max_workers=4) as pool:
         results=list(pool.map(lambda _:request(path,retry),range(16)))
     require(all(status==400 and b'AGY_TOOL_CONTINUATION_TERMINAL' in raw for status,raw in results)
-        and len(Upstream.calls)==count+1,'失败恢复没有共享唯一次历史尝试 '+str([status for status,_ in results]))
+        and len(Upstream.calls)==count+1,
+        f'失败恢复实际派发 {len(Upstream.calls) - count} 次，状态 {[status for status, _ in results]}')
     wait_idle()
 
     time.sleep(max(0,125-(time.monotonic()-started)))
@@ -2555,10 +2607,9 @@ def verify_text_timeout_recovery(request, wait_idle, request_ids, log_mode):
         """按原厂提交标记识别主对话调用。@return 已发送的主对话请求。"""
         generations = []
         for call in Upstream.calls:
-            contents = call['body']['request']['contents']
-            if contents and contents[-1]['role'] == 'user' and any(
-                    part.get('text', '').startswith('<USER_REQUEST>\n') for part in contents[-1]['parts']):
-                generations.append(contents)
+            request = call['body']['request']
+            if tui_current_input(request):
+                generations.append(request['contents'])
         return generations
 
     path, sid = '/v1/messages', str(uuid.uuid4())
@@ -2592,9 +2643,8 @@ def verify_text_timeout_recovery(request, wait_idle, request_ids, log_mode):
     require(len(pids) == 1, '无法定位已确认会话的交互进程')
     original = {'role': 'user', 'content': '选择方案 A'}
     stalled = {**first, 'stream': True, 'messages': [*confirmed, original]}
-    calls = len(Upstream.calls)
     main_calls = len(user_generations())
-    require(main_calls == 1, '夹具应观察到一次原厂主对话请求')
+    require(main_calls == 1, f'夹具应观察到一次原厂主对话请求，实际 {main_calls} 次')
     try:
         # 暂停的原厂进程仍持有 PTY。网关可完成写入，但原生档案不会新增用户步骤。
         os.kill(pids[0], signal.SIGSTOP)
@@ -2623,29 +2673,32 @@ def verify_text_timeout_recovery(request, wait_idle, request_ids, log_mode):
             and diagnostic['pty_pending_input_bytes'] == pending_input
             and not diagnostic.keys() & {'cli_input_ms', 'native_model_step_ms', 'native_output_ms'},
             '真实终端在取消前的输入队列、进程状态或超时归属不符')
+    # 原样重试不再返回会话冲突。原响应不可重读后由独立工作区按完整历史生成一次，再次重试重读该回复。
     status, raw = request(path, stalled, session_id=sid)
-    require(status == 409 and len(Upstream.calls) == calls, '原样重试重新触发了模型')
-    rejection = json.loads(raw)['error']
-    require(rejection['code'] == 'AGY_TUI_SESSION_UNCERTAIN' and '在当前会话发一条新消息' in rejection['message'],
-            '原样重试没有引导在原会话发新消息')
+    require(status == 200 and '本地TLS回复'.encode() in raw and len(user_generations()) == main_calls + 1,
+            '原样重试没有在独立工作区生成完整回复。'+str(status)+' '+raw.decode()[:250])
+    wait_idle()
+    status, replayed = request(path, stalled, session_id=sid)
+    require(status == 200 and len(user_generations()) == main_calls + 1, '原样重试的回复被再次派发')
     continued = {**first, 'messages': [*confirmed, original, {'role': 'user', 'content': '继续'}]}
     status, raw = request(path, continued, session_id=sid)
     require(status == 200 and '本地TLS回复'.encode() in raw, '新消息无法在原会话恢复。'+str(status)+' '+raw.decode()[:300])
     wait_idle()
     generations = user_generations()
     wire = json.dumps(generations[-1], ensure_ascii=False)
-    require(len(generations) == main_calls + 1 and wire.count(original['content']) == 1
+    require(len(generations) == main_calls + 2 and wire.count(original['content']) == 1
             and wire.count(previous_result) == 1 and '继续' in wire,
             '新轮未保留原选择或已完成的工具结果，或重复触发了模型')
-    after_recovery = len(Upstream.calls)
-    require(request(path, continued, session_id=sid)[0] >= 400 and len(Upstream.calls) == after_recovery,
-            '同一恢复轮被再次派发')
+    repeat_status, repeat_raw = request(path, continued, session_id=sid)
+    require(len(user_generations()) == len(generations), f'同一恢复轮被再次派发，HTTP {repeat_status}')
+    if repeat_status == 200:
+        require(json.loads(repeat_raw)['content'] == json.loads(raw)['content'], '恢复轮重读改变了原响应')
     following = {**first, 'messages': [*continued['messages'], {'role': 'assistant', 'content': json.loads(raw)['content']},
                                      {'role': 'user', 'content': '恢复后再问'}]}
-    require(request(path, following, session_id=sid)[0] == 200 and len(user_generations()) == main_calls + 2,
+    require(request(path, following, session_id=sid)[0] == 200 and len(user_generations()) == main_calls + 3,
             '恢复后原会话无法接下一问')
     wait_idle()
-    return {'log_mode': log_mode, 'timeout_status': 503, 'old_replay_status': 409, 'same_session_reply': True,
+    return {'log_mode': log_mode, 'timeout_status': 503, 'old_replay_status': 200, 'same_session_reply': True,
             'pty_pending_input_bytes': pending_input, 'cli_process_state': 'T',
             'new_round_submissions': 1, 'following_question': True}
 
@@ -2708,7 +2761,68 @@ def verify_same_window_text(request, database, body):
     require(len(new_calls) == 1, f'同一文本分支的模型派发次数为 {len(new_calls)}')
     require(sum(':generateContent' in event['path'] for event in Upstream.requests) == search_count,
             '普通追问触发了额外搜索')
-    return {'plain_text_submissions': len(new_calls), 'optional_search_calls': 0, 'capacity_wait': True}
+    mismatched = {**body, 'messages': [{'role': 'user', 'content': '客户端压缩后的新前文'}, confirmed[1],
+                  {'role': 'user', 'content': '从完整前文继续'}]}
+    before = len(tui_main_generations())
+    status, response = request(path, mismatched, session_id=session, token=token)
+    require(status == 200 and '本地TLS回复'.encode() in response and len(tui_main_generations()) == before + 1,
+            f'原工作区历史失配后未单次分叉 {status}')
+    require(request(path, mismatched, session_id=session, token=token)[0] == 200
+            and len(tui_main_generations()) == before + 1, '分叉后的同文重读重复派发')
+
+    shared = str(uuid.uuid4())
+    for agent, text in ((None, '主窗口独立历史'), ('fixture-child', '子窗口独立历史')):
+        first = {**body, 'messages': [{'role': 'user', 'content': text}]}
+        status, raw = request(path, first, session_id=shared, token=token, agent_id=agent)
+        require(status == 200, f'同公开会话的独立首轮失败 {status}')
+        wire = json.dumps(tui_main_generations()[-1]['body']['request']['contents'], ensure_ascii=False)
+        require(text in wire and (not agent or '主窗口独立历史' not in wire), '子轮复用了主工作区前文')
+        next_body = {**first, 'messages': [*first['messages'], {'role': 'assistant', 'content': json.loads(raw)['content']},
+                    {'role': 'user', 'content': '各自继续'}]}
+        require(request(path, next_body, session_id=shared, token=token, agent_id=agent)[0] == 200,
+                '主子会话未按原执行键续问')
+
+    # 线上 4bd4afdb、dcb7b5b5、deb86b4a 的顺序：子代理先建会话，无计费标记的额度探测随后到达，
+    # 主窗口发起工具轮，回填后断流，再在原会话补一句「继续」。全程不得出现会话冲突。
+    metadata = {'user_id': json.dumps({'session_id': str(uuid.uuid4())})}
+    billing = [{'type': 'text', 'text': 'x-anthropic-billing-header: cc_version=2.1.293.fixture;'}]
+    statuses = []
+
+    def claude_code(payload, agent=None):
+        status, raw = request(path, {**payload, 'metadata': metadata}, token=token, agent_id=agent, claude_code=True)
+        statuses.append(status)
+        return status, raw
+
+    child = {**body, 'system': billing, 'stream': True, 'messages': [{'role': 'user', 'content': '子代理先建会话'}]}
+    require(claude_code(child, 'fixture-explorer')[0] == 200, '子代理首轮失败')
+    probe = {'model': MODEL, 'max_tokens': 1, 'messages': [{'role': 'user', 'content': 'quota'}]}
+    require(claude_code(probe)[0] == 200, '额度探测失败')
+    main = {**body, 'system': billing, 'messages': [{'role': 'user', 'content': 'AGY_HISTORY_TOOL 主窗口工具'}]}
+    status, raw = claude_code(main)
+    require(status == 200, f'主窗口工具轮失败 {status} {raw[:220]!r}')
+    answer = json.loads(raw)
+    call, = [part for part in answer['content'] if part['type'] == 'tool_use']
+    result = {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': call['id'],
+                                           'content': 'AGY_HISTORY_HOT_FAILURE'}]}
+    interrupted = {**main, 'stream': True, 'messages': [*main['messages'],
+                   {'role': 'assistant', 'content': answer['content']}, result]}
+    orphaned = "SELECT COUNT(*) FROM agy_tool_receipts WHERE phase='orphaned'"
+    prior = database.execute(orphaned).fetchone()[0]
+    status, raw = claude_code(interrupted)
+    require(status == 200 and b'event: error' in raw, '主窗口工具续轮没有按夹具断流')
+    until = time.monotonic() + 20
+    while database.execute(orphaned).fetchone()[0] <= prior:
+        require(time.monotonic() < until, '断流的工具续轮缺少收口回执')
+        time.sleep(.05)
+    resumed = {**main, 'messages': [*interrupted['messages'][:-1],
+               {'role': 'user', 'content': [*result['content'], {'type': 'text', 'text': '继续'}]}]}
+    status, raw = claude_code(resumed)
+    require(status == 200 and '本地TLS回复'.encode() in raw, f'断流后原会话「继续」失败 {status} {raw[:220]!r}')
+    deliveries = [json.loads(line) for line in Path('/state/history-tool-deliveries.jsonl').read_text().splitlines()]
+    require(409 not in statuses and deliveries.count([call['id']]) == 1,
+            f'线上顺序回放出现会话冲突或旧工具重复执行 {statuses}')
+    return {'plain_text_submissions': len(new_calls), 'optional_search_calls': 0, 'capacity_wait': True,
+            'text_history_mismatch_fork': True, 'isolated_agent_sessions': True, 'production_order_conflicts': 0}
 
 
 def verify_portable_tool_history(request, wait_idle, database, session, body, old_tools, old_key, scope):
@@ -2776,6 +2890,96 @@ def verify_portable_tool_history(request, wait_idle, database, session, body, ol
             'backup_tool_delivery': True, 'unauthorized_submissions': 0}
 
 
+def verify_hot_tool_failure_recovery(request, wait_idle, database, restart_gateway, body):
+    """核对已交付旧工具、部分正文和退出证据的恢复顺序。
+    @param request 网关入口。@param wait_idle 发送器活动清理。@param database 隔离账本。
+    @param restart_gateway 重启网关并丢弃内存响应。@param body 模型和工具目录。@return 验证摘要。
+    """
+    path = '/v1/messages'
+    for maintenance in (False, True):
+        session = str(uuid.uuid4())
+        first = {**body, 'messages': [{'role': 'user', 'content': 'AGY_HISTORY_TOOL 热续验证'}]}
+        status, raw = request(path, first, session_id=session)
+        require(status == 200, f'热续验证首轮失败 {status} {raw[:160]!r}')
+        answer = json.loads(raw)
+        call, = [part for part in answer['content'] if part['type'] == 'tool_use']
+        marker = 'AGY_HISTORY_HOT_CUTOVER' if maintenance else 'AGY_HISTORY_HOT_FAILURE'
+        follow = {**first, 'stream': True, 'messages': [*first['messages'], {'role': 'assistant', 'content': answer['content']},
+                  {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': call['id'], 'content': marker}]}]}
+        orphaned = "SELECT COUNT(*) FROM agy_tool_receipts WHERE phase='orphaned'"
+        prior = database.execute(orphaned).fetchone()[0]
+        recovered = "SELECT COUNT(*) FROM agy_tool_receipts WHERE phase='success' AND recovered=1"
+        prior_recovered = database.execute(recovered).fetchone()[0]
+        fragment = '热续轮合成片段'.encode()
+        status, raw = request(path, follow, session_id=session, first_chunk=maintenance)
+        require(status == 200 and fragment in raw, f'热续有效正文缺失 {status} {raw[:180]!r}')
+        if maintenance:
+            operation = str(uuid.uuid4())
+            epoch = receipt_fixture_gate(operation)
+            try:
+                cutover = Request('http://127.0.0.1:5674/admin/runtime/system-update/cutover',
+                    data=json.dumps({'operation_id': operation, 'epoch': epoch}).encode(),
+                    headers={'x-v3-service-token': SECRET, 'x-api-key': 'synthetic-admin', 'content-type': 'application/json'})
+                with urlopen(cutover, timeout=10) as response:
+                    require(json.load(response)['accepted'], '隔离网关未接纳维护中断')
+                wait_idle()
+            finally:
+                receipt_fixture_gate()
+        else:
+            require(b'event: error' in raw, '进程异常缺少公开流终态')
+            wait_idle()
+        until = time.monotonic() + 20
+        while database.execute(orphaned).fetchone()[0] <= prior:
+            require(time.monotonic() < until, '热续原作业退出后缺少可携带历史回执')
+            time.sleep(.05)
+        before = len(tui_main_generations())
+        if maintenance:
+            # 网关重启丢弃内存响应后，持久回执仍让同正文重试认领独立分支。
+            restart_gateway()
+        # 中断的片段不再重放。原作业收口后同正文重试立即认领独立分支，并发请求共享一次派发。
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending = [pool.submit(request, path, follow, session_id=session) for _ in range(2)]
+            results = [job.result() for job in pending]
+        require(all(status == 200 and '本地TLS回复'.encode() in raw and fragment not in raw for status, raw in results),
+                f'热续历史恢复没有完整回复 {[(status, raw[:140]) for status, raw in results]}')
+        require(len(tui_main_generations()) == before + 1, '同文恢复实际派发次数错误')
+        wait_idle()
+        until = time.monotonic() + 20
+        while database.execute(recovered).fetchone()[0] <= prior_recovered:
+            require(time.monotonic() < until, '历史恢复完成后缺少持久回执')
+            time.sleep(.05)
+        deliveries = [json.loads(line) for line in Path('/state/history-tool-deliveries.jsonl').read_text().splitlines()]
+        require(deliveries.count([call['id']]) == 1, '历史恢复重复执行了已送达的旧工具结果')
+        restart_gateway()
+        status, _ = request(path, follow, session_id=session)
+        require(status == 410 and len(tui_main_generations()) == before + 1,
+                f'已恢复的回执在响应回收后重新派发 {status}')
+    return {'hot_process_failure_recovered': True, 'hot_cutover_recovered': True, 'hot_immediate_fork': True}
+
+
+def verify_tui_long_stream(request, wait_idle):
+    """镜像与内核声明长流时，模型首帧后静默超过原 240 秒预算仍完整结束，静默期间收到保活帧。
+    @param request 网关入口。@param wait_idle 原生收口。@return 验证摘要。
+    """
+    body = {'model': MODEL, 'max_tokens': 256, 'stream': True,
+            'messages': [{'role': 'user', 'content': 'AGY_TUI_LONG_STREAM 长时间静默'}]}
+    # 前面的场景沿原 240 秒预算；本场景按编排在镜像和内核都声明能力时下发的绑定开启长流。
+    Binding.tui_stream = True
+    try:
+        started = time.monotonic()
+        status, raw = request('/v1/messages', body, session_id=str(uuid.uuid4()))
+        elapsed = time.monotonic() - started
+    finally:
+        Binding.tui_stream = False
+    require(status == 200 and b'event: message_stop' in raw and b'event: error' not in raw and elapsed > 240,
+            f'长流静默后未完整结束 {status} {round(elapsed)}s {raw[-240:]!r}')
+    comments, pings = raw.count(b': flower2api keepalive'), raw.count(b'event: ping')
+    # 客户端读超时为 155 秒，静默 250 秒仍能读完说明保活帧持续到达。
+    require(comments >= 6 and pings >= 3, f'静默期间保活帧不足 comment={comments} ping={pings}')
+    wait_idle()
+    return {'long_stream_seconds': round(elapsed), 'keepalive_comments': comments, 'keepalive_pings': pings}
+
+
 def verify_tool_history_timeout_recovery(request, wait_idle, database, restart_gateway):
     """验证已停放回填的真实超时和旧 400 后原窗口续轮。
     @param request 网关入口。@param wait_idle 原生收口。@param database 隔离库。
@@ -2801,6 +3005,9 @@ def verify_tool_history_timeout_recovery(request, wait_idle, database, restart_g
                   for name, field in [('Agent', 'prompt'), ('Read', 'file_path')]]}
     text_result = verify_same_window_text(request, database, body)
     wait_idle()
+    # 同窗口场景已有自己的工具送达，本场景只核对其后的记录。
+    delivery_log = Path('/state/history-tool-deliveries.jsonl')
+    delivered_before = len(delivery_log.read_text().splitlines()) if delivery_log.exists() else 0
     status, raw = request(path, body, session_id=sid)
     require(status == 200, '初始工具请求失败。'+str(status)+' '+raw.decode()[:250])
     old_tools = tool_result(raw, 'Agent', result_text)
@@ -2810,6 +3017,9 @@ def verify_tool_history_timeout_recovery(request, wait_idle, database, restart_g
     parked = json.loads(checkpoint.read_bytes())
     require('parked_tool' in parked, '原工具轮缺少停放证明')
 
+    # 前面的同窗口场景可能留下其他令牌的失败回执，只核对冷回填新增的记录。
+    failed_rows = "SELECT batch_key,attempt_id,session_scope FROM agy_tool_receipts WHERE phase IN ('orphaned','failed')"
+    earlier = {row[0] for row in database.execute(failed_rows)}
     Upstream.history_timeout_release = threading.Event()
     try:
         cold = {**body, 'stream': True, 'messages': [*body['messages'], *old_tools]}
@@ -2823,9 +3033,11 @@ def verify_tool_history_timeout_recovery(request, wait_idle, database, restart_g
     require(stopped['phase'] == 'empty' and stopped.get('stop_history_key'), '冷回填未交接已核对的历史')
 
     # 重现上一版已经留在生产库中的旧会话和普通作用域失败回执。
-    old_key, old_attempt, scope = database.execute(
-        "SELECT batch_key,attempt_id,session_scope FROM agy_tool_receipts WHERE phase IN ('orphaned','failed')"
-    ).fetchone()
+    until = time.monotonic() + 25
+    while (old_receipt := next((row for row in database.execute(failed_rows) if row[0] not in earlier), None)) is None:
+        require(time.monotonic() < until, '冷回填收口后仍缺少持久回执')
+        time.sleep(.05)
+    old_key, old_attempt, scope = old_receipt
     require(bool(old_attempt) and scope.startswith('tui:parked:'), '超时尝试未按工具作用域登记')
     original = {'phase': 'active', 'model': parked['model'], 'request_id': old_attempt,
                 'workspace': parked['workspace'], 'prompt_sha256': stopped['stop_history_key']}
@@ -2899,30 +3111,33 @@ def verify_tool_history_timeout_recovery(request, wait_idle, database, restart_g
     wait_idle()
     require(database.execute('SELECT phase,attempt_id FROM agy_tool_receipts WHERE batch_key=?', (old_key,)).fetchone()
             == ('failed', old_attempt), '旧失败回执被独立执行覆盖')
-    deliveries = [json.loads(line) for line in Path('/state/history-tool-deliveries.jsonl').read_text().splitlines()]
+    deliveries = [json.loads(line) for line in delivery_log.read_text().splitlines()[delivered_before:]]
     require(deliveries == [[new_id]], '应只向新工具送达一次结果')
     portable = verify_portable_tool_history(request, wait_idle, database, sid, body, old_tools, old_key, scope)
+    hot = verify_hot_tool_failure_recovery(request, wait_idle, database, restart_gateway, body)
     return {'first_output_status': 503, 'same_session_reply': True, 'old_receipt_retained': True,
             'concurrent_submissions': 1, 'old_tool_replay': 0, 'new_tool_and_following_reply': True,
             'native_history_in_first_request': True, 'live_tool_text_followup': True,
-            'cli': 'fixed_1.5.20', 'tool_boundary': 'fixture', **text_result, **portable}
+            'cli': 'fixed_1.5.20', 'tool_boundary': 'fixture', **text_result, **portable, **hot}
 
 
 def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,kernel_selection=False,tool_deadlines=False,parallel_tools=False,
            *, shared_models=False, live_capacity=False, messages_search=False, continuation_modes=False,
            tool_receipts=False, system_reminder=False, reliability=False, candidate_runtime=False,
-           system_reminder_rollback_source=None, text_timeout_recovery=False, tool_history_timeout_recovery=False):
+           system_reminder_rollback_source=None, text_timeout_recovery=False, tool_history_timeout_recovery=False,
+           tui_search=False):
     """执行真实公共业务。@param homoglyph 检验系统策略。@param capture_off 验证关闭采集。@param png 核对图片与工具历史。@param installed_adapter 使用镜像内适配器。@param kernel_selection 验证内核切换。@param tool_deadlines 验证跨首轮期限的工具链。@param parallel_tools 验证同名工具。
     @param candidate_runtime 使用候选镜像内置发送器及同批控制网关。
     @param system_reminder_rollback_source 隔离挂载的旧 AGY Python 模块。
-    @param text_timeout_recovery 核对普通文本超时。@param tool_history_timeout_recovery 核对工具历史超时。@return 脱敏验证摘要。
+    @param text_timeout_recovery 核对普通文本超时。@param tool_history_timeout_recovery 核对工具历史超时。
+    @param tui_search 核对 V2 独立搜索和原工具关联。@return 脱敏验证摘要。
     """
     require(os.geteuid()==1001,'原生业务探针必须使用UID1001')
     os.umask(0o077)
     Upstream.png_support=png
-    Upstream.messages_search=messages_search
+    Upstream.messages_search=messages_search or tui_search
     Upstream.system_reminder=system_reminder
-    native_v2_fixture = text_timeout_recovery or tool_history_timeout_recovery
+    native_v2_fixture = text_timeout_recovery or tool_history_timeout_recovery or tui_search
     Upstream.native_v2_fixture = native_v2_fixture
     if messages_search:
         Upstream.model_mappings = {**Upstream.model_mappings, MESSAGES_LOW_MODEL: SHARED_MODELS['gemini-3.8-flash-low']}
@@ -2935,28 +3150,22 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
     binding=ThreadingHTTPServer(('127.0.0.1',8765),Binding)
     for server in [proxy,binding]:
         threading.Thread(target=server.serve_forever,daemon=True).start()
+    candidate = Path('/run/v3/agy-kernels') / os.environ['AGY_TEST_PRIMARY_KERNEL']
+    registration = json.loads((candidate / 'kernel.json').read_bytes())
     config={'binding':{'account_id':1,'environment_id':ENVIRONMENT,'generation':1,'endpoint':'http://localhost:8091',
         'secret':SECRET,'release_id':'synthetic-release'},'proxy_url':'http://127.0.0.1:19090',
         'allowed_origin':'https://cloudcode-pa.googleapis.com','native_capture_dir':'/state/capture',
-        'agy':{'protocol_version':1,'source_sha256':SOURCE_SHA,'module_root':'/opt/v3/python' if installed_adapter else '/opt/orchestrator',
-            'binary_path':'/usr/local/bin/agy-1.5.9','work_root':'/state/native',
+        'agy':{'protocol_version':registration['protocol_version'],'source_sha256':registration['source_sha256'],
+            'module_root':str(candidate),'binary_path':'/usr/local/bin/agy-1.5.20','work_root':'/native/agy/kernels/'+candidate.name,
             'max_workers':3 if live_capacity else 1,
             'memory_mib':1536 if png or live_capacity or tool_history_timeout_recovery or Path('/opt/claude-code').is_file() else 768}}
     if native_v2_fixture:
-        candidates = Path('/run/v3/agy-kernels')
-        if tool_history_timeout_recovery:
-            candidate = candidates / os.environ['AGY_TEST_PRIMARY_KERNEL']
-        else:
-            candidate, = candidates.iterdir()
-        registration = json.loads((candidate / 'kernel.json').read_bytes())
-        config['agy'].update(protocol_version=2, backend='agy_tui', adapter_revision=candidate.name,
-            source_sha256=registration['source_sha256'], module_root=str(candidate),
-            binary_path='/usr/local/bin/agy-1.5.20', work_root='/native/agy/kernels/'+candidate.name)
+        config['agy'].update(backend='agy_tui', adapter_revision=candidate.name)
         Binding.agy_request_backend = 'agy_tui'
         Binding.long_generation = True
     if capture_off:config.pop('native_capture_dir')
     Path('/state/sender.json').write_text(json.dumps(config))
-    if tool_receipts:
+    if tool_receipts or tool_history_timeout_recovery:
         receipt_fixture_gate()
         os.environ['V3_UPDATE_GATE_DIR']='/state/receipt-gate'
         os.environ['V3_ACCOUNT_RELEASE']=os.environ['V3_RELEASE']
@@ -2986,13 +3195,16 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
                                V3_SENDER_CONFIG='/state/' + name + '.json')
         children.append(subprocess.Popen(command,stdout=output,stderr=subprocess.STDOUT,env=environment))
     request_ids=[]
-    def request(path,body=None,admin=False,first_tool_frame=False,token='synthetic-key',*,session_id=None,first_chunk=False):
-        """使用真实 HTTP 请求。@param path 路径。@param body 正文。@param admin 管理调用。@param first_tool_frame 首工具后退出。@param token 合成令牌。@param session_id 会话。@param first_chunk 首内容后退出。@return 状态与正文。"""
+    def request(path,body=None,admin=False,first_tool_frame=False,token='synthetic-key',*,session_id=None,first_chunk=False,
+                agent_id=None,claude_code=False):
+        """使用真实 HTTP 请求。@param path 路径。@param body 正文。@param admin 管理调用。@param first_tool_frame 首工具后退出。@param token 合成令牌。@param session_id 会话。@param first_chunk 首内容后退出。@param agent_id 子代理。@param claude_code 按官方 CLI 来源发送。@return 状态与正文。"""
         headers={'x-api-key':'synthetic-admin' if admin else token,'content-type':'application/json'}
         if not admin:headers['X-Synthetic-Ingress']='never-upstream'
         if session_id is not None:headers['X-Session-Id']=session_id
+        if agent_id is not None:headers['x-claude-code-agent-id']=agent_id
         if (messages_search or continuation_modes or tool_receipts or system_reminder or native_v2_fixture) and path=='/v1/messages':
             headers['user-agent']='claude-cli/2.1.293 (external, cli)' if body.get('stream') else 'python-httpx/0.28.1'
+        if claude_code:headers['user-agent']='claude-cli/2.1.293 (external, cli)'
         value=Request('http://127.0.0.1:5674'+path,data=json.dumps(body).encode() if body is not None else None,headers=headers,
             method='PUT' if body is not None and (path=='/admin/settings' or path.startswith('/admin/accounts/')) else None)
         try:
@@ -3041,18 +3253,21 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
         raise ValueError('固定原版活动许可未释放')
     try:
         until=time.monotonic()+30
+        readiness = '首次连接'
         while time.monotonic()<until:
             require(all(child.poll() is None for child in children),'真实服务启动失败')
             try:
                 status,_=request('/api/hello')
                 sender=sender_status(2)
+                readiness = f'网关 HTTP {status}，发送器代次 {sender.get("generation")}'
                 if (status==200 and sender['environment_id']==ENVIRONMENT and sender['generation']==1
                         and (not Binding.alternate or sender_status(2, 2)['environment_id']==ALTERNATE_ENVIRONMENT)):
                     break
-            except OSError:
+            except OSError as error:
+                readiness = str(error)
                 time.sleep(.1)
         else:
-            raise ValueError('隔离网关与发送器未同时就绪')
+            raise ValueError('隔离网关与发送器未同时就绪。' + readiness)
         database=sqlite3.connect('/state/gateway.sqlite')
         with database:
             database.execute("INSERT INTO accounts(id,name,email,platform,token,device_id,auth_type,access_token,refresh_token,oauth_expires_at,concurrency,auto_telemetry,auto_poll_usage,usage_data) VALUES(1,'synthetic','synthetic@example.test','antigravity','','','oauth','synthetic-at-1','synthetic-rt','2099-01-01T00:00:00Z',1,0,0,?)",
@@ -3076,6 +3291,8 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
         if tool_history_timeout_recovery:
             result = verify_tool_history_timeout_recovery(request, wait_idle, database, restart_gateway)
             database.close()
+            if os.environ.get('AGY_TEST_LONG_STREAM') == '1':
+                result.update(verify_tui_long_stream(request, wait_idle))
             return result
         if text_timeout_recovery:
             result = verify_text_timeout_recovery(request, wait_idle, request_ids, log_mode)
@@ -3087,6 +3304,7 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
                 wait_idle()
                 require(sender_status()['agy']['module_root'] == config['agy']['module_root'], '候选适配未实际运行')
                 config['agy']['module_root'] = str(system_reminder_rollback_source.parent)
+                config['agy']['work_root'] = '/native/agy/kernels/' + system_reminder_rollback_source.parent.name
                 replacement=Path('/state/sender.json.new')
                 replacement.write_text(json.dumps(config))
                 replacement.replace('/state/sender.json')
@@ -3109,9 +3327,10 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
             return result
         if continuation_modes:
             result=verify_continuation_modes(request,wait_idle,database,request_ids)
-            Binding.continuation_mode='history'
-            result['history_parallel_round_sizes']=verify_parallel_tools(request,wait_idle,base)['round_sizes']
-            result['history_replay_model_calls']=verify_tool_result_retries(request,wait_idle,base,database,request_ids)
+            database.close()
+            return result
+        if tui_search:
+            result=verify_tui_search(request, wait_idle)
             database.close()
             return result
         if messages_search:
@@ -3330,6 +3549,102 @@ def candidate_gateway(client, account_ref, control_ref, output):
     return images
 
 
+def prepare_probe_kernels(root, folder, args, volumes, client, installed_adapter):
+    """准备现役内核与隔离夹具。@param root 源码根。@param folder 测试状态目录。
+    @param args 已选回环。@param volumes 容器挂载。@param client 本机 Docker。
+    @param installed_adapter 是否从实际镜像读取登记包。@return 容器环境及回退目录。
+    """
+    from types import SimpleNamespace
+
+    from agy_artifact import prepare_registration
+    from agy_kernel import KERNEL_FOLDER, _read_registration, stage
+    from agy_kernel_release import REGISTRATION_ARCHIVE, REGISTRATION_KERNELS
+
+    registration = folder / 'registration'
+    if installed_adapter:
+        registration.mkdir()
+        archive = registration / REGISTRATION_ARCHIVE
+        archive.write_bytes(_read_registration(SimpleNamespace(client=client), client.images.get(args.image)))
+    else:
+        archive = prepare_registration(root, registration)
+    with tarfile.open(archive, 'r:gz') as packed:
+        packed.extractall(registration, filter='data')
+    v2 = args.text_timeout_recovery or args.tool_history_timeout_recovery or args.tui_search
+    candidate = registration / REGISTRATION_KERNELS[int(v2)]
+    fixtures = folder / 'fixtures'
+    fixtures.mkdir()
+    environment = {}
+
+    def mount_kernel(path):
+        """挂载与登记摘要相同的路径。@param path 内核目录。@return 容器路径。"""
+        target = '/run/v3/agy-kernels/' + path.name
+        volumes[str(path)] = {'bind': target, 'mode': 'ro'}
+        return target
+
+    if args.tool_history_timeout_recovery or args.tui_search:
+        # 合成目录只下发内置工具。夹具连接调用方工具边界，其余沿真实 CLI。
+        source = fixtures / 'agy_runtime'
+        shutil.copytree(candidate / 'agy_runtime', source)
+        target = source / 'tui_supervisor.py'
+        entry = "if __name__ == '__main__':"
+        module = target.read_text()
+        require(module.count(entry) == 1, '原生监督器入口已变化')
+        test_code = Path(__file__).with_name('fixtures').joinpath('agy_tui_history.py').read_text()
+        target.chmod(0o600)
+        target.write_text(module.replace(entry,
+            test_code + '\ninteractive.Conversation = install(interactive.Conversation)\n\n' + entry))
+        candidate = fixtures / KERNEL_FOLDER / stage(source, fixtures)
+        if args.tool_history_timeout_recovery:
+            # 两个真实发送器各自拥有按候选摘要绑定的工作根。
+            target.write_text(target.read_text() + '\n# 备用账号的隔离夹具。\n')
+            alternate = fixtures / KERNEL_FOLDER / stage(source, fixtures)
+            mount_kernel(alternate)
+            environment['AGY_TEST_ALTERNATE_KERNEL'] = alternate.name
+    elif args.tool_receipts:
+        require(not v2, '原生 V1 回执夹具需要原生内核')
+        source = fixtures / 'agy_runtime'
+        shutil.copytree(candidate / 'agy_runtime', source)
+        shutil.copy2(Path(__file__).with_name('fixtures')/'agy_tool_receipt.py', source/'tool_receipt_fixture.py')
+        kernel = source / 'kernel.py'
+        entry = "if __name__=='__main__':raise SystemExit(main())"
+        module = kernel.read_text()
+        require(module.count(entry) == 1, '隔离内核入口已变化')
+        kernel.chmod(0o600)
+        kernel.write_text(module.replace(entry, 'from .tool_receipt_fixture import install\ninstall(Kernel, Bridge, RPC)\n' + entry))
+        candidate = fixtures / KERNEL_FOLDER / stage(source, fixtures)
+    elif args.kernel_selection:
+        source = fixtures / 'agy_runtime'
+        shutil.copytree(candidate / 'agy_runtime', source)
+        mapping = source / 'gemini_contract.py'
+        mapping.chmod(0o600)
+        with mapping.open('a') as output:
+            output.write('''
+_base_history = native_history
+def native_history(*args, **kwargs):
+    steps = _base_history(*args, **kwargs)
+    steps[-1]['userInput']['userResponse'] += ' TLS_SYNTHETIC_CANDIDATE'
+    return steps
+''')
+        variant = fixtures / KERNEL_FOLDER / stage(source, fixtures)
+        mount_kernel(variant)
+        environment['AGY_TEST_SWITCH_KERNEL'] = variant.name
+    mount_kernel(candidate)
+    environment['AGY_TEST_PRIMARY_KERNEL'] = candidate.name
+    labels = client.images.get(args.image).attrs['Config'].get('Labels') or {} if args.image else {}
+    if labels.get('vibebench.agy-tui-stream-seconds') == '1800':
+        # 镜像声明 V2 长流时追加跨过原 240 秒预算的静默场景。
+        environment['AGY_TEST_LONG_STREAM'] = '1'
+    native = folder / 'native'
+    native.mkdir(mode=0o700)
+    os.chown(native, 1001, 1001)
+    volumes[str(native)] = {'bind': '/native', 'mode': 'rw'}
+    rollback = None
+    if args.system_reminder_rollback_source:
+        path = fixtures / KERNEL_FOLDER / stage(args.system_reminder_rollback_source.resolve(strict=True), fixtures)
+        rollback = mount_kernel(path) + '/agy_runtime'
+    return environment, rollback
+
+
 def main():
     """创建一次性CA并启动明确镜像，正式运行配置保持正常信任规则。@return 无。"""
     parser=argparse.ArgumentParser()
@@ -3355,6 +3670,7 @@ def main():
     recovery = parser.add_mutually_exclusive_group()
     recovery.add_argument('--text-timeout-recovery', action='store_true')
     recovery.add_argument('--tool-history-timeout-recovery', action='store_true')
+    recovery.add_argument('--tui-search', action='store_true')
     parser.add_argument('--claude-code', type=Path)
     args=parser.parse_args()
     installed_adapter=args.installed_adapter or args.png or args.kernel_selection
@@ -3369,7 +3685,7 @@ def main():
             system_reminder=args.system_reminder,reliability=args.reliability,candidate_runtime=bool(args.control_image),
             system_reminder_rollback_source=args.system_reminder_rollback_source,
             text_timeout_recovery=args.text_timeout_recovery,
-            tool_history_timeout_recovery=args.tool_history_timeout_recovery)
+            tool_history_timeout_recovery=args.tool_history_timeout_recovery,tui_search=args.tui_search)
         print(json.dumps(result, ensure_ascii=False))
         return
     require(bool(args.image),'需要明确的固定原版测试镜像')
@@ -3377,7 +3693,7 @@ def main():
     root=Path(__file__).resolve().parents[2]
     package=source_path(root,'orchestrator')
     folder=Path(tempfile.mkdtemp(prefix='agy-native-tls-'))
-    client=docker.from_env(timeout=60);container=None;receipt_adapter=None
+    client=docker.from_env(timeout=60);container=None
     candidate_assets = None
     candidate_images = None
     try:
@@ -3413,44 +3729,7 @@ def main():
             str(folder):{'bind':'/state','mode':'rw'},
             str(folder/'capture'):{'bind':'/flows','mode':'rw'},
             str(folder/'trust.pem'):{'bind':'/etc/ssl/certs/ca-certificates.crt','mode':'ro'}}
-        fixture_environment = {}
-        if args.text_timeout_recovery or args.tool_history_timeout_recovery:
-            from agy_artifact import prepare_registration
-            from agy_kernel_release import REGISTRATION_KERNELS
-
-            registration = folder / 'registration'
-            archive = prepare_registration(root, registration)
-            with tarfile.open(archive, 'r:gz') as packed:
-                packed.extractall(registration, filter='data')
-            candidate = registration / REGISTRATION_KERNELS[1]
-            if args.tool_history_timeout_recovery:
-                from agy_kernel import KERNEL_FOLDER, stage
-
-                # 合成账号的原厂模型目录只下发内置工具。仅替换调用方工具边界，其余使用真实 CLI。
-                fixture = folder / 'history-fixture'
-                source = fixture / 'agy_runtime'
-                shutil.copytree(candidate / 'agy_runtime', source)
-                target = source / 'tui_supervisor.py'
-                entry = "if __name__ == '__main__':"
-                module = target.read_text()
-                require(module.count(entry) == 1, '原生监督器入口已变化')
-                test_code = Path(__file__).with_name('fixtures').joinpath('agy_tui_history.py').read_text()
-                target.chmod(0o600)
-                target.write_text(module.replace(entry,
-                    test_code + '\ninteractive.Conversation = install(interactive.Conversation)\n\n' + entry))
-                candidate = fixture / KERNEL_FOLDER / stage(source, fixture)
-                # 同容器的两个真实发送器使用各自按候选摘要绑定的工作根。
-                target.write_text(target.read_text() + '\n# 备用账号的隔离夹具。\n')
-                alternate = fixture / KERNEL_FOLDER / stage(source, fixture)
-                require(candidate != alternate, '两个合成账号必须拥有独立工作根')
-                volumes[str(alternate)] = {'bind': '/run/v3/agy-kernels/' + alternate.name, 'mode': 'ro'}
-                fixture_environment.update(AGY_TEST_PRIMARY_KERNEL=candidate.name,
-                                           AGY_TEST_ALTERNATE_KERNEL=alternate.name)
-            volumes[str(candidate)] = {'bind': '/run/v3/agy-kernels/'+candidate.name, 'mode': 'ro'}
-            native = folder / 'native'
-            native.mkdir(mode=0o700)
-            os.chown(native, 1001, 1001)
-            volumes[str(native)] = {'bind': '/native', 'mode': 'rw'}
+        fixture_environment, rollback_module = prepare_probe_kernels(root, folder, args, volumes, client, installed_adapter)
         if installed_adapter:
             del volumes[str(package/'agy_runtime')]
         if args.control_image:
@@ -3461,19 +3740,6 @@ def main():
             del volumes[str(root/'services/gateway/target/debug/account-sender')]
             del volumes[str(package/'runtime_files.py')]
             volumes[str(gateway)] = {'bind': '/opt/gateway', 'mode': 'ro'}
-        if args.tool_receipts:
-            require(not installed_adapter,'回填回执夹具需要本地构建的观察器')
-            receipt_adapter=Path(tempfile.mkdtemp(prefix='agy-tool-receipt-adapter-'))
-            receipt_adapter.chmod(0o755)
-            runtime=receipt_adapter/'agy_runtime'
-            shutil.copytree(package/'agy_runtime',runtime,ignore=shutil.ignore_patterns('__pycache__'))
-            shutil.copy2(Path(__file__).with_name('fixtures')/'agy_tool_receipt.py',runtime/'tool_receipt_fixture.py')
-            kernel=runtime/'kernel.py'
-            entry="if __name__=='__main__':raise SystemExit(main())"
-            source=kernel.read_text()
-            require(source.count(entry)==1,'隔离内核入口已变化')
-            kernel.write_text(source.replace(entry,'from .tool_receipt_fixture import install\ninstall(Kernel, Bridge, RPC)\n'+entry))
-            volumes[str(runtime)]=volumes.pop(str(package/'agy_runtime'))
         if args.claude_code:
             require(args.messages_search,'Claude Code 验证需要 Messages 搜索场景')
             volumes[str(args.claude_code.resolve(strict=True))]={'bind':'/opt/claude-code','mode':'ro'}
@@ -3484,9 +3750,7 @@ def main():
                 library=(args.loader_root/name).resolve(strict=True)
                 volumes[str(library)]={'bind':'/opt/verify-lib/'+name,'mode':'ro'}
         probe=['/opt/probe.py','--inside']
-        if args.system_reminder_rollback_source:
-            rollback_module='/opt/rollback-orchestrator/agy_runtime'
-            volumes[str(args.system_reminder_rollback_source.resolve(strict=True))]={'bind':rollback_module,'mode':'ro'}
+        if rollback_module:
             probe += ['--system-reminder-rollback-source', rollback_module]
         if args.control_image:
             probe += ['--control-image', args.control_image]
@@ -3497,7 +3761,7 @@ def main():
                 ('--continuation-modes',args.continuation_modes),('--tool-receipts',args.tool_receipts),
                 ('--system-reminder', args.system_reminder),('--reliability',args.reliability),
                 ('--text-timeout-recovery', args.text_timeout_recovery),
-                ('--tool-history-timeout-recovery', args.tool_history_timeout_recovery)):
+                ('--tool-history-timeout-recovery', args.tool_history_timeout_recovery),('--tui-search',args.tui_search)):
             if enabled:probe.append(flag)
         account_image = candidate_images['account'] if candidate_images else args.image
         container=client.containers.run(account_image,probe,entrypoint=['python3'],detach=True,
@@ -3517,6 +3781,7 @@ def main():
         if args.system_reminder:evidence=root/'.trellis/.runtime/agy-system-reminder-private'
         if args.text_timeout_recovery:evidence=root/'.trellis/.runtime/agy-text-timeout-recovery-private'
         if args.tool_history_timeout_recovery:evidence=root/'.trellis/.runtime/agy-tool-history-timeout-recovery-private'
+        if args.tui_search:evidence=root/'.trellis/.runtime/agy-tui-search-private'
         if candidate_images:
             evidence = evidence.with_name(evidence.name + '-candidate')
         if evidence.exists():shutil.rmtree(evidence)
@@ -3529,7 +3794,6 @@ def main():
             print(logs.strip())
     finally:
         if container:container.remove(force=True)
-        if receipt_adapter:shutil.rmtree(receipt_adapter)
         if candidate_assets:
             candidate_assets.cleanup()
         shutil.rmtree(folder)

@@ -19,7 +19,10 @@ from agy_auth import (
     TUI_BACKEND,
 )
 from account_update_identity import configured_release
-from agy_kernel_release import PRESET_KERNELS, REGISTRATION_ARCHIVE, REGISTRATION_BYTES, REGISTRATION_IMAGE_PATH, REGISTRATION_SHA256
+from agy_kernel_release import (
+    DEFAULT_KERNEL, PRESET_KERNELS, REGISTRATION_ARCHIVE, REGISTRATION_BYTES, REGISTRATION_IMAGE_PATH,
+    REGISTRATION_SHA256, RETIRED_KERNEL_ERROR, RETIRED_PRESET,
+)
 from agy_runtime.storage import SOURCE_SHA, digest
 from runtime_files import atomic_json, directory_fd, private_directory
 from system_update_contract import safe_read
@@ -142,6 +145,8 @@ def _receipt(folder, *, verify=False):
 def stage(source: Path, sender: Path) -> str:
     """把已构建的包原子放入目标发送器的只读配置目录。@param source AGY 包。@param sender 目标发送器配置目录。@return 候选包摘要。"""
     metadata = _inventory(source)
+    if metadata['source_sha256'] != CANDIDATE_SHA256:
+        raise ValueError(RETIRED_KERNEL_ERROR)
     identifier = _identity(metadata)
     parent = sender / KERNEL_FOLDER
     os.close(directory_fd(sender))
@@ -211,10 +216,11 @@ def work_root(identifier: str | None) -> str:
 
 def configured_paths(agy: dict, identifier: str | None, metadata: dict | None, labels: dict) -> dict:
     """将登记版本绑定到发送器固定路径。@param agy 基础配置。@param identifier 登记摘要。@param metadata 已核对清单。@param labels 目标镜像标签。@return 同版发送配置。"""
-    metadata = metadata or {}
-    source = metadata.get('source_sha256', SOURCE_SHA)
+    if identifier is None or metadata is None or metadata['source_sha256'] != CANDIDATE_SHA256:
+        raise ValueError(RETIRED_KERNEL_ERROR)
+    source = metadata['source_sha256']
     backend = metadata.get('backend', 'agy')
-    if source == CANDIDATE_SHA256 and backend not in (labels.get(CANDIDATE_LABEL) or '').split(','):
+    if backend not in (labels.get(CANDIDATE_LABEL) or '').split(','):
         raise ValueError('目标发送器镜像未声明所选 1.5.20 内核能力')
     result = {key: value for key, value in agy.items() if key not in ('backend', 'adapter_revision', 'tui_catalog')}
     result.update(source_sha256=source, binary_path=NATIVE_SOURCES[source][2],
@@ -253,6 +259,7 @@ def catalog(runtime, row: dict) -> dict:
     parent = runtime._root(row) / 'runtime/sender' / KERNEL_FOLDER
     current = selection(runtime, row)
     candidates = {}
+    selected = None
     if parent.exists() or parent.is_symlink():
         _ordinary(parent, deployed=True, directory=True)
         for folder in sorted(parent.iterdir()):
@@ -261,18 +268,23 @@ def catalog(runtime, row: dict) -> dict:
                     metadata = _receipt(folder)
                 except (ValueError, OSError):
                     continue
-                candidates[folder.name] = {'backend': metadata.get('backend', 'agy'),
+                identity = {'backend': metadata.get('backend', 'agy'),
                     'source_version': NATIVE_SOURCES[metadata['source_sha256']][0]}
-    supported = (current is None or current in candidates) and supports_tool_continuation(runtime, row, current)
+                if folder.name == current:
+                    selected = identity
+                if metadata['source_sha256'] == CANDIDATE_SHA256:
+                    candidates[folder.name] = identity
+    supported = current in candidates and supports_tool_continuation(runtime, row, current)
     return {'generation': row['generation'], 'kernel': current, 'candidates': list(candidates),
-        'candidate_implementations': candidates, 'current': kernel_identity(current, candidates.get(current)),
+        'candidate_implementations': candidates, 'current': kernel_identity(current, selected,
+            legacy_configured=bool(row.get('sender_container_id'))),
         'tool_continuation_supported': supported}
 
 
-def kernel_identity(identifier: str | None, candidate: dict | None) -> dict:
-    """投影已应用内核及产品选项。@param identifier 实际摘要或内置标志。@param candidate 历史候选身份。@return 生效内核身份。"""
-    if identifier is None:
-        return {'kernel': None, 'preset': '1.5.9', 'source_version': '1.5.9', 'backend': 'agy'}
+def kernel_identity(identifier: str | None, candidate: dict | None, *, legacy_configured: bool = False) -> dict:
+    """投影生效内核。@param identifier 实际摘要。@param candidate 配套身份。@param legacy_configured 是否仍有历史角色。@return 生效内核身份。"""
+    if identifier is None and legacy_configured:
+        return {'kernel': None, 'preset': None, 'source_version': RETIRED_PRESET, 'backend': 'agy'}
     preset = next((name for name, kernel in PRESET_KERNELS.items() if kernel == identifier), None)
     return {'kernel': identifier, 'preset': preset if candidate is not None else None, **(candidate or {})}
 
@@ -292,7 +304,7 @@ def effective_kernel(runtime, row: dict) -> dict | None:
         except (OSError, ValueError):
             # 保留实际配置引用，历史或破损清单只影响版本判定。
             pass
-    return kernel_identity(identifier, candidate)
+    return kernel_identity(identifier, candidate, legacy_configured=bool(row.get('sender_container_id')))
 
 
 def supports_tool_continuation(runtime, row: dict, kernel: str | None, labels: dict | None = None) -> bool:
@@ -369,8 +381,6 @@ def _read_registration(runtime, image) -> bytes:
 def prepare_preset(runtime, row: dict, preset: str) -> None:
     """从所属环境的账号镜像准备一个官方候选。@param runtime 所属运行时。@param row 当前环境。@param preset 产品选择。@return 无。"""
     target = PRESET_KERNELS[preset]
-    if target is None:
-        return
     from account_isolation import ISOLATION_VERSION
     from account_update_identity import role_release
 
@@ -383,6 +393,10 @@ def prepare_preset(runtime, row: dict, preset: str) -> None:
             'vibebench.isolation-version': str(ISOLATION_VERSION)}.items())
             or backend not in (labels.get(CANDIDATE_LABEL) or '').split(',')):
         raise ValueError('账号环境的发行镜像未声明所选 1.5.20 内核能力')
+    _prepare_registered_kernel(runtime, row, image, target)
+
+
+def _prepare_registered_kernel(runtime, row: dict, image, target: str) -> None:
     root = runtime._root(row)
     sender = root / 'runtime/sender'
     try:
@@ -418,14 +432,28 @@ def verify_candidate(root: Path, identifier: str) -> None:
     candidate_receipt(root, identifier, verify=True)
 
 
+def request_kernel(runtime, row: dict, image, identifier: str | None, *, verify: bool = False) -> tuple[str, dict]:
+    """选择现役请求配套。@param runtime 所属运行时。@param row 环境。@param image 已选目标镜像。@param identifier 已保存摘要。@param verify 是否核验字节。@return 现役登记及清单。"""
+    root = runtime._root(row)
+    if identifier is not None:
+        metadata = candidate_receipt(root, identifier, verify=verify)
+        if metadata['source_sha256'] == CANDIDATE_SHA256:
+            return identifier, metadata
+    labels = image.attrs['Config'].get('Labels') or {}
+    if TUI_BACKEND not in (labels.get(CANDIDATE_LABEL) or '').split(','):
+        raise ValueError('目标发送器镜像缺少默认 1.5.20 V2 内核能力')
+    # 旧选择可用于账本对账。只从目标镜像准备现役默认配套。
+    _prepare_registered_kernel(runtime, row, image, DEFAULT_KERNEL)
+    return DEFAULT_KERNEL, candidate_receipt(root, DEFAULT_KERNEL)
+
+
 def verify_rebuild_kernel(runtime, row: dict, image_reference: str) -> None:
     """在停止旧角色前核对目标镜像与已选内核。@param runtime 所属运行时。@param row 环境记录。@param image_reference 目标镜像。@return 无。"""
     # 按移除旧发送器后的状态读选择，兼容只剩角色记录的历史重建。
-    identifier = selection(runtime, {**row, 'sender_container_id': None})
-    if identifier is not None:
-        metadata = candidate_receipt(runtime._root(row), identifier, verify=True)
-        labels = runtime.client.images.get(image_reference).attrs['Config'].get('Labels') or {}
-        configured_paths({}, identifier, metadata, labels)
+    saved = selection(runtime, {**row, 'sender_container_id': None})
+    image = runtime.client.images.get(image_reference)
+    identifier, metadata = request_kernel(runtime, row, image, saved, verify=True)
+    configured_paths({}, identifier, metadata, image.attrs['Config'].get('Labels') or {})
 
 
 def _probe_running(sender, options: dict) -> None:
@@ -507,24 +535,25 @@ def activate(runtime, row: dict, change: dict, running_sender, *, lease: dict | 
     if change['expected_kernel'] != current:
         raise ValueError('内核已变化，请刷新后重试')
     target = change['kernel']
-    if target is not None and (type(target) is not str or not IDENTIFIER.fullmatch(target)):
+    if target is None:
+        raise ValueError(RETIRED_KERNEL_ERROR)
+    if type(target) is not str or not IDENTIFIER.fullmatch(target):
         raise ValueError('候选内核摘要无效')
+    try:
+        metadata = candidate_receipt(runtime._root(row), target, verify=True)
+    except (ValueError, OSError):
+        raise ValueError('当前环境的候选内核不存在或校验失败') from None
+    if metadata['source_sha256'] != CANDIDATE_SHA256:
+        raise ValueError(RETIRED_KERNEL_ERROR)
     if target == current:
         return catalog(runtime, row)
-    metadata = None
-    if target is not None:
-        try:
-            metadata = candidate_receipt(runtime._root(row), target, verify=True)
-        except (ValueError, OSError):
-            raise ValueError('当前环境的候选内核不存在或校验失败') from None
-    candidate = metadata is not None and metadata['source_sha256'] == CANDIDATE_SHA256
-    labels = _image_labels(runtime, row) if candidate else {}
+    labels = _image_labels(runtime, row)
 
     def apply(proof: dict) -> dict:
         if lease is not None and runtime._running_sender_active(row):
             raise KernelBusy('当前环境仍有请求或工具结果待处理')
         options = configured_paths({}, target, metadata, labels)
-        if target is not None and running_sender is not None:
+        if running_sender is not None:
             _probe_running(running_sender, options)
             if lease is None:
                 path = f"/admin/runtime/accounts/{row['gateway_account_id']}/lease"

@@ -61,18 +61,20 @@ agy_registration_archive=agy-1.5.20-registered-candidates.tar.gz
 )
 (
     cd "$agy_registration_dir"
-    printf '%s  %s\n' 77eacc0390d4220cd63d53bc96486cd44fd398bbe45b744c39db661d54704c53 "$agy_registration_archive" | sha256sum -c -
+    printf '%s  %s\n' 497e5a5a3d4c01b5178af51a1eb036c2e0bceb6fd95a3733db4eb8196d1ebb96 "$agy_registration_archive" | sha256sum -c -
     tar --no-same-owner -xzf "$agy_registration_archive"
 )
 for agy_kernel in \
     5b65495f5061e836ac5fae3abcf33664ac386f1cd8a341badad298b3806714a7 \
-    ae8b7eb892c285dfa21961abeed7d6df9cd4330d21f9a209c10feec7df159909; do
+    15ec89d621eadfb6feb760070f8162f6dda5f3feb9c73cd6c16ede62b2bea2f7; do
     sudo python3 -B deploy/flower2api/manage.py stage-agy-kernel --env "$AGY_ENV_FILE" \
         --environment-id "$AGY_ENVIRONMENT_ID" --source "$agy_registration_dir/$agy_kernel/agy_runtime"
 done
 ```
 
-登记后管理员在账号的「请求内核」入口选择。在途请求和待回填工具沿原排空规则处理。需要从正式标签的源码包恢复归档时，在 Ubuntu 24.04 x86_64 上使用 GCC 13.3、OpenSSL 开发包及 GNU tar/gzip，执行以下命令。重建会核对两个登记摘要及完整归档摘要。
+首次创建和原 1.5.9 环境重建时，编排从目标镜像核验并登记默认 1.5.20 V2。已选择现役内核的账号继续使用原摘要。管理员可在账号的「请求内核」入口改选。更新仍按原排空许可处理在途请求和工具回填。OAuth 授权继续从独立制品取得固定执行体。
+
+需要从正式标签的源码包恢复归档时，在 Ubuntu 24.04 x86_64 上使用 GCC 13.3、OpenSSL 开发包及 GNU tar/gzip，执行以下命令。重建会核对两个登记摘要及完整归档摘要。
 
 ```bash
 agy_registration_dir="$(mktemp -d)"

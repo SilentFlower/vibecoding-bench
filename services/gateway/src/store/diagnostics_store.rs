@@ -300,9 +300,9 @@ impl DiagnosticsStore {
              )
              SELECT CAST(account_id AS BIGINT) AS account_id,
                CAST(SUM(CASE WHEN started_at >= $3 THEN 1 ELSE 0 END) AS TEXT) AS short_requests,
-               CAST(SUM(CASE WHEN started_at >= $3 THEN tokens END) AS TEXT) AS short_tokens,
+               COALESCE(CAST(SUM(CASE WHEN started_at >= $3 THEN tokens END) AS TEXT),'') AS short_tokens,
                CAST(SUM(CASE WHEN started_at >= $3 THEN partial ELSE 0 END) AS TEXT) AS short_partial,
-               CAST(COUNT(*) AS TEXT) AS long_requests,CAST(SUM(tokens) AS TEXT) AS long_tokens,
+               CAST(COUNT(*) AS TEXT) AS long_requests,COALESCE(CAST(SUM(tokens) AS TEXT),'') AS long_tokens,
                CAST(SUM(partial) AS TEXT) AS long_partial
              FROM requests GROUP BY account_id"
         );
@@ -818,14 +818,15 @@ fn retention_cutoff(now: DateTime<Utc>) -> String {
 }
 
 fn usage_count(row: &AnyRow, key: &str) -> Result<Option<u64>, AppError> {
-    // 通过十进制字符串读取，避开 SQLx Any 在两库上的 NUMERIC 类型差异。
-    row.try_get::<Option<String>, _>(key)?
-        .map(|value| {
-            value
-                .parse()
-                .map_err(|_| AppError::Internal("反重力用量统计数值超出范围".into()))
-        })
-        .transpose()
+    // 空聚合用空字符串跨过 SQLx Any 的 SQLite NULL 类型边界，真实零仍有值。
+    let value: &str = row.try_get(key)?;
+    if value.is_empty() {
+        return Ok(None);
+    }
+    value
+        .parse()
+        .map(Some)
+        .map_err(|_| AppError::Internal("反重力用量统计数值超出范围".into()))
 }
 
 fn active_json(active: &Mutex<HashSet<String>>) -> String {
@@ -1673,6 +1674,8 @@ mod tests {
             (&recent, 71, None),
             (&recent, 72, Some(0)),
             (&older, 71, Some(11)),
+            (&older, 74, Some(20)),
+            (&recent, 75, None),
             (&future, 71, Some(500)),
         ] {
             let mut a = attempt(root);
@@ -1704,7 +1707,10 @@ mod tests {
         )
         .await
         .unwrap();
-        let stats = store.agy_request_usage(&[71, 72, 73], now).await.unwrap();
+        let stats = store
+            .agy_request_usage(&[71, 72, 73, 74, 75], now)
+            .await
+            .unwrap();
         assert_eq!(stats[&71].five_hour.requests, 1);
         assert_eq!(stats[&71].five_hour.tokens, Some(3_000_000_000));
         assert_eq!(stats[&71].five_hour.partial_requests, 1);
@@ -1714,6 +1720,13 @@ mod tests {
         assert_eq!(stats[&72].five_hour.tokens, Some(0));
         assert_eq!(stats[&73].seven_day.requests, 0);
         assert_eq!(stats[&73].seven_day.tokens, None);
+        assert_eq!(stats[&74].five_hour.requests, 0);
+        assert_eq!(stats[&74].five_hour.tokens, None);
+        assert_eq!(stats[&74].seven_day.tokens, Some(20));
+        assert_eq!(stats[&75].five_hour.requests, 1);
+        assert_eq!(stats[&75].five_hour.partial_requests, 1);
+        assert_eq!(stats[&75].five_hour.tokens, None);
+        assert_eq!(stats[&75].seven_day.tokens, None);
     }
 
     /// 验证 SQLite 独立连接、重启、重复终结、查询和七天保留。

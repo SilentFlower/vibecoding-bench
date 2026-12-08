@@ -50,9 +50,9 @@ use crate::model::account::{
 use crate::model::request_diagnostics::{ExecutionLocation, RequestLogMode};
 use crate::service::account::{AccountService, CredentialActivity};
 use crate::service::agy_contract::{
-    AGY_REQUEST_SECONDS, AgyAccessSnapshot, AgyModelId, AgyOperation, AgySenderConfig,
-    AgySubmission, AgySystemPromptPolicy, AgyToolCompletion, AgyToolContinuationMode,
-    AgyWarmPreparation,
+    AGY_REQUEST_SECONDS, AGY_TUI_STREAM_SECONDS, AgyAccessSnapshot, AgyModelId, AgyOperation,
+    AgySenderConfig, AgySubmission, AgySystemPromptPolicy, AgyToolCompletion,
+    AgyToolContinuationMode, AgyWarmPreparation,
 };
 use crate::service::agy_runtime::AgyPool;
 use crate::service::gemini::agy_input_rejection;
@@ -381,6 +381,8 @@ struct RuntimeBinding {
     #[serde(default)]
     agy_generation_seconds: u64,
     #[serde(default)]
+    agy_tui_stream_seconds: u64,
+    #[serde(default)]
     agy_progress_prompt_protocol: u32,
     #[serde(default)]
     agy_request_backend: Option<String>,
@@ -681,6 +683,7 @@ pub struct PreparedTransport {
     route: PreparedRoute,
     tool_continuation_mode: AgyToolContinuationMode,
     long_agy_generation: bool,
+    agy_tui_stream: bool,
     agy_tui: bool,
     agy_progress_prompt: bool,
     tui_predecessors: Vec<TuiBindingProof>,
@@ -704,9 +707,16 @@ impl PreparedTransport {
         self.agy_progress_prompt
     }
 
-    /// 读取发送器和已选内核共同支持的生成预算。@return 原生生成时长。
-    pub(super) fn agy_generation_budget(&self) -> Duration {
-        Duration::from_millis(if self.long_agy_generation {
+    /// 判断本次流式生成可用长预算。@param streaming 公开入口是否为 SSE。@return 当前链路是否支持。
+    pub(super) fn agy_tui_long_stream(&self, streaming: bool) -> bool {
+        self.agy_tui && self.agy_tui_stream && streaming
+    }
+
+    /// 读取发送器和已选内核共同支持的生成预算。@param streaming 公开入口是否为 SSE。@return 原生生成时长。
+    pub(super) fn agy_generation_budget(&self, streaming: bool) -> Duration {
+        Duration::from_millis(if self.agy_tui_long_stream(streaming) {
+            AGY_TUI_STREAM_SECONDS * 1000
+        } else if self.long_agy_generation {
             AGY_REQUEST_SECONDS as u64 * 1000
         } else {
             REQUEST_BUDGET_MS
@@ -735,6 +745,7 @@ impl PreparedTransport {
             route: PreparedRoute::V3 { client, binding },
             tool_continuation_mode: AgyToolContinuationMode::Claim,
             long_agy_generation: false,
+            agy_tui_stream: false,
             agy_tui: false,
             agy_progress_prompt: false,
             tui_predecessors: Vec::new(),
@@ -981,7 +992,7 @@ impl PreparedTransport {
             ));
         };
         let budget = if operation == AgyOperation::Generate {
-            self.agy_generation_budget()
+            self.agy_generation_budget(streaming)
         } else {
             Duration::from_millis(REQUEST_BUDGET_MS)
         };
@@ -1101,6 +1112,7 @@ async fn prepare_transport(
             route: PreparedRoute::Direct(account.proxy_url.clone()),
             tool_continuation_mode: AgyToolContinuationMode::Claim,
             long_agy_generation: false,
+            agy_tui_stream: false,
             agy_tui: false,
             agy_progress_prompt: false,
             tui_predecessors: Vec::new(),
@@ -3409,6 +3421,7 @@ async fn prepare_existing_binding(
         route: PreparedRoute::V3 { client, binding },
         tool_continuation_mode: AgyToolContinuationMode::Claim,
         long_agy_generation: false,
+        agy_tui_stream: false,
         agy_tui: agy_request_backend.as_deref() == Some("agy_tui"),
         agy_progress_prompt: agy_progress_prompt_protocol == 1,
         tui_predecessors,
@@ -3472,6 +3485,7 @@ async fn prepare_from_runtime(
         agy_tool_continuation_mode,
         agy_tool_continuation_protocol,
         agy_generation_seconds,
+        agy_tui_stream_seconds,
         agy_progress_prompt_protocol,
         agy_request_backend,
         tui_predecessors,
@@ -3495,6 +3509,7 @@ async fn prepare_from_runtime(
         route: PreparedRoute::V3 { client, binding },
         tool_continuation_mode: agy_tool_continuation_mode,
         long_agy_generation: agy_generation_seconds == AGY_REQUEST_SECONDS as u64,
+        agy_tui_stream: agy_tui_stream_seconds == AGY_TUI_STREAM_SECONDS,
         agy_tui: agy_request_backend.as_deref() == Some("agy_tui"),
         agy_progress_prompt: agy_progress_prompt_protocol == 1,
         tui_predecessors,
@@ -4952,7 +4967,7 @@ async fn agy_operation(
             ));
         };
         let tui_generation = native.is_tui() && operation == AgyOperation::Generate;
-        if native.is_tui() && !tui_generation {
+        if native.is_tui() && operation == AgyOperation::Prepare {
             return Err(AppError::BadRequest("AGY V2 按需启动并执行对话请求".into()));
         }
         if tui_generation && headers.contains_key(AGY_NATIVE_DEFAULTS_HEADER) {
@@ -5013,7 +5028,13 @@ async fn agy_operation(
         }
         let project_text = tui_generation
             && headers.get(AGY_TUI_PROJECTION_HEADER).is_some_and(|value| value == "1");
-        let budget_ms = if operation == AgyOperation::Generate {
+        let budget_ms = if project_text
+            && Path::new(&native.module_root)
+                .join("agy_runtime/tui_stream.py")
+                .is_file()
+        {
+            AGY_TUI_STREAM_SECONDS * 1000
+        } else if operation == AgyOperation::Generate {
             AGY_REQUEST_SECONDS as u64 * 1000
         } else {
             REQUEST_BUDGET_MS
@@ -5450,6 +5471,45 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// 后台只共享同一绑定修订且仍在等待的查询。完成和取消后必须重新查询。@return 无。
+    /// V2 流式长预算需要已选 V2、公开 SSE 及镜像和内核共同声明能力。@return 无。
+    #[test]
+    fn agy_tui_stream_budget_requires_v2_streaming_and_declared_capability() {
+        let transport = |agy_tui, agy_tui_stream, long_agy_generation| PreparedTransport {
+            v2_selected: false,
+            tool_continuation_mode: AgyToolContinuationMode::Claim,
+            long_agy_generation,
+            agy_tui_stream,
+            agy_tui,
+            agy_progress_prompt: false,
+            tui_predecessors: Vec::new(),
+            tui_oauth_profile: None,
+            account_id: 7,
+            route: PreparedRoute::Direct(String::new()),
+        };
+        assert_eq!(
+            transport(true, true, true).agy_generation_budget(true),
+            Duration::from_secs(AGY_TUI_STREAM_SECONDS)
+        );
+        // 非流式请求、旧镜像或旧内核未声明能力时沿 240 秒预算。
+        let legacy = Duration::from_secs(AGY_REQUEST_SECONDS as u64);
+        assert_eq!(
+            transport(true, true, true).agy_generation_budget(false),
+            legacy
+        );
+        assert_eq!(
+            transport(true, false, true).agy_generation_budget(true),
+            legacy
+        );
+        assert_eq!(
+            transport(false, true, true).agy_generation_budget(true),
+            legacy
+        );
+        assert_eq!(
+            transport(true, false, false).agy_generation_budget(true),
+            Duration::from_millis(REQUEST_BUDGET_MS)
+        );
+    }
+
     #[tokio::test]
     async fn tui_receipt_lookups_join_only_current_pending_scope() {
         let lookups = TuiReceiptLookups::default();
@@ -6431,6 +6491,7 @@ mod tests {
             v2_selected: false,
             tool_continuation_mode: AgyToolContinuationMode::Claim,
             long_agy_generation: false,
+            agy_tui_stream: false,
             agy_tui: false,
             agy_progress_prompt: false,
             tui_predecessors: Vec::new(),
@@ -6499,6 +6560,7 @@ mod tests {
             v2_selected: false,
             tool_continuation_mode: AgyToolContinuationMode::Claim,
             long_agy_generation: false,
+            agy_tui_stream: false,
             agy_tui: false,
             agy_progress_prompt: false,
             tui_predecessors: Vec::new(),
@@ -6538,6 +6600,7 @@ mod tests {
             v2_selected: false,
             tool_continuation_mode: AgyToolContinuationMode::Claim,
             long_agy_generation: false,
+            agy_tui_stream: false,
             agy_tui: false,
             agy_progress_prompt: false,
             tui_predecessors: Vec::new(),
@@ -6602,6 +6665,7 @@ mod tests {
                 v2_selected: false,
                 tool_continuation_mode: AgyToolContinuationMode::Claim,
                 long_agy_generation: false,
+                agy_tui_stream: false,
                 agy_tui: false,
                 agy_progress_prompt: false,
                 tui_predecessors: Vec::new(),
@@ -6889,6 +6953,7 @@ mod tests {
             v2_selected: false,
             tool_continuation_mode: AgyToolContinuationMode::Claim,
             long_agy_generation: false,
+            agy_tui_stream: false,
             agy_tui: false,
             agy_progress_prompt: false,
             tui_predecessors: Vec::new(),
@@ -6925,6 +6990,7 @@ mod tests {
                 v2_selected: false,
                 tool_continuation_mode: AgyToolContinuationMode::Claim,
                 long_agy_generation: false,
+                agy_tui_stream: false,
                 agy_tui: false,
                 agy_progress_prompt: false,
                 tui_predecessors: Vec::new(),

@@ -11,7 +11,8 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 from account_runtime import RuntimeCapacityUnavailable
-from agy_environment import BackgroundPreparationDeferred, INITIAL_PREPARATION, SOURCE_SHA256, lookup
+from agy_auth import CANDIDATE_LABEL
+from agy_environment import BackgroundPreparationDeferred, INITIAL_PREPARATION, lookup
 from agy_node import AgyNode
 from agy_placement import AgyPlacement
 from cluster_archive import AgyArchiveIdentity, restore_environment_archive
@@ -305,7 +306,7 @@ class AgyMigrationTests(unittest.TestCase):
         labels = {
             'vibebench.product': 'v3', 'vibebench.role': 'account', 'vibebench.release': 'fixture',
             'vibebench.isolation-version': '2', 'vibebench.agy-runtime-protocol': '1',
-            'vibebench.agy-runtime-source-sha256': SOURCE_SHA256}
+            CANDIDATE_LABEL: 'agy,agy_tui'}
         client.images.get.return_value.attrs = {'Config': {'Labels': labels}}
         executor = SimpleNamespace(node_key='b' * 32, deployment='agy-test', data=self.root,
             local_runtime=None, client=client, _runtime=Mock(side_effect=AssertionError('预检提前创建投影')))

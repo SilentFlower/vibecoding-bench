@@ -65,8 +65,10 @@ def deadline(value: int, budget: int = REQUEST_SECONDS) -> float:
     return time.monotonic() + min(budget, remaining)
 
 
-def validate_submission(value: dict, config: dict) -> dict:
-    """核对受信账号、调用方和凭据快照。@param value 私有输入。@param config 冻结配置。@return 独立请求副本。"""
+def validate_submission(value: dict, config: dict, *, generation_seconds: int = GENERATION_SECONDS) -> dict:
+    """核对受信账号、调用方和凭据快照。@param value 私有输入。@param config 冻结配置。
+    @param generation_seconds 当前入口核验过的生成预算。@return 独立请求副本。
+    """
     if not isinstance(value, dict) or type(value.get('schema_version')) is not int or value['schema_version'] != 1:
         raise InputError('invalid_submission')
     expected = {'schema_version', 'type', 'request_id', 'account_id', 'environment_id',
@@ -116,7 +118,7 @@ def validate_submission(value: dict, config: dict) -> dict:
         raise InputError('invalid_media_policy')
     if type(value.get('disable_safety_filtering',False)) is not bool:
         raise InputError('invalid_safety_policy')
-    deadline(value['deadline_unix_ms'], GENERATION_SECONDS if value['type']=='submit' else REQUEST_SECONDS)
+    deadline(value['deadline_unix_ms'], generation_seconds if value['type']=='submit' else REQUEST_SECONDS)
     result=copy.deepcopy(value)
     result.setdefault('capture_enabled',False)
     if warm:

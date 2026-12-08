@@ -14,8 +14,8 @@ from docker.errors import NotFound
 
 from account_isolation import ISOLATION_VERSION, ROLE_COLUMNS, create_environment, role_container
 from account_update_identity import compatible_account_origin, configured_release, role_release
-from agy_auth import TUI_BACKEND
-from agy_kernel import IDENTIFIER, NATIVE_SOURCES, candidate_receipt, configured_paths, effective_kernel, kernel_id, selection, supports_tool_continuation
+from agy_auth import CANDIDATE_LABEL, TUI_BACKEND
+from agy_kernel import IDENTIFIER, NATIVE_SOURCES, configured_paths, effective_kernel, kernel_id, request_kernel, selection, supports_tool_continuation
 from native_capture_policy import capture_enabled
 from native_criu_settings import read_settings as read_criu
 from resource_budget import account_limits, agy_worker_limits, default_account_memory
@@ -23,7 +23,6 @@ from runtime_files import atomic_json
 from runtime_names import account_container_prefix
 from system_update_gate import UPDATE_GATE, update_open
 
-SOURCE_SHA256 = '39816d49d5ab92229952987225c23ea3fed7580699dcb4a444e0388e0ac1ce43'
 INITIAL_PREPARATION = 'agy_initial_preparation_pending'
 
 
@@ -32,14 +31,13 @@ class BackgroundPreparationDeferred(ValueError):
 
 
 def sender_config(configuration: dict, fingerprint: dict, labels: dict) -> dict:
-    """从真实账号并发及原账号RAM冻结AGY布局。@param configuration 网关配置。@param fingerprint 现有预算。@param labels 目标镜像。@return 受限AGY发送配置。"""
-    if labels.get('vibebench.agy-runtime-protocol') != '1' or labels.get('vibebench.agy-runtime-source-sha256') != SOURCE_SHA256:
-        raise ValueError('账号镜像缺少固定AGY运行能力')
+    """核对现役镜像并冻结 AGY 资源。@param configuration 网关配置。@param fingerprint 账号预算。@param labels 目标镜像。@return 发送器容量。"""
+    if (labels.get('vibebench.agy-runtime-protocol') != '1'
+            or not {'agy', TUI_BACKEND}.intersection((labels.get(CANDIDATE_LABEL) or '').split(','))):
+        raise ValueError('账号镜像缺少固定 AGY 1.5.20 运行能力')
     workers = configuration.get('concurrency')
     sender_mib, _ = agy_worker_limits(workers, fingerprint)
-    return {'protocol_version': 1, 'source_sha256': SOURCE_SHA256,
-        'module_root': '/opt/v3/python', 'binary_path': '/usr/local/bin/agy-1.5.9',
-        'work_root': '/native/agy', 'max_workers': workers, 'memory_mib': sender_mib}
+    return {'max_workers': workers, 'memory_mib': sender_mib}
 
 
 def lookup(runtime, gateway_id: int) -> dict | None:
@@ -279,22 +277,18 @@ def transport(runtime, gateway_id: int, *, wake: bool = True, system_maintenance
                 'vibebench.isolation-version':str(ISOLATION_VERSION)}.items()):
             raise ValueError('AGY账号镜像身份或批次不一致')
         desired = sender_config(configuration,json.loads(row['fingerprint_json']),labels)
-        current_kernel = selection(runtime, row)
-        metadata = None
-        if selected_kernel is not None:
-            metadata = candidate_receipt(runtime._root(row), selected_kernel, verify=True)
-            if any(row.get(column) for column in ROLE_COLUMNS.values()) and current_kernel != selected_kernel:
-                raise ValueError('目标 AGY 角色选择与归档内核身份不一致')
-            current_kernel = selected_kernel
-        elif current_kernel is not None:
-            metadata = candidate_receipt(runtime._root(row), current_kernel)
-        desired = configured_paths(desired, current_kernel, metadata, labels)
         present = [bool(row.get(column)) for column in ROLE_COLUMNS.values()]
         if any(present) and not all(present):
             runtime._update(row,state='reconcile')
             raise ValueError('AGY环境角色登记需要对账')
         if row['state']=='reconcile':
             raise ValueError('AGY环境需要先对账')
+        saved_kernel = selection(runtime, row)
+        current_kernel, metadata = request_kernel(runtime, row, image, selected_kernel or saved_kernel,
+                                                   verify=selected_kernel is not None)
+        if selected_kernel is not None and all(present) and saved_kernel != current_kernel:
+            raise ValueError('目标 AGY 角色选择与归档内核身份不一致')
+        desired = configured_paths(desired, current_kernel, metadata, labels)
         if all(present):
             try:
                 containers = {role:role_container(runtime,row,role) for role in ROLE_COLUMNS}
@@ -312,7 +306,8 @@ def transport(runtime, gateway_id: int, *, wake: bool = True, system_maintenance
             running = [container.status == 'running' for container in containers.values()]
             from agy_capacity import pending_layout
             layout_current = config.get('agy') == desired or pending_layout(runtime, row, config.get('agy'), desired)
-            if old_image and wake and row['state']=='stopped' and not any(running):
+            if (old_image or saved_kernel != current_kernel) and wake and row['state']=='stopped' and not any(running):
+                # 停止角色可以由正常唤醒重建。运行角色由原维护许可排空后再重建。
                 stop_environment(runtime,row,remove=True)
                 present = [False] * len(ROLE_COLUMNS)
             elif old_image or not layout_current or config.get('proxy_source')!=runtime._proxy(account):
@@ -361,13 +356,16 @@ def transport(runtime, gateway_id: int, *, wake: bool = True, system_maintenance
         if supports_tool_continuation(runtime, row, current_kernel, labels):
             binding = {**binding, 'agy_tool_continuation_protocol': 1}
         if (labels.get('vibebench.agy-progress-prompt-protocol') == '1'
-                and (metadata is None or 'progress_prompt.py' in metadata['files'])):
+                and 'progress_prompt.py' in metadata['files']):
             binding = {**binding, 'agy_progress_prompt_protocol': 1}
         tui = desired.get('backend') == TUI_BACKEND
         if tui:
             binding = {**binding, 'agy_request_backend': TUI_BACKEND}
-        if (current_kernel is None or tui) and labels.get('vibebench.agy-generation-seconds') == '240':
+        if tui and labels.get('vibebench.agy-generation-seconds') == '240':
             binding = {**binding, 'agy_generation_seconds': 240}
+        if (tui and labels.get('vibebench.agy-tui-stream-seconds') == '1800'
+                and 'tui_stream.py' in metadata['files']):
+            binding = {**binding, 'agy_tui_stream_seconds': 1800}
         return binding
 
 

@@ -539,7 +539,7 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True,
     :param release: 仅用于 v3 的唯一批次名
     :param manifest_path: 新清单路径
     :param prebuilt: 从当次源码快照先导出编译产物，再封装两个镜像。
-    :param agy_candidate_version: 可选的 AGY 双内核配套版本。
+    :param agy_candidate_version: AGY 请求配套版本，启用 AGY 时缺省为 1.5.20。
     :return: None
     """
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", release):
@@ -571,6 +571,8 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True,
         version_file.write_text(json.dumps({'version': platform_version}) + '\n')
         native_runtime = stage_asset(snapshot / "native-runtime/ccrb-runtime")
         agy_auth = stage_auth_asset(snapshot / 'agy-auth')
+        if agy_candidate_version is None and agy_auth['available']:
+            agy_candidate_version = CANDIDATE_VERSION
         candidate = stage_native_candidate(snapshot / 'agy-native-candidate', agy_candidate_version, builtin=agy_auth)
         registration = version_file.parent / 'agy-registration'
         registration.mkdir()
@@ -1325,7 +1327,8 @@ def main() -> None:
     parser.add_argument("action", choices=("build", "publish", "pull", "load", "check", "up", "status", "stop", "backup", "verify-backup", "storage", "import-offline", "stage-agy-kernel"))
     parser.add_argument("--env", type=Path)
     parser.add_argument("--release")
-    parser.add_argument('--agy-candidate-version', choices=(CANDIDATE_VERSION,), help='安装可供 AGY V1、V2 选择的官方执行体')
+    parser.add_argument('--agy-candidate-version', choices=(CANDIDATE_VERSION,),
+                        help='选择 AGY V1、V2 共用的官方执行体版本，启用 AGY 时缺省为 1.5.20')
     parser.add_argument("--manifest", type=Path)
     parser.add_argument('--prebuilt', action=argparse.BooleanOptionalAction, default=True,
         help='默认先编译同源前端和二进制，再封装镜像；使用 --no-prebuilt 切回普通构建')

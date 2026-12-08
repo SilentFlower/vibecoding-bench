@@ -14,13 +14,14 @@ def verify_images(manifest: Path) -> dict:
     value = json.loads(manifest.read_text())
     require_auth_asset(value.get('agy_auth'))
     candidate = native_candidate_asset_identity(value.get('agy_native_candidate'), builtin=value.get('agy_auth'))
+    if candidate is None:
+        raise ValueError('AGY 发行镜像需要 1.5.20 请求内核配套')
     manage.inspect_images(manage._manifest_values(manifest))
     for role in ('control', 'account'):
         path = '/app:/usr/local/bin' if role == 'control' else '/opt/v3/python:/usr/local/bin'
-        probe = ('import agy_auth,agy_environment,agy_runtime.capture' if role == 'control' else
-            'from agy_runtime.storage import verify_resources;verify_resources();import agy_runtime.supervisor')
-        if role == 'account' and candidate is not None:
-            probe += ('\nfrom hashlib import file_digest\nfrom pathlib import Path\n'
+        probe = 'import agy_auth,agy_environment,agy_runtime.capture'
+        if role == 'account':
+            probe = ('from hashlib import file_digest\nfrom pathlib import Path\n'
                       'from pyte import ByteStream, Screen\nscreen = Screen(4, 2)\nByteStream(screen).feed(b"ok")\n'
                       'assert screen.display[0].startswith("ok")\n'
                       f'path = Path({CANDIDATE_BINARY!r})\nassert path.stat().st_size == {candidate["bytes"]}\n'

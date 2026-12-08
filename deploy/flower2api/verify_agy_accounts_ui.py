@@ -88,8 +88,9 @@ class PlatformFixture(AccountDesignFixture):
                                 v3_scheduling=summary, five_hour_usage_limit_percent=70, seven_day_usage_limit_percent=90)
         self.oauth_sessions = {}
         self.held_generate = None
-        self.kernels = {i: {'current': self.kernel_identity('1.5.9'), 'pending': None,
+        self.kernels = {i: {'current': self.kernel_identity('1.5.20-v2'), 'pending': None,
             'revision': None, 'error': None} for i in (1, 2)}
+        self.kernels[2]['current'] = {'kernel': None, 'preset': None, 'source_version': '1.5.9', 'backend': 'agy'}
         self.busy_kernels = set()
         self.broken_kernels = set()
 
@@ -197,13 +198,13 @@ async def verify_kernels(page, fixture, first, second):
         await expect(group.get_by_role('radio', name='1.5.20 V1（原生）')).to_be_enabled()
 
     await open_editor()
-    await expect(group.get_by_role('radio')).to_have_count(3)
-    await expect(group.get_by_role('radio', name='1.5.9（内置默认）')).to_be_checked()
+    await expect(group.get_by_role('radio')).to_have_count(2)
+    await expect(group.get_by_role('radio', name='1.5.20 V2（交互终端）')).to_be_checked()
     await group.get_by_role('radio', name='1.5.20 V1（原生）').click()
     await save.click()
     await expect(dialog).to_have_count(0)
     await expect(routing).to_contain_text('1.5.20 V1（原生）')
-    await expect(second.locator('.account-routing')).to_contain_text('1.5.9（内置默认）')
+    await expect(second.locator('.account-routing')).to_contain_text('1.5.9（已退役）')
 
     fixture.busy_kernels.add(1)
     await open_editor()
@@ -371,7 +372,7 @@ async def main():
         await verify_cost_windows(page, first.locator('.agy-account-usage'))
         # 反重力账号与 CC 账号同样按调度优先级展示并进入调度详情（主线 aa2ad36e 起不再显示「低负载优先」）。
         await expect(first.locator('.account-routing')).to_contain_text('调度优先级')
-        await expect(first.locator('.account-routing')).to_contain_text('1.5.9（内置默认）')
+        await expect(first.locator('.account-routing')).to_contain_text('1.5.20 V2（交互终端）')
         badge = first.locator('.account-score-groups')
         await expect(badge).to_have_count(1)
         await expect(badge.locator('.account-score-group-row')).to_have_text(['Gemini84.2', 'Claude/GPT61.5'])

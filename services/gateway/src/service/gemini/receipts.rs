@@ -96,6 +96,15 @@ impl BatchKey {
         }
     }
 
+    /// 同文文本续问的前一次执行不可重读后，生成同一前缀上的下一次身份。
+    /// @param previous 前一次执行的尝试。@return 与首次身份共用前缀的后继键。
+    pub(super) fn text_history_after(&self, previous: &str) -> Self {
+        Self {
+            exact: digest((&self.prefix, previous)),
+            ..self.clone()
+        }
+    }
+
     /// 生成同一显式会话中新一笔历史执行的身份。
     /// @param session 已鉴权的公开会话。@param body 本次正文摘要。
     /// @param fallback 原协议错误。@param previous 上一分支失败的尝试。@return 独立且可重读的身份。
@@ -208,7 +217,7 @@ impl ReceiptStore {
             .await
             .map_err(storage_error)?;
         let new = sqlx::query(
-            "INSERT INTO agy_tool_receipts VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,0,$12,$13,$14)
+            "INSERT INTO agy_tool_receipts VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
              ON CONFLICT(batch_key) DO NOTHING",
         )
         .bind(&key.exact)
@@ -222,6 +231,7 @@ impl ReceiptStore {
         .bind(&receipt.attempt)
         .bind(&receipt.body)
         .bind(&receipt.phase)
+        .bind(i64::from(receipt.recovered))
         .bind(i64::from(receipt.source_closed))
         .bind(expires())
         .bind(serde_json::to_string(&receipt.signatures).expect("固定的签名摘要可序列化"))
