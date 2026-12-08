@@ -14,8 +14,10 @@ from threading import Event, Thread
 from types import SimpleNamespace
 import time
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
+from tui_input_policy import InputRejection, ToolHistoryChangeDetail
 from tui_source import AccountSource, CHUNK_LIMIT, CONTROL_LIMIT, listen
 from tui_messages import ModelResponseError
 
@@ -496,6 +498,24 @@ class SourceTests(unittest.TestCase):
             self.config.write_text(json.dumps(self.document))
             self._write(stream, command)
             self.assertEqual(stream.readline(), b"")
+        self.assertEqual(self.driver.submitted, 0)
+
+    def test_prepare_rejection_replies_with_only_the_fixed_detail(self):
+        """Unix 准备回复保留公开错误码，只交付登记原因且不提交模型。@return 无。"""
+        for code, detail, expected in (
+            ("tool_history_changed", ToolHistoryChangeDetail.REWRITTEN_RECEIPT, "rewritten_receipt"),
+            ("tool_history_changed", "合成未登记正文", None),
+            ("unsupported_parameter", ToolHistoryChangeDetail.REWRITTEN_RECEIPT, None),
+        ):
+            rejected = InputRejection(code, detail=detail)
+            with (self.subTest(code=code, detail=detail),
+                  patch.object(self.driver, "prepare", side_effect=rejected),
+                  self._connect() as (proof, stream)):
+                self._prepare(proof, stream, b"{}")
+                reply = json.loads(stream.readline())
+                self.assertEqual((reply["error"], reply["code"], reply.get("detail")),
+                                 ("input_rejected", code, expected))
+                self.assertEqual(stream.readline(), b"")
         self.assertEqual(self.driver.submitted, 0)
 
     def test_disconnecting_during_prepare_releases_queue_without_send(self):

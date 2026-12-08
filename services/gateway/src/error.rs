@@ -25,6 +25,8 @@ pub enum AppError {
         status: StatusCode,
         code: &'static str,
         message: &'static str,
+        /// 准备通道核验的固定诊断码。
+        detail: Option<&'static str>,
     },
     /// 子代理在本地交互进程等待期内未取得名额。
     #[error("当前 V2 账号的交互进程名额暂满，请稍后重试")]
@@ -124,6 +126,7 @@ impl IntoResponse for AppError {
             status,
             code,
             message,
+            ..
         } = self
         {
             return (

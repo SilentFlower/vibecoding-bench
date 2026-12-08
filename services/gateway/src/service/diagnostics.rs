@@ -590,6 +590,17 @@ pub(super) fn tui_reservation(id: &str) {
     });
 }
 
+/// 在独立历史准备之前保留原轮分流原因。@param detail 私有通道核验的固定短码。@return 无。
+pub(super) fn tui_tool_history_changed(detail: &'static str) {
+    let _ = CURRENT_TRACE.try_with(|trace| {
+        let mut state = trace.lock();
+        let context = state.request.context.get_or_insert_with(Default::default);
+        context
+            .tui_tool_history_change_detail
+            .get_or_insert_with(|| detail.to_owned());
+    });
+}
+
 /// V2 发送器能够独立确认的模型边界。
 pub(super) enum TuiModelObservation {
     RejectedBeforeSend,

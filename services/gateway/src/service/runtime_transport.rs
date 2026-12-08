@@ -2478,6 +2478,23 @@ pub(super) const TUI_PRESSURE_RECLAIM: &str = "x-v3-tui-pressure-reclaim-secs";
 pub(super) const TUI_INPUT_POLICY: &str = "x-v3-tui-input-policy";
 pub(super) const TUI_INPUT_FORMAT: &str = "x-v3-tui-input-format";
 const TUI_PREPARE_REASON: &str = "x-v3-tui-prepare-reason";
+const TUI_PREPARE_DETAIL: &str = "x-v3-tui-prepare-detail";
+
+/// 核验工具历史分流短码。@param value 私有准备协议的候选值。@return 可记录的固定短码。
+pub(super) fn tui_tool_history_detail(value: &str) -> Option<&'static str> {
+    const DETAILS: &[&str] = &[
+        "rewritten_receipt",
+        "interrupted_receipt",
+        "actor_missing",
+        "actor_dead_or_claimed",
+        "receipt_mismatch",
+        "native_mode_mismatch",
+        "receipt_plan_mismatch",
+        "missing_cold_history",
+        "receipt_boundary_mismatch",
+    ];
+    DETAILS.iter().copied().find(|detail| *detail == value)
+}
 
 /// 将受信 V2 准备错误还原为和 V1 一致的状态及错误码。
 /// @param reason 源端固定错误码。@return 匹配的公开错误，未知来源值不可披露。
@@ -2593,6 +2610,7 @@ pub(super) fn tui_input_rejection(reason: &str) -> Option<AppError> {
             code,
             status,
             message,
+            detail: None,
         })
 }
 
@@ -2609,6 +2627,44 @@ pub(super) fn has_tui_billing_marker(body: &Value) -> bool {
 
 fn tui_billing_text(text: &str) -> bool {
     text.trim_start().starts_with("x-anthropic-billing-header:")
+}
+
+/// 识别系统数组首段的官方 CLI 或 Agent SDK 身份。@param system 系统字段。@return 匹配的身份文本。
+pub(super) fn tui_cli_system_identity(system: &Value) -> Option<&str> {
+    let block = system.as_array()?.first()?;
+    let text = block["text"].as_str()?;
+    (block["type"] == "text"
+        && matches!(
+            text,
+            CLAUDE_CODE_SYSTEM_PROMPT
+                | "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+        ))
+    .then_some(text)
+}
+
+/// 按 sender 的原生格式约定识别分叉候选。@param body 原请求。@param format 已核验的 CLI 格式。
+/// @return 是否有 billing 标记，或具备受支持的 CLI 格式、官方身份和合法原生元数据。
+pub(super) fn has_tui_native_format(body: &Value, format: Option<&str>) -> bool {
+    if has_tui_billing_marker(body) {
+        return true;
+    }
+    if format != Some("claude_code") || tui_cli_system_identity(&body["system"]).is_none() {
+        return false;
+    }
+    let Some(user) = body
+        .pointer("/metadata/user_id")
+        .and_then(Value::as_str)
+        .and_then(|user| serde_json::from_str::<Value>(user).ok())
+    else {
+        return false;
+    };
+    user["device_id"]
+        .as_str()
+        .is_some_and(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        && user["session_id"].as_str().is_some_and(tui_session_uuid)
+        && user["account_uuid"]
+            .as_str()
+            .is_some_and(|id| id.is_empty() || tui_session_uuid(id))
 }
 
 fn tui_native_system_carrier(
@@ -2639,10 +2695,7 @@ fn tui_native_system_carrier(
         // 首段仍交给事件源核对归因格式和账号元数据，原生构造器会以自己的账单段发送。
         block.clone()
     } else if format.is_some()
-        && let Some(block) = blocks.first()
-        && block["type"] == "text"
-        && let Some(text) = block["text"].as_str()
-        && matches!(text, CLAUDE_CODE_SYSTEM_PROMPT | "You are a Claude agent, built on Anthropic's Claude Agent SDK.")
+        && let Some(text) = tui_cli_system_identity(&system)
     {
         // 固定身份仅用于缺省归因的本地 CLI 分类，完整指令仍由内层 CLI 生成。
         json!({"type": "text", "text": text})
@@ -2971,13 +3024,23 @@ pub(super) async fn prepare_tui(
             ));
         }
     }
-    if let Some(error @ AppError::TuiInput { status, .. }) = response
+    if let Some(error @ AppError::TuiInput { status, code, .. }) = response
         .headers()
         .get(TUI_PREPARE_REASON)
         .and_then(|value| value.to_str().ok())
         .and_then(tui_input_rejection)
         && response.status() == status
     {
+        if continuation_only
+            && code == "tool_history_changed"
+            && let Some(detail) = response
+                .headers()
+                .get(TUI_PREPARE_DETAIL)
+                .and_then(|value| value.to_str().ok())
+                .and_then(tui_tool_history_detail)
+        {
+            super::diagnostics::tui_tool_history_changed(detail);
+        }
         return Err(error);
     }
     match response.status() {
@@ -4432,16 +4495,21 @@ async fn tui_prepare(
             | AppError::TuiSubagentAmbiguous
             | AppError::TuiProviderBackoff { .. }),
         ) => {
-            let reason = match error {
-                AppError::TuiInput { code, .. } => code,
-                AppError::TuiSubagentCapacity => "subagent_capacity",
-                AppError::TuiProviderBackoff { .. } => "local_provider_backoff",
-                _ => "subagent_ambiguous",
+            let (reason, detail) = match error {
+                AppError::TuiInput { code, detail, .. } => (code, detail),
+                AppError::TuiSubagentCapacity => ("subagent_capacity", None),
+                AppError::TuiProviderBackoff { .. } => ("local_provider_backoff", None),
+                _ => ("subagent_ambiguous", None),
             };
             let mut reply = error.into_response();
             reply
                 .headers_mut()
                 .insert(TUI_PREPARE_REASON, HeaderValue::from_static(reason));
+            if let Some(detail) = detail {
+                reply
+                    .headers_mut()
+                    .insert(TUI_PREPARE_DETAIL, HeaderValue::from_static(detail));
+            }
             Ok(reply)
         }
         Ok(mut reply)
@@ -5574,6 +5642,57 @@ mod tests {
         );
     }
 
+    /// 无 billing 时只认可支持的 CLI 版本、首段官方身份和合法 JSON 元数据。@return 无。
+    #[test]
+    fn tui_native_format_matches_sender_identity_and_metadata() {
+        let session = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA";
+        let mut user =
+            json!({"device_id": "Ab".repeat(32), "session_id": session, "account_uuid": ""});
+        let mut body = json!({
+            "system": [{"type":"text", "text":CLAUDE_CODE_SYSTEM_PROMPT,
+                        "cache_control":{"type":"ephemeral"}}],
+            "metadata": {"user_id": user.to_string()}
+        });
+        let format = Some("claude_code");
+        assert!(has_tui_native_format(&body, format));
+        assert!(!has_tui_native_format(&body, Some("claude_code_280")));
+        assert!(!has_tui_native_format(&body, None));
+        user["account_uuid"] = json!(session);
+        body["metadata"]["user_id"] = json!(user.to_string());
+        assert!(has_tui_native_format(&body, format));
+        for system in [
+            json!(CLAUDE_CODE_SYSTEM_PROMPT),
+            json!({"0":{"type":"text", "text":CLAUDE_CODE_SYSTEM_PROMPT}}),
+            json!([{"type":"image", "text":CLAUDE_CODE_SYSTEM_PROMPT}]),
+            json!([{"type":"text", "text":format!("{CLAUDE_CODE_SYSTEM_PROMPT} ")}]),
+            json!([{"type":"text", "text":"合成前置段"}, {"type":"text", "text":CLAUDE_CODE_SYSTEM_PROMPT}]),
+        ] {
+            let mut invalid = body.clone();
+            invalid["system"] = system;
+            assert!(!has_tui_native_format(&invalid, format));
+        }
+        for (field, value) in [
+            ("device_id", json!("a".repeat(63))),
+            ("device_id", json!("z".repeat(64))),
+            ("device_id", json!(42)),
+            ("session_id", json!(session.replace('-', ""))),
+            ("session_id", json!("zzzzzzzz-aaaa-aaaa-aaaa-aaaaaaaaaaaa")),
+            ("account_uuid", Value::Null),
+            ("account_uuid", json!("非 UUID")),
+        ] {
+            let mut invalid = user.clone();
+            invalid[field] = value;
+            body["metadata"]["user_id"] = json!(invalid.to_string());
+            assert!(!has_tui_native_format(&body, format), "{field}");
+        }
+        for value in [Value::Null, json!("{"), user] {
+            body["metadata"]["user_id"] = value;
+            assert!(!has_tui_native_format(&body, format));
+        }
+        body["system"] = json!([{"type":"text", "text":"x-anthropic-billing-header: cc_version=2.1.293.abc; cc_entrypoint=cli;"}]);
+        assert!(has_tui_native_format(&body, None));
+    }
+
     /// 省略指令时只编辑系统位置，并复用旧源识别的原生格式载体。
     #[test]
     fn tui_ignore_uses_legacy_default_without_reencoding_tool_values() {
@@ -5595,6 +5714,10 @@ mod tests {
         for (carrier, format) in [
             ("x-anthropic-billing-header: cc_version=2.1.293.abc; cc_entrypoint=cli;", None),
             (CLAUDE_CODE_SYSTEM_PROMPT, Some("claude_code")),
+            (
+                "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+                Some("claude_code"),
+            ),
         ] {
             let block = json!({"type":"text","text":carrier});
             let raw = Bytes::from(serde_json::to_vec(&json!({

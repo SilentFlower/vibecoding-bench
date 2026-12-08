@@ -65,13 +65,13 @@ use crate::service::request_body_codec::{
 };
 use crate::service::request_session::{RequestSession, SESSION_HEADER};
 use crate::service::rewriter::{
-    CLAUDE_CODE_SYSTEM_PROMPT, CacheControlTtlRewrite, ClientType, DisabledThinkingRewrite,
-    FAST_MODE_BETA_TOKEN, MessageCacheControlRewrite, Rewriter, UpstreamSessionRewrite,
-    collect_telemetry_session_ids, detect_client_type, extract_session_id_from_body,
-    filter_account_beta_tokens, is_claude_code_billing_system_block,
-    is_claude_code_identity_system_block, is_structured_haiku_title_request_for_profile,
-    merge_anthropic_beta, order_context_1m_after_oauth, ordered_anthropic_headers,
-    rewrite_disabled_thinking_to_adaptive, strip_empty_text_blocks,
+    CacheControlTtlRewrite, ClientType, DisabledThinkingRewrite, FAST_MODE_BETA_TOKEN,
+    MessageCacheControlRewrite, Rewriter, UpstreamSessionRewrite, collect_telemetry_session_ids,
+    detect_client_type, extract_session_id_from_body, filter_account_beta_tokens,
+    is_claude_code_billing_system_block, is_claude_code_identity_system_block,
+    is_structured_haiku_title_request_for_profile, merge_anthropic_beta,
+    order_context_1m_after_oauth, ordered_anthropic_headers, rewrite_disabled_thinking_to_adaptive,
+    strip_empty_text_blocks,
 };
 use crate::service::runtime_transport::{
     self, PreparedRequest, tui_session_uuid as native_session_uuid,
@@ -244,6 +244,7 @@ fn unsupported_tui_generation_endpoint() -> AppError {
         status: StatusCode::UNPROCESSABLE_ENTITY,
         code: "claude_generation_endpoint_unsupported",
         message: "交互运行时 V2 的生成请求请使用 POST /v1/messages",
+        detail: None,
     }
 }
 
@@ -1952,11 +1953,12 @@ impl GatewayService {
             && runtime_transport::tui_agent_header(&native_header_map)
                 .is_ok_and(|hint| hint.is_some());
         let has_billing = runtime_transport::has_tui_billing_marker(&body_map);
+        let tui_format = runtime_transport::tui_cli_format(&native_header_map);
         let permission_classifier = method == "POST"
             && path == "/v1/messages"
             && client_type == ClientType::ClaudeCode
             && has_billing
-            && runtime_transport::tui_cli_format(&native_header_map).is_some()
+            && tui_format.is_some()
             && original_session.is_some_and(|value| !value.starts_with(SERVER_SESSION_PREFIX))
             && native_session_candidate(
                 native_header_map.get_all("x-claude-code-session-id").iter(),
@@ -1964,10 +1966,11 @@ impl GatewayService {
                 &body_map,
             ).as_deref() == original_session
             && is_tui_permission_classifier(&body_map);
-        let native_agent_fork = tui_subagent
-            && has_billing
-            && runtime_transport::tui_cli_format(&native_header_map) == Some("claude_code")
-            && tui_tool_history::agent_receipt_question(&body_map);
+        let native_receipt = client_type == ClientType::ClaudeCode
+            && tui_format == Some("claude_code")
+            && runtime_transport::has_tui_native_format(&body_map, tui_format);
+        let native_agent_fork =
+            tui_subagent && native_receipt && tui_tool_history::agent_receipt_question(&body_map);
         let summary_request = if tui_subagent {
             super::agent_summary::messages_summary(&body_map)
         } else {
@@ -2074,9 +2077,6 @@ impl GatewayService {
                 Err(error) => return Err(error),
             }
         }
-        let native_receipt = client_type == ClientType::ClaudeCode
-            && has_billing
-            && runtime_transport::tui_cli_format(&native_header_map) == Some("claude_code");
         let ordinary_fork = client_type != ClientType::ClaudeCode && !has_billing;
         let fork_input = if (ordinary_fork || native_receipt && original_session.is_some())
             && let (Some(key), Some(token)) = (reconnect_key.as_ref(), api_token)
@@ -2830,6 +2830,7 @@ impl GatewayService {
                         status: StatusCode::CONFLICT,
                         code: "tool_recovery_unconfirmed",
                         message: "当前账号发送器未确认这轮的恢复凭据。请核对原会话、工具回执和请求参数，使用旧版账号后台时请更新后重试",
+                        detail: None,
                     },
                     error => error,
                 });
@@ -5467,16 +5468,7 @@ fn prepare_native_system_ignore(
 fn native_system_prompt_is_cli(body: &JsonValue, client_type: ClientType) -> bool {
     runtime_transport::has_tui_billing_marker(body)
         || (client_type == ClientType::ClaudeCode
-            && body.pointer("/system/0").is_some_and(|block| {
-                block["type"] == "text"
-                    && matches!(
-                        block["text"].as_str(),
-                        Some(
-                            CLAUDE_CODE_SYSTEM_PROMPT
-                                | "You are a Claude agent, built on Anthropic's Claude Agent SDK."
-                        )
-                    )
-            }))
+            && runtime_transport::tui_cli_system_identity(&body["system"]).is_some())
 }
 
 /// 将普通 Messages 顶层指令放入首条合适的用户消息，交给现有 V1 原生构造。
@@ -16664,7 +16656,7 @@ data: {"type":"message_delta","delta":{"safeguard_results":[{"type":"dangerous_t
     /// 固定标题和建议的转发兼容性由完整用途信号决定。@return 无。
     #[test]
     fn agy_warmup_shapes_tolerate_translated_transport_metadata() {
-        use super::{CLAUDE_CODE_SYSTEM_PROMPT, is_tui_prompt_suggestion, is_tui_session_title};
+        use super::{is_tui_prompt_suggestion, is_tui_session_title};
         use sha2::{Digest, Sha256};
 
         let title = "合成标题生成指令";

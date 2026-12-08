@@ -367,7 +367,11 @@ mod tui_quota_tests {
     use crate::model::account::TuiSystemPromptPolicy;
     use crate::model::api_token::{ApiToken, ApiTokenStatus};
     use crate::service::account_work::AccountWorkUpdate;
+    use crate::service::agent_summary::{
+        AGENT_SUMMARY_EXAMPLES, AGENT_SUMMARY_HEADER, messages_summary,
+    };
     use crate::service::request_session::claude_explicit_key;
+    use crate::service::rewriter::CLAUDE_CODE_SYSTEM_PROMPT;
     use crate::service::runtime_transport::tui_account_status;
     use crate::service::tui_backend::TUI_V2;
     #[cfg(unix)]
@@ -717,6 +721,288 @@ mod tui_quota_tests {
                 record["last_content"], payload["messages"][2]["content"],
                 "{scenario}"
             );
+        }
+    }
+
+    /// 用真实网关核对无 billing 的分流准入、首次拒绝原因与单次投递。@return 无。
+    #[tokio::test]
+    #[ignore = "由 tests/native_rate_limit_fixture.py --v2-receipt-race 提供回环 sender"]
+    async fn tui_completed_receipt_without_billing() {
+        assert_eq!(std::env::var("FLOWER_RATE_LIMIT_FIXTURE").unwrap(), "v2");
+        let client = Client::builder().no_proxy().build().unwrap();
+        let runtime = std::env::var("V3_RUNTIME_URL").unwrap();
+        let sdk = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
+        let group = r#"["tool_native_a","tool_native_b"]"#;
+        for (case, version, entry, identity, expected) in [
+            (
+                "cli",
+                "2.1.293",
+                "cli",
+                CLAUDE_CODE_SYSTEM_PROMPT,
+                StatusCode::OK,
+            ),
+            ("sdk", "2.1.293", "sdk-cli", sdk, StatusCode::OK),
+            ("vscode", "2.1.293", "claude-vscode", sdk, StatusCode::OK),
+            (
+                "spoofed",
+                "2.1.293",
+                "cli",
+                "合成非官方身份",
+                StatusCode::CONFLICT,
+            ),
+            (
+                "legacy",
+                "2.1.280",
+                "cli",
+                CLAUDE_CODE_SYSTEM_PROMPT,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "metadata-missing",
+                "2.1.293",
+                "cli",
+                sdk,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "metadata-invalid",
+                "2.1.293",
+                "cli",
+                sdk,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "session-conflict",
+                "2.1.293",
+                "cli",
+                sdk,
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let (service, _) = test_gateway_service_with_scheduling(
+                Arc::new(MemoryStore::new()),
+                "http://127.0.0.1:1".into(),
+                "http://127.0.0.1:1".into(),
+                true,
+            )
+            .await;
+            let (account, binding) = configure_v2(&service, 1, 10).await;
+            let pool = service.account_svc.tui_database();
+            let session = Uuid::new_v4().to_string();
+            let label = format!("receipt-native-{case}-{session}");
+            let token = ApiToken {
+                id: 123,
+                name: "合成令牌".into(),
+                token: "synthetic-secret".into(),
+                allowed_accounts: account.id.to_string(),
+                blocked_accounts: String::new(),
+                status: ApiTokenStatus::Active,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            };
+            sqlx::query("INSERT INTO tui_native_turns VALUES('parent',1,$1,$2,$3,$4,$5)")
+                .bind(token.id)
+                .bind(&session)
+                .bind(&binding)
+                .bind(TUI_V2_RECEIPT_VERSION)
+                .bind(group)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let mut user = json!({
+                "device_id": "A0".repeat(32),
+                "session_id": session,
+                "account_uuid": if case == "sdk" { Uuid::new_v4().to_string() } else { String::new() },
+            });
+            if case == "metadata-invalid" {
+                user["device_id"] = json!("合成畸形设备 ID");
+            }
+            let mut payload = json!({
+                "model": "claude-sonnet-4-6", "max_tokens": 128, "stream": false,
+                "system": [{"type":"text", "text":identity}],
+                "tools": [{"name":"Read", "input_schema":{"type":"object"}}],
+                "messages": [
+                    {"role":"user", "content":label},
+                    {"role":"assistant", "content":[
+                        {"type":"tool_use", "id":"tool_native_a", "name":"Read", "input":{}},
+                        {"type":"tool_use", "id":"tool_native_b", "name":"Read", "input":{}}
+                    ]},
+                    {"role":"user", "content":[
+                        {"type":"tool_result", "tool_use_id":"tool_native_a", "content":"合成结果甲"},
+                        {"type":"tool_result", "tool_use_id":"tool_native_b", "content":"合成结果乙"}
+                    ]}
+                ]
+            });
+            if case != "metadata-missing" {
+                payload["metadata"] = json!({"user_id": user.to_string()});
+            }
+            if matches!(case, "sdk" | "vscode") {
+                payload["system"][0]["cache_control"] = json!({"type":"ephemeral"});
+            }
+            if case == "vscode" {
+                // 这个模板也符合进度查询的形状，原生子代理仍需先走工具回执分支。
+                payload["messages"][2]["content"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"type":"text", "text":format!("{AGENT_SUMMARY_HEADER}{AGENT_SUMMARY_EXAMPLES}")}));
+                assert!(messages_summary(&payload).is_some());
+            }
+            let header_session = if case == "session-conflict" {
+                Uuid::new_v4().to_string()
+            } else {
+                session.clone()
+            };
+            let send = || async {
+                let mut request = Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header("content-type", "application/json")
+                    .header(
+                        "user-agent",
+                        format!("claude-cli/{version} (external, {entry})"),
+                    )
+                    .header("x-claude-code-session-id", &header_session);
+                if case == "vscode" {
+                    request = request.header("x-claude-code-agent-id", "synthetic-agent");
+                }
+                let response = service
+                    .handle_request(
+                        request.body(Body::from(payload.to_string())).unwrap(),
+                        Some(&token),
+                    )
+                    .await;
+                let status = response.status();
+                assert!(!response.headers().contains_key("x-v3-tui-prepare-detail"));
+                let request_id = response.headers()["x-cc2api-request-id"]
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                let body = to_bytes(response.into_body(), 8192).await.unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<Value>(&body).unwrap(),
+                    request_id,
+                )
+            };
+            let parent_tools = || {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT tools FROM tui_native_turns WHERE id='parent'",
+                )
+                .fetch_one(&pool)
+            };
+            let first = if expected == StatusCode::OK {
+                let (first, concurrent) = timeout(TestDuration::from_secs(10), async {
+                    tokio::join!(send(), async {
+                        client
+                            .get(format!("{runtime}/receipt-started/{label}"))
+                            .send()
+                            .await
+                            .unwrap()
+                            .error_for_status()
+                            .unwrap();
+                        // 独立分支已经发送，此时原回执应恢复为可认领状态。
+                        assert_eq!(parent_tools().await.unwrap(), group, "{case}");
+                        let duplicate = send();
+                        tokio::pin!(duplicate);
+                        assert!(futures_util::poll!(&mut duplicate).is_pending());
+                        client
+                            .post(format!("{runtime}/receipt-release/{label}"))
+                            .send()
+                            .await
+                            .unwrap()
+                            .error_for_status()
+                            .unwrap();
+                        duplicate.await
+                    })
+                })
+                .await
+                .unwrap_or_else(|error| panic!("{case}: 等待分流投递超时 {error}"));
+                let repeated = send().await;
+                for (status, body, _) in [concurrent, repeated] {
+                    assert_eq!(status, expected, "{case}: {body}");
+                    assert_eq!(body["id"], first.1["id"], "{case}");
+                }
+                first
+            } else {
+                send().await
+            };
+            assert_eq!(first.0, expected, "{case}: {}", first.1);
+            assert_eq!(parent_tools().await.unwrap(), group, "{case}");
+            let diagnostics = service.diagnostics_store().unwrap();
+            diagnostics.flush().await.unwrap();
+            let detail = diagnostics.detail(&first.2).await.unwrap();
+            let observed = detail
+                .request
+                .context
+                .unwrap()
+                .tui_tool_history_change_detail;
+            if expected == StatusCode::OK {
+                assert_eq!(observed.as_deref(), Some("actor_missing"), "{case}");
+            } else if expected == StatusCode::CONFLICT {
+                assert_eq!(
+                    first.1,
+                    json!({"type":"error", "error":{
+                        "type":"invalid_request_error", "code":"tool_history_changed",
+                        "message":"本次历史需要独立执行"
+                    }}),
+                    "{case}"
+                );
+                assert!(observed.is_none(), "{case}");
+            } else if expected == StatusCode::UNPROCESSABLE_ENTITY {
+                assert_eq!(first.1["error"]["code"], "invalid_native_request", "{case}");
+                assert!(observed.is_none(), "{case}");
+            }
+
+            let prepares: Vec<Value> = client
+                .get(format!("{runtime}/receipt-prepares"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let prepares: Vec<_> = prepares
+                .iter()
+                .filter(|event| event["label"] == label)
+                .collect();
+            let original: Vec<_> = prepares
+                .iter()
+                .map(|event| event["continuation_only"].as_bool().unwrap())
+                .collect();
+            let expected_prepares: &[bool] = match expected {
+                StatusCode::OK => &[true, false],
+                StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY => &[true],
+                _ => &[],
+            };
+            assert_eq!(original, expected_prepares, "{case}");
+            let submissions: Vec<Value> = client
+                .get(format!("{runtime}/observations"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let submissions: Vec<_> = submissions
+                .iter()
+                .filter(|event| event["label"] == label)
+                .collect();
+            assert_eq!(
+                submissions.len(),
+                usize::from(expected == StatusCode::OK),
+                "{case}"
+            );
+            if let [submitted] = submissions.as_slice() {
+                assert_eq!(submitted["handoff"], "new", "{case}");
+                assert_eq!(
+                    submitted["reservation"], prepares[1]["reservation"],
+                    "{case}"
+                );
+                assert_ne!(
+                    submitted["reservation"], prepares[0]["reservation"],
+                    "{case}"
+                );
+            }
         }
     }
 

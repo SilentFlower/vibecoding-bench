@@ -383,7 +383,10 @@ class AccountSource:
             _reply(writer, {**state, "error": "subagent_binding"})
             return
         except InputRejection as exc:
-            _reply(writer, {**state, "error": "input_rejected", "code": exc.code})
+            reply = {**state, "error": "input_rejected", "code": exc.code}
+            if exc.detail is not None:
+                reply["detail"] = exc.detail.value
+            _reply(writer, reply)
             return
         except ValueError:
             _reply(writer, {**state, "error": "unsupported_input"})

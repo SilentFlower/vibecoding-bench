@@ -503,6 +503,9 @@ pub struct DiagnosticContext {
     /// V2 私有预留的关联 ID，准备失败时也可以存在。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tui_reservation_id: Option<String>,
+    /// V2 首次工具历史分流时由私有准备通道确认的固定原因。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tui_tool_history_change_detail: Option<String>,
     /// 仅在同一 V2 尝试收到模型响应时记录的正文来源。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tui_body_source: Option<TuiBodySource>,

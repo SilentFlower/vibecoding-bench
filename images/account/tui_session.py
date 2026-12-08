@@ -45,6 +45,7 @@ from tui_direct import DirectModel, DirectRejected, STARTUP_READS, _cli_peer, _f
 from tui_reconnect import ReceiptCheckpoints, digest
 from tui_input_policy import (
     CONTEXT_BETA, NATIVE_PROVIDER_FIELDS, SYSTEM_CLEAR_AT_BETA, SYSTEM_EFFORT_BETA, InputRejection,
+    ToolHistoryChangeDetail,
     custom_tool_type, direct_model_options, legacy_custom_tool_lists, native_input, native_system_text,
 )
 from tui_messages import (
@@ -1861,7 +1862,7 @@ def _receipt_retry(body, reservation, previous, native_limit, *, cache_ttl=None,
             or _native_receipt_fallback(body, reservation, native_limit, cache_ttl=cache_ttl) == previous):
         return previous
     if history_fallback:
-        raise InputRejection("tool_history_changed")
+        raise InputRejection("tool_history_changed", detail=ToolHistoryChangeDetail.RECEIPT_MISMATCH)
     raise ValueError("已提交的工具结果或模型参数与重试不符")
 
 
@@ -2835,7 +2836,7 @@ class SessionDriver:
                     and reservation.get("receipt_generation") is None):
                 original_group = self.checkpoints.agent_tool(session_scope, receipt_prefix, receipt_ids, fork=True)
                 if self._rewritten_receipt(messages, receipt_prefix, original_group, input_format):
-                    raise InputRejection("tool_history_changed")
+                    raise InputRejection("tool_history_changed", detail=ToolHistoryChangeDetail.REWRITTEN_RECEIPT)
             if receipt_group is not None:
                 actor_key = receipt_group[0]
                 consumed = self.checkpoints.consumed_recovery(actor_key, receipt_group[2])
@@ -2856,7 +2857,7 @@ class SessionDriver:
                                 raise InputRejection("recovery_used")
                             # 已中断的生成保留原回执消费记录，独立历史须由网关另取分支认领。
                             if not history_branch:
-                                raise InputRejection("tool_history_changed")
+                                raise InputRejection("tool_history_changed", detail=ToolHistoryChangeDetail.INTERRUPTED_RECEIPT)
         if returned and fork_allowed and not side_query and receipt_group is None and install_revision is None:
             # 有后续工具调用的分支沿当前回执所证明的历史定位自己的账号工作区。
             for index in range(offered - 1, 0, -1):
@@ -2973,7 +2974,10 @@ class SessionDriver:
                 if actor is None:
                     checkpoint = self.checkpoints.find(actor_key)
                     if checkpoint is None:
-                        raise InputRejection("tool_history_changed" if can_import else "unrecoverable_tool")
+                        raise InputRejection(
+                            "tool_history_changed" if can_import else "unrecoverable_tool",
+                            detail=ToolHistoryChangeDetail.ACTOR_MISSING,
+                        )
                 else:
                     # 从找到原进程到拿到回执认领始终保留引用，避免同一时刻被容量回收。
                     actor.changed.acquire()
@@ -2996,22 +3000,28 @@ class SessionDriver:
                     ):
                         if can_import:
                             # 原样重试及原生降额回退已在上方合流，其余独立输入由完整历史路径承接。
-                            raise InputRejection("tool_history_changed")
+                            raise InputRejection("tool_history_changed", detail=ToolHistoryChangeDetail.ACTOR_DEAD_OR_CLAIMED)
                         raise ValueError("原会话未准备接收该工具结果")
                     try:
                         answers = tool_receipts(messages, actor.history, actor.expected, input_format=input_format,
                                                 prefix_digest=receipt_prefix)
                     except ValueError:
                         if can_import:
-                            raise InputRejection("tool_history_changed") from None
+                            raise InputRejection("tool_history_changed", detail=ToolHistoryChangeDetail.RECEIPT_MISMATCH) from None
                         raise
                     if actor.cold_history is not None and actor.cold_history.native_cc and not is_native:
-                        raise InputRejection("tool_history_changed" if can_import else "unsupported_parameter")
+                        raise InputRejection(
+                            "tool_history_changed" if can_import else "unsupported_parameter",
+                            detail=ToolHistoryChangeDetail.NATIVE_MODE_MISMATCH,
+                        )
                     if actor.cold_history is not None and not actor.cold_history.native_cc:
                         # 继续使用原进程的生效设置，校验通过后才把回执交给等待工具。
                         plan = actor.cold_history.receipt_plan(body, direct_options=direct_options)
                         if not native_body_policy or plan is None:
-                            raise InputRejection("tool_history_changed" if can_import else "unsupported_parameter")
+                            raise InputRejection(
+                                "tool_history_changed" if can_import else "unsupported_parameter",
+                                detail=ToolHistoryChangeDetail.RECEIPT_PLAN_MISMATCH,
+                            )
                         requires_recovery = any(tool_result_has_images(answer) or tool_result_is_empty(answer)
                                                 for answer in answers.values())
                         # 文本数组和外层断点仅在整轮可恢复时切换。签名缺少来源时仍交回活跃进程。
@@ -3026,7 +3036,10 @@ class SessionDriver:
                             retire_for_recovery = actor
                     if retire_for_recovery is None:
                         if direct_options and actor.cold_history is None:
-                            raise InputRejection("tool_history_changed" if can_import else "unsupported_parameter")
+                            raise InputRejection(
+                                "tool_history_changed" if can_import else "unsupported_parameter",
+                                detail=ToolHistoryChangeDetail.MISSING_COLD_HISTORY,
+                            )
                         handle = _Reserved(actor, "continuation", history, answers, body, stream, frozen, reservation,
                                            active_request, input_observation=input_observation,
                                            direct_options=direct_options)
@@ -3047,7 +3060,7 @@ class SessionDriver:
                                             prefix_digest=receipt_prefix)
                 except ValueError:
                     if can_import and prior_request is None:
-                        raise InputRejection("tool_history_changed") from None
+                        raise InputRejection("tool_history_changed", detail=ToolHistoryChangeDetail.RECEIPT_MISMATCH) from None
                     raise
                 if native_checkpoint is None and prior_request is not None:
                     native_limit = self.checkpoints.interrupted_tool_limit(actor_key, revision)
@@ -3061,7 +3074,10 @@ class SessionDriver:
             signed_tool_models = boundary.pop("signed_tool_models", {})
             cold = ColdHistory.from_receipt_boundary(body, boundary, direct_options=direct_options)
             if cold is None:
-                raise InputRejection("tool_history_changed" if can_import else "unsupported_parameter")
+                raise InputRejection(
+                    "tool_history_changed" if can_import else "unsupported_parameter",
+                    detail=ToolHistoryChangeDetail.RECEIPT_BOUNDARY_MISMATCH,
+                )
             request = (_receipt_retry(body, reservation, prior_request, None, cache_ttl=cold.cache_ttl,
                                       history_fallback=can_import)
                        if prior_request is not None else _receipt_request(body, reservation, cache_ttl=cold.cache_ttl))

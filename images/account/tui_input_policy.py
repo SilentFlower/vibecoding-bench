@@ -2,6 +2,7 @@
 
 import json
 import re
+from enum import StrEnum
 
 from tui_cache_policy import ephemeral_marker
 
@@ -40,13 +41,28 @@ SYSTEM_CLEAR_AT_BETA = "mid-conversation-system-clear-at-2026-08-21"
 SYSTEM_EFFORT_BETA = "mid-conversation-output-config-2026-07-01"
 
 
-class InputRejection(ValueError):
-    """携带固定公开错误码的入站拒绝，私有准备协议只转交登记码。"""
+class ToolHistoryChangeDetail(StrEnum):
+    """私有准备协议允许记录的工具历史分流原因。"""
 
-    def __init__(self, code):
-        """记录拒绝类型。@param code 固定错误码。@return 无。"""
+    REWRITTEN_RECEIPT = "rewritten_receipt"
+    INTERRUPTED_RECEIPT = "interrupted_receipt"
+    ACTOR_MISSING = "actor_missing"
+    ACTOR_DEAD_OR_CLAIMED = "actor_dead_or_claimed"
+    RECEIPT_MISMATCH = "receipt_mismatch"
+    NATIVE_MODE_MISMATCH = "native_mode_mismatch"
+    RECEIPT_PLAN_MISMATCH = "receipt_plan_mismatch"
+    MISSING_COLD_HISTORY = "missing_cold_history"
+    RECEIPT_BOUNDARY_MISMATCH = "receipt_boundary_mismatch"
+
+
+class InputRejection(ValueError):
+    """携带固定公开错误码及可选私有分流原因的入站拒绝。"""
+
+    def __init__(self, code, *, detail: ToolHistoryChangeDetail | None = None):
+        """记录拒绝类型。@param code 固定错误码。@param detail 固定分流原因。@return 无。"""
         super().__init__(code)
         self.code = code
+        self.detail = detail if code == "tool_history_changed" and isinstance(detail, ToolHistoryChangeDetail) else None
 
 
 def direct_model_options(body, *, native=False):

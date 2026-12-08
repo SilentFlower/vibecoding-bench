@@ -41,7 +41,7 @@ use crate::service::runtime_transport::{
     TUI_SSE_PROJECTION_HEADER, TUI_SSE_PROJECTION_V1, TUI_UPSTREAM_SESSION, TUI_V2_STATUS_PROTOCOL,
     TransportBinding, TuiBodyPolicy, TuiOAuthFile, now_ms, request_budget, tui_delegates_json,
     tui_input_rejection, tui_model_headers, tui_projection_marker, tui_session_uuid,
-    tui_status_cli_version, valid_tui_account_token,
+    tui_status_cli_version, tui_tool_history_detail, valid_tui_account_token,
 };
 use crate::service::runtime_transport::{
     TUI_BODY_SOURCE, TUI_CAPTURE, TUI_CLI_INPUT_GUARD, TUI_CLI_PREFERENCE, TUI_CLI_SUBMISSION,
@@ -1029,10 +1029,19 @@ impl TuiSender {
                 return Err(unavailable());
             }
             if reply["error"] == "input_rejected" {
-                return Err(reply["code"]
+                let mut error = reply["code"]
                     .as_str()
                     .and_then(tui_input_rejection)
-                    .unwrap_or_else(unavailable));
+                    .unwrap_or_else(unavailable);
+                if let AppError::TuiInput {
+                    code: "tool_history_changed",
+                    detail,
+                    ..
+                } = &mut error
+                {
+                    *detail = reply["detail"].as_str().and_then(tui_tool_history_detail);
+                }
+                return Err(error);
             }
             if reply["error"] == "unsupported_input" {
                 return Err(AppError::TuiInputUnsupported);
@@ -2553,21 +2562,50 @@ mod tests {
     #[tokio::test]
     async fn input_policy_rejection_preserves_status_without_submitting() {
         let source = Source::new();
-        for (reason, status) in [
-            ("invalid_context_management", Some(StatusCode::BAD_REQUEST)),
+        for (reason, status, detail, expected_detail) in [
+            (
+                "tool_history_changed",
+                Some(StatusCode::CONFLICT),
+                Some("interrupted_receipt"),
+                Some("interrupted_receipt"),
+            ),
+            (
+                "tool_history_changed",
+                Some(StatusCode::CONFLICT),
+                Some("synthetic-unknown-detail"),
+                None,
+            ),
+            (
+                "tool_history_changed",
+                Some(StatusCode::CONFLICT),
+                None,
+                None,
+            ),
+            (
+                "invalid_context_management",
+                Some(StatusCode::BAD_REQUEST),
+                Some("interrupted_receipt"),
+                None,
+            ),
             (
                 "unsupported_parameter",
                 Some(StatusCode::UNPROCESSABLE_ENTITY),
+                None,
+                None,
             ),
             (
                 "direct_required_tool_unsupported",
                 Some(StatusCode::UNPROCESSABLE_ENTITY),
+                None,
+                None,
             ),
             (
                 "direct_serial_tools_unsupported",
                 Some(StatusCode::UNPROCESSABLE_ENTITY),
+                None,
+                None,
             ),
-            ("untrusted", None),
+            ("untrusted", None, None, None),
         ] {
             let id = source.identity();
             let (prepared, ()) = tokio::join!(source.prepare(&id, b"{}"), async {
@@ -2575,11 +2613,22 @@ mod tests {
                 socket.read_exact(&mut [0; 2]).await.unwrap();
                 reply["error"] = json!("input_rejected");
                 reply["code"] = json!(reason);
+                if let Some(detail) = detail {
+                    reply["detail"] = json!(detail);
+                }
                 write_json(&mut socket, &reply).await.unwrap();
             });
             match (prepared, status) {
-                (Err(AppError::TuiInput { code, status, .. }), Some(expected)) => {
-                    assert_eq!((code, status), (reason, expected));
+                (
+                    Err(AppError::TuiInput {
+                        code,
+                        status,
+                        detail,
+                        ..
+                    }),
+                    Some(expected),
+                ) => {
+                    assert_eq!((code, status, detail), (reason, expected, expected_detail));
                 }
                 (Ok(response), None) => assert_stage(response, TUI_PREPARE_EXCHANGE),
                 _ => panic!("准备错误映射不符"),

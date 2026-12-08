@@ -90,6 +90,7 @@ class TuiQuotaHandler(RateLimitHandler):
     offline_senders = set()
     receipt_started = {}
     receipt_release = {}
+    receipt_prepares = []
     lock = threading.Lock()
 
     def endpoint(self, environment, revision):
@@ -105,6 +106,10 @@ class TuiQuotaHandler(RateLimitHandler):
             with self.lock:
                 started = self.receipt_started.setdefault(label, threading.Event())
             self.reply(200 if started.wait(15) else 504, {})
+        elif self.path == '/receipt-prepares':
+            with self.lock:
+                prepared = list(self.receipt_prepares)
+            self.reply(200, prepared)
         elif self.path.startswith('/internal/v3/transport/'):
             account = int(self.path.rsplit('/', 1)[1].split('?')[0])
             environment = f'{account:032x}'
@@ -175,6 +180,20 @@ class TuiQuotaHandler(RateLimitHandler):
         if action == 'prepare':
             body = json.loads(self.rfile.read(int(self.headers['content-length'])))
             label = body['messages'][0]['content']
+            if label.startswith('receipt-native-'):
+                original = identity['continuation_only']
+                with self.lock:
+                    self.receipt_prepares.append({'label': label, 'continuation_only': original,
+                                                 'reservation': reservation})
+                if original:
+                    if label.startswith(('receipt-native-legacy-', 'receipt-native-metadata-')):
+                        self.reply(422, {}, {'x-v3-tui-prepare-reason': 'invalid_native_request'})
+                    else:
+                        detail = ('synthetic-unknown-detail' if label.startswith('receipt-native-spoofed-')
+                                  else 'actor_missing')
+                        self.reply(409, {}, {'x-v3-tui-prepare-reason': 'tool_history_changed',
+                                             'x-v3-tui-prepare-detail': detail})
+                    return
             if label.startswith('prepare-limited-'):
                 self.reply(429, {})
                 return
@@ -230,7 +249,8 @@ class TuiQuotaHandler(RateLimitHandler):
                               last_content=body['messages'][-1]['content'])
             self.records.append(record)
             release = None
-            if label.startswith('receipt-race-active-') and handoff == 'continuation':
+            if (label.startswith('receipt-race-active-') and handoff == 'continuation'
+                    or label.startswith(('receipt-native-cli-', 'receipt-native-sdk-', 'receipt-native-vscode-'))):
                 release = self.receipt_release.setdefault(label, threading.Event())
                 self.receipt_started.setdefault(label, threading.Event()).set()
         if release is not None and not release.wait(15):
@@ -280,7 +300,7 @@ def main():
         if args.v2_binding:
             test = 'tui_binding_advances_before_model_requests'
         if args.v2_receipt_race:
-            test = 'tui_completed_receipt_race'
+            test = 'tui_completed_receipt_'
         with tempfile.TemporaryDirectory(prefix='v2-binding-gate-') as directory:
             if args.v2_binding:
                 server.gate = directory

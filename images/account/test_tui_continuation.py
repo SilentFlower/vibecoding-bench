@@ -11,7 +11,7 @@ import unittest
 import test_tui_session
 from tui_cold_history import ColdHistory
 from tui_messages import ModelResponseError, WireStep, encode, history_digest, receipt_snapshot
-from tui_input_policy import InputRejection
+from tui_input_policy import InputRejection, ToolHistoryChangeDetail
 from tui_reconnect import ReceiptCheckpoints
 from tui_session import _receipt_request, _receipt_retry
 
@@ -66,8 +66,9 @@ class ContinuationTests(unittest.TestCase):
                     driver.prepare(continuation, encode({**receipt, "tool_choice": {"type": "tool", "name": "web_fetch"}}))
                 changed = deepcopy(receipt)
                 changed["messages"][2]["content"][2]["source"]["data"] = "JVBERi0x"
-                with self.assertRaisesRegex(InputRejection, "tool_history_changed"):
+                with self.assertRaisesRegex(InputRejection, "tool_history_changed") as independent:
                     driver.prepare(continuation, encode(changed))
+                self.assertIs(independent.exception.detail, ToolHistoryChangeDetail.RECEIPT_MISMATCH)
                 with closing(driver.prepare(continuation, encode(receipt))) as returned:
                     self.assertEqual(returned.kind, "recovered" if cold else "continuation")
                     self.assertEqual(returned.actor.receipt_revision, revision)
@@ -119,6 +120,7 @@ class ContinuationTests(unittest.TestCase):
             with self.assertRaises(InputRejection) as independent:
                 driver.prepare(continuation, encode(compressed))
             self.assertEqual(independent.exception.code, "tool_history_changed")
+            self.assertIs(independent.exception.detail, ToolHistoryChangeDetail.REWRITTEN_RECEIPT)
 
             wrong = deepcopy(compressed)
             wrong["messages"][1]["content"][0]["input"]["file_path"] = "other.png"
@@ -140,6 +142,21 @@ class ContinuationTests(unittest.TestCase):
             with closing(driver.prepare(continuation, encode(follow))) as handle:
                 self.assertIs(handle.actor, new)
                 self.assertEqual(handle.answers, {next_call["id"]: result})
+
+    def test_interrupted_receipt_reports_its_own_history_change(self):
+        """已提交的恢复中断后，原轮拒绝保留回执消费原因。@return 无。"""
+        fixture = test_tui_session.SessionTests()
+        with closing(fixture._driver(2)) as driver:
+            identity, actor, original, _ = self._compacted_receipts(driver)
+            continuation = {**identity, "continuation_only": True}
+            key, revision = actor.identity, actor.receipt_revision
+            request = _receipt_request(original, continuation)
+            attempt = "synthetic-interrupted-attempt"
+            self.assertTrue(driver.checkpoints.submit(key, revision, request, True, attempt_id=attempt))
+            self.assertTrue(driver.checkpoints.finish_recovery(key, revision, attempt, request))
+            with self.assertRaisesRegex(InputRejection, "^tool_history_changed$") as rejected:
+                driver.prepare(continuation, encode(original))
+            self.assertIs(rejected.exception.detail, ToolHistoryChangeDetail.INTERRUPTED_RECEIPT)
 
     def test_install_handoff_keeps_compacted_receipts_available_after_cancel(self):
         """换代使用原修订导入压缩历史，取消和未投递失败后可接回。@return 无。"""
@@ -267,25 +284,59 @@ class ContinuationTests(unittest.TestCase):
     def test_new_declarations_keep_independent_history_available(self):
         """原组的根设置变化后，合法新声明交由既有完整历史分支承接。@return 无。"""
         fixture = test_tui_session.SessionTests()
-        with closing(fixture._driver(2)) as driver:
-            driver.managed_oauth = driver.direct_mode = True
-            identity = {**fixture._identity("new-declarations"), "native_cold_history": True,
-                        "receipt_fork_session_protocol": True}
-            body = {**fixture._body(), "tools": [{"name": "Read", "input_schema": {"type": "object"}}]}
-            call = {"type": "tool_use", "id": "owned", "name": "Read", "input": {}}
-            actor = fixture._offered(driver.prepare(identity, encode(body)), call)
-            follow = {**body, "tools": [*body["tools"], {"name": "NewTool", "input_schema": {"type": "object"}}],
-                      "messages": [*body["messages"], {"role": "assistant", "content": [call]},
-                                   {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "owned",
-                                                                  "content": "合成结果"},
-                                                                 {"type": "text", "text": "请使用新增工具继续。"}]}]}
-            with self.assertRaises(InputRejection) as independent:
-                driver.prepare({**identity, "continuation_only": True}, encode(follow))
-            self.assertEqual(independent.exception.code, "tool_history_changed")
-            with closing(driver.prepare(identity, encode(follow))) as handle:
-                self.assertIsNot(handle.actor, actor)
-                self.assertEqual(handle.kind, "new")
-                self.assertEqual(handle.direct_options["messages"][-1]["content"], follow["messages"][-1]["content"])
+        for cold, detail in ((False, ToolHistoryChangeDetail.RECEIPT_PLAN_MISMATCH),
+                             (True, ToolHistoryChangeDetail.RECEIPT_BOUNDARY_MISMATCH)):
+            with self.subTest(cold=cold), closing(fixture._driver(2)) as driver:
+                driver.managed_oauth = driver.direct_mode = True
+                identity = {**fixture._identity("new-declarations"), "native_cold_history": True,
+                            "receipt_fork_session_protocol": True}
+                body = {**fixture._body(), "tools": [{"name": "Read", "input_schema": {"type": "object"}}]}
+                call = {"type": "tool_use", "id": "owned", "name": "Read", "input": {}}
+                actor = fixture._offered(driver.prepare(identity, encode(body)), call)
+                if cold:
+                    with actor.changed:
+                        self.assertTrue(actor._retire_waiting_receipt())
+                    driver._retire(actor)
+                follow = json.loads(fixture._returning(body, [call], call["id"]))
+                follow["tools"].append({"name": "NewTool", "input_schema": {"type": "object"}})
+                follow["messages"][-1]["content"].append({"type": "text", "text": "请使用新增工具继续。"})
+                with self.assertRaisesRegex(InputRejection, "^tool_history_changed$") as independent:
+                    driver.prepare({**identity, "continuation_only": True}, encode(follow))
+                self.assertIs(independent.exception.detail, detail)
+                with closing(driver.prepare(identity, encode(follow))) as handle:
+                    self.assertIsNot(handle.actor, actor)
+                    self.assertEqual(handle.kind, "new")
+                    self.assertEqual(handle.direct_options["messages"][-1]["content"], follow["messages"][-1]["content"])
+
+    def test_origin_process_history_change_reports_missing_or_incompatible_state(self):
+        """同一真实准备入口区分进程缺失、旧进程无历史和原生模式差异。@return 无。"""
+        fixture = test_tui_session.SessionTests()
+        session = "410ebf12-e3f7-4f2f-8641-6ecba5db26ee"
+        identity = {**fixture._identity(session), "input_format": "claude_code", "native_cold_history": True,
+                    "receipt_fork_session_protocol": True}
+        body = {**fixture._body(), "tools": [{"name": "Read", "input_schema": {"type": "object"}}]}
+        call = {"type": "tool_use", "id": "owned", "name": "Read", "input": {}}
+        follow = json.loads(fixture._returning(body, [call], call["id"]))
+        follow["top_p"] = 0.5
+        for detail in (ToolHistoryChangeDetail.ACTOR_MISSING, ToolHistoryChangeDetail.MISSING_COLD_HISTORY,
+                       ToolHistoryChangeDetail.NATIVE_MODE_MISMATCH):
+            with self.subTest(detail=detail), closing(fixture._driver()) as driver:
+                driver.managed_oauth = driver.direct_mode = True
+                if detail is ToolHistoryChangeDetail.MISSING_COLD_HISTORY:
+                    actor = fixture._offered(driver.prepare(identity, encode(body)), call)
+                    actor.cold_history = None
+                elif detail is ToolHistoryChangeDetail.NATIVE_MODE_MISMATCH:
+                    native = {**body, "system": [{"type": "text", "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."}],
+                              "metadata": {"user_id": json.dumps({"session_id": session, "account_uuid": "", "device_id": "a" * 64})}}
+                    fixture._offered(driver.prepare(identity, encode(native)), call)
+                continuation = {**identity, "continuation_only": True}
+                with self.assertRaisesRegex(InputRejection, "^tool_history_changed$") as rejected:
+                    driver.prepare(continuation, encode(follow))
+                self.assertIs(rejected.exception.detail, detail)
+                if detail is ToolHistoryChangeDetail.ACTOR_MISSING:
+                    with self.assertRaisesRegex(InputRejection, "^unrecoverable_tool$") as ordinary:
+                        driver.prepare({**continuation, "receipt_fork_session_protocol": False}, encode(follow))
+                    self.assertIsNone(ordinary.exception.detail)
 
     def test_large_callback_reassembles_independent_replies(self):
         """大历史和并行图像回执完整分段，原回调各自只领取一次。@return 无。"""
@@ -328,6 +379,7 @@ class ContinuationTests(unittest.TestCase):
                 with self.assertRaises(InputRejection) as independent:
                     driver.prepare(continuation, encode(changed))
                 self.assertEqual(independent.exception.code, "tool_history_changed")
+                self.assertIs(independent.exception.detail, ToolHistoryChangeDetail.ACTOR_DEAD_OR_CLAIMED)
                 next_tool = {**call, "id": "next_read"}
                 branch = fixture._offered(driver.prepare(identity, encode(changed)), next_tool)
                 self.assertNotEqual(branch.identity, handle.actor.identity)
@@ -356,6 +408,10 @@ class ContinuationTests(unittest.TestCase):
         original = _receipt_request(body, identity)
         fallback = {**body, "stream": False, "max_tokens": 64000}
         self.assertEqual(_receipt_retry(fallback, identity, original, 128000, history_fallback=True), original)
+        changed = {**fallback, "temperature": 0.4}
+        with self.assertRaisesRegex(InputRejection, "^tool_history_changed$") as rejected:
+            _receipt_retry(changed, identity, original, 128000, history_fallback=True)
+        self.assertIs(rejected.exception.detail, ToolHistoryChangeDetail.RECEIPT_MISMATCH)
 
     def test_first_failure_keeps_submission_stage(self):
         """许可前与许可后保持实际提交事实，诊断仅保存首错类别。@return 无。"""

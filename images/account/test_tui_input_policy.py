@@ -3,7 +3,7 @@
 import json
 import unittest
 
-from tui_input_policy import InputRejection, direct_model_options
+from tui_input_policy import InputRejection, direct_model_options, native_input
 from tui_messages import MessageInputObservation, input_message
 
 
@@ -44,6 +44,19 @@ class InputPolicyTests(unittest.TestCase):
                     f"x-anthropic-billing-header: cc_version={version}.abc; cc_entrypoint=cli;"}]}
             parsed, _, _ = input_message(json.dumps(body).encode(), native="claude_code")
             self.assertEqual(parsed["system"], body["system"])
+
+    def test_no_billing_identity_requires_a_supported_cli_and_native_metadata(self):
+        """官方首段可含缓存标记，代理身份与 CLI 共享无 billing 的原生条件。@return 无。"""
+        sdk = {**self.native, "system": [{"type": "text", "cache_control": {"type": "ephemeral"},
+                "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."}]}
+        self.assertTrue(native_input(self.native, "claude_code"))
+        self.assertTrue(native_input(sdk, "claude_code"))
+        self.assertFalse(native_input({**sdk, "system": [{"type": "text", "text": "合成非官方身份"}]}, "claude_code"))
+        for body, cli in ((sdk, "claude_code_280"), ({**sdk, "metadata": {}}, "claude_code"),
+                          ({**sdk, "metadata": {"user_id": "{"}}, "claude_code")):
+            with self.subTest(cli=cli), self.assertRaisesRegex(InputRejection, "^invalid_native_request$") as rejected:
+                native_input(body, cli)
+            self.assertIsNone(rejected.exception.detail)
 
     def test_metadata_is_private_but_nested_tool_data_is_business(self):
         """剥除普通 API 的顶层 metadata 并核对原会话；同名工具参数原样保留。@return 无。"""
