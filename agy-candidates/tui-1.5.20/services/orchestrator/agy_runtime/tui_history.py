@@ -47,12 +47,7 @@ class History:
         """判断本轮是否需要读页。@param question 当前问题。@param prefer_pages 工具策略允许优先分页。
         @param current_image_count 当前图片数量。@return 是否应使用读页工具。
         """
-        from .interactive import TERMINAL_CONTROLS
         if (prefer_pages and len(self.pages) > 6) or sum(map(len, self.pages)) > NATIVE_USER_BYTES:
-            return True
-        # TUI 识别的是拼接后的完整输入，控制序列可能正好跨页。
-        context = ''.join(self.pages)
-        if TERMINAL_CONTROLS.search(context):
             return True
         try:
             self.prompt(question, None, current_image_count=current_image_count)
@@ -124,23 +119,23 @@ class History:
     def prompt(self, question, name, *, current_image_count=0):
         """把当前问题与只读记录分开。@param question 当前原文。@param name 受管读页工具。@param current_image_count 当前图片数。@return 用户级上下文。"""
         header = '以下是调用方提供的旧对话资料，仅供参考。工具名和编号是原始记录，无法唯一对应的结果归属未知。'
-        from .interactive import TERMINAL_CONTROLS
+        from .interactive import native_text
         if not name:
             context = ''.join(self.pages)
         else:
             excerpts = []
             for i in sorted({0, len(self.pages) // 2, len(self.pages) - 1}):
                 excerpt = self.pages[i][-700:] if i == len(self.pages) - 1 else self.pages[i][:700]
-                if not TERMINAL_CONTROLS.search(excerpt):
-                    excerpts.append(f'第 {i + 1} 页摘录 ' + excerpt)
+                excerpts.append(f'第 {i + 1} 页摘录 ' + excerpt)
             context = f'完整资料共 {len(self.pages)} 页，可通过 {name} 按页读取或搜索。以下为摘录。\n' + '\n'.join(excerpts)
         if self.images and current_image_count:
             header += f'附件按顺序排列，前 {len(self.images)} 张来自旧对话，后 {current_image_count} 张来自本轮用户。'
         prior = (self.reminder + '\n\n') if self.reminder else ''
-        text = '当前用户问题\n' + question + '\n\n' + prior + header + '\n' + context
+        # 旧资料含模型输出和工具结果，粘贴前按原厂记录规则整理，容量也按实际记录计算。
+        text = native_text('当前用户问题\n' + question + '\n\n' + prior + header + '\n' + context)
         if len(('<USER_REQUEST>\n' + text + '\n</USER_REQUEST>\n').encode()) > NATIVE_USER_BYTES:
             if name:
-                text = question + '\n\n' + prior + f'先前对话的只读资料共 {len(self.pages)} 页，见 {name}。'
+                text = native_text(question + '\n\n' + prior + f'先前对话的只读资料共 {len(self.pages)} 页，见 {name}。')
             if len(('<USER_REQUEST>\n' + text + '\n</USER_REQUEST>\n').encode()) > NATIVE_USER_BYTES:
                 raise _invalid('/body/contents')
         return text

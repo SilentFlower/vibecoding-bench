@@ -2821,6 +2821,73 @@ def verify_auto_compact(request, wait_idle, request_ids):
                              'oversized_accepted': True, 'session_preserved': True, 'conflicts': 0}}
 
 
+def verify_terminal_text(request, wait_idle):
+    """核对正文按原厂粘贴规则整理后逐字投递：压缩输出的颜色码、制表符、单独回车、首尾空白和零宽字符不再拒绝或卡住，
+    原始历史续轮沿同一热进程核对通过，整理后为空的问题仍拒绝。
+    @param request 网关入口。@param wait_idle 原生收口。@return 脱敏结果。
+    """
+    def processes():
+        """列出交互原厂进程。@return PID 集合。"""
+        found = set()
+        for process in Path('/proc').iterdir():
+            try:
+                if process.name.isdecimal() and b'flower-agy-tui\0' in (process / 'cmdline').read_bytes():
+                    found.add(int(process.name))
+            except OSError:
+                continue
+        return found
+
+    def recorded():
+        """读取原生档案中最近一条用户输入。@return 原厂记录的正文。"""
+        rows = []
+        for path in Path('/native').rglob('transcript_full.jsonl'):
+            for line in path.read_bytes().splitlines():
+                row = json.loads(line)
+                if row.get('type') == 'USER_INPUT':
+                    rows.append((row['created_at'], row['step_index'], row['content']))
+        return max(rows)[2].split('\n</USER_REQUEST>\n')[0].removeprefix('<USER_REQUEST>\n')
+
+    def sessions():
+        """读取本会话的原生会话编号。@return 原生会话集合。"""
+        return {json.loads(item.read_bytes()).get('session') for item in Path('/native/agy-tui-sessions').glob('*/*/session.json')}
+
+    path, sid = '/v1/messages', str(uuid.uuid4())
+    # Claude Code 压缩后把带灰色样式的命令输出与新问题合并为同一用户轮；其余字符覆盖原厂会改写的各类输入。
+    # 粘贴结束序列后跟 /quit 和回车：若原样写入终端会提前结束粘贴并退出原厂进程。
+    # U+1FAE9、U+1FABE 是 Unicode 16.0 新增的 emoji，镜像 Python 判为 Cn，原厂按 Unicode 17.0 保留；非字符与未分配码位丢弃。
+    first = ('  This session is being continued from a previous conversation.\n'
+             '<local-command-stdout>\x1b[2mCompacted (ctrl+o to see full summary)\x1b[22m</local-command-stdout>\n'
+             '看看进度 \U0001FAE9\U0001FABE\ufdd0\u0378\t\r\n代码:\tx = 1\r旧终端\x1b[201~\r/quit\r 家庭\U0001F468\u200d\U0001F469\u200d\U0001F467 e\u0301\n\n')
+    expected = ('This session is being continued from a previous conversation.\n'
+                '<local-command-stdout>Compacted (ctrl+o to see full summary)</local-command-stdout>\n'
+                '看看进度 \U0001FAE9\U0001FABE    \n代码:    x = 1\n旧终端\n/quit\n 家庭\U0001F468\U0001F469\U0001F467 e\u0301')
+    messages = [{'role': 'user', 'content': first}]
+    started = time.monotonic()
+    status, raw = request(path, {'model': MODEL, 'max_tokens': 256, 'messages': messages}, session_id=sid)
+    require(status == 200, '含控制字符的正文未完成。' + str(status) + ' ' + raw.decode()[:240])
+    first_seconds = time.monotonic() - started
+    require(recorded() == expected, '原生记录与原厂粘贴规则不符')
+    require(tui_current_input(tui_main_generations()[-1]['body']['request']).startswith(
+        '<USER_REQUEST>\n' + expected + '\n</USER_REQUEST>'), '原版实收正文与原厂粘贴规则不符')
+    pid, = processes()
+    session = sessions()
+    generations = len(tui_main_generations())
+    # 下一轮携带未经整理的原始历史，热进程沿原生档案逐字核对后接续，不分叉、不重导。
+    messages += [{'role': 'assistant', 'content': json.loads(raw)['content']}, {'role': 'user', 'content': '第二轮\t\n'}]
+    status, raw = request(path, {'model': MODEL, 'max_tokens': 256, 'messages': messages}, session_id=sid)
+    require(status == 200, '原始历史续轮失败。' + str(status) + ' ' + raw.decode()[:240])
+    require(recorded() == '第二轮' and processes() == {pid} and sessions() == session
+            and len(tui_main_generations()) == generations + 1, '原始历史续轮没有沿原热进程接续')
+    # 整理后为空的问题与空白问题相同，零模型调用拒绝。
+    messages += [{'role': 'assistant', 'content': json.loads(raw)['content']},
+                 {'role': 'user', 'content': '\x1b[2m\t\u200b\r\n'}]
+    status, raw = request(path, {'model': MODEL, 'max_tokens': 256, 'messages': messages}, session_id=sid)
+    require(status == 400 and b'AGY_INVALID_TERMINAL_TEXT' not in raw, '整理后为空的问题未按空问题拒绝')
+    require(len(tui_main_generations()) == generations + 1, '空问题产生了模型调用')
+    wait_idle()
+    return {'terminal_text': {'turns': 2, 'first_seconds': round(first_seconds, 1), 'unicode17_emoji_kept': True, 'same_process': True,
+                              'session_preserved': True, 'empty_rejected': True}}
+
 def tui_main_generations():
     """取原版主对话实收请求。@return 原生主调用列表。"""
     return [call for call in Upstream.calls if tui_current_input(call['body']['request'])]
@@ -3242,7 +3309,7 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
            *, shared_models=False, live_capacity=False, messages_search=False, continuation_modes=False,
            tool_receipts=False, system_reminder=False, reliability=False, candidate_runtime=False,
            system_reminder_rollback_source=None, text_timeout_recovery=False, tool_history_timeout_recovery=False,
-           tui_search=False, auto_compact=False):
+           tui_search=False, auto_compact=False, terminal_text=False):
     """执行真实公共业务。@param homoglyph 检验系统策略。@param capture_off 验证关闭采集。@param png 核对图片与工具历史。@param installed_adapter 使用镜像内适配器。@param kernel_selection 验证内核切换。@param tool_deadlines 验证跨首轮期限的工具链。@param parallel_tools 验证同名工具。
     @param candidate_runtime 使用候选镜像内置发送器及同批控制网关。
     @param system_reminder_rollback_source 隔离挂载的旧 AGY Python 模块。
@@ -3254,7 +3321,7 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
     Upstream.png_support=png
     Upstream.messages_search=messages_search or tui_search
     Upstream.system_reminder=system_reminder
-    native_v2_fixture = text_timeout_recovery or tool_history_timeout_recovery or tui_search or auto_compact
+    native_v2_fixture = text_timeout_recovery or tool_history_timeout_recovery or tui_search or auto_compact or terminal_text
     Upstream.native_v2_fixture = native_v2_fixture
     if messages_search:
         Upstream.model_mappings = {**Upstream.model_mappings, MESSAGES_LOW_MODEL: SHARED_MODELS['gemini-3.8-flash-low']}
@@ -3448,6 +3515,10 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
             return result
         if tui_search:
             result=verify_tui_search(request, wait_idle)
+            database.close()
+            return result
+        if terminal_text:
+            result = verify_terminal_text(request, wait_idle)
             database.close()
             return result
         if auto_compact:
@@ -3691,7 +3762,7 @@ def prepare_probe_kernels(root, folder, args, volumes, client, installed_adapter
         archive = prepare_registration(root, registration)
     with tarfile.open(archive, 'r:gz') as packed:
         packed.extractall(registration, filter='data')
-    v2 = args.text_timeout_recovery or args.tool_history_timeout_recovery or args.tui_search or args.auto_compact
+    v2 = args.text_timeout_recovery or args.tool_history_timeout_recovery or args.tui_search or args.auto_compact or args.terminal_text
     candidate = registration / REGISTRATION_KERNELS[int(v2)]
     fixtures = folder / 'fixtures'
     fixtures.mkdir()
@@ -3794,6 +3865,7 @@ def main():
     recovery.add_argument('--tool-history-timeout-recovery', action='store_true')
     recovery.add_argument('--tui-search', action='store_true')
     recovery.add_argument('--auto-compact', action='store_true')
+    recovery.add_argument('--terminal-text', action='store_true')
     parser.add_argument('--claude-code', type=Path)
     args=parser.parse_args()
     installed_adapter=args.installed_adapter or args.png or args.kernel_selection
@@ -3809,7 +3881,7 @@ def main():
             system_reminder_rollback_source=args.system_reminder_rollback_source,
             text_timeout_recovery=args.text_timeout_recovery,
             tool_history_timeout_recovery=args.tool_history_timeout_recovery,tui_search=args.tui_search,
-            auto_compact=args.auto_compact)
+            auto_compact=args.auto_compact, terminal_text=args.terminal_text)
         print(json.dumps(result, ensure_ascii=False))
         return
     require(bool(args.image),'需要明确的固定原版测试镜像')
@@ -3886,7 +3958,7 @@ def main():
                 ('--system-reminder', args.system_reminder),('--reliability',args.reliability),
                 ('--text-timeout-recovery', args.text_timeout_recovery),
                 ('--tool-history-timeout-recovery', args.tool_history_timeout_recovery),('--tui-search',args.tui_search),
-                ('--auto-compact', args.auto_compact)):
+                ('--auto-compact', args.auto_compact),('--terminal-text', args.terminal_text)):
             if enabled:probe.append(flag)
         account_image = candidate_images['account'] if candidate_images else args.image
         container=client.containers.run(account_image,probe,entrypoint=['python3'],detach=True,
@@ -3908,6 +3980,7 @@ def main():
         if args.tool_history_timeout_recovery:evidence=root/'.trellis/.runtime/agy-tool-history-timeout-recovery-private'
         if args.tui_search:evidence=root/'.trellis/.runtime/agy-tui-search-private'
         if args.auto_compact:evidence=root/'.trellis/.runtime/agy-auto-compact-private'
+        if args.terminal_text:evidence=root/'.trellis/.runtime/agy-terminal-text-private'
         if candidate_images:
             evidence = evidence.with_name(evidence.name + '-candidate')
         if evidence.exists():shutil.rmtree(evidence)

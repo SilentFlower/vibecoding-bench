@@ -28,7 +28,7 @@ from .gemini_contract import transport_body
 from .credentials import TOKEN_PATH, publish_access_document, read_private
 from .headless_search import PERMISSIONS, _fields, _only
 from .storage import private_dir
-from . import auto_compact, tui_history, tui_native_history
+from . import auto_compact, tui_history, tui_native_history, unicode17
 from .tui_caller_tools import CallerTools, _same_json, internal_tools_completed, is_internal_call, tool_definitions
 from .tui_rejections import STANDARD_FIELD
 from .tui_caller_stdio import SERVER
@@ -54,8 +54,11 @@ TERMINAL_STOP_SECONDS = 2
 LIVE_TEXT_POLL_SECONDS = .05
 # Linux 原子打开同一 PTY 的从端，避免重新按路径定位终端。
 TIOCGPTPEER = 0x5441
-TERMINAL_CONTROLS = re.compile(r'[\x00-\x08\x0b-\x1f\x7f]')
 ANSI = re.compile(rb'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Za-z0-9])')
+TEXT_ESCAPES = re.compile(ANSI.pattern.decode())
+# 原厂编辑区丢弃控制、格式和私用字符；替换符与 Go 的无效字节标记相同，也被丢弃。
+# 这四类在镜像 Python 与原厂的 Unicode 17.0 中一致。未分配码位只按原厂版本判断，见 unicode17。
+PASTE_DROPPED = frozenset(('Cc', 'Cf', 'Co', 'Cs'))
 QUERIES = {
     b'\x1b[6n': b'\x1b[1;1R', b'\x1b[c': b'\x1b[?1;2c', b'\x1b[>c': b'\x1b[>0;10;0c',
     b'\x1b]11;?\x07': b'\x1b]11;rgb:0000/0000/0000\x07',
@@ -90,6 +93,17 @@ def plain_text(part):
 def combine_text(fragments):
     """合并纯文本并采用终端换行。@param fragments 相邻文本段。@return 合并后的文本。"""
     return ''.join(fragments).replace('\r\n', '\n')
+
+
+def native_text(text):
+    """按原厂 1.5.20 粘贴和提交的实测规则得出原生档案记录的用户正文。
+    @param text 合并后的纯文本。@return 不含终端控制字符、可原样粘贴并逐字核对的正文。
+    """
+    # 原厂把单独回车视为换行，转义序列整段不进入正文，制表符展开为四个空格，提交时去掉首尾空白。
+    # 先按同一规则得出正文再粘贴，粘贴内容不再含可提前结束粘贴或触发按键的字节。
+    text = TEXT_ESCAPES.sub('', text.replace('\r\n', '\n').replace('\r', '\n')).replace('\t', '    ')
+    return ''.join(char for char in text if char == '\n' or char != '\ufffd' and category(char) not in PASTE_DROPPED
+                   and not unicode17.unassigned(ord(char))).strip()
 
 
 def editor_prompt(prompt):
@@ -163,6 +177,9 @@ def text_turn(body, *, contents_offset=0, parts_offset=0, current_images=None):
                 raise InputError(unsupported, field=part_path)
             fragments.append(fragment)
         text = combine_text(fragments)
+        if role == 'user':
+            # 用户轮与原生档案按原厂实际记录的正文核对；模型轮是原生输出，不经过编辑区。
+            text = native_text(text)
         if not text.strip():
             if not (current_images and index == len(contents) - 1):
                 raise InputError(unsupported, field=location + '/parts')
@@ -172,9 +189,7 @@ def text_turn(body, *, contents_offset=0, parts_offset=0, current_images=None):
     labels = {str(i): item['displayName'] for i, item in enumerate(current_images or [], 1) if 'displayName' in item}
     if labels:
         # 标签随正文一同计入历史输入容量，磁盘路径始终由会话生成。
-        texts[-1] += '\n本轮附件名称（按序号）' + json.dumps(labels, ensure_ascii=False)
-    if TERMINAL_CONTROLS.search(texts[-1]):
-        raise InputError(unsupported, field=location + '/parts', diagnostic_code='agy_tui_terminal_text_unsupported')
+        texts[-1] = native_text(texts[-1] + '\n本轮附件名称（按序号）' + json.dumps(labels, ensure_ascii=False))
     return texts[-1], texts[:-1]
 
 

@@ -161,6 +161,23 @@ split = {'parts': [{'text': '甲', 'thought': False}, {'text': '乙\r'}, {'text'
 body = {'contents': [split], 'safetySettings': [], 'generationConfig': {
     'candidateCount': 1, 'responseMimeType': 'text/plain', 'stopSequences': []}}
 assert text_turn(body) == ('甲乙\n丙', [])
+from agy_runtime.interactive import native_text
+# 原厂 1.5.20 断网实测：颜色码整段及控制、格式、私用字符丢弃，单独回车换行，制表符为四个空格，组合符和空格类保留。
+assert native_text('  a\x1b[2mb\x1b[22mc|H\x1bI|d\re|x\ty|F\u200bG|\U0001F468\u200d\U0001F469|e\u0301|o\u00a0p|C\ufffdD\ue000\n\n') == \
+    'abc|HI|d\ne|x    y|FG|\U0001F468\U0001F469|e\u0301|o\u00a0p|CD'
+# 原厂按 Unicode 17.0 判定未分配：15.1 至 17.0 新增的字符保留，18.0 新增、未分配、非字符和私用字符丢弃。
+kept = 'x\U0001FAE9\U0001FABE\U0002EBF0a\u0897\U00033479|'
+assert native_text(kept + '\U0001FAFA\u0378\U00040000\ufdd0\U0010FFFF\U000F0000y') == kept + 'y'
+from agy_runtime import unicode17
+assert len(unicode17.RANGES) == 735 and sum(end - start + 1 for start, end in unicode17.RANGES) == 814730
+assert all(unicode17.unassigned(code) for code in [*range(0xFDD0, 0xFDF0), *(plane << 16 | 0xFFFE for plane in range(17)),
+                                                    *(plane << 16 | 0xFFFF for plane in range(17))])
+compact = '<local-command-stdout>\x1b[2mCompacted (ctrl+o to see full summary)\x1b[22m</local-command-stdout>'
+assert native_text(native_text(compact)) == native_text(compact)
+# 压缩输出与问题合并为同一用户轮。用户轮按原厂记录核对，模型轮是原生输出，保持原文。
+assert text_turn({'contents': [{'parts': [{'text': compact}, {'text': '\n看看进度\t'}]},
+                               {'role': 'model', 'parts': [{'text': '回复\t保留'}]}, {'parts': [{'text': '继续\n'}]}]}) == (
+    '继续', ['<local-command-stdout>Compacted (ctrl+o to see full summary)</local-command-stdout>\n看看进度', '回复\t保留'])
 for limit in (1, 65536):
     config = {**body['generationConfig'], 'maxOutputTokens': limit}
     assert text_turn({**body, 'generationConfig': config}) == ('甲乙\n丙', [])
@@ -990,7 +1007,8 @@ with tempfile.TemporaryDirectory() as folder:
     codes = run(submission(24, tool), submission(25, {'safetySettings': safety}),
         submission(26, {'contents': [row, row, {'parts': [{'inlineData': {'data': 'synthetic-inline'}}]}]}),
         submission(27, {'toolConfig': {'functionCallingConfig': {'mode': 'ANY'}}}),
-        submission(28, {'contents': [{'parts': [{'text': 'synthetic\x07prompt'}]}]}),
+        # 只剩原厂会丢弃的转义序列和控制字符时，等同空问题。
+        submission(28, {'contents': [{'parts': [{'text': '\x1b[2m\x07\t\u200b\r'}]}]}),
         submission(29, {'tools': [{'functionDeclarations': [{'name': 'not a standard tool'}]}]}),
         submission(30, {'systemInstruction': {'parts': [{'synthetic-unknown-key': 'synthetic-unknown-value'}]}}))
     assert codes[0].startswith('invalid_tool_schema:/body/tools/0/functionDeclarations/0/parameters/')
@@ -1006,7 +1024,7 @@ with tempfile.TemporaryDirectory() as folder:
         ('agy_tui_input_unsupported', '/body/safetySettings'),
         ('invalid_gemini_media', '/body/contents/2/parts/0/inlineData/mimeType'),
         ('unsupported_gemini_tool_mode', '/body/toolConfig/functionCallingConfig/mode'),
-        ('agy_tui_terminal_text_unsupported', '/body/contents/0/parts'),
+        ('agy_tui_input_unsupported', '/body/contents/0/parts'),
         ('invalid_tool_name', '/body/tools/0/functionDeclarations/0/name'),
         ('unsupported_gemini_field', '/body/systemInstruction/parts/0')]
     with patch.object(supervisor.tui_rejections, 'atomic_json', side_effect=OSError('synthetic write failure')):
@@ -2699,10 +2717,11 @@ else:
             self.assertEqual(artifact.REGISTRATION_SHA256, hashlib.sha256(target.read_bytes()).hexdigest())
             with tarfile.open(target, 'r:gz') as archive:
                 files = {item.name for item in archive.getmembers() if item.isfile()}
-            self.assertEqual(79, len(files))
+            self.assertEqual(80, len(files))
             self.assertIn(f'{artifact.REGISTRATION_KERNELS[1]}/agy_runtime/tui_native_history.py', files)
             self.assertIn(f'{artifact.REGISTRATION_KERNELS[1]}/agy_runtime/tui_stream.py', files)
             self.assertIn(f'{artifact.REGISTRATION_KERNELS[1]}/agy_runtime/auto_compact.py', files)
+            self.assertIn(f'{artifact.REGISTRATION_KERNELS[1]}/agy_runtime/unicode17.py', files)
             self.assertEqual({f'{identifier}/kernel.json' for identifier in artifact.REGISTRATION_KERNELS},
                 {name for name in files if name.endswith('/kernel.json')})
 

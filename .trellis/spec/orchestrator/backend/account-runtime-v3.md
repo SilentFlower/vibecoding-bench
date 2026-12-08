@@ -2793,7 +2793,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 正常。先验证同批签名发行并拉取或离线加载账号镜像，提取归档并核对 SHA-256，再向同一环境分别登记。若 GET 返回代次 `3` 和当前 `null`，排空后用下列正文选择 V2。
 
 ```json
-{"expected_generation":3,"expected_kernel":null,"kernel":"136fa84ddd9e0156e8feab9fcd7bd313913e42b25586114eafc44a28304618e3"}
+{"expected_generation":3,"expected_kernel":null,"kernel":"1fb64d43c57e493fd3368c8daa95dbcc6c84cadb18c57d04e5451a4d187ce3bf"}
 ```
 
 - 缺省。首启和原 1.5.9 环境重建会选择现批 V2。切换现役内核须提交当前代次和目标摘要。
@@ -2910,6 +2910,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 流式 Messages 可从同一步的 `step_payload` 字段 `20.7` 读取首个工具。候选核对原模型 ID、本轮调用方声明和完整 JSON 参数，并确认此前正文已交付。每步最多发送一次 `tool_start`，事件携带原 ID 和公开名称。内部读页、显式停止词或生成态字段尚不完整时等待完成档案。完整档案与真实 MCP 绑定后复核步骤、首工具及参数，失配结束原轮。
 
 - 当前用户可提交文字与合法内嵌图像，或仅提交图片。PNG、JPEG（含 image/jpg）、GIF、WebP、BMP、TIFF 经已有媒体校验后作为正常终端附件交付。原厂可能转码。纯图输入的适配说明为“本轮用户仅提交图片附件。”。首次导入的旧图排在当前图片之前。后续轮仅附本轮新图，挂起工具结果沿原轮配对。无效字节和不支持的 MIME 在模型提交前按原始 Part 索引记录标准字段。
+- 用户轮正文按原厂 1.5.20 编辑区的断网实测规则整理后粘贴，函数为 `interactive.native_text`：`\r\n` 与单独 `\r` 视为换行；CSI、OSC 与字符集转义序列整段去除，其余 ESC 只去掉自身；制表符展开为四个空格；类别 `Cc`（换行除外）、`Cf`、`Co`、`Cs` 及 U+FFFD 丢弃；未分配码位与全部 66 个非字符按原厂的 Unicode 17.0 判定后丢弃，数据为 `unicode17.RANGES`（Unicode 17.0.0 `DerivedGeneralCategory.txt` 的 `gc=Cn`，735 段、814730 个码位）；最后去掉首尾空白。组合符、变体选择符、不换行空格、全角空格、行段分隔符和行内尾随空格保留。固定原厂由 Go 1.28 构建，实测保留 15.1 至 17.0 新增的字符（如 U+1FAE9、U+1FABE），丢弃 18.0 新增、各平面未分配码位、非字符和私用字符。账号镜像 Python 的 Unicode 表为 15.0，会把这些新增字符判为 `Cn`，因此 `Cn` 不按 Python 表整类删除；四个 `C` 子类在两版中完全一致。粘贴内容因此不含可提前结束粘贴或触发按键的字节，本轮认领、原生档案和下一轮历史核对使用同一正文。历史用户轮按同一规则整理后核对，模型轮是原生输出，保持原文。冷导入资料在粘贴前整体整理，容量按整理后的正文计算，含控制字符的旧资料不再因此强制读页。
 
 - 冷导入按原序记录旧调用和结果的原始 ID、名字、调度标记和业务数据。历史调用一律作为已结束的文字资料。最后一次回填后的新问题及图片进入当轮。新版导入不要求声明 `read_client_history` 或扩大调用方的工具许可。旧适配需要分页且禁止额外工具时，使用 `agy_tui_history_reader_required`。
 - 热续的 `user_followup` 只暂存于原批次最后一项的内部回执。整批结果核对完成后，MCP 回包先交付标明来源的用户文本，再交付原结果的文本表示。含追加文字的回包使用 `content`。原入站工具结果、`isError` 和历史身份独立保留。
@@ -2926,7 +2927,8 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 | 原生会话库忙、缺失或当前模型步骤暂不可读 | 可用的原终端投影和完成档案继续交付。已经发出的正文以完成档案核对并扣除 |
 | 内置工具的原生调用失配，或读库窗口结束后仍缺少执行证明 | 本轮返回 `agy_tui_unverified_answer`，沿原会话待核对保护收口。纯文本历史核验返回 `agy_tui_history_mismatch` |
 | 非默认输出类型或 V2 请求对实际 GIF 拆帧 | 返回对应能力错误。纯文本轮可携带空操作的拆帧配置 |
-| 普通 @ 提及、邮箱、行首 / 或 !、禁工具的短邮箱历史 | 作为用户文字投递。可执行的终端控制字符沿原输入边界处理 |
+| 普通 @ 提及、邮箱、行首 / 或 !、禁工具的短邮箱历史 | 作为用户文字投递 |
+| 用户正文含终端转义序列、控制或格式字符、制表符、单独回车或首尾空白 | 按 `native_text` 整理后投递，不再返回 `agy_tui_terminal_text_unsupported`。整理后为空时与空白问题相同，返回 `agy_tui_input_unsupported`，零模型调用。网关保留 `AGY_INVALID_TERMINAL_TEXT` 映射，只承接旧内核 |
 | MCP 声明显式 BLOCKING，回填显式 `willContinue: false`、`scheduling: WHEN_IDLE` 或空附件 | 原 ID 收到一次最终结果 |
 | 新建原生历史遇到非空库、轨迹身份错误或 CLI 未确认采用会话 | 返回 `agy_tui_history_unverified`，当前问题尚未提交 |
 | 结果后附恢复提示、旧思考或不属于原调用的 ID | 真实等待中的调用仍按原批次核验 |
@@ -2939,6 +2941,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 
 - 普通 Gemini 提交 `systemInstruction`，模型在独立系统段收到文本。Messages 同一账号选择用户提醒时，工具续轮继续承接第一次交付的提醒。
 - 若 V1 旧调用和返回的 ID 错配，其原始值均以只读资料进入新问题。正在等待的工具只接纳原调用的回填。V2 收到“正文结”“束后缀”且客户端指定“结束”时，后续增量请求的模型历史仅含可见回答“正文”。
+- Claude Code 执行 `/compact` 后插入 `<local-command-stdout>\x1b[2mCompacted …\x1b[22m</local-command-stdout>`，与新问题合并为同一用户轮。错误做法是因 ESC 拒绝整轮：失败轮没有模型回复，后续消息继续并入同一轮，会话再也发不出去；原样粘贴则被原厂删字，逐字认领一直等到超时。正确做法是先整理为 `<local-command-stdout>Compacted …</local-command-stdout>` 再粘贴，下一轮携带原始历史仍沿原热进程核对通过。
 - 客户端把 `甲乙` 由一个文本段改成相邻的两个段，已核对历史摘要仍匹配。签名和工具字段参与摘要，不使用纯文本的等价规则。
 - 新工作区导入一条超过原生单条输入预算的旧消息时，第一轮由 CLI 读出多条有序原生步骤。发现原生库不满足空白会话契约时，保留原检查点并返回受控错误。
 - `A` 完整写入但原生档案停在上一轮时，网关返回 503。作业关闭并核对确认点后，在同一会话发送「继续」。输入作为一笔独立的新轮提交，并保留原选择和已完成工具结果。原样重发 `A` 仍返回 409。
@@ -2963,6 +2966,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - `test_tui_import_preserves_native_history_for_streaming_and_json` 核对两种输出格式的完整历史和旧候选读页。固定 CLI 的历史超时回环核对超长旧用户段及模型正文进入首包、工具只送达一次。`test_tui_mcp_names_reserve_space_for_the_cli_prefix` 核对实际 stdio 回包中的用户文字和原始工具结果。
 - 上述用例同时核对截断调用、空参数对象、重复采样和参数失配。双工具 PTY 回环在扣留尾帧时验证 Messages 已开首块，完整批次使用原 ID 回填一次。另核对开流后批次失配与客户端断开时的原作业收口。
 - `test_agy_artifact` 核对独立解释器的纯文本形态、原工具身份和规则摘要，并重建两份固定候选及登记包。
+- `test_agy_artifact` 断言 `native_text` 的实测规则、幂等性、用户轮整理与模型轮保持原文，以及整理后为空时的拒绝记录。`test_agy_artifact` 另断言 15.1 至 17.0 新增字符保留，18.0 新增、未分配、非字符和私用字符丢弃，以及 `unicode17` 的区间数、码位数与非字符覆盖；登记包新增 `unicode17.py`。`verify_agy_native_loopback.py --terminal-text --capture-off` 经真实原厂进程核对压缩输出、U+1FAE9 与 U+1FABE、非字符和未分配码位、制表符、单独回车、粘贴结束序列后的 `/quit`、零宽连接符和首尾空白：原生记录与原版实收逐字等于整理结果，原始历史续轮沿同一热进程和原生会话，整理后为空零模型调用。
 - `test_agy_artifact` 验证 `maxOutputTokens=1` 和 `65536` 都可提交文本。原厂回环核对 `gemini-4-hydrogen-high` 的主模型请求仍使用原厂上限 `16384`，每轮主模型只提交一次。
 - `verify_agy_gemini.py` 核对两个入站协议的私有来源、错 ID 与一次消费。历史图片的回环同时核对真实像素、原检查点恢复及新工具回填。
 - 官方固定 ELF 的隔离回环覆盖模型实际系统段及用户文本、开关对照、冷热会话、原 MCP ID 及去重、采集状态和非默认拒绝。生产只按目标账号的实际摘要、绑定和健康回执验收。

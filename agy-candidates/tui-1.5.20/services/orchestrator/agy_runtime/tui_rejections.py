@@ -44,7 +44,6 @@ CODE_FIELDS = {
     'agy_tui_system_prompt_session_changed': '/body/systemInstruction',
     'agy_tui_system_prompt_unsupported': '/body/systemInstruction',
     'agy_tui_system_reminder_history_mismatch': '/body/contents',
-    'agy_tui_terminal_text_unsupported': '/body/contents',
     'agy_tui_tool_system_prompt_changed': '/body/systemInstruction',
     'conflicting_function_schema': '/body/tools',
     'credential_binding_mismatch': None,
