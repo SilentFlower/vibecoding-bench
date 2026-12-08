@@ -13,12 +13,29 @@ from unittest.mock import patch
 
 from system_release import REPO, create_index, create_release, data_contracts, sign_file
 from system_update_contract import REPOSITORY, ReleaseRedirect, compatible_data, fetch_bytes, fetch_repository_file, safe_read, strict_json, validate_index, validate_operation, validate_release, verify_signed
+from native_sender import LEGACY_RECORD
 from runtime_names import image_reference, account_rebuild_required
 from agy_auth import CANDIDATE_BYTES, CANDIDATE_SHA256, CANDIDATE_VERSION, SOURCE_BYTES, SOURCE_SHA256
 
 
 class SystemReleaseTests(unittest.TestCase):
     """发行与目录实际验签测试，仅使用临时密钥及本地文件。"""
+
+    def test_native_identity_changes_component_and_signed_joint_manifest(self) -> None:
+        """单改运行时制品也触发账号镜像更新，并绑定联合清单。@return 无。"""
+        build = copy.deepcopy(self.build)
+        build['native_runtime'] = {'version': '2.1.293', **LEGACY_RECORD}
+        self.manifest.write_text(json.dumps(build))
+        previous = create_release(self.manifest, self.policy, self.root / 'native-before',
+                                  self.key, [11, 1], '合成原运行时')
+        build['native_runtime']['sha256'] = '7' * 64
+        self.manifest.write_text(json.dumps(build))
+        output = self.root / 'native-after'
+        release = create_release(self.manifest, self.policy, output, self.key, [12, 1], '合成新运行时')
+        self.assertTrue(account_rebuild_required(previous['account'], release['account']))
+        self.assertNotEqual(previous['control']['content_sha256'], release['control']['content_sha256'])
+        self.assertEqual(release['build_manifests']['account']['sha256'],
+                         hashlib.sha256((output / 'v3.json').read_bytes()).hexdigest())
 
     def test_agy_asset_changes_select_account_image_with_historical_default(self) -> None:
         """同源码制品启停均切换账号镜像，历史缺省与显式未提供一致。@return 无。"""
