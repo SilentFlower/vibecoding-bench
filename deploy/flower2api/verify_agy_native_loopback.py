@@ -31,6 +31,7 @@ from urllib.request import Request, urlopen
 from source_layout import source_path
 
 ENVIRONMENT='a'*32
+ALTERNATE_ENVIRONMENT='b'*32
 SECRET='synthetic-internal-proof-at-least-32-bytes'
 MODEL='gemini-3.1-pro-preview'
 SHARED_MODELS = {MODEL: 'MODEL_PLACEHOLDER_M36', 'gemini-3.8-flash-low': 'MODEL_PLACEHOLDER_M320'}
@@ -349,7 +350,10 @@ class Upstream(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         require(self.path=='/oauth2/v2/userinfo','原生GET偏离合成身份入口')
-        raw=json.dumps({'id':'synthetic-user','email':'synthetic@example.test','verified_email':True}).encode()
+        alternate = self.headers.get('authorization') == 'Bearer synthetic-at-2'
+        raw=json.dumps({'id':'synthetic-alternate' if alternate else 'synthetic-user',
+                        'email':'alternate@example.test' if alternate else 'synthetic@example.test',
+                        'verified_email':True}).encode()
         self.send_response(200);self.send_header('Content-Type','application/json')
         self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
 
@@ -382,6 +386,8 @@ class Binding(BaseHTTPRequestHandler):
     progress_prompt_protocol = False
     agy_request_backend = None
     hold_preparation = None
+    alternate = False
+    unavailable_accounts = set()
 
     def log_message(self,*args):
         """保持私有证明不进入日志。@param args 日志参数。@return 无。"""
@@ -389,15 +395,21 @@ class Binding(BaseHTTPRequestHandler):
     def do_GET(self):
         """返回真实发送器的固定绑定或合成请求快照。@return 无。"""
         route, _, query = self.path.partition('?')
-        if route == '/internal/v3/transport/1' and query in ('', 'tui_oauth_profile=false', 'wake=false&tui_oauth_profile=false'):
+        transport_accounts = {'/internal/v3/transport/1': (1, ENVIRONMENT)}
+        if self.alternate:
+            transport_accounts['/internal/v3/transport/2'] = (2, ALTERNATE_ENVIRONMENT)
+        if route in transport_accounts and query in ('', 'tui_oauth_profile=false', 'wake=false&tui_oauth_profile=false'):
+            account, environment = transport_accounts[route]
+            if account in self.unavailable_accounts:
+                self.send_response(503);self.send_header('Content-Length','0');self.end_headers();return
             barrier = type(self).hold_preparation
             if barrier is not None:
                 type(self).hold_preparation = None
                 entered, release = barrier
                 entered.set()
                 require(release.wait(20), '隔离续轮准备未解除等待')
-            host='flower2api-'+hashlib.sha256(b'synthetic').hexdigest()[:12]+'-'+ENVIRONMENT
-            value={'account_id':1,'environment_id':ENVIRONMENT,'generation':1,'endpoint':f'http://{host}:8091',
+            host='flower2api-'+hashlib.sha256(b'synthetic').hexdigest()[:12]+'-'+environment
+            value={'account_id':account,'environment_id':environment,'generation':1,'endpoint':f'http://{host}:8091',
                 'secret':SECRET,'release_id':'synthetic-release'}
             if self.long_generation:
                 value['agy_generation_seconds']=240
@@ -425,7 +437,7 @@ class Binding(BaseHTTPRequestHandler):
         """通过产品写入器核对独立入口旁路，不触发模型。@return 无。"""
         from agy_runtime.capture import save_ingress
         require(self.headers.get('authorization')=='Bearer '+SECRET,'入口旁路鉴权错误')
-        if self.path.partition('?')[0] == '/internal/v3/agy-environments/1':
+        if self.path.partition('?')[0] in ('/internal/v3/agy-environments/1', '/internal/v3/agy-environments/2'):
             self.send_response(404)
             self.send_header('Content-Length', '0')
             self.end_headers()
@@ -434,10 +446,11 @@ class Binding(BaseHTTPRequestHandler):
             self.capacity_edit()
             return
         parts=self.path.split('/')
-        require(len(parts)==6 and parts[1:5]==['internal','v3','agy-ingress','1'],'入口旁路路径错误')
+        require(len(parts)==6 and parts[1:4]==['internal','v3','agy-ingress']
+                and parts[4] in ('1','2'),'入口旁路路径错误')
         value=json.loads(self.rfile.read(int(self.headers['content-length'])))
         require(value['environment_generation']==1,'入口旁路代次错误')
-        save_ingress(Path('/state/capture/api/agy-prepared'),1,parts[5],value['ingress'])
+        save_ingress(Path('/state/capture/api/agy-prepared'),int(parts[4]),parts[5],value['ingress'])
         raw=b'{"state":"saved"}';self.send_response(200);self.send_header('content-length',str(len(raw)));self.end_headers();self.wfile.write(raw)
 
     def capacity_edit(self):
@@ -2626,6 +2639,134 @@ def verify_text_timeout_recovery(request, wait_idle, request_ids, log_mode):
 
 
 
+def tui_main_generations():
+    """取原版主对话实收请求。@return 原生主调用列表。"""
+    return [call for call in Upstream.calls
+            if any(part.get('text', '').startswith('<USER_REQUEST>\n')
+                   for part in call['body']['request']['contents'][-1]['parts'])]
+
+
+def verify_same_window_text(request, database, body):
+    """同时运行原轮和纯文本新轮，核对重发与可选搜索声明。
+    @param request 网关入口。@param database 隔离库。@param body 当前模型和目录。@return 脱敏次数。
+    """
+    path, session, token = '/v1/messages', str(uuid.uuid4()), 'synthetic-pure-text'
+    initial = {'role': 'user', 'content': '确认纯文本前文'}
+    status, raw = request(path, {**body, 'messages': [initial]}, session_id=session, token=token)
+    require(status == 200, f'双名额纯文本前文失败 {status} {raw[:220]!r}')
+    confirmed = [initial, {'role': 'assistant', 'content': json.loads(raw)['content']}]
+    old, new, queued = 'AGY_PARITY_RUNNING_OLD', 'AGY_PARITY_RUNNING_NEW', 'AGY_PARITY_WAITING'
+    markers = {marker: (threading.Event(), threading.Event()) for marker in (old, new, queued)}
+    Upstream.held_requests.update(markers)
+    search_count = sum(':generateContent' in event['path'] for event in Upstream.requests)
+    original = {**body, 'messages': [*confirmed, {'role': 'user', 'content': old}]}
+    continued = {**body, 'messages': [*confirmed, {'role': 'user', 'content': new}],
+                 'tools': [*body['tools'], {'name': 'web_search', 'type': 'web_search_20250305'}]}
+    full = {**body, 'messages': [*confirmed, {'role': 'user', 'content': queued}]}
+    replay_query = ("SELECT COUNT(*) FROM request_diagnostics "
+                    "WHERE json_extract(summary_json,'$.context.replay_of_request_id') IS NOT NULL")
+    before = database.execute(replay_query).fetchone()[0]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        pending = pool.submit(request, path, original, session_id=session, token=token)
+        try:
+            require(markers[old][0].wait(18), '原文本轮没有到达模型')
+            follow = pool.submit(request, path, continued, session_id=session, token=token)
+            require(markers[new][0].wait(18), '同窗口纯文本新轮没有到达模型')
+            require(not pending.done(), '新轮依赖原轮先完成')
+            repeated = pool.submit(request, path, continued, session_id=session, token=token)
+            until = time.monotonic() + 5
+            while time.monotonic() < until and not repeated.done():
+                if database.execute(replay_query).fetchone()[0] > before:
+                    break
+                time.sleep(.03)
+            require(database.execute(replay_query).fetchone()[0] > before, '新轮在途重发未绑定到相同回复')
+            waiting = pool.submit(request, path, full, session_id=session, token=token)
+            require(not markers[queued][0].wait(.5) and not waiting.done(), '满额的独立执行未等待普通名额')
+            markers[new][1].set()
+            first, second = (caller.result(timeout=20) for caller in (follow, repeated))
+            require(first[0] == second[0] == 200 and json.loads(first[1])['content'] == json.loads(second[1])['content'],
+                    f'纯文本新轮重读失败 {(first[0], second[0])} {second[1][:200]!r}')
+            require(markers[queued][0].wait(18), '普通名额释放后新轮没有开始')
+            markers[queued][1].set()
+            require(waiting.result(timeout=20)[0] == 200, '释放容量后，新问题没有完整回复')
+        finally:
+            for marker, (_, release) in markers.items():
+                release.set()
+                Upstream.held_requests.pop(marker, None)
+        require(pending.result(timeout=20)[0] == 200, '原文本轮没有保留自己的回复')
+    new_calls = [item for item in tui_main_generations() if any(
+        new in part.get('text', '') for part in item['body']['request']['contents'][-1]['parts'])]
+    require(len(new_calls) == 1, '同一文本分支取得了多笔模型派发')
+    require(sum(':generateContent' in event['path'] for event in Upstream.requests) == search_count,
+            '普通追问触发了额外搜索')
+    return {'plain_text_submissions': len(new_calls), 'optional_search_calls': 0, 'capacity_wait': True}
+
+
+def verify_portable_tool_history(request, wait_idle, database, session, body, old_tools, old_key, scope):
+    """验证完整工具历史在原窗口接纳新声明和换号。
+    @param request 网关入口。@param wait_idle 发送器空闲检查。@param database 隔离库。
+    @param session 公开会话。@param body 历史原始请求。@param old_tools 已完成的工具组。
+    @param old_key 原批次。@param scope 原作用域。@return 脱敏结果。
+    """
+    path = '/v1/messages'
+    with database:
+        database.execute("UPDATE agy_tool_receipts SET session_scope=? WHERE batch_key=?",
+                         ('tui:' + scope.removeprefix('tui:parked:'), old_key))
+    standalone = {**body, 'tools': [*body['tools'], {'name': 'NewTool', 'input_schema': {'type': 'object'}}],
+                  'messages': [*body['messages'], *old_tools, {'role': 'user', 'content': '带新工具声明继续'}]}
+    status, raw = request(path, standalone, session_id=session)
+    require(status == 200 and '本地TLS回复'.encode() in raw, f'新增声明续轮失败 {status} {raw[:220]!r}')
+    wait_idle()
+    with database:
+        database.execute("UPDATE api_tokens SET allowed_accounts='1,2' WHERE token='synthetic-key'")
+    control = '/admin/accounts/1/work-control'
+    require(request(control, {'api_accepting': False}, admin=True)[0] == 200, '原账号停接失败')
+    try:
+        for paused in (True, False):
+            if not paused:
+                require(request(control, {'api_accepting': True}, admin=True)[0] == 200, '原账号恢复接单失败')
+                Binding.unavailable_accounts.add(1)
+            current = {**(body if paused else standalone), 'messages': [*standalone['messages'][:-1],
+                       {'role': 'user', 'content': '停接后继续' if paused else '发送器不可用后继续'}]}
+            before = len(tui_main_generations())
+            status, raw = request(path, current, session_id=session)
+            require(status == 200 and '本地TLS回复'.encode() in raw, f'独立历史换号失败 {status} {raw[:220]!r}')
+            wait_idle()
+            require(len(tui_main_generations()) == before + 1 and tui_main_generations()[-1]['authorization'] == 'Bearer synthetic-at-2',
+                    '独立历史换号没有在获准账号上恰好执行一次')
+        new_tool = {**current, 'messages': [*current['messages'],
+                    {'role': 'assistant', 'content': json.loads(raw)['content']},
+                    {'role': 'user', 'content': 'AGY_HISTORY_TOOL 备用账号新工具'}]}
+        status, raw = request(path, new_tool, session_id=session)
+        require(status == 200, f'备用账号新工具触发失败 {status} {raw[:220]!r}')
+        answer = json.loads(raw)
+        call, = [chunk for chunk in answer['content'] if chunk['type'] == 'tool_use']
+        require(call['name'] == 'Read' and tui_main_generations()[-1]['authorization'] == 'Bearer synthetic-at-2',
+                '独立工作区的后续工具归属不符')
+        completed = {**new_tool, 'messages': [*new_tool['messages'],
+                     {'role': 'assistant', 'content': answer['content']},
+                     {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': call['id'],
+                                                   'content': '备用账号合成读取结果'}]}]}
+        status, raw = request(path, completed, session_id=session)
+        require(status == 200 and '本地TLS回复'.encode() in raw, f'备用账号工具回填失败 {status} {raw[:220]!r}')
+        wait_idle()
+        deliveries = [json.loads(line) for line in Path('/state/history-tool-deliveries.jsonl').read_text().splitlines()]
+        require(deliveries.count([call['id']]) == 1, '备用账号的工具结果未准确送达一次')
+        with database:
+            database.execute("UPDATE api_tokens SET allowed_accounts='1' WHERE token='synthetic-key'")
+        before = len(tui_main_generations())
+        denied = {**standalone, 'messages': [*standalone['messages'][:-1],
+                  {'role': 'user', 'content': '未获准备用账号'}]}
+        require(request(path, denied, session_id=session)[0] == 503 and len(tui_main_generations()) == before,
+                '未获准的账号不得承接历史')
+    finally:
+        Binding.unavailable_accounts.discard(1)
+    require(database.execute('SELECT account_id,phase FROM agy_tool_receipts WHERE batch_key=?',
+                             (old_key,)).fetchone() == (1, 'failed'), '换号关联到了旧工具执行')
+    return {'added_declaration': True, 'approved_backup_submissions': 2,
+            'backup_tool_delivery': True, 'unauthorized_submissions': 0}
+
+
 def verify_tool_history_timeout_recovery(request, wait_idle, database, restart_gateway):
     """验证已停放回填的真实超时和旧 400 后原窗口续轮。
     @param request 网关入口。@param wait_idle 原生收口。@param database 隔离库。
@@ -2644,21 +2785,19 @@ def verify_tool_history_timeout_recovery(request, wait_idle, database, restart_g
     def check_text(raw):
         require('本地TLS回复'.encode() in raw, '原生回复缺少合成正文')
 
-    def main_calls():
-        return [call for call in Upstream.calls
-                if any(part.get('text', '').startswith('<USER_REQUEST>\n')
-                       for part in call['body']['request']['contents'][-1]['parts'])]
-
     body = {'model': MODEL, 'max_tokens': 1024, 'messages': [
         {'role': 'user', 'content': 'AGY_HISTORY_TOOL 初始工具'}],
         'tools': [{'name': name, 'input_schema': {'type': 'object',
                    'properties': {field: {'type': 'string'}}, 'required': [field]}}
                   for name, field in [('Agent', 'prompt'), ('Read', 'file_path')]]}
+    text_result = verify_same_window_text(request, database, body)
+    wait_idle()
     status, raw = request(path, body, session_id=sid)
     require(status == 200, '初始工具请求失败。'+str(status)+' '+raw.decode()[:250])
     old_tools = tool_result(raw, 'Agent', result_text)
     wait_idle()
-    checkpoint, = Path('/native/agy-tui-sessions').glob('*/*/session.json')
+    primary = Path('/native/agy-tui-sessions') / os.environ['AGY_TEST_PRIMARY_KERNEL']
+    checkpoint, = primary.glob('*/session.json')
     parked = json.loads(checkpoint.read_bytes())
     require('parked_tool' in parked, '原工具轮缺少停放证明')
 
@@ -2689,7 +2828,7 @@ def verify_tool_history_timeout_recovery(request, wait_idle, database, restart_g
     restart_gateway()
     continued = {**body, 'messages': [{'role': 'user', 'content': '已压缩的公开前文'}, *old_tools,
                                       {'role': 'user', 'content': '继续'}]}
-    initial_calls = len(main_calls())
+    initial_calls = len(tui_main_generations())
     with ThreadPoolExecutor(max_workers=2) as pool:
         callers = [pool.submit(request, path, continued, session_id=sid) for _ in range(2)]
         left, right = (caller.result() for caller in callers)
@@ -2699,8 +2838,8 @@ def verify_tool_history_timeout_recovery(request, wait_idle, database, restart_g
         require(json.loads(left[1])[key] == json.loads(right[1])[key], '并发重读改变了原回复')
     check_text(left[1])
     wait_idle()
-    require(len(main_calls()) == initial_calls + 1 and
-            json.dumps(main_calls()[-1]['body'], ensure_ascii=False).count(result_text) == 1,
+    require(len(tui_main_generations()) == initial_calls + 1 and
+            json.dumps(tui_main_generations()[-1]['body'], ensure_ascii=False).count(result_text) == 1,
             '历史续轮重复派发或丢失原工具结果')
     require(json.loads(checkpoint.read_bytes()) == original, '原尝试的 active 检查点被独立执行覆盖')
 
@@ -2731,9 +2870,10 @@ def verify_tool_history_timeout_recovery(request, wait_idle, database, restart_g
             == ('failed', old_attempt), '旧失败回执被独立执行覆盖')
     deliveries = [json.loads(line) for line in Path('/state/history-tool-deliveries.jsonl').read_text().splitlines()]
     require(deliveries == [[new_id]], '应只向新工具送达一次结果')
+    portable = verify_portable_tool_history(request, wait_idle, database, sid, body, old_tools, old_key, scope)
     return {'first_output_status': 503, 'same_session_reply': True, 'old_receipt_retained': True,
             'concurrent_submissions': 1, 'old_tool_replay': 0, 'new_tool_and_following_reply': True,
-            'cli': 'fixed_1.5.20', 'tool_boundary': 'fixture'}
+            'cli': 'fixed_1.5.20', 'tool_boundary': 'fixture', **text_result, **portable}
 
 
 def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,kernel_selection=False,tool_deadlines=False,parallel_tools=False,
@@ -2768,9 +2908,14 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
         'allowed_origin':'https://cloudcode-pa.googleapis.com','native_capture_dir':'/state/capture',
         'agy':{'protocol_version':1,'source_sha256':SOURCE_SHA,'module_root':'/opt/v3/python' if installed_adapter else '/opt/orchestrator',
             'binary_path':'/usr/local/bin/agy-1.5.9','work_root':'/state/native',
-            'max_workers':3 if live_capacity else 1,'memory_mib':1536 if png or live_capacity or Path('/opt/claude-code').is_file() else 768}}
+            'max_workers':3 if live_capacity else 1,
+            'memory_mib':1536 if png or live_capacity or tool_history_timeout_recovery or Path('/opt/claude-code').is_file() else 768}}
     if native_v2_fixture:
-        candidate, = Path('/run/v3/agy-kernels').iterdir()
+        candidates = Path('/run/v3/agy-kernels')
+        if tool_history_timeout_recovery:
+            candidate = candidates / os.environ['AGY_TEST_PRIMARY_KERNEL']
+        else:
+            candidate, = candidates.iterdir()
         registration = json.loads((candidate / 'kernel.json').read_bytes())
         config['agy'].update(protocol_version=2, backend='agy_tui', adapter_revision=candidate.name,
             source_sha256=registration['source_sha256'], module_root=str(candidate),
@@ -2785,12 +2930,29 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
         os.environ['V3_ACCOUNT_RELEASE']=os.environ['V3_RELEASE']
     outputs=[];children=[]
     sender_path = '/usr/local/bin/account-sender' if candidate_runtime else '/opt/sender'
-    for executable,name in [(sender_path,'sender'),('/opt/gateway','gateway')]:
+    processes = [(sender_path, 'sender')]
+    if tool_history_timeout_recovery:
+        revision = os.environ['AGY_TEST_ALTERNATE_KERNEL']
+        alternate = {**config, 'binding': {**config['binding'], 'account_id': 2,
+                     'environment_id': ALTERNATE_ENVIRONMENT},
+                     'agy': {**config['agy'], 'max_workers': 2, 'work_root': '/native/agy/kernels/' + revision,
+                             'module_root': '/run/v3/agy-kernels/' + revision,
+                             'adapter_revision': revision}}
+        Path('/state/sender-alternate.json').write_text(json.dumps(alternate))
+        processes.append((sender_path, 'sender-alternate'))
+        Binding.alternate = True
+    processes.append(('/opt/gateway', 'gateway'))
+    for executable,name in processes:
         output=open('/state/'+name+'.log','wb');outputs.append(output)
         command=[executable]
         if Path('/opt/verify-lib/ld-linux-x86-64.so.2').is_file():
             command=['/opt/verify-lib/ld-linux-x86-64.so.2','--library-path','/opt/verify-lib',executable]
-        children.append(subprocess.Popen(command,stdout=output,stderr=subprocess.STDOUT))
+        environment = os.environ.copy()
+        if tool_history_timeout_recovery and name.startswith('sender'):
+            address = '127.0.0.2' if name == 'sender-alternate' else '127.0.0.1'
+            environment.update(V3_SENDER_LISTEN=address + ':8091',
+                               V3_SENDER_CONFIG='/state/' + name + '.json')
+        children.append(subprocess.Popen(command,stdout=output,stderr=subprocess.STDOUT,env=environment))
     request_ids=[]
     def request(path,body=None,admin=False,first_tool_frame=False,token='synthetic-key',*,session_id=None,first_chunk=False):
         """使用真实 HTTP 请求。@param path 路径。@param body 正文。@param admin 管理调用。@param first_tool_frame 首工具后退出。@param token 合成令牌。@param session_id 会话。@param first_chunk 首内容后退出。@return 状态与正文。"""
@@ -2833,15 +2995,16 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
                 pass
             time.sleep(.05)
         raise ValueError('重启后隔离网关未就绪')
-    def sender_status(timeout=5):
-        """读取同一账号发送器状态。@param timeout 单次预算。@return 私有状态。"""
-        value=Request('http://127.0.0.1:8091/internal/status',headers={'authorization':'Bearer '+SECRET})
+    def sender_status(timeout=5, account=1):
+        """读取合成发送器状态。@param timeout 单次预算。@param account 测试账号。@return 私有状态。"""
+        value=Request(f'http://127.0.0.{account}:8091/internal/status',headers={'authorization':'Bearer '+SECRET})
         with urlopen(value,timeout=timeout) as response:return json.load(response)
     def wait_idle():
         """等待原生退役及许可实际释放。@return 无。"""
         until=time.monotonic()+85
         while time.monotonic()<until:
-            if sender_status()['active']==0:return
+            if sender_status()['active']==0 and (not Binding.alternate or sender_status(account=2)['active']==0):
+                return
             time.sleep(.1)
         raise ValueError('固定原版活动许可未释放')
     try:
@@ -2851,7 +3014,8 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
             try:
                 status,_=request('/api/hello')
                 sender=sender_status(2)
-                if status==200 and sender['environment_id']==ENVIRONMENT and sender['generation']==1:
+                if (status==200 and sender['environment_id']==ENVIRONMENT and sender['generation']==1
+                        and (not Binding.alternate or sender_status(2, 2)['environment_id']==ALTERNATE_ENVIRONMENT)):
                     break
             except OSError:
                 time.sleep(.1)
@@ -2867,6 +3031,13 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
                 database.execute("INSERT INTO api_tokens(name,token,allowed_accounts,status) VALUES('other','synthetic-other','1','active')")
             if live_capacity:
                 database.execute('UPDATE accounts SET concurrency=3 WHERE id=1')
+            if Binding.alternate:
+                database.execute("""INSERT INTO accounts(id,name,email,platform,token,device_id,auth_type,access_token,
+                    refresh_token,oauth_expires_at,concurrency,auto_telemetry,auto_poll_usage,usage_data)
+                    SELECT 2,'alternate','alternate@example.test',platform,token,device_id,auth_type,'synthetic-at-2',
+                    refresh_token,oauth_expires_at,2,auto_telemetry,auto_poll_usage,usage_data FROM accounts WHERE id=1""")
+                database.execute("INSERT INTO account_credential_states(account_id,generation,phase,updated_at_ms) VALUES(2,1,'ready',1)")
+                database.execute("INSERT INTO api_tokens(name,token,allowed_accounts,status) VALUES('pure-text','synthetic-pure-text','2','active')")
         log_mode = 'info' if native_v2_fixture and capture_off else 'debug'
         require(request('/admin/settings',{'request_diagnostics_log_mode':log_mode},admin=True)[0]==200,'测试日志模式设置失败')
         base='/v1beta/models/'+MODEL+':'
@@ -3197,7 +3368,10 @@ def main():
                 marker=captures/name/'retired.json'
                 marker.write_text(json.dumps({'retired_at':time.time()-8*86400}))
                 marker.chmod(0o600)
-        host='flower2api-'+hashlib.sha256(b'synthetic').hexdigest()[:12]+'-'+ENVIRONMENT
+        host_prefix='flower2api-'+hashlib.sha256(b'synthetic').hexdigest()[:12]+'-'
+        extra_hosts={host_prefix+ENVIRONMENT:'127.0.0.1'}
+        if args.tool_history_timeout_recovery:
+            extra_hosts[host_prefix+ALTERNATE_ENVIRONMENT] = '127.0.0.2'
         volumes={str(root/'services/gateway/target/debug/claude-code-gateway'):{'bind':'/opt/gateway','mode':'ro'},
             str(root/'services/gateway/target/debug/account-sender'):{'bind':'/opt/sender','mode':'ro'},
             str(Path(__file__).resolve()):{'bind':'/opt/probe.py','mode':'ro'},
@@ -3207,6 +3381,7 @@ def main():
             str(folder):{'bind':'/state','mode':'rw'},
             str(folder/'capture'):{'bind':'/flows','mode':'rw'},
             str(folder/'trust.pem'):{'bind':'/etc/ssl/certs/ca-certificates.crt','mode':'ro'}}
+        fixture_environment = {}
         if args.text_timeout_recovery or args.tool_history_timeout_recovery:
             from agy_artifact import prepare_registration
             from agy_kernel_release import REGISTRATION_KERNELS
@@ -3232,6 +3407,13 @@ def main():
                 target.write_text(module.replace(entry,
                     test_code + '\ninteractive.Conversation = install(interactive.Conversation)\n\n' + entry))
                 candidate = fixture / KERNEL_FOLDER / stage(source, fixture)
+                # 同容器的两个真实发送器使用各自按候选摘要绑定的工作根。
+                target.write_text(target.read_text() + '\n# 备用账号的隔离夹具。\n')
+                alternate = fixture / KERNEL_FOLDER / stage(source, fixture)
+                require(candidate != alternate, '两个合成账号必须拥有独立工作根')
+                volumes[str(alternate)] = {'bind': '/run/v3/agy-kernels/' + alternate.name, 'mode': 'ro'}
+                fixture_environment.update(AGY_TEST_PRIMARY_KERNEL=candidate.name,
+                                           AGY_TEST_ALTERNATE_KERNEL=alternate.name)
             volumes[str(candidate)] = {'bind': '/run/v3/agy-kernels/'+candidate.name, 'mode': 'ro'}
             native = folder / 'native'
             native.mkdir(mode=0o700)
@@ -3288,11 +3470,12 @@ def main():
         account_image = candidate_images['account'] if candidate_images else args.image
         container=client.containers.run(account_image,probe,entrypoint=['python3'],detach=True,
             user='1001:1001',network_mode='none',read_only=True,cap_drop=['ALL'],security_opt=['no-new-privileges:true'],
-            mem_limit='1536m' if args.png or args.live_capacity or args.claude_code else '768m',pids_limit=512,extra_hosts={host:'127.0.0.1'},tmpfs={'/tmp':'rw,nosuid,nodev,size=128m'},
+            mem_limit='1536m' if args.png or args.live_capacity or args.claude_code or args.tool_history_timeout_recovery else '768m',
+            pids_limit=512,extra_hosts=extra_hosts,tmpfs={'/tmp':'rw,nosuid,nodev,size=128m'},
             volumes=volumes,environment={'PYTHONPATH':python_package+':/usr/local/bin','DATABASE_DRIVER':'sqlite',
                 'DATABASE_DSN':'/state/gateway.sqlite','ADMIN_PASSWORD':'synthetic-admin','V3_SENDER_CONFIG':'/state/sender.json',
                 'V3_RUNTIME_URL':'http://127.0.0.1:8765','V3_INTERNAL_TOKEN':SECRET,'V3_DEPLOYMENT_ID':'synthetic',
-                'V3_RELEASE':'synthetic-release','LOG_LEVEL':'warn','TOKIO_WORKER_THREADS':'2'},
+                'V3_RELEASE':'synthetic-release','LOG_LEVEL':'warn','TOKIO_WORKER_THREADS':'2', **fixture_environment},
             labels={'vibebench.test-task':'agy-request-records'})
         result=container.wait(timeout=540)
         logs=container.logs().decode(errors='replace')

@@ -19,7 +19,7 @@ use crate::model::account::Account;
 use crate::model::api_token::ApiToken;
 use crate::service::system_update::InferenceCutover;
 
-const SEARCH_TOOL: &str = "web_search_20250305";
+pub(super) const SEARCH_TOOL: &str = "web_search_20250305";
 const CLAUDE_QUERY_PREFIX: &str = "Perform a web search for the query: ";
 const GOOGLE_GROUNDING_REDIRECT_HOST: &str = "vertexaisearch.cloud.google.com";
 
@@ -39,17 +39,19 @@ impl SearchRequest {
         let Some(tool) = tools.iter().find(|tool| tool["type"] == SEARCH_TOOL) else {
             return Ok(None);
         };
-        if tools.len() != 1 || tool["name"] != "web_search" {
-            return Err(super::invalid(
-                "反重力 WebSearch 需要独立的 web_search 声明",
-            ));
+        if tools.len() != 1 || body["tool_choice"]["type"] == "none" {
+            return Ok(None);
         }
-        if tool
-            .get("max_uses")
-            .is_some_and(|max| max.as_u64().is_none_or(|max| max == 0))
-        {
-            return Err(super::invalid("WebSearch max_uses 必须为正整数"));
-        }
+        let choice = &body["tool_choice"];
+        let selected = choice["type"] == "tool" && choice["name"] == "web_search";
+        let has_history = body["messages"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .filter(|message| message["role"] != "system")
+                .take(2)
+                .count()
+                == 2
+        });
         let user = body["messages"]
             .as_array()
             .and_then(|items| {
@@ -61,6 +63,25 @@ impl SearchRequest {
             .filter(|message| message["role"] == "user")
             .ok_or_else(|| super::invalid("WebSearch 缺少用户查询"))?;
         let content = &user["content"];
+        let explicit_query = content
+            .as_str()
+            .or_else(|| content.as_array()?.first()?["text"].as_str())
+            .is_some_and(|value| value.trim_start().starts_with(CLAUDE_QUERY_PREFIX));
+        // 会话附带的可选声明仍由普通生成承接。显式搜索查询保留原有子请求入口。
+        if has_history && !selected && !explicit_query {
+            return Ok(None);
+        }
+        if tool["name"] != "web_search" || choice["type"] == "tool" && !selected {
+            return Err(super::invalid(
+                "反重力 WebSearch 需要独立的 web_search 声明",
+            ));
+        }
+        if tool
+            .get("max_uses")
+            .is_some_and(|max| max.as_u64().is_none_or(|max| max == 0))
+        {
+            return Err(super::invalid("WebSearch max_uses 必须为正整数"));
+        }
         let query = match content.as_str() {
             Some(text) => text.to_owned(),
             None => content
@@ -83,8 +104,8 @@ impl SearchRequest {
             .strip_prefix(CLAUDE_QUERY_PREFIX)
             .unwrap_or(query)
             .trim();
-        if query.is_empty() || body["tool_choice"]["type"] == "none" {
-            return Err(super::invalid("WebSearch 查询为空或调用被禁用"));
+        if query.is_empty() {
+            return Err(super::invalid("WebSearch 查询为空"));
         }
         if tool.get("allowed_domains").is_some() && tool.get("blocked_domains").is_some() {
             return Err(super::invalid("WebSearch 域名只能声明一种过滤方式"));

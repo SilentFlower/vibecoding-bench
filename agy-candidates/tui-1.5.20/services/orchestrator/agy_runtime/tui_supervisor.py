@@ -251,6 +251,7 @@ class TurnJob:
     until: float
     scope: str | None
     revision: str
+    checkpoint_scope: str | None = None
     cancellable: bool = True
     calls: list | None = None
     model_parts: list | None = None
@@ -383,6 +384,8 @@ class TuiSupervisor:
             raise InputError('tool_continuation_identity')
         if followup and original is not None:
             raise InputError('agy_tui_history_unverified', field='/body/contents')
+        value['plain_input_key'] = None
+        value['can_fork_plain_input'] = False
         if value.get('gif_frames') and tui_history.has_gif(body, messages=value['messages_history']):
             raise InputError('agy_tui_operation_unsupported', field='/body/contents')
         value['tool_definitions'] = interactive.tool_definitions(body)
@@ -425,6 +428,9 @@ class TuiSupervisor:
                     count = 0
             prompt, _ = interactive.text_turn({**plain, 'contents': [current]}, contents_offset=len(contents) - 1,
                                                parts_offset=count, current_images=value['current_images'])
+            if not cold_receipt and all(interactive.plain_text(part) is not None for part in current['parts']):
+                value['plain_input_key'] = _history_key([current])
+                value['can_fork_plain_input'] = bool(history and value['messages_history'] and not followup)
         else:
             # 回填的最后一条是工具结果。本次业务参数仍须经过首轮相同的能力检查。
             interactive.text_turn({**plain, 'contents': [{'role': 'user', 'parts': [{'text': '工具回执'}]}]})
@@ -473,6 +479,14 @@ class TuiSupervisor:
                 if checkpoint_scope != scope:
                     value['history_origin'] = scope
             if checkpoint_scope in self.attached:
+                prior = [job for job in self.jobs.values() if job.checkpoint_scope == checkpoint_scope]
+                if value['can_fork_plain_input'] and prior and all(
+                        job.value['plain_input_key'] != value['plain_input_key'] for job in prior):
+                    # 已登记的原作业保留占用。待重放的旧输入仍按原会话回执拦截。
+                    _guard_prompt_receipts(self.sessions / checkpoint_scope, (
+                        value['prompt_sha256'], _history_key(body['contents']),
+                        'recovery-' + value['plain_input_key']))
+                    raise InputError('agy_tui_session_busy', diagnostic_code='agy_tui_distinct_text_history')
                 raise InputError('agy_tui_session_busy')
             chosen = self._choose(checkpoint_scope, value, history, verified_history=verified_history)
             previous = chosen[0] or {}
@@ -577,7 +591,8 @@ class TuiSupervisor:
             self.credential_generation, self.credential_identity = generation, token
             if value['tool_definitions'] and not callable(getattr(chosen[3], 'tool_definitions', None)):
                 raise InputError('agy_tui_caller_tools_unsupported:/body/tools')
-            job = TurnJob(value['api_token_id'], threading.Event(), value, until, scope, chosen[2])
+            job = TurnJob(value['api_token_id'], threading.Event(), value, until, scope, chosen[2],
+                          checkpoint_scope=checkpoint_scope)
             self.jobs[request_id] = job
             if checkpoint_scope:
                 self.attached.add(checkpoint_scope)
@@ -661,7 +676,8 @@ class TuiSupervisor:
             # 结果仍归属原已提交的模型轮，不能用不同指令领取原进程的结果。
             raise InputError('agy_tui_tool_system_prompt_changed')
         value['tool_definitions'] = original.value['tool_definitions']
-        following = TurnJob(original.api_token_id, original.cancelled, value, until, scope, revision)
+        following = TurnJob(original.api_token_id, original.cancelled, value, until, scope, revision,
+                            checkpoint_scope=original.checkpoint_scope)
         self.jobs[value['request_id']] = following
         original.following = following
         self.condition.notify_all()
@@ -747,6 +763,17 @@ class TuiSupervisor:
                         if (not verified_history or (required_actor and required_actor.actor.alive())
                                 or not isinstance(old_prompt, str) or not SESSION_KEY.fullmatch(old_prompt)
                                 or old_prompt == prompt_sha256 or not isinstance(previous.get('request_id'), str)):
+                            prior_input = previous.get('plain_input_key')
+                            has_prior_input = isinstance(prior_input, str) and SESSION_KEY.fullmatch(prior_input)
+                            # 旧活动档案保存提示摘要时，沿用同一种摘要比较纯文本。
+                            distinct = (prior_input != value['plain_input_key'] if has_prior_input else
+                                        not previous.get('history_prompt_key') and isinstance(old_prompt, str)
+                                        and SESSION_KEY.fullmatch(old_prompt) and old_prompt != prompt_sha256)
+                            if value['can_fork_plain_input'] and isinstance(previous.get('request_id'), str) and distinct:
+                                _guard_prompt_receipts(folder, (prompt_sha256, _history_key(value['body']['contents']),
+                                                               'recovery-' + value['plain_input_key']))
+                                raise InputError('agy_tui_session_uncertain',
+                                                 diagnostic_code='agy_tui_distinct_text_history')
                             raise InputError('agy_tui_session_uncertain')
                         # 原作业的写入状态仍待核对，新问题只能使用独立的工作区。
                         previous = {'phase': 'empty', 'model': previous.get('model'),
@@ -906,6 +933,8 @@ class TuiSupervisor:
                 'workspace': workspace, 'request_id': value['request_id'], 'prompt_sha256': value['prompt_sha256']}
             if value['history_prompt_key']:
                 active_state['history_prompt_key'] = True
+            if value['plain_input_key'] is not None:
+                active_state['plain_input_key'] = value['plain_input_key']
             atomic_json(state, active_state)
         def tool_projection(current):
             # 停止词可能压住正文及后续工具。只有能按原序立即展示时才开始工具块。

@@ -2016,6 +2016,40 @@ with tempfile.TemporaryDirectory() as folder:
                 assert settle(old)[-1]['status'] == 'cancelled'
                 assert original_state.read_bytes() == original_active
 
+            live_text, release_text = Event(), Event()
+            def hold_text(actor, prompt, until, cancelled, *, before_write, **options):
+                if prompt != '合成的在途文本':
+                    return regular_ask(actor, prompt, until, cancelled, before_write=before_write, **options)
+                before_write()
+                live_text.set()
+                assert release_text.wait(3)
+                raise InputError('request_cancelled')
+
+            text_flags = {'session': 'ba' * 32, 'generation': 3, 'messages_history': True}
+            old_text = [*confirmed, row('合成的在途文本')]
+            new_text = [*confirmed, row('同窗口独立文本')]
+            with patch.object(Actor, 'ask', hold_text):
+                occupied = submit(260, old_text, **text_flags)
+                try:
+                    assert live_text.wait(3)
+                    for number, contents, independent in [(261, old_text, False), (262, new_text, True)]:
+                        try:
+                            submit(number, contents, **text_flags)
+                        except InputError as error:
+                            assert str(error) == 'agy_tui_session_busy'
+                            assert bool(supervisor.tui_rejections.public_fields(error)) is independent
+                        else:
+                            raise AssertionError('原工作区仍被占用')
+                    text_branch = submit(263, new_text, **text_flags, tui_history_fork=True)
+                    with owner.condition:
+                        assert owner.condition.wait_for(lambda: text_branch in owner.finished, timeout=3)
+                        assert occupied in owner.jobs
+                    assert [item for item in events if item.get('request_id') == text_branch][-1]['status'] == 'completed'
+                finally:
+                    owner.cancel(occupied, 3)
+                    release_text.set()
+                assert settle(occupied)[-1]['status'] == 'cancelled'
+
             owner.close()
             owner = supervisor.TuiSupervisor(config)
             owner.pool.acquire.side_effect = lambda: os.open(os.devnull, os.O_RDONLY)

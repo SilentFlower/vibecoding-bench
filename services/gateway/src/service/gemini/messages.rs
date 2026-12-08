@@ -21,6 +21,7 @@ use uuid::Uuid;
 use crate::error::AppError;
 use crate::service::agent_summary::{describe_action, is_summary_prompt};
 
+use super::websearch::SEARCH_TOOL;
 use super::{
     AGY_IMAGE_MIME_TYPES, gemini_thinking_budget_tier, gemini_thinking_level_tier, prompt_blocked,
 };
@@ -277,7 +278,7 @@ pub(super) fn convert_request(request: &Value) -> Result<ConvertedRequest, AppEr
     }
     if request["tool_choice"]["type"] != "none" && let Some(tools) = request.get("tools") {
         let definitions = tools.as_array().ok_or_else(|| invalid("Messages 工具声明无效"))?
-            .iter().map(|tool| {
+            .iter().filter(|tool| tool["type"] != SEARCH_TOOL).map(|tool| {
                 if tool.get("type").is_some_and(|kind| kind != "custom") || !tool["input_schema"].is_object() {
                     return Err(invalid("反重力 Messages 此入口需要普通函数声明"));
                 }
@@ -296,7 +297,22 @@ pub(super) fn convert_request(request: &Value) -> Result<ConvertedRequest, AppEr
             Some("auto") => json!({"mode":"AUTO"}),
             Some("none") => json!({"mode":"NONE"}),
             Some("any") => json!({"mode":"ANY"}),
-            Some("tool") => json!({"mode":"ANY","allowedFunctionNames":[required_name(&choice["name"])?]}),
+            Some("tool") => {
+                let name = required_name(&choice["name"])?;
+                let filtered = request["tools"].as_array().is_some_and(|tools| {
+                    tools
+                        .iter()
+                        .any(|tool| tool["type"] == SEARCH_TOOL && tool["name"] == name)
+                });
+                if filtered
+                    && !body["tools"][0]["functionDeclarations"]
+                        .as_array()
+                        .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == name))
+                {
+                    return Err(invalid("Messages 指定的 WebSearch 仅支持独立查询"));
+                }
+                json!({"mode":"ANY","allowedFunctionNames":[name]})
+            }
             _ => return Err(invalid("Messages 工具选择类型无效")),
         };
         body["toolConfig"] = json!({"functionCallingConfig": config});
@@ -836,6 +852,46 @@ mod tests {
         request["tool_choice"] = json!({"type":"tool","name":"weather"});
         assert_eq!(convert_request(&request).unwrap()["toolConfig"]["functionCallingConfig"],
             json!({"mode":"ANY","allowedFunctionNames":["weather"]}));
+    }
+
+    /// 核对普通追问的可选搜索声明与独立搜索入口。@return 无。
+    #[test]
+    fn optional_websearch_keeps_messages_and_caller_tools() {
+        let mut request = json!({
+            "messages":[{"role":"user","content":"开始"},{"role":"assistant","content":"收到"},
+                {"role":"user","content":"继续"}],
+            "tools":[{"type":"web_search_20250305","name":"web_search"},
+                {"name":"Read","input_schema":{"type":"object"}}]
+        });
+        let search = super::super::SearchRequest::from_messages(&request).unwrap();
+        assert!(search.is_none());
+        let converted = convert_request(&request).unwrap();
+        assert_eq!(converted["contents"][2]["parts"][0]["text"], "继续");
+        assert_eq!(
+            converted["tools"][0]["functionDeclarations"],
+            json!([{"name":"Read","parameters":{"type":"object"}}])
+        );
+        request["tool_choice"] = json!({"type":"tool","name":"web_search"});
+        assert!(matches!(
+            convert_request(&request),
+            Err(AppError::BadRequest(_))
+        ));
+        request.as_object_mut().unwrap().remove("tool_choice");
+        request["tools"].as_array_mut().unwrap().pop();
+        assert!(
+            super::super::SearchRequest::from_messages(&request)
+                .unwrap()
+                .is_none()
+        );
+        request["messages"] =
+            json!([{"role":"user","content":"Perform a web search for the query: source"}]);
+        assert_eq!(
+            super::super::SearchRequest::from_messages(&request)
+                .unwrap()
+                .unwrap()
+                .query,
+            "source"
+        );
     }
 
     /// 核对旧工具资料、只读附件及实时回填沿用的身份。@return 无。

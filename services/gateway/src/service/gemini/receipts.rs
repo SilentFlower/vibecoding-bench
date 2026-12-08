@@ -19,6 +19,7 @@ pub(super) struct BatchKey {
     prefix: String,
     pub(super) shape: String,
     pub(super) followup: bool,
+    pub(super) text_history: bool,
     pub(super) verified_history: bool,
     pub(super) history_fork: Option<AppError>,
 }
@@ -51,9 +52,15 @@ impl BatchKey {
             prefix: by_prefix,
             shape: digest(&arguments),
             followup: false,
+            text_history: false,
             verified_history: false,
             history_fork: None,
         }
+    }
+
+    /// 当前身份是否能凭完整公开历史独立执行。@return 可按普通账号准入时为真。
+    pub(super) fn is_portable_history(&self) -> bool {
+        self.verified_history || self.history_fork.is_some()
     }
 
     /// 为同一已回填批次之后的新问题创建可重读身份。@param body 完整新正文摘要。@param verified_history 原结果是否已按正文核对。@return 独立且无旧批次别名的键。
@@ -66,7 +73,25 @@ impl BatchKey {
             calls: String::new(),
             shape: self.shape.clone(),
             followup: true,
+            text_history: false,
             verified_history,
+            history_fork: None,
+        }
+    }
+
+    /// 以完整正文登记同会话中的普通文本提交。@param token 入口令牌。@param model 公开模型。
+    /// @param session 显式会话。@param body 正文摘要。@return 独立于工具组的重读身份。
+    pub(super) fn text_history(token: i64, model: &str, session: &str, body: &str) -> Self {
+        let exact = digest(("tui_text_history", token, model, session, body));
+        Self {
+            prefix: exact.clone(),
+            exact,
+            token,
+            calls: String::new(),
+            shape: String::new(),
+            followup: false,
+            text_history: true,
+            verified_history: false,
             history_fork: None,
         }
     }
@@ -89,6 +114,7 @@ impl BatchKey {
             calls: String::new(),
             shape: self.shape.clone(),
             followup: false,
+            text_history: false,
             verified_history: false,
             history_fork: Some(fallback),
         }

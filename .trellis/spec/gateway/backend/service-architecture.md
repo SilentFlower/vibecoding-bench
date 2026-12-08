@@ -2200,7 +2200,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 
 - 已鉴权的 `POST /v1/messages` 按正文中的 `gemini-*` 模型进入反重力。`stream: true` 返回 Anthropic SSE，缺省返回 Anthropic JSON。目录模型与账号权限沿现有 Gemini 准入校验。
 - 普通 Messages 请求可带 `thinking: {"type":"enabled","budget_tokens":<正整数>}` 或顶层 `output_config.effort`。思考选项作为网关内部的档位偏好，生成正文沿原有 Gemini 形状。
-- 唯一工具声明 `{"type":"web_search_20250305","name":"web_search"}` 时，解析最后一条用户消息的文本查询及可选的 `allowed_domains` 或 `blocked_domains`。兼容 Claude Code 的 `Perform a web search for the query: ` 前缀。
+- 唯一工具声明 `{"type":"web_search_20250305","name":"web_search"}` 对应单条用户查询、显式选择 WebSearch 或带 Claude Code 搜索前缀的查询时，解析最后一条用户消息的文本及可选的 `allowed_domains` 或 `blocked_domains`。兼容 Claude Code 的 `Perform a web search for the query: ` 前缀。
 - 发送器私有 `POST /internal/agy/search` 使用已有 `AgySubmission`、Bearer 和环境归属。操作正文为 `{"query":<非空字符串>,"previous_request_id":<原作业 UUID 或 null>}`。监督器命令为 `search`，成功时先发 `search_result`，再发同请求的 `job_finalized`。
 
 ### 3. Contracts
@@ -2212,6 +2212,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 - AGY 返回的栅格图片 `inlineData` 按源 MIME 与 Base64 数据生成 Markdown 图片文本。Messages JSON 使用 `text` 内容块，SSE 使用 `text_delta`，都保留原 Part 顺序。原生 Gemini JSON 和 SSE 保留 `inlineData` 结构，原生 `thinkingConfig` 沿账号环境共同合同。
 - 会话依次使用正文中合法的显式值、`X-Claude-Code-Session-Id`、`X-Session-Id`。网关在反重力域内结合 API 令牌派生选号键，管理诊断显示原始 Session ID。待回填轮的搜索复用同令牌、显式会话、模型和查询所对应的原账号许可。该轮的相同查询复用原搜索回执，每次回包按请求的域名规则过滤。
 - 发送器以固定原版 `agy 1.5.9` 的 `-p` 和 `stream-json` 输入、输出执行 `search_web`。只读取本次成功工具步骤的 SQLite 轨迹结构，使用原生标题和 URL。外部回包在收口后生成同 ID 的 `server_tool_use` 和 `web_search_tool_result`。一次成功搜索计为 `usage.server_tool_use.web_search_requests = 1`。
+- 普通 Messages 生成忽略可选 WebSearch 声明，保留普通工具与原历史。调用方通过 `tool_choice` 指定 WebSearch 时，以独立搜索形态接受。常规生成中指向已筛除声明的显式选择返回 400。
 - 来源规则按域名和子域匹配。固定原版对 `vertexaisearch.cloud.google.com` 的 Google 跳转只保存跳转地址和标题。存在非空允许域或禁止域列表时省略这类链接。无域名规则时保留原链接。来源标题仅用于显示。
 
 ### 4. Validation & Error Matrix
@@ -2221,6 +2222,8 @@ transport.submit(prepared, body, ttfb_timeout).await
 | Messages 思考选项缺省或无法映射 | 使用该模型原有的目录选号规则 |
 | Messages 图片 MIME 不受支持或 Base64 无效 | 省略该图片 Part，记录脱敏告警，保留其余内容 |
 | 空查询、无效域名或同时声明允许域与禁止域 | HTTP 400 |
+| 普通追问同时带可选 WebSearch 和 Read | 正常生成，Read 留在实际工具目录 |
+| 混合目录强制选择已筛除的 WebSearch | HTTP 400，使用独立查询时进入受管 WebSearch |
 | 域规则过滤掉全部来源 | 成功的 `web_search_tool_result`，`content` 为 `[]` |
 | 原作业失败或无法核验来源回执终态 | `web_search_tool_result_error`，`error_code` 为 `unavailable` |
 
@@ -2237,6 +2240,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 - `messages_prompt_hook_*` 核对两种钩子文本形状的 `systemInstruction` 和历史前缀，以及普通系统提示和分批工具结果的顺序。
 - `messages_tool_result_system_supplements_keep_the_cached_prefix` 核对四轮累积历史中的两批任意补充、工具回填 ID、`systemInstruction` 和已发送的消息前缀。`messages_read_truncation_notice_keeps_its_position_across_tool_turns` 核对 Read 截断提示及普通用户轮的系统归属。`verify_agy_native_loopback.py --messages-search` 核对截断提示和后台任务通知在实际出站中唯一出现、排在原工具结果之后且维持原顺序。
 - `verify_agy_native_loopback.py --image <离线测试镜像> --messages-search` 核对来源直链与跳转、允许域与禁止域、无域规则、重复查询、账号和工具回填 ID、取消清理。
+- `optional_websearch_keeps_messages_and_caller_tools` 核对普通追问的 Read 目录、独立搜索和显式选择的受控错误。
 - 同一回环核对思考选号、目录缺档、显式档位和改 effort 后的同账号工具续轮。用同一图片源核对 Messages JSON 和 SSE 的 Markdown 数据及顺序，以及原生 Gemini 两种响应的原始 `inlineData` 和终态。
 - 加 `--claude-code <可执行文件>` 核对真实客户端 `searchCount=1`、来源链接和后续生成。真实 Google 联网由有授权的测试账号单独验收。
 
@@ -2329,7 +2333,9 @@ transport.submit(prepared, body, ttfb_timeout).await
 - V2 到期后，未交付有效响应且未登记新工具批次时，凭原作业的匹配退出回执和 `tool_history_ready=true` 登记一次历史恢复。旧首输出截止后的取消和总生成到期各自核对终态。候选按完整工具历史摘要校验，已送达的结果从历史导入。
 - 同一账号、环境代次及实际尝试的可信 job_finalized 确认关闭后，暂时性失败、超时或取消可以原样历史恢复一次。维护取消适用同一证明。原工具结果只导入历史。明确未发送时恢复原阶段和额度。已登记的重复请求、送达未知以及不匹配的环境回执保留实际发送保护。原样重试及追加固定 Claude Code 断流提示的请求共用额度。实际派发时保留新请求中的提示。恢复会产生实际模型用量。
 - V2 工具失败先结算回执。可接回原作业或重读同正文的有效响应时优先复用。真实新增输入须在追加系统补充前识别。固定断流提示仍按去除该提示后的正文身份认领。
-- 原轮无法接回时，显式 Messages 会话可用当前合法历史打开独立工作区。已知原工具组时核对原令牌、会话、账号、调用参数和签名。合法压缩历史仍可随新执行导入。已占用的原作业保留自己的回执，新执行按账号正常准入。
+- 原轮无法接回时，显式 Messages 会话可用当前合法历史打开独立工作区。已知原工具组时核对原令牌、会话、账号、调用参数和签名。合法压缩历史仍可随新执行导入。原工具源已关闭且回执失败后，完整合法工具历史和明确新增指令可携带本次合法工具目录独立生成。已占用的原作业保留自己的回执，新执行按账号正常准入。
+- 原组独立历史在首次发送权认领前优先核对原账号。在原账号停接、环境准备失败或同代发送器不可达时，沿当前令牌权限、模型能力和正常容量选用其他 V2 账号。发送器状态核对环境、代次和实际 V2 后端。原组回执继续从原尝试收尾。首次独立回执及之后的新工具登记于实际发送账号。
+- 显式 Messages 会话的完整纯文本追问在 V2 提交前按令牌、模型、公开会话和规范化业务正文登记。同文在途请求读同一输出。已核实登记前的纯文本占用拒绝可以沿同一领取权重新准备独立工作区。成功或失败后的原样重发沿现有 409 防重。后续新问题凭完整历史区分。
 - 独立执行使用令牌、公开会话和完整正文摘要认领，数据库在派发前按精确键登记。同一正文的并发重发共享在途或可重读回复。对应原响应不可重读且可用的原生恢复已结束时，后续 HTTP 可使用已成功但字节过期的回执或已收口的 `orphaned` 回执取得新尝试。旧版已关闭且缺少工具源的普通作用域失败回执也适用。后继记录以原尝试身份指向上一回执，原状态及晚到终态仍按各自所有者更新。
 - `orphaned` 只在显式 V2 Messages 的完整工具历史路径上登记。要求本次实际作业已确认收口，失败具备超时或暂时性依据，且未交付新工具批次。现有可验证的原历史恢复优先。没有终态的原样重发继续受原发送边界约束。
 - 只采纳同尝试、账号和环境的 V2 登记前拒绝作为重新准入依据。旧发送器对新信封的 422 和旧内核的已知能力拒绝释放本次未派发的许可。V1 和 Gemini 沿原有恢复额度与错误投影。
@@ -2365,7 +2371,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 - 连接断开只表示传输状态未知。收到匹配的 `history_closed` 后才具备历史接续的退出依据。网关重启会丢失进程内的待续轮归属。
 - 已停放冷回填经历 120 秒首输出超时后，当前会话带完整工具组和「继续」可以走独立历史。以前的工具由原回执持有，历史只导入已经提供的结果。将回填发到其它公开会话，或提交不完整的当前工具组，沿原归属和输入校验拒绝。
 - 并行两工具的首块已开始时，完成批次用原索引补 `input_json_delta` 和 `content_block_stop`，再依原序交付第二块。收到开始帧的客户端等待工具块结束后再提交结果。
-- 并行 Read 的结果已经送达时，客户端先接收 `ping`，随后接收实际续答。若原续答的提交状态未知，在原会话携带已核验的原结果并追加「继续」，以独立回执发起新一轮。替换结果值会破坏历史校验。继续时携带原 ID 和原结果正文。
+- 并行 Read 的结果已经送达时，客户端先接收 `ping`，随后接收实际续答。若原续答的提交状态未知，在原会话携带已核验的原结果并追加「继续」，以独立回执发起新一轮。接回原轮时核对原 ID 和原结果正文。替换结果值会使精确接续证明失效。
 
 ### 6. Tests Required
 
@@ -2374,6 +2380,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 - `messages_tool_start_precedes_the_confirmed_batch` 核对首帧、合并前缀、原索引和其他响应格式。`messages_open_tool_requires_a_confirmed_batch` 核对已开始工具收到错误或提前结束时的 SSE 终态。
 - `verify_agy_native_loopback.py --tool-receipts` 以两笔重叠的原版调用验证 Scanner 帧归属，并重放一笔侧调用的空会话。核对真实 EOF 失败的 16 次重试、一次历史恢复、恢复用尽的 400、跨重启回执、维护收口恢复与成功记录存储异常。`--continuation-modes` 同时核对 Gemini Claim 占位签名。`--tool-deadlines` 核对长工具等待和已回收响应的 410。
 - `tui_tool_delivery_requires_the_original_environment_and_revision` 核对送达归属。`messages_progress_opens_sse_without_a_model_output` 校验 `ping` 和真实 SSE 终态。`delivered_tool_replay_remains_retryable_during_expired_generation_settlement` 区分在收口的 503 与成功缓存过期的 410。固定 V2 回环跨过 120 秒验证送达后的响应继续，再以总期限对照验证退出证明、一次历史恢复、新工具及重复回填。
+- `verify_agy_native_loopback.py --tool-history-timeout-recovery` 验证新工具声明、双名额文本独立执行、满额等待、旧账号停接和准备失败。核对同文的一次主派发、可选搜索的零派发、备用账号的新工具单次送达和未获准时的零派发。
 - `verify_agy_native_loopback.py --tool-history-timeout-recovery --capture-off` 使用固定 CLI 真实 PTY 和合成工具边界，经真实网关、发送器与 SQLite 验证 503、旧 `active` 和失败回执、同窗口并发防重、网关重启后读回依据和新工具回填。
 - `tui_uncertain_tool_receipt_admits_only_a_scoped_followup_with_the_original_results` 核对原失败、旧状态仍为发送中、固定断流提示和迟到终态。用 `verify_agy_gemini.py` 验证两项 Read 回填后的 409、流式与非流式并发续答和原回执防重。`test_tui_releases_failed_session_and_keeps_submitted_prompt_guard` 核对原进程冻结代次、换代后停放历史、结果只读导入，以及恢复后重启、相同文字的新问题和下一次工具回填。
 

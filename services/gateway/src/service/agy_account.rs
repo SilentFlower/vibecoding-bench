@@ -501,6 +501,27 @@ impl AccountService {
         &self,
         request: AgySelectionRequest<'_>,
     ) -> Result<(usize, Account, SchedulingRequest), AppError> {
+        self.select_agy_smart_excluding(request, &[], true).await
+    }
+
+    /// 对独立历史按正常额度准入，排除已确认不可用的账号。
+    /// @param request 入口令牌与模型能力条件。@param unavailable 本次提交前已排除的账号。
+    /// @return 实际档位、账号和调度租约。
+    pub(crate) async fn select_agy_history_account(
+        &self,
+        request: AgySelectionRequest<'_>,
+        unavailable: &[i64],
+    ) -> Result<(usize, Account, SchedulingRequest), AppError> {
+        self.select_agy_smart_excluding(request, unavailable, false)
+            .await
+    }
+
+    async fn select_agy_smart_excluding(
+        &self,
+        request: AgySelectionRequest<'_>,
+        unavailable: &[i64],
+        original_receipt: bool,
+    ) -> Result<(usize, Account, SchedulingRequest), AppError> {
         let mut account_scope = request.receipt_account;
         let mut include_refreshing = true;
         loop {
@@ -513,11 +534,16 @@ impl AccountService {
                         include_refreshing,
                     )
                     .await?;
-                if let Some(id) = account_scope {
-                    candidates.retain(|candidate| candidate.account.id == id);
-                }
-                self.rank_agy_candidates(&request, candidates, account_scope.is_none())
-                    .await
+                candidates.retain(|candidate| {
+                    account_scope.is_none_or(|id| candidate.account.id == id)
+                        && !unavailable.contains(&candidate.account.id)
+                });
+                self.rank_agy_candidates(
+                    &request,
+                    candidates,
+                    !original_receipt || account_scope.is_none(),
+                )
+                .await
             })
             .await
             .map_err(|_| AppError::AdmissionLimited { retry_after: 1 })??;
