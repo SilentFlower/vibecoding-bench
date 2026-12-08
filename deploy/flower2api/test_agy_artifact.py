@@ -1942,6 +1942,129 @@ with tempfile.TemporaryDirectory() as folder:
             assert settle(read_response)[-1]['status'] == 'completed'
             assert delivered[-1] == read_result and len(delivered) == tool_deliveries + 1
             assert supervisor.read_private(folder / 'unresolved' / (old_prompt + '.json')) == pending
+
+            def park_bash(number, session):
+                '''生成并真实收口待回填的合成原轮。@param number 原编号。@param session 公开会话。@return 同会话参数。'''
+                flags = {'session': session, 'tools': bash_tools, 'generation': 3, 'messages_history': True}
+                tool_waiting.clear()
+                origin = submit(number, bash_input, **flags)
+                assert tool_waiting.wait(3)
+                owner.finish_tools({**parked, 'request_id': str(UUID(int=number + 1)),
+                                    'previous_request_id': origin}, Event())
+                assert settle(origin)[-1]['history_closed']['request_id'] == origin
+                return flags
+
+            regular_ask = Actor.ask
+            cold_written = Event()
+            def cold_wait(actor, prompt, until, cancelled, *, before_write, **options):
+                if prompt != '根据本轮已提供的工具结果继续完成原任务。':
+                    return regular_ask(actor, prompt, until, cancelled, before_write=before_write, **options)
+                assert actor.history and actor.previous is None
+                before_write()
+                options['diagnostic'].observe('prompt_written_ms')
+                cold_written.set()
+                assert cancelled.wait(3)
+                raise InputError('request_cancelled')
+
+            def checkpoint(session):
+                public_scope = sha256(json.dumps([*identity, 3, session]).encode()).hexdigest()
+                return owner.sessions / public_scope / 'session.json'
+
+            tool_deliveries = len(delivered)
+            verified = park_bash(220, 'ac' * 32)
+            with patch.object(Actor, 'ask', cold_wait):
+                pending_cold = submit(222, bash_history, **verified)
+                assert cold_written.wait(3)
+                assert owner.cancel(pending_cold, 3, first_output_timeout=True)
+                assert settle(pending_cold)[-1]['status'] == 'cancelled'
+                assert actors[-1].closed
+            stopped_path = checkpoint(verified['session'])
+            stopped = supervisor.read_private(stopped_path)
+            assert stopped['phase'] == 'empty' and stopped['stop_history_key'] == supervisor._history_key(bash_history)
+            assert supervisor._restore_visible_history(stopped_path.parent, stopped['visible_history'],
+                                                       stopped['stop_history_key']) == bash_history
+            try:
+                submit(223, bash_history, **verified)
+            except InputError as error:
+                assert str(error) == 'agy_tui_session_uncertain'
+            else:
+                raise AssertionError('已超时的原工具回填重新提交')
+            normal = submit(224, [*bash_history, row('超时后继续')], **verified)
+            assert settle(normal)[-1]['status'] == 'completed'
+
+            # 旧版取消后仍留有 active。独立工作区能在旧作业仍占一个物理名额时导入压缩历史。
+            owner.config['max_workers'] = 2
+            shared = park_bash(230, 'ae' * 32)
+            cold_written.clear()
+            with patch.object(Actor, 'ask', cold_wait):
+                old = submit(232, bash_history, **shared)
+                assert cold_written.wait(3)
+                original_state = checkpoint(shared['session'])
+                original_active = original_state.read_bytes()
+                assert json.loads(original_active)['phase'] == 'active'
+                compacted = [row('压缩后的已知前文'), *bash_history[1:], row('继续')]
+                independent = submit(233, compacted, **shared, tui_history_fork=True)
+                with owner.condition:
+                    assert owner.condition.wait_for(lambda: independent in owner.finished, timeout=3)
+                    assert old in owner.jobs and owner.running == 1
+                assert [item for item in events if item.get('request_id') == independent][-1]['status'] == 'completed'
+                assert original_state.read_bytes() == original_active
+                branch = actors[-1]
+                assert branch.history and ''.join(branch.history.pages).count('合成工具回执') == 1
+                assert len(delivered) == tool_deliveries
+                assert owner.cancel(old, 3)
+                assert settle(old)[-1]['status'] == 'cancelled'
+                assert original_state.read_bytes() == original_active
+
+            owner.close()
+            owner = supervisor.TuiSupervisor(config)
+            owner.pool.acquire.side_effect = lambda: os.open(os.devnull, os.O_RDONLY)
+            try:
+                submit(234, [row('无前文请求')], **shared, tui_history_fork=True)
+            except InputError as error:
+                assert str(error) == 'agy_tui_history_unverified'
+            else:
+                raise AssertionError('缺少历史的独立生成进入工作区')
+
+            new_input = [*compacted, row('合成回复', 'model'), row('恢复后调用工具')]
+            new_tools = {**shared, 'tools': read_tools}
+            tool_waiting.clear()
+            tool = submit(235, new_input, **new_tools)
+            assert tool_waiting.wait(3)
+            assert actors[-1].home == branch.home and actors[-1].previous is not None
+            next_history = [*new_input, {'role': 'model', 'parts': [
+                {'text': '合成回复'}, {'functionCall': read_call}]},
+                {'role': 'user', 'parts': [{'functionResponse': read_result}]}]
+            owner.finish_tools({'request_id': str(UUID(int=236)), 'previous_request_id': tool,
+                                'api_token_id': 3, 'body': {'contents': next_history}}, Event())
+            handoff = {'previous_tool_attempt': tool, 'previous_tool_revision': owner.revision}
+            try:
+                submit(237, next_history, **{**new_tools, 'session': 'af' * 32}, **handoff)
+            except InputError as error:
+                assert str(error) == 'tool_continuation_identity'
+            else:
+                raise AssertionError('其它窗口认领了新工具')
+            answer = submit(238, next_history, **new_tools, **handoff)
+            assert settle(answer)[-1]['status'] == 'completed'
+            assert len(delivered) == tool_deliveries + 1 and delivered[-1] == read_result
+            following = [*next_history, row('恢复后工具完成', 'model'), row('继续')]
+            assert settle(submit(239, following, **new_tools))[-1]['status'] == 'completed'
+            assert actors[-1].home == branch.home and original_state.read_bytes() == original_active
+
+            expired = park_bash(240, 'ce' * 32)
+            expired_path = checkpoint(expired['session'])
+            archived = supervisor.read_private(expired_path)
+            archived['parked_tool']['expires_at_ms'] = 0
+            atomic_json(expired_path, archived)
+            try:
+                submit(242, bash_history, **expired)
+            except InputError as error:
+                assert supervisor.tui_rejections.public_fields(error) == {'tui_history_fork_allowed': True}
+            else:
+                raise AssertionError('过期工具回执进入原轮')
+            allowed = submit(243, [*bash_history, row('回执到期后的新问题')], **expired, tui_history_fork=True)
+            assert settle(allowed)[-1]['status'] == 'completed'
+            assert supervisor.read_private(expired_path) == archived and len(delivered) == tool_deliveries + 1
         finally:
             exit_process.set()
             finish_recovery.set()

@@ -42,6 +42,7 @@ SEARCH_URL = 'https://www.iana.org/help/example-domains'
 SEARCH_REDIRECT = 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/fixture'
 SEARCH_REDIRECT_TITLE = 'IANA Redirect Fixture'
 MESSAGES_READ_PATH = '/fixture/large.txt'
+COLD_TOOL_PROMPT = '根据本轮已提供的工具结果继续完成原任务。'
 CUT_OFF_REWRITE = 'Your response above was cut off mid-stream and only your next message is delivered. Write the complete response again from the start — no apology, no mention of the cut-off.'
 
 
@@ -70,7 +71,8 @@ class Upstream(BaseHTTPRequestHandler):
     held_requests = {}
     messages_search = False
     system_reminder = False
-    text_timeout_recovery = False
+    native_v2_fixture = False
+    history_timeout_release = None
     search_held = threading.Event()
     search_release = threading.Event()
     receipt_side_barrier = threading.Barrier(2)
@@ -137,6 +139,13 @@ class Upstream(BaseHTTPRequestHandler):
             record['entity_sha256']=entity_sha256
             self.calls.append(record)
             encoded=json.dumps(body)
+            latest = ' '.join(part['text'] for row in body.get('request', {}).get('contents', [])[-1:]
+                              for part in row.get('parts', []) if isinstance(part.get('text'), str))
+            if self.history_timeout_release is not None and COLD_TOOL_PROMPT in latest:
+                # 保持真实上游连接静默直到网关的首输出截止。
+                self.history_timeout_release.wait(160)
+                self.close_connection = True
+                return
             receipt_side=next((f'AGY_RECEIPT_SIDE_{index}' for index in range(2)
                 if f'AGY_RECEIPT_SIDE_{index}' in encoded),None)
             if receipt_side:
@@ -298,7 +307,7 @@ class Upstream(BaseHTTPRequestHandler):
             value={'cloudaicompanionProject':'synthetic-project','currentTier':{'id':'standard-tier','name':'Standard'}}
         elif ':fetchAvailableModels' in self.path:
             value = {'models': {name: {'model': native, 'displayName': name} for name, native in self.model_mappings.items()}}
-            if self.messages_search or self.text_timeout_recovery:
+            if self.messages_search or self.native_v2_fixture:
                 value.update(defaultAgentModelId=MODEL, agentModelSorts=[{
                     'displayName':'Gemini','groups':[{'displayName':'Gemini','modelIds':[MODEL]}]}])
             if self.messages_search:
@@ -336,7 +345,7 @@ class Upstream(BaseHTTPRequestHandler):
 
     def do_GET(self):
         """提供固定原版启动所需的合成身份，禁止读取真实账号。@return 无。"""
-        if self.text_timeout_recovery and self.path != '/oauth2/v2/userinfo':
+        if self.native_v2_fixture and self.path != '/oauth2/v2/userinfo':
             self.send_error(404)
             return
         require(self.path=='/oauth2/v2/userinfo','原生GET偏离合成身份入口')
@@ -2616,21 +2625,133 @@ def verify_text_timeout_recovery(request, wait_idle, request_ids, log_mode):
             'new_round_submissions': 1, 'following_question': True}
 
 
+
+def verify_tool_history_timeout_recovery(request, wait_idle, database, restart_gateway):
+    """验证已停放回填的真实超时和旧 400 后原窗口续轮。
+    @param request 网关入口。@param wait_idle 原生收口。@param database 隔离库。
+    @param restart_gateway 复用回执数据库重启网关。@return 验收结果。
+    """
+    path, sid = '/v1/messages', str(uuid.uuid4())
+    result_text = 'AGY_HISTORY_FIRST_RESULT'
+
+    def tool_result(raw, name, result):
+        message = json.loads(raw)
+        call, = [part for part in message['content'] if part['type'] == 'tool_use']
+        require(message['stop_reason'] == 'tool_use' and call['name'] == name, '原生工具归属不符')
+        return [{'role': 'assistant', 'content': message['content']},
+                {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': call['id'], 'content': result}]}]
+
+    def check_text(raw):
+        require('本地TLS回复'.encode() in raw, '原生回复缺少合成正文')
+
+    def main_calls():
+        return [call for call in Upstream.calls
+                if any(part.get('text', '').startswith('<USER_REQUEST>\n')
+                       for part in call['body']['request']['contents'][-1]['parts'])]
+
+    body = {'model': MODEL, 'max_tokens': 1024, 'messages': [
+        {'role': 'user', 'content': 'AGY_HISTORY_TOOL 初始工具'}],
+        'tools': [{'name': name, 'input_schema': {'type': 'object',
+                   'properties': {field: {'type': 'string'}}, 'required': [field]}}
+                  for name, field in [('Agent', 'prompt'), ('Read', 'file_path')]]}
+    status, raw = request(path, body, session_id=sid)
+    require(status == 200, '初始工具请求失败。'+str(status)+' '+raw.decode()[:250])
+    old_tools = tool_result(raw, 'Agent', result_text)
+    wait_idle()
+    checkpoint, = Path('/native/agy-tui-sessions').glob('*/*/session.json')
+    parked = json.loads(checkpoint.read_bytes())
+    require('parked_tool' in parked, '原工具轮缺少停放证明')
+
+    Upstream.history_timeout_release = threading.Event()
+    try:
+        cold = {**body, 'stream': True, 'messages': [*body['messages'], *old_tools]}
+        status, raw = request(path, cold, session_id=sid)
+        require(status == 503, '冷回填首输出未超时。'+str(status)+' '+raw.decode()[:240])
+        wait_idle()
+    finally:
+        Upstream.history_timeout_release.set()
+        Upstream.history_timeout_release = None
+    stopped = json.loads(checkpoint.read_bytes())
+    require(stopped['phase'] == 'empty' and stopped.get('stop_history_key'), '冷回填未交接已核对的历史')
+
+    # 重现上一版已经留在生产库中的旧会话和普通作用域失败回执。
+    old_key, old_attempt, scope = database.execute(
+        "SELECT batch_key,attempt_id,session_scope FROM agy_tool_receipts WHERE phase IN ('orphaned','failed')"
+    ).fetchone()
+    require(bool(old_attempt) and scope.startswith('tui:parked:'), '超时尝试未按工具作用域登记')
+    original = {'phase': 'active', 'model': parked['model'], 'request_id': old_attempt,
+                'workspace': parked['workspace'], 'prompt_sha256': stopped['stop_history_key']}
+    checkpoint.write_text(json.dumps(original))
+    with database:
+        database.execute(
+            "UPDATE agy_tool_receipts SET phase='failed',source_id='',source_closed=1,session_scope=? WHERE batch_key=?",
+            (scope.removeprefix('tui:parked:'), old_key))
+    restart_gateway()
+    continued = {**body, 'messages': [{'role': 'user', 'content': '已压缩的公开前文'}, *old_tools,
+                                      {'role': 'user', 'content': '继续'}]}
+    initial_calls = len(main_calls())
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        callers = [pool.submit(request, path, continued, session_id=sid) for _ in range(2)]
+        left, right = (caller.result() for caller in callers)
+    require(left[0] == right[0] == 200,
+            '原窗口并发续轮失败。'+str((left[0], right[0]))+' '+right[1].decode()[:210])
+    for key in ('content', 'usage', 'stop_reason'):
+        require(json.loads(left[1])[key] == json.loads(right[1])[key], '并发重读改变了原回复')
+    check_text(left[1])
+    wait_idle()
+    require(len(main_calls()) == initial_calls + 1 and
+            json.dumps(main_calls()[-1]['body'], ensure_ascii=False).count(result_text) == 1,
+            '历史续轮重复派发或丢失原工具结果')
+    require(json.loads(checkpoint.read_bytes()) == original, '原尝试的 active 检查点被独立执行覆盖')
+
+    following = {**body, 'messages': [*continued['messages'],
+        {'role': 'assistant', 'content': json.loads(left[1])['content']},
+        {'role': 'user', 'content': 'AGY_HISTORY_TOOL 新工具'}]}
+    status, raw = request(path, following, session_id=sid)
+    require(status == 200, '原窗口的新工具请求失败。'+str(status)+' '+raw.decode()[:260])
+    new_tools = tool_result(raw, 'Read', 'AGY_HISTORY_SECOND_RESULT')
+    new_id = new_tools[-1]['content'][0]['tool_use_id']
+    require(new_id != old_tools[-1]['content'][0]['tool_use_id'], '独立执行和原工具共用回填 ID')
+    continued_tool = {**following, 'messages': [*following['messages'], *new_tools]}
+    status, raw = request(path, continued_tool, session_id=sid)
+    require(status == 200, '独立工作区的新工具回填失败。'+str(status)+' '+raw.decode()[:260])
+    check_text(raw)
+    calls = len(Upstream.calls)
+    replay_status, replay_raw = request(path, continued_tool, session_id=sid)
+    require(replay_status == status == 200 and json.loads(replay_raw)['content'] == json.loads(raw)['content']
+            and len(Upstream.calls) == calls, '新工具回填重读重复派发')
+    last = {**body, 'messages': [*continued_tool['messages'],
+        {'role': 'assistant', 'content': json.loads(raw)['content']},
+        {'role': 'user', 'content': '恢复后再问一次'}]}
+    status, raw = request(path, last, session_id=sid)
+    require(status == 200, '原窗口后续文本请求失败。'+str(status)+' '+raw.decode()[:260])
+    check_text(raw)
+    wait_idle()
+    require(database.execute('SELECT phase,attempt_id FROM agy_tool_receipts WHERE batch_key=?', (old_key,)).fetchone()
+            == ('failed', old_attempt), '旧失败回执被独立执行覆盖')
+    deliveries = [json.loads(line) for line in Path('/state/history-tool-deliveries.jsonl').read_text().splitlines()]
+    require(deliveries == [[new_id]], '应只向新工具送达一次结果')
+    return {'first_output_status': 503, 'same_session_reply': True, 'old_receipt_retained': True,
+            'concurrent_submissions': 1, 'old_tool_replay': 0, 'new_tool_and_following_reply': True,
+            'cli': 'fixed_1.5.20', 'tool_boundary': 'fixture'}
+
+
 def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,kernel_selection=False,tool_deadlines=False,parallel_tools=False,
            *, shared_models=False, live_capacity=False, messages_search=False, continuation_modes=False,
            tool_receipts=False, system_reminder=False, reliability=False, candidate_runtime=False,
-           system_reminder_rollback_source=None, text_timeout_recovery=False):
+           system_reminder_rollback_source=None, text_timeout_recovery=False, tool_history_timeout_recovery=False):
     """执行真实公共业务。@param homoglyph 检验系统策略。@param capture_off 验证关闭采集。@param png 核对图片与工具历史。@param installed_adapter 使用镜像内适配器。@param kernel_selection 验证内核切换。@param tool_deadlines 验证跨首轮期限的工具链。@param parallel_tools 验证同名工具。
     @param candidate_runtime 使用候选镜像内置发送器及同批控制网关。
     @param system_reminder_rollback_source 隔离挂载的旧 AGY Python 模块。
-    @param text_timeout_recovery 核对真实交互终端静默后的原会话恢复。@return 脱敏验证摘要。
+    @param text_timeout_recovery 核对普通文本超时。@param tool_history_timeout_recovery 核对工具历史超时。@return 脱敏验证摘要。
     """
     require(os.geteuid()==1001,'原生业务探针必须使用UID1001')
     os.umask(0o077)
     Upstream.png_support=png
     Upstream.messages_search=messages_search
     Upstream.system_reminder=system_reminder
-    Upstream.text_timeout_recovery=text_timeout_recovery
+    native_v2_fixture = text_timeout_recovery or tool_history_timeout_recovery
+    Upstream.native_v2_fixture = native_v2_fixture
     if messages_search:
         Upstream.model_mappings = {**Upstream.model_mappings, MESSAGES_LOW_MODEL: SHARED_MODELS['gemini-3.8-flash-low']}
     if shared_models:
@@ -2648,7 +2769,7 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
         'agy':{'protocol_version':1,'source_sha256':SOURCE_SHA,'module_root':'/opt/v3/python' if installed_adapter else '/opt/orchestrator',
             'binary_path':'/usr/local/bin/agy-1.5.9','work_root':'/state/native',
             'max_workers':3 if live_capacity else 1,'memory_mib':1536 if png or live_capacity or Path('/opt/claude-code').is_file() else 768}}
-    if text_timeout_recovery:
+    if native_v2_fixture:
         candidate, = Path('/run/v3/agy-kernels').iterdir()
         registration = json.loads((candidate / 'kernel.json').read_bytes())
         config['agy'].update(protocol_version=2, backend='agy_tui', adapter_revision=candidate.name,
@@ -2676,12 +2797,12 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
         headers={'x-api-key':'synthetic-admin' if admin else token,'content-type':'application/json'}
         if not admin:headers['X-Synthetic-Ingress']='never-upstream'
         if session_id is not None:headers['X-Session-Id']=session_id
-        if (messages_search or continuation_modes or tool_receipts or system_reminder or text_timeout_recovery) and path=='/v1/messages':
+        if (messages_search or continuation_modes or tool_receipts or system_reminder or native_v2_fixture) and path=='/v1/messages':
             headers['user-agent']='claude-cli/2.1.293 (external, cli)' if body.get('stream') else 'python-httpx/0.28.1'
         value=Request('http://127.0.0.1:5674'+path,data=json.dumps(body).encode() if body is not None else None,headers=headers,
             method='PUT' if body is not None and (path=='/admin/settings' or path.startswith('/admin/accounts/')) else None)
         try:
-            with urlopen(value,timeout=255 if reliability else 125) as response:
+            with urlopen(value,timeout=255 if reliability else 155 if tool_history_timeout_recovery else 125) as response:
                 if response.headers.get('x-cc2api-request-id'):request_ids.append(response.headers['x-cc2api-request-id'])
                 if first_tool_frame or first_chunk:
                     received=[]
@@ -2746,9 +2867,13 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
                 database.execute("INSERT INTO api_tokens(name,token,allowed_accounts,status) VALUES('other','synthetic-other','1','active')")
             if live_capacity:
                 database.execute('UPDATE accounts SET concurrency=3 WHERE id=1')
-        log_mode = 'info' if text_timeout_recovery and capture_off else 'debug'
+        log_mode = 'info' if native_v2_fixture and capture_off else 'debug'
         require(request('/admin/settings',{'request_diagnostics_log_mode':log_mode},admin=True)[0]==200,'测试日志模式设置失败')
         base='/v1beta/models/'+MODEL+':'
+        if tool_history_timeout_recovery:
+            result = verify_tool_history_timeout_recovery(request, wait_idle, database, restart_gateway)
+            database.close()
+            return result
         if text_timeout_recovery:
             result = verify_text_timeout_recovery(request, wait_idle, request_ids, log_mode)
             database.close()
@@ -3024,7 +3149,9 @@ def main():
     parser.add_argument('--reliability', action='store_true')
     parser.add_argument('--system-reminder', action='store_true')
     parser.add_argument('--system-reminder-rollback-source', type=Path)
-    parser.add_argument('--text-timeout-recovery', action='store_true')
+    recovery = parser.add_mutually_exclusive_group()
+    recovery.add_argument('--text-timeout-recovery', action='store_true')
+    recovery.add_argument('--tool-history-timeout-recovery', action='store_true')
     parser.add_argument('--claude-code', type=Path)
     args=parser.parse_args()
     installed_adapter=args.installed_adapter or args.png or args.kernel_selection
@@ -3038,7 +3165,8 @@ def main():
             continuation_modes=args.continuation_modes,tool_receipts=args.tool_receipts,
             system_reminder=args.system_reminder,reliability=args.reliability,candidate_runtime=bool(args.control_image),
             system_reminder_rollback_source=args.system_reminder_rollback_source,
-            text_timeout_recovery=args.text_timeout_recovery)
+            text_timeout_recovery=args.text_timeout_recovery,
+            tool_history_timeout_recovery=args.tool_history_timeout_recovery)
         print(json.dumps(result, ensure_ascii=False))
         return
     require(bool(args.image),'需要明确的固定原版测试镜像')
@@ -3079,7 +3207,7 @@ def main():
             str(folder):{'bind':'/state','mode':'rw'},
             str(folder/'capture'):{'bind':'/flows','mode':'rw'},
             str(folder/'trust.pem'):{'bind':'/etc/ssl/certs/ca-certificates.crt','mode':'ro'}}
-        if args.text_timeout_recovery:
+        if args.text_timeout_recovery or args.tool_history_timeout_recovery:
             from agy_artifact import prepare_registration
             from agy_kernel_release import REGISTRATION_KERNELS
 
@@ -3088,6 +3216,22 @@ def main():
             with tarfile.open(archive, 'r:gz') as packed:
                 packed.extractall(registration, filter='data')
             candidate = registration / REGISTRATION_KERNELS[1]
+            if args.tool_history_timeout_recovery:
+                from agy_kernel import KERNEL_FOLDER, stage
+
+                # 合成账号的原厂模型目录只下发内置工具。仅替换调用方工具边界，其余使用真实 CLI。
+                fixture = folder / 'history-fixture'
+                source = fixture / 'agy_runtime'
+                shutil.copytree(candidate / 'agy_runtime', source)
+                target = source / 'tui_supervisor.py'
+                entry = "if __name__ == '__main__':"
+                module = target.read_text()
+                require(module.count(entry) == 1, '原生监督器入口已变化')
+                test_code = Path(__file__).with_name('fixtures').joinpath('agy_tui_history.py').read_text()
+                target.chmod(0o600)
+                target.write_text(module.replace(entry,
+                    test_code + '\ninteractive.Conversation = install(interactive.Conversation)\n\n' + entry))
+                candidate = fixture / KERNEL_FOLDER / stage(source, fixture)
             volumes[str(candidate)] = {'bind': '/run/v3/agy-kernels/'+candidate.name, 'mode': 'ro'}
             native = folder / 'native'
             native.mkdir(mode=0o700)
@@ -3138,7 +3282,8 @@ def main():
                 ('--live-capacity',args.live_capacity),('--messages-search',args.messages_search),
                 ('--continuation-modes',args.continuation_modes),('--tool-receipts',args.tool_receipts),
                 ('--system-reminder', args.system_reminder),('--reliability',args.reliability),
-                ('--text-timeout-recovery', args.text_timeout_recovery)):
+                ('--text-timeout-recovery', args.text_timeout_recovery),
+                ('--tool-history-timeout-recovery', args.tool_history_timeout_recovery)):
             if enabled:probe.append(flag)
         account_image = candidate_images['account'] if candidate_images else args.image
         container=client.containers.run(account_image,probe,entrypoint=['python3'],detach=True,
@@ -3156,6 +3301,7 @@ def main():
         if args.reliability:evidence=root/'.trellis/.runtime/agy-tool-reliability-private'
         if args.system_reminder:evidence=root/'.trellis/.runtime/agy-system-reminder-private'
         if args.text_timeout_recovery:evidence=root/'.trellis/.runtime/agy-text-timeout-recovery-private'
+        if args.tool_history_timeout_recovery:evidence=root/'.trellis/.runtime/agy-tool-history-timeout-recovery-private'
         if candidate_images:
             evidence = evidence.with_name(evidence.name + '-candidate')
         if evidence.exists():shutil.rmtree(evidence)

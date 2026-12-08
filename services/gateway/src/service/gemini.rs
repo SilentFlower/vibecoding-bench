@@ -327,6 +327,10 @@ impl ContinuationClaim {
                 .is_some_and(|key| key.verified_history)
     }
 
+    fn tui_history_fork(&self) -> Option<&AppError> {
+        self.fresh_batch.as_ref()?.history_fork.as_ref()
+    }
+
     async fn finish_success(&mut self) {
         self.settled = true;
         if !matches!(
@@ -345,9 +349,9 @@ impl ContinuationClaim {
         }
     }
 
-    async fn finish_failure(&mut self, retry: bool) -> Result<(), AppError> {
+    async fn finish_failure(&mut self, phase: &str) -> Result<(), AppError> {
         self.release_original_turn();
-        if !retry {
+        if phase != "retry" {
             self.replay.discard_runtime_contents();
         }
         self.service
@@ -356,7 +360,7 @@ impl ContinuationClaim {
                 &self.receipt.key,
                 &self.replay.request_id,
                 "sending",
-                if retry { "retry" } else { "failed" },
+                phase,
             )
             .await?;
         self.settled = true;
@@ -1552,6 +1556,112 @@ impl GeminiService {
                 .await;
             receipt = self.receipts.find(&key).await?;
         }
+        let has_suffix = has_followup_after_results(batch.contents);
+        let new_input = user_followup && has_suffix;
+        if let Some(session) = explicit_session
+            && matches!(protocol, ResponseProtocol::Messages)
+            && (new_input || !has_suffix)
+            && batch.pair(&batch.calls).is_some()
+            && receipt.as_ref().is_none_or(|entry| {
+                entry.token == token.id
+                    && eligible(entry.account)
+                    && entry.scope == receipt_scope(&entry.scope, Some(session))
+                    && !entry.scope.is_empty()
+                    && entry.shape == key.shape
+                    && batch.matches_signatures(&entry.signatures)
+            })
+        {
+            let scoped_replay = |entry: &Receipt| {
+                self.registry()
+                    .replays
+                    .get(&entry.key)
+                    .filter(|replay| {
+                        replay.account_id == entry.account
+                            && replay.session_scope.as_deref() == Some(session)
+                            && (entry.attempt.is_empty() || replay.request_id == entry.attempt)
+                            && replay.retained(Instant::now())
+                    })
+                    .cloned()
+            };
+            let readable = |entry: &Receipt, replay: &ToolReplay| {
+                replay.body_key == body_key
+                    && (replay.pending()
+                        || entry.phase == "success" && replay.response_error().is_none())
+            };
+            let origin = receipt.as_ref();
+            // 旧版普通作用域也记录过 V2 尝试。实际发送后端要到现有账号绑定准备时才能确认。
+            let fallback = origin.map_or_else(mismatch, |entry| {
+                if !entry.body.is_empty() && entry.body != body_key {
+                    return mismatch();
+                }
+                match entry.phase.as_str() {
+                    "success" => AppError::AgyToolResponseExpired,
+                    "failed" | "orphaned" => {
+                        continuation_terminal(entry, "原尝试失败，恢复额度已用尽或收口未确认")
+                    }
+                    "sending" | "waiting" => {
+                        continuation_terminal(entry, "原尝试未确认结束，暂不可安全重新提交")
+                    }
+                    _ => AppError::ServiceUnavailable("AGY 原工具轮需要原 V2 历史".into()),
+                }
+            });
+            let mut fork = key.history_fork(session, &body_key, fallback.clone(), None);
+            if let Some(saved) = self.receipts.find_history_fork(&fork).await? {
+                if !eligible(saved.account) || saved.scope != tool_scope(true, Some(session)) {
+                    return Err(mismatch());
+                }
+                if let Some(replay) =
+                    scoped_replay(&saved).filter(|replay| readable(&saved, replay))
+                {
+                    return Ok(Some(Continuation::Replay(replay)));
+                }
+                if matches!(saved.phase.as_str(), "orphaned" | "success") {
+                    // 前一分支仍留在账本。竞争的读者都计算出同一个后续认领键。
+                    fork = key.history_fork(session, &body_key, fallback, Some(&saved.attempt));
+                    let mut next =
+                        Receipt::new(&fork, saved.account, saved.scope, None, saved.signatures);
+                    next.source = saved.attempt;
+                    return Ok(Some(Continuation::History(fork, body_key, Some(next))));
+                }
+                fork.exact = saved.key.clone();
+                return Ok(Some(Continuation::History(fork, body_key, Some(saved))));
+            }
+            if let Some(origin) = origin {
+                let tui_owned = origin.scope.starts_with("tui:");
+                let distinct = new_input && origin.body != body_key;
+                let compacted = origin.key != key.exact
+                    && tui_owned
+                    && matches!(origin.phase.as_str(), "waiting" | "ready");
+                let in_place = tui_owned
+                    && origin.key == key.exact
+                    && matches!(origin.phase.as_str(), "sending" | "failed" | "retry")
+                    && distinct
+                    && (origin.scope.starts_with(TUI_PARKED_SCOPE)
+                        || origin.body == batch.results_body_key(token.id, model, body)?);
+                let unreachable = origin.source_closed
+                    && (matches!(origin.phase.as_str(), "orphaned" | "success")
+                        || origin.phase == "failed" && !tui_owned && origin.source.is_empty());
+                let replay = scoped_replay(origin);
+                let different_live_input = distinct
+                    && replay
+                        .as_ref()
+                        .is_some_and(|replay| replay.body_key != body_key && replay.pending());
+                let unreadable = unreachable
+                    && !replay
+                        .as_ref()
+                        .is_some_and(|replay| readable(origin, replay));
+                if !in_place && (compacted || different_live_input || unreadable) {
+                    let next = Receipt::new(
+                        &fork,
+                        origin.account,
+                        tool_scope(true, Some(session)),
+                        None,
+                        batch.signature_keys().collect(),
+                    );
+                    return Ok(Some(Continuation::History(fork, body_key, Some(next))));
+                }
+            }
+        }
         if let Some(entry) = &receipt {
             if batch.archive_only {
                 return Err(mismatch());
@@ -1739,7 +1849,7 @@ impl GeminiService {
                     }
                     match receipt.as_ref().map(|receipt| receipt.phase.as_str()) {
                         Some("success") => return Err(AppError::AgyToolResponseExpired),
-                        Some("failed") => {
+                        Some("failed" | "orphaned") => {
                             return Err(continuation_terminal(
                                 receipt.as_ref().unwrap(),
                                 "原尝试失败，恢复额度已用尽或收口未确认",
@@ -1816,7 +1926,10 @@ impl GeminiService {
         body: &Value,
     ) -> Result<Continuation, AppError> {
         let scope = if let Some(receipt) = receipt.as_ref().filter(|receipt| {
-            key.followup || receipt.scope.starts_with(TUI_PARKED_SCOPE) || receipt.phase == "retry"
+            key.followup
+                || key.history_fork.is_some()
+                || receipt.scope.starts_with(TUI_PARKED_SCOPE)
+                || receipt.phase == "retry"
         }) {
             receipt_scope(&receipt.scope, explicit_session)
         } else {
@@ -1825,7 +1938,9 @@ impl GeminiService {
         let batch = ToolBatch::read(body)?.ok_or_else(|| tool_mismatch(None))?;
         let fresh_batch = receipt
             .as_ref()
-            .is_none_or(|receipt| key.followup && receipt.attempt.is_empty())
+            .is_none_or(|receipt| {
+                (key.followup || key.history_fork.is_some()) && receipt.attempt.is_empty()
+            })
             .then(|| key.clone());
         let receipt = receipt.unwrap_or_else(|| {
             Receipt::new(
@@ -2437,6 +2552,11 @@ async fn execute(
                 .map_err(|_| AppError::ServiceUnavailable("AGY环境准备超时".into()))??,
             )
         };
+        if !transport.is_agy_tui()
+            && let Some(fallback) = claim.as_ref().and_then(ContinuationClaim::tui_history_fork)
+        {
+            return Err(fallback.clone());
+        }
         if claim.as_ref().is_some_and(|claim| {
             claim.history_only && claim.receipt.scope.starts_with("tui:") && !transport.is_agy_tui()
         }) {
@@ -2556,7 +2676,7 @@ async fn execute(
                     &request_id, token.id, snapshot, &model.resolved, native_model,
                     json!({"query":search.query,"previous_request_id":previous}),
                     AgySystemPromptPolicy::default(), deadline, false, false, false, false,
-                    AgyOperation::Search, None, None, false, false, false, false,
+                    AgyOperation::Search, None, None, false, false, false, false, false,
                 ).await.ok()?;
                 websearch::read_receipt(upstream, &request_id, current.id, deadline).await
             } => result,
@@ -2634,8 +2754,19 @@ async fn execute(
         &wire_body,
         streaming,
     );
+    let submit_history_fork = claim
+        .as_ref()
+        .and_then(ContinuationClaim::tui_history_fork)
+        .is_some();
     if let Some(observer) = observation.as_mut() {
         observer.track_scheduling(scheduling.clone());
+        if submit_history_fork {
+            observer.continuation_path(
+                transport.tool_continuation_mode(),
+                true,
+                Some("tui_history_fork"),
+            );
+        }
     }
     if let Some(observer) = observation.as_mut()
         && let Some(claim) = claim.as_ref().filter(|claim| {
@@ -2725,6 +2856,7 @@ async fn execute(
                     streaming, matches!(protocol, ResponseProtocol::Messages),
                     claim.as_ref().is_some_and(ContinuationClaim::tui_tool_followup),
                     claim.as_ref().is_some_and(ContinuationClaim::tui_tool_history_verified),
+                    submit_history_fork,
                 ) => upstream,
             };
             let upstream = match upstream {
@@ -2749,7 +2881,7 @@ async fn execute(
                 }
             }
             if !upstream.status().is_success() {
-                if runtime_transport::agy_rejected_before_send(&upstream)
+                if runtime_transport::agy_rejected_before_send(&upstream, submit_history_fork)
                     && let Some(claim) = claim.as_mut()
                 {
                     claim.restore_unsent().await?;
@@ -2789,6 +2921,7 @@ async fn execute(
                 derived_session_id,
                 protocol,
                 explicit_session,
+                user_followup,
                 native_agent,
                 previous_tool.and_then(|(attempt, revision)| Some((attempt, revision?))),
                 cutover,
@@ -2803,7 +2936,7 @@ async fn execute(
             if let Some(claim) = claim.as_mut().filter(|claim| !claim.settled) {
                 if claim.replay.attempt().is_some() {
                     // 缺少可信私有终态的传输仍保留实际送达未知的保护。
-                    let _ = claim.finish_failure(false).await;
+                    let _ = claim.finish_failure("failed").await;
                 } else {
                     claim.release_preparation();
                 }
@@ -3911,7 +4044,7 @@ async fn history_preparation_does_not_bind_the_database_or_lose_the_original_rep
     let original = selected.replay.clone();
     let normalized = Arc::new(json!([{"role":"user","parts":[{"text":"合成规范化历史"}]}]));
     service.keep_recovery_history(&original, normalized.clone());
-    selected.finish_failure(true).await.unwrap();
+    selected.finish_failure("retry").await.unwrap();
     drop(selected);
     let retry = service.receipts.find(&key).await.unwrap().unwrap();
     assert_eq!(retry.phase, "retry");
@@ -4098,6 +4231,147 @@ async fn tui_uncertain_tool_receipt_admits_only_a_scoped_followup_with_the_origi
     );
     claim.restore_unsent().await.unwrap();
     assert!(service.receipts.find(&next).await.unwrap().is_none());
+
+    // 已部署旧入口为整段历史续轮登记了普通会话作用域，原工具源已经关闭。
+    let mut legacy = continued.clone();
+    for (index, id) in [(0, "legacy-a"), (1, "legacy-b")] {
+        legacy["contents"][1]["parts"][index]["functionCall"]["id"] = json!(id);
+        legacy["contents"][2]["parts"][index]["functionResponse"]["id"] = json!(id);
+    }
+    let legacy_batch = ToolBatch::read(&legacy).unwrap().unwrap();
+    let legacy_key = BatchKey::new(token.id, model, legacy_batch.prefix(), &legacy_batch.calls);
+    let mut legacy_receipt = Receipt::new(
+        &legacy_key,
+        account.id,
+        session_scope(Some("fixture")),
+        None,
+        vec![None, None],
+    );
+    legacy_receipt.body = legacy_batch.body_key(token.id, model, &legacy).unwrap();
+    legacy_receipt.phase = "failed".into();
+    legacy_receipt.attempt = "old-cold-attempt".into();
+    assert!(
+        service
+            .receipts
+            .insert(&legacy_key, &legacy_receipt)
+            .await
+            .unwrap()
+    );
+    let mut foreign_token = token.clone();
+    foreign_token.id += 1;
+    assert!(matches!(
+        read(&foreign_token, &legacy, "fixture", true).await,
+        Err(AppError::AgyInput {
+            reason: "AGY_TOOL_RESULT_MISMATCH",
+            ..
+        })
+    ));
+    assert!(matches!(
+        read(&token, &legacy, "foreign", true).await,
+        Err(AppError::AgyInput {
+            reason: "AGY_TOOL_RESULT_MISMATCH",
+            ..
+        })
+    ));
+
+    let mut compacted = legacy.clone();
+    compacted["contents"][0]["parts"][0]["text"] = json!("客户端压缩的历史");
+    let Some(Continuation::History(first_key, first_body, first_receipt)) =
+        read(&token, &compacted, "fixture", true).await.unwrap()
+    else {
+        panic!("同一归属的压缩历史应能打开独立工作区")
+    };
+    assert!(matches!(
+        first_key.history_fork.as_ref(),
+        Some(AppError::AgyInput {
+            reason: "AGY_TOOL_RESULT_MISMATCH",
+            ..
+        })
+    ));
+    let prepare_fork = |key, body, receipt, root| {
+        service
+            .begin_history(
+                key,
+                body,
+                receipt,
+                &token,
+                &account,
+                model,
+                &AgyModelId::Number(36),
+                Some("fixture"),
+                root,
+                deadline,
+                None,
+                &compacted,
+            )
+            .unwrap()
+    };
+    let Continuation::Generate(_, _, mut first_fork) = prepare_fork(
+        &first_key,
+        first_body.clone(),
+        first_receipt.clone(),
+        "fork-first",
+    ) else {
+        panic!("首次历史认领")
+    };
+    assert!(matches!(
+        prepare_fork(&first_key, first_body, first_receipt, "fork-parallel"),
+        Continuation::Replay(reader) if Arc::ptr_eq(&reader, &first_fork.replay)
+    ));
+    first_fork
+        .begin_submission("fork-native-first", deadline)
+        .await
+        .unwrap();
+    assert!(matches!(
+        read(&token, &compacted, "fixture", true).await.unwrap(),
+        Some(Continuation::Replay(reader)) if Arc::ptr_eq(&reader, &first_fork.replay)
+    ));
+
+    let mut newer_question = compacted.clone();
+    newer_question["contents"][2]["parts"][2]["text"] = json!("另一个新问题");
+    let Some(Continuation::History(new_key, _, _)) = read(&token, &newer_question, "fixture", true)
+        .await
+        .unwrap()
+    else {
+        panic!("另一条明确的新问题可单独领取")
+    };
+    assert_ne!(new_key.exact, first_key.exact);
+
+    first_fork.finish_failure("orphaned").await.unwrap();
+    assert!(matches!(
+        read(&token, &compacted, "fixture", true).await.unwrap(),
+        Some(Continuation::Replay(reader)) if Arc::ptr_eq(&reader, &first_fork.replay)
+    ));
+    first_fork
+        .replay
+        .finish(Err(AppError::AgyToolReplayUnavailable));
+    let Some(Continuation::History(second_key, second_body, second_receipt)) =
+        read(&token, &compacted, "fixture", true).await.unwrap()
+    else {
+        panic!("前一分支已经收口且回复不可读")
+    };
+    assert_ne!(second_key.exact, first_key.exact);
+    assert_eq!(second_receipt.as_ref().unwrap().source, "fork-first");
+    let Continuation::Generate(_, _, mut second_fork) =
+        prepare_fork(&second_key, second_body, second_receipt, "fork-second")
+    else {
+        panic!("原尝试不可读时应允许下一次实际提交")
+    };
+    second_fork
+        .begin_submission("fork-native-second", deadline)
+        .await
+        .unwrap();
+    second_fork.finish_success().await;
+    second_fork.replay.finish(Ok(()));
+    assert!(matches!(
+        read(&token, &compacted, "fixture", true).await.unwrap(),
+        Some(Continuation::Replay(reader)) if Arc::ptr_eq(&reader, &second_fork.replay)
+    ));
+    let unchanged = service.receipts.find(&legacy_key).await.unwrap().unwrap();
+    assert_eq!(
+        (unchanged.phase, unchanged.attempt),
+        ("failed".into(), "old-cold-attempt".into())
+    );
 }
 
 /// 从两种入口共用的正文中定位首条能承载系统词的普通用户消息。
@@ -4223,6 +4497,7 @@ async fn drive(
     derived_session_id: Option<String>,
     protocol: ResponseProtocol,
     explicit_session: Option<String>,
+    user_followup: bool,
     native_agent: bool,
     previous_tui_tool: Option<(&str, &str)>,
     mut cutover: Option<InferenceCutover>,
@@ -4269,11 +4544,23 @@ async fn drive(
     let verified_followup = claim
         .as_ref()
         .is_some_and(|claim| claim.tui_tool_history_verified());
+    let mut history_fork = claim
+        .as_ref()
+        .and_then(|item| item.tui_history_fork())
+        .is_some();
+    let complete_history = claim.as_ref().is_some_and(|claim| claim.history_only)
+        && explicit_session.is_some()
+        && matches!(protocol, ResponseProtocol::Messages)
+        && ToolBatch::read(&body)
+            .ok()
+            .flatten()
+            .is_some_and(|batch| batch.pair(&batch.calls).is_some());
     let resend_generation = async |id: &str,
                                    credentials: &AgyAccessSnapshot,
                                    policy: &AgySystemPromptPolicy,
                                    attempt: &mut Option<AgyAttemptTrace>,
                                    previous: Option<(&str, &str)>,
+                                   independent: bool,
                                    rejection: &'static str|
            -> Result<EventReader, AppError> {
         let wire_body = agy_model_body(&body, policy, &system_context)?;
@@ -4291,6 +4578,13 @@ async fn drive(
         );
         if let Some(observer) = attempt.as_mut() {
             observer.track_scheduling(scheduling.clone());
+            if independent {
+                observer.continuation_path(
+                    transport.tool_continuation_mode(),
+                    true,
+                    Some("tui_history_fork"),
+                );
+            }
         }
         let retry = transport
             .send_agy(
@@ -4311,8 +4605,9 @@ async fn drive(
                 previous.map(|(attempt, revision)| (attempt, Some(revision))),
                 streaming,
                 matches!(protocol, ResponseProtocol::Messages),
-                guarded_followup,
-                verified_followup,
+                guarded_followup && !independent,
+                verified_followup && !independent,
+                independent,
             )
             .await?;
         if let Some(observer) = attempt.as_mut() {
@@ -4322,7 +4617,13 @@ async fn drive(
             if let Some(observer) = attempt.as_mut() {
                 observer.finish("upstream_error", Some("sender_rejection"));
             }
-            return Err(AppError::ServiceUnavailable(rejection.into()));
+            return Err(
+                if independent && runtime_transport::agy_rejected_before_send(&retry, true) {
+                    AppError::TuiSenderUnavailable(rejection.into())
+                } else {
+                    AppError::ServiceUnavailable(rejection.into())
+                },
+            );
         }
         Ok(EventReader {
             stream: Box::pin(retry.bytes_stream()),
@@ -4502,7 +4803,7 @@ async fn drive(
                     claim.replay.mark_sending(&attempt_id);
                     unsent_rejection = false;
                     reader = resend_generation(
-                        &attempt_id, &corrected, &system_prompt_policy, &mut observation, previous_tui_tool,
+                        &attempt_id, &corrected, &system_prompt_policy, &mut observation, previous_tui_tool, history_fork,
                         "AGY凭据修正提交失败",
                     ).await?;
                     if let Some(observer) = observation.as_mut() {
@@ -4541,12 +4842,41 @@ async fn drive(
                         _ = output.wait_first_output_timeout() => return Err(agy_first_output_timeout()),
                         _ = output.closed() => return Err(AppError::BadGateway("客户端已取消".into())),
                         result = resend_generation(
-                            &attempt_id, &snapshot, &system_prompt_policy, &mut observation, None,
+                            &attempt_id, &snapshot, &system_prompt_policy, &mut observation, None, history_fork,
                             "AGY 原系统段续接提交失败",
                         ) => result?,
                     };
                     unsent_rejection = false;
                     policy_acknowledged = system_prompt_policy.is_disabled();
+                    continue;
+                }
+                if trusted_tui && !registered && complete_history && !history_fork
+                    && event["tui_text_timeout_replay"] != true
+                    && (event["tui_history_fork_allowed"] == true
+                        || user_followup && matches!(code, "agy_tui_session_uncertain" | "agy_tui_session_busy"
+                            | "agy_tui_history_mismatch" | "agy_tui_history_unverified"
+                            | "agy_tui_system_prompt_session_changed"))
+                {
+                    // 原生预检已经拒绝这次尝试。独立工作区继续使用同一公开请求的唯一派发权。
+                    if let Some(observer) = observation.as_mut() {
+                        observer.finish("local_rejected", Some("agy_tui_session"));
+                    }
+                    history_fork = true;
+                    attempt_id = Uuid::new_v4().to_string();
+                    if let Some(claim) = claim.as_deref() {
+                        claim.replay.mark_sending(&attempt_id);
+                    }
+                    reader = tokio::select! {
+                        biased;
+                        _ = output.wait_first_output_timeout() => return Err(agy_first_output_timeout()),
+                        _ = output.closed() => return Err(AppError::BadGateway("客户端已取消".into())),
+                        result = resend_generation(
+                            &attempt_id, &snapshot, &system_prompt_policy, &mut observation, None, true,
+                            "AGY 独立历史提交失败",
+                        ) => result?,
+                    };
+                    unsent_rejection = false;
+                    ingress_sent = false;
                     continue;
                 }
                 if code.starts_with("agy_tui_caller_tools_unsupported:")
@@ -4854,7 +5184,7 @@ async fn drive(
                         "AGY有界认证恢复"
                     );
                     reader = resend_generation(
-                        &attempt_id, &refreshed, &system_prompt_policy, &mut observation, None,
+                        &attempt_id, &refreshed, &system_prompt_policy, &mut observation, None, history_fork,
                         "AGY认证恢复提交失败",
                     ).await?;
                     snapshot = refreshed;
@@ -5259,7 +5589,10 @@ async fn drive(
             let cancel_id = attempt_id.clone();
             let cancel_deadline = reader.deadline;
             let text_timeout = first_output_timed_out
-                && claim.is_none()
+                && (claim.is_none()
+                    || claim.as_ref().is_some_and(|claim| {
+                        claim.used_history && claim.receipt.scope.starts_with(TUI_PARKED_SCOPE)
+                    }))
                 && matches!(protocol, ResponseProtocol::Messages);
             tokio::spawn(async move {
                 let _ = cancel_transport
@@ -5385,6 +5718,7 @@ async fn drive(
     }
     if !completed && let Some(claim) = claim {
         if unsent_rejection
+            || matches!(result, Err(AppError::TuiSenderUnavailable(_)))
             || (input_rejected
                 && finalized
                 && !attempted_recovery
@@ -5410,7 +5744,22 @@ async fn drive(
                 transient
             };
             let retry = finalized && can_recover && !spent && published_batch.is_none();
-            claim.finish_failure(retry).await?;
+            let orphaned = finalized
+                && complete_history
+                && transport.is_agy_tui()
+                && (transient || first_output_timed_out || generation_timed_out)
+                && !cutting_over
+                && !downstream_closed
+                && !input_rejected
+                && published_batch.is_none();
+            let phase = if retry {
+                "retry"
+            } else if orphaned {
+                "orphaned"
+            } else {
+                "failed"
+            };
+            claim.finish_failure(phase).await?;
             if !retry && spent && !matches!(result, Err(AppError::AgyProvider { .. })) {
                 return Err(AppError::AgyToolContinuationTerminal {
                     request_id: request_id.to_owned(),

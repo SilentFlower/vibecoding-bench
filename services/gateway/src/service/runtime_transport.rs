@@ -339,12 +339,14 @@ const AGY_TUI_TOOL_HISTORY_VERIFIED_HEADER: &str = "x-v3-agy-tui-tool-history-ve
 const AGY_MESSAGES_HISTORY_HEADER: &str = "x-v3-agy-messages-history";
 const AGY_TUI_PROJECTION_HEADER: &str = "x-v3-agy-tui-projection";
 const AGY_NATIVE_DEFAULTS_HEADER: &str = "x-v3-agy-native-defaults";
-/// 核对可信 sender 在原生提交前的显式拒绝。@param response 绑定的私有响应。@return 未进入发送边界。
-pub(super) fn agy_rejected_before_send(response: &reqwest::Response) -> bool {
-    response
-        .headers()
-        .get(ERROR_HEADER)
-        .is_some_and(|value| value == "before-send")
+/// 核对可信 sender 在原生提交前的拒绝。@param response 绑定的私有响应。
+/// @param history_fork 本次是否携带新信封字段。@return 未进入发送边界。
+pub(super) fn agy_rejected_before_send(response: &reqwest::Response, history_fork: bool) -> bool {
+    response.headers().get(ERROR_HEADER).map_or_else(
+        // 旧发送器的严格 JSON 提取器在私有处理函数之前拒绝这个新字段。
+        || history_fork && response.status() == StatusCode::UNPROCESSABLE_ENTITY,
+        |value| value == "before-send",
+    )
 }
 const NODE_RELAY_PREFIX: &str = "/cluster-transports/v2/";
 /// 私有请求最多持有的单调执行预算。
@@ -937,7 +939,7 @@ impl PreparedTransport {
         }
         Ok(())
     }
-    /// 在既有受信绑定中提交AGY请求。@param request_id 公共请求身份。@param api_token_id 调用方。@param snapshot AT-only快照。@param model 公开模型。@param native_model 观测枚举。@param body 操作正文。@param system_prompt_policy 本HTTP冻结的账号策略。@param deadline 原单调截止。@param capture 采集策略。@param full_egress 保存完整脱敏出站正文。@param gif_frames 冻结的 GIF 策略。@param disable_safety_filtering 冻结的原生安全策略。@param operation 目标操作。@param session 私有调用方会话键。@param previous_tool_attempt 已核验的原工具尝试。@param streaming 公开入口是否为 SSE。@param messages_history 是否为 Messages 历史。@param tui_tool_followup 是否为 V2 独立追问。@param tui_tool_history_verified 旧工具结果是否已与持久回执核对。@return 持续到原生作业收口的私有事件流。
+    /// 在既有受信绑定中提交AGY请求。@param request_id 公共请求身份。@param api_token_id 调用方。@param snapshot AT-only快照。@param model 公开模型。@param native_model 观测枚举。@param body 操作正文。@param system_prompt_policy 本HTTP冻结的账号策略。@param deadline 原单调截止。@param capture 采集策略。@param full_egress 保存完整脱敏出站正文。@param gif_frames 冻结的 GIF 策略。@param disable_safety_filtering 冻结的原生安全策略。@param operation 目标操作。@param session 私有调用方会话键。@param previous_tool_attempt 已核验的原工具尝试。@param streaming 公开入口是否为 SSE。@param messages_history 是否为 Messages 历史。@param tui_tool_followup 是否为 V2 独立追问。@param tui_tool_history_verified 旧工具结果是否已与持久回执核对。@param tui_history_fork 本次是否使用独立原生工作区。@return 持续到原生作业收口的私有事件流。
     pub(super) async fn send_agy(
         &self,
         request_id: &str,
@@ -959,6 +961,7 @@ impl PreparedTransport {
         messages_history: bool,
         tui_tool_followup: bool,
         tui_tool_history_verified: bool,
+        tui_history_fork: bool,
     ) -> Result<reqwest::Response, AppError> {
         if system_prompt_policy.use_native_defaults && body.get("systemInstruction").is_some() {
             return Err(AppError::Internal("AGY 默认系统段投影不完整".into()));
@@ -1003,6 +1006,7 @@ impl PreparedTransport {
             messages_history: false,
             tui_tool_followup,
             tui_tool_history_verified: false,
+            tui_history_fork,
             gif_frames,
             disable_safety_filtering,
         };
@@ -4876,6 +4880,16 @@ async fn agy_operation(
         submission.tui_tool_history_verified = headers
             .get(AGY_TUI_TOOL_HISTORY_VERIFIED_HEADER)
             .is_some_and(|value| value == "1");
+        if submission.tui_history_fork
+            && (!submission.messages_history
+                || session.is_none()
+                || previous_tool_attempt.is_some()
+                || submission.tui_tool_followup)
+        {
+            return Err(AppError::BadRequest(
+                "AGY 独立历史需要同一 V2 公开会话".into(),
+            ));
+        }
         if submission.tui_tool_history_verified && !submission.tui_tool_followup
             || submission.tui_tool_followup
                 && (!submission.messages_history
@@ -4924,10 +4938,11 @@ async fn agy_operation(
     }
     .await;
     result.unwrap_or_else(|error| {
+        let before_send = !started || matches!(error, AppError::TuiSenderUnavailable(_));
         let mut response = error.into_response();
         response.headers_mut().insert(
             ERROR_HEADER,
-            if started { "uncertain" } else { "before-send" }
+            if before_send { "before-send" } else { "uncertain" }
                 .parse()
                 .unwrap(),
         );

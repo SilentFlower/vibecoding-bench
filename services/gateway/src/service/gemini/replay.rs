@@ -265,6 +265,15 @@ impl ToolReplay {
         now < self.deadline() || (now < self.receipt_deadline() && self.attempt().is_some())
     }
 
+    /// 判断失败回执的原响应是否已实际结束。@return 本地读取端仍在等待终态时为真。
+    pub(super) fn pending(&self) -> bool {
+        self.frames
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .terminal
+            .is_none()
+    }
+
     /// 保留一份紧凑帧。容量不足只关闭重读，首笔仍沿原通道交付。
     /// @param frame 可公开的源帧。@return 无。
     pub(super) fn push(&self, frame: &Value) {

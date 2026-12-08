@@ -53,6 +53,7 @@ struct Controller {
     tool_handoff: AtomicBool,
     tool_history_recovery: AtomicBool,
     text_timeout_recovery: AtomicBool,
+    history_fork: AtomicBool,
     byte_budget: Arc<Semaphore>,
 }
 
@@ -468,6 +469,7 @@ impl AgyPool {
             tool_handoff: AtomicBool::new(false),
             tool_history_recovery: AtomicBool::new(false),
             text_timeout_recovery: AtomicBool::new(false),
+            history_fork: AtomicBool::new(false),
             byte_budget: Arc::new(Semaphore::new(64 * 1024)),
         });
         let (ready_sender, ready_receiver) = oneshot::channel();
@@ -538,6 +540,10 @@ impl AgyPool {
                             backend == "agy_tui" && event["tui_text_timeout_recovery"] == true,
                             Ordering::Release,
                         );
+                        controller.history_fork.store(
+                            backend == "agy_tui" && event["tui_history_fork"] == true,
+                            Ordering::Release,
+                        );
                         let _ = sender.send(());
                     }
                 } else if controller.dispatch(event, line.len()).await.is_err() {
@@ -594,6 +600,9 @@ impl AgyPool {
         }
         if submission.tui_tool_history_verified {
             value["tui_tool_history_verified"] = Value::Bool(true);
+        }
+        if submission.tui_history_fork {
+            value["tui_history_fork"] = Value::Bool(true);
         }
         if project_text {
             value["tui_projection"] = Value::Bool(true);
@@ -664,6 +673,13 @@ impl AgyPool {
                 .as_object_mut()
                 .unwrap()
                 .remove("tui_tool_history_verified");
+        }
+        if value.get("tui_history_fork").is_some()
+            && !controller.history_fork.load(Ordering::Acquire)
+        {
+            return Err(AppError::TuiSenderUnavailable(
+                "当前 AGY V2 内核未启用独立历史".into(),
+            ));
         }
         let (sender, receiver) = mpsc::channel(16);
         {
@@ -891,6 +907,7 @@ mod tests {
             tool_handoff: AtomicBool::new(false),
             tool_history_recovery: AtomicBool::new(false),
             text_timeout_recovery: AtomicBool::new(false),
+            history_fork: AtomicBool::new(false),
             byte_budget: Arc::new(Semaphore::new(1)),
         });
         let pool = AgyPool {

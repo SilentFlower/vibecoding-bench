@@ -2,7 +2,7 @@
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::{AnyPool, Row};
+use sqlx::{AnyPool, Row, any::AnyRow};
 
 use crate::error::AppError;
 use crate::service::runtime_transport::now_ms;
@@ -20,6 +20,7 @@ pub(super) struct BatchKey {
     pub(super) shape: String,
     pub(super) followup: bool,
     pub(super) verified_history: bool,
+    pub(super) history_fork: Option<AppError>,
 }
 
 impl BatchKey {
@@ -51,6 +52,7 @@ impl BatchKey {
             shape: digest(&arguments),
             followup: false,
             verified_history: false,
+            history_fork: None,
         }
     }
 
@@ -65,6 +67,30 @@ impl BatchKey {
             shape: self.shape.clone(),
             followup: true,
             verified_history,
+            history_fork: None,
+        }
+    }
+
+    /// 生成同一显式会话中新一笔历史执行的身份。
+    /// @param session 已鉴权的公开会话。@param body 本次正文摘要。
+    /// @param fallback 原协议错误。@param previous 上一分支失败的尝试。@return 独立且可重读的身份。
+    pub(super) fn history_fork(
+        &self,
+        session: &str,
+        body: &str,
+        fallback: AppError,
+        previous: Option<&str>,
+    ) -> Self {
+        let prefix = digest(("tui_history_fork", &self.exact, session, body));
+        Self {
+            exact: digest((&prefix, previous)),
+            prefix,
+            token: self.token,
+            calls: String::new(),
+            shape: self.shape.clone(),
+            followup: false,
+            verified_history: false,
+            history_fork: Some(fallback),
         }
     }
 }
@@ -85,6 +111,7 @@ pub(super) struct Receipt {
     pub(super) scope: String,
     pub(super) shape: String,
     pub(super) source: String,
+    pub(super) source_closed: bool,
     pub(super) attempt: String,
     pub(super) body: String,
     pub(super) phase: String,
@@ -109,6 +136,7 @@ impl Receipt {
             scope,
             shape: key.shape.clone(),
             source: source.unwrap_or_default().into(),
+            source_closed: source.is_none(),
             attempt: String::new(),
             body: String::new(),
             phase: if source.is_some() { "waiting" } else { "ready" }.into(),
@@ -159,7 +187,7 @@ impl ReceiptStore {
         .bind(&receipt.attempt)
         .bind(&receipt.body)
         .bind(&receipt.phase)
-        .bind(i64::from(receipt.source.is_empty()))
+        .bind(i64::from(receipt.source_closed))
         .bind(expires())
         .bind(serde_json::to_string(&receipt.signatures).expect("固定的签名摘要可序列化"))
         .execute(&self.0)
@@ -172,7 +200,7 @@ impl ReceiptStore {
     /// @param key 入站批次身份。@return 严格或唯一别名，多个别名属冲突。
     pub(super) async fn find(&self, key: &BatchKey) -> Result<Option<Receipt>, AppError> {
         let rows = sqlx::query(
-            "SELECT batch_key,call_shape,token_id,account_id,session_scope,source_id,attempt_id,body_key,phase,recovered,signature_keys
+            "SELECT batch_key,call_shape,token_id,account_id,session_scope,source_id,source_closed,attempt_id,body_key,phase,recovered,signature_keys
              FROM agy_tool_receipts
              WHERE expires_ms > $4 AND (batch_key=$1 OR (call_key=$2 AND $2<>'')
                  OR (prefix_key=$3 AND ($2='' OR call_key='')))
@@ -187,22 +215,50 @@ impl ReceiptStore {
         if found != key.exact && rows.len() > 1 {
             return Err(super::tool_mismatch(None));
         }
+        Self::decode(row).map(Some)
+    }
+
+    /// 读取同一独立历史的最新执行。仍可接回的分支优先，最早的尝试过期也能找到后续分支。
+    /// @param key 本次独立历史的作用域及正文身份。@return 当前有效记录。
+    pub(super) async fn find_history_fork(
+        &self,
+        key: &BatchKey,
+    ) -> Result<Option<Receipt>, AppError> {
+        let row = sqlx::query(
+            "SELECT batch_key,call_shape,token_id,account_id,session_scope,source_id,source_closed,attempt_id,body_key,phase,recovered,signature_keys
+             FROM agy_tool_receipts receipt
+             WHERE prefix_key=$1 AND token_id=$2 AND call_key='' AND expires_ms>$3
+               AND NOT EXISTS (SELECT 1 FROM agy_tool_receipts successor WHERE successor.prefix_key=$1
+                   AND successor.source_id=receipt.attempt_id AND successor.attempt_id<>receipt.attempt_id
+                   AND successor.expires_ms>$3)
+             LIMIT 1",
+        )
+        .bind(&key.prefix).bind(key.token).bind(now_ms() as i64)
+        .fetch_optional(&self.0).await.map_err(storage_error)?;
+        row.as_ref().map(Self::decode).transpose()
+    }
+
+    fn decode(row: &AnyRow) -> Result<Receipt, AppError> {
         let signatures: String = row.try_get("signature_keys").map_err(storage_error)?;
         let signatures = serde_json::from_str(&signatures)
             .map_err(|_| AppError::ServiceUnavailable("AGY工具签名回执无效".into()))?;
-        Ok(Some(Receipt {
-            key: found,
+        Ok(Receipt {
+            key: row.try_get("batch_key").map_err(storage_error)?,
             token: row.try_get("token_id").map_err(storage_error)?,
             account: row.try_get("account_id").map_err(storage_error)?,
             scope: row.try_get("session_scope").map_err(storage_error)?,
             shape: row.try_get("call_shape").map_err(storage_error)?,
             source: row.try_get("source_id").map_err(storage_error)?,
+            source_closed: row
+                .try_get::<i64, _>("source_closed")
+                .map_err(storage_error)?
+                != 0,
             attempt: row.try_get("attempt_id").map_err(storage_error)?,
             body: row.try_get("body_key").map_err(storage_error)?,
             phase: row.try_get("phase").map_err(storage_error)?,
             recovered: row.try_get::<i64, _>("recovered").map_err(storage_error)? != 0,
             signatures,
-        }))
+        })
     }
 
     /// 原子取得实际发送权。@param previous 原快照。@param fresh 首次历史的批次。@param attempt 本次请求。@param body 正文摘要。@param scope 会话。@return 取得发送权。

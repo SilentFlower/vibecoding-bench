@@ -364,15 +364,18 @@ class TuiSupervisor:
         projection = raw.get('tui_projection', False)
         followup = raw.get('tui_tool_followup', False)
         verified_history = raw.get('tui_tool_history_verified', False)
+        history_fork = raw.get('tui_history_fork', False)
         if (type(projection) is not bool or type(followup) is not bool
-                or type(verified_history) is not bool or verified_history and not followup):
+                or type(verified_history) is not bool or verified_history and not followup
+                or type(history_fork) is not bool or history_fork and followup):
             raise InputError('agy_tui_projection_invalid')
         value = validate_submission({key: item for key, item in raw.items()
             if key not in ('client_session', 'tui_projection', 'messages_history', 'previous_tool_attempt',
-                           'previous_tool_revision', 'tui_tool_followup', 'tui_tool_history_verified')}, self.config)
+                           'previous_tool_revision', 'tui_tool_followup', 'tui_tool_history_verified',
+                           'tui_history_fork')}, self.config)
         value['messages_history'] = raw.get('messages_history') is True
         value['tui_projection'] = projection
-        value['history_prompt_key'] = verified_history
+        value['history_prompt_key'] = verified_history or history_fork
         body = value['body']
         original = raw.get('previous_tool_attempt')
         expected_revision = raw.get('previous_tool_revision')
@@ -433,7 +436,7 @@ class TuiSupervisor:
                 raise InputError('agy_tui_session_invalid')
             identity = [value[key] for key in ('account_id', 'environment_id', 'environment_generation', 'api_token_id')]
             scope = hashlib.sha256(json.dumps([*identity, session]).encode()).hexdigest()
-            if cold_receipt or verified_history:
+            if cold_receipt or verified_history or history_fork:
                 # 新轮用完整历史定位，避免两次独立的「继续」共用旧文字的待核对回执。
                 value['prompt_sha256'] = _history_key(body['contents'])
             elif prompt is not None:
@@ -444,6 +447,8 @@ class TuiSupervisor:
         auxiliary = _messages_auxiliary(value, prompt, unbound=scope is None)
         value['allow_empty_suggestion'] = auxiliary == 'suggestion'
         checkpoint_scope = None if auxiliary else scope
+        if history_fork and (not checkpoint_scope or not value['messages_history'] or original is not None or not history):
+            raise InputError('agy_tui_history_unverified', field='/body/contents')
         if followup and (not checkpoint_scope or not value['messages_history'] or cold_receipt or not history):
             raise InputError('agy_tui_history_mismatch', field='/body/contents')
         snapshot = value['credential_snapshot']
@@ -459,6 +464,14 @@ class TuiSupervisor:
                 return
             if generation < self.credential_generation or generation == self.credential_generation and token != self.credential_identity:
                 raise InputError('stale_credential_generation')
+            if checkpoint_scope:
+                # 物理工作区与公开会话分开，原回填仍由原作业按公开会话领取。
+                if history_fork:
+                    checkpoint_scope = _digest([scope, request_id])
+                elif history and value['messages_history']:
+                    checkpoint_scope = self._history_workspace(scope, history)
+                if checkpoint_scope != scope:
+                    value['history_origin'] = scope
             if checkpoint_scope in self.attached:
                 raise InputError('agy_tui_session_busy')
             chosen = self._choose(checkpoint_scope, value, history, verified_history=verified_history)
@@ -477,13 +490,16 @@ class TuiSupervisor:
                     raise InputError('agy_tui_history_unverified', field='/body/contents')
                 elif history_key != previous['stop_history_key']:
                     raise InputError('agy_tui_history_mismatch', field='/body/contents')
-            if cold_receipt and not parked:
+            if cold_receipt and not parked and not history_fork:
                 # 已送达的工具结果只能从同一历史快照导入。核对后直接触发模型续答。
-                if previous.get('tool_recovery_key') != value['prompt_sha256']:
-                    raise InputError('gemini_pending_results_mismatch')
+                recovery_key = previous.get('tool_recovery_key')
+                if recovery_key != value['prompt_sha256']:
+                    hint = 'agy_tui_history_unavailable' if not previous else None
+                    raise InputError('gemini_pending_results_mismatch', diagnostic_code=hint)
             elif parked:
+                if parked['expires_at_ms'] <= time.time_ns() // 1_000_000:
+                    raise InputError('gemini_pending_results_mismatch', diagnostic_code='agy_tui_history_unavailable')
                 if (generation < parked['credential_generation']
-                        or parked['expires_at_ms'] <= time.time_ns() // 1_000_000
                         or ('tools' in body or 'toolConfig' in body)
                         and _digest(value['tool_definitions']) != _digest(parked['tool_definitions'])):
                     raise InputError('gemini_pending_results_mismatch')
@@ -572,6 +588,35 @@ class TuiSupervisor:
                 self.jobs.pop(request_id)
                 self.attached.discard(checkpoint_scope)
                 raise InputError('agy_tui_start_failed') from None
+
+    def _history_workspace(self, scope, history):
+        routes = self.sessions / scope / 'history-workspaces'
+        if not routes.is_dir():
+            return scope
+        anchors = [_history_key(history)]
+        for index in range(len(history) - 1, -1, -1):
+            if history[index].get('role') == 'model':
+                if any('functionCall' in part for part in history[index]['parts']):
+                    anchors.append(_history_key(history[:index + 1]))
+                break
+        for key in anchors:
+            try:
+                value = read_private(routes / (key + '.json'))
+                workspace = value['scope']
+                if not isinstance(workspace, str) or not SESSION_KEY.fullmatch(workspace):
+                    raise ValueError
+                return workspace
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, KeyError, TypeError):
+                raise InputError('agy_tui_history_unverified', field='/body/contents') from None
+        return scope
+
+    def _remember_history_workspace(self, value, scope, key):
+        origin = value.get('history_origin')
+        if origin:
+            routes = private_dir(self.sessions / origin / 'history-workspaces')
+            atomic_json(routes / (key + '.json'), {'scope': scope})
 
     def _project_system(self, value, mode):
         """生成本次原生提示。@param value 已验证的提交。@param mode 会话实际采用的位置。@return 无。"""
@@ -956,6 +1001,7 @@ class TuiSupervisor:
                         atomic_json(state, restore)
                     else:
                         atomic_json(state, checkpoint)
+                        self._remember_history_workspace(value, folder.name, public['key'])
                 self.jobs[current['request_id']].cancellable = False
         except ParkToolTurn as parked:
             actor.close()
@@ -965,6 +1011,7 @@ class TuiSupervisor:
                 'agent_system_sha256': value['agent_system_sha256'], 'reminder_sha256': value['applied_reminder'],
                 'effective_progress_prompt': value['effective_progress_prompt'],
                 **({'history_prompt_key': True} if value['history_prompt_key'] else {})})
+            self._remember_history_workspace(value, folder.name, parked.args[1])
             raise
         except Exception as error:
             if (scoped and ready and current is value and not waiting_tools and may_have_submitted and cancelled.is_set()
@@ -990,6 +1037,9 @@ class TuiSupervisor:
                             and all(interactive.plain_text(part) is not None
                                     for part in value['body']['contents'][-1]['parts'])
                             and interactive.checkpoint_unchanged(actor.home, ready['session'], ready['step'], value['model']))
+            parked_timeout = (scoped and previous and previous.get('parked_tool') and actor
+                              and not actor.alive() and not waiting_tools and current is value
+                              and (deadline_exceeded or timeout_cancelled))
             # 1.5.20 写下本轮取消错误后，冷启动仍可能重投原轮。输入可能已写入时保留 active 待核对。
             if scoped and not may_have_submitted:
                 with self.condition:
@@ -1000,7 +1050,7 @@ class TuiSupervisor:
                 if required_actor and isinstance(error, InputError) and str(error) == 'agy_tui_process_ended':
                     raise InputError('agy_tui_session_uncertain') from None
             elif (scoped and not waiting_tools and (not ready or 'history_key' in ready)
-                    and (text_timeout or current is not value or not cancelled.is_set())):
+                    and (text_timeout or parked_timeout or current is not value or not cancelled.is_set())):
                 # 原进程已经停止。先封存可能提交的原问题，再从此前确认的公开前文为新问题另建工作区。
                 prior = previous or {}
                 prefix = prior.get('history_key')
@@ -1013,6 +1063,10 @@ class TuiSupervisor:
                     # 跟随轮已核对原工具和结果。首输出超时后，这段仍可供下一条独立问题只读导入。
                     visible = _save_visible_history(folder, previous, value['body']['contents'],
                                                     current['body']['contents'], None)
+                    prefix = visible['key']
+                elif parked_timeout:
+                    # 冷导入已在进入作业前核对了工具及结果，关闭后可以保存这段已知历史。
+                    visible = _save_visible_history(folder, None, history, history, None)
                     prefix = visible['key']
                 unresolved = private_dir(folder / 'unresolved') / (value['prompt_sha256'] + '.json')
                 atomic_json(unresolved, {'request_id': value['request_id']})
@@ -1038,6 +1092,8 @@ class TuiSupervisor:
                 if recoverable:
                     checkpoint['tool_recovery_key'] = prefix
                 atomic_json(state, checkpoint)
+                if parked_timeout:
+                    self._remember_history_workspace(value, folder.name, prefix)
                 if recoverable:
                     current['tool_history_ready'] = True
             raise
@@ -1189,10 +1245,12 @@ class TuiSupervisor:
                 if original.following is None or cancelled.is_set():
                     if original.park_requested and not cancelled.is_set():
                         contents = value['body']['contents']
-                        raise ParkToolTurn({'prefix_count': len(contents), 'prefix_key': _history_key(contents),
-                            'calls': calls, 'model_key': _history_key([{'role': 'model', 'parts': original.model_parts}]),
+                        prefix_key = _history_key(contents)
+                        model_turn = [{'role': 'model', 'parts': original.model_parts}]
+                        raise ParkToolTurn({'prefix_count': len(contents), 'prefix_key': prefix_key,
+                            'calls': calls, 'model_key': _history_key(model_turn),
                             'tool_definitions': value['tool_definitions'], 'expires_at_ms': expires,
-                            'credential_generation': generation})
+                            'credential_generation': generation}, _history_key(model_turn, prefix_key))
                     raise InputError('request_cancelled' if cancelled.is_set() else 'tool_completion_failed')
                 original.cancellable = False
                 retiring, original = original, original.following
@@ -1414,7 +1472,7 @@ class TuiSupervisor:
 
     def cancel(self, request_id, api_token_id, *, first_output_timeout=False):
         """取消同一调用方的原会话作业。@param request_id 原作业。@param api_token_id 原调用方。
-        @param first_output_timeout 是否由网关的普通轮首输出截止触发。@return 是否已登记。
+        @param first_output_timeout 是否由网关的首输出截止触发。@return 是否已登记。
         """
         with self.condition:
             job = self.jobs.get(request_id)
@@ -1463,7 +1521,8 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     owner = TuiSupervisor(read_private(args.config))
-    owner.emit('supervisor_ready', tui_tool_handoff=True, tui_tool_history_recovery=True, tui_text_timeout_recovery=True)
+    owner.emit('supervisor_ready', tui_tool_handoff=True, tui_tool_history_recovery=True,
+               tui_text_timeout_recovery=True, tui_history_fork=True)
     try:
         while line := sys.stdin.buffer.readline(SUPERVISOR_COMMAND_LIMIT + 1):
             value = {}

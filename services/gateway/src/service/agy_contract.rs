@@ -358,6 +358,9 @@ pub struct AgySubmission {
     /// 从已鉴权的发送请求头取得，表示网关已核对旧工具结果的正文。
     #[serde(skip)]
     pub tui_tool_history_verified: bool,
+    /// 受信网关已登记独立历史生成许可，旧发送器在提交之前拒绝未知字段。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tui_history_fork: bool,
     /// 本次模型生成冻结的账号原生安全开关。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disable_safety_filtering: bool,

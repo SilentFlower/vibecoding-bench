@@ -106,6 +106,9 @@ def public_fields(error):
     if str(error) == 'agy_tui_session_uncertain' and error.diagnostic_code == 'agy_tui_text_timeout_replay':
         # 原拒绝码继续供旧网关投影 409。新网关凭可选字段选择同会话提示。
         return {'tui_text_timeout_replay': True}
+    if (str(error) == 'gemini_pending_results_mismatch'
+            and error.diagnostic_code == 'agy_tui_history_unavailable'):
+        return {'tui_history_fork_allowed': True}
     if not isinstance(error.field, str) or not STANDARD_FIELD.fullmatch(error.field):
         return {}
     code = error.diagnostic_code or str(error).partition(':')[0]
