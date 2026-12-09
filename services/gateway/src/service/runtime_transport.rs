@@ -727,6 +727,43 @@ impl PreparedTransport {
         })
     }
 
+    /// 为单元测试构造指向本地模拟发送器的 AGY V2 长流通道。
+    /// @param account_id 测试账号。@param endpoint 模拟发送器地址。
+    /// @param environment_id 环境标识。@param generation 环境代次。
+    /// @param long_stream 是否启用 1800 秒长流预算。@return 已准备好的测试发送通道。
+    #[cfg(test)]
+    pub(super) fn agy_tui_test_fixture(
+        account_id: i64,
+        endpoint: String,
+        environment_id: String,
+        generation: u64,
+        long_stream: bool,
+    ) -> Self {
+        Self {
+            account_id,
+            v2_selected: true,
+            route: PreparedRoute::V3 {
+                client: Client::new(),
+                binding: TransportBinding {
+                    account_id,
+                    environment_id,
+                    generation,
+                    endpoint,
+                    secret: "synthetic-test-secret-0123456789abcdef".into(),
+                    release_id: "test".into(),
+                },
+            },
+            tool_continuation_mode: AgyToolContinuationMode::Claim,
+            long_agy_generation: true,
+            agy_tui_stream: long_stream,
+            agy_tui: true,
+            agy_progress_prompt: true,
+            agy_auto_compact_override: None,
+            tui_predecessors: Vec::new(),
+            tui_oauth_profile: None,
+        }
+    }
+
     /// 核对编排器授予的 AGY 后台绑定。@param account_id 权威账号。
     /// @param binding 已运行或首次获准启动的环境。@param client 内部管理客户端。
     /// @param secret 私有转接认证。@return 只用于当前已确认环境的发送通道。

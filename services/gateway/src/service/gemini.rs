@@ -63,6 +63,8 @@ use websearch::{SearchRequest, SearchTurn};
 pub(crate) const BODY_LIMIT: usize = 16 * 1024 * 1024;
 const FRAME_LIMIT: usize = 64 * 1024 * 1024;
 const AGY_TUI_FIRST_OUTPUT_TIMEOUT: Duration = Duration::from_secs(120);
+/// 工具结果确认送达后等待首个真实输出（有效正文/思考/`tool_start`）的上限，防止长流预算下静默挂死。
+const AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT: Duration = Duration::from_secs(240);
 const AGY_TUI_PROGRESS_INTERVAL: Duration = Duration::from_secs(45);
 const AGY_TOOL_WAIT_LIMIT: Duration = Duration::from_secs(3600);
 const AGY_JOB_CLOSE_LIMIT: Duration = Duration::from_secs(25);
@@ -3332,6 +3334,7 @@ async fn execute(
         replay,
         protocol,
         first_output_deadline,
+        delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
         first_output_ready: false,
     };
     let response_model = model.requested.clone();
@@ -3846,6 +3849,7 @@ async fn messages_tool_start_precedes_the_confirmed_batch() {
         replay: None,
         protocol: ResponseProtocol::Messages,
         first_output_deadline: Some(deadline),
+        delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
         first_output_ready: false,
     };
     let early = json!({(messages::TOOL_START):{"id":"first","name":"lookup"}});
@@ -4149,6 +4153,7 @@ struct GeminiOutput {
     replay: Option<Arc<ToolReplay>>,
     protocol: ResponseProtocol,
     first_output_deadline: Option<Instant>,
+    delivered_first_output_timeout: Duration,
     first_output_ready: bool,
 }
 
@@ -4156,6 +4161,22 @@ impl GeminiOutput {
     fn first_output_expired(&self) -> bool {
         self.first_output_deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    /// 工具结果确认送达后，将首真实输出截止重置为不超过总生成截止的有界窗口，
+    /// 避免 30 分钟长流预算下上游静默挂死；收到真实内容或 `tool_start` 后由 `send` 清空该截止。
+    /// @param delivered_at 核验送达的单调时刻。
+    /// @param deadline 本轮原生生成总截止。
+    /// @return 无。
+    fn reset_first_output_deadline_after_delivery(
+        &mut self,
+        delivered_at: Instant,
+        deadline: Instant,
+    ) {
+        if !self.first_output_ready {
+            self.first_output_deadline =
+                Some(deadline.min(delivered_at + self.delivered_first_output_timeout));
+        }
     }
 
     async fn wait_first_output_timeout(&self) {
@@ -4268,6 +4289,7 @@ async fn replay_reader_keeps_the_original_output_alive_after_disconnect() {
         replay: Some(replay.clone()),
         protocol: ResponseProtocol::Gemini,
         first_output_deadline: None,
+        delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
         first_output_ready: false,
     };
     let mut reader = Box::pin(replay.read());
@@ -4411,6 +4433,854 @@ fn tui_tool_delivery_requires_the_original_environment_and_revision() {
         *foreign.pointer_mut(path).unwrap() = incorrect;
         assert!(!matches(&foreign));
     }
+}
+
+/// 核对工具结果送达后将首真实输出窗口收紧为 240 秒且在真实输出到达后清空。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn delivered_first_output_deadline_caps_long_stream_and_allows_live_output() {
+    use crate::service::agy_contract::AGY_TUI_STREAM_SECONDS;
+
+    assert_eq!(AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT, Duration::from_secs(240));
+    let (tx, mut rx) = mpsc::channel(8);
+    let started = Instant::now();
+    let long_deadline = started + Duration::from_secs(AGY_TUI_STREAM_SECONDS);
+    let mut output = GeminiOutput {
+        primary: Some(tx),
+        replay: None,
+        protocol: ResponseProtocol::Messages,
+        first_output_deadline: Some(started + AGY_TUI_FIRST_OUTPUT_TIMEOUT),
+        delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
+        first_output_ready: false,
+    };
+    let delivered_at = started + Duration::from_secs(2);
+    assert!(
+        !output
+            .send(json!({(messages::PROGRESS_PING):true}), long_deadline)
+            .await
+            .unwrap()
+    );
+    output.reset_first_output_deadline_after_delivery(delivered_at, long_deadline);
+    assert_eq!(
+        output.first_output_deadline,
+        Some(delivered_at + Duration::from_secs(240))
+    );
+    // 非长流总截止更短时，送达窗口不得超过原生成总截止。
+    let short_deadline = delivered_at + Duration::from_secs(100);
+    output.reset_first_output_deadline_after_delivery(delivered_at, short_deadline);
+    assert_eq!(output.first_output_deadline, Some(short_deadline));
+    output.reset_first_output_deadline_after_delivery(delivered_at, long_deadline);
+    // 仅用量帧和空白文本均不构成真实首输出，保留 240 秒截止约束。
+    assert!(
+        !output
+            .send(
+                json!({"usageMetadata":{"promptTokenCount":12,"cachedContentTokenCount":8}}),
+                long_deadline
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        !output
+            .send(
+                json!({"candidates":[{"content":{"parts":[{"text":"  \n"}]}}]}),
+                long_deadline
+            )
+            .await
+            .unwrap()
+    );
+    assert!(!output.first_output_ready);
+    assert_eq!(
+        output.first_output_deadline,
+        Some(delivered_at + Duration::from_secs(240))
+    );
+    // 收到首个真实正文后立即清空首输出截止，后续生成按完整长流截止运行。
+    assert!(
+        output
+            .send(
+                json!({"candidates":[{"content":{"parts":[{"text":"真实正文"}]}}]}),
+                long_deadline
+            )
+            .await
+            .unwrap()
+    );
+    assert!(output.first_output_ready);
+    assert_eq!(output.first_output_deadline, None);
+    while rx.try_recv().is_ok() {}
+}
+
+/// 核对 V2 长流在 `tool_results_delivered` 后无真实输出时于收紧截止主动取消、结算为 `retry` 并终结 `ToolReplay`，
+/// 后续同文重试与追加「继续」均可直接恢复而不锁死。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn tui_delivered_first_output_timeout_cancels_settles_retry_and_unlocks_replay() {
+    use axum::routing::{get, post};
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    use crate::service::agy_contract::AGY_TUI_STREAM_SECONDS;
+    use crate::store::{
+        account_store::AccountStore, db, memory::MemoryStore, settings_store::SettingsStore,
+    };
+
+    install_default_drivers();
+    let pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    db::migrate(&pool, "sqlite").await.unwrap();
+    let account_store = Arc::new(AccountStore::new(pool.clone(), "sqlite".into()));
+    let settings = Arc::new(SettingsStore::new(pool.clone()));
+    let account_svc = Arc::new(AccountService::new(
+        account_store.clone(),
+        Arc::new(MemoryStore::new()),
+        settings,
+    ));
+    let mut account: Account = serde_json::from_value(json!({
+        "id": 0,
+        "name": "tui-delivered-timeout",
+        "email": "tui-delivered-timeout@example.test",
+        "platform": "antigravity",
+        "status": "active",
+        "device_id": "synthetic-device",
+        "canonical_env": {},
+        "canonical_prompt_env": {},
+        "canonical_process": {},
+        "concurrency": 4,
+        "priority": 50,
+        "created_at": Utc::now(),
+        "updated_at": Utc::now(),
+    }))
+    .unwrap();
+    account_store.create(&mut account).await.unwrap();
+    let account_id = account.id;
+
+    let env_id = "fixture-env".to_owned();
+    let env_gen = 6_u64;
+    let cred_gen = 3_i64;
+    let revision = "a".repeat(64);
+    let previous_attempt = "prev-tool-attempt".to_owned();
+    let attempt_id = "cont-attempt-timeout".to_owned();
+    let policy = AgySystemPromptPolicy::default();
+
+    let cancelled = Arc::new(Notify::new());
+    let cancel_seen = Arc::new(AtomicBool::new(false));
+    let cancel_had_text_timeout_header = Arc::new(AtomicBool::new(false));
+    let stream_events = {
+        let cancelled = cancelled.clone();
+        let env_id = env_id.clone();
+        let revision = revision.clone();
+        let previous_attempt = previous_attempt.clone();
+        let attempt_id = attempt_id.clone();
+        move || {
+            let cancelled = cancelled.clone();
+            let env_id = env_id.clone();
+            let revision = revision.clone();
+            let previous_attempt = previous_attempt.clone();
+            let attempt_id = attempt_id.clone();
+            async move {
+                let (tx, rx) = mpsc::channel::<Result<Bytes, IoError>>(8);
+                tokio::spawn(async move {
+                    let accepted = json!({
+                        "type": "native_event",
+                        "request_id": attempt_id,
+                        "account_id": account_id,
+                        "backend": "agy_tui",
+                        "protocol_version": 2,
+                        "source_sha256": AGY_CANDIDATE_SHA256,
+                        "adapter_revision": revision,
+                        "credential_generation": cred_gen,
+                        "environment_id": env_id,
+                        "environment_generation": env_gen,
+                        "event": {"type": "request_accepted"}
+                    });
+                    let _ = tx.send(Ok(Bytes::from(format!("{accepted}\n")))).await;
+                    let delivered = json!({
+                        "type": "native_event",
+                        "request_id": attempt_id,
+                        "account_id": account_id,
+                        "backend": "agy_tui",
+                        "protocol_version": 2,
+                        "source_sha256": AGY_CANDIDATE_SHA256,
+                        "adapter_revision": revision,
+                        "credential_generation": cred_gen,
+                        "environment_id": env_id,
+                        "environment_generation": env_gen,
+                        "event": {
+                            "type": "tool_results_delivered",
+                            "previous_request_id": previous_attempt
+                        }
+                    });
+                    let _ = tx.send(Ok(Bytes::from(format!("{delivered}\n")))).await;
+                    // 送达后模拟上游静默挂死，直到网关按收紧截止主动发 cancel_agy。
+                    cancelled.notified().await;
+                    let finalized = json!({
+                        "type": "job_finalized",
+                        "request_id": attempt_id,
+                        "account_id": account_id,
+                        "status": "cancelled",
+                        "tool_history_ready": true,
+                        "backend": "agy_tui",
+                        "protocol_version": 2,
+                        "source_sha256": AGY_CANDIDATE_SHA256,
+                        "adapter_revision": revision,
+                        "credential_generation": cred_gen,
+                        "environment_id": env_id,
+                        "environment_generation": env_gen,
+                    });
+                    let _ = tx.send(Ok(Bytes::from(format!("{finalized}\n")))).await;
+                });
+                Body::from_stream(ReceiverStream::new(rx))
+            }
+        }
+    };
+    let cancel_handler = {
+        let cancelled = cancelled.clone();
+        let cancel_seen = cancel_seen.clone();
+        let cancel_had_text_timeout_header = cancel_had_text_timeout_header.clone();
+        move |headers: HeaderMap| {
+            let cancelled = cancelled.clone();
+            let cancel_seen = cancel_seen.clone();
+            let cancel_had_text_timeout_header = cancel_had_text_timeout_header.clone();
+            async move {
+                cancel_seen.store(true, Ordering::SeqCst);
+                if headers.contains_key("x-v3-agy-first-output-timeout") {
+                    cancel_had_text_timeout_header.store(true, Ordering::SeqCst);
+                }
+                cancelled.notify_waiters();
+                StatusCode::NO_CONTENT
+            }
+        }
+    };
+    let app = axum::Router::new()
+        .route("/stream", get(stream_events))
+        .route("/internal/agy/cancel", post(cancel_handler));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let endpoint = format!("http://{addr}");
+    let transport = Arc::new(PreparedTransport::agy_tui_test_fixture(
+        account_id,
+        endpoint.clone(),
+        env_id.clone(),
+        env_gen,
+        true,
+    ));
+    assert!(transport.agy_tui_long_stream(true));
+
+    let service = Arc::new(GeminiService::new(pool));
+    let token = ApiToken {
+        id: 11,
+        name: "fixture".into(),
+        token: "fixture".into(),
+        allowed_accounts: String::new(),
+        blocked_accounts: String::new(),
+        status: ApiTokenStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let model = "gemini-synthetic";
+    let session = "session-delivered-timeout";
+    let calls = vec![json!({"functionCall":{"id":"call_1","name":"Read","args":{"path":"a.rs"}}})];
+    let body = json!({"contents":[
+        {"role":"user","parts":[{"text":"读取文件"}]},
+        {"role":"model","parts":calls},
+        {"role":"user","parts":[{"functionResponse":{"id":"call_1","name":"Read","response":{"content":"ok"}}}]},
+    ]});
+    let batch = ToolBatch::read(&body).unwrap().unwrap();
+    let key = BatchKey::new(token.id, model, batch.prefix(), &batch.calls);
+    let scope = tool_scope(true, Some(session));
+    let pending = Receipt::new(&key, account_id, scope.clone(), Some("source-req"), vec![None]);
+    assert!(service.receipts.insert(&key, &pending).await.unwrap());
+
+    let started = Instant::now();
+    let long_deadline = started + Duration::from_secs(AGY_TUI_STREAM_SECONDS);
+    let admission = acquire_admission(&account_svc, &account, long_deadline)
+        .await
+        .unwrap();
+    let snapshot = AgyAccessSnapshot {
+        account_id,
+        credential_generation: cred_gen,
+        access_token: "synthetic-at".into(),
+        expires_at: Utc::now().timestamp_millis() + 3_600_000,
+        email: account.email.clone(),
+    };
+    service.registry().turns.insert(
+        "source-req".into(),
+        ToolTurn {
+            token_id: token.id,
+            derived_session_id: Some(session.into()),
+            account: account.clone(),
+            model: RoutedModel {
+                requested: model.into(),
+                resolved: model.into(),
+            },
+            runtime_contents: None,
+            contents: json!([{"role":"user","parts":[{"text":"读取文件"}]}]),
+            calls: batch.calls.clone(),
+            call_signatures: vec![None],
+            strict_signatures: true,
+            deadline: long_deadline,
+            admission: Some(admission.clone()),
+            transport: transport.clone(),
+            previous_request_id: previous_attempt.clone(),
+            tui_revision: Some(revision.clone()),
+            tui_snapshot: Some(snapshot.clone()),
+            tui_text_followup_system: None,
+            system_prompt_policy: policy.clone(),
+            receipt_body: None,
+            retained: false,
+            claimed: false,
+            cutover: None,
+            search: None,
+            configured_mode: AgyToolContinuationMode::Claim,
+            mode: AgyToolContinuationMode::Claim,
+            native_model: AgyModelId::Number(36),
+            session_scope: Some(session.into()),
+            history_closed: None,
+            pending_tool_bytes: 0,
+            physical_closed: false,
+            _history_bytes: None,
+        },
+    );
+
+    let Some(Continuation::Generate(_, _, mut claim)) = service
+        .continuation(
+            &token,
+            model,
+            &body,
+            Some(session),
+            ResponseProtocol::Messages,
+            false,
+            "cont-http-1",
+            long_deadline,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("热工具轮应命中 Continuation::Generate");
+    };
+    claim
+        .begin_submission(&attempt_id, long_deadline)
+        .await
+        .unwrap();
+    let replay = claim.replay.clone();
+    let mut replay_reader = Box::pin(replay.read());
+
+    let (primary_tx, mut primary_rx) = mpsc::channel(8);
+    let mut output = GeminiOutput {
+        primary: Some(primary_tx),
+        replay: Some(replay.clone()),
+        protocol: ResponseProtocol::Messages,
+        first_output_deadline: Some(started + AGY_TUI_FIRST_OUTPUT_TIMEOUT),
+        // 缩短送达后首输出窗口至 80ms 以快速验证 1800s 长流下按送达截止提前收口。
+        delivered_first_output_timeout: Duration::from_millis(80),
+        first_output_ready: false,
+    };
+    let upstream = reqwest::Client::new()
+        .get(format!("{endpoint}/stream"))
+        .send()
+        .await
+        .unwrap();
+    let scheduling = account_svc.begin_agy_scheduling(Some(session), model, true);
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        drive(
+            upstream,
+            service.clone(),
+            "cont-http-1",
+            attempt_id.clone(),
+            Utc::now(),
+            None,
+            None,
+            true,
+            false,
+            false,
+            None,
+            token.id,
+            account.clone(),
+            RoutedModel {
+                requested: model.into(),
+                resolved: model.into(),
+            },
+            body.clone(),
+            Vec::new(),
+            None,
+            long_deadline,
+            admission,
+            transport,
+            account_svc,
+            snapshot,
+            AgyModelId::Number(36),
+            policy,
+            false,
+            false,
+            scheduling,
+            Some(session.into()),
+            ResponseProtocol::Messages,
+            Some(session.into()),
+            false,
+            false,
+            Some((previous_attempt.as_str(), revision.as_str())),
+            None,
+            Some(&mut claim),
+            &mut output,
+            stops::VisibleStops::new(&body).unwrap(),
+        ),
+    )
+    .await
+    .expect("送达后无真实输出必须在收紧截止触发超时，不能挂等 1800 秒");
+    let err = result.expect_err("静默超时必须返回错误");
+    assert!(matches!(
+        &err,
+        AppError::ServiceUnavailable(message) if message == "AGY首帧等待超时"
+    ));
+    assert!(cancel_seen.load(Ordering::SeqCst), "超时必须触发 cancel_agy");
+    assert!(
+        !cancel_had_text_timeout_header.load(Ordering::SeqCst),
+        "热续工具轮取消不得误带文本超时标记"
+    );
+
+    // 与 execute() 保持一致：drive 完成回执结算后，由 output.fail 终结主通道与 ToolReplay。
+    output.fail(err).await;
+    assert!(!replay.pending(), "超时收口后 ToolReplay 必须终结");
+
+    // 主通道先收到送达开流 ping，随后收到首帧超时错误并结束。
+    let first_primary = primary_rx.recv().await.unwrap().unwrap();
+    assert_eq!(first_primary, json!({(messages::PROGRESS_PING):true}));
+    let second_primary = primary_rx.recv().await.unwrap();
+    assert!(matches!(
+        second_primary,
+        Err(AppError::ServiceUnavailable(message)) if message == "AGY首帧等待超时"
+    ));
+
+    // 订阅同一 ToolReplay 的重读读者同样收到开流 ping 后立即收到超时错误，不会锁死。
+    let first_replay = replay_reader.next().await.unwrap().unwrap();
+    assert_eq!(first_replay, json!({(messages::PROGRESS_PING):true}));
+    let second_replay = replay_reader.next().await.unwrap();
+    assert!(matches!(
+        second_replay,
+        Err(AppError::ServiceUnavailable(message)) if message == "AGY首帧等待超时"
+    ));
+
+    // 持久回执稳定结算为 retry。
+    let settled = service.receipts.find(&key).await.unwrap().unwrap();
+    assert_eq!(settled.phase, "retry");
+
+    // 1. 同文重试直接进入历史恢复并生成新认领，不会被旧 ToolReplay 锁死或报 400/409。
+    let Some(Continuation::History(retry_key, retry_body, Some(retry_receipt))) = service
+        .continuation(
+            &token,
+            model,
+            &body,
+            Some(session),
+            ResponseProtocol::Messages,
+            false,
+            "cont-http-retry",
+            long_deadline,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("结算为 retry 后同文重试应进入 Continuation::History");
+    };
+    assert_eq!(retry_receipt.phase, "retry");
+    let next_claim = service
+        .begin_history(
+            &retry_key,
+            retry_body,
+            Some(retry_receipt),
+            &token,
+            &account,
+            model,
+            &AgyModelId::Number(36),
+            ResponseProtocol::Messages,
+            Some(session),
+            "cont-http-retry",
+            long_deadline,
+            None,
+            &body,
+        )
+        .unwrap();
+    assert!(matches!(next_claim, Continuation::Generate(_, _, _)));
+
+    // 2. 用户追加「继续」同样可沿已核验历史恢复，不会 400/409。
+    let mut followup_body = body.clone();
+    followup_body["contents"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user","parts":[{"text":"继续"}]}));
+    let followup = service
+        .continuation(
+            &token,
+            model,
+            &followup_body,
+            Some(session),
+            ResponseProtocol::Messages,
+            true,
+            "cont-http-followup",
+            long_deadline,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        followup,
+        Some(Continuation::History(next, _, _)) if next.verified_history
+    ));
+
+    server.abort();
+}
+
+/// 核对 V2 长流在 `tool_results_delivered` 后于窗口内收到真实输出时清空首输出截止，
+/// 后续正文可跨过该窗口继续正常流式完成并结算为 `success`。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn tui_delivered_real_output_clears_deadline_and_continues_long_stream() {
+    use axum::routing::{get, post};
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::net::TcpListener;
+
+    use crate::service::agy_contract::AGY_TUI_STREAM_SECONDS;
+    use crate::store::{
+        account_store::AccountStore, db, memory::MemoryStore, settings_store::SettingsStore,
+    };
+
+    install_default_drivers();
+    let pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    db::migrate(&pool, "sqlite").await.unwrap();
+    let account_store = Arc::new(AccountStore::new(pool.clone(), "sqlite".into()));
+    let settings = Arc::new(SettingsStore::new(pool.clone()));
+    let account_svc = Arc::new(AccountService::new(
+        account_store.clone(),
+        Arc::new(MemoryStore::new()),
+        settings,
+    ));
+    let mut account: Account = serde_json::from_value(json!({
+        "id": 0,
+        "name": "tui-delivered-live",
+        "email": "tui-delivered-live@example.test",
+        "platform": "antigravity",
+        "status": "active",
+        "device_id": "synthetic-device",
+        "canonical_env": {},
+        "canonical_prompt_env": {},
+        "canonical_process": {},
+        "concurrency": 4,
+        "priority": 50,
+        "created_at": Utc::now(),
+        "updated_at": Utc::now(),
+    }))
+    .unwrap();
+    account_store.create(&mut account).await.unwrap();
+    let account_id = account.id;
+
+    let env_id = "fixture-env".to_owned();
+    let env_gen = 6_u64;
+    let cred_gen = 3_i64;
+    let revision = "a".repeat(64);
+    let previous_attempt = "prev-tool-attempt-live".to_owned();
+    let attempt_id = "cont-attempt-live".to_owned();
+    let policy = AgySystemPromptPolicy::default();
+
+    let cancel_seen = Arc::new(AtomicBool::new(false));
+    let stream_events = {
+        let env_id = env_id.clone();
+        let revision = revision.clone();
+        let previous_attempt = previous_attempt.clone();
+        let attempt_id = attempt_id.clone();
+        move || {
+            let env_id = env_id.clone();
+            let revision = revision.clone();
+            let previous_attempt = previous_attempt.clone();
+            let attempt_id = attempt_id.clone();
+            async move {
+                let (tx, rx) = mpsc::channel::<Result<Bytes, IoError>>(8);
+                tokio::spawn(async move {
+                    let send_event = |event: Value| {
+                        let envelope = json!({
+                            "type": "native_event",
+                            "request_id": attempt_id,
+                            "account_id": account_id,
+                            "backend": "agy_tui",
+                            "protocol_version": 2,
+                            "source_sha256": AGY_CANDIDATE_SHA256,
+                            "adapter_revision": revision,
+                            "credential_generation": cred_gen,
+                            "environment_id": env_id,
+                            "environment_generation": env_gen,
+                            "event": event,
+                        });
+                        Bytes::from(format!("{envelope}\n"))
+                    };
+                    let _ = tx.send(Ok(send_event(json!({"type": "request_accepted"})))).await;
+                    let _ = tx
+                        .send(Ok(send_event(json!({
+                            "type": "tool_results_delivered",
+                            "previous_request_id": previous_attempt
+                        }))))
+                        .await;
+                    // 在 80ms 窗口内发出首个真实正文，清空首输出截止。
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let first_frame = json!({"candidates":[{"content":{"parts":[{"text":"首段真实正文"}]}}]});
+                    let _ = tx
+                        .send(Ok(send_event(json!({
+                            "type": "gemini_response",
+                            "data": {"data_base64": STANDARD.encode(first_frame.to_string())}
+                        }))))
+                        .await;
+                    // 跨过 80ms 窗口后继续生成并正常收口。
+                    tokio::time::sleep(Duration::from_millis(130)).await;
+                    let second_frame = json!({"candidates":[{"content":{"parts":[{"text":"长流后续正文"}]},"finishReason":"STOP"}]});
+                    let _ = tx
+                        .send(Ok(send_event(json!({
+                            "type": "gemini_response",
+                            "data": {"data_base64": STANDARD.encode(second_frame.to_string())}
+                        }))))
+                        .await;
+                    let _ = tx
+                        .send(Ok(send_event(json!({"type": "completed", "native_tool_pending": false}))))
+                        .await;
+                    let finalized = json!({
+                        "type": "job_finalized",
+                        "request_id": attempt_id,
+                        "account_id": account_id,
+                        "status": "completed",
+                        "backend": "agy_tui",
+                        "protocol_version": 2,
+                        "source_sha256": AGY_CANDIDATE_SHA256,
+                        "adapter_revision": revision,
+                        "credential_generation": cred_gen,
+                        "environment_id": env_id,
+                        "environment_generation": env_gen,
+                    });
+                    let _ = tx.send(Ok(Bytes::from(format!("{finalized}\n")))).await;
+                });
+                Body::from_stream(ReceiverStream::new(rx))
+            }
+        }
+    };
+    let cancel_handler = {
+        let cancel_seen = cancel_seen.clone();
+        move || {
+            let cancel_seen = cancel_seen.clone();
+            async move {
+                cancel_seen.store(true, Ordering::SeqCst);
+                StatusCode::NO_CONTENT
+            }
+        }
+    };
+    let app = axum::Router::new()
+        .route("/stream", get(stream_events))
+        .route("/internal/agy/cancel", post(cancel_handler));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let endpoint = format!("http://{addr}");
+    let transport = Arc::new(PreparedTransport::agy_tui_test_fixture(
+        account_id,
+        endpoint.clone(),
+        env_id.clone(),
+        env_gen,
+        true,
+    ));
+    let service = Arc::new(GeminiService::new(pool));
+    let token = ApiToken {
+        id: 12,
+        name: "fixture".into(),
+        token: "fixture".into(),
+        allowed_accounts: String::new(),
+        blocked_accounts: String::new(),
+        status: ApiTokenStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let model = "gemini-synthetic";
+    let session = "session-delivered-live";
+    let calls = vec![json!({"functionCall":{"id":"call_live","name":"Read","args":{"path":"b.rs"}}})];
+    let body = json!({"contents":[
+        {"role":"user","parts":[{"text":"读取文件"}]},
+        {"role":"model","parts":calls},
+        {"role":"user","parts":[{"functionResponse":{"id":"call_live","name":"Read","response":{"content":"ok"}}}]},
+    ]});
+    let batch = ToolBatch::read(&body).unwrap().unwrap();
+    let key = BatchKey::new(token.id, model, batch.prefix(), &batch.calls);
+    let scope = tool_scope(true, Some(session));
+    let pending = Receipt::new(&key, account_id, scope, Some("source-live"), vec![None]);
+    assert!(service.receipts.insert(&key, &pending).await.unwrap());
+
+    let started = Instant::now();
+    let long_deadline = started + Duration::from_secs(AGY_TUI_STREAM_SECONDS);
+    let admission = acquire_admission(&account_svc, &account, long_deadline)
+        .await
+        .unwrap();
+    let snapshot = AgyAccessSnapshot {
+        account_id,
+        credential_generation: cred_gen,
+        access_token: "synthetic-at".into(),
+        expires_at: Utc::now().timestamp_millis() + 3_600_000,
+        email: account.email.clone(),
+    };
+    service.registry().turns.insert(
+        "source-live".into(),
+        ToolTurn {
+            token_id: token.id,
+            derived_session_id: Some(session.into()),
+            account: account.clone(),
+            model: RoutedModel {
+                requested: model.into(),
+                resolved: model.into(),
+            },
+            runtime_contents: None,
+            contents: json!([{"role":"user","parts":[{"text":"读取文件"}]}]),
+            calls: batch.calls.clone(),
+            call_signatures: vec![None],
+            strict_signatures: true,
+            deadline: long_deadline,
+            admission: Some(admission.clone()),
+            transport: transport.clone(),
+            previous_request_id: previous_attempt.clone(),
+            tui_revision: Some(revision.clone()),
+            tui_snapshot: Some(snapshot.clone()),
+            tui_text_followup_system: None,
+            system_prompt_policy: policy.clone(),
+            receipt_body: None,
+            retained: false,
+            claimed: false,
+            cutover: None,
+            search: None,
+            configured_mode: AgyToolContinuationMode::Claim,
+            mode: AgyToolContinuationMode::Claim,
+            native_model: AgyModelId::Number(36),
+            session_scope: Some(session.into()),
+            history_closed: None,
+            pending_tool_bytes: 0,
+            physical_closed: false,
+            _history_bytes: None,
+        },
+    );
+
+    let Some(Continuation::Generate(_, _, mut claim)) = service
+        .continuation(
+            &token,
+            model,
+            &body,
+            Some(session),
+            ResponseProtocol::Messages,
+            false,
+            "cont-live-http",
+            long_deadline,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("热工具轮应命中 Continuation::Generate");
+    };
+    claim
+        .begin_submission(&attempt_id, long_deadline)
+        .await
+        .unwrap();
+    let replay = claim.replay.clone();
+    let (primary_tx, mut primary_rx) = mpsc::channel(8);
+    let mut output = GeminiOutput {
+        primary: Some(primary_tx),
+        replay: Some(replay.clone()),
+        protocol: ResponseProtocol::Messages,
+        first_output_deadline: Some(started + AGY_TUI_FIRST_OUTPUT_TIMEOUT),
+        delivered_first_output_timeout: Duration::from_millis(80),
+        first_output_ready: false,
+    };
+    let upstream = reqwest::Client::new()
+        .get(format!("{endpoint}/stream"))
+        .send()
+        .await
+        .unwrap();
+    let scheduling = account_svc.begin_agy_scheduling(Some(session), model, true);
+
+    drive(
+        upstream,
+        service.clone(),
+        "cont-live-http",
+        attempt_id,
+        Utc::now(),
+        None,
+        None,
+        true,
+        false,
+        false,
+        None,
+        token.id,
+        account,
+        RoutedModel {
+            requested: model.into(),
+            resolved: model.into(),
+        },
+        body.clone(),
+        Vec::new(),
+        None,
+        long_deadline,
+        admission,
+        transport,
+        account_svc,
+        snapshot,
+        AgyModelId::Number(36),
+        policy,
+        false,
+        false,
+        scheduling,
+        Some(session.into()),
+        ResponseProtocol::Messages,
+        Some(session.into()),
+        false,
+        false,
+        Some((previous_attempt.as_str(), revision.as_str())),
+        None,
+        Some(&mut claim),
+        &mut output,
+        stops::VisibleStops::new(&body).unwrap(),
+    )
+    .await
+    .expect("窗口内收到真实首输出后应放开至长流预算并正常完成");
+
+    assert!(!cancel_seen.load(Ordering::SeqCst), "正常长流不得触发 cancel_agy");
+    assert!(output.first_output_ready);
+    assert_eq!(output.first_output_deadline, None);
+    let mut received = Vec::new();
+    while let Some(frame) = primary_rx.recv().await {
+        received.push(frame.unwrap());
+    }
+    assert_eq!(received.len(), 3);
+    assert_eq!(received[0], json!({(messages::PROGRESS_PING):true}));
+    assert_eq!(
+        received[1]["candidates"][0]["content"]["parts"][0]["text"],
+        "首段真实正文"
+    );
+    assert_eq!(
+        received[2]["candidates"][0]["content"]["parts"][0]["text"],
+        "长流后续正文"
+    );
+    let settled = service.receipts.find(&key).await.unwrap().unwrap();
+    assert_eq!(settled.phase, "success");
+
+    server.abort();
 }
 
 fn rejected_before_registration(event: &Value, location: Option<&ExecutionLocation>) -> bool {
@@ -6348,14 +7218,16 @@ async fn drive(
                     && let Some(replay) = output.replay.as_ref()
                     && replay.mark_tool_results_delivered(&attempt_id)
                 {
-                    // 用已确认的送达开流，保留实际首输出及原生成截止。
+                    // 用已确认的送达开流，保留实际首输出语义并将首真实输出窗口收紧为有界 240 秒。
                     tui_results_delivered = true;
                     if let Some(observer) = observation.as_mut() {
                         observer.agy_tui_progress("tool_results_delivered");
                     }
                     if streaming && !output.first_output_ready {
                         output.send(json!({(messages::PROGRESS_PING):true}), deadline).await?;
-                        output.first_output_deadline = None;
+                        // 送达开流后仍须在有界窗口内收到首个有效正文或 tool_start，
+                        // 防止 30 分钟长流预算下静默挂死；收到真实首输出后由 send 清空该截止恢复完整长流。
+                        output.reset_first_output_deadline_after_delivery(Instant::now(), deadline);
                         if !transport.agy_tui_long_stream(streaming) {
                             next_tui_ping = Some(Instant::now() + AGY_TUI_PROGRESS_INTERVAL);
                         }
