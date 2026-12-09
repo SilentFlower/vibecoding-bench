@@ -659,6 +659,34 @@ def activate(runtime, row: dict, change: dict, running_sender, *, lease: dict | 
     return switch_lease(runtime, row, 'maintenance:' + uuid.uuid4().hex, apply)
 
 
+def select_kernel(runtime, row: dict, dispatch: Callable, change: dict) -> dict:
+    """由中央取得网关排他许可，再交由所属节点按精确摘要热切换。
+    @param runtime 中央运行时。@param row 最新环境记录。@param dispatch 节点控制分派。@param change 冻结选择。
+    @return 更新后的内核目录。
+    """
+    if (set(change) != {'expected_generation', 'expected_kernel', 'kernel'}
+            or type(change['expected_generation']) is not int or change['expected_generation'] != row['generation']):
+        raise ValueError('环境代次已变化，请刷新后重试')
+    target = change['kernel']
+    if target is None:
+        raise ValueError(RETIRED_KERNEL_ERROR)
+    if type(target) is not str or not IDENTIFIER.fullmatch(target):
+        raise ValueError('候选内核摘要无效')
+
+    def apply(lease: dict) -> dict:
+        return dispatch(row, 'kernel-apply', {'change': change, 'lease': lease, 'startup': False})
+
+    # 中央统一持租，远端节点不直连网关；回执丢失时保留排他许可至自然到期，避免迟到写入与新请求交错。
+    result = switch_lease(runtime, row, 'maintenance:' + uuid.uuid4().hex, apply, recover=True)
+    if result.get('busy'):
+        raise KernelBusy('当前环境仍有请求或工具结果待处理')
+    if result.get('error'):
+        raise ValueError(result['error'])
+    if not isinstance(result.get('catalog'), dict):
+        raise ValueError('反重力内核切换回执无效')
+    return result['catalog']
+
+
 def kernel_control(runtime, row: dict, action: str, body: dict) -> dict:
     """在真实执行节点核对并处理内核管理。@param runtime 所属运行时。@param row 环境归属。@param action 内核动作。@param body 私有操作参数。@return 实际目录或操作回执。"""
     from docker.errors import DockerException

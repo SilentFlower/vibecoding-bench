@@ -703,6 +703,67 @@ class AgyKernelSelectionTests(unittest.TestCase):
             self.assertEqual({}, self.leases)
             self.assertIsNone(self.read(17)['selection']['revision'])
 
+    def test_remote_exact_digest_selection_uses_central_lease_and_handles_busy_and_lost_receipt(self) -> None:
+        """远端节点按精确摘要热切由中央持租并派发 kernel-apply，忙时释放租约、失联回执保留租约。@return 无。"""
+        remote = self.make_runtime(self.root / 'remote-exact')
+        remote.gateway = Mock()
+        remote.gateway._request.side_effect = AssertionError('节点仅接受中央许可')
+        remote._running_sender_active = Mock(return_value=1)
+        row = self.rows[17]
+        placement = Mock()
+        placement.store.agy_assignment.return_value = {'phase': 'ready', 'revision': 3}
+        actions = []
+        drop_apply = False
+
+        def call(target_row, action, body):
+            actions.append(action)
+            result = kernel_control(remote, target_row, action, body)
+            if drop_apply and action == 'kernel-apply':
+                raise NodeSshError('timeout')
+            return True, result
+
+        placement.control.side_effect = call
+        with patch.object(main, 'agy_placement', placement):
+            # 在远端先初始化 V1 发送配置，再登记一份非预设的自定义候选摘要。
+            kernel_control(remote, row, 'kernel-stage', {'preset': '1.5.20-v1'})
+            initial = PRESET_KERNELS['1.5.20-v1']
+            metadata = candidate_receipt(remote._root(row), initial, verify=True)
+            options = configured_paths({'max_workers': 1, 'memory_mib': 768}, initial, metadata, self.labels)
+            remote._write_sender_config(row, {'binding': {'account_id': 17, 'environment_id': row['environment_id'],
+                'generation': row['generation'], 'release_id': self.labels['vibebench.release']}, 'agy': options})
+            folder = remote._root(row) / 'runtime/sender'
+            package = self.root / 'remote-custom'
+            copytree(folder / 'agy-kernels' / initial / 'agy_runtime', package)
+            with (package / 'kernel.py').open('a') as stream:
+                stream.write('\n# 远端自定义候选标记\n')
+            custom = stage(package, folder)
+
+            # 1. 远端发送器忙碌时返回 409，中央排他许可正常释放，配置不变。
+            busy = self.client.post(self.path(17), json={'expected_generation': row['generation'],
+                'expected_kernel': initial, 'kernel': custom})
+            self.assertEqual(409, busy.status_code, busy.text)
+            self.assertEqual({}, self.leases)
+            self.assertEqual(initial, selection(remote, row))
+
+            # 2. 远端发送器空闲时中央拿租约并派发 kernel-apply，不触碰远端 gateway 桩。
+            remote._running_sender_active.return_value = 0
+            switched = self.client.post(self.path(17), json={'expected_generation': row['generation'],
+                'expected_kernel': initial, 'kernel': custom})
+            self.assertEqual(200, switched.status_code, switched.text)
+            self.assertEqual(custom, switched.json()['kernel'])
+            self.assertEqual(custom, selection(remote, row))
+            self.assertEqual({}, self.leases)
+            self.assertNotIn('kernel-set', actions)
+            self.assertIn('kernel-apply', actions)
+
+            # 3. 远端写入后 SSH 失联返回 503，中央保留排他许可至到期。
+            drop_apply = True
+            lost = self.client.post(self.path(17), json={'expected_generation': row['generation'],
+                'expected_kernel': custom, 'kernel': initial})
+            self.assertEqual(503, lost.status_code, lost.text)
+            self.assertIn(17, self.leases)
+            self.assertEqual(initial, selection(remote, row))
+
     @unittest.skipUnless(os.environ.get('AGY_KERNEL_TEST_IMAGE'), '需要带同批归档与两个内核依赖的本地镜像')
     def test_running_image_probes_both_official_kernels(self) -> None:
         """在禁止联网的 Docker 发送器内执行两份启动探针和官方二进制核验。@return 无。"""
