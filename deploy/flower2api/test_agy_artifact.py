@@ -529,7 +529,7 @@ with tempfile.TemporaryDirectory() as directory:
         return interactive._answer(home, session, 0, prompt, model, allow_empty_suggestion=allow)[1]
 
     for row in (planner, {**planner, 'content': ''}):
-        assert read(row) == {'session': session, 'step': 2, 'text': '',
+        assert read(row) == {'session': session, 'step': 2, 'user_step': 1, 'text': '',
             'usage': {'promptTokenCount': 50, 'cachedContentTokenCount': 11},
             'output_tokens': 0, 'empty_suggestion': True}
         try:
@@ -1645,6 +1645,225 @@ with TemporaryDirectory() as folder:
     old.close.assert_called_once()
     # 冷导入换用的二次进程沿用同一账号阈值和受管刷新信任根。
     assert terminal.call_args.args[-2:] == ('800K', home / 'trust.pem')
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
+                        str(artifact.REPO / 'services/orchestrator')], check=True)
+
+    def test_tui_answer_reads_completed_compaction_steps(self) -> None:
+        """在完整转录中定位原用户步和最新的已完成压缩。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+import json
+import sys
+import tempfile
+from pathlib import Path
+from uuid import UUID
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive
+
+session = str(UUID(int=1))
+model, prompt = 'gemini-3.8-flash-low', '当前问题'
+user = {'step_index': 8, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+        'content': f'<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n'}
+answer = {'step_index': 12, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+          'model': model, 'content': '合成回复'}
+
+def compact(step, status='DONE'):
+    return {'step_index': step, 'type': 'CHECKPOINT', 'status': status}
+
+with tempfile.TemporaryDirectory() as folder:
+    home = Path(folder)
+    path = home / interactive.TRANSCRIPT / session / '.system_generated/logs/transcript_full.jsonl'
+    path.parent.mkdir(parents=True)
+    for rows, expected in (
+        ([user, compact(9, 'RUNNING'), answer], None),
+        ([compact(6), compact(4), user, compact(9, 'ERROR'), answer], 6),
+        ([compact(6), user, compact(9), answer, compact(13), compact(14, 'RUNNING')], 13),
+    ):
+        path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        owner, result, _, user_step, _ = interactive._answer(home, session, 7, prompt, model)
+        assert owner == session and user_step == result['user_step'] == 8
+        assert result['step'] == 12 and result['text'] == '合成回复'
+        assert result.get('checkpoint_step') == expected
+        assert ('checkpoint_step' in result) == (expected is not None)
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
+                        str(artifact.REPO / 'services/orchestrator')], check=True)
+
+    def test_tui_reminders_follow_compaction_and_cold_import(self) -> None:
+        """核对首轮及工具回填压缩后的补注、旧档案兼容和两个冷导入落点。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+from threading import Event
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive, system_prompt
+from agy_runtime import tui_supervisor as supervisor
+from agy_runtime.progress_prompt import PROGRESS_INSTRUCTION
+from agy_runtime.subagent_prompt import SUBAGENT_INSTRUCTION
+
+system_prompt.RULE_FILE = Path(sys.argv[2]) / 'agy_runtime/resources/system-prompt-homoglyph-v1.json'
+policy = {**system_prompt.default_policy(), 'progress_prompt': 'user_reminder', 'subagent_prompt': 'user_reminder'}
+short_reminder = f'<system-reminder>\n{PROGRESS_INSTRUCTION}\n\n{SUBAGENT_INSTRUCTION}\n</system-reminder>'
+client_system = '合成客户端系统词'
+call = {'id': 'lookup-call', 'name': 'Lookup', 'args': {'key': '合成参数'}}
+tools = [{'functionDeclarations': [{'name': call['name'], 'parametersJsonSchema': {'type': 'object'}}]}]
+tool_model = {'role': 'model', 'parts': [{'text': '合成回复'}, {'functionCall': call}]}
+tool_result = {'role': 'user', 'parts': [{'functionResponse': {'name': call['name'], 'id': call['id'],
+                                                             'response': {'result': '合成工具结果'}}}]}
+sent, events = [], []
+tool_waiting = Event()
+
+def row(text, role='user'):
+    return {'role': role, 'parts': [{'text': text}]}
+
+def capture(event):
+    events.append(event)
+    if event.get('event', {}).get('native_tool_pending'):
+        tool_waiting.set()
+
+def conversation(image, folder, snapshot, proxy, model, previous, *, native_history=None, tools=None, **options):
+    actor = Mock(tools=tools or [], inherit_mcp=bool(tools), compact='')
+    actor.alive.return_value = True
+    session, worker = previous['session'] if previous else str(uuid4()), str(uuid4())
+    step = previous['step'] if previous else len(native_history[0]) - 1 if native_history else -1
+    user_step = None
+
+    def reply(text, **fields):
+        return {'session': session, 'worker_id': worker, 'step': step, 'user_step': user_step,
+                'text': text, 'usage': {}, **fields}
+
+    def ask(prompt, until, cancelled, *, before_write, **options):
+        nonlocal step, user_step
+        before_write()
+        sent.append((prompt, native_history))
+        user_step, step = step + 1, step + 2
+        if prompt.startswith('首轮压缩\n'):
+            step += 1
+            return reply('合成回复', checkpoint_step=step - 1)
+        if prompt == '调用工具':
+            return reply('合成回复', calls=[call])
+        answer = reply('合成回复')
+        if prompt.startswith('普通首轮\n'):
+            del answer['user_step']
+        return answer
+
+    def resume_tools(results, until, cancelled, *, on_delivered, **options):
+        nonlocal step
+        on_delivered()
+        step += 3
+        return reply('合成续答', checkpoint_step=step - 1)
+
+    actor.ask.side_effect = ask
+    actor.resume_tools.side_effect = resume_tools
+    return actor
+
+with tempfile.TemporaryDirectory() as folder:
+    root = Path(folder)
+    binding = {'account_id': 14, 'environment_id': '1' * 32, 'environment_generation': 68}
+    now = time.time_ns() // 1_000_000
+    config = {**binding, 'source_sha256': interactive.SOURCE_SHA, 'memory_mib': 0, 'proxy_url': '',
+              'work_root': str(root / 'work'), 'session_root': str(root / 'sessions'),
+              'binary_path': str(root / 'synthetic-image'), 'max_workers': 1}
+    with (patch.object(supervisor, 'cgroup_memory', return_value={'max_bytes': 'unlimited'}),
+          patch.object(supervisor, 'ImagePool'), patch.object(supervisor, 'Output') as output,
+          patch.object(interactive, 'Conversation', side_effect=conversation)):
+        output.return_value.emit.side_effect = capture
+        owner = supervisor.TuiSupervisor(config)
+        owner.pool.acquire.side_effect = lambda: os.open(os.devnull, os.O_RDONLY)
+
+        def submit(contents, session, *, explicit=False, **fields):
+            request = str(uuid4())
+            body = {'contents': contents, 'tools': tools}
+            if explicit:
+                body['systemInstruction'] = {'parts': [{'text': client_system}]}
+            placement = {'user_reminder_index': 0} if explicit else {'use_native_defaults': True}
+            owner.submit({'type': 'submit', 'schema_version': 1, **binding, 'request_id': request,
+                'client_session': session, 'messages_history': True, 'api_token_id': 3,
+                'credential_snapshot': {'account_id': 14, 'credential_generation': 1, 'access_token': 'synthetic-token',
+                    'expires_at': now + 60000, 'email': 'synthetic@example.invalid'},
+                'model': 'gemini-3.8-flash-low', 'native_model': 'MODEL_GEMINI_3_8_FLASH',
+                'deadline_unix_ms': now + 12000, 'body': body,
+                'system_prompt_policy': {**policy, **placement}, **fields})
+            return request
+
+        def checkpoint_path():
+            return owner.sessions / next(reversed(owner.idle)) / 'session.json'
+
+        def settle(request):
+            with owner.condition:
+                assert owner.condition.wait_for(lambda: request in owner.finished, timeout=3)
+                receipts = [item for item in events if item['request_id'] == request]
+                assert receipts[-1].get('status') == 'completed', receipts
+                return supervisor.read_private(checkpoint_path())
+
+        def advance(session, prefix, text, injected):
+            contents = [*prefix, row(text)]
+            state = settle(submit(contents, session))
+            assert sent[-1] == (text + ('\n\n' + short_reminder if injected else ''), None), sent[-1]
+            return [*contents, row('合成回复', 'model')], state
+
+        try:
+            steady = 'a' * 64
+            prefix, state = advance(steady, [], '普通首轮', True)
+            assert state['reminder_step'] == state['step'] == 1
+            _, state = advance(steady, prefix, '普通次轮', False)
+            assert state['reminder_step'] == 1 and 'checkpoint_step' not in state
+
+            hot = 'b' * 64
+            prefix, state = advance(hot, [], '首轮压缩', True)
+            assert (state['reminder_step'], state['checkpoint_step'], state['step']) == (0, 1, 2)
+            prefix, state = advance(hot, prefix, '压缩后新问题', True)
+            assert (state['reminder_step'], state['checkpoint_step']) == (3, 1)
+            prefix, state = advance(hot, prefix, '压缩后继续', False)
+            assert state['reminder_step'] == 3
+
+            pending = [*prefix, row('调用工具')]
+            waiting = submit(pending, hot)
+            assert tool_waiting.wait(3)
+            receipt = [*pending, tool_model, tool_result]
+            owner.finish_tools({'request_id': str(uuid4()), 'previous_request_id': waiting, 'api_token_id': 3,
+                                'body': {'contents': receipt}}, Event())
+            prompt_count = len(sent)
+            backfill = submit(receipt, hot, previous_tool_attempt=waiting, previous_tool_revision=owner.revision)
+            state = settle(backfill)
+            assert len(sent) == prompt_count and state['reminder_step'] == 3 and state['checkpoint_step'] > 3
+            prefix, state = advance(hot, [*receipt, row('合成续答', 'model')], '回填压缩后新问题', True)
+            assert state['reminder_step'] > state['checkpoint_step']
+            prefix, state = advance(hot, prefix, '回填压缩后继续', False)
+
+            # 旧档案已有压缩坐标时，用下一次注入补齐提醒坐标。
+            del state['reminder_step']
+            supervisor.atomic_json(checkpoint_path(), state)
+            prefix, _ = advance(hot, prefix, '旧档案接续', True)
+            advance(hot, prefix, '旧档案再次接续', False)
+
+            for explicit in (False, True):
+                for cold_receipt in (False, True):
+                    if cold_receipt:
+                        contents = [row('旧问题'), tool_model, tool_result]
+                        text, archived = '根据本轮已提供的工具结果继续完成原任务。', '合成工具结果'
+                    else:
+                        text, archived = '当前问题', '旧回答'
+                        contents = [row('旧问题'), row(archived, 'model'), row(text)]
+                    state = settle(submit(contents, uuid4().hex * 2, explicit=explicit, tui_history_fork=cold_receipt))
+                    prompt, (steps, images) = sent[-1]
+                    full_reminder = short_reminder.replace('<system-reminder>\n', f'<system-reminder>\n{client_system}\n\n')
+                    assert prompt == (text if explicit else text + '\n\n' + short_reminder)
+                    assert steps[0] == ('user', '旧问题' + ('\n\n' + full_reminder if explicit else ''))
+                    assert sum(text.count('<system-reminder>') for _, text in steps) == int(explicit)
+                    assert not images and archived in steps[-1][1]
+                    assert state['reminder_step'] == state['step'] - 1 and 'checkpoint_step' not in state
+        finally:
+            owner.close()
 """
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
                         str(artifact.REPO / 'services/orchestrator')], check=True)

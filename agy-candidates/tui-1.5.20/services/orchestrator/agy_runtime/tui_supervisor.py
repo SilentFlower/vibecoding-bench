@@ -709,18 +709,28 @@ class TuiSupervisor:
             if importing and not value['mcp_upgrade'] and not getattr(chosen[3], 'CLIENT_HISTORY', False):
                 raise InputError('agy_tui_external_history_unsupported')
             value['history_reminder'] = ''
-            # 冷导入从公开历史重建，提醒需要写进新档案。
             applied_reminder = None if importing else previous.get('reminder_sha256')
-            if value['reminder'] is not None and value['reminder_sha256'] != applied_reminder:
-                if applied_reminder or reminder_index != len(body['contents']) - 1 and not importing:
-                    raise InputError('agy_tui_system_reminder_history_mismatch')
-                if importing and reminder_index != len(body['contents']) - 1:
-                    hint = f'历史第 {reminder_index + 1} 轮的用户提醒\n' + value['reminder']
-                    value['history_reminder'], _ = interactive.text_turn({'contents': [{'parts': [{'text': hint}]}]})
+            if value['reminder'] is not None:
+                inject = True
+                if importing:
+                    # 短提醒随当前输入提交，避免埋在待压缩的长历史开头。
+                    if (value['system_prompt_policy'].get('user_reminder_index') is not None
+                            and reminder_index != len(body['contents']) - 1):
+                        hint = f'历史第 {reminder_index + 1} 轮的用户提醒\n' + value['reminder']
+                        value['history_reminder'], _ = interactive.text_turn({'contents': [{'parts': [{'text': hint}]}]})
+                elif value['reminder_sha256'] != applied_reminder:
+                    if applied_reminder or reminder_index != len(body['contents']) - 1:
+                        raise InputError('agy_tui_system_reminder_history_mismatch')
                 else:
-                    prompt, _ = interactive.text_turn({'contents': [{'role': 'user', 'parts': [
-                        {'text': prompt + '\n\n' + value['reminder']}]}]}, contents_offset=len(body['contents']) - 1)
-                applied_reminder = value['reminder_sha256']
+                    compacted = previous.get('checkpoint_step')
+                    last_reminder = previous.get('reminder_step')
+                    inject = type(compacted) is int and (type(last_reminder) is not int or compacted > last_reminder)
+                if inject:
+                    if not value['history_reminder']:
+                        prompt, _ = interactive.text_turn({'contents': [{'role': 'user', 'parts': [
+                            {'text': prompt + '\n\n' + value['reminder']}]}]}, contents_offset=len(body['contents']) - 1)
+                    value['reminder_injected'] = True
+                    applied_reminder = value['reminder_sha256']
             value['applied_reminder'] = applied_reminder
             if cold_followup:
                 previous.update(agent_system_sha256=value['agent_system_sha256'],
@@ -1393,6 +1403,16 @@ class TuiSupervisor:
                         structured_history=bool(imported or interactive.editor_prompt(prompt) != prompt or has_images
                                                 or current is not value or value['applied_reminder'] or mcp_upgrade
                                                 or ready and ready.get('structured_history')), history_key=public['key'])
+                    if value['applied_reminder']:
+                        reminder_step = (answer.get('user_step', answer['step']) if value.get('reminder_injected')
+                                         else previous.get('reminder_step'))
+                        if type(reminder_step) is int:
+                            checkpoint['reminder_step'] = reminder_step
+                    checkpoint_step = answer.get('checkpoint_step')
+                    if checkpoint_step is None and not imported:
+                        checkpoint_step = (previous or {}).get('checkpoint_step')
+                    if type(checkpoint_step) is int:
+                        checkpoint['checkpoint_step'] = checkpoint_step
                     capability = value['previous_inherit_mcp'] if ready else None
                     if capability is None:
                         capability = getattr(actor, 'inherit_mcp', None)

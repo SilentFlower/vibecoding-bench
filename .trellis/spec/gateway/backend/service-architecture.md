@@ -2290,6 +2290,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 - V1、V2 的忽略策略适用于 Messages 和 Gemini。网关保留用于识别工具回执的原历史，实际发送副本移除 `systemInstruction` 及转换时合入对话的系统角色文本。V2 发送器从受信私有头 `x-v3-agy-native-defaults: 1` 恢复忽略标记。同形体关闭时仍保留版本 `1` 的策略信封，供监督器回报 `cortex_native_default`。忽略动作要求客户端系统文本及替换计数都为零，网关兼容旧适配器的空 `cortex_custom_system` 回执。
 - `REMINDER_SYSTEM_INSTRUCTION` 为 `Use the provided context to answer the user's request. When working on multi-step tasks or calling tools, briefly share your progress and explain what you are doing and why. For strict-format requests such as JSON-only output, or auxiliary tasks such as compaction, summaries, titles, and classification, return only the requested output.`
 - 领取和历史续轮依据投影前正文及原有工具签名、调用 ID 和结果定位。已建立的 V2 会话及待回填批次复用已冻结的进度模式。新会话读取当前账号选择。网关识别的压缩和 V2 识别的标题、建议等辅助请求使用关闭模式。同一 HTTP 的认证恢复复用冻结策略和发送投影。网关先核对策略回执再交付源帧。
+- V2 监督器在原厂自动压缩越过上次提醒位置后，随下一条新用户消息补注同一提醒一次。冷导入时，未带 `user_reminder_index` 的账号短提醒随当前问题或工具续答提示提交。显式索引对应导入历史时沿用该位置。见[就绪检查点合同](../../orchestrator/backend/account-runtime-v3.md#scenario-agy-1520-v2-账号提示词和请求兼容)。
 - 已绑定的 Gemini 会话请求提醒时，旧 V2 可能在注册前拒绝改变原 Agent 系统段。网关只采纳同账号、环境代次及尝试的 `agy_tui_system_prompt_session_changed`，并核对 V2 来源和适配摘要。该情况下可在原截止内向同绑定试用一次独立系统段，由原生端核对原摘要后接续。请求记录按成功尝试的实收回执标记 `cortex_custom_system`。
 
 ### 4. Validation & Error Matrix

@@ -814,6 +814,7 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
             continue
         user = f'<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n'
         user_step = None
+        checkpoint_step = None
         projectable = True
         answer = None
         empty_suggestion = None
@@ -832,6 +833,10 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                 kind, content = row['type'], row.get('content')
                 explicit_input = (kind == 'USER_INPUT' and row['source'] == 'USER_EXPLICIT'
                                   and isinstance(content, str) and content.startswith(user))
+                # 游标之前的压缩也可能晚于会话上次注入提醒的位置。
+                if (kind == 'CHECKPOINT' and row.get('status') == 'DONE' and type(step) is int and step >= 0
+                        and (checkpoint_step is None or step > checkpoint_step)):
+                    checkpoint_step = step
                 if step <= cursor:
                     if explicit_input:
                         # 同字面旧输入在冷恢复后可能重新出现，网格锚点无法区分这两轮。
@@ -909,8 +914,8 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                              for key in usage_by_step[step] if all(key in attempt for attempt in usage_by_step.values())}
                     # 原厂输出计数含思考量。把合计单独交给宿主，保留 Gemini 分项未知。
                     output_tokens = usage.pop('output_tokens', None)
-                    answer = {'session': root.name, 'step': step, 'text': progress.text + (content or ''), 'usage': usage,
-                              'output_tokens': output_tokens}
+                    answer = {'session': root.name, 'step': step, 'user_step': user_step,
+                              'text': progress.text + (content or ''), 'usage': usage, 'output_tokens': output_tokens}
                     if native_calls:
                         answer['native_calls'] = native_calls
                         projectable = False
@@ -924,7 +929,10 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
             if cancel_receipt:
                 receipt = {'cancelled_step': cancelled_step} if cancelled_step is not None else None
                 return root.name, receipt, False, user_step, None
-            return root.name, answer or empty_suggestion, projectable, user_step, progress
+            answer = answer or empty_suggestion
+            if answer is not None and checkpoint_step is not None:
+                answer['checkpoint_step'] = checkpoint_step
+            return root.name, answer, projectable, user_step, progress
     return None, None, False, None, None
 
 
