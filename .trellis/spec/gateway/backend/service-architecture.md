@@ -2394,7 +2394,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 - 首块有效内容、完整工具批次、明确成功终态或经过核验的 Messages 送达事件可以开流。用量和元数据先累计。原生接收先结束且源终态缺失时，在原预算内等待同一次控制结果。诊断分别记录 `native_receive_ended`、`native_source_terminal`、`observed_control_http_status` 与可选 `control_error_detail`。`tool_continuation_mode`、`tool_continuation_path` 和 `tool_continuation_reason` 分别记录配置、实际路径及原因。
 - 流式 Messages 在系统文本策略确认后核对首个 `tool_start` 的全部归属及非空调用身份。有效事件可以开流，并记录 `first_output_ms`。先发同一索引的 `content_block_start`，其中 `input={}`。完整批次到达后先核对首调用 ID、名称及原执行归属，再登记回填并补参数和结束帧。重读为 Gemini 或非流式 Messages 时只投递完整内容。
 - 1.5.9 的历史观察器按调用 goroutine 的 `g.goid` 关联 Receive，按 Scanner 的 `g.parentGoid` 和同一活动作业关联原始帧。历史映像中的槽为 `0x98` 和 `0x118`。主调用 STOP 并收到 EOF 后，与主根独立的原生调用沿各自 `call_id` 隔离。现役 1.5.20 V1 只使用它本批的观察器及配套。
-- SQLite 的 gateway.agy-tool-receipts.11 和 PostgreSQL 初始化持久登记工具批次。记录正文、调用、签名和会话摘要，以及账号、尝试归属、阶段和恢复额度。正文和成功响应帧只走有界内存。重读权限仍按令牌、账号及会话核对。严格身份优先，省略 ID 时仅用唯一的前缀与参数别名。
+- SQLite 的 gateway.agy-tool-receipts.11 和 PostgreSQL 初始化持久登记工具批次。记录正文、调用、签名和会话摘要，以及账号、尝试归属、阶段和恢复额度。正文和成功响应帧只走有界内存。重读权限仍按令牌、账号及会话核对。严格身份优先，省略 ID 时仅用唯一的前缀与参数别名。调用 ID 完整时，严格身份和形状只取前缀、工具名称及 ID，不含参数：Claude Code 回写历史会补全工具声明的默认参数（如 Edit 的 `replace_all=false`）。`BatchKey` 同时保留升级前含参数的旧身份，`find` 把旧主键视为严格命中，`continuation` 以 `adopt_legacy` 改用旧身份核对、分支和派生后继键；旧回执落在其他作用域时按历史资料独立生成。认领原工具轮时按 ID 和名称匹配。V2 内核在工具等待事件上声明 `native_tui_tool_client_args=true` 时，网关交付客户端表示，监督器 `_native_model_turn` 只在核对时按原 ID 与名称还原参数（热续与停放冷回填相同），公开历史保持客户端表示；未声明的内核由 `runtime_tool_contents` 把被改动的参数还原为原生参数后再交付。缺 ID 的批次仍比较参数。
 - 准备中的续轮使用进程内位置，同正文重读附着到该位置。选号冲突和准备取消同步释放该位置，并归还仍可用的旧快照。数据库在原生外发前比较原阶段及尝试所有者。首次历史在这一步才绑定选中的账号。选定 sender 的实际预算约束会话认领、RPM 等待和发送边界。
 - 已受理续轮保留实际 sender 生成截止，客户端断开后仍可读取原生成。响应帧在该截止回收，轻量回执有独立的工具等待窗口。只有实际 `model_start` 才标记 `model_observed`。在途的同文请求订阅同一次输出。原尝试失败后，新请求不重放部分正文及用量，确认收口后按新尝试独立生成并记录实际用量。
 - V2 流式 Messages 核对工具结果送达事件的原工具尝试、当前续答尝试、账号、环境、凭据代次和适配修订。核验送达后用 SSE `ping` 开流，非长流等待首个有效帧时每 45 秒发送 `ping`。`message_start`、用量和 `first_output_ms` 由实际模型输出产生。送达缺少确认时保留从请求开始计的 120 秒首输出截止；核验送达后将首个真实输出（有效正文/思考或 `tool_start`）截止收紧为不超过总生成截止的 240 秒窗口，超时后主动取消原作业并等待物理收口结算为 `retry`、终结 `ToolReplay`；收到首个真实输出后清除该截止并按已协商的生成截止运行（长流为 1800 秒，否则为 240 秒）。同令牌、会话和回填身份的重试订阅原作业及其有界响应缓存。
@@ -2405,10 +2405,10 @@ transport.submit(prepared, body, ttfb_timeout).await
 - V2 到期后，未交付有效响应且未登记新工具批次时，凭原作业的匹配退出回执和 `tool_history_ready=true` 登记一次历史恢复。旧首输出截止后的取消和总生成到期各自核对终态。候选按完整工具历史摘要校验，已送达的结果从历史导入。
 - 同一账号、环境代次及实际尝试的可信 job_finalized 确认关闭后，暂时性失败、超时或取消可以原样历史恢复。V2（`tui:` 作用域）对齐 CC V2 分支，不设次数上限，同一时间只有一个分支；V1 和 Gemini 恢复一次。维护取消适用同一证明。原工具结果只导入历史。明确未发送时恢复原阶段和额度。已登记的重复请求、送达未知以及不匹配的环境回执保留实际发送保护。原样重试及追加固定 Claude Code 断流提示的请求共用额度。实际派发时保留新请求中的提示。恢复会产生实际模型用量。
 - V2 工具失败先结算回执。可接回原作业或重读同正文的有效响应时优先复用。真实新增输入须在追加系统补充前识别。固定断流提示仍按去除该提示后的正文身份认领。
-- 原轮无法接回时，显式 Messages 会话可用当前合法历史打开独立工作区。已知原工具组时核对原令牌、会话、账号、调用参数和签名。合法压缩历史仍可随新执行导入。原工具源已关闭且回执失败后，完整合法工具历史和明确新增指令可携带本次合法工具目录独立生成。已占用的原作业保留自己的回执，新执行按账号正常准入。
+- 原轮无法接回时，显式 Messages 会话可用当前合法历史打开独立工作区。已知原工具组时核对原令牌、会话、账号、调用 ID、名称和签名。合法压缩历史仍可随新执行导入。压缩等派生作用域原样保留被中断的旧工具对时，回执只按调用 ID 别名命中同令牌、其他作用域的原批次（严格身份因前缀改写而不同），这组调用和结果按已执行的历史资料处理：无论是否追加新输入，都以 `BatchKey::history_fork` 在本次作用域按完整历史独立生成；原回执、原作业及其响应缓存保持原作用域和阶段。前缀未改写的原样历史发到其他会话、或其他令牌携带同一调用 ID 时，仍按原归属返回 `AGY_TOOL_RESULT_MISMATCH`。原工具源已关闭且回执失败后，完整合法工具历史和明确新增指令可携带本次合法工具目录独立生成。已占用的原作业保留自己的回执，新执行按账号正常准入。
 - V2 Messages 的完整纯回填与原批次精确匹配时，可等待同一原作业停放的持久证明。原发送器已确认普通工具作业收口时，内存与账本间的 `waiting` 可按同一来源结算为 `ready`。原回填尚未提交时，历史续轮沿原 `tui:` 作用域及发送权认领。原工具源已可信关闭、同次 V2 预检因原工作区占用或缺少冷回填依据拒绝时，可沿同一认领权改用独立工作区。
 - 原组独立历史在首次发送权认领前优先核对原账号。在原账号停接、目标模型组额度耗尽、达到用量上限、局部准入排队受阻（且整体请求未到期）、环境准备失败或同代发送器不可达时，沿当前令牌权限、模型能力和正常容量选用其他 V2 账号；无备选账号时保留原失败原因（如 429）。发送器状态核对环境、代次和实际 V2 后端。原组回执继续从原尝试收尾。首次独立回执及之后的新工具登记于实际发送账号。
-- AGY Messages 子代理在令牌及公开会话内按有效单值 `x-claude-code-agent-id` 派生执行键。选号、工具回填、响应重读与监督器使用此键。请求诊断继续记录原始会话。具备官方客户端形态及同一会话归属的压缩辅助请求可以独立执行。同一归属下缺少 `x-anthropic-billing-header` 标记的请求（如额度探测 `quota`）不使用主会话键，改用 `RequestSession::agy_unmarked` 按会话和公开模型派生的执行键，同类请求之间仍可接续。
+- AGY Messages 子代理在令牌及公开会话内按有效单值 `x-claude-code-agent-id` 派生执行键。选号、工具回填、响应重读与监督器使用此键。请求诊断继续记录原始会话。具备官方客户端形态及同一会话归属的压缩辅助请求可以独立执行。同一归属下的 Claude Code 额度探测（非流式、`max_tokens=1`、未声明工具，与 Claude 路径的探测形态一致）不使用主会话键，改用 `RequestSession::agy_quota_probe` 按会话和公开模型派生的执行键，同类探测之间仍可接续。主窗口归属只看公开会话，不以 `x-anthropic-billing-header` 标记判断；渠道删除该标记不改变执行键、工具回执作用域和原生会话。
 - 显式 Messages 会话携带完整历史和新的纯文字追问时，V2 在提交前按令牌、模型、执行会话和规范化正文登记。同文重发读取在途输出或仍有缓存的成功回复。历史、系统段或模型档位失配的受信发送前拒绝可以沿同一领取权分叉。前一次执行失败、响应已回收或网关重启后不可接回时，同文重发以 `BatchKey::text_history_after(previous_attempt)` 在同一前缀上认领后继执行，后继回执的 `source_id` 指向前一次尝试，并发同文得到同一后继键并共享派发。后继执行遇到原工作区的同文未决、超时或已取消轮时，凭本次完整历史转到独立工作区。后续新问题凭完整历史区分。
 - 独立执行使用令牌、公开会话和完整正文摘要认领，数据库在派发前按精确键登记。同一正文的并发重发共享在途或可重读回复。对应原响应不可重读且可用的原生恢复已结束时，后续 HTTP 可使用已成功但字节过期的回执或已收口的 `orphaned` 回执取得新尝试。旧版已关闭且缺少工具源的普通作用域失败回执也适用。后继记录以原尝试身份指向上一回执，原状态及晚到终态仍按各自所有者更新。
 - `orphaned` 用于显式 V2 Messages 的完整工具历史。已送达结果的热续轮和冷历史续轮均可在可信物理退出及可恢复历史成立时登记，适用临时故障、超时和维护取消。真实输入拒绝及已交付新工具继续保护原回执。原作业收口后同正文重试不重放中断片段，立即沿回执认领独立分支生成完整回答。从 `orphaned` 认领的分支标记 `recovered`，再次中断收口后仍可继续认领下一分支。旧版冷历史沿可核对的原收口证据处理。
@@ -2426,6 +2426,10 @@ transport.submit(prepared, body, ttfb_timeout).await
 | --- | --- |
 | 设置代次或版本过期，或内核缺少所选模式的能力 | 管理 POST 返回 409 |
 | 工具回填归属冲突 | 400，零新增模型提交 |
+| 带 ID 的回填只因客户端补全默认参数与原调用不同 | 按 ID 和名称认领原工具轮；声明 `native_tui_tool_client_args` 的 V2 内核核对时还原参数，其余内核收到网关还原的原参数 |
+| 升级前登记、尚未过期的回执 | 按旧身份严格命中并沿原回执合同处理；作用域随规则变化时按历史独立生成 |
+| 压缩后的请求保留被中断的旧工具对，原回执属于同令牌其他作用域 | 按完整历史独立生成，原回执及原作业不变 |
+| 渠道删除计费标记的主窗口请求 | 沿公开会话执行键接续；只有额度探测形态使用派生执行键 |
 | 活跃 V2 批次允许追加文字，回填后用户补充普通文字 | 原工具 RPC 收到整批结果及补充文本。该请求的原样重发共享已认领的续答 |
 | V2 Messages 完整纯回填与可信收口的原工具批次精确匹配，回填尚未提交 | 用原回执历史续轮，并发重发共享一次派发 |
 | 同文 V2 文字续问仍有可读的成功回复 | 重读原响应，零新增模型提交 |
@@ -2464,10 +2468,11 @@ transport.submit(prepared, body, ttfb_timeout).await
 - `usage_prefix_retains_http_error_until_the_first_deliverable_frame` 核对首帧之前的错误、开流后 SSE 终态和缓存用量保留。`history_closure_requires_the_original_worker_and_request` 核对回执归属和缺失证明。
 - `messages_tool_start_precedes_the_confirmed_batch` 核对首帧、合并前缀、原索引和其他响应格式。`messages_open_tool_requires_a_confirmed_batch` 核对已开始工具收到错误或提前结束时的 SSE 终态。
 - `verify_agy_native_loopback.py --tool-receipts` 以两笔重叠的 1.5.20 V1 调用验证帧归属，并重放一笔侧调用的空会话。核对真实 EOF 失败的 16 次重试、一次历史恢复、V1 恢复用尽的 400、跨重启回执、维护收口恢复与成功记录存储异常。
-- `verify_agy_native_loopback.py --tool-history-timeout-recovery` 同时核对完整文本失配分叉、主子会话隔离、热续轮进程异常与维护取消。原作业收口后两个同文请求立即共享一次历史派发，回复不含中断片段，原 MCP 结果只送达一次；维护场景先重启网关再重试。恢复成功后再次重启，原样重发返回 410。同场景按线上顺序回放子代理、无计费标记的额度探测、主窗口工具轮及断流后的「继续」，全程零 409。
+- `verify_agy_native_loopback.py --tool-history-timeout-recovery` 同时核对完整文本失配分叉、主子会话隔离、热续轮进程异常与维护取消。原作业收口后两个同文请求立即共享一次历史派发，回复不含中断片段，原 MCP 结果只送达一次；维护场景先重启网关再重试。恢复成功后再次重启，原样重发返回 410。同场景按线上顺序回放子代理、无计费标记的额度探测、主窗口工具轮（回填的 `tool_use` 带客户端补全的默认参数 `replace_all=false`）及断流后的「继续」，全程零 409，原工具只送达一次。
 - `agy_tui_stream_budget_requires_v2_streaming_and_declared_capability` 核对长流预算的三个条件，`test_tui_stream_binding_requires_image_label_and_registered_kernel` 核对编排绑定，`agy_v2_keepalive_preserves_message_boundaries_and_ping_interval` 核对保活节奏。账号镜像声明长流时 `--tool-history-timeout-recovery` 追加首帧后静默 250 秒的场景，断言完整结束、保活注释不少于 6 条且 `ping` 不少于 3 个。
 - `--text-timeout-recovery` 核对超时后原样重试在独立工作区生成一次，再次重试重读该回复；原会话发「继续」仍可恢复。`tui_uncertain_tool_receipt_admits_only_a_scoped_followup_with_the_original_results` 核对连续两次中断后第三次分叉及成功过期的 410。文本历史单测核对回收、失败后的后继认领与并发共享。
 - `--continuation-modes` 同时核对 Gemini Claim 占位签名。`--tool-deadlines` 核对长工具等待和已回收响应的 410。`agy_sender_test` 核对旧配置仍可读状态，且新请求在派发前返回退役错误。
+- `client_filled_default_args_keep_the_id_batch_identity` 核对带 ID 批次的身份不含参数、改名仍失配、缺 ID 时仍按参数区分；`tui_hot_claim_restores_the_native_args_for_client_filled_defaults` 核对补全 `replace_all=false` 的回填认领原工具轮：未声明能力的内核收到原参数，声明 `native_tui_tool_client_args` 的内核收到客户端表示。`legacy_receipt_identity_survives_the_upgrade` 核对旧身份回执严格命中、同作用域沿旧身份分支、作用域变化时独立生成。`test_agy_artifact` 的停放用例核对补全参数的冷回填按原 ID 与名称接受、改名调用返回 `gemini_pending_call_mismatch`。`compacted_history_keeps_an_interrupted_foreign_tool_pair_as_history` 核对压缩后带旧工具对的追问和纯回填都独立生成、原回执不变，原样历史跨会话及跨令牌仍返回 `AGY_TOOL_RESULT_MISMATCH`。`agy_compaction_changes_only_the_verified_history_binding` 核对删除计费标记的主窗口沿用公开会话键，只有额度探测形态派生执行键。
 - `tui_tool_delivery_requires_the_original_environment_and_revision` 核对送达归属。`messages_progress_opens_sse_without_a_model_output` 校验 `ping` 和真实 SSE 终态。`delivered_tool_replay_remains_retryable_during_expired_generation_settlement` 区分在收口的 503 与成功缓存过期的 410。固定 V2 回环跨过 120 秒验证送达后的响应继续，再以总期限对照验证退出证明、一次历史恢复、新工具及重复回填。
 - `verify_agy_native_loopback.py --tool-history-timeout-recovery` 验证新工具声明、双名额文本独立执行、满额等待、旧账号停接和准备失败。核对同文的一次主派发、可选搜索的零派发、备用账号的新工具单次送达和未获准时的零派发。
 - `verify_agy_native_loopback.py --tool-history-timeout-recovery --capture-off` 使用固定 CLI 真实 PTY 和合成工具边界，经真实网关、发送器与 SQLite 验证 503、旧 `active` 和失败回执、同窗口并发防重、网关重启后读回依据和新工具回填。

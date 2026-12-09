@@ -2047,6 +2047,7 @@ with tempfile.TemporaryDirectory() as folder:
             assert tool_waiting.wait(3)
             assert events[-1]['event']['native_tui_tool_can_park'] is True
             assert events[-1]['event']['native_tui_tool_parkable'] is False
+            assert events[-1]['event']['native_tui_tool_client_args'] is True
             rotated = submit(35, [row('其它会话使用新代')], session='2' * 64, generation=2)
             owner.finish_tools({**parked, 'request_id': str(UUID(int=42)), 'previous_request_id': hot,
                                 'body': {'contents': bash_history}}, Event())
@@ -2417,6 +2418,25 @@ with tempfile.TemporaryDirectory() as folder:
             allowed = submit(243, [*bash_history, row('回执到期后的新问题')], **expired, tui_history_fork=True)
             assert settle(allowed)[-1]['status'] == 'completed'
             assert supervisor.read_private(expired_path) == archived and len(delivered) == tool_deliveries + 1
+
+            # 客户端回写历史时补全工具声明的默认参数。停放回执按原 ID 与名称核对，原工具结果只交付一次。
+            filled = park_bash(270, 'cf' * 32)
+            filled_call = {**bash, 'args': {**bash['args'], 'run_in_background': False}}
+            filled_history = [bash_history[0], {'role': 'model', 'parts': [{'text': '合成回复'}, {'functionCall': filled_call}]},
+                              bash_history[2]]
+            renamed = [filled_history[0], {'role': 'model', 'parts': [{'text': '合成回复'},
+                       {'functionCall': {**filled_call, 'name': 'Write'}}]}, bash_history[2]]
+            try:
+                submit(272, renamed, **filled)
+            except InputError as error:
+                assert str(error) == 'gemini_pending_call_mismatch'
+            else:
+                raise AssertionError('改名的调用接回了原工具轮')
+            accepted = submit(273, filled_history, **filled)
+            assert settle(accepted)[-1]['status'] == 'completed'
+            # 停放回执走冷导入，原结果随历史进入新进程一次，不再经原进程回填。
+            assert len(delivered) == tool_deliveries + 1
+            assert ''.join(actors[-1].history.pages).count('合成工具回执') == 1
 
             for offset, (failure, status, canonical) in enumerate((
                     ('合成进程异常', None, None),

@@ -181,6 +181,8 @@ struct ToolTurn {
     tui_revision: Option<String>,
     tui_snapshot: Option<AgyAccessSnapshot>,
     tui_text_followup_system: Option<String>,
+    /// 原生内核按调用 ID 与名称核对回填，接受客户端补全的默认参数。
+    client_args: bool,
     system_prompt_policy: AgySystemPromptPolicy,
     receipt_body: Option<Value>,
     retained: bool,
@@ -1576,10 +1578,13 @@ fn match_tool_turn(
     let empty = json!({});
     if !calls.iter().zip(&turn.calls).all(|(call, expected)| {
         call["name"] == expected["name"]
-            && call.get("args").unwrap_or(&empty) == expected.get("args").unwrap_or(&empty)
-            && call
-                .get("id")
-                .is_none_or(|id| Some(id) == expected.get("id"))
+            && match call.get("id") {
+                // ID 已确定原调用。客户端补全的默认参数在交付原生侧前还原为原参数。
+                Some(id) => Some(id) == expected.get("id"),
+                None => {
+                    call.get("args").unwrap_or(&empty) == expected.get("args").unwrap_or(&empty)
+                }
+            }
     }) {
         return None;
     }
@@ -1594,6 +1599,13 @@ fn runtime_tool_contents(
     indices: &[usize],
 ) -> Option<Value> {
     let start = batch.model_index;
+    let empty = json!({});
+    // 声明接受客户端参数的 V2 内核保留客户端表示，后续历史核对与客户端一致；其余内核需要原参数。
+    let args_changed = |call_index: usize| {
+        !turn.client_args
+            && batch.calls[call_index].get("args").unwrap_or(&empty)
+                != turn.calls[call_index].get("args").unwrap_or(&empty)
+    };
     let corrections: Vec<_> = batch
         .responses
         .iter()
@@ -1602,7 +1614,10 @@ fn runtime_tool_contents(
             let call = &turn.calls[call_index];
             let missing_id =
                 response.get("id").is_some() && batch.calls[call_index].get("id").is_none();
-            (turn.history_closed.is_some() || missing_id || response["name"] != call["name"])
+            (turn.history_closed.is_some()
+                || missing_id
+                || args_changed(call_index)
+                || response["name"] != call["name"])
                 .then_some((content_index - start - 1, part_index, call_index))
         })
         .collect();
@@ -1631,6 +1646,11 @@ fn runtime_tool_contents(
     }
     for (user_index, part_index, call_index) in corrections {
         let expected = &turn.calls[call_index];
+        if args_changed(call_index) {
+            // 原生侧按实际交付的模型消息核对回填，客户端补全的参数不能进入原轮。
+            calls[call_index]["functionCall"]["args"] =
+                expected.get("args").cloned().unwrap_or_else(|| json!({}));
+        }
         calls[call_index]["functionCall"]["id"] = expected["id"].clone();
         let result = &mut users[user_index]["parts"][part_index]["functionResponse"];
         result["id"] = expected["id"].clone();
@@ -1658,9 +1678,11 @@ impl GeminiService {
         let Some(batch) = ToolBatch::read(body)? else {
             return Ok(None);
         };
-        let key = BatchKey::new(token.id, model, batch.prefix(), &batch.calls);
+        let mut key = BatchKey::new(token.id, model, batch.prefix(), &batch.calls);
         let body_key = batch.body_key(token.id, model, body)?;
         let mut receipt = self.receipts.find(&key).await?;
+        // 升级前的回执按原身份接续。会话作用域规则同时变化，旧回执落在其它作用域时按历史资料处理。
+        let legacy_receipt = key.adopt_legacy(receipt.as_ref());
         let allowed = token.allowed_account_ids();
         let blocked = token.blocked_account_ids();
         let eligible = |account_id| {
@@ -1723,6 +1745,16 @@ impl GeminiService {
         }
         let has_suffix = has_followup_after_results(batch.contents);
         let new_input = user_followup && has_suffix;
+        // 压缩等派生作用域会原样保留被中断的旧工具对。仅按调用 ID 别名命中同令牌其它作用域的回执时，
+        // 这组调用和结果是已执行的历史资料：原回执、原作业及其响应缓存仍归原作用域，本次按完整历史独立生成。
+        let foreign_history = explicit_session.is_some()
+            && matches!(protocol, ResponseProtocol::Messages)
+            && receipt.as_ref().is_some_and(|entry| {
+                (entry.key != key.exact || legacy_receipt)
+                    && entry.token == token.id
+                    && eligible(entry.account)
+                    && entry.scope != receipt_scope(&entry.scope, explicit_session)
+            });
         let verified_previous_input = if let Some(entry) = receipt.as_ref()
             && new_input
             && entry.key == key.exact
@@ -1737,16 +1769,17 @@ impl GeminiService {
         };
         if let Some(session) = explicit_session
             && matches!(protocol, ResponseProtocol::Messages)
-            && (new_input || !has_suffix)
+            && (foreign_history || new_input || !has_suffix)
             && batch.pair(&batch.calls).is_some()
-            && receipt.as_ref().is_none_or(|entry| {
-                entry.token == token.id
-                    && eligible(entry.account)
-                    && entry.scope == receipt_scope(&entry.scope, Some(session))
-                    && !entry.scope.is_empty()
-                    && entry.shape == key.shape
-                    && batch.matches_signatures(&entry.signatures)
-            })
+            && (foreign_history
+                || receipt.as_ref().is_none_or(|entry| {
+                    entry.token == token.id
+                        && eligible(entry.account)
+                        && entry.scope == receipt_scope(&entry.scope, Some(session))
+                        && !entry.scope.is_empty()
+                        && entry.shape == key.shape
+                        && batch.matches_signatures(&entry.signatures)
+                }))
         {
             let scoped_replay = |entry: &Receipt| {
                 self.registry()
@@ -1765,7 +1798,7 @@ impl GeminiService {
                     && (replay.pending()
                         || entry.phase == "success" && replay.response_error().is_none())
             };
-            let origin = receipt.as_ref();
+            let origin = receipt.as_ref().filter(|_| !foreign_history);
             // 旧版普通作用域也记录过 V2 尝试。实际发送后端要到现有账号绑定准备时才能确认。
             let fallback = origin.map_or_else(mismatch, |entry| {
                 if !entry.body.is_empty() && entry.body != body_key {
@@ -1806,6 +1839,16 @@ impl GeminiService {
                 }
                 fork.exact = saved.key.clone();
                 return Ok(Some(Continuation::History(fork, body_key, Some(saved))));
+            }
+            if foreign_history && let Some(entry) = &receipt {
+                let next = Receipt::new(
+                    &fork,
+                    entry.account,
+                    tool_scope(true, Some(session)),
+                    None,
+                    batch.signature_keys().collect(),
+                );
+                return Ok(Some(Continuation::History(fork, body_key, Some(next))));
             }
             if let Some(origin) = origin {
                 let tui_owned = origin.scope.starts_with("tui:");
@@ -4733,6 +4776,7 @@ async fn tui_delivered_first_output_timeout_cancels_settles_retry_and_unlocks_re
             tui_revision: Some(revision.clone()),
             tui_snapshot: Some(snapshot.clone()),
             tui_text_followup_system: None,
+            client_args: false,
             system_prompt_policy: policy.clone(),
             receipt_body: None,
             retained: false,
@@ -5160,6 +5204,7 @@ async fn tui_delivered_real_output_clears_deadline_and_continues_long_stream() {
             tui_revision: Some(revision.clone()),
             tui_snapshot: Some(snapshot.clone()),
             tui_text_followup_system: None,
+            client_args: false,
             system_prompt_policy: policy.clone(),
             receipt_body: None,
             retained: false,
@@ -6292,6 +6337,364 @@ async fn tui_uncertain_tool_receipt_admits_only_a_scoped_followup_with_the_origi
         read(&token, &conflicting, "fixture", false).await,
         Ok(Some(Continuation::History(..)))
     ));
+}
+
+/// 核对客户端补全默认参数不改变带 ID 批次的身份，缺 ID 的旧中转仍按参数区分。@return 无。
+#[cfg(test)]
+#[test]
+fn client_filled_default_args_keep_the_id_batch_identity() {
+    let prefix = [json!({"role":"user","parts":[{"text":"合成编辑任务"}]})];
+    let native = [json!({"id":"call_edit","name":"Edit",
+        "args":{"file_path":"a.md","old_string":"甲","new_string":"乙"}})];
+    let mut filled = native.clone();
+    filled[0]["args"]["replace_all"] = json!(false);
+    let original = BatchKey::new(7, "fixture", &prefix, &native);
+    let client = BatchKey::new(7, "fixture", &prefix, &filled);
+    assert_eq!(
+        (&client.exact, &client.shape),
+        (&original.exact, &original.shape)
+    );
+    let mut renamed = filled.clone();
+    renamed[0]["name"] = json!("Write");
+    let renamed = BatchKey::new(7, "fixture", &prefix, &renamed);
+    assert_ne!(renamed.exact, original.exact);
+    assert_ne!(renamed.shape, original.shape);
+    let omitted = |calls: &[Value]| {
+        let mut calls = calls.to_vec();
+        calls[0].as_object_mut().unwrap().remove("id");
+        BatchKey::new(7, "fixture", &prefix, &calls).exact
+    };
+    assert_ne!(omitted(&filled), omitted(&native));
+}
+
+/// 核对压缩后保留的旧工具对：别名命中同令牌其它作用域的回执时按完整历史独立生成，原回执不变。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn compacted_history_keeps_an_interrupted_foreign_tool_pair_as_history() {
+    use chrono::Utc;
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+
+    use crate::store::db;
+
+    install_default_drivers();
+    let pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    db::migrate(&pool, "sqlite").await.unwrap();
+    sqlx::query("INSERT INTO accounts(id,name,email,platform,token,device_id) VALUES(18,'fixture','fixture@example.test','antigravity','','')")
+        .execute(&pool).await.unwrap();
+    let service = Arc::new(GeminiService::new(pool));
+    let token = |id| ApiToken {
+        id,
+        name: "fixture".into(),
+        token: "fixture".into(),
+        allowed_accounts: String::new(),
+        blocked_accounts: String::new(),
+        status: ApiTokenStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let (owner, other) = (token(10), token(11));
+    let model = "gemini-synthetic";
+    let original = json!({"contents":[
+        {"role":"user","parts":[{"text":"合成长任务"}]},
+        {"role":"model","parts":[{"functionCall":{"id":"call_bash","name":"Bash","args":{"command":"git status"}}}]},
+        {"role":"user","parts":[{"functionResponse":{"id":"call_bash","name":"Bash","response":{"result":"clean"}}}]}
+    ]});
+    let batch = ToolBatch::read(&original).unwrap().unwrap();
+    let key = BatchKey::new(owner.id, model, batch.prefix(), &batch.calls);
+    let main_scope = tool_scope(true, Some("main"));
+    let mut stuck = Receipt::new(&key, 18, main_scope.clone(), Some("source"), vec![None]);
+    stuck.phase = "sending".into();
+    stuck.attempt = "stuck-continuation".into();
+    stuck.body = batch.body_key(owner.id, model, &original).unwrap();
+    assert!(service.receipts.insert(&key, &stuck).await.unwrap());
+
+    // 压缩后首条换成摘要，被中断的工具对随后续消息进入派生作用域。
+    let mut backfill = original.clone();
+    backfill["contents"][0]["parts"][0]["text"] = json!("合成压缩摘要");
+    let mut followup = backfill.clone();
+    followup["contents"][2]["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"text":"继续看看成功没"}));
+    let mut forked = original.clone();
+    forked["contents"][2]["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"text":"原样历史的追问"}));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let read = async |token: &ApiToken, body: &Value, user_followup| {
+        service
+            .continuation(
+                token,
+                model,
+                body,
+                Some("compacted"),
+                ResponseProtocol::Messages,
+                user_followup,
+                "new-root",
+                deadline,
+                None,
+            )
+            .await
+    };
+    for (body, user_followup) in [(&followup, true), (&backfill, false)] {
+        let Some(Continuation::History(fork, _, Some(next))) =
+            read(&owner, body, user_followup).await.unwrap()
+        else {
+            panic!("其它作用域的旧工具对应按完整历史独立生成");
+        };
+        assert!(fork.history_fork.is_some() && fork.exact != key.exact);
+        assert_eq!(next.scope, tool_scope(true, Some("compacted")));
+        assert_eq!((next.account, next.attempt.as_str()), (18, ""));
+    }
+    let kept = service.receipts.find(&key).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            kept.phase.as_str(),
+            kept.scope.as_str(),
+            kept.attempt.as_str()
+        ),
+        ("sending", main_scope.as_str(), "stuck-continuation")
+    );
+    // 原样历史发到其它会话、其它令牌带同一调用 ID 时仍按原归属拒绝。
+    for (token, body) in [(&owner, &forked), (&other, &followup)] {
+        assert!(matches!(
+            read(token, body, true).await,
+            Err(AppError::AgyInput {
+                reason: "AGY_TOOL_RESULT_MISMATCH",
+                ..
+            })
+        ));
+    }
+}
+
+/// 核对升级前登记的回执按原身份接续：同作用域沿原回执分支，作用域随规则变化时按历史独立生成。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn legacy_receipt_identity_survives_the_upgrade() {
+    use chrono::Utc;
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+
+    use crate::store::db;
+
+    install_default_drivers();
+    let pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    db::migrate(&pool, "sqlite").await.unwrap();
+    sqlx::query("INSERT INTO accounts(id,name,email,platform,token,device_id) VALUES(18,'fixture','fixture@example.test','antigravity','','')")
+        .execute(&pool).await.unwrap();
+    let service = Arc::new(GeminiService::new(pool));
+    let token = ApiToken {
+        id: 10,
+        name: "fixture".into(),
+        token: "fixture".into(),
+        allowed_accounts: String::new(),
+        blocked_accounts: String::new(),
+        status: ApiTokenStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let model = "gemini-synthetic";
+    let read = async |body: &Value, session: &str| {
+        service
+            .continuation(
+                &token,
+                model,
+                body,
+                Some(session),
+                ResponseProtocol::Messages,
+                false,
+                "new-root",
+                Instant::now() + Duration::from_secs(10),
+                None,
+            )
+            .await
+    };
+    for (id, recorded, session) in [
+        ("call_same", "main", "main"),
+        ("call_moved", "derived", "main"),
+    ] {
+        let body = json!({"contents":[
+            {"role":"user","parts":[{"text":format!("合成升级前任务 {id}")}]},
+            {"role":"model","parts":[{"functionCall":{"id":id,"name":"Read","args":{"file_path":"a.md"}}}]},
+            {"role":"user","parts":[{"functionResponse":{"id":id,"name":"Read","response":{"result":"内容"}}}]}
+        ]});
+        let batch = ToolBatch::read(&body).unwrap().unwrap();
+        let key = BatchKey::new(token.id, model, batch.prefix(), &batch.calls);
+        let old = key.legacy_identity();
+        assert!(old.exact != key.exact && old.shape != key.shape);
+        let body_key = batch.body_key(token.id, model, &body).unwrap();
+        let mut settled = Receipt::new(
+            &old,
+            18,
+            tool_scope(true, Some(recorded)),
+            Some("source"),
+            vec![None],
+        );
+        settled.phase = "success".into();
+        settled.attempt = "old-attempt".into();
+        settled.body = body_key.clone();
+        settled.source_closed = true;
+        assert!(service.receipts.insert(&old, &settled).await.unwrap());
+        assert_eq!(
+            service.receipts.find(&key).await.unwrap().unwrap().key,
+            old.exact
+        );
+        let Some(Continuation::History(fork, _, Some(next))) = read(&body, session).await.unwrap()
+        else {
+            panic!("升级前登记的回执应按原身份接续");
+        };
+        // 分支键沿旧身份派生，与升级前同一回执的分支一致。
+        let expected = old.history_fork(session, &body_key, AppError::AgyToolResponseExpired, None);
+        assert_eq!(fork.exact, expected.exact);
+        assert_eq!(next.scope, tool_scope(true, Some(session)));
+        let kept = service.receipts.find(&old).await.unwrap().unwrap();
+        assert_eq!(
+            (kept.phase.as_str(), kept.scope),
+            ("success", tool_scope(true, Some(recorded)))
+        );
+    }
+}
+
+/// 核对热续轮认领原工具轮：旧内核收到还原的原生参数，声明按 ID 核对的 V2 内核收到客户端表示。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn tui_hot_claim_restores_the_native_args_for_client_filled_defaults() {
+    use chrono::Utc;
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+
+    use crate::store::{account_store::AccountStore, db};
+
+    install_default_drivers();
+    let pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    db::migrate(&pool, "sqlite").await.unwrap();
+    sqlx::query("INSERT INTO accounts(id,name,email,platform,token,device_id) VALUES(18,'fixture','fixture@example.test','antigravity','','')")
+        .execute(&pool).await.unwrap();
+    let account = AccountStore::new(pool.clone(), "sqlite".into())
+        .get_by_id(18)
+        .await
+        .unwrap();
+    let service = Arc::new(GeminiService::new(pool));
+    let token = ApiToken {
+        id: 10,
+        name: "fixture".into(),
+        token: "fixture".into(),
+        allowed_accounts: String::new(),
+        blocked_accounts: String::new(),
+        status: ApiTokenStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let model = "gemini-synthetic";
+    let session = "main";
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for (id, client_args) in [("call_edit", false), ("call_kept", true)] {
+        let prefix = json!([{"role":"user","parts":[{"text":format!("合成编辑任务 {id}")}]}]);
+        let native = json!({"id":id,"name":"Edit",
+            "args":{"file_path":"a.md","old_string":"甲","new_string":"乙"}});
+        let mut filled = native.clone();
+        filled["args"]["replace_all"] = json!(false);
+        let body = json!({"contents":[
+            prefix[0],
+            {"role":"model","parts":[{"functionCall":filled}]},
+            {"role":"user","parts":[{"functionResponse":{"id":id,"name":"Edit","response":{"result":"已更新"}}}]}
+        ]});
+        let calls = vec![native.clone()];
+        let key = BatchKey::new(token.id, model, prefix.as_array().unwrap(), &calls);
+        let source = format!("source-{id}");
+        let waiting = Receipt::new(
+            &key,
+            18,
+            tool_scope(true, Some(session)),
+            Some(&source),
+            vec![None],
+        );
+        assert!(service.receipts.insert(&key, &waiting).await.unwrap());
+        service.registry().turns.insert(
+            source,
+            ToolTurn {
+                token_id: token.id,
+                derived_session_id: None,
+                account: account.clone(),
+                model: RoutedModel {
+                    requested: model.into(),
+                    resolved: model.into(),
+                },
+                runtime_contents: None,
+                contents: prefix.clone(),
+                calls,
+                call_signatures: vec![None],
+                strict_signatures: true,
+                deadline,
+                admission: None,
+                transport: Arc::new(PreparedTransport::agy_tui_test_fixture(
+                    18,
+                    "http://127.0.0.1:9".into(),
+                    "fixture-env".into(),
+                    1,
+                    false,
+                )),
+                previous_request_id: "source-attempt".into(),
+                tui_revision: None,
+                tui_snapshot: None,
+                tui_text_followup_system: None,
+                client_args,
+                system_prompt_policy: AgySystemPromptPolicy::default(),
+                receipt_body: None,
+                retained: false,
+                claimed: false,
+                cutover: None,
+                search: None,
+                configured_mode: AgyToolContinuationMode::Claim,
+                mode: AgyToolContinuationMode::Claim,
+                native_model: AgyModelId::Number(36),
+                session_scope: Some(session.into()),
+                history_closed: None,
+                pending_tool_bytes: 0,
+                physical_closed: false,
+                _history_bytes: None,
+            },
+        );
+        let Some(Continuation::Generate(_, _, claim)) = service
+            .continuation(
+                &token,
+                model,
+                &body,
+                Some(session),
+                ResponseProtocol::Messages,
+                false,
+                "continuation",
+                deadline,
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("补全默认参数的回填应认领原工具轮");
+        };
+        if client_args {
+            // 内核按 ID 核对时交付客户端表示，后续历史与客户端回写一致。
+            assert!(claim.runtime_contents.is_none());
+            continue;
+        }
+        let runtime = claim
+            .runtime_contents
+            .as_deref()
+            .expect("参数变化需要原生历史");
+        assert_eq!(runtime[1]["parts"][0]["functionCall"], native);
+        assert_eq!(runtime[2], body["contents"][2]);
+    }
 }
 
 /// 核对独立历史续轮在原账号额度耗尽、达到用量上限或局部准入排队受阻时回退健康账号，无备选时保留原 429。@return 无。
@@ -7608,6 +8011,7 @@ async fn drive(
                             previous_request_id: attempt_id.clone(),
                             tui_revision: tui_call_owner.as_ref().map(|(revision, _, _)| revision.clone()),
                             tui_snapshot: tui_call_owner.as_ref().map(|_| snapshot.clone()),
+                            client_args: tui && native["native_tui_tool_client_args"] == true,
                             tui_text_followup_system: (tui && native["native_tui_tool_text_followup"] == true)
                                 .then(|| receipts::digest(&body["systemInstruction"])),
                             system_prompt_policy: system_prompt_policy.clone(),

@@ -7351,6 +7351,14 @@ fn agy_warmup(headers: &HeaderMap, body: &JsonValue) -> Option<gemini::MessagesA
         .map(|_| MessagesAuxiliary::TextTitle)
 }
 
+/// 识别 Claude Code 的额度探测，形态与 Claude 路径的探测一致。
+/// @param body Messages 正文。@return 非流式、`max_tokens=1` 且未声明工具时为真。
+fn is_agy_quota_probe(body: &JsonValue) -> bool {
+    !is_streaming_messages_request(body)
+        && body.get("max_tokens").and_then(JsonValue::as_u64) == Some(1)
+        && body["tools"].as_array().is_none_or(Vec::is_empty)
+}
+
 fn agy_messages_session(
     session: RequestSession,
     headers: &HeaderMap,
@@ -7376,12 +7384,12 @@ fn agy_messages_session(
     if tui_tool_history::is_compaction(body) {
         return (session.without_binding(), MessagesAuxiliary::Compaction);
     }
-    let session = if runtime_transport::has_tui_billing_marker(body) {
-        session
+    let session = if is_agy_quota_probe(body) {
+        // 额度探测以默认档位独立执行，不占用主会话，避免主窗口按其它档位接续时撞会话冲突。
+        // 渠道可以删除计费标记，主窗口归属只看公开会话，不受该标记影响。
+        session.agy_quota_probe(body["model"].as_str().unwrap_or_default())
     } else {
-        // 额度探测等无计费标记的请求不占用主会话，避免以默认档位绑定后让主窗口撞会话冲突。
-        // 同会话同模型的同类请求共用派生作用域，关闭计费头的客户端仍可正常接续。
-        session.agy_unmarked(body["model"].as_str().unwrap_or_default())
+        session
     };
     let session = match tui_tool_history::compacted_summary(body) {
         Some(summary) => session.agy_compacted(summary),
@@ -16911,10 +16919,9 @@ data: {"type":"message_delta","delta":{"safeguard_results":[{"type":"dangerous_t
             &headers,
             &unmarked,
         );
-        // 额度探测等无计费标记的请求不占主会话。同会话同模型的同类请求共用派生作用域。
+        // 渠道删除计费标记后，主窗口仍按公开会话接续。
         assert!(auxiliary == MessagesAuxiliary::None);
-        let unmarked_key = followup.key().unwrap().to_owned();
-        assert_ne!(unmarked_key, original);
+        assert_eq!(followup.key(), Some(original.as_str()));
         assert_eq!(followup.original(), Some(id));
         let mut quota = json!({
             "model":"gemini-4-neon","max_tokens":1,"messages":[{"role":"user","content":"quota"}],
@@ -16924,8 +16931,19 @@ data: {"type":"message_delta","delta":{"safeguard_results":[{"type":"dangerous_t
             &headers,
             &quota,
         );
+        // 额度探测不占主会话。同会话同模型的探测共用派生作用域。
         assert!(auxiliary == MessagesAuxiliary::None);
-        assert_eq!(probe.key(), Some(unmarked_key.as_str()));
+        let probe_key = probe.key().unwrap().to_owned();
+        assert_ne!(probe_key, original);
+        assert_eq!(probe.original(), Some(id));
+        let mut streamed = quota.clone();
+        streamed["stream"] = json!(true);
+        let (streamed, _) = agy_messages_session(
+            RequestSession::agy_messages(3, &headers, &streamed),
+            &headers,
+            &streamed,
+        );
+        assert_eq!(streamed.key(), Some(original.as_str()));
         quota["model"] = json!("claude-haiku-4-5-20251001");
         let (other_model, _) = agy_messages_session(
             RequestSession::agy_messages(3, &headers, &quota),
@@ -16935,7 +16953,7 @@ data: {"type":"message_delta","delta":{"safeguard_results":[{"type":"dangerous_t
         assert!(
             other_model
                 .key()
-                .is_some_and(|key| key != unmarked_key && key != original)
+                .is_some_and(|key| key != probe_key && key != original)
         );
 
         let carryover = concat!(

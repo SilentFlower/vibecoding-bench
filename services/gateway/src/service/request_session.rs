@@ -95,9 +95,9 @@ impl RequestSession {
         self
     }
 
-    /// 为无计费标记的 Claude Code 请求派生执行键。@param model 公开请求模型。
+    /// 为同一会话的 Claude Code 额度探测派生执行键。@param model 公开请求模型。
     /// @return 保留公开会话 ID、按会话和模型隔离的执行上下文。
-    pub(super) fn agy_unmarked(mut self, model: &str) -> Self {
+    pub(super) fn agy_quota_probe(mut self, model: &str) -> Self {
         if let Some(key) = self.key.as_mut() {
             let mut hash = Sha256::new();
             hash.update(b"cc2api:v3:agy:unmarked\0");

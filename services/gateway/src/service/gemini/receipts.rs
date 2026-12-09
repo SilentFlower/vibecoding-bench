@@ -22,10 +22,12 @@ pub(super) struct BatchKey {
     pub(super) text_history: bool,
     pub(super) verified_history: bool,
     pub(super) history_fork: Option<AppError>,
+    legacy: Option<(String, String)>,
 }
 
 impl BatchKey {
-    /// 基于同一调用范围记录严格身份、稳定 ID 及缺 ID 的历史别名。
+    /// 基于同一调用范围记录严格身份、稳定 ID 及缺 ID 的历史别名。参数只进入缺 ID 时的前缀别名，
+    /// 按 ID 命中时由形状核对工具名称。
     /// @param token 调用方。@param model 公开型号。@param prefix 原历史。@param calls 按序调用。@return 已规范化的键。
     pub(super) fn new(token: i64, model: &str, prefix: &[Value], calls: &[Value]) -> Self {
         let prefix: Vec<_> = prefix.iter().map(SortedJson).collect();
@@ -43,18 +45,56 @@ impl BatchKey {
             .iter()
             .map(|call| call["id"].as_str().filter(|id| !id.is_empty()))
             .collect();
+        let names: Vec<_> = calls.iter().map(|call| &call["name"]).collect();
         // 别名也要能发现其他令牌持有的旧批次，严格主键才按调用人隔离。
         let by_prefix = digest((model, &prefix, &arguments));
+        // 完整调用 ID 已唯一确定原批次。客户端回写历史时会补全工具声明的默认参数（如 Edit 的
+        // replace_all=false），严格身份只核对名称和 ID；缺少 ID 的旧中转仍由前缀与参数区分。
+        let identity = if ids.is_some() {
+            digest((model, &prefix, &names))
+        } else {
+            by_prefix.clone()
+        };
+        // 升级前登记的严格身份及形状含参数，只用于接续这些尚未过期的旧回执。
+        let legacy = ids
+            .is_some()
+            .then(|| (digest((token, &by_prefix, &ids)), digest(&arguments)));
         Self {
-            exact: digest((token, &by_prefix, &ids)),
+            exact: digest((token, &identity, &ids)),
             token,
             calls: ids.map_or_else(String::new, |ids| digest((model, ids))),
             prefix: by_prefix,
-            shape: digest(&arguments),
+            shape: digest(&names),
             followup: false,
             text_history: false,
             verified_history: false,
             history_fork: None,
+            legacy,
+        }
+    }
+
+    /// 查到升级前登记的回执时改用其原身份，后续核对、分支和后继键与原记录一致。
+    /// @param receipt 本次按入站批次查到的回执。@return 已改用旧身份时为真。
+    pub(super) fn adopt_legacy(&mut self, receipt: Option<&Receipt>) -> bool {
+        let Some((exact, shape)) = &self.legacy else {
+            return false;
+        };
+        if receipt.is_none_or(|receipt| receipt.key != *exact) || self.exact == *exact {
+            return false;
+        }
+        self.exact = exact.clone();
+        self.shape = shape.clone();
+        true
+    }
+
+    /// 返回升级前派生的同一批次身份，供兼容测试登记旧回执。@return 旧严格身份及形状。
+    #[cfg(test)]
+    pub(super) fn legacy_identity(&self) -> Self {
+        let (exact, shape) = self.legacy.clone().expect("带 ID 的批次有旧身份");
+        Self {
+            exact,
+            shape,
+            ..self.clone()
         }
     }
 
@@ -76,6 +116,7 @@ impl BatchKey {
             text_history: false,
             verified_history,
             history_fork: None,
+            legacy: None,
         }
     }
 
@@ -93,6 +134,7 @@ impl BatchKey {
             text_history: true,
             verified_history: false,
             history_fork: None,
+            legacy: None,
         }
     }
 
@@ -126,6 +168,7 @@ impl BatchKey {
             text_history: false,
             verified_history: false,
             history_fork: Some(fallback),
+            legacy: None,
         }
     }
 }
@@ -241,23 +284,28 @@ impl ReceiptStore {
         Ok(new.rows_affected() == 1)
     }
 
-    /// 严格身份优先，省略 ID 时用同前缀且唯一的批次。
+    /// 严格身份（含升级前的旧身份）优先，省略 ID 时用同前缀且唯一的批次。
     /// @param key 入站批次身份。@return 严格或唯一别名，多个别名属冲突。
     pub(super) async fn find(&self, key: &BatchKey) -> Result<Option<Receipt>, AppError> {
+        // 升级前登记的回执同样是严格命中，不与别名一起判定冲突。
+        let legacy = key
+            .legacy
+            .as_ref()
+            .map_or(key.exact.as_str(), |(exact, _)| exact);
         let rows = sqlx::query(
             "SELECT batch_key,call_shape,token_id,account_id,session_scope,source_id,source_closed,attempt_id,body_key,phase,recovered,signature_keys
              FROM agy_tool_receipts
-             WHERE expires_ms > $4 AND (batch_key=$1 OR (call_key=$2 AND $2<>'')
+             WHERE expires_ms > $4 AND (batch_key IN ($1,$5) OR (call_key=$2 AND $2<>'')
                  OR (prefix_key=$3 AND ($2='' OR call_key='')))
-             ORDER BY CASE WHEN batch_key=$1 THEN 0 ELSE 1 END LIMIT 2",
+             ORDER BY CASE WHEN batch_key IN ($1,$5) THEN 0 ELSE 1 END LIMIT 2",
         )
-        .bind(&key.exact).bind(&key.calls).bind(&key.prefix).bind(now_ms() as i64)
+        .bind(&key.exact).bind(&key.calls).bind(&key.prefix).bind(now_ms() as i64).bind(legacy)
         .fetch_all(&self.0).await.map_err(storage_error)?;
         let Some(row) = rows.first() else {
             return Ok(None);
         };
         let found: String = row.try_get("batch_key").map_err(storage_error)?;
-        if found != key.exact && rows.len() > 1 {
+        if found != key.exact && found != legacy && rows.len() > 1 {
             return Err(super::tool_mismatch(None));
         }
         Self::decode(row).map(Some)

@@ -2988,12 +2988,15 @@ def verify_same_window_text(request, database, body):
     call, = [part for part in answer['content'] if part['type'] == 'tool_use']
     result = {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': call['id'],
                                            'content': 'AGY_HISTORY_HOT_FAILURE'}]}
+    # Claude Code 回写历史时补全工具声明的默认参数。原 ID 与名称不变，回填须认领原工具轮。
+    filled = [{**part, 'input': {**part['input'], 'replace_all': False}} if part['type'] == 'tool_use' else part
+              for part in answer['content']]
     interrupted = {**main, 'stream': True, 'messages': [*main['messages'],
-                   {'role': 'assistant', 'content': answer['content']}, result]}
+                   {'role': 'assistant', 'content': filled}, result]}
     orphaned = "SELECT COUNT(*) FROM agy_tool_receipts WHERE phase='orphaned'"
     prior = database.execute(orphaned).fetchone()[0]
     status, raw = claude_code(interrupted)
-    require(status == 200 and b'event: error' in raw, '主窗口工具续轮没有按夹具断流')
+    require(status == 200 and b'event: error' in raw, f'主窗口工具续轮没有按夹具断流 {status} {raw[:220]!r}')
     until = time.monotonic() + 20
     while database.execute(orphaned).fetchone()[0] <= prior:
         require(time.monotonic() < until, '断流的工具续轮缺少收口回执')

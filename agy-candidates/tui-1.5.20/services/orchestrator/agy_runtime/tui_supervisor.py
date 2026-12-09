@@ -126,15 +126,35 @@ def _history_key(contents, seed=''):
     return seed
 
 
+def _native_model_turn(model, calls):
+    """把客户端补全的工具参数还原为原生参数，仅用于核对。@param model 客户端模型消息。
+    @param calls 原调用。@return 参数按原调用还原后的模型消息。
+    """
+    if not isinstance(model, dict) or not isinstance(model.get('parts'), list):
+        return model
+    native = {call['id']: call for call in calls if call.get('id')}
+    parts = []
+    for part in model['parts']:
+        call = part.get('functionCall') if isinstance(part, dict) else None
+        original = native.get(call.get('id')) if isinstance(call, dict) else None
+        # 客户端回写历史时会补全工具声明的默认参数。原 ID 与名称已确定调用，参数以原生交付为准。
+        if original is not None and original.get('name') == call.get('name') and 'args' in call and 'args' in original:
+            part = {**part, 'functionCall': {**call, 'args': original['args']}}
+        parts.append(part)
+    return {**model, 'parts': parts}
+
+
 def _tool_results(body, prefix, calls, model_key, *, text_followup=False):
     """按原生批次校验回填。@param body 入站正文。@param prefix 原提交历史。@param calls 原调用。
     @param model_key 已交付模型消息的摘要。@param text_followup 原终端是否支持追加文本。
     @return 按调用顺序排列的结果及末尾用户文字。
     """
     count = len(prefix)
-    results = continuation_results({'contents': prefix}, calls,
-        {**body, 'contents': [*prefix, *body['contents'][count:]]})
-    model, *users = body['contents'][count:]
+    tail = body['contents'][count:]
+    if tail:
+        tail = [_native_model_turn(tail[0], calls), *tail[1:]]
+    results = continuation_results({'contents': prefix}, calls, {**body, 'contents': [*prefix, *tail]})
+    model, *users = tail
     if _history_key([model]) != model_key:
         raise InputError('gemini_pending_call_mismatch')
     identities = {call['id']: call['name'] for call in calls}
@@ -1429,6 +1449,7 @@ class TuiSupervisor:
                            'native_tui_tool_parkable': park_when_offered,
                            'native_tui_tool_can_park': original.parkable,
                            'native_tui_tool_text_followup': original.text_followup,
+                           'native_tui_tool_client_args': True,
                            'tool_wait_expires_at_ms': expires, 'cli_model': value['model'], **observed})
                 while ((original.following is None or original.search_cancelled is not None)
                        and not cancelled.is_set() and not original.park_requested):
