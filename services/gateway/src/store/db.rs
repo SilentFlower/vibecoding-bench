@@ -91,11 +91,15 @@ pub(super) async fn connect_sqlite(
     let pool = AnyPoolOptions::new()
         .after_connect(|connection, _| {
             Box::pin(async move {
-                // 外键与页缓存属于物理连接，连接池扩容或替换连接时也需要设置。
+                // 外键、页缓存与内存临时区属于物理连接，连接池扩容或替换连接时也需要设置；
+                // 离线迁移容器 /tmp 仅 64 MiB，启用内存临时区可避免大表迁移写满临时卷。
                 sqlx::query("PRAGMA foreign_keys=ON")
                     .execute(&mut *connection)
                     .await?;
                 sqlx::query("PRAGMA cache_size=-16384")
+                    .execute(&mut *connection)
+                    .await?;
+                sqlx::query("PRAGMA temp_store=MEMORY")
                     .execute(&mut *connection)
                     .await?;
                 Ok(())

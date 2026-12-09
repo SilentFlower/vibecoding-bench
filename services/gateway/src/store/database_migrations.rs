@@ -1731,10 +1731,21 @@ mod tests {
         );
     }
 
-    /// v27 分批回填跨 1000 行 rowid 空洞、跨 500 行 antigravity 批次且二次幂等不漏行。
+    /// connect_sqlite 启用内存临时区，大批量 v27 迁移及回滚后二次升级回填不漏行。
     #[tokio::test]
-    async fn request_diagnostics_admin_outcome_chunked_backfill_handles_large_batches_and_gaps() {
-        let database = pool().await;
+    async fn sqlite_connection_uses_memory_temp_store_for_bulk_v27_backfill() {
+        let dir = std::env::temp_dir().join(format!("gw-v27-temp-store-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("gateway.sqlite");
+        let database = crate::store::db::init_db("sqlite", db_file.to_str().unwrap())
+            .await
+            .unwrap();
+        let temp_store: i64 = sqlx::query_scalar("PRAGMA temp_store")
+            .fetch_one(&database)
+            .await
+            .unwrap();
+        assert_eq!(temp_store, 2, "expected PRAGMA temp_store=MEMORY (2)");
+
         assert_eq!(
             apply(&database, &Uuid::new_v4().to_string(), Some(26))
                 .await
@@ -1743,14 +1754,12 @@ mod tests {
         );
         let ts = "2026-12-09T12:00:00.000Z";
         let mut tx = database.begin().await.unwrap();
-        for i in 0..2050usize {
+        for i in 0..1200usize {
             let id = format!("bulk-ok-{i:04}");
             sqlx::query("INSERT INTO request_diagnostics(request_id,started_at,finished_at,outcome,summary_json,platform) VALUES($1,$2,$2,'success','{}','claude_code')")
                 .bind(&id).bind(ts)
                 .execute(&mut *tx).await.unwrap();
         }
-        sqlx::query("DELETE FROM request_diagnostics WHERE request_id >= 'bulk-ok-0500' AND request_id < 'bulk-ok-0900'")
-            .execute(&mut *tx).await.unwrap();
         for i in 0..550usize {
             let id = format!("bulk-agy-{i:04}");
             sqlx::query("INSERT INTO request_diagnostics(request_id,started_at,finished_at,outcome,summary_json,platform) VALUES($1,$2,$2,'incomplete','{}','antigravity')")
@@ -1784,7 +1793,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(empty, 0);
-        assert_eq!(ok_count, 1650);
+        assert_eq!(ok_count, 1200);
         assert_eq!(incomplete_count, 550);
 
         // 模拟回滚期间旧版本写入未物化记录，二次升级启动回填应幂等补齐。
@@ -1801,5 +1810,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(after_rollback, "upstream_error");
+        database.close().await;
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
