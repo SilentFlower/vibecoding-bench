@@ -237,7 +237,7 @@
       "version": 26
     },
     {
-      "checksum": "84bf9b267d0be7698f8e064f4fdb454d8e8433fd30d0c5462f595c81051d197b",
+      "checksum": "ef583cad07c4967b365d203e8da7d159f85a6b602135e5dbf9a9f5ba3637b520",
       "engine": "sqlite",
       "id": "gateway.request-diagnostics-admin-outcome.27",
       "kind": "schema",

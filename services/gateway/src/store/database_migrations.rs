@@ -1730,4 +1730,76 @@ mod tests {
             "expected latest attempt index without temp b-tree, got: {latest_details:?}"
         );
     }
+
+    /// v27 分批回填跨 1000 行 rowid 空洞、跨 500 行 antigravity 批次且二次幂等不漏行。
+    #[tokio::test]
+    async fn request_diagnostics_admin_outcome_chunked_backfill_handles_large_batches_and_gaps() {
+        let database = pool().await;
+        assert_eq!(
+            apply(&database, &Uuid::new_v4().to_string(), Some(26))
+                .await
+                .unwrap()["current_version"],
+            26
+        );
+        let ts = "2026-12-09T12:00:00.000Z";
+        let mut tx = database.begin().await.unwrap();
+        for i in 0..2050usize {
+            let id = format!("bulk-ok-{i:04}");
+            sqlx::query("INSERT INTO request_diagnostics(request_id,started_at,finished_at,outcome,summary_json,platform) VALUES($1,$2,$2,'success','{}','claude_code')")
+                .bind(&id).bind(ts)
+                .execute(&mut *tx).await.unwrap();
+        }
+        sqlx::query("DELETE FROM request_diagnostics WHERE request_id >= 'bulk-ok-0500' AND request_id < 'bulk-ok-0900'")
+            .execute(&mut *tx).await.unwrap();
+        for i in 0..550usize {
+            let id = format!("bulk-agy-{i:04}");
+            sqlx::query("INSERT INTO request_diagnostics(request_id,started_at,finished_at,outcome,summary_json,platform) VALUES($1,$2,$2,'incomplete','{}','antigravity')")
+                .bind(&id).bind(ts)
+                .execute(&mut *tx).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        assert_eq!(
+            apply(&database, &Uuid::new_v4().to_string(), None)
+                .await
+                .unwrap()["current_version"],
+            27
+        );
+        let empty: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM request_diagnostics WHERE admin_outcome=''",
+        )
+        .fetch_one(&database)
+        .await
+        .unwrap();
+        let ok_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM request_diagnostics WHERE admin_outcome='success'",
+        )
+        .fetch_one(&database)
+        .await
+        .unwrap();
+        let incomplete_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM request_diagnostics WHERE admin_outcome='incomplete'",
+        )
+        .fetch_one(&database)
+        .await
+        .unwrap();
+        assert_eq!(empty, 0);
+        assert_eq!(ok_count, 1650);
+        assert_eq!(incomplete_count, 550);
+
+        // 模拟回滚期间旧版本写入未物化记录，二次升级启动回填应幂等补齐。
+        sqlx::query("INSERT INTO request_diagnostics(request_id,started_at,finished_at,outcome,summary_json,platform) VALUES('rollback-new',$1,$1,'upstream_error','{}','claude_code')")
+            .bind(ts)
+            .execute(&database)
+            .await
+            .unwrap();
+        migrate(&database, "sqlite").await.unwrap();
+        let after_rollback: String = sqlx::query_scalar(
+            "SELECT admin_outcome FROM request_diagnostics WHERE request_id='rollback-new'",
+        )
+        .fetch_one(&database)
+        .await
+        .unwrap();
+        assert_eq!(after_rollback, "upstream_error");
+    }
 }

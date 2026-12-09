@@ -4,7 +4,12 @@ use sha2::{Digest, Sha256};
 use sqlx::{AnyConnection, AnyPool, Row};
 
 const COLUMN_DEFINITION: &str = "admin_outcome TEXT NOT NULL DEFAULT ''";
-const INDEXES: [(&str, &str); 3] = [
+const SQLITE_BACKFILL_BATCH: i64 = 1000;
+const ATTEMPTS_LATEST_INDEX: (&str, &str) = (
+    "request_diagnostic_attempts_latest",
+    "CREATE INDEX IF NOT EXISTS request_diagnostic_attempts_latest ON request_diagnostic_attempts(request_id,ordinal DESC,attempt_id DESC)",
+);
+const DIAGNOSTICS_INDEXES: [(&str, &str); 2] = [
     (
         "request_diagnostics_time_admin_outcome",
         "CREATE INDEX IF NOT EXISTS request_diagnostics_time_admin_outcome ON request_diagnostics(started_at,admin_outcome,request_id)",
@@ -12,10 +17,6 @@ const INDEXES: [(&str, &str); 3] = [
     (
         "request_diagnostics_admin_outcome_time",
         "CREATE INDEX IF NOT EXISTS request_diagnostics_admin_outcome_time ON request_diagnostics(admin_outcome,started_at,request_id)",
-    ),
-    (
-        "request_diagnostic_attempts_latest",
-        "CREATE INDEX IF NOT EXISTS request_diagnostic_attempts_latest ON request_diagnostic_attempts(request_id,ordinal DESC,attempt_id DESC)",
     ),
 ];
 
@@ -165,26 +166,77 @@ pub async fn apply(connection: &mut AnyConnection, driver: &str) -> Result<(), s
         .execute(&mut *connection)
         .await?;
     }
-    for (_, sql) in INDEXES {
+    // 先建末次尝试索引加速回填查询，待全表回填后再建请求诊断两张索引，避免先建空索引又整表重索引。
+    sqlx::query(ATTEMPTS_LATEST_INDEX.1)
+        .execute(&mut *connection)
+        .await?;
+    backfill_for_driver(connection, driver).await?;
+    for (_, sql) in DIAGNOSTICS_INDEXES {
         sqlx::query(sql).execute(&mut *connection).await?;
     }
-    backfill(connection).await?;
     if driver == "sqlite" {
         verify_connection(connection).await?;
     }
     Ok(())
 }
 
-/// 幂等回填尚未写入 `admin_outcome` 的历史或回滚期间记录。
+/// 幂等回填 SQLite 尚未写入 `admin_outcome` 的历史或回滚期间记录。
 /// @param connection 当前事务。
 /// @return 回填结果。
 pub async fn backfill(connection: &mut AnyConnection) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE request_diagnostics SET admin_outcome=outcome
-         WHERE admin_outcome='' AND NOT (outcome='incomplete' AND COALESCE(platform,'')='antigravity')",
+    backfill_for_driver(connection, "sqlite").await
+}
+
+async fn backfill_for_driver(
+    connection: &mut AnyConnection,
+    driver: &str,
+) -> Result<(), sqlx::Error> {
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM request_diagnostics WHERE admin_outcome='' LIMIT 1) AS pending",
     )
-    .execute(&mut *connection)
+    .fetch_one(&mut *connection)
     .await?;
+    if pending == 0 {
+        return Ok(());
+    }
+    if driver == "sqlite" {
+        // 离线迁移容器 /tmp 仅 64 MiB，按 rowid 分批更新控制事务内 statement journal 峰值。
+        let mut last_rowid: i64 = 0;
+        loop {
+            let next_rowid: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(MAX(rowid),0) FROM (
+                     SELECT rowid FROM request_diagnostics
+                     WHERE rowid>$1 AND admin_outcome=''
+                       AND NOT (outcome='incomplete' AND COALESCE(platform,'')='antigravity')
+                     ORDER BY rowid LIMIT $2
+                 )",
+            )
+            .bind(last_rowid)
+            .bind(SQLITE_BACKFILL_BATCH)
+            .fetch_one(&mut *connection)
+            .await?;
+            if next_rowid <= last_rowid {
+                break;
+            }
+            sqlx::query(
+                "UPDATE request_diagnostics SET admin_outcome=outcome
+                 WHERE rowid>$1 AND rowid<=$2 AND admin_outcome=''
+                   AND NOT (outcome='incomplete' AND COALESCE(platform,'')='antigravity')",
+            )
+            .bind(last_rowid)
+            .bind(next_rowid)
+            .execute(&mut *connection)
+            .await?;
+            last_rowid = next_rowid;
+        }
+    } else {
+        sqlx::query(
+            "UPDATE request_diagnostics SET admin_outcome=outcome
+             WHERE admin_outcome='' AND NOT (outcome='incomplete' AND COALESCE(platform,'')='antigravity')",
+        )
+        .execute(&mut *connection)
+        .await?;
+    }
     let rows = sqlx::query(
         "SELECT r.request_id,r.outcome,COALESCE(r.platform,'') AS platform,COALESCE(r.finished_at,'') AS finished_at,r.summary_json,
                 COALESCE(d.ordinal,0) AS last_ordinal,COALESCE(d.finished_at,'') AS last_finished_at,COALESCE(d.summary_json,'') AS last_attempt
@@ -199,6 +251,7 @@ pub async fn backfill(connection: &mut AnyConnection) -> Result<(), sqlx::Error>
         return Ok(());
     }
     let mut completed_ids = Vec::new();
+    let mut remaining_ids = Vec::new();
     for row in rows {
         let request_id: String = row.try_get("request_id")?;
         let outcome: String = row.try_get("outcome")?;
@@ -221,15 +274,32 @@ pub async fn backfill(connection: &mut AnyConnection) -> Result<(), sqlx::Error>
         );
         if resolved == "completed" {
             completed_ids.push(request_id);
+        } else {
+            remaining_ids.push(request_id);
         }
     }
-    for chunk in completed_ids.chunks(500) {
+    update_admin_outcome_chunks(connection, &completed_ids, true).await?;
+    update_admin_outcome_chunks(connection, &remaining_ids, false).await?;
+    Ok(())
+}
+
+async fn update_admin_outcome_chunks(
+    connection: &mut AnyConnection,
+    ids: &[String],
+    completed: bool,
+) -> Result<(), sqlx::Error> {
+    let set_clause = if completed {
+        "admin_outcome='completed'"
+    } else {
+        "admin_outcome=outcome"
+    };
+    for chunk in ids.chunks(500) {
         let placeholders = (1..=chunk.len())
             .map(|i| format!("${i}"))
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "UPDATE request_diagnostics SET admin_outcome='completed' WHERE request_id IN ({placeholders})"
+            "UPDATE request_diagnostics SET {set_clause} WHERE request_id IN ({placeholders})"
         );
         let mut query = sqlx::query(&sql);
         for id in chunk {
@@ -237,9 +307,6 @@ pub async fn backfill(connection: &mut AnyConnection) -> Result<(), sqlx::Error>
         }
         query.execute(&mut *connection).await?;
     }
-    sqlx::query("UPDATE request_diagnostics SET admin_outcome=outcome WHERE admin_outcome=''")
-        .execute(&mut *connection)
-        .await?;
     Ok(())
 }
 
@@ -258,7 +325,10 @@ async fn verify_connection(connection: &mut AnyConnection) -> Result<(), sqlx::E
     if valid != 1 {
         return Err(sqlx::Error::Protocol("请求诊断展示结果列定义无效".into()));
     }
-    for (name, _) in INDEXES {
+    for (name, _) in [ATTEMPTS_LATEST_INDEX]
+        .into_iter()
+        .chain(DIAGNOSTICS_INDEXES)
+    {
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name IN ('request_diagnostics','request_diagnostic_attempts') AND name=$1",
         )
