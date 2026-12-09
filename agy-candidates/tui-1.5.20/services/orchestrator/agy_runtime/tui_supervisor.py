@@ -1745,8 +1745,8 @@ class TuiSupervisor:
                 park_key = _history_key(model_turn, prefix_key) if original.parkable else None
                 del model_parts, model_turn, full_text
                 original.text_followup = getattr(chosen[3], 'TOOL_TEXT_FOLLOWUP', False) is True
-                # 受管刷新可为原进程续用新代次。等待截止跟随网关送来的最新快照，原快照到期后由网关停放并按历史接续。
-                refresh = self.refresh_snapshot if self._relay_options(chosen[3]) else None
+                # 可停放轮次在受管刷新启用时跟随网关最新快照，原快照到期后由网关停放并按历史接续；不可停放轮次仍受原快照到期约束，避免白占工位。
+                refresh = self.refresh_snapshot if original.parkable and self._relay_options(chosen[3]) else None
                 valid_until = max(expires_at, refresh['expires_at']) if refresh else expires_at
                 expires = min(valid_until, time.time_ns() // 1_000_000 + TOOL_WAIT_SECONDS * 1000)
                 original.until = time.monotonic() + max(0, (expires - time.time_ns() // 1_000_000) / 1000)

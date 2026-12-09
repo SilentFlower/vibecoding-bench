@@ -51,7 +51,7 @@ v1 的 `updates/v3` 保持原发行格式并续签三十天有效期。新通道
 
 带 AGY 1.5.20 配套的账号镜像在 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz` 交付普通 V1 和 V2 两份配套。正常 `v3-build` 手动构建和 `v3-release` 同批构建由 `manage.py build` 编译并核验归档，发布前验收账号镜像内的实际字节。通过已验签发行的 `v3.json` 按仓库摘要拉取账号镜像，或从同批 `v3-images.tar.gz` 校验加载，两者均可恢复这份归档。
 
-归档长 326753 字节。V1 和 V2 都提供空闲证明与监督器 RSS，配合同批发送器回收完全空闲的高 RSS 监督器。两份内核均声明账号级子代理提示能力，V2 将位置冻结在会话检查点。V2 隔离同会话的 Messages 侧路查询，并在 worker 满载时允许 `WebFetch` 工具批次主动停放。V2 在 17,500 token 安全预算内优先加载原生内置工具（核心工具优先、其余按体积补位，再分配 `mcp__*` 扩展工具），其余工具可通过 MCP 资源按需读取定义并调用；多工具批次在首个调用完成绑定后即交付整批计划，由 `deliver()` 承接原厂串行派发的后续工具。使用原厂默认系统词时，V2 保留空的 Agent 正文，惰性工具的加载指引随首轮或冷导入提交。原厂压缩越过上次指引或账号提醒的位置后，若仍在工具循环内则随紧接着的 MCP 工具回包补注一次，否则随下一条新用户消息补注一次。冷导入时，账号短提醒随当前问题或工具续答提示提交。
+归档长 326795 字节。V1 和 V2 都提供空闲证明与监督器 RSS，配合同批发送器回收完全空闲的高 RSS 监督器。两份内核均声明账号级子代理提示能力，V2 将位置冻结在会话检查点。V2 隔离同会话的 Messages 侧路查询，并在 worker 满载时允许 `WebFetch` 工具批次主动停放。V2 在 17,500 token 安全预算内优先加载原生内置工具（核心工具优先、其余按体积补位，再分配 `mcp__*` 扩展工具），其余工具可通过 MCP 资源按需读取定义并调用；多工具批次在首个调用完成绑定后即交付整批计划，由 `deliver()` 承接原厂串行派发的后续工具。使用原厂默认系统词时，V2 保留空的 Agent 正文，惰性工具的加载指引随首轮或冷导入提交。原厂压缩越过上次指引或账号提醒的位置后，若仍在工具循环内则随紧接着的 MCP 工具回包补注一次，否则随下一条新用户消息补注一次。冷导入时，账号短提醒随当前问题或工具续答提示提交。
 
 在同批发行的源码目录操作。`AGY_RELEASE_MANIFEST` 指向已核验的 `v3.json`，`AGY_ENV_FILE` 和 `AGY_ENVIRONMENT_ID` 对应目标部署与反重力环境。在线或离线镜像加载沿上文入口。以下命令从已加载的同批镜像提取、校验并登记。
 
@@ -67,12 +67,12 @@ agy_registration_archive=agy-1.5.20-registered-candidates.tar.gz
 )
 (
     cd "$agy_registration_dir"
-    printf '%s  %s\n' b8b07ee0bbbc2384a245c6e91f0dd505998e758dfbbf5565908366d7a944be54 "$agy_registration_archive" | sha256sum -c -
+    printf '%s  %s\n' 2f921260c15f77ada1b86a2a2d73a7e2a1f733a196c9e1bfb29d2135df8e76c8 "$agy_registration_archive" | sha256sum -c -
     tar --no-same-owner -xzf "$agy_registration_archive"
 )
 for agy_kernel in \
     3184a90c105e63453b55da97ea7b5268eb3f468f5285f5a904c557d6ea76af70 \
-    e5c623dea16ecaf27677b4e5f90ab28fb851e6a43a678fee0d6cdc34e5822b80; do
+    aab47ff7dbcfac1f8a09e658d43d65a911694bfe6eae0bc3d4c072b402720ac3; do
     sudo python3 -B deploy/flower2api/manage.py stage-agy-kernel --env "$AGY_ENV_FILE" \
         --environment-id "$AGY_ENVIRONMENT_ID" --source "$agy_registration_dir/$agy_kernel/agy_runtime"
 done

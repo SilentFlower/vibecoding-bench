@@ -3686,7 +3686,7 @@ with tempfile.TemporaryDirectory() as folder:
                 else:
                     raise AssertionError('用户取消的原问题没有按取消回执拦截')
 
-            # 受管刷新送来到期更晚的新代次时，工具等待截止和停放记录跟随新快照；未启用受管刷新时仍以原快照为准。
+            # 受管刷新送来到期更晚的新代次时，可停放工具轮等待截止和停放记录跟随新快照；不可停放或未启用受管刷新时仍以原快照为准。
             def tool_wait_expiry(number, session):
                 flags = park_bash(number, session)
                 pending = [item['event'] for item in events if item.get('request_id') == str(UUID(int=number))
@@ -3702,6 +3702,16 @@ with tempfile.TemporaryDirectory() as folder:
                                       'expires_at': later, 'email': 'agent@example.invalid'}
             try:
                 assert tool_wait_expiry(240, 'd9' * 32) == later
+                tool_waiting.clear()
+                unparkable = submit(244, bash_input, session='db' * 32, tools=bash_tools, generation=3,
+                                    messages_history=False)
+                assert tool_waiting.wait(3)
+                unparkable_pending = [item['event'] for item in events if item.get('request_id') == unparkable
+                                      and item.get('event', {}).get('native_tool_pending')][-1]
+                assert not unparkable_pending['native_tui_tool_can_park']
+                assert unparkable_pending['tool_wait_expires_at_ms'] == original_expiry
+                assert owner.cancel(unparkable, 3)
+                assert settle(unparkable)[-1]['status'] == 'cancelled'
                 owner.relay = None
                 assert tool_wait_expiry(242, 'da' * 32) == original_expiry
             finally:
