@@ -16,7 +16,8 @@ use crate::store::{
     agy_auto_compact_schema, agy_media_schema, agy_progress_prompt_schema, agy_recovery_schema,
     agy_safety_schema, agy_subagent_prompt_schema, agy_system_reminder_schema,
     agy_tool_receipts_schema, claude_legacy_retirement, claude_subagent_prompt_schema,
-    native_system_reminder_schema, proxy_schema, proxy_sync_schema, request_records_schema,
+    native_system_reminder_schema, proxy_schema, proxy_sync_schema,
+    request_diagnostics_admin_outcome_schema, request_records_schema,
     session_policy_block_schema, tui_backend_schema, tui_cli_version_schema,
     tui_oauth_refresh_schema, tui_pool_telemetry_schema, tui_session_pool_schema,
     tui_system_prompt_schema, usage_history_schema,
@@ -46,6 +47,11 @@ fn registry() -> Result<Value, sqlx::Error> {
         return Err(sqlx::Error::Protocol("迁移定义与登记不符".into()));
     }
     for (index, step) in steps.iter().enumerate() {
+        if step["id"] == "gateway.request-diagnostics-admin-outcome.27"
+            && step["checksum"] != request_diagnostics_admin_outcome_schema::checksum()
+        {
+            return Err(sqlx::Error::Protocol("请求诊断展示结果迁移摘要无效".into()));
+        }
         if step["id"] == "gateway.agy-subagent-prompt.26"
             && step["checksum"] != agy_subagent_prompt_schema::checksum()
         {
@@ -433,6 +439,9 @@ async fn plan_database(
     if rows.len() >= 26 {
         agy_subagent_prompt_schema::verify(pool).await?;
     }
+    if rows.len() >= 27 {
+        request_diagnostics_admin_outcome_schema::verify(pool).await?;
+    }
     if rows.len() >= 22 {
         tui_pool_telemetry_schema::verify(pool).await?;
     }
@@ -494,6 +503,7 @@ pub async fn migrate(pool: &AnyPool, driver: &str) -> Result<(), sqlx::Error> {
         claude_subagent_prompt_schema::apply(&mut transaction, driver).await?;
         agy_auto_compact_schema::apply(&mut transaction, driver).await?;
         agy_subagent_prompt_schema::apply(&mut transaction, driver).await?;
+        request_diagnostics_admin_outcome_schema::apply(&mut transaction, driver).await?;
         transaction.commit().await?;
         return Ok(());
     }
@@ -512,6 +522,7 @@ async fn migrate_sqlite(pool: &AnyPool, verified_database: bool) -> Result<(), s
     // 回滚后二次升级时，旧程序可能已重新写入旧后端或设置。
     let mut transaction = pool.begin().await?;
     claude_legacy_retirement::apply(&mut transaction).await?;
+    request_diagnostics_admin_outcome_schema::backfill(&mut transaction).await?;
     transaction.commit().await?;
     Ok(())
 }
@@ -576,7 +587,8 @@ async fn apply_database(
                 | "gateway.agy-progress-prompt.23"
                 | "gateway.claude-subagent-prompt.24"
                 | "gateway.agy-auto-compact.25"
-                | "gateway.agy-subagent-prompt.26",
+                | "gateway.agy-subagent-prompt.26"
+                | "gateway.request-diagnostics-admin-outcome.27",
             ) => {}
             _ => return Err(sqlx::Error::Protocol("迁移实现尚未登记".into())),
         }
@@ -654,6 +666,9 @@ async fn apply_database(
         }
         if step["id"] == "gateway.agy-subagent-prompt.26" {
             agy_subagent_prompt_schema::apply(&mut transaction, "sqlite").await?;
+        }
+        if step["id"] == "gateway.request-diagnostics-admin-outcome.27" {
+            request_diagnostics_admin_outcome_schema::apply(&mut transaction, "sqlite").await?;
         }
         if step["id"] == "gateway.tui-pool-telemetry.22" {
             tui_pool_telemetry_schema::apply(&mut transaction, "sqlite").await?;
@@ -787,7 +802,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 26);
+        assert_eq!(result["current_version"], 27);
         let enabled: i64 =
             sqlx::query_scalar("SELECT upstream_session_pool_enabled FROM accounts WHERE id=51")
                 .fetch_one(&database)
@@ -844,7 +859,7 @@ mod tests {
             .execute(&database).await.unwrap();
         assert_eq!(
             apply(&database, &operation, None).await.unwrap()["current_version"],
-            26
+            27
         );
         let store = AccountStore::new(database.clone(), "sqlite".into());
         let account = store.get_by_id(41).await.unwrap();
@@ -869,7 +884,7 @@ mod tests {
             apply(&database, &Uuid::new_v4().to_string(), None)
                 .await
                 .unwrap()["current_version"],
-            26
+            27
         );
         assert_eq!(
             plan(&database, Some(13)).await.unwrap()["state"],
@@ -925,7 +940,7 @@ mod tests {
             .execute(&database).await.unwrap();
         assert_eq!(
             apply(&database, &operation, None).await.unwrap()["current_version"],
-            26
+            27
         );
         let sql = "SELECT agy_auto_compact_override FROM accounts WHERE id=43";
         assert_eq!(
@@ -1089,7 +1104,7 @@ mod tests {
         let upgrade = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(upgrade["current_version"], 26);
+        assert_eq!(upgrade["current_version"], 27);
         let value: (i64, String, i32) = sqlx::query_as(
             "SELECT id,platform,agy_system_prompt_as_user_reminder FROM accounts WHERE id=17",
         )
@@ -1156,7 +1171,7 @@ mod tests {
 
         assert_eq!(
             apply(&database, &operation, None).await.unwrap()["current_version"],
-            26
+            27
         );
         let accounts = AccountStore::new(database.clone(), "sqlite".into());
         for (id, active, target, binding, revision) in [
@@ -1414,7 +1429,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 26);
+        assert_eq!(result["current_version"], 27);
         let preserved: Vec<(String, String, String, String)> = sqlx::query_as(
             "SELECT migration_id,CAST(version AS TEXT),checksum,operation_id FROM system_schema_migrations WHERE version<=6 ORDER BY version",
         )
@@ -1445,7 +1460,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 26);
+        assert_eq!(result["current_version"], 27);
         let duration: String = sqlx::query_scalar(
             "SELECT value FROM settings WHERE key='session_policy_block_duration_minutes'",
         )
@@ -1483,7 +1498,7 @@ mod tests {
         let result = apply(&database, &Uuid::new_v4().to_string(), None)
             .await
             .unwrap();
-        assert_eq!(result["current_version"], 26);
+        assert_eq!(result["current_version"], 27);
         let original: String =
             sqlx::query_scalar("SELECT operation_id FROM system_schema_migrations")
                 .fetch_one(&database)
@@ -1626,6 +1641,93 @@ mod tests {
             apply(&database, &Uuid::new_v4().to_string(), None)
                 .await
                 .is_err()
+        );
+    }
+
+    /// v26 升级到 v27 时按现行规则一次性回填 admin_outcome 并启用覆盖索引。
+    #[tokio::test]
+    async fn request_diagnostics_admin_outcome_migration_backfills_v26_rows() {
+        use sqlx::Row;
+        let database = pool().await;
+        assert_eq!(
+            apply(&database, &Uuid::new_v4().to_string(), Some(26))
+                .await
+                .unwrap()["current_version"],
+            26
+        );
+        let ts = "2026-12-09T12:00:00.000Z";
+        let root_ok = r#"{"request_id":"req-ok","started_at":"2026-12-09T12:00:00.000Z","finished_at":"2026-12-09T12:00:01.000Z","status_code":200,"account_id":1,"response_request_id":null,"outcome":"success","error_stage":null,"attempt_count":1}"#;
+        let root_done = r#"{"request_id":"req-agy-done","started_at":"2026-12-09T12:00:00.000Z","finished_at":"2026-12-09T12:00:02.000Z","status_code":200,"account_id":2,"response_request_id":null,"outcome":"incomplete","error_stage":"native_control","attempt_count":1}"#;
+        let att_done = r#"{"attempt_id":"att-done","request_id":"req-agy-done","ordinal":1,"account_id":2,"profile_version":"2.1.293","profile_selection":"fixed","parameters":{},"sessions":{},"started_at":"2026-12-09T12:00:00.000Z","finished_at":"2026-12-09T12:00:02.000Z","ttft_ms":10,"first_output_ms":100,"duration_ms":200,"status_code":200,"upstream_request_id":null,"response_model":null,"response_message_hash":null,"stop_reason":null,"tokens":{},"partial":true,"outcome":"incomplete","error_stage":"native_control","error_type":null,"retry_reason":null,"context":{"platform":"antigravity","kernel":"agy_tui","agy_protocol_version":2,"control_state":"completed","control_observed_at":"2026-12-09T12:00:03.000Z","tui_completed_without_stop":true}}"#;
+        let root_err = r#"{"request_id":"req-agy-err","started_at":"2026-12-09T12:00:00.000Z","finished_at":"2026-12-09T12:00:02.000Z","status_code":200,"account_id":2,"response_request_id":null,"outcome":"incomplete","error_stage":"native_control","attempt_count":1}"#;
+        let att_err = r#"{"attempt_id":"att-err","request_id":"req-agy-err","ordinal":1,"account_id":2,"profile_version":"2.1.293","profile_selection":"fixed","parameters":{},"sessions":{},"started_at":"2026-12-09T12:00:00.000Z","finished_at":"2026-12-09T12:00:02.000Z","ttft_ms":10,"first_output_ms":100,"duration_ms":200,"status_code":200,"upstream_request_id":null,"response_model":null,"response_message_hash":null,"stop_reason":null,"tokens":{},"partial":true,"outcome":"incomplete","error_stage":"native_control","error_type":null,"retry_reason":null,"context":{"platform":"antigravity","kernel":"agy_tui","agy_protocol_version":2,"control_state":null}}"#;
+        for (id, plat, outcome, json) in [
+            ("req-ok", "claude_code", "success", root_ok),
+            ("req-agy-done", "antigravity", "incomplete", root_done),
+            ("req-agy-err", "antigravity", "incomplete", root_err),
+        ] {
+            sqlx::query("INSERT INTO request_diagnostics(request_id,started_at,finished_at,outcome,summary_json,platform) VALUES($1,$2,$2,$3,$4,$5)")
+                .bind(id).bind(ts).bind(outcome).bind(json).bind(plat)
+                .execute(&database).await.unwrap();
+        }
+        for (aid, rid, json) in [("att-done", "req-agy-done", att_done), ("att-err", "req-agy-err", att_err)] {
+            sqlx::query("INSERT INTO request_diagnostic_attempts(attempt_id,request_id,ordinal,account_id,started_at,finished_at,summary_json,platform) VALUES($1,$2,1,2,$3,$3,$4,'antigravity')")
+                .bind(aid).bind(rid).bind(ts).bind(json)
+                .execute(&database).await.unwrap();
+        }
+
+        assert_eq!(
+            apply(&database, &Uuid::new_v4().to_string(), None)
+                .await
+                .unwrap()["current_version"],
+            27
+        );
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT request_id, admin_outcome FROM request_diagnostics ORDER BY request_id",
+        )
+        .fetch_all(&database)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("req-agy-done".into(), "completed".into()),
+                ("req-agy-err".into(), "incomplete".into()),
+                ("req-ok".into(), "success".into()),
+            ]
+        );
+        let plan_rows = sqlx::query(
+            "EXPLAIN QUERY PLAN SELECT COUNT(*), SUM(CASE WHEN admin_outcome='in_progress' THEN 1 ELSE 0 END) FROM request_diagnostics WHERE started_at >= '2026-12-01T00:00:00.000Z'",
+        )
+        .fetch_all(&database)
+        .await
+        .unwrap();
+        let details: Vec<String> = plan_rows
+            .iter()
+            .map(|row| row.try_get::<String, _>("detail").unwrap())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.contains("COVERING INDEX request_diagnostics_time_admin_outcome")),
+            "expected covering index plan, got: {details:?}"
+        );
+        let latest_rows = sqlx::query(
+            "EXPLAIN QUERY PLAN SELECT attempt_id FROM request_diagnostic_attempts WHERE request_id='req-agy-done' ORDER BY ordinal DESC, attempt_id DESC LIMIT 1",
+        )
+        .fetch_all(&database)
+        .await
+        .unwrap();
+        let latest_details: Vec<String> = latest_rows
+            .iter()
+            .map(|row| row.try_get::<String, _>("detail").unwrap())
+            .collect();
+        assert!(
+            latest_details
+                .iter()
+                .any(|d| d.contains("request_diagnostic_attempts_latest"))
+                && !latest_details.iter().any(|d| d.contains("TEMP B-TREE")),
+            "expected latest attempt index without temp b-tree, got: {latest_details:?}"
         );
     }
 }

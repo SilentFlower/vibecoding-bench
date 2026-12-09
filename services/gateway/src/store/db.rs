@@ -91,9 +91,12 @@ pub(super) async fn connect_sqlite(
     let pool = AnyPoolOptions::new()
         .after_connect(|connection, _| {
             Box::pin(async move {
-                // 外键开关属于物理连接，连接池扩容或替换连接时也需要设置。
+                // 外键与页缓存属于物理连接，连接池扩容或替换连接时也需要设置。
                 sqlx::query("PRAGMA foreign_keys=ON")
-                    .execute(connection)
+                    .execute(&mut *connection)
+                    .await?;
+                sqlx::query("PRAGMA cache_size=-16384")
+                    .execute(&mut *connection)
                     .await?;
                 Ok(())
             })

@@ -17,65 +17,57 @@ use crate::model::request_diagnostics::{
     DiagnosticDetail, DiagnosticHealth, DiagnosticPage, DiagnosticQuery, RequestDiagnostic,
     ToolTurnDiagnostic, normalize_correlation_id,
 };
+use super::request_diagnostics_admin_outcome_schema::resolve_admin_outcome;
 use crate::service::native_capture;
 
 const QUEUE_CAPACITY: usize = 1024;
 const MAX_RECORD_BYTES: usize = 16 * 1024;
-const FILTER: &str = "WHERE ($1=0 OR r.account_id=$1 OR EXISTS(SELECT 1 FROM request_diagnostic_attempts a WHERE a.request_id=r.request_id AND a.account_id=$1))
- AND ($2='' OR r.request_id=$2 OR r.response_request_id=$2 OR EXISTS(SELECT 1 FROM request_diagnostic_attempts a WHERE a.request_id=r.request_id AND a.upstream_request_id=$2))
- AND ($3='' OR r.display_outcome=$3 OR ($3='errors' AND r.display_outcome IN ('incomplete','upstream_error','upstream_rejected','local_rejected','transport_error','body_error'))) AND ($4='' OR r.started_at >= $4) AND ($5='' OR r.started_at < $5)
- AND (r.started_at >= $6 OR $7 LIKE '%\"' || r.request_id || '\"%')
- AND ($8='' OR COALESCE(r.platform,'history_unknown')=$8)
- AND ($9='' OR COALESCE(r.entry_protocol,'history_unknown')=$9)
- AND ($10='' OR EXISTS(SELECT 1 FROM request_diagnostic_attempts k WHERE k.request_id=r.request_id AND COALESCE(k.kernel_version,'history_unknown')=$10) OR ($10='history_unknown' AND NOT EXISTS(SELECT 1 FROM request_diagnostic_attempts k WHERE k.request_id=r.request_id)))
- AND ($11='' OR COALESCE(r.requested_model,'history_unknown')=$11)
- AND ($12='' OR EXISTS(SELECT 1 FROM request_diagnostic_attempts m WHERE m.request_id=r.request_id AND COALESCE(m.actual_model,'history_unknown')=$12) OR ($12='history_unknown' AND NOT EXISTS(SELECT 1 FROM request_diagnostic_attempts m WHERE m.request_id=r.request_id)))";
+const ERROR_OUTCOMES: &str = "('incomplete','upstream_error','upstream_rejected','local_rejected','transport_error','body_error')";
 
-/// 管理读取在同一条 SQL 中选择末次尝试、核对事实并分类，分页和快捷计数共享该结果。
-/// @param pool 当前数据库连接池。@return 兼容 SQLite 和 PostgreSQL 的查询前缀。
-fn admin_projection(pool: &AnyPool) -> String {
-    // 摘要列在两种数据库均为 TEXT。PostgreSQL 需要先转为 JSON 才支持取键运算。
-    let (root, attempt) = if pool.connect_options().database_url.scheme() == "sqlite" {
-        ("r.summary_json", "d.summary_json")
-    } else {
-        (
-            "CAST(r.summary_json AS JSONB)",
-            "CAST(d.summary_json AS JSONB)",
-        )
-    };
-    // 旧版 1.5.20 只在 completed 事件报告 cli_model，网关据此回填 submitted_model。
-    // 同轮档案带回 usageMetadata，先行文本分块只有首输出。旧摘要的环境 UUID 带横线，执行位置沿用原串。
-    format!("WITH diagnostic_rows AS (
-        SELECT r.*, d.summary_json AS last_attempt, d.ordinal AS last_ordinal,
-               d.finished_at AS last_finished_at,
-               {root} AS root_data, {attempt} AS attempt_data, {attempt}->'context' AS ctx
-        FROM request_diagnostics r LEFT JOIN request_diagnostic_attempts d ON d.attempt_id=(
-            SELECT latest.attempt_id FROM request_diagnostic_attempts latest
-            WHERE latest.request_id=r.request_id ORDER BY latest.ordinal DESC,latest.attempt_id DESC LIMIT 1)
-    ), admin_diagnostics AS (
-        SELECT diagnostic_rows.*, CASE WHEN outcome='incomplete' AND platform='antigravity'
-            AND finished_at IS NOT NULL AND last_finished_at IS NOT NULL
-            AND CAST(root_data->>'attempt_count' AS BIGINT)=last_ordinal
-            AND CAST(root_data->>'status_code' AS TEXT)='200' AND root_data->>'error_stage'='native_control'
-            AND attempt_data->>'outcome'='incomplete' AND attempt_data->>'error_stage'='native_control'
-            AND CAST(attempt_data->>'status_code' AS TEXT)='200' AND attempt_data->>'error_type' IS NULL
-            AND attempt_data->>'first_output_ms' IS NOT NULL AND attempt_data->>'stop_reason' IS NULL
-            AND ctx->>'platform'='antigravity' AND ctx->>'kernel'='agy_tui'
-            AND CAST(ctx->>'agy_protocol_version' AS TEXT)='2'
-            AND ctx->>'control_state'='completed' AND NULLIF(ctx->>'control_observed_at','') IS NOT NULL
-            AND ctx->>'control_error_code' IS NULL AND ctx->>'control_error_detail' IS NULL
-            AND (ctx->>'observed_control_http_status' IS NULL OR CAST(ctx->>'observed_control_http_status' AS INTEGER) BETWEEN 200 AND 299)
-            AND (ctx->'tool_turn'->>'state' IS NULL OR ctx->'tool_turn'->>'state' IN ('completed','continuation'))
-            AND (CAST(ctx->'tui_completed_without_stop' AS TEXT)='true'
-                OR (ctx->>'tui_completed_without_stop' IS NULL
-                    AND ctx->>'kernel_version'='1.5.20'
-                    AND LENGTH(REPLACE(ctx->>'environment_id','-',''))=32
-                    AND LOWER(REPLACE(ctx->>'environment_id','-',''))=LOWER(REPLACE(attempt_data->'execution_location'->>'environment_id','-',''))
-                    AND ctx->>'environment_generation'=attempt_data->'execution_location'->>'generation'
-                    AND NULLIF(ctx->>'submitted_model','') IS NOT NULL
-                    AND ctx->'usage'->>'source'='gemini_usage_metadata'))
-            THEN 'completed' ELSE outcome END AS display_outcome
-        FROM diagnostic_rows)")
+#[derive(Clone)]
+enum SqlArg {
+    Text(String),
+    Int(i64),
+}
+
+/// 按实际传入筛选条件动态组装 WHERE 与顺序参数，避免静态 OR 破坏索引。
+#[derive(Clone, Default)]
+struct WhereBuilder {
+    clauses: Vec<String>,
+    args: Vec<SqlArg>,
+}
+
+impl WhereBuilder {
+    fn push_text(&mut self, value: impl Into<String>) -> String {
+        self.args.push(SqlArg::Text(value.into()));
+        format!("${}", self.args.len())
+    }
+
+    fn push_int(&mut self, value: i64) -> String {
+        self.args.push(SqlArg::Int(value));
+        format!("${}", self.args.len())
+    }
+
+    fn push_clause(&mut self, clause: impl Into<String>) {
+        self.clauses.push(clause.into());
+    }
+
+    fn where_sql(&self) -> String {
+        format!("WHERE {}", self.clauses.join(" AND "))
+    }
+
+    fn bind_all<'q>(
+        &'q self,
+        mut query: sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments<'q>>,
+    ) -> sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments<'q>> {
+        for arg in &self.args {
+            query = match arg {
+                SqlArg::Text(value) => query.bind(value.as_str()),
+                SqlArg::Int(value) => query.bind(*value),
+            };
+        }
+        query
+    }
 }
 
 /// 当前进程真实请求的保留许可，终结与异常 Drop 均释放。
@@ -241,6 +233,7 @@ impl DiagnosticsStore {
             "postgres"
         };
         super::request_records_schema::apply(&mut tx, driver).await?;
+        super::request_diagnostics_admin_outcome_schema::apply(&mut tx, driver).await?;
         tx.commit().await
     }
 
@@ -500,83 +493,190 @@ impl DiagnosticsStore {
         if !since.is_empty() && !until.is_empty() && since >= until {
             return Err(AppError::BadRequest("诊断时间范围无效".into()));
         }
-        let account = query.account_id.unwrap_or(0);
         let cutoff = retention_cutoff(Utc::now());
-        let active = active_json(&self.active);
-        let projection = admin_projection(&self.pool);
-        let sql = format!(
-            "{projection} SELECT CAST(COUNT(*) AS BIGINT) FROM admin_diagnostics r {FILTER}"
-        );
-        let total: i64 = sqlx::query_scalar(&sql)
-            .bind(account)
-            .bind(&id)
-            .bind(&outcome)
-            .bind(&since)
-            .bind(&until)
-            .bind(&cutoff)
-            .bind(&active)
-            .bind(&platform)
-            .bind(&protocol)
-            .bind(&kernel)
-            .bind(&requested_model)
-            .bind(&actual_model)
+        let expired_active = expired_active_ids(&self.pool, &cutoff, &self.active)
+            .await
+            .map_err(|_| unavailable())?;
+        let mut base = WhereBuilder::default();
+        if expired_active.is_empty() {
+            let lower = if !since.is_empty() && since > cutoff {
+                since.clone()
+            } else {
+                cutoff.clone()
+            };
+            let p = base.push_text(lower);
+            base.push_clause(format!("r.started_at >= {p}"));
+        } else {
+            let p_cut = base.push_text(cutoff.clone());
+            let in_list = expired_active
+                .iter()
+                .map(|item| base.push_text(item.clone()))
+                .collect::<Vec<_>>()
+                .join(",");
+            base.push_clause(format!("(r.started_at >= {p_cut} OR r.request_id IN ({in_list}))"));
+            if !since.is_empty() {
+                let p = base.push_text(since.clone());
+                base.push_clause(format!("r.started_at >= {p}"));
+            }
+        }
+        if !until.is_empty() {
+            let p = base.push_text(until);
+            base.push_clause(format!("r.started_at < {p}"));
+        }
+        if let Some(account) = query.account_id.filter(|&value| value != 0) {
+            let p = base.push_int(account);
+            base.push_clause(format!(
+                "(r.account_id={p} OR EXISTS(SELECT 1 FROM request_diagnostic_attempts a WHERE a.request_id=r.request_id AND a.account_id={p}))"
+            ));
+        }
+        if !id.is_empty() {
+            let p = base.push_text(id);
+            base.push_clause(format!(
+                "(r.request_id={p} OR r.response_request_id={p} OR EXISTS(SELECT 1 FROM request_diagnostic_attempts a WHERE a.request_id=r.request_id AND a.upstream_request_id={p}))"
+            ));
+        }
+        if !platform.is_empty() {
+            if platform == "history_unknown" {
+                base.push_clause("r.platform IS NULL");
+            } else {
+                let p = base.push_text(platform);
+                base.push_clause(format!("r.platform={p}"));
+            }
+        }
+        if !protocol.is_empty() {
+            if protocol == "history_unknown" {
+                base.push_clause("r.entry_protocol IS NULL");
+            } else {
+                let p = base.push_text(protocol);
+                base.push_clause(format!("r.entry_protocol={p}"));
+            }
+        }
+        if !requested_model.is_empty() {
+            if requested_model == "history_unknown" {
+                base.push_clause("r.requested_model IS NULL");
+            } else {
+                let p = base.push_text(requested_model);
+                base.push_clause(format!("r.requested_model={p}"));
+            }
+        }
+        if !kernel.is_empty() {
+            if kernel == "history_unknown" {
+                base.push_clause("(EXISTS(SELECT 1 FROM request_diagnostic_attempts k WHERE k.request_id=r.request_id AND k.kernel_version IS NULL) OR NOT EXISTS(SELECT 1 FROM request_diagnostic_attempts k WHERE k.request_id=r.request_id))");
+            } else {
+                let p = base.push_text(kernel);
+                base.push_clause(format!(
+                    "EXISTS(SELECT 1 FROM request_diagnostic_attempts k WHERE k.request_id=r.request_id AND k.kernel_version={p})"
+                ));
+            }
+        }
+        if !actual_model.is_empty() {
+            if actual_model == "history_unknown" {
+                base.push_clause("(EXISTS(SELECT 1 FROM request_diagnostic_attempts m WHERE m.request_id=r.request_id AND m.actual_model IS NULL) OR NOT EXISTS(SELECT 1 FROM request_diagnostic_attempts m WHERE m.request_id=r.request_id))");
+            } else {
+                let p = base.push_text(actual_model);
+                base.push_clause(format!(
+                    "EXISTS(SELECT 1 FROM request_diagnostic_attempts m WHERE m.request_id=r.request_id AND m.actual_model={p})"
+                ));
+            }
+        }
+
+        // 单次聚合同时给出快捷计数与当前结果筛选的 total，默认视图只扫覆盖索引。
+        let custom_outcome = !outcome.is_empty() && outcome != "errors" && outcome != "in_progress";
+        let mut counts_builder = base.clone();
+        let counts_where = counts_builder.where_sql();
+        let counts_sql = if custom_outcome {
+            let p_out = counts_builder.push_text(outcome.clone());
+            format!(
+                "SELECT CAST(COUNT(*) AS BIGINT) AS all_count,
+                        CAST(COALESCE(SUM(CASE WHEN r.admin_outcome IN {ERROR_OUTCOMES} THEN 1 ELSE 0 END),0) AS BIGINT) AS errors,
+                        CAST(COALESCE(SUM(CASE WHEN r.admin_outcome='in_progress' THEN 1 ELSE 0 END),0) AS BIGINT) AS processing,
+                        CAST(COALESCE(SUM(CASE WHEN r.admin_outcome={p_out} THEN 1 ELSE 0 END),0) AS BIGINT) AS matched
+                 FROM request_diagnostics r {counts_where}"
+            )
+        } else {
+            format!(
+                "SELECT CAST(COUNT(*) AS BIGINT) AS all_count,
+                        CAST(COALESCE(SUM(CASE WHEN r.admin_outcome IN {ERROR_OUTCOMES} THEN 1 ELSE 0 END),0) AS BIGINT) AS errors,
+                        CAST(COALESCE(SUM(CASE WHEN r.admin_outcome='in_progress' THEN 1 ELSE 0 END),0) AS BIGINT) AS processing
+                 FROM request_diagnostics r {counts_where}"
+            )
+        };
+        let counts = counts_builder
+            .bind_all(sqlx::query(&counts_sql))
             .fetch_one(&self.pool)
             .await
             .map_err(|_| unavailable())?;
-        let sql = format!(
-            "{projection} SELECT r.summary_json,r.display_outcome,COALESCE(r.last_attempt,'') AS last_attempt,COALESCE(a.name,'') AS account_name,COALESCE(a.email,'') AS account_email
-             FROM admin_diagnostics r LEFT JOIN accounts a ON a.id=r.account_id
-             {FILTER} ORDER BY r.started_at DESC,r.request_id DESC LIMIT $13 OFFSET $14"
-        );
-        let rows = sqlx::query(&sql)
-            .bind(account)
-            .bind(&id)
-            .bind(&outcome)
-            .bind(&since)
-            .bind(&until)
-            .bind(&cutoff)
-            .bind(&active)
-            .bind(&platform)
-            .bind(&protocol)
-            .bind(&kernel)
-            .bind(&requested_model)
-            .bind(&actual_model)
-            .bind(i64::from(page_size))
-            .bind(i64::from(page - 1) * i64::from(page_size))
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|_| unavailable())?;
-        let items = rows
-            .iter()
-            .map(|row| {
-                let mut item: RequestDiagnostic =
-                    decode(row.try_get("summary_json").map_err(|_| unavailable())?)?;
-                (item.account_name, item.account_email) =
-                    account_display(row, "account_name", "account_email")?;
-                let attempt: String = row.try_get("last_attempt").map_err(|_| unavailable())?;
-                let mut last = if attempt.is_empty() {
-                    None
-                } else {
-                    Some(Box::new(decode(attempt)?))
-                };
-                apply_admin_outcome(row, &mut item, last.as_deref_mut())?;
-                item.last_attempt = last;
-                Ok(item)
-            })
-            .collect::<Result<_, AppError>>()?;
-        let counts = sqlx::query(&format!("{projection} SELECT CAST(COUNT(*) AS BIGINT) AS total,CAST(COALESCE(SUM(CASE WHEN r.display_outcome IN ('incomplete','upstream_error','upstream_rejected','local_rejected','transport_error','body_error') THEN 1 ELSE 0 END),0) AS BIGINT) AS errors,CAST(COALESCE(SUM(CASE WHEN r.display_outcome='in_progress' THEN 1 ELSE 0 END),0) AS BIGINT) AS processing FROM admin_diagnostics r {FILTER}"))
-            .bind(account).bind(&id).bind("").bind(&since).bind(&until).bind(&cutoff).bind(&active)
-            .bind(&platform).bind(&protocol).bind(&kernel).bind(&requested_model).bind(&actual_model)
-            .fetch_one(&self.pool).await.map_err(|_| unavailable())?;
+        let all: i64 = counts.try_get("all_count").map_err(|_| unavailable())?;
+        let errors: i64 = counts.try_get("errors").map_err(|_| unavailable())?;
+        let processing: i64 = counts.try_get("processing").map_err(|_| unavailable())?;
+        let total = match outcome.as_str() {
+            "" => all,
+            "errors" => errors,
+            "in_progress" => processing,
+            _ => counts.try_get("matched").map_err(|_| unavailable())?,
+        };
+
+        let offset = i64::from(page - 1) * i64::from(page_size);
+        let items = if total == 0 || offset >= total {
+            Vec::new()
+        } else {
+            if outcome == "errors" {
+                base.push_clause(format!("r.admin_outcome IN {ERROR_OUTCOMES}"));
+            } else if !outcome.is_empty() {
+                let p = base.push_text(outcome);
+                base.push_clause(format!("r.admin_outcome={p}"));
+            }
+            let page_where = base.where_sql();
+            let p_limit = base.push_int(i64::from(page_size));
+            let p_offset = base.push_int(offset);
+            let rows_sql = format!(
+                "WITH page AS (
+                    SELECT r.request_id,r.started_at,r.account_id,r.admin_outcome,r.summary_json
+                    FROM request_diagnostics r {page_where}
+                    ORDER BY r.started_at DESC,r.request_id DESC LIMIT {p_limit} OFFSET {p_offset}
+                 )
+                 SELECT p.summary_json,p.admin_outcome AS display_outcome,
+                        COALESCE(d.summary_json,'') AS last_attempt,
+                        COALESCE(a.name,'') AS account_name,COALESCE(a.email,'') AS account_email
+                 FROM page p LEFT JOIN accounts a ON a.id=p.account_id
+                 LEFT JOIN request_diagnostic_attempts d ON d.attempt_id=(
+                     SELECT latest.attempt_id FROM request_diagnostic_attempts latest
+                     WHERE latest.request_id=p.request_id ORDER BY latest.ordinal DESC,latest.attempt_id DESC LIMIT 1)
+                 ORDER BY p.started_at DESC,p.request_id DESC"
+            );
+            let rows = base
+                .bind_all(sqlx::query(&rows_sql))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|_| unavailable())?;
+            rows.iter()
+                .map(|row| {
+                    let mut item: RequestDiagnostic =
+                        decode(row.try_get("summary_json").map_err(|_| unavailable())?)?;
+                    (item.account_name, item.account_email) =
+                        account_display(row, "account_name", "account_email")?;
+                    let attempt: String =
+                        row.try_get("last_attempt").map_err(|_| unavailable())?;
+                    let mut last = if attempt.is_empty() {
+                        None
+                    } else {
+                        Some(Box::new(decode(attempt)?))
+                    };
+                    apply_admin_outcome(row, &mut item, last.as_deref_mut())?;
+                    item.last_attempt = last;
+                    Ok(item)
+                })
+                .collect::<Result<Vec<_>, AppError>>()?
+        };
         Ok(DiagnosticPage {
             items,
             total,
             page,
             page_size,
             counts: DiagnosticCounts {
-                all: counts.try_get("total").map_err(|_| unavailable())?,
-                errors: counts.try_get("errors").map_err(|_| unavailable())?,
-                processing: counts.try_get("processing").map_err(|_| unavailable())?,
+                all,
+                errors,
+                processing,
             },
             health: DiagnosticHealth {
                 dropped_records: self.dropped.load(Ordering::Relaxed),
@@ -586,25 +686,43 @@ impl DiagnosticsStore {
         })
     }
 
-    /// 按内部请求 UUID 获取完整尝试链。
+    /// 读取单个请求及其所有尝试详情，已过保留窗口的非在途记录返回 NotFound。
     /// @param request_id 列表或响应返回的内部请求 UUID。
     /// @return 请求详情；不存在时返回 NotFound。
     pub async fn detail(&self, request_id: &str) -> Result<DiagnosticDetail, AppError> {
-        let projection = admin_projection(&self.pool);
-        // 详情的根与所有尝试沿同一读取快照，避免迟到的收口回执夹在两次查询之间。
-        let rows = sqlx::query(&format!("{projection}
-            SELECT r.summary_json,r.display_outcome,COALESCE(a.name,'') AS account_name,COALESCE(a.email,'') AS account_email,
-                COALESCE(d.summary_json,'') AS attempt_json,COALESCE(da.name,'') AS attempt_name,COALESCE(da.email,'') AS attempt_email
-            FROM admin_diagnostics r LEFT JOIN accounts a ON a.id=r.account_id
-            LEFT JOIN request_diagnostic_attempts d ON d.request_id=r.request_id LEFT JOIN accounts da ON da.id=d.account_id
-            WHERE r.request_id=$1 AND (r.started_at >= $2 OR $3 LIKE '%\"' || r.request_id || '\"%')
-            ORDER BY d.ordinal,d.attempt_id"))
+        let is_active = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(request_id);
+        let rows = if is_active {
+            sqlx::query(
+                "SELECT r.summary_json,r.admin_outcome AS display_outcome,COALESCE(a.name,'') AS account_name,COALESCE(a.email,'') AS account_email,
+                        COALESCE(d.summary_json,'') AS attempt_json,COALESCE(da.name,'') AS attempt_name,COALESCE(da.email,'') AS attempt_email
+                 FROM request_diagnostics r LEFT JOIN accounts a ON a.id=r.account_id
+                 LEFT JOIN request_diagnostic_attempts d ON d.request_id=r.request_id LEFT JOIN accounts da ON da.id=d.account_id
+                 WHERE r.request_id=$1
+                 ORDER BY d.ordinal,d.attempt_id",
+            )
             .bind(request_id)
-            .bind(retention_cutoff(Utc::now()))
-            .bind(active_json(&self.active))
             .fetch_all(&self.pool)
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(|_| unavailable())?
+        } else {
+            sqlx::query(
+                "SELECT r.summary_json,r.admin_outcome AS display_outcome,COALESCE(a.name,'') AS account_name,COALESCE(a.email,'') AS account_email,
+                        COALESCE(d.summary_json,'') AS attempt_json,COALESCE(da.name,'') AS attempt_name,COALESCE(da.email,'') AS attempt_email
+                 FROM request_diagnostics r LEFT JOIN accounts a ON a.id=r.account_id
+                 LEFT JOIN request_diagnostic_attempts d ON d.request_id=r.request_id LEFT JOIN accounts da ON da.id=d.account_id
+                 WHERE r.request_id=$1 AND r.started_at >= $2
+                 ORDER BY d.ordinal,d.attempt_id",
+            )
+            .bind(request_id)
+            .bind(retention_cutoff(Utc::now()))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|_| unavailable())?
+        };
         let row = rows.first().ok_or(AppError::NotFound)?;
         let mut request: RequestDiagnostic =
             decode(row.try_get("summary_json").map_err(|_| unavailable())?)?;
@@ -758,6 +876,15 @@ async fn update_attempt_fact(
             }
             sqlx::query("UPDATE request_diagnostic_attempts SET summary_json=$1 WHERE attempt_id=$2 AND account_id=$3")
                     .bind(raw).bind(attempt_id).bind(account_id).execute(&mut *tx).await?;
+            if attempt.outcome == "incomplete"
+                && attempt
+                    .context
+                    .as_ref()
+                    .and_then(|c| c.platform.as_deref())
+                    == Some("antigravity")
+            {
+                sync_admin_outcome(&mut tx, &attempt.request_id).await?;
+            }
         }
     }
     tx.commit().await
@@ -782,13 +909,14 @@ async fn write_event(pool: &AnyPool, event: &DiagnosticEvent) -> Result<(), sqlx
     }
     let mut tx = pool.begin().await?;
     // 迟到的尝试不能把已经终结的请求重新写成进行中。
-    sqlx::query("INSERT INTO request_diagnostics(request_id,started_at,finished_at,response_request_id,outcome,summary_json,account_id,platform,entry_protocol,requested_model)
-        VALUES($1,$2,NULLIF($3,''),NULLIF($4,''),$5,$6,NULLIF($7,0),NULLIF($8,''),NULLIF($9,''),NULLIF($10,'')) ON CONFLICT(request_id) DO UPDATE SET
+    sqlx::query("INSERT INTO request_diagnostics(request_id,started_at,finished_at,response_request_id,outcome,admin_outcome,summary_json,account_id,platform,entry_protocol,requested_model)
+        VALUES($1,$2,NULLIF($3,''),NULLIF($4,''),$5,$5,$6,NULLIF($7,0),NULLIF($8,''),NULLIF($9,''),NULLIF($10,'')) ON CONFLICT(request_id) DO UPDATE SET
         finished_at=COALESCE(excluded.finished_at,request_diagnostics.finished_at),
         response_request_id=COALESCE(excluded.response_request_id,request_diagnostics.response_request_id),
         account_id=COALESCE(excluded.account_id,request_diagnostics.account_id),
         platform=COALESCE(request_diagnostics.platform,excluded.platform),entry_protocol=COALESCE(request_diagnostics.entry_protocol,excluded.entry_protocol),requested_model=COALESCE(request_diagnostics.requested_model,excluded.requested_model),
         outcome=CASE WHEN excluded.finished_at IS NOT NULL THEN excluded.outcome ELSE request_diagnostics.outcome END,
+        admin_outcome=CASE WHEN excluded.finished_at IS NOT NULL THEN excluded.admin_outcome ELSE request_diagnostics.admin_outcome END,
         summary_json=CASE WHEN excluded.finished_at IS NOT NULL OR request_diagnostics.finished_at IS NULL THEN excluded.summary_json ELSE request_diagnostics.summary_json END")
         // SQLx Any 的空值使用 i32 编码；绑定类型固定，再用 NULLIF 还原未知值，避免 PG 缓存参数类型漂移。
         .bind(&request.request_id).bind(&request.started_at).bind(request.finished_at.as_deref().unwrap_or_default()).bind(request.response_request_id.as_deref().unwrap_or_default())
@@ -810,7 +938,64 @@ async fn write_event(pool: &AnyPool, event: &DiagnosticEvent) -> Result<(), sqlx
             .bind(attempt.context.as_ref().and_then(|c|c.submitted_model.as_deref()).unwrap_or_default())
             .execute(&mut *tx).await?;
     }
+    if request.outcome == "incomplete"
+        || event
+            .attempt
+            .as_ref()
+            .is_some_and(|attempt| attempt.outcome == "incomplete")
+    {
+        sync_admin_outcome(&mut tx, &request.request_id).await?;
+    }
     tx.commit().await
+}
+
+async fn sync_admin_outcome(
+    connection: &mut sqlx::AnyConnection,
+    request_id: &str,
+) -> Result<(), sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT r.outcome,COALESCE(r.platform,'') AS platform,COALESCE(r.finished_at,'') AS finished_at,
+                r.summary_json,r.admin_outcome,
+                COALESCE(d.ordinal,0) AS last_ordinal,COALESCE(d.finished_at,'') AS last_finished_at,
+                COALESCE(d.summary_json,'') AS last_attempt
+         FROM request_diagnostics r LEFT JOIN request_diagnostic_attempts d ON d.attempt_id=(
+             SELECT latest.attempt_id FROM request_diagnostic_attempts latest
+             WHERE latest.request_id=r.request_id ORDER BY latest.ordinal DESC,latest.attempt_id DESC LIMIT 1)
+         WHERE r.request_id=$1",
+    )
+    .bind(request_id)
+    .fetch_optional(&mut *connection)
+    .await?;
+    let Some(row) = row else {
+        return Ok(());
+    };
+    let outcome: String = row.try_get("outcome")?;
+    let platform: String = row.try_get("platform")?;
+    let finished_at: String = row.try_get("finished_at")?;
+    let root_json: String = row.try_get("summary_json")?;
+    let current: String = row.try_get("admin_outcome")?;
+    let last_ordinal: i64 = row.try_get("last_ordinal")?;
+    let last_finished_at: String = row.try_get("last_finished_at")?;
+    let last_attempt: String = row.try_get("last_attempt")?;
+    let resolved = resolve_admin_outcome(
+        &outcome,
+        (!platform.is_empty()).then_some(platform.as_str()),
+        (!finished_at.is_empty()).then_some(finished_at.as_str()),
+        &root_json,
+        (!last_attempt.is_empty()).then_some((
+            last_ordinal,
+            (!last_finished_at.is_empty()).then_some(last_finished_at.as_str()),
+            last_attempt.as_str(),
+        )),
+    );
+    if resolved != current {
+        sqlx::query("UPDATE request_diagnostics SET admin_outcome=$1 WHERE request_id=$2")
+            .bind(resolved)
+            .bind(request_id)
+            .execute(&mut *connection)
+            .await?;
+    }
+    Ok(())
 }
 
 fn retention_cutoff(now: DateTime<Utc>) -> String {
@@ -829,10 +1014,40 @@ fn usage_count(row: &AnyRow, key: &str) -> Result<Option<u64>, AppError> {
         .map_err(|_| AppError::Internal("反重力用量统计数值超出范围".into()))
 }
 
-fn active_json(active: &Mutex<HashSet<String>>) -> String {
-    // 请求 ID 为内部标准 UUID；JSON 引号分隔成员，SQL 参数保持固定字符串类型。
-    serde_json::to_string(&*active.lock().unwrap_or_else(|error| error.into_inner()))
-        .unwrap_or_default()
+fn active_ids(active: &Mutex<HashSet<String>>) -> Vec<String> {
+    active
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .cloned()
+        .collect()
+}
+
+async fn expired_active_ids(
+    pool: &AnyPool,
+    cutoff: &str,
+    active: &Mutex<HashSet<String>>,
+) -> Result<Vec<String>, sqlx::Error> {
+    let ids = active_ids(active);
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut expired = Vec::new();
+    for chunk in ids.chunks(500) {
+        let placeholders = (2..=chunk.len() + 1)
+            .map(|index| format!("${index}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT request_id FROM request_diagnostics WHERE started_at < $1 AND request_id IN ({placeholders})"
+        );
+        let mut query = sqlx::query_scalar::<_, String>(&sql).bind(cutoff);
+        for id in chunk {
+            query = query.bind(id);
+        }
+        expired.extend(query.fetch_all(pool).await?);
+    }
+    Ok(expired)
 }
 
 async fn prune(
@@ -841,15 +1056,39 @@ async fn prune(
     active: &Mutex<HashSet<String>>,
 ) -> Result<(), sqlx::Error> {
     let cutoff = retention_cutoff(now);
-    let active = active_json(active);
+    let protected = expired_active_ids(pool, &cutoff, active).await?;
     let mut tx = pool.begin().await?;
-    sqlx::query("DELETE FROM request_diagnostic_attempts WHERE request_id IN (SELECT request_id FROM request_diagnostics WHERE started_at < $1 AND $2 NOT LIKE '%\"' || request_id || '\"%')")
-        .bind(&cutoff).bind(&active).execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM request_diagnostics WHERE started_at < $1 AND $2 NOT LIKE '%\"' || request_id || '\"%'")
-        .bind(cutoff)
-        .bind(active)
-        .execute(&mut *tx)
-        .await?;
+    if protected.is_empty() {
+        sqlx::query("DELETE FROM request_diagnostic_attempts WHERE request_id IN (SELECT request_id FROM request_diagnostics WHERE started_at < $1)")
+            .bind(&cutoff)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM request_diagnostics WHERE started_at < $1")
+            .bind(&cutoff)
+            .execute(&mut *tx)
+            .await?;
+    } else {
+        let placeholders = (2..=protected.len() + 1)
+            .map(|index| format!("${index}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let attempts_sql = format!(
+            "DELETE FROM request_diagnostic_attempts WHERE request_id IN (SELECT request_id FROM request_diagnostics WHERE started_at < $1 AND request_id NOT IN ({placeholders}))"
+        );
+        let mut q1 = sqlx::query(&attempts_sql).bind(&cutoff);
+        for id in &protected {
+            q1 = q1.bind(id);
+        }
+        q1.execute(&mut *tx).await?;
+        let roots_sql = format!(
+            "DELETE FROM request_diagnostics WHERE started_at < $1 AND request_id NOT IN ({placeholders})"
+        );
+        let mut q2 = sqlx::query(&roots_sql).bind(&cutoff);
+        for id in &protected {
+            q2 = q2.bind(id);
+        }
+        q2.execute(&mut *tx).await?;
+    }
     tx.commit().await
 }
 
@@ -1843,5 +2082,78 @@ mod tests {
         store.flush().await.unwrap();
         assert!(store.failures.load(Ordering::Relaxed) > 0);
         assert!(store.list(DiagnosticQuery::default()).await.is_err());
+    }
+
+    /// 异步补写 control_state 后，父表 admin_outcome 同步更新且保留原始 summary_json。
+    #[tokio::test]
+    async fn control_state_update_materializes_admin_outcome() {
+        sqlx::any::install_default_drivers();
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        migrate(&pool, "sqlite").await.unwrap();
+        let store = DiagnosticsStore::new(pool.clone());
+        let now = Utc::now();
+        let mut root = request(now);
+        root.account_id = Some(27);
+        root.outcome = "incomplete".into();
+        root.error_stage = Some("native_control".into());
+        root.context = Some(DiagnosticContext {
+            platform: Some("antigravity".into()),
+            ..Default::default()
+        });
+        let mut att = attempt(&root);
+        att.account_id = 27;
+        att.outcome = "incomplete".into();
+        att.error_stage = Some("native_control".into());
+        att.stop_reason = None;
+        att.partial = true;
+        att.first_output_ms = Some(120);
+        att.context = Some(DiagnosticContext {
+            platform: Some("antigravity".into()),
+            kernel: Some("agy_tui".into()),
+            agy_protocol_version: Some(2),
+            ..Default::default()
+        });
+        store.submit(DiagnosticEvent {
+            request: root.clone(),
+            attempt: Some(att.clone()),
+        });
+        store.flush().await.unwrap();
+
+        let before = store.list(DiagnosticQuery::default()).await.unwrap();
+        assert_eq!(before.counts.all, 1);
+        assert_eq!(before.counts.errors, 1);
+        assert_eq!(before.items[0].outcome, "incomplete");
+
+        let observed = now.to_rfc3339_opts(SecondsFormat::Millis, true);
+        store.control_state(&att.attempt_id, 27, "completed", &observed, true);
+        store.flush().await.unwrap();
+
+        let after = store
+            .list(DiagnosticQuery {
+                outcome: Some("completed".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(after.total, 1);
+        assert_eq!(after.counts.all, 1);
+        assert_eq!(after.counts.errors, 0);
+        assert_eq!(after.items[0].outcome, "completed");
+        assert_eq!(
+            after.items[0].last_attempt.as_ref().unwrap().outcome,
+            "completed"
+        );
+        let raw_root: String = sqlx::query_scalar(
+            "SELECT summary_json FROM request_diagnostics WHERE request_id=$1",
+        )
+        .bind(&root.request_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(raw_root, serde_json::to_string(&root).unwrap());
     }
 }

@@ -23,6 +23,7 @@ pub mod prime_log_store;
 pub mod proxy_schema;
 pub mod proxy_store;
 pub mod redis;
+pub(crate) mod request_diagnostics_admin_outcome_schema;
 pub mod request_records_schema;
 pub mod scheduling_store;
 pub mod settings_store;
