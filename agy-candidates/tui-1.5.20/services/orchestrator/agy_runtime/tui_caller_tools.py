@@ -463,10 +463,15 @@ class CallerTools:
             text = (response['content'] if set(response) <= {'content', 'is_error'} and isinstance(response.get('content'), str)
                     else json.dumps(response, ensure_ascii=False, separators=(',', ':')))
             reply = {'content': [{'type': 'text', 'text': text}], 'structuredContent': response, 'isError': is_error}
+            prefix = []
+            if 'system_reminder' in result:
+                # 远程压缩发生在工具循环中途时，把补注的系统提醒前置，避免被过长工具输出裁剪。
+                prefix.append({'type': 'text', 'text': result['system_reminder']})
             if 'user_followup' in result:
                 # 原厂会裁剪过长的 MCP 回包。把注明来源的追加文字放在正文前部，并只交付一份原工具数据。
-                note = {'type': 'text', 'text': '[工具结果之后的用户消息]\n' + result['user_followup']}
-                reply['content'].insert(0, note)
+                prefix.append({'type': 'text', 'text': '[工具结果之后的用户消息]\n' + result['user_followup']})
+            if prefix:
+                reply['content'][:0] = prefix
                 del reply['structuredContent']
             publish(self.folder / ('reply-' + path.name[5:]), reply)
             self.handled.add(path)

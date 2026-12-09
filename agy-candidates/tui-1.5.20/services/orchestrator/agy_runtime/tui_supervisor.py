@@ -1330,8 +1330,14 @@ class TuiSupervisor:
                 options['diagnostic'] = diagnostic
             agent_system = value.pop('agent_system')
             agent_options = {'system': agent_system} if value['policy_report'] is not None else {}
+            has_lazy_hint = bool(
+                not agent_system.strip() and value['tool_definitions']
+                and tui_caller_tools.has_lazy_tools(value['tool_definitions']))
             del agent_system
-            value.pop('reminder', None)
+            reminder_text = value.pop('reminder', None)
+            tool_reminder = reminder_text if value['tool_definitions'] else None
+            del reminder_text
+            tool_system_reminder = getattr(module, 'TOOL_SYSTEM_REMINDER', False) is True
             if keep_actor:
                 if actor is None:
                     if native_history is not None:
@@ -1363,6 +1369,27 @@ class TuiSupervisor:
                     value['model'], prompt, until, cancelled, ready, **agent_options, **options,
                     **({'compact': compact} if compact else {}), **self._relay_options(module))
             current_images.clear()
+            reminder_step = None
+            if value['applied_reminder']:
+                reminder_step = (answer.get('user_step', answer['step']) if value.get('reminder_injected')
+                                 else None if imported else prior.get('reminder_step'))
+            if value.get('lazy_hint_injected'):
+                lazy_hint_step = answer.get('user_step', answer['step'])
+            elif not imported and type(prior.get('lazy_hint_step')) is int:
+                lazy_hint_step = prior['lazy_hint_step']
+            else:
+                lazy_hint_step = None
+            latest_checkpoint_step = None if imported else prior.get('checkpoint_step')
+            if type(latest_checkpoint_step) is not int:
+                latest_checkpoint_step = None
+
+            def observe_checkpoint(step_answer):
+                nonlocal latest_checkpoint_step
+                compacted = step_answer.get('checkpoint_step')
+                if type(compacted) is int and (latest_checkpoint_step is None or compacted > latest_checkpoint_step):
+                    latest_checkpoint_step = compacted
+
+            observe_checkpoint(answer)
             while answer.get('calls'):
                 stops = current['generation_config'].get('stopSequences', [])
                 stopped_text = ''.join(projected) + answer['text'] if stops else ''
@@ -1372,9 +1399,35 @@ class TuiSupervisor:
                     actor = None
                     break
                 del stopped_text
+                call_step = answer['step']
+                reinject_reminder = bool(
+                    tool_system_reminder and tool_reminder and value['applied_reminder']
+                    and type(latest_checkpoint_step) is int
+                    and (type(reminder_step) is not int or latest_checkpoint_step > reminder_step))
+                reinject_lazy = bool(
+                    tool_system_reminder and has_lazy_hint and type(latest_checkpoint_step) is int
+                    and (type(lazy_hint_step) is not int or latest_checkpoint_step > lazy_hint_step))
                 waiting_tools = True
                 current, until, results, diagnostic = follow(answer, actor)
                 waiting_tools = False
+                if results and (reinject_reminder or reinject_lazy):
+                    blocks = []
+                    if reinject_reminder:
+                        blocks.append(tool_reminder)
+                    if reinject_lazy:
+                        blocks.append(f'<system-reminder>\n{interactive.LAZY_TOOL_HINT.strip()}\n</system-reminder>')
+                    # 工具循环中途触发原厂远程压缩时，借紧随其后的工具回包补注一次，
+                    # 避免剩余工具步缺失提醒，同时不改写公开历史与前缀缓存。
+                    results = [*results[:-1], {**results[-1], 'system_reminder': '\n\n'.join(blocks)}]
+
+                def delivered_with_reminders():
+                    nonlocal reminder_step, lazy_hint_step
+                    delivered()
+                    if reinject_reminder:
+                        reminder_step = max(call_step, latest_checkpoint_step)
+                    if reinject_lazy:
+                        lazy_hint_step = max(call_step, latest_checkpoint_step)
+
                 try:
                     stage_input(current)
                     current.pop('agent_system', None)
@@ -1384,8 +1437,9 @@ class TuiSupervisor:
                         options['diagnostic'] = diagnostic
                     answer = actor.resume_tools(results, until, cancelled,
                                                 project=project if current['tui_projection'] else None,
-                                                on_delivered=delivered, **options)
+                                                on_delivered=delivered_with_reminders, **options)
                     del results
+                    observe_checkpoint(answer)
                 except Exception:
                     retire('cancelled' if cancelled.is_set() else 'error')
                     raise
@@ -1415,20 +1469,12 @@ class TuiSupervisor:
                                                 or current is not value or value['applied_reminder'] or mcp_upgrade
                                                 or value.get('lazy_hint_injected')
                                                 or ready and ready.get('structured_history')), history_key=public['key'])
-                    if value['applied_reminder']:
-                        reminder_step = (answer.get('user_step', answer['step']) if value.get('reminder_injected')
-                                         else previous.get('reminder_step'))
-                        if type(reminder_step) is int:
-                            checkpoint['reminder_step'] = reminder_step
-                    if value.get('lazy_hint_injected'):
-                        checkpoint['lazy_hint_step'] = answer.get('user_step', answer['step'])
-                    elif not imported and type(prior.get('lazy_hint_step')) is int:
-                        checkpoint['lazy_hint_step'] = prior['lazy_hint_step']
-                    checkpoint_step = answer.get('checkpoint_step')
-                    if checkpoint_step is None and not imported:
-                        checkpoint_step = (previous or {}).get('checkpoint_step')
-                    if type(checkpoint_step) is int:
-                        checkpoint['checkpoint_step'] = checkpoint_step
+                    if value['applied_reminder'] and type(reminder_step) is int:
+                        checkpoint['reminder_step'] = reminder_step
+                    if type(lazy_hint_step) is int:
+                        checkpoint['lazy_hint_step'] = lazy_hint_step
+                    if type(latest_checkpoint_step) is int:
+                        checkpoint['checkpoint_step'] = latest_checkpoint_step
                     capability = value['previous_inherit_mcp'] if ready else None
                     if capability is None:
                         capability = getattr(actor, 'inherit_mcp', None)

@@ -40,6 +40,7 @@ SOURCE_BYTES = 281662176
 TEXT_PROJECTION = True
 TOOL_PROJECTION = True
 TOOL_TEXT_FOLLOWUP = True
+TOOL_SYSTEM_REMINDER = True
 EMPTY_SUGGESTION = True
 EMPTY_MODEL_OUTPUT_ERROR = ('model output error: model output must contain either output text or tool calls, '
                             'these cannot both be empty, please try again')

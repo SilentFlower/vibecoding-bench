@@ -2052,6 +2052,278 @@ with tempfile.TemporaryDirectory() as folder:
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
                         str(artifact.REPO / 'services/orchestrator')], check=True)
 
+    def test_tui_mid_tool_loop_compaction_reinjects_once_via_tool_reply(self) -> None:
+        """核对工具循环中途触发远程压缩时经下一笔 MCP 回包补注一次、不重复注且非空系统词不重注惰性指引。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+from select import select
+import sqlite3
+from subprocess import PIPE, Popen
+import sys
+import tempfile
+from threading import Event
+import time
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive, system_prompt
+from agy_runtime import tui_supervisor as supervisor
+from agy_runtime.progress_prompt import PROGRESS_INSTRUCTION
+from agy_runtime.subagent_prompt import SUBAGENT_INSTRUCTION
+from agy_runtime.tui_caller_stdio import __file__ as stdio_script
+from agy_runtime.tui_caller_tools import CallerTools, MCP_PREFIX
+
+# 1. 核对 CallerTools.deliver() 对 system_reminder（单用及与 user_followup 同用）的前插交付格式。
+def field(tag, value):
+    size = len(value)
+    length = bytearray()
+    while size >= 128:
+        length.append(size & 127 | 128)
+        size >>= 7
+    return tag + length + bytes([size]) + value
+
+def raw_call(identity, name, arguments):
+    return (field(b'\x0a', identity.encode()) + field(b'\x12', name.encode())
+            + field(b'\x1a', json.dumps(arguments, ensure_ascii=False).encode()))
+
+with tempfile.TemporaryDirectory() as box:
+    home = Path(box)
+    caller = CallerTools(home, [{'name': 'Read', 'description': '读文件',
+        'inputSchema': {'type': 'object', 'properties': {'file_path': {'type': 'string'}}}}])
+    try:
+        session, trajectory = str(uuid4()), str(uuid4())
+        database = home / '.gemini/antigravity-cli/conversations' / (session + '.db')
+        database.parent.mkdir(parents=True)
+        full_name = MCP_PREFIX + 'Read'
+        c1 = raw_call('rem-1', full_name, {'file_path': '/1'})
+        c2 = raw_call('rem-2', full_name, {'file_path': '/2'})
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_format INTEGER,'
+                'status INTEGER, metadata BLOB, step_payload BLOB); CREATE TABLE trajectory_meta(cascade_id TEXT, trajectory_id TEXT);')
+            db.execute('INSERT INTO trajectory_meta VALUES (?, ?)', (session, trajectory))
+            db.execute('INSERT INTO steps VALUES (0, 15, 0, 3, NULL, ?)',
+                       (field(b'\xa2\x01', field(b'\x3a', c1) + field(b'\x3a', c2)),))
+            db.execute('INSERT INTO steps VALUES (2, 132, 0, 3, ?, NULL)', (field(b'\x22', c1),))
+            db.execute('INSERT INTO steps VALUES (4, 132, 0, 3, ?, NULL)', (field(b'\x22', c2),))
+            db.commit()
+        with Popen([sys.executable, '-I', '-B', stdio_script, str(caller.folder)], stdin=PIPE, stdout=PIPE) as process:
+            try:
+                for req_id, path_arg, step_no in ((1, '/1', 2), (2, '/2', 4)):
+                    packet = {'jsonrpc': '2.0', 'id': req_id, 'method': 'tools/call', 'params': {
+                        'name': 'Read', 'arguments': {'file_path': path_arg},
+                        '_meta': {'antigravity.google/conversation_id': session,
+                                  'antigravity.google/root_conversation_id': session,
+                                  'progressToken': f'{trajectory}:{step_no}'}}}
+                    process.stdin.write((json.dumps(packet) + '\n').encode())
+                process.stdin.flush()
+                until = time.monotonic() + 3
+                while len(list(caller.folder.glob('call-*'))) < 2:
+                    assert time.monotonic() < until
+                    time.sleep(.01)
+                observed = caller.observe(home, {'session': session, 'step': 0, 'native_calls': [
+                    {'name': full_name, 'args': {'file_path': '/1'}},
+                    {'name': full_name, 'args': {'file_path': '/2'}}]})
+                assert observed == [
+                    {'id': 'rem-1', 'name': 'Read', 'args': {'file_path': '/1'}},
+                    {'id': 'rem-2', 'name': 'Read', 'args': {'file_path': '/2'}},
+                ]
+                caller.accept([
+                    {'id': 'rem-1', 'name': 'Read', 'response': {'content': '结果一'}, 'system_reminder': '<system-reminder>\n提醒一\n</system-reminder>'},
+                    {'id': 'rem-2', 'name': 'Read', 'response': {'content': '结果二'},
+                     'system_reminder': '<system-reminder>\n提醒二\n</system-reminder>', 'user_followup': '追加问题'},
+                ])
+                while not caller.deliver():
+                    assert time.monotonic() < until
+                    time.sleep(.01)
+                assert select([process.stdout], [], [], 2)[0]
+                replies = {item['id']: item['result'] for item in (json.loads(process.stdout.readline()) for _ in range(2))}
+                assert replies[1] == {'content': [
+                    {'type': 'text', 'text': '<system-reminder>\n提醒一\n</system-reminder>'},
+                    {'type': 'text', 'text': '结果一'},
+                ], 'isError': False}
+                assert replies[2] == {'content': [
+                    {'type': 'text', 'text': '<system-reminder>\n提醒二\n</system-reminder>'},
+                    {'type': 'text', 'text': '[工具结果之后的用户消息]\n追加问题'},
+                    {'type': 'text', 'text': '结果二'},
+                ], 'isError': False}
+            finally:
+                process.terminate()
+    finally:
+        caller.close()
+
+# 2. 核对 TuiSupervisor 工具循环中途发生一次或两次远程压缩时的补注、不重复注及非空系统词边界。
+system_prompt.RULE_FILE = Path(sys.argv[2]) / 'agy_runtime/resources/system-prompt-homoglyph-v1.json'
+policy = {**system_prompt.default_policy(), 'progress_prompt': 'user_reminder', 'subagent_prompt': 'user_reminder'}
+short_reminder = f'<system-reminder>\n{PROGRESS_INSTRUCTION}\n\n{SUBAGENT_INSTRUCTION}\n</system-reminder>'
+lazy_hint = f'<system-reminder>\n{interactive.LAZY_TOOL_HINT.strip()}\n</system-reminder>'
+lazy_tools = [{'functionDeclarations': [
+    {'name': 'Lookup', 'parametersJsonSchema': {'type': 'object'}},
+    {'name': 'LazyLookup', 'parametersJsonSchema': {'type': 'object', 'description': '字' * 18000}},
+]}]
+sent_prompts, delivered_batches, events = [], [], []
+tool_waiting = Event()
+
+def row(text, role='user'):
+    return {'role': role, 'parts': [{'text': text}]}
+
+def capture(event):
+    events.append(event)
+    if event.get('event', {}).get('native_tool_pending'):
+        tool_waiting.set()
+
+def make_call(n):
+    return {'id': f'call-{n}', 'name': 'Lookup', 'args': {'n': n}}
+
+def conversation(image, folder, snapshot, proxy, model, previous, *, native_history=None, tools=None, **options):
+    actor = Mock(tools=tools or [], inherit_mcp=bool(tools), compact='')
+    actor.alive.return_value = True
+    session, worker = previous['session'] if previous else str(uuid4()), str(uuid4())
+    step = previous['step'] if previous else -1
+    user_step = None
+    checkpoint_step = None
+    call_seq = 0
+    resume_count = 0
+
+    def reply(text, **fields):
+        extra = {'checkpoint_step': checkpoint_step} if checkpoint_step is not None else {}
+        return {'session': session, 'worker_id': worker, 'step': step, 'user_step': user_step,
+                'text': text, 'usage': {}, **extra, **fields}
+
+    def ask(prompt, until, cancelled, *, before_write, **options):
+        nonlocal step, user_step, call_seq, resume_count
+        before_write()
+        sent_prompts.append(prompt)
+        user_step, step = step + 1, step + 2
+        resume_count = 0
+        if prompt.startswith('长工具链'):
+            call_seq += 1
+            return reply('首步工具', calls=[make_call(call_seq)])
+        return reply('直接回复')
+
+    def resume_tools(results, until, cancelled, *, on_delivered, **options):
+        nonlocal step, checkpoint_step, call_seq, resume_count
+        delivered_batches.append([dict(item) for item in results])
+        on_delivered()
+        resume_count += 1
+        step += 2
+        if resume_count == 1:
+            # 第一次工具回填后触发原厂远程压缩，随后模型继续调第 2 个工具。
+            checkpoint_step = step - 1
+            call_seq += 1
+            return reply('压缩后第二步工具', calls=[make_call(call_seq)])
+        if resume_count == 2:
+            # 第二次工具回填后不再压缩，继续调第 3 个工具，验证不会重复补注。
+            call_seq += 1
+            return reply('第三步工具', calls=[make_call(call_seq)])
+        if resume_count == 3:
+            # 第三次工具回填后触发第二次远程压缩，继续调第 4 个工具，验证会再次补注一次。
+            checkpoint_step = step - 1
+            call_seq += 1
+            return reply('二次压缩后第四步工具', calls=[make_call(call_seq)])
+        return reply('工具链结束')
+
+    actor.ask.side_effect = ask
+    actor.resume_tools.side_effect = resume_tools
+    return actor
+
+with tempfile.TemporaryDirectory() as folder:
+    root = Path(folder)
+    binding = {'account_id': 14, 'environment_id': '1' * 32, 'environment_generation': 68}
+    now = time.time_ns() // 1_000_000
+    config = {**binding, 'source_sha256': interactive.SOURCE_SHA, 'memory_mib': 0, 'proxy_url': '',
+              'work_root': str(root / 'work'), 'session_root': str(root / 'sessions'),
+              'binary_path': str(root / 'synthetic-image'), 'max_workers': 2}
+    with (patch.object(supervisor, 'cgroup_memory', return_value={'max_bytes': 'unlimited'}),
+          patch.object(supervisor, 'ImagePool'), patch.object(supervisor, 'Output') as output,
+          patch.object(interactive, 'Conversation', side_effect=conversation)):
+        output.return_value.emit.side_effect = capture
+        owner = supervisor.TuiSupervisor(config)
+        owner.pool.acquire.side_effect = lambda: os.open(os.devnull, os.O_RDONLY)
+
+        def submit(contents, scope, *, system_policy=policy, client_system=None, use_native_defaults=True, **extra):
+            request_id = str(uuid4())
+            body = {'contents': contents, 'tools': lazy_tools}
+            if client_system is not None:
+                body['systemInstruction'] = {'parts': [{'text': client_system}]}
+            placement = {'use_native_defaults': True} if use_native_defaults else {}
+            owner.submit({'type': 'submit', 'schema_version': 1, **binding, 'request_id': request_id,
+                          'client_session': scope, 'messages_history': True, 'api_token_id': 3,
+                          'credential_snapshot': {'account_id': 14, 'credential_generation': 1,
+                              'access_token': 'synthetic-token', 'expires_at': now + 60000,
+                              'email': 'synthetic@example.invalid'},
+                          'model': 'gemini-3.8-flash-low', 'native_model': 'MODEL_GEMINI_3_8_FLASH',
+                          'deadline_unix_ms': now + 12000, 'body': body,
+                          'system_prompt_policy': {**system_policy, **placement}, **extra})
+            return request_id
+
+        def settle(request_id):
+            with owner.condition:
+                assert owner.condition.wait_for(lambda: request_id in owner.finished, timeout=5)
+                receipts = [item for item in events if item.get('request_id') == request_id]
+                assert receipts[-1].get('status') == 'completed', receipts
+                return supervisor.read_private(owner.sessions / next(reversed(owner.idle)) / 'session.json')
+
+        def run_tool_chain(scope, *, system_policy=policy, client_system=None, use_native_defaults=True):
+            delivered_batches.clear()
+            contents = [row('长工具链')]
+            tool_waiting.clear()
+            waiting = submit(contents, scope, system_policy=system_policy, client_system=client_system,
+                             use_native_defaults=use_native_defaults)
+            texts = ('首步工具', '压缩后第二步工具', '第三步工具', '二次压缩后第四步工具')
+            for idx in range(1, 5):
+                assert tool_waiting.wait(5), f'第 {idx} 步工具未进入等待'
+                tool_waiting.clear()
+                call = make_call(idx)
+                contents = [*contents,
+                            {'role': 'model', 'parts': [{'text': texts[idx - 1]}, {'functionCall': call}]},
+                            {'role': 'user', 'parts': [{'functionResponse': {'name': call['name'], 'id': call['id'],
+                                                                             'response': {'result': f'r{idx}'}}}]}]
+                owner.finish_tools({'request_id': str(uuid4()), 'previous_request_id': waiting, 'api_token_id': 3,
+                                    'body': {'contents': contents, 'tools': lazy_tools}}, Event())
+                waiting = submit(contents, scope, system_policy=system_policy, client_system=client_system,
+                                 use_native_defaults=use_native_defaults,
+                                 previous_tool_attempt=waiting, previous_tool_revision=owner.revision)
+            state = settle(waiting)
+            return [*contents, row('工具链结束', 'model')], state
+
+        try:
+            # 场景 A：空 Agent 系统词（use_native_defaults）+ 进度/子代理提醒 + 惰性工具。
+            scope_a = 'a' * 64
+            prefix, state = run_tool_chain(scope_a)
+            assert len(delivered_batches) == 4
+            assert 'system_reminder' not in delivered_batches[0][-1]
+            assert delivered_batches[1][-1]['system_reminder'] == short_reminder + '\n\n' + lazy_hint
+            assert 'system_reminder' not in delivered_batches[2][-1]
+            assert delivered_batches[3][-1]['system_reminder'] == short_reminder + '\n\n' + lazy_hint
+            assert state['reminder_step'] > state['checkpoint_step']
+            assert state['lazy_hint_step'] > state['checkpoint_step']
+            # 下一条新用户消息不应重复补注。
+            before = len(sent_prompts)
+            req = submit([*prefix, row('压缩后常规追问')], scope_a)
+            settle(req)
+            assert len(sent_prompts) == before + 1 and sent_prompts[-1] == '压缩后常规追问'
+
+            # 场景 B：保留客户端系统词（非空 Agent 正文）时，惰性指引已在系统词中，工具回包只补注账号提醒。
+            scope_b = 'b' * 64
+            _, state_b = run_tool_chain(scope_b, client_system='保留的客户端系统词', use_native_defaults=False)
+            assert len(delivered_batches) == 4
+            assert 'system_reminder' not in delivered_batches[0][-1]
+            assert delivered_batches[1][-1]['system_reminder'] == short_reminder
+            assert 'system_reminder' not in delivered_batches[2][-1]
+            assert delivered_batches[3][-1]['system_reminder'] == short_reminder
+            assert state_b['reminder_step'] > state_b['checkpoint_step']
+            assert 'lazy_hint_step' not in state_b
+        finally:
+            owner.close()
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
+                        str(artifact.REPO / 'services/orchestrator')], check=True)
+
     def test_tui_auto_compact_override_starts_process_and_restarts_idle_session(self) -> None:
         """阈值写入原厂进程环境；改值后下一轮换进程接续，待回填工具批次仍由原进程完成。@return 无。"""
         candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
