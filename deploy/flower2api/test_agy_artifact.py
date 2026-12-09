@@ -1873,6 +1873,10 @@ system_prompt.RULE_FILE = Path(sys.argv[2]) / 'agy_runtime/resources/system-prom
 submitted, exit_process, tool_waiting = Event(), Event(), Event()
 text_waiting, recovery_writing, finish_recovery = Event(), Event(), Event()
 events, actors, delivered, prompts = [], [], [], []
+fetch_calls = [
+    {'id': 'fetch-call', 'name': 'WebFetch', 'args': {'url': 'https://example.invalid/fixture'}},
+    {'id': 'fetch-other-call', 'name': 'Bash', 'args': {'command': 'printf synthetic'}},
+]
 
 def capture(event):
     native = event.get('event', {})
@@ -1944,7 +1948,7 @@ class Actor(supervisor.interactive.Conversation):
             text_waiting.set()
             assert cancelled.wait(3)
             raise InputError('request_cancelled')
-        if prompt == '继续文本轮':
+        if prompt in ('继续文本轮', '主轮仍在生成'):
             recovery_writing.set()
             assert finish_recovery.wait(3)
         if prompt == '原厂失败':
@@ -1959,6 +1963,9 @@ class Actor(supervisor.interactive.Conversation):
             answer['calls'] = [{'id': 'native-call', 'name': 'Agent', 'args': {'prompt': '合成派工'}}]
         if prompt == '普通工具等待':
             answer['calls'] = [{'id': 'bash-call', 'name': 'Bash', 'args': {'command': 'printf synthetic'}}]
+        if prompt == '准备两种资料':
+            self.tool_session = answer['session']
+            answer['calls'] = fetch_calls
         if prompt == '恢复后调用工具':
             answer['calls'] = [{'id': 'recovery-read', 'name': 'Read', 'args': {'file_path': 'synthetic.txt'}}]
         if prompt == '子轮交接':
@@ -1972,6 +1979,9 @@ class Actor(supervisor.interactive.Conversation):
         if results[0]['id'] == 'recovery-read':
             return {'session': str(UUID(int=len(actors))), 'worker_id': str(UUID(int=99)),
                     'step': 2, 'text': '恢复后工具完成', 'usage': {}}
+        if results[0]['id'] == 'fetch-call':
+            return {'session': self.tool_session, 'worker_id': str(UUID(int=99)),
+                    'step': 2, 'text': '并行工具完成', 'usage': {}}
         failure = results[0]['response'].get('result')
         if failure in ('合成进程异常', '合成限流', '合成服务失败'):
             if failure != '合成进程异常':
@@ -2773,6 +2783,101 @@ with tempfile.TemporaryDirectory() as folder:
             assert settle(switched)[-1]['status'] == 'completed'
             assert checkpoint(model_session).read_bytes() == original_model_state
             assert actors[-1].model == 'gemini-3.8-flash-high' and actors[-1].previous is None
+
+            def reject_side(number, contents, expected, **flags):
+                try:
+                    submit(number, contents, **flags)
+                except InputError as error:
+                    assert str(error) == expected
+                else:
+                    raise AssertionError(expected)
+
+            # 多 worker 直接完成侧路，主工具信箱仍由同一个热进程接收回填。
+            fetch_input = [row('准备两种资料')]
+            fetch_tools = [{'functionDeclarations': [{'name': call['name'], 'parametersJsonSchema': {'type': 'object'}}
+                                                    for call in fetch_calls]}]
+            fetch_results = [{'id': call['id'], 'name': call['name'], 'response': {'result': '合成工具结果'}}
+                             for call in fetch_calls]
+            fetch_history = [*fetch_input, {'role': 'model', 'parts': [{'text': '合成回复'},
+                             *[{'functionCall': call} for call in fetch_calls]]},
+                             {'role': 'user', 'parts': [{'functionResponse': result} for result in fetch_results]}]
+            side_input = [row('提炼资料内容')]
+            shared = {'session': 'd1' * 32, 'generation': 3, 'messages_history': True, 'system_prompt_policy': title_policy}
+            owner.config['max_workers'] = 2
+            tool_waiting.clear()
+            main = submit(640, fetch_input, tools=fetch_tools, system='主轮系统提示', **shared)
+            assert tool_waiting.wait(3) and events[-1]['event']['native_tui_tool_parkable'] is False
+            main_actor = actors[-1]
+            state = checkpoint(shared['session'])
+            original = state.read_bytes()
+            reject_side(641, fetch_input, 'agy_tui_session_busy', **shared)
+            reject_side(642, side_input, 'agy_tui_session_busy', **{**shared, 'messages_history': False})
+            reject_side(643, [row('旧问题'), row('旧回复', 'model'), *side_input], 'agy_tui_session_busy', **shared)
+            marker = supervisor.private_dir(state.parent / 'unresolved') / (supervisor._history_key(side_input) + '.json')
+            atomic_json(marker, {'request_id': main})
+            reject_side(644, side_input, 'agy_tui_session_uncertain', **shared)
+            marker.unlink()
+            side = submit(645, side_input, system='侧路系统提示', **shared)
+            with owner.condition:
+                assert owner.condition.wait_for(lambda: side in owner.finished, timeout=3)
+                assert owner.attached == {state.parent.name} and set(owner.jobs) == {main}
+            assert [item['status'] for item in events if item.get('request_id') == side and item['type'] == 'job_finalized'] == ['completed']
+            assert not main_actor.closed and state.read_bytes() == original
+            assert actors[-1].previous is None and actors[-1].system == '侧路系统提示' and actors[-1].closed
+            deliveries_before_fetch = len(delivered)
+            owner.finish_tools({**parked, 'request_id': str(UUID(int=646)), 'previous_request_id': main,
+                                'body': {'contents': fetch_history}}, Event())
+            hot_next = submit(647, fetch_history, tools=fetch_tools, system='主轮系统提示', **shared,
+                              previous_tool_attempt=main, previous_tool_revision=owner.revision)
+            assert settle(hot_next)[-1]['status'] == 'completed'
+            assert delivered[deliveries_before_fetch:] == fetch_results
+            assert owner.idle[state.parent.name].actor is main_actor
+
+            ready = state.read_bytes()
+            for number, model in ((648, 'gemini-3.8-flash-low'), (649, 'gemini-3.8-flash-high')):
+                assert settle(submit(number, side_input, system='侧路系统提示', model=model, **shared))[-1]['status'] == 'completed'
+                assert state.read_bytes() == ready and owner.idle[state.parent.name].actor is main_actor
+                assert actors[-1].system == '侧路系统提示' and actors[-1].closed
+
+            # 主轮读取历史并提交后只保留结构标识；无历史的同类单轮继续互斥。
+            for number, prior in ((650, [row('旧问题'), row('旧回复', 'model')]), (653, [])):
+                flags = {**shared, 'session': f'{number:064x}'}
+                recovery_writing.clear()
+                finish_recovery.clear()
+                main = submit(number, [*prior, row('主轮仍在生成')], **flags)
+                assert recovery_writing.wait(3)
+                if prior:
+                    side = submit(number + 1, side_input, system='侧路系统提示', **flags)
+                    with owner.condition:
+                        assert owner.condition.wait_for(lambda: side in owner.finished, timeout=3)
+                    assert [item['status'] for item in events if item.get('request_id') == side
+                            and item['type'] == 'job_finalized'] == ['completed']
+                else:
+                    reject_side(number + 1, side_input, 'agy_tui_session_busy', **flags)
+                finish_recovery.set()
+                assert settle(main)[-1]['status'] == 'completed'
+
+            # 单 worker 停放并释放进程后，侧路可以使用另一档模型，原结果仍可冷接续。
+            owner.config['max_workers'] = 1
+            for item in owner.idle.values():
+                item.actor.close()
+            owner.idle.clear()
+            shared['session'] = 'd2' * 32
+            tool_waiting.clear()
+            main = submit(655, fetch_input, tools=fetch_tools, system='主轮系统提示', **shared)
+            assert tool_waiting.wait(3) and events[-1]['event']['native_tui_tool_parkable'] is True
+            owner.finish_tools({**parked, 'request_id': str(UUID(int=656)), 'previous_request_id': main}, Event())
+            assert settle(main)[-1]['history_closed']['request_id'] == main
+            state = checkpoint(shared['session'])
+            original = state.read_bytes()
+            assert supervisor.read_private(state)['parked_tool']['calls'] == fetch_calls
+            side = submit(657, side_input, system='侧路系统提示', model='gemini-3.8-flash-high', **shared)
+            assert settle(side)[-1]['status'] == 'completed' and state.read_bytes() == original
+            assert actors[-1].previous is None and actors[-1].system == '侧路系统提示' and actors[-1].closed
+            cold_next = submit(658, fetch_history, tools=fetch_tools, system='主轮系统提示', **shared)
+            assert settle(cold_next)[-1]['status'] == 'completed'
+            assert 'parked_tool' not in supervisor.read_private(state)
+            assert delivered[deliveries_before_fetch:] == fetch_results
         finally:
             exit_process.set()
             finish_recovery.set()

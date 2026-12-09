@@ -1854,7 +1854,8 @@ impl GatewayService {
                 MessagesAuxiliary::Suggestion => Some(WarmupInterceptType::Suggestion),
                 MessagesAuxiliary::None
                 | MessagesAuxiliary::Compaction
-                | MessagesAuxiliary::QuotaProbe => None,
+                | MessagesAuxiliary::QuotaProbe
+                | MessagesAuxiliary::SideQuery => None,
             };
             if token.status == ApiTokenStatus::Active
                 && let Some(kind) = warmup
@@ -7380,6 +7381,16 @@ fn agy_messages_session(
 
     if let Some(auxiliary) = agy_warmup(headers, body) {
         return (session.without_binding(), auxiliary);
+    }
+    let mut classes = headers.get_all("x-claude-code-request-class").iter();
+    if matches!(
+        classes.next().and_then(|value| value.to_str().ok()),
+        Some("auxiliary" | "side_reply")
+    ) && classes.next().is_none()
+        && !headers.contains_key("x-claude-code-agent-id")
+        && !tui_tool_history::has_result(body)
+    {
+        return (session.without_binding(), MessagesAuxiliary::SideQuery);
     }
     if session.original().is_none()
         || runtime_transport::tui_cli_format(headers) != Some("claude_code")
@@ -16898,6 +16909,80 @@ data: {"type":"message_delta","delta":{"safeguard_results":[{"type":"dangerous_t
             assert!(auxiliary == MessagesAuxiliary::None);
             assert_eq!(session.key(), Some(previous_key.as_str()));
         }
+    }
+
+    /// 核对已标明的侧路请求独立执行，工具回填和子代理仍使用自己的会话。@return 无。
+    #[test]
+    fn agy_messages_side_query_class_removes_session_binding() {
+        use serde_json::Value;
+
+        use super::{RequestSession, agy_messages_session, gemini::MessagesAuxiliary};
+
+        let session_id = "synthetic-main";
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-claude-code-session-id",
+            HeaderValue::from_static(session_id),
+        );
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_static("claude-cli/2.1.293 (external, cli)"),
+        );
+        let mut body = json!({
+            "model": "gemini-4-neon",
+            "messages": [{"role": "user", "content": "Warmup"}],
+        });
+        let classify = |headers: &HeaderMap, body: &Value| {
+            agy_messages_session(
+                RequestSession::agy_messages(3, headers, body),
+                headers,
+                body,
+            )
+        };
+        headers.insert(
+            "x-claude-code-request-class",
+            HeaderValue::from_static("auxiliary"),
+        );
+        let (warmup_session, warmup_auxiliary) = classify(&headers, &body);
+        assert!(warmup_auxiliary == MessagesAuxiliary::TextTitle);
+        assert_eq!(warmup_session.key(), None);
+
+        body["messages"][0]["content"] = json!("合成侧路请求");
+        for class in ["auxiliary", "side_reply"] {
+            headers.insert(
+                "x-claude-code-request-class",
+                HeaderValue::from_static(class),
+            );
+            let (session, auxiliary) = classify(&headers, &body);
+            assert!(auxiliary == MessagesAuxiliary::SideQuery);
+            assert_eq!(session.original(), Some(session_id));
+            assert_eq!(session.key(), None);
+        }
+
+        headers.append(
+            "x-claude-code-request-class",
+            HeaderValue::from_static("auxiliary"),
+        );
+        let (session, auxiliary) = classify(&headers, &body);
+        assert!(auxiliary == MessagesAuxiliary::None && session.key().is_some());
+
+        headers.insert(
+            "x-claude-code-request-class",
+            HeaderValue::from_static("auxiliary"),
+        );
+        headers.insert(
+            "x-claude-code-agent-id",
+            HeaderValue::from_static("synthetic-child"),
+        );
+        let (session, auxiliary) = classify(&headers, &body);
+        assert!(auxiliary == MessagesAuxiliary::None && session.key().is_some());
+
+        headers.remove("x-claude-code-agent-id");
+        body["messages"][0]["content"] = json!([
+            {"type": "tool_result", "tool_use_id": "call_fixture", "content": "合成结果"},
+        ]);
+        let (session, auxiliary) = classify(&headers, &body);
+        assert!(auxiliary == MessagesAuxiliary::None && session.key().is_some());
     }
 
     #[test]

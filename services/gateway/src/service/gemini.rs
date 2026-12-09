@@ -121,6 +121,7 @@ pub(super) enum MessagesAuxiliary {
     TextTitle,
     Suggestion,
     QuotaProbe,
+    SideQuery,
 }
 
 /// 确定是否向已协商的内核发送账号子代理提示。@param supported 传输能力。
@@ -778,6 +779,43 @@ impl GeminiService {
         self.registry
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// 将工具等待期间的独立单轮从主会话解绑。
+    /// @param token_id 入口令牌。@param body 转换后的正文。@param protocol 入口协议。
+    /// @param session 当前会话。@param auxiliary 已识别的用途。@return 实际调度会话和用途。
+    fn unbind_messages_side_query(
+        &self,
+        token_id: i64,
+        body: &Value,
+        protocol: ResponseProtocol,
+        session: RequestSession,
+        auxiliary: MessagesAuxiliary,
+    ) -> (RequestSession, MessagesAuxiliary) {
+        if matches!(protocol, ResponseProtocol::Messages)
+            && auxiliary == MessagesAuxiliary::None
+            && let Some(scope) = session.original().and(session.key())
+            && body["contents"]
+                .as_array()
+                .is_some_and(|items| items.len() == 1)
+            && body
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+            && !has_tool_result(body)
+        {
+            let now = Instant::now();
+            if self.registry().turns.values().any(|turn| {
+                turn.token_id == token_id
+                    && turn.session_scope.as_deref() == Some(scope)
+                    && !turn.physical_closed
+                    && turn.deadline > now
+            }) {
+                // 侧路可以选择其他空闲账号，原工具轮继续持有自己的归属和回执。
+                return (session.without_binding(), MessagesAuxiliary::SideQuery);
+            }
+        }
+        (session, auxiliary)
     }
 
     fn reserve_history(
@@ -2876,7 +2914,7 @@ async fn execute(
     }
     let http_request_id =
         diagnostics::current_request_id().unwrap_or_else(|| Uuid::new_v4().to_string());
-    let continuation = if compaction {
+    let continuation = if compaction || auxiliary == MessagesAuxiliary::SideQuery {
         Ok(None)
     } else {
         service
@@ -2912,6 +2950,13 @@ async fn execute(
         }
         None => (None, None),
     };
+    let (session, auxiliary) = if tool_turn.is_none() && history.is_none() && search.is_none() {
+        service.unbind_messages_side_query(token.id, &body, protocol, session, auxiliary)
+    } else {
+        (session, auxiliary)
+    };
+    let explicit_session = session.original().and(session.key());
+    let user_followup = user_followup && auxiliary != MessagesAuxiliary::SideQuery;
 
     let text_history = if history.is_none()
         && tool_turn.is_none()
@@ -3437,7 +3482,7 @@ async fn execute(
                         AgySystemPromptPolicy::new(current.agy_system_prompt_homoglyph_enabled);
                     policy.use_native_defaults = current.ignore_client_system_prompt;
                     if transport.supports_agy_progress_prompt() {
-                        // 辅助用途已在 Messages 转换前核对，供原生策略使用。
+                        // 账号进度提示只用于主轮，独立辅助请求使用自己的提示。
                         policy.progress_prompt = Some(if auxiliary != MessagesAuxiliary::None {
                             AgyProgressPrompt::Off
                         } else {
@@ -4447,6 +4492,27 @@ fn tui_park_closure_requires_the_completed_original_worker_and_revision() {
     }
 }
 
+/// 核对需要启动侧路的工具在监督器给出停放许可时主动让位。@return 无。
+#[cfg(test)]
+#[test]
+fn tui_webfetch_parks_with_the_supervisors_offer() {
+    let offer = json!({"native_tui_tool_parkable": true});
+    let webfetch = json!({"name": "WebFetch"});
+    let bash = json!({"name": "Bash"});
+    let calls = [bash.clone(), webfetch];
+    assert!(tui_tool_parking_offered(&offer, &calls, false));
+    assert!(!tui_tool_parking_offered(&json!({}), &calls, false));
+    assert!(!tui_tool_parking_offered(&offer, &[bash], false));
+    assert!(tui_tool_parking_offered(
+        &offer,
+        &[json!({"name": "Agent"})],
+        false
+    ));
+    let handback = [json!({"name": "SubagentHandback"})];
+    assert!(!tui_tool_parking_offered(&offer, &handback, false));
+    assert!(tui_tool_parking_offered(&offer, &handback, true));
+}
+
 struct EventReader {
     stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
     pending: Vec<u8>,
@@ -4474,6 +4540,17 @@ impl EventReader {
             }
         }
     }
+}
+
+/// 核对原生监督器提供的主动停放和客户端工具批次。
+/// @param event 原生完成事件。@param calls 已确认的工具。@param native_agent 是否为原生子代理。
+/// @return 是否可以在等待回填前主动停放。
+fn tui_tool_parking_offered(event: &Value, calls: &[Value], native_agent: bool) -> bool {
+    event["native_tui_tool_parkable"] == true
+        && (calls
+            .iter()
+            .any(|call| matches!(call["name"].as_str(), Some("Agent" | "WebFetch")))
+            || native_agent && calls.len() == 1 && calls[0]["name"] == "SubagentHandback")
 }
 
 /// 将私有工具等待回执换算为本机截止。@param event 原生完成事件。@param request_deadline 旧发送器使用的生成截止。@return 工具等待截止。
@@ -7469,6 +7546,187 @@ async fn tui_hot_claim_restores_the_native_args_for_client_filled_defaults() {
     }
 }
 
+/// 核对无历史的 Messages 侧路解绑后，同一主会话仍认领原工具轮。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn messages_side_query_preserves_the_active_tool_turn() {
+    use axum::http::HeaderValue;
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+
+    use crate::store::{account_store::AccountStore, db};
+
+    install_default_drivers();
+    let pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    db::migrate(&pool, "sqlite").await.unwrap();
+    sqlx::query("INSERT INTO accounts(id,name,email,platform,token,device_id) VALUES(18,'fixture','fixture@example.test','antigravity','','')")
+        .execute(&pool).await.unwrap();
+    let account = AccountStore::new(pool.clone(), "sqlite".into())
+        .get_by_id(18)
+        .await
+        .unwrap();
+    let service = Arc::new(GeminiService::new(pool));
+    let token = ApiToken {
+        id: 10,
+        name: "fixture".into(),
+        token: "fixture".into(),
+        allowed_accounts: String::new(),
+        blocked_accounts: String::new(),
+        status: ApiTokenStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let model = "gemini-synthetic";
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-claude-code-session-id",
+        HeaderValue::from_static("synthetic-main"),
+    );
+    let session = || RequestSession::agy_messages(token.id, &headers, &Value::Null);
+    let scope = session().key().unwrap().to_owned();
+    let prefix = json!([{"role": "user", "parts": [{"text": "请读取资料"}]}]);
+    let call = json!({"id": "fetch", "name": "WebFetch", "args": {}});
+    let backfill = json!({"contents": [prefix[0],
+        {"role": "model", "parts": [{"functionCall": call}]},
+        {"role": "user", "parts": [{"functionResponse": {
+            "id": "fetch", "name": "WebFetch", "response": {"result": "合成资料"},
+        }}]},
+    ]});
+    let key = BatchKey::new(token.id, model, prefix.as_array().unwrap(), &[call.clone()]);
+    let source = "source-fetch";
+    let waiting = Receipt::new(
+        &key,
+        18,
+        tool_scope(true, Some(&scope)),
+        Some(source),
+        vec![None],
+    );
+    assert!(service.receipts.insert(&key, &waiting).await.unwrap());
+    service.registry().turns.insert(
+        source.into(),
+        ToolTurn {
+            token_id: token.id,
+            derived_session_id: None,
+            account,
+            model: RoutedModel {
+                requested: model.into(),
+                resolved: model.into(),
+            },
+            contents: prefix,
+            runtime_contents: None,
+            calls: vec![call],
+            call_signatures: vec![None],
+            strict_signatures: true,
+            deadline,
+            admission: None,
+            transport: Arc::new(PreparedTransport::agy_tui_test_fixture(
+                18,
+                "http://127.0.0.1:9".into(),
+                "fixture-env".into(),
+                1,
+                false,
+            )),
+            previous_request_id: "source-attempt".into(),
+            tui_revision: Some("fixture-revision".into()),
+            tui_snapshot: None,
+            tui_text_followup_system: None,
+            client_args: true,
+            system_prompt_policy: AgySystemPromptPolicy::default(),
+            receipt_body: None,
+            retained: false,
+            claimed: false,
+            cutover: None,
+            search: None,
+            configured_mode: AgyToolContinuationMode::Claim,
+            mode: AgyToolContinuationMode::Claim,
+            native_model: AgyModelId::Number(36),
+            history_closed: None,
+            pending_tool_bytes: 0,
+            physical_closed: false,
+            session_scope: Some(scope.clone()),
+            _history_bytes: None,
+        },
+    );
+
+    let classify = |token_id, request, protocol| {
+        service.unbind_messages_side_query(
+            token_id,
+            request,
+            protocol,
+            session(),
+            MessagesAuxiliary::None,
+        )
+    };
+    let side =
+        json!({"contents": [{"role": "user", "parts": [{"text": "提炼资料"}]}], "tools": []});
+    let (unbound, auxiliary) = classify(token.id, &side, ResponseProtocol::Messages);
+    assert!(auxiliary == MessagesAuxiliary::SideQuery);
+    assert_eq!(unbound.key(), None);
+    assert_eq!(unbound.original(), Some("synthetic-main"));
+    for (token_id, request, protocol) in [
+        (token.id + 1, &side, ResponseProtocol::Messages),
+        (token.id, &side, ResponseProtocol::Gemini),
+        (token.id, &backfill, ResponseProtocol::Messages),
+    ] {
+        let (bound, auxiliary) = classify(token_id, request, protocol);
+        assert!(auxiliary == MessagesAuxiliary::None);
+        assert_eq!(bound.key(), Some(scope.as_str()));
+    }
+    service
+        .registry()
+        .turns
+        .get_mut(source)
+        .unwrap()
+        .physical_closed = true;
+    assert!(
+        classify(token.id, &side, ResponseProtocol::Messages)
+            .0
+            .key()
+            .is_some()
+    );
+    service
+        .registry()
+        .turns
+        .get_mut(source)
+        .unwrap()
+        .physical_closed = false;
+    service.registry().turns.get_mut(source).unwrap().deadline = Instant::now();
+    assert!(
+        classify(token.id, &side, ResponseProtocol::Messages)
+            .0
+            .key()
+            .is_some()
+    );
+    service.registry().turns.get_mut(source).unwrap().deadline = deadline;
+
+    assert!(service.registry().replays.is_empty());
+    let stored = service.receipts.find(&key).await.unwrap().unwrap();
+    assert_eq!((stored.phase, stored.scope), (waiting.phase, waiting.scope));
+    let Some(Continuation::Generate(_, _, claim)) = service
+        .continuation(
+            &token,
+            model,
+            &backfill,
+            &[],
+            Some(&scope),
+            ResponseProtocol::Messages,
+            false,
+            "main-backfill",
+            deadline,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("主会话回填应认领原工具轮");
+    };
+    assert_eq!(claim.key.as_deref(), Some(source));
+}
+
 /// 原监督器已退出时释放内存工具轮并登记可信收口，同一回填随后按持久回执的历史接续。@return 无。
 #[cfg(test)]
 #[tokio::test]
@@ -7917,6 +8175,7 @@ fn agy_subagent_prompt_only_reaches_supported_main_turns() {
             MessagesAuxiliary::Suggestion,
             MessagesAuxiliary::Compaction,
             MessagesAuxiliary::QuotaProbe,
+            MessagesAuxiliary::SideQuery,
         ] {
             assert_eq!(
                 agy_subagent_prompt(true, auxiliary, &headers, mode),
@@ -8870,9 +9129,7 @@ async fn drive(
                         .and_then(|session| SearchTurn::new(session, &calls));
                     let park_tui = tui && search.is_none() && explicit_session.is_some()
                         && matches!(protocol, ResponseProtocol::Messages)
-                        && native["native_tui_tool_parkable"] == true
-                        && (calls.iter().any(|call| call["name"] == "Agent")
-                            || native_agent && calls.len() == 1 && calls[0]["name"] == "SubagentHandback");
+                        && tui_tool_parking_offered(native, &calls, native_agent);
                     let can_park_tui = park_tui || tui_call_owner.is_some()
                         && tui && search.is_none() && explicit_session.is_some()
                         && matches!(protocol, ResponseProtocol::Messages)

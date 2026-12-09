@@ -318,6 +318,7 @@ class TurnJob:
     scope: str | None
     revision: str
     checkpoint_scope: str | None = None
+    has_prior_history: bool = False
     cancellable: bool = True
     calls: list | None = None
     model_key: str | None = None
@@ -553,6 +554,8 @@ class TuiSupervisor:
         auxiliary = _messages_auxiliary(value, prompt, unbound=scope is None)
         value['allow_empty_suggestion'] = auxiliary == 'suggestion'
         checkpoint_scope = None if auxiliary else scope
+        side_candidate = bool(scope and value['messages_history'] and not history and not value['tool_definitions']
+                              and not followup and not cold_receipt and original is None)
         if history_fork and (original is not None or not history):
             raise InputError('agy_tui_history_unverified', field='/body/contents')
         if followup and (not checkpoint_scope or not value['messages_history'] or cold_receipt or not history):
@@ -583,16 +586,28 @@ class TuiSupervisor:
                     value['history_origin'] = scope
             if checkpoint_scope in self.attached:
                 prior = [job for job in self.jobs.values() if job.checkpoint_scope == checkpoint_scope]
-                if value['can_fork_plain_input'] and prior and all(
+                if side_candidate and prior and all(
+                        job.value.get('prompt_sha256') != value.get('prompt_sha256')
+                        and (value['plain_input_key'] is None
+                             or job.value.get('plain_input_key') != value['plain_input_key'])
+                        and (job.calls or job.value.get('tool_definitions') or job.has_prior_history
+                             or job.value.get('model') != value['model']) for job in prior):
+                    # 独立请求使用临时工作区，原作业保留会话占用和工具回填。
+                    _guard_prompt_receipts(self.sessions / checkpoint_scope, (
+                        value['prompt_sha256'], _history_key(body['contents'])))
+                    checkpoint_scope, auxiliary = None, 'side_query'
+                elif value['can_fork_plain_input'] and prior and all(
                         job.value['plain_input_key'] != value['plain_input_key'] for job in prior):
                     # 已登记的原作业保留占用。待重放的旧输入仍按原会话回执拦截。
                     _guard_prompt_receipts(self.sessions / checkpoint_scope, (
                         value['prompt_sha256'], _history_key(body['contents']),
                         'recovery-' + value['plain_input_key']))
                     raise InputError('agy_tui_session_busy', diagnostic_code='agy_tui_distinct_text_history')
-                raise InputError('agy_tui_session_busy')
+                else:
+                    raise InputError('agy_tui_session_busy')
             try:
-                chosen = self._choose(checkpoint_scope, value, history, verified_history=verified_history)
+                chosen = self._choose(checkpoint_scope, value, history, verified_history=verified_history,
+                                      side_candidate=side_candidate)
             except InputError as error:
                 if error.diagnostic_code != 'agy_tui_new_dialogue_model' or checkpoint_scope != scope:
                     raise
@@ -601,11 +616,12 @@ class TuiSupervisor:
                 if checkpoint_scope in self.attached:
                     raise InputError('agy_tui_session_busy') from None
                 value['history_origin'] = scope
-                chosen = self._choose(checkpoint_scope, value, history)
+                chosen = self._choose(checkpoint_scope, value, history, side_candidate=side_candidate)
             previous = chosen[0] or {}
             uncertain_attempt = previous.pop('uncertain_attempt', None)
             cold_followup = verified_history and (chosen[0] is None or uncertain_attempt is not None)
             parked = previous.get('parked_tool')
+            parked_side_query = side_candidate and 'parked_tool' in previous
             if followup:
                 history_key = _history_key(history)
                 if cold_followup:
@@ -623,7 +639,7 @@ class TuiSupervisor:
                 if recovery_key != value['prompt_sha256']:
                     hint = 'agy_tui_history_unavailable' if not previous else None
                     raise InputError('gemini_pending_results_mismatch', diagnostic_code=hint)
-            elif parked:
+            elif parked and not parked_side_query:
                 if parked['expires_at_ms'] <= time.time_ns() // 1_000_000:
                     raise InputError('gemini_pending_results_mismatch', diagnostic_code='agy_tui_history_unavailable')
                 if (generation < parked['credential_generation']
@@ -661,18 +677,25 @@ class TuiSupervisor:
                 value['mcp_upgrade'] = inherit_mcp is False
             value['previous_inherit_mcp'] = inherit_mcp
             # 能力升级会创建新的原生 Agent。本轮使用已核对的当前设置，旧 Agent 摘要只约束恢复。
-            pinned_prompt = (not cold_followup and not value['mcp_upgrade']
+            pinned_prompt = (not parked_side_query and not cold_followup and not value['mcp_upgrade']
                              and (previous.get('phase') == 'ready' or 'stop_history_key' in previous or parked))
-            progress = value['system_prompt_policy'].get('progress_prompt')
-            subagent = value['system_prompt_policy'].get('subagent_prompt')
-            if auxiliary:
-                progress = 'off' if progress is not None else None
-                subagent = 'off' if subagent is not None else None
-            elif pinned_prompt:
-                # 原厂恢复会话时复用原提示。账号的新设置留给新会话，避免续问时误判系统段变化。
-                progress = previous.get('effective_progress_prompt')
-                subagent = previous.get('effective_subagent_prompt')
-            self._project_system(value, progress, subagent)
+            prompt_changed = pinned_prompt and self._project_pinned_system(value, previous)
+            if parked_side_query or side_candidate and prompt_changed:
+                # 停放回执和已冻结的系统提示继续归主会话，侧路使用当前内核与自己的提示。
+                _guard_prompt_receipts(self.sessions / checkpoint_scope, (
+                    value['prompt_sha256'], _history_key(body['contents'])))
+                checkpoint_scope, auxiliary = None, 'side_query'
+                chosen = self._choose(checkpoint_scope, value, history)
+                previous = {}
+                value['previous_inherit_mcp'] = None
+                pinned_prompt = False
+            if not pinned_prompt:
+                progress = value['system_prompt_policy'].get('progress_prompt')
+                subagent = value['system_prompt_policy'].get('subagent_prompt')
+                if auxiliary:
+                    progress = 'off' if progress is not None else None
+                    subagent = 'off' if subagent is not None else None
+                self._project_system(value, progress, subagent)
             reminder_index = value['reminder_index']
             if value['current_images'] and not getattr(chosen[3], 'CURRENT_IMAGES', False):
                 raise InputError('agy_tui_input_unsupported', field=f"/body/contents/{len(body['contents']) - 1}/parts")
@@ -680,7 +703,7 @@ class TuiSupervisor:
                     chosen[3], 'SYSTEM_PROMPT_POLICY', False):
                 raise InputError('agy_tui_system_prompt_unsupported')
             # 固定版恢复会话时使用档案中的原 Agent 正文，须在投递前核对实际能用的指令。
-            if pinned_prompt and previous.get('agent_system_sha256') != value['agent_system_sha256']:
+            if pinned_prompt and prompt_changed:
                 raise InputError('agy_tui_system_prompt_session_changed')
             importing = value['mcp_upgrade'] or bool(history) and previous.get('phase') != 'ready'
             if importing and not value['mcp_upgrade'] and not getattr(chosen[3], 'CLIENT_HISTORY', False):
@@ -711,8 +734,9 @@ class TuiSupervisor:
                 self._record_refresh(relayed)
             if value['tool_definitions'] and not callable(getattr(chosen[3], 'tool_definitions', None)):
                 raise InputError('agy_tui_caller_tools_unsupported:/body/tools')
+            # 完整前文会在投递前释放。保留结构标识供并发侧路核对。
             job = TurnJob(value['api_token_id'], threading.Event(), value, until, scope, chosen[2],
-                          checkpoint_scope=checkpoint_scope)
+                          checkpoint_scope=checkpoint_scope, has_prior_history=bool(history))
             self.jobs[request_id] = job
             if checkpoint_scope:
                 self.attached.add(checkpoint_scope)
@@ -877,6 +901,11 @@ class TuiSupervisor:
             reminder = projected[index]['parts'][-1]['text']
             value.update(reminder=reminder, reminder_sha256=hashlib.sha256(reminder.encode()).hexdigest())
 
+    def _project_pinned_system(self, value, previous):
+        # 恢复会话时沿用已冻结的账号提示位置，当前设置用于独立的新会话。
+        self._project_system(value, previous.get('effective_progress_prompt'), previous.get('effective_subagent_prompt'))
+        return previous.get('agent_system_sha256') != value['agent_system_sha256']
+
     def _attach(self, previous, value, until, scope, revision):
         original = self.jobs.get(previous) if isinstance(previous, str) else None
         if original is None:
@@ -908,7 +937,7 @@ class TuiSupervisor:
         value['tool_definitions'] = original.value['tool_definitions']
         value['input_prefix'] = (len(value['body']['contents']), key)
         following = TurnJob(original.api_token_id, original.cancelled, value, until, scope, revision,
-                            checkpoint_scope=original.checkpoint_scope)
+                            checkpoint_scope=original.checkpoint_scope, has_prior_history=True)
         self.jobs[value['request_id']] = following
         original.following = following
         self.condition.notify_all()
@@ -983,7 +1012,7 @@ class TuiSupervisor:
                 self.controls.pop(request_id, None)
                 self.condition.notify_all()
 
-    def _choose(self, scope, value, history, *, verified_history=False):
+    def _choose(self, scope, value, history, *, verified_history=False, side_candidate=False):
         previous = None
         required_actor = None
         model = value['model']
@@ -1036,8 +1065,11 @@ class TuiSupervisor:
                     if (value['messages_history'] and not history and required_actor is None
                             and not previous.keys() & {'uncertain_attempt', 'parked_tool', 'timed_out_input'}):
                         _guard_prompt_receipts(folder, (prompt_sha256, _history_key(value['body']['contents'])))
-                        raise InputError('agy_tui_session_model_changed', diagnostic_code='agy_tui_new_dialogue_model')
-                    raise InputError('agy_tui_session_model_changed')
+                        if (not side_candidate or previous.get('phase') != 'ready'
+                                or not self._project_pinned_system(value, previous)):
+                            raise InputError('agy_tui_session_model_changed', diagnostic_code='agy_tui_new_dialogue_model')
+                    elif not side_candidate or 'parked_tool' not in previous:
+                        raise InputError('agy_tui_session_model_changed')
             keys = [prompt_sha256]
             if previous and 'timed_out_input' in previous:
                 if not value['messages_history']:
@@ -1622,7 +1654,7 @@ class TuiSupervisor:
                 original.calls = calls
                 names = {call['name'] for call in calls}
                 park_when_offered = bool(scope and value['messages_history'] and (
-                    names == {'SubagentHandback'} or 'Agent' in names and 'WebSearch' not in names
+                    names == {'SubagentHandback'} or ({'Agent', 'WebFetch'} & names) and 'WebSearch' not in names
                     and self.running >= self.config['max_workers']))
                 # 客户端工具已交付后，网关可以按需停放原生作业。原生搜索仍需留在原进程。
                 original.parkable = bool(scope and value['messages_history'] and 'WebSearch' not in names)
