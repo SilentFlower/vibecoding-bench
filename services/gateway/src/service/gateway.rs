@@ -102,8 +102,9 @@ use crate::store::cache::{UpstreamSessionPoolAction, UpstreamSessionPoolResolve}
 use crate::store::diagnostics_store::DiagnosticsStore;
 use crate::store::settings_store::DEFAULT_NATIVE_IDLE_TIMEOUT_SECS;
 use crate::store::settings_store::{
-    CACHE_CONTROL_TTL_REWRITE_KEY, DEFAULT_ALLOW_SYSTEM_ROLE_MODELS,
-    DEFAULT_CACHE_CONTROL_TTL_REWRITE, DEFAULT_CLAUDE_CODE_PROFILE_SELECTION_MODE_SETTING,
+    BLOCKED_CLIENT_TOOLS_KEY, CACHE_CONTROL_TTL_REWRITE_KEY, DEFAULT_ALLOW_SYSTEM_ROLE_MODELS,
+    DEFAULT_BLOCKED_CLIENT_TOOLS, DEFAULT_CACHE_CONTROL_TTL_REWRITE,
+    DEFAULT_CLAUDE_CODE_PROFILE_SELECTION_MODE_SETTING,
     DEFAULT_CLAUDE_CODE_VERSION_PROFILE_SETTING, DEFAULT_FABLE_STICKY_QUOTA_FALLBACK_ENABLED,
     DEFAULT_FABLE_WEEKLY_USAGE_LIMIT_PERCENT, DEFAULT_INTERCEPT_ASSISTANT_PREFILL_ENABLED,
     DEFAULT_INTERCEPT_ASSISTANT_PREFILL_MODELS, DEFAULT_INTERCEPT_AUTO_MODE_CLASSIFIER_STAGE1_MODE,
@@ -516,6 +517,8 @@ pub struct GatewayService {
     cli_bg_status_classifier_config: RwLock<CliBgStatusClassifierConfig>,
     disabled_thinking_rewrite: RwLock<DisabledThinkingRewrite>,
     assistant_prefill_intercept_config: RwLock<AssistantPrefillInterceptConfig>,
+    /// 入口统一移除的客户端工具名，CC 与 AGY 各内核共用同一份正文。
+    blocked_client_tools: RwLock<Vec<String>>,
     request_diagnostics_config: Arc<RwLock<RequestDiagnosticsConfig>>,
     stream_stability_config: RwLock<StreamStabilityConfig>,
 }
@@ -614,6 +617,9 @@ impl GatewayService {
             assistant_prefill_intercept_config: RwLock::new(
                 default_assistant_prefill_intercept_config(),
             ),
+            blocked_client_tools: RwLock::new(parse_client_tool_names(
+                DEFAULT_BLOCKED_CLIENT_TOOLS,
+            )),
             request_diagnostics_config,
             stream_stability_config: RwLock::new(default_stream_stability_config()),
         }
@@ -1091,6 +1097,56 @@ impl GatewayService {
         Ok(())
     }
 
+    /// 从全局设置刷新入口过滤的客户端工具名。
+    /// @return 刷新成功返回 `Ok(())`，读取 settings 失败时保留已生效缓存并返回业务错误。
+    pub async fn reload_blocked_client_tools(&self) -> Result<(), AppError> {
+        let names = self
+            .settings_store
+            .get_value(BLOCKED_CLIENT_TOOLS_KEY, DEFAULT_BLOCKED_CLIENT_TOOLS)
+            .await?;
+        *self.blocked_client_tools.write().await = parse_client_tool_names(&names);
+        Ok(())
+    }
+
+    /// 读取当前生效的禁用工具名，仅供测试核对热加载。
+    /// @return 当前缓存的工具名。
+    #[cfg(test)]
+    pub(crate) async fn blocked_client_tools_for_test(&self) -> Vec<String> {
+        self.blocked_client_tools.read().await.clone()
+    }
+
+    /// 按当前设置移除 Messages 正文中禁用的客户端工具。
+    /// @param body 已解析的正文，命中时原地改写。
+    /// @return 是否移除了声明；tool_choice 点名禁用工具时返回本地 400 响应。
+    async fn filter_blocked_client_tools(&self, body: &mut JsonValue) -> Result<bool, Response> {
+        let blocked = self.blocked_client_tools.read().await;
+        remove_blocked_client_tools(body, &blocked).map_err(|name| {
+            diagnostics::error_stage("client_tools");
+            anthropic_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &format!("工具 {name} 已被管理员禁用"),
+            )
+        })
+    }
+
+    /// 过滤 Messages 入口正文，命中时按过滤后的结构重新序列化原始字节。
+    /// @param body 已解析的正文。@param raw 解码后的入站字节。
+    /// @return 后续各内核使用的字节，未命中时原样返回；点名禁用工具时返回本地 400 响应。
+    async fn filter_messages_ingress(
+        &self,
+        body: &mut JsonValue,
+        raw: Bytes,
+    ) -> Result<Result<Bytes, Response>, AppError> {
+        Ok(match self.filter_blocked_client_tools(body).await {
+            Ok(true) => Ok(Bytes::from(serde_json::to_vec(body).map_err(|error| {
+                AppError::Internal(format!("serialize filtered messages body: {error}"))
+            })?)),
+            Ok(false) => Ok(raw),
+            Err(response) => Err(response),
+        })
+    }
+
     /// 热加载后续请求的日志模式，读取错误保留已生效缓存。
     /// @return 成功刷新或设置读取错误。
     pub async fn reload_request_log_mode(&self) -> Result<(), AppError> {
@@ -1499,6 +1555,10 @@ impl GatewayService {
 
         strip_empty_text_blocks(&mut body_map);
         sanitize_count_tokens_body(&mut body_map);
+        // 计数与实际生成看到同一组工具，禁用工具不计入 token。
+        if let Err(response) = self.filter_blocked_client_tools(&mut body_map).await {
+            return Ok(response);
+        }
         if let Some(mapped_model) = normalize_count_tokens_model_id(&model_id) {
             if let Some(obj) = body_map.as_object_mut() {
                 obj.insert(
@@ -1818,10 +1878,22 @@ impl GatewayService {
 
         diagnostics::remember_ingress_body(&body_bytes);
         // 解析请求体
-        let body_map: serde_json::Value = if body_bytes.is_empty() {
+        let mut body_map: serde_json::Value = if body_bytes.is_empty() {
             serde_json::json!({})
         } else {
             serde_json::from_slice(&body_bytes).unwrap_or(serde_json::json!({}))
+        };
+        // 在分流到 CC V1/V2 与 AGY V1/V2 之前统一移除禁用工具，各内核和回执只看到过滤后的正文。
+        let body_bytes = if messages_request {
+            match self
+                .filter_messages_ingress(&mut body_map, body_bytes)
+                .await?
+            {
+                Ok(bytes) => bytes,
+                Err(response) => return Ok(response),
+            }
+        } else {
+            body_bytes
         };
 
         let agy = gemini.zip(api_token).filter(|_| {
@@ -8010,6 +8082,49 @@ fn default_disabled_thinking_rewrite() -> DisabledThinkingRewrite {
 }
 
 /// 构造 assistant prefill 拦截配置初始值。
+/// 解析禁用的客户端工具名列表。
+/// @param raw 逗号或换行分隔的设置值。@return 去空、去重后的工具名。
+fn parse_client_tool_names(raw: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for name in raw
+        .split([',', '\n'])
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        if !names.iter().any(|known| known == name) {
+            names.push(name.to_owned());
+        }
+    }
+    names
+}
+
+/// 按工具名精确移除禁用的客户端工具声明。
+/// 只在入口处理一次：CC V1 原样转发、CC V2 交给原生 CLI、AGY 转成函数声明，都从这份正文派生。
+/// @param body Messages 或 count_tokens 正文。@param blocked 禁用的工具名。
+/// @return 是否实际移除；tool_choice 点名禁用工具时返回该名称，由调用方本地拒绝。
+fn remove_blocked_client_tools(body: &mut JsonValue, blocked: &[String]) -> Result<bool, String> {
+    if blocked.is_empty() {
+        return Ok(false);
+    }
+    let named = |value: &JsonValue| {
+        value["name"]
+            .as_str()
+            .filter(|name| blocked.iter().any(|item| item == name))
+            .map(str::to_owned)
+    };
+    if body["tool_choice"]["type"] == "tool"
+        && let Some(name) = named(&body["tool_choice"])
+    {
+        return Err(name);
+    }
+    let Some(tools) = body.get_mut("tools").and_then(JsonValue::as_array_mut) else {
+        return Ok(false);
+    };
+    let before = tools.len();
+    tools.retain(|tool| named(tool).is_none());
+    Ok(tools.len() != before)
+}
+
 fn default_assistant_prefill_intercept_config() -> AssistantPrefillInterceptConfig {
     AssistantPrefillInterceptConfig {
         enabled: parse_setting_flag(DEFAULT_INTERCEPT_ASSISTANT_PREFILL_ENABLED),
@@ -8683,7 +8798,8 @@ mod tests {
 
     use super::{
         AssistantPrefillInterceptConfig, AutoModeClassifierMode, AutoModeClassifierProtocol,
-        COUNT_TOKENS_PATH,
+        BLOCKED_CLIENT_TOOLS_KEY, COUNT_TOKENS_PATH, DEFAULT_BLOCKED_CLIENT_TOOLS,
+        parse_client_tool_names, remove_blocked_client_tools,
         CliBgAgentState, CliBgStatusClassifierConfig, CliBgStatusClassifierMode,
         CliStatusClassifierMatch, GatewayAdmissionError, GatewayService,
 
@@ -12891,6 +13007,148 @@ mod tests {
         sender.abort();
         let _ = sender.await;
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 默认禁用工具在生成入口和 count_tokens 上游正文中都被移除，点名禁用工具本地 400，清空设置后原样转发。
+    /// @return 无；上游正文仍含禁用工具、误删其它工具或拒绝未发生时测试失败。
+    #[tokio::test]
+    async fn blocked_client_tools_are_removed_before_forwarding() {
+        let (upstream, state, server) = spawn_auth_mock_server().await;
+        let service =
+            test_gateway_service_with_urls(upstream.clone(), format!("{upstream}/oauth/token"))
+                .await;
+        create_setup_gateway_account(&service, "tools@example.invalid", "setup-tools", 1).await;
+        let tools = json!([
+            {"name":"Read","input_schema":{"type":"object"}},
+            {"name":"Artifact","input_schema":{"type":"object"}},
+            {"name":"ArtifactComments","input_schema":{"type":"object"}},
+            {"name":"ArtifactData","input_schema":{"type":"object"}},
+            {"name":"ArtifactCheck","input_schema":{"type":"object"}},
+            {"name":"DesignSync","input_schema":{"type":"object"}},
+            {"name":"mcp__fixture__Artifact","input_schema":{"type":"object"}}
+        ]);
+        let request = |path: &str, extra: Value| {
+            let mut body = json!({"model":"claude-opus-4-8","max_tokens":16,"stream":false,
+                "messages":[{"role":"user","content":"hi"}],"tools":tools});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .header("user-agent", "AI-Hub-Monitor/1.0")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap()
+        };
+        let sent_tools = |wire: &Bytes| -> Vec<String> {
+            let body: Value = serde_json::from_slice(wire).unwrap();
+            body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let kept = vec!["Read".to_owned(), "mcp__fixture__Artifact".to_owned()];
+        // 生成入口：各内核共用重新序列化的正文；未命中时保留原字节。
+        let raw = Bytes::from(
+            serde_json::to_vec(&json!({"model":"claude-opus-4-8","tools":tools})).unwrap(),
+        );
+        let mut parsed: Value = serde_json::from_slice(&raw).unwrap();
+        let Ok(Ok(filtered)) = service
+            .filter_messages_ingress(&mut parsed, raw.clone())
+            .await
+        else {
+            panic!("默认设置应过滤禁用工具");
+        };
+        assert_eq!(sent_tools(&filtered), kept);
+        assert_eq!(serde_json::from_slice::<Value>(&filtered).unwrap(), parsed);
+        let clean =
+            Bytes::from_static(br#"{"model":"claude-opus-4-8", "tools":[{"name":"Read"}]}"#);
+        let mut parsed: Value = serde_json::from_slice(&clean).unwrap();
+        let Ok(Ok(unchanged)) = service
+            .filter_messages_ingress(&mut parsed, clean.clone())
+            .await
+        else {
+            panic!("没有禁用工具时不应拒绝");
+        };
+        assert_eq!(unchanged.as_ptr(), clean.as_ptr());
+        let response = service
+            .handle_count_tokens_request(request(COUNT_TOKENS_PATH, json!({})), None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        {
+            let requests = state.requests.lock().await;
+            assert_eq!(requests.len(), 1);
+            assert_eq!(sent_tools(&requests[0].1), kept);
+        }
+        // 点名禁用工具无法按管理员设置执行，本地拒绝且不发往上游。
+        let forced = json!({"tool_choice":{"type":"tool","name":"Artifact"}});
+        for path in ["/v1/messages", COUNT_TOKENS_PATH] {
+            let response = if path == COUNT_TOKENS_PATH {
+                service
+                    .handle_count_tokens_request(request(path, forced.clone()), None)
+                    .await
+            } else {
+                service
+                    .handle_request(request(path, forced.clone()), None)
+                    .await
+            };
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+            let bytes = body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let error: Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(error.to_string().contains("Artifact"), "{path}");
+        }
+        assert_eq!(state.requests.lock().await.len(), 1);
+        // 清空设置即关闭过滤，后续请求按客户端原样转发。
+        service
+            .settings_store
+            .upsert_many(&HashMap::from([(
+                BLOCKED_CLIENT_TOOLS_KEY.into(),
+                String::new(),
+            )]))
+            .await
+            .unwrap();
+        service.reload_blocked_client_tools().await.unwrap();
+        let response = service
+            .handle_count_tokens_request(request(COUNT_TOKENS_PATH, json!({})), None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let (_, wire) = state.requests.lock().await.last().unwrap().clone();
+        assert_eq!(sent_tools(&wire).len(), 7);
+        server.abort();
+    }
+
+    /// 解析设置与过滤函数只按完整工具名精确匹配。
+    /// @return 无；误删、漏删或 tool_choice 判定错误时测试失败。
+    #[test]
+    fn blocked_client_tool_names_match_exactly() {
+        assert_eq!(
+            parse_client_tool_names(" Artifact ,\nDesignSync,,Artifact\n"),
+            vec!["Artifact".to_owned(), "DesignSync".to_owned()]
+        );
+        let blocked = parse_client_tool_names(DEFAULT_BLOCKED_CLIENT_TOOLS);
+        let mut body = json!({"tools":[{"name":"Artifact"},{"name":"artifact"},{"type":"web_search_20250305","name":"web_search"}]});
+        assert_eq!(remove_blocked_client_tools(&mut body, &blocked), Ok(true));
+        assert_eq!(
+            body["tools"],
+            json!([{"name":"artifact"},{"type":"web_search_20250305","name":"web_search"}])
+        );
+        assert_eq!(remove_blocked_client_tools(&mut body, &blocked), Ok(false));
+        let mut forced =
+            json!({"tools":[{"name":"Read"}],"tool_choice":{"type":"tool","name":"DesignSync"}});
+        assert_eq!(
+            remove_blocked_client_tools(&mut forced, &blocked),
+            Err("DesignSync".to_owned())
+        );
+        let mut auto = json!({"tool_choice":{"type":"auto"}});
+        assert_eq!(remove_blocked_client_tools(&mut auto, &blocked), Ok(false));
+        let mut untouched = json!({"tools":[{"name":"Artifact"}]});
+        assert_eq!(remove_blocked_client_tools(&mut untouched, &[]), Ok(false));
+        assert_eq!(untouched["tools"].as_array().unwrap().len(), 1);
     }
 
     /// 两个账号均达线时拒绝生成，count_tokens 继续可用。

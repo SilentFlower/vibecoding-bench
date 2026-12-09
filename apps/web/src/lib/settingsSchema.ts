@@ -168,6 +168,13 @@ export const settingsGroups:SettingsGroup[] = [
             "kind": "models",
             "help": "多个模型以逗号分隔。",
             "wide": true
+          },
+          {
+            "key": "blocked_client_tools",
+            "label": "过滤的客户端工具",
+            "kind": "models",
+            "help": "按工具名精确匹配，逗号或换行分隔。CC V1/V2 与 AGY V1/V2 都不会把客户端带来的这些工具交给模型；默认过滤 claude.ai 的 Artifact 系列与 DesignSync，留空表示不过滤。CC V2 内核自带的同名工具始终关闭，不受此项影响。",
+            "wide": true
           }
         ]
       },

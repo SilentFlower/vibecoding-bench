@@ -82,6 +82,8 @@ const rewriteDisabledThinkingModels = ref('claude-fable-5');
 /** assistant prefill 本地拦截配置 */
 const interceptAssistantPrefillEnabled = ref(false);
 const interceptAssistantPrefillModels = ref('claude-fable-5,claude-opus-5,claude-opus-4-8,claude-opus-4-7');
+/** 入口统一移除的客户端工具名，默认去掉 claude.ai 发布与设计同步工具。 */
+const blockedClientTools = ref('Artifact,ArtifactComments,ArtifactData,ArtifactCheck,DesignSync');
 
 /** 通用 HTTP SSE 的下游心跳与上游静默超时。 */
 const streamKeepaliveEnabled = ref(false);
@@ -391,6 +393,14 @@ const isValidInterceptAssistantPrefillModels = computed(() => {
   });
 });
 
+/** 禁用的客户端工具名是否合法：逗号或换行分隔，与网关校验一致。 */
+const isValidBlockedClientTools = computed(() => trimFormString(blockedClientTools.value)
+  .split(/[,\n]/)
+  .every((s) => {
+    const name = s.trim();
+    return !name || (name.length <= 128 && /^[A-Za-z0-9._:-]+$/.test(name));
+  }));
+
 /** 后台状态分类本地模拟模型列表是否合法 */
 const isValidInterceptCliBgStatusClassifierModels = computed(() => {
   const raw = trimFormString(interceptCliBgStatusClassifierModels.value);
@@ -458,6 +468,7 @@ async function loadSettings() {
     rewriteDisabledThinkingModels.value = data.rewrite_disabled_thinking_models ?? 'claude-fable-5';
     interceptAssistantPrefillEnabled.value = (data.intercept_assistant_prefill_enabled ?? 'false') === 'true';
     interceptAssistantPrefillModels.value = data.intercept_assistant_prefill_models ?? 'claude-fable-5,claude-opus-5,claude-opus-4-8,claude-opus-4-7';
+    blockedClientTools.value = data.blocked_client_tools ?? 'Artifact,ArtifactComments,ArtifactData,ArtifactCheck,DesignSync';
     streamKeepaliveEnabled.value = (data.stream_keepalive_enabled ?? 'false') === 'true';
     streamKeepaliveIntervalSecs.value = data.stream_keepalive_interval_secs ?? '45';
     streamUpstreamIdleTimeoutSecs.value = data.stream_upstream_idle_timeout_secs ?? '120';
@@ -528,6 +539,10 @@ async function saveSettings() {
   }
   if (!isValidInterceptAssistantPrefillModels.value) {
     toast('assistant prefill 拦截模型列表包含非法字符');
+    return;
+  }
+  if (!isValidBlockedClientTools.value) {
+    toast('禁用的客户端工具名包含非法字符');
     return;
   }
   if (!isValidInterceptCliBgStatusClassifierModels.value) {
@@ -615,6 +630,7 @@ const fieldBindings: Record<string, {get: () => string;set: (value: string) => v
   rewrite_disabled_thinking_models: { get: () => formString(trimFormString(rewriteDisabledThinkingModels.value)), set: value => { rewriteDisabledThinkingModels.value = value as typeof rewriteDisabledThinkingModels.value; } },
   intercept_assistant_prefill_enabled: { get: () => formString(interceptAssistantPrefillEnabled.value ? 'true' : 'false'), set: value => { interceptAssistantPrefillEnabled.value = value === 'true'; } },
   intercept_assistant_prefill_models: { get: () => formString(trimFormString(interceptAssistantPrefillModels.value)), set: value => { interceptAssistantPrefillModels.value = value as typeof interceptAssistantPrefillModels.value; } },
+  blocked_client_tools: { get: () => formString(trimFormString(blockedClientTools.value)), set: value => { blockedClientTools.value = value as typeof blockedClientTools.value; } },
   stream_keepalive_enabled: { get: () => formString(streamKeepaliveEnabled.value ? 'true' : 'false'), set: value => { streamKeepaliveEnabled.value = value === 'true'; } },
   stream_keepalive_interval_secs: { get: () => formString(trimFormString(streamKeepaliveIntervalSecs.value)), set: value => { streamKeepaliveIntervalSecs.value = value as typeof streamKeepaliveIntervalSecs.value; } },
   native_idle_timeout_secs: { get: () => trimFormString(nativeIdleTimeoutSecs.value), set: value => { nativeIdleTimeoutSecs.value = value as typeof nativeIdleTimeoutSecs.value; } },
@@ -678,7 +694,7 @@ function applyPreset(preset:string):void {
 }
 /** 先定位实际错误，再执行原有业务校验与保存。@return 保存结束。 */
 async function submitSettings():Promise<void> {
- const checks:Record<string,boolean>={[pressureReclaimKey]:/^\d+$/.test(tuiPressureReclaimSecs.value),session_policy_block_duration_minutes:isValidSessionPolicyBlockMinutes.value,v3_admission_wait_seconds:isValidV3Wait.value,v3_smart_weight_load:![...v3Weights.value,...v3ResetWindows.value].every(isValidSmartWeight)||isValidV3.value,fable_weekly_usage_limit_percent:isValidFableWeeklyUsageLimitPercent.value,peak_prime_hours:isValidHours.value,peak_prime_model:isValidModel.value,allow_system_role_models:isValidSystemRoleModels.value,allowed_claude_code_versions:isValidClaudeCodeVersions.value,blocked_claude_code_versions:isValidBlockedClaudeCodeVersions.value,allowed_user_agents:isValidAllowedUserAgents.value,rewrite_disabled_thinking_models:isValidRewriteDisabledThinkingModels.value,intercept_assistant_prefill_models:isValidInterceptAssistantPrefillModels.value,intercept_cli_bg_status_classifier_models:isValidInterceptCliBgStatusClassifierModels.value,stream_keepalive_interval_secs:isValidStreamKeepaliveIntervalSecs.value,stream_upstream_idle_timeout_secs:isValidStreamUpstreamIdleTimeoutSecs.value,native_idle_timeout_secs:isValidNativeIdleTimeoutSecs.value};
+ const checks:Record<string,boolean>={[pressureReclaimKey]:/^\d+$/.test(tuiPressureReclaimSecs.value),session_policy_block_duration_minutes:isValidSessionPolicyBlockMinutes.value,v3_admission_wait_seconds:isValidV3Wait.value,v3_smart_weight_load:![...v3Weights.value,...v3ResetWindows.value].every(isValidSmartWeight)||isValidV3.value,fable_weekly_usage_limit_percent:isValidFableWeeklyUsageLimitPercent.value,peak_prime_hours:isValidHours.value,peak_prime_model:isValidModel.value,allow_system_role_models:isValidSystemRoleModels.value,allowed_claude_code_versions:isValidClaudeCodeVersions.value,blocked_claude_code_versions:isValidBlockedClaudeCodeVersions.value,allowed_user_agents:isValidAllowedUserAgents.value,rewrite_disabled_thinking_models:isValidRewriteDisabledThinkingModels.value,intercept_assistant_prefill_models:isValidInterceptAssistantPrefillModels.value,blocked_client_tools:isValidBlockedClientTools.value,intercept_cli_bg_status_classifier_models:isValidInterceptCliBgStatusClassifierModels.value,stream_keepalive_interval_secs:isValidStreamKeepaliveIntervalSecs.value,stream_upstream_idle_timeout_secs:isValidStreamUpstreamIdleTimeoutSecs.value,native_idle_timeout_secs:isValidNativeIdleTimeoutSecs.value};
  fieldErrors.value={};
  for(const field of allFields){if(!supportsField(field.key))continue;const value=fieldBindings[field.key]!.get();if(checks[field.key]===false || (field.key.startsWith('v3_smart_') && !isValidSmartWeight(value)) || (field.kind==='number' && (!value.trim() || !Number.isFinite(Number(value)) || (field.min!=null && Number(value)<field.min) || (field.max!=null && Number(value)>field.max))) || (field.kind==='select' && !fieldOptions(field).some(option=>option.value===value)))fieldErrors.value[field.key]='请检查此配置的格式或范围';}
  const key=Object.keys(fieldErrors.value)[0];

@@ -89,6 +89,12 @@ pub const DEFAULT_INTERCEPT_ASSISTANT_PREFILL_ENABLED: &str = "false";
 /// 默认只覆盖当前事故相关模型,管理员可在设置页追加。
 pub const DEFAULT_INTERCEPT_ASSISTANT_PREFILL_MODELS: &str =
     "claude-fable-5,claude-opus-5,claude-opus-4-8,claude-opus-4-7";
+/// 管理员禁用的客户端工具名设置键，逗号或换行分隔，留空表示不过滤。
+pub const BLOCKED_CLIENT_TOOLS_KEY: &str = "blocked_client_tools";
+/// 默认过滤客户端带来的 claude.ai 发布与设计同步工具；它们只服务 Claude 官方页面，
+/// 定义体积大且包含面向 Claude 的自动发布指令，经网关转给模型没有用处。
+pub const DEFAULT_BLOCKED_CLIENT_TOOLS: &str =
+    "Artifact,ArtifactComments,ArtifactData,ArtifactCheck,DesignSync";
 /// 429 请求观测日志默认关闭,避免默认记录用户请求内容。
 pub const DEFAULT_LOG_429_REQUEST_ENABLED: &str = "false";
 /// 请求诊断默认只保存摘要，完整内容由管理员显式开启。

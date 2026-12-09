@@ -73,8 +73,8 @@ use crate::service::version_profile::{
 };
 use crate::store::prime_log_store::PrimeLogStore;
 use crate::store::settings_store::{
-    CACHE_CONTROL_TTL_REWRITE_KEY, DEFAULT_CACHE_CONTROL_TTL_REWRITE,
-    DEFAULT_CLAUDE_CODE_PROFILE_SELECTION_MODE_SETTING,
+    BLOCKED_CLIENT_TOOLS_KEY, CACHE_CONTROL_TTL_REWRITE_KEY, DEFAULT_BLOCKED_CLIENT_TOOLS,
+    DEFAULT_CACHE_CONTROL_TTL_REWRITE, DEFAULT_CLAUDE_CODE_PROFILE_SELECTION_MODE_SETTING,
     DEFAULT_CLAUDE_CODE_VERSION_PROFILE_SETTING, DEFAULT_FABLE_STICKY_QUOTA_FALLBACK_ENABLED,
     DEFAULT_FABLE_WEEKLY_USAGE_LIMIT_PERCENT, DEFAULT_INTERCEPT_ASSISTANT_PREFILL_ENABLED,
     DEFAULT_INTERCEPT_ASSISTANT_PREFILL_MODELS, DEFAULT_INTERCEPT_AUTO_MODE_CLASSIFIER_STAGE1_MODE,
@@ -2940,6 +2940,9 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<serde_json::
     settings
         .entry("allowed_user_agents".into())
         .or_insert_with(|| DEFAULT_ALLOWED_USER_AGENTS.to_string());
+    settings
+        .entry(BLOCKED_CLIENT_TOOLS_KEY.into())
+        .or_insert_with(|| DEFAULT_BLOCKED_CLIENT_TOOLS.to_string());
     for key in [
         CACHE_CONTROL_TTL_REWRITE_KEY,
         SUBAGENT_CACHE_CONTROL_TTL_REWRITE_KEY,
@@ -3186,6 +3189,9 @@ async fn update_settings(
     if let Some(val) = body.get("intercept_assistant_prefill_models") {
         validate_model_id_list("intercept_assistant_prefill_models", val)?;
     }
+    if let Some(val) = body.get(BLOCKED_CLIENT_TOOLS_KEY) {
+        validate_client_tool_names(val)?;
+    }
     if let Some(val) = body.get("intercept_cli_bg_status_classifier_models") {
         validate_model_id_list("intercept_cli_bg_status_classifier_models", val)?;
     }
@@ -3293,6 +3299,9 @@ async fn update_settings(
             .reload_assistant_prefill_intercept_config()
             .await?;
     }
+    if body.contains_key(BLOCKED_CLIENT_TOOLS_KEY) {
+        state.gateway_svc.reload_blocked_client_tools().await?;
+    }
     if body.contains_key("request_diagnostics_log_mode")
         || body.contains_key("request_diagnostics_rejected_body")
     {
@@ -3337,6 +3346,29 @@ fn validate_model_id_list(key: &str, raw: &str) -> Result<(), AppError> {
             return Err(AppError::BadRequest(format!(
                 "'{}' 包含非法模型 ID: {}",
                 key, item
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 校验禁用的客户端工具名列表。
+///
+/// @param raw 逗号或换行分隔的工具名，留空表示不过滤。
+/// @return 校验通过返回 `Ok(())`,否则返回业务错误。
+fn validate_client_tool_names(raw: &str) -> Result<(), AppError> {
+    for name in raw
+        .split([',', '\n'])
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        if name.len() > 128
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+        {
+            return Err(AppError::BadRequest(format!(
+                "'{BLOCKED_CLIENT_TOOLS_KEY}' 包含非法工具名: {name}"
             )));
         }
     }
@@ -3580,8 +3612,8 @@ mod tests {
     use crate::store::prime_log_store::PrimeLogStore;
     use crate::store::scheduling_store::SchedulingStore;
     use crate::store::settings_store::{
-        CACHE_CONTROL_TTL_REWRITE_KEY, OBSOLETE_SCHEDULING_KEYS,
-        SUBAGENT_CACHE_CONTROL_TTL_REWRITE_KEY, SettingsStore,
+        BLOCKED_CLIENT_TOOLS_KEY, CACHE_CONTROL_TTL_REWRITE_KEY, DEFAULT_BLOCKED_CLIENT_TOOLS,
+        OBSOLETE_SCHEDULING_KEYS, SUBAGENT_CACHE_CONTROL_TTL_REWRITE_KEY, SettingsStore,
     };
     use crate::store::token_store::TokenStore;
     use crate::store::usage_store::{UsageRecord, UsageStore};
@@ -5864,6 +5896,57 @@ mod tests {
             gateway_svc.cli_bg_status_classifier_models_for_test().await,
             ["claude-opus-5-5"]
         );
+    }
+
+    /// 禁用工具设置缺省展示默认清单，非法工具名拒绝且不写入，保存后热加载。
+    /// @return 无；默认值、校验或生效缓存不符时失败。
+    #[tokio::test]
+    async fn blocked_client_tools_setting_validates_and_hot_reloads() {
+        let (app, gateway, settings, _) = test_router_with_gateway_and_settings().await;
+        let (status, response) =
+            account_admin_json(&app, Method::GET, "/admin/settings", Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            response[BLOCKED_CLIENT_TOOLS_KEY],
+            DEFAULT_BLOCKED_CLIENT_TOOLS
+        );
+        for invalid in ["Artifact,含空格 工具", "Bad/Name", &"x".repeat(129)] {
+            let (status, _) = account_admin_json(
+                &app,
+                Method::PUT,
+                "/admin/settings",
+                json!({BLOCKED_CLIENT_TOOLS_KEY: invalid}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+        }
+        assert!(
+            !settings
+                .get_all()
+                .await
+                .unwrap()
+                .contains_key(BLOCKED_CLIENT_TOOLS_KEY)
+        );
+        for (raw, expected) in [
+            (
+                "Artifact\nmcp__fixture__tool",
+                vec!["Artifact", "mcp__fixture__tool"],
+            ),
+            ("", vec![]),
+        ] {
+            let (status, _) = account_admin_json(
+                &app,
+                Method::PUT,
+                "/admin/settings",
+                json!({BLOCKED_CLIENT_TOOLS_KEY: raw}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(gateway.blocked_client_tools_for_test().await, expected);
+            let (_, response) =
+                account_admin_json(&app, Method::GET, "/admin/settings", Value::Null).await;
+            assert_eq!(response[BLOCKED_CLIENT_TOOLS_KEY], raw);
+        }
     }
 
     /// 消息缓存模式经管理接口校验并热加载，旧模式和内部标记均受控。

@@ -97,6 +97,34 @@ class StartupTests(TestCase):
                     actor.changed.notify_all()
                 self.assertEqual(output.result(2), [b"model-result"])
 
+    def test_cli_settings_disable_builtin_claude_ai_tools(self):
+        """启动设置关闭 CLI 自带的 claude.ai 发布与设计同步工具，原有拒绝钩子和空工具名单保持不变。@return 无。"""
+        def launch(actor, config, terminal):
+            actor.ready.set()
+            os.write(terminal, "❯".encode())
+        with TemporaryDirectory() as folder, ThreadPoolExecutor(max_workers=1) as pool:
+            actor, handle = self.actor(folder, launch)
+            launcher, seen = actor.driver.launcher, []
+            start = launcher.launch_session
+            def capture(*args, **kwargs):
+                seen.append(kwargs["arguments"])
+                return start(*args, **kwargs)
+            launcher.launch_session = capture
+            output = pool.submit(list, actor.events(handle, {}))
+            self.assertTrue(actor.startup_complete.wait(2))
+            with actor.changed:
+                actor.frame_batch = [b"model-result"]
+                actor.finished = True
+                actor.changed.notify_all()
+            self.assertEqual(output.result(2), [b"model-result"])
+        arguments = seen[0]
+        settings = json.loads(arguments[arguments.index("--settings") + 1])
+        self.assertIs(settings["enableArtifact"], False)
+        self.assertEqual(settings["permissions"]["deny"],
+                         ["Artifact", "ArtifactComments", "ArtifactData", "ArtifactCheck", "DesignSync"])
+        self.assertIn("工具由客户端执行", settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"])
+        self.assertEqual(arguments[arguments.index("--tools") + 1], "")
+
     def test_native_policy_denial_keeps_actionable_public_reason(self):
         """原 CLI 策略拒绝仍及时结束，并保留组织权限原因。@return 无。"""
         def launch(actor, config, terminal):

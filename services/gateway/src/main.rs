@@ -230,6 +230,10 @@ async fn main() {
         .reload_assistant_prefill_intercept_config()
         .await
         .expect("load assistant prefill intercept config failed");
+    gateway_svc
+        .reload_blocked_client_tools()
+        .await
+        .expect("load blocked client tools failed");
     if gateway_svc.reload_request_log_mode().await.is_err() {
         warn!("请求日志模式读取失败，沿用当前摘要策略");
     }

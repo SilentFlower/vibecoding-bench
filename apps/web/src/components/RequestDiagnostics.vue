@@ -357,7 +357,7 @@ function requestStatusLabel(request: DiagnosticRequest): number | string {
 function requestStageLabel(stage: string): string {
   return ({system_update: '系统更新中断', upstream_model: '上游模型',
     first_output_timeout: '等待首个有效输出超时', generation_timeout: '原生生成超时',
-    downstream_headers: '生成响应头前'} as Record<string, string>)[stage] ?? stage;
+    downstream_headers: '生成响应头前', client_tools: '点名的工具已被管理员禁用'} as Record<string, string>)[stage] ?? stage;
 }
 
 /** 找到本次 AGY V2 尝试已确认的最后处理阶段。@param attempt 原尝试。@return 阶段名称。 */

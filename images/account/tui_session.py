@@ -98,6 +98,9 @@ AGENT_SESSION_PREFIX = "gateway-tools-"
 COMPACT_SESSION_PREFIX = AGENT_SESSION_PREFIX + "compact-"
 TITLE_SESSION_PREFIX = AGENT_SESSION_PREFIX + "title-"
 SUGGESTION_SESSION_PREFIX = AGENT_SESSION_PREFIX + "suggestion-"
+# 官方 CLI 自带的 claude.ai 发布与设计同步工具。sender 持有账号凭据却不服务这些页面，
+# 不论网关是否放行客户端同名工具，CLI 自己的这一份都不进入模型工具清单。
+SENDER_BLOCKED_TOOLS = ("Artifact", "ArtifactComments", "ArtifactData", "ArtifactCheck", "DesignSync")
 
 
 @dataclass
@@ -776,6 +779,11 @@ class _Actor:
                                                           'startupTracePath': str(home / '.claude/flower-startup-https.json')}))
                     # 第二层拒绝用于 Mod 未能截获工具的情况，客户端从不触达服务器工具。
                     classic = {
+                        # Artifact 系列在 2.1.293 默认开启，flagSettings 层的关闭优先于其它设置来源。
+                        "enableArtifact": False,
+                        # DesignSync 没有独立开关。整名拒绝会把 CLI 自带工具移出清单，客户端工具经 MCP 前缀或
+                        # 直发正文提供，不受这条规则影响。
+                        "permissions": {"deny": list(SENDER_BLOCKED_TOOLS)},
                         "hooks": {
                             "PreToolUse": [
                                 {

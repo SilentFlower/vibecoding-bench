@@ -895,6 +895,53 @@ V2 的 `POST /v1/messages` 调用方协议头与 V1 `services/runtime/src/contro
 - `idle_policy_updates_all_versions_without_replacing_pool_identity`：已有及后建版本继承更新，保持零进程启动。
 - 浏览器基于真实构建产物核对1440/390px的120默认、跨分类草稿、范围拒绝、字符串保存、回读、撤销及页面宽度；沿既有全量Rust与前端构建验证。
 
+## Scenario: 入口过滤禁用的客户端工具
+
+### 1. Scope / Trigger
+
+- 新版 Claude Code 会在约八成请求里带上 claude.ai 专用的 `Artifact`、`ArtifactComments`、`ArtifactData`、`DesignSync`，四个定义合计约 53 KB（`Artifact` 单个约 24 KB），说明里含面向 Claude 的自动发布指令；同系列还有 `ArtifactCheck`。CC V1/V2 与 AGY V1/V2 都没有按工具名过滤，转给 Gemini 时还会成为可调用的函数声明。
+- CC V2 sender 里的官方 CLI 2.1.293 自己也带这一组工具：Artifact 系列默认开启（`enableArtifact`，环境变量 `CLAUDE_CODE_DISABLE_ARTIFACT`），DesignSync 由 claude.ai 登录和组织策略 `allow_design_sync` 决定、没有独立开关。sender 持有账号 OAuth，这份必须在 CLI 侧关闭。
+
+### 2. Signatures
+
+- 设置键 `blocked_client_tools`（`BLOCKED_CLIENT_TOOLS_KEY`），字符串，逗号或换行分隔；`DEFAULT_BLOCKED_CLIENT_TOOLS = "Artifact,ArtifactComments,ArtifactData,ArtifactCheck,DesignSync"`。不新增迁移：缺行按默认值读取，GET 用 `or_insert` 展示默认值，保存空串即关闭过滤。
+- `GatewayService::reload_blocked_client_tools()`（启动与 PUT 后热加载）；`filter_messages_ingress(&mut Value, Bytes) -> Result<Result<Bytes, Response>, AppError>`；`remove_blocked_client_tools(&mut Value, &[String]) -> Result<bool, String>`；`parse_client_tool_names(&str) -> Vec<String>`；路由校验 `validate_client_tool_names(&str)`。
+- CC V2：`images/account/tui_session.py` 的 `SENDER_BLOCKED_TOOLS = ("Artifact", "ArtifactComments", "ArtifactData", "ArtifactCheck", "DesignSync")`，写入启动参数 `--settings` 的 `{"enableArtifact": false, "permissions": {"deny": [...]}, "hooks": ...}`。
+
+### 3. Contracts
+
+- `POST /v1/messages` 在解码、解析之后、分流到 AGY（`gemini-*`）或 CC V1/V2 之前统一过滤；命中时按 `preserve_order` 重新序列化，后续 `body_map` 与 `body_bytes` 都是过滤后的版本，未命中时保留原字节。客户端工具只在这里过滤一次，sender 与监督器不按网关设置重复过滤。入站诊断仍记录客户端原始正文。
+- CC V2 CLI 自带的同名工具与网关设置无关，固定关闭：flagSettings 层的 `enableArtifact:false` 优先于其它设置来源，整名 `permissions.deny` 把工具移出 CLI 的模型清单。原有 `--tools ""` 与全量 PreToolUse 拒绝保持不变。客户端工具经 `mcp__` 前缀或直发正文 `tools` 提供，不受拒绝规则影响；直发许可仍逐项比对 CLI 实际 `tools` 与网关下发清单。AGY CLI 没有这组工具，CC V1 不启动 CLI。
+- `count_tokens` 在规整正文后同样过滤，计数与实际生成看到同一组工具。
+- 只按 `tools[].name` 完整、区分大小写匹配；MCP 前缀名（如 `mcp__x__Artifact`）和供应商工具不受影响。过滤后数组可以为空，保留 `tools: []`。
+- `tool_choice={type:"tool",name:<禁用工具>}` 本地返回 400 `invalid_request_error`（“工具 X 已被管理员禁用”），不选账号、不发上游。
+- 设置页位于“模型与缓存 → 模型兼容 → 过滤的客户端工具”，前端与网关使用同一字符集校验：`[A-Za-z0-9._:-]`，单项不超过 128 字符。
+
+### 4. Validation & Error Matrix
+
+| 条件 | 行为 |
+| --- | --- |
+| 缺省或从未保存 | 过滤默认五项 |
+| 保存空串 | 关闭过滤，原样转发 |
+| 含空格、`/` 等非法字符或单项超过 128 字符 | PUT 400，本次全部设置不写入 |
+| `tool_choice` 点名禁用工具 | 本地 400，上游请求数为 0 |
+| 设置清空或放行某个工具 | 只影响客户端工具；CC V2 CLI 自带的五项仍关闭 |
+| 会话中途开启或修改设置 | 工具清单变化一次：AGY V2 热进程按工具定义不同换进程或分叉，CC V2 的原工具回执按正文摘要失配走既有恢复 |
+
+### 5. Scenarios and Examples
+
+- 正常：客户端带 `Read`、`Artifact`、`DesignSync`、`mcp__x__Artifact`，上游只收到 `Read` 与 `mcp__x__Artifact`。
+- 边界：没有命中时正文字节与客户端一致，不额外重新序列化。
+- 错误用法：在 AGY 的函数声明转换或 CC V2 发送器里各自按网关设置过滤客户端工具，四条路径规则不一致。正确处理：客户端工具只在网关入口过滤一次；CC V2 只用启动设置关闭 CLI 自带的那一份。
+- 错误用法：只靠 `--tools ""` 或 PreToolUse 拒绝。正确处理：同时用官方 `enableArtifact` 与 `permissions.deny` 两个配置项；本机 2.1.293 实测整名拒绝会去掉对应工具，未知工具名不会让设置失效。
+
+### 6. Tests Required
+
+- `blocked_client_tool_names_match_exactly`：解析去重、精确匹配、`tool_choice` 拒绝和空列表不处理。
+- `blocked_client_tools_are_removed_before_forwarding`：生成入口重新序列化与原字节保留、count_tokens 上游正文、生成与计数两条入口的本地 400、清空设置后原样转发。
+- `blocked_client_tools_setting_validates_and_hot_reloads`：GET 默认值、非法值原子拒绝、保存与清空后的热加载和回读。
+- `images/account/test_tui_startup.py::test_cli_settings_disable_builtin_claude_ai_tools`：启动参数 `--settings` 含 `enableArtifact:false` 与五项拒绝规则，原 PreToolUse 拒绝钩子和 `--tools ""` 不变。
+
 ## Scenario: AGY多平台请求记录与受控阶段采集
 
 ### 1. Scope / Trigger
