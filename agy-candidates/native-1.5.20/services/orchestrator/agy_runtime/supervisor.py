@@ -4,6 +4,7 @@ import base64
 import copy
 import hashlib
 import json
+import logging
 import os
 import queue
 import shutil
@@ -34,9 +35,21 @@ TOOL_WAIT_SECONDS = 3600
 # 账号发送器 HTTP 入口接收 128 MiB 信封，其中包含公共请求正文和路由元数据。
 SUPERVISOR_COMMAND_LIMIT = 128 * 1024 * 1024
 EXTRA_WORKER_IDLE_SECONDS = 120
+WORKER_RSS_BUDGET = 256 * 1024 * 1024
 REQUEST_SECONDS = 120
 GENERATION_SECONDS = 240
 DEADLINE_SKEW_SECONDS = 5
+
+
+def _resident_bytes(process):
+    if process.poll() is not None:
+        return None
+    try:
+        pages = int(Path(f'/proc/{process.pid}/statm').read_text().split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+    # 退出的子进程已不再对应本次 PID 采样。
+    return pages * os.sysconf('SC_PAGE_SIZE') if process.poll() is None else None
 
 
 def deadline(value: int, budget: int = REQUEST_SECONDS) -> float:
@@ -168,7 +181,7 @@ class Worker:
                 raise InputError('supervisor_closed')
             if time.monotonic() >= until:
                 raise InputError('request_deadline_exceeded')
-            self.process = subprocess.Popen([sys.executable, '-P', '-m', 'agy_runtime.kernel',
+            self.process = subprocess.Popen([sys.executable, '-B', '-P', '-m', 'agy_runtime.kernel',
                 '--config', str(self.folder / 'config.json'), '--state-dir', str(self.folder / 'state')],
                 env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 start_new_session=True)
@@ -366,7 +379,7 @@ class Supervisor:
         self.reaper.start()
 
     def reap_idle(self):
-        """保留一个基础热进程，按各自寿命回收额外热进程和模板。@return 无。"""
+        """回收已过期的空闲进程及超出 RSS 份额的空闲 Python 子进程。@return 无。"""
         while True:
             with self.condition:
                 if self.closed:
@@ -400,8 +413,25 @@ class Supervisor:
                     idle.extend(sorted(available, key=lambda worker: (not worker.parked, worker.last_used))[:excess])
                 for worker in idle:
                     worker.busy=True
+                candidates = [(worker, worker.process, worker.last_used) for worker in self.workers
+                              if not worker.busy and not worker.parked and worker.process is not None]
                 if not idle:
                     self.condition.wait(1)
+            for worker, process, last_used in candidates:
+                resident = _resident_bytes(process)
+                if resident is None or resident <= WORKER_RSS_BUDGET:
+                    continue
+                with self.condition:
+                    # 热进程回到空闲也可能已接过一轮，旧采样必须重新验证。
+                    if (self.closed or worker not in self.workers or worker.busy or worker.parked
+                            or worker.process is not process or worker.last_used != last_used
+                            or any(job['worker'] is worker and not job['finished'].is_set()
+                                   for job in self.jobs.values())):
+                        continue
+                    worker.busy = True
+                    idle.append(worker)
+                logging.getLogger(__name__).info('回收完全空闲的 AGY Python worker pid=%s rss=%s budget=%s',
+                                                 process.pid, resident, WORKER_RSS_BUDGET)
             for worker in idle:
                 worker.close()
                 with self.condition:
@@ -832,6 +862,9 @@ class Supervisor:
             if value.get('disable_safety_filtering'):payload['disable_safety_filtering']=True
             if value.get('capture_enabled') and value.get('full_egress'):payload['full_egress']=True
             worker.send(payload)
+            del payload
+            # V1 回填使用原始前缀的对象等值比较。只保留该比较所需的 contents。
+            value['body'] = {key: item for key, item in value['body'].items() if key == 'contents'}
             while True:
                 event = worker.next(until)
                 kind = event.get('type')
@@ -881,12 +914,15 @@ class Supervisor:
                             job['tool_wait_published'] = True
                         else:
                             job['waiting'] = False
+                            value.pop('body', None)
                             job['final_status'] = 'error' if event.get('control_error_code') else 'completed'
                 if kind == 'tool_continuation_accepted':
                     job['tool_results_accepted'] = True
                 if kind == 'tool_turn_finalized':
-                    job['waiting'] = False
-                    job['final_status'] = event.get('status')
+                    with self.condition:
+                        job['waiting'] = False
+                        value.pop('body', None)
+                        job['final_status'] = event.get('status')
                 if kind == 'rejected' and value.get('capture_enabled'):
                     # 解析拒绝没有原生提交，仍让网关保存同次脱敏入站。
                     event['capture_status'] = 'queued'
@@ -935,6 +971,7 @@ class Supervisor:
                                   and not job.get('claimed') else None)
                 # 完成条目只保留有限的去重标识，不保留AT、提示词或工具结果。
                 job['value'] = {'request_id': value['request_id'], 'api_token_id': value['api_token_id'], 'model': value.get('model')}
+                value.pop('body', None)
                 job.pop('calls', None)
             try:
                 self.emit('job_finalized', value['request_id'], status=job.get('final_status', 'error' if failed else 'prepared'),
@@ -977,6 +1014,12 @@ class Supervisor:
                 restore_state, restore_reason = 'unavailable', 'template_failed'
             else:
                 restore_state, restore_reason = 'waiting', None
+            jobs = sum(not job['finished'].is_set() for job in self.jobs.values())
+            waiting = sum(job['waiting'] for job in self.jobs.values())
+            now = time.monotonic()
+            receipts = any(job.get('continuation_digest') and job['until'] > now for job in self.jobs.values())
+            controller = memory(os.getpid())
+            rss = (controller or {}).get('Rss')
             return {'state': 'busy' if active else 'ready', 'capacity_protocol': 1,
                 'allocated_workers': len(self.workers)+self.search_slots,
                 'workers': len(live), 'active': active, 'idle_workers': len(idle),
@@ -984,9 +1027,12 @@ class Supervisor:
                 'idle_identity': [{'pid': worker.ready['native_pid'], 'credential_generation': worker.key[0],
                     'capture_enabled': worker.key[3]} for worker in idle],
                 'warming_workers': sum(worker.prewarming for worker in self.workers),
-                'tool_waiting': sum(job['waiting'] for job in self.jobs.values()), 'max_workers': self.config['max_workers'],
+                'tool_waiting': waiting, 'max_workers': self.config['max_workers'],
+                'jobs': jobs, 'controls': len(self.controls),
+                'retirable': not (self.closed or self.workers or self.search_slots or jobs or self.controls or receipts),
+                'supervisor_rss_bytes': rss * 1024 if rss is not None else None,
                 'headless_searches': sum(job['value'].get('type')=='search' for job in self.jobs.values()),
-                'controller': memory(os.getpid()), 'image_bytes': self.pool.decoded_bytes,
+                'controller': controller, 'image_bytes': self.pool.decoded_bytes,
                 'cgroup_memory':cgroup_memory(),
                 'image_decode_calls': self.pool.decode_calls, 'image_scope': 'account_workers',
                 'restore': {'schema_version':1,'state':restore_state,
@@ -1060,6 +1106,7 @@ class Supervisor:
 
 def main():
     """提供账号发送器使用的私有监督协议。@return 进程退出码。"""
+    sys.dont_write_bytecode = True
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', type=Path, required=True)
     args = parser.parse_args()
@@ -1076,6 +1123,7 @@ def main():
                 if len(line) > SUPERVISOR_COMMAND_LIMIT or not line.endswith(b'\n'):
                     raise InputError('supervisor_input_limit')
                 value = json.loads(line)
+                del line
                 if not isinstance(value, dict) or type(value.get('schema_version')) is not int or value['schema_version'] != 1:
                     raise InputError('invalid_supervisor_input')
                 kind = value.get('type')
@@ -1106,6 +1154,9 @@ def main():
             except Exception as error:
                 supervisor.emit('rejected', value.get('request_id') if isinstance(value, dict) else None,
                     code=str(error) if isinstance(error, InputError) else 'invalid_supervisor_input')
+            finally:
+                value = None
+                line = None
     finally:
         supervisor.close()
     return 0

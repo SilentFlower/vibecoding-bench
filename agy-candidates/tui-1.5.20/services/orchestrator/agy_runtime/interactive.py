@@ -1067,9 +1067,12 @@ class Conversation:
             if steps:
                 terminal = self._resume_seed(image, proxy, steps, until, cancelled)
             self.pending_seed = None
+            del steps, history_images
         tui_history.attach_images(images, self.work, terminal, until, cancelled,
                                   clear_previous=self.input_image_count > 0)
         self.input_image_count = len(images)
+        # 图片已进入原厂编辑区，长流期间只需保留附件数量核对转录。
+        del images
         # 固定说明占据编辑器命令位，原始问题仍完整出现在同一条用户输入里。
         prompt = editor_prompt(prompt)
         self.prompt = prompt

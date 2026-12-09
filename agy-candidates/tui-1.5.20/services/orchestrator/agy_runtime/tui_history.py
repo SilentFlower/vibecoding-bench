@@ -8,8 +8,9 @@ from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 
-from runtime_files import atomic_json
 from dataclasses import dataclass
+
+import runtime_files
 
 from .contract import InputError
 from .credentials import read_private
@@ -32,6 +33,24 @@ def _invalid(field):
 
 def _encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+
+
+def json_parts(value, *, sort_keys=False):
+    """按原 JSON 规则逐段编码。@param value 历史对象。@param sort_keys 是否按键排序。@return 文本片段迭代器。"""
+    encoder = json.JSONEncoder(ensure_ascii=False, separators=(',', ':'), allow_nan=False, sort_keys=sort_keys)
+    for part in encoder.iterencode(value):
+        # JSONEncoder 可能一次产出整段文本。限制后续 UTF-8 编码的临时副本。
+        if len(part) <= 65536:
+            yield part
+        else:
+            for offset in range(0, len(part), 65536):
+                yield part[offset:offset + 65536]
+
+
+def write_history_parts(path, parts):
+    """按宿主能力原子发布历史。@param path 原会话内的目标文件。@param parts 有序文本片段。@return 无。"""
+    runtime_files.atomic_text(path, parts if getattr(runtime_files, 'ATOMIC_TEXT_PARTS_PROTOCOL', 0) == 1
+                              else ''.join(parts))
 
 
 @dataclass
@@ -58,9 +77,10 @@ class History:
     def save(self, folder):
         """在当前原生会话的私有目录分项保存页。@param folder 已核对的会话目录。@return 无。"""
         directory = private_dir(folder / 'client-history-pages')
+        encoder = json.JSONEncoder(ensure_ascii=False)
         for index, page in enumerate(self.pages):
-            atomic_json(directory / f'{index}.json', {'text': page})
-        atomic_json(directory / 'index.json', {'count': len(self.pages), 'reader': self.reader})
+            write_history_parts(directory / f'{index}.json', encoder.iterencode({'text': page}))
+        runtime_files.atomic_json(directory / 'index.json', {'count': len(self.pages), 'reader': self.reader})
 
     def digest(self):
         """绑定导入资料与受管检查点。@return 页内容及只读工具身份的 SHA-256。"""
@@ -261,21 +281,30 @@ def _tool_record(operation, entry, field, images, messages):
 def client_history(turns, *, messages=False):
     """归档当前问题之前的客户端消息。@param turns 早于当前问题的原始轮次。@param messages 工具结果来自受信 Messages 入口。@return 当前请求私有历史。"""
     images = []
-    rows = (_encode(row) for row in _client_records(turns, images, messages))
-    source = '\n'.join(rows).encode()
+    def parts():
+        for index, row in enumerate(_client_records(turns, images, messages)):
+            if index:
+                yield '\n'
+            yield from json_parts(row)
+
     pages = []
-    cursor = 0
-    while cursor < len(source):
-        end = min(cursor + PAGE_BYTES, len(source))
-        if end < len(source):
-            while source[end] & 0xc0 == 0x80:
+    pending = bytearray()
+    for part in parts():
+        pending.extend(part.encode())
+        start = 0
+        while len(pending) - start > PAGE_BYTES:
+            end = start + PAGE_BYTES
+            while pending[end] & 0xc0 == 0x80:
                 end -= 1
-            # 优先在可见记录边界分段，超长的单条记录也保持完整可逆。
-            cut = source.rfind(b'\n', cursor, end)
-            if cut > cursor:
+            # 保留旧检查点使用的页边界。优先切在换行处，其余按 UTF-8 字符切分。
+            cut = pending.rfind(b'\n', start, end)
+            if cut > start:
                 end = cut + 1
-        pages.append(source[cursor:end].decode())
-        cursor = end
+            pages.append(pending[start:end].decode())
+            start = end
+        del pending[:start]
+    if pending:
+        pages.append(pending.decode())
     return History(pages, images)
 
 

@@ -2637,6 +2637,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - `AgyAccessSnapshot`为account_id、credential_generation、access_token、expires_at、email，拒绝refresh_token。`AgyToolCompletion`为request、api_token_id、previous_request_id、body；旧工具控制不携带凭据。
 - `agy_runtime.tool_schema.normalize(schema, path='', changes=None)` 返回独立工具 Schema，接收 `functionDeclarations[].parameters` 与 `parametersJsonSchema`。`changes` 可记录 `{path, action}`，原工具定义保持原样。
 - `AgySenderConfig`包含protocol_version、完整source_sha256、module_root、binary_path、work_root、max_workers和memory_mib。原生V1使用协议1，内部监督信封schema_version=1，命令submit/prepare/finish_tools/status/cancel/shutdown，事件持续到job_finalized。V2配置和回执见[候选登记与改选](#agy-candidate-selection)。
+- AGY 1.5.20 私有 `status` 增加 `retirable: bool`、`jobs: int`、`controls: int` 和 `supervisor_rss_bytes: int | null`。RSS 采用字节，活动、已分配、可复用空闲和工具等待沿各自计数。
 - AGY 监督器 `restore.failure` 和环境摘要 `criu.failure` 可包含 `{stage:string,reason:string}`。`agy_runtime.criu.read_failure` 核对允许的阶段和原因组合。历史回执可省略该字段。
 - `AgyController(sender, root, criu, work_root)` 由可信入口传入 `agy.work_root`，在账号发送器容器内处理已核验的观察器与原生进程。
 - `native_event.event.control_http_status` 是可选整数，记录失败终态已收到的 AGY 控制 HTTP 4xx/5xx。旧内核可省略该字段。Gemini 公开 `error.code` 使用已核对的状态码。
@@ -2645,6 +2646,8 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 ### 3. Contracts
 
 - 候选复用API令牌账号白黑名单、平台、active、凭据ready、已观测model_mappings、冷却、原队列/RPM/并发许可和维护门禁。AGY 默认使用已登记的 1.5.20 V2，现役显式选择按[登记与改选](#agy-candidate-selection)使用对应后端。公开名与原生 MODEL_* 或整数 ID 由受信目录映射。
+- 待分配或执行的作业、控制命令、活跃或空闲原生进程、退出中的原生进程、模板及尚有效的内存工具回执都保护监督器。彻底清空后才回复 `retirable=true`。停止回执及按需重建的宿主约定见[AGY 跨模型进程复用与 CRIU 启动](../../gateway/backend/service-architecture.md#scenario-agy-跨模型进程复用与-criu-启动)。
+- 发送器以 `python3 -B -P` 启动监督器并设置 `PYTHONDONTWRITEBYTECODE=1`。V1 同样用 `-B -P` 启动其 Python 子进程。V1 超 256 MiB 的非模板空闲 Python 子进程经锁外探测、锁内复核占用及最近使用时间后，锁外关闭。物理名额在真实关闭后归还。
 - 公共目录把令牌可见且可用的 `gemini-*` 模型的 `low`、`medium`、`high`、`tiered`、`xhigh` 后缀版本合并为一条基础名称。相同基础名称跨账号去重。Claude、GPT 和管理端账号原生目录保留实际名称。
 - 带档位的 Gemini 名称仍按完整名称匹配。基础名称显式给出有效档位时先匹配该档位，再匹配真实的同名无后缀型号。`thinkingLevel` 优先于 `thinkingBudget`，`MINIMAL` 视为 `low`，预算 `0–1024`、`1025–8192`、`-1` 或 `8193` 及以上分别对应 `low`、`medium`、`high`。省略档位时先找真实同名型号，再按 `high`、`medium`、`low`、`tiered`、`xhigh` 匹配目录。相同优先级继续按原账号负载排序。
 - 基础名称和变体都只从令牌权限内账号的真实目录映射到原生执行 ID。目录存在且没有有效映射返回 Gemini 404。当前令牌无可见目录或已知模型暂不可用时沿原 503 路径。网关在原始入站采集后消费 `thinkingConfig`，通过已有私有协议发送目录型号及其执行 ID。请求诊断保留客户端模型名和实际提交的原生 ID，认证恢复和工具续轮沿用选定型号。
@@ -2799,7 +2802,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 正常。先验证同批签名发行并拉取或离线加载账号镜像，提取归档并核对 SHA-256，再向同一环境分别登记。若 GET 返回代次 `3` 和当前 `null`，排空后用下列正文选择 V2。
 
 ```json
-{"expected_generation":3,"expected_kernel":null,"kernel":"613131af263beb7b24caec536f1fee6342cc0eaca5b4209aa83b83d5c28dc385"}
+{"expected_generation":3,"expected_kernel":null,"kernel":"05becc9e29d5add7efdb52958d3fff76730a67b159a2f130384bad02a53428fd"}
 ```
 
 - 缺省。首启和原 1.5.9 环境重建会选择现批 V2。切换现役内核须提交当前代次和目标摘要。
@@ -2920,6 +2923,9 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 
 - 冷导入按原序记录旧调用和结果的原始 ID、名字、调度标记和业务数据。历史调用一律作为已结束的文字资料。最后一次回填后的新问题及图片进入当轮。新版导入不要求声明 `read_client_history` 或扩大调用方的工具许可。旧适配需要分页且禁止额外工具时，使用 `agy_tui_history_reader_required`。
 - 热续的 `user_followup` 只暂存于原批次最后一项的内部回执。整批结果核对完成后，MCP 回包先交付标明来源的用户文本，再交付原结果的文本表示。含追加文字的回包使用 `content`。原入站工具结果、`isError` 和历史身份独立保留。
+- V2 将到期空闲终端从可复用集合摘除，在条件锁外关闭。退出前继续占用物理名额。长流及工具等待期间，作业仅保留续轮所需的策略、原调用和历史摘要。需恢复的公开轮次存入有界暂存，大轮次写入随作业关闭的私有临时文件。附件进入编辑区后释放图片引用。先完成终态和恢复证明，再释放作业正文与缓冲。
+- V2 用原规范化 JSON 字节逐段计算 SHA-256，保持 `session.json` 的逐轮链式历史身份及旧可见档案的摘要和长度。读页沿原 UTF-8 边界。宿主声明 `ATOMIC_TEXT_PARTS_PROTOCOL=1` 时逐段原子发布，旧宿主接收完整字符串。编码或发布失败时保留原档案。原生历史按步写入同一 SQLite 事务。
+- 已完成工具回填只暂存调用方、历史摘要和原到期时间。V2 在写入及巡检时清理过期条目，最多保留 256 条。回读仍核对原身份和有效期。
 - Gemini 的结果附件从 `functionResponse.parts[].inlineData` 读取。Messages 的结果附件从原工具结果的 `content[].source` 读取，只在冷导入时转换。公共结果原文参与活跃工具身份、重放键及旧会话前缀核对。普通工具 JSON 中的同名字段保持原值。
 
 ### 4. Validation & Error Matrix
@@ -2972,6 +2978,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - `test_tui_import_preserves_native_history_for_streaming_and_json` 核对两种输出格式的完整历史和旧候选读页。固定 CLI 的历史超时回环核对超长旧用户段及模型正文进入首包、工具只送达一次。`test_tui_mcp_names_reserve_space_for_the_cli_prefix` 核对实际 stdio 回包中的用户文字和原始工具结果。
 - 上述用例同时核对截断调用、空参数对象、重复采样和参数失配。双工具 PTY 回环在扣留尾帧时验证 Messages 已开首块，完整批次使用原 ID 回填一次。另核对开流后批次失配与客户端断开时的原作业收口。
 - `test_agy_artifact` 核对独立解释器的纯文本形态、原工具身份和规则摘要，并重建两份固定候选及登记包。
+- `test_agy_resource_efficiency` 核对锁外关闭及物理名额、字节码、长流和工具等待期间的正文释放、续轮恢复、回执驱逐、旧摘要逐字节一致及原子写盘回滚。
 - `test_agy_artifact` 断言 `native_text` 的实测规则、幂等性、用户轮整理与模型轮保持原文，以及整理后为空时的拒绝记录。`test_agy_artifact` 另断言 15.1 至 17.0 新增字符保留，18.0 新增、未分配、非字符和私用字符丢弃，以及 `unicode17` 的区间数、码位数与非字符覆盖；登记包新增 `unicode17.py`。`verify_agy_native_loopback.py --terminal-text --capture-off` 经真实原厂进程核对压缩输出、U+1FAE9 与 U+1FABE、非字符和未分配码位、制表符、单独回车、粘贴结束序列后的 `/quit`、零宽连接符和首尾空白：原生记录与原版实收逐字等于整理结果，原始历史续轮沿同一热进程和原生会话，整理后为空零模型调用。
 - `test_agy_artifact` 验证 `maxOutputTokens=1` 和 `65536` 都可提交文本。原厂回环核对 `gemini-4-hydrogen-high` 的主模型请求仍使用原厂上限 `16384`，每轮主模型只提交一次。
 - `verify_agy_gemini.py` 核对两个入站协议的私有来源、错 ID 与一次消费。历史图片的回环同时核对真实像素、原检查点恢复及新工具回填。

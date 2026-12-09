@@ -5,23 +5,25 @@ use std::io::{Error as IoError, Result as IoResult, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::http::StatusCode;
 use axum::response::Response;
 use futures_util::StreamExt;
+use libc::{_SC_PAGESIZE, sysconf};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::runtime::Handle;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::sync::{Mutex, MutexGuard, Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_stream::wrappers::ReceiverStream;
+use tracing::info;
 use uuid::Uuid;
 
 use crate::error::AppError;
@@ -30,11 +32,23 @@ use crate::service::agy_contract::{
 };
 use crate::service::runtime_transport::{SenderConfig, now_ms, read_config};
 
-/// 单账号监督进程池；热配置更换前要求原活动已收口。
+const SUPERVISOR_RSS_BUDGET: u64 = 256 * 1024 * 1024;
+const SUPERVISOR_REAP_INTERVAL: Duration = Duration::from_secs(15);
+
+/// 单账号监督进程池，热配置更换前要求原活动已收口。
 #[derive(Default)]
 pub struct AgyPool {
-    controller: Mutex<Option<Arc<Controller>>>,
+    state: Mutex<PoolState>,
+    retired: Notify,
+    reaper: OnceLock<()>,
     capacity_lock: Mutex<()>,
+}
+
+#[derive(Default)]
+struct PoolState {
+    controller: Option<Arc<Controller>>,
+    epoch: u64,
+    retiring: bool,
 }
 
 struct Subscriber {
@@ -125,6 +139,28 @@ fn write_private(path: &Path, value: &Value) -> Result<(), AppError> {
 }
 
 impl Controller {
+    async fn idle(&self) -> bool {
+        let requests = self.requests.lock().await;
+        requests.is_empty() && self.active.lock().await.is_empty()
+    }
+
+    async fn resident_bytes(&self) -> Option<(u32, u64)> {
+        let mut child = self.child.lock().await;
+        if child.try_wait().ok()?.is_some() {
+            return None;
+        }
+        let pid = child.id()?;
+        let statm = fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+        let pages = statm.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+        // 始终核对这个子进程句柄，只用前后均存活的 PID 采样。
+        if child.try_wait().ok()?.is_some() {
+            return None;
+        }
+        // sysconf 只读取当前系统页大小。
+        let page_size = u64::try_from(unsafe { sysconf(_SC_PAGESIZE) }).ok()?;
+        Some((pid, pages.checked_mul(page_size)?))
+    }
+
     async fn send(&self, value: &Value) -> Result<(), AppError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(unavailable());
@@ -261,10 +297,101 @@ impl Drop for CancelOnDrop {
 }
 
 impl AgyPool {
+    fn start_reaper(self: &Arc<Self>) {
+        self.reaper.get_or_init(|| {
+            let pool = Arc::downgrade(self);
+            tokio::spawn(async move {
+                loop {
+                    sleep(SUPERVISOR_REAP_INTERVAL).await;
+                    let Some(pool) = pool.upgrade() else {
+                        break;
+                    };
+                    pool.reap_idle_supervisor(SUPERVISOR_RSS_BUDGET).await;
+                }
+            });
+        });
+    }
+
+    async fn reap_idle_supervisor(&self, budget: u64) {
+        let (controller, epoch) = {
+            let state = self.state.lock().await;
+            let Some(controller) = state.controller.as_ref() else {
+                return;
+            };
+            if controller.closed.load(Ordering::Acquire) || !controller.idle().await {
+                return;
+            }
+            (controller.clone(), state.epoch)
+        };
+        let Some((pid, rss)) = controller.resident_bytes().await else {
+            return;
+        };
+        if rss <= budget {
+            return;
+        }
+        let Ok(event) = controller
+            .query(json!({"schema_version":1,"type":"status"}))
+            .await
+        else {
+            return;
+        };
+        let status = &event["status"];
+        // 旧候选没有明确的空闲证明，仍按原生命周期驻留。
+        if event["type"] != "status"
+            || status["retirable"] != true
+            || ["active", "jobs", "controls", "idle_workers", "tool_waiting"]
+                .iter()
+                .any(|key| status[*key].as_u64() != Some(0))
+        {
+            return;
+        }
+        {
+            // 容量控制在登记订阅前也可能已取得控制器。
+            let Ok(_capacity) = self.capacity_lock.try_lock() else {
+                return;
+            };
+            let mut state = self.state.lock().await;
+            // 探测期间的新准入即使已收口，也会使先前的空闲证明失效。
+            if state.epoch != epoch
+                || !state
+                    .controller
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &controller))
+                || controller.closed.load(Ordering::Acquire)
+                || !controller.idle().await
+            {
+                return;
+            }
+            state.controller.take();
+            state.retiring = true;
+        }
+        info!(pid, rss, budget, "回收完全空闲的 AGY 监督器");
+        controller.stop().await;
+        let mut state = self.state.lock().await;
+        state.retiring = false;
+        self.retired.notify_waiters();
+    }
+
+    async fn admission(&self) -> MutexGuard<'_, PoolState> {
+        loop {
+            let mut state = self.state.lock().await;
+            if !state.retiring {
+                state.epoch = state.epoch.wrapping_add(1);
+                return state;
+            }
+            // 原代停止回执落盘后才能经过原对账门重建。等待期间释放池锁。
+            let retired = self.retired.notified();
+            tokio::pin!(retired);
+            retired.as_mut().enable();
+            drop(state);
+            retired.await;
+        }
+    }
+
     /// 发送器停止接单后关闭空闲监督器。@return 实际进程退出，活动业务保留原对账保护。
     pub(super) async fn shutdown_idle(&self) {
-        let state = self.controller.lock().await;
-        let Some(controller) = state.as_ref() else {
+        let state = self.admission().await;
+        let Some(controller) = state.controller.as_ref() else {
             return;
         };
         let idle = controller.active.lock().await.is_empty();
@@ -281,7 +408,7 @@ impl AgyPool {
         api_token_id: i64,
         first_output_timeout: bool,
     ) -> Result<(), AppError> {
-        let controller = self.controller.lock().await.clone();
+        let controller = self.state.lock().await.controller.clone();
         let Some(controller) = controller else {
             return Ok(());
         };
@@ -311,13 +438,9 @@ impl AgyPool {
         input: AgyToolCompletion,
         deadline: Instant,
     ) -> Result<Value, AppError> {
-        let controller = self
-            .controller
-            .lock()
-            .await
-            .as_ref()
-            .cloned()
-            .ok_or_else(unavailable)?;
+        let mut state = self.state.lock().await;
+        state.epoch = state.epoch.wrapping_add(1);
+        let controller = state.controller.as_ref().cloned().ok_or_else(unavailable)?;
         if input.api_token_id < 1
             || Uuid::parse_str(&input.previous_request_id).is_err()
             || !input.body.is_object()
@@ -339,6 +462,7 @@ impl AgyPool {
                 },
             );
         }
+        drop(state);
         let result=async {
             let mut value = json!({"schema_version":1,"type":"finish_tools","request_id":id,
                 "account_id":input.request.account_id,"environment_id":input.request.environment_id,
@@ -375,13 +499,13 @@ impl AgyPool {
     }
 
     async fn controller(
-        &self,
+        self: &Arc<Self>,
         config: &SenderConfig,
         config_path: &str,
+        state: &mut PoolState,
     ) -> Result<Arc<Controller>, AppError> {
         let identity = controller_identity(config)?;
-        let mut state = self.controller.lock().await;
-        if let Some(controller) = state.as_ref() {
+        if let Some(controller) = state.controller.as_ref() {
             if controller.identity == identity && !controller.closed.load(Ordering::Acquire) {
                 return Ok(controller.clone());
             }
@@ -396,10 +520,22 @@ impl AgyPool {
         if controller_identity(&config)? != identity {
             return Err(unavailable());
         }
-        let native = config.agy.as_ref().ok_or_else(unavailable)?;
-        if let Some(controller) = state.as_ref() {
+        if let Some(controller) = state.controller.as_ref() {
             controller.stop().await;
         }
+        let controller =
+            Self::start_controller(&config, restore_allowed(config_path)?, identity).await?;
+        state.controller = Some(controller.clone());
+        self.start_reaper();
+        Ok(controller)
+    }
+
+    async fn start_controller(
+        config: &SenderConfig,
+        restore: bool,
+        identity: String,
+    ) -> Result<Arc<Controller>, AppError> {
+        let native = config.agy.as_ref().ok_or_else(unavailable)?;
         let root = PathBuf::from(&native.work_root);
         if requires_reconciliation(&root)? {
             return Err(AppError::ServiceUnavailable(
@@ -427,11 +563,12 @@ impl AgyPool {
             "source_sha256":native.source_sha256,"session_root":session_root,
             "tui_catalog":native.tui_catalog,"adapter_revision":native.adapter_revision,
             "work_root":generation_root.join("state"),"max_workers":native.max_workers,"memory_mib":native.memory_mib,
-            "restore_allowed":restore_allowed(config_path)?,
+            "restore_allowed":restore,
             "proxy_url":config.proxy_url,"capture_enabled":false,"capture_root":"/flows/api/agy-prepared"}),
         )?;
         let mut child = Command::new("python3")
             .args([
+                "-B",
                 "-P",
                 "-m",
                 if native.is_tui() {
@@ -444,6 +581,7 @@ impl AgyPool {
             .arg(&path)
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("TMPDIR", &generation_root)
             .env("AGY_CAPTURE_NATIVE_TLS", "1")
             .env(
@@ -572,13 +710,12 @@ impl AgyPool {
             .await
             .map_err(|_| unavailable())?
             .map_err(|_| unavailable())?;
-        *state = Some(controller.clone());
         Ok(controller)
     }
 
     /// 发送独立AGY请求并交付原生私有事件流。@param config 原账号配置。@param config_path 私有配置入口。@param submission 已准入信封。@param deadline 原单调截止。@param operation 冻结的操作。@param session 已按客户隔离的会话键。@param previous_tool_attempt 原工具等待尝试。@param project_text 是否转发已归属的 TUI 正文。@return 私有NDJSON响应。
     pub(super) async fn submit(
-        &self,
+        self: &Arc<Self>,
         config: &SenderConfig,
         config_path: &str,
         submission: AgySubmission,
@@ -653,7 +790,7 @@ impl AgyPool {
     /// 在同池准备实际空闲进程。@param config 当前配置。@param config_path 私有配置入口。
     /// @param input 预热归属及 AT 快照。@param deadline 原单调截止。@return 私有终态事件流。
     pub(super) async fn warm(
-        &self,
+        self: &Arc<Self>,
         config: &SenderConfig,
         config_path: &str,
         input: AgyWarmPreparation,
@@ -669,7 +806,7 @@ impl AgyPool {
     }
 
     async fn run_job(
-        &self,
+        self: &Arc<Self>,
         config: &SenderConfig,
         config_path: &str,
         request_id: String,
@@ -677,9 +814,13 @@ impl AgyPool {
         mut value: Value,
         deadline: Instant,
     ) -> Result<Response, AppError> {
-        let controller = timeout_at(deadline, self.controller(config, config_path))
-            .await
-            .map_err(|_| unavailable())??;
+        let (state, controller) = timeout_at(deadline, async {
+            let mut state = self.admission().await;
+            let controller = self.controller(config, config_path, &mut state).await?;
+            Ok::<_, AppError>((state, controller))
+        })
+        .await
+        .map_err(|_| unavailable())??;
         // 只向已声明工具交接能力的原进程传递前一尝试。
         if value.get("previous_tool_attempt").is_some() && !controller.tool_handoff.load(Ordering::Acquire) {
             return Err(unavailable());
@@ -723,6 +864,7 @@ impl AgyPool {
             );
             controller.active.lock().await.insert(request_id.clone());
         }
+        drop(state);
         let guard = CancelOnDrop {
             controller: controller.clone(),
             request_id: request_id.clone(),
@@ -758,7 +900,7 @@ impl AgyPool {
 
     /// 读取实际仍在执行或等待工具的请求数。@return 当前物理活动数。
     pub async fn active(&self) -> u64 {
-        if let Some(controller) = self.controller.lock().await.as_ref() {
+        if let Some(controller) = self.state.lock().await.controller.as_ref() {
             controller.active.lock().await.len() as u64
         } else {
             0
@@ -767,7 +909,7 @@ impl AgyPool {
 
     /// 按受信配置应用容量，并核对监督器回执。@param config_path 私有配置入口。@param authorize 当前请求的绑定校验。@return 已实际应用的物理上限。
     pub(super) async fn apply_capacity(
-        &self,
+        self: &Arc<Self>,
         config_path: &str,
         authorize: impl FnOnce(&SenderConfig) -> Result<(), AppError>,
     ) -> Result<usize, AppError> {
@@ -779,7 +921,9 @@ impl AgyPool {
             return Err(AppError::Conflict("AGY V2 环境停止后可调整容量".into()));
         }
         let target = selected.max_workers;
-        let controller = self.controller(&config, config_path).await?;
+        let mut state = self.admission().await;
+        let controller = self.controller(&config, config_path, &mut state).await?;
+        drop(state);
         let result = controller
             .query(
                 json!({"schema_version":1,"type":"capacity","max_workers":target,
@@ -798,11 +942,12 @@ impl AgyPool {
 
     /// 查询已有监督器的实际状态，保持休眠环境。@param config 当前绑定配置。@return 只读资源分项或当前状态。
     pub async fn status(&self, config: &SenderConfig) -> Value {
-        let state = self.controller.lock().await;
-        let Some(controller) = state.as_ref() else {
-            let stale = config.agy.as_ref().is_some_and(|agy| {
-                requires_reconciliation(Path::new(&agy.work_root)).unwrap_or(true)
-            });
+        let state = self.state.lock().await;
+        let Some(controller) = state.controller.as_ref() else {
+            let stale = !state.retiring
+                && config.agy.as_ref().is_some_and(|agy| {
+                    requires_reconciliation(Path::new(&agy.work_root)).unwrap_or(true)
+                });
             return json!({"state":if stale {"reconcile"} else {"unprepared"},
                 "capacity_protocol":1,"workers":0,"allocated_workers":0,"active":0,"idle_workers":0,
                 "selected_backend":config.agy.as_ref().map(|agy| agy.backend()),
@@ -882,6 +1027,216 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> IoResult<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scopeguard::guard;
+    use std::env::temp_dir;
+
+    async fn wait_for_marker(path: &Path) {
+        timeout(Duration::from_secs(3), async {
+            while !path.is_file() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    fn supervisor_fixture(root: &Path) -> SenderConfig {
+        let package = root.join("agy_runtime");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join("fixture.py"), "schema = 1").unwrap();
+        fs::write(
+            package.join("supervisor.py"),
+            r#"
+from pathlib import Path
+import json
+import sys
+import time
+from .fixture import schema
+
+root = Path(__file__).resolve().parents[1]
+config = json.loads(Path(sys.argv[-1]).read_text())
+state = Path(config['work_root'])
+state.mkdir()
+binding = {key: config[key] for key in ('account_id', 'environment_id', 'environment_generation')}
+
+def emit(kind, **fields):
+    print(json.dumps({'type': kind, 'protocol': 'agy-account-supervisor',
+                      'schema_version': schema, **binding, **fields}), flush=True)
+
+assert sys.dont_write_bytecode
+emit('supervisor_ready', runtime_source_sha256=config['source_sha256'])
+for line in sys.stdin:
+    request = json.loads(line)
+    if request['type'] == 'status':
+        status = json.loads((root / 'status.json').read_text())
+        (root / 'probed').touch()
+        while (root / 'hold-status').exists():
+            time.sleep(.005)
+        emit('status', request_id=request['request_id'], status=status)
+    elif request['type'] == 'shutdown':
+        (root / 'closing').touch()
+        while (root / 'hold-shutdown').exists():
+            time.sleep(.005)
+        (state / 'stopped.json').write_text('{}')
+        break
+"#,
+        )
+        .unwrap();
+        fs::write(root.join("status.json"), idle_status().to_string()).unwrap();
+        serde_json::from_value(json!({
+            "binding":{"account_id":17,"environment_id":"synthetic","generation":2,
+                "endpoint":"http://localhost:8091","secret":"synthetic-service-secret-32-bytes","release_id":"synthetic"},
+            "proxy_url":"","allowed_origin":"https://cloudcode-pa.googleapis.com",
+            "agy":{"protocol_version":1,"source_sha256":"synthetic",
+                "binary_path":"/usr/local/bin/agy-1.5.20","module_root":root,"work_root":root.join("work"),
+                "max_workers":1,"memory_mib":0}
+        }))
+        .unwrap()
+    }
+
+    fn idle_status() -> Value {
+        json!({"retirable":true,"active":0,"jobs":0,"controls":0,"idle_workers":0,"tool_waiting":0})
+    }
+
+    /// 实际关闭高 RSS 子进程，新准入等停止回执后复用同一配置。@return 无。
+    #[tokio::test]
+    async fn fully_idle_supervisor_stops_outside_pool_and_rebuilds() {
+        let root = guard(
+            temp_dir().join(format!("agy-reap-{}", Uuid::new_v4())),
+            |path| {
+                let _ = fs::remove_dir_all(path);
+            },
+        );
+        let config = supervisor_fixture(&root);
+        let pool = Arc::new(AgyPool::default());
+        let old = AgyPool::start_controller(&config, true, "synthetic".into())
+            .await
+            .unwrap();
+        pool.state.lock().await.controller = Some(old.clone());
+        let (pid, rss) = old.resident_bytes().await.unwrap();
+        assert!(rss > 0);
+        fs::write(root.join("hold-shutdown"), []).unwrap();
+        let reaping = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.reap_idle_supervisor(0).await })
+        };
+        wait_for_marker(&root.join("closing")).await;
+        assert_eq!(pool.status(&config).await["state"], "unprepared");
+        let next = {
+            let pool = pool.clone();
+            let config = config.clone();
+            tokio::spawn(async move {
+                let mut state = pool.admission().await;
+                let fresh = AgyPool::start_controller(&config, true, "synthetic".into())
+                    .await
+                    .unwrap();
+                state.controller = Some(fresh.clone());
+                fresh
+            })
+        };
+        assert!(
+            timeout(Duration::from_millis(25), pool.admission())
+                .await
+                .is_err()
+        );
+        fs::remove_file(root.join("hold-shutdown")).unwrap();
+        reaping.await.unwrap();
+        let fresh = next.await.unwrap();
+        assert!(old.child.lock().await.try_wait().unwrap().is_some());
+        assert!(old.resident_bytes().await.is_none());
+        assert_ne!(fresh.resident_bytes().await.unwrap().0, pid);
+        assert_eq!(old.identity, fresh.identity);
+        assert!(!root.join("agy_runtime/__pycache__").exists());
+        pool.shutdown_idle().await;
+    }
+
+    /// RSS、双侧忙碌状态和探测期间已经结束的请求分别保护原监督器。@return 无。
+    #[tokio::test]
+    async fn incomplete_or_stale_idle_proof_keeps_supervisor() {
+        let root = guard(
+            temp_dir().join(format!("agy-reap-{}", Uuid::new_v4())),
+            |path| {
+                let _ = fs::remove_dir_all(path);
+            },
+        );
+        let config = supervisor_fixture(&root);
+        let pool = Arc::new(AgyPool::default());
+        let controller = AgyPool::start_controller(&config, true, "synthetic".into())
+            .await
+            .unwrap();
+        pool.state.lock().await.controller = Some(controller.clone());
+        pool.reap_idle_supervisor(u64::MAX).await;
+        assert!(!root.join("probed").exists());
+
+        controller.active.lock().await.insert("active".into());
+        pool.reap_idle_supervisor(0).await;
+        assert!(!root.join("probed").exists());
+        controller.active.lock().await.clear();
+        let (sender, _receiver) = mpsc::channel(1);
+        controller.requests.lock().await.insert(
+            "control".into(),
+            Subscriber {
+                sender,
+                api_token_id: 0,
+            },
+        );
+        pool.reap_idle_supervisor(0).await;
+        assert!(!root.join("probed").exists());
+        controller.requests.lock().await.clear();
+
+        for key in [
+            "active",
+            "jobs",
+            "controls",
+            "idle_workers",
+            "tool_waiting",
+            "retirable",
+        ] {
+            let mut status = idle_status();
+            status[key] = if key == "retirable" {
+                Value::Null
+            } else {
+                json!(1)
+            };
+            fs::write(root.join("status.json"), status.to_string()).unwrap();
+            pool.reap_idle_supervisor(0).await;
+            assert!(pool.state.lock().await.controller.is_some(), "{key}");
+        }
+
+        fs::write(root.join("status.json"), idle_status().to_string()).unwrap();
+        {
+            let _capacity = pool.capacity_lock.lock().await;
+            pool.reap_idle_supervisor(0).await;
+        }
+        assert!(pool.state.lock().await.controller.is_some());
+        fs::remove_file(root.join("probed")).unwrap();
+        fs::write(root.join("hold-status"), []).unwrap();
+        let reaping = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.reap_idle_supervisor(0).await })
+        };
+        wait_for_marker(&root.join("probed")).await;
+        {
+            let _admission = pool.admission().await;
+            controller.active.lock().await.insert("in-window".into());
+        }
+        controller
+            .dispatch(json!({"type":"job_finalized","request_id":"in-window"}), 64)
+            .await
+            .unwrap();
+        fs::remove_file(root.join("hold-status")).unwrap();
+        reaping.await.unwrap();
+        assert!(Arc::ptr_eq(
+            pool.state.lock().await.controller.as_ref().unwrap(),
+            &controller
+        ));
+        assert!(!root.join("closing").exists());
+
+        controller.stop().await;
+        controller.closed.store(false, Ordering::Release);
+        pool.reap_idle_supervisor(0).await;
+        assert!(pool.state.lock().await.controller.is_some());
+    }
 
     /// 目录热换只允许原作业报告另一个适配摘要，就绪仍核对环境登记。@return 无。
     #[test]
@@ -929,7 +1284,10 @@ mod tests {
             byte_budget: Arc::new(Semaphore::new(1)),
         });
         let pool = AgyPool {
-            controller: Mutex::new(Some(controller.clone())),
+            state: Mutex::new(PoolState {
+                controller: Some(controller.clone()),
+                ..PoolState::default()
+            }),
             ..AgyPool::default()
         };
         for (code, missing) in [
@@ -1014,7 +1372,10 @@ mod tests {
             byte_budget: Arc::new(Semaphore::new(1)),
         });
         let pool = AgyPool {
-            controller: Mutex::new(Some(controller.clone())),
+            state: Mutex::new(PoolState {
+                controller: Some(controller.clone()),
+                ..PoolState::default()
+            }),
             ..AgyPool::default()
         };
 

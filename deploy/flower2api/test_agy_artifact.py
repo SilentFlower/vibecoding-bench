@@ -226,22 +226,23 @@ from types import SimpleNamespace
 import sys
 import time
 sys.path[:0] = sys.argv[1:]
-from agy_runtime.tui_supervisor import TuiSupervisor
+from agy_runtime.tui_supervisor import TuiSupervisor, _history_key
 owner = TuiSupervisor.__new__(TuiSupervisor)
 owner.condition, owner.controls, owner.receipts = Condition(), {}, {}
 events = []
 owner.emit = lambda kind, *args, **fields: events.append(kind)
 rows = [{'role':'user','parts':[{'text':'原问题'}]}]
 call = {'name':'lookup', 'id':'only-one', 'args':{}}
+model = {'role':'model','parts':[{'functionCall':call}]}
 job = SimpleNamespace(api_token_id=1, calls=[call], receipt=None, until=time.monotonic()+60,
-    cancelled=Event(), park_requested=False, text_followup=False, model_parts=[{'functionCall':call}],
-    value={'body':{'contents':rows}, 'tool_definitions':[]})
+    cancelled=Event(), park_requested=False, text_followup=False, model_key=_history_key([model]),
+    value={'input_prefix':(len(rows), _history_key(rows)), 'tool_definitions':[]})
 owner.jobs = {'source':job}
 def finish(*, notes=(), before_result=False, **settings):
     result = {'name':'lookup','id':'only-one','response':{'ok':True}, **settings}
     parts = [{'functionResponse':result}]
     parts = [*notes, *parts] if before_result else [*parts, *notes]
-    body = {'contents':[*rows, {'role':'model','parts':job.model_parts}, {'role':'user','parts':parts}]}
+    body = {'contents':[*rows, model, {'role':'user','parts':parts}]}
     done = Event()
     owner.finish_tools({'request_id':'test','previous_request_id':'source','api_token_id':1,'body':body}, done)
     assert done.is_set()
@@ -1281,9 +1282,15 @@ with tempfile.TemporaryDirectory() as folder:
               'work_root': str(root / 'work'), 'session_root': str(root / 'sessions'),
               'binary_path': str(root / 'synthetic-binary'), 'max_workers': 1}
     reply = {'session': str(UUID(int=123)), 'text': '合成回答', 'usage': {}}
+    dispatched_values = []
+
+    def capture_turn(folder, scoped, image, value, *args):
+        dispatched_values.append(dict(value))
+        return reply, None, None
+
     with (patch.object(supervisor, 'cgroup_memory', return_value={'max_bytes': 'unlimited'}),
           patch.object(supervisor, 'ImagePool'), patch.object(supervisor, 'Output'),
-          patch.object(supervisor.TuiSupervisor, '_turn', return_value=(reply, None, None)) as turn):
+          patch.object(supervisor.TuiSupervisor, '_turn', side_effect=capture_turn)):
         owner = supervisor.TuiSupervisor(config)
         owner.pool.acquire.side_effect = lambda: os.open(os.devnull, os.O_RDONLY)
         try:
@@ -1300,8 +1307,8 @@ with tempfile.TemporaryDirectory() as folder:
                                           {'role': 'user', 'parts': [{'text': '当前问题'}]}]}})
                 with owner.condition:
                     assert owner.condition.wait_for(lambda: request_id in owner.finished, timeout=3)
-                assert turn.call_count == number
-                return turn.call_args.args[3]
+                assert len(dispatched_values) == number
+                return dispatched_values[-1]
 
             complete = '历史开头' + '字' * 80000 + '历史末尾'
             for index, stream in enumerate((True, False), 1):
@@ -1787,9 +1794,9 @@ class Actor(supervisor.interactive.Conversation):
     def ask(self, prompt, until, cancelled, *, before_write, **options):
         if prompt == '新工作区在提交前失败':
             raise InputError('agy_tui_start_failed')
+        prompts.append((prompt, bool(options.get('images'))))
         before_write()
         options['diagnostic'].observe('prompt_written_ms')
-        prompts.append((prompt, options.get('images')))
         if prompt in ('升级后提交超时', '原生预算先到'):
             raise InputError('request_deadline_exceeded')
         answer = {'session': str(UUID(int=len(actors))), 'worker_id': str(UUID(int=99)),

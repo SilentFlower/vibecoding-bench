@@ -51,6 +51,8 @@ v1 的 `updates/v3` 保持原发行格式并续签三十天有效期。新通道
 
 带 AGY 1.5.20 配套的账号镜像在 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz` 交付普通 V1 和 V2 两份配套。正常 `v3-build` 手动构建和 `v3-release` 同批构建由 `manage.py build` 编译并核验归档，发布前验收账号镜像内的实际字节。通过已验签发行的 `v3.json` 按仓库摘要拉取账号镜像，或从同批 `v3-images.tar.gz` 校验加载，两者均可恢复这份归档。
 
+归档长 317329 字节。V1 和 V2 都提供空闲证明与监督器 RSS，配合同批发送器回收完全空闲的高 RSS 监督器。
+
 在同批发行的源码目录操作。`AGY_RELEASE_MANIFEST` 指向已核验的 `v3.json`，`AGY_ENV_FILE` 和 `AGY_ENVIRONMENT_ID` 对应目标部署与反重力环境。在线或离线镜像加载沿上文入口。以下命令从已加载的同批镜像提取、校验并登记。
 
 ```bash
@@ -65,12 +67,12 @@ agy_registration_archive=agy-1.5.20-registered-candidates.tar.gz
 )
 (
     cd "$agy_registration_dir"
-    printf '%s  %s\n' 3a5aba2377b9528e06dd16751d5a3687989db8716fce2d18c414d3698155c202 "$agy_registration_archive" | sha256sum -c -
+    printf '%s  %s\n' 9f34a0ac2fac4f4fe99d857f81c44643c1cd8b52138fd10eb1cfe395fc675643 "$agy_registration_archive" | sha256sum -c -
     tar --no-same-owner -xzf "$agy_registration_archive"
 )
 for agy_kernel in \
-    5b65495f5061e836ac5fae3abcf33664ac386f1cd8a341badad298b3806714a7 \
-    613131af263beb7b24caec536f1fee6342cc0eaca5b4209aa83b83d5c28dc385; do
+    3aba628433125f9a42cbdb81012a8076291647c97f76505cc3cab932a77a15e8 \
+    05becc9e29d5add7efdb52958d3fff76730a67b159a2f130384bad02a53428fd; do
     sudo python3 -B deploy/flower2api/manage.py stage-agy-kernel --env "$AGY_ENV_FILE" \
         --environment-id "$AGY_ENVIRONMENT_ID" --source "$agy_registration_dir/$agy_kernel/agy_runtime"
 done
