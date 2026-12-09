@@ -232,6 +232,7 @@ impl AgyAttemptTrace {
             Some(code @ "provider_timeout") => (Some(code), Some(504)),
             Some(
                 code @ ("oauth_token_expired"
+                | "managed_credential_unavailable"
                 | "model_dns_error"
                 | "model_tls_error"
                 | "model_proxy_error"
@@ -1653,6 +1654,35 @@ mod tests {
                 .unwrap()
                 .contains("合成私有日志")
         );
+    }
+
+    /// 缺少可用凭据的受控码只保留码本身，不附带上游状态。@return 无。
+    #[tokio::test]
+    async fn tui_diagnostic_keeps_managed_credential_code_without_status() {
+        let (mut observer, _store, _trace) = fixture_protocol(Some("anthropic_messages")).await;
+        let receipt = json!({
+            "type": "job_finalized", "status": "error",
+            "request_id": observer.record.attempt_id, "account_id": 7,
+            "environment_id": "synthetic-agy", "environment_generation": 3,
+            "backend": "agy_tui", "protocol_version": 2, "source_sha256": AGY_CANDIDATE_SHA256,
+            "adapter_revision": "a".repeat(64), "credential_generation": 1,
+            "tui_diagnostic": {"error_code": "managed_credential_unavailable", "provider_http_status": 401}
+        });
+        observer.source(&receipt);
+        assert!(observer.tui_diagnostic(&receipt));
+        let diagnostic = observer
+            .record
+            .context
+            .as_ref()
+            .unwrap()
+            .agy_tui_diagnostic
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            diagnostic.error_code.as_deref(),
+            Some("managed_credential_unavailable")
+        );
+        assert!(diagnostic.provider_http_status.is_none());
     }
 
     /// 缺少合法修订的正文和取消回执均保留未知执行身份。@return 无。

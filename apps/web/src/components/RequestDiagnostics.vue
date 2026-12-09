@@ -399,6 +399,7 @@ function agyTuiErrorLabel(code: string): string {
     provider_unavailable: '上游服务暂不可用',
     provider_timeout: '上游响应超时',
     oauth_token_expired: '原厂 CLI 的 OAuth 令牌已过期',
+    managed_credential_unavailable: '网关尚未送来可用的访问凭据',
     model_dns_error: '模型地址解析失败',
     model_tls_error: '模型连接 TLS 失败',
     model_proxy_error: '模型代理连接失败',

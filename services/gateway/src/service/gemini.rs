@@ -379,12 +379,16 @@ impl ContinuationClaim {
             .is_some_and(|key| key.text_history)
     }
 
+    // 独立历史另建原生工作区，不再是原会话追问；发送器拒绝两者同时声明。
     fn tui_tool_followup(&self) -> bool {
-        self.history_only && self.fresh_batch.as_ref().is_some_and(|key| key.followup)
+        self.history_only
+            && !self.independent_history
+            && self.fresh_batch.as_ref().is_some_and(|key| key.followup)
     }
 
     fn tui_tool_history_verified(&self) -> bool {
         self.history_only
+            && !self.independent_history
             && self
                 .fresh_batch
                 .as_ref()
@@ -6738,6 +6742,10 @@ async fn tui_uncertain_tool_receipt_requires_original_results_until_source_close
     };
     assert!(claim.tui_tool_followup());
     assert!(claim.tui_tool_history_verified());
+    // 原热轮缺失时同一追问改走独立历史，提交不能再声明原会话追问，否则发送器返回 400。
+    claim.independent_history = true;
+    assert!(!claim.tui_tool_followup() && !claim.tui_tool_history_verified());
+    claim.independent_history = false;
     assert!(matches!(prepare("duplicate"), Continuation::Replay(_)));
     claim
         .begin_submission("native-followup", deadline)

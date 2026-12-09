@@ -59,6 +59,7 @@ class _TokenRequest(BaseHTTPRequestHandler):
         remaining = snapshot['expires_at'] - time.time_ns() // 1_000_000 if snapshot else 0
         if remaining < MIN_REMAINING_MS:
             # 网关尚未送来可用的新代次。明确拒绝让原厂报错收口，不能放行到真实端点。
+            self.server.refused_at = time.monotonic()
             self._reply(400, {'error': 'invalid_grant', 'error_description': 'managed credential unavailable'})
             return
         self.server.served += 1
@@ -106,6 +107,8 @@ class TokenRelay:
                             if target is not None and target.username is not None else None)
         self.supply = supply
         self.served = 0
+        # 最近一次拒绝刷新的单调时刻。监督器只服务一个账号，拒绝原因对其全部原生进程成立。
+        self.refused_at = None
         self.folder = Path(tempfile.mkdtemp(prefix='agy-refresh-'))
         try:
             key, certificate = self.folder / 'key.pem', self.folder / 'cert.pem'
@@ -228,6 +231,11 @@ class TokenRelay:
         except Exception:
             remote.close()
             raise
+
+    def refused_since(self, moment):
+        """判断给定时刻之后是否拒绝过刷新。@param moment 单调时钟起点。@return 期间是否因缺少可用凭据拒绝。"""
+        refused = self.refused_at
+        return refused is not None and refused >= moment
 
     def close(self):
         """停止监听并删除证书目录。@return 无。"""

@@ -57,6 +57,34 @@ TRANSCRIPT = Path('.gemini/antigravity-cli/brain')
 READY = b'? for shortcuts'
 TERMINAL_STOP_SECONDS = 2
 LIVE_TEXT_POLL_SECONDS = .05
+# 一轮进行中读取本进程 CLI 日志的间隔。终端出现原厂错误卡时立即读取。
+LIVE_ERROR_POLL_SECONDS = .5
+# 原厂写下执行器错误后会回到编辑区。没看到错误卡时再等这段时间，期间的新输出说明原厂仍在继续本轮。
+EXECUTOR_SETTLE_SECONDS = 3
+# 宽限到期时终端仍显示生成中的取消提示，最多再等这段时间。
+EXECUTOR_BUSY_SECONDS = 30
+LOG_READ_BYTES = 1024 * 1024
+LOG_LINE_BYTES = 65536
+ERROR_ID = re.compile(r'Error ID: [0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}-[0-9]+')
+EXECUTOR_CARD = '⚠ agent executor error: '
+RETRY_LINE = re.compile(rb'I[0-9]{4} [0-9:.]+ +[0-9]+ run\.go:[0-9]+\] Run: attempt [0-9]+ failed (.+), retrying in .+')
+EXECUTOR_LINE = re.compile(rb'E[0-9]{4} [0-9:.]+ +[0-9]+ errorreport\.go:[0-9]+\] '
+                           rb'agent executor error: generating and executing: (.+)')
+MODEL_TRANSPORT = re.compile(
+    rb'(?:request failed: )?Post "https://(?:daily-)?cloudcode-pa\.googleapis\.com/v1internal:streamGenerateContent'
+    rb'(?:\?alt=sse)?": (.+)')
+PROVIDER_ERROR = re.compile(rb'Error ([0-9]{3}), Message: .*, Status: ([A-Z_]+), Details: .*')
+# 1.5.20 的模型调用失败写作 gRPC 风格的状态名和 HTTP 状态，例如 `transport error (Unauthenticated, HTTP 401): ...`。
+PROVIDER_TRANSPORT = re.compile(rb'transport error \(([A-Za-z]+), HTTP ([0-9]{3})\): .*')
+TRANSPORT_FAILURES = (
+    (b'oauth2: token expired and refresh token is not set', 'oauth_token_expired'),
+    (b'no such host', 'model_dns_error'),
+    (b'x509:', 'model_tls_error'),
+    (b'tls handshake timeout', 'model_tls_error'),
+    (b'proxyconnect tcp:', 'model_proxy_error'),
+    (b'connection refused', 'model_connection_error'),
+    (b'connection reset by peer', 'model_connection_error'),
+    (b'i/o timeout', 'model_io_timeout'))
 # Linux 原子打开同一 PTY 的从端，避免重新按路径定位终端。
 TIOCGPTPEER = 0x5441
 ANSI = re.compile(rb'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Za-z0-9])')
@@ -417,21 +445,29 @@ def _current_log_lines(cursor):
         return ()
 
 
+def _error_card(projection, old_ids, prefix):
+    """定位提交之后新出现、且原厂已回到编辑区的错误卡。
+    @param projection 当前终端网格。@param old_ids 提交时已可见的错误编号行。@param prefix 错误卡首行前缀。
+    @return 可见行与错误卡起止行号，或空。
+    """
+    rows = [row for row in projection._visible_rows() if row]
+    start = next((i for i in reversed(range(len(rows))) if rows[i].startswith(prefix)), None)
+    if start is None:
+        return None
+    border = '─' * projection.screen.columns
+    end = next((i for i in range(start + 1, len(rows) - 3)
+                if ERROR_ID.fullmatch(rows[i]) and rows[i] not in old_ids
+                and rows[i + 1:i + 4] == [border, '>', border]), None)
+    return None if end is None else (rows, start, end)
+
+
 def _model_input_error(projection, cursor):
     if cursor is None:
         return
-    old_ids = cursor[-1]
-    rows = [row for row in projection._visible_rows() if row]
-    prefix = '⚠ agent executor error: generating and executing: Error 400, Message: '
-    start = next((i for i in reversed(range(len(rows))) if rows[i].startswith(prefix)), None)
-    if start is None:
+    card = _error_card(projection, cursor[-1], EXECUTOR_CARD + 'generating and executing: Error 400, Message: ')
+    if card is None:
         return
-    border = '─' * projection.screen.columns
-    end = next((i for i in range(start + 1, len(rows) - 3)
-                if re.fullmatch(r'Error ID: [0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}-[0-9]+', rows[i])
-                and rows[i] not in old_ids and rows[i + 1:i + 4] == [border, '>', border]), None)
-    if end is None:
-        return
+    rows, start, end = card
     # 已回到编辑器的错误卡还须与提交之后追加的原厂执行器诊断一致，模型正文不能充当错误回执。
     card = ''.join(''.join(rows[start:end]).split())[1:]
     for line in reversed(_current_log_lines(cursor)):
@@ -474,9 +510,9 @@ class AttemptDiagnostics:
             return {'code': status, 'status': failure[0]}
         return None
 
-    def failure(self, error, cursor=None):
+    def failure(self, error, cursor=None, *, relay_refused=False):
         """保留本轮已观测的原厂错误。@param error 实际异常。
-        @param cursor 提交前记录的同进程日志坐标。@return 无。
+        @param cursor 提交前记录的同进程日志坐标。@param relay_refused 本轮本机刷新端点是否拒绝过刷新。@return 无。
         """
         if 'error_code' in self.facts:
             return
@@ -485,43 +521,12 @@ class AttemptDiagnostics:
             return
         # 只识别本轮追加的原厂执行器错误。端点预览和取消不提供模型发送证据。
         for line in reversed(_current_log_lines(cursor)):
+            found = _executor_line(line, relay_refused)
             # 原厂重试日志包含失败的 HTTP 状态。后续重试的结果仍由本轮实际输出决定。
-            if re.fullmatch(
-                    rb'I[0-9]{4} [0-9:.]+ +[0-9]+ run\.go:[0-9]+\] Run: attempt [0-9]+ failed '
-                    rb'\(transport error \(ResourceExhausted, HTTP 429\): .+\), retrying in .+', line):
-                self.facts.update(error_code='provider_rate_limit', provider_http_status=429)
+            # 400 只由回到编辑区的错误卡确认，未归类的执行器错误按下方异常收口。
+            if found and found[0] in ('retrying', 'terminal') and found[1]:
+                self.facts.update(found[1])
                 return
-            event = re.fullmatch(
-                rb'E[0-9]{4} [0-9:.]+ +[0-9]+ errorreport\.go:[0-9]+\] '
-                rb'agent executor error: generating and executing: (.+)', line)
-            if not event:
-                continue
-            source = event[1]
-            transport = re.fullmatch(
-                rb'(?:request failed: )?Post "https://(?:daily-)?cloudcode-pa\.googleapis\.com/v1internal:streamGenerateContent'
-                rb'(?:\?alt=sse)?": (.+)', source)
-            if transport:
-                for marker, code in (
-                        (b'oauth2: token expired and refresh token is not set', 'oauth_token_expired'),
-                        (b'no such host', 'model_dns_error'),
-                        (b'x509:', 'model_tls_error'),
-                        (b'tls handshake timeout', 'model_tls_error'),
-                        (b'proxyconnect tcp:', 'model_proxy_error'),
-                        (b'connection refused', 'model_connection_error'),
-                        (b'connection reset by peer', 'model_connection_error'),
-                        (b'i/o timeout', 'model_io_timeout')):
-                    if marker in transport[1]:
-                        self.facts['error_code'] = code
-                        return
-                continue
-            provider = re.fullmatch(
-                rb'Error ([0-9]{3}), Message: .*, Status: ([A-Z_]+), Details: .*', source)
-            if provider:
-                status = int(provider[1])
-                failure = self.PROVIDER_FAILURES.get(status)
-                if failure and provider[2] == failure[0].encode('ascii'):
-                    self.facts.update(error_code=failure[1], provider_http_status=status)
-                    return
         if isinstance(error, InputError) and str(error) == 'agy_tui_native_tool_mismatch':
             self.facts['error_code'] = error.diagnostic_code or 'cli_protocol_error'
             return
@@ -534,6 +539,170 @@ class AttemptDiagnostics:
         }.get(str(error)) if isinstance(error, InputError) else None
         if code:
             self.facts['error_code'] = code
+
+
+def _executor_line(line, relay_refused=False):
+    """归类一行原厂 CLI 日志。
+    @param line 不含换行的完整日志行。@param relay_refused 本轮本机刷新端点是否拒绝过刷新。
+    @return (类别, 受控诊断事实) 或空。类别为 retrying、ignored、model_input 或 terminal。
+    """
+    retry = RETRY_LINE.fullmatch(line)
+    if retry:
+        # 原厂仍在重试本轮。只有限流重试带可核验的上游状态。
+        limited = re.fullmatch(rb'\(transport error \(ResourceExhausted, HTTP 429\): .+\)', retry[1])
+        return 'retrying', {'error_code': 'provider_rate_limit', 'provider_http_status': 429} if limited else {}
+    event = EXECUTOR_LINE.fullmatch(line)
+    if not event:
+        return None
+    source = event[1]
+    if b'context canceled' in source or b'model output error:' in source:
+        # 中断原轮的回执和可留空的无输出错误各由原生档案收口。
+        return 'ignored', {}
+    if relay_refused and b'oauth2:' in source:
+        # 原生进程的刷新被本机端点拒绝，网关尚未送来可用的访问凭据。
+        return 'terminal', {'error_code': 'managed_credential_unavailable'}
+    transport = MODEL_TRANSPORT.fullmatch(source)
+    if transport:
+        code = next((code for marker, code in TRANSPORT_FAILURES if marker in transport[1]), None)
+        return 'terminal', {'error_code': code} if code else {}
+    provider = PROVIDER_ERROR.fullmatch(source)
+    if provider:
+        status, canonical = int(provider[1]), provider[2].decode('ascii')
+    elif provider := PROVIDER_TRANSPORT.fullmatch(source):
+        status, canonical = int(provider[2]), re.sub(r'(?<!^)(?=[A-Z])', '_', provider[1].decode('ascii')).upper()
+    if provider:
+        if status == 400:
+            return 'model_input', {'error_code': 'provider_rejected_input', 'provider_http_status': 400}
+        failure = AttemptDiagnostics.PROVIDER_FAILURES.get(status)
+        if failure and canonical == failure[0]:
+            return 'terminal', {'error_code': failure[1], 'provider_http_status': status}
+    # 未列举的执行器错误同样表示原厂已放弃本轮，诊断由调用方兜底。
+    return 'terminal', {}
+
+
+class _ExecutorWatch:
+    """一轮进行中增量读取本进程 CLI 日志，识别原厂已放弃本轮的执行器错误。"""
+
+    def __init__(self, home, terminal, cursor, relay=None):
+        """冻结本轮的日志起点和已有错误卡。
+        @param home 原生 HOME。@param terminal 本轮终端。@param cursor 提交前的日志坐标或空。
+        @param relay 监督器的受管刷新代理或空。@return 无。
+        """
+        self.folder = home / TRANSCRIPT.parent / 'log'
+        self.terminal = terminal
+        self.relay = relay
+        self.started = time.monotonic()
+        self.old_ids = {row for row in terminal.projection._visible_rows() if row.startswith('Error ID: ')}
+        # 提交时已有的其他日志属于此前的进程，本轮只沿坐标或之后新建的日志读取。
+        self.known = self._names()
+        self.file = cursor[:3] if cursor else None
+        self.origin = self.offset = cursor[3] if cursor else 0
+        self.partial = b''
+        self.skipping = False
+        self.disabled = False
+        self.pending = None
+        self.next_poll = 0.
+        self.card_read = False
+
+    def _names(self):
+        try:
+            if not self.folder.is_dir() or self.folder.resolve() != self.folder:
+                return set()
+            return {path.name for path in self.folder.glob('cli-*.log')}
+        except OSError:
+            return set()
+
+    def _bind(self):
+        # 冷启动时还没有日志，或同一 HOME 换了新进程。新日志从开头读取，旧坐标之后的残余不再属于活进程。
+        bound = self.file[0].name if self.file else ''
+        fresh = sorted(name for name in self._names() - self.known if name > bound)
+        if not fresh:
+            return
+        path = self.folder / fresh[-1]
+        try:
+            if path.is_symlink() or not path.is_file():
+                return
+            info = path.stat()
+        except OSError:
+            return
+        self.file, self.origin, self.offset = (path, info.st_dev, info.st_ino), 0, 0
+        self.partial, self.skipping, self.disabled = b'', False, False
+
+    def _lines(self):
+        self._bind()
+        if self.file is None or self.disabled:
+            return []
+        path, device, inode = self.file
+        try:
+            with open(path, 'rb', opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
+                info = os.fstat(stream.fileno())
+                if (info.st_dev, info.st_ino) != (device, inode) or info.st_size < self.offset:
+                    # 同名日志被替换或截短，本轮不再据此判断，沿原截止收口。
+                    self.disabled = True
+                    return []
+                stream.seek(self.offset)
+                block = stream.read(LOG_READ_BYTES)
+        except OSError:
+            self.disabled = True
+            return []
+        self.offset += len(block)
+        data = self.partial + block
+        if self.skipping:
+            cut = data.find(b'\n')
+            if cut < 0:
+                self.partial = b''
+                return []
+            data, self.skipping = data[cut + 1:], False
+        lines = data.split(b'\n')
+        # 只处理已写完的行，残行留到下次读取。
+        self.partial = lines.pop()
+        if len(self.partial) > LOG_LINE_BYTES:
+            # 超长残行不是可归类的错误，跳到下一行开头。
+            self.partial, self.skipping = b'', True
+        return [line.rstrip(b'\r') for line in lines]
+
+    def cursor(self):
+        """投影与 `_log_cursor` 相同形状的本轮坐标。@return 日志坐标或空。"""
+        self._bind()
+        return (*self.file, self.origin, self.old_ids) if self.file else None
+
+    def relay_refused(self):
+        """确认本轮开始后本机刷新端点拒绝过刷新。@return 是否拒绝过。"""
+        return self.relay is not None and self.relay.refused_since(self.started)
+
+    def progress(self):
+        """本轮又有新输出，此前读到的执行器错误不是终态。@return 无。"""
+        self.pending = None
+
+    def check(self, diagnostic):
+        """读取新增日志，原厂已放弃本轮时结束等待。@param diagnostic 本轮诊断或空。@return 无。"""
+        now = time.monotonic()
+        card = self.terminal.has_error_card
+        if now >= self.next_poll or card and not self.card_read:
+            self.next_poll = now + LIVE_ERROR_POLL_SECONDS
+            self.card_read = card
+            for line in self._lines():
+                found = _executor_line(line)
+                if found is None or found[0] == 'ignored':
+                    continue
+                # 重试说明原厂仍在继续本轮。新的执行器错误取代此前未收口的一条。
+                self.pending = None if found[0] == 'retrying' else (found[0], line, now)
+        if self.pending is None:
+            return
+        kind, line, seen = self.pending
+        waited = now - seen
+        if kind == 'model_input':
+            # 400 的日志先于错误卡落盘。宽限内由错误卡核对，保留原公开状态和字段。
+            if waited < EXECUTOR_SETTLE_SECONDS:
+                return
+        elif not (card and _error_card(self.terminal.projection, self.old_ids, EXECUTOR_CARD)):
+            if (waited < EXECUTOR_SETTLE_SECONDS
+                    or waited < EXECUTOR_BUSY_SECONDS and self.terminal.projection.busy()):
+                return
+        if diagnostic is not None and 'error_code' not in diagnostic.facts:
+            facts = _executor_line(line, self.relay_refused())[1]
+            diagnostic.facts.update(facts or {'error_code': 'cli_execution_error'})
+        raise InputError('agy_tui_native_error')
 
 
 class TextProjection:
@@ -570,6 +739,10 @@ class TextProjection:
         style = self.screen.default_char._replace(fg='brightblack')
         return (all(cells[column] == style._replace(data=glyph) for column, glyph in enumerate(BUSY_CAPTION))
                 and cells[len(BUSY_CAPTION)].data == ' ')
+
+    def busy(self):
+        """确认终端仍显示原厂生成中的取消提示。@return 是否仍在生成。"""
+        return any(self._busy_caption(row) for row in range(self.screen.lines))
 
     def interrupted_editor(self):
         """确认原厂中断横幅和可接收输入的空编辑区。@return 当前网格是否可继续原终端。"""
@@ -1003,6 +1176,7 @@ class Conversation:
             # 原生进程运行中不会重读凭据文件。经本机代理刷新，热进程才能换上网关签发的新代次。
             proxy = relay.url
         self.trust = relay.ca_file if relay is not None else None
+        self.relay = relay
         self.tools = tools or []
         self.importing = history is not None
         self.history = history or (tui_history.restore(folder, previous['client_history']) if previous and previous.get('client_history') else None)
@@ -1099,17 +1273,18 @@ class Conversation:
         if projection:
             projection.begin(prompt)
         terminal.has_error_card = False
-        self.error_cursor = _log_cursor(self.home, self.terminal.projection)
+        watch = _ExecutorWatch(self.home, terminal, _log_cursor(self.home, terminal.projection), self.relay)
         terminal.send(prompt, before_write=before_write, diagnostic=diagnostic)
         try:
             return self._wait(until, cancelled, projection, project, project_tool,
-                              allow_empty_suggestion=allow_empty_suggestion, diagnostic=diagnostic)
+                              allow_empty_suggestion=allow_empty_suggestion, diagnostic=diagnostic, watch=watch)
         except Exception as error:
             if diagnostic is not None:
                 if (isinstance(error, InputError) and str(error) in ('request_cancelled', 'request_deadline_exceeded')
                         and 'prompt_written_ms' in diagnostic.facts and 'cli_input_ms' not in diagnostic.facts):
                     terminal.observe_input_stall(diagnostic)
-                diagnostic.failure(error, self.error_cursor if 'prompt_written_ms' in diagnostic.facts else None)
+                diagnostic.failure(error, watch.cursor() if 'prompt_written_ms' in diagnostic.facts else None,
+                                   relay_refused=watch.relay_refused())
             if isinstance(error, InputError) and str(error) == 'request_cancelled':
                 self._interrupt()
             raise
@@ -1188,7 +1363,7 @@ class Conversation:
         self.cursor, self.interrupted_step, self.prompt = self.interrupted_step, None, None
 
     def _wait(self, until, cancelled, projection, project, project_tool=None, *, allow_empty_suggestion=False,
-              diagnostic=None):
+              diagnostic=None, watch=None):
         terminal = self.terminal
         sent = ''
         live_step = None
@@ -1206,8 +1381,11 @@ class Conversation:
                     self.home, self.resume, self.cursor, self.prompt, self.model, visible,
                     after_planner=self.after_planner, image_count=self.input_image_count,
                     allow_empty_suggestion=allow_empty_suggestion, diagnostic=diagnostic)
-                if owner and not answer and terminal.has_error_card:
-                    _model_input_error(terminal.projection, self.error_cursor)
+                if not answer and watch is not None:
+                    # 原厂可能在写入本轮档案前就放弃，错误卡和日志都不依赖已归属的用户步。
+                    if terminal.has_error_card:
+                        _model_input_error(terminal.projection, watch.cursor())
+                    watch.check(diagnostic)
                 if answer:
                     if not answer['text'].startswith(sent):
                         raise InputError('agy_tui_stream_mismatch')
@@ -1269,6 +1447,8 @@ class Conversation:
                             diagnostic.observe('native_output_ms')
                         project(owner, self.worker_id, delta)
                         sent, live_step = prefix, step
+                        if watch is not None:
+                            watch.progress()
                     if (project_tool and self.caller and raw_call is not None and prefix == sent
                             and (live_step is None or live_step == step)):
                         call = self.caller.live_call(raw_call)
@@ -1278,6 +1458,8 @@ class Conversation:
                                 diagnostic.observe('native_output_ms')
                             project_tool(owner, self.worker_id, call)
                             started_tool = (owner, step), call
+                            if watch is not None:
+                                watch.progress()
 
     def resume_tools(self, results, until, cancelled, *, project=None, project_tool=None, on_delivered=None,
                      diagnostic=None):
@@ -1290,13 +1472,13 @@ class Conversation:
         if not self.caller or self.prompt is None or self.after_planner is None:
             raise InputError('gemini_pending_results_mismatch')
         self.terminal.has_error_card = False
-        self.error_cursor = _log_cursor(self.home, self.terminal.projection)
+        watch = _ExecutorWatch(self.home, self.terminal, _log_cursor(self.home, self.terminal.projection), self.relay)
         self._deliver(results, until, cancelled, on_delivered)
         try:
-            return self._wait(until, cancelled, None, project, project_tool, diagnostic=diagnostic)
+            return self._wait(until, cancelled, None, project, project_tool, diagnostic=diagnostic, watch=watch)
         except Exception as error:
             if diagnostic is not None:
-                diagnostic.failure(error, self.error_cursor)
+                diagnostic.failure(error, watch.cursor(), relay_refused=watch.relay_refused())
             raise
 
     def _deliver(self, results, until, cancelled, on_delivered):

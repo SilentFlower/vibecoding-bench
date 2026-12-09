@@ -14,6 +14,7 @@ import sqlite3
 import ssl
 import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -181,7 +182,13 @@ class Upstream(BaseHTTPRequestHandler):
             rejected=next((result for marker,result in (
                 ('TLS_SYNTHETIC_UPSTREAM_UNAVAILABLE',(503,'UNAVAILABLE')),
                 ('TLS_SYNTHETIC_UPSTREAM_QUOTA',(429,'RESOURCE_EXHAUSTED')),
+                ('AGY_EXECUTOR_UNAUTHENTICATED',(401,'UNAUTHENTICATED')),
             ) if marker in encoded),None)
+            if ('AGY_EXECUTOR_QUOTA_ONCE' in tui_current_input(body.get('request', {}))
+                    and sum('AGY_EXECUTOR_QUOTA_ONCE' in tui_current_input(call['body'].get('request', {}))
+                            for call in self.calls) == 1):
+                # 只拒绝主对话的第一次提交，原厂自动重试后正常出字。
+                rejected=(429,'RESOURCE_EXHAUSTED')
             if rejected:
                 status,reason=rejected
                 error=json.dumps({'error':{'code':status,'status':reason,'message':'private synthetic detail'}}).encode()
@@ -296,6 +303,9 @@ class Upstream(BaseHTTPRequestHandler):
             elif cancel:
                 frames*=200
             try:
+                if 'AGY_EXECUTOR_SLOW' in encoded:
+                    # 模型真的慢：首帧前静默，原厂没有执行器错误。
+                    time.sleep(20)
                 native=None
                 if repeated:
                     value=Request('http://127.0.0.1:8091/internal/status',headers={'authorization':'Bearer '+SECRET})
@@ -3308,11 +3318,138 @@ def verify_tool_history_timeout_recovery(request, wait_idle, database, restart_g
             'cli': 'fixed_1.5.20', 'tool_boundary': 'fixture', **text_result, **portable, **hot}
 
 
+EXECUTOR_RELAY_PROGRAM = r'''
+import json, os, sys, tempfile, time
+from pathlib import Path
+from threading import Event
+from agy_runtime import interactive, token_relay
+from agy_runtime.contract import InputError
+
+state = {}
+relay = token_relay.TokenRelay('http://127.0.0.1:19090', lambda: state.get('snapshot'))
+expires_at = int(time.time() * 1000) + 75000
+snapshot = {'account_id': 1, 'credential_generation': 1, 'access_token': 'synthetic-at-1',
+            'expires_at': expires_at, 'email': 'synthetic@example.test'}
+state['snapshot'] = snapshot
+image = os.open('/usr/local/bin/agy-1.5.20', os.O_RDONLY)
+folder = Path(tempfile.mkdtemp(prefix='executor-relay-', dir='/state'))
+actor = interactive.Conversation(image, folder, snapshot, 'http://127.0.0.1:19090', sys.argv[1], None, relay=relay)
+result = {}
+try:
+    warm = actor.ask('AGY_EXECUTOR_RELAY_WARM 合成预热', time.monotonic() + 100, Event())
+    result['warm_text'] = warm['text']
+    # 热进程的访问令牌到期，网关没有送来新代次：本机端点只能拒绝刷新。
+    state['snapshot'] = None
+    time.sleep(max(0, expires_at / 1000 - time.time()) + 3)
+    diagnostic = interactive.AttemptDiagnostics()
+    started = time.monotonic()
+    try:
+        actor.ask('AGY_EXECUTOR_RELAY_REFUSED 合成刷新被拒', time.monotonic() + 150, Event(), diagnostic=diagnostic)
+        result['error'] = None
+    except InputError as error:
+        result['error'] = str(error)
+    result.update(elapsed=round(time.monotonic() - started, 1), facts=diagnostic.facts,
+                  refused=relay.refused_at is not None and relay.refused_since(started),
+                  error_card=actor.terminal.has_error_card,
+                  rows=[row for row in actor.terminal.projection._visible_rows() if row][-10:])
+finally:
+    actor.close()
+    relay.close()
+print(json.dumps(result, ensure_ascii=False))
+'''
+
+
+def executor_log_shapes(*roots):
+    """收集原厂执行器与重试日志的行形状，供核对分类规则。@param roots 原生 HOME 所在目录。
+    @return 以日志路径和行号为键、去掉时间前缀的行。
+    """
+    shapes = {}
+    for root in roots:
+        for log in sorted(Path(root).glob('**/cli-*.log')):
+            for index, line in enumerate(log.read_bytes().splitlines()):
+                if (b'errorreport.go' in line or b'retrying in' in line or b'oauth2' in line) and b'ListExperiments' not in line \
+                        and b'error getting token source' not in line:
+                    shapes[(str(log), index)] = line.split(b'] ', 1)[-1][:200].decode('utf-8', 'replace')
+    return shapes
+
+
+def verify_executor_errors(request, wait_idle, request_ids, candidate):
+    """真实原版 CLI 写下执行器错误后数秒内结束本轮，重试、慢模型和刷新被拒各沿原行为。
+    @param request 网关入口。@param wait_idle 原生收口。@param request_ids 请求根列表。
+    @param candidate 现役 V2 内核目录。@return 验证摘要。
+    """
+    def detail(request_id):
+        """读取已收口的请求诊断。@param request_id 公开请求。@return 诊断详情。"""
+        until = time.monotonic() + 15
+        while True:
+            status, raw = request('/admin/request-diagnostics/' + request_id, admin=True)
+            if status == 200:
+                value = json.loads(raw)
+                if value['attempts'] and value['attempts'][-1].get('finished_at'):
+                    return value
+            require(time.monotonic() < until, '缺少执行器场景诊断')
+            time.sleep(.2)
+
+    def turn(marker, stream=False):
+        """发起一次新轮并记录耗时与实际模型提交。@param marker 合成上游标记。@param stream 是否公开 SSE。@return 结果摘要。"""
+        body = {'model': MODEL, 'max_tokens': 256, 'stream': stream,
+                'messages': [{'role': 'user', 'content': marker + ' 合成执行器场景'}]}
+        before = len(Upstream.calls)
+        seen = executor_log_shapes('/native/agy-tui-sessions')
+        started = time.monotonic()
+        status, raw = request('/v1/messages', body, session_id=str(uuid.uuid4()))
+        elapsed = round(time.monotonic() - started, 1)
+        wait_idle()
+        value = detail(request_ids[-1])
+        diagnostic = value['attempts'][-1]['context'].get('agy_tui_diagnostic') or {}
+        stopped = b'event: message_stop' in raw if stream else status == 200 and b'"stop_reason"' in raw
+        return {'status': status, 'stopped': stopped, 'error_event': b'event: error' in raw,
+                'elapsed': elapsed, 'calls': len(Upstream.calls) - before,
+                'error_stage': value['request'].get('error_stage'), 'error_code': diagnostic.get('error_code'),
+                'provider_http_status': diagnostic.get('provider_http_status'),
+                'body': raw[-300:].decode(errors='replace'),
+                'lines': [line for key, line in executor_log_shapes('/native/agy-tui-sessions').items() if key not in seen]}
+
+    results = {'warm': turn('AGY_EXECUTOR_WARM')}
+    require(results['warm']['status'] == 200 and results['warm']['stopped'], f'预热轮失败：{results["warm"]}')
+    # 线上镜像与内核均声明长流时，绑定按 1800 秒投影公开 SSE；首输出截止仍是 120 秒。
+    Binding.tui_stream = True
+    def executor_lines(result):
+        return [line for line in result['lines'] if line.startswith('agent executor error: ')]
+
+    for name, marker, code, stream in (
+            ('unauthenticated', 'AGY_EXECUTOR_UNAUTHENTICATED', 'provider_authentication', False),
+            ('unauthenticated_stream', 'AGY_EXECUTOR_UNAUTHENTICATED', 'provider_authentication', True)):
+        result = results[name] = turn(marker, stream)
+        # 原厂放弃本轮后不再等 120 秒首输出截止，诊断带上日志核验的上游状态。
+        require((result['status'] != 200 or result['error_event']) and not result['stopped']
+                and result['error_stage'] != 'first_output_timeout' and result['error_code'] == code
+                and executor_lines(result) and result['elapsed'] < 15, f'{name} 没有快速失败：{result}')
+    # 首次 503/429 时原厂只写重试行，并先在原生档案写出错误步骤；原档案路径照旧收口，实时日志检测不介入。
+    for name, marker, code in (('unavailable', 'TLS_SYNTHETIC_UPSTREAM_UNAVAILABLE', 'cli_execution_error'),
+                               ('quota_retrying', 'AGY_EXECUTOR_QUOTA_ONCE', 'provider_rate_limit')):
+        result = results[name] = turn(marker, True)
+        require(not executor_lines(result) and any('retrying in' in line for line in result['lines'])
+                and result['error_code'] == code and result['elapsed'] < 15, f'{name} 的重试行为发生变化：{result}')
+    result = results['slow'] = turn('AGY_EXECUTOR_SLOW', True)
+    require(result['status'] == 200 and result['stopped'] and result['elapsed'] >= 20, f'慢模型被提前结束：{result}')
+    environment = {**os.environ, 'PYTHONPATH': f'{candidate}:/opt/v3/python:/usr/local/bin'}
+    completed = subprocess.run([sys.executable, '-B', '-c', EXECUTOR_RELAY_PROGRAM, MODEL], env=environment,
+                               capture_output=True, timeout=400)
+    require(completed.returncode == 0, '刷新被拒场景执行失败：' + completed.stderr.decode(errors='replace')[-2000:])
+    relay = results['relay_refused'] = json.loads(completed.stdout.decode().strip().splitlines()[-1])
+    require(relay['error'] == 'agy_tui_native_error' and relay['refused'] and relay['elapsed'] < 15
+            and relay['facts'].get('error_code') == 'managed_credential_unavailable',
+            f'本机刷新端点拒绝后没有快速失败：{relay}')
+    results['log_shapes'] = sorted(set(executor_log_shapes('/native/agy-tui-sessions', '/state').values()))
+    return results
+
+
 def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,kernel_selection=False,tool_deadlines=False,parallel_tools=False,
            *, shared_models=False, live_capacity=False, messages_search=False, continuation_modes=False,
            tool_receipts=False, system_reminder=False, reliability=False, candidate_runtime=False,
            system_reminder_rollback_source=None, text_timeout_recovery=False, tool_history_timeout_recovery=False,
-           tui_search=False, auto_compact=False, terminal_text=False):
+           tui_search=False, auto_compact=False, terminal_text=False, executor_errors=False):
     """执行真实公共业务。@param homoglyph 检验系统策略。@param capture_off 验证关闭采集。@param png 核对图片与工具历史。@param installed_adapter 使用镜像内适配器。@param kernel_selection 验证内核切换。@param tool_deadlines 验证跨首轮期限的工具链。@param parallel_tools 验证同名工具。
     @param candidate_runtime 使用候选镜像内置发送器及同批控制网关。
     @param system_reminder_rollback_source 隔离挂载的旧 AGY Python 模块。
@@ -3324,7 +3461,8 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
     Upstream.png_support=png
     Upstream.messages_search=messages_search or tui_search
     Upstream.system_reminder=system_reminder
-    native_v2_fixture = text_timeout_recovery or tool_history_timeout_recovery or tui_search or auto_compact or terminal_text
+    native_v2_fixture = (text_timeout_recovery or tool_history_timeout_recovery or tui_search or auto_compact or terminal_text
+                         or executor_errors)
     Upstream.native_v2_fixture = native_v2_fixture
     if messages_search:
         Upstream.model_mappings = {**Upstream.model_mappings, MESSAGES_LOW_MODEL: SHARED_MODELS['gemini-3.8-flash-low']}
@@ -3345,7 +3483,8 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
         'agy':{'protocol_version':registration['protocol_version'],'source_sha256':registration['source_sha256'],
             'module_root':str(candidate),'binary_path':'/usr/local/bin/agy-1.5.20','work_root':'/native/agy/kernels/'+candidate.name,
             'max_workers':3 if live_capacity else 1,
-            'memory_mib':1536 if png or live_capacity or tool_history_timeout_recovery or Path('/opt/claude-code').is_file() else 768}}
+            'memory_mib':1536 if (png or live_capacity or tool_history_timeout_recovery or executor_errors
+                                  or Path('/opt/claude-code').is_file()) else 768}}
     if native_v2_fixture:
         config['agy'].update(backend='agy_tui', adapter_revision=candidate.name)
         Binding.agy_request_backend = 'agy_tui'
@@ -3483,6 +3622,10 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
             return result
         if text_timeout_recovery:
             result = verify_text_timeout_recovery(request, wait_idle, request_ids, log_mode)
+            database.close()
+            return result
+        if executor_errors:
+            result = verify_executor_errors(request, wait_idle, request_ids, candidate)
             database.close()
             return result
         if system_reminder:
@@ -3765,7 +3908,8 @@ def prepare_probe_kernels(root, folder, args, volumes, client, installed_adapter
         archive = prepare_registration(root, registration)
     with tarfile.open(archive, 'r:gz') as packed:
         packed.extractall(registration, filter='data')
-    v2 = args.text_timeout_recovery or args.tool_history_timeout_recovery or args.tui_search or args.auto_compact or args.terminal_text
+    v2 = (args.text_timeout_recovery or args.tool_history_timeout_recovery or args.tui_search or args.auto_compact
+          or args.terminal_text or args.executor_errors)
     candidate = registration / REGISTRATION_KERNELS[int(v2)]
     fixtures = folder / 'fixtures'
     fixtures.mkdir()
@@ -3869,6 +4013,7 @@ def main():
     recovery.add_argument('--tui-search', action='store_true')
     recovery.add_argument('--auto-compact', action='store_true')
     recovery.add_argument('--terminal-text', action='store_true')
+    recovery.add_argument('--executor-errors', action='store_true')
     parser.add_argument('--claude-code', type=Path)
     args=parser.parse_args()
     installed_adapter=args.installed_adapter or args.png or args.kernel_selection
@@ -3884,7 +4029,7 @@ def main():
             system_reminder_rollback_source=args.system_reminder_rollback_source,
             text_timeout_recovery=args.text_timeout_recovery,
             tool_history_timeout_recovery=args.tool_history_timeout_recovery,tui_search=args.tui_search,
-            auto_compact=args.auto_compact, terminal_text=args.terminal_text)
+            auto_compact=args.auto_compact, terminal_text=args.terminal_text, executor_errors=args.executor_errors)
         print(json.dumps(result, ensure_ascii=False))
         return
     require(bool(args.image),'需要明确的固定原版测试镜像')
@@ -3961,17 +4106,19 @@ def main():
                 ('--system-reminder', args.system_reminder),('--reliability',args.reliability),
                 ('--text-timeout-recovery', args.text_timeout_recovery),
                 ('--tool-history-timeout-recovery', args.tool_history_timeout_recovery),('--tui-search',args.tui_search),
-                ('--auto-compact', args.auto_compact),('--terminal-text', args.terminal_text)):
+                ('--auto-compact', args.auto_compact),('--terminal-text', args.terminal_text),
+                ('--executor-errors', args.executor_errors)):
             if enabled:probe.append(flag)
         account_image = candidate_images['account'] if candidate_images else args.image
         container=client.containers.run(account_image,probe,entrypoint=['python3'],detach=True,
             user='1001:1001',network_mode='none',read_only=True,cap_drop=['ALL'],security_opt=['no-new-privileges:true'],
-            mem_limit='1536m' if args.png or args.live_capacity or args.claude_code or args.tool_history_timeout_recovery else '768m',
+            mem_limit='1536m' if (args.png or args.live_capacity or args.claude_code or args.tool_history_timeout_recovery
+                                  or args.executor_errors) else '768m',
             pids_limit=512,extra_hosts=extra_hosts,tmpfs={'/tmp':'rw,nosuid,nodev,size=128m'},
             volumes=volumes,environment={'PYTHONPATH':python_package+':/usr/local/bin','DATABASE_DRIVER':'sqlite',
                 'DATABASE_DSN':'/state/gateway.sqlite','ADMIN_PASSWORD':'synthetic-admin','V3_SENDER_CONFIG':'/state/sender.json',
                 'V3_RUNTIME_URL':'http://127.0.0.1:8765','V3_INTERNAL_TOKEN':SECRET,'V3_DEPLOYMENT_ID':'synthetic',
-                'V3_RELEASE':'synthetic-release','LOG_LEVEL':'warn','TOKIO_WORKER_THREADS':'2', **fixture_environment},
+                'V3_RELEASE':'synthetic-release','LOG_LEVEL':os.environ.get('AGY_TEST_LOG_LEVEL','warn'),'TOKIO_WORKER_THREADS':'2', **fixture_environment},
             labels={'vibebench.test-task':'agy-request-records'})
         result=container.wait(timeout=540)
         logs=container.logs().decode(errors='replace')
@@ -3984,6 +4131,7 @@ def main():
         if args.tui_search:evidence=root/'.trellis/.runtime/agy-tui-search-private'
         if args.auto_compact:evidence=root/'.trellis/.runtime/agy-auto-compact-private'
         if args.terminal_text:evidence=root/'.trellis/.runtime/agy-terminal-text-private'
+        if args.executor_errors:evidence=root/'.trellis/.runtime/agy-executor-errors-private'
         if candidate_images:
             evidence = evidence.with_name(evidence.name + '-candidate')
         if evidence.exists():shutil.rmtree(evidence)

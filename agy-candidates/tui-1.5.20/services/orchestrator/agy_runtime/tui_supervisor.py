@@ -1545,7 +1545,8 @@ class TuiSupervisor:
                 if scoped:
                     with self.condition:
                         if not self.closed:
-                            if cancelled.is_set():
+                            # 网关首输出超时的取消不是用户放弃，本轮也从未写入原厂，同文重试应正常执行。
+                            if cancelled.is_set() and not timeout_cancelled:
                                 self._record_cancelled(folder, value, ready)
                             atomic_json(state, restore)
                 if required_actor and isinstance(error, InputError) and str(error) == 'agy_tui_process_ended':
@@ -1744,7 +1745,10 @@ class TuiSupervisor:
                 park_key = _history_key(model_turn, prefix_key) if original.parkable else None
                 del model_parts, model_turn, full_text
                 original.text_followup = getattr(chosen[3], 'TOOL_TEXT_FOLLOWUP', False) is True
-                expires = min(expires_at, time.time_ns() // 1_000_000 + TOOL_WAIT_SECONDS * 1000)
+                # 受管刷新可为原进程续用新代次。等待截止跟随网关送来的最新快照，原快照到期后由网关停放并按历史接续。
+                refresh = self.refresh_snapshot if self._relay_options(chosen[3]) else None
+                valid_until = max(expires_at, refresh['expires_at']) if refresh else expires_at
+                expires = min(valid_until, time.time_ns() // 1_000_000 + TOOL_WAIT_SECONDS * 1000)
                 original.until = time.monotonic() + max(0, (expires - time.time_ns() // 1_000_000) / 1000)
                 self._response(value, revision, session, worker, answer['text'], answer['usage'],
                                output_tokens=answer.get('output_tokens'), calls=calls)

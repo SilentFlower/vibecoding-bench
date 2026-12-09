@@ -473,8 +473,12 @@ def refresh(token):
 status, value = refresh(MANAGED_REFRESH_TOKEN)
 assert status == 200 and value['access_token'] == 'at-relay' and 3500 < value['expires_in'] <= 3600, value
 assert refresh('real-refresh-token')[0] == 400
+assert relay.refused_at is None and not relay.refused_since(0)
 current['value'] = snapshot('at-expiring', 30, 4)
+before_refusal = time.monotonic()
 assert refresh(MANAGED_REFRESH_TOKEN) == (400, {'error':'invalid_grant','error_description':'managed credential unavailable'})
+# 只有缺少可用凭据的拒绝参与诊断归因，错误的刷新令牌不算。
+assert relay.refused_since(before_refusal) and not relay.refused_since(time.monotonic())
 current['value'] = None
 assert refresh(MANAGED_REFRESH_TOKEN)[0] == 400
 assert relay.served == 1
@@ -2617,6 +2621,274 @@ with tempfile.TemporaryDirectory() as directory:
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
                         str(artifact.REPO / 'services/orchestrator')], check=True)
 
+    def test_tui_live_cli_log_ends_abandoned_turns(self) -> None:
+        """一轮进行中识别原厂放弃本轮的执行器错误，保留 400 错误卡、重试、旧日志和慢模型的原行为。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+import os
+import sys
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive
+from agy_runtime.contract import InputError
+
+line = interactive._executor_line
+prefix = b'E1209 09:00:00.000001 9 errorreport.go:282] agent executor error: generating and executing: '
+model = b'request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": '
+limited = (b'I1209 09:00:01.000001 9 run.go:308] Run: attempt 1 failed '
+           b'(transport error (ResourceExhausted, HTTP 429): synthetic-private-message), retrying in 4s')
+expired = prefix + model + b'oauth2: token expired and refresh token is not set'
+refused = prefix + model + b'oauth2: "invalid_grant" "managed credential unavailable"'
+unavailable = prefix + b'Error 503, Message: synthetic-private-detail, Status: UNAVAILABLE, Details: []'
+rejected_text = ('agent executor error: generating and executing: Error 400, Message: Invalid value at '
+                 'generationConfig.topK, Status: INVALID_ARGUMENT, Details: []')
+rejected = b'E1209 09:00:02.000001 9 errorreport.go:282] ' + rejected_text.encode()
+
+# 日志分类：重试不终止，未列举的执行器错误兜底终止，取消回执与可留空的无输出错误交给原档案。
+assert line(limited) == ('retrying', {'error_code': 'provider_rate_limit', 'provider_http_status': 429})
+assert line(b'I1209 09:00:01.000001 9 run.go:308] Run: attempt 2 failed '
+            b'(transport error (Unavailable, HTTP 503): x), retrying in 2s') == ('retrying', {})
+assert line(expired) == ('terminal', {'error_code': 'oauth_token_expired'})
+assert line(prefix + model + b'proxyconnect tcp: dial tcp 10.0.0.1:8080: connection refused') == (
+    'terminal', {'error_code': 'model_proxy_error'})
+assert line(refused) == ('terminal', {})
+assert line(refused, True) == ('terminal', {'error_code': 'managed_credential_unavailable'})
+assert line(unavailable) == ('terminal', {'error_code': 'provider_unavailable', 'provider_http_status': 503})
+assert line(prefix + b'Error 503, Message: x, Status: INTERNAL, Details: []') == ('terminal', {})
+# 1.5.20 实际写出的模型调用失败形状。
+transport = b'transport error (Unauthenticated, HTTP 401): private: UNAUTHENTICATED (code 401): private'
+assert line(prefix + transport) == ('terminal', {'error_code': 'provider_authentication', 'provider_http_status': 401})
+assert line(prefix + b'transport error (DeadlineExceeded, HTTP 504): x') == (
+    'terminal', {'error_code': 'provider_timeout', 'provider_http_status': 504})
+assert line(prefix + b'transport error (InvalidArgument, HTTP 400): x')[0] == 'model_input'
+assert line(prefix + b'transport error (Internal, HTTP 503): x') == ('terminal', {})
+assert line(b'E1209 09:00:00.000001 9 errorreport.go:282] conversation title generation for x: ' + transport) is None
+assert line(rejected) == ('model_input', {'error_code': 'provider_rejected_input', 'provider_http_status': 400})
+assert line(prefix + b'context canceled') == ('ignored', {})
+assert line(prefix + model + b'context canceled') == ('ignored', {})
+assert line(prefix + interactive.EMPTY_MODEL_OUTPUT_ERROR.encode()) == ('ignored', {})
+assert line(prefix + b'something new from the vendor') == ('terminal', {})
+assert line(b'I1209 09:00:00.000001 9 file_watcher.go:88] noise') is None
+
+clock = [100.0]
+border = '─' * 12
+old_id = 'Error ID: 00000000-0000-4000-8000-000000000000-1'
+new_id = 'Error ID: 00000000-0000-4000-8000-000000000000-2'
+
+
+def card(text, receipt=new_id):
+    return ['⚠ ' + text, receipt, '', border, '>', border, '? for shortcuts']
+
+
+def fixture(logs=True):
+    home = Path(tempfile.mkdtemp())
+    folder = home / interactive.TRANSCRIPT.parent / 'log'
+    if logs:
+        folder.mkdir(parents=True)
+    state = {'rows': card('agent executor error: generating and executing: old', old_id), 'busy': False}
+    view = SimpleNamespace(screen=SimpleNamespace(columns=12), _visible_rows=lambda: state['rows'],
+                           busy=lambda: state['busy'])
+    return home, folder, state, SimpleNamespace(has_error_card=False, projection=view)
+
+
+def append(path, *rows):
+    with path.open('ab') as stream:
+        stream.write(b''.join(row + b'\n' for row in rows))
+
+
+def failed(watch, diagnostic):
+    try:
+        watch.check(diagnostic)
+    except InputError as error:
+        assert str(error) == 'agy_tui_native_error'
+        return True
+    return False
+
+
+with (patch.object(interactive.time, 'monotonic', lambda: clock[0]),
+      patch.object(interactive, 'LIVE_ERROR_POLL_SECONDS', 0)):
+    # 提交前的旧错误行和旧错误卡不触发；重试行不终止；新错误卡回到编辑区后立即结束本轮。
+    home, folder, state, terminal = fixture()
+    log = folder / 'cli-20261209_090000.log'
+    append(log, expired)
+    cursor = interactive._log_cursor(home, terminal.projection)
+    watch = interactive._ExecutorWatch(home, terminal, cursor)
+    attempt = interactive.AttemptDiagnostics()
+    assert not failed(watch, attempt)
+    append(log, limited)
+    assert not failed(watch, attempt) and watch.pending is None
+    append(log, expired)
+    assert not failed(watch, attempt)
+    clock[0] += 1
+    assert not failed(watch, attempt)
+    state['rows'] = card('agent executor error: generating and executing: expired')
+    terminal.has_error_card = True
+    assert failed(watch, attempt) and attempt.facts == {'error_code': 'oauth_token_expired'}
+
+    # 没有错误卡时等宽限；期间的新输出撤销；终端仍在生成时延长等待，上游状态经现有投影交出。
+    home, folder, state, terminal = fixture()
+    log = folder / 'cli-20261209_090000.log'
+    log.write_bytes(b'')
+    watch = interactive._ExecutorWatch(home, terminal, interactive._log_cursor(home, terminal.projection))
+    attempt = interactive.AttemptDiagnostics()
+    append(log, unavailable)
+    assert not failed(watch, attempt)
+    clock[0] += interactive.EXECUTOR_SETTLE_SECONDS - .1
+    assert not failed(watch, attempt)
+    watch.progress()
+    clock[0] += 10
+    assert not failed(watch, attempt)
+    append(log, unavailable)
+    assert not failed(watch, attempt)
+    state['busy'] = True
+    clock[0] += interactive.EXECUTOR_SETTLE_SECONDS + .1
+    assert not failed(watch, attempt)
+    clock[0] += interactive.EXECUTOR_BUSY_SECONDS
+    assert failed(watch, attempt)
+    assert attempt.upstream_error() == {'code': 503, 'status': 'UNAVAILABLE'}
+
+    # 400 日志先于错误卡落盘时不误杀，错误卡出现后沿原路径保留公开字段。
+    home, folder, state, terminal = fixture()
+    log = folder / 'cli-20261209_090000.log'
+    log.write_bytes(b'')
+    watch = interactive._ExecutorWatch(home, terminal, interactive._log_cursor(home, terminal.projection))
+    append(log, rejected)
+    assert not failed(watch, None)
+    state['rows'] = card(rejected_text)
+    terminal.has_error_card = True
+    assert not failed(watch, None)
+    try:
+        interactive._model_input_error(terminal.projection, watch.cursor())
+    except interactive.ModelInputError as error:
+        assert (error.canonical, error.public_field) == ('INVALID_ARGUMENT', 'generationConfig.topK')
+    else:
+        raise AssertionError('400 错误卡没有沿原路径收口')
+    # 只有 400 日志而没有错误卡时，宽限后按执行器错误结束，不投影公开 400。
+    quiet = fixture()[3]
+    watch = interactive._ExecutorWatch(home, quiet, interactive._log_cursor(home, quiet.projection))
+    attempt = interactive.AttemptDiagnostics()
+    append(log, rejected)
+    assert not failed(watch, attempt)
+    clock[0] += interactive.EXECUTOR_SETTLE_SECONDS
+    assert failed(watch, attempt)
+    assert attempt.facts == {'error_code': 'provider_rejected_input', 'provider_http_status': 400}
+    assert attempt.upstream_error() is None
+
+    # 提交时还没有日志目录：之后新建的本进程日志从头读取，未列举的错误兜底为 CLI 执行失败。
+    home, folder, state, terminal = fixture(logs=False)
+    assert interactive._log_cursor(home, terminal.projection) is None
+    watch = interactive._ExecutorWatch(home, terminal, None)
+    attempt = interactive.AttemptDiagnostics()
+    assert not failed(watch, attempt) and watch.cursor() is None
+    folder.mkdir(parents=True)
+    log = folder / 'cli-20261209_091000.log'
+    append(log, refused)
+    assert not failed(watch, attempt) and watch.cursor()[:4] == (log, log.stat().st_dev, log.stat().st_ino, 0)
+    clock[0] += interactive.EXECUTOR_SETTLE_SECONDS
+    assert failed(watch, attempt) and attempt.facts == {'error_code': 'cli_execution_error'}
+    # 本轮开始后本机刷新端点拒绝过刷新时，同一行归因为网关尚未送来可用凭据。
+    relay = SimpleNamespace(refused_since=lambda moment: moment <= clock[0])
+    watch = interactive._ExecutorWatch(home, terminal, interactive._log_cursor(home, terminal.projection), relay)
+    attempt = interactive.AttemptDiagnostics()
+    append(log, refused)
+    assert not failed(watch, attempt)
+    clock[0] += interactive.EXECUTOR_SETTLE_SECONDS
+    assert failed(watch, attempt) and attempt.facts == {'error_code': 'managed_credential_unavailable'}
+    timed_out = interactive.AttemptDiagnostics()
+    timed_out.failure(InputError('request_cancelled'), watch.cursor(), relay_refused=True)
+    assert timed_out.facts == {'error_code': 'managed_credential_unavailable'}
+    assert not interactive._ExecutorWatch(home, terminal, None).relay_refused()
+
+    # 坐标指向旧进程的日志：同 HOME 新进程的日志从头读取，旧日志后续追加的行不再计入。
+    home, folder, state, terminal = fixture()
+    old = folder / 'cli-20261209_090000.log'
+    append(old, b'I1209 startup')
+    watch = interactive._ExecutorWatch(home, terminal, interactive._log_cursor(home, terminal.projection))
+    newer = folder / 'cli-20261209_092000.log'
+    append(newer, b'I1209 new process', expired)
+    append(old, unavailable)
+    attempt = interactive.AttemptDiagnostics()
+    assert not failed(watch, attempt) and watch.cursor()[0] == newer
+    clock[0] += interactive.EXECUTOR_SETTLE_SECONDS
+    assert failed(watch, attempt) and attempt.facts == {'error_code': 'oauth_token_expired'}
+
+    # 残行等写完再判断；超长残行跳到下一行；取消回执和无输出错误不触发。
+    home, folder, state, terminal = fixture()
+    log = folder / 'cli-20261209_090000.log'
+    log.write_bytes(b'')
+    watch = interactive._ExecutorWatch(home, terminal, interactive._log_cursor(home, terminal.projection))
+    with log.open('ab') as stream:
+        stream.write(expired[:40])
+    assert not failed(watch, None) and watch.pending is None
+    append(log, expired[40:])
+    assert not failed(watch, None) and watch.pending[0] == 'terminal'
+    watch.progress()
+    # 超长行的剩余部分不能当成新的一行，即使它恰好像执行器错误。
+    with log.open('ab') as stream:
+        stream.write(b'x' * (interactive.LOG_LINE_BYTES + 1))
+    assert not failed(watch, None)
+    append(log, expired, prefix + b'context canceled', prefix + interactive.EMPTY_MODEL_OUTPUT_ERROR.encode())
+    state['rows'] = card('agent executor error: generating and executing: canceled')
+    terminal.has_error_card = True
+    clock[0] += interactive.EXECUTOR_BUSY_SECONDS
+    assert not failed(watch, None) and watch.pending is None
+
+    # 同名日志被替换后不再据此判断，沿原截止收口。
+    home, folder, state, terminal = fixture()
+    log = folder / 'cli-20261209_090000.log'
+    append(log, b'I1209 startup')
+    watch = interactive._ExecutorWatch(home, terminal, interactive._log_cursor(home, terminal.projection))
+    # 先建新文件再替换名称，避免文件系统复用原 inode。
+    replacement = folder / 'replacement.tmp'
+    append(replacement, b'I1209 replaced', expired)
+    os.replace(replacement, log)
+    clock[0] += interactive.EXECUTOR_BUSY_SECONDS
+    assert not failed(watch, None) and watch.disabled
+
+    # 等待循环接入：本轮用户步尚未写入档案时，错误卡和执行器日志仍被识别。
+    home, folder, state, terminal = fixture()
+    log = folder / 'cli-20261209_090000.log'
+    log.write_bytes(b'')
+    actor = interactive.Conversation.__new__(interactive.Conversation)
+    actor.home, actor.resume, actor.cursor, actor.prompt, actor.model = home, None, -1, '问题', 'fixture'
+    actor.after_planner, actor.page_reader, actor.input_image_count, actor.worker_id = None, None, 0, 'worker'
+
+    def run(actions):
+        terminal.pending, terminal.has_error_card = False, False
+        terminal.advance = lambda *_: next(actions)()
+        actor.terminal = terminal
+        watch = interactive._ExecutorWatch(home, terminal, interactive._log_cursor(home, terminal.projection))
+        with patch.object(interactive, '_answer', return_value=(None, None, False, None, None)):
+            return actor._wait(None, None, None, None, diagnostic=attempt, watch=watch)
+
+    def show(text, receipt):
+        state['rows'] = card(text, receipt)
+        terminal.has_error_card = True
+
+    attempt = interactive.AttemptDiagnostics()
+    try:
+        run(iter([lambda: append(log, refused),
+                  lambda: show('agent executor error: generating and executing: x', new_id)]))
+    except InputError as error:
+        assert str(error) == 'agy_tui_native_error' and attempt.facts == {'error_code': 'cli_execution_error'}
+    else:
+        raise AssertionError('执行器错误没有结束等待')
+    attempt = interactive.AttemptDiagnostics()
+    try:
+        run(iter([lambda: append(log, rejected),
+                  lambda: show(rejected_text, 'Error ID: 00000000-0000-4000-8000-000000000000-3')]))
+    except interactive.ModelInputError as error:
+        assert error.public_field == 'generationConfig.topK'
+    else:
+        raise AssertionError('无用户步时 400 错误卡没有收口')
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
+                        str(artifact.REPO / 'services/orchestrator')], check=True)
+
     def test_tui_releases_failed_session_and_keeps_submitted_prompt_guard(self) -> None:
         """覆盖进程退出、终态暂存失败和同会话的安全冷恢复。@return 无。"""
         candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
@@ -3386,6 +3658,54 @@ with tempfile.TemporaryDirectory() as folder:
                 raise AssertionError('已超时的原工具回填重新提交')
             normal = submit(224, [*bash_history, row('超时后继续')], **verified)
             assert settle(normal)[-1]['status'] == 'completed'
+
+            # 写入原厂之前的取消：网关首输出超时不留取消回执，同文重试照常执行；用户取消仍按原回执拦截。
+            presubmit = Event()
+            def presubmit_wait(actor, prompt, until, cancelled, *, before_write, **options):
+                if prompt != '提交前超时的问题':
+                    return regular_ask(actor, prompt, until, cancelled, before_write=before_write, **options)
+                presubmit.set()
+                assert cancelled.wait(3)
+                raise InputError('request_cancelled')
+
+            for number, session, timeout in ((226, 'd7' * 32, True), (228, 'd8' * 32, False)):
+                flags = {'session': session, 'generation': 3, 'messages_history': True}
+                presubmit.clear()
+                with patch.object(Actor, 'ask', presubmit_wait):
+                    pending = submit(number, [row('提交前超时的问题')], **flags)
+                    assert presubmit.wait(3)
+                    assert owner.cancel(pending, 3, first_output_timeout=timeout)
+                    assert any(item.get('before_send') for item in settle(pending))
+                if timeout:
+                    assert settle(submit(number + 1, [row('提交前超时的问题')], **flags))[-1]['status'] == 'completed'
+                    continue
+                try:
+                    submit(number + 1, [row('提交前超时的问题')], **flags)
+                except InputError as error:
+                    assert str(error) == 'agy_tui_turn_cancelled'
+                else:
+                    raise AssertionError('用户取消的原问题没有按取消回执拦截')
+
+            # 受管刷新送来到期更晚的新代次时，工具等待截止和停放记录跟随新快照；未启用受管刷新时仍以原快照为准。
+            def tool_wait_expiry(number, session):
+                flags = park_bash(number, session)
+                pending = [item['event'] for item in events if item.get('request_id') == str(UUID(int=number))
+                           and item.get('event', {}).get('native_tool_pending')][-1]
+                parked_tool = supervisor.read_private(checkpoint(flags['session']))['parked_tool']
+                assert parked_tool['expires_at_ms'] == pending['tool_wait_expires_at_ms']
+                return pending['tool_wait_expires_at_ms']
+
+            original_expiry, later = now + 60000, now + 30 * 60 * 1000
+            prior_refresh, relay = owner.refresh_snapshot, owner.relay
+            assert relay is not None
+            owner.refresh_snapshot = {'account_id': 14, 'credential_generation': 9, 'access_token': 'synthetic-token-9',
+                                      'expires_at': later, 'email': 'agent@example.invalid'}
+            try:
+                assert tool_wait_expiry(240, 'd9' * 32) == later
+                owner.relay = None
+                assert tool_wait_expiry(242, 'da' * 32) == original_expiry
+            finally:
+                owner.refresh_snapshot, owner.relay = prior_refresh, relay
 
             # 旧版取消后仍留有 active。独立工作区能在旧作业仍占一个物理名额时导入压缩历史。
             owner.config['max_workers'] = 2
