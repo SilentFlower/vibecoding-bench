@@ -123,7 +123,7 @@ class TokenRelay:
             key.unlink()
             system = ssl.get_default_verify_paths().cafile or SYSTEM_TRUST
             self.ca_file = self.folder / 'trust.pem'
-            self.ca_file.write_bytes(Path(system).read_bytes() + certificate.read_bytes())
+            self.ca_file.write_bytes(Path(system).read_bytes().rstrip(b'\n') + b'\n' + certificate.read_bytes())
             self.socket = socket.create_server(('127.0.0.1', 0))
         except Exception:
             shutil.rmtree(self.folder, ignore_errors=True)
@@ -171,7 +171,7 @@ class TokenRelay:
                 remote.sendall(head.split(b'\r\n\r\n', 1)[1])
             elif self.upstream is None and len(parts) == 3 and parts[0] == 'CONNECT':
                 host, _, port = parts[1].rpartition(':')
-                remote = socket.create_connection((host, int(port)), timeout=10)
+                remote = socket.create_connection((host.strip('[]'), int(port)), timeout=10)
                 connection.sendall(b'HTTP/1.1 200 Connection Established\r\n\r\n')
                 remote.sendall(head.split(b'\r\n\r\n', 1)[1])
             else:

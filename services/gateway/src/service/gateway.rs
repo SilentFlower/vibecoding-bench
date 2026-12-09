@@ -1117,22 +1117,18 @@ impl GatewayService {
 
     /// 按当前设置移除 Messages 正文中禁用的客户端工具。
     /// @param body 已解析的正文，命中时原地改写。
-    /// @return 是否移除了声明；tool_choice 点名禁用工具时返回本地 400 响应。
+    /// @return 是否移除了声明。强制工具选择无法满足时返回本地 400 响应。
     async fn filter_blocked_client_tools(&self, body: &mut JsonValue) -> Result<bool, Response> {
         let blocked = self.blocked_client_tools.read().await;
-        remove_blocked_client_tools(body, &blocked).map_err(|name| {
+        remove_blocked_client_tools(body, &blocked).map_err(|message| {
             diagnostics::error_stage("client_tools");
-            anthropic_error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                &format!("工具 {name} 已被管理员禁用"),
-            )
+            anthropic_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
         })
     }
 
     /// 过滤 Messages 入口正文，命中时按过滤后的结构重新序列化原始字节。
     /// @param body 已解析的正文。@param raw 解码后的入站字节。
-    /// @return 后续各内核使用的字节，未命中时原样返回；点名禁用工具时返回本地 400 响应。
+    /// @return 后续各内核使用的字节，未命中时原样返回。强制工具选择无法满足时返回本地 400 响应。
     async fn filter_messages_ingress(
         &self,
         body: &mut JsonValue,
@@ -8101,28 +8097,48 @@ fn parse_client_tool_names(raw: &str) -> Vec<String> {
 /// 按工具名精确移除禁用的客户端工具声明。
 /// 只在入口处理一次：CC V1 原样转发、CC V2 交给原生 CLI、AGY 转成函数声明，都从这份正文派生。
 /// @param body Messages 或 count_tokens 正文。@param blocked 禁用的工具名。
-/// @return 是否实际移除；tool_choice 点名禁用工具时返回该名称，由调用方本地拒绝。
+/// @return 是否实际移除。强制工具选择无法满足时返回拒绝文案。
 fn remove_blocked_client_tools(body: &mut JsonValue, blocked: &[String]) -> Result<bool, String> {
     if blocked.is_empty() {
         return Ok(false);
     }
-    let named = |value: &JsonValue| {
-        value["name"]
-            .as_str()
-            .filter(|name| blocked.iter().any(|item| item == name))
-            .map(str::to_owned)
-    };
+    let is_blocked = |name: &str| blocked.iter().any(|item| item == name);
     if body["tool_choice"]["type"] == "tool"
-        && let Some(name) = named(&body["tool_choice"])
+        && let Some(name) = body["tool_choice"]["name"]
+            .as_str()
+            .filter(|name| is_blocked(name))
     {
-        return Err(name);
+        return Err(format!("工具 {name} 已被管理员禁用"));
     }
     let Some(tools) = body.get_mut("tools").and_then(JsonValue::as_array_mut) else {
         return Ok(false);
     };
     let before = tools.len();
-    tools.retain(|tool| named(tool).is_none());
-    Ok(tools.len() != before)
+    let blocked_tool = |tool: &JsonValue| tool["name"].as_str().is_some_and(is_blocked);
+    let cache_control = tools
+        .iter()
+        .rev()
+        .filter(|tool| blocked_tool(tool))
+        .find_map(|tool| tool.get("cache_control"))
+        .cloned();
+    tools.retain(|tool| !blocked_tool(tool));
+    if let Some(marker) = cache_control
+        && let Some(last) = tools.last_mut().and_then(JsonValue::as_object_mut)
+    {
+        // 原断点随声明删除时，将缓存边界保留在工具列表末尾。
+        last.entry("cache_control").or_insert(marker);
+    }
+    let removed = tools.len() != before;
+    if removed && tools.is_empty() {
+        match body["tool_choice"]["type"].as_str() {
+            Some("any") => return Err("已声明的工具均被管理员禁用".into()),
+            Some("auto") => {
+                body.as_object_mut().unwrap().remove("tool_choice");
+            }
+            _ => {}
+        }
+    }
+    Ok(removed)
 }
 
 fn default_assistant_prefill_intercept_config() -> AssistantPrefillInterceptConfig {
@@ -13131,21 +13147,41 @@ mod tests {
             vec!["Artifact".to_owned(), "DesignSync".to_owned()]
         );
         let blocked = parse_client_tool_names(DEFAULT_BLOCKED_CLIENT_TOOLS);
-        let mut body = json!({"tools":[{"name":"Artifact"},{"name":"artifact"},{"type":"web_search_20250305","name":"web_search"}]});
+        let mut body = json!({"tools":[
+            {"name":"Artifact","cache_control":{"type":"ephemeral","ttl":"5m"}},
+            {"name":"artifact"},
+            {"type":"web_search_20250305","name":"web_search"},
+            {"name":"DesignSync","cache_control":{"type":"ephemeral","ttl":"1h"}}
+        ]});
         assert_eq!(remove_blocked_client_tools(&mut body, &blocked), Ok(true));
         assert_eq!(
             body["tools"],
-            json!([{"name":"artifact"},{"type":"web_search_20250305","name":"web_search"}])
+            json!([{"name":"artifact"},{"type":"web_search_20250305","name":"web_search",
+                "cache_control":{"type":"ephemeral","ttl":"1h"}}])
         );
         assert_eq!(remove_blocked_client_tools(&mut body, &blocked), Ok(false));
+        let mut marked = json!({"tools":[
+            {"name":"Read","cache_control":{"type":"ephemeral","ttl":"5m"}},
+            {"name":"Artifact","cache_control":{"type":"ephemeral","ttl":"1h"}}
+        ]});
+        assert_eq!(remove_blocked_client_tools(&mut marked, &blocked), Ok(true));
+        assert_eq!(marked["tools"][0]["cache_control"]["ttl"], "5m");
         let mut forced =
             json!({"tools":[{"name":"Read"}],"tool_choice":{"type":"tool","name":"DesignSync"}});
         assert_eq!(
             remove_blocked_client_tools(&mut forced, &blocked),
-            Err("DesignSync".to_owned())
+            Err("工具 DesignSync 已被管理员禁用".into())
         );
         let mut auto = json!({"tool_choice":{"type":"auto"}});
         assert_eq!(remove_blocked_client_tools(&mut auto, &blocked), Ok(false));
+        auto["tools"] = json!([{"name":"Artifact"}]);
+        assert_eq!(remove_blocked_client_tools(&mut auto, &blocked), Ok(true));
+        assert_eq!(auto, json!({"tools":[]}));
+        let mut any = json!({"tools":[{"name":"Artifact"}],"tool_choice":{"type":"any"}});
+        assert_eq!(
+            remove_blocked_client_tools(&mut any, &blocked),
+            Err("已声明的工具均被管理员禁用".into())
+        );
         let mut untouched = json!({"tools":[{"name":"Artifact"}]});
         assert_eq!(remove_blocked_client_tools(&mut untouched, &[]), Ok(false));
         assert_eq!(untouched["tools"].as_array().unwrap().len(), 1);

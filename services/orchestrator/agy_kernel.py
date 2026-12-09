@@ -13,6 +13,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
+from threading import Event, Thread
 
 from agy_auth import (
     BINARY, CANDIDATE_BINARY, CANDIDATE_BYTES, CANDIDATE_LABEL, CANDIDATE_SHA256, CANDIDATE_VERSION, SOURCE_BYTES,
@@ -551,11 +552,31 @@ def force_switch_lease(runtime, row: dict, owner: str, interrupt: Callable[[], N
             lease = runtime.gateway._request('POST', path, {'operation': 'heartbeat', **control})
         return not lease.get('active')
 
+    def run_interrupt():
+        # 节点中断可能超过网关租约有效期，等待期间继续续租。
+        runtime.gateway._request('POST', path, {'operation': 'heartbeat', **control})
+        done = Event()
+
+        def heartbeat():
+            while not done.wait(10):
+                try:
+                    runtime.gateway._request('POST', path, {'operation': 'heartbeat', **control})
+                except Exception:
+                    return
+
+        renewer = Thread(target=heartbeat, daemon=True)
+        renewer.start()
+        try:
+            interrupt()
+        finally:
+            done.set()
+            renewer.join(timeout=2)
+
     try:
         # 排他许可期间新请求在网关排队，切换后按新内核执行，这里只等已经接纳的请求。
         interrupted = not drained(FORCE_DRAIN_SECONDS)
         if interrupted:
-            interrupt()
+            run_interrupt()
             if not drained(FORCE_SETTLE_SECONDS):
                 raise KernelBusy('当前环境的在途请求未能收口')
         claimed = runtime.gateway._request('POST', path, {'operation': 'claim', **control}).get('lease')
@@ -565,7 +586,7 @@ def force_switch_lease(runtime, row: dict, owner: str, interrupt: Callable[[], N
             result = apply(claimed)
             if result.get('busy') and not interrupted:
                 # 网关已无在途请求，原发送器仍持有工具等待。仍在排他许可内中断，续期后再提交一次。
-                interrupt()
+                run_interrupt()
                 claimed = runtime.gateway._request('POST', path, {'operation': 'heartbeat', **control}).get('lease')
                 result = apply(claimed)
             return result

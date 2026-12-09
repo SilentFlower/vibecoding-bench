@@ -2782,8 +2782,9 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 首次创建及原 1.5.9 角色下一次重建时，从目标镜像核验并登记 1.5.20 V2。现役选择保留原摘要。平台滚动更新和受证重建在拆除旧角色前核对实际配套内容，新的传输绑定记录目标镜像批次与环境代次。
 - 请求发送器在建立新作业的控制器前拒绝 1.5.9。旧配置仍能参加状态核对、取消及原工具收口。已保存的 1.5.9 待切记录沿原许可归属收口，随后报告退役。账号界面展示最近实际选型，运行版本沿同环境、同代次的发送器回报。
 - V2 监督事件沿 `protocol=agy-account-supervisor`、`schema_version=1` 核对原账号、环境、代次、来源、后端、协议和适配修订。就绪核对环境登记摘要。配置受信账号目录后，只有带具体作业 UUID 的 `native_event`、`job_finalized` 或 `rejected` 可报告该作业的其他有效修订。诊断只按合法修订建立执行身份。缺少该证据的尝试保持未知。
-- 待切记录由后台对账强制收口：`force_switch_lease` 先取网关排他许可，新请求在网关排队，原请求最多等待 `FORCE_DRAIN_SECONDS=30`；仍有活动时向所属节点发 `kernel-interrupt`（节点重启原发送器容器），再等 `FORCE_SETTLE_SECONDS=60` 后认领并写入。网关已无活动但发送器仍持有工具等待（`kernel-apply` 回 `busy`）时，仍在同一排他许可内中断、续期后重新提交一次。`kernel-interrupt` 在节点上重启后最多等 30 秒，直到新发送器能回报活动才返回；超时或旧节点不认识该操作时按 `KernelBusy` 保留待切。被中断的热工具轮由网关按 `previous_tool_turn_missing` 改走持久历史。管理 POST 本身不强制，只试一次空闲切换。
-- 启用 AGY 的构建输出 `runtime-build/agy-registration`，向账号镜像交付 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz`。两套模块与各自的 `kernel.json` 共同归档。登记摘要、归档长度和 SHA-256 由 `services/orchestrator/agy_kernel_release.py` 固定。当前归档长 322694 字节，SHA-256 为 `935e1b9e3342fad8528d8423c00f1c4b0c6ba10c4b3422ce2c81dd4141a90a89`。已验签镜像与离线包的恢复流程见[系统更新 SOP](../../../../deploy/flower2api/SYSTEM-UPDATES.md)。
+- 待切记录由后台对账强制收口。`force_switch_lease` 先取网关排他许可，新请求在网关排队，原请求最多等待 `FORCE_DRAIN_SECONDS=30`。仍有活动时向所属节点发 `kernel-interrupt`（节点重启原发送器容器），再等 `FORCE_SETTLE_SECONDS=60` 后认领并写入。网关已无活动且发送器仍持有工具等待（`kernel-apply` 回 `busy`）时，在同一排他许可内中断，取最新租约后重新提交一次。两处中断都在开始前续租，阻塞期间每 10 秒续租。`kernel-interrupt` 在节点上重启后最多等 30 秒，直到新发送器能回报活动才返回。超时或旧节点不认识该操作时按 `KernelBusy` 保留待切。管理 POST 只试一次空闲切换。
+- 工具回填的原监督器缺失、已关闭或报告 `previous_tool_turn_missing` 时，发送器返回 `AgyToolTurnMissing`。网关据此标记原工具轮已收口，并按持久历史恢复。
+- 启用 AGY 的构建输出 `runtime-build/agy-registration`，向账号镜像交付 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz`。两套模块与各自的 `kernel.json` 共同归档。登记摘要、归档长度和 SHA-256 由 `services/orchestrator/agy_kernel_release.py` 固定。当前归档长 323039 字节，SHA-256 为 `89a3de9923f57e8849684b0f3f57be3bfd9f7a0e00d6c342a966cedaba8d6b14`。已验签镜像与离线包的恢复流程见[系统更新 SOP](../../../../deploy/flower2api/SYSTEM-UPDATES.md)。
 
 ### 4. Validation & Error Matrix
 
@@ -2805,7 +2806,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 正常。先验证同批签名发行并拉取或离线加载账号镜像，提取归档并核对 SHA-256，再向同一环境分别登记。若 GET 返回代次 `3` 和当前 `null`，排空后用下列正文选择 V2。
 
 ```json
-{"expected_generation":3,"expected_kernel":null,"kernel":"ff8357d8c2ec0c26146dbe9fe5748ec4ef0857cb4d7d6aaafb24e219253a1076"}
+{"expected_generation":3,"expected_kernel":null,"kernel":"a8710ca948c2532bd441e2b7df98e7daa25acc8a4228c6754d63e00167a2e71f"}
 ```
 
 - 缺省。首启和原 1.5.9 环境重建会选择现批 V2。切换现役内核须提交当前代次和目标摘要。
@@ -2882,7 +2883,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - Messages 网关向已鉴权的账号发送器发私有头 `x-v3-agy-messages-history: 1`。支持 `tui_messages_history.py` 的 V2 候选接收私有布尔值 `messages_history`。Gemini 的普通工具 JSON 沿原字段传递。
 - 流式正文由候选的 `project(session, worker_id, text)` 作为既有 `gemini_response` 交给网关。`session` 为本轮已核对的原生 UUID，`text` 为当次新增正文。
 - 支持 `TOOL_PROJECTION` 的候选可在 `ask` 和 `resume_tools` 接收可选 `project_tool(session, worker_id, call)`。监督器从 `call` 提取原 ID 和公开名称。
-- V2 原生完成答复记录原用户步骤 `user_step:int` 和可选的最新压缩步骤 `checkpoint_step:int`。私有 `session.json` 的就绪检查点可保存 `reminder_step:int` 和 `checkpoint_step:int`。
+- V2 原生完成答复记录原用户步骤 `user_step:int` 和可选的最新压缩步骤 `checkpoint_step:int`。私有 `session.json` 的就绪检查点可保存 `reminder_step:int`、`lazy_hint_step:int` 和 `checkpoint_step:int`。
 - `TOOL_TEXT_FOLLOWUP=True` 的候选可在最终回填的 MCP `content` 中附带一个标明来源的用户文本块。`NATIVE_HISTORY=True` 的候选接受 `Conversation(..., native_history=(steps, images))`。`steps` 是待导入的 `(role, text)` 序列。
 - 支持 `ATTEMPT_DIAGNOSTICS` 的候选接收本轮 `diagnostic`。监督器可在私有失败事件的 `event.tui_diagnostic` 及 `job_finalized.tui_diagnostic` 附带已观测的子集，并随信封提供凭据代次。字段按[AGY 请求诊断合同](../../gateway/backend/settings-database.md#scenario-agy多平台请求记录与受控阶段采集)解释。
 - 普通 Messages 轮由网关首输出截止触发取消时，受信 `POST /internal/agy/cancel` 可带 `x-v3-agy-first-output-timeout: 1`，原取消 JSON 继续按账号、环境、代次、尝试和调用方校验。发送器核对 V2 的 `supervisor_ready.tui_text_timeout_recovery=true` 后才向原作业发送可选布尔值 `cancel.first_output_timeout=true`。旧发送器沿原取消读入请求，旧监督器接收原 NDJSON。
@@ -2896,6 +2897,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 受管会话保存已应用 Agent 正文和提醒的身份。冷恢复沿原厂会话保存的 Agent。会话中途改变系统指令时，使用新会话。工具回填保留原作业、主体、会话和适配修订。
 - 从 `transcript_full.jsonl` 的 `type=CHECKPOINT`、`status=DONE` 记录取最大非负 `step_index`，包括扫描游标之前的记录和工具回填期间写入的压缩。就绪检查点以提交提醒时的用户步骤记录 `reminder_step`，热续轮沿用前一次的已知坐标。相同提醒摘要下，若最新压缩晚于提醒位置，下一条新用户消息补注一次。旧档案只有压缩坐标时也补注一次。
 - 冷导入时，未带 `user_reminder_index` 的进度和子代理短提醒随当前问题或工具续答提示提交。显式索引指向导入历史时，合并后的提醒仍随指定历史消息写入，并用本次提交的用户步骤更新会话中的提醒坐标。
+- 声明调用方工具时启用 Agent 的 `inheritMcp`。独立系统文本存在时，将工具加载指引追加到 Agent 正文末尾。使用原厂默认系统词时，Agent 正文留空，有惰性工具才随当前用户消息附上 `<system-reminder>`。首轮、冷导入及压缩越过上次指引位置后的下一条新用户消息各投递一次。就绪检查点独立保存 `lazy_hint_step`，取答复中的 `user_step`，缺省取 `step`。后续历史按公开前缀核对。
 - 普通文本可用默认用户角色和多个相邻片段。仅 `thought:false` 等同于缺省，纯文本按顺序连接，合并后的 CRLF 用 LF。历史摘要采用同一规则。工具调用和结果身份及签名继续按原字段核对。
 - V1、V2 均在处理 `functionCallingConfig.mode=NONE` 后跳过声明登记。已启用的函数在 MCP 声明、模型历史调用及结果中共享同一名称和参数映射。公开回填沿用原始名称、业务参数与调用 ID。返回 Schema 以声明说明交付给模型。命名图片的 `displayName` 作为数据随对应附件进入模型输入。
 - `POST /v1/messages` 的 `top_k` 和 `stop_sequences` 分别映射为 `generationConfig.topK` 和 `generationConfig.stopSequences`。网关跨分片匹配可见正文，保留实际模型用量。命中后 Messages 返回 `stop_reason=stop_sequence` 及命中的原字符串。原作业完成或停止后工具作业确认取消，才向调用方交付成功终态。

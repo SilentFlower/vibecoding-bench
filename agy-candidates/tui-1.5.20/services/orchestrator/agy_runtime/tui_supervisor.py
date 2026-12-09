@@ -732,6 +732,17 @@ class TuiSupervisor:
                     value['reminder_injected'] = True
                     applied_reminder = value['reminder_sha256']
             value['applied_reminder'] = applied_reminder
+            lazy_hint_step = previous.get('lazy_hint_step')
+            checkpoint_step = previous.get('checkpoint_step')
+            if (not value['agent_system'].strip() and value['tool_definitions']
+                    and (importing or type(lazy_hint_step) is not int
+                         or type(checkpoint_step) is int and checkpoint_step > lazy_hint_step)
+                    and tui_caller_tools.has_lazy_tools(value['tool_definitions'])):
+                # 空 Agent 正文保留原厂系统词，按需加载指引随当前用户轮提交。
+                hint = f'<system-reminder>\n{interactive.LAZY_TOOL_HINT.strip()}\n</system-reminder>'
+                prompt, _ = interactive.text_turn({'contents': [{'role': 'user', 'parts': [
+                    {'text': prompt + '\n\n' + hint}]}]}, contents_offset=len(body['contents']) - 1)
+                value['lazy_hint_injected'] = True
             if cold_followup:
                 previous.update(agent_system_sha256=value['agent_system_sha256'],
                                 effective_progress_prompt=value['effective_progress_prompt'],
@@ -1402,12 +1413,17 @@ class TuiSupervisor:
                     checkpoint.update(phase='ready', session=answer['session'], step=answer['step'], workspace=workspace,
                         structured_history=bool(imported or interactive.editor_prompt(prompt) != prompt or has_images
                                                 or current is not value or value['applied_reminder'] or mcp_upgrade
+                                                or value.get('lazy_hint_injected')
                                                 or ready and ready.get('structured_history')), history_key=public['key'])
                     if value['applied_reminder']:
                         reminder_step = (answer.get('user_step', answer['step']) if value.get('reminder_injected')
                                          else previous.get('reminder_step'))
                         if type(reminder_step) is int:
                             checkpoint['reminder_step'] = reminder_step
+                    if value.get('lazy_hint_injected'):
+                        checkpoint['lazy_hint_step'] = answer.get('user_step', answer['step'])
+                    elif not imported and type(prior.get('lazy_hint_step')) is int:
+                        checkpoint['lazy_hint_step'] = prior['lazy_hint_step']
                     checkpoint_step = answer.get('checkpoint_step')
                     if checkpoint_step is None and not imported:
                         checkpoint_step = (previous or {}).get('checkpoint_step')

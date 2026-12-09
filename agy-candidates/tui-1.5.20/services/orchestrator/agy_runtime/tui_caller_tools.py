@@ -87,6 +87,12 @@ def _select_eager(registered, names) -> frozenset[str]:
     return frozenset(eager)
 
 
+def has_lazy_tools(tools) -> bool:
+    """判断本轮是否有工具需要按需加载。@param tools 调用方 MCP 声明。@return 是否超出全量预加载预算。"""
+    registered, names = mcp_declarations(tools, max_name_length=64 - len(MCP_PREFIX))
+    return len(_select_eager(registered, names)) < len(names)
+
+
 def _canonicalize_json(value):
     if isinstance(value, dict):
         return {key: _canonicalize_json(item) for key, item in value.items()

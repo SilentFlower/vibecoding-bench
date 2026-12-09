@@ -714,7 +714,7 @@ from unittest.mock import patch
 
 sys.path[:0] = sys.argv[1:]
 from agy_runtime import interactive as tui
-from agy_runtime.tui_caller_tools import CallerTools
+from agy_runtime.tui_caller_tools import CallerTools, has_lazy_tools
 
 def declaration(name, details=''):
     return {'name': name, 'description': '合成工具', 'inputSchema': {'type': 'object', 'description': details}}
@@ -734,9 +734,11 @@ with TemporaryDirectory() as temporary, patch.object(tui, 'publish_access_docume
     for definitions, eager in [([declaration('Read'), declaration('Small')], {'Read', 'Small'}),
                                (mixed, {'Read', 'Later', 'Small'})]:
         with closing(CallerTools(folder, definitions)) as caller:
+            spec = tui.AGENT.replace('inheritMcp: false', 'inheritMcp: true')
+            tui._paths(folder, {}, caller, system='')
+            assert agent.read_text(encoding='utf-8') == spec
             home, _ = tui._paths(folder, {}, caller, system=system)
-            assert agent.read_text(encoding='utf-8') == (
-                tui.AGENT.replace('inheritMcp: false', 'inheritMcp: true') + tui.LAZY_TOOL_HINT + system)
+            assert agent.read_text(encoding='utf-8') == spec + system + tui.LAZY_TOOL_HINT
             server = json.loads((home / '.gemini/config/mcp_config.json').read_bytes())['mcpServers']['flowercaller']
             names = [item['name'] for item in definitions]
             assert server['tools'] == {name: {'eager': name in eager} for name in names}
@@ -744,6 +746,7 @@ with TemporaryDirectory() as temporary, patch.object(tui, 'publish_access_docume
             assert settings['permissions']['allow'] == [f'mcp(flowercaller/{name})' for name in sorted(names)]
             assert 'read_file(*)' in settings['permissions']['deny']
             lazy = [name for name in names if name not in eager]
+            assert has_lazy_tools(definitions) == bool(lazy)
             manifest = caller.folder / 'lazy.json'
             if not lazy:
                 assert not manifest.exists()
@@ -1692,7 +1695,7 @@ with tempfile.TemporaryDirectory() as folder:
                         str(artifact.REPO / 'services/orchestrator')], check=True)
 
     def test_tui_reminders_follow_compaction_and_cold_import(self) -> None:
-        """核对首轮及工具回填压缩后的补注、旧档案兼容和两个冷导入落点。@return 无。"""
+        """核对账号提醒与惰性工具指引的首轮、压缩后补注及冷导入。@return 无。"""
         candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
         program = r"""
 import os
@@ -1713,9 +1716,12 @@ from agy_runtime.subagent_prompt import SUBAGENT_INSTRUCTION
 system_prompt.RULE_FILE = Path(sys.argv[2]) / 'agy_runtime/resources/system-prompt-homoglyph-v1.json'
 policy = {**system_prompt.default_policy(), 'progress_prompt': 'user_reminder', 'subagent_prompt': 'user_reminder'}
 short_reminder = f'<system-reminder>\n{PROGRESS_INSTRUCTION}\n\n{SUBAGENT_INSTRUCTION}\n</system-reminder>'
+lazy_hint = f'<system-reminder>\n{interactive.LAZY_TOOL_HINT.strip()}\n</system-reminder>'
 client_system = '合成客户端系统词'
 call = {'id': 'lookup-call', 'name': 'Lookup', 'args': {'key': '合成参数'}}
 tools = [{'functionDeclarations': [{'name': call['name'], 'parametersJsonSchema': {'type': 'object'}}]}]
+lazy_tools = [{'functionDeclarations': [{'name': 'LazyLookup', 'parametersJsonSchema': {
+    'type': 'object', 'description': '字' * 18000}}]}]
 tool_model = {'role': 'model', 'parts': [{'text': '合成回复'}, {'functionCall': call}]}
 tool_result = {'role': 'user', 'parts': [{'functionResponse': {'name': call['name'], 'id': call['id'],
                                                              'response': {'result': '合成工具结果'}}}]}
@@ -1780,9 +1786,9 @@ with tempfile.TemporaryDirectory() as folder:
         owner = supervisor.TuiSupervisor(config)
         owner.pool.acquire.side_effect = lambda: os.open(os.devnull, os.O_RDONLY)
 
-        def submit(contents, session, *, explicit=False, **fields):
+        def submit(contents, session, *, explicit=False, system_policy=policy, declarations=tools, **fields):
             request = str(uuid4())
-            body = {'contents': contents, 'tools': tools}
+            body = {'contents': contents, 'tools': declarations}
             if explicit:
                 body['systemInstruction'] = {'parts': [{'text': client_system}]}
             placement = {'user_reminder_index': 0} if explicit else {'use_native_defaults': True}
@@ -1792,7 +1798,7 @@ with tempfile.TemporaryDirectory() as folder:
                     'expires_at': now + 60000, 'email': 'synthetic@example.invalid'},
                 'model': 'gemini-3.8-flash-low', 'native_model': 'MODEL_GEMINI_3_8_FLASH',
                 'deadline_unix_ms': now + 12000, 'body': body,
-                'system_prompt_policy': {**policy, **placement}, **fields})
+                'system_prompt_policy': {**system_policy, **placement}, **fields})
             return request
 
         def checkpoint_path():
@@ -1805,10 +1811,10 @@ with tempfile.TemporaryDirectory() as folder:
                 assert receipts[-1].get('status') == 'completed', receipts
                 return supervisor.read_private(checkpoint_path())
 
-        def advance(session, prefix, text, injected):
+        def advance(session, prefix, text, injected, *, reminder=short_reminder, **fields):
             contents = [*prefix, row(text)]
-            state = settle(submit(contents, session))
-            assert sent[-1] == (text + ('\n\n' + short_reminder if injected else ''), None), sent[-1]
+            state = settle(submit(contents, session, **fields))
+            assert sent[-1] == (text + ('\n\n' + reminder if injected else ''), None), sent[-1]
             return [*contents, row('合成回复', 'model')], state
 
         try:
@@ -1862,6 +1868,25 @@ with tempfile.TemporaryDirectory() as folder:
                     assert sum(text.count('<system-reminder>') for _, text in steps) == int(explicit)
                     assert not images and archived in steps[-1][1]
                     assert state['reminder_step'] == state['step'] - 1 and 'checkpoint_step' not in state
+
+            # 忽略客户端系统词时，指引随当前轮投递并独立记录位置。
+            native = {'system_policy': system_prompt.default_policy(), 'declarations': lazy_tools}
+            lazy = 'c' * 64
+            prefix, state = advance(lazy, [], '首轮压缩', True, reminder=lazy_hint, **native)
+            assert state['structured_history'] and (state['lazy_hint_step'], state['checkpoint_step']) == (0, 1)
+            assert state['agent_system_sha256'] is None and state['reminder_sha256'] is None
+            prefix, state = advance(lazy, prefix, '压缩后新问题', True, reminder=lazy_hint, **native)
+            assert (state['lazy_hint_step'], state['checkpoint_step']) == (3, 1)
+            prefix, state = advance(lazy, prefix, '压缩后继续', False, **native)
+            assert state['lazy_hint_step'] == 3
+
+            state = settle(submit([*prefix, row('冷导入新问题')], 'd' * 64, **native))
+            prompt, (steps, _) = sent[-1]
+            assert prompt == '冷导入新问题\n\n' + lazy_hint
+            assert all(lazy_hint not in text for _, text in steps)
+            assert state['lazy_hint_step'] == state['step'] - 1
+            _, state = advance('e' * 64, [], '仅预加载工具', False, system_policy=native['system_policy'])
+            assert 'lazy_hint_step' not in state
         finally:
             owner.close()
 """

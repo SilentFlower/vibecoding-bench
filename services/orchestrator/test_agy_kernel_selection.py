@@ -13,6 +13,7 @@ import unittest
 from contextlib import nullcontext
 from pathlib import Path
 from shutil import copytree
+from threading import Event, current_thread
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -27,7 +28,9 @@ from account_runtime import AccountRuntime, derive_v3_fingerprint
 from agy_artifact import REPO, prepare_registration
 from agy_auth import CANDIDATE_LABEL, CANDIDATE_SHA256, SOURCE_SHA256
 from agy_environment import lookup_environment, register, transport
-from agy_kernel import _read_registration, candidate_receipt, configured_paths, kernel_control, selection, stage
+from agy_kernel import (
+    _read_registration, candidate_receipt, configured_paths, force_switch_lease, kernel_control, selection, stage,
+)
 from agy_kernel_release import (
     PRESET_KERNELS, REGISTRATION_ARCHIVE, REGISTRATION_IMAGE_PATH, REGISTRATION_SHA256, RETIRED_KERNEL_ERROR,
 )
@@ -545,6 +548,41 @@ class AgyKernelSelectionTests(unittest.TestCase):
             reconcile(self.runtime, None, control)
         self.assertEqual(['claimed'], phases)
         self.assert_preset(17, '1.5.20-v2')
+        self.assertEqual({}, self.leases)
+
+    def test_force_switch_renews_lease_during_interrupt(self) -> None:
+        """让中断等到线程续租再返回，核对续租线程退出及认领许可的释放。@return 无。"""
+        started, renewed, done = Event(), Event(), Event()
+        renewers = []
+
+        def wait(interval):
+            self.assertEqual(10, interval)
+            # 首次触发由中断开始同步，后续等待真实的退出信号。
+            if renewed.is_set():
+                return done.wait(2)
+            return not started.wait(2) or done.is_set()
+
+        def request(method, path, body=None):
+            result = self.gateway_request(method, path, body)
+            if body and body['operation'] == 'heartbeat' and started.is_set() and not renewed.is_set():
+                renewers.append(current_thread())
+                renewed.set()
+            return result
+
+        def interrupt():
+            started.set()
+            self.assertTrue(renewed.wait(2))
+
+        apply = Mock(side_effect=[{'busy': True}, {'busy': False}])
+        self.gateway._request.reset_mock()
+        with (patch('agy_kernel.Event', return_value=SimpleNamespace(wait=wait, set=done.set)),
+              patch.object(self.gateway._request, 'side_effect', request)):
+            result = force_switch_lease(self.runtime, self.rows[17], 'synthetic-switch', interrupt, apply)
+        operations = [call.args[2]['operation'] for call in self.gateway._request.call_args_list if len(call.args) == 3]
+        self.assertEqual(['prepare', 'claim', 'heartbeat', 'heartbeat', 'heartbeat', 'release'], operations)
+        self.assertEqual({'busy': False}, result)
+        self.assertTrue(done.is_set())
+        self.assertFalse(renewers[0].is_alive())
         self.assertEqual({}, self.leases)
 
     def test_forced_switch_waits_when_the_node_cannot_interrupt(self) -> None:

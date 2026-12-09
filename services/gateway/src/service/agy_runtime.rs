@@ -438,15 +438,21 @@ impl AgyPool {
         input: AgyToolCompletion,
         deadline: Instant,
     ) -> Result<Value, AppError> {
-        let mut state = self.state.lock().await;
-        state.epoch = state.epoch.wrapping_add(1);
-        let controller = state.controller.as_ref().cloned().ok_or_else(unavailable)?;
         if input.api_token_id < 1
             || Uuid::parse_str(&input.previous_request_id).is_err()
             || !input.body.is_object()
         {
             return Err(AppError::BadRequest("AGY工具归属无效".into()));
         }
+        let mut state = self.state.lock().await;
+        state.epoch = state.epoch.wrapping_add(1);
+        // 原监督器缺失时，网关可按持久历史恢复已丢失的工具轮。
+        let controller = state
+            .controller
+            .as_ref()
+            .filter(|controller| !controller.closed.load(Ordering::Acquire))
+            .cloned()
+            .ok_or(AppError::AgyToolTurnMissing)?;
         let id = input.request.request_id.clone();
         let (sender, mut receiver) = mpsc::channel(1);
         {
@@ -1258,7 +1264,7 @@ for line in sys.stdin:
         assert!(tui_reply_revision_matches(&receipt, Some(&registered), true));
     }
 
-    /// 原监督器不认识前一作业时报告独立错误，其余收口失败仍按暂时不可用处理。@return 无。
+    /// 原监督器缺失、关闭或不认识前一作业时，报告工具轮丢失。@return 无。
     #[tokio::test]
     async fn finish_tools_reports_a_missing_original_turn() {
         let mut child = Command::new("cat")
@@ -1291,12 +1297,8 @@ for line in sys.stdin:
             }),
             ..AgyPool::default()
         };
-        for (code, missing) in [
-            ("previous_tool_turn_missing", true),
-            ("tool_completion_failed", false),
-        ] {
-            let request_id = Uuid::new_v4().to_string();
-            let completion: AgyToolCompletion = serde_json::from_value(json!({
+        let completion = |request_id: &str| -> AgyToolCompletion {
+            serde_json::from_value(json!({
                 "request": {"account_id": 7, "environment_id": "synthetic", "generation": 1,
                     "request_id": request_id, "deadline_unix_ms": now_ms() + 5_000, "method": "POST",
                     "target_url": "https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
@@ -1304,8 +1306,15 @@ for line in sys.stdin:
                 "api_token_id": 7, "previous_request_id": Uuid::new_v4().to_string(),
                 "body": {"contents": []}
             }))
-            .unwrap();
-            let finishing = pool.finish_tools(completion, Instant::now() + Duration::from_secs(5));
+            .unwrap()
+        };
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        for (code, missing) in [
+            ("previous_tool_turn_missing", true),
+            ("tool_completion_failed", false),
+        ] {
+            let request_id = Uuid::new_v4().to_string();
+            let finishing = pool.finish_tools(completion(&request_id), deadline());
             let reply = async {
                 let line = timeout(Duration::from_secs(1), read_bounded_line(&mut output))
                     .await
@@ -1336,6 +1345,23 @@ for line in sys.stdin:
                 "{code}"
             );
         }
+        let request_id = Uuid::new_v4().to_string();
+        controller.closed.store(true, Ordering::Release);
+        assert!(matches!(
+            pool.finish_tools(completion(&request_id), deadline()).await,
+            Err(AppError::AgyToolTurnMissing)
+        ));
+        pool.state.lock().await.controller = None;
+        assert!(matches!(
+            pool.finish_tools(completion(&request_id), deadline()).await,
+            Err(AppError::AgyToolTurnMissing)
+        ));
+        let mut invalid = completion(&request_id);
+        invalid.api_token_id = 0;
+        assert!(matches!(
+            pool.finish_tools(invalid, deadline()).await,
+            Err(AppError::BadRequest(_))
+        ));
     }
 
     /// 取消只交给原监督器，活动直到真实终态才释放。@return 无。

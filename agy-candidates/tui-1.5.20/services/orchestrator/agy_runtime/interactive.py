@@ -357,10 +357,10 @@ def verify_history(folder, previous, history):
 def _paths(folder, snapshot, caller=None, *, system='', managed_refresh=False):
     home, work = private_dir(folder / 'home'), private_dir(folder / 'work')
     agents = private_dir(work / '.agents' / 'agents')
-    # 原生会话冻结首轮 Agent 正文，带工具的会话提前写入按需加载指引。
-    spec = AGENT.replace('inheritMcp: false', 'inheritMcp: true') + LAZY_TOOL_HINT if caller else AGENT
-    # 客户指令留在固定 frontmatter 之后，工具许可和继承选项继续由受管配置提供。
-    atomic_text(agents / (AGENT_NAME + '.md'), spec + system)
+    spec = AGENT.replace('inheritMcp: false', 'inheritMcp: true') if caller else AGENT
+    # 原厂默认系统词依赖空的 Agent 正文。已有系统词时才在末尾追加按需加载指引。
+    body = system + LAZY_TOOL_HINT if caller and system.strip() else system
+    atomic_text(agents / (AGENT_NAME + '.md'), spec + body)
     app = home / '.gemini/antigravity-cli'
     atomic_json(app / 'cache/onboarding.json', {'consumerOnboardingComplete': True, 'onboardingComplete': True})
     settings = {'trustedWorkspaces': [str(work)], 'altScreenMode': 'always', **PERMISSIONS}
