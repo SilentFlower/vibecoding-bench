@@ -124,9 +124,12 @@ class ContinuationTests(unittest.TestCase):
 
             wrong = deepcopy(compressed)
             wrong["messages"][1]["content"][0]["input"]["file_path"] = "other.png"
-            with self.assertRaisesRegex(ValueError, "工具结果不属于原历史"):
+            with self.assertRaisesRegex(InputRejection, "^tool_history_changed$"):
                 driver.prepare(continuation, encode(wrong))
             self.assertFalse(old.dead.is_set())
+            with closing(driver.prepare(identity, encode(wrong))) as independent:
+                self.assertEqual(independent.kind, "new")
+                self.assertEqual(independent.direct_options["messages"], wrong["messages"])
 
             with closing(driver.prepare(identity, encode(compressed))) as cancelled:
                 self.assertEqual(cancelled.kind, "new")
@@ -448,6 +451,14 @@ class ContinuationTests(unittest.TestCase):
             body["messages"].extend([{"role": "assistant", "content": [call]}, {"role": "user", "content": [
                 {"type": "tool_result", "tool_use_id": call["id"], "content": "原结果"}]}])
             continuation = {**identity, "continuation_only": True}
+            integer = deepcopy(body)
+            integer["messages"][-2]["content"][0]["input"] = {"count": 10}
+            equivalent = deepcopy(integer)
+            equivalent["messages"][-2]["content"][0]["input"] = {
+                "count": 10.0, "caller": {"type": "direct"}, "cache_control": {"type": "ephemeral"}}
+            self.assertEqual(_receipt_request(integer, continuation), _receipt_request(equivalent, continuation))
+            equivalent["messages"][-2]["content"][0]["input"]["count"] = True
+            self.assertNotEqual(_receipt_request(integer, continuation), _receipt_request(equivalent, continuation))
             with closing(driver.prepare(continuation, encode(body))) as handle:
                 events = handle.send({})
                 handle.actor.finished = False
@@ -456,7 +467,7 @@ class ContinuationTests(unittest.TestCase):
                 with self.assertRaises(InputRejection) as independent:
                     driver.prepare(continuation, encode(changed))
                 self.assertEqual(independent.exception.code, "tool_history_changed")
-                self.assertIs(independent.exception.detail, ToolHistoryChangeDetail.ACTOR_DEAD_OR_CLAIMED)
+                self.assertIs(independent.exception.detail, ToolHistoryChangeDetail.DISTINCT_RECEIPT)
                 next_tool = {**call, "id": "next_read"}
                 branch = fixture._offered(driver.prepare(identity, encode(changed)), next_tool)
                 self.assertNotEqual(branch.identity, handle.actor.identity)

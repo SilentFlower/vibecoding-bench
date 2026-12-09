@@ -477,9 +477,10 @@ impl AgyPool {
                     match kind {
                         "invalid_gemini_png" | "invalid_gemini_media"
                         | "unsupported_gemini_media_type" | "unsupported_gemini_image_type"
-                        | "gif_conversion_limit" | "gemini_pending_history_mismatch"
-                        | "gemini_pending_turn_mismatch" | "gemini_pending_call_mismatch"
-                        | "gemini_pending_results_mismatch" => {
+                        | "gif_conversion_limit" | "agy_tui_session_busy" => {
+                            return Ok(json!({"input_rejection":code}));
+                        }
+                        kind if super::gemini::tui_history_conflict(kind) => {
                             return Ok(json!({"input_rejection":code}));
                         }
                         "previous_tool_turn_failed" => return Err(AppError::AgyToolTurnFailed),
@@ -491,7 +492,7 @@ impl AgyPool {
                     }
                 }
             }
-            if event["type"]!="tools_finished" {return Err(AppError::BadRequest("AGY原工具轮回填失败".into()));}
+            if event["type"]!="tools_finished" {return Err(unavailable());}
             Ok(json!({"finished":true,"request_id":id,"previous_request_id":input.previous_request_id}))
         }.await;
         controller.requests.lock().await.remove(&id);

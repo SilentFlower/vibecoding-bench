@@ -871,6 +871,7 @@ impl PrimePollerService {
                     body: &bytes,
                     headers: &HeaderMap::new(),
                     native_cc: false,
+                    input_format: None,
                     signature_repair: None,
                     agent_summary: false,
                     permission_classifier: false,

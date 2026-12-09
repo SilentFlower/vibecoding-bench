@@ -276,6 +276,9 @@ impl AgyAttemptTrace {
             compact_restart: report["compact_restart"]
                 .as_bool()
                 .filter(|restart| *restart),
+            native_tool_arguments_aligned: report["native_tool_arguments_aligned"]
+                .as_bool()
+                .filter(|aligned| *aligned),
         };
         let context = self.record.context.as_mut().expect("AGY固定上下文");
         if diagnostic == AgyTuiDiagnostic::default() || context.agy_tui_diagnostic.is_some() {
@@ -1576,6 +1579,7 @@ mod tests {
                 "pty_pending_input_bytes": 0, "cli_process_state": "T",
                 "error_code": "oauth_token_expired", "provider_http_status": 401,
                 "auto_compact_override": "800K", "compact_restart": true,
+                "native_tool_arguments_aligned": true,
                 "log": "合成私有日志"
             }
         });
@@ -1643,6 +1647,7 @@ mod tests {
         assert!(diagnostic.native_output_ms.is_none() && diagnostic.provider_http_status.is_none());
         assert_eq!(diagnostic.auto_compact_override.as_deref(), Some("800K"));
         assert_eq!(diagnostic.compact_restart, Some(true));
+        assert_eq!(diagnostic.native_tool_arguments_aligned, Some(true));
         assert!(
             !serde_json::to_string(diagnostic)
                 .unwrap()

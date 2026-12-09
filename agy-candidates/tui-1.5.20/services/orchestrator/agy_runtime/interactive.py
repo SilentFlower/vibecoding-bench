@@ -29,7 +29,7 @@ from .credentials import TOKEN_PATH, publish_access_document, read_private
 from .headless_search import PERMISSIONS, _fields, _only
 from .storage import private_dir
 from . import auto_compact, tui_history, tui_native_history, unicode17
-from .tui_caller_tools import CallerTools, _same_json, internal_tools_completed, is_internal_call, tool_definitions
+from .tui_caller_tools import CallerTools, _match_arguments, internal_tools_completed, is_internal_call, tool_definitions
 from .tui_rejections import STANDARD_FIELD
 from .tui_caller_stdio import SERVER
 
@@ -1200,11 +1200,14 @@ class Conversation:
                     if 'native_calls' in answer:
                         if not self.caller:
                             raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_caller_missing')
-                        calls = self.caller.observe(self.home, answer)
+                        calls = self.caller.observe(self.home, answer, diagnostic=diagnostic)
                         if not calls:
                             continue
-                        if started_tool and not _same_json(started_tool[1], calls[0]):
-                            raise InputError('agy_tui_stream_mismatch')
+                        if started_tool:
+                            first, confirmed = started_tool[1], calls[0]
+                            if (first['id'] != confirmed['id'] or first['name'] != confirmed['name']
+                                    or not _match_arguments(first['args'], confirmed['args'], either_side=True)):
+                                raise InputError('agy_tui_stream_mismatch')
                         answer.pop('native_calls')
                         self.resume, self.after_planner = owner, answer['step']
                         if self.page_reader:

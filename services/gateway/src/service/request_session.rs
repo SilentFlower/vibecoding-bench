@@ -1,5 +1,5 @@
 use axum::http::HeaderMap;
-use serde_json::Value;
+use serde_json::{Number, Value};
 use sha2::{Digest, Sha256};
 
 use crate::service::rewriter::extract_session_id_from_body;
@@ -272,13 +272,24 @@ fn hash_string(hash: &mut Sha256, text: &str) {
     hash.update(text.as_bytes());
 }
 
+/// 归一跨语言能无损往返的整值浮点数。@param value JSON 数字。@return 安全整数或空。
+pub(super) fn canonical_json_integer(value: &Number) -> Option<i64> {
+    let float = value.is_f64().then(|| value.as_f64()).flatten()?;
+    const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+    (float.abs() <= MAX_SAFE_INTEGER && float.fract() == 0.0).then_some(float as i64)
+}
+
+/// 写入有类型的 JSON 比较摘要。@param hash 当前摘要。@param value JSON 值。
+/// @param ignore_cache_control 是否忽略直接缓存断点。@return 无。
 pub(super) fn hash_json(hash: &mut Sha256, value: &Value, ignore_cache_control: bool) {
     match value {
         Value::Null => hash.update(b"n"),
         Value::Bool(value) => hash.update([b'b', u8::from(*value)]),
         Value::Number(value) => {
             hash.update(b"d");
-            hash_string(hash, &value.to_string());
+            let text = canonical_json_integer(value)
+                .map_or_else(|| value.to_string(), |integer| integer.to_string());
+            hash_string(hash, &text);
         }
         Value::String(text) => {
             hash.update(b"s");

@@ -162,7 +162,7 @@ impl IntoResponse for AppError {
         }
         if matches!(&self, AppError::TuiSubagentAmbiguous) {
             return (
-                StatusCode::BAD_REQUEST,
+                StatusCode::CONFLICT,
                 axum::Json(json!({"type":"error","error":{
                     "type":"invalid_request_error", "code":"tui_subagent_ambiguous", "message":self.to_string()
                 }})),
@@ -171,13 +171,15 @@ impl IntoResponse for AppError {
 
         let (status, msg) = match &self {
             AppError::NotFound => (StatusCode::NOT_FOUND, "not found"),
-            AppError::BadRequest(_)
+            AppError::BadRequest(_) | AppError::AgyInput { .. } => (StatusCode::BAD_REQUEST, ""),
+            AppError::TuiInputUnsupported => (StatusCode::UNPROCESSABLE_ENTITY, ""),
+            AppError::TuiInput { .. }
+            | AppError::TuiSubagentCapacity
+            | AppError::TuiSubagentAmbiguous => unreachable!(),
+            AppError::Conflict(_)
             | AppError::TuiReceiptCompleted(_)
             | AppError::TuiReceiptChanged(_)
-            | AppError::AgyInput { .. } => (StatusCode::BAD_REQUEST, ""),
-            AppError::TuiInputUnsupported => (StatusCode::UNPROCESSABLE_ENTITY, ""),
-            AppError::TuiInput { .. } | AppError::TuiSubagentCapacity | AppError::TuiSubagentAmbiguous => unreachable!(),
-            AppError::Conflict(_) | AppError::AgyTuiSession { .. } => (StatusCode::CONFLICT, ""),
+            | AppError::AgyTuiSession { .. } => (StatusCode::CONFLICT, ""),
             AppError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
             AppError::AdmissionLimited { .. } | AppError::TuiProviderBackoff { .. } => {
                 unreachable!()
@@ -191,7 +193,7 @@ impl IntoResponse for AppError {
             AppError::BadGateway(_) | AppError::AgyToolTurnFailed => (StatusCode::BAD_GATEWAY, ""),
             AppError::AgyControl(status) | AppError::AgyProvider { status, .. } => (*status, ""),
             AppError::AgyToolResponseExpired => (StatusCode::GONE, ""),
-            AppError::AgyToolContinuationTerminal { .. } => (StatusCode::BAD_REQUEST, ""),
+            AppError::AgyToolContinuationTerminal { .. } => (StatusCode::CONFLICT, ""),
             AppError::ServiceUnavailable(_)
             | AppError::TuiSenderUnavailable(_)
             | AppError::AgyToolTurnMissing

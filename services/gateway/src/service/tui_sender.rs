@@ -1089,7 +1089,7 @@ impl TuiSender {
                 return Err(AppError::TuiSubagentAmbiguous);
             }
             if reply["error"] == "subagent_binding" && identity.agent_hint.is_some() {
-                return Err(invalid_identity());
+                return Err(tui_input_rejection("subagent_binding").expect("固定子代理归属分类"));
             }
             if direct_required && (!oauth_file || reply["direct_https_protocol"] != 1) {
                 stage = TUI_DIRECT_UNAVAILABLE;

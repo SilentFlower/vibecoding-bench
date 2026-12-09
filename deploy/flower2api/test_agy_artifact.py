@@ -294,11 +294,11 @@ from agy_runtime.tui_supervisor import TuiSupervisor, _history_key
 owner = TuiSupervisor.__new__(TuiSupervisor)
 owner.condition, owner.controls, owner.receipts = Condition(), {}, {}
 events = []
-owner.emit = lambda kind, *args, **fields: events.append(kind)
+owner.emit = lambda kind, *args, **fields: events.append((kind, fields.get('code')))
 rows = [{'role':'user','parts':[{'text':'原问题'}]}]
 call = {'name':'lookup', 'id':'only-one', 'args':{}}
 model = {'role':'model','parts':[{'functionCall':call}]}
-job = SimpleNamespace(api_token_id=1, calls=[call], receipt=None, until=time.monotonic()+60,
+job = SimpleNamespace(api_token_id=1, calls=[call], receipt=None, following=None, until=time.monotonic()+60,
     cancelled=Event(), park_requested=False, text_followup=False, model_key=_history_key([model]),
     value={'input_prefix':(len(rows), _history_key(rows)), 'tool_definitions':[]})
 owner.jobs = {'source':job}
@@ -310,7 +310,7 @@ def finish(*, notes=(), before_result=False, **settings):
     done = Event()
     owner.finish_tools({'request_id':'test','previous_request_id':'source','api_token_id':1,'body':body}, done)
     assert done.is_set()
-    return events[-1]
+    return events[-1][0]
 for bad in ({'willContinue':True}, {'willContinue':0}, {'scheduling':'SILENT'}, {'parts':[{'text':'额外内容'}]}, {'id':'other'}):
     assert finish(**bad) == 'control_error' and job.receipt is None
 settings = {'willContinue':False,'scheduling':'WHEN_IDLE','parts':[]}
@@ -329,6 +329,14 @@ assert followup[1] == [{'id':'only-one','name':'lookup','response':{'ok':True},
                         'user_followup':'请看最新代码，继续原任务。'}]
 assert finish(notes=notes) == 'tools_finished' and job.receipt is followup
 assert finish(notes=({'text':'另一个问题'},)) == 'control_error' and job.receipt is followup
+job.following = object()
+assert finish(notes=notes) == 'tools_finished' and job.receipt is followup
+assert finish(notes=({'text':'另一份提交'},)) == 'control_error'
+assert events[-1][1] == 'agy_tui_session_busy'
+job.following = None
+job.cancelled.set()
+assert finish(notes=notes) == 'control_error'
+assert events[-1][1] == 'agy_tui_history_cancelled'
 """
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
             check=True)
@@ -578,7 +586,7 @@ from agy_runtime import interactive as tui
 prompt = '同字面问题'
 model = '合成型号'
 session = str(uuid4())
-tool = {'name': 'read', 'id': 'source-id', 'args': {}}
+tool = {'name': 'read', 'id': 'source-id', 'args': {'slot': 0}}
 
 with TemporaryDirectory() as tmp:
     home = Path(tmp)
@@ -652,7 +660,8 @@ with TemporaryDirectory() as tmp:
         assert done['text'] == '原档交付' and actor.cursor == 8
 
         native = ('mcp_' + tui.SERVER + '_read').encode()
-        raw_call = b'\x0a\x09source-id\x12' + bytes([len(native)]) + native + b'\x1a\x02{}'
+        raw_args = b'{"slot":0}'
+        raw_call = b'\x0a\x09source-id\x12' + bytes([len(native)]) + native + b'\x1a' + bytes([len(raw_args)]) + raw_args
         project.reset_mock()
         project_tool = Mock()
         actor.prompt = prompt
@@ -705,13 +714,34 @@ from subprocess import PIPE, Popen
 import sys
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
+from types import SimpleNamespace
 from uuid import uuid4
 
 sys.path[:0] = sys.argv[1:]
 from agy_runtime.tool_schema import mcp_declarations
 from agy_runtime.contract import InputError
-from agy_runtime.tui_caller_tools import CallerTools, MCP_PREFIX, internal_tools_completed
+from agy_runtime.tui_caller_tools import CallerTools, MCP_PREFIX, _match_arguments, _same_json, internal_tools_completed
 from agy_runtime.tui_caller_stdio import __file__ as stdio_script
+
+expected_args = {'nested': {'n': 10, 'zero': 0, 'flag': True}, 'text': '  甲\n乙 '}
+equivalent_args = {'text': '  甲\n乙 ', 'nested': {'flag': True, 'zero': -0.0, 'n': 10.0},
+                   'cache_control': {'type': 'ephemeral'}, 'caller': {'type': 'direct'}}
+assert _same_json(expected_args, equivalent_args)
+assert not _same_json(True, 1) and not _same_json(False, 0)
+assert not _same_json(expected_args, {**equivalent_args, 'text': '甲\n乙'})
+assert not _same_json(9007199254740992, 9007199254740992.0)
+
+required_args = {'nested': {'a': 1}}
+filled_args = {'nested': {'a': 1.0, 'b': False}, 'extra': 0}
+assert _match_arguments(filled_args, required_args)
+assert not _match_arguments(required_args, filled_args)
+assert _match_arguments(required_args, filled_args, either_side=True)
+assert _match_arguments(filled_args, required_args, either_side=True)
+for left, right in (({'path': '/a'}, {'command': 'pwd'}),
+                    ({'a': 1, 'b': 2}, {'a': 1, 'c': 3}),
+                    ({'nested': [{'a': 1, 'b': 2}]}, {'nested': [{'a': 1, 'c': 3}]})):
+    assert not _match_arguments(left, right, either_side=True)
+    assert not _match_arguments(right, left, either_side=True)
 
 long_names = ['mcp__' + 'n' * (size - 5) for size in (47, 48, 54, 64, 65)]
 collision = 'fn_' + sha256(long_names[1].encode()).hexdigest()[:32]
@@ -747,7 +777,7 @@ with TemporaryDirectory() as folder:
         for index, (declared, original) in enumerate(zip(registered, definitions), 1):
             full = MCP_PREFIX + declared['name']
             assert len(full) <= 64
-            arguments = {'toolSummary': '原始业务参数'}
+            arguments = {'toolSummary': '原始业务参数', 'count': 10}
             wired = {'arguments': arguments, 'toolSummary': '原厂摘要'}
             identity = f'fixture-call-{index}'
             raw = (field(b'\x0a', identity.encode()) + field(b'\x12', full.encode())
@@ -755,8 +785,11 @@ with TemporaryDirectory() as folder:
             public = {'id': identity, 'name': original['name'], 'args': arguments}
             assert caller.live_call(raw) == public
             planned.append(field(b'\x3a', raw))
-            executions.append((execution_steps[index - 1], field(b'\x22', raw)))
-            expected.append(public)
+            executed = {**wired, 'toolSummary': '原厂执行摘要', 'arguments': {**arguments, 'count': 10.0}}
+            receipt = (field(b'\x0a', identity.encode()) + field(b'\x12', full.encode())
+                       + field(b'\x1a', json.dumps(executed, ensure_ascii=False).encode()))
+            executions.append((execution_steps[index - 1], field(b'\x22', receipt)))
+            expected.append({**public, 'args': {**arguments, 'count': 10.0, 'optional': False}})
             wire_calls.append({'name': full, 'args': wired})
         builtin = {'name': 'manage_task', 'args': {}}
         raw = field(b'\x0a', b'builtin-id') + field(b'\x12', b'manage_task') + field(b'\x1a', b'{}')
@@ -775,7 +808,8 @@ with TemporaryDirectory() as folder:
             try:
                 for index, (wire, call) in enumerate(zip(wire_names, wire_calls), 1):
                     packet = {'jsonrpc':'2.0','id':index,'method':'tools/call','params':{'name':wire,
-                        'arguments':{'arguments':call['args']['arguments']},'_meta':{'antigravity.google/conversation_id':session,
+                        'arguments':{'arguments':expected[index - 1]['args'], 'toolSummary': '信箱摘要'},
+                        '_meta':{'antigravity.google/conversation_id':session,
                         'antigravity.google/root_conversation_id':session,
                         'progressToken':f'{trajectory}:{execution_steps[index - 1]}'}}}
                     process.stdin.write((json.dumps(packet) + '\n').encode())
@@ -785,7 +819,10 @@ with TemporaryDirectory() as folder:
                     assert monotonic() < until, '原始 stdio 调用未全部到达'
                     sleep(.01)
                 answer = {'session':session,'step':0,'native_calls':transcript}
-                assert caller.observe(home, answer) == expected
+                diagnostic = SimpleNamespace(facts={})
+                observed = caller.observe(home, answer, diagnostic=diagnostic)
+                assert observed == expected and type(observed[0]['args']['count']) is float
+                assert diagnostic.facts == {'native_tool_arguments_aligned': True}
                 assert internal_tools_completed(home, session, 0, max(execution_steps) + 1, transcript)
                 foreign = caller.folder / 'call-foreign'
                 foreign.write_text(json.dumps({'_meta': {
@@ -799,6 +836,21 @@ with TemporaryDirectory() as folder:
                     raise AssertionError('不同轨迹进入原模型工具批次')
                 finally:
                     foreign.unlink()
+                for wrong_root, wrong_name, diagnostic in [
+                        (str(uuid4()), wire_names[0], 'native_tool_conversation'),
+                        (session, 'unknown-native-tool', 'native_tool_binding')]:
+                    foreign.write_text(json.dumps({'name': wrong_name, 'arguments': {},
+                        '_meta': {'antigravity.google/conversation_id': session,
+                                  'antigravity.google/root_conversation_id': wrong_root,
+                                  'progressToken': f'{trajectory}:{execution_steps[0]}'}}))
+                    try:
+                        caller.observe(home, answer)
+                    except InputError as error:
+                        assert error.diagnostic_code == diagnostic
+                    else:
+                        raise AssertionError('原厂调用越过本轮归属')
+                    finally:
+                        foreign.unlink()
                 results = [{**call,'response':{'content':call['name']}} for call in expected]
                 results[-1]['user_followup'] = '查看最新提交后继续。'
                 caller.accept(results)
@@ -2143,7 +2195,7 @@ with tempfile.TemporaryDirectory() as folder:
             try:
                 submit(10, history, session='c' * 64, tools=tools, **handoff)
             except InputError as error:
-                assert str(error) == 'tool_continuation_identity'
+                assert str(error) == 'agy_tui_history_unverified'
             else:
                 raise AssertionError('已退出原轮被再次认领')
             changed = [{**result, 'response': {'content': '被替换的工具结果'}}]

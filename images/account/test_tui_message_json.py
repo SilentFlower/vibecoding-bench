@@ -5,11 +5,31 @@ from io import BytesIO
 from unittest import TestCase
 
 from tui_message_json import MessageJSON, ModelError
-from tui_messages import WireStep, history_digest, input_message, tool_receipts, wire_events
+from tui_messages import (
+    WireStep, history_digest, input_message, receipt_snapshot, same_json_value, tool_receipts, wire_events,
+)
 
 
 class MessageJSONTests(TestCase):
     """覆盖交错的块、累计用量、原始工具标识和正常化上限。"""
+
+    def test_tool_receipt_normalizes_json_without_changing_arguments(self):
+        """核对实参等价表示与真实值变化，保留所有原值。@return 无。"""
+        args = {"nested": {"n": 10, "zero": 0, "flag": False}, "text": "  一\n二  "}
+        wire = {"text": "  一\n二  ", "nested": {"flag": False, "zero": -0.0, "n": 10.0},
+                "cache_control": {"type": "ephemeral"}, "caller": {"type": "direct"}}
+        tool = {"type": "tool_use", "id": "tool_a", "name": "read"}
+        expected = receipt_snapshot({**tool, "input": args})
+        self.assertEqual(receipt_snapshot({**tool, "input": wire, "caller": {"type": "direct"}}), expected)
+        self.assertTrue(same_json_value(wire, args))
+        for changed in ({"nested": {**args["nested"], "flag": 0}},
+                        {"nested": {**args["nested"], "n": 11}},
+                        {"text": "一\n二"}):
+            self.assertNotEqual(receipt_snapshot({**tool, "input": {**args, **changed}}), expected)
+        self.assertFalse(same_json_value(True, 1))
+        self.assertFalse(same_json_value(9_007_199_254_740_992, 9_007_199_254_740_992.0))
+        self.assertIs(type(wire["nested"]["n"]), float)
+        self.assertIn("cache_control", wire)
 
     @staticmethod
     def opened(limit=10 * 1024**2, **message_fields):

@@ -20,7 +20,7 @@ import zlib
 
 import runtime_files
 
-from agy_runtime import interactive, supervisor, tui_history, tui_supervisor
+from agy_runtime import interactive, supervisor, tui_caller_tools, tui_history, tui_supervisor
 from agy_runtime.storage import private_dir
 
 
@@ -55,8 +55,8 @@ class ResourceEfficiencyTests(TestCase):
                                {'inlineData': {'mimeType': 'image/png', 'data': 'YWJj' * 70000}}]}]
         contents.extend({'role': 'model' if index % 2 else 'user', 'parts': [
             {'text': '普通文字'}, {'text': '思考', 'thought': True},
-            {'functionCall': {'id': '调用', 'args': {'a': [-0.0, 1e-7, 1e30, 9007199254740993, None, True]}}},
-            {'functionResponse': {'response': {'结果': '\r\n'}}}]} for index in range(257))
+            {'functionCall': {'id': '调用', 'args': {'a': [-0.0, 10.0, 1e-7, 1e30, 9007199254740993, None, True]}}},
+            {'functionResponse': {'response': {'结果': '\r\n', 'raw': [-0.0, 1e-7, 1e30, 9007199254740993]}}}]} for index in range(257))
         sha256 = hashlib.sha256
         expected, observed = [], []
         seed = '原检查点'
@@ -71,6 +71,8 @@ class ResourceEfficiencyTests(TestCase):
                     if text:
                         parts.append({'text': ''.join(text).replace('\r\n', '\n')})
                         text.clear()
+                    if 'functionCall' in item:
+                        item = tui_caller_tools._canonicalize_json(item)
                     parts.append(item)
             if text:
                 parts.append({'text': ''.join(text).replace('\r\n', '\n')})

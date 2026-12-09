@@ -306,7 +306,7 @@ impl ReceiptStore {
         };
         let found: String = row.try_get("batch_key").map_err(storage_error)?;
         if found != key.exact && found != legacy && rows.len() > 1 {
-            return Err(super::tool_mismatch(None));
+            return Err(AppError::Conflict("AGY 工具批次的原回执有歧义".into()));
         }
         Self::decode(row).map(Some)
     }

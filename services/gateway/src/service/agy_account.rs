@@ -838,17 +838,13 @@ impl AccountService {
 
     /// 构造型号媒体能力错误。@param media 原始请求 MIME。@param unknown 能力缺少观测。@return 允许公开的拒绝分类。
     pub(crate) fn agy_media_error(media: &BTreeSet<&str>, unknown: bool) -> AppError {
-        let (reason, message) = match (media.len() == 1 && media.contains("image/png"), unknown) {
-            (true, true) => (
-                "AGY_PNG_CAPABILITY_UNKNOWN",
-                "AGY 模型的 PNG 能力尚未观测，请刷新账号能力",
-            ),
-            (true, false) => ("AGY_PNG_UNSUPPORTED", "AGY 模型不支持内嵌 PNG"),
-            (false, true) => (
-                "AGY_MEDIA_CAPABILITY_UNKNOWN",
-                "AGY 模型的媒体能力尚未观测，请刷新账号能力",
-            ),
-            (false, false) => ("AGY_MEDIA_UNSUPPORTED", "AGY 模型不支持请求中的媒体类型"),
+        if unknown {
+            return AppError::ServiceUnavailable("AGY 模型的媒体能力尚未观测".into());
+        }
+        let (reason, message) = if media.len() == 1 && media.contains("image/png") {
+            ("AGY_PNG_UNSUPPORTED", "AGY 模型不支持内嵌 PNG")
+        } else {
+            ("AGY_MEDIA_UNSUPPORTED", "AGY 模型不支持请求中的媒体类型")
         };
         AppError::AgyInput {
             reason,

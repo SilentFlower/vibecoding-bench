@@ -471,6 +471,9 @@ pub struct AgyTuiDiagnostic {
     /// 本轮因阈值变化关闭旧热进程并以 `--resume` 接续时为真。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_restart: Option<bool>,
+    /// 原生工具批次比较时使用了元数据剥离或默认字段补齐。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_tool_arguments_aligned: Option<bool>,
 }
 
 /// 跨平台入口、执行身份及源事实；不保存正文、凭据或任意原生事件。

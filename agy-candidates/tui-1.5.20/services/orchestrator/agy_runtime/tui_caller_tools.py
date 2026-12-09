@@ -51,9 +51,50 @@ def tool_definitions(body):
             for item in items]
 
 
+def _canonicalize_json(value):
+    if isinstance(value, dict):
+        return {key: _canonicalize_json(item) for key, item in value.items()
+                if not (key == 'caller' and item == {'type': 'direct'}
+                        or key == 'cache_control' and isinstance(item, dict) and item.get('type') == 'ephemeral')}
+    if isinstance(value, list):
+        return [_canonicalize_json(item) for item in value]
+    # 超出安全整数范围的浮点表示可能已被舍入，保留原类型。
+    if isinstance(value, float) and abs(value) <= (1 << 53) - 1 and value.is_integer():
+        return int(value)
+    return value
+
+
 def _same_json(first, second):
-    # Python 的布尔值和数值可以相等，调用参数与原生档案必须保持 JSON 类型。
-    return json.dumps(first, sort_keys=True, allow_nan=False) == json.dumps(second, sort_keys=True, allow_nan=False)
+    # 使用 JSON 编码区分布尔和数字，保留字符串原值。
+    return (json.dumps(_canonicalize_json(first), sort_keys=True, allow_nan=False)
+            == json.dumps(_canonicalize_json(second), sort_keys=True, allow_nan=False))
+
+
+def _match_arguments(actual, expected, *, either_side=False):
+    """核对已声明调用的实参及补齐的字段。@param actual 实收参数。@param expected 原参数。
+    @param either_side 两侧档案均可省略默认字段。@return 共有字段一致且符合补齐方向时为真。
+    """
+    def matches(left, right):
+        if isinstance(left, dict) and isinstance(right, dict):
+            # 默认值只能补齐一侧已有的参数集合，避免把互相缺失的业务键视为等价。
+            if not (right.keys() <= left.keys() or either_side and left.keys() <= right.keys()):
+                return False
+            return all(matches(left[key], right[key]) for key in left.keys() & right.keys())
+        if isinstance(left, list) and isinstance(right, list):
+            return len(left) == len(right) and all(matches(a, b) for a, b in zip(left, right))
+        return type(left) is type(right) and left == right
+
+    return matches(_canonicalize_json(actual), _canonicalize_json(expected))
+
+
+def _without_summary(args):
+    # 同名业务字段已包在 arguments 里，只移除原厂写在 MCP 外层的摘要。
+    return {key: value for key, value in args.items() if key != 'toolSummary'}
+
+
+def _has_summary(args):
+    wrapped = args.get('Arguments')
+    return 'toolSummary' in args or isinstance(wrapped, dict) and 'toolSummary' in wrapped
 
 
 def _public_call(native, names):
@@ -62,14 +103,13 @@ def _public_call(native, names):
         raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_arguments')
     if name.startswith(MCP_PREFIX):
         tool = name[len(MCP_PREFIX):]
-        args = {key: value for key, value in args.items() if key != 'toolSummary'}
     elif name == 'call_mcp_tool' and args.get('ServerName') == SERVER:
         tool, args = args.get('ToolName'), args.get('Arguments')
     else:
         raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_declaration')
     if not isinstance(tool, str) or tool not in names or not isinstance(args, dict):
         raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_declaration')
-    original, arguments = caller_arguments(names, tool, args)
+    original, arguments = caller_arguments(names, tool, _without_summary(args))
     return {'name': original, 'args': arguments}
 
 
@@ -216,7 +256,9 @@ def internal_tools_completed(home: Path, session: str, step: int, following: int
 
 
 class CallerTools:
-    """保管单个 PTY 的 stdio 信箱、模型调用批次及真实执行步。"""
+    """保管单个 PTY 的 stdio 信箱、模型调用批次及真实执行步。
+    @param folder 本会话根。@param tools 本轮工具声明。@return 当前 PTY 的调用方工具绑定。
+    """
 
     def __init__(self, folder, tools):
         """准备一次进程私有目录。@param folder 本会话根。@param tools 标准声明。@return 无。"""
@@ -256,9 +298,10 @@ class CallerTools:
             # 生成态尚可继续更新，等到完成档案后再判定不完整字段。
             return None
 
-    def observe(self, home, answer):
+    def observe(self, home, answer, *, diagnostic=None):
         """交叉核对当前模型步骤、执行步骤与 stdio 调用。@param home 会话 HOME。
-        @param answer 已匹配本轮的转录步骤。@return 已有真实执行的完整模型调用批次或空。
+        @param answer 已匹配本轮的转录步骤。@param diagnostic 本次尝试的受控诊断。
+        @return 已有真实执行的完整模型调用批次或空。
         """
         if self.batch is None:
             files = set(self.folder.glob('call-*')) - self.handled
@@ -268,11 +311,12 @@ class CallerTools:
             if not database.is_file() or database.resolve() != database:
                 return None
             self.batch = {'database': database, 'session': answer['session'], 'step': answer['step'],
-                          'transcript': answer['native_calls'], 'calls': [], 'bound': {}, 'results': None}
-        self._bind()
-        return self.batch['calls'] if self.batch['bound'] else None
+                          'transcript': answer['native_calls'], 'plan': None, 'calls': [], 'bound': {}, 'results': None}
+        self._bind(diagnostic)
+        # 每个公开工具都使用自己的 MCP 实参。只在整批绑定完成后交付调用。
+        return self.batch['calls'] if self.batch['bound'] and len(self.batch['bound']) == len(self.batch['calls']) else None
 
-    def _bind(self):
+    def _bind(self, diagnostic=None):
         batch = self.batch
         with closing(sqlite3.connect(batch['database'].as_uri() + '?mode=ro', uri=True, timeout=CALLER_DB_TIMEOUT)) as db:
             # 同一只读快照避免在原厂提交下一步的同时混用两个时间点的轨迹内容。
@@ -284,16 +328,23 @@ class CallerTools:
             planned = [_native_call(value) for value in _fields(_only(_fields(row[0]), 20)).get(7, [])]
             public_plan = [_planned_call(call, self.names) for call in planned]
             listed = [_planned_call(call, self.names) for call in batch['transcript']]
-            external = [(call, public) for call, public in zip(planned, public_plan) if not is_internal_call(call)]
-            calls = [{'id': call['id'], **public} for call, public in external]
+            external = [(call, public, reported, native) for call, public, reported, native
+                        in zip(planned, public_plan, listed, batch['transcript'])
+                        if not is_internal_call(call)]
+            calls = [{'id': call['id'], **public} for call, public, _, _ in external]
             ids = {call['id'] for call in planned}
             if (not calls or len(ids) != len(planned) or '' in ids or ids & self.used_ids
-                    or not _same_json(listed, public_plan)
-                    or batch['calls'] and not _same_json(batch['calls'], calls)):
+                    or len(listed) != len(public_plan)
+                    or any(reported['name'] != public['name']
+                           or (not _same_json(reported, public) if is_internal_call(call)
+                               else not _match_arguments(reported['args'], public['args'], either_side=True))
+                           for call, public, reported in zip(planned, public_plan, listed))
+                    or batch['plan'] is not None and not _same_json(batch['plan'], calls)):
                 raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_plan')
-            batch['calls'] = calls
+            if batch['plan'] is None:
+                batch['plan'], batch['calls'] = calls, calls.copy()
             # 执行步可能被内置工具或其他原生步骤隔开，计划 ID 才能稳定定位回调。
-            planned_ids = {call['id']: (index, call) for index, (call, _) in enumerate(external)}
+            planned_ids = {call['id']: index for index, (call, _, _, _) in enumerate(external)}
             for path in set(self.folder.glob('call-*')) - self.handled - set(batch['bound'].values()):
                 params = json.loads(path.read_bytes())
                 meta = params.get('_meta', {})
@@ -313,16 +364,25 @@ class CallerTools:
                 if not receipt:
                     continue
                 actual = _native_call(_only(_fields(receipt[0]), 4))
-                matched = planned_ids.get(actual['id'])
+                index = planned_ids.get(actual['id'])
                 wire_name, wire_args = params.get('name'), params.get('arguments', {})
-                if matched is None or wire_name not in self.names or not isinstance(wire_args, dict):
+                if index is None or index in batch['bound'] or wire_name not in self.names or not isinstance(wire_args, dict):
                     raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_binding')
-                index, planned_call = matched
-                name, args = caller_arguments(self.names, wire_name, wire_args)
-                if (not _same_json(actual, planned_call) or index in batch['bound']
-                        or name != calls[index]['name']
-                        or not _same_json(args, calls[index]['args'])):
+                planned_call, public, reported, native_report = external[index]
+                executed = _public_call(actual, self.names)
+                name, args = caller_arguments(self.names, wire_name, _without_summary(wire_args))
+                sources = [public['args'], reported['args'], executed['args'], args]
+                if (name != public['name'] or executed['name'] != name
+                        or any(not _match_arguments(left, right, either_side=True)
+                               for i, left in enumerate(sources) for right in sources[i + 1:])):
                     raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_binding')
+                if diagnostic is not None and (
+                        any(_has_summary(item) for item in (planned_call['args'], actual['args'],
+                                                            native_report['args'], wire_args))
+                        or any(not _same_json(item, args) for item in sources[:-1])):
+                    # 原始参数只用于本地比对，终态诊断只带是否发生过对齐。
+                    diagnostic.facts['native_tool_arguments_aligned'] = True
+                batch['calls'][index] = {'id': actual['id'], 'name': name, 'args': args}
                 batch['bound'][index] = path
 
     def accept(self, results):

@@ -334,7 +334,9 @@ impl GeminiService {
             has_pending_search = true;
             if turn.calls.iter().any(|call| web_query(call) == Some(query)) {
                 if found.is_some() {
-                    return Err(mismatch());
+                    return Err(AppError::Conflict(
+                        "AGY WebSearch 有多个等待中的原工具".into(),
+                    ));
                 }
                 found = Some((id, turn));
             }

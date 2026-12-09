@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 
 import test_tui_session
-from tui_messages import encode
+from tui_messages import InputRejection, encode
 from tui_reconnect import ReceiptCheckpoints
 
 
@@ -55,6 +55,27 @@ class IndependentHistoryTests(unittest.TestCase):
         handle.completed = True
         handle.close()
         events.close()
+
+    def test_complete_tool_history_with_cli_system_but_no_native_metadata(self):
+        """公开 Messages 格式下导入完整工具历史。@return 无。"""
+        with closing(self.fixture._driver(2)) as driver:
+            driver.managed_oauth = driver.direct_mode = True
+            identity, body = self._request(True)
+            identity.pop('input_format')
+            identity.pop('native_cold_history')
+            body.pop('metadata')
+            call = {**self._call('public-result'), 'input': {'count': 10.0, 'path': '  a.txt\n'}}
+            follow = self._follow(body, call)
+            with self.assertRaisesRegex(InputRejection, '^tool_history_changed$'):
+                driver.prepare({**identity, 'continuation_only': True}, encode(follow))
+            with closing(driver.prepare(identity, encode(follow))) as prepared:
+                self.assertEqual(prepared.kind, 'new')
+                opening, offered, returned = prepared.direct_options['messages']
+                self.assertEqual(opening, follow['messages'][0])
+                self.assertEqual(offered['content'][0]['id'], call['id'])
+                self.assertEqual(offered['content'][0]['input'], call['input'])
+                self.assertIs(type(offered['content'][0]['input']['count']), float)
+                self.assertEqual(returned, follow['messages'][-1])
 
     def test_new_send_and_new_tool_keep_old_actor_and_receipt(self):
         """新问题即时准备，发送和新工具登记各自保留旧组的修订和归属。@return 无。"""

@@ -58,6 +58,7 @@ from tui_messages import (
     SubagentCapacityError,
     WireStep,
     _blocks,
+    _canonicalize_json,
     history_and_prefix_digest,
     history_digest,
     input_message,
@@ -1880,14 +1881,27 @@ def _receipt_request(body, reservation, *, cache_ttl=None, previous=None):
     choice = body.get("tool_choice", {"type": "auto"})
     tools = body.get("tools")
     equivalents = equivalent_auto_tool_choices(choice) if choice is not None else ()
+    # 同次提交的实参只有表示差异时，仍等待持有原请求的 actor 收口。
+    def compare_row(row):
+        blocks = row.get("content")
+        if not isinstance(blocks, list) or not any(block.get("type") == "tool_use" for block in blocks):
+            return row
+        return {**row, "content": [_canonicalize_json(block) if block["type"] == "tool_use" else block
+                                    for block in blocks]}
+
+    normalized = {**body, "messages": [compare_row(row) for row in body["messages"]]}
     if not isinstance(tools, list) or not tools or native_input(body, input_format):
-        return digest([body, *scope])
-    normalized = {**body, "tools": [custom_tool_type(tool) for tool in tools]}
+        request = digest([normalized, *scope])
+        if previous is not None and request != previous and digest([body, *scope]) == previous:
+            return previous
+        return request
+    normalized["tools"] = [custom_tool_type(tool) for tool in tools]
     if equivalents:
         normalized["tool_choice"] = equivalents[0]
     request = digest([normalized, *scope])
     if previous is not None and previous != request:
         # 旧写入者仍按原表示保留认领摘要。匹配原摘要后才沿用数据库的条件写入。
+        normalized["messages"] = body["messages"]
         for declarations in legacy_custom_tool_lists(tools):
             normalized["tools"] = declarations
             for shape in equivalents or (choice,):
@@ -2904,7 +2918,7 @@ class SessionDriver:
         # 新预留只能导入本次客户端正文，认领现有进程仍需网关发来的原组续轮许可。
         can_import = (self.direct_mode and self.managed_oauth
                       and reservation.get("receipt_fork_session_protocol") is True
-                      and (native_history_allowed or is_native and input_format == "claude_code"))
+                      and (returned or native_history_allowed or is_native and input_format == "claude_code"))
         public_history = can_import and not reservation["continuation_only"]
         history_branch = bool(returned and not side_query and public_history)
         install_revision = None
@@ -3098,7 +3112,13 @@ class SessionDriver:
                     ):
                         if can_import:
                             # 原样重试及原生降额回退已在上方合流，其余独立输入由完整历史路径承接。
-                            raise InputRejection("tool_history_changed", detail=ToolHistoryChangeDetail.ACTOR_DEAD_OR_CLAIMED)
+                            detail = ToolHistoryChangeDetail.ACTOR_DEAD_OR_CLAIMED
+                            claimed = actor.claim
+                            if (claimed is not None and claimed.sent
+                                    and claimed.request_digest != active_request
+                                    and claimed.request_digest != fallback_request):
+                                detail = ToolHistoryChangeDetail.DISTINCT_RECEIPT
+                            raise InputRejection("tool_history_changed", detail=detail)
                         raise ValueError("原会话未准备接收该工具结果")
                     try:
                         answers = tool_receipts(messages, actor.history, actor.expected, input_format=input_format,
@@ -3157,7 +3177,7 @@ class SessionDriver:
                                             input_format=input_format, checkpoint=True, calls_only=rewritten,
                                             prefix_digest=receipt_prefix)
                 except ValueError:
-                    if can_import and prior_request is None:
+                    if can_import:
                         raise InputRejection("tool_history_changed", detail=ToolHistoryChangeDetail.RECEIPT_MISMATCH) from None
                     raise
                 if native_checkpoint is None and prior_request is not None:
@@ -3184,7 +3204,8 @@ class SessionDriver:
                 reason = (direct_input_rejection(messages, native_cc=is_native)
                           if self.direct_mode else "unsupported_parameter")
                 raise InputRejection(reason)
-        elif cold is None and (native_history_allowed and checkpoint is None or self.direct_mode and is_native):
+        elif cold is None and (history_branch or native_history_allowed and checkpoint is None
+                               or self.direct_mode and is_native):
             storage = getattr(self.launcher, "STORAGE", None)
             reader = partial(read_bound_history, reservation, storage) if storage is not None else None
             if is_native:

@@ -415,7 +415,7 @@ Bash 在第 43 秒结束时跨过两次分段等待，第三次查询立即获�
 
 完整 CC 保留原生 billing 块。由原生会话头或 `metadata.user_id` 校验原登记，两者同时提供时一并匹配。`tui_cli_format` 识别 `claude-cli/<major>.<minor>.<patch> (external, <entry>)`；`2.1.280` 保留专用格式，其他匹配版本归 `claude_code`。账单 `cc_version` 对应三段数字加三位小写十六进制后缀。版本准入由网关访问策略负责。带 `x-claude-code-agent-id` 的输入沿既有子代理归属判定。
 
-主入口调用 `receipt_fork(..., include_open=false)` 定位已完成的原组。账号 `SessionDriver.prepare` 返回 `tool_history_changed` 或 `unrecoverable_tool` 时，网关在投递前归还本次准备认领，再用核验过的完整历史登记独立执行。绑定代次或准备通道失效时，独立历史沿原令牌的获准范围选择可服务的账号。子代理的账号归属继续控制可选目标。
+主入口调用 `receipt_fork(..., include_open=false)` 定位已完成的原组。完整历史准入依据本次消息的工具调用与结果配对及入口权限，适用于无计费标记、无客户端会话头及缺少原回执的请求。缺少原生扩展格式依据的完整工具历史采用公开 Messages 格式，入口和代理归属仍由认证会话核对。账号 `SessionDriver.prepare` 返回 `tool_history_changed` 或 `unrecoverable_tool` 时，网关归还未发送的准备认领，用本次完整历史登记独立执行。原账号排空、绑定代次或准备通道失效时，沿原令牌的获准范围选择可服务的账号。已登记子代理的账号归属继续控制可选目标。
 
 安装换代的 `continuation_only` 准备携带受信 `receipt_generation`。仅当原代的 `tool_started` 修订通过历史及新增指令核对，账号源才返回 `tool_history_changed` 和内部明细 `install_interrupted_receipt`。网关只从已认证发送器在对应拒绝状态下的单个 `x-v3-tui-prepare-detail` 读取该明细。独立准备使用原公开 session ID 及当前账号代次。
 
@@ -429,6 +429,8 @@ Bash 在第 43 秒结束时跨过两次分段等待，第三次查询立即获�
 
 - 网关依据同主体、显式会话或服务端历史证明、工具组、账号及环境绑定定位原记录。首个成功条件更新者领用原组。源端按同代次回执核对原历史、完整调用组和根轮选项。
 - 认领条件更新输给并发请求时，以 `TuiReceiptChanged` 复查本归属的 `recovery_row`。原组已收口时，以 `TuiReceiptCompleted` 核对现有恢复凭据和完成记录。独立历史可以只带完整工具结果。该分支沿当前请求的重读预留和普通新轮准入继续。
+- 同一请求优先加入原响应重读。确定降级时复用该请求的重读预留，账本写入同步核对原工具组的领用状态。仍持有提交权且缺少退出或独立输入证据时返回可重试冲突。受信发送器可用 `actor_missing` 确认热进程缺失，用 `distinct_receipt` 确认热进程正处理另一份输入。
+- 工具实参只在比较层按有序 JSON 处理。忽略已知的临时缓存修饰和直接调用标记，保留实际出站的断点位置、正文、布尔类型以及字符串空白。绝对值不超过 `2^53-1` 的整值浮点数以整数参与比较，负零归为零。升级前摘要失配可由本次完整历史承接。
 - 普通 Messages 热续存在工具结果外的用户内容时，`_Reserved` 冻结完整业务消息交给原步骤。图片、错误标志、签名、文字块边界和缓存标记继续沿原合同。已保存的原生会话可以恢复同组回执；可合法导入但根计划变化的输入由完整历史路径承接。
 - 完整 CC 的原进程准备可重新定位前缀被改写的工具组。发送器核对原名称、ID、参数、完整回执及当前未提交修订后，以 `tool_history_changed` 请求分流。网关沿现有预留与重读键独立执行。图片、签名、缓存标记和末尾合法系统行进入本次冻结历史。
 - 完整 CC 的原进程已退出，原工具检查点返回 `outstanding_tool` 时，同归属及精确前缀下的完整旧回执若另有用户文字，可在工具声明匹配后用 `tool_history_changed` 和 `interrupted_receipt` 进入独立历史。旧工具结果作为历史复用。原检查点继续保护旧请求的重发。
@@ -460,15 +462,15 @@ Bash 在第 43 秒结束时跨过两次分段等待，第三次查询立即获�
 | 完整 CC 的历史前缀改写，原工具组与当前未提交修订已核对 | 同一次请求使用新历史继续，重复读者共用同次投递 |
 | 完整 CC 在受信安装换代时压缩，原组与修订已核对 | 新代继续消费原修订，原组只投递一次 |
 | 完整 CC 在受信安装换代后携带精确旧工具组和新增「继续」，该组仍为 `tool_started` | 新代沿原公开 session ID 以完整历史继续生成。同次并发读者复用一个投递。旧修订保持 `tool_started` |
-| 安装换代的 `tool_history_changed` 带普通 `interrupted_receipt` 或来源明细不明 | 沿原准备拒绝处理，当前尝试零投递 |
-| 改写后只有其他旧组、歧义候选或声明参数不符 | 原组校验照常裁决，既有通用错误沿退出证明规则处理 |
+| 安装换代的 `tool_history_changed`，且本次完整历史已配对，原提交权已归还 | 用当前代次或其他授权账号独立生成 |
+| 声明参数确实修改，或历史前缀变化 | 热核对失配后独立导入。归属有歧义或同一提交仍在途时返回可重试冲突 |
 | 旧根仍保留或同key问题正在排队；合法完整历史新问题 | 分配独立执行身份，按实际可用普通额度准入 |
 | 普通额度满，尚有专用依赖位 | 独立新问题继续排队；取消或已有进程退出后归还对应名额 |
 | 完全相同的在途输入 | 共享一次实际投递及同一回复 ID |
 | 首次定位后原回执被占用或完成，本次携带完整合法历史 | 先核对原轮。可独立执行时，本次请求直接接续，原工具组保留原归属和状态 |
 | 原账号停接、旧发送器或原会话无法续接 | 以本次完整历史准备独立执行，沿原令牌和子代理账号归属选择可服务目标 |
 | 前次提交结果未知且回复和恢复均不可用 | 新的客户端 HTTP 请求可另开一轮，同批原样重发共享一次投递 |
-| 已处理回执缺少可核验的完整历史 | 400，零新增投递 |
+| 回执正文缺少相配的工具调用或结果 | 400，零新增投递 |
 | 原工具回执同形请求命中已交付响应缓存 | 复用已交付响应，200，模型零新增投递 |
 | 原回执的主体、会话、绑定或工具归属错误 | 沿原归属合同拒绝 |
 | 独立分支核对原摘要失败 | 沿原分支合同拒绝，父回执状态保持 |
@@ -2710,7 +2712,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 
 嵌套筛选数组示例。`{"type":"array","items":{"type":"array"}}` 的内层数组需经归一化补 `items`。直接补裸 `{}` 会被 AGY 序列化省略。使用 `{"anyOf":[{}]}` 可保留出站字段，`["count",">=",7]` 和 `["ready","==",true]` 的值类型维持原样。
 
-控制错误示例。`SendUserCascadeMessage` 在源首帧前返回 HTTP 400 时，网关返回 `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"AGY 控制接口请求失败"}}`。原生流在成功控制响应后断开且缺少模型终态时，按未知错误路径返回 503。
+控制错误示例。V1 的 `SendUserCascadeMessage` 失败沿控制响应状态投影。V2 内部控制接口的 HTTP 400 对外为 502。受信模型源的协议拒绝沿模型状态投影。原生流断开且缺少模型终态时按未知错误路径返回可重试状态。
 
 正常：Gemini工具首轮返回真实functionCall并保留原许可；管理侧发布AT2后，调用方带原历史和functionResponse续轮，原AT1 worker完成真实MCP回填，下一模型由AT2 worker执行。边界：管理侧reconcile时先完成旧工具并保留原截止内回执，恢复ready后继续；资源无限必须有真实cgroup依据。
 
@@ -2751,7 +2753,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - `verify_agy_native_loopback.py --parallel-tools` 模拟客户端读到首条工具 SSE 后断开，断言双同名调用以及 6、4、3 个调用连续三轮均完整交付，覆盖结果名称使用 ID、显式 ID 反序及部分结果保留 ID。用 `A、B、B、B` 调用与无 ID 的 `B、B、B、A` 回填核对真实出站参数和结果，并验证并发重读、对象键重排及重读后的下一轮。签名、源终态和用量沿原契约核对。缺项、冲突归属、跨令牌与原账号授权撤销返回 400，模型提交数保持不变。
 - `test_agy_runtime` 核对分两段提交的混合历史、显式 ID 晚到、重复或未知 ID 拒绝，以及原 MCP 每个调用只回填一次。`test_agy_supervisor` 断言空闲回收同时保留同身份热进程和就绪模板。
 - `test_agy_runtime` 用 293 条合成历史验证五个空占位、原始索引和工具配对。工具续轮核对显式调用 ID、旧式别名及前缀一致性。用户空 Part 与非法函数对象按实际位置拒绝。
-- `verify_agy_native_loopback.py --tool-deadlines` 验证生成响应到期后重读返回 400，下一轮长工具仍按原监督器等待完成。`verify_agy_gemini.py` 核对发送前凭据对账、单次 MCP 回填与原失败终态。`gemini::replay` 单测核对原终态、有序多读者与容量回收。
+- `verify_agy_native_loopback.py --tool-deadlines` 核对生成响应到期后的回执错误与下一轮长工具等待。`verify_agy_gemini.py` 核对发送前凭据对账、单次 MCP 回填与原失败终态。`gemini::replay` 单测核对原终态、有序多读者与容量回收。
 - `verify_agy_runtime.py --native-image <明确镜像> --image-package [--crash]` 使用镜像登记的 1.5.20 V1，核对零模型准备、两代、单次映像解码及正常和异常物理退出。`verify_agy_gemini.py`继续单独标记发送器替身证据。`verify_agy_environment_ui.py`覆盖1440/720/390px及实际控件边界、草稿、焦点和离页清理。制品资源须从当前受管理源码构建。
 
 <a id="agy-candidate-selection"></a>
@@ -2781,7 +2783,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 请求发送器在建立新作业的控制器前拒绝 1.5.9。旧配置仍能参加状态核对、取消及原工具收口。已保存的 1.5.9 待切记录沿原许可归属收口，随后报告退役。账号界面展示最近实际选型，运行版本沿同环境、同代次的发送器回报。
 - V2 监督事件沿 `protocol=agy-account-supervisor`、`schema_version=1` 核对原账号、环境、代次、来源、后端、协议和适配修订。就绪核对环境登记摘要。配置受信账号目录后，只有带具体作业 UUID 的 `native_event`、`job_finalized` 或 `rejected` 可报告该作业的其他有效修订。诊断只按合法修订建立执行身份。缺少该证据的尝试保持未知。
 - 待切记录由后台对账强制收口：`force_switch_lease` 先取网关排他许可，新请求在网关排队，原请求最多等待 `FORCE_DRAIN_SECONDS=30`；仍有活动时向所属节点发 `kernel-interrupt`（节点重启原发送器容器），再等 `FORCE_SETTLE_SECONDS=60` 后认领并写入。网关已无活动但发送器仍持有工具等待（`kernel-apply` 回 `busy`）时，仍在同一排他许可内中断、续期后重新提交一次。`kernel-interrupt` 在节点上重启后最多等 30 秒，直到新发送器能回报活动才返回；超时或旧节点不认识该操作时按 `KernelBusy` 保留待切。被中断的热工具轮由网关按 `previous_tool_turn_missing` 改走持久历史。管理 POST 本身不强制，只试一次空闲切换。
-- 启用 AGY 的构建输出 `runtime-build/agy-registration`，向账号镜像交付 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz`。两套模块与各自的 `kernel.json` 共同归档。登记摘要、归档长度和 SHA-256 由 `services/orchestrator/agy_kernel_release.py` 固定。已验签镜像与离线包的恢复流程见[系统更新 SOP](../../../../deploy/flower2api/SYSTEM-UPDATES.md)。
+- 启用 AGY 的构建输出 `runtime-build/agy-registration`，向账号镜像交付 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz`。两套模块与各自的 `kernel.json` 共同归档。登记摘要、归档长度和 SHA-256 由 `services/orchestrator/agy_kernel_release.py` 固定。当前归档长 320315 字节，SHA-256 为 `de70ab919392da98502fbf6468e4c4fa773e7342f10f577d3500e515e2e0e1cd`。已验签镜像与离线包的恢复流程见[系统更新 SOP](../../../../deploy/flower2api/SYSTEM-UPDATES.md)。
 
 ### 4. Validation & Error Matrix
 
@@ -2803,7 +2805,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 正常。先验证同批签名发行并拉取或离线加载账号镜像，提取归档并核对 SHA-256，再向同一环境分别登记。若 GET 返回代次 `3` 和当前 `null`，排空后用下列正文选择 V2。
 
 ```json
-{"expected_generation":3,"expected_kernel":null,"kernel":"932983bef07c78ac36373d50c24f295bb1c1511e7db5b5c6c48e42d89ef3e5f6"}
+{"expected_generation":3,"expected_kernel":null,"kernel":"1c00bf74165af0280359e66fdb6d94d16b07767323b99c72e54af872566d80cc"}
 ```
 
 - 缺省。首启和原 1.5.9 环境重建会选择现批 V2。切换现役内核须提交当前代次和目标摘要。
@@ -2915,6 +2917,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 原厂编辑区确认接收服务端生成的图片附件后提交当前问题。原厂可能转码图片。旧适配器仍依据其声明能力通过当前问题或只读 MCP 页导入历史。已存页摘要只能沿同一私有会话恢复。显式绑定继续核对账号、令牌、环境和代次。工具回填核对原模型批次、MCP 真实执行和原尝试。
 - 认领到本轮 `USER_INPUT` 后，流式路径只读当前私有 `conversations/<session>.db`，以 `trajectory_meta.cascade_id` 核对归属。普通轮只读本次输入之后的最新模型步，工具回填后只读原工具模型步之后的最新模型步。`step_type=15`、`status=8` 和 `step_format=0` 的正文取自 `step_payload` 的 `20.1` 字段。同一模型步按已发前缀取新增部分。完成档案确认最终正文、工具与用量，并补发剩余正文。内部读页的模型步按完成档案决定公开内容。
 - 只包含 CLI `manage_task`、`list_resources`、`read_resource` 的 `PLANNER_RESPONSE` 是本轮中间步骤。读取后续模型步骤前，在同一 `conversations/<session>.db` 的只读快照通过 `trajectory_meta.cascade_id` 核对会话。原计划 `step_type=15` 的 `status=3`。执行 `step_type=132` 采用原厂实测的 `status=3`（成功）、`4`（参数校验失败）、`7`（工具执行报错）。两类步骤均为 `step_format=0`。计划的 `step_payload` 与执行的 `metadata` 核对调用 ID、名称和参数，调用集合与完成转录一致后，继续读取同一用户轮并累计已核对的模型用量。客户端 MCP 工具沿原开始与回填协议交付。
+- 客户端 MCP 批次通过 `CallerTools._bind` 逐项核对原会话、根会话、轨迹、步骤顺序、原调用 ID、本轮声明名称及一对一绑定。参数比较合并有序对象、已知传输修饰和安全整值浮点的等价表示。原厂四处记录逐对核对，每层对象的一侧须包含另一侧的键，且共有值递归一致。单侧补齐默认字段或外层 `toolSummary` 差异记录固定的 `native_tool_arguments_aligned` 诊断。整批绑定后以 MCP 经 `caller_arguments` 还原的业务实参交付。业务参数中的同名 `toolSummary` 保留。归属冲突、键集合互不包含或共有值冲突按原生运行时故障收口。
 - 混合计划按原顺序核对完整转录，公开交付其中的调用方 MCP。绑定使用同会话、轨迹及计划之后的执行步，从原调用 ID 定位唯一计划项。继续核对名称、参数与一对一回调。内置调用可在 MCP 回包后完成，由下一模型步前的只读快照确认。
 - 纯文本检查点续轮使用同一套内置工具执行核验。公开历史匹配原用户输入及按步拼接的可见正文。已核对的中间进度和后续正文使用各自的原生步续发。终态模型步没有新正文和新调用时，已核对的非空进度仍是本轮可见答复。转录先于数据库落盘或数据库暂时锁忙时，在独立的 500 毫秒窗口内重新读取快照。已经读到的调用身份或参数失配直接拒绝。调用方工具绑定使用 100 毫秒。
 - 流式 Messages 可从同一步的 `step_payload` 字段 `20.7` 读取首个工具。候选核对原模型 ID、本轮调用方声明和完整 JSON 参数，并确认此前正文已交付。每步最多发送一次 `tool_start`，事件携带原 ID 和公开名称。内部读页、显式停止词或生成态字段尚不完整时等待完成档案。完整档案与真实 MCP 绑定后复核步骤、首工具及参数，失配结束原轮。

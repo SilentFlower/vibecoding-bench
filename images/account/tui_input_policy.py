@@ -49,6 +49,7 @@ class ToolHistoryChangeDetail(StrEnum):
     INSTALL_INTERRUPTED_RECEIPT = "install_interrupted_receipt"
     ACTOR_MISSING = "actor_missing"
     ACTOR_DEAD_OR_CLAIMED = "actor_dead_or_claimed"
+    DISTINCT_RECEIPT = "distinct_receipt"
     RECEIPT_MISMATCH = "receipt_mismatch"
     NATIVE_MODE_MISMATCH = "native_mode_mismatch"
     RECEIPT_PLAN_MISMATCH = "receipt_plan_mismatch"

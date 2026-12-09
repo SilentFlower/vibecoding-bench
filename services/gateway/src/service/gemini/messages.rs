@@ -71,8 +71,8 @@ fn system_parts(value: &Value) -> Result<Vec<Value>, AppError> {
 /// 已合入用户消息的系统角色文本所在范围。
 pub(super) struct TurnSystemContext {
     pub(super) message: usize,
-    start: usize,
-    end: usize,
+    pub(super) start: usize,
+    pub(super) end: usize,
 }
 
 /// Messages 投影及保留系统文本来源所需的信息。
@@ -115,14 +115,14 @@ pub(super) fn omit_system_prompt(
     system_context: &[TurnSystemContext],
 ) -> Result<(), AppError> {
     body.as_object_mut()
-        .ok_or_else(|| invalid("Gemini 正文无效"))?
+        .ok_or_else(|| AppError::BadGateway("AGY 待投递正文无效".into()))?
         .shift_remove("systemInstruction");
     for span in system_context {
         let parts = body["contents"]
             .get_mut(span.message)
             .and_then(|content| content["parts"].as_array_mut())
             .filter(|parts| parts.len() >= span.end)
-            .ok_or_else(|| invalid("Messages 系统文本位置已变化"))?;
+            .ok_or_else(|| AppError::BadGateway("AGY 待投递历史的系统文本位置已变化".into()))?;
         parts.drain(span.start..span.end);
     }
     Ok(())
@@ -266,7 +266,7 @@ pub(super) fn convert_request(request: &Value) -> Result<ConvertedRequest, AppEr
     }
     // 当轮系统补充文本会追加到用户消息尾部。先用已校验的客户端消息识别摘要。
     let summary = agent_summary(&contents);
-    let user_followup = super::has_followup_after_results(&contents);
+    let user_followup = super::has_followup_after_results(&contents, &[]);
     append_turn_context(&mut contents, &mut turn_context, &mut system_context);
 
     if contents.is_empty() {
@@ -552,9 +552,6 @@ pub(super) fn error_response(error: AppError) -> Response {
 fn error_payload(error: AppError) -> (StatusCode, Value) {
     let code = match &error {
         AppError::AgyTuiSession { reason, .. } => Some(*reason),
-        AppError::AgyInput { reason, .. } if *reason == super::AGY_TUI_CALLER_TOOLS_UNSUPPORTED => {
-            Some(*reason)
-        }
         _ => None,
     };
     let (status, body) = super::gemini_error_body(error);

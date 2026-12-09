@@ -135,6 +135,8 @@ def _history_key(contents, seed=''):
                 if text:
                     parts.append({'text': interactive.combine_text(text)})
                     text.clear()
+                if 'functionCall' in item:
+                    item = tui_caller_tools._canonicalize_json(item)
                 parts.append(item)
         if text:
             parts.append({'text': interactive.combine_text(text)})
@@ -153,9 +155,14 @@ def _native_model_turn(model, calls):
     for part in model['parts']:
         call = part.get('functionCall') if isinstance(part, dict) else None
         original = native.get(call.get('id')) if isinstance(call, dict) else None
-        # 客户端回写历史时会补全工具声明的默认参数。原 ID 与名称已确定调用，参数以原生交付为准。
-        if original is not None and original.get('name') == call.get('name') and 'args' in call and 'args' in original:
-            part = {**part, 'functionCall': {**call, 'args': original['args']}}
+        if isinstance(call, dict) and 'args' in call:
+            args = call['args']
+            # 同 ID、同名的调用允许客户端补齐默认参数。已声明键出现真实改动时由原有核对拒绝热续。
+            if (original is not None and original.get('name') == call.get('name') and 'args' in original
+                    and tui_caller_tools._match_arguments(args, original['args'])):
+                args = original['args']
+            if args is not call['args']:
+                part = {**part, 'functionCall': {**call, 'args': args}}
         parts.append(part)
     return {**model, 'parts': parts}
 
@@ -169,7 +176,8 @@ def _tool_results(body, prefix, calls, model_key, *, text_followup=False):
     tail = body['contents'][count:]
     if tail:
         tail = [_native_model_turn(tail[0], calls), *tail[1:]]
-    results = continuation_results({'contents': prefix}, calls, {**body, 'contents': [*prefix, *tail]})
+    results = continuation_results({'contents': prefix}, calls, {**body, 'contents': [*prefix, *tail]},
+                                   same_calls=tui_caller_tools._same_json)
     model, *users = tail
     if _history_key([model]) != model_key:
         raise InputError('gemini_pending_call_mismatch')
@@ -512,7 +520,7 @@ class TuiSupervisor:
                     history = [*history, {**current, 'parts': parts[:count]}]
                     current = {**current, 'parts': parts[count:]}
                 else:
-                    if count and value['messages_history'] and raw.get('client_session') is not None:
+                    if count and (history_fork or value['messages_history'] and raw.get('client_session') is not None):
                         cold_receipt = True
                         # 原进程已退出时，真实工具结果随完整历史导入。此提示只用来触发模型续答。
                         history = contents
@@ -545,7 +553,7 @@ class TuiSupervisor:
         auxiliary = _messages_auxiliary(value, prompt, unbound=scope is None)
         value['allow_empty_suggestion'] = auxiliary == 'suggestion'
         checkpoint_scope = None if auxiliary else scope
-        if history_fork and (not checkpoint_scope or not value['messages_history'] or original is not None or not history):
+        if history_fork and (original is not None or not history):
             raise InputError('agy_tui_history_unverified', field='/body/contents')
         if followup and (not checkpoint_scope or not value['messages_history'] or cold_receipt or not history):
             raise InputError('agy_tui_history_mismatch', field='/body/contents')
@@ -871,13 +879,23 @@ class TuiSupervisor:
 
     def _attach(self, previous, value, until, scope, revision):
         original = self.jobs.get(previous) if isinstance(previous, str) else None
-        if (not original or not original.calls or not original.receipt or original.following or original.park_requested
-                or original.cancelled.is_set() or time.monotonic() >= original.until
-                or original.scope != scope or original.revision != revision
-                or any(value[key] != original.value[key] for key in ('api_token_id', 'model', 'native_model'))
-                or value['credential_snapshot'] != original.value['credential_snapshot']
-                or original.receipt[0] != (key := _history_key(value['body']['contents']))):
+        if original is None:
+            raise InputError('agy_tui_history_unverified')
+        if (original.scope != scope or original.revision != revision
+                or value['api_token_id'] != original.api_token_id
+                or value['credential_snapshot'] != original.value['credential_snapshot']):
             raise InputError('tool_continuation_identity')
+        if original.following:
+            raise InputError('agy_tui_session_busy')
+        if original.park_requested or original.cancelled.is_set() or time.monotonic() >= original.until:
+            raise InputError('agy_tui_history_cancelled')
+        if any(value[key] != original.value[key] for key in ('model', 'native_model')):
+            raise InputError('agy_tui_session_model_changed')
+        if not original.calls or not original.receipt:
+            raise InputError('gemini_pending_results_mismatch')
+        key = _history_key(value['body']['contents'])
+        if original.receipt[0] != key:
+            raise InputError('gemini_pending_history_mismatch')
         if ('tools' in value['body'] or 'toolConfig' in value['body']) and value['tool_definitions'] != original.value['tool_definitions']:
             raise InputError('gemini_pending_results_mismatch')
         self._project_system(value, original.value['effective_progress_prompt'],
@@ -921,12 +939,22 @@ class TuiSupervisor:
                     if not saved:
                         # 本监督器从未登记该作业，原进程已随上一次监督器退出，网关可按持久历史接续。
                         raise InputError('previous_tool_turn_missing')
-                    if saved[0:2] != (value['api_token_id'], key) or time.monotonic() >= saved[2]:
+                    if saved[0] != value['api_token_id']:
                         raise InputError('tool_completion_failed')
-                elif (job.api_token_id != value['api_token_id'] or not job.calls or job.park_requested
-                        or job.cancelled.is_set() or time.monotonic() >= job.until
-                        or value.get('gif_frames') and tui_history.has_gif(body, messages=job.value['messages_history'])):
+                    if saved[1] != key or time.monotonic() >= saved[2]:
+                        raise InputError('agy_tui_history_unverified')
+                elif job.api_token_id != value['api_token_id']:
                     raise InputError('tool_completion_failed')
+                elif job.following is not None:
+                    # 已登记的跟随轮独占交付权。同文控制请求可重读已有回执。
+                    if not job.receipt or job.receipt[0] != key:
+                        raise InputError('agy_tui_session_busy')
+                elif job.park_requested or job.cancelled.is_set() or time.monotonic() >= job.until:
+                    raise InputError('agy_tui_history_cancelled')
+                elif not job.calls:
+                    raise InputError('agy_tui_history_unverified')
+                elif value.get('gif_frames') and tui_history.has_gif(body, messages=job.value['messages_history']):
+                    raise InputError('gemini_pending_history_mismatch')
                 elif job.receipt:
                     if job.receipt[0] != key:
                         raise InputError('gemini_pending_results_mismatch')
@@ -948,7 +976,7 @@ class TuiSupervisor:
             self.emit('tools_finished', request_id, previous_request_id=previous)
         except Exception as error:
             self.emit('control_error', request_id,
-                      code=str(error) if isinstance(error, InputError) else 'gemini_pending_results_mismatch')
+                      code=str(error) if isinstance(error, InputError) else 'tool_completion_failed')
         finally:
             done.set()
             with self.condition:

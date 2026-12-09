@@ -956,7 +956,7 @@ impl PreparedTransport {
         let deadline = deadline.min(Instant::now() + Duration::from_millis(REQUEST_BUDGET_MS));
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(AppError::BadRequest("原工具轮已到期".into()));
+            return Err(AppError::ServiceUnavailable("AGY 原工具轮已到期".into()));
         }
         let input = AgyToolCompletion {
             request: PreparedRequest {
@@ -1015,7 +1015,7 @@ impl PreparedTransport {
                     "AGY原工具轮状态暂时不可用".into(),
                 ));
             }
-            return Err(AppError::BadRequest("AGY原工具轮拒绝回填".into()));
+            return Err(AppError::ServiceUnavailable("AGY原工具轮拒绝回填".into()));
         }
         let result: Value = timeout_at(deadline, response.json())
             .await
@@ -2549,6 +2549,7 @@ pub(super) struct TuiMessagesInput<'a> {
     pub body: &'a Bytes,
     pub headers: &'a HeaderMap,
     pub native_cc: bool,
+    pub input_format: Option<&'static str>,
     pub agent_summary: bool,
     pub permission_classifier: bool,
     pub cli_version: TuiCliVersion,
@@ -2602,6 +2603,7 @@ pub(super) fn tui_tool_history_detail(value: &str) -> Option<&'static str> {
         "install_interrupted_receipt",
         "actor_missing",
         "actor_dead_or_claimed",
+        "distinct_receipt",
         "receipt_mismatch",
         "native_mode_mismatch",
         "receipt_plan_mismatch",
@@ -2617,9 +2619,21 @@ pub(super) fn tui_input_rejection(reason: &str) -> Option<AppError> {
     use StatusCode as S;
     const REASONS: &[(&str, S, &str)] = &[
         ("tool_history_changed", S::CONFLICT, "本次历史需要独立执行"),
-        ("outstanding_tool", S::CONFLICT, "该轮已开始交付新的工具。请提交该工具 ID 的执行结果后继续"),
-        ("recovery_used", S::CONFLICT, "本轮替代生成已提交，请先核对该次响应"),
-        ("unrecoverable_tool", S::BAD_REQUEST, "缺少原工具轮的有效恢复记录，请核对原会话和工具结果"),
+        (
+            "outstanding_tool",
+            S::CONFLICT,
+            "该轮已开始交付新的工具。请提交该工具 ID 的执行结果后继续",
+        ),
+        (
+            "recovery_used",
+            S::CONFLICT,
+            "本轮替代生成已提交，请先核对该次响应",
+        ),
+        (
+            "unrecoverable_tool",
+            S::CONFLICT,
+            "缺少原工具轮的有效恢复记录，请核对原会话和工具结果",
+        ),
         ("invalid_header", S::BAD_REQUEST, "请求头格式不合法"),
         ("duplicate_header", S::BAD_REQUEST, "单值协议请求头重复"),
         ("invalid_model", S::BAD_REQUEST, "model 必须为非空字符串"),
@@ -2652,6 +2666,11 @@ pub(super) fn tui_input_rejection(reason: &str) -> Option<AppError> {
             "metadata 会话与已登记的会话不一致",
         ),
         ("invalid_parameter", S::BAD_REQUEST, "消息参数结构不合法"),
+        (
+            "subagent_binding",
+            S::BAD_REQUEST,
+            "V2 子代理不属于本次入口和会话",
+        ),
         (
             "unsupported_parameter",
             S::UNPROCESSABLE_ENTITY,
@@ -2972,7 +2991,7 @@ pub(super) async fn prepare_tui(
             "原生进度请求需要支持独立摘要的账号发送器".into(),
         ));
     }
-    let format = input.native_cc.then(|| tui_cli_format(input.headers)).flatten();
+    let format = input.input_format;
     let ignore_system_prompt = input.system_prompt_policy == TuiSystemPromptPolicy::Ignore;
     let (body, system_policy) = if ignore_system_prompt {
         // 在私有准备之前完成投影。状态查询和实际绑定可跨事件源换代。
@@ -3150,7 +3169,8 @@ pub(super) async fn prepare_tui(
         .and_then(|value| value.to_str().ok())
         .and_then(tui_input_rejection)
         && let AppError::TuiInput { status, code, detail, .. } = &mut error
-        && response.status() == *status
+        && (response.status() == *status
+            || *code == "unrecoverable_tool" && response.status() == StatusCode::BAD_REQUEST)
     {
         if continuation_only && *code == "tool_history_changed" {
             let mut details = response.headers().get_all(TUI_PREPARE_DETAIL).iter();
@@ -3301,7 +3321,7 @@ pub(super) async fn prepare_tui(
             Err(AppError::TuiSubagentCapacity)
         }
         StatusCode::UNPROCESSABLE_ENTITY => Err(AppError::TuiInputUnsupported),
-        StatusCode::BAD_REQUEST
+        StatusCode::BAD_REQUEST | StatusCode::CONFLICT
             if response
                 .headers()
                 .get(TUI_PREPARE_REASON)
@@ -3309,9 +3329,10 @@ pub(super) async fn prepare_tui(
         {
             Err(AppError::TuiSubagentAmbiguous)
         }
-        StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN | StatusCode::CONFLICT => {
-            Err(AppError::BadRequest("V2 sender 拒绝请求归属".into()))
-        }
+        StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN => Err(AppError::BadGateway(
+            "V2 sender 未确认准备请求的归属".into(),
+        )),
+        StatusCode::CONFLICT => Err(AppError::Conflict("V2 sender 预留待收口".into())),
         _ => Err(AppError::ServiceUnavailable("V2 sender 未准备就绪".into())),
     }
 }
@@ -5117,10 +5138,7 @@ async fn agy_operation(
             .get(AGY_TUI_TOOL_HISTORY_VERIFIED_HEADER)
             .is_some_and(|value| value == "1");
         if submission.tui_history_fork
-            && (!submission.messages_history
-                || session.is_none()
-                || previous_tool_attempt.is_some()
-                || submission.tui_tool_followup)
+            && (!tui_generation || previous_tool_attempt.is_some() || submission.tui_tool_followup)
         {
             return Err(AppError::BadRequest(
                 "AGY 独立历史需要同一 V2 公开会话".into(),
@@ -7851,6 +7869,7 @@ mod tests {
                 body: &body,
                 headers: &headers,
                 native_cc: false,
+                input_format: None,
                 signature_repair: None,
                 agent_summary: false,
                 permission_classifier: false,
@@ -7960,6 +7979,7 @@ mod tests {
                 body: &Bytes::copy_from_slice(body.as_bytes()),
                 headers: &HeaderMap::new(),
                 native_cc: false,
+                input_format: None,
                 signature_repair: None,
                 agent_summary: false,
                 permission_classifier: false,
@@ -8092,6 +8112,7 @@ mod tests {
                 body: &body,
                 headers: &headers,
                 native_cc: true,
+                input_format: None,
                 signature_repair: None,
                 agent_summary: false,
                 permission_classifier: false,
@@ -8110,6 +8131,7 @@ mod tests {
                 body: &body,
                 headers: &headers,
                 native_cc: false,
+                input_format: None,
                 signature_repair: None,
                 agent_summary: false,
                 permission_classifier: false,
@@ -8129,6 +8151,7 @@ mod tests {
                 body: &body,
                 headers: &headers,
                 native_cc: true,
+                input_format: None,
                 signature_repair: None,
                 agent_summary: false,
                 permission_classifier: false,

@@ -196,17 +196,16 @@ class TuiQuotaHandler(RateLimitHandler):
                     return
             if label.startswith('receipt-native-'):
                 original = identity['continuation_only']
+                if label.startswith(('receipt-native-legacy-', 'receipt-native-metadata-', 'receipt-native-spoofed-')):
+                    assert 'x-v3-tui-input-format' not in self.headers
                 with self.lock:
                     self.receipt_prepares.append({'label': label, 'continuation_only': original,
                                                  'reservation': reservation})
                 if original:
-                    if label.startswith(('receipt-native-legacy-', 'receipt-native-metadata-')):
-                        self.reply(422, {}, {'x-v3-tui-prepare-reason': 'invalid_native_request'})
-                    else:
-                        detail = ('synthetic-unknown-detail' if label.startswith('receipt-native-spoofed-')
-                                  else 'actor_missing')
-                        self.reply(409, {}, {'x-v3-tui-prepare-reason': 'tool_history_changed',
-                                             'x-v3-tui-prepare-detail': detail})
+                    detail = ('synthetic-unknown-detail' if label.startswith('receipt-native-spoofed-')
+                              else 'actor_missing')
+                    self.reply(409, {}, {'x-v3-tui-prepare-reason': 'tool_history_changed',
+                                         'x-v3-tui-prepare-detail': detail})
                     return
             if label.startswith('prepare-limited-'):
                 self.reply(429, {})
@@ -227,7 +226,12 @@ class TuiQuotaHandler(RateLimitHandler):
                 return
             if (label.startswith(('receipt-race-occupied-', 'receipt-race-active-', 'fork-'))
                     and identity['continuation_only'] and not active_original):
-                self.reply(409, {}, {'x-v3-tui-prepare-reason': 'tool_history_changed'})
+                detail = ('distinct_receipt' if label.startswith('receipt-race-active-')
+                          else 'receipt_plan_mismatch' if label.startswith('fork-draining-')
+                          else 'actor_missing' if label.startswith('receipt-race-occupied-')
+                          else 'receipt_mismatch')
+                self.reply(409, {}, {'x-v3-tui-prepare-reason': 'tool_history_changed',
+                                     'x-v3-tui-prepare-detail': detail})
                 return
             handoff = ('continuation' if identity['continuation_only']
                        and (active_original or label.startswith(('receipt-quota-', 'receipt-closed-')))
@@ -264,8 +268,7 @@ class TuiQuotaHandler(RateLimitHandler):
             self.records.append(record)
             release = None
             if (label.startswith('receipt-race-active-') and handoff == 'continuation'
-                    or label.startswith(('receipt-native-cli-', 'receipt-native-sdk-', 'receipt-native-vscode-',
-                                         'receipt-install-accepted-'))):
+                    or label.startswith(('receipt-native-', 'receipt-install-'))):
                 release = self.receipt_release.setdefault(label, threading.Event())
                 self.receipt_started.setdefault(label, threading.Event()).set()
         if release is not None and not release.wait(15):

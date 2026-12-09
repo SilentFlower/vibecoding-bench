@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
 
 use crate::service::request_body_codec::REQUEST_BODY_LIMIT;
-use crate::service::request_session::hash_json;
+use crate::service::request_session::{canonical_json_integer, hash_json};
 
 pub(super) const SERVER_SESSION_PREFIX: &str = "gateway-tools-";
 pub(super) const COMPACT_SESSION_PREFIX: &str = "gateway-tools-compact-";
@@ -71,6 +71,11 @@ pub(super) fn has_result(body: &Value) -> bool {
     })
 }
 
+fn is_system_reminder(text: &str) -> bool {
+    let text = text.trim();
+    text.starts_with("<system-reminder>") && text.ends_with("</system-reminder>")
+}
+
 /// 完整 CC 子轮的追问可与回执同块、另起 user 行，末尾可带系统上下文。
 /// @param body 原始正文。@return 末轮是否在工具回执之后另有用户指令。
 pub(super) fn agent_receipt_question(body: &Value) -> bool {
@@ -80,11 +85,7 @@ pub(super) fn agent_receipt_question(body: &Value) -> bool {
     let mut results = false;
     let mut question = false;
     for row in replies.iter().filter(|row| row["role"] == "user") {
-        let words = |value: &str| {
-            let text = value.trim();
-            !text.is_empty()
-                && !(text.starts_with("<system-reminder>") && text.ends_with("</system-reminder>"))
-        };
+        let words = |text: &str| !text.trim().is_empty() && !is_system_reminder(text);
         if let Some(text) = row["content"].as_str() {
             question |= results && words(text);
         } else if let Some(blocks) = row["content"].as_array() {
@@ -135,7 +136,10 @@ pub(super) fn compacted_summary(body: &Value) -> Option<&str> {
     }
     let content = &first["content"];
     let text = content.as_str().or_else(|| {
-        let block = content.as_array()?.first()?;
+        // 自动压缩后，客户端可以在摘要之前附上项目规则和 Git 状态。
+        let block = content.as_array()?.iter().find(|block| {
+            !(block["type"] == "text" && block["text"].as_str().is_some_and(is_system_reminder))
+        })?;
         if block["type"] == "text" {
             block["text"].as_str()
         } else {
@@ -147,6 +151,68 @@ pub(super) fn compacted_summary(body: &Value) -> Option<&str> {
 
 fn nonempty(value: &Value) -> Option<&str> {
     value.as_str().filter(|text| !text.is_empty())
+}
+
+fn transport_field(key: &str, value: &Value) -> bool {
+    match key {
+        "cache_control" => value["type"] == "ephemeral",
+        "caller" => {
+            value["type"] == "direct" && value.as_object().is_some_and(|map| map.len() == 1)
+        }
+        _ => false,
+    }
+}
+
+fn strip_transport_fields(value: &mut Value) {
+    match value {
+        Value::Object(fields) => fields.retain(|key, item| {
+            if transport_field(key, item) {
+                return false;
+            }
+            strip_transport_fields(item);
+            true
+        }),
+        Value::Array(items) => items.iter_mut().for_each(strip_transport_fields),
+        _ => {}
+    }
+}
+
+/// 比较工具历史的 JSON 值。@param actual 本次值。@param expected 原值。
+/// @param allow_added 是否允许本次参数只补齐额外字段。@return 核对是否通过。
+pub(super) fn json_matches(actual: &Value, expected: &Value, allow_added: bool) -> bool {
+    match (actual, expected) {
+        (Value::Object(actual), Value::Object(expected)) => {
+            let original = expected
+                .iter()
+                .filter(|(key, item)| !transport_field(key, item));
+            (allow_added
+                || actual
+                    .iter()
+                    .filter(|(key, item)| !transport_field(key, item))
+                    .count()
+                    == original.clone().count())
+                && original.into_iter().all(|(key, item)| {
+                    actual.get(key).is_some_and(|value| {
+                        !transport_field(key, value) && json_matches(value, item, allow_added)
+                    })
+                })
+        }
+        (Value::Array(actual), Value::Array(expected)) => {
+            actual.len() == expected.len()
+                && actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| json_matches(a, b, allow_added))
+        }
+        (Value::Number(actual), Value::Number(expected)) => {
+            actual == expected
+                || canonical_json_integer(actual)
+                    .or_else(|| actual.as_i64())
+                    .zip(canonical_json_integer(expected).or_else(|| expected.as_i64()))
+                    .is_some_and(|(a, b)| a == b)
+        }
+        _ => actual == expected,
+    }
 }
 
 fn digest(domain: &[u8], value: &Value) -> String {
@@ -171,8 +237,12 @@ pub(super) fn history_key(history: &[Value]) -> String {
             }
             if let Some(blocks) = content.as_array_mut() {
                 for block in blocks {
+                    let tool_use = block["type"] == "tool_use";
                     if let Some(fields) = block.as_object_mut() {
                         fields.remove("cache_control");
+                    }
+                    if tool_use {
+                        strip_transport_fields(block);
                     }
                 }
             }
@@ -183,7 +253,9 @@ pub(super) fn history_key(history: &[Value]) -> String {
 }
 
 fn canonical_tools(tools: BTreeMap<String, Value>) -> String {
-    digest(b"candidate-tool-declarations-v1", &json!(tools))
+    let mut tools = json!(tools);
+    strip_transport_fields(&mut tools);
+    digest(b"candidate-tool-declarations-v1", &tools)
 }
 
 fn register(tools: &mut BTreeMap<String, Value>, block: &Value) -> Option<()> {
@@ -402,7 +474,8 @@ impl ResponseTools {
         hash.update(b"candidate-tool-declarations-v1{");
         for (id, declaration) in self.tools {
             if let Some(Declaration { name, input, .. }) = declaration {
-                let arguments = serde_json::from_str(&input).ok()?;
+                let mut arguments = serde_json::from_str(&input).ok()?;
+                strip_transport_fields(&mut arguments);
                 drop(input);
                 let mut block = Map::new();
                 block.insert("name".into(), Value::String(name.into()));
@@ -425,9 +498,55 @@ impl ResponseTools {
 
 #[cfg(test)]
 mod followup_shape_tests {
-    use super::{continuation_proof, has_result, history_key, preceding_tool_ids, result_ids};
+    use super::{
+        ResponseTools, compacted_summary, continuation_proof, has_result, history_key,
+        json_matches, preceding_tool_ids, result_ids,
+    };
     use serde_json::json;
     use std::collections::BTreeSet;
+
+    /// 核对声明登记和回填摘要对等价 JSON 采用同一规则。@return 无。
+    #[test]
+    fn tool_declarations_normalize_only_equivalent_json() {
+        let make = |input| json!({"type":"tool_use","id":"t","name":"Read","input":input});
+        let original = make(json!({"nested":{"n":10,"zero":0,"flag":false},"text":"  甲\n乙 "}));
+        let equivalent = make(json!({
+            "text":"  甲\n乙 ", "nested":{"flag":false,"zero":-0.0,"n":10.0},
+            "cache_control":{"type":"ephemeral"},"caller":{"type":"direct"}
+        }));
+        let proof = |tool| {
+            let body = json!({"messages":[{"role":"user","content":"初始问题"},
+                {"role":"assistant","content":[tool]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"完成"}]}]});
+            continuation_proof(&body, &result_ids(&body).unwrap())
+                .unwrap()
+                .1
+        };
+        assert_eq!(proof(original.clone()), proof(equivalent.clone()));
+        assert!(json_matches(
+            &equivalent["input"],
+            &original["input"],
+            false
+        ));
+        assert!(!json_matches(&json!(true), &json!(1), false));
+        assert!(!json_matches(
+            &json!(9007199254740992.0),
+            &json!(9007199254740992_i64),
+            false
+        ));
+        for (key, value) in [
+            ("nested", json!({"n":10,"zero":0,"flag":0})),
+            ("text", json!("甲\n乙")),
+        ] {
+            let mut edited = original.clone();
+            edited["input"][key] = value;
+            assert_ne!(proof(edited), proof(original.clone()));
+        }
+        let mut observed = ResponseTools::new(true);
+        observed.record_whole(&equivalent).unwrap();
+        assert_eq!(observed.complete().unwrap().1.unwrap(), proof(original));
+        assert!(equivalent["input"]["nested"]["n"].is_f64());
+    }
 
     /// 真实 CC 可以在工具结果后追加 system 文本，同时保留首轮历史中的 system。
     #[test]
@@ -437,6 +556,28 @@ mod followup_shape_tests {
         let result = json!({"type":"tool_result","tool_use_id":"old","content":instruction});
         assert!(!super::is_compaction(&make(json!([result]))));
         assert!(super::is_compaction(&make(json!([result,{"type":"text","text":instruction}]))));
+    }
+
+    /// 自动压缩摘要可以跟在多个前导提醒之后。@return 无。
+    #[test]
+    fn compacted_summary_skips_only_leading_system_reminders() {
+        let intro = concat!(
+            "This session is being continued from a previous conversation that ran out of context. ",
+            "The summary below covers the earlier portion of the conversation.\n\n",
+        );
+        let summary = format!("{intro}已经完成第一步。\n");
+        let mut body = json!({"messages":[{"role":"user","content":[
+            {"type":"text","text":"<system-reminder>\nCLAUDE.md\n</system-reminder>\n"},
+            {"type":"text","text":"\n<system-reminder>\ngitStatus\n</system-reminder>\n"},
+            {"type":"text","text":summary},
+        ]}]});
+        assert_eq!(compacted_summary(&body), Some(summary.as_str()));
+        body["messages"][0]["content"][2]["text"] = json!(format!("{intro} \n"));
+        assert_eq!(compacted_summary(&body), None);
+        let blocks = body["messages"][0]["content"].as_array_mut().unwrap();
+        blocks[2]["text"] = json!(summary);
+        blocks.insert(2, json!({"type":"text","text":"普通用户消息"}));
+        assert_eq!(compacted_summary(&body), None);
     }
 
     #[test]

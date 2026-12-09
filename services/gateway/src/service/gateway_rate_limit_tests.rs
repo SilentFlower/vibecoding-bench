@@ -660,7 +660,12 @@ mod tui_quota_tests {
                     json!(json!({"session_id":other_session}).to_string());
             }
             let (status, body) = send(&other, &other_session).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{scenario}: {body}");
+            let expected = if stateless {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            assert_eq!(status, expected, "{scenario}: {body}");
 
             let settled: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM tui_native_turns WHERE principal_id=$1 AND session_id=$2
@@ -748,29 +753,17 @@ mod tui_quota_tests {
                 "2.1.293",
                 "cli",
                 "合成非官方身份",
-                StatusCode::CONFLICT,
+                StatusCode::OK,
             ),
             (
                 "legacy",
                 "2.1.280",
                 "cli",
                 CLAUDE_CODE_SYSTEM_PROMPT,
-                StatusCode::UNPROCESSABLE_ENTITY,
+                StatusCode::OK,
             ),
-            (
-                "metadata-missing",
-                "2.1.293",
-                "cli",
-                sdk,
-                StatusCode::UNPROCESSABLE_ENTITY,
-            ),
-            (
-                "metadata-invalid",
-                "2.1.293",
-                "cli",
-                sdk,
-                StatusCode::UNPROCESSABLE_ENTITY,
-            ),
+            ("metadata-missing", "2.1.293", "cli", sdk, StatusCode::OK),
+            ("metadata-invalid", "2.1.293", "cli", sdk, StatusCode::OK),
             (
                 "session-conflict",
                 "2.1.293",
@@ -937,19 +930,9 @@ mod tui_quota_tests {
                 .unwrap()
                 .tui_tool_history_change_detail;
             if expected == StatusCode::OK {
-                assert_eq!(observed.as_deref(), Some("actor_missing"), "{case}");
-            } else if expected == StatusCode::CONFLICT {
-                assert_eq!(
-                    first.1,
-                    json!({"type":"error", "error":{
-                        "type":"invalid_request_error", "code":"tool_history_changed",
-                        "message":"本次历史需要独立执行"
-                    }}),
-                    "{case}"
-                );
-                assert!(observed.is_none(), "{case}");
-            } else if expected == StatusCode::UNPROCESSABLE_ENTITY {
-                assert_eq!(first.1["error"]["code"], "invalid_native_request", "{case}");
+                let expected_detail = (case != "spoofed").then_some("actor_missing");
+                assert_eq!(observed.as_deref(), expected_detail, "{case}");
+            } else {
                 assert!(observed.is_none(), "{case}");
             }
 
@@ -969,10 +952,10 @@ mod tui_quota_tests {
                 .iter()
                 .map(|event| event["continuation_only"].as_bool().unwrap())
                 .collect();
-            let expected_prepares: &[bool] = match expected {
-                StatusCode::OK => &[true, false],
-                StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY => &[true],
-                _ => &[],
+            let expected_prepares: &[bool] = if expected == StatusCode::OK {
+                &[true, false]
+            } else {
+                &[]
             };
             assert_eq!(original, expected_prepares, "{case}");
             let submissions: Vec<Value> = client
@@ -1041,10 +1024,7 @@ mod tui_quota_tests {
             .error_for_status()
             .unwrap();
 
-        for (case, expected) in [
-            ("unproved", StatusCode::CONFLICT),
-            ("accepted", StatusCode::OK),
-        ] {
+        for case in ["unproved", "accepted"] {
             let session = Uuid::new_v4().to_string();
             let label = format!("receipt-install-{case}-{session}");
             let old_tools = [r#"["tool_earlier"]"#, r#"["tool_latest"]"#];
@@ -1089,7 +1069,7 @@ mod tui_quota_tests {
                 let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
                 (status, serde_json::from_slice::<Value>(&bytes).unwrap())
             };
-            let result = if expected == StatusCode::OK {
+            let result = {
                 let (result, duplicate) = timeout(TestDuration::from_secs(10), async {
                     tokio::join!(send(), async {
                         client
@@ -1113,13 +1093,11 @@ mod tui_quota_tests {
                     })
                 })
                 .await
-                .unwrap();
+                .unwrap_or_else(|error| panic!("{case}: 等待独立历史投递超时 {error}"));
                 assert_eq!(result, duplicate);
                 result
-            } else {
-                send().await
             };
-            assert_eq!(result.0, expected, "{case}: {}", result.1);
+            assert_eq!(result.0, StatusCode::OK, "{case}: {}", result.1);
             let preserved: Vec<String> = sqlx::query_scalar(
                 "SELECT tools FROM tui_native_turns WHERE session_id=$1 AND binding=$2 ORDER BY tools",
             ).bind(&session).bind(&binding).fetch_all(&pool).await.unwrap();
@@ -1137,10 +1115,7 @@ mod tui_quota_tests {
                 .iter()
                 .filter(|entry| entry["label"] == label)
                 .collect();
-            assert_eq!(
-                prepared.len(),
-                if expected == StatusCode::OK { 2 } else { 1 }
-            );
+            assert_eq!(prepared.len(), 2);
             assert_eq!(prepared[0]["receipt_generation"], 1);
             assert_eq!(prepared[0]["continuation_only"], true);
             let submissions: Vec<Value> = client
@@ -1155,14 +1130,13 @@ mod tui_quota_tests {
                 .iter()
                 .filter(|entry| entry["label"] == label)
                 .collect();
-            assert_eq!(submissions.len(), usize::from(expected == StatusCode::OK));
-            if let [sent] = submissions.as_slice() {
-                assert!(prepared[1]["receipt_generation"].is_null());
-                assert_eq!(sent["reservation"], prepared[1]["reservation"]);
-                assert_eq!(sent["continuation_only"], false);
-                assert_eq!(sent["session_id"], session);
-                assert_eq!(sent["last_content"], payload["messages"][2]["content"]);
-            }
+            assert_eq!(submissions.len(), 1);
+            let sent = submissions[0];
+            assert!(prepared[1]["receipt_generation"].is_null());
+            assert_eq!(sent["reservation"], prepared[1]["reservation"]);
+            assert_eq!(sent["continuation_only"], false);
+            assert_eq!(sent["session_id"], session);
+            assert_eq!(sent["last_content"], payload["messages"][2]["content"]);
         }
     }
 
@@ -1326,6 +1300,9 @@ mod tui_quota_tests {
             ("fork-sender-dead", 200, &[2][..], false),
             ("fork-sender-alone", 503, &[][..], false),
             ("fork-workspace-missing", 200, &[1][..], false),
+            ("fork-no-ledger", 200, &[1][..], false),
+            ("fork-no-session", 200, &[1][..], false),
+            ("fork-draining", 200, &[2][..], false),
             ("fork-exited", 200, &[1][..], false),
             ("fork-quota", 200, &[1, 2][..], true),
             ("fork-quota-v1", 200, &[1, 2][..], true),
@@ -1381,6 +1358,7 @@ mod tui_quota_tests {
                         | "fork-sender-alone"
                         | "receipt-pool-protocol"
                         | "receipt-prepare-unavailable"
+                        | "fork-no-session"
                 ) {
                     "1".into()
                 } else {
@@ -1450,7 +1428,8 @@ mod tui_quota_tests {
                 group.into()
             };
             if scenario.starts_with("fork-") || scenario.starts_with("receipt-") {
-                sqlx::query("INSERT INTO tui_native_turns VALUES('parent',1,$1,$2,$3,$4,$5)")
+                if !matches!(scenario, "fork-no-ledger" | "fork-no-session") {
+                    sqlx::query("INSERT INTO tui_native_turns VALUES('parent',1,$1,$2,$3,$4,$5)")
                     .bind(token.id)
                     .bind(&session)
                     .bind(&binding)
@@ -1463,6 +1442,7 @@ mod tui_quota_tests {
                     .execute(&pool)
                     .await
                     .unwrap();
+                }
                 payload["tools"] = json!([{"name": "Read", "input_schema": {"type": "object"}}]);
                 let mut results = vec![json!({
                     "type": "tool_result",
@@ -1486,20 +1466,40 @@ mod tui_quota_tests {
                 payload["system"] = json!([{"type":"text",
                     "text":"x-anthropic-billing-header: cc_version=2.1.293; cc_entrypoint=cli; cch=00000;"}]);
             }
+            if scenario == "fork-no-session" {
+                payload.as_object_mut().unwrap().remove("metadata");
+            }
+            if scenario == "fork-draining" {
+                let current = service.account_svc.tui_backend(primary.id).await.unwrap();
+                service
+                    .account_svc
+                    .update_tui_backend(primary.id, &current, TUI_V2, "native293", &binding)
+                    .await
+                    .unwrap();
+            }
             let send = |payload: &Value| {
                 let request = Request::builder()
                     .method("POST")
                     .uri("/v1/messages")
                     .header(
                         "user-agent",
-                        if sealed {
+                        if sealed
+                            || matches!(
+                                scenario,
+                                "fork-no-ledger" | "fork-no-session" | "fork-draining"
+                            )
+                        {
                             "claude-cli/2.1.293 (external, cli)"
                         } else {
                             "AI-Hub-Monitor/1.0"
                         },
                     )
-                    .header("x-claude-code-session-id", &session)
-                    .header("content-type", "application/json")
+                    .header("content-type", "application/json");
+                let request = if scenario == "fork-no-session" {
+                    request
+                } else {
+                    request.header("x-claude-code-session-id", &session)
+                }
                     .body(Body::from(payload.to_string()))
                     .unwrap();
                 service.handle_request(request, Some(&token))
@@ -1630,6 +1630,7 @@ mod tui_quota_tests {
                 assert_eq!(bound.account_id, backup.id, "{scenario}");
             }
             if scenario.starts_with("fork-")
+                && !matches!(scenario, "fork-no-ledger" | "fork-no-session")
                 || matches!(
                     scenario,
                     "receipt-closed" | "receipt-pool-protocol" | "receipt-prepare-unavailable"

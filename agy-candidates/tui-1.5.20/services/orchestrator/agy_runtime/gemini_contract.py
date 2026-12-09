@@ -4,6 +4,7 @@ import json
 import math
 import re
 from collections import Counter
+from operator import eq
 from .contract import InputError, decode_gemini_bytes, text, tools
 from .tool_schema import normalize
 from .input_media import gif_budget, media_part
@@ -458,8 +459,11 @@ def decode_request(raw, *, fixed_model: tuple[str, str | int] | None = None):
     return {'request_id':ident,'prompt':'','messages':[],'history_id':None,'system':submitted,'system_prompt_policy':report,'model':native_model,'tools':declared,'max_generations':1,
         'request_format':'gemini','gemini_body':copy.deepcopy(raw['body']),'native_completion':completion,'native_steps':steps,'schema_changes':changes,'compatibility_notes':notices,
         'safety_egress_rules':safety_egress_rules,'full_egress':full_egress,'execution_deadline':execution_deadline}
-def continuation_results(previous, calls, incoming):
-    """把续轮结果绑定到本 worker 唯一待回填工具轮。@param previous 原始入站正文。@param calls 实际模型调用。@param incoming 新正文。@return 按原调用顺序排列的真实结果。"""
+def continuation_results(previous, calls, incoming, *, same_calls=eq):
+    """把续轮结果绑定到本 worker 唯一待回填工具轮。@param previous 原始入站正文。
+    @param calls 实际模型调用。@param incoming 新正文。@param same_calls 工具实参比较函数。
+    @return 按原调用顺序排列的真实结果。
+    """
     original=previous['contents'];contents=incoming['contents'];count=len(original)
     if len(contents)<count+2 or contents[:count]!=original:raise InputError('gemini_pending_history_mismatch')
     model,*users=contents[count:]
@@ -467,7 +471,7 @@ def continuation_results(previous, calls, incoming):
         raise InputError('gemini_pending_turn_mismatch')
     expected=[{'name':c['name'],'args':c.get('args',{})} for c in calls]
     observed=[{'name':p['functionCall']['name'],'args':p['functionCall'].get('args',{})} for p in model['parts'] if 'functionCall' in p]
-    if expected!=observed:raise InputError('gemini_pending_call_mismatch')
+    if not same_calls(expected, observed):raise InputError('gemini_pending_call_mismatch')
     for part, call in zip([p['functionCall'] for p in model['parts'] if 'functionCall' in p], calls):
         if 'id' in part and part['id'] != call.get('id'):raise InputError('gemini_pending_call_mismatch')
     # 拒绝坏图后才能领取原工具轮，避免输入修正时发现结果已被消费。

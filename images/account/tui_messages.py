@@ -57,18 +57,43 @@ def encode(value):
     ).encode()
 
 
-def same_json_value(actual, expected):
+def _transport_field(key, value):
+    return (key == "caller" and value == {"type": "direct"}
+            or key == "cache_control" and isinstance(value, dict) and value.get("type") == "ephemeral")
+
+
+def _canonical_number(value):
+    # 先保留布尔和大整数的原类型，避免浮点舍入把不同参数合并为同一整数。
+    if isinstance(value, float) and abs(value) <= (1 << 53) - 1 and value.is_integer():
+        return int(value)
+    return value
+
+
+def _canonicalize_json(value):
+    if isinstance(value, dict):
+        return {key: _canonicalize_json(item) for key, item in value.items()
+                if not _transport_field(key, item)}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_canonicalize_json(item) for item in value)
+    return _canonical_number(value)
+
+
+def same_json_value(actual, expected, *, ignore_transport=True):
     """核对回执及已冻结输入中的 JSON 值。
-    @param actual 实际值。@param expected 已记录的值。@return 忽略对象键序后的语义是否相同。
+    @param actual 实际值。@param expected 已记录的值。@param ignore_transport 比较时是否剥离传输修饰。
+    @return 规范化后的 JSON 值是否相同。
     """
-    # Python 认为 False 等于 0。工具字段中的布尔类型必须参与比较。
-    if isinstance(actual, bool) or isinstance(expected, bool):
-        return actual is expected
     if isinstance(actual, dict) and isinstance(expected, dict):
-        return actual.keys() == expected.keys() and all(same_json_value(actual[key], expected[key]) for key in expected)
+        if ignore_transport:
+            actual = {key: value for key, value in actual.items() if not _transport_field(key, value)}
+            expected = {key: value for key, value in expected.items() if not _transport_field(key, value)}
+        return actual.keys() == expected.keys() and all(
+            same_json_value(actual[key], expected[key], ignore_transport=ignore_transport) for key in expected)
     if type(actual) is type(expected) and isinstance(actual, (list, tuple)):
-        return len(actual) == len(expected) and all(same_json_value(a, b) for a, b in zip(actual, expected, strict=True))
-    return actual == expected
+        return len(actual) == len(expected) and all(
+            same_json_value(a, b, ignore_transport=ignore_transport) for a, b in zip(actual, expected, strict=True))
+    actual, expected = _canonical_number(actual), _canonical_number(expected)
+    return type(actual) is type(expected) and actual == expected
 
 
 def valid_model_header_value(value):
@@ -444,6 +469,7 @@ def _history_digests(messages, prefix_end):
         normalized = {
             **row,
             "content": [
+                _canonicalize_json(b) if b["type"] == "tool_use" else
                 {k: v for k, v in b.items() if k != "cache_control"}
                 for b in _blocks(row)
             ],
@@ -458,7 +484,7 @@ def _history_digests(messages, prefix_end):
 
 
 def history_digest(messages):
-    """与网关相同，只在归属比较中忽略直接内容块的可移动缓存标记。@param messages 历史。
+    """只在比较副本中归一工具历史。@param messages 历史。
     @return 含顺序、角色及全部内容的散列。
     """
     return _history_digests(messages, None)[0]
@@ -514,14 +540,11 @@ def _snapshot(block):
 
 def receipt_snapshot(block):
     """持久化声明的比较依据。@param block 原生响应快照。@return 含身份及规范摘要的记录。"""
-    direct = block.get("type") == "tool_use" and block.get("caller") == {"type": "direct"}
-    fields = {k: v for k, v in block.items() if not (direct and k == "caller")}
+    fields = _canonicalize_json(block)
     raw = json.dumps(fields, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     proof = {"type": block["type"], "digest": hashlib.sha256(raw.encode()).hexdigest()}
     if block["type"] == "tool_use":
         proof.update(id=block["id"], name=block["name"])
-    if direct:
-        proof["caller"] = {"type": "direct"}
     return proof
 
 
@@ -553,11 +576,6 @@ def tool_receipts(messages, previous, expected, *, input_format=None, checkpoint
         expected = [b for b in expected if b["type"] == "text"] + [
             b for b in expected if b["type"] == "tool_use"
         ]
-    for block, original in zip(offered, expected):
-        if (original.get("type") == "tool_use" and original.get("caller") == {"type": "direct"}
-                and "caller" not in block):
-            # 只在比较快照里补齐直接调用标记，向模型发送的历史仍沿用客户端正文。
-            block["caller"] = original["caller"]
     if not same_json_value(offered, expected):
         raise ValueError("原轮助手内容或工具声明发生变化")
     ids = {b["id"] for b in expected if b["type"] == "tool_use"}

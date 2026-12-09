@@ -458,7 +458,7 @@ class DirectModel:
             if scoped and self.authorized_turn != (step, step.native):
                 raise DirectRejected('核心步骤已结束')
             if step.claimed and self.retry_history is not None and self.retry_attempt is not None:
-                if (step is not self.step or not same_json_value(body.get('messages'), self.retry_history)
+                if (step is not self.step or not same_json_value(body.get('messages'), self.retry_history, ignore_transport=False)
                         or body.get('model') != step.native_model or body.get('stream') is not True
                         or (body.get('tools'), body.get('tool_choice')) != self.repair_tools):
                     raise DirectRejected('重试请求与原账号和已修复的历史不符')
@@ -467,7 +467,7 @@ class DirectModel:
                         actual = body.get(key)
                         if key == 'output_config' and isinstance(actual, dict):
                             actual = {option: actual[option] for option in expected if option in actual}
-                        if not same_json_value(actual, expected):
+                        if not same_json_value(actual, expected, ignore_transport=False):
                             raise DirectRejected('重试请求的提供方参数已变更')
                 self.ticket, self.tunnel_step = token_urlsafe(32), None
                 self.retry_history = self.repair_tools = self.history_text = self.original_rejection = None
@@ -487,7 +487,7 @@ class DirectModel:
                 value = body.get(key)
                 if key == 'output_config' and isinstance(value, dict):
                     value = {option: value[option] for option in expected if option in value}
-                if not same_json_value(value, expected):
+                if not same_json_value(value, expected, ignore_transport=False):
                     raise DirectRejected('原版模型请求缺少本轮核准的提供方参数')
             if (handle.kind == 'new' and actor.agent_offer is not None
                     and not actor.driver._valid_agent(actor.agent_offer, actor.identity[-1], actor.agent_messages)):
