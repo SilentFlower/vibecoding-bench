@@ -291,6 +291,35 @@ class AgyKernelSelectionTests(unittest.TestCase):
                 # 旧镜像缺少标签或内核不是 V2 时省略能力位，网关不下发阈值。
                 self.assertNotIn('agy_auto_compact_protocol', binding)
 
+
+    def test_credential_relay_binding_requires_image_label_and_registered_kernel(self) -> None:
+        """受管刷新能力由镜像标签与 V2 内核的刷新代理模块共同开启，V1 内核不开启。@return 无。"""
+        if self.image_name:
+            self.skipTest('真实镜像标签固定，本用例使用合成标签切换')
+        for account, label, preset in ((17, None, '1.5.20-v2'), (18, '1', '1.5.20-v2'), (17, '1', '1.5.20-v1')):
+            if label:
+                self.labels['vibebench.agy-credential-relay-protocol'] = label
+            self.apply(account, preset)
+            configuration = {'account_id':account, 'platform':'antigravity', 'auth_type':'oauth', 'status':'active',
+                'credential_state': {'phase':'ready'}, 'proxy_url':'http://127.0.0.1:9', 'concurrency':1}
+
+            def create(runtime, environment, sender, _name, _write, account=account):
+                runtime._update(environment, generation=environment['generation'] + 1)
+                runtime._write_sender_config(environment, {'binding': {'account_id':account,
+                    'environment_id':environment['environment_id'], 'generation':environment['generation'],
+                    'release_id': self.labels['vibebench.release']}, 'agy':sender['agy_sender']})
+
+            with patch.object(self.runtime.gateway, '_request', return_value=configuration), \
+                    patch.object(self.runtime, '_make_room'), patch.object(self.runtime, '_wait_network'), \
+                    patch.object(self.runtime, '_sender_active', return_value=0), \
+                    patch('agy_environment.create_environment', side_effect=create):
+                binding = transport(self.runtime, self.rows[account]['gateway_account_id'], allow_eviction=False)
+            if label and preset == '1.5.20-v2':
+                self.assertEqual(1, binding['agy_credential_relay_protocol'])
+            else:
+                # 旧镜像缺少标签或内核不是 V2 时省略能力位，网关不为热续轮解析新代次。
+                self.assertNotIn('agy_credential_relay_protocol', binding)
+
     def test_new_release_first_wake_preserves_existing_and_cold_choices(self) -> None:
         """跨批次首次启动沿用已有发送器和未首启账号的各自选择。@return 无。"""
         self.apply(17, '1.5.20-v2')
@@ -452,6 +481,78 @@ class AgyKernelSelectionTests(unittest.TestCase):
 
         asyncio.run(run_background())
         self.assert_preset(17, '1.5.20-v2')
+        self.assertEqual({}, self.leases)
+
+    def test_reconcile_forces_switch_after_bounded_drain(self) -> None:
+        """后台切换先挡住新请求并限时等待，超时后中断原发送器再提交，不再无限等账号空闲。@return 无。"""
+        self.apply(17, '1.5.20-v1')
+        self.attach_configuration(17)
+        self.active[17] = 1
+        self.runtime._running_sender_active = Mock(return_value=0)
+        saved = self.apply(17, '1.5.20-v2')
+        # 改选请求只试一次空闲切换，忙时立即返回待切。
+        self.assertEqual('1.5.20-v2', saved['pending'])
+        self.assertEqual({}, self.leases)
+        interrupted = []
+
+        def control(row, action, body):
+            if action == 'kernel-interrupt':
+                # 中断时排他许可已经挡住新请求，只有已接纳的请求被打断。
+                self.assertEqual('draining', self.leases[17]['phase'])
+                interrupted.append(row['environment_id'])
+                self.active[17] = 0
+                return {}
+            return main._agy_kernel_control(row, action, body)
+
+        with patch('agy_kernel.FORCE_DRAIN_SECONDS', 1), patch('agy_kernel.FORCE_SETTLE_SECONDS', 1):
+            reconcile(self.runtime, None, control)
+        self.assertEqual([self.rows[17]['environment_id']], interrupted)
+        self.assert_preset(17, '1.5.20-v2')
+        self.assertEqual({}, self.leases)
+
+    def test_forced_switch_interrupts_sender_held_tool_wait_inside_the_lease(self) -> None:
+        """网关已无活动但发送器仍持有工具等待时，在同一排他许可内中断并重新提交。@return 无。"""
+        self.apply(17, '1.5.20-v1')
+        self.attach_configuration(17)
+        self.active[17] = 1
+        physical = Mock(return_value=1)
+        self.runtime._running_sender_active = physical
+        self.apply(17, '1.5.20-v2')
+        self.active[17] = 0
+        phases = []
+
+        def control(row, action, body):
+            if action == 'kernel-interrupt':
+                phases.append(self.leases[17]['phase'])
+                physical.return_value = 0
+                return {}
+            return main._agy_kernel_control(row, action, body)
+
+        with patch('agy_kernel.FORCE_DRAIN_SECONDS', 1), patch('agy_kernel.FORCE_SETTLE_SECONDS', 1):
+            reconcile(self.runtime, None, control)
+        self.assertEqual(['claimed'], phases)
+        self.assert_preset(17, '1.5.20-v2')
+        self.assertEqual({}, self.leases)
+
+    def test_forced_switch_waits_when_the_node_cannot_interrupt(self) -> None:
+        """旧节点不认识中断操作时保留待切和原配置，释放许可后等原请求自然收口。@return 无。"""
+        self.apply(17, '1.5.20-v1')
+        self.attach_configuration(17)
+        original = self.runtime.read_sender_configuration(self.rows[17])
+        self.active[17] = 1
+        self.runtime._running_sender_active = Mock(return_value=0)
+        saved = self.apply(17, '1.5.20-v2')
+
+        def control(row, action, body):
+            if action == 'kernel-interrupt':
+                raise ValueError('节点不支持该操作')
+            return main._agy_kernel_control(row, action, body)
+
+        with patch('agy_kernel.FORCE_DRAIN_SECONDS', 1), patch('agy_kernel.FORCE_SETTLE_SECONDS', 1):
+            reconcile(self.runtime, None, control)
+        self.assertEqual(saved, self.read(17)['selection'])
+        self.assertIsNone(saved['error'])
+        self.assertEqual(original, self.runtime.read_sender_configuration(self.rows[17]))
         self.assertEqual({}, self.leases)
 
     def test_reject_stale_revision_generation_and_cross_account_scope(self) -> None:

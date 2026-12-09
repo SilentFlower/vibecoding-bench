@@ -8,6 +8,8 @@ from pathlib import Path
 from runtime_files import atomic_json, directory_fd
 
 TOKEN_PATH = Path('.gemini/antigravity-cli/antigravity-oauth-token')
+# 受管刷新的固定占位值。原生进程只能凭它经监督器本机端点换取网关签发的访问令牌。
+MANAGED_REFRESH_TOKEN = 'flower-managed-refresh'
 
 
 def read_private(path: Path, *, expected_bytes: int | None = None) -> dict:
@@ -41,7 +43,8 @@ def read_access_document(home: Path) -> dict:
     """核验业务HOME中的AT-only凭据。@param home 当前worker私有HOME。@return 已核验文档。"""
     value = read_private(home / TOKEN_PATH)
     token = value.get('token')
-    if value.get('auth_method') != 'consumer' or not isinstance(token, dict) or 'refresh_token' in token:
+    if (value.get('auth_method') != 'consumer' or not isinstance(token, dict)
+            or token.get('refresh_token', MANAGED_REFRESH_TOKEN) != MANAGED_REFRESH_TOKEN):
         raise ValueError('AGY业务副本必须只持有访问凭据')
     access = token.get('access_token')
     if not isinstance(access, str) or not 1 <= len(access) <= 16384 or any(ord(c) <= 32 or ord(c) >= 127 for c in access):
@@ -55,8 +58,10 @@ def read_access_document(home: Path) -> dict:
     return value
 
 
-def publish_access_document(home: Path, snapshot: dict) -> dict:
-    """将同代管理快照投影到独立业务HOME。@param home 新worker私有目录。@param snapshot 同锁内取得的AT快照。@return 不含令牌的归属。"""
+def publish_access_document(home: Path, snapshot: dict, *, managed_refresh: bool = False) -> dict:
+    """将同代管理快照投影到独立业务HOME。@param home 新worker私有目录。@param snapshot 同锁内取得的AT快照。
+    @param managed_refresh 原生进程是否经监督器本机端点刷新。@return 不含令牌的归属。
+    """
     if set(snapshot) != {'account_id', 'credential_generation', 'access_token', 'expires_at', 'email'}:
         raise ValueError('AGY运行快照字段无效')
     for key in ['account_id', 'credential_generation']:
@@ -69,6 +74,9 @@ def publish_access_document(home: Path, snapshot: dict) -> dict:
     expiry = datetime.fromtimestamp(snapshot['expires_at'] / 1000, timezone.utc)
     value = {'auth_method': 'consumer', 'id_token_email': snapshot['email'], 'token': {
         'access_token': snapshot['access_token'], 'expiry': expiry.isoformat(), 'token_type': 'Bearer'}}
+    if managed_refresh:
+        # 只写占位值。原厂到期前会自行刷新，请求由本机端点按网关最新代次答复。
+        value['token']['refresh_token'] = MANAGED_REFRESH_TOKEN
     # 每个凭据代次使用独立HOME；发布后核验同一原子文件，禁止第二份RT进入业务进程。
     atomic_json(home / TOKEN_PATH, value)
     try:

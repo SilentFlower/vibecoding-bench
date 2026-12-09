@@ -1255,6 +1255,7 @@ impl RequestTraceGuard {
             AppError::AgyUpstreamQuota | AppError::AgyProvider { .. } | AppError::TuiProviderBackoff { .. } => "upstream_model",
             AppError::AgyControl(_) => "native_control",
             AppError::AgyToolTurnFailed
+            | AppError::AgyToolTurnMissing
             | AppError::AgyToolReplayUnavailable
             | AppError::AgyToolContinuationTerminal { .. }
             | AppError::AgyToolResponseExpired => "tool_continuation",

@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -17,7 +18,7 @@ from uuid import UUID, uuid4
 
 from runtime_files import atomic_json, atomic_text, private_directory
 
-from . import auto_compact, interactive, tui_caller_stdio, tui_caller_tools, tui_history, tui_rejections
+from . import auto_compact, interactive, token_relay, tui_caller_stdio, tui_caller_tools, tui_history, tui_rejections
 from .adapter import INTERACTIVE, installed_revision
 from .contract import InputError
 from .credentials import read_private
@@ -26,7 +27,8 @@ from .headless_search import run_search
 from .image_pool import ImagePool
 from .process_memory import cgroup_memory
 from .storage import Output, digest, private_dir
-from .supervisor import EXTRA_WORKER_IDLE_SECONDS, GENERATION_SECONDS, SUPERVISOR_COMMAND_LIMIT, TOOL_WAIT_SECONDS, Supervisor, deadline, validate_submission
+from .supervisor import (EXTRA_WORKER_IDLE_SECONDS, GENERATION_SECONDS, SUPERVISOR_COMMAND_LIMIT, TOOL_WAIT_SECONDS, Supervisor,
+                         deadline, validate_snapshot, validate_submission)
 from .system_prompt import NATIVE_DEFAULT_SOURCE, prepare_system
 from .tui_catalog import BUILTIN, Catalog
 from .tui_stream import TUI_STREAM_SECONDS
@@ -345,7 +347,7 @@ class TuiSupervisor:
         self.pool = ImagePool(config['binary_path'], source_identity=(interactive.SOURCE_BYTES, interactive.SOURCE_SHA))
         self.revision = (installed_revision(config.get('adapter_revision'), INTERACTIVE,
                          (__file__, interactive.__file__, tui_caller_stdio.__file__, tui_caller_tools.__file__,
-                          tui_history.__file__, tui_rejections.__file__))
+                          tui_history.__file__, tui_rejections.__file__, token_relay.__file__))
                          or digest(Path(interactive.__file__)))
         self.condition = threading.Condition()
         self.diagnostic_lock = threading.Lock()
@@ -359,9 +361,32 @@ class TuiSupervisor:
         self.closed = False
         self.credential_generation = 0
         self.credential_identity = None
+        # 网关送来的最新访问凭据，供热进程到期前经本机端点换用。
+        self.refresh_snapshot = None
+        try:
+            self.relay = token_relay.TokenRelay(config.get('proxy_url'), self._current_refresh)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            # 缺少证书工具时退回原有的只读访问凭据，网关按声明不再推送新代次。
+            logging.warning('AGY 受管刷新代理不可用，原生进程沿用启动时的访问凭据')
+            self.relay = None
         self.output = Output()
         self.reaper = threading.Thread(target=self._reap, daemon=True)
         self.reaper.start()
+
+    def _current_refresh(self):
+        with self.condition:
+            return dict(self.refresh_snapshot) if self.refresh_snapshot else None
+
+    def _relay_options(self, module):
+        """选择原生进程的刷新方式。@param module 已登记的交互适配。@return 支持时交给适配的代理参数。"""
+        return {'relay': self.relay} if self.relay is not None and getattr(module, 'MANAGED_REFRESH', False) else {}
+
+    def _record_refresh(self, snapshot):
+        """保留代次最新、到期最晚的网关快照。调用方持有条件锁。@param snapshot 已核验快照。@return 无。"""
+        current = self.refresh_snapshot
+        if current is None or (snapshot['credential_generation'], snapshot['expires_at']) > (
+                current['credential_generation'], current['expires_at']):
+            self.refresh_snapshot = dict(snapshot)
 
     def emit(self, kind, request_id=None, **fields):
         """发出与原环境绑定的控制回执。@param kind 事件名。@param request_id 原作业。@param fields 回执字段。@return 无。"""
@@ -420,7 +445,12 @@ class TuiSupervisor:
         value = validate_submission({key: item for key, item in raw.items()
             if key not in ('client_session', 'tui_projection', 'messages_history', 'previous_tool_attempt',
                            'previous_tool_revision', 'tui_tool_followup', 'tui_tool_history_verified',
-                           'tui_history_fork', 'auto_compact_override')}, self.config, generation_seconds=generation_seconds)
+                           'tui_history_fork', 'auto_compact_override', 'credential_relay')}, self.config,
+            generation_seconds=generation_seconds)
+        relayed = raw.get('credential_relay')
+        if relayed is not None:
+            # 热续轮仍以开出工具时的快照核对归属；新代次只交给本机刷新端点。
+            validate_snapshot(relayed, self.config)
         value['auto_compact_override'] = auto_compact.normalize(raw.get('auto_compact_override'))
         value['messages_history'] = raw.get('messages_history') is True
         value['tui_projection'] = projection
@@ -516,6 +546,8 @@ class TuiSupervisor:
             if original is not None:
                 # 同一作业用原快照完成接续。新作业的凭据高水位只约束新进程。
                 self._attach(original, value, until, scope, expected_revision)
+                if relayed is not None:
+                    self._record_refresh(relayed)
                 return
             if generation < self.credential_generation or generation == self.credential_generation and token != self.credential_identity:
                 raise InputError('stale_credential_generation')
@@ -648,6 +680,9 @@ class TuiSupervisor:
                 value['cold_followup'] = True
                 value['uncertain_attempt'] = uncertain_attempt
             self.credential_generation, self.credential_identity = generation, token
+            self._record_refresh(snapshot)
+            if relayed is not None:
+                self._record_refresh(relayed)
             if value['tool_definitions'] and not callable(getattr(chosen[3], 'tool_definitions', None)):
                 raise InputError('agy_tui_caller_tools_unsupported:/body/tools')
             job = TurnJob(value['api_token_id'], threading.Event(), value, until, scope, chosen[2],
@@ -854,7 +889,10 @@ class TuiSupervisor:
                 job = self.jobs.get(previous)
                 if job is None:
                     saved = self.receipts.get(previous)
-                    if not saved or saved[0:2] != (value['api_token_id'], key) or time.monotonic() >= saved[2]:
+                    if not saved:
+                        # 本监督器从未登记该作业，原进程已随上一次监督器退出，网关可按持久历史接续。
+                        raise InputError('previous_tool_turn_missing')
+                    if saved[0:2] != (value['api_token_id'], key) or time.monotonic() >= saved[2]:
                         raise InputError('tool_completion_failed')
                 elif (job.api_token_id != value['api_token_id'] or not job.calls or job.park_requested
                         or job.cancelled.is_set() or time.monotonic() >= job.until
@@ -1120,7 +1158,7 @@ class TuiSupervisor:
                     actor = module.Conversation(image, native_root, value['credential_snapshot'], self.config['proxy_url'],
                         value['model'], ready, **agent_options,
                         **({'tools': value['tool_definitions']} if value['tool_definitions'] else {}),
-                        **({'compact': compact} if compact else {}))
+                        **({'compact': compact} if compact else {}), **self._relay_options(module))
                 if diagnostic is not None and getattr(module, 'AUTO_COMPACT', False):
                     # 复用的进程沿用启动时的阈值，待回填工具批次可能仍是改值前的进程。
                     diagnostic.facts['auto_compact_override'] = getattr(actor, 'compact', '')
@@ -1138,7 +1176,7 @@ class TuiSupervisor:
                     diagnostic.facts['auto_compact_override'] = compact
                 answer = module.run_turn(image, native_root, value['credential_snapshot'], self.config['proxy_url'],
                     value['model'], prompt, until, cancelled, ready, **agent_options, **options,
-                    **({'compact': compact} if compact else {}))
+                    **({'compact': compact} if compact else {}), **self._relay_options(module))
             while answer.get('calls'):
                 text = ''.join(projected) + answer['text']
                 stops = current['body'].get('generationConfig', {}).get('stopSequences', [])
@@ -1450,6 +1488,7 @@ class TuiSupervisor:
                            'native_tui_tool_can_park': original.parkable,
                            'native_tui_tool_text_followup': original.text_followup,
                            'native_tui_tool_client_args': True,
+                           **({'native_tui_credential_relay': True} if self._relay_options(chosen[3]) else {}),
                            'tool_wait_expires_at_ms': expires, 'cli_model': value['model'], **observed})
                 while ((original.following is None or original.search_cancelled is not None)
                        and not cancelled.is_set() and not original.park_requested):
@@ -1744,6 +1783,8 @@ class TuiSupervisor:
                 item.actor.close()
             self.idle.clear()
             self.pool.close()
+            if self.relay is not None:
+                self.relay.close()
             self.output.close()
             atomic_json(self.root / 'stopped.json', {'schema_version': 1,
                 **{key: self.config[key] for key in ('account_id', 'environment_id', 'environment_generation')}})

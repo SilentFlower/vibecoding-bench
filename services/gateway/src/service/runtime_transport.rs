@@ -81,6 +81,8 @@ use crate::tlsfp::{
 };
 const AGY_TOOL_INPUT_REJECTION: &str = "x-flower2api-agy-input-rejection";
 const AGY_TOOL_FINALIZATION_FAILED: &str = "x-flower2api-agy-finalization-failed";
+// 旧网关只看到 503 并按暂时不可用处理；新网关据此改走持久历史。
+const AGY_TOOL_TURN_MISSING: &str = "x-flower2api-agy-tool-turn-missing";
 const AGY_FIRST_OUTPUT_TIMEOUT: &str = "x-v3-agy-first-output-timeout";
 pub(super) const TUI_V2_STATUS_PROTOCOL: u8 = 1;
 // 仅由已绑定 sender 的私有 HTTP 回包转递。公开响应白名单不会交付此头。
@@ -387,6 +389,8 @@ struct RuntimeBinding {
     #[serde(default)]
     agy_auto_compact_protocol: u32,
     #[serde(default)]
+    agy_credential_relay_protocol: u32,
+    #[serde(default)]
     agy_request_backend: Option<String>,
     #[serde(default)]
     tui_predecessors: Vec<TuiBindingProof>,
@@ -690,6 +694,8 @@ pub struct PreparedTransport {
     agy_progress_prompt: bool,
     /// 绑定确认发送器与 V2 内核支持时冻结的账号阈值，空值不进入私有信封。
     agy_auto_compact_override: Option<String>,
+    /// 绑定确认发送器与 V2 内核都能把新代次交给原生进程的本机刷新端点。
+    agy_credential_relay: bool,
     tui_predecessors: Vec<TuiBindingProof>,
     tui_oauth_profile: Option<Map<String, Value>>,
 }
@@ -704,6 +710,11 @@ impl PreparedTransport {
     /// 返回编排器为本次派发确认的交互内核身份。@return 是否使用 AGY V2。
     pub(super) fn is_agy_tui(&self) -> bool {
         self.agy_tui
+    }
+
+    /// 核对热续轮可以向原生进程推送当前代次。@return 发送器与 V2 内核都已声明受管刷新。
+    pub(super) fn agy_credential_relay(&self) -> bool {
+        self.agy_credential_relay
     }
 
     /// 核对发送器与当前内核是否共同支持进度提示。@return 已核验能力。
@@ -759,6 +770,7 @@ impl PreparedTransport {
             agy_tui: true,
             agy_progress_prompt: true,
             agy_auto_compact_override: None,
+            agy_credential_relay: false,
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
         }
@@ -790,6 +802,7 @@ impl PreparedTransport {
             agy_tui: false,
             agy_progress_prompt: false,
             agy_auto_compact_override: None,
+            agy_credential_relay: false,
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
         })
@@ -982,6 +995,11 @@ impl PreparedTransport {
             {
                 return Err(AppError::AgyToolTurnFailed);
             }
+            if response.status() == StatusCode::SERVICE_UNAVAILABLE
+                && response.headers().contains_key(AGY_TOOL_TURN_MISSING)
+            {
+                return Err(AppError::AgyToolTurnMissing);
+            }
             if response.status().is_server_error() {
                 return Err(AppError::ServiceUnavailable(
                     "AGY原工具轮状态暂时不可用".into(),
@@ -1001,7 +1019,7 @@ impl PreparedTransport {
         }
         Ok(())
     }
-    /// 在既有受信绑定中提交AGY请求。@param request_id 公共请求身份。@param api_token_id 调用方。@param snapshot AT-only快照。@param model 公开模型。@param native_model 观测枚举。@param body 操作正文。@param system_prompt_policy 本HTTP冻结的账号策略。@param deadline 原单调截止。@param capture 采集策略。@param full_egress 保存完整脱敏出站正文。@param gif_frames 冻结的 GIF 策略。@param disable_safety_filtering 冻结的原生安全策略。@param operation 目标操作。@param session 私有调用方会话键。@param previous_tool_attempt 已核验的原工具尝试。@param streaming 公开入口是否为 SSE。@param messages_history 是否为 Messages 历史。@param tui_tool_followup 是否为 V2 独立追问。@param tui_tool_history_verified 旧工具结果是否已与持久回执核对。@param tui_history_fork 本次是否使用独立原生工作区。@return 持续到原生作业收口的私有事件流。
+    /// 在既有受信绑定中提交AGY请求。@param request_id 公共请求身份。@param api_token_id 调用方。@param snapshot AT-only快照。@param model 公开模型。@param native_model 观测枚举。@param body 操作正文。@param system_prompt_policy 本HTTP冻结的账号策略。@param deadline 原单调截止。@param capture 采集策略。@param full_egress 保存完整脱敏出站正文。@param gif_frames 冻结的 GIF 策略。@param disable_safety_filtering 冻结的原生安全策略。@param operation 目标操作。@param session 私有调用方会话键。@param previous_tool_attempt 已核验的原工具尝试。@param streaming 公开入口是否为 SSE。@param messages_history 是否为 Messages 历史。@param tui_tool_followup 是否为 V2 独立追问。@param tui_tool_history_verified 旧工具结果是否已与持久回执核对。@param tui_history_fork 本次是否使用独立原生工作区。@param credential_relay 热续轮交给本机刷新端点的当前代次快照。@return 持续到原生作业收口的私有事件流。
     pub(super) async fn send_agy(
         &self,
         request_id: &str,
@@ -1024,6 +1042,7 @@ impl PreparedTransport {
         tui_tool_followup: bool,
         tui_tool_history_verified: bool,
         tui_history_fork: bool,
+        credential_relay: Option<AgyAccessSnapshot>,
     ) -> Result<reqwest::Response, AppError> {
         if system_prompt_policy.use_native_defaults && body.get("systemInstruction").is_some() {
             return Err(AppError::Internal("AGY 默认系统段投影不完整".into()));
@@ -1075,6 +1094,8 @@ impl PreparedTransport {
             auto_compact_override: (operation == AgyOperation::Generate)
                 .then(|| self.agy_auto_compact_override.clone())
                 .flatten(),
+            credential_relay: credential_relay
+                .filter(|_| self.agy_credential_relay && operation == AgyOperation::Generate),
         };
         let mut request = client
             .post(format!("{}{}", binding.endpoint, operation.path()))
@@ -1162,6 +1183,7 @@ async fn prepare_transport(
             agy_tui: false,
             agy_progress_prompt: false,
             agy_auto_compact_override: None,
+            agy_credential_relay: false,
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
         });
@@ -3447,6 +3469,7 @@ async fn prepare_existing_binding(
         binding,
         agy_progress_prompt_protocol,
         agy_auto_compact_protocol,
+        agy_credential_relay_protocol,
         agy_request_backend,
         tui_predecessors,
         tui_oauth_profile,
@@ -3477,6 +3500,8 @@ async fn prepare_existing_binding(
             agy_auto_compact_protocol,
             agy_request_backend.as_deref(),
         ),
+        agy_credential_relay: agy_credential_relay_protocol == 1
+            && agy_request_backend.as_deref() == Some("agy_tui"),
         tui_predecessors,
         tui_oauth_profile,
     }))
@@ -3549,6 +3574,7 @@ async fn prepare_from_runtime(
         agy_tui_stream_seconds,
         agy_progress_prompt_protocol,
         agy_auto_compact_protocol,
+        agy_credential_relay_protocol,
         agy_request_backend,
         tui_predecessors,
         tui_oauth_profile,
@@ -3579,6 +3605,8 @@ async fn prepare_from_runtime(
             agy_auto_compact_protocol,
             agy_request_backend.as_deref(),
         ),
+        agy_credential_relay: agy_credential_relay_protocol == 1
+            && agy_request_backend.as_deref() == Some("agy_tui"),
         tui_predecessors,
         tui_oauth_profile,
     })
@@ -5251,6 +5279,13 @@ async fn agy_tools(
                 .insert(AGY_TOOL_FINALIZATION_FAILED, HeaderValue::from_static("1"));
             return Ok(response);
         }
+        Err(error @ AppError::AgyToolTurnMissing) => {
+            let mut response = error.into_response();
+            response
+                .headers_mut()
+                .insert(AGY_TOOL_TURN_MISSING, HeaderValue::from_static("1"));
+            return Ok(response);
+        }
         result => result?,
     };
     if let Some(code) = result["input_rejection"].as_str() {
@@ -5549,6 +5584,7 @@ mod tests {
             agy_tui,
             agy_progress_prompt: false,
             agy_auto_compact_override: None,
+            agy_credential_relay: false,
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
             account_id: 7,
@@ -6563,6 +6599,7 @@ mod tests {
             agy_tui: false,
             agy_progress_prompt: false,
             agy_auto_compact_override: None,
+            agy_credential_relay: false,
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
             account_id: 7,
@@ -6633,6 +6670,7 @@ mod tests {
             agy_tui: false,
             agy_progress_prompt: false,
             agy_auto_compact_override: None,
+            agy_credential_relay: false,
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
             account_id: 7,
@@ -6674,6 +6712,7 @@ mod tests {
             agy_tui: false,
             agy_progress_prompt: false,
             agy_auto_compact_override: None,
+            agy_credential_relay: false,
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
             account_id: 7,
@@ -6740,6 +6779,7 @@ mod tests {
                 agy_tui: false,
                 agy_progress_prompt: false,
                 agy_auto_compact_override: None,
+                agy_credential_relay: false,
                 tui_predecessors: Vec::new(),
                 tui_oauth_profile: None,
                 account_id: 7,
@@ -6759,6 +6799,81 @@ mod tests {
                 transport.native_ready().await.ok().map(|caps| caps.ignore_system_prompt),
                 support,
                 "{case}"
+            );
+        }
+        server.abort();
+    }
+
+    /// 只有绑定声明受管刷新的 V2 生成信封携带当前代次快照，搜索和旧绑定保持原形状。@return 无。
+    #[tokio::test]
+    async fn agy_submission_carries_the_relay_snapshot_only_when_negotiated() {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let record = |captured: Arc<std::sync::Mutex<Vec<Value>>>| {
+            move |Json(body): Json<Value>| async move {
+                captured.lock().unwrap().push(body);
+                StatusCode::OK
+            }
+        };
+        let app = Router::new()
+            .route("/internal/agy/generate", post(record(captured.clone())))
+            .route("/internal/agy/search", post(record(captured.clone())));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        let snapshot = |access: &str, generation: i64| AgyAccessSnapshot {
+            account_id: 7,
+            credential_generation: generation,
+            access_token: access.into(),
+            expires_at: now_ms() as i64 + 600_000,
+            email: "agy@example.invalid".into(),
+        };
+        for (negotiated, operation, expected) in [
+            (false, AgyOperation::Generate, false),
+            (true, AgyOperation::Search, false),
+            (true, AgyOperation::Generate, true),
+        ] {
+            let mut transport = PreparedTransport::agy_tui_test_fixture(
+                7,
+                origin.clone(),
+                "synthetic".into(),
+                1,
+                false,
+            );
+            transport.agy_credential_relay = negotiated;
+            transport
+                .send_agy(
+                    &Uuid::new_v4().to_string(),
+                    3,
+                    snapshot("original", 1),
+                    "gemini-3-flash",
+                    AgyModelId::Number(36),
+                    json!({"contents":[]}),
+                    AgySystemPromptPolicy::default(),
+                    Instant::now() + Duration::from_secs(10),
+                    false,
+                    false,
+                    false,
+                    false,
+                    operation,
+                    None,
+                    None,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    Some(snapshot("current", 2)),
+                )
+                .await
+                .unwrap();
+            let body = captured.lock().unwrap().pop().unwrap();
+            assert_eq!(body["credential_snapshot"]["access_token"], "original");
+            assert_eq!(
+                body.get("credential_relay")
+                    .map(|relay| relay["access_token"].clone()),
+                expected.then(|| json!("current")),
+                "{negotiated} {}",
+                operation.path()
             );
         }
         server.abort();
@@ -7029,6 +7144,7 @@ mod tests {
             agy_tui: false,
             agy_progress_prompt: false,
             agy_auto_compact_override: None,
+            agy_credential_relay: false,
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
             account_id: 7,
@@ -7067,6 +7183,7 @@ mod tests {
                 agy_tui: false,
                 agy_progress_prompt: false,
                 agy_auto_compact_override: None,
+                agy_credential_relay: false,
                 tui_predecessors: Vec::new(),
                 tui_oauth_profile: None,
                 account_id: 7,

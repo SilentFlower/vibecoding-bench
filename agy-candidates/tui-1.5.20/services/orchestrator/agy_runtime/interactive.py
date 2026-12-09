@@ -48,6 +48,8 @@ CLIENT_HISTORY = True
 NATIVE_HISTORY = True
 CURRENT_IMAGES = True
 AUTO_COMPACT = True
+# 原生进程经监督器本机代理刷新访问令牌，刷新请求不会离开容器。
+MANAGED_REFRESH = True
 TRANSCRIPT = Path('.gemini/antigravity-cli/brain')
 READY = b'? for shortcuts'
 TERMINAL_STOP_SECONDS = 2
@@ -345,7 +347,7 @@ def verify_history(folder, previous, history):
         raise InputError('agy_tui_history_mismatch')
 
 
-def _paths(folder, snapshot, caller=None, *, system=''):
+def _paths(folder, snapshot, caller=None, *, system='', managed_refresh=False):
     home, work = private_dir(folder / 'home'), private_dir(folder / 'work')
     agents = private_dir(work / '.agents' / 'agents')
     spec = AGENT.replace('inheritMcp: false', 'inheritMcp: true') if caller else AGENT
@@ -362,7 +364,7 @@ def _paths(folder, snapshot, caller=None, *, system=''):
     else:
         (home / '.gemini/config/mcp_config.json').unlink(missing_ok=True)
     atomic_json(app / 'settings.json', settings)
-    publish_access_document(home, snapshot)
+    publish_access_document(home, snapshot, managed_refresh=managed_refresh)
     return home, work
 
 
@@ -622,10 +624,11 @@ class TextProjection:
 class Terminal:
     """一个由固定原厂程序占用的私有 PTY。"""
 
-    def __init__(self, image, home, work, model, proxy, resume, compact=''):
+    def __init__(self, image, home, work, model, proxy, resume, compact='', trust=None):
         """建立交互进程。@param image 封存 ELF FD。@param home 账号私有目录。
         @param work 本会话工作区。@param model 已选模型。@param proxy 既有代理。
-        @param resume 原厂会话 UUID 或空。@param compact 已核对的自动压缩阈值，空串沿用原厂默认。@return 无。
+        @param resume 原厂会话 UUID 或空。@param compact 已核对的自动压缩阈值，空串沿用原厂默认。
+        @param trust 受管刷新端点的信任根文件或空。@return 无。
         """
         self.pending = bytearray()
         self.before_prompt_write = None
@@ -654,6 +657,9 @@ class Terminal:
                 env.update(HTTP_PROXY=proxy, HTTPS_PROXY=proxy, ALL_PROXY=proxy)
             if compact:
                 env[auto_compact.ENVIRONMENT] = compact
+            if trust:
+                # 系统根证书之外只追加本机刷新端点的叶证书，其余主机校验不变。
+                env['SSL_CERT_FILE'] = str(trust)
             command = ['/usr/bin/setsid', '--ctty', f'/proc/self/fd/{image}', '--model', model, '--agent', AGENT_NAME]
             if resume:
                 command.extend(['--resume', resume])
@@ -969,13 +975,17 @@ class Conversation:
     """保留同一受管会话的真实 PTY 和当前档案坐标。"""
 
     def __init__(self, image, folder, snapshot, proxy, model, previous, *, tools=None, system='', history=None,
-                 native_history=None, compact=''):
+                 native_history=None, compact='', relay=None):
         """在原生目录新建或恢复进程。@param image 已验执行体。@param folder 原会话目录。
         @param snapshot 当前受管 AT。@param proxy 原账号代理。@param model 已选模型。
         @param previous 已确认上轮坐标。@param tools 标准 MCP 声明。@param system 冻结系统文本。
         @param history 旧适配器的调用方只读资料。@param native_history 新建会话使用的历史步骤及图片。
-        @param compact 账号自动压缩阈值，空串沿用原厂默认。@return 无。
+        @param compact 账号自动压缩阈值，空串沿用原厂默认。@param relay 监督器的受管刷新代理或空。@return 无。
         """
+        if relay is not None:
+            # 原生进程运行中不会重读凭据文件。经本机代理刷新，热进程才能换上网关签发的新代次。
+            proxy = relay.url
+        self.trust = relay.ca_file if relay is not None else None
         self.tools = tools or []
         self.importing = history is not None
         self.history = history or (tui_history.restore(folder, previous['client_history']) if previous and previous.get('client_history') else None)
@@ -1003,11 +1013,11 @@ class Conversation:
         try:
             if self.importing:
                 self.history.save(folder)
-            self.home, work = _paths(folder, snapshot, self.caller, system=system)
+            self.home, work = _paths(folder, snapshot, self.caller, system=system, managed_refresh=relay is not None)
             self.work = work
             if self.resume and not (self.home / '.gemini/antigravity-cli/conversations' / (self.resume + '.db')).is_file():
                 raise InputError('agy_tui_session_missing')
-            self.terminal = Terminal(image, self.home, work, model, proxy, self.resume, compact)
+            self.terminal = Terminal(image, self.home, work, model, proxy, self.resume, compact, self.trust)
         except Exception:
             if self.caller:
                 self.caller.close()
@@ -1093,7 +1103,8 @@ class Conversation:
             # 工具信箱跨两次启动复用。旧进程完成的 tools/list 无法证明本次已经发现工具。
             (self.caller.folder / 'listed').unlink(missing_ok=True)
         self.resume, self.cursor = tui_native_history.seed(self.home, steps)
-        self.terminal = terminal = Terminal(image, self.home, self.work, self.model, proxy, self.resume, self.compact)
+        self.terminal = terminal = Terminal(image, self.home, self.work, self.model, proxy, self.resume, self.compact,
+                                            self.trust)
         while READY not in ANSI.sub(b'', terminal.recent):
             terminal.advance(until, cancelled)
         while self.caller and not self.caller.listed(self.home):
@@ -1315,16 +1326,16 @@ class Conversation:
 
 
 def run_turn(image, folder, snapshot, proxy, model, prompt, until, cancelled, previous, *,
-             project=None, system='', before_write=None, diagnostic=None, compact=''):
+             project=None, system='', before_write=None, diagnostic=None, compact='', relay=None):
     """运行独立原厂交互轮并核对结束档案。
     @param image 固定 ELF FD。@param folder 会话根。@param snapshot 同代 AT-only 快照。
     @param proxy 账号代理。@param model 已选公开模型。@param prompt 原文本。
     @param until 原单调截止。@param cancelled 取消通知。@param previous 历史原厂坐标或空。
     @param project SSE 正文回调或空。@param system 冻结系统文本。@param before_write 提交边界回调。
     @param diagnostic 本轮诊断或空。@param compact 账号自动压缩阈值，空串沿用原厂默认。
-    @return 原厂会话、步骤、未发正文和实际用量。
+    @param relay 监督器的受管刷新代理或空。@return 原厂会话、步骤、未发正文和实际用量。
     """
-    actor = Conversation(image, folder, snapshot, proxy, model, previous, system=system, compact=compact)
+    actor = Conversation(image, folder, snapshot, proxy, model, previous, system=system, compact=compact, relay=relay)
     try:
         return actor.ask(prompt, until, cancelled, project=project, before_write=before_write, diagnostic=diagnostic)
     finally:

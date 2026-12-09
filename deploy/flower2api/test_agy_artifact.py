@@ -268,6 +268,150 @@ assert finish(notes=({'text':'另一个问题'},)) == 'control_error' and job.re
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
             check=True)
 
+    def test_tui_missing_turn_and_managed_refresh_relay(self) -> None:
+        """核对原作业缺失的独立错误码、受管刷新代答以及其余目标的原样转发。@return 无。"""
+        orchestrator = artifact.REPO / 'services/orchestrator'
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+import json, socket, ssl, sys, tempfile, threading, time
+from pathlib import Path
+from threading import Condition, Event
+sys.path[:0] = sys.argv[1:]
+from agy_runtime.contract import InputError
+from agy_runtime.credentials import MANAGED_REFRESH_TOKEN, TOKEN_PATH, publish_access_document, read_access_document
+from agy_runtime.token_relay import TokenRelay
+from agy_runtime.tui_supervisor import TuiSupervisor
+owner = TuiSupervisor.__new__(TuiSupervisor)
+owner.condition, owner.controls, owner.receipts, owner.jobs = Condition(), {}, {}, {}
+events = []
+owner.emit = lambda kind, *args, **fields: events.append((kind, fields))
+body = {'contents':[{'role':'user','parts':[{'text':'原问题'}]}]}
+owner.finish_tools({'request_id':'test','previous_request_id':'gone','api_token_id':1,'body':body}, Event())
+assert events[-1] == ('control_error', {'code':'previous_tool_turn_missing'}), events
+owner.receipts['closed'] = (2, 'other', time.monotonic() + 60)
+owner.finish_tools({'request_id':'test','previous_request_id':'closed','api_token_id':1,'body':body}, Event())
+assert events[-1] == ('control_error', {'code':'tool_completion_failed'}), events
+
+def snapshot(access, seconds, generation):
+    return {'account_id':1, 'credential_generation':generation, 'access_token':access,
+            'expires_at':int((time.time() + seconds) * 1000), 'email':'synthetic@example.test'}
+owner.refresh_snapshot = None
+owner._record_refresh(snapshot('at-2', 600, 2))
+owner._record_refresh(snapshot('at-1', 3600, 1))
+assert owner.refresh_snapshot['access_token'] == 'at-2'
+owner._record_refresh(snapshot('at-2b', 900, 2))
+assert owner.refresh_snapshot['access_token'] == 'at-2b'
+
+with tempfile.TemporaryDirectory() as folder:
+    home = Path(folder)
+    publish_access_document(home, snapshot('at-file', 600, 1), managed_refresh=True)
+    assert read_access_document(home)['token']['refresh_token'] == MANAGED_REFRESH_TOKEN
+    document = json.loads((home / TOKEN_PATH).read_text())
+    document['token']['refresh_token'] = 'real-refresh-token'
+    (home / TOKEN_PATH).write_text(json.dumps(document))
+    try:
+        read_access_document(home)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('业务副本接受了真实刷新令牌')
+
+heads = []
+upstream = socket.create_server(('127.0.0.1', 0))
+def proxy():
+    connection, _ = upstream.accept()
+    raw = b''
+    while not raw.endswith(b'hello'):
+        raw += connection.recv(4096)
+    head, _, rest = raw.partition(b'\r\n\r\n')
+    heads.append(head + b'\r\n\r\n')
+    connection.sendall(b'HTTP/1.1 200 Connection Established\r\n\r\n' + rest)
+    connection.close()
+threading.Thread(target=proxy, daemon=True).start()
+current = {'value': snapshot('at-relay', 3600, 3)}
+relay = TokenRelay('http://127.0.0.1:%d' % upstream.getsockname()[1], lambda: current['value'])
+host, port = relay.url.rsplit(':', 1)[0][7:], int(relay.url.rsplit(':', 1)[1])
+with socket.create_connection((host, port)) as tunnel:
+    tunnel.sendall(b'CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\nhello')
+    reply = b''
+    while not reply.endswith(b'hello'):
+        reply += tunnel.recv(4096)
+assert heads == [b'CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n'], heads
+
+def through(proxy_relay, extra=b''):
+    address = proxy_relay.url.rsplit(':', 1)
+    with socket.create_connection((address[0][7:], int(address[1]))) as tunnel:
+        tunnel.sendall(b'CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n' + extra + b'\r\nhello')
+        reply = b''
+        while not reply.endswith(b'hello'):
+            reply += tunnel.recv(4096)
+    return reply
+
+# 账号代理带认证时由本机代理补上凭据，原生进程自带的代理认证不外传。
+threading.Thread(target=proxy, daemon=True).start()
+authorized = TokenRelay('http://user%%40x:p%%3Ass@127.0.0.1:%d' % upstream.getsockname()[1], lambda: None)
+through(authorized, b'Proxy-Authorization: Basic Y2xpZW50\r\n')
+authorized.close()
+assert heads[-1] == (b'CONNECT example.test:443 HTTP/1.1\r\nProxy-Authorization: Basic dXNlckB4OnA6c3M=\r\n'
+                     b'Host: example.test:443\r\n\r\n'), heads[-1]
+
+def exact(connection, size):
+    data = b''
+    while len(data) < size:
+        data += connection.recv(size - len(data))
+    return data
+socks_seen = []
+socks = socket.create_server(('127.0.0.1', 0))
+def socks_proxy():
+    connection, _ = socks.accept()
+    assert exact(connection, 4) == b'\x05\x02\x00\x02'
+    connection.sendall(b'\x05\x02')
+    _, size = exact(connection, 2)
+    user = exact(connection, size)
+    password = exact(connection, exact(connection, 1)[0])
+    connection.sendall(b'\x01\x00')
+    assert exact(connection, 4) == b'\x05\x01\x00\x03'
+    name = exact(connection, exact(connection, 1)[0])
+    target = int.from_bytes(exact(connection, 2), 'big')
+    socks_seen.append((user, password, name, target))
+    connection.sendall(b'\x05\x00\x00\x01' + bytes(4) + bytes(2))
+    connection.sendall(exact(connection, 5))
+    connection.close()
+threading.Thread(target=socks_proxy, daemon=True).start()
+socks_relay = TokenRelay('socks5h://agy:secret@127.0.0.1:%d' % socks.getsockname()[1], lambda: None)
+assert through(socks_relay) == b'HTTP/1.1 200 Connection Established\r\n\r\nhello'
+socks_relay.close()
+assert socks_seen == [(b'agy', b'secret', b'example.test', 443)], socks_seen
+
+def refresh(token):
+    context = ssl.create_default_context(cafile=str(relay.ca_file))
+    with socket.create_connection((host, port)) as tunnel:
+        tunnel.sendall(b'CONNECT oauth2.googleapis.com:443 HTTP/1.1\r\n\r\n')
+        assert tunnel.recv(4096).startswith(b'HTTP/1.1 200')
+        with context.wrap_socket(tunnel, server_hostname='oauth2.googleapis.com') as secured:
+            form = ('grant_type=refresh_token&refresh_token=' + token).encode()
+            secured.sendall(b'POST /token HTTP/1.1\r\nHost: oauth2.googleapis.com\r\nContent-Type: '
+                            b'application/x-www-form-urlencoded\r\nContent-Length: %d\r\n\r\n' % len(form) + form)
+            raw = b''
+            while b'\r\n\r\n' not in raw or not raw.rstrip().endswith(b'}'):
+                raw += secured.recv(4096)
+    status = int(raw.split(b' ', 2)[1])
+    return status, json.loads(raw.split(b'\r\n\r\n', 1)[1])
+status, value = refresh(MANAGED_REFRESH_TOKEN)
+assert status == 200 and value['access_token'] == 'at-relay' and 3500 < value['expires_in'] <= 3600, value
+assert refresh('real-refresh-token')[0] == 400
+current['value'] = snapshot('at-expiring', 30, 4)
+assert refresh(MANAGED_REFRESH_TOKEN) == (400, {'error':'invalid_grant','error_description':'managed credential unavailable'})
+current['value'] = None
+assert refresh(MANAGED_REFRESH_TOKEN)[0] == 400
+assert relay.served == 1
+assert not (relay.folder / 'key.pem').exists()
+relay.close()
+assert not relay.folder.exists()
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
+            check=True)
+
     def test_tui_only_accepts_empty_suggestions_with_verified_completion(self) -> None:
         """核对原生成功留空及普通空回复的归属边界。@return 无。"""
         candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
@@ -1269,6 +1413,7 @@ with TemporaryDirectory() as folder:
 
     new.advance = advance
     actor = SimpleNamespace(terminal=old, home=home, work=home, model='fixture', compact='800K',
+                            trust=home / 'trust.pem',
                             caller=SimpleNamespace(folder=home, listed=lambda _: listed.is_file()),
                             _seed_adopted=lambda path: path == home / 'cli-fixture.log')
     with (patch.object(interactive.tui_native_history, 'seed', return_value=('session', 10)),
@@ -1277,8 +1422,8 @@ with TemporaryDirectory() as folder:
         assert interactive.Conversation._resume_seed(actor, None, '', [], 123, None) is new
     assert stages == [123, 123] and listed.is_file()
     old.close.assert_called_once()
-    # 冷导入换用的二次进程沿用同一账号阈值。
-    assert terminal.call_args.args[-1] == '800K'
+    # 冷导入换用的二次进程沿用同一账号阈值和受管刷新信任根。
+    assert terminal.call_args.args[-2:] == ('800K', home / 'trust.pem')
 """
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
                         str(artifact.REPO / 'services/orchestrator')], check=True)
@@ -1321,6 +1466,12 @@ with tempfile.TemporaryDirectory() as folder:
             interactive.Terminal(0, home, folder, 'fixture', '', None, compact)
         environment = popen.call_args.kwargs['env']
         assert environment.get('AGY_CLI_AUTO_COMPACT_OVERRIDE') == (compact or None), environment
+        assert 'SSL_CERT_FILE' not in environment
+    # 受管刷新只追加刷新端点的信任根，代理改指监督器的本机端口。
+    with patch.object(interactive.subprocess, 'Popen') as popen, patch.object(interactive, 'TextProjection'):
+        interactive.Terminal(0, home, folder, 'fixture', 'http://127.0.0.1:1', None, '', home / 'trust.pem')
+    environment = popen.call_args.kwargs['env']
+    assert environment['SSL_CERT_FILE'] == str(home / 'trust.pem') and environment['HTTPS_PROXY'] == 'http://127.0.0.1:1'
 
 events, actors, delivered = [], [], []
 tool_waiting = Event()
@@ -1331,7 +1482,9 @@ def capture(event):
         tool_waiting.set()
 
 class Actor(supervisor.interactive.Conversation):
-    def __init__(self, image, folder, snapshot, proxy, model, previous, *, tools=None, system='', compact=''):
+    def __init__(self, image, folder, snapshot, proxy, model, previous, *, tools=None, system='', compact='',
+                 relay=None):
+        self.relay = relay
         self.tools = tools or []
         self.previous = previous
         self.model = model
@@ -1609,7 +1762,7 @@ def capture(event):
 
 class Actor(supervisor.interactive.Conversation):
     def __init__(self, image, folder, snapshot, proxy, model, previous, *, tools=None, history=None, system='',
-                 compact=''):
+                 compact='', relay=None):
         self.home = folder / 'home'
         self.compact = compact
         self.tools = tools or []
@@ -2737,7 +2890,8 @@ else:
             self.assertEqual(artifact.REGISTRATION_SHA256, hashlib.sha256(target.read_bytes()).hexdigest())
             with tarfile.open(target, 'r:gz') as archive:
                 files = {item.name for item in archive.getmembers() if item.isfile()}
-            self.assertEqual(80, len(files))
+            self.assertEqual(81, len(files))
+            self.assertIn(f'{artifact.REGISTRATION_KERNELS[1]}/agy_runtime/token_relay.py', files)
             self.assertIn(f'{artifact.REGISTRATION_KERNELS[1]}/agy_runtime/tui_native_history.py', files)
             self.assertIn(f'{artifact.REGISTRATION_KERNELS[1]}/agy_runtime/tui_stream.py', files)
             self.assertIn(f'{artifact.REGISTRATION_KERNELS[1]}/agy_runtime/auto_compact.py', files)

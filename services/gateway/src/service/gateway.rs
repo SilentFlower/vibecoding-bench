@@ -5925,13 +5925,13 @@ fn count_tokens_app_error_response(err: AppError) -> Response {
         error @ AppError::AgyToolResponseExpired => {
             anthropic_error_response(StatusCode::GONE, "api_error", &error.to_string())
         }
-        error @ (AppError::AgyCredentialRefreshFailed | AppError::AgyCredentialRefreshTimeout) => {
-            anthropic_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "overloaded_error",
-                &error.to_string(),
-            )
-        }
+        error @ (AppError::AgyCredentialRefreshFailed
+        | AppError::AgyCredentialRefreshTimeout
+        | AppError::AgyToolTurnMissing) => anthropic_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded_error",
+            &error.to_string(),
+        ),
         error @ AppError::AgyToolContinuationTerminal { .. } => anthropic_error_response(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",

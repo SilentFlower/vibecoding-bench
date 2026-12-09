@@ -1,6 +1,7 @@
 """把网关AGY账号接入现有隔离角色和环境生命周期。"""
 import json
 import hashlib
+import logging
 import re
 import shutil
 import os
@@ -15,6 +16,7 @@ from docker.errors import NotFound
 from account_isolation import ISOLATION_VERSION, ROLE_COLUMNS, create_environment, role_container
 from account_update_identity import compatible_account_origin, configured_release, role_release
 from agy_auth import CANDIDATE_LABEL, TUI_BACKEND
+from agy_cli_logs import archive as archive_cli_logs
 from agy_kernel import IDENTIFIER, NATIVE_SOURCES, configured_paths, effective_kernel, kernel_id, request_kernel, selection, supports_tool_continuation
 from native_capture_policy import capture_enabled
 from native_criu_settings import read_settings as read_criu
@@ -365,6 +367,10 @@ def transport(runtime, gateway_id: int, *, wake: bool = True, system_maintenance
         if (tui and labels.get('vibebench.agy-auto-compact-protocol') == '1'
                 and 'auto_compact.py' in metadata['files']):
             binding = {**binding, 'agy_auto_compact_protocol': 1}
+        # 发送器透传新代次、V2 内核在本机代答刷新，两者都具备时网关才为热续轮解析当前凭据。
+        if (tui and labels.get('vibebench.agy-credential-relay-protocol') == '1'
+                and 'token_relay.py' in metadata['files']):
+            binding = {**binding, 'agy_credential_relay_protocol': 1}
         if tui and labels.get('vibebench.agy-generation-seconds') == '240':
             binding = {**binding, 'agy_generation_seconds': 240}
         if (tui and labels.get('vibebench.agy-tui-stream-seconds') == '1800'
@@ -376,6 +382,11 @@ def transport(runtime, gateway_id: int, *, wake: bool = True, system_maintenance
 def clear_work_copies(runtime, row: dict) -> None:
     """在角色实际停止后清理派生进程与AT副本，保留采集。@param runtime 现有运行时。@param row 原环境。@return 无。"""
     root=runtime._root(row)
+    try:
+        # 工作区随后整体删除，原厂 CLI 日志先移到工作区外，升级或重建后仍可排查。
+        archive_cli_logs(root)
+    except OSError:
+        logging.getLogger(__name__).warning('AGY CLI 日志归档失败，继续清理工作区', exc_info=True)
     try:
         shutil.rmtree(root/'runtime/native/agy')
     except FileNotFoundError:

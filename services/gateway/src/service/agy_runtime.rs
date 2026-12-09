@@ -54,6 +54,7 @@ struct Controller {
     tool_history_recovery: AtomicBool,
     text_timeout_recovery: AtomicBool,
     history_fork: AtomicBool,
+    credential_relay: AtomicBool,
     byte_budget: Arc<Semaphore>,
 }
 
@@ -358,6 +359,7 @@ impl AgyPool {
                             return Ok(json!({"input_rejection":code}));
                         }
                         "previous_tool_turn_failed" => return Err(AppError::AgyToolTurnFailed),
+                        "previous_tool_turn_missing" => return Err(AppError::AgyToolTurnMissing),
                         "tool_completion_failed" | "tool_completion_pending" => {
                             return Err(unavailable());
                         }
@@ -476,6 +478,7 @@ impl AgyPool {
             tool_history_recovery: AtomicBool::new(false),
             text_timeout_recovery: AtomicBool::new(false),
             history_fork: AtomicBool::new(false),
+            credential_relay: AtomicBool::new(false),
             byte_budget: Arc::new(Semaphore::new(64 * 1024)),
         });
         let (ready_sender, ready_receiver) = oneshot::channel();
@@ -548,6 +551,10 @@ impl AgyPool {
                         );
                         controller.history_fork.store(
                             backend == "agy_tui" && event["tui_history_fork"] == true,
+                            Ordering::Release,
+                        );
+                        controller.credential_relay.store(
+                            backend == "agy_tui" && event["tui_credential_relay"] == true,
                             Ordering::Release,
                         );
                         let _ = sender.send(());
@@ -629,6 +636,9 @@ impl AgyPool {
         if let Some(compact) = submission.auto_compact_override {
             value["auto_compact_override"] = Value::String(compact);
         }
+        if let Some(relay) = submission.credential_relay {
+            value["credential_relay"] = serde_json::to_value(relay).map_err(|_| unavailable())?;
+        }
         self.run_job(
             config,
             config_path,
@@ -682,6 +692,12 @@ impl AgyPool {
                 .as_object_mut()
                 .unwrap()
                 .remove("tui_tool_history_verified");
+        }
+        if value.get("credential_relay").is_some()
+            && !controller.credential_relay.load(Ordering::Acquire)
+        {
+            // 旧内核仍按原快照运行，新代次只是可选的刷新来源。
+            value.as_object_mut().unwrap().remove("credential_relay");
         }
         if value.get("tui_history_fork").is_some()
             && !controller.history_fork.load(Ordering::Acquire)
@@ -886,6 +902,83 @@ mod tests {
         assert!(tui_reply_revision_matches(&receipt, Some(&registered), true));
     }
 
+    /// 原监督器不认识前一作业时报告独立错误，其余收口失败仍按暂时不可用处理。@return 无。
+    #[tokio::test]
+    async fn finish_tools_reports_a_missing_original_turn() {
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let controller = Arc::new(Controller {
+            identity: "synthetic".into(),
+            module_root: "synthetic".into(),
+            input: Mutex::new(input),
+            child: Mutex::new(child),
+            requests: Mutex::new(HashMap::new()),
+            active: Mutex::new(HashSet::new()),
+            closed: AtomicBool::new(false),
+            tool_handoff: AtomicBool::new(false),
+            tool_history_recovery: AtomicBool::new(false),
+            text_timeout_recovery: AtomicBool::new(false),
+            history_fork: AtomicBool::new(false),
+            credential_relay: AtomicBool::new(false),
+            byte_budget: Arc::new(Semaphore::new(1)),
+        });
+        let pool = AgyPool {
+            controller: Mutex::new(Some(controller.clone())),
+            ..AgyPool::default()
+        };
+        for (code, missing) in [
+            ("previous_tool_turn_missing", true),
+            ("tool_completion_failed", false),
+        ] {
+            let request_id = Uuid::new_v4().to_string();
+            let completion: AgyToolCompletion = serde_json::from_value(json!({
+                "request": {"account_id": 7, "environment_id": "synthetic", "generation": 1,
+                    "request_id": request_id, "deadline_unix_ms": now_ms() + 5_000, "method": "POST",
+                    "target_url": "https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
+                    "headers": [], "preserve_header_casing": false},
+                "api_token_id": 7, "previous_request_id": Uuid::new_v4().to_string(),
+                "body": {"contents": []}
+            }))
+            .unwrap();
+            let finishing = pool.finish_tools(completion, Instant::now() + Duration::from_secs(5));
+            let reply = async {
+                let line = timeout(Duration::from_secs(1), read_bounded_line(&mut output))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&line).unwrap()["type"],
+                    "finish_tools"
+                );
+                controller
+                    .dispatch(
+                        json!({"type":"control_error","request_id":request_id,"code":code}),
+                        128,
+                    )
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = tokio::join!(finishing, reply);
+            assert_eq!(
+                matches!(result, Err(AppError::AgyToolTurnMissing)),
+                missing,
+                "{code}"
+            );
+            assert_eq!(
+                matches!(result, Err(AppError::ServiceUnavailable(_))),
+                !missing,
+                "{code}"
+            );
+        }
+    }
+
     /// 取消只交给原监督器，活动直到真实终态才释放。@return 无。
     #[tokio::test]
     async fn cancel_checks_owner_and_keeps_activity_until_supervisor_finalizes() {
@@ -917,6 +1010,7 @@ mod tests {
             tool_history_recovery: AtomicBool::new(false),
             text_timeout_recovery: AtomicBool::new(false),
             history_fork: AtomicBool::new(false),
+            credential_relay: AtomicBool::new(false),
             byte_budget: Arc::new(Semaphore::new(1)),
         });
         let pool = AgyPool {

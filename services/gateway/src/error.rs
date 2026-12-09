@@ -76,6 +76,9 @@ pub enum AppError {
     /// 已经接纳回填的原生工具轮未能正常收尾。
     #[error("AGY已接纳回填，但原工具轮收尾失败")]
     AgyToolTurnFailed,
+    /// 当前监督器从未登记原工具作业，原进程已随上一次监督器退出。
+    #[error("AGY原工具轮已不在执行进程中")]
+    AgyToolTurnMissing,
     /// 续轮已有归属，但原响应无法从网关的短期缓存继续读取。
     #[error("AGY 工具轮的原响应暂时无法重读，请查询原请求状态")]
     AgyToolReplayUnavailable,
@@ -191,6 +194,7 @@ impl IntoResponse for AppError {
             AppError::AgyToolContinuationTerminal { .. } => (StatusCode::BAD_REQUEST, ""),
             AppError::ServiceUnavailable(_)
             | AppError::TuiSenderUnavailable(_)
+            | AppError::AgyToolTurnMissing
             | AppError::AgyToolReplayUnavailable
             | AppError::AgyCredentialRefreshFailed
             | AppError::AgyCredentialRefreshTimeout => (StatusCode::SERVICE_UNAVAILABLE, ""),

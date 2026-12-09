@@ -239,7 +239,7 @@ class AgyNode:
                 result = read_cpu_resources(runtime, row)
             elif action == 'cpu-set':
                 result = set_cpu_resources(runtime, row, body['expected_generation'], body['expected_revision'], body['cpus'])
-            elif action in ('kernel-read', 'kernel-set', 'kernel-stage', 'kernel-apply'):
+            elif action in ('kernel-read', 'kernel-set', 'kernel-stage', 'kernel-apply', 'kernel-interrupt'):
                 result = kernel_control(runtime, row, action, body)
             else:
                 if runtime._running_sender_active(row) and (action != 'reconcile'

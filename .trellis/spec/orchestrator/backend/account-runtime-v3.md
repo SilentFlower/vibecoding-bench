@@ -2672,12 +2672,14 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 模板和恢复失败在原 worker 清理前记录阶段和白名单原因，普通回退继承原单调截止。仅同一凭据代次的真实失败进入监督器状态，模板成功或凭据换代清除旧诊断。管理端在环境、代次、模块根和新鲜度核验后投影白名单诊断。原始异常路径、令牌及正文留在诊断字段之外。
 - cgroup v2读取memory.max、memory.current、memory.peak和memory.swap.current；v1支持memory子目录或挂载根的memory.limit_in_bytes、memory.usage_in_bytes、memory.max_usage_in_bytes，memory.memsw.usage_in_bytes减RAM占用才是swap。v1限制大于等于2^60沿既有规则按无限处理；缺失/损坏为未知，监督器与冻结RAM不一致时拒绝，不能把未知当作无限。
 - 请求模块根按[登记与改选](#agy-candidate-selection)绑定。共享runtime_files位于/usr/local/bin，监督器和worker冻结所选模块根与共享搜索路径。AT HOME随worker私有发布，退役删除。采集复用账号开关与HTTP日志模式，长期有界脱敏快照位于flows/api/agy-prepared，原始执行材料沿临时worker目录和关闭清理。历史已退役采集保留七天。统一容量、内部旁路及读取合同由网关settings-database的AGY请求记录场景持有。普通输出采用有界匿名暂存，私有事件读取按帧及总字节控制背压。
-- 旧工具和实际Root active纳入维护/升级排空。未知退出阻止新准备，显式对账停止本环境三角色后只清派生缓存和AT副本，保留权威凭据及身份。环境维护回执核对expected_generation；读取不唤醒，UI轮询保留草稿和焦点。存在AGY映射时目标control/account都须声明agy-runtime-protocol=1。
+- 旧工具和实际Root active纳入维护/升级排空。未知退出阻止新准备，显式对账停止本环境三角色后只清派生缓存和AT副本，保留权威凭据及身份。
+- 原厂 CLI 日志：`clear_work_copies` 删除工作区前先调用 `agy_cli_logs.archive(root) -> int`，扫描 `runtime/native/agy` 与 `runtime/native/agy-tui-sessions` 下的 `.gemini/antigravity-cli/log/cli-*.log`（`os.walk(followlinks=False)`，末级以 `O_NOFOLLOW` 打开且须为普通文件），去掉 `file_watcher.go:` 行后 gzip 归档到 `runtime/agy-cli-logs/<YYYYMMDD>/<来源目录摘要16位>-<原文件名>.gz`，目录 0700、文件 0600，归档沿用原日志修改时间，同目录 `index.jsonl` 记录 `file`、`source`（相对环境根）、`bytes`、`modified_at`。单文件最多读 64 MiB、单行 64 KiB，超限写截断标记。保留 7 天、总量 256 MiB，超量先删最旧归档。归档目录不挂载进发送器；归档失败只记警告，不阻断清理。日志不含令牌，只有账号邮箱。环境维护回执核对expected_generation；读取不唤醒，UI轮询保留草稿和焦点。存在AGY映射时目标control/account都须声明agy-runtime-protocol=1。
 
 ### 4. Validation & Error Matrix
 
 | 条件 | 结果 |
 | --- | --- |
+| CLI 日志为链接、非普通文件或读取失败 | 跳过该文件，其余照常归档，工作区照常清理 |
 | 缺失/禁用令牌 | 401，账号许可不进入业务 |
 | 冲突key、未知输入、当前回填写错调用方或 ID、当前回填找不到唯一归属 | 受控 400，拒绝发送或回填 |
 | 活跃回填缺项、重复或未知 ID、剩余调用与无 ID 结果的工具名不能完整配对 | 400 `AGY_TOOL_RESULT_MISMATCH`，零模型提交 |
@@ -2729,6 +2731,8 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 
 ### 6. Tests Required
 
+- `test_agy_cli_logs` 核对清理前归档、去噪、链接与非日志文件跳过、权限、索引、重复归档去重、过期整天删除和总量按日志时间先删最旧。
+
 - `test_closed_tool_batch_allows_a_new_question_and_preserves_the_caller_body` 核对旧单调用、拆行多结果及后续真实回填。`verify_closed_tool_history` 从公开入口核对原生模型实收的角色、参数、结果顺序与最新问题。
 - `test_agy_runtime`、`test_agy_supervisor`、`test_agy_environment`覆盖AT-only、参数、目录、帧/签名、终态、代次/工具、v1/v2有限/无限/未知预算、环境归属与维护。
 - `test_agy_runtime` 覆盖两种工具声明、嵌套缺项、两种元组、字符串常量与 `enum` 冲突及重复归一化。固定原版回环断言实际出站的内层 `items`、元组长度上限、单值 `enum`，并核对工具调用保留数字及布尔值、结果完成回填。
@@ -2772,13 +2776,15 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 首次创建及原 1.5.9 角色下一次重建时，从目标镜像核验并登记 1.5.20 V2。现役选择保留原摘要。平台滚动更新和受证重建在拆除旧角色前核对实际配套内容，新的传输绑定记录目标镜像批次与环境代次。
 - 请求发送器在建立新作业的控制器前拒绝 1.5.9。旧配置仍能参加状态核对、取消及原工具收口。已保存的 1.5.9 待切记录沿原许可归属收口，随后报告退役。账号界面展示最近实际选型，运行版本沿同环境、同代次的发送器回报。
 - V2 监督事件沿 `protocol=agy-account-supervisor`、`schema_version=1` 核对原账号、环境、代次、来源、后端、协议和适配修订。就绪核对环境登记摘要。配置受信账号目录后，只有带具体作业 UUID 的 `native_event`、`job_finalized` 或 `rejected` 可报告该作业的其他有效修订。诊断只按合法修订建立执行身份。缺少该证据的尝试保持未知。
+- 待切记录由后台对账强制收口：`force_switch_lease` 先取网关排他许可，新请求在网关排队，原请求最多等待 `FORCE_DRAIN_SECONDS=30`；仍有活动时向所属节点发 `kernel-interrupt`（节点重启原发送器容器），再等 `FORCE_SETTLE_SECONDS=60` 后认领并写入。网关已无活动但发送器仍持有工具等待（`kernel-apply` 回 `busy`）时，仍在同一排他许可内中断、续期后重新提交一次。`kernel-interrupt` 在节点上重启后最多等 30 秒，直到新发送器能回报活动才返回；超时或旧节点不认识该操作时按 `KernelBusy` 保留待切。被中断的热工具轮由网关按 `previous_tool_turn_missing` 改走持久历史。管理 POST 本身不强制，只试一次空闲切换。
 - 启用 AGY 的构建输出 `runtime-build/agy-registration`，向账号镜像交付 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz`。两套模块与各自的 `kernel.json` 共同归档。登记摘要、归档长度和 SHA-256 由 `services/orchestrator/agy_kernel_release.py` 固定。已验签镜像与离线包的恢复流程见[系统更新 SOP](../../../../deploy/flower2api/SYSTEM-UPDATES.md)。
 
 ### 4. Validation & Error Matrix
 
 | 条件 | 结果 |
 | --- | --- |
-| 改选时有在途请求、待工具或运行中发送器活动 | 管理 POST 返回 409，保留原选择并释放本次维护许可 |
+| 改选时有在途请求、待工具或运行中发送器活动 | 管理 POST 只试一次空闲切换，忙时保存待切并释放许可；后台对账强制收口 |
+| 强制切换时节点不认识 `kernel-interrupt` | 视为 `KernelBusy`，保留待切和原配置，下一轮继续 |
 | 环境代次或原选择过期，本环境缺目标登记，清单或实际配套不符 | 管理 POST 返回 409，沿当前目录重新读取或登记 |
 | 目标账号镜像缺少对应 1.5.20 后端标签 | 管理 POST 返回 409，使用声明该后端的同批镜像 |
 | 换批目标缺少已选内核能力或原候选配套失效 | 滚动账号进入待核对，受证重建返回 409，原角色和配置保留 |
@@ -2793,7 +2799,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 正常。先验证同批签名发行并拉取或离线加载账号镜像，提取归档并核对 SHA-256，再向同一环境分别登记。若 GET 返回代次 `3` 和当前 `null`，排空后用下列正文选择 V2。
 
 ```json
-{"expected_generation":3,"expected_kernel":null,"kernel":"d866fef262b3c40ab3233dddc81dfcbaa26c3d06c07127cc36ecd2c6666f73a2"}
+{"expected_generation":3,"expected_kernel":null,"kernel":"613131af263beb7b24caec536f1fee6342cc0eaca5b4209aa83b83d5c28dc385"}
 ```
 
 - 缺省。首启和原 1.5.9 环境重建会选择现批 V2。切换现役内核须提交当前代次和目标摘要。
@@ -2805,7 +2811,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 
 - `test_agy_artifact`、`test_agy_images`、`test_system_workflow` 覆盖固定归档重建、校验失败保全既有输出、账号镜像内执行体与归档探针及发布构建接线。用产品 Dockerfile 实际导出 `agy-registration` 两臂，核对候选归档的当前固定摘要及缺省目录为空。
 - `test_agy_environment` 与隔离的宿主管理登记核对两份模块的清单和内容摘要、退役登记、缺标签拒绝、在途与待工具保护和排空改选。用同批镜像离线提取后复验两个登记摘要。
-- `test_agy_kernel_selection` 核对初次唤醒和旧配置重建默认 V2、现役已有选择、目标能力不足时保护原角色及旧待切许可收口。`verify_agy_environment_ui.py` 核对 1.5.20 选型和旧观察的退役显示。
+- `test_agy_kernel_selection` 核对初次唤醒和旧配置重建默认 V2、现役已有选择、目标能力不足时保护原角色及旧待切许可收口。`test_reconcile_forces_switch_after_bounded_drain` 核对排他许可下中断后切换；`test_forced_switch_interrupts_sender_held_tool_wait_inside_the_lease` 核对发送器持有工具等待时在已认领许可内中断；`test_forced_switch_waits_when_the_node_cannot_interrupt` 核对旧节点保留待切与原配置。`verify_agy_environment_ui.py` 核对 1.5.20 选型和旧观察的退役显示。
 - Rust `agy_sender_test`、`agy_runtime`、`diagnostics::agy` 及 `gemini` 的 Messages 用量和工具回执测试核对错配配置拒绝、V2 来源标识、旧修订回执归属、未知执行身份、原作业终态和取消释放。用旧 V2 参数探针核对旧候选的私有拒绝及公开 400 映射。真实源 STOP 和缺少可信回执时的同流源错各按实际源回执验收。
 
 ## Scenario: AGY账号系统文本同形体策略

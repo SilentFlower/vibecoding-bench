@@ -2367,6 +2367,51 @@ transport.submit(prepared, body, ttfb_timeout).await
 - `test_tui_auto_compact_override_starts_process_and_restarts_idle_session` 核对监督器校验、PTY 环境注入、改值换进程、热续回填沿原进程、清空与单轮路径。`test_auto_compact_binding_requires_image_label_and_registered_kernel` 核对标签、V2 内核与 V1 内核三种绑定。
 - `verify_agy_native_loopback.py --auto-compact` 在断网容器使用真实 AGY 1.5.20 核对进程环境、换进程后原生会话不变、`5M` 可启动、工具等待期间改值和能力缺失回退。`verify_agy_accounts_ui.py` 核对保存、回读、非法提示与 390px 布局。
 
+## Scenario: AGY V2 受管刷新与原工具轮缺失
+
+### 1. Scope / Trigger
+
+- 原生 CLI 运行中不重读凭据文件；令牌剩余不足约 5 分钟时自行向 `oauth2.googleapis.com/token` 刷新并写回文件。V2 业务副本只有访问令牌时，热续轮在旧代次临近到期后静默卡住。
+- 监督器重启（发送器重启或强制切换内核）后，网关内存中的热工具轮仍指向已退出的原作业，回填一直收到 503，直到回执过期。
+
+### 2. Signatures
+
+- 内核：`credentials.MANAGED_REFRESH_TOKEN = 'flower-managed-refresh'`；`publish_access_document(home, snapshot, *, managed_refresh=False)`；`token_relay.TokenRelay(upstream: str|None, supply: Callable[[], dict|None])`，属性 `url`、`ca_file`、`served`，方法 `close()`；`interactive.MANAGED_REFRESH = True`，`Terminal(..., compact='', trust=None)`、`Conversation(..., relay=None)`、`run_turn(..., relay=None)`；`supervisor.validate_snapshot(snapshot, config)`。
+- 监督器：`supervisor_ready` 声明 `tui_credential_relay`；工具等待事件声明 `native_tui_credential_relay: true`；提交信封可选 `credential_relay`（与 `credential_snapshot` 同结构）；`finish_tools` 对未登记的前一作业返回 `control_error` `code=previous_tool_turn_missing`。
+- 网关：私有绑定 `agy_credential_relay_protocol: u32`；`PreparedTransport::agy_credential_relay() -> bool`；`AgySubmission.credential_relay: Option<AgyAccessSnapshot>`（`skip_serializing_if = "Option::is_none"`）；`send_agy(..., credential_relay: Option<AgyAccessSnapshot>)`；`AppError::AgyToolTurnMissing`；发送器私有头 `x-flower2api-agy-tool-turn-missing: 1`（随 503）；`ContinuationClaim::retire_missing_source()`。
+
+### 3. Contracts
+
+- 监督器启动时用 `openssl` 生成只含 `DNS:oauth2.googleapis.com`、`CA:FALSE` 的自签叶证书，私钥载入后立即删除；`ca_file` 为系统根证书加该叶证书。生成失败时 `relay=None`，原生进程沿用只读访问令牌，事件不声明能力。
+- 支持时原生进程的 `HTTP(S)_PROXY`/`ALL_PROXY` 指向 `TokenRelay.url`，`SSL_CERT_FILE` 指向 `ca_file`，凭据文件 `refresh_token` 写占位值。`CONNECT oauth2.googleapis.com:443` 在本机终止 TLS：只接受 `POST /token`、`grant_type=refresh_token` 且刷新令牌等于占位值，以监督器持有的最新快照答复 `{access_token, expires_in, token_type}`；快照缺失或剩余不足 60 秒返回 400 `invalid_grant`。其余目标按账号代理类型转发：`http` 时去掉原生进程自带的代理认证、按账号代理的用户名密码补 `Proxy-Authorization: Basic` 后原样转发请求头；`socks5`/`socks5h` 时按域名经 SOCKS5（可带用户名密码）建立 `CONNECT` 隧道，非 `CONNECT` 返回 502；无账号代理时只直连 `CONNECT`。刷新请求永远不离开容器，真实刷新令牌不进入业务进程。
+- 监督器按 `(credential_generation, expires_at)` 保留最新快照：新作业取 `credential_snapshot`，热续轮取已校验的 `credential_relay`。热续轮仍以开出工具时的原快照核对归属，`credential_relay` 不改变 `credential_generation` 高水位。
+- 编排器只在镜像标签 `vibebench.agy-credential-relay-protocol="1"`、V2 后端且已选内核清单含 `token_relay.py` 时写入能力位。网关只为热续轮（存在原 V2 快照）在同一准入内解析当前代次，失败只记警告、不阻断续轮；只有 `AgyOperation::Generate` 写入信封。发送器在监督器未声明 `tui_credential_relay` 时移除该字段。
+- 网关收到 `AgyToolTurnMissing` 时，同一请求只处理一次：移除内存工具轮、将持久回执登记为 `source_closed`（`waiting` 转 `ready`），丢弃本次认领后重新解析续轮。显式 Messages 会话按 `closed_history` 走 `Continuation::History`，以完整历史接续；工具结果只作历史导入。其余 `tool_completion_failed`/`tool_completion_pending` 仍按 503 暂时不可用。旧网关只看到 503，行为不变。
+
+### 4. Validation & Error Matrix
+
+| 条件 | 结果 |
+| --- | --- |
+| 原生进程刷新、最新快照剩余至少 60 秒 | 本机 200，热进程换上新代次 |
+| 刷新令牌不是占位值，或快照缺失、剩余不足 60 秒 | 本机 400 `invalid_grant`，不放行到真实端点 |
+| `credential_relay` 属于其他账号或已过期 | 发送器信封校验失败；监督器 `credential_binding_mismatch`/`invalid_access_snapshot` |
+| 绑定未声明或监督器未声明能力 | 信封省略字段，行为与旧版一致 |
+| 监督器未登记前一作业 | `previous_tool_turn_missing` → 发送器 503 加私有头 → 网关按持久回执历史接续 |
+| 前一作业已在本监督器结束、正文或令牌不符 | `tool_completion_failed`，503 暂时不可用 |
+
+### 5. Scenarios and Examples
+
+- 正常：工具结果回填时原令牌剩余 4 分钟，网关解析到第 32 代并随热续轮下发；CLI 发起刷新得到第 32 代令牌，同进程继续出字。
+- 边界：快照仍是原代次且剩余 4 分 50 秒，本机按原快照答复，原生进程每次请求前再刷新一次；到期前任何新作业或热续轮都会推进快照。
+- 错误用法：把真实刷新令牌写进业务 HOME，或只改写凭据文件指望热进程重读。正确处理：只写占位值，并经本机端点代答。
+- 错误用法：监督器重启后把 `tool_completion_failed` 当作原作业仍在、持续回 503。正确处理：用 `previous_tool_turn_missing` 区分“从未登记”，网关登记收口并按历史接续。
+
+### 6. Tests Required
+
+- `test_tui_missing_turn_and_managed_refresh_relay` 核对缺失作业的错误码、快照保留顺序、占位刷新令牌的写入与校验、刷新端点 200/400 分支、其余 `CONNECT` 的请求头原样转发、http 账号代理的认证改写、SOCKS5 用户名密码与域名连接及私钥与目录回收。`test_tui_auto_compact_override_starts_process_and_restarts_idle_session` 核对 `SSL_CERT_FILE` 与代理注入；`test_tui_resume_seed_waits_for_current_process_tools` 核对冷导入二次进程沿用信任根。
+- Rust `agy_credential_relay_is_optional_and_bound_to_the_account`、`agy_submission_carries_the_relay_snapshot_only_when_negotiated`、`finish_tools_reports_a_missing_original_turn`、`missing_supervisor_turn_recovers_through_the_persisted_receipt`。
+- `test_credential_relay_binding_requires_image_label_and_registered_kernel` 核对标签、V2 与 V1 三种组合。离线用真实 AGY 1.5.20 核对：启动时剩余不足 5 分钟经本机端点刷新、热进程换上新快照、无刷新请求到达合成 Google 端点。
+
 ## Scenario: 反重力工具续轮与开流失败边界
 
 ### 1. Scope / Trigger

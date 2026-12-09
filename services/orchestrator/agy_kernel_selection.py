@@ -11,7 +11,7 @@ from requests.exceptions import RequestException
 
 from account_update_identity import configured_release
 from agy_environment import lookup_environment
-from agy_kernel import IDENTIFIER, KernelBusy, recover_switch_lease, switch_lease
+from agy_kernel import IDENTIFIER, KernelBusy, force_switch_lease, recover_switch_lease, switch_lease
 from agy_kernel_release import PRESET_KERNELS, RETIRED_KERNEL_ERROR, RETIRED_PRESET
 from runtime_files import atomic_json
 from system_update_contract import safe_read
@@ -75,7 +75,8 @@ def _assignment(row: dict, placement) -> int:
     return assignment['revision']
 
 
-def _advance(runtime, row: dict, placement, dispatch: Callable, record: dict, observed: dict) -> dict:
+def _advance(runtime, row: dict, placement, dispatch: Callable, record: dict, observed: dict, *,
+             force: bool = False) -> dict:
     path = _path(runtime, row)
     owner = _owner(record)
     target = PRESET_KERNELS[record['preset']]
@@ -94,9 +95,21 @@ def _advance(runtime, row: dict, placement, dispatch: Callable, record: dict, ob
         if staged.get('error'):
             raise ValueError(staged['error'])
         change = {'expected_generation': row['generation'], 'expected_kernel': current, 'kernel': target}
-        result = switch_lease(runtime, row, owner,
-            lambda lease: dispatch(row, 'kernel-apply', {'change': change, 'lease': lease, 'startup': True}),
-            recover=True)
+
+        def apply(lease):
+            return dispatch(row, 'kernel-apply', {'change': change, 'lease': lease, 'startup': True})
+
+        def interrupt():
+            try:
+                dispatch(row, 'kernel-interrupt', {})
+            except (ValueError, OSError, DockerException, RequestException) as error:
+                # 旧节点不认识中断操作时保留待切，等原请求自然收口。
+                raise KernelBusy('所属节点暂不能中断原发送器') from error
+
+        if force:
+            result = force_switch_lease(runtime, row, owner, interrupt, apply)
+        else:
+            result = switch_lease(runtime, row, owner, apply, recover=True)
         if result.get('busy'):
             return observed
         if result.get('error'):
@@ -158,7 +171,8 @@ def reconcile(runtime, placement, dispatch: Callable) -> None:
                 if record['preset'] == RETIRED_PRESET:
                     atomic_json(path, {**record, 'error': RETIRED_KERNEL_ERROR})
                 else:
-                    _advance(runtime, row, placement, dispatch, record, dispatch(row, 'kernel-read', {}))
+                    # 改选时已试过空闲切换。后台按平台换版的方式强制收口，不再无限等账号空闲。
+                    _advance(runtime, row, placement, dispatch, record, dispatch(row, 'kernel-read', {}), force=True)
         except (ValueError, RuntimeError, OSError, DockerException, RequestException):
             # 单个环境离线或正在维护时保留记录，下一轮按实际归属重读。
             continue

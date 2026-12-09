@@ -372,15 +372,25 @@ pub struct AgySubmission {
     /// 发送器与 V2 内核均支持时冻结的账号自动压缩阈值；省略时沿用原厂默认，旧发送器不会收到该字段。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_override: Option<String>,
+    /// 热续轮交给本机刷新端点的当前代次快照；只在发送器声明受管刷新时发送，旧发送器不会收到该字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_relay: Option<AgyAccessSnapshot>,
 }
 
 impl AgySubmission {
     /// 核对调用方、模型和同账号快照。@param now 当前UTC毫秒。@return 业务信封校验结果。
     pub fn validate(&self, now: u64) -> Result<(), AppError> {
         self.credential_snapshot.validate(now)?;
+        if let Some(relay) = &self.credential_relay {
+            relay.validate(now)?;
+        }
         self.system_prompt_policy.validate()?;
         if self.api_token_id < 1
             || self.request.account_id != self.credential_snapshot.account_id
+            || self
+                .credential_relay
+                .as_ref()
+                .is_some_and(|relay| relay.account_id != self.credential_snapshot.account_id)
             || !self.native_model.is_valid()
             || !["gemini-", "claude-", "gpt-"]
                 .iter()
@@ -460,6 +470,43 @@ mod tests {
         for invalid in ["", "800k", "120%"] {
             submission.auto_compact_override = Some(invalid.into());
             assert!(submission.validate(now).is_err(), "{invalid}");
+        }
+    }
+
+    /// 热续轮的新代次快照缺省时不进入信封，携带时必须属于同一账号且未过期。
+    #[test]
+    fn agy_credential_relay_is_optional_and_bound_to_the_account() {
+        let now = 1_000;
+        let snapshot = json!({"account_id": 7, "credential_generation": 2,
+            "access_token": "relay", "expires_at": 9_000, "email": "agy@example.invalid"});
+        let mut submission: AgySubmission = serde_json::from_value(json!({
+            "request": {"account_id": 7, "environment_id": "synthetic", "generation": 1,
+                "request_id": "00000000-0000-0000-0000-000000000001", "deadline_unix_ms": 9_000,
+                "method": "POST", "target_url": "https://example.invalid", "headers": [],
+                "preserve_header_casing": false},
+            "api_token_id": 3,
+            "credential_snapshot": {"account_id": 7, "credential_generation": 1,
+                "access_token": "synthetic", "expires_at": 9_000, "email": "agy@example.invalid"},
+            "model": "gemini-3-flash", "native_model": "MODEL_GEMINI_3_FLASH", "body": {}
+        }))
+        .unwrap();
+        assert!(
+            serde_json::to_value(&submission)
+                .unwrap()
+                .get("credential_relay")
+                .is_none()
+        );
+        submission.credential_relay = Some(serde_json::from_value(snapshot.clone()).unwrap());
+        submission.validate(now).unwrap();
+        assert_eq!(
+            serde_json::to_value(&submission).unwrap()["credential_relay"],
+            snapshot
+        );
+        for (field, value) in [("account_id", json!(8)), ("expires_at", json!(now))] {
+            let mut invalid = snapshot.clone();
+            invalid[field] = value;
+            submission.credential_relay = Some(serde_json::from_value(invalid).unwrap());
+            assert!(submission.validate(now).is_err(), "{field}");
         }
     }
 

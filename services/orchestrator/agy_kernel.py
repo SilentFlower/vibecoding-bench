@@ -36,6 +36,9 @@ REQUIRED_MODULES = ('__init__.py', 'kernel.py', 'supervisor.py', 'storage.py')
 EXECUTABLES = ('observer-c', 'relocation_reclaim.so')
 EXECUTABLE_PATHS = tuple('resources/' + name for name in EXECUTABLES)
 MAX_BUNDLE_BYTES = 64 * 1024 ** 2
+# 强制切换先给在途请求的收尾时间，再给中断后的连接回收时间。
+FORCE_DRAIN_SECONDS = 30
+FORCE_SETTLE_SECONDS = 60
 NATIVE_SOURCES = {SOURCE_SHA: ('1.5.9', SOURCE_BYTES, BINARY),
                   CANDIDATE_SHA256: (CANDIDATE_VERSION, CANDIDATE_BYTES, CANDIDATE_BINARY)}
 TUI_MODULES = ('__init__.py', 'adapter.py', 'interactive.py', 'storage.py', 'tui_catalog.py', 'tui_supervisor.py')
@@ -525,6 +528,56 @@ def switch_lease(runtime, row: dict, owner: str, apply: Callable[[dict], dict], 
             runtime.gateway._request('POST', path, {'operation': 'release', **control})
 
 
+def force_switch_lease(runtime, row: dict, owner: str, interrupt: Callable[[], None],
+                       apply: Callable[[dict], dict]) -> dict:
+    """挡住新请求并限时等待在途请求，超时后中断原发送器再提交切换。
+    @param runtime 中央运行时。@param row 环境归属。@param owner 本操作。@param interrupt 中断原发送器的节点操作。
+    @param apply 受保护的写入，返回 `busy` 表示原发送器仍持有工作。@return 实际结果。
+    """
+    path = f"/admin/runtime/accounts/{row['gateway_account_id']}/lease"
+    recover_switch_lease(runtime, row, owner)
+    lease = runtime.gateway._request('POST', path, {'operation': 'prepare', 'owner': owner})
+    proof = lease.get('lease')
+    if not isinstance(proof, dict) or proof.get('owner') != owner or not proof.get('generation'):
+        raise ValueError('当前环境维护许可未就绪')
+    control = {'owner': owner, 'generation': proof['generation']}
+    release = True
+
+    def drained(limit: int) -> bool:
+        nonlocal lease
+        until = time.monotonic() + limit
+        while lease.get('active') and time.monotonic() < until:
+            time.sleep(1)
+            lease = runtime.gateway._request('POST', path, {'operation': 'heartbeat', **control})
+        return not lease.get('active')
+
+    try:
+        # 排他许可期间新请求在网关排队，切换后按新内核执行，这里只等已经接纳的请求。
+        interrupted = not drained(FORCE_DRAIN_SECONDS)
+        if interrupted:
+            interrupt()
+            if not drained(FORCE_SETTLE_SECONDS):
+                raise KernelBusy('当前环境的在途请求未能收口')
+        claimed = runtime.gateway._request('POST', path, {'operation': 'claim', **control}).get('lease')
+        if not isinstance(claimed, dict) or claimed.get('phase') != 'claimed' or any(claimed.get(key) != value for key, value in control.items()):
+            raise ValueError('当前环境维护许可未取得')
+        try:
+            result = apply(claimed)
+            if result.get('busy') and not interrupted:
+                # 网关已无在途请求，原发送器仍持有工具等待。仍在排他许可内中断，续期后再提交一次。
+                interrupt()
+                claimed = runtime.gateway._request('POST', path, {'operation': 'heartbeat', **control}).get('lease')
+                result = apply(claimed)
+            return result
+        except (ConnectionError, TimeoutError, RuntimeError):
+            # 节点回执不明时保留排他许可，到期前不让迟到的写入与新请求交错。
+            release = False
+            raise
+    finally:
+        if release:
+            runtime.gateway._request('POST', path, {'operation': 'release', **control})
+
+
 def activate(runtime, row: dict, change: dict, running_sender, *, lease: dict | None = None,
              startup: bool = False) -> dict:
     """在环境锁和网关排空许可内热切换。@param runtime 运行时。@param row 最新环境记录。@param change 冻结选择。@param running_sender 当前发送器或空。@param lease 中央已认领许可。@param startup 允许在首次创建前保存。@return 更新后的选择。"""
@@ -593,6 +646,24 @@ def kernel_control(runtime, row: dict, action: str, body: dict) -> dict:
 
     if action == 'kernel-read':
         return catalog(runtime, row)
+    if action == 'kernel-interrupt':
+        sender = role_container(runtime, row, 'sender') if row.get('sender_container_id') else None
+        if sender is not None:
+            sender.reload()
+            if sender.status == 'running':
+                # 只在中央持有网关排他许可时调用，新请求已在网关排队，重启只中断已接纳的请求。
+                sender.restart(timeout=10)
+                # 随后的切换要读取新发送器的活动，等它能回报后再交还。
+                until = time.monotonic() + 30
+                while True:
+                    try:
+                        runtime._sender_active(row)
+                        break
+                    except OSError:
+                        if time.monotonic() >= until:
+                            raise
+                        time.sleep(.2)
+        return {}
     if action == 'kernel-set':
         sender = role_container(runtime, row, 'sender') if row.get('sender_container_id') else None
         if sender is not None:
