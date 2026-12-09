@@ -1734,6 +1734,7 @@ mod tests {
     /// connect_sqlite 启用内存临时区，大批量 v27 迁移及回滚后二次升级回填不漏行。
     #[tokio::test]
     async fn sqlite_connection_uses_memory_temp_store_for_bulk_v27_backfill() {
+        sqlx::any::install_default_drivers();
         let dir = std::env::temp_dir().join(format!("gw-v27-temp-store-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_file = dir.join("gateway.sqlite");
