@@ -608,6 +608,10 @@ pub struct SystemPromptDiagnostic {
     pub progress_prompt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress_prompt_applied: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagent_prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagent_prompt_applied: Option<String>,
 }
 
 /// 原生工具最近观测及跨HTTP前驱；与HTTP完成状态独立。

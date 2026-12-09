@@ -58,19 +58,9 @@ impl RequestSession {
             .or_else(|| header_id(headers, SESSION_HEADER));
         if let Some(id) = explicit {
             let key = explicit_key(GEMINI_EXPLICIT_DOMAIN, token_id, &id);
-            let key = if let Some(agent) = header_id(headers, "x-claude-code-agent-id") {
-                // 公开会话只用于展示。派发和工具回填使用令牌隔离后的子代理键。
-                let mut hash = Sha256::new();
-                hash.update(b"cc2api:v3:agy:agent\0");
-                hash.update(key.as_bytes());
-                hash.update(agent.as_bytes());
-                hex::encode(hash.finalize())
-            } else {
-                key
-            };
-            return Self::explicit(id, Some(key));
+            return Self::explicit(id, Some(agy_agent_key(key, headers)));
         }
-        Self::from_content((|| {
+        let key = (|| {
             let first = first_user_content(body.get("messages")?, "content", false)?;
             content_key(
                 GEMINI_CONTENT_DOMAIN,
@@ -79,7 +69,8 @@ impl RequestSession {
                 [body.get("tools"), body.get("system"), Some(first)],
                 true,
             )
-        })())
+        })();
+        Self::from_content(key.map(|key| agy_agent_key(key, headers)))
     }
 
     /// 按既有会话及历史摘要派生 AGY 执行键。@param summary 压缩后首条摘要。
@@ -120,7 +111,7 @@ impl RequestSession {
     pub(super) fn gemini(token_id: i64, headers: &HeaderMap, model: &str, body: &Value) -> Self {
         if let Some(id) = header_id(headers, SESSION_HEADER) {
             let key = explicit_key(GEMINI_EXPLICIT_DOMAIN, token_id, &id);
-            return Self::explicit(id, Some(key));
+            return Self::explicit(id, Some(agy_agent_key(key, headers)));
         }
 
         Self::from_content(
@@ -138,7 +129,8 @@ impl RequestSession {
                         ],
                         false,
                     )
-                }),
+                })
+                .map(|key| agy_agent_key(key, headers)),
         )
     }
 
@@ -188,6 +180,18 @@ fn explicit_key(domain: &[u8], token_id: i64, id: &str) -> String {
     hash.update(domain);
     hash.update(token_id.to_be_bytes());
     hash.update(id.as_bytes());
+    hex::encode(hash.finalize())
+}
+
+fn agy_agent_key(key: String, headers: &HeaderMap) -> String {
+    let Some(agent) = header_id(headers, "x-claude-code-agent-id") else {
+        return key;
+    };
+    // 子代理使用自己的工具和提示检查点，显式会话的公开 ID 仍用于展示。
+    let mut hash = Sha256::new();
+    hash.update(b"cc2api:v3:agy:agent\0");
+    hash.update(key.as_bytes());
+    hash.update(agent.as_bytes());
     hex::encode(hash.finalize())
 }
 
@@ -350,6 +354,16 @@ mod tests {
             RequestSession::agy_messages(1, &headers, &body).key(),
             main.key()
         );
+
+        headers.clear();
+        let main = RequestSession::agy_messages(1, &headers, &body);
+        let gemini = json!({"contents":[{"parts":[{"text":"合成请求"}]}]});
+        let main_gemini = RequestSession::gemini(1, &headers, "gemini-4-neon-xhigh", &gemini);
+        headers.insert("x-claude-code-agent-id", "child-a".parse().unwrap());
+        let child = RequestSession::agy_messages(1, &headers, &body);
+        let child_gemini = RequestSession::gemini(1, &headers, "gemini-4-neon-xhigh", &gemini);
+        assert_ne!(child.derived(), main.derived());
+        assert_ne!(child_gemini.derived(), main_gemini.derived());
     }
 
     #[test]

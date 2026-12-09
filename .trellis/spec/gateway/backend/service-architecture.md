@@ -2268,7 +2268,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 
 ### 1. Scope / Trigger
 
-- 修改 AGY 账号的 Messages 或 Gemini 系统提示词位置、进度提示、同形体组合、私有策略或相应采集来源时适用。独立系统段沿[同形体合同](../../orchestrator/backend/account-runtime-v3.md#scenario-agy账号系统文本同形体策略)。
+- 修改 AGY 账号的 Messages 或 Gemini 系统提示词位置、进度提示、子代理提示、同形体组合、私有策略或相应采集来源时适用。独立系统段沿[同形体合同](../../orchestrator/backend/account-runtime-v3.md#scenario-agy账号系统文本同形体策略)。
 
 ### 2. Signatures
 
@@ -2277,12 +2277,15 @@ transport.submit(prepared, body, ttfb_timeout).await
 - AGY 1.5.20 在省略客户端指令或选择 `ignore` 时使用原生 CLI 的默认提示段，按本次运行填充环境信息。工具声明沿用调用方工具；同形体设置只处理调用方提交的系统文本。
 - `AgySubmission.system_prompt_policy` 的 `schema_version=1` 增加可选 `user_reminder_index`，为 `contents` 的非负下标。启用同形体仍由 `enabled` 表示。原生回执沿现有字段，用户提醒落点使用 `source="cortex_user_reminder"`。
 - 私有绑定中的 `agy_progress_prompt_protocol=1` 表示发送镜像及已选内核支持可选字段 `system_prompt_policy.progress_prompt`。回执以 `progress_prompt` 记录请求选择，以 `progress_prompt_applied` 记录实际位置。两个字段使用相同枚举。
+- 账号的 `agy_subagent_prompt` 复用 `off`、`system`、`user_reminder`。私有绑定声明 `agy_subagent_prompt_protocol=1` 时，发送信封携带 `system_prompt_policy.subagent_prompt`，回执携带 `subagent_prompt` 和 `subagent_prompt_applied`。旧绑定省略该扩展。
 
 ### 3. Contracts
 
 - 账号管理页提供一个客户端系统提示词选择，默认独立系统段。同形体、GIF 和安全选项独立保存。网关按实际选中的 AGY 账号冻结设置。`POST /v1/messages` 和 Gemini 的 `generateContent`、`streamGenerateContent` 共用 `system_reminder_target`。非空系统文本选择首条有内容且无 `functionResponse` 的用户消息。Gemini 的默认用户角色只在私有发送副本的目标消息上补齐。策略索引由网关产生。
 - 原生入口以换行合并系统文本，先执行现有 `transform_system`，再按可选索引追加一个 `<system-reminder>` 文本块。客户端系统词移入提醒后，基础系统段使用 `REMINDER_CONTEXT`。私有策略省略进度字段时，该动作沿用带进度指令的 `REMINDER_SYSTEM_INSTRUCTION`。字符映射只处理原系统文本。标签、固定英文指令和已有消息逐字保留。
 - `system` 将固定进度指令追加到自定义系统段。`user_reminder` 复用已有提醒位置，或选择首条含正文或媒体且无工具结果的用户消息。已有提醒合并成一个文本块。采用原生默认系统段时可以选择用户提醒。
+- 子代理指令与 Claude 账号使用同一文案。子代理和进度提示落点可以分别选择。两者落在同一位置时按进度、子代理的顺序以两个换行连接。客户端系统词选择用户提醒时作为同一提醒块的首段。原生默认系统词模式下，提示选在用户提醒才会应用。
+- 子代理提示只作用于主对话。标题、建议、预热、压缩、额度探测和有有效 `x-claude-code-agent-id` 的子代理请求发送 `off`。已识别的额度探测按会话和模型派生独立键并标记为 `QuotaProbe`。V2 续问和工具回填沿用会话冻结的实际位置。
 - SQLite 迁移 `gateway.agy-progress-prompt.23` 和 PostgreSQL 初始化增加同一枚举列。原 AGY 账号启用旧提醒且未开启忽略覆盖时迁移为 `system`，其余默认 `off`。重跑按已存在的列保留保存值。
 - V1、V2 的忽略策略适用于 Messages 和 Gemini。网关保留用于识别工具回执的原历史，实际发送副本移除 `systemInstruction` 及转换时合入对话的系统角色文本。V2 发送器从受信私有头 `x-v3-agy-native-defaults: 1` 恢复忽略标记。同形体关闭时仍保留版本 `1` 的策略信封，供监督器回报 `cortex_native_default`。忽略动作要求客户端系统文本及替换计数都为零，网关兼容旧适配器的空 `cortex_custom_system` 回执。
 - `REMINDER_SYSTEM_INSTRUCTION` 为 `Use the provided context to answer the user's request. When working on multi-step tasks or calling tools, briefly share your progress and explain what you are doing and why. For strict-format requests such as JSON-only output, or auxiliary tasks such as compaction, summaries, titles, and classification, return only the requested output.`
@@ -2318,6 +2321,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 - `gemini_reminder_targets_content_and_normalizes_only_the_wire_copy` 验证默认角色、内容选择、工具混排及发送副本。隔离回环经固定 V1 和 V2 核对 Gemini 普通及流式出站，验收提醒恰好一次、同形体只处理系统词、V2 旧 SID 冷热续接每次只投递一次，以及原工具策略和回填重读。
 - 固定 V2 的隔离回环覆盖两个入口的普通及流式请求和同形体两种状态。`ignore` 时核对模型实收的原厂默认系统段、未进入实收正文的客户端系统词和零长度回执。工具等待期间修改账号设置后，原回填沿已冻结的策略交付一次。
 - `agy_progress_prompt_migration_keeps_legacy_reminders` 核对旧模式迁移与重跑。账号页和固定候选回环核对开关独立保存、两个实际落点、原生默认系统词、辅助请求及修改配置后的原 ID 回填。
+- `agy_subagent_prompt_only_reaches_supported_main_turns` 核对能力降级及主轮过滤。`test_agy_artifact` 覆盖双内核的提示组合、单一提醒块和 V2 续轮冻结。
 
 ## Scenario: AGY 账号自动压缩阈值
 

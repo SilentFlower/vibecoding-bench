@@ -216,6 +216,70 @@ assert receipt['source'] == 'cortex_user_reminder' and receipt['replaced_codepoi
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
             check=True)
 
+    def test_candidate_subagent_prompt_combines_with_existing_prompts(self) -> None:
+        """分别核对 V1 和 V2 的附加提示落点、原生默认与合并回执。@return 无。"""
+        orchestrator = artifact.REPO / 'services/orchestrator'
+        account = artifact.REPO / 'services/gateway/src/model/account.rs'
+        instruction = account.read_text().split('const CLAUDE_SUBAGENT_INSTRUCTION:', 1)[1].split('"', 2)[1]
+        program = r"""
+import copy
+import sys
+from itertools import product
+from pathlib import Path
+
+sys.path[:0] = sys.argv[1:3]
+from agy_runtime import system_prompt
+from agy_runtime.progress_prompt import PROGRESS_INSTRUCTION, REMINDER_CONTEXT
+from agy_runtime.subagent_prompt import SUBAGENT_INSTRUCTION
+
+assert SUBAGENT_INSTRUCTION == sys.argv[3]
+system_prompt.RULE_FILE = Path(sys.argv[2]) / 'agy_runtime/resources/system-prompt-homoglyph-v1.json'
+contents = [{'role': 'user', 'parts': [{'functionResponse': {'name': 'Read'}}, {'text': '工具混排'}]},
+            {'role': 'user', 'parts': [{'text': '继续处理'}]}]
+original = copy.deepcopy(contents)
+system = '客户端规则'
+base = system_prompt.default_policy()
+positions = ('system', 'user_reminder')
+for progress, subagent in product(('off', *positions), positions):
+    policy = {**base, 'progress_prompt': progress, 'subagent_prompt': subagent}
+    submitted, projected, report, index = system_prompt.prepare_system(system, contents, policy)
+    by_position = {position: [text for mode, text in ((progress, PROGRESS_INSTRUCTION),
+        (subagent, SUBAGENT_INSTRUCTION)) if mode == position] for position in positions}
+    assert submitted == '\n\n'.join([system, *by_position['system']])
+    assert report['progress_prompt_applied'] == progress and report['subagent_prompt_applied'] == subagent
+    assert report['subagent_prompt'] == subagent
+    reminders = by_position['user_reminder']
+    if reminders:
+        assert index == 1 and projected[0] == contents[0]
+        assert projected[1]['parts'] == [*contents[1]['parts'],
+            {'text': '<system-reminder>\n' + '\n\n'.join(reminders) + '\n</system-reminder>'}]
+    else:
+        assert index is None and projected == contents
+
+for subagent in positions:
+    submitted, projected, report, index = system_prompt.prepare_system('', contents, {**base, 'subagent_prompt': subagent})
+    assert submitted == ''
+    assert (report['subagent_prompt_applied'], index) == (('off', None) if subagent == 'system' else ('user_reminder', 1))
+    if index is not None:
+        assert projected[index]['parts'][-1]['text'] == f'<system-reminder>\n{SUBAGENT_INSTRUCTION}\n</system-reminder>'
+
+policy = {**base, 'progress_prompt': 'user_reminder', 'subagent_prompt': 'user_reminder', 'user_reminder_index': 1}
+submitted, projected, report, index = system_prompt.prepare_system(system, contents, policy)
+assert submitted == REMINDER_CONTEXT and index == 1 and report['source'] == 'cortex_user_reminder'
+assert projected[1]['parts'][-1]['text'] == '\n'.join(('<system-reminder>',
+    '\n\n'.join((system, PROGRESS_INSTRUCTION, SUBAGENT_INSTRUCTION)), '</system-reminder>'))
+submitted, _, report, index = system_prompt.prepare_system(system, contents, {**policy, 'subagent_prompt': 'system'})
+assert submitted == REMINDER_CONTEXT + '\n\n' + SUBAGENT_INSTRUCTION
+_, _, report, index = system_prompt.prepare_system('', contents[:1], {**base, 'subagent_prompt': 'user_reminder'})
+assert report['subagent_prompt_applied'] == 'off' and index is None
+assert contents == original
+"""
+        for candidate in ('native', 'tui'):
+            with self.subTest(candidate=candidate):
+                root = artifact.REPO / f'agy-candidates/{candidate}-1.5.20/services/orchestrator'
+                subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(root),
+                                str(orchestrator), instruction], check=True)
+
     def test_tui_live_tool_defaults_require_original_receipt(self) -> None:
         """核对实时阻塞回填的显式默认值、重复回执和拒绝后的可恢复性。@return 无。"""
         orchestrator = artifact.REPO / 'services/orchestrator'
@@ -1750,6 +1814,7 @@ from agy_runtime import system_prompt
 from agy_runtime import tui_supervisor as supervisor
 from agy_runtime.contract import InputError
 from agy_runtime.progress_prompt import PROGRESS_INSTRUCTION
+from agy_runtime.subagent_prompt import SUBAGENT_INSTRUCTION
 from runtime_files import atomic_json
 
 system_prompt.RULE_FILE = Path(sys.argv[2]) / 'agy_runtime/resources/system-prompt-homoglyph-v1.json'
@@ -2053,8 +2118,12 @@ with tempfile.TemporaryDirectory() as folder:
             assert actors[-1].closed
 
             tool_waiting.clear()
-            first = submit(8, [row('回填超时')], session='c' * 64, tools=tools)
+            original_policy = {**system_prompt.default_policy(), 'subagent_prompt': 'system'}
+            changed_policy = {**original_policy, 'subagent_prompt': 'user_reminder'}
+            system_fields = {'system': '本会话规则', 'system_prompt_policy': original_policy}
+            first = submit(8, [row('回填超时')], session='c' * 64, tools=tools, **system_fields)
             assert tool_waiting.wait(3)
+            assert actors[-1].system == '本会话规则\n\n' + SUBAGENT_INSTRUCTION
             call = {'name': 'Agent', 'id': 'native-call', 'args': {'prompt': '合成派工'}}
             result = {'id': 'native-call', 'name': 'Agent', 'response': {'content': '合成工具结果'}}
             history = [row('回填超时'), {'role': 'model', 'parts': [{'text': '合成回复'}, {'functionCall': call}]},
@@ -2062,7 +2131,8 @@ with tempfile.TemporaryDirectory() as folder:
             owner.finish_tools({'request_id': str(UUID(int=20)), 'previous_request_id': first,
                 'api_token_id': 3, 'body': {'contents': history}}, Event())
             handoff = {'previous_tool_attempt': first, 'previous_tool_revision': owner.revision}
-            timed_out = submit(9, history, session='c' * 64, tools=tools, **handoff)
+            timed_out = submit(9, history, session='c' * 64, tools=tools, system='本会话规则',
+                               system_prompt_policy=changed_policy, **handoff)
             continuation = settle(timed_out)[-1]
             assert continuation['status'] == 'cancelled'
             assert set(continuation['tui_diagnostic']) == {'native_model_step_ms', 'auto_compact_override'}
@@ -2078,8 +2148,9 @@ with tempfile.TemporaryDirectory() as folder:
                 raise AssertionError('已退出原轮被再次认领')
             changed = [{**result, 'response': {'content': '被替换的工具结果'}}]
             wrong = [*history[:-1], {'parts': [{'functionResponse': changed[0]}]}, row('继续')]
-            assert settle(submit(11, wrong, session='c' * 64))[-1]['code'] == 'agy_tui_history_mismatch'
-            flags = {'session': 'c' * 64, 'tui_tool_followup': True, 'messages_history': True}
+            assert settle(submit(11, wrong, session='c' * 64, **system_fields))[-1]['code'] == 'agy_tui_history_mismatch'
+            flags = {'session': 'c' * 64, 'tui_tool_followup': True, 'messages_history': True,
+                     'system': '本会话规则', 'system_prompt_policy': changed_policy}
             for n, contents, overrides in ((32, wrong, {}), (33, [*history, row('继续')], {'session': '0' * 64})):
                 try:
                     submit(n, contents, **{**flags, **overrides})
@@ -2094,10 +2165,12 @@ with tempfile.TemporaryDirectory() as folder:
 
             owner.config['max_workers'] = 2
             initial = [row('早期主问题'), row('早期主回复', 'model'), row('已有主问题')]
-            assert settle(submit(13, initial, session='d' * 64, messages_history=True))[-1]['status'] == 'completed'
+            assert settle(submit(13, initial, session='d' * 64, messages_history=True,
+                                 **system_fields))[-1]['status'] == 'completed'
             main_scope, main = next(reversed(owner.idle.items()))
             state = owner.sessions / main_scope / 'session.json'
             checkpoint = state.read_bytes()
+            assert json.loads(checkpoint)['effective_subagent_prompt'] == 'system'
             public = [*initial, row('合成回复', 'model')]
             auxiliary = ('The user stepped away and is coming back. Recap in under 40 words, 1-2 plain sentences, '
                          'no markdown. Lead with the overall goal and current task, then the one next action. '
@@ -2126,12 +2199,17 @@ with tempfile.TemporaryDirectory() as folder:
                 assert settle(proposed)[-1]['status'] == 'completed'
                 assert state.read_bytes() == checkpoint and actors[-1].closed and actors[-1].home != main.actor.home
                 resumed = submit(17, [*public, row('[SUGGESTION MODE: 用户自己的问题]')], session='d' * 64,
-                                 messages_history=True)
-                assert settle(resumed)[-1]['status'] == 'completed'
+                                 messages_history=True, system='本会话规则', system_prompt_policy=changed_policy)
+                replays = settle(resumed)
+                assert replays[-1]['status'] == 'completed'
                 assert state.read_bytes() != checkpoint
+                report, = [item['event']['system_prompt_policy'] for item in replays
+                           if 'system_prompt_policy' in item.get('event', {})]
+                assert (report['subagent_prompt'], report['subagent_prompt_applied']) == ('user_reminder', 'system')
+                assert json.loads(state.read_bytes())['effective_subagent_prompt'] == 'system'
             assert owner.idle[main_scope].actor is main.actor
 
-            title_policy = {**system_prompt.default_policy(), 'progress_prompt': 'system'}
+            title_policy = {**system_prompt.default_policy(), 'progress_prompt': 'system', 'subagent_prompt': 'system'}
             legacy_titles = (
                 ('Please write a 5-10 word title for the following conversation: 合成记录', '普通系统提示'),
                 ('合成主题', 'Analyze if this message indicates a new conversation topic. If it does, extract a 2-3 word title.'),
@@ -2144,7 +2222,11 @@ with tempfile.TemporaryDirectory() as folder:
             plain = submit(62, [row(legacy_titles[0][0])], session='5' * 64, messages_history=True,
                            system=legacy_titles[0][1], system_prompt_policy=title_policy)
             assert settle(plain)[-1]['status'] == 'completed'
-            assert PROGRESS_INSTRUCTION in actors[-1].system
+            assert actors[-1].system == '\n\n'.join((legacy_titles[0][1], PROGRESS_INSTRUCTION, SUBAGENT_INSTRUCTION))
+            fresh = submit(630, [row('开启新会话')], session=None, system='本会话规则',
+                           system_prompt_policy=changed_policy)
+            assert settle(fresh)[-1]['status'] == 'completed'
+            assert SUBAGENT_INSTRUCTION in prompts[-1][0] and SUBAGENT_INSTRUCTION not in actors[-1].system
 
             owner.config['max_workers'] = 1
             # 清空此前的空闲进程，让这一段只占用一个物理位。
@@ -2897,8 +2979,10 @@ else:
             self.assertEqual(artifact.REGISTRATION_SHA256, hashlib.sha256(target.read_bytes()).hexdigest())
             with tarfile.open(target, 'r:gz') as archive:
                 files = {item.name for item in archive.getmembers() if item.isfile()}
-            self.assertEqual(81, len(files))
+            self.assertEqual(83, len(files))
             self.assertIn(f'{artifact.REGISTRATION_KERNELS[1]}/agy_runtime/token_relay.py', files)
+            for identifier in artifact.REGISTRATION_KERNELS:
+                self.assertIn(f'{identifier}/agy_runtime/subagent_prompt.py', files)
             self.assertIn(f'{artifact.REGISTRATION_KERNELS[1]}/agy_runtime/tui_native_history.py', files)
             self.assertIn(f'{artifact.REGISTRATION_KERNELS[1]}/agy_runtime/tui_stream.py', files)
             self.assertIn(f'{artifact.REGISTRATION_KERNELS[1]}/agy_runtime/auto_compact.py', files)

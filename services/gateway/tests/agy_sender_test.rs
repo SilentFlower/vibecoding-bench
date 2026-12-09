@@ -4,8 +4,9 @@ use std::path::PathBuf;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use claude_code_gateway::model::account::AccountPromptPlacement;
 use claude_code_gateway::service::agy_contract::{
-    AGY_SOURCE_SHA256, AgyAccessSnapshot, AgySenderConfig, AgySubmission,
+    AGY_SOURCE_SHA256, AGY_SYSTEM_PROMPT_RULE, AgyAccessSnapshot, AgySenderConfig, AgySubmission,
 };
 use claude_code_gateway::service::runtime_transport::sender_router;
 use serde_json::{Value, json};
@@ -241,7 +242,7 @@ fn runtime_snapshot_never_accepts_refresh_tokens() {
 #[tokio::test]
 async fn system_prompt_extension_defaults_off_and_rejects_unknown_rules() {
     let (path, root, original) = fixture();
-    let submission: AgySubmission = serde_json::from_value(original.clone()).unwrap();
+    let mut submission: AgySubmission = serde_json::from_value(original.clone()).unwrap();
     assert!(!submission.system_prompt_policy.enabled);
     assert!(
         serde_json::to_value(&submission)
@@ -249,6 +250,17 @@ async fn system_prompt_extension_defaults_off_and_rejects_unknown_rules() {
             .get("system_prompt_policy")
             .is_none()
     );
+    submission.system_prompt_policy.subagent_prompt = Some(AccountPromptPlacement::UserReminder);
+    assert_eq!(
+        serde_json::to_value(&submission).unwrap()["system_prompt_policy"],
+        json!({"schema_version":1,"enabled":false,"rule_version":AGY_SYSTEM_PROMPT_RULE,"subagent_prompt":"user_reminder"})
+    );
+    let mut report = json!({"schema_version":1,"enabled":false,"rule_version":AGY_SYSTEM_PROMPT_RULE,
+        "source":"cortex_custom_system","changed":false,"replaced_codepoints":0,"system_codepoints":0,
+        "rule_sha256":"a".repeat(64),"subagent_prompt":"user_reminder","subagent_prompt_applied":"off"});
+    assert!(submission.system_prompt_policy.matches_report(&report));
+    report["subagent_prompt_applied"] = json!("unknown");
+    assert!(!submission.system_prompt_policy.matches_report(&report));
     let mut invalid = original;
     invalid["system_prompt_policy"] =
         json!({"schema_version":1,"enabled":true,"rule_version":"unknown"});

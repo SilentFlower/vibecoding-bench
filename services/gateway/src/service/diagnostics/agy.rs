@@ -79,6 +79,8 @@ impl AgyAttemptTrace {
                     system_codepoints: None,
                     progress_prompt: policy.progress_prompt.map(|mode| mode.as_str().to_owned()),
                     progress_prompt_applied: None,
+                    subagent_prompt: policy.subagent_prompt.map(|mode| mode.as_str().to_owned()),
+                    subagent_prompt_applied: None,
                 }),
                 response_headers_source: Some("agy_account_sender".into()),
                 ..Default::default()
@@ -582,6 +584,15 @@ impl AgyAttemptTrace {
                     .map(|mode| mode.as_str().to_owned()),
                 progress_prompt_applied: self.policy.progress_prompt.and_then(|_| {
                     report["progress_prompt_applied"]
+                        .as_str()
+                        .map(str::to_owned)
+                }),
+                subagent_prompt: self
+                    .policy
+                    .subagent_prompt
+                    .map(|mode| mode.as_str().to_owned()),
+                subagent_prompt_applied: self.policy.subagent_prompt.and_then(|_| {
+                    report["subagent_prompt_applied"]
                         .as_str()
                         .map(str::to_owned)
                 }),

@@ -5,7 +5,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from .contract import InputError
-from .progress_prompt import PROGRESS_MODES, REMINDER_SYSTEM_INSTRUCTION, project_progress
+from .progress_prompt import PROGRESS_MODES, REMINDER_SYSTEM_INSTRUCTION, project_prompts
 
 RULE_VERSION = 'new-api-homoglyph-v1'
 POLICY_SOURCE = 'cortex_custom_system'
@@ -20,14 +20,14 @@ def default_policy() -> dict:
 def decode_policy(value) -> dict:
     """严格校验受信策略快照。@param value 私有策略对象。@return 独立快照。"""
     required = {'schema_version', 'enabled', 'rule_version'}
-    allowed = required | {'progress_prompt', 'user_reminder_index'}
+    allowed = required | {'progress_prompt', 'subagent_prompt', 'user_reminder_index'}
     if not isinstance(value, dict) or not required <= value.keys() <= allowed:
         raise InputError('invalid_system_prompt_policy')
     if type(value['schema_version']) is not int or value['schema_version'] != 1 or type(value['enabled']) is not bool:
         raise InputError('invalid_system_prompt_policy')
     if value['rule_version'] != RULE_VERSION:
         raise InputError('unsupported_system_prompt_rule')
-    if 'progress_prompt' in value and value['progress_prompt'] not in PROGRESS_MODES:
+    if any(key in value and value[key] not in PROGRESS_MODES for key in ('progress_prompt', 'subagent_prompt')):
         raise InputError('invalid_system_prompt_policy')
     if 'user_reminder_index' in value:
         index = value['user_reminder_index']
@@ -70,9 +70,12 @@ def prepare_system(system: str, contents, policy: dict) -> tuple[str, list, dict
         raise InputError('invalid_gemini_contents')
     submitted, report = transform_system(system, policy)
     index = policy.get('user_reminder_index')
-    submitted, projected, reminder_index, applied = project_progress(submitted, contents, index, policy.get('progress_prompt'))
+    submitted, projected, reminder_index, progress, subagent = project_prompts(
+        submitted, contents, index, policy.get('progress_prompt'), policy.get('subagent_prompt'))
     if index is not None:
         report['source'] = USER_REMINDER_SOURCE
     if 'progress_prompt' in policy:
-        report['progress_prompt_applied'] = applied
+        report['progress_prompt_applied'] = progress
+    if 'subagent_prompt' in policy:
+        report['subagent_prompt_applied'] = subagent
     return submitted, projected, report, reminder_index

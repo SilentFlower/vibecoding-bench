@@ -261,6 +261,9 @@ pub struct Account {
     /// 账号的进度提示位置，缺省关闭。
     #[serde(default)]
     pub agy_progress_prompt: AgyProgressPrompt,
+    /// AGY 账号减少子代理调用的提示位置，缺省关闭。
+    #[serde(default)]
+    pub agy_subagent_prompt: AccountPromptPlacement,
     /// AGY V2 进程的自动压缩阈值，空串沿用原厂默认。
     #[serde(default)]
     pub agy_auto_compact_override: String,

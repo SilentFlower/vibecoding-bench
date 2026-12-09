@@ -28,6 +28,7 @@ from .image_pool import Broker, ImagePool
 from .models import valid_model_mapping
 from .process_memory import cgroup_memory, memory
 from .storage import SOURCE_SHA, Output, digest, private_dir, verify_resources
+from .subagent_prompt import SUBAGENT_PROMPT_PROTOCOL
 from .system_prompt import decode_policy, default_policy
 
 
@@ -1112,7 +1113,8 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     supervisor = Supervisor(read_private(args.config))
-    supervisor.emit('supervisor_ready', runtime_source_sha256=SOURCE_SHA)
+    supervisor.emit('supervisor_ready', runtime_source_sha256=SOURCE_SHA,
+                    agy_subagent_prompt_protocol=SUBAGENT_PROMPT_PROTOCOL)
     try:
         while True:
             line = sys.stdin.buffer.readline(SUPERVISOR_COMMAND_LIMIT + 1)

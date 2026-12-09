@@ -1852,7 +1852,9 @@ impl GatewayService {
                 MessagesAuxiliary::JsonTitle => Some(WarmupInterceptType::JsonTitle),
                 MessagesAuxiliary::TextTitle => Some(WarmupInterceptType::TextTitle),
                 MessagesAuxiliary::Suggestion => Some(WarmupInterceptType::Suggestion),
-                MessagesAuxiliary::None | MessagesAuxiliary::Compaction => None,
+                MessagesAuxiliary::None
+                | MessagesAuxiliary::Compaction
+                | MessagesAuxiliary::QuotaProbe => None,
             };
             if token.status == ApiTokenStatus::Active
                 && let Some(kind) = warmup
@@ -7371,7 +7373,7 @@ fn agy_messages_session(
     }
     if session.original().is_none()
         || runtime_transport::tui_cli_format(headers) != Some("claude_code")
-        || headers.contains_key("x-claude-code-agent-id")
+        || runtime_transport::tui_agent_header(headers).is_ok_and(|hint| hint.is_some())
         || native_session_candidate(
             headers.get_all("x-claude-code-session-id").iter(),
             |value| value.to_str().ok(),
@@ -7384,13 +7386,14 @@ fn agy_messages_session(
     if tui_tool_history::is_compaction(body) {
         return (session.without_binding(), MessagesAuxiliary::Compaction);
     }
-    let session = if is_agy_quota_probe(body) {
+    if is_agy_quota_probe(body) {
         // 额度探测以默认档位独立执行，不占用主会话，避免主窗口按其它档位接续时撞会话冲突。
         // 渠道可以删除计费标记，主窗口归属只看公开会话，不受该标记影响。
-        session.agy_quota_probe(body["model"].as_str().unwrap_or_default())
-    } else {
-        session
-    };
+        return (
+            session.agy_quota_probe(body["model"].as_str().unwrap_or_default()),
+            MessagesAuxiliary::QuotaProbe,
+        );
+    }
     let session = match tui_tool_history::compacted_summary(body) {
         Some(summary) => session.agy_compacted(summary),
         None => session,
@@ -9122,6 +9125,7 @@ mod tests {
             agy_disable_safety_filtering: false,
             agy_system_prompt_as_user_reminder: false,
             agy_progress_prompt: Default::default(),
+            agy_subagent_prompt: Default::default(),
             agy_auto_compact_override: String::new(),
             claude_subagent_prompt: Default::default(),
             ignore_client_system_prompt: false,
@@ -16931,8 +16935,8 @@ data: {"type":"message_delta","delta":{"safeguard_results":[{"type":"dangerous_t
             &headers,
             &quota,
         );
-        // 额度探测不占主会话。同会话同模型的探测共用派生作用域。
-        assert!(auxiliary == MessagesAuxiliary::None);
+        // 额度探测不占主会话，同会话同模型的探测共用派生作用域并标记为 QuotaProbe 以关闭账号提示。
+        assert!(auxiliary == MessagesAuxiliary::QuotaProbe);
         let probe_key = probe.key().unwrap().to_owned();
         assert_ne!(probe_key, original);
         assert_eq!(probe.original(), Some(id));

@@ -4,7 +4,9 @@ use serde_json::Value;
 use std::path::Path;
 
 use crate::error::AppError;
-use crate::model::account::{AgyProgressPrompt, normalize_agy_auto_compact};
+use crate::model::account::{
+    AccountPromptPlacement, AgyProgressPrompt, normalize_agy_auto_compact,
+};
 use crate::service::runtime_transport::PreparedRequest;
 
 /// 固定原版执行体身份，适配资源与业务来源分别记录。
@@ -80,6 +82,9 @@ pub struct AgySystemPromptPolicy {
     /// 账号的进度提示独立于客户端系统词的处理。缺省保留旧适配器的行为。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress_prompt: Option<AgyProgressPrompt>,
+    /// 已协商的账号子代理提示位置。旧发送器与旧内核省略此字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_prompt: Option<AccountPromptPlacement>,
 }
 
 impl Default for AgySystemPromptPolicy {
@@ -99,6 +104,7 @@ impl AgySystemPromptPolicy {
             use_native_defaults: false,
             user_reminder_index: None,
             progress_prompt: None,
+            subagent_prompt: None,
         }
     }
 
@@ -108,6 +114,7 @@ impl AgySystemPromptPolicy {
             && !self.use_native_defaults
             && self.user_reminder_index.is_none()
             && self.progress_prompt.is_none()
+            && self.subagent_prompt.is_none()
     }
 
     /// 拒绝未知规则并保持发送前失败。@return 合同校验结果。
@@ -146,6 +153,13 @@ impl AgySystemPromptPolicy {
                     && report["progress_prompt_applied"]
                         .as_str()
                         .and_then(AgyProgressPrompt::parse)
+                        .is_some()
+            })
+            && self.subagent_prompt.is_none_or(|mode| {
+                report["subagent_prompt"].as_str() == Some(mode.as_str())
+                    && report["subagent_prompt_applied"]
+                        .as_str()
+                        .and_then(AccountPromptPlacement::parse)
                         .is_some()
             })
             && report["changed"].as_bool() == Some(replaced > 0)

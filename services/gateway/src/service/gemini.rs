@@ -33,7 +33,7 @@ use uuid::Uuid;
 
 use crate::error::AppError;
 use crate::handler::router::AppState;
-use crate::model::account::{Account, AccountStatus, AgyProgressPrompt};
+use crate::model::account::{Account, AccountPromptPlacement, AccountStatus, AgyProgressPrompt};
 use crate::model::api_token::{ApiToken, ApiTokenStatus};
 use crate::model::request_diagnostics::{ExecutionLocation, RequestLogMode};
 use crate::service::account::{
@@ -119,6 +119,27 @@ pub(super) enum MessagesAuxiliary {
     JsonTitle,
     TextTitle,
     Suggestion,
+    QuotaProbe,
+}
+
+/// 确定是否向已协商的内核发送账号子代理提示。@param supported 传输能力。
+/// @param auxiliary 请求用途。@param headers 入站头。@param mode 本次会话的账号选择。
+/// @return 私有策略中的可选位置。
+fn agy_subagent_prompt(
+    supported: bool,
+    auxiliary: MessagesAuxiliary,
+    headers: &HeaderMap,
+    mode: AccountPromptPlacement,
+) -> Option<AccountPromptPlacement> {
+    supported.then(|| {
+        if auxiliary != MessagesAuxiliary::None
+            || runtime_transport::tui_agent_header(headers).is_ok_and(|hint| hint.is_some())
+        {
+            AccountPromptPlacement::Off
+        } else {
+            mode
+        }
+    })
 }
 
 struct GenerationInput {
@@ -3235,10 +3256,12 @@ async fn execute(
                 wire_body["contents"] = contents.clone();
             }
             remove_routed_thinking(&mut wire_body, has_thinking_config);
-            let system_prompt_policy = previous_turn
+            let mut system_prompt_policy = previous_turn
                 .as_ref()
                 .filter(|(_, _, revision, policy)| {
-                    revision.is_some() || policy.progress_prompt.is_some()
+                    revision.is_some()
+                        || policy.progress_prompt.is_some()
+                        || policy.subagent_prompt.is_some()
                 })
                 .map(|(_, _, _, policy)| policy.clone())
                 .unwrap_or_else(|| {
@@ -3258,6 +3281,14 @@ async fn execute(
                     }
                     policy
                 });
+            system_prompt_policy.subagent_prompt = agy_subagent_prompt(
+                transport.supports_agy_subagent_prompt(),
+                auxiliary,
+                &headers,
+                system_prompt_policy
+                    .subagent_prompt
+                    .unwrap_or(current.agy_subagent_prompt),
+            );
             let wire_body = agy_model_body(wire_body, &system_prompt_policy, &system_context)?;
             Some(PreparedGenerationPrompt {
                 wire_body,
@@ -7209,6 +7240,62 @@ fn agy_model_body(
         target.entry("role").or_insert_with(|| json!("user"));
     }
     Ok(wire_body)
+}
+
+#[cfg(test)]
+#[test]
+fn agy_subagent_prompt_only_reaches_supported_main_turns() {
+    use axum::http::HeaderValue;
+
+    let mut headers = HeaderMap::new();
+    for mode in [
+        AccountPromptPlacement::System,
+        AccountPromptPlacement::UserReminder,
+    ] {
+        assert_eq!(
+            agy_subagent_prompt(false, MessagesAuxiliary::None, &headers, mode),
+            None
+        );
+        assert_eq!(
+            agy_subagent_prompt(true, MessagesAuxiliary::None, &headers, mode),
+            Some(mode)
+        );
+        for auxiliary in [
+            MessagesAuxiliary::TextTitle,
+            MessagesAuxiliary::JsonTitle,
+            MessagesAuxiliary::Suggestion,
+            MessagesAuxiliary::Compaction,
+            MessagesAuxiliary::QuotaProbe,
+        ] {
+            assert_eq!(
+                agy_subagent_prompt(true, auxiliary, &headers, mode),
+                Some(AccountPromptPlacement::Off)
+            );
+        }
+    }
+    headers.insert(
+        "x-claude-code-agent-id",
+        HeaderValue::from_static("synthetic-child"),
+    );
+    assert_eq!(
+        agy_subagent_prompt(
+            true,
+            MessagesAuxiliary::None,
+            &headers,
+            AccountPromptPlacement::System
+        ),
+        Some(AccountPromptPlacement::Off)
+    );
+    headers.insert("x-claude-code-agent-id", HeaderValue::from_static(""));
+    assert_eq!(
+        agy_subagent_prompt(
+            true,
+            MessagesAuxiliary::None,
+            &headers,
+            AccountPromptPlacement::System
+        ),
+        Some(AccountPromptPlacement::System)
+    );
 }
 
 #[cfg(test)]

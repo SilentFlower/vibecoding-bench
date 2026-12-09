@@ -360,6 +360,9 @@ def transport(runtime, gateway_id: int, *, wake: bool = True, system_maintenance
         if (labels.get('vibebench.agy-progress-prompt-protocol') == '1'
                 and 'progress_prompt.py' in metadata['files']):
             binding = {**binding, 'agy_progress_prompt_protocol': 1}
+        if (labels.get('vibebench.agy-subagent-prompt-protocol') == '1'
+                and 'subagent_prompt.py' in metadata['files']):
+            binding = {**binding, 'agy_subagent_prompt_protocol': 1}
         tui = desired.get('backend') == TUI_BACKEND
         if tui:
             binding = {**binding, 'agy_request_backend': TUI_BACKEND}

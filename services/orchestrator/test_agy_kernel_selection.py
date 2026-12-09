@@ -64,6 +64,7 @@ class AgyKernelSelectionTests(unittest.TestCase):
             'vibebench.release': 'synthetic-agy', 'vibebench.isolation-version': str(ISOLATION_VERSION),
             CANDIDATE_LABEL: 'agy,agy_tui', 'vibebench.agy-tool-continuation-protocol': '1',
             'vibebench.agy-progress-prompt-protocol': '1',
+            'vibebench.agy-subagent-prompt-protocol': '1',
             'vibebench.agy-runtime-protocol': '1', 'vibebench.agy-runtime-source-sha256': SOURCE_SHA256}
         if self.image_name:
             self.docker = docker.DockerClient(base_url='unix:///var/run/docker.sock')
@@ -232,6 +233,10 @@ class AgyKernelSelectionTests(unittest.TestCase):
             self.assertEqual(1, binding['agy_progress_prompt_protocol'])
         else:
             self.assertNotIn('agy_progress_prompt_protocol', binding)
+        if self.labels.get('vibebench.agy-subagent-prompt-protocol') == '1':
+            self.assertEqual(1, binding['agy_subagent_prompt_protocol'])
+        else:
+            self.assertNotIn('agy_subagent_prompt_protocol', binding)
         self.assertEqual(1, binding['generation'])
         self.assert_preset(17, '1.5.20-v2')
 
@@ -264,10 +269,14 @@ class AgyKernelSelectionTests(unittest.TestCase):
                 self.assertNotIn('agy_tui_stream_seconds', binding)
 
     def test_auto_compact_binding_requires_image_label_and_registered_kernel(self) -> None:
-        """自动压缩阈值能力由镜像标签与 V2 内核的阈值模块共同开启，V1 内核不开启。@return 无。"""
+        """核对 V2 专用阈值和 V1、V2 共有子代理提示的独立能力协商。@return 无。"""
         if self.image_name:
             self.skipTest('真实镜像标签固定，本用例使用合成标签切换')
+        prompt_label = 'vibebench.agy-subagent-prompt-protocol'
+        self.labels.pop(prompt_label)
         for account, label, preset in ((17, None, '1.5.20-v2'), (18, '1', '1.5.20-v2'), (17, '1', '1.5.20-v1')):
+            if preset == '1.5.20-v1':
+                self.labels[prompt_label] = '1'
             if label:
                 self.labels['vibebench.agy-auto-compact-protocol'] = label
             self.apply(account, preset)
@@ -290,6 +299,10 @@ class AgyKernelSelectionTests(unittest.TestCase):
             else:
                 # 旧镜像缺少标签或内核不是 V2 时省略能力位，网关不下发阈值。
                 self.assertNotIn('agy_auto_compact_protocol', binding)
+            if preset == '1.5.20-v1':
+                self.assertEqual(1, binding['agy_subagent_prompt_protocol'])
+            else:
+                self.assertNotIn('agy_subagent_prompt_protocol', binding)
 
 
     def test_credential_relay_binding_requires_image_label_and_registered_kernel(self) -> None:

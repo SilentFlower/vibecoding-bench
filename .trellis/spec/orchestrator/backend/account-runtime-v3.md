@@ -2765,6 +2765,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 ### 2. Signatures
 
 - `python3 -B deploy/flower2api/agy_artifact.py prepare-registration --directory <目录>` 从当前源码重建归档，返回 `{path:string,sha256:string}`。`manage.py build --agy-candidate-version 1.5.20` 调用相同构建逻辑，`V3_AGY_AUTH_ASSET` 和 `V3_AGY_NATIVE_CANDIDATE_ASSET` 分别提供已核对的 1.5.9 和 1.5.20 执行体。
+- V1 和 V2 在就绪事件声明 `agy_subagent_prompt_protocol=1`。编排器同时核对账号镜像的 `vibebench.agy-subagent-prompt-protocol=1` 标签和所选内核的 `subagent_prompt.py` 才在传输绑定声明该能力。V2 将 `effective_subagent_prompt` 写入 `session.json`，续问、冷恢复和热工具回填复用它。
 - 宿主管理员运行 `sudo python3 -B deploy/flower2api/manage.py stage-agy-kernel --env <部署配置> --environment-id <环境> --source <agy_runtime目录>`，返回 `{environment_id:string,kernel:string}`。登记写入该部署 `bench/environments/<环境>/runtime/sender/agy-kernels/<摘要>`。
 - 管理入口 GET／POST `/runtime/api/environments/{environment_id}/agy-kernel` 桥接到编排 `/api/environments/{environment_id}/agy-kernel`，环境标识为 32 位小写十六进制。摘要改选必填 `expected_generation:StrictInt`、`expected_kernel:StrictStr|null`、`kernel:StrictStr|null`。生效目标为 64 位小写十六进制的现役登记。旧目标 `kernel:null` 返回 409 和退役提示。预设只接收 `1.5.20-v1` 或 `1.5.20-v2`。
 - GET 与成功 POST 返回 `generation:int`、`kernel:string|null`、`candidates:string[]`、`candidate_implementations:Record<string,{backend:"agy"|"agy_tui",source_version:string}>` 和 `tool_continuation_supported:boolean`。`candidate_implementations` 的键为本环境候选的完整摘要。版本由已登记来源映射，`tool_continuation_supported` 表示历史续轮策略可用。
@@ -2802,7 +2803,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 正常。先验证同批签名发行并拉取或离线加载账号镜像，提取归档并核对 SHA-256，再向同一环境分别登记。若 GET 返回代次 `3` 和当前 `null`，排空后用下列正文选择 V2。
 
 ```json
-{"expected_generation":3,"expected_kernel":null,"kernel":"05becc9e29d5add7efdb52958d3fff76730a67b159a2f130384bad02a53428fd"}
+{"expected_generation":3,"expected_kernel":null,"kernel":"932983bef07c78ac36373d50c24f295bb1c1511e7db5b5c6c48e42d89ef3e5f6"}
 ```
 
 - 缺省。首启和原 1.5.9 环境重建会选择现批 V2。切换现役内核须提交当前代次和目标摘要。

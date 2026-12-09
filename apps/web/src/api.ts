@@ -83,6 +83,7 @@ export interface Account {
   agy_system_prompt_homoglyph_enabled?: boolean
   agy_system_prompt_as_user_reminder?: boolean
   agy_progress_prompt?: AgyProgressPrompt
+  agy_subagent_prompt?: AccountPromptPlacement
   agy_auto_compact_override?: string
   claude_subagent_prompt?: AccountPromptPlacement
   client_system_prompt_policy?: ClientSystemPromptPolicy
@@ -725,7 +726,8 @@ export interface DiagnosticContext {
   usage?: { source: string; usage_metadata: unknown; total_tokens: number | null; thoughts_tokens: number | null; complete: boolean } | null
   system_prompt_policy?: { enabled: boolean; rule_version: string; rule_sha256: string | null; source: string | null;
     changed: boolean | null; replaced_codepoints: number | null; system_codepoints: number | null
-    progress_prompt?: AgyProgressPrompt; progress_prompt_applied?: AgyProgressPrompt } | null
+    progress_prompt?: AgyProgressPrompt; progress_prompt_applied?: AgyProgressPrompt;
+    subagent_prompt?: AccountPromptPlacement; subagent_prompt_applied?: AccountPromptPlacement } | null
   tool_turn?: { continuation_of_request_id: string | null; previous_attempt_id: string | null; state: string;
     observed_at: string; call_hashes: string[] } | null
 }

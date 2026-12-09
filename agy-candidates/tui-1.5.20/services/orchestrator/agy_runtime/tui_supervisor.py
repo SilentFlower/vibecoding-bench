@@ -28,6 +28,7 @@ from .headless_search import run_search
 from .image_pool import ImagePool
 from .process_memory import cgroup_memory, memory
 from .storage import Output, digest, private_dir
+from .subagent_prompt import SUBAGENT_PROMPT_PROTOCOL
 from .supervisor import (EXTRA_WORKER_IDLE_SECONDS, GENERATION_SECONDS, SUPERVISOR_COMMAND_LIMIT, TOOL_WAIT_SECONDS, Supervisor,
                          deadline, validate_snapshot, validate_submission)
 from .system_prompt import NATIVE_DEFAULT_SOURCE, prepare_system
@@ -654,13 +655,16 @@ class TuiSupervisor:
             # 能力升级会创建新的原生 Agent。本轮使用已核对的当前设置，旧 Agent 摘要只约束恢复。
             pinned_prompt = (not cold_followup and not value['mcp_upgrade']
                              and (previous.get('phase') == 'ready' or 'stop_history_key' in previous or parked))
-            mode = value['system_prompt_policy'].get('progress_prompt')
-            if auxiliary and mode is not None:
-                mode = 'off'
+            progress = value['system_prompt_policy'].get('progress_prompt')
+            subagent = value['system_prompt_policy'].get('subagent_prompt')
+            if auxiliary:
+                progress = 'off' if progress is not None else None
+                subagent = 'off' if subagent is not None else None
             elif pinned_prompt:
                 # 原厂恢复会话时复用原提示。账号的新设置留给新会话，避免续问时误判系统段变化。
-                mode = previous.get('effective_progress_prompt')
-            self._project_system(value, mode)
+                progress = previous.get('effective_progress_prompt')
+                subagent = previous.get('effective_subagent_prompt')
+            self._project_system(value, progress, subagent)
             reminder_index = value['reminder_index']
             if value['current_images'] and not getattr(chosen[3], 'CURRENT_IMAGES', False):
                 raise InputError('agy_tui_input_unsupported', field=f"/body/contents/{len(body['contents']) - 1}/parts")
@@ -689,7 +693,8 @@ class TuiSupervisor:
             value['applied_reminder'] = applied_reminder
             if cold_followup:
                 previous.update(agent_system_sha256=value['agent_system_sha256'],
-                                effective_progress_prompt=value['effective_progress_prompt'])
+                                effective_progress_prompt=value['effective_progress_prompt'],
+                                effective_subagent_prompt=value['effective_subagent_prompt'])
                 value['cold_followup'] = True
                 value['uncertain_attempt'] = uncertain_attempt
             self.credential_generation, self.credential_identity = generation, token
@@ -832,25 +837,32 @@ class TuiSupervisor:
             routes = private_dir(self.sessions / origin / 'history-workspaces')
             atomic_json(routes / (key + '.json'), {'scope': scope})
 
-    def _project_system(self, value, mode):
-        """生成本次原生提示。@param value 已验证的提交。@param mode 会话实际采用的位置。@return 无。"""
+    def _project_system(self, value, progress, subagent):
+        """生成本次原生提示。@param value 已验证的提交。@param progress 冻结的进度位置。
+        @param subagent 冻结的子代理位置。@return 无。
+        """
         value.update(agent_system='', agent_system_sha256=None, reminder=None, reminder_sha256=None,
-                     reminder_index=None, policy_report=None, effective_progress_prompt=mode)
-        if not value['has_system_policy'] and mode is None:
+                     reminder_index=None, policy_report=None, effective_progress_prompt=progress,
+                     effective_subagent_prompt=subagent)
+        if not value['has_system_policy'] and progress is None and subagent is None:
             return
         body = value['body']
         policy = dict(value['system_prompt_policy'])
-        requested = policy.pop('progress_prompt', None)
-        if mode is not None:
-            policy['progress_prompt'] = mode
+        requested = {}
+        for key, mode in (('progress_prompt', progress), ('subagent_prompt', subagent)):
+            requested[key] = policy.pop(key, None)
+            if mode is not None:
+                policy[key] = mode
         system = system_instruction(body)
         agent_system, projected, report, index = prepare_system(system, body.get('contents'), policy)
         if not system:
             report['source'] = NATIVE_DEFAULT_SOURCE
-        if requested is not None:
-            # 同时报告账号本次选择和已有会话实际应用的落点。
-            report['progress_prompt'] = requested
-            report.setdefault('progress_prompt_applied', 'system' if index is not None else 'off')
+        # 账号选择可能在两轮之间变化，回执同时记录所选位置和冻结后实际应用的位置。
+        for key, mode in requested.items():
+            if mode is not None:
+                report[key] = mode
+                report.setdefault(f'{key}_applied',
+                                  'system' if key == 'progress_prompt' and 'user_reminder_index' in policy else 'off')
         value.update(agent_system=agent_system, policy_report=report, reminder_index=index,
                      agent_system_sha256=hashlib.sha256(agent_system.encode()).hexdigest() if agent_system else None)
         if index is not None:
@@ -868,7 +880,8 @@ class TuiSupervisor:
             raise InputError('tool_continuation_identity')
         if ('tools' in value['body'] or 'toolConfig' in value['body']) and value['tool_definitions'] != original.value['tool_definitions']:
             raise InputError('gemini_pending_results_mismatch')
-        self._project_system(value, original.value['effective_progress_prompt'])
+        self._project_system(value, original.value['effective_progress_prompt'],
+                             original.value['effective_subagent_prompt'])
         if (any(value[key] != original.value[key] for key in ('agent_system_sha256', 'reminder_sha256'))
                 or value['system_prompt_policy'].get('user_reminder_index')
                 != original.value['system_prompt_policy'].get('user_reminder_index')):
@@ -1306,7 +1319,8 @@ class TuiSupervisor:
                 public = _save_visible_history(folder, previous, contents[:submitted_count], contents, last)
                 checkpoint = {'model':value['model'], 'kernel':kernel, 'visible_history':public,
                               'agent_system_sha256':value['agent_system_sha256'], 'reminder_sha256':value['applied_reminder'],
-                              'effective_progress_prompt': value['effective_progress_prompt']}
+                              'effective_progress_prompt': value['effective_progress_prompt'],
+                              'effective_subagent_prompt': value['effective_subagent_prompt']}
                 if value['history_prompt_key']:
                     checkpoint['history_prompt_key'] = True
                 if hits:
@@ -1347,6 +1361,7 @@ class TuiSupervisor:
                 'workspace': uuid4().hex, 'parked_tool': parked.args[0],
                 'agent_system_sha256': value['agent_system_sha256'], 'reminder_sha256': value['applied_reminder'],
                 'effective_progress_prompt': value['effective_progress_prompt'],
+                'effective_subagent_prompt': value['effective_subagent_prompt'],
                 **({'history_prompt_key': True} if value['history_prompt_key'] else {})})
             self._remember_history_workspace(value, folder.name, parked.args[1])
             raise
@@ -1422,6 +1437,7 @@ class TuiSupervisor:
                     'visible_history': visible,
                     'agent_system_sha256': prompt_state.get('agent_system_sha256'),
                     'effective_progress_prompt': prompt_state.get('effective_progress_prompt'),
+                    'effective_subagent_prompt': prompt_state.get('effective_subagent_prompt'),
                     'reminder_sha256': prior.get('reminder_sha256')}
                 if value['history_prompt_key']:
                     checkpoint['history_prompt_key'] = True
@@ -1931,7 +1947,8 @@ def main():
     os.umask(0o077)
     owner = TuiSupervisor(read_private(args.config))
     owner.emit('supervisor_ready', tui_tool_handoff=True, tui_tool_history_recovery=True,
-               tui_text_timeout_recovery=True, tui_history_fork=True)
+               tui_text_timeout_recovery=True, tui_history_fork=True,
+               agy_subagent_prompt_protocol=SUBAGENT_PROMPT_PROTOCOL)
     try:
         while line := sys.stdin.buffer.readline(SUPERVISOR_COMMAND_LIMIT + 1):
             value = {}

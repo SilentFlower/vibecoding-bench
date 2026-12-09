@@ -243,6 +243,7 @@ LABEL vibebench.product="v3" vibebench.role="account" vibebench.release=$V3_RELE
     vibebench.agy-runtime-protocol="1" vibebench.agy-runtime-source-sha256=$V3_AGY_AUTH_SHA256 \
     vibebench.agy-tool-continuation-protocol="1" \
     vibebench.agy-progress-prompt-protocol="1" \
+    vibebench.agy-subagent-prompt-protocol="1" \
     vibebench.agy-auto-compact-protocol="1" \
     vibebench.agy-credential-relay-protocol="1" \
     vibebench.agy-runtime-1520-candidates=$V3_AGY_NATIVE_CANDIDATE_BACKENDS \

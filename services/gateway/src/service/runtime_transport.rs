@@ -387,6 +387,8 @@ struct RuntimeBinding {
     #[serde(default)]
     agy_progress_prompt_protocol: u32,
     #[serde(default)]
+    agy_subagent_prompt_protocol: u32,
+    #[serde(default)]
     agy_auto_compact_protocol: u32,
     #[serde(default)]
     agy_credential_relay_protocol: u32,
@@ -692,6 +694,7 @@ pub struct PreparedTransport {
     agy_tui_stream: bool,
     agy_tui: bool,
     agy_progress_prompt: bool,
+    agy_subagent_prompt: bool,
     /// 绑定确认发送器与 V2 内核支持时冻结的账号阈值，空值不进入私有信封。
     agy_auto_compact_override: Option<String>,
     /// 绑定确认发送器与 V2 内核都能把新代次交给原生进程的本机刷新端点。
@@ -720,6 +723,11 @@ impl PreparedTransport {
     /// 核对发送器与当前内核是否共同支持进度提示。@return 已核验能力。
     pub(super) fn supports_agy_progress_prompt(&self) -> bool {
         self.agy_progress_prompt
+    }
+
+    /// 核对发送器和所选内核对子代理提示的支持。@return 已协商能力。
+    pub(super) fn supports_agy_subagent_prompt(&self) -> bool {
+        self.agy_subagent_prompt
     }
 
     /// 判断本次流式生成可用长预算。@param streaming 公开入口是否为 SSE。@return 当前链路是否支持。
@@ -769,6 +777,7 @@ impl PreparedTransport {
             agy_tui_stream: long_stream,
             agy_tui: true,
             agy_progress_prompt: true,
+            agy_subagent_prompt: false,
             agy_auto_compact_override: None,
             agy_credential_relay: false,
             tui_predecessors: Vec::new(),
@@ -801,6 +810,7 @@ impl PreparedTransport {
             agy_tui_stream: false,
             agy_tui: false,
             agy_progress_prompt: false,
+            agy_subagent_prompt: false,
             agy_auto_compact_override: None,
             agy_credential_relay: false,
             tui_predecessors: Vec::new(),
@@ -1182,6 +1192,7 @@ async fn prepare_transport(
             agy_tui_stream: false,
             agy_tui: false,
             agy_progress_prompt: false,
+            agy_subagent_prompt: false,
             agy_auto_compact_override: None,
             agy_credential_relay: false,
             tui_predecessors: Vec::new(),
@@ -3468,6 +3479,7 @@ async fn prepare_existing_binding(
     let Some(RuntimeBinding {
         binding,
         agy_progress_prompt_protocol,
+        agy_subagent_prompt_protocol,
         agy_auto_compact_protocol,
         agy_credential_relay_protocol,
         agy_request_backend,
@@ -3495,6 +3507,7 @@ async fn prepare_existing_binding(
         agy_tui_stream: false,
         agy_tui: agy_request_backend.as_deref() == Some("agy_tui"),
         agy_progress_prompt: agy_progress_prompt_protocol == 1,
+        agy_subagent_prompt: agy_subagent_prompt_protocol == 1,
         agy_auto_compact_override: agy_auto_compact(
             account,
             agy_auto_compact_protocol,
@@ -3573,6 +3586,7 @@ async fn prepare_from_runtime(
         agy_generation_seconds,
         agy_tui_stream_seconds,
         agy_progress_prompt_protocol,
+        agy_subagent_prompt_protocol,
         agy_auto_compact_protocol,
         agy_credential_relay_protocol,
         agy_request_backend,
@@ -3600,6 +3614,7 @@ async fn prepare_from_runtime(
         agy_tui_stream: agy_tui_stream_seconds == AGY_TUI_STREAM_SECONDS,
         agy_tui: agy_request_backend.as_deref() == Some("agy_tui"),
         agy_progress_prompt: agy_progress_prompt_protocol == 1,
+        agy_subagent_prompt: agy_subagent_prompt_protocol == 1,
         agy_auto_compact_override: agy_auto_compact(
             account,
             agy_auto_compact_protocol,
@@ -5583,6 +5598,7 @@ mod tests {
             agy_tui_stream,
             agy_tui,
             agy_progress_prompt: false,
+            agy_subagent_prompt: false,
             agy_auto_compact_override: None,
             agy_credential_relay: false,
             tui_predecessors: Vec::new(),
@@ -6598,6 +6614,7 @@ mod tests {
             agy_tui_stream: false,
             agy_tui: false,
             agy_progress_prompt: false,
+            agy_subagent_prompt: false,
             agy_auto_compact_override: None,
             agy_credential_relay: false,
             tui_predecessors: Vec::new(),
@@ -6669,6 +6686,7 @@ mod tests {
             agy_tui_stream: false,
             agy_tui: false,
             agy_progress_prompt: false,
+            agy_subagent_prompt: false,
             agy_auto_compact_override: None,
             agy_credential_relay: false,
             tui_predecessors: Vec::new(),
@@ -6711,6 +6729,7 @@ mod tests {
             agy_tui_stream: false,
             agy_tui: false,
             agy_progress_prompt: false,
+            agy_subagent_prompt: false,
             agy_auto_compact_override: None,
             agy_credential_relay: false,
             tui_predecessors: Vec::new(),
@@ -6778,6 +6797,7 @@ mod tests {
                 agy_tui_stream: false,
                 agy_tui: false,
                 agy_progress_prompt: false,
+                agy_subagent_prompt: false,
                 agy_auto_compact_override: None,
                 agy_credential_relay: false,
                 tui_predecessors: Vec::new(),
@@ -7143,6 +7163,7 @@ mod tests {
             agy_tui_stream: false,
             agy_tui: false,
             agy_progress_prompt: false,
+            agy_subagent_prompt: false,
             agy_auto_compact_override: None,
             agy_credential_relay: false,
             tui_predecessors: Vec::new(),
@@ -7182,6 +7203,7 @@ mod tests {
                 agy_tui_stream: false,
                 agy_tui: false,
                 agy_progress_prompt: false,
+                agy_subagent_prompt: false,
                 agy_auto_compact_override: None,
                 agy_credential_relay: false,
                 tui_predecessors: Vec::new(),

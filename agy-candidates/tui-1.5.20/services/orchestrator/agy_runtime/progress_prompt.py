@@ -1,5 +1,6 @@
-"""组装账号进度提示与用户提醒。"""
+"""组装账号附加提示与用户提醒。"""
 from .contract import InputError
+from .subagent_prompt import SUBAGENT_INSTRUCTION
 
 PROGRESS_MODES = ('off', 'system', 'user_reminder')
 REMINDER_CONTEXT = "Use the provided context to answer the user's request."
@@ -33,35 +34,39 @@ def _first_user_message(contents):
     return None
 
 
-def project_progress(system, contents, index, mode):
-    """确定系统段和提醒落点。@param system 转换后的客户端系统词。@param contents 原历史。
-    @param index 客户端系统词的提醒位置。@param mode 冻结进度模式。
-    @return 系统词、发送历史、提醒下标和实际应用模式。
+def project_prompts(system, contents, index, progress, subagent):
+    """组装账号提示落点。@param system 转换后的客户端系统词。@param contents 原历史。
+    @param index 客户端系统词的提醒位置。@param progress 冻结进度模式。@param subagent 冻结子代理模式。
+    @return 系统词、发送历史、提醒下标和两项实际落点。
     """
-    submitted, reminder, applied = system, '', 'off'
+    submitted, reminder, applied = system, [], ['off', 'off']
     if index is not None:
         if not system or index >= len(contents) or not _user_parts(contents[index]):
             raise InputError('invalid_system_reminder_target')
-        reminder = system
+        reminder.append(system)
         submitted = REMINDER_CONTEXT
-        if mode in (None, 'system'):
-            submitted, applied = REMINDER_SYSTEM_INSTRUCTION, 'system'
-    elif mode == 'system' and system.strip():
-        # 空自定义段交给内核组装原生默认指令，保留动态身份和工作区信息。
-        submitted, applied = f'{system}\n\n{PROGRESS_INSTRUCTION}', 'system'
+        if progress in (None, 'system'):
+            # 保留旧检查点中上下文和进度指令的原始分隔。
+            submitted = REMINDER_SYSTEM_INSTRUCTION
+            progress, applied[0] = 'off', 'system'
+    elif 'user_reminder' in (progress, subagent):
+        index = _first_user_message(contents)
 
-    if mode == 'user_reminder':
-        if index is None:
-            index = _first_user_message(contents)
-        if index is not None:
-            reminder = f'{reminder}\n\n{PROGRESS_INSTRUCTION}' if reminder else PROGRESS_INSTRUCTION
-            applied = mode
+    for slot, (mode, instruction) in enumerate(((progress, PROGRESS_INSTRUCTION), (subagent, SUBAGENT_INSTRUCTION))):
+        if mode == 'system' and submitted.strip():
+            # 空系统段交给内核生成原生默认指令。
+            submitted = f'{submitted}\n\n{instruction}'
+            applied[slot] = mode
+        elif mode == 'user_reminder' and index is not None:
+            reminder.append(instruction)
+            applied[slot] = mode
     if index is None:
-        return submitted, contents, None, applied
+        return submitted, contents, None, *applied
 
     message = contents[index]
     projected = list(contents)
+    text = '\n\n'.join(reminder)
     # 用户历史保留原字段和顺序。只在发送副本添加受信提醒。
     projected[index] = {**message, 'parts': [*message['parts'],
-        {'text': f'<system-reminder>\n{reminder}\n</system-reminder>'}]}
-    return submitted, projected, index, applied
+        {'text': f'<system-reminder>\n{text}\n</system-reminder>'}]}
+    return submitted, projected, index, *applied

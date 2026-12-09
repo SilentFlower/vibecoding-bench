@@ -47,10 +47,14 @@ class AgyCaptureTests(unittest.TestCase):
         contents = [{'role': 'user', 'parts': [{'text': '合成用户消息'}]}]
         policy = {**default_policy(), 'enabled': True, 'user_reminder_index': 0}
         _, _, report, _ = prepare_system('ABC 中文', contents, policy)
+        report.update(progress_prompt='off', progress_prompt_applied='off',
+                      subagent_prompt='user_reminder', subagent_prompt_applied='user_reminder')
         save_submission(self.capture, 7, self.attempt, self.decoded, self.submitted, 'synthetic-at', report)
         value = read_snapshot(self.root, 7, self.attempt)
         self.assertEqual(value['system_prompt_policy']['source'], USER_REMINDER_SOURCE)
         self.assertEqual(value['system_prompt_policy']['replaced_codepoints'], 3)
+        self.assertEqual(value['system_prompt_policy']['subagent_prompt'], 'user_reminder')
+        self.assertEqual(value['system_prompt_policy']['subagent_prompt_applied'], 'user_reminder')
 
     def test_ingress_is_independent_and_has_shared_preview_budget(self):
         """原生与入口独立原子文件合并，UTF-8与总预算准确。@return 无。"""

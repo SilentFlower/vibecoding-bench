@@ -266,10 +266,13 @@ def _read(root, account_id, attempt_id, stage, allow_expired=False):
             fields = {'schema_version','enabled','rule_version','rule_sha256','source','changed','replaced_codepoints','system_codepoints'}
             if not isinstance(policy, dict):
                 raise ValueError('策略回执字段无效')
-            if set(policy) != fields and (
-                set(policy) != fields | {'progress_prompt', 'progress_prompt_applied'}
-                or any(policy[key] not in PROGRESS_MODES for key in ('progress_prompt', 'progress_prompt_applied'))
-            ):
+            for key in ('progress_prompt', 'subagent_prompt'):
+                if key in policy:
+                    applied = f'{key}_applied'
+                    fields.update((key, applied))
+                    if policy[key] not in PROGRESS_MODES or policy.get(applied) not in PROGRESS_MODES:
+                        raise ValueError('策略回执字段无效')
+            if set(policy) != fields:
                 raise ValueError('策略回执字段无效')
             if type(policy['schema_version']) is not int or policy['schema_version']!=1 or type(policy['enabled']) is not bool or type(policy['changed']) is not bool or policy['rule_version']!=RULE_VERSION or policy['source'] not in (POLICY_SOURCE, USER_REMINDER_SOURCE, NATIVE_DEFAULT_SOURCE) or not isinstance(policy['rule_sha256'],str) or not re.fullmatch('[0-9a-f]{64}',policy['rule_sha256']):raise ValueError('策略回执来源无效')
             if any(type(policy[key]) is not int or policy[key]<0 for key in ['replaced_codepoints','system_codepoints']):raise ValueError('策略回执计数无效')

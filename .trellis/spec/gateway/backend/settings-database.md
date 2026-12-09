@@ -256,6 +256,8 @@ apps/web/src/components/Accounts.vue
 
 `gateway.agy-auto-compact.25` 登记 `accounts.agy_auto_compact_override TEXT NOT NULL DEFAULT ''`，空串表示沿用 AGY 原厂阈值。PostgreSQL 初始化幂等补列，重跑保留已保存的阈值；只经 AGY 账号更新的 `update_options` 写入，凭据刷新和普通资料编辑不覆盖。取值规则、私有信封与换进程合同见 [AGY 账号自动压缩阈值](service-architecture.md#scenario-agy-账号自动压缩阈值)。
 
+`gateway.agy-subagent-prompt.26` 为 SQLite 账号表登记 `agy_subagent_prompt`，PostgreSQL 启动时幂等补列。列类型为 `TEXT NOT NULL DEFAULT 'off'`，`CHECK` 约束 `off`、`system`、`user_reminder`。旧账号默认关闭。管理 API 仅对 `antigravity` 账号公开并允许设置该字段。局部更新各自保存子代理提示、进度提示和客户端系统词动作。SQLite 与 PostgreSQL 迁移测试覆盖旧账号默认值、非法值约束和重跑后读回。
+
 ## 时间字段
 
 - 后端持久化时间优先使用 RFC3339 字符串。

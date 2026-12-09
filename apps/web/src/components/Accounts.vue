@@ -361,6 +361,7 @@ const form = ref({
   platform: 'claude_code',
   agy_system_prompt_homoglyph_enabled: false,
   agy_progress_prompt: 'off' as AgyProgressPrompt,
+  agy_subagent_prompt: 'off' as AccountPromptPlacement,
   agy_auto_compact_override: '',
   claude_subagent_prompt: 'off' as AccountPromptPlacement,
   client_system_prompt_policy: 'replace',
@@ -402,6 +403,7 @@ function selectAccountPlatform(value:string): void {
   form.value.setup_token=''; form.value.access_token=''; form.value.refresh_token=''; form.value.expires_at='';
   form.value.agy_system_prompt_homoglyph_enabled=false;
   form.value.agy_progress_prompt='off';
+  form.value.agy_subagent_prompt='off';
   form.value.agy_auto_compact_override='';
   form.value.claude_subagent_prompt='off';
   form.value.client_system_prompt_policy=value==='antigravity'?'independent':'replace';
@@ -658,6 +660,7 @@ function openCreate() {
     platform: 'claude_code',
     agy_system_prompt_homoglyph_enabled: false,
     agy_progress_prompt: 'off',
+    agy_subagent_prompt: 'off',
     agy_auto_compact_override: '',
     claude_subagent_prompt: 'off',
     client_system_prompt_policy: 'replace',
@@ -713,6 +716,7 @@ function openEdit(a: Account) {
     platform: a.platform ?? 'claude_code',
     agy_system_prompt_homoglyph_enabled: a.agy_system_prompt_homoglyph_enabled ?? false,
     agy_progress_prompt: a.agy_progress_prompt ?? 'off',
+    agy_subagent_prompt: a.agy_subagent_prompt ?? 'off',
     agy_auto_compact_override: a.agy_auto_compact_override ?? '',
     claude_subagent_prompt: a.claude_subagent_prompt ?? 'off',
     client_system_prompt_policy: a.client_system_prompt_policy
@@ -778,6 +782,11 @@ function selectAgyProgressPromptPosition(value: string): void {
   if (value === 'system' || value === 'user_reminder') form.value.agy_progress_prompt = value;
 }
 
+/** 保存选中的 AGY 子代理提示位置。@param value 选中的位置。@return 无。 */
+function selectAgySubagentPromptPosition(value: string): void {
+  if (value === 'system' || value === 'user_reminder') form.value.agy_subagent_prompt = value;
+}
+
 /** 保存选中的子代理提示位置。@param value 选中的位置。@return 无。 */
 function selectClaudeSubagentPromptPosition(value: string): void {
   if (value === 'system' || value === 'user_reminder') form.value.claude_subagent_prompt = value;
@@ -810,6 +819,12 @@ async function reloadBackend(keepDraft = backendSaveIssue.value !== null): Promi
         form.value.agy_progress_prompt = fresh.agy_progress_prompt;
       }
       editBaseline.value.agy_progress_prompt = fresh.agy_progress_prompt;
+    }
+    if (fresh.agy_subagent_prompt !== undefined) {
+      if (form.value.agy_subagent_prompt === editBaseline.value.agy_subagent_prompt) {
+        form.value.agy_subagent_prompt = fresh.agy_subagent_prompt;
+      }
+      editBaseline.value.agy_subagent_prompt = fresh.agy_subagent_prompt;
     }
     if (fresh.agy_auto_compact_override !== undefined) {
       if (form.value.agy_auto_compact_override === editBaseline.value.agy_auto_compact_override) {
@@ -904,7 +919,7 @@ function usageLimitInput(value: unknown, label: string): number {
   return number;
 }
 
-const agyFormKeys = ['platform','agy_system_prompt_homoglyph_enabled','agy_progress_prompt','agy_auto_compact_override','client_system_prompt_policy','agy_gif_frames_enabled','agy_disable_safety_filtering','name','email','auth_type','access_token','refresh_token','expires_at','proxy_url','proxy_id','proxy_revision','concurrency','priority','rpm_limit'];
+const agyFormKeys = ['platform','agy_system_prompt_homoglyph_enabled','agy_progress_prompt','agy_subagent_prompt','agy_auto_compact_override','client_system_prompt_policy','agy_gif_frames_enabled','agy_disable_safety_filtering','name','email','auth_type','access_token','refresh_token','expires_at','proxy_url','proxy_id','proxy_revision','concurrency','priority','rpm_limit'];
 const agyUpdateKeys = [...agyFormKeys, 'five_hour_usage_limit_percent', 'seven_day_usage_limit_percent'];
 
 /** 保存账号（新建或更新）。@return 保存完成后的空结果。 */
@@ -1048,6 +1063,7 @@ async function save() {
       payload.client_system_prompt_policy = form.value.client_system_prompt_policy;
       if (isAgyForm.value) {
         payload.agy_progress_prompt = form.value.agy_progress_prompt;
+        payload.agy_subagent_prompt = form.value.agy_subagent_prompt;
         payload.agy_auto_compact_override = form.value.agy_auto_compact_override;
       } else payload.claude_subagent_prompt = form.value.claude_subagent_prompt;
       if (expiresAt) payload.expires_at = Number(expiresAt);
@@ -1647,6 +1663,7 @@ function applyOAuthResult() {
     platform: oauthPlatform.value,
     agy_system_prompt_homoglyph_enabled: false,
     agy_progress_prompt: 'off',
+    agy_subagent_prompt: 'off',
     agy_auto_compact_override: '',
     claude_subagent_prompt: 'off',
     client_system_prompt_policy: oauthPlatform.value === 'antigravity' ? 'independent' : 'replace',
@@ -1921,7 +1938,7 @@ async function copyText(text: string) {
         </template>
         <div class="account-overview-section-head"><h3>请求配置</h3><button type="button" @click="changeWorkspaceTab('scheduling')">调度详情<ArrowRight :size="14" /></button></div>
         <EntityBlock class="account-overview-block">
-          <dl v-if="detailAccount.platform === 'antigravity'" class="account-overview-settings"><div><dt>并发</dt><dd>{{ detailAccount.current_concurrency ?? '—' }} / {{ detailAccount.concurrency }}</dd></div><div><dt>RPM</dt><dd>{{ cardRpm(detailAccount) ?? '—' }} / {{ detailAccount.rpm_limit || '不限' }}</dd></div><div><dt>调度优先级</dt><dd>{{ detailAccount.priority }}</dd></div><div><dt>自动压缩阈值</dt><dd data-agy-auto-compact-value>{{ detailAccount.agy_auto_compact_override || 'AGY 默认' }}</dd></div></dl>
+          <dl v-if="detailAccount.platform === 'antigravity'" class="account-overview-settings"><div><dt>并发</dt><dd>{{ detailAccount.current_concurrency ?? '—' }} / {{ detailAccount.concurrency }}</dd></div><div><dt>RPM</dt><dd>{{ cardRpm(detailAccount) ?? '—' }} / {{ detailAccount.rpm_limit || '不限' }}</dd></div><div><dt>调度优先级</dt><dd>{{ detailAccount.priority }}</dd></div><div><dt>自动压缩阈值</dt><dd data-agy-auto-compact-value>{{ detailAccount.agy_auto_compact_override || 'AGY 默认' }}</dd></div><div><dt>减少子代理调用</dt><dd>{{ accountPromptPositions.find(position => position.value === detailAccount?.agy_subagent_prompt)?.label ?? '关闭' }}</dd></div></dl>
           <dl v-else class="account-overview-settings"><div><dt>并发上限</dt><dd>{{ detailAccount.concurrency }}</dd></div><div><dt>RPM 上限</dt><dd>{{ detailAccount.rpm_limit || '不限' }}</dd></div><div><dt>调度优先级</dt><dd>{{ detailAccount.priority }}</dd></div></dl>
         </EntityBlock>
         <div class="account-overview-actions">
@@ -2032,6 +2049,15 @@ async function copyText(text: string) {
               <ChoiceSelect :model-value="form.agy_progress_prompt" label="进度提示位置"
                 :options="accountPromptPositions" @update:model-value="selectAgyProgressPromptPosition" />
               <p class="form-help">在支持此设置的内核上，新会话使用保存后的位置。使用原生默认系统词时，选择「追加到用户提醒」应用进度提示。</p>
+            </template>
+            <Checkbox :model-value="form.agy_subagent_prompt !== 'off'"
+              @update:model-value="enabled => form.agy_subagent_prompt = enabled ? 'user_reminder' : 'off'" class="account-check">
+              <strong>减少子代理调用</strong><small>提醒模型优先在当前会话直接完成任务。</small>
+            </Checkbox>
+            <template v-if="form.agy_subagent_prompt !== 'off'">
+              <ChoiceSelect :model-value="form.agy_subagent_prompt" label="子代理提示位置"
+                :options="accountPromptPositions" @update:model-value="selectAgySubagentPromptPosition" />
+              <p class="form-help">在支持此设置的内核上，新会话使用保存后的位置。使用原生默认系统词时，选择「追加到用户提醒」应用子代理提示。旧运行时升级后生效。</p>
             </template>
             <label class="approved-field"><span>自动压缩阈值</span><Input v-model="form.agy_auto_compact_override" data-agy-auto-compact autocomplete="off" spellcheck="false" placeholder="留空 = AGY 默认（新模型约 512K）" /></label>
             <p class="form-help">仅对 1.5.20 V2 生效。可填 token 数（700000）、K/M 简写（800K、0.5M）或百分比（90%），最高为模型上下文上限，无法完全关闭。保存后同账号会话的下一轮请求按新值运行。</p>

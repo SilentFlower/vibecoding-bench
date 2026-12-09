@@ -687,6 +687,11 @@ enum ClientSystemPromptPolicy {
 
 fn account_api_value(account: &Account) -> Value {
     let mut value = json!(account);
+    if !account.is_antigravity()
+        && let Some(row) = value.as_object_mut()
+    {
+        row.remove("agy_subagent_prompt");
+    }
     if account.is_antigravity() {
         if let Some(row) = value.as_object_mut() {
             row.remove("tui_cli_version");
@@ -721,6 +726,7 @@ struct CreateAccountRequest {
     agy_system_prompt_homoglyph_enabled: Option<bool>,
     agy_system_prompt_as_user_reminder: Option<bool>,
     agy_progress_prompt: Option<AgyProgressPrompt>,
+    agy_subagent_prompt: Option<AccountPromptPlacement>,
     agy_auto_compact_override: Option<String>,
     claude_subagent_prompt: Option<AccountPromptPlacement>,
     client_system_prompt_policy: Option<ClientSystemPromptPolicy>,
@@ -1376,6 +1382,9 @@ async fn create_account(
     if platform != "antigravity" && req.agy_progress_prompt.is_some() {
         return Err(AppError::BadRequest("进度提示仅适用于 AGY 账号".into()));
     }
+    if platform != "antigravity" && req.agy_subagent_prompt.is_some() {
+        return Err(AppError::BadRequest("子代理提示仅适用于 AGY 账号".into()));
+    }
     if platform != "antigravity" && req.agy_auto_compact_override.is_some() {
         return Err(AppError::BadRequest("自动压缩阈值仅适用于 AGY 账号".into()));
     }
@@ -1469,6 +1478,7 @@ async fn create_account(
             .unwrap_or(false),
         agy_system_prompt_as_user_reminder: agy_user_reminder,
         agy_progress_prompt: req.agy_progress_prompt.unwrap_or_default(),
+        agy_subagent_prompt: req.agy_subagent_prompt.unwrap_or_default(),
         agy_auto_compact_override,
         claude_subagent_prompt: req.claude_subagent_prompt.unwrap_or_default(),
         ignore_client_system_prompt: matches!(policy, Some(ClientSystemPromptPolicy::Ignore)),
@@ -1767,6 +1777,9 @@ async fn update_account(
     }
     if updates.get("claude_subagent_prompt").is_some() && !existing.is_claude_code() {
         return Err(AppError::BadRequest("子代理提示仅适用于 Claude 账号".into()));
+    }
+    if updates.get("agy_subagent_prompt").is_some() && !existing.is_antigravity() {
+        return Err(AppError::BadRequest("子代理提示仅适用于 AGY 账号".into()));
     }
     if existing.is_antigravity() {
         if let Some(fields) = updates.as_object_mut()
@@ -4837,6 +4850,91 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// AGY 子代理提示按平台隔离，与客户端系统词和进度提示独立保存。@return 无。
+    #[tokio::test]
+    async fn agy_subagent_prompt_is_an_independent_account_setting() {
+        let (app, _, _, pool, _) = test_router_with_scheduling(true).await;
+        let path = "/admin/accounts";
+        let base = json!({"email":"subagent-agy@example.invalid","setup_token":"synthetic"});
+        let (status, _) = account_admin_json(&app, Method::POST, path,
+            json!({"email":"subagent-agy@example.invalid","setup_token":"synthetic","agy_subagent_prompt":"off"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, created) = account_admin_json(&app, Method::POST, path, base).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = created["id"].as_i64().unwrap();
+        let detail_path = format!("{path}/{id}");
+        let (status, _) = account_admin_json(
+            &app,
+            Method::PUT,
+            &detail_path,
+            json!({"agy_subagent_prompt":"system"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (_, detail) = account_admin_json(&app, Method::GET, &detail_path, Value::Null).await;
+        let (_, listed) = account_admin_json(&app, Method::GET, path, Value::Null).await;
+        assert!(detail.get("agy_subagent_prompt").is_none());
+        assert!(listed["data"][0].get("agy_subagent_prompt").is_none());
+
+        // 预置已完成原生凭据核验的账号，管理更新走原校验和局部持久化入口。
+        sqlx::query("UPDATE accounts SET platform='antigravity',auth_type='oauth' WHERE id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO account_credential_states(account_id,generation,phase,updated_at_ms) VALUES($1,1,'ready',0)")
+            .bind(id).execute(&pool).await.unwrap();
+        let (status, saved) = account_admin_json(
+            &app,
+            Method::PUT,
+            &detail_path,
+            json!({"agy_progress_prompt":"system","client_system_prompt_policy":"ignore"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["agy_subagent_prompt"], "off");
+        for placement in ["system", "off", "user_reminder"] {
+            let (status, saved) = account_admin_json(
+                &app,
+                Method::PUT,
+                &detail_path,
+                json!({"agy_subagent_prompt":placement}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(saved["agy_subagent_prompt"], placement);
+            assert_eq!(saved["agy_progress_prompt"], "system");
+            assert_eq!(saved["client_system_prompt_policy"], "ignore");
+        }
+        for invalid in [json!(true), json!("unknown")] {
+            let (status, _) = account_admin_json(
+                &app,
+                Method::PUT,
+                &detail_path,
+                json!({"agy_subagent_prompt":invalid}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            let (status, _) = account_admin_json(&app, Method::POST, path,
+                json!({"platform":"antigravity","auth_type":"oauth","email":"invalid@example.invalid","agy_subagent_prompt":invalid})).await;
+            assert!(matches!(
+                status,
+                StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+            ));
+        }
+        let (_, detail) = account_admin_json(&app, Method::GET, &detail_path, Value::Null).await;
+        let (status, listed) = account_admin_json(
+            &app,
+            Method::GET,
+            "/admin/accounts?platform=antigravity",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["agy_subagent_prompt"], "user_reminder");
+        assert_eq!(listed["data"][0]["agy_subagent_prompt"], "user_reminder");
     }
 
     /// CC 子代理提示在创建、局部保存和普通资料修改后保留独立位置。@return 无。
