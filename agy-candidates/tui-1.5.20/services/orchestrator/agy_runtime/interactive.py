@@ -29,9 +29,11 @@ from .credentials import TOKEN_PATH, publish_access_document, read_private
 from .headless_search import PERMISSIONS, _fields, _only
 from .storage import private_dir
 from . import auto_compact, tui_history, tui_native_history, unicode17
-from .tui_caller_tools import CallerTools, _match_arguments, internal_tools_completed, is_internal_call, tool_definitions
+from .tui_caller_tools import (
+    CallerTools, _match_arguments, internal_tools_completed, is_internal_call, tool_definitions as tool_definitions,
+)
 from .tui_rejections import STANDARD_FIELD
-from .tui_caller_stdio import SERVER
+from .tui_caller_stdio import RESOURCE_PREFIX, SERVER
 
 SOURCE_SHA = 'f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48'
 SOURCE_BYTES = 281662176
@@ -78,6 +80,11 @@ inheritMcp: false
 inheritCustomizations: false
 ---
 '''
+LAZY_TOOL_HINT = (
+    f'\nFor any Lazy tool under {SERVER}, do not read local schema files on disk; '
+    f'call read_resource with ServerName="{SERVER}" and Uri="{RESOURCE_PREFIX}<toolName>" '
+    'to inspect its schema, then invoke it via call_mcp_tool.\n'
+)
 PLAIN_PUNCTUATION = ' .,!?;:_-，。！？、：；'
 WORD_BOUNDARIES = ' .!?，。！？、'
 BUSY_CAPTION = 'esc to cancel'
@@ -350,7 +357,8 @@ def verify_history(folder, previous, history):
 def _paths(folder, snapshot, caller=None, *, system='', managed_refresh=False):
     home, work = private_dir(folder / 'home'), private_dir(folder / 'work')
     agents = private_dir(work / '.agents' / 'agents')
-    spec = AGENT.replace('inheritMcp: false', 'inheritMcp: true') if caller else AGENT
+    # 原生会话冻结首轮 Agent 正文，带工具的会话提前写入按需加载指引。
+    spec = AGENT.replace('inheritMcp: false', 'inheritMcp: true') + LAZY_TOOL_HINT if caller else AGENT
     # 客户指令留在固定 frontmatter 之后，工具许可和继承选项继续由受管配置提供。
     atomic_text(agents / (AGENT_NAME + '.md'), spec + system)
     app = home / '.gemini/antigravity-cli'

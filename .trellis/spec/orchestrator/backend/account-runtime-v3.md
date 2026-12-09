@@ -2783,7 +2783,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 请求发送器在建立新作业的控制器前拒绝 1.5.9。旧配置仍能参加状态核对、取消及原工具收口。已保存的 1.5.9 待切记录沿原许可归属收口，随后报告退役。账号界面展示最近实际选型，运行版本沿同环境、同代次的发送器回报。
 - V2 监督事件沿 `protocol=agy-account-supervisor`、`schema_version=1` 核对原账号、环境、代次、来源、后端、协议和适配修订。就绪核对环境登记摘要。配置受信账号目录后，只有带具体作业 UUID 的 `native_event`、`job_finalized` 或 `rejected` 可报告该作业的其他有效修订。诊断只按合法修订建立执行身份。缺少该证据的尝试保持未知。
 - 待切记录由后台对账强制收口：`force_switch_lease` 先取网关排他许可，新请求在网关排队，原请求最多等待 `FORCE_DRAIN_SECONDS=30`；仍有活动时向所属节点发 `kernel-interrupt`（节点重启原发送器容器），再等 `FORCE_SETTLE_SECONDS=60` 后认领并写入。网关已无活动但发送器仍持有工具等待（`kernel-apply` 回 `busy`）时，仍在同一排他许可内中断、续期后重新提交一次。`kernel-interrupt` 在节点上重启后最多等 30 秒，直到新发送器能回报活动才返回；超时或旧节点不认识该操作时按 `KernelBusy` 保留待切。被中断的热工具轮由网关按 `previous_tool_turn_missing` 改走持久历史。管理 POST 本身不强制，只试一次空闲切换。
-- 启用 AGY 的构建输出 `runtime-build/agy-registration`，向账号镜像交付 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz`。两套模块与各自的 `kernel.json` 共同归档。登记摘要、归档长度和 SHA-256 由 `services/orchestrator/agy_kernel_release.py` 固定。当前归档长 320854 字节，SHA-256 为 `f73a26930b5a61c8bc2aa5cc5c32c47e848cf17164731910f4b792235e101c6a`。已验签镜像与离线包的恢复流程见[系统更新 SOP](../../../../deploy/flower2api/SYSTEM-UPDATES.md)。
+- 启用 AGY 的构建输出 `runtime-build/agy-registration`，向账号镜像交付 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz`。两套模块与各自的 `kernel.json` 共同归档。登记摘要、归档长度和 SHA-256 由 `services/orchestrator/agy_kernel_release.py` 固定。当前归档长 322309 字节，SHA-256 为 `ea5c03849b82883330c4d1d566a881f418a31865946c9da1daa8e91c1ef702ea`。已验签镜像与离线包的恢复流程见[系统更新 SOP](../../../../deploy/flower2api/SYSTEM-UPDATES.md)。
 
 ### 4. Validation & Error Matrix
 
@@ -2805,7 +2805,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 正常。先验证同批签名发行并拉取或离线加载账号镜像，提取归档并核对 SHA-256，再向同一环境分别登记。若 GET 返回代次 `3` 和当前 `null`，排空后用下列正文选择 V2。
 
 ```json
-{"expected_generation":3,"expected_kernel":null,"kernel":"822e9a60befe3d7edf827be0f9b21b8825920bc8f02bd4575f0871a1f9fb90a9"}
+{"expected_generation":3,"expected_kernel":null,"kernel":"22332429ded17a78381a09a95594231340aefc6448f0e9d0bc99fe0ad7898cc8"}
 ```
 
 - 缺省。首启和原 1.5.9 环境重建会选择现批 V2。切换现役内核须提交当前代次和目标摘要。

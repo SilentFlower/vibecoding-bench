@@ -10,6 +10,8 @@ from uuid import uuid4
 
 LIMIT = 64 * 1024 * 1024
 SERVER = 'flowercaller'
+RESOURCE_PREFIX = 'schema://'
+RESOURCE_CHUNK_BYTES = 8192
 
 
 def publish(path, value):
@@ -24,10 +26,28 @@ def publish(path, value):
             temporary.unlink(missing_ok=True)
 
 
+def _chunk_utf8(text: str, limit: int) -> list[str]:
+    data = text.encode()
+    if len(data) <= limit:
+        return [text]
+    chunks = []
+    start = 0
+    while start < len(data):
+        end = min(start + limit, len(data))
+        # 每片独立解码，切点需要避开多字节字符的后续字节。
+        while end < len(data) and (data[end] & 0xc0) == 0x80:
+            end -= 1
+        chunks.append(data[start:end].decode())
+        start = end
+    return chunks
+
+
 def serve(folder):
     """处理官方 stdio 的发现、并行调用及结果。@param folder 唯一进程私有信箱。@return 无。"""
     tools = json.loads((folder / 'definitions.json').read_bytes())
-    names = {item['name'] for item in tools}
+    by_name = {item['name']: item for item in tools}
+    lazy_file = folder / 'lazy.json'
+    lazy = set(json.loads(lazy_file.read_bytes())) if lazy_file.exists() else set()
     output = Lock()
 
     def send(value):
@@ -61,12 +81,21 @@ def serve(folder):
         envelope = {'jsonrpc': '2.0', 'id': request['id']}
         method, params = request.get('method'), request.get('params', {})
         if method == 'initialize':
-            result = {'protocolVersion': params['protocolVersion'], 'capabilities': {'tools': {}},
+            result = {'protocolVersion': params['protocolVersion'], 'capabilities': {'tools': {}, 'resources': {}},
                       'serverInfo': {'name': SERVER, 'version': '1'}}
         elif method == 'tools/list':
             result = {'tools': tools}
             publish(folder / 'listed', True)
-        elif method == 'tools/call' and params.get('name') in names and isinstance(params.get('arguments', {}), dict):
+        elif method == 'resources/list':
+            result = {'resources': [{'uri': RESOURCE_PREFIX + name, 'name': name, 'mimeType': 'application/json'}
+                                    for name in by_name if name in lazy]}
+        elif (method == 'resources/read' and isinstance(uri := params.get('uri'), str)
+              and uri.startswith(RESOURCE_PREFIX) and (name := uri[len(RESOURCE_PREFIX):]) in by_name):
+            text = json.dumps(by_name[name], ensure_ascii=False, separators=(',', ':'))
+            result = {'contents': [{'uri': uri, 'mimeType': 'application/json', 'text': chunk}
+                                   for chunk in _chunk_utf8(text, RESOURCE_CHUNK_BYTES)]}
+        elif (method == 'tools/call' and params.get('name') in by_name
+              and (params.get('arguments') is None or isinstance(params['arguments'], dict))):
             Thread(target=call, args=(envelope, params), daemon=True).start()
             continue
         elif method == 'ping':

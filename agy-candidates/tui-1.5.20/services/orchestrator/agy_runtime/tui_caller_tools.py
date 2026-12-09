@@ -20,6 +20,19 @@ CALLER_DB_TIMEOUT = .1
 INTERNAL_TOOL_DB_TIMEOUT = .5
 MCP_PREFIX = 'mcp_' + SERVER + '_'
 INTERNAL_TOOLS = frozenset(('manage_task', 'list_resources', 'read_resource'))
+EAGER_TOKEN_BUDGET = 17500
+EAGER_OVERHEAD_BYTES = 300
+LAZY_OVERHEAD_BYTES = 60
+CORE_EAGER_TOOLS = (
+    'Read', 'Edit', 'Write', 'MultiEdit', 'Glob', 'Grep', 'LS',
+    'Bash', 'PowerShell',
+    'Agent', 'Task', 'AskUserQuestion', 'SendMessage', 'Skill',
+    'WebFetch', 'WebSearch', 'ToolSearch', 'ListAgents', 'TaskStop', 'TaskOutput',
+    'TodoWrite', 'TodoRead', 'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet',
+    'NotebookEdit', 'LSP',
+    'EnterPlanMode', 'ExitPlanMode', 'EnterWorktree', 'ExitWorktree',
+    'Monitor',
+)
 
 
 def tool_definitions(body):
@@ -49,6 +62,29 @@ def tool_definitions(body):
              'inputSchema': (originals[item['name']] if item['name'] in originals and '$ref' not in originals[item['name']]
                              else item['input_schema'])}
             for item in items]
+
+
+def _select_eager(registered, names) -> frozenset[str]:
+    priorities = {name: index for index, name in enumerate(CORE_EAGER_TOOLS)}
+    costs = []
+    for item in registered:
+        wire = item['name']
+        original, _ = names[wire]
+        schema = json.dumps(item['inputSchema'], ensure_ascii=False, separators=(',', ':'))
+        raw_bytes = len(f"{wire}\n{item.get('description', '')}\n{schema}".encode())
+        eager_cost = (raw_bytes + EAGER_OVERHEAD_BYTES + 2) // 3
+        lazy_cost = (len(wire.encode()) + LAZY_OVERHEAD_BYTES + 2) // 3
+        costs.append((original.startswith('mcp__'), priorities.get(original, len(priorities)), eager_cost, lazy_cost, wire))
+
+    # 为所有工具预留名称占位，转为 eager 时只加计差额。
+    used = sum(cost[3] for cost in costs)
+    eager = set()
+    for _, _, eager_cost, lazy_cost, wire in sorted(costs, key=lambda cost: cost[:3]):
+        extra = eager_cost - lazy_cost
+        if used + extra <= EAGER_TOKEN_BUDGET:
+            eager.add(wire)
+            used += extra
+    return frozenset(eager)
 
 
 def _canonicalize_json(value):
@@ -104,7 +140,8 @@ def _public_call(native, names):
     if name.startswith(MCP_PREFIX):
         tool = name[len(MCP_PREFIX):]
     elif name == 'call_mcp_tool' and args.get('ServerName') == SERVER:
-        tool, args = args.get('ToolName'), args.get('Arguments')
+        tool, arguments = args.get('ToolName'), args.get('Arguments')
+        args = {} if arguments is None else arguments
     else:
         raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_declaration')
     if not isinstance(tool, str) or tool not in names or not isinstance(args, dict):
@@ -188,7 +225,7 @@ def session_mcp_capability(home: Path, session: str, checkpoint: int, agent: str
                         name.startswith(MCP_PREFIX) and len(name) > len(MCP_PREFIX)
                         or name == 'call_mcp_tool' and args.get('ServerName') == SERVER
                         and isinstance(args.get('ToolName'), str) and args['ToolName']
-                        and isinstance(args.get('Arguments'), dict)):
+                        and (args.get('Arguments') is None or isinstance(args['Arguments'], dict))):
                     return True
     except (OSError, sqlite3.Error, ValueError):
         pass
@@ -266,7 +303,11 @@ class CallerTools:
         self.folder = Path(self.temp.name)
         # CLI 按拼接了服务名的完整名称检查 64 字符上限。
         registered, self.names = mcp_declarations(tools, max_name_length=64 - len(MCP_PREFIX))
+        self.eager = _select_eager(registered, self.names)
+        self.lazy = frozenset(self.names) - self.eager
         publish(self.folder / 'definitions.json', registered)
+        if self.lazy:
+            publish(self.folder / 'lazy.json', sorted(self.lazy))
         self.handled = set()
         self.used_ids = set()
         self.batch = None
@@ -277,7 +318,7 @@ class CallerTools:
         config.mkdir(parents=True, exist_ok=True)
         # 客户端声明只进入 MCP 列表。可执行文件、脚本、参数和权限规则均由适配包生成。
         server = {'command': sys.executable, 'args': ['-I', '-B', str(Path(tui_caller_stdio.__file__).resolve()), str(self.folder)],
-                  'tools': {name: {'eager': True} for name in self.names}}
+                  'tools': {name: {'eager': name in self.eager} for name in self.names}}
         publish(config / 'mcp_config.json', {'mcpServers': {SERVER: server}})
         settings['permissions'] = {'deny': [rule for rule in settings['permissions']['deny'] if rule != 'mcp(*)'],
                                    'allow': ['mcp(' + SERVER + '/' + name + ')' for name in sorted(self.names)]}
@@ -291,7 +332,7 @@ class CallerTools:
         """读取生成中已落库的首调用。@param raw 原生工具字段。@return 经本轮声明核对的完整调用或空。"""
         try:
             call = _native_call(raw)
-            if not call['id'] or call['id'] in self.used_ids:
+            if not call['id'] or call['id'] in self.used_ids or is_internal_call(call):
                 return None
             return {'id': call['id'], **_public_call(call, self.names)}
         except (TypeError, ValueError):
@@ -365,7 +406,8 @@ class CallerTools:
                     continue
                 actual = _native_call(_only(_fields(receipt[0]), 4))
                 index = planned_ids.get(actual['id'])
-                wire_name, wire_args = params.get('name'), params.get('arguments', {})
+                wire_name, wire_args = params.get('name'), params.get('arguments')
+                wire_args = {} if wire_args is None else wire_args
                 if index is None or index in batch['bound'] or wire_name not in self.names or not isinstance(wire_args, dict):
                     raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_binding')
                 planned_call, public, reported, native_report = external[index]

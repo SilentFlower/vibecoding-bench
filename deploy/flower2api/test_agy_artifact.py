@@ -700,6 +700,80 @@ with TemporaryDirectory() as tmp:
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
             check=True)
 
+    def test_tui_tool_budget_resources_and_agent_hint(self) -> None:
+        """核对预算排序、代理指引和实际 stdio 资源响应。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+from contextlib import closing
+import json
+from pathlib import Path
+from subprocess import run
+import sys
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive as tui
+from agy_runtime.tui_caller_tools import CallerTools
+
+def declaration(name, details=''):
+    return {'name': name, 'description': '合成工具', 'inputSchema': {'type': 'object', 'description': details}}
+
+mixed = [declaration('Large', '甲😀' * 6000), declaration('Edit', 'e' * 45000),
+         declaration('mcp__ext__tiny', 't' * 900),
+         declaration('Wider', 'w' * 6200), declaration('Later', 'l' * 4000), declaration('First', 'f' * 4000),
+         declaration('Read', 'r' * 45000), declaration('Small', 's' * 2100)]
+with TemporaryDirectory() as temporary, patch.object(tui, 'publish_access_document'):
+    folder = Path(temporary)
+    system = '合成系统提示'
+    _, work = tui._paths(folder, {}, system=system)
+    agent = work / '.agents/agents' / (tui.AGENT_NAME + '.md')
+    assert agent.read_text(encoding='utf-8') == tui.AGENT + system
+    assert 'read_resource with ServerName="flowercaller" and Uri="schema://<toolName>"' in tui.LAZY_TOOL_HINT
+    assert 'call_mcp_tool' in tui.LAZY_TOOL_HINT
+    for definitions, eager in [([declaration('Read'), declaration('Small')], {'Read', 'Small'}),
+                               (mixed, {'Read', 'Later', 'Small'})]:
+        with closing(CallerTools(folder, definitions)) as caller:
+            home, _ = tui._paths(folder, {}, caller, system=system)
+            assert agent.read_text(encoding='utf-8') == (
+                tui.AGENT.replace('inheritMcp: false', 'inheritMcp: true') + tui.LAZY_TOOL_HINT + system)
+            server = json.loads((home / '.gemini/config/mcp_config.json').read_bytes())['mcpServers']['flowercaller']
+            names = [item['name'] for item in definitions]
+            assert server['tools'] == {name: {'eager': name in eager} for name in names}
+            settings = json.loads((home / tui.TRANSCRIPT.parent / 'settings.json').read_bytes())
+            assert settings['permissions']['allow'] == [f'mcp(flowercaller/{name})' for name in sorted(names)]
+            assert 'read_file(*)' in settings['permissions']['deny']
+            lazy = [name for name in names if name not in eager]
+            manifest = caller.folder / 'lazy.json'
+            if not lazy:
+                assert not manifest.exists()
+                continue
+            assert json.loads(manifest.read_bytes()) == sorted(lazy)
+            requests = [('initialize', {'protocolVersion': '2024-11-05'}), ('resources/list', {}),
+                        ('resources/read', {'uri': 'schema://Large'}), ('resources/read', {'uri': 'schema://Small'}),
+                        ('resources/read', {'uri': 'schema://Unknown'}), ('resources/read', {'uri': 'file://Large'}),
+                        ('tools/call', {'name': 'Small', 'arguments': []})]
+            packets = ''.join(json.dumps({'jsonrpc': '2.0', 'id': index, 'method': method, 'params': params}) + '\n'
+                              for index, (method, params) in enumerate(requests, 1))
+            result = run([server['command'], *server['args']], input=packets, text=True, capture_output=True,
+                         check=True, timeout=5)
+            initialized, listed, long, short, *errors = map(json.loads, result.stdout.splitlines())
+            assert initialized['result']['capabilities'] == {'tools': {}, 'resources': {}}
+            assert listed['result']['resources'] == [
+                {'uri': 'schema://' + name, 'name': name, 'mimeType': 'application/json'} for name in lazy]
+            assert [error['error']['code'] for error in errors] == [-32601, -32601, -32601]
+            for name, response in [('Large', long), ('Small', short)]:
+                contents = response['result']['contents']
+                assert (len(contents) > 1) == (name == 'Large')
+                assert all(item['uri'] == 'schema://' + name and item['mimeType'] == 'application/json'
+                           and 0 < len(item['text'].encode()) <= 8192 for item in contents)
+                expected = next(item for item in definitions if item['name'] == name)
+                assert ''.join(item['text'] for item in contents) == json.dumps(
+                    expected, ensure_ascii=False, separators=(',', ':'))
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
+                        str(artifact.REPO / 'services/orchestrator')], check=True)
+
     def test_tui_mcp_names_reserve_space_for_the_cli_prefix(self) -> None:
         """验证长工具名登记、原工具身份、参数及 stdio 回填。@return 无。"""
         candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
@@ -751,6 +825,7 @@ definitions = [{'name': name, 'description': '合成工具',
 registered, _ = mcp_declarations(definitions)
 assert [tool['name'] for tool in registered[:4]] == long_names[:4]
 assert registered[4]['name'] != long_names[4]
+definitions.append({'name': 'Lookup', 'description': '合成工具' * 5000, 'inputSchema': {'type': 'object'}})
 
 def field(tag, value):
     size = len(value)
@@ -760,6 +835,10 @@ def field(tag, value):
         size >>= 7
     return tag + length + bytes([size]) + value
 
+def raw_call(identity, name, arguments):
+    return (field(b'\x0a', identity.encode()) + field(b'\x12', name.encode())
+            + field(b'\x1a', json.dumps(arguments, ensure_ascii=False).encode()))
+
 with TemporaryDirectory() as folder:
     home = Path(folder)
     caller = CallerTools(home, definitions)
@@ -767,32 +846,50 @@ with TemporaryDirectory() as folder:
         registered = json.loads((caller.folder / 'definitions.json').read_bytes())
         wire_names = [tool['name'] for tool in registered]
         assert len(wire_names) == len(set(wire_names))
-        assert wire_names[0] == long_names[0] and wire_names[-1] == collision
+        assert wire_names[0] == long_names[0] and wire_names[-2:] == [collision, 'Lookup']
         assert all(name != wire for name, wire in zip(long_names[1:], wire_names[1:]))
+        assert caller.lazy == {'Lookup'}
         session, trajectory = str(uuid4()), str(uuid4())
         database = home / '.gemini/antigravity-cli/conversations' / (session + '.db')
         database.parent.mkdir(parents=True)
-        planned, executions, wire_calls, expected = [], [], [], []
-        execution_steps = list(range(2 * len(registered), 1, -2))
-        for index, (declared, original) in enumerate(zip(registered, definitions), 1):
+        planned, executions, wire_calls, expected, requests = [], [], [], [], []
+        execution_steps = list(range(2 * (len(registered) - 1), 1, -2))
+        for index, (declared, original) in enumerate(zip(registered[:-1], definitions[:-1]), 1):
             full = MCP_PREFIX + declared['name']
             assert len(full) <= 64
             arguments = {'toolSummary': '原始业务参数', 'count': 10}
             wired = {'arguments': arguments, 'toolSummary': '原厂摘要'}
             identity = f'fixture-call-{index}'
-            raw = (field(b'\x0a', identity.encode()) + field(b'\x12', full.encode())
-                   + field(b'\x1a', json.dumps(wired, ensure_ascii=False).encode()))
+            raw = raw_call(identity, full, wired)
             public = {'id': identity, 'name': original['name'], 'args': arguments}
             assert caller.live_call(raw) == public
             planned.append(field(b'\x3a', raw))
             executed = {**wired, 'toolSummary': '原厂执行摘要', 'arguments': {**arguments, 'count': 10.0}}
-            receipt = (field(b'\x0a', identity.encode()) + field(b'\x12', full.encode())
-                       + field(b'\x1a', json.dumps(executed, ensure_ascii=False).encode()))
+            receipt = raw_call(identity, full, executed)
             executions.append((execution_steps[index - 1], field(b'\x22', receipt)))
             expected.append({**public, 'args': {**arguments, 'count': 10.0, 'optional': False}})
             wire_calls.append({'name': full, 'args': wired})
+            requests.append({'name': declared['name'], 'arguments': {
+                'arguments': expected[-1]['args'], 'toolSummary': '信箱摘要'}})
+        for native_args, wire_args in [({'Arguments': {'count': 10}}, {'arguments': {'count': 10}}),
+                                       ({}, {}), ({'Arguments': None}, {'arguments': None})]:
+            identity = f'fixture-call-{len(expected) + 1}'
+            args = {'ServerName': 'flowercaller', 'ToolName': 'Lookup', **native_args}
+            raw = raw_call(identity, 'call_mcp_tool', args)
+            public = {'id': identity, 'name': 'Lookup', 'args': native_args.get('Arguments') or {}}
+            assert caller.live_call(raw) == public
+            planned.append(field(b'\x3a', raw))
+            execution_steps.append(max(execution_steps) + 2)
+            executions.append((execution_steps[-1], field(b'\x22', raw)))
+            expected.append(public)
+            wire_calls.append({'name': 'call_mcp_tool', 'args': args})
+            requests.append({'name': 'Lookup', **wire_args})
         builtin = {'name': 'manage_task', 'args': {}}
-        raw = field(b'\x0a', b'builtin-id') + field(b'\x12', b'manage_task') + field(b'\x1a', b'{}')
+        raw = raw_call('builtin-id', 'manage_task', {})
+        assert caller.live_call(raw) is None
+        assert caller.live_call(raw_call('list-id', 'list_resources', {'ServerName': 'flowercaller'})) is None
+        assert caller.live_call(raw_call('read-id', 'read_resource', {
+            'ServerName': 'flowercaller', 'Uri': 'schema://Lookup'})) is None
         planned.insert(1, field(b'\x3a', raw))
         executions.append((3, field(b'\x22', raw)))
         transcript = [wire_calls[0], builtin, *wire_calls[1:]]
@@ -806,9 +903,8 @@ with TemporaryDirectory() as folder:
 
         with Popen([sys.executable, '-I', '-B', stdio_script, str(caller.folder)], stdin=PIPE, stdout=PIPE) as process:
             try:
-                for index, (wire, call) in enumerate(zip(wire_names, wire_calls), 1):
-                    packet = {'jsonrpc':'2.0','id':index,'method':'tools/call','params':{'name':wire,
-                        'arguments':{'arguments':expected[index - 1]['args'], 'toolSummary': '信箱摘要'},
+                for index, params in enumerate(requests, 1):
+                    packet = {'jsonrpc':'2.0','id':index,'method':'tools/call','params':{**params,
                         '_meta':{'antigravity.google/conversation_id':session,
                         'antigravity.google/root_conversation_id':session,
                         'progressToken':f'{trajectory}:{execution_steps[index - 1]}'}}}
@@ -945,10 +1041,12 @@ with TemporaryDirectory() as folder:
         db.commit()
         assert check() is True
         db.execute('UPDATE steps SET status=8 WHERE idx=4')
-        db.execute('UPDATE steps SET metadata=? WHERE idx=6',
-                   (receipt(b'call_mcp_tool', b'{"ServerName":"flowercaller","ToolName":"Read","Arguments":{}}'),))
-        db.commit()
-        assert check() is True
+        for arguments, supported in [(b',"Arguments":[]', None), (b',"Arguments":{"count":1}', True),
+                                     (b'', True), (b',"Arguments":null', True)]:
+            args = b'{"ServerName":"flowercaller","ToolName":"Read"' + arguments + b'}'
+            db.execute('UPDATE steps SET metadata=? WHERE idx=6', (receipt(b'call_mcp_tool', args),))
+            db.commit()
+            assert check() is supported
         db.execute('UPDATE trajectory_meta SET cascade_id=?', (str(uuid4()),))
         db.commit()
         assert check() is None
@@ -2858,10 +2956,12 @@ with tempfile.TemporaryDirectory() as folder:
                 assert settle(main)[-1]['status'] == 'completed'
 
             # 单 worker 停放并释放进程后，侧路可以使用另一档模型，原结果仍可冷接续。
-            owner.config['max_workers'] = 1
-            for item in owner.idle.values():
+            with owner.condition:
+                owner.config['max_workers'] = 1
+                idle = list(owner.idle.values())
+                owner.idle.clear()
+            for item in idle:
                 item.actor.close()
-            owner.idle.clear()
             shared['session'] = 'd2' * 32
             tool_waiting.clear()
             main = submit(655, fetch_input, tools=fetch_tools, system='主轮系统提示', **shared)
