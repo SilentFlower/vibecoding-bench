@@ -360,11 +360,15 @@ class CallerTools:
             self.batch = {'database': database, 'session': answer['session'], 'step': answer['step'],
                           'transcript': answer['native_calls'], 'plan': None, 'calls': [], 'bound': {}, 'results': None}
         self._bind(diagnostic)
-        # 每个公开工具都使用自己的 MCP 实参。只在整批绑定完成后交付调用。
-        return self.batch['calls'] if self.batch['bound'] and len(self.batch['bound']) == len(self.batch['calls']) else None
+        # AGY 1.5.20 串行逐笔派发 MCP 调用。首个调用确认归属后立即交付整批计划副本，
+        # 其余调用在 deliver() 收到前一笔回包后继续逐笔绑定，避免互等触发原厂 3 分钟超时。
+        return list(self.batch['calls']) if self.batch['bound'] else None
 
     def _bind(self, diagnostic=None):
         batch = self.batch
+        pending = set(self.folder.glob('call-*')) - self.handled - set(batch['bound'].values())
+        if batch['plan'] is not None and not pending:
+            return
         with closing(sqlite3.connect(batch['database'].as_uri() + '?mode=ro', uri=True, timeout=CALLER_DB_TIMEOUT)) as db:
             # 同一只读快照避免在原厂提交下一步的同时混用两个时间点的轨迹内容。
             db.execute('BEGIN')
@@ -392,7 +396,7 @@ class CallerTools:
                 batch['plan'], batch['calls'] = calls, calls.copy()
             # 执行步可能被内置工具或其他原生步骤隔开，计划 ID 才能稳定定位回调。
             planned_ids = {call['id']: index for index, (call, _, _, _) in enumerate(external)}
-            for path in set(self.folder.glob('call-*')) - self.handled - set(batch['bound'].values()):
+            for path in pending:
                 params = json.loads(path.read_bytes())
                 meta = params.get('_meta', {})
                 if (meta.get('antigravity.google/conversation_id') != batch['session']

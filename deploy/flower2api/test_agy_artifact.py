@@ -973,6 +973,165 @@ with TemporaryDirectory() as folder:
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
                         str(artifact.REPO / 'services/orchestrator')], check=True)
 
+    def test_tui_caller_tools_unblocks_sequential_mcp_dispatch(self) -> None:
+        """核对 AGY 1.5.20 串行逐笔派发多工具时首个绑定即交付整批，不会死锁超时。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+from contextlib import closing
+import copy
+import json
+from pathlib import Path
+from select import select
+import sqlite3
+from subprocess import PIPE, Popen
+import sys
+from tempfile import TemporaryDirectory
+from time import monotonic, sleep
+from types import SimpleNamespace
+from uuid import uuid4
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime.tui_caller_tools import CallerTools, MCP_PREFIX, internal_tools_completed
+from agy_runtime.tui_caller_stdio import __file__ as stdio_script
+
+definitions = [
+    {'name': 'Read', 'description': '读文件', 'inputSchema': {'type': 'object', 'properties': {'file_path': {'type': 'string'}}}},
+    {'name': 'Edit', 'description': '改文件', 'inputSchema': {'type': 'object', 'properties': {'file_path': {'type': 'string'}, 'replace_all': {'type': 'boolean'}}}},
+    {'name': 'Lookup', 'description': '大定义工具' * 6000, 'inputSchema': {'type': 'object', 'properties': {'count': {'type': 'integer'}}}},
+]
+
+def field(tag, value):
+    size = len(value)
+    length = bytearray()
+    while size >= 128:
+        length.append(size & 127 | 128)
+        size >>= 7
+    return tag + length + bytes([size]) + value
+
+def raw_call(identity, name, arguments):
+    return (field(b'\x0a', identity.encode()) + field(b'\x12', name.encode())
+            + field(b'\x1a', json.dumps(arguments, ensure_ascii=False).encode()))
+
+with TemporaryDirectory() as folder:
+    home = Path(folder)
+    caller = CallerTools(home, definitions)
+    try:
+        assert caller.lazy == {'Lookup'}
+        session, trajectory = str(uuid4()), str(uuid4())
+        database = home / '.gemini/antigravity-cli/conversations' / (session + '.db')
+        database.parent.mkdir(parents=True)
+
+        read_full = MCP_PREFIX + 'Read'
+        edit_full = MCP_PREFIX + 'Edit'
+        planned_items = [
+            raw_call('seq-1', read_full, {'file_path': '/a', 'toolSummary': '读 A'}),
+            raw_call('builtin-1', 'manage_task', {}),
+            raw_call('seq-2', edit_full, {'file_path': '/b', 'toolSummary': '改 B'}),
+            raw_call('seq-3', 'call_mcp_tool', {'ServerName': 'flowercaller', 'ToolName': 'Lookup', 'Arguments': {'count': 2}}),
+        ]
+        transcript = [
+            {'name': read_full, 'args': {'file_path': '/a', 'toolSummary': '读 A'}},
+            {'name': 'manage_task', 'args': {}},
+            {'name': edit_full, 'args': {'file_path': '/b', 'toolSummary': '改 B'}},
+            {'name': 'call_mcp_tool', 'args': {'ServerName': 'flowercaller', 'ToolName': 'Lookup', 'Arguments': {'count': 2}}},
+        ]
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_format INTEGER,'
+                'status INTEGER, metadata BLOB, step_payload BLOB); CREATE TABLE trajectory_meta(cascade_id TEXT, trajectory_id TEXT);')
+            db.execute('INSERT INTO trajectory_meta VALUES (?, ?)', (session, trajectory))
+            db.execute('INSERT INTO steps VALUES (0, 15, 0, 3, NULL, ?)',
+                       (field(b'\xa2\x01', b''.join(field(b'\x3a', item) for item in planned_items)),))
+            # 模拟原厂串行执行：初始只落库第 1 个工具的执行步。
+            db.execute('INSERT INTO steps VALUES (2, 132, 0, 3, ?, NULL)', (field(b'\x22', planned_items[0]),))
+            db.commit()
+
+        with Popen([sys.executable, '-I', '-B', stdio_script, str(caller.folder)], stdin=PIPE, stdout=PIPE) as process:
+            try:
+                def send_call(req_id, name, arguments, step):
+                    packet = {'jsonrpc': '2.0', 'id': req_id, 'method': 'tools/call', 'params': {
+                        'name': name, 'arguments': arguments,
+                        '_meta': {'antigravity.google/conversation_id': session,
+                                  'antigravity.google/root_conversation_id': session,
+                                  'progressToken': f'{trajectory}:{step}'}}}
+                    process.stdin.write((json.dumps(packet) + '\n').encode())
+                    process.stdin.flush()
+
+                until = monotonic() + 5
+                # 只发第 1 个 MCP 调用；在收到第 1 个回包前不发第 2、3 个。
+                send_call(1, 'Read', {'file_path': '/a', 'toolSummary': '信箱摘要'}, 2)
+                while len(list(caller.folder.glob('call-*'))) < 1:
+                    assert monotonic() < until, '第 1 个 stdio 调用未到达'
+                    sleep(.01)
+
+                answer = {'session': session, 'step': 0, 'native_calls': transcript}
+                diagnostic = SimpleNamespace(facts={})
+                observed = caller.observe(home, answer, diagnostic=diagnostic)
+                assert observed == [
+                    {'id': 'seq-1', 'name': 'Read', 'args': {'file_path': '/a'}},
+                    {'id': 'seq-2', 'name': 'Edit', 'args': {'file_path': '/b'}},
+                    {'id': 'seq-3', 'name': 'Lookup', 'args': {'count': 2}},
+                ], observed
+                assert diagnostic.facts == {'native_tool_arguments_aligned': True}
+                snapshot = copy.deepcopy(observed)
+
+                results = [
+                    {'id': 'seq-1', 'name': 'Read', 'response': {'content': '文件 A'}},
+                    {'id': 'seq-2', 'name': 'Edit', 'response': {'content': '已修改 B'}},
+                    {'id': 'seq-3', 'name': 'Lookup', 'response': {'content': '查到 2 条'}, 'user_followup': '继续下一步'},
+                ]
+                caller.accept(results)
+                assert caller.deliver() is False
+                assert select([process.stdout], [], [], 2)[0], '第 1 个工具未在串行模式下立即收到回包'
+                first_reply = json.loads(process.stdout.readline())
+                assert first_reply['id'] == 1 and first_reply['result']['structuredContent'] == {'content': '文件 A'}
+
+                # 收到第 1 个回包后，原厂才执行内置工具及第 2 个调用（并补齐可选默认字段）。
+                edit_exec = raw_call('seq-2', edit_full, {'file_path': '/b', 'replace_all': False, 'toolSummary': '执行摘要'})
+                with closing(sqlite3.connect(database)) as db:
+                    db.execute('INSERT INTO steps VALUES (3, 132, 0, 3, ?, NULL)', (field(b'\x22', planned_items[1]),))
+                    db.execute('INSERT INTO steps VALUES (4, 132, 0, 3, ?, NULL)', (field(b'\x22', edit_exec),))
+                    db.commit()
+                send_call(2, 'Edit', {'file_path': '/b', 'replace_all': False, 'toolSummary': '信箱摘要'}, 4)
+                while len(list(caller.folder.glob('call-*'))) < 2:
+                    assert monotonic() < until, '第 2 个 stdio 调用未到达'
+                    sleep(.01)
+                assert caller.deliver() is False
+                assert select([process.stdout], [], [], 2)[0], '第 2 个工具未立即收到回包'
+                second_reply = json.loads(process.stdout.readline())
+                assert second_reply['id'] == 2 and second_reply['result']['structuredContent'] == {'content': '已修改 B'}
+                # 后续增量绑定不得原地改写 observe() 已交付给宿主的列表。
+                assert observed == snapshot
+
+                # 收到第 2 个回包后，原厂再派发第 3 个按需加载工具。
+                with closing(sqlite3.connect(database)) as db:
+                    db.execute('INSERT INTO steps VALUES (6, 132, 0, 3, ?, NULL)', (field(b'\x22', planned_items[3]),))
+                    db.commit()
+                send_call(3, 'Lookup', {'count': 2}, 6)
+                while len(list(caller.folder.glob('call-*'))) < 3:
+                    assert monotonic() < until, '第 3 个 stdio 调用未到达'
+                    sleep(.01)
+                while not caller.deliver():
+                    assert monotonic() < until, '整批串行回填未收口'
+                    sleep(.01)
+                assert select([process.stdout], [], [], 2)[0], '第 3 个工具未收到回包'
+                third_reply = json.loads(process.stdout.readline())
+                assert third_reply['id'] == 3 and third_reply['result'] == {
+                    'content': [
+                        {'type': 'text', 'text': '[工具结果之后的用户消息]\n继续下一步'},
+                        {'type': 'text', 'text': '查到 2 条'},
+                    ],
+                    'isError': False,
+                }
+                assert caller.batch is None and caller.used_ids == {'seq-1', 'seq-2', 'seq-3'}
+                assert internal_tools_completed(home, session, 0, 7, transcript)
+            finally:
+                process.terminate()
+    finally:
+        caller.close()
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
+                        str(artifact.REPO / 'services/orchestrator')], check=True)
+
     def test_tui_legacy_capability_uses_frozen_agent_or_completed_native_tool(self) -> None:
         """核对缺少字段的旧会话能力、SQLite 归属及已确认末步。@return 无。"""
         candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
