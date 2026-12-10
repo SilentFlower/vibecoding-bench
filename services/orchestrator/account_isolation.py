@@ -367,8 +367,10 @@ def create_environment(runtime, row: dict, account: dict, name: str, write_json)
             network_mounts[str(runtime.host_data / quota.relative_to(runtime.data))] = {
                 'bind': '/quota-accounts/' + str(account['id']), 'mode': 'ro'}
         # Docker 29 已忽略容器顶层 MAC，必须在实际网络端点上指定才能保持原画像。
+        # 账号三件套共享 network 容器的 netns，在此开启黑洞探测可让 sender 与 cli 同步生效。
         network = launch('network', network=runtime.network, hostname=fingerprint['hostname'],
             networking_config={runtime.network: runtime.client.api.create_endpoint_config(mac_address=fingerprint['mac'])},
+            sysctls={'net.ipv4.tcp_mtu_probing': '1'},
             cap_add=['NET_ADMIN'], devices=['/dev/net/tun:/dev/net/tun'], environment=environment,
             volumes=network_mounts,
             tmpfs={'/tmp': 'rw,nosuid,nodev,size=64m', '/root': 'rw,nosuid,nodev,size=64m', '/var/log': 'rw,nosuid,nodev,size=32m'})

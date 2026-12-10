@@ -364,8 +364,10 @@ class NodeDeployment:
                 V3_RELEASE=self.release, V3_ACCOUNT_RELEASE=account_release, V3_ACCOUNT_IMAGE=self.account_image,
                 V3_NETWORK=network_name, V3_INTERNAL_TOKEN=token, BENCH_DATA='/data',
                 HOST_BENCH_DATA=config.data_root, V3_UPDATE_GATE_DIR='/data/system-update-gate')
+            # 节点控制容器位于独立桥接 netns，显式开启黑洞探测以防跨机转发遇低 MTU 冻结。
             container = remote.containers.run(self.control_image, name=name, detach=True, environment=environment,
                 labels=expected, network=network.name, restart_policy={'Name': 'unless-stopped'},
+                sysctls={'net.ipv4.tcp_mtu_probing': '1'},
                 volumes={config.data_root: {'bind': '/data', 'mode': 'rw'},
                     '/var/run/docker.sock': {'bind': '/var/run/docker.sock', 'mode': 'rw'}})
         container.reload()

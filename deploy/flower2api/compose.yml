@@ -26,6 +26,9 @@ services:
     volumes:
       - ${V3_DATA_ROOT:?需要独立数据目录}/gateway:/data
     networks: [v3]
+    sysctls:
+      # 桥接容器不继承宿主机 sysctl，开启黑洞探测防止低 MTU 封装链路触发长 RTO 冻结。
+      net.ipv4.tcp_mtu_probing: "1"
     labels:
       vibebench.product: v3
       vibebench.deployment: ${V3_DEPLOYMENT_ID}
@@ -78,6 +81,9 @@ services:
       - ${V3_DATA_ROOT}/bench:/data
       - /var/run/docker.sock:/var/run/docker.sock
     networks: [v3]
+    sysctls:
+      # 桥接容器不继承宿主机 sysctl，开启黑洞探测避免跨机 SSH/控制面大包卡死。
+      net.ipv4.tcp_mtu_probing: "1"
     labels:
       vibebench.product: v3
       vibebench.deployment: ${V3_DEPLOYMENT_ID}
