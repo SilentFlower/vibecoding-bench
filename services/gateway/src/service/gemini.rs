@@ -437,6 +437,9 @@ impl ContinuationClaim {
                 phase,
             )
             .await?;
+        if phase == "orphaned" {
+            self.receipt.source_closed = true;
+        }
         self.settled = true;
         if self.is_text_history() {
             self.release_preparation();
@@ -630,6 +633,9 @@ impl ContinuationClaim {
             return Err(AppError::AgyToolReplayUnavailable);
         }
         let scope = receipt_scope(&self.receipt.scope, self.replay.session_scope.as_deref());
+        // 沿历史路径取得发送权时（原热轮已确认收口或随重启缺失），原子落盘 source_closed=1，
+        // 避免后续失败、退回或跨请求恢复保留陈旧的 source_closed=0。
+        let close_source = self.used_history;
         let started = self
             .service
             .receipts
@@ -639,6 +645,7 @@ impl ContinuationClaim {
                 &self.replay.request_id,
                 &self.replay.body_key,
                 &scope,
+                close_source,
             )
             .await;
         let started = match started {
@@ -657,6 +664,9 @@ impl ContinuationClaim {
                 &self.receipt,
                 "原工具批次的发送权已变化",
             ));
+        }
+        if close_source {
+            self.receipt.source_closed = true;
         }
         self.replay.set_sender_deadline(deadline);
         self.replay.mark_sending(attempt_id);
@@ -2093,12 +2103,15 @@ impl GeminiService {
                     && distinct
                     && (origin.scope.starts_with(TUI_PARKED_SCOPE) || verified_previous_input);
                 // 旧回执摘要含有工具目录。完整合法历史的新问题可以使用本次目录独立执行。
-                let unavailable = origin.source_closed
-                    && (matches!(origin.phase.as_str(), "orphaned" | "success")
-                        || matches!(origin.phase.as_str(), "failed" | "retry")
-                            && tui_owned
-                            && origin.body != body_key
-                        || origin.phase == "failed" && !tui_owned && origin.source.is_empty());
+                // phase="orphaned" 仅在 V2 尝试确认物理收口后落盘，无需额外依赖 source_closed=1，
+                // 以兼容升级前存量 DB 中遗留的 phase="orphaned" 且 source_closed=0 记录并自动恢复。
+                let unavailable = origin.phase == "orphaned"
+                    || origin.source_closed
+                        && (origin.phase == "success"
+                            || matches!(origin.phase.as_str(), "failed" | "retry")
+                                && tui_owned
+                                && origin.body != body_key
+                            || origin.phase == "failed" && !tui_owned && origin.source.is_empty());
                 let replay = scoped_replay(origin);
                 if origin.phase == "success" && origin.recovered && origin.body == body_key {
                     // 热路径的恢复可以覆盖原回执。只允许重读这次已完成的恢复。
@@ -2107,6 +2120,19 @@ impl GeminiService {
                         .map(Continuation::Replay)
                         .map(Some)
                         .ok_or(AppError::AgyToolResponseExpired);
+                }
+                if unavailable
+                    && let Some(closing) = replay.as_ref().filter(|replay| {
+                        readable(origin, replay) && replay.is_closing(Instant::now())
+                    })
+                {
+                    // 原回执已结算但同文重放仍处于取消收口竞态窗口，有界等待终结后可直接转入历史分叉恢复。
+                    closing
+                        .wait_terminal(deadline.min(Instant::now() + AGY_JOB_CLOSE_LIMIT))
+                        .await;
+                    if closing.pending() {
+                        return Err(AppError::AgyToolReplayUnavailable);
+                    }
                 }
                 let different_live_input = distinct
                     && replay
@@ -2265,8 +2291,10 @@ impl GeminiService {
                         mismatch()
                     });
                 }
+                // 已终结的 orphaned 回执不能继续重放失效的 503 ToolReplay，避免同文重试持续命中 tool_continuation。
                 if receipt.as_ref().is_none_or(|receipt| {
-                    !matches!(receipt.phase.as_str(), "retry" | "failed")
+                    !matches!(receipt.phase.as_str(), "retry" | "failed" | "orphaned")
+                        || (receipt.phase == "orphaned" && replay.pending())
                         || replay.request_id != receipt.attempt
                 }) {
                     return Ok(Some(Continuation::Replay(replay.clone())));
@@ -3549,8 +3577,6 @@ async fn execute(
         } else {
             deadline.min(started + transport.agy_generation_budget(streaming))
         };
-        let first_output_deadline = (streaming && search.is_none() && transport.is_agy_tui())
-            .then(|| send_deadline.min(started + AGY_TUI_FIRST_OUTPUT_TIMEOUT));
         let prompt = if search.is_none() {
             let previous_turn = claim
                 .as_ref()
@@ -3620,7 +3646,8 @@ async fn execute(
         } else {
             None
         };
-        let admission_deadline = first_output_deadline.unwrap_or(send_deadline);
+        // 准入等待受整体请求准备截止约束，避免节点维护恢复耗时超过首字窗口时误拒后续生成。
+        let admission_deadline = deadline.min(send_deadline);
         ensure_generation_time(admission_deadline)?;
         let admission_cutover = search_binding
             .as_ref()
@@ -3670,6 +3697,14 @@ async fn execute(
             Ok(result) => result?,
             Err(_) => return Err(AppError::AdmissionLimited { retry_after: 1 }),
         };
+        // 首字超时从准备与准入完成、真正开始上游派发前起算，防止节点同步或排队等待耗尽 120s 预算。
+        let first_output_deadline = agy_first_output_deadline(
+            Instant::now(),
+            send_deadline,
+            streaming,
+            search.is_some(),
+            transport.is_agy_tui(),
+        );
         break PreparedGeneration {
             account: current,
             admission,
@@ -4258,6 +4293,24 @@ fn response_ready(frame: &Value, protocol: ResponseProtocol) -> bool {
                 })
             }),
         })
+}
+
+/// 计算 V2 流式生成的首个有效输出截止，从准备与调度准入完成后起算，避免节点维护等待挤占首字预算。
+/// @param attempt_started 准备与准入完成、即将派发上游时的单调时刻。
+/// @param send_deadline 本轮上游生成的总截止。
+/// @param streaming 是否为流式响应。
+/// @param search 是否为独立联网搜索。
+/// @param is_agy_tui 是否使用 AGY V2 后端。
+/// @return 需要首帧超时保护时的单调截止，否则返回 `None`。
+fn agy_first_output_deadline(
+    attempt_started: Instant,
+    send_deadline: Instant,
+    streaming: bool,
+    search: bool,
+    is_agy_tui: bool,
+) -> Option<Instant> {
+    (streaming && !search && is_agy_tui)
+        .then(|| send_deadline.min(attempt_started + AGY_TUI_FIRST_OUTPUT_TIMEOUT))
 }
 
 fn agy_first_output_timeout() -> AppError {
@@ -5984,6 +6037,7 @@ pub(super) fn tui_history_conflict(code: &str) -> bool {
             | "agy_tui_history_unverified"
             | "agy_tui_history_cancelled"
             | "agy_tui_visible_history_required"
+            | "agy_tui_session_missing"
             | "agy_tui_session_model_changed"
             | "agy_tui_system_prompt_session_changed"
             | "agy_tui_system_reminder_history_mismatch"
@@ -6179,6 +6233,7 @@ async fn tui_tool_history_conflicts_resend_only_before_submission() {
         "agy_tui_system_reminder_history_mismatch",
         "agy_tui_history_mismatch",
         "agy_tui_history_unverified",
+        "agy_tui_session_missing",
         "agy_tui_session_model_changed",
         "agy_tui_system_prompt_session_changed",
     ];
@@ -6196,6 +6251,7 @@ async fn tui_tool_history_conflicts_resend_only_before_submission() {
         ]);
     let text = [
         (true, "agy_tui_session_model_changed", false, StatusCode::OK),
+        (true, "agy_tui_session_missing", false, StatusCode::OK),
         (true, "agy_tui_history_mismatch", false, StatusCode::OK),
         (true, "agy_tui_history_mismatch", true, StatusCode::CONFLICT),
         (
@@ -6375,6 +6431,100 @@ async fn tui_tool_history_conflicts_resend_only_before_submission() {
             "{code}"
         );
     }
+    // 空闲超回执 TTL（claim=None）且携带历史工具对与新追问时，原会话 .db 缺失也应自动 history_fork 自愈。
+    let idle_missing_body = json!({"contents":[
+        {"role":"user","parts":[{"text":"原问题"}]},
+        {"role":"model","parts":[{"functionCall":{"id":"call-expired","name":"Read","args":{"path":"  a\nb "}}}]},
+        {"role":"user","parts":[
+            {"functionResponse":{"id":"call-expired","name":"Read","response":{}}},
+            {"text":"继续任务"}
+        ]}
+    ]});
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let native = AgyModelId::Number(36);
+    let attempt = Uuid::new_v4().to_string();
+    let admission = acquire_admission(&account_svc, &account, deadline)
+        .await
+        .unwrap();
+    let mut output = GeminiOutput {
+        primary: None,
+        replay: None,
+        protocol: ResponseProtocol::Messages,
+        first_output_deadline: None,
+        delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
+        first_output_ready: false,
+    };
+    let upstream = client
+        .get(format!(
+            "{endpoint}/fixture/{attempt}/agy_tui_session_missing/0"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let scheduling = account_svc.begin_agy_scheduling(None, model, false);
+    let before = submissions.load(Ordering::SeqCst);
+    let trace = TraceContext::for_protocol(diagnostics_store.clone(), "antigravity", "messages");
+    let policy = AgySystemPromptPolicy::default();
+    let observation = AgyAttemptTrace::begin(
+        Some(&trace),
+        &account,
+        model,
+        &native,
+        transport.execution_location(),
+        snapshot.credential_generation,
+        &policy,
+        &attempt,
+        &idle_missing_body,
+        false,
+    );
+    drive(
+        upstream,
+        service.clone(),
+        "idle-missing-req",
+        attempt,
+        Utc::now(),
+        Some(trace),
+        observation,
+        false,
+        false,
+        false,
+        None,
+        token.id,
+        account.clone(),
+        RoutedModel {
+            requested: model.into(),
+            resolved: model.into(),
+        },
+        idle_missing_body.clone(),
+        Vec::new(),
+        None,
+        deadline,
+        admission,
+        transport.clone(),
+        account_svc.clone(),
+        snapshot.clone(),
+        native,
+        policy,
+        false,
+        false,
+        scheduling,
+        None,
+        ResponseProtocol::Messages,
+        Some("fixture-session".into()),
+        None,
+        true,
+        false,
+        None,
+        None,
+        None,
+        &mut output,
+        stops::VisibleStops::new(&idle_missing_body).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(submissions.load(Ordering::SeqCst), before + 1);
     server.abort();
 }
 
@@ -7039,6 +7189,443 @@ async fn first_output_timeout_retries_wait_for_receipt_settlement() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
     }
+}
+
+/// 核对重启后缺失原热轮的 waiting 回执在提交时同步闭源，超时落盘 orphaned 后不再重放 503，
+/// 且同文重试与追加“继续”均沿独立历史分叉自愈。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn restarted_waiting_receipt_closes_source_and_orphaned_recovers_without_replay_loop() {
+    use chrono::Utc;
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+
+    use crate::store::{account_store::AccountStore, db};
+
+    install_default_drivers();
+    let pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    db::migrate(&pool, "sqlite").await.unwrap();
+    sqlx::query("INSERT INTO accounts(id,name,email,platform,token,device_id) VALUES(27,'fixture','fixture@example.test','antigravity','','')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let account = AccountStore::new(pool.clone(), "sqlite".into())
+        .get_by_id(27)
+        .await
+        .unwrap();
+    let service = Arc::new(GeminiService::new(pool));
+    let token = ApiToken {
+        id: 10,
+        name: "fixture".into(),
+        token: "fixture".into(),
+        allowed_accounts: String::new(),
+        blocked_accounts: String::new(),
+        status: ApiTokenStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let model = "gemini-synthetic";
+    let session = "restarted-session";
+    let protocol = ResponseProtocol::Messages;
+    let deadline = Instant::now() + Duration::from_secs(1800);
+    let body = json!({"contents":[
+        {"role":"user","parts":[{"text":"合成任务"}]},
+        {"role":"model","parts":[{"functionCall":{"id":"call_restart","name":"Read","args":{}}}]},
+        {"role":"user","parts":[{"functionResponse":{"id":"call_restart","name":"Read","response":{"ok":true}}}]}
+    ]});
+    let batch = ToolBatch::read(&body).unwrap().unwrap();
+    let key = BatchKey::new(token.id, model, batch.prefix(), &batch.calls);
+    let waiting = Receipt::new(
+        &key,
+        account.id,
+        tool_scope(true, Some(session)),
+        Some("pre-restart-source"),
+        vec![None],
+    );
+    assert!(!waiting.source_closed);
+    assert!(service.receipts.insert(&key, &waiting).await.unwrap());
+
+    let read = async |payload: &Value, request: &str, user_followup: bool| {
+        service
+            .continuation(
+                &token,
+                model,
+                payload,
+                &[],
+                Some(session),
+                protocol,
+                user_followup,
+                request,
+                deadline,
+                None,
+            )
+            .await
+    };
+    let prepare = |next: Continuation, request: &str, payload: &Value| {
+        let Continuation::History(key, body_key, receipt) = next else {
+            panic!("应沿历史路径取得发送权");
+        };
+        let Continuation::Generate(_, _, claim) = service
+            .begin_history(
+                &key,
+                body_key,
+                receipt,
+                &token,
+                &account,
+                model,
+                &AgyModelId::Number(36),
+                protocol,
+                Some(session),
+                request,
+                deadline,
+                None,
+                payload,
+            )
+            .unwrap()
+        else {
+            panic!("应取得独立历史发送权");
+        };
+        (key, claim)
+    };
+
+    // 1. 重启后内存 turns 为空，waiting 回执走独立历史并在 begin_submission 原子置位 source_closed=1。
+    let first_next = read(&body, "4f0983ea", false)
+        .await
+        .unwrap()
+        .expect("缺失原热轮时应走持久回执历史路径");
+    let (_, mut first) = prepare(first_next, "4f0983ea", &body);
+    assert!(first.independent_history);
+    first
+        .begin_submission("native-4f0983ea", deadline)
+        .await
+        .unwrap();
+    let sending = service.receipts.find(&key).await.unwrap().unwrap();
+    assert_eq!(sending.phase, "sending");
+    assert!(sending.source_closed);
+
+    // 在途并发同文重试仍共享原 ToolReplay，防止并发双发。
+    assert!(matches!(
+        read(&body, "parallel-in-flight", false).await.unwrap(),
+        Some(Continuation::Replay(reader)) if Arc::ptr_eq(&reader, &first.replay)
+    ));
+
+    // 2. 首输出超时：先标 closing 并落盘 orphaned，再终结 ToolReplay。
+    // 落盘后、output.fail 终结前的竞态重试应等待终结并直接转入历史分叉恢复。
+    let (tx, _rx) = mpsc::channel(2);
+    let mut output = GeminiOutput {
+        primary: Some(tx),
+        replay: Some(first.replay.clone()),
+        protocol,
+        first_output_deadline: Some(Instant::now()),
+        delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
+        first_output_ready: false,
+    };
+    first.replay.set_first_output_deadline(Some(Instant::now()));
+    first.replay.mark_closing();
+    first.finish_failure("orphaned").await.unwrap();
+    let orphaned = service.receipts.find(&key).await.unwrap().unwrap();
+    assert_eq!(orphaned.phase, "orphaned");
+    assert!(orphaned.source_closed);
+
+    let mut race_retry = Box::pin(read(&body, "race-retry", false));
+    assert!(
+        timeout_at(Instant::now() + Duration::from_millis(25), race_retry.as_mut())
+            .await
+            .is_err()
+    );
+    output.fail(agy_first_output_timeout()).await;
+    let recovered_next = race_retry
+        .await
+        .unwrap()
+        .expect("收口结束后竞态重试应直接转入历史分叉");
+    assert!(matches!(
+        &recovered_next,
+        Continuation::History(fork, _, Some(next)) if fork.history_fork.is_some() && next.recovered
+    ));
+
+    // 3. ToolReplay 仍在内存保留期内（已终结为 503），同文重试绝不能再返回 Continuation::Replay（503 tool_continuation）。
+    assert!(
+        service
+            .registry()
+            .replays
+            .get(&key.exact)
+            .is_some_and(|replay| replay.retained(Instant::now()))
+    );
+    let same_body_next = read(&body, "same-body-retry", false)
+        .await
+        .unwrap()
+        .expect("orphaned 后的同文重试应进入独立历史分叉");
+    assert!(matches!(
+        &same_body_next,
+        Continuation::History(fork, _, Some(next)) if fork.history_fork.is_some() && next.recovered
+    ));
+    let (_, mut retry_claim) = prepare(same_body_next, "same-body-retry", &body);
+    retry_claim
+        .begin_submission("native-same-body-retry", deadline)
+        .await
+        .unwrap();
+    retry_claim.replay.finish(Ok(()));
+    retry_claim.finish_success().await;
+
+    // 4. 用户追加新输入“继续”同样走独立历史分叉，绝不返回 409。
+    let mut followup = body.clone();
+    followup["contents"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user","parts":[{"text":"继续"}]}));
+    let followup_next = read(&followup, "user-continue", true)
+        .await
+        .unwrap()
+        .expect("orphaned 后追加继续应进入独立历史分叉");
+    assert!(matches!(
+        &followup_next,
+        Continuation::History(fork, _, Some(next)) if fork.history_fork.is_some() && next.recovered
+    ));
+    let (_, mut followup_claim) = prepare(followup_next, "user-continue", &followup);
+    followup_claim
+        .begin_submission("native-user-continue", deadline)
+        .await
+        .unwrap();
+    followup_claim.replay.finish(Ok(()));
+    followup_claim.finish_success().await;
+}
+
+/// 核对升级前 DB 中已存量的 `phase='orphaned', source_closed=0` 记录，
+/// 在下一次同文重试或追加“继续”时均可自动安全恢复，且仍严格校验归属隔离。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn legacy_orphaned_receipt_with_unclosed_source_self_heals_on_retry_and_followup() {
+    use chrono::Utc;
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+
+    use crate::store::{account_store::AccountStore, db};
+
+    install_default_drivers();
+    let pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    db::migrate(&pool, "sqlite").await.unwrap();
+    sqlx::query("INSERT INTO accounts(id,name,email,platform,token,device_id) VALUES(27,'fixture','fixture@example.test','antigravity','','')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let account = AccountStore::new(pool.clone(), "sqlite".into())
+        .get_by_id(27)
+        .await
+        .unwrap();
+    let service = Arc::new(GeminiService::new(pool));
+    let token = ApiToken {
+        id: 10,
+        name: "fixture".into(),
+        token: "fixture".into(),
+        allowed_accounts: String::new(),
+        blocked_accounts: String::new(),
+        status: ApiTokenStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let model = "gemini-synthetic";
+    let session = "legacy-orphaned-session";
+    let protocol = ResponseProtocol::Messages;
+    let deadline = Instant::now() + Duration::from_secs(1800);
+    let body = json!({"contents":[
+        {"role":"user","parts":[{"text":"历史任务"}]},
+        {"role":"model","parts":[{"functionCall":{"id":"call_legacy","name":"Read","args":{}}}]},
+        {"role":"user","parts":[{"functionResponse":{"id":"call_legacy","name":"Read","response":{"result":"ok"}}}]}
+    ]});
+    let batch = ToolBatch::read(&body).unwrap().unwrap();
+    let key = BatchKey::new(token.id, model, batch.prefix(), &batch.calls);
+    let orig_body_key = batch.body_key(token.id, model, &body).unwrap();
+    // 直接构造线上存量脏状态：phase='orphaned', recovered=0, source_closed=0。
+    let mut legacy = Receipt::new(
+        &key,
+        account.id,
+        tool_scope(true, Some(session)),
+        Some("old-source"),
+        vec![None],
+    );
+    legacy.phase = "orphaned".into();
+    legacy.attempt = "4f0983ea".into();
+    legacy.body = orig_body_key.clone();
+    legacy.recovered = false;
+    legacy.source_closed = false;
+    assert!(service.receipts.insert(&key, &legacy).await.unwrap());
+
+    // 同时模拟内存残留已终结的 503 ToolReplay，确认不会再次命中 503 tool_continuation。
+    let stale_replay = service
+        .new_replay(
+            &legacy,
+            "4f0983ea",
+            orig_body_key,
+            Some(session),
+            None,
+            deadline,
+            None,
+        )
+        .unwrap();
+    stale_replay.mark_sending("native-4f0983ea");
+    stale_replay.finish(Err(agy_first_output_timeout()));
+    service
+        .registry()
+        .replays
+        .insert(legacy.key.clone(), stale_replay);
+
+    let read = async |caller: &ApiToken, payload: &Value, sess: &str, user_followup: bool| {
+        service
+            .continuation(
+                caller,
+                model,
+                payload,
+                &[],
+                Some(sess),
+                protocol,
+                user_followup,
+                "heal-req",
+                deadline,
+                None,
+            )
+            .await
+    };
+
+    // 1. 同文重试自动走历史分叉恢复，不返回 503 也不返回 409。
+    let Some(Continuation::History(same_fork, same_body_key, Some(same_next))) =
+        read(&token, &body, session, false).await.unwrap()
+    else {
+        panic!("存量 orphaned + source_closed=0 同文重试应自动恢复");
+    };
+    assert!(same_fork.history_fork.is_some());
+    assert!(same_next.recovered);
+    assert!(same_next.source_closed);
+    let Continuation::Generate(_, _, mut same_claim) = service
+        .begin_history(
+            &same_fork,
+            same_body_key,
+            Some(same_next),
+            &token,
+            &account,
+            model,
+            &AgyModelId::Number(36),
+            protocol,
+            Some(session),
+            "heal-same",
+            deadline,
+            None,
+            &body,
+        )
+        .unwrap()
+    else {
+        panic!("同文恢复分叉应取得发送权");
+    };
+    same_claim
+        .begin_submission("native-heal-same", deadline)
+        .await
+        .unwrap();
+    same_claim.replay.finish(Ok(()));
+    same_claim.finish_success().await;
+
+    // 2. 用户追加“继续”同样走历史分叉恢复，绝不 409。
+    let mut continued = body.clone();
+    continued["contents"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user","parts":[{"text":"继续"}]}));
+    let Some(Continuation::History(cont_fork, cont_body_key, Some(cont_next))) =
+        read(&token, &continued, session, true).await.unwrap()
+    else {
+        panic!("存量 orphaned + source_closed=0 追加继续应自动恢复");
+    };
+    assert!(cont_fork.history_fork.is_some());
+    assert!(cont_next.recovered);
+    assert!(cont_next.source_closed);
+    let Continuation::Generate(_, _, mut cont_claim) = service
+        .begin_history(
+            &cont_fork,
+            cont_body_key,
+            Some(cont_next),
+            &token,
+            &account,
+            model,
+            &AgyModelId::Number(36),
+            protocol,
+            Some(session),
+            "heal-continue",
+            deadline,
+            None,
+            &continued,
+        )
+        .unwrap()
+    else {
+        panic!("追问恢复分叉应取得发送权");
+    };
+    cont_claim
+        .begin_submission("native-heal-continue", deadline)
+        .await
+        .unwrap();
+    cont_claim.replay.finish(Ok(()));
+    cont_claim.finish_success().await;
+
+    // 3. 非原会话或非原令牌仍严格隔离拒绝。
+    let mut foreign_token = token.clone();
+    foreign_token.id += 1;
+    assert!(matches!(
+        read(&foreign_token, &body, session, false).await,
+        Err(AppError::AgyInput {
+            reason: "AGY_TOOL_RESULT_MISMATCH",
+            ..
+        })
+    ));
+    assert!(matches!(
+        read(&token, &body, "other-session", false).await,
+        Err(AppError::AgyInput {
+            reason: "AGY_TOOL_RESULT_MISMATCH",
+            ..
+        })
+    ));
+}
+
+/// 核对 V2 流式首字截止从准备与准入完成后起算，不受节点同步或排队等待挤占，同时受总生成截止上限约束。@return 无。
+#[cfg(test)]
+#[test]
+fn first_output_deadline_starts_after_preparation_wait() {
+    let started = Instant::now();
+    // 模拟节点维护同步耗时 87 秒后才进入上游派发，长流总预算 1800 秒。
+    let attempt_started = started + Duration::from_secs(87);
+    let long_send_deadline = started + Duration::from_secs(1800);
+    assert_eq!(
+        agy_first_output_deadline(attempt_started, long_send_deadline, true, false, true),
+        Some(attempt_started + AGY_TUI_FIRST_OUTPUT_TIMEOUT)
+    );
+    // 即便准备等待超过 120 秒（仍在 240 秒总准备预算内），真正派发时仍给足 120 秒首字预算。
+    let slow_attempt_started = started + Duration::from_secs(130);
+    let request_deadline = started + Duration::from_secs(AGY_REQUEST_SECONDS as u64);
+    assert!(request_deadline.min(long_send_deadline) > slow_attempt_started);
+    assert_eq!(
+        agy_first_output_deadline(slow_attempt_started, long_send_deadline, true, false, true),
+        Some(slow_attempt_started + AGY_TUI_FIRST_OUTPUT_TIMEOUT)
+    );
+    // 非长流总生成截止更短时，首字截止不超过总生成截止。
+    let short_send_deadline = attempt_started + Duration::from_secs(40);
+    assert_eq!(
+        agy_first_output_deadline(attempt_started, short_send_deadline, true, false, true),
+        Some(short_send_deadline)
+    );
+    assert_eq!(
+        agy_first_output_deadline(attempt_started, long_send_deadline, false, false, true),
+        None
+    );
+    assert_eq!(
+        agy_first_output_deadline(attempt_started, long_send_deadline, true, true, true),
+        None
+    );
+    assert_eq!(
+        agy_first_output_deadline(attempt_started, long_send_deadline, true, false, false),
+        None
+    );
 }
 
 /// 核对旧终态后的追问与原样重试分别持有独立回执。@return 无。
@@ -9617,6 +10204,15 @@ async fn drive(
                 || trusted_tui && tui_rejected_before_send(
                     &event, registered, submission_progress, snapshot.credential_generation,
                 );
+            tracing::warn!(
+                account_id = account.id,
+                request_id,
+                attempt_id = %attempt_id,
+                code,
+                unsent_rejection,
+                history_fork,
+                "AGY原生拒绝事件"
+            );
             if capture_requested
                 && (!registered || unsent_rejection)
                 && trusted_tui
@@ -9715,7 +10311,16 @@ async fn drive(
                     && (event["tui_text_timeout_replay"] != true || successor_takeover)
                     && (text_history && (tui_history_conflict(code) || fork_allowed && occupied
                             || successor_takeover)
-                        || (gemini_text_history || paired_tools && claim.is_some())
+                        || (gemini_text_history
+                            || paired_tools && claim.is_some()
+                            // 空闲超回执 TTL 或多轮图文会话的原 .db 已缺失且确认发送前拒绝，直接冷导入自愈。
+                            || explicit_session.is_some()
+                                && matches!(protocol, ResponseProtocol::Messages)
+                                && code == "agy_tui_session_missing"
+                                && body["contents"]
+                                    .as_array()
+                                    .is_some_and(|contents| contents.len() > 1)
+                                && (!has_tool_result(&body) || paired_tools))
                             && tui_history_conflict(code)
                         || complete_history && (fork_allowed || closed_tool_source && occupied
                             || user_followup && occupied))

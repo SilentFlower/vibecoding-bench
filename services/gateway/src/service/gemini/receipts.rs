@@ -354,7 +354,7 @@ impl ReceiptStore {
         })
     }
 
-    /// 原子取得实际发送权。@param previous 原快照。@param fresh 首次历史的批次。@param attempt 本次请求。@param body 正文摘要。@param scope 会话。@return 取得发送权。
+    /// 原子取得实际发送权。@param previous 原快照。@param fresh 首次历史的批次。@param attempt 本次请求。@param body 正文摘要。@param scope 会话。@param close_source 原热轮已缺失或确认收口时同步置位 `source_closed=1`。@return 取得发送权。
     pub(super) async fn start_sending(
         &self,
         previous: &Receipt,
@@ -362,24 +362,40 @@ impl ReceiptStore {
         attempt: &str,
         body: &str,
         scope: &str,
+        close_source: bool,
     ) -> Result<bool, AppError> {
         if let Some(key) = fresh {
             let mut next = previous.clone();
             next.phase = "sending".into();
             next.attempt = attempt.into();
             next.body = body.into();
+            next.source_closed |= close_source;
             return self.insert(key, &next).await;
         }
+        // 原热轮随重启消失并切入独立历史时，须与发送权 CAS 原子落盘 source_closed=1，
+        // 避免后续失败或回退保留陈旧的 source_closed=0 阻断历史恢复。
         let row = sqlx::query(
             "UPDATE agy_tool_receipts SET phase='sending',attempt_id=$1,body_key=$2,
-                recovered=$3,expires_ms=$4,session_scope=CASE WHEN session_scope='' THEN $9 ELSE session_scope END
+                recovered=$3,expires_ms=$4,
+                session_scope=CASE WHEN session_scope='' THEN $9 ELSE session_scope END,
+                source_closed=CASE WHEN $10=1 THEN 1 ELSE source_closed END
              WHERE batch_key=$5 AND (phase=$6 OR ($6='waiting' AND phase='ready'))
                  AND attempt_id=$7 AND expires_ms>$8
                  AND (session_scope='' OR session_scope=$9)",
         )
-        .bind(attempt).bind(body).bind(i64::from(previous.recovered || previous.phase == "retry"))
-        .bind(expires()).bind(&previous.key).bind(&previous.phase).bind(&previous.attempt)
-        .bind(now_ms() as i64).bind(scope).execute(&self.0).await.map_err(storage_error)?;
+        .bind(attempt)
+        .bind(body)
+        .bind(i64::from(previous.recovered || previous.phase == "retry"))
+        .bind(expires())
+        .bind(&previous.key)
+        .bind(&previous.phase)
+        .bind(&previous.attempt)
+        .bind(now_ms() as i64)
+        .bind(scope)
+        .bind(i64::from(close_source))
+        .execute(&self.0)
+        .await
+        .map_err(storage_error)?;
         Ok(row.rows_affected() == 1)
     }
 
@@ -415,8 +431,12 @@ impl ReceiptStore {
         from: &str,
         to: &str,
     ) -> Result<bool, AppError> {
+        // orphaned 仅在 V2 尝试确认物理收口后落盘，此时原热轮已不再存活，同步置位 source_closed=1。
         let row = sqlx::query(
-            "UPDATE agy_tool_receipts SET phase=$1,expires_ms=$2
+            "UPDATE agy_tool_receipts
+             SET phase=$1,
+                 source_closed=CASE WHEN $1='orphaned' THEN 1 ELSE source_closed END,
+                 expires_ms=$2
              WHERE batch_key=$3 AND attempt_id=$4 AND phase=$5",
         )
         .bind(to)
@@ -508,7 +528,7 @@ mod tests {
         assert_eq!(waiting.phase, "waiting");
         assert!(
             !store
-                .start_sending(&waiting, None, "wrong-session", "same-body", "other")
+                .start_sending(&waiting, None, "wrong-session", "same-body", "other", false)
                 .await
                 .unwrap()
         );
@@ -523,10 +543,10 @@ mod tests {
         let ready = store.find(&key).await.unwrap().unwrap();
         assert_eq!(ready.phase, "ready");
         assert_eq!(ready.scope, "parked");
-        assert!(!store.start_sending(&waiting, None, "stale", "same-body", "session").await.unwrap());
+        assert!(!store.start_sending(&waiting, None, "stale", "same-body", "session", false).await.unwrap());
         let (left, right) = tokio::join!(
-            store.start_sending(&ready, None, "first", "same-body", "parked"),
-            store.start_sending(&ready, None, "parallel", "same-body", "parked"),
+            store.start_sending(&ready, None, "first", "same-body", "parked", false),
+            store.start_sending(&ready, None, "parallel", "same-body", "parked", false),
         );
         let winner = if left.unwrap() {
             assert!(!right.unwrap());
@@ -553,13 +573,13 @@ mod tests {
         assert_eq!(retry.body, "same-body");
         assert!(
             restarted
-                .start_sending(&retry, None, "recovery-unsent", "same-body", "parked")
+                .start_sending(&retry, None, "recovery-unsent", "same-body", "parked", false)
                 .await
                 .unwrap()
         );
         assert!(
             !restarted
-                .start_sending(&retry, None, "duplicate", "same-body", "parked")
+                .start_sending(&retry, None, "duplicate", "same-body", "parked", false)
                 .await
                 .unwrap()
         );
@@ -573,7 +593,7 @@ mod tests {
         assert!(!restored.recovered);
         assert!(
             restarted
-                .start_sending(&restored, None, "recovery", "same-body", "parked")
+                .start_sending(&restored, None, "recovery", "same-body", "parked", false)
                 .await
                 .unwrap()
         );
@@ -603,7 +623,7 @@ mod tests {
         let second = Receipt::new(&fresh_key, 19, "session".into(), None, vec![None]);
         assert!(
             restarted
-                .start_sending(&first, Some(&fresh_key), "fresh", "same-body", "session")
+                .start_sending(&first, Some(&fresh_key), "fresh", "same-body", "session", false)
                 .await
                 .unwrap()
         );
@@ -614,7 +634,8 @@ mod tests {
                     Some(&fresh_key),
                     "parallel",
                     "same-body",
-                    "session"
+                    "session",
+                    false,
                 )
                 .await
                 .unwrap()
@@ -632,6 +653,51 @@ mod tests {
             .await
             .unwrap();
         assert!(restarted.find(&fresh_key).await.unwrap().is_none());
+
+        // 核对重启后缺失原热轮的 waiting 回执在 close_source=true 与 orphaned 收口时均同步闭源。
+        let orphan_calls = [json!({"id":uuid::Uuid::new_v4().to_string(),"name":"Read","args":{}})];
+        let orphan_key = BatchKey::new(7, "fixture", &prefix, &orphan_calls);
+        let orphan_waiting = Receipt::new(&orphan_key, 18, "tui:session".into(), Some("old-source"), vec![None]);
+        assert!(restarted.insert(&orphan_key, &orphan_waiting).await.unwrap());
+        let snapshot = restarted.find(&orphan_key).await.unwrap().unwrap();
+        assert!(!snapshot.source_closed);
+        assert!(
+            restarted
+                .start_sending(&snapshot, None, "cold-unsent", "same-body", "tui:session", true)
+                .await
+                .unwrap()
+        );
+        let sending = restarted.find(&orphan_key).await.unwrap().unwrap();
+        assert!(sending.source_closed);
+        restarted
+            .restore_unsent(&snapshot, "cold-unsent", false)
+            .await
+            .unwrap();
+        let ready_after_restore = restarted.find(&orphan_key).await.unwrap().unwrap();
+        assert_eq!(ready_after_restore.phase, "ready");
+        assert!(ready_after_restore.source_closed);
+
+        let direct_orphan_calls = [json!({"id":uuid::Uuid::new_v4().to_string(),"name":"Read","args":{}})];
+        let direct_orphan_key = BatchKey::new(7, "fixture", &prefix, &direct_orphan_calls);
+        let direct_waiting = Receipt::new(&direct_orphan_key, 18, "tui:session".into(), Some("hot-source"), vec![None]);
+        assert!(restarted.insert(&direct_orphan_key, &direct_waiting).await.unwrap());
+        let direct_snapshot = restarted.find(&direct_orphan_key).await.unwrap().unwrap();
+        assert!(
+            restarted
+                .start_sending(&direct_snapshot, None, "hot-attempt", "same-body", "tui:session", false)
+                .await
+                .unwrap()
+        );
+        assert!(!restarted.find(&direct_orphan_key).await.unwrap().unwrap().source_closed);
+        assert!(
+            restarted
+                .transition(&direct_orphan_key.exact, "hot-attempt", "sending", "orphaned")
+                .await
+                .unwrap()
+        );
+        let orphaned_entry = restarted.find(&direct_orphan_key).await.unwrap().unwrap();
+        assert_eq!(orphaned_entry.phase, "orphaned");
+        assert!(orphaned_entry.source_closed);
         pool.close().await;
     }
 
