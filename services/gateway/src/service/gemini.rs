@@ -4930,6 +4930,21 @@ fn tui_recovery_exit(event: &Value, generation: i64, previous: Option<(&str, &st
             .is_some_and(|revision| previous.is_none_or(|(_, expected)| revision == expected))
 }
 
+/// 核对 V2 作业在排空取消时收到的已认证 `cancelled` 终态回执（不要求 `tool_history_ready`）。
+/// @param event 已通过 `job_close_matches` 的 `job_finalized` 事件。
+/// @param generation 当前请求冻结的凭据代次；若回执携带该字段则须一致。
+/// @param previous 热工具续轮的原尝试与内核修订；存在时须与修订一致。
+/// @return 经核验为同一 V2 内核主动取消收口时为真。
+fn tui_cancelled_exit(event: &Value, generation: i64, previous: Option<(&str, &str)>) -> bool {
+    event["status"].as_str() == Some("cancelled")
+        && event
+            .get("credential_generation")
+            .filter(|value| !value.is_null())
+            .is_none_or(|value| value.as_i64() == Some(generation))
+        && tui_adapter_revision(event)
+            .is_some_and(|revision| previous.is_none_or(|(_, expected)| revision == expected))
+}
+
 fn event_environment_matches(event: &Value, location: Option<&ExecutionLocation>) -> bool {
     location.is_some_and(|location| {
         event["environment_id"] == location.environment_id
@@ -6439,6 +6454,623 @@ async fn tui_hot_continuation_native_tool_mismatch_orphans_and_recovers_via_hist
                 retry,
                 Err(AppError::AgyToolContinuationTerminal { .. })
             ));
+        }
+    }
+
+    server.abort();
+}
+
+/// 核对 `tui_cancelled_exit` 仅认可状态为 `cancelled`、内核修订匹配且可选凭据代次一致的 V2 收口回执。@return 无。
+#[cfg(test)]
+#[test]
+fn tui_cancelled_exit_verifies_status_revision_and_optional_generation() {
+    let revision = "a".repeat(64);
+    let base = json!({
+        "type": "job_finalized",
+        "status": "cancelled",
+        "backend": "agy_tui",
+        "protocol_version": 2,
+        "source_sha256": AGY_CANDIDATE_SHA256,
+        "adapter_revision": revision,
+        "credential_generation": 3,
+    });
+    let previous = Some(("prev-attempt", revision.as_str()));
+    assert!(tui_cancelled_exit(&base, 3, previous));
+    assert!(tui_cancelled_exit(&base, 3, None));
+
+    // 远端无诊断事实或 abandoned 路径允许省略 credential_generation。
+    let mut without_gen = base.clone();
+    without_gen.as_object_mut().unwrap().remove("credential_generation");
+    assert!(tui_cancelled_exit(&without_gen, 3, previous));
+
+    let mut null_gen = base.clone();
+    null_gen["credential_generation"] = Value::Null;
+    assert!(tui_cancelled_exit(&null_gen, 3, previous));
+
+    // 显式携带不匹配凭据代次、错误修订或非 cancelled 状态时必须拒绝。
+    for (field, bad) in [
+        ("credential_generation", json!(4)),
+        ("credential_generation", json!("3")),
+        ("adapter_revision", json!("b".repeat(64))),
+        ("status", json!("error")),
+        ("status", json!("completed")),
+    ] {
+        let mut bad_event = base.clone();
+        bad_event[field] = bad;
+        assert!(!tui_cancelled_exit(&bad_event, 3, previous), "field={field}");
+    }
+}
+
+/// 核对热工具续轮在 `system_update` cutover 排空取消时的回执结算边界：
+/// - 送达前且零可见输出收到已认证 `job_finalized(status="cancelled")`（不含 `tool_history_ready`）时结算为 `orphaned`（`source_closed=1`），
+///   且后续同体重试通过 `Continuation::History` 历史分叉恢复而非 409；
+/// - 工具结果已送达（含 cutover 触发后在途到达）但缺少 `tool_history_ready`、已输出可见帧、
+///   `job_finalized` 状态非 `cancelled` 或缺少 `job_finalized` 时仍维持 `failed` 保护；
+/// - cutover 触发后在途到达 `tool_results_delivered` 且附带 `tool_history_ready=true` 时命中 `history_ready` 正常恢复。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn tui_hot_continuation_system_update_cutover_orphans_pre_delivery_and_protects_boundaries() {
+    use axum::routing::{get, post};
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use tokio::net::TcpListener;
+    use tokio::sync::{Notify, watch};
+
+    use crate::service::agy_contract::AGY_TUI_STREAM_SECONDS;
+    use crate::service::system_update::CutoverScope;
+    use crate::store::{
+        account_store::AccountStore, db, memory::MemoryStore, settings_store::SettingsStore,
+    };
+
+    #[derive(Clone, Copy)]
+    enum DeliveryTiming {
+        None,
+        BeforeCutover,
+        InFlightAfterCutover,
+    }
+
+    #[derive(Clone, Copy)]
+    struct CutoverCase {
+        name: &'static str,
+        delivery: DeliveryTiming,
+        visible_before_cutover: bool,
+        finalized_status: Option<&'static str>,
+        tool_history_ready: bool,
+        include_cred_gen: bool,
+        expect_orphaned: bool,
+    }
+
+    let cases = [
+        CutoverCase {
+            name: "pre_delivery_cancelled",
+            delivery: DeliveryTiming::None,
+            visible_before_cutover: false,
+            finalized_status: Some("cancelled"),
+            tool_history_ready: false,
+            include_cred_gen: true,
+            expect_orphaned: true,
+        },
+        CutoverCase {
+            name: "pre_delivery_cancelled_without_cred_gen",
+            delivery: DeliveryTiming::None,
+            visible_before_cutover: false,
+            finalized_status: Some("cancelled"),
+            tool_history_ready: false,
+            include_cred_gen: false,
+            expect_orphaned: true,
+        },
+        CutoverCase {
+            name: "delivered_before_cutover_without_history_ready",
+            delivery: DeliveryTiming::BeforeCutover,
+            visible_before_cutover: false,
+            finalized_status: Some("cancelled"),
+            tool_history_ready: false,
+            include_cred_gen: true,
+            expect_orphaned: false,
+        },
+        CutoverCase {
+            name: "delivered_in_flight_after_cutover_without_history_ready",
+            delivery: DeliveryTiming::InFlightAfterCutover,
+            visible_before_cutover: false,
+            finalized_status: Some("cancelled"),
+            tool_history_ready: false,
+            include_cred_gen: true,
+            expect_orphaned: false,
+        },
+        CutoverCase {
+            name: "delivered_in_flight_after_cutover_with_history_ready",
+            delivery: DeliveryTiming::InFlightAfterCutover,
+            visible_before_cutover: false,
+            finalized_status: Some("cancelled"),
+            tool_history_ready: true,
+            include_cred_gen: true,
+            expect_orphaned: true,
+        },
+        CutoverCase {
+            name: "visible_output_before_cutover_without_history_ready",
+            delivery: DeliveryTiming::None,
+            visible_before_cutover: true,
+            finalized_status: Some("cancelled"),
+            tool_history_ready: false,
+            include_cred_gen: true,
+            expect_orphaned: false,
+        },
+        CutoverCase {
+            name: "pre_delivery_finalized_error_without_history_ready",
+            delivery: DeliveryTiming::None,
+            visible_before_cutover: false,
+            finalized_status: Some("error"),
+            tool_history_ready: false,
+            include_cred_gen: true,
+            expect_orphaned: false,
+        },
+        CutoverCase {
+            name: "pre_delivery_eof_without_finalized",
+            delivery: DeliveryTiming::None,
+            visible_before_cutover: false,
+            finalized_status: None,
+            tool_history_ready: false,
+            include_cred_gen: true,
+            expect_orphaned: false,
+        },
+    ];
+
+    install_default_drivers();
+    let pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    db::migrate(&pool, "sqlite").await.unwrap();
+    let account_store = Arc::new(AccountStore::new(pool.clone(), "sqlite".into()));
+    let settings = Arc::new(SettingsStore::new(pool.clone()));
+    let account_svc = Arc::new(AccountService::new(
+        account_store.clone(),
+        Arc::new(MemoryStore::new()),
+        settings,
+    ));
+    let mut account: Account = serde_json::from_value(json!({
+        "id": 0,
+        "name": "tui-cutover-orphan",
+        "email": "tui-cutover-orphan@example.test",
+        "platform": "antigravity",
+        "status": "active",
+        "device_id": "synthetic-device",
+        "canonical_env": {},
+        "canonical_prompt_env": {},
+        "canonical_process": {},
+        "concurrency": 4,
+        "priority": 50,
+        "created_at": Utc::now(),
+        "updated_at": Utc::now(),
+    }))
+    .unwrap();
+    account_store.create(&mut account).await.unwrap();
+    let account_id = account.id;
+
+    let env_id = "fixture-cutover-env".to_owned();
+    let env_gen = 8_u64;
+    let cred_gen = 5_i64;
+    let revision = "c".repeat(64);
+    let previous_attempt = "prev-tool-attempt-cutover".to_owned();
+    let policy = AgySystemPromptPolicy::default();
+
+    let case_map: Arc<Mutex<HashMap<String, (CutoverCase, Arc<Notify>, Arc<Notify>)>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
+    let stream_events = {
+        let env_id = env_id.clone();
+        let revision = revision.clone();
+        let previous_attempt = previous_attempt.clone();
+        let case_map = case_map.clone();
+        move |Path(attempt_id): Path<String>| {
+            let env_id = env_id.clone();
+            let revision = revision.clone();
+            let previous_attempt = previous_attempt.clone();
+            let case_map = case_map.clone();
+            async move {
+                let (spec, ready, cancelled) = case_map
+                    .lock()
+                    .unwrap()
+                    .get(&attempt_id)
+                    .cloned()
+                    .expect("测试夹具应提前登记 attempt_id");
+                let (tx, rx) = mpsc::channel::<Result<Bytes, IoError>>(16);
+                tokio::spawn(async move {
+                    let send_event = |event: Value| {
+                        let envelope = json!({
+                            "type": "native_event",
+                            "request_id": attempt_id,
+                            "account_id": account_id,
+                            "backend": "agy_tui",
+                            "protocol_version": 2,
+                            "source_sha256": AGY_CANDIDATE_SHA256,
+                            "adapter_revision": revision,
+                            "credential_generation": cred_gen,
+                            "environment_id": env_id,
+                            "environment_generation": env_gen,
+                            "event": event,
+                        });
+                        Bytes::from(format!("{envelope}\n"))
+                    };
+                    let _ = tx
+                        .send(Ok(send_event(json!({"type": "request_accepted"}))))
+                        .await;
+                    if matches!(spec.delivery, DeliveryTiming::BeforeCutover) {
+                        let _ = tx
+                            .send(Ok(send_event(json!({
+                                "type": "tool_results_delivered",
+                                "previous_request_id": previous_attempt
+                            }))))
+                            .await;
+                    }
+                    if spec.visible_before_cutover {
+                        let frame = json!({
+                            "candidates": [{"content": {"parts": [{"text": "排空前已输出的可见正文"}]}}]
+                        });
+                        let _ = tx
+                            .send(Ok(send_event(json!({
+                                "type": "gemini_response",
+                                "data": {"data_base64": STANDARD.encode(frame.to_string())}
+                            }))))
+                            .await;
+                    }
+                    ready.notify_one();
+                    cancelled.notified().await;
+                    if matches!(spec.delivery, DeliveryTiming::InFlightAfterCutover) {
+                        let _ = tx
+                            .send(Ok(send_event(json!({
+                                "type": "tool_results_delivered",
+                                "previous_request_id": previous_attempt
+                            }))))
+                            .await;
+                    }
+                    if let Some(status) = spec.finalized_status {
+                        let _ = tx
+                            .send(Ok(send_event(json!({
+                                "type": status,
+                                "code": if status == "cancelled" { "request_cancelled" } else { "agy_tui_execution_failed" }
+                            }))))
+                            .await;
+                        let mut finalized = json!({
+                            "type": "job_finalized",
+                            "request_id": attempt_id,
+                            "account_id": account_id,
+                            "status": status,
+                            "backend": "agy_tui",
+                            "protocol_version": 2,
+                            "source_sha256": AGY_CANDIDATE_SHA256,
+                            "adapter_revision": revision,
+                            "environment_id": env_id,
+                            "environment_generation": env_gen,
+                        });
+                        if spec.include_cred_gen {
+                            finalized["credential_generation"] = json!(cred_gen);
+                        }
+                        if spec.tool_history_ready {
+                            finalized["tool_history_ready"] = json!(true);
+                        }
+                        let _ = tx.send(Ok(Bytes::from(format!("{finalized}\n")))).await;
+                    }
+                });
+                Body::from_stream(ReceiverStream::new(rx))
+            }
+        }
+    };
+    let cancel_handler = {
+        let case_map = case_map.clone();
+        move |Json(payload): Json<Value>| {
+            let case_map = case_map.clone();
+            async move {
+                if let Some(id) = payload["request_id"].as_str()
+                    && let Some((_, _, cancelled)) = case_map.lock().unwrap().get(id).cloned()
+                {
+                    cancelled.notify_one();
+                }
+                StatusCode::NO_CONTENT
+            }
+        }
+    };
+    let app = axum::Router::new()
+        .route("/stream/:attempt", get(stream_events))
+        .route("/internal/agy/cancel", post(cancel_handler));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let endpoint = format!("http://{addr}");
+    let transport = Arc::new(PreparedTransport::agy_tui_test_fixture(
+        account_id,
+        endpoint.clone(),
+        env_id.clone(),
+        env_gen,
+        true,
+    ));
+    let service = Arc::new(GeminiService::new(pool));
+    let token = ApiToken {
+        id: 19,
+        name: "fixture-cutover".into(),
+        token: "fixture-cutover".into(),
+        allowed_accounts: String::new(),
+        blocked_accounts: String::new(),
+        status: ApiTokenStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let model = "gemini-synthetic";
+    let snapshot = AgyAccessSnapshot {
+        account_id,
+        credential_generation: cred_gen,
+        access_token: "synthetic-at".into(),
+        expires_at: Utc::now().timestamp_millis() + 3_600_000,
+        email: account.email.clone(),
+    };
+
+    for (index, spec) in cases.into_iter().enumerate() {
+        let session = format!("session-cutover-{index}");
+        let source_id = format!("source-cutover-{index}");
+        let call_id = format!("call_cutover_{index}");
+        let attempt_id = format!("cont-attempt-cutover-{index}");
+        let http_id = format!("cont-cutover-http-{index}");
+        let ready = Arc::new(Notify::new());
+        let cancelled = Arc::new(Notify::new());
+        case_map
+            .lock()
+            .unwrap()
+            .insert(attempt_id.clone(), (spec, ready.clone(), cancelled));
+
+        let calls = vec![
+            json!({"functionCall":{"id":call_id,"name":"Read","args":{"path":"a.rs"}}}),
+        ];
+        let body = json!({"contents":[
+            {"role":"user","parts":[{"text":"读取文件"}]},
+            {"role":"model","parts":calls},
+            {"role":"user","parts":[{"functionResponse":{"id":call_id,"name":"Read","response":{"content":"ok"}}}]},
+        ]});
+        let batch = ToolBatch::read(&body).unwrap().unwrap();
+        let key = BatchKey::new(token.id, model, batch.prefix(), &batch.calls);
+        let scope = tool_scope(true, Some(session.as_str()));
+        let pending = Receipt::new(&key, account_id, scope, Some(source_id.as_str()), vec![None]);
+        assert!(service.receipts.insert(&key, &pending).await.unwrap());
+
+        let started = Instant::now();
+        let long_deadline = started + Duration::from_secs(AGY_TUI_STREAM_SECONDS);
+        let admission = acquire_admission(&account_svc, &account, long_deadline)
+            .await
+            .unwrap();
+        let (cutover_tx, cutover_rx) = watch::channel(None);
+        let cutover = InferenceCutover::new(cutover_rx);
+        service.registry().turns.insert(
+            source_id.clone(),
+            ToolTurn {
+                token_id: token.id,
+                derived_session_id: Some(session.clone()),
+                account: account.clone(),
+                model: RoutedModel {
+                    requested: model.into(),
+                    resolved: model.into(),
+                },
+                runtime_contents: None,
+                contents: json!([{"role":"user","parts":[{"text":"读取文件"}]}]),
+                calls: batch.calls.clone(),
+                call_signatures: vec![None],
+                strict_signatures: true,
+                deadline: long_deadline,
+                admission: Some(admission.clone()),
+                transport: transport.clone(),
+                previous_request_id: previous_attempt.clone(),
+                tui_revision: Some(revision.clone()),
+                tui_snapshot: Some(snapshot.clone()),
+                tui_text_followup_system: None,
+                client_args: false,
+                system_prompt_policy: policy.clone(),
+                receipt_body: None,
+                retained: false,
+                claimed: false,
+                cutover: Some(cutover.clone()),
+                search: None,
+                configured_mode: AgyToolContinuationMode::Claim,
+                mode: AgyToolContinuationMode::Claim,
+                native_model: AgyModelId::Number(36),
+                session_scope: Some(session.clone()),
+                history_closed: None,
+                pending_tool_bytes: 0,
+                physical_closed: false,
+                parked_batch: None,
+                base_session_scope: None,
+                _history_bytes: None,
+            },
+        );
+
+        let Some(Continuation::Generate(_, _, mut claim)) = service
+            .continuation(
+                &token,
+                model,
+                &body,
+                &[],
+                Some(session.as_str()),
+                ResponseProtocol::Messages,
+                false,
+                &http_id,
+                long_deadline,
+                Some(cutover.clone()),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("case {}: 热工具轮应命中 Continuation::Generate", spec.name);
+        };
+        assert!(!claim.history_only);
+        claim
+            .begin_submission(&attempt_id, long_deadline)
+            .await
+            .unwrap();
+        let (primary_tx, mut primary_rx) = mpsc::channel(8);
+        let mut output = GeminiOutput {
+            primary: Some(primary_tx),
+            replay: Some(claim.replay.clone()),
+            protocol: ResponseProtocol::Messages,
+            first_output_deadline: Some(started + AGY_TUI_FIRST_OUTPUT_TIMEOUT),
+            delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
+            first_output_ready: false,
+        };
+        let upstream = reqwest::Client::new()
+            .get(format!("{endpoint}/stream/{attempt_id}"))
+            .send()
+            .await
+            .unwrap();
+        let scheduling = account_svc.begin_agy_scheduling(Some(session.as_str()), model, true);
+
+        let trigger = tokio::spawn(async move {
+            // 按场景等待前置事件真正被 drive 消费后再触发 system_update cutover，避免时序竞争。
+            if matches!(spec.delivery, DeliveryTiming::BeforeCutover) {
+                let frame = primary_rx.recv().await.unwrap().unwrap();
+                assert!(frame.get(messages::PROGRESS_PING).is_some());
+            } else if spec.visible_before_cutover {
+                let frame = primary_rx.recv().await.unwrap().unwrap();
+                assert!(frame.get("candidates").is_some());
+            } else {
+                ready.notified().await;
+            }
+            let _ = cutover_tx.send(Some(CutoverScope {
+                epoch: Uuid::new_v4(),
+                preserve_tui: false,
+                cancel_tui_inference: true,
+            }));
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            drive(
+                upstream,
+                service.clone(),
+                &http_id,
+                attempt_id,
+                Utc::now(),
+                None,
+                None,
+                true,
+                false,
+                false,
+                None,
+                token.id,
+                account.clone(),
+                RoutedModel {
+                    requested: model.into(),
+                    resolved: model.into(),
+                },
+                body.clone(),
+                Vec::new(),
+                None,
+                long_deadline,
+                admission,
+                transport.clone(),
+                account_svc.clone(),
+                snapshot.clone(),
+                AgyModelId::Number(36),
+                policy.clone(),
+                false,
+                false,
+                scheduling,
+                Some(session.clone()),
+                ResponseProtocol::Messages,
+                Some(session.clone()),
+                None,
+                false,
+                false,
+                Some((previous_attempt.as_str(), revision.as_str())),
+                Some(cutover),
+                Some(&mut claim),
+                &mut output,
+                stops::VisibleStops::new(&body).unwrap(),
+            ),
+        )
+        .await
+        .expect("cutover 收口不应超时");
+        trigger.await.unwrap();
+        if spec.finalized_status.is_some() {
+            result.expect("收到 job_finalized 的排空取消应正常退出 drive 并完成结算");
+        } else {
+            assert!(
+                matches!(result, Err(AppError::BadGateway(_))),
+                "case {}: 缺少 job_finalized 的提前 EOF 应返回网关错误",
+                spec.name
+            );
+        }
+        assert!(
+            !claim.replay.pending(),
+            "case {}: 排空取消应终结 ToolReplay",
+            spec.name
+        );
+
+        let settled = service.receipts.find(&key).await.unwrap().unwrap();
+        let retry_req = format!("retry-cutover-{index}");
+        let retry = service
+            .continuation(
+                &token,
+                model,
+                &body,
+                &[],
+                Some(session.as_str()),
+                ResponseProtocol::Messages,
+                false,
+                &retry_req,
+                long_deadline,
+                None,
+            )
+            .await;
+        if spec.expect_orphaned {
+            assert_eq!(
+                settled.phase, "orphaned",
+                "case {}: 应结算为 orphaned",
+                spec.name
+            );
+            assert!(
+                settled.source_closed,
+                "case {}: orphaned 落盘应同步置位 source_closed=1",
+                spec.name
+            );
+            let Some(Continuation::History(fork, retry_body_key, Some(next))) = retry.unwrap()
+            else {
+                panic!("case {}: 同体重试应进入 Continuation::History 历史分叉恢复", spec.name);
+            };
+            assert!(fork.history_fork.is_some());
+            assert!(next.recovered);
+            let Continuation::Generate(_, _, recovered_claim) = service
+                .begin_history(
+                    &fork,
+                    retry_body_key,
+                    Some(next),
+                    &token,
+                    &account,
+                    model,
+                    &AgyModelId::Number(36),
+                    ResponseProtocol::Messages,
+                    Some(session.as_str()),
+                    &retry_req,
+                    long_deadline,
+                    None,
+                    &body,
+                )
+                .unwrap()
+            else {
+                panic!("case {}: 历史分叉应取得独立历史发送权", spec.name);
+            };
+            assert!(recovered_claim.independent_history);
+        } else {
+            assert_eq!(
+                settled.phase, "failed",
+                "case {}: 反向边界仍应维持 failed 保护",
+                spec.name
+            );
+            assert!(
+                matches!(retry, Err(AppError::AgyToolContinuationTerminal { .. })),
+                "case {}: failed 保护下同体重试应返回 409 AGY_TOOL_CONTINUATION_TERMINAL",
+                spec.name
+            );
         }
     }
 
@@ -10378,6 +11010,7 @@ async fn drive(
     let mut submission_progress = false;
     let mut tui_results_delivered = false;
     let mut tui_tool_history_ready = false;
+    let mut tui_cancelled_finalized = false;
     let mut tui_native_tool_mismatch = false;
     let mut next_tui_ping = None;
     let mut native_generation_expired = false;
@@ -10569,6 +11202,11 @@ async fn drive(
             }
             finalized = true;
             tui_tool_history_ready = tui_recovery_exit(&event, snapshot.credential_generation, previous_tui_tool);
+            tui_cancelled_finalized = tui_cancelled_exit(
+                &event,
+                snapshot.credential_generation,
+                previous_tui_tool.filter(|_| !history_fork),
+            );
             let status = event["status"].as_str().unwrap_or("error");
             if (stopping_tool || completed && stops.matched() && tui_completed_revision.is_none()) && !cutting_over {
                 if status != "completed" && !(stopping_tool && status == "cancelled") {
@@ -10623,11 +11261,34 @@ async fn drive(
             return Ok(());
         }
         if cutting_over || stopping_tool {
-            if event["type"] == "native_event"
-                && event["event"]["type"] == "tool_turn_finalized"
-                && let Some(observer) = observation.as_mut()
-            {
-                observer.tool_finalized(event["event"]["status"].as_str().unwrap_or("error"));
+            if event["type"] == "native_event" {
+                let native = &event["event"];
+                if native["type"] == "tool_turn_finalized"
+                    && let Some(observer) = observation.as_mut()
+                {
+                    observer.tool_finalized(native["status"].as_str().unwrap_or("error"));
+                } else if cutting_over
+                    && matches!(protocol, ResponseProtocol::Messages)
+                    && !tui_results_delivered
+                    && let Some(previous) = previous_tui_tool.filter(|_| !history_fork)
+                    && tui_tool_delivery_matches(
+                        &event,
+                        previous,
+                        location.as_ref(),
+                        snapshot.credential_generation,
+                    )
+                    && claim
+                        .as_ref()
+                        .is_some_and(|claim| claim.replay.mark_tool_results_delivered(&attempt_id))
+                {
+                    // 排空取消在途时工具结果可能已在远端实际交付，须同步更新送达标记，
+                    // 既防止误判为送达前取消而削弱无 tool_history_ready 时的 failed 保护，
+                    // 也保证远端附带 tool_history_ready 时能正常命中 history_ready。
+                    tui_results_delivered = true;
+                    if let Some(observer) = observation.as_mut() {
+                        observer.agy_tui_progress("tool_results_delivered");
+                    }
+                }
             }
             continue;
         }
@@ -11700,12 +12361,23 @@ async fn drive(
                 && !downstream_closed
                 && !output.first_output_ready
                 && forwarded == 0;
+            // 升级排空取消（system_update cutover）在工具结果交付前且零可见输出时，
+            // 远端关闭原进程后因未触发 tool_results_delivered 不会附带 tool_history_ready；
+            // 确认已认证的 cancelled 物理收口后结算为 orphaned，避免升级恢复后同体重试卡死 409。
+            // 已送达工具结果或已输出可见帧时仍要求显式 tool_history_ready，不削弱原有 failed 保护。
+            let pre_delivery_cutover = cutting_over
+                && tui_cancelled_finalized
+                && !tui_results_delivered
+                && !downstream_closed
+                && !output.first_output_ready
+                && forwarded == 0;
             let orphaned = tui_recoverable
                 && paired_history
                 && transport.is_agy_tui()
                 && (history_ready
                     || (complete_history && !cutting_over && !downstream_closed)
-                    || pre_delivery_tool_mismatch);
+                    || pre_delivery_tool_mismatch
+                    || pre_delivery_cutover);
             let retry = if claim.receipt.scope.starts_with("tui:") {
                 tui_recoverable && history_ready && (tui_claim_timeout || !orphaned)
             } else {
@@ -11718,10 +12390,8 @@ async fn drive(
             } else {
                 "failed"
             };
-            if phase == "orphaned"
-                && let Some(replay) = &output.replay
-            {
-                replay.mark_closing();
+            if phase == "orphaned" {
+                claim.replay.mark_closing();
             }
             claim.finish_failure(phase).await?;
             let native_failure =
