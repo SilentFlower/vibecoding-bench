@@ -465,6 +465,12 @@ pub struct AgyTuiDiagnostic {
     pub error_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_http_status: Option<u16>,
+    /// 本轮原厂 CLI 日志中触发失败的原始错误记录（按 8192 字节截断，供管理员直接排查）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_error_log: Option<String>,
+    /// 原厂错误日志中附带的完整账号验证链接（如 Google VALIDATION_REQUIRED）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_url: Option<String>,
     /// 本轮实际应答进程启动时的自动压缩阈值，空串表示原厂默认；旧内核未报告时缺省。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_override: Option<String>,

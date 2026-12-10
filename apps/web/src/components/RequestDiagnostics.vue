@@ -71,6 +71,15 @@ const attempts = ref<DiagnosticAttempt[]>([]);
 // 详情接口独立返回有序尝试，末次位置沿详情原记录读取。
 const latestExecution = computed(() => attempts.value.length
   ? attempts.value[attempts.value.length - 1]?.execution_location : selected.value?.last_attempt?.execution_location);
+const latestAgyError = computed(() => {
+  const list = attempts.value.length ? attempts.value : (selected.value?.last_attempt ? [selected.value.last_attempt] : []);
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const diag = list[i]?.context?.agy_tui_diagnostic;
+    if (diag && (diag.error_code || diag.cli_error_log || diag.validation_url)) return diag;
+  }
+  return null;
+});
+const latestAgyValidationUrl = computed(() => agyValidationUrl(latestAgyError.value));
 const capture = ref<NativeCapture | null>(null);
 const selectedAttempt = ref('');
 const health = ref<Record<string, number>>({});
@@ -400,6 +409,8 @@ function agyTuiErrorLabel(code: string): string {
     provider_timeout: '上游响应超时',
     oauth_token_expired: '原厂 CLI 的 OAuth 令牌已过期',
     managed_credential_unavailable: '网关尚未送来可用的访问凭据',
+    account_verification_required: '账号需完成 Google 验证',
+    account_ineligible: '账号无 Antigravity 使用资格',
     model_dns_error: '模型地址解析失败',
     model_tls_error: '模型连接 TLS 失败',
     model_proxy_error: '模型代理连接失败',
@@ -410,6 +421,17 @@ function agyTuiErrorLabel(code: string): string {
     cli_protocol_error: '原厂 CLI 响应归属或内容异常',
   };
   return Object.hasOwn(labels, code) ? labels[code] : '原厂执行异常';
+}
+
+/** 提取原厂诊断中的完整 Google 账号验证链接。@param diagnostic AGY 原生诊断对象。@return 完整链接或空。 */
+function agyValidationUrl(diagnostic?: NonNullable<DiagnosticAttempt['context']>['agy_tui_diagnostic']): string | null {
+  const direct = diagnostic?.validation_url?.trim();
+  if (direct && direct.startsWith('https://accounts.google.com/')) return direct;
+  const log = diagnostic?.cli_error_log;
+  if (!log) return null;
+  const matches = log.match(/https:\/\/accounts\.google\.com\/[^\s"'<>\\]+/g);
+  if (!matches?.length) return null;
+  return matches[matches.length - 1].replace(/[.,;)]+$/, '') || null;
 }
 
 /** 按诊断接口确认的请求结果选择徽标颜色。@param value 诊断结果。@return 徽标变体。 */
@@ -579,6 +601,23 @@ onUnmounted(() => { mounted = false; listGeneration++; detailGeneration++; listC
         <template v-if="activeTab === 'overview'">
           <div class="request-detail-hero"><div class="request-detail-hero-main"><span class="request-detail-outcome"><Badge as="span" :variant="outcomeVariant(selected.outcome)" dot>{{ requestOutcomeLabel(selected) }}</Badge><code class="fui-table-mono">{{ requestStatusLabel(selected) }}</code></span><h3>{{ selected.account_name || selected.account_email || accountLabel(selected) }}</h3><p>{{ selected.account_email || '暂无账号邮箱' }}</p></div><div class="request-detail-hero-metric"><span>请求总耗时</span><strong>{{ milliseconds(elapsed(selected)) }}</strong></div></div>
           <NoticeStrip v-if="selected.error_stage" tone="danger" class="request-error-explanation"><AlertCircle /><span><strong>{{ requestOutcomeLabel(selected) }}</strong><template v-if="tuiSubmissionUnknown(selected)"> · 模型可能已收到请求。请先核对原轮状态，再决定是否重投。</template><template v-if="attempts.at(-1)?.error_type === 'RESOURCE_EXHAUSTED'"> · 上游额度不足或触发限流（RESOURCE_EXHAUSTED）</template> · 错误阶段：{{ requestStageLabel(selected.error_stage) }}{{ selected.status_code===200 ? (attempts.at(-1)?.partial === false ? ' · HTTP 200，模型响应已结束' : ' · HTTP 200，响应未完整结束') : '' }}</span></NoticeStrip>
+          <NoticeStrip v-if="latestAgyError" tone="danger" class="request-error-explanation" data-agy-overview-error>
+            <AlertCircle />
+            <span><strong>{{ latestAgyError.error_code ? agyTuiErrorLabel(latestAgyError.error_code) : '原厂 CLI 错误' }}</strong><template v-if="latestAgyError.provider_http_status != null"> · 上游 HTTP {{ latestAgyError.provider_http_status }}</template><template v-if="latestAgyValidationUrl"> · 需要前往 Google 页面完成账号验证</template></span>
+            <template v-if="latestAgyValidationUrl" #end>
+              <div class="request-cli-error-actions">
+                <Button as-child variant="outline" size="sm"><a :href="latestAgyValidationUrl" target="_blank" rel="noopener noreferrer">打开验证链接</a></Button>
+                <Button type="button" variant="outline" size="sm" @click="copy(latestAgyValidationUrl, $event)">复制验证链接</Button>
+              </div>
+            </template>
+          </NoticeStrip>
+          <details v-if="latestAgyError?.cli_error_log" open class="request-code-block request-cli-error-block" data-agy-overview-cli-log>
+            <summary>
+              <span>原厂 CLI 错误日志</span>
+              <Button type="button" variant="outline" size="sm" @click.stop.prevent="copy(latestAgyError.cli_error_log, $event)">复制日志</Button>
+            </summary>
+            <pre>{{ latestAgyError.cli_error_log }}</pre>
+          </details>
           <NoticeStrip v-if="rejectionEvidence" tone="danger" class="request-error-explanation"><AlertCircle /><span><strong>{{ rejectionLabel(rejectionEvidence.reason) }}</strong> · 本次在上游发送前拒绝。入口采集状态：{{ captureLabel(rejectionEvidence.capture_status) }}<template v-if="selected.context?.input_rejection_field"> · <code>{{ selected.context.input_rejection_field }}</code></template></span><template #end><Button type="button" variant="outline" size="sm" :disabled="detailLoading" @click="inspect()">查看入站请求</Button></template></NoticeStrip>
           <NoticeStrip v-else-if="selected.context?.input_rejection_reason && !tuiSubmissionUnknown(selected)" tone="danger" class="request-error-explanation"><AlertCircle /><span><strong>请求在上游发送前被拒绝</strong> · <code>{{ selected.context.input_rejection_reason }}</code><template v-if="selected.context.input_rejection_field"> · <code>{{ selected.context.input_rejection_field }}</code></template></span><template v-if="currentAttempt && canInspect(currentAttempt)" #end><Button type="button" variant="outline" size="sm" :disabled="detailLoading" @click="inspect(currentAttempt)">查看入站请求</Button></template></NoticeStrip>
           <dl class="request-definitions"><dt>开始时间</dt><dd :title="selected.started_at">{{ formatLocalTime(selected.started_at) }}</dd><dt>结束时间</dt><dd :title="selected.finished_at ?? undefined">{{ formatLocalTime(selected.finished_at) }}</dd><dt>原始 Session ID</dt><dd><RequestSessionId :request="selected" full @copy="copy" /></dd><dt>账号平台</dt><dd>{{ platformLabel(selected.context?.platform) }}</dd><dt>入口协议</dt><dd>{{ selected.context?.entry_protocol ?? '历史未记录' }}</dd><dt>请求模型</dt><dd>{{ selected.context?.requested_model ?? '历史未记录' }}</dd><dt>响应关联 ID</dt><dd><code>{{ selected.response_request_id ?? '未观测' }}</code></dd><dt>发生时日志</dt><dd>{{ selected.log_mode || '历史模式未知' }}</dd><dt>已记录尝试次数</dt><dd>{{ selected.attempt_count }}</dd>
@@ -634,6 +673,26 @@ onUnmounted(() => { mounted = false; listGeneration++; detailGeneration++; listC
             <dt>上游首包耗时</dt><dd>未观测</dd>
             <template v-if="attempt.context.agy_tui_diagnostic?.error_code">
               <dt>原厂错误</dt><dd data-agy-tui-error>{{ agyTuiErrorLabel(attempt.context.agy_tui_diagnostic.error_code) }}</dd>
+            </template>
+            <template v-if="agyValidationUrl(attempt.context.agy_tui_diagnostic)">
+              <dt>账号验证链接</dt>
+              <dd class="request-cli-validation" data-agy-validation-url>
+                <div class="request-cli-error-actions">
+                  <Button as-child variant="outline" size="sm"><a :href="agyValidationUrl(attempt.context.agy_tui_diagnostic)!" target="_blank" rel="noopener noreferrer">打开验证链接</a></Button>
+                  <Button type="button" variant="outline" size="sm" @click="copy(agyValidationUrl(attempt.context.agy_tui_diagnostic)!, $event)">复制验证链接</Button>
+                </div>
+                <code class="request-cli-url-text">{{ agyValidationUrl(attempt.context.agy_tui_diagnostic) }}</code>
+              </dd>
+            </template>
+            <template v-if="attempt.context.agy_tui_diagnostic?.cli_error_log">
+              <dt>原厂错误日志</dt>
+              <dd class="request-cli-log-cell" data-agy-cli-error-log>
+                <div class="request-cli-log-head">
+                  <span>同轮原厂 CLI 错误记录</span>
+                  <Button type="button" variant="outline" size="sm" @click="copy(attempt.context.agy_tui_diagnostic.cli_error_log, $event)">复制日志</Button>
+                </div>
+                <pre class="request-cli-log-pre">{{ attempt.context.agy_tui_diagnostic.cli_error_log }}</pre>
+              </dd>
             </template>
             <template v-if="attempt.context.agy_tui_diagnostic?.auto_compact_override != null">
               <dt>自动压缩阈值</dt><dd data-agy-auto-compact>{{ attempt.context.agy_tui_diagnostic.auto_compact_override || 'AGY 默认' }}<span v-if="attempt.context.agy_tui_diagnostic.compact_restart"> · 阈值变化后已换进程接续</span></dd>

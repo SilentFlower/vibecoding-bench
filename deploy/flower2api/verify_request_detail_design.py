@@ -212,6 +212,20 @@ async def verify_agy_timeout(page, dialog):
     await dialog.get_by_role('tab', name='请求链路', exact=True).click()
     await expect(dialog.locator('[data-agy-tui-stage]')).to_have_text('超时后收到有效输出')
     await expect(dialog.get_by_text('首帧进入公开响应', exact=True).locator('+ dd')).to_have_text('未观测')
+    await page.keyboard.press('Escape')
+    verify_url = 'https://accounts.google.com/v3/signin/continue?plt=TEST_VERIFY_TOKEN&sarp=1'
+    cli_log = f'E1210 02:44:25.059877 470 input_loop.go:1247] SendUserMessage failed: Eligibility check failed: Verify your account to continue.\n\n{verify_url}'
+    attempt['context']['agy_tui_diagnostic'] = {
+        'prompt_written_ms': 2880, 'error_code': 'account_verification_required',
+        'validation_url': verify_url, 'cli_error_log': cli_log}
+    await open_detail.click()
+    await expect(dialog.locator('[data-agy-overview-error]')).to_contain_text('账号需完成 Google 验证')
+    await expect(dialog.locator('[data-agy-overview-cli-log]')).to_contain_text('SendUserMessage failed:')
+    await expect(dialog.locator('[data-agy-overview-error] a')).to_have_attribute('href', verify_url)
+    await dialog.get_by_role('tab', name='请求链路', exact=True).click()
+    await expect(dialog.locator('[data-agy-tui-error]')).to_have_text('账号需完成 Google 验证')
+    await expect(dialog.locator('[data-agy-validation-url] a')).to_have_attribute('href', verify_url)
+    await expect(dialog.locator('[data-agy-cli-error-log]')).to_contain_text('SendUserMessage failed:')
 
 
 async def main():

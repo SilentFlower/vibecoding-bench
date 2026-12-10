@@ -700,6 +700,8 @@ export interface DiagnosticContext {
     native_output_ms?: number | null
     error_code?: string | null
     provider_http_status?: number | null
+    cli_error_log?: string | null
+    validation_url?: string | null
     auto_compact_override?: string | null
     compact_restart?: boolean | null
   } | null

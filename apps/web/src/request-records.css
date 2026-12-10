@@ -123,6 +123,13 @@
   .request-code-block summary { padding: calc(var(--ui-space-unit) * 3) calc(var(--ui-space-unit) * 3.5); color: var(--ui-color-text-2); font-size: var(--ui-font-size-sm); font-weight: 650; cursor: pointer; }
   .request-code-block summary:focus-visible { outline: 2px solid var(--ui-color-primary); outline-offset: -2px; }
   .request-code-block pre { max-height: 300px; margin: 0; padding: calc(var(--ui-space-unit) * 3.5); overflow: auto; border-top: 1px solid var(--ui-color-line); color: var(--ui-color-text-2); font: 500 var(--ui-font-size-sm)/1.8 var(--ui-font-family-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .request-cli-error-block summary { display: flex; align-items: center; justify-content: space-between; gap: calc(var(--ui-space-unit) * 3); }
+  .request-cli-error-actions { display: flex; flex-wrap: wrap; align-items: center; gap: calc(var(--ui-space-unit) * 2); }
+  .request-cli-validation { display: flex; flex-direction: column; align-items: flex-start; gap: calc(var(--ui-space-unit) * 2); }
+  .request-cli-url-text { display: block; width: 100%; padding: calc(var(--ui-space-unit) * 2) calc(var(--ui-space-unit) * 2.5); border-radius: var(--ui-radius-control); background: var(--ui-color-surface); color: var(--ui-color-text-2); font-size: var(--ui-font-size-xs); overflow-wrap: anywhere; }
+  .request-cli-log-cell { display: flex; flex-direction: column; gap: calc(var(--ui-space-unit) * 2); }
+  .request-cli-log-head { display: flex; align-items: center; justify-content: space-between; gap: calc(var(--ui-space-unit) * 2); color: var(--ui-color-text-3); font-size: var(--ui-font-size-sm); }
+  .request-cli-log-pre { max-height: 320px; margin: 0; padding: calc(var(--ui-space-unit) * 3); overflow: auto; border: 1px solid var(--ui-color-line); border-radius: var(--ui-radius-control); background: var(--ui-color-surface); color: var(--ui-color-text); font: 500 var(--ui-font-size-sm)/1.65 var(--ui-font-family-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 
   /* ---------- 阶段证据（NativeStageDetails） ---------- */
   [data-native-stages] { display: flex; flex-direction: column; gap: calc(var(--ui-space-unit) * 4); }

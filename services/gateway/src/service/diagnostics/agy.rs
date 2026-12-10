@@ -17,6 +17,20 @@ use crate::service::agy_contract::{
 };
 use crate::service::v3_scheduling::SchedulingRequest;
 
+/// 按最大 UTF-8 字节长度安全截断字符串，避免切开多字节字符。
+/// @param value 原始文本。@param max_bytes 允许的最大字节数。
+/// @return 截断后的字符串副本。
+fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].trim_end().to_owned()
+}
+
 /// 持有一次真实AGY提交的观察归属，HTTP结束后仅补工具收口。
 pub(crate) struct AgyAttemptTrace {
     trace: TraceContext,
@@ -233,6 +247,8 @@ impl AgyAttemptTrace {
             Some(
                 code @ ("oauth_token_expired"
                 | "managed_credential_unavailable"
+                | "account_verification_required"
+                | "account_ineligible"
                 | "model_dns_error"
                 | "model_tls_error"
                 | "model_proxy_error"
@@ -254,6 +270,19 @@ impl AgyAttemptTrace {
         };
         let provider_http_status = status
             .filter(|&status| report["provider_http_status"].as_u64() == Some(u64::from(status)));
+        let cli_error_log = report["cli_error_log"]
+            .as_str()
+            .map(|value| truncate_utf8_bytes(value.trim(), 8192))
+            .filter(|value| !value.is_empty());
+        let validation_url = report["validation_url"]
+            .as_str()
+            .map(str::trim)
+            .filter(|value| {
+                value.starts_with("https://accounts.google.com/")
+                    && value.len() <= 2048
+                    && !value.chars().any(char::is_whitespace)
+            })
+            .map(str::to_owned);
         let diagnostic = AgyTuiDiagnostic {
             prompt_written_ms: report["prompt_written_ms"].as_u64(),
             pty_output_after_write_ms: report["pty_output_after_write_ms"].as_u64(),
@@ -269,6 +298,8 @@ impl AgyAttemptTrace {
                 .filter(|_| status.is_none() || provider_http_status.is_some())
                 .map(str::to_owned),
             provider_http_status,
+            cli_error_log,
+            validation_url,
             // 只保留规范阈值，空串表示原厂默认；不合规的私有值不进入诊断。
             auto_compact_override: report["auto_compact_override"]
                 .as_str()
@@ -1683,6 +1714,81 @@ mod tests {
             Some("managed_credential_unavailable")
         );
         assert!(diagnostic.provider_http_status.is_none());
+    }
+
+    /// 账号验证与原厂错误日志完整保留验证链接并按字节上限安全截断，非法链接与未列字段仍被丢弃。@return 无。
+    #[tokio::test]
+    async fn tui_diagnostic_keeps_cli_error_log_and_validation_url() {
+        let (mut observer, store, _trace) = fixture_protocol(Some("anthropic_messages")).await;
+        let url = "https://accounts.google.com/v3/signin/continue?plt=TEST_TOKEN_123&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini";
+        let cli_log = format!(
+            "E1210 02:44:25.059877 470 input_loop.go:1247] SendUserMessage failed: Eligibility check failed: Verify your account to continue.\n\nPlease verify your account in your browser to continue:\n{url}"
+        );
+        let receipt = json!({
+            "type": "job_finalized", "status": "error",
+            "request_id": observer.record.attempt_id, "account_id": 7,
+            "environment_id": "synthetic-agy", "environment_generation": 3,
+            "backend": "agy_tui", "protocol_version": 2, "source_sha256": AGY_CANDIDATE_SHA256,
+            "adapter_revision": "a".repeat(64), "credential_generation": 1,
+            "tui_diagnostic": {
+                "error_code": "account_verification_required",
+                "cli_error_log": cli_log,
+                "validation_url": url,
+                "log": "未白名单字段应丢弃"
+            }
+        });
+        observer.source(&receipt);
+        assert!(observer.tui_diagnostic(&receipt));
+        observer.finish("upstream_error", Some("native_control"));
+        store.flush().await.unwrap();
+        let detail = store.detail(&observer.record.request_id).await.unwrap();
+        let diagnostic = detail.attempts[0]
+            .context
+            .as_ref()
+            .unwrap()
+            .agy_tui_diagnostic
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            diagnostic.error_code.as_deref(),
+            Some("account_verification_required")
+        );
+        assert!(diagnostic.provider_http_status.is_none());
+        assert_eq!(diagnostic.validation_url.as_deref(), Some(url));
+        assert_eq!(diagnostic.cli_error_log.as_deref(), Some(cli_log.as_str()));
+        assert!(!serde_json::to_string(diagnostic)
+            .unwrap()
+            .contains("未白名单字段应丢弃"));
+
+        // 验证超长多字节错误日志安全截断，以及非 Google 验证链接与 account_ineligible 处理。
+        let (mut second, _store2, _trace2) = fixture_protocol(Some("anthropic_messages")).await;
+        let long_log = "错".repeat(4000);
+        let second_receipt = json!({
+            "type": "job_finalized", "status": "error",
+            "request_id": second.record.attempt_id, "account_id": 7,
+            "environment_id": "synthetic-agy", "environment_generation": 3,
+            "backend": "agy_tui", "protocol_version": 2, "source_sha256": AGY_CANDIDATE_SHA256,
+            "adapter_revision": "a".repeat(64), "credential_generation": 1,
+            "tui_diagnostic": {
+                "error_code": "account_ineligible",
+                "cli_error_log": long_log,
+                "validation_url": "javascript:alert(1)"
+            }
+        });
+        second.source(&second_receipt);
+        assert!(second.tui_diagnostic(&second_receipt));
+        let second_diag = second
+            .record
+            .context
+            .as_ref()
+            .unwrap()
+            .agy_tui_diagnostic
+            .as_ref()
+            .unwrap();
+        assert_eq!(second_diag.error_code.as_deref(), Some("account_ineligible"));
+        assert!(second_diag.validation_url.is_none());
+        let saved_log = second_diag.cli_error_log.as_deref().unwrap();
+        assert!(saved_log.len() <= 8192 && saved_log.len() >= 8190);
     }
 
     /// 缺少合法修订的正文和取消回执均保留未知执行身份。@return 无。

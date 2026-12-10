@@ -2601,14 +2601,16 @@ with tempfile.TemporaryDirectory() as directory:
                      b'oauth2: token expired and refresh token is not set\n')
     attempt.failure(InputError('request_cancelled'), cursor)
     assert attempt.facts['error_code'] == 'oauth_token_expired'
-    assert set(attempt.facts) == {'prompt_written_ms', 'error_code'}
+    assert 'oauth2: token expired' in attempt.facts['cli_error_log']
+    assert set(attempt.facts) == {'prompt_written_ms', 'error_code', 'cli_error_log'}
     cursor = interactive._log_cursor(home, projection)
     with log.open('ab') as stream:
         stream.write(b'I1207 09:00:01.000001 9 run.go:308] Run: attempt 1 failed '
                      b'(transport error (ResourceExhausted, HTTP 429): synthetic-private-message), retrying in 4s\n')
     limited = interactive.AttemptDiagnostics()
     limited.failure(InputError('request_deadline_exceeded'), cursor)
-    assert limited.facts == {'error_code': 'provider_rate_limit', 'provider_http_status': 429}
+    assert limited.facts['error_code'] == 'provider_rate_limit' and limited.facts['provider_http_status'] == 429
+    assert 'ResourceExhausted, HTTP 429' in limited.facts['cli_error_log']
     assert limited.upstream_error() == {'code': 429, 'status': 'RESOURCE_EXHAUSTED'}
     cursor = interactive._log_cursor(home, projection)
     with log.open('ab') as stream:
@@ -2616,6 +2618,7 @@ with tempfile.TemporaryDirectory() as directory:
     unavailable = interactive.AttemptDiagnostics()
     unavailable.failure(InputError('agy_tui_native_error'), cursor)
     assert unavailable.upstream_error() == {'code': 503, 'status': 'UNAVAILABLE'}
+    assert 'Error 503' in unavailable.facts['cli_error_log']
     assert silent.upstream_error() is None and attempt.upstream_error() is None
 """
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
@@ -2727,7 +2730,8 @@ with (patch.object(interactive.time, 'monotonic', lambda: clock[0]),
     assert not failed(watch, attempt)
     state['rows'] = card('agent executor error: generating and executing: expired')
     terminal.has_error_card = True
-    assert failed(watch, attempt) and attempt.facts == {'error_code': 'oauth_token_expired'}
+    assert failed(watch, attempt) and attempt.facts['error_code'] == 'oauth_token_expired'
+    assert 'oauth2: token expired' in attempt.facts['cli_error_log']
 
     # 没有错误卡时等宽限；期间的新输出撤销；终端仍在生成时延长等待，上游状态经现有投影交出。
     home, folder, state, terminal = fixture()
@@ -2775,7 +2779,8 @@ with (patch.object(interactive.time, 'monotonic', lambda: clock[0]),
     assert not failed(watch, attempt)
     clock[0] += interactive.EXECUTOR_SETTLE_SECONDS
     assert failed(watch, attempt)
-    assert attempt.facts == {'error_code': 'provider_rejected_input', 'provider_http_status': 400}
+    assert attempt.facts['error_code'] == 'provider_rejected_input' and attempt.facts['provider_http_status'] == 400
+    assert 'generationConfig.topK' in attempt.facts['cli_error_log']
     assert attempt.upstream_error() is None
 
     # 提交时还没有日志目录：之后新建的本进程日志从头读取，未列举的错误兜底为 CLI 执行失败。
@@ -2789,7 +2794,8 @@ with (patch.object(interactive.time, 'monotonic', lambda: clock[0]),
     append(log, refused)
     assert not failed(watch, attempt) and watch.cursor()[:4] == (log, log.stat().st_dev, log.stat().st_ino, 0)
     clock[0] += interactive.EXECUTOR_SETTLE_SECONDS
-    assert failed(watch, attempt) and attempt.facts == {'error_code': 'cli_execution_error'}
+    assert failed(watch, attempt) and attempt.facts['error_code'] == 'cli_execution_error'
+    assert 'managed credential unavailable' in attempt.facts['cli_error_log']
     # 本轮开始后本机刷新端点拒绝过刷新时，同一行归因为网关尚未送来可用凭据。
     relay = SimpleNamespace(refused_since=lambda moment: moment <= clock[0])
     watch = interactive._ExecutorWatch(home, terminal, interactive._log_cursor(home, terminal.projection), relay)
@@ -2797,10 +2803,12 @@ with (patch.object(interactive.time, 'monotonic', lambda: clock[0]),
     append(log, refused)
     assert not failed(watch, attempt)
     clock[0] += interactive.EXECUTOR_SETTLE_SECONDS
-    assert failed(watch, attempt) and attempt.facts == {'error_code': 'managed_credential_unavailable'}
+    assert failed(watch, attempt) and attempt.facts['error_code'] == 'managed_credential_unavailable'
+    assert 'managed credential unavailable' in attempt.facts['cli_error_log']
     timed_out = interactive.AttemptDiagnostics()
     timed_out.failure(InputError('request_cancelled'), watch.cursor(), relay_refused=True)
-    assert timed_out.facts == {'error_code': 'managed_credential_unavailable'}
+    assert timed_out.facts['error_code'] == 'managed_credential_unavailable'
+    assert 'managed credential unavailable' in timed_out.facts['cli_error_log']
     assert not interactive._ExecutorWatch(home, terminal, None).relay_refused()
 
     # 坐标指向旧进程的日志：同 HOME 新进程的日志从头读取，旧日志后续追加的行不再计入。
@@ -2814,7 +2822,68 @@ with (patch.object(interactive.time, 'monotonic', lambda: clock[0]),
     attempt = interactive.AttemptDiagnostics()
     assert not failed(watch, attempt) and watch.cursor()[0] == newer
     clock[0] += interactive.EXECUTOR_SETTLE_SECONDS
-    assert failed(watch, attempt) and attempt.facts == {'error_code': 'oauth_token_expired'}
+    assert failed(watch, attempt) and attempt.facts['error_code'] == 'oauth_token_expired'
+    assert 'oauth2: token expired' in attempt.facts['cli_error_log']
+
+    # 发送前资格拦截（SendUserMessage failed）多行记录与完整验证链接实时快速失败，并合并同轮 403 JSON 额外错误。
+    verify_url = (
+        'https://accounts.google.com/v3/signin/continue?plt=TEST_PLT_TOKEN'
+        '&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini&sarp=1&scc=1'
+    )
+    home, folder, state, terminal = fixture()
+    log = folder / 'cli-20261210_024422.log'
+    append(log, b'E1210 02:44:22.997863 1 launchsteps.go:108] Failed to resolve GeminiDir ".gemini": noise')
+    watch = interactive._ExecutorWatch(home, terminal, interactive._log_cursor(home, terminal.projection))
+    attempt = interactive.AttemptDiagnostics()
+    append(
+        log,
+        b'W1210 02:44:25.059753 470 conversation_manager.go:1042] Not sending user message: Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.',
+        b'',
+        b'Please verify your account in your browser to continue:',
+        verify_url.encode(),
+        b'E1210 02:44:25.059877 470 input_loop.go:1247] SendUserMessage failed: send failed; already reported to the user: Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.',
+        b'',
+        b'Please verify your account in your browser to continue:',
+        verify_url.encode(),
+        b'I1210 02:44:25.450212 148 http_helpers.go:1026] Failed to make code assist backend request (https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary): {',
+        b'  "error": { "code": 403, "message": "Verify your account to continue.", "status": "PERMISSION_DENIED" }',
+        b'}',
+        b'W1210 02:44:25.450397 148 cache.go:169] Cache(retrieveUserQuotaSummary): Singleflight refresh failed',
+    )
+    assert not failed(watch, attempt)
+    clock[0] += interactive.EXECUTOR_SETTLE_SECONDS
+    assert failed(watch, attempt)
+    assert attempt.facts['error_code'] == 'account_verification_required'
+    assert attempt.facts['validation_url'] == verify_url
+    assert 'SendUserMessage failed:' in attempt.facts['cli_error_log']
+    assert 'retrieveUserQuotaSummary' in attempt.facts['cli_error_log']
+    assert 'Not sending user message:' not in attempt.facts['cli_error_log']
+    assert 'Failed to resolve GeminiDir' not in attempt.facts['cli_error_log']
+    # 兜底失败归因与 Go panic / 其它资格拒绝同样附带原文日志，且非验证类取消行不误触发。
+    fallback = interactive.AttemptDiagnostics()
+    fallback.failure(InputError('request_cancelled'), watch.cursor())
+    assert fallback.facts['error_code'] == 'account_verification_required'
+    assert fallback.facts['validation_url'] == verify_url
+    assert line(b'E1210 02:44:25.059877 470 input_loop.go:1247] SendUserMessage failed: Eligibility check failed: region unsupported') == (
+        'terminal', {'error_code': 'account_ineligible'})
+    assert line(b'E1210 02:44:25.059877 470 input_loop.go:1247] SendUserMessage failed: context canceled') == ('ignored', {})
+    # 冷启动早于提交偏移记录的验证链接兜底提取 + CLI panic 堆栈采集。
+    home, folder, state, terminal = fixture()
+    log = folder / 'cli-20261210_025000.log'
+    append(log,
+           b'I1210 02:50:00.100000 148 http_helpers.go:1026] Failed to make code assist backend request: {"validation_url":"' + verify_url.encode() + b'"}')
+    cursor = interactive._log_cursor(home, terminal.projection)
+    append(log, b'E1210 02:50:02.000000 470 input_loop.go:1247] SendUserMessage failed: Eligibility check failed: Verify your account to continue.')
+    cold_verify = interactive.AttemptDiagnostics()
+    cold_verify.failure(InputError('request_cancelled'), cursor)
+    assert cold_verify.facts['error_code'] == 'account_verification_required'
+    assert cold_verify.facts['validation_url'] == verify_url
+    cursor = interactive._log_cursor(home, terminal.projection)
+    append(log, b'Caught panic:', b'runtime error: invalid memory address or nil pointer dereference', b'goroutine 503 [running]:')
+    crashed = interactive.AttemptDiagnostics()
+    crashed.failure(InputError('agy_tui_process_ended'), cursor)
+    assert crashed.facts['error_code'] == 'cli_process_exited'
+    assert 'Caught panic:' in crashed.facts['cli_error_log'] and 'nil pointer dereference' in crashed.facts['cli_error_log']
 
     # 残行等写完再判断；超长残行跳到下一行；取消回执和无输出错误不触发。
     home, folder, state, terminal = fixture()
@@ -2874,7 +2943,8 @@ with (patch.object(interactive.time, 'monotonic', lambda: clock[0]),
         run(iter([lambda: append(log, refused),
                   lambda: show('agent executor error: generating and executing: x', new_id)]))
     except InputError as error:
-        assert str(error) == 'agy_tui_native_error' and attempt.facts == {'error_code': 'cli_execution_error'}
+        assert str(error) == 'agy_tui_native_error' and attempt.facts['error_code'] == 'cli_execution_error'
+        assert 'managed credential unavailable' in attempt.facts['cli_error_log']
     else:
         raise AssertionError('执行器错误没有结束等待')
     attempt = interactive.AttemptDiagnostics()

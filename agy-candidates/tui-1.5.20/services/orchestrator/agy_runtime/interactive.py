@@ -65,11 +65,33 @@ EXECUTOR_SETTLE_SECONDS = 3
 EXECUTOR_BUSY_SECONDS = 30
 LOG_READ_BYTES = 1024 * 1024
 LOG_LINE_BYTES = 65536
+CLI_ERROR_LOG_MAX_BYTES = 8192
+VALIDATION_URL_MAX_BYTES = 2048
+CLI_EXTRA_ERRORS_MAX = 4
 ERROR_ID = re.compile(r'Error ID: [0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}-[0-9]+')
 EXECUTOR_CARD = '⚠ agent executor error: '
+GLOG_HEADER = re.compile(rb'[IWEF][0-9]{4} [0-9:.]+ +[0-9]+ [^ ]+:[0-9]+\] ')
 RETRY_LINE = re.compile(rb'I[0-9]{4} [0-9:.]+ +[0-9]+ run\.go:[0-9]+\] Run: attempt [0-9]+ failed (.+), retrying in .+')
 EXECUTOR_LINE = re.compile(rb'E[0-9]{4} [0-9:.]+ +[0-9]+ errorreport\.go:[0-9]+\] '
                            rb'agent executor error: generating and executing: (.+)')
+SEND_USER_MESSAGE_LINE = re.compile(
+    rb'E[0-9]{4} [0-9:.]+ +[0-9]+ input_loop\.go:[0-9]+\] SendUserMessage failed: (.+)')
+# 除主执行器/发送失败外，也保留同轮原厂错误、账号资格拒绝、后端请求失败 JSON 与 Go panic。
+EXTRA_ERROR_HEADER = re.compile(
+    rb'(?:[EF][0-9]{4} [0-9:.]+ +[0-9]+ [^ ]+:[0-9]+\] |'
+    rb'W[0-9]{4} [0-9:.]+ +[0-9]+ (?:server_oauth|conversation_manager)\.go:[0-9]+\] |'
+    rb'I[0-9]{4} [0-9:.]+ +[0-9]+ http_helpers\.go:[0-9]+\] Failed to make |'
+    rb'Caught panic:)')
+EXTRA_ERROR_NOISE = (
+    b'file_watcher.go:',
+    b'Failed to resolve GeminiDir',
+    b'You are not logged into Antigravity.',
+    b'failed to truncate history:',
+    b'context canceled',
+    b'conversation title generation',
+    b'model output error:',
+)
+VALIDATION_URL = re.compile(rb'https://accounts\.google\.com/[^\s"\'<>\\]+')
 MODEL_TRANSPORT = re.compile(
     rb'(?:request failed: )?Post "https://(?:daily-)?cloudcode-pa\.googleapis\.com/v1internal:streamGenerateContent'
     rb'(?:\?alt=sse)?": (.+)')
@@ -445,6 +467,134 @@ def _current_log_lines(cursor):
         return ()
 
 
+def _bound_log_tail(cursor):
+    """读取本进程绑定日志尾部（不限提交偏移），用于冷启动阶段早于提交写下的验证链接兜底。
+    @param cursor 本轮绑定日志坐标或空。
+    @return 原始字节或空字节。
+    """
+    if cursor is None:
+        return b''
+    path, device, inode = cursor[:3]
+    try:
+        with open(path, 'rb', opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
+            info = os.fstat(stream.fileno())
+            if (info.st_dev, info.st_ino) != (device, inode) or info.st_size <= 0:
+                return b''
+            stream.seek(max(0, info.st_size - 65536))
+            return stream.read(65536)
+    except OSError:
+        return b''
+
+
+def _is_record_start(line):
+    """判断一行是否为 glog 新记录头或 Go panic 块起点。@param line 单行字节。@return 是否新记录起点。"""
+    return bool(GLOG_HEADER.match(line) or line.startswith(b'Caught panic:'))
+
+
+def _glog_records(lines):
+    """将按换行切分的原始日志行按 glog 头与 panic 块归并为多行记录。
+    @param lines 原始日志字节行序列。
+    @return (首行字节, 完整多行字节) 列表。
+    """
+    records = []
+    first = None
+    buf = None
+    for line in lines:
+        if _is_record_start(line):
+            if first is not None:
+                records.append((first, bytes(buf)))
+            first = line
+            buf = bytearray(line[:CLI_ERROR_LOG_MAX_BYTES])
+        elif first is not None and len(buf) < CLI_ERROR_LOG_MAX_BYTES:
+            buf.extend(b'\n')
+            remaining = CLI_ERROR_LOG_MAX_BYTES - len(buf)
+            if remaining > 0:
+                buf.extend(line[:remaining])
+    if first is not None:
+        records.append((first, bytes(buf)))
+    return records
+
+
+def _is_extra_error_record(first_line):
+    """判断一条记录是否属于值得附带的同轮额外原厂错误或账号拦截记录。
+    @param first_line 记录首行字节。
+    @return 是否收录。
+    """
+    return bool(EXTRA_ERROR_HEADER.match(first_line)) and not any(
+        noise in first_line for noise in EXTRA_ERROR_NOISE)
+
+
+def _truncate_utf8(text, limit):
+    """按 UTF-8 字节上限安全截断文本。@param text 原始文本。@param limit 最大字节数。@return 截断结果。"""
+    encoded = text.encode('utf-8')
+    if len(encoded) <= limit:
+        return text
+    return encoded[:limit].decode('utf-8', 'ignore').rstrip()
+
+
+def _extract_validation_url(raw):
+    """从原厂错误日志字节中提取最新一条完整 Google 验证链接。
+    @param raw 日志字节。
+    @return 完整链接字符串或空。
+    """
+    matches = VALIDATION_URL.findall(raw)
+    if not matches:
+        return None
+    url = matches[-1].rstrip(b'.,;)').decode('utf-8', 'ignore')
+    return url if url and len(url.encode('utf-8')) <= VALIDATION_URL_MAX_BYTES else None
+
+
+def _merge_cli_error_logs(primary, extras=()):
+    """合并主错误记录与同轮去重后的额外错误记录，保留完整原文并控制上限。
+    @param primary 主触发错误字节或空。
+    @param extras 同轮额外错误记录字节序列。
+    @return 合并后的非空文本或空。
+    """
+    parts = []
+    primary_text = primary.decode('utf-8', 'replace').strip() if primary else ''
+    if primary_text:
+        parts.append(primary_text)
+    for item in extras:
+        text = item.decode('utf-8', 'replace').strip()
+        if not text or text in parts:
+            continue
+        # conversation_manager 与 input_loop 紧邻输出相同资格报错正文时避免重复拼接同一段文字。
+        marker = 'Not sending user message: '
+        if primary_text and marker in text and text.split(marker, 1)[1] in primary_text:
+            continue
+        parts.append(text)
+    if not parts:
+        return None
+    return _truncate_utf8('\n---\n'.join(parts), CLI_ERROR_LOG_MAX_BYTES) or None
+
+
+def _apply_cli_log_details(facts, primary, extras=(), *, fallback_cursor=None):
+    """将原厂错误日志原文与验证链接写入本轮诊断事实，不覆盖已有值。
+    @param facts 本轮 AttemptDiagnostics.facts 字典。
+    @param primary 主触发错误记录字节或空。
+    @param extras 同轮额外错误记录字节序列。
+    @param fallback_cursor 本进程日志坐标，用于验证类报错兜底提取冷启动阶段写下的验证链接。
+    @return 无。
+    """
+    if 'cli_error_log' not in facts:
+        merged = _merge_cli_error_logs(primary, extras)
+        if merged:
+            facts['cli_error_log'] = merged
+    if 'validation_url' not in facts:
+        url = _extract_validation_url(primary) if primary else None
+        if url is None:
+            for item in reversed(tuple(extras)):
+                url = _extract_validation_url(item)
+                if url:
+                    break
+        if (url is None and fallback_cursor is not None
+                and facts.get('error_code') in (
+                    'account_verification_required', 'account_ineligible', 'provider_permission')):
+            url = _extract_validation_url(_bound_log_tail(fallback_cursor))
+        if url:
+            facts['validation_url'] = url
+
+
 def _error_card(projection, old_ids, prefix):
     """定位提交之后新出现、且原厂已回到编辑区的错误卡。
     @param projection 当前终端网格。@param old_ids 提交时已可见的错误编号行。@param prefix 错误卡首行前缀。
@@ -511,24 +661,40 @@ class AttemptDiagnostics:
         return None
 
     def failure(self, error, cursor=None, *, relay_refused=False):
-        """保留本轮已观测的原厂错误。@param error 实际异常。
+        """保留本轮已观测的原厂错误及同轮日志原文。@param error 实际异常。
         @param cursor 提交前记录的同进程日志坐标。@param relay_refused 本轮本机刷新端点是否拒绝过刷新。@return 无。
         """
+        records = _glog_records(_current_log_lines(cursor)) if cursor is not None else []
+        extras = [full for first, full in records if _is_extra_error_record(first)]
         if 'error_code' in self.facts:
+            if cursor is not None and ('cli_error_log' not in self.facts or 'validation_url' not in self.facts):
+                _apply_cli_log_details(self.facts, None, extras, fallback_cursor=cursor)
             return
         if isinstance(error, ModelInputError):
             self.facts.update(error_code='provider_rejected_input', provider_http_status=400)
+            primary = next(
+                (full for first, full in reversed(records)
+                 if (found := _executor_line(first, relay_refused)) and found[0] == 'model_input'),
+                None,
+            )
+            _apply_cli_log_details(self.facts, primary, extras, fallback_cursor=cursor)
             return
-        # 只识别本轮追加的原厂执行器错误。端点预览和取消不提供模型发送证据。
-        for line in reversed(_current_log_lines(cursor)):
-            found = _executor_line(line, relay_refused)
+        # 只识别本轮追加的原厂执行器与发送失败错误。端点预览和取消不提供模型发送证据。
+        primary = None
+        for first, full in reversed(records):
+            found = _executor_line(first, relay_refused)
             # 原厂重试日志包含失败的 HTTP 状态。后续重试的结果仍由本轮实际输出决定。
             # 400 只由回到编辑区的错误卡确认，未归类的执行器错误按下方异常收口。
-            if found and found[0] in ('retrying', 'terminal') and found[1]:
-                self.facts.update(found[1])
-                return
+            if found and found[0] in ('retrying', 'terminal'):
+                if primary is None and (found[0] == 'terminal' or found[1]):
+                    primary = full
+                if found[1]:
+                    self.facts.update(found[1])
+                    _apply_cli_log_details(self.facts, full, extras, fallback_cursor=cursor)
+                    return
         if isinstance(error, InputError) and str(error) == 'agy_tui_native_tool_mismatch':
             self.facts['error_code'] = error.diagnostic_code or 'cli_protocol_error'
+            _apply_cli_log_details(self.facts, primary, extras, fallback_cursor=cursor)
             return
         code = {
             'agy_tui_process_ended': 'cli_process_exited',
@@ -539,6 +705,7 @@ class AttemptDiagnostics:
         }.get(str(error)) if isinstance(error, InputError) else None
         if code:
             self.facts['error_code'] = code
+        _apply_cli_log_details(self.facts, primary, extras, fallback_cursor=cursor)
 
 
 def _executor_line(line, relay_refused=False):
@@ -551,6 +718,19 @@ def _executor_line(line, relay_refused=False):
         # 原厂仍在重试本轮。只有限流重试带可核验的上游状态。
         limited = re.fullmatch(rb'\(transport error \(ResourceExhausted, HTTP 429\): .+\)', retry[1])
         return 'retrying', {'error_code': 'provider_rate_limit', 'provider_http_status': 429} if limited else {}
+    send_failed = SEND_USER_MESSAGE_LINE.fullmatch(line)
+    if send_failed:
+        source = send_failed[1]
+        if b'context canceled' in source:
+            return 'ignored', {}
+        lowered = source.lower()
+        if (b'verify your account to continue' in lowered
+                or b'validation_required' in lowered
+                or b'verify your account in your browser' in lowered):
+            return 'terminal', {'error_code': 'account_verification_required'}
+        if b'eligibility check failed' in lowered or b'account ineligible' in lowered:
+            return 'terminal', {'error_code': 'account_ineligible'}
+        return 'terminal', {'error_code': 'cli_execution_error'}
     event = EXECUTOR_LINE.fullmatch(line)
     if not event:
         return None
@@ -581,7 +761,7 @@ def _executor_line(line, relay_refused=False):
 
 
 class _ExecutorWatch:
-    """一轮进行中增量读取本进程 CLI 日志，识别原厂已放弃本轮的执行器错误。"""
+    """一轮进行中增量读取本进程 CLI 日志，识别原厂已放弃本轮的执行器与发送失败错误。"""
 
     def __init__(self, home, terminal, cursor, relay=None):
         """冻结本轮的日志起点和已有错误卡。
@@ -601,6 +781,8 @@ class _ExecutorWatch:
         self.skipping = False
         self.disabled = False
         self.pending = None
+        self.extra_active = None
+        self.extras = deque(maxlen=CLI_EXTRA_ERRORS_MAX)
         self.next_poll = 0.
         self.card_read = False
 
@@ -661,6 +843,39 @@ class _ExecutorWatch:
             self.partial, self.skipping = b'', True
         return [line.rstrip(b'\r') for line in lines]
 
+    def _append_continuation(self, buf, line):
+        if len(buf) >= CLI_ERROR_LOG_MAX_BYTES:
+            return
+        buf.extend(b'\n')
+        remaining = CLI_ERROR_LOG_MAX_BYTES - len(buf)
+        if remaining > 0:
+            buf.extend(line[:remaining])
+
+    def _consume(self, line, now):
+        if _is_record_start(line):
+            if self.pending is not None:
+                self.pending[4] = False
+            if self.extra_active is not None:
+                self.extras.append(bytes(self.extra_active[1]))
+                self.extra_active = None
+            found = _executor_line(line)
+            if found is not None:
+                if found[0] == 'ignored':
+                    return
+                # 重试说明原厂仍在继续本轮。新的执行器或发送失败错误取代此前未收口的一条。
+                if found[0] == 'retrying':
+                    self.pending = None
+                else:
+                    self.pending = [found[0], line, now, bytearray(line[:CLI_ERROR_LOG_MAX_BYTES]), True]
+            elif _is_extra_error_record(line):
+                self.extra_active = [line, bytearray(line[:CLI_ERROR_LOG_MAX_BYTES])]
+            return
+        # 非新 glog 头行属于当前多行错误（如 SendUserMessage failed 附带的验证链接或 403 JSON）的续行。
+        if self.pending is not None and self.pending[4]:
+            self._append_continuation(self.pending[3], line)
+        elif self.extra_active is not None:
+            self._append_continuation(self.extra_active[1], line)
+
     def cursor(self):
         """投影与 `_log_cursor` 相同形状的本轮坐标。@return 日志坐标或空。"""
         self._bind()
@@ -682,14 +897,10 @@ class _ExecutorWatch:
             self.next_poll = now + LIVE_ERROR_POLL_SECONDS
             self.card_read = card
             for line in self._lines():
-                found = _executor_line(line)
-                if found is None or found[0] == 'ignored':
-                    continue
-                # 重试说明原厂仍在继续本轮。新的执行器错误取代此前未收口的一条。
-                self.pending = None if found[0] == 'retrying' else (found[0], line, now)
+                self._consume(line, now)
         if self.pending is None:
             return
-        kind, line, seen = self.pending
+        kind, line, seen, record_buf, _ = self.pending
         waited = now - seen
         if kind == 'model_input':
             # 400 的日志先于错误卡落盘。宽限内由错误卡核对，保留原公开状态和字段。
@@ -699,9 +910,14 @@ class _ExecutorWatch:
             if (waited < EXECUTOR_SETTLE_SECONDS
                     or waited < EXECUTOR_BUSY_SECONDS and self.terminal.projection.busy()):
                 return
-        if diagnostic is not None and 'error_code' not in diagnostic.facts:
-            facts = _executor_line(line, self.relay_refused())[1]
-            diagnostic.facts.update(facts or {'error_code': 'cli_execution_error'})
+        if diagnostic is not None:
+            if 'error_code' not in diagnostic.facts:
+                facts = _executor_line(line, self.relay_refused())[1]
+                diagnostic.facts.update(facts or {'error_code': 'cli_execution_error'})
+            extras = list(self.extras)
+            if self.extra_active is not None:
+                extras.append(bytes(self.extra_active[1]))
+            _apply_cli_log_details(diagnostic.facts, bytes(record_buf), extras, fallback_cursor=self.cursor())
         raise InputError('agy_tui_native_error')
 
 
@@ -1283,8 +1499,11 @@ class Conversation:
                 if (isinstance(error, InputError) and str(error) in ('request_cancelled', 'request_deadline_exceeded')
                         and 'prompt_written_ms' in diagnostic.facts and 'cli_input_ms' not in diagnostic.facts):
                     terminal.observe_input_stall(diagnostic)
-                diagnostic.failure(error, watch.cursor() if 'prompt_written_ms' in diagnostic.facts else None,
-                                   relay_refused=watch.relay_refused())
+                diagnostic.failure(
+                    error,
+                    watch.cursor() if ('prompt_written_ms' in diagnostic.facts
+                                       or isinstance(error, InputError) and str(error) == 'agy_tui_process_ended') else None,
+                    relay_refused=watch.relay_refused())
             if isinstance(error, InputError) and str(error) == 'request_cancelled':
                 self._interrupt()
             raise
