@@ -436,13 +436,9 @@ class DirectModelTests(TestCase):
         self.assertIsNone(second['next'])
         self.assertEqual(json.loads(first['part'] + second['part']), self.direct.retry_history)
 
-    def test_signature_retry_failed_returns_original_400_before_upstream_reply(self):
-        """重试已发许可且尚无上游回执时，失败回调唤醒本轮并交付原错误。@return 无。"""
+    def _signature_retry(self):
         self.actor.cli_version = '2.1.293'
         self.direct = self.actor.direct = DirectModel(self.actor)
-        self.actor.failure = None
-        self.actor._publish_control = Mock()
-        self.actor.abort = MethodType(_Actor.abort, self.actor)
         self.direct.started.set()
         self.direct.authorize_turn(self.scope)
         original = ModelResponseError(400, b'{"error":{"type":"invalid_request_error",'
@@ -458,10 +454,41 @@ class DirectModelTests(TestCase):
             self.direct.transport('/transport/status', {**first, 'status': 400})
         retry = self.direct.transport('/transport/offer', {**self.offer, 'body': json.dumps(repaired)})
         self.assertNotEqual(first['ticket'], retry['ticket'])
+        return original, retry
+
+    def test_signature_retry_failed_returns_original_400_before_upstream_reply(self):
+        """重试已发许可且尚无上游回执时，失败回调唤醒本轮并交付原错误。@return 无。"""
+        self.actor.failure = None
+        self.actor._publish_control = Mock()
+        self.actor.abort = MethodType(_Actor.abort, self.actor)
+        original, _ = self._signature_retry()
         self.assertEqual(_Actor.callback(self.actor, '/failed', {}), {})
         self.assertTrue(self.actor.dead.is_set())
         self.assertIs(self.actor.failure, original)
         self.assertEqual(self.actor.failure.status, 400)
+
+    def test_signature_retry_empty_refusal_after_http_200(self):
+        """签名修复第二次回包已开流时，零块拒答保留本次私有证据。@return 无。"""
+        self.claim.stream = True
+        self.actor._publish = Mock()
+        original, retry = self._signature_retry()
+        self.claim.signature_exchange.assert_called_once()
+        self.assertIs(self.direct.original_rejection, original)
+        self.direct.transport('/transport/status', {**retry, 'status': 200, 'streaming': True})
+        self.assertEqual(self.claim.repair_attempt_id, 'repair-attempt')
+        self.assertTrue(self.claim.upstream_sse_opened)
+        self.assertIsNone(self.direct.original_rejection)
+        with self.assertRaises(ModelResponseError) as caught:
+            _Actor.callback(self.actor, '/end', {**self.scope, 'answer': '', 'reason': 'refusal',
+                                                'serverTools': 0, 'usage': None})
+        error = caught.exception
+        self.assertEqual((error.status, error.source), (502, 'local_provider_event'))
+        evidence = json.loads(error.private_body)
+        self.assertEqual(evidence['_tui_policy_evidence'], {'stop_reason': 'refusal'})
+        self.assertEqual(evidence['_tui_upstream_http_status'], 200)
+        self.actor._publish.assert_called_once_with([b': upstream ready\n\n'])
+        self.assertFalse(self.step.started)
+        self.assertIsNone(self.step.final)
 
     def test_control_failure_notice_keeps_pending_signature_rejection(self):
         """监护先收到独立通知时同样交付原签名拒绝。@return 无。"""
@@ -782,17 +809,54 @@ class DirectModelTests(TestCase):
 
     def test_cut_and_empty_refusal_do_not_gain_content_or_terminal(self):
         """保留实际已交付分片。缺少完整来源时拒绝伪造末帧或计数。@return 无。"""
+        public = {'type': 'error', 'error': {'type': 'api_error', 'message': 'V2 模型响应无效或提前终止'}}
+        for stop_seen, usage, answer in ((False, None, ''), (True, None, ''), (True, self.usage, '未见的正文')):
+            with self.subTest(stop_seen=stop_seen, usage=usage, answer=answer):
+                self.setUp()
+                self._start()
+                if stop_seen:
+                    self.direct.observe({**self.scope, 'chunk': {'kind': 'stop', 'stopReason': 'refusal', 'usage': usage}})
+                with self.assertRaises(ModelResponseError) as caught:
+                    self.direct.close_response({**self.scope, 'answer': answer, 'reason': 'refusal',
+                                                'serverTools': 0, 'usage': usage})
+                error = caught.exception
+                self.assertEqual((error.status, error.source), (502, 'local_provider_event'))
+                self.assertEqual(json.loads(error.body), public)
+                self.assertEqual(json.loads(error.private_body), {**public,
+                    '_tui_policy_evidence': {'stop_reason': 'refusal'}, '_tui_upstream_http_status': 200})
+                self.assertEqual(self.events, [])
+                self.assertIsNone(self.step.final)
+        self.setUp()
         self._start()
-        with self.assertRaises(ModelResponseError):
-            self.direct.close_response({**self.scope, 'answer': '', 'reason': 'refusal', 'serverTools': 0, 'usage': None})
-        self.assertEqual(self.events, [])
         self._text('A')
-        with self.assertRaises(ModelResponseError):
+        with self.assertRaises(ModelResponseError) as caught:
             self.direct.close_response({**self.scope, 'answer': 'A', 'reason': 'end_turn',
                                         'serverTools': 0, 'usage': self.usage})
+        self.assertEqual(caught.exception.private_body, caught.exception.body)
         self.assertEqual([event['type'] for event in self.events],
                          ['message_start', 'content_block_start', 'content_block_delta'])
         self.assertIsNone(self.step.final)
+
+    def test_complete_refusal_projects_terminal_with_or_without_text(self):
+        """完整的拒答沿用真实用量和已交付内容，按正常消息结束。@return 无。"""
+        for answer in ('', '拒答说明'):
+            with self.subTest(answer=answer):
+                self.setUp()
+                self._start()
+                if answer:
+                    self._text(answer)
+                self.direct.observe({**self.scope, 'chunk': {'kind': 'stop', 'stopReason': 'refusal', 'usage': self.usage}})
+                self.direct.close_response({**self.scope, 'answer': answer, 'reason': 'refusal',
+                                            'serverTools': 0, 'usage': self.usage})
+                expected = ['message_start']
+                if answer:
+                    expected += ['content_block_start', 'content_block_delta', 'content_block_stop']
+                    self.assertEqual(self.events[2]['delta'], {'type': 'text_delta', 'text': answer})
+                expected.append('message_delta')
+                self.assertEqual([event['type'] for event in self.events], expected)
+                self.assertEqual(self.events[-1], {'type': 'message_delta',
+                    'delta': {'stop_reason': 'refusal', 'stop_sequence': None}, 'usage': self.usage})
+                self.assertEqual(self.step.final, [b'event: message_stop\ndata: {"type":"message_stop"}\n\n'])
 
     def test_live_thinking_precedes_signature_and_keeps_usage(self):
         """真实 200 先开流，公开思考与计数后再交同一块的签名及剩余文本。"""

@@ -17,7 +17,9 @@ use crate::service::runtime_transport::{
     TuiReceiptLookups, TuiReceiptProbe, tui_receipt_status, tui_same_binding,
 };
 use crate::service::system_update;
-use crate::service::tui_native_drain::{ReceiptRow, receipt_page, receipt_row, retire_orphan};
+use crate::service::tui_native_drain::{
+    ReceiptRow, is_turn_live, receipt_page, receipt_row, retire_orphan,
+};
 
 const PAGE_SIZE: usize = 24;
 const PROBE_CONCURRENCY: usize = 8;
@@ -155,16 +157,6 @@ async fn inspect(
     let queue = service
         .get_or_create_queue(account.id, account.concurrency)
         .await;
-    let generation = queue.tui_route.try_write().ok().and_then(|_route| {
-        (queue.active_request_count() == 0).then(|| queue.tui_turn_generation.load(Ordering::Relaxed))
-    });
-    if recover && generation.is_none() {
-        return Ok(view(ReceiptState::Waiting));
-    }
-    let state = service.tui_backend(account.id).await?;
-    if state.active != "tui_v2" || state.binding.is_empty() {
-        return Ok(view(ReceiptState::BindingChanged));
-    }
     let (principal_id, session_id) = row.sender_identity();
     let probe = (principal_id > 0 && valid_id(&session_id)).then_some(TuiReceiptProbe {
         tool_group: row.waiting_group(),
@@ -172,6 +164,25 @@ async fn inspect(
         principal_id,
         session_id,
     });
+    let generation = if probe.is_some() {
+        if is_turn_live(&row.id) {
+            return Ok(view(ReceiptState::Waiting));
+        }
+        None
+    } else {
+        let generation = queue.tui_route.try_write().ok().and_then(|_route| {
+            (queue.active_request_count() == 0)
+                .then(|| queue.tui_turn_generation.load(Ordering::Relaxed))
+        });
+        if recover && generation.is_none() {
+            return Ok(view(ReceiptState::Waiting));
+        }
+        generation
+    };
+    let state = service.tui_backend(account.id).await?;
+    if state.active != "tui_v2" || state.binding.is_empty() {
+        return Ok(view(ReceiptState::BindingChanged));
+    }
     // 原节点可能失联，远程只读请求期间不占用网关的账号或维护写入许可。
     let Ok(sender) = tui_receipt_status(
         &account,
@@ -192,21 +203,31 @@ async fn inspect(
     if sender.receipt_parked {
         return Ok(view(ReceiptState::Parked));
     }
-    let Some(generation) = generation.filter(|_| sender.idle) else {
+    if !sender.idle || (probe.is_none() && generation.is_none()) {
         return Ok(view(ReceiptState::Waiting));
-    };
+    }
     if !recover {
         return Ok(view(ReceiptState::Recoverable));
     }
-    let Ok(_route) = queue.tui_route.try_write() else {
-        return Ok(view(ReceiptState::Waiting));
+    let _route = if generation.is_some() {
+        let Ok(route) = queue.tui_route.try_write() else {
+            return Ok(view(ReceiptState::Waiting));
+        };
+        Some(route)
+    } else {
+        None
     };
     let Ok(_config) = queue.tui_config.try_lock() else {
         return Ok(view(ReceiptState::Waiting));
     };
-    if queue.active_request_count() != 0
-        || queue.tui_turn_generation.load(Ordering::Relaxed) != generation
-    {
+    // 配置锁与新认领互斥，逐轮探测只在落盘前复核目标轮的存活状态。
+    let busy = if let Some(generation) = generation {
+        queue.active_request_count() != 0
+            || queue.tui_turn_generation.load(Ordering::Relaxed) != generation
+    } else {
+        is_turn_live(&row.id)
+    };
+    if busy {
         return Ok(view(ReceiptState::Waiting));
     }
     let Some(_admission) = system_update::background_admission()? else {
@@ -379,11 +400,134 @@ pub(super) async fn reconcile(
 
 #[cfg(test)]
 mod tests {
-    use super::{ParkedChecks, ReceiptRow, ReceiptState, ReceiptView};
-    use crate::service::tui_native_drain::TUI_V2_RECEIPT_VERSION;
+    use super::{ParkedChecks, ReceiptRow, ReceiptState, ReceiptView, inspect, receipt_row};
+    use crate::service::account::{AccountService, DEFAULT_REQUEST_SLOT_UNITS};
+    use crate::service::runtime_transport::tui_account_status;
+    use crate::service::tui_native_drain::{TUI_V2_RECEIPT_VERSION, claim, is_turn_live};
+    use crate::store::account_store::AccountStore;
+    use crate::store::db::migrate;
+    use crate::store::memory::MemoryStore;
+    use crate::store::settings_store::SettingsStore;
+    use serde_json::json;
     use sqlx::any::{AnyPoolOptions, install_default_drivers};
+    use std::process::Command;
+    use std::sync::Arc;
     use std::time::Duration;
     use tokio::time::Instant;
+
+    /// 用回环 sender 报告单会话已退出，同时保持账号内有其他在途请求。@return 无。
+    #[test]
+    fn orphan_receipt_recovers_while_another_session_is_active() {
+        let fixture = r#"
+import base64
+import json
+import os
+import subprocess
+import sys
+import threading
+from http.server import ThreadingHTTPServer
+from native_rate_limit_fixture import TuiQuotaHandler
+
+class ReceiptHandler(TuiQuotaHandler):
+    """按单会话返回回执证据，账号整体保持繁忙。"""
+
+    def do_GET(self):
+        """返回原会话的独立空闲证明。@return 无。"""
+        probe = self.headers.get('x-v3-tui-receipt-probe')
+        if not self.path.endswith('/internal/status') or probe is None:
+            return super().do_GET()
+        assert json.loads(base64.b64decode(probe)) == {'principal_id': 7, 'session_id': 'original'}
+        self.reply(200, {'environment_id': f'{1:032x}', 'generation': 1, 'active': 1, 'evidence_ok': True,
+                         'tui_v2': {'account_id': 1, 'release_id': 'native-repair-fixture',
+                                    'protocol': 1, 'ready': True, 'event_source': 'local_unix',
+                                    'idle': False, 'receipt_idle': True}})
+
+with ThreadingHTTPServer(('127.0.0.1', 0), ReceiptHandler) as server:
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = dict(os.environ, V3_RUNTIME_URL=f'http://127.0.0.1:{server.server_port}',
+               V3_INTERNAL_TOKEN='synthetic-control-token' * 2, V3_DEPLOYMENT_ID='native-repair-fixture',
+               V3_RELEASE='native-repair-fixture', V3_UPDATE_GATE_DIR='')
+    raise SystemExit(subprocess.call([sys.argv[1],
+        'orphan_receipt_recovers_while_another_session_is_active_roundtrip', '--ignored', '--nocapture'], env=env))
+"#;
+        let status = Command::new("python3")
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests"))
+            .args(["-B", "-c", fixture])
+            .arg(std::env::current_exe().unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    /// 同一行在本进程存活时保持等待，释放后立即按逐轮证明收口。@return 无。
+    #[tokio::test]
+    #[ignore = "由 orphan_receipt_recovers_while_another_session_is_active 启动回环发送器"]
+    async fn orphan_receipt_recovers_while_another_session_is_active_roundtrip() {
+        install_default_drivers();
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        migrate(&pool, "sqlite").await.unwrap();
+        sqlx::query(
+            "INSERT INTO accounts(id,name,email,token,device_id,request_backend)
+             VALUES(1,'原账号','first@example.invalid','synthetic','fixture','tui_v2')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let service = AccountService::new(
+            Arc::new(AccountStore::new(pool.clone(), "sqlite".into())),
+            Arc::new(MemoryStore::new()),
+            Arc::new(SettingsStore::new(pool.clone())),
+        );
+        let account = service.get_account(1).await.unwrap();
+        let (binding, _) = tui_account_status(&account).await.unwrap();
+        sqlx::query(
+            "INSERT INTO tui_backend_intents(account_id,target,binding,revision) VALUES(1,'',$1,1)",
+        )
+        .bind(&binding)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO tui_native_turns VALUES('isolated-claim',1,7,'original',$1,$2,$3)",
+        )
+        .bind(&binding)
+        .bind(TUI_V2_RECEIPT_VERSION)
+        .bind(r#"["toolu_original"]"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let queue = service.get_or_create_queue(1, account.concurrency).await;
+        let _other_route = queue.tui_route.read().await;
+        let _other_request = queue
+            .acquire_tui(Duration::from_secs(1), DEFAULT_REQUEST_SLOT_UNITS, false)
+            .await
+            .unwrap();
+        assert_eq!(queue.active_request_count(), 1);
+        let body = json!({"messages":[{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_original","content":"完成"}]}]});
+        let owner = (7, Some("original"));
+        let live = claim(pool.clone(), 1, owner, &body, binding, false)
+            .await
+            .unwrap();
+        live.mark_submitted();
+        let row = receipt_row(&pool, 1, live.pool_turn_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(is_turn_live(&row.id));
+        assert!(inspect(&service, &row, true, None).await.unwrap().state == ReceiptState::Waiting);
+        drop(live);
+        assert!(!is_turn_live(&row.id));
+        let view = inspect(&service, &row, true, None).await.unwrap();
+        assert!(view.state == ReceiptState::RecoveredDeliveryUnknown);
+        let retired = receipt_row(&pool, 1, &row.id).await.unwrap().unwrap();
+        assert_eq!(retired.recovered(), Some(true));
+        assert_eq!(queue.active_request_count(), 1);
+    }
 
     /// 停放后才允许降频。修订变化、已领用或同账号通知立即取消延后。
     /// @return 无。

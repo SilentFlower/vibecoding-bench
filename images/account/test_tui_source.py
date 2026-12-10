@@ -443,30 +443,39 @@ class SourceTests(unittest.TestCase):
             self.assertEqual(int.from_bytes(stream.read(4), "big"), 0)
         self.assertEqual(self.driver.submitted, 2)
 
-    def test_confirmed_stream_delivers_sanitized_model_error_after_opening(self):
-        """已交付 200 的流继续交付同次错误和关联号。@return 无。"""
-        refusal = {'type': 'error', 'error': {'type': 'invalid_request_error',
-                                              'message': '上游按内容政策拒绝了请求', 'code': 'content_policy'}}
-        error = ModelResponseError(400, json.dumps(refusal).encode(), source='managed_oauth_http',
-                                   upstream_request_id='req_AfterOpening')
+    def test_confirmed_errors_carry_private_evidence_to_projection(self):
+        """已开流的错误和非流式 502 均经私有连接交给投影。@return 无。"""
+        policy = {'type': 'error', 'error': {'type': 'invalid_request_error',
+                                             'message': '上游按内容政策拒绝了请求', 'code': 'content_policy'}}
+        provider = ModelResponseError(400, json.dumps(policy).encode(), source='managed_oauth_http',
+                                      upstream_request_id='req_AfterOpening')
+        public = {'type': 'error', 'error': {'type': 'api_error', 'message': 'V2 模型响应无效或提前终止'}}
+        private = {**public, '_tui_policy_evidence': {'stop_reason': 'refusal'}, '_tui_upstream_http_status': 200}
+        refusal = ModelResponseError(502, json.dumps(public).encode(), source='local_provider_event')
+        refusal.private_body = json.dumps(private).encode()
 
-        def events():
-            yield b': ping\n\n'
+        def events(error, *, stream):
+            if stream:
+                yield b': upstream ready\n\n'
             raise error
 
         self.driver.upstream_sse_opened = True
-        self.driver.frames = events()
-        with self._connect() as (proof, stream):
-            command = self._prepare(proof, stream, b'{}')
-            self.assertEqual(json.loads(stream.readline())['kind'], 'new')
-            self._write(stream, command)
-            self.assertEqual(json.loads(stream.readline())['status'], 200)
-            self.assertEqual(stream.read(int.from_bytes(stream.read(4), 'big')), b': ping\n\n')
-            event = stream.read(int.from_bytes(stream.read(4), 'big'))
-            self.assertEqual(event, b'event: error\ndata: ' + error.body + b'\n\n')
-            self.assertIn(b'req_AfterOpening', event)
-            self.assertNotIn(b'content_policy', event)
-            self.assertEqual(stream.read(4), b'\0' * 4)
+        for error, payload in ((provider, {**policy, 'request_id': 'req_AfterOpening'}), (refusal, private)):
+            self.driver.frames = events(error, stream=True)
+            with self.subTest(source=error.source), self._connect() as (proof, stream):
+                command = self._prepare(proof, stream, b'{}')
+                self.assertEqual(json.loads(stream.readline())['kind'], 'new')
+                self._write(stream, command)
+                head = json.loads(stream.readline())
+                self.assertEqual((head['status'], head['content_type'], head['message_id_mode']),
+                                 (200, 'text/event-stream', 'gateway'))
+                self.assertEqual(stream.read(int.from_bytes(stream.read(4), 'big')), b': upstream ready\n\n')
+                event = stream.read(int.from_bytes(stream.read(4), 'big'))
+                self.assertTrue(event.startswith(b'event: error\ndata: '))
+                self.assertEqual(json.loads(event.split(b'\ndata: ', 1)[1]), payload)
+                self.assertEqual(stream.read(4), b'\0' * 4)
+        self.assertEqual(self._nonstream(events(refusal, stream=False),
+                                         expected_headers={'error_source': 'local_provider_event'}), (502, private))
 
     def test_private_error_keeps_policy_fields_and_upstream_origin(self):
         """真实模型事件发生于非流式聚合时，只有分类字段穿过私有链路。@return 无。"""

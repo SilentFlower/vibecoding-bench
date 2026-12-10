@@ -860,7 +860,9 @@ class SessionTests(unittest.TestCase):
         """原生已闭合和公开半截分别对账，超时后共享原修订的一次恢复许可。@return 无。"""
         group = [{"type": "tool_use", "id": "first", "name": "Bash", "input": {}}]
         for case, eligible in (("partial", True), ("native_closed", True), ("public_closed", False),
-                               ("cancelled", True), ("foreign_pid", False), ("server_tool", False)):
+                               ("cancelled", True), ("fragment", True), ("relay_timeout", True), ("http_502", True),
+                               ("client_cancelled", False), ("foreign_pid", False), ("server_tool", False),
+                               ("protected", False), ("process_live", False)):
             for stream in (True, False):
                 with self.subTest(case=case, stream=stream), TemporaryDirectory() as folder:
                     identity = self._identity("timeout-" + case)
@@ -879,7 +881,7 @@ class SessionTests(unittest.TestCase):
                                 step.native, step.native_model = ("turn", 1), "chosen"
                                 actor._claim_model_step(step)
                                 actor.oauth_file = True
-                                actor.process = SimpleNamespace(pid=25)
+                                actor.process = SimpleNamespace(pid=25, poll=lambda: None if case == "process_live" else 0)
                                 direct = actor.direct = DirectModel(actor)
                                 direct.started.set()
                                 direct.step, direct.http_ok, direct.read_opening = step, True, True
@@ -895,12 +897,22 @@ class SessionTests(unittest.TestCase):
                                     actor._observe(step, close)
                                 else:
                                     direct.projection._emit(close)
+                            if case == "protected":
+                                with self.assertRaises(ValueError):
+                                    actor._observe(step, {"type": "content_block_stop", "index": 2})
                             proof = Path(folder) / "flower-tool-progress.json"
                             proof.write_text(json.dumps({"pid": 26 if case == "foreign_pid" else 25,
-                                "request": "req_current", "recoverable": case != "server_tool", "interrupted": False}))
+                                "request": "req_current", "blocked": case == "server_tool",
+                                "recoverable": case not in ("fragment", "relay_timeout", "http_502", "server_tool",
+                                                            "client_cancelled"),
+                                "interrupted": case == "fragment"}))
                             proof.chmod(0o600)
-                            if case == "cancelled":
+                            if case in ("cancelled", "client_cancelled"):
                                 actor.abort()
+                            elif case == "fragment":
+                                actor.abort(RuntimeError("合成半帧断流"), stage="/failed")
+                            elif case == "http_502":
+                                actor.abort(ModelResponseError(502, b"", source="managed_oauth_http"))
                             else:
                                 actor.abort(TimeoutError("合成流超时"), stage="stream_wait")
                             with self.assertRaises(ModelResponseError):

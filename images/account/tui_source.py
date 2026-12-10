@@ -612,8 +612,8 @@ class AccountSource:
             except ModelResponseError as exc:
                 if not getattr(handle, 'upstream_sse_opened', False):
                     raise
-                # 响应头已交付。模型错误沿同一条流返回公开字段，私有恢复依据留在发送器。
-                self._chunks(writer, b"event: error\ndata: " + exc.body + b"\n\n")
+                # 私有头声明 gateway 模式，由协商后的网关投影或账号 Sender 本地投影清洗错误。
+                self._chunks(writer, b"event: error\ndata: " + exc.private_body + b"\n\n")
             except (RuntimeError, ValueError, TimeoutError):
                 if not getattr(handle, 'upstream_sse_opened', False):
                     raise

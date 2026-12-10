@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::error::Error;
 use std::mem::take;
 use std::ops::Range;
@@ -62,21 +61,37 @@ pub(super) async fn project_observed(
         _ => body,
     };
     if status == StatusCode::OK && content_type == "text/event-stream" {
+        // 正文可能在请求作用域结束后消费，此时仍须按同一入站会话登记拒答。
+        let recorder = policy_account.and_then(|account| {
+            session_policy_block::current_recorder().map(|recorder| (account, recorder))
+        });
         let stream = unfold(
-            Some((Sse::default(), body.into_data_stream())),
+            Some((Sse::default(), body.into_data_stream(), recorder)),
             |state| async move {
-                let (mut sse, mut source) = state?;
+                let (mut sse, mut source, recorder) = state?;
                 let output = loop {
                     match sse.next() {
                         Ok(Some(bytes)) => {
-                            return Some((Ok::<_, Infallible>(bytes), Some((sse, source))));
+                            return Some((Ok(bytes), Some((sse, source, recorder))));
                         }
                         Ok(None) => match source.next().await {
                             Some(Ok(bytes)) => sse.pending = bytes,
                             None if sse.stopped && sse.record.is_empty() => return None,
                             _ => break messages_error(None, StatusCode::BAD_GATEWAY),
                         },
-                        Err(error) => break error,
+                        Err(SseFailure::Invalid(error)) => break error,
+                        Err(SseFailure::ErrorEvent(error)) => {
+                            if let Some((account, recorder)) = recorder
+                                && let Some(reason) = error
+                                    .as_ref()
+                                    .and_then(|value| value.get("_tui_policy_evidence"))
+                                    .and_then(session_policy_block::classify)
+                                && let Err(failure) = recorder.remember(account, reason).await
+                            {
+                                return Some((Err(failure), None));
+                            }
+                            break messages_error(error.as_ref(), StatusCode::BAD_GATEWAY);
+                        }
                     }
                 };
                 Some((Ok(error_frame(&output)), None))
@@ -127,9 +142,7 @@ pub(super) async fn project_observed(
     let error = bytes.and_then(|body| serde_json::from_slice::<Value>(&body).ok());
     // JSON 主轮可能在首个事件后已发送 200。此时常规拒答已由流观察器记录，
     // 唯有源端为残缺错误保留的私有字段需要在这里分类，避免把原始详情交付客户。
-    let private_evidence = error
-        .as_ref()
-        .and_then(|value| value.get("_tui_policy_evidence"));
+    let private_evidence = policy_account.and_then(|_| error.as_ref()?.get("_tui_policy_evidence"));
     let evidence = private_evidence.or_else(|| error.as_ref().filter(|_| !status.is_success()));
     let reason = policy_account
         .filter(|_| !matches!(status.as_u16(), 401 | 429))
@@ -163,7 +176,6 @@ pub(super) async fn project_observed(
         response.headers_mut().insert("request-id", request_id);
     }
     if status == StatusCode::BAD_GATEWAY
-        && policy_account.is_some()
         && private_evidence.and_then(|value| value["stop_reason"].as_str()) == Some("refusal")
     {
         let upstream_status = (error
@@ -325,8 +337,13 @@ struct Sse {
     stopped: bool,
 }
 
+enum SseFailure {
+    Invalid(Value),
+    ErrorEvent(Option<Value>),
+}
+
 impl Sse {
-    fn next(&mut self) -> Result<Option<Bytes>, Value> {
+    fn next(&mut self) -> Result<Option<Bytes>, SseFailure> {
         while let Some(&byte) = self.pending.first() {
             if take(&mut self.after_cr) && byte == b'\n' {
                 // CR 已经结束上一行。即使上一帧已交付，也要保留紧随其后的 LF。
@@ -350,9 +367,11 @@ impl Sse {
         Ok(None)
     }
 
-    fn append(&mut self, byte: u8) -> Result<(), Value> {
+    fn append(&mut self, byte: u8) -> Result<(), SseFailure> {
         if self.record.len() == NORMALIZATION_UNIT_LIMIT {
-            return Err(normalization_limit_error("单条 SSE 事件"));
+            return Err(SseFailure::Invalid(normalization_limit_error(
+                "单条 SSE 事件",
+            )));
         }
         if self.record.len() == self.record.capacity() {
             let capacity = (self.record.capacity() * 2).clamp(8, NORMALIZATION_UNIT_LIMIT);
@@ -363,8 +382,8 @@ impl Sse {
         Ok(())
     }
 
-    fn project_frame(&mut self, record: Vec<u8>) -> Result<Bytes, Value> {
-        let invalid = || messages_error(None, StatusCode::BAD_GATEWAY);
+    fn project_frame(&mut self, record: Vec<u8>) -> Result<Bytes, SseFailure> {
+        let invalid = || SseFailure::Invalid(messages_error(None, StatusCode::BAD_GATEWAY));
         let event_name = sse_fields(&record)
             .filter_map(|(name, value)| (name == b"event").then_some(value))
             .last();
@@ -377,18 +396,18 @@ impl Sse {
             payload.extend_from_slice(line);
         }
         if event_name == Some(b"error") {
-            let error = serde_json::from_slice(&payload).ok();
-            return Err(messages_error(error.as_ref(), StatusCode::BAD_GATEWAY));
+            return Err(SseFailure::ErrorEvent(
+                serde_json::from_slice(&payload).ok(),
+            ));
         }
         if payload.is_empty() || self.stopped && payload.trim_ascii() == b"[DONE]" {
             return Ok(Bytes::from(record));
         }
         let fields = serde_json::from_slice::<Object<'_>>(&payload).map_err(|_| invalid())?;
         match event_type(&fields).as_deref() {
-            Some("error") => {
-                let error = serde_json::from_slice(&payload).ok();
-                Err(messages_error(error.as_ref(), StatusCode::BAD_GATEWAY))
-            }
+            Some("error") => Err(SseFailure::ErrorEvent(
+                serde_json::from_slice(&payload).ok(),
+            )),
             Some("message_start") if !self.started => {
                 let message = fields.get("message").ok_or_else(invalid)?.get().as_bytes();
                 let message_fields =

@@ -469,6 +469,7 @@ class _Actor:
         self.dead = Event()
         self.retired = Event()
         self.failure = None
+        self.stream_timed_out = False
         self.master = None
         self.process = None
         self.upstream_session_id = None
@@ -522,6 +523,7 @@ class _Actor:
         """
         with self.changed:
             if self.failure is None and failure is not None:
+                self.stream_timed_out = stage == "stream_wait" and isinstance(failure, TimeoutError)
                 if trace := getattr(self.claim, "stream_diagnostics", None):
                     kind = ("timeout" if isinstance(failure, TimeoutError)
                             else "model_response" if isinstance(failure, ModelResponseError)
@@ -1224,11 +1226,15 @@ class _Actor:
             if started:
                 # 在发布首帧前让旧版和升级排空沿用原保护。单次例外只能在进程退场后登记。
                 self.driver.checkpoints.new_tool(self.identity, self.receipt_revision)
+            protected = step.protect_tool_replay
             try:
                 block = step.observe(event)
             except (ValueError, TypeError, KeyError, AttributeError):
                 step.protect_tool_replay = True
                 raise
+            if self.direct is not None and block is not None and block["type"] == "tool_use":
+                # 直发的正常闭合由公开投影记录执行资格，保留闭合前已触发的防重保护。
+                step.protect_tool_replay = protected
         if self.reservation.get("agent_summary"):
             # 进度回复只交给辅助请求，模型输出不能创建业务工具派工。
             return
@@ -1252,6 +1258,27 @@ class _Actor:
             elif block["name"] == "SendMessage":
                 self.driver._record_message(self, arguments)
             self.driver.lock.notify_all()
+
+    def _direct_interruption(self, step):
+        """核对已退场直发响应的失败证据。@param step 原模型步骤。@return 工具中断及文本步骤失败。"""
+        direct = self.direct
+        response_opened = step is direct.step and direct.http_ok and bool(direct.request_id)
+        proof = direct.tool_progress(step)
+        failure = self.failure
+        model_error = isinstance(failure, ModelResponseError)
+        if proof.get("blocked") is True or model_error and failure.source == "local_provider_event":
+            return False, False
+        # 首包前只认明确的 HTTP 失败和等待超时，提交未知的连接中断沿原账本收口。
+        transport_failed = self.stream_timed_out or (
+            model_error and failure.source == "managed_oauth_http" and failure.status >= 500
+        )
+        tool_cut = proof.get("blocked") is False and (proof.get("interrupted") is True or transport_failed)
+        interrupted = proof.get("recoverable") is True or (
+            step.partial_client_tool and (tool_cut or direct.interrupted_tool(step))
+        )
+        text_cut = (self.recovery_attempt is not None and not step.stopped and not step.tool_ids
+                    and (transport_failed or response_opened))
+        return interrupted, text_cut
 
     def _park_receipt(self):
         # 回执先落盘，原进程才能退出。网关的逐组对账依赖这个标记区分冷续和孤立回执。
@@ -2457,16 +2484,20 @@ class SessionDriver:
             if self.sessions.get(actor.identity) is actor:
                 with actor.changed:
                     step = actor.step
-                    interrupted = False
-                    if actor.continuation_retry is not None and step is not None and step.claimed:
-                        interrupted = step.partial_client_tool and (step.source_cut or (
-                            actor.direct is not None and actor.direct.interrupted_tool(step)))
-                        if (not interrupted and actor.direct is not None
-                                and not (actor.direct.projection is not None and actor.direct.projection.tools_delivered
-                                         and actor.direct.projection.handle.stream)):
-                            # 监护线程已回收原进程。原生内部闭合不会代替公开的工具交付资格。
-                            interrupted = actor.direct.recoverable_tool(step)
-                        if interrupted and actor.recovery_attempt is None:
+                    interrupted = text_cut = tool_delivered = False
+                    if ((actor.continuation_retry is not None or actor.recovery_attempt is not None)
+                            and step is not None and step.claimed):
+                        exited = actor.process is None or actor.process.poll() is not None
+                        can_retry = exited and not actor.completed_normally
+                        interrupted = can_retry and step.partial_client_tool and step.source_cut
+                        direct = actor.direct
+                        if not interrupted and direct is not None:
+                            projection = direct.projection
+                            tool_delivered = (projection is not None and projection.handle.stream
+                                              and projection.tools_delivered)
+                            if can_retry and not tool_delivered and not step.protect_tool_replay:
+                                interrupted, text_cut = actor._direct_interruption(step)
+                        if interrupted and actor.continuation_retry is not None and actor.recovery_attempt is None:
                             revision, request, native_limit, reservation_id = actor.continuation_retry
                             try:
                                 recorded = self.checkpoints.mark_interrupted_tool(actor.identity, revision, request, native_limit)
@@ -2476,17 +2507,10 @@ class SessionDriver:
                                          "recorded": recorded}), file=sys.stderr, flush=True)
                     if actor.recovery_attempt is not None:
                         revision, request, attempt = actor.recovery_attempt
-                        exited = actor.process is None or actor.process.poll() is not None
-                        text_cut = (step is not None and not step.stopped and not step.tool_ids
-                                    and not step.protect_tool_replay and actor.direct is not None
-                                    and actor.direct.http_ok and bool(actor.direct.request_id))
-                        projection = actor.direct.projection if actor.direct is not None else None
-                        tool_delivered = (projection is not None and projection.handle.stream
-                                          and projection.tools_delivered)
                         try:
                             self.checkpoints.finish_recovery(actor.identity, revision, attempt, request,
                                 unsubmitted=step is None or not step.claimed,
-                                retryable=exited and (interrupted or text_cut), completed=actor.completed_normally,
+                                retryable=interrupted or text_cut, completed=actor.completed_normally,
                                 tool_delivered=tool_delivered)
                         except (OSError, SQLiteError):
                             print(_json({"event":"tui_recovery_finalization", "reservation_id":attempt,

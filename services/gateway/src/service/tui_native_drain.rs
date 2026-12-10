@@ -7,16 +7,16 @@ use http_body::Body as HttpBody;
 use http_body_util::{BodyExt, StreamBody};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::{AnyPool, Row};
-use std::collections::BTreeSet;
+use sqlx::{AnyPool, Error as SqlxError, Row};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use tokio::runtime::Handle;
 use tracing::warn;
 use uuid::{Builder, Uuid};
 
 use crate::error::AppError;
-use crate::service::request_session::valid_id;
+use crate::service::request_session::{claude_explicit_key, valid_id};
 use crate::service::system_update::InferenceCutover;
 use crate::service::tui_backend::TUI_V2;
 use crate::service::tui_tool_history::{
@@ -39,6 +39,35 @@ const ORPHANED_UNKNOWN: &str = "tui-v2:orphan:delivery_unknown";
 const UNDELIVERED: &str = "tui-v2:reply:unacknowledged";
 pub(super) const NATIVE_FORK_BINDING: &str = "native293";
 const NATIVE_FORK_VERSION: &str = "tui-v2:fork:native293";
+
+// 后续请求可能在上一轮写回工具组后立即认领同一行，每次认领独立持有存活凭证。
+static LIVE_TURNS: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Mutex::default);
+
+/// 查询网关进程内是否仍有该账本行的活跃持有者。@param id 原轮 ID。@return 是否仍存活。
+pub(super) fn is_turn_live(id: &str) -> bool {
+    LIVE_TURNS.lock().unwrap().contains_key(id)
+}
+
+/// 持有一次原轮登记，归还后释放该次存活计数。
+struct LiveTurn(String);
+
+impl LiveTurn {
+    fn register(id: &str) -> Self {
+        *LIVE_TURNS.lock().unwrap().entry(id.to_owned()).or_default() += 1;
+        Self(id.to_owned())
+    }
+}
+
+impl Drop for LiveTurn {
+    fn drop(&mut self) {
+        let mut turns = LIVE_TURNS.lock().unwrap();
+        let count = turns.get_mut(&self.0).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            turns.remove(&self.0);
+        }
+    }
+}
 
 /// 真实模型已结束和客户端已读取终帧是两个独立边界。
 pub(super) struct Delivery {
@@ -154,7 +183,7 @@ pub(super) struct NativeTurn {
     session_id: String,
     submitted: AtomicBool,
     upstream_pool: TurnPool,
-    released: bool,
+    live: Option<LiveTurn>,
     recovery: Option<ReceiptRow>,
     delivery: Option<Arc<Delivery>>,
     install_handoff: Option<(u64, String)>,
@@ -395,8 +424,8 @@ async fn active_session_accounts(
     pool: &AnyPool,
     principal: i64,
     session: &str,
-) -> Result<Vec<i64>, sqlx::Error> {
-    sqlx::query_scalar::<_, i64>(
+) -> Result<Vec<i64>, SqlxError> {
+    let accounts = sqlx::query_scalar::<_, i64>(
         "SELECT DISTINCT t.account_id FROM tui_native_turns t JOIN accounts a ON a.id=t.account_id
          WHERE t.principal_id=$1 AND t.session_id=$2 AND t.version=$3 AND t.tools NOT LIKE '#%'
          AND a.request_backend=$4 LIMIT 2",
@@ -406,7 +435,32 @@ async fn active_session_accounts(
     .bind(TUI_V2_RECEIPT_VERSION)
     .bind(TUI_V2)
     .fetch_all(pool)
-    .await
+    .await?;
+    if accounts.len() > 1 {
+        // 切号后父轮仍保留。直接核对当前绑定账号的开放轮，避免被原查询的上限截掉。
+        // 文本投影保留 SQLx Any 下 SQLite 的完整账号 ID。
+        let bound = sqlx::query_scalar::<_, String>(
+            "SELECT CAST(b.account_id AS TEXT) FROM gateway_session_bindings b
+             JOIN tui_native_turns t ON t.account_id=b.account_id JOIN accounts a ON a.id=t.account_id
+             WHERE b.session_key=$1 AND b.expires_at_ms>$2 AND t.principal_id=$3 AND t.session_id=$4
+             AND t.version=$5 AND t.tools NOT LIKE '#%' AND a.request_backend=$6 LIMIT 1",
+        )
+        .bind(claude_explicit_key(principal, session))
+        .bind(now_ms())
+        .bind(principal)
+        .bind(session)
+        .bind(TUI_V2_RECEIPT_VERSION)
+        .bind(TUI_V2)
+        .fetch_optional(pool)
+        .await?;
+        if let Some(account) = bound {
+            let account = account
+                .parse()
+                .map_err(|error| SqlxError::Decode(Box::new(error)))?;
+            return Ok(vec![account]);
+        }
+    }
+    Ok(accounts)
 }
 
 fn tool_digest(tools: &str) -> String {
@@ -816,9 +870,11 @@ impl ReceiptFork {
             sqlx::query("INSERT INTO tui_stateless_turn_proofs (turn_id,history,declarations) VALUES ($1,$2,'')")
                 .bind(&id).bind(history).execute(&mut *tx).await?;
         }
+        let live = LiveTurn::register(&id);
         tx.commit().await?;
         Ok(NativeTurn {
             pool,
+            live: Some(live),
             id,
             previous_tools: Some(self.intent.clone()),
             fork: true,
@@ -827,7 +883,6 @@ impl ReceiptFork {
             session_id: session.clone(),
             submitted: AtomicBool::new(false),
             upstream_pool: TurnPool::None,
-            released: false,
             recovery: None,
             delivery: None,
             install_handoff: None,
@@ -990,7 +1045,7 @@ impl ReceiptRow {
             session_id: self.session_id.clone(),
             submitted: AtomicBool::new(false),
             upstream_pool: TurnPool::None,
-            released: false,
+            live: None,
             recovery: Some(self),
             delivery: None,
             install_handoff: None,
@@ -1099,6 +1154,8 @@ pub(super) async fn claim(
             }
             let id: String = row.try_get("id")?;
             let session_id: String = row.try_get("session_id")?;
+            // CAS 生效时，对账需要识别本轮的活跃持有者。
+            let live = LiveTurn::register(&id);
             // 保留正在消费的 ID 供并发归属查询，CAS 只接受尚未认领的工具组。
             let claimed =
                 sqlx::query("UPDATE tui_native_turns SET tools=$1 WHERE id=$2 AND tools=$3")
@@ -1113,6 +1170,7 @@ pub(super) async fn claim(
             }
             return Ok(NativeTurn {
                 pool,
+                live: Some(live),
                 id,
                 previous_tools: Some(tools),
                 fork: false,
@@ -1125,7 +1183,6 @@ pub(super) async fn claim(
                 session_id,
                 submitted: AtomicBool::new(false),
                 upstream_pool: TurnPool::None,
-                released: false,
                 recovery: None,
                 delivery: None,
                 install_handoff: None,
@@ -1155,9 +1212,11 @@ pub(super) async fn claim(
         sqlx::query("INSERT INTO tui_stateless_turn_proofs (turn_id,history,declarations) VALUES ($1,$2,'')")
             .bind(&id).bind(history).execute(&mut *tx).await?;
     }
+    let live = LiveTurn::register(&id);
     tx.commit().await?;
     Ok(NativeTurn {
         pool,
+        live: Some(live),
         id,
         previous_tools: None,
         fork: false,
@@ -1166,7 +1225,6 @@ pub(super) async fn claim(
         session_id,
         submitted: AtomicBool::new(false),
         upstream_pool: TurnPool::None,
-        released: false,
         recovery: None,
         delivery: None,
         install_handoff: None,
@@ -1175,10 +1233,12 @@ pub(super) async fn claim(
 
 impl Drop for NativeTurn {
     fn drop(&mut self) {
-        if self.released || self.recovery.is_some() || self.submitted.load(Ordering::Acquire) {
+        let Some(live) = self.live.take() else {
             return;
-        }
-        if let Ok(runtime) = Handle::try_current() {
+        };
+        if !self.submitted.load(Ordering::Acquire)
+            && let Ok(runtime) = Handle::try_current()
+        {
             let (pool, id, previous) = (
                 self.pool.clone(),
                 self.id.clone(),
@@ -1186,6 +1246,8 @@ impl Drop for NativeTurn {
             );
             let fork = self.fork;
             runtime.spawn(async move {
+                // 归还完成前保留存活凭证，避免对账把未提交的认领标记为未知投递。
+                let _live = live;
                 if let Err(error) = release_open_turn(&pool, &id, previous.as_deref(), fork).await {
                     warn!(%error,"未提交的候选工具轮待对账");
                 }
@@ -1308,7 +1370,10 @@ impl NativeTurn {
         if removed.rows_affected() != 1 {
             return Err(AppError::AdmissionLimited { retry_after: 1 });
         }
+        // 冷续替换发生在准备之后，先登记新 ID，确保提交可见时对账能识别本进程的持有者。
+        let live = LiveTurn::register(&self.id);
         tx.commit().await?;
+        self.live = Some(live);
         self.recovery = None;
         Ok(())
     }
@@ -1318,7 +1383,7 @@ impl NativeTurn {
         if self.recovery.is_none() {
             self.release_tui_before_model().await?;
             // 后续合法认领可能重用同一行和工具组，归还后析构不能再修改它。
-            self.released = true;
+            self.live = None;
         }
         Ok(())
     }
@@ -1367,7 +1432,7 @@ impl NativeTurn {
     }
 
     async fn finish(
-        &self,
+        &mut self,
         observed: Option<(Vec<String>, Option<String>)>,
     ) -> Result<(), AppError> {
         let Some((tools, declarations)) = observed else {
@@ -1499,6 +1564,7 @@ impl NativeTurn {
             }
             delivery.verified.store(true, Ordering::Release);
         }
+        self.live = None;
         Ok(())
     }
 
@@ -1570,7 +1636,7 @@ impl NativeTurn {
                         false
                     }
                 };
-                if finished && let Some((turn, capture)) = info.take() {
+                if finished && let Some((mut turn, capture)) = info.take() {
                     let terminal = capture.native_terminal().map(|terminal| {
                         if retain_tools {
                             terminal
@@ -1600,10 +1666,13 @@ mod tests {
 
     use super::{
         Body, BodyExt, Ordering, Response, TUI_V2_RECEIPT_VERSION, Value, active_agent_account,
-        awaiting_v2_tools, claim, continuation_account, install_waiting_binding, occupied_v2, prune_terminal,
+        active_session_account, active_session_accounts, awaiting_v2_tools, claim,
+        continuation_account, install_waiting_binding, is_turn_live, occupied_v2, prune_terminal,
     };
     use crate::error::AppError;
     use crate::service::request_body_codec::REQUEST_BODY_LIMIT;
+    use crate::service::request_session::claude_explicit_key;
+    use crate::service::v3_scheduling::now_ms;
     use crate::store::db::migrate;
 
     fn sse(value: Value) -> Bytes {
@@ -1803,6 +1872,8 @@ mod tests {
             assert!(fork.claim(pool.clone(), account, binding, owner).await.is_err());
         }
         let first = fork.claim(pool.clone(), 1, "binding", owner).await.unwrap();
+        let first_id = first.pool_turn_id().to_owned();
+        assert!(is_turn_live(&first_id));
         assert!(!first.owns_continuation());
         assert!(matches!(
             fork.claim(pool.clone(), 1, "binding", owner).await,
@@ -1816,6 +1887,7 @@ mod tests {
                 .is_err()
         );
         first.release_rejected_prepare().await.unwrap();
+        assert!(!is_turn_live(&first_id));
         let mut rejected = backup
             .claim(pool.clone(), 2, super::NATIVE_FORK_BINDING, owner)
             .await
@@ -1831,7 +1903,7 @@ mod tests {
         assert_ne!(repeated.id, first.id);
         assert!(fork.claim(pool.clone(), 1, "binding", owner).await.is_err());
         repeated.release_rejected_prepare().await.unwrap();
-        let original = claim(pool.clone(), 1, owner, &parent, "binding".into(), false)
+        let mut original = claim(pool.clone(), 1, owner, &parent, "binding".into(), false)
             .await.unwrap();
         assert!(original.owns_continuation());
         original.mark_submitted();
@@ -1924,7 +1996,7 @@ mod tests {
             .await
             .unwrap();
         let owner = (7, Some("scope"));
-        let original = claim(pool.clone(), 1, owner, &body, "binding".into(), false)
+        let mut original = claim(pool.clone(), 1, owner, &body, "binding".into(), false)
             .await
             .unwrap();
         original.mark_submitted();
@@ -1941,13 +2013,16 @@ mod tests {
             |r: super::ReceiptRow| r.pending(pool.clone(), 1, "binding", owner, &body).unwrap();
         let mut first = pending(candidate().await.unwrap().unwrap());
         let mut other = pending(candidate().await.unwrap().unwrap());
+        assert!(!is_turn_live(first.pool_turn_id()));
         assert!(first.confirm_recovery(false).await.is_err());
         first.confirm_recovery(true).await.unwrap();
+        assert!(is_turn_live(first.pool_turn_id()));
         assert!(other.confirm_recovery(true).await.is_err());
         original.finish(Some((Vec::new(), None))).await.unwrap();
         let delivery = first.track_delivery();
         first.mark_submitted();
         first.finish(Some((Vec::new(), None))).await.unwrap();
+        assert!(!is_turn_live(first.pool_turn_id()));
         let row = candidate().await.unwrap().unwrap();
         assert_eq!(row.version, super::UNDELIVERED);
         sqlx::query("UPDATE accounts SET request_backend='native293' WHERE id=1")
@@ -2330,9 +2405,46 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains(super::RECEIPT_ORPHANED));
+
+        let waiting = super::receipt_row(&pool, 1, "peer").await.unwrap().unwrap();
+        assert!(super::retire_orphan(&pool, &waiting).await.unwrap());
+        let waiting = super::receipt_row(&pool, 1, "peer").await.unwrap().unwrap();
+        assert_eq!(waiting.recovered(), Some(false));
+        assert_eq!(
+            waiting.tools.split_at(21).1,
+            format!("E{}", super::tool_digest(r#"["toolu_waiting"]"#))
+        );
+        let body = json!({"messages":[{"role":"user","content":"合成"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"toolu_waiting","name":"Read","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_waiting","content":"已执行"}]}]});
+        let owner = (20, Some("still-running"));
+        let candidate = super::recovery_row(&pool, owner.0, owner.1, &body)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(candidate.id, waiting.id);
+        let fork = super::receipt_fork(&pool, owner.0, owner.1, &body, &[7; 32], true)
+            .await
+            .unwrap()
+            .unwrap();
+        let branch = fork
+            .claim(pool.clone(), 1, "same-binding", owner)
+            .await
+            .unwrap();
+        let parent = super::receipt_row(&pool, 1, "peer").await.unwrap().unwrap();
+        assert_eq!(parent.tools, waiting.tools);
+        branch.release_rejected_prepare().await.unwrap();
+
+        sqlx::query("UPDATE tui_native_turns SET tools='#00000000000000000001' || substr(tools,22) WHERE id='peer'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        prune_terminal(pool.clone()).await.unwrap();
+        let expired = super::receipt_row(&pool, 1, "peer").await.unwrap();
+        assert!(expired.is_none());
     }
 
-    /// 活动子轮不得选择另一账号，同一主体撞上两个原账号时拒绝。
+    /// 活动子轮沿当前有效绑定定位原账号，无绑定时保留同一主体的歧义错误。@return 无。
     #[tokio::test]
     async fn tui_agent_account_is_bound_to_the_authenticated_active_session() {
         install_default_drivers();
@@ -2345,7 +2457,8 @@ mod tests {
         sqlx::query(
             "INSERT INTO accounts(id,name,email,token,device_id,request_backend)
                     VALUES(1,'one','one@example.invalid','synthetic','fixture','tui_v2'),
-                          (2,'two','two@example.invalid','synthetic','fixture','tui_v2')",
+                          (2,'two','two@example.invalid','synthetic','fixture','tui_v2'),
+                          (3,'three','three@example.invalid','synthetic','fixture','tui_v2')",
         )
         .execute(&pool)
         .await
@@ -2404,7 +2517,51 @@ mod tests {
                 .await
                 .is_err()
         );
-        drop((parent, sibling, other));
+        let key = claude_explicit_key(9, "session");
+        let now = now_ms();
+        let bind = |account: i64, expires: i64| {
+            sqlx::query(
+                "INSERT INTO gateway_session_bindings VALUES ($1,$2,'fixture',$3,$3,$4)
+                 ON CONFLICT(session_key) DO UPDATE SET account_id=$2,expires_at_ms=$4",
+            )
+            .bind(&key)
+            .bind(account)
+            .bind(now)
+            .bind(expires)
+            .execute(&pool)
+        };
+        for (account, expires, expected) in [
+            (2, now - 1, None),
+            (3, now + 60_000, None),
+            (2, now + 60_000, Some(2)),
+        ] {
+            bind(account, expires).await.unwrap();
+            let session = active_session_account(&pool, 9, "session").await;
+            let agent = active_agent_account(pool.clone(), 9, "session", "agent").await;
+            if let Some(account) = expected {
+                assert_eq!(session.unwrap(), Some(account));
+                assert_eq!(agent.unwrap(), Some(account));
+            } else {
+                assert!(matches!(session, Err(AppError::ServiceUnavailable(_))));
+                assert!(matches!(agent, Err(AppError::ServiceUnavailable(_))));
+            }
+        }
+        let third = open(3).await.unwrap();
+        bind(2, now - 1).await.unwrap();
+        let accounts = active_session_accounts(&pool, 9, "session").await.unwrap();
+        let outside_limit = (1..=3).find(|id| !accounts.contains(id)).unwrap();
+        bind(outside_limit, now + 60_000).await.unwrap();
+        assert_eq!(
+            active_session_account(&pool, 9, "session").await.unwrap(),
+            Some(outside_limit)
+        );
+        assert_eq!(
+            active_agent_account(pool.clone(), 9, "session", "agent")
+                .await
+                .unwrap(),
+            Some(outside_limit)
+        );
+        drop((parent, sibling, other, third));
     }
 
     /// 后台父轮退场后，只有已确认的特定线索能保持原账号。
@@ -2426,7 +2583,7 @@ mod tests {
         .await
         .unwrap();
         let body = json!({"messages":[{"role":"user","content":"合成"}]});
-        let open = claim(
+        let mut open = claim(
             pool.clone(),
             1,
             (9, Some("session")),
@@ -2456,7 +2613,7 @@ mod tests {
             ]},
             {"role":"system","content":"上下文"}
         ]});
-        let continued = claim(
+        let mut continued = claim(
             pool.clone(),
             1,
             (9, Some("session")),
@@ -2612,7 +2769,7 @@ mod tests {
             let follow = json!({"messages":[initial["messages"][0].clone(),
                 {"role":"assistant","content":[{"type":"tool_use","id":tool_id,"name":"Read","input":{"path":"fixture"}}]},
                 {"role":"user","content":[{"type":"tool_result","tool_use_id":tool_id,"content":"合成结果"}]}]});
-            let created = claim(
+            let mut created = claim(
                 pool.clone(),
                 1,
                 (7, explicit),
@@ -2713,7 +2870,7 @@ mod tests {
                     .is_err()
                 );
             }
-            let continuation = claim(
+            let mut continuation = claim(
                 pool.clone(),
                 1,
                 (7, explicit),
@@ -2815,7 +2972,7 @@ mod tests {
             let (_, declarations) = super::continuation_proof(&follow, &ids).unwrap();
             let take = |owner, body| claim(pool.clone(), 1, owner, body, "binding".into(), false);
             for owner in owners {
-                let turn = take(owner, &initial).await.unwrap();
+                let mut turn = take(owner, &initial).await.unwrap();
                 turn.mark_submitted();
                 turn.finish(Some((vec![tool.to_owned()], Some(declarations.clone()))))
                     .await
@@ -2828,7 +2985,7 @@ mod tests {
                         .unwrap(),
                     Some(1)
                 );
-                let turn = take(owner, &follow).await.unwrap();
+                let mut turn = take(owner, &follow).await.unwrap();
                 turn.mark_submitted();
                 turn.finish(Some((vec![], None))).await.unwrap();
                 assert!(
@@ -2851,7 +3008,7 @@ mod tests {
                 {"role":"assistant","content":[{"type":"tool_use","id":tool,"name":"Read","input":{}}]},
                 {"role":"user","content":[{"type":"tool_result","tool_use_id":tool,"content":"文件内容"}]}]});
             let owner = (7, None);
-            let turn = claim(pool.clone(), 1, owner, &initial, "binding".into(), false)
+            let mut turn = claim(pool.clone(), 1, owner, &initial, "binding".into(), false)
                 .await
                 .unwrap();
             let ids = super::result_ids(&body).unwrap();

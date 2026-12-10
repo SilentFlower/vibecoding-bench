@@ -378,7 +378,8 @@ mod tui_quota_tests {
     #[cfg(unix)]
     use crate::service::tui_backend::append_view;
     use crate::service::tui_native_drain::{TUI_V2_RECEIPT_VERSION, claim};
-    use crate::service::tui_tool_history::SERVER_SESSION_PREFIX;
+    use crate::service::tui_tool_history::{COMPACT_SESSION_PREFIX, SERVER_SESSION_PREFIX};
+    use crate::service::v3_scheduling::RequestPhase;
     use crate::store::memory::MemoryStore;
     use axum::body::{Body, to_bytes};
     use axum::extract::Request;
@@ -393,9 +394,7 @@ mod tui_quota_tests {
     use std::process::Command;
     use std::sync::Arc;
     use tokio::sync::Notify;
-    #[cfg(unix)]
-    use tokio::time::sleep;
-    use tokio::time::{Duration as TestDuration, timeout};
+    use tokio::time::{Duration as TestDuration, sleep, timeout};
     use uuid::Uuid;
 
     async fn configure_v2(
@@ -426,7 +425,7 @@ mod tui_quota_tests {
         (account, binding)
     }
 
-    /// 复用 V2 回环发送器，只让原账号的准备请求触发局部 429 或超时。
+    /// 用 V2 回环发送器覆盖局部准入拒绝和辅助轮绑定竞争。
     /// @return 子进程通过全部选号与准入回归。
     #[test]
     fn tui_selection_admission_failover() {
@@ -468,7 +467,8 @@ with ThreadingHTTPServer(('127.0.0.1', 0), AdmissionHandler) as server:
                V3_INTERNAL_TOKEN='synthetic-control-token' * 2, V3_DEPLOYMENT_ID='native-repair-fixture',
                V3_RELEASE='native-repair-fixture', V3_UPDATE_GATE_DIR='')
     raise SystemExit(subprocess.call(
-        [sys.argv[1], 'tui_selection_admission_failover_roundtrip', '--ignored', '--nocapture'], env=env))
+        [sys.argv[1], 'tui_selection_admission_failover_roundtrip', 'tui_auxiliary_scheduling_conflict_roundtrip',
+         '--ignored', '--nocapture', '--test-threads=1'], env=env))
 "#;
         let status = Command::new("python3")
             .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests"))
@@ -695,6 +695,180 @@ with ThreadingHTTPServer(('127.0.0.1', 0), AdmissionHandler) as server:
                 .collect();
             let expected_account = switched.then_some(backup.id);
             assert_eq!(submitted, expected_account.as_slice(), "{scenario}");
+        }
+    }
+
+    /// 验证压缩辅助轮跟随并发主轮的会话绑定，以及重试次数和原期限的限制。
+    /// @return 无，失败显示产生差异的场景。
+    #[tokio::test]
+    #[ignore = "由 tui_selection_admission_failover 启动回环发送器"]
+    async fn tui_auxiliary_scheduling_conflict_roundtrip() {
+        let client = Client::builder().no_proxy().build().unwrap();
+        let runtime = std::env::var("V3_RUNTIME_URL").unwrap();
+        for (scenario, expected_status, expected_prepares, expected_sends) in [
+            ("绑定竞争", StatusCode::OK, &[1, 2][..], 2),
+            ("重试上限", StatusCode::SERVICE_UNAVAILABLE, &[1; 5][..], 0),
+            ("准入超时", StatusCode::TOO_MANY_REQUESTS, &[1, 2][..], 1),
+        ] {
+            let (service, _) = test_gateway_service_with_scheduling(
+                Arc::new(MemoryStore::new()),
+                "http://127.0.0.1:1".into(),
+                "http://127.0.0.1:1".into(),
+                true,
+            )
+            .await;
+            let (primary, _) = configure_v2(&service, 1, 10).await;
+            let (backup, _) = configure_v2(&service, 2, 20).await;
+            let scheduler = service.account_svc.scheduler().unwrap();
+            if expected_status == StatusCode::TOO_MANY_REQUESTS {
+                service
+                    .settings_store
+                    .upsert_many(&HashMap::from([(
+                        "v3_admission_wait_seconds".into(),
+                        "2".into(),
+                    )]))
+                    .await
+                    .unwrap();
+                scheduler.reload(&service.settings_store).await.unwrap();
+            }
+            let token = ApiToken {
+                id: 123,
+                name: "合成令牌".into(),
+                token: "synthetic-secret".into(),
+                allowed_accounts: "1,2".into(),
+                blocked_accounts: String::new(),
+                status: ApiTokenStatus::Active,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            };
+            let session = Uuid::new_v4().to_string();
+            let key = claude_explicit_key(token.id, &session);
+            let make_request = |text: &str| {
+                let payload = json!({
+                    "model": "claude-sonnet-4-6", "max_tokens": 128, "stream": false,
+                    "messages": [{"role": "user", "content": text}]
+                });
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header("user-agent", "claude-cli/2.1.293 (external, cli)")
+                    .header("content-type", "application/json")
+                    .header("x-claude-code-session-id", &session)
+                    .body(Body::from(payload.to_string()))
+                    .unwrap()
+            };
+            let auxiliary = service.handle_request(
+                make_request("CRITICAL: Respond with TEXT ONLY. Your task is to create a detailed summary of the conversation so far"),
+                Some(&token),
+            );
+            let (response, main_binding) = timeout(TestDuration::from_secs(5), async {
+                if expected_status == StatusCode::SERVICE_UNAVAILABLE {
+                    // 让隔离数据库的绑定写入持续返回零行，走真实的绑定竞争分支。
+                    sqlx::query(
+                        "CREATE TRIGGER auxiliary_binding_conflict
+                        BEFORE INSERT ON gateway_session_bindings BEGIN SELECT RAISE(IGNORE); END",
+                    )
+                    .execute(&service.account_svc.tui_database())
+                    .await
+                    .unwrap();
+                    return (auxiliary.await, None);
+                }
+                // 占住账号 1 的发送队首，等辅助轮准备完成后让主轮先提交绑定。
+                let primary_permit = scheduler
+                    .begin(token.id, None)
+                    .admit(&primary)
+                    .await
+                    .unwrap();
+                let bind_main = async {
+                    while !scheduler
+                        .snapshot(primary.id)
+                        .requests
+                        .iter()
+                        .any(|request| request.phase == RequestPhase::WaitingSend)
+                    {
+                        sleep(TestDuration::from_millis(5)).await;
+                    }
+                    let main_token = ApiToken {
+                        allowed_accounts: backup.id.to_string(),
+                        ..token.clone()
+                    };
+                    let response = service
+                        .handle_request(make_request("合成主会话"), Some(&main_token))
+                        .await;
+                    assert_eq!(response.status(), StatusCode::OK);
+                    to_bytes(response.into_body(), 8192).await.unwrap();
+                    let binding = scheduler
+                        .store
+                        .binding(&key, Utc::now().timestamp_millis())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    // 超时场景让备用账号占用发送队首，直到辅助轮耗尽原准入期限。
+                    let backup_permit = if expected_status == StatusCode::TOO_MANY_REQUESTS {
+                        Some(
+                            scheduler
+                                .begin(token.id, None)
+                                .admit(&backup)
+                                .await
+                                .unwrap(),
+                        )
+                    } else {
+                        None
+                    };
+                    drop(primary_permit);
+                    (binding, backup_permit)
+                };
+                let (response, (binding, _backup_permit)) = tokio::join!(auxiliary, bind_main);
+                (response, Some(binding))
+            })
+            .await
+            .unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 8192).await.unwrap();
+            assert_eq!(
+                status,
+                expected_status,
+                "{scenario}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                let error: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(error["error"]["message"], "会话绑定已更新，请重试");
+            }
+            if let Some(main_binding) = main_binding {
+                let saved = scheduler
+                    .store
+                    .binding(&key, Utc::now().timestamp_millis())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(saved.account_id, backup.id, "{scenario}");
+                assert_eq!(saved.revision, main_binding.revision, "{scenario}");
+            }
+            let prepared: Vec<(String, i64, bool)> = client
+                .get(format!("{runtime}/receipt-prepares"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let auxiliary_session = format!("{COMPACT_SESSION_PREFIX}{session}");
+            let prepared_accounts: Vec<_> = prepared
+                .into_iter()
+                .filter(|(id, _, _)| id == &auxiliary_session)
+                .map(|(_, account, _)| account)
+                .collect();
+            assert_eq!(prepared_accounts, expected_prepares, "{scenario}");
+            assert!(
+                scheduler.snapshot(primary.id).events.is_empty(),
+                "{scenario}"
+            );
+            assert_eq!(
+                scheduler.snapshot(backup.id).events.len(),
+                expected_sends,
+                "{scenario}"
+            );
         }
     }
 

@@ -846,22 +846,27 @@ class DirectModel:
         return (self.projection is not None and bool(self.projection.tools)
                 and (not self.projection.tools_delivered or not self.projection.handle.stream))
 
+    def tool_progress(self, step):
+        """读取原响应的工具进度。@param step 原模型步骤。
+        @return 已核对进程和请求的进度字典，缺少有效快照时为空字典。
+        """
+        if (step is not self.step or not self.http_ok or not self.request_id or not self.read_opening
+                or self.opening_path is None or self.actor.process is None):
+            return {}
+        with suppress(OSError, ValueError, AttributeError), ExitStack() as stack:
+            directory = _owned_dir(stack, self.opening_path.parent)
+            with _owned_file(directory, 'flower-tool-progress.json') as source:
+                proof = json.load(source)
+            if proof.get('pid') == self.actor.process.pid and proof.get('request') == self.request_id:
+                return proof
+        return {}
+
     def recoverable_tool(self, step, *, interrupted=False):
         """核对原响应的工具边界快照。@param step 原模型步骤。
         @param interrupted 是否要求原流主动报告中断。@return 当前快照是否允许未交付工具恢复。
         """
-        if (step is not self.step or not self.http_ok or not self.request_id or not self.read_opening
-                or self.opening_path is None or self.actor.process is None):
-            return False
-        try:
-            with ExitStack() as stack:
-                directory = _owned_dir(stack, self.opening_path.parent)
-                with _owned_file(directory, 'flower-tool-progress.json') as source:
-                    proof = json.load(source)
-            return (proof.get('pid') == self.actor.process.pid and proof.get('request') == self.request_id
-                    and proof.get('recoverable') is True and (not interrupted or proof.get('interrupted') is True))
-        except (OSError, ValueError, AttributeError):
-            return False
+        proof = self.tool_progress(step)
+        return proof.get('recoverable') is True and (not interrupted or proof.get('interrupted') is True)
 
 
 class _Projection:
@@ -1008,14 +1013,14 @@ class _Projection:
 
     def finish(self, result):
         reason, usage = result.get('reason'), result.get('usage')
-        if (reason not in ({'tool_use'} if self.tools else {'end_turn', 'max_tokens', 'stop_sequence'})
-                or self.stop != (reason, usage)
-                or result.get('serverTools') != 0 or self.thinking or (self.saw_thinking and not self.saw_signed)
-                or not isinstance(usage, dict) or any(type(usage.get(key)) is not int or usage[key] < 0
-                    for key in ('input_tokens', 'output_tokens'))):
-            raise ModelResponseError(502, b'', source='local_provider_event')
+        complete_stop = (reason in ({'tool_use'} if self.tools else {'end_turn', 'max_tokens', 'stop_sequence', 'refusal'})
+                         and self.stop == (reason, usage)
+                         and result.get('serverTools') == 0 and not self.thinking
+                         and (not self.saw_thinking or self.saw_signed)
+                         and isinstance(usage, dict) and all(type(usage.get(key)) is int and usage[key] >= 0
+                             for key in ('input_tokens', 'output_tokens')))
         matched = None
-        if reason == 'stop_sequence':
+        if complete_stop and reason == 'stop_sequence':
             stops = self.handle.direct_options.get('stop_sequences', [])
             matched = result.get('stopSequence') or self.stop_sequence
             if matched is None and len(stops) == 1:
@@ -1024,7 +1029,20 @@ class _Projection:
             if matched not in stops or matched is None:
                 raise ModelResponseError(502, b'', source='local_provider_event')
         answer = result.get('answer')
-        if not self.tools and (not isinstance(answer, str) or self.text_digest.digest() != sha256(answer.encode()).digest()):
+        complete = complete_stop and (bool(self.tools) or (isinstance(answer, str)
+            and self.text_digest.digest() == sha256(answer.encode()).digest()))
+        if not complete:
+            if reason == 'refusal':
+                # 仅凭原生拒答原因登记策略封禁，公开响应仍须等待完整的内容和用量来源。
+                envelope = {'type': 'error', 'error': {'type': 'api_error', 'message': 'V2 模型响应无效或提前终止'}}
+                error = ModelResponseError(502, encode(envelope), source='local_provider_event')
+                private = {**envelope, '_tui_policy_evidence': {'stop_reason': 'refusal'}}
+                if self.direct.http_ok:
+                    private['_tui_upstream_http_status'] = 200
+                error.private_body = encode(private)
+                raise error
+            if not complete_stop:
+                raise ModelResponseError(502, b'', source='local_provider_event')
             raise ValueError('公开文本增量与官方步骤结果不符')
         self._open()
         closes = [{'type': 'content_block_stop', 'index': i} for i in self.indices]

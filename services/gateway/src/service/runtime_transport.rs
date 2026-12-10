@@ -4629,7 +4629,8 @@ async fn status(
                     status["ready"] = json!(true);
                     status["idle"] = json!(idle);
                     if let Some(receipt_idle) = receipt_idle {
-                        status["receipt_idle"] = json!(receipt_idle && active == 0);
+                        // 此处的 active 仅统计非 V2 请求，回执空闲由 V2 会话独立证明。
+                        status["receipt_idle"] = json!(receipt_idle);
                     }
                     if receipt_parked {
                         status["receipt_parked"] = json!(true);

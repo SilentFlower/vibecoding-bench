@@ -32,11 +32,12 @@ use crate::store::settings_store::{
 pub(crate) struct PolicyRefusal;
 
 tokio::task_local! {
-    static CURRENT: RefCell<Option<RequestPolicy>>;
+    static CURRENT: RefCell<Option<PolicyRecorder>>;
 }
 
+/// 保存同一次入站请求的会话身份，供离开请求作用域的响应流登记拒答。
 #[derive(Clone)]
-struct RequestPolicy {
+pub(crate) struct PolicyRecorder {
     service: Arc<SessionPolicyBlockService>,
     identity: SessionPolicyIdentity,
 }
@@ -138,7 +139,7 @@ impl SessionPolicyBlockService {
         hash.update(b"flower2api:session-policy-block:v1\0");
         hash.update(token_id.to_be_bytes());
         hash.update(session.as_bytes());
-        let context = RequestPolicy {
+        let context = PolicyRecorder {
             service: self.clone(),
             identity: SessionPolicyIdentity {
                 session_key: format!("{:x}", hash.finalize()),
@@ -164,7 +165,8 @@ pub(crate) fn scope<F: Future>(future: F) -> impl Future<Output = F::Output> {
     CURRENT.scope(RefCell::new(None), Box::pin(future))
 }
 
-fn current() -> Option<RequestPolicy> {
+/// 捕获当前请求的会话身份。@return 已登记原会话的封禁句柄。
+pub(crate) fn current_recorder() -> Option<PolicyRecorder> {
     CURRENT
         .try_with(|slot| slot.borrow().clone())
         .ok()
@@ -174,7 +176,7 @@ fn current() -> Option<RequestPolicy> {
 /// 在实际提交前复核封禁，命中时只累计一次被拒请求。
 /// @return 封禁响应或空；查询失败返回临时故障。
 pub(crate) async fn check_current() -> Result<Option<Response>, AppError> {
-    let Some(context) = current() else {
+    let Some(context) = current_recorder() else {
         return Ok(None);
     };
     if !context.service.config.read().await.enabled {
@@ -201,29 +203,32 @@ pub(crate) async fn check_current() -> Result<Option<Response>, AppError> {
 /// @param reason 白名单原因。
 /// @return 持久写入结果，无会话时保持原行为。
 pub(crate) async fn remember_current(account_id: i64, reason: &str) -> Result<(), AppError> {
-    if let Some(context) = current() {
-        remember(&context, account_id, reason).await?;
+    if let Some(recorder) = current_recorder() {
+        recorder.remember(account_id, reason).await?;
     }
     Ok(())
 }
 
-async fn remember(context: &RequestPolicy, account_id: i64, reason: &str) -> Result<(), AppError> {
-    // 时长在真正识别到拒答时读取，长请求也遵守管理员刚保存的新封禁策略。
-    let config = *context.service.config.read().await;
-    if !config.enabled {
-        return Ok(());
+impl PolicyRecorder {
+    /// 为原会话登记拒答。@param account_id 实际触发账号。@param reason 白名单原因。
+    /// @return 持久写入结果。
+    pub(crate) async fn remember(&self, account_id: i64, reason: &str) -> Result<(), AppError> {
+        // 时长在真正识别到拒答时读取，长请求也遵守管理员刚保存的新封禁策略。
+        let config = *self.service.config.read().await;
+        if !config.enabled {
+            return Ok(());
+        }
+        self.service
+            .store
+            .remember(
+                &self.identity,
+                account_id,
+                reason,
+                Utc::now().timestamp_millis(),
+                config.duration_ms,
+            )
+            .await
     }
-    context
-        .service
-        .store
-        .remember(
-            &context.identity,
-            account_id,
-            reason,
-            Utc::now().timestamp_millis(),
-            config.duration_ms,
-        )
-        .await
 }
 
 /// 独立观察真实响应帧，保留数据帧与 trailers，并在拒答帧交付前落盘。
@@ -239,7 +244,7 @@ pub(crate) fn observe_response(
     if !response.status().is_success() {
         return response;
     }
-    let Some(context) = current() else {
+    let Some(context) = current_recorder() else {
         return response;
     };
     let (parts, body) = response.into_parts();
@@ -259,7 +264,7 @@ pub(crate) fn observe_response(
                         && let Some(reason) =
                             capture.as_mut().and_then(UsageCapture::take_policy_reason)
                     {
-                        if let Err(error) = remember(&context, account_id, reason).await {
+                        if let Err(error) = context.remember(account_id, reason).await {
                             return Some((
                                 Err(axum::Error::new(std::io::Error::other(error.to_string()))),
                                 (Body::empty(), None, context, true),
@@ -273,7 +278,7 @@ pub(crate) fn observe_response(
                 if let Some(capture) = capture.take() {
                     let observation = capture.observation(true);
                     if !recorded && let Some(reason) = observation.policy_reason {
-                        if let Err(error) = remember(&context, account_id, reason).await {
+                        if let Err(error) = context.remember(account_id, reason).await {
                             return Some((
                                 Err(axum::Error::new(std::io::Error::other(error.to_string()))),
                                 (Body::empty(), None, context, true),
@@ -350,6 +355,11 @@ mod tests {
         assert_eq!(
             classify(&json!({"type":"error","error":{"upstream_code":"cyber_policy"}})),
             Some("content_policy")
+        );
+        assert_eq!(
+            classify(&json!({"type":"error","error":{"type":"api_error"},
+                "_tui_policy_evidence":{"stop_reason":"refusal"},"_tui_upstream_http_status":200})),
+            None
         );
     }
 
@@ -702,6 +712,84 @@ mod tests {
                 assert!(service.begin(12, &request).await.unwrap().is_none());
             })
             .await;
+        }
+    }
+
+    /// V2 的私有拒答在公开错误交付前登记原会话。@return 无。
+    #[tokio::test]
+    async fn session_policy_block_tui_private_stream_refusal() {
+        use futures_util::StreamExt;
+
+        install_default_drivers();
+        let opening = ": upstream ready\n\n";
+        let public = json!({"type":"error","error":{"type":"api_error","message":"V2 模型响应无效或提前终止"}});
+        let mut private = public.clone();
+        private["_tui_policy_evidence"] = json!({"stop_reason":"refusal"});
+        private["_tui_upstream_http_status"] = json!(200);
+        for (account, event, close_pool) in [
+            (Some(7), "event: error\n", false),
+            (Some(7), "", false),
+            (None, "event: error\n", false),
+            (Some(7), "event: error\n", true),
+        ] {
+            let pool = AnyPoolOptions::new()
+                .max_connections(1)
+                .connect("sqlite::memory:")
+                .await
+                .unwrap();
+            crate::store::db::migrate(&pool, "sqlite").await.unwrap();
+            let service = Arc::new(SessionPolicyBlockService::new(&SettingsStore::new(
+                pool.clone(),
+            )));
+            let request = body("受管拒答会话");
+            let private = axum::http::Response::builder()
+                .header("content-type", "text/event-stream")
+                .header(TUI_GATEWAY_ID_HEADER, TUI_SSE_PROJECTION_V1)
+                .body(format!("{opening}{event}data: {private}\n\n"))
+                .unwrap()
+                .into();
+            let mut stream = scope(async {
+                assert!(service.begin(11, &request).await.unwrap().is_none());
+                let response = tui_public_response(private, account).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                response.into_body().into_data_stream()
+            })
+            .await;
+            assert_eq!(stream.next().await.unwrap().unwrap(), opening);
+            if close_pool {
+                pool.close().await;
+                assert!(stream.next().await.unwrap().is_err());
+                assert!(stream.next().await.is_none());
+                continue;
+            }
+            assert_eq!(
+                stream.next().await.unwrap().unwrap(),
+                format!("event: error\ndata: {public}\n\n")
+            );
+            let blocks = service
+                .store
+                .list("all", "", 1, 10, Utc::now().timestamp_millis())
+                .await
+                .unwrap();
+            assert_eq!(blocks.total, i64::from(account.is_some()));
+            let retry = scope(service.begin(11, &request)).await.unwrap();
+            if let Some(account) = account {
+                let row = &blocks.items[0];
+                assert_eq!(
+                    (row.account_id, row.api_token_id, row.reason.as_str()),
+                    (account, 11, "refusal")
+                );
+                let response = retry.unwrap();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                let bytes = axum::body::to_bytes(response.into_body(), 8192)
+                    .await
+                    .unwrap();
+                let blocked: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(blocked["error"]["code"], "session_policy_blocked");
+            } else {
+                assert!(retry.is_none());
+            }
+            assert!(stream.next().await.is_none());
         }
     }
 }

@@ -660,10 +660,19 @@ impl TuiSender {
         .await
         .map_err(|_| TuiV2Unavailable::ReadinessSource)?
         .map_err(|_| TuiV2Unavailable::ReadinessSource)?;
-        let inactive = self.active() == 0;
+        let mut book = self.book.lock().unwrap();
+        prune(&mut book);
+        let inactive = occupied(&book) == 0;
+        let receipt_inactive = receipt.map_or(inactive, |probe| {
+            !book.values().any(|record| {
+                !matches!(record.phase, Phase::Closed)
+                    && record.identity.principal_id == probe.principal_id
+                    && record.identity.session_id == probe.session_id
+            })
+        });
         Ok(TuiSenderStatus {
             idle: source.idle && inactive,
-            receipt_idle: source.receipt_idle.map(|idle| idle && inactive),
+            receipt_idle: source.receipt_idle.map(|idle| idle && receipt_inactive),
             receipt_parked: source.receipt_parked,
             agent_summary: source.agent_summary,
             system_prompt_policy: source.managed_oauth && source.system_prompt_policy,
@@ -3754,6 +3763,44 @@ mod tests {
                 ..TuiSenderStatus::default()
             })
         );
+    }
+
+    /// 核对活跃预留只阻塞同一会话的回执空闲证明。@return 无。
+    #[tokio::test]
+    async fn sender_reservation_only_blocks_its_own_receipt_idle() {
+        let source = Source::new();
+        let peer = Identity {
+            principal_id: 1,
+            session_id: "peer".into(),
+            ..source.identity()
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let _reservation = source
+            .sender
+            .reserve(peer, &source.binding, deadline, deadline, 1, false)
+            .unwrap();
+        for (session_id, receipt_idle) in [("original", true), ("peer", false)] {
+            let probe = TuiReceiptProbe {
+                tool_group: None,
+                previous_generation: None,
+                principal_id: 1,
+                session_id: session_id.into(),
+            };
+            let (status, ()) = tokio::join!(
+                source
+                    .sender
+                    .status(&source.binding, Some(&source.config), Some(&probe), None),
+                async {
+                    let (mut socket, mut reply) = source.receive("status").await;
+                    reply["idle"] = json!(true);
+                    reply["receipt_idle"] = json!(true);
+                    write_json(&mut socket, &reply).await.unwrap();
+                }
+            );
+            let status = status.unwrap();
+            assert!(!status.idle);
+            assert_eq!(status.receipt_idle, Some(receipt_idle));
+        }
     }
 
     /// 延迟的同一源可完成业务就绪握手，独立管理查询使用原短期限。@return 无。

@@ -1,11 +1,19 @@
 """验证连续恢复的持久提交权、并发和迟到终态。"""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import json
+from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import Mock
 
+import test_tui_session
 from tui_input_policy import InputRejection
+from tui_messages import ModelResponseError, WireStep
 from tui_reconnect import ReceiptCheckpoints
+from tui_session import _Actor
 
 
 class RecoveryAttemptTests(TestCase):
@@ -45,6 +53,65 @@ class RecoveryAttemptTests(TestCase):
             self.assertFalse(checkpoints.recovery_can_fork(key, revision))
             self.assertEqual(checkpoints.db.execute('SELECT state FROM receipt_recovery_attempts ORDER BY attempt').fetchall(),
                              [('failed',), ('failed',), ('complete',)])
+
+    def test_direct_transport_retirement_releases_only_confirmed_failures(self):
+        """已提交恢复按 HTTP、超时、工具边界和退出证据持久收口。@return 无。"""
+        fixture = test_tui_session.SessionTests()
+        for case, expected in (
+            ("http_502", "failed"), ("no_headers_timeout", "failed"), ("tool_cut", "failed"),
+            ("connection_reset", "unknown"), ("raw_server_tool", "unknown"),
+            ("protected", "unknown"), ("live_process", "unknown"), ("delivered", "tool_delivered"),
+        ):
+            with self.subTest(case=case), TemporaryDirectory() as folder, closing(fixture._driver()) as driver:
+                checkpoints, key, revision = self.checkpoints(folder)
+                driver.checkpoints = checkpoints
+                driver.direct_mode = True
+                actor = _Actor(driver, key, {}, {}, "合成续轮", Mock())
+                driver.sessions[key] = actor
+                actor.receipt_revision = revision
+                actor.recovery_attempt = (revision, "request", "attempt")
+                self.assertTrue(checkpoints.submit(key, revision, "request", True, attempt_id="attempt"))
+                step = actor.step = WireStep([{"name": "Bash"}])
+                step.claimed = True
+                actor.process = SimpleNamespace(pid=25, poll=lambda: None if case == "live_process" else 0)
+                if case in ("tool_cut", "raw_server_tool", "protected", "delivered"):
+                    direct = actor.direct
+                    direct.step, direct.http_ok, direct.read_opening = step, True, True
+                    direct.request_id = "req_current"
+                    direct.opening_path = Path(folder) / "flower-agent-opening.json"
+                    proof = direct.opening_path.with_name("flower-tool-progress.json")
+                    proof.write_text(json.dumps({"pid": 25, "request": "req_current", "recoverable": False,
+                                                 "blocked": case == "raw_server_tool", "interrupted": True}))
+                    proof.chmod(0o600)
+                    if case != "raw_server_tool":
+                        actor._observe(step, {"type": "message_start", "message": {"content": []}})
+                        actor._observe(step, {"type": "content_block_start", "index": 0, "content_block":
+                                              {"type": "tool_use", "id": "new_tool", "name": "Bash", "input": {}}})
+                    if case == "protected":
+                        with self.assertRaises(ValueError):
+                            actor._observe(step, {"type": "content_block_stop", "index": 2})
+                    if case == "delivered":
+                        direct.projection = SimpleNamespace(handle=SimpleNamespace(stream=True), tools_delivered=True)
+                if case == "http_502":
+                    actor.abort(ModelResponseError(502, b"", source="managed_oauth_http"))
+                elif case == "connection_reset":
+                    actor.abort(ConnectionResetError("合成连接中断"), stage="/failed")
+                elif case == "tool_cut":
+                    actor.abort(RuntimeError("合成半帧断流"), stage="/failed")
+                else:
+                    actor.abort(TimeoutError("合成传输超时"), stage="stream_wait")
+                driver._retire(actor)
+
+                self.assertEqual(checkpoints.db.execute("SELECT state FROM receipt_recovery_attempts").fetchone(),
+                                 (expected,))
+                retryable = expected == "failed"
+                self.assertEqual(checkpoints.recovery_available(key, revision), retryable)
+                self.assertEqual(checkpoints.recovery_can_fork(key, revision), not retryable)
+                self.assertEqual(checkpoints.submit(key, revision, "request", False,
+                                                    recovery_preflight=True, attempt_id="next"), retryable)
+                if not retryable:
+                    with self.assertRaisesRegex(InputRejection, "^recovery_used$"):
+                        checkpoints.find(key)
 
     def test_independent_connections_compete_for_one_preparation(self):
         """并发恢复通过条件更新取得唯一提交权。@return 无。"""

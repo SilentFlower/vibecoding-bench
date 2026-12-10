@@ -145,6 +145,7 @@ async fn await_preparation<F: Future>(
 
 const UPSTREAM_BASE: &str = "https://api.anthropic.com";
 const COUNT_TOKENS_PATH: &str = "/v1/messages/count_tokens";
+const MAX_SCHEDULING_CONFLICT_RETRIES: u8 = 4;
 /// 账号级 FIFO 排队的最长等待时长。超时后会降级到其他账号；队列上限仍由 concurrency 控制。
 const SLOT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// TTFB（Time To First Byte）超时：从 send() 到收到响应头的最长等待时间。
@@ -2342,6 +2343,7 @@ impl GatewayService {
         let mut auth_failure_excluded = false;
         let mut native_oauth_retry_used = false;
         let mut permanent_credential_excluded = false;
+        let mut scheduling_conflict_retries: u8 = 0;
 
         loop {
             // 仅在原轮没有可用的准备路径时，按令牌的常规范围选择完整历史的执行账号。
@@ -3110,11 +3112,16 @@ impl GatewayService {
                 let send_permit = match request.admit(&account).await {
                     Ok(permit) => permit,
                     Err(AppError::SchedulingConflict)
-                        if can_reselect && !auxiliary && !owned_tool_group =>
+                        if can_reselect
+                            && !owned_tool_group
+                            && scheduling_conflict_retries < MAX_SCHEDULING_CONFLICT_RETRIES
+                            && request.check_deadline().is_ok() =>
                     {
+                        scheduling_conflict_retries += 1;
                         if let Some(turn) = turn.take() {
                             turn.release_rejected_prepare().await?;
                         }
+                        // 下轮读取刚提交的会话绑定，并按绑定账号继续准备。
                         preserved_reconnect = reconnect;
                         continue;
                     }

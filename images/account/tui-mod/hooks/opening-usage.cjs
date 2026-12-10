@@ -229,17 +229,18 @@ function opening(body, request, signal, searchTicket, observation) {
     publishProgress()
   }
   function publishProgress(interrupted = false) {
-    if (!observedTool) return
+    if (!observedTool && !blocked) return
     const recoverable = !cancelled && !signal?.aborted && !blocked && !prefix
-    const state = JSON.stringify({ pid: process.pid, request, recoverable, interrupted })
+    const state = JSON.stringify({ pid: process.pid, request, recoverable, interrupted, blocked })
     if (state === lastProgress) return
     // 只在边界状态变化时落盘。先保存事实再交付字节，进程退场后仍能核对超时位置。
     try { store('flower-tool-progress.json', JSON.parse(state)); lastProgress = state } catch {}
   }
   function recordCut() {
     ended = true
-    if (decoder.decode()) blocked = true
-    publishProgress(!complete)
+    prefix += decoder.decode()
+    // 保留半帧断流的事实，SDK 主动取消仍沿旧恢复边界。
+    publishProgress(!complete && !cancelled && (!signal?.aborted || signal.reason?.name === 'TimeoutError'))
     if (!cancelled && !signal?.aborted && observedTool && !blocked && !prefix
         && !legacyBlocked && !complete) {
       try {

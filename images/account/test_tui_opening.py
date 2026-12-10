@@ -32,9 +32,14 @@ const cases = {
   complete:[start,tool,delta,close,{type:'message_delta',delta:{stop_reason:'tool_use'}},{type:'message_stop'}],
   full_input:[start,{...tool,content_block:{...tool.content_block,input:{command:'fixture'}}}],
   server:[start,tool,{type:'content_block_start',index:1,content_block:{type:'server_tool_use'}}],
+  server_first:[start,{type:'content_block_start',index:0,content_block:{type:'server_tool_use'}}],
   invalid:[start,tool,{...delta,index:1}],
+  after_stop:[start,tool,delta,close,{type:'message_stop'},tool],
   fragment:[start,tool,'data: {"type":'],
+  utf8_fragment:[start,tool,Buffer.concat([Buffer.from('data: "'), Buffer.from('字').subarray(0, 1)])],
   cancelled:[start,tool,delta],
+  signal_cancel:[start,tool,delta],
+  signal_timeout:[start,tool,delta],
   stalled:[start,tool,delta,{type:'ping'}],
   large:[start,tool,{...delta,delta:{type:'input_json_delta',partial_json:'x'.repeat(256*1024)}}],
 }
@@ -44,14 +49,26 @@ const cases = {
   let prior
   for (const [name, events] of Object.entries(cases)) {
     for (const entry of fs.readdirSync(process.env.CLAUDE_CONFIG_DIR)) fs.unlinkSync(process.env.CLAUDE_CONFIG_DIR+'/'+entry)
-    const parts = events.map(e => Buffer.from(typeof e === 'string' ? e : 'data: '+JSON.stringify(e)+'\n\n'))
-    const raw = new ReadableStream({start(c) {for (const bytes of parts) c.enqueue(bytes); if(name !== 'stalled') c.close()}})
+    const parts = events.map(e => Buffer.isBuffer(e) ? e : Buffer.from(typeof e === 'string' ? e : 'data: '+JSON.stringify(e)+'\n\n'))
+    const abort = name.startsWith('signal_') ? new AbortController() : undefined
+    let controller
+    const raw = new ReadableStream({start(c) {
+      controller = c
+      for (const bytes of parts) c.enqueue(bytes)
+      if (name !== 'stalled' && !abort) c.close()
+    }})
     const scope = Object.keys(result).length.toString(16).padStart(32, '0')
-    const reader = opening(raw, 'req_fixture', undefined, undefined, streamObservation(scope)).getReader()
+    const reader = opening(raw, 'req_fixture', abort?.signal, undefined, streamObservation(scope)).getReader()
     const received = []
     for (const bytes of parts) received.push((await reader.read()).value)
     if (!Buffer.concat(received).equals(Buffer.concat(parts))) throw Error('原字节发生变化')
     if (name === 'cancelled') await reader.cancel()
+    else if (abort) {
+      const error = new DOMException('合成流中断', name === 'signal_timeout' ? 'TimeoutError' : 'AbortError')
+      abort.abort(error)
+      controller.error(error)
+      try { await reader.read() } catch {}
+    }
     else if(name !== 'stalled') await reader.read()
     else {
       prior = { reader, pending: reader.read() }
@@ -63,7 +80,7 @@ const cases = {
       await prior.reader.cancel()
       await prior.pending
     }
-    result[name] = {recoverable:progress.recoverable,interrupted:progress.interrupted,
+    result[name] = {recoverable:progress.recoverable,interrupted:progress.interrupted,blocked:progress.blocked,
       legacy:fs.existsSync(process.env.CLAUDE_CONFIG_DIR+'/flower-interrupted-tool.json'),
       trace:JSON.parse(fs.readFileSync(tracePath)), scope}
   }
@@ -83,8 +100,16 @@ const cases = {
         states = json.loads(result.stdout)
         for name in ("partial", "closed", "complete", "full_input", "stalled", "large"):
             self.assertTrue(states[name]["recoverable"], name)
-        for name in ("server", "invalid", "fragment", "cancelled"):
+        for name in ("server", "server_first", "invalid", "after_stop", "fragment", "utf8_fragment",
+                     "cancelled", "signal_cancel", "signal_timeout"):
             self.assertFalse(states[name]["recoverable"], name)
+        for name in ("server", "server_first", "invalid", "after_stop"):
+            self.assertTrue(states[name]["blocked"], name)
+        for name in ("fragment", "utf8_fragment", "signal_timeout"):
+            self.assertFalse(states[name]["blocked"], name)
+            self.assertTrue(states[name]["interrupted"], name)
+        for name in ("cancelled", "signal_cancel"):
+            self.assertFalse(states[name]["interrupted"], name)
         self.assertTrue(states["partial"]["legacy"])
         self.assertFalse(states["closed"]["legacy"])
         self.assertFalse(states["complete"]["interrupted"])
