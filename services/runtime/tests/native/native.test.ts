@@ -396,9 +396,9 @@ native('官方 ' + sourceVersion + ' 的无外网回环链路', () => {
           expect(rows).toEqual(originalRows);
         } else {
           expect(system.at(-1)?.text).not.toBe(hint);
-          expect(rows.slice(0, -1)).toEqual(originalRows.slice(0, -1));
-          expect(rows.at(-1)?.content).toEqual([{ type: 'text', text: 'u3' },
-            { type: 'text', text: '<system-reminder>\n' + hint + '\n</system-reminder>' }]);
+          expect(rows[0]?.content).toEqual([{ type: 'text', text: 'u1' },
+            { type: 'text', text: '<system-reminder>\n' + hint + '\n</system-reminder>', cache_control: { type: 'ephemeral', ttl: '5m' } }]);
+          expect(rows.slice(1)).toEqual(originalRows.slice(1));
         }
         expect(actual.raw.split(hint)).toHaveLength(2);
         assertCch(actual.raw);

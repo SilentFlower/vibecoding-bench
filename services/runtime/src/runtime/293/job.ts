@@ -45,7 +45,8 @@ export function applySubagentPrompt(body: JsonObject, prompt: AccountSubagentPro
   }
   if (!Array.isArray(body.messages)) return body;
   const reminder = '<system-reminder>\n' + prompt.text + '\n</system-reminder>';
-  for (let index = body.messages.length - 1; index >= 0; index--) {
+  // 正序锚定到首条含真实用户输入的消息，避免后续新轮次把提醒挪走导致历史缓存前缀断裂。
+  for (let index = 0; index < body.messages.length; index++) {
     const row = body.messages[index];
     if (!isObject(row) || row.role !== 'user') continue;
     const blocks = typeof row.content === 'string' ? [{ type: 'text', text: row.content }] : row.content;
@@ -53,10 +54,20 @@ export function applySubagentPrompt(body: JsonObject, prompt: AccountSubagentPro
         ((block.type === 'text' && userPromptText(block.text)) || block.type === 'image' || block.type === 'document'))) {
       continue;
     }
-    // 工具回执不作为提醒目标，原用户块与缓存标记沿用原顺序。
+    // 工具回执不作为提醒目标，原用户块按原顺序保留。
     if (blocks.some(block => isObject(block) && block.type === 'text' && block.text === reminder)) return body;
+    const content = [...blocks];
+    const reminderBlock: JsonObject = { type: 'text', text: reminder };
+    const last = content[content.length - 1];
+    // preserve 模式下首条用户消息末块可能已由客户端打上 ephemeral 断点；将断点顺延到追加的提醒块上，避免提醒落到断点之后成为未缓存输入。
+    if (isObject(last) && isObject(last.cache_control) && last.cache_control.type === 'ephemeral') {
+      const { cache_control: cacheControl, ...plain } = last;
+      content[content.length - 1] = plain;
+      reminderBlock.cache_control = structuredClone(cacheControl);
+    }
+    content.push(reminderBlock);
     const messages = [...body.messages];
-    messages[index] = { ...row, content: [...blocks, { type: 'text', text: reminder }] };
+    messages[index] = { ...row, content };
     return { ...body, messages };
   }
   return body;
@@ -374,13 +385,13 @@ export async function runNativeJob(prepared: PreparedInput, bindings: NativeBind
       for (const [name, value] of forwarded) headers.set(name, value);
       // 保留原 SDK 的发送上下文，仅映射明确的响应模式及扩展头，不再创建第二个客户端。
       const stream = prepared.input.body.stream === true;
-      const sendingBody = !native && generated.body.stream !== stream ? { ...generated.body, stream } : generated.body;
-      const cache = applyCachePolicy(prepared.input.body, sendingBody, cachePolicy);
-      let finalBody = rewriteCacheTtl(cache.body, cacheTtlRewrite);
+      let sendingBody = !native && generated.body.stream !== stream ? { ...generated.body, stream } : generated.body;
       if (subagentPrompt && prepared.context.requestClass === 'main' && prepared.context.agentKind === 'main') {
-        // 在客户端身份和默认指令组装完成后追加，再由原生传输封口。
-        finalBody = applySubagentPrompt(finalBody, subagentPrompt);
+        // 在客户端身份与默认指令组装完成后、缓存选点与 TTL 覆盖之前追加，避免把提醒落到缓存断点之后。
+        sendingBody = applySubagentPrompt(sendingBody, subagentPrompt);
       }
+      const cache = applyCachePolicy(prepared.input.body, sendingBody, cachePolicy);
+      const finalBody = rewriteCacheTtl(cache.body, cacheTtlRewrite);
       // 独立TTL覆盖在选点后执行，诊断应记录本轮新增断点的最终TTL。
       if (cache.decision.action === 'applied' && cacheTtlRewrite !== 'off') cache.decision.ttl = cacheTtlRewrite;
       if (finalBody !== generated.body) init.body = JSON.stringify(finalBody);
