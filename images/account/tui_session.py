@@ -59,6 +59,7 @@ from tui_messages import (
     WireStep,
     _blocks,
     _canonicalize_json,
+    encode,
     history_and_prefix_digest,
     history_digest,
     input_message,
@@ -589,7 +590,8 @@ class _Actor:
                 with self.changed:
                     # 进程正常退场时回调会收到原等待结束，已保存的工具组继续沿冷续读取。
                     if not (self.completed_normally and self.dead.is_set()):
-                        self.abort(RuntimeError("原生控制钩子失败"), stage=stage, reason=reason)
+                        original = self.direct.original_rejection if self.direct is not None else None
+                        self.abort(original or RuntimeError("原生控制钩子失败"), stage=stage, reason=reason)
                 return
             except (OSError, ValueError, AttributeError, TypeError):
                 continue
@@ -1055,9 +1057,6 @@ class _Actor:
                 return self.direct.response(data)
             if path in ('/direct-chunk', '/direct-signed'):
                 return self.direct.observe(data, signed=path == '/direct-signed')
-            if path == '/failed' and self.direct.original_rejection is not None:
-                self.abort(self.direct.original_rejection)
-                return {}
             if path == '/repair-history':
                 return self.direct.recovery(data)
             if path == '/end':
@@ -1099,6 +1098,9 @@ class _Actor:
                 self._finish_web_search(data)
             elif path == "/results":
                 return self._tool_results(data)
+            elif path == "/failed" and self.direct is not None:
+                original, self.direct.original_rejection = self.direct.original_rejection, None
+                self.abort(original or RuntimeError("原生模型步骤失败"), stage=path)
             elif path == "/begin":
                 if self.step is None or self.claim is None or self.dead.is_set():
                     raise ValueError("缺少已提交的有效预留")
@@ -2186,6 +2188,17 @@ class _Reserved:
             actor.driver._acknowledge_agents(actor, self.answers)
             if actor.fork_origin is not None:
                 actor.driver._release_parked(actor.identity, actor.fork_origin, {})
+        if actor.direct is not None and self.signature_known and self.signature_exchange is not None:
+            # 模型步骤和出站许可共用同一份修复历史，原版 CLI 仍负责组装与序列化。
+            options = self.direct_options
+            raw = encode({"messages": options["messages"]}) if "messages" in options else self.raw
+            if (prepared := self.signature_exchange(raw)) is not None:
+                messages = json.loads(prepared[0])["messages"]
+                if "messages" not in options:
+                    messages = actor.cold_history.provider_messages(messages)
+                    if reminder := actor.cold_history.subagent_reminder():
+                        messages = append_subagent_reminder(messages, reminder)
+                options["messages"] = messages
         return self.actor.events(self, command)
 
     def bind_classifier_workspace(self, command):

@@ -3,7 +3,8 @@
 import json
 import unittest
 
-from tui_input_policy import InputRejection, direct_model_options, native_input
+from tui_cold_history import ColdHistory
+from tui_input_policy import InputRejection, direct_model_options, native_input, project_documents
 from tui_messages import MessageInputObservation, input_message
 
 
@@ -124,6 +125,38 @@ class InputPolicyTests(unittest.TestCase):
         ]:
             with self.subTest(extra=extra), self.assertRaisesRegex(InputRejection, error):
                 input_message(json.dumps({**body, **extra}), direct=True, session_id=self.session)
+
+    def test_tool_result_documents_use_ordinary_projection_and_cache_rules(self):
+        """工具回执内的三种文档来源沿顶层规则映射，并可建立冷导入计划。@return 无。"""
+        sources = [
+            {"type": "text", "data": "合成文档"},
+            {"type": "base64", "media_type": "application/pdf", "data": "JVBERg=="},
+            {"type": "url", "media_type": "application/pdf", "url": "https://files.example.test/test.pdf"},
+        ]
+        docs = [{"type": "document", "source": source} for source in sources]
+        marker = {"type": "ephemeral"}
+        docs[1]["cache_control"] = marker
+        text = {"type": "text", "text": "合成工具结果"}
+        result = {"type": "tool_result", "tool_use_id": "toolu_pdf", "content": [text, *docs]}
+        rows = [*self.body["messages"], {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_pdf", "name": "Read", "input": {}}]},
+            {"role": "user", "content": [result]}, {"role": "user", "content": "继续"}]
+        terminal = [text, {"type": "text", "text": "合成文档"},
+                    {"type": "text", "text": "[attachment application/pdf]"},
+                    {"type": "text", "text": "[attachment application/pdf: https://files.example.test/test.pdf]"}]
+        projected = project_documents(rows)[2]["content"][0]["content"]
+        self.assertEqual(projected, [*terminal[:2], {**terminal[2], "cache_control": marker}, terminal[3]])
+        self.assertEqual(result["content"], [text, *docs])
+
+        body = {**self.body, "messages": rows, "tools": [{"name": "Read", "input_schema": {"type": "object"}}]}
+        observed = MessageInputObservation()
+        original, _, wire = input_message(json.dumps(body), direct=True, observation=observed)
+        self.assertEqual(original["messages"], rows)
+        self.assertTrue(observed.projected_documents)
+        self.assertEqual(json.loads(wire)["messages"][2]["content"][0]["content"], projected)
+        plan = ColdHistory.from_request(body, direct_options={})
+        self.assertEqual(plan.history[2]["content"][0]["content"], terminal)
+        self.assertEqual(plan.resume_receipts(rows).history[2]["content"][0]["content"], terminal)
 
     def test_native_and_api_have_different_allowlists(self):
         """API 根字段与 V1 逐项一致，原生保留扩展和空 MCP，非空服务器声明拒绝。@return 无。"""

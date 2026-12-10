@@ -3,6 +3,7 @@
 import json
 import re
 from enum import StrEnum
+from functools import partial
 
 from tui_cache_policy import ephemeral_marker
 
@@ -160,10 +161,35 @@ def legacy_custom_tool_lists(tools):
             yield shape
 
 
-def project_documents(messages, *, for_terminal=False):
-    """将普通 Messages 文档投影为受管终端可用的文字。@param messages 已核对角色和块类型的历史。
-    @param for_terminal 终端粘贴无需提供方缓存元数据。@return 原历史或只替换文档的新副本。
+def _project_document(block, *, for_terminal):
+    source = block.get("source")
+    if not isinstance(source, dict) or not isinstance(media := source.get("media_type", ""), str):
+        raise InputRejection("invalid_content")
+    kind, data, url = source.get("type"), source.get("data"), source.get("url")
+    if kind == "text" and isinstance(data, str) and data:
+        phrase = data
+    elif kind == "base64" and isinstance(data, str) and data:
+        phrase = f"[attachment {media}]"
+    elif kind == "url" and isinstance(url, str) and url:
+        phrase = f"[attachment {media}: {url}]"
+    else:
+        raise InputRejection("invalid_content")
+    text = {"type": "text", "text": phrase}
+    if "cache_control" in block:
+        mark = block["cache_control"]
+        if not ephemeral_marker(mark):
+            raise InputRejection("invalid_content")
+        if not for_terminal:
+            text["cache_control"] = mark
+    return text
+
+
+def project_documents(messages, *, for_terminal=False, placeholder=None):
+    """将用户文档投影为文本。@param messages 已核对角色和块类型的历史。
+    @param for_terminal 普通 API 的终端投影省略提供方缓存元数据。
+    @param placeholder 原生终端的文档占位块生成函数。@return 原历史或只替换文档的新副本。
     """
+    project = partial(_project_document, for_terminal=for_terminal) if placeholder is None else placeholder
     projected = messages
     for index, row in enumerate(messages):
         blocks = row["content"]
@@ -171,30 +197,23 @@ def project_documents(messages, *, for_terminal=False):
             continue
         changed = blocks
         for position, block in enumerate(blocks):
-            if block["type"] != "document":
-                continue
-            source = block.get("source")
-            if not isinstance(source, dict) or not isinstance(media := source.get("media_type", ""), str):
-                raise InputRejection("invalid_content")
-            kind, data, url = source.get("type"), source.get("data"), source.get("url")
-            if kind == "text" and isinstance(data, str) and data:
-                phrase = data
-            elif kind == "base64" and isinstance(data, str) and data:
-                phrase = f"[attachment {media}]"
-            elif kind == "url" and isinstance(url, str) and url:
-                phrase = f"[attachment {media}: {url}]"
+            if block["type"] == "document":
+                replacement = project(block)
+            elif block["type"] == "tool_result" and isinstance(content := block.get("content"), list):
+                nested = content
+                for offset, item in enumerate(content):
+                    if isinstance(item, dict) and item.get("type") == "document":
+                        if nested is content:
+                            nested = content.copy()
+                        nested[offset] = project(item)
+                if nested is content:
+                    continue
+                replacement = {**block, "content": nested}
             else:
-                raise InputRejection("invalid_content")
-            text = {"type": "text", "text": phrase}
-            if "cache_control" in block:
-                mark = block["cache_control"]
-                if not ephemeral_marker(mark):
-                    raise InputRejection("invalid_content")
-                if not for_terminal:
-                    text["cache_control"] = mark
+                continue
             if changed is blocks:
                 changed = blocks.copy()
-            changed[position] = text
+            changed[position] = replacement
         if changed is not blocks:
             if projected is messages:
                 projected = messages.copy()

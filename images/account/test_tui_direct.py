@@ -1,5 +1,6 @@
 """验证正式直发的许可、代理归属和同一步公开事件。"""
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import json
 from io import BytesIO
@@ -435,6 +436,47 @@ class DirectModelTests(TestCase):
         self.assertIsNone(second['next'])
         self.assertEqual(json.loads(first['part'] + second['part']), self.direct.retry_history)
 
+    def test_signature_retry_failed_returns_original_400_before_upstream_reply(self):
+        """重试已发许可且尚无上游回执时，失败回调唤醒本轮并交付原错误。@return 无。"""
+        self.actor.cli_version = '2.1.293'
+        self.direct = self.actor.direct = DirectModel(self.actor)
+        self.actor.failure = None
+        self.actor._publish_control = Mock()
+        self.actor.abort = MethodType(_Actor.abort, self.actor)
+        self.direct.started.set()
+        self.direct.authorize_turn(self.scope)
+        original = ModelResponseError(400, b'{"error":{"type":"invalid_request_error",'
+                                      b'"message":"Invalid signature in thinking block"}}',
+                                      source='managed_oauth_http', complete=True)
+        history = [{'role': 'assistant', 'content': [
+            {'type': 'thinking', 'thinking': '合成历史', 'signature': 'synthetic'}]}]
+        body = {'model': self.step.native_model, 'stream': True, 'messages': history}
+        repaired = {**body, 'messages': [{'role': 'assistant', 'content': [{'type': 'text', 'text': '合成历史'}]}]}
+        self.claim.signature_exchange = Mock(return_value=(json.dumps(repaired).encode(), 'repair-attempt'))
+        first = self.direct.transport('/transport/offer', {**self.offer, 'body': json.dumps(body)})
+        with patch.object(self.direct, '_signature_error', return_value=original):
+            self.direct.transport('/transport/status', {**first, 'status': 400})
+        retry = self.direct.transport('/transport/offer', {**self.offer, 'body': json.dumps(repaired)})
+        self.assertNotEqual(first['ticket'], retry['ticket'])
+        self.assertEqual(_Actor.callback(self.actor, '/failed', {}), {})
+        self.assertTrue(self.actor.dead.is_set())
+        self.assertIs(self.actor.failure, original)
+        self.assertEqual(self.actor.failure.status, 400)
+
+    def test_control_failure_notice_keeps_pending_signature_rejection(self):
+        """监护先收到独立通知时同样交付原签名拒绝。@return 无。"""
+        self.actor.direct = self.direct
+        self.actor.control_id = 'current'
+        self.actor.completed_normally = False
+        original = self.direct.original_rejection = ModelResponseError(400, b'')
+        with TemporaryDirectory() as directory:
+            notice = Path(directory) / 'failure.json'
+            notice.write_text(json.dumps({'id': 'current', 'error': '原生模型步骤失败'}))
+            notice.chmod(0o600)
+            self.actor.control_failure_paths = (('hook_callback', notice),)
+            _Actor._observe_control_failure(self.actor)
+        self.actor.abort.assert_called_once_with(original, stage='hook_callback', reason='hook_error')
+
     def test_cache_ttl_uses_only_this_native_response_and_its_total(self):
         """相同用量的旧响应或错误档案不能为本轮补分档。@return 无。"""
         direct = self.direct
@@ -665,6 +707,52 @@ class DirectModelTests(TestCase):
         relay.assert_awaited_once()
         self.assertEqual(relay.await_args.args[1].host, '192.0.2.8')
         connection.send_error.assert_called_once_with(403)
+
+    def test_new_permit_replaces_live_tunnel_for_retry_and_next_step(self):
+        """旧中继结束前允许重试与下一步各开一次隧道。@return 无。"""
+        self.direct.started.set()
+        self.direct.permit(self.offer)
+        connections = [SimpleNamespace(path='api.anthropic.com:443', headers={}, send_error=Mock())
+                       for _ in range(3)]
+
+        async def check_tunnels():
+            entered = [asyncio.Event() for _ in connections]
+            release = asyncio.Event()
+
+            async def relay(http, _proxy):
+                entered[connections.index(http)].set()
+                await release.wait()
+
+            with patch('tui_direct._cli_peer', return_value=True), patch('tui_direct._relay', side_effect=relay):
+                old = asyncio.create_task(self.direct._connect_model(connections[0]))
+                await asyncio.wait_for(entered[0].wait(), 1)
+                self.direct.retry_history = [{'role': 'user', 'content': '修复历史'}]
+                self.direct.retry_attempt, self.direct.repair_tools = 'repair-attempt', (None, None)
+                self.direct.original_rejection = ModelResponseError(400, b'')
+                retry = {'model': self.step.native_model, 'stream': True, 'messages': self.direct.retry_history}
+                ticket = self.direct.permit({**self.offer, 'body': json.dumps(retry)})
+                retried = asyncio.create_task(self.direct._connect_model(connections[1]))
+                await asyncio.wait_for(entered[1].wait(), 1)
+                await asyncio.wait_for(old, 1)
+                self.assertTrue(self.direct.tunnel_open)
+                self.direct.response({**ticket, 'status': 200, 'streaming': True})
+                self.assertIsNone(self.direct.original_rejection)
+
+                self.actor.step = WireStep([])
+                self.actor.step.native = ('turn', 3)
+                self.direct.permit(self.offer)
+                following = asyncio.create_task(self.direct._connect_model(connections[2]))
+                await asyncio.wait_for(entered[2].wait(), 1)
+                await asyncio.wait_for(retried, 1)
+                self.assertTrue(self.direct.tunnel_open)
+                duplicate = SimpleNamespace(path='api.anthropic.com:443', headers={}, send_error=Mock())
+                await self.direct._connect_model(duplicate)
+                duplicate.send_error.assert_called_once_with(403)
+                release.set()
+                await following
+
+        asyncio.run(check_tunnels())
+        self.assertFalse(self.direct.tunnel_open)
 
     def test_text_reaches_client_before_terminal_and_complete_usage(self):
         """首段在终态前发布。完整状态和累计用量按同一步关联。@return 无。"""

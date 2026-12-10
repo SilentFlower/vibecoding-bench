@@ -13,13 +13,16 @@ from pathlib import Path
 from sys import executable
 from tempfile import TemporaryDirectory
 from threading import Barrier
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 from uuid import uuid4
 
 from tui_cold_history import IMPORT_BOUNDARY, ColdHistory, append_subagent_reminder, paired_provider_messages
 from runtime_files import atomic_text
+from tui_messages import MessageInputObservation, encode
 from tui_reconnect import digest
+from tui_session import _Reserved
 from tui_workspace_launch import (
     HistoryReplay, WorkspaceLaunchObservation, _key, _project_history_dir, _resume_path, launch_workspace_cli,
     publish_workspace_history, read_bound_history,
@@ -667,6 +670,29 @@ class ColdHistoryTests(TestCase):
                 plan = ColdHistory.from_cc(body, cache_ttl=ttl, direct_options={})
                 self.assertEqual((plan.cache_ttl, plan.thinking), (ttl, body["thinking"]))
                 self.assertFalse(plan.explicit_cache())
+
+    def test_native_document_history_projects_for_terminal_and_preserves_wire(self):
+        """原生 PDF 文档在终端使用摘要，出站保留顶层及工具结果内的文档块。@return 无。"""
+        document = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERg=="}}
+        text = {"type": "text", "text": "合成结果"}
+        placeholder = {"type": "text", "text": f"[document {digest(document)}]"}
+        body = deepcopy(self.body)
+        body["messages"][0]["content"] = [document]
+        body["messages"][2]["content"][0]["content"] = [text, document]
+        original = deepcopy(body)
+
+        plan = ColdHistory.from_cc(body, direct_options={})
+        self.assertTrue(plan.projected_messages)
+        self.assertEqual(plan.history[0]["content"], [placeholder])
+        self.assertEqual(plan.history[2]["content"][0]["content"], [text, placeholder])
+        resumed = ColdHistory.from_cc(self.body, direct_options={}).resume_receipts(body["messages"])
+        self.assertEqual(resumed.history[2]["content"][0]["content"], [text, placeholder])
+
+        actor = SimpleNamespace(direct=True, cold_history=plan)
+        handle = _Reserved(actor, "new", None, {}, body, True, encode(body), {},
+                           input_observation=MessageInputObservation())
+        self.assertEqual(handle.direct_options["messages"], original["messages"])
+        self.assertEqual(body, original)
 
     def test_preserves_completed_tool_result_text_blocks(self):
         """导入旧工具结果的文本块顺序及配对，扩展块沿原入口合同。@return 无。"""

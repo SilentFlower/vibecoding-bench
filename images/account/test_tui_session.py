@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "services/orchestrator"))
 from tui_capacity import TuiCapacity, TuiProcessRoom
-from tui_direct import DirectModel
+from tui_direct import DirectModel, DirectRejected, MODEL_PATHS
 from tui_reconnect import ReceiptCheckpoints, digest
 from tui_session import SessionDriver, _Actor, _Waiting, _completed_children, _cc_fork_scope, _install_mod, _receipt_request
 from tui_messages import (
@@ -2811,6 +2811,99 @@ class SessionTests(unittest.TestCase):
                         actor._main_request({**wire, "messages": wrong}, h)
                     )
             self.assertFalse(actor._main_request({**wire, "model": "其他模型"}, h))
+
+    def test_direct_known_signature_is_repaired_before_first_cli_offer(self):
+        """冷导入和热续轮在首次认领前取得降级历史，许可核对同一份原生参数。@return 无。"""
+        session = "410ebf12-e3f7-4f2f-8641-6ecba5db26ee"
+        identity = {**self._identity(session), "input_format": "claude_code", "cli_version": "2.1.293",
+                    "receipt_fork_session_protocol": True, "reservation_id": "known-repair"}
+        root = {**self._body(), "thinking": {"type": "adaptive"},
+                "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+                "system": [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}],
+                "metadata": {"user_id": json.dumps({"session_id": session, "account_uuid": "", "device_id": "a" * 64})}}
+        thought = {"type": "thinking", "thinking": "合成历史", "signature": "synthetic"}
+        tool = {"type": "tool_use", "id": "toolu_known", "name": "Read", "input": {}}
+        result = {"type": "tool_result", "tool_use_id": tool["id"], "content": "已读"}
+        root["messages"] = [*root["messages"], {"role": "assistant", "content": [thought]},
+                            {"role": "user", "content": "继续"}]
+        for live in (False, True):
+            with self.subTest(live=live), closing(self._driver()) as driver, ThreadPoolExecutor(1) as pool:
+                driver.managed_oauth = driver.direct_mode = True
+                driver.launcher = SimpleNamespace(session_paths=Mock(return_value=(Path("/native/fixture"), None)),
+                    publish_oauth_file=Mock(), clear_oauth_file=Mock(),
+                    direct_proxy=Mock(return_value="socks5h://192.0.2.8:1090"))
+                if live:
+                    warm = self._offered(driver.prepare(identity, encode(root)), tool)
+                    warm.oauth_file = True
+                    messages = [*root["messages"], {"role": "assistant", "content": [tool]},
+                                {"role": "user", "content": [result]}]
+                else:
+                    messages = root["messages"]
+                repaired = list(messages)
+                repaired[1] = {"role": "assistant", "content": [{"type": "text", "text": thought["thinking"]}]}
+                with closing(driver.prepare({**identity, "continuation_only": live},
+                                            encode({**root, "messages": messages}))) as handle:
+                    actor = handle.actor
+                    self.assertEqual(handle.kind, "continuation" if live else "new")
+                    prior_step = actor.step
+                    handle.signature_known = True
+                    handle.signature_exchange = Mock(return_value=(encode({"messages": repaired}), None))
+                    oauth = {"access_token": "fixture", "expires_at": identity["deadline_unix_ms"]}
+                    with patch.object(actor, "start"), closing(handle.send({"oauth_file": oauth})) as events:
+                        first = pool.submit(next, events)
+                        try:
+                            with actor.changed:
+                                self.assertTrue(actor.changed.wait_for(lambda: actor.step is not prior_step, 2))
+                            if live:
+                                actor.callback("/results", {"ids": [tool["id"]]})
+                            else:
+                                actor.callback("/prompt", {"marker": actor.marker})
+                            scope = {"turn": "known", "step": 0}
+                            options = actor.callback("/begin", {**scope, "model": root["model"]})["modelOptions"]
+                            self.assertEqual(options["messages"], repaired)
+                            self.assertEqual(options["thinking"], root["thinking"])
+                            handle.signature_exchange.assert_called_once_with(encode({"messages": messages}))
+                            actor.direct.started.set()
+                            actor.direct.authorize_turn(scope)
+                            body = {**root, **options}
+                            with self.assertRaises(DirectRejected):
+                                actor.direct.transport("/transport/offer", {
+                                    "url": MODEL_PATHS[0], "body": encode({**body, "messages": messages}).decode()})
+                            ticket = actor.direct.transport("/transport/offer", {
+                                "url": MODEL_PATHS[0], "body": encode(body).decode()})
+                            actor.direct.transport("/transport/status", {**ticket, "status": 200, "streaming": True})
+                            self.assertEqual(first.result(2), b": upstream ready\n\n")
+                            self.assertIsNone(handle.repair_attempt_id)
+                        finally:
+                            actor.abort()
+                            if not first.done():
+                                try:
+                                    first.result(2)
+                                except ModelResponseError:
+                                    pass
+
+    def test_direct_known_api_receipt_uses_native_tool_names(self):
+        """普通 API 的热续历史由修复结果生成，并沿用 CLI 的工具前缀。@return 无。"""
+        identity = {**self._identity("known-api"), "native_cold_history": True}
+        root = {**self._body(), "tools": [{"name": "Read", "input_schema": {"type": "object"}}]}
+        thought = {"type": "redacted_thinking", "data": "synthetic"}
+        tool = {"type": "tool_use", "id": "toolu_known", "name": "Read", "input": {}}
+        result = {"type": "tool_result", "tool_use_id": tool["id"], "content": "已读"}
+        answer = {"role": "user", "content": [result]}
+        messages = [*root["messages"], {"role": "assistant", "content": [thought, tool]}, answer]
+        repaired = [*root["messages"], {"role": "assistant", "content": [tool]}, answer]
+        with closing(self._driver()) as driver:
+            driver.managed_oauth = driver.direct_mode = True
+            self._offered(driver.prepare(identity, encode(root)), thought, tool)
+            with closing(driver.prepare({**identity, "continuation_only": True},
+                                        encode({**root, "messages": messages}))) as handle:
+                self.assertNotIn("messages", handle.direct_options)
+                handle.signature_known = True
+                handle.signature_exchange = Mock(return_value=(encode({"messages": repaired}), None))
+                with closing(handle.send({})):
+                    handle.signature_exchange.assert_called_once_with(handle.raw)
+                    self.assertEqual(handle.direct_options["messages"], [
+                        *root["messages"], {"role": "assistant", "content": [{**tool, "name": "mcp__flower__Read"}]}, answer])
 
     def test_signature_repair_sends_twice_in_one_claimed_native_step(self):
         """签名拒绝由原步骤恢复，同一请求的原生回调只认领一次。@return 无。"""

@@ -229,6 +229,11 @@ impl TraceContext {
         response
     }
 
+    /// 结束下游连接已断开的根请求诊断。@return 无。
+    pub(super) fn finish_cancelled(&self) {
+        self.finish("cancelled");
+    }
+
     /// 为重试保留本地 HTTP 根和原生成关联，零次上游尝试。
     /// @param account_id 原账号。@param request_id 原生成根。@param attempt_id 原尝试。
     /// @param submission_state 已观察到的发送状态。@return 无。
@@ -376,6 +381,8 @@ impl TraceContext {
                 context.platform.get_or_insert_with(|| "claude_code".into());
             }
             state.request.finished_at = Some(now());
+            // 后台尝试仍可持有上下文，根请求收口时释放待采集的入站数据。
+            state.pending_ingress = None;
             state.retention.take();
         }
         self.emit(None);
@@ -1291,7 +1298,7 @@ impl RequestTraceGuard {
         }
         {
             let mut state = self.trace.lock();
-            // 首响应头超时已独立交付公开 502，后台拿到的原响应只更新实际尝试。
+            // 下游诊断已收口，后台响应沿用既有终态。
             if state.request.finished_at.is_some() {
                 return response;
             }
@@ -1424,6 +1431,8 @@ mod tests {
     use crate::model::account::Account;
     use crate::model::request_diagnostics::{AttemptDiagnostic, DiagnosticQuery, RequestLogMode};
     use crate::service::request_session::RequestSession;
+    use crate::service::tui_native_drain::{TUI_V2_RECEIPT_VERSION, claim};
+    use crate::service::tui_reconnect::{BeforeHeaders, Reconnects, Reservation};
     use crate::service::usage::USAGE_BUFFER_LIMIT;
     use crate::service::v3_scheduling::{SchedulingCandidate, V3Scheduler, now_ms};
     use crate::store::cache::{UpstreamSessionPoolAction, UpstreamSessionPoolResolve};
@@ -1435,13 +1444,17 @@ mod tests {
     use axum::response::{IntoResponse, Response};
     use flate2::Compression;
     use flate2::write::GzEncoder;
+    use futures_util::poll;
     use http_body_util::BodyExt;
     use serde_json::json;
-    use sqlx::any::AnyPoolOptions;
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+    use sqlx::query;
     use std::convert::Infallible;
+    use std::env::temp_dir;
     use std::io::Write;
     use std::sync::Arc;
     use std::time::Duration;
+    use tokio::sync::oneshot;
     use tokio_stream::StreamExt;
     use uuid::Uuid;
 
@@ -2130,6 +2143,123 @@ mod tests {
         );
         unavailable.flush().await.unwrap();
         assert!(unavailable.list(DiagnosticQuery::default()).await.is_err());
+    }
+
+    /// 首响应头前断连立即收口根诊断，重连仍可取得同一次生成的完整响应。
+    /// @return 无。
+    #[tokio::test]
+    async fn tui_disconnect_before_headers_keeps_root_cancelled_after_reconnect() {
+        install_default_drivers();
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        migrate(&pool, "sqlite").await.unwrap();
+        let account = account();
+        query("INSERT INTO accounts(id,name,email,token,device_id) VALUES($1,'fixture','fixture@example.invalid','fixture','synthetic-device')")
+            .bind(account.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        query("INSERT INTO tui_native_turns VALUES('original',$1,7,'scope','binding',$2,$3)")
+            .bind(account.id)
+            .bind(TUI_V2_RECEIPT_VERSION)
+            .bind(r#"["tool_a"]"#)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let request = json!({"model": "claude-sonnet-5", "stream": true, "messages": [
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tool_a", "content": "完成"}]}
+        ]});
+        let mut turn = claim(
+            pool.clone(),
+            account.id,
+            (7, Some("scope")),
+            &request,
+            "binding".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        let delivery = turn.track_delivery();
+        let store = Arc::new(DiagnosticsStore::with_rejected_ingress_dir(
+            pool,
+            Some(temp_dir().join(Uuid::new_v4().to_string())),
+        ));
+        let trace = CURRENT_LOG_MODE
+            .scope(RequestLogMode::Debug, async {
+                let trace = TraceContext::new(store.clone());
+                trace.remember_ingress(&HeaderMap::new(), "fixture", true);
+                trace
+            })
+            .await;
+        let id = trace.lock().request.request_id.clone();
+        assert!(trace.lock().pending_ingress.is_some());
+        let guard = RequestTraceGuard::new(trace.clone());
+        let index = Reconnects::default();
+        let key = [0; 32];
+        let Reservation::First(writer) = index.reserve(key, account.id, "binding").unwrap() else {
+            panic!("首请求应取得写者");
+        };
+        let reply = index.existing(&key).unwrap();
+        let before = BeforeHeaders::default();
+        let owner = before.clone();
+        let (send, ready) = oneshot::channel();
+        let sse = r#"data: {"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":0}}}
+
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}
+
+data: {"type":"message_stop"}
+
+"#;
+        let work = CURRENT_TRACE.scope(trace.clone(), async move {
+            let mut attempt = prepare_tui_attempt(&account, &request).unwrap();
+            before.submitted(&writer, &delivery);
+            turn.mark_submitted();
+            attempt.commit();
+            ready.await.unwrap();
+            let response = Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from(sse))
+                .unwrap();
+            attempt.headers(response.status().as_u16(), response.headers(), vec![]);
+            let response = turn.observe_v2_response(attempt.wrap(response), &[], None);
+            writer
+                .publish(response, None, Some(delivery), None, None)
+                .await
+                .unwrap()
+        });
+        let mut operation =
+            Box::pin(owner.run(async move { guard.wrap(work.await) }, None, || {
+                panic!("用例没有超时")
+            }));
+        // 上游响应头仍被挂起，移交后台后才允许发布响应。
+        assert!(poll!(operation.as_mut()).is_pending());
+        drop(operation);
+        let ingress_released = trace.lock().pending_ingress.is_none();
+        send.send(()).unwrap();
+
+        let response = reply.subscribe(false).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(to_bytes(response.into_body(), 1024).await.unwrap(), sse);
+        store.flush().await.unwrap();
+        let detail = store.detail(&id).await.unwrap();
+        assert_eq!(detail.request.outcome, "cancelled");
+        assert_eq!(
+            detail.request.error_stage.as_deref(),
+            Some("downstream_headers")
+        );
+        assert_eq!(detail.request.status_code, None);
+        assert!(ingress_released);
+        assert!(detail.request.native_rejection.is_none());
+        assert_eq!(detail.attempts.len(), 1);
+        let attempt = &detail.attempts[0];
+        assert_eq!(attempt.request_id, id);
+        assert_eq!(attempt.outcome, "success");
+        assert_eq!(attempt.status_code, Some(200));
+        assert_eq!(attempt.tokens.input_tokens, Some(5));
+        assert_eq!(attempt.tokens.output_tokens, Some(2));
     }
 
     /// 既有缓冲分支复用相同解码与事件解析，传输未完成时仍保守终结。

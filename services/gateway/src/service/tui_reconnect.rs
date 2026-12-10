@@ -442,7 +442,10 @@ impl Drop for PendingHeaders {
             return;
         };
         let Some(PendingSubmission {
-            reply, key, delivery, ..
+            reply,
+            key,
+            delivery,
+            trace,
         }) = self.owner.submitted.lock().unwrap().take()
         else {
             return;
@@ -452,6 +455,9 @@ impl Drop for PendingHeaders {
             let mut out = reply.output.lock().unwrap();
             out.disconnected = true;
             out.original.take();
+        }
+        if let Some(trace) = trace {
+            trace.finish_cancelled();
         }
         self.owner.state.send_replace(HeaderWait::Detached);
         let mut cutover = self.cutover.take();

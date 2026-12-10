@@ -440,10 +440,14 @@ def paired_provider_messages(messages):
     return rows
 
 
+def _document_placeholder(block):
+    return {"type": "text", "text": f"[document {digest(block)}]"}
+
+
 def _terminal_projection(messages, *, native_cc):
     missing = {pos for group in _interrupted_calls(messages).values() for pos in group.values()}
-    projected = messages
-    for index, row in enumerate(messages):
+    projected = project_documents(messages, placeholder=_document_placeholder) if native_cc else messages
+    for index, row in enumerate(projected):
         blocks = _blocks(row)
         changed = blocks
         for position, block in enumerate(blocks):
@@ -901,8 +905,10 @@ class ColdHistory:
         if self.client_mark_ttls and not self.native_cc:
             messages = project_documents(messages, for_terminal=True)
         if self.projected_messages:
-            # 摘要已确认根输入。恢复时复用同一段终端投影，新工具及当前回执保持原文。
+            # 摘要已确认根输入。恢复时复用同一段终端投影，再接入后续工具及当前回执。
             messages = [*self.history, *messages[len(self.history):]]
+        if self.native_cc:
+            messages = project_documents(messages, placeholder=_document_placeholder)
         for index, row in enumerate(messages):
             role = row["role"]
             if role not in ("user", "assistant"):

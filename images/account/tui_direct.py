@@ -182,7 +182,7 @@ class DirectModel:
         self.repair_input = None
         self.retry_attempt = None
         self.retry_history = self.history_text = self.original_rejection = None
-        self.tunnel_open = False
+        self.tunnel_task = None
         self.tunnel_step = None
         self.projection = None
         self.proxy = None
@@ -470,7 +470,7 @@ class DirectModel:
                         if not same_json_value(actual, expected, ignore_transport=False):
                             raise DirectRejected('重试请求的提供方参数已变更')
                 self.ticket, self.tunnel_step = token_urlsafe(32), None
-                self.retry_history = self.repair_tools = self.history_text = self.original_rejection = None
+                self.retry_history = self.repair_tools = self.history_text = None
                 _audit('tui_direct_model_permitted', handle, step=step.native[1], repair_attempt_id=self.retry_attempt)
                 return self._permit_reply(step, handle, scoped, repair_id=self.retry_attempt)
             web_search = getattr(actor, "web_search", None)
@@ -500,7 +500,7 @@ class DirectModel:
                                       for part in row['content']) for row in body.get('messages', []))
             self.repair_input = payload['body'].encode() if exchange and has_history else None
             self.repair_tools = (body.get('tools'), body.get('tool_choice')) if self.repair_input else None
-            self.retry_attempt = None
+            self.retry_attempt = self.original_rejection = None
             self.step, self.ticket = step, token_urlsafe(32)
             if web_search is not None:
                 self.web_search_ticket = self.ticket
@@ -569,6 +569,11 @@ class DirectModel:
         self._check_startup_claim(process, handle, token)
         return process, handle, token
 
+    @property
+    def tunnel_open(self):
+        """查询模型隧道状态。@return 当前是否持有模型隧道。"""
+        return self.tunnel_task is not None
+
     def connect(self, http):
         """沿原进程的启动读取或已花费模型许可建立账号代理隧道。@param http 当前 CONNECT。@return 无。"""
         actor = self.actor
@@ -604,14 +609,17 @@ class DirectModel:
             except (OSError, RelayError, asyncio.IncompleteReadError):
                 return
             return
+        asyncio.run(self._connect_model(http))
+
+    async def _connect_model(self, http):
+        actor = self.actor
         with actor.changed:
             try:
                 step, handle = self._current(sending=True)
                 if (http.path != f'{MODEL_HOST}:443' or step is not self.step or not step.claimed
-                        or self.tunnel_open or self.tunnel_step is step or not _cli_peer(actor.process, http)):
+                        or self.tunnel_step is step or not _cli_peer(actor.process, http)):
                     raise DirectRejected('直发隧道不属于原模型请求')
                 proxy = self.proxy
-                self.tunnel_open, self.tunnel_step = True, step
                 trace = getattr(handle, 'stream_diagnostics', None)
                 tunnel = None
                 if trace is not None and trace.step is step:
@@ -619,14 +627,21 @@ class DirectModel:
             except ValueError:
                 http.send_error(403)
                 return
+            task = asyncio.current_task()
+            previous = self.tunnel_task
+            self.tunnel_task, self.tunnel_step = task, step
+            if previous is not None:
+                # CLI 可复用原连接。它申请新的 CONNECT 时，取消仍在中继的旧连接。
+                previous.get_loop().call_soon_threadsafe(previous.cancel)
         try:
-            asyncio.run(_relay(http, proxy, tunnel) if tunnel is not None else _relay(http, proxy))
-        except (OSError, RelayError, asyncio.IncompleteReadError):
+            await (_relay(http, proxy, tunnel) if tunnel is not None else _relay(http, proxy))
+        except (OSError, RelayError, asyncio.IncompleteReadError, asyncio.CancelledError):
             # 连接失败保留已花费的许可。CLI 的重试仍由引擎回调拒绝。
             return
         finally:
             with actor.changed:
-                self.tunnel_open = False
+                if self.tunnel_task is task:
+                    self.tunnel_task = None
 
     def policy(self, http):
         """为当前原生进程转交官方启动读取。@param http 本机固定 GET。@return 无。"""
@@ -724,7 +739,11 @@ class DirectModel:
             if self.ticket is None or payload.get('ticket') != self.ticket or step is not self.step:
                 raise DirectRejected('直发 HTTP 状态不属于当前模型步骤')
             self.ticket = None
+            original_rejection, self.original_rejection = self.original_rejection, None
             status = payload.get('status')
+            if status is None and original_rejection is not None:
+                actor.abort(original_rejection)
+                return {}
             upstream = payload.get('requestId')
             request_id = upstream if isinstance(upstream, str) and re.fullmatch(r'req_[A-Za-z0-9]{1,124}', upstream) else None
             self.request_id = request_id
