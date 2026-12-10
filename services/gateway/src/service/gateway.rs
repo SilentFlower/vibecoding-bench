@@ -2338,6 +2338,7 @@ impl GatewayService {
         let mut exclude_ids = blocked_ids.clone();
         let mut backoff_retry_ids: Vec<i64> = Vec::new();
         let mut last_resp: Option<Response> = None;
+        let mut last_selection_error: Option<AppError> = None;
         let mut auth_failure_excluded = false;
         let mut native_oauth_retry_used = false;
         let mut permanent_credential_excluded = false;
@@ -2379,35 +2380,56 @@ impl GatewayService {
                     )
                     .await
             };
-            if matches!(selection, Err(AppError::ServiceUnavailable(_)))
-                && preserved_reconnect.is_none()
-                && replay_route.is_none()
-                && let Some(route) = reconnect_key
-                    .as_ref()
-                    .and_then(|key| self.tui_reconnects.route(key))
-                && Some(route.0) == tool_owner
-            {
-                // 选号等待期间，另一条相同请求已取得原轮。仅因这一状态变化再核验一次原账号。
-                replay_route = Some(route);
-                continue;
-            }
-            if matches!(selection, Err(AppError::ServiceUnavailable(_)))
+            if let Err(
+                error @ (AppError::ServiceUnavailable(_)
+                | AppError::TooManyRequests(_)
+                | AppError::AdmissionLimited { .. }),
+            ) = &selection
                 && let Some(owner) = tool_owner
             {
-                if preserved_reconnect.is_none()
-                    && replay_route.is_some()
-                    && let Some(existing) = reconnect_key
+                let deadline_exhausted = matches!(error, AppError::AdmissionLimited { .. })
+                    && scheduling_request
                         .as_ref()
-                        .and_then(|key| self.tui_reconnects.existing(key))
+                        .is_some_and(|request| request.check_deadline().is_err());
+                if preserved_reconnect.is_none()
+                    && let Some(key) = reconnect_key.as_ref()
                 {
-                    let response = existing.subscribe(false).await;
-                    diagnostics::selected_account(
-                        existing.authorized_account(&allowed_ids, &blocked_ids)?,
-                    );
-                    return response;
+                    if replay_route.is_none()
+                        && let Some(route) = self.tui_reconnects.route(key)
+                        && route.0 == owner
+                    {
+                        // 并发请求在选号期间取得原轮后，仅在期限内再核验一次原账号。
+                        replay_route = Some(route);
+                        if !deadline_exhausted {
+                            continue;
+                        }
+                    }
+                    if replay_route.is_some()
+                        && let Some(existing) = self.tui_reconnects.existing(key)
+                    {
+                        let response = existing.subscribe(false).await;
+                        diagnostics::selected_account(
+                            existing.authorized_account(&allowed_ids, &blocked_ids)?,
+                        );
+                        return response;
+                    }
                 }
-                if history_can_move && !portable_fork && replay_route.is_none() {
-                    diagnostics::retry_reason("tui_tool_account_unavailable");
+                if history_can_move
+                    && !portable_fork
+                    && replay_route.is_none()
+                    && !deadline_exhausted
+                {
+                    diagnostics::retry_reason(match error {
+                        AppError::TooManyRequests(_) => "tui_tool_account_usage_limit",
+                        AppError::AdmissionLimited { .. } => "tui_tool_account_admission_limited",
+                        _ => "tui_tool_account_unavailable",
+                    });
+                    if matches!(
+                        error,
+                        AppError::TooManyRequests(_) | AppError::AdmissionLimited { .. }
+                    ) {
+                        last_selection_error = selection.err();
+                    }
                     history_fallback = true;
                     exclude_ids.push(owner);
                     continue;
@@ -2442,6 +2464,9 @@ impl GatewayService {
                 }
                 Err(e @ (AppError::TooManyRequests(_) | AppError::AdmissionLimited { .. })) => {
                     return Err(e);
+                }
+                Err(AppError::ServiceUnavailable(_)) if last_selection_error.is_some() => {
+                    return Err(last_selection_error.take().unwrap());
                 }
                 Err(e) if scheduling_request.is_some() => return Err(e),
                 Err(e) => {
@@ -2944,6 +2969,25 @@ impl GatewayService {
                 });
                 let mut prepared = match prepared {
                     Ok(prepared) => prepared,
+                    Err(error @ AppError::AdmissionLimited { .. })
+                        if !auxiliary
+                            && replay_route.is_none()
+                            && request.check_deadline().is_ok()
+                            && ((!owned_tool_group && !returning_tool && can_reselect)
+                                || ((owned_tool_group || returning_tool) && history_can_move)) =>
+                    {
+                        if let Some(turn) = turn.take() {
+                            turn.release_rejected_prepare().await?;
+                        }
+                        if owned_tool_group || returning_tool {
+                            history_fallback = true;
+                        }
+                        last_selection_error = Some(error);
+                        diagnostics::retry_reason("tui_prepare_admission_limited");
+                        exclude_ids.push(account.id);
+                        preserved_reconnect = reconnect;
+                        continue;
+                    }
                     Err(error @ AppError::TuiSubagentCapacity)
                         if can_reselect
                             && !auxiliary
@@ -3021,6 +3065,25 @@ impl GatewayService {
                     .await
                 {
                     Ok(admission) => admission,
+                    Err(GatewayAdmissionError::Rpm(error @ AppError::AdmissionLimited { .. }))
+                        if !auxiliary
+                            && replay_route.is_none()
+                            && request.check_deadline().is_ok()
+                            && ((can_reselect && !owned_tool_group)
+                                || (owned_tool_group && history_can_move)) =>
+                    {
+                        if let Some(turn) = turn.take() {
+                            turn.release_rejected_prepare().await?;
+                        }
+                        if owned_tool_group {
+                            history_fallback = true;
+                        }
+                        last_selection_error = Some(error);
+                        diagnostics::retry_reason("tui_admission_limited");
+                        exclude_ids.push(account.id);
+                        preserved_reconnect = reconnect;
+                        continue;
+                    }
                     Err(GatewayAdmissionError::Rpm(AppError::ServiceUnavailable(_)))
                         if can_reselect && !auxiliary && !owned_tool_group =>
                     {

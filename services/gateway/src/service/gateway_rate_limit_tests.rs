@@ -366,6 +366,7 @@ mod tui_quota_tests {
     #[cfg(unix)]
     use crate::model::account::TuiSystemPromptPolicy;
     use crate::model::api_token::{ApiToken, ApiTokenStatus};
+    use crate::service::account::DEFAULT_REQUEST_SLOT_UNITS;
     use crate::service::account_work::AccountWorkUpdate;
     use crate::service::agent_summary::{
         AGENT_SUMMARY_EXAMPLES, AGENT_SUMMARY_HEADER, messages_summary,
@@ -388,6 +389,8 @@ mod tui_quota_tests {
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
     use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::process::Command;
     use std::sync::Arc;
     use tokio::sync::Notify;
     #[cfg(unix)]
@@ -421,6 +424,278 @@ mod tui_quota_tests {
             .unwrap();
         assert_eq!(account.id, index);
         (account, binding)
+    }
+
+    /// 复用 V2 回环发送器，只让原账号的准备请求触发局部 429 或超时。
+    /// @return 子进程通过全部选号与准入回归。
+    #[test]
+    fn tui_selection_admission_failover() {
+        let fixture = r#"
+import base64
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from http.server import ThreadingHTTPServer
+
+from native_rate_limit_fixture import TuiQuotaHandler
+
+class AdmissionHandler(TuiQuotaHandler):
+    """复用正式 V2 协议，控制主账号准备阶段的拒绝。"""
+
+    def do_POST(self):
+        """记录准备身份并按场景返回。@return 无。"""
+        if self.path.endswith('/internal/tui-v2/prepare'):
+            identity = json.loads(base64.b64decode(self.headers['x-v3-tui-reservation']))
+            session = identity['session_id']
+            account = identity['account_id']
+            with self.lock:
+                self.receipt_prepares.append([session, account, identity['continuation_only']])
+            if account == 1 and session.startswith('prepare-'):
+                self.rfile.read(int(self.headers['content-length']))
+                if session.startswith('prepare-deadline-'):
+                    time.sleep(2)
+                else:
+                    self.reply(429, {})
+                return
+        super().do_POST()
+
+with ThreadingHTTPServer(('127.0.0.1', 0), AdmissionHandler) as server:
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = dict(os.environ, V3_RUNTIME_URL=f'http://127.0.0.1:{server.server_port}',
+               V3_INTERNAL_TOKEN='synthetic-control-token' * 2, V3_DEPLOYMENT_ID='native-repair-fixture',
+               V3_RELEASE='native-repair-fixture', V3_UPDATE_GATE_DIR='')
+    raise SystemExit(subprocess.call(
+        [sys.argv[1], 'tui_selection_admission_failover_roundtrip', '--ignored', '--nocapture'], env=env))
+"#;
+        let status = Command::new("python3")
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests"))
+            .args(["-B", "-c", fixture])
+            .arg(std::env::current_exe().unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    /// 检查换号前归还原工具回执，并通过发送器记录核对实际准备及提交的账号。
+    /// @return 无，失败显示产生差异的场景。
+    #[tokio::test]
+    #[ignore = "由 tui_selection_admission_failover 启动局部拒绝的回环发送器"]
+    async fn tui_selection_admission_failover_roundtrip() {
+        let client = Client::builder().no_proxy().build().unwrap();
+        let runtime = std::env::var("V3_RUNTIME_URL").unwrap();
+        for (scenario, has_tools, expected_prepares) in [
+            ("usage-5h", true, &[(2, false)][..]),
+            ("usage-7d-alone", true, &[][..]),
+            ("queue-sticky", false, &[(1, false), (2, false)][..]),
+            ("queue-tool", true, &[(1, true), (2, false)][..]),
+            ("queue-tool-alone", true, &[(1, true)][..]),
+            ("prepare-sticky", false, &[(1, false), (2, false)][..]),
+            ("prepare-tool", true, &[(1, true), (2, false)][..]),
+            ("prepare-tool-alone", true, &[(1, true)][..]),
+            ("prepare-deadline", true, &[(1, true)][..]),
+        ] {
+            let (service, store) = test_gateway_service_with_scheduling(
+                Arc::new(MemoryStore::new()),
+                "http://127.0.0.1:1".into(),
+                "http://127.0.0.1:1".into(),
+                true,
+            )
+            .await;
+            let (mut primary, binding) = configure_v2(&service, 1, 10).await;
+            let (backup, _) = configure_v2(&service, 2, 20).await;
+            if scenario.ends_with("-alone") {
+                service
+                    .account_svc
+                    .work_controls
+                    .update(
+                        backup.id,
+                        AccountWorkUpdate {
+                            api_accepting: Some(false),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            let scheduler = service.account_svc.scheduler().unwrap();
+            if scenario == "prepare-deadline" {
+                service
+                    .settings_store
+                    .upsert_many(&HashMap::from([(
+                        "v3_admission_wait_seconds".into(),
+                        "1".into(),
+                    )]))
+                    .await
+                    .unwrap();
+                scheduler.reload(&service.settings_store).await.unwrap();
+            }
+            if scenario.starts_with("usage-") {
+                primary.five_hour_usage_limit_percent = 80;
+                primary.seven_day_usage_limit_percent = 80;
+                store.update_usage_limits(&primary).await.unwrap();
+                let window = if scenario == "usage-5h" {
+                    "five_hour"
+                } else {
+                    "seven_day"
+                };
+                store
+                    .update_usage(
+                        primary.id,
+                        &json!({(window): {"utilization": 80,
+                            "resets_at": (Utc::now() + Duration::hours(2)).to_rfc3339()}})
+                        .to_string(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let token = ApiToken {
+                id: 123,
+                name: "合成令牌".into(),
+                token: "synthetic-secret".into(),
+                allowed_accounts: "1,2".into(),
+                blocked_accounts: String::new(),
+                status: ApiTokenStatus::Active,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            };
+            let session = format!("{scenario}-{}", Uuid::new_v4());
+            let key = claude_explicit_key(token.id, &session);
+            assert!(
+                scheduler
+                    .store
+                    .claim_binding(primary.id, &key, None)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            // 沿用回环发送器识别原工具续轮的标签。
+            let label = format!("receipt-closed-{session}");
+            let mut payload = json!({
+                "model": "claude-sonnet-4-6", "max_tokens": 128, "stream": false,
+                "messages": [{"role": "user", "content": label}]
+            });
+            let pool = service.account_svc.tui_database();
+            let group = r#"["tool_admission_case"]"#;
+            if has_tools {
+                sqlx::query("INSERT INTO tui_native_turns VALUES('parent',1,$1,$2,$3,$4,$5)")
+                    .bind(token.id)
+                    .bind(&session)
+                    .bind(&binding)
+                    .bind(TUI_V2_RECEIPT_VERSION)
+                    .bind(group)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                payload["tools"] = json!([{"name": "Read", "input_schema": {"type": "object"}}]);
+                payload["messages"].as_array_mut().unwrap().extend([
+                    json!({"role": "assistant", "content": [{"type": "tool_use", "id": "tool_admission_case", "name": "Read", "input": {}}]}),
+                    json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tool_admission_case", "content": "合成工具结果"}]}),
+                ]);
+            }
+            let queue = service
+                .account_svc
+                .get_or_create_queue(primary.id, primary.concurrency)
+                .await;
+            let wait = TestDuration::from_secs(30);
+            let active = if scenario.starts_with("queue-") {
+                Some(
+                    queue
+                        .acquire_tui(wait, DEFAULT_REQUEST_SLOT_UNITS, false)
+                        .await
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+            let first = queue.acquire_tui(wait, DEFAULT_REQUEST_SLOT_UNITS, false);
+            let second = queue.acquire_tui(wait, DEFAULT_REQUEST_SLOT_UNITS, false);
+            tokio::pin!(first, second);
+            if active.is_some() {
+                // 明确占满两个等待位，让网关在真实准入点立即遇到 QueueFull。
+                assert!(futures_util::poll!(&mut first).is_pending());
+                assert!(futures_util::poll!(&mut second).is_pending());
+                assert_eq!(queue.waiting_count(), 2);
+            }
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("user-agent", "AI-Hub-Monitor/1.0")
+                .header("content-type", "application/json")
+                .header("x-claude-code-session-id", &session)
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            let response = service.handle_request(request, Some(&token)).await;
+            let status = response.status();
+            let retry_after = response.headers().get("retry-after").cloned();
+            let body = to_bytes(response.into_body(), 8192).await.unwrap();
+            let switched = expected_prepares.last() == Some(&(2, false));
+            let expected_status = if switched {
+                StatusCode::OK
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            };
+            assert_eq!(
+                status,
+                expected_status,
+                "{scenario}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            if !switched {
+                let error: Value = serde_json::from_slice(&body).unwrap();
+                if scenario.starts_with("usage-") {
+                    assert_eq!(
+                        error["error"]["message"],
+                        "账号已达到配置的 5 小时或 7 天用量上限，暂无可切换账号"
+                    );
+                } else {
+                    assert_eq!(retry_after.unwrap(), "1", "{scenario}");
+                    assert_eq!(
+                        error["error"]["message"],
+                        "本地准入容量不足或等待超时，请稍后重试"
+                    );
+                }
+            }
+            if has_tools {
+                let parent: String =
+                    sqlx::query_scalar("SELECT tools FROM tui_native_turns WHERE id='parent'")
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                assert_eq!(parent, group, "{scenario}");
+            }
+            let prepares: Vec<(String, i64, bool)> = client
+                .get(format!("{runtime}/receipt-prepares"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let prepared: Vec<_> = prepares
+                .into_iter()
+                .filter(|(id, _, _)| id == &session)
+                .map(|(_, account, continuation)| (account, continuation))
+                .collect();
+            assert_eq!(prepared, expected_prepares, "{scenario}");
+            let sends: Vec<Value> = client
+                .get(format!("{runtime}/observations"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let submitted: Vec<_> = sends
+                .iter()
+                .filter(|record| record["label"] == label)
+                .map(|record| record["account_id"].as_i64().unwrap())
+                .collect();
+            let expected_account = switched.then_some(backup.id);
+            assert_eq!(submitted, expected_account.as_slice(), "{scenario}");
+        }
     }
 
     /// 覆盖首次 HTTP 响应、同请求重读及原回执归属。@return 无。
