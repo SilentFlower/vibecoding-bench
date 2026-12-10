@@ -7,15 +7,21 @@ import json
 import os
 import tarfile
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 from docker.auth import encode_header
 from docker.errors import NotFound
 from docker.models.images import Image
+from requests.exceptions import RequestException
 
-from cluster_deployment import NodeDeployment, image_config_digest
+from cluster_deployment import NodeDeployment, NodeImagePreparationError, image_config_digest, track_node_image_writes
 from cluster_nodes import NodeConfiguration
+from runtime_files import atomic_json
+from runtime_names import image_reference
+from system_update_image_records import image_record
 import test_cluster_nodes as node_fixture
 
 
@@ -128,6 +134,127 @@ class ClusterDeploymentTests(unittest.TestCase):
         tag.assert_called_once_with('registry.example.test/flower2api-control', 'synthetic')
         remote.api.load_image.assert_not_called()
 
+    def test_export_failure_reconnects_and_pulls_by_digest(self) -> None:
+        """传输异常和错误进度均重建隧道，按摘要写回镜像并用新客户端预取账号。:return: 无。"""
+        original, _, _ = self.registry_image(True)
+        reference = image_reference('control', 'synthetic', namespace='ghcr.io/silentflower')
+        repository, tag_name = reference.rsplit(':', 1)
+        pinned = f'{repository}@{original.id}'
+        original.attrs['RepoDigests'] = [pinned]
+        original.attrs['Config']['Labels']['vibebench.parent-revision'] = 'b' * 40
+        proof = image_record('control', {'reference': reference, 'release': 'synthetic', 'revision': 'b' * 40,
+            'registry_digest': original.id, 'config_digest': 'sha256:' + 'c' * 64})
+        account = self.image('account-image')
+        account.attrs['Config']['Labels']['vibebench.role'] = 'account'
+
+        for failure, error_type in (
+                (RequestException('PRIVATE_TRANSFER_CANARY'), 'RequestException'),
+                ({'error': 'ref moby/1/tar-blobs/synthetic locked: unavailable PRIVATE_TRANSFER_CANARY'}, 'NodeImagePreparationError')):
+            with self.subTest(error_type=error_type):
+                source = MagicMock()
+                source.__iter__.return_value = iter([b'archive'])
+                node = Mock()
+                node.docker_socket.return_value = Path('/synthetic/docker.sock')
+                node.tunnel_pid.side_effect = (701, 702)
+                local, transfer, rebuilt, record = Mock(), Mock(), Mock(), Mock()
+                for client in (local, transfer, rebuilt):
+                    client.api.api_version = '1.44'
+                local.images.get.side_effect = (original, account)
+                local.api.get_image.return_value = source
+                transfer.images.get.side_effect = NotFound('合成节点缺少镜像')
+                rebuilt.images.get.side_effect = (original, NotFound('尚未绑定'), original, account)
+                rebuilt.api._post.return_value = MagicMock()
+                rebuilt.api._stream_helper.return_value = iter([{'status': '合成节点拉取完成'}])
+
+                def load(data, *, quiet):
+                    self.assertTrue(quiet)
+                    self.assertEqual(b'archive', next(data))
+                    if isinstance(failure, RequestException):
+                        raise failure
+                    return iter([failure])
+
+                def invalidate(*args, **kwargs):
+                    source.close.assert_called_once_with()
+                    transfer.close.assert_called_once_with()
+
+                transfer.api.load_image.side_effect = load
+                node.invalidate_tunnel.side_effect = invalidate
+                deployment = NodeDeployment(SimpleNamespace(local_client=local), 'synthetic', 'synthetic', reference, 'account',
+                    account_release='synthetic')
+                with patch('cluster_deployment.DockerClient', side_effect=(transfer, rebuilt)) as constructor, \
+                        patch.object(original, 'tag', return_value=True) as tag, self.assertLogs('cluster_deployment', 'WARNING') as logs:
+                    self.assertEqual(('synthetic', original, account), deployment.prefetch_images(node,
+                        record=record, selection={'control': proof}))
+
+                self.assertEqual([call.docker_socket(), call.tunnel_pid('docker'), call.invalidate_tunnel('docker', pid=701),
+                    call.docker_socket(), call.tunnel_pid('docker')], node.mock_calls)
+                client_call = call(base_url='unix:///synthetic/docker.sock', version='auto', timeout=600)
+                self.assertEqual([client_call, client_call], constructor.call_args_list)
+                rebuilt.close.assert_called_once_with()
+                self.assertEqual([call(pinned), call(reference), call(reference), call('account')], rebuilt.images.get.call_args_list)
+                rebuilt.api._post.assert_called_once_with(rebuilt.api._url.return_value, stream=True,
+                    headers={'X-Registry-Auth': encode_header({})},
+                    params={'fromImage': repository, 'tag': original.id, 'platform': 'linux/amd64'})
+                tag.assert_called_once_with(repository, tag_name)
+                self.assertEqual([call(proof, False), call({**proof, 'image_id': original.id}, False)], record.call_args_list)
+                local.api._post.assert_not_called()
+                transfer.api._post.assert_not_called()
+                self.assertIn(f'component=控制 role=control has_pinned=True error_type={error_type} cause_type=None', logs.output[0])
+                self.assertNotIn('PRIVATE_TRANSFER_CANARY', logs.output[0])
+
+    def test_fallback_failure_reports_transfer_specific_reason(self) -> None:
+        """重建通道和按摘要补齐各自失败时保留对应的公开原因。:return: 无。"""
+        original, reference, _ = self.registry_image(True)
+        local, transfer, rebuilt = Mock(), Mock(), Mock()
+        for client in (local, transfer, rebuilt):
+            client.api.api_version = '1.44'
+        local.images.get.return_value = original
+        transfer.images.get.side_effect = NotFound('合成节点缺少镜像')
+        deployment = NodeDeployment(SimpleNamespace(local_client=local), 'synthetic', 'synthetic', reference, 'account')
+        pull_error = RequestException('合成节点拉取失败')
+        reconnect_error = OSError('合成隧道重建失败')
+        rebuilt.api._post.side_effect = pull_error
+        for reconnect, cause, reason in (
+                (Mock(return_value=rebuilt), pull_error, '节点控制镜像传输失败，节点按摘要补齐也失败'),
+                (Mock(side_effect=reconnect_error), reconnect_error, '节点控制镜像传输失败，重建通道后无法按摘要补齐')):
+            with self.subTest(reason=reason):
+                local.api.get_image.return_value = iter([b'archive'])
+                transfer.api.load_image.return_value = iter([{'errorDetail': {'message': '合成导入失败'}}])
+                with self.assertLogs('cluster_deployment', 'WARNING'), self.assertRaisesRegex(NodeImagePreparationError, reason) as failure:
+                    deployment._ensure_image(transfer, reference, 'control', 'synthetic', reconnect=reconnect)
+                self.assertIs(cause, failure.exception.__cause__)
+                reconnect.assert_called_once_with()
+
+    def test_retries_reuse_only_unfinished_image_acquisitions(self) -> None:
+        """重复预取沿用未完成凭证，保留首次不存在证明和后续回收身份。:return: 无。"""
+        with TemporaryDirectory() as directory:
+            node = SimpleNamespace(private=Path(directory))
+            row = {'id': 3, 'node_key': 'a' * 32, 'revision': 2, 'config_json': '{}'}
+            base = node.private / 'maintenance' / 'image-acquisitions'
+            image = image_record('control', {
+                'reference': image_reference('control', 'synthetic', namespace='ghcr.io/silentflower'),
+                'release': 'synthetic', 'revision': 'b' * 40,
+                'registry_digest': 'sha256:' + 'c' * 64, 'config_digest': 'sha256:' + 'd' * 64})
+            track_node_image_writes(node, row)(image, False)
+            receipt, = base.glob('*/control.json')
+            pending = json.loads(receipt.read_text())
+
+            retry = track_node_image_writes(node, row)
+            retry(image, True)
+            self.assertEqual([receipt], list(base.glob('*/control.json')))
+            self.assertEqual(pending, json.loads(receipt.read_text()))
+            completed = {**image, 'image_id': 'sha256:' + 'e' * 64}
+            retry(completed, True)
+            self.assertEqual({**pending, 'existed': False, 'image': completed}, json.loads(receipt.read_text()))
+
+            track_node_image_writes(node, row)(image, False)
+            second, = set(base.glob('*/control.json')) - {receipt}
+            self.assertIsNone(json.loads(second.read_text())['image']['image_id'])
+            atomic_json(base.parent / 'image-candidate-cleanup.json', {'config_sha256': pending['config_sha256'],
+                'outcomes': {second.parent.name + ':control': 'absent'}})
+            track_node_image_writes(node, row)(image, False)
+            self.assertEqual(3, len(list(base.iterdir())))
+
     def test_unverified_repository_digest_does_not_trigger_any_pull(self) -> None:
         """摘要与中央实际镜像不符时不从仓库补齐。:return: 无。"""
         original, reference, _ = self.registry_image(False)
@@ -235,10 +362,13 @@ class ClusterDeploymentTests(unittest.TestCase):
             return iter([{'error': 'synthetic import failure'}])
         remote.api.load_image.side_effect = load
         installer = NodeDeployment(SimpleNamespace(local_client=local), 'synthetic', 'synthetic', 'control', 'account')
-        with self.assertRaisesRegex(ValueError, '导入失败'):
-            installer._ensure_image(remote, 'control', 'control', 'synthetic')
+        reconnect = Mock()
+        with self.assertLogs('cluster_deployment', 'WARNING'), self.assertRaisesRegex(NodeImagePreparationError, '节点控制镜像导入失败'):
+            installer._ensure_image(remote, 'control', 'control', 'synthetic', reconnect=reconnect)
         remote.api.load_image.assert_called_once()
         source.close.assert_called_once()
+        reconnect.assert_not_called()
+        remote.api._post.assert_not_called()
 
     def test_installation_uses_separate_bounded_clients_and_closes_both_after_unknown_create(self) -> None:
         """安装创建未知时关闭独立客户端，日常控制客户端继续保持原期限。:return: None。"""

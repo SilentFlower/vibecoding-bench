@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from cluster_api import cluster_router
 from cluster_nodes import NodeCreate
 from cluster_service import ClusterService
+from cluster_ssh import NodeSshError
 from runtime_files import atomic_json
 from system_update_gate import DeploymentGate
 import test_cluster_nodes
@@ -87,14 +88,115 @@ class NodeInstallationTests(unittest.TestCase):
     def test_failure_is_public_and_releases_for_retry(self) -> None:
         """安装失败写入脱敏状态，原锁与门禁释放后可明确重试。:return: None。"""
         self.installer.prepare.side_effect = ValueError('PRIVATE_INSTALL_CANARY')
-        self.assertEqual(202, self.client.post(self.path, json={'revision': 1}).status_code)
-        failed = self.settled()
+        with self.assertLogs('cluster_service', 'WARNING') as logs:
+            self.assertEqual(202, self.client.post(self.path, json={'revision': 1}).status_code)
+            failed = self.settled()
         self.assertEqual('failed', failed['preparation']['state'])
         self.assertNotIn('PRIVATE_INSTALL_CANARY', str(failed))
+        self.assertIn(f"节点 {self.node['id']} 安装版本 1 失败 error_type=ValueError cause_type=None failures=1 retry_in=60s "
+            f"reason={failed['preparation']['reason']}", logs.output[0])
+        self.assertNotIn('PRIVATE_INSTALL_CANARY', '\n'.join(logs.output))
         self.assertEqual(0, self.gate.state()['active'])
         self.installer.prepare.side_effect = None
         self.assertEqual(202, self.client.post(self.path, json={'revision': 1}).status_code)
         self.assertEqual('prepared', self.settled()['preparation']['state'])
+
+    def test_automatic_install_backoff_resets_after_success_and_manual_retry(self) -> None:
+        """自动失败指数退避，安装成功和显式重试都开始新一轮计数。:return: 无。"""
+        failure = ValueError('合成安装失败')
+        self.installer.prepare.side_effect = failure
+
+        def attempt(*, automatic=True):
+            self.service.prepare_node(self.node['id'], 1, automatic=automatic)
+            return self.settled()['preparation']
+
+        with patch('cluster_service.time') as clock, self.assertLogs('cluster_service', 'WARNING'):
+            now = clock.time.return_value = 1000
+            for delay in (60, 120, 240, 300, 300):
+                with self.subTest(delay=delay):
+                    self.assertEqual(now + delay, attempt()['retry_at'])
+            self.installer.prepare.side_effect = None
+            self.assertEqual('prepared', attempt()['state'])
+            self.installer.prepare.side_effect = failure
+            self.assertEqual(now + 60, attempt()['retry_at'])
+            self.assertEqual(now + 120, attempt()['retry_at'])
+            self.assertEqual(now + 60, attempt(automatic=False)['retry_at'])
+            self.assertEqual(now + 120, attempt()['retry_at'])
+
+    def test_install_failure_resets_original_docker_tunnel_before_recovery(self) -> None:
+        """先关闭旧连接池并失效原进程，再尝试恢复且只记录异常类型。:return: 无。"""
+        node_id = self.node['id']
+        node = self.service.nodes[node_id]
+        client = self.service.docker_clients[node_id] = Mock()
+        self.service.synchronization = synchronization = Mock()
+
+        def install(*args, **kwargs):
+            raise ValueError('PRIVATE_INSTALL_CANARY') from RuntimeError('PRIVATE_CAUSE_CANARY')
+
+        def recover(target):
+            self.assertEqual(node_id, target)
+            self.assertNotIn(node_id, self.service.docker_clients)
+            client.close.assert_called_once_with()
+            invalidate.assert_called_once_with('docker', pid=701)
+            raise TimeoutError('PRIVATE_RECOVERY_CANARY')
+
+        synchronization.install.side_effect = install
+        synchronization.recover_original.side_effect = recover
+        with patch.object(node, 'tunnel_pid', return_value=701) as pid, patch.object(node, 'invalidate_tunnel') as invalidate, \
+                self.assertLogs('cluster_service', 'WARNING') as logs:
+            self.service.prepare_node(node_id, 1, automatic=True)
+            self.assertEqual('failed', self.settled()['preparation']['state'])
+
+        pid.assert_called_once_with('docker')
+        self.assertIn(f'节点 {node_id} 安装失败后恢复原组件未完成 revision=1 error_type=TimeoutError', logs.output[0])
+        self.assertIn('error_type=ValueError cause_type=RuntimeError failures=1 retry_in=60s', logs.output[1])
+        self.assertNotIn('PRIVATE_', '\n'.join(logs.output))
+
+    def test_ssh_failure_logs_reason_and_resets_started_tunnel(self) -> None:
+        """SSH 暂不可达沿固定时间重试，并清理安装期间建立的隧道。:return: 无。"""
+        node_id = self.node['id']
+        node = self.service.nodes[node_id]
+        client = self.service.docker_clients[node_id] = Mock()
+        self.installer.prepare.side_effect = NodeSshError('timeout')
+        with patch.object(node, 'tunnel_pid', side_effect=(None, 702)), patch.object(node, 'invalidate_tunnel') as invalidate, \
+                patch('cluster_service.time') as clock, self.assertLogs('cluster_service', 'WARNING') as logs:
+            clock.time.return_value = 1000
+            self.service.prepare_node(node_id, 1, automatic=True)
+            preparation = self.settled()['preparation']
+
+        self.assertEqual('waiting', preparation['phase'])
+        self.assertEqual('timeout', preparation['reason_code'])
+        self.assertEqual(1030, preparation['retry_at'])
+        self.assertIn(f'节点 {node_id} 安装版本 1 SSH 暂不可达 reason_code=timeout retry_in=30s', logs.output[0])
+        self.assertNotIn(preparation['reason'], logs.output[0])
+        self.assertNotIn(node_id, self.service.docker_clients)
+        client.close.assert_called_once_with()
+        invalidate.assert_called_once_with('docker', pid=702)
+
+    def test_docker_replaces_cached_client_after_tunnel_rebuild(self) -> None:
+        """Docker 隧道重建后丢弃旧连接池，新隧道存活时继续复用。:return: 无。"""
+        node_id = self.node['id']
+        node = self.service.nodes[node_id]
+        old = self.service.docker_clients[node_id] = Mock()
+        rebuilt = Mock()
+        alive = True
+        path = self.fixture.root / 'docker.sock'
+
+        def docker_socket():
+            nonlocal alive
+            alive = True
+            return path
+
+        with patch.object(node, 'tunnel_alive', side_effect=lambda name: alive), patch.object(node, 'docker_socket', side_effect=docker_socket), \
+                patch('cluster_service.DockerClient', return_value=rebuilt) as constructor:
+            self.assertIs(old, self.service.docker(node_id))
+            old.close.assert_not_called()
+            alive = False
+            self.assertIs(rebuilt, self.service.docker(node_id))
+            self.assertIs(rebuilt, self.service.docker(node_id))
+
+        old.close.assert_called_once_with()
+        constructor.assert_called_once_with(base_url='unix://' + str(path), version='auto', timeout=15)
 
     def test_thread_start_failure_releases_gate_and_lock(self) -> None:
         """线程创建失败时保存失败并释放原活动，后续安装可正常提交。:return: None。"""

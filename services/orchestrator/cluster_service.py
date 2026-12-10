@@ -120,6 +120,7 @@ class ClusterService:
         self.docker_clients: dict[int, DockerClient] = {}
         self.operation_locks: dict[int, threading.Lock] = {}
         self.install_workers: dict[int, threading.Thread] = {}
+        self.install_failures: dict[tuple[int, int, str | None], int] = {}
         self.removal_workers: dict[int, threading.Thread] = {}
         self.closing = False
         self.synchronization = None
@@ -497,10 +498,25 @@ class ClusterService:
             return self.local_client
         with self.lock:
             node = self.connection(node_id)
+            was_alive = node_id in self.docker_clients and node.tunnel_alive('docker')
             path = node.docker_socket()
-            if node_id not in self.docker_clients:
+            if not was_alive:
+                client = self.docker_clients.pop(node_id, None)
+                if client is not None:
+                    client.close()
                 self.docker_clients[node_id] = DockerClient(base_url='unix://' + str(path), version='auto', timeout=15)
             return self.docker_clients[node_id]
+
+    def _reset_docker_tunnel(self, node_id: int, pid: int | None = None) -> None:
+        """丢弃节点连接池并定向失效失败隧道。:param node_id: 节点。:param pid: 失败隧道进程号。:return: 无。"""
+        with self.lock:
+            node = self.nodes.get(node_id)
+            client = self.docker_clients.pop(node_id, None)
+        if client is not None:
+            client.close()
+        if node is not None:
+            target_pid = pid if pid is not None else node.tunnel_pid('docker')
+            node.invalidate_tunnel('docker', pid=target_pid)
 
     def build_preparation(self, account: dict, row: dict, node_key: str, revision: int,
                           runtime, gateway, quota_identity: str, *, cli_only: bool = False, login_sid: str | None = None, profile_sink=None) -> NodePreparation:
@@ -1270,6 +1286,8 @@ class ClusterService:
                 except BaseException:
                     self.install_workers.pop(node_id, None)
                     raise
+                if not automatic:
+                    self._clear_install_failures(node_id)
             return result
         except BaseException:
             try:
@@ -1282,16 +1300,37 @@ class ClusterService:
                 lock.release()
             raise
 
+    def _record_install_failure(self, node_id: int, revision: int, target_release: str | None) -> tuple[int, int]:
+        """累计同配置同批次的安装失败。:param node_id: 节点。:param revision: 配置版本。:param target_release: 目标批次。:return: 次数和退避秒数。"""
+        key = (node_id, revision, target_release)
+        with self.lock:
+            count = self.install_failures.get(key, 0) + 1
+            self.install_failures[key] = count
+        return count, min(60 * (2 ** (count - 1)), 300)
+
+    def _clear_install_failures(self, node_id: int) -> None:
+        """清除节点各版本的失败计数。:param node_id: 节点。:return: 无。"""
+        with self.lock:
+            for key in tuple(self.install_failures):
+                if key[0] == node_id:
+                    del self.install_failures[key]
+
     def _install_node(self, installer, node_id: int, revision: int, lock, activity: str | None,
                       maintenance: dict | None = None, stage_only: bool = False) -> None:
         """在原节点版本内执行安装，持久保存结果并定向释放活动。"""
+        docker_pid = None
         try:
+            with self.lock:
+                node = self.nodes.get(node_id)
+            if node is not None:
+                docker_pid = node.tunnel_pid('docker')
             context = UPDATE_GATE.continue_reserved(activity) if activity is not None else nullcontext()
             with context, maintenance_scope(maintenance):
                 result = (self.synchronization.install(installer, node_id, revision, maintenance=maintenance, stage_only=stage_only, activity=activity) if self.synchronization
                     else installer.prepare(node_id, revision))
                 if not self.store.save_preparation(node_id, revision, result):
                     raise ValueError('安装期间节点配置已变化，请重新检查节点能力')
+                self._clear_install_failures(node_id)
         except NodeImageFetchPaused:
             # 等待更新的节点保留进入下载前的持久状态，由原同步器恢复。
             pass
@@ -1301,24 +1340,33 @@ class ClusterService:
             self.store.save_preparation(node_id, revision, {**previous, 'state': 'preparing', 'phase': 'waiting',
                 'reason': str(error), 'retry_at': time.time() + 15})
         except NodeSshError as error:
+            logger.warning('节点 %s 安装版本 %s SSH 暂不可达 reason_code=%s retry_in=30s', node_id, revision, error.reason)
+            self._reset_docker_tunnel(node_id, docker_pid)
             previous = self.store.get(node_id)
             previous = json.loads(previous['preparation_json']) if previous['preparation_json'] else {}
             self.store.save_preparation(node_id, revision, {**previous, 'state': 'preparing', 'phase': 'waiting',
                 'target_release': previous.get('target_release') or os.environ.get('V3_RELEASE'), 'retry_at': time.time() + 30,
                 'reason': str(error), 'reason_code': error.reason})
         except Exception as error:
+            # 先重置失效连接，原组件恢复才能通过新的 Docker 通道执行。
+            self._reset_docker_tunnel(node_id, docker_pid)
             if self.synchronization is not None:
                 try:
                     self.synchronization.recover_original(node_id)
-                except Exception:
-                    # 恢复未知时继续保护原任务，不以第二次异常覆盖公开状态。
-                    pass
+                except Exception as recovery_error:
+                    logger.warning('节点 %s 安装失败后恢复原组件未完成 revision=%s error_type=%s',
+                        node_id, revision, type(recovery_error).__name__)
             previous = self.store.get(node_id)
             previous = json.loads(previous['preparation_json']) if previous['preparation_json'] else {}
+            target_release = previous.get('target_release') or os.environ.get('V3_RELEASE')
+            failures, delay = self._record_install_failure(node_id, revision, target_release)
             reason = (str(error) if isinstance(error, NodeImagePreparationError)
                 else '节点同步未完成，原维护与备份已保留，请重试核对原任务')
+            logger.warning('节点 %s 安装版本 %s 失败 error_type=%s cause_type=%s failures=%s retry_in=%ss reason=%s',
+                node_id, revision, type(error).__name__, type(error.__cause__).__name__ if error.__cause__ else None,
+                failures, delay, reason)
             self.store.save_preparation(node_id, revision, {**previous, 'state': 'failed', 'phase': 'needs_check',
-                'target_release': previous.get('target_release') or os.environ.get('V3_RELEASE'), 'retry_at': time.time() + 60,
+                'target_release': target_release, 'retry_at': time.time() + delay,
                 'reason': reason})
         finally:
             UPDATE_GATE.release_reserved(activity)
@@ -1433,6 +1481,7 @@ class ClusterService:
                 logger.warning('节点 %s 移除操作 %s 中断，错误类型 %s', node_id, removal['operation_id'], type(error).__name__)
             checkpoint(state='needs_check', reason=reason)
         else:
+            self._clear_install_failures(node_id)
             with self.lock:
                 client = self.docker_clients.pop(node_id, None)
                 node = self.nodes.pop(node_id, None)
@@ -1462,3 +1511,4 @@ class ClusterService:
             for node in self.nodes.values():
                 node.close()
             self.nodes.clear()
+            self.install_failures.clear()

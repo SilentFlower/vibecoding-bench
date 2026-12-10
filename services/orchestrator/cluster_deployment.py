@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import secrets
@@ -12,6 +13,7 @@ import time
 import uuid
 from collections.abc import Iterator
 from contextlib import closing
+from pathlib import Path
 
 from docker import DockerClient
 from docker.auth import encode_header, get_config_header, resolve_repository_name
@@ -23,8 +25,10 @@ from requests.exceptions import RequestException
 
 from cluster_nodes import NodeConfiguration
 from runtime_files import atomic_json, atomic_text, private_directory
-from system_update_contract import safe_read
-from system_update_image_records import image_record, pinned_reference
+from system_update_contract import safe_read, strict_json
+from system_update_image_records import canonical_uuid, image_record, pinned_reference
+
+logger = logging.getLogger(__name__)
 
 
 class NodeImagePreparationError(ValueError):
@@ -229,18 +233,63 @@ class NodeInstallationConfigurationError(ValueError):
         super().__init__('管理中心缺少节点安装配置：' + '、'.join(missing) + '；请按维护流程更新宿主部署模板并重建控制端')
 
 
+def _pending_image_acquisition(base: Path, scope: dict, image: dict) -> tuple[str, bool] | None:
+    """查找同一节点配置和镜像的未完成凭证。@param base 凭证目录。@param scope 节点身份。@param image 镜像来源。@return 原操作身份与镜像是否已存在。"""
+    if base.is_symlink() or not base.is_dir():
+        return None
+    try:
+        outcomes = strict_json(safe_read(base.parent / 'image-candidate-cleanup.json', private=True))['outcomes']
+    except FileNotFoundError:
+        outcomes = {}
+    except (OSError, ValueError, KeyError):
+        return None
+    if not isinstance(outcomes, dict):
+        return None
+
+    role = image['role']
+    fields = ('role', 'reference', 'release', 'revision', 'registry_digest', 'config_digest')
+    with os.scandir(base) as entries:
+        for entry in entries:
+            identifier = entry.name
+            if not canonical_uuid(identifier) or not entry.is_dir(follow_symlinks=False):
+                continue
+            # 回收器也会收口未确认写入的凭证，旧终态会跳过同一操作的后续写入。
+            if outcomes.get(f'{identifier}:{role}') in ('removed', 'absent'):
+                continue
+            try:
+                receipt = strict_json(safe_read(base / identifier / (role + '.json'), private=True))
+                previous, existed = receipt['image'], receipt['existed']
+                if (receipt['operation_id'] == identifier and all(receipt.get(key) == value for key, value in scope.items())
+                        and isinstance(existed, bool) and isinstance(previous, dict) and previous.get('image_id') is None
+                        and all(previous.get(key) == image[key] for key in fields)):
+                    return identifier, existed
+            except (OSError, ValueError, KeyError):
+                continue
+    return None
+
+
 def track_node_image_writes(node, row: dict):
     """将独立同步的逐镜像写入记录保存在原节点私有维护目录。
     @param node 已认证节点。@param row 原配置及节点身份。@return 写前及完成记录回调。
     """
-    operation_id = str(uuid.uuid4())
-    scope = {'operation_id': operation_id, 'node_id': row['id'], 'node_key': row['node_key'],
+    default_operation_id = str(uuid.uuid4())
+    active: dict[str, tuple[str, bool]] = {}
+    scope = {'node_id': row['id'], 'node_key': row['node_key'],
         'node_revision': row['revision'], 'config_sha256': hashlib.sha256(row['config_json'].encode()).hexdigest()}
 
     def record(image, existed):
-        directory = node.private / 'maintenance' / 'image-acquisitions' / operation_id
+        base = node.private / 'maintenance' / 'image-acquisitions'
+        role = image['role']
+        if role not in active:
+            pending = _pending_image_acquisition(base, scope, image) if image.get('image_id') is None else None
+            active[role] = pending or (default_operation_id, existed)
+        operation_id, initial_existed = active[role]
+        # 上次导入超时后镜像可能已经落盘，保留首次写入前的回收依据。
+        effective_existed = False if initial_existed is False else existed
+        directory = base / operation_id
         private_directory(directory)
-        atomic_json(directory / (image['role'] + '.json'), {**scope, 'existed': existed, 'image': image})
+        atomic_json(directory / (role + '.json'), {'operation_id': operation_id, **scope,
+            'existed': effective_existed, 'image': image})
 
     return record
 
@@ -284,11 +333,22 @@ class NodeDeployment:
         # 导入解包可能超过日常控制请求期限，使用独立客户端。
         transfer = DockerClient(base_url='unix://' + str(node.docker_socket()), version='auto', timeout=600)
         try:
+            pid = node.tunnel_pid('docker')
+
+            def reconnect() -> DockerClient:
+                nonlocal transfer, pid
+                transfer.close()
+                node.invalidate_tunnel('docker', pid=pid)
+                path = node.docker_socket()
+                pid = node.tunnel_pid('docker')
+                transfer = DockerClient(base_url='unix://' + str(path), version='auto', timeout=600)
+                return transfer
+
             options = {'record': record, 'signed': (selection or {}).get('control')} if record is not None else {}
-            control = self._ensure_image(transfer, self.control_image, 'control', self.release, **options)
+            control = self._ensure_image(transfer, self.control_image, 'control', self.release, reconnect=reconnect, **options)
             if record is not None:
                 options['signed'] = (selection or {}).get('account')
-            account = self._ensure_image(transfer, self.account_image, 'account', account_release, **options)
+            account = self._ensure_image(transfer, self.account_image, 'account', account_release, reconnect=reconnect, **options)
             return account_release, control, account
         finally:
             transfer.close()
@@ -405,10 +465,11 @@ class NodeDeployment:
             'account_image_id': remote.images.get(self.account_image).attrs['Id']}
 
     def _ensure_image(self, remote: DockerClient, reference: str, role: str, release: str, *,
-                      record=None, signed: dict | None = None) -> Image:
+                      record=None, signed: dict | None = None, reconnect=None) -> Image:
         """补齐并核验节点目标镜像。
         @param remote 节点 Docker。@param reference 固定镜像。@param role 角色。@param release 批次。
-        @param record 持久写入证据。@param signed 已核对的签名组件。@return 可用于安装的远端镜像。
+        @param record 持久写入证据。@param signed 已核对的签名组件。
+        @param reconnect 重建节点 Docker 通道的回调。@return 可用于安装的远端镜像。
         """
         local = self.service.local_client
         component = '控制' if role == 'control' else '账号'
@@ -474,8 +535,20 @@ class NodeDeployment:
                     for progress in _load_image(remote, source, platform):
                         if progress.get('error') or progress.get('errorDetail'):
                             raise NodeImagePreparationError(f'节点{component}镜像导入失败')
-            except (DockerException, RequestException) as error:
-                raise NodeImagePreparationError(f'节点{component}镜像传输或导入失败') from error
+            except (NodeImagePreparationError, DockerException, RequestException) as error:
+                logger.warning('节点镜像传输或导入失败 component=%s role=%s has_pinned=%s error_type=%s cause_type=%s',
+                    component, role, bool(pinned), type(error).__name__, type(error.__cause__).__name__ if error.__cause__ else None)
+                if not pinned:
+                    if isinstance(error, NodeImagePreparationError):
+                        raise
+                    raise NodeImagePreparationError(f'节点{component}镜像传输或导入失败') from error
+                if reconnect is not None:
+                    try:
+                        remote = reconnect()
+                    except (DockerException, RequestException, ValueError, OSError) as error:
+                        raise NodeImagePreparationError(f'节点{component}镜像传输失败，重建通道后无法按摘要补齐') from error
+                return observed(self._pull_on_node(remote, reference, pinned, original, expected, component,
+                    failure_message=f'节点{component}镜像传输失败，节点按摘要补齐也失败'))
             try:
                 image = _inspect_image(remote, reference)
             except (DockerException, RequestException) as error:
@@ -521,8 +594,11 @@ class NodeDeployment:
             return None
 
     def _pull_on_node(self, remote: DockerClient, reference: str, pinned: str, original: Image,
-                      expected: dict, component: str) -> Image:
-        """补齐节点镜像。:param remote: 节点Docker宿主。:param reference: 冻结标签。:param pinned: 冻结仓库摘要。:param original: 中央镜像。:param expected: 发布标签。:param component: 组件名称。:return: 已验证节点镜像。"""
+                      expected: dict, component: str, *, failure_message: str | None = None) -> Image:
+        """补齐节点镜像。:param remote: 节点Docker宿主。:param reference: 冻结标签。:param pinned: 冻结仓库摘要。
+        :param original: 中央镜像。:param expected: 发布标签。:param component: 组件名称。
+        :param failure_message: 传输后补齐失败的公开消息。:return: 已验证节点镜像。
+        """
         try:
             _pull_pinned_image(remote, pinned, _image_platform(original.attrs), anonymous=True)
             pulled = _inspect_image(remote, pinned)
@@ -541,7 +617,7 @@ class NodeDeployment:
                     raise NodeImagePreparationError(f'节点{component}镜像无法绑定目标标签')
             image = _inspect_image(remote, reference)
         except (DockerException, RequestException) as error:
-            raise NodeImagePreparationError(f'中央{component}镜像无法导出，节点按摘要补齐失败') from error
+            raise NodeImagePreparationError(failure_message or f'中央{component}镜像无法导出，节点按摘要补齐失败') from error
         if (image.id != pulled.id or not _has_image_content(image.attrs)
                 or not _matches_image_configuration(image, original, expected)):
             raise NodeImagePreparationError(f'节点{component}镜像补齐后内容或归属发生变化')
