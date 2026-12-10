@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import secrets
 import threading
@@ -11,9 +12,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from ssl import SSLContext
+from subprocess import SubprocessError
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
-from httpx import AsyncClient, AsyncHTTPTransport, RequestError, Timeout, create_ssl_context
+from httpx import AsyncClient, AsyncHTTPTransport, ConnectError, RequestError, Timeout, create_ssl_context
 from starlette.responses import StreamingResponse
 
 from cluster_store import ClusterStore
@@ -85,11 +88,13 @@ class NodeTransports:
     """登记和核对私有传输，活动计数覆盖实际响应流。
 
     :param store: 中央节点与账号归属存储。
+    :param connection: 可选的 SSH 节点连接查找回调。
     """
 
-    def __init__(self, store: ClusterStore) -> None:
-        """初始化仅含私有元数据的登记。:param store: 中央存储。:return: None。"""
+    def __init__(self, store: ClusterStore, *, connection: Callable[[int], Any] | None = None) -> None:
+        """初始化传输登记。:param store: 中央存储。:param connection: 节点连接查找回调。:return: None。"""
         self.store, self.lock = store, threading.RLock()
+        self.connection = connection
         self.entries: dict[tuple[str, str, int], NodeTransport] = {}
         self.active: dict[int, int] = {}
         self.account_active: dict[tuple[bool, int], int] = {}
@@ -151,14 +156,25 @@ class NodeTransports:
         return entry
 
     def existing_cc(self, node_key: str, environment_id: str, revision: int, generation: int, gateway_id: int) -> NodeTransport | None:
-        """只取当前受信 CC 绑定。@param gateway_id 固定网关账号。@return 已登记 sender 或空。"""
+        """查找当前受信 CC 绑定，启用 SSH 检查时要求隧道存活。
+
+        :param node_key: 节点身份。
+        :param environment_id: 固定环境身份。
+        :param revision: 分配版本。
+        :param generation: 环境代次。
+        :param gateway_id: 固定网关账号。
+        :return: 已登记 sender 或 None。
+        """
         with self.store.lock:
             with self.lock:
                 entry = self.entries.get((node_key, environment_id, revision))
             if (entry is None or entry.agy or entry.gateway_account_id != gateway_id
                     or entry.generation != generation or not entry.release_id):
                 return None
-            return self.authorize(node_key, environment_id, revision, 'Bearer ' + entry.secret, path='internal/status')
+            entry = self.authorize(node_key, environment_id, revision, 'Bearer ' + entry.secret, path='internal/status')
+        if self.connection is not None and not self.connection(entry.node_id).tunnel_alive(entry.environment_id):
+            return None
+        return entry
 
     def acquire(self, node_key: str, environment_id: str, revision: int, authorization: str, *,
                 path: str = '', cancel: Callable[[], None] | None = None) -> NodeTransport:
@@ -333,8 +349,35 @@ def node_transport_router(registry) -> APIRouter:
                 if message['type'] == 'http.disconnect':
                     return
 
+        connection = transports.connection
+
+        def ensure_tunnel_pid(connection: Callable[[int], Any]) -> int | None:
+            node = connection(entry.node_id)
+            if not node.tunnel_alive(entry.environment_id) and node.ensure_tunnel(entry.environment_id) is None:
+                return None
+            return node.tunnel_pid(entry.environment_id)
+
+        async def invalidate_tunnel(**kwargs: int | None) -> None:
+            if connection is None:
+                return
+            try:
+                await asyncio.to_thread(
+                    lambda: connection(entry.node_id).invalidate_tunnel(entry.environment_id, **kwargs))
+            except (ValueError, OSError, SubprocessError):
+                # 清理失败时保留本次转发的原始结果。
+                pass
+
         sending = watcher = None
+        tunnel_pid = None
         try:
+            if connection is not None:
+                try:
+                    tunnel_pid = await asyncio.to_thread(ensure_tunnel_pid, connection)
+                except (ValueError, OSError):
+                    tunnel_pid = None
+                if tunnel_pid is None:
+                    raise HTTPException(502, '节点传输通道不可用，请重试',
+                        headers={'x-v3-transport-error': 'before-send'})
             # 通过校验后再初始化证书上下文。每条流的连接仍随自己的响应释放。
             if ssl_context is None:
                 ssl_context = create_ssl_context()
@@ -351,8 +394,9 @@ def node_transport_router(registry) -> APIRouter:
                 await asyncio.gather(sending, return_exceptions=True)
                 raise HTTPException(499, '调用方已断开')
             upstream = sending.result()
-        except RequestError:
+        except RequestError as error:
             await cleanup()
+            await invalidate_tunnel(pid=tunnel_pid if isinstance(error, ConnectError) else None)
             raise HTTPException(502, '节点传输中断，提交结果需要核对',
                 headers={'x-v3-transport-error': 'submitted'}) from None
         except BaseException:
@@ -370,6 +414,11 @@ def node_transport_router(registry) -> APIRouter:
             try:
                 async for chunk in upstream.aiter_raw():
                     yield chunk
+            except RequestError as error:
+                logging.getLogger(__name__).warning(
+                    '节点传输响应流中断 node_key=%s environment_id=%s path=%s error_type=%s',
+                    node_key, environment_id, path, type(error).__name__)
+                await invalidate_tunnel()
             finally:
                 await cleanup()
 

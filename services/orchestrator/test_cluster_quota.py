@@ -6,10 +6,12 @@ import json
 import os
 import threading
 import unittest
+from fcntl import LOCK_EX, flock
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import main
+from account_runtime import RuntimeBusy
 from cluster_quota import (ApiQuotaRead, ApiQuotaScope, NodeTerminalQuota, RemoteApiQuota,
     RemoteTerminalQuota, TerminalQuotaRead, TerminalQuotaState, quota_scope_path, read_api_quota, register_api_quota_cursor)
 from cluster_store import ClusterStore
@@ -223,6 +225,40 @@ class RemoteApiQuotaTests(unittest.TestCase):
         self.central.guard.consume(self.account)
         self.assertEqual(20, self.central.guard.snapshot(self.account)['windows']['five_hour']['utilization'])
         self.assertEqual(['api-quota-read'] * 2, self.calls)
+
+    def test_api_read_lock_contention_refuses_admission_until_next_pull(self) -> None:
+        """环境维护占锁时暂缓额度读取，保留原游标和快照，释放后继续消费。:return: None。"""
+        self.path.write_bytes(self.event())
+        self.central.guard.consume(self.account)
+        metadata = next((self.central.base / 'cluster-quota').glob('*/api.json'))
+        saved = metadata.read_bytes()
+        event = json.loads(self.event(used=0.6))
+        event['ts'] = 1001.0
+        with self.path.open('a') as target:
+            target.write(json.dumps(event) + '\n')
+        self.fixture.clock.return_value = 1001.0
+
+        lock_path = self.node.fixture.root / 'node-locks' / (self.scope.environment_id + '.lock')
+        cursor_query = "SELECT * FROM quota_observation_cursors WHERE account_id=1 AND source LIKE 'api:%'"
+        connection = main.get_db()
+        try:
+            cursor = connection.execute(cursor_query).fetchone()
+            snapshot = self.central.guard.snapshot(self.account)
+            self.assertEqual(20, snapshot['windows']['five_hour']['utilization'])
+            with lock_path.open('r+b') as lock:
+                flock(lock, LOCK_EX)
+                self.assertEqual({'scope': self.scope.model_dump(), 'busy': True},
+                    read_api_quota(self.node.executor, ApiQuotaRead(scope=self.scope, offset=0)))
+                with self.assertRaisesRegex(RuntimeBusy, '节点环境正在维护，API额度证据等待核对'):
+                    self.central.guard.admit(self.account, 'run:synthetic:lock')
+                self.assertEqual(saved, metadata.read_bytes())
+                self.assertEqual(cursor, connection.execute(cursor_query).fetchone())
+                self.assertEqual(snapshot, self.central.guard.snapshot(self.account))
+            self.central.guard.consume(self.account)
+            self.assertEqual(60, self.central.guard.snapshot(self.account)['windows']['five_hour']['utilization'])
+            self.assertEqual(self.path.stat().st_size, connection.execute(cursor_query).fetchone()['byte_offset'])
+        finally:
+            connection.close()
 
     def test_local_cursor_handoff_and_return_consume_current_location(self) -> None:
         """已有本机游标迁出并回迁后，实际消费当前文件而保留账号额度。:return: None。"""

@@ -652,6 +652,49 @@ print(json.dumps(result))
         """
         return self._forward('node-pty', self.config.data_root + '/node-agent/control.sock')
 
+    def tunnel_alive(self, name: str) -> bool:
+        """检查隧道进程和本地套接字。:param name: 隧道名称。:return: 两者均在时为 True。"""
+        with self.lock:
+            current = self.processes.get(name)
+            return current is not None and current.poll() is None and (self.sockets / (name + '.sock')).exists()
+
+    def tunnel_pid(self, name: str) -> int | None:
+        """读取存活隧道的进程号。:param name: 隧道名称。:return: 存活进程号或 None。"""
+        with self.lock:
+            return self.processes[name].pid if self.tunnel_alive(name) else None
+
+    def ensure_tunnel(self, name: str) -> Path | None:
+        """按原登记目标恢复隧道。:param name: 隧道名称。:return: 本地套接字或 None。"""
+        with self.lock:
+            if self.tunnel_alive(name):
+                return self.sockets / (name + '.sock')
+            target = self.targets.get(name)
+            if target is None:
+                return None
+            try:
+                return self._forward(name, target)
+            except (ValueError, OSError):
+                # 建连失败后的进程清理会移除登记，保留原目标供下一次请求恢复。
+                self.targets[name] = target
+                raise
+
+    def invalidate_tunnel(self, name: str, *, pid: int | None = None) -> None:
+        """清理已退出或连接失败的原隧道，保留重建目标。
+
+        :param name: 隧道名称。
+        :param pid: 本次连接失败时使用的隧道进程号。
+        :return: None。
+        """
+        with self.lock:
+            current = self.processes.get(name)
+            if current is None or current.poll() is not None or (pid is not None and current.pid == pid):
+                target = self.targets.get(name)
+                try:
+                    self._stop(name)
+                finally:
+                    if target is not None:
+                        self.targets[name] = target
+
     def _forward(self, name: str, target: str) -> Path:
         with self.lock:
             descriptor = directory_fd(self.sockets, create=True)
@@ -665,7 +708,7 @@ print(json.dumps(result))
             current = self.processes.get(name)
             if current and current.poll() is None and path.exists() and self.targets.get(name) == target:
                 return path
-            if current and current.poll() is None:
+            if current is not None:
                 self._stop(name)
             if path.exists() or path.is_symlink():
                 metadata = path.lstat()

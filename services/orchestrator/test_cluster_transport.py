@@ -1,4 +1,4 @@
-"""以真实 HTTP 和 Unix socket 验证节点转接的流、取消及权限边界。"""
+"""以回环 HTTP 和进程内 ASGI 验证节点转接的流、取消及权限边界。"""
 from __future__ import annotations
 
 import asyncio
@@ -18,13 +18,17 @@ from base64 import b64encode
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from fastapi import FastAPI, Request
-from httpx import AsyncClient, ConnectError, RemoteProtocolError, create_ssl_context
+from httpx import (ASGITransport, AsyncByteStream, AsyncClient, ByteStream, ConnectError, MockTransport,
+                   RemoteProtocolError, create_ssl_context)
+from httpx import Response as SenderResponse
 from starlette.responses import Response, StreamingResponse
 from uvicorn import Config, Server
 
+from cluster_service import ClusterService
 from cluster_store import ClusterStore
 from cluster_transport import NodeTransport, NodeTransports, node_transport_router
 from database_migrations import apply_migrations
@@ -38,11 +42,11 @@ async def _chunked(payload: bytes):
     yield payload
 
 
-class ClusterTransportTests(unittest.IsolatedAsyncioTestCase):
-    """使用独立数据库和真实流式服务器核对转发结果。"""
+class _ClusterTransportFixture(unittest.IsolatedAsyncioTestCase):
+    """共用真实回环与进程内回归的中央数据库和转发路由。"""
 
-    async def asyncSetUp(self) -> None:
-        """建立账号、绑定及两端回环服务。:return: None。"""
+    def setUp(self) -> None:
+        """建立隔离账号、节点归属及转发应用。:return: None。"""
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -70,6 +74,28 @@ class ClusterTransportTests(unittest.IsolatedAsyncioTestCase):
         self.environment_patch = patch.dict(os.environ, {'V3_DEPLOYMENT_ID': 'synthetic'})
         self.environment_patch.start()
         self.addCleanup(self.environment_patch.stop)
+        self.app = FastAPI()
+        self.app.include_router(node_transport_router(lambda: self.registry))
+        key = hashlib.sha256(b'synthetic').hexdigest()[:12]
+        self.path = f'/cluster-transports/v2/{key}/{"a" * 32}/{"e" * 32}/1/internal/send'
+
+    def database(self):
+        """打开隔离 SQLite。:return: 待关闭的连接。"""
+        connection = sqlite3.connect(self.database_path)
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    def headers(self) -> dict:
+        """生成仅在测试中使用的合成私有认证。:return: 请求头。"""
+        return {'authorization': 'Bearer ' + self.secret, 'x-v3-relay-token': 'central-private-token',
+            'connection': 'keep-alive, x-private-hop', 'x-private-hop': 'hidden'}
+
+
+class ClusterTransportTests(_ClusterTransportFixture):
+    """使用独立数据库和真实流式服务器核对转发结果。"""
+
+    async def asyncSetUp(self) -> None:
+        """启动发送器和中央转接两端回环服务。:return: None。"""
         self.requests = []
         self.stream_closed = asyncio.Event()
         self.compressed = gzip.compress('节点原始响应'.encode())
@@ -90,8 +116,6 @@ class ClusterTransportTests(unittest.IsolatedAsyncioTestCase):
             return Response(self.compressed, status_code=201, headers={'content-encoding': 'gzip',
                 'content-type': 'application/json', 'connection': 'close, x-node-private', 'x-node-private': 'hidden'})
 
-        app = FastAPI()
-        app.include_router(node_transport_router(lambda: self.registry))
         self.servers = []
         unix = socket.socket(socket.AF_UNIX)
         unix.bind(str(self.socket_path))
@@ -101,16 +125,8 @@ class ClusterTransportTests(unittest.IsolatedAsyncioTestCase):
         listener.bind(('127.0.0.1', 0))
         self.addCleanup(listener.close)
         self.base = f'http://127.0.0.1:{listener.getsockname()[1]}'
-        await self.start_server(app, listener)
-        key = hashlib.sha256(b'synthetic').hexdigest()[:12]
-        self.path = f'/cluster-transports/v2/{key}/{"a" * 32}/{"e" * 32}/1/internal/send'
+        await self.start_server(self.app, listener)
         self.client = AsyncClient(base_url=self.base, trust_env=False, timeout=5)
-
-    def database(self):
-        """打开隔离 SQLite。:return: 待关闭的连接。"""
-        connection = sqlite3.connect(self.database_path)
-        connection.row_factory = sqlite3.Row
-        return connection
 
     async def start_server(self, app, listener) -> None:
         """启动真实 ASGI HTTP 服务。:param app: 应用。:param listener: 监听套接字。:return: None。"""
@@ -134,11 +150,6 @@ class ClusterTransportTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(task, timeout=5)
         self.assertEqual({}, self.registry.active)
         self.assertEqual({}, self.gate.active)
-
-    def headers(self) -> dict:
-        """生成仅在测试中使用的合成私有认证。:return: 请求头。"""
-        return {'authorization': 'Bearer ' + self.secret, 'x-v3-relay-token': 'central-private-token',
-            'connection': 'keep-alive, x-private-hop', 'x-private-hop': 'hidden'}
 
     async def test_raw_compressed_response_and_input_survive_relay(self) -> None:
         """压缩响应、请求原字节和sender认证保持一致，中央秘密在转接处移除。:return: None。"""
@@ -427,3 +438,129 @@ class ClusterTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(201, response.status_code)
         self.assertEqual('节点原始响应', response.text)
         self.assertEqual(b'cross-ssh', self.requests[0][2])
+
+
+class ClusterTransportRecoveryTests(_ClusterTransportFixture):
+    """通过进程内 ASGI 注入隧道故障，保留真实的归属和活动门禁。"""
+
+    async def asyncSetUp(self) -> None:
+        """接入合成节点和已启用的更新门禁。:return: None。"""
+        self.client = AsyncClient(transport=ASGITransport(app=self.app), base_url='http://orchestrator')
+        self.addAsyncCleanup(self.client.aclose)
+        self.node = Mock(spec=ssh_fixture.SshNode)
+        self.node.tunnel_alive.return_value = True
+        self.node.tunnel_pid.return_value = 123
+        self.registry.connection = Mock(return_value=self.node)
+        self.entry = replace(self.entry, gateway_account_id=17, release_id='synthetic')
+        self.registry.register(self.entry)
+        self.gate.directory = self.root
+        atomic_json(self.root / 'admission.json', {'schema_version': 1, 'deployment': 'synthetic',
+            'operation_id': None, 'epoch': str(uuid.uuid4()), 'phase': 'idle', 'target_release': None,
+            'revision': str(uuid.uuid4()), 'created_at': time.time()})
+
+    async def test_dead_tunnel_is_rebuilt_before_forwarding(self) -> None:
+        """读绑定时识别死隧道并在第一次实际发送前重建。:return: None。"""
+        self.node.tunnel_alive.return_value = False
+        self.node.ensure_tunnel.return_value = self.socket_path
+        entry = self.entry
+
+        def connection(node_id: int):
+            self.assertEqual(entry.node_id, node_id)
+            self.assertFalse(self.store.lock.locked())
+            return self.node
+
+        self.registry.connection.side_effect = connection
+        self.assertIsNone(self.registry.existing_cc(entry.node_key, entry.environment_id,
+            entry.assignment_revision, entry.generation, entry.gateway_account_id))
+
+        def respond(request):
+            self.node.ensure_tunnel.assert_called_once_with(entry.environment_id)
+            self.node.tunnel_pid.assert_called_once_with(entry.environment_id)
+            self.assertEqual(b'original', request.content)
+            return SenderResponse(201, stream=ByteStream(b'recovered'))
+
+        sender = Mock(side_effect=respond)
+        with patch('cluster_transport.AsyncHTTPTransport', return_value=MockTransport(sender)):
+            response = await self.client.post(self.path, content=b'original', headers=self.headers())
+        self.assertEqual(201, response.status_code)
+        self.assertEqual(b'recovered', response.content)
+        sender.assert_called_once()
+
+    def test_existing_remote_transport_reuses_the_registered_tunnel_target(self) -> None:
+        """已登记的 CC 绑定通过原隧道目标恢复并再次核对归属。:return: None。"""
+        with closing(self.database()) as connection, connection:
+            connection.execute("UPDATE account_environments SET state='ready' WHERE account_id=1")
+        self.node.tunnel_alive.side_effect = [False, True]
+        self.node.ensure_tunnel.return_value = self.socket_path
+        with patch.object(ClusterService, 'connection', return_value=self.node):
+            service = ClusterService(self.store, self.root, None, self.root)
+            service.transports.register(self.entry)
+            binding = service.existing_remote_transport({'id': 1, 'cc2api_account_id': 17},
+                SimpleNamespace(deployment='synthetic', release_id='synthetic'))
+        self.assertEqual(self.entry.environment_id, binding['environment_id'])
+        self.assertEqual(self.entry.generation, binding['generation'])
+        self.node.ensure_tunnel.assert_called_once_with(self.entry.environment_id)
+        self.node.prepare_environment.assert_not_called()
+
+    async def test_failed_tunnel_recovery_releases_admission_before_send(self) -> None:
+        """隧道未恢复时用发送前错误结束请求并归还活动许可。:return: None。"""
+        self.node.tunnel_alive.return_value = False
+        self.node.ensure_tunnel.side_effect = [None, ValueError('合成重建失败'), OSError('合成文件错误')]
+        with patch('cluster_transport.AsyncHTTPTransport') as transport:
+            for _ in range(3):
+                response = await self.client.post(self.path, content=b'original', headers=self.headers())
+                self.assertEqual(502, response.status_code)
+                self.assertEqual('before-send', response.headers['x-v3-transport-error'])
+                self.assertEqual(0, self.registry.account_streams(1))
+                self.assertEqual({}, self.gate.active)
+        transport.assert_not_called()
+
+    async def test_connect_error_invalidates_attempted_pid_without_retry(self) -> None:
+        """发送失败保留已提交语义，下一次请求按原目标恢复。:return: None。"""
+        def mark_dead(name: str, *, pid: int | None = None) -> None:
+            self.node.tunnel_alive.return_value = False
+
+        self.node.invalidate_tunnel.side_effect = mark_dead
+        self.node.ensure_tunnel.return_value = self.socket_path
+        sender = Mock(side_effect=[ConnectError('合成连接失败'), SenderResponse(201, stream=ByteStream(b'recovered'))])
+        with patch('cluster_transport.AsyncHTTPTransport', return_value=MockTransport(sender)):
+            failed = await self.client.post(self.path, content=b'original', headers=self.headers())
+            self.assertEqual(502, failed.status_code)
+            self.assertEqual('submitted', failed.headers['x-v3-transport-error'])
+            sender.assert_called_once()
+            self.node.invalidate_tunnel.assert_called_once_with(self.entry.environment_id, pid=123)
+            self.node.ensure_tunnel.assert_not_called()
+            recovered = await self.client.post(self.path, content=b'next', headers=self.headers())
+        self.assertEqual(201, recovered.status_code)
+        self.assertEqual(b'recovered', recovered.content)
+        self.assertEqual(2, sender.call_count)
+        self.node.ensure_tunnel.assert_called_once_with(self.entry.environment_id)
+
+    async def test_response_stream_disconnect_finishes_and_releases_admission(self) -> None:
+        """响应发送一帧后中断时记录脱敏告警并正常结束 ASGI 流。:return: None。"""
+        registry, gate, secret = self.registry, self.gate, self.secret
+        active = []
+
+        class InterruptedStream(AsyncByteStream):
+            """在第一帧之后模拟上游断连。"""
+
+            async def __aiter__(self):
+                """先交付首帧，再报告协议中断。:return: 响应字节流。"""
+                yield b'data: synthetic\n\n'
+                active.append((registry.account_streams(1), len(gate.active)))
+                raise RemoteProtocolError(secret)
+
+        upstream = SenderResponse(200, stream=InterruptedStream())
+        with patch('cluster_transport.AsyncHTTPTransport', return_value=MockTransport(lambda _: upstream)), \
+                self.assertLogs('cluster_transport', level='WARNING') as logs:
+            response = await self.client.post(self.path, content=b'original', headers=self.headers())
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(b'data: synthetic\n\n', response.content)
+        self.assertEqual([(1, 1)], active)
+        self.assertEqual([f'节点传输响应流中断 node_key={self.entry.node_key} '
+            f'environment_id={self.entry.environment_id} path=internal/send error_type=RemoteProtocolError'],
+            [record.getMessage() for record in logs.records])
+        self.node.invalidate_tunnel.assert_called_once_with(self.entry.environment_id)
+        self.assertTrue(upstream.is_closed)
+        self.assertEqual(0, self.registry.account_streams(1))
+        self.assertEqual({}, self.gate.active)

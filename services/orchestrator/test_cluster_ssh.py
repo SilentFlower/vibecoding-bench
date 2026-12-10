@@ -13,6 +13,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from docker import DockerClient
 
@@ -156,6 +157,49 @@ LogLevel QUIET
         self.node.close()
         self.assertIsNotNone(process.poll())
         self.assertFalse(local.exists())
+
+    def test_exited_tunnel_recovers_and_invalidation_respects_pid(self) -> None:
+        """残留套接字可以重建，旧请求的清理仅作用于匹配的进程。:return: None。"""
+        name = 'e' * 32
+        remote = self.root / 'remote.sock'
+        server = socketserver.ThreadingUnixStreamServer(str(remote), _Echo)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        local = self.node._forward(name, str(remote))
+        original = self.node.processes[name]
+        original.kill()
+        original.wait(timeout=5)
+        self.assertTrue(local.exists())
+        self.assertFalse(self.node.tunnel_alive(name))
+        self.assertIsNone(self.node.tunnel_pid(name))
+
+        with patch.object(self.node, '_stop', wraps=self.node._stop) as stop:
+            self.assertEqual(local, self.node.ensure_tunnel(name))
+        stop.assert_called_once_with(name)
+        replacement = self.node.tunnel_pid(name)
+        self.assertIsNotNone(replacement)
+        self.assertNotEqual(original.pid, replacement)
+        self.node.invalidate_tunnel(name, pid=original.pid)
+        self.assertEqual(replacement, self.node.tunnel_pid(name))
+        with socket.socket(socket.AF_UNIX) as stream:
+            stream.settimeout(5)
+            stream.connect(str(local))
+            payload = b'recovered'
+            stream.sendall(payload)
+            with stream.makefile('rb') as reader:
+                self.assertEqual(payload, reader.read(len(payload)))
+
+        self.node.invalidate_tunnel(name, pid=replacement)
+        self.assertFalse(local.exists())
+        self.assertIsNone(self.node.tunnel_pid(name))
+        self.assertEqual(str(remote), self.node.targets[name])
+        with patch.object(self.node, '_arguments', return_value=[sys.executable, '-c', 'raise SystemExit(1)']):
+            with self.assertRaisesRegex(ValueError, 'SSH 隧道建立失败'):
+                self.node.ensure_tunnel(name)
+        self.assertEqual(local, self.node.ensure_tunnel(name))
+        self.assertTrue(self.node.tunnel_alive(name))
 
     def test_real_docker_sdk_reads_remote_api_through_ssh(self) -> None:
         """真实 Docker SDK 经 SSH 隧道协商版本并读取独立模拟守护进程。:return: None。"""

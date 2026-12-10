@@ -123,7 +123,7 @@ class ClusterService:
         self.removal_workers: dict[int, threading.Thread] = {}
         self.closing = False
         self.synchronization = None
-        self.transports = NodeTransports(store)
+        self.transports = NodeTransports(store, connection=self.connection)
         # 线程索引只属于原进程；目标和维护日志保留，后台接入运行时后继续核对。
         for row in self.store.list():
             if not row.get('removal') and (row.get('preparation') or {}).get('state') == 'preparing':
@@ -645,40 +645,44 @@ class ClusterService:
             connection.close()
         if row is None:
             return None
-        entry = self.transports.existing_cc(assignment['node_key'], row['environment_id'],
-            assignment['revision'], row['generation'], account['cc2api_account_id'])
-        if not entry:
-            # 中央重启只丢失中继登记；从原节点读取当前运行绑定并重建同一条隧道。
-            request = NodeTransportInspection(node_key=assignment['node_key'], account_id=account['id'],
-                environment_id=row['environment_id'], assignment_revision=assignment['revision'],
-                version='2.1.293', transport_gateway_account=account['cc2api_account_id'])
+        scope = (assignment['node_key'], row['environment_id'], assignment['revision'],
+            row['generation'], account['cc2api_account_id'])
+        entry = self.transports.existing_cc(*scope)
+        if entry is None:
             node = self.connection(assignment['node_id'])
-            peer = node.prepare_environment(node_container_name(runtime.deployment, assignment['node_key']),
-                request.model_dump(exclude_none=True), inspect=True)
-            if (peer.get('protocol') != 1 or peer.get('node_key') != assignment['node_key']
-                    or peer.get('assignment_revision') != assignment['revision']):
-                raise ValueError('远程节点只读绑定回执归属不一致')
-            binding = peer.get('binding')
-            if binding is None:
-                return None
-            if (binding.get('account_id') != account['cc2api_account_id']
-                    or binding.get('environment_id') != row['environment_id'] or binding.get('generation') != row['generation']
-                    or not isinstance(binding.get('release_id'), str) or not binding['release_id']
-                    or (not allow_previous_release and binding['release_id'] != configured_release(runtime))
-                    or not isinstance(binding.get('secret'), str) or not 32 <= len(binding['secret']) <= 256):
-                raise ValueError('远程运行绑定没有通过原账号和代次核验')
-            socket = node.sender_socket(row['environment_id'], str(ipaddress.ip_address(peer['sender_address'])))
-            with self.store.lock:
-                if self.store.assignment(account['id']) != assignment:
-                    raise ValueError('远程中继恢复期间原节点分配已变化')
-                self.transports.register(NodeTransport(assignment['node_id'], assignment['node_key'], account['id'],
-                    row['environment_id'], assignment['revision'], row['generation'], socket, binding['secret'],
-                    gateway_account_id=binding['account_id'], release_id=binding['release_id']))
-            # 读取会自己进入归属锁并复核分配，避免中央重启后的第一次恢复重入数据库写锁。
-            entry = self.transports.existing_cc(assignment['node_key'], row['environment_id'],
-                assignment['revision'], row['generation'], account['cc2api_account_id'])
-            if not entry:
-                return None
+            # 仅在传输登记启用 SSH 存活检查时尝试按原目标热重建，兼容无连接桩测试。
+            if self.transports.connection is not None and node.ensure_tunnel(row['environment_id']) is not None:
+                entry = self.transports.existing_cc(*scope)
+            if entry is None:
+                # 中央重启只丢失中继登记；从原节点读取当前运行绑定并重建同一条隧道。
+                request = NodeTransportInspection(node_key=assignment['node_key'], account_id=account['id'],
+                    environment_id=row['environment_id'], assignment_revision=assignment['revision'],
+                    version='2.1.293', transport_gateway_account=account['cc2api_account_id'])
+                peer = node.prepare_environment(node_container_name(runtime.deployment, assignment['node_key']),
+                    request.model_dump(exclude_none=True), inspect=True)
+                if (peer.get('protocol') != 1 or peer.get('node_key') != assignment['node_key']
+                        or peer.get('assignment_revision') != assignment['revision']):
+                    raise ValueError('远程节点只读绑定回执归属不一致')
+                binding = peer.get('binding')
+                if binding is None:
+                    return None
+                if (binding.get('account_id') != account['cc2api_account_id']
+                        or binding.get('environment_id') != row['environment_id'] or binding.get('generation') != row['generation']
+                        or not isinstance(binding.get('release_id'), str) or not binding['release_id']
+                        or (not allow_previous_release and binding['release_id'] != configured_release(runtime))
+                        or not isinstance(binding.get('secret'), str) or not 32 <= len(binding['secret']) <= 256):
+                    raise ValueError('远程运行绑定没有通过原账号和代次核验')
+                socket = node.sender_socket(row['environment_id'], str(ipaddress.ip_address(peer['sender_address'])))
+                with self.store.lock:
+                    if self.store.assignment(account['id']) != assignment:
+                        raise ValueError('远程中继恢复期间原节点分配已变化')
+                    self.transports.register(NodeTransport(assignment['node_id'], assignment['node_key'], account['id'],
+                        row['environment_id'], assignment['revision'], row['generation'], socket, binding['secret'],
+                        gateway_account_id=binding['account_id'], release_id=binding['release_id']))
+                # 读取会自己进入归属锁并复核分配，避免中央重启后的第一次恢复重入数据库写锁。
+                entry = self.transports.existing_cc(*scope)
+                if entry is None:
+                    return None
         if not allow_previous_release and entry.release_id != configured_release(runtime):
             raise ValueError('远程运行绑定仍在原发行')
         return {'account_id': entry.gateway_account_id, 'environment_id': entry.environment_id,

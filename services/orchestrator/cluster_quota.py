@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, model_v
 
 from cluster_execution_grants import ExecutionScope
 from cluster_deployment import node_container_name
-from account_runtime import _read_json
+from account_runtime import RuntimeBusy, _read_json
 from runtime_files import atomic_json, directory_fd, private_directory
 from system_update_contract import safe_read, strict_json
 
@@ -106,25 +106,28 @@ class ApiQuotaChunk(QuotaFileChunk):
 
 
 def read_api_quota(executor, request: ApiQuotaRead) -> dict:
-    """核对原归属后只读发送器固定证据。:param executor: 当前安装节点。:param request: 有界查询。:return: 原范围与片段。"""
+    """核对原归属后只读发送器固定证据。:param executor: 当前安装节点。:param request: 有界查询。:return: 原范围与片段，锁占用时返回原范围与忙碌状态。"""
     scope = request.scope
     if scope.node_key != executor.node_key:
         raise ValueError('API额度证据属于其他节点')
-    with executor._locked(read_only=True, environment_id=scope.environment_id):
-        root = executor.data / 'environments' / scope.environment_id
-        expected = {'protocol': 1, 'node_key': scope.node_key, 'account_id': scope.account_id,
-            'environment_id': scope.environment_id, 'revision': scope.assignment_revision, 'phase': 'ready'}
-        if _read_json(root / 'runtime/node-assignment.json') != expected:
-            raise ValueError('API额度证据的分配版本已变化')
-        connection = executor.database()
-        try:
-            row = connection.execute('SELECT generation FROM account_environments WHERE environment_id=? AND account_id=?',
-                (scope.environment_id, scope.account_id)).fetchone()
-        finally:
-            connection.close()
-        if row is None or row['generation'] != scope.generation:
-            raise ValueError('API额度证据的实际环境代次已变化')
-        return {'scope': scope.model_dump(), **_read_quota_file(root / 'flows/api/observations.jsonl', request.offset)}
+    try:
+        with executor._locked(read_only=True, environment_id=scope.environment_id):
+            root = executor.data / 'environments' / scope.environment_id
+            expected = {'protocol': 1, 'node_key': scope.node_key, 'account_id': scope.account_id,
+                'environment_id': scope.environment_id, 'revision': scope.assignment_revision, 'phase': 'ready'}
+            if _read_json(root / 'runtime/node-assignment.json') != expected:
+                raise ValueError('API额度证据的分配版本已变化')
+            connection = executor.database()
+            try:
+                row = connection.execute('SELECT generation FROM account_environments WHERE environment_id=? AND account_id=?',
+                    (scope.environment_id, scope.account_id)).fetchone()
+            finally:
+                connection.close()
+            if row is None or row['generation'] != scope.generation:
+                raise ValueError('API额度证据的实际环境代次已变化')
+            return {'scope': scope.model_dump(), **_read_quota_file(root / 'flows/api/observations.jsonl', request.offset)}
+    except BlockingIOError:
+        return {'scope': scope.model_dump(), 'busy': True}
 
 
 def register_api_quota_cursor(connection, data: Path, account_id: int, identity: str,
@@ -211,7 +214,12 @@ class RemoteApiQuota:
                 ApiQuotaRead(scope=scope, offset=offset).model_dump(), 'api-quota-read')
             if response.get('node_key') != scope.node_key:
                 raise ValueError('API额度片段属于其他节点')
-            chunk = ApiQuotaChunk.model_validate(response.get('quota'))
+            quota = response.get('quota')
+            if (isinstance(quota, dict) and quota.get('busy') is True
+                    and ApiQuotaScope.model_validate(quota.get('scope')) == scope):
+                # 准入和收尾须等额度证据核对完成，原游标留待下次读取。
+                raise RuntimeBusy('节点环境正在维护，API额度证据等待核对')
+            chunk = ApiQuotaChunk.model_validate(quota)
             if chunk.scope != scope:
                 raise ValueError('API额度片段属于其他环境')
             return chunk.model_dump(exclude={'scope'})
