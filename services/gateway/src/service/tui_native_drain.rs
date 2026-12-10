@@ -759,7 +759,8 @@ impl ReceiptFork {
         self
     }
 
-    /// 消费原发送器的发送前分流证明。@param source_distinct 原进程已缺失或明确执行另一输入。
+    /// 消费原发送器的发送前分流证明。
+    /// @param source_distinct 原进程已缺失、明确执行另一输入，或无在途认领且期望回执已推进。
     /// @return 保留本次独立提交防重的分支凭证。
     pub(super) fn after_source_rejection(mut self, source_distinct: bool) -> Self {
         if source_distinct {
@@ -3133,5 +3134,155 @@ mod tests {
                 retained.is_some()
             );
         }
+    }
+
+    /// 已提交并遗留活跃 !T 占位行时，仅在原发送器证明无在途同认领（如 receipt_mismatch）后放行分叉，
+    /// 未获该证明（如真并发 actor_dead_or_claimed）仍严格返回 409 冲突。@return 无。
+    #[tokio::test]
+    async fn submitted_active_claim_allows_source_distinct_fork_but_blocks_unproved_conflict() {
+        use super::{ReceiptFork, continuation_proof, receipt_fork, recovery_row, result_ids};
+
+        install_default_drivers();
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        migrate(&pool, "sqlite").await.unwrap();
+        sqlx::query(
+            "INSERT INTO accounts(id,name,email,token,device_id,request_backend)
+             VALUES(1,'one','one@test.invalid','fixture','one','tui_v2')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let group = r#"["tool_a"]"#;
+        let active_claim = format!("!{group}");
+        let body = json!({
+            "messages": [
+                {"role": "user", "content": "原问题"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "tool_a", "name": "Read", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tool_a", "content": "完成"}]}
+            ]
+        });
+
+        // 1. 显式会话：已提交认领在流中断后 Drop 保留活跃 !T 占位行。
+        sqlx::query(
+            "INSERT INTO tui_native_turns VALUES('explicit_parent',1,7,'scope','binding',$1,$2)",
+        )
+        .bind(TUI_V2_RECEIPT_VERSION)
+        .bind(group)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let owner = (7, Some("scope"));
+        let original = claim(pool.clone(), 1, owner, &body, "binding".into(), false)
+            .await
+            .unwrap();
+        original.mark_submitted();
+        drop(original);
+
+        let retained: String =
+            sqlx::query_scalar("SELECT tools FROM tui_native_turns WHERE id='explicit_parent'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(retained, active_claim);
+        assert_eq!(
+            recovery_row(&pool, 7, Some("scope"), &body)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "explicit_parent"
+        );
+
+        // 真并发或未获分流证明（source_distinct = false）必须严格命中 409 冲突。
+        let blocked = ReceiptFork::from_history(1, 7, Some("scope"), &[1; 32], &body)
+            .retry_unreadable()
+            .after_source_rejection(false);
+        assert!(matches!(
+            blocked.claim(pool.clone(), 1, "binding", owner).await,
+            Err(AppError::Conflict(_))
+        ));
+
+        // 远端发送器返回 receipt_mismatch（actor.claim is None 且期望回执已推进）后放行分叉。
+        let allowed = ReceiptFork::from_history(1, 7, Some("scope"), &[1; 32], &body)
+            .retry_unreadable()
+            .after_source_rejection(true);
+        let branch = allowed
+            .claim(pool.clone(), 1, "binding", owner)
+            .await
+            .unwrap();
+        assert!(is_turn_live(branch.pool_turn_id()));
+        assert!(!branch.owns_continuation());
+        // 放行分叉后仍严格去重同一 fork 意图的并发提交，且原 !T 行保持完整等待对账。
+        assert!(matches!(
+            allowed.claim(pool.clone(), 1, "binding", owner).await,
+            Err(AppError::Conflict(_))
+        ));
+        let still_active: String =
+            sqlx::query_scalar("SELECT tools FROM tui_native_turns WHERE id='explicit_parent'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(still_active, active_claim);
+        branch.release_rejected_prepare().await.unwrap();
+
+        // 2. 无头会话同样遵循相同边界：未获分流证明拦 409，获证后放行独立分叉。
+        let initial = json!({"messages": [{"role": "user", "content": "原问题"}]});
+        let stateless_owner = (7, None);
+        let mut parent = claim(
+            pool.clone(),
+            1,
+            stateless_owner,
+            &initial,
+            "binding".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        let ids = result_ids(&body).unwrap();
+        let (_, declarations) = continuation_proof(&body, &ids).unwrap();
+        parent.mark_submitted();
+        parent
+            .finish(Some((vec!["tool_a".to_owned()], Some(declarations))))
+            .await
+            .unwrap();
+        let claimed = claim(
+            pool.clone(),
+            1,
+            stateless_owner,
+            &body,
+            "binding".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        claimed.mark_submitted();
+        drop(claimed);
+
+        let stateless_fork = receipt_fork(&pool, 7, None, &body, &[2; 32], true)
+            .await
+            .unwrap()
+            .unwrap()
+            .on_account(1)
+            .retry_unreadable();
+        assert!(matches!(
+            stateless_fork
+                .clone()
+                .after_source_rejection(false)
+                .claim(pool.clone(), 1, "binding", stateless_owner)
+                .await,
+            Err(AppError::Conflict(_))
+        ));
+        let stateless_branch = stateless_fork
+            .after_source_rejection(true)
+            .claim(pool.clone(), 1, "binding", stateless_owner)
+            .await
+            .unwrap();
+        assert!(!stateless_branch.owns_continuation());
+        stateless_branch.release_rejected_prepare().await.unwrap();
     }
 }

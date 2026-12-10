@@ -65,20 +65,39 @@ def _user_prompt_blocks(blocks):
                or (block["type"] == "text" and _user_prompt_text(block.get("text"))) for block in blocks)
 
 
+def _append_reminder_block(blocks, reminder):
+    """将提醒块附到用户内容末尾，并顺移末尾块上的缓存断点以维持前缀缓存。
+    :param blocks: 原用户内容块列表。
+    :param reminder: 已包装的提醒正文。
+    :return: 追加后的新内容块列表；若已存在同一提醒则返回 None。
+    """
+    if any(existing["type"] == "text" and existing.get("text") == reminder for existing in blocks):
+        return None
+    block = {"type": "text", "text": reminder}
+    # 末尾块带 cache_control 时将断点移到提醒块上，避免提醒落到断点之外产生未缓存尾块。
+    if blocks and "cache_control" in blocks[-1]:
+        shifted = {key: value for key, value in blocks[-1].items() if key != "cache_control"}
+        return [*blocks[:-1], shifted, {**block, "cache_control": blocks[-1]["cache_control"]}]
+    return [*blocks, block]
+
+
 def append_subagent_reminder(messages, reminder):
-    """追加到最近有输入的用户消息。@param messages 发送副本。@param reminder 已包装的提醒。@return 模型消息。"""
-    for index in range(len(messages) - 1, -1, -1):
-        row = messages[index]
+    """将子代理提醒锚定到首条真实用户输入，避免多轮对话移动提醒破坏前缀缓存。
+    :param messages: 发送副本。
+    :param reminder: 已包装的提醒。
+    :return: 模型消息列表。
+    """
+    for index, row in enumerate(messages):
         if row["role"] != "user":
             continue
         blocks = _blocks(row)
         if not _user_prompt_blocks(blocks):
             continue
-        block = {"type": "text", "text": reminder}
-        if any(existing["type"] == "text" and existing.get("text") == reminder for existing in blocks):
+        updated = _append_reminder_block(blocks, reminder)
+        if updated is None:
             return messages
         result = list(messages)
-        result[index] = {**row, "content": [*blocks, block]}
+        result[index] = {**row, "content": updated}
         return result
     return messages
 
@@ -692,7 +711,9 @@ class ColdHistory:
                 blocks = [{**b, "name": MCP_PREFIX + b["name"]} if b["type"] == "tool_use" else b for b in blocks]
                 row = {**row, "content": blocks}
             if reminder and row["role"] == "user" and all(b["type"] != "tool_result" for b in blocks):
-                row = {**row, "content": [*blocks, {"type": "text", "text": self._reminder()}]}
+                updated = _append_reminder_block(blocks, self._reminder())
+                if updated is not None:
+                    row = {**row, "content": updated}
                 reminder = False
             result.append(row)
         return result
@@ -757,8 +778,8 @@ class ColdHistory:
         prompt = self.prompt
         if self._reminder_index() == len(self.history):
             prompt = f"{prompt}\n\n{self._reminder()}"
-        if (reminder := self.subagent_reminder()) and _user_prompt_text(self.prompt):
-            return f"{prompt}\n\n{reminder}"
+        if self._subagent_reminder_index() == len(self.history) and _user_prompt_text(self.prompt):
+            return f"{prompt}\n\n{self.subagent_reminder()}"
         return prompt
 
     def submitted_blocks(self):
@@ -768,7 +789,8 @@ class ColdHistory:
         blocks = list(self.current_blocks)
         if self._reminder_index() == len(self.history):
             blocks.append({"type": "text", "text": self._reminder()})
-        if (reminder := self.subagent_reminder()) and _user_prompt_blocks(blocks):
+        if self._subagent_reminder_index() == len(self.history) and _user_prompt_blocks(blocks):
+            reminder = self.subagent_reminder()
             if not any(block["type"] == "text" and block.get("text") == reminder for block in blocks):
                 blocks.append({"type": "text", "text": reminder})
         return blocks
@@ -996,8 +1018,18 @@ class ColdHistory:
                 return index
         return len(self.history)
 
+    def _subagent_reminder_index(self):
+        if self.subagent_reminder() is None:
+            return None
+        for index, row in enumerate(self.history):
+            if row["role"] == "user" and _user_prompt_blocks(_blocks(row)):
+                return index
+        return len(self.history)
+
     def _grouped_history(self):
         reminder_index = self._reminder_index()
+        subagent_index = self._subagent_reminder_index()
+        subagent_reminder = self.subagent_reminder()
         history = []
         for index, row in enumerate(_history_with_ttl(self.history, self.cache_ttl, client_marks=self.client_mark_ttls)):
             blocks = _blocks(row)
@@ -1007,7 +1039,13 @@ class ColdHistory:
                 if not blocks:
                     continue
             if index == reminder_index:
-                blocks = [*blocks, {"type": "text", "text": self._reminder()}]
+                updated = _append_reminder_block(blocks, self._reminder())
+                if updated is not None:
+                    blocks = updated
+            if index == subagent_index and subagent_reminder is not None:
+                updated = _append_reminder_block(blocks, subagent_reminder)
+                if updated is not None:
+                    blocks = updated
             if history and history[-1][0] == row["role"]:
                 # 固定 CLI 逐行检查工具配对。同一完整工具组必须在原生一轮中载入。
                 history[-1][1].extend(blocks)

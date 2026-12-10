@@ -1018,6 +1018,86 @@ class ColdHistoryTests(TestCase):
         self.assertEqual(combined.system_argument(),
                          ("--system-prompt-file", replacement.system + "\n\n" + text))
 
+    def test_subagent_reminder_anchors_first_user_and_shifts_cache_control(self):
+        """子代理提醒锚定首条真实用户消息并顺移尾部 cache_control，多轮前缀保持字节稳定。"""
+        text = "Use subagents when explicitly requested."
+        reminder = f"<system-reminder>\n{text}\n</system-reminder>"
+        mark_1h = {"type": "ephemeral", "ttl": "1h"}
+        mark_5m = {"type": "ephemeral", "ttl": "5m"}
+
+        # 首轮带 cache_control：顺移到提醒块上，不新增断点、不遗留未缓存尾块。
+        turn1 = [{"role": "user", "content": [{"type": "text", "text": "第一问", "cache_control": mark_1h}]}]
+        out1 = append_subagent_reminder(turn1, reminder)
+        self.assertEqual(out1, [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "第一问"},
+                {"type": "text", "text": reminder, "cache_control": mark_1h},
+            ],
+        }])
+        self.assertIs(append_subagent_reminder(out1, reminder), out1)
+
+        # 第二轮工具回执、第三轮新用户输入：仍锚定在首条真实用户消息，新用户轮断点保持不动。
+        turn2 = [
+            {"role": "user", "content": [{"type": "text", "text": "第一问"}]},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok", "cache_control": mark_5m}]},
+        ]
+        out2 = append_subagent_reminder(turn2, reminder)
+        self.assertEqual(out2[0]["content"], [{"type": "text", "text": "第一问"}, {"type": "text", "text": reminder}])
+        self.assertEqual(out2[2], turn2[2])
+
+        turn3 = [
+            *turn2,
+            {"role": "assistant", "content": [{"type": "text", "text": "已读完"}]},
+            {"role": "user", "content": [{"type": "text", "text": "第二问", "cache_control": mark_5m}]},
+        ]
+        out3 = append_subagent_reminder(turn3, reminder)
+        self.assertEqual(out3[:3], out2)
+        self.assertEqual(out3[4], turn3[4])
+
+        # 跳过前置系统通知与工具结果，锚定到首条真实用户输入。
+        prefixed = [
+            {"role": "user", "content": [{"type": "text", "text": "<system-reminder>\nmeta\n</system-reminder>"}]},
+            {"role": "user", "content": [{"type": "text", "text": "[SYSTEM NOTIFICATION - NOT USER INPUT]\ndone"}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t0", "content": "prev"}]},
+            {"role": "user", "content": [{"type": "text", "text": "真正首问", "cache_control": mark_5m}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "收到"}]},
+            {"role": "user", "content": [{"type": "text", "text": "真正二问", "cache_control": mark_5m}]},
+        ]
+        out_prefixed = append_subagent_reminder(prefixed, reminder)
+        self.assertEqual(out_prefixed[:3], prefixed[:3])
+        self.assertEqual(out_prefixed[3]["content"], [
+            {"type": "text", "text": "真正首问"},
+            {"type": "text", "text": reminder, "cache_control": mark_5m},
+        ])
+        self.assertEqual(out_prefixed[5], prefixed[5])
+
+        # 多轮冷历史：subagent_reminder 锚定到历史首条用户消息，不再重复拼入当前轮，且与缓存断点校验一致。
+        cached_body = deepcopy(self.body)
+        cached_body["messages"][0]["content"] = [{"type": "text", "text": "上一轮输入", "cache_control": mark_1h}]
+        multi = replace(ColdHistory.from_request(cached_body, "ignore", direct_options={}),
+                        subagent_prompt=("user_reminder", text))
+        self.assertEqual(multi.submitted_prompt(), "本轮输入")
+        self.assertEqual(multi.submitted_blocks(), [{"type": "text", "text": "本轮输入"}])
+        grouped = multi._grouped_history()
+        self.assertEqual(grouped[0], ("user", [
+            {"type": "text", "text": "上一轮输入"},
+            {"type": "text", "text": reminder, "cache_control": mark_1h},
+        ]))
+        native_like = {"messages": [{"role": role, "content": content} for role, content in grouped]}
+        self.assertTrue(multi.matches_history_cache_markers(native_like))
+        # provider_messages 叠加 user_reminder + subagent_reminder 时同样顺移断点且不增断点。
+        user_rem_plan = replace(ColdHistory.from_request(cached_body, "user_reminder", direct_options={}),
+                                subagent_prompt=("user_reminder", text))
+        combined_msgs = append_subagent_reminder(user_rem_plan.provider_messages(cached_body["messages"]), reminder)
+        self.assertEqual(combined_msgs[0]["content"], [
+            {"type": "text", "text": "上一轮输入"},
+            {"type": "text", "text": user_rem_plan._reminder()},
+            {"type": "text", "text": reminder, "cache_control": mark_1h},
+        ])
+        self.assertEqual(combined_msgs[-1], cached_body["messages"][-1])
+
     def test_mcp_only_advertises_this_sessions_declarations(self):
         """检查 MCP 只提供本次准入的定义，执行由原回执链处理。@return 无。"""
         body = deepcopy(self.body)

@@ -2941,11 +2941,15 @@ impl GatewayService {
                         .release_rejected_prepare()
                         .await
                         .inspect_err(reject_classifier)?;
+                    // 远端发送器仅在原进程缺失、执行不同请求，或无在途认领（actor.claim is None）且期望回执已推进时
+                    // 返回下列 detail；真并发在途认领会先落入 actor_dead_or_claimed，仍保留旧 !T 行 409 拦截。
                     source_distinct = matches!(
                         &prepared,
                         Err(AppError::TuiInput {
                             code: "tool_history_changed",
-                            detail: Some("actor_missing" | "distinct_receipt"),
+                            detail: Some(
+                                "actor_missing" | "distinct_receipt" | "receipt_mismatch"
+                            ),
                             ..
                         })
                     );
@@ -17759,6 +17763,285 @@ data: {"type":"message_delta","delta":{"safeguard_results":[{"type":"dangerous_t
         drop(held);
         assert_eq!(queue.active_request_count(), 0);
         server.abort();
+    }
+
+    /// 用回环 V2 发送器验证活跃 !T 占位行遇 receipt_mismatch 放行分叉，而真并发 actor_dead_or_claimed 仍严格返回 409。
+    /// @return 无；任一场景偏离预期即失败。
+    #[test]
+    fn tui_submitted_active_claim_receipt_mismatch_vs_claimed_conflict() {
+        use std::env;
+        use std::process::Command;
+
+        let fixture = r#"
+import base64
+import json
+import os
+import subprocess
+import sys
+import threading
+from http.server import ThreadingHTTPServer
+
+from native_rate_limit_fixture import TuiQuotaHandler
+
+class ReceiptMismatchHandler(TuiQuotaHandler):
+    """复用正式 V2 准备与发送协议，区分 receipt_mismatch 与 actor_dead_or_claimed。"""
+
+    def do_POST(self):
+        """对原轮续接准备按场景标签返回目标 detail，独立分叉准备返回 204 并交回基类发送。@return None。"""
+        if self.path.endswith('/internal/tui-v2/prepare'):
+            identity = json.loads(base64.b64decode(self.headers['x-v3-tui-reservation']))
+            body = json.loads(self.rfile.read(int(self.headers['content-length'])))
+            label = body['messages'][0]['content']
+            reservation = identity['reservation_id']
+            with self.lock:
+                self.receipt_prepares.append({
+                    'label': label,
+                    'continuation_only': identity['continuation_only'],
+                    'reservation': reservation,
+                })
+            if identity['continuation_only']:
+                if label.startswith('submitted-mismatch-'):
+                    detail = 'receipt_mismatch'
+                elif label.startswith('submitted-claimed-'):
+                    detail = 'actor_dead_or_claimed'
+                else:
+                    raise AssertionError(f'unexpected continuation_only label: {label}')
+                self.reply(409, {}, {
+                    'x-v3-tui-prepare-reason': 'tool_history_changed',
+                    'x-v3-tui-prepare-detail': detail,
+                })
+                return
+            with self.lock:
+                self.pending[reservation] = (label, body, 'new')
+            self.send_response(204)
+            for name, value in {
+                'x-v3-tui-handoff-kind': 'new',
+                'x-v3-tui-managed-oauth': '1',
+                'x-v3-tui-oauth-file': '1',
+                'x-v3-tui-direct-https': '1',
+                'x-v3-tui-preferred-cli': '2.1.293',
+                'x-v3-tui-input-policy': '1',
+                'x-v3-tui-body-policy': '1',
+            }.items():
+                self.send_header(name, value)
+            self.end_headers()
+            return
+        super().do_POST()
+
+with ThreadingHTTPServer(('127.0.0.1', 0), ReceiptMismatchHandler) as server:
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = dict(
+        os.environ,
+        V3_RUNTIME_URL=f'http://127.0.0.1:{server.server_port}',
+        V3_INTERNAL_TOKEN='synthetic-control-token' * 2,
+        V3_DEPLOYMENT_ID='native-repair-fixture',
+        V3_RELEASE='native-repair-fixture',
+        V3_UPDATE_GATE_DIR='',
+    )
+    raise SystemExit(subprocess.call(
+        [
+            sys.argv[1],
+            'tui_submitted_active_claim_receipt_mismatch_vs_claimed_conflict_roundtrip',
+            '--ignored',
+            '--nocapture',
+            '--test-threads=1',
+        ],
+        env=env,
+    ))
+"#;
+        let status = Command::new("python3")
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests"))
+            .args(["-B", "-c", fixture])
+            .arg(env::current_exe().unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    /// 覆盖真实故障链路：submitted=true 活跃 !T 遇 receipt_mismatch 放行 history_fallback 分叉，
+    /// 真并发 actor_dead_or_claimed 仍在账本层严格拦截并返回 409。@return 无。
+    #[tokio::test]
+    #[ignore = "由 tui_submitted_active_claim_receipt_mismatch_vs_claimed_conflict 启动回环发送器"]
+    async fn tui_submitted_active_claim_receipt_mismatch_vs_claimed_conflict_roundtrip() {
+        use crate::service::runtime_transport::tui_account_status;
+        use crate::service::tui_backend::TUI_V2;
+        use crate::service::tui_native_drain::{TUI_V2_RECEIPT_VERSION, claim};
+        use axum::body::to_bytes;
+        use reqwest::Client;
+        use std::env;
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let runtime = env::var("V3_RUNTIME_URL").unwrap();
+        let (service, _) = test_gateway_service_with_scheduling(
+            Arc::new(MemoryStore::new()),
+            "http://127.0.0.1:1".into(),
+            "http://127.0.0.1:1".into(),
+            true,
+        )
+        .await;
+        let mut account = create_oauth_gateway_account_with_credentials(
+            &service,
+            "tui-receipt-mismatch@example.invalid",
+            "synthetic-v2-access-1",
+            "synthetic-v2-refresh-1",
+            Utc::now() + ChronoDuration::hours(1),
+            10,
+        )
+        .await;
+        account.proxy_url = "http://127.0.0.1:1".into();
+        service.account_svc.update_account(&account).await.unwrap();
+        assert_eq!(account.id, 1);
+        let (binding, idle) = tui_account_status(&account).await.unwrap();
+        assert!(idle);
+        let state = service.account_svc.tui_backend(account.id).await.unwrap();
+        service
+            .account_svc
+            .update_tui_backend(account.id, &state, TUI_V2, "", &binding)
+            .await
+            .unwrap();
+
+        let token = ApiToken {
+            id: 123,
+            name: "合成令牌".into(),
+            token: "synthetic-secret".into(),
+            allowed_accounts: account.id.to_string(),
+            blocked_accounts: String::new(),
+            status: ApiTokenStatus::Active,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let pool = service.account_svc.tui_database();
+        let group = r#"["tool_stuck"]"#;
+        let active_claim = format!("!{group}");
+
+        for (prefix, expected_status, expected_prepares, expected_submissions) in [
+            ("submitted-mismatch", StatusCode::OK, &[true, false][..], 1usize),
+            ("submitted-claimed", StatusCode::CONFLICT, &[true][..], 0usize),
+        ] {
+            let session = Uuid::new_v4().to_string();
+            let label = format!("{prefix}-{session}");
+            let turn_id = format!("parent-{prefix}");
+            let payload = json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 128,
+                "stream": false,
+                "system": [{"type": "text", "text": CLAUDE_CODE_SYSTEM_PROMPT}],
+                "metadata": {
+                    "user_id": json!({
+                        "device_id": "a".repeat(64),
+                        "account_uuid": "",
+                        "session_id": session
+                    }).to_string()
+                },
+                "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+                "messages": [
+                    {"role": "user", "content": label},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "tool_stuck", "name": "Read", "input": {"file_path": "test.txt"}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tool_stuck", "content": "合成工具结果"}]}
+                ]
+            });
+
+            // 模拟原轮认领并提交后遭遇流中途断链（RemoteProtocolError），Drop 保留活跃 !T 占位行。
+            sqlx::query("INSERT INTO tui_native_turns VALUES($1,1,$2,$3,$4,$5,$6)")
+                .bind(&turn_id)
+                .bind(token.id)
+                .bind(&session)
+                .bind(&binding)
+                .bind(TUI_V2_RECEIPT_VERSION)
+                .bind(group)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let original = claim(
+                pool.clone(),
+                account.id,
+                (token.id, Some(session.as_str())),
+                &payload,
+                binding.clone(),
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(original.owns_continuation());
+            original.mark_submitted();
+            drop(original);
+
+            let held_before: String =
+                sqlx::query_scalar("SELECT tools FROM tui_native_turns WHERE id=$1")
+                    .bind(&turn_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(held_before, active_claim, "{prefix}");
+
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .header("user-agent", "claude-cli/2.1.293 (external, cli)")
+                .header("x-claude-code-session-id", &session)
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            let response = service.handle_request(request, Some(&token)).await;
+            let status = response.status();
+            let body_bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+            assert_eq!(
+                status,
+                expected_status,
+                "{prefix}: {}",
+                String::from_utf8_lossy(&body_bytes)
+            );
+            if expected_status == StatusCode::CONFLICT {
+                let error: Value = serde_json::from_slice(&body_bytes).unwrap();
+                assert_eq!(
+                    error["error"]["message"],
+                    "原工具轮或本次历史分支仍待收口，请稍后重试",
+                    "{prefix}"
+                );
+            }
+
+            // 两种场景均保留原活跃 !T 行等待后台对账，不会破坏原轮提交事实。
+            let held_after: String =
+                sqlx::query_scalar("SELECT tools FROM tui_native_turns WHERE id=$1")
+                    .bind(&turn_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(held_after, active_claim, "{prefix}");
+
+            let prepares: Vec<Value> = client
+                .get(format!("{runtime}/receipt-prepares"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let observed_prepares: Vec<bool> = prepares
+                .iter()
+                .filter(|event| event["label"] == label)
+                .map(|event| event["continuation_only"].as_bool().unwrap())
+                .collect();
+            assert_eq!(observed_prepares, expected_prepares, "{prefix}");
+
+            let observations: Vec<Value> = client
+                .get(format!("{runtime}/observations"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let sent: Vec<&Value> = observations
+                .iter()
+                .filter(|record| record["label"] == label)
+                .collect();
+            assert_eq!(sent.len(), expected_submissions, "{prefix}");
+            if let [record] = sent.as_slice() {
+                assert_eq!(record["handoff"], "new", "{prefix}");
+                assert_eq!(record["account_id"], account.id, "{prefix}");
+            }
+        }
     }
 
 }
