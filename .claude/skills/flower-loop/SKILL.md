@@ -1,101 +1,105 @@
 ---
 name: flower-loop
-description: "启动或运行 Flower Loop（花环五窗协同闭环）：由 agent-flower 统筹 agent-cc、agent-cc-find、agent-agy、agent-agy-find 五个独立会话，持续推进「线上巡检发现（含全量预期内审计）→ 隔离并发修复（trellis channel 调度 Codex + 反过度防御双道审查）→ 精确路径本地提交 → CI 签发与线上回归 Loop」。调用方式：/flower-loop <flower|cc|cc-find|agy|agy-find|bootstrap>。"
+description: "启动或运行 Flower Loop v2（单主控 + 弹性多具名子 Agent 协同闭环）：只需打开单个 agent-flower 主控窗口，即可按问题量与复杂度弹性并行拉起 1～N 个具名子 Agent（agent-cc / agent-cc-find / agent-agy / agent-agy-find），简单问题 2 层直出秒修，大批量/复杂问题横向扇出或按需调 trellis/Codex 冲刺，主控统一二审、精确提交、CI 发版、US 在线升级与 24 小时周期监控回归。调用方式：/flower-loop [flower|patrol|bootstrap]（亦兼容旧五窗角色参数）。"
 ---
 
-# flower-loop（花环五窗协同闭环）
+# flower-loop（花环弹性协同闭环 v2）
 
-用于在 `vibecoding-bench`（`flower2api` 分支）快速拉起并持续运转五窗多 Agent 协同排障、修复、发版与回归闭环。
+用于在 `vibecoding-bench`（`flower2api` 分支）快速拉起并持续运转 **单主控 + 弹性具名子 Agent** 多角色协同排障、修复、发版、线上升级与 24 小时监控闭环。
 
-## 一、快速拉起（支持指定模型，启动即自动命名免 `/rename`）
+v2 架构的核心设计原则：**单入口防失联、弹性调度不死板、硬底线不放松**：
+- **只开 1 个主控窗口（`agent-flower`）**：消除跨窗口 IPC 丢失、安全分类器超时与独立窗口卡死失联；
+- **4 个角色蓝图支持多实例横向扇出（`.claude/agents/agent-*.md`）**：不是死守“1 CC + 1 AGY”，而是按问题数量与零交集文件锁自由扇出（问题少拉 1–2 个；一次扫出 5–8 个 Bug 时可同域横向开 2–3 个 `agent-cc`/`agent-agy` + 多个 `agent-*-find` 分片并行）；
+- **执行层弹性（2 层直出为主，Codex 按需冲刺）**：根因清晰的小～中修复直接由子 Agent 2 层改码跑测（零中转、最快）；跨多模块大重构或批量冲刺时，子 Agent 可按需调 `trellis channel` 派 Codex（守全局 `≤ 6`、单域 `≤ 3` 配额）；
+- **生命周期弹性**：新批次拉全新干净子 Agent 防上下文膨胀与 `/compact` 打转；同批运行中补充线索或顺手加单时，直接 `SendMessage` 热续接；
+- **工具层硬隔离 + 零 Git 锁冲突**：`agent-cc-find` / `agent-agy-find` 在工具白名单层禁用 `Write`/`Edit` 物理零写入；全部修复子 Agent 严禁 `git commit`，由主控 `agent-flower` 二审后按精确路径统一提交。
 
-默认模型 `gemini-4-neon[1m]`，可通过 `--model` 统一指定，或按角色单独覆盖（`--flower-model` / `--cc-model` / `--cc-find-model` / `--agy-model` / `--agy-find-model`）。
+---
+
+## 一、快速启动（单主控模式，默认模型 `gemini-4-neon[1m]`）
 
 ```bash
-# 1. Windows Terminal 一键开齐 5 个带角色标题的标签页（推荐，默认 gemini-4-neon[1m]）
+# 1. 在当前终端直接启动单主控窗口 agent-flower（最简推荐）
+python3 .claude/skills/flower-loop/scripts/launch_flower_loop.py --mode single --model 'gemini-4-neon[1m]'
+
+# 2. Windows Terminal 新标签页拉起单主控窗口
 python3 .claude/skills/flower-loop/scripts/launch_flower_loop.py --mode wt --model 'gemini-4-neon[1m]'
 
-# 2. tmux 一键开 5 窗口会话
+# 3. tmux 后台会话拉起单主控窗口
 python3 .claude/skills/flower-loop/scripts/launch_flower_loop.py --mode tmux --model 'gemini-4-neon[1m]'
 
-# 3. 仅打印 5 条现成命令（方便按需挑窗口或换模型）
+# 4. 仅打印可直接复制的启动命令（默认模式）
 python3 .claude/skills/flower-loop/scripts/launch_flower_loop.py --mode print --model 'gemini-4-neon[1m]'
 
-# 4. 在当前终端标签单独启动某一角色（可混搭不同模型）
-python3 .claude/skills/flower-loop/scripts/launch_flower_loop.py --role flower --model 'gemini-4-neon[1m]'
-python3 .claude/skills/flower-loop/scripts/launch_flower_loop.py --role cc --model 'opus[1m]'
+# 5. 如确需退回旧版 5 个独立窗口，可附加 --legacy-5pane（支持 --cc-model 等逐角色覆写）
+python3 .claude/skills/flower-loop/scripts/launch_flower_loop.py --legacy-5pane --mode wt --model 'gemini-4-neon[1m]'
 ```
 
-若已在现有窗口内，先手动 `/rename <角色名>`（`agent-flower` / `agent-cc` / `agent-cc-find` / `agent-agy` / `agent-agy-find`），再输入 `/flower-loop <角色>` 即可进入定位。完整手动启动提示见 `references/bootstrap-prompts.md`。
+若已在现有 Claude Code 会话中，只需 `/rename agent-flower` 后输入 `/flower-loop` 即可进入闭环。完整速查见 `references/bootstrap-prompts.md`。
 
 ---
 
-## 二、五窗角色矩阵与严守边界（持续锚定，严禁越界）
+## 二、角色蓝图与弹性调度策略（`.claude/agents/agent-*.md`）
 
-| 会话名 | 参数 | 职责与工作方式 | 明确禁止 |
+| 角色蓝图 / `subagent_type` | 并发实例 | 工具权限与定位 | 明确禁止 |
 | --- | --- | --- | --- |
-| `agent-flower` | `flower` | 总协调：核对五窗分工、持续锚定各窗定位、仲裁共享文件锁与 Worker 配额、二道抽检生产代码 diff、维护汇总汇报（**重点列出全部「判定预期内」项供用户复核**）、防“分析瘫痪”节奏校准、推进推仓发版 CI 盯盘与上线后回归 Loop | 不代替 `*-find` 做宽泛线上扫盘；不代替 `agent-cc`/`agent-agy` 写业务修复代码；未经授权不擅自发版 |
-| `agent-cc-find` | `cc-find` | CC V1/V2 与公共后台只读巡检：只读查 US 网关（`gateway.sqlite`、gateway/orchestrator 日志）与 `new-api`，区分预期内外，实锤 Bug（含线上样本与代码根因）移交 `agent-cc` 并抄送 `agent-flower`；发版后做线上回归验收 | **严格 0 写入**（不改代码/配置、不做 git 操作）、不创建/占用 `trellis channel` 或 Codex worker、不碰 AGY 专属排查 |
-| `agent-agy-find` | `agy-find` | AGY 专属线上与后台只读巡检：只读查 US/远端节点网关、orchestrator 日志与 `new-api` AGY 渠道，区分预期内外，实锤 Bug 移交 `agent-agy` 并抄送 `agent-flower`；发版后做线上回归验收 | **严格 0 写入**、不占 `trellis channel` 或 worker、不碰 CC 侧排查 |
-| `agent-cc` | `cc` | CC V1/V2 与公共编排修复推进：接收 `agent-cc-find` 移交，评估拆批报备 `agent-flower`，通过 `trellis channel` 调度 Codex worker（≤ 3/6），逐行审生产 diff、宿主机全量独立验证、按**精确文件路径**本地提交 | 不越界做宽泛线上巡检、不碰 AGY 专属文件；严禁 `git add -A` / `commit -a` / `stash` / `checkout -- .` / `push` / 擅自发版 |
-| `agent-agy` | `agy` | AGY V2 修复推进：接收 `agent-agy-find` 移交，评估拆批报备 `agent-flower`，通过 `trellis channel` 调度 Codex worker（≤ 3/6），涉及内核改动时两次确定性重建 AGY 1.5.20 登记包并同步规格、逐行审 diff、宿主机独立验证、按**精确文件路径**本地提交 | 不越界做宽泛线上巡检、不碰 CC 专属文件；严禁 `git add -A` / `commit -a` / `stash` / `checkout -- .` / `push` / 擅自发版 |
+| `agent-flower`（主控） | 唯一交互主会话 | 总协调与终审：紧急 P0 可先 1–2 分钟快定位再派修，大范围排查外包给 `*-find`；按问题量自由横向扇出子 Agent 并仲裁独占文件锁与 `trellis` 配额；**二道审查全部生产 diff 并统一按精确路径本地提交**；维护透明三段式汇报；统筹推仓发版、`us` 在线升级与 `CronCreate` 24 小时周期监控 | 不越过双审与测试直接提交；不在未清锁时重叠派发共享文件；未经授权不擅自发版 |
+| `agent-cc-find` | `1..N` 并行分片 | **CC V1/V2 与公共后台只读巡检**（`tools: Read, Glob, Grep, Bash`）：可按子主题分片并行（如请求错误、节点/容器日志、CC 缓存审计），输出透明三段式报告 | **物理+纪律双重 0 写入**、不做 git/线上变更、不占 `trellis channel`/Codex、不越界深挖 AGY |
+| `agent-agy-find` | `1..N` 并行分片 | **AGY 专属只读巡检**（`tools: Read, Glob, Grep, Bash`）：可按子主题分片并行（如 409/503 链路、`agy_tool_receipts`、AGY 大上下文缓存归因、AGY 节点健康），输出透明三段式报告 | **物理+纪律双重 0 写入**、不做 git/线上变更、不占 `trellis channel`/Codex、不越界深挖 CC |
+| `agent-cc` | `1..N`（按零交集文件锁） | **CC V1/V2 与公共编排修复**（`tools: Read, Write, Edit, Bash, Glob, Grep`）：小～中修直接 2 层落地跑测；大重构/多点冲刺按需调 `trellis channel` 派 Codex（CC 线 ≤ 3/6）；执行一道反过度防御自审与宿主机独立测试 | 不越出主控授权的文件锁；**严禁 `git commit`/`push`/`add -A`/`stash`/`checkout -- .`/`reset`**（由主控统一提交） |
+| `agent-agy` | `1..N`（按零交集文件锁） | **AGY V2 修复**（`tools: Read, Write, Edit, Bash, Glob, Grep`）：小～中修直接 2 层落地跑测；大重构/多点冲刺按需调 `trellis channel` 派 Codex（AGY 线 ≤ 3/6）；仅改内核时两次确定性重建 1.5.20 包；执行一道自审与宿主机独立测试 | 不越出主控授权的文件锁；**严禁 `git commit`/`push`/`add -A`/`stash`/`checkout -- .`/`reset`**；避免无故重打内核包清空线上缓存 |
+
+### 弹性调度决策速查
+
+| 场景 | 推荐派发方式 |
+| --- | --- |
+| **1–2 个紧急 P0（根因明确）** | 主控 1–2 分钟抓准 `file:line` → 直接并行拉 1–2 个 `agent-cc`/`agent-agy`（2 层直出，不套 Codex） |
+| **问题集中爆发（4–8 个独立 Bug）** | 主控按**零交集文件锁**横向拆出多个 `agent-cc`/`agent-agy` 并行（如 `images/account/*`、`services/orchestrator/*`、`services/gateway/.../gemini.rs` 各自一队），大单子 Agent 内部可按需再调 Codex（守全局 ≤ 6 配额） |
+| **全量巡检 / 多维深挖** | 并行拉 1–N 个 `agent-cc-find` / `agent-agy-find` 按维度或问题域分片只读深挖 |
+| **运行中发现关联小缺陷 / 补线索** | 对同一文件锁内的运行中子 Agent 直接 `SendMessage` 增量加单，零冷启动；跨批次新任务则拉全新干净子 Agent |
 
 ---
 
-## 三、核心协同纪律（所有角色必守）
+## 三、四条不可妥协的硬底线（越弹性越要守牢）
 
-### 1. 跨窗口通信纪律
-- 跨窗口沟通**必须调用 `SendMessage` 工具**（纯文本输出对其他窗口不可见）。
-- 收件人统一使用角色名：`agent-flower`、`agent-cc`、`agent-cc-find`、`agent-agy`、`agent-agy-find`；若某窗口刚被手动 `/rename`，`agent-flower` 立即广播最新通讯录。
-- `agent-flower` 向忙碌窗口发同步/指令时附带 `notify_when_idle: true`；若遇服务端重启窗口导致投递丢失或断链（例如 `*-find` 以为已移交但修复窗口未收到），`agent-flower` 立即交叉核对并安排补发。
+### 1. 零交集文件锁与 Worker 配额
+- 主控每次并行派发写代码子 Agent 时，必须在 prompt 明确写出各自的**独占文件白名单**；同一文件同一时刻仅允许 1 个子 Agent/worker 持有写权限。
+- 高频共享文件（`services/orchestrator/cluster_transport.py`、`services/gateway/src/service/request_session.rs`、`.trellis/spec/gateway/backend/service-architecture.md`）实行**显式锁接力**：一方验证并由主控提交后再解锁派给另一方。
+- 若启用 `trellis channel` 派 Codex：全局 `max_live_workers = 6`（CC ≤ 3 / AGY ≤ 3）。
+- **主控唯一精确提交口**：子 Agent 一律不 `git commit`；主控二审通过后逐项核对 `git diff --cached --stat`，仅对本批验收文件执行精确路径 `git add <files>` 与本地提交，严禁混入其他改动或 `.trellis/tasks/*`。
 
-### 2. 共享工作区防撞车与 Worker 配额
-- 全局 `max_live_workers = 6`（见 `.trellis/config.yaml`）：CC 线与 AGY 线各自硬上限 **≤ 3/6**。
-- **开工报备与共享文件锁**：修复窗口开工前向 `agent-flower` 报备拆批计划、拟改文件清单与 worker 数。
-  - 高频共享文件（如 `services/orchestrator/cluster_transport.py`、`services/gateway/src/service/request_session.rs`、`.trellis/spec/gateway/backend/service-architecture.md`）实行**显式文件锁接力**：一方持有修改时，`agent-flower` 通知另一方避让；待持锁方验证并精确提交后，`agent-flower` 立刻下发解锁令。
-- **精确路径本地提交**：提交前必须逐项核对 `git diff --cached --stat`，严禁混入其他窗口未提交文件或 `.trellis/tasks/` 未跟踪目录。
+### 2. 双道「反过度防御 / 极简 Diff」质量门禁（KISS / YAGNI）
+- **一道关（子 Agent 交付前自审）**：逐行审阅全部生产代码 `git diff`，坚决清理重复判空/重复校验、无依据 fallback、静默吞错、过宽 `except Exception:`、盲定魔法定时器、脱离根因的顺手重构；新增注释与公共 API docstring 必须为**中文**（含 `@param`/`@return`，复杂逻辑解释“为什么”）。回报必附：`【一审自检：是否打回过过度防御/冗余校验及处理结果】`。
+- **二道关（主控 `agent-flower` 提交前终审）**：提交前逐文件核查生产代码 `git diff`，确认零文件越界、零防御膨胀、零未测路径，并核验宿主机测试全绿后提交。
 
-### 3. 双道「反过度防御 / 极简 Diff」质量门禁（KISS / YAGNI）
-- **一道关（`agent-cc` / `agent-agy` 提交前必审）**：逐行审阅 Codex 产出的生产代码 `git diff`，专门打回清理：
-  1. 重复防御（类型系统或上游调用链已保证的不变量严禁二次判空/二次校验）；
-  2. 无依据 fallback / 静默吞错 / 过宽 `except Exception:` / 盲定定时器；
-  3. 脱离当前 Bug 根因的顺手重构或过度拆函数；
-  4. 新增注释必须为中文。
-  - 每批收口向 `agent-flower` 汇报时，必附一行：**`【Codex 审查自检：是否打回过过度防御/冗余校验及处理结果】`**。
-- **二道关（`agent-flower` 提交后抽检）**：每批本地提交完成后，`agent-flower` 亲自抽检 `git show --stat` 与关键生产代码 diff，确认文件零污染、无防御膨胀。
+### 3. 防「纯读打转（分析瘫痪）」超时收口
+- 主控通过 `ListAgents`、`git diff --stat`、`trellis channel list` 盯盘：
+  - 修复子 Agent 超 **10–15 分钟** 无落盘改动且无活跃 `trellis` worker，立即发 `SendMessage` 催促停止扩展阅读、立刻实施最小 diff；
+  - 排查子 Agent 超 **10–15 分钟** 仍持续追加查询，立即催促基于现有实锤按三段式收口回报。
 
-### 4. 防「压缩后纯读打转（分析瘫痪）」机制
-- `agent-flower` 定期对照 `ListAgents`、`trellis channel list` 与改动文件时间戳（`stat`）。
-- 若修复窗口在 Codex worker 结束后超过 25–30 分钟零文件改动、无新 channel 且未回复，`agent-flower` 及时发节奏校准指令，推动其停止重复纯读，立刻派 Codex 落地已识别的精修点。
-
-### 5. 「判定预期内」透明审计（固定三段式汇报）
-`agent-cc-find` 与 `agent-agy-find` 每轮巡检向 `agent-flower` 汇报时，**禁止私下静默丢弃“预期内”异常**，必须按三段式列清：
-1. **【判定为预期内 / 正常拦截 / 外部偶发 / 旧版已修】**：逐类列明错误特征、频次、代表样本、判定依据、以及**潜在误伤/可优化边界**（供用户逐条把关，防止把真实缺陷误判漏修）；
-2. **【实锤预期外 Bug 清单】**：编号、频次、样本、代码根因、是否已通过 `SendMessage` 移交对应修复窗口；
-3. **【待观察 / 纯运维暗雷】**：低频孤例或运维态隐患。
-
-### 6. 四维全量观测（错误 + 后台任务 + 节点/容器日志 + 缓存丢失识别）
-两只 `*-find` 不再只盯请求报错，必须按无重叠边界（CC+公共 vs AGY 专属）每轮覆盖全部 4 个维度（完整判据见 `references/monitoring-and-upgrade.md`）：
-1. **请求错误与升级/重启窗口 409 专项审计**（`gateway.sqlite` + `new-api`）；
-2. **后台任务与探针日志**（`gateway`/`orchestrator` WARN/ERROR、SSH 隧道、OAuth、额度锁、节点同步状态）；
-3. **节点日志与容器日志观测**（`us`/`main`/`de` 上 `flower2api-node-*`、各账号 `-sender`/`-cli`/`network` 日志、重启/OOM、`dockerd` 导入告警及 `tcp_mtu_probing`）；
-4. **缓存丢失识别与归因判断**（追踪同会话 `cache_read_tokens` / `cache_write_tokens` / `input_tokens` 与 `[缓存诊断]` 日志，区分正常 TTL/首轮/压缩切号 vs 异常前缀破坏/断点漂移/无故切号/意外冷导入）。
-
-### 7. 发版、US 在线更新与 24 小时持续监控 Loop（`agent-flower` 统筹）
-1. **发版与 CI 盯盘**：双线实锤 Bug 清零且工作区干净后，按 `deploy/flower2api/SYSTEM-UPDATES.md` 校验 `verify_database_definitions.py`、更新 `platform-release.json`、提交并推送 `flower2api`、触发 `gh workflow run v3-release.yml --ref flower2api -f publish=true` 并后台 `gh run watch` 全程盯盘。
-2. **US 线上升级由 `agent-flower` 统筹落地**：CI 签发绿灯后，按 `references/monitoring-and-upgrade.md` 经 `us` 官方更新器接口完成检查 → 准备 → 安装 → 核验 `main`/`de` 远端节点全部同步至目标版 → 核对 AGY 账号切换新内核摘要 → 校验全部新容器 `tcp_mtu_probing = 1`。
-3. **24 小时周期监控闭环**：在 `agent-flower` 中使用 `CronCreate` 注册每 30 分钟错峰巡检（如 `17,47 * * * *`，覆盖 `gateway` 2.7h 日志轮转窗口零盲区；注意会话内任务 **7 天自动过期** 需提醒续期），每次唤醒自动核查四维指标、驱动双 `*-find` 深挖并闭环派修发版。
+### 4. 「判定预期内」透明三段式审计 + 四维全量观测
+- 禁止私下静默丢弃“预期内”异常，每轮排查与向用户汇报均按三段式列清：
+  1. **【判定预期内 / 正常拦截 / 外部偶发 / 旧版已修】**（频次、样本 ID、依据、**潜在误伤/可优化边界**）；
+  2. **【实锤预期外 Bug 清单】**（编号、严重度、频次、样本 ID、精确 `file:line` 根因与修复状态）；
+  3. **【待观察 / 运维暗雷】**（低频孤例、高损耗机制优化项、运维隐患）。
+- 四维观测（完整 SQL 口径与 SOP 见 `references/monitoring-and-upgrade.md`）：(1) 请求错误与升级/重启窗口 409/503；(2) 后台任务与探针日志；(3) `us`/`main`/`de` 节点与容器日志及 `tcp_mtu_probing=1`；(4) CC/AGY Prompt Cache 缓存丢失识别与透明归因。
 
 ---
 
-## 四、按角色参数执行指令（收到 `/flower-loop <角色>` 时）
+## 四、发版、`us` 在线升级与 24 小时周期监控 Loop（`agent-flower` 统筹）
 
-- **`/flower-loop flower`**（或无参数且本窗口名为 `agent-flower`）：
-  1. 调用 `ListAgents` 核对 4 个对等窗口在线与名称状态，向它们广播通讯录并锚定各自定位。
-  2. 只读核查 `git status -s`、`git log -n 5 --oneline`、`trellis channel list` 掌握工作区基线。
-  3. 统筹两只 `*-find` 启动请求链路 + B.1 后台只读巡检，建立持续更新的汇总汇报文档（重点列出所有「判定预期内」项交由用户把关），全程把关文件锁、Worker 配额、双道反过度防御审查与发版 Loop。
-- **`/flower-loop cc-find`**：确认本窗口为 `agent-cc-find`（严守 0 写入、不占 worker、不碰 AGY），立即用 `SendMessage` 向 `agent-flower` 报到，开始只读巡检 US 网关 + `new-api` CC V1/V2 异常与 CC/公共后台日志，按固定三段式输出（实锤 Bug 同步移交 `agent-cc`）。
-- **`/flower-loop agy-find`**：确认本窗口为 `agent-agy-find`（严守 0 写入、不占 worker、不碰 CC），立即用 `SendMessage` 向 `agent-flower` 报到，开始只读巡检 US/远端节点 + `new-api` AGY 异常与 AGY 专属后台日志，按固定三段式输出（实锤 Bug 同步移交 `agent-agy`）。
-- **`/flower-loop cc`**：确认本窗口为 `agent-cc`（专注 CC V1/V2 与公共编排修复，通过 `trellis channel` 调度 Codex + 独立验证），只读检查工作区与 `trellis channel list` 后立即用 `SendMessage` 向 `agent-flower` 报到就绪，待接收 `agent-cc-find` 移交并报备拆批文件清单后开工。
-- **`/flower-loop agy`**：确认本窗口为 `agent-agy`（专注 AGY V2 修复，通过 `trellis channel` 调度 Codex + 独立验证 + 登记包重建），只读检查工作区与 `trellis channel list` 后立即用 `SendMessage` 向 `agent-flower` 报到就绪，待接收 `agent-agy-find` 移交并报备拆批文件清单后开工。
-- **`/flower-loop bootstrap`**：运行 `python3 .claude/skills/flower-loop/scripts/launch_flower_loop.py --mode print` 或阅读 `references/bootstrap-prompts.md`，输出一键拉起命令给用户。
+1. **发版与 CI 盯盘**：本批实锤 Bug 清零且工作区干净后，按 `deploy/flower2api/SYSTEM-UPDATES.md` 校验 `verify_database_definitions.py`、更新 `platform-release.json`、精确提交并推送 `flower2api`、触发 `gh workflow run v3-release.yml --ref flower2api -f publish=true` 并 `gh run watch` 盯盘。
+2. **`us` 在线升级与验活**：CI 绿灯后，按 `references/monitoring-and-upgrade.md` 经 `us` 更新器 Unix Socket 完成 `check → prepare → install` → 核验 `main`/`de` 同步至目标版 `ready` → 核对 AGY 内核摘要 → 核验全部容器 `tcp_mtu_probing = 1`（若重建 `gateway`/`orchestrator` 回退 `0` 立即 `nsenter` 热恢复）→ 立刻拉起 `agent-cc-find` / `agent-agy-find` 做升级后四维回归。
+3. **24 小时周期监控闭环**：在 `agent-flower` 中使用 `CronCreate` 注册每 30 分钟错峰巡检（如 `17,47 * * * *`，远小于 `gateway` 2.7h 日志轮转窗口；注意 7 天自动过期及服务重启后需 `CronList` 核查补建）。
+
+---
+
+## 五、按参数执行指令（收到 `/flower-loop [参数]` 时）
+
+- **`/flower-loop`** 或 **`/flower-loop flower`**（默认主控入口）：
+  1. 调用 `ListAgents`、`CronList` 并只读核查 `git status -s`、`git log -n 5 --oneline`、`trellis channel list`；如无周期巡检任务，注册 `17,47 * * * *` 监控。
+  2. 并行拉起 `Agent(subagent_type="agent-cc-find")` 与 `Agent(subagent_type="agent-agy-find")`（问题多时可按维度继续分片扇出）。
+  3. 收到三段式报告后透明汇报用户，并按零交集文件锁弹性拉起 1～N 个 `agent-cc` / `agent-agy` 推进修复 → 主控二审精确提交 → 发版升级 → 回归 Loop。
+- **`/flower-loop patrol`**（单次周期巡检唤醒）：按 `references/monitoring-and-upgrade.md` 第三节快扫与响应。
+- **`/flower-loop bootstrap`**：运行 `python3 .claude/skills/flower-loop/scripts/launch_flower_loop.py --mode print` 输出启动命令。
+- **兼容旧五窗参数（`cc` / `cc-find` / `agy` / `agy-find`）**：若用户用 `--legacy-5pane` 开了独立窗口，直接按对应 `.claude/agents/agent-<role>.md` 角色职责运转，并通过 `SendMessage` 向 `agent-flower` 报到协同。

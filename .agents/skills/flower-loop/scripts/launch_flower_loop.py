@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Flower Loop（花环五窗协同闭环）一键拉起脚本（纯标准库）。
+"""Flower Loop v2（单主控 + 内部具名子 Agent 协同闭环）一键拉起脚本（纯标准库）。
 
-支持统一指定或按角色单独覆盖模型（默认 gemini-4-neon[1m]），
-启动时自动通过 `-n` 设置五窗会话名（免手动 /rename），支持 print / tmux / wt 及单角色直启。
+默认采用高效单主控模式：仅拉起 1 个 `agent-flower` 交互窗口（默认模型 `gemini-4-neon[1m]`），
+4 个具名子 Agent（`agent-cc` / `agent-cc-find` / `agent-agy` / `agent-agy-find`）
+通过 `.claude/agents/agent-*.md` 在主控会话内并行调度并自动继承主控模型。
+如需退回旧版五独立窗口协作，可传入 `--legacy-5pane`。
 """
 
 from __future__ import annotations
@@ -31,6 +33,17 @@ def resolve_role_model(role: str, args: argparse.Namespace) -> str:
     return getattr(args, override_attr) or args.model
 
 
+def target_roles(args: argparse.Namespace) -> tuple[str, ...]:
+    """根据是否启用旧版五窗模式决定本次拉起的角色窗口集合。
+
+    @param args 命令行参数对象。
+    @return 本次需要拉起的角色元组（默认仅单主控 flower）。
+    """
+    if args.legacy_5pane:
+        return ROLES
+    return ("flower",)
+
+
 def build_claude_args(role: str, args: argparse.Namespace) -> list[str]:
     """构造单个角色窗口的 claude CLI 参数列表。
 
@@ -45,7 +58,8 @@ def build_claude_args(role: str, args: argparse.Namespace) -> list[str]:
     ]
     if args.effort:
         cmd.extend(["--effort", args.effort])
-    cmd.append(f"/flower-loop {role}")
+    slash_cmd = "/flower-loop" if (role == "flower" and not args.legacy_5pane) else f"/flower-loop {role}"
+    cmd.append(slash_cmd)
     return cmd
 
 
@@ -73,14 +87,19 @@ def launch_single(role: str, args: argparse.Namespace) -> int:
 
 
 def launch_print(args: argparse.Namespace) -> int:
-    """打印五窗可直接复制执行的启动命令。
+    """打印可直接复制执行的启动命令。
 
     @param args 命令行参数对象。
     @return 退出码 0。
     """
-    print(f"# Flower Loop 五窗启动命令（工作目录: {REPO_DIR}）")
-    print("# 提示：已自动通过 -n 设置会话名，无需手动执行 /rename\n")
-    for role in ROLES:
+    roles = target_roles(args)
+    if args.legacy_5pane:
+        print(f"# Flower Loop 旧版五窗启动命令（工作目录: {REPO_DIR}）")
+        print("# 提示：已自动通过 -n 设置五窗会话名，无需手动执行 /rename\n")
+    else:
+        print(f"# Flower Loop v2 单主控启动命令（工作目录: {REPO_DIR}）")
+        print("# 提示：仅需 1 个主控窗口；4 个具名子 Agent（.claude/agents/agent-*.md）由主控内部并行调度并继承模型\n")
+    for role in roles:
         print(f"# --- agent-{role} (model={resolve_role_model(role, args)}) ---")
         print(build_shell_command(role, args))
         print()
@@ -88,13 +107,13 @@ def launch_print(args: argparse.Namespace) -> int:
 
 
 def launch_tmux(args: argparse.Namespace) -> int:
-    """在 tmux 中一次性创建五窗协同会话。
+    """在 tmux 中创建单主控（或旧版五窗）协同会话。
 
     @param args 命令行参数对象。
     @return 成功返回 0，环境不满足返回 1。
     """
     if shutil.which("tmux") is None:
-        print("未安装 tmux，请改用 --mode wt 或 --mode print", file=sys.stderr)
+        print("未安装 tmux，请改用 --mode single / --mode wt / --mode print", file=sys.stderr)
         return 1
     check = subprocess.run(
         ["tmux", "has-session", "-t", args.tmux_session],
@@ -105,7 +124,8 @@ def launch_tmux(args: argparse.Namespace) -> int:
         print(f"tmux 会话 {args.tmux_session} 已存在，请先 attach 或指定 --tmux-session", file=sys.stderr)
         return 1
 
-    for idx, role in enumerate(ROLES):
+    roles = target_roles(args)
+    for idx, role in enumerate(roles):
         win_name = f"agent-{role}"
         shell_cmd = build_shell_command(role, args)
         if idx == 0:
@@ -119,23 +139,24 @@ def launch_tmux(args: argparse.Namespace) -> int:
                 check=True,
             )
     subprocess.run(["tmux", "select-window", "-t", f"{args.tmux_session}:agent-flower"], check=True)
-    print(f"已创建 tmux 会话 {args.tmux_session}（5 窗口），执行: tmux attach -t {args.tmux_session}")
+    print(f"已创建 tmux 会话 {args.tmux_session}（{len(roles)} 窗口），执行: tmux attach -t {args.tmux_session}")
     return 0
 
 
 def launch_wt(args: argparse.Namespace) -> int:
-    """在 Windows Terminal 中一键打开 5 个带角色标题的 WSL 标签页。
+    """在 Windows Terminal 中打开单主控（或旧版五窗）WSL 标签页。
 
     @param args 命令行参数对象。
     @return 成功返回 0，未检测到 wt.exe 返回 1。
     """
     wt_bin = shutil.which("wt.exe")
     if wt_bin is None:
-        print("未检测到 wt.exe（Windows Terminal），请改用 --mode tmux 或 --mode print", file=sys.stderr)
+        print("未检测到 wt.exe（Windows Terminal），请改用 --mode single / --mode tmux / --mode print", file=sys.stderr)
         return 1
     distro = os.environ.get("WSL_DISTRO_NAME", "").strip()
+    roles = target_roles(args)
     wt_args: list[str] = [wt_bin]
-    for idx, role in enumerate(ROLES):
+    for idx, role in enumerate(roles):
         if idx > 0:
             wt_args.append(";")
         wt_args.extend(["new-tab", "--title", f"agent-{role}"])
@@ -143,6 +164,7 @@ def launch_wt(args: argparse.Namespace) -> int:
             wt_args.extend(["wsl.exe", "-d", distro, "--", "bash", "-lc", build_shell_command(role, args)])
         else:
             wt_args.extend(["wsl.exe", "--", "bash", "-lc", build_shell_command(role, args)])
+    # 独立分离句柄与会话，避免父进程因继承 Windows Terminal 管道而阻塞超时。
     subprocess.Popen(
         wt_args,
         stdin=subprocess.DEVNULL,
@@ -151,7 +173,8 @@ def launch_wt(args: argparse.Namespace) -> int:
         start_new_session=True,
         close_fds=True,
     )
-    print(f"已在 Windows Terminal 拉起 5 个 Flower Loop 标签页（默认模型: {args.model}）")
+    mode_label = "旧版 5 窗" if args.legacy_5pane else "v2 单主控"
+    print(f"已在 Windows Terminal 拉起 Flower Loop {mode_label}标签页（模型: {resolve_role_model('flower', args)}）")
     return 0
 
 
@@ -161,17 +184,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     @param argv 可选参数列表，默认取 sys.argv[1:]。
     @return 解析后的参数对象。
     """
-    parser = argparse.ArgumentParser(description="Flower Loop 五窗协同闭环一键拉起脚本")
-    parser.add_argument("--model", default=DEFAULT_MODEL, help=f"五窗统一模型（默认: {DEFAULT_MODEL}）")
+    parser = argparse.ArgumentParser(description="Flower Loop v2（单主控 + 具名子 Agent）一键拉起脚本")
+    parser.add_argument("--model", default=DEFAULT_MODEL, help=f"默认模型（默认: {DEFAULT_MODEL}）")
     parser.add_argument("--flower-model", help="单独指定 agent-flower 模型")
-    parser.add_argument("--cc-model", help="单独指定 agent-cc 模型")
-    parser.add_argument("--cc-find-model", help="单独指定 agent-cc-find 模型")
-    parser.add_argument("--agy-model", help="单独指定 agent-agy 模型")
-    parser.add_argument("--agy-find-model", help="单独指定 agent-agy-find 模型")
+    parser.add_argument("--cc-model", help="旧版五窗模式下单独指定 agent-cc 模型")
+    parser.add_argument("--cc-find-model", help="旧版五窗模式下单独指定 agent-cc-find 模型")
+    parser.add_argument("--agy-model", help="旧版五窗模式下单独指定 agent-agy 模型")
+    parser.add_argument("--agy-find-model", help="旧版五窗模式下单独指定 agent-agy-find 模型")
     parser.add_argument("--permission-mode", default="auto", help="Claude 权限模式（默认: auto）")
     parser.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"), help="推理强度")
-    parser.add_argument("--role", choices=ROLES, help="在当前终端直接启动单个角色")
-    parser.add_argument("--mode", choices=("print", "tmux", "wt"), default="print", help="全五窗启动方式（默认: print）")
+    parser.add_argument("--role", choices=ROLES, help="在当前终端直接启动指定单个角色")
+    parser.add_argument(
+        "--mode",
+        choices=("print", "single", "tmux", "wt"),
+        default="print",
+        help="启动方式：print（仅打印）/ single（当前终端直启主控）/ tmux / wt（默认: print）",
+    )
+    parser.add_argument("--legacy-5pane", action="store_true", help="退回旧版 5 个独立窗口拉起模式")
     parser.add_argument("--tmux-session", default="flower-loop", help="tmux 会话名（默认: flower-loop）")
     return parser.parse_args(argv)
 
@@ -185,6 +214,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.role:
         return launch_single(args.role, args)
+    if args.mode == "single":
+        if args.legacy_5pane:
+            print("--mode single 仅用于单主控直启，旧版五窗请改用 --mode wt / tmux / print", file=sys.stderr)
+            return 1
+        return launch_single("flower", args)
     dispatch = {"print": launch_print, "tmux": launch_tmux, "wt": launch_wt}
     return dispatch[args.mode](args)
 
