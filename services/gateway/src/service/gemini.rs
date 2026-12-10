@@ -2962,15 +2962,19 @@ async fn execute(
         None
     };
     if let Some(search) = &search
+        && let Some(binding) = &search_binding
         && let Some(receipt) = search_receipts
             .as_ref()
             .and_then(|results| results.get(&search.query))
     {
-        if let Some(binding) = &search_binding {
-            diagnostics::selected_account(binding.account.id);
-        }
+        diagnostics::selected_account(binding.account.id);
+        // 未核验的原提交仍占用本轮搜索归属。HTTP 200 只交付已核验的成功回执。
+        let receipt = receipt.as_ref().ok_or_else(|| {
+            diagnostics::error_stage("agy_search_replay_unavailable");
+            AppError::BadGateway("AGY WebSearch 原作业没有可重读的成功回执".into())
+        })?;
         diagnostics::local_outcome("agy_search_replayed");
-        return Ok(search.response(model, receipt.as_ref(), streaming));
+        return Ok(search.response(model, receipt, streaming));
     }
     let http_request_id =
         diagnostics::current_request_id().unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -3581,6 +3585,9 @@ async fn execute(
             .and_then(|binding| binding.cutover.as_ref())
             .or(cutover.as_ref());
         if admission_cutover.is_some_and(InferenceCutover::is_cancelled) {
+            if search.is_some() {
+                return Err(websearch::cutover_error());
+            }
             return Err(AppError::AgyToolReplayUnavailable);
         }
         diagnostics::error_stage("account_selection");
@@ -3643,49 +3650,52 @@ async fn execute(
         };
     };
     if let Some(search) = search {
-        diagnostics::error_stage("agy_web_search");
         let request_id = Uuid::new_v4().to_string();
         let previous = search_binding
             .as_ref()
             .map(|binding| binding.previous_request_id.as_str());
-        let mut closing = search_binding
+        let closing = search_binding
             .as_ref()
             .and_then(|binding| binding.cutover.clone())
             .or(cutover);
-        let result = tokio::select! {
-            biased;
-            _ = async {
-                match closing.as_mut() {
-                    Some(signal) => signal.cancelled().await,
-                    None => std::future::pending().await,
-                }
-            } => None,
-            result = async {
-                if let Some(receipts) = search_receipts.as_mut() {
-                    // 上游接收状态不明时，同一原工具查询保留一次执行归属。
-                    receipts.insert(search.query.clone(), None);
-                }
-                permit.submitted();
-                let upstream = transport.send_agy(
-                    &request_id, token.id, snapshot, &model.resolved, native_model,
-                    json!({"query":search.query,"previous_request_id":previous}),
-                    AgySystemPromptPolicy::default(), deadline, false, false, false, false,
-                    AgyOperation::Search, None, None, false, false, false, false, false, None,
-                ).await.ok()?;
-                websearch::read_receipt(upstream, &request_id, current.id, deadline).await
-            } => result,
-        };
-        diagnostics::local_outcome(if result.is_some() {
-            "agy_search_completed"
-        } else {
-            "agy_search_failed"
-        });
-        if let Some(receipts) = search_receipts.as_mut()
-            && let Some(receipt) = receipts.get_mut(&search.query)
-        {
-            *receipt = result.clone();
-        }
-        return Ok(search.response(&model.requested, result.as_ref(), streaming));
+        let receipt = search
+            .submit(
+                search_receipts.as_deref_mut(),
+                closing,
+                &request_id,
+                current.id,
+                deadline,
+                async {
+                    permit.submitted();
+                    transport
+                        .send_agy(
+                            &request_id,
+                            token.id,
+                            snapshot,
+                            &model.resolved,
+                            native_model,
+                            json!({"query":search.query,"previous_request_id":previous}),
+                            AgySystemPromptPolicy::default(),
+                            deadline,
+                            false,
+                            false,
+                            false,
+                            false,
+                            AgyOperation::Search,
+                            None,
+                            None,
+                            false,
+                            false,
+                            false,
+                            false,
+                            false,
+                            None,
+                        )
+                        .await
+                },
+            )
+            .await?;
+        return Ok(search.response(&model.requested, &receipt, streaming));
     }
     let PreparedGenerationPrompt {
         wire_body,
@@ -7805,6 +7815,215 @@ async fn side_query_tool_turn_fixture() -> (Arc<GeminiService>, ApiToken, ToolTu
     (service, token, turn, backfill)
 }
 
+/// 建立持有真实账号许可的 WebSearch 工具轮。@return 会话服务、账号服务、令牌和原工具轮。
+#[cfg(test)]
+async fn websearch_tool_turn_fixture()
+-> (Arc<GeminiService>, Arc<AccountService>, ApiToken, ToolTurn) {
+    use chrono::Duration as ChronoDuration;
+
+    use crate::model::account::AccountAuthType;
+    use crate::store::{
+        account_store::AccountStore, memory::MemoryStore, settings_store::SettingsStore,
+    };
+
+    let (service, token, mut turn, _) = side_query_tool_turn_fixture().await;
+    let pool = service.receipts.0.clone();
+    let store = Arc::new(AccountStore::new(pool.clone(), "sqlite".into()));
+    turn.account.email = "websearch@example.test".into();
+    turn.account.auth_type = AccountAuthType::Oauth;
+    turn.account.access_token = "synthetic-at".into();
+    turn.account.refresh_token = "synthetic-rt".into();
+    turn.account.expires_at = Some(Utc::now() + ChronoDuration::hours(1));
+    turn.account.usage_data = json!({"capabilities": {"model_mappings": {"gemini-synthetic": 36}}});
+    store.create(&mut turn.account).await.unwrap();
+    let account_svc = Arc::new(AccountService::new(
+        store,
+        Arc::new(MemoryStore::new()),
+        Arc::new(SettingsStore::new(pool)),
+    ));
+    turn.admission = Some(
+        acquire_admission(&account_svc, &turn.account, turn.deadline)
+            .await
+            .unwrap(),
+    );
+    // 错误地址由真实发送逻辑拒绝，以便核对公开入口的传输错误和重试。
+    turn.transport = Arc::new(PreparedTransport::agy_tui_test_fixture(
+        turn.account.id,
+        "invalid-sender-url".into(),
+        "fixture-env".into(),
+        1,
+        false,
+    ));
+    turn.previous_request_id = Uuid::new_v4().to_string();
+    turn.calls = vec![json!({"id":"search","name":"WebSearch","args":{"query":"合成查询"}})];
+    turn.search = SearchTurn::new(&turn.calls);
+    (service, account_svc, token, turn)
+}
+
+/// 搜索回调沿原账号许可匹配派生轮，并保持独立子代理、关停和到期边界。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn websearch_claims_base_scope_without_crossing_agents() {
+    let (service, _account_svc, token, mut turn) = websearch_tool_turn_fixture().await;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-claude-code-session-id",
+        "synthetic-main".parse().unwrap(),
+    );
+    let main = RequestSession::agy_messages(token.id, &headers, &Value::Null);
+    let compacted =
+        RequestSession::agy_messages(token.id, &headers, &Value::Null).agy_compacted("压缩摘要");
+    headers.insert("x-claude-code-agent-id", "child".parse().unwrap());
+    let child = RequestSession::agy_messages(token.id, &headers, &Value::Null);
+    headers.insert("x-claude-code-agent-id", "another-child".parse().unwrap());
+    let other_child = RequestSession::agy_messages(token.id, &headers, &Value::Null);
+    turn.base_session_scope = main.agy_base_scope(token.id);
+    let admission = turn.admission.as_ref().unwrap().clone();
+    let transport = turn.transport.clone();
+    let model = turn.model.requested.clone();
+    let previous = turn.previous_request_id.clone();
+    let account_id = turn.account.id;
+    let source = "source-search";
+    service.registry().turns.insert(source.into(), turn);
+
+    for (owner, incoming, linked) in [
+        (&compacted, &main, true),
+        (&child, &main, true),
+        (&child, &child, true),
+        (&main, &child, false),
+        (&compacted, &child, false),
+        (&child, &other_child, false),
+    ] {
+        service
+            .registry()
+            .turns
+            .get_mut(source)
+            .unwrap()
+            .session_scope = owner.key().map(str::to_owned);
+        let claim = service
+            .claim_search(&token, &model, incoming.key(), "合成查询")
+            .unwrap();
+        assert_eq!(claim.is_some(), linked);
+        if let Some(claim) = claim {
+            assert_eq!(claim.account.id, account_id);
+            assert_eq!(claim.previous_request_id, previous);
+            assert!(Arc::ptr_eq(&claim.admission, &admission));
+            assert!(Arc::ptr_eq(&claim.transport, &transport));
+        }
+    }
+    assert!(matches!(
+        service.claim_search(&token, &model, main.key(), "另一查询"),
+        Err(AppError::BadRequest(_))
+    ));
+    assert!(
+        service
+            .claim_search(&token, "gemini-other", main.key(), "合成查询")
+            .unwrap()
+            .is_none()
+    );
+    let other_token = ApiToken {
+        id: token.id + 1,
+        ..token.clone()
+    };
+    assert!(
+        service
+            .claim_search(&other_token, &model, main.key(), "合成查询")
+            .unwrap()
+            .is_none()
+    );
+
+    service
+        .registry()
+        .turns
+        .get_mut(source)
+        .unwrap()
+        .physical_closed = true;
+    assert!(
+        service
+            .claim_search(&token, &model, main.key(), "合成查询")
+            .unwrap()
+            .is_none()
+    );
+    {
+        let mut registry = service.registry();
+        let turn = registry.turns.get_mut(source).unwrap();
+        turn.physical_closed = false;
+        turn.deadline = Instant::now();
+    }
+    assert!(
+        service
+            .claim_search(&token, &model, main.key(), "合成查询")
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// 真实私有发送失败后，Messages 同查询会再次发送。终态未知的旧占位仍返回公开错误。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn websearch_messages_transport_error_does_not_poison_replay() {
+    use axum::body::to_bytes;
+
+    let (service, account_svc, token, mut turn) = websearch_tool_turn_fixture().await;
+    let query = "合成查询";
+    let model = turn.model.requested.clone();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-claude-code-session-id",
+        "synthetic-main".parse().unwrap(),
+    );
+    let session = || RequestSession::agy_messages(token.id, &headers, &Value::Null);
+    turn.base_session_scope = session().agy_base_scope(token.id);
+    turn.session_scope = session().agy_compacted("压缩摘要").key().map(str::to_owned);
+    service
+        .registry()
+        .turns
+        .insert("source-search".into(), turn);
+    let receipts = service
+        .claim_search(&token, &model, session().key(), query)
+        .unwrap()
+        .unwrap()
+        .receipts
+        .clone();
+
+    let request = || async {
+        let request = json!({"model":model,"max_tokens":128,"stream":true,
+            "messages":[{"role":"user","content":query}],
+            "tools":[{"type":"web_search_20250305","name":"web_search"}]});
+        let response = generate_messages(
+            service.clone(),
+            account_svc.clone(),
+            token.clone(),
+            MessagesIngress {
+                raw: Bytes::from(request.to_string()),
+                request,
+                headers: headers.clone(),
+                session: session(),
+                auxiliary: MessagesAuxiliary::None,
+                started: Instant::now(),
+                cutover: None,
+                full_egress: false,
+            },
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+        assert_eq!(body["type"], "error");
+        body
+    };
+    for _ in 0..2 {
+        assert_eq!(request().await["error"]["message"], "AGY提交状态待对账");
+        assert!(receipts.lock().await.is_empty());
+    }
+    receipts.lock().await.insert(query.into(), None);
+    assert_eq!(
+        request().await["error"]["message"],
+        "AGY WebSearch 原作业没有可重读的成功回执"
+    );
+    assert!(matches!(receipts.lock().await.get(query), Some(None)));
+}
+
 /// 核对派生会话的侧路解绑、子代理首轮隔离及原工具回填。@return 无。
 #[cfg(test)]
 #[tokio::test]
@@ -9678,10 +9897,11 @@ async fn drive(
                 if let Some(tool_deadline) = tool_deadline {
                     reader.deadline = tool_deadline;
                     let configured_mode = transport.tool_continuation_mode();
-                    let search = matches!(protocol, ResponseProtocol::Messages)
-                        .then(|| explicit_session.clone())
-                        .flatten()
-                        .and_then(|session| SearchTurn::new(session, &calls));
+                    let search = if matches!(protocol, ResponseProtocol::Messages) && explicit_session.is_some() {
+                        SearchTurn::new(&calls)
+                    } else {
+                        None
+                    };
                     let park_tui = tui && search.is_none() && explicit_session.is_some()
                         && matches!(protocol, ResponseProtocol::Messages)
                         && tui_tool_parking_offered(native, &calls, native_agent);

@@ -32,7 +32,8 @@ _METHODS = {'internal/send': 'POST', 'internal/native/status': 'GET', 'internal/
     'internal/native/prepare-switch': 'POST', 'internal/native/prepare/cancel': 'POST',
     'internal/native/messages': 'POST', 'internal/status': 'GET', **_TUI_METHODS}
 _AGY_METHODS = {'internal/agy/prepare': 'POST', 'internal/agy/generate': 'POST',
-    'internal/agy/tools': 'POST', 'internal/agy/cancel': 'POST', 'internal/agy/warm': 'POST', 'internal/status': 'GET'}
+    'internal/agy/search': 'POST', 'internal/agy/tools': 'POST', 'internal/agy/cancel': 'POST',
+    'internal/agy/warm': 'POST', 'internal/status': 'GET'}
 _INSTALL_INFERENCE = frozenset(('internal/send', 'internal/native/messages',
     'internal/tui-v2/prepare', 'internal/tui-v2/send', 'internal/tui-v2/repair'))
 _HOP_HEADERS = {b'connection', b'keep-alive', b'proxy-authenticate', b'proxy-authorization',

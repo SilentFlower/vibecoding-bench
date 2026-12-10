@@ -156,6 +156,38 @@ class ClusterTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('x-v3-relay-token', headers)
         self.assertNotIn('x-private-hop', headers)
 
+    async def test_search_relay_requires_an_agy_binding_and_post(self) -> None:
+        """用真实节点归属验证搜索按 AGY 账号和 HTTP 方法准入。@return 无。"""
+        agy_environment = 'd' * 32
+        agy_account = 7
+        with closing(self.database()) as connection, connection:
+            connection.execute('INSERT INTO account_environments(environment_id,name,fingerprint_json,generation) '
+                "VALUES(?,'agy:7','{}',2)", (agy_environment,))
+            connection.execute('INSERT INTO platform_api_environments(gateway_account_id,environment_id,platform) '
+                "VALUES(?,?,'antigravity')", (agy_account, agy_environment))
+            connection.execute('UPDATE agy_node_assignments SET node_id=? WHERE account_id=?',
+                (self.node_id, agy_account))
+        self.registry.register(replace(self.entry, account_id=agy_account, environment_id=agy_environment, agy=True))
+        cc_path = self.path.replace('/internal/send', '/internal/agy/search')
+        agy_path = cc_path.replace(self.entry.environment_id, agy_environment)
+        body = b'{"query":"synthetic","previous_request_id":null}'
+
+        cc = await self.client.post(cc_path, content=body, headers=self.headers())
+        wrong_method = await self.client.get(agy_path, headers=self.headers())
+        for rejected in (cc, wrong_method):
+            self.assertEqual(404, rejected.status_code)
+            self.assertEqual('before-send', rejected.headers['x-v3-transport-error'])
+        self.assertEqual([], self.requests)
+
+        response = await self.client.post(agy_path, content=body, headers=self.headers())
+        self.assertEqual(201, response.status_code)
+        self.assertEqual('节点原始响应'.encode(), response.content)
+        path, headers, received = self.requests[0]
+        self.assertEqual(1, len(self.requests))
+        self.assertEqual('agy/search', path)
+        self.assertEqual('Bearer ' + self.secret, headers['authorization'])
+        self.assertEqual(body, received)
+
     async def test_status_relay_reuses_ssl_context_and_releases_each_stream(self) -> None:
         """同一路由连续转发时复用证书上下文，并按次释放原节点活动。:return: None。"""
         path = self.path.rsplit('/', 1)[0] + '/status'

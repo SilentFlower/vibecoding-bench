@@ -1737,10 +1737,13 @@ def verify_messages_search(request, wait_idle, database):
         database.execute("UPDATE accounts SET usage_data=? WHERE id=1", (usage,))
     for query, success in [('Empty search fixture',True),('Failed search fixture',False),('Tool isolation fixture',False)]:
         status,raw=request(path,search(query))
-        require(status==200, f'独立 WebSearch 未正常结束：{status} {raw[:350]!r}')
-        content=json.loads(raw)['content'][1]['content']
-        require(content==([] if success else {'type':'web_search_tool_result_error','error_code':'unavailable'}),
-            f'搜索空结果和故障合同异常：{content!r}')
+        response=json.loads(raw)
+        if success:
+            require(status==200 and response['content'][1]['content']==[]
+                and response['usage']['server_tool_use']['web_search_requests']==1,
+                f'已核验的空搜索结果异常：{status} {raw[:350]!r}')
+        else:
+            require(status==502 and response['type']=='error', f'搜索执行故障未返回公开错误：{status} {raw[:350]!r}')
         wait_idle()
     require(not list(Path('/native/agy/kernels').glob('*/*/state/search-*')), '搜索凭据目录未回收')
     require(not Path('/state/forbidden-search-probe').exists(), '独立 WebSearch 运行了未授权的命令工具')
@@ -1810,7 +1813,12 @@ def verify_tui_search(request, wait_idle):
     require([json.loads(line) for line in deliveries] == [[tool['id']]], 'V2 关联工具回填未恰好送达一次')
 
     status, raw = request(path, search('Empty search fixture'))
-    require(status == 200 and json.loads(raw)['content'][1]['content'] == [], f'V2 独立搜索空回执异常：{raw[:350]!r}')
+    response = json.loads(raw)
+    require(status == 200 and response['content'][1]['content'] == []
+        and response['usage']['server_tool_use']['web_search_requests'] == 1, f'V2 独立搜索空回执异常：{raw[:350]!r}')
+    wait_idle()
+    status, raw = request(path, search('Failed search fixture'))
+    require(status == 502 and json.loads(raw)['type'] == 'error', f'V2 搜索执行故障未返回公开错误：{status} {raw[:350]!r}')
     wait_idle()
     verify_messages_search_cancel(search('Cancelled search fixture'))
     return {'passed': True, 'v2_websearch': True, 'linked_calls': len(grounded), 'independent_search': True,
