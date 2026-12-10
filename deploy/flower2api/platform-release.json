@@ -1,5 +1,5 @@
 {
   "schema_version": 1,
-  "version": "v1.60.2",
-  "changes": "- 修复远端节点维护 restoring 阶段中断重试陷入原角色代次死循环的问题：新增跨版存量 restoring 作业自动核验收口与同操作 gen+1 幂等跳过，补齐安装异常脱敏栈帧定位日志，并放行升级排空期（draining）的取消控制端点透传。\n- 修复升级重启后 AGY 触发 503 tool_continuation 与永久 409 无法自愈的问题：沿历史恢复取得发送权及落盘 orphaned 时原子置位 source_closed=1、跳过已终结 orphaned 回执的失效 503 重放并兼容直接自愈存量脏回执，同时将 V2 流式首字超时推迟至准备与准入完成后起算，避免节点同步等待吃光 120s 预算。\n- 修复 AGY 长时间空闲后本地会话 .db 缺失触发 agy_tui_session_missing 永久 503 死循环的问题：将该码纳入热状态失配自动触发 history_fork 冷导入自愈（兼容回执过期后的多轮历史），并补齐拒绝事件脱敏日志。\n- 安装说明：数据库迁移合同保持 v27（无新库迁移），无 AGY 内核登记包变更；升级后滞留在 restoring 阶段的远端节点与存量 orphaned 回执均无需人工干预即可自动自愈。"
+  "version": "v1.60.3",
+  "changes": "- 修复 Debian 13 CRIU AppArmor 权限（新增 SYS_ADMIN/SYS_PTRACE/CHECKPOINT_RESTORE 能力与 unconfined 安全配置）、SSH 黑洞隧道死链超时回收（15s 有界控制超时与隧道失活清理）及环境隔离过渡态额度采样忙碌回退。\n- 修复 Claude Code V2 两类核心异常：1）将无在途认领的 receipt_mismatch 纳入原发送器发送前分流证明，消除活跃占位行导致的 5 分钟 409 自锁；2）将 native293 与 tui_v2 的子代理提醒锚定至首条真实用户消息并顺移尾部 cache_control 断点，根治多轮对话反复移动提醒导致的前缀缓存重建与 71-token 未缓存尾块。\n- 修复 Antigravity V2 三类高频故障：1）扩展 tui_cli_format 正则识别 workload/* 等组合客户端标签，避免定时/后台请求跳过压缩摘要路径触发 600K-942K 大缓存抖动；2）支持有界多行 Previous 进度摘要及跳过工具结果轮中的 system-reminder 并在非工具轮保守本地兜底，避免后台进度摘要抢占子代理工作进程；3）将热续轮送达前原生工具回执失配与零输出 401/403 物理收口结算为 orphaned，使同体重试通过历史分叉自愈而不再陷入 1 小时 409 死锁。\n- 安装说明：数据库迁移合同保持 v27（无新库迁移），无 AGY 内核登记包变更；升级后节点与网关将自动生效全部修复。"
 }
