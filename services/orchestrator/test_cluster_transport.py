@@ -764,3 +764,37 @@ class ClusterTransportRecoveryTests(_ClusterTransportFixture):
                 self.assertEqual([(8, None)], observed, url)
         self.assertEqual({}, self.registry.active)
         self.assertEqual({}, self.gate.active)
+
+    async def test_send_request_error_logs_sanitized_warning_and_returns_502(self) -> None:
+        """发送阶段抛出 RequestError 时输出脱敏结构化告警日志并维持 502 与已提交头部。:return: None。"""
+        tui_send_path = self.path.replace('/internal/send', '/internal/tui-v2/send')
+        status_path = self.path.replace('/internal/send', '/internal/status')
+        for error, method, url, expected_path in (
+            (RemoteProtocolError(self.secret), 'POST', tui_send_path, 'internal/tui-v2/send'),
+            (ReadTimeout(self.secret), 'GET', status_path, 'internal/status'),
+        ):
+            error_type = type(error).__name__
+            with self.subTest(error_type=error_type):
+                self.node.reset_mock()
+                self.node.tunnel_alive.return_value = True
+                self.node.tunnel_pid.return_value = 123
+                sender = Mock(side_effect=error)
+                with patch('cluster_transport.AsyncHTTPTransport', return_value=MockTransport(sender)), \
+                        self.assertLogs('cluster_transport', level='WARNING') as logs:
+                    response = await self.client.request(method, url,
+                        content=b'{"secret_payload":"sensitive"}' if method == 'POST' else None,
+                        headers=self.headers())
+                self.assertEqual(502, response.status_code)
+                self.assertEqual('submitted', response.headers['x-v3-transport-error'])
+                self.assertEqual('节点传输中断，提交结果需要核对', response.json()['detail'])
+                self.assertEqual([
+                    f'节点传输发送中断 node_key={self.entry.node_key} '
+                    f'environment_id={self.entry.environment_id} path={expected_path} '
+                    f'error_type={error_type} tunnel_pid=123'
+                ], [record.getMessage() for record in logs.records])
+                self.assertNotIn(self.secret, logs.records[0].getMessage())
+                self.assertNotIn('sensitive', logs.records[0].getMessage())
+                self.assertNotIn('central-private-token', logs.records[0].getMessage())
+                self.node.invalidate_tunnel.assert_called_once_with(self.entry.environment_id, pid=123)
+                self.assertEqual(0, self.registry.account_streams(1))
+                self.assertEqual({}, self.gate.active)

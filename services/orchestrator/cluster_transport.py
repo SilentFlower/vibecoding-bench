@@ -414,6 +414,9 @@ def node_transport_router(registry) -> APIRouter:
                 raise HTTPException(499, '调用方已断开')
             upstream = sending.result()
         except RequestError as error:
+            logging.getLogger(__name__).warning(
+                '节点传输发送中断 node_key=%s environment_id=%s path=%s error_type=%s tunnel_pid=%s',
+                node_key, environment_id, path, type(error).__name__, tunnel_pid)
             await cleanup()
             # SSH -L 隧道会先在本机 UDS accept 连接，网络黑洞或远端断链往往触发 ReadTimeout / RemoteProtocolError；
             # 按本次使用的隧道 pid 精准失效旧进程，避免后续请求继续命中僵死隧道，同时不误伤并发新建的隧道。
