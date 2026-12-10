@@ -1921,27 +1921,29 @@ impl GeminiService {
                 Err(mismatch())
             }
         };
-        let closing = receipt
-            .as_ref()
-            .filter(|entry| {
-                entry.phase == "sending"
-                    && entry.body == body_key
-                    && entry.token == token.id
-                    && eligible(entry.account)
-                    && entry.scope == receipt_scope(&entry.scope, explicit_session)
-            })
-            .and_then(|entry| {
-                self.registry()
-                    .replays
-                    .get(&entry.key)
-                    .filter(|replay| replay.deadline() <= Instant::now())
-                    .cloned()
-            });
-        if let Some(replay) = closing {
-            replay
-                .wait_terminal(deadline.min(Instant::now() + AGY_JOB_CLOSE_LIMIT))
-                .await;
-            receipt = self.receipts.find(&key).await?;
+        if let Some(entry) = receipt.as_ref().filter(|entry| {
+            entry.phase == "sending"
+                && entry.body == body_key
+                && entry.token == token.id
+                && eligible(entry.account)
+                && entry.scope == receipt_scope(&entry.scope, explicit_session)
+        }) {
+            let replay = self.registry().replays.get(&entry.key).cloned();
+            // 读到 sending 后，后台可能已结算并终结或摘除重放。
+            if replay
+                .as_ref()
+                .is_none_or(|replay| replay.is_closing(Instant::now()) || !replay.pending())
+            {
+                if let Some(replay) = replay {
+                    replay
+                        .wait_terminal(deadline.min(Instant::now() + AGY_JOB_CLOSE_LIMIT))
+                        .await;
+                    if replay.pending() {
+                        return Err(AppError::AgyToolReplayUnavailable);
+                    }
+                }
+                receipt = self.receipts.find(&key).await?;
+            }
         }
         let has_suffix = has_followup_after_results(batch.contents, system_context);
         let new_input = user_followup && has_suffix;
@@ -2021,14 +2023,29 @@ impl GeminiService {
                 }
             });
             let mut fork = key.history_fork(session, &body_key, fallback.clone(), None);
-            if let Some(saved) = self.receipts.find_history_fork(&fork).await? {
+            let mut refreshed_sending = false;
+            while let Some(saved) = self.receipts.find_history_fork(&fork).await? {
                 if !eligible(saved.account) || saved.scope != tool_scope(true, explicit_session) {
                     return Err(mismatch());
                 }
-                if let Some(replay) =
-                    scoped_replay(&saved).filter(|replay| readable(&saved, replay))
-                {
-                    return Ok(Some(Continuation::Replay(replay)));
+                if let Some(replay) = scoped_replay(&saved) {
+                    if replay.is_closing(Instant::now()) {
+                        replay
+                            .wait_terminal(deadline.min(Instant::now() + AGY_JOB_CLOSE_LIMIT))
+                            .await;
+                        if replay.pending() {
+                            return Err(AppError::AgyToolReplayUnavailable);
+                        }
+                        continue;
+                    }
+                    if readable(&saved, &replay) {
+                        return Ok(Some(Continuation::Replay(replay)));
+                    }
+                }
+                if saved.phase == "sending" && !refreshed_sending {
+                    // 收口可能在读到 sending 后撤回回执或结束重放，先用结算后的分支身份。
+                    refreshed_sending = true;
+                    continue;
                 }
                 if saved.phase == "success" && saved.recovered {
                     return Err(AppError::AgyToolResponseExpired);
@@ -2448,6 +2465,7 @@ impl GeminiService {
 
     /// 定位同文文本续问。原响应仍可读时共享，前一次执行不可重读时沿同一前缀认领下一次独立执行。
     /// @param key 首次身份。@param body 正文摘要。@param token 调用方。@param session 公开会话。
+    /// @param deadline 本次请求截止，用于有界等待原回执结算。
     /// @return 可重读的原响应，或本次认领使用的身份及后继回执。
     async fn text_history_replay(
         &self,
@@ -2455,41 +2473,64 @@ impl GeminiService {
         body: &str,
         token: &ApiToken,
         session: &str,
+        deadline: Instant,
     ) -> Result<Continuation, AppError> {
         let allowed = token.allowed_account_ids();
         let blocked = token.blocked_account_ids();
         let eligible = |account| {
             !blocked.contains(&account) && (allowed.is_empty() || allowed.contains(&account))
         };
-        let latest = self.receipts.find_history_fork(key).await?;
-        if let Some(receipt) = &latest
-            && (receipt.token != token.id
-                || !eligible(receipt.account)
-                || receipt.scope != tool_scope(true, Some(session))
-                || receipt.body != body)
-        {
-            return Err(tool_mismatch(None));
-        }
-        let current = latest
-            .as_ref()
-            .map_or(key.exact.as_str(), |receipt| receipt.key.as_str());
-        let replay = self
-            .registry()
-            .replays
-            .get(current)
-            .filter(|replay| replay.retained(Instant::now()))
-            .cloned();
-        if let Some(replay) = replay {
-            if !eligible(replay.account_id)
-                || replay.session_scope.as_deref() != Some(session)
-                || replay.body_key != body
+        let mut refreshed_sending = false;
+        let latest = loop {
+            let latest = self.receipts.find_history_fork(key).await?;
+            if let Some(receipt) = &latest
+                && (receipt.token != token.id
+                    || !eligible(receipt.account)
+                    || receipt.scope != tool_scope(true, Some(session))
+                    || receipt.body != body)
             {
                 return Err(tool_mismatch(None));
             }
-            if replay.text_history_readable() {
-                return Ok(Continuation::Replay(replay));
+            let current = latest
+                .as_ref()
+                .map_or(key.exact.as_str(), |receipt| receipt.key.as_str());
+            let replay = self
+                .registry()
+                .replays
+                .get(current)
+                .filter(|replay| replay.retained(Instant::now()))
+                .cloned();
+            if let Some(replay) = replay {
+                if !eligible(replay.account_id)
+                    || replay.session_scope.as_deref() != Some(session)
+                    || replay.body_key != body
+                {
+                    return Err(tool_mismatch(None));
+                }
+                if replay.is_closing(Instant::now()) {
+                    replay
+                        .wait_terminal(deadline.min(Instant::now() + AGY_JOB_CLOSE_LIMIT))
+                        .await;
+                    if replay.pending() {
+                        return Err(AppError::AgyToolReplayUnavailable);
+                    }
+                    continue;
+                }
+                if replay.text_history_readable() {
+                    return Ok(Continuation::Replay(replay));
+                }
             }
-        }
+            if !refreshed_sending
+                && latest
+                    .as_ref()
+                    .is_some_and(|receipt| receipt.phase == "sending")
+            {
+                // 回执可能已撤回且重放也被摘除，用最新前缀记录确定下一次认领键。
+                refreshed_sending = true;
+                continue;
+            }
+            break latest;
+        };
         let Some(previous) = latest else {
             return Ok(Continuation::History(key.clone(), body.to_owned(), None));
         };
@@ -3036,7 +3077,7 @@ async fn execute(
         let identity = ReplayKey::new(token.id, model, &body)?.digest();
         let key = BatchKey::text_history(token.id, model, session, &identity);
         if let Continuation::Replay(replay) = service
-            .text_history_replay(&key, &identity, &token, session)
+            .text_history_replay(&key, &identity, &token, session, deadline)
             .await?
         {
             return replay_response(replay, streaming, protocol, model).await;
@@ -3469,6 +3510,7 @@ async fn execute(
                     identity,
                     &token,
                     explicit_session.expect("文本历史绑定到公开会话"),
+                    deadline,
                 )
                 .await?
             {
@@ -3773,6 +3815,9 @@ async fn execute(
     }
     let tui_sse_keepalive = transport.agy_tui_long_stream(streaming);
     let replay = claim.as_ref().map(|claim| {
+        claim
+            .replay
+            .set_first_output_deadline(first_output_deadline);
         if tui_sse_keepalive {
             claim.replay.enable_tui_sse_keepalive();
         }
@@ -4660,6 +4705,13 @@ impl GeminiOutput {
             .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
+    fn set_first_output_deadline(&mut self, deadline: Option<Instant>) {
+        self.first_output_deadline = deadline;
+        if let Some(replay) = &self.replay {
+            replay.set_first_output_deadline(deadline);
+        }
+    }
+
     /// 工具结果确认送达后，将首真实输出截止重置为不超过总生成截止的有界窗口，
     /// 避免 30 分钟长流预算下上游静默挂死；收到真实内容或 `tool_start` 后由 `send` 清空该截止。
     /// @param delivered_at 核验送达的单调时刻。
@@ -4671,8 +4723,9 @@ impl GeminiOutput {
         deadline: Instant,
     ) {
         if !self.first_output_ready {
-            self.first_output_deadline =
-                Some(deadline.min(delivered_at + self.delivered_first_output_timeout));
+            self.set_first_output_deadline(Some(
+                deadline.min(delivered_at + self.delivered_first_output_timeout),
+            ));
         }
     }
 
@@ -4715,7 +4768,7 @@ impl GeminiOutput {
         if sent.is_ok() || self.replay.is_some() {
             if first_ready {
                 // 服务端控制帧和仅用量帧继续等正文，已发送的有效帧切回本轮原截止。
-                self.first_output_deadline = None;
+                self.set_first_output_deadline(None);
             }
             return Ok(first_ready && sent.is_ok());
         }
@@ -5036,14 +5089,25 @@ async fn delivered_first_output_deadline_caps_long_stream_and_allows_live_output
     let (tx, mut rx) = mpsc::channel(8);
     let started = Instant::now();
     let long_deadline = started + Duration::from_secs(AGY_TUI_STREAM_SECONDS);
+    let replay = Arc::new(ToolReplay::new(
+        1,
+        "fixture".into(),
+        None,
+        long_deadline,
+        None,
+        Arc::new(Semaphore::new(8192)),
+    ));
     let mut output = GeminiOutput {
         primary: Some(tx),
-        replay: None,
+        replay: Some(replay.clone()),
         protocol: ResponseProtocol::Messages,
-        first_output_deadline: Some(started + AGY_TUI_FIRST_OUTPUT_TIMEOUT),
+        first_output_deadline: None,
         delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
         first_output_ready: false,
     };
+    let initial_deadline = started + AGY_TUI_FIRST_OUTPUT_TIMEOUT;
+    output.set_first_output_deadline(Some(initial_deadline));
+    assert!(replay.is_closing(initial_deadline));
     let delivered_at = started + Duration::from_secs(2);
     assert!(
         !output
@@ -5056,10 +5120,12 @@ async fn delivered_first_output_deadline_caps_long_stream_and_allows_live_output
         output.first_output_deadline,
         Some(delivered_at + Duration::from_secs(240))
     );
+    assert!(!replay.is_closing(initial_deadline));
     // 非长流总截止更短时，送达窗口不得超过原生成总截止。
     let short_deadline = delivered_at + Duration::from_secs(100);
     output.reset_first_output_deadline_after_delivery(delivered_at, short_deadline);
     assert_eq!(output.first_output_deadline, Some(short_deadline));
+    assert!(replay.is_closing(short_deadline));
     output.reset_first_output_deadline_after_delivery(delivered_at, long_deadline);
     // 仅用量帧和空白文本均不构成真实首输出，保留 240 秒截止约束。
     assert!(
@@ -5085,6 +5151,8 @@ async fn delivered_first_output_deadline_caps_long_stream_and_allows_live_output
         output.first_output_deadline,
         Some(delivered_at + Duration::from_secs(240))
     );
+    let delivered_deadline = output.first_output_deadline.unwrap();
+    assert!(replay.is_closing(delivered_deadline));
     // 收到首个真实正文后立即清空首输出截止，后续生成按完整长流截止运行。
     assert!(
         output
@@ -5097,6 +5165,7 @@ async fn delivered_first_output_deadline_caps_long_stream_and_allows_live_output
     );
     assert!(output.first_output_ready);
     assert_eq!(output.first_output_deadline, None);
+    assert!(!replay.is_closing(delivered_deadline));
     while rx.try_recv().is_ok() {}
 }
 
@@ -5446,6 +5515,7 @@ async fn tui_delivered_first_output_timeout_cancels_settles_retry_and_unlocks_re
     );
 
     // 与 execute() 保持一致：drive 完成回执结算后，由 output.fail 终结主通道与 ToolReplay。
+    assert!(replay.is_closing(started));
     output.fail(err).await;
     assert!(!replay.pending(), "超时收口后 ToolReplay 必须终结");
 
@@ -6713,7 +6783,7 @@ async fn tui_closed_tool_and_successful_text_retries_share_the_original_submissi
     text.finish_success().await;
 
     let Continuation::Replay(replay) = service
-        .text_history_replay(&text_key, &identity, &token, session)
+        .text_history_replay(&text_key, &identity, &token, session, deadline)
         .await
         .unwrap()
     else {
@@ -6729,7 +6799,7 @@ async fn tui_closed_tool_and_successful_text_retries_share_the_original_submissi
     text.replay.expire_frames();
     // 响应回收后同一完整历史重发不再返回会话冲突，沿同一前缀认领下一次执行。
     let Continuation::History(second_key, _, second_receipt) = service
-        .text_history_replay(&text_key, &identity, &token, session)
+        .text_history_replay(&text_key, &identity, &token, session, deadline)
         .await
         .unwrap()
     else {
@@ -6755,7 +6825,7 @@ async fn tui_closed_tool_and_successful_text_retries_share_the_original_submissi
         .await
         .unwrap();
     assert!(matches!(
-        service.text_history_replay(&text_key, &identity, &token, session).await.unwrap(),
+        service.text_history_replay(&text_key, &identity, &token, session, deadline).await.unwrap(),
         Continuation::Replay(reader) if Arc::ptr_eq(&reader, &second.replay)
     ));
     second
@@ -6764,7 +6834,7 @@ async fn tui_closed_tool_and_successful_text_retries_share_the_original_submissi
     second.finish_failure("failed").await.unwrap();
     // 后继执行失败后仍可继续认领，不设次数上限。
     let Continuation::History(third_key, _, third_receipt) = service
-        .text_history_replay(&text_key, &identity, &token, session)
+        .text_history_replay(&text_key, &identity, &token, session, deadline)
         .await
         .unwrap()
     else {
@@ -6772,6 +6842,203 @@ async fn tui_closed_tool_and_successful_text_retries_share_the_original_submissi
     };
     assert!(third_key.exact != second_key.exact && third_key.exact != text_key.exact);
     assert_eq!(third_receipt.unwrap().source, "text-second");
+}
+
+/// 核对首输出超时后的同文重试等待旧回执结算，再在本次请求中领取新执行。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn first_output_timeout_retries_wait_for_receipt_settlement() {
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+
+    use crate::store::{account_store::AccountStore, db};
+
+    install_default_drivers();
+    let pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    db::migrate(&pool, "sqlite").await.unwrap();
+    sqlx::query("INSERT INTO accounts(id,name,email,platform,token,device_id) VALUES(18,'fixture','fixture@example.test','antigravity','','')")
+        .execute(&pool).await.unwrap();
+    let account = AccountStore::new(pool.clone(), "sqlite".into())
+        .get_by_id(18)
+        .await
+        .unwrap();
+    let service = Arc::new(GeminiService::new(pool));
+    let token = ApiToken {
+        id: 10,
+        name: "fixture".into(),
+        token: "fixture".into(),
+        allowed_accounts: String::new(),
+        blocked_accounts: String::new(),
+        status: ApiTokenStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let model = "gemini-synthetic";
+    let protocol = ResponseProtocol::Messages;
+    let deadline = Instant::now() + Duration::from_secs(1800);
+    for (session, phase) in [
+        ("text", Some("failed")),
+        ("tool", Some("retry")),
+        ("fork", Some("orphaned")),
+        ("unsent-fork", None),
+    ] {
+        let text = session == "text";
+        let body = if text {
+            json!({"contents":[
+                {"role":"user","parts":[{"text":"旧问题"}]},
+                {"role":"model","parts":[{"text":"旧回答"}]},
+                {"role":"user","parts":[{"text":"新问题"}]}
+            ]})
+        } else {
+            json!({"contents":[
+                {"role":"user","parts":[{"text":"合成工具请求"}]},
+                {"role":"model","parts":[{"functionCall":{"id":session,"name":"Read","args":{}}}]},
+                {"role":"user","parts":[{"functionResponse":{"id":session,"name":"Read","response":{}}}]}
+            ]})
+        };
+        let identity = ReplayKey::new(token.id, model, &body).unwrap().digest();
+        let text_key = BatchKey::text_history(token.id, model, session, &identity);
+        if !text {
+            let batch = ToolBatch::read(&body).unwrap().unwrap();
+            let key = BatchKey::new(token.id, model, batch.prefix(), &batch.calls);
+            let mut origin = Receipt::new(
+                &key,
+                account.id,
+                tool_scope(true, Some(session)),
+                Some("source"),
+                vec![None],
+            );
+            origin.source_closed = true;
+            if session == "tool" {
+                origin.phase = "ready".into();
+            } else {
+                origin.phase = "orphaned".into();
+                origin.attempt = "origin".into();
+                origin.body = batch.body_key(token.id, model, &body).unwrap();
+            }
+            assert!(service.receipts.insert(&key, &origin).await.unwrap());
+        }
+        let read = async |request: &str, until| {
+            if text {
+                service
+                    .text_history_replay(&text_key, &identity, &token, session, until)
+                    .await
+            } else {
+                service
+                    .continuation(
+                        &token,
+                        model,
+                        &body,
+                        &[],
+                        Some(session),
+                        protocol,
+                        false,
+                        request,
+                        until,
+                        None,
+                    )
+                    .await
+                    .map(|next| next.expect("存在待续工具轮"))
+            }
+        };
+        let prepare = |next, request| {
+            let Continuation::History(key, body_key, receipt) = next else {
+                panic!("{session} 应领取新的执行");
+            };
+            let Continuation::Generate(_, _, claim) = service
+                .begin_history(
+                    &key,
+                    body_key,
+                    receipt,
+                    &token,
+                    &account,
+                    model,
+                    &AgyModelId::Number(36),
+                    protocol,
+                    Some(session),
+                    request,
+                    deadline,
+                    None,
+                    &body,
+                )
+                .unwrap()
+            else {
+                panic!("{session} 应取得实际发送权");
+            };
+            (key, claim)
+        };
+        let (key, mut first) = prepare(read("first", deadline).await.unwrap(), "first");
+        first
+            .begin_submission("native-first", deadline)
+            .await
+            .unwrap();
+        let (tx, rx) = mpsc::channel(2);
+        let mut output = GeminiOutput {
+            primary: Some(tx),
+            replay: Some(first.replay.clone()),
+            protocol,
+            first_output_deadline: None,
+            delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
+            first_output_ready: false,
+        };
+        let first_deadline = Instant::now();
+        output.set_first_output_deadline(Some(first_deadline));
+        let error = gemini_response(
+            ReceiverStream::new(rx),
+            deadline,
+            Some(first_deadline),
+            true,
+            protocol,
+            model,
+        )
+        .await
+        .expect_err("原请求先收到首输出超时");
+        assert!(
+            matches!(&error, AppError::ServiceUnavailable(message) if message == "AGY首帧等待超时")
+        );
+        // 此时后台仍未标记收口，重试也应按已到期的首输出截止等待终态。
+        assert!(
+            matches!(
+                read("bounded", Instant::now()).await,
+                Err(AppError::AgyToolReplayUnavailable)
+            ),
+            "{session}"
+        );
+        assert_eq!(
+            service.receipts.find(&key).await.unwrap().unwrap().attempt,
+            "first"
+        );
+        let mut retry = Box::pin(read("retry", deadline));
+        assert!(
+            timeout_at(Instant::now() + Duration::from_millis(25), retry.as_mut())
+                .await
+                .is_err(),
+            "{session}"
+        );
+        if let Some(phase) = phase {
+            first.finish_failure(phase).await.unwrap();
+        } else {
+            first.restore_unsent().await.unwrap();
+        }
+        output.fail(error).await;
+
+        let (_, mut next) = prepare(retry.await.unwrap(), "retry");
+        next.begin_submission("native-retry", deadline)
+            .await
+            .unwrap();
+        assert!(matches!(read("parallel", deadline).await,
+            Ok(Continuation::Replay(reader)) if Arc::ptr_eq(&reader, &next.replay)));
+        next.replay.push(&json!({"candidates":[{"content":{"parts":[{"text":"重试成功"}]},"finishReason":"STOP"}]}));
+        next.replay.finish(Ok(()));
+        next.finish_success().await;
+        let response = replay_response(next.replay.clone(), false, protocol, model)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
 }
 
 /// 核对旧终态后的追问与原样重试分别持有独立回执。@return 无。
@@ -10153,6 +10420,9 @@ async fn drive(
             .as_ref()
             .is_some_and(|claim| claim.receipt.scope.starts_with("tui:"));
     if first_output_timed_out || generation_timed_out {
+        if let Some(replay) = &output.replay {
+            replay.mark_closing();
+        }
         let (stage, error) = if first_output_timed_out {
             ("first_output_timeout", agy_first_output_timeout())
         } else {

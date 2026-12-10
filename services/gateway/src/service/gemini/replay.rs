@@ -85,6 +85,8 @@ struct ReplayState {
     tui_sse_keepalive: bool,
     unavailable: bool,
     terminal: Option<Result<(), AppError>>,
+    first_output_deadline: Option<Instant>,
+    closing: bool,
     attempt: Option<ReplayAttempt>,
 }
 
@@ -274,6 +276,37 @@ impl ToolReplay {
             .is_none()
     }
 
+    /// 同步首输出截止，让重读者直接看到期限变化。@param deadline 当前首输出截止或空。@return 无。
+    pub(super) fn set_first_output_deadline(&self, deadline: Option<Instant>) {
+        self.frames
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .first_output_deadline = deadline;
+    }
+
+    /// 标记已开始取消收口，让重读者等原回执结算。@return 无。
+    pub(super) fn mark_closing(&self) {
+        self.frames
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .closing = true;
+    }
+
+    /// 首输出或生成截止当下即进入收口，避免读到仍在等待取消的原响应。
+    /// @param now 当前单调时刻。@return 未终结且需要等待收口时为真。
+    pub(super) fn is_closing(&self, now: Instant) -> bool {
+        let state = self
+            .frames
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.terminal.is_none()
+            && (state.closing
+                || now >= self.deadline()
+                || state
+                    .first_output_deadline
+                    .is_some_and(|deadline| now >= deadline))
+    }
+
     /// 判断同文续问是否可以订阅原流或读取成功回复。@return 原响应仍可重读时为真。
     pub(super) fn text_history_readable(&self) -> bool {
         let state = self
@@ -389,7 +422,7 @@ impl ToolReplay {
         self.unavailable_error(&state)
     }
 
-    /// 生成截止已过时给物理收口留一段有界时间。
+    /// 等原作业与回执结算留出的有界时间，终态到达后可重读持久回执。
     /// @param until 收口等待截止。@return 无。
     pub(super) async fn wait_terminal(&self, until: Instant) {
         let mut changes = self.changes.subscribe();
@@ -481,6 +514,25 @@ mod tests {
         assert!(key != ReplayKey::new(1, "model", &changed).unwrap());
         assert!(key != ReplayKey::new(2, "model", &first).unwrap());
         assert!(key != ReplayKey::new(1, "another-model", &first).unwrap());
+    }
+
+    /// 核对截止当刻和显式取消进入收口，只有原终态能结束收口等待。@return 无。
+    #[test]
+    fn replay_is_closing_at_deadline_or_after_explicit_mark() {
+        let now = Instant::now();
+        let first_output = now + Duration::from_secs(120);
+        let generation = now + Duration::from_secs(1800);
+        let replay = response(Arc::new(Semaphore::new(8192)), generation);
+        assert!(replay.is_closing(generation));
+        replay.set_first_output_deadline(Some(first_output));
+        assert!(!replay.is_closing(first_output - Duration::from_nanos(1)));
+        assert!(replay.is_closing(first_output));
+        replay.set_first_output_deadline(None);
+        assert!(!replay.is_closing(first_output));
+        replay.mark_closing();
+        assert!(replay.is_closing(now));
+        replay.finish(Err(AppError::AgyToolReplayUnavailable));
+        assert!(!replay.is_closing(generation));
     }
 
     #[tokio::test]

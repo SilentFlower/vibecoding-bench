@@ -16,6 +16,7 @@ from collections import deque
 from contextlib import closing, suppress
 from dataclasses import dataclass
 from hashlib import sha256
+from math import inf
 from pathlib import Path
 from threading import Event
 from unicodedata import category
@@ -56,6 +57,9 @@ MANAGED_REFRESH = True
 TRANSCRIPT = Path('.gemini/antigravity-cli/brain')
 READY = b'? for shortcuts'
 TERMINAL_STOP_SECONDS = 2
+# 冷启动回显有延迟。读到回显后给原厂留出重绘时间，无回显时按上限提交。
+PASTE_ECHO_TIMEOUT_SECONDS = .25
+PASTE_SETTLE_SECONDS = .05
 LIVE_TEXT_POLL_SECONDS = .05
 # 一轮进行中读取本进程 CLI 日志的间隔。终端出现原厂错误卡时立即读取。
 LIVE_ERROR_POLL_SECONDS = .5
@@ -1030,6 +1034,8 @@ class Terminal:
         """
         self.pending = bytearray()
         self.before_prompt_write = None
+        self.prompt_submit_at = None
+        self.awaiting_paste_echo = False
         self.prompt_write_diagnostic = None
         self.recent = b''
         self.partial = b''
@@ -1073,12 +1079,17 @@ class Terminal:
         """推进 PTY 输入和读取，使用原请求截止。@param until 单调截止。@param cancelled 原取消通知。@return 是否收到新的终端输出。"""
         if cancelled.is_set():
             raise InputError('request_cancelled')
-        remaining = until - time.monotonic()
+        now = time.monotonic()
+        remaining = until - now
         if remaining <= 0:
             raise InputError('request_deadline_exceeded')
         if self.process.poll() is not None:
             raise InputError('agy_tui_process_ended')
-        readable, writable, _ = select.select([self.master], [self.master] if self.pending else [], [], min(remaining, .05))
+        submit = self.prompt_submit_at is not None and now >= self.prompt_submit_at
+        if self.prompt_submit_at is not None and not submit:
+            remaining = min(remaining, self.prompt_submit_at - now)
+        readable, writable, _ = select.select([self.master], [self.master] if self.pending or submit else [],
+                                              [], min(remaining, .05))
         if readable:
             try:
                 block = os.read(self.master, 65536)
@@ -1097,24 +1108,34 @@ class Terminal:
             if b'Error ID:' in incoming:
                 self.has_error_card = True
             self.projection.feed(block)
-        if writable:
+            if self.awaiting_paste_echo:
+                self.awaiting_paste_echo = False
+                self.prompt_submit_at = time.monotonic() + PASTE_SETTLE_SECONDS
+                # 回显和兜底可能同时就绪，回显到达后按稳定窗口提交。
+                submit = False
+        if writable and (self.pending or submit):
+            if (submit or self.before_prompt_write is not None) and cancelled.is_set():
+                raise InputError('request_cancelled')
             if self.before_prompt_write is not None:
-                if cancelled.is_set():
-                    raise InputError('request_cancelled')
                 # 本次写可能只交付部分字节，写入开始后由宿主按状态待核对处理。
                 before_write, self.before_prompt_write = self.before_prompt_write, None
                 before_write()
             try:
-                count = os.write(self.master, self.pending)
+                count = os.write(self.master, b'\r' if submit else self.pending)
             except BlockingIOError:
                 return bool(readable)
-            del self.pending[:count]
-            if self.prompt_write_diagnostic is not None:
-                remaining, diagnostic = self.prompt_write_diagnostic
-                # 查询回包可以排在提交键之后，只等待本次输入自己的实际写入边界。
-                self.prompt_write_diagnostic = (remaining - count, diagnostic) if count < remaining else None
-                if count >= remaining:
-                    diagnostic.observe('prompt_written_ms')
+            if submit:
+                if count:
+                    self.prompt_submit_at = None
+                    self.awaiting_paste_echo = False
+                    diagnostic, self.prompt_write_diagnostic = self.prompt_write_diagnostic, None
+                    if diagnostic is not None:
+                        diagnostic.observe('prompt_written_ms')
+            else:
+                del self.pending[:count]
+                if self.prompt_submit_at == inf and not self.pending:
+                    self.awaiting_paste_echo = True
+                    self.prompt_submit_at = time.monotonic() + PASTE_ECHO_TIMEOUT_SECONDS
         return bool(readable)
 
     def redraw(self):
@@ -1125,14 +1146,17 @@ class Terminal:
         fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack('HHHH', screen.lines, columns, 0, 0))
 
     def send(self, prompt, *, before_write=None, diagnostic=None):
-        """将业务文本作为一次 bracketed paste 送入已就绪编辑区。
+        """安排业务文本的 bracketed paste 和独立的提交键。
         @param prompt 已核验文本。@param before_write 首次尝试写入本轮正文前调用。
-        @param diagnostic 本轮诊断或空。@return 无。
+        @param diagnostic 提交键写入后打点，或为空。@return 无。
         """
         self.recent = b''
         self.before_prompt_write = before_write
-        self.pending.extend(b'\x1b[200~' + prompt.encode() + b'\x1b[201~\r')
-        self.prompt_write_diagnostic = (len(self.pending), diagnostic) if diagnostic is not None else None
+        self.pending.extend(b'\x1b[200~' + prompt.encode() + b'\x1b[201~')
+        # 全部粘贴字节写完才开始计时，短写或反压期间仍在粘贴阶段。
+        self.prompt_submit_at = inf
+        self.awaiting_paste_echo = False
+        self.prompt_write_diagnostic = diagnostic
 
     def observe_input_stall(self, diagnostic):
         """记录停止前的进程状态和终端队列长度。@param diagnostic 本轮诊断。@return 无。"""
@@ -1543,6 +1567,8 @@ class Conversation:
         unsubmitted = terminal.before_prompt_write is not None
         terminal.pending.clear()
         terminal.before_prompt_write = None
+        terminal.prompt_submit_at = None
+        terminal.awaiting_paste_echo = False
         terminal.prompt_write_diagnostic = None
         if unsubmitted or not self.alive():
             return
@@ -1594,7 +1620,7 @@ class Conversation:
                 # 同次推进先读再写，只采纳完整写入之后的读取。
                 diagnostic.observe('pty_output_after_write_ms')
             # 同进程差分重绘可能没有再次输出快捷键提示。以本轮原生完成档案确认回复。
-            if not terminal.pending:
+            if not terminal.pending and terminal.prompt_submit_at is None:
                 visible = projection.prefix() if projection else ''
                 owner, answer, projectable, user_step, progress = _answer(
                     self.home, self.resume, self.cursor, self.prompt, self.model, visible,

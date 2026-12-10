@@ -633,7 +633,7 @@ with TemporaryDirectory() as tmp:
         project = Mock()
 
         def run(actions, project_tool=None):
-            actor.terminal = SimpleNamespace(pending=False, has_error_card=False,
+            actor.terminal = SimpleNamespace(pending=False, prompt_submit_at=None, has_error_card=False,
                 advance=lambda *_: next(actions)())
             with patch.object(tui, 'LIVE_TEXT_POLL_SECONDS', 0):
                 return actor._wait(None, None, None, project, project_tool)
@@ -1294,7 +1294,8 @@ with TemporaryDirectory() as tmp:
         actor.caller.live_call.return_value = None
         project_tool = Mock()
         actions = iter([lambda: append(planner), finish])
-        actor.terminal = SimpleNamespace(pending=False, has_error_card=False, advance=lambda *_: next(actions)())
+        actor.terminal = SimpleNamespace(pending=False, prompt_submit_at=None, has_error_card=False,
+                                         advance=lambda *_: next(actions)())
         done = actor._wait(None, None, None, Mock(), project_tool)
         assert done['text'] == '最终正文' and done['step'] == 8 and actor.cursor == 8
         assert done['usage'] == {'promptTokenCount': 28, 'cachedContentTokenCount': 5}
@@ -1436,7 +1437,8 @@ for (name, status, result_status, args), final_text in product((
             actor.after_planner, actor.page_reader, actor.input_image_count = None, None, 0
             actor.caller = None
             actions = iter([lambda: planner(1, '正在'), execute, finish])
-            actor.terminal = SimpleNamespace(pending=False, has_error_card=False, advance=lambda *_: next(actions)())
+            actor.terminal = SimpleNamespace(pending=False, prompt_submit_at=None, has_error_card=False,
+                                             advance=lambda *_: next(actions)())
             project = Mock()
             with patch.object(tui, 'LIVE_TEXT_POLL_SECONDS', 0):
                 result = actor._wait(None, None, None, project)
@@ -2519,6 +2521,120 @@ assert conversation.call_args.kwargs['compact'] == '0.5M'
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
                         str(artifact.REPO / 'services/orchestrator')], check=True)
 
+    def test_tui_paste_waits_before_enter_and_cancel_clears_enter(self) -> None:
+        """用真实 PTY 核对延迟回显、无回显兜底与取消，防止回车抢在粘贴处理前提交。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+import os
+import select
+import sys
+import tty
+from contextlib import nullcontext
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive
+from agy_runtime.contract import InputError
+
+poll = select.select
+
+def read_input(slave):
+    assert poll([slave], [], [], 1)[0]
+    return os.read(slave, 4096)
+
+for echo_delay, cancel_at in ((.008, None), (.120, None), (None, None), (.250, None),
+                              (None, 'echo'), (.120, 'settle'), (.120, 'submit')):
+    master, slave = os.openpty()
+    try:
+        tty.setraw(slave)
+        terminal = interactive.Terminal.__new__(interactive.Terminal)
+        terminal.pending, terminal.partial = bytearray(), b''
+        terminal.master, terminal.process = master, SimpleNamespace(poll=lambda: None)
+        rendered = []
+        terminal.projection = SimpleNamespace(feed=rendered.append)
+        clock = [10.]
+        deadline, cancelled = 15., Event()
+        calls = []
+
+        def before_write():
+            assert not poll([slave], [], [], 0)[0]
+            calls.append('开始写入')
+
+        with patch.object(interactive.time, 'monotonic', side_effect=lambda: clock[0]):
+            diagnostic = interactive.AttemptDiagnostics()
+            terminal.send('合成提示\n下一行', before_write=before_write, diagnostic=diagnostic)
+            terminal.advance(deadline, cancelled)
+            assert calls == ['开始写入'] and not terminal.pending
+            assert read_input(slave) == b'\x1b[200~' + '合成提示\n下一行'.encode() + b'\x1b[201~'
+            if echo_delay is None or echo_delay > .075:
+                # 冷启动尚未回显时，经过旧的 75 毫秒定时点也不能提交。
+                clock[0] = 10.075
+                terminal.advance(deadline, cancelled)
+                assert not poll([slave], [], [], 0)[0] and not diagnostic.facts
+            submit_at = 10.250
+            if echo_delay is not None:
+                clock[0] = 10. + echo_delay
+                os.write(slave, b'editor redraw')
+                assert poll([master], [], [], 1)[0]
+                assert terminal.advance(deadline, cancelled)
+                assert rendered == [b'editor redraw']
+                assert not poll([slave], [], [], 0)[0] and not diagnostic.facts
+                submit_at = clock[0] + .050
+            clock[0] = submit_at - .001
+            if echo_delay is not None:
+                # 后续重绘不能延长首次回显建立的稳定窗口。
+                os.write(slave, b'additional redraw')
+                assert poll([master], [], [], 1)[0]
+            terminal.advance(deadline, cancelled)
+            assert not poll([slave], [], [], 0)[0] and not diagnostic.facts
+            if cancel_at:
+                def cancel_on_writable(*args):
+                    readiness = poll(*args)
+                    assert readiness[1] == [master]
+                    cancelled.set()
+                    return readiness
+
+                if cancel_at == 'submit':
+                    # 即便 select 已报告可写，也要核对写入前到达的取消。
+                    clock[0] = submit_at
+                    selecting = patch.object(interactive.select, 'select', side_effect=cancel_on_writable)
+                else:
+                    cancelled.set()
+                    selecting = nullcontext()
+                with selecting:
+                    try:
+                        terminal.advance(deadline, cancelled)
+                    except InputError as error:
+                        assert str(error) == 'request_cancelled'
+                    else:
+                        raise AssertionError('提交键写入前应接收取消')
+                actor = interactive.Conversation.__new__(interactive.Conversation)
+                actor.terminal, actor.closed, actor.resume = terminal, False, None
+                actor.home, actor.cursor, actor.prompt, actor.model = None, -1, '合成提示', 'fixture'
+                actor.after_planner, actor.input_image_count = None, 0
+                with patch.object(interactive, '_answer', return_value=(None, {'cancelled_step': 1}, None, None, None)):
+                    actor._interrupt()
+                assert read_input(slave) == b'\x1b' and not diagnostic.facts
+            else:
+                clock[0] = submit_at
+                terminal.advance(deadline, cancelled)
+                assert read_input(slave) == b'\r' and 'prompt_written_ms' in diagnostic.facts
+
+            clock[0] = 11.
+            os.write(slave, b'after')
+            assert poll([master], [], [], 1)[0]
+            terminal.advance(deadline, Event())
+            assert terminal.prompt_submit_at is None and not terminal.awaiting_paste_echo
+            assert not poll([slave], [], [], 0)[0] and calls == ['开始写入']
+    finally:
+        os.close(slave)
+        os.close(master)
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
+                        str(artifact.REPO / 'services/orchestrator')], check=True)
+
     def test_tui_diagnostic_uses_written_bytes_and_current_cli_log(self) -> None:
         """部分写入、历史日志和私有错误正文都不能成为新的提交证据。@return 无。"""
         candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
@@ -2546,18 +2662,26 @@ terminal.master = 3
 attempt = interactive.AttemptDiagnostics()
 started = Mock()
 terminal.send('合成提示', before_write=started, diagnostic=attempt)
-end_of_prompt = len(terminal.pending)
-terminal.pending.extend(b'following-terminal-reply')
-with (patch.object(interactive.select, 'select', return_value=([], [3], [])),
-      patch.object(interactive.os, 'write', side_effect=[2, BlockingIOError(), end_of_prompt - 2])):
-    deadline = time.monotonic() + 5
+end_of_paste = len(terminal.pending)
+following = b'following-terminal-reply'
+terminal.pending.extend(following)
+clock = [time.monotonic()]
+with (patch.object(interactive.time, 'monotonic', side_effect=lambda: clock[0]),
+      patch.object(interactive.select, 'select', side_effect=lambda reads, writes, *_: ([], writes, [])),
+      patch.object(interactive.os, 'write', side_effect=[2, BlockingIOError(), end_of_paste - 2, len(following), 1])):
+    deadline = clock[0] + 5
     cancel = Event()
     terminal.advance(deadline, cancel)
     terminal.advance(deadline, cancel)
     assert 'prompt_written_ms' not in attempt.facts
     terminal.advance(deadline, cancel)
+    assert terminal.pending == following
+    terminal.advance(deadline, cancel)
+    assert not terminal.pending and 'prompt_written_ms' not in attempt.facts
+    # 无终端回显时由等待上限触发提交。
+    clock[0] += interactive.PASTE_ECHO_TIMEOUT_SECONDS
+    terminal.advance(deadline, cancel)
     assert 'prompt_written_ms' in attempt.facts
-    assert terminal.pending == b'following-terminal-reply'
     started.assert_called_once()
 
 master, slave = os.openpty()
@@ -2927,7 +3051,7 @@ with (patch.object(interactive.time, 'monotonic', lambda: clock[0]),
     actor.after_planner, actor.page_reader, actor.input_image_count, actor.worker_id = None, None, 0, 'worker'
 
     def run(actions):
-        terminal.pending, terminal.has_error_card = False, False
+        terminal.pending, terminal.prompt_submit_at, terminal.has_error_card = False, None, False
         terminal.advance = lambda *_: next(actions)()
         actor.terminal = terminal
         watch = interactive._ExecutorWatch(home, terminal, interactive._log_cursor(home, terminal.projection))
