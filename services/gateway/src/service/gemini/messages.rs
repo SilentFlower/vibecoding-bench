@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::error::AppError;
-use crate::service::agent_summary::{describe_action, is_summary_prompt};
+use crate::service::agent_summary::{describe_action, summary_previous};
 
 use super::websearch::SEARCH_TOOL;
 use super::{
@@ -373,39 +373,50 @@ pub(super) fn message_id() -> String {
     format!("msg_{}", Uuid::new_v4().simple())
 }
 
-/// 识别已校验 Messages 历史中的后台动作摘要并描述最近的工具动作。
-/// @param contents 客户端消息投影。@return 精确匹配模板与整批工具结果时的简短状态。
-fn agent_summary(contents: &[Value]) -> Option<String> {
-    let (last, history) = contents.split_last()?;
-    let (prompt, parts) = last["parts"].as_array()?.split_last()?;
-    if last["role"] != "user" || !is_summary_prompt(prompt["text"].as_str()?) {
+fn is_system_reminder_part(part: &Value) -> bool {
+    part.as_object().is_some_and(|obj| obj.len() == 1)
+        && part["text"].as_str().is_some_and(|text| {
+            let text = text.trim();
+            text.starts_with("<system-reminder>") && text.ends_with("</system-reminder>")
+        })
+}
+
+fn has_function_response(parts: &[Value]) -> bool {
+    parts.iter().any(|part| part.get("functionResponse").is_some())
+}
+
+fn has_function_call(content: &Value) -> bool {
+    content["role"] == "model"
+        && content["parts"]
+            .as_array()
+            .is_some_and(|parts| parts.iter().any(|part| part.get("functionCall").is_some()))
+}
+
+fn complete_tool_batch_summary(assistant: &Value, results: &[Value]) -> Option<String> {
+    if assistant["role"] != "model" {
         return None;
     }
-    // SDK 可把摘要追加到工具结果所在的 user 块，也可单独发送一个 user 块。
-    let (results, history) = if parts.is_empty() {
-        let (user, history) = history.split_last()?;
-        if user["role"] != "user" {
-            return None;
-        }
-        (user["parts"].as_array()?.as_slice(), history)
-    } else {
-        (parts, history)
-    };
-    let assistant = history.last().filter(|value| value["role"] == "model")?;
     let mut calls: HashMap<_, _> = assistant["parts"]
         .as_array()?
         .iter()
         .filter_map(|part| part.get("functionCall"))
         .map(|call| (call["id"].as_str().unwrap_or_default(), call))
         .collect();
-    if calls.is_empty() || calls.len() != results.len() {
+    if calls.is_empty() {
         return None;
     }
     let mut latest = None;
     for part in results {
+        // 工具结果 user 块常附带 Claude Code 的 <system-reminder> 块，跳过它避免误判为非纯工具批次。
+        if is_system_reminder_part(part) {
+            continue;
+        }
         let response = part.get("functionResponse")?;
         let call = calls.remove(response["id"].as_str()?)?;
         latest = Some((call, response["response"]["is_error"] == true));
+    }
+    if !calls.is_empty() {
+        return None;
     }
     let (call, failed) = latest?;
     Some(describe_action(
@@ -413,6 +424,53 @@ fn agent_summary(contents: &[Value]) -> Option<String> {
         &call["args"],
         failed,
     ))
+}
+
+fn fallback_summary(previous: Option<&str>) -> String {
+    const PRIMARY: &str = "Processing current task";
+    const ALTERNATE: &str = "Working on current task";
+    if previous.is_some_and(|value| value.trim() == PRIMARY) {
+        ALTERNATE.into()
+    } else {
+        PRIMARY.into()
+    }
+}
+
+/// 识别已校验 Messages 历史中的后台动作摘要，并优先描述紧邻的完整工具动作。
+/// @param contents 客户端消息投影。@return 精确匹配官方模板且无未配对半截工具结果时的简短状态。
+fn agent_summary(contents: &[Value]) -> Option<String> {
+    let (last, history) = contents.split_last()?;
+    let (prompt, parts) = last["parts"].as_array()?.split_last()?;
+    if last["role"] != "user" {
+        return None;
+    }
+    let previous = summary_previous(prompt["text"].as_str()?)?;
+    // SDK 可把摘要追加到工具结果所在的 user 块，也可单独发送一个 user 块。
+    // 若紧邻存在工具结果块，则严格要求整批回执完整配对，不把未收齐的半截调用编造为已完成。
+    if has_function_response(parts) {
+        return history
+            .last()
+            .and_then(|assistant| complete_tool_batch_summary(assistant, parts));
+    }
+    if parts.iter().all(is_system_reminder_part) {
+        if let Some((prev, earlier)) = history.split_last()
+            && prev["role"] == "user"
+            && let Some(prev_parts) = prev["parts"].as_array()
+            && has_function_response(prev_parts)
+        {
+            return earlier
+                .last()
+                .and_then(|assistant| complete_tool_batch_summary(assistant, prev_parts));
+        }
+        // 首轮、纯文本回复轮或工具执行中尚未收到回执时已命中精确官方模板，
+        // 本地返回保守状态，避免摘要穿透到 AGY 主会话触发 busy 或 history_fork。
+        return Some(fallback_summary(previous));
+    }
+    // 摘要合并在纯文本首轮或非工具 user 块末尾时，确认前文无未配对工具调用后本地回退。
+    if history.last().is_some_and(has_function_call) {
+        return None;
+    }
+    Some(fallback_summary(previous))
 }
 
 pub(super) const ARCHIVE_OUTPUT_TOKENS: &str = "agy_archive_output_tokens";
@@ -1098,6 +1156,132 @@ mod tests {
                 .summary
                 .is_none()
         );
+    }
+
+    #[test]
+    fn agent_summary_handles_system_reminders_multiline_previous_and_non_tool_turns() {
+        let prompt = format!("{AGENT_SUMMARY_HEADER}{AGENT_SUMMARY_EXAMPLES}");
+        let multiline_previous = format!(
+            "{AGENT_SUMMARY_HEADER}\nPrevious: \"Checking configuration\nUpdating gateway.rs\" — say something NEW.\n{AGENT_SUMMARY_EXAMPLES}"
+        );
+        let repeated_fallback = format!(
+            "{AGENT_SUMMARY_HEADER}\nPrevious: \"Processing current task\" — say something NEW.\n{AGENT_SUMMARY_EXAMPLES}"
+        );
+        let reminder = "<system-reminder>\n文件已更新。\n</system-reminder>\n";
+
+        // 1. 工具结果块内附带 <system-reminder> 且含多行 Previous：仍识别为完整工具批次。
+        let combined_reminder = json!({"messages":[
+            {"role":"user","content":"读取合成文件。"},
+            {"role":"assistant","content":[
+                {"type":"tool_use","name":"Read","id":"r1","input":{"file_path":"/fixture/main.rs"}},
+                {"type":"tool_use","name":"Read","id":"r2","input":{"file_path":"/fixture/lib.rs"}}
+            ]},
+            {"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"r2","content":"示例数据"},
+                {"type":"text","text":reminder},
+                {"type":"tool_result","tool_use_id":"r1","content":"示例数据"},
+                {"type":"text","text":multiline_previous}
+            ]}
+        ]});
+        assert_eq!(
+            super::convert_request(&combined_reminder)
+                .unwrap()
+                .summary
+                .as_deref(),
+            Some("Reading file main.rs")
+        );
+
+        let separate_reminder = json!({"messages":[
+            {"role":"user","content":"读取合成文件。"},
+            {"role":"assistant","content":[
+                {"type":"tool_use","name":"Read","id":"r1","input":{"file_path":"/fixture/main.rs"}}
+            ]},
+            {"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"r1","content":"示例数据"},
+                {"type":"text","text":reminder}
+            ]},
+            {"role":"user","content":[
+                {"type":"text","text":reminder},
+                {"type":"text","text":prompt}
+            ]}
+        ]});
+        assert_eq!(
+            super::convert_request(&separate_reminder)
+                .unwrap()
+                .summary
+                .as_deref(),
+            Some("Reading file main.rs")
+        );
+
+        // 2. 工具结果与额外普通业务文本混排在同一 user 块内，不误判为纯工具摘要。
+        let mixed_extra_text = json!({"messages":[
+            {"role":"user","content":"读取合成文件。"},
+            {"role":"assistant","content":[
+                {"type":"tool_use","name":"Read","id":"r1","input":{"file_path":"/fixture/main.rs"}}
+            ]},
+            {"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"r1","content":"示例数据"},
+                {"type":"text","text":"额外业务输入"},
+                {"type":"text","text":prompt}
+            ]}
+        ]});
+        assert!(
+            super::convert_request(&mixed_extra_text)
+                .unwrap()
+                .summary
+                .is_none()
+        );
+
+        // 3. 首轮、纯文本回复轮与工具执行中尚未收齐回执：命中官方模板后本地回退状态。
+        for (case, expected) in [
+            (
+                json!({"messages":[
+                    {"role":"user","content":"请先分析架构"},
+                    {"role":"user","content":prompt}
+                ]}),
+                Some("Processing current task"),
+            ),
+            (
+                json!({"messages":[
+                    {"role":"user","content":[
+                        {"type":"text","text":"请先分析架构"},
+                        {"type":"text","text":prompt}
+                    ]}
+                ]}),
+                Some("Processing current task"),
+            ),
+            (
+                json!({"messages":[
+                    {"role":"user","content":"你好"},
+                    {"role":"assistant","content":"正在分析你的请求。"},
+                    {"role":"user","content":prompt}
+                ]}),
+                Some("Processing current task"),
+            ),
+            (
+                json!({"messages":[
+                    {"role":"user","content":"你好"},
+                    {"role":"assistant","content":"正在分析你的请求。"},
+                    {"role":"user","content":repeated_fallback}
+                ]}),
+                Some("Working on current task"),
+            ),
+            (
+                json!({"messages":[
+                    {"role":"user","content":"运行测试"},
+                    {"role":"assistant","content":[
+                        {"type":"tool_use","name":"Bash","id":"b1","input":{"command":"cargo test"}}
+                    ]},
+                    {"role":"user","content":prompt}
+                ]}),
+                Some("Processing current task"),
+            ),
+        ] {
+            assert_eq!(
+                super::convert_request(&case).unwrap().summary.as_deref(),
+                expected
+            );
+        }
     }
 
     #[test]

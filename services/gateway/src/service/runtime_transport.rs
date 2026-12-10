@@ -2930,7 +2930,8 @@ fn legacy_tui_input_compatible(body: &Value) -> bool {
 /// @param headers 原始入口头。@return 原生格式线索；鉴权与工具归属沿原合同核对。
 pub(super) fn tui_cli_format(headers: &HeaderMap) -> Option<&'static str> {
     static CLI: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^claude-cli/([0-9]+\.[0-9]+\.[0-9]+) \(external, (?:cli|sdk-cli|claude-vscode)(?:, agent-sdk/[0-9A-Za-z.+-]+)?\)$")
+        // 兼容 Claude Code 定时任务（workload/cron）等官方附加标签，避免识别为空后跳过压缩会话归属。
+        Regex::new(r"^claude-cli/([0-9]+\.[0-9]+\.[0-9]+) \(external, (?:cli|sdk-cli|claude-vscode)(?:, (?:agent-sdk|workload)/[0-9A-Za-z._+-]+)*\)$")
             .expect("CLI 来源格式表达式")
     });
     let mut values = headers.get_all(USER_AGENT).iter();
@@ -8099,6 +8100,43 @@ mod tests {
             assert_eq!(tui_cli_format(&headers), expected);
             headers.append(USER_AGENT, ua.parse().unwrap());
             assert_eq!(tui_cli_format(&headers), None);
+        }
+    }
+
+    /// 核对定时任务 workload 标签、agent-sdk 组合形态及非法后缀的识别边界。
+    #[test]
+    fn tui_cli_format_accepts_workload_and_combined_tags() {
+        for (ua, expected) in [
+            (
+                "claude-cli/2.1.293 (external, cli, workload/cron)",
+                Some("claude_code"),
+            ),
+            (
+                "claude-cli/2.1.293 (external, sdk-cli, agent-sdk/0.2.1)",
+                Some("claude_code"),
+            ),
+            (
+                "claude-cli/2.1.293 (external, sdk-cli, agent-sdk/0.2.1, workload/cron)",
+                Some("claude_code"),
+            ),
+            (
+                "claude-cli/2.1.293 (external, cli, workload/cron, agent-sdk/0.2.1+build_1)",
+                Some("claude_code"),
+            ),
+            (
+                "claude-cli/2.1.280 (external, claude-vscode, workload/cron)",
+                Some("claude_code_280"),
+            ),
+            ("claude-cli/2.1.293 (external, cli, workload/)", None),
+            ("claude-cli/2.1.293 (external, cli, unknown/cron)", None),
+            ("claude-cli/2.1.293 (external, cli, workload/cron extra)", None),
+            ("claude-cli/2.1.293 (internal, cli, workload/cron)", None),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.append(USER_AGENT, ua.parse().unwrap());
+            assert_eq!(tui_cli_format(&headers), expected, "{ua}");
+            headers.append(USER_AGENT, ua.parse().unwrap());
+            assert_eq!(tui_cli_format(&headers), None, "duplicate {ua}");
         }
     }
 

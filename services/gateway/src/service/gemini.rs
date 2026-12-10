@@ -6009,6 +6009,442 @@ async fn tui_delivered_real_output_clears_deadline_and_continues_long_stream() {
     server.abort();
 }
 
+/// 核对热工具续轮在交付工具结果前收到 `agy_tui_native_tool_mismatch`（含 `rejected`/`error` 形态）
+/// 与不含 `tool_history_ready` 的 `job_finalized` 时结算为 `orphaned`，
+/// 且后续同体重试走 `Continuation::History` 分叉恢复而非 409；
+/// 同时验证送达后仍缺少 `tool_history_ready` 时保持 `failed` 保护。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn tui_hot_continuation_native_tool_mismatch_orphans_and_recovers_via_history_fork() {
+    use axum::routing::{get, post};
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+    use tokio::net::TcpListener;
+
+    use crate::service::agy_contract::AGY_TUI_STREAM_SECONDS;
+    use crate::store::{
+        account_store::AccountStore, db, memory::MemoryStore, settings_store::SettingsStore,
+    };
+
+    install_default_drivers();
+    let pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    db::migrate(&pool, "sqlite").await.unwrap();
+    let account_store = Arc::new(AccountStore::new(pool.clone(), "sqlite".into()));
+    let settings = Arc::new(SettingsStore::new(pool.clone()));
+    let account_svc = Arc::new(AccountService::new(
+        account_store.clone(),
+        Arc::new(MemoryStore::new()),
+        settings,
+    ));
+    let mut account: Account = serde_json::from_value(json!({
+        "id": 0,
+        "name": "tui-mismatch-orphan",
+        "email": "tui-mismatch-orphan@example.test",
+        "platform": "antigravity",
+        "status": "active",
+        "device_id": "synthetic-device",
+        "canonical_env": {},
+        "canonical_prompt_env": {},
+        "canonical_process": {},
+        "concurrency": 4,
+        "priority": 50,
+        "created_at": Utc::now(),
+        "updated_at": Utc::now(),
+    }))
+    .unwrap();
+    account_store.create(&mut account).await.unwrap();
+    let account_id = account.id;
+
+    let env_id = "fixture-env".to_owned();
+    let env_gen = 6_u64;
+    let cred_gen = 3_i64;
+    let revision = "a".repeat(64);
+    let previous_attempt = "prev-tool-attempt-mismatch".to_owned();
+    let policy = AgySystemPromptPolicy::default();
+
+    let stream_events = {
+        let env_id = env_id.clone();
+        let revision = revision.clone();
+        let previous_attempt = previous_attempt.clone();
+        move |Path((attempt_id, kind, code, delivered)): Path<(String, String, String, u8)>| {
+            let env_id = env_id.clone();
+            let revision = revision.clone();
+            let previous_attempt = previous_attempt.clone();
+            async move {
+                let (tx, rx) = mpsc::channel::<Result<Bytes, IoError>>(8);
+                tokio::spawn(async move {
+                    let send_event = |event: Value| {
+                        let envelope = json!({
+                            "type": "native_event",
+                            "request_id": attempt_id,
+                            "account_id": account_id,
+                            "backend": "agy_tui",
+                            "protocol_version": 2,
+                            "source_sha256": AGY_CANDIDATE_SHA256,
+                            "adapter_revision": revision,
+                            "credential_generation": cred_gen,
+                            "environment_id": env_id,
+                            "environment_generation": env_gen,
+                            "event": event,
+                        });
+                        Bytes::from(format!("{envelope}\n"))
+                    };
+                    let _ = tx
+                        .send(Ok(send_event(json!({"type": "request_accepted"}))))
+                        .await;
+                    if delivered != 0 {
+                        let _ = tx
+                            .send(Ok(send_event(json!({
+                                "type": "tool_results_delivered",
+                                "previous_request_id": previous_attempt
+                            }))))
+                            .await;
+                    }
+                    let failure = if kind == "rejected" {
+                        json!({"type": "rejected", "code": code})
+                    } else if kind == "provider_403" || kind == "provider_403_no_history" {
+                        json!({
+                            "type": "error",
+                            "code": "agy_tui_native_error",
+                            "upstream_error": {"code": 403, "status": "PERMISSION_DENIED"},
+                            "tui_diagnostic": {
+                                "error_code": "provider_permission",
+                                "provider_http_status": 403
+                            }
+                        })
+                    } else if kind == "provider_401" {
+                        json!({
+                            "type": "error",
+                            "code": "agy_tui_native_error",
+                            "upstream_error": {"code": 401, "status": "UNAUTHENTICATED"},
+                            "tui_diagnostic": {
+                                "error_code": "provider_authentication",
+                                "provider_http_status": 401
+                            }
+                        })
+                    } else if kind == "provider_400" {
+                        json!({
+                            "type": "error",
+                            "code": "agy_tui_native_error",
+                            "upstream_error": {"code": 400, "status": "INVALID_ARGUMENT"}
+                        })
+                    } else {
+                        json!({
+                            "type": "error",
+                            "code": code,
+                            "tui_diagnostic": {"error_code": "native_tool_binding"}
+                        })
+                    };
+                    let _ = tx.send(Ok(send_event(failure))).await;
+                    let mut finalized = json!({
+                        "type": "job_finalized",
+                        "request_id": attempt_id,
+                        "account_id": account_id,
+                        "status": "error",
+                        "backend": "agy_tui",
+                        "protocol_version": 2,
+                        "source_sha256": AGY_CANDIDATE_SHA256,
+                        "adapter_revision": revision,
+                        "credential_generation": cred_gen,
+                        "environment_id": env_id,
+                        "environment_generation": env_gen,
+                    });
+                    if matches!(kind.as_str(), "provider_403" | "provider_401" | "provider_400") {
+                        finalized["tool_history_ready"] = json!(true);
+                    }
+                    let _ = tx.send(Ok(Bytes::from(format!("{finalized}\n")))).await;
+                });
+                Body::from_stream(ReceiverStream::new(rx))
+            }
+        }
+    };
+    let app = axum::Router::new()
+        .route("/stream/:attempt/:kind/:code/:delivered", get(stream_events))
+        .route("/internal/agy/cancel", post(|| async { StatusCode::NO_CONTENT }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let endpoint = format!("http://{addr}");
+    let transport = Arc::new(PreparedTransport::agy_tui_test_fixture(
+        account_id,
+        endpoint.clone(),
+        env_id.clone(),
+        env_gen,
+        true,
+    ));
+    let service = Arc::new(GeminiService::new(pool));
+    let token = ApiToken {
+        id: 14,
+        name: "fixture".into(),
+        token: "fixture".into(),
+        allowed_accounts: String::new(),
+        blocked_accounts: String::new(),
+        status: ApiTokenStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let model = "gemini-synthetic";
+    let snapshot = AgyAccessSnapshot {
+        account_id,
+        credential_generation: cred_gen,
+        access_token: "synthetic-at".into(),
+        expires_at: Utc::now().timestamp_millis() + 3_600_000,
+        email: account.email.clone(),
+    };
+
+    for (index, (kind, code, delivered, expect_orphaned)) in [
+        ("rejected", "agy_tui_native_tool_mismatch", false, true),
+        ("error", "agy_tui_native_tool_mismatch", false, true),
+        ("rejected", "agy_tui_stream_mismatch", false, true),
+        ("rejected", "agy_tui_native_tool_mismatch", true, false),
+        ("provider_403", "agy_tui_native_error", true, true),
+        ("provider_401", "agy_tui_native_error", true, true),
+        ("provider_403_no_history", "agy_tui_native_error", true, false),
+        ("provider_400", "agy_tui_native_error", true, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let session = format!("session-mismatch-{index}");
+        let source_id = format!("source-mismatch-{index}");
+        let call_id = format!("call_mismatch_{index}");
+        let attempt_id = format!("cont-attempt-mismatch-{index}");
+        let http_id = format!("cont-mismatch-http-{index}");
+        let calls = vec![
+            json!({"functionCall":{"id":call_id,"name":"Read","args":{"path":"a.rs"}}}),
+        ];
+        let body = json!({"contents":[
+            {"role":"user","parts":[{"text":"读取文件"}]},
+            {"role":"model","parts":calls},
+            {"role":"user","parts":[{"functionResponse":{"id":call_id,"name":"Read","response":{"content":"ok"}}}]},
+        ]});
+        let batch = ToolBatch::read(&body).unwrap().unwrap();
+        let key = BatchKey::new(token.id, model, batch.prefix(), &batch.calls);
+        let scope = tool_scope(true, Some(session.as_str()));
+        let pending = Receipt::new(&key, account_id, scope, Some(source_id.as_str()), vec![None]);
+        assert!(service.receipts.insert(&key, &pending).await.unwrap());
+
+        let started = Instant::now();
+        let long_deadline = started + Duration::from_secs(AGY_TUI_STREAM_SECONDS);
+        let admission = acquire_admission(&account_svc, &account, long_deadline)
+            .await
+            .unwrap();
+        service.registry().turns.insert(
+            source_id.clone(),
+            ToolTurn {
+                token_id: token.id,
+                derived_session_id: Some(session.clone()),
+                account: account.clone(),
+                model: RoutedModel {
+                    requested: model.into(),
+                    resolved: model.into(),
+                },
+                runtime_contents: None,
+                contents: json!([{"role":"user","parts":[{"text":"读取文件"}]}]),
+                calls: batch.calls.clone(),
+                call_signatures: vec![None],
+                strict_signatures: true,
+                deadline: long_deadline,
+                admission: Some(admission.clone()),
+                transport: transport.clone(),
+                previous_request_id: previous_attempt.clone(),
+                tui_revision: Some(revision.clone()),
+                tui_snapshot: Some(snapshot.clone()),
+                tui_text_followup_system: None,
+                client_args: false,
+                system_prompt_policy: policy.clone(),
+                receipt_body: None,
+                retained: false,
+                claimed: false,
+                cutover: None,
+                search: None,
+                configured_mode: AgyToolContinuationMode::Claim,
+                mode: AgyToolContinuationMode::Claim,
+                native_model: AgyModelId::Number(36),
+                session_scope: Some(session.clone()),
+                history_closed: None,
+                pending_tool_bytes: 0,
+                physical_closed: false,
+                parked_batch: None,
+                base_session_scope: None,
+                _history_bytes: None,
+            },
+        );
+
+        let Some(Continuation::Generate(_, _, mut claim)) = service
+            .continuation(
+                &token,
+                model,
+                &body,
+                &[],
+                Some(session.as_str()),
+                ResponseProtocol::Messages,
+                false,
+                &http_id,
+                long_deadline,
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("case {kind}/{code}: 热工具轮应命中 Continuation::Generate");
+        };
+        assert!(!claim.history_only);
+        claim
+            .begin_submission(&attempt_id, long_deadline)
+            .await
+            .unwrap();
+        let (primary_tx, _primary_rx) = mpsc::channel(8);
+        let mut output = GeminiOutput {
+            primary: Some(primary_tx),
+            replay: Some(claim.replay.clone()),
+            protocol: ResponseProtocol::Messages,
+            first_output_deadline: Some(started + AGY_TUI_FIRST_OUTPUT_TIMEOUT),
+            delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
+            first_output_ready: false,
+        };
+        let upstream = reqwest::Client::new()
+            .get(format!(
+                "{endpoint}/stream/{attempt_id}/{kind}/{code}/{}",
+                u8::from(delivered)
+            ))
+            .send()
+            .await
+            .unwrap();
+        let scheduling = account_svc.begin_agy_scheduling(Some(session.as_str()), model, true);
+
+        let result = drive(
+            upstream,
+            service.clone(),
+            &http_id,
+            attempt_id,
+            Utc::now(),
+            None,
+            None,
+            true,
+            false,
+            false,
+            None,
+            token.id,
+            account.clone(),
+            RoutedModel {
+                requested: model.into(),
+                resolved: model.into(),
+            },
+            body.clone(),
+            Vec::new(),
+            None,
+            long_deadline,
+            admission,
+            transport.clone(),
+            account_svc.clone(),
+            snapshot.clone(),
+            AgyModelId::Number(36),
+            policy.clone(),
+            false,
+            false,
+            scheduling,
+            Some(session.clone()),
+            ResponseProtocol::Messages,
+            Some(session.clone()),
+            None,
+            false,
+            false,
+            Some((previous_attempt.as_str(), revision.as_str())),
+            None,
+            Some(&mut claim),
+            &mut output,
+            stops::VisibleStops::new(&body).unwrap(),
+        )
+        .await;
+        let error = result.expect_err("原生失败应返回错误");
+        if kind.starts_with("provider_") {
+            assert!(
+                matches!(&error, AppError::AgyProvider { .. }),
+                "case {kind}/{code}/delivered={delivered}: {error}"
+            );
+        } else {
+            assert!(
+                matches!(&error, AppError::BadGateway(_)),
+                "case {kind}/{code}/delivered={delivered}: {error}"
+            );
+        }
+        output.fail(error).await;
+
+        let settled = service.receipts.find(&key).await.unwrap().unwrap();
+        let retry_req = format!("retry-same-body-{index}");
+        let retry = service
+            .continuation(
+                &token,
+                model,
+                &body,
+                &[],
+                Some(session.as_str()),
+                ResponseProtocol::Messages,
+                false,
+                &retry_req,
+                long_deadline,
+                None,
+            )
+            .await;
+        if expect_orphaned {
+            assert_eq!(
+                settled.phase, "orphaned",
+                "case {kind}/{code}: 送达前失配且已物理收口应结算为 orphaned"
+            );
+            let Some(Continuation::History(fork, retry_body_key, Some(next))) = retry.unwrap()
+            else {
+                panic!("case {kind}/{code}: 同体重试应进入 Continuation::History 历史分叉恢复");
+            };
+            assert!(fork.history_fork.is_some());
+            assert!(next.recovered);
+            let Continuation::Generate(_, _, recovered_claim) = service
+                .begin_history(
+                    &fork,
+                    retry_body_key,
+                    Some(next),
+                    &token,
+                    &account,
+                    model,
+                    &AgyModelId::Number(36),
+                    ResponseProtocol::Messages,
+                    Some(session.as_str()),
+                    &retry_req,
+                    long_deadline,
+                    None,
+                    &body,
+                )
+                .unwrap()
+            else {
+                panic!("case {kind}/{code}: 历史分叉应取得独立历史发送权");
+            };
+            assert!(recovered_claim.independent_history);
+        } else if kind == "provider_400" {
+            assert_eq!(
+                settled.phase, "waiting",
+                "未观测模型输出的 400 输入拒绝应走 restore_unsent 退回 waiting"
+            );
+        } else {
+            assert_eq!(
+                settled.phase, "failed",
+                "送达后缺少 tool_history_ready 仍应维持 failed 保护"
+            );
+            assert!(matches!(
+                retry,
+                Err(AppError::AgyToolContinuationTerminal { .. })
+            ));
+        }
+    }
+
+    server.abort();
+}
+
 fn rejected_before_registration(event: &Value, location: Option<&ExecutionLocation>) -> bool {
     event["type"] == "rejected"
         && event_environment_matches(event, location)
@@ -9942,6 +10378,7 @@ async fn drive(
     let mut submission_progress = false;
     let mut tui_results_delivered = false;
     let mut tui_tool_history_ready = false;
+    let mut tui_native_tool_mismatch = false;
     let mut next_tui_ping = None;
     let mut native_generation_expired = false;
     let first_output_limit = output.first_output_deadline;
@@ -10380,6 +10817,7 @@ async fn drive(
                 }
             }
             let error = if event_environment_matches(&event, location.as_ref()) {
+                tui_native_tool_mismatch = is_agy_tui_native_tool_mismatch(code);
                 agy_input_rejection(code)
             } else {
                 AppError::BadGateway("AGY 输入拒绝回执的环境归属待核对".into())
@@ -10944,8 +11382,11 @@ async fn drive(
                 output.complete(claim.as_deref_mut()).await;
             }
             Some("rejected") => {
-                let error = agy_input_rejection(native["code"].as_str().unwrap_or_default());
+                let code = native["code"].as_str().unwrap_or_default();
+                let error = agy_input_rejection(code);
                 input_rejected = matches!(&error, AppError::AgyInput { .. });
+                tui_native_tool_mismatch = is_agy_tui_native_tool_mismatch(code)
+                    && event_environment_matches(&event, location.as_ref());
                 observe_agy_rejection(observation.as_mut(), &error);
                 return Err(error);
             }
@@ -10957,6 +11398,9 @@ async fn drive(
             Some("error" | "cancelled") => {
                 tui_terminal_reported = tui_diagnostic_received;
                 let cancelled = native["type"] == "cancelled";
+                tui_native_tool_mismatch = !cancelled
+                    && is_agy_tui_native_tool_mismatch(native["code"].as_str().unwrap_or_default())
+                    && event_environment_matches(&event, location.as_ref());
                 native_generation_expired = tui_results_delivered
                     && !cancelled
                     && native["code"] == "request_deadline_exceeded"
@@ -11233,15 +11677,35 @@ async fn drive(
             let tui_transient = transient
                 || first_output_timed_out
                 || generation_timed_out
-                || matches!(&result, Err(AppError::AgyProvider {status, ..}) if *status == StatusCode::TOO_MANY_REQUESTS);
+                || matches!(
+                    &result,
+                    Err(AppError::AgyProvider { status, .. })
+                        if *status == StatusCode::TOO_MANY_REQUESTS
+                            || (matches!(
+                                *status,
+                                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                            ) && !output.first_output_ready
+                                && forwarded == 0)
+                );
             let tui_recoverable =
                 recoverable && tui_transient && !input_rejected && early_tool.is_none();
             let history_ready =
                 tui_tool_history_ready && (complete_history || tui_results_delivered);
+            // 热续轮在交付工具结果前遇到原生工具回执失配时，执行端会直接关闭进程并落盘 empty
+            // （不含 tool_history_ready）；确认物理收口且无任何可见输出后结算为 orphaned，
+            // 让后续同体重试通过历史分叉（tui_history_fork）自愈，避免卡死在 failed 409。
+            let pre_delivery_tool_mismatch = tui_native_tool_mismatch
+                && !tui_results_delivered
+                && !cutting_over
+                && !downstream_closed
+                && !output.first_output_ready
+                && forwarded == 0;
             let orphaned = tui_recoverable
                 && paired_history
                 && transport.is_agy_tui()
-                && (history_ready || complete_history && !cutting_over && !downstream_closed);
+                && (history_ready
+                    || (complete_history && !cutting_over && !downstream_closed)
+                    || pre_delivery_tool_mismatch);
             let retry = if claim.receipt.scope.starts_with("tui:") {
                 tui_recoverable && history_ready && (tui_claim_timeout || !orphaned)
             } else {
@@ -11254,6 +11718,11 @@ async fn drive(
             } else {
                 "failed"
             };
+            if phase == "orphaned"
+                && let Some(replay) = &output.replay
+            {
+                replay.mark_closing();
+            }
             claim.finish_failure(phase).await?;
             let native_failure =
                 transport.is_agy_tui() && matches!(result, Err(AppError::BadGateway(_)));
@@ -11362,6 +11831,16 @@ fn observe_agy_rejection(observer: Option<&mut AgyAttemptTrace>, error: &AppErro
             _ => observer.finish("local_rejected", Some("agy_runtime")),
         }
     }
+}
+
+/// 判断执行端错误码是否属于工具或流执行回执失配，供热续轮在送达前确认物理收口后转入历史分叉自愈。
+/// @param code 私有分类和可选字段。@return 属于原生工具或流回执失配分类时为真。
+fn is_agy_tui_native_tool_mismatch(code: &str) -> bool {
+    let kind = code.split_once(':').map_or(code, |(kind, _)| kind);
+    matches!(
+        kind,
+        "agy_tui_native_tool_mismatch" | "agy_tui_stream_mismatch" | "invalid_caller_arguments"
+    )
 }
 
 /// 投影受信发送器的输入错误。@param code 私有分类和字段。@return 允许公开的错误。
