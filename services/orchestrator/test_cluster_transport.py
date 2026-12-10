@@ -564,3 +564,77 @@ class ClusterTransportRecoveryTests(_ClusterTransportFixture):
         self.assertTrue(upstream.is_closed)
         self.assertEqual(0, self.registry.account_streams(1))
         self.assertEqual({}, self.gate.active)
+
+    async def test_update_gate_draining_allows_cancel_endpoints_and_blocks_inference(self) -> None:
+        """更新门禁进入排空/阻断期时放行取消端点透传，同时严格拒绝正常生成与流式准入。:return: None。"""
+        agy_eid = 'f' * 32
+        with closing(self.database()) as connection, connection:
+            connection.execute(
+                "INSERT INTO account_environments(environment_id,name,account_id,fingerprint_json,generation,state) "
+                "VALUES(?,'agy:17',NULL,'{}',2,'ready')", (agy_eid,))
+            connection.execute(
+                "INSERT INTO platform_api_environments(gateway_account_id,environment_id,platform) "
+                "VALUES(17,?,'antigravity')", (agy_eid,))
+            connection.execute(
+                "UPDATE agy_node_assignments SET node_id=?,revision=1,phase='ready' WHERE account_id=17",
+                (self.node_id,))
+        agy_entry = NodeTransport(self.node_id, 'a' * 32, 17, agy_eid, 1, 2,
+            self.socket_path, self.secret, agy=True, gateway_account_id=17, release_id='synthetic')
+        self.registry.register(agy_entry)
+        agy_base = self.path.replace('/' + 'e' * 32 + '/1/internal/send', '/' + agy_eid + '/1')
+        cc_base = self.path.removesuffix('/internal/send')
+
+        # 将真实部署门禁切入 blocked（排空期），reserve() 对所有新作业抛 RuntimeError。
+        atomic_json(self.root / 'admission.json', {'schema_version': 1, 'deployment': 'synthetic',
+            'operation_id': str(uuid.uuid4()), 'epoch': str(uuid.uuid4()), 'phase': 'blocked',
+            'target_release': 'ci-next-1', 'revision': str(uuid.uuid4()), 'created_at': time.time()})
+
+        seen = []
+        sender = Mock(side_effect=lambda req: seen.append((req.method, req.url.path))
+            or SenderResponse(204, stream=ByteStream(b'')))
+        with patch('cluster_transport.AsyncHTTPTransport', return_value=MockTransport(sender)):
+            # 1. AGY / TUI-v2 / native-prepare 取消端点均放行透传
+            for url in (
+                f'{agy_base}/internal/agy/cancel',
+                f'{cc_base}/internal/tui-v2/cancel',
+                f'{cc_base}/internal/native/prepare/cancel',
+            ):
+                response = await self.client.post(url, content=b'{}', headers=self.headers())
+                self.assertEqual(204, response.status_code, url)
+            self.assertEqual([
+                ('POST', '/internal/agy/cancel'),
+                ('POST', '/internal/tui-v2/cancel'),
+                ('POST', '/internal/native/prepare/cancel'),
+            ], seen)
+
+            # 2. 正常生成、流式与状态端点仍严格拦截返回 503
+            for method, url in (
+                ('POST', f'{agy_base}/internal/agy/generate'),
+                ('POST', f'{agy_base}/internal/agy/search'),
+                ('POST', f'{agy_base}/internal/agy/tools'),
+                ('POST', f'{agy_base}/internal/agy/prepare'),
+                ('POST', f'{cc_base}/internal/send'),
+                ('POST', f'{cc_base}/internal/tui-v2/send'),
+                ('POST', f'{cc_base}/internal/tui-v2/prepare'),
+                ('POST', f'{cc_base}/internal/native/messages'),
+                ('GET', f'{cc_base}/internal/status'),
+            ):
+                response = await self.client.request(method, url, content=b'{}' if method == 'POST' else None,
+                    headers=self.headers())
+                self.assertEqual(503, response.status_code, url)
+                self.assertEqual('before-send', response.headers['x-v3-transport-error'])
+
+            # 3. 取消端点在排空期仍严格保留认证、方法与域隔离校验
+            bad_auth = await self.client.post(f'{agy_base}/internal/agy/cancel', content=b'{}',
+                headers={'authorization': 'Bearer wrong'})
+            self.assertEqual(503, bad_auth.status_code)
+            wrong_domain = await self.client.post(f'{cc_base}/internal/agy/cancel', content=b'{}',
+                headers=self.headers())
+            self.assertEqual(404, wrong_domain.status_code)
+            wrong_method = await self.client.get(f'{agy_base}/internal/agy/cancel', headers=self.headers())
+            self.assertEqual(404, wrong_method.status_code)
+
+        self.assertEqual(3, len(seen))
+        self.assertEqual({}, self.registry.active)
+        self.assertEqual({}, self.registry.account_active)
+        self.assertEqual({}, self.gate.active)

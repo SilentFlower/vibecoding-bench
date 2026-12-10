@@ -149,7 +149,12 @@ class NodeInstallationTests(unittest.TestCase):
 
         pid.assert_called_once_with('docker')
         self.assertIn(f'节点 {node_id} 安装失败后恢复原组件未完成 revision=1 error_type=TimeoutError', logs.output[0])
+        self.assertIn('frames=', logs.output[0])
+        self.assertIn('test_cluster_node_installation.py:', logs.output[0])
         self.assertIn('error_type=ValueError cause_type=RuntimeError failures=1 retry_in=60s', logs.output[1])
+        self.assertIn('frames=', logs.output[1])
+        self.assertIn('cause_frames=', logs.output[1])
+        self.assertIn('test_cluster_node_installation.py:', logs.output[1])
         self.assertNotIn('PRIVATE_', '\n'.join(logs.output))
 
     def test_ssh_failure_logs_reason_and_resets_started_tunnel(self) -> None:

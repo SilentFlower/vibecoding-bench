@@ -15,6 +15,7 @@ import time
 import uuid
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from traceback import extract_tb
 
 from docker import DockerClient
 from docker.errors import DockerException
@@ -47,6 +48,16 @@ from system_update_contract import safe_read, strict_json
 
 logger = logging.getLogger(__name__)
 _NODE_MAINTENANCE_LIMIT = 8 * 1024 * 1024
+
+
+def _error_frames(error: BaseException) -> str:
+    """提取脱敏的异常栈帧定位，仅保留文件名、行号与函数名以防泄露凭据或私有配置。
+
+    :param error: 已捕获异常对象。
+    :return: 逗号分隔的最近 8 层栈帧位置。
+    """
+    return ','.join(f'{Path(frame.filename).name}:{frame.lineno}:{frame.name}'
+        for frame in extract_tb(error.__traceback__)[-8:])
 
 
 def _matches_upgrade_account_release(journal: dict, node: dict, account_release: str) -> bool:
@@ -1354,17 +1365,18 @@ class ClusterService:
                 try:
                     self.synchronization.recover_original(node_id)
                 except Exception as recovery_error:
-                    logger.warning('节点 %s 安装失败后恢复原组件未完成 revision=%s error_type=%s',
-                        node_id, revision, type(recovery_error).__name__)
+                    logger.warning('节点 %s 安装失败后恢复原组件未完成 revision=%s error_type=%s frames=%s',
+                        node_id, revision, type(recovery_error).__name__, _error_frames(recovery_error))
             previous = self.store.get(node_id)
             previous = json.loads(previous['preparation_json']) if previous['preparation_json'] else {}
             target_release = previous.get('target_release') or os.environ.get('V3_RELEASE')
             failures, delay = self._record_install_failure(node_id, revision, target_release)
             reason = (str(error) if isinstance(error, NodeImagePreparationError)
                 else '节点同步未完成，原维护与备份已保留，请重试核对原任务')
-            logger.warning('节点 %s 安装版本 %s 失败 error_type=%s cause_type=%s failures=%s retry_in=%ss reason=%s',
+            cause_frames = _error_frames(error.__cause__) if error.__cause__ else ''
+            logger.warning('节点 %s 安装版本 %s 失败 error_type=%s cause_type=%s failures=%s retry_in=%ss reason=%s frames=%s cause_frames=%s',
                 node_id, revision, type(error).__name__, type(error.__cause__).__name__ if error.__cause__ else None,
-                failures, delay, reason)
+                failures, delay, reason, _error_frames(error), cause_frames or None)
             self.store.save_preparation(node_id, revision, {**previous, 'state': 'failed', 'phase': 'needs_check',
                 'target_release': target_release, 'retry_at': time.time() + delay,
                 'reason': reason})

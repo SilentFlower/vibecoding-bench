@@ -1,6 +1,7 @@
 """节点统一同步的真实中央SQLite与固定Docker归属恢复验证。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import shlex
 import subprocess
@@ -16,7 +17,7 @@ from docker.errors import NotFound
 from cluster_deployment import NodeImagePreparationError, node_container_name
 from cluster_nodes import NodeCreate
 from cluster_synchronization import NodeSynchronization, NodeSynchronizationWait
-from runtime_files import atomic_json
+from runtime_files import atomic_json, private_directory
 from tui_kernel_catalog import ABI
 from tui_kernel_update import KERNEL_LABEL
 import test_cluster_nodes
@@ -1041,3 +1042,404 @@ class NodeSynchronizationTests(unittest.TestCase):
             self.assertEqual(tuple(row34), ('stopped', None))
             self.assertEqual(tuple(row35), (6, 'new-cli-35'))
             self.assertEqual(tuple(row36), ('stopped', None))
+
+    def _seed_remote_cc(self, account_id: int, *, gateway_id: int, generation: int, revision: int = 2,
+                        state: str = 'ready', release: str = 'new-account', image_id: str | None = None) -> tuple[dict, dict, list]:
+        """在当前 SSH 节点登记合成 CC 账号及三角色容器，供 restoring 重试测试使用。
+
+        :param account_id: 中央账号 ID。
+        :param gateway_id: 绑定网关账号 ID。
+        :param generation: 中央当前代次。
+        :param revision: 节点分配版本。
+        :param state: 当前环境状态。
+        :param release: 容器实际账号发行标签。
+        :param image_id: 容器实际镜像 ID。
+        :return: (账号行, 环境行, 三角色容器替身列表)。
+        """
+        eid = f'{account_id:032x}'
+        name = f'acc-{account_id}'
+        image_id = image_id or self.account_image.attrs['Id']
+        fingerprint = json.dumps({'hostname': name, 'machine_id': '1' * 32,
+            'mac': '02:00:00:00:00:16', 'tz': 'UTC', 'lang': 'en_US.UTF-8'})
+        cids = (f'cli-{account_id}-{generation}', f'net-{account_id}-{generation}', f'snd-{account_id}-{generation}')
+        with self.fixture.database() as connection:
+            connection.execute(
+                'INSERT INTO accounts(id,name,profile_path,cc2api_account_id) VALUES(?,?,?,?)',
+                (account_id, name, f'profiles/{name}', gateway_id))
+            connection.execute(
+                'UPDATE account_node_assignments SET node_id=?,revision=?,phase=? WHERE account_id=?',
+                (self.row['id'], revision, 'ready', account_id))
+            connection.execute(
+                'INSERT INTO account_environments(environment_id,account_id,name,fingerprint_json,generation,'
+                'isolation_version,state,container_id,network_container_id,sender_container_id) '
+                'VALUES(?,?,?,?,?,2,?,?,?,?)',
+                (eid, account_id, name, fingerprint, generation, state, *cids))
+            account_row = dict(connection.execute('SELECT * FROM accounts WHERE id=?', (account_id,)).fetchone())
+            env_row = dict(connection.execute('SELECT * FROM account_environments WHERE environment_id=?', (eid,)).fetchone())
+        account_row.update(assignment_revision=revision, assignment_phase='ready')
+        roles = []
+        for cid, role in zip(cids, ('account', 'account-network', 'account-sender')):
+            container = Mock(id=cid, status='running', labels={
+                'vibebench.product': 'v3', 'vibebench.deployment': 'synthetic',
+                'vibebench.cluster-node': self.row['node_key'], 'vibebench.environment': eid,
+                'vibebench.role': role, 'vibebench.release': release,
+            })
+            container.attrs = {'Image': image_id, 'State': {'Running': True, 'Pid': 200}}
+            roles.append(container)
+        return account_row, env_row, roles
+
+    def _cc_gateway_mock(self, gateway_ids: list[int]) -> list[tuple[str, str, dict | None]]:
+        """模拟网关 CC 账号租约及配置，记录所有请求供断言。
+
+        :param gateway_ids: 绑定网关账号 ID 列表。
+        :return: 请求记录列表。
+        """
+        calls = []
+        leases = {gid: {'holders': [], 'active': 0, 'importing': 0, 'tui_pending': False} for gid in gateway_ids}
+
+        def request(method, path, body=None, **kwargs):
+            calls.append((method, path, body))
+            for gid in gateway_ids:
+                if path == f'/admin/runtime/accounts/{gid}/lease':
+                    state = leases[gid]
+                    if method == 'GET':
+                        return dict(state)
+                    action = body['operation']
+                    if action == 'prepare':
+                        state['holders'] = [{'owner': body['owner'], 'generation': f'lease-{gid}'}]
+                    elif action == 'release':
+                        state['holders'] = []
+                    return dict(state)
+                if path == f'/admin/runtime/accounts/{gid}/config':
+                    return {'account_id': gid, 'auth_type': 'oauth', 'status': 'active', 'proxy_url': ''}
+            raise AssertionError(f'意外网关请求 {method} {path}')
+
+        self.sync.gateway._request.side_effect = request
+        return calls
+
+    def test_restoring_retry_recovers_rebuilt_accounts_and_backfills_missing_tui_install_target(self) -> None:
+        """存量 restoring 作业中账号已升至 gen+1 且缺部分 tui_install_targets 时，重试跳过旧代次复用并干净收口。:return: None。"""
+        specs = [(16, 116, 223, 224), (20, 120, 49, 50), (21, 121, 48, 49)]
+        new_image = self.account_image.attrs['Id']
+        job_id = '7' * 32
+        install_op, install_epoch = str(uuid.uuid4()), str(uuid.uuid4())
+        frozen_accounts, fences, tui_envs, role_map = [], {}, {}, {}
+        live_rows = {}
+        for acc_id, gw_id, old_gen, new_gen in specs:
+            acc, live_env, roles = self._seed_remote_cc(acc_id, gateway_id=gw_id, generation=new_gen, release='new-account')
+            live_rows[acc_id] = (acc, live_env)
+            for container in roles:
+                role_map[container.id] = container
+            frozen_env = {**live_env, 'generation': old_gen}
+            frozen_accounts.append({'account': acc, 'environment': frozen_env})
+            fences[str(acc_id)] = {
+                'operation_id': job_id, 'node_key': self.row['node_key'], 'account_id': acc_id,
+                'environment_id': live_env['environment_id'], 'assignment_revision': 2, 'generation': old_gen,
+            }
+            tui_envs[live_env['environment_id']] = {
+                'account_id': acc_id, 'gateway_account_id': gw_id, 'generation': old_gen,
+            }
+        self._cc_gateway_mock([gw_id for _, gw_id, _, _ in specs])
+
+        new_control = Mock(id='new-control', status='running', labels={**self.old.labels, 'vibebench.release': 'new'})
+        new_control.name = self.name
+        new_control.attrs = {
+            'Image': 'new-control-image',
+            'Config': {'Env': ['V3_RELEASE=new', 'V3_ACCOUNT_RELEASE=new-account', 'V3_ACCOUNT_IMAGE=repo/account:new']},
+            'Mounts': [{'Destination': '/data', 'Source': self.fixture.config['data_root'], 'RW': True}],
+            'State': {'Running': True, 'Pid': 300},
+        }
+        self.remote.images.get.return_value = Mock(id=new_image)
+
+        def lookup(key):
+            if key == self.name or key == new_control.id:
+                return new_control
+            if key == self.old.id:
+                return self.old
+            if key in role_map:
+                return role_map[key]
+            raise NotFound(key)
+
+        self.remote.containers.get.side_effect = lookup
+        journal = self.node.private / 'maintenance/current.json'
+        private_directory(journal.parent)
+        stored_node = self.service.store.get(self.row['id'])
+        # 复现 main 线上现场：16/20 已落盘 tui_install_targets，21 在更新 DB 后中断漏记。
+        job = {
+            'job_id': job_id, 'node_id': self.row['id'], 'node_key': self.row['node_key'],
+            'config_sha256': hashlib.sha256(stored_node['config_json'].encode()).hexdigest(),
+            'revision': 1, 'target_release': 'new', 'old_release': 'old',
+            'old_account_release': 'old-account', 'target_account_release': 'new-account',
+            'old_container': self.old.id, 'old_image': 'old-image', 'old_running': True,
+            'phase': 'restoring', 'journal': str(journal), 'data_policy': 'in_place',
+            'accounts': frozen_accounts, 'agy_accounts': [], 'fences': fences, 'agy_fences': {},
+            'source_restored': ['16', '20', '21'],
+            'cli_identities': {str(acc_id): {'version': '2.1.293',
+                'identity': {'device_id': f'dev-{acc_id}', 'account_uuid': f'uuid-{acc_id}', 'source': 'home'}}
+                for acc_id, _, _, _ in specs},
+            'tui_install': {'operation_id': install_op, 'epoch': install_epoch},
+            'tui_install_environments': tui_envs,
+            'tui_install_targets': {
+                '16': {'account_id': 116, 'environment_id': live_rows[16][1]['environment_id'], 'generation': 224, 'release_id': 'new-account'},
+                '20': {'account_id': 120, 'environment_id': live_rows[20][1]['environment_id'], 'generation': 50, 'release_id': 'new-account'},
+            },
+        }
+        atomic_json(journal, job)
+        rollout_record = {
+            'operation_id': install_op, 'epoch': install_epoch,
+            'control_release': 'new', 'account_release': 'new-account',
+            'tui_install_nodes': {str(self.row['id']): {
+                'node_key': self.row['node_key'], 'revision': 1, 'release': 'old', 'environments': tui_envs}},
+        }
+
+        def command_handler(cmd, *, data=None, **kwargs):
+            payload = json.loads(data.decode())
+            if 'node-fence.json' in cmd:
+                scope = next(item for item in fences.values() if item['environment_id'] == payload['environment_id'])
+                return json.dumps({'protocol': 1, **scope, 'phase': 'cancelled'}).encode()
+            if 'read_cli_identity_at' in cmd:
+                acc_id = int(payload['name'].split('-')[1])
+                return json.dumps({'device_id': f'dev-{acc_id}', 'account_uuid': f'uuid-{acc_id}', 'source': 'home'}).encode()
+            raise AssertionError(cmd)
+
+        self.node._command = Mock(side_effect=command_handler)
+        self.node.migration_environment = Mock(side_effect=AssertionError('已重建账号不应再触发旧代次 restart-preserved'))
+        self.node.sender_socket = Mock(side_effect=lambda eid, addr: self.fixture.root / f'{eid}.sock')
+        self.service.preparation_capabilities = Mock(return_value={'files': True, 'restart': True})
+        self.service.build_preparation = Mock(side_effect=lambda acc, env, *a, **kw: SimpleNamespace(account=acc, environment=env))
+
+        def deliver(node_id, container, request, *, operation_id=None):
+            acc_id = request.account['id']
+            acc, live_env = live_rows[acc_id]
+            self.assertEqual(job_id, operation_id)
+            return {
+                'protocol': 1, 'node_key': self.row['node_key'], 'assignment_revision': 2,
+                'environment': live_env, 'sender_address': '172.18.0.10',
+                'binding': {'account_id': acc['cc2api_account_id'], 'environment_id': live_env['environment_id'],
+                    'generation': live_env['generation'], 'release_id': 'new-account', 'secret': 's' * 40},
+            }
+
+        self.service.deliver_preparation = Mock(side_effect=deliver)
+        with patch('cluster_synchronization.tui_install_record', return_value=rollout_record):
+            result = self.sync.install(self.installer, self.row['id'], 1)
+        self.assertEqual('ready', result['phase'])
+        self.assertEqual('new', result['current_release'])
+        self.node.migration_environment.assert_not_called()
+        finished = json.loads(journal.read_text())
+        self.assertEqual('completed', finished['phase'])
+        self.assertEqual({'16', '20', '21'}, set(finished['tui_install_targets']))
+        self.assertEqual(49, finished['tui_install_targets']['21']['generation'])
+        self.assertEqual(3, self.service.deliver_preparation.call_count)
+        for acc_id, _, _, new_gen in specs:
+            entry = self.service.transports.entries.get((self.row['node_key'], live_rows[acc_id][1]['environment_id'], 2))
+            self.assertIsNotNone(entry)
+            self.assertEqual(new_gen, entry.generation)
+
+    def test_restoring_retry_rejects_illegal_drift_wrong_fence_and_identity_mismatch(self) -> None:
+        """restoring 重试遇到非 +1 代次漂移、错误操作隔离证明、镜像不符或 CLI 身份篡改时仍严格拒绝。:return: None。"""
+        acc, live_env, roles = self._seed_remote_cc(16, gateway_id=116, generation=225, release='new-account')
+        new_image = self.account_image.attrs['Id']
+        role_map = {container.id: container for container in roles}
+        new_control = Mock(id='new-control', attrs={
+            'Config': {'Env': ['V3_RELEASE=new', 'V3_ACCOUNT_RELEASE=new-account', 'V3_ACCOUNT_IMAGE=repo/account:new']},
+        })
+        self.remote.images.get.return_value = Mock(id=new_image)
+        self.remote.containers.get.side_effect = lambda key: new_control if key == self.name else role_map[key]
+        self.service.preparation_capabilities = Mock(return_value={'files': True, 'restart': True})
+        job_id = '7' * 32
+        scope = {'operation_id': job_id, 'node_key': self.row['node_key'], 'account_id': 16,
+            'environment_id': live_env['environment_id'], 'assignment_revision': 2, 'generation': 223}
+        frozen_env = {**live_env, 'generation': 223}
+        job = {
+            'job_id': job_id, 'node_id': self.row['id'], 'node_key': self.row['node_key'],
+            'accounts': [{'account': acc, 'environment': frozen_env}], 'agy_accounts': [],
+            'fences': {'16': scope}, 'source_restored': ['16'],
+            'cli_identities': {'16': {'version': '2.1.293',
+                'identity': {'device_id': 'dev-16', 'account_uuid': 'uuid-16', 'source': 'home'}}},
+        }
+        self.node._command = Mock(return_value=json.dumps(
+            {'device_id': 'dev-16', 'account_uuid': 'uuid-16', 'source': 'home'}).encode())
+
+        # 1. 代次推进 +2 严格拒绝
+        with self.assertRaisesRegex(ValueError, '代次已变化'):
+            self.sync._restore_accounts(self.node, self.name, job, preserve=True)
+
+        # 2. 改为 gen+1 但 node-fence.json 为其他 operation_id 时严格拒绝
+        with self.fixture.database() as connection:
+            connection.execute('UPDATE account_environments SET generation=224 WHERE environment_id=?', (live_env['environment_id'],))
+        self.node._command.side_effect = lambda cmd, *, data=None, **kw: (
+            json.dumps({'protocol': 1, **scope, 'operation_id': '8' * 32, 'phase': 'cancelled'}).encode()
+            if 'node-fence.json' in cmd
+            else json.dumps({'device_id': 'dev-16', 'account_uuid': 'uuid-16', 'source': 'home'}).encode())
+        with self.assertRaisesRegex(ValueError, '停止及撤销证明'):
+            self.sync._restore_accounts(self.node, self.name, job, preserve=True)
+
+        # 3. 容器镜像不匹配目标镜像时严格拒绝
+        roles[0].attrs['Image'] = 'sha256:' + '9' * 64
+        with self.assertRaisesRegex(ValueError, '代次已变化'):
+            self.sync._restore_accounts(self.node, self.name, job, preserve=True)
+        roles[0].attrs['Image'] = new_image
+
+        # 4. CLI 身份篡改时严格拒绝
+        self.node._command.side_effect = lambda cmd, *, data=None, **kw: (
+            json.dumps({'device_id': 'tampered', 'account_uuid': 'uuid-16', 'source': 'home'}).encode())
+        with self.assertRaisesRegex(ValueError, '身份不一致'):
+            self.sync._restore_accounts(self.node, self.name, job, preserve=True)
+
+    def test_restoring_retry_keeps_new_control_when_prepare_transiently_fails(self) -> None:
+        """restoring 重试若控制核验遇瞬态故障，不触发 _rollback_control，保留新现场供下次重试。:return: None。"""
+        stored_node = self.service.store.get(self.row['id'])
+        journal = self.node.private / 'maintenance/current.json'
+        private_directory(journal.parent)
+        atomic_json(journal, {
+            'job_id': '6' * 32, 'node_id': self.row['id'], 'node_key': self.row['node_key'],
+            'config_sha256': hashlib.sha256(stored_node['config_json'].encode()).hexdigest(),
+            'revision': 1, 'target_release': 'new', 'old_release': 'old',
+            'old_account_release': 'old-account', 'old_container': self.old.id,
+            'old_image': 'old-image', 'old_running': True, 'phase': 'restoring',
+            'journal': str(journal), 'accounts': [], 'agy_accounts': [], 'fences': {}, 'agy_fences': {},
+        })
+        self.installer.prepare.side_effect = RuntimeError('合成瞬态通信失败')
+        with patch.object(self.sync, '_rollback_control') as rollback:
+            with self.assertRaisesRegex(RuntimeError, '合成瞬态通信失败'):
+                self.sync.install(self.installer, self.row['id'], 1)
+        rollback.assert_not_called()
+        self.assertEqual('restoring', json.loads(journal.read_text())['phase'])
+
+    def test_cross_release_install_finalizes_prior_restoring_job_then_upgrades(self) -> None:
+        """中央升至新批次后，自动先核验收口上一批次 restoring 作业并归档，再无缝推进新批次升级。:return: None。"""
+        acc, live_env, roles = self._seed_remote_cc(21, gateway_id=121, generation=49, release='v1601-account')
+        old_job_id = '5' * 32
+        v1601_image = 'sha256:' + 'c' * 64
+        for container in roles:
+            container.attrs['Image'] = v1601_image
+        role_map = {container.id: container for container in roles}
+        gw_calls = self._cc_gateway_mock([121])
+
+        v1601_control = Mock(id='v1601-control', status='running', labels={
+            'vibebench.product': 'v3', 'vibebench.deployment': 'synthetic',
+            'vibebench.cluster-node': self.row['node_key'], 'vibebench.role': 'node-control',
+            'vibebench.release': 'v1601',
+        })
+        v1601_control.name = self.name
+        v1601_control.attrs = {
+            'Image': 'v1601-control-image',
+            'Config': {'Env': ['V3_RELEASE=v1601', 'V3_ACCOUNT_RELEASE=v1601-account', 'V3_ACCOUNT_IMAGE=repo/account:v1601']},
+            'Mounts': [{'Destination': '/data', 'Source': self.fixture.config['data_root'], 'RW': True}],
+            'State': {'Running': True, 'Pid': 301},
+        }
+        v1601_control.stop.side_effect = lambda **kw: (
+            setattr(v1601_control, 'status', 'exited'), v1601_control.attrs.update(State={'Running': False, 'Pid': 0}))
+        v1601_control.rename.side_effect = lambda renamed: setattr(v1601_control, 'name', renamed)
+
+        v1602_control = Mock(id='v1602-control', status='running', labels={
+            **v1601_control.labels, 'vibebench.release': 'v1602',
+        })
+        v1602_control.name = self.name
+        v1602_control.attrs = {
+            'Image': 'v1602-control-image',
+            'Config': {'Env': ['V3_RELEASE=v1602', 'V3_ACCOUNT_RELEASE=v1601-account', 'V3_ACCOUNT_IMAGE=repo/account:v1601']},
+            'Mounts': [{'Destination': '/data', 'Source': self.fixture.config['data_root'], 'RW': True}],
+            'State': {'Running': True, 'Pid': 302},
+        }
+        switched = {'done': False}
+
+        def lookup(key):
+            if key == self.name:
+                return v1602_control if switched['done'] else v1601_control
+            if key == v1601_control.id:
+                return v1601_control
+            if key == v1602_control.id:
+                return v1602_control
+            if key == self.old.id:
+                return self.old
+            if key in role_map:
+                return role_map[key]
+            raise NotFound(key)
+
+        self.remote.containers.get.side_effect = lookup
+        self.remote.containers.list.side_effect = lambda **opts: [v1601_control, *roles] if opts.get('all') else []
+        self.remote.images.get.side_effect = lambda ref: Mock(id=v1601_image, attrs={
+            'Id': v1601_image, 'Config': {'Labels': {
+                'vibebench.product': 'v3', 'vibebench.role': 'account', 'vibebench.release': 'v1601-account'}}})
+        self.node.agent_health.return_value = {'release': 'v1601', 'node_key': self.row['node_key']}
+        for container in roles:
+            container.stop.side_effect = lambda c=container, **kw: (
+                setattr(c, 'status', 'exited'), c.attrs.update(State={'Running': False, 'Pid': 0}))
+
+        scope = {'operation_id': old_job_id, 'node_key': self.row['node_key'], 'account_id': 21,
+            'environment_id': live_env['environment_id'], 'assignment_revision': 2, 'generation': 48}
+        tui_envs = {live_env['environment_id']: {'account_id': 21, 'gateway_account_id': 121, 'generation': 48}}
+        stored_node = self.service.store.get(self.row['id'])
+        journal = self.node.private / 'maintenance/current.json'
+        private_directory(journal.parent)
+        atomic_json(journal, {
+            'job_id': old_job_id, 'node_id': self.row['id'], 'node_key': self.row['node_key'],
+            'config_sha256': hashlib.sha256(stored_node['config_json'].encode()).hexdigest(),
+            'revision': 1, 'target_release': 'v1601', 'old_release': 'v1600',
+            'old_account_release': 'v1600-account', 'target_account_release': 'v1601-account',
+            'old_container': self.old.id, 'old_image': 'v1600-image', 'old_running': True,
+            'phase': 'restoring', 'journal': str(journal), 'data_policy': 'in_place',
+            'accounts': [{'account': acc, 'environment': {**live_env, 'generation': 48}}],
+            'agy_accounts': [], 'fences': {'21': scope}, 'agy_fences': {},
+            'source_restored': ['21'],
+            'tui_install': {'operation_id': str(uuid.uuid4()), 'epoch': str(uuid.uuid4())},
+            'tui_install_environments': tui_envs,
+            'tui_install_targets': {},
+        })
+
+        self.node._command = Mock(side_effect=lambda cmd, *, data=None, **kw: (
+            json.dumps({'protocol': 1, **scope, 'phase': 'cancelled'}).encode()
+            if 'node-fence.json' in cmd
+            else json.dumps({'device_id': 'dev-21', 'account_uuid': 'uuid-21', 'source': 'home'}).encode()))
+        self.node.fence_environment = Mock(side_effect=lambda container, payload: {'protocol': 1, **payload, 'phase': 'fenced'})
+        migration_ops = []
+
+        def migration_rpc(container, payload, op):
+            migration_ops.append((op, payload['generation']))
+            if op == 'restore-source':
+                return {'protocol': 1, **payload, 'phase': 'restored'}
+            if op == 'restart-preserved':
+                return {'protocol': 1, 'node_key': self.row['node_key'], 'reused': True}
+            raise AssertionError(op)
+
+        self.node.migration_environment = Mock(side_effect=migration_rpc)
+        self.node.sender_socket = Mock(return_value=self.fixture.root / '21.sock')
+        self.service.preparation_capabilities = Mock(return_value={'files': True, 'restart': True})
+        self.service.build_preparation = Mock(side_effect=lambda a, e, *args, **kw: SimpleNamespace(account=a, environment=e))
+        self.service.deliver_preparation = Mock(return_value={
+            'protocol': 1, 'node_key': self.row['node_key'], 'assignment_revision': 2,
+            'environment': live_env, 'sender_address': '172.18.0.21',
+            'binding': {'account_id': 121, 'environment_id': live_env['environment_id'],
+                'generation': 49, 'release_id': 'v1601-account', 'secret': 's' * 40},
+        })
+        self.sync.version = lambda account: '2.1.293'
+        self.runtime.release_id = 'v1602'
+        self.installer.release = 'v1602'
+        self.installer.prefetch_images.return_value = ('v1601-account', Mock(), Mock(attrs={'Id': v1601_image, 'Config': {'Labels': {}}}))
+        self.installer.prepare.side_effect = lambda *a, **kw: switched.update(done=True) or {
+            'state': 'prepared', 'release': 'v1602', 'account_release': 'v1601-account', 'protocol': 1}
+
+        with patch('cluster_synchronization.tui_install_record', return_value=None):
+            result = self.sync.install(self.installer, self.row['id'], 1)
+        self.assertEqual('ready', result['phase'])
+        self.assertEqual('v1602', result['current_release'])
+        # 旧作业已完成并归档，补齐了漏记的 21 目标绑定；且旧作业收口未向新版网关传递旧 system_install。
+        archived = json.loads((self.node.private / 'maintenance' / f'{old_job_id}.json').read_text())
+        self.assertEqual('completed', archived['phase'])
+        self.assertEqual(49, archived['tui_install_targets']['21']['generation'])
+        claims = [body for _, _, body in gw_calls if isinstance(body, dict) and body.get('operation') == 'claim']
+        self.assertTrue(claims)
+        self.assertTrue(all('system_install' not in body for body in claims))
+        # 新批次 v1602 升级阶段正常走代次 49 的 restore-source 与 restart-preserved，旧作业未触发代次 48 的 restart-preserved。
+        self.assertEqual([('restore-source', 49), ('restart-preserved', 49)], migration_ops)
+
+        # 若节点控制容器与旧 restoring 作业目标批次不符，必须拒绝覆盖旧作业。
+        atomic_json(journal, {
+            'job_id': '4' * 32, 'node_id': self.row['id'], 'node_key': self.row['node_key'],
+            'config_sha256': hashlib.sha256(stored_node['config_json'].encode()).hexdigest(),
+            'revision': 1, 'target_release': 'other-release', 'old_release': 'v1600',
+            'phase': 'restoring', 'journal': str(journal), 'accounts': [], 'agy_accounts': [], 'fences': {}, 'agy_fences': {},
+        })
+        with self.assertRaisesRegex(ValueError, '原节点维护目标或配置已变化'):
+            self.sync.install(self.installer, self.row['id'], 1)

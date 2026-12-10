@@ -624,7 +624,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
         return None
 
     @contextmanager
-    def _lease(self, account: dict, job: dict):
+    def _lease(self, account: dict, job: dict, *, allow_install_scope: bool = True):
         if job.get('platform_operation'):
             self._check_platform(job)
             yield lambda: self._check_platform(job)
@@ -636,7 +636,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
         path = f'/admin/runtime/accounts/{remote_id}/lease'
         owner = 'node-sync:' + job['job_id'] + ':' + str(account['id'])
         proof = job.setdefault('leases', {}).get(str(account['id']))
-        install = job.get('tui_install')
+        install = job.get('tui_install') if allow_install_scope else None
         scope = {}
         if install:
             environment = next(item['environment'] for item in job['accounts'] if item['account']['id'] == account['id'])
@@ -739,6 +739,10 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
             if job and job.get('phase') == 'rolling_back_control':
                 self._rollback_control(remote, node, name, job)
                 raise NodeSynchronizationWait('原组件已恢复，正在等待重试本次同步')
+            if (job and job.get('phase') == 'restoring' and job.get('target_release') != installer.release
+                    and maintenance is None and not stage_only and not job.get('platform_operation')
+                    and self._finish_restoring_job(remote, node, name, row, control, job)):
+                job = None
             if control is None or control.labels.get('vibebench.release') == installer.release:
                 if job is None and not stage_only:
                     return installer.prepare(node_id, revision)
@@ -987,7 +991,9 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                     else:
                         result = installer.prepare(node_id, revision, prefetched=prefetched)
                 except Exception:
-                    self._rollback_control(remote, node, name, job)
+                    # 已进入 restoring 后新控制容器与部分账号可能已推进代次，瞬态故障保留新现场供重试收口。
+                    if job['phase'] != 'restoring':
+                        self._rollback_control(remote, node, name, job)
                     raise
                 self.status(node_id, revision, 'restoring', current_release=installer.release)
                 # 控制镜像和账号镜像可以属于不同发行，使用安装器实际核验的账号批次。
@@ -1071,6 +1077,114 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
             raise ValueError('节点CLI身份回执格式无效')
         return value
 
+    def _finish_restoring_job(self, remote, node, name: str, row: dict, control, job: dict) -> bool:
+        """在中央已升级到新批次时，核验并收口上一批次停留在 restoring 阶段的存量作业。
+
+        :param remote: 远程节点 Docker 客户端。
+        :param node: 远程 SSH 连接。
+        :param name: 节点控制容器名。
+        :param row: 当前节点中央记录。
+        :param control: 节点当前实际控制容器。
+        :param job: 停留在 restoring 阶段的维护日志。
+        :return: 旧作业已安全收口为 completed 时返回 True；容器或身份不符时返回 False 交由外层拒绝。
+        """
+        if (control is None or job.get('node_key') != row['node_key']
+                or job.get('config_sha256') != hashlib.sha256(row['config_json'].encode()).hexdigest()):
+            return False
+        control.reload()
+        expected = {'vibebench.product': 'v3', 'vibebench.deployment': self.runtime.deployment,
+            'vibebench.cluster-node': row['node_key'], 'vibebench.role': 'node-control',
+            'vibebench.release': job['target_release']}
+        mounts = [value for value in control.attrs.get('Mounts', []) if value.get('Destination') == '/data']
+        config = json.loads(row['config_json'])
+        if (any(control.labels.get(key) != value for key, value in expected.items()) or len(mounts) != 1
+                or mounts[0].get('Source') != config['data_root'] or mounts[0].get('RW') is not True
+                or control.status != 'running'):
+            return False
+        health = node.agent_health(name)
+        if health.get('release') != job['target_release'] or health.get('node_key') != row['node_key']:
+            return False
+        with ExitStack() as leases:
+            checks = []
+            for item in job['accounts']:
+                # 旧作业的 tui_install 归属上一版网关记录，收口阶段不再携带旧安装范围以免被新版网关误拒。
+                checks.append(leases.enter_context(self._lease(item['account'], job, allow_install_scope=False)))
+            for item in job.get('agy_accounts', []):
+                checks.append(leases.enter_context(self._agy_lease(item, job)))
+            for check in checks:
+                check()
+            if job.get('tui_install_gate'):
+                self._install_gate(node, control.id, job, 'release')
+            self._restore_accounts(node, name, job)
+            if job.get('old_container') and job['old_container'] != control.id:
+                try:
+                    remote.containers.get(job['old_container']).remove()
+                except NotFound:
+                    pass
+            job['phase'] = 'completed'
+            self._save(job)
+        return True
+
+    def _rebuilt_in_job(self, node, name: str, job: dict, account: dict, environment: dict, scope: dict,
+                        selected_image_id: str, selected_release: str) -> bool:
+        """核验账号是否已在本次维护作业中按目标镜像推进 1 个代次，供重试跳过原角色复用。
+
+        :param node: 远程 SSH 连接。
+        :param name: 节点控制容器名。
+        :param job: 当前维护作业日志。
+        :param account: 冻结的账号快照。
+        :param environment: 冻结的环境快照。
+        :param scope: 冻结的隔离范围（含旧代次与 operation_id）。
+        :param selected_image_id: 当前控制容器选定的账号镜像实际 ID。
+        :param selected_release: 当前控制容器选定的账号镜像发行标识。
+        :return: 已确认在同 operation_id 下完成目标镜像重建且三角色运行时返回 True；尚未推进返回 False。
+        """
+        with self.service.store.lock:
+            connection = self.service.store.database()
+            try:
+                current = connection.execute(
+                    'SELECT generation,state,container_id,network_container_id,sender_container_id '
+                    'FROM account_environments WHERE environment_id=? AND account_id=?',
+                    (environment['environment_id'], account['id'])).fetchone()
+            finally:
+                connection.close()
+        if current is None or current['generation'] == scope['generation']:
+            return False
+        if (current['generation'] != scope['generation'] + 1
+                or str(account['id']) not in job.get('source_restored', [])
+                or current['state'] not in ('ready', 'cli_reconcile')
+                or not all(current[column] for column in ROLE_COLUMNS.values())):
+            raise ValueError('原角色恢复代次已变化')
+        remote = self.service.docker(job['node_id'])
+        base = {'vibebench.product': 'v3', 'vibebench.deployment': self.runtime.deployment,
+            'vibebench.cluster-node': job['node_key'], 'vibebench.environment': environment['environment_id'],
+            'vibebench.release': selected_release}
+        containers = {}
+        for role, column in ROLE_COLUMNS.items():
+            try:
+                container = remote.containers.get(current[column])
+            except NotFound:
+                raise ValueError('原角色恢复代次已变化') from None
+            container.reload()
+            expected = {**base, 'vibebench.role': ROLE_LABELS[role]}
+            if (any(container.labels.get(key) != value for key, value in expected.items())
+                    or container.attrs.get('Image') != selected_image_id):
+                raise ValueError('原角色恢复代次已变化')
+            containers[role] = container
+        cli_ok = current['state'] == 'cli_reconcile' or containers['cli'].status == 'running'
+        if containers['network'].status != 'running' or containers['sender'].status != 'running' or not cli_ok:
+            raise ValueError('原角色恢复代次已变化')
+        # 必须复核节点磁盘上同 operation_id 的已撤销隔离证明，即使节点控制容器仍运行旧版代码也不放松防线。
+        script = ('import json,sys;from pathlib import Path;from account_runtime import _read_json;'
+            'v=json.load(sys.stdin);print(json.dumps(_read_json(Path("/data/environments")'
+            '/v["environment_id"]/"runtime/node-fence.json")))')
+        marker = json.loads(node._command(shlex.join(['docker', 'exec', '-i', name, 'python3', '-c', script]),
+            data=json.dumps({'environment_id': environment['environment_id']}).encode(),
+            timeout=15, maximum_output=16384))
+        if marker != {'protocol': 1, **scope, 'phase': 'cancelled'}:
+            raise ValueError('原角色恢复缺少同一操作停止及撤销证明')
+        return True
+
     def _restore_accounts(self, node, name: str, job: dict, *, preserve: bool = True) -> None:
         for item in job['accounts']:
             account, environment = item['account'], item['environment']
@@ -1091,7 +1205,8 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 raise ValueError('节点恢复缺少实际账号镜像来源')
             if preserve and scope and self.service.preparation_capabilities(job['node_id'], name)['restart']:
                 selected = self.service.docker(job['node_id']).images.get(values['V3_ACCOUNT_IMAGE'])
-                node.migration_environment(name, {**scope, 'expected_image_id': selected.id}, 'restart-preserved')
+                if not self._rebuilt_in_job(node, name, job, account, environment, scope, selected.id, selected_release):
+                    node.migration_environment(name, {**scope, 'expected_image_id': selected.id}, 'restart-preserved')
             projected = {key: value for key, value in account.items() if key not in ('assignment_revision', 'assignment_phase')}
             request = self.service.build_preparation(projected, environment, job['node_key'], account['assignment_revision'],
                 self.runtime, self.gateway, self.quota(account), cli_only=account.get('cc2api_account_id') is None)

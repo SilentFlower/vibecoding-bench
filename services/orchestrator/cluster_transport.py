@@ -39,6 +39,7 @@ _AGY_METHODS = {'internal/agy/prepare': 'POST', 'internal/agy/generate': 'POST',
     'internal/agy/warm': 'POST', 'internal/status': 'GET'}
 _INSTALL_INFERENCE = frozenset(('internal/send', 'internal/native/messages',
     'internal/tui-v2/prepare', 'internal/tui-v2/send', 'internal/tui-v2/repair'))
+_CANCEL_PATHS = frozenset(('internal/agy/cancel', 'internal/tui-v2/cancel', 'internal/native/prepare/cancel'))
 _HOP_HEADERS = {b'connection', b'keep-alive', b'proxy-authenticate', b'proxy-authorization',
     b'te', b'trailer', b'transfer-encoding', b'upgrade', b'host', b'x-v3-relay-token'}
 
@@ -283,7 +284,14 @@ def node_transport_router(registry) -> APIRouter:
             loop.call_soon_threadsafe(task.cancel)
 
         try:
-            activity = UPDATE_GATE.reserve('node-stream:' + environment_id)
+            # 取消类控制端点仅终止已在途的上游推理或准备；部署更新排空期间放行透传以避免拖慢收口，生成类准入仍严格拦截。
+            if path in _CANCEL_PATHS:
+                try:
+                    activity = UPDATE_GATE.reserve('node-stream:' + environment_id)
+                except RuntimeError:
+                    activity = None
+            else:
+                activity = UPDATE_GATE.reserve('node-stream:' + environment_id)
             acquisition = asyncio.create_task(asyncio.to_thread(transports.acquire, node_key, environment_id,
                 revision, request.headers.get('authorization', ''), path=path, cancel=cancel))
             entry = await asyncio.shield(acquisition)

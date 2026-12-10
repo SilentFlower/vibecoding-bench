@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 
+from docker.errors import NotFound
 from pydantic import Field, StrictStr
 
 from account_isolation import ROLE_COLUMNS, role_container
@@ -37,7 +38,7 @@ def restart_preserved(executor, request: PreservedRestart) -> dict:
                 (request.account_id, request.environment_id)).fetchone()
         finally:
             connection.close()
-        if stored is None or stored['generation'] != request.generation:
+        if stored is None or stored['generation'] not in (request.generation, request.generation + 1):
             raise ValueError('原角色恢复代次已变化')
         row = dict(stored)
         runtime = executor._runtime(_GatewaySnapshot(0, {}))
@@ -47,6 +48,27 @@ def restart_preserved(executor, request: PreservedRestart) -> dict:
             scope = request.model_dump(exclude={'expected_image_id'})
             if marker != {'protocol': 1, **scope, 'phase': 'cancelled'}:
                 raise ValueError('原角色恢复缺少同一操作停止及撤销证明')
+            if row['generation'] == request.generation + 1:
+                # 同一维护作业在 restoring 中断重试时，已按目标镜像完成重建的账号代次会推进 1；
+                # 仅在归属、同操作撤销证明及三角色均匹配目标镜像且已运行时幂等跳过原角色复用。
+                ownership = {'protocol': 1, 'node_key': executor.node_key, 'account_id': request.account_id,
+                    'environment_id': request.environment_id, 'revision': request.assignment_revision, 'phase': 'ready'}
+                try:
+                    current_ownership = _read_json(root / 'runtime/node-assignment.json')
+                    containers = {role: role_container(runtime, row, role) for role in ROLE_COLUMNS}
+                except (FileNotFoundError, NotFound, ValueError):
+                    raise ValueError('原角色恢复代次已变化') from None
+                if row['state'] not in ('ready', 'cli_reconcile') or current_ownership != ownership:
+                    raise ValueError('原角色恢复代次已变化')
+                for container in containers.values():
+                    container.reload()
+                cli_ok = row['state'] == 'cli_reconcile' or containers['cli'].status == 'running'
+                if (any(container.attrs['Image'] != selected.id for container in containers.values())
+                        or containers['network'].status != 'running'
+                        or containers['sender'].status != 'running'
+                        or not cli_ok):
+                    raise ValueError('原角色恢复代次已变化')
+                return {'protocol': 1, 'node_key': executor.node_key, 'reused': False}
             containers = {role: role_container(runtime, row, role) for role in ROLE_COLUMNS}
             if any(container.attrs['Image'] != selected.id for container in containers.values()):
                 return {'protocol': 1, 'node_key': executor.node_key, 'reused': False}
