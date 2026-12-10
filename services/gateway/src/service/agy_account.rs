@@ -1340,6 +1340,33 @@ impl AccountService {
                 || account.agy_has_reset_pending(Utc::now().timestamp_millis())))
     }
 
+    /// 收到经核验的 AGY 账号验证或资格拦截错误后，按当前凭据代次自动暂停账号以停止派发流量。
+    /// @param id 目标 AGY 账号 ID。
+    /// @param generation 失败事件对应的凭据代次。
+    /// @param reason 停用原因说明。
+    /// @return 本次调用是否实际触发了停用。
+    pub(crate) async fn disable_agy_account_if_current_generation(
+        &self,
+        id: i64,
+        generation: i64,
+        reason: &str,
+    ) -> Result<bool, AppError> {
+        let disabled = self
+            .store
+            .disable_agy_account_if_current_generation(id, generation, reason)
+            .await?;
+        if disabled {
+            self.notify_native_change(id, true);
+            tracing::warn!(
+                account_id = id,
+                credential_generation = generation,
+                reason,
+                "AGY 账号因验证或资格拦截已自动暂停"
+            );
+        }
+        Ok(disabled)
+    }
+
     /// 刷新账号能力与平台额度。@param id 原账号。@return 同次持久化的用量视图。
     pub(super) async fn refresh_agy_usage(&self, id: i64) -> Result<Value, AppError> {
         let state = self.store.agy_credential_state(id).await?;

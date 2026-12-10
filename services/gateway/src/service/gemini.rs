@@ -4790,6 +4790,99 @@ fn tui_adapter_revision(event: &Value) -> Option<&str> {
     })
 }
 
+/// 从经归属与代次核验的 AGY TUI 诊断事件中识别需要自动暂停账号的验证或资格拦截错误。
+/// @param event 发送器回报的事件信封。
+/// @param attempt_id 当前尝试 ID。
+/// @param account_id 当前账号 ID。
+/// @param location 当前核验的执行环境位置。
+/// @param credential_generation 当前请求冻结的凭据代次。
+/// @return 需要自动暂停时的中文停用原因，不满足条件时返回 None。
+fn agy_auto_disable_reason(
+    event: &Value,
+    attempt_id: &str,
+    account_id: i64,
+    location: Option<&ExecutionLocation>,
+    credential_generation: i64,
+) -> Option<&'static str> {
+    if event["request_id"] != attempt_id
+        || event["account_id"].as_i64() != Some(account_id)
+        || event["credential_generation"].as_i64() != Some(credential_generation)
+        || !event_environment_matches(event, location)
+        || tui_adapter_revision(event).is_none()
+    {
+        return None;
+    }
+    let report = match event["type"].as_str() {
+        Some("job_finalized") => &event["tui_diagnostic"],
+        Some("native_event")
+            if matches!(
+                event["event"]["type"].as_str(),
+                Some("error" | "cancelled")
+            ) =>
+        {
+            &event["event"]["tui_diagnostic"]
+        }
+        _ => return None,
+    };
+    match report["error_code"].as_str() {
+        Some("account_verification_required") => Some("账号需完成 Google 验证"),
+        Some("account_ineligible") => Some("账号无 Antigravity 使用资格"),
+        // 上游 403 且附带 Google 账号验证链接同样属于账号验证拦截。
+        Some("provider_permission")
+            if report["provider_http_status"].as_u64() == Some(403)
+                && report["validation_url"]
+                    .as_str()
+                    .is_some_and(|url| url.trim().starts_with("https://accounts.google.com/")) =>
+        {
+            Some("账号需完成 Google 验证")
+        }
+        _ => None,
+    }
+}
+
+/// 若事件携带经核验的 AGY 账号验证/资格拦截诊断，则按当前凭据代次自动暂停账号。
+/// @param account_service 账号服务。
+/// @param event 发送器回报的事件信封。
+/// @param attempt_id 当前尝试 ID。
+/// @param account_id 当前账号 ID。
+/// @param location 当前核验的执行环境位置。
+/// @param credential_generation 当前请求冻结的凭据代次。
+/// @return 本次是否实际触发了停用。
+async fn maybe_disable_agy_account(
+    account_service: &AccountService,
+    event: &Value,
+    attempt_id: &str,
+    account_id: i64,
+    location: Option<&ExecutionLocation>,
+    credential_generation: i64,
+) -> bool {
+    let Some(reason) = agy_auto_disable_reason(
+        event,
+        attempt_id,
+        account_id,
+        location,
+        credential_generation,
+    ) else {
+        return false;
+    };
+    match account_service
+        .disable_agy_account_if_current_generation(account_id, credential_generation, reason)
+        .await
+    {
+        Ok(disabled) => disabled,
+        Err(error) => {
+            tracing::warn!(
+                account_id,
+                credential_generation,
+                reason,
+                %error,
+                "AGY 账号自动暂停写入失败"
+            );
+            false
+        }
+    }
+}
+
 fn tui_tool_owner(event: &Value, location: Option<&ExecutionLocation>, generation: i64) -> Option<(String, Uuid, Uuid)> {
     if !event_environment_matches(event, location) || event["credential_generation"].as_i64() != Some(generation) {
         return None;
@@ -8253,6 +8346,170 @@ fn gemini_reminder_targets_content_and_normalizes_only_the_wire_copy() {
     assert_eq!(wire["contents"], body["contents"]);
 }
 
+/// 核对 AGY 账号验证/资格拦截自动暂停：仅停用匹配归属与当前凭据代次的活跃账号，不覆盖旧代次或人工停用，手动启用可恢复。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn agy_verification_and_ineligible_diagnostics_auto_disable_current_generation_only() {
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+
+    use crate::store::{
+        account_store::AccountStore, db, memory::MemoryStore, settings_store::SettingsStore,
+    };
+
+    install_default_drivers();
+    let pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    db::migrate(&pool, "sqlite").await.unwrap();
+    let store = Arc::new(AccountStore::new(pool.clone(), "sqlite".into()));
+    let settings = Arc::new(SettingsStore::new(pool.clone()));
+    let account_svc = Arc::new(AccountService::new(
+        store.clone(),
+        Arc::new(MemoryStore::new()),
+        settings,
+    ));
+
+    let mut account: Account = serde_json::from_value(json!({
+        "id": 0,
+        "name": "pro 11-21",
+        "email": "pro1121@example.com",
+        "platform": "antigravity",
+        "status": "active",
+        "device_id": "synthetic-device",
+        "canonical_env": {},
+        "canonical_prompt_env": {},
+        "canonical_process": {},
+        "concurrency": 10,
+        "priority": 50,
+        "created_at": Utc::now(),
+        "updated_at": Utc::now(),
+    }))
+    .unwrap();
+    store.create(&mut account).await.unwrap();
+    sqlx::query("UPDATE account_credential_states SET generation=5 WHERE account_id=$1")
+        .bind(account.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let location = ExecutionLocation {
+        node_key: "local".into(),
+        environment_id: "env-agy-14".into(),
+        generation: 84,
+        assignment_revision: None,
+    };
+    let attempt_id = "attempt-agy-verify-1";
+    let revision = "a".repeat(64);
+    let make_event = |kind: &str, diagnostic: Value| -> Value {
+        if kind == "job_finalized" {
+            json!({
+                "type": "job_finalized",
+                "status": "error",
+                "request_id": attempt_id,
+                "account_id": account.id,
+                "environment_id": location.environment_id,
+                "environment_generation": location.generation,
+                "backend": "agy_tui",
+                "protocol_version": 2,
+                "source_sha256": AGY_CANDIDATE_SHA256,
+                "adapter_revision": revision,
+                "credential_generation": 5,
+                "tui_diagnostic": diagnostic,
+            })
+        } else {
+            json!({
+                "type": "native_event",
+                "request_id": attempt_id,
+                "account_id": account.id,
+                "environment_id": location.environment_id,
+                "environment_generation": location.generation,
+                "backend": "agy_tui",
+                "protocol_version": 2,
+                "source_sha256": AGY_CANDIDATE_SHA256,
+                "adapter_revision": revision,
+                "credential_generation": 5,
+                "event": {
+                    "type": kind,
+                    "code": "agy_tui_native_error",
+                    "tui_diagnostic": diagnostic,
+                },
+            })
+        }
+    };
+
+    // 普通 403（不含 Google 验证链接）与不匹配的归属/旧代次不触发停用。
+    let plain_403 = make_event(
+        "error",
+        json!({"error_code": "provider_permission", "provider_http_status": 403}),
+    );
+    assert!(
+        !maybe_disable_agy_account(&account_svc, &plain_403, attempt_id, account.id, Some(&location), 5).await
+    );
+    let mut wrong_gen = make_event("error", json!({"error_code": "account_verification_required"}));
+    wrong_gen["credential_generation"] = json!(4);
+    assert!(
+        !maybe_disable_agy_account(&account_svc, &wrong_gen, attempt_id, account.id, Some(&location), 4).await
+    );
+    assert_eq!(store.get_by_id(account.id).await.unwrap().status, AccountStatus::Active);
+
+    // 匹配代次的 account_verification_required 立即停用并写入中文停用原因。
+    let verify_event = make_event(
+        "error",
+        json!({
+            "error_code": "account_verification_required",
+            "validation_url": "https://accounts.google.com/v3/signin/continue?plt=TEST"
+        }),
+    );
+    assert!(
+        maybe_disable_agy_account(&account_svc, &verify_event, attempt_id, account.id, Some(&location), 5).await
+    );
+    let disabled = store.get_by_id(account.id).await.unwrap();
+    assert_eq!(disabled.status, AccountStatus::Disabled);
+    assert_eq!(disabled.disable_reason, "账号需完成 Google 验证");
+
+    // 已停用账号不被后续事件覆盖停用原因；人工启用后清空原因恢复活跃。
+    let ineligible_event = make_event("job_finalized", json!({"error_code": "account_ineligible"}));
+    assert!(
+        !maybe_disable_agy_account(&account_svc, &ineligible_event, attempt_id, account.id, Some(&location), 5).await
+    );
+    assert_eq!(
+        store.get_by_id(account.id).await.unwrap().disable_reason,
+        "账号需完成 Google 验证"
+    );
+
+    account_svc.enable_account(account.id).await.unwrap();
+    let reenabled = store.get_by_id(account.id).await.unwrap();
+    assert_eq!(reenabled.status, AccountStatus::Active);
+    assert!(reenabled.disable_reason.is_empty());
+
+    // 403 + Google 验证链接也会自动停用；account_ineligible 同样生效。
+    let permission_with_url = make_event(
+        "job_finalized",
+        json!({
+            "error_code": "provider_permission",
+            "provider_http_status": 403,
+            "validation_url": "https://accounts.google.com/v3/signin/continue?plt=TEST2"
+        }),
+    );
+    assert!(
+        maybe_disable_agy_account(&account_svc, &permission_with_url, attempt_id, account.id, Some(&location), 5).await
+    );
+    assert_eq!(
+        store.get_by_id(account.id).await.unwrap().disable_reason,
+        "账号需完成 Google 验证"
+    );
+
+    account_svc.enable_account(account.id).await.unwrap();
+    assert!(
+        maybe_disable_agy_account(&account_svc, &ineligible_event, attempt_id, account.id, Some(&location), 5).await
+    );
+    let final_disabled = store.get_by_id(account.id).await.unwrap();
+    assert_eq!(final_disabled.status, AccountStatus::Disabled);
+    assert_eq!(final_disabled.disable_reason, "账号无 Antigravity 使用资格");
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drive(
     upstream: reqwest::Response,
@@ -8506,6 +8763,15 @@ async fn drive(
         } else {
             false
         };
+        maybe_disable_agy_account(
+            &account_service,
+            &event,
+            &attempt_id,
+            account.id,
+            location.as_ref(),
+            snapshot.credential_generation,
+        )
+        .await;
         if event["type"] == "job_finalized" {
             if !job_close_matches(&event, &attempt_id, account.id, location.as_ref()) {
                 return Err(AppError::BadGateway("AGY作业收口归属不符".into()));
@@ -9441,6 +9707,15 @@ async fn drive(
             if !job_closed && let Some(observer) = observation.as_mut() {
                 observer.tui_diagnostic(&event);
             }
+            maybe_disable_agy_account(
+                &account_service,
+                &event,
+                &attempt_id,
+                account.id,
+                location.as_ref(),
+                snapshot.credential_generation,
+            )
+            .await;
             if first_output_timed_out
                 && !output.first_output_ready
                 && event["type"] == "native_event"

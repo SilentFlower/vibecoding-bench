@@ -768,4 +768,37 @@ impl AccountStore {
             .bind(Utc::now().timestamp_millis()).bind(id).bind(operation).execute(&self.pool).await?;
         Ok(())
     }
+
+    /// 仅当 AGY 账号仍处于活跃且凭据代次未变化时自动停用，防止旧事件覆盖重授权或人工停用。
+    /// @param id 目标 AGY 账号 ID。
+    /// @param generation 触发失败事件对应的凭据代次。
+    /// @param reason 写入账号的停用原因说明。
+    /// @return 本次调用是否实际触发了停用。
+    pub async fn disable_agy_account_if_current_generation(
+        &self,
+        id: i64,
+        generation: i64,
+        reason: &str,
+    ) -> Result<bool, AppError> {
+        // 使用独立顺序占位符以同时兼容 SQLite 与 Postgres 的参数绑定规则。
+        let query = format!(
+            "UPDATE accounts SET status='disabled', disable_reason=$1,
+                rate_limited_at=NULL, rate_limit_reset_at=NULL, updated_at={}
+            WHERE id=$2 AND status='active' AND platform='antigravity'
+                AND EXISTS (
+                    SELECT 1 FROM account_credential_states s
+                    WHERE s.account_id=$3 AND s.generation=$4
+                )",
+            self.now_expr()
+        );
+        Ok(sqlx::query(&query)
+            .bind(reason)
+            .bind(id)
+            .bind(id)
+            .bind(generation)
+            .execute(&self.pool)
+            .await?
+            .rows_affected()
+            == 1)
+    }
 }
