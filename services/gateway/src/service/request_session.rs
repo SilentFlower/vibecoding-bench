@@ -162,6 +162,14 @@ impl RequestSession {
         self.key.as_deref()
     }
 
+    /// 返回反重力绑定在压缩和子代理派生前的公开作用域。
+    /// @param token_id 入口令牌 ID。@return 有显式绑定时的基础键。
+    pub(super) fn agy_base_scope(&self, token_id: i64) -> Option<String> {
+        self.key()?;
+        self.original()
+            .map(|id| explicit_key(GEMINI_EXPLICIT_DOMAIN, token_id, id))
+    }
+
     /// 返回可用于缺省展示的内容派生键。@return 内容派生值或空。
     pub(super) fn derived(&self) -> Option<&str> {
         self.key().filter(|_| self.from_content)
@@ -347,6 +355,10 @@ mod tests {
         assert_eq!(child.original(), main.original());
         assert_eq!(child.key().map(str::len), Some(64));
         assert_ne!(child.key(), main.key());
+        assert_eq!(child.agy_base_scope(1).as_deref(), main.key());
+        let compacted = RequestSession::agy_messages(1, &headers, &body).agy_compacted("合成摘要");
+        assert_eq!(compacted.agy_base_scope(1).as_deref(), main.key());
+        assert!(compacted.without_binding().agy_base_scope(1).is_none());
         assert_eq!(
             RequestSession::agy_messages(1, &headers, &json!({})).key(),
             child.key()

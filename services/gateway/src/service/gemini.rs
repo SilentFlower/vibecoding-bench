@@ -220,7 +220,10 @@ struct ToolTurn {
     history_closed: Option<watch::Receiver<bool>>,
     pending_tool_bytes: usize,
     physical_closed: bool,
+    /// 可信原生回执已确认停放。用原批次核对是否还有待回填的发送权。
+    parked_batch: Option<String>,
     session_scope: Option<String>,
+    base_session_scope: Option<String>,
     _history_bytes: Option<OwnedSemaphorePermit>,
 }
 
@@ -788,7 +791,7 @@ impl GeminiService {
     /// 将工具等待期间的独立单轮从主会话解绑。
     /// @param token_id 入口令牌。@param body 转换后的正文。@param protocol 入口协议。
     /// @param session 当前会话。@param auxiliary 已识别的用途。@return 实际调度会话和用途。
-    fn unbind_messages_side_query(
+    async fn unbind_messages_side_query(
         &self,
         token_id: i64,
         body: &Value,
@@ -807,19 +810,61 @@ impl GeminiService {
                 .and_then(Value::as_array)
                 .is_none_or(Vec::is_empty)
             && !has_tool_result(body)
+            && self.has_waiting_tool_turn(token_id, scope).await
         {
-            let now = Instant::now();
-            if self.registry().turns.values().any(|turn| {
-                turn.token_id == token_id
-                    && turn.session_scope.as_deref() == Some(scope)
-                    && !turn.physical_closed
-                    && turn.deadline > now
-            }) {
-                // 侧路可以选择其他空闲账号，原工具轮继续持有自己的归属和回执。
-                return (session.without_binding(), MessagesAuxiliary::SideQuery);
-            }
+            // 侧路可以选择其他空闲账号，原工具轮继续持有自己的归属和回执。
+            return (session.without_binding(), MessagesAuxiliary::SideQuery);
         }
         (session, auxiliary)
+    }
+
+    fn waiting_tool_turn_matches(
+        turn: &ToolTurn,
+        token_id: i64,
+        scope: &str,
+        now: Instant,
+    ) -> bool {
+        // 用请求的执行键比较。新子代理的派生键不会命中主轮登记的基础键。
+        turn.token_id == token_id
+            && (turn.session_scope.as_deref() == Some(scope)
+                || turn.base_session_scope.as_deref() == Some(scope))
+            && !turn.claimed
+            && turn.deadline > now
+    }
+
+    async fn has_waiting_tool_turn(&self, token_id: i64, scope: &str) -> bool {
+        let parked = {
+            let now = Instant::now();
+            let registry = self.registry();
+            let mut parked = Vec::new();
+            for (source, turn) in &registry.turns {
+                if Self::waiting_tool_turn_matches(turn, token_id, scope, now) {
+                    if !turn.physical_closed {
+                        return true;
+                    }
+                    if let Some(batch) = &turn.parked_batch {
+                        parked.push((source.clone(), batch.clone()));
+                    }
+                }
+            }
+            parked
+        };
+        for (source, batch) in parked {
+            // 其它网关也能通过持久回执领用停放轮。本机释放锁后读账本，再复核并发认领和到期。
+            if self
+                .receipts
+                .parked_waiting(&batch, &source)
+                .await
+                .unwrap_or(false)
+                && self.registry().turns.get(&source).is_some_and(|turn| {
+                    Self::waiting_tool_turn_matches(turn, token_id, scope, Instant::now())
+                        && turn.parked_batch.as_deref() == Some(batch.as_str())
+                })
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn reserve_history(
@@ -2602,10 +2647,21 @@ impl GeminiService {
                 deadline,
                 cutover,
             )?;
+            let parked_turn = if fresh_batch.is_none()
+                && let Some(turn) = registry.turns.get_mut(&receipt.source)
+                && turn.parked_batch.as_deref() == Some(receipt.key.as_str())
+                && turn.session_scope.as_deref() == explicit_session
+            {
+                // 同一原回执的冷续轮也沿认领收口。准备失败可归还认领，独立历史分支保留原轮。
+                turn.claimed = true;
+                Some(receipt.source.clone())
+            } else {
+                None
+            };
             let previous_replay = registry.replays.insert(receipt.key.clone(), replay.clone());
             ContinuationClaim {
                 service: self.clone(),
-                key: None,
+                key: parked_turn,
                 resolved_model: selected_model.to_owned(),
                 receipt,
                 replay,
@@ -2955,7 +3011,9 @@ async fn execute(
         None => (None, None),
     };
     let (session, auxiliary) = if tool_turn.is_none() && history.is_none() && search.is_none() {
-        service.unbind_messages_side_query(token.id, &body, protocol, session, auxiliary)
+        service
+            .unbind_messages_side_query(token.id, &body, protocol, session, auxiliary)
+            .await
     } else {
         (session, auxiliary)
     };
@@ -3450,6 +3508,7 @@ async fn execute(
         let prompt = if search.is_none() {
             let previous_turn = claim
                 .as_ref()
+                .filter(|claim| !claim.history_only)
                 .and_then(|claim| claim.key.as_ref())
                 .and_then(|key| {
                     service.registry().turns.get(key).map(|turn| {
@@ -3719,6 +3778,7 @@ async fn execute(
         first_output_ready: false,
     };
     let response_model = model.requested.clone();
+    let base_session_scope = session.agy_base_scope(token.id);
     let explicit_session = explicit_session.map(str::to_owned);
     let native_agent = runtime_transport::tui_cli_format(&headers).is_some()
         && runtime_transport::tui_agent_header(&headers).is_ok_and(|hint| hint.is_some());
@@ -3852,6 +3912,7 @@ async fn execute(
                 derived_session_id,
                 protocol,
                 explicit_session,
+                base_session_scope,
                 user_followup,
                 native_agent,
                 previous_tool.and_then(|(attempt, revision)| Some((attempt, revision?))),
@@ -5267,6 +5328,8 @@ async fn tui_delivered_first_output_timeout_cancels_settles_retry_and_unlocks_re
             history_closed: None,
             pending_tool_bytes: 0,
             physical_closed: false,
+            parked_batch: None,
+            base_session_scope: None,
             _history_bytes: None,
         },
     );
@@ -5349,6 +5412,7 @@ async fn tui_delivered_first_output_timeout_cancels_settles_retry_and_unlocks_re
             Some(session.into()),
             ResponseProtocol::Messages,
             Some(session.into()),
+            None,
             false,
             false,
             Some((previous_attempt.as_str(), revision.as_str())),
@@ -5698,6 +5762,8 @@ async fn tui_delivered_real_output_clears_deadline_and_continues_long_stream() {
             history_closed: None,
             pending_tool_bytes: 0,
             physical_closed: false,
+            parked_batch: None,
+            base_session_scope: None,
             _history_bytes: None,
         },
     );
@@ -5775,6 +5841,7 @@ async fn tui_delivered_real_output_clears_deadline_and_continues_long_stream() {
         Some(session.into()),
         ResponseProtocol::Messages,
         Some(session.into()),
+        None,
         false,
         false,
         Some((previous_attempt.as_str(), revision.as_str())),
@@ -6192,6 +6259,7 @@ async fn tui_tool_history_conflicts_resend_only_before_submission() {
             None,
             protocol,
             session.map(str::to_owned),
+            None,
             false,
             false,
             None,
@@ -7602,6 +7670,8 @@ async fn tui_hot_claim_restores_the_native_args_for_client_filled_defaults() {
                 history_closed: None,
                 pending_tool_bytes: 0,
                 physical_closed: false,
+                parked_batch: None,
+                base_session_scope: None,
                 _history_bytes: None,
             },
         );
@@ -7647,11 +7717,9 @@ async fn tui_hot_claim_restores_the_native_args_for_client_filled_defaults() {
     }
 }
 
-/// 核对无历史的 Messages 侧路解绑后，同一主会话仍认领原工具轮。@return 无。
+/// 构造等待回填的侧路测试工具轮。@return 服务、令牌、原轮和完整回填。
 #[cfg(test)]
-#[tokio::test]
-async fn messages_side_query_preserves_the_active_tool_turn() {
-    use axum::http::HeaderValue;
+async fn side_query_tool_turn_fixture() -> (Arc<GeminiService>, ApiToken, ToolTurn, Value) {
     use sqlx::any::{AnyPoolOptions, install_default_drivers};
 
     use crate::store::{account_store::AccountStore, db};
@@ -7682,13 +7750,6 @@ async fn messages_side_query_preserves_the_active_tool_turn() {
     };
     let model = "gemini-synthetic";
     let deadline = Instant::now() + Duration::from_secs(30);
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        "x-claude-code-session-id",
-        HeaderValue::from_static("synthetic-main"),
-    );
-    let session = || RequestSession::agy_messages(token.id, &headers, &Value::Null);
-    let scope = session().key().unwrap().to_owned();
     let prefix = json!([{"role": "user", "parts": [{"text": "请读取资料"}]}]);
     let call = json!({"id": "fetch", "name": "WebFetch", "args": {}});
     let backfill = json!({"contents": [prefix[0],
@@ -7697,85 +7758,163 @@ async fn messages_side_query_preserves_the_active_tool_turn() {
             "id": "fetch", "name": "WebFetch", "response": {"result": "合成资料"},
         }}]},
     ]});
-    let key = BatchKey::new(token.id, model, prefix.as_array().unwrap(), &[call.clone()]);
+    let turn = ToolTurn {
+        token_id: token.id,
+        derived_session_id: None,
+        account,
+        model: RoutedModel {
+            requested: model.into(),
+            resolved: model.into(),
+        },
+        contents: prefix,
+        runtime_contents: None,
+        calls: vec![call],
+        call_signatures: vec![None],
+        strict_signatures: true,
+        deadline,
+        admission: None,
+        transport: Arc::new(PreparedTransport::agy_tui_test_fixture(
+            18,
+            "http://127.0.0.1:9".into(),
+            "fixture-env".into(),
+            1,
+            false,
+        )),
+        previous_request_id: "source-attempt".into(),
+        tui_revision: Some("fixture-revision".into()),
+        tui_snapshot: None,
+        tui_text_followup_system: None,
+        client_args: true,
+        system_prompt_policy: AgySystemPromptPolicy::default(),
+        receipt_body: None,
+        retained: false,
+        claimed: false,
+        cutover: None,
+        search: None,
+        configured_mode: AgyToolContinuationMode::Claim,
+        mode: AgyToolContinuationMode::Claim,
+        native_model: AgyModelId::Number(36),
+        history_closed: None,
+        pending_tool_bytes: 0,
+        physical_closed: false,
+        parked_batch: None,
+        session_scope: None,
+        base_session_scope: None,
+        _history_bytes: None,
+    };
+    (service, token, turn, backfill)
+}
+
+/// 核对派生会话的侧路解绑、子代理首轮隔离及原工具回填。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn messages_side_query_preserves_the_active_tool_turn() {
+    let (service, token, mut turn, backfill) = side_query_tool_turn_fixture().await;
+    let model = turn.model.requested.clone();
+    let deadline = turn.deadline;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-claude-code-session-id",
+        "synthetic-main".parse().unwrap(),
+    );
+    let session = || RequestSession::agy_messages(token.id, &headers, &Value::Null);
+    let mut child_headers = headers.clone();
+    child_headers.insert("x-claude-code-agent-id", "child".parse().unwrap());
+    let child = || RequestSession::agy_messages(token.id, &child_headers, &Value::Null);
+    let scope = session().key().unwrap().to_owned();
+    let child_scope = child().key().unwrap().to_owned();
+    let compacted_scope = session()
+        .agy_compacted("压缩摘要")
+        .key()
+        .unwrap()
+        .to_owned();
+    let key = BatchKey::new(
+        token.id,
+        &model,
+        turn.contents.as_array().unwrap(),
+        &turn.calls,
+    );
     let source = "source-fetch";
     let waiting = Receipt::new(
         &key,
-        18,
+        turn.account.id,
         tool_scope(true, Some(&scope)),
         Some(source),
         vec![None],
     );
     assert!(service.receipts.insert(&key, &waiting).await.unwrap());
-    service.registry().turns.insert(
-        source.into(),
-        ToolTurn {
-            token_id: token.id,
-            derived_session_id: None,
-            account,
-            model: RoutedModel {
-                requested: model.into(),
-                resolved: model.into(),
-            },
-            contents: prefix,
-            runtime_contents: None,
-            calls: vec![call],
-            call_signatures: vec![None],
-            strict_signatures: true,
-            deadline,
-            admission: None,
-            transport: Arc::new(PreparedTransport::agy_tui_test_fixture(
-                18,
-                "http://127.0.0.1:9".into(),
-                "fixture-env".into(),
-                1,
-                false,
-            )),
-            previous_request_id: "source-attempt".into(),
-            tui_revision: Some("fixture-revision".into()),
-            tui_snapshot: None,
-            tui_text_followup_system: None,
-            client_args: true,
-            system_prompt_policy: AgySystemPromptPolicy::default(),
-            receipt_body: None,
-            retained: false,
-            claimed: false,
-            cutover: None,
-            search: None,
-            configured_mode: AgyToolContinuationMode::Claim,
-            mode: AgyToolContinuationMode::Claim,
-            native_model: AgyModelId::Number(36),
-            history_closed: None,
-            pending_tool_bytes: 0,
-            physical_closed: false,
-            session_scope: Some(scope.clone()),
-            _history_bytes: None,
-        },
-    );
+    turn.session_scope = Some(scope.clone());
+    turn.base_session_scope = session().agy_base_scope(token.id);
+    service.registry().turns.insert(source.into(), turn);
 
-    let classify = |token_id, request, protocol| {
+    let classify = |token_id, request, protocol, session| {
         service.unbind_messages_side_query(
             token_id,
             request,
             protocol,
-            session(),
+            session,
             MessagesAuxiliary::None,
         )
     };
     let side =
         json!({"contents": [{"role": "user", "parts": [{"text": "提炼资料"}]}], "tools": []});
-    let (unbound, auxiliary) = classify(token.id, &side, ResponseProtocol::Messages);
-    assert!(auxiliary == MessagesAuxiliary::SideQuery);
-    assert_eq!(unbound.key(), None);
-    assert_eq!(unbound.original(), Some("synthetic-main"));
-    for (token_id, request, protocol) in [
-        (token.id + 1, &side, ResponseProtocol::Messages),
-        (token.id, &side, ResponseProtocol::Gemini),
-        (token.id, &backfill, ResponseProtocol::Messages),
+    let classify_messages =
+        |request_session| classify(token.id, &side, ResponseProtocol::Messages, request_session);
+    for (active_scope, incoming) in [
+        (&scope, session()),
+        (&compacted_scope, session()),
+        (&child_scope, session()),
+        (&child_scope, child()),
     ] {
-        let (bound, auxiliary) = classify(token_id, request, protocol);
+        service
+            .registry()
+            .turns
+            .get_mut(source)
+            .unwrap()
+            .session_scope = Some(active_scope.clone());
+        let (unbound, auxiliary) = classify_messages(incoming).await;
+        assert!(auxiliary == MessagesAuxiliary::SideQuery);
+        assert_eq!(unbound.key(), None);
+        assert_eq!(unbound.original(), Some("synthetic-main"));
+    }
+    for active_scope in [&scope, &compacted_scope] {
+        {
+            let mut registry = service.registry();
+            let turn = registry.turns.get_mut(source).unwrap();
+            turn.session_scope = Some(active_scope.clone());
+            turn.calls[0]["name"] = json!("Agent");
+        }
+        let (bound, auxiliary) = classify_messages(child()).await;
         assert!(auxiliary == MessagesAuxiliary::None);
-        assert_eq!(bound.key(), Some(scope.as_str()));
+        assert_eq!(bound.key(), Some(child_scope.as_str()));
+    }
+    {
+        let mut registry = service.registry();
+        let turn = registry.turns.get_mut(source).unwrap();
+        turn.session_scope = Some(scope.clone());
+        turn.calls[0]["name"] = json!("WebFetch");
+    }
+
+    let mut side_tools = side.clone();
+    side_tools["tools"] = json!([{"functionDeclarations": [{"name": "WebFetch"}]}]);
+    let multiround = json!({"contents": [side["contents"][0], {"role":"model","parts":[{"text":"合成回答"}]}, side["contents"][0]]});
+    let result = json!({"contents": [backfill["contents"][2]]});
+    for (token_id, request, protocol, incoming) in [
+        (
+            token.id + 1,
+            &side,
+            ResponseProtocol::Messages,
+            RequestSession::agy_messages(token.id + 1, &headers, &Value::Null),
+        ),
+        (token.id, &side, ResponseProtocol::Gemini, session()),
+        (token.id, &side_tools, ResponseProtocol::Messages, session()),
+        (token.id, &multiround, ResponseProtocol::Messages, session()),
+        (token.id, &result, ResponseProtocol::Messages, session()),
+    ] {
+        let key = incoming.key().unwrap().to_owned();
+        let (bound, auxiliary) = classify(token_id, request, protocol, incoming).await;
+        assert!(auxiliary == MessagesAuxiliary::None);
+        assert_eq!(bound.key(), Some(key.as_str()));
     }
     service
         .registry()
@@ -7783,12 +7922,7 @@ async fn messages_side_query_preserves_the_active_tool_turn() {
         .get_mut(source)
         .unwrap()
         .physical_closed = true;
-    assert!(
-        classify(token.id, &side, ResponseProtocol::Messages)
-            .0
-            .key()
-            .is_some()
-    );
+    assert!(classify_messages(session()).await.0.key().is_some());
     service
         .registry()
         .turns
@@ -7796,12 +7930,7 @@ async fn messages_side_query_preserves_the_active_tool_turn() {
         .unwrap()
         .physical_closed = false;
     service.registry().turns.get_mut(source).unwrap().deadline = Instant::now();
-    assert!(
-        classify(token.id, &side, ResponseProtocol::Messages)
-            .0
-            .key()
-            .is_some()
-    );
+    assert!(classify_messages(session()).await.0.key().is_some());
     service.registry().turns.get_mut(source).unwrap().deadline = deadline;
 
     assert!(service.registry().replays.is_empty());
@@ -7810,7 +7939,7 @@ async fn messages_side_query_preserves_the_active_tool_turn() {
     let Some(Continuation::Generate(_, _, claim)) = service
         .continuation(
             &token,
-            model,
+            &model,
             &backfill,
             &[],
             Some(&scope),
@@ -7826,6 +7955,155 @@ async fn messages_side_query_preserves_the_active_tool_turn() {
         panic!("主会话回填应认领原工具轮");
     };
     assert_eq!(claim.key.as_deref(), Some(source));
+    assert!(classify_messages(session()).await.0.key().is_some());
+    drop(claim);
+    assert!(classify_messages(session()).await.0.key().is_none());
+}
+
+/// 核对已停放批次的等待、认领退回、跨网关领用及完成后的退场。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn messages_side_query_waits_only_for_unconsumed_parked_tools() {
+    let (service, token, mut turn, backfill) = side_query_tool_turn_fixture().await;
+    let model = turn.model.requested.clone();
+    let native = turn.native_model.clone();
+    let account = turn.account.clone();
+    let deadline = turn.deadline;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-claude-code-session-id",
+        "synthetic-main".parse().unwrap(),
+    );
+    let session = || RequestSession::agy_messages(token.id, &headers, &Value::Null);
+    let scope = session()
+        .agy_compacted("压缩摘要")
+        .key()
+        .unwrap()
+        .to_owned();
+    let key = BatchKey::new(
+        token.id,
+        &model,
+        turn.contents.as_array().unwrap(),
+        &turn.calls,
+    );
+    let source = "source-parked-fetch";
+    turn.session_scope = Some(scope.clone());
+    turn.base_session_scope = session().agy_base_scope(token.id);
+    turn.mode = AgyToolContinuationMode::History;
+    turn.physical_closed = true;
+    turn.retained = true;
+    let active_scope = tool_scope(true, Some(&scope));
+    let parked_scope = receipt_scope(TUI_PARKED_SCOPE, Some(&scope));
+    let waiting = Receipt::new(
+        &key,
+        account.id,
+        parked_scope.clone(),
+        Some(source),
+        vec![None],
+    );
+    assert!(service.receipts.insert(&key, &waiting).await.unwrap());
+    service.registry().turns.insert(source.into(), turn);
+
+    let side = json!({"contents": [{"role": "user", "parts": [{"text": "提炼资料"}]}]});
+    let classify = || {
+        service.unbind_messages_side_query(
+            token.id,
+            &side,
+            ResponseProtocol::Messages,
+            session(),
+            MessagesAuxiliary::None,
+        )
+    };
+    assert!(classify().await.1 == MessagesAuxiliary::None);
+    service
+        .registry()
+        .turns
+        .get_mut(source)
+        .unwrap()
+        .parked_batch = Some(key.exact.clone());
+    assert!(classify().await.1 == MessagesAuxiliary::SideQuery);
+    assert!(
+        service
+            .receipts
+            .source_parked(&key.exact, source, &active_scope, &parked_scope)
+            .await
+            .unwrap()
+    );
+    assert!(classify().await.1 == MessagesAuxiliary::SideQuery);
+    service.registry().turns.get_mut(source).unwrap().deadline = Instant::now();
+    assert!(classify().await.1 == MessagesAuxiliary::None);
+    service.registry().turns.get_mut(source).unwrap().deadline = deadline;
+
+    let other_gateway = Arc::new(GeminiService::new(service.receipts.0.clone()));
+    let Some(Continuation::History(history, body_key, Some(receipt))) = other_gateway
+        .continuation(
+            &token,
+            &model,
+            &backfill,
+            &[],
+            Some(&scope),
+            ResponseProtocol::Messages,
+            false,
+            "history",
+            deadline,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("停放回执应支持没有原内存轮的历史续轮");
+    };
+    let begin = |owner: &Arc<GeminiService>, request: &str| {
+        let Continuation::Generate(_, _, claim) = owner
+            .begin_history(
+                &history,
+                body_key.clone(),
+                Some(receipt.clone()),
+                &token,
+                &account,
+                &model,
+                &native,
+                ResponseProtocol::Messages,
+                Some(&scope),
+                request,
+                deadline,
+                None,
+                &backfill,
+            )
+            .unwrap()
+        else {
+            panic!("准备历史续轮应取得本次认领");
+        };
+        claim
+    };
+    let claim = begin(&service, "local-preparation");
+    assert_eq!(claim.key.as_deref(), Some(source));
+    assert!(classify().await.1 == MessagesAuxiliary::None);
+    drop(claim);
+    assert!(classify().await.1 == MessagesAuxiliary::SideQuery);
+
+    let mut remote = begin(&other_gateway, "remote-history");
+    remote
+        .begin_submission("remote-attempt", deadline)
+        .await
+        .unwrap();
+    assert!(!service.registry().turns.get(source).unwrap().claimed);
+    assert!(classify().await.1 == MessagesAuxiliary::None);
+    remote.restore_unsent().await.unwrap();
+    assert!(classify().await.1 == MessagesAuxiliary::SideQuery);
+
+    let mut claim = begin(&service, "local-history");
+    claim
+        .begin_submission("local-attempt", deadline)
+        .await
+        .unwrap();
+    claim.release_original_turn();
+    claim.finish_success().await;
+    service
+        .registry()
+        .remove_replay(&receipt.key, &claim.replay);
+    assert!(!service.registry().turns.contains_key(source));
+    assert!(classify().await.1 == MessagesAuxiliary::None);
 }
 
 /// 原监督器已退出时释放内存工具轮并登记可信收口，同一回填随后按持久回执的历史接续。@return 无。
@@ -7924,6 +8202,8 @@ async fn missing_supervisor_turn_recovers_through_the_persisted_receipt() {
             history_closed: None,
             pending_tool_bytes: 0,
             physical_closed: false,
+            parked_batch: None,
+            base_session_scope: None,
             _history_bytes: None,
         },
     );
@@ -8542,6 +8822,7 @@ async fn drive(
     derived_session_id: Option<String>,
     protocol: ResponseProtocol,
     explicit_session: Option<String>,
+    base_session_scope: Option<String>,
     user_followup: bool,
     native_agent: bool,
     previous_tui_tool: Option<(&str, &str)>,
@@ -9515,9 +9796,11 @@ async fn drive(
                             mode,
                             native_model: native_model.clone(),
                             session_scope: explicit_session.clone(),
+                            base_session_scope: base_session_scope.clone(),
                             history_closed,
                             pending_tool_bytes,
                             physical_closed: false,
+                            parked_batch: None,
                             _history_bytes: history_bytes,
                         },
                     );
@@ -9785,7 +10068,12 @@ async fn drive(
             registry.turns.get_mut(request_id).is_some_and(|turn| {
                 turn.physical_closed = true;
                 turn.admission.take();
-                turn.tui_snapshot.is_some() && turn.mode == AgyToolContinuationMode::History
+                let park_tui =
+                    turn.tui_snapshot.is_some() && turn.mode == AgyToolContinuationMode::History;
+                if park_tui && confirmed_history.is_some() {
+                    turn.parked_batch = Some(key.to_owned());
+                }
+                park_tui
             })
         };
         // 原停放证明持久化后才唤醒接续，保证重启后按同一会话和工具批次接回。

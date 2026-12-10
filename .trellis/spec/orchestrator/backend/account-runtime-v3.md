@@ -2784,7 +2784,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - V2 监督事件沿 `protocol=agy-account-supervisor`、`schema_version=1` 核对原账号、环境、代次、来源、后端、协议和适配修订。就绪核对环境登记摘要。配置受信账号目录后，只有带具体作业 UUID 的 `native_event`、`job_finalized` 或 `rejected` 可报告该作业的其他有效修订。诊断只按合法修订建立执行身份。缺少该证据的尝试保持未知。
 - 待切记录由后台对账强制收口。`force_switch_lease` 先取网关排他许可，新请求在网关排队，原请求最多等待 `FORCE_DRAIN_SECONDS=30`。仍有活动时向所属节点发 `kernel-interrupt`（节点重启原发送器容器），再等 `FORCE_SETTLE_SECONDS=60` 后认领并写入。网关已无活动且发送器仍持有工具等待（`kernel-apply` 回 `busy`）时，在同一排他许可内中断，取最新租约后重新提交一次。两处中断都在开始前续租，阻塞期间每 10 秒续租。`kernel-interrupt` 在节点上重启后最多等 30 秒，直到新发送器能回报活动才返回。超时或旧节点不认识该操作时按 `KernelBusy` 保留待切。管理 POST 只试一次空闲切换；按精确摘要切换（`AgyKernelSelection`）经 `select_kernel` 统一由中央持有网关排他许可并派发 `kernel-apply` 到所属节点，远端节点不直连网关，忙时释放许可返 409，节点回执失联保留许可至到期并返 503。
 - 工具回填的原监督器缺失、已关闭或报告 `previous_tool_turn_missing` 时，发送器返回 `AgyToolTurnMissing`。网关据此标记原工具轮已收口，并按持久历史恢复。
-- 启用 AGY 的构建输出 `runtime-build/agy-registration`，向账号镜像交付 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz`。两套模块与各自的 `kernel.json` 共同归档。登记摘要、归档长度和 SHA-256 由 `services/orchestrator/agy_kernel_release.py` 固定。当前归档长 329699 字节，SHA-256 为 `a2878b3368bef642018298d3dd91eaee22555d2f6f3d1ee5ef54377b8d6ba11e`。已验签镜像与离线包的恢复流程见[系统更新 SOP](../../../../deploy/flower2api/SYSTEM-UPDATES.md)。
+- 启用 AGY 的构建输出 `runtime-build/agy-registration`，向账号镜像交付 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz`。两套模块与各自的 `kernel.json` 共同归档。登记摘要、归档长度和 SHA-256 由 `services/orchestrator/agy_kernel_release.py` 固定。当前归档长 329966 字节，SHA-256 为 `adf4b1bbb4fa79f838aa6c5554da693862df278bf3eb72c181ef90ea10a74f0a`。已验签镜像与离线包的恢复流程见[系统更新 SOP](../../../../deploy/flower2api/SYSTEM-UPDATES.md)。
 
 ### 4. Validation & Error Matrix
 
@@ -2806,7 +2806,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 正常。先验证同批签名发行并拉取或离线加载账号镜像，提取归档并核对 SHA-256，再向同一环境分别登记。若 GET 返回代次 `3` 和当前 `null`，排空后用下列正文选择 V2。
 
 ```json
-{"expected_generation":3,"expected_kernel":null,"kernel":"a8710ca948c2532bd441e2b7df98e7daa25acc8a4228c6754d63e00167a2e71f"}
+{"expected_generation":3,"expected_kernel":null,"kernel":"9923a308e8afa3849a140274b3d68acd59b06696c0545e67cb2e5c48691e66ad"}
 ```
 
 - 缺省。首启和原 1.5.9 环境重建会选择现批 V2。切换现役内核须提交当前代次和目标摘要。
@@ -2906,8 +2906,8 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 真实的新输入在原公开会话内使用新原生工作区。调用方可提供与确认点对应的历史，随后可附可核对的原超时输入。缺省历史时读回同一会话的私有资料。原超时输入只进入恢复上下文。原样重发仍受保护。无前文的同字重发保留防重，新一轮同字输入凭已经推进的确认前缀区分。原会话目录沿账号、环境代次、令牌与候选修订隔离。
 - 已核验停放批次的冷回填出现受信首输出取消或原生截止时，真实工作进程退出后封存本次未决输入，并发布包含原工具结果的 `visible_history` 及 `stop_history_key`。主动取消使用原边界。
 - 监督器在受信准备阶段按工作区、实际在途输入及原文字回执核对普通新问题。活动档案的 `plain_input_key` 保存当轮纯文本的规范化摘要。旧活动档案凭普通提示摘要核对。真实新问题可以取得独立许可提示。原样请求继续遵守原轮占用和防重保护。
-- `TuiSupervisor.submit` 对显式会话的单轮 `messages_history=true` 请求提供侧路兜底。本轮工具声明、历史、续问和回填都为空。会话占用时，对每个在途作业核对 `prompt_sha256` 和可用的 `plain_input_key` 均不同，并要求该作业已有工具调用、工具声明、前文或不同的模型。完整前文释放后保留其结构标识。
-- 侧路形状遇到 `parked_tool` 或与冻结 Agent 正文不同的 `ready` 检查点时也识别为侧路。两种情况下均先按本轮提示摘要和完整输入历史摘要检查原会话的取消及未决回执。通过核对后使用无会话的临时工作区和本轮系统正文。账号进度和子代理提示取 `off`，主工作区和停放回执继续服务主轮。
+- `TuiSupervisor.submit` 对显式会话的单轮 `messages_history=true` 请求提供侧路兜底。本轮工具声明、历史、续问和回填都为空。会话占用时，对每个占用工作区的在途作业核对 `prompt_sha256` 和可用的 `plain_input_key` 均不同。每个占用作业须有工具调用、工具声明、前文、不同模型，或使用 Messages 协议。两笔 Messages 异文单轮可以共用模型和系统词。完整前文释放后保留其结构标识。已经进入临时工作区的同公开会话侧路仍按任一输入摘要拦截在途同文。
+- 侧路候选遇到 `parked_tool` 或与冻结 Agent 正文不同的 `ready` 检查点时也可独立执行。已占用和检查点兜底均先按提示摘要、完整输入摘要及可用的 `recovery-` 纯文本恢复键核对原会话的取消和未决回执。通过核对后使用无状态的临时工作区和本轮系统正文。账号进度和子代理提示取 `off`，主工作区和停放回执继续服务主轮。首笔网页摘要写入 `ready` 后，仍绑定原会话且 Agent 正文相同的请求沿原检查点处理。同系统词网页摘要的顺序隔离由网关侧路解绑承担。网关按待领用的原工具轮识别侧路，显式辅助用途沿各自入口分流。
 - 独立历史按公开会话散列和尝试 ID 取得私有工作区。新工作区继续核对当前历史形状和本轮工具声明。HTTP 主体、账号、环境代次与公开会话留在原作用域用于后续工具交接。完成的可见历史摘要或新停放工具的助手历史摘要在公开会话的私有 `history-workspaces` 中原子关联本次目录，发送器重启后用完整前缀继续定位。旧档和迟到事件仍属于原工作区。
 - 已确认会话的 `session.json.inherit_mcp` 表示原厂创会能力。旧字段未写入时，从同会话 `conversations/<session>.db` 只读确认冻结 Agent 继承选项。只有执行记录的旧档案可用确认点以内、同一会话的已完成 `flowercaller` 调用证明能力。能力未知时继续使用原会话。有工具的新问题遇到冻结为关闭的会话时，带已知公开历史冷导入新的原生会话。
 - 冷导入核对可见历史来源，在当前问题提交前准备和验证新会话。准备失败保留原检查点。只有原生坐标的旧检查点需要调用方补发公开前缀。新会话已提交后失败时，后继检查点的 Agent 摘要与进度模式同时沿本次启动值。原生恢复失败时两项同取原确认值。
@@ -2945,7 +2945,9 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 | --- | --- |
 | `candidateCount=1`、`responseMimeType=text/plain`、空 `stopSequences` 或空 `safetySettings` | 按原厂默认的单条纯文本请求执行 |
 | 同会话的 Agent 正文失配、历史提醒失配 | 符合侧路形状的 Agent 正文失配使用临时工作区。其余分别用 `agy_tui_system_prompt_session_changed`、`agy_tui_system_reminder_history_mismatch` 拒绝 |
-| 同会话占用时，同文重发、同模型无工具无历史单轮相互抢占或 Gemini 原生并发 | `agy_tui_session_busy` |
+| 同会话占用时向占用作业重发同文，同公开会话内向在途侧路重发同文，或同会话占用时收到 Gemini 原生、带历史、带工具的请求 | HTTP 409 `agy_tui_session_busy`。符合条件的异文纯文本续问另带 `agy_tui_distinct_text_history` 诊断并获得分支许可 |
+| 同会话由无工具、无历史的同模型 Gemini 原生单轮占用 | HTTP 409 `agy_tui_session_busy` |
+| 侧路候选命中原会话的 `unresolved`（含 `recovery-` 键）或 `cancelled` 回执 | HTTP 409，分别返回 `agy_tui_session_uncertain` 或 `agy_tui_turn_cancelled` |
 | 不同原工具 ID、结果、归属或应用提示词 | 沿原回执校验拒绝，不再次提交工具结果 |
 | 客户端停止词跨两个可见文本分片 | 返回第一个完整命中之前的正文。思考与工具参数各自保持原义 |
 | 原生会话库忙、缺失或当前模型步骤暂不可读 | 可用的原终端投影和完成档案继续交付。已经发出的正文以完成档案核对并扣除 |
@@ -2988,7 +2990,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - `test_tui_legacy_capability_uses_frozen_agent_or_completed_native_tool` 核对旧工件冻结位、已执行的调用、外来轨迹及确认点边界。`test_tui_releases_failed_session_and_keeps_submitted_prompt_guard` 核对冷导入失败时的原检查点、新系统模式下的超时接续与重复提交防护。
 - `verify_agy_native_loopback.py --text-timeout-recovery --capture-off` 暂停固定原厂进程并等待真实首输出截止。核对普通日志下的终端队列和进程状态、原样重发零派发、同会话继续只派发一次以及后续追问。
 - `test_tui_releases_failed_session_and_keeps_submitted_prompt_guard` 同时核对停放冷回填超时封存、已过期的停放回执、仍占用的旧作业和独立工作区，以及重启后同一公开会话的新工具与后续追问。合成工具的公开回环使用 `verify_agy_native_loopback.py --tool-history-timeout-recovery --capture-off`。
-- `test_tui_releases_failed_session_and_keeps_submitted_prompt_guard` 核对 `WebFetch` 和 `Bash` 等待中的侧路并发及原进程回填、不同系统提示的隔离、单 worker 主动停放和后续冷回填。并发同文、Gemini 单轮和多轮历史沿原占用保护，未决回执仍拦截侧路。
+- `test_tui_releases_failed_session_and_keeps_submitted_prompt_guard` 核对 `WebFetch` 和 `Bash` 等待中的侧路、原进程回填、单 worker 主动停放和后续冷回填。首笔网页摘要占用工作区时，同模型、同系统词的三笔异文摘要各用临时工作区并发完成，覆盖显式和原厂默认系统词。核对首笔检查点完整性和 `ready` 后系统词失配的隔离。另核对首笔和在途侧路的同文重发、Gemini 原生作为本轮或占用轮、带历史或带工具的本轮，以及未决、取消和纯文本恢复回执对应的 409 拒绝码。
 - `test_tui_import_preserves_native_history_for_streaming_and_json` 核对两种输出格式的完整历史和旧候选读页。固定 CLI 的历史超时回环核对超长旧用户段及模型正文进入首包、工具只送达一次。`test_tui_mcp_names_reserve_space_for_the_cli_prefix` 核对实际 stdio 回包中的用户文字和原始工具结果。
 - 上述用例同时核对截断调用、空参数对象、重复采样和参数失配。双工具 PTY 回环在扣留尾帧时验证 Messages 已开首块，完整批次使用原 ID 回填一次。另核对开流后批次失配与客户端断开时的原作业收口。
 - `test_agy_artifact` 核对独立解释器的纯文本形态、原工具身份和规则摘要，并重建两份固定候选及登记包。

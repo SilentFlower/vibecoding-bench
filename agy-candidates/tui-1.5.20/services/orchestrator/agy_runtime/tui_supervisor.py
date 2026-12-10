@@ -278,6 +278,20 @@ def _guard_prompt_receipts(folder, keys):
                 raise InputError(code)
 
 
+def _same_side_query_input(value, previous):
+    """比较在途侧路输入。@param value 新提交。@param previous 原提交。@return 任一身份摘要相同。"""
+    return (value['prompt_sha256'] == previous.get('prompt_sha256')
+            or value['plain_input_key'] is not None and value['plain_input_key'] == previous.get('plain_input_key'))
+
+
+def _guard_side_query_receipts(folder, value):
+    """在脱离主工作区前仍核对原防重回执。@param folder 原工作区。@param value 新提交。@return 无。"""
+    keys = [value['prompt_sha256'], _history_key(value['body']['contents'])]
+    if value['plain_input_key'] is not None:
+        keys.append('recovery-' + value['plain_input_key'])
+    _guard_prompt_receipts(folder, keys)
+
+
 def _text_timeout_history(folder, previous, history, value):
     """恢复超时前已核对的历史。@param folder 会话目录。@param previous 已关闭的原轮记录。
     @param history 本次客户端前文。@param value 独立的新请求。@return 用于新原生轮的前文。
@@ -319,6 +333,7 @@ class TurnJob:
     revision: str
     checkpoint_scope: str | None = None
     has_prior_history: bool = False
+    side_query: bool = False
     cancellable: bool = True
     calls: list | None = None
     model_key: str | None = None
@@ -554,7 +569,7 @@ class TuiSupervisor:
         auxiliary = _messages_auxiliary(value, prompt, unbound=scope is None)
         value['allow_empty_suggestion'] = auxiliary == 'suggestion'
         checkpoint_scope = None if auxiliary else scope
-        side_candidate = bool(scope and value['messages_history'] and not history and not value['tool_definitions']
+        side_candidate = bool(checkpoint_scope and value['messages_history'] and not history and not value['tool_definitions']
                               and not followup and not cold_receipt and original is None)
         if history_fork and (original is not None or not history):
             raise InputError('agy_tui_history_unverified', field='/body/contents')
@@ -584,17 +599,21 @@ class TuiSupervisor:
                     checkpoint_scope = self._history_workspace(scope, history)
                 if checkpoint_scope != scope:
                     value['history_origin'] = scope
+            if side_candidate and any(
+                    job.scope == scope and job.side_query and _same_side_query_input(value, job.value)
+                    for job in self.jobs.values()):
+                # 临时工作区不占会话锁，同一公开会话的在途侧路仍保留同文互斥。
+                raise InputError('agy_tui_session_busy')
             if checkpoint_scope in self.attached:
                 prior = [job for job in self.jobs.values() if job.checkpoint_scope == checkpoint_scope]
+                # 并行的 Messages 网页摘要可以共用模型和系统词，按各笔正文区分独立输入。
                 if side_candidate and prior and all(
-                        job.value.get('prompt_sha256') != value.get('prompt_sha256')
-                        and (value['plain_input_key'] is None
-                             or job.value.get('plain_input_key') != value['plain_input_key'])
+                        not _same_side_query_input(value, job.value)
                         and (job.calls or job.value.get('tool_definitions') or job.has_prior_history
-                             or job.value.get('model') != value['model']) for job in prior):
+                             or job.value.get('model') != value['model'] or job.value['messages_history'])
+                        for job in prior):
                     # 独立请求使用临时工作区，原作业保留会话占用和工具回填。
-                    _guard_prompt_receipts(self.sessions / checkpoint_scope, (
-                        value['prompt_sha256'], _history_key(body['contents'])))
+                    _guard_side_query_receipts(self.sessions / checkpoint_scope, value)
                     checkpoint_scope, auxiliary = None, 'side_query'
                 elif value['can_fork_plain_input'] and prior and all(
                         job.value['plain_input_key'] != value['plain_input_key'] for job in prior):
@@ -682,8 +701,7 @@ class TuiSupervisor:
             prompt_changed = pinned_prompt and self._project_pinned_system(value, previous)
             if parked_side_query or side_candidate and prompt_changed:
                 # 停放回执和已冻结的系统提示继续归主会话，侧路使用当前内核与自己的提示。
-                _guard_prompt_receipts(self.sessions / checkpoint_scope, (
-                    value['prompt_sha256'], _history_key(body['contents'])))
+                _guard_side_query_receipts(self.sessions / checkpoint_scope, value)
                 checkpoint_scope, auxiliary = None, 'side_query'
                 chosen = self._choose(checkpoint_scope, value, history)
                 previous = {}
@@ -757,7 +775,8 @@ class TuiSupervisor:
                 raise InputError('agy_tui_caller_tools_unsupported:/body/tools')
             # 完整前文会在投递前释放。保留结构标识供并发侧路核对。
             job = TurnJob(value['api_token_id'], threading.Event(), value, until, scope, chosen[2],
-                          checkpoint_scope=checkpoint_scope, has_prior_history=bool(history))
+                          checkpoint_scope=checkpoint_scope, has_prior_history=bool(history),
+                          side_query=auxiliary == 'side_query')
             self.jobs[request_id] = job
             if checkpoint_scope:
                 self.attached.add(checkpoint_scope)

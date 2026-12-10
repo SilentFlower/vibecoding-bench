@@ -3957,11 +3957,12 @@ with tempfile.TemporaryDirectory() as folder:
             assert checkpoint(model_session).read_bytes() == original_model_state
             assert actors[-1].model == 'gemini-3.8-flash-high' and actors[-1].previous is None
 
-            def reject_side(number, contents, expected, **flags):
+            def reject_side(number, contents, expected, *, diagnostic_code=None, **flags):
                 try:
                     submit(number, contents, **flags)
                 except InputError as error:
-                    assert str(error) == expected
+                    assert str(error) == expected, (number, str(error), expected)
+                    assert error.diagnostic_code == diagnostic_code
                 else:
                     raise AssertionError(expected)
 
@@ -3985,7 +3986,8 @@ with tempfile.TemporaryDirectory() as folder:
             original = state.read_bytes()
             reject_side(641, fetch_input, 'agy_tui_session_busy', **shared)
             reject_side(642, side_input, 'agy_tui_session_busy', **{**shared, 'messages_history': False})
-            reject_side(643, [row('旧问题'), row('旧回复', 'model'), *side_input], 'agy_tui_session_busy', **shared)
+            reject_side(643, [row('旧问题'), row('旧回复', 'model'), *side_input], 'agy_tui_session_busy',
+                        diagnostic_code='agy_tui_distinct_text_history', **shared)
             marker = supervisor.private_dir(state.parent / 'unresolved') / (supervisor._history_key(side_input) + '.json')
             atomic_json(marker, {'request_id': main})
             reject_side(644, side_input, 'agy_tui_session_uncertain', **shared)
@@ -4012,12 +4014,14 @@ with tempfile.TemporaryDirectory() as folder:
                 assert state.read_bytes() == ready and owner.idle[state.parent.name].actor is main_actor
                 assert actors[-1].system == '侧路系统提示' and actors[-1].closed
 
-            # 主轮读取历史并提交后只保留结构标识；无历史的同类单轮继续互斥。
-            for number, prior in ((650, [row('旧问题'), row('旧回复', 'model')]), (653, [])):
+            # 主轮提交后只保留前文的结构标识。无工具无历史的同模型 Gemini 原生单轮保留会话互斥。
+            for number, prior, messages_history in (
+                (650, [row('旧问题'), row('旧回复', 'model')], True), (676, [], False),
+            ):
                 flags = {**shared, 'session': f'{number:064x}'}
                 recovery_writing.clear()
                 finish_recovery.clear()
-                main = submit(number, [*prior, row('主轮仍在生成')], **flags)
+                main = submit(number, [*prior, row('主轮仍在生成')], **{**flags, 'messages_history': messages_history})
                 assert recovery_writing.wait(3)
                 if prior:
                     side = submit(number + 1, side_input, system='侧路系统提示', **flags)
@@ -4029,6 +4033,85 @@ with tempfile.TemporaryDirectory() as folder:
                     reject_side(number + 1, side_input, 'agy_tui_session_busy', **flags)
                 finish_recovery.set()
                 assert settle(main)[-1]['status'] == 'completed'
+
+            # 模拟首笔网页摘要占用公开会话，另外三笔同模型、同系统词的异文摘要在各自临时工作区并发。
+            owner.config['max_workers'] = 4
+            first_input = [row('主轮仍在生成')]
+            side_system = '独立网页摘要的系统提示'
+            for first_number, number, first_system in ((653, 680, None), (660, 661, '首笔网页摘要的系统提示')):
+                flags = {**shared, 'session': f'{first_number:064x}'}
+                side_writing = {text: Event() for text in ('提炼页面一', '提炼页面二', '提炼页面三')}
+                finish_sides = Event()
+
+                def wait_side(actor, prompt, until, cancelled, *, before_write, **options):
+                    answer = regular_ask(actor, prompt, until, cancelled, before_write=before_write, **options)
+                    if signal := side_writing.get(prompt):
+                        signal.set()
+                        assert finish_sides.wait(5)
+                    return answer
+
+                recovery_writing.clear()
+                finish_recovery.clear()
+                with patch.object(Actor, 'ask', wait_side):
+                    try:
+                        first = submit(first_number, first_input, system=first_system, **flags)
+                        assert recovery_writing.wait(3)
+                        first_actor = actors[-1]
+                        state = checkpoint(flags['session'])
+                        original = state.read_bytes()
+                        reject_side(number, first_input, 'agy_tui_session_busy', system=side_system, **flags)
+                        reject_side(number + 1, side_input, 'agy_tui_session_busy', system=first_system,
+                                    **{**flags, 'messages_history': False})
+                        reject_side(number + 2, [row('旧问题'), row('旧回复', 'model'), *side_input],
+                                    'agy_tui_session_busy', diagnostic_code='agy_tui_distinct_text_history',
+                                    system=first_system, **flags)
+                        reject_side(number + 3, side_input, 'agy_tui_session_busy', system=first_system,
+                                    tools=fetch_tools, **flags)
+                        input_key = supervisor._history_key(side_input)
+                        prompt_sha = sha256(side_input[0]['parts'][0]['text'].encode()).hexdigest()
+                        for offset, receipt_type, key, code in (
+                            (4, 'unresolved', input_key, 'agy_tui_session_uncertain'),
+                            (5, 'cancelled', prompt_sha, 'agy_tui_turn_cancelled'),
+                            (6, 'unresolved', 'recovery-' + input_key, 'agy_tui_session_uncertain'),
+                        ):
+                            marker = supervisor.private_dir(state.parent / receipt_type) / (key + '.json')
+                            atomic_json(marker, {'request_id': first})
+                            reject_side(number + offset, side_input, code, system=first_system, **flags)
+                            marker.unlink()
+                        side_jobs, side_actors = [], []
+                        for side_number, (text, signal) in enumerate(side_writing.items(), number + 7):
+                            side_jobs.append(submit(side_number, [row(text)], system=first_system, **flags))
+                            assert signal.wait(3)
+                            side_actors.append(actors[-1])
+                        with owner.condition:
+                            assert owner.running == 4 and owner.attached == {state.parent.name}
+                            assert set(owner.jobs) == {first, *side_jobs}
+                            assert all(owner.jobs[job].side_query and owner.jobs[job].checkpoint_scope is None
+                                       for job in side_jobs)
+                        assert state.read_bytes() == original and not first_actor.closed
+                        assert len({actor.home for actor in [first_actor, *side_actors]}) == 4
+                        assert all(actor.previous is None and actor.system == (first_system or '') for actor in side_actors)
+                        reject_side(number + 10, [row('提炼页面一')], 'agy_tui_session_busy', system=side_system, **flags)
+
+                        finish_recovery.set()
+                        with owner.condition:
+                            assert owner.condition.wait_for(lambda: first in owner.finished, timeout=3)
+                            assert not owner.attached and set(owner.jobs) == set(side_jobs)
+                        ready = state.read_bytes()
+                        assert supervisor.read_private(state)['phase'] == 'ready'
+                        reject_side(number + 11, [row('提炼页面一')], 'agy_tui_session_busy', system=side_system, **flags)
+                    finally:
+                        finish_recovery.set()
+                        finish_sides.set()
+                with owner.condition:
+                    assert owner.condition.wait_for(lambda: all(job in owner.finished for job in side_jobs), timeout=3)
+                assert all(settle(job)[-1]['status'] == 'completed' for job in [first, *side_jobs])
+                assert state.read_bytes() == ready and all(actor.closed for actor in side_actors)
+
+                # 首笔摘要进入 ready 后，系统词失配的同档侧路仍走临时工作区。
+                assert settle(submit(number + 12, side_input, system=side_system, **flags))[-1]['status'] == 'completed'
+                assert state.read_bytes() == ready and owner.idle[state.parent.name].actor is first_actor
+                assert actors[-1].previous is None and actors[-1].system == side_system and actors[-1].closed
 
             # 单 worker 停放并释放进程后，侧路可以使用另一档模型，原结果仍可冷接续。
             with owner.condition:

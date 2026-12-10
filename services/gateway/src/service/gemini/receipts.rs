@@ -441,6 +441,22 @@ impl ReceiptStore {
         Ok(())
     }
 
+    /// 核对已确认停放的原生轮是否还有待消费的回填。
+    /// @param key 原批次。@param source 原 HTTP 根。@return 回执有效且尚未取得实际发送权。
+    pub(super) async fn parked_waiting(&self, key: &str, source: &str) -> Result<bool, AppError> {
+        let row = sqlx::query(
+            "SELECT 1 FROM agy_tool_receipts WHERE batch_key=$1 AND source_id=$2
+                AND attempt_id='' AND phase IN ('waiting','ready') AND expires_ms>$3",
+        )
+        .bind(key)
+        .bind(source)
+        .bind(now_ms() as i64)
+        .fetch_optional(&self.0)
+        .await
+        .map_err(storage_error)?;
+        Ok(row.is_some())
+    }
+
     /// 持久化原作业的停放证明。@param key 批次。@param source 原 HTTP 根。
     /// @param active 原会话作用域。@param parked 停放后作用域。@return 同批次已可用历史续轮。
     pub(super) async fn source_parked(

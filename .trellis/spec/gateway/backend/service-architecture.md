@@ -2498,7 +2498,9 @@ transport.submit(prepared, body, ttfb_timeout).await
 - 中央管理面按逻辑环境原子保存策略。本机与远端共用同一配置源。缺省为 `claim`，另外支持 `history` 与 `claim_with_history`。能力取当前发送镜像和选中内核的声明。派发时冻结选择，已交付工具批次按自己的选择接续。
 - 历史续轮在完整工具批次交付后触发原生取消。用同账号、环境与工作进程归属核验原作业的实际退出证明，再导入原前缀、真实调用 ID、签名与完整结果。已有显式会话标识时按原值校验。领取优先仅在旧轮退出已确认且真实结果尚未向旧轮派发时允许历史兜底。两条路径共用一次提交权与正文重读记录。有原生 WebSearch 回调绑定的批次使用领取。
 - 已鉴权的 AGY Messages 请求匹配 Claude Code 固定后台摘要模板、可选 `Previous:` 行和完整工具配对时，本地生成 3–5 词状态。匹配在合入当轮系统补充文本之前进行。原工具归属与发送许可由真实回填持有。普通追加文字继续走生成路径。
-- 无显式用途的 Messages 在转换后恰有一条 `contents`，`tools` 缺省或为空，且无 `functionResponse`、工具认领或历史续轮时，网关按令牌和显式会话键查询活跃 `ToolTurn`。原工具轮尚未物理关闭且仍在截止时间内时，将本次请求归为 `SideQuery`。侧路保留诊断用的公开会话 ID，按普通准入选择空闲账号。选号时会话键为空，发送时省略 `client_session`。侧路直接生成，账号进度和子代理提示取 `off`，原工具回填继续使用原轮的回执。
+- 无显式用途的 Messages 在转换后恰有一条 `contents`，`tools` 缺省或为空，且无 `functionResponse`、工具认领或历史续轮时，网关按令牌查询等待回填的 `ToolTurn`。请求的执行键可命中原轮的执行键，也可命中原轮压缩及子代理派生前的基础公开键。新子代理以自身派生键入场，保持独立会话粘性。工具回填继续按原执行作用域认领。
+- 未认领且仍在截止时间内的工具轮在活跃时授予侧路分类资格。V2 `History` 原轮物理关闭后，按可信原生停放证明关联批次回执，仅在回执处于待领用阶段时继续授予资格。普通 `Claim` 物理关闭即退出判定。本地历史认领占用原轮，已知未发送可归还认领。原轮消费后释放内存条目，共享账本上的跨网关发送权也会结束等待。到期后原轮退出判定。
+- 命中等待工具轮的请求归为 `SideQuery`。诊断保留公开会话 ID。选号键为空，按普通准入选择空闲账号。发送时省略 `client_session`，账号进度和子代理提示取 `off`。
 - 首块有效内容、完整工具批次、明确成功终态或经过核验的 Messages 送达事件可以开流。用量和元数据先累计。原生接收先结束且源终态缺失时，在原预算内等待同一次控制结果。诊断分别记录 `native_receive_ended`、`native_source_terminal`、`observed_control_http_status` 与可选 `control_error_detail`。`tool_continuation_mode`、`tool_continuation_path` 和 `tool_continuation_reason` 分别记录配置、实际路径及原因。
 - 流式 Messages 在系统文本策略确认后核对首个 `tool_start` 的全部归属及非空调用身份。有效事件可以开流，并记录 `first_output_ms`。先发同一索引的 `content_block_start`，其中 `input={}`。完整批次到达后先核对首调用 ID、名称及原执行归属，再登记回填并补参数和结束帧。重读为 Gemini 或非流式 Messages 时只投递完整内容。
 - 1.5.9 的历史观察器按调用 goroutine 的 `g.goid` 关联 Receive，按 Scanner 的 `g.parentGoid` 和同一活动作业关联原始帧。历史映像中的槽为 `0x98` 和 `0x118`。主调用 STOP 并收到 EOF 后，与主根独立的原生调用沿各自 `call_id` 隔离。现役 1.5.20 V1 只使用它本批的观察器及配套。
@@ -2574,7 +2576,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 - 原工具轮的 HTTP 已结束且账本仍等待发送器收口时，回填读取同一作业的关闭证据。完成后用原回执派发纯回填。只观察到连接结束时，继续按原作业的送达保护核对。
 - 连接断开只表示传输状态未知。收到匹配的 `history_closed` 后才具备历史接续的退出依据。网关重启会丢失进程内的待续轮归属。
 - 已停放冷回填经历 120 秒首输出超时后，当前会话带完整工具组和「继续」可以走独立历史。以前的工具由原回执持有，历史只导入已经提供的结果。将回填发到其它公开会话，或提交不完整的当前工具组，沿原归属和输入校验拒绝。
-- 主轮并行调用 `WebFetch` 和 `Bash` 时，同一公开会话发送单轮网页处理请求。侧路完成后，主轮以原调用 ID 提交完整结果。多 worker 账号可在原进程接续，单 worker 账号停放后可从历史接续。标成 `side_reply` 的真实工具回填仍按原批次校验。
+- 主轮并行调用 `WebFetch` 和 `Bash` 时，同一公开会话发送单轮网页处理请求。压缩主轮与子代理轮可用同一基础公开键识别无代理标识的侧路。侧路完成后，主轮以原调用 ID 提交完整结果。多 worker 账号可在原进程接续，单 worker 账号停放后可从历史接续。标成 `side_reply` 的真实工具回填仍按原批次校验。
 - 并行两工具的首块已开始时，完成批次用原索引补 `input_json_delta` 和 `content_block_stop`，再依原序交付第二块。收到开始帧的客户端等待工具块结束后再提交结果。
 - 并行 Read 的结果已经送达时，客户端先接收 `ping`，随后接收实际续答。若原续答的提交状态未知，在原会话携带已核验的原结果并追加「继续」，以独立回执发起新一轮。接回原轮时核对原 ID 和原结果正文。替换结果值会使精确接续证明失效。
 
@@ -2582,7 +2584,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 
 - `verify_agy_native_loopback.py --continuation-modes` 核对 1.5.20 V1 四条接续路径、配置冻结、错误会话与签名拒绝、正文重读、缓存前缀及首帧前后错误。`--messages-search` 核对 V1 历史偏好下的 WebSearch 回调与 Read 截断前缀。`--tui-search` 核对 V2 独立及关联搜索、原生来源、域名过滤、同文重读和取消收口。
 - `usage_prefix_retains_http_error_until_the_first_deliverable_frame` 核对首帧之前的错误、开流后 SSE 终态和缓存用量保留。`history_closure_requires_the_original_worker_and_request` 核对回执归属和缺失证明。
-- `agy_messages_side_query_class_removes_session_binding` 核对显式侧路、重复头、子代理和真实工具回填。`messages_side_query_preserves_the_active_tool_turn` 核对自动解绑、已关闭或过期作业、令牌隔离和原回执认领。`tui_webfetch_parks_with_the_supervisors_offer` 核对停放许可及并行工具批次。
+- `agy_messages_side_query_class_removes_session_binding` 核对显式侧路、重复头、子代理和真实工具回填。`messages_side_query_preserves_the_active_tool_turn` 核对压缩及子代理作用域、新子代理首轮、协议和请求形状边界、普通 `Claim` 关闭及原回执认领。`messages_side_query_waits_only_for_unconsumed_parked_tools` 核对可信停放、到期、本地历史认领及退回、共享账本领用和续轮完成后退场。`tui_webfetch_parks_with_the_supervisors_offer` 核对停放许可及并行工具批次。
 - `messages_tool_start_precedes_the_confirmed_batch` 核对首帧、合并前缀、原索引和其他响应格式。`messages_open_tool_requires_a_confirmed_batch` 核对已开始工具收到错误或提前结束时的 SSE 终态。
 - `verify_agy_native_loopback.py --tool-receipts` 以两笔重叠的 1.5.20 V1 调用验证帧归属，并重放一笔侧调用的空会话。核对真实 EOF 失败的 16 次重试、一次历史恢复、V1 恢复用尽的 400、跨重启回执、维护收口恢复与成功记录存储异常。
 - `verify_agy_native_loopback.py --tool-history-timeout-recovery` 同时核对完整文本失配分叉、主子会话隔离、热续轮进程异常与维护取消。原作业收口后两个同文请求立即共享一次历史派发，回复不含中断片段，原 MCP 结果只送达一次；维护场景先重启网关再重试。恢复成功后再次重启，原样重发返回 410。同场景按线上顺序回放子代理、无计费标记的额度探测、主窗口工具轮（回填的 `tool_use` 带客户端补全的默认参数 `replace_all=false`）及断流后的「继续」，全程零 409，原工具只送达一次。
