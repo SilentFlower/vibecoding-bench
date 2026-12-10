@@ -16,7 +16,8 @@ from subprocess import SubprocessError
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
-from httpx import AsyncClient, AsyncHTTPTransport, ConnectError, RequestError, Timeout, create_ssl_context
+from httpx import (AsyncClient, AsyncHTTPTransport, ConnectError, ReadTimeout, RemoteProtocolError,
+    RequestError, Timeout, create_ssl_context)
 from starlette.responses import StreamingResponse
 
 from cluster_store import ClusterStore
@@ -40,6 +41,13 @@ _AGY_METHODS = {'internal/agy/prepare': 'POST', 'internal/agy/generate': 'POST',
 _INSTALL_INFERENCE = frozenset(('internal/send', 'internal/native/messages',
     'internal/tui-v2/prepare', 'internal/tui-v2/send', 'internal/tui-v2/repair'))
 _CANCEL_PATHS = frozenset(('internal/agy/cancel', 'internal/tui-v2/cancel', 'internal/native/prepare/cancel'))
+# 明确的非流式短控制端点（仅内存/本机控制握手，不承载排队预留、长流式生成或进程冷启动预热），允许施加 15s 有界读超时以快速识破黑洞隧道。
+_CONTROL_PATHS = frozenset((
+    'internal/status', 'internal/native/status', 'internal/native/readiness',
+    'internal/native/idle-policy', *_CANCEL_PATHS,
+))
+_CONTROL_READ_TIMEOUT = 15
+_INVALIDATE_ERRORS = (ConnectError, ReadTimeout, RemoteProtocolError)
 _HOP_HEADERS = {b'connection', b'keep-alive', b'proxy-authenticate', b'proxy-authorization',
     b'te', b'trailer', b'transfer-encoding', b'upgrade', b'host', b'x-v3-relay-token'}
 
@@ -389,9 +397,12 @@ def node_transport_router(registry) -> APIRouter:
             # 通过校验后再初始化证书上下文。每条流的连接仍随自己的响应释放。
             if ssl_context is None:
                 ssl_context = create_ssl_context()
+            # 仅对非流式短控制端点设置 15s 有界读超时；长流式生成/SSE 及长耗时准备端点保持 read=None，避免误断正常请求。
+            read_timeout = _CONTROL_READ_TIMEOUT if path in _CONTROL_PATHS else None
             client = AsyncClient(transport=AsyncHTTPTransport(
                 uds=str(entry.socket_path), retries=0, verify=ssl_context),
-                trust_env=False, follow_redirects=False, timeout=Timeout(connect=8, read=None, write=30, pool=8))
+                trust_env=False, follow_redirects=False,
+                timeout=Timeout(connect=8, read=read_timeout, write=30, pool=8))
             operation = client.build_request(request.method, 'http://node-sender/' + path,
                 headers=_forward_headers(request.scope['headers']), content=body())
             sending = asyncio.create_task(client.send(operation, stream=True))
@@ -404,7 +415,9 @@ def node_transport_router(registry) -> APIRouter:
             upstream = sending.result()
         except RequestError as error:
             await cleanup()
-            await invalidate_tunnel(pid=tunnel_pid if isinstance(error, ConnectError) else None)
+            # SSH -L 隧道会先在本机 UDS accept 连接，网络黑洞或远端断链往往触发 ReadTimeout / RemoteProtocolError；
+            # 按本次使用的隧道 pid 精准失效旧进程，避免后续请求继续命中僵死隧道，同时不误伤并发新建的隧道。
+            await invalidate_tunnel(pid=tunnel_pid if isinstance(error, _INVALIDATE_ERRORS) else None)
             raise HTTPException(502, '节点传输中断，提交结果需要核对',
                 headers={'x-v3-transport-error': 'submitted'}) from None
         except BaseException:
@@ -426,7 +439,10 @@ def node_transport_router(registry) -> APIRouter:
                 logging.getLogger(__name__).warning(
                     '节点传输响应流中断 node_key=%s environment_id=%s path=%s error_type=%s',
                     node_key, environment_id, path, type(error).__name__)
-                await invalidate_tunnel()
+                if isinstance(error, ReadTimeout):
+                    await invalidate_tunnel(pid=tunnel_pid)
+                else:
+                    await invalidate_tunnel()
             finally:
                 await cleanup()
 

@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from base64 import b64encode
 from pathlib import Path
 from unittest.mock import patch
 
@@ -266,6 +267,31 @@ class BoundedNodeCommandTests(unittest.TestCase):
             _run([sys.executable, '-c', 'import sys; print("Permission denied secret-synthetic",file=sys.stderr);sys.exit(255)'])
         self.assertEqual('authentication_failed', failure.exception.reason)
         self.assertNotIn('secret-synthetic', str(failure.exception))
+
+    def test_ssh_arguments_tighten_keepalive_for_private_key_and_password(self) -> None:
+        """私钥与密码模式生成的 SSH 参数均收紧保活为 ServerAliveInterval=5、ServerAliveCountMax=2。:return: None。"""
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        node_key = 'd' * 32
+        private = root / 'private' / node_key
+        private.mkdir(parents=True, mode=0o700)
+        for filename in ('identity', 'known_hosts'):
+            target = private / filename
+            target.write_text('synthetic\n')
+            target.chmod(0o600)
+        wire_key = b'\x00\x00\x00\x0bssh-ed25519\x00\x00\x00 ' + b'\x01' * 32
+        host_key = 'ssh-ed25519 ' + b64encode(wire_key).decode('ascii')
+        for auth_method, descriptor in (('private_key', None), ('password', 9)):
+            config = NodeConfiguration(name='参数核对节点', host='192.0.2.10', port=22,
+                username='root', host_key=host_key, data_root='/srv/synthetic-node', auth_method=auth_method)
+            node = SshNode(node_key, config, root / 'private', root / 'transport')
+            arguments = node._arguments(reuse_control=False, password_descriptor=descriptor)
+            with self.subTest(auth_method=auth_method):
+                self.assertIn('ServerAliveInterval=5', arguments)
+                self.assertIn('ServerAliveCountMax=2', arguments)
+                self.assertNotIn('ServerAliveInterval=10', arguments)
+                self.assertNotIn('ServerAliveCountMax=3', arguments)
 
 
 if __name__ == '__main__':

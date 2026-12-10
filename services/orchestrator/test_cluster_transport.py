@@ -23,7 +23,7 @@ from unittest.mock import Mock, patch
 
 from fastapi import FastAPI, Request
 from httpx import (ASGITransport, AsyncByteStream, AsyncClient, ByteStream, ConnectError, MockTransport,
-                   RemoteProtocolError, create_ssl_context)
+                   ReadTimeout, RemoteProtocolError, create_ssl_context)
 from httpx import Response as SenderResponse
 from starlette.responses import Response, StreamingResponse
 from uvicorn import Config, Server
@@ -637,4 +637,130 @@ class ClusterTransportRecoveryTests(_ClusterTransportFixture):
         self.assertEqual(3, len(seen))
         self.assertEqual({}, self.registry.active)
         self.assertEqual({}, self.registry.account_active)
+        self.assertEqual({}, self.gate.active)
+
+    async def test_read_timeout_and_remote_protocol_error_invalidate_attempted_pid(self) -> None:
+        """发送阶段遇 ReadTimeout 或 RemoteProtocolError 均按本次隧道 pid 失效旧隧道且不重放，后续请求重建恢复。:return: None。"""
+        status_path = self.path.replace('/internal/send', '/internal/status')
+        for error, method, url in (
+            (ReadTimeout('合成读超时'), 'GET', status_path),
+            (RemoteProtocolError('合成远端断链'), 'POST', self.path),
+        ):
+            with self.subTest(error_type=type(error).__name__):
+                self.node.reset_mock()
+                self.node.tunnel_alive.return_value = True
+                self.node.tunnel_pid.return_value = 123
+                self.node.ensure_tunnel.return_value = self.socket_path
+
+                def mark_dead(name: str, *, pid: int | None = None) -> None:
+                    self.node.tunnel_alive.return_value = False
+
+                self.node.invalidate_tunnel.side_effect = mark_dead
+                sender = Mock(side_effect=[error, SenderResponse(201, stream=ByteStream(b'recovered'))])
+                with patch('cluster_transport.AsyncHTTPTransport', return_value=MockTransport(sender)):
+                    failed = await self.client.request(method, url, content=b'original' if method == 'POST' else None,
+                        headers=self.headers())
+                    self.assertEqual(502, failed.status_code)
+                    self.assertEqual('submitted', failed.headers['x-v3-transport-error'])
+                    sender.assert_called_once()
+                    self.node.invalidate_tunnel.assert_called_once_with(self.entry.environment_id, pid=123)
+                    self.node.ensure_tunnel.assert_not_called()
+                    recovered = await self.client.request(method, url, content=b'next' if method == 'POST' else None,
+                        headers=self.headers())
+                self.assertEqual(201, recovered.status_code)
+                self.assertEqual(b'recovered', recovered.content)
+                self.assertEqual(2, sender.call_count)
+                self.node.ensure_tunnel.assert_called_once_with(self.entry.environment_id)
+                self.assertEqual(0, self.registry.account_streams(1))
+                self.assertEqual({}, self.gate.active)
+
+    async def test_response_body_read_timeout_invalidates_attempted_pid(self) -> None:
+        """控制端点读取响应体时遇 ReadTimeout 按当前隧道 pid 失效僵死隧道并释放活动计数。:return: None。"""
+        status_path = self.path.replace('/internal/send', '/internal/status')
+
+        class StalledStream(AsyncByteStream):
+            """首帧之后模拟黑洞读超时。"""
+
+            async def __aiter__(self):
+                """输出首帧后抛出 ReadTimeout。:return: 响应字节流。"""
+                yield b'{"ok":'
+                raise ReadTimeout('合成响应体超时')
+
+        upstream = SenderResponse(200, stream=StalledStream())
+        with patch('cluster_transport.AsyncHTTPTransport', return_value=MockTransport(lambda _: upstream)), \
+                self.assertLogs('cluster_transport', level='WARNING') as logs:
+            response = await self.client.get(status_path, headers=self.headers())
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(b'{"ok":', response.content)
+        self.assertIn('error_type=ReadTimeout', logs.records[0].getMessage())
+        self.node.invalidate_tunnel.assert_called_once_with(self.entry.environment_id, pid=123)
+        self.assertTrue(upstream.is_closed)
+        self.assertEqual(0, self.registry.account_streams(1))
+        self.assertEqual({}, self.gate.active)
+
+    async def test_control_endpoints_bound_read_timeout_and_streaming_keeps_none(self) -> None:
+        """短控制端点施加 15s 有界读超时，长流式生成与长准备端点严格保持 read=None。:return: None。"""
+        agy_eid = 'f' * 32
+        with closing(self.database()) as connection, connection:
+            connection.execute(
+                "INSERT INTO account_environments(environment_id,name,account_id,fingerprint_json,generation,state) "
+                "VALUES(?,'agy:17',NULL,'{}',2,'ready')", (agy_eid,))
+            connection.execute(
+                "INSERT INTO platform_api_environments(gateway_account_id,environment_id,platform) "
+                "VALUES(17,?,'antigravity')", (agy_eid,))
+            connection.execute(
+                "UPDATE agy_node_assignments SET node_id=?,revision=1,phase='ready' WHERE account_id=17",
+                (self.node_id,))
+        self.registry.register(NodeTransport(self.node_id, 'a' * 32, 17, agy_eid, 1, 2,
+            self.socket_path, self.secret, agy=True, gateway_account_id=17, release_id='synthetic'))
+        cc_base = self.path.removesuffix('/internal/send')
+        agy_base = self.path.replace('/' + 'e' * 32 + '/1/internal/send', '/' + agy_eid + '/1')
+
+        observed: list[tuple[str, float | None]] = []
+        real_async_client = AsyncClient
+
+        def record_client(*args, **kwargs):
+            observed.append((kwargs['timeout'].connect, kwargs['timeout'].read))
+            return real_async_client(*args, **kwargs)
+
+        sender = Mock(side_effect=lambda _: SenderResponse(200, stream=ByteStream(b'ok')))
+        with patch('cluster_transport.AsyncHTTPTransport', return_value=MockTransport(sender)), \
+                patch('cluster_transport.AsyncClient', side_effect=record_client):
+            control_cases = (
+                ('GET', f'{cc_base}/internal/status'),
+                ('GET', f'{cc_base}/internal/native/status'),
+                ('POST', f'{cc_base}/internal/native/readiness'),
+                ('POST', f'{cc_base}/internal/native/idle-policy'),
+                ('POST', f'{cc_base}/internal/native/prepare/cancel'),
+                ('POST', f'{cc_base}/internal/tui-v2/cancel'),
+                ('GET', f'{agy_base}/internal/status'),
+                ('POST', f'{agy_base}/internal/agy/cancel'),
+            )
+            for method, url in control_cases:
+                observed.clear()
+                response = await self.client.request(method, url, content=b'{}' if method == 'POST' else None,
+                    headers=self.headers())
+                self.assertEqual(200, response.status_code, url)
+                self.assertEqual([(8, 15)], observed, url)
+
+            unbounded_cases = (
+                ('POST', f'{cc_base}/internal/send'),
+                ('POST', f'{cc_base}/internal/native/messages'),
+                ('POST', f'{cc_base}/internal/native/prepare'),
+                ('POST', f'{cc_base}/internal/native/prepare-switch'),
+                ('POST', f'{cc_base}/internal/tui-v2/prepare'),
+                ('POST', f'{cc_base}/internal/tui-v2/send'),
+                ('POST', f'{cc_base}/internal/tui-v2/repair'),
+                ('POST', f'{agy_base}/internal/agy/prepare'),
+                ('POST', f'{agy_base}/internal/agy/generate'),
+                ('POST', f'{agy_base}/internal/agy/search'),
+                ('POST', f'{agy_base}/internal/agy/tools'),
+                ('POST', f'{agy_base}/internal/agy/warm'),
+            )
+            for method, url in unbounded_cases:
+                observed.clear()
+                response = await self.client.request(method, url, content=b'{}', headers=self.headers())
+                self.assertEqual(200, response.status_code, url)
+                self.assertEqual([(8, None)], observed, url)
+        self.assertEqual({}, self.registry.active)
         self.assertEqual({}, self.gate.active)

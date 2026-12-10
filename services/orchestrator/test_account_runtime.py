@@ -2573,8 +2573,33 @@ class AccountRuntimeTests(unittest.TestCase):
         sender = next(call.kwargs for call in self.client.containers.run.call_args_list
             if call.kwargs['labels']['vibebench.role'] == 'account-sender')
         self.assertEqual(sender['entrypoint'], ['/usr/local/bin/python3', '-E', '-s', '/opt/ccrb-criu/entry.py'])
+        self.assertEqual(sender['security_opt'], ['no-new-privileges:true', 'seccomp=unconfined', 'apparmor=unconfined'])
         self.assertEqual(sender['nano_cpus'], 1500000000)
         self.assertTrue(json.loads(self.runtime._sender_config(row).read_text())['native_criu_enabled'])
+        for call in self.client.containers.run.call_args_list:
+            if call.kwargs['labels']['vibebench.role'] != 'account-sender':
+                self.assertEqual(call.kwargs['security_opt'], ['no-new-privileges:true'])
+
+    def test_criu_disabled_sender_omits_apparmor_unconfined(self) -> None:
+        """账号关闭 CRIU 时发送器不附加 apparmor=unconfined 放宽策略。:return: None。"""
+        self._isolated_docker()
+        self.client.images.get.return_value.attrs['Config']['Labels'].update({
+            'vibebench.native-runtime': '293-raw-1', 'vibebench.native-criu': '1'})
+        row = self.runtime._row('synthetic', 1)
+        self.runtime._update(row, fingerprint_json=json.dumps({
+            **json.loads(row['fingerprint_json']), 'mem': 'unlimited', 'native_criu_enabled': False}))
+        account = {'id': 1, 'name': 'synthetic', 'cc2api_account_id': 7,
+            'upstream_socks5_host': '192.0.2.2', 'upstream_socks5_port': 1080}
+        self.gateway._request.return_value = {'auth_type': 'oauth', 'status': 'active', 'proxy_url': '',
+            'request_backend': 'native293', 'concurrency': 4}
+        with patch.object(self.runtime, '_make_room'), patch.object(self.runtime, '_sync_proxy'), \
+                patch.object(self.runtime, '_sender_active', return_value=0), patch.dict(os.environ, {
+                    'V3_NATIVE_CRIU': '', 'V3_NATIVE_SENDER_MEMORY': ''}):
+            row, _ = self.runtime.ensure(account)
+        sender = next(call.kwargs for call in self.client.containers.run.call_args_list
+            if call.kwargs['labels']['vibebench.role'] == 'account-sender')
+        self.assertEqual(sender['security_opt'], ['no-new-privileges:true'])
+        self.assertFalse(json.loads(self.runtime._sender_config(row).read_text())['native_criu_enabled'])
 
     def test_native_unlimited_layout_and_capture_are_frozen_per_account(self) -> None:
         """无限账号省略 sender 预算，三角色与私有采集合同保持一致。@return None。"""

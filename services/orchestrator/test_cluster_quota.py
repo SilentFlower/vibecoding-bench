@@ -459,3 +459,67 @@ class RemoteApiQuotaTests(unittest.TestCase):
                 patch.object(main, '_resolve_and_sync_cc2api_credentials', return_value=snapshot) as resolve:
             self.assertEqual(snapshot, main._sync_bound_account_credentials_locked(self.account, 600))
         resolve.assert_called_once_with(self.account['name'], 7, 600, False)
+
+    def test_transitional_assignment_phases_return_busy_and_reject_drift_or_illegal_phases(self) -> None:
+        """合法隔离过渡态（fencing/fenced）复用 busy 协议并保持准入 fail-closed，归属/版本漂移或非法 phase 严格抛错。:return: None。"""
+        self.path.write_bytes(self.event(used=0.2))
+        self.central.guard.consume(self.account)
+        metadata = next((self.central.base / 'cluster-quota').glob('*/api.json'))
+        saved = metadata.read_bytes()
+        snapshot = self.central.guard.snapshot(self.account)
+        self.assertEqual(20, snapshot['windows']['five_hour']['utilization'])
+
+        next_event = json.loads(self.event(used=0.6))
+        next_event['ts'] = 1001.0
+        with self.path.open('a') as target:
+            target.write(json.dumps(next_event) + '\n')
+        self.fixture.clock.return_value = 1001.0
+
+        marker = self.node.fixture.root / 'environments' / self.scope.environment_id / 'runtime/node-assignment.json'
+        ready = json.loads(marker.read_text())
+        base = {key: ready[key] for key in ('protocol', 'node_key', 'account_id', 'environment_id', 'revision')}
+        operation_id = 'a' * 32
+
+        # 1. 合法隔离过渡态（fencing / fenced）且归属、revision、operation_id 与代次均一致时返回 busy: True
+        for phase in ('fencing', 'fenced'):
+            with self.subTest(transitional_phase=phase):
+                atomic_json(marker, {**base, 'phase': phase, 'operation_id': operation_id})
+                self.assertEqual({'scope': self.scope.model_dump(), 'busy': True},
+                    read_api_quota(self.node.executor, ApiQuotaRead(scope=self.scope, offset=0)))
+                with self.assertRaisesRegex(RuntimeBusy, '节点环境正在维护，API额度证据等待核对'):
+                    self.central.guard.admit(self.account, 'run:synthetic:transition')
+                self.assertEqual(saved, metadata.read_bytes())
+                self.assertEqual(snapshot, self.central.guard.snapshot(self.account))
+
+        # 2. 代次漂移时即使处于合法 fenced 过渡态也必须严格抛错
+        atomic_json(marker, {**base, 'phase': 'fenced', 'operation_id': operation_id})
+        with self.assertRaisesRegex(ValueError, '实际环境代次已变化'):
+            read_api_quota(self.node.executor, ApiQuotaRead(
+                scope=self.scope.model_copy(update={'generation': self.scope.generation + 1}), offset=0))
+
+        # 3. 归属/revision/protocol 漂移、缺失或非法 operation_id、多余字段及未知/非法 phase 均严格抛错
+        invalid_records = (
+            {**base, 'revision': base['revision'] + 1, 'phase': 'fenced', 'operation_id': operation_id},
+            {**base, 'account_id': base['account_id'] + 1, 'phase': 'fenced', 'operation_id': operation_id},
+            {**base, 'node_key': '9' * 32, 'phase': 'fenced', 'operation_id': operation_id},
+            {**base, 'environment_id': '8' * 32, 'phase': 'fenced', 'operation_id': operation_id},
+            {**base, 'protocol': 2, 'phase': 'fenced', 'operation_id': operation_id},
+            {**base, 'protocol': True, 'phase': 'fenced', 'operation_id': operation_id},
+            {**base, 'phase': 'fenced'},
+            {**base, 'phase': 'fencing', 'operation_id': 'invalid-op-id'},
+            {**base, 'phase': 'fenced', 'operation_id': operation_id, 'unexpected': 1},
+            {**base, 'phase': 'preparing'},
+            {**base, 'phase': 'restoring', 'operation_id': operation_id},
+            {**base, 'phase': 'retired', 'operation_id': operation_id},
+            {**base, 'phase': 'unknown', 'operation_id': operation_id},
+        )
+        for record in invalid_records:
+            with self.subTest(invalid_record=record):
+                atomic_json(marker, record)
+                with self.assertRaisesRegex(ValueError, '分配版本已变化'):
+                    read_api_quota(self.node.executor, ApiQuotaRead(scope=self.scope, offset=0))
+
+        # 4. 恢复 ready 后继续按原游标正常消费最新额度证据
+        atomic_json(marker, ready)
+        self.central.guard.consume(self.account)
+        self.assertEqual(60, self.central.guard.snapshot(self.account)['windows']['five_hour']['utilization'])

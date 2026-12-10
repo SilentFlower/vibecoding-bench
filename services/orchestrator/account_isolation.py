@@ -459,11 +459,12 @@ def create_environment(runtime, row: dict, account: dict, name: str, write_json)
             sender_options['tmpfs']['/run/ccrb-observer'] = 'rw,noexec,nosuid,nodev,size=1m,mode=0750'
         if restore['eligible']:
             # 控制器单独持有恢复权限；固定C入口为sender安装原业务过滤器并清零能力。
+            # 开启 AppArmor 的宿主（如 Debian 13）默认 docker-default 会拦截 CRIU 内部 mount tmpfs 探测，须显式放开。
             _directory(root / 'runtime/native-criu', 0, 0, 0o700)
             sender_mounts[str(host_root / 'runtime/native-criu')] = {'bind': '/var/lib/ccrb-criu', 'mode': 'rw'}
             sender_options.update(user='0:0', entrypoint=['/usr/local/bin/python3', '-E', '-s', '/opt/ccrb-criu/entry.py'],
                 cap_add=['CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'KILL', 'SETUID', 'SETGID', 'SETPCAP', 'NET_ADMIN', 'SYS_CHROOT', 'SYS_PTRACE', 'SYS_ADMIN', 'SYS_RESOURCE', 'SYS_TIME'],
-                security_opt=['no-new-privileges:true', 'seccomp=unconfined'])
+                security_opt=['no-new-privileges:true', 'seccomp=unconfined', 'apparmor=unconfined'])
             sender_options['tmpfs']['/run/ccrb-criu'] = 'rw,noexec,nosuid,nodev,size=1m,mode=0750'
         launch('sender', **base, **sender_options, environment=sender_env, volumes=sender_mounts)
     except Exception:

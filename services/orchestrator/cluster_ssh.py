@@ -351,8 +351,9 @@ class SshNode:
             '-o', 'StrictHostKeyChecking=yes', '-o', 'UserKnownHostsFile=' + str(self.private / 'known_hosts'),
             '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'HostKeyAlias=node-' + self.node_key,
             '-o', 'ProxyCommand=none', '-o', 'ProxyJump=none', '-o', 'ForwardAgent=no',
-            '-o', 'ConnectTimeout=8', '-o', 'ConnectionAttempts=1', '-o', 'ServerAliveInterval=10',
-            '-o', 'ServerAliveCountMax=3', '-o', 'LogLevel=ERROR']
+            # 收紧 SSH 保活至 5s×2，将网络黑洞死链的检测窗口从 30-40s 压至 10-15s，尽快触发隧道重建。
+            '-o', 'ConnectTimeout=8', '-o', 'ConnectionAttempts=1', '-o', 'ServerAliveInterval=5',
+            '-o', 'ServerAliveCountMax=2', '-o', 'LogLevel=ERROR']
 
     def _command(self, command: str, *, data: bytes | None = None, timeout: float | None = 15,
             maximum_output: int = 256 * 1024) -> bytes:

@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -105,18 +106,53 @@ class ApiQuotaChunk(QuotaFileChunk):
     scope: ApiQuotaScope
 
 
+_TRANSITIONAL_ASSIGNMENT_PHASES = frozenset(('fencing', 'fenced'))
+_OPERATION_ID_RE = re.compile(r'^[a-f0-9]{32}$')
+
+
+def _transitional_assignment(ownership: object, identity: dict) -> bool:
+    """核对 node-assignment.json 是否处于同归属的合法隔离过渡维护态。
+
+    :param ownership: 节点磁盘读取的 node-assignment.json 内容。
+    :param identity: 本次请求已核对的固定归属字段（不含 phase 与 operation_id）。
+    :return: 归属、revision、键集合及 32 位小写十六进制 operation_id 均合法且 phase 为 fencing/fenced 时返回 True。
+    """
+    if not isinstance(ownership, dict):
+        return False
+    if set(ownership) != {*identity, 'phase', 'operation_id'}:
+        return False
+    if ownership['phase'] not in _TRANSITIONAL_ASSIGNMENT_PHASES:
+        return False
+    operation_id = ownership['operation_id']
+    if not isinstance(operation_id, str) or not _OPERATION_ID_RE.fullmatch(operation_id):
+        return False
+    return all(type(ownership[key]) is type(value) and ownership[key] == value
+        for key, value in identity.items())
+
+
 def read_api_quota(executor, request: ApiQuotaRead) -> dict:
-    """核对原归属后只读发送器固定证据。:param executor: 当前安装节点。:param request: 有界查询。:return: 原范围与片段，锁占用时返回原范围与忙碌状态。"""
+    """核对原归属后只读发送器固定证据。
+
+    :param executor: 当前安装节点。
+    :param request: 有界查询。
+    :return: 原范围与片段；锁占用或合法隔离过渡态时返回原范围与忙碌状态。
+    """
     scope = request.scope
     if scope.node_key != executor.node_key:
         raise ValueError('API额度证据属于其他节点')
     try:
         with executor._locked(read_only=True, environment_id=scope.environment_id):
             root = executor.data / 'environments' / scope.environment_id
-            expected = {'protocol': 1, 'node_key': scope.node_key, 'account_id': scope.account_id,
-                'environment_id': scope.environment_id, 'revision': scope.assignment_revision, 'phase': 'ready'}
-            if _read_json(root / 'runtime/node-assignment.json') != expected:
-                raise ValueError('API额度证据的分配版本已变化')
+            identity = {'protocol': 1, 'node_key': scope.node_key, 'account_id': scope.account_id,
+                'environment_id': scope.environment_id, 'revision': scope.assignment_revision}
+            ownership = _read_json(root / 'runtime/node-assignment.json')
+            transitional = False
+            if ownership != {**identity, 'phase': 'ready'}:
+                # 节点升级重建或维护排空窗口内，fence_environment 会将 node-assignment.json 置为 fencing/fenced；
+                # 归属与 revision 核验通过时复用标准 busy 协议延后拉取，避免升级期间刷屏抛错，同时维持调用方 fail-closed。
+                if not _transitional_assignment(ownership, identity):
+                    raise ValueError('API额度证据的分配版本已变化')
+                transitional = True
             connection = executor.database()
             try:
                 row = connection.execute('SELECT generation FROM account_environments WHERE environment_id=? AND account_id=?',
@@ -125,6 +161,8 @@ def read_api_quota(executor, request: ApiQuotaRead) -> dict:
                 connection.close()
             if row is None or row['generation'] != scope.generation:
                 raise ValueError('API额度证据的实际环境代次已变化')
+            if transitional:
+                return {'scope': scope.model_dump(), 'busy': True}
             return {'scope': scope.model_dump(), **_read_quota_file(root / 'flows/api/observations.jsonl', request.offset)}
     except BlockingIOError:
         return {'scope': scope.model_dump(), 'busy': True}
