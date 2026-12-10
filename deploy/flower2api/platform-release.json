@@ -1,5 +1,5 @@
 {
   "schema_version": 1,
-  "version": "v1.60.3",
-  "changes": "- 修复 Debian 13 CRIU AppArmor 权限（新增 SYS_ADMIN/SYS_PTRACE/CHECKPOINT_RESTORE 能力与 unconfined 安全配置）、SSH 黑洞隧道死链超时回收（15s 有界控制超时与隧道失活清理）及环境隔离过渡态额度采样忙碌回退。\n- 修复 Claude Code V2 两类核心异常：1）将无在途认领的 receipt_mismatch 纳入原发送器发送前分流证明，消除活跃占位行导致的 5 分钟 409 自锁；2）将 native293 与 tui_v2 的子代理提醒锚定至首条真实用户消息并顺移尾部 cache_control 断点，根治多轮对话反复移动提醒导致的前缀缓存重建与 71-token 未缓存尾块。\n- 修复 Antigravity V2 三类高频故障：1）扩展 tui_cli_format 正则识别 workload/* 等组合客户端标签，避免定时/后台请求跳过压缩摘要路径触发 600K-942K 大缓存抖动；2）支持有界多行 Previous 进度摘要及跳过工具结果轮中的 system-reminder 并在非工具轮保守本地兜底，避免后台进度摘要抢占子代理工作进程；3）将热续轮送达前原生工具回执失配与零输出 401/403 物理收口结算为 orphaned，使同体重试通过历史分叉自愈而不再陷入 1 小时 409 死锁。\n- 安装说明：数据库迁移合同保持 v27（无新库迁移），无 AGY 内核登记包变更；升级后节点与网关将自动生效全部修复。"
+  "version": "v1.60.4",
+  "changes": "- 修复 Antigravity V2 升级排空取消（system_update cutover）导致升级后连续 409 的问题：在排空取消窗口同步核验在途 tool_results_delivered 避免漏记，并对已认证 cancelled 物理收口且工具结果未送达、零可见输出的热续轮结算为 orphaned（同时标记 replay closing 与 source_closed=1），让升级恢复后的同体重试通过历史分叉自动自愈，同时保留已送达但缺 tool_history_ready 时的 failed 保护。\n- 补强远端节点传输可观测性：在编排器节点转发发送阶段捕获 RequestError 返回 502 前输出脱敏结构化告警日志（记录 node_key、environment_id、path、error_type 与 tunnel_pid），便于快速区分黑洞断链与超时类型。\n- 安装说明：数据库迁移合同保持 v27（无新库迁移），无 AGY 内核登记包变更；升级后节点与网关将自动生效全部修复。"
 }
