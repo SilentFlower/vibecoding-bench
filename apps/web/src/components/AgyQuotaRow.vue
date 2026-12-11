@@ -7,11 +7,11 @@ const dateTime = new Intl.DateTimeFormat('zh-CN', {
   month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
 });
 
-/** 解析上游重置时刻毫秒值。@param resetAt 上游时刻。@return 有效毫秒值或空。 */
+/** 解析上游重置时刻毫秒值；忽略 proto3/Go 零值（<= 1970-01-01T00:00:00Z）哨兵时间。@param resetAt 上游时刻。@return 有效毫秒值或空。 */
 function parseResetMs(resetAt?: string | null): number | null {
   if (!resetAt) return null;
   const ms = Date.parse(resetAt);
-  return Number.isFinite(ms) ? ms : null;
+  return Number.isFinite(ms) && ms > 0 ? ms : null;
 }
 </script>
 

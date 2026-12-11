@@ -726,6 +726,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agy_epoch_zero_reset_sentinel_never_triggers_reset_pending_loop() {
+        use crate::model::account::UsageQuotaState;
+        let (_, _, mut account) = fixture().await;
+        let now_ms = Utc::now().timestamp_millis();
+        account.platform = "antigravity".into();
+        account.usage_data = json!({"platform_quota":{"groups":{
+            "observed_at_ms": now_ms,
+            "items":[
+                {"name":"Gemini Models","windows":[
+                    {"id":"gemini-5h","period":"5h","remaining_fraction":0.85,"reset_at":"2099-01-01T05:00:00+00:00"},
+                    {"id":"gemini-weekly","period":"weekly","remaining_fraction":0.25,"reset_at":"2099-01-07T00:00:00+00:00"}
+                ]},
+                {"name":"Claude and GPT models","windows":[
+                    {"id":"3p-5h","period":"5h","remaining_fraction":1,"reset_at":"1970-01-01T00:00:00+00:00"},
+                    {"id":"3p-weekly","period":"weekly","remaining_fraction":1,"reset_at":"0001-01-01T00:00:00+00:00"}
+                ]}
+            ]
+        }}});
+        let claude = account.agy_group_windows(AgyQuotaGroup::ClaudeGpt, now_ms);
+        assert_eq!(claude.five_hour.unwrap().reset_at, None);
+        assert_eq!(claude.weekly.unwrap().reset_at, None);
+        let q = account.usage_quota_for_group(Some(AgyQuotaGroup::ClaudeGpt), now_ms);
+        assert_eq!(q.state, UsageQuotaState::Observed);
+        assert_eq!(q.remaining, 1.0);
+        assert!(!account.agy_has_reset_pending(now_ms));
+    }
+
+    #[tokio::test]
     async fn unpriced_data_without_positive_cost_never_produces_total_estimate() {
         let (_, store, mut account) = fixture().await;
         let now = Utc::now();

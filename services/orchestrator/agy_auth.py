@@ -208,6 +208,7 @@ SAFE_ERROR_MESSAGES = frozenset({
     'AGY 已认证状态读取失败',
     'AGY 已认证身份缺失',
     'AGY 平台额度读取失败',
+    'AGY 账号需要完成 Google 资格验证',
     'AGY 刷新归属无效',
     'AGY 原刷新操作归属不符',
     'AGY 原刷新结果待对账',
@@ -725,12 +726,19 @@ class AgyAuthManager:
                 status_code = container.wait(timeout=35).get('StatusCode')
             except (APIError, RequestException, TimeoutError):
                 raise ValueError('AGY 平台额度读取失败') from None
-            if status_code != 0:
-                raise ValueError('AGY 平台额度读取失败')
             try:
                 raw_stdout = container.logs(stdout=True, stderr=False)[:1048576].decode(errors='replace')
             except TypeError:
                 raw_stdout = container.logs()[:1048576].decode(errors='replace')
+            if status_code != 0:
+                try:
+                    failed = _parse_cli_json(raw_stdout)
+                except ValueError:
+                    failed = None
+                err_text = failed.get('error') if isinstance(failed, dict) else None
+                if isinstance(err_text, str) and 'eligibility check failed' in err_text.lower():
+                    raise ValueError('AGY 账号需要完成 Google 资格验证') from None
+                raise ValueError('AGY 平台额度读取失败')
         finally:
             self._stop(state)
             self._sync_profile(folder / 'home', account_id)

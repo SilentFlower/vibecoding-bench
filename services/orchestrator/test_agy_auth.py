@@ -712,6 +712,58 @@ class AgyAuthTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 decode_cli_usage_quota(bad, 1797000000000)
 
+    def test_epoch_zero_reset_sentinel_normalized_to_none_and_eligibility_error_mapped(self):
+        """Go/proto3 零值时间戳（1970-01-01/0001-01-01）应归一化为 None；资格校验失败映射为固定安全文案。@return 无。"""
+        payload = {
+            'status': 'SUCCESS',
+            'command': {
+                'name': 'usage',
+                'data': {
+                    'groups': [
+                        {'name': 'Gemini Models', 'buckets': [
+                            {'id': 'gemini-5h', 'window': '5h', 'remaining_fraction': 0.9, 'reset_time': '2030-01-01T05:00:00Z'},
+                        ]},
+                        {'name': 'Claude and GPT models', 'buckets': [
+                            {'id': '3p-5h', 'window': '5h', 'remaining_fraction': 1.0, 'reset_time': '1970-01-01T00:00:00Z'},
+                            {'id': '3p-weekly', 'window': 'weekly', 'remaining_fraction': 1.0, 'reset_time': '0001-01-01T00:00:00Z'},
+                        ]},
+                    ],
+                },
+            },
+        }
+        snapshot = decode_cli_usage_quota(payload, 1797000000000)
+        by_group = {g['name']: {w['id']: w for w in g['windows']} for g in snapshot['groups']['items']}
+        self.assertEqual('2030-01-01T05:00:00+00:00', by_group['Gemini Models']['gemini-5h']['reset_at'])
+        self.assertIsNone(by_group['Claude and GPT models']['3p-5h']['reset_at'])
+        self.assertIsNone(by_group['Claude and GPT models']['3p-weekly']['reset_at'])
+
+        rpc_summary = {'response': {'groups': [{'displayName': 'Claude and GPT models', 'buckets': [
+            {'bucketId': '3p-5h', 'window': '5h', 'remainingFraction': 1, 'resetTime': '1970-01-01T00:00:00Z'},
+        ]}]}}
+        rpc_snapshot = decode_quota(rpc_summary, None, {}, 1797000000000)
+        self.assertIsNone(rpc_snapshot['groups']['items'][0]['windows'][0]['reset_at'])
+
+        # 资格验证失败时 CLI 退出码为 1 且 stdout 含 Google 验证链接；必须映射到固定安全文案且不透出 URL。
+        self.manager = AgyAuthManager(self.client, self.data, self.data, 'synthetic-image', 'bridge')
+        self.manager._stop = Mock()
+        self.client.images.get.return_value = SimpleNamespace(labels={
+            'vibebench.agy-auth-source-sha256': SOURCE_SHA256,
+            CANDIDATE_LABEL: 'agy,agy_tui',
+        })
+        elig_out = json.dumps({
+            'status': 'ERROR',
+            'error': 'Eligibility check failed: Verify your account at https://accounts.google.com/v3/signin/continue?plt=SECRET',
+        }).encode()
+        self.client.containers.run.return_value = SimpleNamespace(
+            wait=lambda timeout: {'StatusCode': 1},
+            logs=lambda **kw: elig_out,
+        )
+        with self.assertRaises(ValueError) as ctx:
+            self.manager.quota(document(), '', account_id=26)
+        self.assertEqual('AGY 账号需要完成 Google 资格验证', str(ctx.exception))
+        self.assertEqual('AGY 账号需要完成 Google 资格验证', safe_error_summary(ctx.exception))
+        self.assertNotIn('SECRET', str(ctx.exception))
+
     def test_safe_error_summary_allows_only_fixed_messages_and_covers_manager_raises(self):
         """安全错误摘要仅放行固定中文业务错误并覆盖管理器全部分支。@return 无。"""
         self.assertEqual('AGY 账号状态服务未就绪',

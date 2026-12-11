@@ -76,21 +76,29 @@ def _label(value) -> str | None:
     return value.strip() if isinstance(value, str) and 0 < len(value) <= 256 and value.strip() else None
 
 
+def _normalize_reset_at(value) -> str | None:
+    """归一化上游重置时刻；忽略 proto3/Go 零值（<= 1970-01-01T00:00:00Z）哨兵时间。"""
+    reset = _label(value)
+    if not reset:
+        return None
+    try:
+        date = datetime.fromisoformat(reset.replace('Z', '+00:00'))
+        if not date.tzinfo or date.timestamp() <= 0:
+            return None
+        return date.astimezone(timezone.utc).isoformat()
+    except (ValueError, OverflowError):
+        return None
+
+
 def _reading(value: dict) -> dict:
     ratio = value.get('remainingFraction')
     amount = value.get('remainingAmount')
     if isinstance(amount, str) and re.fullmatch(r'[0-9]{1,19}', amount):
         amount = int(amount)
-    reset = _label(value.get('resetTime'))
-    try:
-        date = datetime.fromisoformat(reset.replace('Z', '+00:00')) if reset else None
-        reset = date.astimezone(timezone.utc).isoformat() if date and date.tzinfo else None
-    except (ValueError, OverflowError):
-        reset = None
     return {
         'remaining_fraction': ratio if type(ratio) in (int, float) and 0 <= ratio <= 1 else None,
         'remaining_amount': amount if type(amount) is int and amount >= 0 else None,
-        'reset_at': reset,
+        'reset_at': _normalize_reset_at(value.get('resetTime')),
     }
 
 
@@ -159,16 +167,10 @@ def _cli_reading(value: dict) -> dict:
         amount = value.get('remainingAmount')
     if isinstance(amount, str) and re.fullmatch(r'[0-9]{1,19}', amount):
         amount = int(amount)
-    reset = _label(value.get('reset_time') or value.get('resetTime'))
-    try:
-        date = datetime.fromisoformat(reset.replace('Z', '+00:00')) if reset else None
-        reset = date.astimezone(timezone.utc).isoformat() if date and date.tzinfo else None
-    except (ValueError, OverflowError):
-        reset = None
     return {
         'remaining_fraction': ratio if type(ratio) in (int, float) and 0 <= ratio <= 1 else None,
         'remaining_amount': amount if type(amount) is int and amount >= 0 else None,
-        'reset_at': reset,
+        'reset_at': _normalize_reset_at(value.get('reset_time') or value.get('resetTime')),
     }
 
 

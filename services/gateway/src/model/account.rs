@@ -461,16 +461,20 @@ impl AgyGroupWindowReading {
     }
 
     fn from_value(window: &Value) -> Self {
+        let parsed_reset = window["reset_at"]
+            .as_str()
+            .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+            .map(|value| value.with_timezone(&Utc));
+        // proto3/Go 零值时间戳（<= 1970-01-01T00:00:00Z）表示桶尚未开始计时，等同无重置时间。
+        let is_epoch_sentinel = parsed_reset.is_some_and(|dt| dt.timestamp_millis() <= 0);
         Self {
             remaining_fraction: window["remaining_fraction"]
                 .as_f64()
                 .filter(|fraction| fraction.is_finite() && (0.0..=1.0).contains(fraction)),
             remaining_amount: window["remaining_amount"].as_u64(),
-            reset_at: window["reset_at"]
-                .as_str()
-                .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-                .map(|value| value.with_timezone(&Utc)),
-            reset_at_missing: window.get("reset_at").is_none_or(Value::is_null),
+            reset_at: parsed_reset.filter(|dt| dt.timestamp_millis() > 0),
+            reset_at_missing: window.get("reset_at").is_none_or(Value::is_null)
+                || is_epoch_sentinel,
         }
     }
 }
