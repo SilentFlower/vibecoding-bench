@@ -1,5 +1,5 @@
 {
   "schema_version": 1,
-  "version": "v1.60.9",
-  "changes": "- 为 AGY 1.5.20 V2 的 away_summary 与 suggestion 独立辅助请求引入只读影子克隆（Shadow Fork）：在主会话存在空闲可续检查点时，支持精确匹配（exact）与面向 away_summary 的尾部匹配（tail，兼容客户端截断历史与 thought 剥离），并沿 history-workspaces/ 遍历分叉工作区。\n- 采用只读连接（?mode=ro）与 sqlite3.backup() 将主会话库安全备份到固定路径 <candidate_scope>/shadow/home/.gemini/antigravity-cli/conversations/{session}.db，并校验备份后最新步骤与主会话一致；通过 shadow_attached 隔离并发，不干扰主会话热进程与状态文件，结束即清理 shadow 目录，遇繁忙/并发/DB 漂移自动无感回退冷种子，避免重复 ~860k 冷写并复用压缩后主会话前缀缓存。\n- 网关诊断与写前中止告警新增白名单受控字段 shadow_fork（exact/tail）、shadow_clone_ms 与 shadow_fork_fallback（db_changed/clone_error）。\n- 同步更新 AGY 1.5.20 V2 登记包（V2 内核摘要 c9f2f9f6fcd39dc48d9d0a782d2cc16b9a71d665d34956ecfc4d718be49a8b94，归档 339216 字节，SHA-256 5c611b75752665ade3d449ed510ee023a1b9a9eb6901ba9fea2139d69fe6b535）；数据库迁移合同保持 bench v6 / gateway v27（零库迁移）。"
+  "version": "v1.60.10",
+  "changes": "- 升级 AGY 账号核验与额度/模型目录探测执行体至镜像内置的 /usr/local/bin/agy-1.5.20（校验 CANDIDATE_SHA256 并上报 agy:1.5.20:native，老镜像自动回退 1.5.9；OAuth 授权/刷新保持冻结 1.5.9）；本地 RPC 超时提至 20s，并对 RetrieveUserQuotaSummary 瞬时失败或空响应在同一 Language Server 内自动重试 1 次。\n- 修复 GetAvailableModels 单模型 QuotaInfo.remaining_fraction 的 proto3 零值省略问题：当仅含有效 resetTime 且余量字段缺失时还原为 0.0，避免已耗尽单模型误显为「额度未知」，同时保持共享桶（oneof）缺失为未知。\n- 为活跃且启用工作的 AGY 账号补齐 20 分钟节流后台周期额度刷新（AgyRefreshReason::PeriodicStale），保持 5h/周额度条及时更新并自动自愈局部陈旧读数，不阻塞耗尽/重置触发。\n- 优化反重力前端额度展示：跨日读数头部与局部回退提示补充 MM/DD HH:mm 日期，已过重置时刻的窗口显示「已重置 · 待刷新」并将进度条归零；数据库迁移合同保持 bench v6 / gateway v27（零库迁移）。"
 }
