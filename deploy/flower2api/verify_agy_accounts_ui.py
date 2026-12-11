@@ -490,6 +490,31 @@ async def main():
         await expect(picker).to_contain_text('新合成线路')
         await oauth.get_by_role('button',name='生成授权链接',exact=True).click()
         await expect(oauth.get_by_role('link',name='点击打开授权页面 ↗')).to_be_visible()
+        # 模拟 HTTP 非安全上下文 / 剪贴板权限拒绝时，复制链接必须在弹窗焦点域内选中完整链接并调用 execCommand('copy')。
+        expected_url = await oauth.get_by_role('link',name='点击打开授权页面 ↗').get_attribute('href')
+        await page.evaluate("""() => {
+            window.__copyProbe = null;
+            const originalExec = document.execCommand.bind(document);
+            const originalClipboard = navigator.clipboard;
+            Object.defineProperty(navigator, 'clipboard', { configurable: true, get: () => undefined });
+            document.execCommand = (cmd) => {
+                if (cmd === 'copy') {
+                    const active = document.activeElement;
+                    window.__copyProbe = {
+                        inDialog: !!active?.closest?.('[role="dialog"]'),
+                        tag: active?.tagName || '',
+                        selected: active && 'value' in active ? active.value.slice(active.selectionStart, active.selectionEnd) : '',
+                    };
+                    Object.defineProperty(navigator, 'clipboard', { configurable: true, get: () => originalClipboard });
+                    document.execCommand = originalExec;
+                    return true;
+                }
+                return originalExec(cmd);
+            };
+        }""")
+        await oauth.get_by_role('button',name='复制链接',exact=True).click()
+        probe = await page.evaluate("() => window.__copyProbe")
+        assert probe == {'inDialog': True, 'tag': 'TEXTAREA', 'selected': expected_url}, probe
         assert fixture.oauth_sessions['a'*32] == {
             'account_id': 1, 'platform': 'antigravity', 'replace_proxy': True,
             'proxy_id': fixture.selected_proxy['id'], 'proxy_revision': fixture.selected_proxy['revision'],

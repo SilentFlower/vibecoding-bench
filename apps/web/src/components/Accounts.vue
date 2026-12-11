@@ -1701,15 +1701,17 @@ function applyOAuthResult() {
   showForm.value = true;
 }
 
-/** 复制文本到剪贴板（兼容非安全上下文） */
-async function copyText(text: string) {
+/** 复制文本到剪贴板（兼容非安全上下文与 Reka 弹窗焦点域）。@param text 目标文本。@param event 触发事件。@return 复制结束。 */
+async function copyText(text: string, event?: MouseEvent) {
   if (!text) {
     toast('没有可复制的内容');
     return;
   }
 
+  const trigger = event?.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+
   // 1. 优先使用 Clipboard API（仅在安全上下文 HTTPS / localhost 可用）
-  if (navigator.clipboard && window.isSecureContext) {
+  if (navigator.clipboard?.writeText && window.isSecureContext) {
     try {
       await navigator.clipboard.writeText(text);
       toast('已复制', 'success');
@@ -1719,24 +1721,38 @@ async function copyText(text: string) {
     }
   }
 
-  // 2. 降级方案：临时 textarea + execCommand('copy')
+  // 2. 降级方案：挂入当前弹窗焦点域内的临时 textarea + execCommand('copy')，避免 Reka 焦点陷阱抢回焦点。
+  const host = trigger?.closest('[role="dialog"]') ?? document.activeElement?.closest('[role="dialog"]') ?? document.body;
+  const focused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const selection = window.getSelection();
+  const ranges = selection
+    ? Array.from({ length: selection.rangeCount }, (_, index) => selection.getRangeAt(index).cloneRange())
+    : [];
+  const ta = document.createElement('textarea');
+  let ok = false;
   try {
-    const ta = document.createElement('textarea');
     ta.value = text;
-    ta.setAttribute('readonly', '');
-    ta.style.position = 'fixed';
-    ta.style.top = '0';
-    ta.style.left = '0';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    ta.setSelectionRange(0, text.length);
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    toast(ok ? '已复制' : '复制失败', ok ? 'success' : 'error');
+    ta.readOnly = true;
+    ta.tabIndex = -1;
+    ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0;pointer-events:none';
+    if (host.isConnected) {
+      host.appendChild(ta);
+      ta.focus({ preventScroll: true });
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      ok = document.execCommand('copy');
+    }
   } catch {
-    toast('复制失败');
+    ok = false;
+  } finally {
+    ta.remove();
+    if (focused?.isConnected) focused.focus({ preventScroll: true });
+    if (selection) {
+      selection.removeAllRanges();
+      for (const range of ranges) selection.addRange(range);
+    }
   }
+  toast(ok ? '已复制' : '复制失败，请展开手动复制', ok ? 'success' : 'error');
 }
 </script>
 
@@ -2168,7 +2184,7 @@ async function copyText(text: string) {
         <NoticeStrip v-if="oauthError" tone="danger" class="oauth-error account-strip-text" role="alert">{{ oauthError }}</NoticeStrip>
       </form>
       <form v-else-if="oauthStep === 'exchange'" id="account-oauth-step" class="approved-oauth-body" @submit.prevent="exchangeOAuthCode">
-        <EntityBlock class="oauth-link-panel"><a :href="oauthAuthUrl" target="_blank" rel="noopener noreferrer">点击打开授权页面 ↗</a><Button type="button" variant="outline" size="sm" @click="copyText(oauthAuthUrl)">复制链接</Button></EntityBlock>
+        <EntityBlock class="oauth-link-panel"><a :href="oauthAuthUrl" target="_blank" rel="noopener noreferrer">点击打开授权页面 ↗</a><Button type="button" variant="outline" size="sm" @click="copyText(oauthAuthUrl, $event)">复制链接</Button></EntityBlock>
         <details class="oauth-link-details"><summary>查看完整授权链接<ChevronRight :size="14" /></summary><Textarea :model-value="oauthAuthUrl" readonly :rows="3" aria-label="完整授权链接" /></details>
         <label class="approved-field"><span>授权码</span><Textarea v-model="oauthCode" :rows="3" autocomplete="off" spellcheck="false" :disabled="oauthLoading" placeholder="粘贴回调页面提供的授权码" /></label>
         <p class="oauth-help">在新页面完成 {{ oauthPlatform === 'antigravity' ? 'Google' : 'Claude' }} 登录授权，再将回调页面的授权码粘贴到这里。</p>
@@ -2177,7 +2193,7 @@ async function copyText(text: string) {
       <section v-else-if="oauthResult" class="approved-oauth-body oauth-result">
         <NoticeStrip tone="success" class="oauth-success"><Check />授权成功 · {{ oauthResult.email_address || '账号信息已获取' }} · {{ oauthTarget ? '已保存到原账号' : '继续填写账号配置' }}</NoticeStrip>
         <EntityBlock><dl class="oauth-result-fields"><dt>授权方式</dt><dd>{{ oauthMode === 'oauth' ? 'OAuth' : 'Setup Token' }}</dd><dt>过期时间</dt><dd>{{ oauthResult.expires_at ? new Date(oauthResult.expires_at * 1000).toLocaleString('zh-CN') : '未提供' }}</dd></dl></EntityBlock>
-        <details v-if="oauthPlatform === 'claude_code'" class="oauth-result-details"><summary>查看授权详情<ChevronRight :size="14" /></summary><dl class="oauth-result-fields"><dt>Account UUID</dt><dd>{{ oauthResult.account_uuid || '未提供' }}</dd><dt>Organization UUID</dt><dd>{{ oauthResult.organization_uuid || '未提供' }}</dd><dt>Scope</dt><dd>{{ oauthResult.scope || '未提供' }}</dd><dt>Access Token</dt><dd>已获取 <Button type="button" variant="outline" size="sm" aria-label="复制 Access Token" @click="copyText(oauthResult.access_token)">复制</Button></dd><template v-if="oauthResult.refresh_token"><dt>Refresh Token</dt><dd>已获取 <Button type="button" variant="outline" size="sm" aria-label="复制 Refresh Token" @click="copyText(oauthResult.refresh_token)">复制</Button></dd></template></dl></details>
+        <details v-if="oauthPlatform === 'claude_code'" class="oauth-result-details"><summary>查看授权详情<ChevronRight :size="14" /></summary><dl class="oauth-result-fields"><dt>Account UUID</dt><dd>{{ oauthResult.account_uuid || '未提供' }}</dd><dt>Organization UUID</dt><dd>{{ oauthResult.organization_uuid || '未提供' }}</dd><dt>Scope</dt><dd>{{ oauthResult.scope || '未提供' }}</dd><dt>Access Token</dt><dd>已获取 <Button type="button" variant="outline" size="sm" aria-label="复制 Access Token" @click="copyText(oauthResult.access_token, $event)">复制</Button></dd><template v-if="oauthResult.refresh_token"><dt>Refresh Token</dt><dd>已获取 <Button type="button" variant="outline" size="sm" aria-label="复制 Refresh Token" @click="copyText(oauthResult.refresh_token, $event)">复制</Button></dd></template></dl></details>
       </section>
       <template #footer>
         <template v-if="oauthStep === 'generate'"><Button type="submit" form="account-oauth-step" class="oauth-primary" :disabled="oauthLoading">{{ oauthLoading ? '生成中…' : '生成授权链接' }}</Button></template>
