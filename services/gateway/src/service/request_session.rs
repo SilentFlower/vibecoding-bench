@@ -5,6 +5,8 @@ use sha2::{Digest, Sha256};
 use crate::service::rewriter::extract_session_id_from_body;
 
 pub(super) const SESSION_HEADER: &str = "x-session-id";
+// 兼容未发送 x-session-id 的常见对话客户端显式会话头（按优先级排列）。
+const CONVERSATION_HEADERS: [&str; 2] = ["x-conversation-id", "x-astrbot-conversation-id"];
 const CLAUDE_EXPLICIT_DOMAIN: &[u8] = b"cc2api:v3:session\0";
 const GEMINI_EXPLICIT_DOMAIN: &[u8] = b"cc2api:v3:agy:session\0";
 const CLAUDE_CONTENT_DOMAIN: &[u8] = b"cc2api:v3:claude:content:1\0";
@@ -52,10 +54,12 @@ impl RequestSession {
     /// 在 Messages 入口读取反重力会话。@param token_id 入口令牌。@param headers 原始头。
     /// @param body Messages 正文。@return 供反重力调度和原始会话展示的上下文。
     pub(super) fn agy_messages(token_id: i64, headers: &HeaderMap, body: &Value) -> Self {
+        // 兼容仅携带对话头的客户端，避免退化为内容派生会话导致下游丢弃显式会话。
         let explicit = extract_session_id_from_body(body)
             .filter(|id| valid_id(id))
             .or_else(|| header_id(headers, "x-claude-code-session-id"))
-            .or_else(|| header_id(headers, SESSION_HEADER));
+            .or_else(|| header_id(headers, SESSION_HEADER))
+            .or_else(|| conversation_header_id(headers));
         if let Some(id) = explicit {
             let key = explicit_key(GEMINI_EXPLICIT_DOMAIN, token_id, &id);
             return Self::explicit(id, Some(agy_agent_key(key, headers)));
@@ -109,7 +113,10 @@ impl RequestSession {
     /// @param token_id 入口令牌 ID。@param headers 原始头。@param model URL 请求模型。@param body 入站正文。
     /// @return 在账号选择、改写和重试间共用的会话。
     pub(super) fn gemini(token_id: i64, headers: &HeaderMap, model: &str, body: &Value) -> Self {
-        if let Some(id) = header_id(headers, SESSION_HEADER) {
+        // 兼容仅携带对话头的客户端，避免退化为内容派生会话导致下游丢弃显式会话。
+        let explicit =
+            header_id(headers, SESSION_HEADER).or_else(|| conversation_header_id(headers));
+        if let Some(id) = explicit {
             let key = explicit_key(GEMINI_EXPLICIT_DOMAIN, token_id, &id);
             return Self::explicit(id, Some(agy_agent_key(key, headers)));
         }
@@ -212,6 +219,15 @@ fn header_id(headers: &HeaderMap, name: &str) -> Option<String> {
     let mut values = headers.get_all(name).iter();
     let id = values.next()?.to_str().ok()?;
     (values.next().is_none() && valid_id(id)).then(|| id.to_owned())
+}
+
+/// 按优先级查找 AGY 兼容的客户端显式对话头，继续沿用单值与合法性校验。
+/// @param headers 入站原始请求头。
+/// @return 首个合法的显式对话 ID；均缺失或非法时返回 None。
+fn conversation_header_id(headers: &HeaderMap) -> Option<String> {
+    CONVERSATION_HEADERS
+        .iter()
+        .find_map(|name| header_id(headers, name))
 }
 
 fn first_user_content<'a>(
@@ -498,5 +514,230 @@ mod tests {
                 .derived()
                 .is_some()
         );
+    }
+
+    /// 核对 AGY 入口识别对话头、保持优先级且不影响 Claude 路径。@return 无。
+    #[test]
+    fn agy_conversation_headers_are_recognized_and_prioritized() {
+        let astrbot_uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let conv_id = "conv-generic-01";
+        let messages_body = json!({
+            "model": "gemini-4-neon-xhigh",
+            "messages": [{"role": "user", "content": "合成请求"}]
+        });
+        let gemini_body = json!({"contents": [{"parts": [{"text": "合成请求"}]}]});
+
+        for (header_name, id) in [
+            ("x-conversation-id", conv_id),
+            ("X-Astrbot-Conversation-Id", astrbot_uuid),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header_name, id.parse().unwrap());
+
+            let mut ref_headers = HeaderMap::new();
+            ref_headers.insert(SESSION_HEADER, id.parse().unwrap());
+            let ref_session = RequestSession::gemini(1, &ref_headers, "gemini", &gemini_body);
+
+            let agy_msg = RequestSession::agy_messages(1, &headers, &messages_body);
+            assert_eq!(agy_msg.original(), Some(id));
+            assert!(agy_msg.derived().is_none());
+            assert_eq!(agy_msg.key().map(str::len), Some(64));
+            assert_eq!(agy_msg.key(), ref_session.key());
+            assert_eq!(agy_msg.agy_base_scope(1).as_deref(), agy_msg.key());
+            assert_ne!(
+                RequestSession::agy_messages(2, &headers, &messages_body).key(),
+                agy_msg.key()
+            );
+
+            let gem = RequestSession::gemini(1, &headers, "gemini", &gemini_body);
+            assert_eq!(gem.original(), Some(id));
+            assert!(gem.derived().is_none());
+            assert_eq!(gem.key(), ref_session.key());
+            assert_eq!(gem.agy_base_scope(1).as_deref(), gem.key());
+            assert_ne!(
+                RequestSession::gemini(2, &headers, "gemini", &gemini_body).key(),
+                gem.key()
+            );
+
+            // CC 路径不得识别 AGY 对话头，保持原有内容派生回退行为。
+            let claude = RequestSession::claude(Some(1), &headers, &messages_body);
+            assert!(claude.original().is_none());
+            assert!(claude.derived().is_some());
+            assert_eq!(claude.source_header, None);
+        }
+
+        // agy_messages 优先级：metadata.user_id > x-claude-code-session-id > x-session-id > x-conversation-id > x-astrbot-conversation-id
+        let mut headers = HeaderMap::new();
+        headers.insert("x-claude-code-session-id", "claude-hdr".parse().unwrap());
+        headers.insert(SESSION_HEADER, "session-hdr".parse().unwrap());
+        headers.insert("x-conversation-id", conv_id.parse().unwrap());
+        headers.insert("x-astrbot-conversation-id", astrbot_uuid.parse().unwrap());
+        let body_with_user = json!({
+            "metadata": {"user_id": "fixture_session_body-id"},
+            "model": "gemini-4-neon-xhigh",
+            "messages": [{"role": "user", "content": "合成请求"}]
+        });
+        let picked = RequestSession::agy_messages(1, &headers, &body_with_user);
+        assert_eq!(picked.original(), Some("body-id"));
+        assert!(picked.derived().is_none());
+
+        let picked = RequestSession::agy_messages(1, &headers, &messages_body);
+        assert_eq!(picked.original(), Some("claude-hdr"));
+        assert!(picked.derived().is_none());
+
+        headers.remove("x-claude-code-session-id");
+        let picked = RequestSession::agy_messages(1, &headers, &messages_body);
+        assert_eq!(picked.original(), Some("session-hdr"));
+        assert!(picked.derived().is_none());
+
+        headers.remove(SESSION_HEADER);
+        let picked = RequestSession::agy_messages(1, &headers, &messages_body);
+        assert_eq!(picked.original(), Some(conv_id));
+        assert!(picked.derived().is_none());
+
+        headers.remove("x-conversation-id");
+        let picked = RequestSession::agy_messages(1, &headers, &messages_body);
+        assert_eq!(picked.original(), Some(astrbot_uuid));
+        assert!(picked.derived().is_none());
+
+        // gemini 优先级：x-session-id > x-conversation-id > x-astrbot-conversation-id（忽略 x-claude-code-session-id）
+        let mut gemini_headers = HeaderMap::new();
+        gemini_headers.insert("x-claude-code-session-id", "claude-hdr".parse().unwrap());
+        gemini_headers.insert(SESSION_HEADER, "session-hdr".parse().unwrap());
+        gemini_headers.insert("x-conversation-id", conv_id.parse().unwrap());
+        gemini_headers.insert("x-astrbot-conversation-id", astrbot_uuid.parse().unwrap());
+        let picked = RequestSession::gemini(1, &gemini_headers, "gemini", &gemini_body);
+        assert_eq!(picked.original(), Some("session-hdr"));
+        assert!(picked.derived().is_none());
+
+        gemini_headers.remove(SESSION_HEADER);
+        let picked = RequestSession::gemini(1, &gemini_headers, "gemini", &gemini_body);
+        assert_eq!(picked.original(), Some(conv_id));
+        assert!(picked.derived().is_none());
+
+        gemini_headers.remove("x-conversation-id");
+        let picked = RequestSession::gemini(1, &gemini_headers, "gemini", &gemini_body);
+        assert_eq!(picked.original(), Some(astrbot_uuid));
+        assert!(picked.derived().is_none());
+    }
+
+    /// 核对重复或非法对话头在 AGY 双入口均安全回退到内容派生。@return 无。
+    #[test]
+    fn agy_conversation_headers_fall_back_on_duplicate_or_invalid_values() {
+        let messages_body = json!({
+            "model": "gemini-4-neon-xhigh",
+            "messages": [{"role": "user", "content": "合成请求"}]
+        });
+        let gemini_body = json!({"contents": [{"parts": [{"text": "合成请求"}]}]});
+        let empty = HeaderMap::new();
+        let expected_msg = RequestSession::agy_messages(1, &empty, &messages_body);
+        let expected_gem = RequestSession::gemini(1, &empty, "gemini", &gemini_body);
+        assert!(expected_msg.derived().is_some());
+        assert!(expected_gem.derived().is_some());
+
+        let overlong = "a".repeat(257);
+        for header_name in ["x-conversation-id", "x-astrbot-conversation-id"] {
+            // 重复头回退内容派生
+            let mut duplicate = HeaderMap::new();
+            duplicate.append(header_name, "first-id".parse().unwrap());
+            duplicate.append(header_name, "second-id".parse().unwrap());
+            let msg = RequestSession::agy_messages(1, &duplicate, &messages_body);
+            assert!(msg.original().is_none());
+            assert_eq!(msg.derived(), expected_msg.derived());
+            assert_eq!(msg.key(), expected_msg.key());
+            let gem = RequestSession::gemini(1, &duplicate, "gemini", &gemini_body);
+            assert!(gem.original().is_none());
+            assert_eq!(gem.derived(), expected_gem.derived());
+            assert_eq!(gem.key(), expected_gem.key());
+
+            // 空白、控制字符、超长非法值均回退内容派生
+            for invalid in ["   ", "\tbad-id", overlong.as_str()] {
+                let mut headers = HeaderMap::new();
+                headers.insert(header_name, invalid.parse().unwrap());
+                let msg = RequestSession::agy_messages(1, &headers, &messages_body);
+                assert!(msg.original().is_none());
+                assert_eq!(msg.derived(), expected_msg.derived());
+                assert_eq!(msg.key(), expected_msg.key());
+                let gem = RequestSession::gemini(1, &headers, "gemini", &gemini_body);
+                assert!(gem.original().is_none());
+                assert_eq!(gem.derived(), expected_gem.derived());
+                assert_eq!(gem.key(), expected_gem.key());
+            }
+        }
+
+        // 高优先级对话头重复或非法时，继续尝试下一优先级对话头
+        let astrbot_uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let mut fallback_headers = HeaderMap::new();
+        fallback_headers.append("x-conversation-id", "dup-a".parse().unwrap());
+        fallback_headers.append("x-conversation-id", "dup-b".parse().unwrap());
+        fallback_headers.insert("x-astrbot-conversation-id", astrbot_uuid.parse().unwrap());
+        let msg = RequestSession::agy_messages(1, &fallback_headers, &messages_body);
+        assert_eq!(msg.original(), Some(astrbot_uuid));
+        assert!(msg.derived().is_none());
+        let gem = RequestSession::gemini(1, &fallback_headers, "gemini", &gemini_body);
+        assert_eq!(gem.original(), Some(astrbot_uuid));
+        assert!(gem.derived().is_none());
+    }
+
+    /// 核对对话头配合子代理头时保留原始会话 ID 并隔离执行键。@return 无。
+    #[test]
+    fn agy_conversation_headers_isolate_agent_sessions() {
+        let messages_body = json!({
+            "model": "gemini-4-neon-xhigh",
+            "messages": [{"role": "user", "content": "合成请求"}]
+        });
+        let gemini_body = json!({"contents": [{"parts": [{"text": "合成请求"}]}]});
+
+        for (header_name, id) in [
+            ("x-conversation-id", "conv-agent-root"),
+            (
+                "x-astrbot-conversation-id",
+                "550e8400-e29b-41d4-a716-446655440000",
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header_name, id.parse().unwrap());
+            let main_msg = RequestSession::agy_messages(1, &headers, &messages_body);
+            let main_gem = RequestSession::gemini(1, &headers, "gemini", &gemini_body);
+            assert_eq!(main_msg.original(), Some(id));
+            assert_eq!(main_gem.original(), Some(id));
+            assert!(main_msg.derived().is_none());
+            assert!(main_gem.derived().is_none());
+
+            headers.insert("x-claude-code-agent-id", "child-a".parse().unwrap());
+            let child_a_msg = RequestSession::agy_messages(1, &headers, &messages_body);
+            let child_a_gem = RequestSession::gemini(1, &headers, "gemini", &gemini_body);
+            assert_eq!(child_a_msg.original(), Some(id));
+            assert_eq!(child_a_gem.original(), Some(id));
+            assert!(child_a_msg.derived().is_none());
+            assert!(child_a_gem.derived().is_none());
+            assert_eq!(child_a_msg.key().map(str::len), Some(64));
+            assert_eq!(child_a_gem.key(), child_a_msg.key());
+            assert_ne!(child_a_msg.key(), main_msg.key());
+            assert_ne!(child_a_gem.key(), main_gem.key());
+            assert_eq!(child_a_msg.agy_base_scope(1).as_deref(), main_msg.key());
+            assert_eq!(child_a_gem.agy_base_scope(1).as_deref(), main_gem.key());
+
+            headers.insert("x-claude-code-agent-id", "child-b".parse().unwrap());
+            assert_ne!(
+                RequestSession::agy_messages(1, &headers, &messages_body).key(),
+                child_a_msg.key()
+            );
+            assert_ne!(
+                RequestSession::gemini(1, &headers, "gemini", &gemini_body).key(),
+                child_a_gem.key()
+            );
+
+            // 重复子代理头不生效，回落至主会话执行键
+            headers.append("x-claude-code-agent-id", "ambiguous".parse().unwrap());
+            assert_eq!(
+                RequestSession::agy_messages(1, &headers, &messages_body).key(),
+                main_msg.key()
+            );
+            assert_eq!(
+                RequestSession::gemini(1, &headers, "gemini", &gemini_body).key(),
+                main_gem.key()
+            );
+        }
     }
 }

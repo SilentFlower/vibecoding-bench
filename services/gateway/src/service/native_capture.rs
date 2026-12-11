@@ -393,7 +393,9 @@ pub(crate) fn agy_tui_ingress_header_policy(snapshot: &mut Value, entry_protocol
                 "x-goog-api-key" if entry_protocol == Some("gemini") => {
                     ("context", "网关将该头作为入口鉴权候选")
                 }
-                "x-session-id" => ("context", "网关将该头作为入口会话标识候选"),
+                "x-session-id" | "x-conversation-id" | "x-astrbot-conversation-id" => {
+                    ("context", "网关将该头作为入口会话标识候选")
+                }
                 "x-claude-code-session-id" if entry_protocol == Some("anthropic_messages") => {
                     ("context", "网关将该头作为入口会话标识候选")
                 }
@@ -1599,7 +1601,8 @@ mod tests {
         let snapshot = json!({"stage":"agy_ingress", "ingress":{
             "headers":[["X-Goog-Api-Key","synthetic-value"],["X-Session-Id","session"],
                 ["x-session-id","duplicate"],["X-Claude-Code-Session-Id","other-session"],
-                ["Authorization","[REDACTED]"],["X-Astrbot-Conversation-Id","conversation"]],
+                ["Authorization","[REDACTED]"],["X-Conversation-Id","generic-conversation"],
+                ["X-Astrbot-Conversation-Id","conversation"],["X-Custom-Client-Tag","client-tag"]],
             "body":"{}", "headers_truncated":false},
             "stages":[{"stage":"ingress","status":"complete"}]});
         let actions = |value: &Value| {
@@ -1621,10 +1624,12 @@ mod tests {
         let gemini_actions = actions(&gemini);
         assert_eq!(gemini_actions["x-goog-api-key"], "context");
         assert_eq!(gemini_actions["x-session-id"], "context");
+        assert_eq!(gemini_actions["x-conversation-id"], "context");
+        assert_eq!(gemini_actions["x-astrbot-conversation-id"], "context");
         assert_eq!(gemini_actions["x-claude-code-session-id"], "drop");
-        assert_eq!(gemini_actions["x-astrbot-conversation-id"], "drop");
+        assert_eq!(gemini_actions["x-custom-client-tag"], "drop");
         assert_eq!(gemini_actions["authorization"], "runtime");
-        assert_eq!(gemini["header_policy"]["observed_count"], 5);
+        assert_eq!(gemini["header_policy"]["observed_count"], 7);
         assert!(!gemini["header_policy"].to_string().contains("synthetic-value"));
         assert_eq!(gemini["ingress"], snapshot["ingress"]);
         assert_eq!(gemini["stages"].as_array().unwrap().len(), 2);
@@ -1637,6 +1642,9 @@ mod tests {
         let messages_actions = actions(&messages);
         assert_eq!(messages_actions["x-goog-api-key"], "drop");
         assert_eq!(messages_actions["x-claude-code-session-id"], "context");
+        assert_eq!(messages_actions["x-conversation-id"], "context");
+        assert_eq!(messages_actions["x-astrbot-conversation-id"], "context");
+        assert_eq!(messages_actions["x-custom-client-tag"], "drop");
         assert_eq!(messages["header_policy"]["status"], "truncated");
         assert!(messages["header_policy"].get("observed_count").is_none());
         assert_eq!(messages["stages"][1]["status"], "truncated");
