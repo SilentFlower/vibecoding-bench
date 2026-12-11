@@ -13742,6 +13742,8 @@ async fn drive(
                             ready_ms = report.get("ready_ms").and_then(|v| v.as_u64()),
                             mcp_listed_ms = report.get("mcp_listed_ms").and_then(|v| v.as_u64()),
                             history_seed_ms = report.get("history_seed_ms").and_then(|v| v.as_u64()),
+                            shadow_fork = report.get("shadow_fork").and_then(|v| v.as_str()).unwrap_or(""),
+                            shadow_clone_ms = report.get("shadow_clone_ms").and_then(|v| v.as_u64()),
                             seed_ready_ms = report.get("seed_ready_ms").and_then(|v| v.as_u64()),
                             seed_mcp_listed_ms = report.get("seed_mcp_listed_ms").and_then(|v| v.as_u64()),
                             cli_process_state = report.get("cli_process_state").and_then(|v| v.as_str()).unwrap_or(""),

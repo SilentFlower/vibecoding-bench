@@ -6,13 +6,15 @@ import json
 import logging
 import os
 import re
+import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from collections import OrderedDict, deque
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -272,6 +274,115 @@ def _restore_visible_history(folder, head, expected):
     return [row for segment in reversed(segments) for row in segment]
 
 
+def _visible_model_turn(turn):
+    """剥离模型消息中的思考片段，仅保留与公开检查点可比的可见内容。@param turn 单条模型历史。@return 可见副本。"""
+    if not isinstance(turn, dict) or not isinstance(turn.get('parts'), list):
+        return turn
+    parts = [part for part in turn['parts']
+             if not (isinstance(part, dict) and part.get('thought') is True and set(part) <= {'text', 'thought', 'thoughtSignature'})]
+    return {**turn, 'parts': parts}
+
+
+def _plain_turn_text(turn):
+    """拼合单条历史中的纯文本片段。@param turn 单条历史。@return 纯文本串。"""
+    if not isinstance(turn, dict) or not isinstance(turn.get('parts'), list):
+        return ''
+    texts = [fragment for part in turn['parts'] if isinstance(part, dict)
+             and (fragment := interactive.plain_text(part)) is not None]
+    return interactive.combine_text(texts) if texts else ''
+
+
+def _shadow_history_match(folder, candidate, history, full_key, *, allow_tail):
+    """核对辅助请求历史是否与主会话就绪检查点一致。@param folder 主会话目录。@param candidate 主检查点。
+    @param history 辅助请求前文。@param full_key 前文摘要。@param allow_tail 是否允许尾轮匹配。@return 匹配方式或空。
+    """
+    recorded_key = candidate.get('history_key')
+    if not isinstance(recorded_key, str) or not SESSION_KEY.fullmatch(recorded_key):
+        return None
+    if recorded_key == full_key:
+        return 'exact'
+    if not allow_tail or not history:
+        return None
+    head = candidate.get('visible_history')
+    if (not isinstance(head, dict) or head.get('key') != recorded_key
+            or not isinstance(head.get('digest'), str) or not SESSION_KEY.fullmatch(head['digest'])
+            or type(head.get('bytes')) is not int or head['bytes'] <= 0):
+        return None
+    try:
+        entry = read_private(folder / 'visible-history' / head['digest'], expected_bytes=head['bytes'])
+        if _encoded_digest(tui_history.json_parts(entry))[0] != head['digest']:
+            return None
+        rows = entry.get('rows')
+        if not isinstance(rows, list) or not rows:
+            return None
+        if len(history) >= len(rows) and _history_key(history[-len(rows):]) == _history_key(rows):
+            return 'tail'
+        last_model = rows[-1]
+        if not isinstance(last_model, dict) or last_model.get('role') != 'model':
+            return None
+        visible_last = _visible_model_turn(history[-1])
+        if _history_key([visible_last]) != _history_key([last_model]):
+            return None
+        if len(_plain_turn_text(last_model).strip()) >= 16:
+            return 'tail'
+        if len(rows) >= 2 and len(history) >= 2 and _history_key([history[-2]]) == _history_key([rows[-2]]):
+            return 'tail'
+    except (OSError, TypeError, KeyError, ValueError, InputError):
+        return None
+    return None
+
+
+def _clear_directory(folder):
+    """清空影子工作区内的临时文件，保留固定外层目录。@param folder 影子目录。@return 无。"""
+    try:
+        if folder.is_symlink() or not folder.is_dir() or folder.resolve() != folder:
+            return
+        for entry in folder.iterdir():
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _clone_shadow_checkpoint(shadow):
+    """以只读 WAL 安全备份将主会话 SQLite 库克隆到固定影子目录，并核对末步未漂移。
+    @param shadow 已校验的影子目标描述。@return (影子目录, 失败原因)。
+    """
+    shadow_dir = None
+    try:
+        shadow_dir = private_dir(shadow['folder'] / 'shadow')
+        if shadow_dir.is_symlink() or shadow_dir.resolve() != shadow_dir:
+            return None, 'clone_error'
+        _clear_directory(shadow_dir)
+        source_db = shadow['source_db']
+        if source_db.is_symlink() or not source_db.is_file() or source_db.resolve() != source_db:
+            return None, 'clone_error'
+        home = private_dir(shadow_dir / 'home')
+        conv_dir = private_dir(private_dir(private_dir(home / '.gemini') / 'antigravity-cli') / 'conversations')
+        session_id = shadow['session']
+        dst_db = conv_dir / (session_id + '.db')
+        with closing(sqlite3.connect(source_db.as_uri() + '?mode=ro', uri=True, timeout=0)) as src:
+            with closing(sqlite3.connect(dst_db)) as dst:
+                src.backup(dst)
+                latest = dst.execute(
+                    'SELECT idx, step_type, status FROM steps '
+                    'WHERE EXISTS (SELECT 1 FROM trajectory_meta WHERE cascade_id=?) '
+                    'ORDER BY idx DESC LIMIT 1',
+                    (session_id,),
+                ).fetchone()
+        if latest != (shadow['step'], 15, 3):
+            _clear_directory(shadow_dir)
+            return None, 'db_changed'
+        os.chmod(dst_db, 0o600)
+        return shadow_dir, None
+    except (OSError, ValueError, sqlite3.Error):
+        if shadow_dir is not None:
+            _clear_directory(shadow_dir)
+        return None, 'clone_error'
+
+
 def _guard_prompt_receipts(folder, keys):
     for name, code in (('cancelled', 'agy_tui_turn_cancelled'), ('unresolved', 'agy_tui_session_uncertain')):
         for key in keys:
@@ -396,6 +507,7 @@ class TuiSupervisor:
         self.receipts = OrderedDict()
         self.controls = {}
         self.attached = set()
+        self.shadow_attached = set()
         self.idle = OrderedDict()
         self.running = 0
         self.reaping = []
@@ -603,6 +715,14 @@ class TuiSupervisor:
         auxiliary = _messages_auxiliary(value, prompt, unbound=scope is None)
         value['allow_empty_suggestion'] = auxiliary == 'suggestion'
         checkpoint_scope = None if auxiliary else scope
+        shadow_full_key = None
+        if (auxiliary in ('away_summary', 'suggestion') and scope and history and value['messages_history']
+                and original is None and not value['current_images']
+                and not (history_fork or followup or cold_receipt or verified_history)):
+            try:
+                shadow_full_key = _history_key(history)
+            except InputError:
+                shadow_full_key = None
         side_candidate = bool(checkpoint_scope and value['messages_history'] and not history and not value['tool_definitions']
                               and not followup and not cold_receipt and original is None)
         if history_fork and (original is not None or not history):
@@ -656,18 +776,26 @@ class TuiSupervisor:
                     raise InputError('agy_tui_session_busy', diagnostic_code='agy_tui_distinct_text_history')
                 else:
                     raise InputError('agy_tui_session_busy')
-            try:
-                chosen = self._choose(checkpoint_scope, value, history, verified_history=verified_history,
-                                      side_candidate=side_candidate)
-            except InputError as error:
-                if error.diagnostic_code != 'agy_tui_new_dialogue_model' or checkpoint_scope != scope:
-                    raise
-                # 已收口的主工作区与新模型各有档案。相同模型的无历史新轮共用这一工作区。
-                checkpoint_scope = _digest([scope, 'model', value['model']])
-                if checkpoint_scope in self.attached:
-                    raise InputError('agy_tui_session_busy') from None
-                value['history_origin'] = scope
-                chosen = self._choose(checkpoint_scope, value, history, side_candidate=side_candidate)
+            shadow_fork = None
+            shadow_scope = None
+            if shadow_full_key is not None:
+                selected_shadow = self._select_shadow_fork(scope, value, history, auxiliary, shadow_full_key)
+                if selected_shadow is not None:
+                    shadow_fork, chosen = selected_shadow
+                    shadow_scope = shadow_fork['scope']
+            if shadow_fork is None:
+                try:
+                    chosen = self._choose(checkpoint_scope, value, history, verified_history=verified_history,
+                                          side_candidate=side_candidate)
+                except InputError as error:
+                    if error.diagnostic_code != 'agy_tui_new_dialogue_model' or checkpoint_scope != scope:
+                        raise
+                    # 已收口的主工作区与新模型各有档案。相同模型的无历史新轮共用这一工作区。
+                    checkpoint_scope = _digest([scope, 'model', value['model']])
+                    if checkpoint_scope in self.attached:
+                        raise InputError('agy_tui_session_busy') from None
+                    value['history_origin'] = scope
+                    chosen = self._choose(checkpoint_scope, value, history, side_candidate=side_candidate)
             previous = chosen[0] or {}
             uncertain_attempt = previous.pop('uncertain_attempt', None)
             cold_followup = verified_history and (chosen[0] is None or uncertain_attempt is not None)
@@ -717,7 +845,7 @@ class TuiSupervisor:
                 value['tool_definitions'] = parked['tool_definitions']
             inherit_mcp = previous.get('inherit_mcp')
             value['mcp_upgrade'] = False
-            if previous.get('phase') == 'ready' and chosen[4] is None and value['tool_definitions']:
+            if shadow_fork is None and previous.get('phase') == 'ready' and chosen[4] is None and value['tool_definitions']:
                 if type(inherit_mcp) is not bool:
                     folder = self.sessions / checkpoint_scope
                     workspace = previous.get('workspace')
@@ -728,9 +856,10 @@ class TuiSupervisor:
                 value['mcp_upgrade'] = inherit_mcp is False
             value['previous_inherit_mcp'] = inherit_mcp
             # 能力升级会创建新的原生 Agent。本轮使用已核对的当前设置，旧 Agent 摘要只约束恢复。
-            pinned_prompt = (not parked_side_query and not cold_followup and not value['mcp_upgrade']
-                             and (previous.get('phase') == 'ready' or 'stop_history_key' in previous or parked))
-            prompt_changed = pinned_prompt and self._project_pinned_system(value, previous)
+            pinned_prompt = (shadow_fork is not None
+                             or (not parked_side_query and not cold_followup and not value['mcp_upgrade']
+                                 and (previous.get('phase') == 'ready' or 'stop_history_key' in previous or parked)))
+            prompt_changed = False if shadow_fork is not None else (pinned_prompt and self._project_pinned_system(value, previous))
             if parked_side_query or side_candidate and prompt_changed:
                 # 停放回执和已冻结的系统提示继续归主会话，侧路使用当前内核与自己的提示。
                 _guard_side_query_receipts(self.sessions / checkpoint_scope, value)
@@ -755,44 +884,50 @@ class TuiSupervisor:
             # 固定版恢复会话时使用档案中的原 Agent 正文，须在投递前核对实际能用的指令。
             if pinned_prompt and prompt_changed:
                 raise InputError('agy_tui_system_prompt_session_changed')
-            importing = value['mcp_upgrade'] or bool(history) and previous.get('phase') != 'ready'
+            importing = shadow_fork is None and (value['mcp_upgrade'] or bool(history) and previous.get('phase') != 'ready')
             if importing and not value['mcp_upgrade'] and not getattr(chosen[3], 'CLIENT_HISTORY', False):
                 raise InputError('agy_tui_external_history_unsupported')
             value['history_reminder'] = ''
-            applied_reminder = None if importing else previous.get('reminder_sha256')
-            if value['reminder'] is not None:
-                inject = True
-                if importing:
-                    # 短提醒随当前输入提交，避免埋在待压缩的长历史开头。
-                    if (value['system_prompt_policy'].get('user_reminder_index') is not None
-                            and reminder_index != len(body['contents']) - 1):
-                        hint = f'历史第 {reminder_index + 1} 轮的用户提醒\n' + value['reminder']
-                        value['history_reminder'], _ = interactive.text_turn({'contents': [{'parts': [{'text': hint}]}]})
-                elif value['reminder_sha256'] != applied_reminder:
-                    if applied_reminder or reminder_index != len(body['contents']) - 1:
-                        raise InputError('agy_tui_system_reminder_history_mismatch')
-                else:
-                    compacted = previous.get('checkpoint_step')
-                    last_reminder = previous.get('reminder_step')
-                    inject = type(compacted) is int and (type(last_reminder) is not int or compacted > last_reminder)
-                if inject:
-                    if not value['history_reminder']:
-                        prompt, _ = interactive.text_turn({'contents': [{'role': 'user', 'parts': [
-                            {'text': prompt + '\n\n' + value['reminder']}]}]}, contents_offset=len(body['contents']) - 1)
-                    value['reminder_injected'] = True
-                    applied_reminder = value['reminder_sha256']
-            value['applied_reminder'] = applied_reminder
-            lazy_hint_step = previous.get('lazy_hint_step')
-            checkpoint_step = previous.get('checkpoint_step')
-            if (not value['agent_system'].strip() and value['tool_definitions']
-                    and (importing or type(lazy_hint_step) is not int
-                         or type(checkpoint_step) is int and checkpoint_step > lazy_hint_step)
-                    and tui_caller_tools.has_lazy_tools(value['tool_definitions'])):
-                # 空 Agent 正文保留原厂系统词，按需加载指引随当前用户轮提交。
-                hint = f'<system-reminder>\n{interactive.LAZY_TOOL_HINT.strip()}\n</system-reminder>'
-                prompt, _ = interactive.text_turn({'contents': [{'role': 'user', 'parts': [
-                    {'text': prompt + '\n\n' + hint}]}]}, contents_offset=len(body['contents']) - 1)
-                value['lazy_hint_injected'] = True
+            if shadow_fork is not None:
+                # 影子克隆已复用主检查点上下文与提醒，保持离席摘要/建议提示词纯净；若克隆阶段回退冷灌再按冷路径补注。
+                shadow_fork['raw_prompt'] = prompt
+                value['applied_reminder'] = previous.get('reminder_sha256')
+                value['shadow_fork'] = shadow_fork
+            else:
+                applied_reminder = None if importing else previous.get('reminder_sha256')
+                if value['reminder'] is not None:
+                    inject = True
+                    if importing:
+                        # 短提醒随当前输入提交，避免埋在待压缩的长历史开头。
+                        if (value['system_prompt_policy'].get('user_reminder_index') is not None
+                                and reminder_index != len(body['contents']) - 1):
+                            hint = f'历史第 {reminder_index + 1} 轮的用户提醒\n' + value['reminder']
+                            value['history_reminder'], _ = interactive.text_turn({'contents': [{'parts': [{'text': hint}]}]})
+                    elif value['reminder_sha256'] != applied_reminder:
+                        if applied_reminder or reminder_index != len(body['contents']) - 1:
+                            raise InputError('agy_tui_system_reminder_history_mismatch')
+                    else:
+                        compacted = previous.get('checkpoint_step')
+                        last_reminder = previous.get('reminder_step')
+                        inject = type(compacted) is int and (type(last_reminder) is not int or compacted > last_reminder)
+                    if inject:
+                        if not value['history_reminder']:
+                            prompt, _ = interactive.text_turn({'contents': [{'role': 'user', 'parts': [
+                                {'text': prompt + '\n\n' + value['reminder']}]}]}, contents_offset=len(body['contents']) - 1)
+                        value['reminder_injected'] = True
+                        applied_reminder = value['reminder_sha256']
+                value['applied_reminder'] = applied_reminder
+                lazy_hint_step = previous.get('lazy_hint_step')
+                checkpoint_step = previous.get('checkpoint_step')
+                if (not value['agent_system'].strip() and value['tool_definitions']
+                        and (importing or type(lazy_hint_step) is not int
+                             or type(checkpoint_step) is int and checkpoint_step > lazy_hint_step)
+                        and tui_caller_tools.has_lazy_tools(value['tool_definitions'])):
+                    # 空 Agent 正文保留原厂系统词，按需加载指引随当前用户轮提交。
+                    hint = f'<system-reminder>\n{interactive.LAZY_TOOL_HINT.strip()}\n</system-reminder>'
+                    prompt, _ = interactive.text_turn({'contents': [{'role': 'user', 'parts': [
+                        {'text': prompt + '\n\n' + hint}]}]}, contents_offset=len(body['contents']) - 1)
+                    value['lazy_hint_injected'] = True
             if cold_followup:
                 previous.update(agent_system_sha256=value['agent_system_sha256'],
                                 effective_progress_prompt=value['effective_progress_prompt'],
@@ -812,6 +947,8 @@ class TuiSupervisor:
             self.jobs[request_id] = job
             if checkpoint_scope:
                 self.attached.add(checkpoint_scope)
+            if shadow_scope:
+                self.shadow_attached.add(shadow_scope)
             try:
                 value['prior_history'] = history
                 threading.Thread(target=self._execute, args=(value, prompt, until, checkpoint_scope, job.cancelled, chosen),
@@ -819,6 +956,8 @@ class TuiSupervisor:
             except RuntimeError:
                 self.jobs.pop(request_id)
                 self.attached.discard(checkpoint_scope)
+                if shadow_scope:
+                    self.shadow_attached.discard(shadow_scope)
                 raise InputError('agy_tui_start_failed') from None
 
     def search(self, raw):
@@ -940,6 +1079,169 @@ class TuiSupervisor:
         if origin:
             routes = private_dir(self.sessions / origin / 'history-workspaces')
             atomic_json(routes / (key + '.json'), {'scope': scope})
+
+    def _shadow_candidates(self, scope, value, history):
+        """按优先级列出同公开会话的潜在主工作区作用域（含精确匹配、主作用域、模型作用域及最近分叉路由）。"""
+        candidates = []
+        seen = set()
+
+        def add(target):
+            if isinstance(target, str) and SESSION_KEY.fullmatch(target) and target not in seen:
+                seen.add(target)
+                candidates.append(target)
+
+        try:
+            add(self._history_workspace(scope, history))
+        except InputError:
+            pass
+        add(scope)
+        add(_digest([scope, 'model', value['model']]))
+        routes = self.sessions / scope / 'history-workspaces'
+        if routes.is_dir() and not routes.is_symlink():
+            try:
+                files = [entry for entry in routes.iterdir() if entry.suffix == '.json' and not entry.is_symlink() and entry.is_file()]
+                files.sort(key=lambda entry: entry.stat().st_mtime_ns, reverse=True)
+            except OSError:
+                files = []
+            for entry in files[:16]:
+                if len(candidates) >= 11:
+                    break
+                try:
+                    data = read_private(entry)
+                    add(data.get('scope'))
+                except (OSError, ValueError, TypeError, AttributeError):
+                    continue
+        return candidates
+
+    def _select_shadow_fork(self, scope, value, history, auxiliary, full_key):
+        """在持有条件锁时只读寻找与辅助请求对齐且空闲的主会话就绪检查点。@return (shadow_info, chosen) 或 None。"""
+        shadow_attached = self.__dict__.setdefault('shadow_attached', set())
+        allow_tail = auxiliary == 'away_summary'
+        for candidate_scope in self._shadow_candidates(scope, value, history):
+            if candidate_scope in self.attached or candidate_scope in shadow_attached:
+                continue
+            candidate_folder = self.sessions / candidate_scope
+            try:
+                candidate = read_private(candidate_folder / 'session.json')
+            except (FileNotFoundError, OSError, ValueError):
+                continue
+            if (not isinstance(candidate, dict) or candidate.get('phase') != 'ready'
+                    or candidate.get('model') != value['model']
+                    or candidate.keys() & {'parked_tool', 'timed_out_input', 'stop_history_key', 'uncertain_attempt'}
+                    or candidate.get('client_history')):
+                continue
+            session_id = candidate.get('session')
+            step = candidate.get('step')
+            workspace = candidate.get('workspace')
+            try:
+                if not isinstance(session_id, str) or str(UUID(session_id)) != session_id:
+                    continue
+            except ValueError:
+                continue
+            if type(step) is not int or step < 0:
+                continue
+            if workspace is not None and (not isinstance(workspace, str) or not WORKSPACE_KEY.fullmatch(workspace)):
+                continue
+            source_root = (candidate_folder / 'workspaces' / workspace) if workspace else candidate_folder
+            source_db = source_root / 'home' / '.gemini/antigravity-cli/conversations' / (session_id + '.db')
+            try:
+                if source_db.is_symlink() or not source_db.is_file() or source_db.resolve() != source_db:
+                    continue
+            except OSError:
+                continue
+            candidate_kernel = candidate.get('kernel', BUILTIN)
+            try:
+                if candidate_kernel == BUILTIN:
+                    rev, module = self.revision, interactive
+                else:
+                    if not self.catalog:
+                        continue
+                    rev, module = candidate_kernel, self.catalog.load(candidate_kernel)
+            except (OSError, ValueError, TypeError, AttributeError):
+                continue
+            if not hasattr(module, 'Conversation'):
+                continue
+            inherit_mcp = candidate.get('inherit_mcp')
+            if type(inherit_mcp) is not bool:
+                inherit_mcp = tui_caller_tools.session_mcp_capability(
+                    source_root / 'home', session_id, step, interactive.AGENT_NAME)
+            if value['tool_definitions'] and inherit_mcp is False:
+                continue
+            if type(inherit_mcp) is bool and bool(value['tool_definitions']) != inherit_mcp:
+                continue
+            match_kind = _shadow_history_match(candidate_folder, candidate, history, full_key, allow_tail=allow_tail)
+            if match_kind is None:
+                continue
+            try:
+                prompt_changed = self._project_pinned_system(value, candidate)
+            except InputError:
+                continue
+            if prompt_changed:
+                continue
+            if value['reminder'] is not None and value['reminder_sha256'] != candidate.get('reminder_sha256'):
+                continue
+            if (value['policy_report'] is not None or value.get('disable_safety_filtering')) and not getattr(
+                    module, 'SYSTEM_PROMPT_POLICY', False):
+                continue
+            if value['tool_definitions'] and not callable(getattr(module, 'tool_definitions', None)):
+                continue
+            # 影子检查点刻意不携带 workspace，使 _turn 直接运行在固定路径 <candidate_scope>/shadow 下。
+            shadow_checkpoint = {'phase': 'ready', 'session': session_id, 'step': step}
+            if type(inherit_mcp) is bool:
+                shadow_checkpoint['inherit_mcp'] = inherit_mcp
+            if candidate.get('reminder_sha256') is not None:
+                shadow_checkpoint['reminder_sha256'] = candidate['reminder_sha256']
+            shadow_info = {
+                'scope': candidate_scope,
+                'folder': candidate_folder,
+                'source_db': source_db,
+                'session': session_id,
+                'step': step,
+                'match': match_kind,
+            }
+            return shadow_info, (shadow_checkpoint, candidate_kernel, rev, module, None)
+        return None
+
+    def _prepare_cold_auxiliary(self, value, prompt, history):
+        """影子克隆遇并发写入或读盘异常时，按原辅助冷灌路径重算系统提示与输入。"""
+        progress = value['system_prompt_policy'].get('progress_prompt')
+        subagent = value['system_prompt_policy'].get('subagent_prompt')
+        progress = 'off' if progress is not None else None
+        subagent = 'off' if subagent is not None else None
+        self._project_system(value, progress, subagent)
+        with self.condition:
+            chosen = self._choose(None, value, history)
+        if (value['policy_report'] is not None or value.get('disable_safety_filtering')) and not getattr(
+                chosen[3], 'SYSTEM_PROMPT_POLICY', False):
+            raise InputError('agy_tui_system_prompt_unsupported')
+        if history and not getattr(chosen[3], 'CLIENT_HISTORY', False):
+            raise InputError('agy_tui_external_history_unsupported')
+        if value['tool_definitions'] and not callable(getattr(chosen[3], 'tool_definitions', None)):
+            raise InputError('agy_tui_caller_tools_unsupported:/body/tools')
+        value['previous_inherit_mcp'] = None
+        value['history_reminder'] = ''
+        value['applied_reminder'] = None
+        value.pop('reminder_injected', None)
+        value.pop('lazy_hint_injected', None)
+        body = value['body']
+        reminder_index = value['reminder_index']
+        if value['reminder'] is not None:
+            if (value['system_prompt_policy'].get('user_reminder_index') is not None
+                    and reminder_index != len(body['contents']) - 1):
+                hint = f'历史第 {reminder_index + 1} 轮的用户提醒\n' + value['reminder']
+                value['history_reminder'], _ = interactive.text_turn({'contents': [{'parts': [{'text': hint}]}]})
+            else:
+                prompt, _ = interactive.text_turn({'contents': [{'role': 'user', 'parts': [
+                    {'text': prompt + '\n\n' + value['reminder']}]}]}, contents_offset=len(body['contents']) - 1)
+            value['reminder_injected'] = True
+            value['applied_reminder'] = value['reminder_sha256']
+        if (not value['agent_system'].strip() and value['tool_definitions']
+                and tui_caller_tools.has_lazy_tools(value['tool_definitions'])):
+            hint = f'<system-reminder>\n{interactive.LAZY_TOOL_HINT.strip()}\n</system-reminder>'
+            prompt, _ = interactive.text_turn({'contents': [{'role': 'user', 'parts': [
+                {'text': prompt + '\n\n' + hint}]}]}, contents_offset=len(body['contents']) - 1)
+            value['lazy_hint_injected'] = True
+        return chosen, prompt
 
     def _project_system(self, value, progress, subagent):
         """生成本次原生提示。@param value 已验证的提交。@param progress 冻结的进度位置。
@@ -1290,7 +1592,7 @@ class TuiSupervisor:
         state = folder / 'session.json'
         legacy_history = value.get('client_history') is not None or bool(ready and ready.get('client_history'))
         imported = native_history is not None or legacy_history
-        keep_actor = (scoped or imported or bool(value['tool_definitions']) or has_images) and hasattr(module, 'Conversation')
+        keep_actor = (scoped or imported or bool(ready) or bool(value['tool_definitions']) or has_images) and hasattr(module, 'Conversation')
         tracks_submission = keep_actor and getattr(module, 'TRACKS_SUBMISSION', False) is True
         may_have_submitted = not tracks_submission
         restore = ready or previous or {
@@ -1728,6 +2030,9 @@ class TuiSupervisor:
         retiring_diagnostic = None
         parked_proof = None
         mcp_upgrade = value.get('mcp_upgrade', False)
+        shadow = value.pop('shadow_fork', None)
+        shadow_scope = shadow['scope'] if shadow else None
+        shadow_dir = None
 
         def accept_policy(*, continuation=False):
             applied = {}
@@ -1911,6 +2216,29 @@ class TuiSupervisor:
         try:
             history = value.pop('prior_history')
             stopped = chosen[0] or {}
+            if shadow is not None:
+                shadow_dir, fallback_reason = _clone_shadow_checkpoint(shadow)
+                if shadow_dir is not None:
+                    if diagnostic is not None:
+                        diagnostic.facts['shadow_fork'] = shadow['match']
+                        diagnostic.observe('shadow_clone_ms')
+                else:
+                    if diagnostic is not None:
+                        diagnostic.facts['shadow_fork_fallback'] = fallback_reason
+                    try:
+                        chosen, prompt = self._prepare_cold_auxiliary(value, shadow['raw_prompt'], history)
+                    except InputError as error:
+                        local_rejection = error
+                        return
+                    revision = chosen[2]
+                    with self.condition:
+                        original.revision = revision
+                    stopped = {}
+                    if not getattr(chosen[3], 'ATTEMPT_DIAGNOSTICS', False):
+                        diagnostic = None
+                    elif diagnostic is None:
+                        diagnostic = interactive.AttemptDiagnostics()
+                        diagnostic.facts['shadow_fork_fallback'] = fallback_reason
             if 'timed_out_input' in stopped:
                 try:
                     history = _text_timeout_history(self.sessions / scope, stopped, history, value)
@@ -1937,7 +2265,7 @@ class TuiSupervisor:
                 except InputError as error:
                     local_rejection = error
                     return
-            if history:
+            if history and shadow_dir is None:
                 # 同一作用域已占位，扫描旧档案时仍允许其他会话处理取消和新轮。
                 try:
                     previous_key = (chosen[0] or {}).get('history_key')
@@ -2021,6 +2349,17 @@ class TuiSupervisor:
                     answer, actor, interruption = self._turn(private_dir(self.sessions / scope), True, image, value, prompt,
                         until, cancelled, chosen, actor, project, project_tool, follow, delivered, retire, projected, accept_policy,
                         progress, diagnostic)
+                elif shadow_dir is not None:
+                    try:
+                        answer, actor, interruption = self._turn(shadow_dir, False, image, value, prompt,
+                            until, cancelled, chosen, None, project, project_tool, follow, delivered, retire, projected,
+                            accept_policy, progress, diagnostic)
+                    finally:
+                        # 先关闭影子进程释放句柄，再清空影子目录，防止凭据或库副本滞留。
+                        if actor:
+                            actor.close()
+                            actor = None
+                        _clear_directory(shadow_dir)
                 else:
                     with tempfile.TemporaryDirectory(prefix='agy-tui-', dir=self.root) as directory:
                         answer, actor, interruption = self._turn(Path(directory), False, image, value, prompt,
@@ -2066,6 +2405,9 @@ class TuiSupervisor:
                     failure_event['upstream_error'] = upstream
         finally:
             try:
+                if shadow_dir is not None and actor is None:
+                    # 在释放 shadow_attached 之前于锁外清空影子目录，避免锁内磁盘 I/O。
+                    _clear_directory(shadow_dir)
                 with self.condition:
                     if actor:
                         if (scope and (status == 'completed' or interruption) and not self.closed
@@ -2084,6 +2426,8 @@ class TuiSupervisor:
                         self.jobs.pop(abandoned, None)
                         self.finished.append(abandoned)
                     self.attached.discard(scope)
+                    if shadow_scope:
+                        self.shadow_attached.discard(shadow_scope)
                     self.jobs.pop(request_id)
                     self.finished.append(request_id)
                     self.condition.notify_all()

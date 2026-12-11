@@ -496,6 +496,15 @@ pub struct AgyTuiDiagnostic {
     pub seed_mcp_listed_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images_attached_ms: Option<u64>,
+    /// 离席摘要/建议辅助轮命中主会话只读影子克隆时的对齐模式（`exact` 或 `tail`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_fork: Option<String>,
+    /// 主会话 SQLite 检查点只读备份到影子目录完成的毫秒数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_clone_ms: Option<u64>,
+    /// 影子克隆遇并发写入或读盘异常回退冷灌时的受控原因（`db_changed` 或 `clone_error`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_fork_fallback: Option<String>,
 }
 
 /// 跨平台入口、执行身份及源事实；不保存正文、凭据或任意原生事件。

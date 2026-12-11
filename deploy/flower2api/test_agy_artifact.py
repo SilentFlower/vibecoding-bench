@@ -5914,6 +5914,344 @@ with TemporaryDirectory() as tmp:
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
                        check=True)
 
+    def test_tui_shadow_fork_away_summary_and_fallbacks(self) -> None:
+        """核对 away_summary 只读影子克隆（exact/tail/分叉工作区/WAL/固定路径复用）及并发/漂移无感回退。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        orchestrator = artifact.REPO / 'services/orchestrator'
+        program = r"""
+from contextlib import closing
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+from threading import Event
+import time
+from types import SimpleNamespace
+from unittest.mock import patch
+from uuid import UUID, uuid4
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive, system_prompt, tui_supervisor
+from agy_runtime.storage import private_dir
+from runtime_files import atomic_json
+
+system_prompt.RULE_FILE = Path(sys.argv[2]) / 'agy_runtime/resources/system-prompt-homoglyph-v1.json'
+
+
+def create_native_db(db_path: Path, session_id: str, step: int, *, wal: bool = False):
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(db_path)
+    if wal:
+        db.execute('PRAGMA journal_mode=WAL')
+    db.executescript(
+        'CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, '
+        'step_format INTEGER, metadata BLOB, step_payload BLOB); '
+        'CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT);'
+    )
+    db.execute('INSERT INTO trajectory_meta VALUES (?, ?)', (session_id, str(uuid4())))
+    db.execute('INSERT INTO steps VALUES (?, 15, 3, 0, NULL, NULL)', (step,))
+    db.commit()
+    return db
+
+
+def make_submission(req_id: str, session_key: str, contents: list, tools: list, *,
+                    model: str = 'gemini-3-flash', progress_prompt: str = 'off'):
+    expires_at = int((time.time() + 600) * 1000)
+    return {
+        'schema_version': 1,
+        'type': 'submit',
+        'request_id': req_id,
+        'api_token_id': 7,
+        'account_id': 27,
+        'environment_id': 'env-27',
+        'environment_generation': 1,
+        'credential_snapshot': {
+            'account_id': 27,
+            'credential_generation': 1,
+            'access_token': 'at-shadow',
+            'expires_at': expires_at,
+            'email': 'acct27@example.invalid',
+        },
+        'model': model,
+        'native_model': 'MODEL_GEMINI_3_FLASH',
+        'deadline_unix_ms': int((time.time() + 60) * 1000),
+        'capture_enabled': False,
+        'client_session': session_key,
+        'messages_history': True,
+        'tui_projection': False,
+        'system_prompt_policy': {
+            'schema_version': 1,
+            'enabled': False,
+            'rule_version': 'new-api-homoglyph-v1',
+            'progress_prompt': progress_prompt,
+            'subagent_prompt': 'off',
+        },
+        'body': {
+            'systemInstruction': {'parts': [{'text': '主会话固定系统词'}]},
+            'contents': contents,
+            **({'tools': [{'functionDeclarations': tools}]} if tools else {}),
+        },
+    }
+
+
+def wait_finalized(events: list, req_id: str, timeout: float = 5.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        for item in events:
+            if item['type'] == 'job_finalized' and item['request_id'] == req_id:
+                return item
+        time.sleep(0.01)
+    raise AssertionError(f'等待 {req_id} job_finalized 超时: {events}')
+
+
+with tempfile.TemporaryDirectory() as root_dir:
+    root = Path(root_dir)
+    owner = tui_supervisor.TuiSupervisor.__new__(tui_supervisor.TuiSupervisor)
+    owner.config = {'account_id': 27, 'environment_id': 'env-27', 'environment_generation': 1,
+                    'max_workers': 2, 'proxy_url': None}
+    owner.root = private_dir(root / 'work')
+    owner.sessions = private_dir(root / 'sessions')
+    owner.catalog = None
+    owner.condition = tui_supervisor.threading.Condition()
+    owner.diagnostic_lock = tui_supervisor.threading.Lock()
+    owner.jobs = {}
+    owner.finished = tui_supervisor.deque(maxlen=64)
+    owner.receipts = tui_supervisor.OrderedDict()
+    owner.controls = {}
+    owner.attached = set()
+    owner.shadow_attached = set()
+    owner.idle = tui_supervisor.OrderedDict()
+    owner.running = 0
+    owner.reaping = []
+    owner.closed = False
+    owner.revision = 'e' * 64
+    owner.relay = None
+    owner.refresh_snapshot = None
+    owner.credential_generation = 0
+    owner.credential_identity = None
+    owner.pool = SimpleNamespace(acquire=lambda: os.dup(0))
+    events = []
+    owner.emit = lambda kind, req_id=None, **fields: events.append({'type': kind, 'request_id': req_id, **fields})
+
+    calls_seen = []
+    tools = [{'name': 'Bash', 'description': '执行命令', 'parameters': {'type': 'object'}}]
+
+    class StubConversation:
+        compact = ''
+        def __init__(self, image, folder, snapshot, proxy, model, previous, **kwargs):
+            self.folder = Path(folder)
+            self.home = self.folder / 'home'
+            self.previous = previous
+            self.kwargs = kwargs
+            self.closed = False
+            self.inherit_mcp = previous.get('inherit_mcp') if previous else bool(kwargs.get('tools'))
+            db_exists = False
+            db_latest = None
+            if previous and previous.get('session'):
+                db_path = self.home / '.gemini/antigravity-cli/conversations' / (previous['session'] + '.db')
+                db_exists = db_path.is_file()
+                if db_exists:
+                    with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True)) as db:
+                        db_latest = db.execute(
+                            'SELECT idx, step_type, status FROM steps WHERE EXISTS '
+                            '(SELECT 1 FROM trajectory_meta WHERE cascade_id=?) ORDER BY idx DESC LIMIT 1',
+                            (previous['session'],),
+                        ).fetchone()
+            calls_seen.append({
+                'folder': self.folder,
+                'previous': previous,
+                'native_history': kwargs.get('native_history'),
+                'system': kwargs.get('system'),
+                'tools': kwargs.get('tools'),
+                'db_exists': db_exists,
+                'db_latest': db_latest,
+            })
+
+        def alive(self):
+            return not self.closed
+
+        def close(self):
+            self.closed = True
+
+        def ask(self, prompt, until, cancelled, *, before_write=None, **kwargs):
+            if before_write:
+                before_write()
+            session_id = self.previous['session'] if self.previous else str(uuid4())
+            step = (self.previous['step'] + 2) if self.previous else 2
+            # 模拟原厂写入影子目录内文件，验证收口后会被完整清空且不触碰主目录。
+            self.home.mkdir(parents=True, exist_ok=True)
+            (self.home / 'shadow-artifact.tmp').write_text('temp', encoding='utf-8')
+            return {
+                'session': session_id,
+                'worker_id': 'shadow-worker-1',
+                'step': step,
+                'text': 'Goal: finish shadow fork. Next: run tests.',
+                'usage': {'promptTokenCount': 120000, 'cachedContentTokenCount': 118000},
+            }
+
+    session_key = '9601afe343fd4e01a735c89b0d04ce2f' * 2
+    scope = hashlib.sha256(json.dumps([27, 'env-27', 1, 7, session_key]).encode()).hexdigest()
+    ws_id = uuid4().hex
+    main_session = str(uuid4())
+    main_folder = private_dir(owner.sessions / scope)
+    main_db_path = main_folder / 'workspaces' / ws_id / 'home' / '.gemini/antigravity-cli/conversations' / (main_session + '.db')
+    # 用 WAL 模式并保持只读/活跃句柄打开，模拟 self.idle 中的常驻热进程。
+    wal_conn = create_native_db(main_db_path, main_session, 2, wal=True)
+    try:
+        turn1_user = {'role': 'user', 'parts': [{'text': '帮我优化 AGY 离席摘要的冷写问题'}]}
+        turn1_model = {'role': 'model', 'parts': [{'text': '已完成方案 A 只读影子克隆的架构梳理，准备开始落地。'}]}
+        public = tui_supervisor._save_visible_history(main_folder, None, [turn1_user], [turn1_user], turn1_model)
+
+        # 用主会话的 progress_prompt='system' 计算固定系统词摘要。
+        probe_value = {
+            'has_system_policy': True,
+            'system_prompt_policy': {
+                'schema_version': 1, 'enabled': False, 'rule_version': 'new-api-homoglyph-v1',
+                'progress_prompt': 'system', 'subagent_prompt': 'off',
+            },
+            'body': {'systemInstruction': {'parts': [{'text': '主会话固定系统词'}]}, 'contents': [turn1_user]},
+        }
+        owner._project_system(probe_value, 'system', 'off')
+        pinned_system = probe_value['agent_system']
+        pinned_sha = probe_value['agent_system_sha256']
+
+        main_checkpoint = {
+            'phase': 'ready',
+            'model': 'gemini-3-flash',
+            'kernel': tui_supervisor.BUILTIN,
+            'workspace': ws_id,
+            'session': main_session,
+            'step': 2,
+            'structured_history': True,
+            'history_key': public['key'],
+            'visible_history': public,
+            'inherit_mcp': True,
+            'agent_system_sha256': pinned_sha,
+            'effective_progress_prompt': 'system',
+            'effective_subagent_prompt': 'off',
+            'reminder_sha256': None,
+        }
+        atomic_json(main_folder / 'session.json', main_checkpoint)
+        main_state_before = (main_folder / 'session.json').read_bytes()
+
+        # 放入模拟热进程到 self.idle，确认影子克隆绝不会驱逐或关闭它。
+        idle_sentinel = SimpleNamespace(closed=False, alive=lambda: True, close=lambda: setattr(idle_sentinel, 'closed', True))
+        owner.idle[scope] = tui_supervisor.IdleConversation(
+            idle_sentinel, owner.revision, 1, int((time.time() + 600) * 1000), time.monotonic(), None
+        )
+
+        away_turn = {'role': 'user', 'parts': [{'text': tui_supervisor.AWAY_SUMMARY_PROMPT}]}
+
+        with patch.object(interactive, 'Conversation', StubConversation):
+            # 1. Exact 匹配正向（含 WAL 活跃库 + 固定系统词继承 + 主会话零污染）。
+            req1 = str(UUID(int=901))
+            owner.submit(make_submission(req1, session_key, [turn1_user, turn1_model, away_turn], tools))
+            fin1 = wait_finalized(events, req1)
+            assert fin1['status'] == 'completed', fin1
+            assert fin1['tui_diagnostic']['shadow_fork'] == 'exact', fin1
+            assert isinstance(fin1['tui_diagnostic'].get('shadow_clone_ms'), int), fin1
+            assert len(calls_seen) == 1
+            c1 = calls_seen[-1]
+            expected_shadow = main_folder / 'shadow'
+            assert c1['folder'] == expected_shadow, c1['folder']
+            assert c1['previous'] == {'phase': 'ready', 'session': main_session, 'step': 2, 'inherit_mcp': True}, c1['previous']
+            assert c1['native_history'] is None
+            assert c1['system'] == pinned_system
+            assert c1['db_exists'] is True and c1['db_latest'] == (2, 15, 3)
+            # 收口后影子目录已清空，主会话状态与热进程完好无损。
+            assert list(expected_shadow.iterdir()) == []
+            assert owner.shadow_attached == set()
+            assert (main_folder / 'session.json').read_bytes() == main_state_before
+            assert scope in owner.idle and idle_sentinel.closed is False
+
+            # 2. 连续第二次 away_summary 复用完全相同的确定性 shadow 路径（供 Gemini 前缀缓存跨次命中）。
+            req2 = str(UUID(int=902))
+            owner.submit(make_submission(req2, session_key, [turn1_user, turn1_model, away_turn], tools))
+            fin2 = wait_finalized(events, req2)
+            assert fin2['status'] == 'completed' and fin2['tui_diagnostic']['shadow_fork'] == 'exact'
+            assert calls_seen[-1]['folder'] == expected_shadow
+            assert list(expected_shadow.iterdir()) == []
+
+            # 3. 长会话尾轮切片（tail 匹配，含 thought 剥离）+ history-workspaces 分叉路由穿透。
+            forked_scope = tui_supervisor._digest([scope, 'forked-903'])
+            forked_folder = private_dir(owner.sessions / forked_scope)
+            forked_session = str(uuid4())
+            forked_ws = uuid4().hex
+            forked_db = forked_folder / 'workspaces' / forked_ws / 'home' / '.gemini/antigravity-cli/conversations' / (forked_session + '.db')
+            create_native_db(forked_db, forked_session, 6).close()
+            turn2_user = {'role': 'user', 'parts': [{'text': '继续验证分叉会话上的离席摘要切片匹配'}]}
+            turn2_model = {'role': 'model', 'parts': [{'text': '已确认分叉工作区与尾轮切片匹配规则，进入回归验证阶段。'}]}
+            forked_public = tui_supervisor._save_visible_history(
+                forked_folder, None, [turn1_user, turn1_model, turn2_user], [turn1_user, turn1_model, turn2_user], turn2_model
+            )
+            atomic_json(forked_folder / 'session.json', {
+                **main_checkpoint, 'workspace': forked_ws, 'session': forked_session, 'step': 6,
+                'history_key': forked_public['key'], 'visible_history': forked_public,
+            })
+            routes = private_dir(main_folder / 'history-workspaces')
+            atomic_json(routes / (forked_public['key'] + '.json'), {'scope': forked_scope})
+            # 模拟 Claude Code 丢弃最旧轮次且在末条回复附带 thought 块。
+            sliced_history = [
+                {'role': 'user', 'parts': [{'text': '被微压缩改写过的更早一轮工具结果'}]},
+                {'role': 'model', 'parts': [{'text': '内部思考片段', 'thought': True}, *turn2_model['parts']]},
+            ]
+            req3 = str(UUID(int=903))
+            owner.submit(make_submission(req3, session_key, [*sliced_history, away_turn], tools))
+            fin3 = wait_finalized(events, req3)
+            assert fin3['status'] == 'completed', fin3
+            assert fin3['tui_diagnostic']['shadow_fork'] == 'tail', fin3
+            c3 = calls_seen[-1]
+            assert c3['folder'] == forked_folder / 'shadow'
+            assert c3['previous']['session'] == forked_session and c3['previous']['step'] == 6
+            assert c3['native_history'] is None
+            assert list((forked_folder / 'shadow').iterdir()) == []
+
+            # 4. 主会话繁忙（in owner.attached）与并发影子占位（in owner.shadow_attached）：均无感回退冷灌，不报 busy。
+            owner.attached.add(scope)
+            try:
+                req4 = str(UUID(int=904))
+                owner.submit(make_submission(req4, session_key, [turn1_user, turn1_model, away_turn], tools))
+                fin4 = wait_finalized(events, req4)
+                assert fin4['status'] == 'completed', fin4
+                assert 'shadow_fork' not in fin4.get('tui_diagnostic', {})
+                assert calls_seen[-1]['previous'] is None and calls_seen[-1]['native_history'] is not None
+            finally:
+                owner.attached.discard(scope)
+
+            owner.shadow_attached.add(scope)
+            try:
+                req5 = str(UUID(int=905))
+                owner.submit(make_submission(req5, session_key, [turn1_user, turn1_model, away_turn], tools))
+                fin5 = wait_finalized(events, req5)
+                assert fin5['status'] == 'completed', fin5
+                assert 'shadow_fork' not in fin5.get('tui_diagnostic', {})
+                assert calls_seen[-1]['previous'] is None and calls_seen[-1]['native_history'] is not None
+            finally:
+                owner.shadow_attached.discard(scope)
+
+            # 5. 备份期间主库发生并发写入（末步漂移至 step=4）：安全回退冷灌并记录 shadow_fork_fallback='db_changed'。
+            wal_conn.execute('INSERT INTO steps VALUES (4, 15, 3, 0, NULL, NULL)')
+            wal_conn.commit()
+            req6 = str(UUID(int=906))
+            owner.submit(make_submission(req6, session_key, [turn1_user, turn1_model, away_turn], tools))
+            fin6 = wait_finalized(events, req6)
+            assert fin6['status'] == 'completed', fin6
+            assert fin6['tui_diagnostic'].get('shadow_fork_fallback') == 'db_changed', fin6
+            assert 'shadow_fork' not in fin6['tui_diagnostic']
+            c6 = calls_seen[-1]
+            assert c6['previous'] is None and c6['native_history'] is not None
+            assert c6['folder'] != expected_shadow
+            assert list(expected_shadow.iterdir()) == []
+            assert owner.shadow_attached == set()
+    finally:
+        wal_conn.close()
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
+                       check=True)
+
     def test_registration_rebuild_matches_frozen_release(self) -> None:
         """禁用站点依赖后实际编译并登记两个候选，核对归档和收据。@return 无。"""
         with tempfile.TemporaryDirectory() as temporary:

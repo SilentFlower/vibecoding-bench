@@ -345,6 +345,15 @@ impl AgyAttemptTrace {
             seed_ready_ms: report["seed_ready_ms"].as_u64(),
             seed_mcp_listed_ms: report["seed_mcp_listed_ms"].as_u64(),
             images_attached_ms: report["images_attached_ms"].as_u64(),
+            shadow_fork: report["shadow_fork"]
+                .as_str()
+                .filter(|mode| matches!(*mode, "exact" | "tail"))
+                .map(str::to_owned),
+            shadow_clone_ms: report["shadow_clone_ms"].as_u64(),
+            shadow_fork_fallback: report["shadow_fork_fallback"]
+                .as_str()
+                .filter(|reason| matches!(*reason, "db_changed" | "clone_error"))
+                .map(str::to_owned),
         };
         let context = self.record.context.as_mut().expect("AGY固定上下文");
         if diagnostic == AgyTuiDiagnostic::default() || context.agy_tui_diagnostic.is_some() {
@@ -2022,6 +2031,95 @@ mod tests {
             .unwrap();
         assert!(second_diag.pre_write_stage.is_none());
         assert_eq!(second_diag.ready_ms, Some(50));
+    }
+
+    /// 影子克隆与回退受控诊断字段只保留枚举白名单，忽略非法值。@return 无。
+    #[tokio::test]
+    async fn tui_diagnostic_projects_shadow_fork_fields_and_filters_unknown() {
+        let (mut exact_obs, _, _) = fixture_protocol(Some("anthropic_messages")).await;
+        let receipt = json!({
+            "type": "job_finalized",
+            "request_id": exact_obs.record.attempt_id,
+            "account_id": 7,
+            "environment_id": "synthetic-agy",
+            "environment_generation": 3,
+            "backend": "agy_tui",
+            "protocol_version": 2,
+            "source_sha256": AGY_CANDIDATE_SHA256,
+            "adapter_revision": "a".repeat(64),
+            "credential_generation": 1,
+            "tui_diagnostic": {
+                "shadow_fork": "exact",
+                "shadow_clone_ms": 14,
+                "shadow_fork_fallback": "unknown_reason"
+            }
+        });
+        exact_obs.source(&receipt);
+        assert!(exact_obs.tui_diagnostic(&receipt));
+        let exact_diag = exact_obs
+            .record
+            .context
+            .as_ref()
+            .unwrap()
+            .agy_tui_diagnostic
+            .as_ref()
+            .unwrap();
+        assert_eq!(exact_diag.shadow_fork.as_deref(), Some("exact"));
+        assert_eq!(exact_diag.shadow_clone_ms, Some(14));
+        assert!(exact_diag.shadow_fork_fallback.is_none());
+
+        let (mut fallback_obs, _, _) = fixture_protocol(Some("anthropic_messages")).await;
+        let fallback = json!({
+            "type": "job_finalized",
+            "request_id": fallback_obs.record.attempt_id,
+            "account_id": 7,
+            "environment_id": "synthetic-agy",
+            "environment_generation": 3,
+            "backend": "agy_tui",
+            "protocol_version": 2,
+            "source_sha256": AGY_CANDIDATE_SHA256,
+            "adapter_revision": "a".repeat(64),
+            "credential_generation": 1,
+            "tui_diagnostic": {
+                "shadow_fork": "tail",
+                "shadow_fork_fallback": "db_changed"
+            }
+        });
+        fallback_obs.source(&fallback);
+        assert!(fallback_obs.tui_diagnostic(&fallback));
+        let fallback_diag = fallback_obs
+            .record
+            .context
+            .as_ref()
+            .unwrap()
+            .agy_tui_diagnostic
+            .as_ref()
+            .unwrap();
+        assert_eq!(fallback_diag.shadow_fork.as_deref(), Some("tail"));
+        assert_eq!(
+            fallback_diag.shadow_fork_fallback.as_deref(),
+            Some("db_changed")
+        );
+
+        let (mut invalid_obs, _, _) = fixture_protocol(Some("anthropic_messages")).await;
+        let invalid = json!({
+            "type": "job_finalized",
+            "request_id": invalid_obs.record.attempt_id,
+            "account_id": 7,
+            "environment_id": "synthetic-agy",
+            "environment_generation": 3,
+            "backend": "agy_tui",
+            "protocol_version": 2,
+            "source_sha256": AGY_CANDIDATE_SHA256,
+            "adapter_revision": "a".repeat(64),
+            "credential_generation": 1,
+            "tui_diagnostic": {
+                "shadow_fork": "arbitrary_mode",
+                "shadow_fork_fallback": "arbitrary_fallback"
+            }
+        });
+        invalid_obs.source(&invalid);
+        assert!(!invalid_obs.tui_diagnostic(&invalid));
     }
 
     /// 缺少合法修订的正文和取消回执均保留未知执行身份。@return 无。
