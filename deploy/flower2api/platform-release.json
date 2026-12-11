@@ -1,5 +1,5 @@
 {
   "schema_version": 1,
-  "version": "v1.60.4",
-  "changes": "- 修复 Antigravity V2 升级排空取消（system_update cutover）导致升级后连续 409 的问题：在排空取消窗口同步核验在途 tool_results_delivered 避免漏记，并对已认证 cancelled 物理收口且工具结果未送达、零可见输出的热续轮结算为 orphaned（同时标记 replay closing 与 source_closed=1），让升级恢复后的同体重试通过历史分叉自动自愈，同时保留已送达但缺 tool_history_ready 时的 failed 保护。\n- 补强远端节点传输可观测性：在编排器节点转发发送阶段捕获 RequestError 返回 502 前输出脱敏结构化告警日志（记录 node_key、environment_id、path、error_type 与 tunnel_pid），便于快速区分黑洞断链与超时类型。\n- 安装说明：数据库迁移合同保持 v27（无新库迁移），无 AGY 内核登记包变更；升级后节点与网关将自动生效全部修复。"
+  "version": "v1.60.5",
+  "changes": "- 治理离席回看摘要（away_summary）大上下文缓存损耗：网关侧新增精确全文识别、MessagesAuxiliary::AwaySummary 主会话解绑与进度/子代理提示剥离，以及默认关闭的热生效开关 intercept_warmup_away_summary_enabled（对称覆盖 AGY、CC 与 Web 设置页，CC V2 透传复用既有辅助前缀保持滚动升级零中断）。\n- 根治 CC V2 send 阶段遇节点隧道 502 后触发的永久 503/409 死锁：允许 confirm_recovery 在旧网关轮已退场且同绑定远端活体进程确认仍在等待原工具组（kind=continuation）时经原子 CAS 接管热续轮并保留热会话缓存；同时在 tui_session.py 拆分 actor_dead_or_claimed 混码（无已发送认领的死进程改报 actor_missing、无认领且 expected 为空改报 receipt_mismatch），并将 runtime_transport.rs 绑定读取超时归类为 ReadinessUnverified 而非 BindingUnverified。\n- 补强编排器传输与容器网络基线：显式捕获节点转发读流阶段 ClientDisconnect 返回 499 且不误杀隧道；补齐 /internal/v3/agy-auth/{action} 白名单脱敏告警日志与临时认证容器 sysctl；全容器模板（gateway/orchestrator/account/node-control/agy-auth）升级启用 net.ipv4.tcp_mtu_probing=2。\n- 安装说明：数据库迁移合同保持 v27（无新库迁移），无 AGY 内核登记包变更；升级后可在系统设置按需开启 Away Summary 本地拦截。"
 }
