@@ -224,6 +224,8 @@ struct ToolTurn {
     previous_request_id: String,
     tui_revision: Option<String>,
     tui_snapshot: Option<AgyAccessSnapshot>,
+    /// 原作业声明启用受管刷新代理，旧快照到期后只要取得有效新代次即可继续热续轮。
+    tui_credential_relay: bool,
     tui_text_followup_system: Option<String>,
     /// 原生内核按调用 ID 与名称核对回填，接受客户端补全的默认参数。
     client_args: bool,
@@ -321,6 +323,108 @@ impl Drop for ContinuationClaim {
     }
 }
 
+/// 仅核对原 TUI 快照的账号归属、代次与令牌格式，放行受管刷新热续轮中的过期时间检查。
+/// @param snapshot 原工具轮冻结的凭据快照。
+/// @return 快照结构是否合法。
+fn validate_tui_snapshot_structure(snapshot: &AgyAccessSnapshot) -> Result<(), AppError> {
+    if snapshot.account_id < 1
+        || snapshot.credential_generation < 1
+        || snapshot.expires_at <= 0
+        || snapshot.access_token.is_empty()
+        || snapshot.access_token.len() > 16384
+        || !snapshot
+            .access_token
+            .bytes()
+            .all(|byte| (33..127).contains(&byte))
+    {
+        return Err(AppError::ServiceUnavailable("AGY运行凭据快照无效".into()));
+    }
+    Ok(())
+}
+
+/// 核对热续轮中继快照与当前账号及原代次是否匹配且未过期。
+/// @param relayed 网关最新解析的访问快照。
+/// @param account_id 当前请求绑定的账号 ID。
+/// @param min_generation 原工具轮冻结的最小凭据代次。
+/// @param now_ms 当前 UTC 毫秒时间戳。
+/// @return 中继快照是否可用于维持热续轮。
+fn is_valid_hot_relay_snapshot(
+    relayed: &AgyAccessSnapshot,
+    account_id: i64,
+    min_generation: i64,
+    now_ms: u64,
+) -> bool {
+    relayed.account_id == account_id
+        && relayed.credential_generation >= min_generation
+        && relayed.validate(now_ms).is_ok()
+}
+
+/// 判定等待中的 TUI 工具轮在回填前是否需要切换为停放并走历史接续。
+/// @param snapshot 原工具轮冻结的凭据快照。
+/// @param now_ms 当前 UTC 毫秒时间戳。
+/// @param tui_credential_relay 原作业是否声明启用受管刷新。
+/// @param transport_credential_relay 通道是否协商了受管刷新能力。
+/// @param relay_ready 网关是否已取得可覆盖原快照到期的有效新代次。
+/// @param has_receipt_body 原轮是否已暂存回执正文。
+/// @param has_suffix 客户端回填后是否携带额外后缀或改写。
+/// @param hot_followup 是否命中同热进程纯文本追问。
+/// @return `(是否停放, 停放原因标识)`。
+#[allow(clippy::too_many_arguments)]
+fn should_park_tui_turn(
+    snapshot: &AgyAccessSnapshot,
+    now_ms: u64,
+    tui_credential_relay: bool,
+    transport_credential_relay: bool,
+    relay_ready: bool,
+    has_receipt_body: bool,
+    has_suffix: bool,
+    hot_followup: bool,
+) -> (bool, Option<&'static str>) {
+    let snapshot_expired = snapshot.validate(now_ms).is_err();
+    let relay_covers_expiry = snapshot_expired
+        && relay_ready
+        && tui_credential_relay
+        && transport_credential_relay
+        && validate_tui_snapshot_structure(snapshot).is_ok();
+    if snapshot_expired && !relay_covers_expiry {
+        (true, Some("credential_expired"))
+    } else if !has_receipt_body && has_suffix && !hot_followup {
+        (true, Some("suffix"))
+    } else {
+        (false, None)
+    }
+}
+
+/// 核对热续轮准备阶段的快照与受管刷新中继配对不变量。
+/// @param snapshot 原工具轮冻结快照。
+/// @param uses_credential_relay 原作业与通道是否均启用受管刷新。
+/// @param credential_relay 本次已解析的中继快照（若有）。
+/// @param account_id 当前请求绑定的账号 ID。
+/// @param now_ms 当前 UTC 毫秒时间戳。
+/// @return 校验结果；原快照过期且无有效中继时必须拒绝放行。
+fn validate_hot_tui_snapshot_pair(
+    snapshot: &AgyAccessSnapshot,
+    uses_credential_relay: bool,
+    credential_relay: Option<&AgyAccessSnapshot>,
+    account_id: i64,
+    now_ms: u64,
+) -> Result<(), AppError> {
+    if snapshot.validate(now_ms).is_ok() {
+        return Ok(());
+    }
+    if !uses_credential_relay {
+        return snapshot.validate(now_ms);
+    }
+    validate_tui_snapshot_structure(snapshot)?;
+    if credential_relay.is_some_and(|relayed| {
+        is_valid_hot_relay_snapshot(relayed, account_id, snapshot.credential_generation, now_ms)
+    }) {
+        Ok(())
+    } else {
+        Err(AppError::ServiceUnavailable("AGY运行凭据快照无效".into()))
+    }
+}
+
 impl ContinuationClaim {
     fn release_preparation(&mut self) {
         let mut registry = self.service.registry();
@@ -393,6 +497,42 @@ impl ContinuationClaim {
             .get(self.key.as_ref()?)?
             .tui_snapshot
             .clone()
+    }
+
+    /// 判断当前热续轮对应的原作业和通道是否共同启用了受管刷新代理。
+    /// @return 是否具备受管刷新热续轮能力。
+    fn uses_credential_relay(&self) -> bool {
+        if self.used_history || self.independent_history {
+            return false;
+        }
+        let Some(key) = self.key.as_ref() else {
+            return false;
+        };
+        self.service
+            .registry()
+            .turns
+            .get(key)
+            .is_some_and(|turn| {
+                turn.tui_snapshot.is_some()
+                    && turn.tui_credential_relay
+                    && turn.transport.agy_credential_relay()
+            })
+    }
+
+    /// 在持锁时间极短的前提下读取原 TUI 快照与受管刷新标记，供 `finish()` 前无锁预解析新代次。
+    /// @return `(原快照, 是否可受管刷新)`；非热续轮或已进入历史路径时为空。
+    fn tui_snapshot_for_relay_check(&self) -> Option<(AgyAccessSnapshot, bool)> {
+        if self.history_only || self.used_history || self.independent_history {
+            return None;
+        }
+        let registry = self.service.registry();
+        let turn = registry.turns.get(self.key.as_ref()?)?;
+        if turn.mode != AgyToolContinuationMode::Claim {
+            return None;
+        }
+        let snapshot = turn.tui_snapshot.clone()?;
+        let relay = turn.tui_credential_relay && turn.transport.agy_credential_relay();
+        Some((snapshot, relay))
     }
 
     fn is_text_history(&self) -> bool {
@@ -473,6 +613,7 @@ impl ContinuationClaim {
         system_context: &[messages::TurnSystemContext],
         deadline: Instant,
         gif_frames: bool,
+        relay_ready: bool,
     ) -> Result<(), AppError> {
         if self.history_only {
             return Ok(());
@@ -510,12 +651,31 @@ impl ContinuationClaim {
                                 .any(|span| span.message > batch.model_index)
                                 && *expected == receipts::digest(&body["systemInstruction"]))
                     });
-            let park_tui = turn.history_closed.is_some()
-                && turn.tui_snapshot.as_ref().is_some_and(|snapshot| {
-                    snapshot.validate(runtime_transport::now_ms()).is_err()
-                        || turn.receipt_body.is_none() && has_suffix && !hot_followup
-                });
+            let (park_tui, park_reason) = if turn.history_closed.is_some()
+                && let Some(snapshot) = turn.tui_snapshot.as_ref()
+            {
+                should_park_tui_turn(
+                    snapshot,
+                    runtime_transport::now_ms(),
+                    turn.tui_credential_relay,
+                    turn.transport.agy_credential_relay(),
+                    relay_ready,
+                    turn.receipt_body.is_some(),
+                    has_suffix,
+                    hot_followup,
+                )
+            } else {
+                (false, None)
+            };
             if park_tui && turn.mode == AgyToolContinuationMode::Claim {
+                tracing::info!(
+                    account_id = turn.account.id,
+                    previous_request_id = %turn.previous_request_id,
+                    park_reason = park_reason.unwrap_or("unknown"),
+                    tui_credential_relay = turn.tui_credential_relay,
+                    relay_ready,
+                    "AGY热续轮切换为停放并走历史接续"
+                );
                 // 先冻结这次历史接续的预算，再由原作业确认停放。普通回填无需预留历史容量。
                 turn._history_bytes = Some(self.service.reserve_history(
                     &turn.contents,
@@ -3173,7 +3333,7 @@ async fn execute(
                     .as_ref()
                     .is_none_or(|receipt| receipt.attempt.is_empty())
         });
-        let (account, admission, mut claim, resolved_model, scheduling) =
+        let (account, admission, mut claim, resolved_model, scheduling, mut prefetched_relay) =
             if let Some((account, admission, mut claim)) = tool_turn.take() {
                 let current = account_svc.get_account(account.id).await?;
                 if !current.is_antigravity() || current.status != AccountStatus::Active {
@@ -3208,11 +3368,56 @@ async fn execute(
                 scheduling.phase(RequestPhase::Preparing);
                 diagnostics::error_stage("tool_continuation");
                 let gif_frames = current.agy_gif_frames_enabled && media.contains("image/gif");
+                let mut prefetched_relay = None;
+                if !claim.independent_history
+                    && let Some(admission_ref) = admission.as_ref()
+                    && let Some((original_snapshot, true)) = claim.tui_snapshot_for_relay_check()
+                    && original_snapshot.validate(runtime_transport::now_ms()).is_err()
+                    && validate_tui_snapshot_structure(&original_snapshot).is_ok()
+                {
+                    // 原快照已到期但活体进程具备受管刷新能力：在持锁外预解析新代次，
+                    // 确认同账号有未过期新令牌后再放行热续轮，否则沿用停放逻辑。
+                    match timeout_at(
+                        deadline,
+                        account_svc.resolve_agy_access_with_admission(
+                            current.id,
+                            false,
+                            Some(&admission_ref.credentials),
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(relayed))
+                            if is_valid_hot_relay_snapshot(
+                                &relayed,
+                                current.id,
+                                original_snapshot.credential_generation,
+                                runtime_transport::now_ms(),
+                            ) =>
+                        {
+                            prefetched_relay = Some(relayed);
+                        }
+                        _ => {
+                            tracing::warn!(
+                                account_id = current.id,
+                                original_generation = original_snapshot.credential_generation,
+                                "AGY受管刷新热续轮未取得有效新代次，回退停放路径"
+                            );
+                        }
+                    }
+                }
                 let finished = if claim.independent_history {
                     Ok(())
                 } else {
                     claim
-                        .finish(token.id, &body, &system_context, deadline, gif_frames)
+                        .finish(
+                            token.id,
+                            &body,
+                            &system_context,
+                            deadline,
+                            gif_frames,
+                            prefetched_relay.is_some(),
+                        )
                         .await
                 };
                 match finished {
@@ -3264,7 +3469,14 @@ async fn execute(
                     Some(admission) => admission,
                     None => acquire_admission(&account_svc, &current, deadline).await?,
                 };
-                (current, admission, Some(claim), resolved_model, scheduling)
+                (
+                    current,
+                    admission,
+                    Some(claim),
+                    resolved_model,
+                    scheduling,
+                    prefetched_relay,
+                )
             } else if let Some(binding) = &search_binding {
                 let scheduling =
                     account_svc.begin_agy_scheduling(None, &binding.resolved_model, streaming);
@@ -3275,6 +3487,7 @@ async fn execute(
                     None,
                     binding.resolved_model.clone(),
                     scheduling,
+                    None,
                 )
             } else {
                 let receipt_account = history
@@ -3338,19 +3551,31 @@ async fn execute(
                     }
                     Err(error) => return Err(error),
                 };
-                (account, admission, claim, resolved.clone(), scheduling)
+                (account, admission, claim, resolved.clone(), scheduling, None)
             };
         scheduling.phase(RequestPhase::Preparing);
         let gif_frames = account.agy_gif_frames_enabled && media.contains("image/gif");
         diagnostics::selected_account(account.id);
         diagnostics::error_stage("credentials");
         let preparation = async {
+            let mut hot_tui_snapshot = false;
             let snapshot = if let Some(snapshot) = claim
                 .as_ref()
                 .and_then(ContinuationClaim::original_tui_snapshot)
             {
+                hot_tui_snapshot = true;
                 // 原生进程只接受开出工具时绑定的快照。首轮的提前刷新会改变接续身份。
-                snapshot.validate(runtime_transport::now_ms())?;
+                // 仅当原作业与通道均启用受管刷新时，允许过期原快照等待下方强制校验的新代次接力。
+                if snapshot.validate(runtime_transport::now_ms()).is_err() {
+                    if claim
+                        .as_ref()
+                        .is_some_and(ContinuationClaim::uses_credential_relay)
+                    {
+                        validate_tui_snapshot_structure(&snapshot)?;
+                    } else {
+                        snapshot.validate(runtime_transport::now_ms())?;
+                    }
+                }
                 snapshot
             } else {
                 timeout_at(
@@ -3450,25 +3675,61 @@ async fn execute(
                     .and_then(ContinuationClaim::original_tui_snapshot)
                     .is_some()
             {
-                match timeout_at(
-                    deadline,
-                    account_svc.resolve_agy_access_with_admission(
+                let cached = prefetched_relay.take().filter(|relayed| {
+                    is_valid_hot_relay_snapshot(
+                        relayed,
                         account.id,
-                        false,
-                        Some(&admission.credentials),
-                    ),
-                )
-                .await
-                {
-                    Ok(Ok(current)) => Some(current),
-                    _ => {
-                        tracing::warn!(account_id = account.id, "AGY热续轮暂未取得当前代次凭据");
-                        None
+                        snapshot.credential_generation,
+                        runtime_transport::now_ms(),
+                    )
+                });
+                if let Some(current) = cached {
+                    Some(current)
+                } else {
+                    match timeout_at(
+                        deadline,
+                        account_svc.resolve_agy_access_with_admission(
+                            account.id,
+                            false,
+                            Some(&admission.credentials),
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(current))
+                            if is_valid_hot_relay_snapshot(
+                                &current,
+                                account.id,
+                                snapshot.credential_generation,
+                                runtime_transport::now_ms(),
+                            ) =>
+                        {
+                            Some(current)
+                        }
+                        _ => {
+                            tracing::warn!(
+                                account_id = account.id,
+                                "AGY热续轮暂未取得当前代次凭据"
+                            );
+                            None
+                        }
                     }
                 }
             } else {
                 None
             };
+            if hot_tui_snapshot {
+                validate_hot_tui_snapshot_pair(
+                    &snapshot,
+                    claim
+                        .as_ref()
+                        .is_some_and(ContinuationClaim::uses_credential_relay)
+                        && transport.agy_credential_relay(),
+                    credential_relay.as_ref(),
+                    account.id,
+                    runtime_transport::now_ms(),
+                )?;
+            }
             Ok((
                 snapshot,
                 current,
@@ -4702,6 +4963,232 @@ fn tui_webfetch_parks_with_the_supervisors_offer() {
     assert!(tui_tool_parking_offered(&offer, &handback, true));
 }
 
+/// 核对启用受管刷新且取得有效新代次时，过期原快照不会触发停放强杀；缺新代次、未启用或带非热后缀仍按原逻辑停放。@return 无。
+#[cfg(test)]
+#[test]
+fn tui_credential_relay_prevents_parking_when_valid_refresh_exists() {
+    let now = 1_700_000_000_000_u64;
+    let expired = AgyAccessSnapshot {
+        account_id: 27,
+        credential_generation: 84,
+        access_token: "synthetic-old-token".into(),
+        expires_at: (now - 1_000) as i64,
+        email: "acct27@example.invalid".into(),
+    };
+    let valid = AgyAccessSnapshot {
+        expires_at: (now + 600_000) as i64,
+        ..expired.clone()
+    };
+    let malformed = AgyAccessSnapshot {
+        access_token: "bad token\n".into(),
+        ..expired.clone()
+    };
+    let zero_expiry = AgyAccessSnapshot {
+        expires_at: 0,
+        ..expired.clone()
+    };
+
+    // 过期原快照 + 原作业与通道均启用受管刷新 + 已取得有效新代次 -> 保持热续轮不停放。
+    assert_eq!(
+        should_park_tui_turn(&expired, now, true, true, true, false, false, false),
+        (false, None)
+    );
+    // 同上但附带可热追问的纯文本后缀 -> 仍保持热续轮。
+    assert_eq!(
+        should_park_tui_turn(&expired, now, true, true, true, false, true, true),
+        (false, None)
+    );
+    // 附带不可热追问的后缀 -> 仍须按后缀停放。
+    assert_eq!(
+        should_park_tui_turn(&expired, now, true, true, true, false, true, false),
+        (true, Some("suffix"))
+    );
+    // 未取得新代次 / 原作业未声明 / 通道未协商 / 原快照结构损坏 -> 必须按过期停放。
+    for (snapshot, tui_relay, transport_relay, relay_ready) in [
+        (&expired, true, true, false),
+        (&expired, false, true, true),
+        (&expired, true, false, true),
+        (&malformed, true, true, true),
+        (&zero_expiry, true, true, true),
+    ] {
+        assert_eq!(
+            should_park_tui_turn(
+                snapshot,
+                now,
+                tui_relay,
+                transport_relay,
+                relay_ready,
+                false,
+                false,
+                false,
+            ),
+            (true, Some("credential_expired"))
+        );
+    }
+    // 原快照未过期且无后缀 -> 不停放。
+    assert_eq!(
+        should_park_tui_turn(&valid, now, false, false, false, false, false, false),
+        (false, None)
+    );
+}
+
+/// 核对准备阶段在原快照过期时强制要求同账号未过期且代次不回退的受管刷新中继快照。@return 无。
+#[cfg(test)]
+#[test]
+fn tui_hot_snapshot_pair_requires_valid_relay_for_expired_original() {
+    let now = 1_700_000_000_000_u64;
+    let expired = AgyAccessSnapshot {
+        account_id: 27,
+        credential_generation: 84,
+        access_token: "synthetic-old-token".into(),
+        expires_at: (now - 1_000) as i64,
+        email: "acct27@example.invalid".into(),
+    };
+    let fresh_next = AgyAccessSnapshot {
+        account_id: 27,
+        credential_generation: 85,
+        access_token: "synthetic-new-token".into(),
+        expires_at: (now + 3_000_000) as i64,
+        email: "acct27@example.invalid".into(),
+    };
+    let fresh_same_gen = AgyAccessSnapshot {
+        credential_generation: 84,
+        ..fresh_next.clone()
+    };
+    let expired_relay = AgyAccessSnapshot {
+        expires_at: now as i64,
+        ..fresh_next.clone()
+    };
+    let wrong_account = AgyAccessSnapshot {
+        account_id: 28,
+        ..fresh_next.clone()
+    };
+    let older_gen = AgyAccessSnapshot {
+        credential_generation: 83,
+        ..fresh_next.clone()
+    };
+    let malformed_original = AgyAccessSnapshot {
+        access_token: String::new(),
+        ..expired.clone()
+    };
+
+    assert!(validate_hot_tui_snapshot_pair(&fresh_next, false, None, 27, now).is_ok());
+    assert!(validate_hot_tui_snapshot_pair(&expired, true, Some(&fresh_next), 27, now).is_ok());
+    assert!(validate_hot_tui_snapshot_pair(&expired, true, Some(&fresh_same_gen), 27, now).is_ok());
+
+    for (orig, uses_relay, relay) in [
+        (&expired, false, Some(&fresh_next)),
+        (&expired, true, None),
+        (&expired, true, Some(&expired_relay)),
+        (&expired, true, Some(&wrong_account)),
+        (&expired, true, Some(&older_gen)),
+        (&malformed_original, true, Some(&fresh_next)),
+    ] {
+        assert!(validate_hot_tui_snapshot_pair(orig, uses_relay, relay, 27, now).is_err());
+    }
+}
+
+/// 核对过期原快照在无有效受管刷新新代次时，`ContinuationClaim::finish` 仍发送 `{"tuiPark":true}` 并切换历史接续。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn tui_finish_parks_expired_snapshot_when_relay_unavailable() {
+    use axum::{Router, extract::Json, routing::post};
+    use std::sync::Mutex;
+    use tokio::net::TcpListener;
+
+    let (service, token, mut turn, backfill) = side_query_tool_turn_fixture().await;
+    let recorded = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured = recorded.clone();
+    let (closed_tx, closed_rx) = watch::channel(false);
+    let closed_signal = Arc::new(closed_tx);
+    let app = Router::new().route(
+        "/internal/agy/tools",
+        post(move |Json(payload): Json<Value>| {
+            let captured = captured.clone();
+            let closed_signal = closed_signal.clone();
+            async move {
+                captured.lock().unwrap().push(payload.clone());
+                if payload["body"] == json!({"tuiPark": true}) {
+                    let _ = closed_signal.send(true);
+                }
+                let line = json!({
+                    "type": "tools_finished",
+                    "request_id": payload["request"]["request_id"],
+                    "account_id": payload["request"]["account_id"],
+                    "previous_request_id": payload["previous_request_id"],
+                });
+                format!("{line}\n")
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let session = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+    let expired = AgyAccessSnapshot {
+        account_id: turn.account.id,
+        credential_generation: 84,
+        access_token: "synthetic-expired-token".into(),
+        expires_at: runtime_transport::now_ms() as i64 - 5_000,
+        email: turn.account.email.clone(),
+    };
+    turn.transport = Arc::new(PreparedTransport::agy_tui_test_fixture(
+        turn.account.id,
+        endpoint,
+        "fixture-env".into(),
+        1,
+        true,
+    ));
+    turn.tui_snapshot = Some(expired);
+    turn.tui_credential_relay = true;
+    turn.history_closed = Some(closed_rx);
+    turn.session_scope = Some(session.into());
+    let batch = ToolBatch::read(&backfill).unwrap().unwrap();
+    let key = BatchKey::new(token.id, "gemini-synthetic", batch.prefix(), &batch.calls);
+    let pending = Receipt::new(
+        &key,
+        turn.account.id,
+        tool_scope(true, Some(session)),
+        Some("source-expired"),
+        vec![None],
+    );
+    assert!(service.receipts.insert(&key, &pending).await.unwrap());
+    service.registry().turns.insert("source-expired".into(), turn);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let Some(Continuation::Generate(_, _, mut claim)) = service
+        .continuation(
+            &token,
+            "gemini-synthetic",
+            &backfill,
+            &[],
+            Some(session),
+            ResponseProtocol::Messages,
+            false,
+            "http-expired-park",
+            deadline,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("应命中原工具轮热续轮认领");
+    };
+    claim
+        .finish(token.id, &backfill, &[], deadline, false, false)
+        .await
+        .unwrap();
+    assert!(claim.used_history);
+    assert!(claim.receipt.scope.starts_with(TUI_PARKED_SCOPE));
+    let payloads = recorded.lock().unwrap();
+    assert!(
+        payloads.iter().any(|item| item["body"] == json!({"tuiPark": true})),
+        "无有效中继新代次时必须发送停放指令"
+    );
+    server.abort();
+}
+
 struct EventReader {
     stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
     pending: Vec<u8>,
@@ -5476,6 +5963,7 @@ async fn tui_delivered_first_output_timeout_cancels_settles_retry_and_unlocks_re
             previous_request_id: previous_attempt.clone(),
             tui_revision: Some(revision.clone()),
             tui_snapshot: Some(snapshot.clone()),
+            tui_credential_relay: false,
             tui_text_followup_system: None,
             client_args: false,
             system_prompt_policy: policy.clone(),
@@ -5911,6 +6399,7 @@ async fn tui_delivered_real_output_clears_deadline_and_continues_long_stream() {
             previous_request_id: previous_attempt.clone(),
             tui_revision: Some(revision.clone()),
             tui_snapshot: Some(snapshot.clone()),
+            tui_credential_relay: false,
             tui_text_followup_system: None,
             client_args: false,
             system_prompt_policy: policy.clone(),
@@ -6287,6 +6776,7 @@ async fn tui_hot_continuation_native_tool_mismatch_orphans_and_recovers_via_hist
                 previous_request_id: previous_attempt.clone(),
                 tui_revision: Some(revision.clone()),
                 tui_snapshot: Some(snapshot.clone()),
+                tui_credential_relay: false,
                 tui_text_followup_system: None,
                 client_args: false,
                 system_prompt_policy: policy.clone(),
@@ -6880,6 +7370,7 @@ async fn tui_hot_continuation_system_update_cutover_orphans_pre_delivery_and_pro
                 previous_request_id: previous_attempt.clone(),
                 tui_revision: Some(revision.clone()),
                 tui_snapshot: Some(snapshot.clone()),
+                tui_credential_relay: false,
                 tui_text_followup_system: None,
                 client_args: false,
                 system_prompt_policy: policy.clone(),
@@ -9603,6 +10094,7 @@ async fn tui_hot_claim_restores_the_native_args_for_client_filled_defaults() {
                 previous_request_id: "source-attempt".into(),
                 tui_revision: client_args.then(|| "fixture-revision".into()),
                 tui_snapshot: None,
+                tui_credential_relay: false,
                 tui_text_followup_system: None,
                 client_args,
                 system_prompt_policy: AgySystemPromptPolicy::default(),
@@ -9731,6 +10223,7 @@ async fn side_query_tool_turn_fixture() -> (Arc<GeminiService>, ApiToken, ToolTu
         previous_request_id: "source-attempt".into(),
         tui_revision: Some("fixture-revision".into()),
         tui_snapshot: None,
+        tui_credential_relay: false,
         tui_text_followup_system: None,
         client_args: true,
         system_prompt_policy: AgySystemPromptPolicy::default(),
@@ -10344,6 +10837,7 @@ async fn missing_supervisor_turn_recovers_through_the_persisted_receipt() {
             previous_request_id: "source-attempt".into(),
             tui_revision: None,
             tui_snapshot: None,
+            tui_credential_relay: false,
             tui_text_followup_system: None,
             client_args: true,
             system_prompt_policy: AgySystemPromptPolicy::default(),
@@ -11340,6 +11834,12 @@ async fn drive(
                 history_fork,
                 "AGY原生拒绝事件"
             );
+            if unsent_rejection && trusted_tui && event["before_send"] == true
+                && let Some(observer) = observation.as_mut()
+            {
+                observer.source(&event);
+                observer.tui_diagnostic(&event);
+            }
             if capture_requested
                 && (!registered || unsent_rejection)
                 && trusted_tui
@@ -11905,6 +12405,14 @@ async fn drive(
                     let park_tui = tui && search.is_none() && explicit_session.is_some()
                         && matches!(protocol, ResponseProtocol::Messages)
                         && tui_tool_parking_offered(native, &calls, native_agent);
+                    if park_tui {
+                        tracing::info!(
+                            account_id = account.id,
+                            attempt_id = %attempt_id,
+                            park_reason = "offered",
+                            "AGY工具轮按监督器建议停放"
+                        );
+                    }
                     let can_park_tui = park_tui || tui_call_owner.is_some()
                         && tui && search.is_none() && explicit_session.is_some()
                         && matches!(protocol, ResponseProtocol::Messages)
@@ -12003,6 +12511,9 @@ async fn drive(
                             previous_request_id: attempt_id.clone(),
                             tui_revision: tui_call_owner.as_ref().map(|(revision, _, _)| revision.clone()),
                             tui_snapshot: tui_call_owner.as_ref().map(|_| snapshot.clone()),
+                            tui_credential_relay: tui_call_owner.is_some()
+                                && tui
+                                && native["native_tui_credential_relay"] == true,
                             client_args: tui && native["native_tui_tool_client_args"] == true,
                             tui_text_followup_system: (tui && native["native_tui_tool_text_followup"] == true)
                                 .then(|| receipts::digest(&body["systemInstruction"])),
@@ -12216,8 +12727,35 @@ async fn drive(
         }
         while let Ok(Some(event)) = reader.next().await {
             let job_closed = job_close_matches(&event, &attempt_id, account.id, location.as_ref());
-            if !job_closed && let Some(observer) = observation.as_mut() {
-                observer.tui_diagnostic(&event);
+            if !job_closed {
+                if event["type"] == "rejected"
+                    && event["before_send"] == true
+                    && event_environment_matches(&event, location.as_ref())
+                {
+                    if let Some(observer) = observation.as_mut() {
+                        observer.source(&event);
+                        observer.tui_diagnostic(&event);
+                    }
+                    if let Some(report) = event["tui_diagnostic"].as_object() {
+                        tracing::warn!(
+                            account_id = account.id,
+                            attempt_id = %attempt_id,
+                            code = event["code"].as_str().unwrap_or(""),
+                            pre_write_stage = report.get("pre_write_stage").and_then(|v| v.as_str()).unwrap_or(""),
+                            ready_ms = report.get("ready_ms").and_then(|v| v.as_u64()),
+                            mcp_listed_ms = report.get("mcp_listed_ms").and_then(|v| v.as_u64()),
+                            history_seed_ms = report.get("history_seed_ms").and_then(|v| v.as_u64()),
+                            seed_ready_ms = report.get("seed_ready_ms").and_then(|v| v.as_u64()),
+                            seed_mcp_listed_ms = report.get("seed_mcp_listed_ms").and_then(|v| v.as_u64()),
+                            cli_process_state = report.get("cli_process_state").and_then(|v| v.as_str()).unwrap_or(""),
+                            pty_pending_input_bytes = report.get("pty_pending_input_bytes").and_then(|v| v.as_u64()),
+                            "AGY V2 写前阶段中止诊断"
+                        );
+                    }
+                }
+                if let Some(observer) = observation.as_mut() {
+                    observer.tui_diagnostic(&event);
+                }
             }
             maybe_disable_agy_account(
                 &account_service,

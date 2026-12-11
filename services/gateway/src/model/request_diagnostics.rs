@@ -480,6 +480,22 @@ pub struct AgyTuiDiagnostic {
     /// 原生工具批次比较时使用了元数据剥离或默认字段补齐。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_tool_arguments_aligned: Option<bool>,
+    /// 写前卡死或异常发生时所处的固定前置阶段枚举。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_write_stage: Option<String>,
+    /// 写前各前置就绪阶段到达毫秒数（从原作业开始计量）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_listed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_seed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_ready_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_mcp_listed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images_attached_ms: Option<u64>,
 }
 
 /// 跨平台入口、执行身份及源事实；不保存正文、凭据或任意原生事件。

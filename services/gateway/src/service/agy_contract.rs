@@ -318,11 +318,12 @@ pub struct AgyAccessSnapshot {
 }
 
 impl AgyAccessSnapshot {
-    /// 核对正代次及当前有效AT。@param now 当前UTC毫秒。@return 快照校验结果。
-    pub fn validate(&self, now: u64) -> Result<(), AppError> {
+    /// 核对账号、正代次及令牌格式，不检查过期时刻（供已携受管刷新热续轮核对原身份）。
+    /// @return 快照结构校验结果。
+    pub fn validate_structure(&self) -> Result<(), AppError> {
         if self.account_id < 1
             || self.credential_generation < 1
-            || self.expires_at <= now as i64
+            || self.expires_at <= 0
             || self.access_token.is_empty()
             || self.access_token.len() > 16384
             || !self
@@ -330,6 +331,15 @@ impl AgyAccessSnapshot {
                 .bytes()
                 .all(|byte| (33..127).contains(&byte))
         {
+            return Err(AppError::ServiceUnavailable("AGY运行凭据快照无效".into()));
+        }
+        Ok(())
+    }
+
+    /// 核对正代次及当前有效AT。@param now 当前UTC毫秒。@return 快照校验结果。
+    pub fn validate(&self, now: u64) -> Result<(), AppError> {
+        self.validate_structure()?;
+        if self.expires_at <= now as i64 {
             return Err(AppError::ServiceUnavailable("AGY运行凭据快照无效".into()));
         }
         Ok(())
@@ -394,17 +404,20 @@ pub struct AgySubmission {
 impl AgySubmission {
     /// 核对调用方、模型和同账号快照。@param now 当前UTC毫秒。@return 业务信封校验结果。
     pub fn validate(&self, now: u64) -> Result<(), AppError> {
-        self.credential_snapshot.validate(now)?;
+        // 携带未过期受管刷新代次的热续轮允许原身份快照仅豁免过期校验，仍须通过完整结构与同账号不回退校验。
         if let Some(relay) = &self.credential_relay {
             relay.validate(now)?;
+            self.credential_snapshot.validate_structure()?;
+        } else {
+            self.credential_snapshot.validate(now)?;
         }
         self.system_prompt_policy.validate()?;
         if self.api_token_id < 1
             || self.request.account_id != self.credential_snapshot.account_id
-            || self
-                .credential_relay
-                .as_ref()
-                .is_some_and(|relay| relay.account_id != self.credential_snapshot.account_id)
+            || self.credential_relay.as_ref().is_some_and(|relay| {
+                relay.account_id != self.credential_snapshot.account_id
+                    || relay.credential_generation < self.credential_snapshot.credential_generation
+            })
             || !self.native_model.is_valid()
             || !["gemini-", "claude-", "gpt-"]
                 .iter()
@@ -516,12 +529,29 @@ mod tests {
             serde_json::to_value(&submission).unwrap()["credential_relay"],
             snapshot
         );
-        for (field, value) in [("account_id", json!(8)), ("expires_at", json!(now))] {
+        for (field, value) in [
+            ("account_id", json!(8)),
+            ("expires_at", json!(now)),
+            ("credential_generation", json!(0)),
+        ] {
             let mut invalid = snapshot.clone();
             invalid[field] = value;
             submission.credential_relay = Some(serde_json::from_value(invalid).unwrap());
             assert!(submission.validate(now).is_err(), "{field}");
         }
+        // 原快照已过期时：无受管刷新或刷新代次回退必须拒绝，携带未过期新代次放行。
+        submission.credential_snapshot.credential_generation = 2;
+        submission.credential_snapshot.expires_at = now as i64 - 1;
+        submission.credential_relay = None;
+        assert!(submission.validate(now).is_err());
+        let mut regressed = snapshot.clone();
+        regressed["credential_generation"] = json!(1);
+        submission.credential_relay = Some(serde_json::from_value(regressed).unwrap());
+        assert!(submission.validate(now).is_err());
+        let mut valid_relay = snapshot.clone();
+        valid_relay["credential_generation"] = json!(3);
+        submission.credential_relay = Some(serde_json::from_value(valid_relay).unwrap());
+        submission.validate(now).unwrap();
     }
 
     /// 忽略动作保留旧线协议，并校验新旧空系统段回执。

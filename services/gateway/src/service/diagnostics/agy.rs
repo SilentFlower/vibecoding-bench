@@ -223,6 +223,7 @@ impl AgyAttemptTrace {
     pub(crate) fn tui_diagnostic(&mut self, envelope: &Value) -> bool {
         let report = match envelope["type"].as_str() {
             Some("job_finalized") => &envelope["tui_diagnostic"],
+            Some("rejected") if envelope["before_send"] == true => &envelope["tui_diagnostic"],
             Some("native_event")
                 if matches!(
                     envelope["event"]["type"].as_str(),
@@ -311,6 +312,30 @@ impl AgyAttemptTrace {
             native_tool_arguments_aligned: report["native_tool_arguments_aligned"]
                 .as_bool()
                 .filter(|aligned| *aligned),
+            pre_write_stage: report["pre_write_stage"]
+                .as_str()
+                .filter(|stage| {
+                    matches!(
+                        *stage,
+                        "spawn_worker"
+                            | "wait_ready"
+                            | "mcp_list"
+                            | "continue_interrupted"
+                            | "seed_db"
+                            | "seed_wait_ready"
+                            | "seed_mcp_list"
+                            | "seed_adopted"
+                            | "attach_images"
+                            | "prompt_write"
+                    )
+                })
+                .map(str::to_owned),
+            ready_ms: report["ready_ms"].as_u64(),
+            mcp_listed_ms: report["mcp_listed_ms"].as_u64(),
+            history_seed_ms: report["history_seed_ms"].as_u64(),
+            seed_ready_ms: report["seed_ready_ms"].as_u64(),
+            seed_mcp_listed_ms: report["seed_mcp_listed_ms"].as_u64(),
+            images_attached_ms: report["images_attached_ms"].as_u64(),
         };
         let context = self.record.context.as_mut().expect("AGY固定上下文");
         if diagnostic == AgyTuiDiagnostic::default() || context.agy_tui_diagnostic.is_some() {
@@ -1789,6 +1814,92 @@ mod tests {
         assert!(second_diag.validation_url.is_none());
         let saved_log = second_diag.cli_error_log.as_deref().unwrap();
         assert!(saved_log.len() <= 8192 && saved_log.len() >= 8190);
+    }
+
+    /// 写前拒绝回执保留固定阶段枚举与里程碑毫秒数，拒绝未知阶段名。
+    #[tokio::test]
+    async fn tui_diagnostic_captures_before_send_rejection_and_filters_stage() {
+        let (mut observer, store, _trace) = fixture_protocol(Some("anthropic_messages")).await;
+        let rejected = json!({
+            "type": "rejected",
+            "before_send": true,
+            "code": "request_cancelled",
+            "request_id": observer.record.attempt_id,
+            "account_id": 7,
+            "environment_id": "synthetic-agy",
+            "environment_generation": 3,
+            "backend": "agy_tui",
+            "protocol_version": 2,
+            "source_sha256": AGY_CANDIDATE_SHA256,
+            "adapter_revision": "a".repeat(64),
+            "credential_generation": 1,
+            "tui_diagnostic": {
+                "pre_write_stage": "wait_ready",
+                "ready_ms": 120,
+                "mcp_listed_ms": 240,
+                "cli_process_state": "S"
+            }
+        });
+        observer.source(&rejected);
+        assert!(observer.tui_diagnostic(&rejected));
+        observer.finish("transport_error", Some("first_output_timeout"));
+        store.flush().await.unwrap();
+        let detail = store.detail(&observer.record.request_id).await.unwrap();
+        let diagnostic = detail.attempts[0]
+            .context
+            .as_ref()
+            .unwrap()
+            .agy_tui_diagnostic
+            .as_ref()
+            .unwrap();
+        assert_eq!(diagnostic.pre_write_stage.as_deref(), Some("wait_ready"));
+        assert_eq!(diagnostic.ready_ms, Some(120));
+        assert_eq!(diagnostic.mcp_listed_ms, Some(240));
+        assert_eq!(diagnostic.cli_process_state.as_deref(), Some("S"));
+
+        // 未知阶段名必须丢弃，非 before_send 拒绝不提取诊断。
+        let (mut second, _store2, _trace2) = fixture_protocol(Some("anthropic_messages")).await;
+        let non_before = json!({
+            "type": "rejected",
+            "before_send": false,
+            "request_id": second.record.attempt_id,
+            "account_id": 7,
+            "environment_id": "synthetic-agy",
+            "environment_generation": 3,
+            "backend": "agy_tui",
+            "protocol_version": 2,
+            "source_sha256": AGY_CANDIDATE_SHA256,
+            "adapter_revision": "a".repeat(64),
+            "credential_generation": 1,
+            "tui_diagnostic": {"pre_write_stage": "wait_ready"}
+        });
+        second.source(&non_before);
+        assert!(!second.tui_diagnostic(&non_before));
+        let bad_stage = json!({
+            "type": "rejected",
+            "before_send": true,
+            "request_id": second.record.attempt_id,
+            "account_id": 7,
+            "environment_id": "synthetic-agy",
+            "environment_generation": 3,
+            "backend": "agy_tui",
+            "protocol_version": 2,
+            "source_sha256": AGY_CANDIDATE_SHA256,
+            "adapter_revision": "a".repeat(64),
+            "credential_generation": 1,
+            "tui_diagnostic": {"pre_write_stage": "arbitrary_stage", "ready_ms": 50}
+        });
+        assert!(second.tui_diagnostic(&bad_stage));
+        let second_diag = second
+            .record
+            .context
+            .as_ref()
+            .unwrap()
+            .agy_tui_diagnostic
+            .as_ref()
+            .unwrap();
+        assert!(second_diag.pre_write_stage.is_none());
+        assert_eq!(second_diag.ready_ms, Some(50));
     }
 
     /// 缺少合法修订的正文和取消回执均保留未知执行身份。@return 无。

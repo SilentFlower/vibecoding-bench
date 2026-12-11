@@ -51,9 +51,9 @@ v1 的 `updates/v3` 保持原发行格式并续签三十天有效期。新通道
 
 带 AGY 1.5.20 配套的账号镜像在 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz` 交付普通 V1 和 V2 两份配套。正常 `v3-build` 手动构建和 `v3-release` 同批构建由 `manage.py build` 编译并核验归档，发布前验收账号镜像内的实际字节。通过已验签发行的 `v3.json` 按仓库摘要拉取账号镜像，或从同批 `v3-images.tar.gz` 校验加载，两者均可恢复这份归档。
 
-归档长 330292 字节。V1 和 V2 都提供空闲证明与监督器 RSS，配合同批发送器回收完全空闲的高 RSS 监督器。两份内核均声明账号级子代理提示能力，V2 将位置冻结在会话检查点。V2 隔离同会话的 Messages 侧路查询，并在 worker 满载时允许 `WebFetch` 工具批次主动停放。配套网关按压缩及子代理派生前的公开键识别等待工具的侧路，已停放批次按回执的待领用状态继续授予隔离资格。同会话的 Messages 作业在途时，异文、无工具、无历史的 Messages 单轮核对防重回执后使用独立临时工作区。原轮和侧路可以共用模型和系统词。同系统词网页摘要的顺序隔离由网关侧路解绑承担。V2 在 17,500 token 安全预算内优先加载原生内置工具（核心工具优先、其余按体积补位，再分配 `mcp__*` 扩展工具），其余工具可通过 MCP 资源按需读取定义并调用；多工具批次在首个调用完成绑定后即交付整批计划，由 `deliver()` 承接原厂串行派发的后续工具。使用原厂默认系统词时，V2 保留空的 Agent 正文，惰性工具的加载指引随首轮或冷导入提交。原厂压缩越过上次指引或账号提醒的位置后，若仍在工具循环内则随紧接着的 MCP 工具回包补注一次，否则随下一条新用户消息补注一次。冷导入时，账号短提醒随当前问题或工具续答提示提交。V2 实时监控同时识别 `input_loop.go` 的 `SendUserMessage failed:`（含账号验证/资格拦截），并将完整多行原厂错误日志与验证链接随 `agy_tui_diagnostic` 关联至对应请求。
+归档长 332526 字节。V1 和 V2 都提供空闲证明与监督器 RSS，配合同批发送器回收完全空闲的高 RSS 监督器。两份内核均声明账号级子代理提示能力，V2 将位置冻结在会话检查点。V2 隔离同会话的 Messages 侧路查询，并在 worker 满载时允许 `WebFetch` 工具批次主动停放。配套网关按压缩及子代理派生前的公开键识别等待工具的侧路，已停放批次按回执的待领用状态继续授予隔离资格。同会话的 Messages 作业在途时，异文、无工具、无历史的 Messages 单轮核对防重回执后使用独立临时工作区。原轮和侧路可以共用模型和系统词。同系统词网页摘要的顺序隔离由网关侧路解绑承担。V2 在 17,500 token 安全预算内优先加载原生内置工具（核心工具优先、其余按体积补位，再分配 `mcp__*` 扩展工具），其余工具可通过 MCP 资源按需读取定义并调用；多工具批次在首个调用完成绑定后即交付整批计划，由 `deliver()` 承接原厂串行派发的后续工具。使用原厂默认系统词时，V2 保留空的 Agent 正文，惰性工具的加载指引随首轮或冷导入提交。原厂压缩越过上次指引或账号提醒的位置后，若仍在工具循环内则随紧接着的 MCP 工具回包补注一次，否则随下一条新用户消息补注一次。冷导入时，账号短提醒随当前问题或工具续答提示提交。V2 实时监控同时识别 `input_loop.go` 的 `SendUserMessage failed:`（含账号验证/资格拦截），并将完整多行原厂错误日志与验证链接随 `agy_tui_diagnostic` 关联至对应请求；同时记录写前各就绪阶段毫秒数与 `pre_write_stage` 诊断。
 
-V2 写完粘贴内容后等待 PTY 回显，收到后稳定 50 毫秒再独立写入回车。无回显时在 250 毫秒到期后提交。冷启动回显可能较晚，等待回显可以避免原厂在同一次读取中吞掉紧邻粘贴结束符的回车。回车发出前取消时清空提交状态并发送 Escape。同批网关在首输出超时后的同文重试中等待旧回执结算，再按回执认领可执行的新轮。
+V2 写完粘贴内容后会先通过 PTY 从端队列（`FIONREAD`）确认 CLI 已消费全部粘贴字节，再等待 PTY 回显并稳定 150 毫秒后独立写入回车（无回显 500 毫秒、总等待硬上限 1000 毫秒），避免冷启动或大正文场景下回车紧贴粘贴结束符被原厂吞键；回车发出前取消时清空提交状态并发送 Escape。受管刷新启用时，热续轮携未过期新代次可继续复用活体压缩进程而不必因原快照过期强制停放冷重放；首轮空会话在确认原厂未摄入且无对话档案时遇首输出超时可干净恢复空态，避免永久 409。同批网关在首输出超时后的同文重试中等待旧回执结算，再按回执认领可执行的新轮。
 
 在同批发行的源码目录操作。`AGY_RELEASE_MANIFEST` 指向已核验的 `v3.json`，`AGY_ENV_FILE` 和 `AGY_ENVIRONMENT_ID` 对应目标部署与反重力环境。在线或离线镜像加载沿上文入口。以下命令从已加载的同批镜像提取、校验并登记。
 
@@ -69,12 +69,12 @@ agy_registration_archive=agy-1.5.20-registered-candidates.tar.gz
 )
 (
     cd "$agy_registration_dir"
-    printf '%s  %s\n' 9c8d1739fff90bf2d397c0481f65fa404962149a2ed8cdf137ed9829e34c3306 "$agy_registration_archive" | sha256sum -c -
+    printf '%s  %s\n' d3e102327c68a2149dc6f43ce2a13c9fc6e648aeca2e2b6b438bd8fcfbb4ca21 "$agy_registration_archive" | sha256sum -c -
     tar --no-same-owner -xzf "$agy_registration_archive"
 )
 for agy_kernel in \
     3184a90c105e63453b55da97ea7b5268eb3f468f5285f5a904c557d6ea76af70 \
-    2e46eb4739331af1e1ec6a3f946fd771b81230313607200f1bff2089c6a49b3b; do
+    2bf0b4ba34983bb94321d163eefdefd8c47560155b35869874b58f48850b011e; do
     sudo python3 -B deploy/flower2api/manage.py stage-agy-kernel --env "$AGY_ENV_FILE" \
         --environment-id "$AGY_ENVIRONMENT_ID" --source "$agy_registration_dir/$agy_kernel/agy_runtime"
 done

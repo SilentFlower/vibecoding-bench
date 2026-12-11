@@ -78,18 +78,24 @@ def deadline(value: int, budget: int = REQUEST_SECONDS) -> float:
     return time.monotonic() + min(budget, remaining)
 
 
-def validate_snapshot(snapshot, config: dict) -> None:
-    """核对同账号未过期的访问凭据快照。@param snapshot 私有输入中的快照。@param config 冻结配置。@return 无。"""
+def validate_snapshot(snapshot, config: dict, *, allow_expired: bool = False) -> None:
+    """核对同账号的访问凭据快照。@param snapshot 私有输入中的快照。@param config 冻结配置。
+    @param allow_expired 仅在已核验同账号受管刷新新代次的热续轮中允许原快照到期。@return 无。
+    """
     if not isinstance(snapshot, dict) or set(snapshot) != {'account_id','credential_generation','access_token','expires_at','email'} or type(snapshot.get('account_id')) is not int or snapshot.get('account_id') != config['account_id'] or type(snapshot.get('credential_generation')) is not int or snapshot['credential_generation'] < 1:
         raise InputError('credential_binding_mismatch')
     access = snapshot['access_token']
-    if not isinstance(access,str) or not 1<=len(access)<=16384 or any(ord(c)<=32 or ord(c)>=127 for c in access) or type(snapshot['expires_at']) is not int or snapshot['expires_at']<=time.time()*1000 or not isinstance(snapshot['email'],str):
+    expiry_floor = 0 if allow_expired else time.time() * 1000
+    if not isinstance(access,str) or not 1<=len(access)<=16384 or any(ord(c)<=32 or ord(c)>=127 for c in access) or type(snapshot['expires_at']) is not int or snapshot['expires_at']<=expiry_floor or not isinstance(snapshot['email'],str):
         raise InputError('invalid_access_snapshot')
 
 
-def validate_submission(value: dict, config: dict, *, generation_seconds: int = GENERATION_SECONDS) -> dict:
+def validate_submission(value: dict, config: dict, *, generation_seconds: int = GENERATION_SECONDS,
+                        allow_expired_snapshot: bool = False) -> dict:
     """核对受信账号、调用方和凭据快照。@param value 私有输入。@param config 冻结配置。
-    @param generation_seconds 当前入口核验过的生成预算。@return 独立请求副本。
+    @param generation_seconds 当前入口核验过的生成预算。
+    @param allow_expired_snapshot 热续轮携带有效受管刷新代次时允许原快照仅豁免过期检查。
+    @return 独立请求副本。
     """
     if not isinstance(value, dict) or type(value.get('schema_version')) is not int or value['schema_version'] != 1:
         raise InputError('invalid_submission')
@@ -113,7 +119,7 @@ def validate_submission(value: dict, config: dict, *, generation_seconds: int = 
         uuid.UUID(value['request_id'])
     except (ValueError, AttributeError):
         raise InputError('invalid_request_id') from None
-    validate_snapshot(value['credential_snapshot'], config)
+    validate_snapshot(value['credential_snapshot'], config, allow_expired=allow_expired_snapshot)
     if not warm and (not valid_model_mapping(value['model'], value['native_model']) or not isinstance(value['body'], dict)):
         raise InputError('invalid_model_or_body')
     if value['type'] == 'search':

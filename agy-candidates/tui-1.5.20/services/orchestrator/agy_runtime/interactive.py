@@ -57,9 +57,10 @@ MANAGED_REFRESH = True
 TRANSCRIPT = Path('.gemini/antigravity-cli/brain')
 READY = b'? for shortcuts'
 TERMINAL_STOP_SECONDS = 2
-# 冷启动回显有延迟。读到回显后给原厂留出重绘时间，无回显时按上限提交。
-PASTE_ECHO_TIMEOUT_SECONDS = .25
-PASTE_SETTLE_SECONDS = .05
+# 等待原厂从 PTY 从端消费完粘贴并完成重绘静默后再独立写入回车；有上限防止持续重绘或静默终端饿死提交。
+PASTE_ECHO_TIMEOUT_SECONDS = .5
+PASTE_SETTLE_SECONDS = .15
+PASTE_MAX_WAIT_SECONDS = 1.
 LIVE_TEXT_POLL_SECONDS = .05
 # 一轮进行中读取本进程 CLI 日志的间隔。终端出现原厂错误卡时立即读取。
 LIVE_ERROR_POLL_SECONDS = .5
@@ -764,13 +765,26 @@ def _executor_line(line, relay_refused=False):
     return 'terminal', {}
 
 
+def _log_names(home):
+    """列出当前 HOME 下已有的原生 CLI 日志文件名，用于隔离新进程的日志边界。
+    @param home 原生 HOME。@return 日志文件名集合。
+    """
+    folder = home / TRANSCRIPT.parent / 'log'
+    try:
+        if not folder.is_dir() or folder.resolve() != folder:
+            return set()
+        return {path.name for path in folder.glob('cli-*.log')}
+    except OSError:
+        return set()
+
+
 class _ExecutorWatch:
     """一轮进行中增量读取本进程 CLI 日志，识别原厂已放弃本轮的执行器与发送失败错误。"""
 
-    def __init__(self, home, terminal, cursor, relay=None):
+    def __init__(self, home, terminal, cursor, relay=None, *, known=None):
         """冻结本轮的日志起点和已有错误卡。
         @param home 原生 HOME。@param terminal 本轮终端。@param cursor 提交前的日志坐标或空。
-        @param relay 监督器的受管刷新代理或空。@return 无。
+        @param relay 监督器的受管刷新代理或空。@param known 启动新进程前已存在的日志文件名集合。@return 无。
         """
         self.folder = home / TRANSCRIPT.parent / 'log'
         self.terminal = terminal
@@ -778,7 +792,7 @@ class _ExecutorWatch:
         self.started = time.monotonic()
         self.old_ids = {row for row in terminal.projection._visible_rows() if row.startswith('Error ID: ')}
         # 提交时已有的其他日志属于此前的进程，本轮只沿坐标或之后新建的日志读取。
-        self.known = self._names()
+        self.known = set(known) if known is not None else self._names()
         self.file = cursor[:3] if cursor else None
         self.origin = self.offset = cursor[3] if cursor else 0
         self.partial = b''
@@ -1026,6 +1040,12 @@ class TextProjection:
 class Terminal:
     """一个由固定原厂程序占用的私有 PTY。"""
 
+    prompt_submit_at = None
+    prompt_submit_cap = None
+    awaiting_paste_echo = False
+    before_prompt_write = None
+    prompt_write_diagnostic = None
+
     def __init__(self, image, home, work, model, proxy, resume, compact='', trust=None):
         """建立交互进程。@param image 封存 ELF FD。@param home 账号私有目录。
         @param work 本会话工作区。@param model 已选模型。@param proxy 既有代理。
@@ -1035,6 +1055,7 @@ class Terminal:
         self.pending = bytearray()
         self.before_prompt_write = None
         self.prompt_submit_at = None
+        self.prompt_submit_cap = None
         self.awaiting_paste_echo = False
         self.prompt_write_diagnostic = None
         self.recent = b''
@@ -1075,6 +1096,21 @@ class Terminal:
         finally:
             os.close(slave)
 
+    def _pending_input_bytes(self):
+        """读取非规范模式 PTY 从端尚未被原厂进程消费的字节数。@return 未读字节数，无法探测时返回空。"""
+        if self.master is None:
+            return None
+        with suppress(OSError, termios.error):
+            peer = fcntl.ioctl(self.master, TIOCGPTPEER, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK | os.O_CLOEXEC)
+            try:
+                # 规范模式会隐藏尚未成行的输入，省略该情况下的队列读数。
+                if not termios.tcgetattr(peer)[3] & termios.ICANON:
+                    queued, = struct.unpack('I', fcntl.ioctl(peer, termios.FIONREAD, struct.pack('I', 0)))
+                    return queued
+            finally:
+                os.close(peer)
+        return None
+
     def advance(self, until, cancelled):
         """推进 PTY 输入和读取，使用原请求截止。@param until 单调截止。@param cancelled 原取消通知。@return 是否收到新的终端输出。"""
         if cancelled.is_set():
@@ -1085,9 +1121,20 @@ class Terminal:
             raise InputError('request_deadline_exceeded')
         if self.process.poll() is not None:
             raise InputError('agy_tui_process_ended')
-        submit = self.prompt_submit_at is not None and now >= self.prompt_submit_at
-        if self.prompt_submit_at is not None and not submit:
-            remaining = min(remaining, self.prompt_submit_at - now)
+        waiting_submit = self.prompt_submit_at is not None and self.prompt_submit_at != inf
+        drained = True
+        if waiting_submit:
+            queued = self._pending_input_bytes()
+            # 只要从端 PTY 队列仍有未读粘贴字节或主端还有待写回包，就不能计时或写入回车，
+            # 防止回车与粘贴结束符 \x1b[201~ 合并进同一次读取而被编辑区吞掉。
+            drained = not self.pending and (queued is None or queued == 0)
+            if not drained:
+                self.prompt_submit_at = max(self.prompt_submit_at, now + PASTE_ECHO_TIMEOUT_SECONDS)
+                if self.prompt_submit_cap is not None:
+                    self.prompt_submit_cap = max(self.prompt_submit_cap, now + PASTE_MAX_WAIT_SECONDS)
+        submit = waiting_submit and drained and now >= self.prompt_submit_at
+        if waiting_submit and not submit:
+            remaining = min(remaining, max(0., self.prompt_submit_at - now))
         readable, writable, _ = select.select([self.master], [self.master] if self.pending or submit else [],
                                               [], min(remaining, .05))
         if readable:
@@ -1108,11 +1155,29 @@ class Terminal:
             if b'Error ID:' in incoming:
                 self.has_error_card = True
             self.projection.feed(block)
-            if self.awaiting_paste_echo:
-                self.awaiting_paste_echo = False
-                self.prompt_submit_at = time.monotonic() + PASTE_SETTLE_SECONDS
-                # 回显和兜底可能同时就绪，回显到达后按稳定窗口提交。
-                submit = False
+            if waiting_submit:
+                # 若等待期间原厂刚刚消费完粘贴并立即输出回显，即时复核从端队列，避免漏掉首帧回显。
+                if not drained and not self.pending:
+                    queued = self._pending_input_bytes()
+                    drained = queued is None or queued == 0
+                if drained and not self.pending:
+                    read_now = time.monotonic()
+                    cap = self.prompt_submit_cap
+                    settled = (min(read_now + PASTE_SETTLE_SECONDS, cap)
+                               if cap is not None else read_now + PASTE_SETTLE_SECONDS)
+                    if self.awaiting_paste_echo:
+                        self.awaiting_paste_echo = False
+                        self.prompt_submit_at = settled
+                        # 回显和兜底可能同时就绪，回显到达后按静默稳定窗口提交。
+                        submit = False
+                    elif settled > self.prompt_submit_at:
+                        # 大正文分帧重绘期间顺延静默窗口，但受 prompt_submit_cap 封顶，避免持续重绘饿死提交。
+                        self.prompt_submit_at = settled
+                        if read_now < self.prompt_submit_at:
+                            submit = False
+                elif self.pending:
+                    # 终端查询回包须优先于提交回车写出。
+                    submit = False
         if writable and (self.pending or submit):
             if (submit or self.before_prompt_write is not None) and cancelled.is_set():
                 raise InputError('request_cancelled')
@@ -1120,13 +1185,15 @@ class Terminal:
                 # 本次写可能只交付部分字节，写入开始后由宿主按状态待核对处理。
                 before_write, self.before_prompt_write = self.before_prompt_write, None
                 before_write()
+            send_enter = submit and not self.pending
             try:
-                count = os.write(self.master, b'\r' if submit else self.pending)
+                count = os.write(self.master, b'\r' if send_enter else self.pending)
             except BlockingIOError:
                 return bool(readable)
-            if submit:
+            if send_enter:
                 if count:
                     self.prompt_submit_at = None
+                    self.prompt_submit_cap = None
                     self.awaiting_paste_echo = False
                     diagnostic, self.prompt_write_diagnostic = self.prompt_write_diagnostic, None
                     if diagnostic is not None:
@@ -1134,8 +1201,10 @@ class Terminal:
             else:
                 del self.pending[:count]
                 if self.prompt_submit_at == inf and not self.pending:
+                    done_at = time.monotonic()
                     self.awaiting_paste_echo = True
-                    self.prompt_submit_at = time.monotonic() + PASTE_ECHO_TIMEOUT_SECONDS
+                    self.prompt_submit_at = done_at + PASTE_ECHO_TIMEOUT_SECONDS
+                    self.prompt_submit_cap = done_at + PASTE_MAX_WAIT_SECONDS
         return bool(readable)
 
     def redraw(self):
@@ -1155,6 +1224,7 @@ class Terminal:
         self.pending.extend(b'\x1b[200~' + prompt.encode() + b'\x1b[201~')
         # 全部粘贴字节写完才开始计时，短写或反压期间仍在粘贴阶段。
         self.prompt_submit_at = inf
+        self.prompt_submit_cap = None
         self.awaiting_paste_echo = False
         self.prompt_write_diagnostic = diagnostic
 
@@ -1166,15 +1236,9 @@ class Terminal:
                 diagnostic.facts['cli_process_state'] = state.decode('ascii')
         except (OSError, IndexError):
             pass
-        with suppress(OSError, termios.error):
-            peer = fcntl.ioctl(self.master, TIOCGPTPEER, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK | os.O_CLOEXEC)
-            try:
-                # 规范模式会隐藏尚未成行的输入，省略该情况下的队列读数。
-                if not termios.tcgetattr(peer)[3] & termios.ICANON:
-                    queued, = struct.unpack('I', fcntl.ioctl(peer, termios.FIONREAD, struct.pack('I', 0)))
-                    diagnostic.facts['pty_pending_input_bytes'] = queued
-            finally:
-                os.close(peer)
+        queued = self._pending_input_bytes()
+        if queued is not None:
+            diagnostic.facts['pty_pending_input_bytes'] = queued
 
     def close(self):
         """关闭原 PTY 并收口原进程组。@return 进程退出码。"""
@@ -1401,6 +1465,30 @@ def checkpoint_unchanged(home, session, step, model):
         return False
 
 
+def session_unstarted(home):
+    """核对首轮退出进程从未写入任何原厂对话或步骤档案。@param home 原进程目录。@return 确认未产生对话记录时为真。"""
+    try:
+        brain = home / TRANSCRIPT
+        conversations = home / TRANSCRIPT.parent / 'conversations'
+        if brain.is_symlink() or conversations.is_symlink():
+            return False
+        if brain.exists():
+            if not brain.is_dir():
+                return False
+            for entry in brain.iterdir():
+                if _native_id(entry):
+                    return False
+        if conversations.exists():
+            if not conversations.is_dir():
+                return False
+            for entry in conversations.iterdir():
+                if entry.suffix == '.db':
+                    return False
+        return True
+    except (OSError, AttributeError, TypeError, ValueError):
+        return False
+
+
 class Conversation:
     """保留同一受管会话的真实 PTY 和当前档案坐标。"""
 
@@ -1448,6 +1536,7 @@ class Conversation:
             self.work = work
             if self.resume and not (self.home / '.gemini/antigravity-cli/conversations' / (self.resume + '.db')).is_file():
                 raise InputError('agy_tui_session_missing')
+            self._startup_logs = _log_names(self.home)
             self.terminal = Terminal(image, self.home, work, model, proxy, self.resume, compact, self.trust)
         except Exception:
             if self.caller:
@@ -1470,83 +1559,140 @@ class Conversation:
         @return 同轮未发正文与用量。
         """
         terminal = self.terminal
-        if not self.ready:
-            while READY not in ANSI.sub(b'', terminal.recent):
-                terminal.advance(until, cancelled)
-            # 原厂可以在工具发现期间重绘冷恢复的历史。就绪提示一经读到即可保留。
-            while self.caller and not self.caller.listed(self.home):
-                terminal.advance(until, cancelled)
-            self.ready = True
-        if self.interrupted_step is not None:
-            self._continue_interrupted(until, cancelled)
-        if self.prompt is not None:
-            raise InputError('agy_tui_session_busy')
-        if self.importing:
-            prompt = self.history.prompt(prompt, self.page_reader, current_image_count=len(images))
-            images = [*self.history.images, *images]
-            self.history.images.clear()
-            self.importing = False
-        elif self.pending_seed is not None:
-            image, proxy, steps, history_images = self.pending_seed
-            if history_images:
-                prompt += f'\n\n附件按顺序排列，前 {len(history_images)} 张是旧对话中编号的图片。'
-                if images:
-                    prompt += f'后 {len(images)} 张是本轮用户的图片。'
-                images = [*history_images, *images]
-            if len(('<USER_REQUEST>\n' + editor_prompt(prompt) + '\n</USER_REQUEST>\n').encode()) > tui_history.NATIVE_USER_BYTES:
-                raise InputError('agy_tui_input_unsupported', field='/body/contents')
-            if steps:
-                terminal = self._resume_seed(image, proxy, steps, until, cancelled)
-            self.pending_seed = None
-            del steps, history_images
-        tui_history.attach_images(images, self.work, terminal, until, cancelled,
-                                  clear_previous=self.input_image_count > 0)
-        self.input_image_count = len(images)
-        # 图片已进入原厂编辑区，长流期间只需保留附件数量核对转录。
-        del images
-        # 固定说明占据编辑器命令位，原始问题仍完整出现在同一条用户输入里。
-        prompt = editor_prompt(prompt)
-        self.prompt = prompt
-        self.after_planner = None
-        # 工具卡片和批准提示有独立的终端重绘。使用原生步骤的精确正文。
-        projection = terminal.projection if project and not self.caller else None
-        if projection:
-            projection.begin(prompt)
-        terminal.has_error_card = False
-        watch = _ExecutorWatch(self.home, terminal, _log_cursor(self.home, terminal.projection), self.relay)
-        terminal.send(prompt, before_write=before_write, diagnostic=diagnostic)
+        startup_logs = getattr(self, '_startup_logs', None) if not self.ready else None
+        watch = _ExecutorWatch(
+            self.home,
+            terminal,
+            None if startup_logs is not None else _log_cursor(self.home, terminal.projection),
+            self.relay,
+            known=startup_logs,
+        )
+        stage = None
+        sent_prompt = False
         try:
+            if not self.ready:
+                stage = 'wait_ready'
+                while READY not in ANSI.sub(b'', terminal.recent):
+                    terminal.advance(until, cancelled)
+                if diagnostic is not None:
+                    diagnostic.observe('ready_ms')
+                # 原厂可以在工具发现期间重绘冷恢复的历史。就绪提示一经读到即可保留。
+                if self.caller:
+                    stage = 'mcp_list'
+                    while not self.caller.listed(self.home):
+                        terminal.advance(until, cancelled)
+                    if diagnostic is not None:
+                        diagnostic.observe('mcp_listed_ms')
+                self.ready = True
+            if self.interrupted_step is not None:
+                stage = 'continue_interrupted'
+                self._continue_interrupted(until, cancelled)
+            if self.prompt is not None:
+                raise InputError('agy_tui_session_busy')
+            if self.importing:
+                prompt = self.history.prompt(prompt, self.page_reader, current_image_count=len(images))
+                images = [*self.history.images, *images]
+                self.history.images.clear()
+                self.importing = False
+            elif self.pending_seed is not None:
+                image, proxy, steps, history_images = self.pending_seed
+                if history_images:
+                    prompt += f'\n\n附件按顺序排列，前 {len(history_images)} 张是旧对话中编号的图片。'
+                    if images:
+                        prompt += f'后 {len(images)} 张是本轮用户的图片。'
+                    images = [*history_images, *images]
+                if len(('<USER_REQUEST>\n' + editor_prompt(prompt) + '\n</USER_REQUEST>\n').encode()) > tui_history.NATIVE_USER_BYTES:
+                    raise InputError('agy_tui_input_unsupported', field='/body/contents')
+                if steps:
+                    def set_seed_stage(name):
+                        nonlocal stage
+                        stage = name
+                    terminal = self._resume_seed(image, proxy, steps, until, cancelled,
+                                                 diagnostic=diagnostic, on_stage=set_seed_stage)
+                    watch = _ExecutorWatch(self.home, terminal, _log_cursor(self.home, terminal.projection), self.relay)
+                self.pending_seed = None
+                del steps, history_images
+            if images or self.input_image_count > 0:
+                stage = 'attach_images'
+                tui_history.attach_images(images, self.work, terminal, until, cancelled,
+                                          clear_previous=self.input_image_count > 0)
+                if diagnostic is not None and images:
+                    diagnostic.observe('images_attached_ms')
+            self.input_image_count = len(images)
+            # 图片已进入原厂编辑区，长流期间只需保留附件数量核对转录。
+            del images
+            # 固定说明占据编辑器命令位，原始问题仍完整出现在同一条用户输入里。
+            prompt = editor_prompt(prompt)
+            self.prompt = prompt
+            self.after_planner = None
+            # 工具卡片和批准提示有独立的终端重绘。使用原生步骤的精确正文。
+            projection = terminal.projection if project and not self.caller else None
+            if projection:
+                projection.begin(prompt)
+            terminal.has_error_card = False
+            watch = _ExecutorWatch(self.home, terminal, _log_cursor(self.home, terminal.projection), self.relay)
+            stage = 'prompt_write'
+            terminal.send(prompt, before_write=before_write, diagnostic=diagnostic)
+            sent_prompt = True
             return self._wait(until, cancelled, projection, project, project_tool,
                               allow_empty_suggestion=allow_empty_suggestion, diagnostic=diagnostic, watch=watch)
         except Exception as error:
+            current_terminal = self.terminal
             if diagnostic is not None:
+                written = 'prompt_written_ms' in diagnostic.facts
+                if not written and stage is not None:
+                    diagnostic.facts['pre_write_stage'] = stage
                 if (isinstance(error, InputError) and str(error) in ('request_cancelled', 'request_deadline_exceeded')
-                        and 'prompt_written_ms' in diagnostic.facts and 'cli_input_ms' not in diagnostic.facts):
-                    terminal.observe_input_stall(diagnostic)
+                        and 'cli_input_ms' not in diagnostic.facts):
+                    current_terminal.observe_input_stall(diagnostic)
+                active_watch = watch
+                if not written and active_watch.terminal is not current_terminal:
+                    active_watch = _ExecutorWatch(
+                        self.home,
+                        current_terminal,
+                        None,
+                        self.relay,
+                        known=getattr(self, '_startup_logs', None),
+                    )
                 diagnostic.failure(
                     error,
-                    watch.cursor() if ('prompt_written_ms' in diagnostic.facts
-                                       or isinstance(error, InputError) and str(error) == 'agy_tui_process_ended') else None,
-                    relay_refused=watch.relay_refused())
-            if isinstance(error, InputError) and str(error) == 'request_cancelled':
+                    active_watch.cursor(),
+                    relay_refused=active_watch.relay_refused())
+            if sent_prompt and isinstance(error, InputError) and str(error) == 'request_cancelled':
                 self._interrupt()
             raise
         finally:
-            terminal.prompt_write_diagnostic = None
+            self.terminal.prompt_write_diagnostic = None
 
-    def _resume_seed(self, image, proxy, steps, until, cancelled):
+    def _resume_seed(self, image, proxy, steps, until, cancelled, *, diagnostic=None, on_stage=None):
+        def mark(name):
+            if on_stage is not None:
+                on_stage(name)
+
+        mark('seed_db')
         # 空编辑器就绪时原厂已冻结本账号的 Agent 配置。关闭后才写入历史，避免并发改写原生库。
         self.terminal.close()
         if self.caller:
             # 工具信箱跨两次启动复用。旧进程完成的 tools/list 无法证明本次已经发现工具。
             (self.caller.folder / 'listed').unlink(missing_ok=True)
         self.resume, self.cursor = tui_native_history.seed(self.home, steps)
+        if diagnostic is not None:
+            diagnostic.observe('history_seed_ms')
+        self._startup_logs = _log_names(self.home)
         self.terminal = terminal = Terminal(image, self.home, self.work, self.model, proxy, self.resume, self.compact,
                                             self.trust)
+        mark('seed_wait_ready')
         while READY not in ANSI.sub(b'', terminal.recent):
             terminal.advance(until, cancelled)
-        while self.caller and not self.caller.listed(self.home):
-            terminal.advance(until, cancelled)
+        if diagnostic is not None:
+            diagnostic.observe('seed_ready_ms')
+        if self.caller:
+            mark('seed_mcp_list')
+            while not self.caller.listed(self.home):
+                terminal.advance(until, cancelled)
+            if diagnostic is not None:
+                diagnostic.observe('seed_mcp_listed_ms')
+        mark('seed_adopted')
         cursor = _log_cursor(self.home, terminal.projection)
         if cursor is None or not self._seed_adopted(cursor[0]):
             raise InputError('agy_tui_history_unverified', field='/body/contents')
@@ -1568,6 +1714,7 @@ class Conversation:
         terminal.pending.clear()
         terminal.before_prompt_write = None
         terminal.prompt_submit_at = None
+        terminal.prompt_submit_cap = None
         terminal.awaiting_paste_echo = False
         terminal.prompt_write_diagnostic = None
         if unsubmitted or not self.alive():
@@ -1785,7 +1932,12 @@ def run_turn(image, folder, snapshot, proxy, model, prompt, until, cancelled, pr
     @param diagnostic 本轮诊断或空。@param compact 账号自动压缩阈值，空串沿用原厂默认。
     @param relay 监督器的受管刷新代理或空。@return 原厂会话、步骤、未发正文和实际用量。
     """
-    actor = Conversation(image, folder, snapshot, proxy, model, previous, system=system, compact=compact, relay=relay)
+    try:
+        actor = Conversation(image, folder, snapshot, proxy, model, previous, system=system, compact=compact, relay=relay)
+    except Exception:
+        if diagnostic is not None and 'pre_write_stage' not in diagnostic.facts:
+            diagnostic.facts['pre_write_stage'] = 'spawn_worker'
+        raise
     try:
         return actor.ask(prompt, until, cancelled, project=project, before_write=before_write, diagnostic=diagnostic)
     finally:

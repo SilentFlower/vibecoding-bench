@@ -342,6 +342,8 @@ class TurnJob:
     parkable: bool = False
     park_requested: bool = False
     text_followup: bool = False
+    relay_enabled: bool = False
+    wait_cap: float | None = None
     search_cancelled: threading.Event | None = None
 
 
@@ -419,11 +421,31 @@ class TuiSupervisor:
         return {'relay': self.relay} if self.relay is not None and getattr(module, 'MANAGED_REFRESH', False) else {}
 
     def _record_refresh(self, snapshot):
-        """保留代次最新、到期最晚的网关快照。调用方持有条件锁。@param snapshot 已核验快照。@return 无。"""
+        """保留代次最新、到期最晚的网关快照，并同步延长可受管刷新的等待工具轮截止。调用方持有条件锁。
+        @param snapshot 已核验快照。@return 无。
+        """
         current = self.refresh_snapshot
         if current is None or (snapshot['credential_generation'], snapshot['expires_at']) > (
                 current['credential_generation'], current['expires_at']):
             self.refresh_snapshot = dict(snapshot)
+            self._extend_relay_waiters()
+
+    def _extend_relay_waiters(self):
+        """受管刷新收到更晚到期的快照时，按 TOOL_WAIT_SECONDS 上限同步延长等待中的可停放工具轮。
+        调用方持有条件锁。@return 无。
+        """
+        refresh = self.refresh_snapshot
+        if refresh is None or not self.jobs:
+            return
+        now_ms = time.time_ns() // 1_000_000
+        now_mono = time.monotonic()
+        target = now_mono + max(0, (refresh['expires_at'] - now_ms) / 1000)
+        for job in self.jobs.values():
+            if (job.relay_enabled and job.wait_cap is not None and job.calls
+                    and job.following is None and not job.park_requested and not job.cancelled.is_set()):
+                extended = min(job.wait_cap, target)
+                if extended > job.until:
+                    job.until = extended
 
     def emit(self, kind, request_id=None, **fields):
         """发出与原环境绑定的控制回执。@param kind 事件名。@param request_id 原作业。@param fields 回执字段。@return 无。"""
@@ -479,23 +501,33 @@ class TuiSupervisor:
                 or type(history_fork) is not bool or history_fork and followup):
             raise InputError('agy_tui_projection_invalid')
         generation_seconds = TUI_STREAM_SECONDS if projection else GENERATION_SECONDS
+        original = raw.get('previous_tool_attempt')
+        expected_revision = raw.get('previous_tool_revision')
+        relayed = raw.get('credential_relay')
+        if relayed is not None:
+            # 热续轮仍以开出工具时的快照核对归属；新代次只交给本机刷新端点，且必须未过期。
+            validate_snapshot(relayed, self.config)
+        # 仅当本监督器已启用受管刷新、本次属于热续轮且携带未过期新代次时，才允许原快照仅豁免过期检查。
+        allow_expired_snapshot = (
+            original is not None
+            and expected_revision is not None
+            and relayed is not None
+            and self.relay is not None
+        )
         value = validate_submission({key: item for key, item in raw.items()
             if key not in ('client_session', 'tui_projection', 'messages_history', 'previous_tool_attempt',
                            'previous_tool_revision', 'tui_tool_followup', 'tui_tool_history_verified',
                            'tui_history_fork', 'auto_compact_override', 'credential_relay')}, self.config,
-            generation_seconds=generation_seconds)
-        relayed = raw.get('credential_relay')
-        if relayed is not None:
-            # 热续轮仍以开出工具时的快照核对归属；新代次只交给本机刷新端点。
-            validate_snapshot(relayed, self.config)
+            generation_seconds=generation_seconds,
+            allow_expired_snapshot=allow_expired_snapshot)
+        if relayed is not None and relayed['credential_generation'] < value['credential_snapshot']['credential_generation']:
+            raise InputError('invalid_access_snapshot')
         value['auto_compact_override'] = auto_compact.normalize(raw.get('auto_compact_override'))
         value['messages_history'] = raw.get('messages_history') is True
         value['tui_projection'] = projection
         value['history_prompt_key'] = verified_history or history_fork
         body = value['body']
         value['generation_config'] = body.get('generationConfig', {})
-        original = raw.get('previous_tool_attempt')
-        expected_revision = raw.get('previous_tool_revision')
         if (original is None) != (expected_revision is None):
             raise InputError('tool_continuation_identity')
         if followup and original is not None:
@@ -585,9 +617,7 @@ class TuiSupervisor:
                 raise InputError('request_already_registered')
             if original is not None:
                 # 同一作业用原快照完成接续。新作业的凭据高水位只约束新进程。
-                self._attach(original, value, until, scope, expected_revision)
-                if relayed is not None:
-                    self._record_refresh(relayed)
+                self._attach(original, value, until, scope, expected_revision, relayed=relayed)
                 return
             if generation < self.credential_generation or generation == self.credential_generation and token != self.credential_identity:
                 raise InputError('stale_credential_generation')
@@ -946,7 +976,7 @@ class TuiSupervisor:
         self._project_system(value, previous.get('effective_progress_prompt'), previous.get('effective_subagent_prompt'))
         return previous.get('agent_system_sha256') != value['agent_system_sha256']
 
-    def _attach(self, previous, value, until, scope, revision):
+    def _attach(self, previous, value, until, scope, revision, *, relayed=None):
         original = self.jobs.get(previous) if isinstance(previous, str) else None
         if original is None:
             raise InputError('agy_tui_history_unverified')
@@ -954,8 +984,14 @@ class TuiSupervisor:
                 or value['api_token_id'] != original.api_token_id
                 or value['credential_snapshot'] != original.value['credential_snapshot']):
             raise InputError('tool_continuation_identity')
+        if value['credential_snapshot']['expires_at'] <= time.time() * 1000:
+            # 原快照已过期时，原作业必须已启用受管刷新且本次携带未过期的同账号新代次。
+            if not original.relay_enabled or relayed is None:
+                raise InputError('invalid_access_snapshot')
         if original.following:
             raise InputError('agy_tui_session_busy')
+        if relayed is not None:
+            self._record_refresh(relayed)
         if original.park_requested or original.cancelled.is_set() or time.monotonic() >= original.until:
             raise InputError('agy_tui_history_cancelled')
         if any(value[key] != original.value[key] for key in ('model', 'native_model')):
@@ -1363,10 +1399,15 @@ class TuiSupervisor:
                         agent_options['native_history'] = native_history
                     elif legacy_history:
                         agent_options['history'] = value.pop('client_history', None)
-                    actor = module.Conversation(image, native_root, value['credential_snapshot'], self.config['proxy_url'],
-                        value['model'], ready, **agent_options,
-                        **({'tools': value['tool_definitions']} if value['tool_definitions'] else {}),
-                        **({'compact': compact} if compact else {}), **self._relay_options(module))
+                    try:
+                        actor = module.Conversation(image, native_root, value['credential_snapshot'], self.config['proxy_url'],
+                            value['model'], ready, **agent_options,
+                            **({'tools': value['tool_definitions']} if value['tool_definitions'] else {}),
+                            **({'compact': compact} if compact else {}), **self._relay_options(module))
+                    except Exception:
+                        if diagnostic is not None and 'pre_write_stage' not in diagnostic.facts:
+                            diagnostic.facts['pre_write_stage'] = 'spawn_worker'
+                        raise
                 native_history = None
                 agent_options.clear()
                 if diagnostic is not None and getattr(module, 'AUTO_COMPACT', False):
@@ -1549,6 +1590,12 @@ class TuiSupervisor:
                                                                'provider_http_status', 'error_code'}
                             and plain_input
                             and interactive.checkpoint_unchanged(actor.home, ready['session'], ready['step'], value['model']))
+            empty_timeout = (scoped and not ready and not imported and actor and not waiting_tools and current is value
+                             and (deadline_exceeded or timeout_cancelled)
+                             and diagnostic is not None and 'prompt_written_ms' in diagnostic.facts
+                             and not diagnostic.facts.keys() & {'cli_input_ms', 'native_model_step_ms', 'native_output_ms',
+                                                                'provider_http_status', 'error_code'}
+                             and interactive.session_unstarted(actor.home))
             parked_timeout = (scoped and previous and previous.get('parked_tool') and actor
                               and not actor.alive() and not waiting_tools and current is value
                               and (deadline_exceeded or timeout_cancelled))
@@ -1571,6 +1618,12 @@ class TuiSupervisor:
                 if required_actor and isinstance(error, InputError) and str(error) == 'agy_tui_process_ended':
                     raise BeforeSendRejected(InputError('agy_tui_session_uncertain')) from None
                 raise BeforeSendRejected(error) from error
+            elif empty_timeout:
+                # 首轮空会话虽已写入 PTY，但原厂未摄入输入且磁盘无任何对话/库文件；
+                # 进程已关闭，安全恢复为空会话避免残留 phase=active 导致后续重试永久 409。
+                with self.condition:
+                    if not self.closed:
+                        atomic_json(state, restore)
             elif (scoped and (closed_tool_cancel or recoverable_tool
                     or not waiting_tools and (not ready or 'history_key' in ready)
                     and (text_timeout or parked_timeout or current is not value or not cancelled.is_set()))):
@@ -1764,11 +1817,16 @@ class TuiSupervisor:
                 park_key = _history_key(model_turn, prefix_key) if original.parkable else None
                 del model_parts, model_turn, full_text
                 original.text_followup = getattr(chosen[3], 'TOOL_TEXT_FOLLOWUP', False) is True
-                # 可停放轮次在受管刷新启用时跟随网关最新快照，原快照到期后由网关停放并按历史接续；不可停放轮次仍受原快照到期约束，避免白占工位。
-                refresh = self.refresh_snapshot if original.parkable and self._relay_options(chosen[3]) else None
+                # 可停放轮次在受管刷新启用时跟随网关最新快照，原快照到期后可继续热续轮或按需停放；不可停放轮次仍受原快照到期约束，避免白占工位。
+                original.relay_enabled = bool(original.parkable and self._relay_options(chosen[3]))
+                refresh = self.refresh_snapshot if original.relay_enabled else None
                 valid_until = max(expires_at, refresh['expires_at']) if refresh else expires_at
-                expires = min(valid_until, time.time_ns() // 1_000_000 + TOOL_WAIT_SECONDS * 1000)
-                original.until = time.monotonic() + max(0, (expires - time.time_ns() // 1_000_000) / 1000)
+                now_ms = time.time_ns() // 1_000_000
+                cap_ms = now_ms + TOOL_WAIT_SECONDS * 1000
+                expires = min(valid_until, cap_ms)
+                now_mono = time.monotonic()
+                original.wait_cap = now_mono + TOOL_WAIT_SECONDS
+                original.until = now_mono + max(0, (expires - now_ms) / 1000)
                 self._response(value, revision, session, worker, answer['text'], answer['usage'],
                                output_tokens=answer.get('output_tokens'), calls=calls)
                 self.emit('native_event', request_id, adapter_revision=revision, credential_generation=generation,
@@ -1795,9 +1853,11 @@ class TuiSupervisor:
                         timeout=max(0, original.until - time.monotonic()) + SEARCH_STOP_SECONDS)
                 if original.following is None or cancelled.is_set():
                     if original.park_requested and not cancelled.is_set():
+                        latest = self.refresh_snapshot if original.relay_enabled else None
+                        park_expires = min(max(expires_at, latest['expires_at']) if latest else expires_at, cap_ms)
                         raise ParkToolTurn({'prefix_count': prefix_count, 'prefix_key': prefix_key,
                             'calls': calls, 'model_key': original.model_key,
-                            'tool_definitions': value['tool_definitions'], 'expires_at_ms': expires,
+                            'tool_definitions': value['tool_definitions'], 'expires_at_ms': park_expires,
                             'credential_generation': generation}, park_key)
                     raise InputError('request_cancelled' if cancelled.is_set() else 'tool_completion_failed')
                 original.cancellable = False
@@ -2029,6 +2089,8 @@ class TuiSupervisor:
                     if local_rejection:
                         proof = ({'before_send': True, 'credential_generation': generation}
                                  if isinstance(local_rejection, BeforeSendRejected) else {})
+                        if isinstance(local_rejection, BeforeSendRejected) and diagnostic is not None and diagnostic.facts:
+                            proof['tui_diagnostic'] = diagnostic.facts
                         terminal_event('rejected', request_id, code=str(local_rejection),
                                        capture_status=self._capture_status(value['capture_enabled']),
                                        **proof,

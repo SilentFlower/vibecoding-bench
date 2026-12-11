@@ -2522,7 +2522,7 @@ assert conversation.call_args.kwargs['compact'] == '0.5M'
                         str(artifact.REPO / 'services/orchestrator')], check=True)
 
     def test_tui_paste_waits_before_enter_and_cancel_clears_enter(self) -> None:
-        """用真实 PTY 核对延迟回显、无回显兜底与取消，防止回车抢在粘贴处理前提交。@return 无。"""
+        """用真实 PTY 核对从端队列排空、重绘静默窗口上限、查询回包顺序与取消清理，防止回车被吞或饿死。@return 无。"""
         candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
         program = r"""
 import os
@@ -2544,7 +2544,7 @@ def read_input(slave):
     assert poll([slave], [], [], 1)[0]
     return os.read(slave, 4096)
 
-for echo_delay, cancel_at in ((.008, None), (.120, None), (None, None), (.250, None),
+for echo_delay, cancel_at in ((.008, None), (.120, None), (None, None), (.500, None),
                               (None, 'echo'), (.120, 'settle'), (.120, 'submit')):
     master, slave = os.openpty()
     try:
@@ -2573,7 +2573,7 @@ for echo_delay, cancel_at in ((.008, None), (.120, None), (None, None), (.250, N
                 clock[0] = 10.075
                 terminal.advance(deadline, cancelled)
                 assert not poll([slave], [], [], 0)[0] and not diagnostic.facts
-            submit_at = 10.250
+            submit_at = 10. + interactive.PASTE_ECHO_TIMEOUT_SECONDS
             if echo_delay is not None:
                 clock[0] = 10. + echo_delay
                 os.write(slave, b'editor redraw')
@@ -2581,12 +2581,9 @@ for echo_delay, cancel_at in ((.008, None), (.120, None), (None, None), (.250, N
                 assert terminal.advance(deadline, cancelled)
                 assert rendered == [b'editor redraw']
                 assert not poll([slave], [], [], 0)[0] and not diagnostic.facts
-                submit_at = clock[0] + .050
+                submit_at = min(clock[0] + interactive.PASTE_SETTLE_SECONDS,
+                                10. + interactive.PASTE_MAX_WAIT_SECONDS)
             clock[0] = submit_at - .001
-            if echo_delay is not None:
-                # 后续重绘不能延长首次回显建立的稳定窗口。
-                os.write(slave, b'additional redraw')
-                assert poll([master], [], [], 1)[0]
             terminal.advance(deadline, cancelled)
             assert not poll([slave], [], [], 0)[0] and not diagnostic.facts
             if cancel_at:
@@ -2626,11 +2623,70 @@ for echo_delay, cancel_at in ((.008, None), (.120, None), (None, None), (.250, N
             os.write(slave, b'after')
             assert poll([master], [], [], 1)[0]
             terminal.advance(deadline, Event())
-            assert terminal.prompt_submit_at is None and not terminal.awaiting_paste_echo
+            assert (terminal.prompt_submit_at is None and terminal.prompt_submit_cap is None
+                    and not terminal.awaiting_paste_echo)
             assert not poll([slave], [], [], 0)[0] and calls == ['开始写入']
     finally:
         os.close(slave)
         os.close(master)
+
+# 未被从端消费完（FIONREAD > 0）时，即便有无关重绘或超过无回显超时也不能把 \r 拼在粘贴尾后；
+# 消费完后多帧重绘顺延静默窗口，且受 PASTE_MAX_WAIT_SECONDS 封顶绝不饿死；查询回包先于回车写出。
+master, slave = os.openpty()
+try:
+    tty.setraw(slave)
+    terminal = interactive.Terminal.__new__(interactive.Terminal)
+    terminal.pending, terminal.partial = bytearray(), b''
+    terminal.master, terminal.process = master, SimpleNamespace(poll=lambda: None)
+    terminal.projection = SimpleNamespace(feed=lambda _: None)
+    clock = [20.]
+    deadline, cancelled = 30., Event()
+    with patch.object(interactive.time, 'monotonic', side_effect=lambda: clock[0]):
+        diagnostic = interactive.AttemptDiagnostics()
+        terminal.send('大正文粘贴测试', diagnostic=diagnostic)
+        terminal.advance(deadline, cancelled)
+        assert not terminal.pending and terminal.awaiting_paste_echo
+        # 从端尚未读取粘贴字节：过超时且产生无关启动重绘仍绝不写 \r。
+        clock[0] = 20. + interactive.PASTE_ECHO_TIMEOUT_SECONDS + .2
+        os.write(slave, b'startup spinner')
+        assert poll([master], [], [], 1)[0]
+        assert terminal.advance(deadline, cancelled)
+        assert terminal.awaiting_paste_echo and 'prompt_written_ms' not in diagnostic.facts
+        raw_paste = read_input(slave)
+        assert raw_paste == b'\x1b[200~' + '大正文粘贴测试'.encode() + b'\x1b[201~'
+        # 从端消费后进入多帧重绘：第二帧把提交时间向后推一个静默窗口，但持续重绘到上限后仍强制提交。
+        drain_t = clock[0]
+        cap = drain_t + interactive.PASTE_MAX_WAIT_SECONDS
+        clock[0] = drain_t + .05
+        os.write(slave, b'paste frame 1')
+        assert poll([master], [], [], 1)[0]
+        terminal.advance(deadline, cancelled)
+        first_submit = clock[0] + interactive.PASTE_SETTLE_SECONDS
+        clock[0] = drain_t + .12
+        os.write(slave, b'paste frame 2')
+        assert poll([master], [], [], 1)[0]
+        terminal.advance(deadline, cancelled)
+        assert terminal.prompt_submit_at == clock[0] + interactive.PASTE_SETTLE_SECONDS > first_submit
+        # 持续心跳重绘每 0.08s 到达一次，必须在 cap 准时提交，不能饿死。
+        t = clock[0] + .08
+        while t < cap:
+            clock[0] = t
+            os.write(slave, b'cursor blink')
+            assert poll([master], [], [], 1)[0]
+            terminal.advance(deadline, cancelled)
+            assert not poll([slave], [], [], 0)[0] and 'prompt_written_ms' not in diagnostic.facts
+            t += .08
+        # 到达上限时若同时收到终端查询 \x1b[6n，查询回包须优先于 \r 写出。
+        clock[0] = cap
+        os.write(slave, b'\x1b[6n')
+        assert poll([master], [], [], 1)[0]
+        terminal.advance(deadline, cancelled)
+        assert read_input(slave) == b'\x1b[1;1R' and 'prompt_written_ms' not in diagnostic.facts
+        terminal.advance(deadline, cancelled)
+        assert read_input(slave) == b'\r' and 'prompt_written_ms' in diagnostic.facts
+finally:
+    os.close(slave)
+    os.close(master)
 """
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
                         str(artifact.REPO / 'services/orchestrator')], check=True)
@@ -4507,6 +4563,504 @@ else:
                 root = artifact.REPO / f'agy-candidates/{candidate}-1.5.20/services/orchestrator'
                 subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program,
                                 str(root), str(artifact.REPO / 'services/orchestrator'), candidate], check=True)
+
+    def test_tui_hot_continuation_survives_expired_snapshot_with_managed_refresh_relay(self) -> None:
+        """核对受管刷新热续轮在原快照到期后携带有效新代次仍可完成接续，冷启动与缺中继/非法代次仍严格拒绝。@return 无。"""
+        orchestrator = artifact.REPO / 'services/orchestrator'
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+import hashlib
+import json
+import sys
+import time
+from collections import OrderedDict, deque
+from threading import Condition, Event
+from types import SimpleNamespace
+from uuid import UUID
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import tui_supervisor as supervisor
+from agy_runtime.contract import InputError
+from agy_runtime.system_prompt import default_policy
+
+owner = supervisor.TuiSupervisor.__new__(supervisor.TuiSupervisor)
+owner.config = {'account_id': 27, 'environment_id': 'env-27', 'environment_generation': 1, 'max_workers': 2}
+owner.condition = Condition()
+owner.jobs = {}
+owner.finished = deque(maxlen=32)
+owner.receipts = OrderedDict()
+owner.controls = {}
+owner.attached = set()
+owner.idle = OrderedDict()
+owner.closed = False
+owner.revision = 'b' * 64
+owner.relay = object()
+owner.refresh_snapshot = None
+owner.credential_generation = 84
+owner.credential_identity = None
+
+now_ms = int(time.time() * 1000)
+expired_orig = {'account_id': 27, 'credential_generation': 84, 'access_token': 'at-old-84',
+                'expires_at': now_ms - 5_000, 'email': 'acct27@example.invalid'}
+fresh_next = {'account_id': 27, 'credential_generation': 85, 'access_token': 'at-new-85',
+              'expires_at': now_ms + 3_000_000, 'email': 'acct27@example.invalid'}
+expired_relay = {**fresh_next, 'expires_at': now_ms - 1_000}
+lower_gen_relay = {**fresh_next, 'credential_generation': 83}
+
+session = 'ab' * 32
+scope = hashlib.sha256(json.dumps([27, 'env-27', 1, 3, session]).encode()).hexdigest()
+tools = [{'functionDeclarations': [{'name': 'Read', 'parametersJsonSchema': {'type': 'object'}}]}]
+call = {'id': 'call-1', 'name': 'Read', 'args': {'path': 'a.py'}}
+contents = [
+    {'role': 'user', 'parts': [{'text': '检查文件'}]},
+    {'role': 'model', 'parts': [{'functionCall': call}]},
+    {'role': 'user', 'parts': [{'functionResponse': {'id': 'call-1', 'name': 'Read', 'response': {'ok': True}}}]},
+]
+history_key = supervisor._history_key(contents)
+prev_id = str(UUID(int=100))
+
+def make_original(*, relay_enabled=True, until_offset=300.):
+    now_mono = time.monotonic()
+    job = supervisor.TurnJob(
+        api_token_id=3,
+        cancelled=Event(),
+        value={
+            'request_id': prev_id,
+            'credential_snapshot': dict(expired_orig),
+            'model': 'gemini-3-flash',
+            'native_model': 'MODEL_GEMINI_3_FLASH',
+            'tool_definitions': supervisor.interactive.tool_definitions({'tools': tools}),
+            'effective_progress_prompt': None,
+            'effective_subagent_prompt': None,
+            'agent_system_sha256': None,
+            'reminder_sha256': None,
+            'system_prompt_policy': default_policy(),
+        },
+        until=now_mono + until_offset,
+        scope=scope,
+        revision=owner.revision,
+        checkpoint_scope=scope,
+        calls=[call],
+        receipt=(history_key, [{'id': 'call-1', 'name': 'Read', 'response': {'ok': True}}]),
+        parkable=relay_enabled,
+        relay_enabled=relay_enabled,
+        wait_cap=now_mono + supervisor.TOOL_WAIT_SECONDS,
+    )
+    owner.jobs[prev_id] = job
+    return job
+
+def make_raw(number, snapshot, *, relay=None, previous=prev_id):
+    raw = {
+        'schema_version': 1,
+        'type': 'submit',
+        'request_id': str(UUID(int=number)),
+        'account_id': 27,
+        'environment_id': 'env-27',
+        'environment_generation': 1,
+        'api_token_id': 3,
+        'credential_snapshot': dict(snapshot),
+        'model': 'gemini-3-flash',
+        'native_model': 'MODEL_GEMINI_3_FLASH',
+        'body': {'contents': contents, 'tools': tools},
+        'deadline_unix_ms': int((time.time() + 60) * 1000),
+        'client_session': session,
+        'messages_history': True,
+    }
+    if previous is not None:
+        raw['previous_tool_attempt'] = previous
+        raw['previous_tool_revision'] = owner.revision
+    if relay is not None:
+        raw['credential_relay'] = dict(relay)
+    return raw
+
+def expect_rejected(raw, code):
+    try:
+        owner.submit(raw)
+    except InputError as error:
+        assert str(error) == code, (str(error), code)
+    else:
+        raise AssertionError(f'应拒绝输入：{code}')
+
+# 1. 安全负例：冷启动过期快照（即使附带有效中继）、缺中继、过期中继、低代次中继、无 relay、不可停放轮一律拒绝。
+make_original(relay_enabled=True)
+expect_rejected(make_raw(101, expired_orig, relay=fresh_next, previous=None), 'invalid_access_snapshot')
+expect_rejected(make_raw(102, expired_orig, relay=None), 'invalid_access_snapshot')
+expect_rejected(make_raw(103, expired_orig, relay=expired_relay), 'invalid_access_snapshot')
+expect_rejected(make_raw(104, expired_orig, relay=lower_gen_relay), 'invalid_access_snapshot')
+owner.relay = None
+expect_rejected(make_raw(105, expired_orig, relay=fresh_next), 'invalid_access_snapshot')
+owner.relay = object()
+owner.jobs.clear()
+unparkable = make_original(relay_enabled=False, until_offset=10.)
+expect_rejected(make_raw(106, expired_orig, relay=fresh_next), 'invalid_access_snapshot')
+# 不可停放轮次在 _record_refresh 时不得被延长等待截止。
+before_unparkable = unparkable.until
+with owner.condition:
+    owner._record_refresh(fresh_next)
+assert unparkable.until == before_unparkable
+
+# 2. 正例：可停放且启用受管刷新的等待轮，即使原 until 已近到期，携带有效新代次仍可延长并热续轮成功。
+owner.jobs.clear()
+owner.refresh_snapshot = None
+live = make_original(relay_enabled=True, until_offset=-1.)
+far_future = {**fresh_next, 'expires_at': now_ms + (supervisor.TOOL_WAIT_SECONDS + 3600) * 1000}
+owner.submit(make_raw(107, expired_orig, relay=far_future))
+assert live.following is not None and live.following.value['request_id'] == str(UUID(int=107))
+assert owner.refresh_snapshot['access_token'] == 'at-new-85'
+# 等待截止延展不得突破 TOOL_WAIT_SECONDS 的硬上限。
+assert live.until <= live.wait_cap + 1e-6 and live.until > time.monotonic() + 1000
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
+                       check=True)
+
+    def test_tui_pre_write_stall_records_stage_milestones_and_rejected_diagnostic(self) -> None:
+        """核对写前各阻塞阶段均记录脱敏里程碑、进程状态与新进程日志，且 BeforeSendRejected 携带 tui_diagnostic。@return 无。"""
+        orchestrator = artifact.REPO / 'services/orchestrator'
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = r"""
+import os
+import sys
+import tempfile
+import time
+import tty
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive, tui_supervisor
+from agy_runtime.contract import InputError
+
+def make_actor(home, *, ready=False, caller=None, startup_logs=None, pending_seed=None):
+    master, slave = os.openpty()
+    tty.setraw(slave)
+    terminal = interactive.Terminal.__new__(interactive.Terminal)
+    terminal.master = master
+    terminal.pending = bytearray()
+    terminal.partial = b''
+    terminal.recent = b''
+    terminal.has_error_card = False
+    terminal.process = SimpleNamespace(pid=os.getpid(), poll=lambda: None)
+    terminal.projection = SimpleNamespace(_visible_rows=lambda: [], feed=lambda _: None)
+    terminal.close = lambda: None
+    actor = interactive.Conversation.__new__(interactive.Conversation)
+    actor.home = home
+    actor.work = home
+    actor.terminal = terminal
+    actor.ready = ready
+    actor.caller = caller
+    actor.relay = None
+    actor.interrupted_step = None
+    actor.prompt = None
+    actor.importing = False
+    actor.pending_seed = pending_seed
+    actor.input_image_count = 0
+    actor.after_planner = None
+    actor.model = 'fixture'
+    actor.compact = ''
+    actor.trust = None
+    actor.resume = None
+    actor.cursor = -1
+    actor.worker_id = 'worker'
+    actor.closed = False
+    actor._startup_logs = set(startup_logs) if startup_logs is not None else set()
+    return actor, master, slave
+
+with tempfile.TemporaryDirectory() as directory:
+    home = Path(directory)
+    log_dir = home / interactive.TRANSCRIPT.parent / 'log'
+    log_dir.mkdir(parents=True)
+    # 历史旧日志包含错误，写前失败时必须隔离，不能归因到本轮。
+    old_log = log_dir / 'cli-20261210_000001.log'
+    old_log.write_bytes(b'E1210 00:00:01.000001 9 errorreport.go:282] agent executor error: generating and executing: Error 503, Message: old, Status: UNAVAILABLE, Details: []\n')
+
+    # 1. wait_ready 阶段取消：记录 pre_write_stage、cli_process_state、pty_pending_input_bytes，不串读旧日志且不调用 _interrupt。
+    actor, master, slave = make_actor(home, startup_logs={'cli-20261210_000001.log'})
+    try:
+        cancelled = Event()
+        interrupted = []
+        actor._interrupt = lambda: interrupted.append(True)
+        diagnostic = interactive.AttemptDiagnostics()
+        def cancel_on_advance(until, event):
+            event.set()
+            raise InputError('request_cancelled')
+        actor.terminal.advance = cancel_on_advance
+        try:
+            actor.ask('写前卡死', time.monotonic() + 5, cancelled, diagnostic=diagnostic)
+        except InputError as error:
+            assert str(error) == 'request_cancelled'
+        else:
+            raise AssertionError('应抛出 request_cancelled')
+        assert diagnostic.facts['pre_write_stage'] == 'wait_ready'
+        assert 'cli_process_state' in diagnostic.facts
+        assert diagnostic.facts['pty_pending_input_bytes'] == 0
+        assert 'cli_error_log' not in diagnostic.facts
+        assert 'prompt_written_ms' not in diagnostic.facts
+        assert not interrupted
+    finally:
+        os.close(slave)
+        os.close(master)
+
+    # 2. mcp_list 阶段卡死并带有新进程启动错误日志：记录 ready_ms、pre_write_stage='mcp_list' 与本进程 cli_error_log。
+    new_log = log_dir / 'cli-20261210_000002.log'
+    new_log.write_bytes(b'E1210 00:00:02.000001 9 input_loop.go:99] SendUserMessage failed: eligibility check failed\n')
+    caller = SimpleNamespace(listed=lambda _: False, folder=home)
+    actor, master, slave = make_actor(home, caller=caller, startup_logs={'cli-20261210_000001.log'})
+    try:
+        actor.terminal.recent = interactive.READY
+        diagnostic = interactive.AttemptDiagnostics()
+        actor.terminal.advance = lambda until, event: (_ for _ in ()).throw(InputError('request_deadline_exceeded'))
+        try:
+            actor.ask('工具发现卡死', time.monotonic() + 5, Event(), diagnostic=diagnostic)
+        except InputError as error:
+            assert str(error) == 'request_deadline_exceeded'
+        else:
+            raise AssertionError('应抛出 request_deadline_exceeded')
+        assert diagnostic.facts['pre_write_stage'] == 'mcp_list'
+        assert diagnostic.facts['ready_ms'] >= 0
+        assert 'mcp_listed_ms' not in diagnostic.facts
+        assert diagnostic.facts['error_code'] == 'account_ineligible'
+        assert 'eligibility check failed' in diagnostic.facts['cli_error_log']
+    finally:
+        os.close(slave)
+        os.close(master)
+
+    # 3. _resume_seed 阶段的 seed_wait_ready 卡死：记录 ready_ms、history_seed_ms 与 pre_write_stage='seed_wait_ready'。
+    actor, master, slave = make_actor(home, startup_logs={'cli-20261210_000001.log', 'cli-20261210_000002.log'},
+                                      pending_seed=(0, None, [{'role': 'user', 'text': 'hi'}], []))
+    seed_master, seed_slave = os.openpty()
+    tty.setraw(seed_slave)
+    try:
+        actor.terminal.recent = interactive.READY
+        seed_terminal = interactive.Terminal.__new__(interactive.Terminal)
+        seed_terminal.master = seed_master
+        seed_terminal.pending = bytearray()
+        seed_terminal.partial = b''
+        seed_terminal.recent = b''
+        seed_terminal.has_error_card = False
+        seed_terminal.process = SimpleNamespace(pid=os.getpid(), poll=lambda: None)
+        seed_terminal.projection = SimpleNamespace(_visible_rows=lambda: [], feed=lambda _: None)
+        seed_terminal.advance = lambda until, event: (_ for _ in ()).throw(InputError('request_cancelled'))
+        diagnostic = interactive.AttemptDiagnostics()
+        with (patch.object(interactive.tui_native_history, 'seed', return_value=('00000000-0000-4000-8000-000000000099', 1)),
+              patch.object(interactive, 'Terminal', return_value=seed_terminal)):
+            try:
+                actor.ask('导入后就绪卡死', time.monotonic() + 5, Event(), diagnostic=diagnostic)
+            except InputError as error:
+                assert str(error) == 'request_cancelled'
+            else:
+                raise AssertionError('应抛出 request_cancelled')
+        assert diagnostic.facts['ready_ms'] >= 0
+        assert diagnostic.facts['history_seed_ms'] >= 0
+        assert diagnostic.facts['pre_write_stage'] == 'seed_wait_ready'
+        assert 'cli_process_state' in diagnostic.facts
+    finally:
+        os.close(seed_slave)
+        os.close(seed_master)
+        os.close(slave)
+        os.close(master)
+
+# 4. TuiSupervisor 在 BeforeSendRejected 发出 rejected 事件时必须携带 tui_diagnostic。
+with tempfile.TemporaryDirectory() as root_dir:
+    root = Path(root_dir)
+    owner = tui_supervisor.TuiSupervisor.__new__(tui_supervisor.TuiSupervisor)
+    owner.config = {'account_id': 27, 'environment_id': 'env-27', 'environment_generation': 1,
+                    'max_workers': 2, 'proxy_url': None}
+    owner.root = root
+    owner.sessions = root / 'sessions'
+    owner.sessions.mkdir()
+    owner.condition = tui_supervisor.threading.Condition()
+    owner.diagnostic_lock = tui_supervisor.threading.Lock()
+    owner.jobs = {}
+    owner.finished = tui_supervisor.deque(maxlen=16)
+    owner.receipts = tui_supervisor.OrderedDict()
+    owner.controls = {}
+    owner.attached = set()
+    owner.idle = tui_supervisor.OrderedDict()
+    owner.running = 0
+    owner.reaping = []
+    owner.closed = False
+    owner.revision = 'c' * 64
+    owner.relay = None
+    owner.refresh_snapshot = None
+    owner.credential_generation = 1
+    owner.credential_identity = b'x' * 32
+    owner.pool = SimpleNamespace(acquire=lambda: os.dup(0))
+    events = []
+    owner.emit = lambda kind, req_id=None, **fields: events.append({'type': kind, 'request_id': req_id, **fields})
+    req_id = '00000000-0000-4000-8000-000000000201'
+    cancelled = Event()
+    value = {
+        'request_id': req_id, 'api_token_id': 3, 'account_id': 27,
+        'environment_id': 'env-27', 'environment_generation': 1,
+        'credential_snapshot': {'account_id': 27, 'credential_generation': 1,
+                                'access_token': 'at-1', 'expires_at': int((time.time() + 600) * 1000),
+                                'email': 'acct27@example.invalid'},
+        'model': 'gemini-3-flash', 'native_model': 'MODEL_GEMINI_3_FLASH',
+        'body': {'contents': [{'role': 'user', 'parts': [{'text': '你好'}]}]},
+        'generation_config': {}, 'tool_definitions': [], 'current_images': [],
+        'prior_history': [], 'history_reminder': '', 'tui_projection': False,
+        'messages_history': True, 'capture_enabled': False, 'policy_report': None,
+        'agent_system': '', 'applied_reminder': None, 'allow_empty_suggestion': False,
+        'history_prompt_key': False, 'prompt_sha256': 'd' * 64, 'plain_input_key': None,
+        'requested_safety_settings': [], 'auto_compact_override': '',
+    }
+    scope = 'e' * 64
+    owner.attached.add(scope)
+    owner.jobs[req_id] = tui_supervisor.TurnJob(3, cancelled, value, time.monotonic() + 30, scope, owner.revision,
+                                                checkpoint_scope=scope)
+
+    class FailingActor:
+        compact = ''
+        def __init__(self, *args, **kwargs):
+            pass
+        def alive(self):
+            return False
+        def close(self):
+            pass
+        def ask(self, prompt, until, cancel_event, *, diagnostic=None, **kwargs):
+            diagnostic.facts['pre_write_stage'] = 'wait_ready'
+            diagnostic.facts['cli_process_state'] = 'S'
+            cancel_event.set()
+            raise InputError('request_cancelled')
+
+    class FailingModule:
+        ATTEMPT_DIAGNOSTICS = True
+        TRACKS_SUBMISSION = True
+        AUTO_COMPACT = True
+        TEXT_PROJECTION = False
+        TOOL_PROJECTION = False
+        Conversation = FailingActor
+
+    owner._execute(value, '你好', time.monotonic() + 30, scope, cancelled, (None, 'builtin', owner.revision, FailingModule(), None))
+    rejected = [item for item in events if item['type'] == 'rejected']
+    assert len(rejected) == 1 and rejected[0]['before_send'] is True
+    assert rejected[0]['tui_diagnostic']['pre_write_stage'] == 'wait_ready'
+    assert rejected[0]['tui_diagnostic']['cli_process_state'] == 'S'
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
+                       check=True)
+
+    def test_tui_turn1_first_output_timeout_unstarted_recovers_cleanly(self) -> None:
+        """首轮空会话已写 PTY 但原厂未摄入且磁盘无对话档案时，首输出超时恢复为空态防永久 409；若已摄入或有库文件则保留防重保护。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        orchestrator = artifact.REPO / 'services/orchestrator'
+        program = r"""
+import json, os, sys, tempfile, time
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive, tui_supervisor
+from agy_runtime.contract import InputError
+
+
+def run_case(*, cli_input=False, create_db=False):
+    with tempfile.TemporaryDirectory() as root_dir:
+        root = Path(root_dir)
+        owner = tui_supervisor.TuiSupervisor.__new__(tui_supervisor.TuiSupervisor)
+        owner.config = {'account_id': 27, 'environment_id': 'env-27', 'environment_generation': 1,
+                        'max_workers': 2, 'proxy_url': None}
+        owner.root = root
+        owner.sessions = root / 'sessions'
+        owner.sessions.mkdir()
+        owner.condition = tui_supervisor.threading.Condition()
+        owner.diagnostic_lock = tui_supervisor.threading.Lock()
+        owner.jobs = {}
+        owner.finished = tui_supervisor.deque(maxlen=16)
+        owner.receipts = tui_supervisor.OrderedDict()
+        owner.controls = {}
+        owner.attached = set()
+        owner.idle = tui_supervisor.OrderedDict()
+        owner.running = 0
+        owner.reaping = []
+        owner.closed = False
+        owner.revision = 'd' * 64
+        owner.relay = None
+        owner.refresh_snapshot = None
+        owner.credential_generation = 1
+        owner.credential_identity = b'y' * 32
+        owner.pool = SimpleNamespace(acquire=lambda: os.dup(0))
+        events = []
+        owner.emit = lambda kind, req_id=None, **fields: events.append({'type': kind, 'request_id': req_id, **fields})
+        req_id = '00000000-0000-4000-8000-000000000301'
+        cancelled = Event()
+        value = {
+            'request_id': req_id, 'api_token_id': 3, 'account_id': 27,
+            'environment_id': 'env-27', 'environment_generation': 1,
+            'credential_snapshot': {'account_id': 27, 'credential_generation': 1,
+                                    'access_token': 'at-1', 'expires_at': int((time.time() + 600) * 1000),
+                                    'email': 'acct27@example.invalid'},
+            'model': 'gemini-3-flash', 'native_model': 'MODEL_GEMINI_3_FLASH',
+            'body': {'contents': [{'role': 'user', 'parts': [{'text': '你好'}]}]},
+            'generation_config': {}, 'tool_definitions': [], 'current_images': [],
+            'prior_history': [], 'history_reminder': '', 'tui_projection': False,
+            'messages_history': True, 'capture_enabled': False, 'policy_report': None,
+            'agent_system': '', 'applied_reminder': None, 'allow_empty_suggestion': False,
+            'history_prompt_key': False, 'prompt_sha256': 'f' * 64, 'plain_input_key': None,
+            'requested_safety_settings': [], 'auto_compact_override': '',
+            'first_output_timeout': True,
+        }
+        scope = 'a' * 64
+        owner.attached.add(scope)
+        owner.jobs[req_id] = tui_supervisor.TurnJob(3, cancelled, value, time.monotonic() + 30, scope, owner.revision,
+                                                    checkpoint_scope=scope)
+
+        class TimeoutActor:
+            compact = ''
+            def __init__(self, image, folder, *args, **kwargs):
+                self.home = Path(folder) / 'home'
+                self.home.mkdir(parents=True, exist_ok=True)
+                self.closed = False
+            def alive(self):
+                return not self.closed
+            def close(self):
+                self.closed = True
+            def ask(self, prompt, until, cancel_event, *, before_write=None, diagnostic=None, **kwargs):
+                if before_write:
+                    before_write()
+                diagnostic.facts['prompt_written_ms'] = 813
+                if cli_input:
+                    diagnostic.facts['cli_input_ms'] = 950
+                if create_db:
+                    conv = self.home / interactive.TRANSCRIPT.parent / 'conversations'
+                    conv.mkdir(parents=True, exist_ok=True)
+                    (conv / '00000000-0000-4000-8000-000000000999.db').write_bytes(b'sqlite')
+                cancel_event.set()
+                raise InputError('request_cancelled')
+
+        class TimeoutModule:
+            ATTEMPT_DIAGNOSTICS = True
+            TRACKS_SUBMISSION = True
+            AUTO_COMPACT = True
+            TEXT_PROJECTION = False
+            TOOL_PROJECTION = False
+            Conversation = TimeoutActor
+
+        owner._execute(value, '你好', time.monotonic() + 30, scope, cancelled, (None, 'builtin', owner.revision, TimeoutModule(), None))
+        session_json = json.loads((owner.sessions / scope / 'session.json').read_text())
+        unresolved_dir = owner.sessions / scope / 'unresolved'
+        has_unresolved = unresolved_dir.exists() and any(unresolved_dir.iterdir())
+        return session_json, has_unresolved, events
+
+# 1. 正向：首轮未摄入且无对话档案 -> 恢复 phase=empty 且不写 unresolved，同文重试可恢复执行。
+state, unresolved, events = run_case(cli_input=False, create_db=False)
+assert state['phase'] == 'empty', state
+assert not unresolved
+assert any(item['type'] == 'job_finalized' for item in events)
+
+# 2. 反向：已观察到 cli_input_ms -> 必须保留 phase=active 防重保护，不能误放行。
+state_ingested, _, _ = run_case(cli_input=True, create_db=False)
+assert state_ingested['phase'] == 'active', state_ingested
+
+# 3. 反向：磁盘已产生对话数据库 -> 必须保留 phase=active 防重保护，不能误放行。
+state_db, _, _ = run_case(cli_input=False, create_db=True)
+assert state_db['phase'] == 'active', state_db
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
+                       check=True)
 
     def test_registration_rebuild_matches_frozen_release(self) -> None:
         """禁用站点依赖后实际编译并登记两个候选，核对归档和收据。@return 无。"""
