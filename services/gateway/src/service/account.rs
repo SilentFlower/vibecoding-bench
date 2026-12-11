@@ -49,7 +49,9 @@ use crate::store::cache::{
     CacheStore, UpstreamSessionPoolResolve, UpstreamSessionPoolStatus, UpstreamSessionRefreshPolicy,
 };
 use agy_account::AgyQuotaRefreshCoordinator;
-pub(crate) use agy_account::{AgyRefreshReason, AgySelectionRequest};
+pub(crate) use agy_account::{
+    AGY_PERIODIC_REFRESH_INTERVAL_MS, AgyRefreshReason, AgySelectionRequest,
+};
 pub use credential_ownership::CredentialActivity;
 use credential_ownership::CredentialGate;
 
@@ -4358,6 +4360,7 @@ mod tests {
         let account = agy_selection_account(&store, "quota-refresh@example.test").await;
         let expired = AgyRefreshReason::ResetExpired;
         let exhausted = AgyRefreshReason::ResourceExhausted;
+        let periodic = AgyRefreshReason::PeriodicStale;
         assert!(
             !svc.agy_quota_refresh_allowed(account.id, expired)
                 .await
@@ -4365,6 +4368,43 @@ mod tests {
         );
         assert!(
             svc.agy_quota_refresh_allowed(account.id, exhausted)
+                .await
+                .unwrap()
+        );
+        // 缺少共享额度读数时允许周期刷新。
+        assert!(
+            svc.agy_quota_refresh_allowed(account.id, periodic)
+                .await
+                .unwrap()
+        );
+        let now_ms = Utc::now().timestamp_millis();
+        let fresh_usage = json!({"platform_quota": {
+            "status": "ok",
+            "checked_at_ms": now_ms,
+            "groups": {"observed_at_ms": now_ms, "items": []}
+        }});
+        store
+            .update_usage(account.id, &fresh_usage.to_string())
+            .await
+            .unwrap();
+        assert!(
+            !svc.agy_quota_refresh_allowed(account.id, periodic)
+                .await
+                .unwrap()
+        );
+        // 即使 checked_at_ms 与 models 刚更新，共享额度 groups 超 20 分钟陈旧时仍触发周期刷新。
+        let stale_partial = json!({"platform_quota": {
+            "status": "partial",
+            "checked_at_ms": now_ms,
+            "groups": {"observed_at_ms": now_ms - AGY_PERIODIC_REFRESH_INTERVAL_MS, "items": []},
+            "models": {"observed_at_ms": now_ms, "items": []}
+        }});
+        store
+            .update_usage(account.id, &stale_partial.to_string())
+            .await
+            .unwrap();
+        assert!(
+            svc.agy_quota_refresh_allowed(account.id, periodic)
                 .await
                 .unwrap()
         );

@@ -16,8 +16,10 @@ from urllib.parse import urlencode
 
 from requests.exceptions import ReadTimeout
 
-from agy_auth import (AgyAuthManager, AgyOperationBusy, SAFE_ERROR_MESSAGES, SOURCE_SHA256,
+from agy_auth import (AgyAuthManager, AgyOperationBusy, BINARY, CANDIDATE_BINARY, CANDIDATE_LABEL,
+    CANDIDATE_SHA256, CANDIDATE_VERSION, SAFE_ERROR_MESSAGES, SOURCE_SHA256,
     TOKEN_PATH, authorization_url, native_document, safe_error_summary, stage_auth_asset)
+from agy_runtime.models import decode_quota
 from runtime_files import atomic_json
 
 
@@ -546,6 +548,64 @@ class AgyAuthTests(unittest.TestCase):
                 self.assertEqual('bridge', kwargs.get('network'))
                 self.assertEqual(['ALL'], kwargs.get('cap_drop'))
                 self.assertTrue(kwargs.get('read_only'))
+
+    def test_launch_uses_1520_candidate_only_for_verification_when_available(self):
+        """镜像携带 1.5.20 候选标签时仅探测走 1.5.20，授权/刷新保持冻结 1.5.9，无标签自动回退。@return 无。"""
+        self.client.images.get.return_value = SimpleNamespace(labels={
+            'vibebench.agy-auth-source-sha256': SOURCE_SHA256,
+            CANDIDATE_LABEL: 'agy,agy_tui',
+        })
+        cases = [
+            ('verification', False, None, CANDIDATE_BINARY, CANDIDATE_SHA256, CANDIDATE_VERSION),
+            ('verification', False, ['models'], CANDIDATE_BINARY, CANDIDATE_SHA256, CANDIDATE_VERSION),
+            ('authorization', True, None, BINARY, SOURCE_SHA256, '1.5.9'),
+            ('refresh', False, ['models'], BINARY, SOURCE_SHA256, '1.5.9'),
+        ]
+        for idx, (kind, interactive, native_args, exp_bin, exp_sha, exp_ver) in enumerate(cases):
+            with self.subTest(kind=kind, native_args=native_args):
+                self.client.containers.run.reset_mock()
+                identity = f'{idx:x}' * 32
+                folder = self.manager._folder(identity)
+                folder.mkdir(mode=0o700)
+                state = {'kind': kind, 'operation_id': identity, 'created_at': time.time(), 'proxy_url': ''}
+                self.manager._launch(folder, state, interactive=interactive,
+                    document=None if interactive else document(), native_args=native_args)
+                entrypoint = self.client.containers.run.call_args.kwargs['entrypoint']
+                self.assertEqual((exp_bin, exp_sha), (entrypoint[-2], entrypoint[-1]))
+                self.assertEqual(exp_ver, state['source_version'])
+
+        # 旧镜像缺少 1.5.20 候选标签时，探测自动回退至 1.5.9。
+        self.client.images.get.return_value = SimpleNamespace(
+            labels={'vibebench.agy-auth-source-sha256': SOURCE_SHA256})
+        self.client.containers.run.reset_mock()
+        identity = '9' * 32
+        folder = self.manager._folder(identity)
+        folder.mkdir(mode=0o700)
+        state = {'kind': 'verification', 'operation_id': identity, 'created_at': time.time(), 'proxy_url': ''}
+        self.manager._launch(folder, state, interactive=False, document=document())
+        entrypoint = self.client.containers.run.call_args.kwargs['entrypoint']
+        self.assertEqual((BINARY, SOURCE_SHA256), (entrypoint[-2], entrypoint[-1]))
+        self.assertEqual('1.5.9', state['source_version'])
+
+    def test_decode_quota_restores_proto3_zero_omission_for_model_quota_info(self):
+        """单模型 QuotaInfo 的 proto3 省略零值应还原为 0.0，共享桶 oneof 缺失仍保持 None。@return 无。"""
+        summary = {'response': {'groups': [{'displayName': 'Gemini Models', 'buckets': [
+            {'bucketId': 'gemini-5h', 'window': '5h', 'remainingFraction': 0, 'resetTime': '2030-01-01T00:00:00Z'},
+            {'bucketId': 'gemini-weekly', 'window': 'weekly', 'resetTime': '2030-01-07T00:00:00Z'},
+        ]}]}}
+        catalog = {'response': json.dumps({'models': {
+            'gemini-4-neon': {'model': 36, 'quotaInfo': {'resetTime': '2030-01-07T00:00:00Z'}},
+            'claude-opus-5-5-high': {'model': 42, 'quotaInfo': {'remainingFraction': 0.5, 'resetTime': '2030-01-01T05:00:00Z'}},
+        }})}
+        snapshot = decode_quota(summary, catalog, {'planStatus': {'planInfo': {'planName': 'Pro'}}}, 1797000000000)
+        self.assertEqual('ok', snapshot['status'])
+        by_model = {item['model']: item for item in snapshot['models']['items']}
+        self.assertEqual(0.0, by_model['gemini-4-neon']['remaining_fraction'])
+        self.assertEqual('2030-01-07T00:00:00+00:00', by_model['gemini-4-neon']['reset_at'])
+        self.assertEqual(0.5, by_model['claude-opus-5-5-high']['remaining_fraction'])
+        windows = {item['id']: item for item in snapshot['groups']['items'][0]['windows']}
+        self.assertEqual(0, windows['gemini-5h']['remaining_fraction'])
+        self.assertIsNone(windows['gemini-weekly']['remaining_fraction'])
 
     def test_safe_error_summary_allows_only_fixed_messages_and_covers_manager_raises(self):
         """安全错误摘要仅放行固定中文业务错误并覆盖管理器全部分支。@return 无。"""

@@ -6,7 +6,9 @@ use tokio::time::{Instant, sleep};
 use tracing::{debug, info, warn};
 
 use crate::model::account::{Account, AccountAuthType, AccountStatus, UsageQuotaState};
-use crate::service::account::{AccountService, AgyRefreshReason};
+use crate::service::account::{
+    AGY_PERIODIC_REFRESH_INTERVAL_MS, AccountService, AgyRefreshReason,
+};
 use crate::service::system_update;
 
 /// 账户间隔,避免瞬间打爆 Anthropic usage 端点。
@@ -118,9 +120,17 @@ impl UsagePollerService {
         let now = Utc::now().timestamp_millis();
         if self.mode == PollMode::ResetWindows {
             for account in &accounts {
-                if account.status == AccountStatus::Active && account.agy_has_reset_pending(now) {
+                if account.status != AccountStatus::Active || !account.is_antigravity() {
+                    continue;
+                }
+                if account.agy_has_reset_pending(now) {
                     self.account_svc
                         .trigger_agy_quota_refresh(account.id, AgyRefreshReason::ResetExpired);
+                } else if account.has_valid_oauth_access_token(120)
+                    && account.agy_quota_stale(now, AGY_PERIODIC_REFRESH_INTERVAL_MS)
+                {
+                    self.account_svc
+                        .trigger_agy_quota_refresh(account.id, AgyRefreshReason::PeriodicStale);
                 }
             }
         }

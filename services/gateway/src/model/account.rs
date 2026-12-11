@@ -615,6 +615,26 @@ impl Account {
                 })
     }
 
+    /// 判断反重力共享额度读数是否缺失或已超过周期刷新间隔。
+    /// @param now_ms 当前 UTC 毫秒。
+    /// @param max_age_ms 允许的最大读数陈旧时长（毫秒）。
+    /// @return 需要触发后台周期刷新时为真。
+    pub fn agy_quota_stale(&self, now_ms: i64, max_age_ms: i64) -> bool {
+        if !self.is_antigravity() || max_age_ms <= 0 {
+            return false;
+        }
+        let Some(observed) = self.usage_data["platform_quota"]["groups"]["observed_at_ms"]
+            .as_i64()
+            .filter(|value| *value > 0)
+        else {
+            return true;
+        };
+        if observed > now_ms {
+            return false;
+        }
+        now_ms.saturating_sub(observed) >= max_age_ms
+    }
+
     /// 读取同模型组仍有效的上游耗尽截止。
     /// @param group 请求所属组。
     /// @param now 当前 UTC 时刻。

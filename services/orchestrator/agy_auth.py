@@ -356,8 +356,13 @@ class AgyAuthManager:
     def _launch(self, folder: Path, state: dict, *, interactive: bool, document: dict | None = None, native_args: list[str] | None = None):
         """启动固定身份的原生进程，镜像及完整执行体均核验。"""
         image = self.client.images.get(self.image)
-        if image.labels.get('vibebench.agy-auth-source-sha256') != SOURCE_SHA256:
+        labels = image.labels or {}
+        if labels.get('vibebench.agy-auth-source-sha256') != SOURCE_SHA256:
             raise ValueError('账号镜像尚未提供固定 AGY 授权能力')
+        binary, expected_sha256, source_version = BINARY, SOURCE_SHA256, '1.5.9'
+        if state.get('kind') == 'verification' and {'agy', TUI_BACKEND}.intersection(
+                (labels.get(CANDIDATE_LABEL) or '').split(',')):
+            binary, expected_sha256, source_version = CANDIDATE_BINARY, CANDIDATE_SHA256, CANDIDATE_VERSION
         home, workspace = folder / 'home', folder / 'workspace'
         home.mkdir(mode=0o700, exist_ok=True)
         workspace.mkdir(mode=0o700, exist_ok=True)
@@ -374,12 +379,12 @@ class AgyAuthManager:
             'NO_PROXY': '127.0.0.1,localhost'}
         if state.get('proxy_url'):
             environment.update(HTTP_PROXY=state['proxy_url'], HTTPS_PROXY=state['proxy_url'], ALL_PROXY=state['proxy_url'])
-        state.update(container=name, phase='starting')
+        state.update(container=name, phase='starting', source_version=source_version)
         atomic_json(folder / 'state.json', state)
         bootstrap = 'import hashlib,os,sys; p=sys.argv[1]; f=open(p,"rb"); h=hashlib.file_digest(f,"sha256").hexdigest(); f.close(); h==sys.argv[2] or sys.exit(2); os.execv(p,[p]+sys.argv[3:])'
         # 临时认证容器位于独立桥接 netns，主动开启 TCP PMTU 黑洞探测（2）以防代理或上游链路遇低 MTU 冻结。
         container = self.client.containers.run(self.image, native_args if native_args is not None else ([] if interactive else ['--input-format', 'stream-json', '--output-format', 'stream-json']),
-            entrypoint=['python3', '-c', bootstrap, BINARY, SOURCE_SHA256], name=name,
+            entrypoint=['python3', '-c', bootstrap, binary, expected_sha256], name=name,
             user='1001:1001', detach=True, stdin_open=True, tty=interactive, read_only=True,
             tmpfs={'/tmp': 'rw,nosuid,nodev,noexec,size=128m'}, cap_drop=['ALL'], security_opt=['no-new-privileges:true'],
             network=self.network, sysctls={'net.ipv4.tcp_mtu_probing': '2'}, mem_limit='512m', pids_limit=256, environment=environment,
@@ -589,21 +594,27 @@ class AgyAuthManager:
                 raise ValueError('AGY 账号状态服务未就绪')
             code = '''from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection, HTTPException
-import json,os,sys
+import json,os,sys,time
 
 def read(method):
-    connection = HTTPConnection('127.0.0.1',int(sys.argv[1]),timeout=15)
-    try:
-        connection.request('POST','/exa.language_server_pb.LanguageServerService/'+method,sys.argv[2].encode(),
-            {'Content-Type':'application/json','x-codeium-csrf-token':os.environ['ANTIGRAVITY_SERVER_CSRF_TOKEN']})
-        response = connection.getresponse()
-        body = response.read(1048577)
-        if response.status==200 and len(body)<=1048576:
-            return json.loads(body)
-    except (OSError,HTTPException,ValueError):
-        pass
-    finally:
-        connection.close()
+    attempts = 2 if method == 'RetrieveUserQuotaSummary' else 1
+    for attempt in range(attempts):
+        connection = HTTPConnection('127.0.0.1',int(sys.argv[1]),timeout=20)
+        try:
+            connection.request('POST','/exa.language_server_pb.LanguageServerService/'+method,sys.argv[2].encode(),
+                {'Content-Type':'application/json','x-codeium-csrf-token':os.environ['ANTIGRAVITY_SERVER_CSRF_TOKEN']})
+            response = connection.getresponse()
+            body = response.read(1048577)
+            if response.status==200 and len(body)<=1048576:
+                decoded = json.loads(body)
+                if attempt + 1 >= attempts or (isinstance(decoded, dict) and decoded.get('response')):
+                    return decoded
+        except (OSError,HTTPException,ValueError):
+            pass
+        finally:
+            connection.close()
+        if attempt + 1 < attempts:
+            time.sleep(0.5)
     return None
 
 with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
@@ -655,7 +666,8 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
             except (ValueError, TypeError, KeyError):
                 # 缺失的枚举不能用模型名猜测，身份和额度仍采用各自已观测的数据。
                 mapping = {}
-        verified = {'email_address': email.strip(), 'capabilities': {'source': 'agy:1.5.9:native',
+        source_version = state.get('source_version') or '1.5.9'
+        verified = {'email_address': email.strip(), 'capabilities': {'source': f'agy:{source_version}:native',
             'observed_at_ms': observed_at_ms, 'models': names,
             'model_mappings': mapping, 'model_mapping_status': 'observed' if mapping else 'unavailable',
             'media_inputs': media_inputs, 'png_inputs': {name: formats['image/png']

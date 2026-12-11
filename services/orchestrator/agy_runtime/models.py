@@ -136,6 +136,11 @@ def decode_quota(summary: dict | None, catalog: dict | None, user_status: dict, 
             quota = item.get('quotaInfo')
             if isinstance(quota, dict):
                 reading = _reading(quota)
+                # GetAvailableModels 的 QuotaInfo.remaining_fraction 是普通 proto3 float（非 oneof），
+                # 耗尽为 0.0 时 JSON 序列化会省略该字段，只保留 resetTime。
+                if (reading['remaining_fraction'] is None and reading['remaining_amount'] is None
+                        and reading['reset_at'] is not None):
+                    reading['remaining_fraction'] = 0.0
                 if any(value is not None for value in reading.values()):
                     models.append({'model': model, **reading})
         snapshot['models'] = {'observed_at_ms': observed_at_ms, 'items': models}

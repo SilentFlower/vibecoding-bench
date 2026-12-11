@@ -32,13 +32,26 @@ const groups = computed(() => agyModelGroups.flatMap(group => {
   return usage || windows.some(window => window.reading) ? [{ ...group, windows }] : [];
 }));
 
-const quotaObservedTimeLabel = computed(() => {
-  const observed = quota.value?.groups?.observed_at_ms ?? quota.value?.models?.observed_at_ms;
+function formatObservedTime(observed?: number | null): string {
   if (!observed || observed <= 0) return '';
   const time = new Date(observed);
-  return Number.isFinite(time.getTime())
-    ? `${time.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })} 更新` : '';
+  if (!Number.isFinite(time.getTime())) return '';
+  const now = new Date();
+  const sameDay = time.getFullYear() === now.getFullYear()
+    && time.getMonth() === now.getMonth()
+    && time.getDate() === now.getDate();
+  return sameDay
+    ? time.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+    : time.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+}
+
+const quotaObservedTimeLabel = computed(() => {
+  const formatted = formatObservedTime(quota.value?.groups?.observed_at_ms ?? quota.value?.models?.observed_at_ms);
+  return formatted ? `${formatted} 更新` : '';
 });
+
+const staleGroupsTimeLabel = computed(() => formatObservedTime(quota.value?.groups?.observed_at_ms));
+const staleModelsTimeLabel = computed(() => formatObservedTime(quota.value?.models?.observed_at_ms));
 
 const recordedSince = computed(() => {
   const start = gateway.value?.recorded_since;
@@ -63,7 +76,7 @@ const recordedSince = computed(() => {
       <p v-else-if="!quota">未刷新</p>
       <p v-else-if="!observedGroups.length && !models.length">{{ quota.status === 'unavailable' ? '读取失败' : '未提供额度' }}</p>
       <p v-else-if="quota.status === 'unavailable'" class="agy-quota-note">刷新失败 · 显示上次读数</p>
-      <p v-else-if="quota.groups && quota.groups.observed_at_ms < quota.checked_at_ms" class="agy-quota-note">共享额度为上次读数</p>
+      <p v-else-if="quota.groups && quota.groups.observed_at_ms < quota.checked_at_ms" class="agy-quota-note">共享额度为上次读数<template v-if="staleGroupsTimeLabel">（{{ staleGroupsTimeLabel }}）</template></p>
       <p v-else-if="!observedGroups.length && models.length">
         共享额度未提供<template v-if="!expanded"> · {{ models.length }} 个模型有读数</template>
       </p>
@@ -79,7 +92,7 @@ const recordedSince = computed(() => {
       </div>
       <details v-if="expanded && models.length" class="account-capability-details" :open="!observedGroups.length">
         <summary>按模型查看（{{ models.length }}）<ChevronRight :size="14" /></summary>
-        <p v-if="quota?.models && quota.models.observed_at_ms < quota.checked_at_ms" class="agy-quota-note">上次读数</p>
+        <p v-if="quota?.models && quota.models.observed_at_ms < quota.checked_at_ms" class="agy-quota-note">上次读数<template v-if="staleModelsTimeLabel">（{{ staleModelsTimeLabel }}）</template></p>
         <ul class="agy-quota-windows agy-model-quotas">
           <AgyQuotaRow v-for="model in models" :key="model.model" :reading="model" :label="model.model" />
         </ul>

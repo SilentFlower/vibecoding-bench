@@ -361,6 +361,9 @@ async def main():
         await expect(windows.first.locator('.usage-window-bar i')).to_have_css('background-color', await token_color(page, '--ui-color-danger'))
         await expect(windows.nth(1)).to_contain_text('额度未知')
         await expect(windows.nth(1).locator('.usage-window-bar')).to_have_count(0)
+        await expect(windows.nth(3).locator('.agy-quota-value')).to_have_text('已重置 · 待刷新')
+        assert await windows.nth(3).locator('.usage-window-bar i').evaluate('e=>e.style.width') == '0%'
+        await expect(windows.nth(3).locator('.agy-quota-reset')).to_have_text('已到重置时间')
         await expect(first.locator('.account-work-status')).to_have_count(0)
         await expect(second.locator('.agy-account-usage')).to_contain_text('未刷新')
         await expect(second.get_by_text('统计待更新', exact=True)).to_have_count(1)
@@ -538,6 +541,18 @@ async def main():
         old_data['platform_quota'] = {'status':'partial','checked_at_ms':0,'tier':'Google AI Ultra','plan':'Pro'}
         await page.reload()
         await expect(second.locator('.account-plan')).to_have_text('Ultra')
+        # 跨日局部刷新回退应展示日期与上次读数时刻，避免误导为当天最新读数。
+        now_ms = int(time.time() * 1000)
+        old_data['platform_quota'] = {
+            'status': 'partial', 'plan': 'Pro', 'tier': 'Google AI Ultra', 'checked_at_ms': now_ms,
+            'groups': {'observed_at_ms': now_ms - 2 * 86400 * 1000, 'items': [{'name': 'Gemini Models', 'windows': [
+                {'id': 'gemini-weekly', 'period': 'weekly', 'remaining_fraction': 0, 'reset_at': '2099-01-01T00:00:00Z'},
+            ]}]},
+            'models': {'observed_at_ms': now_ms, 'items': []},
+        }
+        await page.reload()
+        await expect(second.locator('.agy-account-usage > header small')).to_have_text(re.compile(r'^\d{2}/\d{2} \d{2}:\d{2} 更新$'))
+        await expect(second.locator('.agy-quota-note')).to_have_text(re.compile(r'^共享额度为上次读数（\d{2}/\d{2} \d{2}:\d{2}）$'))
         old_data['platform_quota']['tier'] = '  '
         await page.reload()
         await expect(second.locator('.account-plan')).to_have_text('Pro')

@@ -31,11 +31,15 @@ use crate::store::cache::CacheStore;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant as TokioInstant, sleep, timeout_at};
 
-/// 限制临时原生探测容器的两个后台触发来源。
+/// 活跃 AGY 账号共享额度的后台周期刷新间隔（20 分钟）。
+pub(crate) const AGY_PERIODIC_REFRESH_INTERVAL_MS: i64 = 20 * 60 * 1000;
+
+/// 限制临时原生探测容器的后台触发来源。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AgyRefreshReason {
     ResetExpired,
     ResourceExhausted,
+    PeriodicStale,
 }
 
 impl AgyRefreshReason {
@@ -43,6 +47,7 @@ impl AgyRefreshReason {
         match self {
             Self::ResetExpired => Duration::from_secs(300),
             Self::ResourceExhausted => Duration::from_secs(180),
+            Self::PeriodicStale => Duration::from_secs(1200),
         }
     }
 }
@@ -117,6 +122,28 @@ mod quota_refresh_tests {
         assert!(
             coordinator
                 .try_start(2, exhausted, start + Duration::from_secs(180))
+                .is_some()
+        );
+        let periodic = AgyRefreshReason::PeriodicStale;
+        assert!(
+            coordinator
+                .try_start(2, periodic, start + Duration::from_secs(180 + 1199))
+                .is_none()
+        );
+        drop(
+            coordinator
+                .try_start(2, periodic, start + Duration::from_secs(180 + 1200))
+                .unwrap(),
+        );
+        assert!(
+            coordinator
+                .try_start(2, periodic, start + Duration::from_secs(180 + 1200 + 300))
+                .is_none()
+        );
+        // 周期刷新冷却中仍不阻塞较短冷却的耗尽或重置触发。
+        assert!(
+            coordinator
+                .try_start(2, exhausted, start + Duration::from_secs(180 + 1200 + 180))
                 .is_some()
         );
 
@@ -1332,12 +1359,19 @@ impl AccountService {
         reason: AgyRefreshReason,
     ) -> Result<bool, AppError> {
         let account = self.store.get_by_id(account_id).await?;
+        let now = Utc::now().timestamp_millis();
         Ok(account.is_antigravity()
             && account.status == AccountStatus::Active
             && self.work_controls.snapshot(account_id).await?.work_enabled
             && self.store.agy_credential_state(account_id).await?.phase == "ready"
-            && (reason != AgyRefreshReason::ResetExpired
-                || account.agy_has_reset_pending(Utc::now().timestamp_millis())))
+            && match reason {
+                AgyRefreshReason::ResetExpired => account.agy_has_reset_pending(now),
+                AgyRefreshReason::PeriodicStale => {
+                    account.has_valid_oauth_access_token(120)
+                        && account.agy_quota_stale(now, AGY_PERIODIC_REFRESH_INTERVAL_MS)
+                }
+                AgyRefreshReason::ResourceExhausted => true,
+            })
     }
 
     /// 收到经核验的 AGY 账号验证或资格拦截错误后，按当前凭据代次自动暂停账号以停止派发流量。
