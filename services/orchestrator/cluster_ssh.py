@@ -8,6 +8,7 @@ import selectors
 import shlex
 import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -15,6 +16,7 @@ from stat import S_ISREG, S_ISSOCK
 
 from cluster_migration_errors import MigrationFailure, public_failure
 from cluster_nodes import NodeAddress, NodeConfiguration, host_key_identity
+from cluster_ssh_proxy import loopback_proxy_bridge, read_proxy_file, validate_proxy_url
 from tui_kernel_control import KERNEL_OPERATIONS, node_input_limit
 from cluster_draft_login_operations import DRAFT_LOGIN_OPERATIONS, DRAFT_LOGIN_SHORT_OPERATIONS
 from cluster_owner_operations import OWNER_OPERATIONS
@@ -222,13 +224,26 @@ def _run(arguments: list[str], *, data: bytes | None = None, timeout: float | No
                 pass
 
 
-def probe_host_keys(address: NodeAddress) -> list[dict[str, str]]:
+PROXY_HELPER = Path(__file__).resolve().with_name('cluster_ssh_proxy.py')
+
+
+def probe_host_keys(address: NodeAddress, proxy_connection: str | None = None) -> list[dict[str, str]]:
     """在使用私钥之前读取主机公钥，供管理员独立核对。
 
     :param address: 已严格验证的单一 SSH 地址。
+    :param proxy_connection: 可选 SSH 代理连接 URL；非空时经临时本地回环桥转发探测。
     :return: 不含凭据的候选公钥与 SHA256 指纹。
     """
-    raw = _run(['ssh-keyscan', '-T', '5', '-p', str(address.port), '-t', 'ed25519,ecdsa,rsa', address.host], timeout=10)
+    effective_proxy = proxy_connection if proxy_connection is not None else getattr(address, 'proxy_connection', None)
+    if effective_proxy:
+        validate_proxy_url(effective_proxy)
+        try:
+            with loopback_proxy_bridge(effective_proxy, address.host, address.port, timeout=10.0) as (local_host, local_port):
+                raw = _run(['ssh-keyscan', '-T', '5', '-p', str(local_port), '-t', 'ed25519,ecdsa,rsa', local_host], timeout=10)
+        except OSError:
+            raise ValueError('未取得节点主机公钥，请检查 SSH 地址、端口和代理配置') from None
+    else:
+        raw = _run(['ssh-keyscan', '-T', '5', '-p', str(address.port), '-t', 'ed25519,ecdsa,rsa', address.host], timeout=10)
     keys = {}
     for line in raw.decode('ascii', errors='replace').splitlines():
         parts = line.split()
@@ -307,6 +322,46 @@ class SshNode:
         atomic_text(self.private / 'known_hosts', 'node-' + self.node_key + ' ' + self.config.host_key + '\n')
         _run(['ssh-keygen', '-l', '-E', 'sha256', '-f', str(self.private / 'known_hosts')], timeout=5)
 
+    def save_proxy(self, proxy_url: str | None) -> None:
+        """原子保存节点私有代理连接，空值或 None 时删除代理文件恢复直连。
+
+        :param proxy_url: 代理连接 URL 或 None。
+        :return: None。
+        """
+        if proxy_url is None or proxy_url == '':
+            self.remove_proxy()
+            return
+        validated = validate_proxy_url(proxy_url)
+        descriptor = directory_fd(self.private, create=True)
+        try:
+            os.fchmod(descriptor, 0o700)
+        finally:
+            os.close(descriptor)
+        atomic_text(self.private / 'proxy', validated + '\n', mode=0o600)
+
+    def remove_proxy(self) -> None:
+        """删除节点私有代理文件，恢复直连模式。
+
+        :return: None。
+        """
+        try:
+            directory = directory_fd(self.private)
+        except FileNotFoundError:
+            return
+        try:
+            os.unlink('proxy', dir_fd=directory)
+        except FileNotFoundError:
+            pass
+        finally:
+            os.close(directory)
+
+    def read_proxy(self) -> str | None:
+        """按与私钥/密码同等级的权限与非符号链接规则读取节点代理 URL。
+
+        :return: 校验后的代理 URL；文件不存在时返回 None。
+        """
+        return read_proxy_file(self.private / 'proxy', missing_ok=True, require_private_parent=True)
+
     def _password_descriptor(self) -> int | None:
         if self.config.auth_method != 'password':
             return None
@@ -344,13 +399,23 @@ class SshNode:
             prefix = []
             authentication = ['-i', str(self.private / 'identity'), '-o', 'BatchMode=yes',
                 '-o', 'PasswordAuthentication=no']
+        proxy_url = self.read_proxy()
+        if proxy_url is not None:
+            # 代理凭据仅通过 0600 私有文件读取，严禁把 URL 或密码写入 ssh 命令行参数或环境变量。
+            proxy_path = self.private / 'proxy'
+            proxy_option = (
+                f'ProxyCommand={shlex.quote(sys.executable)} {shlex.quote(str(PROXY_HELPER))} '
+                f'--proxy-file {shlex.quote(str(proxy_path))} --host %h --port %p'
+            )
+        else:
+            proxy_option = 'ProxyCommand=none'
         return prefix + ['ssh', '-F', '/dev/null', '-T', '-S', str(self.sockets / 'control.sock') if reuse_control else 'none',
             '-p', str(self.config.port), '-l', self.config.username,
             *authentication, '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none',
             '-o', 'KbdInteractiveAuthentication=no',
             '-o', 'StrictHostKeyChecking=yes', '-o', 'UserKnownHostsFile=' + str(self.private / 'known_hosts'),
             '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'HostKeyAlias=node-' + self.node_key,
-            '-o', 'ProxyCommand=none', '-o', 'ProxyJump=none', '-o', 'ForwardAgent=no',
+            '-o', proxy_option, '-o', 'ProxyJump=none', '-o', 'ForwardAgent=no',
             # 收紧 SSH 保活至 5s×2，将网络黑洞死链的检测窗口从 30-40s 压至 10-15s，尽快触发隧道重建。
             '-o', 'ConnectTimeout=8', '-o', 'ConnectionAttempts=1', '-o', 'ServerAliveInterval=5',
             '-o', 'ServerAliveCountMax=2', '-o', 'LogLevel=ERROR']
@@ -780,9 +845,9 @@ print(json.dumps(result))
                 self._stop(name)
 
     def remove_identity(self) -> None:
-        """收口未登记成功的精确身份文件。:return: None。"""
+        """收口未登记成功的精确身份与代理文件。:return: None。"""
         self.close()
-        for name in ('identity', 'password', 'known_hosts'):
+        for name in ('identity', 'password', 'known_hosts', 'proxy'):
             try:
                 (self.private / name).unlink()
             except FileNotFoundError:

@@ -8773,7 +8773,11 @@ app = FastAPI(title="vibecoding-bench", lifespan=lifespan)
 app.include_router(system_updates_router(lambda: account_runtime))
 app.include_router(projects_router(lambda: projects_service))
 app.include_router(warmup_pi_router(lambda: warmup_pi_service))
-app.include_router(cluster_router(lambda: cluster_service))
+app.include_router(cluster_router(
+    lambda: cluster_service,
+    session_secret=lambda: (os.environ.get('V3_INTERNAL_TOKEN') or _SESSION_SECRET).encode(),
+    proxy_activity=lambda: task_proxy_activity,
+))
 app.include_router(stopped_node_router(lambda: cluster_service))
 app.include_router(tui_kernel_router(lambda: cluster_service))
 app.include_router(migration_router(lambda: migration_operations))
@@ -14282,20 +14286,37 @@ def v3_terminal_ticket(request: Request, body: dict):
 def v3_proxy_references():
     """提供内部目录引用，沿用服务鉴权且禁止公开代理认证。
 
-    :return: 任务账号及草稿的内部摘要引用
+    :return: 任务账号、草稿及 SSH 节点的内部摘要引用
     """
     if not V3_ENABLED:
         raise HTTPException(404)
     # 读取期间完成的切线也使旧引用快照失效，不能仅检查读取结束时是否忙碌。
-    result = task_proxy_activity.references(lambda: collect_references(get_db, _login_drafts() if account_runtime else None))
-    if not account_runtime:
+    result = task_proxy_activity.references(lambda: collect_references(
+        get_db, _login_drafts() if account_runtime else None, cluster_service))
+    if not account_runtime or cluster_service is None:
         result["complete"] = False
     return result
 
 
+@app.get("/internal/v3/node-proxies")
+def v3_node_proxies():
+    """提供内部 SSH 节点代理只读投影，供网关桥匹配代理目录并输出脱敏展示字段。
+
+    :return: SSH 节点代理列表及完整性标志
+    """
+    if not V3_ENABLED:
+        raise HTTPException(404)
+    if cluster_service is None:
+        return {"items": [], "complete": False}
+    def read():
+        items, complete = cluster_service.list_node_proxies()
+        return {"items": items, "complete": complete}
+    return task_proxy_activity.references(read)
+
+
 @app.post("/internal/v3/proxy-sync")
 def v3_proxy_sync(body: dict):
-    """使用内部服务证明同步空闲任务或草稿，保持原维护门禁。
+    """使用内部服务证明同步空闲任务、草稿或 SSH 节点代理，保持原维护门禁。
 
     :param body: 私有同步目标与连接
     :return: 可重试的同步状态，禁止公开私有配置
@@ -14305,7 +14326,7 @@ def v3_proxy_sync(body: dict):
     try:
         with UPDATE_GATE.admission('proxy-linked-sync'):
             return synchronize_proxy(body, get_db, _db_lock, account_runtime, _login_drafts(),
-                _oauth_owner_lock, _profile_lock, login_manager.has_active_name)
+                _oauth_owner_lock, _profile_lock, login_manager.has_active_name, cluster_service=cluster_service)
     except (ValueError, KeyError, TypeError, OSError, RuntimeError, DockerException):
         raise HTTPException(409, "关联环境正在使用或等待对账，稍后重试同步") from None
 

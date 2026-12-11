@@ -1,15 +1,21 @@
 """节点管理接口，浏览器只接收明确列举的公开字段。"""
 from __future__ import annotations
 
+import os
+import uuid
+from contextlib import nullcontext
+
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from docker.errors import DockerException
 
-from cluster_nodes import NodeAddress, NodeCreate, NodeEnabled, NodeRename, NodeRevision
+from cluster_nodes import NodeCreate, NodeEnabled, NodeHostKeyProbe, NodeProxySelectionIn, NodeRename, NodeRevision
 from cluster_deployment import NodeInstallationConfigurationError
 from cluster_ssh import probe_host_keys
+from system_update_gate import UPDATE_GATE
+from task_proxy import ProxySelectionConflict
 
 
 class NodeRoute(APIRoute):
@@ -31,10 +37,12 @@ class NodeRoute(APIRoute):
         return safe_handler
 
 
-def cluster_router(service) -> APIRouter:
+def cluster_router(service, *, session_secret=None, proxy_activity=None) -> APIRouter:
     """创建沿用中央管理员会话的节点管理路由。
 
     :param service: 返回当前 ClusterService 的回调。
+    :param session_secret: 签发节点代理选择版本用的密钥或返回密钥的回调。
+    :param proxy_activity: 节点代理切换活动追踪器或其延迟回调。
     :return: 节点资源路由。
     """
     router = APIRouter(prefix='/api/nodes', route_class=NodeRoute)
@@ -44,6 +52,18 @@ def cluster_router(service) -> APIRouter:
         if instance is None:
             raise HTTPException(503, '节点管理服务尚未就绪')
         return instance
+
+    def resolve_secret() -> bytes:
+        raw = session_secret() if callable(session_secret) else session_secret
+        if raw is None:
+            raw = os.environ.get('V3_INTERNAL_TOKEN', '')
+        key = raw.encode('utf-8') if isinstance(raw, str) else bytes(raw)
+        if len(key) < 32:
+            raise HTTPException(503, '节点代理选择服务尚未配置')
+        return key
+
+    def resolve_activity():
+        return proxy_activity() if callable(proxy_activity) else proxy_activity
 
     @router.get('')
     def list_nodes() -> dict:
@@ -59,11 +79,11 @@ def cluster_router(service) -> APIRouter:
             raise HTTPException(409, '节点同步服务正在维护，请稍后查看原任务') from None
 
     @router.post('/host-keys')
-    def host_keys(body: NodeAddress) -> dict:
-        """探测候选公钥供管理员核对。:param body: SSH 地址。:return: 主机公钥与指纹。"""
+    def host_keys(body: NodeHostKeyProbe) -> dict:
+        """探测候选公钥供管理员核对。:param body: SSH 地址及可选代理连接。:return: 主机公钥与指纹。"""
         current()
         try:
-            return {'items': probe_host_keys(body)}
+            return {'items': probe_host_keys(body, proxy_connection=body.proxy_connection)}
         except ValueError as error:
             raise HTTPException(400, str(error)) from None
 
@@ -108,6 +128,43 @@ def cluster_router(service) -> APIRouter:
             raise HTTPException(409, str(error)) from None
         except (ValueError, OSError, RuntimeError, DockerException):
             raise HTTPException(409, '节点组件安装未完成，请核对配置、镜像、SSH 身份及远程数据归属') from None
+
+    @router.get('/{node_id}/proxy-selection')
+    def get_node_proxy_selection(node_id: int) -> dict:
+        """返回受信任桥使用的节点代理选择内部快照。:param node_id: 节点 ID。:return: 内部快照。"""
+        instance = current()
+        secret = resolve_secret()
+        try:
+            return instance.get_proxy_selection(node_id, secret)
+        except LookupError:
+            raise HTTPException(404, '节点不存在') from None
+        except ValueError as error:
+            if str(error) == 'local_or_removing':
+                raise HTTPException(409, {'code': 'unsupported', 'message': '本机节点或移除中的节点不支持配置代理'}) from None
+            raise HTTPException(503, '节点代理配置暂不可读取，请稍后重试') from None
+        except OSError:
+            raise HTTPException(503, '节点代理配置暂不可读取，请稍后重试') from None
+
+    @router.put('/{node_id}/proxy-selection')
+    def put_node_proxy_selection(node_id: int, body: NodeProxySelectionIn) -> dict:
+        """在维护门禁与节点操作锁内切换 SSH 节点代理。:param node_id: 节点 ID。:param body: 比较版本与目标连接。:return: 最新内部快照。"""
+        instance = current()
+        secret = resolve_secret()
+        activity = resolve_activity()
+        try:
+            with UPDATE_GATE.admission('node-proxy-selection'), (
+                activity.track(uuid.uuid4().hex) if activity is not None else nullcontext()
+            ):
+                return instance.set_proxy_selection(node_id, body.selection_revision, body.connection, secret)
+        except LookupError:
+            raise HTTPException(404, '节点不存在') from None
+        except ProxySelectionConflict as error:
+            code = error.code if error.code in ('busy', 'changed', 'unsupported') else 'changed'
+            raise HTTPException(409, {'code': code, 'message': str(error)}) from None
+        except RuntimeError:
+            raise HTTPException(409, {'code': 'busy', 'message': '平台正在维护，请稍后再切换节点代理'}) from None
+        except (ValueError, OSError):
+            raise HTTPException(409, {'code': 'changed', 'message': '节点代理切换未完成，请核对节点状态并重新读取'}) from None
 
     @router.delete('/{node_id}', status_code=202)
     def remove_node(node_id: int, body: NodeRevision) -> dict:

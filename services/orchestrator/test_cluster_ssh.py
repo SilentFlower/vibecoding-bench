@@ -292,6 +292,64 @@ class BoundedNodeCommandTests(unittest.TestCase):
                 self.assertIn('ServerAliveCountMax=2', arguments)
                 self.assertNotIn('ServerAliveInterval=10', arguments)
                 self.assertNotIn('ServerAliveCountMax=3', arguments)
+                self.assertIn('ProxyCommand=none', arguments)
+
+    def test_ssh_node_proxy_file_lifecycle_arguments_and_permission_checks(self) -> None:
+        """SshNode 正确读写/删除 proxy 文件，生成不含凭据的 ProxyCommand 并拒绝不安全权限或符号链接。:return: None。"""
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        node_key = 'e' * 32
+        wire_key = b'\x00\x00\x00\x0bssh-ed25519\x00\x00\x00 ' + b'\x02' * 32
+        host_key = 'ssh-ed25519 ' + b64encode(wire_key).decode('ascii')
+        config = NodeConfiguration(name='代理参数节点', host='192.0.2.20', port=2222,
+            username='root', host_key=host_key, data_root='/srv/synthetic-node')
+        node = SshNode(node_key, config, root / 'private', root / 'transport')
+        node.private.mkdir(parents=True, mode=0o700)
+        for filename in ('identity', 'known_hosts'):
+            target = node.private / filename
+            target.write_text('synthetic\n')
+            target.chmod(0o600)
+
+        self.assertIsNone(node.read_proxy())
+        self.assertIn('ProxyCommand=none', node._arguments(reuse_control=False))
+
+        secret = 'very-secret-ssh-proxy-pass'
+        proxy_url = f'socks5h://ops:{secret}@10.0.0.1:1080'
+        node.save_proxy(proxy_url)
+        proxy_path = node.private / 'proxy'
+        self.assertEqual(0o600, proxy_path.stat().st_mode & 0o777)
+        self.assertEqual(proxy_url, node.read_proxy())
+
+        args = node._arguments(reuse_control=False)
+        joined = ' '.join(args)
+        self.assertNotIn(secret, joined)
+        self.assertNotIn(proxy_url, joined)
+        self.assertIn('ProxyJump=none', args)
+        self.assertIn('ForwardAgent=no', args)
+        proxy_opt = next(item for item in args if item.startswith('ProxyCommand='))
+        self.assertIn('--proxy-file', proxy_opt)
+        self.assertIn(str(proxy_path), proxy_opt)
+        self.assertIn('--host %h --port %p', proxy_opt)
+
+        # 权限过宽和符号链接均被 fail-closed 拒绝。
+        proxy_path.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, '权限'):
+            node.read_proxy()
+        with self.assertRaisesRegex(ValueError, '权限'):
+            node._arguments(reuse_control=False)
+        proxy_path.chmod(0o600)
+        moved = node.private / 'saved-proxy'
+        proxy_path.rename(moved)
+        proxy_path.symlink_to(moved)
+        with self.assertRaises(OSError):
+            node.read_proxy()
+        proxy_path.unlink()
+        moved.unlink()
+
+        node.save_proxy(proxy_url)
+        node.remove_identity()
+        self.assertFalse(node.private.exists())
 
 
 if __name__ == '__main__':

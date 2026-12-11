@@ -2,6 +2,8 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use serde_json::Value;
+
 use crate::error::AppError;
 use crate::model::proxy::{ProxyConnection, ProxySyncTarget};
 use crate::service::{runtime_bridge, system_update};
@@ -94,30 +96,58 @@ async fn synchronize(
                 Ok(Some(target.clone()))
             }
         }
-        "task" | "draft" => {
+        "task" | "draft" | "node" => {
             let result = runtime_bridge::synchronize_proxy(
                 target,
                 &operation.source.fingerprint(),
                 &operation.destination.private_url,
             )
             .await?;
-            if result["complete"] == true {
-                return Ok(None);
-            }
-            if let Some(id) = result["gateway_account_id"].as_i64().filter(|id| *id > 0) {
-                return Ok(Some(ProxySyncTarget {
-                    kind: "gateway".into(),
-                    id: id.to_string(),
-                }));
-            }
-            if let Some(id) = result["task_account_id"].as_i64().filter(|id| *id > 0) {
-                return Ok(Some(ProxySyncTarget {
-                    kind: "task".into(),
-                    id: id.to_string(),
-                }));
-            }
-            Ok(Some(target.clone()))
+            Ok(next_runtime_sync_target(target, &result))
         }
         _ => Err(AppError::BadRequest("关联账号类型无效".into())),
+    }
+}
+
+/// 根据运行时同步回执决定目标是否完成、降级迁移或继续留在重试队列。
+/// @param target 原同步目标。
+/// @param result 编排器 `/internal/v3/proxy-sync` 回执 JSON。
+/// @return None 表示已完成；Some 表示下一轮需继续同步的目标。
+fn next_runtime_sync_target(
+    target: &ProxySyncTarget,
+    result: &Value,
+) -> Option<ProxySyncTarget> {
+    if result["complete"] == true {
+        return None;
+    }
+    if let Some(id) = result["gateway_account_id"].as_i64().filter(|id| *id > 0) {
+        return Some(ProxySyncTarget {
+            kind: "gateway".into(),
+            id: id.to_string(),
+        });
+    }
+    if let Some(id) = result["task_account_id"].as_i64().filter(|id| *id > 0) {
+        return Some(ProxySyncTarget {
+            kind: "task".into(),
+            id: id.to_string(),
+        });
+    }
+    Some(target.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_runtime_sync_target;
+    use crate::model::proxy::ProxySyncTarget;
+    use serde_json::json;
+
+    #[test]
+    fn runtime_node_sync_completes_or_retries_safely() {
+        let target = ProxySyncTarget {
+            kind: "node".into(),
+            id: "2".into(),
+        };
+        assert!(next_runtime_sync_target(&target, &json!({"complete": true})).is_none());
+        assert!(next_runtime_sync_target(&target, &json!({"complete": false})) == Some(target));
     }
 }

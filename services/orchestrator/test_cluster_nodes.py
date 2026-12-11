@@ -19,10 +19,13 @@ from pydantic import ValidationError
 from cluster_api import cluster_router
 from cluster_migration_api import MigrationOperations
 from cluster_migrations import NodeMigrations
-from cluster_nodes import NodeAddress, NodeConfiguration, NodeCreate, host_key_identity
+from cluster_nodes import NodeAddress, NodeConfiguration, NodeCreate, NodeHostKeyProbe, NodeProxySelectionIn, host_key_identity
 from cluster_service import ClusterService
 from cluster_ssh import NodeSshError
 from cluster_store import ClusterStore, NodeRemoved
+from cluster_transport import NodeTransport
+from system_update_gate import UPDATE_GATE
+from task_proxy import TaskProxyActivity
 from account_runtime import AccountRuntime, RuntimeBusy, derive_v3_fingerprint
 from database_migrations import apply_migrations, migration_plan
 
@@ -404,6 +407,147 @@ class ClusterNodeTests(unittest.TestCase):
         updated = self.store.set_enabled(node['id'], node['revision'], False)
         self.assertEqual('needs_check', updated['preparation']['state'])
         self.assertFalse(self.store.save_preparation(node['id'], node['revision'], {'state': 'prepared'}))
+
+    def test_node_proxy_zero_migration_storage_and_fail_closed_projection(self) -> None:
+        """代理仅落 0600 私有文件而不进入 config_json，损坏或权限过宽时 fail-closed。:return: None。"""
+        with self.assertRaises(ValidationError):
+            NodeConfiguration(**self.config, proxy_connection='http://127.0.0.1:8080')
+        proxy_secret = 'node-proxy-secret-xyz'
+        proxy_url = f'socks5h://u:{proxy_secret}@127.0.0.1:1080'
+        req = NodeCreate(**self.config, private_key=self.key.read_text(), proxy_connection=proxy_url)
+        self.assertNotIn(proxy_secret, req.model_dump_json() + repr(req))
+        node = self.service.register(req)
+        connection = self.database()
+        self.addCleanup(connection.close)
+        stored = json.loads(connection.execute('SELECT config_json FROM cluster_nodes WHERE id=?', (node['id'],)).fetchone()[0])
+        self.assertNotIn('proxy_connection', stored)
+        self.assertNotIn(proxy_secret, json.dumps(stored) + json.dumps(self.store.list(), ensure_ascii=False))
+        proxy_file = self.root / 'cluster-private' / node['node_key'] / 'proxy'
+        self.assertEqual(proxy_url + '\n', proxy_file.read_text())
+        self.assertEqual(0o600, proxy_file.stat().st_mode & 0o777)
+        self.assertEqual(proxy_url, self.service.read_node_proxy(node['id']))
+        self.assertIsNone(self.service.read_node_proxy(1))
+
+        # 重复登记失败清理本次新建的 proxy 与私钥目录，保留已有节点。
+        with self.assertRaisesRegex(ValueError, '已登记'):
+            self.service.register(req)
+        self.assertEqual([proxy_file.parent], list(proxy_file.parent.parent.iterdir()))
+
+        # 正常投影返回节点列表与 complete=True；文件权限过宽则 fail-closed 置 complete=False。
+        items, complete = self.service.list_node_proxies()
+        self.assertTrue(complete)
+        self.assertEqual(1, len(items))
+        self.assertEqual(node['id'], items[0]['node_id'])
+        self.assertEqual(proxy_url, items[0]['connection'])
+        self.assertEqual(64, len(items[0]['fingerprint']))
+
+        proxy_file.chmod(0o644)
+        items_bad, complete_bad = self.service.list_node_proxies()
+        self.assertFalse(complete_bad)
+        self.assertEqual([], items_bad)
+        proxy_file.chmod(0o600)
+
+    def test_node_proxy_selection_api_conflicts_invalidation_and_host_keys_probe(self) -> None:
+        """GET/PUT proxy-selection 与 POST host-keys 遵循错误码合同并安全失效旧连接和中继。:return: None。"""
+        secret = b'synthetic-node-proxy-hmac-secret-0123456789'
+        activity = TaskProxyActivity()
+        app = FastAPI()
+        app.include_router(cluster_router(lambda: self.service, session_secret=secret, proxy_activity=activity))
+
+        node = self.service.register(NodeCreate(**self.config, private_key=self.key.read_text()))
+        other = self.service.register(NodeCreate(
+            **{**self.config, 'name': '节点二', 'host': '127.0.0.2'}, private_key=self.key.read_text()))
+
+        with TestClient(app) as client:
+            # host-keys 透传 proxy_connection，非法输入返回 422 且不回显凭据。
+            with patch('cluster_api.probe_host_keys', return_value=[{'key': self.host_key, 'algorithm': 'ssh-ed25519', 'sha256': 'SHA256:x'}]) as probe_mock:
+                res = client.post('/api/nodes/host-keys', json={
+                    'host': '127.0.0.1', 'port': 2222, 'proxy_connection': 'http://u:p@127.0.0.1:8080'})
+                self.assertEqual(200, res.status_code)
+                self.assertEqual('http://u:p@127.0.0.1:8080', probe_mock.call_args.kwargs['proxy_connection'])
+                bad = client.post('/api/nodes/host-keys', json={
+                    'host': '127.0.0.1', 'port': 2222, 'proxy_connection': 'ftp://u:dont-echo-me@127.0.0.1:21'})
+                self.assertEqual(422, bad.status_code)
+                self.assertNotIn('dont-echo-me', bad.text)
+
+            # 不存在 -> 404；本机节点 -> 409 unsupported。
+            self.assertEqual(404, client.get('/api/nodes/9999/proxy-selection').status_code)
+            local_res = client.get('/api/nodes/1/proxy-selection')
+            self.assertEqual(409, local_res.status_code)
+            self.assertEqual('unsupported', local_res.json()['detail']['code'])
+
+            # 读取初始直连快照。
+            snap1 = client.get(f"/api/nodes/{node['id']}/proxy-selection")
+            self.assertEqual(200, snap1.status_code)
+            body1 = snap1.json()
+            self.assertEqual({'node_id': node['id'], 'name': node['name'], 'connection': ''},
+                             {k: body1[k] for k in ('node_id', 'name', 'connection')})
+            self.assertEqual(64, len(body1['selection_revision']))
+
+            # 预置旧 DockerClient、旧 SshNode 与 NodeTransport，验证切线仅失效目标节点。
+            old_docker = Mock()
+            old_ssh = Mock()
+            other_docker = Mock()
+            self.service.docker_clients[node['id']] = old_docker
+            self.service.nodes[node['id']] = old_ssh
+            self.service.docker_clients[other['id']] = other_docker
+            t1 = NodeTransport(node['id'], node['node_key'], 10, 'e' * 32, 1, 1, self.root / 'a.sock', 's' * 32)
+            t2 = NodeTransport(other['id'], other['node_key'], 11, 'f' * 32, 1, 1, self.root / 'b.sock', 's' * 32)
+            self.service.transports.register(t1)
+            self.service.transports.register(t2)
+
+            proxy_a = 'http://u:secret-a@127.0.0.1:8080'
+            snap2 = client.put(f"/api/nodes/{node['id']}/proxy-selection", json={
+                'selection_revision': body1['selection_revision'], 'connection': proxy_a})
+            self.assertEqual(200, snap2.status_code)
+            body2 = snap2.json()
+            self.assertEqual(proxy_a, body2['connection'])
+            self.assertNotEqual(body1['selection_revision'], body2['selection_revision'])
+            old_docker.close.assert_called_once()
+            old_ssh.close.assert_called_once()
+            other_docker.close.assert_not_called()
+            self.assertNotIn(node['id'], self.service.docker_clients)
+            self.assertNotIn(node['id'], self.service.nodes)
+            self.assertIn(other['id'], self.service.docker_clients)
+            self.assertNotIn((node['node_key'], 'e' * 32, 1), self.service.transports.entries)
+            self.assertIn((other['node_key'], 'f' * 32, 1), self.service.transports.entries)
+
+            # 旧版本 -> 409 changed。
+            stale = client.put(f"/api/nodes/{node['id']}/proxy-selection", json={
+                'selection_revision': body1['selection_revision'], 'connection': ''})
+            self.assertEqual(409, stale.status_code)
+            self.assertEqual('changed', stale.json()['detail']['code'])
+
+            # 操作锁忙碌 -> 409 busy。
+            op_lock = self.service.operation_locks.setdefault(node['id'], threading.Lock())
+            with op_lock:
+                busy = client.put(f"/api/nodes/{node['id']}/proxy-selection", json={
+                    'selection_revision': body2['selection_revision'], 'connection': ''})
+                self.assertEqual(409, busy.status_code)
+                self.assertEqual('busy', busy.json()['detail']['code'])
+
+            # 平台维护门禁阻断 -> 409 busy。
+            with patch.object(UPDATE_GATE, 'admission', side_effect=RuntimeError('维护中')):
+                blocked = client.put(f"/api/nodes/{node['id']}/proxy-selection", json={
+                    'selection_revision': body2['selection_revision'], 'connection': ''})
+                self.assertEqual(409, blocked.status_code)
+                self.assertEqual('busy', blocked.json()['detail']['code'])
+
+            # 切回直连 -> 删除 proxy 文件。
+            snap3 = client.put(f"/api/nodes/{node['id']}/proxy-selection", json={
+                'selection_revision': body2['selection_revision'], 'connection': ''})
+            self.assertEqual(200, snap3.status_code)
+            self.assertEqual('', snap3.json()['connection'])
+            self.assertFalse((self.root / 'cluster-private' / node['node_key'] / 'proxy').exists())
+
+            # 未收口维护日志 -> 409 busy。
+            maint = self.root / 'cluster-private' / node['node_key'] / 'maintenance'
+            maint.mkdir(parents=True, mode=0o700)
+            (maint / 'current.json').write_text(json.dumps({'phase': 'staging'}))
+            maint_res = client.put(f"/api/nodes/{node['id']}/proxy-selection", json={
+                'selection_revision': snap3.json()['selection_revision'], 'connection': proxy_a})
+            self.assertEqual(409, maint_res.status_code)
+            self.assertEqual('busy', maint_res.json()['detail']['code'])
 
 
 if __name__ == '__main__':

@@ -112,3 +112,72 @@ class ClusterMainTests(unittest.TestCase):
             self.assertFalse(gate['allowed'])
             self.assertFalse(gate['retryable'])
             self.assertEqual('environment', gate['reason'])
+
+    def test_v3_node_proxies_and_proxy_references_and_sync_wire_cluster_service(self) -> None:
+        """内部 /internal/v3/node-proxies 走令牌鉴权，proxy-references 与 proxy-sync 正确协同 cluster_service。:return: None。"""
+        import os
+        from contextlib import nullcontext
+        from fastapi.testclient import TestClient
+        from task_proxy import TaskProxyActivity
+
+        token = 'synthetic-v3-internal-token-0123456789abcdef'
+        activity = TaskProxyActivity()
+        cluster = Mock()
+        cluster.list_node_proxies.return_value = ([
+            {'node_id': 2, 'node_key': 'a' * 32, 'name': '远程节点', 'enabled': True,
+             'connection': 'http://u:p@127.0.0.1:8080', 'fingerprint': 'b' * 64},
+        ], True)
+        cluster.synchronize_node_proxy.return_value = {'complete': True}
+
+        cluster.get_proxy_selection.return_value = {
+            'node_id': 2, 'name': '远程节点', 'selection_revision': 'c' * 64, 'connection': 'http://u:p@127.0.0.1:8080'}
+
+        with patch.multiple(main, V3_ENABLED=True, account_runtime=Mock(), login_manager=Mock(has_active_name=lambda _: False),
+                cluster_service=cluster, task_proxy_activity=activity, _login_drafts=lambda: None), \
+                patch.dict(os.environ, {'V3_INTERNAL_TOKEN': token}), \
+                patch.object(main.UPDATE_GATE, 'admission', return_value=nullcontext()):
+            client = TestClient(main.app)
+            self.addCleanup(client.close)
+            # 缺少或错误服务令牌均被中间件拒绝 401。
+            self.assertEqual(401, client.get('/internal/v3/node-proxies').status_code)
+            res = client.get('/internal/v3/node-proxies', headers={'Authorization': f'Bearer {token}'})
+            self.assertEqual(200, res.status_code)
+            self.assertTrue(res.json()['complete'])
+            self.assertEqual(1, len(res.json()['items']))
+
+            # /internal/v3/proxy-references 聚合节点引用。
+            refs = client.get('/internal/v3/proxy-references', headers={'Authorization': f'Bearer {token}'})
+            self.assertEqual(200, refs.status_code)
+            self.assertTrue(refs.json()['complete'])
+            self.assertTrue(any(item['kind'] == 'node' and item['id'] == '2' for item in refs.json()['references']))
+
+            # /internal/v3/proxy-sync 路由 kind=node 至 cluster_service。
+            synced = client.post('/internal/v3/proxy-sync', headers={'Authorization': f'Bearer {token}'}, json={
+                'target': {'kind': 'node', 'id': '2'},
+                'source': 'b' * 64,
+                'destination': 'socks5://127.0.0.1:1080',
+            })
+            self.assertEqual(200, synced.status_code)
+            self.assertEqual({'complete': True}, synced.json())
+            cluster.synchronize_node_proxy.assert_called_once_with(2, 'b' * 64, 'socks5://127.0.0.1:1080')
+
+            # cluster_router 挂载的 proxy-selection 使用同一令牌密钥及 task_proxy_activity。
+            def verify_activity_during_put(node_id, rev, conn, sec):
+                self.assertTrue(activity.active())
+                self.assertEqual(token.encode(), sec)
+                self.assertFalse(main.v3_proxy_references()['complete'])
+                return {'node_id': node_id, 'name': '远程节点', 'selection_revision': 'd' * 64, 'connection': conn}
+
+            cluster.set_proxy_selection.side_effect = verify_activity_during_put
+            got = client.get('/api/nodes/2/proxy-selection', headers={'Authorization': f'Bearer {token}'})
+            self.assertEqual(200, got.status_code)
+            put = client.put('/api/nodes/2/proxy-selection', headers={'Authorization': f'Bearer {token}'}, json={
+                'selection_revision': 'c' * 64, 'connection': ''})
+            self.assertEqual(200, put.status_code)
+            self.assertFalse(activity.active())
+
+        # V3 启用但 cluster_service 未就绪时 fail-closed 返回 complete=False。
+        with patch.multiple(main, V3_ENABLED=True, account_runtime=Mock(), cluster_service=None,
+                task_proxy_activity=activity, _login_drafts=lambda: None):
+            self.assertFalse(main.v3_proxy_references()['complete'])
+            self.assertEqual({'items': [], 'complete': False}, main.v3_node_proxies())

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
-import { api, type Account } from '../api';
+import { api, type Account, type ProxyRoute } from '../api';
 import { useToast } from '../composables/useToast';
 import { Button } from './ui/button';
 import { PageHeader } from './ui/page-header';
@@ -14,8 +14,9 @@ import { EntityBlock, EntityCard } from './ui/entity-card';
 import { IconTile } from './ui/icon-tile';
 import { Badge } from './ui/badge';
 import { ConfirmationDialog } from './ui/feedback';
-import { nodeApi, type ExecutionNode, type NodeHostKey } from './runtime/nodeApi';
+import { nodeApi, type ExecutionNode, type NodeHostKey, type NodeProxySelectionSnapshot } from './runtime/nodeApi';
 import AccountNodeSelector from './runtime/AccountNodeSelector.vue';
+import NodeProxyDialog from './runtime/NodeProxyDialog.vue';
 import '../nodes.css';
 
 const { show: toast } = useToast();
@@ -32,12 +33,20 @@ const authenticationOptions = [{ value: 'private_key', label: 'SSH 私钥' }, { 
 const keys = ref<NodeHostKey[]>([]), deleting = ref<ExecutionNode | null>(null), deleteError = ref('');
 const installing = ref<ExecutionNode | null>(null), installError = ref('');
 const renaming = ref<ExecutionNode | null>(null), newName = ref(''), renameError = ref('');
+const proxyEditing = ref<ExecutionNode | null>(null);
+const proxyRoutes = ref<ProxyRoute[]>([]), proxyLoading = ref(false), proxyError = ref(''), selectedProxyId = ref('');
 // 关闭淡出期间 renaming 已清空，说明沿用打开时的地址，避免显示空字段。
 const renameAddress = ref('');
 const options = computed(() => keys.value.map(key => ({ value: key.key, label: `${key.algorithm} · ${key.sha256}` })));
 const selectedFingerprint = computed(() => keys.value.find(key => key.key === selectedKey.value)?.sha256);
-let alive = true, loadGeneration = 0, probeGeneration = 0;
-let listRequest: AbortController | undefined, probeRequest: AbortController | undefined, agyRequest: AbortController | undefined;
+const selectedProxy = computed(() => selectedProxyId.value ? proxyRoutes.value.find(route => route.id === selectedProxyId.value) ?? null : null);
+const selectedProxyRevision = computed(() => selectedProxy.value?.revision ?? '');
+const proxyOptions = computed(() => [
+  { value: '', label: '直连（不使用代理）' },
+  ...proxyRoutes.value.map(route => ({ value: route.id, label: `${route.name} · ${route.public_url} · ${proxyStatusLabel(route.status)}` })),
+]);
+let alive = true, loadGeneration = 0, probeGeneration = 0, proxyLoadGeneration = 0;
+let listRequest: AbortController | undefined, probeRequest: AbortController | undefined, agyRequest: AbortController | undefined, proxyRequest: AbortController | undefined;
 let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 
 /** 保留已有列表并拒绝旧请求覆盖。@param background 沿已建立的会话轮询安装状态。@return 刷新完成。 */
@@ -126,26 +135,74 @@ const remoteCaption = computed(() => {
   const count = remoteNodes.value.filter(node => attention(node)).length;
   return count ? `${count} 台待处理` : '全部正常';
 });
-/** 地址变化使旧公钥确认失效。@return 无。 */
+/** 转换代理线路检测状态为中文标签。@param status 代理状态。@return 中文标签。 */
+function proxyStatusLabel(status: string): string {
+  return status === 'ready' ? '可用' : status === 'failed' ? '检测失败' : '待检测';
+}
+/** 提取节点当前 SSH 连接方式展示名称。@param node 执行节点。@return 连接方式名称。 */
+function nodeProxyName(node: ExecutionNode): string {
+  if (!node.proxy || node.proxy.kind === 'direct') return '直连';
+  return node.proxy.name || (node.proxy.kind === 'unknown' ? '线路待核对' : '自定义线路');
+}
+/** 读取代理目录供新增节点选择；失败不阻塞直连登记。@return 读取完成。 */
+async function loadProxyRoutes(): Promise<void> {
+  proxyRequest?.abort();
+  const controller = new AbortController();
+  proxyRequest = controller;
+  const generation = ++proxyLoadGeneration;
+  proxyLoading.value = true;
+  proxyError.value = '';
+  try {
+    const result = await api.listProxies(1, '', controller.signal, false, 100);
+    if (!alive || generation !== proxyLoadGeneration || controller.signal.aborted) return;
+    proxyRoutes.value = result.data;
+    // 若刷新后原已选目录线路已不存在，退回直连并触发公钥重新探测。
+    if (selectedProxyId.value && !result.data.some(route => route.id === selectedProxyId.value)) {
+      selectedProxyId.value = '';
+    }
+  } catch (cause) {
+    if (alive && generation === proxyLoadGeneration && !controller.signal.aborted) {
+      proxyError.value = (cause as Error).message || '读取失败';
+    }
+  } finally {
+    if (alive && generation === proxyLoadGeneration) proxyLoading.value = false;
+  }
+}
+/** 节点代理切换保存后关闭弹窗并刷新列表。@param selection 保存后的代理快照。@return 刷新完成。 */
+async function onProxySaved(selection: NodeProxySelectionSnapshot): Promise<void> {
+  proxyEditing.value = null;
+  toast(selection.current.kind === 'direct' ? '节点代理线路已切换为直连' : `节点代理线路已切换为「${selection.current.name}」`, 'success');
+  await load();
+}
+/** 地址或代理线路变化使旧公钥确认失效。@return 无。 */
 function resetProbe(): void {
   probeGeneration++; probeRequest?.abort(); probing.value = false;
   keys.value = []; selectedKey.value = ''; verified.value = false;
 }
-watch([host, port], resetProbe);
+// 切换代理线路或线路版本更新后需通过新路径重新探测主机公钥。
+watch([host, port, selectedProxyId, selectedProxyRevision], resetProbe);
 watch(selectedKey, () => { verified.value = false; });
 watch(authMethod, () => { privateKey.value = ''; password.value = ''; });
 /** 清理离开的登记表单，认证材料随弹窗生命周期释放。@param open 新状态。@return 无。 */
 function setEditor(open: boolean): void {
   if (saving.value) return;
   editor.value = open; formError.value = '';
-  if (!open) { privateKey.value = ''; password.value = ''; resetProbe(); }
+  if (open) {
+    void loadProxyRoutes();
+  } else {
+    proxyLoadGeneration++; proxyRequest?.abort(); proxyLoading.value = false; proxyError.value = ''; selectedProxyId.value = '';
+    privateKey.value = ''; password.value = ''; resetProbe();
+  }
 }
 /** 仅探测当前目标的公钥，显式核对由管理员完成。@return 探测完成。 */
 async function probe(): Promise<void> {
   resetProbe(); const generation = probeGeneration;
   probeRequest = new AbortController(); probing.value = true; formError.value = '';
   try {
-    const result = await nodeApi.hostKeys(host.value.trim(), Number(port.value), probeRequest.signal);
+    const proxy = selectedProxy.value
+      ? { proxy_id: selectedProxy.value.id, proxy_revision: selectedProxy.value.revision }
+      : { proxy_id: null };
+    const result = await nodeApi.hostKeys(host.value.trim(), Number(port.value), probeRequest.signal, proxy);
     if (alive && generation === probeGeneration && editor.value) keys.value = result.items;
   } catch (cause) {
     if (alive && generation === probeGeneration && !probeRequest.signal.aborted) formError.value = (cause as Error).message;
@@ -160,8 +217,13 @@ async function save(): Promise<void> {
     const authentication = authMethod.value === 'password'
       ? { auth_method: 'password' as const, password: password.value }
       : { auth_method: 'private_key' as const, private_key: privateKey.value };
+    // 仅传递目录代理 ID 与修订版本，绝不发送原始代理 URL 或密码；直连显式提交 proxy_id: null 且不传 proxy_revision。
+    const proxy = selectedProxy.value
+      ? { proxy_id: selectedProxy.value.id, proxy_revision: selectedProxy.value.revision }
+      : { proxy_id: null };
     await nodeApi.register({ name: name.value.trim(), host: host.value.trim(), port: Number(port.value),
-      username: username.value.trim(), data_root: dataRoot.value, host_key: selectedKey.value, ...authentication });
+      username: username.value.trim(), data_root: dataRoot.value, host_key: selectedKey.value, ...proxy, ...authentication });
+    proxyLoadGeneration++; proxyRequest?.abort(); proxyLoading.value = false; proxyError.value = ''; selectedProxyId.value = '';
     privateKey.value = ''; password.value = ''; editor.value = false; resetProbe();
     if (alive) { toast('节点已登记，可以检查连接与资源', 'success'); await load(); }
   } catch (cause) { if (alive) formError.value = (cause as Error).message; }
@@ -272,7 +334,7 @@ function stateVariant(node: ExecutionNode): 'success' | 'warning' | 'destructive
   return node.observation.state === 'reachable' ? 'success' : 'destructive';
 }
 onMounted(refresh);
-onUnmounted(() => { alive = false; loadGeneration++; if (refreshTimer) clearTimeout(refreshTimer); listRequest?.abort(); agyRequest?.abort(); resetProbe(); privateKey.value = ''; password.value = ''; });
+onUnmounted(() => { alive = false; loadGeneration++; proxyLoadGeneration++; if (refreshTimer) clearTimeout(refreshTimer); listRequest?.abort(); agyRequest?.abort(); proxyRequest?.abort(); resetProbe(); privateKey.value = ''; password.value = ''; });
 </script>
 
 <template>
@@ -302,6 +364,7 @@ onUnmounted(() => { alive = false; loadGeneration++; if (refreshTimer) clearTime
           <div><span>最近检查</span><time>{{ node.observation && node.observation.observed_at > 0 ? new Date(node.observation.observed_at * 1000).toLocaleString('zh-CN') : '尚未检查' }}</time></div>
           <div><span>Docker</span><b>{{ node.observation?.docker_version ?? '未采集' }}</b></div>
           <div v-if="node.kind === 'ssh'"><span>运行组件</span><b>{{ preparationState(node) }}</b></div>
+          <div v-if="node.kind === 'ssh'"><span>SSH 连接方式</span><span class="node-proxy-value"><b>{{ nodeProxyName(node) }}</b><code v-if="node.proxy && node.proxy.kind !== 'direct' && node.proxy.public_url">{{ node.proxy.public_url }}</code></span></div>
         </EntityBlock>
         <p v-if="node.preparation?.target_release && node.preparation.target_release !== (node.preparation.current_release || node.preparation.release)" class="node-note">{{ node.preparation.current_release || node.preparation.release || '首次安装' }} → {{ node.preparation.target_release }}</p>
         <p v-if="node.observation?.reason" class="node-alert" role="status">{{ node.observation.reason }}</p>
@@ -312,6 +375,7 @@ onUnmounted(() => { alive = false; loadGeneration++; if (refreshTimer) clearTime
             <Button variant="outline" size="sm" :disabled="pending.has(node.id)" @click="operate(node, 'check')"><RefreshCw :size="14" />检查连接</Button>
             <Button v-if="node.kind === 'ssh'" variant="outline" size="sm" :disabled="pending.has(node.id) || !node.enabled || node.preparation?.state === 'preparing'" @click="installError = ''; installing = node">{{ node.preparation?.state === 'preparing' ? '后台同步中…' : node.preparation?.state === 'prepared' ? '检查并同步组件' : '准备运行组件' }}</Button>
             <Button variant="outline" size="sm" :disabled="pending.has(node.id)" @click="operate(node, 'enable')">{{ node.enabled ? '暂停接单' : '恢复接单' }}</Button>
+            <Button v-if="node.kind === 'ssh'" variant="outline" size="sm" :disabled="pending.has(node.id)" @click="proxyEditing = node"><Globe :size="14" />代理线路</Button>
             <Button v-if="node.kind === 'ssh'" variant="ghost" size="sm" :disabled="pending.has(node.id) || node.preparation?.state === 'preparing'" @click="openRename(node)"><Pencil :size="14" />改名</Button>
             <Button v-if="node.kind === 'ssh'" variant="destructive-ghost" size="sm" class="node-remove" :title="node.account_count ? '请先迁移归属账号' : undefined" :disabled="pending.has(node.id) || node.account_count > 0 || node.preparation?.state === 'preparing'" @click="deleteError = ''; deleting = node"><Trash2 :size="14" />移除</Button>
           </template>
@@ -325,6 +389,13 @@ onUnmounted(() => { alive = false; loadGeneration++; if (refreshTimer) clearTime
       <form id="node-editor-form" class="node-form" @submit.prevent="save">
         <div class="node-form-grid"><label class="node-field" for="node-name">节点名称<Input id="node-name" v-model="name" required maxlength="80" :disabled="saving" /></label><label class="node-field" for="node-host">服务器地址<Input id="node-host" v-model="host" required placeholder="IP 或主机名" :disabled="saving" /></label><NumberInput v-model="port" label="SSH 端口" :min="1" :max="65535" required :disabled="saving" /><label class="node-field" for="node-username">SSH 用户<Input id="node-username" v-model="username" required autocomplete="off" :disabled="saving" /></label></div>
         <label class="node-field" for="node-data-root">独立数据目录<Input id="node-data-root" v-model="dataRoot" required :disabled="saving" /></label>
+        <div class="node-proxy-field">
+          <ChoiceSelect v-model="selectedProxyId" label="SSH 代理线路" :options="proxyOptions" :disabled="saving">
+            <template #label-extra><Button type="button" variant="ghost" size="sm" class="node-proxy-refresh" :disabled="saving || proxyLoading" @click="loadProxyRoutes"><RefreshCw :size="13" :class="{ 'fui-spinning': proxyLoading }" />{{ proxyLoading ? '刷新中…' : '刷新线路' }}</Button></template>
+          </ChoiceSelect>
+          <p v-if="proxyError" class="node-note" role="status">代理目录加载失败（{{ proxyError }}），仍可直接以直连方式登记节点。</p>
+          <p v-else-if="selectedProxy" class="node-note">将经由所选代理线路探测远端主机公钥并建立 SSH 连接。</p>
+        </div>
         <div class="node-fingerprint"><Button type="button" variant="outline" :disabled="saving || probing || !host.trim() || !port" @click="probe">{{ probing ? '正在探测…' : '探测主机公钥' }}</Button><ChoiceSelect v-if="keys.length" v-model="selectedKey" label="服务器主机公钥" :options="options" :disabled="saving" placeholder="选择已核对的公钥" /><code v-if="selectedFingerprint">{{ selectedFingerprint }}</code><label v-if="selectedFingerprint" class="node-verify"><input v-model="verified" type="checkbox" :disabled="saving" />我已通过可信渠道核对这个主机指纹</label></div>
         <ChoiceSelect v-model="authMethod" label="SSH 认证方式" :options="authenticationOptions" :disabled="saving" />
         <label v-if="authMethod === 'private_key'" class="node-field" for="node-private-key">专用 SSH 私钥<Textarea id="node-private-key" v-model="privateKey" required autocomplete="off" :spellcheck="false" :disabled="saving" rows="5" placeholder="粘贴专用无口令私钥" /></label>
@@ -343,5 +414,6 @@ onUnmounted(() => { alive = false; loadGeneration++; if (refreshTimer) clearTime
     </ModalDialog>
     <ConfirmationDialog :open="!!deleting" title="移除节点" :message="`将停止并删除「${deleting?.name ?? ''}」的远程组件，清空 ${deleting?.data_root ?? ''} 中本节点的日志、产物和其他专属数据。中央操作历史会保留。`" confirm-label="移除节点" danger :busy="!!deleting && pending.has(deleting.id)" :error="deleteError" @confirm="remove()" @cancel="deleting = null" />
     <ConfirmationDialog :open="!!installing" title="准备节点运行组件" :message="`将在「${installing?.name ?? ''}」核对现有组件与当前批次，自动完成首次安装或更新。需要换批时先等待原工作完成，再原地切换组件并恢复账号。任务在后台执行，可离开页面后查看进度。`" confirm-label="开始准备" :busy="!!installing && pending.has(installing.id)" :error="installError" @confirm="install" @cancel="installing = null" />
+    <NodeProxyDialog v-if="proxyEditing" :key="proxyEditing.id" :node="proxyEditing" @close="proxyEditing = null" @saved="onProxySaved" />
   </section>
 </template>

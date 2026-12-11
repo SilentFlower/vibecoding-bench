@@ -2,6 +2,7 @@
 import hashlib
 import ipaddress
 import json
+from urllib.parse import unquote, urlsplit
 
 
 def connection_fingerprint(account: dict) -> str | None:
@@ -27,11 +28,37 @@ def connection_fingerprint(account: dict) -> str | None:
     return hashlib.sha256(json.dumps(fields, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
 
 
-def collect_references(database, drafts) -> dict:
-    """一次读取账号并恢复草稿私有连接，任何未知状态保留保护。
+def url_fingerprint(url: str) -> str | None:
+    """规范化代理连接 URL 并生成与分列连接完全一致的 SHA256 摘要。
+
+    :param url: 代理连接 URL；空字符串或 None 表示直连。
+    :return: SHA256 摘要；直连返回 None。
+    """
+    if not url:
+        return None
+    if not isinstance(url, str) or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in url):
+        raise ValueError('代理连接无效')
+    if '?' in url or '#' in url:
+        raise ValueError('代理连接无效')
+    parsed = urlsplit(url)
+    if parsed.scheme not in ('http', 'socks5', 'socks5h') or not parsed.hostname or parsed.path not in ('', '/') or parsed.query or parsed.fragment:
+        raise ValueError('代理连接无效')
+    port = parsed.port or (80 if parsed.scheme == 'http' else 1080)
+    return connection_fingerprint({
+        'upstream_proxy_scheme': parsed.scheme,
+        'upstream_socks5_host': parsed.hostname,
+        'upstream_socks5_port': port,
+        'upstream_socks5_user': unquote(parsed.username or ''),
+        'upstream_socks5_pass': unquote(parsed.password or ''),
+    })
+
+
+def collect_references(database, drafts, cluster_service=None) -> dict:
+    """一次读取账号、草稿及节点私有连接，任何未知状态保留保护。
 
     :param database: 数据库连接工厂
     :param drafts: 草稿存储；独立旧部署可为空
+    :param cluster_service: 节点管理服务；未启用集群时可为空
     :return: 内部引用及完整性标志，禁止向浏览器转发摘要
     """
     connection = database()
@@ -62,4 +89,22 @@ def collect_references(database, drafts) -> dict:
                         'fingerprint': fingerprint, 'status': 'draft', 'in_flight': None})
             except (ValueError, KeyError, TypeError, OSError):
                 complete = False
+    if cluster_service is not None:
+        try:
+            node_items, nodes_complete = cluster_service.list_node_proxies()
+        except (ValueError, KeyError, TypeError, OSError, UnicodeError):
+            complete = False
+        else:
+            if not nodes_complete:
+                complete = False
+            for item in node_items:
+                try:
+                    fingerprint = item.get('fingerprint')
+                    if fingerprint is None and item.get('connection'):
+                        fingerprint = url_fingerprint(item['connection'])
+                    if fingerprint:
+                        result.append({'kind': 'node', 'id': str(item['node_id']), 'name': item['name'],
+                            'fingerprint': fingerprint, 'status': 'active' if item['enabled'] else 'disabled', 'in_flight': None})
+                except (ValueError, KeyError, TypeError, OSError, UnicodeError):
+                    complete = False
     return {'references': result, 'complete': complete}

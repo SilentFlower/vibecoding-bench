@@ -7,12 +7,32 @@ export interface NodeObservation {
   memory?: { MemTotal: number; MemAvailable: number; SwapTotal: number; SwapFree: number };
   disk_available_bytes?: number; architecture?: string;
 }
+/** 节点 SSH 代理的公开摘要，仅包含脱敏后的目录字段与观测信息。 */
+export interface NodeProxySummary {
+  kind: 'direct' | 'directory' | 'custom' | 'unknown';
+  id?: string;
+  name: string;
+  revision?: string;
+  public_url: string;
+  status: string;
+  observation: { ip: string; country: string | null; country_code: string | null; region: string | null; city: string | null; latency_ms: number; observed_at: string } | null;
+  checked_at?: string | null;
+  expires_at?: string | null;
+}
+/** 节点代理切换弹窗使用的权威快照与乐观锁版本。 */
+export interface NodeProxySelectionSnapshot {
+  node_id: number;
+  name: string;
+  selection_revision: string;
+  current: NodeProxySummary;
+}
 /** 中央提供的节点公开投影，SSH 认证材料仅存在于写入请求。 */
 export interface ExecutionNode {
   id: number; node_key: string; name: string; kind: 'local' | 'ssh'; revision: number; enabled: boolean;
   account_count: number; host: string | null; port: number | null; username: string | null;
   data_root: string | null; host_key_sha256: string | null; observation: NodeObservation | null;
   auth_method?: 'private_key' | 'password' | null;
+  proxy?: NodeProxySummary | null;
   preparation: { state: 'preparing' | 'prepared' | 'failed' | 'needs_check'; release?: string; protocol?: number; updated_at: number; reason?: string; phase?: string; current_release?: string | null; target_release?: string; retry_at?: number } | null;
   removal?: NodeRemoval | null;
 }
@@ -52,10 +72,12 @@ export interface NodeMigration {
 }
 /** 点击确认时冻结的唯一迁移范围。 */
 export interface NodeMigrationStart { operation_id: string; node_id: number; revision: number; version: string }
-/** 新节点登记的只写认证材料。 */
+/** 新节点登记的只写认证材料，代理字段仅传目录引用而不传原始凭据 URL。 */
 export type NodeRegistration = {
   name: string; host: string; port: number; username: string; data_root: string;
   host_key: string;
+  proxy_id?: string | null;
+  proxy_revision?: string | null;
 } & ({ auth_method?: 'private_key'; private_key: string; password?: never }
   | { auth_method: 'password'; password: string; private_key?: never });
 function accountPath(id: number, agy = false): string {
@@ -79,8 +101,18 @@ export const nodeApi = {
   assignInitial: (id: number, nodeId: number, revision: number) => runtimeRequest<AccountNodeAssignment>(`/accounts/${id}/node`, { method: 'PUT', body: { node_id: nodeId, revision } }),
   /** 读取公开节点。@param signal 页面生命周期。@return 节点列表。 */
   list: (signal?: AbortSignal) => runtimeRequest<{ items: ExecutionNode[] }>('/nodes', { signal }),
-  /** 探测未认证公钥。@param host SSH地址。@param port SSH端口。@param signal 取消。@return 待核对候选。 */
-  hostKeys: (host: string, port: number, signal?: AbortSignal) => runtimeRequest<{ items: NodeHostKey[] }>('/nodes/host-keys', { method: 'POST', body: { host, port }, signal }),
+  /** 探测未认证公钥。@param host SSH地址。@param port SSH端口。@param signal 取消。@param proxy 可选代理目录引用。@return 待核对候选。 */
+  hostKeys: (host: string, port: number, signal?: AbortSignal, proxy?: { proxy_id: string | null; proxy_revision?: string | null }) => {
+    // 仅在使用目录代理时携带 proxy_id 与 proxy_revision；直连不发送 proxy_revision，避免服务端误判代理版本校验。
+    const body = proxy?.proxy_id
+      ? { host, port, proxy_id: proxy.proxy_id, ...(proxy.proxy_revision != null ? { proxy_revision: proxy.proxy_revision } : {}) }
+      : { host, port };
+    return runtimeRequest<{ items: NodeHostKey[] }>('/nodes/host-keys', { method: 'POST', body, signal });
+  },
+  /** 读取节点当前代理选择快照。@param id 节点ID。@param signal 取消信号。@return 代理快照与乐观锁版本。 */
+  proxySelection: (id: number, signal?: AbortSignal) => runtimeRequest<NodeProxySelectionSnapshot>(`/nodes/${id}/proxy-selection`, { signal }),
+  /** 保存节点代理切换配置。@param id 节点ID。@param body 乐观锁版本与目录代理引用。@param signal 取消信号。@return 更新后的代理快照。 */
+  saveProxySelection: (id: number, body: { selection_revision: string; proxy_id: string | null; proxy_revision?: string | null }, signal?: AbortSignal) => runtimeRequest<NodeProxySelectionSnapshot>(`/nodes/${id}/proxy-selection`, { method: 'PUT', body, signal }),
   /** 登记已确认身份。@param body 配置与只写密钥。@return 公开节点。 */
   register: (body: NodeRegistration) => runtimeRequest<ExecutionNode>('/nodes', { method: 'POST', body }),
   /** 检查原配置。@param node 节点版本。@return 最新观测。 */

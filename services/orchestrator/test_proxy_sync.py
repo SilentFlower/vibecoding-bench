@@ -101,6 +101,65 @@ class ProxySyncTests(unittest.TestCase):
         self.drafts.row.return_value['account_id'] = 1
         self.assertEqual(self.sync(), {'complete': False, 'task_account_id': 1})
 
+    def test_node_proxy_sync_updates_invalidates_tunnels_and_respects_busy_and_idempotency(self):
+        """kind=node 同步委托给 ClusterService，校验锁忙、幂等与旧连接清理。@return None。"""
+        import test_cluster_nodes as node_fixture
+        from cluster_nodes import NodeCreate
+        from cluster_transport import NodeTransport
+        from proxy_references import url_fingerprint
+
+        fixture = node_fixture.ClusterNodeTests(methodName='runTest')
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        old_url = 'http://u:old-secret@old.test:8080'
+        new_url = 'socks5h://u:new-secret@new.test:1080'
+        node = fixture.service.register(NodeCreate(**fixture.config, private_key=fixture.key.read_text(), proxy_connection=old_url))
+        body = {
+            'target': {'kind': 'node', 'id': str(node['id'])},
+            'source': url_fingerprint(old_url),
+            'destination': new_url,
+        }
+        # cluster_service 缺失时返回未完成等待重试。
+        self.assertEqual({'complete': False}, synchronize_proxy(
+            body, self.database, threading.Lock(), self.runtime, self.drafts,
+            lambda _: self.owner, lambda _: self.profile, self.active, cluster_service=None))
+
+        # 节点操作锁忙碌时保留旧配置并返回 complete=False。
+        op_lock = fixture.service.operation_locks.setdefault(node['id'], threading.Lock())
+        with op_lock:
+            self.assertEqual({'complete': False}, synchronize_proxy(
+                body, self.database, threading.Lock(), self.runtime, self.drafts,
+                lambda _: self.owner, lambda _: self.profile, self.active, cluster_service=fixture.service))
+        self.assertEqual(old_url, fixture.service.read_node_proxy(node['id']))
+
+        # 正常同步写入新代理、清理旧连接与中继，且重复调用幂等返回 complete=True。
+        old_docker = Mock()
+        old_ssh = Mock()
+        fixture.service.docker_clients[node['id']] = old_docker
+        fixture.service.nodes[node['id']] = old_ssh
+        fixture.service.transports.register(NodeTransport(
+            node['id'], node['node_key'], 10, 'e' * 32, 1, 1, fixture.root / 'n.sock', 's' * 32))
+        self.assertEqual({'complete': True}, synchronize_proxy(
+            body, self.database, threading.Lock(), self.runtime, self.drafts,
+            lambda _: self.owner, lambda _: self.profile, self.active, cluster_service=fixture.service))
+        self.assertEqual(new_url, fixture.service.read_node_proxy(node['id']))
+        old_docker.close.assert_called_once()
+        old_ssh.close.assert_called_once()
+        self.assertNotIn((node['node_key'], 'e' * 32, 1), fixture.service.transports.entries)
+
+        # 重复提交原摘要直接幂等完成，不覆盖新连接。
+        self.assertEqual({'complete': True}, synchronize_proxy(
+            {**body, 'destination': 'http://other.test:9000'}, self.database, threading.Lock(), self.runtime,
+            self.drafts, lambda _: self.owner, lambda _: self.profile, self.active, cluster_service=fixture.service))
+        self.assertEqual(new_url, fixture.service.read_node_proxy(node['id']))
+
+        # 本机节点或不存在节点直接幂等返回 complete=True。
+        for target_id in ('1', '9999'):
+            self.assertEqual({'complete': True}, synchronize_proxy(
+                {**body, 'target': {'kind': 'node', 'id': target_id}}, self.database, threading.Lock(),
+                self.runtime, self.drafts, lambda _: self.owner, lambda _: self.profile, self.active,
+                cluster_service=fixture.service))
+
 
 if __name__ == '__main__':
     unittest.main()

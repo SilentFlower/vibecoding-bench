@@ -258,7 +258,7 @@ impl ProxyStore {
                 if remaining.iter().any(|target| {
                     !matches!(
                         target.kind.as_str(),
-                        "gateway" | "task" | "draft" | "authorization"
+                        "gateway" | "task" | "draft" | "authorization" | "node"
                     ) || target.id.is_empty()
                         || target.id.len() > 128
                 }) {
@@ -422,6 +422,10 @@ mod tests {
                 kind: "draft".into(),
                 id: "a".repeat(32),
             },
+            ProxySyncTarget {
+                kind: "node".into(),
+                id: "2".into(),
+            },
         ];
         let changed = store
             .update_and_queue(&record, "线路", &new, None, &targets)
@@ -429,7 +433,7 @@ mod tests {
             .unwrap();
         let recovered = ProxyStore::new(pool.clone());
         let pending = recovered.pending_sync().await.unwrap().remove(0);
-        assert_eq!(pending.remaining.len(), 2);
+        assert_eq!(pending.remaining.len(), 3);
         assert_eq!(pending.source.private_url, old.private_url);
         assert_eq!(pending.destination.private_url, new.private_url);
         assert!(
@@ -464,10 +468,11 @@ mod tests {
             .unwrap();
         assert_eq!(metadata.name, "改名");
         recovered
-            .save_sync_progress(&pending.id, &targets[1..])
+            .save_sync_progress(&pending.id, &targets[2..])
             .await
             .unwrap();
         assert_eq!(store.pending_sync().await.unwrap()[0].remaining.len(), 1);
+        assert_eq!(store.pending_sync().await.unwrap()[0].remaining[0].kind, "node");
         recovered
             .save_sync_progress(&pending.id, &[])
             .await

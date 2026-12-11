@@ -10,6 +10,19 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator, model_validator
 
+from cluster_ssh_proxy import validate_proxy_url
+
+
+def _normalize_optional_proxy(value: str | None) -> str | None:
+    """规范化可选代理连接，空字符串统一视作直连。
+
+    :param value: 可选代理连接 URL。
+    :return: 校验后的代理连接，直连时返回 None。
+    """
+    if value is None or value == '':
+        return None
+    return validate_proxy_url(value)
+
 
 def host_key_identity(value: str) -> dict[str, str]:
     """核对 OpenSSH 主机公钥并计算可供管理员核验的指纹。
@@ -68,6 +81,21 @@ class NodeAddress(BaseModel):
         return host
 
 
+class NodeHostKeyProbe(NodeAddress):
+    """主机公钥探测请求，支持可选代理连接而不污染持久节点配置。
+
+    :param proxy_connection: 可选 SSH 代理连接 URL，空字符串或 None 表示直连。
+    """
+
+    proxy_connection: StrictStr | None = Field(default=None, repr=False)
+
+    @field_validator('proxy_connection')
+    @classmethod
+    def validate_proxy_connection(cls, value: str | None) -> str | None:
+        """校验可选代理连接。:param value: 代理连接。:return: 规范连接或 None。"""
+        return _normalize_optional_proxy(value)
+
+
 class NodeConfiguration(NodeAddress):
     """节点持久配置，包含公开主机身份与认证方式，排除私有认证材料。
 
@@ -114,14 +142,22 @@ class NodeConfiguration(NodeAddress):
 
 
 class NodeCreate(NodeConfiguration):
-    """新节点登记请求，认证材料只在写入时使用。
+    """新节点登记请求，认证材料与代理连接只在写入私有文件时使用。
 
     :param private_key: OpenSSH 支持的专用无口令私钥。
     :param password: SSH 密码，按原值使用。
+    :param proxy_connection: 可选 SSH 代理连接 URL，不写入 config_json。
     """
 
     private_key: StrictStr | None = Field(default=None, min_length=64, max_length=32 * 1024, exclude=True, repr=False)
     password: StrictStr | None = Field(default=None, min_length=1, max_length=4096, exclude=True, repr=False)
+    proxy_connection: StrictStr | None = Field(default=None, exclude=True, repr=False)
+
+    @field_validator('proxy_connection')
+    @classmethod
+    def validate_proxy_connection(cls, value: str | None) -> str | None:
+        """校验可选代理连接。:param value: 代理连接。:return: 规范连接或 None。"""
+        return _normalize_optional_proxy(value)
 
     @model_validator(mode='after')
     def validate_authentication(self) -> NodeCreate:
@@ -169,3 +205,23 @@ class AccountNodeChange(NodeRevision):
     """
 
     node_id: StrictInt = Field(ge=1)
+
+
+class NodeProxySelectionIn(BaseModel):
+    """受信任桥提交的 SSH 节点代理切换请求。
+
+    :param selection_revision: 64 位小写十六进制快照比较版本。
+    :param connection: 直连空字符串或经校验的代理连接 URL。
+    """
+
+    model_config = ConfigDict(extra='forbid')
+    selection_revision: StrictStr = Field(pattern=r'^[a-f0-9]{64}$')
+    connection: StrictStr = Field(repr=False)
+
+    @field_validator('connection')
+    @classmethod
+    def validate_connection(cls, value: str) -> str:
+        """校验目标代理连接或直连空串。:param value: 目标连接。:return: 规范连接。"""
+        if value == '':
+            return ''
+        return validate_proxy_url(value)

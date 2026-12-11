@@ -123,41 +123,47 @@ async fn references(state: &AppState) -> Result<References, AppError> {
         }
     }
     match runtime {
-        Ok(value) => {
-            result.complete &= value["complete"] == true;
-            if let Some(items) = value["references"].as_array() {
-                for item in items {
-                    let Some(fingerprint) = item["fingerprint"]
-                        .as_str()
-                        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                    else {
-                        result.complete = false;
-                        continue;
-                    };
-                    if !matches!(item["kind"].as_str(), Some("task" | "draft"))
-                        || !item["id"].is_string()
-                        || !item["name"].is_string()
-                    {
-                        result.complete = false;
-                        continue;
-                    }
-                    // 只提取允许公开的字段，内部摘要和运行时扩展字段不能穿透到浏览器。
-                    result
-                        .by_connection
-                        .entry(fingerprint.into())
-                        .or_default()
-                        .push(json!({
-                            "kind":item["kind"], "id":item["id"], "name":item["name"],
-                            "status":item["status"], "in_flight":item["in_flight"]
-                        }));
-                }
-            } else {
-                result.complete = false;
-            }
-        }
+        Ok(value) => merge_runtime_references(&mut result, &value),
         Err(_) => result.complete = false,
     }
     Ok(result)
+}
+
+/// 合并运行时返回的代理引用，仅保留公开字段并按类型白名单校验完整性。
+/// @param result 聚合中的代理引用快照。
+/// @param value 运行时 `/internal/v3/proxy-references` 响应 JSON。
+/// @return 无。
+fn merge_runtime_references(result: &mut References, value: &Value) {
+    result.complete &= value["complete"] == true;
+    if let Some(items) = value["references"].as_array() {
+        for item in items {
+            let Some(fingerprint) = item["fingerprint"]
+                .as_str()
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            else {
+                result.complete = false;
+                continue;
+            };
+            if !matches!(item["kind"].as_str(), Some("task" | "draft" | "node"))
+                || !item["id"].is_string()
+                || !item["name"].is_string()
+            {
+                result.complete = false;
+                continue;
+            }
+            // 只提取允许公开的字段，内部摘要和运行时扩展字段不能穿透到浏览器。
+            result
+                .by_connection
+                .entry(fingerprint.into())
+                .or_default()
+                .push(json!({
+                    "kind":item["kind"], "id":item["id"], "name":item["name"],
+                    "status":item["status"], "in_flight":item["in_flight"]
+                }));
+        }
+    } else {
+        result.complete = false;
+    }
 }
 
 fn users_for(fingerprint: &str, refs: &References) -> Vec<Value> {
@@ -216,7 +222,7 @@ fn ensure_unreferenced(record: &ProxyRecord, refs: &References) -> Result<(), Ap
         || refs.previous.contains_key(&record.connection.fingerprint())
     {
         return Err(AppError::BadRequest(
-            "线路正在被账号或登录草稿使用，请先在账号中切换代理".into(),
+            "线路正在被账号、登录草稿或执行节点使用，请先切换代理".into(),
         ));
     }
     Ok(())
@@ -566,5 +572,68 @@ mod tests {
             parsed.private_url
         );
         assert!(parse_line("example.test:0").is_err());
+    }
+
+    #[test]
+    fn runtime_node_references_are_tracked_synced_and_protected_from_deletion() {
+        let connection =
+            ProxyConnection::parse("socks5://node-user:node-secret@node-proxy.invalid:1080")
+                .unwrap();
+        let record = ProxyRecord {
+            id: "route-node".into(),
+            name: "节点线路".into(),
+            connection: connection.clone(),
+            expires_at: None,
+            revision: "rev-1".into(),
+            observation: None,
+            checked_at: None,
+            status: "ready".into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let mut refs = References {
+            by_connection: HashMap::new(),
+            previous: HashMap::new(),
+            agy_credential_connections: HashSet::new(),
+            complete: true,
+        };
+        merge_runtime_references(
+            &mut refs,
+            &json!({
+                "complete": true,
+                "references": [{
+                    "kind": "node",
+                    "id": "2",
+                    "name": "worker-2",
+                    "status": "ready",
+                    "in_flight": 0,
+                    "fingerprint": connection.fingerprint(),
+                    "internal_secret": "should-not-leak"
+                }]
+            }),
+        );
+        assert!(refs.complete);
+        let users = users_for(&connection.fingerprint(), &refs);
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0]["kind"], "node");
+        assert_eq!(users[0]["id"], "2");
+        assert!(users[0].get("internal_secret").is_none());
+        let targets = users
+            .into_iter()
+            .map(serde_json::from_value::<ProxySyncTarget>)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            targets
+                == vec![ProxySyncTarget {
+                    kind: "node".into(),
+                    id: "2".into()
+                }]
+        );
+        assert!(matches!(
+            ensure_unreferenced(&record, &refs),
+            Err(AppError::BadRequest(msg))
+                if msg == "线路正在被账号、登录草稿或执行节点使用，请先切换代理"
+        ));
     }
 }

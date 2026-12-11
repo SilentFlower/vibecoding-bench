@@ -833,7 +833,7 @@ export interface ProxyRoute {
   has_username: boolean; has_password: boolean; expires_at: string | null; revision: string;
   status: 'unknown' | 'ready' | 'failed'; checked_at: string | null;
   observation: { ip: string; country: string | null; country_code: string | null; region: string | null; city: string | null; latency_ms: number; observed_at: string } | null;
-  users: { kind: 'gateway' | 'task' | 'draft' | 'authorization'; id: string; name: string; status: string; in_flight: number | null }[];
+  users: { kind: 'gateway' | 'task' | 'draft' | 'authorization' | 'node'; id: string; name: string; status: string; in_flight: number | null }[];
   sync_pending?: boolean; references_complete: boolean; active_accounts: number; in_flight: number;
 }
 /** 反重力账号可从同批发行选择的产品内核。 */

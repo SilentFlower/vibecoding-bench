@@ -4,10 +4,11 @@ import re
 from contextlib import ExitStack
 from urllib.parse import unquote, urlsplit
 
+from cluster_ssh_proxy import validate_proxy_url
 from proxy_references import connection_fingerprint
 
 
-def synchronize_proxy(body, database, db_lock, runtime, drafts, owner_lock, profile_lock, active_login):
+def synchronize_proxy(body, database, db_lock, runtime, drafts, owner_lock, profile_lock, active_login, cluster_service=None):
     """在原维护锁下同步固定目标，忙碌或未知状态由调用方稍后重试。
 
     :param body: 内部目标、原连接摘要、新私有连接
@@ -18,19 +19,26 @@ def synchronize_proxy(body, database, db_lock, runtime, drafts, owner_lock, prof
     :param owner_lock: OAuth所有者锁工厂
     :param profile_lock: 账号画像锁工厂
     :param active_login: 活跃登录判断函数
+    :param cluster_service: 可选节点管理服务，供同步 SSH 节点代理使用
     :return: 完成、等待或转换后的账号身份
     """
     kind, identity = body['target']['kind'], body['target']['id']
     source, destination = body['source'], body['destination']
-    if kind not in ('task', 'draft') or not re.fullmatch(r'[a-f0-9]{64}', source):
+    if kind not in ('task', 'draft', 'node') or not re.fullmatch(r'[a-f0-9]{64}', source):
         raise ValueError('同步目标无效')
     if not isinstance(identity, str) or not re.fullmatch(r'[a-f0-9]{32}' if kind == 'draft' else r'[1-9][0-9]*', identity):
         raise ValueError('同步身份无效')
+    validate_proxy_url(destination)
     parsed = urlsplit(destination)
-    if parsed.scheme not in ('http', 'socks5', 'socks5h') or not parsed.hostname or not parsed.port or parsed.path not in ('', '/') or parsed.query or parsed.fragment:
+    port = parsed.port if parsed.port is not None else (80 if parsed.scheme == 'http' else None)
+    if parsed.scheme not in ('http', 'socks5', 'socks5h') or not parsed.hostname or not port or parsed.path not in ('', '/') or parsed.query or parsed.fragment:
         raise ValueError('同步连接无效')
+    if kind == 'node':
+        if cluster_service is None:
+            return {'complete': False}
+        return cluster_service.synchronize_node_proxy(int(identity), source, destination)
     fields = {'upstream_proxy_scheme': parsed.scheme, 'upstream_socks5_host': parsed.hostname,
-        'upstream_socks5_port': parsed.port, 'upstream_socks5_user': unquote(parsed.username or ''),
+        'upstream_socks5_port': port, 'upstream_socks5_user': unquote(parsed.username or ''),
         'upstream_socks5_pass': unquote(parsed.password or '')}
 
     def read_target():

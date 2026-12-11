@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import hmac
 import ipaddress
 import logging
 import os
@@ -26,7 +27,10 @@ from account_runtime import RuntimeBusy, _read_json
 from account_update_identity import configured_release, role_release
 from cluster_nodes import NodeConfiguration, NodeCreate
 from cluster_ssh import NodeSshError, SshNode
+from cluster_ssh_proxy import read_proxy_file, validate_proxy_url
 from cluster_store import ClusterStore
+from proxy_references import url_fingerprint
+from task_proxy import ProxySelectionConflict
 from cluster_deployment import NodeDeployment, NodeImagePreparationError, node_container_name
 from system_update_rollout import local_install_sources, read_rollout
 from cluster_synchronization import NodeSynchronization, NodeSynchronizationWait
@@ -48,6 +52,26 @@ from system_update_contract import safe_read, strict_json
 
 logger = logging.getLogger(__name__)
 _NODE_MAINTENANCE_LIMIT = 8 * 1024 * 1024
+
+
+def _node_proxy_revision(node_id: int, node_key: str, connection: str, secret: bytes | str) -> str:
+    """使用服务密钥对节点身份与当前代理连接签发不可伪造的比较版本。
+
+    :param node_id: 中央节点 ID。
+    :param node_key: 节点稳定 32 位十六进制身份。
+    :param connection: 当前代理连接 URL 或直连空串。
+    :param secret: 长度不少于 32 字节的服务签名密钥。
+    :return: 64 位小写十六进制 HMAC-SHA256 摘要。
+    """
+    key = secret.encode('utf-8') if isinstance(secret, str) else bytes(secret)
+    if len(key) < 32:
+        raise ValueError('节点代理选择服务尚未配置')
+    payload = json.dumps(
+        ['node-proxy-v1', node_id, node_key, connection],
+        separators=(',', ':'),
+        ensure_ascii=False,
+    ).encode('utf-8')
+    return hmac.new(key, payload, hashlib.sha256).hexdigest()
 
 
 def _error_frames(error: BaseException) -> str:
@@ -322,10 +346,11 @@ class ClusterService:
     def register(self, request: NodeCreate) -> dict:
         """保存管理员已确认主机公钥的 SSH 节点。
 
-        :param request: 配置与只写认证材料。
+        :param request: 配置、只写认证材料与可选代理连接。
         :return: 新节点公开投影。
         """
-        config = NodeConfiguration.model_validate(request.model_dump())
+        config = NodeConfiguration.model_validate(
+            request.model_dump(exclude={'private_key', 'password', 'proxy_connection'}))
         node_key = uuid.uuid4().hex
         node = SshNode(node_key, config, self.private_root, self.transport_root)
         try:
@@ -333,14 +358,244 @@ class ClusterService:
                 node.save_password(request.password)
             else:
                 node.save_identity(request.private_key)
+            if request.proxy_connection:
+                node.save_proxy(request.proxy_connection)
             result = self.store.create(node_key, config)
         except Exception:
-            # 登记失败只清理本次随机身份，不能触碰已有节点或远程环境。
+            # 登记失败只清理本次随机身份及代理文件，不能触碰已有节点或远程环境。
             node.remove_identity()
             raise
         with self.lock:
             self.nodes[result['id']] = node
         return result
+
+    def _read_proxy_for_key(self, node_key: str) -> str | None:
+        """按节点稳定身份安全读取其私有代理配置。
+
+        :param node_key: 32 位小写十六进制节点身份。
+        :return: 校验后的代理 URL；直连返回 None。
+        """
+        if not re.fullmatch('[a-f0-9]{32}', node_key):
+            raise ValueError('SSH 节点身份无效')
+        return read_proxy_file(self.private_root / node_key / 'proxy', missing_ok=True, require_private_parent=True)
+
+    def _write_proxy_for_node(self, row: dict, connection: str) -> None:
+        """原子更新或删除指定 SSH 节点的私有代理文件。
+
+        :param row: 数据库中的 SSH 节点记录。
+        :param connection: 目标代理 URL；空串表示删除代理文件恢复直连。
+        :return: None。
+        """
+        config = NodeConfiguration.model_validate(json.loads(row['config_json']))
+        writer = SshNode(row['node_key'], config, self.private_root, self.transport_root)
+        if connection:
+            writer.save_proxy(connection)
+        else:
+            writer.remove_proxy()
+
+    def _has_unfinished_maintenance(self, node_key: str) -> bool:
+        """检查节点是否存在尚未收口的平台维护日志。
+
+        :param node_key: 32 位小写十六进制节点身份。
+        :return: True 表示存在未收口或损坏的维护记录。
+        """
+        journal = self.private_root / node_key / 'maintenance/current.json'
+        if not journal.exists():
+            return False
+        try:
+            phase = json.loads(journal.read_text()).get('phase')
+        except (ValueError, OSError):
+            return True
+        return phase not in ('completed', 'rolled_back', 'platform_restored')
+
+    def _invalidate_node_connections(self, node_id: int) -> None:
+        """安全断开旧 SSH 控制连接、隧道与中继登记，保留远端运行容器供后续请求按新代理自动重建。
+
+        :param node_id: 中央节点 ID。
+        :return: None。
+        """
+        # 在 self.lock 下弹出并关闭旧 DockerClient 与 SshNode（与 close()/docker() 同锁序），
+        # 防止新连接在旧进程收口期间被提前创建后遭到误删本地 socket。
+        with self.lock:
+            old_client = self.docker_clients.pop(node_id, None)
+            old_node = self.nodes.pop(node_id, None)
+            if old_client is not None:
+                try:
+                    old_client.close()
+                except Exception:
+                    pass
+            if old_node is not None:
+                old_node.close()
+        # 仅摘除该节点的静态中继登记，不改动 active/account_active 计数器也不触碰远端容器；
+        # 后续请求命中 503 before-send 后会走 existing_remote_transport 按新代理热重建隧道。
+        with self.transports.lock:
+            stale_keys = [key for key, entry in self.transports.entries.items() if entry.node_id == node_id]
+            for key in stale_keys:
+                self.transports.entries.pop(key, None)
+
+    def read_node_proxy(self, node_id: int) -> str | None:
+        """读取单个未删除节点的代理连接 URL，本机节点返回 None。
+
+        :param node_id: 中央节点 ID。
+        :return: 代理连接 URL 或 None。
+        """
+        row = self.store.get(node_id)
+        if row['kind'] != 'ssh':
+            return None
+        return self._read_proxy_for_key(row['node_key'])
+
+    def list_node_proxies(self) -> tuple[list[dict], bool]:
+        """遍历所有未删除 SSH 节点读取私有代理配置，任意损坏或权限异常均 fail-closed 标记不完整。
+
+        :return: (节点代理快照列表, 完整性标志)。
+        """
+        connection = self.store.database()
+        try:
+            rows = connection.execute(
+                "SELECT id,node_key,name,enabled FROM cluster_nodes WHERE kind='ssh' AND deleted_at IS NULL ORDER BY id"
+            ).fetchall()
+        finally:
+            connection.close()
+        items: list[dict] = []
+        complete = True
+        for raw in rows:
+            row = dict(raw)
+            try:
+                proxy_url = self._read_proxy_for_key(row['node_key'])
+                fingerprint = url_fingerprint(proxy_url) if proxy_url else None
+            except (ValueError, OSError, UnicodeError):
+                complete = False
+                continue
+            items.append({
+                'node_id': row['id'],
+                'node_key': row['node_key'],
+                'name': row['name'],
+                'enabled': bool(row['enabled']),
+                'connection': proxy_url or '',
+                'fingerprint': fingerprint,
+            })
+        return items, complete
+
+    def get_proxy_selection(self, node_id: int, secret: bytes | str) -> dict:
+        """读取 SSH 节点当前代理选择快照并签发 HMAC 比较版本。
+
+        :param node_id: 中央节点 ID。
+        :param secret: 服务签名密钥（不少于 32 字节）。
+        :return: 包含 node_id、name、selection_revision、connection 的内部快照。
+        """
+        try:
+            row = self.store.get(node_id)
+        except ValueError:
+            raise LookupError('节点不存在') from None
+        try:
+            preparation = json.loads(row.get('preparation_json') or '{}')
+        except (ValueError, TypeError):
+            preparation = {}
+        if row['kind'] != 'ssh' or preparation.get('removal'):
+            raise ValueError('local_or_removing')
+        raw = self._read_proxy_for_key(row['node_key'])
+        connection = raw or ''
+        return {
+            'node_id': row['id'],
+            'name': row['name'],
+            'selection_revision': _node_proxy_revision(row['id'], row['node_key'], connection, secret),
+            'connection': connection,
+        }
+
+    def set_proxy_selection(self, node_id: int, selection_revision: str, connection: str, secret: bytes | str) -> dict:
+        """在节点操作锁内校验比较版本并切换 SSH 节点代理，同时安全断开旧连接与隧道。
+
+        :param node_id: 中央节点 ID。
+        :param selection_revision: 读取快照时签发的 64 位十六进制版本。
+        :param connection: 直连空字符串或有效代理 URL。
+        :param secret: 服务签名密钥（不少于 32 字节）。
+        :return: 切换后的最新内部快照。
+        """
+        if not isinstance(selection_revision, str) or not re.fullmatch(r'[a-f0-9]{64}', selection_revision):
+            raise ProxySelectionConflict('节点代理版本格式无效', 'changed')
+        if not isinstance(connection, str):
+            raise ValueError('代理连接无效')
+        if connection != '':
+            validate_proxy_url(connection)
+        # 提前校验签名密钥，避免在锁内因密钥缺失才失败。
+        _node_proxy_revision(0, '0' * 32, '', secret)
+        with self.lock:
+            if self.closing:
+                raise ProxySelectionConflict('节点服务正在关闭，请稍后重试', 'busy')
+            lock = self.operation_locks.setdefault(node_id, threading.Lock())
+        if not lock.acquire(blocking=False):
+            raise ProxySelectionConflict('节点正在执行安装、迁移或维护操作，请稍后重试', 'busy')
+        try:
+            try:
+                row = self.store.get(node_id)
+            except ValueError:
+                raise LookupError('节点不存在') from None
+            try:
+                preparation = json.loads(row.get('preparation_json') or '{}')
+            except (ValueError, TypeError):
+                raise ProxySelectionConflict('节点维护状态需要核对，请稍后重试', 'busy') from None
+            if row['kind'] != 'ssh' or preparation.get('removal'):
+                raise ProxySelectionConflict('本机节点或移除中的节点不支持切换代理', 'unsupported')
+            if preparation.get('state') == 'preparing' or self._has_unfinished_maintenance(row['node_key']):
+                raise ProxySelectionConflict('节点维护或安装尚未结束，请等待完成后再切换代理', 'busy')
+            current_raw = self._read_proxy_for_key(row['node_key'])
+            current_connection = current_raw or ''
+            expected = _node_proxy_revision(row['id'], row['node_key'], current_connection, secret)
+            if not hmac.compare_digest(expected, selection_revision):
+                raise ProxySelectionConflict('节点代理配置已变化，请重新读取后再切换', 'changed')
+            if current_connection != connection:
+                self._write_proxy_for_node(row, connection)
+                self._invalidate_node_connections(node_id)
+            return {
+                'node_id': row['id'],
+                'name': row['name'],
+                'selection_revision': _node_proxy_revision(row['id'], row['node_key'], connection, secret),
+                'connection': connection,
+            }
+        finally:
+            lock.release()
+
+    def synchronize_node_proxy(self, node_id: int, source_fingerprint: str, destination: str) -> dict:
+        """供代理目录同步调用：在非阻塞节点操作锁内按原连接摘要幂等更新节点代理。
+
+        :param node_id: 中央节点 ID。
+        :param source_fingerprint: 64 位原连接 SHA256 摘要。
+        :param destination: 经校验的新代理 URL。
+        :return: {'complete': True} 表示已完成或无需再同步；{'complete': False} 表示忙碌待重试。
+        """
+        if not isinstance(source_fingerprint, str) or not re.fullmatch(r'[a-f0-9]{64}', source_fingerprint):
+            raise ValueError('同步原摘要无效')
+        validate_proxy_url(destination)
+        with self.lock:
+            if self.closing:
+                return {'complete': False}
+            lock = self.operation_locks.setdefault(node_id, threading.Lock())
+        if not lock.acquire(blocking=False):
+            return {'complete': False}
+        try:
+            try:
+                row = self.store.get(node_id)
+            except ValueError:
+                return {'complete': True}
+            if row['kind'] != 'ssh':
+                return {'complete': True}
+            try:
+                preparation = json.loads(row.get('preparation_json') or '{}')
+            except (ValueError, TypeError):
+                return {'complete': False}
+            if preparation.get('removal') or preparation.get('state') == 'preparing' or self._has_unfinished_maintenance(row['node_key']):
+                return {'complete': False}
+            current_raw = self._read_proxy_for_key(row['node_key'])
+            current_fingerprint = url_fingerprint(current_raw) if current_raw else None
+            if current_fingerprint != source_fingerprint:
+                # 用户已改为其他代理/直连或此前同步已落盘，直接视为完成以保证幂等。
+                return {'complete': True}
+            if current_raw != destination:
+                self._write_proxy_for_node(row, destination)
+                self._invalidate_node_connections(node_id)
+            return {'complete': True}
+        finally:
+            lock.release()
 
     def connection(self, node_id: int) -> SshNode:
         """解析内部 SSH 连接对象，不向浏览器公开。
@@ -1501,6 +1756,7 @@ class ClusterService:
                 client.close()
             if node:
                 node.close()
+                node.remove_proxy()
         finally:
             UPDATE_GATE.release_reserved(activity)
             with self.lock:

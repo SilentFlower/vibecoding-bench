@@ -19,8 +19,11 @@
   .node-resources dd.is-empty { color: var(--ui-color-text-4); font-size: calc(var(--ui-font-size-card) - 1px); }
   .node-meta.fui-entity-block { display: flex; flex-direction: column; gap: calc(var(--ui-space-unit) * 1.5); padding: calc(var(--ui-space-unit) * 2.5) calc(var(--ui-space-unit) * 3.5); }
   .node-meta > div { display: flex; justify-content: space-between; gap: calc(var(--ui-space-unit) * 4); color: var(--ui-color-text-3); font-size: var(--ui-font-size-sm); font-weight: 600; }
+  .node-meta > div > span:first-child { flex: none; }
   /* 设计稿取值在 600 字重的行内用 b（bolder），计算为 900。 */
   .node-meta b, .node-meta time { color: var(--ui-color-text-2); font-weight: 900; text-align: right; overflow-wrap: anywhere; }
+  .node-proxy-value { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: baseline; gap: 2px calc(var(--ui-space-unit) * 1.5); min-width: 0; text-align: right; }
+  .node-proxy-value code { font-family: var(--ui-font-family-mono); font-size: var(--ui-font-size-sm); font-weight: 500; color: var(--ui-color-text-3); overflow-wrap: anywhere; }
   .node-card p { margin: 0; }
   .node-note { color: var(--ui-color-text-3); font-size: var(--ui-font-size-sm); overflow-wrap: anywhere; }
   .node-alert { color: var(--ui-color-danger-text); font-size: var(--ui-font-size-sm); overflow-wrap: anywhere; }
@@ -56,6 +59,8 @@
   .node-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: calc(var(--ui-space-unit) * 4); }
   .node-field { display: grid; gap: calc(var(--ui-space-unit) * 1.75); color: var(--ui-color-text-2); font-size: var(--ui-font-size-sm); font-weight: 700; }
   .node-field > input, .node-field > textarea { font-weight: 400; }
+  .node-proxy-field { display: grid; gap: calc(var(--ui-space-unit) * 1.5); }
+  .node-proxy-refresh { margin-left: auto; height: auto; min-height: 0; padding: 2px 6px; font-size: var(--ui-font-size-sm); }
   .node-fingerprint { display: grid; gap: calc(var(--ui-space-unit) * 2.5); padding: calc(var(--ui-space-unit) * 3.5); border-radius: var(--ui-radius-block); background: var(--ui-color-fill-subtle); }
   .node-fingerprint > button { justify-self: start; }
   .node-fingerprint code { color: var(--ui-color-text-2); font-size: var(--ui-font-size-sm); }

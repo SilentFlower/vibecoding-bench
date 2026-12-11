@@ -29,6 +29,7 @@ use crate::service::runtime_lease::RuntimeLease;
 use crate::service::runtime_transport::{PreparedTransport, TransportBinding};
 use crate::store::proxy_store::ProxyRecord;
 
+mod node_proxy;
 mod task_proxy;
 
 const SESSION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -806,7 +807,12 @@ fn browser_path_allowed(method: &Method, path: &str) -> bool {
     if let Some(node) = api_path.strip_prefix("nodes/") {
         let mut parts = node.split('/');
         let id = parts.next().unwrap_or_default();
-        if id.is_empty() || id.len() > 19 || !id.bytes().all(|value| value.is_ascii_digit()) {
+        // 严格要求规范正整数节点 ID，拒绝 0、前导零、负数及溢出值。
+        if id
+            .parse::<i64>()
+            .ok()
+            .is_none_or(|value| value <= 0 || value.to_string() != id)
+        {
             return false;
         }
         let action = parts.next();
@@ -817,6 +823,7 @@ fn browser_path_allowed(method: &Method, path: &str) -> bool {
             None => *method == Method::DELETE,
             Some("check" | "prepare") => *method == Method::POST,
             Some("enabled" | "name") => *method == Method::PUT,
+            Some("proxy-selection") => matches!(*method, Method::GET | Method::PUT),
             _ => false,
         };
     }
@@ -974,13 +981,34 @@ async fn http_bridge(
         Err(rejection) => return Ok(rejection.into_response()),
     };
     if browser_path.ends_with("/proxy-selection") {
-        let id = task_proxy::identity(browser_path).ok_or(AppError::NotFound)?;
-        // 用户关闭页面后已经受理的保存继续持有目录锁，直到受控事务收口。
-        return tokio::spawn(task_proxy::selection(state, id, method, body, headers))
-            .await
-            .map_err(|_| AppError::ServiceUnavailable("代理选择操作中断，请重新读取".into()))?;
+        if let Some(id) = task_proxy::identity(browser_path) {
+            // 用户关闭页面后已经受理的保存继续持有目录锁，直到受控事务收口。
+            return tokio::spawn(task_proxy::selection(state, id, method, body, headers))
+                .await
+                .map_err(|_| AppError::ServiceUnavailable("代理选择操作中断，请重新读取".into()))?;
+        }
+        if let Some(id) = node_proxy::identity(browser_path) {
+            // 用户关闭页面后已经受理的节点代理切换继续持有目录锁，直到受控事务收口。
+            return tokio::spawn(node_proxy::selection(state, id, method, body, headers))
+                .await
+                .map_err(|_| {
+                    AppError::ServiceUnavailable("节点代理选择操作中断，请重新读取".into())
+                })?;
+        }
+        return Err(AppError::NotFound);
     }
     let project_accounts = method == Method::GET && browser_path == "/api/accounts";
+    let project_nodes = method == Method::GET && browser_path == "/api/nodes";
+    let node_write = if method == Method::POST
+        && matches!(browser_path, "/api/nodes" | "/api/nodes/host-keys")
+    {
+        Some(
+            node_proxy::prepare_request(&state, browser_path == "/api/nodes/host-keys", &body)
+                .await?,
+        )
+    } else {
+        None
+    };
     let login = if method == Method::POST && browser_path == "/api/accounts/login/start" {
         Some(
             serde_json::from_slice::<Value>(&body)
@@ -1009,6 +1037,8 @@ async fn http_bridge(
             serde_json::to_vec(&translate_login_proxy(value, record.as_ref())?)
                 .map_err(|_| AppError::BadRequest("登录配置无效".into()))?,
         )
+    } else if let Some(prepared) = &node_write {
+        prepared.body.clone()
     } else {
         body
     };
@@ -1040,6 +1070,9 @@ async fn http_bridge(
         .send()
         .await
         .map_err(|_| AppError::ServiceUnavailable("v3 management request failed".into()))?;
+    if let Some(prepared) = node_write {
+        return node_proxy::finish_request(prepared, upstream).await;
+    }
     if selected {
         // 下游校验错误可能回显请求内容，目录账密一律不随原始响应返回浏览器。
         if !upstream.status().is_success() {
@@ -1077,6 +1110,9 @@ async fn http_bridge(
     }
     if project_accounts {
         return task_proxy::accounts(&state, upstream).await;
+    }
+    if project_nodes {
+        return node_proxy::nodes(&state, upstream).await;
     }
     Ok(response(upstream))
 }
@@ -1244,6 +1280,8 @@ mod tests {
             (Method::POST, "/api/nodes/2/prepare"),
             (Method::PUT, "/api/nodes/2/enabled"),
             (Method::PUT, "/api/nodes/2/name"),
+            (Method::GET, "/api/nodes/2/proxy-selection"),
+            (Method::PUT, "/api/nodes/2/proxy-selection"),
             (Method::DELETE, "/api/nodes/2"),
         ] {
             assert!(browser_path_allowed(&method, path), "{path}");
@@ -1256,6 +1294,15 @@ mod tests {
             (Method::POST, "/api/nodes/2/name"),
             (Method::PUT, "/api/nodes/2/name/extra"),
             (Method::POST, "/api/nodes/2/check/extra"),
+            (Method::POST, "/api/nodes/2/proxy-selection"),
+            (Method::DELETE, "/api/nodes/2/proxy-selection"),
+            (Method::GET, "/api/nodes/0/proxy-selection"),
+            (Method::PUT, "/api/nodes/01/proxy-selection"),
+            (Method::GET, "/api/nodes/-1/proxy-selection"),
+            (Method::PUT, "/api/nodes/2/proxy-selection/extra"),
+            (Method::GET, "/api/nodes/2%2fproxy-selection"),
+            (Method::DELETE, "/api/nodes/0"),
+            (Method::PUT, "/api/nodes/01/name"),
             (Method::POST, "/api/nodes/../check"),
             (Method::POST, "/api/nodes/2%2fcheck"),
         ] {

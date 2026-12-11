@@ -55,6 +55,7 @@ class TaskProxyTests(unittest.TestCase):
             return {'claimed': True}
         body = main.TaskProxySelectionIn(selection_revision=self.current()['selection_revision'], connection='', operation_id='a' * 32)
         with patch.multiple(main, V3_ENABLED=True, account_runtime=self.runtime, login_manager=Mock(has_active_name=self.active),
+                cluster_service=Mock(list_node_proxies=Mock(return_value=([], True))),
                 task_proxy_activity=activity, get_db=self.database, _db_lock=self.write_lock,
                 _oauth_owner_lock=lambda _:self.owner, _profile_lock=lambda _:self.profile,
                 credential_ownership=None, cc2api_client=Mock(_request=gateway), _login_drafts=lambda:None), \
