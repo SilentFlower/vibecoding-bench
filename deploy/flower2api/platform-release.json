@@ -1,5 +1,5 @@
 {
   "schema_version": 1,
-  "version": "v1.60.10",
-  "changes": "- 升级 AGY 账号核验与额度/模型目录探测执行体至镜像内置的 /usr/local/bin/agy-1.5.20（校验 CANDIDATE_SHA256 并上报 agy:1.5.20:native，老镜像自动回退 1.5.9；OAuth 授权/刷新保持冻结 1.5.9）；本地 RPC 超时提至 20s，并对 RetrieveUserQuotaSummary 瞬时失败或空响应在同一 Language Server 内自动重试 1 次。\n- 修复 GetAvailableModels 单模型 QuotaInfo.remaining_fraction 的 proto3 零值省略问题：当仅含有效 resetTime 且余量字段缺失时还原为 0.0，避免已耗尽单模型误显为「额度未知」，同时保持共享桶（oneof）缺失为未知。\n- 为活跃且启用工作的 AGY 账号补齐 20 分钟节流后台周期额度刷新（AgyRefreshReason::PeriodicStale），保持 5h/周额度条及时更新并自动自愈局部陈旧读数，不阻塞耗尽/重置触发。\n- 优化反重力前端额度展示：跨日读数头部与局部回退提示补充 MM/DD HH:mm 日期，已过重置时刻的窗口显示「已重置 · 待刷新」并将进度条归零；数据库迁移合同保持 bench v6 / gateway v27（零库迁移）。"
+  "version": "v1.60.11",
+  "changes": "- 将 AGY 管理侧全部运行时操作（OAuth OOB 授权、换码、刷新、导入以及核验/查额度/拉模型目录）统一迁至镜像内置的 /usr/local/bin/agy-1.5.20（校验 CANDIDATE_SHA256，老镜像无 1.5.20 候选标签时自动回退 1.5.9），线上运行零 1.5.9 进程；数据库迁移合同保持 bench v6 / gateway v27（零库迁移）。"
 }
