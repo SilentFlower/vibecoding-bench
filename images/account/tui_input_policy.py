@@ -49,6 +49,8 @@ class ToolHistoryChangeDetail(StrEnum):
     INTERRUPTED_RECEIPT = "interrupted_receipt"
     INSTALL_INTERRUPTED_RECEIPT = "install_interrupted_receipt"
     ACTOR_MISSING = "actor_missing"
+    # 仅保留给真并发在途认领（存活未发送或同请求已发送尚未收口）；死进程无已发送认领走 ACTOR_MISSING，
+    # 存活无认领且 expected 为空走 RECEIPT_MISMATCH，避免向后不兼容新枚举值并在既有网关触发 409 死锁。
     ACTOR_DEAD_OR_CLAIMED = "actor_dead_or_claimed"
     DISTINCT_RECEIPT = "distinct_receipt"
     RECEIPT_MISMATCH = "receipt_mismatch"

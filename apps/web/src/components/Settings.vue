@@ -107,6 +107,7 @@ const proxyClientPoolEnabled = ref(true);
 /** 预热与 Auto Mode classifier 本地处理开关 */
 const interceptWarmupTitleEnabled = ref(false);
 const interceptWarmupSuggestionEnabled = ref(false);
+const interceptWarmupAwaySummaryEnabled = ref(false);
 const interceptWarmupHaikuProbeEnabled = ref(false);
 const interceptAutoModeClassifierStage1Mode = ref<AutoModeClassifierMode>('passthrough');
 const interceptAutoModeClassifierStage2Mode = ref<AutoModeClassifierMode>('passthrough');
@@ -477,6 +478,7 @@ async function loadSettings() {
     tuiPressureReclaimSecs.value = data[pressureReclaimKey] ?? '';
     interceptWarmupTitleEnabled.value = (data.intercept_warmup_title_enabled ?? 'false') === 'true';
     interceptWarmupSuggestionEnabled.value = (data.intercept_warmup_suggestion_enabled ?? 'false') === 'true';
+    interceptWarmupAwaySummaryEnabled.value = (data.intercept_warmup_away_summary_enabled ?? 'false') === 'true';
     interceptWarmupHaikuProbeEnabled.value = (data.intercept_warmup_haiku_probe_enabled ?? 'false') === 'true';
     interceptAutoModeClassifierStage1Mode.value = parseAutoModeClassifierMode(data.intercept_auto_mode_classifier_stage1_mode);
     interceptAutoModeClassifierStage2Mode.value = parseAutoModeClassifierMode(data.intercept_auto_mode_classifier_stage2_mode);
@@ -638,6 +640,7 @@ const fieldBindings: Record<string, {get: () => string;set: (value: string) => v
   stream_upstream_idle_timeout_secs: { get: () => formString(trimFormString(streamUpstreamIdleTimeoutSecs.value)), set: value => { streamUpstreamIdleTimeoutSecs.value = value as typeof streamUpstreamIdleTimeoutSecs.value; } },
   intercept_warmup_title_enabled: { get: () => formString(interceptWarmupTitleEnabled.value ? 'true' : 'false'), set: value => { interceptWarmupTitleEnabled.value = value === 'true'; } },
   intercept_warmup_suggestion_enabled: { get: () => formString(interceptWarmupSuggestionEnabled.value ? 'true' : 'false'), set: value => { interceptWarmupSuggestionEnabled.value = value === 'true'; } },
+  intercept_warmup_away_summary_enabled: { get: () => formString(interceptWarmupAwaySummaryEnabled.value ? 'true' : 'false'), set: value => { interceptWarmupAwaySummaryEnabled.value = value === 'true'; } },
   intercept_warmup_haiku_probe_enabled: { get: () => formString(interceptWarmupHaikuProbeEnabled.value ? 'true' : 'false'), set: value => { interceptWarmupHaikuProbeEnabled.value = value === 'true'; } },
   intercept_auto_mode_classifier_stage1_mode: { get: () => formString(interceptAutoModeClassifierStage1Mode.value), set: value => { interceptAutoModeClassifierStage1Mode.value = value as typeof interceptAutoModeClassifierStage1Mode.value; } },
   intercept_auto_mode_classifier_stage2_mode: { get: () => formString(interceptAutoModeClassifierStage2Mode.value), set: value => { interceptAutoModeClassifierStage2Mode.value = value as typeof interceptAutoModeClassifierStage2Mode.value; } },

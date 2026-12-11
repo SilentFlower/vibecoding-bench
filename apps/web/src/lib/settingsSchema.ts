@@ -473,6 +473,12 @@ export const settingsGroups:SettingsGroup[] = [
             "help": "在本地处理建议模式请求。"
           },
           {
+            "key": "intercept_warmup_away_summary_enabled",
+            "label": "Away Summary（离席摘要）拦截",
+            "kind": "boolean",
+            "help": "在本地处理离席回看摘要请求，返回空文本而不转发上游。"
+          },
+          {
             "key": "intercept_warmup_haiku_probe_enabled",
             "label": "Haiku 探测拦截",
             "kind": "boolean",

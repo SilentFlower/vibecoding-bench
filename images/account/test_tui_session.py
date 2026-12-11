@@ -17,6 +17,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "services/orchestrator"))
 from tui_capacity import TuiCapacity, TuiProcessRoom
 from tui_direct import DirectModel, DirectRejected, MODEL_PATHS
+from tui_input_policy import InputRejection, ToolHistoryChangeDetail
 from tui_reconnect import ReceiptCheckpoints, digest
 from tui_session import SessionDriver, _Actor, _Waiting, _completed_children, _cc_fork_scope, _install_mod, _receipt_request
 from tui_messages import (
@@ -3013,6 +3014,154 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(json.loads(response.body), public)
                 self.assertEqual(json.loads(response.private_body),
                                  {**public, "error": {**public["error"], "code": "private_code"}})
+
+    def test_continuation_rejects_dead_or_unexpected_without_409_lock_while_guarding_live_claims(self):
+        """区分死进程/无等待回执与真并发在途认领，防止 502 后 409 死锁且严守并发防重。@return 无。"""
+        call = {"type": "tool_use", "id": "tool_502", "name": "Read", "input": {"file_path": "a.txt"}}
+        body = {**self._body(), "tools": [{"name": "Read", "input_schema": {"type": "object"}}]}
+        follow = json.loads(self._returning(body, [call], call["id"]))
+        distinct_follow = json.loads(self._returning(body, [call], call["id"]))
+        distinct_follow["messages"][-1]["content"][0]["content"] = "另一独立分支结果"
+
+        def make_driver(session):
+            driver = self._driver(2)
+            driver.managed_oauth = driver.direct_mode = True
+            identity = {**self._identity(session), "native_cold_history": True,
+                        "receipt_fork_session_protocol": True}
+            continuation = {**identity, "continuation_only": True}
+            actor = self._offered(driver.prepare(identity, encode(body)), call)
+            return driver, identity, continuation, actor
+
+        def trigger_during_handoff(driver, actor, continuation, raw, mutate):
+            """在续轮交接等待窗口中注入状态切换，覆盖 _retire 尚未删表前的竞态。@return 抛出的拒绝异常。"""
+            entered = Event()
+            original_wait = actor.changed.wait
+
+            def observe_wait(timeout):
+                entered.set()
+                return original_wait(timeout)
+
+            with ThreadPoolExecutor(max_workers=1) as pool, patch.object(
+                actor.changed, "wait", side_effect=observe_wait
+            ):
+                pending = pool.submit(driver.prepare, continuation, raw)
+                self.assertTrue(entered.wait(2))
+                with actor.changed:
+                    mutate()
+                    actor.changed.notify_all()
+                with self.assertRaises(InputRejection) as rejected:
+                    pending.result(2)
+                return rejected.exception
+
+        # 1. 原进程已死且无在途认领（如 502 断链后退场但 _retire 尚未删表）-> ACTOR_MISSING（允许网关分叉解除 409）
+        driver, _, continuation, actor = make_driver("dead-unclaimed-case")
+        with closing(driver):
+            prior = driver.prepare(continuation, encode(follow))
+            self.assertIs(actor.claim, prior)
+            self.assertFalse(prior.sent)
+
+            def kill_and_release():
+                actor.claim = None
+                actor.dead.set()
+
+            err = trigger_during_handoff(driver, actor, continuation, encode(follow), kill_and_release)
+            self.assertEqual(err.code, "tool_history_changed")
+            self.assertIs(err.detail, ToolHistoryChangeDetail.ACTOR_MISSING)
+
+        # 2. 原进程已死且残留未 send 的死亡预留（actor.dead 已置位后 send 必失败）-> ACTOR_MISSING
+        driver, _, continuation, actor = make_driver("dead-unsent-claim")
+        with closing(driver):
+            prior = driver.prepare(continuation, encode(follow))
+            err = trigger_during_handoff(driver, actor, continuation, encode(follow), actor.dead.set)
+            self.assertEqual(err.code, "tool_history_changed")
+            self.assertIs(err.detail, ToolHistoryChangeDetail.ACTOR_MISSING)
+            with self.assertRaises(ValueError):
+                prior.send({})
+
+        # 3. 原进程已死且无认领，但检查点已记录新工具派发（tool_started）-> 仍严格报 outstanding_tool 防重
+        driver, _, continuation, actor = make_driver("dead-outstanding-tool")
+        with closing(driver):
+            prior = driver.prepare(continuation, encode(follow))
+            driver.checkpoints.submit(
+                actor.identity, actor.receipt_revision, _receipt_request(follow, continuation), False
+            )
+            driver.checkpoints.new_tool(actor.identity, actor.receipt_revision)
+
+            def kill_after_new_tool():
+                actor.claim = None
+                actor.dead.set()
+
+            err = trigger_during_handoff(driver, actor, continuation, encode(follow), kill_after_new_tool)
+            self.assertEqual(err.code, "outstanding_tool")
+            self.assertIsNone(err.detail)
+
+        # 4. 原进程存活、无在途认领且未等待任何回执（actor.expected is None）-> RECEIPT_MISMATCH
+        driver, _, continuation, actor = make_driver("alive-no-expected")
+        with closing(driver):
+            actor.expected = None
+            with self.assertRaisesRegex(InputRejection, "^tool_history_changed$") as rejected:
+                driver.prepare(continuation, encode(follow))
+            self.assertIs(rejected.exception.detail, ToolHistoryChangeDetail.RECEIPT_MISMATCH)
+            # 非可导入路径保持原有 ValueError 兼容行为。
+            with self.assertRaises(ValueError):
+                driver.prepare({**continuation, "receipt_fork_session_protocol": False}, encode(follow))
+
+        # 5a. 真并发：原进程存活且存在未 send 的在途预留（prepare->send 窗口）-> 必须保持 ACTOR_DEAD_OR_CLAIMED（409）
+        driver, _, continuation, actor = make_driver("live-unsent-claim")
+        with closing(driver):
+            prior = driver.prepare(continuation, encode(follow))
+            actor.finished = False
+            try:
+                with self.assertRaisesRegex(InputRejection, "^tool_history_changed$") as rejected:
+                    driver.prepare(continuation, encode(follow))
+                self.assertIs(rejected.exception.detail, ToolHistoryChangeDetail.ACTOR_DEAD_OR_CLAIMED)
+            finally:
+                prior.close()
+
+        # 5b. 真并发：同请求在交接等待窗口中刚刚进入 sent=True -> 必须保持 ACTOR_DEAD_OR_CLAIMED（409）
+        driver, _, continuation, actor = make_driver("live-same-sent-claim")
+        with closing(driver):
+            prior = driver.prepare(continuation, encode(follow))
+
+            def start_same_send():
+                prior.sent = True
+                actor.finished = False
+
+            try:
+                err = trigger_during_handoff(driver, actor, continuation, encode(follow), start_same_send)
+                self.assertEqual(err.code, "tool_history_changed")
+                self.assertIs(err.detail, ToolHistoryChangeDetail.ACTOR_DEAD_OR_CLAIMED)
+            finally:
+                actor.claim = None
+
+        # 5c. 保守防重：原进程已死但同请求的已发送认领尚未释放 -> 仍保持 ACTOR_DEAD_OR_CLAIMED（409）
+        driver, _, continuation, actor = make_driver("dead-same-sent-claim")
+        with closing(driver):
+            prior = driver.prepare(continuation, encode(follow))
+
+            def die_while_sent_claim_held():
+                prior.sent = True
+                actor.dead.set()
+
+            try:
+                err = trigger_during_handoff(driver, actor, continuation, encode(follow), die_while_sent_claim_held)
+                self.assertEqual(err.code, "tool_history_changed")
+                self.assertIs(err.detail, ToolHistoryChangeDetail.ACTOR_DEAD_OR_CLAIMED)
+            finally:
+                actor.claim = None
+
+        # 5d. 不同请求已在途发送 -> 仍保持 DISTINCT_RECEIPT（放行独立分叉）
+        driver, _, continuation, actor = make_driver("live-distinct-sent-claim")
+        with closing(driver):
+            prior = driver.prepare(continuation, encode(follow))
+            prior.sent = True
+            actor.finished = False
+            try:
+                with self.assertRaisesRegex(InputRejection, "^tool_history_changed$") as rejected:
+                    driver.prepare(continuation, encode(distinct_follow))
+                self.assertIs(rejected.exception.detail, ToolHistoryChangeDetail.DISTINCT_RECEIPT)
+            finally:
+                actor.claim = None
 
 
 if __name__ == "__main__":

@@ -120,8 +120,27 @@ pub(super) enum MessagesAuxiliary {
     JsonTitle,
     TextTitle,
     Suggestion,
+    AwaySummary,
     QuotaProbe,
     SideQuery,
+}
+
+/// 确定是否向已协商的内核发送账号进度提示。@param supported 传输能力。
+/// @param auxiliary 请求用途。@param mode 本次会话的账号选择。
+/// @return 私有策略中的可选位置。
+fn agy_progress_prompt(
+    supported: bool,
+    auxiliary: MessagesAuxiliary,
+    mode: AgyProgressPrompt,
+) -> Option<AgyProgressPrompt> {
+    supported.then(|| {
+        // 账号进度提示只用于主轮，独立辅助请求使用自己的提示。
+        if auxiliary != MessagesAuxiliary::None {
+            AgyProgressPrompt::Off
+        } else {
+            mode
+        }
+    })
 }
 
 /// 确定是否向已协商的内核发送账号子代理提示。@param supported 传输能力。
@@ -2991,7 +3010,6 @@ async fn execute(
         auxiliary,
         user_followup,
     } = input;
-    let compaction = auxiliary == MessagesAuxiliary::Compaction;
     let ingress_headers = headers
         .iter()
         .filter_map(|(name, value)| {
@@ -3047,7 +3065,8 @@ async fn execute(
     }
     let http_request_id =
         diagnostics::current_request_id().unwrap_or_else(|| Uuid::new_v4().to_string());
-    let continuation = if compaction || auxiliary == MessagesAuxiliary::SideQuery {
+    // 辅助请求独立于主会话工具链，跳过工具续轮与回执认领，避免与主会话工具批次互相干扰。
+    let continuation = if auxiliary != MessagesAuxiliary::None {
         Ok(None)
     } else {
         service
@@ -3616,14 +3635,11 @@ async fn execute(
                     let mut policy =
                         AgySystemPromptPolicy::new(current.agy_system_prompt_homoglyph_enabled);
                     policy.use_native_defaults = current.ignore_client_system_prompt;
-                    if transport.supports_agy_progress_prompt() {
-                        // 账号进度提示只用于主轮，独立辅助请求使用自己的提示。
-                        policy.progress_prompt = Some(if auxiliary != MessagesAuxiliary::None {
-                            AgyProgressPrompt::Off
-                        } else {
-                            current.agy_progress_prompt
-                        });
-                    }
+                    policy.progress_prompt = agy_progress_prompt(
+                        transport.supports_agy_progress_prompt(),
+                        auxiliary,
+                        current.agy_progress_prompt,
+                    );
                     if current.agy_system_prompt_as_user_reminder && !policy.use_native_defaults {
                         policy.user_reminder_index = system_reminder_target(&wire_body);
                     }
@@ -10691,10 +10707,19 @@ fn agy_subagent_prompt_only_reaches_supported_main_turns() {
             agy_subagent_prompt(true, MessagesAuxiliary::None, &headers, mode),
             Some(mode)
         );
+        assert_eq!(
+            agy_progress_prompt(false, MessagesAuxiliary::None, mode),
+            None
+        );
+        assert_eq!(
+            agy_progress_prompt(true, MessagesAuxiliary::None, mode),
+            Some(mode)
+        );
         for auxiliary in [
             MessagesAuxiliary::TextTitle,
             MessagesAuxiliary::JsonTitle,
             MessagesAuxiliary::Suggestion,
+            MessagesAuxiliary::AwaySummary,
             MessagesAuxiliary::Compaction,
             MessagesAuxiliary::QuotaProbe,
             MessagesAuxiliary::SideQuery,
@@ -10702,6 +10727,10 @@ fn agy_subagent_prompt_only_reaches_supported_main_turns() {
             assert_eq!(
                 agy_subagent_prompt(true, auxiliary, &headers, mode),
                 Some(AccountPromptPlacement::Off)
+            );
+            assert_eq!(
+                agy_progress_prompt(true, auxiliary, mode),
+                Some(AgyProgressPrompt::Off)
             );
         }
     }

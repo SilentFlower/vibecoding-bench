@@ -1574,6 +1574,46 @@ impl TuiReceiptLookups {
     }
 }
 
+/// 将运行绑定读取或准备阶段的底层错误归类为 V2 不可用原因。
+/// 传输/超时/未就绪故障映射为 `ReadinessUnverified`，避免编排器超时被误归因到绑定校验失败。
+/// @param error `prepare_transport` 或 `prepare_existing_binding` 返回的底层错误。
+/// @return 对应的 V2 不可用分类。
+fn classify_tui_transport_error(error: &AppError) -> TuiV2Unavailable {
+    match error {
+        AppError::ServiceUnavailable(message)
+            if matches!(
+                message.as_str(),
+                "运行绑定读取失败"
+                    | "运行绑定未就绪"
+                    | "v3 bridge unavailable"
+                    | "node relay unavailable"
+                    | "account environment unavailable"
+                    | "account environment not ready"
+                    | "native_sender_budget_missing"
+                    | "native_sender_budget_insufficient"
+                    | "account_memory_insufficient"
+            ) =>
+        {
+            TuiV2Unavailable::ReadinessUnverified
+        }
+        _ => TuiV2Unavailable::BindingUnverified,
+    }
+}
+
+/// 核对已读取到的运行绑定是否满足 V2 必备身份且未误用候选夹具发行。
+/// @param binding 已通过归属验证的运行绑定。
+/// @param fixture 当前账号是否启用候选夹具。
+/// @return 绑定有效返回 `Ok(())`，否则返回 `BindingUnverified`。
+fn validate_tui_transport_binding(
+    binding: &TransportBinding,
+    fixture: bool,
+) -> Result<(), TuiV2Unavailable> {
+    if !tui_binding_present(binding) || (!fixture && binding.release_id == TUI_CANDIDATE_RELEASE) {
+        return Err(TuiV2Unavailable::BindingUnverified);
+    }
+    Ok(())
+}
+
 async fn tui_transport(
     account: &Account,
     wake_wait: Option<Duration>,
@@ -1589,7 +1629,7 @@ async fn tui_transport(
     } else {
         prepare_existing_binding(account, registered, include_profile).await
     }
-    .map_err(|_| TuiV2Unavailable::BindingUnverified)?;
+    .map_err(|error| classify_tui_transport_error(&error))?;
     let Some(PreparedTransport {
         route: PreparedRoute::V3 { client, binding },
         tui_predecessors,
@@ -1599,9 +1639,7 @@ async fn tui_transport(
     else {
         return Err(TuiV2Unavailable::NotRunning);
     };
-    if !tui_binding_present(&binding) || (!fixture && binding.release_id == TUI_CANDIDATE_RELEASE) {
-        return Err(TuiV2Unavailable::BindingUnverified);
-    }
+    validate_tui_transport_binding(&binding, fixture)?;
     #[cfg(feature = "tui-v2-candidate")]
     let client = if fixture {
         tui_candidate_client(&binding).map_err(|_| TuiV2Unavailable::BindingUnverified)?
@@ -3472,6 +3510,39 @@ async fn prepare_existing_binding(
         .connect_timeout(Duration::from_secs(5))
         .build()
         .map_err(|_| AppError::ServiceUnavailable("v3 bridge unavailable".into()))?;
+    let deployment = std::env::var("V3_DEPLOYMENT_ID").unwrap_or_default();
+    let release = configured_account_release();
+    prepare_existing_binding_from_runtime(
+        account,
+        client,
+        &base,
+        &secret,
+        &deployment,
+        &release,
+        registered,
+        include_profile,
+        Duration::from_secs(10),
+    )
+    .await
+}
+
+/// 分离配置来源与传输，便于测试注入回环编排器并覆盖超时、未就绪与非法绑定错误归类。
+/// @param account 当前账号。@param client 不继承代理的内部客户端。@param base 调度器入口。
+/// @param secret 内部鉴权值。@param deployment 部署归属。@param release 发布归属。
+/// @param registered 已登记绑定键。@param include_profile 是否读取 OAuth 档案。
+/// @param request_timeout 本次只读查询的请求超时上限。@return 已验证绑定或未运行空值。
+#[allow(clippy::too_many_arguments)]
+async fn prepare_existing_binding_from_runtime(
+    account: &Account,
+    client: Client,
+    base: &str,
+    secret: &str,
+    deployment: &str,
+    release: &str,
+    registered: Option<&str>,
+    include_profile: bool,
+    request_timeout: Duration,
+) -> Result<Option<PreparedTransport>, AppError> {
     let wire: Option<RuntimeBinding> = client
         .get(format!(
             "{}/internal/v3/transport/{}?wake=false",
@@ -3488,8 +3559,8 @@ async fn prepare_existing_binding(
                 .into_iter()
                 .collect::<Vec<_>>(),
         )
-        .bearer_auth(&secret)
-        .timeout(Duration::from_secs(10))
+        .bearer_auth(secret)
+        .timeout(request_timeout)
         .send()
         .await
         .map_err(|_| AppError::ServiceUnavailable("运行绑定读取失败".into()))?
@@ -3512,14 +3583,8 @@ async fn prepare_existing_binding(
     else {
         return Ok(None);
     };
-    validate_existing_binding(
-        &binding,
-        account.id,
-        &std::env::var("V3_DEPLOYMENT_ID").unwrap_or_default(),
-        &configured_account_release(),
-        registered,
-    )?;
-    let client = binding_client(client, &binding, &secret)?;
+    validate_existing_binding(&binding, account.id, deployment, release, registered)?;
+    let client = binding_client(client, &binding, secret)?;
     Ok(Some(PreparedTransport {
         account_id: account.id,
         v2_selected: account.request_backend == TUI_V2,
@@ -8203,5 +8268,172 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    /// 区分编排器超时/未就绪与绑定校验失败，保留缺失字段和候选发行的绑定拒绝。@return 无。
+    #[tokio::test]
+    async fn tui_transport_classifies_readiness_timeout_separately_from_invalid_binding() {
+        let mode = Arc::new(Mutex::new("timeout"));
+        let deployment = "synthetic-deployment";
+        let release = "synthetic-release";
+        let env = "abcdef0123456789abcdef0123456789";
+        let hash = format!("{:x}", Sha256::digest(deployment.as_bytes()));
+        let host = format!("flower2api-{}-{env}", &hash[..12]);
+        let app = Router::new().route(
+            "/internal/v3/transport/:id",
+            get({
+                let mode = mode.clone();
+                let host = host.clone();
+                move || {
+                    let current = *mode.lock().unwrap();
+                    let host = host.clone();
+                    async move {
+                        match current {
+                            "timeout" => {
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                (StatusCode::OK, "null").into_response()
+                            }
+                            "not_ready" => {
+                                (StatusCode::SERVICE_UNAVAILABLE, "orchestrator busy")
+                                    .into_response()
+                            }
+                            "invalid_json" => {
+                                (StatusCode::OK, "not-valid-json").into_response()
+                            }
+                            "invalid_binding" => Json(json!({
+                                "account_id": 999,
+                                "environment_id": env,
+                                "generation": 1,
+                                "endpoint": format!("http://{host}:8091"),
+                                "secret": "s".repeat(32),
+                                "release_id": release,
+                            }))
+                            .into_response(),
+                            "invalid_endpoint" => Json(json!({
+                                "account_id": 7,
+                                "environment_id": env,
+                                "generation": 1,
+                                "endpoint": "not-a-valid-url",
+                                "secret": "s".repeat(32),
+                                "release_id": release,
+                            }))
+                            .into_response(),
+                            _ => unreachable!("未登记的测试模式"),
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .build()
+            .unwrap();
+        let account: Account = serde_json::from_value(json!({
+            "id": 7,
+            "name": "合成账号",
+            "email": "runtime@example.invalid",
+            "status": "active",
+            "device_id": "synthetic",
+            "canonical_env": {},
+            "canonical_prompt_env": {},
+            "canonical_process": {},
+            "billing_mode": "strip",
+            "concurrency": 4,
+            "rpm_limit": 300,
+            "created_at": chrono::Utc::now(),
+            "updated_at": chrono::Utc::now(),
+        }))
+        .unwrap();
+
+        for (case, expected_reason, expected_stage) in [
+            ("timeout", TuiV2Unavailable::ReadinessUnverified, "tui_v2_readiness"),
+            ("not_ready", TuiV2Unavailable::ReadinessUnverified, "tui_v2_readiness"),
+            ("invalid_json", TuiV2Unavailable::BindingUnverified, "tui_v2_binding"),
+            ("invalid_binding", TuiV2Unavailable::BindingUnverified, "tui_v2_binding"),
+            ("invalid_endpoint", TuiV2Unavailable::BindingUnverified, "tui_v2_binding"),
+        ] {
+            *mode.lock().unwrap() = case;
+            let existing_err = prepare_existing_binding_from_runtime(
+                &account,
+                client.clone(),
+                &base,
+                "synthetic-secret",
+                deployment,
+                release,
+                None,
+                false,
+                Duration::from_millis(60),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{case} 应返回错误"));
+            let mapped = classify_tui_transport_error(&existing_err);
+            assert_eq!(mapped, expected_reason, "existing:{case}");
+            assert_eq!(mapped.readiness_stage(), expected_stage, "existing_stage:{case}");
+
+            let wake_err = prepare_from_runtime(
+                &account,
+                client.clone(),
+                &base,
+                "synthetic-secret",
+                deployment,
+                release,
+                Duration::from_millis(60),
+                true,
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("wake:{case} 应返回错误"));
+            let wake_mapped = classify_tui_transport_error(&wake_err);
+            assert_eq!(wake_mapped, expected_reason, "wake:{case}");
+            assert_eq!(wake_mapped.readiness_stage(), expected_stage, "wake_stage:{case}");
+        }
+
+        // 桥接客户端构建失败归入就绪待核对，绑定结构缺失与非夹具候选发行仍保持绑定校验失败。
+        assert_eq!(
+            classify_tui_transport_error(&AppError::ServiceUnavailable(
+                "v3 bridge unavailable".into()
+            )),
+            TuiV2Unavailable::ReadinessUnverified
+        );
+        let valid_binding = TransportBinding {
+            account_id: 7,
+            environment_id: env.into(),
+            generation: 1,
+            endpoint: format!("http://{host}:8091"),
+            secret: "s".repeat(32),
+            release_id: release.into(),
+        };
+        assert_eq!(validate_tui_transport_binding(&valid_binding, false), Ok(()));
+        assert_eq!(
+            validate_tui_transport_binding(
+                &TransportBinding {
+                    generation: 0,
+                    ..valid_binding.clone()
+                },
+                false
+            ),
+            Err(TuiV2Unavailable::BindingUnverified)
+        );
+        let candidate_binding = TransportBinding {
+            release_id: TUI_CANDIDATE_RELEASE.into(),
+            ..valid_binding
+        };
+        assert_eq!(
+            validate_tui_transport_binding(&candidate_binding, false),
+            Err(TuiV2Unavailable::BindingUnverified)
+        );
+        assert_eq!(validate_tui_transport_binding(&candidate_binding, true), Ok(()));
+
+        server.abort();
     }
 }

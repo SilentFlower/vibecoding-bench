@@ -3157,12 +3157,35 @@ class SessionDriver:
                     ):
                         if can_import:
                             # 原样重试及原生降额回退已在上方合流，其余独立输入由完整历史路径承接。
-                            detail = ToolHistoryChangeDetail.ACTOR_DEAD_OR_CLAIMED
                             claimed = actor.claim
-                            if (claimed is not None and claimed.sent
-                                    and claimed.request_digest != active_request
-                                    and claimed.request_digest != fallback_request):
-                                detail = ToolHistoryChangeDetail.DISTINCT_RECEIPT
+                            if claimed is not None and claimed.sent:
+                                # 已有已发送在途认领：仅明确属于另一输入时放行分叉，同请求或未收口认领继续保留 409 防重。
+                                if (claimed.request_digest != active_request
+                                        and claimed.request_digest != fallback_request):
+                                    detail = ToolHistoryChangeDetail.DISTINCT_RECEIPT
+                                else:
+                                    detail = ToolHistoryChangeDetail.ACTOR_DEAD_OR_CLAIMED
+                            elif actor.dead.is_set():
+                                # 原进程已永久退场且无已发送认领（含从未 send 的死亡预留）：
+                                # 先沿用检查点核验保留 outstanding_tool / recovery_used 防重，再与进程缺失语义对齐。
+                                try:
+                                    self.checkpoints.find(actor_key)
+                                except InputRejection as error:
+                                    if (error.code == "outstanding_tool" and is_native
+                                            and _receipt_question(messages[offered + 1:])
+                                            and self._tool_started_question(actor_key, receipt_group, body, reservation,
+                                                                            receipt_prefix, active_ttl)):
+                                        raise InputRejection("tool_history_changed",
+                                                             detail=ToolHistoryChangeDetail.INTERRUPTED_RECEIPT) from None
+                                    raise
+                                detail = ToolHistoryChangeDetail.ACTOR_MISSING
+                            elif claimed is not None:
+                                # 原进程仍存活且存在尚未 send 的在途预留：处于 prepare->send 真并发窗口，必须保留 409 拦截。
+                                detail = ToolHistoryChangeDetail.ACTOR_DEAD_OR_CLAIMED
+                            else:
+                                # 原进程存活、无在途认领且未等待任何工具回执（actor.expected is None），
+                                # 与期望回执失配同属无并发冲突的分流证明，避免混报 actor_dead_or_claimed 造成 409 死锁。
+                                detail = ToolHistoryChangeDetail.RECEIPT_MISMATCH
                             raise InputRejection("tool_history_changed", detail=detail)
                         raise ValueError("原会话未准备接收该工具结果")
                     try:

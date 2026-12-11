@@ -111,8 +111,9 @@ use crate::store::settings_store::{
     DEFAULT_INTERCEPT_AUTO_MODE_CLASSIFIER_STAGE2_MODE,
     DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODE,
     DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODELS,
-    DEFAULT_INTERCEPT_WARMUP_HAIKU_PROBE_ENABLED, DEFAULT_INTERCEPT_WARMUP_SUGGESTION_ENABLED,
-    DEFAULT_INTERCEPT_WARMUP_TITLE_ENABLED, DEFAULT_MESSAGE_CACHE_CONTROL_REWRITE,
+    DEFAULT_INTERCEPT_WARMUP_AWAY_SUMMARY_ENABLED, DEFAULT_INTERCEPT_WARMUP_HAIKU_PROBE_ENABLED,
+    DEFAULT_INTERCEPT_WARMUP_SUGGESTION_ENABLED, DEFAULT_INTERCEPT_WARMUP_TITLE_ENABLED,
+    DEFAULT_MESSAGE_CACHE_CONTROL_REWRITE,
     DEFAULT_REQUEST_DIAGNOSTICS_LOG_MODE, DEFAULT_REQUEST_DIAGNOSTICS_REJECTED_BODY,
     DEFAULT_REWRITE_DISABLED_THINKING_ENABLED, DEFAULT_REWRITE_DISABLED_THINKING_MODELS,
     DEFAULT_STREAM_KEEPALIVE_ENABLED, DEFAULT_STREAM_KEEPALIVE_INTERVAL_SECS,
@@ -326,6 +327,7 @@ impl GatewayAdmissionError {
 struct WarmupInterceptConfig {
     title_enabled: bool,
     suggestion_enabled: bool,
+    away_summary_enabled: bool,
     haiku_probe_enabled: bool,
     auto_mode_classifier_stage1_mode: AutoModeClassifierMode,
     auto_mode_classifier_stage2_mode: AutoModeClassifierMode,
@@ -425,6 +427,7 @@ enum WarmupInterceptType {
     TextTitle,
     JsonTitle,
     Suggestion,
+    AwaySummary,
     HaikuProbe,
     AutoModeClassifierStage1,
     AutoModeClassifierStage2,
@@ -436,6 +439,7 @@ impl WarmupInterceptType {
             Self::TextTitle => "text_title",
             Self::JsonTitle => "json_title",
             Self::Suggestion => "suggestion",
+            Self::AwaySummary => "away_summary",
             Self::HaikuProbe => "haiku_probe",
             Self::AutoModeClassifierStage1 => "auto_mode_classifier_stage1",
             Self::AutoModeClassifierStage2 => "auto_mode_classifier_stage2",
@@ -447,6 +451,7 @@ impl WarmupInterceptType {
             Self::TextTitle => "msg_mock_warmup",
             Self::JsonTitle => "msg_mock_title",
             Self::Suggestion => "msg_mock_suggestion",
+            Self::AwaySummary => "msg_mock_away_summary",
             Self::HaikuProbe => "msg_mock_haiku_probe",
             Self::AutoModeClassifierStage1 => "msg_mock_auto_mode_classifier_stage1",
             Self::AutoModeClassifierStage2 => "msg_mock_auto_mode_classifier_stage2",
@@ -457,7 +462,7 @@ impl WarmupInterceptType {
         match self {
             Self::TextTitle => "New Conversation",
             Self::JsonTitle => "{\"title\":\"New Conversation\"}",
-            Self::Suggestion => "",
+            Self::Suggestion | Self::AwaySummary => "",
             Self::HaikuProbe => "#",
             Self::AutoModeClassifierStage1 | Self::AutoModeClassifierStage2 => {
                 unreachable!("权限判定响应按已配置动作构造")
@@ -471,6 +476,7 @@ impl WarmupInterceptType {
             Self::TextTitle
             | Self::JsonTitle
             | Self::Suggestion
+            | Self::AwaySummary
             | Self::AutoModeClassifierStage1
             | Self::AutoModeClassifierStage2 => "end_turn",
         }
@@ -982,6 +988,13 @@ impl GatewayService {
                 DEFAULT_INTERCEPT_WARMUP_SUGGESTION_ENABLED,
             )
             .await?;
+        let away_summary = self
+            .settings_store
+            .get_value(
+                "intercept_warmup_away_summary_enabled",
+                DEFAULT_INTERCEPT_WARMUP_AWAY_SUMMARY_ENABLED,
+            )
+            .await?;
         let haiku_probe = self
             .settings_store
             .get_value(
@@ -1006,6 +1019,7 @@ impl GatewayService {
         *self.warmup_intercept_config.write().await = WarmupInterceptConfig {
             title_enabled: parse_setting_flag(&title),
             suggestion_enabled: parse_setting_flag(&suggestion),
+            away_summary_enabled: parse_setting_flag(&away_summary),
             haiku_probe_enabled: parse_setting_flag(&haiku_probe),
             auto_mode_classifier_stage1_mode: AutoModeClassifierMode::parse(
                 &auto_mode_classifier_stage1_mode,
@@ -1748,10 +1762,20 @@ impl GatewayService {
                 ("cli_bg_status", response)
             } else {
                 let kind = detect_auto_mode_classifier_request("/v1/messages", body, client_type)
-                    .or_else(|| match auxiliary {
-                        Some(TITLE_SESSION_PREFIX) => Some(WarmupInterceptType::JsonTitle),
-                        Some(SUGGESTION_SESSION_PREFIX) => Some(WarmupInterceptType::Suggestion),
-                        _ => detect_warmup_intercept(body, client_type, profile),
+                    .or_else(|| {
+                        // 离席摘要透传到 CC V2 时复用 SUGGESTION_SESSION_PREFIX 保持滚动升级与容器兼容，
+                        // 预处理需先识别离席摘要，避免误归入 suggestion_enabled 开关。
+                        if client_type == ClientType::ClaudeCode && is_tui_away_summary(body, true) {
+                            Some(WarmupInterceptType::AwaySummary)
+                        } else {
+                            match auxiliary {
+                                Some(TITLE_SESSION_PREFIX) => Some(WarmupInterceptType::JsonTitle),
+                                Some(SUGGESTION_SESSION_PREFIX) => {
+                                    Some(WarmupInterceptType::Suggestion)
+                                }
+                                _ => detect_warmup_intercept(body, client_type, profile),
+                            }
+                        }
                     });
                 let Some(kind) = kind else {
                     return Ok(None);
@@ -1772,6 +1796,7 @@ impl GatewayService {
         let enabled = match kind {
             WarmupInterceptType::TextTitle | WarmupInterceptType::JsonTitle => config.title_enabled,
             WarmupInterceptType::Suggestion => config.suggestion_enabled,
+            WarmupInterceptType::AwaySummary => config.away_summary_enabled,
             WarmupInterceptType::HaikuProbe => config.haiku_probe_enabled,
             WarmupInterceptType::AutoModeClassifierStage1
             | WarmupInterceptType::AutoModeClassifierStage2 => {
@@ -1921,6 +1946,7 @@ impl GatewayService {
                 MessagesAuxiliary::JsonTitle => Some(WarmupInterceptType::JsonTitle),
                 MessagesAuxiliary::TextTitle => Some(WarmupInterceptType::TextTitle),
                 MessagesAuxiliary::Suggestion => Some(WarmupInterceptType::Suggestion),
+                MessagesAuxiliary::AwaySummary => Some(WarmupInterceptType::AwaySummary),
                 MessagesAuxiliary::None
                 | MessagesAuxiliary::Compaction
                 | MessagesAuxiliary::QuotaProbe
@@ -2018,7 +2044,10 @@ impl GatewayService {
         {
             if is_tui_session_title(&body_map, false, TITLE_SYSTEM_SHA) {
                 Some(TITLE_SESSION_PREFIX)
-            } else if is_tui_prompt_suggestion(&body_map, false, SUGGESTION_SHA) {
+            } else if is_tui_prompt_suggestion(&body_map, false, SUGGESTION_SHA)
+                || is_tui_away_summary(&body_map, false)
+            {
+                // 离席摘要与建议同样复用主会话历史与工具声明且仅返回纯文本，复用既有前缀以兼容运行中 CC V2 发送器与容器。
                 Some(SUGGESTION_SESSION_PREFIX)
             } else if tui_tool_history::is_compaction(&body_map) {
                 Some(COMPACT_SESSION_PREFIX)
@@ -3044,11 +3073,14 @@ impl GatewayService {
                 };
                 prepared.verify_input_policy(&body_map).inspect_err(reject_classifier)?;
                 if let Some(turn) = &mut turn {
-                    turn.confirm_recovery(prepared.recovered)
+                    let reclaiming_recovery = turn.has_pending_recovery();
+                    turn.confirm_recovery(prepared.recovered, prepared.continuation)
                         .await
                         .inspect_err(reject_classifier)?;
                     if prepared.recovered {
                         diagnostics::retry_reason("tui_reconnect_regenerated");
+                    } else if reclaiming_recovery {
+                        diagnostics::retry_reason("tui_reconnect_live_continuation");
                     }
                 }
                 if let Some(headers) = &tui_ingress_headers {
@@ -3060,6 +3092,13 @@ impl GatewayService {
                     );
                 }
                 if (turn.is_some() || auxiliary) && owned_tool_group != prepared.continuation {
+                    warn!(
+                        account_id = account.id,
+                        owned_tool_group,
+                        prepared_continuation = prepared.continuation,
+                        auxiliary,
+                        "V2 sender 工具归属与网关登记不符"
+                    );
                     return Err(AppError::ServiceUnavailable(
                         "V2 sender 工具归属与登记不符".into(),
                     )).inspect_err(reject_classifier);
@@ -6741,7 +6780,14 @@ fn detect_warmup_intercept(
     client_type: ClientType,
     profile: &ClaudeCodeProfile,
 ) -> Option<WarmupInterceptType> {
-    if client_type != ClientType::ClaudeCode || !messages_without_tools(body) {
+    if client_type != ClientType::ClaudeCode {
+        return None;
+    }
+    // 离席回看摘要保留主会话历史与工具声明以命中缓存，需在无工具门控前按固定指令全文精确识别。
+    if is_tui_away_summary(body, true) {
+        return Some(WarmupInterceptType::AwaySummary);
+    }
+    if !messages_without_tools(body) {
         return None;
     }
     if is_legacy_suggestion_request(body) {
@@ -7411,6 +7457,7 @@ fn is_json_title_request(body: &serde_json::Value, profile: &ClaudeCodeProfile) 
 
 const TITLE_SYSTEM_SHA: &str = "765b5ba2fa0a315a3c749c7e54bf5cef450084a745eb01e66371b8b6359d4752";
 const SUGGESTION_SHA: &str = "848ab6d7d37cb9e01ff58d81467438a21ff26e5287bbf510e76d387df592fb0d";
+const AWAY_SUMMARY_PROMPT: &str = "The user stepped away and is coming back. Recap in under 40 words, 1-2 plain sentences, no markdown. Lead with the overall goal and current task, then the one next action. Skip root-cause narrative, fix internals, secondary to-dos, and em-dash tangents.";
 
 /// 核对固定客户端自动生成的结构化标题。@param body 公开 Messages。
 /// @param forwarded 是否兼容省略传输元数据的转发形态。@param instruction_sha 固定标题指令摘要。
@@ -7478,6 +7525,31 @@ fn is_tui_prompt_suggestion(body: &JsonValue, forwarded: bool, instruction_sha: 
             })
 }
 
+/// 核对固定离席回看摘要请求。
+///
+/// @param body 公开 Messages 请求正文。
+/// @param forwarded 是否兼容非流式转发形态。
+/// @return 末条消息为固定离席回看摘要指令且不携带工具回执时返回 `true`。
+fn is_tui_away_summary(body: &JsonValue, forwarded: bool) -> bool {
+    let Some((last, history)) = body["messages"]
+        .as_array()
+        .and_then(|rows| rows.split_last())
+    else {
+        return false;
+    };
+    // 原版复用主会话历史与工具声明以命中缓存，离席摘要指令固定位于 assistant 之后的末条纯文本 user 消息。
+    let valid_stream = if forwarded {
+        body.get("stream").is_none_or(|value| value.is_boolean())
+    } else {
+        body["stream"] == true
+    };
+    valid_stream
+        && !tui_tool_history::has_result(body)
+        && last["role"] == "user"
+        && history.last().is_some_and(|row| row["role"] == "assistant")
+        && last.get("content").and_then(strict_single_text_content) == Some(AWAY_SUMMARY_PROMPT)
+}
+
 fn agy_warmup(headers: &HeaderMap, body: &JsonValue) -> Option<gemini::MessagesAuxiliary> {
     use gemini::MessagesAuxiliary;
 
@@ -7490,6 +7562,9 @@ fn agy_warmup(headers: &HeaderMap, body: &JsonValue) -> Option<gemini::MessagesA
     }
     if is_tui_prompt_suggestion(body, true, SUGGESTION_SHA) {
         return Some(MessagesAuxiliary::Suggestion);
+    }
+    if is_tui_away_summary(body, true) {
+        return Some(MessagesAuxiliary::AwaySummary);
     }
     let claude = runtime_transport::tui_cli_format(headers).is_some()
         || body["system"]
@@ -8122,6 +8197,7 @@ fn default_warmup_intercept_config() -> WarmupInterceptConfig {
     WarmupInterceptConfig {
         title_enabled: parse_setting_flag(DEFAULT_INTERCEPT_WARMUP_TITLE_ENABLED),
         suggestion_enabled: parse_setting_flag(DEFAULT_INTERCEPT_WARMUP_SUGGESTION_ENABLED),
+        away_summary_enabled: parse_setting_flag(DEFAULT_INTERCEPT_WARMUP_AWAY_SUMMARY_ENABLED),
         haiku_probe_enabled: parse_setting_flag(DEFAULT_INTERCEPT_WARMUP_HAIKU_PROBE_ENABLED),
         auto_mode_classifier_stage1_mode: AutoModeClassifierMode::parse(
             DEFAULT_INTERCEPT_AUTO_MODE_CLASSIFIER_STAGE1_MODE,
@@ -10779,7 +10855,10 @@ mod tests {
             )
         };
         *gateway.warmup_intercept_config.write().await = WarmupInterceptConfig {
-            title_enabled: true, suggestion_enabled: true, haiku_probe_enabled: true,
+            title_enabled: true,
+            suggestion_enabled: true,
+            away_summary_enabled: true,
+            haiku_probe_enabled: true,
             auto_mode_classifier_stage1_mode: AutoModeClassifierMode::MockBlock,
             auto_mode_classifier_stage2_mode: AutoModeClassifierMode::Error,
         };
@@ -10796,6 +10875,11 @@ mod tests {
         let suggestion = json!({"model":"claude-sonnet-5","max_tokens":64,"messages":[
             {"role":"assistant","content":"合成回答"},
             {"role":"user","content":[{"type":"text","text":"[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]"}]}]});
+        let away_summary = json!({"model":"claude-sonnet-5","max_tokens":64,
+            "tools":[{"name":"Read","input_schema":{"type":"object"}}],
+            "messages":[
+                {"role":"assistant","content":"合成回答"},
+                {"role":"user","content":[{"type":"text","text":super::AWAY_SUMMARY_PROMPT}]}]});
         let prefill = json!({"model":"claude-sonnet-5","max_tokens":32,
             "messages":[{"role":"user","content":"合成问题"},{"role":"assistant","content":"半句"}]});
         let stage1 = classifier_body(64, "合成工具判定");
@@ -10804,6 +10888,7 @@ mod tests {
         let cases = [
             (&title, "cli", "text_title", 200, "mock", "/id", "msg_mock_warmup"),
             (&suggestion, "cli", "suggestion", 200, "mock", "/id", "msg_mock_suggestion"),
+            (&away_summary, "cli", "away_summary", 200, "mock", "/id", "msg_mock_away_summary"),
             (&haiku, "cli", "haiku_probe", 200, "mock", "/id", "msg_mock_haiku_probe"),
             (&background, "cli-bg", "cli_bg_status", 200, "mock", "/id", "msg_mock_cli_bg_status_classifier"),
             (&prefill, "cli", "assistant_prefill", 400, "local_rejected", "/error/code", "assistant_prefill_intercepted"),
@@ -17277,6 +17362,345 @@ data: {"type":"message_delta","delta":{"safeguard_results":[{"type":"dangerous_t
             assert!(auxiliary == MessagesAuxiliary::None);
             assert_eq!(session.key(), Some(previous_key.as_str()));
         }
+    }
+
+    /// 核对离席回看摘要的正反例识别：兼容流式/转发与工具声明，拒绝非 assistant 前文、工具回执和改写文本。@return 无。
+    #[test]
+    fn is_tui_away_summary_matches_exact_prompt_and_rejects_invalid_shapes() {
+        use super::{AWAY_SUMMARY_PROMPT, WarmupInterceptType, is_tui_away_summary};
+
+        let mut request = json!({
+            "model": "claude-sonnet-5",
+            "stream": true,
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "user", "content": "修复网关缓存"},
+                {"role": "assistant", "content": "已完成定位"},
+                {"role": "user", "content": AWAY_SUMMARY_PROMPT},
+            ],
+        });
+        assert!(is_tui_away_summary(&request, false));
+        assert!(is_tui_away_summary(&request, true));
+        assert_eq!(
+            detect_test_warmup_intercept(&request, ClientType::ClaudeCode),
+            Some(WarmupInterceptType::AwaySummary)
+        );
+        assert_eq!(detect_test_warmup_intercept(&request, ClientType::API), None);
+
+        // 单 text block 形态同样命中
+        request["messages"][2]["content"] = json!([{"type": "text", "text": AWAY_SUMMARY_PROMPT}]);
+        assert!(is_tui_away_summary(&request, false));
+        assert!(is_tui_away_summary(&request, true));
+
+        // 非流式仅在 forwarded=true 时放行，原生直连流式入口必须要求 stream=true
+        request["stream"] = json!(false);
+        assert!(!is_tui_away_summary(&request, false));
+        assert!(is_tui_away_summary(&request, true));
+        request.as_object_mut().unwrap().remove("stream");
+        assert!(!is_tui_away_summary(&request, false));
+        assert!(is_tui_away_summary(&request, true));
+        request["stream"] = json!(true);
+
+        // 历史轮次包含已完成 tool_use / tool_result 但末轮在最终 assistant 之后，必须正常命中离席摘要
+        let with_completed_tool_history = json!({
+            "model": "claude-sonnet-5",
+            "stream": true,
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "user", "content": "排查问题"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call_hist", "name": "Read", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_hist", "content": "文件内容"}]},
+                {"role": "assistant", "content": "已完成分析"},
+                {"role": "user", "content": [{"type": "text", "text": AWAY_SUMMARY_PROMPT, "cache_control": {"type": "ephemeral"}}]},
+            ],
+        });
+        assert!(is_tui_away_summary(&with_completed_tool_history, false));
+        assert!(is_tui_away_summary(&with_completed_tool_history, true));
+
+        // 非布尔 stream 必须拒绝
+        let mut non_bool_stream = request.clone();
+        non_bool_stream["stream"] = json!("true");
+        assert!(!is_tui_away_summary(&non_bool_stream, false));
+        assert!(!is_tui_away_summary(&non_bool_stream, true));
+
+        // 非 assistant 前文（单轮、前一条为 user 或 system）必须拒绝
+        let single_turn = json!({
+            "stream": true,
+            "messages": [{"role": "user", "content": AWAY_SUMMARY_PROMPT}],
+        });
+        let after_user = json!({
+            "stream": true,
+            "messages": [
+                {"role": "user", "content": "上一条用户消息"},
+                {"role": "user", "content": AWAY_SUMMARY_PROMPT},
+            ],
+        });
+        let after_system = json!({
+            "stream": true,
+            "messages": [
+                {"role": "assistant", "content": "已完成"},
+                {"role": "system", "content": "上下文注入"},
+                {"role": "user", "content": AWAY_SUMMARY_PROMPT},
+            ],
+        });
+        // 工具回执（前置回执或同条混排）严禁误判为离席摘要
+        let after_tool_result = json!({
+            "stream": true,
+            "messages": [
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call_1", "name": "Read", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "ok"}]},
+                {"role": "user", "content": AWAY_SUMMARY_PROMPT},
+            ],
+        });
+        let mixed_tool_result = json!({
+            "stream": true,
+            "messages": [
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call_1", "name": "Read", "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "call_1", "content": "ok"},
+                    {"type": "text", "text": AWAY_SUMMARY_PROMPT},
+                ]},
+            ],
+        });
+        let extra_text = json!({
+            "stream": true,
+            "messages": [
+                {"role": "assistant", "content": "已完成"},
+                {"role": "user", "content": format!("{AWAY_SUMMARY_PROMPT} extra")},
+            ],
+        });
+        let last_assistant = json!({
+            "stream": true,
+            "messages": [
+                {"role": "assistant", "content": "已完成"},
+                {"role": "assistant", "content": AWAY_SUMMARY_PROMPT},
+            ],
+        });
+        for invalid in [
+            single_turn,
+            after_user,
+            after_system,
+            after_tool_result,
+            mixed_tool_result,
+            extra_text,
+            last_assistant,
+        ] {
+            assert!(!is_tui_away_summary(&invalid, false), "{invalid}");
+            assert!(!is_tui_away_summary(&invalid, true), "{invalid}");
+        }
+    }
+
+    /// 核对离席回看摘要在 AGY 下的无绑定隔离分类、配置热加载以及开关开/关下的 SSE/JSON mock 响应。@return 无。
+    #[tokio::test]
+    async fn agy_messages_away_summary_classifies_and_toggles_mock_responses() {
+        use super::{
+            AWAY_SUMMARY_PROMPT, GeminiService, RequestSession, WarmupInterceptType,
+            agy_messages_session, agy_warmup, gemini::MessagesAuxiliary,
+        };
+
+        let gateway = test_gateway_service().await;
+        gateway
+            .settings_store
+            .upsert_many(&HashMap::from([(
+                "allowed_claude_code_versions".into(),
+                "2.1.311".into(),
+            )]))
+            .await
+            .unwrap();
+        gateway.reload_access_policy().await.unwrap();
+        gateway.reload_warmup_intercept_config().await.unwrap();
+        assert!(!gateway.warmup_intercept_config.read().await.away_summary_enabled);
+
+        let gemini = Arc::new(GeminiService::new(gateway.account_svc.tui_database()));
+        let api = ApiToken {
+            id: 1,
+            name: "合成调用方".into(),
+            token: "synthetic-agy-away-summary".into(),
+            allowed_accounts: String::new(),
+            blocked_accounts: String::new(),
+            status: ApiTokenStatus::Active,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-session-id",
+            HeaderValue::from_static("42f70455-8f39-485a-9ccc-e2ce30be7aa5"),
+        );
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_static("claude-cli/2.1.311 (external, cli)"),
+        );
+
+        let away_stream = json!({
+            "model": "gemini-4-neon",
+            "max_tokens": 128,
+            "stream": true,
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "assistant", "content": "合成回答"},
+                {"role": "user", "content": [{"type": "text", "text": AWAY_SUMMARY_PROMPT}]},
+            ],
+        });
+        let mut away_json = away_stream.clone();
+        away_json["stream"] = json!(false);
+
+        // 即使拦截关闭，AGY 仍必须将其归类为 AwaySummary 并解绑主会话
+        for payload in [&away_stream, &away_json] {
+            assert!(agy_warmup(&headers, payload) == Some(MessagesAuxiliary::AwaySummary));
+            let session = RequestSession::agy_messages(api.id, &headers, payload);
+            let (session, auxiliary) = agy_messages_session(session, &headers, payload);
+            assert!(
+                auxiliary == MessagesAuxiliary::AwaySummary
+                    && session.key().is_none()
+                    && session.original().is_some()
+            );
+            assert!(
+                gateway
+                    .preprocess_warmup(WarmupInterceptType::AwaySummary, payload)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // 带 tool_result 或非法 stream 字段不得误判为 AwaySummary
+        let mut with_receipt = away_stream.clone();
+        with_receipt["messages"].as_array_mut().unwrap().insert(
+            1,
+            json!({
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "回执"}],
+            }),
+        );
+        let mut bad_stream = away_stream.clone();
+        bad_stream["stream"] = json!("true");
+        for payload in [with_receipt, bad_stream] {
+            let session = RequestSession::agy_messages(api.id, &headers, &payload);
+            let previous_key = session.key().unwrap().to_owned();
+            let (session, auxiliary) = agy_messages_session(session, &headers, &payload);
+            assert!(auxiliary == MessagesAuxiliary::None);
+            assert_eq!(session.key(), Some(previous_key.as_str()));
+        }
+
+        // 开启开关并热加载后，校验 JSON 与 SSE mock 响应结构（空文本、end_turn、msg_mock_away_summary）
+        gateway
+            .settings_store
+            .upsert_many(&HashMap::from([(
+                "intercept_warmup_away_summary_enabled".into(),
+                "true".into(),
+            )]))
+            .await
+            .unwrap();
+        gateway.reload_warmup_intercept_config().await.unwrap();
+        assert!(gateway.warmup_intercept_config.read().await.away_summary_enabled);
+
+        let mut json_request = Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .extension(gemini.clone())
+            .body(Body::from(away_json.to_string()))
+            .unwrap();
+        *json_request.headers_mut() = headers.clone();
+        let json_response = gateway.handle_request(json_request, Some(&api)).await;
+        assert_eq!(json_response.status(), StatusCode::OK);
+        assert_eq!(
+            json_response.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let json_bytes = body::to_bytes(json_response.into_body(), 16 * 1024).await.unwrap();
+        let json_body: Value = serde_json::from_slice(&json_bytes).unwrap();
+        assert_eq!(json_body["id"], "msg_mock_away_summary");
+        assert_eq!(json_body["content"][0]["text"], "");
+        assert_eq!(json_body["stop_reason"], "end_turn");
+        assert_eq!(json_body["usage"]["output_tokens"], 0);
+
+        let mut sse_request = Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .extension(gemini)
+            .body(Body::from(away_stream.to_string()))
+            .unwrap();
+        *sse_request.headers_mut() = headers;
+        let sse_response = gateway.handle_request(sse_request, Some(&api)).await;
+        assert_eq!(sse_response.status(), StatusCode::OK);
+        assert_eq!(
+            sse_response.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            Some("text/event-stream")
+        );
+        let sse_bytes = body::to_bytes(sse_response.into_body(), 16 * 1024).await.unwrap();
+        let sse_text = String::from_utf8(sse_bytes.to_vec()).unwrap();
+        let events: Vec<Value> = sse_text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|payload| serde_json::from_str::<Value>(payload).unwrap())
+            .collect();
+        assert_eq!(events[0]["type"], "message_start");
+        assert_eq!(events[0]["message"]["id"], "msg_mock_away_summary");
+        assert_eq!(events[2]["type"], "content_block_delta");
+        assert_eq!(events[2]["delta"]["text"], "");
+        assert_eq!(events[4]["type"], "message_delta");
+        assert_eq!(events[4]["delta"]["stop_reason"], "end_turn");
+        assert_eq!(events[4]["usage"]["output_tokens"], 0);
+        assert_eq!(events[5]["type"], "message_stop");
+
+        // CC 路径复用 SUGGESTION_SESSION_PREFIX 时，suggestion_enabled 与 away_summary_enabled 必须互不串台
+        let cc_away = json!({
+            "model": "claude-sonnet-5",
+            "max_tokens": 128,
+            "stream": true,
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "assistant", "content": "已完成"},
+                {"role": "user", "content": AWAY_SUMMARY_PROMPT},
+            ],
+        });
+        let cc_headers = HashMap::new();
+        let cc_profile = profile_for_key("2.1.280").unwrap();
+        gateway
+            .settings_store
+            .upsert_many(&HashMap::from([
+                ("intercept_warmup_suggestion_enabled".into(), "true".into()),
+                ("intercept_warmup_away_summary_enabled".into(), "false".into()),
+            ]))
+            .await
+            .unwrap();
+        gateway.reload_warmup_intercept_config().await.unwrap();
+        assert!(
+            gateway
+                .preprocess_claude_messages(
+                    &cc_away,
+                    &cc_headers,
+                    ClientType::ClaudeCode,
+                    cc_profile,
+                    Some(super::SUGGESTION_SESSION_PREFIX),
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        gateway
+            .settings_store
+            .upsert_many(&HashMap::from([
+                ("intercept_warmup_suggestion_enabled".into(), "false".into()),
+                ("intercept_warmup_away_summary_enabled".into(), "true".into()),
+            ]))
+            .await
+            .unwrap();
+        gateway.reload_warmup_intercept_config().await.unwrap();
+        let intercepted = gateway
+            .preprocess_claude_messages(
+                &cc_away,
+                &cc_headers,
+                ClientType::ClaudeCode,
+                cc_profile,
+                Some(super::SUGGESTION_SESSION_PREFIX),
+            )
+            .await
+            .unwrap()
+            .expect("开启 away_summary 拦截后应命中本地 mock");
+        let wire = body::to_bytes(intercepted.into_body(), 16 * 1024).await.unwrap();
+        assert!(String::from_utf8_lossy(&wire).contains("msg_mock_away_summary"));
     }
 
     /// 核对已标明的侧路请求独立执行，工具回填和子代理仍使用自己的会话。@return 无。

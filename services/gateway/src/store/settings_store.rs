@@ -68,6 +68,8 @@ pub const DEFAULT_PROXY_CLIENT_POOL_ENABLED: &str = "true";
 pub const DEFAULT_INTERCEPT_WARMUP_TITLE_ENABLED: &str = "false";
 /// Suggestion Mode 请求本地拦截默认关闭,由管理员显式开启。
 pub const DEFAULT_INTERCEPT_WARMUP_SUGGESTION_ENABLED: &str = "false";
+/// Away Summary（离席回看摘要）请求本地拦截默认关闭，由管理员显式开启。
+pub const DEFAULT_INTERCEPT_WARMUP_AWAY_SUMMARY_ENABLED: &str = "false";
 /// Claude Code Haiku `max_tokens=1` 探测请求本地拦截默认关闭,由管理员显式开启。
 pub const DEFAULT_INTERCEPT_WARMUP_HAIKU_PROBE_ENABLED: &str = "false";
 /// Auto Mode classifier Stage 1 默认转发上游,避免升级后改变安全判定行为。
@@ -466,9 +468,11 @@ mod tests {
     use super::{
         DEFAULT_ALLOW_SYSTEM_ROLE_MODELS, DEFAULT_BLOCKED_CLAUDE_CODE_VERSIONS_SETTING,
         DEFAULT_CLAUDE_CODE_CONTEXT_SANITIZER_MODE, DEFAULT_CLAUDE_CODE_VERSION_PROFILE_SETTING,
+        DEFAULT_INTERCEPT_WARMUP_AWAY_SUMMARY_ENABLED,
         DEFAULT_MESSAGE_BODY_ORDER_FINGERPRINT_ENABLED, SettingsStore,
     };
     use sqlx::AnyPool;
+    use std::collections::HashMap;
 
     async fn make_store() -> SettingsStore {
         sqlx::any::install_default_drivers();
@@ -648,5 +652,36 @@ mod tests {
             .expect("get value");
 
         assert_eq!(value, DEFAULT_MESSAGE_BODY_ORDER_FINGERPRINT_ENABLED);
+    }
+
+    /// 核对离席摘要拦截开关默认关闭，且支持持久化更新与读回。@return 无。
+    #[tokio::test]
+    async fn away_summary_intercept_setting_defaults_false_and_roundtrips() {
+        let store = make_store().await;
+
+        let initial = store
+            .get_value(
+                "intercept_warmup_away_summary_enabled",
+                DEFAULT_INTERCEPT_WARMUP_AWAY_SUMMARY_ENABLED,
+            )
+            .await
+            .expect("读取离席摘要默认开关失败");
+        assert_eq!(initial, "false");
+
+        store
+            .upsert_many(&HashMap::from([(
+                "intercept_warmup_away_summary_enabled".into(),
+                "true".into(),
+            )]))
+            .await
+            .expect("更新离席摘要开关失败");
+        let updated = store
+            .get_value(
+                "intercept_warmup_away_summary_enabled",
+                DEFAULT_INTERCEPT_WARMUP_AWAY_SUMMARY_ENABLED,
+            )
+            .await
+            .expect("读回离席摘要开关失败");
+        assert_eq!(updated, "true");
     }
 }

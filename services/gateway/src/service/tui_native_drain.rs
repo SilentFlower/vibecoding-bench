@@ -1336,13 +1336,38 @@ impl NativeTurn {
         delivery
     }
 
-    /// 仅凭原发送器的冷恢复预留替换已死亡的原步骤。@param recovered 原绑定发送器的独立证明。
+    /// 判断当前预留是否待核验旧轮恢复。@return 是否持有待替换的恢复行。
+    pub(super) fn has_pending_recovery(&self) -> bool {
+        self.recovery.is_some()
+    }
+
+    /// 凭原发送器的冷恢复预留，或已结束旧轮在同绑定存活进程上的热续轮预留替换原步骤。
+    /// @param recovered 原绑定发送器的冷恢复独立证明。
+    /// @param live_continuation 原绑定发送器确认原进程存活且未消费该工具回执时的热续轮证明。
     /// @return 唯一替代轮凭证。旧响应观察器即使迟到也只持旧行 ID。
-    pub(super) async fn confirm_recovery(&mut self, recovered: bool) -> Result<(), AppError> {
+    pub(super) async fn confirm_recovery(
+        &mut self,
+        recovered: bool,
+        live_continuation: bool,
+    ) -> Result<(), AppError> {
         let Some(row) = self.recovery.as_ref() else {
             return Ok(());
         };
-        if !recovered {
+        // 原请求仍在当前进程存活，或已生成未送达终态回复（UNDELIVERED）时，仍必须依赖冷恢复证明。
+        // 仅当旧网关请求已退出（例如 send 阶段隧道 502 断链未送达远端）且同绑定发送器确认原存活进程
+        // 仍在等待该组工具回执（kind=continuation）时，才允许通过下方原子 CAS 接管热续轮，
+        // 避免 204(continuation)->503->cancel 永久死锁并保留原热会话缓存。
+        let can_reclaim_live =
+            live_continuation && !is_turn_live(&row.id) && row.version != UNDELIVERED;
+        if !recovered && !can_reclaim_live {
+            warn!(
+                account_id = row.account_id,
+                previous_turn_id = %row.id,
+                previous_version = %row.version,
+                live = is_turn_live(&row.id),
+                live_continuation,
+                "拒绝替换待恢复 V2 工具轮：缺少冷恢复证明且不满足已退场旧轮活体热续条件"
+            );
             return Err(AppError::ServiceUnavailable(
                 "原步骤仍在交付，请稍后接回".into(),
             ));
@@ -2015,10 +2040,12 @@ mod tests {
         let mut first = pending(candidate().await.unwrap().unwrap());
         let mut other = pending(candidate().await.unwrap().unwrap());
         assert!(!is_turn_live(first.pool_turn_id()));
-        assert!(first.confirm_recovery(false).await.is_err());
-        first.confirm_recovery(true).await.unwrap();
+        assert!(first.confirm_recovery(false, false).await.is_err());
+        // 原网关轮仍在本进程存活时，即使远端报告 continuation 也绝不允许提前接管。
+        assert!(first.confirm_recovery(false, true).await.is_err());
+        first.confirm_recovery(true, true).await.unwrap();
         assert!(is_turn_live(first.pool_turn_id()));
-        assert!(other.confirm_recovery(true).await.is_err());
+        assert!(other.confirm_recovery(true, true).await.is_err());
         original.finish(Some((Vec::new(), None))).await.unwrap();
         let delivery = first.track_delivery();
         first.mark_submitted();
@@ -2026,6 +2053,9 @@ mod tests {
         assert!(!is_turn_live(first.pool_turn_id()));
         let row = candidate().await.unwrap().unwrap();
         assert_eq!(row.version, super::UNDELIVERED);
+        // UNDELIVERED 说明原轮已在远端生成完成，禁止凭 live_continuation 覆盖，仍须冷恢复证明。
+        let mut undelivered_pending = pending(row);
+        assert!(undelivered_pending.confirm_recovery(false, true).await.is_err());
         sqlx::query("UPDATE accounts SET request_backend='native293' WHERE id=1")
             .execute(&pool)
             .await
@@ -2046,6 +2076,74 @@ mod tests {
         delivery.acknowledge().await.unwrap();
         assert!(candidate().await.unwrap().is_none());
         assert!(continuation_account(pool, owner, &body).await.is_err());
+    }
+
+    /// send 阶段隧道 502 断链导致原网关轮已退场但远端活体进程仍等待原回执时，
+    /// 必须允许经原子 CAS 以 live_continuation 接管（覆盖未收口 !T 行与 ORPHANED_UNKNOWN 行），
+    /// 并拒绝无续轮证明或并发竞争者。@return 无。
+    #[tokio::test]
+    async fn confirm_recovery_reclaims_dropped_turn_on_live_continuation_and_blocks_concurrent_loser()
+    {
+        install_default_drivers();
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        migrate(&pool, "sqlite").await.unwrap();
+        sqlx::query("INSERT INTO accounts(id,name,email,token,device_id,request_backend) VALUES(1,'first','first@test.invalid','fixture','one',$1)")
+            .bind(super::TUI_V2).execute(&pool).await.unwrap();
+        let group = r#"["tool_a"]"#;
+        let body = json!({"model":"chosen","messages":[{"role":"user","content":"question"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"tool_a","name":"Bash","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"tool_a","content":"done"}]}]});
+        let owner = (7, Some("scope"));
+        let candidate = || super::recovery_row(&pool, 7, Some("scope"), &body);
+        let pending =
+            |r: super::ReceiptRow| r.pending(pool.clone(), 1, "binding", owner, &body).unwrap();
+
+        // 场景 1：原轮 mark_submitted 后因 send 502 直接 drop，库内保留 !["tool_a"] 但已不再存活。
+        sqlx::query("INSERT INTO tui_native_turns VALUES('dropped-502',1,7,'scope','binding',$1,$2)")
+            .bind(TUI_V2_RECEIPT_VERSION)
+            .bind(group)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let original = claim(pool.clone(), 1, owner, &body, "binding".into(), false)
+            .await
+            .unwrap();
+        original.mark_submitted();
+        assert!(is_turn_live(original.pool_turn_id()));
+        drop(original);
+        assert!(!is_turn_live("dropped-502"));
+
+        let mut retry_a = pending(candidate().await.unwrap().unwrap());
+        let mut retry_b = pending(candidate().await.unwrap().unwrap());
+        // 既非冷恢复也非热续轮时仍须拒绝
+        assert!(retry_a.confirm_recovery(false, false).await.is_err());
+        // 远端返回 continuation 时，已退场旧轮由首个竞争者原子接管，并发第二竞争者命中 AdmissionLimited
+        retry_a.confirm_recovery(false, true).await.unwrap();
+        assert!(is_turn_live(retry_a.pool_turn_id()));
+        assert!(!retry_a.has_pending_recovery());
+        assert!(matches!(
+            retry_b.confirm_recovery(false, true).await,
+            Err(AppError::AdmissionLimited { .. })
+        ));
+
+        // 场景 2：旧行已落盘为 ORPHANED_UNKNOWN 时，远端活体热续同样可原子接管。
+        let dropped_id = retry_a.pool_turn_id().to_owned();
+        retry_a.mark_submitted();
+        drop(retry_a);
+        assert!(!is_turn_live(&dropped_id));
+        let row = candidate().await.unwrap().unwrap();
+        assert!(super::retire_orphan(&pool, &row).await.unwrap());
+        let orphaned = candidate().await.unwrap().unwrap();
+        assert_eq!(orphaned.version, super::ORPHANED_UNKNOWN);
+        let mut retry_c = pending(orphaned);
+        assert!(retry_c.confirm_recovery(false, false).await.is_err());
+        retry_c.confirm_recovery(false, true).await.unwrap();
+        assert!(is_turn_live(retry_c.pool_turn_id()));
+        assert!(!retry_c.has_pending_recovery());
     }
 
     /// 生成结束后仍在慢读的连接持有原回复，直到断开后才开始重连窗口。

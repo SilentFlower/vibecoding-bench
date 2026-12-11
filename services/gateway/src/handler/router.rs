@@ -82,8 +82,8 @@ use crate::store::settings_store::{
 
     DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODE,
     DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODELS,
-    DEFAULT_INTERCEPT_WARMUP_HAIKU_PROBE_ENABLED, DEFAULT_INTERCEPT_WARMUP_SUGGESTION_ENABLED,
-    DEFAULT_INTERCEPT_WARMUP_TITLE_ENABLED,
+    DEFAULT_INTERCEPT_WARMUP_AWAY_SUMMARY_ENABLED, DEFAULT_INTERCEPT_WARMUP_HAIKU_PROBE_ENABLED,
+    DEFAULT_INTERCEPT_WARMUP_SUGGESTION_ENABLED, DEFAULT_INTERCEPT_WARMUP_TITLE_ENABLED,
 
     DEFAULT_MESSAGE_CACHE_CONTROL_REWRITE,
 
@@ -2974,6 +2974,9 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<serde_json::
         .entry("intercept_warmup_suggestion_enabled".into())
         .or_insert_with(|| DEFAULT_INTERCEPT_WARMUP_SUGGESTION_ENABLED.to_string());
     settings
+        .entry("intercept_warmup_away_summary_enabled".into())
+        .or_insert_with(|| DEFAULT_INTERCEPT_WARMUP_AWAY_SUMMARY_ENABLED.to_string());
+    settings
         .entry("intercept_warmup_haiku_probe_enabled".into())
         .or_insert_with(|| DEFAULT_INTERCEPT_WARMUP_HAIKU_PROBE_ENABLED.to_string());
     settings
@@ -3168,6 +3171,7 @@ async fn update_settings(
     for key in &[
         "intercept_warmup_title_enabled",
         "intercept_warmup_suggestion_enabled",
+        "intercept_warmup_away_summary_enabled",
         "intercept_warmup_haiku_probe_enabled",
         "rewrite_disabled_thinking_enabled",
         "intercept_assistant_prefill_enabled",
@@ -3272,6 +3276,7 @@ async fn update_settings(
     }
     if body.contains_key("intercept_warmup_title_enabled")
         || body.contains_key("intercept_warmup_suggestion_enabled")
+        || body.contains_key("intercept_warmup_away_summary_enabled")
         || body.contains_key("intercept_warmup_haiku_probe_enabled")
         || body.contains_key("intercept_auto_mode_classifier_stage1_mode")
         || body.contains_key("intercept_auto_mode_classifier_stage2_mode")
@@ -5814,6 +5819,54 @@ mod tests {
             DEFAULT_INTERCEPT_CLI_BG_STATUS_CLASSIFIER_MODELS
         );
         assert!(value.get("intercept_cli_bg_status_classifier_identity_injection_enabled").is_none());
+    }
+
+    /// 核对离席摘要拦截开关通过管理接口默认返回 false、允许 true/false 切换并拒绝非法布尔值。@return 无。
+    #[tokio::test]
+    async fn settings_roundtrip_and_validate_away_summary_intercept() {
+        let app = test_router().await;
+        let send = |method, payload: Option<Value>| {
+            app.clone().oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri("/admin/settings")
+                    .header(header::AUTHORIZATION, "Bearer admin")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(payload.map_or_else(Body::empty, |value| Body::from(value.to_string())))
+                    .unwrap(),
+            )
+        };
+
+        let response = send(Method::GET, None).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let raw = body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let stored: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(stored["intercept_warmup_away_summary_enabled"], "false");
+
+        for invalid in ["", "yes", "1"] {
+            let response = send(
+                Method::PUT,
+                Some(json!({"intercept_warmup_away_summary_enabled": invalid})),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "invalid={invalid}");
+        }
+
+        for expected in ["true", "false"] {
+            let response = send(
+                Method::PUT,
+                Some(json!({"intercept_warmup_away_summary_enabled": expected})),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+
+            let response = send(Method::GET, None).await.unwrap();
+            let raw = body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            let stored: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(stored["intercept_warmup_away_summary_enabled"], expected);
+        }
     }
 
     #[tokio::test]
