@@ -1,5 +1,5 @@
 {
   "schema_version": 1,
-  "version": "v1.60.12",
-  "changes": "- AGY 常规与手动额度刷新改为单容器调用原厂 /usr/local/bin/agy-1.5.20 -p /usage --output-format json --print-timeout 25s 自然退出，直接解析 command.data.groups 共享额度，不再拉起 stream-json 后台 Language Server 回环 RPC + SIGKILL + models 二次容器（入库核验或模型目录缺失时保留完整 verify）。\n- 为 AGY 管理操作引入按账号持久化的非敏感设备骨架（installation_id、jetski_state.pbtxt、onboarding 等，零凭据/日志落盘并防符号链接逃逸），复用账号环境冻结的 fingerprint.hostname 并全链路透传 account_id，消除每次探测生成新安装 UUID 的指纹异常。\n- 取消对空闲 AGY 账号的 20 分钟无条件后台轮询，改为仅在存在真实推理消费记录（usage_records.started_at > last_observed）且达到 60～75 分钟确定性抖动窗口时才触发 ActiveUsageStale 低频刷新；数据库迁移合同保持 bench v6 / gateway v27（零库迁移）。"
+  "version": "v1.60.13",
+  "changes": "- 修复 agy-1.5.20 -p /usage --output-format json 对未启用共享桶输出 proto3/Go 零值时间戳（1970-01-01T00:00:00Z）触发网关每 5 分钟 ResetExpired 循环刷新及前端误显「已重置 · 待刷新」的问题：在 orchestrator（models.py）、gateway（AgyGroupWindowReading）与前端（AgyQuotaRow.vue）三层统一将 <= 1970-01-01T00:00:00Z 哨兵时间归一化为无重置时间，兼容已入库旧读数。\n- 在 AgyAuthManager.quota() 中识别 Google 返回的 Eligibility check failed 并映射为固定安全中文错误文案「AGY 账号需要完成 Google 资格验证」（严禁透出验证 URL/凭据）；数据库迁移合同保持 bench v6 / gateway v27（零库迁移）。"
 }
