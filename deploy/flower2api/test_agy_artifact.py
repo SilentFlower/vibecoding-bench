@@ -5133,6 +5133,787 @@ with tempfile.TemporaryDirectory() as tmp:
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
                        check=True)
 
+    def test_tui_hot_wait_auto_parks_before_mcp_timeout_and_preserves_short_ttl(self) -> None:
+        """核对热等满 150s 主动停放落盘、不可停放轮次直接收口，以及短 TOOL_WAIT_SECONDS 与进程早退不误停放。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        orchestrator = artifact.REPO / 'services/orchestrator'
+        program = r"""
+import json, os, sys, tempfile, time
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import patch
+from uuid import UUID
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import tui_supervisor
+
+assert tui_supervisor.MCP_HOT_WAIT_SECONDS == 150
+
+
+def run_hot_wait(*, messages_history=True, hot_wait=0.06, tool_wait=3600, expire_offset_sec=600,
+                 actor_dies_early=False, number=701):
+    with tempfile.TemporaryDirectory() as root_dir:
+        root = Path(root_dir)
+        owner = tui_supervisor.TuiSupervisor.__new__(tui_supervisor.TuiSupervisor)
+        owner.config = {'account_id': 27, 'environment_id': 'env-27', 'environment_generation': 1,
+                        'max_workers': 2, 'proxy_url': None}
+        owner.root = root
+        owner.sessions = root / 'sessions'
+        owner.sessions.mkdir()
+        owner.condition = tui_supervisor.threading.Condition()
+        owner.diagnostic_lock = tui_supervisor.threading.Lock()
+        owner.jobs = {}
+        owner.finished = tui_supervisor.deque(maxlen=16)
+        owner.receipts = tui_supervisor.OrderedDict()
+        owner.controls = {}
+        owner.attached = set()
+        owner.idle = tui_supervisor.OrderedDict()
+        owner.running = 0
+        owner.reaping = []
+        owner.closed = False
+        owner.revision = 'd' * 64
+        owner.relay = None
+        owner.refresh_snapshot = None
+        owner.credential_generation = 1
+        owner.credential_identity = b'y' * 32
+        owner.pool = SimpleNamespace(acquire=lambda: os.dup(0))
+        events = []
+        owner.emit = lambda kind, req_id=None, **fields: events.append({'type': kind, 'request_id': req_id, **fields})
+
+        req_id = str(UUID(int=number))
+        cancelled = Event()
+        tools = [{'name': 'Bash', 'description': '执行命令', 'inputSchema': {'type': 'object'}}]
+        call = {'id': 'call-1', 'name': 'Bash', 'args': {'command': 'sleep 200'}}
+        contents = [{'role': 'user', 'parts': [{'text': '运行耗时命令'}]}]
+        expires_at = int((time.time() + expire_offset_sec) * 1000)
+        value = {
+            'request_id': req_id, 'api_token_id': 3, 'account_id': 27,
+            'environment_id': 'env-27', 'environment_generation': 1,
+            'credential_snapshot': {'account_id': 27, 'credential_generation': 1,
+                                    'access_token': 'at-1', 'expires_at': expires_at,
+                                    'email': 'acct27@example.invalid'},
+            'model': 'gemini-3-flash', 'native_model': 'MODEL_GEMINI_3_FLASH',
+            'body': {'contents': contents},
+            'input_prefix': (1, tui_supervisor._history_key(contents)),
+            'generation_config': {}, 'tool_definitions': tools, 'current_images': [],
+            'prior_history': [], 'history_reminder': '', 'tui_projection': False,
+            'messages_history': messages_history, 'capture_enabled': False, 'policy_report': None,
+            'agent_system': '', 'agent_system_sha256': None, 'applied_reminder': None,
+            'effective_progress_prompt': None, 'effective_subagent_prompt': None,
+            'allow_empty_suggestion': False, 'history_prompt_key': False,
+            'prompt_sha256': 'f' * 64, 'plain_input_key': None,
+            'requested_safety_settings': [], 'auto_compact_override': '',
+        }
+        scope = f'{number:064x}'
+        owner.attached.add(scope)
+        owner.jobs[req_id] = tui_supervisor.TurnJob(3, cancelled, value, time.monotonic() + 30, scope, owner.revision,
+                                                    checkpoint_scope=scope)
+        created = []
+
+        class ToolActor:
+            compact = ''
+            def __init__(self, image, folder, *args, **kwargs):
+                self.home = Path(folder) / 'home'
+                self.home.mkdir(parents=True, exist_ok=True)
+                self.closed = False
+                self.tools = tools
+                self._alive_checks = 0
+                created.append(self)
+
+            def alive(self):
+                self._alive_checks += 1
+                if actor_dies_early and self._alive_checks >= 1:
+                    return False
+                return not self.closed
+
+            def close(self):
+                self.closed = True
+
+            def ask(self, prompt, until, cancel_event, *, before_write=None, diagnostic=None, **kwargs):
+                if before_write:
+                    before_write()
+                return {
+                    'session': '42f70455-8f39-485a-9ccc-e2ce30be7aa5',
+                    'worker_id': 'worker-1',
+                    'step': 2,
+                    'text': '',
+                    'usage': {},
+                    'calls': [call],
+                }
+
+        class ToolModule:
+            ATTEMPT_DIAGNOSTICS = True
+            TRACKS_SUBMISSION = True
+            AUTO_COMPACT = True
+            TEXT_PROJECTION = False
+            TOOL_PROJECTION = False
+            TOOL_TEXT_FOLLOWUP = True
+            Conversation = ToolActor
+
+        started = time.monotonic()
+        with (patch.object(tui_supervisor, 'MCP_HOT_WAIT_SECONDS', hot_wait),
+              patch.object(tui_supervisor, 'TOOL_WAIT_SECONDS', tool_wait)):
+            owner._execute(value, '运行耗时命令', time.monotonic() + 30, scope, cancelled,
+                           (None, 'builtin', owner.revision, ToolModule(), None))
+        elapsed = time.monotonic() - started
+        state_file = owner.sessions / scope / 'session.json'
+        state = json.loads(state_file.read_text()) if state_file.is_file() else None
+        return state, events, created[0], elapsed, expires_at
+
+
+# 1. 正向：可停放轮次到达 MCP_HOT_WAIT_SECONDS 上限时主动停放，安全关闭热进程并落盘 parked_tool，TTL 保持原 1 小时/快照口径。
+state, events, actor, elapsed, expires_at = run_hot_wait(messages_history=True, hot_wait=0.06, tool_wait=3600, number=701)
+assert actor.closed is True
+assert elapsed < 1.5, elapsed
+pending = next(item['event'] for item in events if item['type'] == 'native_event' and item['event'].get('native_tool_pending'))
+assert pending['tool_wait_expires_at_ms'] == expires_at
+assert state is not None and state['phase'] == 'empty' and 'parked_tool' in state
+assert state['parked_tool']['calls'] == [{'id': 'call-1', 'name': 'Bash', 'args': {'command': 'sleep 200'}}]
+assert state['parked_tool']['expires_at_ms'] == expires_at
+finalized = next(item for item in events if item['type'] == 'job_finalized')
+assert finalized['status'] == 'completed' and finalized['history_closed']['request_id'] == str(UUID(int=701))
+
+# 2. 反向：不可停放轮次（messages_history=False）到热等上限后直接按 tool_completion_failed 收口并关闭热进程，不落盘 parked_tool。
+state2, events2, actor2, elapsed2, _ = run_hot_wait(messages_history=False, hot_wait=0.06, tool_wait=3600, number=702)
+assert actor2.closed is True
+assert elapsed2 < 1.5, elapsed2
+assert state2 is None or 'parked_tool' not in state2
+assert any(item['type'] == 'native_event' and item['event'].get('code') == 'tool_completion_failed' for item in events2)
+assert next(item for item in events2 if item['type'] == 'job_finalized')['status'] == 'error'
+
+# 3. 兼容：TOOL_WAIT_SECONDS 低于 MCP_HOT_WAIT_SECONDS（既有超时单测场景）时原工具轮自身到期，不误触发主动停放。
+state3, events3, actor3, elapsed3, _ = run_hot_wait(messages_history=True, hot_wait=150, tool_wait=0.06, number=703)
+assert actor3.closed is True
+assert elapsed3 < 1.5, elapsed3
+assert state3 is None or 'parked_tool' not in state3
+assert any(item['type'] == 'native_event' and item['event'].get('code') == 'tool_completion_failed' for item in events3)
+
+# 4. 反向：热进程在未到 hot_until 前异常退出时立即退出循环且不得误触发主动停放。
+state4, events4, actor4, elapsed4, _ = run_hot_wait(messages_history=True, hot_wait=2.0, tool_wait=3600,
+                                                    actor_dies_early=True, number=704)
+assert actor4.closed is True
+assert elapsed4 < 1.0, elapsed4
+assert state4 is None or 'parked_tool' not in state4
+assert any(item['type'] == 'native_event' and item['event'].get('code') == 'tool_completion_failed' for item in events4)
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
+                       check=True)
+
+    def test_tui_deliver_aborts_on_expired_native_tool_turn(self) -> None:
+        """核对 CallerTools._bind 记录步号、native_turn_expired 只读判定及 Conversation._deliver 投递前中止防线。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        orchestrator = artifact.REPO / 'services/orchestrator'
+        program = r"""
+from contextlib import closing
+import json
+from pathlib import Path
+import sqlite3
+import sys
+from tempfile import TemporaryDirectory
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import Mock
+from uuid import uuid4
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive
+from agy_runtime.contract import InputError
+from agy_runtime.tui_caller_stdio import publish
+from agy_runtime.tui_caller_tools import CallerTools, MCP_PREFIX
+
+definitions = [
+    {'name': 'Read', 'description': '读文件', 'inputSchema': {'type': 'object', 'properties': {'file_path': {'type': 'string'}}}},
+]
+
+
+def field(tag, value):
+    size = len(value)
+    length = bytearray()
+    while size >= 128:
+        length.append(size & 127 | 128)
+        size >>= 7
+    return tag + length + bytes([size]) + value
+
+
+def raw_call(identity, name, arguments):
+    return (field(b'\x0a', identity.encode()) + field(b'\x12', name.encode())
+            + field(b'\x1a', json.dumps(arguments, ensure_ascii=False).encode()))
+
+
+def setup_bound_caller(root, *, step_status=8):
+    home = root / 'home'
+    home.mkdir(parents=True, exist_ok=True)
+    caller = CallerTools(root, definitions)
+    session, trajectory = str(uuid4()), str(uuid4())
+    database = home / '.gemini/antigravity-cli/conversations' / (session + '.db')
+    database.parent.mkdir(parents=True)
+    read_full = MCP_PREFIX + 'Read'
+    planned = raw_call('c-1', read_full, {'file_path': '/a'})
+    with closing(sqlite3.connect(database)) as db:
+        db.executescript('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_format INTEGER, '
+                         'status INTEGER, metadata BLOB, step_payload BLOB); '
+                         'CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT);')
+        db.execute('INSERT INTO trajectory_meta VALUES (?, ?)', (session, trajectory))
+        db.execute('INSERT INTO steps VALUES (0, 15, 0, 3, NULL, ?)',
+                   (field(b'\xa2\x01', field(b'\x3a', planned)),))
+        db.execute('INSERT INTO steps VALUES (2, 132, 0, ?, ?, NULL)', (step_status, field(b'\x22', planned)))
+        db.commit()
+    call_path = caller.folder / 'call-one'
+    publish(call_path, {
+        'name': 'Read',
+        'arguments': {'file_path': '/a'},
+        '_meta': {'antigravity.google/conversation_id': session,
+                  'antigravity.google/root_conversation_id': session,
+                  'progressToken': f'{trajectory}:2'},
+    })
+    observed = caller.observe(home, {'session': session, 'step': 0,
+                                     'native_calls': [{'name': read_full, 'args': {'file_path': '/a'}}]})
+    assert observed == [{'id': 'c-1', 'name': 'Read', 'args': {'file_path': '/a'}}]
+    assert caller.batch['step_indices'] == {0: 2}
+    return home, database, session, caller, call_path
+
+
+with TemporaryDirectory() as tmp:
+    # 1. native_turn_expired 正反校验：运行中为 False、锁忙静默 False、步终结(3/4/7)/后续 step_type=15/转录后续 PLANNER_RESPONSE 为 True。
+    home, database, session, caller, call_path = setup_bound_caller(Path(tmp) / 'case1', step_status=8)
+    try:
+        assert caller.native_turn_expired(home, None, 0) is False
+        assert caller.native_turn_expired(home, session, None) is False
+        assert caller.native_turn_expired(home, 'not-a-uuid', 0) is False
+        assert caller.native_turn_expired(home, session, 0) is False
+
+        with closing(sqlite3.connect(database)) as writer:
+            writer.execute('BEGIN EXCLUSIVE')
+            try:
+                assert caller.native_turn_expired(home, session, 0) is False
+            finally:
+                writer.rollback()
+
+        for terminal_status in (3, 4, 7):
+            with closing(sqlite3.connect(database)) as db:
+                db.execute('UPDATE steps SET status=? WHERE idx=2', (terminal_status,))
+                db.commit()
+            assert caller.native_turn_expired(home, session, 0) is True
+
+        # 已写入回复（进入 handled）的调用步变 DONE 不应误报过期。
+        caller.handled.add(call_path)
+        assert caller.native_turn_expired(home, session, 0) is False
+        caller.handled.remove(call_path)
+
+        with closing(sqlite3.connect(database)) as db:
+            db.execute('UPDATE steps SET status=8 WHERE idx=2')
+            db.execute('INSERT INTO steps VALUES (3, 15, 0, 8, NULL, NULL)')
+            db.commit()
+        assert caller.native_turn_expired(home, session, 0) is True
+
+        with closing(sqlite3.connect(database)) as db:
+            db.execute('DELETE FROM steps WHERE idx=3')
+            db.commit()
+        transcript = home / interactive.TRANSCRIPT / session / '.system_generated/logs/transcript_full.jsonl'
+        transcript.parent.mkdir(parents=True)
+        # 不完整行（无换行尾）不误判；完整后续 PLANNER_RESPONSE 行触发 True。
+        transcript.write_text(json.dumps({'step_index': 3, 'type': 'PLANNER_RESPONSE'}), encoding='utf-8')
+        assert caller.native_turn_expired(home, session, 0) is False
+        transcript.write_text(json.dumps({'step_index': 3, 'type': 'PLANNER_RESPONSE'}) + '\n', encoding='utf-8')
+        assert caller.native_turn_expired(home, session, 0) is True
+    finally:
+        caller.close()
+
+    # 2. Conversation._deliver 进入循环前发现已超时：不写 reply-*、不调 on_delivered，抛 native_tool_wait_expired。
+    home2, database2, session2, caller2, _ = setup_bound_caller(Path(tmp) / 'case2', step_status=7)
+    try:
+        actor = interactive.Conversation.__new__(interactive.Conversation)
+        actor.home, actor.resume, actor.after_planner = home2, session2, 0
+        actor.page_reader, actor.planned_calls, actor.caller = None, None, caller2
+        advance = Mock()
+        actor.terminal = SimpleNamespace(advance=advance)
+        on_delivered = Mock()
+        try:
+            actor._deliver([{'id': 'c-1', 'name': 'Read', 'response': {'content': 'ok'}}], None, Event(), on_delivered)
+        except InputError as error:
+            assert str(error) == 'agy_tui_native_tool_mismatch'
+            assert error.diagnostic_code == 'native_tool_wait_expired'
+            diag = interactive.AttemptDiagnostics()
+            diag.failure(error)
+            assert diag.facts['error_code'] == 'native_tool_wait_expired'
+        else:
+            raise AssertionError('已超时原生步未被投递前防线拦截')
+        assert list(caller2.folder.glob('reply-*')) == []
+        on_delivered.assert_not_called()
+        advance.assert_not_called()
+    finally:
+        caller2.close()
+
+    # 3. Conversation._deliver 循环中（advance 期间）原厂步超时：在 caller.deliver() 写 reply-* 前中止。
+    home3, database3, session3, caller3, _ = setup_bound_caller(Path(tmp) / 'case3', step_status=8)
+    try:
+        actor = interactive.Conversation.__new__(interactive.Conversation)
+        actor.home, actor.resume, actor.after_planner = home3, session3, 0
+        actor.page_reader, actor.planned_calls, actor.caller = None, None, caller3
+
+        def expire_during_advance(*_args):
+            with closing(sqlite3.connect(database3)) as db:
+                db.execute('UPDATE steps SET status=7 WHERE idx=2')
+                db.commit()
+
+        actor.terminal = SimpleNamespace(advance=expire_during_advance)
+        on_delivered = Mock()
+        try:
+            actor._deliver([{'id': 'c-1', 'name': 'Read', 'response': {'content': 'ok'}}], None, Event(), on_delivered)
+        except InputError as error:
+            assert str(error) == 'agy_tui_native_tool_mismatch'
+            assert error.diagnostic_code == 'native_tool_wait_expired'
+        else:
+            raise AssertionError('循环内过期的原生步未被拦截')
+        assert list(caller3.folder.glob('reply-*')) == []
+        on_delivered.assert_not_called()
+    finally:
+        caller3.close()
+
+    # 4. 正常交付竞态保护：全部 reply-* 已写出、仅等 sent-* 时原厂立即落库新 PLANNER_RESPONSE 不得误杀。
+    home4, database4, session4, caller4, _ = setup_bound_caller(Path(tmp) / 'case4', step_status=8)
+    try:
+        actor = interactive.Conversation.__new__(interactive.Conversation)
+        actor.home, actor.resume, actor.after_planner = home4, session4, 0
+        actor.page_reader, actor.planned_calls, actor.caller = None, None, caller4
+        ticks = [0]
+
+        def simulate_stdio_flush(*_args):
+            ticks[0] += 1
+            if ticks[0] == 2:
+                with closing(sqlite3.connect(database4)) as db:
+                    db.execute('UPDATE steps SET status=3 WHERE idx=2')
+                    db.execute('INSERT INTO steps VALUES (3, 15, 0, 8, NULL, NULL)')
+                    db.commit()
+                publish(caller4.folder / 'sent-one', True)
+
+        actor.terminal = SimpleNamespace(advance=simulate_stdio_flush)
+        on_delivered = Mock()
+        actor._deliver([{'id': 'c-1', 'name': 'Read', 'response': {'content': 'ok'}}], None, Event(), on_delivered)
+        assert (caller4.folder / 'reply-one').is_file()
+        on_delivered.assert_called_once()
+        assert caller4.batch is None
+    finally:
+        caller4.close()
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
+                       check=True)
+
+    def test_tui_caller_tools_observe_fails_fast_on_invalid_or_locally_rejected_calls(self) -> None:
+        """核对 CallerTools.observe() 在无 call-* 时对未声明工具、非法参数及本地 INVALID/ERROR 拒调立即速失败。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        orchestrator = artifact.REPO / 'services/orchestrator'
+        program = r"""
+from contextlib import closing
+import json
+from pathlib import Path
+import sqlite3
+import sys
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive
+from agy_runtime.contract import InputError
+from agy_runtime.tui_caller_tools import CallerTools, MCP_PREFIX
+
+definitions = [
+    {'name': 'Read', 'description': '读文件', 'inputSchema': {'type': 'object', 'properties': {'file_path': {'type': 'string'}}}},
+]
+
+
+def field(tag, value):
+    size = len(value)
+    length = bytearray()
+    while size >= 128:
+        length.append(size & 127 | 128)
+        size >>= 7
+    return tag + length + bytes([size]) + value
+
+
+def raw_call(identity, name, arguments):
+    return (field(b'\x0a', identity.encode()) + field(b'\x12', name.encode())
+            + field(b'\x1a', json.dumps(arguments, ensure_ascii=False).encode()))
+
+
+with TemporaryDirectory() as tmp:
+    home = Path(tmp) / 'home'
+    home.mkdir()
+    caller = CallerTools(Path(tmp), definitions)
+    try:
+        session = str(uuid4())
+        read_full = MCP_PREFIX + 'Read'
+
+        # 1. 无 call-* 文件时，未声明工具、非法参数结构、非 dict 条目均应立刻抛 agy_tui_native_tool_mismatch。
+        for bad_calls, expected_code in (
+            ([{'name': 'run_command', 'args': {'command': 'ls'}}], 'native_tool_declaration'),
+            ([{'name': MCP_PREFIX + 'Unknown', 'args': {}}], 'native_tool_declaration'),
+            ([{'name': read_full, 'args': 'not-a-dict'}], 'native_tool_arguments'),
+            (['not-a-dict'], 'native_tool_plan'),
+        ):
+            try:
+                caller.observe(home, {'session': session, 'step': 0, 'native_calls': bad_calls})
+            except InputError as error:
+                assert str(error) == 'agy_tui_native_tool_mismatch', str(error)
+                assert error.diagnostic_code == expected_code, (error.diagnostic_code, expected_code)
+            else:
+                raise AssertionError(f'非法工具计划未在无 call-* 时速失败：{expected_code}')
+
+        database = home / '.gemini/antigravity-cli/conversations' / (session + '.db')
+        database.parent.mkdir(parents=True)
+        planned_internal = raw_call('int-1', 'manage_task', {'status': 'running'})
+        planned_external = raw_call('ext-1', read_full, {'file_path': '/x'})
+        answer = {
+            'session': session,
+            'step': 0,
+            'native_calls': [
+                {'name': 'manage_task', 'args': {'status': 'running'}},
+                {'name': read_full, 'args': {'file_path': '/x'}},
+            ],
+        }
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_format INTEGER, '
+                             'status INTEGER, metadata BLOB, step_payload BLOB); '
+                             'CREATE TABLE trajectory_meta (cascade_id TEXT);')
+            db.execute('INSERT INTO trajectory_meta VALUES (?)', (session,))
+            db.execute('INSERT INTO steps VALUES (0, 15, 0, 3, NULL, ?)',
+                       (field(b'\xa2\x01', field(b'\x3a', planned_internal) + field(b'\x3a', planned_external)),))
+            # 2. 负例：仅内置工具在本地报错(status=7)而外部工具尚未派发，不得误判为外部拒调。
+            db.execute('INSERT INTO steps VALUES (1, 132, 0, 7, ?, NULL)', (field(b'\x22', planned_internal),))
+            # 3. 负例：外部工具处于运行中(status=8)且尚无 call-*，返回 None 继续等待。
+            db.execute('INSERT INTO steps VALUES (2, 132, 0, 8, ?, NULL)', (field(b'\x22', planned_external),))
+            db.commit()
+        assert caller.observe(home, answer) is None
+
+        # 4. 正例：外部计划调用被原厂本地置为 status=4(INVALID) 或 status=7(ERROR) 且无 call-*，立刻速失败。
+        for rejected_status in (4, 7):
+            with closing(sqlite3.connect(database)) as db:
+                db.execute('UPDATE steps SET status=? WHERE idx=2', (rejected_status,))
+                db.commit()
+            try:
+                caller.observe(home, answer)
+            except InputError as error:
+                assert str(error) == 'agy_tui_native_tool_mismatch'
+                assert error.diagnostic_code == 'native_tool_rejected_locally'
+                diag = interactive.AttemptDiagnostics()
+                diag.failure(error)
+                assert diag.facts['error_code'] == 'native_tool_rejected_locally'
+            else:
+                raise AssertionError(f'本地拒调 status={rejected_status} 未触发速失败')
+
+        # 5. 负例：库被写锁独占时静默返回 None 不崩溃。
+        with closing(sqlite3.connect(database)) as writer:
+            writer.execute('BEGIN EXCLUSIVE')
+            try:
+                assert caller.observe(home, answer) is None
+            finally:
+                writer.rollback()
+    finally:
+        caller.close()
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
+                       check=True)
+
+    def test_tui_normal_turn_empty_model_output_retry_and_grace(self) -> None:
+        """核对普通轮次兼容原厂 1.5.20 EMPTY_MODEL_OUTPUT_ERROR 自动重试及 _wait 有界宽限收口。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        orchestrator = artifact.REPO / 'services/orchestrator'
+        program = r"""
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import time
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive
+from agy_runtime.contract import InputError
+
+assert interactive.EMPTY_OUTPUT_RETRY_GRACE_SECONDS == 2.0
+
+prompt, model = '普通问答', 'gemini-4-neon'
+session = '42f70455-8f39-485a-9ccc-e2ce30be7aa5'
+user_row = {'step_index': 1, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+            'content': f'<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n'}
+empty_planner = {'step_index': 2, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+                 'model': model, 'input_tokens': 30, 'cache_read_tokens': 10, 'output_tokens': 0}
+empty_error = {'step_index': 3, 'type': 'ERROR_MESSAGE', 'source': 'SYSTEM', 'status': 'DONE',
+               'error': interactive.EMPTY_MODEL_OUTPUT_ERROR}
+retry_text = {'step_index': 4, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+              'model': model, 'content': '重试后的正文', 'input_tokens': 35, 'cache_read_tokens': 15, 'output_tokens': 8}
+retry_tool = {'step_index': 4, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+              'model': model, 'content': '', 'tool_calls': [{'name': 'mcp_flowercaller_Read', 'args': {'file_path': '/a'}}],
+              'input_tokens': 20, 'cache_read_tokens': 5, 'output_tokens': 4}
+
+with TemporaryDirectory() as tmp:
+    home = Path(tmp)
+    archive = home / interactive.TRANSCRIPT / session / '.system_generated/logs/transcript_full.jsonl'
+    archive.parent.mkdir(parents=True)
+
+    def write_rows(*rows):
+        archive.write_text(''.join(json.dumps(row) + '\n' for row in (user_row, *rows)), encoding='utf-8')
+
+    def read(*rows, allow=False):
+        write_rows(*rows)
+        return interactive._answer(home, session, 0, prompt, model, allow_empty_suggestion=allow)
+
+    # 1. 正向：普通轮次遇到空 PLANNER_RESPONSE + 紧邻 EMPTY_MODEL_OUTPUT_ERROR 正在重试时返回 None，不报错。
+    owner, ans, projectable, ustep, _ = read(empty_planner, empty_error)
+    assert owner == session and ans is None and projectable is False and ustep == 1
+
+    # 2. 正向：原厂后续重试产出正文（含连续两次空输出重试）时正常收口并累计各步用量。
+    _, ans_once, projectable_once, _, _ = read(empty_planner, empty_error, retry_text)
+    assert ans_once['text'] == '重试后的正文' and ans_once['step'] == 4 and projectable_once is False
+    assert ans_once['usage'] == {'promptTokenCount': 90, 'cachedContentTokenCount': 25}
+    assert ans_once['output_tokens'] == 8
+
+    _, ans_twice, _, _, _ = read(
+        empty_planner, empty_error,
+        {**empty_planner, 'step_index': 4},
+        {**empty_error, 'step_index': 5},
+        {**retry_text, 'step_index': 6},
+    )
+    assert ans_twice['text'] == '重试后的正文' and ans_twice['step'] == 6
+    assert ans_twice['usage'] == {'promptTokenCount': 130, 'cachedContentTokenCount': 35}
+
+    # 3. 正向：原厂后续重试产出工具调用时正常保留 native_calls 与累计用量。
+    _, ans_tool, _, _, _ = read(empty_planner, empty_error, retry_tool)
+    assert ans_tool['native_calls'] == retry_tool['tool_calls']
+    assert ans_tool['usage'] == {'promptTokenCount': 65, 'cachedContentTokenCount': 15}
+
+    # 4. 负向：普通轮次仅停在空模型步（文件尾）或紧随非 EMPTY_MODEL_OUTPUT_ERROR 业务行时抛出 unverified_empty_output；
+    #    紧随其它 ERROR_MESSAGE（或非紧邻/非 SYSTEM）时抛出 agy_tui_native_error。
+    for bad_seq, expected_err, expected_diag in (
+        ((empty_planner,), 'agy_tui_unverified_answer', 'unverified_empty_output'),
+        ((empty_planner, {**retry_text, 'step_index': 3}), 'agy_tui_unverified_answer', 'unverified_empty_output'),
+        ((empty_planner, {**empty_error, 'error': 'other-failure'}), 'agy_tui_native_error', None),
+        ((empty_planner, {**empty_error, 'step_index': 4}), 'agy_tui_native_error', None),
+        ((empty_planner, {**empty_error, 'source': 'MODEL'}), 'agy_tui_native_error', None),
+    ):
+        try:
+            read(*bad_seq)
+        except InputError as error:
+            assert str(error) == expected_err, (bad_seq, str(error), expected_err)
+            assert error.diagnostic_code == expected_diag, (bad_seq, error.diagnostic_code, expected_diag)
+        else:
+            raise AssertionError(f'非法空输出序列未被拦截：{bad_seq}')
+
+    # 5. Conversation._wait 有界宽限：宽限期内刷出 EMPTY_MODEL_OUTPUT_ERROR 与后续重试正文则恢复成功。
+    def make_actor(advance_fn):
+        actor = interactive.Conversation.__new__(interactive.Conversation)
+        actor.home, actor.resume, actor.cursor = home, session, 0
+        actor.prompt, actor.model, actor.worker_id = prompt, model, 'worker-1'
+        actor.after_planner, actor.page_reader, actor.input_image_count = None, None, 0
+        actor.caller = None
+        actor.terminal = SimpleNamespace(pending=False, prompt_submit_at=None, has_error_card=False,
+                                         advance=advance_fn)
+        return actor
+
+    polls = [0]
+    def advance_recover(*_args):
+        polls[0] += 1
+        if polls[0] == 1:
+            write_rows(empty_planner)
+        elif polls[0] == 2:
+            write_rows(empty_planner, empty_error)
+        elif polls[0] == 3:
+            write_rows(empty_planner, empty_error, retry_text)
+
+    actor = make_actor(advance_recover)
+    done = actor._wait(time.monotonic() + 5, None, None, None)
+    assert done['text'] == '重试后的正文' and done['step'] == 4 and polls[0] == 3
+
+    # 6. Conversation._wait 宽限超时：迟迟未刷出 EMPTY_MODEL_OUTPUT_ERROR 时，宽限截止后重抛 unverified_empty_output。
+    write_rows(empty_planner)
+    timeout_polls = [0]
+    def advance_stall(*_args):
+        timeout_polls[0] += 1
+        time.sleep(0.02)
+
+    actor2 = make_actor(advance_stall)
+    with patch.object(interactive, 'EMPTY_OUTPUT_RETRY_GRACE_SECONDS', 0.05):
+        started = time.monotonic()
+        try:
+            actor2._wait(time.monotonic() + 5, None, None, None)
+        except InputError as error:
+            assert str(error) == 'agy_tui_unverified_answer'
+            assert error.diagnostic_code == 'unverified_empty_output'
+        else:
+            raise AssertionError('宽限超时后未重抛 unverified_empty_output')
+        assert 0.04 <= time.monotonic() - started < 1.0 and timeout_polls[0] >= 2
+
+    # 7. Conversation._wait 非空输出类 unverified 错误（如模型不符）不得进入宽限等待，应首轮立即抛出。
+    write_rows({**retry_text, 'model': 'wrong-model'})
+    fast_polls = [0]
+    def advance_fast(*_args):
+        fast_polls[0] += 1
+
+    actor3 = make_actor(advance_fast)
+    try:
+        actor3._wait(time.monotonic() + 5, None, None, None)
+    except InputError as error:
+        assert str(error) == 'agy_tui_unverified_answer'
+        assert error.diagnostic_code == 'unverified_planner_model'
+    else:
+        raise AssertionError('模型不符未立即抛出')
+    assert fast_polls[0] == 1
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
+                       check=True)
+
+    def test_tui_internal_tool_arg_alignment_and_unverified_diagnostic_codes(self) -> None:
+        """核对内置工具 1.5s 读库超时与 toolSummary/默认参数对齐，以及 7 项 unverified_* 诊断子码贯通。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        orchestrator = artifact.REPO / 'services/orchestrator'
+        program = r"""
+from contextlib import closing
+import json
+from pathlib import Path
+import sqlite3
+import sys
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from uuid import uuid4
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive, tui_caller_tools
+from agy_runtime.contract import InputError
+
+assert tui_caller_tools.INTERNAL_TOOL_DB_TIMEOUT == 1.5
+
+
+def field(tag, value):
+    size = len(value)
+    length = bytearray()
+    while size >= 128:
+        length.append(size & 127 | 128)
+        size >>= 7
+    return tag + length + bytes([size]) + value
+
+
+def raw_call(identity, name, arguments):
+    return (field(b'\x0a', identity.encode()) + field(b'\x12', name.encode())
+            + field(b'\x1a', json.dumps(arguments, ensure_ascii=False).encode()))
+
+
+with TemporaryDirectory() as tmp:
+    home = Path(tmp)
+    session = str(uuid4())
+    database = home / '.gemini/antigravity-cli/conversations' / (session + '.db')
+    database.parent.mkdir(parents=True)
+
+    def write_db(planned_call, executed_call=None):
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript('DROP TABLE IF EXISTS steps; DROP TABLE IF EXISTS trajectory_meta; '
+                             'CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, '
+                             'step_format INTEGER, metadata BLOB, step_payload BLOB); '
+                             'CREATE TABLE trajectory_meta (cascade_id TEXT);')
+            db.execute('INSERT INTO trajectory_meta VALUES (?)', (session,))
+            db.execute('INSERT INTO steps VALUES (2, 15, 3, 0, NULL, ?)',
+                       (field(b'\xa2\x01', field(b'\x3a', planned_call)),))
+            if executed_call is not None:
+                db.execute('INSERT INTO steps VALUES (3, 132, 3, 0, ?, NULL)', (field(b'\x22', executed_call),))
+            db.commit()
+
+    # 1. 内置工具参数对齐正向：剥离 toolSummary 并允许单侧补齐默认字段。
+    write_db(
+        raw_call('int-1', 'manage_task', {'status': 'done'}),
+        raw_call('int-1', 'manage_task', {'status': 'done', 'mode': 'default', 'toolSummary': '执行摘要'}),
+    )
+    assert tui_caller_tools.internal_tools_completed(
+        home, session, 2, 4, [{'name': 'manage_task', 'args': {'status': 'done', 'toolSummary': '转录摘要'}}]
+    ) is True
+
+    # 2. 内置工具参数对齐负向：字段值冲突、互相缺失业务键、工具名不一致、调用 ID 不一致均严格拒绝。
+    with patch.object(tui_caller_tools, 'INTERNAL_TOOL_DB_TIMEOUT', 0.02):
+        # 字段值冲突
+        write_db(
+            raw_call('int-1', 'manage_task', {'status': 'done'}),
+            raw_call('int-1', 'manage_task', {'status': 'failed'}),
+        )
+        assert tui_caller_tools.internal_tools_completed(
+            home, session, 2, 4, [{'name': 'manage_task', 'args': {'status': 'done'}}]
+        ) is False
+
+        # 转录与执行互相缺失不同业务键
+        write_db(
+            raw_call('int-1', 'manage_task', {'status': 'done'}),
+            raw_call('int-1', 'manage_task', {'status': 'done', 'extra_exec': 1}),
+        )
+        assert tui_caller_tools.internal_tools_completed(
+            home, session, 2, 4, [{'name': 'manage_task', 'args': {'status': 'done', 'extra_transcript': 2}}]
+        ) is False
+
+        # 工具名不一致
+        write_db(
+            raw_call('int-1', 'manage_task', {'status': 'done'}),
+            raw_call('int-1', 'list_resources', {'status': 'done'}),
+        )
+        assert tui_caller_tools.internal_tools_completed(
+            home, session, 2, 4, [{'name': 'manage_task', 'args': {'status': 'done'}}]
+        ) is False
+
+        # 调用 ID 不一致
+        write_db(
+            raw_call('int-1', 'manage_task', {'status': 'done'}),
+            raw_call('int-other', 'manage_task', {'status': 'done'}),
+        )
+        assert tui_caller_tools.internal_tools_completed(
+            home, session, 2, 4, [{'name': 'manage_task', 'args': {'status': 'done'}}]
+        ) is False
+
+    # 3. 核对全部 7 项 unverified_* 诊断子码及 AttemptDiagnostics.failure() 贯通。
+    prompt, model = '核对诊断', 'gemini-4-neon'
+    archive = home / interactive.TRANSCRIPT / session / '.system_generated/logs/transcript_full.jsonl'
+    archive.parent.mkdir(parents=True)
+    user = {'step_index': 1, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+            'content': f'<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n'}
+    ok_planner = {'step_index': 2, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+                  'model': model, 'content': '正常回复', 'input_tokens': 10, 'cache_read_tokens': 0, 'output_tokens': 2}
+
+    def expect_unverified(rows, expected_code, *, image_count=None):
+        archive.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+        try:
+            interactive._answer(home, session, 0, prompt, model, image_count=image_count, allow_empty_suggestion=False)
+        except InputError as error:
+            assert str(error) == 'agy_tui_unverified_answer', str(error)
+            assert error.diagnostic_code == expected_code, (error.diagnostic_code, expected_code)
+            diag = interactive.AttemptDiagnostics()
+            diag.failure(error)
+            assert diag.facts['error_code'] == expected_code, (diag.facts, expected_code)
+        else:
+            raise AssertionError(f'未触发预期异常：{expected_code}')
+
+    # (1) unverified_user_media
+    expect_unverified([user], 'unverified_user_media', image_count=1)
+    # (2) unverified_duplicate_planner
+    expect_unverified([user, ok_planner, {**ok_planner, 'step_index': 3}], 'unverified_duplicate_planner')
+    # (3) unverified_planner_source
+    expect_unverified([user, {**ok_planner, 'source': 'SYSTEM'}], 'unverified_planner_source')
+    # (4) unverified_planner_model
+    expect_unverified([user, {**ok_planner, 'model': 'other-model'}], 'unverified_planner_model')
+    # (5) unverified_internal_tool
+    write_db(raw_call('int-1', 'manage_task', {'status': 'done'}), executed_call=None)
+    internal_planner = {**ok_planner, 'content': None, 'tool_calls': [{'name': 'manage_task', 'args': {'status': 'done'}}]}
+    with patch.object(tui_caller_tools, 'INTERNAL_TOOL_DB_TIMEOUT', 0.02):
+        expect_unverified([user, internal_planner, {**ok_planner, 'step_index': 4}], 'unverified_internal_tool')
+    # (6) unverified_empty_output
+    expect_unverified([user, {**ok_planner, 'content': ''}], 'unverified_empty_output')
+    # (7) unverified_planner_shape (含 tool_calls 非 list 与 content 非 str 两种形态)
+    expect_unverified([user, {**ok_planner, 'tool_calls': 'invalid'}], 'unverified_planner_shape')
+    expect_unverified([user, {**ok_planner, 'content': 123}], 'unverified_planner_shape')
+
+    # 无子码的裸 agy_tui_unverified_answer 仍回退至 cli_protocol_error。
+    fallback = interactive.AttemptDiagnostics()
+    fallback.failure(InputError('agy_tui_unverified_answer'))
+    assert fallback.facts['error_code'] == 'cli_protocol_error'
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
+                       check=True)
+
     def test_registration_rebuild_matches_frozen_release(self) -> None:
         """禁用站点依赖后实际编译并登记两个候选，核对归档和收据。@return 无。"""
         with tempfile.TemporaryDirectory() as temporary:

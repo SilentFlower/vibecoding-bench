@@ -68,6 +68,8 @@ LIVE_ERROR_POLL_SECONDS = .5
 EXECUTOR_SETTLE_SECONDS = 3
 # 宽限到期时终端仍显示生成中的取消提示，最多再等这段时间。
 EXECUTOR_BUSY_SECONDS = 30
+# 普通轮次读到空 PLANNER_RESPONSE 后，等待原厂刷出紧邻 EMPTY_MODEL_OUTPUT_ERROR 重试标记的有界宽限。
+EMPTY_OUTPUT_RETRY_GRACE_SECONDS = 2.0
 LOG_READ_BYTES = 1024 * 1024
 LOG_LINE_BYTES = 65536
 CLI_ERROR_LOG_MAX_BYTES = 8192
@@ -697,7 +699,7 @@ class AttemptDiagnostics:
                     self.facts.update(found[1])
                     _apply_cli_log_details(self.facts, full, extras, fallback_cursor=cursor)
                     return
-        if isinstance(error, InputError) and str(error) == 'agy_tui_native_tool_mismatch':
+        if isinstance(error, InputError) and str(error) in ('agy_tui_native_tool_mismatch', 'agy_tui_unverified_answer'):
             self.facts['error_code'] = error.diagnostic_code or 'cli_protocol_error'
             _apply_cli_log_details(self.facts, primary, extras, fallback_cursor=cursor)
             return
@@ -706,7 +708,6 @@ class AttemptDiagnostics:
             'agy_tui_native_error': 'cli_execution_error',
             'agy_tui_stream_mismatch': 'cli_protocol_error',
             'agy_tui_turn_ownership_changed': 'cli_protocol_error',
-            'agy_tui_unverified_answer': 'cli_protocol_error',
         }.get(str(error)) if isinstance(error, InputError) else None
         if code:
             self.facts['error_code'] = code
@@ -1296,6 +1297,7 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
         projectable = True
         answer = None
         empty_suggestion = None
+        pending_empty_step = None
         failed_step = None
         progress = _ToolProgress()
         cancelled_step = None
@@ -1324,6 +1326,17 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                         # 当前网格片段也出现在旧回复里，等可归属的新内容或原生完成档案。
                         projectable = False
                     continue
+                if pending_empty_step is not None:
+                    if (kind == 'ERROR_MESSAGE' and step == pending_empty_step + 1
+                            and row.get('source') == 'SYSTEM' and row.get('status') == 'DONE'
+                            and row.get('error') == EMPTY_MODEL_OUTPUT_ERROR):
+                        # 1.5.20 普通轮次空输出后由原厂追加 EMPTY_MODEL_OUTPUT_ERROR 自动重试，清除暂存继续接收后续模型步。
+                        pending_empty_step = None
+                        projectable = False
+                        continue
+                    if kind == 'ERROR_MESSAGE':
+                        raise InputError('agy_tui_native_error')
+                    raise InputError('agy_tui_unverified_answer', diagnostic_code='unverified_empty_output')
                 if kind == 'USER_INPUT':
                     if user_step is not None:
                         raise InputError('agy_tui_turn_ownership_changed')
@@ -1334,7 +1347,7 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                         if (not isinstance(media, list) or len(media) != image_count
                                 or any(not isinstance(item, dict) or not str(item.get('mime_type', '')).startswith('image/')
                                        for item in media)):
-                            raise InputError('agy_tui_unverified_answer')
+                            raise InputError('agy_tui_unverified_answer', diagnostic_code='unverified_user_media')
                     if diagnostic is not None and user_step is not None and after_planner is None:
                         diagnostic.observe('cli_input_ms')
                 elif user_step is not None and after_planner is not None and step <= after_planner:
@@ -1361,10 +1374,14 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                     # 已归属的失败模型步骤之后可有原厂重试提示。先等待该轮的后续步骤。
                     projectable = False
                 elif user_step is not None and kind == 'PLANNER_RESPONSE' and row['status'] in ('ERROR', 'DONE'):
-                    if answer is not None or row['source'] != 'MODEL' or row.get('model') != model:
-                        raise InputError('agy_tui_unverified_answer')
+                    if answer is not None:
+                        raise InputError('agy_tui_unverified_answer', diagnostic_code='unverified_duplicate_planner')
+                    if row['source'] != 'MODEL':
+                        raise InputError('agy_tui_unverified_answer', diagnostic_code='unverified_planner_source')
+                    if row.get('model') != model:
+                        raise InputError('agy_tui_unverified_answer', diagnostic_code='unverified_planner_model')
                     if not progress.confirm(home, root.name, step):
-                        raise InputError('agy_tui_unverified_answer')
+                        raise InputError('agy_tui_unverified_answer', diagnostic_code='unverified_internal_tool')
                     if diagnostic is not None:
                         diagnostic.observe('native_model_step_ms')
                     usage_by_step[step] = _model_usage(row)
@@ -1376,10 +1393,14 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                         projectable = False
                         continue
                     native_calls = row.get('tool_calls', [])
+                    if not isinstance(native_calls, list) or content is not None and not isinstance(content, str):
+                        raise InputError('agy_tui_unverified_answer', diagnostic_code='unverified_planner_shape')
                     empty = not native_calls and not content and not progress.text
-                    if (not isinstance(native_calls, list) or empty and not allow_empty_suggestion
-                            or content is not None and not isinstance(content, str)):
-                        raise InputError('agy_tui_unverified_answer')
+                    if empty and not allow_empty_suggestion:
+                        # 暂存空模型步继续扫描后续行，确认是否为原厂 1.5.20 的空输出自动重试。
+                        pending_empty_step = step
+                        projectable = False
+                        continue
                     # 内置工具由 CLI 自行消费，继续同一用户轮前须核对同批执行回执。
                     internal_calls = _internal_tool_calls(row)
                     if internal_calls is not None:
@@ -1403,6 +1424,8 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                 elif user_step is not None and kind not in ('SYSTEM_MESSAGE', 'PLANNER_RESPONSE'):
                     # 额外原生步骤可能有各自的界面区块，正文归属此时由完成档案确认。
                     projectable = False
+        if pending_empty_step is not None:
+            raise InputError('agy_tui_unverified_answer', diagnostic_code='unverified_empty_output')
         if user_step is not None:
             if cancel_receipt:
                 receipt = {'cancelled_step': cancelled_step} if cancelled_step is not None else None
@@ -1761,6 +1784,7 @@ class Conversation:
         live_step = None
         started_tool = None
         next_read = 0.
+        empty_retry_until = None
         while True:
             written = diagnostic is not None and 'prompt_written_ms' in diagnostic.facts
             if terminal.advance(until, cancelled) and written:
@@ -1769,10 +1793,22 @@ class Conversation:
             # 同进程差分重绘可能没有再次输出快捷键提示。以本轮原生完成档案确认回复。
             if not terminal.pending and terminal.prompt_submit_at is None:
                 visible = projection.prefix() if projection else ''
-                owner, answer, projectable, user_step, progress = _answer(
-                    self.home, self.resume, self.cursor, self.prompt, self.model, visible,
-                    after_planner=self.after_planner, image_count=self.input_image_count,
-                    allow_empty_suggestion=allow_empty_suggestion, diagnostic=diagnostic)
+                try:
+                    owner, answer, projectable, user_step, progress = _answer(
+                        self.home, self.resume, self.cursor, self.prompt, self.model, visible,
+                        after_planner=self.after_planner, image_count=self.input_image_count,
+                        allow_empty_suggestion=allow_empty_suggestion, diagnostic=diagnostic)
+                except InputError as error:
+                    if str(error) == 'agy_tui_unverified_answer' and error.diagnostic_code == 'unverified_empty_output':
+                        now = time.monotonic()
+                        if empty_retry_until is None:
+                            # 原厂写出空 PLANNER_RESPONSE 与刷出紧邻 EMPTY_MODEL_OUTPUT_ERROR 之间有短暂落盘间隙，给予有界宽限。
+                            grace = now + EMPTY_OUTPUT_RETRY_GRACE_SECONDS
+                            empty_retry_until = min(until, grace) if until is not None else grace
+                        if now < empty_retry_until:
+                            continue
+                    raise
+                empty_retry_until = None
                 if not answer and watch is not None:
                     # 原厂可能在写入本轮档案前就放弃，错误卡和日志都不依赖已归属的用户步。
                     if terminal.has_error_card:
@@ -1891,8 +1927,18 @@ class Conversation:
                 raise InputError('gemini_pending_results_mismatch')
             results = ordered
         self.caller.accept(results)
+        # 投递前先核对原厂工具步是否已因超时或提前写出后续模型步而失效，防止静默丢弃结果。
+        if self.caller.native_turn_expired(self.home, self.resume, self.after_planner):
+            raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_wait_expired')
         while True:
             self.terminal.advance(until, cancelled)
+            batch = getattr(self.caller, 'batch', None)
+            # 本批全部调用均已写入 reply-*、仅等待 stdio 确认 sent-* 时，原厂消费回包后立即写出新 PLANNER_RESPONSE 属正常推进。
+            all_replied = (isinstance(batch, dict) and bool(batch.get('calls'))
+                           and len(batch.get('bound', {})) == len(batch['calls'])
+                           and all(path in self.caller.handled for path in batch['bound'].values()))
+            if not all_replied and self.caller.native_turn_expired(self.home, self.resume, self.after_planner):
+                raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_wait_expired')
             if self.caller.deliver():
                 self.planned_calls = None
                 if on_delivered:

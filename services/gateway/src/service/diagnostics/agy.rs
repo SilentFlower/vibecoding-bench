@@ -265,7 +265,16 @@ impl AgyAttemptTrace {
                 | "native_tool_progress"
                 | "native_tool_trajectory"
                 | "native_tool_binding"
-                | "native_tool_caller_missing"),
+                | "native_tool_caller_missing"
+                | "native_tool_wait_expired"
+                | "native_tool_rejected_locally"
+                | "unverified_user_media"
+                | "unverified_duplicate_planner"
+                | "unverified_planner_source"
+                | "unverified_planner_model"
+                | "unverified_internal_tool"
+                | "unverified_empty_output"
+                | "unverified_planner_shape"),
             ) => (Some(code), None),
             _ => (None, None),
         };
@@ -1739,6 +1748,119 @@ mod tests {
             Some("managed_credential_unavailable")
         );
         assert!(diagnostic.provider_http_status.is_none());
+    }
+
+    /// 核对 AGY V2 新增的 9 个固定受控诊断子码均可正常投影到 `error_code`，未知值仍保持为 `None`。@return 无。
+    #[tokio::test]
+    async fn tui_diagnostic_projects_v2_controlled_subcodes_and_rejects_unknown() {
+        let allowed = [
+            "native_tool_wait_expired",
+            "native_tool_rejected_locally",
+            "unverified_user_media",
+            "unverified_duplicate_planner",
+            "unverified_planner_source",
+            "unverified_planner_model",
+            "unverified_internal_tool",
+            "unverified_empty_output",
+            "unverified_planner_shape",
+        ];
+        for code in allowed {
+            let (mut observer, store, _trace) = fixture_protocol(Some("anthropic_messages")).await;
+            let receipt = json!({
+                "type": "job_finalized",
+                "status": "error",
+                "request_id": observer.record.attempt_id,
+                "account_id": 7,
+                "environment_id": "synthetic-agy",
+                "environment_generation": 3,
+                "backend": "agy_tui",
+                "protocol_version": 2,
+                "source_sha256": AGY_CANDIDATE_SHA256,
+                "adapter_revision": "a".repeat(64),
+                "credential_generation": 1,
+                "tui_diagnostic": {
+                    "error_code": code,
+                    "provider_http_status": 503
+                }
+            });
+            observer.source(&receipt);
+            assert!(observer.tui_diagnostic(&receipt), "受控子码 {code} 应被接受");
+            observer.finish("upstream_error", Some("native_control"));
+            store.flush().await.unwrap();
+            let detail = store.detail(&observer.record.request_id).await.unwrap();
+            let diagnostic = detail.attempts[0]
+                .context
+                .as_ref()
+                .unwrap()
+                .agy_tui_diagnostic
+                .as_ref()
+                .unwrap();
+            assert_eq!(diagnostic.error_code.as_deref(), Some(code));
+            assert!(diagnostic.provider_http_status.is_none());
+        }
+
+        // 未知错误码单独出现时不得落盘；与合法字段同传时 error_code 仍必须落空为 None。
+        let (mut unknown_only, _store_only, _trace_only) =
+            fixture_protocol(Some("anthropic_messages")).await;
+        let unknown_only_receipt = json!({
+            "type": "job_finalized",
+            "status": "error",
+            "request_id": unknown_only.record.attempt_id,
+            "account_id": 7,
+            "environment_id": "synthetic-agy",
+            "environment_generation": 3,
+            "backend": "agy_tui",
+            "protocol_version": 2,
+            "source_sha256": AGY_CANDIDATE_SHA256,
+            "adapter_revision": "a".repeat(64),
+            "credential_generation": 1,
+            "tui_diagnostic": {
+                "error_code": "unverified_synthetic_unknown"
+            }
+        });
+        unknown_only.source(&unknown_only_receipt);
+        assert!(!unknown_only.tui_diagnostic(&unknown_only_receipt));
+        assert!(
+            unknown_only
+                .record
+                .context
+                .as_ref()
+                .unwrap()
+                .agy_tui_diagnostic
+                .is_none()
+        );
+
+        let (mut unknown_mixed, _store_mixed, _trace_mixed) =
+            fixture_protocol(Some("anthropic_messages")).await;
+        let unknown_mixed_receipt = json!({
+            "type": "job_finalized",
+            "status": "error",
+            "request_id": unknown_mixed.record.attempt_id,
+            "account_id": 7,
+            "environment_id": "synthetic-agy",
+            "environment_generation": 3,
+            "backend": "agy_tui",
+            "protocol_version": 2,
+            "source_sha256": AGY_CANDIDATE_SHA256,
+            "adapter_revision": "a".repeat(64),
+            "credential_generation": 1,
+            "tui_diagnostic": {
+                "error_code": "unverified_synthetic_unknown",
+                "ready_ms": 42
+            }
+        });
+        unknown_mixed.source(&unknown_mixed_receipt);
+        assert!(unknown_mixed.tui_diagnostic(&unknown_mixed_receipt));
+        let mixed_diag = unknown_mixed
+            .record
+            .context
+            .as_ref()
+            .unwrap()
+            .agy_tui_diagnostic
+            .as_ref()
+            .unwrap();
+        assert!(mixed_diag.error_code.is_none());
+        assert_eq!(mixed_diag.ready_ms, Some(42));
     }
 
     /// 账号验证与原厂错误日志完整保留验证链接并按字节上限安全截断，非法链接与未列字段仍被丢弃。@return 无。

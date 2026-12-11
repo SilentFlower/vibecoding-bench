@@ -39,6 +39,8 @@ sys.dont_write_bytecode = True
 
 SESSION_KEY = re.compile('[0-9a-f]{64}')
 TOOL_RECEIPT_LIMIT = 256
+# 原厂单笔 MCP 调用存在 180 秒超时上限；热等满 150 秒预留 30 秒安全裕量主动停放或收口，防止静默丢工具结果。
+MCP_HOT_WAIT_SECONDS = 150
 TURN_HISTORY_BUFFER = 64 * 1024
 # 搜索收到取消后约 0.2 秒内退出并强制结束进程组，原轮最多在自身截止后再等这段收尾时间。
 SEARCH_STOP_SECONDS = 5
@@ -1827,6 +1829,8 @@ class TuiSupervisor:
                 now_mono = time.monotonic()
                 original.wait_cap = now_mono + TOOL_WAIT_SECONDS
                 original.until = now_mono + max(0, (expires - now_ms) / 1000)
+                # 热等待上界独立受 MCP_HOT_WAIT_SECONDS 约束；original.until/wait_cap 与停放 TTL 保持原 1 小时口径。
+                hot_until = now_mono + MCP_HOT_WAIT_SECONDS
                 self._response(value, revision, session, worker, answer['text'], answer['usage'],
                                output_tokens=answer.get('output_tokens'), calls=calls)
                 self.emit('native_event', request_id, adapter_revision=revision, credential_generation=generation,
@@ -1843,7 +1847,9 @@ class TuiSupervisor:
                 projected.clear()
                 while ((original.following is None or original.search_cancelled is not None)
                        and not cancelled.is_set() and not original.park_requested):
-                    remaining = original.until - time.monotonic()
+                    # 每轮重算有效截止，兼顾受管刷新延长 original.until 与 150s 热等上限。
+                    effective_until = min(original.until, hot_until)
+                    remaining = effective_until - time.monotonic()
                     if remaining <= 0 or not actor.alive():
                         break
                     self.condition.wait(min(remaining, 1))
@@ -1853,7 +1859,10 @@ class TuiSupervisor:
                     self.condition.wait_for(lambda: original.search_cancelled is None,
                         timeout=max(0, original.until - time.monotonic()) + SEARCH_STOP_SECONDS)
                 if original.following is None or cancelled.is_set():
-                    if original.park_requested and not cancelled.is_set():
+                    # 到达热等上限但原工具轮尚未到期时，对可停放轮次主动落盘停放，保留后续冷续轮路径。
+                    auto_park = (original.parkable and hot_until < original.until
+                                 and time.monotonic() >= hot_until)
+                    if (original.park_requested or auto_park) and not cancelled.is_set():
                         latest = self.refresh_snapshot if original.relay_enabled else None
                         park_expires = min(max(expires_at, latest['expires_at']) if latest else expires_at, cap_ms)
                         raise ParkToolTurn({'prefix_count': prefix_count, 'prefix_key': prefix_key,

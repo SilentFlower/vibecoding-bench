@@ -17,7 +17,7 @@ from .tui_caller_stdio import SERVER, publish
 
 
 CALLER_DB_TIMEOUT = .1
-INTERNAL_TOOL_DB_TIMEOUT = .5
+INTERNAL_TOOL_DB_TIMEOUT = 1.5
 MCP_PREFIX = 'mcp_' + SERVER + '_'
 INTERNAL_TOOLS = frozenset(('manage_task', 'list_resources', 'read_resource'))
 EAGER_TOKEN_BUDGET = 17500
@@ -267,10 +267,66 @@ def _task_completion(database, session, step, following, transcript, timeout):
     actual = {call['id']: call for call in executed}
     listed = [{'name': call.get('name'), 'args': call.get('args', {})} for call in transcript]
     if (not expected or '' in expected or len(planned) != len(expected) or len(executed) != len(actual)
-            or not _same_json(listed, [{key: call[key] for key in ('name', 'args')} for call in planned])
-            or not _same_json(actual, {call_id: expected.get(call_id) for call_id in actual})):
+            or len(listed) != len(planned) or not (actual.keys() <= expected.keys())):
         return False
+    for reported, target in zip(listed, planned):
+        if (reported['name'] != target['name']
+                or not isinstance(reported['args'], dict) or not isinstance(target['args'], dict)):
+            return False
+        # 内置工具在转录、计划与执行步骤间可能出现 toolSummary 或默认字段补齐，按 _bind() 同口径核对实参。
+        reported_args = _without_summary(reported['args'])
+        target_args = _without_summary(target['args'])
+        if not _match_arguments(reported_args, target_args, either_side=True):
+            return False
+        done = actual.get(target['id'])
+        if done is not None:
+            if done['name'] != target['name'] or not isinstance(done['args'], dict):
+                return False
+            done_args = _without_summary(done['args'])
+            if (not _match_arguments(done_args, target_args, either_side=True)
+                    or not _match_arguments(reported_args, done_args, either_side=True)):
+                return False
     return True if len(actual) == len(expected) else None
+
+
+def _external_call_rejected_locally(database: Path, session: str, step: int) -> bool:
+    """只读检查原厂是否已在本地拒绝当前模型步计划的任一外部工具调用。
+    @param database 对话 SQLite 路径。@param session 原生会话 ID。@param step 当前模型步号。
+    @return 已命中计划外部调用的本地 INVALID/ERROR 执行步时为真。
+    """
+    if not database.is_file() or database.resolve() != database:
+        return False
+    try:
+        with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
+            db.execute('BEGIN')
+            row = db.execute(
+                """SELECT step_payload FROM steps
+                   WHERE idx=? AND step_type=15 AND status=3 AND step_format=0 AND length(step_payload)<=?
+                   AND EXISTS (SELECT 1 FROM trajectory_meta WHERE cascade_id=?)""",
+                (step, FRAME_LIMIT, session),
+            ).fetchone()
+            if not row:
+                return False
+            planned = [_native_call(value) for value in _fields(_only(_fields(row[0]), 20)).get(7, [])]
+            # 只核对非内置外部调用；内置工具的本地错误可由原厂继续消化，不代表外部 MCP 被拒。
+            external_ids = {call['id'] for call in planned if call['id'] and not is_internal_call(call)}
+            if not external_ids:
+                return False
+            rows = db.execute(
+                """SELECT metadata FROM steps
+                   WHERE idx>? AND step_type=132 AND status IN (4, 7) AND step_format=0 AND length(metadata)<=?""",
+                (step, FRAME_LIMIT),
+            )
+            for (metadata,) in rows:
+                try:
+                    actual = _native_call(_only(_fields(metadata), 4))
+                except (TypeError, ValueError):
+                    continue
+                if actual['id'] in external_ids:
+                    return True
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        return False
+    return False
 
 
 def internal_tools_completed(home: Path, session: str, step: int, following: int, transcript: list[dict]) -> bool:
@@ -351,18 +407,80 @@ class CallerTools:
         @return 已有真实执行的完整模型调用批次或空。
         """
         if self.batch is None:
+            # 即使 stdio 尚未到达 call-*，也先核对模型计划中的工具名与参数结构，非法调用立即速失败。
+            [_planned_call(call, self.names) for call in answer['native_calls']]
+            database = home / '.gemini/antigravity-cli/conversations' / (answer['session'] + '.db')
             files = set(self.folder.glob('call-*')) - self.handled
             if not files:
+                # 若原厂已在本地将任一计划外部调用落库为 INVALID/ERROR 且复查仍无 call-*，无需继续空等。
+                if (database.is_file() and database.resolve() == database
+                        and _external_call_rejected_locally(database, answer['session'], answer['step'])
+                        and not (set(self.folder.glob('call-*')) - self.handled)):
+                    raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_rejected_locally')
                 return None
-            database = home / '.gemini/antigravity-cli/conversations' / (answer['session'] + '.db')
             if not database.is_file() or database.resolve() != database:
                 return None
             self.batch = {'database': database, 'session': answer['session'], 'step': answer['step'],
-                          'transcript': answer['native_calls'], 'plan': None, 'calls': [], 'bound': {}, 'results': None}
+                          'transcript': answer['native_calls'], 'plan': None, 'calls': [], 'bound': {},
+                          'step_indices': {}, 'results': None}
         self._bind(diagnostic)
         # AGY 1.5.20 串行逐笔派发 MCP 调用。首个调用确认归属后立即交付整批计划副本，
         # 其余调用在 deliver() 收到前一笔回包后继续逐笔绑定，避免互等触发原厂 3 分钟超时。
         return list(self.batch['calls']) if self.batch['bound'] else None
+
+    def native_turn_expired(self, home: Path, session: str | None, after_planner: int | None) -> bool:
+        """只读检查原厂工具等待轮是否已提前结束或超时，防止向已失效步骤投递结果。
+        @param home 原生 HOME。@param session 原生会话 ID 或空。@param after_planner 当前工具计划步号或空。
+        @return 已观测到原厂推进至后续模型步或未回复工具步提前终结时为真。
+        """
+        if not isinstance(session, str) or type(after_planner) is not int or after_planner < 0:
+            return False
+        try:
+            if str(UUID(session)) != session:
+                return False
+        except ValueError:
+            return False
+        database = home / '.gemini/antigravity-cli/conversations' / (session + '.db')
+        try:
+            if database.is_file() and database.resolve() == database:
+                # 瞬时读锁异常静默忽略，避免写并发造成误判。
+                with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
+                    if db.execute(
+                            'SELECT 1 FROM steps WHERE idx>? AND step_type=15 '
+                            'AND EXISTS (SELECT 1 FROM trajectory_meta WHERE cascade_id=?) LIMIT 1',
+                            (after_planner, session),
+                    ).fetchone():
+                        return True
+                    batch = self.batch
+                    if batch and db.execute(
+                            'SELECT 1 FROM trajectory_meta WHERE cascade_id=?', (session,)).fetchone():
+                        step_indices = batch.get('step_indices') or {}
+                        for index, path in batch.get('bound', {}).items():
+                            if path in self.handled:
+                                continue
+                            step_idx = step_indices.get(index)
+                            if type(step_idx) is int and db.execute(
+                                    'SELECT 1 FROM steps WHERE idx=? AND step_type=132 AND status IN (3, 4, 7)',
+                                    (step_idx,),
+                            ).fetchone():
+                                return True
+        except (OSError, sqlite3.Error, ValueError):
+            pass
+        transcript = home / '.gemini/antigravity-cli/brain' / session / '.system_generated/logs/transcript_full.jsonl'
+        try:
+            if (transcript.is_file() and not transcript.is_symlink()
+                    and transcript.resolve().is_relative_to(home.resolve())):
+                with transcript.open('rb') as stream:
+                    for line in stream:
+                        if not line.endswith(b'\n'):
+                            break
+                        row = json.loads(line)
+                        if (isinstance(row, dict) and row.get('type') == 'PLANNER_RESPONSE'
+                                and type(row.get('step_index')) is int and row['step_index'] > after_planner):
+                            return True
+        except (OSError, ValueError, TypeError):
+            pass
+        return False
 
     def _bind(self, diagnostic=None):
         batch = self.batch
@@ -436,6 +554,7 @@ class CallerTools:
                     diagnostic.facts['native_tool_arguments_aligned'] = True
                 batch['calls'][index] = {'id': actual['id'], 'name': name, 'args': args}
                 batch['bound'][index] = path
+                batch.setdefault('step_indices', {})[index] = step
 
     def accept(self, results):
         """一次性接收原调用有序结果。@param results 原模型 ID/名称/结果列表。@return 无。"""
