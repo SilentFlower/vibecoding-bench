@@ -14227,6 +14227,14 @@ async def v3_agy_auth(action: str, request: Request):
             # 仅提取合法正整数账号 ID，避免恶意或异常类型载荷进入日志。
             if type(raw_account_id) is int and raw_account_id >= 1:
                 account_id = raw_account_id
+        def _agy_account_hostname(target_account_id: int) -> str | None:
+            from agy_environment import lookup as lookup_agy_environment
+            row = lookup_agy_environment(account_runtime, target_account_id)
+            if not row:
+                return None
+            fingerprint = json.loads(row.get('fingerprint_json') or '{}')
+            return fingerprint.get('hostname') if isinstance(fingerprint, dict) else None
+
         def execute():
             """复用部署门禁，私有参数只在本操作内传递。"""
             global _agy_auth_manager
@@ -14235,7 +14243,7 @@ async def v3_agy_auth(action: str, request: Request):
                 with _agy_auth_manager_lock:
                     if _agy_auth_manager is None:
                         _agy_auth_manager = AgyAuthManager(account_runtime.client, BENCH_DATA, HOST_BENCH_DATA,
-                            account_runtime.image, account_runtime.network)
+                            account_runtime.image, account_runtime.network, hostname_lookup=_agy_account_hostname)
                 return _agy_auth_manager.handle(action, value)
         return await asyncio.to_thread(execute)
     except Exception as error:

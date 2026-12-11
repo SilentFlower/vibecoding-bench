@@ -19,7 +19,7 @@ from requests.exceptions import ReadTimeout
 from agy_auth import (AgyAuthManager, AgyOperationBusy, BINARY, CANDIDATE_BINARY, CANDIDATE_LABEL,
     CANDIDATE_SHA256, CANDIDATE_VERSION, SAFE_ERROR_MESSAGES, SOURCE_SHA256,
     TOKEN_PATH, authorization_url, native_document, safe_error_summary, stage_auth_asset)
-from agy_runtime.models import decode_quota
+from agy_runtime.models import decode_cli_usage_quota, decode_quota
 from runtime_files import atomic_json
 
 
@@ -220,10 +220,11 @@ class AgyAuthTests(unittest.TestCase):
             self.token_file(folder, updated)
             return SimpleNamespace(wait=Mock(side_effect=ReadTimeout))
 
-        def verify(candidate, proxy_url, *, identity_only):
+        def verify(candidate, proxy_url, *, identity_only, account_id=None):
             self.manager._stop.assert_called_once()
             self.assertEqual(candidate['token']['access_token'], 'synthetic-at2')
             self.assertTrue(identity_only)
+            self.assertEqual(1, account_id)
             return {'email_address': 'synthetic@example.test'}
 
         self.manager.verify.side_effect = verify
@@ -248,7 +249,7 @@ class AgyAuthTests(unittest.TestCase):
         self.manager._launch = Mock(side_effect=launch)
         result = self.manager.refresh('b'*32, 1, 1, document(), '')
         self.assertEqual(result['document'], updated)
-        self.manager.verify.assert_called_once_with(updated, '', identity_only=True)
+        self.manager.verify.assert_called_once_with(updated, '', identity_only=True, account_id=1)
 
     def test_refresh_without_valid_output_stays_in_reconcile(self):
         """临时副本仍处于强制到期状态时保留原操作。@return 无。"""
@@ -310,7 +311,7 @@ class AgyAuthTests(unittest.TestCase):
         final = restarted.recover(identity, 1, 1, report_status=True)
         self.assertEqual((updated, 'identity_check'), (final['document'], final['first_failure']))
         self.assertEqual(final, restarted.recover(identity, 1, 1, report_status=True))
-        self.assertTrue(all(call.kwargs == {'identity_only': True} for call in restarted.verify.call_args_list))
+        self.assertTrue(all(call.kwargs == {'identity_only': True, 'account_id': 1} for call in restarted.verify.call_args_list))
         self.manager._launch.assert_called_once()
         restarted._launch.assert_not_called()
 
@@ -378,7 +379,7 @@ class AgyAuthTests(unittest.TestCase):
         self.manager._send = Mock(side_effect=lambda *_: self.token_file(folder, document()))
         result = self.manager.exchange(identity, 'synthetic-code')
         self.assertEqual(result['proxy_url'], state['proxy_url'])
-        self.manager.verify.assert_called_once_with(document(), state['proxy_url'], identity_only=True)
+        self.manager.verify.assert_called_once_with(document(), state['proxy_url'], identity_only=True, account_id=1)
         self.assertEqual(self.manager.exchange(identity, 'synthetic-code'), result)
         self.assertEqual(self.manager._send.call_count, 1)
         with self.assertRaises(ValueError): self.manager.exchange(identity, 'other-code')
@@ -450,7 +451,7 @@ class AgyAuthTests(unittest.TestCase):
         result = self.manager.recover(identity, 1, 1)
         self.assertEqual('synthetic@example.test', result['email_address'])
         self.assertEqual(proxy, result['proxy_url'])
-        self.manager.verify.assert_called_once_with(document(), proxy, identity_only=True)
+        self.manager.verify.assert_called_once_with(document(), proxy, identity_only=True, account_id=1)
         self.manager._send.assert_not_called()
         self.assertEqual(result, self.manager.recover(identity, 1, 1))
 
@@ -524,7 +525,7 @@ class AgyAuthTests(unittest.TestCase):
         recovered=self.manager.recover(identity,1,1)
         self.assertEqual(recovered['document'],updated)
         self.assertEqual(recovered['proxy_url'],proxy)
-        self.manager.verify.assert_called_with(updated, proxy, identity_only=False)
+        self.manager.verify.assert_called_with(updated, proxy, identity_only=False, account_id=1)
         self.assertEqual(self.manager._launch.call_count,1)
 
     def test_launch_enables_tcp_mtu_probing_sysctl(self):
@@ -610,6 +611,106 @@ class AgyAuthTests(unittest.TestCase):
         windows = {item['id']: item for item in snapshot['groups']['items'][0]['windows']}
         self.assertEqual(0, windows['gemini-5h']['remaining_fraction'])
         self.assertIsNone(windows['gemini-weekly']['remaining_fraction'])
+
+    def test_quota_only_uses_single_cli_usage_container_and_reuses_persistent_device_profile(self):
+        """quota_only 仅起单容器跑 -p /usage --output-format json，并跨次复用持久 installation_id/hostname 且零凭据落盘。@return 无。"""
+        self.manager = AgyAuthManager(
+            self.client, self.data, self.data, 'synthetic-image', 'bridge',
+            hostname_lookup=lambda aid: 'agy-env-fixed-host' if aid == 14 else None,
+        )
+        self.manager._stop = Mock()
+        self.client.images.get.return_value = SimpleNamespace(labels={
+            'vibebench.agy-auth-source-sha256': SOURCE_SHA256,
+            CANDIDATE_LABEL: 'agy,agy_tui',
+        })
+        cli_output = json.dumps({
+            'conversation_id': '',
+            'status': 'SUCCESS',
+            'response': 'Quota summary text',
+            'duration_seconds': 0.42,
+            'num_turns': 0,
+            'command': {
+                'name': 'usage',
+                'data': {
+                    'description': 'Account quota',
+                    'groups': [
+                        {'name': 'Gemini Models', 'buckets': [
+                            {'id': 'gemini-5h', 'name': '5h', 'window': '5h', 'remaining_fraction': 0.85, 'reset_time': '2030-01-01T05:00:00Z'},
+                            {'id': 'gemini-weekly', 'name': 'weekly', 'window': 'weekly', 'remaining_fraction': 0.0, 'reset_time': '2030-01-07T00:00:00Z'},
+                            {'id': 'disabled-bucket', 'name': 'off', 'window': '5h', 'disabled': True, 'remaining_fraction': 0.5},
+                        ]},
+                        {'name': 'Claude and GPT models', 'buckets': [
+                            {'id': '3p-5h', 'name': '5h', 'window': '5h', 'remaining_fraction': 1.0},
+                        ]},
+                    ],
+                },
+            },
+        }).encode()
+        seen_homes = []
+
+        def fake_run(image, command, **kwargs):
+            seen_homes.append((command, kwargs))
+            # 找到挂载的 home 目录并在首次运行时模拟原厂写入 installation_id / jetski_state.pbtxt
+            home_host = Path(next(iter(kwargs['volumes'])))
+            iid_file = home_host / '.gemini/antigravity-cli/installation_id'
+            state_file = home_host / '.gemini/antigravity-cli/jetski_state.pbtxt'
+            if len(seen_homes) == 1:
+                self.assertFalse(iid_file.exists())
+                iid_file.parent.mkdir(parents=True, exist_ok=True)
+                iid_file.write_text('fixed-inst-uuid-14')
+                state_file.write_text('installation_uuid: "fixed-jet-uuid-14"\n')
+            else:
+                # 第二次运行必须自动预置了上次落盘的持久设备身份，且不含旧 token 泄露
+                self.assertEqual('fixed-inst-uuid-14', iid_file.read_text())
+                self.assertEqual('installation_uuid: "fixed-jet-uuid-14"\n', state_file.read_text())
+            # 确认注入容器的凭据已剥离 refresh_token
+            tok = json.loads((home_host / TOKEN_PATH).read_text())
+            self.assertNotIn('refresh_token', tok['token'])
+            driver = Mock()
+            driver.wait.return_value = {'StatusCode': 0}
+            driver.logs.return_value = cli_output
+            return driver
+
+        self.client.containers.run.side_effect = fake_run
+        res1 = self.manager.handle('verify', {
+            'document': document(), 'proxy_url': 'socks5h://synthetic.test:1080',
+            'account_id': 14, 'quota_only': True,
+        })
+        res2 = self.manager.handle('verify', {
+            'document': document(), 'proxy_url': 'socks5h://synthetic.test:1080',
+            'account_id': 14, 'quota_only': True,
+        })
+        # 每次仅起 1 个容器（无 models 二次容器），命令为原厂只读 /usage，无 CSRF 注入，主机名与环境一致
+        self.assertEqual(2, len(seen_homes))
+        for cmd, kwargs in seen_homes:
+            self.assertEqual(['-p', '/usage', '--output-format', 'json', '--print-timeout', '25s'], cmd)
+            self.assertEqual('agy-env-fixed-host', kwargs.get('hostname'))
+            self.assertNotIn('ANTIGRAVITY_SERVER_CSRF_TOKEN', kwargs['environment'])
+        # 持久骨架仅包含非敏感身份文件，绝不保存凭据 token
+        state_root = self.manager.profiles / 'account-14' / 'state'
+        self.assertTrue((state_root / '.gemini/antigravity-cli/installation_id').is_file())
+        self.assertTrue((state_root / '.gemini/antigravity-cli/jetski_state.pbtxt').is_file())
+        self.assertFalse((state_root / TOKEN_PATH).exists())
+        # 解析出的共享额度快照保留 0.0 零值且过滤 disabled 桶
+        for res in (res1, res2):
+            pq = res['platform_quota']
+            self.assertEqual('ok', pq['status'])
+            gemini = {w['id']: w for w in pq['groups']['items'][0]['windows']}
+            self.assertEqual(0.85, gemini['gemini-5h']['remaining_fraction'])
+            self.assertEqual(0.0, gemini['gemini-weekly']['remaining_fraction'])
+            self.assertNotIn('disabled-bucket', gemini)
+
+    def test_decode_cli_usage_quota_rejects_error_payload(self):
+        """CLI 返回非 SUCCESS、非 usage 命令或缺失 groups 列表时拒绝覆盖现有额度。@return 无。"""
+        for bad in (
+            {'status': 'ERROR', 'error': 'failed'},
+            {'status': 'OK', 'command': {'name': 'usage', 'data': {'groups': []}}},
+            {'status': 'SUCCESS', 'command': {'name': 'help', 'data': {'commands': []}}},
+            {'status': 'SUCCESS', 'command': {'name': 'usage', 'data': {}}},
+            {'status': 'SUCCESS', 'structured_output': {'groups': []}},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                decode_cli_usage_quota(bad, 1797000000000)
 
     def test_safe_error_summary_allows_only_fixed_messages_and_covers_manager_raises(self):
         """安全错误摘要仅放行固定中文业务错误并覆盖管理器全部分支。@return 无。"""

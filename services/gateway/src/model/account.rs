@@ -615,24 +615,44 @@ impl Account {
                 })
     }
 
-    /// 判断反重力共享额度读数是否缺失或已超过周期刷新间隔。
+    /// 读取反重力共享额度最近一次成功观测的 UTC 毫秒值。
+    pub fn agy_groups_observed_at_ms(&self) -> Option<i64> {
+        self.is_antigravity()
+            .then(|| {
+                self.usage_data["platform_quota"]["groups"]["observed_at_ms"]
+                    .as_i64()
+                    .filter(|value| *value > 0)
+            })
+            .flatten()
+    }
+
+    /// 计算该账号当前周期的低频活跃刷新间隔（60 分钟基准 + 0～15 分钟确定性抖动，避免机械整点节拍）。
+    pub fn agy_active_refresh_interval_ms(account_id: i64, observed_at_ms: i64) -> i64 {
+        const BASE_MS: i64 = 60 * 60 * 1000;
+        const JITTER_SPAN_MS: u64 = 15 * 60 * 1000;
+        let mut z = (account_id as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (observed_at_ms as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        BASE_MS + (z % JITTER_SPAN_MS) as i64
+    }
+
+    /// 判断反重力共享额度是否缺失或已达到 60～75 分钟低频活跃刷新窗口（不含真实消费门控）。
     /// @param now_ms 当前 UTC 毫秒。
-    /// @param max_age_ms 允许的最大读数陈旧时长（毫秒）。
-    /// @return 需要触发后台周期刷新时为真。
-    pub fn agy_quota_stale(&self, now_ms: i64, max_age_ms: i64) -> bool {
-        if !self.is_antigravity() || max_age_ms <= 0 {
+    /// @return 达到低频活跃刷新时间窗时为真。
+    pub fn agy_active_refresh_due(&self, now_ms: i64) -> bool {
+        if !self.is_antigravity() {
             return false;
         }
-        let Some(observed) = self.usage_data["platform_quota"]["groups"]["observed_at_ms"]
-            .as_i64()
-            .filter(|value| *value > 0)
-        else {
+        let Some(observed) = self.agy_groups_observed_at_ms() else {
             return true;
         };
         if observed > now_ms {
             return false;
         }
-        now_ms.saturating_sub(observed) >= max_age_ms
+        now_ms.saturating_sub(observed) >= Self::agy_active_refresh_interval_ms(self.id, observed)
     }
 
     /// 读取同模型组仍有效的上游耗尽截止。

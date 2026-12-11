@@ -49,9 +49,7 @@ use crate::store::cache::{
     CacheStore, UpstreamSessionPoolResolve, UpstreamSessionPoolStatus, UpstreamSessionRefreshPolicy,
 };
 use agy_account::AgyQuotaRefreshCoordinator;
-pub(crate) use agy_account::{
-    AGY_PERIODIC_REFRESH_INTERVAL_MS, AgyRefreshReason, AgySelectionRequest,
-};
+pub(crate) use agy_account::{AgyRefreshReason, AgySelectionRequest};
 pub use credential_ownership::CredentialActivity;
 use credential_ownership::CredentialGate;
 
@@ -4360,7 +4358,7 @@ mod tests {
         let account = agy_selection_account(&store, "quota-refresh@example.test").await;
         let expired = AgyRefreshReason::ResetExpired;
         let exhausted = AgyRefreshReason::ResourceExhausted;
-        let periodic = AgyRefreshReason::PeriodicStale;
+        let active_stale = AgyRefreshReason::ActiveUsageStale;
         assert!(
             !svc.agy_quota_refresh_allowed(account.id, expired)
                 .await
@@ -4371,13 +4369,45 @@ mod tests {
                 .await
                 .unwrap()
         );
-        // 缺少共享额度读数时允许周期刷新。
+        // 空闲无消费记录的账号即使缺少或陈旧读数，也不触发后台低频刷新。
         assert!(
-            svc.agy_quota_refresh_allowed(account.id, periodic)
+            !svc.agy_quota_refresh_allowed(account.id, active_stale)
                 .await
                 .unwrap()
         );
         let now_ms = Utc::now().timestamp_millis();
+        let interval = Account::agy_active_refresh_interval_ms(account.id, now_ms);
+        assert!((60 * 60 * 1000..75 * 60 * 1000).contains(&interval));
+        let stale_observed = now_ms - 80 * 60 * 1000;
+        let stale_usage = json!({"platform_quota": {
+            "status": "ok",
+            "checked_at_ms": stale_observed,
+            "groups": {"observed_at_ms": stale_observed, "items": []}
+        }});
+        store
+            .update_usage(account.id, &stale_usage.to_string())
+            .await
+            .unwrap();
+        assert!(
+            !svc.agy_quota_refresh_allowed(account.id, active_stale)
+                .await
+                .unwrap()
+        );
+        // 在上次额度观测之后写入一条真实推理记录，此时陈旧超 60～75 分钟才允许后台刷新。
+        sqlx::query(
+            "INSERT INTO usage_records(record_id,account_id,started_at,finished_at,model,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cache_write_5m_tokens,cache_write_1h_tokens,cost_usd,partial,price_version) VALUES('rec-agy-1',$1,$2,$2,'gemini-4-neon',1000,100,0,0,0,0,0.01,0,'v1')",
+        )
+        .bind(account.id)
+        .bind((Utc::now() - ChronoDuration::minutes(5)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .execute(store.pool())
+        .await
+        .unwrap();
+        assert!(
+            svc.agy_quota_refresh_allowed(account.id, active_stale)
+                .await
+                .unwrap()
+        );
+        // 新鲜读数（即便历史有消费记录，但距上次观测不足 60 分钟）不再触发后台刷新。
         let fresh_usage = json!({"platform_quota": {
             "status": "ok",
             "checked_at_ms": now_ms,
@@ -4388,23 +4418,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            !svc.agy_quota_refresh_allowed(account.id, periodic)
-                .await
-                .unwrap()
-        );
-        // 即使 checked_at_ms 与 models 刚更新，共享额度 groups 超 20 分钟陈旧时仍触发周期刷新。
-        let stale_partial = json!({"platform_quota": {
-            "status": "partial",
-            "checked_at_ms": now_ms,
-            "groups": {"observed_at_ms": now_ms - AGY_PERIODIC_REFRESH_INTERVAL_MS, "items": []},
-            "models": {"observed_at_ms": now_ms, "items": []}
-        }});
-        store
-            .update_usage(account.id, &stale_partial.to_string())
-            .await
-            .unwrap();
-        assert!(
-            svc.agy_quota_refresh_allowed(account.id, periodic)
+            !svc.agy_quota_refresh_allowed(account.id, active_stale)
                 .await
                 .unwrap()
         );

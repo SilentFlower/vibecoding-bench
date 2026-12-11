@@ -1491,6 +1491,23 @@ impl AccountStore {
         Ok(())
     }
 
+    /// 检查账号在指定 UTC 时刻之后是否存在真实推理用量记录，用于门控低频后台额度刷新。
+    pub async fn has_usage_since(&self, id: i64, since: DateTime<Utc>) -> Result<bool, AppError> {
+        let row = sqlx::query_scalar::<_, i64>(
+            "SELECT 1 FROM usage_records WHERE account_id = $1 AND started_at > $2 LIMIT 1",
+        )
+        .bind(id)
+        .bind(since.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pool(&self) -> &AnyPool {
+        &self.pool
+    }
+
     pub async fn list_schedulable(&self) -> Result<Vec<Account>, AppError> {
         let q = format!(
             r#"SELECT {} FROM accounts

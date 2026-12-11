@@ -31,15 +31,15 @@ use crate::store::cache::CacheStore;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant as TokioInstant, sleep, timeout_at};
 
-/// 活跃 AGY 账号共享额度的后台周期刷新间隔（20 分钟）。
-pub(crate) const AGY_PERIODIC_REFRESH_INTERVAL_MS: i64 = 20 * 60 * 1000;
+/// 活跃消费期间 AGY 共享额度的最短后台刷新冷却（60 分钟）。
+pub(crate) const AGY_ACTIVE_REFRESH_COOLDOWN_SECS: u64 = 60 * 60;
 
 /// 限制临时原生探测容器的后台触发来源。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AgyRefreshReason {
     ResetExpired,
     ResourceExhausted,
-    PeriodicStale,
+    ActiveUsageStale,
 }
 
 impl AgyRefreshReason {
@@ -47,7 +47,7 @@ impl AgyRefreshReason {
         match self {
             Self::ResetExpired => Duration::from_secs(300),
             Self::ResourceExhausted => Duration::from_secs(180),
-            Self::PeriodicStale => Duration::from_secs(1200),
+            Self::ActiveUsageStale => Duration::from_secs(AGY_ACTIVE_REFRESH_COOLDOWN_SECS),
         }
     }
 }
@@ -124,26 +124,26 @@ mod quota_refresh_tests {
                 .try_start(2, exhausted, start + Duration::from_secs(180))
                 .is_some()
         );
-        let periodic = AgyRefreshReason::PeriodicStale;
+        let periodic = AgyRefreshReason::ActiveUsageStale;
         assert!(
             coordinator
-                .try_start(2, periodic, start + Duration::from_secs(180 + 1199))
+                .try_start(2, periodic, start + Duration::from_secs(180 + 3599))
                 .is_none()
         );
         drop(
             coordinator
-                .try_start(2, periodic, start + Duration::from_secs(180 + 1200))
+                .try_start(2, periodic, start + Duration::from_secs(180 + 3600))
                 .unwrap(),
         );
         assert!(
             coordinator
-                .try_start(2, periodic, start + Duration::from_secs(180 + 1200 + 300))
+                .try_start(2, periodic, start + Duration::from_secs(180 + 3600 + 300))
                 .is_none()
         );
-        // 周期刷新冷却中仍不阻塞较短冷却的耗尽或重置触发。
+        // 活跃低频刷新冷却中仍不阻塞较短冷却的耗尽或重置触发。
         assert!(
             coordinator
-                .try_start(2, exhausted, start + Duration::from_secs(180 + 1200 + 180))
+                .try_start(2, exhausted, start + Duration::from_secs(180 + 3600 + 180))
                 .is_some()
         );
 
@@ -1285,6 +1285,10 @@ impl AccountService {
     }
     /// 使用原生状态核验 AGY 账号及平台能力。@param account 创建或编辑候选。@return 核验结果。
     pub async fn verify_agy_account(&self, account: &mut Account) -> Result<(), AppError> {
+        self.probe_agy_account(account, false).await
+    }
+
+    async fn probe_agy_account(&self, account: &mut Account, quota_only: bool) -> Result<(), AppError> {
         if !account.proxy_url.is_empty() {
             account.proxy_url = ProxyConnection::parse(&account.proxy_url)?.private_url;
         }
@@ -1296,13 +1300,20 @@ impl AccountService {
         }
         let document = native_document(account)?;
         validate_account_usage_limits(account)?;
-        let result = agy_request(
-            "verify",
-            &json!({"document":document,"proxy_url":account.proxy_url}),
-        )
-        .await?;
-        verify_identity(account, &result)?;
-        apply_capabilities(account, &result["capabilities"]);
+        let mut payload = json!({"document": document, "proxy_url": account.proxy_url});
+        if account.id > 0 {
+            payload["account_id"] = json!(account.id);
+        }
+        if quota_only {
+            payload["quota_only"] = json!(true);
+        }
+        let result = agy_request("verify", &payload).await?;
+        if !quota_only || result.get("email_address").is_some() {
+            verify_identity(account, &result)?;
+        }
+        if let Some(capabilities) = result.get("capabilities").filter(|value| value.is_object()) {
+            apply_capabilities(account, capabilities);
+        }
         if let Some(reading) = result["platform_quota"].as_object() {
             let mut snapshot = account.usage_data["platform_quota"]
                 .as_object()
@@ -1351,6 +1362,15 @@ impl AccountService {
         true
     }
 
+    /// 检查指定账号在给定时刻之后是否产生过真实推理用量记录。
+    pub(crate) async fn has_account_usage_since(
+        &self,
+        account_id: i64,
+        since: DateTime<Utc>,
+    ) -> Result<bool, AppError> {
+        self.store.has_usage_since(account_id, since).await
+    }
+
     /// 读取触发后最新的账号和额度状态。@param account_id 原账号。
     /// @param reason 触发来源。@return 是否仍可进行后台刷新。
     pub(super) async fn agy_quota_refresh_allowed(
@@ -1360,18 +1380,30 @@ impl AccountService {
     ) -> Result<bool, AppError> {
         let account = self.store.get_by_id(account_id).await?;
         let now = Utc::now().timestamp_millis();
-        Ok(account.is_antigravity()
+        if !(account.is_antigravity()
             && account.status == AccountStatus::Active
             && self.work_controls.snapshot(account_id).await?.work_enabled
-            && self.store.agy_credential_state(account_id).await?.phase == "ready"
-            && match reason {
-                AgyRefreshReason::ResetExpired => account.agy_has_reset_pending(now),
-                AgyRefreshReason::PeriodicStale => {
-                    account.has_valid_oauth_access_token(120)
-                        && account.agy_quota_stale(now, AGY_PERIODIC_REFRESH_INTERVAL_MS)
+            && self.store.agy_credential_state(account_id).await?.phase == "ready")
+        {
+            return Ok(false);
+        }
+        Ok(match reason {
+            AgyRefreshReason::ResetExpired => account.agy_has_reset_pending(now),
+            AgyRefreshReason::ActiveUsageStale => {
+                if !account.has_valid_oauth_access_token(120)
+                    || !account.agy_active_refresh_due(now)
+                {
+                    false
+                } else {
+                    let since = account
+                        .agy_groups_observed_at_ms()
+                        .and_then(DateTime::<Utc>::from_timestamp_millis)
+                        .unwrap_or_else(|| Utc::now() - chrono::Duration::hours(24));
+                    self.store.has_usage_since(account_id, since).await?
                 }
-                AgyRefreshReason::ResourceExhausted => true,
-            })
+            }
+            AgyRefreshReason::ResourceExhausted => true,
+        })
     }
 
     /// 收到经核验的 AGY 账号验证或资格拦截错误后，按当前凭据代次自动暂停账号以停止派发流量。
@@ -1401,12 +1433,15 @@ impl AccountService {
         Ok(disabled)
     }
 
-    /// 刷新账号能力与平台额度。@param id 原账号。@return 同次持久化的用量视图。
+    /// 刷新账号平台额度；已有可用模型映射时走轻量 CLI `/usage` 路径，缺失目录时补跑完整核验。@param id 原账号。@return 同次持久化的用量视图。
     pub(super) async fn refresh_agy_usage(&self, id: i64) -> Result<Value, AppError> {
         let state = self.store.agy_credential_state(id).await?;
         let mut account = self.store.get_by_id(id).await?;
         let original_proxy = account.proxy_url.clone();
-        self.verify_agy_account(&mut account).await?;
+        let has_catalog = account.usage_data["capabilities"]["model_mappings"]
+            .as_object()
+            .is_some_and(|mapped| !mapped.is_empty());
+        self.probe_agy_account(&mut account, has_catalog).await?;
         let (key, owner) = self.acquire_oauth_credential_lock(id).await?;
         let result = async {
             // 网络等待留在锁外，提交前复核原代次和出口，避免迟到观测覆盖后来的刷新。
@@ -1423,6 +1458,15 @@ impl AccountService {
             }
             if current.usage_data["capabilities"]["observed_at_ms"].as_i64()
                 > account.usage_data["capabilities"]["observed_at_ms"].as_i64()
+            {
+                if !has_catalog {
+                    return Ok(current.usage_data);
+                }
+                // 轻量刷新期间并发完成了完整核验，保留更新后的 capabilities 视图。
+                account.usage_data["capabilities"] = current.usage_data["capabilities"].clone();
+            }
+            if current.usage_data["platform_quota"]["checked_at_ms"].as_i64()
+                > account.usage_data["platform_quota"]["checked_at_ms"].as_i64()
             {
                 return Ok(current.usage_data);
             }

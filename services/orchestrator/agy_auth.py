@@ -207,6 +207,7 @@ SAFE_ERROR_MESSAGES = frozenset({
     'AGY 账号状态服务未就绪',
     'AGY 已认证状态读取失败',
     'AGY 已认证身份缺失',
+    'AGY 平台额度读取失败',
     'AGY 刷新归属无效',
     'AGY 原刷新操作归属不符',
     'AGY 原刷新结果待对账',
@@ -248,20 +249,135 @@ def safe_error_summary(error: BaseException, *, extra_messages: frozenset[str] =
     return None
 
 
+_PROFILE_IDENTITY_FILES = (
+    '.gemini/antigravity-cli/installation_id',
+    '.gemini/antigravity-cli/jetski_state.pbtxt',
+    '.gemini/antigravity-cli/cache/onboarding.json',
+    '.gemini/antigravity-cli/cache/default_project_id.txt',
+    '.gemini/config/config.json',
+    '.gemini/config/.migrated',
+    '.gemini/config/projects/default-cli-project.json',
+)
+_HOSTNAME_RE = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,61}[A-Za-z0-9])?$')
+
+
+def _parse_cli_json(output: str) -> dict:
+    """从 agy --output-format json 的 stdout 提取顶层 JSON 对象。"""
+    stripped = output.strip()
+    if not stripped:
+        raise ValueError('AGY 平台额度读取失败')
+    try:
+        parsed = json.loads(stripped)
+        if isinstance(parsed, dict):
+            return parsed
+    except ValueError:
+        pass
+    for line in reversed(stripped.splitlines()):
+        candidate = line.strip()
+        if candidate.startswith('{') and candidate.endswith('}'):
+            try:
+                parsed = json.loads(candidate)
+                if isinstance(parsed, dict):
+                    return parsed
+            except ValueError:
+                continue
+    raise ValueError('AGY 平台额度读取失败')
+
+
 class AgyAuthManager:
     """使用私有操作目录和固定账号镜像管理原生进程。@param client Docker客户端。@param data 私有数据根。@param host_data 宿主挂载根。@param image 账号镜像。@param network 部署网络。"""
 
-    def __init__(self, client, data: Path, host_data: Path, image: str, network: str):
-        """初始化授权适配。@param client Docker客户端。@param data 数据根。@param host_data 宿主根。@param image 镜像。@param network 网络。@return 无。"""
+    def __init__(self, client, data: Path, host_data: Path, image: str, network: str, *, hostname_lookup=None):
+        """初始化授权适配。@param client Docker客户端。@param data 数据根。@param host_data 宿主根。@param image 镜像。@param network 网络。@param hostname_lookup 可选账号环境主机名查询回调。@return 无。"""
         self.client, self.data, self.host_data = client, data, host_data
         self.image, self.network = image, network
+        self.hostname_lookup = hostname_lookup
         self.root = data / 'agy-auth'
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         info = self.root.lstat()
         if self.root.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077:
             raise ValueError('AGY 私有操作根权限无效')
+        self.profiles = self.root / 'profiles'
+        self.profiles.mkdir(mode=0o700, exist_ok=True)
         self.guard = threading.Lock()
         self._reap()
+
+    def _profile_dir(self, account_id: int) -> Path:
+        folder = self.profiles / f'account-{account_id}'
+        folder.mkdir(mode=0o700, exist_ok=True)
+        return folder
+
+    def _profile_hostname(self, account_id: int) -> str:
+        """优先复用该 AGY 账号环境的持久主机名，否则生成并持久化固定主机名。"""
+        if callable(self.hostname_lookup):
+            try:
+                candidate = self.hostname_lookup(account_id)
+                if isinstance(candidate, str) and _HOSTNAME_RE.fullmatch(candidate.strip()):
+                    return candidate.strip()
+            except Exception:
+                pass
+        folder = self._profile_dir(account_id)
+        meta_path = folder / 'profile.json'
+        try:
+            saved = self._read(meta_path)
+            host = saved.get('hostname')
+            if isinstance(host, str) and _HOSTNAME_RE.fullmatch(host):
+                return host
+        except (FileNotFoundError, OSError, ValueError):
+            pass
+        host = f'agy-{account_id}-{secrets.token_hex(3)}'
+        atomic_json(meta_path, {'hostname': host})
+        return host
+
+    def _seed_profile(self, home: Path, account_id: int | None) -> None:
+        """将账号持久非敏感设备骨架（installation_id/jetski_state 等）预置到本次 HOME。"""
+        if type(account_id) is not int or account_id < 1:
+            return
+        state_root = self._profile_dir(account_id) / 'state'
+        if not state_root.is_dir() or state_root.is_symlink():
+            return
+        for rel in _PROFILE_IDENTITY_FILES:
+            src = state_root / rel
+            try:
+                if src.is_symlink() or not src.is_file():
+                    continue
+                if src.stat().st_size > 65536:
+                    continue
+                raw = src.read_bytes()
+            except OSError:
+                continue
+            dst = home / rel
+            dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            dst.write_bytes(raw)
+            dst.chmod(0o600)
+
+    def _sync_profile(self, home: Path, account_id: int | None) -> None:
+        """仅将白名单内的非敏感设备身份文件回写至账号持久骨架，严禁保存凭据或日志。"""
+        if type(account_id) is not int or account_id < 1 or not home.is_dir() or home.is_symlink():
+            return
+        home_real = home.resolve()
+        state_root = self._profile_dir(account_id) / 'state'
+        state_root.mkdir(mode=0o700, exist_ok=True)
+        for rel in _PROFILE_IDENTITY_FILES:
+            src = home / rel
+            try:
+                if src.is_symlink() or not src.is_file() or not src.resolve().is_relative_to(home_real):
+                    continue
+                if src.stat().st_size > 65536:
+                    continue
+                raw = src.read_bytes()
+            except OSError:
+                continue
+            dst = state_root / rel
+            dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            tmp = dst.with_name(f'.{dst.name}.{uuid.uuid4().hex}.tmp')
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            try:
+                os.write(fd, raw)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, dst)
 
     def _read(self, path: Path) -> dict:
         """读取受限普通操作文件，拒绝链接及共享权限。"""
@@ -325,7 +441,7 @@ class AgyAuthManager:
                         else:
                             state['phase'] = 'expired'
                         atomic_json(path, state)
-                    elif state.get('kind') == 'verification' and age > 120:
+                    elif state.get('kind') in ('verification', 'quota') and age > 120:
                         self._stop(state)
                         shutil.rmtree(path.parent)
             except AgyOperationBusy:
@@ -365,6 +481,8 @@ class AgyAuthManager:
         home, workspace = folder / 'home', folder / 'workspace'
         home.mkdir(mode=0o700, exist_ok=True)
         workspace.mkdir(mode=0o700, exist_ok=True)
+        account_id = state.get('account_id')
+        self._seed_profile(home, account_id)
         if document is not None:
             atomic_json(home / TOKEN_PATH, document)
         for path in [home, workspace, *home.rglob('*')]:
@@ -374,19 +492,24 @@ class AgyAuthManager:
         name = 'bench-agy-auth-' + state['operation_id']
         environment = {'HOME': '/home/agy', 'USER': 'agy', 'LANG': 'C.UTF-8', 'TERM': 'xterm-256color',
             'AGY_CLI_DISABLE_AUTO_UPDATE': 'true', 'ANTIGRAVITY_REMOTE_OOB_AUTH': 'true',
-            'SSH_CONNECTION': '127.0.0.1 1 127.0.0.1 2', 'ANTIGRAVITY_SERVER_CSRF_TOKEN': secrets.token_urlsafe(32),
-            'NO_PROXY': '127.0.0.1,localhost'}
+            'SSH_CONNECTION': '127.0.0.1 1 127.0.0.1 2', 'NO_PROXY': '127.0.0.1,localhost'}
+        if state.get('kind') != 'quota':
+            environment['ANTIGRAVITY_SERVER_CSRF_TOKEN'] = secrets.token_urlsafe(32)
         if state.get('proxy_url'):
             environment.update(HTTP_PROXY=state['proxy_url'], HTTPS_PROXY=state['proxy_url'], ALL_PROXY=state['proxy_url'])
         state.update(container=name, phase='starting', source_version=source_version)
         atomic_json(folder / 'state.json', state)
         bootstrap = 'import hashlib,os,sys; p=sys.argv[1]; f=open(p,"rb"); h=hashlib.file_digest(f,"sha256").hexdigest(); f.close(); h==sys.argv[2] or sys.exit(2); os.execv(p,[p]+sys.argv[3:])'
+        extra = {}
+        if type(account_id) is int and account_id >= 1:
+            extra['hostname'] = self._profile_hostname(account_id)
         # 临时认证容器位于独立桥接 netns，主动开启 TCP PMTU 黑洞探测（2）以防代理或上游链路遇低 MTU 冻结。
         container = self.client.containers.run(self.image, native_args if native_args is not None else ([] if interactive else ['--input-format', 'stream-json', '--output-format', 'stream-json']),
             entrypoint=['python3', '-c', bootstrap, binary, expected_sha256], name=name,
             user='1001:1001', detach=True, stdin_open=True, tty=interactive, read_only=True,
             tmpfs={'/tmp': 'rw,nosuid,nodev,noexec,size=128m'}, cap_drop=['ALL'], security_opt=['no-new-privileges:true'],
             network=self.network, sysctls={'net.ipv4.tcp_mtu_probing': '2'}, mem_limit='512m', pids_limit=256, environment=environment,
+            **extra,
             labels={'vibebench.agy-operation': state['operation_id']},
             volumes={str(self.host_data / home.relative_to(self.data)): {'bind': '/home/agy', 'mode': 'rw'},
                 str(self.host_data / workspace.relative_to(self.data)): {'bind': '/workspace', 'mode': 'rw'}}, working_dir='/workspace')
@@ -532,8 +655,10 @@ class AgyAuthManager:
                 if path.exists():
                     document = native_document(self._read(path))
                     self._stop(state)
+                    self._sync_profile(folder / 'home', state.get('account_id'))
                     # 授权成功以同线路的已认证身份为准，目录由账号管理流程另行读取。
-                    verified = self.verify(document, state['proxy_url'], identity_only=True)
+                    verified = self.verify(document, state['proxy_url'], identity_only=True,
+                        account_id=state.get('account_id'))
                     # 对账读取同一份核验回执，避免依赖重启后丢失的网关会话。
                     result = {'document': document, **verified, 'proxy_url': state['proxy_url']}
                     atomic_json(folder / 'result.json', result)
@@ -543,7 +668,7 @@ class AgyAuthManager:
                 time.sleep(.1)
             raise ValueError('AGY 原生认证仍待完成，请查询原会话')
 
-    def _model_names(self, access: dict, proxy_url: str) -> list[str]:
+    def _model_names(self, access: dict, proxy_url: str, *, account_id: int | None = None) -> list[str]:
         """在独立受限容器内读取已认证凭据可见的 CLI 模型名。"""
         from docker.errors import APIError
         from requests.exceptions import RequestException
@@ -552,6 +677,8 @@ class AgyAuthManager:
         folder = self._folder(identity)
         folder.mkdir(mode=0o700)
         state = {'kind': 'verification', 'operation_id': identity, 'created_at': time.time(), 'proxy_url': proxy_url}
+        if account_id is not None:
+            state['account_id'] = account_id
         try:
             container = self._launch(folder, state, interactive=False, document=access, native_args=['models'])
             if container.wait(timeout=25).get('StatusCode') != 0:
@@ -562,10 +689,61 @@ class AgyAuthManager:
             return []
         finally:
             self._stop(state)
+            self._sync_profile(folder / 'home', account_id)
             shutil.rmtree(folder)
 
-    def verify(self, document: dict, proxy_url: str, *, include_quota: bool = False, identity_only: bool = False) -> dict:
-        """使用 AT-only 原生进程读取账号状态。@param document 原生凭据。@param proxy_url 固定代理。@param include_quota 同时读取平台额度。@param identity_only 只核验认证身份。@return 真实身份及所请求的观测。"""
+    def quota(self, document: dict, proxy_url: str, *, account_id: int | None = None) -> dict:
+        """通过单次原厂 agy-1.5.20 -p /usage --output-format json 查询共享额度，自然退出并复用账号持久设备骨架。"""
+        from docker.errors import APIError
+        from requests.exceptions import RequestException
+
+        document = native_document(document)
+        expiry = datetime.fromisoformat(document['token']['expiry'].replace('Z', '+00:00')).timestamp()
+        if expiry <= time.time() + 60:
+            raise ValueError('AGY 访问凭据有效期不足')
+        try:
+            image = self.client.images.get(self.image)
+            labels = getattr(image, 'labels', None)
+            if isinstance(labels, dict) and not {'agy', TUI_BACKEND}.intersection(
+                    (labels.get(CANDIDATE_LABEL) or '').split(',')):
+                return self.verify(document, proxy_url, include_quota=True, account_id=account_id)
+        except Exception:
+            pass
+        identity = uuid.uuid4().hex
+        folder = self._folder(identity)
+        folder.mkdir(mode=0o700)
+        state = {'kind': 'quota', 'operation_id': identity, 'created_at': time.time(), 'proxy_url': proxy_url}
+        if account_id is not None:
+            state['account_id'] = account_id
+        access = copy.deepcopy(document)
+        access['token'].pop('refresh_token', None)
+        observed_at_ms = int(time.time() * 1000)
+        try:
+            container = self._launch(folder, state, interactive=False, document=access,
+                native_args=['-p', '/usage', '--output-format', 'json', '--print-timeout', '25s'])
+            try:
+                status_code = container.wait(timeout=35).get('StatusCode')
+            except (APIError, RequestException, TimeoutError):
+                raise ValueError('AGY 平台额度读取失败') from None
+            if status_code != 0:
+                raise ValueError('AGY 平台额度读取失败')
+            try:
+                raw_stdout = container.logs(stdout=True, stderr=False)[:1048576].decode(errors='replace')
+            except TypeError:
+                raw_stdout = container.logs()[:1048576].decode(errors='replace')
+        finally:
+            self._stop(state)
+            self._sync_profile(folder / 'home', account_id)
+            shutil.rmtree(folder)
+
+        from agy_runtime.models import decode_cli_usage_quota
+
+        decoded = _parse_cli_json(raw_stdout)
+        return {'platform_quota': decode_cli_usage_quota(decoded, observed_at_ms)}
+
+    def verify(self, document: dict, proxy_url: str, *, include_quota: bool = False, identity_only: bool = False,
+               account_id: int | None = None) -> dict:
+        """使用 AT-only 原生进程读取账号状态。@param document 原生凭据。@param proxy_url 固定代理。@param include_quota 同时读取平台额度。@param identity_only 只核验认证身份。@param account_id 可选账号ID以复用持久设备骨架。@return 真实身份及所请求的观测。"""
         document = native_document(document)
         expiry = datetime.fromisoformat(document['token']['expiry'].replace('Z', '+00:00')).timestamp()
         if expiry <= time.time() + 60:
@@ -574,6 +752,8 @@ class AgyAuthManager:
         folder = self._folder(identity)
         folder.mkdir(mode=0o700)
         state = {'kind': 'verification', 'operation_id': identity, 'created_at': time.time(), 'proxy_url': proxy_url}
+        if account_id is not None:
+            state['account_id'] = account_id
         access = copy.deepcopy(document)
         access['token'].pop('refresh_token', None)
         try:
@@ -648,10 +828,11 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
                 pass
         finally:
             self._stop(state)
+            self._sync_profile(folder / 'home', account_id)
             shutil.rmtree(folder)
 
         # 状态服务先退出，避免两份 CLI 争用同一容器的内存。发送模型仍需目录交叉确认。
-        names = self._model_names(access, proxy_url)
+        names = self._model_names(access, proxy_url, account_id=account_id)
         from agy_runtime.models import decode_catalog, decode_media_support, decode_quota
 
         mapping = {}
@@ -724,6 +905,7 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
                 # 原生可能已写入新凭据，随后才在模型目录卡住。确认唯一写者退出后再读取。
                 stage = 'stop_refresh'
                 self._stop(state)
+                self._sync_profile(folder / 'home', account_id)
                 stage = 'credential_file'
                 try:
                     updated = self._refresh_document(folder)
@@ -736,7 +918,7 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
                         'credential_expiry', 'needs_check')
                     raise ValueError('AGY 刷新后的有效期不足')
                 stage = 'identity_check'
-                verified = self.verify(updated, proxy_url, identity_only=True)
+                verified = self.verify(updated, proxy_url, identity_only=True, account_id=account_id)
                 stage = 'receipt'
                 return self._save_refresh_result(folder, state, updated, verified)
             except Exception:
@@ -773,7 +955,7 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
                 status = 'needs_check'
                 raise ValueError('AGY 原刷新材料有效期不足')
             stage = 'identity_check'
-            verified = self.verify(document, state['proxy_url'], identity_only=True)
+            verified = self.verify(document, state['proxy_url'], identity_only=True, account_id=state.get('account_id'))
             stage = 'receipt'
             return self._save_refresh_result(folder, state, document, verified)
         except Exception:
@@ -821,7 +1003,8 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
                         raise ValueError('AGY 候选线路刷新未完成')
                     document = self._refresh_document(folder)
                     self._stop(state)
-                outcome = {'document': document, **self.verify(document, proxy_url), 'proxy_url': proxy_url}
+                    self._sync_profile(folder / 'home', account_id)
+                outcome = {'document': document, **self.verify(document, proxy_url, account_id=account_id), 'proxy_url': proxy_url}
                 atomic_json(folder / 'result.json', outcome)
                 state['phase'] = 'completed'
                 atomic_json(folder / 'state.json', state)
@@ -882,7 +1065,8 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
                 document = self._refresh_document(folder) if (folder / 'home' / TOKEN_PATH).exists() else native_document(self._read(folder / 'input.json'))
             else:
                 document = self._refresh_document(folder) if state['kind'] == 'refresh' else native_document(self._read(folder / 'home' / TOKEN_PATH))
-            verified = self.verify(document, state['proxy_url'], identity_only=state['kind'] == 'authorization')
+            verified = self.verify(document, state['proxy_url'], identity_only=state['kind'] == 'authorization',
+                account_id=account_id)
             outcome = {'document': document, **verified, 'proxy_url': state['proxy_url'], 'account_id': account_id,
                 'generation': generation, 'operation_id': identity}
             atomic_json(folder / 'result.json', outcome)
@@ -919,6 +1103,15 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
             fields = fields | {'replace_proxy'}
         if action == 'start' and 'operation_id' in value and value.get('account_id') is not None:
             fields = fields | {'operation_id'}
+        if action == 'verify':
+            if 'account_id' in value:
+                if type(value['account_id']) is not int or value['account_id'] < 1:
+                    raise ValueError('AGY 管理输入无效')
+                fields = fields | {'account_id'}
+            if 'quota_only' in value:
+                if type(value['quota_only']) is not bool:
+                    raise ValueError('AGY 管理输入无效')
+                fields = fields | {'quota_only'}
         if set(value) != fields:
             raise ValueError('AGY 管理输入无效')
         if 'proxy_url' in value and (not isinstance(value['proxy_url'], str) or len(value['proxy_url']) > 8192 or any(ord(c) < 32 for c in value['proxy_url'])):
@@ -930,6 +1123,10 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
         if action == 'cancel':
             return self.cancel(value['session_id'])
         if action == 'verify':
+            if value.get('quota_only') is True:
+                return self.quota(value['document'], value['proxy_url'], account_id=value.get('account_id'))
+            if 'account_id' in value:
+                return self.verify(value['document'], value['proxy_url'], include_quota=True, account_id=value['account_id'])
             return self.verify(value['document'], value['proxy_url'], include_quota=True)
         if action == 'refresh':
             return self.refresh(value['operation_id'], value['account_id'], value['generation'], value['document'], value['proxy_url'])

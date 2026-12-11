@@ -147,3 +147,73 @@ def decode_quota(summary: dict | None, catalog: dict | None, user_status: dict, 
     sources = sum(key in snapshot for key in ('groups', 'models'))
     snapshot['status'] = ('unavailable', 'partial', 'ok')[sources]
     return snapshot
+
+
+def _cli_reading(value: dict) -> dict:
+    """解析 agy -p /usage --output-format json 的单桶读数（兼容 snake_case 与 camelCase）。"""
+    ratio = value.get('remaining_fraction')
+    if ratio is None:
+        ratio = value.get('remainingFraction')
+    amount = value.get('remaining_amount')
+    if amount is None:
+        amount = value.get('remainingAmount')
+    if isinstance(amount, str) and re.fullmatch(r'[0-9]{1,19}', amount):
+        amount = int(amount)
+    reset = _label(value.get('reset_time') or value.get('resetTime'))
+    try:
+        date = datetime.fromisoformat(reset.replace('Z', '+00:00')) if reset else None
+        reset = date.astimezone(timezone.utc).isoformat() if date and date.tzinfo else None
+    except (ValueError, OverflowError):
+        reset = None
+    return {
+        'remaining_fraction': ratio if type(ratio) in (int, float) and 0 <= ratio <= 1 else None,
+        'remaining_amount': amount if type(amount) is int and amount >= 0 else None,
+        'reset_at': reset,
+    }
+
+
+def decode_cli_usage_quota(payload: dict | None, observed_at_ms: int) -> dict:
+    """解析 agy-1.5.20 -p /usage --output-format json 返回的共享额度快照。
+    @param payload CLI stdout 解析后的顶层 JSON 对象。
+    @param observed_at_ms 本次观测时刻（UTC 毫秒）。
+    @return 管理页兼容的 platform_quota 共享额度增量快照。
+    """
+    if not isinstance(payload, dict) or payload.get('status') != 'SUCCESS' or payload.get('error'):
+        raise ValueError('AGY 平台额度读取失败')
+    command = payload.get('command')
+    if not isinstance(command, dict) or command.get('name') not in ('usage', 'quota'):
+        raise ValueError('AGY 平台额度读取失败')
+    data = command.get('data')
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except ValueError:
+            raise ValueError('AGY 平台额度读取失败') from None
+    entries = data.get('groups') if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        raise ValueError('AGY 平台额度读取失败')
+    groups, seen = [], set()
+    for group in entries:
+        if not isinstance(group, dict):
+            continue
+        name = _label(group.get('name') or group.get('displayName'))
+        if not name or not isinstance(group.get('buckets'), list):
+            continue
+        windows = []
+        for bucket in group['buckets']:
+            if not isinstance(bucket, dict) or bucket.get('disabled') is True:
+                continue
+            identifier = _label(bucket.get('id') or bucket.get('bucketId'))
+            period = bucket.get('window')
+            if not identifier or identifier in seen or period not in ('5h', 'weekly'):
+                continue
+            seen.add(identifier)
+            windows.append({'id': identifier, 'period': period, **_cli_reading(bucket)})
+        if windows:
+            groups.append({'name': name, 'windows': sorted(windows, key=lambda window: window['period'])})
+    return {
+        'checked_at_ms': observed_at_ms,
+        'status': 'ok',
+        'groups': {'observed_at_ms': observed_at_ms, 'items': groups},
+    }
+
