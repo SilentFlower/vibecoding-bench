@@ -1,5 +1,5 @@
 {
   "schema_version": 1,
-  "version": "v1.60.13",
-  "changes": "- 修复 agy-1.5.20 -p /usage --output-format json 对未启用共享桶输出 proto3/Go 零值时间戳（1970-01-01T00:00:00Z）触发网关每 5 分钟 ResetExpired 循环刷新及前端误显「已重置 · 待刷新」的问题：在 orchestrator（models.py）、gateway（AgyGroupWindowReading）与前端（AgyQuotaRow.vue）三层统一将 <= 1970-01-01T00:00:00Z 哨兵时间归一化为无重置时间，兼容已入库旧读数。\n- 在 AgyAuthManager.quota() 中识别 Google 返回的 Eligibility check failed 并映射为固定安全中文错误文案「AGY 账号需要完成 Google 资格验证」（严禁透出验证 URL/凭据）；数据库迁移合同保持 bench v6 / gateway v27（零库迁移）。"
+  "version": "v1.60.14",
+  "changes": "- 在 AGY Messages 与 Gemini 入口的显式会话解析（RequestSession）中，按最低显式优先级补充识别 x-conversation-id 与 x-astrbot-conversation-id（保持单值与合法性校验、按 token_id 及子代理头隔离、Claude 入口保持不变），避免携带对话头的客户端（如 AstrBot）退化为内容派生会话导致网关省略 client_session、每轮冷重建整段上下文并失去热 Worker 复用与缓存命中。\n- 同步在 AGY 入口诊断头策略（agy_tui_ingress_header_policy）中将 x-conversation-id 与 x-astrbot-conversation-id 标记为入口会话标识候选（context）；数据库迁移合同保持 bench v6 / gateway v27（零库迁移）。"
 }
