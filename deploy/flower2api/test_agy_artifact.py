@@ -5062,6 +5062,77 @@ assert state_db['phase'] == 'active', state_db
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
                        check=True)
 
+    def test_tui_supervisor_ready_emits_credential_relay_capability(self) -> None:
+        """核对 tui_supervisor.main() 在 supervisor_ready 握手按 TokenRelay 可用性声明 tui_credential_relay，
+        且不可停放工具轮不会误发 native_tui_credential_relay。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator/agy_runtime'
+        orchestrator = artifact.REPO / 'services/orchestrator'
+        program = r"""
+import io, json, sys, tempfile
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+sys.path.insert(1, sys.argv[2])
+from agy_runtime import tui_supervisor
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    cfg = root / 'config.json'
+    cfg.write_text(json.dumps({
+        'account_id': 27,
+        'environment_id': 'c491a4ba27a14990b91021804535b3e2',
+        'environment_generation': 15,
+        'source_sha256': tui_supervisor.interactive.SOURCE_SHA,
+        'work_root': str(root / 'work'),
+        'session_root': str(root / 'sessions'),
+        'binary_path': '/bin/true',
+        'max_workers': 1,
+        'memory_mib': 0,
+    }), encoding='utf-8')
+    cfg.chmod(0o600)
+
+    class FakeRelay:
+        def close(self):
+            pass
+
+    class FakePool:
+        def __init__(self, *_a, **_k):
+            pass
+        def close(self):
+            pass
+
+    def capture_ready(relay_factory):
+        buf = io.BytesIO()
+        stdin = io.BytesIO(json.dumps({'schema_version': 1, 'type': 'shutdown'}).encode() + b'\n')
+        fake_stdout = type('S', (), {'buffer': buf})()
+        fake_stdin = type('I', (), {'buffer': stdin})()
+        with (patch.object(sys, 'argv', ['tui_supervisor.py', '--config', str(cfg)]),
+              patch.object(sys, 'stdout', fake_stdout),
+              patch.object(sys, 'stdin', fake_stdin),
+              patch.object(tui_supervisor, 'cgroup_memory', return_value={'max_bytes': 'unlimited'}),
+              patch.object(tui_supervisor, 'ImagePool', FakePool),
+              patch.object(tui_supervisor.token_relay, 'TokenRelay', side_effect=relay_factory)):
+            assert tui_supervisor.main() == 0
+        lines = [json.loads(line) for line in buf.getvalue().decode('utf-8').splitlines() if line.strip()]
+        ready = next(ev for ev in lines if ev.get('type') == 'supervisor_ready')
+        return ready
+
+    ready_on = capture_ready(lambda *_a, **_k: FakeRelay())
+    assert ready_on.get('tui_credential_relay') is True, ready_on
+
+    def fail_relay(*_a, **_k):
+        raise OSError('no openssl')
+    ready_off = capture_ready(fail_relay)
+    assert ready_off.get('tui_credential_relay') is False, ready_off
+
+    # 同时静态校验 native_tui_credential_relay 与 original.relay_enabled 保持同口径
+    src = (Path(sys.argv[1]) / 'tui_supervisor.py').read_text(encoding='utf-8')
+    assert "{'native_tui_credential_relay': True} if original.relay_enabled else {}" in src
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
+                       check=True)
+
     def test_registration_rebuild_matches_frozen_release(self) -> None:
         """禁用站点依赖后实际编译并登记两个候选，核对归档和收据。@return 无。"""
         with tempfile.TemporaryDirectory() as temporary:

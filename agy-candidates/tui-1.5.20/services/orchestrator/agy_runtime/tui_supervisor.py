@@ -1835,7 +1835,8 @@ class TuiSupervisor:
                            'native_tui_tool_can_park': original.parkable,
                            'native_tui_tool_text_followup': original.text_followup,
                            'native_tui_tool_client_args': True,
-                           **({'native_tui_credential_relay': True} if self._relay_options(chosen[3]) else {}),
+                           # 与 original.relay_enabled 保持同口径，避免不可停放工具轮误声明受管刷新导致跨小时续轮被拒。
+                           **({'native_tui_credential_relay': True} if original.relay_enabled else {}),
                            'tool_wait_expires_at_ms': expires, 'cli_model': value['model'], **observed})
                 # 已交付的助手正文只通过摘要参与回填。原调用参数仍由搜索和停放证明使用。
                 answer.clear()
@@ -2173,8 +2174,10 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     owner = TuiSupervisor(read_private(args.config))
+    # 向发送器声明本监督器已就绪的受管刷新能力，否则发送器会按旧内核兼容路径剥离 credential_relay。
     owner.emit('supervisor_ready', tui_tool_handoff=True, tui_tool_history_recovery=True,
                tui_text_timeout_recovery=True, tui_history_fork=True,
+               tui_credential_relay=owner.relay is not None,
                agy_subagent_prompt_protocol=SUBAGENT_PROMPT_PROTOCOL)
     try:
         while line := sys.stdin.buffer.readline(SUPERVISOR_COMMAND_LIMIT + 1):

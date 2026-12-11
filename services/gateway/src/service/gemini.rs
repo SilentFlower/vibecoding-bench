@@ -4271,6 +4271,7 @@ async fn execute(
                 transport,
                 account_svc,
                 snapshot,
+                credential_relay,
                 native_model,
                 system_prompt_policy,
                 gif_frames,
@@ -6055,6 +6056,7 @@ async fn tui_delivered_first_output_timeout_cancels_settles_retry_and_unlocks_re
             transport,
             account_svc,
             snapshot,
+            None,
             AgyModelId::Number(36),
             policy,
             false,
@@ -6486,6 +6488,7 @@ async fn tui_delivered_real_output_clears_deadline_and_continues_long_stream() {
         transport,
         account_svc,
         snapshot,
+        None,
         AgyModelId::Number(36),
         policy,
         false,
@@ -6866,6 +6869,7 @@ async fn tui_hot_continuation_native_tool_mismatch_orphans_and_recovers_via_hist
             transport.clone(),
             account_svc.clone(),
             snapshot.clone(),
+            None,
             AgyModelId::Number(36),
             policy.clone(),
             false,
@@ -7477,6 +7481,7 @@ async fn tui_hot_continuation_system_update_cutover_orphans_pre_delivery_and_pro
                 transport.clone(),
                 account_svc.clone(),
                 snapshot.clone(),
+                None,
                 AgyModelId::Number(36),
                 policy.clone(),
                 false,
@@ -7962,6 +7967,7 @@ async fn tui_tool_history_conflicts_resend_only_before_submission() {
             transport.clone(),
             account_svc.clone(),
             snapshot.clone(),
+            None,
             native,
             policy,
             false,
@@ -8080,6 +8086,7 @@ async fn tui_tool_history_conflicts_resend_only_before_submission() {
         transport.clone(),
         account_svc.clone(),
         snapshot.clone(),
+        None,
         native,
         policy,
         false,
@@ -8100,6 +8107,290 @@ async fn tui_tool_history_conflicts_resend_only_before_submission() {
     .await
     .unwrap();
     assert_eq!(submissions.load(Ordering::SeqCst), before + 1);
+    server.abort();
+}
+
+/// 验证携过期原快照与新鲜受管刷新代次的热续轮遇到 `invalid_access_snapshot` 或热状态失配时，
+/// 会在独立历史分叉前切换为未过期的新代次，避免连续 503 循环或分叉本身因旧快照过期失败。
+/// @return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn tui_expired_hot_relay_rejection_and_conflict_fork_with_fresh_snapshot() {
+    use axum::routing::{get, post};
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    use crate::store::{
+        account_store::AccountStore, db, diagnostics_store::DiagnosticsStore, memory::MemoryStore,
+        settings_store::SettingsStore,
+    };
+
+    fn envelope(id: &str, kind: &str, generation: i64) -> Value {
+        json!({
+            "type": kind,
+            "request_id": id,
+            "account_id": 18,
+            "backend": "agy_tui",
+            "protocol_version": 2,
+            "source_sha256": AGY_CANDIDATE_SHA256,
+            "adapter_revision": "b".repeat(64),
+            "credential_generation": generation,
+            "environment_id": "fixture-env",
+            "environment_generation": 6,
+        })
+    }
+
+    install_default_drivers();
+    let pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    db::migrate(&pool, "sqlite").await.unwrap();
+    sqlx::query(
+        "INSERT INTO accounts(id,name,email,platform,status,token,device_id,concurrency)
+         VALUES(18,'fixture','fixture@example.test','antigravity','active','','',4)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let accounts = Arc::new(AccountStore::new(pool.clone(), "sqlite".into()));
+    let account = accounts.get_by_id(18).await.unwrap();
+    let account_svc = Arc::new(AccountService::new(
+        accounts,
+        Arc::new(MemoryStore::new()),
+        Arc::new(SettingsStore::new(pool.clone())),
+    ));
+    let diagnostics_store = Arc::new(DiagnosticsStore::new(pool.clone()));
+    let service = Arc::new(GeminiService::new(pool));
+    let submissions = Arc::new(AtomicUsize::new(0));
+    let cancels = Arc::new(AtomicUsize::new(0));
+    let submit = {
+        let submissions = submissions.clone();
+        move |headers: HeaderMap, Json(input): Json<Value>| {
+            let submissions = submissions.clone();
+            async move {
+                assert_eq!(input["tui_history_fork"], true);
+                assert!(!headers.contains_key("x-v3-agy-tui-previous-attempt"));
+                // 独立历史分叉必须改用未过期的新代次（generation=90），且不再携带 credential_relay。
+                assert_eq!(input["credential_snapshot"]["credential_generation"], 90);
+                assert_eq!(input["credential_snapshot"]["access_token"], "fresh-token-90");
+                assert!(input.get("credential_relay").is_none());
+                submissions.fetch_add(1, Ordering::SeqCst);
+                let id = input["request"]["request_id"].as_str().unwrap();
+                let mut frame = envelope(id, "native_event", 90);
+                frame["event"] = json!({"type":"gemini_response","data":{"data_base64":STANDARD.encode(
+                    br#"{"candidates":[{"content":{"parts":[{"text":"recovered-ok"}]},"finishReason":"STOP"}]}"#)}});
+                let mut done = envelope(id, "native_event", 90);
+                done["event"] = json!({"type":"completed"});
+                let mut finalized = envelope(id, "job_finalized", 90);
+                finalized["status"] = json!("completed");
+                format!("{frame}\n{done}\n{finalized}\n")
+            }
+        }
+    };
+    let cancel = {
+        let cancels = cancels.clone();
+        move || {
+            let cancels = cancels.clone();
+            async move {
+                cancels.fetch_add(1, Ordering::SeqCst);
+                Json(json!({"accepted": true}))
+            }
+        }
+    };
+    let app = axum::Router::new()
+        .route(
+            "/fixture/:attempt/:code",
+            get(async |Path((attempt, code)): Path<(String, String)>| {
+                let mut rejected = envelope(&attempt, "rejected", 89);
+                rejected["code"] = json!(code);
+                rejected["before_send"] = json!(true);
+                format!("{rejected}\n")
+            }),
+        )
+        .route(AgyOperation::Generate.path(), post(submit))
+        .route("/internal/agy/cancel", post(cancel));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let transport = Arc::new(PreparedTransport::agy_tui_test_fixture(
+        18,
+        endpoint.clone(),
+        "fixture-env".into(),
+        6,
+        false,
+    ));
+    let client = reqwest::Client::new();
+    let token = ApiToken {
+        id: 10,
+        name: "fixture".into(),
+        token: "fixture".into(),
+        allowed_accounts: "18".into(),
+        blocked_accounts: String::new(),
+        status: ApiTokenStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let model = "gemini-4-neon";
+    let revision = "b".repeat(64);
+    let now = runtime_transport::now_ms() as i64;
+    let expired_snapshot = AgyAccessSnapshot {
+        account_id: 18,
+        credential_generation: 89,
+        access_token: "expired-token-89".into(),
+        expires_at: now - 5_000,
+        email: account.email.clone(),
+    };
+    let fresh_relay = AgyAccessSnapshot {
+        account_id: 18,
+        credential_generation: 90,
+        access_token: "fresh-token-90".into(),
+        expires_at: now + 3_600_000,
+        email: account.email.clone(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for (idx, rejection_code) in ["invalid_access_snapshot", "gemini_pending_results_mismatch"]
+        .into_iter()
+        .enumerate()
+    {
+        let call_id = format!("call-{idx}");
+        let tool_body = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "检查配置"}]},
+                {"role": "model", "parts": [{"functionCall": {"id": call_id, "name": "read", "args": {"path": "a.txt"}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"id": call_id, "name": "read", "response": {"content": "ok"}}}]}
+            ],
+            "tools": [{"functionDeclarations": [{"name": "read", "description": "read"}]}],
+        });
+        let attempt = Uuid::new_v4().to_string();
+        let previous = format!("previous-waiting-{idx}");
+        let session = format!("fixture-session-{idx}");
+        let native = AgyModelId::Number(36);
+        let batch = ToolBatch::read(&tool_body).unwrap().unwrap();
+        let key = BatchKey::new(token.id, model, batch.prefix(), &batch.calls);
+        let Continuation::Generate(_, _, mut claim) = service
+            .begin_history(
+                &key,
+                batch.body_key(token.id, model, &tool_body).unwrap(),
+                None,
+                &token,
+                &account,
+                model,
+                &native,
+                ResponseProtocol::Messages,
+                Some(session.as_str()),
+                &call_id,
+                deadline,
+                None,
+                &tool_body,
+            )
+            .unwrap()
+        else {
+            panic!("本轮应持有首个发送权");
+        };
+        claim.begin_submission(&attempt, deadline).await.unwrap();
+        let upstream = client
+            .get(format!("{endpoint}/fixture/{attempt}/{rejection_code}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut output = GeminiOutput {
+            primary: Some(tx),
+            replay: Some(claim.replay.clone()),
+            protocol: ResponseProtocol::Messages,
+            first_output_deadline: None,
+            delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
+            first_output_ready: false,
+        };
+        let admission = acquire_admission(&account_svc, &account, deadline)
+            .await
+            .unwrap();
+        let scheduling = account_svc.begin_agy_scheduling(None, model, false);
+        let trace = TraceContext::for_protocol(
+            diagnostics_store.clone(),
+            "antigravity",
+            "anthropic_messages",
+        );
+        let trace_id = CURRENT_TRACE
+            .scope(trace.clone(), async {
+                diagnostics::current_request_id().unwrap()
+            })
+            .await;
+        let observation = AgyAttemptTrace::begin(
+            Some(&trace),
+            &account,
+            model,
+            &native,
+            transport.execution_location(),
+            expired_snapshot.credential_generation,
+            &AgySystemPromptPolicy::default(),
+            &attempt,
+            &tool_body,
+            false,
+        );
+        drive(
+            upstream,
+            service.clone(),
+            &trace_id,
+            attempt,
+            Utc::now(),
+            Some(trace),
+            observation,
+            false,
+            false,
+            false,
+            None,
+            token.id,
+            account.clone(),
+            RoutedModel {
+                requested: model.into(),
+                resolved: model.into(),
+            },
+            tool_body.clone(),
+            Vec::new(),
+            None,
+            deadline,
+            admission,
+            transport.clone(),
+            account_svc.clone(),
+            expired_snapshot.clone(),
+            Some(fresh_relay.clone()),
+            native,
+            AgySystemPromptPolicy::default(),
+            false,
+            false,
+            scheduling,
+            None,
+            ResponseProtocol::Messages,
+            Some(session),
+            None,
+            false,
+            false,
+            Some((previous.as_str(), revision.as_str())),
+            None,
+            Some(&mut claim),
+            &mut output,
+            stops::VisibleStops::new(&tool_body).unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut received = Vec::new();
+        while let Some(item) = rx.recv().await {
+            received.push(item.unwrap());
+        }
+        assert!(
+            received
+                .iter()
+                .any(|frame| frame.to_string().contains("recovered-ok")),
+            "case {rejection_code}: 分叉恢复应交付新代次生成结果"
+        );
+    }
+    assert_eq!(submissions.load(Ordering::SeqCst), 2);
     server.abort();
 }
 
@@ -11478,6 +11769,7 @@ async fn drive(
     transport: Arc<PreparedTransport>,
     account_service: Arc<AccountService>,
     mut snapshot: AgyAccessSnapshot,
+    credential_relay: Option<AgyAccessSnapshot>,
     native_model: AgyModelId,
     mut system_prompt_policy: AgySystemPromptPolicy,
     gif_frames: bool,
@@ -11934,10 +12226,19 @@ async fn drive(
                     && claim.as_ref().is_some_and(|claim| !claim.receipt.source.is_empty());
                 let successor_takeover = text_successor
                     && (occupied || code == "agy_tui_turn_cancelled");
+                // 旧版或未声明受管刷新能力的内核在原快照过期后可能拒绝热续轮（invalid_access_snapshot），
+                // 若本次已携受管刷新代次且确认发送前未登记，直接转入独立历史并使用新鲜代次自愈，避免连续 503 循环。
+                let expired_hot_relay_rejection = code == "invalid_access_snapshot"
+                    && previous_tui_tool.is_some()
+                    && paired_tools
+                    && claim.is_some()
+                    && credential_relay.is_some()
+                    && snapshot.validate(runtime_transport::now_ms()).is_err();
                 if trusted_tui && unsent_rejection && !history_fork
                     && (event["tui_text_timeout_replay"] != true || successor_takeover)
                     && (text_history && (tui_history_conflict(code) || fork_allowed && occupied
                             || successor_takeover)
+                        || expired_hot_relay_rejection
                         || (gemini_text_history
                             || paired_tools && claim.is_some()
                             // 空闲超回执 TTL 或多轮图文会话的原 .db 已缺失且确认发送前拒绝，直接冷导入自愈。
@@ -11952,6 +12253,43 @@ async fn drive(
                         || complete_history && (fork_allowed || closed_tool_source && occupied
                             || user_followup && occupied))
                 {
+                    // 独立历史分叉不再绑定原热进程，若原快照已过期须先切换为未过期的受管刷新或最新访问代次。
+                    let fork_now = runtime_transport::now_ms();
+                    let refreshed_fork_snapshot = if snapshot.validate(fork_now).is_err() {
+                        let relayed = credential_relay
+                            .as_ref()
+                            .filter(|relayed| {
+                                relayed.account_id == account.id
+                                    && relayed.validate(fork_now).is_ok()
+                            })
+                            .cloned();
+                        let fresh = match relayed {
+                            Some(relayed) => Some(relayed),
+                            None => timeout_at(
+                                first_output_limit.unwrap_or(deadline),
+                                account_service.resolve_agy_access_with_admission(
+                                    account.id,
+                                    false,
+                                    Some(&admission.credentials),
+                                ),
+                            )
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .filter(|relayed| {
+                                relayed.account_id == account.id
+                                    && relayed.validate(fork_now).is_ok()
+                            }),
+                        };
+                        let Some(fresh) = fresh else {
+                            let error = agy_input_rejection(code);
+                            observe_agy_rejection(observation.as_mut(), &error);
+                            return Err(error);
+                        };
+                        Some(fresh)
+                    } else {
+                        None
+                    };
                     // 原生预检已经拒绝这次尝试。独立工作区继续使用同一公开请求的唯一派发权。
                     if let Some(observer) = observation.as_mut() {
                         observer.finish("local_rejected", Some("agy_tui_session"));
@@ -11963,6 +12301,9 @@ async fn drive(
                         tokio::spawn(async move {
                             let _ = transport.cancel_agy(&previous, token_id, until, false).await;
                         });
+                    }
+                    if let Some(fresh) = refreshed_fork_snapshot {
+                        snapshot = fresh;
                     }
                     history_fork = true;
                     reader = resend_generation(
