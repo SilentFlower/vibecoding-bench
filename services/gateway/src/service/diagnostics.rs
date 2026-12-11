@@ -1168,6 +1168,10 @@ impl AttemptTrace {
             "cancelled" if self.trace.interrupted_by_update(end) => Some("system_update".into()),
             "transport_error" if record.error_stage.is_none() => Some("transport".into()),
             _ if record.error_stage.is_some() => record.error_stage,
+            // HTTP < 400 的策略拒绝发生在 SSE 或响应正文中，不能误归为上游响应头拒绝。
+            "upstream_rejected" if record.status_code.is_some_and(|code| code < 400) => {
+                Some("upstream_body".into())
+            }
             "upstream_rejected" => Some("upstream_headers".into()),
             _ => Some("upstream_body".into()),
         };
@@ -2480,5 +2484,81 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"synthetic fa
                 .observation_failures,
             3
         );
+    }
+
+    /// HTTP 200 SSE 流内策略拒绝归类为 upstream_body，HTTP 400/403 拒绝保持 upstream_headers。
+    #[tokio::test]
+    async fn policy_refusal_error_stage_distinguishes_stream_body_from_http_error_headers() {
+        let store = store().await;
+        let sse_refusal = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":2}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        let sse_policy_error = concat!(
+            "event: error\n",
+            "data: {\"type\":\"error\",\"error\":{\"type\":\"content_policy\",\"message\":\"blocked\"}}\n\n"
+        );
+        for (status, body, expected_stage, expected_error_type) in [
+            (
+                StatusCode::OK,
+                sse_refusal,
+                "upstream_body",
+                Some("session_policy_refusal"),
+            ),
+            (
+                StatusCode::OK,
+                sse_policy_error,
+                "upstream_body",
+                Some("session_policy_refusal"),
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                r#"{"type":"error","error":{"type":"content_policy","message":"blocked by usage policy"}}"#,
+                "upstream_headers",
+                Some("session_policy_refusal"),
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                r#"{"type":"error","error":{"type":"permission_error","message":"forbidden"}}"#,
+                "upstream_headers",
+                Some("permission_error"),
+            ),
+        ] {
+            let trace = TraceContext::new(store.clone());
+            let guard = RequestTraceGuard::new(trace.clone());
+            let response = CURRENT_TRACE
+                .scope(trace, async {
+                    let mut attempt =
+                        begin_attempt(&account(), br#"{"model":"claude-sonnet-5","stream":true}"#)
+                            .unwrap();
+                    let response = Response::builder()
+                        .status(status)
+                        .body(Body::from(body))
+                        .unwrap();
+                    attempt.headers(status.as_u16(), response.headers(), vec![]);
+                    guard.wrap(attempt.wrap(response))
+                })
+                .await;
+            let id = response.headers()["x-cc2api-request-id"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(to_bytes(response.into_body(), 4096).await.unwrap(), body);
+            store.flush().await.unwrap();
+            let detail = store.detail(&id).await.unwrap();
+            assert_eq!(detail.request.outcome, "upstream_rejected");
+            assert_eq!(detail.request.error_stage.as_deref(), Some(expected_stage));
+            assert_eq!(detail.attempts.len(), 1);
+            assert_eq!(detail.attempts[0].outcome, "upstream_rejected");
+            assert_eq!(
+                detail.attempts[0].error_type.as_deref(),
+                expected_error_type
+            );
+            assert_eq!(
+                detail.attempts[0].error_stage.as_deref(),
+                Some(expected_stage)
+            );
+        }
     }
 }
