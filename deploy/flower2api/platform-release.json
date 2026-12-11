@@ -1,5 +1,5 @@
 {
   "schema_version": 1,
-  "version": "v1.60.11",
-  "changes": "- 将 AGY 管理侧全部运行时操作（OAuth OOB 授权、换码、刷新、导入以及核验/查额度/拉模型目录）统一迁至镜像内置的 /usr/local/bin/agy-1.5.20（校验 CANDIDATE_SHA256，老镜像无 1.5.20 候选标签时自动回退 1.5.9），线上运行零 1.5.9 进程。\n- 修复账号管理页 OAuth 授权弹窗内「复制链接」及 Token 复制按钮在 HTTP 非安全上下文或剪贴板权限受限时受 Reka 弹窗焦点陷阱拦截导致复制失败的问题：降级临时 textarea 改挂当前弹窗焦点域并显式聚焦选中后恢复原焦点与选区；数据库迁移合同保持 bench v6 / gateway v27（零库迁移）。"
+  "version": "v1.60.12",
+  "changes": "- AGY 常规与手动额度刷新改为单容器调用原厂 /usr/local/bin/agy-1.5.20 -p /usage --output-format json --print-timeout 25s 自然退出，直接解析 command.data.groups 共享额度，不再拉起 stream-json 后台 Language Server 回环 RPC + SIGKILL + models 二次容器（入库核验或模型目录缺失时保留完整 verify）。\n- 为 AGY 管理操作引入按账号持久化的非敏感设备骨架（installation_id、jetski_state.pbtxt、onboarding 等，零凭据/日志落盘并防符号链接逃逸），复用账号环境冻结的 fingerprint.hostname 并全链路透传 account_id，消除每次探测生成新安装 UUID 的指纹异常。\n- 取消对空闲 AGY 账号的 20 分钟无条件后台轮询，改为仅在存在真实推理消费记录（usage_records.started_at > last_observed）且达到 60～75 分钟确定性抖动窗口时才触发 ActiveUsageStale 低频刷新；数据库迁移合同保持 bench v6 / gateway v27（零库迁移）。"
 }
