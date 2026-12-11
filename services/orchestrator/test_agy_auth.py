@@ -1,5 +1,7 @@
 """使用临时私有文件和原生驱动替身验证 AGY 管理操作，不提交模型请求。"""
+import ast
 import copy
+import inspect
 import json
 import os
 import subprocess
@@ -14,7 +16,8 @@ from urllib.parse import urlencode
 
 from requests.exceptions import ReadTimeout
 
-from agy_auth import AgyAuthManager, TOKEN_PATH, authorization_url, native_document, stage_auth_asset
+from agy_auth import (AgyAuthManager, AgyOperationBusy, SAFE_ERROR_MESSAGES, SOURCE_SHA256,
+    TOKEN_PATH, authorization_url, native_document, safe_error_summary, stage_auth_asset)
 from runtime_files import atomic_json
 
 
@@ -521,6 +524,60 @@ class AgyAuthTests(unittest.TestCase):
         self.assertEqual(recovered['proxy_url'],proxy)
         self.manager.verify.assert_called_with(updated, proxy, identity_only=False)
         self.assertEqual(self.manager._launch.call_count,1)
+
+    def test_launch_enables_tcp_mtu_probing_sysctl(self):
+        """临时认证容器启动时开启 net.ipv4.tcp_mtu_probing=2 主动避开低 MTU 黑洞。@return 无。"""
+        self.client.images.get.return_value = SimpleNamespace(
+            labels={'vibebench.agy-auth-source-sha256': SOURCE_SHA256})
+        for interactive, native_args in ((True, None), (False, ['models'])):
+            with self.subTest(interactive=interactive, native_args=native_args):
+                self.client.containers.run.reset_mock()
+                identity = ('a' if interactive else 'b') * 32
+                folder = self.manager._folder(identity)
+                folder.mkdir(mode=0o700)
+                state = {'kind': 'authorization' if interactive else 'verification',
+                    'operation_id': identity, 'created_at': time.time(),
+                    'proxy_url': 'socks5h://synthetic.test:1080'}
+                self.manager._launch(folder, state, interactive=interactive,
+                    document=None if interactive else document(), native_args=native_args)
+                self.client.containers.run.assert_called_once()
+                kwargs = self.client.containers.run.call_args.kwargs
+                self.assertEqual({'net.ipv4.tcp_mtu_probing': '2'}, kwargs.get('sysctls'))
+                self.assertEqual('bridge', kwargs.get('network'))
+                self.assertEqual(['ALL'], kwargs.get('cap_drop'))
+                self.assertTrue(kwargs.get('read_only'))
+
+    def test_safe_error_summary_allows_only_fixed_messages_and_covers_manager_raises(self):
+        """安全错误摘要仅放行固定中文业务错误并覆盖管理器全部分支。@return 无。"""
+        self.assertEqual('AGY 账号状态服务未就绪',
+            safe_error_summary(ValueError('AGY 账号状态服务未就绪')))
+        self.assertEqual('AGY 原操作仍在进行，请读取原会话',
+            safe_error_summary(AgyOperationBusy('AGY 原操作仍在进行，请读取原会话')))
+        self.assertEqual('平台正在维护，等待本次更新完成',
+            safe_error_summary(RuntimeError('平台正在维护，等待本次更新完成'),
+                extra_messages=frozenset({'平台正在维护，等待本次更新完成'})))
+        for sensitive in (
+            ValueError('synthetic-private-code'),
+            ValueError('AGY 账号状态服务未就绪', 'ya29.secret'),
+            ValueError('AGY 账号状态服务未就绪 http://user:pass@proxy:8080'),
+            RuntimeError('Authorization: Bearer secret-token refresh_token=1//rt'),
+            json.JSONDecodeError('Expecting value', '{"code":"secret"}', 0),
+            ReadTimeout('proxy_url=http://u:p@127.0.0.1:8080'),
+            OSError('Permission denied: /data/agy-auth/secret'),
+        ):
+            with self.subTest(error=repr(sensitive)):
+                self.assertIsNone(safe_error_summary(sensitive))
+        # 核验 AgyAuthManager 与 native_document 中抛出的固定中文错误均已纳入白名单。
+        for target in (AgyAuthManager, native_document):
+            tree = ast.parse(inspect.getsource(target))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
+                    if (isinstance(node.exc.func, ast.Name)
+                            and node.exc.func.id in ('ValueError', 'AgyOperationBusy')
+                            and len(node.exc.args) == 1
+                            and isinstance(node.exc.args[0], ast.Constant)
+                            and isinstance(node.exc.args[0].value, str)):
+                        self.assertIn(node.exc.args[0].value, SAFE_ERROR_MESSAGES)
 
 
 if __name__ == '__main__':

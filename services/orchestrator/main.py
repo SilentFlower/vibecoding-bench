@@ -19,6 +19,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import random
 import re
@@ -49,6 +50,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocket
 from native_capture import CaptureExpired, read_capture
 from agy_runtime.capture import read_snapshot as read_agy_snapshot, save_ingress as save_agy_ingress
 from native_capture_policy import capture_enabled as native_capture_enabled
+from agy_auth import ALLOWED_ACTIONS as AGY_AUTH_ACTIONS, safe_error_summary as safe_agy_auth_error_summary
 from agy_environment import lookup as lookup_agy_environment
 from agy_migration import AgyMigrationCoordinator
 from agy_placement import AgyPlacement
@@ -14177,16 +14179,50 @@ async def _agy_auth_cleanup_loop():
         await asyncio.sleep(30)
 
 
+_AGY_AUTH_ROUTE_SAFE_ERRORS = frozenset({
+    "输入超限",
+    "平台正在维护，等待本次更新完成",
+})
+
+
+def _log_agy_auth_warning(action: str, account_id: int | None, error_type: str, reason: str | None = None) -> None:
+    """记录脱敏后的 AGY 原生管理操作告警日志，严禁输出凭据、授权码或代理信息。
+
+    @param action 路由动作名。
+    @param account_id 请求中的正整数账号 ID；未提供或非法时为 None。
+    @param error_type 异常类名或固定错误分类。
+    @param reason 仅限白名单内的安全错误摘要；未命中时省略。
+    @return 无。
+    """
+    safe_action = action if action in AGY_AUTH_ACTIONS else "invalid"
+    # 未命中白名单时仅输出异常类名，防止下游异常正文透出 token、授权码或代理账密。
+    if reason:
+        logging.getLogger(__name__).warning(
+            "AGY 原生操作失败 action=%s account_id=%s error_type=%s reason=%s",
+            safe_action, account_id, error_type, reason)
+    else:
+        logging.getLogger(__name__).warning(
+            "AGY 原生操作失败 action=%s account_id=%s error_type=%s",
+            safe_action, account_id, error_type)
+
+
 @app.post("/internal/v3/agy-auth/{action}")
 async def v3_agy_auth(action: str, request: Request):
     """在受信管理通道执行 AGY 原生账号操作。@param action 操作。@param request 私有输入。@return 有界原生结果。"""
     if not V3_ENABLED or not account_runtime:
+        _log_agy_auth_warning(action, None, "HTTPException", "AGY 管理能力尚未就绪")
         raise HTTPException(503, "AGY 管理能力尚未就绪")
+    account_id: int | None = None
     try:
         payload = await request.body()
         if len(payload) > 65536:
             raise ValueError("输入超限")
         value = json.loads(payload)
+        if isinstance(value, dict):
+            raw_account_id = value.get("account_id")
+            # 仅提取合法正整数账号 ID，避免恶意或异常类型载荷进入日志。
+            if type(raw_account_id) is int and raw_account_id >= 1:
+                account_id = raw_account_id
         def execute():
             """复用部署门禁，私有参数只在本操作内传递。"""
             global _agy_auth_manager
@@ -14198,8 +14234,14 @@ async def v3_agy_auth(action: str, request: Request):
                             account_runtime.image, account_runtime.network)
                 return _agy_auth_manager.handle(action, value)
         return await asyncio.to_thread(execute)
-    except Exception:
-        # 解析及下游错误正文可能含授权码或代理账密，公开响应只给固定状态。
+    except Exception as error:
+        # 解析及下游错误正文可能含授权码或代理账密，日志仅保留白名单摘要或异常类名，公开响应只给固定状态。
+        _log_agy_auth_warning(
+            action,
+            account_id,
+            type(error).__name__,
+            safe_agy_auth_error_summary(error, extra_messages=_AGY_AUTH_ROUTE_SAFE_ERRORS),
+        )
         raise HTTPException(503, "AGY 原生操作未完成，请核对原会话或凭据操作") from None
 
 

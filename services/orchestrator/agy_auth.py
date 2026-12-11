@@ -160,6 +160,94 @@ class AgyOperationBusy(ValueError):
     """原操作仍在持锁执行。"""
 
 
+_ALLOWED_ACTION_FIELDS = {
+    'start': {'proxy_url', 'account_id', 'generation'},
+    'exchange': {'session_id', 'code'},
+    'cancel': {'session_id'},
+    'verify': {'document', 'proxy_url'},
+    'refresh': {'operation_id', 'account_id', 'generation', 'document', 'proxy_url'},
+    'prepare': {'operation_id', 'account_id', 'generation', 'document', 'proxy_url'},
+    'recover': {'operation_id', 'account_id', 'generation'},
+    'recover-status': {'operation_id', 'account_id', 'generation'},
+    'retire': {'operation_id', 'account_id', 'generation'},
+    'proxy-references': {'operations'},
+}
+ALLOWED_ACTIONS = frozenset(_ALLOWED_ACTION_FIELDS)
+
+# 仅放行本模块与底层文件校验中不含动态输入/URL/凭据的固定中文业务错误文案。
+SAFE_ERROR_MESSAGES = frozenset({
+    'AGY 凭据结构无效',
+    'AGY 刷新凭据无效',
+    'AGY 有效期无效',
+    'AGY 私有操作根权限无效',
+    'AGY 私有材料权限或大小无效',
+    'AGY 私有材料格式无效',
+    'AGY 操作归属无效',
+    'AGY 操作锁权限无效',
+    'AGY 原操作仍在进行，请读取原会话',
+    'AGY 操作身份无效',
+    'AGY 原生进程状态待核对',
+    'AGY 原生进程归属不符',
+    '账号镜像尚未提供固定 AGY 授权能力',
+    'AGY 私有目录包含链接',
+    'AGY 授权目标无效',
+    'AGY 授权预占身份无效',
+    'AGY 原授权操作已结束或归属已变化',
+    'AGY 授权会话已满',
+    'AGY 原生授权链接尚未就绪',
+    'AGY 原授权操作归属无效',
+    'AGY 原终止操作归属不符',
+    'AGY 终止归属无效',
+    'AGY 授权码格式无效',
+    'AGY 原授权会话已过期',
+    'AGY 原授权码回执不符',
+    'AGY 原授权操作待核对',
+    'AGY 原生认证仍待完成，请查询原会话',
+    'AGY 访问凭据有效期不足',
+    'AGY 账号状态服务未就绪',
+    'AGY 已认证状态读取失败',
+    'AGY 已认证身份缺失',
+    'AGY 刷新归属无效',
+    'AGY 原刷新操作归属不符',
+    'AGY 原刷新结果待对账',
+    'AGY 刷新后的有效期不足',
+    'AGY 原生刷新结果待对账',
+    'AGY OAuth 明确拒绝原刷新',
+    'AGY 原刷新材料有效期不足',
+    'AGY 导入归属无效',
+    'AGY 原导入操作待核对',
+    'AGY 候选线路刷新未完成',
+    'AGY 原导入结果待核对',
+    'AGY 对账归属无效',
+    'AGY 原操作归属不符',
+    'AGY 原授权回执线路不符',
+    'AGY 原授权码尚待提交',
+    'AGY 原授权操作无效',
+    'AGY 管理输入无效',
+    'AGY 代理配置无效',
+    '私有目录权限或归属无效',
+    '账号文件路径不能包含上级目录',
+})
+
+
+def safe_error_summary(error: BaseException, *, extra_messages: frozenset[str] = frozenset()) -> str | None:
+    """提取白名单内的固定中文业务错误摘要，拒绝透出动态或敏感异常正文。
+
+    @param error 捕获的异常对象。
+    @param extra_messages 调用方补充的固定安全错误文案白名单。
+    @return 命中白名单的固定错误摘要；未命中返回 None。
+    """
+    # 精确匹配异常类型，排除 JSONDecodeError 等 ValueError 子类及第三方库异常正文泄露。
+    if type(error) not in (ValueError, RuntimeError, AgyOperationBusy):
+        return None
+    if len(error.args) != 1 or not isinstance(error.args[0], str):
+        return None
+    message = error.args[0]
+    if message in SAFE_ERROR_MESSAGES or message in extra_messages:
+        return message
+    return None
+
+
 class AgyAuthManager:
     """使用私有操作目录和固定账号镜像管理原生进程。@param client Docker客户端。@param data 私有数据根。@param host_data 宿主挂载根。@param image 账号镜像。@param network 部署网络。"""
 
@@ -289,11 +377,12 @@ class AgyAuthManager:
         state.update(container=name, phase='starting')
         atomic_json(folder / 'state.json', state)
         bootstrap = 'import hashlib,os,sys; p=sys.argv[1]; f=open(p,"rb"); h=hashlib.file_digest(f,"sha256").hexdigest(); f.close(); h==sys.argv[2] or sys.exit(2); os.execv(p,[p]+sys.argv[3:])'
+        # 临时认证容器位于独立桥接 netns，主动开启 TCP PMTU 黑洞探测（2）以防代理或上游链路遇低 MTU 冻结。
         container = self.client.containers.run(self.image, native_args if native_args is not None else ([] if interactive else ['--input-format', 'stream-json', '--output-format', 'stream-json']),
             entrypoint=['python3', '-c', bootstrap, BINARY, SOURCE_SHA256], name=name,
             user='1001:1001', detach=True, stdin_open=True, tty=interactive, read_only=True,
             tmpfs={'/tmp': 'rw,nosuid,nodev,noexec,size=128m'}, cap_drop=['ALL'], security_opt=['no-new-privileges:true'],
-            network=self.network, mem_limit='512m', pids_limit=256, environment=environment,
+            network=self.network, sysctls={'net.ipv4.tcp_mtu_probing': '2'}, mem_limit='512m', pids_limit=256, environment=environment,
             labels={'vibebench.agy-operation': state['operation_id']},
             volumes={str(self.host_data / home.relative_to(self.data)): {'bind': '/home/agy', 'mode': 'rw'},
                 str(self.host_data / workspace.relative_to(self.data)): {'bind': '/workspace', 'mode': 'rw'}}, working_dir='/workspace')
@@ -812,16 +901,9 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
 
     def handle(self, action: str, value: dict) -> dict:
         """分派受信管理请求，严格限定每类输入。@param action 固定操作。@param value 私有请求。@return 原生结果。"""
-        allowed = {'start': {'proxy_url', 'account_id', 'generation'}, 'exchange': {'session_id', 'code'}, 'cancel': {'session_id'},
-            'verify': {'document', 'proxy_url'}, 'refresh': {'operation_id', 'account_id', 'generation', 'document', 'proxy_url'},
-            'prepare': {'operation_id', 'account_id', 'generation', 'document', 'proxy_url'},
-            'recover': {'operation_id', 'account_id', 'generation'},
-            'recover-status': {'operation_id', 'account_id', 'generation'},
-            'retire': {'operation_id', 'account_id', 'generation'},
-            'proxy-references': {'operations'}}
-        if not isinstance(value, dict) or action not in allowed:
+        if not isinstance(value, dict) or action not in _ALLOWED_ACTION_FIELDS:
             raise ValueError('AGY 管理输入无效')
-        fields = allowed[action]
+        fields = _ALLOWED_ACTION_FIELDS[action]
         if action == 'start' and value.get('replace_proxy') is True and value.get('account_id') is not None:
             fields = fields | {'replace_proxy'}
         if action == 'start' and 'operation_id' in value and value.get('account_id') is not None:

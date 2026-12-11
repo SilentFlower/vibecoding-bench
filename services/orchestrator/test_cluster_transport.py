@@ -22,8 +22,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from fastapi import FastAPI, Request
-from httpx import (ASGITransport, AsyncByteStream, AsyncClient, ByteStream, ConnectError, MockTransport,
-                   ReadTimeout, RemoteProtocolError, create_ssl_context)
+from httpx import (ASGITransport, AsyncBaseTransport, AsyncByteStream, AsyncClient, ByteStream, ConnectError,
+                   MockTransport, ReadTimeout, RemoteProtocolError, create_ssl_context)
 from httpx import Response as SenderResponse
 from starlette.responses import Response, StreamingResponse
 from uvicorn import Config, Server
@@ -798,3 +798,62 @@ class ClusterTransportRecoveryTests(_ClusterTransportFixture):
                 self.node.invalidate_tunnel.assert_called_once_with(self.entry.environment_id, pid=123)
                 self.assertEqual(0, self.registry.account_streams(1))
                 self.assertEqual({}, self.gate.active)
+
+    async def test_client_disconnect_during_request_stream_returns_499_without_invalidating_tunnel(self) -> None:
+        """发送器消费请求体流期间调用方断开时返回 499、释放资源且不失效隧道。:return: None。"""
+        received: list[bytes] = []
+        sent_messages: list[dict] = []
+        # 阻塞断连监听协程，确保由 sending.result() 抛出 ClientDisconnect 命中显式捕获分支。
+        hold_watcher = asyncio.Event()
+        calls = 0
+
+        async def receive() -> dict:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return {'type': 'http.request', 'body': b'partial', 'more_body': True}
+            if calls == 2:
+                return {'type': 'http.disconnect'}
+            await hold_watcher.wait()
+            return {'type': 'http.disconnect'}
+
+        async def send(message: dict) -> None:
+            sent_messages.append(message)
+
+        class StreamingTransport(AsyncBaseTransport):
+            """逐块消费转发请求体，复现 UDS 传输流中途收到 ClientDisconnect 的路径。"""
+
+            async def handle_async_request(self, request) -> SenderResponse:
+                """按块迭代请求体流以触发 Starlette 的 ClientDisconnect。:param request: 转发请求。:return: 响应。"""
+                async for chunk in request.stream:
+                    received.append(chunk)
+                return SenderResponse(200, stream=ByteStream(b'unexpected'))
+
+        scope = {
+            'type': 'http',
+            'asgi': {'version': '3.0'},
+            'http_version': '1.1',
+            'method': 'POST',
+            'scheme': 'http',
+            'path': self.path,
+            'raw_path': self.path.encode(),
+            'query_string': b'',
+            'headers': [(key.encode(), value.encode()) for key, value in self.headers().items()],
+            'client': ('127.0.0.1', 12345),
+            'server': ('orchestrator', 80),
+        }
+        try:
+            with patch('cluster_transport.AsyncHTTPTransport', return_value=StreamingTransport()):
+                await self.app(scope, receive, send)
+        finally:
+            hold_watcher.set()
+
+        start = next(message for message in sent_messages if message['type'] == 'http.response.start')
+        body = b''.join(message.get('body', b'') for message in sent_messages if message['type'] == 'http.response.body')
+        self.assertEqual([b'partial'], received)
+        self.assertEqual(499, start['status'])
+        self.assertEqual('调用方已断开', json.loads(body)['detail'])
+        self.node.invalidate_tunnel.assert_not_called()
+        self.assertEqual(0, self.registry.account_streams(1))
+        self.assertEqual({}, self.registry.active)
+        self.assertEqual({}, self.gate.active)

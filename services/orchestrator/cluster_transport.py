@@ -18,6 +18,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from httpx import (AsyncClient, AsyncHTTPTransport, ConnectError, ReadTimeout, RemoteProtocolError,
     RequestError, Timeout, create_ssl_context)
+from starlette.requests import ClientDisconnect
 from starlette.responses import StreamingResponse
 
 from cluster_store import ClusterStore
@@ -423,6 +424,13 @@ def node_transport_router(registry) -> APIRouter:
             await invalidate_tunnel(pid=tunnel_pid if isinstance(error, _INVALIDATE_ERRORS) else None)
             raise HTTPException(502, '节点传输中断，提交结果需要核对',
                 headers={'x-v3-transport-error': 'submitted'}) from None
+        except ClientDisconnect:
+            # 消费请求体流期间调用方先断开并非节点隧道故障，仅收口当前发送任务与资源并返回 499，不失效隧道。
+            if sending is not None and not sending.done():
+                sending.cancel()
+                await asyncio.gather(sending, return_exceptions=True)
+            await cleanup()
+            raise HTTPException(499, '调用方已断开') from None
         except BaseException:
             if sending is not None:
                 sending.cancel()

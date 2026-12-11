@@ -6,7 +6,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
+from requests.exceptions import ReadTimeout
+
 import main
+from agy_auth import AgyOperationBusy
 
 
 class AgyAuthApiTests(unittest.TestCase):
@@ -47,6 +50,144 @@ class AgyAuthApiTests(unittest.TestCase):
 
         with patch.dict(os.environ,{'V3_INTERNAL_TOKEN':secret}), patch.multiple(main,V3_ENABLED=True,
                 account_runtime=SimpleNamespace(),_agy_auth_manager=manager):
+            asyncio.run(run())
+
+    def test_v3_agy_auth_logs_sanitized_warning_without_leaking_secrets(self):
+        """错误返回 503 前输出脱敏结构化告警日志，绝不泄露凭据、授权码或代理账密。@return 无。"""
+        secret = 'synthetic-agy-service-token-' * 2
+        headers = {'Authorization': 'Bearer ' + secret}
+        sensitive_tokens = (
+            secret,
+            'ya29.synthetic-access-token',
+            '1//synthetic-refresh-token',
+            'synthetic-proxy-user',
+            'synthetic-proxy-pass',
+            'http://synthetic-proxy-user:synthetic-proxy-pass@proxy.example.test:8080',
+            'synthetic-oauth-code',
+            'synthetic-account-id-secret',
+            'Bearer-path-secret-token',
+        )
+        sensitive_body = {
+            'operation_id': 'a' * 32,
+            'account_id': 42,
+            'generation': 3,
+            'document': {
+                'auth_method': 'consumer',
+                'token': {
+                    'access_token': 'ya29.synthetic-access-token',
+                    'refresh_token': '1//synthetic-refresh-token',
+                    'expiry': '2099-01-01T00:00:00Z',
+                },
+            },
+            'proxy_url': 'http://synthetic-proxy-user:synthetic-proxy-pass@proxy.example.test:8080',
+        }
+
+        async def run():
+            """依次验证未就绪、安全业务错误、敏感异常、畸形载荷及非法路径参数。@return 无。"""
+            transport = httpx.ASGITransport(app=main.app)
+            async with httpx.AsyncClient(transport=transport, base_url='http://synthetic.test') as client:
+                # 1. 未就绪分支：V3 关闭或运行时未初始化
+                with patch.multiple(main, V3_ENABLED=False, account_runtime=None), \
+                        self.assertLogs('main', level='WARNING') as logs:
+                    response = await client.post('/internal/v3/agy-auth/verify', headers=headers, json={})
+                self.assertEqual(503, response.status_code)
+                self.assertEqual('AGY 管理能力尚未就绪', response.json()['detail'])
+                self.assertEqual(
+                    ['AGY 原生操作失败 action=verify account_id=None error_type=HTTPException reason=AGY 管理能力尚未就绪'],
+                    [record.getMessage() for record in logs.records],
+                )
+
+                # 2. 白名单内的固定中文业务错误（带 account_id）
+                manager = Mock()
+                safe_cases = (
+                    (ValueError('AGY 账号状态服务未就绪'), 'ValueError', 'AGY 账号状态服务未就绪'),
+                    (AgyOperationBusy('AGY 原操作仍在进行，请读取原会话'), 'AgyOperationBusy', 'AGY 原操作仍在进行，请读取原会话'),
+                    (RuntimeError('平台正在维护，等待本次更新完成'), 'RuntimeError', '平台正在维护，等待本次更新完成'),
+                )
+                with patch.multiple(main, V3_ENABLED=True, account_runtime=SimpleNamespace(), _agy_auth_manager=manager):
+                    for error, expected_type, expected_reason in safe_cases:
+                        with self.subTest(case='safe', error_type=expected_type):
+                            manager.handle.side_effect = error
+                            with self.assertLogs('main', level='WARNING') as logs:
+                                response = await client.post(
+                                    '/internal/v3/agy-auth/refresh', headers=headers, json=sensitive_body)
+                            self.assertEqual(503, response.status_code)
+                            messages = [record.getMessage() for record in logs.records]
+                            self.assertEqual([
+                                f'AGY 原生操作失败 action=refresh account_id=42 '
+                                f'error_type={expected_type} reason={expected_reason}'
+                            ], messages)
+                            for marker in sensitive_tokens:
+                                self.assertNotIn(marker, messages[0])
+                                self.assertNotIn(marker, response.text)
+
+                    # 3. 含敏感信息的未白名单异常：仅输出异常类名，严禁输出正文
+                    unsafe_cases = (
+                        (ValueError('Authorization: Bearer ya29.synthetic-access-token refresh_token=1//synthetic-refresh-token'), 'ValueError'),
+                        (RuntimeError('proxy_url=http://synthetic-proxy-user:synthetic-proxy-pass@proxy.example.test:8080 code=synthetic-oauth-code'), 'RuntimeError'),
+                        (ReadTimeout('http://synthetic-proxy-user:synthetic-proxy-pass@proxy.example.test:8080'), 'ReadTimeout'),
+                    )
+                    for error, expected_type in unsafe_cases:
+                        with self.subTest(case='unsafe', error_type=expected_type):
+                            manager.handle.side_effect = error
+                            with self.assertLogs('main', level='WARNING') as logs:
+                                response = await client.post(
+                                    '/internal/v3/agy-auth/refresh', headers=headers, json=sensitive_body)
+                            self.assertEqual(503, response.status_code)
+                            messages = [record.getMessage() for record in logs.records]
+                            self.assertEqual([
+                                f'AGY 原生操作失败 action=refresh account_id=42 error_type={expected_type}'
+                            ], messages)
+                            for marker in sensitive_tokens:
+                                self.assertNotIn(marker, messages[0])
+                                self.assertNotIn(marker, response.text)
+
+                    # 4. 畸形 JSON：记录 JSONDecodeError 且不透出原始授权码
+                    with self.assertLogs('main', level='WARNING') as logs:
+                        response = await client.post(
+                            '/internal/v3/agy-auth/exchange',
+                            headers=headers,
+                            content=b'{"code":"synthetic-oauth-code"',
+                        )
+                    self.assertEqual(503, response.status_code)
+                    messages = [record.getMessage() for record in logs.records]
+                    self.assertEqual(
+                        ['AGY 原生操作失败 action=exchange account_id=None error_type=JSONDecodeError'],
+                        messages,
+                    )
+                    self.assertNotIn('synthetic-oauth-code', messages[0])
+
+                    # 5. 超大请求体：记录固定摘要输入超限且不透出载荷
+                    oversized = b'{"token":"ya29.synthetic-access-token","pad":"' + b'x' * 66000 + b'"}'
+                    with self.assertLogs('main', level='WARNING') as logs:
+                        response = await client.post(
+                            '/internal/v3/agy-auth/verify', headers=headers, content=oversized)
+                    self.assertEqual(503, response.status_code)
+                    messages = [record.getMessage() for record in logs.records]
+                    self.assertEqual(
+                        ['AGY 原生操作失败 action=verify account_id=None error_type=ValueError reason=输入超限'],
+                        messages,
+                    )
+                    self.assertNotIn('ya29.synthetic-access-token', messages[0])
+
+                    # 6. 非法 action 路径参数与非整型 account_id：均被脱敏
+                    manager.handle.side_effect = ValueError('AGY 管理输入无效')
+                    with self.assertLogs('main', level='WARNING') as logs:
+                        response = await client.post(
+                            '/internal/v3/agy-auth/Bearer-path-secret-token',
+                            headers=headers,
+                            json={'account_id': 'synthetic-account-id-secret'},
+                        )
+                    self.assertEqual(503, response.status_code)
+                    messages = [record.getMessage() for record in logs.records]
+                    self.assertEqual(
+                        ['AGY 原生操作失败 action=invalid account_id=None error_type=ValueError reason=AGY 管理输入无效'],
+                        messages,
+                    )
+                    for marker in sensitive_tokens:
+                        self.assertNotIn(marker, messages[0])
+
+        with patch.dict(os.environ, {'V3_INTERNAL_TOKEN': secret}):
             asyncio.run(run())
 
 
