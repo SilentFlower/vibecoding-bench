@@ -549,19 +549,20 @@ class AgyAuthTests(unittest.TestCase):
                 self.assertEqual(['ALL'], kwargs.get('cap_drop'))
                 self.assertTrue(kwargs.get('read_only'))
 
-    def test_launch_uses_1520_candidate_only_for_verification_when_available(self):
-        """镜像携带 1.5.20 候选标签时仅探测走 1.5.20，授权/刷新保持冻结 1.5.9，无标签自动回退。@return 无。"""
+    def test_launch_uses_1520_candidate_for_all_operations_when_available(self):
+        """镜像携带 1.5.20 候选标签时授权、刷新、导入与探测统一走 1.5.20，无标签自动回退 1.5.9。@return 无。"""
         self.client.images.get.return_value = SimpleNamespace(labels={
             'vibebench.agy-auth-source-sha256': SOURCE_SHA256,
             CANDIDATE_LABEL: 'agy,agy_tui',
         })
         cases = [
-            ('verification', False, None, CANDIDATE_BINARY, CANDIDATE_SHA256, CANDIDATE_VERSION),
-            ('verification', False, ['models'], CANDIDATE_BINARY, CANDIDATE_SHA256, CANDIDATE_VERSION),
-            ('authorization', True, None, BINARY, SOURCE_SHA256, '1.5.9'),
-            ('refresh', False, ['models'], BINARY, SOURCE_SHA256, '1.5.9'),
+            ('verification', False, None),
+            ('verification', False, ['models']),
+            ('authorization', True, None),
+            ('refresh', False, ['models']),
+            ('import', False, ['models']),
         ]
-        for idx, (kind, interactive, native_args, exp_bin, exp_sha, exp_ver) in enumerate(cases):
+        for idx, (kind, interactive, native_args) in enumerate(cases):
             with self.subTest(kind=kind, native_args=native_args):
                 self.client.containers.run.reset_mock()
                 identity = f'{idx:x}' * 32
@@ -571,21 +572,24 @@ class AgyAuthTests(unittest.TestCase):
                 self.manager._launch(folder, state, interactive=interactive,
                     document=None if interactive else document(), native_args=native_args)
                 entrypoint = self.client.containers.run.call_args.kwargs['entrypoint']
-                self.assertEqual((exp_bin, exp_sha), (entrypoint[-2], entrypoint[-1]))
-                self.assertEqual(exp_ver, state['source_version'])
+                self.assertEqual((CANDIDATE_BINARY, CANDIDATE_SHA256), (entrypoint[-2], entrypoint[-1]))
+                self.assertEqual(CANDIDATE_VERSION, state['source_version'])
 
-        # 旧镜像缺少 1.5.20 候选标签时，探测自动回退至 1.5.9。
+        # 旧镜像缺少 1.5.20 候选标签时，全部操作自动回退至 1.5.9。
         self.client.images.get.return_value = SimpleNamespace(
             labels={'vibebench.agy-auth-source-sha256': SOURCE_SHA256})
-        self.client.containers.run.reset_mock()
-        identity = '9' * 32
-        folder = self.manager._folder(identity)
-        folder.mkdir(mode=0o700)
-        state = {'kind': 'verification', 'operation_id': identity, 'created_at': time.time(), 'proxy_url': ''}
-        self.manager._launch(folder, state, interactive=False, document=document())
-        entrypoint = self.client.containers.run.call_args.kwargs['entrypoint']
-        self.assertEqual((BINARY, SOURCE_SHA256), (entrypoint[-2], entrypoint[-1]))
-        self.assertEqual('1.5.9', state['source_version'])
+        for idx, (kind, interactive) in enumerate((('verification', False), ('authorization', True)), start=8):
+            with self.subTest(fallback_kind=kind):
+                self.client.containers.run.reset_mock()
+                identity = f'{idx:x}' * 32
+                folder = self.manager._folder(identity)
+                folder.mkdir(mode=0o700)
+                state = {'kind': kind, 'operation_id': identity, 'created_at': time.time(), 'proxy_url': ''}
+                self.manager._launch(folder, state, interactive=interactive,
+                    document=None if interactive else document())
+                entrypoint = self.client.containers.run.call_args.kwargs['entrypoint']
+                self.assertEqual((BINARY, SOURCE_SHA256), (entrypoint[-2], entrypoint[-1]))
+                self.assertEqual('1.5.9', state['source_version'])
 
     def test_decode_quota_restores_proto3_zero_omission_for_model_quota_info(self):
         """单模型 QuotaInfo 的 proto3 省略零值应还原为 0.0，共享桶 oneof 缺失仍保持 None。@return 无。"""

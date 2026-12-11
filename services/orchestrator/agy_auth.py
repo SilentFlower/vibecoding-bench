@@ -360,8 +360,7 @@ class AgyAuthManager:
         if labels.get('vibebench.agy-auth-source-sha256') != SOURCE_SHA256:
             raise ValueError('账号镜像尚未提供固定 AGY 授权能力')
         binary, expected_sha256, source_version = BINARY, SOURCE_SHA256, '1.5.9'
-        if state.get('kind') == 'verification' and {'agy', TUI_BACKEND}.intersection(
-                (labels.get(CANDIDATE_LABEL) or '').split(',')):
+        if {'agy', TUI_BACKEND}.intersection((labels.get(CANDIDATE_LABEL) or '').split(',')):
             binary, expected_sha256, source_version = CANDIDATE_BINARY, CANDIDATE_SHA256, CANDIDATE_VERSION
         home, workspace = folder / 'home', folder / 'workspace'
         home.mkdir(mode=0o700, exist_ok=True)
