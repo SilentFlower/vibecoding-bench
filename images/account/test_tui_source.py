@@ -18,7 +18,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from tui_input_policy import InputRejection, ToolHistoryChangeDetail
-from tui_source import AccountSource, CHUNK_LIMIT, CONTROL_LIMIT, listen
+from tui_source import AccountSource, BODY_LIMIT, CHUNK_LIMIT, CONTROL_LIMIT, INGRESS_BODY_LIMIT, listen
 from tui_messages import ModelResponseError
 
 
@@ -550,6 +550,35 @@ class SourceTests(unittest.TestCase):
             self._write(stream, command)
             self.assertEqual(json.loads(stream.readline())["status"], 200)
         self.assertEqual(self.driver.submitted, 1)
+
+    def test_prepare_accepts_body_above_10_mib_and_rejects_above_ingress_limit(self):
+        """入站准备正文放宽至 100 MiB，超过旧 10 MiB 正常放行，超过 100 MiB 拒绝。@return 无。"""
+        self.assertEqual(INGRESS_BODY_LIMIT, 100 * 1024 * 1024)
+        large = b"x" * (BODY_LIMIT + 1024)
+        with self._connect() as (proof, stream):
+            self._prepare(proof, stream, large)
+            self.assertEqual(json.loads(stream.readline())["kind"], "new")
+        self.assertTrue(self.driver.released.wait(2))
+        with self._connect() as (proof, stream):
+            self.assertTrue(json.loads(stream.readline())["ready"])
+            reservation = {
+                **self.binding,
+                "reservation_id": str(uuid4()),
+                "continuation_only": False,
+                "deadline_unix_ms": int((time.time() + 60) * 1000),
+            }
+            self._write(
+                stream,
+                {
+                    **proof,
+                    "action": "prepare",
+                    "reservation": reservation,
+                    "body_len": INGRESS_BODY_LIMIT + 1,
+                    "body_sha256": hashlib.sha256(b"").hexdigest(),
+                },
+            )
+            self.assertEqual(stream.readline(), b"")
+        self.assertEqual(self.driver.submitted, 0)
 
 
 if __name__ == "__main__":

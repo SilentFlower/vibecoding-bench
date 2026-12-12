@@ -16,7 +16,7 @@ use zstd::stream::{encode_all, read::Decoder as ZstdDecoder};
 
 /// 公共请求的原始字节和各解码层使用同一入站上限。
 pub(crate) const INGRESS_BODY_LIMIT: usize = 100 * 1024 * 1024;
-/// TUI 内部消息、工具记录及诊断读取沿用独立预算。
+/// TUI 内部控制头、工具声明记录及诊断读取沿用独立预算；Messages 请求正文沿用 INGRESS_BODY_LIMIT。
 pub(crate) const REQUEST_BODY_LIMIT: usize = 10 * 1024 * 1024;
 
 const MAX_ENCODING_FRAGMENTS: usize = 32;

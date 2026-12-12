@@ -54,6 +54,7 @@ from tui_messages import (
     MessageInputObservation,
     MODEL_PROTOCOL_HEADERS,
     ModelResponseError,
+    OUTBOUND_BODY_LIMIT,
     SubagentAmbiguousError,
     SubagentBindingError,
     SubagentCapacityError,
@@ -342,15 +343,16 @@ class _Callback(BaseHTTPRequestHandler):
             self.send_error(403)
             return
         try:
+            limit = OUTBOUND_BODY_LIMIT if model else BODY_LIMIT
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= BODY_LIMIT:
+            if not 0 < length <= limit:
                 raise ValueError("回调正文长度无效")
             raw = self.rfile.read(length)
             encoding = self.headers.get("Content-Encoding", "identity").lower()
             if encoding == "gzip":
                 with gzip.GzipFile(fileobj=BytesIO(raw)) as stream:
-                    raw = stream.read(BODY_LIMIT + 1)
-            if encoding not in ("identity", "gzip") or len(raw) > BODY_LIMIT:
+                    raw = stream.read(limit + 1)
+            if encoding not in ("identity", "gzip") or len(raw) > limit:
                 raise ValueError("回调正文编码无效")
             data = json.loads(raw)
             if model:
@@ -361,7 +363,7 @@ class _Callback(BaseHTTPRequestHandler):
                 self.send_response(202)
                 self.end_headers()
                 return
-            fragmented = target.path in ("/begin", "/results") or target.path == "/prompt" and "webSearch" in reply
+            fragmented = target.path in ("/begin", "/results", "/prompt")
             payload = actor.chunk_reply(reply, encoded=True) if fragmented else _json(reply).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")

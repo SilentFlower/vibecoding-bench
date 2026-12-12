@@ -24,10 +24,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tui_input_policy import InputRejection
 from tui_message_json import MessageJSON
 from tui_messages import (
+    INGRESS_BODY_LIMIT,
     MODEL_PROTOCOL_HEADERS,
     MODEL_VERSION_HEADERS,
     ModelResponseError,
     OAUTH_FILE_LIMIT,
+    OUTBOUND_BODY_LIMIT,
     SubagentAmbiguousError,
     SubagentBindingError,
     SubagentCapacityError,
@@ -345,7 +347,7 @@ class AccountSource:
                 return
             reservation = {**reservation, "claude_subagent_prompt": (prompt["position"], prompt["text"])}
         size = prepared["body_len"]
-        if type(size) is not int or not 0 < size <= BODY_LIMIT:
+        if type(size) is not int or not 0 < size <= INGRESS_BODY_LIMIT:
             return
         body = reader.read(size)
         if (
@@ -565,7 +567,7 @@ class AccountSource:
                 return None
             size = decision["body_len"]
             attempt_id = decision.get("attempt_id")
-            if (type(size) is not int or not 0 < size <= BODY_LIMIT
+            if (type(size) is not int or not 0 < size <= OUTBOUND_BODY_LIMIT
                     or (error is None and attempt_id is not None)
                     or (error is not None and (
                         not isinstance(attempt_id, str) or str(UUID(attempt_id)) != attempt_id

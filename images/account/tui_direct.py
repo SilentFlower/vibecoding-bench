@@ -20,7 +20,7 @@ from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 from passthrough import ProxyConfig, RelayError, open_upstream, relay_streams
-from tui_messages import BODY_LIMIT, ModelResponseError, encode, same_json_value, passive_quota_headers
+from tui_messages import BODY_LIMIT, OUTBOUND_BODY_LIMIT, ModelResponseError, encode, same_json_value, passive_quota_headers
 from tui_workspace_launch import HistoryReplay, _owned_dir, _owned_file, _project_history_dir
 
 
@@ -188,6 +188,7 @@ class DirectModel:
         self.proxy = None
         self.permit_step = None
         self.permit_parts = []
+        self.permit_bytes = 0
 
     def bind_transcript(self, prepare, config, work, native_id):
         """绑定本进程实际使用的原生档案。@param prepare 原历史选择器。@param config 私有配置目录。
@@ -441,15 +442,20 @@ class DirectModel:
             with actor.changed:
                 step, _ = self._current(sending=True)
                 if self.permit_step is not step:
-                    self.permit_step, self.permit_parts = step, []
+                    self.permit_step, self.permit_parts, self.permit_bytes = step, [], 0
                 if (payload.get('url') not in MODEL_PATHS or type(payload.get('part')) is not int
                         or payload['part'] != len(self.permit_parts)):
                     raise DirectRejected('原生正文分段不属于本步骤')
-                self.permit_parts.append(payload['body_part'])
+                part = payload['body_part']
+                self.permit_bytes += len(part.encode('utf-8'))
+                if self.permit_bytes > OUTBOUND_BODY_LIMIT:
+                    self.permit_step, self.permit_parts, self.permit_bytes = None, [], 0
+                    raise DirectRejected('原生正文分段超出上限')
+                self.permit_parts.append(part)
                 if payload.get('last') is not True:
                     return {}
                 payload = {'url': payload['url'], 'body': ''.join(self.permit_parts)}
-                self.permit_step, self.permit_parts = None, []
+                self.permit_step, self.permit_parts, self.permit_bytes = None, [], 0
         if payload.get('url') not in MODEL_PATHS or not isinstance(payload.get('body'), str):
             raise DirectRejected('模型目标或正文不属于本步骤')
         body = json.loads(payload['body'])
@@ -824,7 +830,7 @@ class DirectModel:
         self.projection = None
         self.repair_input = self.repair_tools = None
         self.retry_history = self.history_text = self.original_rejection = None
-        self.permit_step, self.permit_parts = None, []
+        self.permit_step, self.permit_parts, self.permit_bytes = None, [], 0
 
     def interrupted_tool(self, step):
         """核对原进程旁读的截断标记。@param step 已退场的投影步骤。@return 是否为同一 HTTPS 响应。"""

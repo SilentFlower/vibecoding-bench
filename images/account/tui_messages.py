@@ -13,6 +13,8 @@ from tui_cache_policy import direct_run_ttl, ephemeral_marker, model_body
 from tui_input_policy import InputRejection, native_input, project_documents, validate_api, validate_api_row
 
 
+INGRESS_BODY_LIMIT = 100 * 1024 * 1024
+OUTBOUND_BODY_LIMIT = 128 * 1024 * 1024
 BODY_LIMIT = 10 * 1024 * 1024
 SIGNATURE_ERROR_BODY_LIMIT = 1024 * 1024
 OAUTH_FILE_LIMIT = 8192

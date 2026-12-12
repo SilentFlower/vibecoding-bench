@@ -12,6 +12,7 @@ from types import MethodType, SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+import tui_direct
 from tui_direct import DirectModel, DirectRejected, MODEL_PATHS, _policy_response
 from tui_messages import ModelResponseError, WireStep
 from tui_session import _Actor
@@ -890,3 +891,17 @@ class DirectModelTests(TestCase):
                          [{"type": "thinking_delta", "thinking": source["thinking"]},
                           {"type": "signature_delta", "signature": source["signature"]}])
         self.assertEqual(self.events[4], {"type": "content_block_stop", "index": 0})
+
+    def test_chunked_offer_enforces_outbound_body_limit(self):
+        """分段 /transport/offer 在 128 MiB 出站预算内重组，超限时拒绝并清空暂存分段。@return 无。"""
+        self.assertEqual(tui_direct.OUTBOUND_BODY_LIMIT, 128 * 1024 * 1024)
+        self.direct.started.set()
+        self.direct.authorized_turn = (self.step, self.step.native)
+        with patch.object(tui_direct, 'OUTBOUND_BODY_LIMIT', 32):
+            self.assertEqual(
+                self.direct.permit({'url': MODEL_PATHS[0], 'body_part': '{"a":"' + 'x' * 16, 'part': 0, 'last': False}, scoped=True),
+                {},
+            )
+            with self.assertRaisesRegex(DirectRejected, '原生正文分段超出上限'):
+                self.direct.permit({'url': MODEL_PATHS[0], 'body_part': 'y' * 20 + '"}', 'part': 1, 'last': True}, scoped=True)
+        self.assertEqual((self.direct.permit_step, self.direct.permit_parts, self.direct.permit_bytes), (None, [], 0))

@@ -35,7 +35,7 @@ use crate::service::native_contract::parse_tui_pressure_reclaim_secs;
 use crate::service::native_signature_repair::{
     SIGNATURE_ERROR_BODY_LIMIT, is_signature_rejection, wire::repair_history,
 };
-use crate::service::request_body_codec::REQUEST_BODY_LIMIT;
+use crate::service::request_body_codec::{INGRESS_BODY_LIMIT, REQUEST_BODY_LIMIT};
 use crate::service::request_session::valid_id;
 use crate::service::runtime_transport::{
     REQUEST_BUDGET_MS, TUI_BODY_POLICY, TUI_GATEWAY_ID_HEADER, TUI_INPUT_FORMAT, TUI_INPUT_POLICY,
@@ -75,6 +75,9 @@ const RESERVATION_HEADER: &str = "x-v3-tui-reservation";
 const HANDOFF_HEADER: &str = "x-v3-tui-handoff-kind";
 const CONTROL_LIMIT: usize = 4096;
 const CHUNK_LIMIT: usize = 64 * 1024;
+/// CLI 组装后的出站请求体（含原生系统词与工具元数据）允许在 100 MiB 入站基础上留出封装余量，
+/// 与 sender HTTP 入口和集群中继的 128 MiB 上限一致。
+const OUTBOUND_BODY_LIMIT: usize = 128 * 1024 * 1024;
 const MAX_RESERVATIONS: usize = 64;
 // 保留有界的已用 ID 到原截止，防止重放重新进入工作源。
 const MAX_RECORDS: usize = 1024;
@@ -970,7 +973,7 @@ impl TuiSender {
             if direct_https && !offer_oauth_file {
                 return Err(unavailable());
             }
-            let body = to_bytes(request.into_body(), REQUEST_BODY_LIMIT)
+            let body = to_bytes(request.into_body(), INGRESS_BODY_LIMIT)
                 .await
                 .map_err(|_| invalid_identity())?;
             if body.is_empty() {
@@ -2262,8 +2265,8 @@ async fn read_initial_reply(
         if repair != Some(true) {
             return Err(source_error());
         }
-        let raw = read_sized_field(connection, &head["body_len"], REQUEST_BODY_LIMIT).await?;
-        let updated = repair_history(&raw, head["direct_history_repair"].as_u64() == Some(1)).filter(|body| body.len() <= REQUEST_BODY_LIMIT);
+        let raw = read_sized_field(connection, &head["body_len"], OUTBOUND_BODY_LIMIT).await?;
+        let updated = repair_history(&raw, head["direct_history_repair"].as_u64() == Some(1)).filter(|body| body.len() <= OUTBOUND_BODY_LIMIT);
         repaired = updated.is_some();
         write_repair_body(connection, updated.as_deref(), None).await?;
         head = read_json(connection).await?;
@@ -2282,7 +2285,7 @@ async fn read_initial_reply(
     if head["error_source"] != source {
         return Err(source_error());
     }
-    let raw = read_sized_field(connection, &head["body_len"], REQUEST_BODY_LIMIT).await?;
+    let raw = read_sized_field(connection, &head["body_len"], OUTBOUND_BODY_LIMIT).await?;
     let rejection =
         read_sized_field(connection, &head["error_len"], SIGNATURE_ERROR_BODY_LIMIT).await?;
     let headers =
@@ -2294,7 +2297,7 @@ async fn read_initial_reply(
         .is_some();
     if !policy_refusal
         && is_signature_rejection(&rejection)
-        && let Some(repaired) = repair_history(&raw, head["direct_history_repair"].as_u64() == Some(1)).filter(|body| body.len() <= REQUEST_BODY_LIMIT)
+        && let Some(repaired) = repair_history(&raw, head["direct_history_repair"].as_u64() == Some(1)).filter(|body| body.len() <= OUTBOUND_BODY_LIMIT)
     {
         return Ok(SourceReply::Signature(SignatureOffer {
             cli_version: tui_status_cli_version(&head),
@@ -2318,7 +2321,7 @@ async fn read_capture_footer(
 ) -> io::Result<(Vec<(String, String)>, Vec<u8>)> {
     let headers_len = connection.read_u32().await? as usize;
     let body_len = connection.read_u32().await? as usize;
-    if headers_len > REQUEST_BODY_LIMIT || body_len == 0 || body_len > REQUEST_BODY_LIMIT {
+    if headers_len > REQUEST_BODY_LIMIT || body_len == 0 || body_len > OUTBOUND_BODY_LIMIT {
         return Err(source_error());
     }
     let mut header = vec![0; headers_len];
@@ -4677,5 +4680,47 @@ mod tests {
             source.cancel(&source.identity()).await,
             Err(AppError::ServiceUnavailable(_))
         ));
+    }
+
+    /// CC V2 预备入站正文与出站采集尾帧均突破旧 10 MiB 限制，对齐 100 MiB / 128 MiB 上限。@return 无。
+    #[tokio::test]
+    async fn prepare_and_capture_footer_accept_body_above_legacy_10_mib_limit() {
+        assert_eq!(INGRESS_BODY_LIMIT, 100 * 1024 * 1024);
+        assert_eq!(OUTBOUND_BODY_LIMIT, 128 * 1024 * 1024);
+        let source = Source::new();
+        let identity = source.identity();
+        let large_body = vec![b'a'; REQUEST_BODY_LIMIT + 1024];
+        let expected_len = large_body.len();
+        let request = Request::builder()
+            .header(RESERVATION_HEADER, header(&identity))
+            .body(Body::from(large_body))
+            .unwrap();
+        let (prepared, received_len) = tokio::join!(
+            source.sender.prepare(&source.binding, Some(&source.config), request),
+            async {
+                let (mut socket, mut reply) = source.receive("prepare").await;
+                let mut buf = vec![0u8; expected_len];
+                socket.read_exact(&mut buf).await.unwrap();
+                assert_eq!(buf.len(), expected_len);
+                reply["kind"] = json!("new");
+                write_json(&mut socket, &reply).await.unwrap();
+                buf.len()
+            });
+        assert_eq!(prepared.unwrap().status(), StatusCode::NO_CONTENT);
+        assert_eq!(received_len, expected_len);
+
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        let mut reader = BufReader::new(reader);
+        let capture_body = vec![b'b'; REQUEST_BODY_LIMIT + 2048];
+        let headers_json = b"[]";
+        let (footer, ()) = tokio::join!(read_capture_footer(&mut reader), async {
+            writer.write_u32(headers_json.len() as u32).await.unwrap();
+            writer.write_u32(capture_body.len() as u32).await.unwrap();
+            writer.write_all(headers_json).await.unwrap();
+            writer.write_all(&capture_body).await.unwrap();
+        });
+        let (pairs, raw) = footer.unwrap();
+        assert!(pairs.is_empty());
+        assert_eq!(raw.len(), REQUEST_BODY_LIMIT + 2048);
     }
 }

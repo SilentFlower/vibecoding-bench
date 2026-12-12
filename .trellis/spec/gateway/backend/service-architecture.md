@@ -418,7 +418,7 @@ src/tlsfp/
 ### 2. Signatures
 
 - 请求专用模块：`service/request_body_codec.rs`；`INGRESS_BODY_LIMIT: usize = 100 * 1024 * 1024`。
-- AGY 接收内部请求信封的 HTTP 接口和监督器标准输入均允许 128 MiB，包含路由元数据与换行。公共 Messages 正文独立按 100 MiB 计量。TUI 响应与诊断沿各自预算读取。
+- AGY 接收内部请求信封的 HTTP 接口和监督器标准输入均允许 128 MiB，包含路由元数据与换行。CC V2 的 `/internal/tui-v2/prepare` 与 `tui_source.py` 入站 Messages 正文同步对齐到 100 MiB（`INGRESS_BODY_LIMIT`），CLI 组装后的出站请求正文（分段交付、签名修复、采集尾帧与回环 `/v1/messages`）允许 128 MiB（`OUTBOUND_BODY_LIMIT`）。公共 Messages 正文独立按 100 MiB 计量。TUI 响应、工具声明与诊断沿各自预算（10 MiB）读取。
 - `RequestBodyEncoding` 实现 Clone／Default；`from_headers(&HeaderMap) -> Result<Self, RequestBodyCodecError>`、`is_encoded(&self) -> bool`、`content_encoding(&self) -> Option<String>`。
 - async `decode(&self, body: Bytes) -> Result<Bytes, RequestBodyCodecError>`；async `encode<'a>(&self, body: &'a [u8]) -> Result<Cow<'a, [u8]>, RequestBodyCodecError>`。
 - `RequestBodyCodecError` 为无字段分类：`InvalidEncoding`／`UnsupportedEncoding`／`TooLarge`／`InvalidBody`／`Internal`；Gateway 的 `request_body_codec_error_response` 映射为 Anthropic error object。
