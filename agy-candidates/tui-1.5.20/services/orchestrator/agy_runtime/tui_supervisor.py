@@ -759,7 +759,7 @@ class TuiSupervisor:
                 # 物理工作区与公开会话分开，原回填仍由原作业按公开会话领取。
                 if history_fork:
                     checkpoint_scope = _digest([scope, request_id])
-                elif history and value['messages_history']:
+                elif history:
                     checkpoint_scope = self._history_workspace(scope, history)
                 if checkpoint_scope != scope:
                     value['history_origin'] = scope
@@ -1635,8 +1635,7 @@ class TuiSupervisor:
                 # 待恢复轮先核对完整前文，再区分原样重发和字面相同的独立消息。
                 keys = []
                 value['history_prompt_key'] = True
-            elif (not verified_history and previous and previous.get('history_prompt_key') is True
-                    and value['messages_history']):
+            elif not verified_history and previous and previous.get('history_prompt_key') is True:
                 full_key = _history_key(value['body']['contents'])
                 known_history = previous.get('history_key') or previous.get('stop_history_key')
                 if history and known_history and _history_key(history) == known_history:

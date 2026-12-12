@@ -1455,6 +1455,26 @@ fn has_tool_result(body: &Value) -> bool {
     })
 }
 
+/// 检查最后一个模型轮之后（或无模型轮时的整段输入）是否包含工具结果。
+/// @param body Gemini 形态请求体。
+/// @return 当前尾轮存在工具结果（含无前置模型轮的孤立结果）时为真。
+fn has_trailing_tool_result(body: &Value) -> bool {
+    let Some(contents) = body["contents"].as_array() else {
+        return false;
+    };
+    let start = contents
+        .iter()
+        .rposition(|content| content["role"] == "model")
+        .map_or(0, |index| index + 1);
+    contents[start..].iter().any(|content| {
+        content["parts"].as_array().is_some_and(|parts| {
+            parts
+                .iter()
+                .any(|part| part.get("functionResponse").is_some())
+        })
+    })
+}
+
 fn paired_tool_history(body: &Value) -> bool {
     ToolBatch::read(body)
         .ok()
@@ -8833,6 +8853,336 @@ async fn tui_tool_history_conflicts_resend_only_before_submission() {
     server.abort();
 }
 
+/// 校验尾轮工具结果判定：历史已完结工具轮不阻断普通续问，尾轮工具结果与无模型轮孤立结果继续拦截。@return 无。
+#[test]
+fn has_trailing_tool_result_only_inspects_turns_after_last_model() {
+    let historical_tools_then_text = json!({"contents": [
+        {"role": "user", "parts": [{"text": "先查一下"}]},
+        {"role": "model", "parts": [{"functionCall": {"id": "c1", "name": "Read", "args": {}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"id": "c1", "name": "Read", "response": {"ok": true}}}]},
+        {"role": "model", "parts": [{"text": "已查完"}]},
+        {"role": "user", "parts": [{"text": "继续下一步"}]}
+    ]});
+    assert!(has_tool_result(&historical_tools_then_text));
+    assert!(!has_trailing_tool_result(&historical_tools_then_text));
+
+    let trailing_tool = json!({"contents": [
+        {"role": "user", "parts": [{"text": "先查一下"}]},
+        {"role": "model", "parts": [{"functionCall": {"id": "c1", "name": "Read", "args": {}}}]},
+        {"role": "user", "parts": [
+            {"functionResponse": {"id": "c1", "name": "Read", "response": {"ok": true}}},
+            {"text": "附言"}
+        ]}
+    ]});
+    assert!(has_trailing_tool_result(&trailing_tool));
+
+    let orphan_without_model = json!({"contents": [
+        {"role": "user", "parts": [{"functionResponse": {"id": "c1", "name": "Read", "response": {}}}]},
+        {"role": "user", "parts": [{"text": "继续"}]}
+    ]});
+    assert!(has_trailing_tool_result(&orphan_without_model));
+
+    let pure_text = json!({"contents": [
+        {"role": "user", "parts": [{"text": "原问题"}]},
+        {"role": "model", "parts": [{"text": "原回答"}]},
+        {"role": "user", "parts": [{"text": "继续"}]}
+    ]});
+    assert!(!has_trailing_tool_result(&pure_text));
+}
+
+/// 验证含历史工具调用的 Gemini 普通续问与 Messages 图文缺失会话均可在发送前冲突时自动 history_fork 自愈，
+/// 而进度后冲突与尾轮未配对工具结果继续按 409 拒绝。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn tui_gemini_historical_tool_followup_recovers_via_history_fork() {
+    use axum::routing::{get, post};
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    use crate::store::{
+        account_store::AccountStore, db, diagnostics_store::DiagnosticsStore, memory::MemoryStore,
+        settings_store::SettingsStore,
+    };
+
+    fn envelope(id: &str, kind: &str) -> Value {
+        json!({
+            "type": kind,
+            "request_id": id,
+            "account_id": 18,
+            "backend": "agy_tui",
+            "protocol_version": 2,
+            "source_sha256": AGY_CANDIDATE_SHA256,
+            "adapter_revision": "a".repeat(64),
+            "credential_generation": 3,
+            "environment_id": "fixture-env",
+            "environment_generation": 6,
+        })
+    }
+
+    install_default_drivers();
+    let pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    db::migrate(&pool, "sqlite").await.unwrap();
+    sqlx::query(
+        "INSERT INTO accounts(id,name,email,platform,status,token,device_id,concurrency)
+                 VALUES(18,'fixture','fixture@example.test','antigravity','active','','',4)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let accounts = Arc::new(AccountStore::new(pool.clone(), "sqlite".into()));
+    let account = accounts.get_by_id(18).await.unwrap();
+    let account_svc = Arc::new(AccountService::new(
+        accounts,
+        Arc::new(MemoryStore::new()),
+        Arc::new(SettingsStore::new(pool.clone())),
+    ));
+    let diagnostics_store = Arc::new(DiagnosticsStore::new(pool.clone()));
+    let service = Arc::new(GeminiService::new(pool));
+    let submissions = Arc::new(AtomicUsize::new(0));
+    let submit = {
+        let submissions = submissions.clone();
+        move |headers: HeaderMap, Json(input): Json<Value>| {
+            let submissions = submissions.clone();
+            async move {
+                assert_eq!(input["tui_history_fork"], true);
+                assert!(!headers.contains_key("x-v3-agy-tui-previous-attempt"));
+                assert_eq!(input["body"]["contents"].as_array().unwrap().len(), 5);
+                submissions.fetch_add(1, Ordering::SeqCst);
+                let id = input["request"]["request_id"].as_str().unwrap();
+                let mut frame = envelope(id, "native_event");
+                frame["event"] = json!({"type":"gemini_response","data":{"data_base64":STANDARD.encode(
+                    br#"{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"#)}});
+                let mut done = envelope(id, "native_event");
+                done["event"] = json!({"type":"completed"});
+                let mut finalized = envelope(id, "job_finalized");
+                finalized["status"] = json!("completed");
+                format!("{frame}\n{done}\n{finalized}\n")
+            }
+        }
+    };
+    let app = axum::Router::new()
+        .route(
+            "/fixture/:attempt/:code/:progress",
+            get(
+                async |Path((attempt, code, progress)): Path<(String, String, u8)>| {
+                    let mut rejected = envelope(&attempt, "rejected");
+                    rejected["code"] = json!(code);
+                    if progress == 0 {
+                        return format!("{rejected}\n");
+                    }
+                    let mut accepted = envelope(&attempt, "native_event");
+                    accepted["event"] = json!({"type": "request_accepted"});
+                    let mut started = envelope(&attempt, "native_event");
+                    started["event"] = json!({"type": "prompt_write"});
+                    format!("{accepted}\n{started}\n{rejected}\n")
+                },
+            ),
+        )
+        .route(AgyOperation::Generate.path(), post(submit));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let transport = Arc::new(PreparedTransport::agy_tui_test_fixture(
+        18,
+        endpoint.clone(),
+        "fixture-env".into(),
+        6,
+        false,
+    ));
+    let client = reqwest::Client::new();
+    let model = "gemini-synthetic";
+    let token = ApiToken {
+        id: 10,
+        name: "fixture".into(),
+        token: "fixture".into(),
+        allowed_accounts: "18".into(),
+        blocked_accounts: String::new(),
+        status: ApiTokenStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let snapshot = AgyAccessSnapshot {
+        account_id: 18,
+        credential_generation: 3,
+        access_token: "synthetic-at".into(),
+        expires_at: Utc::now().timestamp_millis() + 3600_000,
+        email: account.email.clone(),
+    };
+
+    let gemini_historical_tools_body = json!({"contents": [
+        {"role": "user", "parts": [{"text": "帮我查一下"}]},
+        {"role": "model", "parts": [{"functionCall": {"id": "call-hist", "name": "Read", "args": {"path": "a.txt"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"id": "call-hist", "name": "Read", "response": {"ok": true}}}]},
+        {"role": "model", "parts": [{"text": "查询完成"}]},
+        {"role": "user", "parts": [{"text": "基于上面继续总结"}]}
+    ]});
+    let gemini_unpaired_trailing_body = json!({"contents": [
+        {"role": "user", "parts": [{"text": "帮我查一下"}]},
+        {"role": "model", "parts": [{"functionCall": {"id": "call-1", "name": "Read", "args": {}}}]},
+        {"role": "user", "parts": [
+            {"functionResponse": {"id": "call-other", "name": "Write", "response": {}}},
+            {"text": "继续"}
+        ]}
+    ]});
+    let messages_historical_tools_image_body = json!({"contents": [
+        {"role": "user", "parts": [{"text": "帮我查一下"}]},
+        {"role": "model", "parts": [{"functionCall": {"id": "call-msg", "name": "Read", "args": {}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"id": "call-msg", "name": "Read", "response": {"ok": true}}}]},
+        {"role": "model", "parts": [{"text": "查询完成"}]},
+        {"role": "user", "parts": [
+            {"text": "看图继续"},
+            {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}
+        ]}
+    ]});
+
+    let cases = [
+        (
+            "gemini-hist-tools-mismatch-recovers",
+            ResponseProtocol::Gemini,
+            gemini_historical_tools_body.clone(),
+            "agy_tui_history_mismatch",
+            0u8,
+            StatusCode::OK,
+            1usize,
+        ),
+        (
+            "gemini-hist-tools-progressed-stays-409",
+            ResponseProtocol::Gemini,
+            gemini_historical_tools_body,
+            "agy_tui_history_mismatch",
+            1u8,
+            StatusCode::CONFLICT,
+            0usize,
+        ),
+        (
+            "gemini-unpaired-trailing-tool-stays-409",
+            ResponseProtocol::Gemini,
+            gemini_unpaired_trailing_body,
+            "agy_tui_history_mismatch",
+            0u8,
+            StatusCode::CONFLICT,
+            0usize,
+        ),
+        (
+            "messages-hist-tools-image-missing-recovers",
+            ResponseProtocol::Messages,
+            messages_historical_tools_image_body,
+            "agy_tui_session_missing",
+            0u8,
+            StatusCode::OK,
+            1usize,
+        ),
+    ];
+
+    for (label, protocol, body, code, progress, expected_status, expected_delta) in cases {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let native = AgyModelId::Number(36);
+        let attempt = Uuid::new_v4().to_string();
+        let admission = acquire_admission(&account_svc, &account, deadline)
+            .await
+            .unwrap();
+        let mut output = GeminiOutput {
+            primary: None,
+            replay: None,
+            protocol,
+            first_output_deadline: None,
+            delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
+            first_output_ready: false,
+        };
+        let upstream = client
+            .get(format!("{endpoint}/fixture/{attempt}/{code}/{progress}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let scheduling = account_svc.begin_agy_scheduling(None, model, false);
+        let before = submissions.load(Ordering::SeqCst);
+        let trace = TraceContext::for_protocol(
+            diagnostics_store.clone(),
+            "antigravity",
+            if matches!(protocol, ResponseProtocol::Gemini) {
+                "gemini"
+            } else {
+                "messages"
+            },
+        );
+        let policy = AgySystemPromptPolicy::default();
+        let observation = AgyAttemptTrace::begin(
+            Some(&trace),
+            &account,
+            model,
+            &native,
+            transport.execution_location(),
+            snapshot.credential_generation,
+            &policy,
+            &attempt,
+            &body,
+            false,
+        );
+        let outcome = drive(
+            upstream,
+            service.clone(),
+            label,
+            attempt,
+            Utc::now(),
+            Some(trace),
+            observation,
+            false,
+            false,
+            false,
+            None,
+            token.id,
+            account.clone(),
+            RoutedModel {
+                requested: model.into(),
+                resolved: model.into(),
+            },
+            body.clone(),
+            Vec::new(),
+            None,
+            deadline,
+            admission,
+            transport.clone(),
+            account_svc.clone(),
+            snapshot.clone(),
+            None,
+            native,
+            policy,
+            false,
+            false,
+            scheduling,
+            None,
+            protocol,
+            Some("fixture-session".into()),
+            None,
+            true,
+            false,
+            None,
+            None,
+            None,
+            &mut output,
+            stops::VisibleStops::new(&body).unwrap(),
+        )
+        .await;
+        match outcome {
+            Ok(()) => assert_eq!(expected_status, StatusCode::OK, "{label}"),
+            Err(error) => assert_eq!(gemini_error_body(error).0, expected_status, "{label}"),
+        }
+        assert_eq!(
+            submissions.load(Ordering::SeqCst),
+            before + expected_delta,
+            "{label}"
+        );
+    }
+    server.abort();
+}
+
 /// 验证携过期原快照与新鲜受管刷新代次的热续轮遇到 `invalid_access_snapshot` 或热状态失配时，
 /// 会在独立历史分叉前切换为未过期的新代次，避免连续 503 循环或分叉本身因旧快照过期失败。
 /// @return 无。
@@ -12614,7 +12964,7 @@ async fn drive(
         && body["contents"]
             .as_array()
             .is_some_and(|contents| contents.len() > 1)
-        && !has_tool_result(&body);
+        && !has_trailing_tool_result(&body);
     let paired_tools = paired_tool_history(&body);
     let paired_history = explicit_session.is_some()
         && matches!(protocol, ResponseProtocol::Messages)
@@ -13016,7 +13366,7 @@ async fn drive(
                                 && body["contents"]
                                     .as_array()
                                     .is_some_and(|contents| contents.len() > 1)
-                                && (!has_tool_result(&body) || paired_tools))
+                                && (!has_trailing_tool_result(&body) || paired_tools))
                             && tui_history_conflict(code)
                         || complete_history && (fork_allowed || closed_tool_source && occupied
                             || user_followup && occupied))

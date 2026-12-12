@@ -6252,6 +6252,199 @@ with tempfile.TemporaryDirectory() as root_dir:
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
                        check=True)
 
+    def test_gemini_history_fork_reuses_forked_workspace_on_followup(self) -> None:
+        """核对 Gemini 协议（messages_history=False）含历史工具轮在 history_fork 后，后续轮次通过 history-workspaces 命中分叉工作区并复用热进程。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        orchestrator = artifact.REPO / 'services/orchestrator'
+        program = r"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+from unittest.mock import patch
+from uuid import UUID, uuid4
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive, system_prompt, tui_supervisor
+from agy_runtime.storage import private_dir
+
+system_prompt.RULE_FILE = Path(sys.argv[2]) / 'agy_runtime/resources/system-prompt-homoglyph-v1.json'
+
+
+def make_submission(req_id: str, session_key: str, contents: list, tools: list, *, history_fork: bool = False):
+    expires_at = int((time.time() + 600) * 1000)
+    return {
+        'schema_version': 1,
+        'type': 'submit',
+        'request_id': req_id,
+        'api_token_id': 7,
+        'account_id': 14,
+        'environment_id': 'env-14',
+        'environment_generation': 1,
+        'credential_snapshot': {
+            'account_id': 14,
+            'credential_generation': 1,
+            'access_token': 'at-gemini-fork',
+            'expires_at': expires_at,
+            'email': 'acct14@example.invalid',
+        },
+        'model': 'gemini-3-flash',
+        'native_model': 'MODEL_GEMINI_3_FLASH',
+        'deadline_unix_ms': int((time.time() + 60) * 1000),
+        'capture_enabled': False,
+        'client_session': session_key,
+        'messages_history': False,
+        'tui_projection': False,
+        'tui_history_fork': history_fork,
+        'body': {
+            'contents': contents,
+            **({'tools': [{'functionDeclarations': tools}]} if tools else {}),
+        },
+    }
+
+
+def wait_terminal(events: list, req_id: str, timeout: float = 5.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        for item in events:
+            if item.get('request_id') == req_id and item.get('type') in ('job_finalized', 'rejected'):
+                return item
+        time.sleep(0.01)
+    raise AssertionError(f'等待 {req_id} 终态超时: {events}')
+
+
+with tempfile.TemporaryDirectory() as root_dir:
+    root = Path(root_dir)
+    owner = tui_supervisor.TuiSupervisor.__new__(tui_supervisor.TuiSupervisor)
+    owner.config = {'account_id': 14, 'environment_id': 'env-14', 'environment_generation': 1,
+                    'max_workers': 2, 'proxy_url': None}
+    owner.root = private_dir(root / 'work')
+    owner.sessions = private_dir(root / 'sessions')
+    owner.catalog = None
+    owner.condition = tui_supervisor.threading.Condition()
+    owner.diagnostic_lock = tui_supervisor.threading.Lock()
+    owner.jobs = {}
+    owner.finished = tui_supervisor.deque(maxlen=64)
+    owner.receipts = tui_supervisor.OrderedDict()
+    owner.controls = {}
+    owner.attached = set()
+    owner.shadow_attached = set()
+    owner.idle = tui_supervisor.OrderedDict()
+    owner.running = 0
+    owner.reaping = []
+    owner.closed = False
+    owner.revision = 'e' * 64
+    owner.relay = None
+    owner.refresh_snapshot = None
+    owner.credential_generation = 0
+    owner.credential_identity = None
+    owner.pool = SimpleNamespace(acquire=lambda: os.dup(0))
+    events = []
+    owner.emit = lambda kind, req_id=None, **fields: events.append({'type': kind, 'request_id': req_id, **fields})
+
+    actors = []
+    ask_log = []
+    tools = [{'name': 'Read', 'description': '读文件', 'parameters': {'type': 'object'}}]
+
+    class StubConversation:
+        compact = ''
+        def __init__(self, image, folder, snapshot, proxy, model, previous, **kwargs):
+            self.folder = Path(folder)
+            self.home = self.folder / 'home'
+            self.previous = previous
+            self.tools = kwargs.get('tools') or []
+            self.kwargs = kwargs
+            self.closed = False
+            self.session_id = previous['session'] if previous else str(uuid4())
+            self.step = previous['step'] if previous else 0
+            self.inherit_mcp = bool(self.tools)
+            self.caller = SimpleNamespace() if self.tools else None
+            actors.append(self)
+
+        def alive(self):
+            return not self.closed
+
+        def close(self):
+            self.closed = True
+
+        def ask(self, prompt, until, cancelled, *, before_write=None, **kwargs):
+            if before_write:
+                before_write()
+            self.step += 2
+            ask_log.append((self, prompt))
+            return {
+                'session': self.session_id,
+                'worker_id': 'worker-1',
+                'step': self.step,
+                'text': f'回复:{prompt}',
+                'usage': {'promptTokenCount': 50000, 'cachedContentTokenCount': 48000},
+            }
+
+    session_key = 'f9fd18fa37374ec6b5b9c15fa08a9aae' * 2
+    scope = hashlib.sha256(json.dumps([14, 'env-14', 1, 7, session_key]).encode()).hexdigest()
+
+    hist_prefix = [
+        {'role': 'user', 'parts': [{'text': '帮我查一下日志'}]},
+        {'role': 'model', 'parts': [{'functionCall': {'id': 'c1', 'name': 'Read', 'args': {'path': 'a.log'}}}]},
+        {'role': 'user', 'parts': [{'functionResponse': {'id': 'c1', 'name': 'Read', 'response': {'ok': True}}}]},
+        {'role': 'model', 'parts': [{'text': '日志正常'}]},
+    ]
+    turn1 = [*hist_prefix, {'role': 'user', 'parts': [{'text': '第一轮追问'}]}]
+    with patch.object(interactive, 'Conversation', StubConversation):
+        # 1. 首轮冷导入含历史工具调用的 Gemini 对话，在主作用域 scope 落盘就绪检查点。
+        req1 = str(UUID(int=1001))
+        owner.submit(make_submission(req1, session_key, turn1, tools))
+        fin1 = wait_terminal(events, req1)
+        assert fin1['type'] == 'job_finalized' and fin1['status'] == 'completed', fin1
+        main_state_path = owner.sessions / scope / 'session.json'
+        main_state_before = main_state_path.read_bytes()
+
+        # 2. 客户端裁剪/改写了早先历史后发起新文本轮：主工作区拒绝为 agy_tui_history_mismatch。
+        trimmed_turn2 = [
+            {'role': 'user', 'parts': [{'text': '裁剪后的摘要前文'}]},
+            {'role': 'model', 'parts': [{'functionCall': {'id': 'c1', 'name': 'Read', 'args': {'path': 'a.log'}}}]},
+            {'role': 'user', 'parts': [{'functionResponse': {'id': 'c1', 'name': 'Read', 'response': {'ok': True}}}]},
+            {'role': 'model', 'parts': [{'text': '日志正常'}]},
+            {'role': 'user', 'parts': [{'text': '继续'}]},
+        ]
+        req2_rej = str(UUID(int=1002))
+        owner.submit(make_submission(req2_rej, session_key, trimmed_turn2, tools, history_fork=False))
+        rej2 = wait_terminal(events, req2_rej)
+        assert rej2['type'] == 'rejected' and rej2['code'] == 'agy_tui_history_mismatch', rej2
+
+        # 3. 网关带 tui_history_fork=True 重发：创建分叉工作区 W1，写入 history-workspaces 路由并置 history_prompt_key=True。
+        req2_fork = str(UUID(int=1003))
+        owner.submit(make_submission(req2_fork, session_key, trimmed_turn2, tools, history_fork=True))
+        fin2 = wait_terminal(events, req2_fork)
+        assert fin2['type'] == 'job_finalized' and fin2['status'] == 'completed', fin2
+        branch_actor = actors[-1]
+        assert branch_actor.folder.parent.parent.name != scope
+        branch_scope = branch_actor.folder.parent.parent.name
+        branch_state = json.loads((owner.sessions / branch_scope / 'session.json').read_text(encoding='utf-8'))
+        assert branch_state.get('history_prompt_key') is True
+        assert main_state_path.read_bytes() == main_state_before
+
+        # 4. 下一轮（messages_history=False, history_fork=False）携同字面“继续”续问：
+        #    直接经 history-workspaces 路由命中 W1 并复用原热进程（不新建 Conversation，无二次冷灌）。
+        turn3 = [*trimmed_turn2, {'role': 'model', 'parts': [{'text': '回复:继续'}]}, {'role': 'user', 'parts': [{'text': '继续'}]}]
+        actors_before_turn3 = len(actors)
+        req3 = str(UUID(int=1004))
+        owner.submit(make_submission(req3, session_key, turn3, tools, history_fork=False))
+        fin3 = wait_terminal(events, req3)
+        assert fin3['type'] == 'job_finalized' and fin3['status'] == 'completed', fin3
+        assert len(actors) == actors_before_turn3, f'期望复用分叉热进程，实际新建了进程: {len(actors)}'
+        assert ask_log[-1][0] is branch_actor
+        branch_state_after = json.loads((owner.sessions / branch_scope / 'session.json').read_text(encoding='utf-8'))
+        assert branch_state_after.get('history_prompt_key') is True
+        assert main_state_path.read_bytes() == main_state_before
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
+                       check=True)
+
     def test_registration_rebuild_matches_frozen_release(self) -> None:
         """禁用站点依赖后实际编译并登记两个候选，核对归档和收据。@return 无。"""
         with tempfile.TemporaryDirectory() as temporary:
