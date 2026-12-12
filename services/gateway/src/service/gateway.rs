@@ -2009,7 +2009,7 @@ impl GatewayService {
                 "anthropic_messages",
                 body_map["model"].as_str(),
             );
-            diagnostics::record_request_session(session.original(), session.derived());
+            diagnostics::record_request_session(&session, session.derived());
             if let Some(response) = self
                 .session_policy_block_svc
                 .begin(token.id, &body_map)
@@ -7915,6 +7915,26 @@ fn is_agy_quota_probe(body: &JsonValue) -> bool {
         && body["tools"].as_array().is_none_or(Vec::is_empty)
 }
 
+/// 判断是否属于 Claude Code 主窗口会话（非子代理且会话头与原始会话一致）。
+/// @param session 已解析会话。@param headers 原始请求头。@param body 入站正文。
+/// @return 满足压缩/额度探测派生条件时返回 `true`。
+fn is_claude_code_main_session(
+    session: &RequestSession,
+    headers: &HeaderMap,
+    body: &JsonValue,
+) -> bool {
+    session.original().is_some()
+        && runtime_transport::tui_cli_format(headers) == Some("claude_code")
+        && !runtime_transport::tui_agent_header(headers).is_ok_and(|hint| hint.is_some())
+        && native_session_candidate(
+            headers.get_all("x-claude-code-session-id").iter(),
+            |value| value.to_str().ok(),
+            body,
+        )
+        .as_deref()
+            == session.original()
+}
+
 fn agy_messages_session(
     session: RequestSession,
     headers: &HeaderMap,
@@ -7923,6 +7943,21 @@ fn agy_messages_session(
     use gemini::MessagesAuxiliary;
 
     if let Some(auxiliary) = agy_warmup(headers, body) {
+        if matches!(
+            auxiliary,
+            MessagesAuxiliary::AwaySummary | MessagesAuxiliary::Suggestion
+        ) {
+            // 与主会话保持一致：若主会话经过客户端压缩，只读影子查找键同步叠入 agy_compacted，
+            // 同时清空 session.key 避免辅助轮占用主会话锁或改写粘性绑定。
+            let session = if is_claude_code_main_session(&session, headers, body)
+                && let Some(summary) = tui_tool_history::compacted_summary(body)
+            {
+                session.agy_compacted(summary)
+            } else {
+                session
+            };
+            return (session.without_binding_with_shadow(), auxiliary);
+        }
         return (session.without_binding(), auxiliary);
     }
     let mut classes = headers.get_all("x-claude-code-request-class").iter();
@@ -7935,16 +7970,7 @@ fn agy_messages_session(
     {
         return (session.without_binding(), MessagesAuxiliary::SideQuery);
     }
-    if session.original().is_none()
-        || runtime_transport::tui_cli_format(headers) != Some("claude_code")
-        || runtime_transport::tui_agent_header(headers).is_ok_and(|hint| hint.is_some())
-        || native_session_candidate(
-            headers.get_all("x-claude-code-session-id").iter(),
-            |value| value.to_str().ok(),
-            body,
-        )
-        .as_deref() != session.original()
-    {
+    if !is_claude_code_main_session(&session, headers, body) {
         return (session, MessagesAuxiliary::None);
     }
     if tui_tool_history::is_compaction(body) {
@@ -18242,7 +18268,19 @@ data: {"type":"message_delta","delta":{"safeguard_results":[{"type":"dangerous_t
         let mut away_json = away_stream.clone();
         away_json["stream"] = json!(false);
 
-        // 即使拦截关闭，AGY 仍必须将其归类为 AwaySummary 并解绑主会话
+        let main_payload = json!({
+            "model": "gemini-4-neon",
+            "max_tokens": 128,
+            "stream": true,
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+            "messages": [{"role": "user", "content": "主会话问题"}],
+        });
+        let main_key = RequestSession::agy_messages(api.id, &headers, &main_payload)
+            .key()
+            .unwrap()
+            .to_owned();
+
+        // 即使拦截关闭，AGY 仍必须将其归类为 AwaySummary 并解绑主会话，同时保留只读 shadow_key 供 V2 Shadow Fork 命中
         for payload in [&away_stream, &away_json] {
             assert!(agy_warmup(&headers, payload) == Some(MessagesAuxiliary::AwaySummary));
             let session = RequestSession::agy_messages(api.id, &headers, payload);
@@ -18251,6 +18289,7 @@ data: {"type":"message_delta","delta":{"safeguard_results":[{"type":"dangerous_t
                 auxiliary == MessagesAuxiliary::AwaySummary
                     && session.key().is_none()
                     && session.original().is_some()
+                    && session.shadow_key() == Some(main_key.as_str())
             );
             assert!(
                 gateway
@@ -18260,6 +18299,113 @@ data: {"type":"message_delta","delta":{"safeguard_results":[{"type":"dangerous_t
                     .is_none()
             );
         }
+
+        // 旧版短提示只在无工具时是建议。带工具的同文输入仍应按普通对话处理。
+        let mut suggestion_payload = json!({
+            "model": "gemini-4-neon",
+            "max_tokens": 64,
+            "stream": true,
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "assistant", "content": "合成回答"},
+                {"role": "user", "content": "[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]"},
+            ],
+        });
+        assert!(agy_warmup(&headers, &suggestion_payload).is_none());
+        suggestion_payload.as_object_mut().unwrap().remove("tools");
+        let (sugg_session, sugg_aux) = agy_messages_session(
+            RequestSession::agy_messages(api.id, &headers, &suggestion_payload),
+            &headers,
+            &suggestion_payload,
+        );
+        assert!(
+            sugg_aux == MessagesAuxiliary::Suggestion
+                && sugg_session.key().is_none()
+                && sugg_session.shadow_key() == Some(main_key.as_str())
+        );
+
+        let title_payload = json!({
+            "model": "gemini-4-neon",
+            "max_tokens": 64,
+            "stream": false,
+            "messages": [{"role": "user", "content": "Please write a 5-10 word title for the following conversation:\nhello"}],
+        });
+        let (title_session, title_aux) = agy_messages_session(
+            RequestSession::agy_messages(api.id, &headers, &title_payload),
+            &headers,
+            &title_payload,
+        );
+        assert!(
+            title_aux == MessagesAuxiliary::TextTitle
+                && title_session.key().is_none()
+                && title_session.shadow_key().is_none()
+        );
+
+        // 匿名（无显式会话头/metadata）AwaySummary 不生成 shadow_key
+        let anon_headers = HeaderMap::new();
+        let (anon_session, anon_aux) = agy_messages_session(
+            RequestSession::agy_messages(api.id, &anon_headers, &away_stream),
+            &anon_headers,
+            &away_stream,
+        );
+        assert!(
+            anon_aux == MessagesAuxiliary::AwaySummary
+                && anon_session.key().is_none()
+                && anon_session.shadow_key().is_none()
+        );
+
+        // 客户端压缩后的主会话：AwaySummary 的 shadow_key 须同步叠入 agy_compacted 与主轮对齐
+        let mut cc_headers = HeaderMap::new();
+        cc_headers.insert(
+            "x-claude-code-session-id",
+            HeaderValue::from_static("42f70455-8f39-485a-9ccc-e2ce30be7aa5"),
+        );
+        cc_headers.insert(
+            "user-agent",
+            HeaderValue::from_static("claude-cli/2.1.311 (external, cli)"),
+        );
+        let compacted_prefix = "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nSummary:\n保留压缩摘要上下文";
+        let compacted_main = json!({
+            "model": "gemini-4-neon",
+            "max_tokens": 128,
+            "stream": true,
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "user", "content": compacted_prefix},
+                {"role": "assistant", "content": "已衔接压缩前文"},
+                {"role": "user", "content": "继续排查"},
+            ],
+        });
+        let (compacted_main_session, compacted_main_aux) = agy_messages_session(
+            RequestSession::agy_messages(api.id, &cc_headers, &compacted_main),
+            &cc_headers,
+            &compacted_main,
+        );
+        assert!(compacted_main_aux == MessagesAuxiliary::None);
+        let compacted_main_key = compacted_main_session.key().unwrap().to_owned();
+        assert_ne!(compacted_main_key, main_key);
+
+        let compacted_away = json!({
+            "model": "gemini-4-neon",
+            "max_tokens": 128,
+            "stream": true,
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "user", "content": compacted_prefix},
+                {"role": "assistant", "content": "已衔接压缩前文"},
+                {"role": "user", "content": [{"type": "text", "text": AWAY_SUMMARY_PROMPT}]},
+            ],
+        });
+        let (compacted_away_session, compacted_away_aux) = agy_messages_session(
+            RequestSession::agy_messages(api.id, &cc_headers, &compacted_away),
+            &cc_headers,
+            &compacted_away,
+        );
+        assert!(
+            compacted_away_aux == MessagesAuxiliary::AwaySummary
+                && compacted_away_session.key().is_none()
+                && compacted_away_session.shadow_key() == Some(compacted_main_key.as_str())
+        );
 
         // 带 tool_result 或非法 stream 字段不得误判为 AwaySummary
         let mut with_receipt = away_stream.clone();

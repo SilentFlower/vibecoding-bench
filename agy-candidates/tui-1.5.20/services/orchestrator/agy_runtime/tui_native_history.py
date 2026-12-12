@@ -1,10 +1,13 @@
 """为固定 AGY 1.5.20 构造只含已结束用户及模型步骤的会话。"""
 from contextlib import closing
+import hashlib
+import os
 import sqlite3
 import time
 from uuid import UUID, uuid4
 
 from .contract import InputError
+from .headless_search import FRAME_LIMIT
 
 DONE = 3
 USER_INPUT = 14
@@ -39,9 +42,8 @@ def _timestamp(nanoseconds):
     return _message((1, seconds), (2, nanos))
 
 
-def _steps(steps, session, trajectory, start):
-    turn = -1
-    for index, (role, text) in enumerate(steps):
+def _steps(steps, session, trajectory, start, *, offset=0, turn=-1):
+    for index, (role, text) in enumerate(steps, offset):
         user = role == 'user'
         if user:
             turn += 1
@@ -54,6 +56,58 @@ def _steps(steps, session, trajectory, start):
                 (20, _message((1, text), (8, text))))
         payload = _message((1, kind), (4, DONE), (5, meta), body)
         yield index, kind, DONE, meta, payload
+
+
+def resume_copy(source, target, session, step, tail, planner_sha256=None):
+    """复制已关闭的同版原生会话。仅在新副本中把待回填批次改成已确认的历史文字。
+    @param source 已停止写入的本机库。@param target 新工作区的空目标路径。
+    @param session 原生会话标识。@param step 已核验的模型步骤。@param tail 已配对的模型调用和用户结果，普通续问为空。
+    @param planner_sha256 首次绑定工具时冻结的原生计划摘要。
+    @return 恢复后最后一个已完成的步骤编号。校验失败时由调用方走原历史导入。
+    """
+    if (not source.is_file() or source.resolve() != source or source.stat().st_nlink != 1
+            or source.stat().st_uid != os.getuid() or str(UUID(session)) != session
+            or type(step) is not int or step < 0):
+        raise ValueError('原对话库身份不符')
+    for ext in ('-wal', '-shm', '-journal'):
+        side = source.with_name(source.name + ext)
+        if side.is_symlink() or side.exists() and (not side.is_file() or side.stat().st_nlink != 1):
+            raise ValueError('原对话库附属文件异常')
+    # 原进程已退出。先取得只读快照，遇锁或代次漂移直接放弃此次优化。
+    with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True, timeout=0)) as src:
+        src.execute('BEGIN')
+        if src.execute('PRAGMA user_version').fetchone() != (1,):
+            raise ValueError('原对话库版本不符')
+        (trajectory, cascade), = src.execute('SELECT trajectory_id, cascade_id FROM trajectory_meta')
+        if cascade != session or str(UUID(trajectory)) != trajectory:
+            raise ValueError('原对话轨迹不符')
+        if src.execute('SELECT step_type,status,step_format FROM steps WHERE idx=?', (step,)).fetchone() != (
+                PLANNER_RESPONSE, DONE, 0):
+            raise ValueError('模型步骤未完成')
+        if tail:
+            row = src.execute('SELECT step_payload FROM steps WHERE idx=? AND length(step_payload)<=?',
+                              (step, FRAME_LIMIT)).fetchone()
+            if not row or not isinstance(row[0], bytes) or hashlib.sha256(row[0]).hexdigest() != planner_sha256:
+                raise ValueError('原工具计划发生变化')
+        # 停放后只能存在原执行器尚未完成的 MCP 占位。已有结果或新模型步时不能重用此快照。
+        if src.execute('SELECT 1 FROM steps WHERE idx>? AND (? OR step_type IS NOT 132 OR status IS NULL OR status IN (3,4,7)) LIMIT 1',
+                       (step, not tail)).fetchone():
+            raise ValueError('原会话已推进')
+        with target.open('xb') as stream:
+            os.fchmod(stream.fileno(), 0o600)
+        with closing(sqlite3.connect(target.as_uri() + '?mode=rw', uri=True, timeout=0)) as dst, dst:
+            src.backup(dst)
+            if not tail:
+                return step
+            if len(tail) < 2 or tail[0][0] != 'model' or tail[-1][0] != 'user':
+                raise ValueError('停放批次缺少完整模型调用和结果')
+            # 保留包括原生压缩步骤在内的已完成前缀。替换原始调用计划，禁止 CLI 恢复时再次执行。
+            dst.execute('DELETE FROM steps WHERE idx>=?', (step,))
+            turn = dst.execute('SELECT count(*) FROM steps WHERE step_type=?', (USER_INPUT,)).fetchone()[0] - 1
+            start = time.time_ns() - (step + len(tail)) * 10**6
+            dst.executemany('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (?, ?, ?, ?, ?)',
+                            _steps(tail, session, trajectory, start, offset=step, turn=turn))
+            return step + len(tail) - 1
 
 
 def seed(home, steps):

@@ -5,6 +5,7 @@ import logging
 import re
 import shutil
 import os
+import stat
 import time
 import uuid
 from contextlib import nullcontext
@@ -310,7 +311,8 @@ def transport(runtime, gateway_id: int, *, wake: bool = True, system_maintenance
             layout_current = config.get('agy') == desired or pending_layout(runtime, row, config.get('agy'), desired)
             if (old_image or saved_kernel != current_kernel) and wake and row['state']=='stopped' and not any(running):
                 # 停止角色可以由正常唤醒重建。运行角色由原维护许可排空后再重建。
-                stop_environment(runtime,row,remove=True)
+                # 远程安装先隔离旧节点再摘除已停机角色，只沿用已封存的同版副本。
+                stop_environment(runtime,row,remove=True,keep_upgrade=old_image and saved_kernel == current_kernel)
                 present = [False] * len(ROLE_COLUMNS)
             elif old_image or not layout_current or config.get('proxy_source')!=runtime._proxy(account):
                 raise ValueError('AGY资源或镜像已变化，请空闲重建环境')
@@ -382,8 +384,54 @@ def transport(runtime, gateway_id: int, *, wake: bool = True, system_maintenance
         return binding
 
 
-def clear_work_copies(runtime, row: dict) -> None:
-    """在角色实际停止后清理派生进程与AT副本，保留采集。@param runtime 现有运行时。@param row 原环境。@return 无。"""
+def _preserve_conversation(scope, generation, keep_only):
+    """仅交接当前代已结束的原生对话库，旧登录目录仍整体清理。
+    @param scope 已停机的会话目录。@param generation 已冻结代次。@param keep_only 仅保留已完成的交接。
+    @return 成功时保留的文件名集合。"""
+    def regular(path):
+        info = path.lstat()
+        return stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == scope.stat().st_uid
+
+    manifest = scope / 'session.json'
+    if not manifest.exists() or not regular(manifest) or manifest.stat().st_size > 2 * 1024 * 1024:
+        return set()
+    state = json.loads(manifest.read_bytes())
+    if not isinstance(state, dict) or not isinstance(state.get('restart'), dict):
+        return set()
+    point = state['restart']
+    if (point.get('generation') != generation or point.get('revision') != scope.parent.name
+            or state.keys() & {'uncertain_attempt', 'timed_out_input', 'client_history', 'stop_history_key'}
+            or state.get('phase') != 'ready' and not (state.get('phase') == 'empty'
+                and isinstance(state.get('parked_tool'), dict)
+                and state['parked_tool'].get('expires_at_ms', 0) > time.time_ns() // 1_000_000)):
+        return set()
+    session, workspace = point['session'], point['workspace']
+    if str(uuid.UUID(session)) != session or workspace is not None and not re.fullmatch('[a-f0-9]{32}', workspace):
+        return set()
+    names = {'upgrade.db', 'upgrade.db-wal'}
+    dest = scope / 'upgrade.db'
+    if dest.exists():
+        return names if regular(dest) else set()
+    if keep_only:
+        return set()
+    directory = scope / 'workspaces' / workspace if workspace else scope
+    db = directory / 'home/.gemini/antigravity-cli/conversations' / (session + '.db')
+    if db.resolve() != db or not db.exists() or not regular(db) or db.with_suffix('.db-journal').exists():
+        return set()
+    # 停机后没有并发写入。只移动该会话的主库与 WAL，最后发布主库，避免跨代复用半份历史。
+    wal = db.with_suffix('.db-wal')
+    if wal.exists():
+        if not regular(wal):
+            return set()
+        os.replace(wal, scope / 'upgrade.db-wal')
+    os.replace(db, dest)
+    return names
+
+
+def clear_work_copies(runtime, row: dict, *, upgrade=False, keep_upgrade=False) -> None:
+    """在角色实际停止后清理派生进程及 AT 副本。
+    @param runtime 现有运行时。@param row 原环境。@param upgrade 受管安装。
+    @param keep_upgrade 已隔离节点的第二次摘除。@return 无。"""
     root=runtime._root(row)
     try:
         # 工作区随后整体删除，原厂 CLI 日志先移到工作区外，升级或重建后仍可排查。
@@ -402,9 +450,19 @@ def clear_work_copies(runtime, row: dict) -> None:
             for scope in revision.iterdir():
                 if not IDENTIFIER.fullmatch(scope.name) or scope.is_symlink() or not scope.is_dir():
                     continue
+                retained = set()
+                if upgrade or keep_upgrade:
+                    try:
+                        retained = _preserve_conversation(scope, row['generation'], keep_upgrade)
+                    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                        logging.getLogger(__name__).warning('AGY 对话库交接失败，下轮使用原历史恢复')
+                    # 分叉按公开历史精确定位。目录只含摘要索引，目标库另按身份和代次核对。
+                    routes = scope / 'history-workspaces'
+                    if routes.is_dir() and not routes.is_symlink():
+                        retained.add(routes.name)
                 # 清除原厂 HOME 和工具进程派生文件。保留原轮待核对与已取消的防重凭据。
                 for path in scope.iterdir():
-                    if path.name in ('session.json', 'cancelled', 'unresolved'):
+                    if path.name in ('session.json', 'cancelled', 'unresolved') or path.name in retained:
                         continue
                     if path.is_dir() and not path.is_symlink():
                         shutil.rmtree(path)
@@ -421,11 +479,14 @@ def clear_work_copies(runtime, row: dict) -> None:
                 atomic_json(folder/'retired.json',{'retired_at':time.time()})
 
 
-def stop_environment(runtime, row: dict, *, remove: bool, retire_initial: bool = True) -> None:
-    """在实际停止反重力角色后清理派生状态。@param runtime 现有运行时。@param row 已排空的环境。@param remove 是否移除原角色。@param retire_initial 是否结束首启资格。@return 无。"""
+def stop_environment(runtime, row: dict, *, remove: bool, retire_initial: bool = True,
+                     upgrade: bool = False, keep_upgrade: bool = False) -> None:
+    """在实际停止反重力角色后清理派生状态。@param runtime 现有运行时。@param row 已排空的环境。
+    @param remove 是否移除原角色。@param retire_initial 是否结束首启资格。
+    @param upgrade 受管安装。@param keep_upgrade 仅保留已交接的同版对话库。@return 无。"""
     runtime._stop_environment(row,remove=remove)
     # Docker 停机可能直接终止监督进程。旧启动记录属于已停止的进程，会误拦后续唤醒。
-    clear_work_copies(runtime,row)
+    clear_work_copies(runtime,row,upgrade=upgrade,keep_upgrade=keep_upgrade)
     if retire_initial:
         _complete_initial_preparation(runtime, row, 'stopped')
     else:

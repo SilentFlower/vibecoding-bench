@@ -6,7 +6,11 @@ use crate::service::rewriter::extract_session_id_from_body;
 
 pub(super) const SESSION_HEADER: &str = "x-session-id";
 // 兼容未发送 x-session-id 的常见对话客户端显式会话头（按优先级排列）。
-const CONVERSATION_HEADERS: [&str; 2] = ["x-conversation-id", "x-astrbot-conversation-id"];
+const CONVERSATION_HEADERS: [&str; 3] = [
+    SESSION_HEADER,
+    "x-conversation-id",
+    "x-astrbot-conversation-id",
+];
 const CLAUDE_EXPLICIT_DOMAIN: &[u8] = b"cc2api:v3:session\0";
 const GEMINI_EXPLICIT_DOMAIN: &[u8] = b"cc2api:v3:agy:session\0";
 const CLAUDE_CONTENT_DOMAIN: &[u8] = b"cc2api:v3:claude:content:1\0";
@@ -16,6 +20,7 @@ const GEMINI_CONTENT_DOMAIN: &[u8] = b"cc2api:v3:agy:content:1\0";
 pub(super) struct RequestSession {
     original: Option<String>,
     key: Option<String>,
+    shadow_key: Option<String>,
     from_content: bool,
     pub(super) source_header: Option<&'static str>,
 }
@@ -57,12 +62,18 @@ impl RequestSession {
         // 兼容仅携带对话头的客户端，避免退化为内容派生会话导致下游丢弃显式会话。
         let explicit = extract_session_id_from_body(body)
             .filter(|id| valid_id(id))
-            .or_else(|| header_id(headers, "x-claude-code-session-id"))
-            .or_else(|| header_id(headers, SESSION_HEADER))
+            .map(|id| (id, None))
+            .or_else(|| {
+                header_id(headers, "x-claude-code-session-id")
+                    .map(|id| (id, Some("x-claude-code-session-id")))
+            })
             .or_else(|| conversation_header_id(headers));
-        if let Some(id) = explicit {
+        if let Some((id, source_header)) = explicit {
             let key = explicit_key(GEMINI_EXPLICIT_DOMAIN, token_id, &id);
-            return Self::explicit(id, Some(agy_agent_key(key, headers)));
+            return Self {
+                source_header,
+                ..Self::explicit(id, Some(agy_agent_key(key, headers)))
+            };
         }
         let key = (|| {
             let first = first_user_content(body.get("messages")?, "content", false)?;
@@ -106,6 +117,15 @@ impl RequestSession {
     /// 去掉独立辅助轮的会话绑定。@return 保留诊断 ID 的临时执行上下文。
     pub(super) fn without_binding(mut self) -> Self {
         self.key = None;
+        self.shadow_key = None;
+        self
+    }
+
+    /// 去掉独立辅助轮的会话绑定，但保留原显式会话的只读影子查找键（仅用于 AGY V2 Shadow Fork 与软亲和选号）。
+    /// @return 无写绑定、保留诊断 ID 与只读影子键的执行上下文。
+    pub(super) fn without_binding_with_shadow(mut self) -> Self {
+        let key = self.key.take();
+        self.shadow_key = self.original.as_ref().and(key);
         self
     }
 
@@ -114,11 +134,12 @@ impl RequestSession {
     /// @return 在账号选择、改写和重试间共用的会话。
     pub(super) fn gemini(token_id: i64, headers: &HeaderMap, model: &str, body: &Value) -> Self {
         // 兼容仅携带对话头的客户端，避免退化为内容派生会话导致下游丢弃显式会话。
-        let explicit =
-            header_id(headers, SESSION_HEADER).or_else(|| conversation_header_id(headers));
-        if let Some(id) = explicit {
+        if let Some((id, source_header)) = conversation_header_id(headers) {
             let key = explicit_key(GEMINI_EXPLICIT_DOMAIN, token_id, &id);
-            return Self::explicit(id, Some(agy_agent_key(key, headers)));
+            return Self {
+                source_header,
+                ..Self::explicit(id, Some(agy_agent_key(key, headers)))
+            };
         }
 
         Self::from_content(
@@ -145,6 +166,7 @@ impl RequestSession {
         Self {
             original: Some(id).filter(|id| valid_id(id)),
             key,
+            shadow_key: None,
             from_content: false,
             source_header: None,
         }
@@ -154,6 +176,7 @@ impl RequestSession {
         Self {
             original: None,
             key,
+            shadow_key: None,
             from_content: true,
             source_header: None,
         }
@@ -167,6 +190,11 @@ impl RequestSession {
     /// 返回用于实际选号的键。@return 匿名键或空。
     pub(super) fn key(&self) -> Option<&str> {
         self.key.as_deref()
+    }
+
+    /// 返回只读影子克隆查找键（仅用于不持主会话锁的辅助轮）。@return 匿名键或空。
+    pub(super) fn shadow_key(&self) -> Option<&str> {
+        self.shadow_key.as_deref()
     }
 
     /// 返回反重力绑定在压缩和子代理派生前的公开作用域。
@@ -223,11 +251,11 @@ fn header_id(headers: &HeaderMap, name: &str) -> Option<String> {
 
 /// 按优先级查找 AGY 兼容的客户端显式对话头，继续沿用单值与合法性校验。
 /// @param headers 入站原始请求头。
-/// @return 首个合法的显式对话 ID；均缺失或非法时返回 None。
-fn conversation_header_id(headers: &HeaderMap) -> Option<String> {
+/// @return 首个合法的显式对话 ID 与固定来源头名称，缺失时返回空。
+fn conversation_header_id(headers: &HeaderMap) -> Option<(String, Option<&'static str>)> {
     CONVERSATION_HEADERS
-        .iter()
-        .find_map(|name| header_id(headers, name))
+        .into_iter()
+        .find_map(|name| header_id(headers, name).map(|id| (id, Some(name))))
 }
 
 fn first_user_content<'a>(
@@ -551,6 +579,11 @@ mod tests {
 
             let gem = RequestSession::gemini(1, &headers, "gemini", &gemini_body);
             assert_eq!(gem.original(), Some(id));
+            assert_eq!(gem.source_header, agy_msg.source_header);
+            assert_eq!(gem.source_header.unwrap(), header_name.to_ascii_lowercase());
+            let next = json!({"contents":[{"role":"user","parts":[{"text":"裁剪后的第一条"}]}]});
+            let followup = RequestSession::gemini(1, &headers, "gemini", &next);
+            assert_eq!(followup.key(), gem.key());
             assert!(gem.derived().is_none());
             assert_eq!(gem.key(), ref_session.key());
             assert_eq!(gem.agy_base_scope(1).as_deref(), gem.key());

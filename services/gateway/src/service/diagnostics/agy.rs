@@ -15,6 +15,7 @@ use crate::model::request_diagnostics::{
 use crate::service::agy_contract::{
     AGY_CANDIDATE_SHA256, AgyModelId, AgySystemPromptPolicy, AgyToolContinuationMode, source_version,
 };
+use crate::service::gemini::tui_history_conflict;
 use crate::service::v3_scheduling::SchedulingRequest;
 
 /// 按最大 UTF-8 字节长度安全截断字符串，避免切开多字节字符。
@@ -342,6 +343,35 @@ impl AgyAttemptTrace {
             ready_ms: report["ready_ms"].as_u64(),
             mcp_listed_ms: report["mcp_listed_ms"].as_u64(),
             history_seed_ms: report["history_seed_ms"].as_u64(),
+            history_seed_reason: report["history_seed_reason"]
+                .as_str()
+                .filter(|reason| {
+                    report["history_seed_ms"].is_u64()
+                        && matches!(
+                            *reason,
+                            "mcp_upgrade"
+                                | "parked_tool"
+                                | "history_fork"
+                                | "auxiliary"
+                                | "stop_history"
+                                | "external_history"
+                        )
+                })
+                .map(str::to_owned),
+            checkpoint_step: report["checkpoint_step"].as_u64(),
+            checkpoint_resume: report["checkpoint_resume"]
+                .as_str()
+                .filter(|kind| matches!(*kind, "upgrade" | "upgrade_tool" | "parked_tool"))
+                .map(str::to_owned),
+            tool_park_reason: report["tool_park_reason"]
+                .as_str()
+                .filter(|reason| {
+                    matches!(*reason, "requested" | "hot_wait")
+                        && envelope["type"] == "job_finalized"
+                        && envelope["status"] == "completed"
+                        && envelope["history_closed"]["request_id"] == self.record.attempt_id
+                })
+                .map(str::to_owned),
             seed_ready_ms: report["seed_ready_ms"].as_u64(),
             seed_mcp_listed_ms: report["seed_mcp_listed_ms"].as_u64(),
             images_attached_ms: report["images_attached_ms"].as_u64(),
@@ -969,6 +999,27 @@ impl AgyAttemptTrace {
                 && !self.reported_finish_reason
                 && !self.source_error,
         );
+    }
+
+    /// 仅记录已核验的分叉前拒绝短码，避免把恢复尝试的用量归给原尝试。
+    /// @param code 监督器预检码。@return 无。
+    pub(crate) fn history_fork_rejected(&mut self, code: &str) {
+        if tui_history_conflict(code)
+            || matches!(
+                code,
+                "agy_tui_session_busy"
+                    | "agy_tui_session_uncertain"
+                    | "agy_tui_turn_cancelled"
+                    | "invalid_access_snapshot"
+            )
+        {
+            self.record.error_type = Some(code.to_owned());
+            if let Some(context) = self.record.context.as_mut() {
+                context.native_model_calls = Some(0);
+                context.input_rejection_reason = Some(code.to_owned());
+            }
+        }
+        self.finish("local_rejected", Some("agy_tui_session"));
     }
 
     /// 记录模型提交前的受控输入拒绝。@param error 已投影的错误。@return 无。
@@ -2051,6 +2102,9 @@ mod tests {
             "tui_diagnostic": {
                 "shadow_fork": "exact",
                 "shadow_clone_ms": 14,
+                "checkpoint_step": 47,
+                "checkpoint_resume": "upgrade_tool",
+                "tool_park_reason": "hot_wait",
                 "shadow_fork_fallback": "unknown_reason"
             }
         });
@@ -2066,6 +2120,12 @@ mod tests {
             .unwrap();
         assert_eq!(exact_diag.shadow_fork.as_deref(), Some("exact"));
         assert_eq!(exact_diag.shadow_clone_ms, Some(14));
+        assert_eq!(exact_diag.checkpoint_step, Some(47));
+        assert_eq!(
+            exact_diag.checkpoint_resume.as_deref(),
+            Some("upgrade_tool")
+        );
+        assert!(exact_diag.tool_park_reason.is_none());
         assert!(exact_diag.shadow_fork_fallback.is_none());
 
         let (mut fallback_obs, _, _) = fixture_protocol(Some("anthropic_messages")).await;
@@ -2114,12 +2174,44 @@ mod tests {
             "adapter_revision": "a".repeat(64),
             "credential_generation": 1,
             "tui_diagnostic": {
+                "checkpoint_step": -1,
+                "tool_park_reason": "custom",
+                "history_seed_reason": "history_fork",
                 "shadow_fork": "arbitrary_mode",
                 "shadow_fork_fallback": "arbitrary_fallback"
             }
         });
         invalid_obs.source(&invalid);
         assert!(!invalid_obs.tui_diagnostic(&invalid));
+    }
+
+    /// 确认停放和历史导入原因仅接受同尝试回执中的受控值。@return 无。
+    #[tokio::test]
+    async fn tui_diagnostic_preserves_verified_parking_and_seed_reasons() {
+        let (mut obs, _, _) = fixture_protocol(Some("anthropic_messages")).await;
+        let receipt = json!({
+            "type": "job_finalized", "status": "completed",
+            "request_id": obs.record.attempt_id, "account_id": 7,
+            "environment_id": "synthetic-agy", "environment_generation": 3,
+            "backend": "agy_tui", "protocol_version": 2,
+            "source_sha256": AGY_CANDIDATE_SHA256, "adapter_revision": "a".repeat(64),
+            "credential_generation": 1,
+            "history_closed": {"request_id": obs.record.attempt_id},
+            "tui_diagnostic": {"tool_park_reason": "hot_wait", "history_seed_ms": 0,
+                               "history_seed_reason": "parked_tool"}
+        });
+        obs.source(&receipt);
+        assert!(obs.tui_diagnostic(&receipt));
+        let diag = obs
+            .record
+            .context
+            .as_ref()
+            .unwrap()
+            .agy_tui_diagnostic
+            .as_ref()
+            .unwrap();
+        assert_eq!(diag.tool_park_reason.as_deref(), Some("hot_wait"));
+        assert_eq!(diag.history_seed_reason.as_deref(), Some("parked_tool"));
     }
 
     /// 缺少合法修订的正文和取消回执均保留未知执行身份。@return 无。

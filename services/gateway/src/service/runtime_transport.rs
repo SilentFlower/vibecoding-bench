@@ -51,7 +51,7 @@ use crate::model::request_diagnostics::{ExecutionLocation, RequestLogMode};
 use crate::service::account::{AccountService, CredentialActivity};
 use crate::service::agy_contract::{
     AGY_REQUEST_SECONDS, AGY_TUI_STREAM_SECONDS, AgyAccessSnapshot, AgyModelId, AgyOperation,
-    AgySenderConfig, AgySubmission, AgySystemPromptPolicy, AgyToolCompletion,
+    AgySenderConfig, AgySession, AgySubmission, AgySystemPromptPolicy, AgyToolCompletion,
     AgyToolContinuationMode, AgyWarmPreparation,
 };
 use crate::service::agy_runtime::AgyPool;
@@ -340,10 +340,64 @@ const ERROR_HEADER: &str = "x-v3-transport-error";
 const AGY_TUI_PREVIOUS_HEADER: &str = "x-v3-agy-tui-previous-attempt";
 const AGY_TUI_REVISION_HEADER: &str = "x-v3-agy-tui-previous-revision";
 const AGY_TUI_SESSION_HEADER: &str = "x-v3-agy-tui-session";
+// 旧发送器忽略该头，辅助轮仍独立生成，绝不能落入可写的主会话。
+const AGY_TUI_SHADOW_HEADER: &str = "x-v3-agy-tui-shadow-session";
 const AGY_TUI_TOOL_HISTORY_VERIFIED_HEADER: &str = "x-v3-agy-tui-tool-history-verified";
 const AGY_MESSAGES_HISTORY_HEADER: &str = "x-v3-agy-messages-history";
 const AGY_TUI_PROJECTION_HEADER: &str = "x-v3-agy-tui-projection";
 const AGY_NATIVE_DEFAULTS_HEADER: &str = "x-v3-agy-native-defaults";
+
+/// 读取受信网关传来的唯一会话身份，拒绝重复或冲突的写入权限。
+/// @param headers 已鉴权的私有请求头。@return 主会话、只读快照、匿名或格式错误。
+fn agy_tui_session(headers: &HeaderMap) -> Result<Option<AgySession<'_>>, AppError> {
+    let mut session = None;
+    for name in [AGY_TUI_SESSION_HEADER, AGY_TUI_SHADOW_HEADER] {
+        for value in headers.get_all(name) {
+            let key = value.to_str().ok().filter(|id| {
+                id.len() == 64
+                    && id
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            });
+            let Some(key) = key.filter(|_| session.is_none()) else {
+                return Err(AppError::BadRequest("AGY TUI 会话身份无效".into()));
+            };
+            session = Some(if name == AGY_TUI_SESSION_HEADER {
+                AgySession::Main(key)
+            } else {
+                AgySession::Shadow(key)
+            });
+        }
+    }
+    Ok(session)
+}
+
+/// 主会话和快照键须各自唯一且互斥，避免辅助请求提升为写入请求。@return 无。
+#[test]
+fn agy_shadow_header_is_read_only_and_unambiguous() {
+    let mut headers = HeaderMap::new();
+    let key = "a".repeat(64);
+    let value = HeaderValue::from_str(&key).unwrap();
+    assert_eq!(agy_tui_session(&headers).unwrap(), None);
+    headers.insert(AGY_TUI_SHADOW_HEADER, HeaderValue::from_static("invalid"));
+    assert!(agy_tui_session(&headers).is_err());
+    headers.insert(AGY_TUI_SHADOW_HEADER, value.clone());
+    assert_eq!(
+        agy_tui_session(&headers).unwrap(),
+        Some(AgySession::Shadow(&key))
+    );
+    headers.append(AGY_TUI_SHADOW_HEADER, value.clone());
+    assert!(agy_tui_session(&headers).is_err());
+    headers.insert(AGY_TUI_SHADOW_HEADER, value.clone());
+    headers.insert(AGY_TUI_SESSION_HEADER, value);
+    assert!(agy_tui_session(&headers).is_err());
+    headers.remove(AGY_TUI_SHADOW_HEADER);
+    assert_eq!(
+        agy_tui_session(&headers).unwrap(),
+        Some(AgySession::Main(&key))
+    );
+}
+
 /// 核对可信 sender 在原生提交前的拒绝。@param response 绑定的私有响应。
 /// @param history_fork 本次是否携带新信封字段。@return 未进入发送边界。
 pub(super) fn agy_rejected_before_send(response: &reqwest::Response, history_fork: bool) -> bool {
@@ -1045,7 +1099,7 @@ impl PreparedTransport {
         gif_frames: bool,
         disable_safety_filtering: bool,
         operation: AgyOperation,
-        session: Option<&str>,
+        session: Option<AgySession<'_>>,
         previous_tool_attempt: Option<(&str, Option<&str>)>,
         streaming: bool,
         messages_history: bool,
@@ -1112,7 +1166,11 @@ impl PreparedTransport {
             .bearer_auth(&binding.secret)
             .json(&submission);
         if let Some(session) = session {
-            request = request.header(AGY_TUI_SESSION_HEADER, session);
+            let (name, key) = match session {
+                AgySession::Main(key) => (AGY_TUI_SESSION_HEADER, key),
+                AgySession::Shadow(key) => (AGY_TUI_SHADOW_HEADER, key),
+            };
+            request = request.header(name, key);
         }
         if messages_history {
             request = request.header(AGY_MESSAGES_HISTORY_HEADER, "1");
@@ -5172,15 +5230,11 @@ async fn agy_operation(
             // 忽略动作沿私有请求头传递。同形体关闭时也要保留策略信封，以取得空系统段回执。
             submission.system_prompt_policy.use_native_defaults = true;
         }
-        let session = headers
-            .get(AGY_TUI_SESSION_HEADER)
-            .filter(|_| tui_generation)
-            .map(|value| {
-                value.to_str().ok().filter(|id| {
-                    id.len() == 64 && id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-                }).ok_or_else(|| AppError::BadRequest("AGY TUI 会话身份无效".into()))
-            })
-            .transpose()?;
+        let session = if tui_generation {
+            agy_tui_session(&headers)?
+        } else {
+            None
+        };
         let tui_attempt = headers.get(AGY_TUI_PREVIOUS_HEADER);
         let tui_revision = headers.get(AGY_TUI_REVISION_HEADER).map(|value| {
             value.to_str().ok().filter(|id| id.len() == 64 && id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
@@ -5204,6 +5258,15 @@ async fn agy_operation(
         submission.tui_tool_history_verified = headers
             .get(AGY_TUI_TOOL_HISTORY_VERIFIED_HEADER)
             .is_some_and(|value| value == "1");
+        if matches!(session, Some(AgySession::Shadow(_)))
+            && (previous_tool_attempt.is_some()
+                || submission.tui_tool_followup
+                || submission.tui_history_fork)
+        {
+            return Err(AppError::BadRequest(
+                "AGY 只读快照不能认领工具或历史分叉".into(),
+            ));
+        }
         if submission.tui_history_fork
             && (!tui_generation || previous_tool_attempt.is_some() || submission.tui_tool_followup)
         {

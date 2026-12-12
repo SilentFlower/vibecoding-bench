@@ -588,7 +588,10 @@ try:
     executor = cluster_execution.NodeExecution(
         data, Path(os.environ['HOST_BENCH_DATA']), os.environ['V3_NODE_KEY'], deployment, client)
     try:
-        result = AgyNode(executor).call('agy-fence', body['fence'])
+        node = AgyNode(executor)
+        # 首次安装时旧节点仅支持原隔离协议，继续使用冷恢复。
+        result = (node.fence_for_install(body['fence']) if hasattr(node, 'fence_for_install')
+                  else node.call('agy-fence', body['fence']))
     except RuntimeBusy:
         result = {'busy': True}
 finally:

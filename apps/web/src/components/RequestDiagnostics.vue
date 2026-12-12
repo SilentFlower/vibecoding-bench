@@ -52,6 +52,18 @@ const tuiSessionOrigins = {
   disk_resume: '从磁盘恢复',
   external_import: '外部历史冷导入',
 } as const;
+const agyHistoryReasons = {
+  mcp_upgrade: '升级工具能力',
+  parked_tool: '停放后接续工具',
+  history_fork: '历史分叉',
+  auxiliary: '辅助请求',
+  stop_history: '停止后恢复',
+  external_history: '外部历史',
+} as const;
+const agyShadowMatches = { exact: '完整匹配', tail: '尾部匹配' } as const;
+const agyShadowFallbacks = { db_changed: '源数据已变化', clone_error: '复制失败' } as const;
+const agyToolParkReasons = { requested: '网关请求停放', hot_wait: '热等待到期' } as const;
+const agyCheckpointSources = { upgrade: '升级后续接', upgrade_tool: '升级后接续已停放工具', parked_tool: '接续已停放工具' } as const;
 const activeTab = ref<typeof tabs[number]['id']>('overview');
 const route = useRoute();
 const linkedAccount = Number(route.query.account);
@@ -621,6 +633,9 @@ onUnmounted(() => { mounted = false; listGeneration++; detailGeneration++; listC
           <NoticeStrip v-if="rejectionEvidence" tone="danger" class="request-error-explanation"><AlertCircle /><span><strong>{{ rejectionLabel(rejectionEvidence.reason) }}</strong> · 本次在上游发送前拒绝。入口采集状态：{{ captureLabel(rejectionEvidence.capture_status) }}<template v-if="selected.context?.input_rejection_field"> · <code>{{ selected.context.input_rejection_field }}</code></template></span><template #end><Button type="button" variant="outline" size="sm" :disabled="detailLoading" @click="inspect()">查看入站请求</Button></template></NoticeStrip>
           <NoticeStrip v-else-if="selected.context?.input_rejection_reason && !tuiSubmissionUnknown(selected)" tone="danger" class="request-error-explanation"><AlertCircle /><span><strong>请求在上游发送前被拒绝</strong> · <code>{{ selected.context.input_rejection_reason }}</code><template v-if="selected.context.input_rejection_field"> · <code>{{ selected.context.input_rejection_field }}</code></template></span><template v-if="currentAttempt && canInspect(currentAttempt)" #end><Button type="button" variant="outline" size="sm" :disabled="detailLoading" @click="inspect(currentAttempt)">查看入站请求</Button></template></NoticeStrip>
           <dl class="request-definitions"><dt>开始时间</dt><dd :title="selected.started_at">{{ formatLocalTime(selected.started_at) }}</dd><dt>结束时间</dt><dd :title="selected.finished_at ?? undefined">{{ formatLocalTime(selected.finished_at) }}</dd><dt>原始 Session ID</dt><dd><RequestSessionId :request="selected" full @copy="copy" /></dd><dt>账号平台</dt><dd>{{ platformLabel(selected.context?.platform) }}</dd><dt>入口协议</dt><dd>{{ selected.context?.entry_protocol ?? '历史未记录' }}</dd><dt>请求模型</dt><dd>{{ selected.context?.requested_model ?? '历史未记录' }}</dd><dt>响应关联 ID</dt><dd><code>{{ selected.response_request_id ?? '未观测' }}</code></dd><dt>发生时日志</dt><dd>{{ selected.log_mode || '历史模式未知' }}</dd><dt>已记录尝试次数</dt><dd>{{ selected.attempt_count }}</dd>
+            <template v-if="selected.context?.agy_session_source">
+              <dt>会话标识来源</dt><dd>{{ selected.context.agy_session_source === 'derived' ? '网关派生' : selected.context.agy_session_source }}</dd>
+            </template>
             <template v-if="selected.outcome === 'completed'">
               <dt>模型停止原因</dt><dd>未上报</dd>
             </template>
@@ -655,6 +670,27 @@ onUnmounted(() => { mounted = false; listGeneration++; detailGeneration++; listC
           </template>
           <template v-if="attempt.context?.kernel === 'agy_tui'">
             <dt>最后确认阶段</dt><dd data-agy-tui-stage>{{ agyTuiStage(attempt) }}</dd>
+            <template v-if="attempt.context.input_rejection_reason">
+              <dt>本次尝试发送前拒绝原因</dt><dd><code>{{ attempt.context.input_rejection_reason }}</code></dd>
+            </template>
+            <template v-if="attempt.context.agy_tui_diagnostic?.shadow_fork_fallback">
+              <dt>只读快照回退</dt><dd>{{ agyShadowFallbacks[attempt.context.agy_tui_diagnostic.shadow_fork_fallback] ?? '原因未观测' }}</dd>
+            </template>
+            <template v-else-if="attempt.context.agy_tui_diagnostic?.shadow_fork">
+              <dt>只读快照</dt><dd>{{ agyShadowMatches[attempt.context.agy_tui_diagnostic.shadow_fork] ?? '未观测' }} · {{ milliseconds(attempt.context.agy_tui_diagnostic.shadow_clone_ms) }}</dd>
+            </template>
+            <template v-if="attempt.context.agy_tui_diagnostic?.history_seed_ms != null">
+              <dt>历史导入</dt><dd><template v-if="attempt.context.agy_tui_diagnostic.history_seed_reason">{{ agyHistoryReasons[attempt.context.agy_tui_diagnostic.history_seed_reason] ?? '原因未观测' }} · </template>{{ milliseconds(attempt.context.agy_tui_diagnostic.history_seed_ms) }}</dd>
+            </template>
+            <template v-if="attempt.context.agy_tui_diagnostic?.tool_park_reason">
+              <dt>工具停放</dt><dd>{{ agyToolParkReasons[attempt.context.agy_tui_diagnostic.tool_park_reason] ?? '原因未观测' }}</dd>
+            </template>
+            <template v-if="attempt.context.agy_tui_diagnostic?.checkpoint_resume">
+              <dt>原生检查点恢复</dt><dd>{{ agyCheckpointSources[attempt.context.agy_tui_diagnostic.checkpoint_resume] ?? '未观测' }}</dd>
+            </template>
+            <template v-if="attempt.context.agy_tui_diagnostic?.checkpoint_step != null">
+              <dt>本轮观测到的压缩步骤</dt><dd>{{ attempt.context.agy_tui_diagnostic.checkpoint_step }}</dd>
+            </template>
             <dt>原生侧写完提示</dt><dd>{{ milliseconds(attempt.context.agy_tui_diagnostic?.prompt_written_ms) }}</dd>
             <template v-if="attempt.context.agy_tui_diagnostic?.pty_output_after_write_ms != null">
               <dt>写入后首次读到终端字节</dt><dd>{{ milliseconds(attempt.context.agy_tui_diagnostic.pty_output_after_write_ms) }}</dd>

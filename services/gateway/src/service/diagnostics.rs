@@ -422,12 +422,13 @@ pub(super) fn claude_request_session(session: &RequestSession, body: &Value) {
             .and_then(safe_model)
             .as_deref(),
     );
-    record_request_session(session.original(), session.derived());
+    record_request_session(session, session.derived());
 }
 
 /// 冻结根记录的客户端值或已有归属校验的派生值。
-/// @param original 合法的入站会话。@param derived 当前路由所用派生键。@return 无。
-pub(super) fn record_request_session(original: Option<&str>, derived: Option<&str>) {
+/// @param session 入口解析的会话。@param derived 当前路由所用派生键。@return 无。
+pub(super) fn record_request_session(session: &RequestSession, derived: Option<&str>) {
+    let original = session.original();
     let _ = CURRENT_TRACE.try_with(|trace| {
         let mut state = trace.lock();
         if state.request_session_recorded {
@@ -437,6 +438,18 @@ pub(super) fn record_request_session(original: Option<&str>, derived: Option<&st
         // 缺失值已随入口记录入队，避免额外写入相同摘要。
         if original.is_none() && derived.is_none() {
             return;
+        }
+        if let Some(context) = state.request.context.as_mut()
+            && context.platform.as_deref() == Some("antigravity")
+        {
+            // 只使用解析器选中的固定头名称，派生键只供选号，不能证明客户端提供了对话身份。
+            context.agy_session_source = Some(
+                match original {
+                    Some(_) => session.source_header.unwrap_or("metadata.user_id"),
+                    None => "derived",
+                }
+                .into(),
+            );
         }
         state.request.original_session_id = original.map(str::to_owned);
         state.request.derived_session_id =
@@ -1428,8 +1441,8 @@ mod tests {
         CURRENT_LOG_MODE, CURRENT_TRACE, RequestTraceGuard, TUI_RESPONSE_PROJECTION, TUI_SEND_HTTP,
         TraceContext, TuiModelObservation, begin_attempt, claude_request_session, error_stage,
         identity_hash, local_outcome, native_rejection, now, observe_tui_model,
-        prepare_tui_attempt, profile_selection, selected_account, session_context, tui_reservation,
-        tui_submission_unknown,
+        prepare_tui_attempt, profile_selection, record_request_session, selected_account,
+        session_context, tui_reservation, tui_submission_unknown,
     };
     use crate::error::AppError;
     use crate::model::account::Account;
@@ -1795,6 +1808,39 @@ mod tests {
                 attempt.context.as_ref().unwrap().submitted_model.is_none(),
                 local
             );
+        }
+    }
+
+    /// 核对 Gemini 根诊断只记录实际选中的固定来源。@return 无。
+    #[tokio::test]
+    async fn agy_session_source_distinguishes_conversation_headers_and_derived_keys() {
+        let store = store().await;
+        let body = json!({"contents":[{"role":"user","parts":[{"text":"合成消息"}]}]});
+        for expected in [
+            "x-session-id",
+            "x-conversation-id",
+            "x-astrbot-conversation-id",
+            "derived",
+        ] {
+            let mut headers = HeaderMap::new();
+            if expected != "derived" {
+                headers.insert(expected, HeaderValue::from_static("fixture-chat"));
+            }
+            let session = RequestSession::gemini(1, &headers, "gemini", &body);
+            let trace = TraceContext::for_protocol(store.clone(), "antigravity", "gemini");
+            let id = trace.lock().request.request_id.clone();
+            CURRENT_TRACE
+                .scope(trace, async {
+                    record_request_session(&session, session.derived());
+                })
+                .await;
+            store.flush().await.unwrap();
+            let request = store.detail(&id).await.unwrap().request;
+            assert_eq!(
+                request.context.unwrap().agy_session_source.as_deref(),
+                Some(expected)
+            );
+            assert_eq!(request.original_session_id.is_some(), expected != "derived");
         }
     }
 

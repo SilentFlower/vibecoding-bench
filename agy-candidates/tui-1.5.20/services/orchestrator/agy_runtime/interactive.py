@@ -1547,6 +1547,7 @@ class Conversation:
         self.compact = compact
         self.resume = previous['session'] if previous else None
         self.cursor = previous['step'] if previous else -1
+        self.verify_restored = bool(previous and previous.get('verified_resume'))
         self.worker_id = str(uuid4())
         self.closed = False
         self.ready = False
@@ -1606,6 +1607,11 @@ class Conversation:
                         terminal.advance(until, cancelled)
                     if diagnostic is not None:
                         diagnostic.observe('mcp_listed_ms')
+                if getattr(self, 'verify_restored', False):
+                    # 原厂可能静默创建空会话。写入前必须看到本进程确实加载了校验过的副本。
+                    cursor = _log_cursor(self.home, terminal.projection)
+                    if cursor is None or not self._seed_adopted(cursor[0]):
+                        raise InputError('agy_tui_history_unverified', field='/body/contents')
                 self.ready = True
             if self.interrupted_step is not None:
                 stage = 'continue_interrupted'

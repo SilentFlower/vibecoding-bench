@@ -1,0 +1,291 @@
+"""在断网的合成原生库上回放 AstrBot 追问、停放工具和受管安装。"""
+from contextlib import closing
+from copy import deepcopy
+import hashlib
+import json
+import os
+from pathlib import Path
+from queue import Queue
+import sqlite3
+import tempfile
+import time
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import patch
+from uuid import uuid4
+
+from agy_environment import clear_work_copies
+from agy_runtime import interactive, tui_supervisor
+from agy_runtime.contract import InputError
+from runtime_files import atomic_json
+
+STEER = "\n<system_reminder>\nThis is a steer for the current turn. If it changes your plan, first explain the adjustment in 1–2 sentences of user-visible text, then continue.\n</system_reminder>"
+QUESTION = {'role': 'user', 'parts': [{'text': '继续'}]}
+ANSWER = {'role': 'model', 'parts': [{'text': '合成输出'}]}
+CALL = {'id': 'batch-1', 'name': 'Read', 'args': {'path': 'sample.txt'}}
+REPLY = {'role': 'user', 'parts': [{'functionResponse': {
+    'name': 'Read', 'id': CALL['id'], 'response': {'result': '唯一交付'}}}]}
+TOOL = {'name': 'Read', 'description': '读取', 'parameters': {'type': 'object'}}
+
+
+class FixtureActor:
+    """模拟 CLI，持久化对话坐标并记录每次构造时加载的历史。"""
+
+    def __init__(self, image, folder, snapshot, proxy, model, previous, **kwargs):
+        """建立合成工作目录。@param image,folder,snapshot,proxy,model,previous,kwargs 原生构造参数。@return 无。"""
+        self.home = folder / 'home'
+        self.tools = kwargs.get('tools', [])
+        self.inherit_mcp = bool(self.tools)
+        self.alive_flag = True
+        self.compact = ''
+        self.resume = previous['session'] if previous else str(uuid4())
+        self.after_planner = None
+        self.previous = previous
+        self.seed = kwargs.get('native_history')
+        self.folder = folder
+        directory = self.home / '.gemini/antigravity-cli/conversations'
+        directory.mkdir(parents=True, exist_ok=True)
+        self.db = directory / (self.resume + '.db')
+        if previous:
+            assert self.db.is_file()
+        else:
+            with closing(sqlite3.connect(self.db)) as db, db:
+                db.executescript('PRAGMA user_version=1;CREATE TABLE trajectory_meta(trajectory_id TEXT, cascade_id TEXT);'
+                    'CREATE TABLE steps(idx INTEGER PRIMARY KEY,step_type INTEGER,status INTEGER,metadata BLOB,'
+                    'step_payload BLOB,step_format INTEGER DEFAULT 0);')
+                db.execute('INSERT INTO trajectory_meta VALUES(?,?)', (str(uuid4()), self.resume))
+                db.execute("INSERT INTO steps VALUES(0,14,3,NULL,?,0)", (b'prefix',))
+        (self.home / 'fake-token').write_text('合成登录状态')
+
+    def ask(self, prompt, until, cancelled, *, before_write, **options):
+        """模拟仅一次用户提交。@param prompt,until,cancelled,before_write,options 原生调用参数。@return 模型答复。"""
+        before_write()
+        with closing(sqlite3.connect(self.db)) as db, db:
+            step = db.execute('SELECT max(idx)+1 FROM steps').fetchone()[0]
+            db.execute('INSERT INTO steps VALUES(?,15,3,NULL,?,0)', (step, b'planner'))
+            answer = dict(session=self.resume, step=step, text='合成输出', usage={}, worker_id='synthetic')
+            if prompt == '读取':
+                db.execute('INSERT INTO steps VALUES(?,132,1,NULL,?,0)', (step + 1, b'pending'))
+                self.after_planner = step
+                self.caller = SimpleNamespace(batch={'step': step, 'session': self.resume, 'calls': [CALL],
+                    'planner_sha256': hashlib.sha256(b'planner').hexdigest(), 'results': None})
+                answer.update(calls=[CALL], text='')
+            return answer
+
+    def alive(self):
+        """返回进程模拟状态。@return 存活标志。"""
+        return self.alive_flag
+
+    def close(self):
+        """标记进程退出。@return 无。"""
+        self.alive_flag = False
+
+
+class CheckpointTests(TestCase):
+    """验证真实监督器、SQLite 副本和环境清理之间的接续协议。"""
+
+    def setUp(self):
+        """启动隔离监督器和无网络原生替身。@return 无。"""
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.actors = []
+        self.events = Queue()
+        self.revision = 'e' * 64
+        self.session = 'd' * 64
+        self.enterContext(patch.object(tui_supervisor, 'cgroup_memory', return_value={'max_bytes': 'unlimited'}))
+        self.enterContext(patch.object(tui_supervisor, 'ImagePool'))
+        self.enterContext(patch.object(tui_supervisor, 'Output'))
+        self.enterContext(patch.object(tui_supervisor.token_relay, 'TokenRelay', return_value=None))
+        self.enterContext(patch.object(tui_supervisor, 'MCP_HOT_WAIT_SECONDS', 0.02))
+
+        def create(*args, **kw):
+            actor = FixtureActor(*args, **kw)
+            self.actors.append(actor)
+            return actor
+
+        self.enterContext(patch.object(interactive, 'Conversation', side_effect=create))
+        self._start(1)
+
+    def _start(self, generation):
+        self.owner = tui_supervisor.TuiSupervisor(dict(
+            account_id=14, environment_id='1' * 32, environment_generation=generation,
+            source_sha256=interactive.SOURCE_SHA, memory_mib=0, proxy_url='', max_workers=2,
+            work_root=str(self.root / 'work'), binary_path=str(self.root / 'binary'),
+            session_root=str(self.root / 'runtime/native/agy-tui-sessions' / self.revision)))
+        self.owner.revision = self.revision
+        self.owner.pool.acquire.side_effect = lambda: os.open(os.devnull, os.O_RDONLY)
+        self.owner.emit = lambda kind, req=None, **kw: self.events.put((kind, req, kw))
+        self.addCleanup(self.owner.close)
+
+    def _send(self, contents, *, messages=False, tools=False, fork=False, token=3, rejected=False):
+        now = time.time_ns() // 1_000_000
+        ident = str(uuid4())
+        raw = dict(schema_version=1, type='submit', request_id=ident, api_token_id=token,
+                   **{k: self.owner.config[k] for k in ('account_id', 'environment_id', 'environment_generation')},
+                   credential_snapshot=dict(account_id=14, credential_generation=1, access_token='synthetic',
+                       expires_at=now + 600000, email='synthetic@example.test'), deadline_unix_ms=now + 10000,
+                   model='gemini-3-flash', native_model='MODEL_GEMINI_3_FLASH', client_session=self.session,
+                   messages_history=messages, tui_history_fork=fork, capture_enabled=False,
+                   body={'contents': deepcopy(contents), **({'tools': [{'functionDeclarations': [TOOL]}]} if tools else {})})
+        self.owner.submit(raw)
+        while True:
+            kind, req, data = self.events.get(timeout=5)
+            if req == ident and kind in ('job_finalized', 'rejected'):
+                if rejected:
+                    self.assertEqual(kind, 'rejected', data)
+                    return data
+                self.assertEqual(data.get('status'), 'completed', data)
+                return data.get('tui_diagnostic', {})
+
+    def _upgrade(self, *, keep=True):
+        self.owner.close()
+        runtime = SimpleNamespace(_root=lambda row: self.root)
+        clear_work_copies(runtime, {'generation': 1}, upgrade=keep)
+        self.assertFalse(list(self.root.rglob('fake-token')))
+        if keep:
+            clear_work_copies(runtime, {'generation': 1}, keep_upgrade=True)
+            self.assertTrue(list(self.root.rglob('upgrade.db')))
+        self._start(2)
+
+    def test_steering_alias_is_exact_and_survives_fork(self):
+        """追问的临时引导仅影响比对，主目录及分叉都允许下轮恢复。@return 无。"""
+        old = [{'role': 'user', 'parts': [{'text': '另一份前文'}]}, ANSWER]
+        steer = {'role': 'user', 'parts': [{'text': '继续'}, {'text': STEER}]}
+        self._send([steer])
+        self._send([QUESTION, ANSWER, steer])
+        self.assertEqual(len(self.actors), 1)
+        self._send([*old, steer], fork=True)
+        actor = self.actors[-1]
+        public = [*old, QUESTION, ANSWER]
+        self._send([*public, steer])
+        self._send([*public, QUESTION, ANSWER, QUESTION])
+        self.assertIs(self.actors[-1], actor)
+        self.assertEqual(len(self.actors), 2)
+        changed = deepcopy(public)
+        changed[0]['parts'][0]['text'] = '改写'
+        self.assertEqual(self._send([*changed, steer], rejected=True)['code'], 'agy_tui_history_mismatch')
+        self.assertIsNone(tui_supervisor._astrbot_history_key(
+            [{'role': 'user', 'parts': [{'text': '继续'}, {'text': STEER + '改写'}]}], ANSWER))
+
+    def test_upgrade_reuses_only_proven_prefix(self):
+        """同内核升级仅在同令牌且历史匹配时复用已完成原生库。@return 无。"""
+        self._send([QUESTION])
+        original = self.actors[-1]
+        self._upgrade()
+        self._send([QUESTION, ANSWER, QUESTION], token=7)
+        self.assertIsNotNone(self.actors[-1].seed)
+        result = self._send([QUESTION, ANSWER, QUESTION])
+        self.assertEqual(result['checkpoint_resume'], 'upgrade')
+        self.assertIsNone(self.actors[-1].seed)
+        self.assertEqual(original.resume, self.actors[-1].resume)
+        self.assertNotEqual(original.folder, self.actors[-1].folder)
+
+    def test_upgrade_fork_and_steering(self):
+        """旧代分叉索引仍能定位省略固定临时提醒的完整历史。@return 无。"""
+        self._send([QUESTION])
+        head = [{'role': 'user', 'parts': [{'text': '分叉'}]}, ANSWER]
+        self._send([*head, {'role': 'user', 'parts': [{'text': '继续'}, {'text': STEER}]}], fork=True)
+        old = self.actors[-1].resume
+        self._upgrade()
+        result = self._send([*head, QUESTION, ANSWER, QUESTION])
+        self.assertEqual(result.get('checkpoint_resume'), 'upgrade')
+        self.assertEqual(old, self.actors[-1].resume)
+
+    def test_changed_history_cannot_reuse_upgrade(self):
+        """换代后的非等价历史须以客户端完整内容另建对话。@return 无。"""
+        self._send([QUESTION])
+        old = self.actors[-1].resume
+        self._upgrade()
+        result = self._send([QUESTION, {'role': 'model', 'parts': [{'text': '改动'}]}, QUESTION])
+        self.assertNotIn('checkpoint_resume', result)
+        self.assertIsNotNone(self.actors[-1].seed)
+        self.assertNotEqual(old, self.actors[-1].resume)
+
+    def test_upgrade_does_not_follow_symlink(self):
+        """拒绝把链接指向的外部文件当作对话库交接。@return 无。"""
+        self._send([QUESTION])
+        self.owner.close()
+        original = self.actors[-1].db
+        elsewhere = self.root / 'unrelated'
+        original.rename(elsewhere)
+        original.symlink_to(elsewhere)
+        clear_work_copies(SimpleNamespace(_root=lambda row: self.root), {'generation': 1}, upgrade=True)
+        self.assertFalse(list(self.root.rglob('upgrade.db')))
+        self.assertTrue(elsewhere.is_file())
+
+    def test_upgrade_ignores_malformed_coordinates(self):
+        """校验原生坐标、代次和修订先于读取任何会话库。@return 无。"""
+        self._send([QUESTION])
+        self._upgrade()
+        path, = self.root.rglob('session.json')
+        point = json.loads(path.read_bytes())['restart']
+        for key, bad in [('session', '../bad'), ('workspace', '/tmp'), ('step', True), ('generation', 0),
+                         ('origin', 'b' * 64), ('revision', 'f' * 64)]:
+            with self.subTest(key=key):
+                self.assertFalse(tui_supervisor._valid_restart(
+                    {**point, key: bad}, point['origin'], self.revision, 1))
+
+    def _park(self):
+        head = [{'role': 'user', 'parts': [{'text': '读取'}]}]
+        result = self._send(head, messages=True, tools=True)
+        self.assertEqual(result['tool_park_reason'], 'hot_wait')
+        return [*head, {'role': 'model', 'parts': [{'functionCall': CALL}]}, REPLY]
+
+    def _finish(self, pending, reason):
+        bad = deepcopy(pending)
+        bad[-1]['parts'][0]['functionResponse']['id'] = 'other'
+        with self.assertRaises(InputError):
+            self._send(bad, tools=True, messages=True)
+        result = self._send(pending, tools=True, messages=True)
+        self.assertEqual(result.get('checkpoint_resume'), reason, result)
+        actor = self.actors[-1]
+        self.assertIsNone(actor.seed)
+        with closing(sqlite3.connect(actor.db)) as db:
+            steps = db.execute('SELECT step_type,status,step_payload FROM steps ORDER BY idx').fetchall()
+        self.assertEqual(steps[0][2], b'prefix')
+        self.assertEqual([row[0] for row in steps], [14, 15, 14, 15])
+        self.assertEqual(sum('唯一交付'.encode() in row[2] for row in steps), 1)
+        self.assertTrue(all(row[1] == 3 for row in steps))
+        with self.assertRaises(InputError):
+            self._send(pending, tools=True, messages=True)
+
+    def test_parked_tool(self):
+        """同代停放有且仅有一次结果，原生调用不会重新派发。@return 无。"""
+        self._finish(self._park(), 'parked_tool')
+
+    def test_parked_tool_after_upgrade(self):
+        """跨代停放仍须核验原批次，再从隔离副本接续。@return 无。"""
+        pending = self._park()
+        self._upgrade()
+        self._finish(pending, 'upgrade_tool')
+
+    def test_expired_parked_tool_after_upgrade(self):
+        """换代不能让停放过期的旧批次重新进入执行。@return 无。"""
+        pending = self._park()
+        self._upgrade()
+        path, = self.root.rglob('session.json')
+        saved = json.loads(path.read_bytes())
+        saved['parked_tool']['expires_at_ms'] = 0
+        atomic_json(path, saved)
+        with self.assertRaisesRegex(InputError, 'gemini_pending_results_mismatch'):
+            self._send(pending, tools=True, messages=True)
+        self.assertEqual(len(self.actors), 1)
+
+    def test_drift_and_normal_stop_fall_back(self):
+        """末步变化放弃快照。普通停机继续移除原生库。@return 无。"""
+        pending = self._park()
+        with closing(sqlite3.connect(self.actors[-1].db)) as db, db:
+            db.execute('UPDATE steps SET status=3 WHERE step_type=132')
+        result = self._send(pending, tools=True, messages=True)
+        self.assertNotIn('checkpoint_resume', result)
+        self.assertIsNotNone(self.actors[-1].seed)
+        self._upgrade(keep=False)
+        self.assertFalse(list(self.root.rglob('upgrade.db')))
+
+    def test_replaced_plan_requires_history(self):
+        """同一坐标上的计划被改写时不采用对话副本。@return 无。"""
+        pending = self._park()
+        with closing(sqlite3.connect(self.actors[-1].db)) as db, db:
+            db.execute('UPDATE steps SET step_payload=? WHERE step_type=15', (b'changed',))
+        result = self._send(pending, tools=True, messages=True)
+        self.assertNotIn('checkpoint_resume', result)
+        self.assertIsNotNone(self.actors[-1].seed)

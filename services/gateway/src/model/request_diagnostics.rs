@@ -490,6 +490,18 @@ pub struct AgyTuiDiagnostic {
     pub mcp_listed_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_seed_ms: Option<u64>,
+    /// 同一尝试已写入原生历史时记录的导入原因。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_seed_reason: Option<String>,
+    /// 本次新观测到的最近已完成压缩步骤，区别于启动阈值变化。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_step: Option<u64>,
+    /// 已核对的对话副本恢复来源，独立于上游缓存读取量。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_resume: Option<String>,
+    /// 原工具作业完成停放时的触发条件。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_park_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_ready_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -513,6 +525,9 @@ pub struct AgyTuiDiagnostic {
 pub struct DiagnosticContext {
     pub platform: Option<String>,
     pub entry_protocol: Option<String>,
+    /// 只记录 AGY 会话标识的固定来源，不写入额外头值。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agy_session_source: Option<String>,
     pub requested_model: Option<String>,
     /// 公共前置处理识别出的设置及其动作。历史记录或未命中保持缺省。
     #[serde(skip_serializing_if = "Option::is_none")]

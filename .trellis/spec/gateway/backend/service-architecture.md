@@ -2719,13 +2719,17 @@ transport.submit(prepared, body, ttfb_timeout).await
 
 ### 2. Signatures
 
-- `request_session.rs`：`CONVERSATION_HEADERS = ["x-conversation-id", "x-astrbot-conversation-id"]`。
+- `request_session.rs` 中 `CONVERSATION_HEADERS = [SESSION_HEADER, "x-conversation-id", "x-astrbot-conversation-id"]`，其中 `SESSION_HEADER = "x-session-id"`。
+- `RequestSession::without_binding_with_shadow()` 将显式键转到 `shadow_key()`。选号使用 `AgySelectionRequest.preferred_session_key`。私有生成请求使用 `Option<AgySession<'_>>`。
 - `gemini.rs`：`fn has_trailing_tool_result(body: &Value) -> bool`、`TUI_PARKED_SCOPE`；`gateway.rs`：`/v1/messages/count_tokens` 兼容 Gemini 本地估算。
 - `agy_account.rs` 常量与入口：`AGY_ELIGIBILITY_ERROR_CODE = "eligibility_check_failed"`、`AGY_VALIDATION_URL_PREFIX = "https://accounts.google.com/"`、`AGY_ELIGIBILITY_ERROR_MESSAGE`、`AGY_INELIGIBLE_ERROR_MESSAGE`、`AGY_TOS_DISABLED_ERROR_MESSAGE`、`record_agy_eligibility_if_current_generation(...)`、`clear_agy_eligibility_if_present(id: i64)`、`AgyRefreshReason::ActiveUsageStale`。
 
 ### 3. Contracts
 
-- **显式会话头优先级**：`agy_messages` 按 `metadata.user_id > x-claude-code-session-id > x-session-id > x-conversation-id > x-astrbot-conversation-id` 提取原始会话键；`gemini` 按 `x-session-id > x-conversation-id > x-astrbot-conversation-id` 提取（忽略 `x-claude-code-session-id`），同名重复头降级顺延至下一优先级，消除 AstrBot 等客户端无缓存冷重建。
+- **显式会话头优先级**　`agy_messages` 按 `metadata.user_id > x-claude-code-session-id > x-session-id > x-conversation-id > x-astrbot-conversation-id` 提取原始会话键。`gemini` 按 `x-session-id > x-conversation-id > x-astrbot-conversation-id` 提取。同名重复或非法头顺延到下一优先级。
+- **辅助请求的只读身份**　仅透传的离席摘要与建议可借用显式主会话的查找键。压缩与子代理派生同主轮。选号用 `store.binding(key, now_ms())` 只读有效绑定，原账号暂停或刷新时可选其他就绪账号。辅助轮不持主会话锁、不写绑定、不续租。标题、侧路及匿名请求保持隔离。
+- 首次发送和重试都使用唯一私有头。`Main` 对应 `x-v3-agy-tui-session`，`Shadow` 对应 `x-v3-agy-tui-shadow-session`。发送器鉴权后仅对 V2 生成解析，键为 64 位小写十六进制。仅在 Messages 历史受支持且监督器声明 `tui_shadow_session=true` 时转交 `shadow_session`。
+- **安装停放**　`drive` 只有在已完成交付、已发布批次且持有 `HistoryCloseIdentity::Tui` 时才在切换期间申请 `{"tuiPark":true}`。即使 `release_tools_for_cutover()` 已释放内存归属，也要用 `HistoryClosure::confirmed` 核对原请求、环境、版本、凭据、会话和工作进程，再由 `source_parked` 按原批次更新持久回执。其余在途作业按原取消协议收口。
 - **AGY V2 续轮防死锁与 150s 主动停放对接**：重启后未确认送达的 `orphaned` 回执与升级排空取消送达前热续轮不得写死 `failed` 锁死 409；零输出 401/403 与未消费热失配支持自愈；`drive()` 识别监督器 150s 主动停放（带认证 `history_closed`）后原子将工具轮切换为 `History` 并持久化 `source_parked`（`TUI_PARKED_SCOPE` + `ready` + `source_closed=1`），并在 `ContinuationClaim::finish()` 兜底 150s 临界竞态；原快照过期触发 `invalid_access_snapshot` 发送前拒绝时，独立历史分叉路径切取新鲜 `credential_relay` 自愈。
 - **Gemini 历史工具调用会话 `history_fork` 解锁**：`gemini_text_history` 与 `Messages` 缺失会话冷恢复条件统一由全历史 `!has_tool_result(&body)` 修正为 `!has_trailing_tool_result(&body)`（仅检查最后一个 `role=="model"` 之后是否仍存在尾轮 `functionResponse`，无模型轮时检查全数组）。凡此前历史含已闭环工具调用、当前轮为普通文本续问的 Gemini 会话，遇发送前 `agy_tui_history_mismatch` 等热失配可安全走 `tui_history_fork` 自愈，同时继续严格拦截尾轮未配对工具结果与进度后冲突。
 - **诊断白名单扩展与 `count_tokens`**：`diagnostics/agy.rs` 贯通 9 项受控诊断子码（`native_tool_wait_expired`、`native_tool_rejected_locally`、`unverified_user_media`、`unverified_duplicate_planner`、`unverified_planner_source`、`unverified_planner_model`、`unverified_internal_tool`、`unverified_empty_output`、`unverified_planner_shape`）及 `pre_write_stage`、`shadow_fork`（`exact`/`tail`）、`shadow_clone_ms`、`shadow_fork_fallback` 投影，未知值一律过滤丢弃。`gateway.rs` 对 Gemini 协议兼容本地 `count_tokens` 估算；`agent_summary.rs` 统一 workload/cron 作用域与多行摘要规范化。
@@ -2738,6 +2742,8 @@ transport.submit(prepared, body, ttfb_timeout).await
 
 | 条件 | 结果 |
 | --- | --- |
+| 两种私有身份共存、同名重复、键非法或快照键认领工具交接与分叉 | 发送器在派发前拒绝 |
+| 旧监督器缺少只读能力 | 省略快照键，按原有匿名路径运行 |
 | Gemini 会话历史含已闭环工具调用、尾轮为纯文本续问且遇发送前 `agy_tui_history_mismatch` | 允许触发 `tui_history_fork=true` 独立历史分叉自愈返回 200 |
 | Gemini 会话最后一个 `model` 轮后存在尾轮 `functionResponse` 或已出现提交进度 | `has_trailing_tool_result=true`，继续严格按工具回执规则拦截 409 |
 | AGY 上游返回 403 服务条款 violation | 按当前凭据代次自动停用账号并持久化 `eligibility_error` 到 `platform_quota` |
@@ -2746,6 +2752,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 
 ### 5. Scenarios and Examples
 
+- 误把只读键填入 `client_session` 会授予主轮写权限。应只传 `AgySession::Shadow(key)`，使用 `session_key=None` 选号。
 - 正常：AstrBot 携带 `x-astrbot-conversation-id` 进行多轮带工具调用的 Gemini 对话，经客户端上下文裁剪后发起普通追问，网关因 `has_trailing_tool_result(&body)==false` 自动以 `tui_history_fork=true` 自愈，并在监督器侧通过 `_history_workspace` 复用分叉工作区热缓存。
 - 边界：已绑定的 AGY 账号 `#28` 因 403 服务条款被自动停用或人工关闭「接收请求」开关，长会话下一轮自动切至健康账号 `#27` 继续服务。
 - 错误用法：用扫描全数组的 `has_tool_result(&body)` 决定 Gemini 纯文本分叉资格，导致只要历史中出现过一次 `functionResponse`，该会话后续一旦触发热失配便永久 409 死锁。正确处理：使用仅检查最后一个 `model` 轮之后的 `has_trailing_tool_result(&body)`。
@@ -2754,3 +2761,5 @@ transport.submit(prepared, body, ttfb_timeout).await
 
 - `services/gateway/src/service/gemini.rs`：`has_trailing_tool_result_only_inspects_turns_after_last_model`、`tui_gemini_historical_tool_followup_recovers_via_history_fork`、`agy_sticky_session_fails_over_when_bound_account_pauses_work` 及 `1b0b28b24`/`4c8305468`/`959aea1ef`/`3de3ff547`/`6e15386df` 全部续轮防死锁单测。
 - `services/gateway/src/service/{request_session.rs,diagnostics/agy.rs,agy_account.rs,usage_poller.rs,gateway.rs}`：覆盖显式会话头优先级与重复头降级、9 项子码与 `shadow_fork` 白名单投影、验证链接白名单与 403 TOS 封禁持久化/重启用清理、`ActiveUsageStale` 抖动窗口及非就绪账号跳过、Gemini `count_tokens` 估算。
+- `tui_drive_install_parks_published_tool_and_recovers_after_restart` 覆盖先清内存再收口，断言重启仅能从已关闭的历史回执领取。
+- `agy_shadow_soft_affinity_prefers_bound_account_without_writing_or_blocking_binding` 核对过期、暂停、刷新与零写入。`agy_shadow_key_requires_verified_supervisor_capability` 核对新旧子进程，`agy_away_summary_shadow_session_forwards_header_and_records_shadow_fork` 核对私有头与落库。

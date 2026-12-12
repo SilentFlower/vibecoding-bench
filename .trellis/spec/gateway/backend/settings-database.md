@@ -960,6 +960,7 @@ V2 的 `POST /v1/messages` 调用方协议头与 V1 `services/runtime/src/contro
 - `AgyAttemptTrace::tool_finalized(status)`只更新工具结果；`finalized(status)`仅由已核对的`job_finalized`调用，限定更新`control_state/control_observed_at`。
 - AGY V2 `AttemptDiagnostic.context.agy_tui_timing` 按本次尝试记录可选的 `worker_acquired_ms`、`prompt_write_ms`、`tool_results_delivered_ms`、`public_output_ms`、`late_output_ms` 和 `recovery_attempts`。请求详情在处理链路展示这些时间点和私有响应头、首次有效输出。
 - `GET /admin/request-diagnostics/:request_id` 中的尝试可带 `context.agy_tui_diagnostic`。原生侧计时字段为 `prompt_written_ms`、`pty_output_after_write_ms`、`cli_input_ms`、`native_model_step_ms`、`native_output_ms`，均为可选非负整毫秒。另有可选的非负整数字节数 `pty_pending_input_bytes`、固定 Linux 进程状态 `cli_process_state`、`error_code` 和 `provider_http_status`。
+- AGY 根 `context.agy_session_source` 可为解析器选中的固定头名、`metadata.user_id` 或 `derived`。请求详情概览展示来源。发送前已核验拒绝并转分叉时，`context.input_rejection_reason` 只跟随原尝试，原尝试的 `native_model_calls=0`。
 - 列表支持 `outcome=completed`。列表与详情中的根请求及末次尝试可返回 `outcome: "completed"`。
 - 管理采集沿`GET /admin/request-diagnostics/:request_id/captures/:attempt_id`。受信内部读取为`GET /internal/v3/native-captures/:account_id/:attempt_id?platform=antigravity`；独立入站发布为`POST /internal/v3/agy-ingress/:account_id/:attempt_id`，正文精确包含`environment_generation:StrictInt`与`ingress:dict`。
 
@@ -975,6 +976,8 @@ V2 的 `POST /v1/messages` 调用方协议头与 V1 `services/runtime/src/contro
 - 摘要仅存显式元数据、受控状态及账号域工具散列；正文和工具参数留在权限控制的内容视图。模式在HTTP入口冻结，debug与账号目录共同决定采集；同HTTP恢复复用原策略。诊断队列及采集故障只形成缺口，保持原业务提交、重试、字节及许可语义。
 - AGY V2 的阶段时间由已核对尝试、环境、修订及凭据代次的私有回执填充。登记前拒绝可在同一受信回执携带 `capture_status`。`queued` 配合 Debug 脱敏完整正文策略时，管理端使用根请求关联查询拒绝入口。可信凭据修正前的拒绝归原尝试，实际重发使用独立尝试。
 - AGY V2 的 `agy_tui_diagnostic` 可选保存原生侧写完提示、核对输入、观察模型步骤和首次有效输出的单调耗时，以及受控错误码和有证据的上游 HTTP 状态。失败或收尾回执按原尝试、账号、环境、凭据代次和适配修订核验。晚到摘要沿尝试限定字段补写，保留公开状态及原生控制终态。
+- `agy_tui_diagnostic.checkpoint_resume` 只接受 `upgrade`、`parked_tool`、`upgrade_tool`。来自原生对话副本通过加载核验后的写前回调，表示本机采纳的恢复路径。历史缺省时隐藏。实际缓存量单独读取模型账本。
+- 请求链路按尝试显示 `agy_tui_diagnostic`。仅 `history_seed_ms` 为非负整数时接纳 `history_seed_reason` 的 `mcp_upgrade|parked_tool|history_fork|auxiliary|stop_history|external_history`。只有已完成且 `history_closed.request_id` 匹配的作业才记录 `tool_park_reason=requested|hot_wait`。新增完成的原生 `CHECKPOINT` 报告 `checkpoint_step`。历史缺省隐藏，真实零值保留。
 - 原生工具失配的诊断子原因使用固定 `native_tool_*` 码，记录结构、声明、计划、会话、进度、轨迹、绑定或调用方信箱缺失。已核验的上游状态随受信失败事件投影，取本次日志游标之后的错误。诊断保留规范状态和受控分类。
 - `pty_output_after_write_ms` 是从本次原生尝试开始，到完整写入后首次读到终端字节的单调耗时。终端字节可能包含重绘。`pty_pending_input_bytes` 和 `cli_process_state` 是写完后仍无本轮输入确认的取消或到期轮在清理前的可选采样。状态只接受 `R`、`S`、`D`、`T`、`t`、`Z`、`X`、`I`。请求链路按字段存在展示，零字节保留。采样在普通日志模式同样可用。
 - `agy_tui_timing.public_output_ms` 从网关本次发送尝试计量，取首个有效帧进入本次公开响应通道的时刻。重读缓存、控制帧、用量帧和未进入公开通道的结果各自保持原有语义。原厂出站证据和上游首包耗时分别显示。可信的上游 HTTP 回执可确认模型出站，上游首包耗时仍缺省。
@@ -1002,6 +1005,7 @@ V2 的 `POST /v1/messages` 调用方协议头与 V1 `services/runtime/src/contro
 | 诊断归属错配 / 已知上游错误码与 HTTP 状态不匹配 | 忽略错配摘要 / 仅保留可信的阶段耗时 |
 | 原厂准备后静默或仅报告本地 OAuth 过期 | 保留实际阶段和本地错误。模型出站、上游状态和首包耗时显示未观测 |
 | 终端为规范模式、采样失败或旧尝试缺少记录 | 省略未取得的采样字段。其余阶段和结果照常保存 |
+| 同时存在快照匹配与回退记录 | 详情优先显示回退。实际读数取源用量 |
 
 ### 5. Scenarios and Examples
 
@@ -1009,12 +1013,14 @@ V2 的 `POST /v1/messages` 调用方协议头与 V1 `services/runtime/src/contro
 - 边界：工具HTTP已成功，tool_turn_finalized表示工具完成；排空期间control_state保持未知，实际job_finalized=error后仅控制显示失败，原HTTP结果和耗时保持。
 - 示例：固定 1.5.20 旧记录带首输出、原生完成事件写回的 `submitted_model`、档案 `gemini_usage_metadata` 和同一作业的完成回执，可识别为「已完成」。只有 HTTP 200、部分文字或 token 数时，保留原分类。
 - 例：回填请求 A 产出下一轮工具调用，重复 HTTP B 在原截止内得到同一响应。查询 B 的 `context.replay_of_request_id` 可定位 A 的实际尝试。
+- `{"history_seed_ms":0,"history_seed_reason":"auxiliary"}` 表示辅助轮导入耗时为零。用输入骤减反推压缩容易误判，应核对新增压缩步骤。
 - 错误用法：工具完成时写入物理completed，或把每帧累计token求和。正确处理：分离工具和job回执，源计数取最大值并保留未知。
 - 首输出等待到期时，根请求可为 503，尝试保留账号发送器的 200，实际作业终态为已取消。上游限流时，详情另列经原厂回执确认的 429。将私有 200 用作上游状态会抹掉这一区别。
 - 清理前队列为零表示采样瞬间队列为空。原厂是否确认本轮输入继续看 `cli_input_ms`。已读到的终端字节与原生模型步骤分别观测。
 
 ### 6. Tests Required
 
+- `verify_request_detail_design.py` 核对旧记录、零值与快照回退优先级。`tui_diagnostic_projects_shadow_fork_fields_and_filters_unknown` 核对字段白名单与作业归属。
 - `tui_completion_requires_visible_output_and_matched_receipts` 核对正常输出与串线回执；双库存储合同核对旧记录、新记录、异常筛选和原始摘要。浏览器 `verify_request_detail_design.py` 核对列表颜色、结果筛选及详情停止原因。
 - `tui_diagnostic_survives_a_finished_http_attempt` 核对迟到补写仍保留原 503、拒绝错归属与剔除原始文本和非法采样。双库存储合同核对重复及错账号补写。浏览器核对迟到输出、零毫秒、零待取字节、清理前进程状态与独立上游状态。
 - Rust诊断/存储覆盖双库组合筛选、全量计数、历史未知、真实0、重复源用量、限定晚补写及并行凭据CAS。顺序测试覆盖工具完成后控制失败、取消先于回执、重复回执及HTTP起止保持。

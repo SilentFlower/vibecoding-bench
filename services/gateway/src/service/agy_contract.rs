@@ -35,6 +35,13 @@ pub(super) const AGY_TUI_STREAM_SECONDS: u64 = 30 * 60;
 /// 原版在 AT 剩余 310 秒时可离线启动，另预留一次完整原生请求时长。
 pub(super) const AGY_ACCESS_VALIDITY_SECONDS: i64 = 310 + AGY_REQUEST_SECONDS;
 
+/// 区分主会话的可写身份与辅助轮的只读快照查找键，二者不能同时发送。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AgySession<'a> {
+    Main(&'a str),
+    Shadow(&'a str),
+}
+
 /// 账号发送器中区分生成、预热和原版搜索的操作。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum AgyOperation {

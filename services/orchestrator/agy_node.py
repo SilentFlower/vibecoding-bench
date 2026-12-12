@@ -274,12 +274,20 @@ class AgyNode:
                 request.attempt_id, request.ingress)
             return {'protocol': 1, **request.model_dump(exclude={'ingress'}), 'state': 'saved'}
 
-    def _fence(self, request):
+    def fence_for_install(self, payload: dict) -> dict:
+        """供已核对中央安装门禁的节点内调用，普通迁移继续清除全部工作副本。
+        @param payload 原隔离请求。@return 受管停机回执。"""
+        request = EnvironmentFence.model_validate(payload)
+        if request.node_key != self.key:
+            raise ValueError('AGY 实际节点身份不一致')
+        return self._fence(request, system_install=True)
+
+    def _fence(self, request, *, system_install=False):
         with self.executor._locked(environment_id=request.environment_id), self._runtime(request, source=True) as runtime:
             row = self._row(runtime, request)
             if capacity_receipt(runtime, row) is not None:
                 raise ValueError('原 AGY 容量操作仍需收口')
-            return fence_environment(runtime, row, request, agy=True)
+            return fence_environment(runtime, row, request, agy=True, system_install=system_install)
 
     def _restore(self, request):
         with self.executor._locked(environment_id=request.environment_id), self._runtime(request, source=True) as runtime:

@@ -670,6 +670,7 @@ export interface DiagnosticAttempt {
 export interface DiagnosticContext {
   platform?: string | null
   entry_protocol?: string | null
+  agy_session_source?: string | null
   requested_model?: string | null
   preprocessing?: { policy: string; action: 'local_policy' | 'passthrough' } | null
   kernel?: string | null
@@ -707,6 +708,14 @@ export interface DiagnosticContext {
     validation_url?: string | null
     auto_compact_override?: string | null
     compact_restart?: boolean | null
+    history_seed_ms?: number | null
+    history_seed_reason?: 'mcp_upgrade' | 'parked_tool' | 'history_fork' | 'auxiliary' | 'stop_history' | 'external_history' | null
+    shadow_fork?: 'exact' | 'tail' | null
+    shadow_clone_ms?: number | null
+    shadow_fork_fallback?: 'db_changed' | 'clone_error' | null
+    tool_park_reason?: 'requested' | 'hot_wait' | null
+    checkpoint_step?: number | null
+    checkpoint_resume?: 'upgrade' | 'upgrade_tool' | 'parked_tool' | null
   } | null
   tui_reservation_id?: string | null
   tui_body_source?: 'interactive_cli' | 'account_sender' | null

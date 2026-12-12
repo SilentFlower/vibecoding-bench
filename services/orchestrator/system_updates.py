@@ -819,7 +819,7 @@ def rollout_account(runtime, body: EnvironmentUpdate, record: dict) -> str:
                     atomic_json(checkpoint, attempt)
                     try:
                         if agy:
-                            stop_agy_environment(runtime, row, remove=True)
+                            stop_agy_environment(runtime, row, remove=True, upgrade=True)
                             agy_transport(runtime, gateway_id, system_maintenance=True, capacity_reserved=True)
                             row = lookup_environment(runtime, row['environment_id'])
                         else:
@@ -1098,7 +1098,8 @@ def system_updates_router(runtime_provider) -> APIRouter:
                         except (OSError, ValueError, DockerException) as error:
                             detail = str(error) if isinstance(error, ValueError) else '账号环境的内核配套需要核对'
                             raise HTTPException(409, detail) from error
-                    stop_agy_environment(runtime,row,remove=remove)
+                    # 整批受管安装可能先停机再重建。回退和退役不继承此次安装的对话库。
+                    stop_agy_environment(runtime,row,remove=remove,upgrade=body.action in ('stop', 'rebuild'))
                 else:
                     runtime._stop_environment(row, remove=remove)
                     runtime._update(row, state='stopped')

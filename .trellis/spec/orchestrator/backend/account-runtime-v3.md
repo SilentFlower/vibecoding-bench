@@ -3446,7 +3446,10 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - **统一 `agy-1.5.20` 认证与单容器 `/usage` 额度**：镜像具备 `vibebench.agy-runtime-1520-candidates` 标签时，`authorization`/`refresh`/`import`/`verification`/`quota` 统一使用镜像内置 `/usr/local/bin/agy-1.5.20`（校验 `CANDIDATE_SHA256`；老镜像回退 1.5.9）。额度探测改用单容器 `agy-1.5.20 -p /usage`，避免后台 Language Server 回环 RPC + SIGKILL；缺失 1.5.20 标签或模型目录时自动回退完整 `verify`（本地 RPC 超时 20s，瞬时空响应/失败同 LS 内重试 1 次）。
 - **持久非敏感设备骨架与字段归一化**：为每个 AGY 账号维护 `profiles/account-{id}/state` 非敏感设备骨架（仅白名单文件 `installation_id`、`jetski_state.pbtxt`、`onboarding` 等，严禁落盘凭据/日志并防符号链接逃逸）并复用账号环境冻结的 `fingerprint.hostname`，全链路透传 `account_id`。`agy_runtime/models.py` 将 `GetAvailableModels` 缺失 `remaining_fraction` 但具合法 `resetTime` 的 proto3 零值还原为 `0.0`（共享桶 oneof 缺失仍保持 `None`），并将 `<= 1970-01-01T00:00:00Z` 零值哨兵重置时间归一化为 `None`。`AgyAuthManager.quota()` 仅放行 `https://accounts.google.com/` 精确白名单验证链接（禁 fragment/控制字符/超长/假后缀），将 `Google Eligibility check failed` 映射为受控错误码 `eligibility_check_failed`。
 - **V2 监督器握手、150s 主动停放与本地拒调速失败**：`supervisor_ready` 握手声明 `tui_credential_relay = owner.relay is not None`，且 `native_tui_credential_relay` 与 `original.relay_enabled` 同口径。工具热等待达 `MCP_HOT_WAIT_SECONDS = 150`（为原厂 180s MCP 超时预留 30s 裕量）且未超 1h 停放上限时主动触发 `ParkToolTurn`；`tui_caller_tools.py`/`interactive.py` 投递前执行 `native_turn_expired()` 二次校验防盲写 `reply-*`。`CallerTools.observe()` 无 `call-*` 时核对 planned 声明与只读 DB `step_type=132 AND status IN (4,7)` 本地拒调，立即抛出 `native_tool_rejected_locally`。普通非建议轮次遇空 `PLANNER_RESPONSE` 暂存 `pending_empty_step` 并在 `EMPTY_OUTPUT_RETRY_GRACE_SECONDS = 2.0` 内宽限重试；内置工具参数对齐按 `INTERNAL_TOOL_DB_TIMEOUT = 1.5` 并剥离 `toolSummary` 后宽松比对。
-- **只读影子克隆（Shadow Fork）**：无工具的 `away_summary`/`suggestion` 独立冷请求到达且主会话空闲可续时，`_select_shadow_fork` 支持 `exact` 及面向 `away_summary` 的 `tail` 匹配（兼容截断与 `thought` 剥离），并遍历 `history-workspaces/` 寻找最新一致检查点；使用 `?mode=ro` + `sqlite3.backup()` 拷贝至固定路径 `<candidate_scope>/shadow/home/.gemini/antigravity-cli/conversations/{session}.db`，校验备份前后末步一致且全程受 `shadow_attached` 互斥保护，结束后清理 `shadow` 目录；遇占用或漂移（`db_changed`/`clone_error`）无感回退冷种子。
+- **AstrBot 追问**　对已完成的 Gemini 原生轮，`_astrbot_history_key(contents, last)` 只允许用户轮末尾独立的 4.30.4 固定追问分片匹配 `ASTRBOT_STEER_SHA`。原始 `history_key` 与归档内容保持完整。仅将省略该分片的等价整段摘要写入 `astrbot_history_key` 和分叉索引。普通系统提醒、图片及调用历史仍须一致。
+- **受管安装**　`clear_work_copies(..., upgrade=True)` 只在角色停机后按 `session.json.restart` 交接该代对话库与 WAL。远端在安装门禁内通过 `fence_for_install` 执行，二次摘除仅保留已交接副本。旧节点首升、变更内核、普通维护与回退使用原清理和历史恢复。新代无已有状态时才按同账号、同环境、上一代、令牌及显式键定位。再核对模型、内核修订、工具、提示、历史和防重回执。
+- **工具恢复**　原工具结果先过期限、凭据代次、调用身份和前文核对。`tui_native_history.resume_copy` 以只读快照复制到全新工作区，校验原生计划步骤和首次工具绑定的 `planner_sha256`，仅在副本上把待回填计划及结果作为已结束文字步骤保存。新进程使用当前准入的凭据，写入前从本次启动日志核对原生会话 UUID。
+- **只读快照**　`supervisor_ready.tui_shadow_session=true` 声明支持 `submit.shadow_session`。只读键与账号、环境及代次、API 令牌共同生成查找范围。它与 `client_session` 互斥，写入范围始终为空。仅重新识别为 `away_summary` 或 `suggestion` 的 Messages 历史可查找空闲就绪检查点。核对模型、工具能力、系统提示和历史。两者均允许 `exact`，仅摘要允许 `tail`。通过 `history-workspaces/` 找到分叉后也按相同规则核对。用 `?mode=ro` 和 `sqlite3.backup()` 克隆至固定 `<candidate_scope>/shadow/`，核对末步并在收口时清理。通过 `shadow_attached` 互斥借用。满载时先回收其他空闲进程，单工位仍可释放原进程。
 - **竞态治理、系统词锚定与 Gemini 分叉工作区复用**：`_reap` 与同作用域换代拆解持锁关闭消除 502 竞态；`stop_history_key` 故障/取消落盘分支仅在 `previous` 为已冻结检查点（`ready` / `stop_history_key` / `parked_tool`）时沿用 prior 系统词摘要，裸 `phase='empty'` 占位后次轮取消落盘须保留本轮 `agent_system_sha256`、`effective_progress_prompt` 与 `effective_subagent_prompt`，杜绝永久 409 `agy_tui_system_prompt_session_changed`。`_history_workspace` 路由与 `history_prompt_key` 延续同时向 Gemini 协议（`messages_history=False`）开放，使 Gemini 分叉后的续轮直接热复用分叉工作区与前缀缓存。
 
 ### 4. Validation & Error Matrix
@@ -3458,19 +3461,24 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 | 验证链接非 `https://accounts.google.com/` 或含控制字符/子域仿冒 | 丢弃链接，仅保留受控中文错误文案 |
 | MCP 热等待达 150s 且未超停放上限 | 主动 `ParkToolTurn` + 认证 `history_closed`，交由网关原子转停放 |
 | DB 出现 `step_type=132 status IN (4,7)` 且无 `call-*` | 立即抛出 `native_tool_rejected_locally` 快速失败 |
-| Shadow Fork 遇目标占用或备份后末步漂移 | 记录 `shadow_fork_fallback` 并无感回退冷种子，不污染主会话 |
+| 旧库末步推进、同一模型步骤内容漂移、受管快照缺失 | 放弃副本，沿用原有完整历史恢复 |
+| CLI 未确认采用恢复的 UUID | 在写入前以 `agy_tui_history_unverified` 拒绝 |
+| 快照身份与可写会话、原工具尝试、跟随轮、已核验历史或分叉混用，或缺 Messages 历史标志 | `agy_tui_session_invalid` |
+| 检查点占用或条件失配 | 独立生成。仅实际备份失败时记录 `shadow_fork_fallback=db_changed` 或 `clone_error` |
 | 裸 `phase='empty'` 后工具取消落盘 `stop_history_key` | 写入本轮系统词哈希与提示策略；后续真变更系统词仍拒 409 |
 
 ### 5. Scenarios and Examples
 
-- 正常：无工具 `away_summary` 请求命中主会话空闲检查点，通过只读 `sqlite3.backup()` 克隆至 `shadow/` 并 `exact`/`tail` 复用前缀缓存，主会话状态与热进程零触碰。
+- 禁止泛化删除任意 `<system_reminder>`。例如模型输出或工具结果变化时须按原规则隔离。固定引导省略只在完整等价摘要匹配时接续。
+- 携带工具声明的离席摘要也可匹配已启用同类工具能力的检查点。克隆成功后只在副本续接，主会话检查点保持原样。上游缓存读取以实际用量为准。
 - 边界：Gemini 协议会话历史中曾调用过工具，因客户端裁剪触发 `tui_history_fork=True` 在新工作区冷灌成功后，下一轮普通续问经 `_history_workspace` 与 `history_prompt_key` 直接命中该分叉工作区热进程。
 - 错误用法：仅修改 `agy-candidates/tui-1.5.20/...` 源码却未重算 `agy_kernel_release.py` 登记包长度/SHA 与 `SYSTEM-UPDATES.md`，或在 `stop_history_key` 落盘时用 `previous is None` 判断是否继承系统词（导致裸 `empty` 覆盖掉当前轮系统词哈希）。正确处理：每次修改候选代码同步确定性重算登记包常量，且仅对已冻结检查点继承 prior 系统词状态。
 
 ### 6. Tests Required
 
 - `services/orchestrator/test_agy_auth.py`：覆盖 1.5.20 统一认证、`/usage` 单容器、设备骨架持久化与防符号链接逃逸、proto3 零值与 1970 哨兵、Google 资格链接白名单（含 `evil.test`/控制字符/超长负例）。
-- `deploy/flower2api/test_agy_artifact.py`：覆盖 `supervisor_ready` `tui_credential_relay`、150s 主动停放、`native_turn_expired()`、`observe()` 本地拒调、空输出宽限重试、Shadow Fork 6 场景及 `test_gemini_history_fork_reuses_forked_workspace_on_followup`。
+- `deploy/flower2api/test_agy_artifact.py`：覆盖 `supervisor_ready` `tui_credential_relay`、150s 主动停放、`native_turn_expired()`、`observe()` 本地拒调、空输出宽限重试、只读键隔离、并发占用、末步漂移与单工位回收及 `test_gemini_history_fork_reuses_forked_workspace_on_followup`。
+- `agy-candidates/tui-1.5.20/services/orchestrator/test_tui_checkpoint_resume.py` 验证分叉追问、跨代就绪与停放恢复、重复或过期结果、同编号计划漂移、链接隔离和普通停机清理。
 - `agy-candidates/tui-1.5.20/services/orchestrator/test_tui_supervisor_reap_race.py` 与 `test_tui_supervisor_prompt_pin.py`：覆盖 `_reap` 换代竞态无锁关闭，以及裸 `empty` → 次轮取消 → 第三轮续接成功 → 真变更仍 409 全链路。
 
 ## Scenario: CC V2 账号运行时正文上限、断流防重边界与 `native_cc` 缓存断点保护（v1.60.0–v1.60.18）

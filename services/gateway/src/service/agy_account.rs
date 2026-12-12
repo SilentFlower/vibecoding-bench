@@ -27,7 +27,9 @@ use crate::service::agy_contract::{AGY_ACCESS_VALIDITY_SECONDS, AgyAccessSnapsho
 use crate::service::runtime_bridge::{
     AGY_MANAGEMENT_TIMEOUT, agy_capacity, agy_request, config as runtime_bridge_config,
 };
-use crate::service::v3_scheduling::{SchedulingCandidate, SchedulingRequest, send_interval_ms};
+use crate::service::v3_scheduling::{
+    SchedulingCandidate, SchedulingRequest, now_ms, send_interval_ms,
+};
 use crate::service::{diagnostics, system_update};
 use crate::store::account_store::AgyCredentialState;
 use crate::store::cache::CacheStore;
@@ -419,6 +421,9 @@ pub(crate) struct AgySelectionRequest<'a> {
     pub models: &'a [String],
     pub media: &'a BTreeSet<&'a str>,
     pub session_key: Option<&'a str>,
+    /// 仅用于不持主会话锁的辅助轮（如 `away_summary` / `suggestion`）按主会话绑定做只读软亲和选号，
+    /// 命中时优先落到持有本地检查点的账号，但不写入、续租或占用 `gateway_session_bindings`。
+    pub preferred_session_key: Option<&'a str>,
     pub receipt_account: Option<i64>,
     pub streaming: bool,
     pub deadline: TokioInstant,
@@ -877,11 +882,21 @@ impl AccountService {
     ) -> Result<AgySelection, AppError> {
         let AgySelectionRequest {
             session_key,
+            preferred_session_key,
             models,
             streaming,
             ..
         } = *request;
-        let binding = self.selection_scheduler.lookup_binding(session_key).await?;
+        // 主会话查找会替活跃请求续租。辅助轮只读有效行，避免复活过期绑定。
+        let binding = match (session_key, preferred_session_key) {
+            (None, Some(key)) => {
+                self.selection_scheduler
+                    .store
+                    .binding(key, now_ms())
+                    .await?
+            }
+            _ => self.selection_scheduler.lookup_binding(session_key).await?,
+        };
         let mut tier = None;
         let mut candidates = Vec::new();
         let mut refreshing = None;
@@ -903,8 +918,9 @@ impl AccountService {
                 .is_some_and(|bound| bound.account_id == account.id);
             let control = self.work_controls.snapshot(account.id).await?;
             if !control.api_accepting || !control.work_enabled {
-                // 与 Claude 粘性策略保持一致：原绑定账号暂停接单时优先切往其他健康候选，仅无备选时拒绝。
-                if bound {
+                // 与 Claude 粘性策略保持一致：原绑定账号暂停接单时优先切往其他健康候选，仅无备选时拒绝；
+                // 软亲和辅助轮（session_key=None）不将主账号暂停记为硬绑定拒绝。
+                if bound && session_key.is_some() {
                     bound_paused = true;
                 }
                 continue;
@@ -924,11 +940,17 @@ impl AccountService {
             }
             if bound {
                 if let Some(state) = refresh {
-                    return Ok(AgySelection::Refreshing(account.id, state));
+                    if session_key.is_some() {
+                        return Ok(AgySelection::Refreshing(account.id, state));
+                    }
+                    // 软亲和辅助轮不因主账号刷新中而阻塞，继续考察其他就绪账号，无就绪账号时再等待刷新。
+                    refreshing.get_or_insert(AgySelection::Refreshing(account.id, state));
+                    continue;
                 }
-                // 既有会话在绑定账号等并发和 RPM，临时负载不应造成换号。
+                // 既有会话在绑定账号等并发和 RPM，临时负载不应造成换号；
+                // 软亲和（session_key=None）仅借用只读绑定优先同账号落地，不写入/持有持久会话绑定。
                 let request = self.begin_agy_scheduling(session_key, &models[index], streaming);
-                request.selected(&account, binding);
+                request.selected(&account, binding.filter(|_| session_key.is_some()));
                 return Ok(AgySelection::Ready(index, account, request));
             }
             if let Some(state) = refresh {
@@ -979,7 +1001,7 @@ impl AccountService {
         let account =
             self.selection_scheduler
                 .choose(candidates, &request, DEFAULT_REQUEST_SLOT_UNITS)?;
-        request.selected(&account, binding);
+        request.selected(&account, binding.filter(|_| session_key.is_some()));
         Ok(AgySelection::Ready(index, account, request))
     }
 
@@ -2676,6 +2698,7 @@ mod eligibility_tests {
                 models: &models,
                 media: &media,
                 session_key: Some(session_key),
+                preferred_session_key: None,
                 receipt_account: None,
                 streaming: true,
                 deadline: TokioInstant::now() + Duration::from_secs(5),
@@ -2702,6 +2725,7 @@ mod eligibility_tests {
                 models: &models,
                 media: &media,
                 session_key: Some(session_key),
+                preferred_session_key: None,
                 receipt_account: None,
                 streaming: true,
                 deadline: TokioInstant::now() + Duration::from_secs(5),
@@ -2714,6 +2738,240 @@ mod eligibility_tests {
         assert!(matches!(
             err,
             AppError::ServiceUnavailable(ref msg) if msg == "原会话账号暂停接单"
+        ));
+    }
+
+    /// 软亲和选号（`session_key=None` + `preferred_session_key=Some(...)`）优先落到主会话已绑定账号以命中 Shadow Fork，
+    /// 但不写入或改写 `gateway_session_bindings`；主账号刷新中或暂停接单时直接切往其他健康账号而不阻塞或误报硬绑定拒绝。
+    #[tokio::test]
+    async fn agy_shadow_soft_affinity_prefers_bound_account_without_writing_or_blocking_binding() {
+        use std::collections::BTreeSet;
+        use std::time::Duration;
+
+        use tokio::time::Instant as TokioInstant;
+
+        use crate::model::api_token::{ApiToken, ApiTokenStatus};
+        use crate::service::account::AgySelectionRequest;
+        use crate::service::account_work::AccountWorkUpdate;
+
+        install_default_drivers();
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        migrate(&pool, "sqlite").await.unwrap();
+        let store = Arc::new(AccountStore::new(pool.clone(), "sqlite".into()));
+        let settings = Arc::new(SettingsStore::new(pool.clone()));
+        let svc = AccountService::new(store.clone(), Arc::new(MemoryStore::new()), settings);
+
+        let make_agy = |name: &str, email: &str| {
+            let mut account: Account = from_value(json!({
+                "id": 0,
+                "name": name,
+                "email": email,
+                "platform": "antigravity",
+                "status": "active",
+                "device_id": "synthetic-device",
+                "canonical_env": {},
+                "canonical_prompt_env": {},
+                "canonical_process": {},
+                "concurrency": 4,
+                "priority": 50,
+                "created_at": Utc::now(),
+                "updated_at": Utc::now(),
+            }))
+            .unwrap();
+            account.access_token = "fixture-access".into();
+            account.refresh_token = "fixture-refresh".into();
+            account.expires_at = Some(Utc::now() + TimeDelta::hours(1));
+            account.usage_data = json!({
+                "platform": "antigravity",
+                "capabilities": {
+                    "observed_at_ms": Utc::now().timestamp_millis(),
+                    "model_mappings": {"gemini-4-neon-xhigh": "MODEL_PLACEHOLDER_M37"}
+                }
+            });
+            account
+        };
+
+        let mut first = make_agy("agy-shadow-1", "shadow1@example.test");
+        let mut second = make_agy("agy-shadow-2", "shadow2@example.test");
+        store.create(&mut first).await.unwrap();
+        store.create(&mut second).await.unwrap();
+        let token = ApiToken {
+            id: 12,
+            name: "test".into(),
+            token: "tok".into(),
+            allowed_accounts: String::new(),
+            blocked_accounts: String::new(),
+            status: ApiTokenStatus::Active,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let models = [String::from("gemini-4-neon-xhigh")];
+        let media = BTreeSet::new();
+        let main_key = "shadow-affinity-main-session";
+
+        let select = |preferred_session_key| AgySelectionRequest {
+            token: &token,
+            models: &models,
+            media: &media,
+            session_key: None,
+            preferred_session_key: Some(preferred_session_key),
+            receipt_account: None,
+            streaming: true,
+            deadline: TokioInstant::now() + Duration::from_secs(5),
+        };
+
+        // 1. 主会话绑定到 first
+        let bound = svc.begin_agy_scheduling(Some(main_key), &models[0], true);
+        bound.selected(&first, None);
+        bound.admit(&first).await.unwrap().submitted();
+        drop(bound);
+        let original_binding = svc
+            .selection_scheduler
+            .lookup_binding(Some(main_key))
+            .await
+            .unwrap()
+            .expect("主会话应已落库绑定");
+        assert_eq!(original_binding.account_id, first.id);
+
+        // 2. 软亲和优先命中 first，且不创建 live_bindings、不改写主会话绑定 revision
+        let (_, selected, req) = svc.select_agy_smart(select(main_key)).await.unwrap();
+        assert_eq!(selected.id, first.id);
+        assert!(svc.selection_scheduler.live_bindings(main_key).is_empty());
+        req.admit(&selected).await.unwrap().submitted();
+        drop(req);
+        let after_hit = svc
+            .selection_scheduler
+            .lookup_binding(Some(main_key))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_hit.account_id, first.id);
+        assert_eq!(after_hit.revision, original_binding.revision);
+        assert_eq!(after_hit.last_seen_at_ms, original_binding.last_seen_at_ms);
+        assert_eq!(after_hit.expires_at_ms, original_binding.expires_at_ms);
+
+        // 模拟主轮仍持有过期的绑定。只读选号不得触发主轮的续租路径。
+        let active = svc.begin_agy_scheduling(Some(main_key), &models[0], true);
+        active.selected(&first, Some(original_binding.clone()));
+        sqlx::query("UPDATE gateway_session_bindings SET expires_at_ms=1 WHERE session_key=$1")
+            .bind(main_key)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (_, _, auxiliary) = svc.select_agy_smart(select(main_key)).await.unwrap();
+        drop(auxiliary);
+        assert!(
+            svc.selection_scheduler
+                .store
+                .binding(main_key, 1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let renewed = svc
+            .selection_scheduler
+            .lookup_binding(Some(main_key))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(renewed.revision, original_binding.revision);
+        assert!(renewed.expires_at_ms > 1);
+        drop(active);
+
+        // 3. 未绑定会话做软亲和不会新建持久绑定记录
+        let unbound_key = "shadow-affinity-unbound-session";
+        let (_, picked, unbound_req) = svc.select_agy_smart(select(unbound_key)).await.unwrap();
+        unbound_req.admit(&picked).await.unwrap().submitted();
+        drop(unbound_req);
+        assert!(
+            svc.selection_scheduler
+                .lookup_binding(Some(unbound_key))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 4. 主账号处于 refresh_pending 时，软亲和立即转投健康账号 second 而不阻塞等待刷新
+        let generation = store
+            .begin_agy_credentials(&first, "refresh-op", "refresh_pending")
+            .await
+            .unwrap();
+        let (_, fallback_refresh, refresh_req) =
+            svc.select_agy_smart(select(main_key)).await.unwrap();
+        assert_eq!(fallback_refresh.id, second.id);
+        refresh_req
+            .admit(&fallback_refresh)
+            .await
+            .unwrap()
+            .submitted();
+        drop(refresh_req);
+        store
+            .complete_agy_observation(&first, "refresh-op", generation, &first)
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.selection_scheduler
+                .lookup_binding(Some(main_key))
+                .await
+                .unwrap()
+                .unwrap()
+                .account_id,
+            first.id
+        );
+
+        // 5. 主账号暂停接单时软亲和切往 second 且不覆写主绑定；全部暂停时不误报「原会话账号暂停接单」
+        svc.work_controls
+            .update(
+                first.id,
+                AccountWorkUpdate {
+                    api_accepting: Some(false),
+                    work_enabled: None,
+                    expected_revision: None,
+                },
+            )
+            .await
+            .unwrap();
+        let (_, fallback_paused, paused_req) =
+            svc.select_agy_smart(select(main_key)).await.unwrap();
+        assert_eq!(fallback_paused.id, second.id);
+        paused_req
+            .admit(&fallback_paused)
+            .await
+            .unwrap()
+            .submitted();
+        drop(paused_req);
+        assert_eq!(
+            svc.selection_scheduler
+                .lookup_binding(Some(main_key))
+                .await
+                .unwrap()
+                .unwrap()
+                .account_id,
+            first.id
+        );
+
+        svc.work_controls
+            .update(
+                second.id,
+                AccountWorkUpdate {
+                    api_accepting: Some(false),
+                    work_enabled: None,
+                    expected_revision: None,
+                },
+            )
+            .await
+            .unwrap();
+        let all_paused_err = match svc.select_agy_smart(select(main_key)).await {
+            Err(error) => error,
+            Ok(_) => panic!("全部暂停时应拒绝"),
+        };
+        assert!(matches!(
+            all_paused_err,
+            AppError::ServiceUnavailable(ref msg) if msg == "没有支持该模型的AGY账号"
         ));
     }
 }

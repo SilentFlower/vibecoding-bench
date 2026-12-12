@@ -28,7 +28,8 @@ use uuid::Uuid;
 
 use crate::error::AppError;
 use crate::service::agy_contract::{
-    AGY_SOURCE_SHA256, AgyOperation, AgySubmission, AgyToolCompletion, AgyWarmPreparation,
+    AGY_SOURCE_SHA256, AgyOperation, AgySession, AgySubmission, AgyToolCompletion,
+    AgyWarmPreparation,
 };
 use crate::service::runtime_transport::{SenderConfig, now_ms, read_config};
 
@@ -68,6 +69,7 @@ struct Controller {
     tool_history_recovery: AtomicBool,
     text_timeout_recovery: AtomicBool,
     history_fork: AtomicBool,
+    shadow_session: AtomicBool,
     credential_relay: AtomicBool,
     byte_budget: Arc<Semaphore>,
 }
@@ -623,6 +625,7 @@ impl AgyPool {
             tool_history_recovery: AtomicBool::new(false),
             text_timeout_recovery: AtomicBool::new(false),
             history_fork: AtomicBool::new(false),
+            shadow_session: AtomicBool::new(false),
             credential_relay: AtomicBool::new(false),
             byte_budget: Arc::new(Semaphore::new(64 * 1024)),
         });
@@ -698,6 +701,10 @@ impl AgyPool {
                             backend == "agy_tui" && event["tui_history_fork"] == true,
                             Ordering::Release,
                         );
+                        controller.shadow_session.store(
+                            backend == "agy_tui" && event["tui_shadow_session"] == true,
+                            Ordering::Release,
+                        );
                         controller.credential_relay.store(
                             backend == "agy_tui" && event["tui_credential_relay"] == true,
                             Ordering::Release,
@@ -728,7 +735,7 @@ impl AgyPool {
         submission: AgySubmission,
         deadline: Instant,
         operation: AgyOperation,
-        session: Option<&str>,
+        session: Option<AgySession<'_>>,
         previous_tool_attempt: Option<(&str, Option<&str>)>,
         project_text: bool,
     ) -> Result<Response, AppError> {
@@ -739,8 +746,12 @@ impl AgyPool {
             "api_token_id":submission.api_token_id,"credential_snapshot":submission.credential_snapshot,
             "model":submission.model,"native_model":submission.native_model,"body":submission.body,
             "deadline_unix_ms":submission.request.deadline_unix_ms,"capture_enabled":submission.capture_enabled});
-        if let Some(session) = session {
-            value["client_session"] = json!(session);
+        match session {
+            Some(AgySession::Main(key)) => value["client_session"] = json!(key),
+            Some(AgySession::Shadow(key)) if submission.messages_history => {
+                value["shadow_session"] = json!(key);
+            }
+            _ => {}
         }
         if let Some((previous, revision)) = previous_tool_attempt {
             value["previous_tool_attempt"] = json!(previous);
@@ -840,6 +851,12 @@ impl AgyPool {
                 .as_object_mut()
                 .unwrap()
                 .remove("tui_tool_history_verified");
+        }
+        // 旧监督器只认识可写身份，维持辅助轮原有的匿名隔离。
+        if value.get("shadow_session").is_some()
+            && !controller.shadow_session.load(Ordering::Acquire)
+        {
+            value.as_object_mut().unwrap().remove("shadow_session");
         }
         if value.get("credential_relay").is_some()
             && !controller.credential_relay.load(Ordering::Acquire)
@@ -1034,6 +1051,8 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> IoResult<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::agy_contract::AGY_CANDIDATE_SHA256;
+    use axum::body::to_bytes;
     use scopeguard::guard;
     use std::env::temp_dir;
 
@@ -1103,6 +1122,85 @@ for line in sys.stdin:
 
     fn idle_status() -> Value {
         json!({"retirable":true,"active":0,"jobs":0,"controls":0,"idle_workers":0,"tool_waiting":0})
+    }
+
+    /// 用实际子进程核对新旧监督器协商，旧内核收到的辅助轮须保持匿名。@return 无。
+    #[tokio::test]
+    async fn agy_shadow_key_requires_verified_supervisor_capability() {
+        for enabled in [false, true] {
+            let root = guard(
+                temp_dir().join(format!("agy-shadow-{}", Uuid::new_v4())),
+                |path| {
+                    let _ = fs::remove_dir_all(path);
+                },
+            );
+            let mut fixture = supervisor_fixture(&root);
+            let native = fixture.agy.as_mut().unwrap();
+            let revision = "a".repeat(64);
+            native.protocol_version = 2;
+            native.backend = Some("agy_tui".into());
+            native.adapter_revision = Some(revision.clone());
+            native.source_sha256 = AGY_CANDIDATE_SHA256.into();
+            fs::write(
+                root.join("agy_runtime/tui_supervisor.py"),
+                r#"
+import json
+import sys
+from pathlib import Path
+
+config = json.loads(Path(sys.argv[-1]).read_text())
+binding = {k: config[k] for k in ('account_id', 'environment_id', 'environment_generation',
+                                  'source_sha256', 'adapter_revision')}
+binding.update(protocol='agy-account-supervisor', schema_version=1, backend='agy_tui', protocol_version=2)
+caps = {'tui_shadow_session': True} if Path(__file__).with_suffix('.enabled').exists() else {}
+print(json.dumps(dict(binding, type='supervisor_ready', **caps)), flush=True)
+for line in sys.stdin:
+    request = json.loads(line)
+    if request['type'] == 'shutdown':
+        break
+    print(json.dumps(dict(binding, type='job_finalized', request_id=request['request_id'],
+                          received=request)), flush=True)
+"#,
+            )
+            .unwrap();
+            if enabled {
+                fs::write(root.join("agy_runtime/tui_supervisor.enabled"), []).unwrap();
+            }
+            // 池按登记路径核验身份，合成进程只从测试临时目录启动。
+            let mut config = fixture.clone();
+            let registered = config.agy.as_mut().unwrap();
+            registered.module_root = format!("/run/v3/agy-kernels/{revision}");
+            registered.work_root = format!("/native/agy/kernels/{revision}");
+            let pool = Arc::new(AgyPool::default());
+            let controller =
+                AgyPool::start_controller(&fixture, false, controller_identity(&config).unwrap())
+                    .await
+                    .unwrap();
+            pool.state.lock().await.controller = Some(controller);
+            let id = Uuid::new_v4().to_string();
+            let key = "b".repeat(64);
+            let response = pool
+                .run_job(
+                    &config,
+                    "",
+                    id.clone(),
+                    1,
+                    json!({"type":"submit","request_id":id,"messages_history":true,"shadow_session":key}),
+                    Instant::now() + Duration::from_secs(3),
+                )
+                .await
+                .unwrap();
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let event: Value = serde_json::from_slice(&body).unwrap();
+            let received = &event["received"];
+            assert_eq!(received["messages_history"], true);
+            assert!(received.get("client_session").is_none());
+            assert_eq!(
+                received["shadow_session"].as_str(),
+                enabled.then_some(key.as_str())
+            );
+            pool.shutdown_idle().await;
+        }
     }
 
     /// 实际关闭高 RSS 子进程，新准入等停止回执后复用同一配置。@return 无。
@@ -1287,6 +1385,7 @@ for line in sys.stdin:
             tool_history_recovery: AtomicBool::new(false),
             text_timeout_recovery: AtomicBool::new(false),
             history_fork: AtomicBool::new(false),
+            shadow_session: AtomicBool::new(false),
             credential_relay: AtomicBool::new(false),
             byte_budget: Arc::new(Semaphore::new(1)),
         });
@@ -1395,6 +1494,7 @@ for line in sys.stdin:
             tool_history_recovery: AtomicBool::new(false),
             text_timeout_recovery: AtomicBool::new(false),
             history_fork: AtomicBool::new(false),
+            shadow_session: AtomicBool::new(false),
             credential_relay: AtomicBool::new(false),
             byte_budget: Arc::new(Semaphore::new(1)),
         });

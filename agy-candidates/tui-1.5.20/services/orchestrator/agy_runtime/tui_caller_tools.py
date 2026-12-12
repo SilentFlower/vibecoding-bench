@@ -1,5 +1,6 @@
 """通过官方工具发现和原生会话步骤把调用方结果交给同一 MCP 调用。"""
 from contextlib import closing
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -512,6 +513,8 @@ class CallerTools:
                 raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_plan')
             if batch['plan'] is None:
                 batch['plan'], batch['calls'] = calls, calls.copy()
+                # 在同一读事务内冻结已核对的模型计划，停放恢复时防止只凭步骤编号复用漂移内容。
+                batch['planner_sha256'] = hashlib.sha256(row[0]).hexdigest()
             # 执行步可能被内置工具或其他原生步骤隔开，计划 ID 才能稳定定位回调。
             planned_ids = {call['id']: index for index, (call, _, _, _) in enumerate(external)}
             for path in pending:

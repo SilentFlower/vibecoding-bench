@@ -21,7 +21,7 @@ from uuid import UUID, uuid4
 
 from runtime_files import atomic_json, atomic_text, private_directory
 
-from . import auto_compact, interactive, token_relay, tui_caller_stdio, tui_caller_tools, tui_history, tui_rejections
+from . import auto_compact, interactive, token_relay, tui_caller_stdio, tui_caller_tools, tui_history, tui_native_history, tui_rejections
 from .adapter import INTERACTIVE, installed_revision
 from .contract import InputError
 from .credentials import read_private
@@ -40,6 +40,8 @@ from .tui_stream import TUI_STREAM_SECONDS
 sys.dont_write_bytecode = True
 
 SESSION_KEY = re.compile('[0-9a-f]{64}')
+# AstrBot 4.30.4 在 _append_pending_follow_ups 中将这段固定的追问引导标为临时。
+ASTRBOT_STEER_SHA = '5a2e96069a7776ecb8a6a438082d04d7d661a5f94c0ff63742a9c904e8ff3caa'
 TOOL_RECEIPT_LIMIT = 256
 # 原厂单笔 MCP 调用存在 180 秒超时上限；热等满 150 秒预留 30 秒安全裕量主动停放或收口，防止静默丢工具结果。
 MCP_HOT_WAIT_SECONDS = 150
@@ -148,6 +150,32 @@ def _history_key(contents, seed=''):
             parts.append({'text': interactive.combine_text(text)})
         seed = _digest([seed, {'role': 'user', **turn, 'parts': parts}])
     return seed
+
+
+def _astrbot_history_key(contents, last):
+    """为实际送达的临时追问生成客户端保存形态的完整摘要。
+    @param contents 本次最终送达的原始轮次。@param last 已结束的模型答复。@return 可选的第二个历史键。
+    """
+    current = contents[-1]
+    parts = current['parts']
+    if current.get('role') != 'user' or len(parts) < 2 or set(parts[-1]) != {'text'}:
+        return None
+    marker = parts[-1]['text']
+    if not isinstance(marker, str) or hashlib.sha256(marker.encode()).hexdigest() != ASTRBOT_STEER_SHA:
+        return None
+    # 不改写真实送出或归档的内容。只匹配最后一个已知分片，图片和历史工具仍参与摘要。
+    if any('functionResponse' in part or 'functionCall' in part for part in parts):
+        return None
+    return _history_key([*contents[:-1], {**current, 'parts': parts[:-1]}, last])
+
+
+def _matches_history(previous, value, key):
+    """核对完整历史，只有 Gemini 就绪轮可以使用已确认的临时追问别名。
+    @param previous 已读检查点。@param value 当前提交。@param key 入站历史摘要。@return 是否一致。
+    """
+    return (key == (previous.get('history_key') or previous.get('stop_history_key'))
+            or not value['messages_history'] and previous.get('phase') == 'ready'
+            and key == previous.get('astrbot_history_key'))
 
 
 def _native_model_turn(model, calls):
@@ -393,6 +421,62 @@ def _guard_prompt_receipts(folder, keys):
                 raise InputError(code)
 
 
+def _valid_restart(point, origin, revision, generation):
+    """验证私有恢复坐标再拼接路径。@param point 保存的坐标。@param origin 公开会话范围。
+    @param revision 受信内核摘要。@param generation 来源代次。@return 坐标是否完整且属于该请求。"""
+    if not isinstance(point, dict):
+        return False
+    workspace = point.get('workspace')
+    try:
+        return (point.get('origin') == origin and point.get('revision') == revision
+                and type(point.get('generation')) is int and point['generation'] == generation
+                and type(point.get('step')) is int and point['step'] >= 0
+                and isinstance(point.get('session'), str) and str(UUID(point['session'])) == point['session']
+                and 'workspace' in point and (workspace is None or isinstance(workspace, str)
+                                              and WORKSPACE_KEY.fullmatch(workspace) is not None)
+                and isinstance(point.get('tools'), str) and SESSION_KEY.fullmatch(point['tools']) is not None)
+    except ValueError:
+        return False
+
+
+def _resume_checkpoint(folder, source, saved, value, history):
+    """在已通过会话、提示和工具回执核对后，只向全新工作区复制原生前缀。
+    @param folder 本轮所属目录。@param source 旧对话库。@param saved 原检查点。
+    @param value 当前私有作业。@param history 本轮已核对前文。@return 新原生坐标或空。
+    """
+    point = saved['restart']
+    if (saved.get('agent_system_sha256') != value['agent_system_sha256']
+            or saved.get('effective_progress_prompt') != value['effective_progress_prompt']
+            or saved.get('effective_subagent_prompt') != value['effective_subagent_prompt']
+            or saved.get('reminder_sha256') != value['applied_reminder']
+            or point['tools'] != _digest(value['tool_definitions'])):
+        return None
+    session = point['session']
+    parked = saved.get('parked_tool')
+    tail = []
+    if parked:
+        # 仅编码已通过 _tool_results 核验的末批，历史图片继续沿完整附件导入通道处理。
+        tail, images = tui_history.native_history(history[parked['prefix_count']:], messages=True)
+        if images:
+            return None
+    workspace = uuid4().hex
+    target = folder / 'workspaces' / workspace
+    try:
+        private_directory(folder)
+        directory = folder
+        for part in ('workspaces', workspace, 'home', '.gemini', 'antigravity-cli', 'conversations'):
+            directory = directory / part
+            private_directory(directory)
+        end = tui_native_history.resume_copy(source, directory / (session + '.db'), session, point['step'], tail,
+                                             point.get('planner_sha256'))
+    except (ValueError, TypeError, OSError, sqlite3.Error):
+        if target.resolve() == target:
+            shutil.rmtree(target, ignore_errors=True)
+        return None
+    return {'phase': 'ready', 'session': session, 'step': end, 'workspace': workspace,
+            'inherit_mcp': bool(value['tool_definitions']), 'structured_history': True, 'verified_resume': True}
+
+
 def _same_side_query_input(value, previous):
     """比较在途侧路输入。@param value 新提交。@param previous 原提交。@return 任一身份摘要相同。"""
     return (value['prompt_sha256'] == previous.get('prompt_sha256')
@@ -509,7 +593,7 @@ class TuiSupervisor:
         self.pool = ImagePool(config['binary_path'], source_identity=(interactive.SOURCE_BYTES, interactive.SOURCE_SHA))
         self.revision = (installed_revision(config.get('adapter_revision'), INTERACTIVE,
                          (__file__, interactive.__file__, tui_caller_stdio.__file__, tui_caller_tools.__file__,
-                          tui_history.__file__, tui_rejections.__file__, token_relay.__file__))
+                          tui_history.__file__, tui_native_history.__file__, tui_rejections.__file__, token_relay.__file__))
                          or digest(Path(interactive.__file__)))
         self.condition = threading.Condition()
         self.diagnostic_lock = threading.Lock()
@@ -641,7 +725,7 @@ class TuiSupervisor:
             and self.relay is not None
         )
         value = validate_submission({key: item for key, item in raw.items()
-            if key not in ('client_session', 'tui_projection', 'messages_history', 'previous_tool_attempt',
+            if key not in ('client_session', 'shadow_session', 'tui_projection', 'messages_history', 'previous_tool_attempt',
                            'previous_tool_revision', 'tui_tool_followup', 'tui_tool_history_verified',
                            'tui_history_fork', 'auto_compact_override', 'credential_relay')}, self.config,
             generation_seconds=generation_seconds,
@@ -710,11 +794,17 @@ class TuiSupervisor:
             interactive.text_turn({**plain, 'contents': [{'role': 'user', 'parts': [{'text': '工具回执'}]}]})
         until = deadline(value['deadline_unix_ms'], generation_seconds)
         session = raw.get('client_session')
+        shadow_session = raw.get('shadow_session')
+        if shadow_session is not None and (
+                not isinstance(shadow_session, str) or not SESSION_KEY.fullmatch(shadow_session)
+                or session is not None or original is not None or not value['messages_history']
+                or followup or verified_history or history_fork):
+            raise InputError('agy_tui_session_invalid')
         scope = None
+        identity = [value[key] for key in ('account_id', 'environment_id', 'environment_generation', 'api_token_id')]
         if session is not None:
             if not isinstance(session, str) or not SESSION_KEY.fullmatch(session):
                 raise InputError('agy_tui_session_invalid')
-            identity = [value[key] for key in ('account_id', 'environment_id', 'environment_generation', 'api_token_id')]
             scope = hashlib.sha256(json.dumps([*identity, session]).encode()).hexdigest()
             if cold_receipt or verified_history or history_fork:
                 # 新轮用完整历史定位，避免两次独立的「继续」共用旧文字的待核对回执。
@@ -727,8 +817,11 @@ class TuiSupervisor:
         auxiliary = _messages_auxiliary(value, prompt, unbound=scope is None)
         value['allow_empty_suggestion'] = auxiliary == 'suggestion'
         checkpoint_scope = None if auxiliary else scope
+        # 辅助键只允许查找副本。两端模板识别有差异时仍然使用独立目录，绝不写入主检查点。
+        lookup_scope = (hashlib.sha256(json.dumps([*identity, shadow_session]).encode()).hexdigest()
+                        if shadow_session is not None else scope)
         shadow_full_key = None
-        if (auxiliary in ('away_summary', 'suggestion') and scope and history and value['messages_history']
+        if (auxiliary in ('away_summary', 'suggestion') and lookup_scope and history and value['messages_history']
                 and original is None and not value['current_images']
                 and not (history_fork or followup or cold_receipt or verified_history)):
             try:
@@ -791,7 +884,7 @@ class TuiSupervisor:
             shadow_fork = None
             shadow_scope = None
             if shadow_full_key is not None:
-                selected_shadow = self._select_shadow_fork(scope, value, history, auxiliary, shadow_full_key)
+                selected_shadow = self._select_shadow_fork(lookup_scope, value, history, auxiliary, shadow_full_key)
                 if selected_shadow is not None:
                     shadow_fork, chosen = selected_shadow
                     shadow_scope = shadow_fork['scope']
@@ -809,6 +902,18 @@ class TuiSupervisor:
                     value['history_origin'] = scope
                     chosen = self._choose(checkpoint_scope, value, history, side_candidate=side_candidate)
             previous = chosen[0] or {}
+            # 仅在新代尚无任何本地状态时查看安装方留存的上一代。已有回执和活动状态始终优先。
+            if (checkpoint_scope and history and not (history_fork or followup or verified_history)
+                    and not previous and value['environment_generation'] > 1):
+                old_identity = [*identity[:2], identity[2] - 1, identity[3], session]
+                old_scope = hashlib.sha256(json.dumps(old_identity).encode()).hexdigest()
+                upgrade = self._upgrade_checkpoint(old_scope, history, value, chosen)
+                if upgrade:
+                    value['restart_from'] = upgrade
+                    if upgrade[1].get('parked_tool'):
+                        # 跨代工具仍经过下方的期限、凭据、调用参数和单次结果校验。
+                        previous = upgrade[1]
+                        chosen = (previous, *chosen[1:])
             uncertain_attempt = previous.pop('uncertain_attempt', None)
             cold_followup = verified_history and (chosen[0] is None or uncertain_attempt is not None)
             parked = previous.get('parked_tool')
@@ -855,6 +960,14 @@ class TuiSupervisor:
                     raise InputError('agy_tui_history_mismatch', field='/body/contents')
                 _tool_results({**body, 'contents': receipt_contents}, prefix, parked['calls'], parked['model_key'])
                 value['tool_definitions'] = parked['tool_definitions']
+                point = previous.get('restart')
+                if (not value.get('restart_from')
+                        and _valid_restart(point, scope, chosen[2], value['environment_generation'])):
+                    parent = self.sessions / checkpoint_scope
+                    if point['workspace']:
+                        parent = parent / 'workspaces' / point['workspace']
+                    source = parent / 'home/.gemini/antigravity-cli/conversations' / (point['session'] + '.db')
+                    value['restart_from'] = source, previous
             inherit_mcp = previous.get('inherit_mcp')
             value['mcp_upgrade'] = False
             if shadow_fork is None and previous.get('phase') == 'ready' and chosen[4] is None and value['tool_definitions']:
@@ -897,6 +1010,12 @@ class TuiSupervisor:
             if pinned_prompt and prompt_changed:
                 raise InputError('agy_tui_system_prompt_session_changed')
             importing = shadow_fork is None and (value['mcp_upgrade'] or bool(history) and previous.get('phase') != 'ready')
+            if importing:
+                # 导入原因与上游缓存读数分别记录。真正写入原生历史后才发布。
+                value['history_seed_reason'] = (
+                    'mcp_upgrade' if value['mcp_upgrade'] else 'parked_tool' if parked and not parked_side_query
+                    else 'history_fork' if history_fork else 'auxiliary' if auxiliary
+                    else 'stop_history' if previous.get('stop_history_key') else 'external_history')
             if importing and not value['mcp_upgrade'] and not getattr(chosen[3], 'CLIENT_HISTORY', False):
                 raise InputError('agy_tui_external_history_unsupported')
             value['history_reminder'] = ''
@@ -1148,12 +1267,21 @@ class TuiSupervisor:
             raise errors[0]
 
     def _pop_eviction_victim(self):
-        """在持有条件锁时优先驱逐未被在途作业占用的最旧空闲进程，全被占用时回退到最旧空闲项。
+        """优先驱逐未被主轮或快照读取占用的空闲进程，保留现有物理容量上限。
         @return 被驱逐空闲进程的 (scope, IdleConversation)。
         """
+        # 创建影子进程时优先保留原对话。只有原进程可回收时仍须释放名额，否则单工位会互等。
+        borrowed = None
         for candidate_scope in self.idle:
-            if candidate_scope not in self.attached:
-                return candidate_scope, self.idle.pop(candidate_scope)
+            if candidate_scope in self.attached:
+                continue
+            if candidate_scope in self.shadow_attached:
+                if borrowed is None:
+                    borrowed = candidate_scope
+                continue
+            return candidate_scope, self.idle.pop(candidate_scope)
+        if borrowed is not None:
+            return borrowed, self.idle.pop(borrowed)
         return self.idle.popitem(last=False)
 
     def _wait_for_worker_slot(self, until, cancelled, *, scope=None):
@@ -1228,6 +1356,42 @@ class TuiSupervisor:
                     self.emit('job_finalized', request_id, status=status)
                 finally:
                     self.condition.notify_all()
+
+    def _upgrade_checkpoint(self, origin, history, value, chosen):
+        """核验安装交接的公开会话、分叉路径和精确历史，拒绝借用不确定状态。
+        @param origin 上一代的公开作用域。@param history 本次完整历史。@param value 私有提交。
+        @param chosen 新内核选择。@return 可尝试复制的原生库和检查点，或空。
+        """
+        try:
+            scope = self._history_workspace(origin, history)
+            folder = self.sessions / scope
+            source = folder / 'upgrade.db'
+            if not source.is_file() or source.resolve() != source:
+                return None
+            saved = read_private(folder / 'session.json')
+            point = saved['restart']
+            if (not _valid_restart(point, origin, chosen[2], value['environment_generation'] - 1)
+                    or saved['kernel'] != chosen[1] or saved['model'] != value['model']
+                    or saved.keys() & {'timed_out_input', 'stop_history_key', 'uncertain_attempt', 'client_history'}):
+                return None
+            if saved['phase'] == 'ready':
+                if (saved.get('parked_tool') or not _matches_history(saved, value, _history_key(history))
+                        or (point['session'], point['step']) != (saved['session'], saved['step'])):
+                    return None
+            elif (saved['phase'] != 'empty' or not saved.get('parked_tool') or not value['messages_history']
+                    or not any('functionResponse' in part for turn in history[-1:] for part in turn.get('parts', []))):
+                return None
+            keys = [value['prompt_sha256'], _history_key(value['body']['contents'])]
+            if value['plain_input_key']:
+                keys.append('recovery-' + value['plain_input_key'])
+            _guard_prompt_receipts(folder, keys)
+            if scope != origin:
+                _guard_prompt_receipts(self.sessions / origin, keys)
+            return source, saved
+        except InputError:
+            raise
+        except (OSError, KeyError, TypeError, ValueError):
+            return None
 
     def _history_workspace(self, scope, history):
         routes = self.sessions / scope / 'history-workspaces'
@@ -1638,7 +1802,7 @@ class TuiSupervisor:
             elif not verified_history and previous and previous.get('history_prompt_key') is True:
                 full_key = _history_key(value['body']['contents'])
                 known_history = previous.get('history_key') or previous.get('stop_history_key')
-                if history and known_history and _history_key(history) == known_history:
+                if history and known_history and _matches_history(previous, value, _history_key(history)):
                     # 只有衔接当前检查点的完整历史能区分字面相同的新问题。
                     keys = [full_key]
                     value['prompt_sha256'] = full_key
@@ -1755,7 +1919,8 @@ class TuiSupervisor:
         mcp_upgrade = value.get('mcp_upgrade', False)
         # 会话沿用的旧登记内核不认识阈值参数，此时按原厂默认启动。
         compact = value.get('auto_compact_override', '') if getattr(module, 'AUTO_COMPACT', False) else ''
-        ready = previous if not mcp_upgrade and previous and previous['phase'] == 'ready' else None
+        recovered = value.pop('recovered_ready', None)
+        ready = recovered or (previous if not mcp_upgrade and previous and previous['phase'] == 'ready' else None)
         current_images = value.pop('current_images')
         has_images = bool(current_images)
         if ready and has_images and ready.get('history_key'):
@@ -1763,7 +1928,7 @@ class TuiSupervisor:
             ready = {**ready, 'structured_history': True}
         native_history = value.pop('native_history', None)
         # 原检查点保留在旧目录。新建的原厂历史只写本次空白工作区。
-        workspace = (UUID(value['request_id']).hex if mcp_upgrade or native_history is not None
+        workspace = (recovered['workspace'] if recovered else UUID(value['request_id']).hex if mcp_upgrade or native_history is not None
                      else (previous or {}).get('workspace'))
         native_root = private_dir(private_dir(folder / 'workspaces') / workspace) if workspace else folder
         state = folder / 'session.json'
@@ -1772,12 +1937,18 @@ class TuiSupervisor:
         keep_actor = (scoped or imported or bool(ready) or bool(value['tool_definitions']) or has_images) and hasattr(module, 'Conversation')
         tracks_submission = keep_actor and getattr(module, 'TRACKS_SUBMISSION', False) is True
         may_have_submitted = not tracks_submission
-        restore = ready or previous or {
+        restore = (previous if recovered else ready or previous) or {
                             'phase': 'empty', 'model': value['model'], 'kernel': kernel,
                             'workspace': UUID(value['request_id']).hex}
         if required_actor:
             restore = required_actor.interruption.active
         current = value
+        def restart_point(session, step):
+            # 仅保存恢复坐标和契约摘要，凭据始终由新进程按当前准入重新创建。
+            return {'session': session, 'step': step, 'workspace': workspace,
+                    'origin': value.get('history_origin', folder.name), 'revision': chosen[2],
+                    'generation': value['environment_generation'], 'tools': _digest(value['tool_definitions'])}
+
         waiting_tools = False
         files = ExitStack()
         saved_input = recovery_input = None
@@ -1809,6 +1980,10 @@ class TuiSupervisor:
 
         def before_write():
             nonlocal may_have_submitted
+            if diagnostic is not None and recovered:
+                diagnostic.facts['checkpoint_resume'] = recovered['source']
+            if diagnostic is not None and 'history_seed_ms' in diagnostic.facts and value.get('history_seed_reason'):
+                diagnostic.facts['history_seed_reason'] = value['history_seed_reason']
             current_images.clear()
             if last_input_key is not None:
                 # 无前文的同字重发须等客户端提供新确认点，避免重复投递恢复轮。
@@ -1929,6 +2104,8 @@ class TuiSupervisor:
                 compacted = step_answer.get('checkpoint_step')
                 if type(compacted) is int and (latest_checkpoint_step is None or compacted > latest_checkpoint_step):
                     latest_checkpoint_step = compacted
+                    if diagnostic is not None:
+                        diagnostic.facts['checkpoint_step'] = compacted
 
             observe_checkpoint(answer)
             while answer.get('calls'):
@@ -2010,6 +2187,10 @@ class TuiSupervisor:
                                                 or current is not value or value['applied_reminder'] or mcp_upgrade
                                                 or value.get('lazy_hint_injected')
                                                 or ready and ready.get('structured_history')), history_key=public['key'])
+                    if not current['messages_history'] and (alternate := _astrbot_history_key(contents, last)):
+                        checkpoint.update(astrbot_history_key=alternate, structured_history=True)
+                    if not legacy_history:
+                        checkpoint['restart'] = restart_point(answer['session'], answer['step'])
                     if value['applied_reminder'] and type(reminder_step) is int:
                         checkpoint['reminder_step'] = reminder_step
                     if type(lazy_hint_step) is int:
@@ -2036,12 +2217,22 @@ class TuiSupervisor:
                     else:
                         atomic_json(state, checkpoint)
                         self._remember_history_workspace(value, folder.name, public['key'])
+                        if 'astrbot_history_key' in checkpoint:
+                            self._remember_history_workspace(value, folder.name, checkpoint['astrbot_history_key'])
                 self.jobs[current['request_id']].cancellable = False
         except ParkToolTurn as parked:
+            batch = getattr(getattr(actor, 'caller', None), 'batch', None)
             actor.close()
+            resume = {}
+            if (not legacy_history and getattr(actor, 'after_planner', None) == call_step
+                    and getattr(actor, 'resume', None) and isinstance(batch, dict)
+                    and batch.get('session') == actor.resume and batch.get('step') == call_step
+                    and batch.get('results') is None and batch.get('planner_sha256')
+                    and batch.get('calls') == parked.args[0]['calls']):
+                resume['restart'] = {**restart_point(actor.resume, call_step), 'planner_sha256': batch['planner_sha256']}
             # 只有进程和信箱真正退出后才确认停放。入站前缀和调用身份足以验证日后的原批次。
             atomic_json(state, {'phase': 'empty', 'model': value['model'], 'kernel': kernel,
-                'workspace': uuid4().hex, 'parked_tool': parked.args[0],
+                'workspace': uuid4().hex, 'parked_tool': parked.args[0], **resume,
                 'agent_system_sha256': value['agent_system_sha256'], 'reminder_sha256': value['applied_reminder'],
                 'effective_progress_prompt': value['effective_progress_prompt'],
                 'effective_subagent_prompt': value['effective_subagent_prompt'],
@@ -2353,6 +2544,8 @@ class TuiSupervisor:
                     auto_park = (original.parkable and hot_until < original.until
                                  and time.monotonic() >= hot_until)
                     if (original.park_requested or auto_park) and not cancelled.is_set():
+                        if diagnostic is not None:
+                            diagnostic.facts['tool_park_reason'] = 'requested' if original.park_requested else 'hot_wait'
                         latest = self.refresh_snapshot if original.relay_enabled else None
                         park_expires = min(max(expires_at, latest['expires_at']) if latest else expires_at, cap_ms)
                         raise ParkToolTurn({'prefix_count': prefix_count, 'prefix_key': prefix_key,
@@ -2419,6 +2612,7 @@ class TuiSupervisor:
                     with self.condition:
                         original.revision = revision
                     stopped = {}
+                    value['history_seed_reason'] = 'auxiliary'
                     if not getattr(chosen[3], 'ATTEMPT_DIAGNOSTICS', False):
                         diagnostic = None
                     elif diagnostic is None:
@@ -2450,7 +2644,16 @@ class TuiSupervisor:
                 except InputError as error:
                     local_rejection = error
                     return
-            if history and shadow_dir is None:
+            restart = value.pop('restart_from', None)
+            if restart and history and not mcp_upgrade and getattr(chosen[3], 'NATIVE_HISTORY', False):
+                source, saved = restart
+                recovered = _resume_checkpoint(self.sessions / scope, source, saved, value, history)
+                if recovered:
+                    recovered['source'] = (
+                        'upgrade_tool' if source.name == 'upgrade.db' and saved.get('parked_tool')
+                        else 'upgrade' if source.name == 'upgrade.db' else 'parked_tool')
+                    value['recovered_ready'] = recovered
+            if history and shadow_dir is None and not value.get('recovered_ready'):
                 # 同一作用域已占位，扫描旧档案时仍允许其他会话处理取消和新轮。
                 try:
                     previous_key = (chosen[0] or {}).get('history_key')
@@ -2479,7 +2682,7 @@ class TuiSupervisor:
                             value['client_history'] = archive
                             del archive
                     elif previous_key is not None and chosen[0].get('structured_history'):
-                        if _history_key(history) != previous_key:
+                        if not _matches_history(chosen[0], value, _history_key(history)):
                             raise InputError('agy_tui_history_mismatch')
                     else:
                         _, texts = interactive.text_turn({'contents': [*history, {'parts': [{'text': '核对历史前缀'}]}]})
@@ -2503,6 +2706,7 @@ class TuiSupervisor:
                         return
                     retained = self.idle.get(scope)
                     reusable = (retained and not mcp_upgrade and retained.revision == revision and retained.generation == generation
+                                and not value.get('recovered_ready')
                                 and value.get('native_history') is None
                                 and not value.get('cold_followup')
                                 and retained.expires_at > time.time_ns() // 1_000_000 and retained.actor.alive()
@@ -2737,7 +2941,7 @@ def main():
     owner = TuiSupervisor(read_private(args.config))
     # 向发送器声明本监督器已就绪的受管刷新能力，否则发送器会按旧内核兼容路径剥离 credential_relay。
     owner.emit('supervisor_ready', tui_tool_handoff=True, tui_tool_history_recovery=True,
-               tui_text_timeout_recovery=True, tui_history_fork=True,
+               tui_text_timeout_recovery=True, tui_history_fork=True, tui_shadow_session=True,
                tui_credential_relay=owner.relay is not None,
                agy_subagent_prompt_protocol=SUBAGENT_PROMPT_PROTOCOL)
     try:

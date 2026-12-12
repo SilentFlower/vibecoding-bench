@@ -116,7 +116,7 @@ def fence_environment(runtime, row: dict, request: EnvironmentFence, *, agy: boo
         atomic_json(root / 'runtime/node-assignment.json', {**ownership, 'phase': 'fencing', 'operation_id': request.operation_id})
     if agy:
         from agy_environment import stop_environment
-        stop_environment(runtime, row, remove=False)
+        stop_environment(runtime, row, remove=False, upgrade=system_install)
     else:
         runtime._stop_environment(row)
     expected = runtime._labels(row)

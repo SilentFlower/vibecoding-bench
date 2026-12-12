@@ -2301,6 +2301,10 @@ with tempfile.TemporaryDirectory() as folder:
             # 场景 A：空 Agent 系统词（use_native_defaults）+ 进度/子代理提醒 + 惰性工具。
             scope_a = 'a' * 64
             prefix, state = run_tool_chain(scope_a)
+            # 每次完成的压缩只在首次观测它的回填轮报告，后续帧中的旧步号不能重复计入。
+            compactions = [item.get('tui_diagnostic', {}).get('checkpoint_step')
+                           for item in events if item['type'] == 'job_finalized']
+            assert compactions == [None, 2, None, 6, None], compactions
             assert len(delivered_batches) == 4
             assert 'system_reminder' not in delivered_batches[0][-1]
             assert delivered_batches[1][-1]['system_reminder'] == short_reminder + '\n\n' + lazy_hint
@@ -5120,11 +5124,13 @@ with tempfile.TemporaryDirectory() as tmp:
 
     ready_on = capture_ready(lambda *_a, **_k: FakeRelay())
     assert ready_on.get('tui_credential_relay') is True, ready_on
+    assert ready_on.get('tui_shadow_session') is True, ready_on
 
     def fail_relay(*_a, **_k):
         raise OSError('no openssl')
     ready_off = capture_ready(fail_relay)
     assert ready_off.get('tui_credential_relay') is False, ready_off
+    assert ready_off.get('tui_shadow_session') is True, ready_off
 
     # 同时静态校验 native_tui_credential_relay 与 original.relay_enabled 保持同口径
     src = (Path(sys.argv[1]) / 'tui_supervisor.py').read_text(encoding='utf-8')
@@ -5273,6 +5279,7 @@ assert state['parked_tool']['calls'] == [{'id': 'call-1', 'name': 'Bash', 'args'
 assert state['parked_tool']['expires_at_ms'] == expires_at
 finalized = next(item for item in events if item['type'] == 'job_finalized')
 assert finalized['status'] == 'completed' and finalized['history_closed']['request_id'] == str(UUID(int=701))
+assert finalized['tui_diagnostic']['tool_park_reason'] == 'hot_wait'
 
 # 2. 反向：不可停放轮次（messages_history=False）到热等上限后直接按 tool_completion_failed 收口并关闭热进程，不落盘 parked_tool。
 state2, events2, actor2, elapsed2, _ = run_hot_wait(messages_history=False, hot_wait=0.06, tool_wait=3600, number=702)
@@ -6077,6 +6084,8 @@ with tempfile.TemporaryDirectory() as root_dir:
             self.closed = True
 
         def ask(self, prompt, until, cancelled, *, before_write=None, **kwargs):
+            if self.kwargs.get('native_history') and kwargs.get('diagnostic') is not None:
+                kwargs['diagnostic'].observe('history_seed_ms')
             if before_write:
                 before_write()
             session_id = self.previous['session'] if self.previous else str(uuid4())
@@ -6142,6 +6151,14 @@ with tempfile.TemporaryDirectory() as root_dir:
         owner.idle[scope] = tui_supervisor.IdleConversation(
             idle_sentinel, owner.revision, 1, int((time.time() + 600) * 1000), time.monotonic(), None
         )
+        # 另有空闲名额可回收时，摘要不应挤掉借用快照的主会话。单名额时仍可正常腾位。
+        owner.shadow_attached.add(scope)
+        owner.idle['other'] = object()
+        assert owner._pop_eviction_victim()[0] == 'other'
+        victim, saved = owner._pop_eviction_victim()
+        assert victim == scope and saved.actor is idle_sentinel
+        owner.idle[scope] = saved
+        owner.shadow_attached.remove(scope)
 
         away_turn = {'role': 'user', 'parts': [{'text': tui_supervisor.AWAY_SUMMARY_PROMPT}]}
 
@@ -6169,7 +6186,12 @@ with tempfile.TemporaryDirectory() as root_dir:
 
             # 2. 连续第二次 away_summary 复用完全相同的确定性 shadow 路径（供 Gemini 前缀缓存跨次命中）。
             req2 = str(UUID(int=902))
-            owner.submit(make_submission(req2, session_key, [turn1_user, turn1_model, away_turn], tools))
+            def shadow_input(request, contents):
+                data = make_submission(request, session_key, contents, tools)
+                data['shadow_session'] = data.pop('client_session')
+                return data
+
+            owner.submit(shadow_input(req2, [turn1_user, turn1_model, away_turn]))
             fin2 = wait_finalized(events, req2)
             assert fin2['status'] == 'completed' and fin2['tui_diagnostic']['shadow_fork'] == 'exact'
             assert calls_seen[-1]['folder'] == expected_shadow
@@ -6199,7 +6221,7 @@ with tempfile.TemporaryDirectory() as root_dir:
                 {'role': 'model', 'parts': [{'text': '内部思考片段', 'thought': True}, *turn2_model['parts']]},
             ]
             req3 = str(UUID(int=903))
-            owner.submit(make_submission(req3, session_key, [*sliced_history, away_turn], tools))
+            owner.submit(shadow_input(req3, [*sliced_history, away_turn]))
             fin3 = wait_finalized(events, req3)
             assert fin3['status'] == 'completed', fin3
             assert fin3['tui_diagnostic']['shadow_fork'] == 'tail', fin3
@@ -6213,7 +6235,7 @@ with tempfile.TemporaryDirectory() as root_dir:
             owner.attached.add(scope)
             try:
                 req4 = str(UUID(int=904))
-                owner.submit(make_submission(req4, session_key, [turn1_user, turn1_model, away_turn], tools))
+                owner.submit(shadow_input(req4, [turn1_user, turn1_model, away_turn]))
                 fin4 = wait_finalized(events, req4)
                 assert fin4['status'] == 'completed', fin4
                 assert 'shadow_fork' not in fin4.get('tui_diagnostic', {})
@@ -6224,7 +6246,7 @@ with tempfile.TemporaryDirectory() as root_dir:
             owner.shadow_attached.add(scope)
             try:
                 req5 = str(UUID(int=905))
-                owner.submit(make_submission(req5, session_key, [turn1_user, turn1_model, away_turn], tools))
+                owner.submit(shadow_input(req5, [turn1_user, turn1_model, away_turn]))
                 fin5 = wait_finalized(events, req5)
                 assert fin5['status'] == 'completed', fin5
                 assert 'shadow_fork' not in fin5.get('tui_diagnostic', {})
@@ -6232,15 +6254,32 @@ with tempfile.TemporaryDirectory() as root_dir:
             finally:
                 owner.shadow_attached.discard(scope)
 
+            # 同时携带写键与辅助键必须拒绝。两端识别差异也不能污染主会话。
+            malformed = shadow_input(str(UUID(int=907)), [turn1_user, turn1_model, away_turn])
+            malformed['client_session'] = session_key
+            try:
+                owner.submit(malformed)
+            except tui_supervisor.InputError as error:
+                assert str(error) == 'agy_tui_session_invalid'
+            else:
+                raise AssertionError('双重会话身份误获授权')
+            req8 = str(UUID(int=908))
+            owner.submit(shadow_input(req8, [turn1_user, turn1_model, {'role':'user', 'parts':[{'text':'普通追问'}]}]))
+            assert wait_finalized(events, req8)['status'] == 'completed'
+            assert calls_seen[-1]['previous'] is None
+            assert (main_folder / 'session.json').read_bytes() == main_state_before
+            assert owner.idle[scope].actor is idle_sentinel and not idle_sentinel.closed
+
             # 5. 备份期间主库发生并发写入（末步漂移至 step=4）：安全回退冷灌并记录 shadow_fork_fallback='db_changed'。
             wal_conn.execute('INSERT INTO steps VALUES (4, 15, 3, 0, NULL, NULL)')
             wal_conn.commit()
             req6 = str(UUID(int=906))
-            owner.submit(make_submission(req6, session_key, [turn1_user, turn1_model, away_turn], tools))
+            owner.submit(shadow_input(req6, [turn1_user, turn1_model, away_turn]))
             fin6 = wait_finalized(events, req6)
             assert fin6['status'] == 'completed', fin6
             assert fin6['tui_diagnostic'].get('shadow_fork_fallback') == 'db_changed', fin6
             assert 'shadow_fork' not in fin6['tui_diagnostic']
+            assert fin6['tui_diagnostic']['history_seed_reason'] == 'auxiliary'
             c6 = calls_seen[-1]
             assert c6['previous'] is None and c6['native_history'] is not None
             assert c6['folder'] != expected_shadow
