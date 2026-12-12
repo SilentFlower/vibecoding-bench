@@ -311,8 +311,8 @@ def transport(runtime, gateway_id: int, *, wake: bool = True, system_maintenance
             layout_current = config.get('agy') == desired or pending_layout(runtime, row, config.get('agy'), desired)
             if (old_image or saved_kernel != current_kernel) and wake and row['state']=='stopped' and not any(running):
                 # 停止角色可以由正常唤醒重建。运行角色由原维护许可排空后再重建。
-                # 远程安装先隔离旧节点再摘除已停机角色，只沿用已封存的同版副本。
-                stop_environment(runtime,row,remove=True,keep_upgrade=old_image and saved_kernel == current_kernel)
+                # 只要仍保持 V2 TUI 后端（同 1.5.20 二进制），升级或换 V2 内核修订均保留已封存的对话库副本。
+                stop_environment(runtime,row,remove=True,keep_upgrade=desired.get('backend') == TUI_BACKEND)
                 present = [False] * len(ROLE_COLUMNS)
             elif old_image or not layout_current or config.get('proxy_source')!=runtime._proxy(account):
                 raise ValueError('AGY资源或镜像已变化，请空闲重建环境')
@@ -385,12 +385,12 @@ def transport(runtime, gateway_id: int, *, wake: bool = True, system_maintenance
 
 
 def _preserve_conversation(scope, generation, keep_only):
-    """仅交接当前代已结束的原生对话库，旧登录目录仍整体清理。
+    """仅交接已结束的原生对话库，旧登录目录仍整体清理；空闲期间连续升级保留已有交接副本。
     @param scope 已停机的会话目录。@param generation 已冻结代次。@param keep_only 仅保留已完成的交接。
     @return 成功时保留的文件名集合。"""
     def regular(path):
         info = path.lstat()
-        return stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == scope.stat().st_uid
+        return not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode)
 
     manifest = scope / 'session.json'
     if not manifest.exists() or not regular(manifest) or manifest.stat().st_size > 2 * 1024 * 1024:
@@ -399,7 +399,9 @@ def _preserve_conversation(scope, generation, keep_only):
     if not isinstance(state, dict) or not isinstance(state.get('restart'), dict):
         return set()
     point = state['restart']
-    if (point.get('generation') != generation or point.get('revision') != scope.parent.name
+    point_generation = point.get('generation')
+    if (type(point_generation) is not int or point_generation > generation
+            or point.get('revision') != scope.parent.name
             or state.keys() & {'uncertain_attempt', 'timed_out_input', 'client_history', 'stop_history_key'}
             or state.get('phase') != 'ready' and not (state.get('phase') == 'empty'
                 and isinstance(state.get('parked_tool'), dict)
@@ -411,8 +413,9 @@ def _preserve_conversation(scope, generation, keep_only):
     names = {'upgrade.db', 'upgrade.db-wal'}
     dest = scope / 'upgrade.db'
     if dest.exists():
+        # 会话在空闲期间经历多次升级时，保留前次已安全交接的 upgrade.db，避免连升两代丢缓存。
         return names if regular(dest) else set()
-    if keep_only:
+    if keep_only or point_generation != generation:
         return set()
     directory = scope / 'workspaces' / workspace if workspace else scope
     db = directory / 'home/.gemini/antigravity-cli/conversations' / (session + '.db')

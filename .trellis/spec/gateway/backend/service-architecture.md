@@ -2728,9 +2728,13 @@ transport.submit(prepared, body, ttfb_timeout).await
 ### 3. Contracts
 
 - **显式会话头优先级**　`agy_messages` 按 `metadata.user_id > x-claude-code-session-id > x-session-id > x-conversation-id > x-astrbot-conversation-id` 提取原始会话键。`gemini` 按 `x-session-id > x-conversation-id > x-astrbot-conversation-id` 提取。同名重复或非法头顺延到下一优先级。
-- **辅助请求的只读身份**　仅透传的离席摘要与建议可借用显式主会话的查找键。压缩与子代理派生同主轮。选号用 `store.binding(key, now_ms())` 只读有效绑定，原账号暂停或刷新时可选其他就绪账号。辅助轮不持主会话锁、不写绑定、不续租。标题、侧路及匿名请求保持隔离。
+- **辅助请求的只读身份**　透传的离席摘要、建议与 `/compact` 压缩摘要均可借用显式主会话的查找键。压缩与子代理派生同主轮。选号用 `store.binding(key, now_ms())` 只读有效绑定，原账号暂停或刷新时可选其他就绪账号。辅助轮不持主会话锁、不写绑定、不续租。标题、侧路及匿名请求保持隔离。
 - 首次发送和重试都使用唯一私有头。`Main` 对应 `x-v3-agy-tui-session`，`Shadow` 对应 `x-v3-agy-tui-shadow-session`。发送器鉴权后仅对 V2 生成解析，键为 64 位小写十六进制。仅在 Messages 历史受支持且监督器声明 `tui_shadow_session=true` 时转交 `shadow_session`。
-- **暂存与停放并发**　`tools_finished` 只确认结果暂存。原轮先完成 `source_parked` 时，原请求凭同批次证明用停放作用域重新领取一次。发送权先落盘时，`source_parked` 仅为匹配原来源、活动作用域且尚未闭源的在途回执更新 `source_closed` 和 `session_scope`，保留 `sending`、`attempt_id` 和 `body_key`。发送前撤回须保留已落盘的停放作用域。
+- **暂存与停放并发**　`tools_finished` 只确认结果暂存。原轮先完成 `source_parked` 时，原请求凭同批次证明用停放作用域重新领取一次。发送权先落盘时，`source_parked` 仅为匹配原来源、活动作用域且尚未闭源的在途回执更新 `source_closed` 和 `session_scope`，保留 `sending`、`attempt_id` 和 `body_key`。发送前撤回须保留已落盘的停放作用域。热续轮在 `drive()` 中途经 `adopt_parked_source` 转为停放历史恢复后，必须同步刷新 `complete_history` 状态，且未登记/未交付工具结果、零可见输出即物理收口的热续轮须结算为 `orphaned` 而非永久 `failed` 409。
+- **反过度防御与会话可继续性优先红线**：
+  - 严格区分「硬安全/防重边界」（跨租户隔离、防工具双发、防符号链接逃逸、主会话写隔离）与「可选优化校验」（跨代缓存复用、只读影子克隆、热恢复预检）。可选优化校验未命中时必须无感降级到安全冷路径，**禁止**以 409/503 硬拦截把可继续会话锁死。
+  - 禁止在同一调用链路的网关、sender、监督器、磁盘四层各自叠加重复且互不协同的硬拒绝条件；每一项不变量应有单一权威校验边界。
+  - 禁止因静态局部变量未随状态机切换刷新（如 `complete_history`）、过窄的错误码白名单或未覆盖的前置收口分支，将「未真正投递/零输出」的请求落成永久 `phase="failed"` 409。任何新增硬拦截都必须同时提供「真冲突被拦截」与「正常演进/自愈路径不被误杀」的双侧测试。
 - **安装停放**　`drive` 只有在已完成交付、已发布批次且持有 `HistoryCloseIdentity::Tui` 时才在切换期间申请 `{"tuiPark":true}`。即使 `release_tools_for_cutover()` 已释放内存归属，也要用 `HistoryClosure::confirmed` 核对原请求、环境、版本、凭据、会话和工作进程，再由 `source_parked` 按原批次更新持久回执。其余在途作业按原取消协议收口。
 - **AGY V2 续轮防死锁与 150s 主动停放对接**：重启后未确认送达的 `orphaned` 回执与升级排空取消送达前热续轮不得写死 `failed` 锁死 409；零输出 401/403 与未消费热失配支持自愈；`drive()` 识别监督器 150s 主动停放（带认证 `history_closed`）后原子将工具轮切换为 `History` 并持久化 `source_parked`（`TUI_PARKED_SCOPE` + `ready` + `source_closed=1`），并在 `ContinuationClaim::finish()` 兜底 150s 临界竞态；原快照过期触发 `invalid_access_snapshot` 发送前拒绝时，独立历史分叉路径切取新鲜 `credential_relay` 自愈。
 - **Gemini 历史工具调用会话 `history_fork` 解锁**：`gemini_text_history` 与 `Messages` 缺失会话冷恢复条件统一由全历史 `!has_tool_result(&body)` 修正为 `!has_trailing_tool_result(&body)`（仅检查最后一个 `role=="model"` 之后是否仍存在尾轮 `functionResponse`，无模型轮时检查全数组）。凡此前历史含已闭环工具调用、当前轮为普通文本续问的 Gemini 会话，遇发送前 `agy_tui_history_mismatch` 等热失配可安全走 `tui_history_fork` 自愈，同时继续严格拦截尾轮未配对工具结果与进度后冲突。

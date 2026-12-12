@@ -7974,7 +7974,15 @@ fn agy_messages_session(
         return (session, MessagesAuxiliary::None);
     }
     if tui_tool_history::is_compaction(body) {
-        return (session.without_binding(), MessagesAuxiliary::Compaction);
+        // 压缩摘要自身携带完整长历史，允许通过只读影子键复用空闲主会话上下文，避免先 0 缓存冷灌整段历史。
+        let session = match tui_tool_history::compacted_summary(body) {
+            Some(summary) => session.agy_compacted(summary),
+            None => session,
+        };
+        return (
+            session.without_binding_with_shadow(),
+            MessagesAuxiliary::Compaction,
+        );
     }
     if is_agy_quota_probe(body) {
         // 额度探测以默认档位独立执行，不占用主会话，避免主窗口按其它档位接续时撞会话冲突。
@@ -18638,6 +18646,7 @@ data: {"type":"message_delta","delta":{"safeguard_results":[{"type":"dangerous_t
         let (summary, auxiliary) = agy_messages_session(RequestSession::agy_messages(3, &headers, &body), &headers, &body);
         assert!(auxiliary == MessagesAuxiliary::Compaction && summary.key().is_none());
         assert_eq!(summary.original(), Some(id));
+        assert_eq!(summary.shadow_key(), Some(original.as_str()));
 
         let mut unmarked = body.clone();
         unmarked.as_object_mut().unwrap().remove("system");
@@ -18647,6 +18656,7 @@ data: {"type":"message_delta","delta":{"safeguard_results":[{"type":"dangerous_t
             &unmarked,
         );
         assert!(auxiliary == MessagesAuxiliary::Compaction && summary.key().is_none());
+        assert_eq!(summary.shadow_key(), Some(original.as_str()));
         unmarked["messages"][2]["content"] = json!("普通无工具续问");
         let (followup, auxiliary) = agy_messages_session(
             RequestSession::agy_messages(3, &headers, &unmarked),

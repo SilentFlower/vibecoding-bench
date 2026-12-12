@@ -126,12 +126,14 @@ pub(super) enum MessagesAuxiliary {
     SideQuery,
 }
 
-/// 计算仅用于 AGY V2 只读影子克隆与选号软亲和的查找键（严格限定为 `AwaySummary`/`Suggestion`）。
+/// 计算仅用于 AGY V2 只读影子克隆与选号软亲和的查找键（限定为 `AwaySummary`/`Suggestion`/`Compaction`）。
 /// @param auxiliary 已识别的 Messages 辅助用途。@param session 当前会话。@return 只读影子键或空。
 fn agy_shadow_session_key(auxiliary: MessagesAuxiliary, session: &RequestSession) -> Option<&str> {
     matches!(
         auxiliary,
-        MessagesAuxiliary::AwaySummary | MessagesAuxiliary::Suggestion
+        MessagesAuxiliary::AwaySummary
+            | MessagesAuxiliary::Suggestion
+            | MessagesAuxiliary::Compaction
     )
     .then(|| session.shadow_key())
     .flatten()
@@ -10250,6 +10252,250 @@ async fn tui_expired_hot_relay_rejection_and_conflict_fork_with_fresh_snapshot()
     server.abort();
 }
 
+/// 核对热续轮中途切停放后二次派发遇瞬时失败，以及未登记零输出提前物理收口时，均结算为 orphaned 而非永久 failed 409。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn tui_parked_retry_failure_and_unregistered_hot_exit_settle_orphaned() {
+    use axum::{Router, extract::Path, routing::{get, post}};
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+    use tokio::net::TcpListener;
+
+    use crate::store::{
+        account_store::AccountStore, db, diagnostics_store::DiagnosticsStore, memory::MemoryStore,
+        settings_store::SettingsStore,
+    };
+
+    install_default_drivers();
+    let pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    db::migrate(&pool, "sqlite").await.unwrap();
+    let account_store = Arc::new(AccountStore::new(pool.clone(), "sqlite".into()));
+    let settings_store = Arc::new(SettingsStore::new(pool.clone()));
+    let diagnostics_store = Arc::new(DiagnosticsStore::new(pool.clone()));
+    let account_svc = Arc::new(AccountService::new(
+        account_store.clone(),
+        Arc::new(MemoryStore::new()),
+        settings_store,
+    ));
+    let mut account: Account = serde_json::from_value(json!({
+        "id": 0, "name": "agy-orphan-guard", "email": "agy-orphan-guard@example.test",
+        "platform": "antigravity", "status": "active", "device_id": "synthetic-device",
+        "canonical_env": {}, "canonical_prompt_env": {}, "canonical_process": {},
+        "concurrency": 2, "priority": 50, "created_at": Utc::now(), "updated_at": Utc::now(),
+    }))
+    .unwrap();
+    account_store.create(&mut account).await.unwrap();
+
+    let revision = "d".repeat(64);
+    let rev_get = revision.clone();
+    let rev_post = revision.clone();
+    let acct_id = account.id;
+    let app = Router::new()
+        .route(
+            "/fixture/:attempt/:mode",
+            get(move |Path((attempt, mode)): Path<(String, String)>| {
+                let revision = rev_get.clone();
+                async move {
+                    if mode == "parking" {
+                        // 热续轮收到写前 agy_tui_tool_parking，驱动 drive() 中途切停放后二次派发
+                        format!(
+                            "{}\n",
+                            json!({
+                                "protocol": "agy-account-supervisor", "schema_version": 1,
+                                "type": "rejected", "request_id": attempt, "account_id": acct_id,
+                                "environment_id": "synthetic-env", "environment_generation": 27,
+                                "backend": "agy_tui", "protocol_version": 2,
+                                "source_sha256": AGY_CANDIDATE_SHA256, "adapter_revision": revision,
+                                "before_send": true, "credential_generation": 89,
+                                "code": "agy_tui_tool_parking",
+                            })
+                        )
+                    } else {
+                        // 兼容旧监督器遗弃跟随轮：从未登记/交付即发裸 job_finalized(completed)
+                        format!(
+                            "{}\n",
+                            json!({
+                                "protocol": "agy-account-supervisor", "schema_version": 1,
+                                "type": "job_finalized", "status": "completed",
+                                "request_id": attempt, "account_id": acct_id,
+                                "environment_id": "synthetic-env", "environment_generation": 27,
+                                "backend": "agy_tui", "protocol_version": 2,
+                                "source_sha256": AGY_CANDIDATE_SHA256, "adapter_revision": revision,
+                                "credential_generation": 89,
+                            })
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            AgyOperation::Generate.path(),
+            post(move |Json(payload): Json<Value>| {
+                let revision = rev_post.clone();
+                async move {
+                    // 停放二次派发遇上游 503 并物理收口
+                    let attempt_id = payload["request"]["request_id"].as_str().unwrap().to_owned();
+                    let cred_gen = payload["credential_snapshot"]["credential_generation"].as_i64().unwrap();
+                    let err_ev = json!({
+                        "protocol": "agy-account-supervisor", "schema_version": 1,
+                        "type": "native_event", "request_id": attempt_id, "account_id": acct_id,
+                        "environment_id": "synthetic-env", "environment_generation": 27,
+                        "backend": "agy_tui", "protocol_version": 2,
+                        "source_sha256": AGY_CANDIDATE_SHA256, "adapter_revision": revision,
+                        "credential_generation": cred_gen,
+                        "event": {
+                            "type": "error", "code": "agy_tui_native_error",
+                            "upstream_error": {"code": 503, "status": "UNAVAILABLE"}
+                        }
+                    });
+                    let fin_ev = json!({
+                        "protocol": "agy-account-supervisor", "schema_version": 1,
+                        "type": "job_finalized", "status": "error",
+                        "request_id": attempt_id, "account_id": acct_id,
+                        "environment_id": "synthetic-env", "environment_generation": 27,
+                        "backend": "agy_tui", "protocol_version": 2,
+                        "source_sha256": AGY_CANDIDATE_SHA256, "adapter_revision": revision,
+                        "credential_generation": cred_gen,
+                    });
+                    format!("{err_ev}\n{fin_ev}\n")
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let service = Arc::new(GeminiService::new(pool));
+    let transport = Arc::new(PreparedTransport::agy_tui_test_fixture(
+        account.id,
+        endpoint.clone(),
+        "synthetic-env".into(),
+        27,
+        false,
+    ));
+    let client = reqwest::Client::new();
+    let token = ApiToken {
+        id: 12,
+        name: "orphan-fixture".into(),
+        token: "orphan-fixture".into(),
+        allowed_accounts: account.id.to_string(),
+        blocked_accounts: String::new(),
+        status: ApiTokenStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let model = "gemini-4-neon";
+    let now = runtime_transport::now_ms() as i64;
+    let snapshot = AgyAccessSnapshot {
+        account_id: account.id,
+        credential_generation: 89,
+        access_token: "fresh-token-89".into(),
+        expires_at: now + 3_600_000,
+        email: account.email.clone(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+
+    for (idx, mode) in ["parking", "abandoned"].into_iter().enumerate() {
+        let call_id = format!("orphan-call-{idx}");
+        let tool_body = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "检查停放回执"}]},
+                {"role": "model", "parts": [{"functionCall": {"id": call_id, "name": "read", "args": {"path": "a.txt"}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"id": call_id, "name": "read", "response": {"content": "ok"}}}]}
+            ],
+            "tools": [{"functionDeclarations": [{"name": "read", "description": "read"}]}],
+        });
+        let attempt = Uuid::new_v4().to_string();
+        let previous = format!("prev-orphan-{idx}");
+        let session = format!("orphan-session-{idx}");
+        let source = format!("source-orphan-{idx}");
+        let native = AgyModelId::Number(36);
+        let batch = ToolBatch::read(&tool_body).unwrap().unwrap();
+        let key = BatchKey::new(token.id, model, batch.prefix(), &batch.calls);
+        let active = tool_scope(true, Some(&session));
+        let parked_scope = receipt_scope(TUI_PARKED_SCOPE, Some(&session));
+        let waiting = Receipt::new(&key, account.id, active.clone(), Some(&source), vec![None]);
+        assert!(service.receipts.insert(&key, &waiting).await.unwrap());
+        let (_, _, mut turn, _) = side_query_tool_turn_fixture().await;
+        let (tx_closed, rx_closed) = watch::channel(false);
+        turn.token_id = token.id;
+        turn.account = account.clone();
+        turn.model = RoutedModel { requested: model.into(), resolved: model.into() };
+        turn.calls = batch.calls.clone();
+        turn.contents = json!(batch.prefix());
+        turn.session_scope = Some(session.clone());
+        turn.transport = transport.clone();
+        turn.previous_request_id = previous.clone();
+        turn.tui_revision = Some(revision.clone());
+        turn.tui_snapshot = Some(snapshot.clone());
+        turn.history_closed = Some(rx_closed);
+        turn.receipt_body = Some(tool_body.clone());
+        service.registry().turns.insert(source.clone(), turn);
+
+        let Some(Continuation::Generate(_, _, mut claim)) = service
+            .continuation(
+                &token, model, &tool_body, &[], Some(&session), ResponseProtocol::Messages,
+                false, &call_id, deadline, None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("应持有热续轮发送权");
+        };
+        claim.begin_submission(&attempt, deadline).await.unwrap();
+        if mode == "parking" {
+            service.registry().turns.get_mut(&source).unwrap().parked_batch = Some(key.exact.clone());
+            assert!(service.receipts.source_parked(&key.exact, &source, &active, &parked_scope).await.unwrap());
+            tx_closed.send_replace(true);
+        }
+        let upstream = client
+            .get(format!("{endpoint}/fixture/{attempt}/{mode}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let (tx, _rx) = mpsc::channel(4);
+        let mut output = GeminiOutput {
+            primary: Some(tx),
+            replay: Some(claim.replay.clone()),
+            protocol: ResponseProtocol::Messages,
+            first_output_deadline: None,
+            delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
+            first_output_ready: false,
+        };
+        let admission = acquire_admission(&account_svc, &account, deadline).await.unwrap();
+        let scheduling = account_svc.begin_agy_scheduling(None, model, false);
+        let trace = TraceContext::for_protocol(diagnostics_store.clone(), "antigravity", "anthropic_messages");
+        let trace_id = CURRENT_TRACE
+            .scope(trace.clone(), async { diagnostics::current_request_id().unwrap() })
+            .await;
+        let observation = AgyAttemptTrace::begin(
+            Some(&trace), &account, model, &native, transport.execution_location(),
+            snapshot.credential_generation, &AgySystemPromptPolicy::default(), &attempt, &tool_body, false,
+        );
+        let res = drive(
+            upstream, service.clone(), &trace_id, attempt, Utc::now(), Some(trace), observation,
+            false, false, false, None, token.id, account.clone(),
+            RoutedModel { requested: model.into(), resolved: model.into() },
+            tool_body.clone(), Vec::new(), None, deadline, admission, transport.clone(),
+            account_svc.clone(), snapshot.clone(), None, native, AgySystemPromptPolicy::default(),
+            false, false, scheduling, None, ResponseProtocol::Messages, Some(session), None, None,
+            false, false, Some((previous.as_str(), revision.as_str())), None, Some(&mut claim),
+            &mut output, stops::VisibleStops::new(&tool_body).unwrap(),
+        )
+        .await;
+        assert!(res.is_err(), "mode={mode} 应返回可重试错误");
+        let saved = service.receipts.find(&key).await.unwrap().unwrap();
+        assert_eq!(saved.phase, "orphaned", "mode={mode} 必须结算为 orphaned 而非永久 failed 409");
+        assert!(saved.source_closed);
+    }
+    server.abort();
+}
+
 #[cfg(test)]
 #[test]
 fn old_incomplete_batch_requires_real_followup_and_cannot_match_a_live_call() {
@@ -13758,10 +14004,10 @@ async fn drive(
     let paired_history = explicit_session.is_some()
         && matches!(protocol, ResponseProtocol::Messages)
         && paired_tools;
-    let complete_history = paired_history
+    let mut complete_history = paired_history
         && claim
             .as_ref()
-            .is_some_and(|claim| claim.history_only && !text_history);
+            .is_some_and(|claim| (claim.history_only || claim.used_history) && !text_history);
     let closed_tool_source = complete_history
         && claim.as_ref().is_some_and(|claim| {
             claim.receipt.closed_tui_tool_source()
@@ -14246,6 +14492,8 @@ async fn drive(
                     }
                     if parked {
                         previous_tui_tool = None;
+                        // 热续轮中途转为停放历史恢复后，同步刷新 complete_history，避免二次派发失败误锁 failed 409。
+                        complete_history = paired_history && !text_history;
                     } else if let Some((previous, _)) = previous_tui_tool {
                         // 本批已取得发送权且跟随轮未提交，可以释放旧工位，独立生成仍沿本次重读。
                         let (transport, previous) = (transport.clone(), previous.to_owned());
@@ -15267,13 +15515,24 @@ async fn drive(
                 && !downstream_closed
                 && !output.first_output_ready
                 && forwarded == 0;
+            // 热续轮在监督器从未登记/交付工具结果、零可见输出且确认物理收口时（如兼容旧监督器竞态退出），
+            // 结算为 orphaned 交由后续同体重试通过历史接续自愈，避免卡死永久 409。
+            let pre_delivery_unregistered = previous_tui_tool.is_some()
+                && !registered
+                && !submission_progress
+                && !tui_results_delivered
+                && !cutting_over
+                && !downstream_closed
+                && !output.first_output_ready
+                && forwarded == 0;
             let orphaned = tui_recoverable
                 && paired_history
                 && transport.is_agy_tui()
                 && (history_ready
                     || (complete_history && !cutting_over && !downstream_closed)
                     || pre_delivery_tool_mismatch
-                    || pre_delivery_cutover);
+                    || pre_delivery_cutover
+                    || pre_delivery_unregistered);
             let retry = if claim.receipt.scope.starts_with("tui:") {
                 tui_recoverable && history_ready && (tui_claim_timeout || !orphaned)
             } else {

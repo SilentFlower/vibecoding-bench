@@ -1384,7 +1384,9 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                         raise InputError('agy_tui_unverified_answer', diagnostic_code='unverified_internal_tool')
                     if diagnostic is not None:
                         diagnostic.observe('native_model_step_ms')
-                    usage_by_step[step] = _model_usage(row)
+                    step_usage = _model_usage(row)
+                    if row['status'] != 'ERROR' or step_usage:
+                        usage_by_step[step] = (row['status'] == 'ERROR', step_usage)
                     if row['status'] == 'ERROR':
                         if cancel_receipt and row.get('error') == 'context canceled by user':
                             cancelled_step = step
@@ -1408,9 +1410,10 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                         empty_suggestion = None
                         projectable = False
                         continue
-                    # 只累计归属本轮且每一步都有观测值的字段，同一步最多记一次。
-                    usage = {key: sum(attempt[key] for attempt in usage_by_step.values())
-                             for key in usage_by_step[step] if all(key in attempt for attempt in usage_by_step.values())}
+                    # 累计归属本轮且每个非错误步均有观测值的字段；无用量的失败重试步不得清空成功步的缓存读数。
+                    usage = {key: sum(attempt[key] for _, attempt in usage_by_step.values() if key in attempt)
+                             for key in step_usage
+                             if all(is_error or key in attempt for is_error, attempt in usage_by_step.values())}
                     # 原厂输出计数含思考量。把合计单独交给宿主，保留 Gemini 分项未知。
                     output_tokens = usage.pop('output_tokens', None)
                     answer = {'session': root.name, 'step': step, 'user_step': user_step,
@@ -1608,9 +1611,18 @@ class Conversation:
                     if diagnostic is not None:
                         diagnostic.observe('mcp_listed_ms')
                 if getattr(self, 'verify_restored', False):
-                    # 原厂可能静默创建空会话。写入前必须看到本进程确实加载了校验过的副本。
-                    cursor = _log_cursor(self.home, terminal.projection)
-                    if cursor is None or not self._seed_adopted(cursor[0]):
+                    # 原厂可能静默创建空会话，但也可能刚就绪尚未刷出启动日志；给 1.5s 有界宽限轮询，避免误杀正常恢复。
+                    adopt_until = time.monotonic() + 1.5
+                    adopted = False
+                    while True:
+                        cursor = _log_cursor(self.home, terminal.projection)
+                        if cursor is not None and self._seed_adopted(cursor[0]):
+                            adopted = True
+                            break
+                        if time.monotonic() >= adopt_until:
+                            break
+                        terminal.advance(until, cancelled)
+                    if not adopted:
                         raise InputError('agy_tui_history_unverified', field='/body/contents')
                 self.ready = True
             if self.interrupted_step is not None:

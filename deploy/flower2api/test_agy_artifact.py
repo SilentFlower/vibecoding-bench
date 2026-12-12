@@ -5631,6 +5631,7 @@ import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event
 import time
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -5690,6 +5691,47 @@ with TemporaryDirectory() as tmp:
     _, ans_tool, _, _, _ = read(empty_planner, empty_error, retry_tool)
     assert ans_tool['native_calls'] == retry_tool['tool_calls']
     assert ans_tool['usage'] == {'promptTokenCount': 65, 'cachedContentTokenCount': 15}
+
+    # 3b. 正向：前序 status='ERROR' 重试步缺少 input_tokens/cache_read_tokens 时，不清空成功步的缓存读数与输入计数。
+    error_no_usage = {'step_index': 2, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'ERROR',
+                      'model': model, 'error': 'transient upstream 503'}
+    retry_notice = {'step_index': 3, 'type': 'ERROR_MESSAGE', 'source': 'SYSTEM', 'status': 'DONE',
+                    'error': 'retrying'}
+    _, ans_after_err, _, _, _ = read(error_no_usage, retry_notice, retry_text)
+    assert ans_after_err['usage'] == {'promptTokenCount': 50, 'cachedContentTokenCount': 15}
+    assert ans_after_err['output_tokens'] == 8
+
+    # 3c. 正向：verify_restored 遇到 glog 延迟刷盘（第 2 次 advance 才写入 Resuming conversation）时宽限恢复而非误杀。
+    log_dir = home / interactive.TRANSCRIPT.parent / 'log'
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / 'cli-20261212_000001.log'
+    log_file.write_bytes(b'I1212 00:00:01.000000 1 main.go:1] starting\\n')
+    flush_actor = interactive.Conversation.__new__(interactive.Conversation)
+    flush_actor.home, flush_actor.work, flush_actor.resume, flush_actor.cursor = home, home, session, 0
+    flush_actor.model, flush_actor.worker_id, flush_actor.ready = model, 'worker-flush', False
+    flush_actor.verify_restored, flush_actor.caller = True, None
+    flush_actor.interrupted_step, flush_actor.prompt = None, None
+    flush_actor.importing, flush_actor.pending_seed, flush_actor.input_image_count = False, None, 0
+    flush_actor.after_planner, flush_actor.page_reader, flush_actor.relay = None, None, None
+    flush_actor._startup_logs = set()
+    flush_polls = [0]
+
+    def flush_advance(*_args):
+        flush_polls[0] += 1
+        if flush_polls[0] == 2:
+            log_file.write_bytes(f'I1212 00:00:01.100000 1 main.go:2] Resuming conversation {session}\\n'.encode())
+        return False
+
+    flush_actor.terminal = SimpleNamespace(
+        recent=interactive.READY, pending=False, prompt_submit_at=None, has_error_card=False,
+        prompt_write_diagnostic=None,
+        projection=SimpleNamespace(_visible_rows=lambda: [], begin=lambda *_: None, prefix=lambda: ''),
+        advance=flush_advance,
+        send=lambda *_a, **_kw: None,
+    )
+    with patch.object(flush_actor, '_wait', return_value={'session': session, 'step': 4, 'text': 'ok', 'usage': {}}):
+        res = flush_actor.ask('继续', time.monotonic() + 5, Event())
+    assert res['text'] == 'ok' and flush_polls[0] == 2 and flush_actor.ready is True
 
     # 4. 负向：普通轮次仅停在空模型步（文件尾）或紧随非 EMPTY_MODEL_OUTPUT_ERROR 业务行时抛出 unverified_empty_output；
     #    紧随其它 ERROR_MESSAGE（或非紧邻/非 SYSTEM）时抛出 agy_tui_native_error。

@@ -7,7 +7,8 @@ import time
 from uuid import UUID, uuid4
 
 from .contract import InputError
-from .headless_search import FRAME_LIMIT
+from .headless_search import FRAME_LIMIT, _fields, _only
+from .tui_caller_tools import _native_call, is_internal_call
 
 DONE = 3
 USER_INPUT = 14
@@ -58,6 +59,19 @@ def _steps(steps, session, trajectory, start, *, offset=0, turn=-1):
         yield index, kind, DONE, meta, payload
 
 
+def _is_completed_internal_step(metadata):
+    """核对已结束工具步是否确属内置工具（如 read_resource/manage_task），避免误放行已交付的外部调用。
+    @param metadata 原生步骤 metadata protobuf 字节。@return 确属内置工具时为真。
+    """
+    if not isinstance(metadata, bytes) or len(metadata) > FRAME_LIMIT:
+        return False
+    try:
+        call = _native_call(_only(_fields(metadata), 4))
+    except (KeyError, TypeError, ValueError):
+        return False
+    return is_internal_call(call)
+
+
 def resume_copy(source, target, session, step, tail, planner_sha256=None):
     """复制已关闭的同版原生会话。仅在新副本中把待回填批次改成已确认的历史文字。
     @param source 已停止写入的本机库。@param target 新工作区的空目标路径。
@@ -65,13 +79,12 @@ def resume_copy(source, target, session, step, tail, planner_sha256=None):
     @param planner_sha256 首次绑定工具时冻结的原生计划摘要。
     @return 恢复后最后一个已完成的步骤编号。校验失败时由调用方走原历史导入。
     """
-    if (not source.is_file() or source.resolve() != source or source.stat().st_nlink != 1
-            or source.stat().st_uid != os.getuid() or str(UUID(session)) != session
-            or type(step) is not int or step < 0):
+    if (not source.is_file() or source.is_symlink() or source.resolve() != source
+            or str(UUID(session)) != session or type(step) is not int or step < 0):
         raise ValueError('原对话库身份不符')
     for ext in ('-wal', '-shm', '-journal'):
         side = source.with_name(source.name + ext)
-        if side.is_symlink() or side.exists() and (not side.is_file() or side.stat().st_nlink != 1):
+        if side.is_symlink() or side.exists() and not side.is_file():
             raise ValueError('原对话库附属文件异常')
     # 原进程已退出。先取得只读快照，遇锁或代次漂移直接放弃此次优化。
     with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True, timeout=0)) as src:
@@ -89,10 +102,18 @@ def resume_copy(source, target, session, step, tail, planner_sha256=None):
                               (step, FRAME_LIMIT)).fetchone()
             if not row or not isinstance(row[0], bytes) or hashlib.sha256(row[0]).hexdigest() != planner_sha256:
                 raise ValueError('原工具计划发生变化')
-        # 停放后只能存在原执行器尚未完成的 MCP 占位。已有结果或新模型步时不能重用此快照。
-        if src.execute('SELECT 1 FROM steps WHERE idx>? AND (? OR step_type IS NOT 132 OR status IS NULL OR status IN (3,4,7)) LIMIT 1',
-                       (step, not tail)).fetchone():
-            raise ValueError('原会话已推进')
+        # 停放后允许尚未完成的外部 MCP 占位，以及同批已完成的内置工具（read_resource/manage_task）；
+        # 若已有外部工具结果或新模型步，仍拒绝复用以防重复执行。
+        if not tail:
+            if src.execute('SELECT 1 FROM steps WHERE idx>? LIMIT 1', (step,)).fetchone():
+                raise ValueError('原会话已推进')
+        else:
+            for step_type, status, metadata in src.execute(
+                    'SELECT step_type, status, metadata FROM steps WHERE idx>?', (step,)):
+                if step_type != 132 or status is None:
+                    raise ValueError('原会话已推进')
+                if status in (3, 4, 7) and not _is_completed_internal_step(metadata):
+                    raise ValueError('原会话已推进')
         with target.open('xb') as stream:
             os.fchmod(stream.fileno(), 0o600)
         with closing(sqlite3.connect(target.as_uri() + '?mode=rw', uri=True, timeout=0)) as dst, dst:

@@ -44,6 +44,8 @@ class FixtureActor:
         self.previous = previous
         self.seed = kwargs.get('native_history')
         self.folder = folder
+        self.prompts = []
+        self.images_received = []
         directory = self.home / '.gemini/antigravity-cli/conversations'
         directory.mkdir(parents=True, exist_ok=True)
         self.db = directory / (self.resume + '.db')
@@ -60,12 +62,14 @@ class FixtureActor:
 
     def ask(self, prompt, until, cancelled, *, before_write, **options):
         """模拟仅一次用户提交。@param prompt,until,cancelled,before_write,options 原生调用参数。@return 模型答复。"""
+        self.prompts.append(prompt)
+        self.images_received.append(list(options.get('images') or ()))
         before_write()
         with closing(sqlite3.connect(self.db)) as db, db:
             step = db.execute('SELECT max(idx)+1 FROM steps').fetchone()[0]
             db.execute('INSERT INTO steps VALUES(?,15,3,NULL,?,0)', (step, b'planner'))
-            answer = dict(session=self.resume, step=step, text='合成输出', usage={}, worker_id='synthetic')
-            if prompt == '读取':
+            answer = dict(session=self.resume, step=step, user_step=step - 1, text='合成输出', usage={}, worker_id='synthetic')
+            if prompt == '读取' or prompt.startswith('读取\n\n'):
                 db.execute('INSERT INTO steps VALUES(?,132,1,NULL,?,0)', (step + 1, b'pending'))
                 self.after_planner = step
                 self.caller = SimpleNamespace(batch={'step': step, 'session': self.resume, 'calls': [CALL],
@@ -384,3 +388,180 @@ class CheckpointTests(TestCase):
         result = self._send(pending, tools=True, messages=True)
         self.assertNotIn('checkpoint_resume', result)
         self.assertIsNotNone(self.actors[-1].seed)
+
+    def test_upgrade_reuses_checkpoint_across_revision_and_consecutive_generations(self):
+        """同 1.5.20 二进制改 Python 内核修订及空闲连续升代时，仍可复用已封存的 upgrade.db。@return 无。"""
+        self._send([QUESTION])
+        original = self.actors[-1]
+        self.owner.close()
+        runtime = SimpleNamespace(_root=lambda row: self.root)
+        # 第 1 次升级（gen 1 -> 2，换 Python adapter_revision），会话保持空闲
+        clear_work_copies(runtime, {'generation': 1}, upgrade=True)
+        clear_work_copies(runtime, {'generation': 1}, keep_upgrade=True)
+        # 第 2 次升级（gen 2 -> 3，再换一次修订），前次交接的 upgrade.db 须继续保留
+        clear_work_copies(runtime, {'generation': 2}, upgrade=True)
+        self.revision = 'c' * 64
+        self._start(3)
+        result = self._send([QUESTION, ANSWER, QUESTION])
+        self.assertEqual(result.get('checkpoint_resume'), 'upgrade')
+        self.assertIsNone(self.actors[-1].seed)
+        self.assertEqual(original.resume, self.actors[-1].resume)
+
+        # 负向：若旧检查点记录了不同的原厂二进制 source_sha256，必须回退冷导入
+        self.owner.close()
+        clear_work_copies(runtime, {'generation': 3}, upgrade=True)
+        new_rev_sf = next((self.root / 'runtime/native/agy-tui-sessions' / self.revision).glob('*/session.json'))
+        saved = json.loads(new_rev_sf.read_bytes())
+        saved['restart']['source_sha256'] = '0' * 64
+        atomic_json(new_rev_sf, saved)
+        self.revision = 'b' * 64
+        self._start(4)
+        fallback = self._send([QUESTION, ANSWER, QUESTION, ANSWER, QUESTION])
+        self.assertNotIn('checkpoint_resume', fallback)
+        self.assertIsNotNone(self.actors[-1].seed)
+
+    def test_parked_tool_resume_handles_internal_tools_images_and_no_duplicate_reminder(self):
+        """停放恢复兼容同批已完成内置工具与工具截图，且不重复注入已落盘的账号提醒。@return 无。"""
+        from agy_runtime import system_prompt, tui_native_history
+
+        # 1. 同批存在已完成的内置工具（read_resource，status=3）时仍可复用原原生库前缀
+        pending = self._park()
+        internal_call = tui_native_history._message(
+            (1, 'internal-1'),
+            (2, 'read_resource'),
+            (3, json.dumps({'ServerName': 'flowercaller', 'Uri': 'schema://demo'})),
+        )
+        internal_meta = tui_native_history._message((4, internal_call))
+        with closing(sqlite3.connect(self.actors[-1].db)) as db, db:
+            next_idx = db.execute('SELECT max(idx)+1 FROM steps').fetchone()[0]
+            db.execute('INSERT INTO steps VALUES(?,132,3,?,?,0)', (next_idx, internal_meta, b'done'))
+        # 停放工具结果同时带 1x1 PNG 截图
+        png = (
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+        )
+        pending_with_img = deepcopy(pending)
+        pending_with_img[-1]['parts'][0]['functionResponse']['response'] = {
+            'result': [
+                {'type': 'text', 'text': '截图完成'},
+                {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': png}},
+            ]
+        }
+        result = self._send(pending_with_img, tools=True, messages=True)
+        self.assertEqual(result.get('checkpoint_resume'), 'parked_tool')
+        self.assertIsNone(self.actors[-1].seed)
+        self.assertEqual(len(self.actors[-1].images_received[-1]), 1)
+        self.assertEqual(self.actors[-1].images_received[-1][0]['mimeType'], 'image/png')
+
+        # 2. 启用 user_reminder 进度提醒的会话经升级恢复时，不再把 <system-reminder> 重复拼到用户问题末尾
+        self.session = uuid4().hex * 2
+        policy = {
+            'schema_version': 1, 'enabled': False, 'rule_version': system_prompt.RULE_VERSION,
+            'progress_prompt': 'user_reminder', 'use_native_defaults': True,
+        }
+        fake_rule = ({}, 'a' * 64)
+        with patch.object(system_prompt, '_rule', return_value=fake_rule):
+            first = self._submission([QUESTION], messages=True)
+            first['system_prompt_policy'] = policy
+            self.owner.submit(first)
+            while True:
+                kind, req, data = self.events.get(timeout=5)
+                if req == first['request_id'] and kind == 'job_finalized':
+                    self.assertEqual(data.get('status'), 'completed')
+                    break
+            self.assertIn('<system-reminder>', self.actors[-1].prompts[-1])
+            self._upgrade()
+            second = self._submission([QUESTION, ANSWER, QUESTION], messages=True)
+            second['system_prompt_policy'] = policy
+            self.owner.submit(second)
+            while True:
+                kind, req, data = self.events.get(timeout=5)
+                if req == second['request_id'] and kind == 'job_finalized':
+                    self.assertEqual(data.get('status'), 'completed')
+                    self.assertEqual(data.get('tui_diagnostic', {}).get('checkpoint_resume'), 'upgrade')
+                    break
+            self.assertNotIn('<system-reminder>', self.actors[-1].prompts[-1])
+
+    def test_non_park_follow_exit_seals_closing_and_abandoned_emits_rejected(self):
+        """非停放退出（进程意外退出）出锁前封口拒绝新挂载，遗弃跟随轮兜底发写前拒绝而非裸终态。@return 无。"""
+        owner = self.owner
+        closing, release = Event(), Event()
+        close = FixtureActor.close
+        pending_actor = None
+
+        def hold_close(actor):
+            if actor is pending_actor:
+                closing.set()
+                self.assertTrue(release.wait(5))
+            close(actor)
+
+        head = [{'role': 'user', 'parts': [{'text': '读取'}]}]
+        pending = [*head, {'role': 'model', 'parts': [{'functionCall': CALL}]}, REPLY]
+        parent = self._submission(head, tools=True, messages=True)
+        source = parent['request_id']
+        child = self._submission(pending, tools=True, messages=True)
+        child.update(previous_tool_attempt=source, previous_tool_revision=self.revision,
+                     credential_snapshot=deepcopy(parent['credential_snapshot']))
+        control = dict(request_id=str(uuid4()), previous_request_id=source, api_token_id=3,
+                       body=deepcopy(child['body']))
+        emit = owner.emit
+
+        def on_event(kind, req=None, **data):
+            nonlocal pending_actor
+            emit(kind, req, **data)
+            if data.get('event', {}).get('native_tool_pending'):
+                pending_actor = self.actors[-1]
+                owner.finish_tools(control, Event())
+                # 模拟进程在 150s 前意外退出（触发非停放异常退出路径）
+                pending_actor.alive_flag = False
+
+        with (patch.object(FixtureActor, 'close', hold_close), patch.object(owner, 'emit', on_event),
+              patch.object(tui_supervisor, 'MCP_HOT_WAIT_SECONDS', 150)):
+            try:
+                owner.submit(parent)
+                self.assertTrue(closing.wait(5))
+                with self.assertRaisesRegex(InputError, 'agy_tui_history_cancelled'):
+                    owner.submit(child)
+                # 再模拟遗弃兜底：即便存在未消费的 following，finally 也须发 rejected(before_send=True)
+                abandoned_id = str(uuid4())
+                with owner.condition:
+                    orphan_job = tui_supervisor.TurnJob(
+                        3, Event(), {'request_id': abandoned_id, 'credential_snapshot': {'credential_generation': 1}, 'capture_enabled': False},
+                        time.monotonic() + 10, None, self.revision,
+                    )
+                    owner.jobs[abandoned_id] = orphan_job
+                    owner.jobs[source].following = orphan_job
+            finally:
+                release.set()
+            with owner.condition:
+                self.assertTrue(owner.condition.wait_for(lambda: source in owner.finished, timeout=5))
+        events = []
+        while not self.events.empty():
+            events.append(self.events.get_nowait())
+        abandoned_events = [(kind, data) for kind, req, data in events if req == abandoned_id]
+        self.assertEqual(len(abandoned_events), 1)
+        self.assertEqual(abandoned_events[0][0], 'rejected')
+        self.assertTrue(abandoned_events[0][1].get('before_send'))
+        self.assertEqual(abandoned_events[0][1].get('code'), 'agy_tui_history_cancelled')
+
+    def test_compaction_auxiliary_reuses_shadow_fork_without_tools(self):
+        """剥离工具的 /compact 压缩请求通过只读 shadow_session 复用带工具主会话快照。@return 无。"""
+        self._send([QUESTION], messages=True, tools=True)
+        compaction_prompt = (
+            'Your task is to create a detailed summary of the conversation so far.\n'
+            'CRITICAL: Respond with TEXT ONLY.'
+        )
+        raw = self._submission(
+            [QUESTION, ANSWER, {'role': 'user', 'parts': [{'text': compaction_prompt}]}],
+            messages=True, tools=False,
+        )
+        raw.pop('client_session')
+        raw['shadow_session'] = self.session
+        self.owner.submit(raw)
+        while True:
+            kind, req, data = self.events.get(timeout=5)
+            if req == raw['request_id'] and kind == 'job_finalized':
+                self.assertEqual(data.get('status'), 'completed', data)
+                self.assertEqual(data.get('tui_diagnostic', {}).get('shadow_fork'), 'exact', data)
+                break
+        self.assertIsNone(self.actors[-1].seed)
+        self.assertEqual(self.actors[-1].resume, self.actors[0].resume)
