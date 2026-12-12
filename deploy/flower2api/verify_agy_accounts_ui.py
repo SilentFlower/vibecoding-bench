@@ -667,6 +667,16 @@ async def main():
             await expect(notice).to_contain_text('AGY 账号需要完成 Google 资格验证')
             await expect(notice.locator('[data-agy-validation-link]')).to_have_count(0)
             await expect(notice.locator('[data-agy-validation-copy]')).to_have_count(0)
+        # Google 服务条款封禁提示以危险色调直接展示在账号卡片，不渲染验证链接按钮并保留历史额度。
+        old_data['platform_quota']['eligibility_error'] = 'AGY 账号违反 Google 服务条款已被停用'
+        old_data['platform_quota'].pop('validation_url', None)
+        await page.reload()
+        await expect(notice).to_be_visible()
+        await expect(notice).to_have_attribute('data-tone', 'danger')
+        await expect(notice).to_contain_text('AGY 账号违反 Google 服务条款已被停用')
+        await expect(notice.locator('[data-agy-validation-link]')).to_have_count(0)
+        await expect(notice.locator('[data-agy-validation-copy]')).to_have_count(0)
+        await expect(second.locator('.agy-quota-window')).to_have_count(2)
         # 资格验证通过并清除字段后，提示条自动消失。
         del old_data['platform_quota']
         await page.reload()

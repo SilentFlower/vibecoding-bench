@@ -37,6 +37,7 @@ use crate::model::account::{Account, AccountPromptPlacement, AccountStatus, AgyP
 use crate::model::api_token::{ApiToken, ApiTokenStatus};
 use crate::model::request_diagnostics::{ExecutionLocation, RequestLogMode};
 use crate::service::account::{
+    AGY_ELIGIBILITY_ERROR_MESSAGE, AGY_INELIGIBLE_ERROR_MESSAGE, AGY_TOS_DISABLED_ERROR_MESSAGE,
     AccountService, AccountSlotPermit, AgyRefreshReason, AgySelectionRequest, CredentialActivity,
     DEFAULT_REQUEST_SLOT_UNITS,
 };
@@ -6142,20 +6143,38 @@ fn tui_adapter_revision(event: &Value) -> Option<&str> {
     })
 }
 
-/// 从经归属与代次核验的 AGY TUI 诊断事件中识别需要自动暂停账号的验证或资格拦截错误。
+/// 核验后需要自动停用 AGY 账号时的停用原因、卡片展示文案与可选白名单验证链接。
+struct AgyAutoDisable {
+    disable_reason: &'static str,
+    eligibility_error: &'static str,
+    validation_url: Option<String>,
+}
+
+/// 判断 403 原厂错误日志是否属于 Google 服务条款封禁。
+/// @param cli_error_log 诊断事件携带的原厂 CLI 错误日志片段。
+/// @return 命中 Google 服务条款停用特征时为真。
+fn is_agy_tos_violation(cli_error_log: Option<&str>) -> bool {
+    cli_error_log.is_some_and(|log| {
+        let lower = log.to_ascii_lowercase();
+        lower.contains("violation of terms of service")
+            && (lower.contains("disabled") || lower.contains("suspended"))
+    })
+}
+
+/// 从已核对归属的 V2 私有事件中提取可触发 AGY 账号自动停用的原因与卡片提示。
 /// @param event 发送器回报的事件信封。
 /// @param attempt_id 当前尝试 ID。
 /// @param account_id 当前账号 ID。
 /// @param location 当前核验的执行环境位置。
 /// @param credential_generation 当前请求冻结的凭据代次。
-/// @return 需要自动暂停时的中文停用原因及可选白名单 Google 验证链接，不满足条件时返回 None。
+/// @return 需要自动暂停时的停用决策，不满足条件时返回 None。
 fn agy_auto_disable_reason(
     event: &Value,
     attempt_id: &str,
     account_id: i64,
     location: Option<&ExecutionLocation>,
     credential_generation: i64,
-) -> Option<(&'static str, Option<String>)> {
+) -> Option<AgyAutoDisable> {
     if event["request_id"] != attempt_id
         || event["account_id"].as_i64() != Some(account_id)
         || event["credential_generation"].as_i64() != Some(credential_generation)
@@ -6179,20 +6198,43 @@ fn agy_auto_disable_reason(
     let validation_url =
         AccountService::sanitize_agy_validation_url(report["validation_url"].as_str());
     match report["error_code"].as_str() {
-        Some("account_verification_required") => Some(("账号需完成 Google 验证", validation_url)),
-        Some("account_ineligible") => Some(("账号无 Antigravity 使用资格", validation_url)),
-        // 上游 403 且附带 Google 账号验证链接同样属于账号验证拦截。
+        Some("account_verification_required") => Some(AgyAutoDisable {
+            disable_reason: "账号需完成 Google 验证",
+            eligibility_error: AGY_ELIGIBILITY_ERROR_MESSAGE,
+            validation_url,
+        }),
+        Some("account_ineligible") => Some(AgyAutoDisable {
+            disable_reason: "账号无 Antigravity 使用资格",
+            eligibility_error: AGY_INELIGIBLE_ERROR_MESSAGE,
+            validation_url,
+        }),
+        // 上游 403 且附带 Google 账号验证链接属于账号验证拦截。
         Some("provider_permission")
             if report["provider_http_status"].as_u64() == Some(403)
                 && validation_url.is_some() =>
         {
-            Some(("账号需完成 Google 验证", validation_url))
+            Some(AgyAutoDisable {
+                disable_reason: "账号需完成 Google 验证",
+                eligibility_error: AGY_ELIGIBILITY_ERROR_MESSAGE,
+                validation_url,
+            })
+        }
+        // 上游 403 且明确返回 Google 服务条款停用错误，自动停用并在账号卡片持久化提示。
+        Some("provider_permission")
+            if report["provider_http_status"].as_u64() == Some(403)
+                && is_agy_tos_violation(report["cli_error_log"].as_str()) =>
+        {
+            Some(AgyAutoDisable {
+                disable_reason: "账号违反 Google 服务条款已被停用",
+                eligibility_error: AGY_TOS_DISABLED_ERROR_MESSAGE,
+                validation_url: None,
+            })
         }
         _ => None,
     }
 }
 
-/// 若事件携带经核验的 AGY 账号验证/资格拦截诊断，则按当前凭据代次自动暂停账号。
+/// 若事件携带经核验的 AGY 账号验证、资格或服务条款封禁诊断，则按当前凭据代次自动暂停账号并落盘卡片提示。
 /// @param account_service 账号服务。
 /// @param event 发送器回报的事件信封。
 /// @param attempt_id 当前尝试 ID。
@@ -6208,7 +6250,7 @@ async fn maybe_disable_agy_account(
     location: Option<&ExecutionLocation>,
     credential_generation: i64,
 ) -> bool {
-    let Some((reason, validation_url)) = agy_auto_disable_reason(
+    let Some(decision) = agy_auto_disable_reason(
         event,
         attempt_id,
         account_id,
@@ -6218,17 +6260,22 @@ async fn maybe_disable_agy_account(
         return false;
     };
     match account_service
-        .disable_agy_account_if_current_generation(account_id, credential_generation, reason)
+        .disable_agy_account_if_current_generation(
+            account_id,
+            credential_generation,
+            decision.disable_reason,
+        )
         .await
     {
         Ok(disabled) => {
-            // 停用生效且伴随合法 Google 验证链接时顺便持久化，便于管理员在账号列表直接跳转验证。
-            if disabled && validation_url.is_some() {
+            // 停用生效后持久化固定安全提示与可选白名单验证链接，便于管理员在账号卡片直接排查。
+            if disabled {
                 if let Err(error) = account_service
                     .record_agy_eligibility_if_current_generation(
                         account_id,
                         credential_generation,
-                        validation_url.as_deref(),
+                        decision.eligibility_error,
+                        decision.validation_url.as_deref(),
                     )
                     .await
                 {
@@ -6236,7 +6283,7 @@ async fn maybe_disable_agy_account(
                         account_id,
                         credential_generation,
                         %error,
-                        "AGY 账号资格验证链接持久化写入失败"
+                        "AGY 账号资格或条款停用提示持久化写入失败"
                     );
                 }
             }
@@ -6246,7 +6293,7 @@ async fn maybe_disable_agy_account(
             tracing::warn!(
                 account_id,
                 credential_generation,
-                reason,
+                reason = decision.disable_reason,
                 %error,
                 "AGY 账号自动暂停写入失败"
             );
@@ -12402,8 +12449,13 @@ async fn agy_verification_and_ineligible_diagnostics_auto_disable_current_genera
     let reenabled = store.get_by_id(account.id).await.unwrap();
     assert_eq!(reenabled.status, AccountStatus::Active);
     assert!(reenabled.disable_reason.is_empty());
+    assert!(
+        reenabled.usage_data["platform_quota"]
+            .get("eligibility_error")
+            .is_none()
+    );
 
-    // 403 + Google 验证链接也会自动停用；account_ineligible 同样生效。
+    // 403 + Google 验证链接也会自动停用；account_ineligible 同样生效并落盘卡片提示。
     let permission_with_url = make_event(
         "job_finalized",
         json!({
@@ -12429,6 +12481,36 @@ async fn agy_verification_and_ineligible_diagnostics_auto_disable_current_genera
     let final_disabled = store.get_by_id(account.id).await.unwrap();
     assert_eq!(final_disabled.status, AccountStatus::Disabled);
     assert_eq!(final_disabled.disable_reason, "账号无 Antigravity 使用资格");
+    assert_eq!(
+        final_disabled.usage_data["platform_quota"]["eligibility_error"],
+        AGY_INELIGIBLE_ERROR_MESSAGE
+    );
+
+    // 403 Google 服务条款封禁自动停用并在账号卡片持久化条款停用提示，无验证链接。
+    account_svc.enable_account(account.id).await.unwrap();
+    let tos_event = make_event(
+        "error",
+        json!({
+            "error_code": "provider_permission",
+            "provider_http_status": 403,
+            "cli_error_log": "E1212 04:16:59.567131 925 errorreport.go:282] agent executor error: generating and executing: transport error (PermissionDenied, HTTP 403): This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product."
+        }),
+    );
+    assert!(
+        maybe_disable_agy_account(&account_svc, &tos_event, attempt_id, account.id, Some(&location), 5).await
+    );
+    let tos_disabled = store.get_by_id(account.id).await.unwrap();
+    assert_eq!(tos_disabled.status, AccountStatus::Disabled);
+    assert_eq!(tos_disabled.disable_reason, "账号违反 Google 服务条款已被停用");
+    assert_eq!(
+        tos_disabled.usage_data["platform_quota"]["eligibility_error"],
+        AGY_TOS_DISABLED_ERROR_MESSAGE
+    );
+    assert!(
+        tos_disabled.usage_data["platform_quota"]
+            .get("validation_url")
+            .is_none()
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

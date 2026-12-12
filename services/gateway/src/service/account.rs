@@ -49,7 +49,10 @@ use crate::store::cache::{
     CacheStore, UpstreamSessionPoolResolve, UpstreamSessionPoolStatus, UpstreamSessionRefreshPolicy,
 };
 use agy_account::AgyQuotaRefreshCoordinator;
-pub(crate) use agy_account::{AgyRefreshReason, AgySelectionRequest};
+pub(crate) use agy_account::{
+    AGY_ELIGIBILITY_ERROR_MESSAGE, AGY_INELIGIBLE_ERROR_MESSAGE, AGY_TOS_DISABLED_ERROR_MESSAGE,
+    AgyRefreshReason, AgySelectionRequest,
+};
 pub use credential_ownership::CredentialActivity;
 use credential_ownership::CredentialGate;
 
@@ -3169,6 +3172,13 @@ impl AccountService {
 
     pub async fn enable_account(&self, id: i64) -> Result<(), AppError> {
         self.store.enable_account(id).await?;
+        if let Err(error) = self.clear_agy_eligibility_if_present(id).await {
+            tracing::warn!(
+                account_id = id,
+                %error,
+                "AGY 账号启用后清理历史资格或条款停用提示失败"
+            );
+        }
         self.notify_native_change(id, true);
         Ok(())
     }

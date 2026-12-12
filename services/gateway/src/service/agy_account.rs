@@ -37,7 +37,11 @@ use tokio::time::{Instant as TokioInstant, sleep, timeout_at};
 /// 活跃消费期间 AGY 共享额度的最短后台刷新冷却（60 分钟）。
 pub(crate) const AGY_ACTIVE_REFRESH_COOLDOWN_SECS: u64 = 60 * 60;
 /// AGY 账号 Google 资格验证失败的固定安全中文文案。
-const AGY_ELIGIBILITY_ERROR_MESSAGE: &str = "AGY 账号需要完成 Google 资格验证";
+pub(crate) const AGY_ELIGIBILITY_ERROR_MESSAGE: &str = "AGY 账号需要完成 Google 资格验证";
+/// AGY 账号无 Antigravity 使用资格的固定安全中文文案。
+pub(crate) const AGY_INELIGIBLE_ERROR_MESSAGE: &str = "AGY 账号无 Antigravity 使用资格";
+/// AGY 账号违反 Google 服务条款被停用的固定安全中文文案。
+pub(crate) const AGY_TOS_DISABLED_ERROR_MESSAGE: &str = "AGY 账号违反 Google 服务条款已被停用";
 const AGY_ELIGIBILITY_ERROR_CODE: &str = "eligibility_check_failed";
 const AGY_VALIDATION_URL_PREFIX: &str = "https://accounts.google.com/";
 const AGY_VALIDATION_URL_MAX_BYTES: usize = 2048;
@@ -884,6 +888,7 @@ impl AccountService {
         let now = Utc::now();
         let mut quota_depleted = false;
         let mut usage_limit_reached = false;
+        let mut bound_paused = false;
         for AgyCandidate {
             model_index: index,
             account,
@@ -898,8 +903,9 @@ impl AccountService {
                 .is_some_and(|bound| bound.account_id == account.id);
             let control = self.work_controls.snapshot(account.id).await?;
             if !control.api_accepting || !control.work_enabled {
+                // 与 Claude 粘性策略保持一致：原绑定账号暂停接单时优先切往其他健康候选，仅无备选时拒绝。
                 if bound {
-                    return Err(AppError::ServiceUnavailable("原会话账号暂停接单".into()));
+                    bound_paused = true;
                 }
                 continue;
             }
@@ -961,6 +967,9 @@ impl AccountService {
             }
             if quota_depleted {
                 return Err(AppError::TooManyRequests("AGY 对应模型组额度已用尽".into()));
+            }
+            if bound_paused {
+                return Err(AppError::ServiceUnavailable("原会话账号暂停接单".into()));
             }
             return Err(AppError::ServiceUnavailable(
                 "没有支持该模型的AGY账号".into(),
@@ -1517,8 +1526,12 @@ impl AccountService {
                 .unwrap_or_default();
             // 共享额度和单模型额度独立刷新，缺失的部分继续保留上次观测。
             snapshot.extend(reading.clone());
-            // 成功读取有效平台额度后自动清除历史资格验证错误与旧验证链接。
-            if reading.get("status").and_then(Value::as_str) != Some("unavailable") {
+            // 成功读取有效平台额度后自动清除历史资格验证错误与旧验证链接；
+            // Google 服务条款停用仅阻断推理接口，额度读取仍可能成功，故保留至人工重新启用账号。
+            if reading.get("status").and_then(Value::as_str) != Some("unavailable")
+                && snapshot.get("eligibility_error").and_then(Value::as_str)
+                    != Some(AGY_TOS_DISABLED_ERROR_MESSAGE)
+            {
                 clear_agy_eligibility_failure(&mut snapshot);
             }
             account.usage_data["platform_quota"] = Value::Object(snapshot);
@@ -1640,15 +1653,17 @@ impl AccountService {
         sanitize_agy_validation_url(raw)
     }
 
-    /// 仅当 AGY 账号当前凭据代次未变化时，将资格验证错误与可选白名单验证链接持久化到 `usage_data.platform_quota`。
+    /// 仅当 AGY 账号当前凭据代次未变化时，将资格或条款停用提示与可选白名单验证链接持久化到 `usage_data.platform_quota`。
     /// @param id 目标 AGY 账号 ID。
     /// @param generation 触发失败事件对应的凭据代次。
+    /// @param message 固定安全中文提示文案。
     /// @param validation_url 可选的原始 Google 验证链接（内部重新执行白名单校验）。
     /// @return 本次是否实际落盘。
     pub(crate) async fn record_agy_eligibility_if_current_generation(
         &self,
         id: i64,
         generation: i64,
+        message: &str,
         validation_url: Option<&str>,
     ) -> Result<bool, AppError> {
         let (key, owner) = self.acquire_oauth_credential_lock(id).await?;
@@ -1661,12 +1676,46 @@ impl AccountService {
             let mut usage = current.usage_data.clone();
             apply_agy_eligibility_failure(
                 &mut usage,
-                AGY_ELIGIBILITY_ERROR_MESSAGE,
+                message,
                 validation_url,
                 Utc::now().timestamp_millis(),
             );
             self.store.update_usage(id, &usage.to_string()).await?;
             Ok(true)
+        }
+        .await;
+        self.cache.release_lock(&key, &owner).await;
+        result
+    }
+
+    /// 人工重新启用 AGY 账号时清理 `usage_data.platform_quota` 中的历史资格/条款停用提示。
+    /// @param id 目标账号 ID。
+    /// @return 清理完成。
+    pub(super) async fn clear_agy_eligibility_if_present(&self, id: i64) -> Result<(), AppError> {
+        let initial = self.store.get_by_id(id).await?;
+        let has_notice = initial.is_antigravity()
+            && initial.usage_data["platform_quota"]
+                .as_object()
+                .is_some_and(|snapshot| {
+                    snapshot.contains_key("eligibility_error")
+                        || snapshot.contains_key("validation_url")
+                        || snapshot.contains_key("eligibility_checked_at_ms")
+                });
+        if !has_notice {
+            return Ok(());
+        }
+        let (key, owner) = self.acquire_oauth_credential_lock(id).await?;
+        let result = async {
+            let current = self.store.get_by_id(id).await?;
+            let mut usage = current.usage_data.clone();
+            if let Some(snapshot) = usage
+                .get_mut("platform_quota")
+                .and_then(Value::as_object_mut)
+            {
+                clear_agy_eligibility_failure(snapshot);
+                self.store.update_usage(id, &usage.to_string()).await?;
+            }
+            Ok(())
         }
         .await;
         self.cache.release_lock(&key, &owner).await;
@@ -2157,8 +2206,8 @@ mod eligibility_tests {
     use tokio::time::timeout;
 
     use super::{
-        AGY_ELIGIBILITY_ERROR_MESSAGE, apply_agy_eligibility_failure,
-        clear_agy_eligibility_failure, sanitize_agy_validation_url,
+        AGY_ELIGIBILITY_ERROR_MESSAGE, AGY_TOS_DISABLED_ERROR_MESSAGE,
+        apply_agy_eligibility_failure, clear_agy_eligibility_failure, sanitize_agy_validation_url,
     };
     use crate::error::AppError;
     use crate::model::account::Account;
@@ -2329,6 +2378,27 @@ mod eligibility_tests {
                     }
                 }),
             ),
+            (
+                StatusCode::OK,
+                json!({
+                    "platform_quota": {
+                        "status": "ok",
+                        "checked_at_ms": Utc::now().timestamp_millis() + 120_000,
+                        "groups": {
+                            "observed_at_ms": Utc::now().timestamp_millis() + 120_000,
+                            "items": [{
+                                "name": "Gemini Models",
+                                "windows": [{
+                                    "id": "gemini-5h",
+                                    "period": "5h",
+                                    "remaining_fraction": 0.95,
+                                    "reset_at": null
+                                }]
+                            }]
+                        }
+                    }
+                }),
+            ),
         ]));
         let state_responses = responses.clone();
         let app = Router::new().route(
@@ -2463,6 +2533,7 @@ mod eligibility_tests {
             !svc.record_agy_eligibility_if_current_generation(
                 account.id,
                 state.generation + 99,
+                AGY_ELIGIBILITY_ERROR_MESSAGE,
                 Some("https://accounts.google.com/v3/signin/continue?plt=STALE"),
             )
             .await
@@ -2472,6 +2543,7 @@ mod eligibility_tests {
             svc.record_agy_eligibility_if_current_generation(
                 account.id,
                 state.generation,
+                AGY_ELIGIBILITY_ERROR_MESSAGE,
                 Some("https://accounts.google.com/v3/signin/continue?plt=CURRENT"),
             )
             .await
@@ -2482,5 +2554,166 @@ mod eligibility_tests {
             after_record.usage_data["platform_quota"]["validation_url"],
             "https://accounts.google.com/v3/signin/continue?plt=CURRENT"
         );
+
+        // 5. 写入 Google 服务条款停用提示后，常规额度刷新成功不误清该提示，人工启用账号后才清除。
+        assert!(
+            svc.record_agy_eligibility_if_current_generation(
+                account.id,
+                state.generation,
+                AGY_TOS_DISABLED_ERROR_MESSAGE,
+                None,
+            )
+            .await
+            .unwrap()
+        );
+        let refreshed_with_tos = svc.refresh_agy_usage(account.id).await.unwrap();
+        assert_eq!(
+            refreshed_with_tos["platform_quota"]["eligibility_error"],
+            AGY_TOS_DISABLED_ERROR_MESSAGE
+        );
+        svc.enable_account(account.id).await.unwrap();
+        let after_enable = store.get_by_id(account.id).await.unwrap();
+        assert!(
+            after_enable.usage_data["platform_quota"]
+                .get("eligibility_error")
+                .is_none()
+        );
+    }
+
+    /// 粘性绑定的 AGY 账号暂停接单或停用工作时，若存在其他健康候选应自动切换，无备选时再报原会话账号暂停接单。@return 无。
+    #[tokio::test]
+    async fn agy_sticky_session_fails_over_when_bound_account_pauses_work() {
+        use std::collections::BTreeSet;
+        use std::time::Duration;
+
+        use tokio::time::Instant as TokioInstant;
+
+        use crate::model::api_token::{ApiToken, ApiTokenStatus};
+        use crate::service::account::AgySelectionRequest;
+        use crate::service::account_work::AccountWorkUpdate;
+
+        install_default_drivers();
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        migrate(&pool, "sqlite").await.unwrap();
+        let store = Arc::new(AccountStore::new(pool.clone(), "sqlite".into()));
+        let settings = Arc::new(SettingsStore::new(pool));
+        let svc = AccountService::new(store.clone(), Arc::new(MemoryStore::new()), settings);
+
+        let make_agy = |name: &str, email: &str| {
+            let mut account: Account = from_value(json!({
+                "id": 0,
+                "name": name,
+                "email": email,
+                "platform": "antigravity",
+                "status": "active",
+                "device_id": "synthetic-device",
+                "canonical_env": {},
+                "canonical_prompt_env": {},
+                "canonical_process": {},
+                "concurrency": 1,
+                "priority": 50,
+                "created_at": Utc::now(),
+                "updated_at": Utc::now(),
+            }))
+            .unwrap();
+            account.expires_at = Some(Utc::now() + TimeDelta::hours(1));
+            account.usage_data = json!({
+                "platform": "antigravity",
+                "capabilities": {
+                    "observed_at_ms": Utc::now().timestamp_millis(),
+                    "model_mappings": {"gemini-4-neon": "MODEL_PLACEHOLDER_M1"}
+                }
+            });
+            account
+        };
+
+        let mut first = make_agy("agy-paused", "paused@example.test");
+        let mut second = make_agy("agy-healthy", "healthy@example.test");
+        store.create(&mut first).await.unwrap();
+        store.create(&mut second).await.unwrap();
+        let token = ApiToken {
+            id: 21,
+            name: "all".into(),
+            token: "all".into(),
+            allowed_accounts: String::new(),
+            blocked_accounts: String::new(),
+            status: ApiTokenStatus::Active,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let models = vec!["gemini-4-neon".to_owned()];
+        let media = BTreeSet::new();
+        let session_key = "sticky-paused-agy-session";
+
+        // 先为会话写入指向 first 的持久粘性绑定。
+        let claimed = svc
+            .selection_scheduler
+            .store
+            .claim_binding(first.id, session_key, None)
+            .await
+            .unwrap();
+        assert!(claimed.is_some());
+
+        // 关闭 first 的 api_accepting 后，应自动切往 second。
+        svc.work_controls
+            .update(
+                first.id,
+                AccountWorkUpdate {
+                    api_accepting: Some(false),
+                    work_enabled: None,
+                    expected_revision: None,
+                },
+            )
+            .await
+            .unwrap();
+        let (_, selected, _) = svc
+            .select_agy_smart(AgySelectionRequest {
+                token: &token,
+                models: &models,
+                media: &media,
+                session_key: Some(session_key),
+                receipt_account: None,
+                streaming: true,
+                deadline: TokioInstant::now() + Duration::from_secs(5),
+            })
+            .await
+            .unwrap();
+        assert_eq!(selected.id, second.id);
+
+        // 若所有备选也暂停接单，保留明确的「原会话账号暂停接单」错误。
+        svc.work_controls
+            .update(
+                second.id,
+                AccountWorkUpdate {
+                    api_accepting: Some(false),
+                    work_enabled: None,
+                    expected_revision: None,
+                },
+            )
+            .await
+            .unwrap();
+        let err = match svc
+            .select_agy_smart(AgySelectionRequest {
+                token: &token,
+                models: &models,
+                media: &media,
+                session_key: Some(session_key),
+                receipt_account: None,
+                streaming: true,
+                deadline: TokioInstant::now() + Duration::from_secs(5),
+            })
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("无其他可用账号时应拒绝"),
+        };
+        assert!(matches!(
+            err,
+            AppError::ServiceUnavailable(ref msg) if msg == "原会话账号暂停接单"
+        ));
     }
 }

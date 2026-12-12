@@ -8,6 +8,13 @@ import { agyModelGroups } from '../lib/scheduling';
 import AgyQuotaRow from './AgyQuotaRow.vue';
 
 const AGY_ELIGIBILITY_ERROR_MESSAGE = 'AGY 账号需要完成 Google 资格验证';
+const AGY_INELIGIBLE_ERROR_MESSAGE = 'AGY 账号无 Antigravity 使用资格';
+const AGY_TOS_DISABLED_ERROR_MESSAGE = 'AGY 账号违反 Google 服务条款已被停用';
+const AGY_KNOWN_ELIGIBILITY_MESSAGES = new Set([
+  AGY_ELIGIBILITY_ERROR_MESSAGE,
+  AGY_INELIGIBLE_ERROR_MESSAGE,
+  AGY_TOS_DISABLED_ERROR_MESSAGE,
+]);
 const AGY_VALIDATION_URL_PREFIX = 'https://accounts.google.com/';
 
 const props = defineProps<{ account: Account; expanded?: boolean; refreshing?: boolean; refreshError?: string }>();
@@ -50,7 +57,17 @@ function safeAgyValidationUrl(raw?: string | null): string | null {
   return value;
 }
 
-const eligibilityError = computed(() => (quota.value?.eligibility_error?.trim() ? AGY_ELIGIBILITY_ERROR_MESSAGE : ''));
+const eligibilityError = computed(() => {
+  const value = quota.value?.eligibility_error?.trim();
+  if (!value) return '';
+  return AGY_KNOWN_ELIGIBILITY_MESSAGES.has(value) ? value : AGY_ELIGIBILITY_ERROR_MESSAGE;
+});
+const eligibilityTone = computed<'danger' | 'warning'>(() =>
+  eligibilityError.value === AGY_TOS_DISABLED_ERROR_MESSAGE
+  || eligibilityError.value === AGY_INELIGIBLE_ERROR_MESSAGE
+    ? 'danger'
+    : 'warning',
+);
 const validationUrl = computed(() => safeAgyValidationUrl(quota.value?.validation_url));
 
 /**
@@ -167,7 +184,7 @@ const recordedSince = computed(() => {
     <div class="agy-usage-section agy-platform-quota">
       <NoticeStrip
         v-if="eligibilityError"
-        tone="warning"
+        :tone="eligibilityTone"
         role="alert"
         class="account-strip-text agy-eligibility-notice"
         data-agy-eligibility-notice
