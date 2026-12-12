@@ -1,5 +1,5 @@
 {
   "schema_version": 1,
-  "version": "v1.60.19",
-  "changes": "- AGY 403 Google 服务条款封禁自动停用与账号卡片展示：检测上游 403 PERMISSION_DENIED 中的 Google 服务条款停用日志，按当前凭据代次自动停用账号并将固定安全提示写入 platform_quota.eligibility_error（AgyAccountUsage 卡片与详情弹窗按白名单以 danger 色调渲染，且常规 /usage 额度刷新不误清 TOS 停用提示，人工启用账号后自动清理）。\n- AGY 粘性会话暂停接单自动切号：对齐 Claude 粘性策略，当已绑定 AGY 账号关闭接收请求（api_accepting=0）或停用工作（work_enabled=0）时优先切往其他健康 AGY 账号，仅在无其他可用候选时返回「原会话账号暂停接单」，修复关闭接收请求后会话卡死 503 无法切换回健康账号的问题；数据库迁移合同保持 bench v6 / gateway v27。"
+  "version": "v1.60.20",
+  "changes": "- 修复 Docker containerd image store 下旧镜像自动清理失效问题：在开启 io.containerd.snapshotter.v1 的宿主机/远端节点（如 us Docker 29.5.3、main Docker 29.7.2）上，按 @sha256: 摘要拉取并打 tag 后 Docker inspect 会将同一受信摘要引用同时写入 RepoTags 与 RepoDigests；更新 system_update_image_records.py（image_aliases）与 cluster_image_cleanup.py（_owned_references），放行同镜像唯一合法摘要引用并按 tag 优先去重逐项回收，继续严格拦截外来 tag 与冲突摘要，补齐宿主与远端节点双向回归单测；数据库迁移合同保持 bench v6 / gateway v27。"
 }
