@@ -639,12 +639,12 @@ class ClusterTransportRecoveryTests(_ClusterTransportFixture):
         self.assertEqual({}, self.registry.account_active)
         self.assertEqual({}, self.gate.active)
 
-    async def test_read_timeout_and_remote_protocol_error_invalidate_attempted_pid(self) -> None:
-        """发送阶段遇 ReadTimeout 或 RemoteProtocolError 均按本次隧道 pid 失效旧隧道且不重放，后续请求重建恢复。:return: None。"""
+    async def test_read_timeout_invalidates_attempted_pid_while_remote_protocol_error_preserves_live_tunnel(self) -> None:
+        """短控制端点 ReadTimeout 按本次隧道 pid 失效并重建；单流 RemoteProtocolError 仅传 pid=None 不误杀并发活隧道。:return: None。"""
         status_path = self.path.replace('/internal/send', '/internal/status')
-        for error, method, url in (
-            (ReadTimeout('合成读超时'), 'GET', status_path),
-            (RemoteProtocolError('合成远端断链'), 'POST', self.path),
+        for error, method, url, expected_pid in (
+            (ReadTimeout('合成读超时'), 'GET', status_path, 123),
+            (RemoteProtocolError('合成远端单连接复位'), 'POST', self.path, None),
         ):
             with self.subTest(error_type=type(error).__name__):
                 self.node.reset_mock()
@@ -653,7 +653,8 @@ class ClusterTransportRecoveryTests(_ClusterTransportFixture):
                 self.node.ensure_tunnel.return_value = self.socket_path
 
                 def mark_dead(name: str, *, pid: int | None = None) -> None:
-                    self.node.tunnel_alive.return_value = False
+                    if pid == 123:
+                        self.node.tunnel_alive.return_value = False
 
                 self.node.invalidate_tunnel.side_effect = mark_dead
                 sender = Mock(side_effect=[error, SenderResponse(201, stream=ByteStream(b'recovered'))])
@@ -663,14 +664,17 @@ class ClusterTransportRecoveryTests(_ClusterTransportFixture):
                     self.assertEqual(502, failed.status_code)
                     self.assertEqual('submitted', failed.headers['x-v3-transport-error'])
                     sender.assert_called_once()
-                    self.node.invalidate_tunnel.assert_called_once_with(self.entry.environment_id, pid=123)
+                    self.node.invalidate_tunnel.assert_called_once_with(self.entry.environment_id, pid=expected_pid)
                     self.node.ensure_tunnel.assert_not_called()
                     recovered = await self.client.request(method, url, content=b'next' if method == 'POST' else None,
                         headers=self.headers())
                 self.assertEqual(201, recovered.status_code)
                 self.assertEqual(b'recovered', recovered.content)
                 self.assertEqual(2, sender.call_count)
-                self.node.ensure_tunnel.assert_called_once_with(self.entry.environment_id)
+                if expected_pid is not None:
+                    self.node.ensure_tunnel.assert_called_once_with(self.entry.environment_id)
+                else:
+                    self.node.ensure_tunnel.assert_not_called()
                 self.assertEqual(0, self.registry.account_streams(1))
                 self.assertEqual({}, self.gate.active)
 
@@ -769,10 +773,11 @@ class ClusterTransportRecoveryTests(_ClusterTransportFixture):
         """发送阶段抛出 RequestError 时输出脱敏结构化告警日志并维持 502 与已提交头部。:return: None。"""
         tui_send_path = self.path.replace('/internal/send', '/internal/tui-v2/send')
         status_path = self.path.replace('/internal/send', '/internal/status')
-        for error, method, url, expected_path in (
-            (RemoteProtocolError(self.secret), 'POST', tui_send_path, 'internal/tui-v2/send'),
-            (ReadTimeout(self.secret), 'GET', status_path, 'internal/status'),
-            (WriteTimeout(self.secret), 'POST', tui_send_path, 'internal/tui-v2/send'),
+        for error, method, url, expected_path, expected_pid in (
+            # RemoteProtocolError 与 WriteTimeout 均不按 pid 强杀仍在存活的共享 SSH 隧道（传 pid=None 仅清理已退出进程），避免连坐并发活流。
+            (RemoteProtocolError(self.secret), 'POST', tui_send_path, 'internal/tui-v2/send', None),
+            (ReadTimeout(self.secret), 'GET', status_path, 'internal/status', 123),
+            (WriteTimeout(self.secret), 'POST', tui_send_path, 'internal/tui-v2/send', None),
         ):
             error_type = type(error).__name__
             with self.subTest(error_type=error_type):
@@ -796,7 +801,7 @@ class ClusterTransportRecoveryTests(_ClusterTransportFixture):
                 self.assertNotIn(self.secret, logs.records[0].getMessage())
                 self.assertNotIn('sensitive', logs.records[0].getMessage())
                 self.assertNotIn('central-private-token', logs.records[0].getMessage())
-                self.node.invalidate_tunnel.assert_called_once_with(self.entry.environment_id, pid=123)
+                self.node.invalidate_tunnel.assert_called_once_with(self.entry.environment_id, pid=expected_pid)
                 self.assertEqual(0, self.registry.account_streams(1))
                 self.assertEqual({}, self.gate.active)
 

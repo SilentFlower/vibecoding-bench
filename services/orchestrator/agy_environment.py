@@ -387,8 +387,14 @@ def transport(runtime, gateway_id: int, *, wake: bool = True, system_maintenance
         return binding
 
 
+# 与 V2 监督器 _find_upgrade_checkpoint() 向前检索 4 代（next_gen - 4 .. next_gen - 1）保持一致，
+# 停机代次为 generation、下一代为 generation + 1，因此仅保留 generation - point_generation < 4 的副本，
+# 既支撑连续 4 次空升恢复，又避免过窗旧库无限占盘。
+_UPGRADE_GENERATION_WINDOW = 4
+
+
 def _preserve_conversation(scope, generation, keep_only):
-    """仅交接已结束的原生对话库，旧登录目录仍整体清理；空闲期间连续升级保留已有交接副本。
+    """仅交接已结束的原生对话库，旧登录目录仍整体清理；在检索窗口内保留已有交接副本并淘汰过窗旧库。
     @param scope 已停机的会话目录。@param generation 已冻结代次。@param keep_only 仅保留已完成的交接。
     @return 成功时保留的文件名集合。"""
     def regular(path):
@@ -403,7 +409,9 @@ def _preserve_conversation(scope, generation, keep_only):
         return set()
     point = state['restart']
     point_generation = point.get('generation')
-    if (type(point_generation) is not int or point_generation > generation
+    if (type(point_generation) is not int or point_generation < 1
+            or point_generation > generation
+            or generation - point_generation >= _UPGRADE_GENERATION_WINDOW
             or point.get('revision') != scope.parent.name
             or state.keys() & {'uncertain_attempt', 'timed_out_input', 'client_history', 'stop_history_key'}
             or state.get('phase') != 'ready' and not (state.get('phase') == 'empty'

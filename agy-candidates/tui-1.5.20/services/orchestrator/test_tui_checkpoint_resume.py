@@ -565,3 +565,78 @@ class CheckpointTests(TestCase):
                 break
         self.assertIsNone(self.actors[-1].seed)
         self.assertEqual(self.actors[-1].resume, self.actors[0].resume)
+
+    def test_upgrade_retention_matches_four_generation_lookup_window(self):
+        """upgrade.db 保留窗口与监督器前 4 代检索窗对齐：连续升级不无限累积，空升过窗自动清理且保留防重凭据。@return 无。"""
+        runtime = SimpleNamespace(_root=lambda row: self.root)
+        # 1. 空闲连续升级 4 次（gen 1 -> 5）：第 1 代 upgrade.db 仍在 4 代窗口内，保留且可命中恢复
+        self._send([QUESTION])
+        first_actor = self.actors[-1]
+        first_scope = first_actor.folder
+        (first_scope / 'cancelled').write_text('keep\n')
+        self.owner.close()
+        for gen in (1, 2, 3, 4):
+            clear_work_copies(runtime, {'generation': gen}, upgrade=True)
+            clear_work_copies(runtime, {'generation': gen}, keep_upgrade=True)
+            self.assertEqual(len(list(self.root.rglob('upgrade.db'))), 1, f'gen={gen}')
+        self._start(5)
+        resumed = self._send([QUESTION, ANSWER, QUESTION])
+        self.assertEqual(resumed.get('checkpoint_resume'), 'upgrade')
+        self.assertEqual(first_actor.resume, self.actors[-1].resume)
+
+        # 第 5 次升级（gen 5 -> 6）：第 1 代已超出前 4 代检索窗（5 - 1 >= 4），其 upgrade.db/WAL 须清理，但防重文件保留
+        self.owner.close()
+        (first_scope / 'upgrade.db-wal').write_bytes(b'wal')
+        clear_work_copies(runtime, {'generation': 5}, upgrade=True)
+        self.assertFalse((first_scope / 'upgrade.db').exists())
+        self.assertFalse((first_scope / 'upgrade.db-wal').exists())
+        self.assertTrue((first_scope / 'session.json').exists())
+        self.assertTrue((first_scope / 'cancelled').exists())
+
+        # 2. 活跃会话连续升级至第 10 代：盘上留存的 upgrade.db 始终不超过 4 份
+        history = [QUESTION, ANSWER, QUESTION, ANSWER]
+        for gen in range(6, 11):
+            self._start(gen)
+            history = [*history, QUESTION]
+            self._send(history)
+            history = [*history, ANSWER]
+            self.owner.close()
+            clear_work_copies(runtime, {'generation': gen}, upgrade=True)
+            clear_work_copies(runtime, {'generation': gen}, keep_upgrade=True)
+            self.assertLessEqual(len(list(self.root.rglob('upgrade.db'))), 4, f'gen={gen}')
+        self.assertEqual(len(list(self.root.rglob('upgrade.db'))), 4)
+
+    def test_parked_tool_upgrade_survives_four_idle_generations_and_evicts_on_fifth(self):
+        """未过期停放工具在 4 代窗口内连续空升可走 upgrade_tool 恢复；第 5 次过窗清理旧库并保留防重凭据。@return 无。"""
+        runtime = SimpleNamespace(_root=lambda row: self.root)
+        pending = self._park()
+        parked_scope = self.actors[-1].folder
+        (parked_scope / 'unresolved').write_text('keep\n')
+        self.owner.close()
+        for gen in (1, 2, 3, 4):
+            clear_work_copies(runtime, {'generation': gen}, upgrade=True)
+            clear_work_copies(runtime, {'generation': gen}, keep_upgrade=True)
+            self.assertTrue((parked_scope / 'upgrade.db').is_file(), f'gen={gen}')
+        self._start(5)
+        self._finish(pending, 'upgrade_tool')
+
+        # 另起一轮停放并直接空升 5 次（gen 5 -> 10）：第 5 次（gen 9 -> 10）超出 4 代窗口，旧库与 WAL 清理，防重文件保留
+        self.session = 'f' * 64
+        pending2 = self._park()
+        parked_scope2 = self.actors[-1].folder
+        (parked_scope2 / 'cancelled').write_text('keep\n')
+        self.owner.close()
+        for gen in (5, 6, 7, 8):
+            clear_work_copies(runtime, {'generation': gen}, upgrade=True)
+        self.assertTrue((parked_scope2 / 'upgrade.db').is_file())
+        (parked_scope2 / 'upgrade.db-wal').write_bytes(b'wal')
+        clear_work_copies(runtime, {'generation': 9}, upgrade=True)
+        self.assertFalse((parked_scope2 / 'upgrade.db').exists())
+        self.assertFalse((parked_scope2 / 'upgrade.db-wal').exists())
+        self.assertTrue((parked_scope2 / 'session.json').exists())
+        self.assertTrue((parked_scope2 / 'cancelled').exists())
+        self._start(10)
+        # 过窗后退回冷历史分叉仍可正常完成（不卡死 409）
+        fallback = self._send(pending2, tools=True, messages=True, fork=True)
+        self.assertNotIn('checkpoint_resume', fallback)
+        self.assertIsNotNone(self.actors[-1].seed)

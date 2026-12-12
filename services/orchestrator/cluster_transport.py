@@ -16,8 +16,8 @@ from subprocess import SubprocessError
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
-from httpx import (AsyncClient, AsyncHTTPTransport, ConnectError, ReadTimeout, RemoteProtocolError,
-    RequestError, Timeout, WriteTimeout, create_ssl_context)
+from httpx import (AsyncClient, AsyncHTTPTransport, ConnectError, ReadTimeout,
+    RequestError, Timeout, create_ssl_context)
 from starlette.requests import ClientDisconnect
 from starlette.responses import StreamingResponse
 
@@ -48,8 +48,10 @@ _CONTROL_PATHS = frozenset((
     'internal/native/idle-policy', *_CANCEL_PATHS,
 ))
 _CONTROL_READ_TIMEOUT = 15
-# 发送阶段写超时同样意味着本地 UDS 背后的 SSH 转发通道卡死或远端流控僵死，须按本次 pid 定向回收隧道。
-_INVALIDATE_ERRORS = (ConnectError, ReadTimeout, WriteTimeout, RemoteProtocolError)
+# 仅对 ConnectError 与短控制端点 15s ReadTimeout 按 PID 强杀活隧道；
+# 不纳入 WriteTimeout（底层 SSH 10s 保活早于 30s 写超时）与 RemoteProtocolError（远端单连接关闭/复位），
+# 避免单流异常连坐掐断同环境并发活流；真死链仍由 SSH 退出（pid=None 自动清理）、ConnectError 及控制面 15s 读超时自愈。
+_INVALIDATE_ERRORS = (ConnectError, ReadTimeout)
 _HOP_HEADERS = {b'connection', b'keep-alive', b'proxy-authenticate', b'proxy-authorization',
     b'te', b'trailer', b'transfer-encoding', b'upgrade', b'host', b'x-v3-relay-token'}
 
@@ -420,8 +422,8 @@ def node_transport_router(registry) -> APIRouter:
                 '节点传输发送中断 node_key=%s environment_id=%s path=%s error_type=%s tunnel_pid=%s',
                 node_key, environment_id, path, type(error).__name__, tunnel_pid)
             await cleanup()
-            # SSH -L 隧道会先在本机 UDS accept 连接，网络黑洞或远端断链往往触发 ReadTimeout / RemoteProtocolError；
-            # 按本次使用的隧道 pid 精准失效旧进程，避免后续请求继续命中僵死隧道，同时不误伤并发新建的隧道。
+            # 仅在本地连 UDS 失败（ConnectError）或短控制端点 15s 读超时（ReadTimeout）时按本次 pid 强杀旧隧道；
+            # 单流 RemoteProtocolError / WriteTimeout 传 pid=None，仅在 SSH 进程已退出时清理，避免连坐并发活流。
             await invalidate_tunnel(pid=tunnel_pid if isinstance(error, _INVALIDATE_ERRORS) else None)
             raise HTTPException(502, '节点传输中断，提交结果需要核对',
                 headers={'x-v3-transport-error': 'submitted'}) from None
