@@ -2316,7 +2316,9 @@ impl AccountService {
             ));
         }
         if account.is_antigravity() {
-            self.resolve_oauth_credentials(id, 60, false).await?;
+            // agy-1.5.20 对临期访问令牌（< 5 分钟）会尝试自行刷新，但轻量额度探针不传 RT；
+            // 提前 300 秒由网关先完成 OAuth 续期，避免 60s~300s 临期窗口触发误报。
+            self.resolve_oauth_credentials(id, 300, false).await?;
             return self.refresh_agy_usage(id).await;
         }
         if !account.is_claude_code() {

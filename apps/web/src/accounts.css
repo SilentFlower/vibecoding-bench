@@ -179,6 +179,12 @@
   .agy-account-usage > header h3 + a { margin-inline-start: auto; }
   .agy-usage-section { display: flex; flex-direction: column; gap: calc(var(--ui-space-unit) * 2); min-width: 0; }
   .agy-usage-section > p, .agy-quota-note { margin: 0; color: var(--ui-color-text-3); font-size: var(--ui-font-size-sm); font-weight: 550; }
+  .agy-eligibility-notice { align-items: flex-start; }
+  .agy-eligibility-content { display: flex; flex-direction: column; gap: calc(var(--ui-space-unit) * 1.5); flex: 1; min-width: 0; }
+  .agy-eligibility-title { display: inline-flex; align-items: center; gap: calc(var(--ui-space-unit) * 1.5); }
+  .agy-eligibility-title > svg { flex: none; }
+  .agy-eligibility-actions { display: flex; flex-wrap: wrap; align-items: center; gap: calc(var(--ui-space-unit) * 3); }
+  .agy-eligibility-actions .account-strip-link { display: inline-flex; align-items: center; gap: var(--ui-space-unit); }
   .agy-quota-groups, .agy-quota-group { display: flex; flex-direction: column; gap: calc(var(--ui-space-unit) * 2); }
   .agy-quota-groups { gap: calc(var(--ui-space-unit) * 3); }
   .agy-quota-group + .agy-quota-group { padding-top: calc(var(--ui-space-unit) * 2.5); border-top: 1px solid var(--ui-color-line); }

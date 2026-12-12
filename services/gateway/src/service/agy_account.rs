@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use futures_util::{StreamExt, stream};
+use reqwest::Url;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::{
@@ -23,7 +24,9 @@ use crate::model::api_token::ApiToken;
 use crate::model::proxy::ProxyConnection;
 use crate::model::request_diagnostics::DiagnosticParameters;
 use crate::service::agy_contract::{AGY_ACCESS_VALIDITY_SECONDS, AgyAccessSnapshot, AgyModelId};
-use crate::service::runtime_bridge::{AGY_MANAGEMENT_TIMEOUT, agy_capacity, agy_request};
+use crate::service::runtime_bridge::{
+    AGY_MANAGEMENT_TIMEOUT, agy_capacity, agy_request, config as runtime_bridge_config,
+};
 use crate::service::v3_scheduling::{SchedulingCandidate, SchedulingRequest, send_interval_ms};
 use crate::service::{diagnostics, system_update};
 use crate::store::account_store::AgyCredentialState;
@@ -33,6 +36,179 @@ use tokio::time::{Instant as TokioInstant, sleep, timeout_at};
 
 /// 活跃消费期间 AGY 共享额度的最短后台刷新冷却（60 分钟）。
 pub(crate) const AGY_ACTIVE_REFRESH_COOLDOWN_SECS: u64 = 60 * 60;
+/// AGY 账号 Google 资格验证失败的固定安全中文文案。
+const AGY_ELIGIBILITY_ERROR_MESSAGE: &str = "AGY 账号需要完成 Google 资格验证";
+const AGY_ELIGIBILITY_ERROR_CODE: &str = "eligibility_check_failed";
+const AGY_VALIDATION_URL_PREFIX: &str = "https://accounts.google.com/";
+const AGY_VALIDATION_URL_MAX_BYTES: usize = 2048;
+const AGY_VERIFY_MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const AGY_VERIFY_ERROR_MAX_BYTES: usize = 64 * 1024;
+
+/// `/internal/v3/agy-auth/verify` 的结构化回执分类。
+enum AgyVerifyResponse {
+    /// 探测成功，返回编排器载荷。
+    Ok(Value),
+    /// 上游触发 Google 账号资格验证拦截，仅保留固定安全文案与经白名单校验的验证链接。
+    EligibilityRequired {
+        message: String,
+        validation_url: Option<String>,
+    },
+}
+
+/// AGY 账号原生探测结果。
+enum AgyProbeOutcome {
+    /// 探测成功，已更新内存对象中的平台能力与额度快照。
+    Ok,
+    /// 探测触发 Google 账号资格验证拦截。
+    EligibilityRequired {
+        message: String,
+        validation_url: Option<String>,
+    },
+}
+
+/// 校验并归一化 Google 账号验证链接，仅允许 accounts.google.com HTTPS 白名单。
+/// @param raw 待校验的原始链接。
+/// @return 合规验证链接；不合规或为空时返回 None。
+fn sanitize_agy_validation_url(raw: Option<&str>) -> Option<String> {
+    let candidate = raw?.trim().trim_end_matches(['.', ',', ';', ')']);
+    if !candidate.starts_with(AGY_VALIDATION_URL_PREFIX)
+        || candidate.len() <= AGY_VALIDATION_URL_PREFIX.len()
+        || candidate.len() > AGY_VALIDATION_URL_MAX_BYTES
+        || candidate.chars().any(|ch| {
+            ch.is_whitespace() || ch.is_control() || matches!(ch, '"' | '\'' | '<' | '>' | '\\')
+        })
+    {
+        return None;
+    }
+    // 使用标准 URL 解析再次核对协议、精确域名与无端口/账密，防止畸形输入绕过前缀判断。
+    let parsed = Url::parse(candidate).ok()?;
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some("accounts.google.com")
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    Some(candidate.to_owned())
+}
+
+/// 将资格验证失败提示与可选白名单验证链接写入 `usage_data.platform_quota`，保留历史额度读数。
+/// @param usage_data 账号用量 JSON。
+/// @param message 固定安全错误文案。
+/// @param validation_url 可选的原始验证链接（内部重新执行白名单校验）。
+/// @param checked_at_ms 本次资格验证失败的观测时刻（UTC 毫秒）。
+/// @return 无。
+fn apply_agy_eligibility_failure(
+    usage_data: &mut Value,
+    message: &str,
+    validation_url: Option<&str>,
+    checked_at_ms: i64,
+) {
+    if !usage_data.is_object() {
+        *usage_data = json!({"platform": "antigravity"});
+    }
+    let mut snapshot = usage_data
+        .get("platform_quota")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    // 首次探测即遇资格验证失败时补齐最小额度结构，避免前端把空快照误显示为「未提供额度」。
+    snapshot
+        .entry("status".to_owned())
+        .or_insert_with(|| json!("unavailable"));
+    snapshot
+        .entry("checked_at_ms".to_owned())
+        .or_insert_with(|| json!(0));
+    snapshot.insert("eligibility_error".to_owned(), json!(message));
+    snapshot.insert("eligibility_checked_at_ms".to_owned(), json!(checked_at_ms));
+    if let Some(url) = sanitize_agy_validation_url(validation_url) {
+        snapshot.insert("validation_url".to_owned(), json!(url));
+    } else {
+        snapshot.remove("validation_url");
+    }
+    usage_data["platform_quota"] = Value::Object(snapshot);
+}
+
+/// 清除平台额度快照中持久化的资格验证失败状态与验证链接。
+/// @param snapshot `platform_quota` 可变对象。
+/// @return 无。
+fn clear_agy_eligibility_failure(snapshot: &mut Map<String, Value>) {
+    snapshot.remove("eligibility_error");
+    snapshot.remove("validation_url");
+    snapshot.remove("eligibility_checked_at_ms");
+}
+
+/// 调用受信编排器 `/internal/v3/agy-auth/verify`，解析正常回执或结构化资格验证拦截。
+/// @param input 私有核验载荷。
+/// @return 正常载荷或经白名单过滤的资格验证拦截信息。
+async fn agy_verify_request(input: &Value) -> Result<AgyVerifyResponse, AppError> {
+    let (base, token, client) = runtime_bridge_config()?;
+    let mut response = client
+        .post(format!("{base}/internal/v3/agy-auth/verify"))
+        .bearer_auth(token)
+        .json(input)
+        .timeout(AGY_MANAGEMENT_TIMEOUT)
+        .send()
+        .await
+        .map_err(|_| AppError::ServiceUnavailable("AGY 管理结果待核对".into()))?;
+    let status = response.status();
+    let max_bytes = if status.is_success() {
+        AGY_VERIFY_MAX_RESPONSE_BYTES
+    } else {
+        AGY_VERIFY_ERROR_MAX_BYTES
+    };
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Err(if status.is_success() {
+            AppError::ServiceUnavailable("AGY 管理响应超限".into())
+        } else {
+            AppError::ServiceUnavailable("AGY 原生授权或凭据操作未完成，请查询原会话".into())
+        });
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| {
+        if status.is_success() {
+            AppError::ServiceUnavailable("AGY 管理响应未完整接收".into())
+        } else {
+            AppError::ServiceUnavailable("AGY 原生授权或凭据操作未完成，请查询原会话".into())
+        }
+    })? {
+        if bytes.len() + chunk.len() > max_bytes {
+            return Err(if status.is_success() {
+                AppError::ServiceUnavailable("AGY 管理响应超限".into())
+            } else {
+                AppError::ServiceUnavailable("AGY 原生授权或凭据操作未完成，请查询原会话".into())
+            });
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if !status.is_success() {
+        // 仅当编排器返回精确错误码 eligibility_check_failed 或固定白名单额度错误时透传对应安全文案。
+        if let Ok(body) = serde_json::from_slice::<Value>(&bytes) {
+            if body["error_code"].as_str() == Some(AGY_ELIGIBILITY_ERROR_CODE) {
+                return Ok(AgyVerifyResponse::EligibilityRequired {
+                    message: AGY_ELIGIBILITY_ERROR_MESSAGE.to_owned(),
+                    validation_url: sanitize_agy_validation_url(body["validation_url"].as_str()),
+                });
+            }
+            if let Some(detail) = body["detail"]
+                .as_str()
+                .filter(|value| matches!(*value, "AGY 平台额度读取失败" | "AGY 访问凭据有效期不足"))
+            {
+                return Err(AppError::ServiceUnavailable(detail.to_owned()));
+            }
+        }
+        return Err(AppError::ServiceUnavailable(
+            "AGY 原生授权或凭据操作未完成，请查询原会话".into(),
+        ));
+    }
+    serde_json::from_slice(&bytes)
+        .map(AgyVerifyResponse::Ok)
+        .map_err(|_| AppError::ServiceUnavailable("AGY 管理响应格式无效".into()))
+}
 
 /// 限制临时原生探测容器的后台触发来源。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1285,10 +1461,19 @@ impl AccountService {
     }
     /// 使用原生状态核验 AGY 账号及平台能力。@param account 创建或编辑候选。@return 核验结果。
     pub async fn verify_agy_account(&self, account: &mut Account) -> Result<(), AppError> {
-        self.probe_agy_account(account, false).await
+        match self.probe_agy_account(account, false).await? {
+            AgyProbeOutcome::Ok => Ok(()),
+            AgyProbeOutcome::EligibilityRequired { message, .. } => {
+                Err(AppError::ServiceUnavailable(message))
+            }
+        }
     }
 
-    async fn probe_agy_account(&self, account: &mut Account, quota_only: bool) -> Result<(), AppError> {
+    async fn probe_agy_account(
+        &self,
+        account: &mut Account,
+        quota_only: bool,
+    ) -> Result<AgyProbeOutcome, AppError> {
         if !account.proxy_url.is_empty() {
             account.proxy_url = ProxyConnection::parse(&account.proxy_url)?.private_url;
         }
@@ -1307,7 +1492,18 @@ impl AccountService {
         if quota_only {
             payload["quota_only"] = json!(true);
         }
-        let result = agy_request("verify", &payload).await?;
+        let result = match agy_verify_request(&payload).await? {
+            AgyVerifyResponse::Ok(value) => value,
+            AgyVerifyResponse::EligibilityRequired {
+                message,
+                validation_url,
+            } => {
+                return Ok(AgyProbeOutcome::EligibilityRequired {
+                    message,
+                    validation_url,
+                });
+            }
+        };
         if !quota_only || result.get("email_address").is_some() {
             verify_identity(account, &result)?;
         }
@@ -1321,9 +1517,13 @@ impl AccountService {
                 .unwrap_or_default();
             // 共享额度和单模型额度独立刷新，缺失的部分继续保留上次观测。
             snapshot.extend(reading.clone());
+            // 成功读取有效平台额度后自动清除历史资格验证错误与旧验证链接。
+            if reading.get("status").and_then(Value::as_str) != Some("unavailable") {
+                clear_agy_eligibility_failure(&mut snapshot);
+            }
             account.usage_data["platform_quota"] = Value::Object(snapshot);
         }
-        Ok(())
+        Ok(AgyProbeOutcome::Ok)
     }
 
     /// 尝试异步刷新账号共享额度，调用方无需等待。
@@ -1433,6 +1633,46 @@ impl AccountService {
         Ok(disabled)
     }
 
+    /// 校验并归一化 AGY Google 账号验证链接，供在线请求诊断与刷新路径共用同一白名单。
+    /// @param raw 待校验的原始链接。
+    /// @return 合规验证链接；不合规或为空时返回 None。
+    pub(crate) fn sanitize_agy_validation_url(raw: Option<&str>) -> Option<String> {
+        sanitize_agy_validation_url(raw)
+    }
+
+    /// 仅当 AGY 账号当前凭据代次未变化时，将资格验证错误与可选白名单验证链接持久化到 `usage_data.platform_quota`。
+    /// @param id 目标 AGY 账号 ID。
+    /// @param generation 触发失败事件对应的凭据代次。
+    /// @param validation_url 可选的原始 Google 验证链接（内部重新执行白名单校验）。
+    /// @return 本次是否实际落盘。
+    pub(crate) async fn record_agy_eligibility_if_current_generation(
+        &self,
+        id: i64,
+        generation: i64,
+        validation_url: Option<&str>,
+    ) -> Result<bool, AppError> {
+        let (key, owner) = self.acquire_oauth_credential_lock(id).await?;
+        let result = async {
+            let state_now = self.store.agy_credential_state(id).await?;
+            let current = self.store.get_by_id(id).await?;
+            if !current.is_antigravity() || state_now.generation != generation {
+                return Ok(false);
+            }
+            let mut usage = current.usage_data.clone();
+            apply_agy_eligibility_failure(
+                &mut usage,
+                AGY_ELIGIBILITY_ERROR_MESSAGE,
+                validation_url,
+                Utc::now().timestamp_millis(),
+            );
+            self.store.update_usage(id, &usage.to_string()).await?;
+            Ok(true)
+        }
+        .await;
+        self.cache.release_lock(&key, &owner).await;
+        result
+    }
+
     /// 刷新账号平台额度；已有可用模型映射时走轻量 CLI `/usage` 路径，缺失目录时补跑完整核验。@param id 原账号。@return 同次持久化的用量视图。
     pub(super) async fn refresh_agy_usage(&self, id: i64) -> Result<Value, AppError> {
         let state = self.store.agy_credential_state(id).await?;
@@ -1441,7 +1681,8 @@ impl AccountService {
         let has_catalog = account.usage_data["capabilities"]["model_mappings"]
             .as_object()
             .is_some_and(|mapped| !mapped.is_empty());
-        self.probe_agy_account(&mut account, has_catalog).await?;
+        let probe_started_at_ms = Utc::now().timestamp_millis();
+        let outcome = self.probe_agy_account(&mut account, has_catalog).await?;
         let (key, owner) = self.acquire_oauth_credential_lock(id).await?;
         let result = async {
             // 网络等待留在锁外，提交前复核原代次和出口，避免迟到观测覆盖后来的刷新。
@@ -1455,6 +1696,29 @@ impl AccountService {
                 return Err(AppError::ServiceUnavailable(
                     "账号凭据或出口已更新，请重新刷新".into(),
                 ));
+            }
+            if let AgyProbeOutcome::EligibilityRequired {
+                message,
+                validation_url,
+            } = outcome
+            {
+                // 若在本次探测开始之后已有并发成功刷新写入更新的额度读数，则不以迟到失败覆盖。
+                let current_checked = current.usage_data["platform_quota"]["checked_at_ms"]
+                    .as_i64()
+                    .unwrap_or(0);
+                if current_checked <= probe_started_at_ms {
+                    let mut updated_usage = current.usage_data.clone();
+                    apply_agy_eligibility_failure(
+                        &mut updated_usage,
+                        &message,
+                        validation_url.as_deref(),
+                        Utc::now().timestamp_millis(),
+                    );
+                    self.store
+                        .update_usage(id, &updated_usage.to_string())
+                        .await?;
+                }
+                return Err(AppError::ServiceUnavailable(message));
             }
             if current.usage_data["capabilities"]["observed_at_ms"].as_i64()
                 > account.usage_data["capabilities"]["observed_at_ms"].as_i64()
@@ -1870,5 +2134,353 @@ impl AccountService {
                 .await?;
         }
         commit
+    }
+}
+
+#[cfg(test)]
+mod eligibility_tests {
+    use std::env::{current_exe, set_var, var_os};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use axum::Json;
+    use axum::Router;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use axum::serve;
+    use chrono::{TimeDelta, Utc};
+    use serde_json::{Value, from_value, json};
+    use sqlx::any::{AnyPoolOptions, install_default_drivers};
+    use tokio::net::TcpListener;
+    use tokio::process::Command;
+    use tokio::time::timeout;
+
+    use super::{
+        AGY_ELIGIBILITY_ERROR_MESSAGE, apply_agy_eligibility_failure,
+        clear_agy_eligibility_failure, sanitize_agy_validation_url,
+    };
+    use crate::error::AppError;
+    use crate::model::account::Account;
+    use crate::service::account::AccountService;
+    use crate::store::account_store::AccountStore;
+    use crate::store::db::migrate;
+    use crate::store::memory::MemoryStore;
+    use crate::store::settings_store::SettingsStore;
+
+    /// 验证链接白名单工具与快照读写：仅放行 accounts.google.com HTTPS 链接并保留历史额度读数。
+    #[test]
+    fn agy_account_validation_url_sanitizer_and_snapshot_helpers() {
+        assert_eq!(
+            sanitize_agy_validation_url(Some(
+                " https://accounts.google.com/v3/signin/continue?plt=TEST_123. "
+            )),
+            Some("https://accounts.google.com/v3/signin/continue?plt=TEST_123".into())
+        );
+        for invalid in [
+            None,
+            Some(""),
+            Some("https://accounts.google.com/"),
+            Some("https://accounts.google.com/."),
+            Some("javascript:alert(1)"),
+            Some("http://accounts.google.com/v3/signin/continue?plt=PLAIN"),
+            Some("https://accounts.google.com.evil.test/v3/signin/continue?plt=SPOOF"),
+            Some("https://evil.example.test/verify"),
+            Some("https://accounts.google.com/v3/signin?plt=A\nB"),
+            Some("https://accounts.google.com/v3/signin?plt=A\u{0000}B"),
+            Some("https://accounts.google.com/v3/signin?plt=A\"B"),
+        ] {
+            assert!(
+                sanitize_agy_validation_url(invalid).is_none(),
+                "应拒绝不合规链接: {invalid:?}"
+            );
+        }
+        let oversized = format!("https://accounts.google.com/{}", "a".repeat(2048));
+        assert!(sanitize_agy_validation_url(Some(&oversized)).is_none());
+
+        // 首次空快照写入资格错误：自动补齐基础元数据且按白名单过滤链接。
+        let mut empty = json!({});
+        apply_agy_eligibility_failure(
+            &mut empty,
+            AGY_ELIGIBILITY_ERROR_MESSAGE,
+            Some("https://accounts.google.com/v3/signin/continue?plt=FIRST"),
+            1797000001000,
+        );
+        assert_eq!(
+            empty["platform_quota"]["eligibility_error"],
+            AGY_ELIGIBILITY_ERROR_MESSAGE
+        );
+        assert_eq!(
+            empty["platform_quota"]["validation_url"],
+            "https://accounts.google.com/v3/signin/continue?plt=FIRST"
+        );
+        assert_eq!(
+            empty["platform_quota"]["eligibility_checked_at_ms"],
+            1797000001000_i64
+        );
+        assert_eq!(empty["platform_quota"]["status"], "unavailable");
+        assert_eq!(empty["platform_quota"]["checked_at_ms"], 0);
+
+        // 保留已有 groups/models 读数，并在非法链接输入时清除旧 validation_url。
+        let mut with_quota = json!({
+            "platform": "antigravity",
+            "platform_quota": {
+                "status": "ok",
+                "checked_at_ms": 1797000000000_i64,
+                "groups": {"observed_at_ms": 1797000000000_i64, "items": [{"name": "Gemini Models", "windows": []}]},
+                "models": {"observed_at_ms": 1797000000000_i64, "items": [{"model": "gemini-3-pro", "remaining_fraction": 0.5, "reset_at": null}]},
+                "validation_url": "https://accounts.google.com/old"
+            }
+        });
+        apply_agy_eligibility_failure(
+            &mut with_quota,
+            AGY_ELIGIBILITY_ERROR_MESSAGE,
+            Some("javascript:alert(1)"),
+            1797000002000,
+        );
+        assert_eq!(
+            with_quota["platform_quota"]["groups"]["items"][0]["name"],
+            "Gemini Models"
+        );
+        assert_eq!(
+            with_quota["platform_quota"]["models"]["items"][0]["model"],
+            "gemini-3-pro"
+        );
+        assert!(with_quota["platform_quota"].get("validation_url").is_none());
+
+        clear_agy_eligibility_failure(
+            with_quota["platform_quota"].as_object_mut().unwrap(),
+        );
+        assert!(with_quota["platform_quota"].get("eligibility_error").is_none());
+        assert!(with_quota["platform_quota"].get("validation_url").is_none());
+        assert!(
+            with_quota["platform_quota"]
+                .get("eligibility_checked_at_ms")
+                .is_none()
+        );
+        assert_eq!(
+            with_quota["platform_quota"]["groups"]["items"][0]["name"],
+            "Gemini Models"
+        );
+    }
+
+    /// 端到端验证 refresh_agy_usage 持久化资格验证错误与链接、拦截非法链接、及成功刷新后自动清除。
+    #[tokio::test]
+    async fn agy_account_refresh_persists_eligibility_and_clears_on_recovery() {
+        if var_os("CCGW_AGY_ELIGIBILITY_TEST").is_none() {
+            let output = timeout(
+                Duration::from_secs(20),
+                Command::new(current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "service::account::agy_account::eligibility_tests::agy_account_refresh_persists_eligibility_and_clears_on_recovery",
+                        "--nocapture",
+                    ])
+                    .env("CCGW_AGY_ELIGIBILITY_TEST", "1")
+                    .output(),
+            )
+            .await
+            .expect("子进程测试超时")
+            .expect("启动子进程失败");
+            assert!(
+                output.status.success(),
+                "子进程失败:\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let responses: Arc<Mutex<Vec<(StatusCode, Value)>>> = Arc::new(Mutex::new(vec![
+            (
+                StatusCode::BAD_GATEWAY,
+                json!({
+                    "detail": "AGY 账号需要完成 Google 资格验证",
+                    "error_code": "eligibility_check_failed",
+                    "validation_url": "https://accounts.google.com/v3/signin/continue?plt=SYNTHETIC_OK"
+                }),
+            ),
+            (
+                StatusCode::BAD_GATEWAY,
+                json!({
+                    "detail": "raw leaked detail",
+                    "error_code": "eligibility_check_failed",
+                    "validation_url": "javascript:alert(1)"
+                }),
+            ),
+            (
+                StatusCode::OK,
+                json!({
+                    "platform_quota": {
+                        "status": "ok",
+                        "checked_at_ms": Utc::now().timestamp_millis() + 60_000,
+                        "groups": {
+                            "observed_at_ms": Utc::now().timestamp_millis() + 60_000,
+                            "items": [{
+                                "name": "Gemini Models",
+                                "windows": [{
+                                    "id": "gemini-5h",
+                                    "period": "5h",
+                                    "remaining_fraction": 0.9,
+                                    "reset_at": null
+                                }]
+                            }]
+                        }
+                    }
+                }),
+            ),
+        ]));
+        let state_responses = responses.clone();
+        let app = Router::new().route(
+            "/internal/v3/agy-auth/verify",
+            post(move || {
+                let queue = state_responses.clone();
+                async move {
+                    let (status, body) = queue.lock().unwrap().remove(0);
+                    (status, Json(body)).into_response()
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = serve(listener, app).await;
+        });
+
+        // 仅在独立隔离的子进程中设置编排器连接环境变量。
+        unsafe {
+            set_var("V3_RUNTIME_URL", format!("http://{addr}"));
+            set_var("V3_INTERNAL_TOKEN", "synthetic-agy-internal-token-1234567890");
+        }
+
+        install_default_drivers();
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        migrate(&pool, "sqlite").await.unwrap();
+        let store = Arc::new(AccountStore::new(pool.clone(), "sqlite".into()));
+        let cache = Arc::new(MemoryStore::new());
+        let settings_store = Arc::new(SettingsStore::new(pool));
+        let svc = Arc::new(AccountService::new(store.clone(), cache, settings_store));
+
+        let old_observed = Utc::now().timestamp_millis() - 120_000;
+        let mut account: Account = from_value(json!({
+            "id": 0,
+            "name": "agy-elig",
+            "email": "elig@example.test",
+            "platform": "antigravity",
+            "auth_type": "oauth",
+            "status": "active",
+            "access_token": "synthetic-at",
+            "refresh_token": "synthetic-rt",
+            "device_id": "synthetic-device",
+            "canonical_env": {},
+            "canonical_prompt_env": {},
+            "canonical_process": {},
+            "billing_mode": "strip",
+            "created_at": "2026-11-21T00:00:00Z",
+            "updated_at": "2026-11-21T00:00:00Z"
+        }))
+        .unwrap();
+        account.expires_at = Some(Utc::now() + TimeDelta::hours(1));
+        account.usage_data = json!({
+            "platform": "antigravity",
+            "capabilities": {
+                "observed_at_ms": old_observed,
+                "model_mappings": {"gemini-3-pro": "MODEL_PLACEHOLDER_M1"}
+            },
+            "platform_quota": {
+                "status": "ok",
+                "checked_at_ms": old_observed,
+                "groups": {
+                    "observed_at_ms": old_observed,
+                    "items": [{
+                        "name": "Gemini Models",
+                        "windows": [{
+                            "id": "gemini-5h",
+                            "period": "5h",
+                            "remaining_fraction": 0.4,
+                            "reset_at": null
+                        }]
+                    }]
+                }
+            }
+        });
+        store.create(&mut account).await.unwrap();
+
+        // 1. 首次刷新触发资格验证失败（含合规链接）：返回固定安全错误，且将提示与链接落盘并保留历史读数。
+        let first_err = svc.refresh_agy_usage(account.id).await.unwrap_err();
+        assert!(matches!(
+            first_err,
+            AppError::ServiceUnavailable(ref msg) if msg == AGY_ELIGIBILITY_ERROR_MESSAGE
+        ));
+        let after_first = store.get_by_id(account.id).await.unwrap();
+        let pq1 = &after_first.usage_data["platform_quota"];
+        assert_eq!(pq1["eligibility_error"], AGY_ELIGIBILITY_ERROR_MESSAGE);
+        assert_eq!(
+            pq1["validation_url"],
+            "https://accounts.google.com/v3/signin/continue?plt=SYNTHETIC_OK"
+        );
+        assert!(pq1["eligibility_checked_at_ms"].as_i64().unwrap_or(0) > 0);
+        assert_eq!(
+            pq1["groups"]["items"][0]["windows"][0]["remaining_fraction"],
+            0.4
+        );
+
+        // 2. 再次失败且返回非法 javascript: 链接：文案仍固定安全，非法链接被过滤不落盘。
+        let second_err = svc.refresh_agy_usage(account.id).await.unwrap_err();
+        assert!(matches!(
+            second_err,
+            AppError::ServiceUnavailable(ref msg) if msg == AGY_ELIGIBILITY_ERROR_MESSAGE
+        ));
+        let after_second = store.get_by_id(account.id).await.unwrap();
+        let pq2 = &after_second.usage_data["platform_quota"];
+        assert_eq!(pq2["eligibility_error"], AGY_ELIGIBILITY_ERROR_MESSAGE);
+        assert!(pq2.get("validation_url").is_none());
+
+        // 3. 验证通过后刷新成功：自动清除资格验证错误、验证链接与检查时间，并写入最新读数。
+        let recovered = svc.refresh_agy_usage(account.id).await.unwrap();
+        let pq3 = &recovered["platform_quota"];
+        assert!(pq3.get("eligibility_error").is_none());
+        assert!(pq3.get("validation_url").is_none());
+        assert!(pq3.get("eligibility_checked_at_ms").is_none());
+        assert_eq!(
+            pq3["groups"]["items"][0]["windows"][0]["remaining_fraction"],
+            0.9
+        );
+        let stored_recovered = store.get_by_id(account.id).await.unwrap();
+        assert!(
+            stored_recovered.usage_data["platform_quota"]
+                .get("eligibility_error")
+                .is_none()
+        );
+
+        // 4. 按代次写入资格验证链接：旧代次被忽略，当前代次成功持久化。
+        let state = store.agy_credential_state(account.id).await.unwrap();
+        assert!(
+            !svc.record_agy_eligibility_if_current_generation(
+                account.id,
+                state.generation + 99,
+                Some("https://accounts.google.com/v3/signin/continue?plt=STALE"),
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            svc.record_agy_eligibility_if_current_generation(
+                account.id,
+                state.generation,
+                Some("https://accounts.google.com/v3/signin/continue?plt=CURRENT"),
+            )
+            .await
+            .unwrap()
+        );
+        let after_record = store.get_by_id(account.id).await.unwrap();
+        assert_eq!(
+            after_record.usage_data["platform_quota"]["validation_url"],
+            "https://accounts.google.com/v3/signin/continue?plt=CURRENT"
+        );
     }
 }

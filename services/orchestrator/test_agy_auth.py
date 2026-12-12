@@ -16,9 +16,10 @@ from urllib.parse import urlencode
 
 from requests.exceptions import ReadTimeout
 
-from agy_auth import (AgyAuthManager, AgyOperationBusy, BINARY, CANDIDATE_BINARY, CANDIDATE_LABEL,
+from agy_auth import (AgyAuthManager, AgyEligibilityError, AgyOperationBusy, BINARY, CANDIDATE_BINARY, CANDIDATE_LABEL,
     CANDIDATE_SHA256, CANDIDATE_VERSION, SAFE_ERROR_MESSAGES, SOURCE_SHA256,
-    TOKEN_PATH, authorization_url, native_document, safe_error_summary, stage_auth_asset)
+    TOKEN_PATH, authorization_url, extract_validation_url, native_document, safe_error_summary,
+    sanitize_validation_url, stage_auth_asset)
 from agy_runtime.models import decode_cli_usage_quota, decode_quota
 from runtime_files import atomic_json
 
@@ -743,26 +744,127 @@ class AgyAuthTests(unittest.TestCase):
         rpc_snapshot = decode_quota(rpc_summary, None, {}, 1797000000000)
         self.assertIsNone(rpc_snapshot['groups']['items'][0]['windows'][0]['reset_at'])
 
-        # 资格验证失败时 CLI 退出码为 1 且 stdout 含 Google 验证链接；必须映射到固定安全文案且不透出 URL。
+        # 资格验证失败时 CLI 退出码为 1 且 stdout 含 Google 验证链接；固定安全文案不透出原始正文，合规链接仅经专用只读属性透传。
         self.manager = AgyAuthManager(self.client, self.data, self.data, 'synthetic-image', 'bridge')
         self.manager._stop = Mock()
         self.client.images.get.return_value = SimpleNamespace(labels={
             'vibebench.agy-auth-source-sha256': SOURCE_SHA256,
             CANDIDATE_LABEL: 'agy,agy_tui',
         })
+        expected_url = 'https://accounts.google.com/v3/signin/continue?plt=SECRET'
         elig_out = json.dumps({
             'status': 'ERROR',
-            'error': 'Eligibility check failed: Verify your account at https://accounts.google.com/v3/signin/continue?plt=SECRET',
+            'error': f'Eligibility check failed: Verify your account at ({expected_url}). bearer=ya29.raw-token',
         }).encode()
         self.client.containers.run.return_value = SimpleNamespace(
             wait=lambda timeout: {'StatusCode': 1},
             logs=lambda **kw: elig_out,
         )
-        with self.assertRaises(ValueError) as ctx:
+        with self.assertRaises(AgyEligibilityError) as ctx:
             self.manager.quota(document(), '', account_id=26)
+        self.assertIsInstance(ctx.exception, ValueError)
         self.assertEqual('AGY 账号需要完成 Google 资格验证', str(ctx.exception))
         self.assertEqual('AGY 账号需要完成 Google 资格验证', safe_error_summary(ctx.exception))
+        self.assertEqual(expected_url, ctx.exception.validation_url)
         self.assertNotIn('SECRET', str(ctx.exception))
+        self.assertNotIn('ya29.raw-token', str(ctx.exception))
+        with self.assertRaises(AttributeError):
+            ctx.exception.validation_url = 'https://accounts.google.com/tampered'
+
+        # 非白名单 URL、危险协议、超长/含控制符链接及含敏感凭据正文均须被拦截丢弃，不得透出。
+        unsafe_errors = (
+            'Eligibility check failed: javascript:alert(1) token=ya29.secret',
+            'Eligibility check failed: http://accounts.google.com/v3/signin/continue?plt=PLAIN',
+            'Eligibility check failed: https://accounts.google.com.evil.test/v3/signin/continue?plt=SPOOF',
+            'Eligibility check failed: https://evil.example.test/verify?next=https://evil.example.test/',
+            'Eligibility check failed: https://accounts.google.com/.',
+            'Eligibility check failed: https://accounts.google.com/' + 'a' * 2048,
+        )
+        for raw_error in unsafe_errors:
+            with self.subTest(raw_error=raw_error[:64]):
+                self.client.containers.run.return_value = SimpleNamespace(
+                    wait=lambda timeout: {'StatusCode': 1},
+                    logs=lambda **kw: json.dumps({'status': 'ERROR', 'error': raw_error}).encode(),
+                )
+                with self.assertRaises(AgyEligibilityError) as unsafe_ctx:
+                    self.manager.quota(document(), '', account_id=26)
+                self.assertEqual('AGY 账号需要完成 Google 资格验证', str(unsafe_ctx.exception))
+                self.assertEqual('AGY 账号需要完成 Google 资格验证', safe_error_summary(unsafe_ctx.exception))
+                self.assertIsNone(unsafe_ctx.exception.validation_url)
+                self.assertNotIn('ya29.secret', str(unsafe_ctx.exception))
+
+        # 直接校验 sanitize_validation_url / extract_validation_url 对空白、控制字符和尾部标点的边界处理。
+        for bad_url in (
+            None,
+            '',
+            'javascript:alert(1)',
+            'http://accounts.google.com/signin',
+            'https://accounts.google.com.evil.test/signin',
+            'https://accounts.google.com/signin\nnext=1',
+            'https://accounts.google.com/signin\x00bad',
+            'https://accounts.google.com/signin"onclick=1',
+            'https://accounts.google.com/' + 'x' * 2048,
+        ):
+            with self.subTest(bad_url=repr(bad_url)[:64]):
+                self.assertIsNone(sanitize_validation_url(bad_url))
+        self.assertEqual(
+            'https://accounts.google.com/v3/signin/continue?plt=SECOND',
+            extract_validation_url(
+                'first https://accounts.google.com/first; second https://accounts.google.com/v3/signin/continue?plt=SECOND),'
+            ),
+        )
+
+    def test_v3_agy_auth_verify_returns_structured_eligibility_error_without_logging_url(self):
+        """verify 路由遇到资格验证失败返回 HTTP 502 结构化响应，且告警日志绝不记录验证链接参数。@return 无。"""
+        import asyncio
+        import httpx
+        import main
+
+        secret = 'synthetic-agy-service-token-' * 2
+        headers = {'Authorization': 'Bearer ' + secret}
+        valid_url = 'https://accounts.google.com/v3/signin/continue?plt=SYNTHETIC_PLT_TOKEN'
+        manager = Mock()
+        manager.handle.side_effect = AgyEligibilityError(valid_url)
+
+        async def run():
+            transport = httpx.ASGITransport(app=main.app)
+            async with httpx.AsyncClient(transport=transport, base_url='http://synthetic.test') as client:
+                with self.assertLogs('main', level='WARNING') as logs:
+                    response = await client.post(
+                        '/internal/v3/agy-auth/verify',
+                        headers=headers,
+                        json={'account_id': 26, 'quota_only': True},
+                    )
+                self.assertEqual(502, response.status_code)
+                self.assertEqual(
+                    {
+                        'detail': 'AGY 账号需要完成 Google 资格验证',
+                        'error_code': 'eligibility_check_failed',
+                        'validation_url': valid_url,
+                    },
+                    response.json(),
+                )
+                messages = [record.getMessage() for record in logs.records]
+                self.assertEqual(
+                    ['AGY 原生操作失败 action=verify account_id=26 error_type=AgyEligibilityError reason=AGY 账号需要完成 Google 资格验证'],
+                    messages,
+                )
+                self.assertNotIn('SYNTHETIC_PLT_TOKEN', messages[0])
+
+                # 非 verify 动作仍按固定 503 脱敏契约返回，不透传验证链接。
+                manager.handle.side_effect = AgyEligibilityError(valid_url)
+                with self.assertLogs('main', level='WARNING'):
+                    refresh_resp = await client.post(
+                        '/internal/v3/agy-auth/refresh',
+                        headers=headers,
+                        json={'account_id': 26},
+                    )
+                self.assertEqual(503, refresh_resp.status_code)
+                self.assertNotIn('SYNTHETIC_PLT_TOKEN', refresh_resp.text)
+
+        with patch.dict(os.environ, {'V3_INTERNAL_TOKEN': secret}), patch.multiple(
+                main, V3_ENABLED=True, account_runtime=SimpleNamespace(), _agy_auth_manager=manager):
+            asyncio.run(run())
 
     def test_safe_error_summary_allows_only_fixed_messages_and_covers_manager_raises(self):
         """安全错误摘要仅放行固定中文业务错误并覆盖管理器全部分支。@return 无。"""

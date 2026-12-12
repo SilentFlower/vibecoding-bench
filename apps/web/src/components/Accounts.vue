@@ -1122,20 +1122,33 @@ async function test(id: number) {
   try {
     const result = await api.testAccount(id, controller.signal);
     if (!accountAlive || testRequests.get(id) !== controller) return;
-    testStates.value.set(id, { status: result.status === 'ok' ? 'success' : 'error', message: result.message || (result.status === 'ok' ? '账号连接正常。' : '测试失败，请重试。') });
+    const rawMessage = result.message || (result.status === 'ok' ? '账号连接正常。' : '测试失败，请重试。');
+    const isEligibilityError = result.status !== 'ok' && rawMessage.includes(AGY_ELIGIBILITY_ERROR_MESSAGE);
+    testStates.value.set(id, {
+      status: result.status === 'ok' ? 'success' : 'error',
+      message: isEligibilityError ? AGY_ELIGIBILITY_ERROR_MESSAGE : rawMessage,
+    });
+    const hadEligibilityError = Boolean(accounts.value.find(item => item.id === id)?.usage_data?.platform_quota?.eligibility_error);
+    // 资格验证失败已持久化或连接成功清除了旧资格提示时，立即回读列表同步卡片展示。
+    if (isEligibilityError || (result.status === 'ok' && hadEligibilityError)) void load();
   } catch (cause) {
     if (!accountAlive || controller.signal.aborted || testRequests.get(id) !== controller) return;
-    testStates.value.set(id, { status: 'error', message: (cause as Error).message || '测试请求失败' });
+    const rawMessage = (cause as Error).message || '测试请求失败';
+    const isEligibilityError = rawMessage.includes(AGY_ELIGIBILITY_ERROR_MESSAGE);
+    testStates.value.set(id, { status: 'error', message: isEligibilityError ? AGY_ELIGIBILITY_ERROR_MESSAGE : rawMessage });
+    if (isEligibilityError) void load();
   } finally {
     if (testRequests.get(id) === controller) testRequests.delete(id);
   }
 }
 
+const AGY_ELIGIBILITY_ERROR_MESSAGE = 'AGY 账号需要完成 Google 资格验证';
+
 /**
  * 刷新账号用量数据
  * @param id 账号 ID
  * @param automatic 是否属于进入列表时的一次性批次
- * @return 用量读取是否成功
+ * @return 用量读取是否成功，或后台已持久化资格验证提示需回读列表
  */
 async function refreshUsage(id: number, automatic = false): Promise<boolean> {
   if (refreshingUsage.has(id)) return false;
@@ -1153,9 +1166,18 @@ async function refreshUsage(id: number, automatic = false): Promise<boolean> {
     }
   } catch (e: unknown) {
     if (accountAlive) {
-      const message = (e as Error).message || '刷新用量失败';
-      if (automatic) usageRefreshErrors.set(id, message);
-      else toast(message);
+      const rawMessage = (e as Error).message || '刷新用量失败';
+      // 网关 AppError::ServiceUnavailable 会带 `service unavailable: ` 前缀，按子串识别固定业务文案。
+      const isEligibilityError = rawMessage.includes(AGY_ELIGIBILITY_ERROR_MESSAGE);
+      const message = isEligibilityError ? AGY_ELIGIBILITY_ERROR_MESSAGE : rawMessage;
+      if (automatic) {
+        usageRefreshErrors.set(id, message);
+        // 资格验证失败时后端已持久化验证链接，通知自动批次统一回读以即时渲染。
+        if (isEligibilityError) return true;
+      } else {
+        toast(message);
+        if (isEligibilityError) await load();
+      }
     }
   } finally {
     refreshingUsage.delete(id);
@@ -1337,7 +1359,7 @@ function agyQuotaNote(a: Account): string {
 function accountHealthTone(a: Account): 'success' | 'warning' | 'danger' | 'neutral' {
   if (a.status === 'disabled') return 'neutral';
   if (a.status === 'error' || a.auth_error) return 'danger';
-  if (isRateLimited(a) || a.v3_scheduling_error || agyQuotaNote(a)) return 'warning';
+  if (isRateLimited(a) || a.v3_scheduling_error || agyQuotaNote(a) || a.usage_data?.platform_quota?.eligibility_error) return 'warning';
   return 'success';
 }
 

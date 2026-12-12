@@ -14213,6 +14213,8 @@ def _log_agy_auth_warning(action: str, account_id: int | None, error_type: str, 
 @app.post("/internal/v3/agy-auth/{action}")
 async def v3_agy_auth(action: str, request: Request):
     """在受信管理通道执行 AGY 原生账号操作。@param action 操作。@param request 私有输入。@return 有界原生结果。"""
+    from agy_auth import AgyEligibilityError
+
     if not V3_ENABLED or not account_runtime:
         _log_agy_auth_warning(action, None, "HTTPException", "AGY 管理能力尚未就绪")
         raise HTTPException(503, "AGY 管理能力尚未就绪")
@@ -14246,14 +14248,35 @@ async def v3_agy_auth(action: str, request: Request):
                             account_runtime.image, account_runtime.network, hostname_lookup=_agy_account_hostname)
                 return _agy_auth_manager.handle(action, value)
         return await asyncio.to_thread(execute)
-    except Exception as error:
-        # 解析及下游错误正文可能含授权码或代理账密，日志仅保留白名单摘要或异常类名，公开响应只给固定状态。
+    except AgyEligibilityError as error:
+        # 资格验证失败时日志仅输出固定安全摘要，verify 路由额外透传白名单验证链接供网关持久化展示。
         _log_agy_auth_warning(
             action,
             account_id,
             type(error).__name__,
             safe_agy_auth_error_summary(error, extra_messages=_AGY_AUTH_ROUTE_SAFE_ERRORS),
         )
+        if action == "verify":
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "detail": str(error),
+                    "error_code": "eligibility_check_failed",
+                    "validation_url": error.validation_url,
+                },
+            )
+        raise HTTPException(503, "AGY 原生操作未完成，请核对原会话或凭据操作") from None
+    except Exception as error:
+        # 解析及下游错误正文可能含授权码或代理账密，日志仅保留白名单摘要或异常类名，公开响应只给固定状态。
+        summary = safe_agy_auth_error_summary(error, extra_messages=_AGY_AUTH_ROUTE_SAFE_ERRORS)
+        _log_agy_auth_warning(
+            action,
+            account_id,
+            type(error).__name__,
+            summary,
+        )
+        if action == "verify" and summary in ("AGY 平台额度读取失败", "AGY 访问凭据有效期不足"):
+            raise HTTPException(503, summary) from None
         raise HTTPException(503, "AGY 原生操作未完成，请核对原会话或凭据操作") from None
 
 

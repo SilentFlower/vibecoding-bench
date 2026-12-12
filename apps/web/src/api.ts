@@ -354,12 +354,15 @@ export interface AgyQuotaReading {
   reset_at: string | null
 }
 
-/** 共享额度查询和逐模型查询各自保留独立观测时间。 */
+/** 共享额度查询和逐模型查询各自保留独立观测时间；资格校验失败时持久化安全提示与白名单验证链接。 */
 export interface AgyPlatformQuota {
   checked_at_ms: number
   status: 'ok' | 'partial' | 'unavailable'
   plan?: string | null
   tier?: string | null
+  eligibility_error?: string | null
+  validation_url?: string | null
+  eligibility_checked_at_ms?: number | null
   groups?: {observed_at_ms: number; items: {
     name: string
     windows: (AgyQuotaReading & { id: string; period: '5h' | 'weekly' })[]

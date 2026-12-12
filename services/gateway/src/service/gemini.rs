@@ -6148,14 +6148,14 @@ fn tui_adapter_revision(event: &Value) -> Option<&str> {
 /// @param account_id 当前账号 ID。
 /// @param location 当前核验的执行环境位置。
 /// @param credential_generation 当前请求冻结的凭据代次。
-/// @return 需要自动暂停时的中文停用原因，不满足条件时返回 None。
+/// @return 需要自动暂停时的中文停用原因及可选白名单 Google 验证链接，不满足条件时返回 None。
 fn agy_auto_disable_reason(
     event: &Value,
     attempt_id: &str,
     account_id: i64,
     location: Option<&ExecutionLocation>,
     credential_generation: i64,
-) -> Option<&'static str> {
+) -> Option<(&'static str, Option<String>)> {
     if event["request_id"] != attempt_id
         || event["account_id"].as_i64() != Some(account_id)
         || event["credential_generation"].as_i64() != Some(credential_generation)
@@ -6176,17 +6176,17 @@ fn agy_auto_disable_reason(
         }
         _ => return None,
     };
+    let validation_url =
+        AccountService::sanitize_agy_validation_url(report["validation_url"].as_str());
     match report["error_code"].as_str() {
-        Some("account_verification_required") => Some("账号需完成 Google 验证"),
-        Some("account_ineligible") => Some("账号无 Antigravity 使用资格"),
+        Some("account_verification_required") => Some(("账号需完成 Google 验证", validation_url)),
+        Some("account_ineligible") => Some(("账号无 Antigravity 使用资格", validation_url)),
         // 上游 403 且附带 Google 账号验证链接同样属于账号验证拦截。
         Some("provider_permission")
             if report["provider_http_status"].as_u64() == Some(403)
-                && report["validation_url"]
-                    .as_str()
-                    .is_some_and(|url| url.trim().starts_with("https://accounts.google.com/")) =>
+                && validation_url.is_some() =>
         {
-            Some("账号需完成 Google 验证")
+            Some(("账号需完成 Google 验证", validation_url))
         }
         _ => None,
     }
@@ -6208,7 +6208,7 @@ async fn maybe_disable_agy_account(
     location: Option<&ExecutionLocation>,
     credential_generation: i64,
 ) -> bool {
-    let Some(reason) = agy_auto_disable_reason(
+    let Some((reason, validation_url)) = agy_auto_disable_reason(
         event,
         attempt_id,
         account_id,
@@ -6221,7 +6221,27 @@ async fn maybe_disable_agy_account(
         .disable_agy_account_if_current_generation(account_id, credential_generation, reason)
         .await
     {
-        Ok(disabled) => disabled,
+        Ok(disabled) => {
+            // 停用生效且伴随合法 Google 验证链接时顺便持久化，便于管理员在账号列表直接跳转验证。
+            if disabled && validation_url.is_some() {
+                if let Err(error) = account_service
+                    .record_agy_eligibility_if_current_generation(
+                        account_id,
+                        credential_generation,
+                        validation_url.as_deref(),
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        account_id,
+                        credential_generation,
+                        %error,
+                        "AGY 账号资格验证链接持久化写入失败"
+                    );
+                }
+            }
+            disabled
+        }
         Err(error) => {
             tracing::warn!(
                 account_id,
@@ -12359,6 +12379,14 @@ async fn agy_verification_and_ineligible_diagnostics_auto_disable_current_genera
     let disabled = store.get_by_id(account.id).await.unwrap();
     assert_eq!(disabled.status, AccountStatus::Disabled);
     assert_eq!(disabled.disable_reason, "账号需完成 Google 验证");
+    assert_eq!(
+        disabled.usage_data["platform_quota"]["eligibility_error"],
+        "AGY 账号需要完成 Google 资格验证"
+    );
+    assert_eq!(
+        disabled.usage_data["platform_quota"]["validation_url"],
+        "https://accounts.google.com/v3/signin/continue?plt=TEST"
+    );
 
     // 已停用账号不被后续事件覆盖停用原因；人工启用后清空原因恢复活跃。
     let ineligible_event = make_event("job_finalized", json!({"error_code": "account_ineligible"}));
@@ -12387,9 +12415,11 @@ async fn agy_verification_and_ineligible_diagnostics_auto_disable_current_genera
     assert!(
         maybe_disable_agy_account(&account_svc, &permission_with_url, attempt_id, account.id, Some(&location), 5).await
     );
+    let disabled_permission = store.get_by_id(account.id).await.unwrap();
+    assert_eq!(disabled_permission.disable_reason, "账号需完成 Google 验证");
     assert_eq!(
-        store.get_by_id(account.id).await.unwrap().disable_reason,
-        "账号需完成 Google 验证"
+        disabled_permission.usage_data["platform_quota"]["validation_url"],
+        "https://accounts.google.com/v3/signin/continue?plt=TEST2"
     );
 
     account_svc.enable_account(account.id).await.unwrap();

@@ -93,6 +93,7 @@ class PlatformFixture(AccountDesignFixture):
         self.kernels[2]['current'] = {'kernel': None, 'preset': None, 'source_version': '1.5.9', 'backend': 'agy'}
         self.busy_kernels = set()
         self.broken_kernels = set()
+        self.usage_eligibility_url = {}
 
     @staticmethod
     def usage(requests, tokens, cost, *, basis='quota', partial=0, unpriced=0, estimate=None):
@@ -183,6 +184,21 @@ class PlatformFixture(AccountDesignFixture):
                 account.update(proxy_name=self.selected_proxy['name'], proxy_url=self.selected_proxy['public_url'])
             return await self.respond(route, dict(access_token='synthetic-at',refresh_token='synthetic-rt',
                 expires_at=4070908800,expires_in=3600,email_address=email))
+        usage_match = re.fullmatch(r'/admin/accounts/(\d+)/usage', path)
+        if usage_match and route.request.method == 'POST':
+            target_id = int(usage_match[1])
+            if target_id in self.usage_eligibility_url:
+                target = next(item for item in self.accounts if item['id'] == target_id)
+                now = int(time.time() * 1000)
+                quota = copy.deepcopy(target['usage_data'].get('platform_quota') or {'status': 'unavailable', 'checked_at_ms': 0})
+                quota['eligibility_error'] = 'AGY 账号需要完成 Google 资格验证'
+                quota['validation_url'] = self.usage_eligibility_url[target_id]
+                quota['eligibility_checked_at_ms'] = now
+                target['usage_data']['platform_quota'] = quota
+                return await self.respond(route, {
+                    'status': 'error',
+                    'message': 'service unavailable: AGY 账号需要完成 Google 资格验证',
+                })
         return await super().route(route)
 
 
@@ -594,6 +610,78 @@ async def main():
         await page.reload()
         await expect(second).to_be_visible()
         await expect(second.locator('.account-plan')).to_have_count(0)
+        # 资格验证失败时，无需展开详情即可在账号卡片直接展示固定提示、合规外链与复制按钮，并保留历史额度读数。
+        valid_verify_url = 'https://accounts.google.com/v3/signin/continue?plt=SYNTHETIC_VERIFY_LINK'
+        old_data['platform_quota'] = {
+            'status': 'ok', 'plan': 'Pro', 'tier': 'Google AI Pro', 'checked_at_ms': now_ms,
+            'eligibility_error': 'AGY 账号需要完成 Google 资格验证',
+            'validation_url': valid_verify_url,
+            'eligibility_checked_at_ms': now_ms,
+            'groups': {'observed_at_ms': now_ms, 'items': [
+                {'name': 'Gemini Models', 'windows': [
+                    {'id': 'gemini-5h', 'period': '5h', 'remaining_fraction': 0.5, 'reset_at': '2099-01-01T00:00:00Z'},
+                ]},
+            ]},
+        }
+        await page.reload()
+        notice = second.locator('[data-agy-eligibility-notice]')
+        await expect(notice).to_be_visible()
+        await expect(notice).to_contain_text('AGY 账号需要完成 Google 资格验证')
+        await expect(second.locator('.account-health')).to_have_attribute('data-tone', 'warning')
+        verify_link = notice.locator('[data-agy-validation-link]')
+        await expect(verify_link).to_be_visible()
+        await expect(verify_link).to_have_text('前往 Google 验证')
+        await expect(verify_link).to_have_attribute('href', valid_verify_url)
+        await expect(verify_link).to_have_attribute('target', '_blank')
+        await expect(verify_link).to_have_attribute('rel', 'noopener noreferrer')
+        copy_btn = notice.locator('[data-agy-validation-copy]')
+        await expect(copy_btn).to_be_visible()
+        await expect(copy_btn).to_have_text('复制验证链接')
+        await page.evaluate("""() => {
+          window.__eligCopyProbe = null;
+          Object.defineProperty(window, 'isSecureContext', { value: false, configurable: true });
+          document.execCommand = command => {
+            const active = document.activeElement;
+            if (command === 'copy' && active) {
+              window.__eligCopyProbe = { tag: active.tagName, selected: active.value };
+              return true;
+            }
+            return false;
+          };
+        }""")
+        await copy_btn.click()
+        elig_probe = await page.evaluate("() => window.__eligCopyProbe")
+        assert elig_probe == {'tag': 'TEXTAREA', 'selected': valid_verify_url}, elig_probe
+        await expect(second.locator('.agy-quota-window')).to_have_count(2)
+        # 非法协议、非白名单域名或含空白字符的验证链接须在前端兜底过滤，不渲染外链与复制按钮。
+        for bad_url in (
+            'javascript:alert(1)',
+            'http://accounts.google.com/v3/signin/continue?plt=PLAIN',
+            'https://evil.example.test/v3/signin/continue?plt=EVIL',
+            'https://accounts.google.com.evil.test/v3/signin/continue?plt=SPOOF',
+            'https://accounts.google.com/v3/signin?plt=BAD URL',
+        ):
+            old_data['platform_quota']['validation_url'] = bad_url
+            await page.reload()
+            await expect(notice).to_be_visible()
+            await expect(notice).to_contain_text('AGY 账号需要完成 Google 资格验证')
+            await expect(notice.locator('[data-agy-validation-link]')).to_have_count(0)
+            await expect(notice.locator('[data-agy-validation-copy]')).to_have_count(0)
+        # 资格验证通过并清除字段后，提示条自动消失。
+        del old_data['platform_quota']
+        await page.reload()
+        await expect(second.locator('[data-agy-eligibility-notice]')).to_have_count(0)
+        # 手动点击「用量」返回带 service unavailable: 前缀的资格验证失败时，应立即回读并渲染链接且不重复输出原始前缀。
+        manual_verify_url = 'https://accounts.google.com/v3/signin/continue?plt=MANUAL_REFRESH_LINK'
+        fixture.usage_eligibility_url[2] = manual_verify_url
+        await second.get_by_role('button', name='用量', exact=True).click()
+        await expect(notice).to_be_visible()
+        await expect(notice.locator('[data-agy-validation-link]')).to_have_attribute('href', manual_verify_url)
+        await expect(second.locator('.agy-account-usage')).not_to_contain_text('service unavailable:')
+        del fixture.usage_eligibility_url[2]
+        del old_data['platform_quota']
+        await page.reload()
+        await expect(second.locator('[data-agy-eligibility-notice]')).to_have_count(0)
         # 同一账号先尝试自动恢复，之后独立区分人工核对和明确要求重授权。
         for recovery, label in [('retrying', '正在恢复凭据'), ('needs_check', '凭据需核对'),
                 ('reauthorization_required', '需要重新授权')]:
@@ -629,7 +717,7 @@ async def main():
         assert not errors,errors
         print(json.dumps({'passed':True,'platform_filter':True,'independent_switches':True,'draft_survives_poll':True,'late_native_session_cancelled':True,
             'reauth_original_account':True,'kernel_selection':True,'four_group_cost_windows':True,'usage_limits_saved':True,
-            'auto_compact_saved':True,'group_switch_keeps_shared_routes':True,'routing_widths':[390,1440,1680],'schemes':['light','dark'],
+            'auto_compact_saved':True,'group_switch_keeps_shared_routes':True,'eligibility_notice_and_filter':True,'routing_widths':[390,1440,1680],'schemes':['light','dark'],
             'mobile_390':True,'model_submissions':0},ensure_ascii=False))
         await browser.close()
 

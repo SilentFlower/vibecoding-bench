@@ -160,6 +160,73 @@ class AgyOperationBusy(ValueError):
     """原操作仍在持锁执行。"""
 
 
+AGY_ELIGIBILITY_ERROR_MESSAGE = 'AGY 账号需要完成 Google 资格验证'
+VALIDATION_URL_PREFIX = 'https://accounts.google.com/'
+VALIDATION_URL_MAX_BYTES = 2048
+_VALIDATION_URL_PATTERN = re.compile(r'https://accounts\.google\.com/[^\s"\'<>\\\x00-\x1f\x7f]+')
+
+
+def sanitize_validation_url(value: str | None) -> str | None:
+    """校验并归一化 Google 账号验证链接，仅放行 accounts.google.com HTTPS 白名单。
+
+    @param value 待校验的候选链接。
+    @return 合规验证链接；不合规或为空时返回 None。
+    """
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip().rstrip('.,;)')
+    if (not candidate.startswith(VALIDATION_URL_PREFIX)
+            or len(candidate) <= len(VALIDATION_URL_PREFIX)
+            or len(candidate.encode('utf-8')) > VALIDATION_URL_MAX_BYTES):
+        return None
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in '"\'<>\\' for ch in candidate):
+        return None
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return None
+    # 严格核对协议与精确主机名，杜绝开放重定向、非 HTTPS 或伪造子域透传。
+    if parsed.scheme != 'https' or parsed.netloc != 'accounts.google.com':
+        return None
+    return candidate
+
+
+def extract_validation_url(text: str | None) -> str | None:
+    """从原厂 CLI 错误文本中提取最后一条合规的 Google 账号验证链接。
+
+    @param text CLI 返回的错误文本。
+    @return 经白名单校验的验证链接；未命中或均不合规时返回 None。
+    """
+    if not isinstance(text, str) or not text:
+        return None
+    for match in reversed(_VALIDATION_URL_PATTERN.findall(text)):
+        sanitized = sanitize_validation_url(match)
+        if sanitized is not None:
+            return sanitized
+    return None
+
+
+class AgyEligibilityError(ValueError):
+    """AGY 账号需要完成 Google 资格验证，消息固定且仅附带白名单验证链接。"""
+
+    def __init__(self, validation_url: str | None = None):
+        """构造固定安全文案的资格验证失败异常。
+
+        @param validation_url 可选的 Google 账号验证链接，非白名单值将被丢弃。
+        @return 无。
+        """
+        super().__init__(AGY_ELIGIBILITY_ERROR_MESSAGE)
+        self._validation_url = sanitize_validation_url(validation_url)
+
+    @property
+    def validation_url(self) -> str | None:
+        """返回经白名单校验的 Google 账号验证链接。
+
+        @return 合规验证链接或 None。
+        """
+        return self._validation_url
+
+
 _ALLOWED_ACTION_FIELDS = {
     'start': {'proxy_url', 'account_id', 'generation'},
     'exchange': {'session_id', 'code'},
@@ -240,7 +307,7 @@ def safe_error_summary(error: BaseException, *, extra_messages: frozenset[str] =
     @return 命中白名单的固定错误摘要；未命中返回 None。
     """
     # 精确匹配异常类型，排除 JSONDecodeError 等 ValueError 子类及第三方库异常正文泄露。
-    if type(error) not in (ValueError, RuntimeError, AgyOperationBusy):
+    if type(error) not in (ValueError, RuntimeError, AgyOperationBusy, AgyEligibilityError):
         return None
     if len(error.args) != 1 or not isinstance(error.args[0], str):
         return None
@@ -737,7 +804,7 @@ class AgyAuthManager:
                     failed = None
                 err_text = failed.get('error') if isinstance(failed, dict) else None
                 if isinstance(err_text, str) and 'eligibility check failed' in err_text.lower():
-                    raise ValueError('AGY 账号需要完成 Google 资格验证') from None
+                    raise AgyEligibilityError(extract_validation_url(err_text)) from None
                 raise ValueError('AGY 平台额度读取失败')
         finally:
             self._stop(state)
@@ -747,6 +814,9 @@ class AgyAuthManager:
         from agy_runtime.models import decode_cli_usage_quota
 
         decoded = _parse_cli_json(raw_stdout)
+        err_text = decoded.get('error') if isinstance(decoded, dict) and decoded.get('status') == 'ERROR' else None
+        if isinstance(err_text, str) and 'eligibility check failed' in err_text.lower():
+            raise AgyEligibilityError(extract_validation_url(err_text)) from None
         return {'platform_quota': decode_cli_usage_quota(decoded, observed_at_ms)}
 
     def verify(self, document: dict, proxy_url: str, *, include_quota: bool = False, identity_only: bool = False,
