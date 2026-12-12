@@ -3386,3 +3386,129 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - `test_manage`、`test_native_sender`、`test_cluster_deployment`：普通样本与危险根、标签缺版本、健康必要字段错误。
 - `test_tui_sender_launch.ManagedProgramTests`：两份程序、扩展元数据、原缓存失效、损坏/权限拒绝、旧安装迁移及原 npm 安装 umask077 下的 UID 1001 执行。
 - `test_account_runtime`、`test_storage_backup`：原准备分支触发迁移，root 保护且 sender 可读的回执继续用于备份来源证明。
+
+## Scenario: 全容器 PMTU=2、SSH 死隧道自愈、节点 SSH 代理与额度忙碌回退（v1.60.0–v1.60.6）
+
+### 1. Scope / Trigger
+
+- Trigger：跨洲 TCP PMTU 黑洞导致大包/镜像单流挂死；SSH 隧道 `.sock` 进程退出后永不自愈；客户端断连刷 ASGI 未捕获异常；远端额度共享锁或过渡态触发报错；为远端节点配置经由代理目录的 SSH 代理线路（零库迁移）。
+- 实现依据：`deploy/flower2api/compose.yml`、`services/orchestrator/{account_isolation.py,cluster_deployment.py,agy_auth.py,cluster_ssh.py,cluster_transport.py,cluster_quota.py,cluster_ssh_proxy.py,cluster_nodes.py,cluster_api.py,cluster_service.py,proxy_references.py,proxy_sync.py,main.py}`、`services/gateway/src/service/runtime_bridge/node_proxy.rs`。
+
+### 2. Signatures
+
+- `cluster_ssh.{tunnel_alive, tunnel_pid, ensure_tunnel, invalidate_tunnel(pid=...)}`；`cluster_transport.{forward, response_body}`。
+- `cluster_quota.read_api_quota(...) -> dict`（遇 `BlockingIOError` 或过渡态返回 `{'scope': ..., 'busy': True}`）；`RemoteApiQuota._pull(...)` 核对 `scope` 后抛出 `RuntimeBusy`。
+- 节点代理线路管理：`GET /api/nodes/{node_id}/proxy-selection`、`PUT /api/nodes/{node_id}/proxy-selection`（载荷 `NodeProxySelectionIn`，含 64 位小写十六进制 `selection_revision`、`proxy_id: str | None`、`proxy_revision?: str | None`）；主机密钥探测携带同口径可选目录代理参数。
+
+### 3. Contracts
+
+- **容器网络与 CRIU 权限**：`compose.yml`（`gateway`/`orchestrator`）、`account_isolation.py`（账号共享 `network` 容器，由 `sender`/`cli` 继承同一 netns）、`cluster_deployment.py`（远端节点控制容器）及 `agy_auth.py`（临时认证容器）统一设置 `sysctls={"net.ipv4.tcp_mtu_probing": "2"}`，新连接直接从 `base_mss` 起步避开低 MTU 黑洞。Debian 13 下账号容器补充 CRIU 所需 AppArmor 权限配置。
+- **SSH 隧道自愈与转发异常边界**：`cluster_ssh.py` 在 `_forward` 清理已退出原进程组，`ensure_tunnel` 建连失败保留 `targets`，`invalidate_tunnel` 按事前 `pid` 隔离防止误杀已重建的新隧道。`cluster_transport.py` 在归属锁外检活隧道、发送前自愈重建（失败返回 `502` / `before-send`）；发包后遇 `RequestError` 坚持单次提交返回 `502`（不重试）并快速失效旧隧道，发前输出脱敏 warning。`response_body` 捕获 `RequestError` 释放 `upstream`/`client`/`account_streams`/`UPDATE_GATE` 并保留 `CancelledError`；`forward()` 消费请求体阶段捕获 Starlette `ClientDisconnect` 返回 `499` 且**不**失效健康隧道。
+- **额度读取共享锁与过渡态**：`read_api_quota` 捕获非阻塞共享锁 `BlockingIOError` 以及 `fencing`/`fenced` 过渡态返回 `{scope, busy: True}`，调用方转 `RuntimeBusy` 顺延后台巡检，准入/收尾保持 fail-closed。
+- **节点管理 SSH 代理线路（零库迁移）**：通过 `cluster_ssh_proxy.py`、`cluster_nodes.py` 与网关 `runtime_bridge/node_proxy.rs` 及 `proxy_references.py` 协同管理节点 SSH 代理绑定、引用保护与代理目录同步；直连模式不传 `proxy_revision`，目录代理模式使用乐观锁 `selection_revision` 与 `proxy_revision` 校验，不新增数据库迁移版本。
+
+### 4. Validation & Error Matrix
+
+| 条件 | 结果 |
+| --- | --- |
+| 隧道发送前已死且重建失败 | 返回 `502`（`before-send`），保留目标定义供下次恢复 |
+| 隧道发送后遇 `RequestError` 或流中途断开 | 记录脱敏单行 warning、按 PID 失效死隧道并释放计数，单次提交返回 `502` 不重试 |
+| 请求体消费期客户端断开（`ClientDisconnect`） | 收口发送任务返回 `499`，不刷 ASGI 栈、不误杀 SSH 隧道 |
+| `api-quota-read` 遇共享锁冲突或过渡态 | 返回 `{scope, busy: True}` → `RuntimeBusy`，巡检顺延 |
+| 删除仍被节点 SSH 代理引用的目录代理，或 `selection_revision` 过期 | 代理目录删除拒绝 / `PUT proxy-selection` 冲突拒绝 |
+
+### 5. Scenarios and Examples
+
+- 正常：远端 `de` 节点容器重启或隧道静默断连后，下一笔请求发前 `ensure_tunnel` 自动重建新隧道并正常 200 转发。
+- 边界：所有运行中 `flower2api-*` 容器内 `/proc/sys/net/ipv4/tcp_mtu_probing` 均为 `2`；`agy-auth` 返回 503 前仅按严格白名单记录脱敏字段，绝不输出凭据、授权码或代理账密。
+- 错误用法：在 `forward()` 捕获客户端断连后调用 `invalidate_tunnel()`，导致同节点其余健康请求被误杀。正确处理：仅区分 `ClientDisconnect -> 499`（不失效隧道）与上游传输 `RequestError`（按 PID 失效旧隧道）。
+
+### 6. Tests Required
+
+- `services/orchestrator/test_cluster_ssh.py`、`test_cluster_transport.py`、`test_cluster_quota.py`、`test_agy_auth_api.py`：验证死隧道自愈、PID 隔离、发前/发后 502、`ClientDisconnect -> 499`、`BlockingIOError -> busy` 及脱敏日志金丝雀断言。
+- `services/orchestrator/test_cluster_ssh_proxy.py`、`test_cluster_nodes.py`、`test_proxy_references.py`、`test_proxy_sync.py`、`test_cluster_main.py`：验证节点代理线路 CRUD、乐观锁、引用保护与代理同步。
+
+## Scenario: AGY 1.5.20 统一认证与 `/usage` 额度、持久设备骨架及 V2 监督器治理（v1.60.6–v1.60.21）
+
+### 1. Scope / Trigger
+
+- Trigger：AGY 认证/刷新/导入/额度查询统一迁至 `agy-1.5.20`；V2 监督器治理跨小时受管刷新、150s MCP 热等丢结果、本地拒调、`away_summary`/`suggestion` 缓存复用、`_reap` 同作用域竞态、裸 `empty` 占位系统词锁死及 Gemini 分叉工作区热复用。
+- 实现依据：`services/orchestrator/{agy_auth.py,agy_kernel_release.py,agy_runtime/models.py}`、`agy-candidates/tui-1.5.20/services/orchestrator/agy_runtime/{tui_supervisor.py,interactive.py,tui_caller_tools.py,supervisor.py}`。
+
+### 2. Signatures
+
+- `agy_auth.AgyAuthManager.{_launch, quota, verify, ...}`；白名单常量 `VALIDATION_URL_PREFIX = 'https://accounts.google.com/'`。
+- `tui_supervisor.py` 常量与方法：`MCP_HOT_WAIT_SECONDS = 150`、`_select_shadow_fork(scope, value, history, auxiliary, full_key)`、`_history_workspace(scope, history)`；`interactive.py` 常量：`EMPTY_OUTPUT_RETRY_GRACE_SECONDS = 2.0`、`INTERNAL_TOOL_DB_TIMEOUT = 1.5`；`tui_caller_tools.py`：`CallerTools.observe()`、`native_turn_expired()`。
+- 确定性 AGY 1.5.20 登记包常量：`services/orchestrator/agy_kernel_release.py`（`REGISTRATION_ARCHIVE`、`REGISTRATION_BYTES`、`REGISTRATION_SHA256`、`REGISTRATION_KERNELS`），与 `deploy/flower2api/SYSTEM-UPDATES.md` 同步。
+
+### 3. Contracts
+
+- **统一 `agy-1.5.20` 认证与单容器 `/usage` 额度**：镜像具备 `vibebench.agy-runtime-1520-candidates` 标签时，`authorization`/`refresh`/`import`/`verification`/`quota` 统一使用镜像内置 `/usr/local/bin/agy-1.5.20`（校验 `CANDIDATE_SHA256`；老镜像回退 1.5.9）。额度探测改用单容器 `agy-1.5.20 -p /usage`，避免后台 Language Server 回环 RPC + SIGKILL；缺失 1.5.20 标签或模型目录时自动回退完整 `verify`（本地 RPC 超时 20s，瞬时空响应/失败同 LS 内重试 1 次）。
+- **持久非敏感设备骨架与字段归一化**：为每个 AGY 账号维护 `profiles/account-{id}/state` 非敏感设备骨架（仅白名单文件 `installation_id`、`jetski_state.pbtxt`、`onboarding` 等，严禁落盘凭据/日志并防符号链接逃逸）并复用账号环境冻结的 `fingerprint.hostname`，全链路透传 `account_id`。`agy_runtime/models.py` 将 `GetAvailableModels` 缺失 `remaining_fraction` 但具合法 `resetTime` 的 proto3 零值还原为 `0.0`（共享桶 oneof 缺失仍保持 `None`），并将 `<= 1970-01-01T00:00:00Z` 零值哨兵重置时间归一化为 `None`。`AgyAuthManager.quota()` 仅放行 `https://accounts.google.com/` 精确白名单验证链接（禁 fragment/控制字符/超长/假后缀），将 `Google Eligibility check failed` 映射为受控错误码 `eligibility_check_failed`。
+- **V2 监督器握手、150s 主动停放与本地拒调速失败**：`supervisor_ready` 握手声明 `tui_credential_relay = owner.relay is not None`，且 `native_tui_credential_relay` 与 `original.relay_enabled` 同口径。工具热等待达 `MCP_HOT_WAIT_SECONDS = 150`（为原厂 180s MCP 超时预留 30s 裕量）且未超 1h 停放上限时主动触发 `ParkToolTurn`；`tui_caller_tools.py`/`interactive.py` 投递前执行 `native_turn_expired()` 二次校验防盲写 `reply-*`。`CallerTools.observe()` 无 `call-*` 时核对 planned 声明与只读 DB `step_type=132 AND status IN (4,7)` 本地拒调，立即抛出 `native_tool_rejected_locally`。普通非建议轮次遇空 `PLANNER_RESPONSE` 暂存 `pending_empty_step` 并在 `EMPTY_OUTPUT_RETRY_GRACE_SECONDS = 2.0` 内宽限重试；内置工具参数对齐按 `INTERNAL_TOOL_DB_TIMEOUT = 1.5` 并剥离 `toolSummary` 后宽松比对。
+- **只读影子克隆（Shadow Fork）**：无工具的 `away_summary`/`suggestion` 独立冷请求到达且主会话空闲可续时，`_select_shadow_fork` 支持 `exact` 及面向 `away_summary` 的 `tail` 匹配（兼容截断与 `thought` 剥离），并遍历 `history-workspaces/` 寻找最新一致检查点；使用 `?mode=ro` + `sqlite3.backup()` 拷贝至固定路径 `<candidate_scope>/shadow/home/.gemini/antigravity-cli/conversations/{session}.db`，校验备份前后末步一致且全程受 `shadow_attached` 互斥保护，结束后清理 `shadow` 目录；遇占用或漂移（`db_changed`/`clone_error`）无感回退冷种子。
+- **竞态治理、系统词锚定与 Gemini 分叉工作区复用**：`_reap` 与同作用域换代拆解持锁关闭消除 502 竞态；`stop_history_key` 故障/取消落盘分支仅在 `previous` 为已冻结检查点（`ready` / `stop_history_key` / `parked_tool`）时沿用 prior 系统词摘要，裸 `phase='empty'` 占位后次轮取消落盘须保留本轮 `agent_system_sha256`、`effective_progress_prompt` 与 `effective_subagent_prompt`，杜绝永久 409 `agy_tui_system_prompt_session_changed`。`_history_workspace` 路由与 `history_prompt_key` 延续同时向 Gemini 协议（`messages_history=False`）开放，使 Gemini 分叉后的续轮直接热复用分叉工作区与前缀缓存。
+
+### 4. Validation & Error Matrix
+
+| 条件 | 结果 |
+| --- | --- |
+| `remaining_fraction` 省略且 `resetTime` 合法（> 1970） | 还原为 `0.0`（已耗尽），避免误显未知 |
+| `resetTime <= 1970-01-01T00:00:00Z` | 归一化为 `None`，禁止触发过期刷新循环 |
+| 验证链接非 `https://accounts.google.com/` 或含控制字符/子域仿冒 | 丢弃链接，仅保留受控中文错误文案 |
+| MCP 热等待达 150s 且未超停放上限 | 主动 `ParkToolTurn` + 认证 `history_closed`，交由网关原子转停放 |
+| DB 出现 `step_type=132 status IN (4,7)` 且无 `call-*` | 立即抛出 `native_tool_rejected_locally` 快速失败 |
+| Shadow Fork 遇目标占用或备份后末步漂移 | 记录 `shadow_fork_fallback` 并无感回退冷种子，不污染主会话 |
+| 裸 `phase='empty'` 后工具取消落盘 `stop_history_key` | 写入本轮系统词哈希与提示策略；后续真变更系统词仍拒 409 |
+
+### 5. Scenarios and Examples
+
+- 正常：无工具 `away_summary` 请求命中主会话空闲检查点，通过只读 `sqlite3.backup()` 克隆至 `shadow/` 并 `exact`/`tail` 复用前缀缓存，主会话状态与热进程零触碰。
+- 边界：Gemini 协议会话历史中曾调用过工具，因客户端裁剪触发 `tui_history_fork=True` 在新工作区冷灌成功后，下一轮普通续问经 `_history_workspace` 与 `history_prompt_key` 直接命中该分叉工作区热进程。
+- 错误用法：仅修改 `agy-candidates/tui-1.5.20/...` 源码却未重算 `agy_kernel_release.py` 登记包长度/SHA 与 `SYSTEM-UPDATES.md`，或在 `stop_history_key` 落盘时用 `previous is None` 判断是否继承系统词（导致裸 `empty` 覆盖掉当前轮系统词哈希）。正确处理：每次修改候选代码同步确定性重算登记包常量，且仅对已冻结检查点继承 prior 系统词状态。
+
+### 6. Tests Required
+
+- `services/orchestrator/test_agy_auth.py`：覆盖 1.5.20 统一认证、`/usage` 单容器、设备骨架持久化与防符号链接逃逸、proto3 零值与 1970 哨兵、Google 资格链接白名单（含 `evil.test`/控制字符/超长负例）。
+- `deploy/flower2api/test_agy_artifact.py`：覆盖 `supervisor_ready` `tui_credential_relay`、150s 主动停放、`native_turn_expired()`、`observe()` 本地拒调、空输出宽限重试、Shadow Fork 6 场景及 `test_gemini_history_fork_reuses_forked_workspace_on_followup`。
+- `agy-candidates/tui-1.5.20/services/orchestrator/test_tui_supervisor_reap_race.py` 与 `test_tui_supervisor_prompt_pin.py`：覆盖 `_reap` 换代竞态无锁关闭，以及裸 `empty` → 次轮取消 → 第三轮续接成功 → 真变更仍 409 全链路。
+
+## Scenario: CC V2 账号运行时正文上限、断流防重边界与 `native_cc` 缓存断点保护（v1.60.0–v1.60.18）
+
+### 1. Scope / Trigger
+
+- Trigger：CC 2.1.293 大上下文/带图请求超过旧 10 MiB 限制或 `/transport/offer` 二次编码膨胀导致 502/503；拒答流内 502 与 120s 断流 409 死锁；`native_cc` 剥离内层 CLI 自动 `system` 缓存断点导致持续冷写；`tui_v2` 子代理提醒漂移。
+- 实现依据：`images/account/{tui_messages.py,tui_direct.py,tui_session.py,tui_source.py,tui_cold_history.py,tui-mod/hooks/opening-usage.cjs}`。
+
+### 2. Signatures
+
+- `tui_messages.py` 常量：`INGRESS_BODY_LIMIT = 100 * 1024 * 1024`、`OUTBOUND_BODY_LIMIT = 128 * 1024 * 1024`（网关 `request_body_codec.rs::INGRESS_BODY_LIMIT` 与 `tui_sender.rs::OUTBOUND_BODY_LIMIT` 保持同口径）。
+- `tui_direct.py`：`tool_progress(step)`、私有策略证据键 `_tui_policy_evidence`。
+- `tui_cold_history.py`：`append_subagent_reminder(messages, reminder)`、缓存断点预算投影。
+
+### 3. Contracts
+
+- **正文上限与 `/transport/offer` 防膨胀**：CC V2 入站 Messages 正文上限统一为 `100 MiB`（`INGRESS_BODY_LIMIT`），CLI 组装后含原生系统词与工具元数据的出站/控制信封上限统一为 `128 MiB`（`OUTBOUND_BODY_LIMIT`）。`opening-usage.cjs` 与 `tui_session.py` 对 `/transport/offer` 避免大上下文二次编码膨胀超限。
+- **拒答流、断流边界与 `actor_dead_or_claimed` 拆码**：`tui_direct.py` 放行完整 `refusal` 结束原因并为残缺/空 `refusal` 保留 `_tui_policy_evidence`，`tui_source.py` 在 200 SSE 后续错误经网关投影清洗。`opening-usage.cjs` 落盘 `blocked` 并记录半帧/超时断流边界；`tui_session.py` 复用 `tool_progress()` 识别确认超时/5xx/半帧断流为可重试，同时保留已交付工具防重放边界。拆分原混码 `actor_dead_or_claimed`：无已发送认领的死进程经检查点防重核验后报 `ACTOR_MISSING`，存活无认领且 `expected` 为空报 `RECEIPT_MISMATCH`，真并发在途保留 409。
+- **`native_cc` 系统断点保留与 `tui_v2` 提醒锚定**：`tui_cold_history.py` 在 4 断点预算内优先保留内层 CLI 的 `system` 自动缓存断点，避免长会话反复冷写；`append_subagent_reminder` 将 `tui_v2` 子代理提醒锚定到首条真实用户消息（而非末条），防止多轮续接时前缀漂移。
+
+### 4. Validation & Error Matrix
+
+| 条件 | 结果 |
+| --- | --- |
+| 入站正文 `<= 100 MiB` 且 CLI 出站信封 `<= 128 MiB` | 正常直发与 `/transport/offer` 交付 |
+| 超过 `INGRESS_BODY_LIMIT` / `OUTBOUND_BODY_LIMIT` | 在入口/发送器边界按明确体积错误拒绝 |
+| 死进程且检查点确认未交付工具 | 返回 `ACTOR_MISSING` 交由网关冷恢复，不再锁死 409 |
+| 进程存活且无认领、`expected` 为空 | 返回 `RECEIPT_MISMATCH`，打破 409 自锁 |
+| 完整 `refusal` 或残缺策略拒答 | 保留 `_tui_policy_evidence` 供网关落盘会话封禁后返回清洗错误帧 |
+
+### 5. Scenarios and Examples
+
+- 正常：包含多张截图与长工具历史的 18 MiB CC V2 请求穿过网关、sender HTTP 入口与 `opening-usage.cjs` `/transport/offer` 顺利直发。
+- 边界：`native_cc` 请求在调用方已有 3 个缓存断点时仍保留内层 CLI `system` 断点（合计 ≤ 4），次轮 `cache_read_tokens` 稳定命中。
+- 错误用法：仅放宽网关入口上限至 100 MiB 而忘记同步放宽 `tui_source.py`/`tui_direct.py`/`tui_sender.rs` 出站上限（128 MiB），导致 CLI 拼装原生提示词后在 sender 返回 502。正确处理：网关入站、CLI `/transport/offer`、sender 出站三处上限成对维护。
+
+### 6. Tests Required
+
+- `images/account/test_tui_opening.py`、`test_tui_direct.py`、`test_tui_source.py`、`test_tui_session.py`、`test_tui_recovery_attempts.py`：验证 100/128 MiB 上限、大上下文 `/transport/offer`、拒答流证据、断流防重边界及 `ACTOR_MISSING`/`RECEIPT_MISMATCH`/真 409 三态拆分。
+- `images/account/test_tui_cold_history.py`：验证 `native_cc` 预算内保留 `system` 缓存断点与 `tui_v2` 首条用户消息锚定子代理提醒。

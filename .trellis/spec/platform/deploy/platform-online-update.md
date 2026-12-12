@@ -1019,3 +1019,46 @@ V2 工具结果由原账号在有效期内按原工具组接收。修改滚动�
 - `test_system_updater`、`test_system_host`、`test_cluster_image_cleanup` 覆盖旧记录、停止容器、替代准备、迟到写入和存储锁竞争。`test_system_upgrade` 与 `test_storage_backup` 覆盖固定包隔离导入及恢复后重建锁。`verify_system_update.py --retention-only` 验证实际 Docker 对象和保留集合。
 - 回归需断言已收口候选零远程调用、停止容器零流式导出、宿主无候选零存储锁、迟到写入及持续缺席的不同结果，以及 SSH 网络超时后排他保留锁可获准。
 - 宿主与 SSH 分别覆盖第三方 `dead` 容器的引用保留、无关容器不阻塞删除、受管控制端 404 后消失或仍在列表中的分支。
+
+## Scenario: containerd 镜像摘要标签兼容、节点安装回退退避与静态重授权放行（v1.60.1–v1.60.20）
+
+### 1. Scope / Trigger
+
+- Trigger：开启 `io.containerd.snapshotter.v1` 的 Docker 宿主/远端节点按 `@sha256:` 拉取并打 tag 后回收旧镜像；远端节点 SSH 推包遇单流黑洞/containerd ingest 锁阻塞、`restoring` 幂等重入或存在静态待重授权账号阻塞更新与节点同步。
+- 实现依据：`services/orchestrator/{system_update_image_records.py,cluster_image_cleanup.py,cluster_deployment.py,cluster_service.py,cluster_synchronization.py,cluster_restart.py,credential_ownership.py,system_updates.py}`。
+
+### 2. Signatures
+
+- `system_update_image_records.pinned_reference(entry: dict) -> str`、`image_aliases(image: dict, entry: dict) -> list[str] | None`。
+- `cluster_image_cleanup._owned_references(actual: dict, image: _Image, proof: dict | None) -> list[str] | None`。
+- `cluster_deployment._pending_image_acquisition(base: Path, scope: dict, image: dict) -> tuple[str, bool] | None`、`track_node_image_writes(node, row: dict)`、`NodeDeployment._pull_on_node(remote, reference, pinned, original, ...)`。
+- `cluster_service.ClusterService._install_node(...)`；`credential_ownership.{is_static_gateway_reconcile, ownership_blocks_maintenance, remote_matches_static_gateway_reconcile}`。
+
+### 3. Contracts
+
+- **containerd `RepoTags` 兼容与回收**：containerd image store 下按 `repo@sha256:...` 拉取后打 tag 时，Docker `inspect` 会把同一受信摘要引用同时写入 `RepoTags` 与 `RepoDigests`。`image_aliases()` 允许 `RepoTags` 包含 `entry['reference']` 与 `pinned_reference(entry)`；`_owned_references()` 在无 `proof` 路径允许 `RepoTags` 含单一匹配 `repo@sha256:...` 摘要引用。两端均按 **tag 优先、去重后逐项回收**，继续严格拦截外来 tag 或冲突摘要。固定宿主运行 `/opt/vibebench-v3-us/updates/source/` 独立副本，修改 `system_update_image_records.py` 后须执行同协议源码刷新并重启 updater 服务方可生效。
+- **节点推包回退与待定凭证复用**：SSH `_load_image` 保持主路径；遇传输异常或导入错误且存在受信 `pinned` 摘要时，记录脱敏 warning、关闭导出流、按事前 `pid` 失效 docker 隧道并重建 `DockerClient`，安全回退 `_pull_on_node`（`anonymous=True` + OCI 摘要 + `RepoDigests`/`RootFS`/`Labels`/tag 归属全检）；无 `pinned` 离线镜像保持原报错。`track_node_image_writes` 经 `_pending_image_acquisition` 复用同 scope/目标且 `image_id is None`、未被 `image-candidate-cleanup.json` 标记 `removed`/`absent` 的 pending 目录（保留首次 `existed=False`），防止重试堆积 `image-acquisitions` 目录。
+- **节点安装退避与 `restoring` 幂等**：`_install_node` 按内存键 `(node_id, revision, target_release)` 维护连续失败退避 `60s → 120s → 240s → 300s`（不污染 `preparation_json`，成功/人工显式重试/节点移除/关闭时清零）；失败时于 `recover_original` 前弹出缓存 `docker_clients[node_id]` 并按 `pid` 失效 docker 隧道，输出脱敏结构化 warning。`cluster_synchronization.py` 与 `cluster_restart.py` 保证 `restoring` 阶段重试幂等不死循环，且系统更新排空期间放行取消端点。
+- **静态等待重授权账号非阻塞**：当网关账号处于 `phase='reconcile'` 静态等待重授权（`is_static_gateway_reconcile` 且 `remote_matches_static_gateway_reconcile` 核实匹配）时，`system_updates.py` 与 `cluster_synchronization.py` 放行其系统更新与节点同步流程（保持停止/不误启），不再因网关拒绝普通维护租约（503）永久卡死整机升级或节点同步。
+
+### 4. Validation & Error Matrix
+
+| 条件 | 结果 |
+| --- | --- |
+| `RepoTags` 仅含受管 tag 与同一受信 `repo@sha256:...` | 去重后按 tag 优先逐项回收，0 残留 |
+| `RepoTags` 含外来 tag 或与受管 `RepoDigests` 冲突的摘要 | 拒绝删除，保留对象并记录保留计数 |
+| SSH `_load_image` 失败且具备受信 `pinned` 摘要 | 按事前 PID 失效隧道并重建客户端，回退 `_pull_on_node` 全检安装 |
+| SSH `_load_image` 失败且无 `pinned` 摘要 | 不回退，按原错误记录脱敏日志并进入指数退避 |
+| 账号处于静态 `reconcile` 待重授权（核对匹配） | 放行系统更新与节点同步并保持停止态；非静态或远端不匹配仍 fail-closed 拦截 |
+
+### 5. Scenarios and Examples
+
+- 正常：在开启 containerd snapshotter 的 Docker 29.x 宿主机与远端节点上，旧版 `v3-ci-*` 镜像 `RepoTags` 为 `["repo:tag", "repo@sha256:<digest>"]`，两端均识别为合法受管别名并自动清除（`retained_count=0`）。
+- 边界：US→main 推包遇单流黑洞阻塞 30s 后触发 `_pull_on_node` 按摘要直拉完成准备，且重试期间复用同一 pending 目录不产生孤儿目录堆积。
+- 错误用法：只升级控制容器镜像却未同步刷新宿主机 `/opt/vibebench-v3-us/updates/source/orchestrator/system_update_image_records.py`，导致宿主机 updater 仍沿用旧版 `image_aliases()` 持续保留所有旧镜像。正确处理：按同协议源码刷新步骤更新宿主源码并重启 `vibebench-updater` 服务。
+
+### 6. Tests Required
+
+- `deploy/flower2api/test_system_host.py::test_containerd_pinned_repotag_is_cleaned_and_foreign_digest_retained`：验证宿主 containerd 同摘要 `RepoTags` 成功回收且外来摘要/tag 严格保留。
+- `services/orchestrator/test_cluster_image_cleanup.py::{test_containerd_pinned_repotag_removed_and_conflicting_digest_retained, test_containerd_pinned_repotag_candidate_is_reclaimed_without_duplicate_delete}`：验证远端节点历史清理与候选清理无重复删且冲突摘要保留。
+- `services/orchestrator/test_cluster_deployment.py`、`test_cluster_node_installation.py`、`test_cluster_restart.py`、`test_cluster_synchronization.py`、`test_system_updates.py`：覆盖 `_pull_on_node` 降级、pending 目录复用、退避递增清零、`restoring` 幂等、排空取消放行及静态 `reconcile` 账号更新放行。

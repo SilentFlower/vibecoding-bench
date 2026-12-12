@@ -821,3 +821,40 @@ bun scripts/benchmark-runtime.ts --binary /绝对路径/新产物 --reference /r
 - 隔离验收：同源存活时串行3/并发4副本，独立会话和两模型、每笔一次模拟POST、流式工具回复及业务取消，最终TLS与独立接收端匹配；种子退出后恢复、撤销模板时在途完成、控制器强退/重启、污染/过期模板与完整submit回退；至少20轮完整准备配对，p50降低至少50%。
 - 相同负载对比旧恢复与共享恢复：记录四个恢复副本加种子的实际exe/VMA身份、映像分配量、cgroup current/peak/anon/file/shmem；共享组仅一个映像inode。最终映像FD及VMA引用归零，并与原有非映像shmem基线区分，不能要求整个cgroup的shmem必为零。
 - 目标ABI实际构建并核验包文件SHA；运行环境失败的受限exec回退；编排预算、部署开关/角色权限与受影响回归通过。生产启用沿独立上线授权验收。
+
+## Scenario: native293 子代理提醒锚定首条真实用户消息并置于缓存选点之前（v1.60.3）
+
+### 1. Scope / Trigger
+
+- Trigger：修改 `services/runtime/src/runtime/293/job.ts` 中 `applySubagentPrompt()` 或 `runNativeJob()` 的子代理提醒注入与缓存断点/TTL 改写执行顺序。
+- 倒序注入到末条用户消息会在后续新轮次移动提醒位置导致历史前缀缓存断裂；在 `applyCachePolicy` 之后注入则会把提醒落到缓存断点之后变成未缓存输入。
+
+### 2. Signatures
+
+- `applySubagentPrompt(body: JsonObject, prompt: AccountSubagentPrompt): JsonObject`
+- `runNativeJob(prepared: PreparedInput, bindings: NativeBindings)`（`services/runtime/src/runtime/293/job.ts`）
+
+### 3. Contracts
+
+- **正序锚定首条真实用户消息**：`applySubagentPrompt` 按正序（`index = 0..messages.length - 1`）定位首条 `role === 'user'` 且包含真实用户输入（非空真实文本 `userPromptText(block.text)`、`image` 或 `document`；排除纯 `tool_result`）的消息，在其内容末尾追加 `<system-reminder>\n{prompt.text}\n</system-reminder>`；若该消息已含完全相同的提醒块则幂等跳过。
+- **`preserve` 模式断点顺延**：若目标首条用户消息的末块已由客户端附带 `cache_control: { type: 'ephemeral', ... }`，须将 `cache_control` 从原末块平顺迁移到新追加的提醒块上，确保提醒本身纳入该缓存前缀且不额外消耗断点预算。
+- **管线执行顺序**：在 `runNativeJob` 中，当 `subagentPrompt && prepared.context.requestClass === 'main' && prepared.context.agentKind === 'main'` 时，`applySubagentPrompt` 必须在 `applyCachePolicy(...)` 与 `rewriteCacheTtl(...)` **之前**执行。
+
+### 4. Validation & Error Matrix
+
+| 条件 | 行为 |
+| --- | --- |
+| 多轮主对话开启子代理提醒 | 提醒恒定锚定在首条真实用户消息，跨轮位置不变，前缀缓存保持命中 |
+| 首条用户消息末块已带 `ephemeral` 缓存断点（`preserve` 模式） | 断点顺延至追加的提醒块，原块去掉重复断点，不突破 4 断点预算 |
+| 消息列表中仅有工具回执无真实用户输入 | 跳过注入，原样返回 `body` |
+| 非主代理请求（`requestClass !== 'main'` 或 `agentKind !== 'main'`） | 不注入子代理提醒 |
+
+### 5. Scenarios and Examples
+
+- 正常：第 1 轮在 `messages[0]` 末尾追加提醒块；第 2 轮新增 `messages[2]` 后，提醒仍位于 `messages[0]`，第 2 轮精确命中第 1 轮前缀缓存。
+- 边界：`messages[0]` 末块自带 `cache_control: { type: 'ephemeral', ttl: '1h' }`，注入后原末块转为普通文本块、提醒块承接原 `cache_control`。
+- 错误用法：倒序查找末条用户消息注入，或在 `applyCachePolicy` / `rewriteCacheTtl` 之后再调用 `applySubagentPrompt`。正确处理：正序定位首条真实用户消息，并严格在缓存选点与 TTL 改写之前完成注入。
+
+### 6. Tests Required
+
+- `services/runtime/tests/unit/message-projection.test.ts` 与 `services/runtime/tests/native/native.test.ts`：覆盖正序锚定首条真实用户消息、跳过纯工具回执、`preserve` 断点顺延到提醒块、幂等去重以及先注入提醒后执行缓存选点与 TTL 改写的完整顺序断言。

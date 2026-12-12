@@ -2667,3 +2667,90 @@ transport.submit(prepared, body, ttfb_timeout).await
 - 真实转发的建议在原账号及主体下通过独立执行键投递，沿用公开会话的账号池映射。账号发送器与会话源须确认独立建议能力。旧组件在投递前返回 503。现有本地拦截返回空建议且不产生模型用量。
 - 建议开关启用且入口核对成功时本地返回空建议。真实转发的回复和用量归建议请求。工具块终止建议 SSE，外部工具回执仍归原轮。调试快照保留入口及组装，最终 TLS 写出未采集。
 - `verify_tui_cold_history.py --interleaved-suggestion` 通过实际 CLI 请求核对待回执时的建议投递、本地拦截、池映射、旧发送器及模型误出工具。主会话档案和工具登记须逐字节保持。
+
+## Scenario: CC V2 拒答落盘、活轮孤儿回收、502 热接管与 `away_summary` 隔离（v1.60.0–v1.60.18）
+
+### 1. Scope / Trigger
+
+- Trigger：CC V2 拒答 SSE 漏记封禁与诊断阶段失真；繁忙账号孤儿回执无法收口或 send 502 后陷入 `204 → 503 → cancel` 自锁；切号后子代理归属歧义与辅助轮并发冲突；`away_summary` 污染主会话或破坏前缀缓存。
+- 实现依据：`services/gateway/src/service/{session_policy_block.rs,tui_sender_response.rs,diagnostics.rs,tui_native_drain.rs,tui_receipt_recovery.rs,tui_sender.rs,runtime_transport.rs,gateway.rs,gemini.rs}`、`services/gateway/src/store/settings_store.rs`、`services/gateway/src/handler/router.rs`。
+
+### 2. Signatures
+
+- `session_policy_block::PolicyRecorder`；`tui_native_drain::{LIVE_TURNS, LiveTurn, is_turn_live(id: &str) -> bool, confirm_recovery(...)}`。
+- `gateway.rs` / `gemini.rs`：`is_tui_away_summary(...)`、`MessagesAuxiliary::AwaySummary`、`WarmupInterceptType::AwaySummary`。
+- 设置键（热生效）：`intercept_warmup_away_summary_enabled: bool`（默认 `false`）。
+- 正文上限常量：`request_body_codec::INGRESS_BODY_LIMIT = 100 * 1024 * 1024`、`tui_sender::OUTBOUND_BODY_LIMIT = 128 * 1024 * 1024`。
+
+### 3. Contracts
+
+- **拒答流先封禁后回帧与诊断阶段**：`tui_sender_response.rs` 在 200 SSE `ErrorEvent` 路径先经 `PolicyRecorder` 持久化会话策略封禁，再返回网关投影清洗后的错误帧；`diagnostics.rs` 将 HTTP 200 SSE 会话策略拒绝的诊断阶段统一归类为 `upstream_body`。
+- **进程内活轮追踪与按会话孤儿回收**：`tui_native_drain.rs` 维护进程内引用计数 `LIVE_TURNS` / `LiveTurn`（在 DB 提交/CAS 前登记、drop 时递减）；`tui_receipt_recovery.rs` 逐会话探测改用 `is_turn_live(&row.id)` 与 `tui_config` 锁，避免繁忙账号上已无活轮的孤儿回执长期阻塞。`tui_sender.rs` 按 `(principal_id, session_id)` 判定 `receipt_idle`，`runtime_transport.rs` 解除非 V2 `active` 计数对 `receipt_idle` 的阻断。
+- **send 502 热接管、409 解锁与故障分类**：send 阶段遇节点隧道 502 导致旧网关轮已退场（`!is_turn_live(&row.id)` 且 `row.version != UNDELIVERED`），而同绑定远端活体进程仍等待原工具组（`kind=continuation`）时，`confirm_recovery` 允许经既有 SQLite 原子 CAS 接管热续轮，保留热会话缓存并消除 503 自锁；`receipt_mismatch` 场景解除 409 自锁；绑定读取超时/传输故障归类为 `ReadinessUnverified` 而非 `BindingUnverified`。
+- **切号子代理消歧与辅助轮重试**：多账号存在开放轮时，`tui_native_drain.rs` 以未过期的 `gateway_session_bindings` 联表当前开放 V2 轮次消歧，避免被 `LIMIT 2` 截断。可重选且非固定归属的辅助轮遇 `SchedulingConflict` 允许在原期限内最多重试 4 次并跟随已提交会话绑定。
+- **`away_summary` 对称隔离与开关**：CC 与 AGY 网关对称识别 `is_tui_away_summary`（精确全文模板），归类为 `MessagesAuxiliary::AwaySummary`：解绑主会话、跳过工具续轮及进度/子代理提示；当 `intercept_warmup_away_summary_enabled=true` 时经 `WarmupInterceptType::AwaySummary` 在准入前本地拦截返回，默认 `false` 透传（CC V2 透传复用 `SUGGESTION_SESSION_PREFIX` 保持滚动升级兼容且开关独立）。
+
+### 4. Validation & Error Matrix
+
+| 条件 | 结果 |
+| --- | --- |
+| 200 SSE 流内出现策略拒答错误帧 | 先落盘会话封禁再发清洗错误帧，诊断阶段记 `upstream_body` |
+| send 502 后 `!is_turn_live`、`version != UNDELIVERED` 且远端活进程等原工具组 | 首个重试经 `confirm_recovery` 原子 CAS 接管热续轮；并发败者拒绝 |
+| 绑定读取超时或传输故障 | 归类 `ReadinessUnverified`（503），不误判 `BindingUnverified` |
+| `intercept_warmup_away_summary_enabled=true` 且命中 `is_tui_away_summary` | 本地拦截返回，不占上游配额、不触碰主会话 |
+| `intercept_warmup_away_summary_enabled=false` 且命中 `is_tui_away_summary` | 解绑主会话独立透传（AGY V2 可进只读 Shadow Fork） |
+
+### 5. Scenarios and Examples
+
+- 正常：远端隧道瞬断 502 导致旧网关请求句柄退出但远端 CLI 仍在等待原工具回执，客户端重试同一回执后 `confirm_recovery` 原子接管并直接命中热会话缓存。
+- 边界：同账号同时存在主对话与另一会话的已失踪孤儿回执，`is_turn_live` 仅保护真实在途轮次，孤儿回执按会话粒度迅速回收。
+- 错误用法：仅靠账号全局 `active_count == 0` 判断是否允许回收回执，或把 `away_summary` 留在主会话工具续轮路径中。正确处理：按 `(principal_id, session_id)` 与进程内 `LIVE_TURNS` 判定可回收性，且将 `away_summary` 彻底解绑出主会话工具链。
+
+### 6. Tests Required
+
+- `services/gateway/src/service/tui_native_drain.rs`（含 `confirm_recovery_reclaims_dropped_turn_on_live_continuation_and_blocks_concurrent_loser`）、`tui_receipt_recovery.rs`、`gateway_rate_limit_tests.rs`、`session_policy_block.rs`、`runtime_transport.rs`、`diagnostics.rs`：覆盖 `LIVE_TURNS` 生命周期、CAS 热接管与并发互斥、拒答落盘与 `upstream_body`、`ReadinessUnverified`、子代理消歧、辅助轮 4 次重试及 `away_summary` 开关正反路径。
+
+## Scenario: AGY V2 续轮防死锁、显式会话头、Gemini 历史工具分叉与账号封禁/按需刷新（v1.60.2–v1.60.21）
+
+### 1. Scope / Trigger
+
+- Trigger：AGY 重启/排空取消/零输出 401/403/过期受管刷新快照导致的 409/503 死锁；显式会话头未识别引发跨轮冷重建；曾调用过工具的 Gemini 会话普通续问热失配永久 409；AGY 额度轮询过频、Google 资格提示/403 服务条款封禁展示及暂停接单时粘性会话卡死。
+- 实现依据：`services/gateway/src/service/{gemini.rs,gemini/receipts.rs,gemini/messages.rs,agent_summary.rs,request_session.rs,diagnostics/agy.rs,gateway.rs,usage_poller.rs,agy_account.rs,account.rs}`、`services/gateway/src/model/account.rs`、`services/gateway/src/store/{account_store.rs,usage_store.rs}`。
+
+### 2. Signatures
+
+- `request_session.rs`：`CONVERSATION_HEADERS = ["x-conversation-id", "x-astrbot-conversation-id"]`。
+- `gemini.rs`：`fn has_trailing_tool_result(body: &Value) -> bool`、`TUI_PARKED_SCOPE`；`gateway.rs`：`/v1/messages/count_tokens` 兼容 Gemini 本地估算。
+- `agy_account.rs` 常量与入口：`AGY_ELIGIBILITY_ERROR_CODE = "eligibility_check_failed"`、`AGY_VALIDATION_URL_PREFIX = "https://accounts.google.com/"`、`AGY_ELIGIBILITY_ERROR_MESSAGE`、`AGY_INELIGIBLE_ERROR_MESSAGE`、`AGY_TOS_DISABLED_ERROR_MESSAGE`、`record_agy_eligibility_if_current_generation(...)`、`clear_agy_eligibility_if_present(id: i64)`、`AgyRefreshReason::ActiveUsageStale`。
+
+### 3. Contracts
+
+- **显式会话头优先级**：`agy_messages` 按 `metadata.user_id > x-claude-code-session-id > x-session-id > x-conversation-id > x-astrbot-conversation-id` 提取原始会话键；`gemini` 按 `x-session-id > x-conversation-id > x-astrbot-conversation-id` 提取（忽略 `x-claude-code-session-id`），同名重复头降级顺延至下一优先级，消除 AstrBot 等客户端无缓存冷重建。
+- **AGY V2 续轮防死锁与 150s 主动停放对接**：重启后未确认送达的 `orphaned` 回执与升级排空取消送达前热续轮不得写死 `failed` 锁死 409；零输出 401/403 与未消费热失配支持自愈；`drive()` 识别监督器 150s 主动停放（带认证 `history_closed`）后原子将工具轮切换为 `History` 并持久化 `source_parked`（`TUI_PARKED_SCOPE` + `ready` + `source_closed=1`），并在 `ContinuationClaim::finish()` 兜底 150s 临界竞态；原快照过期触发 `invalid_access_snapshot` 发送前拒绝时，独立历史分叉路径切取新鲜 `credential_relay` 自愈。
+- **Gemini 历史工具调用会话 `history_fork` 解锁**：`gemini_text_history` 与 `Messages` 缺失会话冷恢复条件统一由全历史 `!has_tool_result(&body)` 修正为 `!has_trailing_tool_result(&body)`（仅检查最后一个 `role=="model"` 之后是否仍存在尾轮 `functionResponse`，无模型轮时检查全数组）。凡此前历史含已闭环工具调用、当前轮为普通文本续问的 Gemini 会话，遇发送前 `agy_tui_history_mismatch` 等热失配可安全走 `tui_history_fork` 自愈，同时继续严格拦截尾轮未配对工具结果与进度后冲突。
+- **诊断白名单扩展与 `count_tokens`**：`diagnostics/agy.rs` 贯通 9 项受控诊断子码（`native_tool_wait_expired`、`native_tool_rejected_locally`、`unverified_user_media`、`unverified_duplicate_planner`、`unverified_planner_source`、`unverified_planner_model`、`unverified_internal_tool`、`unverified_empty_output`、`unverified_planner_shape`）及 `pre_write_stage`、`shadow_fork`（`exact`/`tail`）、`shadow_clone_ms`、`shadow_fork_fallback` 投影，未知值一律过滤丢弃。`gateway.rs` 对 Gemini 协议兼容本地 `count_tokens` 估算；`agent_summary.rs` 统一 workload/cron 作用域与多行摘要规范化。
+- **AGY 账号按需低频刷新、资格链接持久化、403 服务条款封禁与粘性切号**：
+  - `usage_poller.rs` 取消空闲账号 20m 无条件轮询，改为仅在存在真实推理用量（`usage_records.started_at > last_observed`）且达 `60–75` 分钟确定性抖动窗口后触发 `ActiveUsageStale`；跳过非就绪凭据归属账号；额度刷新触发 OAuth 续期前置窗口放宽至 `300s`；将 `<= 1970-01-01T00:00:00Z` 哨兵重置时间归一化为 `None`。
+  - 仅在账号当前凭据代次未变时，将资格/条款停用提示（`eligibility_error`、`eligibility_checked_at_ms` 及仅放行 `https://accounts.google.com/` 的可选 `validation_url`）持久化到 `usage_data.platform_quota`（保留既有历史额度读数）；人工重新启用账号时经 `clear_agy_eligibility_if_present` 清理。
+  - 上游返回 HTTP 403 Google 服务条款封禁时自动停用账号并持久化 `AGY_TOS_DISABLED_ERROR_MESSAGE`；当粘性会话绑定账号暂停接单（`!api_accepting` / `!work_enabled`）或已停用时，新轮自动释放绑定并切往其他健康可用账号，不再卡死在已暂停账号上。
+
+### 4. Validation & Error Matrix
+
+| 条件 | 结果 |
+| --- | --- |
+| Gemini 会话历史含已闭环工具调用、尾轮为纯文本续问且遇发送前 `agy_tui_history_mismatch` | 允许触发 `tui_history_fork=true` 独立历史分叉自愈返回 200 |
+| Gemini 会话最后一个 `model` 轮后存在尾轮 `functionResponse` 或已出现提交进度 | `has_trailing_tool_result=true`，继续严格按工具回执规则拦截 409 |
+| AGY 上游返回 403 服务条款 violation | 按当前凭据代次自动停用账号并持久化 `eligibility_error` 到 `platform_quota` |
+| 粘性绑定 AGY 账号关闭 `api_accepting` 或被停用 | 下一轮自动切往同平台其他可用账号 |
+| AGY 账号处于空闲（无新 `usage_records`）或凭据归属非就绪 | `usage_poller` 跳过刷新，零多余容器探测 |
+
+### 5. Scenarios and Examples
+
+- 正常：AstrBot 携带 `x-astrbot-conversation-id` 进行多轮带工具调用的 Gemini 对话，经客户端上下文裁剪后发起普通追问，网关因 `has_trailing_tool_result(&body)==false` 自动以 `tui_history_fork=true` 自愈，并在监督器侧通过 `_history_workspace` 复用分叉工作区热缓存。
+- 边界：已绑定的 AGY 账号 `#28` 因 403 服务条款被自动停用或人工关闭「接收请求」开关，长会话下一轮自动切至健康账号 `#27` 继续服务。
+- 错误用法：用扫描全数组的 `has_tool_result(&body)` 决定 Gemini 纯文本分叉资格，导致只要历史中出现过一次 `functionResponse`，该会话后续一旦触发热失配便永久 409 死锁。正确处理：使用仅检查最后一个 `model` 轮之后的 `has_trailing_tool_result(&body)`。
+
+### 6. Tests Required
+
+- `services/gateway/src/service/gemini.rs`：`has_trailing_tool_result_only_inspects_turns_after_last_model`、`tui_gemini_historical_tool_followup_recovers_via_history_fork`、`agy_sticky_session_fails_over_when_bound_account_pauses_work` 及 `1b0b28b24`/`4c8305468`/`959aea1ef`/`3de3ff547`/`6e15386df` 全部续轮防死锁单测。
+- `services/gateway/src/service/{request_session.rs,diagnostics/agy.rs,agy_account.rs,usage_poller.rs,gateway.rs}`：覆盖显式会话头优先级与重复头降级、9 项子码与 `shadow_fork` 白名单投影、验证链接白名单与 403 TOS 封禁持久化/重启用清理、`ActiveUsageStale` 抖动窗口及非就绪账号跳过、Gemini `count_tokens` 估算。

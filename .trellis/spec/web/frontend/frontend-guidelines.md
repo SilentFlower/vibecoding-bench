@@ -260,3 +260,44 @@ const isValidLimit = computed(() => {
 - 原 `verify_environment_ui.py` 继续覆盖内核、时段、焦点、乱序和物理实测；所有浏览器模型调用为零。
 - `verify_management_polish.py` 使用实际构建产物，覆盖 HTTPS、HTTP、权限拒绝和全部失败的列表/弹窗复制；独立安全页回读实际剪贴板，核对完整 ID 或失败时原值，断言临时节点清理及焦点恢复。品牌验收覆盖三个入口、24/40px 和深浅背景。
 - `verify_system_update_browser.py` 核对 1280×900、390×900、390×300 的弹窗中心及按钮滚动可达性，取消/Esc/遮罩零安装写入，初开及取消重开默认一分钟、直接提交60秒、显式30分钟提交1800秒；恢复请求继续使用原操作 ID。
+
+## Scenario: AGY 额度与封禁/资格卡片、节点 SSH 代理弹窗、`away_summary` 开关与 Reka 弹窗复制（v1.60.5–v1.60.19）
+
+### 1. Scope / Trigger
+
+- Trigger：修改 AGY 账号卡片的额度刷新/跨日时间/资格验证与 403 服务条款封禁提示、Settings 的 `away_summary` 拦截开关、Nodes/Proxies 的节点 SSH 代理线路弹窗，或任意 Reka Dialog 内的剪贴板复制按钮。
+- 实现依据：`apps/web/src/components/{Accounts.vue,AgyAccountUsage.vue,AgyQuotaRow.vue,Settings.vue,Nodes.vue,Proxies.vue,runtime/NodeProxyDialog.vue}`、`apps/web/src/{api.ts,lib/settingsSchema.ts,components/runtime/nodeApi.ts,accounts.css,nodes.css}`。
+
+### 2. Signatures
+
+- `Accounts.vue::copyText(text: string, event?: Event)`；`settingsSchema.ts` 布尔字段 `intercept_warmup_away_summary_enabled`。
+- `nodeApi.ts`：`NodeProxySummary`、`NodeProxySelectionSnapshot`、`hostKeys(host, port, signal, proxy?)`、`proxySelection(id, signal)`、`saveProxySelection(id, { selection_revision, proxy_id, proxy_revision? }, signal)`。
+- `AgyAccountUsage.vue` / `AgyQuotaRow.vue` 读取 `usage_data.platform_quota` 中的 `eligibility_error`、`validation_url`、`eligibility_checked_at_ms` 及各桶 `reset_at`。
+
+### 3. Contracts
+
+- **Reka 焦点陷阱内复制**：`copyText` 必须接收触发事件 `$event`；在非 HTTPS 或 Clipboard API 不可用降级为临时 `<textarea>` + `execCommand('copy')` 时，须将临时节点挂载到 `trigger?.closest('[role="dialog"]') ?? document.body` 所在焦点域并显式 `focus()`/`select()`，复制完毕移除临时节点并恢复原焦点与选区，避免被 Reka Dialog 焦点陷阱抢走焦点导致复制空串。
+- **AGY 额度读数、资格提示与 403 封禁展示**：跨日读数头部与局部回退提示须带 `MM/DD HH:mm` 日期；`reset_at <= 1970-01-01T00:00:00Z` 哨兵值按无重置时间处理；有效 `reset_at <= now` 的已过期窗口显示「已重置 · 待刷新」并将进度条归零（禁止继续挂出 100% 红色过期进度条）。当 `platform_quota.eligibility_error` 存在时在账号卡片持久展示（服务条款 403 封禁走危险态横幅），仅当 `validation_url` 为已通过后端校验的 `https://accounts.google.com/` 链接时渲染外链按钮。
+- **节点 SSH 代理线路**：`NodeProxyDialog.vue` 仅在选择目录代理时随 `hostKeys` 与 `saveProxySelection` 传 `proxy_id` 与 `proxy_revision`；直连模式传 `proxy_id: null` 且**省略** `proxy_revision`，防止触发服务端代理版本校验报错。
+- **`away_summary` 开关**：`Settings.vue` 与 `settingsSchema.ts` 对称暴露 `intercept_warmup_away_summary_enabled`（默认关闭），保存后热生效。
+
+### 4. Validation & Error Matrix
+
+| 条件 | 展示/接口行为 |
+| --- | --- |
+| HTTP 非安全上下文点击 OAuth 弹窗「复制链接」 | 临时 `textarea` 挂入 `[role="dialog"]` 内成功复制完整链接并恢复焦点 |
+| `reset_at <= 1970-01-01T00:00:00Z` | 忽略哨兵值，不显示「已重置 · 待刷新」 |
+| 有效 `reset_at <= now` | 显示「已重置 · 待刷新」，进度条归 `0%` |
+| `platform_quota.eligibility_error` 为服务条款封禁 / 资格验证 | 卡片持久展示危险/告警提示；有白名单 `validation_url` 时提供跳转链接 |
+| 节点切换为直连模式 | `PUT /nodes/{id}/proxy-selection` 发送 `proxy_id: null` 且不带 `proxy_revision` |
+
+### 5. Scenarios and Examples
+
+- 正常：AGY 账号因 403 服务条款被网关自动停用后，Accounts 列表卡片持续展示危险提示条且不影响其余历史额度信息浏览；人工重新启用后提示自动消失。
+- 边界：HTTP 页面打开 AGY OAuth 弹窗，点击「复制链接」在无 `navigator.clipboard` 环境下仍成功写入剪贴板。
+- 错误用法：把降级复制 `<textarea>` 挂到 `document.body` 上，在 Reka Dialog 打开时被 focus trap 拦截导致复制失败；或把未启用桶的 `1970-01-01T00:00:00Z` 当成已过期重置时间展示。正确处理：挂入 `[role="dialog"]` 焦点域，并在前后端三层过滤 `<= 1970` 哨兵时间。
+
+### 6. Tests Required
+
+- `deploy/flower2api/verify_agy_accounts_ui.py`：Playwright 覆盖无 Clipboard API 弹窗复制、跨日时间戳、过期窗口归零、1970 哨兵过滤、资格验证提示与白名单链接、403 服务条款封禁卡片展示。
+- `npm --prefix apps/web run build`：确认 `api.ts`、`settingsSchema.ts`、`nodeApi.ts` 及所有 Vue 组件类型与生产构建通过。
