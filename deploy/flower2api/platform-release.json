@@ -1,5 +1,5 @@
 {
   "schema_version": 1,
-  "version": "v1.60.14",
-  "changes": "- 在 AGY Messages 与 Gemini 入口的显式会话解析（RequestSession）中，按最低显式优先级补充识别 x-conversation-id 与 x-astrbot-conversation-id（保持单值与合法性校验、按 token_id 及子代理头隔离、Claude 入口保持不变），避免携带对话头的客户端（如 AstrBot）退化为内容派生会话导致网关省略 client_session、每轮冷重建整段上下文并失去热 Worker 复用与缓存命中。\n- 同步在 AGY 入口诊断头策略（agy_tui_ingress_header_policy）中将 x-conversation-id 与 x-astrbot-conversation-id 标记为入口会话标识候选（context）；数据库迁移合同保持 bench v6 / gateway v27（零库迁移）。"
+  "version": "v1.60.15",
+  "changes": "- Gateway：为 POST /v1/messages/count_tokens 补齐 Antigravity（gemini-*）模型权限校验与确定性本地 token 计数，消除 AGY-only 令牌 503 与 WARN 刷屏；usage_poller 批量核验凭据归属跳过非 gateway/ready 账号，消除 reconcile 5 分钟告警刷屏；AGY 额度刷新前 OAuth 提前续期窗口由 60s 放宽至 300s 并透传白名单安全错误文案。\n- AGY 账号资格验证可见性：agy_auth / main.py / agy_account.rs / gemini.rs 按严格 https://accounts.google.com/ 白名单提取并持久化资格验证提示与验证链接至 usage_data.platform_quota（刷新成功后自动清除），前端账号列表卡片直接展示「AGY 账号需要完成 Google 资格验证」与「前往 Google 验证」外链及复制按钮。\n- Orchestrator 系统更新门禁：system_updates.py 与 cluster_synchronization.py 放行静态等待人工重授权的 gateway/reconcile（gateway_refresh_pending=True 且无活跃租约/在途流）账号，不再阻塞平台在线升级与远端节点同步，同时严守活跃交接、重授权与本地刷新拦截。\n- CC tui_v2 缓存：经 Claude 2.1.293 二进制实证，native_cc=True 在总断点数 <= 4 且 TTL 顺序兼容时不注入 DISABLE_PROMPT_CACHING=1，保留内层 CLI 的 system 自动缓存断点与 billing_cch，消除 away_summary 整段 tools+system 冷写；普通非 CC API 契约保持不变。\n- AGY 1.5.20 V2 内核（327096a7b91e...）：tui_supervisor.py 增加按作用域引用计数的 reaping_scopes 保护、_reap() 跳过 attached 作用域、全量 actor.close() 移出条件锁外并以受限并发关闭，消除凭据换代与后台回收同作用域竞态 502；同步刷新登记包校验值（341968 字节，SHA-256 edab6d21...）；数据库迁移合同保持 bench v6 / gateway v27。"
 }
