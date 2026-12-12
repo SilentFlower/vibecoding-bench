@@ -21,7 +21,7 @@
           {
             "type": "command",
             "command": "python3 -X utf8 .trellis/scripts/flower_confirmation_hook.py --platform codex",
-            "timeout": 5
+            "timeout": 15
           }
         ]
       }
@@ -82,7 +82,7 @@
           {
             "type": "command",
             "command": "python3 -X utf8 .trellis/scripts/flower_confirmation_hook.py --platform codex",
-            "timeout": 3
+            "timeout": 10
           }
         ]
       }

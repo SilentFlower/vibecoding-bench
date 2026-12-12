@@ -180,14 +180,34 @@ class Candidate:
     action: str
 
 
+def _within_git_boundary(start: Path) -> bool:
+    """判断路径是否位于某个 Git worktree/仓库之内。
+
+    Args:
+        start: 起始目录或文件路径。
+
+    Returns:
+        向上查找过程中命中 `.git` 时返回 True。
+    """
+    current = start.resolve()
+    if current.is_file():
+        current = current.parent
+    while True:
+        if (current / ".git").exists() or (current / ".git").is_symlink():
+            return True
+        if current == current.parent:
+            return False
+        current = current.parent
+
+
 def find_trellis_root(start: Path) -> Path | None:
-    """查找最近的 `.trellis/` 所在项目根目录。
+    """查找最近的 `.trellis/` 所在项目根目录，不越过 Git worktree 边界。
 
     Args:
         start: 开始查找的目录或文件路径。
 
     Returns:
-        项目根目录；找不到 `.trellis/` 时返回 None。
+        项目根目录；找不到 `.trellis/` 或命中无本地 `.trellis` 的 Git 边界时返回 None。
     """
     current = start.resolve()
     if current.is_file():
@@ -195,6 +215,9 @@ def find_trellis_root(start: Path) -> Path | None:
     while True:
         if (current / ".trellis").is_dir():
             return current
+        # `.git` 文件或目录标记当前 worktree/仓库边界；本地缺 `.trellis` 时不得穿透父仓。
+        if (current / ".git").exists() or (current / ".git").is_symlink():
+            return None
         if current == current.parent:
             return None
         current = current.parent
@@ -1121,7 +1144,10 @@ def main(argv: list[str] | None = None) -> int:
     """
     args = parse_args(sys.argv[1:] if argv is None else argv)
     query = " ".join(args.query).strip()
-    root = find_trellis_root(Path.cwd()) or find_trellis_root(Path(__file__).resolve())
+    cwd = Path.cwd()
+    root = find_trellis_root(cwd)
+    if root is None and not _within_git_boundary(cwd):
+        root = find_trellis_root(Path(__file__).resolve())
     if root is None:
         print("## Relevant Project Knowledge\n\nNo .trellis/ directory found. Continue with the normal workflow.")
         return 0

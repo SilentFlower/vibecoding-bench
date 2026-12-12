@@ -36,12 +36,15 @@ def _repo_root() -> Path | None:
     """从当前目录向上查找 Trellis 项目根。
 
     Returns:
-        Trellis 项目根；未找到时返回 None。
+        Trellis 项目根；未找到或遇到无本地 `.trellis` 的 Git 边界时返回 None。
     """
     current = Path.cwd().resolve()
     while True:
         if (current / ".trellis").is_dir():
             return current
+        # `.git` 文件或目录标记当前 worktree/仓库边界；本地缺 `.trellis` 时不得穿透父仓。
+        if (current / ".git").exists() or (current / ".git").is_symlink():
+            return None
         if current == current.parent:
             return None
         current = current.parent

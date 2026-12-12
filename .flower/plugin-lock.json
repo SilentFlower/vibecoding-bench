@@ -22,13 +22,13 @@
       },
       "dependencies": {},
       "id": "flower/skill-garden",
-      "integrity": "sha256:66e7a54971d31ee35f09174096f0545e758a4f6d20fc1420d1cd27b7b3e797ec",
+      "integrity": "sha256:4a8b7d009577ba63ae71abce1d204166f694b83d6af44430b73178f6ccf6d2fe",
       "source": {
         "id": "flower",
         "reference": "package:skill-garden:0.6",
         "type": "builtin"
       },
-      "version": "0.6.13"
+      "version": "0.6.14"
     }
   ],
   "roots": [

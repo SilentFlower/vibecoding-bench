@@ -25,13 +25,16 @@ SESSION_START_HINT = "Pre-check: deferred for current work; latest user intent m
 
 
 def _find_repo_root(start: Path | None = None) -> Path | None:
-    """从当前目录向上查找 Trellis 项目根目录。"""
+    """从当前目录向上查找 Trellis 项目根目录，不越过 Git worktree 边界。"""
     current = (start or Path.cwd()).resolve()
     if current.is_file():
         current = current.parent
     while True:
         if (current / ".trellis").is_dir():
             return current
+        # 命中无本地 `.trellis` 的 Git worktree/仓库边界时立即停止，不能回退到脚本所在父仓。
+        if (current / ".git").exists() or (current / ".git").is_symlink():
+            return None
         if current == current.parent:
             break
         current = current.parent

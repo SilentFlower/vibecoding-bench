@@ -6,6 +6,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+# 转发子进程超时必须严格小于两平台宿主 Hook 注册超时（15s / Interrupt 10s），
+# 为双次 Python 启动、锁重试与状态文件 fsync 留出裕量，避免宿主强杀丢弃输出。
+HOOK_FORWARD_TIMEOUT = 8
+
 
 def resolve_confirmation_entry(root):
     """返回项目内 Python 入口，复用当前解释器。
@@ -44,7 +48,7 @@ def main():
         command = resolve_confirmation_entry(root)
         platform = "codex" if "--platform" in sys.argv and sys.argv[-1] == "codex" else "claude"
         result = subprocess.run(command + ["hook", "--platform", platform], input=raw, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, cwd=str(root), timeout=4)
+                                stderr=subprocess.PIPE, cwd=str(root), timeout=HOOK_FORWARD_TIMEOUT)
         if result.returncode == 0:
             value = json.loads(result.stdout.decode("utf-8"))
             sys.stdout.write(json.dumps(value, ensure_ascii=True) + "\n")

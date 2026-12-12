@@ -856,7 +856,17 @@ def main():
     except (json.JSONDecodeError, ValueError):
         hook_input = {}
 
-    # Try platform-specific env vars, hook cwd, fallback to cwd
+# BEGIN skill-garden patch session-start-worktree-cwd-resolution v0.6
+    def _nearest_git_root(start: Path) -> Path | None:
+        current = start.parent if start.is_file() else start
+        while True:
+            if (current / ".git").exists() or (current / ".git").is_symlink():
+                return current
+            if current == current.parent:
+                return None
+            current = current.parent
+
+    # Try platform-specific env vars, but follow hook cwd when switched to another Git worktree
     project_dir_env_vars = [
         "CLAUDE_PROJECT_DIR",
         "QODER_PROJECT_DIR",
@@ -869,14 +879,30 @@ def main():
         "TRAE_PROJECT_DIR",
         "ZCODE_PROJECT_DIR",
     ]
-    project_dir = None
+    env_project_dir = None
     for var in project_dir_env_vars:
         val = os.environ.get(var)
         if val:
-            project_dir = Path(_normalize_windows_shell_path(val)).resolve()
+            env_project_dir = Path(_normalize_windows_shell_path(val)).resolve()
             break
-    if project_dir is None:
-        project_dir = Path(_normalize_windows_shell_path(hook_input.get("cwd", "."))).resolve()
+    raw_cwd = hook_input.get("cwd")
+    cwd_path = (
+        Path(_normalize_windows_shell_path(raw_cwd)).resolve()
+        if isinstance(raw_cwd, str) and raw_cwd
+        else None
+    )
+    cwd_git_root = _nearest_git_root(cwd_path) if cwd_path is not None else None
+    if cwd_git_root is not None and (
+        env_project_dir is None or _nearest_git_root(env_project_dir) != cwd_git_root
+    ):
+        project_dir = cwd_git_root
+    elif env_project_dir is not None:
+        project_dir = env_project_dir
+    else:
+        project_dir = cwd_path or Path(".").resolve()
+    if cwd_git_root is not None and not (project_dir / ".trellis").is_dir():
+        sys.exit(0)
+# END skill-garden patch session-start-worktree-cwd-resolution v0.6
 
     trellis_dir = project_dir / ".trellis"
     context_key = _resolve_context_key(trellis_dir, hook_input)

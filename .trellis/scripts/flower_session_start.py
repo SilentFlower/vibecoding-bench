@@ -153,6 +153,66 @@ def _load_hook(root: Path, hook: str):
     return module
 
 
+_PROJECT_DIR_ENV_VARS = (
+    "CLAUDE_PROJECT_DIR",
+    "CODEX_PROJECT_DIR",
+    "CURSOR_PROJECT_DIR",
+    "GEMINI_PROJECT_DIR",
+    "QODER_PROJECT_DIR",
+    "CODEBUDDY_PROJECT_DIR",
+    "TRAE_PROJECT_DIR",
+    "FACTORY_PROJECT_DIR",
+    "KIRO_PROJECT_DIR",
+    "COPILOT_PROJECT_DIR",
+    "ZCODE_PROJECT_DIR",
+)
+
+
+def _nearest_git_root(start: Path) -> Path | None:
+    """向上查找最近的 Git worktree 或仓库根目录。
+
+    @param start: 起始目录或文件路径。
+    @return: 最近的 Git 根目录；未处于 Git 仓库中时返回 None。
+    """
+    current = start.parent if start.is_file() else start
+    while True:
+        if (current / ".git").exists() or (current / ".git").is_symlink():
+            return current
+        if current == current.parent:
+            return None
+        current = current.parent
+
+
+def _resolve_session_root(script_root: Path, hook_input: dict) -> Path:
+    """解析本次 SessionStart 的有效项目根；切入其他 worktree 时优先跟随 cwd。
+
+    @param script_root: 当前脚本所在项目根。
+    @param hook_input: 宿主传入事件 JSON。
+    @return: 有效项目根目录。
+    """
+    raw_cwd = hook_input.get("cwd")
+    if isinstance(raw_cwd, str) and raw_cwd:
+        cwd_git_root = _nearest_git_root(Path(raw_cwd).resolve())
+        if cwd_git_root is not None and _nearest_git_root(script_root) != cwd_git_root:
+            return cwd_git_root
+    return script_root
+
+
+def _child_hook_env(root: Path) -> dict[str, str]:
+    """构造子进程环境变量，将已存在的 *_PROJECT_DIR 同步到当前有效项目根。
+
+    @param root: 当前有效项目根目录。
+    @return: 供下游 Hook 与维护脚本使用的环境变量副本。
+    """
+    environment = os.environ.copy()
+    environment["PYTHONIOENCODING"] = "utf-8"
+    root_text = str(root)
+    for name in _PROJECT_DIR_ENV_VARS:
+        if environment.get(name):
+            environment[name] = root_text
+    return environment
+
+
 def _run_native_hook(root: Path, hook: str, hook_input: dict) -> dict | None:
     """在独立解释器中执行原生 hook，保留真实标准流边界。
 
@@ -161,8 +221,7 @@ def _run_native_hook(root: Path, hook: str, hook_input: dict) -> dict | None:
     @param hook_input: 宿主传入并已规范化 cwd 的事件 JSON。
     @return: 原生标准 SessionStart 输出；原生 hook 跳过时返回 None。
     """
-    environment = os.environ.copy()
-    environment["PYTHONIOENCODING"] = "utf-8"
+    environment = _child_hook_env(root)
     result = subprocess.run(
         [sys.executable, "-X", "utf8", str(root / hook)],
         cwd=root,
@@ -196,8 +255,7 @@ def _run_workflow_state_refresh(root: Path, hook: str, hook_input: dict) -> str:
     @return: workflow-state Hook 返回的完整 additionalContext。
     """
     workflow_hook = hook.replace("session-start.py", "inject-workflow-state.py")
-    environment = os.environ.copy()
-    environment["PYTHONIOENCODING"] = "utf-8"
+    environment = _child_hook_env(root)
     result = subprocess.run(
         [
             sys.executable,
@@ -274,8 +332,7 @@ def _run_task_maintenance(root: Path) -> str:
     script = root / ".trellis/scripts/task_lifecycle.py"
     if not script.is_file():
         return ""
-    environment = os.environ.copy()
-    environment["PYTHONIOENCODING"] = "utf-8"
+    environment = _child_hook_env(root)
     try:
         result = subprocess.run(
             [sys.executable, "-X", "utf8", str(script), "session-start", "--before", "3d", "--json"],
@@ -468,8 +525,12 @@ def main() -> int:
         hook_input = json.load(sys.stdin)
         if not isinstance(hook_input, dict):
             raise ValueError("hook 输入必须为 JSON 对象")
-        # 脚本随项目部署；使用自身位置，避免宿主 cwd 进入子目录时加载另一份 hook。
-        root = Path(__file__).resolve().parents[2]
+        # 默认使用脚本自身位置避免在子目录误切根；若宿主 cwd 已进入另一 Git worktree，则切到目标 worktree。
+        script_root = Path(__file__).resolve().parents[2]
+        root = _resolve_session_root(script_root, hook_input)
+        if root != script_root and (not (root / ".trellis").is_dir() or not (root / args.hook).is_file()):
+            # 目标 worktree 尚未安装本地 Trellis 或原生 hook 时静默退出，不串读主仓上下文。
+            return 0
         hook_input = {**hook_input, "cwd": str(root)}
         result = render_part(root, args.hook, args.part, hook_input)
     except Exception as error:

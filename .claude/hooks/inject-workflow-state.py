@@ -127,7 +127,7 @@ def emit_worktree_local_trellis_missing(data: dict) -> None:
     message = (
         "<worktree-local-trellis-missing>\n"
         "The current Git worktree has no local .trellis directory. "
-        "Run `flower-trellis worktree status --target <worktree>` from an external shell.\n"
+        "Run `flower-trellis init` if this branch needs Trellis, or switch to a worktree that has `.trellis/`.\n"
         "</worktree-local-trellis-missing>"
     )
     platform = _detect_platform(data)

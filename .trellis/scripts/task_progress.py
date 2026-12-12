@@ -29,13 +29,16 @@ REQUIRED_FIELDS = {
 
 
 def _find_repo_root(start: Path) -> Path | None:
-    """从当前位置向上查找 Trellis 项目根目录。"""
+    """从当前位置向上查找 Trellis 项目根目录，不越过 Git worktree 边界。"""
     current = start.resolve()
     if current.is_file():
         current = current.parent
     while True:
         if (current / DIR_WORKFLOW).is_dir():
             return current
+        # `.git` 文件或目录标记当前 worktree/仓库边界；本地缺 `.trellis` 时不得穿透父仓。
+        if (current / ".git").exists() or (current / ".git").is_symlink():
+            return None
         if current == current.parent:
             return None
         current = current.parent

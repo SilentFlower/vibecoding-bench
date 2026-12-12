@@ -127,21 +127,51 @@ def _debug(message: str) -> None:
         print(f"flower_update_hook: {message}", file=sys.stderr)
 
 
-def _project_dir(hook_input: dict) -> Path:
-    """从平台环境变量或 hook stdin 解析项目目录。"""
-    for name in (
-        "CLAUDE_PROJECT_DIR",
-        "CODEX_PROJECT_DIR",
-        "CURSOR_PROJECT_DIR",
-        "GEMINI_PROJECT_DIR",
-        "QODER_PROJECT_DIR",
-        "CODEBUDDY_PROJECT_DIR",
-        "TRAE_PROJECT_DIR",
-    ):
+_PROJECT_DIR_ENV_VARS = (
+    "CLAUDE_PROJECT_DIR",
+    "CODEX_PROJECT_DIR",
+    "CURSOR_PROJECT_DIR",
+    "GEMINI_PROJECT_DIR",
+    "QODER_PROJECT_DIR",
+    "CODEBUDDY_PROJECT_DIR",
+    "TRAE_PROJECT_DIR",
+)
+
+
+def _nearest_git_root(start: Path) -> Path | None:
+    """向上查找最近的 Git worktree 或仓库根目录。"""
+    current = start.parent if start.is_file() else start
+    while True:
+        if (current / ".git").exists() or (current / ".git").is_symlink():
+            return current
+        if current == current.parent:
+            return None
+        current = current.parent
+
+
+def _resolve_project_dir(hook_input: dict) -> tuple[Path, bool]:
+    """解析项目目录并标记是否因 cwd 切换到了与 *_PROJECT_DIR 不同的 Git worktree。"""
+    env_dir = None
+    for name in _PROJECT_DIR_ENV_VARS:
         value = os.environ.get(name)
         if value:
-            return Path(value).resolve()
-    return Path(str(hook_input.get("cwd") or ".")).resolve()
+            env_dir = Path(value).resolve()
+            break
+    raw_cwd = hook_input.get("cwd")
+    cwd_path = Path(raw_cwd).resolve() if isinstance(raw_cwd, str) and raw_cwd else None
+    cwd_git_root = _nearest_git_root(cwd_path) if cwd_path is not None else None
+    # 宿主切入其他 Git worktree 时，*_PROJECT_DIR 仍可能指向原主仓；此时必须以 cwd 所在 worktree 为准。
+    if cwd_git_root is not None and (env_dir is None or _nearest_git_root(env_dir) != cwd_git_root):
+        return cwd_git_root, env_dir is not None
+    if env_dir is not None:
+        return env_dir, False
+    return cwd_path or Path(".").resolve(), False
+
+
+def _project_dir(hook_input: dict) -> Path:
+    """从平台环境变量或 hook stdin 解析项目目录，切入其他 worktree 时优先跟随 cwd。"""
+    project_dir, _ = _resolve_project_dir(hook_input)
+    return project_dir
 
 
 def _run_self_check(project_dir: Path) -> dict | None:
@@ -370,7 +400,18 @@ def main(argv: list[str] | None = None) -> None:
     except json.JSONDecodeError:
         hook_input = {}
 
-    project_dir = args.target.resolve() if args.target else _project_dir(hook_input)
+    if args.target:
+        project_dir, switched_worktree = args.target.resolve(), False
+    else:
+        project_dir, switched_worktree = _resolve_project_dir(hook_input)
+    if (
+        not args.bootstrap_only
+        and switched_worktree
+        and not (project_dir / ".trellis").is_dir()
+        and not (project_dir / ".flower").is_dir()
+    ):
+        # 切入未安装 Trellis/Flower 的其他分支 worktree 时静默跳过，避免无 CLI 时误报 bootstrap 诊断。
+        return
     data = _check_cli(project_dir) if args.bootstrap_only else _run_self_check(project_dir)
     if data and data.get("status") in BOOTSTRAP_STATUSES:
         _emit_context(_format_bootstrap(data), "Flower CLI 需要安装确认或环境诊断")

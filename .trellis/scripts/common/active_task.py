@@ -382,14 +382,18 @@ def _lookup_env_context_key(platform_name: str | None) -> str | None:
 # END skill-garden patch active-task-host-identity v0.6
 
 
+# BEGIN skill-garden patch active-task-repo-root-boundary v0.6
 def _find_repo_root_from_cwd() -> Path | None:
     current = Path.cwd().resolve()
     while True:
         if (current / DIR_WORKFLOW).is_dir():
             return current
+        if (current / ".git").exists() or (current / ".git").is_symlink():
+            return None
         if current == current.parent:
             return None
         current = current.parent
+# END skill-garden patch active-task-repo-root-boundary v0.6
 
 
 def _shell_ticket_dirs(repo_root: Path) -> tuple[Path, ...]:
