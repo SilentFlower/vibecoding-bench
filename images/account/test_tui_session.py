@@ -3163,6 +3163,168 @@ class SessionTests(unittest.TestCase):
             finally:
                 actor.claim = None
 
+    def test_native_cc_launch_env_keeps_system_cache_and_ordinary_api_disables_it(self):
+        """验证启动环境变量：native_cc 预算内不设 DISABLE_PROMPT_CACHING，超预算与普通 API 保持设为 1。@return 无。"""
+        long = {"type": "ephemeral", "ttl": "1h"}
+        native_id = "410ebf12-e3f7-4f2f-8641-6ecba5db26ee"
+        tool = {"name": "Read", "description": "读取文件", "input_schema": {"type": "object"}}
+        native_system = [
+            {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.293.abc; cc_entrypoint=cli; cch=12345;"},
+            {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude.", "cache_control": long},
+            {"type": "text", "text": "主会话系统指令正文。", "cache_control": long},
+        ]
+        native_metadata = {"user_id": json.dumps({"session_id": native_id, "account_uuid": "", "device_id": "a" * 64})}
+        away_body = {
+            **self._body(),
+            "system": native_system,
+            "tools": [tool],
+            "metadata": native_metadata,
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "历史问题", "cache_control": long}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "历史答复"}]},
+                {"role": "user", "content": [{"type": "text", "text": "away_summary 截断摘要"}]},
+            ],
+        }
+        overflow_body = {
+            **away_body,
+            "tools": [{**tool, "cache_control": long}],
+            "messages": [
+                *away_body["messages"][:-1],
+                {"role": "user", "content": [{"type": "text", "text": "当前问题", "cache_control": long}]},
+            ],
+        }
+        ordinary_body = {
+            **self._body(),
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "普通显式历史", "cache_control": long}]},
+                {"role": "assistant", "content": "已记录上一轮"},
+                {"role": "user", "content": "普通新问题"},
+            ],
+        }
+
+        def capture_launch_env(identity, body):
+            captured = {}
+            with TemporaryDirectory() as directory:
+                root = Path(directory)
+                home, mod = root / "home", root / "mod"
+                (home / ".claude").mkdir(parents=True)
+                (home / "tmp").mkdir(parents=True)
+
+                class _Launcher:
+                    def session_paths(self, _command):
+                        return home, mod
+
+                    def launch_session(self, _reservation, _command, **kwargs):
+                        captured.update(kwargs["environment"])
+                        raise RuntimeError("captured-env")
+
+                driver = SessionDriver(
+                    {"max_reservations": 2},
+                    _Launcher(),
+                    TuiCapacity(1, budget_bytes=10, fixed_reserve_bytes=0, per_process_reserve_bytes=1, max_waiters=1),
+                )
+                driver.managed_oauth = driver.direct_mode = True
+                with closing(driver), closing(driver.prepare(identity, encode(body))) as handle:
+                    handle.actor._monitor({"session_id": identity["session_id"]})
+            return captured
+
+        cc_identity = {
+            **self._identity("away-summary"),
+            "input_format": "claude_code",
+            "body_policy": {"sub2api": False, "adaptive": False, "ttl": "off"},
+        }
+        away_env = capture_launch_env(cc_identity, away_body)
+        self.assertNotIn("DISABLE_PROMPT_CACHING", away_env)
+        self.assertEqual(away_env.get("CLAUDE_CODE_PROMPT_CACHE_TTL"), "1h")
+
+        overflow_env = capture_launch_env({**cc_identity, "session_id": "overflow-cc"}, overflow_body)
+        self.assertEqual(overflow_env.get("DISABLE_PROMPT_CACHING"), "1")
+        self.assertEqual(overflow_env.get("CLAUDE_CODE_PROMPT_CACHE_TTL"), "1h")
+
+        ordinary_identity = {
+            **self._identity("ordinary-explicit"),
+            "native_cold_history": True,
+            "body_policy": {"sub2api": False, "adaptive": False, "ttl": "off"},
+        }
+        ordinary_env = capture_launch_env(ordinary_identity, ordinary_body)
+        self.assertEqual(ordinary_env.get("DISABLE_PROMPT_CACHING"), "1")
+        self.assertEqual(ordinary_env.get("CLAUDE_CODE_PROMPT_CACHE_TTL"), "1h")
+
+    def test_native_cc_continuation_retires_to_disable_auto_cache_when_breakpoints_exceed_budget(self):
+        """native_cc 续轮在预算内复用活跃进程；续轮增至超 4 断点时退场冷恢复为禁用自动缓存。@return 无。"""
+        long = {"type": "ephemeral", "ttl": "1h"}
+        native_id = "410ebf12-e3f7-4f2f-8641-6ecba5db26ee"
+        tool = {"name": "Read", "description": "读取文件", "input_schema": {"type": "object"}}
+        call = {"type": "tool_use", "id": "toolu_read_1", "name": "Read", "input": {"file_path": "/tmp/a"}}
+        receipt = {"type": "tool_result", "tool_use_id": "toolu_read_1", "content": "ok"}
+        native_system = [
+            {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.293.abc; cc_entrypoint=cli; cch=12345;"},
+            {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude.", "cache_control": long},
+            {"type": "text", "text": "主会话系统指令正文。", "cache_control": long},
+        ]
+        native_metadata = {"user_id": json.dumps({"session_id": native_id, "account_uuid": "", "device_id": "a" * 64})}
+
+        def setup_live(session_name, tools):
+            driver = self._driver(limit=2)
+            driver.managed_oauth = driver.direct_mode = True
+            identity = {
+                **self._identity(session_name),
+                "input_format": "claude_code",
+                "receipt_fork_session_protocol": True,
+                "body_policy": {"sub2api": False, "adaptive": False, "ttl": "1h"},
+            }
+            turn1 = {
+                **self._body(),
+                "system": native_system,
+                "tools": tools,
+                "metadata": native_metadata,
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "第一轮", "cache_control": long}]}],
+            }
+            handle1 = driver.prepare(identity, encode(turn1))
+            actor = self._offered(handle1, call)
+            self.assertFalse(actor.cold_history.explicit_cache())
+            return driver, identity, turn1, actor
+
+        # 1. 常规 CC 续轮：tools=0、messages=2（2+2=4 <= 4），复用原活跃进程
+        driver, identity, turn1, actor = setup_live("native-cont-reuse", [tool])
+        with closing(driver):
+            turn2_ok = {
+                **turn1,
+                "messages": [
+                    *turn1["messages"],
+                    {"role": "assistant", "content": [call]},
+                    {"role": "user", "content": [{**receipt, "cache_control": long}]},
+                ],
+            }
+            with closing(driver.prepare({**identity, "continuation_only": True}, encode(turn2_ok))) as handle2:
+                self.assertEqual(handle2.kind, "continuation")
+                self.assertIs(handle2.actor, actor)
+
+        # 2. 边界续轮：tools=1(1h) 且首轮 messages=1(1h) -> 续轮 messages 升至 2(1h) 使总断点达 1+2+2=5>4，
+        #    触发原活跃进程退场并冷恢复为 explicit_cache=True 的新进程
+        driver, identity, turn1, actor = setup_live("native-cont-overflow", [{**tool, "cache_control": long}])
+        with closing(driver):
+            original_abort = actor.abort
+
+            def abort_and_retire(*args, **kwargs):
+                original_abort(*args, **kwargs)
+                driver._retire(actor)
+
+            actor.abort = abort_and_retire
+            turn2_overflow = {
+                **turn1,
+                "messages": [
+                    *turn1["messages"],
+                    {"role": "assistant", "content": [call]},
+                    {"role": "user", "content": [{**receipt, "cache_control": long}]},
+                ],
+            }
+            with closing(driver.prepare({**identity, "continuation_only": True}, encode(turn2_overflow))) as handle2:
+                self.assertEqual(handle2.kind, "recovered")
+                self.assertIsNot(handle2.actor, actor)
+                self.assertTrue(actor.dead.is_set())
+                self.assertTrue(handle2.actor.cold_history.explicit_cache())
+
 
 if __name__ == "__main__":
     unittest.main()

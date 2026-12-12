@@ -38,7 +38,8 @@ from tui_capacity import (
 )
 from tui_cold_history import (
     ColdHistory, MCP_PREFIX, MCP_SERVER, RESUME_PROMPT, SIGNED_THINKING_TYPES, equivalent_auto_tool_choices, tool_result_has_cache_marker,
-    current_cache_markers, direct_input_rejection, native_dialogue, paired_provider_messages, terminal_dialogue, tool_result_has_images,
+    current_cache_markers, direct_input_rejection, native_dialogue, native_provider_cache_incompatible, paired_provider_messages,
+    terminal_dialogue, tool_result_has_images,
     tool_result_has_text_blocks, tool_result_is_empty, append_subagent_reminder,
 )
 from tui_direct import DirectModel, DirectRejected, STARTUP_READS, _cli_peer, _frame
@@ -3200,6 +3201,17 @@ class SessionDriver:
                             "tool_history_changed" if can_import else "unsupported_parameter",
                             detail=ToolHistoryChangeDetail.NATIVE_MODE_MISMATCH,
                         )
+                    if (actor.cold_history is not None and actor.cold_history.native_cc
+                            and not actor.cold_history.explicit_cache()
+                            and native_provider_cache_incompatible(
+                                body, actor.cold_history.cache_ttl, body_policy=policy,
+                                ignore_system_rows=actor.cold_history.system_policy == "ignore",
+                            )):
+                        # 原活跃进程启用了内层 system 自动缓存，但本轮续轮的提供方断点数或 TTL 顺序
+                        # 会与内层 system 断点冲突；可凭原修订冷恢复时退场重建并禁用自动缓存，避免上游 400。
+                        checkpoint = self.checkpoints.find(actor_key)
+                        if checkpoint is not None and checkpoint[4] == actor.receipt_revision:
+                            retire_for_recovery = actor
                     if actor.cold_history is not None and not actor.cold_history.native_cc:
                         # 继续使用原进程的生效设置，校验通过后才把回执交给等待工具。
                         plan = actor.cold_history.receipt_plan(body, direct_options=direct_options)
@@ -3280,7 +3292,7 @@ class SessionDriver:
                 cold = ColdHistory.from_cc(body, restoring_receipt=checkpoint is not None or (history_branch
                                            and not _receipt_question(messages[offered + 1:])),
                                            cache_ttl=native_cache_ttl, read_history=reader, direct_options=direct_options,
-                                           ignore_system_prompt=system_policy == "ignore")
+                                           ignore_system_prompt=system_policy == "ignore", body_policy=policy)
                 if cold is None:
                     fork_results = {}
             else:

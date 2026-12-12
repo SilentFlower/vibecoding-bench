@@ -41,6 +41,10 @@ _CLEAR_THINKING_KEEP_ALL = {"edits": [{"type": "clear_thinking_20251015", "keep"
 _NATIVE_PLAN_FIELDS = {"model", "messages", "tools", "max_tokens", "thinking", "output_config", "tool_choice",
                        "context_management", "stream", "temperature"}
 _NATIVE_EFFORT = ("low", "medium", "high", "xhigh", "max")
+# Anthropic 单次 Messages 请求允许的 cache_control 总断点上限（含顶层 cache_control、tools、system 与 messages）。
+_MAX_CACHE_BREAKPOINTS = 4
+# 经 Claude 2.1.293 源码（P5r/xpr）实证：启用自动缓存时，内层 CLI 对 system 最多添加 2 个断点。
+_NATIVE_SYSTEM_CACHE_BREAKPOINTS = 2
 
 
 def _history_payload(parts):
@@ -302,6 +306,81 @@ def _history_with_ttl(history, cache_ttl, *, client_marks=False):
                       native=False, client_marks=client_marks)["messages"]
 
 
+def _message_cache_markers(messages, *, ignore_system_rows=False):
+    """收集消息列表中所有协议级 cache_control 断点，含消息级 system 行与嵌套内容块。
+
+    @param messages 生效正文策略后的消息列表。
+    @param ignore_system_rows 是否忽略消息级 system 行的内容块。
+    @return 全部非空 cache_control 断点列表。
+    """
+    markers = []
+    for row in messages:
+        if ignore_system_rows and row.get("role") == "system":
+            continue
+        content = row.get("content")
+        if not isinstance(content, list):
+            continue
+        pending = [content]
+        while pending:
+            for block in pending.pop():
+                if not isinstance(block, dict):
+                    continue
+                if block.get("cache_control") is not None:
+                    markers.append(block["cache_control"])
+                # 工具参数与 input_schema 可能含同名业务字段，仅沿协议内容块向下遍历。
+                if isinstance(block.get("type"), str) and isinstance(block.get("content"), list):
+                    pending.append(block["content"])
+    return markers
+
+
+def _marker_ttl(mark):
+    """取得单个缓存断点的生效 TTL。@param mark 断点对象。@return '1h' 或 '5m'。"""
+    return "1h" if isinstance(mark, dict) and mark.get("ttl") == "1h" else "5m"
+
+
+def native_provider_cache_incompatible(body, cache_ttl, *, body_policy=None, ignore_system_rows=False):
+    """判定原生 CC 提供方正文是否与内层 CLI 的自动 system 缓存断点冲突。
+
+    native_cc=True 时，messages 与 tools 通过 CLAUDE_CODE_EXTRA_BODY 完整覆盖内层 CLI 生成的内容，
+    DISABLE_PROMPT_CACHING 仅影响内层 CLI 为 system（含 billing_cch）自动添加的最多 2 个断点。
+    仅当提供方显式断点数与 system 自动断点之和超过 4 上限，或 TTL 顺序（tools -> system -> messages）
+    可能出现 1h 位于 5m 之后时，才必须禁用内层自动缓存以避免触发上游 400。
+
+    @param body 原生 CC 请求正文。
+    @param cache_ttl 内层 CLI 本轮缓存时长设置（'off' / '5m' / '1h'）。
+    @param body_policy 可选，账号正文策略，按与出站一致的 model_body 规则计算生效断点。
+    @param ignore_system_rows 是否按 system_policy='ignore' 跳过消息级 system 行。
+    @return 是否与内层自动 system 缓存断点冲突。
+    """
+    effective = model_body(
+        body,
+        {**(body_policy or {"sub2api": False, "adaptive": False}), "ttl": cache_ttl},
+        native=True,
+        client_marks=True,
+    )
+    tool_marks = [
+        tool["cache_control"]
+        for tool in effective.get("tools", ())
+        if isinstance(tool, dict) and tool.get("cache_control") is not None
+    ]
+    message_marks = _message_cache_markers(
+        effective.get("messages", ()),
+        ignore_system_rows=ignore_system_rows,
+    )
+    root_mark = effective.get("cache_control")
+    trailing_marks = [*message_marks, *([root_mark] if root_mark is not None else ())]
+    if len(tool_marks) + len(trailing_marks) + _NATIVE_SYSTEM_CACHE_BREAKPOINTS > _MAX_CACHE_BREAKPOINTS:
+        return True
+    # 前缀顺序固定为 tools -> system -> messages（含顶层自动缓存）：
+    # - tools 含 5m 断点时，仅 cache_ttl='5m' 能保证 system 不输出 1h；
+    # - messages/顶层含 1h 断点时，cache_ttl='5m' 会强制 system 输出 5m 导致 5m->1h 400（'off' 在订阅态默认 1h）。
+    if any(_marker_ttl(mark) != "1h" for mark in tool_marks) and cache_ttl != "5m":
+        return True
+    if any(_marker_ttl(mark) == "1h" for mark in trailing_marks) and cache_ttl == "5m":
+        return True
+    return False
+
+
 def _automatic_tools(choice):
     return (isinstance(choice, dict) and choice.get("type") == "auto"
             and choice.keys() <= {"type", "disable_parallel_tool_use"}
@@ -528,6 +607,7 @@ class ColdHistory:
     projected_messages: bool = False
     client_mark_ttls: bool = False
     subagent_prompt: tuple[str, str] | None = None
+    native_explicit_cache: bool = False
 
     @classmethod
     def from_request(cls, body, system_policy="append", *, cache_ttl="off", read_history=None, signed_models=None,
@@ -669,12 +749,13 @@ class ColdHistory:
 
     @classmethod
     def from_cc(cls, body, *, restoring_receipt=False, cache_ttl="off", read_history=None, direct_options,
-                ignore_system_prompt=False):
+                ignore_system_prompt=False, body_policy=None):
         """把官方客户端已授权的输入交给内层交互引擎。
         @param body 已识别的完整 CC 业务正文。@param restoring_receipt 是否按原检查点恢复回执。
         @param cache_ttl 账号本轮的缓存选项。@param read_history 可选的同绑定历史读取。
         @param direct_options 已校验的逐步提供方参数。
         @param ignore_system_prompt 是否由内层 CLI 生成默认系统指令。
+        @param body_policy 可选，账号正文策略，用于核对生效断点数量与 TTL 顺序。
         @return 可通过原生历史和 MCP 表示的输入计划。
         """
         dialogue = native_dialogue(body)
@@ -697,9 +778,17 @@ class ColdHistory:
             request["output_config"] = {"effort": effort} if effort in _NATIVE_EFFORT else {}
         request.update(messages=[*history, {"role": "user", "content": current}],
                        system=None if ignore_system_prompt else native_system_text(body["system"]) or None)
-        return cls.from_request(request, "ignore" if ignore_system_prompt else "replace",
+        plan = cls.from_request(request, "ignore" if ignore_system_prompt else "replace",
                                 cache_ttl=cache_ttl, read_history=read_history,
                                 direct_options=direct_options, native_cc=True)
+        if plan is None:
+            return None
+        return replace(
+            plan,
+            native_explicit_cache=native_provider_cache_incompatible(
+                body, cache_ttl, body_policy=body_policy, ignore_system_rows=ignore_system_prompt,
+            ),
+        )
 
     def provider_messages(self, messages):
         """组装普通 API 需逐块保留的模型消息。@param messages 生效缓存策略下的原文。@return 模型角色及内容。"""
@@ -978,8 +1067,18 @@ class ColdHistory:
                     for block in row["content"]
                 ]
         # 交互 CLI 从闭合的工具结果开始读取。新模型步骤仍由受管 PTY 标记认领。
-        return replace(self, history=history, prompt=prompt, current_blocks=(),
-                       recovered_models=tuple(models.items()))
+        resumed = replace(self, history=history, prompt=prompt, current_blocks=(),
+                          recovered_models=tuple(models.items()))
+        if self.native_cc:
+            resumed = replace(
+                resumed,
+                native_explicit_cache=native_provider_cache_incompatible(
+                    {"tools": list(self.tools.values()), "messages": messages},
+                    self.cache_ttl,
+                    ignore_system_rows=self.system_policy == "ignore",
+                ),
+            )
+        return resumed
 
     def matches_imported_receipts(self, native, receipts):
         """核对闭合工具结果的真实投递。@param native CLI 正文。
@@ -1065,7 +1164,11 @@ class ColdHistory:
         return any(marker for row in self.history for marker in _marked_blocks(_blocks(row)))
 
     def explicit_cache(self):
-        """检查是否由客户明确选择断点。@return 是否需要禁用引擎自动放置断点。"""
+        """检查是否由客户明确选择断点并需禁用引擎自动布点。@return 是否需要注入 DISABLE_PROMPT_CACHING=1。"""
+        if self.native_cc:
+            # native_cc 下 messages 与 tools 由 CLAUDE_CODE_EXTRA_BODY 完整接管，内层 CLI 自动缓存仅作用于 system；
+            # 保留 system 自动断点以免 away_summary/冷历史整段 tools+system 失效，仅在超 4 断点或 TTL 冲突时禁用。
+            return self.native_explicit_cache
         return self.has_history_cache_markers() or any("cache_control" in tool for tool in self.tools.values())
 
     def configured_tool_declarations(self, selected=None):

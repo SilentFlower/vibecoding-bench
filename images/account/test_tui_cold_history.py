@@ -10,6 +10,7 @@ from hashlib import sha256
 import json
 from os import close, openpty
 from pathlib import Path
+import sys
 from sys import executable
 from tempfile import TemporaryDirectory
 from threading import Barrier
@@ -17,6 +18,10 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 from uuid import uuid4
+
+_ORCHESTRATOR_DIR = str(Path(__file__).resolve().parents[2] / "services/orchestrator")
+if _ORCHESTRATOR_DIR not in sys.path:
+    sys.path.insert(0, _ORCHESTRATOR_DIR)
 
 from tui_cold_history import IMPORT_BOUNDARY, ColdHistory, append_subagent_reminder, paired_provider_messages
 from runtime_files import atomic_text
@@ -1440,3 +1445,123 @@ class ColdHistoryTests(TestCase):
             with self.subTest(invalid=marker):
                 body = {**self.body, "messages": [{"role": "user", "content": [{**picture, "cache_control": marker}]}]}
                 self.assertIsNone(ColdHistory.from_request(body))
+
+    def test_native_cc_preserves_system_auto_cache_within_breakpoint_budget(self):
+        """native_cc 在总断点<=4且TTL单调时保留内层 system 自动缓存，超限/冲突及普通 API 仍禁用。@return 无。"""
+        long = {"type": "ephemeral", "ttl": "1h"}
+        short = {"type": "ephemeral", "ttl": "5m"}
+        implied = {"type": "ephemeral"}
+        system = [
+            {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.293.abc; cc_entrypoint=cli; cch=12345;"},
+            {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude.", "cache_control": long},
+            {"type": "text", "text": "主会话系统指令正文。", "cache_control": long},
+        ]
+        tool = {"name": "Read", "description": "读取文件", "input_schema": {"type": "object"}}
+        base = {
+            "model": self.body["model"],
+            "max_tokens": 128,
+            "stream": True,
+            "system": system,
+            "tools": [tool],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "历史问题", "cache_control": long}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "历史答复"}]},
+                {"role": "user", "content": [{"type": "text", "text": "总结当前进度"}]},
+            ],
+        }
+
+        # 1. away_summary / 冷历史含 1 个历史 1h 断点：1 + 2(system) = 3 <= 4，保留内层自动缓存
+        away = ColdHistory.from_cc(base, cache_ttl="1h", direct_options={})
+        self.assertTrue(away.has_history_cache_markers())
+        self.assertFalse(away.explicit_cache())
+
+        # 2. 常规多轮含 2 个消息断点（历史 + 本轮）：2 + 2(system) = 4 <= 4，保留内层自动缓存
+        two_marks = deepcopy(base)
+        two_marks["messages"][-1]["content"][0]["cache_control"] = long
+        self.assertFalse(ColdHistory.from_cc(two_marks, cache_ttl="1h", direct_options={}).explicit_cache())
+
+        # 3. 混合 TTL：system 1h -> messages 5m 单调合法，保留内层自动缓存
+        mixed = deepcopy(base)
+        mixed["messages"][0]["content"][0]["cache_control"] = short
+        mixed["messages"][-1]["content"][0]["cache_control"] = short
+        self.assertFalse(ColdHistory.from_cc(mixed, cache_ttl="1h", direct_options={}).explicit_cache())
+
+        # 4. tools(1) + messages(2) = 3，加上内层 system(2) 将达 5 > 4 -> 必须禁用内层自动缓存
+        tools_overflow = deepcopy(two_marks)
+        tools_overflow["tools"] = [{**tool, "cache_control": long}]
+        self.assertTrue(ColdHistory.from_cc(tools_overflow, cache_ttl="1h", direct_options={}).explicit_cache())
+
+        # 5. 消息级 role=system 行断点计入总预算：2 对话 + 1 system 行 = 3 -> 禁用；ignore_system_prompt 剥离后仅 2 -> 放行
+        system_row = deepcopy(two_marks)
+        system_row["messages"].insert(1, {
+            "role": "system",
+            "content": [{"type": "text", "text": "中途规则", "cache_control": long}],
+        })
+        self.assertTrue(ColdHistory.from_cc(system_row, cache_ttl="1h", direct_options={}).explicit_cache())
+        self.assertFalse(
+            ColdHistory.from_cc(system_row, cache_ttl="1h", direct_options={}, ignore_system_prompt=True).explicit_cache()
+        )
+
+        # 6. 顶层 cache_control 占用 1 槽位：root(1)+messages(1)=2 放行；root(1)+tools(1)+messages(1)=3 禁用
+        with_root = {**base, "cache_control": long}
+        self.assertFalse(ColdHistory.from_cc(with_root, cache_ttl="1h", direct_options={}).explicit_cache())
+        with_root_overflow = {**with_root, "tools": [{**tool, "cache_control": long}]}
+        self.assertTrue(ColdHistory.from_cc(with_root_overflow, cache_ttl="1h", direct_options={}).explicit_cache())
+
+        # 7. sub2api 策略自动补 2 个消息断点，与 tools(1) 合计 3 -> 3+2=5>4 禁用
+        sub2api_body = {
+            **base,
+            "system": [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}],
+            "tools": [{**tool, "cache_control": long}],
+            "messages": [
+                {"role": "user", "content": "第一问"},
+                {"role": "assistant", "content": "第一答"},
+                {"role": "user", "content": "第二问"},
+                {"role": "assistant", "content": "第二答"},
+                {"role": "user", "content": "第三问"},
+            ],
+        }
+        self.assertTrue(ColdHistory.from_cc(
+            sub2api_body, cache_ttl="1h", direct_options={},
+            body_policy={"sub2api": True, "ttl": "1h", "adaptive": False},
+        ).explicit_cache())
+
+        # 8. TTL 单调顺序保护：tools 5m 不能早于 system 1h/off；messages/嵌套 1h 不能晚于 system 5m/off
+        tool_short = {**base, "tools": [{**tool, "cache_control": short}], "messages": [{"role": "user", "content": "首轮"}]}
+        self.assertTrue(ColdHistory.from_cc(tool_short, cache_ttl="1h", direct_options={}).explicit_cache())
+        self.assertTrue(ColdHistory.from_cc(tool_short, cache_ttl="off", direct_options={}).explicit_cache())
+        self.assertFalse(ColdHistory.from_cc(tool_short, cache_ttl="5m", direct_options={}).explicit_cache())
+
+        nested_1h = {
+            **base,
+            "messages": [
+                {"role": "user", "content": "查一下"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+                                              "content": [{"type": "text", "text": "结果", "cache_control": long}]}]},
+                {"role": "assistant", "content": "完成"},
+                {"role": "user", "content": "继续"},
+            ],
+        }
+        self.assertTrue(ColdHistory.from_cc(nested_1h, cache_ttl="5m", direct_options={}).explicit_cache())
+        self.assertFalse(ColdHistory.from_cc(nested_1h, cache_ttl="off", direct_options={}).explicit_cache())
+        self.assertFalse(ColdHistory.from_cc(nested_1h, cache_ttl="1h", direct_options={}).explicit_cache())
+
+        # 9. FORCE_PROMPT_CACHING_5M 将顶层 1h 重写为 5m，与 cache_ttl='5m' 一致，可放行自动缓存
+        with patch.dict("os.environ", {"FORCE_PROMPT_CACHING_5M": "1"}):
+            self.assertFalse(ColdHistory.from_cc(base, cache_ttl="5m", direct_options={}).explicit_cache())
+
+        # 10. 约束 A：普通非 CC API（native_cc=False）带显式历史断点必须继续返回 True 禁用内层自动缓存
+        ordinary = {
+            "model": self.body["model"],
+            "max_tokens": 128,
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "保留明确断点", "cache_control": implied}]},
+                {"role": "assistant", "content": "已收到"},
+                {"role": "user", "content": "下一轮"},
+            ],
+        }
+        ordinary_plan = ColdHistory.from_request(ordinary, cache_ttl="1h", direct_options={})
+        self.assertFalse(ordinary_plan.native_cc)
+        self.assertTrue(ordinary_plan.explicit_cache())
+
