@@ -1,5 +1,5 @@
 {
   "schema_version": 1,
-  "version": "v1.60.22",
-  "changes": "- 修复 AGY V2 缓存击穿与 409 死锁系列问题：打通离席摘要（away_summary）、建议与 /compact 的只读影子快照复用（AgySession::Shadow）；修复 AstrBot/Gemini 追问分叉与升级/长工具停放后的检查点恢复（跨 V2 内核修订与连续空升保留 upgrade.db、支持停放恢复含内部工具步与 tail_images、避免重复注入提醒、修复 ERROR 重试步清零缓存读数、为 verify_restored 增加 1.5s 日志落盘宽限）；关闭 150s auto_park 与非停放退出同 _attach/finish_tools 的竞态窗口，补齐网关 complete_history 刷新与零输出孤儿终态收口，防止 502 后陷入永久 409；刷新 AGY 1.5.20 登记包（350082 字节，V2 内核 8341e8a56c6b...）。\n- 跨节点内部 Zstd 3 级请求体压缩与隧道稳定性治理：在网关与远端账号发送器间引入按需单跳头 x-v3-body-encoding: zstd（经镜像标签及 /internal/status、/internal/native/status 能力协商，仅对跨节点且正文 >= 256 KiB 的 AGY、CC V2、CC V1 请求启用，旧节点/小包/不可压缩正文静默回退原文，Sender 在 Bearer 鉴权内层有界解压）；编排器将 WriteTimeout 纳入隧道定向回收，全容器默认配置 net.ipv4.tcp_slow_start_after_idle=0 避免停顿后拥塞窗口塌缩；数据库迁移合同保持 bench v6 / gateway v27。"
+  "version": "v1.60.23",
+  "changes": "- 修复共享 SSH 隧道并发流误杀与 AGY upgrade.db 跨代累积问题：编排器（cluster_transport.py）将 WriteTimeout 与 RemoteProtocolError 移出 _INVALIDATE_ERRORS，仅保留 ConnectError 与短控制端点 15s ReadTimeout 按 PID 回收，避免单流写背压或远端单连接复位连坐掐断同环境并发活流（真死链继续由 SSH 10s 保活退出、ConnectError 及控制面超时自愈，保持 502 submitted 不重放）；agy_environment.py 将 upgrade.db 保留窗口收口至 4 代（_UPGRADE_GENERATION_WINDOW=4），与 V2 监督器前 4 代检索窗精确对齐，杜绝连续升级无限占盘并自动清理过窗旧库与 WAL，同时保护防重凭据与窗口内停放工具恢复。\n- 包含 v1.60.22 全部 AGY V2 缓存与 409 修复、跨节点 Zstd 3 级请求体压缩及容器 net.ipv4.tcp_slow_start_after_idle=0 改进，可直接从 v1.60.21 或 v1.60.22 原地升级；数据库迁移合同保持 bench v6 / gateway v27。"
 }
