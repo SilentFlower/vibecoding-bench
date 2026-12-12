@@ -1,5 +1,5 @@
 {
   "schema_version": 1,
-  "version": "v1.60.16",
-  "changes": "- AGY 1.5.20 V2 内核（78b8a72afc20...）：修复 tui_supervisor.py 在首轮写前取消或空超时写回裸 phase='empty' 占位后，次轮触发 closed_tool_cancel / stop_history_key 落盘时因仅判断 previous is None 而误将 agent_system_sha256 / effective_progress_prompt / effective_subagent_prompt 写成 null，导致后续续接与压缩永久返回 409 agy_tui_system_prompt_session_changed 的会话锁死缺陷；补齐端到端回归测试并刷新 AGY 1.5.20 登记包校验值（342161 字节，SHA-256 eb34e436...）；数据库迁移合同保持 bench v6 / gateway v27。"
+  "version": "v1.60.17",
+  "changes": "- CC V2 2.1.293 传输层修复：修复 opening-usage.cjs 在大上下文（含续轮与 /compact）向 /transport/offer 单次提交 {url, body} 时，因二次 JSON 转义膨胀突破回调 10 MiB BODY_LIMIT 引发 ValueError 导致 503 的缺陷，改为 512 KiB UTF-16 安全边界分段交付（复用既有 tui_direct.py 分段重组协议）；并在 tui_session.py 回调异常处理中精确记录 /transport/* 与 /direct/* 阶段名；数据库迁移合同保持 bench v6 / gateway v27。"
 }
