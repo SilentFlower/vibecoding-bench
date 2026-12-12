@@ -1,5 +1,5 @@
 {
   "schema_version": 1,
-  "version": "v1.60.21",
-  "changes": "- 修复 AGY Gemini 协议（如 AstrBot / google-genai-sdk）历史中曾包含工具调用的长会话在前缀失配时永久返回 409 AGY_TUI_HISTORY_MISMATCH 的死锁问题：网关（gemini.rs）新增 has_trailing_tool_result() 仅检查最后模型轮之后的尾轮工具结果（及无模型轮的孤立结果），修正 gemini_text_history 与 Messages 图文缺失会话冷恢复被历史 functionResponse 误阻断的缺陷，同时继续严格拦截尾轮未配对工具结果与进度后冲突；AGY 1.5.20 V2 监督器（tui_supervisor.py）向 Gemini 协议开放 history-workspaces 分叉工作区路由与 history_prompt_key 续接，避免分叉后每轮反复冷灌丢缓存；同步刷新 AGY 1.5.20 登记包（342150 字节，V2 内核 cf612fff2217...）与 Rust/Python 双端回归单测；数据库迁移合同保持 bench v6 / gateway v27。"
+  "version": "v1.60.22",
+  "changes": "- 修复 AGY V2 缓存击穿与 409 死锁系列问题：打通离席摘要（away_summary）、建议与 /compact 的只读影子快照复用（AgySession::Shadow）；修复 AstrBot/Gemini 追问分叉与升级/长工具停放后的检查点恢复（跨 V2 内核修订与连续空升保留 upgrade.db、支持停放恢复含内部工具步与 tail_images、避免重复注入提醒、修复 ERROR 重试步清零缓存读数、为 verify_restored 增加 1.5s 日志落盘宽限）；关闭 150s auto_park 与非停放退出同 _attach/finish_tools 的竞态窗口，补齐网关 complete_history 刷新与零输出孤儿终态收口，防止 502 后陷入永久 409；刷新 AGY 1.5.20 登记包（350082 字节，V2 内核 8341e8a56c6b...）。\n- 跨节点内部 Zstd 3 级请求体压缩与隧道稳定性治理：在网关与远端账号发送器间引入按需单跳头 x-v3-body-encoding: zstd（经镜像标签及 /internal/status、/internal/native/status 能力协商，仅对跨节点且正文 >= 256 KiB 的 AGY、CC V2、CC V1 请求启用，旧节点/小包/不可压缩正文静默回退原文，Sender 在 Bearer 鉴权内层有界解压）；编排器将 WriteTimeout 纳入隧道定向回收，全容器默认配置 net.ipv4.tcp_slow_start_after_idle=0 避免停顿后拥塞窗口塌缩；数据库迁移合同保持 bench v6 / gateway v27。"
 }
