@@ -6,6 +6,7 @@ use tokio::time::{Instant, sleep};
 use tracing::{debug, info, warn};
 
 use crate::model::account::{Account, AccountAuthType, AccountStatus, UsageQuotaState};
+use crate::model::credential_ownership::CredentialOwnershipSummary;
 use crate::service::account::{AccountService, AgyRefreshReason};
 use crate::service::system_update;
 
@@ -27,12 +28,15 @@ impl PollMode {
     fn polls_cc_account(
         self,
         account: &Account,
+        ownership: Option<&CredentialOwnershipSummary>,
         now: i64,
         attempts: &HashMap<i64, Instant>,
     ) -> bool {
         account.is_claude_code()
             && account.auth_type == AccountAuthType::Oauth
             && account.status == AccountStatus::Active
+            // 仅轮询无归属记录的旧账号或已由网关持有且就绪的受管账号，避免本地/交接/待核对状态刷屏 WARN。
+            && ownership.is_none_or(CredentialOwnershipSummary::gateway_ready)
             && match self {
                 Self::ConfiguredAccounts => account.auto_poll_usage,
                 Self::ResetWindows => {
@@ -145,9 +149,20 @@ impl UsagePollerService {
                 }
             }
         }
+        // 批量读取受管账号凭据归属，避免逐账号查询数据库或对非 gateway/ready 账号发起无效刷新。
+        let ownerships = match self.account_svc.credential_ownerships().await {
+            Ok(map) => map,
+            Err(e) => {
+                warn!("usage poller: list credential ownerships failed: {}", e);
+                return;
+            }
+        };
         let targets: Vec<i64> = accounts
             .iter()
-            .filter(|account| self.mode.polls_cc_account(account, now, attempts))
+            .filter(|account| {
+                self.mode
+                    .polls_cc_account(account, ownerships.get(&account.id), now, attempts)
+            })
             .map(|a| a.id)
             .collect();
 
@@ -188,6 +203,9 @@ impl UsagePollerService {
 #[cfg(test)]
 mod tests {
     use super::{PollMode, RESET_RETRY_INTERVAL, UsagePollerService};
+    use crate::model::credential_ownership::{
+        CredentialIdentity, CredentialOwnership, CredentialOwnershipSummary,
+    };
     use crate::service::account::AccountService;
     use crate::store::account_store::AccountStore;
     use crate::store::db;
@@ -315,10 +333,10 @@ mod tests {
         );
         let now = Utc::now().timestamp_millis();
         let attempts = HashMap::new();
-        assert!(PollMode::ConfiguredAccounts.polls_cc_account(&account, now, &attempts));
+        assert!(PollMode::ConfiguredAccounts.polls_cc_account(&account, None, now, &attempts));
         let mut agy = account.clone();
         agy.platform = "antigravity".into();
-        assert!(!PollMode::ConfiguredAccounts.polls_cc_account(&agy, now, &attempts));
+        assert!(!PollMode::ConfiguredAccounts.polls_cc_account(&agy, None, now, &attempts));
         let disabled = Arc::new(UsagePollerService::new(
             account_svc.clone(),
             Duration::from_millis(1),
@@ -345,5 +363,160 @@ mod tests {
             connection.is_ok(),
             "legacy polling must still use its proxy"
         );
+    }
+
+    /// 构造符合持久校验规则的受管凭据归属 JSON，确保测试覆盖真实解码后的归属分支。
+    /// @param account_id 账号 ID。
+    /// @param owner 归属端（gateway 或 local）。
+    /// @param phase 归属阶段（ready/handoff/reauth/reconcile）。
+    /// @return 序列化后的归属 JSON 字符串。
+    fn ownership_record_json(account_id: i64, owner: &str, phase: &str) -> String {
+        let operation_id = format!("{account_id:032x}");
+        let record = CredentialOwnership {
+            protocol: 1,
+            account_id,
+            identity: CredentialIdentity {
+                deployment_id: "poller-ownership-fixture".into(),
+                environment_id: "0123456789abcdef0123456789abcdef".into(),
+                bench_account_id: account_id,
+                device_id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    .into(),
+                email: format!("ownership-{account_id}@example.invalid"),
+                account_uuid: format!("synthetic-uuid-{account_id}"),
+                organization_uuid: None,
+            },
+            owner: owner.into(),
+            phase: phase.into(),
+            generation: operation_id.clone(),
+            operation_id,
+            direction: "attach".into(),
+            lease_owner: None,
+        };
+        serde_json::to_string(&record).expect("ownership json")
+    }
+
+    /// 非 gateway/ready 受管账号被跳过不轮询，gateway/ready 与无归属记录账号仍进入轮询候选。
+    /// @return 测试成功无返回值。
+    #[tokio::test]
+    async fn skips_non_gateway_ready_ownership_accounts_and_polls_ready_or_unmanaged() {
+        install_default_drivers();
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        db::migrate(&pool, "sqlite").await.unwrap();
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let expired = json!({
+            "five_hour": {
+                "utilization": 90,
+                "resets_at": Utc::now() - ChronoDuration::seconds(1)
+            }
+        });
+
+        for (id, ownership) in [
+            (1, Some(("gateway", "reconcile"))),
+            (2, Some(("local", "ready"))),
+            (3, Some(("gateway", "handoff"))),
+            (4, Some(("gateway", "reauth"))),
+            (5, Some(("gateway", "ready"))),
+            (6, None),
+        ] {
+            sqlx::query("INSERT INTO accounts(id,name,email,token,device_id,status,auth_type,access_token,refresh_token,oauth_expires_at,proxy_url,auto_poll_usage,usage_data) VALUES($1,$2,$3,'synthetic','synthetic-device','active','oauth','synthetic','synthetic-refresh','2050-01-01T00:00:00Z',$4,1,$5)")
+                .bind(id)
+                .bind(format!("归属测试账号-{id}"))
+                .bind(format!("ownership-{id}@example.invalid"))
+                .bind(&proxy_url)
+                .bind(expired.to_string())
+                .execute(&pool)
+                .await
+                .unwrap();
+            if let Some((owner, phase)) = ownership {
+                sqlx::query(
+                    "INSERT INTO oauth_account_ownerships(account_id,record_json) VALUES($1,$2)",
+                )
+                .bind(id)
+                .bind(ownership_record_json(id, owner, phase))
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        }
+
+        let service = Arc::new(AccountService::new(
+            Arc::new(AccountStore::new(pool.clone(), "sqlite".into())),
+            Arc::new(MemoryStore::new()),
+            Arc::new(SettingsStore::new(pool)),
+        ));
+
+        // 先核对单账号候选判定覆盖全部归属组合。
+        let accounts = service.list_accounts().await.unwrap();
+        let now = Utc::now().timestamp_millis();
+        let empty_attempts = HashMap::new();
+        let sample = &accounts[0];
+        for mode in [PollMode::ResetWindows, PollMode::ConfiguredAccounts] {
+            for (owner, phase, expected) in [
+                ("gateway", "reconcile", false),
+                ("local", "ready", false),
+                ("gateway", "handoff", false),
+                ("gateway", "reauth", false),
+                ("gateway", "ready", true),
+            ] {
+                let summary = CredentialOwnershipSummary {
+                    protocol: 1,
+                    owner: owner.into(),
+                    phase: phase.into(),
+                };
+                assert_eq!(
+                    mode.polls_cc_account(sample, Some(&summary), now, &empty_attempts),
+                    expected,
+                    "owner={owner} phase={phase}"
+                );
+            }
+            assert!(mode.polls_cc_account(sample, None, now, &empty_attempts));
+        }
+
+        let connections = Arc::new(AtomicUsize::new(0));
+        let observed = connections.clone();
+        let responder = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = proxy.accept().await.unwrap();
+                let mut headers = [0; 4096];
+                stream.read(&mut headers).await.unwrap();
+                observed.fetch_add(1, Ordering::SeqCst);
+                stream
+                    .write_all(
+                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+
+        // ResetWindows 模式下仅 gateway/ready(5) 与无归属记录(6) 发起刷新，其余 4 个账号均跳过。
+        let reset_poller = UsagePollerService::for_resets(service.clone());
+        let mut attempts = HashMap::new();
+        timeout(Duration::from_secs(5), reset_poller.tick(&mut attempts))
+            .await
+            .unwrap();
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+        let mut polled_ids: Vec<i64> = attempts.keys().copied().collect();
+        polled_ids.sort_unstable();
+        assert_eq!(polled_ids, vec![5, 6]);
+
+        // ConfiguredAccounts 模式下同样仅轮询 5 与 6。
+        let configured_poller = UsagePollerService::new(service, Duration::from_secs(60), true);
+        let mut configured_attempts = HashMap::new();
+        timeout(
+            Duration::from_secs(5),
+            configured_poller.tick(&mut configured_attempts),
+        )
+        .await
+        .unwrap();
+        assert_eq!(connections.load(Ordering::SeqCst), 4);
+
+        responder.abort();
+        let _ = responder.await;
     }
 }

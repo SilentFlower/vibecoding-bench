@@ -1,5 +1,6 @@
 use crate::service::session_policy_block::{self, SessionPolicyBlockService};
 use axum::Error as AxumError;
+use axum::Json;
 use axum::body::{Body, to_bytes};
 use axum::extract::Request;
 use axum::http::{
@@ -13,10 +14,10 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use http_body_util::LengthLimitError;
 use percent_encoding::percent_decode_str;
-use serde_json::Value as JsonValue;
+use serde_json::{Value as JsonValue, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
 use std::future::Future;
 use std::io::Read;
@@ -1570,6 +1571,13 @@ impl GatewayService {
         if let Err(response) = self.filter_blocked_client_tools(&mut body_map).await {
             return Ok(response);
         }
+        // 与 /v1/messages 保持同一 Antigravity 模型判定边界：gemini-* 走 AGY 权限核验与本地计数，
+        // 避免落入 Claude 选号链路导致 AGY-only 令牌触发 503 与无意义 WARN 刷屏。
+        if is_antigravity_messages_model(&model_id) {
+            return self
+                .handle_agy_count_tokens_request(&model_id, &body_map, api_token)
+                .await;
+        }
         if let Some(mapped_model) = normalize_count_tokens_model_id(&model_id) {
             if let Some(obj) = body_map.as_object_mut() {
                 obj.insert(
@@ -1704,6 +1712,74 @@ impl GatewayService {
 
             exclude_ids.push(account.id);
         }
+    }
+
+    /// 处理 Antigravity（`gemini-*`）模型的 `/v1/messages/count_tokens` 请求。
+    /// 严守 API Token 状态、模型格式、请求体结构以及令牌允许的 AGY 账号与模型目录校验，
+    /// 通过后采用确定性本地 token 估算返回 Anthropic 标准 `{"input_tokens": N}` 响应。
+    ///
+    /// @param model_id 已校验非空的 `gemini-*` 模型 ID。
+    /// @param body_map 已清洗并过滤禁用工具后的请求体 JSON 对象。
+    /// @param api_token 入口鉴权解析的 API 令牌。
+    /// @return Anthropic 标准 JSON 计数响应或对应 4xx/5xx 错误响应。
+    async fn handle_agy_count_tokens_request(
+        &self,
+        model_id: &str,
+        body_map: &JsonValue,
+        api_token: Option<&ApiToken>,
+    ) -> Result<Response, AppError> {
+        let Some(token) = api_token else {
+            return Err(AppError::Unauthorized);
+        };
+        if token.status != ApiTokenStatus::Active {
+            return Err(AppError::Unauthorized);
+        }
+        validate_agy_count_tokens_model(model_id)?;
+        validate_agy_count_tokens_body(body_map)?;
+
+        let model_names = agy_count_tokens_model_names(model_id);
+        let candidates = self
+            .account_svc
+            .agy_candidates(token, &model_names, &BTreeSet::new())
+            .await?;
+        if candidates.is_empty() {
+            // 区分令牌无权访问任何 AGY 账号（返回 403）与已授权账号暂不可用（返回 503）。
+            let allowed = token.allowed_account_ids();
+            let blocked = token.blocked_account_ids();
+            let has_permitted_agy_account = self
+                .account_svc
+                .list_platform_accounts()
+                .await?
+                .into_iter()
+                .any(|account| {
+                    account.is_antigravity()
+                        && !blocked.contains(&account.id)
+                        && (allowed.is_empty() || allowed.contains(&account.id))
+                });
+            if !has_permitted_agy_account {
+                return Ok(anthropic_error_response(
+                    StatusCode::FORBIDDEN,
+                    "permission_error",
+                    "API token is not authorized for this model",
+                ));
+            }
+            debug!(
+                "agy count_tokens no available account: model={} token_id={}",
+                model_id, token.id
+            );
+            return Ok(anthropic_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "api_error",
+                "Service temporarily unavailable",
+            ));
+        }
+
+        let input_tokens = estimate_agy_count_tokens(body_map);
+        debug!(
+            "agy_count_tokens_local model={} token_id={} input_tokens={}",
+            model_id, token.id, input_tokens
+        );
+        Ok((StatusCode::OK, Json(json!({ "input_tokens": input_tokens }))).into_response())
     }
 
     /// 对已通过入口鉴权的 Claude Messages 执行公共设置。
@@ -1923,7 +1999,7 @@ impl GatewayService {
                 && path == "/v1/messages"
                 && body_map["model"]
                     .as_str()
-                    .is_some_and(|model| model.starts_with("gemini-"))
+                    .is_some_and(is_antigravity_messages_model)
         });
         if let Some((service, token)) = agy {
             let session = RequestSession::agy_messages(token.id, &native_header_map, &body_map);
@@ -5935,6 +6011,256 @@ fn normalize_count_tokens_model_id(model_id: &str) -> Option<&'static str> {
         "claude-haiku-4-5" => Some("claude-haiku-4-5-20251001"),
         _ => None,
     }
+}
+
+/// Antigravity 默认档位后缀，与 `service::gemini` 保持同一候选展开顺序。
+const AGY_COUNT_TOKENS_DEFAULT_TIERS: [&str; 5] = ["high", "medium", "low", "tiered", "xhigh"];
+
+/// 判定 Messages / count_tokens 入口的模型是否归属 Antigravity 平台。
+/// @param model 客户端请求的公开模型 ID。
+/// @return 以 `gemini-` 开头时返回 true，其余 Claude 等模型走原链路。
+fn is_antigravity_messages_model(model: &str) -> bool {
+    model.starts_with("gemini-")
+}
+
+/// 校验 Antigravity 模型名称字符集与长度，与 `service::gemini::validate_model` 保持一致。
+/// @param model 客户端请求的公开模型 ID。
+/// @return 合法返回 `Ok(())`，非法返回 400 错误。
+fn validate_agy_count_tokens_model(model: &str) -> Result<(), AppError> {
+    if model.is_empty()
+        || model.len() > 128
+        || !model
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+    {
+        return Err(AppError::BadRequest("模型名称无效".into()));
+    }
+    Ok(())
+}
+
+/// 校验 Antigravity `count_tokens` 请求体的基本结构合法性。
+/// @param body 已解析为 JSON 对象的请求体。
+/// @return 字段形状合法返回 `Ok(())`，否则返回 400 错误。
+fn validate_agy_count_tokens_body(body: &JsonValue) -> Result<(), AppError> {
+    let Some(messages) = body.get("messages").and_then(JsonValue::as_array) else {
+        return Err(AppError::BadRequest("messages must be an array".into()));
+    };
+    if !messages.iter().all(JsonValue::is_object) {
+        return Err(AppError::BadRequest(
+            "each message must be a JSON object".into(),
+        ));
+    }
+    if let Some(system) = body.get("system").filter(|value| !value.is_null())
+        && !system.is_string()
+        && !system.is_array()
+    {
+        return Err(AppError::BadRequest(
+            "system must be a string or an array".into(),
+        ));
+    }
+    if let Some(tools) = body.get("tools").filter(|value| !value.is_null())
+        && !tools.is_array()
+    {
+        return Err(AppError::BadRequest("tools must be an array".into()));
+    }
+    Ok(())
+}
+
+/// 展开无档位 `gemini-*` 基础型号对应的目录候选名列表，复用 AGY 账号能力目录匹配。
+/// @param model 客户端请求的公开模型 ID。
+/// @return 按优先顺序排列的候选模型名列表。
+fn agy_count_tokens_model_names(model: &str) -> Vec<String> {
+    let has_tier = model
+        .rsplit_once('-')
+        .is_some_and(|(_, tail)| AGY_COUNT_TOKENS_DEFAULT_TIERS.contains(&tail));
+    if !is_antigravity_messages_model(model) || has_tier {
+        return vec![model.to_string()];
+    }
+    let mut names = vec![model.to_string()];
+    names.extend(
+        AGY_COUNT_TOKENS_DEFAULT_TIERS
+            .iter()
+            .map(|tier| format!("{model}-{tier}")),
+    );
+    names
+}
+
+/// 按 UTF-8 字符估算文本的四分之一 token 权重。
+/// ASCII 字符按约 4 字符 ≈ 1 token（+1），非 ASCII（含 CJK/Emoji）按约 1 字符 ≈ 1 token（+4），
+/// 避免字节切片 panic 或低估中文提示词长度。
+/// @param text 待估算的 UTF-8 字符串。
+/// @return 四分之一 token 单位计数（饱和加法，永不溢出）。
+fn estimate_text_quarter_tokens(text: &str) -> u64 {
+    text.chars().fold(0u64, |acc, ch| {
+        let weight = if ch.is_ascii() { 1 } else { 4 };
+        acc.saturating_add(weight)
+    })
+}
+
+/// 迭代遍历任意 JSON 值并估算四分之一 token 权重，避免深层嵌套引发递归栈溢出。
+/// @param root 工具参数或 schema 等结构化 JSON 值。
+/// @return 四分之一 token 单位计数。
+fn estimate_json_quarter_tokens(root: &JsonValue) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![root];
+    while let Some(value) = stack.pop() {
+        match value {
+            JsonValue::Null | JsonValue::Bool(_) => {
+                total = total.saturating_add(4);
+            }
+            JsonValue::Number(num) => {
+                total = total.saturating_add(estimate_text_quarter_tokens(&num.to_string()).max(4));
+            }
+            JsonValue::String(text) => {
+                total = total.saturating_add(estimate_text_quarter_tokens(text).saturating_add(2));
+            }
+            JsonValue::Array(items) => {
+                total = total.saturating_add(2);
+                for item in items {
+                    stack.push(item);
+                }
+            }
+            JsonValue::Object(map) => {
+                total = total.saturating_add(2);
+                for (key, val) in map {
+                    // 缓存断点与签名属于传输元数据，不计入有效输入 token。
+                    if key == "cache_control" || key == "signature" {
+                        continue;
+                    }
+                    total =
+                        total.saturating_add(estimate_text_quarter_tokens(key).saturating_add(2));
+                    stack.push(val);
+                }
+            }
+        }
+    }
+    total
+}
+
+/// 按 Anthropic 内容字段（字符串或内容块数组）估算四分之一 token 权重。
+/// 使用显式栈展开嵌套 `tool_result.content`，并对图片/二进制文档采用固定或有界估算，
+/// 防止将大体积 base64 当作普通文本计数导致客户端误判上下文溢出。
+/// @param content `system` 或 `messages[].content` JSON 值。
+/// @return 四分之一 token 单位计数。
+fn estimate_content_blocks_quarter_tokens(content: &JsonValue) -> u64 {
+    const IMAGE_BLOCK_QUARTER_TOKENS: u64 = 1024 * 4;
+    const REDACTED_THINKING_QUARTER_TOKENS: u64 = 16;
+
+    let mut total = 0u64;
+    let mut stack = vec![content];
+    while let Some(node) = stack.pop() {
+        match node {
+            JsonValue::String(text) => {
+                total = total.saturating_add(estimate_text_quarter_tokens(text));
+            }
+            JsonValue::Array(items) => {
+                for item in items {
+                    stack.push(item);
+                }
+            }
+            JsonValue::Object(map) => match map.get("type").and_then(JsonValue::as_str) {
+                Some("text") => {
+                    if let Some(text) = map.get("text").and_then(JsonValue::as_str) {
+                        total = total.saturating_add(estimate_text_quarter_tokens(text));
+                    }
+                }
+                Some("thinking") => {
+                    if let Some(thinking) = map.get("thinking").and_then(JsonValue::as_str) {
+                        total = total.saturating_add(estimate_text_quarter_tokens(thinking));
+                    }
+                }
+                Some("redacted_thinking") => {
+                    total = total.saturating_add(REDACTED_THINKING_QUARTER_TOKENS);
+                }
+                Some("image") => {
+                    total = total.saturating_add(IMAGE_BLOCK_QUARTER_TOKENS);
+                }
+                Some("document") => {
+                    let source = map.get("source");
+                    let is_text = source
+                        .and_then(|s| s.get("type"))
+                        .and_then(JsonValue::as_str)
+                        == Some("text");
+                    let data = source
+                        .and_then(|s| s.get("data"))
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or_default();
+                    if is_text {
+                        total = total.saturating_add(estimate_text_quarter_tokens(data));
+                    } else {
+                        // 二进制文档（如 PDF base64）按近似解码字节体积做有界估算。
+                        let decoded_bytes = (data.len() as u64 / 4).saturating_mul(3);
+                        let doc_tokens = (decoded_bytes / 1024).clamp(256, 8192);
+                        total = total.saturating_add(doc_tokens.saturating_mul(4));
+                    }
+                }
+                Some("tool_use") => {
+                    total = total.saturating_add(24);
+                    if let Some(name) = map.get("name").and_then(JsonValue::as_str) {
+                        total = total.saturating_add(estimate_text_quarter_tokens(name));
+                    }
+                    if let Some(input) = map.get("input") {
+                        total = total.saturating_add(estimate_json_quarter_tokens(input));
+                    }
+                }
+                Some("tool_result") => {
+                    total = total.saturating_add(16);
+                    if let Some(inner) = map.get("content") {
+                        stack.push(inner);
+                    }
+                }
+                _ => {
+                    total = total.saturating_add(estimate_json_quarter_tokens(node));
+                }
+            },
+            JsonValue::Null => {}
+            other => {
+                total = total.saturating_add(estimate_json_quarter_tokens(other));
+            }
+        }
+    }
+    total
+}
+
+/// 为 Antigravity 模型的 `/v1/messages/count_tokens` 计算确定性本地输入 token 估算值。
+/// 覆盖 `system`、`messages` 与 `tools` 字段，确保 UTF-8/CJK 安全、永不 panic 且结果至少为 1。
+/// @param body 已清洗并过滤禁用工具后的请求体 JSON 对象。
+/// @return 估算的 `input_tokens` 数量（>= 1）。
+fn estimate_agy_count_tokens(body: &JsonValue) -> u64 {
+    let mut quarter_tokens = 0u64;
+
+    if let Some(system) = body.get("system").filter(|value| !value.is_null()) {
+        let system_units = estimate_content_blocks_quarter_tokens(system);
+        if system_units > 0 {
+            quarter_tokens = quarter_tokens
+                .saturating_add(16)
+                .saturating_add(system_units);
+        }
+    }
+
+    if let Some(messages) = body.get("messages").and_then(JsonValue::as_array) {
+        for message in messages {
+            // 每条消息计入固定角色/信封开销，避免短消息被明显低估。
+            quarter_tokens = quarter_tokens.saturating_add(16);
+            if let Some(role) = message.get("role").and_then(JsonValue::as_str) {
+                quarter_tokens = quarter_tokens.saturating_add(estimate_text_quarter_tokens(role));
+            }
+            if let Some(content) = message.get("content") {
+                quarter_tokens =
+                    quarter_tokens.saturating_add(estimate_content_blocks_quarter_tokens(content));
+            }
+        }
+    }
+
+    if let Some(tools) = body.get("tools").and_then(JsonValue::as_array) {
+        for tool in tools {
+            quarter_tokens = quarter_tokens
+                .saturating_add(48)
+                .saturating_add(estimate_json_quarter_tokens(tool));
+        }
+    }
+
+    quarter_tokens.div_ceil(4).max(1)
 }
 
 fn apply_count_tokens_beta_header(
@@ -15704,6 +16030,377 @@ mod tests {
         assert_eq!(body["type"], "error");
         assert_eq!(body["error"]["type"], "invalid_request_error");
         assert_eq!(body["error"]["message"], "model is required");
+    }
+
+    /// 构造带真实模型目录的 Antigravity 合成账号，用于 count_tokens 路由与权限测试。
+    /// @param name 账号名称。
+    /// @param email 合成邮箱。
+    /// @param mappings 该账号可见的公开模型到原生枚举映射。
+    /// @return 初始化完成的 AGY 账号模型实例。
+    fn synthetic_agy_count_tokens_account(
+        name: &str,
+        email: &str,
+        mappings: Value,
+    ) -> Account {
+        let mut account = test_account();
+        account.id = 0;
+        account.name = name.into();
+        account.email = email.into();
+        account.platform = "antigravity".into();
+        account.status = AccountStatus::Active;
+        account.usage_data = json!({
+            "capabilities": {
+                "model_mappings": mappings
+            }
+        });
+        account.usage_fetched_at = Some(Utc::now());
+        account
+    }
+
+    /// 构造指定请求体与 User-Agent 的 `/v1/messages/count_tokens` 请求。
+    /// @param raw 原始请求体字节。
+    /// @param ua 客户端 User-Agent。
+    /// @return POST count_tokens 请求。
+    fn count_tokens_raw_request(raw: Vec<u8>, ua: &str) -> Request {
+        Request::builder()
+            .method("POST")
+            .uri(COUNT_TOKENS_PATH)
+            .header("content-type", "application/json")
+            .header("user-agent", ua)
+            .body(Body::from(raw))
+            .unwrap()
+    }
+
+    /// AGY-only API Token 对 `gemini-4-neon` 调用 count_tokens 走本地确定性估算返回 200，不触达 Anthropic 上游。
+    /// @return 测试成功无返回值。
+    #[tokio::test]
+    async fn count_tokens_agy_model_with_agy_only_token_returns_local_input_tokens() {
+        // 使用不可达端口作为 Anthropic 上游地址，确保 AGY count_tokens 不会误发上游请求。
+        let (service, account_store) = test_gateway_service_with_cache_store_and_urls(
+            Arc::new(MemoryStore::new()),
+            "http://127.0.0.1:1".into(),
+            String::new(),
+        )
+        .await;
+        let mut agy_a = synthetic_agy_count_tokens_account(
+            "agy-26",
+            "agy26@example.invalid",
+            json!({
+                "gemini-4-neon-high": "MODEL_GEMINI_4_NEON_HIGH",
+                "gemini-4-neon-xhigh": "MODEL_GEMINI_4_NEON_XHIGH"
+            }),
+        );
+        let mut agy_b = synthetic_agy_count_tokens_account(
+            "agy-27",
+            "agy27@example.invalid",
+            json!({
+                "gemini-4-neon-high": "MODEL_GEMINI_4_NEON_HIGH"
+            }),
+        );
+        account_store.create(&mut agy_a).await.unwrap();
+        account_store.create(&mut agy_b).await.unwrap();
+
+        let agy_only_token = ApiToken {
+            id: 101,
+            name: "agy-only-token".into(),
+            token: "synthetic-agy-only".into(),
+            allowed_accounts: format!("{},{}", agy_a.id, agy_b.id),
+            blocked_accounts: String::new(),
+            status: ApiTokenStatus::Active,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        let payload = json!({
+            "model": "gemini-4-neon",
+            "system": [{"type": "text", "text": "你是资深架构师，请给出精简结论。"}],
+            "messages": [
+                {"role": "user", "content": "请分析这段 Rust 异步代码 🦀"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": "call_1", "name": "Read", "input": {"path": "src/main.rs"}}
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "call_1", "content": "fn main() {}"}
+                    ]
+                }
+            ],
+            "tools": [
+                {
+                    "name": "Read",
+                    "description": "Read a file from workspace",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}}
+                    }
+                },
+                {
+                    "name": "Artifact",
+                    "description": "Blocked tool should be stripped before estimation",
+                    "input_schema": {"type": "object"}
+                }
+            ]
+        });
+
+        let response = service
+            .handle_count_tokens_request(
+                count_tokens_raw_request(serde_json::to_vec(&payload).unwrap(), "AI-Hub-Monitor/1.0"),
+                Some(&agy_only_token),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = body::to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        let count = value["input_tokens"].as_u64().expect("input_tokens u64");
+        assert!(count >= 1);
+        assert_eq!(value.as_object().unwrap().len(), 1);
+
+        // 显式档位型号同样命中目录并返回相同确定性结果。
+        let mut tiered_payload = payload.clone();
+        tiered_payload["model"] = json!("gemini-4-neon-xhigh");
+        let tiered_resp = service
+            .handle_count_tokens_request(
+                count_tokens_raw_request(
+                    serde_json::to_vec(&tiered_payload).unwrap(),
+                    "AI-Hub-Monitor/1.0",
+                ),
+                Some(&agy_only_token),
+            )
+            .await;
+        assert_eq!(tiered_resp.status(), StatusCode::OK);
+        let tiered_bytes = body::to_bytes(tiered_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let tiered_value: Value = serde_json::from_slice(&tiered_bytes).unwrap();
+        assert_eq!(tiered_value["input_tokens"].as_u64(), Some(count));
+
+        // 强制指定被禁用的客户端工具仍按现有策略返回 400。
+        let mut forced_blocked = payload;
+        forced_blocked["tool_choice"] = json!({"type": "tool", "name": "Artifact"});
+        let blocked_resp = service
+            .handle_count_tokens_request(
+                count_tokens_raw_request(
+                    serde_json::to_vec(&forced_blocked).unwrap(),
+                    "AI-Hub-Monitor/1.0",
+                ),
+                Some(&agy_only_token),
+            )
+            .await;
+        assert_eq!(blocked_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// Antigravity `count_tokens` 严守鉴权、令牌账号范围、模型目录权限、访问策略与非法 JSON 校验（返回 4xx）。
+    /// @return 测试成功无返回值。
+    #[tokio::test]
+    async fn count_tokens_agy_rejects_unauthorized_models_tokens_and_invalid_requests() {
+        let (service, account_store) = test_gateway_service_with_cache_store_and_urls(
+            Arc::new(MemoryStore::new()),
+            "http://127.0.0.1:1".into(),
+            String::new(),
+        )
+        .await;
+        let mut cc = test_account();
+        cc.id = 0;
+        account_store.create(&mut cc).await.unwrap();
+        let cc_id = cc.id;
+        let mut agy = synthetic_agy_count_tokens_account(
+            "agy-26",
+            "agy26-auth@example.invalid",
+            json!({
+                "gemini-4-neon-high": "MODEL_GEMINI_4_NEON_HIGH"
+            }),
+        );
+        account_store.create(&mut agy).await.unwrap();
+
+        let agy_token = ApiToken {
+            id: 201,
+            name: "agy-token".into(),
+            token: "synthetic-agy-auth".into(),
+            allowed_accounts: agy.id.to_string(),
+            blocked_accounts: String::new(),
+            status: ApiTokenStatus::Active,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let cc_only_token = ApiToken {
+            id: 202,
+            name: "cc-only-token".into(),
+            token: "synthetic-cc-only".into(),
+            allowed_accounts: cc_id.to_string(),
+            blocked_accounts: String::new(),
+            status: ApiTokenStatus::Active,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let disabled_token = ApiToken {
+            status: ApiTokenStatus::Disabled,
+            ..agy_token.clone()
+        };
+
+        let valid_body = serde_json::to_vec(&json!({
+            "model": "gemini-4-neon",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+
+        // 1. 不在 AGY 模型目录内的未授权/未知模型 -> 404
+        let unknown_model_body = serde_json::to_vec(&json!({
+            "model": "gemini-999-unauthorized",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let resp = service
+            .handle_count_tokens_request(
+                count_tokens_raw_request(unknown_model_body, "AI-Hub-Monitor/1.0"),
+                Some(&agy_token),
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // 2. 仅绑定 Claude 账号的令牌请求 AGY 模型 -> 403
+        let resp = service
+            .handle_count_tokens_request(
+                count_tokens_raw_request(valid_body.clone(), "AI-Hub-Monitor/1.0"),
+                Some(&cc_only_token),
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 3. 缺失令牌或已停用令牌 -> 401
+        for token in [None, Some(&disabled_token)] {
+            let resp = service
+                .handle_count_tokens_request(
+                    count_tokens_raw_request(valid_body.clone(), "AI-Hub-Monitor/1.0"),
+                    token,
+                )
+                .await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // 4. 非法 JSON / 非对象 JSON / 非法模型名 / 缺少或非法 messages/system/tools -> 400
+        for bad_raw in [
+            b"{invalid-json".to_vec(),
+            b"[1,2,3]".to_vec(),
+            serde_json::to_vec(&json!({
+                "model": "gemini-bad/model",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .unwrap(),
+            serde_json::to_vec(&json!({
+                "model": "gemini-4-neon"
+            }))
+            .unwrap(),
+            serde_json::to_vec(&json!({
+                "model": "gemini-4-neon",
+                "messages": "not-an-array"
+            }))
+            .unwrap(),
+            serde_json::to_vec(&json!({
+                "model": "gemini-4-neon",
+                "messages": [123]
+            }))
+            .unwrap(),
+            serde_json::to_vec(&json!({
+                "model": "gemini-4-neon",
+                "system": 42,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .unwrap(),
+            serde_json::to_vec(&json!({
+                "model": "gemini-4-neon",
+                "tools": {"name": "Read"},
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .unwrap(),
+        ] {
+            let resp = service
+                .handle_count_tokens_request(
+                    count_tokens_raw_request(bad_raw, "AI-Hub-Monitor/1.0"),
+                    Some(&agy_token),
+                )
+                .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
+
+        // 5. UA 访问策略拒绝同样生效，不被 AGY 本地计数绕过 -> 403
+        service
+            .settings_store
+            .upsert_many(&HashMap::from([(
+                "allowed_user_agents".into(),
+                "claude-cli/*".into(),
+            )]))
+            .await
+            .unwrap();
+        service.reload_access_policy().await.unwrap();
+        let rejected = service
+            .handle_count_tokens_request(
+                count_tokens_raw_request(valid_body, "disallowed-client/1.0"),
+                Some(&agy_token),
+            )
+            .await;
+        assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// 验证本地估算函数对空消息、UTF-8/CJK/Emoji、`system`、`tools` 与大图片 base64 的确定性与安全性。
+    /// @return 测试成功无返回值。
+    #[test]
+    fn count_tokens_agy_estimator_handles_utf8_cjk_tools_system_and_media_safely() {
+        let empty = json!({"model": "gemini-4-neon", "messages": []});
+        assert_eq!(super::estimate_agy_count_tokens(&empty), 1);
+
+        let ascii = json!({
+            "model": "gemini-4-neon",
+            "messages": [{"role": "user", "content": "hello world"}]
+        });
+        let ascii_tokens = super::estimate_agy_count_tokens(&ascii);
+        assert_eq!(ascii_tokens, super::estimate_agy_count_tokens(&ascii));
+        assert!(ascii_tokens > 1);
+
+        let cjk = json!({
+            "model": "gemini-4-neon",
+            "messages": [{"role": "user", "content": "你好世界，请分析这段多字节文本🦀🚀"}]
+        });
+        let cjk_tokens = super::estimate_agy_count_tokens(&cjk);
+        assert!(cjk_tokens > ascii_tokens);
+
+        let mut with_system = cjk.clone();
+        with_system["system"] = json!("系统提示：输出中文技术摘要");
+        let with_system_tokens = super::estimate_agy_count_tokens(&with_system);
+        assert!(with_system_tokens > cjk_tokens);
+
+        let mut with_tools = with_system.clone();
+        with_tools["tools"] = json!([{
+            "name": "Read",
+            "description": "读取指定路径文件",
+            "input_schema": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"]
+            }
+        }]);
+        let with_tools_tokens = super::estimate_agy_count_tokens(&with_tools);
+        assert!(with_tools_tokens > with_system_tokens);
+
+        // 大体积 base64 图片按固定图片权重估算，不把 base64 文本误算成数万 token。
+        let large_base64 = "A".repeat(120_000);
+        let with_image = json!({
+            "model": "gemini-4-neon",
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/png", "data": large_base64}
+                }]
+            }]
+        });
+        let image_tokens = super::estimate_agy_count_tokens(&with_image);
+        assert!((1024..2048).contains(&image_tokens));
     }
 
     #[test]
