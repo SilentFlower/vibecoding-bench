@@ -411,9 +411,11 @@ impl ReceiptStore {
                 .bind(&previous.key).bind(attempt).execute(&self.0).await.map_err(storage_error)?;
             return Ok(());
         }
+        // 发送前撤回只归还本次发送权。原轮并发落盘的停放证明和作用域仍然有效。
         sqlx::query(
             "UPDATE agy_tool_receipts SET phase=CASE WHEN $1='waiting' AND source_closed=1 THEN 'ready' ELSE $1 END,
-                attempt_id=$2,body_key=$3,recovered=$4,session_scope=$5
+                attempt_id=$2,body_key=$3,recovered=$4,
+                session_scope=CASE WHEN source_closed=1 AND session_scope LIKE 'tui:parked:%' THEN session_scope ELSE $5 END
              WHERE batch_key=$6 AND attempt_id=$7 AND phase='sending'",
         )
         .bind(&previous.phase).bind(&previous.attempt).bind(&previous.body)
@@ -486,10 +488,14 @@ impl ReceiptStore {
         active: &str,
         parked: &str,
     ) -> Result<bool, AppError> {
+        // 暂存结果和绑定跟随轮之间可能已取得发送权。此时只交接原轮的停放证明，
+        // 保留 sending、请求编号和正文摘要，避免并发重试抢到第二份发送权。
         let row = sqlx::query(
-            "UPDATE agy_tool_receipts SET source_closed=1,phase='ready',session_scope=$4
+            "UPDATE agy_tool_receipts SET source_closed=1,
+                phase=CASE WHEN phase='sending' THEN phase ELSE 'ready' END,session_scope=$4
              WHERE batch_key=$1 AND source_id=$2 AND session_scope IN ($3,$4)
-                AND phase IN ('waiting','ready')",
+                AND (phase IN ('waiting','ready') OR
+                    (phase='sending' AND session_scope=$3 AND source_closed=0 AND attempt_id<>''))",
         )
         .bind(key)
         .bind(source)
@@ -698,6 +704,66 @@ mod tests {
         let orphaned_entry = restarted.find(&direct_orphan_key).await.unwrap().unwrap();
         assert_eq!(orphaned_entry.phase, "orphaned");
         assert!(orphaned_entry.source_closed);
+
+        // 暂存成功后，原轮证明和发送权可能交错到达。停放不重开在途请求，撤回也不覆盖停放证明。
+        let late_calls = [json!({"id":"late-park","name":"Read","args":{}})];
+        let late_key = BatchKey::new(7, "fixture", &prefix, &late_calls);
+        let active = "tui:session";
+        let parked = "tui:parked:session";
+        let late = Receipt::new(&late_key, 18, active.into(), Some("late"), vec![None]);
+        assert!(store.insert(&late_key, &late).await.unwrap());
+        assert!(
+            store
+                .start_sending(&late, None, "owner", "result", active, false)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .source_parked(&late.key, "other", active, parked)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .source_parked(&late.key, "late", active, parked)
+                .await
+                .unwrap()
+        );
+        let held = restarted.find(&late_key).await.unwrap().unwrap();
+        assert_eq!(held.phase, "sending");
+        assert_eq!(held.attempt, "owner");
+        assert_eq!(held.body, "result");
+        assert_eq!(held.scope, parked);
+        assert!(held.source_closed);
+        assert!(
+            !store
+                .start_sending(&late, None, "racer", "result", parked, true)
+                .await
+                .unwrap()
+        );
+        store.restore_unsent(&late, "owner", false).await.unwrap();
+        let restored = restarted.find(&late_key).await.unwrap().unwrap();
+        assert!(restored.closed_tui_tool_source());
+        assert_eq!(restored.scope, parked);
+        assert!(
+            store
+                .start_sending(&restored, None, "next", "result", parked, true)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .transition(&late.key, "next", "sending", "success")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .source_parked(&late.key, "late", active, parked)
+                .await
+                .unwrap()
+        );
         pool.close().await;
     }
 

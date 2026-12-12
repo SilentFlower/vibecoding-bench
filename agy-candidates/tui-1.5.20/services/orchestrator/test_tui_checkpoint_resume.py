@@ -8,10 +8,11 @@ from pathlib import Path
 from queue import Queue
 import sqlite3
 import tempfile
+from threading import Event
 import time
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from agy_environment import clear_work_copies
@@ -76,6 +77,11 @@ class FixtureActor:
         """返回进程模拟状态。@return 存活标志。"""
         return self.alive_flag
 
+    def resume_tools(self, results, until, cancelled, *, on_delivered, **options):
+        """模拟原进程领取一批回执。@param results,until,cancelled,on_delivered,options 续轮参数。@return 合成答复。"""
+        assert results == [REPLY['parts'][0]['functionResponse']]
+        return self.ask('继续', until, cancelled, before_write=on_delivered)
+
     def close(self):
         """标记进程退出。@return 无。"""
         self.alive_flag = False
@@ -116,7 +122,7 @@ class CheckpointTests(TestCase):
         self.owner.emit = lambda kind, req=None, **kw: self.events.put((kind, req, kw))
         self.addCleanup(self.owner.close)
 
-    def _send(self, contents, *, messages=False, tools=False, fork=False, token=3, rejected=False):
+    def _submission(self, contents, *, messages=False, tools=False, fork=False, token=3):
         now = time.time_ns() // 1_000_000
         ident = str(uuid4())
         raw = dict(schema_version=1, type='submit', request_id=ident, api_token_id=token,
@@ -126,6 +132,11 @@ class CheckpointTests(TestCase):
                    model='gemini-3-flash', native_model='MODEL_GEMINI_3_FLASH', client_session=self.session,
                    messages_history=messages, tui_history_fork=fork, capture_enabled=False,
                    body={'contents': deepcopy(contents), **({'tools': [{'functionDeclarations': [TOOL]}]} if tools else {})})
+        return raw
+
+    def _send(self, contents, *, rejected=False, **options):
+        raw = self._submission(contents, **options)
+        ident = raw['request_id']
         self.owner.submit(raw)
         while True:
             kind, req, data = self.events.get(timeout=5)
@@ -251,6 +262,90 @@ class CheckpointTests(TestCase):
     def test_parked_tool(self):
         """同代停放有且仅有一次结果，原生调用不会重新派发。@return 无。"""
         self._finish(self._park(), 'parked_tool')
+
+    def test_tool_handoff_during_auto_park(self):
+        """覆盖暂存前后进入停放的两种顺序，原批次只在恢复后交付一次。@return 无。"""
+        for elapsed, staged in ((149.9, True), (150, False), (150, True), (150.1, False)):
+            with self.subTest(elapsed=elapsed, staged=staged):
+                self.session = uuid4().hex * 2
+                self._race_park(elapsed, staged)
+
+    def _race_park(self, elapsed, staged):
+        owner = self.owner
+        clock = Mock(wraps=time)
+        start = time.monotonic()
+        clock.monotonic.return_value = start
+        hot = elapsed < 150
+        closing, release = Event(), Event()
+        close = FixtureActor.close
+        pending_actor = None
+
+        def hold_close(actor):
+            if actor is pending_actor:
+                closing.set()
+                self.assertTrue(release.wait(5))
+            close(actor)
+
+        head = [{'role': 'user', 'parts': [{'text': '读取'}]}]
+        pending = [*head, {'role': 'model', 'parts': [{'functionCall': CALL}]}, REPLY]
+        parent = self._submission(head, tools=True, messages=True)
+        source = parent['request_id']
+        child = self._submission(pending, tools=True, messages=True)
+        child.update(previous_tool_attempt=source, previous_tool_revision=self.revision,
+                     credential_snapshot=deepcopy(parent['credential_snapshot']))
+        control = dict(request_id=str(uuid4()), previous_request_id=source, api_token_id=3,
+                       body=deepcopy(child['body']))
+        # 在发布待回填事件的同一把可重入锁内暂存，避免靠线程调度或 sleep 猜测临界位置。
+        emit = owner.emit
+
+        def on_event(kind, req=None, **data):
+            nonlocal pending_actor
+            emit(kind, req, **data)
+            if data.get('event', {}).get('native_tool_pending'):
+                pending_actor = self.actors[-1]
+                if staged:
+                    clock.monotonic.return_value = start + 149.9
+                    owner.finish_tools(control, Event())
+                if hot:
+                    owner.submit(child)
+                else:
+                    clock.monotonic.return_value = start + elapsed
+
+        with (patch.object(FixtureActor, 'close', hold_close), patch.object(owner, 'emit', on_event),
+              patch.object(tui_supervisor, 'time', clock), patch.object(tui_supervisor, 'MCP_HOT_WAIT_SECONDS', 150)):
+            try:
+                owner.submit(parent)
+                if not hot:
+                    self.assertTrue(closing.wait(5))
+                    if not staged:
+                        owner.finish_tools(control, Event())
+                    with self.assertRaisesRegex(InputError, 'agy_tui_tool_parking'):
+                        owner.submit(child)
+                    self.assertNotIn(child['request_id'], owner.jobs)
+                    self.assertIsNone(owner.jobs[source].following)
+            finally:
+                release.set()
+            with owner.condition:
+                self.assertTrue(owner.condition.wait_for(lambda: source in owner.finished, timeout=5))
+                if hot:
+                    self.assertTrue(owner.condition.wait_for(lambda: child['request_id'] in owner.finished, timeout=5))
+        events = []
+        while not self.events.empty():
+            events.append(self.events.get_nowait())
+        response, = [(kind, data.get('code')) for kind, req, data in events if req == control['request_id']]
+        self.assertEqual(response, ('tools_finished', None) if staged else ('control_error', 'tool_completion_pending'))
+        proof, = [data for kind, req, data in events if req == source and kind == 'job_finalized']
+        if hot:
+            self.assertNotIn('history_closed', proof)
+            emitted = [data['event']['type'] for kind, req, data in events
+                       if req == child['request_id'] and kind == 'native_event']
+            self.assertEqual(emitted.count('tool_results_delivered'), 1)
+            self.assertEqual(emitted.count('completed'), 1)
+            return
+        self.assertFalse(any(req == child['request_id'] for _, req, _ in events))
+        self.assertEqual(proof['history_closed']['request_id'], source)
+        self.assertEqual(proof['tui_diagnostic']['tool_park_reason'], 'hot_wait')
+        self._finish(pending, 'parked_tool')
 
     def test_parked_tool_after_upgrade(self):
         """跨代停放仍须核验原批次，再从隔离副本接续。@return 无。"""

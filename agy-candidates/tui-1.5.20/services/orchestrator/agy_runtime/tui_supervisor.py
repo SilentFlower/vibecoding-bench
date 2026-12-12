@@ -1638,7 +1638,10 @@ class TuiSupervisor:
             raise InputError('agy_tui_session_busy')
         if relayed is not None:
             self._record_refresh(relayed)
-        if original.park_requested or original.cancelled.is_set() or time.monotonic() >= original.until:
+        if original.park_requested:
+            # tools_finished 仅确认暂存。接续到达时可能已经开始关进程，交由网关核对原轮的停放证明。
+            raise InputError('agy_tui_tool_parking')
+        if original.cancelled.is_set() or time.monotonic() >= original.until:
             raise InputError('agy_tui_history_cancelled')
         if any(value[key] != original.value[key] for key in ('model', 'native_model')):
             raise InputError('agy_tui_session_model_changed')
@@ -1700,7 +1703,10 @@ class TuiSupervisor:
                     # 已登记的跟随轮独占交付权。同文控制请求可重读已有回执。
                     if not job.receipt or job.receipt[0] != key:
                         raise InputError('agy_tui_session_busy')
-                elif job.park_requested or job.cancelled.is_set() or time.monotonic() >= job.until:
+                elif job.park_requested:
+                    # 返回已有的暂不可用信号，网关在原请求内等候 history_closed。
+                    raise InputError('tool_completion_pending')
+                elif job.cancelled.is_set() or time.monotonic() >= job.until:
                     raise InputError('agy_tui_history_cancelled')
                 elif not job.calls:
                     raise InputError('agy_tui_history_unverified')
@@ -2546,6 +2552,8 @@ class TuiSupervisor:
                     if (original.park_requested or auto_park) and not cancelled.is_set():
                         if diagnostic is not None:
                             diagnostic.facts['tool_park_reason'] = 'requested' if original.park_requested else 'hot_wait'
+                        # 与 finish_tools 和 _attach 共用条件锁。先关闭热接续入口，再在锁外关进程、写检查点。
+                        original.park_requested = True
                         latest = self.refresh_snapshot if original.relay_enabled else None
                         park_expires = min(max(expires_at, latest['expires_at']) if latest else expires_at, cap_ms)
                         raise ParkToolTurn({'prefix_count': prefix_count, 'prefix_key': prefix_key,

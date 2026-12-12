@@ -3448,6 +3448,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - **V2 监督器握手、150s 主动停放与本地拒调速失败**：`supervisor_ready` 握手声明 `tui_credential_relay = owner.relay is not None`，且 `native_tui_credential_relay` 与 `original.relay_enabled` 同口径。工具热等待达 `MCP_HOT_WAIT_SECONDS = 150`（为原厂 180s MCP 超时预留 30s 裕量）且未超 1h 停放上限时主动触发 `ParkToolTurn`；`tui_caller_tools.py`/`interactive.py` 投递前执行 `native_turn_expired()` 二次校验防盲写 `reply-*`。`CallerTools.observe()` 无 `call-*` 时核对 planned 声明与只读 DB `step_type=132 AND status IN (4,7)` 本地拒调，立即抛出 `native_tool_rejected_locally`。普通非建议轮次遇空 `PLANNER_RESPONSE` 暂存 `pending_empty_step` 并在 `EMPTY_OUTPUT_RETRY_GRACE_SECONDS = 2.0` 内宽限重试；内置工具参数对齐按 `INTERNAL_TOOL_DB_TIMEOUT = 1.5` 并剥离 `toolSummary` 后宽松比对。
 - **AstrBot 追问**　对已完成的 Gemini 原生轮，`_astrbot_history_key(contents, last)` 只允许用户轮末尾独立的 4.30.4 固定追问分片匹配 `ASTRBOT_STEER_SHA`。原始 `history_key` 与归档内容保持完整。仅将省略该分片的等价整段摘要写入 `astrbot_history_key` 和分叉索引。普通系统提醒、图片及调用历史仍须一致。
 - **受管安装**　`clear_work_copies(..., upgrade=True)` 只在角色停机后按 `session.json.restart` 交接该代对话库与 WAL。远端在安装门禁内通过 `fence_for_install` 执行，二次摘除仅保留已交接副本。旧节点首升、变更内核、普通维护与回退使用原清理和历史恢复。新代无已有状态时才按同账号、同环境、上一代、令牌及显式键定位。再核对模型、内核修订、工具、提示、历史和防重回执。
+- **停放互斥**　`follow` 在 `self.condition` 锁内裁决。已登记的 `original.following` 取得热接续权。自动停放先将 `original.park_requested = True`，再移出锁关闭进程。仅在检查点写入成功后签发 `history_closed`。
 - **工具恢复**　原工具结果先过期限、凭据代次、调用身份和前文核对。`tui_native_history.resume_copy` 以只读快照复制到全新工作区，校验原生计划步骤和首次工具绑定的 `planner_sha256`，仅在副本上把待回填计划及结果作为已结束文字步骤保存。新进程使用当前准入的凭据，写入前从本次启动日志核对原生会话 UUID。
 - **只读快照**　`supervisor_ready.tui_shadow_session=true` 声明支持 `submit.shadow_session`。只读键与账号、环境及代次、API 令牌共同生成查找范围。它与 `client_session` 互斥，写入范围始终为空。仅重新识别为 `away_summary` 或 `suggestion` 的 Messages 历史可查找空闲就绪检查点。核对模型、工具能力、系统提示和历史。两者均允许 `exact`，仅摘要允许 `tail`。通过 `history-workspaces/` 找到分叉后也按相同规则核对。用 `?mode=ro` 和 `sqlite3.backup()` 克隆至固定 `<candidate_scope>/shadow/`，核对末步并在收口时清理。通过 `shadow_attached` 互斥借用。满载时先回收其他空闲进程，单工位仍可释放原进程。
 - **竞态治理、系统词锚定与 Gemini 分叉工作区复用**：`_reap` 与同作用域换代拆解持锁关闭消除 502 竞态；`stop_history_key` 故障/取消落盘分支仅在 `previous` 为已冻结检查点（`ready` / `stop_history_key` / `parked_tool`）时沿用 prior 系统词摘要，裸 `phase='empty'` 占位后次轮取消落盘须保留本轮 `agent_system_sha256`、`effective_progress_prompt` 与 `effective_subagent_prompt`，杜绝永久 409 `agy_tui_system_prompt_session_changed`。`_history_workspace` 路由与 `history_prompt_key` 延续同时向 Gemini 协议（`messages_history=False`）开放，使 Gemini 分叉后的续轮直接热复用分叉工作区与前缀缓存。
@@ -3459,6 +3460,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 | `remaining_fraction` 省略且 `resetTime` 合法（> 1970） | 还原为 `0.0`（已耗尽），避免误显未知 |
 | `resetTime <= 1970-01-01T00:00:00Z` | 归一化为 `None`，禁止触发过期刷新循环 |
 | 验证链接非 `https://accounts.google.com/` 或含控制字符/子域仿冒 | 丢弃链接，仅保留受控中文错误文案 |
+| 关闭期间收到 `finish_tools` 或 `_attach` | 前者以 `tool_completion_pending` 通知网关等候，后者在登记前拒绝并返回 `agy_tui_tool_parking` |
 | MCP 热等待达 150s 且未超停放上限 | 主动 `ParkToolTurn` + 认证 `history_closed`，交由网关原子转停放 |
 | DB 出现 `step_type=132 status IN (4,7)` 且无 `call-*` | 立即抛出 `native_tool_rejected_locally` 快速失败 |
 | 旧库末步推进、同一模型步骤内容漂移、受管快照缺失 | 放弃副本，沿用原有完整历史恢复 |
@@ -3469,6 +3471,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 
 ### 5. Scenarios and Examples
 
+- 仅有 `job.receipt` 时结果仍在暂存。若关闭期间再写入 `following`，清理逻辑会给未执行的续轮发出孤立终态。应由网关在核验停放证明后恢复。
 - 禁止泛化删除任意 `<system_reminder>`。例如模型输出或工具结果变化时须按原规则隔离。固定引导省略只在完整等价摘要匹配时接续。
 - 携带工具声明的离席摘要也可匹配已启用同类工具能力的检查点。克隆成功后只在副本续接，主会话检查点保持原样。上游缓存读取以实际用量为准。
 - 边界：Gemini 协议会话历史中曾调用过工具，因客户端裁剪触发 `tui_history_fork=True` 在新工作区冷灌成功后，下一轮普通续问经 `_history_workspace` 与 `history_prompt_key` 直接命中该分叉工作区热进程。
@@ -3478,6 +3481,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 
 - `services/orchestrator/test_agy_auth.py`：覆盖 1.5.20 统一认证、`/usage` 单容器、设备骨架持久化与防符号链接逃逸、proto3 零值与 1970 哨兵、Google 资格链接白名单（含 `evil.test`/控制字符/超长负例）。
 - `deploy/flower2api/test_agy_artifact.py`：覆盖 `supervisor_ready` `tui_credential_relay`、150s 主动停放、`native_turn_expired()`、`observe()` 本地拒调、空输出宽限重试、只读键隔离、并发占用、末步漂移与单工位回收及 `test_gemini_history_fork_reuses_forked_workspace_on_followup`。
+- `test_tool_handoff_during_auto_park` 用可控时钟和关闭屏障覆盖 149.9、150、150.1 秒，校验临界点前后只有热接续或检查点恢复之一交付原结果。
 - `agy-candidates/tui-1.5.20/services/orchestrator/test_tui_checkpoint_resume.py` 验证分叉追问、跨代就绪与停放恢复、重复或过期结果、同编号计划漂移、链接隔离和普通停机清理。
 - `agy-candidates/tui-1.5.20/services/orchestrator/test_tui_supervisor_reap_race.py` 与 `test_tui_supervisor_prompt_pin.py`：覆盖 `_reap` 换代竞态无锁关闭，以及裸 `empty` → 次轮取消 → 第三轮续接成功 → 真变更仍 409 全链路。
 

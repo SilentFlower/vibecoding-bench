@@ -1008,6 +1008,7 @@ impl AgyAttemptTrace {
             || matches!(
                 code,
                 "agy_tui_session_busy"
+                    | "agy_tui_tool_parking"
                     | "agy_tui_session_uncertain"
                     | "agy_tui_turn_cancelled"
                     | "invalid_access_snapshot"
