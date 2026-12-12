@@ -35,6 +35,7 @@ from cluster_profile_reader import profile_reader_source
 from cluster_execution_store import NodeExecutions
 from cluster_transport import NodeTransport
 from cluster_update_gate import NodeGateCommand
+from credential_ownership import is_static_gateway_reconcile, ownership_blocks_maintenance, remote_matches_static_gateway_reconcile
 from runtime_files import atomic_json, private_directory
 from system_update_gate import UPDATE_GATE
 from system_update_image_records import node_image_view, protection_keys
@@ -369,7 +370,8 @@ class NodeSynchronization:
         owner = getattr(self.runtime, 'credential_ownership', None)
         if owner:
             state = owner.state(migration['account_id'])
-            if state and (state.get('phase') != 'ready' or state.get('refresh_pending') or state.get('gateway_refresh_pending')):
+            # 静态等待人工重授权的网关持有对账态不涉及活跃交接或本地刷新写入，允许继续校验暂停迁移。
+            if ownership_blocks_maintenance(state):
                 return False
         lease = (self.gateway._request('GET', f'/admin/runtime/accounts/{account["cc2api_account_id"]}/lease')
             if account['cc2api_account_id'] is not None else {'active': 0, 'waiting': 0, 'importing': 0, 'holders': []})
@@ -466,7 +468,8 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
             owner = getattr(self.runtime, 'credential_ownership', None)
             if owner and account.get('deleted_at') is None:
                 state = owner.state(account['id'])
-                if state and (state.get('phase') != 'ready' or state.get('refresh_pending') or state.get('gateway_refresh_pending')):
+                # 静态等待人工重授权的网关持有对账态不阻塞节点同步，其余交接/重授权/本地刷新继续严格拦截。
+                if ownership_blocks_maintenance(state):
                     raise NodeSynchronizationWait('节点账号仍有凭据交接或刷新待确认')
         return result
 
@@ -623,6 +626,34 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
             return tui_install_scope(job['tui_install'], environment, node_id=job['node_id'])
         return None
 
+    def _static_gateway_reconcile_state(self, account: dict) -> dict | None:
+        """读取并核对账号是否处于静态等待人工重授权的网关持有对账态。
+
+        :param account: 中央账号快照。
+        :return: 属于静态网关待重授权对账态时返回归属记录，否则返回 ``None``。
+        """
+        owner = getattr(self.runtime, 'credential_ownership', None)
+        if not owner or account.get('deleted_at') is not None or account.get('id') is None:
+            return None
+        state = owner.state(account['id'])
+        return state if is_static_gateway_reconcile(state) else None
+
+    @staticmethod
+    def _lease_snapshot_idle(snapshot: dict) -> bool:
+        """核验网关租约快照没有任何在途活动、等待、导入、租约或未收口工具轮。
+
+        :param snapshot: 网关 ``GET /admin/runtime/accounts/{id}/lease`` 响应。
+        :return: 完全空闲时返回 ``True``，否则返回 ``False``。
+        """
+        return not (
+            snapshot.get('active')
+            or snapshot.get('waiting')
+            or snapshot.get('importing')
+            or snapshot.get('lease')
+            or snapshot.get('holders')
+            or snapshot.get('tui_pending') is True
+        )
+
     @contextmanager
     def _lease(self, account: dict, job: dict, *, allow_install_scope: bool = True):
         if job.get('platform_operation'):
@@ -655,7 +686,33 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                     or snapshot.get('active') != 0):
                 raise NodeSynchronizationWait('节点账号仍有API或原租约，等待原工作收口')
             self.gateway._request('POST', path, {'operation': 'release', **proof})
-        snapshot = self.gateway._request('POST', path, {'operation': 'prepare', 'owner': owner})
+        try:
+            snapshot = self.gateway._request('POST', path, {'operation': 'prepare', 'owner': owner})
+        except Exception as error:
+            cause = error.__cause__ if not isinstance(error, HTTPError) else error
+            state = self._static_gateway_reconcile_state(account)
+            if not (isinstance(cause, HTTPError) and cause.code == 503 and state is not None):
+                raise
+            remote = self.gateway._request('GET', f'/admin/accounts/{remote_id}/oauth-ownership')
+            if not remote_matches_static_gateway_reconcile(state, remote):
+                raise
+            # 网关在 phase='reconcile' 下已关闭凭据门禁并拒绝 node-sync 租约；
+            # 确认双端静态待重授权且网关完全空闲后，改由每次检查点复核静态对账与租约空闲。
+            latest = self.gateway._request('GET', path)
+            if not self._lease_snapshot_idle(latest):
+                raise NodeSynchronizationWait('节点账号仍有API或原租约，等待原工作收口') from None
+
+            def check_static_reconcile() -> None:
+                if self.stopping.is_set():
+                    raise NodeSynchronizationWait('节点服务正在关闭，原同步资料已保留')
+                if self._static_gateway_reconcile_state(account) is None:
+                    raise NodeSynchronizationWait('节点账号凭据状态已变化，等待原操作完成')
+                current_snapshot = self.gateway._request('GET', path)
+                if not self._lease_snapshot_idle(current_snapshot):
+                    raise NodeSynchronizationWait('节点账号仍有API或原租约，等待原工作收口')
+
+            yield check_static_reconcile
+            return
         holders = snapshot.get('holders')
         if not isinstance(holders, list) or len(holders) != 1 or holders[0].get('owner') != owner:
             raise NodeSynchronizationWait('节点API排空尚未确认，继续等待')
@@ -1203,13 +1260,32 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
             selected_release = values.get('V3_ACCOUNT_RELEASE') or values.get('V3_RELEASE')
             if not selected_release:
                 raise ValueError('节点恢复缺少实际账号镜像来源')
+            projected = {key: value for key, value in account.items() if key not in ('assignment_revision', 'assignment_phase')}
+            static_reconcile = self._static_gateway_reconcile_state(account) is not None
+            request = None
+            if static_reconcile:
+                request = self.service.build_preparation(projected, environment, job['node_key'], account['assignment_revision'],
+                    self.runtime, self.gateway, self.quota(account), cli_only=account.get('cc2api_account_id') is None)
+                gateway_config = getattr(request, 'gateway_config', None)
+                if isinstance(gateway_config, dict) and gateway_config.get('status') not in (None, 'active'):
+                    # 静态待重授权账号在网关非 active 时无法由远端 ensure 唤醒；保留已停机现场并同步中央状态，避免节点同步半路失败。
+                    with self.service.store.lock:
+                        connection = self.service.store.database()
+                        try:
+                            with connection:
+                                connection.execute(
+                                    "UPDATE account_environments SET state='stopped' WHERE environment_id=? AND account_id=? AND generation=?",
+                                    (environment['environment_id'], account['id'], environment['generation']))
+                        finally:
+                            connection.close()
+                    continue
             if preserve and scope and self.service.preparation_capabilities(job['node_id'], name)['restart']:
                 selected = self.service.docker(job['node_id']).images.get(values['V3_ACCOUNT_IMAGE'])
                 if not self._rebuilt_in_job(node, name, job, account, environment, scope, selected.id, selected_release):
                     node.migration_environment(name, {**scope, 'expected_image_id': selected.id}, 'restart-preserved')
-            projected = {key: value for key, value in account.items() if key not in ('assignment_revision', 'assignment_phase')}
-            request = self.service.build_preparation(projected, environment, job['node_key'], account['assignment_revision'],
-                self.runtime, self.gateway, self.quota(account), cli_only=account.get('cc2api_account_id') is None)
+            if request is None:
+                request = self.service.build_preparation(projected, environment, job['node_key'], account['assignment_revision'],
+                    self.runtime, self.gateway, self.quota(account), cli_only=account.get('cc2api_account_id') is None)
             peer = self.service.deliver_preparation(job['node_id'], name, request, operation_id=job['job_id'])
             if frozen_identity and self._cli_identity(node, name, environment, frozen_identity['version']) != frozen_identity['identity']:
                 raise ValueError('节点准备后原CLI设备或账号身份不一致')
@@ -1535,7 +1611,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 raise NodeSynchronizationWait('节点实际代次或持久执行登记仍需收口')
             if account.get('cc2api_account_id') is not None:
                 lease = self.gateway._request('GET', f'/admin/runtime/accounts/{account["cc2api_account_id"]}/lease')
-                if (lease.get('active') or lease.get('waiting') or lease.get('holders')
+                if (lease.get('active') or lease.get('waiting') or lease.get('lease') or lease.get('holders')
                         or lease.get('importing') or lease.get('tui_pending') is True):
                     raise NodeSynchronizationWait('节点账号API或租约仍在使用')
         remote = self.service.docker(node_row['id'])

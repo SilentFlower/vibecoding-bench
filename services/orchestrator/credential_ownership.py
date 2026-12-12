@@ -12,6 +12,75 @@ from typing import Callable
 from urllib.error import HTTPError
 
 
+def is_static_gateway_reconcile(record: dict | None) -> bool:
+    """判断凭据归属记录是否为静态等待人工重授权的网关持有对账态。
+
+    仅当刷新权仍由网关持有、阶段为 ``reconcile``、已落地阶段 ``stage='ready'``、
+    带有 ``gateway_refresh_pending=True`` 且不存在本地刷新或停用标记时返回 ``True``。
+    该状态下无活跃交接与容器 HOME 凭据写入，可由更新与节点同步在核验空闲后放行。
+
+    :param record: ``CredentialOwnership.state()`` 返回的归属记录或 ``None``。
+    :return: 属于静态网关待重授权对账态时返回 ``True``，其余情况返回 ``False``。
+    """
+    return bool(
+        isinstance(record, dict)
+        and record.get('owner') == 'gateway'
+        and record.get('phase') == 'reconcile'
+        and record.get('gateway_refresh_pending') is True
+        and not record.get('refresh_pending')
+        and not record.get('retired')
+        and record.get('stage') == 'ready'
+    )
+
+
+def ownership_blocks_maintenance(record: dict | None) -> bool:
+    """判断凭据归属状态是否必须阻塞平台更新或节点同步。
+
+    活跃交接（``handoff``）、重授权（``reauth``）、本地刷新（``refresh_pending``）、
+    未落地 ``stage`` 及非网关持有对账态均严格阻塞；仅无归属记录、正常 ``ready`` 态
+    或静态网关待重授权对账态允许进入后续排空与租约空闲核验。
+
+    :param record: ``CredentialOwnership.state()`` 返回的归属记录或 ``None``。
+    :return: 需要阻塞维护时返回 ``True``，允许继续排空检查时返回 ``False``。
+    """
+    if not record:
+        return False
+    if is_static_gateway_reconcile(record):
+        return False
+    return bool(
+        record.get('phase') != 'ready'
+        or record.get('refresh_pending')
+        or record.get('gateway_refresh_pending')
+        or record.get('stage', 'ready') != 'ready'
+    )
+
+
+def remote_matches_static_gateway_reconcile(record: dict | None, response: dict | None) -> bool:
+    """核验网关 ``oauth-ownership`` 响应与本地静态网关待重授权记录一致。
+
+    用于确认网关侧同样处于 ``owner='gateway'`` 且 ``phase='reconcile'``（已关闭凭据门禁），
+    以区分静态待重授权拒绝普通维护租约与其他异常或并发状态变化。
+
+    :param record: 本地 ``CredentialOwnership.state()`` 返回的归属记录。
+    :param response: 网关 ``GET /admin/accounts/{id}/oauth-ownership`` 原始响应。
+    :return: 双端均确认同一代次静态网关待重授权状态时返回 ``True``，否则返回 ``False``。
+    """
+    if not is_static_gateway_reconcile(record) or not isinstance(response, dict):
+        return False
+    if response.get('protocol') != 1:
+        return False
+    remote = response.get('ownership')
+    if not isinstance(remote, dict) or remote.get('owner') != 'gateway' or remote.get('phase') != 'reconcile':
+        return False
+    expected_generation = record.get('generation')
+    if expected_generation is not None and remote.get('generation') != expected_generation:
+        return False
+    expected_identity = (record.get('input') or {}).get('identity') if isinstance(record.get('input'), dict) else None
+    if expected_identity is not None and remote.get('identity') != expected_identity:
+        return False
+    return True
+
+
 class CredentialOwnership:
     """在既有账号锁内交接凭据；数据库锁只覆盖短事务。
 

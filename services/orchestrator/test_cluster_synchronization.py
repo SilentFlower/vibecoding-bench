@@ -1443,3 +1443,276 @@ class NodeSynchronizationTests(unittest.TestCase):
         })
         with self.assertRaisesRegex(ValueError, '原节点维护目标或配置已变化'):
             self.sync.install(self.installer, self.row['id'], 1)
+
+    @staticmethod
+    def _static_reconcile_record(account_id: int, gateway_id: int, environment_id: str) -> dict:
+        """构造静态等待人工重授权的网关持有对账记录。
+
+        :param account_id: 中央账号 ID。
+        :param gateway_id: 绑定网关账号 ID。
+        :param environment_id: 固定环境 ID。
+        :return: 完整静态待重授权归属记录。
+        """
+        return {
+            'schema': 1,
+            'account_id': account_id,
+            'remote_id': gateway_id,
+            'owner': 'gateway',
+            'phase': 'reconcile',
+            'stage': 'ready',
+            'generation': 'a' * 32,
+            'gateway_refresh_pending': True,
+            'refresh_pending': False,
+            'retired': False,
+            'input': {
+                'protocol': 1,
+                'operation_id': 'b' * 32,
+                'action': 'prepare',
+                'direction': 'attach',
+                'identity': {
+                    'deployment_id': 'synthetic',
+                    'environment_id': environment_id,
+                    'bench_account_id': account_id,
+                    'device_id': 'c' * 64,
+                    'email': f'acc-{account_id}@example.test',
+                    'account_uuid': f'uuid-{account_id}',
+                    'organization_uuid': f'org-{account_id}',
+                },
+                'expected_generation': None,
+                'source_refresh_sha256': 'd' * 64,
+                'lease_owner': None,
+            },
+            'original_binding': None,
+            'original_action': 'bind',
+            'created': False,
+        }
+
+    def test_rows_and_paused_environment_allow_only_static_gateway_reconcile(self) -> None:
+        """节点同步 _rows 与 _paused_environment 仅放行静态网关待重授权态，严格阻断其他危险归属态。:return: None。"""
+        acc, env, roles = self._seed_remote_cc(16, gateway_id=13, generation=5, state='stopped')
+        base = self._static_reconcile_record(16, 13, env['environment_id'])
+        current = {'record': dict(base)}
+        self.runtime.credential_ownership = SimpleNamespace(
+            state=lambda account_id: dict(current['record']) if account_id == 16 else None,
+        )
+
+        # 静态等待人工重授权态可安全通过 _rows。
+        rows = self.sync._rows(self.row['id'])
+        self.assertEqual([16], [item['account']['id'] for item in rows])
+
+        # _paused_environment 同样对静态网关待重授权态放行（后续仍核验暂停迁移租约与节点标记）。
+        migration = {
+            'operation_id': 'e' * 32,
+            'account_id': 16,
+            'source_node_id': self.row['id'],
+            'target_node_id': 99,
+            'phase': 'reconcile',
+            'record_json': json.dumps({
+                'environment_id': env['environment_id'],
+                'source_generation': 5,
+                'source_revision': 2,
+            }),
+        }
+        for container in roles:
+            container.attrs['State'] = {'Running': False, 'Pid': 0}
+        self.remote.containers.list.side_effect = lambda **options: roles
+        self.sync.gateway._request.return_value = {'active': 0, 'waiting': 0, 'importing': 0, 'holders': []}
+        self.node._command = Mock(return_value=json.dumps({'paused': True, 'environment': True}).encode())
+        with patch('cluster_synchronization.paused_migration_record', return_value=json.loads(migration['record_json'])), \
+                patch('cluster_synchronization.paused_migration_lease', return_value={'owner': 'node-migration:paused'}):
+            self.assertTrue(self.sync._paused_environment(migration, self.row['id']))
+
+            # 所有非静态危险态在 _rows 与 _paused_environment 均必须严格阻塞。
+            blocked_states = [
+                ('refresh_pending', {**base, 'refresh_pending': True}),
+                ('phase_handoff', {**base, 'phase': 'handoff'}),
+                ('phase_reauth', {**base, 'phase': 'reauth'}),
+                ('local_reconcile', {**base, 'owner': 'local'}),
+                ('stage_prepared', {**base, 'stage': 'prepared'}),
+                ('stage_importing', {**base, 'stage': 'importing'}),
+                ('stage_mirrored', {**base, 'stage': 'mirrored'}),
+                ('stage_missing', {k: v for k, v in base.items() if k != 'stage'}),
+                ('gateway_refresh_pending_false', {**base, 'gateway_refresh_pending': False}),
+                ('retired', {**base, 'retired': True}),
+            ]
+            for label, bad_state in blocked_states:
+                with self.subTest(case=label):
+                    current['record'] = bad_state
+                    with self.assertRaisesRegex(NodeSynchronizationWait, '凭据交接或刷新待确认'):
+                        self.sync._rows(self.row['id'])
+                    self.assertFalse(self.sync._paused_environment(migration, self.row['id']))
+
+    def test_install_completes_for_static_gateway_reconcile_under_gateway_503_and_preserves_state(self) -> None:
+        """节点同步遇到静态网关待重授权账号且网关拒绝 node-sync 租约(503)时，复核双端静态对账与空闲后完成换批且不破坏对账态。:return: None。"""
+        acc, live_env, roles = self._seed_remote_cc(16, gateway_id=13, generation=12, state='ready', release='old-account')
+        reconcile_record = self._static_reconcile_record(16, 13, live_env['environment_id'])
+        record_snapshot = json.dumps(reconcile_record, sort_keys=True)
+        current_state = {'record': dict(reconcile_record)}
+        self.runtime.credential_ownership = SimpleNamespace(
+            state=lambda account_id: dict(current_state['record']) if account_id == 16 else None,
+        )
+        lease_snapshot = {'holders': [], 'active': 0, 'waiting': 0, 'importing': 0, 'lease': None, 'tui_pending': False}
+        remote_ownership = {
+            'protocol': 1,
+            'ownership': {
+                'owner': 'gateway',
+                'phase': 'reconcile',
+                'generation': reconcile_record['generation'],
+                'identity': reconcile_record['input']['identity'],
+            },
+        }
+        gw_calls = []
+
+        def gateway_request(method, path, body=None, **kwargs):
+            gw_calls.append((method, path, body))
+            if path == '/admin/runtime/accounts/13/lease':
+                if method == 'GET':
+                    return dict(lease_snapshot)
+                if method == 'POST' and body and body.get('operation') == 'prepare':
+                    cause = HTTPError(f'http://gateway{path}', 503, 'Service Unavailable', {}, None)
+                    error = ConnectionError('cc2api 请求失败：账号凭据正在交接或需要核对，不能启动普通 CLI 作业')
+                    error.__cause__ = cause
+                    raise error
+            if method == 'GET' and path == '/admin/accounts/13/oauth-ownership':
+                return dict(remote_ownership)
+            if method == 'GET' and path == '/admin/runtime/accounts/13/config':
+                return {'account_id': 13, 'auth_type': 'oauth', 'status': 'active', 'proxy_url': ''}
+            raise AssertionError(f'意外网关请求 {method} {path} {body}')
+
+        self.sync.gateway._request.side_effect = gateway_request
+        switched = {'done': False}
+        new_image = self.account_image.attrs['Id']
+        new_control = Mock(id='new-control', status='running', labels={**self.old.labels, 'vibebench.release': 'new'})
+        new_control.name = self.name
+        new_control.attrs = {
+            'Image': 'new-control-image',
+            'Config': {'Env': ['V3_RELEASE=new', 'V3_ACCOUNT_RELEASE=new-account', 'V3_ACCOUNT_IMAGE=repo/account:new']},
+            'Mounts': [{'Destination': '/data', 'Source': self.fixture.config['data_root'], 'RW': True}],
+            'State': {'Running': True, 'Pid': 300},
+        }
+        self.remote.images.get.return_value = Mock(id=new_image)
+
+        def lookup(key):
+            if key == self.old.id or (key == self.name and not switched['done']):
+                return self.old
+            if key in (new_control.id, self.name) and switched['done']:
+                return new_control
+            for container in roles:
+                if key == container.id:
+                    return container
+            raise NotFound(key)
+
+        self.remote.containers.get.side_effect = lookup
+        self.remote.containers.list.side_effect = lambda **options: [self.old, *roles] if options.get('all') else []
+        for container in roles:
+            def _stop(c=container, **kw):
+                c.status = 'exited'
+                c.attrs['State'] = {'Running': False, 'Pid': 0}
+            container.stop.side_effect = _stop
+
+        self.node._command = Mock(return_value=json.dumps({'device_id': 'dev-16', 'account_uuid': 'uuid-16', 'source': 'home'}).encode())
+        self.node.fence_environment = Mock(side_effect=lambda container, payload: {'protocol': 1, **payload, 'phase': 'fenced'})
+        migration_ops = []
+
+        def migration_rpc(container, payload, op):
+            migration_ops.append(op)
+            if op == 'restore-source':
+                return {'protocol': 1, **payload, 'phase': 'restored'}
+            if op == 'restart-preserved':
+                return {'protocol': 1, 'node_key': self.row['node_key'], 'reused': True}
+            raise AssertionError(op)
+
+        self.node.migration_environment = Mock(side_effect=migration_rpc)
+        self.node.sender_socket = Mock(return_value=self.fixture.root / '16.sock')
+        self.service.preparation_capabilities = Mock(return_value={'files': True, 'restart': True})
+        self.service.build_preparation = Mock(side_effect=lambda a, e, *args, **kw: SimpleNamespace(
+            account=a, environment=e, gateway_config={'account_id': 13, 'auth_type': 'oauth', 'status': 'active'},
+        ))
+        self.service.deliver_preparation = Mock(return_value={
+            'protocol': 1, 'node_key': self.row['node_key'], 'assignment_revision': 2,
+            'environment': live_env, 'sender_address': '172.18.0.16',
+            'binding': {'account_id': 13, 'environment_id': live_env['environment_id'],
+                'generation': 12, 'release_id': 'new-account', 'secret': 's' * 40},
+        })
+        self.sync.version = lambda account: '2.1.293'
+        self.installer.prepare.side_effect = lambda *a, **kw: switched.update(done=True) or {
+            'state': 'prepared', 'release': 'new', 'account_release': 'new-account', 'protocol': 1,
+        }
+
+        with patch('cluster_synchronization.tui_install_record', return_value=None):
+            result = self.sync.install(self.installer, self.row['id'], 1)
+        self.assertEqual('ready', result['phase'])
+        self.assertEqual(['restore-source', 'restart-preserved'], migration_ops)
+        self.service.deliver_preparation.assert_called_once()
+        # 节点同步完成后，本地凭据归属记录保持原静态对账态不被改写。
+        self.assertEqual(record_snapshot, json.dumps(current_state['record'], sort_keys=True))
+        self.assertIn(('GET', '/admin/accounts/13/oauth-ownership', None), gw_calls)
+
+        # 若网关租约快照存在任何活跃/等待/租约，503 回退路径必须严格阻塞，不得绕过。
+        job = {'job_id': '9' * 32, 'accounts': [{'account': acc, 'environment': live_env}]}
+        for label, busy in [
+            ('active', {'active': 1}),
+            ('waiting', {'waiting': 1}),
+            ('importing', {'importing': 1}),
+            ('lease', {'lease': {'owner': 'login:sid', 'generation': 'g'}}),
+            ('tui_pending', {'tui_pending': True}),
+        ]:
+            with self.subTest(busy=label):
+                lease_snapshot.clear()
+                lease_snapshot.update({'holders': [], 'active': 0, 'waiting': 0, 'importing': 0, 'lease': None, 'tui_pending': False, **busy})
+                with self.assertRaises(NodeSynchronizationWait):
+                    with self.sync._lease(acc, job):
+                        self.fail('网关存在活动或租约时不应放行同步')
+
+        # 若远端 oauth-ownership 与本地静态对账记录不匹配（如已切入 reauth），必须透传 503 拒绝放行。
+        lease_snapshot.update({'holders': [], 'active': 0, 'waiting': 0, 'importing': 0, 'lease': None, 'tui_pending': False})
+        remote_ownership['ownership'] = {**remote_ownership['ownership'], 'phase': 'reauth'}
+        with self.assertRaises(ConnectionError):
+            with self.sync._lease(acc, job):
+                self.fail('远端归属已非 reconcile 时不应放行')
+
+        # 若同步期间本地归属状态切出静态待重授权，check 回调必须在下一步操作前立即阻断。
+        remote_ownership['ownership'] = {**remote_ownership['ownership'], 'phase': 'reconcile'}
+        with self.sync._lease(acc, job) as check:
+            check()
+            current_state['record'] = {**reconcile_record, 'phase': 'reauth'}
+            with self.assertRaisesRegex(NodeSynchronizationWait, '凭据状态已变化'):
+                check()
+
+    def test_restore_accounts_keeps_non_active_static_reconcile_stopped_without_failing(self) -> None:
+        """静态网关待重授权账号在网关已停用时，_restore_accounts 保留已停机现场并更新中央状态，避免节点同步半路失败。:return: None。"""
+        acc, live_env, _ = self._seed_remote_cc(21, gateway_id=23, generation=9, state='ready', release='old-account')
+        reconcile_record = self._static_reconcile_record(21, 23, live_env['environment_id'])
+        self.runtime.credential_ownership = SimpleNamespace(
+            state=lambda account_id: dict(reconcile_record) if account_id == 21 else None,
+        )
+        new_control = Mock(id='new-control', status='running')
+        new_control.attrs = {
+            'Config': {'Env': ['V3_RELEASE=new', 'V3_ACCOUNT_RELEASE=new-account', 'V3_ACCOUNT_IMAGE=repo/account:new']},
+        }
+        self.remote.containers.get.side_effect = lambda key: new_control if key == self.name else (_ for _ in ()).throw(NotFound(key))
+        scope = {
+            'operation_id': '8' * 32, 'node_key': self.row['node_key'], 'account_id': 21,
+            'environment_id': live_env['environment_id'], 'assignment_revision': 2, 'generation': 9,
+        }
+        job = {
+            'job_id': '8' * 32, 'node_id': self.row['id'], 'node_key': self.row['node_key'],
+            'journal': str(self.node.private / 'maintenance/current.json'),
+            'accounts': [{'account': acc, 'environment': live_env}],
+            'agy_accounts': [], 'fences': {'21': scope}, 'agy_fences': {},
+        }
+        self.node.migration_environment = Mock(return_value={'protocol': 1, **scope, 'phase': 'restored'})
+        self.service.build_preparation = Mock(return_value=SimpleNamespace(
+            account=acc, environment=live_env,
+            gateway_config={'account_id': 23, 'auth_type': 'oauth', 'status': 'disabled'},
+        ))
+        self.service.deliver_preparation = Mock(side_effect=AssertionError('网关非 active 静态对账账号不应调用 deliver_preparation'))
+        self.sync._restore_accounts(self.node, self.name, job, preserve=True)
+        self.node.migration_environment.assert_called_once_with(self.name, scope, 'restore-source')
+        self.service.deliver_preparation.assert_not_called()
+        with self.fixture.database() as connection:
+            state = connection.execute(
+                'SELECT state FROM account_environments WHERE environment_id=?', (live_env['environment_id'],),
+            ).fetchone()['state']
+        self.assertEqual('stopped', state)
+

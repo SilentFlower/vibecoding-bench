@@ -13,6 +13,7 @@ from sqlite3 import Error as DatabaseError
 from contextlib import ExitStack, contextmanager
 from threading import Event, Thread
 from pathlib import Path
+from urllib.error import HTTPError
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from docker.errors import DockerException, NotFound
@@ -24,6 +25,7 @@ from typing import Literal
 from account_isolation import ROLE_COLUMNS, ROLE_LABELS, role_container
 from account_update_identity import configured_release, image_origin
 from cpu_resources import read_resources, set_resources
+from credential_ownership import is_static_gateway_reconcile, ownership_blocks_maintenance, remote_matches_static_gateway_reconcile
 from native_kernel_upgrade import migrate_records, pending_upgrade, validate_records
 from native_sender import builtin_config
 from runtime_files import atomic_json
@@ -432,7 +434,8 @@ def runtime_snapshot(runtime, central_only: bool = False, control_only: bool = F
                 ownership = getattr(runtime, 'credential_ownership', None)
                 if ownership and account:
                     record = ownership.state(account['id'])
-                    if record and (record.get('phase') != 'ready' or record.get('refresh_pending') or record.get('gateway_refresh_pending')):
+                    # 静态等待人工重授权的网关持有对账态无在途交接与容器 HOME 写入，后续仍严格核验租约与活跃作业。
+                    if ownership_blocks_maintenance(record):
                         reasons.append('凭据交接或刷新结果尚未确认')
                 if account and account.get('cc2api_account_id'):
                     item['gateway_account_id'] = account['cc2api_account_id']
@@ -629,7 +632,8 @@ class AccountRolloutWaitingForReceipt(AccountRolloutWaiting):
 
 
 @contextmanager
-def _rollout_lease(runtime, gateway_id: int | None, owner: str, *, install_scope: dict | None = None):
+def _rollout_lease(runtime, gateway_id: int | None, owner: str, *, install_scope: dict | None = None,
+                   static_reconcile_account: dict | None = None):
     if gateway_id is None:
         yield None
         return
@@ -651,7 +655,27 @@ def _rollout_lease(runtime, gateway_id: int | None, owner: str, *, install_scope
         raise AccountRolloutWaitingForReceipt()
     if snapshot.get('waiting') and not install_scope:
         raise AccountRolloutWaiting()
-    proof = gateway._request('POST', path, {'operation': 'prepare', 'owner': owner}).get('lease')
+    try:
+        proof = gateway._request('POST', path, {'operation': 'prepare', 'owner': owner}).get('lease')
+    except Exception as error:
+        cause = error.__cause__ if not isinstance(error, HTTPError) else error
+        if not (isinstance(cause, HTTPError) and cause.code == 503 and static_reconcile_account is not None):
+            raise
+        ownership = getattr(runtime, 'credential_ownership', None)
+        state = ownership.state(static_reconcile_account['id']) if ownership else None
+        remote = gateway._request('GET', f'/admin/accounts/{gateway_id}/oauth-ownership')
+        if not remote_matches_static_gateway_reconcile(state, remote):
+            raise
+        # 网关在 phase='reconcile' 下已关闭凭据门禁并拒绝普通维护租约；
+        # 双端确认静态对账且网关完全空闲后，允许以无租约方式仅执行停机退场，不唤醒容器。
+        latest = gateway._request('GET', path)
+        if (latest.get('active') or latest.get('waiting') or latest.get('importing')
+                or latest.get('lease') or latest.get('holders') or latest.get('tui_pending') is True):
+            raise AccountRolloutWaiting() from None
+        yield None
+        if ownership and not is_static_gateway_reconcile(ownership.state(static_reconcile_account['id'])):
+            raise ValueError('账号凭据维护状态在滚动停机期间发生变化')
+        return
     if not proof or proof['owner'] != owner or not proof['exclusive']:
         raise AccountRolloutWaiting()
     identity = {'owner': owner, 'generation': proof['generation']}
@@ -711,8 +735,13 @@ def rollout_account(runtime, body: EnvironmentUpdate, record: dict) -> str:
         if gateway_id != entry['gateway_account_id']:
             return 'needs_check'
         runtime._check_node_fence(row)
+        static_reconcile = False
         if account and runtime.credential_ownership:
-            runtime.credential_ownership.guard(account)
+            # 静态等待人工重授权的网关持有对账账号仅允许在滚动更新时安全停机退场，不唤醒容器也不修改对账态。
+            if is_static_gateway_reconcile(runtime.credential_ownership.state(account['id'])):
+                static_reconcile = True
+            else:
+                runtime.credential_ownership.guard(account)
 
         checkpoint = runtime._root(row) / 'runtime/account-rollout.json'
         identity = {'operation_id': body.operation_id, 'environment_id': body.environment_id, 'original_generation': body.generation}
@@ -726,11 +755,12 @@ def rollout_account(runtime, body: EnvironmentUpdate, record: dict) -> str:
         target_image = record['target_image_id']
         install_scope = tui_install_scope(record, {**row, 'generation': entry['generation']}) if (
             'tui_install_nodes' in record and gateway_id is not None and not agy) else None
-        keep_stopped = (row['state'] == 'stopped' and not attempt) or bool(account and not account['enabled'])
+        has_roles = any(row.get(column) for column in ROLE_COLUMNS.values())
+        keep_stopped = (row['state'] == 'stopped' and not attempt) or bool(account and not account['enabled']) or static_reconcile
         if not attempt:
             if row['generation'] != body.generation:
                 return 'needs_check'
-            if keep_stopped and not install_scope:
+            if keep_stopped and not install_scope and not (static_reconcile and has_roles):
                 return 'stopped'
             roles = {role: row[column] for role, column in ROLE_COLUMNS.items()}
             if (image_origin(runtime, row) != entry['origin']
@@ -744,13 +774,14 @@ def rollout_account(runtime, body: EnvironmentUpdate, record: dict) -> str:
             return 'waiting'
 
         owner = f'maintenance:system-update:{body.operation_id}:{body.environment_id}'
-        with _rollout_lease(runtime, gateway_id, owner, install_scope=install_scope) as proof:
+        with _rollout_lease(runtime, gateway_id, owner, install_scope=install_scope,
+                            static_reconcile_account=account if static_reconcile else None) as proof:
             binding = {'cc2api_account_id': gateway_id} if gateway_id is not None else None
             if gateway_id is not None:
                 control = runtime.gateway._request('GET', f'/admin/accounts/{gateway_id}/work-control')
                 configuration = runtime.gateway._request('GET', f'/admin/runtime/accounts/{gateway_id}/config')
                 keep_stopped = keep_stopped or not control['work_enabled'] or configuration['status'] != 'active'
-                if keep_stopped and not install_scope:
+                if keep_stopped and not install_scope and not (static_reconcile and has_roles):
                     return 'stopped'
                 if agy and configuration.get('credential_state', {}).get('phase') != 'ready':
                     return 'waiting'
@@ -1087,6 +1118,11 @@ def system_updates_router(runtime_provider) -> APIRouter:
                         return {'environment_id':row['environment_id'],'generation':row['generation'],'state':row['state'],'origin':image_origin(runtime,row)}
                     if not account:
                         raise HTTPException(409, '环境缺少原始账号归属')
+                    ownership = getattr(runtime, 'credential_ownership', None)
+                    if ownership and is_static_gateway_reconcile(ownership.state(account['id'])):
+                        # 静态等待人工重授权的账号已移除旧角色并落为 stopped，不绕过凭据门禁唤醒容器。
+                        return {'environment_id': row['environment_id'], 'generation': row['generation'],
+                            'state': row['state'], 'origin': None}
                     row, _ = runtime.ensure(dict(account), prepare_sender=False)
         return {'environment_id': row['environment_id'], 'generation': row['generation'],
             'state': row['state'], 'origin': None if body.action == 'retire' else image_origin(runtime, row)}
