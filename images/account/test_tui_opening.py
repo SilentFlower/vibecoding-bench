@@ -168,3 +168,104 @@ const payload={type:'error',request_id:id,error:{type:'invalid_request_error',
                          input=script, text=True, capture_output=True, timeout=8,
                          env={**os.environ, "CLAUDE_CONFIG_DIR": folder, "FLOWER_TUI_DIRECT_REQUIRED": "0"})
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_transport_offer_chunks_large_body_under_limit_without_splitting_surrogates(self):
+        """2.1.293 传输层对小正文单发、大正文按 UTF-16 安全边界分段交付 /transport/offer，避免二次 JSON 编码超 10 MiB。@return 无。"""
+        script = r"""
+const assert = require('node:assert/strict')
+const http = require('node:http')
+const file = process.argv[2]
+const BODY_LIMIT = 10 * 1024 * 1024
+const CHUNK = 512 * 1024
+const received = []
+let maxWireBytes = 0
+
+class FakeFetchSession {
+  async fetch(input, init) {
+    return new Response(JSON.stringify({ok: true, len: init.body.length}), {
+      status: 200,
+      headers: {'content-type': 'application/json', 'request-id': 'req_ChunkTest'},
+    })
+  }
+}
+
+;(async () => {
+  const server = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', c => chunks.push(c))
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks)
+      maxWireBytes = Math.max(maxWireBytes, raw.length)
+      assert.ok(raw.length > 0 && raw.length <= BODY_LIMIT, `wire size ${raw.length} exceeded BODY_LIMIT`)
+      assert.equal(req.headers.authorization, 'Bearer test-egress-secret')
+      const body = JSON.parse(raw.toString('utf8'))
+      received.push({path: req.url, body})
+      res.writeHead(200, {'Content-Type': 'application/json'})
+      if (req.url === '/transport/offer') {
+        if (typeof body.body_part === 'string' && body.last !== true) {
+          res.end('{}')
+        } else {
+          res.end(JSON.stringify({ticket: 'tk_ok'}))
+        }
+      } else {
+        res.end('{}')
+      }
+    })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  process.env.FLOWER_TUI_LOOPBACK_PORT = String(port)
+  process.env.FLOWER_TUI_PROCESS_EGRESS = 'test-egress-secret'
+  process.env.FLOWER_TUI_DIRECT_REQUIRED = '1'
+  globalThis.Bun = { FetchSession: FakeFetchSession }
+  require(file)
+
+  const session = new globalThis.Bun.FetchSession()
+  const url = 'https://api.anthropic.com/v1/messages?beta=true'
+
+  // 1) 小正文：单次发送 {url, body}
+  const smallBody = JSON.stringify({model: 'claude-opus-5-5', messages: [{role: 'user', content: 'hi'}]})
+  const r1 = await session.fetch(url, {method: 'POST', body: smallBody})
+  assert.equal(r1.status, 200)
+  const smallOffers = received.filter(r => r.path === '/transport/offer')
+  assert.equal(smallOffers.length, 1)
+  assert.equal(smallOffers[0].body.body, smallBody)
+  assert.equal(smallOffers[0].body.body_part, undefined)
+
+  // 2) 大正文：在 512 KiB 边界放置 UTF-16 代理对 🪶，并包含高比例引号/反斜杠确保未分段时二次编码将超 10 MiB
+  received.length = 0
+  const prefix = 'a'.repeat(CHUNK - 1) + '🪶'
+  const escapedBlock = '"\\\\n\\"'.repeat(1_200_000)
+  const largeBody = JSON.stringify({model: 'claude-opus-5-5', text: prefix + escapedBlock})
+  assert.ok(Buffer.byteLength(JSON.stringify({url, body: largeBody})) > BODY_LIMIT, 'fixture must exceed 10 MiB unchunked')
+  const r2 = await session.fetch(url, {method: 'POST', body: largeBody})
+  assert.equal(r2.status, 200)
+  const offers = received.filter(r => r.path === '/transport/offer')
+  assert.ok(offers.length > 2, 'large body must be chunked')
+  let assembled = ''
+  for (let i = 0; i < offers.length; i++) {
+    const item = offers[i].body
+    assert.equal(item.url, url)
+    assert.equal(item.part, i)
+    assert.equal(item.last, i === offers.length - 1)
+    assert.equal(item.body, undefined)
+    // 验证任何分片尾字符都不是未配对的高代理项
+    const lastCode = item.body_part.charCodeAt(item.body_part.length - 1)
+    assert.ok(!(lastCode >= 0xD800 && lastCode <= 0xDBFF), `split surrogate at part ${i}`)
+    assembled += item.body_part
+  }
+  assert.equal(assembled, largeBody)
+  assert.ok(maxWireBytes < BODY_LIMIT, `max wire bytes ${maxWireBytes} must stay under BODY_LIMIT`)
+  const statuses = received.filter(r => r.path === '/transport/status')
+  assert.equal(statuses.length, 1)
+  assert.equal(statuses[0].body.ticket, 'tk_ok')
+
+  server.close()
+  process.exit(0)
+})().catch(e => { console.error(e); process.exit(1) })
+"""
+        with TemporaryDirectory() as folder:
+            result = run(["node", "-", str(Path(__file__).with_name("tui-mod") / "hooks/opening-usage.cjs")],
+                         input=script, text=True, capture_output=True, timeout=20,
+                         env={**os.environ, "CLAUDE_CONFIG_DIR": folder})
+        self.assertEqual(result.returncode, 0, result.stderr)

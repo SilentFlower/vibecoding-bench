@@ -413,7 +413,19 @@ if (NativeSession && process.env.FLOWER_TUI_DIRECT_REQUIRED === '1') {
       let ticket, webSearch, observation
       if (processEgress && new URL(url).hostname.toLowerCase().replace(/\.$/, '') === 'api.anthropic.com') {
         if (!model || init?.method !== 'POST' || typeof init.body !== 'string') throw new Error('模型目标未获准')
-        const permit = await transport('offer', {url, body: init.body})
+        let permit
+        if (init.body.length <= 512 * 1024) {
+          permit = await transport('offer', {url, body: init.body})
+        } else {
+          // 大上下文二次 JSON 编码会放大转义体积；按完整 UTF-16 码点分段交付许可副本，原 HTTPS 正文保持完整。
+          for (let offset = 0, part = 0; offset < init.body.length; part++) {
+            let end = Math.min(offset + 512 * 1024, init.body.length)
+            const tail = init.body.charCodeAt(end - 1)
+            if (end < init.body.length && end - offset > 1 && tail >= 0xD800 && tail <= 0xDBFF) end--
+            permit = await transport('offer', {url, body_part: init.body.slice(offset, end), part, last: end === init.body.length})
+            offset = end
+          }
+        }
         ticket = permit.ticket
         webSearch = permit.webSearch
         observation = streamObservation(permit.streamDiagnostics)

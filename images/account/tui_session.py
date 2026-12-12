@@ -384,7 +384,10 @@ class _Callback(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(error.body)
         except (ValueError, TypeError, KeyError, OSError, RuntimeError) as error:
-            stage = target.path if target.path in ("/begin", "/results", "/end", "/complete", "/failed", "/reply") else "callback"
+            stage = target.path if target.path in (
+                "/begin", "/results", "/end", "/complete", "/failed", "/reply",
+                "/transport/offer", "/transport/status", "/direct/permit", "/direct/response",
+            ) else "callback"
             actor.abort(error, stage=stage)
             self.close_connection = True
             if not getattr(self, "model_stream_started", False):
