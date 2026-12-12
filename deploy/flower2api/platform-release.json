@@ -1,5 +1,5 @@
 {
   "schema_version": 1,
-  "version": "v1.60.17",
-  "changes": "- CC V2 2.1.293 传输层修复：修复 opening-usage.cjs 在大上下文（含续轮与 /compact）向 /transport/offer 单次提交 {url, body} 时，因二次 JSON 转义膨胀突破回调 10 MiB BODY_LIMIT 引发 ValueError 导致 503 的缺陷，改为 512 KiB UTF-16 安全边界分段交付（复用既有 tui_direct.py 分段重组协议）；并在 tui_session.py 回调异常处理中精确记录 /transport/* 与 /direct/* 阶段名；数据库迁移合同保持 bench v6 / gateway v27。"
+  "version": "v1.60.18",
+  "changes": "- CC V2 大上下文请求体上限对齐 100 MiB / 128 MiB：修复会话正文突破 10 MiB（如 10.11 MiB）时被 tui_sender.rs（/internal/tui-v2/prepare）与 tui_source.py 的旧 10 MiB 上限拒绝返回 400 进而触发 502 local_rejected (transport) 的缺陷；同步将 CC V2 入站准备对齐到 100 MiB（INGRESS_BODY_LIMIT）、CLI 组装后出站正文（签名修复、采集尾帧、回环 /v1/messages 与分段 /transport/offer 重组）对齐到 128 MiB（OUTBOUND_BODY_LIMIT），并将 /prompt 大回复纳入 256 KiB 分段通道，保留响应/工具声明/诊断 10 MiB 内存护栏；数据库迁移合同保持 bench v6 / gateway v27。"
 }
