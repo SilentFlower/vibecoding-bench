@@ -2128,7 +2128,15 @@ class TuiSupervisor:
                     self._record_cancelled(folder, value, ready)
                 unresolved = private_dir(folder / 'unresolved') / (value['prompt_sha256'] + '.json')
                 atomic_json(unresolved, {'request_id': value['request_id']})
-                prompt_state = value if mcp_upgrade or previous is None else prior
+                # 只有已冻结的先前检查点（ready / stop_history_key / parked_tool）才携带系统词身份；
+                # 首轮写前取消或空超时写回的裸 phase='empty' restore 不含系统词摘要，此时必须沿用本轮 value。
+                has_pinned_prior = bool(
+                    previous
+                    and (previous.get('phase') == 'ready'
+                         or 'stop_history_key' in previous
+                         or previous.get('parked_tool'))
+                )
+                prompt_state = value if mcp_upgrade or not has_pinned_prior else prior
                 checkpoint = {'phase': 'empty', 'model': value['model'], 'kernel': kernel,
                     'workspace': UUID(value['request_id']).hex, 'stop_history_key': prefix,
                     'visible_history': visible,
