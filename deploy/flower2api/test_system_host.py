@@ -1733,3 +1733,51 @@ class CandidateImageCleanupTests(unittest.TestCase):
         result, calls = self._exercise()
         self.assertEqual([self.reference], result['retained'])
         self.assertEqual([], calls)
+
+    def test_containerd_pinned_repotag_is_cleaned_and_foreign_digest_retained(self):
+        """containerd 存储将自身仓库摘要写入 RepoTags 时正常逐项回收，异摘要继续保护。@return 无。"""
+        image = copy.deepcopy(self.image)
+        image['RepoTags'] = [self.reference, self.digest]
+        image['RepoDigests'] = [self.digest]
+        removal = []
+
+        def read_json(path, *, missing_ok=False):
+            return []
+
+        def docker(*args):
+            match args:
+                case ('image', 'inspect', ref):
+                    if ref not in image['RepoTags'] and ref not in image['RepoDigests']:
+                        raise DockerImageNotFound('合成镜像不存在')
+                    return json.dumps([copy.deepcopy(image)])
+                case ('ps', '-aq', '--filter', _):
+                    return ''
+                case ('image', 'rm', ref):
+                    removal.append(args)
+                    if ref in image['RepoTags']:
+                        image['RepoTags'].remove(ref)
+                    if ref in image['RepoDigests']:
+                        image['RepoDigests'].remove(ref)
+                    return ''
+            raise AssertionError(args)
+
+        with patch('system_update_host.docker', side_effect=docker), \
+                patch('system_update_host._docker_read_json', side_effect=read_json):
+            result = self.host.cleanup({'selection': {}}, [], [], candidates=[self.entry])
+        self.assertEqual([self.reference], result['removed'])
+        self.assertEqual([('image', 'rm', self.reference), ('image', 'rm', self.digest)], removal)
+
+        # 仅剩 containerd 摘要引用（RepoTags 与 RepoDigests 均为同摘要）也可回收。
+        self.image['RepoTags'] = [self.digest]
+        self.image['RepoDigests'] = [self.digest]
+        result, calls = self._exercise()
+        self.assertEqual([self.reference], result['removed'])
+        self.assertEqual([('image', 'rm', self.digest)], calls)
+
+        # RepoTags 中出现不匹配的摘要引用时继续保护不删除。
+        other_digest = self.reference.rsplit(':', 1)[0] + '@sha256:' + 'f' * 64
+        self.image['RepoTags'] = [self.reference, other_digest]
+        self.image['RepoDigests'] = [self.digest]
+        result, calls = self._exercise()
+        self.assertEqual([self.reference], result['retained'])
+        self.assertEqual([], calls)

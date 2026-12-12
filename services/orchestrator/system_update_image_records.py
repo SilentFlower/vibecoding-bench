@@ -106,9 +106,13 @@ def image_aliases(image: dict, entry: dict) -> list[str] | None:
     tags, digests = image.get('RepoTags') or [], image.get('RepoDigests') or []
     if not isinstance(tags, list) or not isinstance(digests, list):
         return None
-    if any(tag != entry['reference'] for tag in tags) or any(ref != pinned_reference(entry) for ref in digests):
+    pinned = pinned_reference(entry) if entry.get('registry_digest') else None
+    allowed_tags = (entry['reference'],) if pinned is None else (entry['reference'], pinned)
+    if (any(not isinstance(tag, str) or tag not in allowed_tags for tag in tags)
+            or any(not isinstance(ref, str) or ref != pinned for ref in digests)):
         return None
-    return tags + digests
+    present = set(tags) | set(digests)
+    return [ref for ref in allowed_tags if ref in present]
 
 
 def shares_managed_daemon(labels: dict, deployment: str) -> bool:

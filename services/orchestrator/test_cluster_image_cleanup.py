@@ -578,3 +578,39 @@ class NodeImageCleanupTests(unittest.TestCase):
         self.assertEqual('protected', self.receipt()['outcomes'][self.reference('control', 1)])
         self.assertEqual('protected', self.receipt()['outcomes'][self.reference('account', 1)])
         self.assertEqual('removed', self.receipt()['outcomes'][self.reference('control', 2)])
+
+    def test_containerd_pinned_repotag_removed_and_conflicting_digest_retained(self):
+        """containerd 在 RepoTags 中携带自身同摘要引用时可正常逐项清理，冲突摘要继续保护。@return 无。"""
+        original = self.reference('control', 1)
+        digest = original.rsplit(':', 1)[0] + '@sha256:' + 'd' * 64
+        self.names[digest] = self.names[original]
+        self.names[original].attrs['RepoTags'] = [original, digest]
+        self.names[original].attrs['RepoDigests'] = [digest]
+
+        conflicted = self.reference('control', 2)
+        digest_a = conflicted.rsplit(':', 1)[0] + '@sha256:' + 'a' * 64
+        digest_b = conflicted.rsplit(':', 1)[0] + '@sha256:' + 'e' * 64
+        self.names[conflicted].attrs['RepoTags'] = [conflicted, digest_a]
+        self.names[conflicted].attrs['RepoDigests'] = [digest_b]
+
+        self.sync._cleanup_ready_nodes()
+        outcomes = self.receipt()['outcomes']
+        self.assertEqual('removed', outcomes[original])
+        self.assertNotIn(original, self.names)
+        self.assertNotIn(digest, self.names)
+        self.assertEqual('identity_or_alias_changed', outcomes[conflicted])
+        self.assertIn(conflicted, self.names)
+
+    def test_containerd_pinned_repotag_candidate_is_reclaimed_without_duplicate_delete(self):
+        """候选路径（经 image_aliases 核验）兼容 containerd 同摘要 RepoTags 并去重逐项删除。@return 无。"""
+        candidate, image = self._prefetch_candidate()
+        cand_ref = candidate['reference']
+        cand_digest = cand_ref.rsplit(':', 1)[0] + '@' + candidate['registry_digest']
+        self.names[cand_digest] = image
+        image.attrs['RepoTags'] = [cand_ref, cand_digest]
+        image.attrs['RepoDigests'] = [cand_digest]
+        self._prefetch_cleanup(candidate)
+        removed_refs = [call.args[0] for call in self.remote.api.remove_image.call_args_list]
+        self.assertEqual([cand_ref, cand_digest], removed_refs)
+        self.assertNotIn(cand_ref, self.names)
+        self.assertNotIn(cand_digest, self.names)

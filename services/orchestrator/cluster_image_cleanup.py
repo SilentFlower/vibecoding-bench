@@ -111,12 +111,24 @@ def _owned_references(actual: dict, image: _Image, proof: dict | None) -> list[s
         return image_aliases(actual, proof) or None
     tags = actual.get('RepoTags') or []
     digests = actual.get('RepoDigests') or []
-    repository = image.reference.rsplit(':', 1)[0]
-    if (any(tag != image.reference for tag in tags) or len(digests) > 1
-            or any(repo != repository or not _IMAGE_ID.fullmatch(digest)
-                   for repo, _, digest in (ref.partition('@') for ref in digests))):
+    if not isinstance(tags, list) or not isinstance(digests, list):
         return None
-    return tags + digests or None
+    repository = image.reference.rsplit(':', 1)[0]
+
+    def valid_digest(value) -> bool:
+        if not isinstance(value, str):
+            return False
+        repo, separator, digest = value.partition('@')
+        return separator == '@' and repo == repository and _IMAGE_ID.fullmatch(digest) is not None
+
+    if (any(not valid_digest(ref) for ref in digests)
+            or any(tag != image.reference and not valid_digest(tag) for tag in tags)):
+        return None
+    digest_refs = {ref for ref in digests} | {tag for tag in tags if tag != image.reference}
+    if len(digest_refs) > 1:
+        return None
+    references = ([image.reference] if image.reference in tags else []) + list(digest_refs)
+    return references or None
 
 
 def _matches_image(actual: dict, image: _Image) -> bool:
