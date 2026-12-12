@@ -20,13 +20,14 @@ use uuid::Uuid;
 
 use axum::Json;
 use axum::Router;
-#[cfg(target_os = "linux")]
 use axum::body::to_bytes;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::header::{CONNECTION, CONTENT_ENCODING, CONTENT_TYPE, RETRY_AFTER, USER_AGENT};
+use axum::http::header::{
+    CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER, USER_AGENT,
+};
 use axum::http::{HeaderMap, HeaderValue, Method};
-use axum::middleware::{Next, from_fn_with_state};
+use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
@@ -63,6 +64,9 @@ use crate::service::native_contract::{
 };
 use crate::service::native_runtime::{NativePool, NativeSenderConfig, NativeSubmission};
 use crate::service::raw_json::RawObject;
+use crate::service::request_body_codec::{
+    RequestBodyCodecError, decode_zstd_bounded, encode_zstd,
+};
 #[cfg(target_os = "linux")]
 use crate::service::request_session::valid_id;
 use crate::service::rewriter::{
@@ -408,10 +412,66 @@ pub(super) fn agy_rejected_before_send(response: &reqwest::Response, history_for
     )
 }
 const NODE_RELAY_PREFIX: &str = "/cluster-transports/v2/";
+/// 仅在网关与支持解压的远端账号发送器之间使用的内部单跳请求体编码头。
+const INTERNAL_BODY_ENCODING_HEADER: &str = "x-v3-body-encoding";
+/// 账号发送器内部 POST 请求体与解压后字节的共同硬上限。
+const SENDER_BODY_LIMIT: usize = 128 * 1024 * 1024;
+/// 仅当跨节点传输且正文不小于 256 KiB 时启用 Zstd 3 级压缩，避免小请求白耗 CPU。
+const REMOTE_BODY_ZSTD_THRESHOLD: usize = 256 * 1024;
+const REMOTE_BODY_ZSTD_LEVEL: i32 = 3;
 /// 私有请求最多持有的单调执行预算。
 pub(crate) const REQUEST_BUDGET_MS: u64 = 120_000;
 /// 绑定校验允许的跨进程墙钟偏差。
 pub(crate) const CLOCK_SKEW_MS: u64 = 5_000;
+
+/// 判断目标发送器地址是否经由跨节点 SSH 中继转发，本机直连容器无需压缩。
+/// @param endpoint 绑定的发送器根地址。@return 经由 `/cluster-transports/v2/` 时为 true。
+fn is_remote_endpoint(endpoint: &str) -> bool {
+    reqwest::Url::parse(endpoint)
+        .ok()
+        .is_some_and(|url| url.path().starts_with(NODE_RELAY_PREFIX))
+}
+
+/// 在远端发送器已声明支持且正文达到阈值时尝试 Zstd 3 级压缩；压缩失败或无收益时静默回退原文。
+/// @param endpoint 目标发送器根地址。@param supported 目标发送器是否声明支持内部 Zstd 解压。
+/// @param body 原始请求体字节（`Bytes` 引用计数零拷贝）。@return `(最终待发送字节, 是否已使用 zstd 编码)`。
+async fn maybe_compress_remote_body(
+    endpoint: &str,
+    supported: bool,
+    body: Bytes,
+) -> (Bytes, bool) {
+    if !supported || !is_remote_endpoint(endpoint) || body.len() < REMOTE_BODY_ZSTD_THRESHOLD {
+        return (body, false);
+    }
+    let raw_len = body.len();
+    let input = body.clone();
+    match tokio::task::spawn_blocking(move || encode_zstd(&input, REMOTE_BODY_ZSTD_LEVEL)).await {
+        Ok(Ok(compressed)) if compressed.len() < raw_len => (Bytes::from(compressed), true),
+        _ => (body, false),
+    }
+}
+
+/// 将内部 JSON 载荷按需压缩后写入 reqwest 请求；未满足远端大包条件时与 `.json()` 字节一致。
+/// @param request 已填目标与认证头的请求构造器。@param endpoint 绑定根地址。
+/// @param supported 发送器是否支持内部 Zstd 解压。@param payload 可序列化载荷。
+/// @return 填好正文与头部的请求构造器。
+async fn apply_remote_json_body<T: Serialize>(
+    request: reqwest::RequestBuilder,
+    endpoint: &str,
+    supported: bool,
+    payload: &T,
+) -> Result<reqwest::RequestBuilder, AppError> {
+    let raw = serde_json::to_vec(payload)
+        .map_err(|_| AppError::Internal("内部请求 JSON 序列化失败".into()))?;
+    let (body, compressed) = maybe_compress_remote_body(endpoint, supported, Bytes::from(raw)).await;
+    let request = request.header(CONTENT_TYPE, "application/json");
+    let request = if compressed {
+        request.header(INTERNAL_BODY_ENCODING_HEADER, "zstd")
+    } else {
+        request
+    };
+    Ok(request.body(body))
+}
 
 /// 由调度器登记的单账号传输实例；秘密仅用于服务间鉴权。
 #[derive(Clone, Deserialize, Serialize)]
@@ -446,6 +506,8 @@ struct RuntimeBinding {
     agy_auto_compact_protocol: u32,
     #[serde(default)]
     agy_credential_relay_protocol: u32,
+    #[serde(default)]
+    sender_body_zstd_protocol: u32,
     #[serde(default)]
     agy_request_backend: Option<String>,
     #[serde(default)]
@@ -753,6 +815,8 @@ pub struct PreparedTransport {
     agy_auto_compact_override: Option<String>,
     /// 绑定确认发送器与 V2 内核都能把新代次交给原生进程的本机刷新端点。
     agy_credential_relay: bool,
+    /// 绑定或原生状态确认账号发送器支持内部 `x-v3-body-encoding: zstd` 有界解压。
+    sender_body_zstd: AtomicBool,
     tui_predecessors: Vec<TuiBindingProof>,
     tui_oauth_profile: Option<Map<String, Value>>,
 }
@@ -834,6 +898,7 @@ impl PreparedTransport {
             agy_subagent_prompt: false,
             agy_auto_compact_override: None,
             agy_credential_relay: false,
+            sender_body_zstd: AtomicBool::new(false),
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
         }
@@ -867,6 +932,7 @@ impl PreparedTransport {
             agy_subagent_prompt: false,
             agy_auto_compact_override: None,
             agy_credential_relay: false,
+            sender_body_zstd: AtomicBool::new(false),
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
         })
@@ -1031,17 +1097,19 @@ impl PreparedTransport {
             body,
             gif_frames,
         };
-        let response = timeout_at(
-            deadline,
+        let request = apply_remote_json_body(
             client
                 .post(format!("{}/internal/agy/tools", binding.endpoint))
-                .bearer_auth(&binding.secret)
-                .json(&input)
-                .send(),
+                .bearer_auth(&binding.secret),
+            &binding.endpoint,
+            self.sender_body_zstd.load(Ordering::Relaxed),
+            &input,
         )
-        .await
-        .map_err(|_| AppError::ServiceUnavailable("AGY工具回填结果待对账".into()))?
-        .map_err(|_| AppError::ServiceUnavailable("AGY工具回填结果待对账".into()))?;
+        .await?;
+        let response = timeout_at(deadline, request.send())
+            .await
+            .map_err(|_| AppError::ServiceUnavailable("AGY工具回填结果待对账".into()))?
+            .map_err(|_| AppError::ServiceUnavailable("AGY工具回填结果待对账".into()))?;
         if !response.status().is_success() {
             if response.status() == StatusCode::BAD_REQUEST {
                 if let Some(code) = response
@@ -1161,10 +1229,15 @@ impl PreparedTransport {
             credential_relay: credential_relay
                 .filter(|_| self.agy_credential_relay && operation == AgyOperation::Generate),
         };
-        let mut request = client
-            .post(format!("{}{}", binding.endpoint, operation.path()))
-            .bearer_auth(&binding.secret)
-            .json(&submission);
+        let mut request = apply_remote_json_body(
+            client
+                .post(format!("{}{}", binding.endpoint, operation.path()))
+                .bearer_auth(&binding.secret),
+            &binding.endpoint,
+            self.sender_body_zstd.load(Ordering::Relaxed),
+            &submission,
+        )
+        .await?;
         if let Some(session) = session {
             let (name, key) = match session {
                 AgySession::Main(key) => (AGY_TUI_SESSION_HEADER, key),
@@ -1253,6 +1326,7 @@ async fn prepare_transport(
             agy_subagent_prompt: false,
             agy_auto_compact_override: None,
             agy_credential_relay: false,
+            sender_body_zstd: AtomicBool::new(false),
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
         });
@@ -1472,6 +1546,7 @@ pub(super) struct TuiSenderStatus {
     pub(super) system_prompt_policy: bool,
     pub(super) subagent_prompt: bool,
     pub(super) direct_https: bool,
+    pub(super) sender_body_zstd: bool,
     pub(super) cli_version: Option<String>,
 }
 
@@ -1549,6 +1624,7 @@ async fn tui_status(
         system_prompt_policy: tui["client_system_prompt_policy_protocol"] == 1,
         subagent_prompt: tui["subagent_prompt_protocol"] == 1,
         direct_https: !fixture && tui["direct_https_protocol"] == 1,
+        sender_body_zstd: status["sender_body_zstd_protocol"] == 1,
         cli_version: tui_status_cli_version(tui),
     })
 }
@@ -2093,6 +2169,7 @@ pub(super) struct TuiReadySender {
     system_prompt_policy: bool,
     subagent_prompt: bool,
     direct_https: bool,
+    sender_body_zstd: bool,
     cli_version: Option<String>,
     direct_required: bool,
     predecessors: Vec<String>,
@@ -2191,6 +2268,7 @@ pub(super) async fn ready_tui_sender(
         system_prompt_policy: status.system_prompt_policy,
         subagent_prompt: status.subagent_prompt,
         direct_https: status.direct_https,
+        sender_body_zstd: status.sender_body_zstd,
         cli_version: status.cli_version,
         direct_required: !fixture,
         predecessors,
@@ -3110,6 +3188,7 @@ pub(super) async fn prepare_tui(
         binding,
         tui_oauth_profile,
         direct_required,
+        sender_body_zstd,
         ..
     } = sender;
     let agent_hint = tui_agent_hint(&input)?;
@@ -3218,6 +3297,11 @@ pub(super) async fn prepare_tui(
     }
     for (name, value) in model_headers {
         prepare = prepare.header(name, tui_header_value(&value)?);
+    }
+    let (body, compressed) =
+        maybe_compress_remote_body(&reservation.binding.endpoint, sender_body_zstd, body).await;
+    if compressed {
+        prepare = prepare.header(INTERNAL_BODY_ENCODING_HEADER, "zstd");
     }
     let response = prepare
         .body(body)
@@ -3633,6 +3717,7 @@ async fn prepare_existing_binding_from_runtime(
         agy_subagent_prompt_protocol,
         agy_auto_compact_protocol,
         agy_credential_relay_protocol,
+        sender_body_zstd_protocol,
         agy_request_backend,
         tui_predecessors,
         tui_oauth_profile,
@@ -3660,6 +3745,7 @@ async fn prepare_existing_binding_from_runtime(
         ),
         agy_credential_relay: agy_credential_relay_protocol == 1
             && agy_request_backend.as_deref() == Some("agy_tui"),
+        sender_body_zstd: AtomicBool::new(sender_body_zstd_protocol == 1),
         tui_predecessors,
         tui_oauth_profile,
     }))
@@ -3734,6 +3820,7 @@ async fn prepare_from_runtime(
         agy_subagent_prompt_protocol,
         agy_auto_compact_protocol,
         agy_credential_relay_protocol,
+        sender_body_zstd_protocol,
         agy_request_backend,
         tui_predecessors,
         tui_oauth_profile,
@@ -3767,6 +3854,7 @@ async fn prepare_from_runtime(
         ),
         agy_credential_relay: agy_credential_relay_protocol == 1
             && agy_request_backend.as_deref() == Some("agy_tui"),
+        sender_body_zstd: AtomicBool::new(sender_body_zstd_protocol == 1),
         tui_predecessors,
         tui_oauth_profile,
     })
@@ -4024,6 +4112,9 @@ impl PreparedTransport {
                 "原生运行时 2.1.293 尚未就绪".into(),
             ));
         }
+        if capability["sender_body_zstd_protocol"] == 1 {
+            self.sender_body_zstd.store(true, Ordering::Relaxed);
+        }
         // 原始输入协议版本不代表旧进程能解析新增信封字段。
         Ok(NativePromptCapabilities {
             ignore_system_prompt: capability["versions"][version]["ignore_system_prompt_protocol"] == 1,
@@ -4055,13 +4146,19 @@ impl PreparedTransport {
             submission.request.generation = binding.generation;
             submission.request.deadline_unix_ms =
                 now_ms() + ttfb_timeout.as_millis().min(REQUEST_BUDGET_MS as u128) as u64;
-            let response = client
-                .post(format!(
-                    "{}/internal/native/messages",
-                    binding.endpoint.trim_end_matches('/')
-                ))
-                .bearer_auth(binding.secret)
-                .json(&submission)
+            let request = apply_remote_json_body(
+                client
+                    .post(format!(
+                        "{}/internal/native/messages",
+                        binding.endpoint.trim_end_matches('/')
+                    ))
+                    .bearer_auth(binding.secret),
+                &binding.endpoint,
+                self.sender_body_zstd.load(Ordering::Relaxed),
+                &submission,
+            )
+            .await?;
+            let response = request
                 .send()
                 .await
                 .map_err(|_| AppError::BadGateway("原生请求提交状态未知".into()))?;
@@ -4558,6 +4655,69 @@ async fn authenticate_sender_post(
     }
 }
 
+/// 在 Bearer 鉴权之后按需有界解压网关发来的内部 Zstd 请求体；未携带内部编码头时零拷贝直通。
+/// @param request 已通过账号发送器鉴权的私有 POST 请求。@param next 下游路由处理。
+/// @return 下游响应，或在解码/超限失败时返回带 `before-send` 标记的拒绝响应。
+async fn decompress_sender_post(request: Request, next: Next) -> Response {
+    if !request.headers().contains_key(INTERNAL_BODY_ENCODING_HEADER) {
+        return next.run(request).await;
+    }
+    let reject = |mut response: Response| {
+        response
+            .headers_mut()
+            .insert(ERROR_HEADER, HeaderValue::from_static("before-send"));
+        response
+    };
+    let mut values = request
+        .headers()
+        .get_all(INTERNAL_BODY_ENCODING_HEADER)
+        .iter();
+    let valid = values.next().is_some_and(|value| {
+        value
+            .to_str()
+            .ok()
+            .is_some_and(|token| token.trim().eq_ignore_ascii_case("zstd"))
+            && values.next().is_none()
+    });
+    if !valid {
+        return reject(AppError::BadRequest("内部请求体压缩编码头无效".into()).into_response());
+    }
+    let (mut parts, body) = request.into_parts();
+    let compressed = match to_bytes(body, SENDER_BODY_LIMIT).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return reject(
+                (StatusCode::PAYLOAD_TOO_LARGE, "内部压缩请求体超出发送器上限").into_response(),
+            );
+        }
+    };
+    let decoded = match tokio::task::spawn_blocking(move || {
+        decode_zstd_bounded(&compressed, SENDER_BODY_LIMIT)
+    })
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(RequestBodyCodecError::TooLarge)) => {
+            return reject(
+                (StatusCode::PAYLOAD_TOO_LARGE, "内部解压后请求体超出发送器上限").into_response(),
+            );
+        }
+        Ok(Err(RequestBodyCodecError::InvalidBody)) => {
+            return reject(AppError::BadRequest("内部 Zstd 请求体解码失败".into()).into_response());
+        }
+        Ok(Err(_)) | Err(_) => {
+            return reject(
+                AppError::ServiceUnavailable("内部请求体解压服务暂不可用".into()).into_response(),
+            );
+        }
+    };
+    // 清除单跳编码头与旧长度，确保下游 Json/Bytes/tui_prepare 看到的请求与未压缩时逐字节一致。
+    parts.headers.remove(INTERNAL_BODY_ENCODING_HEADER);
+    parts.headers.remove(CONTENT_LENGTH);
+    next.run(Request::from_parts(parts, Body::from(decoded)))
+        .await
+}
+
 /// 返回当前 Unix 毫秒，用于私有请求的同一时钟截止。@return UTC 毫秒。
 pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
@@ -4733,6 +4893,7 @@ async fn status(
                     system_prompt_policy,
                     subagent_prompt,
                     direct_https,
+                    sender_body_zstd: _,
                     cli_version,
                 }) => {
                     if agent_summary {
@@ -4772,6 +4933,7 @@ async fn status(
         "environment_id": config.binding.environment_id, "generation": config.binding.generation,
         "tui_v2": tui_v2,
         "evidence_ok": !state.evidence_error.load(Ordering::SeqCst),
+        "sender_body_zstd_protocol": 1,
         "agy_capture_available": config.agy.is_some() && config.native_capture_dir.is_some(),
         "agy":if config.agy.is_some() {Some(state.agy_pool.status(config).await)} else {None}})))
 }
@@ -5040,6 +5202,7 @@ async fn native_status(
     }
     Ok(Json(
         serde_json::json!({"raw_input_protocol":1,"version":"2.1.293","environment_id":config.binding.environment_id,"generation":config.binding.generation,
+            "sender_body_zstd_protocol":1,
             "versions":{"2.1.293":version},
             "release":config.native.as_ref().and_then(|native| native.release.as_ref()),
             "tls_observer":state.native_pool.tls_status(&config)}),
@@ -5710,10 +5873,12 @@ fn sender_components(config_path: String) -> (Router, Arc<AgyPool>) {
         .route("/internal/tui-v2/repair", post(tui_repair))
         .route("/internal/tui-v2/cancel", post(tui_cancel));
     let router = router
+        // 先经过最外层的 Bearer 鉴权，再按需有界解压内部 Zstd 正文，避免未鉴权流量触发解压消耗。
+        .route_layer(from_fn(decompress_sender_post))
         .route_layer(from_fn_with_state(state.clone(), authenticate_sender_post))
         .route("/internal/native/status", get(native_status))
         .route("/internal/status", get(status))
-        .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(SENDER_BODY_LIMIT))
         .with_state(state);
     (router, agy_pool)
 }
@@ -5749,6 +5914,7 @@ mod tests {
             agy_subagent_prompt: false,
             agy_auto_compact_override: None,
             agy_credential_relay: false,
+            sender_body_zstd: AtomicBool::new(false),
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
             account_id: 7,
@@ -6765,6 +6931,7 @@ mod tests {
             agy_subagent_prompt: false,
             agy_auto_compact_override: None,
             agy_credential_relay: false,
+            sender_body_zstd: AtomicBool::new(false),
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
             account_id: 7,
@@ -6837,6 +7004,7 @@ mod tests {
             agy_subagent_prompt: false,
             agy_auto_compact_override: None,
             agy_credential_relay: false,
+            sender_body_zstd: AtomicBool::new(false),
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
             account_id: 7,
@@ -6880,6 +7048,7 @@ mod tests {
             agy_subagent_prompt: false,
             agy_auto_compact_override: None,
             agy_credential_relay: false,
+            sender_body_zstd: AtomicBool::new(false),
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
             account_id: 7,
@@ -6948,6 +7117,7 @@ mod tests {
                 agy_subagent_prompt: false,
                 agy_auto_compact_override: None,
                 agy_credential_relay: false,
+                sender_body_zstd: AtomicBool::new(false),
                 tui_predecessors: Vec::new(),
                 tui_oauth_profile: None,
                 account_id: 7,
@@ -7314,6 +7484,7 @@ mod tests {
             agy_subagent_prompt: false,
             agy_auto_compact_override: None,
             agy_credential_relay: false,
+            sender_body_zstd: AtomicBool::new(false),
             tui_predecessors: Vec::new(),
             tui_oauth_profile: None,
             account_id: 7,
@@ -7354,6 +7525,7 @@ mod tests {
                 agy_subagent_prompt: false,
                 agy_auto_compact_override: None,
                 agy_credential_relay: false,
+                sender_body_zstd: AtomicBool::new(false),
                 tui_predecessors: Vec::new(),
                 tui_oauth_profile: None,
                 account_id: 7,
@@ -7989,6 +8161,7 @@ mod tests {
                 system_prompt_policy: false,
                 subagent_prompt: false,
                 direct_https: false,
+                sender_body_zstd: false,
                 cli_version: None,
                 direct_required: false,
                 predecessors: Vec::new(),
@@ -8099,6 +8272,7 @@ mod tests {
                 system_prompt_policy: false,
                 subagent_prompt: false,
                 direct_https: true,
+                sender_body_zstd: false,
                 cli_version: None,
                 direct_required: true,
                 predecessors: Vec::new(),
@@ -8498,5 +8672,398 @@ mod tests {
         assert_eq!(validate_tui_transport_binding(&candidate_binding, true), Ok(()));
 
         server.abort();
+    }
+
+    /// 跨节点 Zstd 压缩只在远端中继、发送器已声明支持且正文达到 256 KiB 时启用，不可压缩载荷静默回退原文。
+    /// @return 用例成功时无返回值。
+    #[tokio::test]
+    async fn remote_body_zstd_only_compresses_large_remote_capable_requests() {
+        let remote = "http://orchestrator:8000/cluster-transports/v2/0123456789ab/node/env/1";
+        let local = "http://172.26.0.9:8091";
+        let small = Bytes::from(vec![b'a'; REMOTE_BODY_ZSTD_THRESHOLD - 1]);
+        let large = Bytes::from(format!(
+            "{{\"messages\":[{{\"role\":\"user\",\"content\":\"{}\"}}]}}",
+            "hello-zstd-cache-continuity-".repeat(12_000)
+        ));
+        assert!(large.len() >= REMOTE_BODY_ZSTD_THRESHOLD);
+
+        // 本地容器、旧发送器与小于阈值正文均保持无压缩零拷贝。
+        let (out, flag) = maybe_compress_remote_body(local, true, large.clone()).await;
+        assert!(!flag);
+        assert_eq!(out, large);
+        let (out, flag) = maybe_compress_remote_body(remote, false, large.clone()).await;
+        assert!(!flag);
+        assert_eq!(out, large);
+        let (out, flag) = maybe_compress_remote_body(remote, true, small.clone()).await;
+        assert!(!flag);
+        assert_eq!(out, small);
+
+        // 远端 + 支持能力 + 达阈值：触发 Zstd 3 级压缩并可逐字节无损还原。
+        let (compressed, flag) = maybe_compress_remote_body(remote, true, large.clone()).await;
+        assert!(flag);
+        assert!(compressed.len() * 4 < large.len());
+        let restored = decode_zstd_bounded(&compressed, SENDER_BODY_LIMIT).unwrap();
+        assert_eq!(restored, large.as_ref());
+
+        // 不可压缩伪随机载荷压缩后无体积收益，必须静默回退原文而不是报错。
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let incompressible: Vec<u8> = (0..(REMOTE_BODY_ZSTD_THRESHOLD + 4096))
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state & 0xff) as u8
+            })
+            .collect();
+        let incompressible = Bytes::from(incompressible);
+        let (fallback, flag) =
+            maybe_compress_remote_body(remote, true, incompressible.clone()).await;
+        assert!(!flag);
+        assert_eq!(fallback, incompressible);
+
+        // 验证 prepare_tui 在远端中继路径下依据 sender_body_zstd 能力位决定是否启用 Zstd。
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<(Option<String>, Bytes)>::new()));
+        let sink = captured.clone();
+        let app = Router::new().route(
+            "/cluster-transports/v2/0123456789ab/node/env/1/internal/tui-v2/prepare",
+            post(move |headers: HeaderMap, body: Bytes| {
+                let sink = sink.clone();
+                async move {
+                    let encoding = headers
+                        .get(INTERNAL_BODY_ENCODING_HEADER)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned);
+                    sink.lock().unwrap().push((encoding, body));
+                    let mut reply = HeaderMap::new();
+                    reply.insert("x-v3-tui-handoff-kind", HeaderValue::from_static("new"));
+                    (StatusCode::NO_CONTENT, reply)
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!(
+            "http://{}/cluster-transports/v2/0123456789ab/node/env/1",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for supported in [false, true] {
+            let binding = TransportBinding {
+                account_id: 9,
+                environment_id: "env".into(),
+                generation: 1,
+                endpoint: endpoint.clone(),
+                secret: "fixture".into(),
+                release_id: "test".into(),
+            };
+            let sender = TuiReadySender {
+                client: Client::builder().no_proxy().build().unwrap(),
+                key: tui_sender_key(&binding, true),
+                binding,
+                idle: true,
+                agent_summary: false,
+                system_prompt_policy: false,
+                subagent_prompt: false,
+                direct_https: false,
+                sender_body_zstd: supported,
+                cli_version: None,
+                direct_required: false,
+                predecessors: Vec::new(),
+                install_predecessors: Vec::new(),
+                tui_oauth_profile: None,
+            };
+            let input = TuiMessagesInput {
+                body: &large,
+                headers: &HeaderMap::new(),
+                native_cc: false,
+                input_format: None,
+                signature_repair: None,
+                agent_summary: false,
+                permission_classifier: false,
+                cli_version: Default::default(),
+                pressure_reclaim_secs: 60,
+                oauth_file: false,
+                system_prompt_policy: TuiSystemPromptPolicy::Append,
+                claude_subagent_prompt: AccountPromptPlacement::Off,
+                body_policy: TuiBodyPolicy::default(),
+            };
+            prepare_tui(
+                sender,
+                1,
+                "zstd-session",
+                input,
+                Instant::now() + Duration::from_secs(5),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        server.abort();
+        let records = captured.lock().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].0, None);
+        assert_eq!(records[0].1, large);
+        assert_eq!(records[1].0.as_deref(), Some("zstd"));
+        assert!(records[1].1.len() < large.len());
+        assert_eq!(
+            decode_zstd_bounded(&records[1].1, SENDER_BODY_LIMIT).unwrap(),
+            large.as_ref()
+        );
+    }
+
+    /// 真实 sender_router 须先做 Bearer 鉴权再按需有界解压 Zstd，并向 `/internal/status` 宣告压缩能力。
+    /// @return 用例成功时无返回值。
+    #[tokio::test]
+    async fn sender_router_decompresses_authenticated_zstd_and_rejects_unauthenticated_before_decode()
+    {
+        let path = temp_dir().join(format!("sender-zstd-{}.json", Uuid::new_v4()));
+        let secret = "synthetic-sender-zstd-private-service-secret";
+        let config: SenderConfig = serde_json::from_value(json!({
+            "native":{"binary_path":"/unused","work_root":"/unused","memory_mib":0,"max_workers":8},
+            "binding":{"account_id":7,"environment_id":"synthetic","generation":1,
+                "endpoint":"http://localhost:8091","secret":secret,"release_id":"synthetic"},
+            "proxy_url":"","allowed_origin":"https://api.anthropic.com"
+        }))
+        .unwrap();
+        fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(
+            axum::serve(listener, sender_router(path.to_string_lossy().into_owned())).into_future(),
+        );
+        let client = Client::builder().no_proxy().build().unwrap();
+
+        // 1. `/internal/status` 与 `/internal/native/status` 均宣告 sender_body_zstd_protocol=1。
+        let status: Value = client
+            .get(format!("{endpoint}/internal/status"))
+            .bearer_auth(secret)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["sender_body_zstd_protocol"], 1);
+        let native_status_reply: Value = client
+            .get(format!("{endpoint}/internal/native/status"))
+            .bearer_auth(secret)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(native_status_reply["sender_body_zstd_protocol"], 1);
+
+        // 2. 未鉴权请求即使携带非法压缩头与垃圾字节，也必须在解压前返回 401 + before-send。
+        let unauth = client
+            .post(format!("{endpoint}/internal/native/idle-policy"))
+            .bearer_auth("wrong-secret")
+            .header(CONTENT_TYPE, "application/json")
+            .header(INTERNAL_BODY_ENCODING_HEADER, "zstd")
+            .body(vec![0xffu8; 64])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(unauth.headers().get(ERROR_HEADER).unwrap(), "before-send");
+
+        // 3. 已鉴权但编码头不受支持或压缩流损坏，返回 400 + before-send。
+        let bad_header = client
+            .post(format!("{endpoint}/internal/native/idle-policy"))
+            .bearer_auth(secret)
+            .header(CONTENT_TYPE, "application/json")
+            .header(INTERNAL_BODY_ENCODING_HEADER, "gzip")
+            .body(b"{}".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_header.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(bad_header.headers().get(ERROR_HEADER).unwrap(), "before-send");
+
+        let corrupt = client
+            .post(format!("{endpoint}/internal/native/idle-policy"))
+            .bearer_auth(secret)
+            .header(CONTENT_TYPE, "application/json")
+            .header(INTERNAL_BODY_ENCODING_HEADER, "zstd")
+            .body(b"not-a-valid-zstd-frame".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(corrupt.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(corrupt.headers().get(ERROR_HEADER).unwrap(), "before-send");
+
+        // 4. 已鉴权且为有效 Zstd 3 级大 JSON 载荷：透明解压并被 Json<NativeIdlePolicy> 正确消费。
+        let padded_json = format!(
+            "{{\"account_id\":7,\"environment_id\":\"synthetic\",\"generation\":1,\"idle_timeout_secs\":180{}}}",
+            " ".repeat(REMOTE_BODY_ZSTD_THRESHOLD)
+        );
+        let compressed = encode_zstd(padded_json.as_bytes(), REMOTE_BODY_ZSTD_LEVEL).unwrap();
+        assert!(compressed.len() < 1024);
+        let ok = client
+            .post(format!("{endpoint}/internal/native/idle-policy"))
+            .bearer_auth(secret)
+            .header(CONTENT_TYPE, "application/json")
+            .header(INTERNAL_BODY_ENCODING_HEADER, "zstd")
+            .body(compressed)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let reply: Value = ok.json().await.unwrap();
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["idle_timeout_secs"], 180);
+
+        server.abort();
+        let _ = server.await;
+        fs::remove_file(path).unwrap();
+    }
+
+    /// AGY 远端 `/internal/agy/tools` 与 `/internal/agy/generate` 大包在启用能力位时自动走 Zstd 3 级压缩并在服务端还原为完整 JSON。
+    /// @return 用例成功时无返回值。
+    #[tokio::test]
+    async fn agy_remote_tools_and_generate_compress_large_bodies_and_roundtrip() {
+        let observed = Arc::new(std::sync::Mutex::new(
+            Vec::<(String, Option<String>, usize, Value)>::new(),
+        ));
+        let capture_route = |path_tag: &'static str,
+                             sink: Arc<
+            std::sync::Mutex<Vec<(String, Option<String>, usize, Value)>>,
+        >| {
+            move |headers: HeaderMap, body: Bytes| {
+                let sink = sink.clone();
+                async move {
+                    let encoding = headers
+                        .get(INTERNAL_BODY_ENCODING_HEADER)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned);
+                    let wire_len = body.len();
+                    let decoded = if encoding.as_deref() == Some("zstd") {
+                        decode_zstd_bounded(&body, SENDER_BODY_LIMIT).unwrap()
+                    } else {
+                        body.to_vec()
+                    };
+                    let parsed: Value = serde_json::from_slice(&decoded).unwrap();
+                    let req_id = parsed["request"]["request_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let prev_id = parsed["previous_request_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    sink.lock()
+                        .unwrap()
+                        .push((path_tag.into(), encoding, wire_len, parsed));
+                    if path_tag == "tools" {
+                        Json(json!({
+                            "finished": true,
+                            "request_id": req_id,
+                            "previous_request_id": prev_id
+                        }))
+                        .into_response()
+                    } else {
+                        StatusCode::OK.into_response()
+                    }
+                }
+            }
+        };
+        let prefix = "/cluster-transports/v2/0123456789ab/node/env/1";
+        let app = Router::new()
+            .route(
+                &format!("{prefix}/internal/agy/tools"),
+                post(capture_route("tools", observed.clone())),
+            )
+            .route(
+                &format!("{prefix}/internal/agy/generate"),
+                post(capture_route("generate", observed.clone())),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}{prefix}", listener.local_addr().unwrap());
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+
+        let big_text = "agy-tool-history-chunk-".repeat(15_000);
+        let big_body = json!({"contents": [{"role": "user", "parts": [{"text": big_text}]}]});
+        let raw_len = serde_json::to_vec(&big_body).unwrap().len();
+        assert!(raw_len >= REMOTE_BODY_ZSTD_THRESHOLD);
+
+        for supported in [false, true] {
+            let mut transport = PreparedTransport::agy_tui_test_fixture(
+                27,
+                endpoint.clone(),
+                "synthetic".into(),
+                1,
+                false,
+            );
+            transport
+                .sender_body_zstd
+                .store(supported, Ordering::Relaxed);
+            let prev = Uuid::new_v4().to_string();
+            transport
+                .finish_agy_tools(
+                    &prev,
+                    3,
+                    big_body.clone(),
+                    Instant::now() + Duration::from_secs(10),
+                    false,
+                )
+                .await
+                .unwrap();
+            let snapshot = AgyAccessSnapshot {
+                account_id: 27,
+                credential_generation: 1,
+                access_token: "synthetic-at".into(),
+                expires_at: now_ms() as i64 + 600_000,
+                email: "agy@example.invalid".into(),
+            };
+            transport
+                .send_agy(
+                    &Uuid::new_v4().to_string(),
+                    3,
+                    snapshot,
+                    "gemini-3-flash",
+                    AgyModelId::Number(36),
+                    big_body.clone(),
+                    AgySystemPromptPolicy::default(),
+                    Instant::now() + Duration::from_secs(10),
+                    false,
+                    false,
+                    false,
+                    false,
+                    AgyOperation::Generate,
+                    None,
+                    None,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        server.abort();
+
+        let rows = observed.lock().unwrap();
+        assert_eq!(rows.len(), 4);
+        // 旧发送器（supported=false）保持未压缩。
+        assert_eq!(rows[0].0, "tools");
+        assert_eq!(rows[0].1, None);
+        assert!(rows[0].2 >= raw_len);
+        assert_eq!(rows[0].3["body"], big_body);
+        assert_eq!(rows[1].0, "generate");
+        assert_eq!(rows[1].1, None);
+        assert!(rows[1].2 >= raw_len);
+        assert_eq!(rows[1].3["body"], big_body);
+        // 新发送器（supported=true）两侧大包均压缩并逐字段无损还原。
+        assert_eq!(rows[2].0, "tools");
+        assert_eq!(rows[2].1.as_deref(), Some("zstd"));
+        assert!(rows[2].2 * 4 < raw_len);
+        assert_eq!(rows[2].3["body"], big_body);
+        assert_eq!(rows[3].0, "generate");
+        assert_eq!(rows[3].1.as_deref(), Some("zstd"));
+        assert!(rows[3].2 * 4 < raw_len);
+        assert_eq!(rows[3].3["body"], big_body);
     }
 }

@@ -23,7 +23,7 @@ from unittest.mock import Mock, patch
 
 from fastapi import FastAPI, Request
 from httpx import (ASGITransport, AsyncBaseTransport, AsyncByteStream, AsyncClient, ByteStream, ConnectError,
-                   MockTransport, ReadTimeout, RemoteProtocolError, create_ssl_context)
+                   MockTransport, ReadTimeout, RemoteProtocolError, WriteTimeout, create_ssl_context)
 from httpx import Response as SenderResponse
 from starlette.responses import Response, StreamingResponse
 from uvicorn import Config, Server
@@ -772,6 +772,7 @@ class ClusterTransportRecoveryTests(_ClusterTransportFixture):
         for error, method, url, expected_path in (
             (RemoteProtocolError(self.secret), 'POST', tui_send_path, 'internal/tui-v2/send'),
             (ReadTimeout(self.secret), 'GET', status_path, 'internal/status'),
+            (WriteTimeout(self.secret), 'POST', tui_send_path, 'internal/tui-v2/send'),
         ):
             error_type = type(error).__name__
             with self.subTest(error_type=error_type):

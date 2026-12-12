@@ -571,12 +571,12 @@ class AgyAuthManager:
         extra = {}
         if type(account_id) is int and account_id >= 1:
             extra['hostname'] = self._profile_hostname(account_id)
-        # 临时认证容器位于独立桥接 netns，主动开启 TCP PMTU 黑洞探测（2）以防代理或上游链路遇低 MTU 冻结。
+        # 临时认证容器位于独立桥接 netns，开启 PMTU 黑洞探测（2）并关闭空闲慢启动重置（0）。
         container = self.client.containers.run(self.image, native_args if native_args is not None else ([] if interactive else ['--input-format', 'stream-json', '--output-format', 'stream-json']),
             entrypoint=['python3', '-c', bootstrap, binary, expected_sha256], name=name,
             user='1001:1001', detach=True, stdin_open=True, tty=interactive, read_only=True,
             tmpfs={'/tmp': 'rw,nosuid,nodev,noexec,size=128m'}, cap_drop=['ALL'], security_opt=['no-new-privileges:true'],
-            network=self.network, sysctls={'net.ipv4.tcp_mtu_probing': '2'}, mem_limit='512m', pids_limit=256, environment=environment,
+            network=self.network, sysctls={'net.ipv4.tcp_mtu_probing': '2', 'net.ipv4.tcp_slow_start_after_idle': '0'}, mem_limit='512m', pids_limit=256, environment=environment,
             **extra,
             labels={'vibebench.agy-operation': state['operation_id']},
             volumes={str(self.host_data / home.relative_to(self.data)): {'bind': '/home/agy', 'mode': 'rw'},

@@ -17,7 +17,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from httpx import (AsyncClient, AsyncHTTPTransport, ConnectError, ReadTimeout, RemoteProtocolError,
-    RequestError, Timeout, create_ssl_context)
+    RequestError, Timeout, WriteTimeout, create_ssl_context)
 from starlette.requests import ClientDisconnect
 from starlette.responses import StreamingResponse
 
@@ -48,7 +48,8 @@ _CONTROL_PATHS = frozenset((
     'internal/native/idle-policy', *_CANCEL_PATHS,
 ))
 _CONTROL_READ_TIMEOUT = 15
-_INVALIDATE_ERRORS = (ConnectError, ReadTimeout, RemoteProtocolError)
+# 发送阶段写超时同样意味着本地 UDS 背后的 SSH 转发通道卡死或远端流控僵死，须按本次 pid 定向回收隧道。
+_INVALIDATE_ERRORS = (ConnectError, ReadTimeout, WriteTimeout, RemoteProtocolError)
 _HOP_HEADERS = {b'connection', b'keep-alive', b'proxy-authenticate', b'proxy-authorization',
     b'te', b'trailer', b'transfer-encoding', b'upgrade', b'host', b'x-v3-relay-token'}
 

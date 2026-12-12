@@ -427,8 +427,8 @@ class NodeDeployment:
             # 节点控制容器位于独立桥接 netns，显式开启黑洞探测以防跨机转发遇低 MTU 冻结。
             container = remote.containers.run(self.control_image, name=name, detach=True, environment=environment,
                 labels=expected, network=network.name, restart_policy={'Name': 'unless-stopped'},
-                # 主动启用 PLPMTUD（2），新连接直接从 base_mss 起步避开跨机静默低 MTU 黑洞。
-                sysctls={'net.ipv4.tcp_mtu_probing': '2'},
+                # 主动启用 PLPMTUD（2）并关闭空闲慢启动重置（0），避免跨机低 MTU 黑洞与停顿后窗口塌缩。
+                sysctls={'net.ipv4.tcp_mtu_probing': '2', 'net.ipv4.tcp_slow_start_after_idle': '0'},
                 volumes={config.data_root: {'bind': '/data', 'mode': 'rw'},
                     '/var/run/docker.sock': {'bind': '/var/run/docker.sock', 'mode': 'rw'}})
         container.reload()

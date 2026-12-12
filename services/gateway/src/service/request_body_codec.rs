@@ -205,6 +205,40 @@ fn is_token_byte(byte: u8) -> bool {
         )
 }
 
+/// 使用指定压缩等级将字节编码为单帧 Zstd 数据，供跨节点内部大请求复用。
+///
+/// @param body 待压缩的原始字节。
+/// @param level Zstd 压缩等级。
+/// @return 压缩后的字节，或内部编码器错误分类。
+pub(crate) fn encode_zstd(body: &[u8], level: i32) -> Result<Vec<u8>, RequestBodyCodecError> {
+    encode_all(body, level).map_err(|_| RequestBodyCodecError::Internal)
+}
+
+/// 按指定字节上限有界解码单帧或多帧 Zstd 数据，并限制解压窗口防止内存放大。
+///
+/// @param body 已压缩的 Zstd 输入字节。
+/// @param max_bytes 允许产出的最大解码字节数。
+/// @return 解码后的原始字节，或超限、畸形与内部错误分类。
+pub(crate) fn decode_zstd_bounded(
+    body: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, RequestBodyCodecError> {
+    if body.is_empty() {
+        return Err(RequestBodyCodecError::InvalidBody);
+    }
+    let mut decoder =
+        ZstdDecoder::with_buffer(body).map_err(|_| RequestBodyCodecError::Internal)?;
+    // 必须在第一次读取前设限，后续 frame 也沿用该窗口限制。
+    decoder
+        .window_log_max(24)
+        .map_err(|_| RequestBodyCodecError::Internal)?;
+    let decoded = read_limited_with_cap(&mut decoder, max_bytes)?;
+    if !decoder.get_ref().is_empty() {
+        return Err(RequestBodyCodecError::InvalidBody);
+    }
+    Ok(decoded)
+}
+
 fn decode_layer(coding: ContentCoding, body: &[u8]) -> Result<Vec<u8>, RequestBodyCodecError> {
     if body.is_empty() {
         return Err(RequestBodyCodecError::InvalidBody);
@@ -224,29 +258,24 @@ fn decode_layer(coding: ContentCoding, body: &[u8]) -> Result<Vec<u8>, RequestBo
             result => result,
         },
         ContentCoding::Brotli => decode_brotli(body),
-        ContentCoding::Zstd => {
-            let mut decoder =
-                ZstdDecoder::with_buffer(body).map_err(|_| RequestBodyCodecError::Internal)?;
-            // 必须在第一次读取前设限，后续 frame 也沿用该窗口限制。
-            decoder
-                .window_log_max(24)
-                .map_err(|_| RequestBodyCodecError::Internal)?;
-            let decoded = read_limited(&mut decoder)?;
-            if !decoder.get_ref().is_empty() {
-                return Err(RequestBodyCodecError::InvalidBody);
-            }
-            Ok(decoded)
-        }
+        ContentCoding::Zstd => decode_zstd_bounded(body, INGRESS_BODY_LIMIT),
     }
 }
 
 fn read_limited(reader: &mut impl Read) -> Result<Vec<u8>, RequestBodyCodecError> {
+    read_limited_with_cap(reader, INGRESS_BODY_LIMIT)
+}
+
+fn read_limited_with_cap(
+    reader: &mut impl Read,
+    max_bytes: usize,
+) -> Result<Vec<u8>, RequestBodyCodecError> {
     let mut decoded = Vec::new();
     // 多读一个字节区分超限；恰好达到上限仍需验证 CRC、校验和及完整结尾。
     let result = reader
-        .take((INGRESS_BODY_LIMIT + 1) as u64)
+        .take((max_bytes + 1) as u64)
         .read_to_end(&mut decoded);
-    if decoded.len() > INGRESS_BODY_LIMIT {
+    if decoded.len() > max_bytes {
         return Err(RequestBodyCodecError::TooLarge);
     }
     result.map_err(|_| RequestBodyCodecError::InvalidBody)?;

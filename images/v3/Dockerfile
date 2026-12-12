@@ -246,6 +246,7 @@ LABEL vibebench.product="v3" vibebench.role="account" vibebench.release=$V3_RELE
     vibebench.agy-subagent-prompt-protocol="1" \
     vibebench.agy-auto-compact-protocol="1" \
     vibebench.agy-credential-relay-protocol="1" \
+    vibebench.sender-body-zstd-protocol="1" \
     vibebench.agy-runtime-1520-candidates=$V3_AGY_NATIVE_CANDIDATE_BACKENDS \
     vibebench.agy-generation-seconds="240" \
     vibebench.agy-tui-stream-seconds="1800" \

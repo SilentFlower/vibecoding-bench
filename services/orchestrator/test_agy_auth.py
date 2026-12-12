@@ -530,7 +530,7 @@ class AgyAuthTests(unittest.TestCase):
         self.assertEqual(self.manager._launch.call_count,1)
 
     def test_launch_enables_tcp_mtu_probing_sysctl(self):
-        """临时认证容器启动时开启 net.ipv4.tcp_mtu_probing=2 主动避开低 MTU 黑洞。@return 无。"""
+        """临时认证容器启动时开启 net.ipv4.tcp_mtu_probing=2 并关闭 tcp_slow_start_after_idle。@return 无。"""
         self.client.images.get.return_value = SimpleNamespace(
             labels={'vibebench.agy-auth-source-sha256': SOURCE_SHA256})
         for interactive, native_args in ((True, None), (False, ['models'])):
@@ -546,7 +546,10 @@ class AgyAuthTests(unittest.TestCase):
                     document=None if interactive else document(), native_args=native_args)
                 self.client.containers.run.assert_called_once()
                 kwargs = self.client.containers.run.call_args.kwargs
-                self.assertEqual({'net.ipv4.tcp_mtu_probing': '2'}, kwargs.get('sysctls'))
+                self.assertEqual(
+                    {'net.ipv4.tcp_mtu_probing': '2', 'net.ipv4.tcp_slow_start_after_idle': '0'},
+                    kwargs.get('sysctls'),
+                )
                 self.assertEqual('bridge', kwargs.get('network'))
                 self.assertEqual(['ALL'], kwargs.get('cap_drop'))
                 self.assertTrue(kwargs.get('read_only'))

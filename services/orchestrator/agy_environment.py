@@ -381,6 +381,9 @@ def transport(runtime, gateway_id: int, *, wake: bool = True, system_maintenance
         if (tui and labels.get('vibebench.agy-tui-stream-seconds') == '1800'
                 and 'tui_stream.py' in metadata['files']):
             binding = {**binding, 'agy_tui_stream_seconds': 1800}
+        # 仅在账号发送器镜像明确声明支持内部 Zstd 请求体解压时下发能力位，旧镜像保持无压缩透传。
+        if labels.get('vibebench.sender-body-zstd-protocol') == '1':
+            binding = {**binding, 'sender_body_zstd_protocol': 1}
         return binding
 
 

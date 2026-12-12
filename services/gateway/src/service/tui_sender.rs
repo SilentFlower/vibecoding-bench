@@ -681,6 +681,7 @@ impl TuiSender {
             system_prompt_policy: source.managed_oauth && source.system_prompt_policy,
             subagent_prompt: source.direct_https && source.subagent_prompt,
             direct_https: source.managed_oauth && source.oauth_file && source.direct_https,
+            sender_body_zstd: false,
             cli_version: source.cli_version,
         })
     }
