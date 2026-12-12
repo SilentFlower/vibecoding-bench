@@ -1,5 +1,5 @@
 {
   "schema_version": 1,
-  "version": "v1.60.20",
-  "changes": "- 修复 Docker containerd image store 下旧镜像自动清理失效问题：在开启 io.containerd.snapshotter.v1 的宿主机/远端节点（如 us Docker 29.5.3、main Docker 29.7.2）上，按 @sha256: 摘要拉取并打 tag 后 Docker inspect 会将同一受信摘要引用同时写入 RepoTags 与 RepoDigests；更新 system_update_image_records.py（image_aliases）与 cluster_image_cleanup.py（_owned_references），放行同镜像唯一合法摘要引用并按 tag 优先去重逐项回收，继续严格拦截外来 tag 与冲突摘要，补齐宿主与远端节点双向回归单测；数据库迁移合同保持 bench v6 / gateway v27。"
+  "version": "v1.60.21",
+  "changes": "- 修复 AGY Gemini 协议（如 AstrBot / google-genai-sdk）历史中曾包含工具调用的长会话在前缀失配时永久返回 409 AGY_TUI_HISTORY_MISMATCH 的死锁问题：网关（gemini.rs）新增 has_trailing_tool_result() 仅检查最后模型轮之后的尾轮工具结果（及无模型轮的孤立结果），修正 gemini_text_history 与 Messages 图文缺失会话冷恢复被历史 functionResponse 误阻断的缺陷，同时继续严格拦截尾轮未配对工具结果与进度后冲突；AGY 1.5.20 V2 监督器（tui_supervisor.py）向 Gemini 协议开放 history-workspaces 分叉工作区路由与 history_prompt_key 续接，避免分叉后每轮反复冷灌丢缓存；同步刷新 AGY 1.5.20 登记包（342150 字节，V2 内核 cf612fff2217...）与 Rust/Python 双端回归单测；数据库迁移合同保持 bench v6 / gateway v27。"
 }
