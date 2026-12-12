@@ -46,6 +46,8 @@ MCP_HOT_WAIT_SECONDS = 150
 TURN_HISTORY_BUFFER = 64 * 1024
 # 搜索收到取消后约 0.2 秒内退出并强制结束进程组，原轮最多在自身截止后再等这段收尾时间。
 SEARCH_STOP_SECONDS = 5
+# 后台批量回收旧代或超时空闲进程时的最大并发关闭数，避免多个慢退出进程串行叠加耗时。
+REAP_CLOSE_CONCURRENCY = 8
 WORKSPACE_KEY = re.compile('[0-9a-f]{32}')
 AWAY_SUMMARY_PROMPT = (
     'The user stepped away and is coming back. Recap in under 40 words, 1-2 plain sentences, no markdown. '
@@ -480,6 +482,15 @@ class IdleConversation:
     interruption: InterruptedConversation | None = None
 
 
+@dataclass(eq=False)
+class _ReapingWorker:
+    """记录正在锁外关闭的交互进程及其作用域，防止重复关闭和同作用域凭据冲突。"""
+
+    actor: interactive.Conversation
+    scope: str | None
+    closing: bool = True
+
+
 class TuiSupervisor:
     """沿同一账号绑定保留独立会话及原物理许可。"""
 
@@ -511,6 +522,7 @@ class TuiSupervisor:
         self.idle = OrderedDict()
         self.running = 0
         self.reaping = []
+        self.reaping_scopes = {}
         self.closed = False
         self.credential_generation = 0
         self.credential_identity = None
@@ -998,8 +1010,163 @@ class TuiSupervisor:
                 raise InputError('search_start_failed') from None
             self.credential_generation, self.credential_identity = generation, token
 
-    def _wait_for_worker_slot(self, until, cancelled):
-        while self.running + len(self.reaping) >= self.config['max_workers'] and not cancelled.is_set() and until > time.monotonic():
+    def _reaping_scopes(self):
+        """返回按作用域计数的回收中映射；兼容跳过 __init__ 的测试夹具。@return 作用域计数字典。"""
+        return self.__dict__.setdefault('reaping_scopes', {})
+
+    def _begin_reap_locked(self, scope, actor, *, closing=True):
+        """在持有条件锁时将进程登记到回收列表并递增其作用域计数。
+        @param scope 进程所属检查点作用域，可为空。
+        @param actor 待关闭的交互进程。
+        @param closing 当前调用方是否立即在锁外执行关闭。
+        @return 新登记的回收条目。
+        """
+        entry = _ReapingWorker(actor, scope, closing=closing)
+        self.reaping.append(entry)
+        if scope:
+            scopes = self._reaping_scopes()
+            scopes[scope] = scopes.get(scope, 0) + 1
+        return entry
+
+    def _complete_reap_locked(self, entry):
+        """在持有条件锁时注销已收口的回收条目、递减作用域计数并唤醒等待线程。
+        @param entry 已完成收口的回收条目。
+        @return 无。
+        """
+        if entry in self.reaping:
+            self.reaping.remove(entry)
+            scope = getattr(entry, 'scope', None)
+            if scope:
+                scopes = self._reaping_scopes()
+                remaining = scopes.get(scope, 0) - 1
+                if remaining > 0:
+                    scopes[scope] = remaining
+                else:
+                    scopes.pop(scope, None)
+        self.condition.notify_all()
+
+    def _close_reaping_entry(self, entry):
+        """在条件锁外关闭单个待回收进程；若因 OSError 未收口则保留占位交由后台巡检重试。
+        @param entry 已登记且标记 closing=True 的回收条目。
+        @return 是否已完成收口并释放占位。
+        """
+        try:
+            entry.actor.close()
+        except OSError:
+            # 仍存活的终端继续占用物理名额和同作用域凭据保护，交由下一次后台巡检重试关闭。
+            with self.condition:
+                entry.closing = False
+            return False
+        except Exception as error:
+            with self.condition:
+                self._complete_reap_locked(entry)
+            logging.getLogger(__name__).warning('AGY 待回收进程关闭失败：%s', type(error).__name__)
+            return True
+        with self.condition:
+            self._complete_reap_locked(entry)
+        return True
+
+    def _close_reaping_batch(self, entries):
+        """在条件锁外关闭一批待回收进程；多项时使用受限并发避免串行叠加退出超时。
+        @param entries 已登记且标记 closing=True 的回收条目列表。
+        @return 无。
+        """
+        if not entries:
+            return
+        if len(entries) == 1:
+            self._close_reaping_entry(entries[0])
+            return
+        limit = threading.Semaphore(REAP_CLOSE_CONCURRENCY)
+
+        def run(entry):
+            try:
+                self._close_reaping_entry(entry)
+            finally:
+                limit.release()
+
+        threads = []
+        fallback = []
+        for index, entry in enumerate(entries):
+            limit.acquire()
+            thread = threading.Thread(target=run, args=(entry,), daemon=True)
+            try:
+                thread.start()
+                threads.append(thread)
+            except RuntimeError:
+                limit.release()
+                fallback.extend(entries[index:])
+                break
+        for entry in fallback:
+            self._close_reaping_entry(entry)
+        for thread in threads:
+            thread.join()
+
+    def _close_actors_concurrently(self, actors):
+        """在监督器关停阶段于锁外并发关闭残留进程并等待全部关闭线程退出。
+        @param actors 待关闭的交互进程列表。
+        @return 无。
+        """
+        if not actors:
+            return
+        if len(actors) == 1:
+            actors[0].close()
+            return
+        limit = threading.Semaphore(REAP_CLOSE_CONCURRENCY)
+        errors = []
+        error_lock = threading.Lock()
+
+        def run(actor):
+            try:
+                actor.close()
+            except Exception as error:
+                with error_lock:
+                    errors.append(error)
+            finally:
+                limit.release()
+
+        threads = []
+        fallback = []
+        for index, actor in enumerate(actors):
+            limit.acquire()
+            thread = threading.Thread(target=run, args=(actor,), daemon=True)
+            try:
+                thread.start()
+                threads.append(thread)
+            except RuntimeError:
+                limit.release()
+                fallback.extend(actors[index:])
+                break
+        for actor in fallback:
+            try:
+                actor.close()
+            except Exception as error:
+                with error_lock:
+                    errors.append(error)
+        for thread in threads:
+            thread.join()
+        if errors:
+            raise errors[0]
+
+    def _pop_eviction_victim(self):
+        """在持有条件锁时优先驱逐未被在途作业占用的最旧空闲进程，全被占用时回退到最旧空闲项。
+        @return 被驱逐空闲进程的 (scope, IdleConversation)。
+        """
+        for candidate_scope in self.idle:
+            if candidate_scope not in self.attached:
+                return candidate_scope, self.idle.pop(candidate_scope)
+        return self.idle.popitem(last=False)
+
+    def _wait_for_worker_slot(self, until, cancelled, *, scope=None):
+        """在持有条件锁时等待可用物理进程名额及同作用域回收完成。
+        @param until 请求单调截止时间。
+        @param cancelled 取消事件。
+        @param scope 当前作业独占的检查点作用域，为空时仅等待全局物理名额。
+        @return 无。
+        """
+        reaping_scopes = self._reaping_scopes()
+        while ((self.running + len(self.reaping) >= self.config['max_workers']
+                or (scope and scope in reaping_scopes))
+               and not cancelled.is_set() and until > time.monotonic()):
             self.condition.wait(min(.25, max(0, until - time.monotonic())))
         if cancelled.is_set():
             raise InputError('request_cancelled')
@@ -1013,17 +1180,28 @@ class TuiSupervisor:
         reserved = False
         status = 'error'
         try:
-            with self.condition:
-                if parent is None:
-                    self._wait_for_worker_slot(job.until, job.cancelled)
-                if snapshot['credential_generation'] != self.credential_generation:
-                    raise InputError('stale_credential_generation')
-                if parent is None:
-                    if self.running + len(self.reaping) + len(self.idle) >= self.config['max_workers']:
-                        _, victim = self.idle.popitem(last=False)
-                        victim.actor.close()
-                    self.running += 1
-                    reserved = True
+            while True:
+                evicted = None
+                with self.condition:
+                    if parent is None:
+                        self._wait_for_worker_slot(job.until, job.cancelled)
+                    if snapshot['credential_generation'] != self.credential_generation:
+                        raise InputError('stale_credential_generation')
+                    if parent is None:
+                        if self.running + len(self.reaping) + len(self.idle) >= self.config['max_workers'] and self.idle:
+                            victim_scope, victim = self._pop_eviction_victim()
+                            evicted = self._begin_reap_locked(victim_scope, victim.actor)
+                        elif self.running + len(self.reaping) >= self.config['max_workers']:
+                            continue
+                        else:
+                            self.running += 1
+                            reserved = True
+                            break
+                    else:
+                        break
+                if evicted is not None:
+                    # 释放条件锁后再关闭被驱逐进程，防止慢退出阻塞全局调度。
+                    self._close_reaping_entry(evicted)
             # 原工具轮等待回填时借用其许可。原轮收到续答前须等搜索归还许可。
             image = self.pool.acquire()
             try:
@@ -1475,7 +1653,7 @@ class TuiSupervisor:
                 value['history_prompt_key'] = True
             _guard_prompt_receipts(folder, keys)
             if legacy_pending:
-                if scope in self.idle:
+                if scope in self.idle or scope in self._reaping_scopes():
                     raise InputError('agy_tui_session_uncertain')
                 previous = self._restore_legacy(folder, model, prompt_sha256)
         try:
@@ -1551,23 +1729,23 @@ class TuiSupervisor:
                 self._prune_receipts(now)
                 now_ms = time.time_ns() // 1_000_000
                 for scope, item in list(self.idle.items()):
+                    # 正由 _execute() 接管的同作用域空闲进程跳过后台抢收，交由执行线程自行退役并隔离凭据清理。
+                    if scope in self.attached:
+                        continue
                     if (item.generation != self.credential_generation or not item.actor.alive()
                             or item.expires_at <= now_ms
                             or now - item.idle_since >= EXTRA_WORKER_IDLE_SECONDS):
-                        self.reaping.append(self.idle.pop(scope))
-                # 退出实际完成前仍占物理名额。关闭时准入、取消和状态查询可继续取锁。
-                closing = list(self.reaping)
-            for item in closing:
-                try:
-                    item.actor.close()
-                except OSError:
-                    # 仍存活的终端继续占位，下一次巡检再关闭。
-                    continue
-                with self.condition:
-                    self.reaping.remove(item)
-                    self.condition.notify_all()
-            closing.clear()
-            item = None
+                        self.idle.pop(scope)
+                        self._begin_reap_locked(scope, item.actor, closing=False)
+                # 退出实际完成前仍占物理名额和同作用域保护；仅认领尚未处于关闭中的条目，避免重复 close()。
+                closing = []
+                for entry in self.reaping:
+                    if not getattr(entry, 'closing', False):
+                        entry.closing = True
+                        closing.append(entry)
+            if closing:
+                self._close_reaping_batch(closing)
+                closing.clear()
             with self.condition:
                 if not self.closed:
                     self.condition.wait(1)
@@ -2308,39 +2486,49 @@ class TuiSupervisor:
             value.pop('history_reminder', None)
             value['prior_history'] = history
             del history
-            with self.condition:
-                self._wait_for_worker_slot(until, cancelled)
-                if generation != self.credential_generation:
-                    # 排队期间发生换代，工作进程和模型输入均未开始，可以按同账号最新代次修正。
-                    local_rejection = InputError('stale_credential_generation')
-                    return
-                retained = self.idle.get(scope)
-                reusable = (retained and not mcp_upgrade and retained.revision == revision and retained.generation == generation
-                            and value.get('native_history') is None
-                            and not value.get('cold_followup')
-                            and retained.expires_at > time.time_ns() // 1_000_000 and retained.actor.alive()
-                            and (getattr(retained.actor, 'tools', None) or []) == value['tool_definitions'])
-                if required_actor and (retained is not required_actor or not reusable):
-                    local_rejection = InputError('agy_tui_session_uncertain')
-                    return
-                compact = value.get('auto_compact_override', '') if getattr(chosen[3], 'AUTO_COMPACT', False) else ''
-                if reusable and not required_actor and getattr(retained.actor, 'compact', '') != compact:
-                    # 阈值只在原厂进程启动时读取。改值后关闭旧进程，由新进程 --resume 原会话；
-                    # 待回填的工具批次只能由原进程接收，留到该批结束后的下一轮再换。
-                    reusable = False
-                    if diagnostic is not None:
-                        diagnostic.facts['compact_restart'] = True
-                if retained:
-                    self.idle.pop(scope)
-                    if reusable:
-                        actor = retained.actor
-                    else:
-                        retained.actor.close()
-                if not actor and self.running + len(self.reaping) + len(self.idle) >= self.config['max_workers']:
-                    _, victim = self.idle.popitem(last=False)
-                    victim.actor.close()
-                self.running += 1
-                active = True
+            while True:
+                to_close = []
+                with self.condition:
+                    self._wait_for_worker_slot(until, cancelled, scope=scope)
+                    if generation != self.credential_generation:
+                        # 排队期间发生换代，工作进程和模型输入均未开始，可以按同账号最新代次修正。
+                        local_rejection = InputError('stale_credential_generation')
+                        return
+                    retained = self.idle.get(scope)
+                    reusable = (retained and not mcp_upgrade and retained.revision == revision and retained.generation == generation
+                                and value.get('native_history') is None
+                                and not value.get('cold_followup')
+                                and retained.expires_at > time.time_ns() // 1_000_000 and retained.actor.alive()
+                                and (getattr(retained.actor, 'tools', None) or []) == value['tool_definitions'])
+                    if required_actor and (retained is not required_actor or not reusable):
+                        local_rejection = InputError('agy_tui_session_uncertain')
+                        return
+                    compact = value.get('auto_compact_override', '') if getattr(chosen[3], 'AUTO_COMPACT', False) else ''
+                    if reusable and not required_actor and getattr(retained.actor, 'compact', '') != compact:
+                        # 阈值只在原厂进程启动时读取。改值后关闭旧进程，由新进程 --resume 原会话；
+                        # 待回填的工具批次只能由原进程接收，留到该批结束后的下一轮再换。
+                        reusable = False
+                        if diagnostic is not None:
+                            diagnostic.facts['compact_restart'] = True
+                    if retained:
+                        self.idle.pop(scope)
+                        if reusable:
+                            actor = retained.actor
+                        else:
+                            to_close.append(self._begin_reap_locked(scope, retained.actor))
+                    if (not actor and not to_close
+                            and self.running + len(self.reaping) + len(self.idle) >= self.config['max_workers']
+                            and self.idle):
+                        victim_scope, victim = self._pop_eviction_victim()
+                        to_close.append(self._begin_reap_locked(victim_scope, victim.actor))
+                    if not to_close:
+                        if not actor and self.running + len(self.reaping) >= self.config['max_workers']:
+                            continue
+                        self.running += 1
+                        active = True
+                        break
+                # 释放条件锁后再关闭退役或被驱逐的进程，保证同作用域凭据清理完成后再创建新进程。
+                self._close_reaping_batch(to_close)
             image = self.pool.acquire()
             try:
                 progress('worker_acquired')
@@ -2408,52 +2596,64 @@ class TuiSupervisor:
                 if shadow_dir is not None and actor is None:
                     # 在释放 shadow_attached 之前于锁外清空影子目录，避免锁内磁盘 I/O。
                     _clear_directory(shadow_dir)
-                with self.condition:
-                    if actor:
-                        if (scope and (status == 'completed' or interruption) and not self.closed
-                                and generation == self.credential_generation):
-                            self.idle[scope] = IdleConversation(actor, revision, generation, expires_at,
-                                                               time.monotonic(), interruption)
-                        else:
-                            actor.close()
-                    self.running -= int(active)
-                    retire(status)
-                    abandoned = None
-                    if original.following:
-                        abandoned = original.following.value['request_id']
-                        original.following.value.clear()
-                        original.following = None
-                        self.jobs.pop(abandoned, None)
-                        self.finished.append(abandoned)
-                    self.attached.discard(scope)
-                    if shadow_scope:
-                        self.shadow_attached.discard(shadow_scope)
-                    self.jobs.pop(request_id)
-                    self.finished.append(request_id)
-                    self.condition.notify_all()
-                    if failure_event:
-                        if diagnostic is not None and diagnostic.facts:
-                            failure_event['tui_diagnostic'] = diagnostic.facts
-                        terminal_event('native_event', request_id, credential_generation=generation, event=failure_event)
-                    if original.calls and original.cancellable:
-                        terminal_event('native_event', request_id, credential_generation=generation,
-                                       event={'type': 'tool_turn_finalized', 'status': status, **observed})
-                    if abandoned:
-                        terminal_event('job_finalized', abandoned, status=status)
-                    if local_rejection:
-                        proof = ({'before_send': True, 'credential_generation': generation}
-                                 if isinstance(local_rejection, BeforeSendRejected) else {})
-                        if isinstance(local_rejection, BeforeSendRejected) and diagnostic is not None and diagnostic.facts:
-                            proof['tui_diagnostic'] = diagnostic.facts
-                        terminal_event('rejected', request_id, code=str(local_rejection),
-                                       capture_status=self._capture_status(value['capture_enabled']),
-                                       **proof,
-                                       **tui_rejections.public_fields(local_rejection))
-                    else:
-                        proof = parked_proof or {}
-                        if status in ('cancelled', 'error') and value.get('tool_history_ready'):
-                            proof = {'tool_history_ready': True, 'credential_generation': generation}
-                        job_finalized(request_id, status, diagnostic, **proof)
+                while True:
+                    closing_entry = None
+                    with self.condition:
+                        if actor:
+                            if (scope and (status == 'completed' or interruption) and not self.closed
+                                    and generation == self.credential_generation):
+                                self.idle[scope] = IdleConversation(actor, revision, generation, expires_at,
+                                                                   time.monotonic(), interruption)
+                                actor = None
+                            else:
+                                # 先在锁内把物理名额从 running 原子移交至 reaping 并登记作用域，再在锁外关闭进程。
+                                closing_entry = self._begin_reap_locked(scope, actor)
+                                actor = None
+                                self.running -= int(active)
+                                active = False
+                                self.condition.notify_all()
+                        if closing_entry is None:
+                            self.running -= int(active)
+                            active = False
+                            retire(status)
+                            abandoned = None
+                            if original.following:
+                                abandoned = original.following.value['request_id']
+                                original.following.value.clear()
+                                original.following = None
+                                self.jobs.pop(abandoned, None)
+                                self.finished.append(abandoned)
+                            self.attached.discard(scope)
+                            if shadow_scope:
+                                self.shadow_attached.discard(shadow_scope)
+                            self.jobs.pop(request_id)
+                            self.finished.append(request_id)
+                            self.condition.notify_all()
+                            if failure_event:
+                                if diagnostic is not None and diagnostic.facts:
+                                    failure_event['tui_diagnostic'] = diagnostic.facts
+                                terminal_event('native_event', request_id, credential_generation=generation, event=failure_event)
+                            if original.calls and original.cancellable:
+                                terminal_event('native_event', request_id, credential_generation=generation,
+                                               event={'type': 'tool_turn_finalized', 'status': status, **observed})
+                            if abandoned:
+                                terminal_event('job_finalized', abandoned, status=status)
+                            if local_rejection:
+                                proof = ({'before_send': True, 'credential_generation': generation}
+                                         if isinstance(local_rejection, BeforeSendRejected) else {})
+                                if isinstance(local_rejection, BeforeSendRejected) and diagnostic is not None and diagnostic.facts:
+                                    proof['tui_diagnostic'] = diagnostic.facts
+                                terminal_event('rejected', request_id, code=str(local_rejection),
+                                               capture_status=self._capture_status(value['capture_enabled']),
+                                               **proof,
+                                               **tui_rejections.public_fields(local_rejection))
+                            else:
+                                proof = parked_proof or {}
+                                if status in ('cancelled', 'error') and value.get('tool_history_ready'):
+                                    proof = {'tool_history_ready': True, 'credential_generation': generation}
+                                job_finalized(request_id, status, diagnostic, **proof)
+                            break
+                    self._close_reaping_entry(closing_entry)
                 if local_rejection:
                     self._record_rejection(value, local_rejection)
             finally:
@@ -2508,10 +2708,11 @@ class TuiSupervisor:
             drained = self.condition.wait_for(lambda: not self.jobs and not self.controls, timeout=10)
         if drained:
             self.reaper.join()
-            for item in (*self.idle.values(), *self.reaping):
-                item.actor.close()
+            remaining = [*(item.actor for item in self.idle.values()), *(item.actor for item in self.reaping)]
             self.idle.clear()
             self.reaping.clear()
+            self._reaping_scopes().clear()
+            self._close_actors_concurrently(remaining)
             self.pool.close()
             if self.relay is not None:
                 self.relay.close()
