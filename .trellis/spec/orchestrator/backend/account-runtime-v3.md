@@ -2784,7 +2784,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - V2 监督事件沿 `protocol=agy-account-supervisor`、`schema_version=1` 核对原账号、环境、代次、来源、后端、协议和适配修订。就绪核对环境登记摘要。配置受信账号目录后，只有带具体作业 UUID 的 `native_event`、`job_finalized` 或 `rejected` 可报告该作业的其他有效修订。诊断只按合法修订建立执行身份。缺少该证据的尝试保持未知。
 - 待切记录由后台对账强制收口。`force_switch_lease` 先取网关排他许可，新请求在网关排队，原请求最多等待 `FORCE_DRAIN_SECONDS=30`。仍有活动时向所属节点发 `kernel-interrupt`（节点重启原发送器容器），再等 `FORCE_SETTLE_SECONDS=60` 后认领并写入。网关已无活动且发送器仍持有工具等待（`kernel-apply` 回 `busy`）时，在同一排他许可内中断，取最新租约后重新提交一次。两处中断都在开始前续租，阻塞期间每 10 秒续租。`kernel-interrupt` 在节点上重启后最多等 30 秒，直到新发送器能回报活动才返回。超时或旧节点不认识该操作时按 `KernelBusy` 保留待切。管理 POST 只试一次空闲切换；按精确摘要切换（`AgyKernelSelection`）经 `select_kernel` 统一由中央持有网关排他许可并派发 `kernel-apply` 到所属节点，远端节点不直连网关，忙时释放许可返 409，节点回执失联保留许可至到期并返 503。
 - 工具回填的原监督器缺失、已关闭或报告 `previous_tool_turn_missing` 时，发送器返回 `AgyToolTurnMissing`。网关据此标记原工具轮已收口，并按持久历史恢复。
-- 启用 AGY 的构建输出 `runtime-build/agy-registration`，向账号镜像交付 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz`。两套模块与各自的 `kernel.json` 共同归档。登记摘要、归档长度和 SHA-256 由 `services/orchestrator/agy_kernel_release.py` 固定。当前归档长 330292 字节，SHA-256 为 `9c8d1739fff90bf2d397c0481f65fa404962149a2ed8cdf137ed9829e34c3306`。已验签镜像与离线包的恢复流程见[系统更新 SOP](../../../../deploy/flower2api/SYSTEM-UPDATES.md)。
+- 启用 AGY 的构建输出 `runtime-build/agy-registration`，向账号镜像交付 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz`。两套模块与各自的 `kernel.json` 共同归档。登记摘要、归档长度和 SHA-256 由 `services/orchestrator/agy_kernel_release.py` 固定。当前归档长 351368 字节，SHA-256 为 `4592b3ed4aa9f84e2cab096eb3c49a229d426dd248091f868ac9ec665bb2ab5b`。已验签镜像与离线包的恢复流程见[系统更新 SOP](../../../../deploy/flower2api/SYSTEM-UPDATES.md)。
 
 ### 4. Validation & Error Matrix
 
@@ -3485,6 +3485,41 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - `test_tool_handoff_during_auto_park` 用可控时钟和关闭屏障覆盖 149.9、150、150.1 秒，校验临界点前后只有热接续或检查点恢复之一交付原结果。
 - `agy-candidates/tui-1.5.20/services/orchestrator/test_tui_checkpoint_resume.py` 验证分叉追问、跨代就绪与停放恢复、重复或过期结果、同编号计划漂移、链接隔离和普通停机清理。
 - `agy-candidates/tui-1.5.20/services/orchestrator/test_tui_supervisor_reap_race.py` 与 `test_tui_supervisor_prompt_pin.py`：覆盖 `_reap` 换代竞态无锁关闭，以及裸 `empty` → 次轮取消 → 第三轮续接成功 → 真变更仍 409 全链路。
+
+## Scenario: AGY 请求写入前的凭据与附件恢复
+
+### 1. Scope / Trigger
+
+AGY 原生刷新已落盘后首次身份读取失败，或 V2 的 Gemini、Messages 作业在正文写入前等待附件确认。两个阶段都由原操作持有者恢复，避免重复消费刷新令牌和重复提交模型输入。
+
+### 2. Signatures
+
+- `AgyAuthManager.refresh(identity, account_id, generation, document, proxy_url)` 在原账号锁内调用 `_recover_refresh(folder, state)`。
+- `interactive.ATTACHMENT_RECOVERY = True` 时，监督器向 `Conversation.ask(..., restart_image=image)` 传本轮持有的执行体描述符。上一轮的描述符随作业结束释放。
+
+### 3. Contracts
+
+- 唯一刷新写者退出且落盘凭据有效后，首次 `identity_check` 异常记录 `first_failure`，按原线路用访问令牌再核验一次。回执沿用原操作号、账号和代次，网关核对身份后按原事务提交。
+- `_wait_attachment_count` 按编辑框定位附件栏，输入队列排空且数量符合预期才推进。清空和每张图片分别计时。无进展时从 250 毫秒起按倍数延长重绘间隔。无关输出不重置计时。原截止与取消持续有效。
+- `tui_diagnostic.attachment_expected` 和 `attachment_observed` 是可选非负整数，记录最近一次停滞。目标为零表示等待清空。实际值缺省表示暂时读不到。网关只投影计数，旧回执仍可处理。
+
+### 4. Validation & Error Matrix
+
+| 条件 | 处理 |
+| --- | --- |
+| 只读核验持续失败 | 保留同操作的 `reconcile` 材料，交给后台对账。明确 OAuth 拒绝沿用原重授权分支 |
+| 单步无进展达到 `ATTACHMENT_STALL_SECONDS = 12` | 在正文写入前关闭旧终端，按原会话重新就绪并发现工具，依次重装历史图和当前图，最多重建一次 |
+| 新终端再次停滞 | 通过 `BeforeSendRejected` 恢复原检查点，允许同文重试 |
+| 本轮刚接续被中断的终端，或已可能提交正文 | 禁止借附件恢复重启并重放原轮。沿用原取消及防重逻辑 |
+
+### 5. Scenarios and Examples
+
+三张图每张 5 秒确认，整组可正常提交。若第二张停滞后恢复，成功回执可同时包含 `{"attachment_expected":2,"attachment_observed":1,"images_attached_ms":13500}`。在原终端重粘可能造成重复图片，应在新终端从第一张开始载入。
+
+### 6. Tests Required
+
+- `test_agy_auth.py` 验证轮换后首次身份为空、并发观察和同操作重读，刷新进程只启动一次。
+- `test_tui_request_recovery.py` 联合注入身份失败和附件停滞，核对顺序与单次收件。覆盖慢图、取消、热续轮、持续异常后同文重试和纯文追问。
 
 ## Scenario: CC V2 账号运行时正文上限、断流防重边界与 `native_cc` 缓存断点保护（v1.60.0–v1.60.18）
 

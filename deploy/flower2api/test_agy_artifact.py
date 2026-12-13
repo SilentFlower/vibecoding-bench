@@ -4328,6 +4328,18 @@ with tempfile.TemporaryDirectory() as folder:
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate),
                         str(artifact.REPO / 'services/orchestrator')], check=True)
 
+    def test_tui_request_recovery(self) -> None:
+        """在独立解释器中联合核对原操作的身份恢复与 V2 附件输入。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        program = """
+import sys
+import unittest
+sys.path[:0] = sys.argv[1:]
+unittest.main(module='test_tui_request_recovery', argv=['unittest'])
+"""
+        subprocess.run([sys.executable, '-B', '-c', program, str(candidate),
+                        str(artifact.REPO / 'services/orchestrator')], check=True)
+
     def test_tui_current_inline_images_keep_text_and_validation_paths(self) -> None:
         """验证当前多段文字、真实图片和私有错误字段归属。@return 无。"""
         candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'

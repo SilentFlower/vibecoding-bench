@@ -508,6 +508,12 @@ pub struct AgyTuiDiagnostic {
     pub seed_mcp_listed_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images_attached_ms: Option<u64>,
+    /// 最近一次附件停滞时的目标数量。零表示等待清空上一轮。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attachment_expected: Option<u64>,
+    /// 停滞时编辑区实际显示的数量。画面不完整时缺省。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attachment_observed: Option<u64>,
     /// 离席摘要/建议辅助轮命中主会话只读影子克隆时的对齐模式（`exact` 或 `tail`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadow_fork: Option<String>,

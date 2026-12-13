@@ -2750,6 +2750,8 @@ transport.submit(prepared, body, ttfb_timeout).await
 | --- | --- |
 | 配对的 Messages 热续轮收到同环境、同修订、同凭据代次的发送前拒绝 `agy_tui_tool_parking` 或 `agy_tui_history_unverified` | 登记与交付前、零进度且有同批次停放证明时，在原发送权内按 `tui_parked` 恢复。省略原热进程绑定 |
 | `agy_tui_tool_parking` 缺少停放证明 | 返回暂不可用。可信发送前拒绝归还发送权 |
+| 原刷新发起方调用 `agy_request("refresh", ...)` 失败 | 与等待方统一投影为 `AgyCredentialRefreshFailed`（503），原操作继续对账 |
+| 可信 V2 写前拒绝 `agy_tui_execution_failed` 同时带 `pre_write_stage=attach_images` 和非负整数 `attachment_expected` | Gemini 与 Messages 均返回 `AgyAttachmentStalled`（502），提示重试当前消息。网关不重发。计数缺省时沿用原错误投影，详见[写入前恢复合同](../../orchestrator/backend/account-runtime-v3.md#scenario-agy-请求写入前的凭据与附件恢复) |
 | 两种私有身份共存、同名重复、键非法或快照键认领工具交接与分叉 | 发送器在派发前拒绝 |
 | 旧监督器缺少只读能力 | 省略快照键，按原有匿名路径运行 |
 | Gemini 会话历史含已闭环工具调用、尾轮为纯文本续问且遇发送前 `agy_tui_history_mismatch` | 允许触发 `tui_history_fork=true` 独立历史分叉自愈返回 200 |

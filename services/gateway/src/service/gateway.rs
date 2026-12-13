@@ -6439,11 +6439,13 @@ fn count_tokens_app_error_response(err: AppError) -> Response {
         error @ AppError::AgyControl(status) | error @ AppError::AgyProvider { status, .. } => {
             anthropic_error_response(status, "upstream_error", &error.to_string())
         }
-        error @ AppError::AgyToolTurnFailed => anthropic_error_response(
-            StatusCode::BAD_GATEWAY,
-            "upstream_error",
-            &error.to_string(),
-        ),
+        error @ (AppError::AgyToolTurnFailed | AppError::AgyAttachmentStalled) => {
+            anthropic_error_response(
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                &error.to_string(),
+            )
+        }
         error @ AppError::AgyToolResponseExpired => {
             anthropic_error_response(StatusCode::GONE, "api_error", &error.to_string())
         }

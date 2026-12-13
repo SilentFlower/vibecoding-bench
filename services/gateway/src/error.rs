@@ -67,12 +67,15 @@ pub enum AppError {
     /// AGY 本地控制接口实际返回的 HTTP 错误状态。
     #[error("AGY 控制接口请求失败")]
     AgyControl(StatusCode),
-    /// 选号等待的原刷新操作离开可恢复的进行中状态。
+    /// 原刷新操作的发起方或等待方尚未取得有效回执。
     #[error("AGY 账号凭据刷新失败或结果待核对")]
     AgyCredentialRefreshFailed,
     /// 当前请求等候原刷新操作时达到自己的截止时间。
     #[error("等待 AGY 账号凭据刷新超时，请重试")]
     AgyCredentialRefreshTimeout,
+    /// 附件停滞且本轮正文尚未提交，原会话仍可重试。
+    #[error("AGY 附件载入暂时停滞，请重试当前消息")]
+    AgyAttachmentStalled,
     /// 已经接纳回填的原生工具轮未能正常收尾。
     #[error("AGY已接纳回填，但原工具轮收尾失败")]
     AgyToolTurnFailed,
@@ -190,7 +193,9 @@ impl IntoResponse for AppError {
             AppError::TooManyRequests(_) | AppError::AgyUpstreamQuota => {
                 (StatusCode::TOO_MANY_REQUESTS, "")
             }
-            AppError::BadGateway(_) | AppError::AgyToolTurnFailed => (StatusCode::BAD_GATEWAY, ""),
+            AppError::BadGateway(_)
+            | AppError::AgyToolTurnFailed
+            | AppError::AgyAttachmentStalled => (StatusCode::BAD_GATEWAY, ""),
             AppError::AgyControl(status) | AppError::AgyProvider { status, .. } => (*status, ""),
             AppError::AgyToolResponseExpired => (StatusCode::GONE, ""),
             AppError::AgyToolContinuationTerminal { .. } => (StatusCode::CONFLICT, ""),

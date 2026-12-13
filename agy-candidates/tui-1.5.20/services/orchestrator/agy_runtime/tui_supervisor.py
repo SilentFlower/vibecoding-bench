@@ -2139,6 +2139,9 @@ class TuiSupervisor:
                     options['before_write'] = before_write
                 if has_images:
                     options['images'] = current_images
+                if getattr(module, 'ATTACHMENT_RECOVERY', False):
+                    # 热进程创建时使用的描述符已随上一轮释放，恢复只能使用本次作业的映像。
+                    options['restart_image'] = image
                 if value['allow_empty_suggestion'] and getattr(module, 'EMPTY_SUGGESTION', False):
                     options['allow_empty_suggestion'] = True
                 answer = actor.ask(prompt, until, cancelled, **options, **tool_projection(value))

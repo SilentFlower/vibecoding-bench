@@ -1278,6 +1278,7 @@ impl RequestTraceGuard {
             AppError::TooManyRequests(_) => "admission",
             AppError::AgyUpstreamQuota | AppError::AgyProvider { .. } | AppError::TuiProviderBackoff { .. } => "upstream_model",
             AppError::AgyControl(_) => "native_control",
+            AppError::AgyAttachmentStalled => "attach_images",
             AppError::AgyToolTurnFailed
             | AppError::AgyToolTurnMissing
             | AppError::AgyToolReplayUnavailable

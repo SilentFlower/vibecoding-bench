@@ -1003,7 +1003,13 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
                 state.setdefault('first_failure', stage)
                 state.update(phase='reconcile', recovery_status=status)
                 atomic_json(folder / 'state.json', state)
-                self._stop(state)
+                if stage == 'identity_check':
+                    # 新凭据已经落盘。持锁方直接复用后台的只读核验，避免等待同一把锁或再次消费 RT。
+                    result = self._recover_refresh(folder, state)
+                    if 'document' in result:
+                        return result
+                else:
+                    self._stop(state)
                 raise ValueError('AGY 原生刷新结果待对账') from None
 
     def _save_refresh_result(self, folder: Path, state: dict, document: dict, verified: dict) -> dict:

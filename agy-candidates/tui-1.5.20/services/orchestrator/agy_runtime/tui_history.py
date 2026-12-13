@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
+import time
 
 from dataclasses import dataclass
 
@@ -25,6 +26,19 @@ NATIVE_USER_BYTES = 192000
 IMAGE_SUFFIXES = {'image/png': '.png', 'image/jpeg': '.jpg', 'image/jpg': '.jpg', 'image/gif': '.gif',
                   'image/webp': '.webp', 'image/bmp': '.bmp', 'image/tiff': '.tiff'}
 
+# 正常整批附件准备实测最长约 5.8 秒。给单次无进展留出两倍余量，每张确认后重新计时。
+ATTACHMENT_STALL_SECONDS = 12.
+ATTACHMENT_LABEL = re.compile(r'^[▸▾]\s*📎\ufe0f?\s*(\d+)\s+media\s+attached\b')
+
+
+class AttachmentStalled(InputError):
+    """原厂附件确认停滞，只有正文写入前的调用方可以重建编辑器。"""
+
+    def __init__(self, expected, observed):
+        """保存停滞时的计数。@param expected 等待的数量。@param observed 可读数量或空。@return 无。"""
+        super().__init__('agy_tui_execution_failed')
+        self.expected = expected
+        self.observed = observed
 
 
 def _invalid(field):
@@ -162,20 +176,39 @@ class History:
 
 
 def _attachment_count(terminal):
-    rows = terminal.projection._visible_rows()
-    if len(rows) < 5 or not rows[-4].startswith('─') or not rows[-3].startswith('>') or not rows[-2].startswith('─'):
+    # 底部快捷键和状态提示会换行，按最后一个编辑框定位，避免在聊天正文中搜索附件字样。
+    rows = [row.strip() for row in terminal.projection._visible_rows() if row.strip()]
+    bottom = next((i for i in reversed(range(len(rows))) if rows[i].startswith('─')), -1)
+    if bottom < 2 or not rows[bottom - 1].startswith('>') or not rows[bottom - 2].startswith('─'):
         return None
-    # 原厂在暖会话的差分重绘中可能把附件栏与编辑框间留出空行。
-    line = next((row for row in reversed(rows[:-4]) if row.strip()), '')
-    match = re.match(r'^\s*▸\s*📎\s*(\d+) media attached\b', line)
-    return int(match.group(1)) if match else 0
+    line = rows[bottom - 3] if bottom >= 3 else ''
+    if bottom >= 4 and line.endswith('(ctrl+o to expand)') and '📎' not in line:
+        line = rows[bottom - 4] + ' ' + line
+    match = ATTACHMENT_LABEL.match(line)
+    if match:
+        return int(match.group(1))
+    # 差分重绘中的半行不能作为上一轮附件已清空的证明。
+    return None if line.startswith(('▸', '▾')) and '📎' in line else 0
 
 
 def _wait_attachment_count(terminal, expected, until, cancelled):
-    while _attachment_count(terminal) != expected:
-        if not terminal.advance(until, cancelled):
-            # 上轮结束的差分重绘可以盖掉刚请求的画面。在原 PTY 空闲时再请求重绘，不重送附件。
+    started = time.monotonic()
+    # 原厂长历史全屏重绘可超过一次 50ms 的终端轮询，反复调整窗口会打断下一帧。
+    redraw_delay = .25
+    redraw_at = started + redraw_delay
+    while True:
+        count = _attachment_count(terminal)
+        if not terminal.pending and count == expected:
+            return
+        now = time.monotonic()
+        if now - started >= ATTACHMENT_STALL_SECONDS:
+            raise AttachmentStalled(expected, count)
+        # 无关输出同样可能持续到整轮截止。只轮询和重绘，绝不在同一终端重粘。
+        if not terminal.pending and now >= redraw_at:
             terminal.redraw()
+            redraw_delay *= 2
+            redraw_at = now + redraw_delay
+        terminal.advance(until, cancelled)
 
 
 def attach_images(images, workspace, terminal, until, cancelled, *, clear_previous=False):
@@ -193,8 +226,6 @@ def attach_images(images, workspace, terminal, until, cancelled, *, clear_previo
                 stream.write(base64.b64decode(item['data'], validate=True))
             # 只信任编辑框上方的原厂附件栏。历史正文也可能包含相同文字。
             terminal.pending.extend(b'\x1b[200~' + os.fsencode(path) + b'\x1b[201~')
-            while terminal.pending:
-                terminal.advance(until, cancelled)
             _wait_attachment_count(terminal, number, until, cancelled)
 
 

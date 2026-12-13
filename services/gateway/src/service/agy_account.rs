@@ -2173,7 +2173,8 @@ impl AccountService {
             &json!({"operation_id":operation,"account_id":account.id,
             "generation":generation,"document":document,"proxy_url":account.proxy_url}),
         )
-        .await;
+        .await
+        .map_err(|_| AppError::AgyCredentialRefreshFailed);
         let mut stage = "";
         let commit = async {
             let result = result?;

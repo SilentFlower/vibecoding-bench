@@ -375,6 +375,8 @@ impl AgyAttemptTrace {
             seed_ready_ms: report["seed_ready_ms"].as_u64(),
             seed_mcp_listed_ms: report["seed_mcp_listed_ms"].as_u64(),
             images_attached_ms: report["images_attached_ms"].as_u64(),
+            attachment_expected: report["attachment_expected"].as_u64(),
+            attachment_observed: report["attachment_observed"].as_u64(),
             shadow_fork: report["shadow_fork"]
                 .as_str()
                 .filter(|mode| matches!(*mode, "exact" | "tail"))
@@ -2070,7 +2072,8 @@ mod tests {
             "source_sha256": AGY_CANDIDATE_SHA256,
             "adapter_revision": "a".repeat(64),
             "credential_generation": 1,
-            "tui_diagnostic": {"pre_write_stage": "arbitrary_stage", "ready_ms": 50}
+            "tui_diagnostic": {"pre_write_stage": "arbitrary_stage", "ready_ms": 50,
+                               "attachment_expected": -1, "attachment_observed": "合成私有文本"}
         });
         assert!(second.tui_diagnostic(&bad_stage));
         let second_diag = second
@@ -2083,6 +2086,36 @@ mod tests {
             .unwrap();
         assert!(second_diag.pre_write_stage.is_none());
         assert_eq!(second_diag.ready_ms, Some(50));
+        assert_eq!(second_diag.attachment_expected, None);
+        assert_eq!(second_diag.attachment_observed, None);
+    }
+
+    /// 恢复成功的请求也保留原附件停滞的计数，明确区分零和未知。@return 无。
+    #[tokio::test]
+    async fn tui_attachment_stall_survives_recovery() {
+        let (mut observer, store, _trace) = fixture_protocol(Some("anthropic_messages")).await;
+        let receipt = json!({
+            "type":"job_finalized", "status":"completed", "request_id":observer.record.attempt_id,
+            "account_id":7, "environment_id":"synthetic-agy", "environment_generation":3,
+            "backend":"agy_tui", "protocol_version":2, "source_sha256":AGY_CANDIDATE_SHA256,
+            "adapter_revision":"a".repeat(64), "credential_generation":1,
+            "tui_diagnostic":{"attachment_expected":1,"attachment_observed":0,"images_attached_ms":12800}
+        });
+        observer.source(&receipt);
+        assert!(observer.tui_diagnostic(&receipt));
+        observer.finish("success", None);
+        store.flush().await.unwrap();
+        let detail = store.detail(&observer.record.request_id).await.unwrap();
+        let diagnostic = detail.attempts[0]
+            .context
+            .as_ref()
+            .unwrap()
+            .agy_tui_diagnostic
+            .as_ref()
+            .unwrap();
+        assert_eq!(diagnostic.attachment_expected, Some(1));
+        assert_eq!(diagnostic.attachment_observed, Some(0));
+        assert_eq!(diagnostic.images_attached_ms, Some(12800));
     }
 
     /// 影子克隆与回退受控诊断字段只保留枚举白名单，忽略非法值。@return 无。

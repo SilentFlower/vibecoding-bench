@@ -1284,7 +1284,7 @@ fn gemini_error_body(error: AppError) -> (StatusCode, Value) {
             "RESOURCE_EXHAUSTED",
             error.to_string(),
         ),
-        error @ AppError::AgyToolTurnFailed => {
+        error @ (AppError::AgyToolTurnFailed | AppError::AgyAttachmentStalled) => {
             (StatusCode::BAD_GATEWAY, "UNAVAILABLE", error.to_string())
         }
         error @ AppError::AgyToolReplayUnavailable => (
@@ -8805,6 +8805,12 @@ async fn tui_tool_history_conflicts_resend_only_before_submission() {
                     if code == "agy_tui_session_uncertain" {
                         rejected["tui_history_fork_allowed"] = json!(true);
                     }
+                    if code == "agy_tui_execution_failed" {
+                        rejected["before_send"] = json!(true);
+                        rejected["tui_diagnostic"] = json!({
+                            "pre_write_stage":"attach_images", "attachment_expected":2, "attachment_observed":1
+                        });
+                    }
                     rejected["code"] = json!(code);
                     if progress == 0 {
                         return format!("{rejected}\n");
@@ -8876,6 +8882,12 @@ async fn tui_tool_history_conflicts_resend_only_before_submission() {
         (true, "agy_tui_session_missing", false, StatusCode::OK),
         (true, "agy_tui_history_mismatch", false, StatusCode::OK),
         (true, "agy_tui_history_mismatch", true, StatusCode::CONFLICT),
+        (
+            true,
+            "agy_tui_execution_failed",
+            false,
+            StatusCode::BAD_GATEWAY,
+        ),
         (
             true,
             "agy_tui_session_uncertain",
@@ -9039,10 +9051,19 @@ async fn tui_tool_history_conflicts_resend_only_before_submission() {
                 );
             }
         } else {
-            assert_eq!(gemini_error_body(result.unwrap_err()).0, status, "{code}");
+            let error = result.unwrap_err();
+            if code == "agy_tui_execution_failed" {
+                assert!(matches!(&error, AppError::AgyAttachmentStalled));
+                assert_eq!(
+                    messages::error_response(AppError::AgyAttachmentStalled).status(),
+                    status
+                );
+            }
+            assert_eq!(gemini_error_body(error).0, status, "{code}");
             assert_eq!(submissions.load(Ordering::SeqCst), before);
         }
         let expected_stage = match status {
+            StatusCode::BAD_GATEWAY if code == "agy_tui_execution_failed" => "attach_images",
             StatusCode::BAD_REQUEST => "native_input",
             StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE => "agy_runtime",
             _ => "agy_tui_session",
@@ -14538,7 +14559,14 @@ async fn drive(
                 if unsent_rejection && matches!(code, "agy_tui_execution_failed" | "agy_tui_process_ended"
                     | "request_cancelled" | "request_deadline_exceeded")
                 {
-                    let error = AppError::BadGateway("AGY 原生作业在提交前结束".into());
+                    let error = if trusted_tui && code == "agy_tui_execution_failed"
+                        && event["tui_diagnostic"]["pre_write_stage"] == "attach_images"
+                        && event["tui_diagnostic"]["attachment_expected"].is_u64()
+                    {
+                        AppError::AgyAttachmentStalled
+                    } else {
+                        AppError::BadGateway("AGY 原生作业在提交前结束".into())
+                    };
                     observe_agy_rejection(observation.as_mut(), &error);
                     return Err(error);
                 }
@@ -15650,6 +15678,9 @@ fn observe_agy_rejection(observer: Option<&mut AgyAttemptTrace>, error: &AppErro
     if let Some(observer) = observer {
         match error {
             AppError::AgyInput { .. } => observer.input_rejected(error),
+            AppError::AgyAttachmentStalled => {
+                observer.finish("local_rejected", Some("attach_images"))
+            }
             AppError::AgyTuiSession { .. } => {
                 observer.finish("local_rejected", Some("agy_tui_session"))
             }

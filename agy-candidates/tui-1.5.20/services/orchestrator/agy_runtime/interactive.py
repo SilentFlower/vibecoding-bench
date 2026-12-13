@@ -51,6 +51,7 @@ SYSTEM_PROMPT_POLICY = True
 CLIENT_HISTORY = True
 NATIVE_HISTORY = True
 CURRENT_IMAGES = True
+ATTACHMENT_RECOVERY = True
 AUTO_COMPACT = True
 # 原生进程经监督器本机代理刷新访问令牌，刷新请求不会离开容器。
 MANAGED_REFRESH = True
@@ -1530,6 +1531,7 @@ class Conversation:
             # 原生进程运行中不会重读凭据文件。经本机代理刷新，热进程才能换上网关签发的新代次。
             proxy = relay.url
         self.trust = relay.ca_file if relay is not None else None
+        self.proxy = proxy
         self.relay = relay
         self.tools = tools or []
         self.importing = history is not None
@@ -1576,13 +1578,14 @@ class Conversation:
         return not self.closed and self.terminal.process.poll() is None
 
     def ask(self, prompt, until, cancelled, *, project=None, project_tool=None, before_write=None, images=(),
-            allow_empty_suggestion=False, diagnostic=None):
+            allow_empty_suggestion=False, diagnostic=None, restart_image=None):
         """提交新的本会话文字并读取原生档案。@param prompt 冻结正文。
         @param until 原单调截止。@param cancelled 原取消通知。
         @param project SSE 正文回调或空。@param project_tool 生成态工具开始回调或空。
         @param before_write 首次写入本轮输入前的宿主回调。@param images 本轮新图。
         @param allow_empty_suggestion 已核验的建议轮可以使用无正文成功终态。
         @param diagnostic 本轮诊断或空。
+        @param restart_image 本次作业持有的原厂执行体描述符，仅用于写入前恢复附件。
         @return 同轮未发正文与用量。
         """
         terminal = self.terminal
@@ -1597,7 +1600,8 @@ class Conversation:
         stage = None
         sent_prompt = False
         try:
-            if not self.ready:
+            def wait_editor(verify_restored):
+                nonlocal stage
                 stage = 'wait_ready'
                 while READY not in ANSI.sub(b'', terminal.recent):
                     terminal.advance(until, cancelled)
@@ -1610,7 +1614,7 @@ class Conversation:
                         terminal.advance(until, cancelled)
                     if diagnostic is not None:
                         diagnostic.observe('mcp_listed_ms')
-                if getattr(self, 'verify_restored', False):
+                if verify_restored:
                     # 原厂可能静默创建空会话，但也可能刚就绪尚未刷出启动日志；给 1.5s 有界宽限轮询，避免误杀正常恢复。
                     adopt_until = time.monotonic() + 1.5
                     adopted = False
@@ -1625,9 +1629,14 @@ class Conversation:
                     if not adopted:
                         raise InputError('agy_tui_history_unverified', field='/body/contents')
                 self.ready = True
+
+            if not self.ready:
+                wait_editor(getattr(self, 'verify_restored', False))
             if self.interrupted_step is not None:
                 stage = 'continue_interrupted'
                 self._continue_interrupted(until, cancelled)
+                # 此时仅原进程确认过取消，重新 --resume 可能触发上轮自动续写。
+                restart_image = None
             if self.prompt is not None:
                 raise InputError('agy_tui_session_busy')
             if self.importing:
@@ -1655,8 +1664,33 @@ class Conversation:
                 del steps, history_images
             if images or self.input_image_count > 0:
                 stage = 'attach_images'
-                tui_history.attach_images(images, self.work, terminal, until, cancelled,
-                                          clear_previous=self.input_image_count > 0)
+                while True:
+                    try:
+                        tui_history.attach_images(images, self.work, terminal, until, cancelled,
+                                                  clear_previous=self.input_image_count > 0)
+                        break
+                    except tui_history.AttachmentStalled as error:
+                        if diagnostic is not None:
+                            diagnostic.facts.update(attachment_expected=error.expected,
+                                                    attachment_observed=error.observed)
+                        if restart_image is None:
+                            raise
+                        # 正文仍在本地。旧终端退出后重新装载整组附件，保留已导入的历史和本轮工具信箱。
+                        terminal.close()
+                        if cancelled.is_set():
+                            raise InputError('request_cancelled') from None
+                        if time.monotonic() >= until:
+                            raise InputError('request_deadline_exceeded') from None
+                        if self.caller:
+                            (self.caller.folder / 'listed').unlink(missing_ok=True)
+                        self.terminal = terminal = Terminal(restart_image, self.home, self.work, self.model,
+                                                             self.proxy, self.resume, self.compact, self.trust)
+                        # 已经切换到干净编辑器，同一故障持续存在时交还发送权，避免循环重启。
+                        restart_image = None
+                        self.input_image_count = 0
+                        wait_editor(self.resume is not None)
+                        stage = 'attach_images'
+                        watch = _ExecutorWatch(self.home, terminal, _log_cursor(self.home, terminal.projection), self.relay)
                 if diagnostic is not None and images:
                     diagnostic.observe('images_attached_ms')
             self.input_image_count = len(images)

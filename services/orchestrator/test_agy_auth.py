@@ -268,6 +268,44 @@ class AgyAuthTests(unittest.TestCase):
         self.manager.verify.assert_not_called()
         self.manager._launch.assert_called_once()
 
+    def test_refresh_rechecks_identity_in_same_operation_without_replaying_rt(self):
+        """首个身份回执为空时复用落盘结果，后台同时对账只观察到在途操作。@return 无。"""
+        scope = {'operation_id': 'e'*32, 'account_id': 27, 'generation': 136}
+        proxy = 'socks5h://synthetic.test:1080'
+        updated = document('synthetic-rt2')
+        updated['token']['access_token'] = 'synthetic-at2'
+        observations = []
+        driver = Mock()
+        driver.exec_run.side_effect = [
+            SimpleNamespace(exit_code=0, output=b'{"GetUserStatus":null}'),
+            SimpleNamespace(exit_code=0, output=b'{"GetUserStatus":{"userStatus":{"email":"synthetic@example.test"}}}'),
+        ]
+
+        def launch(folder, state, **kwargs):
+            """仅允许刷新容器读取 RT。@param folder,state,kwargs 合成容器参数。@return 进程替身。"""
+            self.assertEqual(state['proxy_url'], proxy)
+            observations.append(state['kind'])
+            if state['kind'] == 'refresh':
+                self.token_file(folder, updated)
+                return SimpleNamespace(wait=lambda timeout: {'StatusCode': 0})
+            self.assertEqual(self.manager.handle('recover-status', scope), {**scope, 'recovery_status': 'in_flight'})
+            self.assertEqual(kwargs['document']['token']['access_token'], 'synthetic-at2')
+            self.assertNotIn('refresh_token', kwargs['document']['token'])
+            logs = folder / 'home/.gemini/antigravity-cli/log'
+            logs.mkdir(parents=True)
+            (logs / 'cli.log').write_text('Language server listening on random port at 12345 for HTTP')
+            return driver
+
+        with patch.object(self.manager, '_launch', side_effect=launch), patch.object(
+                self.manager, 'verify', wraps=AgyAuthManager.verify.__get__(self.manager)):
+            payload = {**scope, 'document': document(), 'proxy_url': proxy}
+            result = self.manager.handle('refresh', payload)
+            self.assertEqual(self.manager.handle('refresh', payload), result)
+            self.assertEqual(self.manager.handle('recover-status', scope), result)
+        self.assertEqual(observations, ['refresh', 'verification', 'verification'])
+        self.assertEqual(result, {**scope, 'document': updated, 'proxy_url': proxy,
+            'email_address': 'synthetic@example.test', 'first_failure': 'identity_check'})
+
     def test_refresh_without_verified_identity_keeps_saved_credential_for_recovery(self):
         """身份核验失败时保留同操作的新凭据，供后续对账。@return 无。"""
         identity = 'b'*32
