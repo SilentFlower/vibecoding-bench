@@ -1,0 +1,4 @@
+{"file":".trellis/spec/orchestrator/backend/index.md","reason":"核对候选内核、编排模块和离线回环的验证入口"}
+{"file":".trellis/tasks/12-13-agy-request-recovery/research/contracts.md","reason":"按行号回查账号运行环境和网关的相关章节，避免整份规格超出上下文上限"}
+{"file":".trellis/spec/platform/deploy/agy-credential-contract.md","reason":"继承同操作唯一刷新和身份核验隔离约束，执行版本以当前登记为准"}
+{"file":".trellis/tasks/12-13-agy-request-recovery/research/incident.md","reason":"核对两起故障的阶段证据、对照、正常耗时和恢复边界"}
