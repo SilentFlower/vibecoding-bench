@@ -18,9 +18,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "services/orchestra
 from tui_capacity import TuiCapacity, TuiProcessRoom
 from tui_direct import DirectModel, DirectRejected, MODEL_PATHS
 from tui_input_policy import InputRejection, ToolHistoryChangeDetail
+from tui_message_json import MessageJSON
 from tui_reconnect import ReceiptCheckpoints, digest
 from tui_session import SessionDriver, _Actor, _Waiting, _completed_children, _cc_fork_scope, _install_mod, _receipt_request
 from tui_messages import (
+    BODY_LIMIT,
     ModelResponseError,
     SubagentAmbiguousError,
     SubagentBindingError,
@@ -2413,6 +2415,55 @@ class SessionTests(unittest.TestCase):
                 self.assertTrue(actor.completed_normally)
                 self.assertEqual(driver.capacity.snapshot().in_use, 0)
                 driver.launcher.local_model_response.assert_called_once()
+
+    def test_direct_early_stop_delivers_once_before_late_completion(self):
+        """提前结束立即交付，迟到的完成回调不再排队，同一会话下一轮仍可答复。@return 无。"""
+        usage = {"input_tokens": 10, "output_tokens": 8}
+        with closing(self._driver()) as driver, ThreadPoolExecutor(1) as pool:
+            for reason in ("max_tokens", "stop_sequence", "model_context_window_exceeded", "end_turn"):
+                with self.subTest(reason=reason), closing(
+                    driver.prepare(self._identity("early-stop"), encode(self._body()))
+                ) as handle:
+                    actor = handle.actor
+                    with patch.object(actor, "start"):
+                        output = pool.submit(list, handle.send({}))
+                        try:
+                            with actor.changed:
+                                self.assertTrue(actor.changed.wait_for(lambda: actor.step is not None, 2))
+                                actor.oauth_file = True
+                                actor.direct = DirectModel(actor)
+                                actor.direct.started.set()
+                                actor.direct.step, actor.direct.http_ok = actor.step, True
+                            turn = {"turn": reason, "step": 0, "model": "chosen"}
+                            actor.callback("/begin", turn)
+                            if reason == "stop_sequence":
+                                handle.direct_options = {"stop_sequences": ["结束"]}
+                            actor.callback("/direct-chunk", {**turn, "chunk": {"kind": "text", "index": 0, "text": "回答"}})
+                            actor.callback("/direct-chunk", {**turn, "chunk": {"kind": "stop", "stopReason": reason,
+                                                                               "usage": usage}})
+                            actor.callback("/end", {**turn, "reason": reason, "usage": usage, "answer": "回答", "serverTools": 0})
+                            complete = {"turn": reason, "aborted": False}
+                            if reason == "end_turn":
+                                self.assertFalse(actor.finished)
+                                actor.callback("/complete", complete)
+                            frames = b"".join(output.result(2))
+                            # 输出迭代器收到首个末帧就退出。还要检查迟到回调是否又在无人消费的缓冲区留下末帧。
+                            actor.callback("/complete", complete)
+                            self.assertEqual(actor.frame_batch, [])
+                            with self.assertRaises(ValueError):
+                                actor.callback("/complete", {**complete, "turn": "其他轮次"})
+                            events = [data for _, data in wire_events(BytesIO(frames)) if data is not None]
+                            self.assertEqual([e["type"] for e in events].count("message_stop"), 1)
+                            self.assertEqual([e["usage"] for e in events if e["type"] == "message_delta"], [usage])
+                            reply = MessageJSON(BODY_LIMIT)
+                            for event in events:
+                                reply.add(event)
+                            result = json.loads(reply.finish())
+                            self.assertEqual((result["stop_reason"], result["usage"]), (reason, usage))
+                            self.assertEqual(result["content"], [{"type": "text", "text": "回答"}])
+                        finally:
+                            actor.abort()
+                self.assertTrue(driver.idle())
 
     def test_native_agent_summary_preserves_receipt_and_reuses_only_its_own_workspace(self):
         """原生进度使用独立进程和原正文，重复查询复用专属工作区。@return 无。"""

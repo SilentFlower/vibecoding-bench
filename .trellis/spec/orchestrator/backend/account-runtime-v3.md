@@ -3532,12 +3532,14 @@ AGY 原生刷新已落盘后首次身份读取失败，或 V2 的 Gemini、Messa
 
 - `tui_messages.py` 常量：`INGRESS_BODY_LIMIT = 100 * 1024 * 1024`、`OUTBOUND_BODY_LIMIT = 128 * 1024 * 1024`（网关 `request_body_codec.rs::INGRESS_BODY_LIMIT` 与 `tui_sender.rs::OUTBOUND_BODY_LIMIT` 保持同口径）。
 - `tui_direct.py`：`tool_progress(step)`、私有策略证据键 `_tui_policy_evidence`。
+- CC V2 受管直发的 `/transport/empty-context` 仅关联当前响应的 `ticket`。正常终态携带 `opening`、`usage`，源流失败只回传固定 `error` 类型。
 - `tui_cold_history.py`：`append_subagent_reminder(messages, reminder)`、缓存断点预算投影。
 
 ### 3. Contracts
 
 - **正文上限与 `/transport/offer` 防膨胀**：CC V2 入站 Messages 正文上限统一为 `100 MiB`（`INGRESS_BODY_LIMIT`），CLI 组装后含原生系统词与工具元数据的出站/控制信封上限统一为 `128 MiB`（`OUTBOUND_BODY_LIMIT`）。`opening-usage.cjs` 与 `tui_session.py` 对 `/transport/offer` 避免大上下文二次编码膨胀超限。
 - **拒答流、断流边界与 `actor_dead_or_claimed` 拆码**：`tui_direct.py` 放行完整 `refusal` 结束原因并为残缺/空 `refusal` 保留 `_tui_policy_evidence`，`tui_source.py` 在 200 SSE 后续错误经网关投影清洗。`opening-usage.cjs` 落盘 `blocked` 并记录半帧/超时断流边界；`tui_session.py` 复用 `tool_progress()` 识别确认超时/5xx/半帧断流为可重试，同时保留已交付工具防重放边界。拆分原混码 `actor_dead_or_claimed`：无已发送认领的死进程经检查点防重核验后报 `ACTOR_MISSING`，存活无认领且 `expected` 为空报 `RECEIPT_MISMATCH`，真并发在途保留 409。
+- 直发无工具的 `model_context_window_exceeded` 依正常文本协议结束。2.1.293 零内容块丢失结束用量时，旁读同一原流的 `message_start`、`message_delta` 和 `message_stop`，用同一票据补回 CLI 省略字段。输入或缓存的末帧值为 `null` 时沿用开场已知计数。未知缓存字段省略，输出量须由末帧明确提供。真实错误沿已有脱敏通道交付。
 - **`native_cc` 系统断点保留与 `tui_v2` 提醒锚定**：`tui_cold_history.py` 在 4 断点预算内优先保留内层 CLI 的 `system` 自动缓存断点，避免长会话反复冷写；`append_subagent_reminder` 将 `tui_v2` 子代理提醒锚定到首条真实用户消息（而非末条），防止多轮续接时前缀漂移。
 
 ### 4. Validation & Error Matrix
@@ -3549,14 +3551,18 @@ AGY 原生刷新已落盘后首次身份读取失败，或 V2 的 Gemini、Messa
 | 死进程且检查点确认未交付工具 | 返回 `ACTOR_MISSING` 交由网关冷恢复，不再锁死 409 |
 | 进程存活且无认领、`expected` 为空 | 返回 `RECEIPT_MISMATCH`，打破 409 自锁 |
 | 完整 `refusal` 或残缺策略拒答 | 保留 `_tui_policy_evidence` 供网关落盘会话封禁后返回清洗错误帧 |
+| 达到上下文上限且原生终态完整 | SSE 或 JSON 交付原停止原因和实际用量，迟到的 `/complete` 不会再次发布尾帧 |
+| 零内容块缺失末帧、跨票据、用量冲突或已有未闭合工具 | 保留原错误，避免用残缺响应伪造成功 |
 
 ### 5. Scenarios and Examples
 
 - 正常：包含多张截图与长工具历史的 18 MiB CC V2 请求穿过网关、sender HTTP 入口与 `opening-usage.cjs` `/transport/offer` 顺利直发。
 - 边界：`native_cc` 请求在调用方已有 3 个缓存断点时仍保留内层 CLI `system` 断点（合计 ≤ 4），次轮 `cache_read_tokens` 稳定命中。
+- 即使上游返回 HTTP 200 和零块停止原因，随后到达的 `error` 仍须交付一次错误。只在同一响应完整闭合后补齐终态。
 - 错误用法：仅放宽网关入口上限至 100 MiB 而忘记同步放宽 `tui_source.py`/`tui_direct.py`/`tui_sender.rs` 出站上限（128 MiB），导致 CLI 拼装原生提示词后在 sender 返回 502。正确处理：网关入站、CLI `/transport/offer`、sender 出站三处上限成对维护。
 
 ### 6. Tests Required
 
 - `images/account/test_tui_opening.py`、`test_tui_direct.py`、`test_tui_source.py`、`test_tui_session.py`、`test_tui_recovery_attempts.py`：验证 100/128 MiB 上限、大上下文 `/transport/offer`、拒答流证据、断流防重边界及 `ACTOR_MISSING`/`RECEIPT_MISMATCH`/真 409 三态拆分。
+- `verify_tui_installed_direct_stop.py --reason model_context_window_exceeded --representation sse|json` 覆盖有正文、`--empty-text`、`--empty-content` 和零块叠加 `--omit-message-stop`。核对一次用量、唯一末帧、原流错误和同会话下一问。
 - `images/account/test_tui_cold_history.py`：验证 `native_cc` 预算内保留 `system` 缓存断点与 `tui_v2` 首条用户消息锚定子代理提醒。

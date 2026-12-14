@@ -12,12 +12,15 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import verify_tui_cold_history as fixture
+import tui_kernel_catalog as catalog
+from build_tui_kernel import build
 from fixtures.native_model_send.direct_egress_identity import model_body_identity
 from tui_message_json import MessageJSON
 from tui_messages import BODY_LIMIT, wire_events
 from verify_tui_core_http_hook import ObservedModel
-from verify_tui_installed_direct_stock import observe_delivery
+from verify_tui_installed_direct_stock import install_stock_policy, observe_delivery, observe_stock_proxy
 
+CONTEXT_LIMIT = "model_context_window_exceeded"
 QUESTION = "请给出隔离终态的对照文本。"
 NEXT_QUESTION = "请处理一次新的合成便签请求。"
 TEXT = "这是隔离模型实际交付的一段话。"
@@ -62,14 +65,17 @@ class _ModelWire:
                               response_sha256=sha256(wire).hexdigest(), response_bytes=len(wire),
                               model_events=[event["type"] for event in _events(wire)])
 
-    def empty_refusal(self, received, deliveries, details, *, omit_message_stop=False):
+    def empty_response(self, received, deliveries, reason, details, *, omit_message_stop=False):
         """按实收 POST 与预留核对模型实际末帧和详情。@param received 本轮实收。
-        @param deliveries POST 与连接的关联。@param details 预期模型详情。
+        @param deliveries POST 与连接的关联。@param reason 预期终态。@param details 预期模型详情。
         @param omit_message_stop 模型是否省略末帧。@return 同一预留的模型响应证据。
         """
         ((digest, _, _),) = received
         delivery = deliveries[digest]
-        assert delivery["connection_owner"] == "interactive_cli", delivery
+        if reason == CONTEXT_LIMIT:
+            assert delivery["model_sha256"] == digest
+        else:
+            assert delivery["connection_owner"] == "interactive_cli", delivery
         port = delivery["model_peer_port"]
         wire = fixture.wait_for(lambda: self.replies.get(port))
         events = _events(wire)
@@ -79,11 +85,11 @@ class _ModelWire:
             expected.append("message_stop")
         assert kinds == expected, ("模型实际写出的终帧与用例不符", kinds, expected)
         start, terminal = events[:2]
-        assert start["message"]["content"] == [] and terminal["delta"]["stop_reason"] == "refusal", events
+        assert start["message"]["content"] == [] and terminal["delta"]["stop_reason"] == reason, events
         delta = terminal["delta"]
         _assert_stop_details(delta, details, exact_presence=True)
         return {
-            "reservation_id": delivery["permit"]["reservation_id"],
+            **({"reservation_id": delivery["permit"]["reservation_id"]} if reason != CONTEXT_LIMIT else {}),
             "model_peer_port": port,
             "model_request_sha256": digest,
             "response_sha256": sha256(wire).hexdigest(),
@@ -121,7 +127,8 @@ def _decode_completed_reply(raw, *, stream, content, details):
         reply = MessageJSON(BODY_LIMIT)
         events = _events(raw)
         kinds = [event["type"] for event in events]
-        assert kinds[-2:] == ["message_delta", "message_stop"] and kinds.count("message_stop") == 1, events
+        assert kinds[-2:] == ["message_delta", "message_stop"], events
+        assert kinds.count("message_stop") == kinds.count("message_delta") == 1, events
         if not content:
             assert not any(kind.startswith("content_block_") for kind in kinds), events
         _assert_stop_details(events[-2]["delta"], details, exact_presence=not content)
@@ -153,6 +160,8 @@ def _check(manage, token, account, received, _homes, final, deliveries, *, reaso
     body = {"model": fixture.MODEL, "max_tokens": 128, "stream": stream, "thinking": {"type": "disabled"},
             "messages": [{"role": "user", "content": QUESTION}]}
     headers = {"x-session-id": str(uuid4()), "User-Agent": "flower2api-direct-terminal/1"}
+    if reason == CONTEXT_LIMIT:
+        manage("PUT", f"accounts/{account}", {"tui_cli_version": "2.1.293"})
     if reason == "refusal":
         # 现有策略封禁使用公开正文中的会话标识，与传输会话头一致。
         body["metadata"] = {"user_id": json.dumps({"session_id": headers["x-session-id"]})}
@@ -166,12 +175,18 @@ def _check(manage, token, account, received, _homes, final, deliveries, *, reaso
 
     if omit_message_stop:
         status, raw, request_id = fixture.checked_messages(
-            manage, token, body, headers, received, "direct_empty_refusal_missing_stop",
+            manage, token, body, headers, received, "direct_empty_missing_stop",
             expected_status=None, trace_startup=True,
         )
-        observation = model_wire.empty_refusal(received, deliveries, details, omit_message_stop=True)
-        context = completed(request_id)["request"]["context"]
-        assert context["tui_reservation_id"] == observation["reservation_id"], context
+        observation = model_wire.empty_response(received, deliveries, reason, details, omit_message_stop=True)
+        detail = completed(request_id)
+        context = detail["request"]["context"]
+        if reason == CONTEXT_LIMIT:
+            (attempt,) = detail["attempts"]
+            assert attempt["attempt_id"] == context["tui_reservation_id"]
+            assert attempt["context"]["tui_body_source"] == "interactive_cli"
+        else:
+            assert context["tui_reservation_id"] == observation["reservation_id"], context
         public_events = _assert_incomplete_reply(status, raw, stream=stream)
         return {"reason": reason, "stream": stream, "status": status, "request_id": request_id,
                 "model_wire": observation, "public_events": public_events, "model_posts": len(received),
@@ -185,7 +200,7 @@ def _check(manage, token, account, received, _homes, final, deliveries, *, reaso
                                                            trace_startup=True)
         observation = None
         if not expected_content:
-            observation = model_wire.empty_refusal(received[before:], deliveries, expected_details)
+            observation = model_wire.empty_response(received[before:], deliveries, expected_reason, expected_details)
         result = _decode_completed_reply(raw, stream=stream, content=expected_content, details=expected_details)
         assert result["stop_reason"] == expected_reason and result["stop_sequence"] is None, result
         assert result["content"] == expected_content, result
@@ -200,9 +215,16 @@ def _check(manage, token, account, received, _homes, final, deliveries, *, reaso
         delivery = deliveries[digest]
         assert context["tui_confirmed_model_responses"] == 1
         assert attempt["account_id"] == account and attempt["request_id"] == request_id
-        assert attempt["attempt_id"] == context["tui_reservation_id"] == delivery["permit"]["reservation_id"]
-        assert attempt["context"]["tui_body_source"] == delivery["connection_owner"] == "interactive_cli"
-        assert delivery["permit"]["body_identity"] == {**model_body_identity(model), "billing_cch": "00000"}
+        assert attempt["attempt_id"] == context["tui_reservation_id"]
+        assert attempt["context"]["tui_body_source"] == "interactive_cli"
+        if reason == CONTEXT_LIMIT:
+            assert delivery["model_sha256"] == digest and attempt["context"]["kernel_version"] == "2.1.293"
+            assert attempt["stop_reason"] == expected_reason
+            assert (attempt["tokens"]["input_tokens"], attempt["tokens"]["output_tokens"]) == tuple(expected_usage)
+        else:
+            assert attempt["attempt_id"] == delivery["permit"]["reservation_id"]
+            assert delivery["connection_owner"] == "interactive_cli"
+            assert delivery["permit"]["body_identity"] == {**model_body_identity(model), "billing_cch": "00000"}
         question = NEXT_QUESTION if before else QUESTION
         assert [role for role, _ in fixture.find_blocks(model, "text", question)] == ["user"]
         attempts.append({"request_id": request_id, "reservation_id": attempt["attempt_id"],
@@ -233,8 +255,12 @@ def _check(manage, token, account, received, _homes, final, deliveries, *, reaso
                  "metadata": {"user_id": json.dumps({"session_id": fresh_id})}}
         post("direct_text_stop_next", fresh, "end_turn", final_content, {**headers, "x-session-id": fresh_id})
     else:
+        if reason == CONTEXT_LIMIT and not any(block["text"] for block in content):
+            # 空回答没有可重放的助手正文。沿原会话直接发出下一条问题。
+            follow["messages"] = [*body["messages"], {"role": "user", "content": NEXT_QUESTION}]
         post("direct_text_stop_next", follow, "end_turn", final_content)
-        assert [role for role, _ in fixture.find_blocks(received[1][1], "text", TEXT)] == ["assistant"]
+        if content and content[0]["text"]:
+            assert [role for role, _ in fixture.find_blocks(received[1][1], "text", TEXT)] == ["assistant"]
     assert len(received) == len({a["reservation_id"] for a in attempts}) == 2
     return {**proof, "reason": reason, "stream": stream, "attempts": attempts,
             "model_posts": len(received), "wire_final": "unavailable"}
@@ -313,24 +339,27 @@ def _check_empty_refusal_retry(manage, token, account, received, _homes, final, 
 def main():
     """以已安装的交互 CLI 在回环隔离环境读回真正的公开终态。@return 脱敏证据。"""
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument("--reason", choices=("end_turn", "refusal", "max_tokens"), required=True)
+    parser.add_argument("--reason", choices=("end_turn", "refusal", "max_tokens", CONTEXT_LIMIT), required=True)
+    parser.add_argument("--sender", type=Path, default=Path("/usr/local/bin/account-sender"))
     parser.add_argument("--representation", choices=("sse", "json"), required=True)
     detail_shapes = parser.add_mutually_exclusive_group()
     detail_shapes.add_argument("--stop-details", action="store_true")
     detail_shapes.add_argument("--category-only-details", action="store_true", help="保留仅含类型和类别的原详情对象")
     shapes = parser.add_mutually_exclusive_group()
-    shapes.add_argument("--empty-text", action="store_true", help="验收单个空字符串文本块的拒答")
-    shapes.add_argument("--empty-content", action="store_true", help="验收零内容块拒答的成功交付")
+    shapes.add_argument("--empty-text", action="store_true", help="验收单个空字符串文本块")
+    shapes.add_argument("--empty-content", action="store_true", help="验收零内容块的终态")
     shapes.add_argument("--two-text-blocks", action="store_true", help="逐块验收含两个原始文本块的拒答")
     shapes.add_argument("--empty-refusal-retry", action="store_true", help="复跑零内容块交付失败后的封禁对照")
     parser.add_argument("--omit-message-stop", action="store_true", help="校验缺少模型实际末帧时的公开失败")
     args = parser.parse_args()
+    managed = args.reason == CONTEXT_LIMIT
     if (args.omit_message_stop or args.category_only_details) and not args.empty_content:
         parser.error("--omit-message-stop 和 --category-only-details 需要 --empty-content")
     if args.reason != "refusal" and (
-        args.stop_details or args.empty_text or args.empty_content or args.two_text_blocks or args.empty_refusal_retry
+        args.stop_details or args.category_only_details or args.two_text_blocks or args.empty_refusal_retry
+        or (not managed and (args.empty_text or args.empty_content))
     ):
-        parser.error("详情及内容形状选项只用于拒答对照")
+        parser.error("终态形状与所选停止原因不匹配")
     if args.empty_refusal_retry and args.stop_details:
         parser.error("--empty-refusal-retry 使用独立的空内容拒答")
     text = "" if args.empty_text else TEXT
@@ -347,10 +376,21 @@ def main():
              partial(_check, reason=args.reason, stream=stream, content=content, details=details,
                      model_wire=model_wire, omit_message_stop=args.omit_message_stop))
     assert Path("/.dockerenv").is_file() and {name for _, name in if_nameindex()} == {"lo"}
-    assert Path("/opt/flower/tui/fixture-installed-direct").is_file()
+    if managed:
+        # 旧候选夹具自行投影终态。上下文上限必须经过当前源码的正式直发内核。
+        fixture.install_source()
+        root = catalog.ROOT
+        root.mkdir(mode=0o755, parents=True, exist_ok=True)
+        assert not (root / "catalog.json").exists()
+        version = build(fixture.ROOT, root / "bundles")
+        (root / "catalog.json").write_bytes(catalog.canonical(
+            {"abi": catalog.ABI, "default": version, "versions": [version]}))
+    else:
+        assert Path("/opt/flower/tui/fixture-installed-direct").is_file()
     with (
         patch.multiple(
-            fixture, STOCK_POLICIES=("append",), QuietHandler=ObservedModel, observe_stock_delivery=observe_delivery,
+            fixture, STOCK_POLICIES=("append",), QuietHandler=ObservedModel,
+            observe_stock_delivery=observe_stock_proxy if managed else observe_delivery,
             stock_model_reply=partial(_model_reply, reason=args.reason, text=text, details=details,
                                       empty_content=args.empty_content or args.empty_refusal_retry,
                                       second_text=second_text, omit_message_stop=args.omit_message_stop),
@@ -358,8 +398,9 @@ def main():
         ),
         TemporaryDirectory() as folder,
     ):
-        report = fixture.verify(Path("/verification/claude-code-gateway"), Path("/usr/local/bin/account-sender"),
+        report = fixture.verify(Path("/verification/claude-code-gateway"), args.sender,
                                 Path(folder), installed_runtime=True, stock_client=True, trace_startup=True,
+                                stock_managed_policy=install_stock_policy if managed else None,
                                 model_stream_probe=model_wire)
     print(json.dumps(report, ensure_ascii=False))
 

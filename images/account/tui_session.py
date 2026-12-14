@@ -1070,7 +1070,7 @@ class _Actor:
             if path == '/end':
                 if self.direct.retry_history is not None:
                     return {'repair': True}
-                self.direct.close_response(data)
+                data = self.direct.close_response(data)
         with self.changed:
             if self.dead.is_set():
                 raise ValueError("进程已取消")
@@ -1152,8 +1152,10 @@ class _Actor:
                 self.step.terminal_seen = True
                 if trace := getattr(self.claim, "stream_diagnostics", None):
                     trace.end_accepted_at_ms = time.time_ns() // 1_000_000
-                # 2.1.293 确认模型拒答后会尝试开启下一步。原响应已完整结束，此时即可交付。
-                if self.step.reason in ("tool_use", "refusal") or self.direct is not None and self.step.reason in ("max_tokens", "stop_sequence"):
+                # 拒答或命中生成上限时，CLI 可能继续下一步。已核对的原响应应在当前步骤交付。
+                if self.step.reason in ("tool_use", "refusal") or self.direct is not None and self.step.reason in (
+                    "max_tokens", "stop_sequence", "model_context_window_exceeded"
+                ):
                     self._finish_step()
             elif path == "/complete" and self.step is not None:
                 if (
@@ -1163,7 +1165,8 @@ class _Actor:
                     or self.step.reason == "tool_use"
                 ):
                     raise ValueError("原版 TUI 未正常结束本个会话轮次")
-                if self.step.reason != "refusal":
+                # /end 提前交付后，迟到的 /complete 只确认归属，避免再次排入已结束的响应队列。
+                if not self.finished:
                     self._finish_step()
             else:
                 raise ValueError("非法原生步骤状态")

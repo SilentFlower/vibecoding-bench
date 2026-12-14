@@ -20,6 +20,7 @@ from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 from passthrough import ProxyConfig, RelayError, open_upstream, relay_streams
+from tui_message_json import ModelError
 from tui_messages import BODY_LIMIT, OUTBOUND_BODY_LIMIT, ModelResponseError, encode, same_json_value, passive_quota_headers
 from tui_workspace_launch import HistoryReplay, _owned_dir, _owned_file, _project_history_dir
 
@@ -175,6 +176,7 @@ class DirectModel:
         self.http_ok = False
         self.web_search_ticket = None
         self.web_search_reply = None
+        self.context_ticket = self.empty_context = None
         self.transcript = self.request_id = None
         self.transcript_offset = 0
         self.opening_path = None
@@ -216,7 +218,7 @@ class DirectModel:
 
     @staticmethod
     def _record_usage(data):
-        if data is None:
+        if not isinstance(data, dict) or not isinstance(data.get("usage"), dict):
             return None
         keys = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
         usage = {key: data["usage"][key] for key in keys if key in data["usage"]}
@@ -411,6 +413,22 @@ class DirectModel:
             step, handle = self._current(sending=action in ('/transport/offer', '/transport/status'))
             if not self.transport_bearer or self.authorized_turn != (step, step.native):
                 raise DirectRejected('该模型请求没有对应的受管核心回合')
+            if action == '/transport/empty-context':
+                if (self.context_ticket is None or data.get('ticket') != self.context_ticket
+                        or step is not self.step or step.stopped):
+                    raise DirectRejected('零块终态与当前模型响应不符')
+                kind = data.get('error')
+                if isinstance(kind, str) and kind in _ERROR_TYPES:
+                    self.context_ticket = None
+                    self.actor.abort(ModelError({'type': kind, 'message': _ERROR_TYPES[kind]}, source='local_provider_event'))
+                    return {}
+                opening = self._record_usage({'usage': data.get('opening')})
+                usage = self._record_usage(data)
+                if opening is None or usage is None:
+                    raise DirectRejected('零块终态缺少原始用量')
+                self.context_ticket = None
+                self.empty_context = (opening, usage)
+                return {}
             if action == '/transport/web-search-reply':
                 reply = data.get('reply')
                 if (getattr(self.actor, 'web_search', None) is None or not self.http_ok or step is not self.step
@@ -511,6 +529,7 @@ class DirectModel:
             if web_search is not None:
                 self.web_search_ticket = self.ticket
             self.http_ok, self.projection = False, None
+            self.context_ticket = self.empty_context = None
             self.request_id = None
             self.read_opening = False
             if self.opening_path is not None:
@@ -789,6 +808,7 @@ class DirectModel:
                 actor.abort(self._model_error(status, request_id, handle.quota_headers))
             elif status == 200 and payload.get('streaming') is True:
                 self.http_ok = True
+                self.context_ticket = payload['ticket'] if scoped and self.web_search_ticket is None else None
                 if getattr(handle, 'stream', False) and getattr(actor, 'web_search', None) is None:
                     # 只有同次上游 200/SSE 才开放公开响应。注释不计入首输出或模型用量。
                     handle.upstream_sse_opened = True
@@ -819,8 +839,17 @@ class DirectModel:
         return {}
 
     def close_response(self, payload):
-        """核对 CLI 的步骤结果后写入本地投影的终态。@param payload 已关联步骤结果。@return 无。"""
-        self._observed(payload).finish(payload)
+        """核对 CLI 的步骤结果后写入本地投影的终态。@param payload 已关联步骤结果。@return 核对后的步骤结果。"""
+        projection = self._observed(payload)
+        # 2.1.293 零块时只有停止分片保留原因。原流与分片一致时才能补回 CLI 省略的字段。
+        if (self.empty_context and not self.step.started and projection.stop == ('model_context_window_exceeded', None)
+                and payload.get('reason') in (None, 'model_context_window_exceeded')
+                and payload.get('usage') is None and payload.get('answer') == ''):
+            projection.opening, usage = self.empty_context
+            projection.stop = (projection.stop[0], usage)
+            payload = {**payload, 'reason': projection.stop[0], 'usage': usage}
+        projection.finish(payload)
+        return payload
 
     def release_completed(self, handle):
         """在本轮消费完成后释放临时投影。@param handle 已结束公开消费并具备清理条件的原预留。@return 无。"""
@@ -907,7 +936,7 @@ class _Projection:
 
     def _open(self):
         if not self.step.started:
-            usage = self.opening = self.direct.opening_usage()
+            usage = self.opening = self.opening or self.direct.opening_usage()
             self.handle.opening_usage_placeholder = usage is None
             self._emit({'type': 'message_start', 'message': {'id': 'msg_' + uuid4().hex, 'type': 'message',
                 'role': 'assistant', 'model': self.step.native_model, 'content': [], 'stop_reason': None,
@@ -1019,7 +1048,11 @@ class _Projection:
 
     def finish(self, result):
         reason, usage = result.get('reason'), result.get('usage')
-        complete_stop = (reason in ({'tool_use'} if self.tools else {'end_turn', 'max_tokens', 'stop_sequence', 'refusal'})
+        # 上下文到顶也有完整的文本终态。已开始工具时仍须等同一组的 tool_use 证明。
+        valid_reason = reason == 'tool_use' if self.tools else reason in (
+            'end_turn', 'max_tokens', 'stop_sequence', 'refusal', 'model_context_window_exceeded'
+        )
+        complete_stop = (valid_reason
                          and self.stop == (reason, usage)
                          and result.get('serverTools') == 0 and not self.thinking
                          and (not self.saw_thinking or self.saw_signed)

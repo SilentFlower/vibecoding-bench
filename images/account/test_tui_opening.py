@@ -11,6 +11,81 @@ from unittest import TestCase
 class OpeningTests(TestCase):
     """验证断流和超时之前已经持久保存的边界事实。"""
 
+    def test_empty_context_requires_original_usage_and_clean_message_stop(self):
+        """实际读取零块 SSE，只为同一完整响应回传开场及最终用量。@return 无。"""
+        script = r"""
+const fs = require('node:fs')
+const Module = require('node:module')
+const assert = require('node:assert/strict')
+const file = process.argv[2]
+const plugin = new Module(file, module)
+plugin.filename = file
+plugin.paths = module.paths
+const start = {type:'message_start',message:{type:'message',content:[],usage:{input_tokens:37,output_tokens:1}}}
+const delta = {type:'message_delta',delta:{stop_reason:'model_context_window_exceeded'},usage:{output_tokens:0}}
+const stop = {type:'message_stop'}
+const error = {type:'error',error:{type:'api_error',message:'合成断流'}}
+const opening = usage => ({...start,message:{...start.message,usage:{...start.message.usage,...usage}}})
+const ending = usage => ({...delta,usage:{...delta.usage,...usage}})
+const unknown = {cache_read_input_tokens:null,cache_creation_input_tokens:null,cache_creation:null}
+const cached = {cache_read_input_tokens:11,cache_creation_input_tokens:3,
+  cache_creation:{ephemeral_5m_input_tokens:2,ephemeral_1h_input_tokens:1}}
+const basic = {opening:start.message.usage,usage:{input_tokens:37,output_tokens:0}}
+const expected = {
+  complete:basic, nullOpening:basic, nullInput:basic, unknownCache:basic,
+  nullCache:{opening:opening(cached).message.usage,usage:{...basic.usage,...cached}},
+  override:{opening:opening(cached).message.usage,usage:{...basic.usage,...cached,input_tokens:39,cache_read_input_tokens:0}},
+}
+const cases = {
+  complete:[start,delta,stop],
+  nullOpening:[opening(unknown),delta,stop],
+  nullInput:[start,ending({input_tokens:null}),stop],
+  nullCache:[opening(cached),ending(unknown),stop],
+  unknownCache:[opening(unknown),ending({...unknown,input_tokens:null}),stop],
+  override:[opening(cached),ending({input_tokens:39,cache_read_input_tokens:0}),stop],
+  missing:[start,delta],
+  noUsage:[start,{...delta,usage:{}},stop],
+  noInput:[opening({input_tokens:null}),delta,stop],
+  nullOutput:[start,ending({output_tokens:null}),stop],
+  fractionalOutput:[start,ending({output_tokens:0.5}),stop],
+  invalidInput:[start,ending({input_tokens:'37'}),stop],
+  invalidCache:[opening(cached),ending({cache_read_input_tokens:1.5}),stop],
+  wrongReason:[start,{...delta,delta:{stop_reason:'refusal'}},stop],
+  streamError:[start,delta,error],
+  errorThenStop:[start,delta,error,stop],
+  duplicate:[start,delta,delta,stop],
+  text:[start,{type:'content_block_start',index:0,content_block:{type:'text',text:''}},
+        {type:'content_block_stop',index:0},delta,stop],
+}
+let wire
+globalThis.Bun = { FetchSession: class {
+  async fetch() { return new Response(wire, {headers:{'content-type':'text/event-stream'}}) }
+} }
+plugin._compile(fs.readFileSync(file, 'utf8') + '\nmodule.exports = callback => { transport = callback }', file)
+;(async () => {
+  const session = new Bun.FetchSession()
+  for (const [name, events] of Object.entries(cases)) {
+    const calls = []
+    plugin.exports(async (action, data) => {
+      if (action === 'offer') return {ticket:name}
+      if (action !== 'status') calls.push({action,data})
+      return {}
+    })
+    wire = events.map(event => 'data: '+JSON.stringify(event)+'\n\n').join('')
+    const response = await session.fetch('https://api.anthropic.com/v1/messages', {method:'POST',body:'{}'})
+    assert.equal(await new Response(response.body).text(), wire)
+    const payload = expected[name] ?? (events.includes(error) ? {error:'api_error'} : null)
+    assert.deepEqual(calls, payload ? [{action:'empty-context',data:{ticket:name,...payload}}] : [], name)
+  }
+})().catch(error => {console.error(error);process.exitCode = 1})
+"""
+        with TemporaryDirectory() as folder:
+            result = run(["node", "-", str(Path(__file__).with_name("tui-mod") / "hooks/opening-usage.cjs")],
+                         input=script, text=True, capture_output=True, timeout=10,
+                         env={**os.environ, "CLAUDE_CONFIG_DIR": folder, "FLOWER_TUI_DIRECT_REQUIRED": "1",
+                              "FLOWER_TUI_PROCESS_EGRESS": "test-only"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_raw_tool_progress_preserves_bytes_and_distinguishes_client_and_server_tools(self):
         """原生客户端工具闭合可保留未交付快照，服务端工具及未知边界沿原保护。@return 无。"""
         script = r"""

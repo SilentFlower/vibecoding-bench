@@ -808,6 +808,83 @@ class DirectModelTests(TestCase):
         delta = next(event["delta"] for event in self.events if event["type"] == "message_delta")
         self.assertEqual(delta, {"stop_reason": "stop_sequence", "stop_sequence": "<end>"})
 
+    def test_context_limit_requires_complete_text_without_pending_tools(self):
+        """上下文到顶仍须核对原停止分片、用量、正文与工具归属。@return 无。"""
+        reason = 'model_context_window_exceeded'
+        for case in ('empty', 'text', 'missing_stop', 'usage_mismatch', 'pending_tool', 'server_tool'):
+            with self.subTest(case=case):
+                self.setUp()
+                self._start()
+                answer = '保留已生成的正文' if case == 'text' else ''
+                if answer:
+                    self._text(answer)
+                if case == 'pending_tool':
+                    self.step.names.add('Read')
+                    self.actor.cold_history = None
+                    self.direct.observe({**self.scope, 'chunk': {'kind': 'tool', 'index': 0,
+                                                                 'id': 'pending', 'name': 'Read'}})
+                if case != 'missing_stop':
+                    self.direct.observe({**self.scope, 'chunk': {'kind': 'stop', 'stopReason': reason, 'usage': self.usage}})
+                result = {**self.scope, 'answer': answer, 'reason': reason, 'serverTools': int(case == 'server_tool'),
+                          'usage': {**self.usage, 'output_tokens': 20} if case == 'usage_mismatch' else self.usage}
+                if case not in ('empty', 'text'):
+                    with self.assertRaises(ModelResponseError) as caught:
+                        self.direct.close_response(result)
+                    self.assertEqual(caught.exception.status, 502)
+                    self.assertIsNone(self.step.final)
+                    continue
+                self.direct.close_response(result)
+                self.assertEqual(self.events[-1], {'type': 'message_delta',
+                    'delta': {'stop_reason': reason, 'stop_sequence': None}, 'usage': self.usage})
+                self.assertEqual(self.step.final, [b'event: message_stop\ndata: {"type":"message_stop"}\n\n'])
+
+    def test_empty_context_uses_same_ticket_once_only_for_missing_cli_fields(self):
+        """2.1.293 零块响应中的缺省字段取自同轮模型原流，矛盾的结果仍然失败。@return 无。"""
+        action = '/transport/empty-context'
+        reason = 'model_context_window_exceeded'
+        for case in ('complete', 'no_proof', 'reason_conflict', 'usage_conflict', 'body_conflict', 'stream_error'):
+            with self.subTest(case=case):
+                self.setUp()
+                self.actor.cli_version = '2.1.293'
+                direct = DirectModel(self.actor)
+                direct.started.set()
+                direct.authorize_turn(self.scope)
+                permit = direct.transport('/transport/offer', self.offer)
+                receipt = {**permit, 'opening': {**self.usage, 'output_tokens': 1}, 'usage': self.usage}
+                with self.assertRaises(DirectRejected):
+                    direct.transport(action, receipt)
+                direct.transport('/transport/status', {**permit, 'status': 200, 'streaming': True})
+                with self.assertRaises(DirectRejected):
+                    direct.transport(action, {**receipt, 'ticket': 'stale'})
+                with self.assertRaises(DirectRejected):
+                    direct.transport(action, {**receipt, 'usage': {'input_tokens': 37}})
+                if case == 'stream_error':
+                    direct.transport(action, {**permit, 'error': 'api_error'})
+                    failure, = self.actor.abort.call_args.args
+                    self.assertEqual((failure.status, failure.source), (502, 'local_provider_event'))
+                    self.assertIsNone(self.step.final)
+                    with self.assertRaises(DirectRejected):
+                        direct.transport(action, receipt)
+                    continue
+                if case != 'no_proof':
+                    direct.transport(action, receipt)
+                    with self.assertRaises(DirectRejected):
+                        direct.transport(action, receipt)
+                direct.observe({**self.scope, 'chunk': {'kind': 'stop', 'stopReason': reason, 'usage': None}})
+                result = {**self.scope, 'reason': 'end_turn' if case == 'reason_conflict' else None,
+                          'usage': {'input_tokens': 1, 'output_tokens': 1} if case == 'usage_conflict' else None,
+                          'answer': '额外内容' if case == 'body_conflict' else '', 'serverTools': 0}
+                if case != 'complete':
+                    with self.assertRaises(ModelResponseError):
+                        direct.close_response(result)
+                    self.assertIsNone(self.step.final)
+                    continue
+                self.assertEqual(direct.close_response(result)['reason'], reason)
+                self.assertEqual([event['type'] for event in self.events], ['message_start', 'message_delta'])
+                self.assertEqual(self.events[0]['message']['usage'], receipt['opening'])
+                self.assertEqual(self.events[-1]['usage'], self.usage)
+                self.assertEqual(self.events[-1]['delta']['stop_reason'], reason)
+
     def test_cut_and_empty_refusal_do_not_gain_content_or_terminal(self):
         """保留实际已交付分片。缺少完整来源时拒绝伪造末帧或计数。@return 无。"""
         public = {'type': 'error', 'error': {'type': 'api_error', 'message': 'V2 模型响应无效或提前终止'}}

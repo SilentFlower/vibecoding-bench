@@ -9,26 +9,24 @@ if (process.env.FLOWER_TUI_DIRECT_REQUIRED === '1') {
   require('./startup-https.cjs').installStartupHTTPS(process.env.FLOWER_TUI_DIRECT_BINDING)
 }
 
-/** 将同一子进程的开场用量原子交给投影器。@param request 上游回执 ID。
- * @param value 用量所在的消息。@return 无。
- */
-function save(request, value) {
-  if (value?.type !== 'message_start' || value.message?.type !== 'message') return
-  const source = value.message.usage
-  if (!source || !Number.isSafeInteger(source.input_tokens) || !Number.isSafeInteger(source.output_tokens)) return
+/** 合并同次模型响应的累计计数。@param source 本帧用量。@param opening 可选开场用量。@return 已知计数或空。 */
+function counts(source, opening) {
+  // SDK 的末帧输入与缓存计数可为 null，表示沿用开场。输出计数必须在本帧明确给出。
+  if (source?.output_tokens == null) return
   const usage = {}
   for (const key of keys) {
-    if (source[key] === undefined) continue
-    if (!Number.isSafeInteger(source[key]) || source[key] < 0) return
-    usage[key] = source[key]
+    const count = source[key] ?? opening?.[key]
+    if (count == null && key.startsWith('cache_')) continue
+    if (!Number.isSafeInteger(count) || count < 0) return
+    usage[key] = count
   }
-  const split = source.cache_creation
+  const split = source.cache_creation ?? opening?.cache_creation
   if (split && Number.isSafeInteger(split.ephemeral_5m_input_tokens) && split.ephemeral_5m_input_tokens >= 0
       && Number.isSafeInteger(split.ephemeral_1h_input_tokens) && split.ephemeral_1h_input_tokens >= 0
       && split.ephemeral_5m_input_tokens + split.ephemeral_1h_input_tokens === usage.cache_creation_input_tokens) {
     usage.cache_creation = { ephemeral_5m_input_tokens: split.ephemeral_5m_input_tokens, ephemeral_1h_input_tokens: split.ephemeral_1h_input_tokens }
   }
-  store('flower-agent-opening.json', { pid: process.pid, request, usage })
+  return usage
 }
 
 /** 原子交付有界的计数快照。 */
@@ -75,11 +73,12 @@ function streamObservation(scope) {
 
 /** 旁读同一响应的计数和工具边界。@param body 原始字节流。@param request 上游回执 ID。
  * @param signal 原请求的取消信号。@param searchTicket 获准搜索的原生响应票据。
- * @param observation 本次模型许可的流观测。@return 原字节流。
+ * @param observation 本次模型许可的流观测。@param ticket 原进程本次模型许可。@return 原字节流。
  */
-function opening(body, request, signal, searchTicket, observation) {
+function opening(body, request, signal, searchTicket, observation, ticket) {
   const decoder = new TextDecoder()
   let prefix = '', thinking = null, searchUsage = null, searchReply = null
+  let openingUsage, emptyContext, contextError
   let started = false, observedTool = false, blocked = false, nextIndex = 0, cancelled = false
   let legacyBlocked = false, complete = false, ended = false, lastProgress
   const openBlocks = new Map()
@@ -192,8 +191,24 @@ function opening(body, request, signal, searchTicket, observation) {
       }
       return
     }
+    if (emptyContext && !blocked && !complete && !nextIndex && event.type === 'error') {
+      // 上游已明确报错。只带回固定错误类型，避免 CLI 在零块终态后继续等待。
+      contextError = errorSummary(event.error ?? {}).type
+    }
     observeToolBoundary(event)
-    if (event.type === 'message_start') return save(request, event)
+    if (event.type === 'message_start' && event.message?.type === 'message') {
+      openingUsage = counts(event.message.usage)
+      if (openingUsage && request) store('flower-agent-opening.json', { pid: process.pid, request, usage: openingUsage })
+      return
+    }
+    // 2.1.293 在零内容块时丢失结束用量。只保留同一原流中明确给出最终输出计数的上下文上限。
+    if (ticket && !nextIndex && event.type === 'message_delta') {
+      const limit = event.delta?.stop_reason === 'model_context_window_exceeded'
+      const unique = emptyContext === undefined && limit && openingUsage
+      emptyContext = unique ? counts(event.usage, openingUsage) ?? null : null
+    }
+    // 缺少提供方回执时仅使用上面的单次许可。磁盘快照仍须有原始请求标识。
+    if (!request) return
     if (event.type === 'content_block_start' && event.content_block?.type === 'thinking') {
       thinking = { index: event.index, ordinal: 0, counts: [], display: event.content_block.display }
       if (thinking.display === 'omitted' || thinking.display === 'summarized') publishCounts()
@@ -229,7 +244,7 @@ function opening(body, request, signal, searchTicket, observation) {
     publishProgress()
   }
   function publishProgress(interrupted = false) {
-    if (!observedTool && !blocked) return
+    if (!request || (!observedTool && !blocked)) return
     const recoverable = !cancelled && !signal?.aborted && !blocked && !prefix
     const state = JSON.stringify({ pid: process.pid, request, recoverable, interrupted, blocked })
     if (state === lastProgress) return
@@ -238,6 +253,7 @@ function opening(body, request, signal, searchTicket, observation) {
   }
   function recordCut() {
     ended = true
+    if (!request) return
     prefix += decoder.decode()
     // 保留半帧断流的事实，SDK 主动取消仍沿旧恢复边界。
     publishProgress(!complete && !cancelled && (!signal?.aborted || signal.reason?.name === 'TimeoutError'))
@@ -287,6 +303,12 @@ function opening(body, request, signal, searchTicket, observation) {
         progress.read_state = 'returned'
       }
       inspect(part.value)
+      if (emptyContext && !nextIndex && !signal?.aborted && (contextError || (complete && !blocked))) {
+        const reply = contextError ? { error:contextError } : { opening:openingUsage, usage:emptyContext }
+        emptyContext = null
+        // 先让当前票据收到原流末帧的证明，再把字节交给可能省略这些字段的 CLI。
+        await transport('empty-context', { ticket, ...reply }).catch(() => {})
+      }
       if (searchReply) {
         const reply = searchReply
         searchReply = null
@@ -434,16 +456,17 @@ if (NativeSession && process.env.FLOWER_TUI_DIRECT_REQUIRED === '1') {
       const response = await super.fetch(input, init)
       try {
         const id = response.headers.get('request-id')
-        if (model && response.status >= 400 && response.status < 600 && /^req_[A-Za-z0-9]{1,124}$/.test(id ?? '')
+        const request = /^req_[A-Za-z0-9]{1,124}$/.test(id ?? '') ? id : undefined
+        if (model && response.status >= 400 && response.status < 600 && request
             && /^application\/json\b/i.test(response.headers.get('content-type') ?? '') && response.body) {
-          await observeModelError(response, id)
+          await observeModelError(response, request)
         }
-        if (model && response.status === 200 && (webSearch || /^req_[A-Za-z0-9]{1,124}$/.test(id ?? ''))
+        if (model && response.status === 200 && (ticket || request)
             && /^text\/event-stream\b/i.test(response.headers.get('content-type') ?? '') && response.body) {
           let delivered = response.body
           // 先确认响应接受此只读属性，再接入原流。观察端失败时 CLI 仍可直接读取原字节。
           Object.defineProperty(response, 'body', { get: () => delivered, configurable: true })
-          delivered = opening(delivered, id, init?.signal ?? input?.signal, webSearch ? ticket : undefined, observation)
+          delivered = opening(delivered, request, init?.signal ?? input?.signal, webSearch ? ticket : undefined, observation, ticket)
         }
       } catch {}
       if (ticket !== undefined) {
