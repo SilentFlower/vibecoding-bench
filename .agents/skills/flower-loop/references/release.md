@@ -4,9 +4,9 @@
 
 ## 冻结发布内容
 
-1. 主控按实际影响、验证结果和共同依赖选择可一起发布的修复。从已验签的 `updates/v3-migrations` 目录和发行清单取得最近平台版本与实际源码。查目标远端分支，核对上次发行到本批候选间的提交和文件。区分用户可见改动、维护项、迁移和安装注意事项。排除无关工作和别人的未提交文件。
-2. 主控拟定版本和完整中文说明，列出候选 SHA、分支、验证状态与范围，按项目流程取得本批确认。修复递增补丁版本，功能递增次版本。沿用已取得的有效确认。候选内容、版本或说明变化时更新预览并重新确认变化。
-3. 写入 `deploy/flower2api/platform-release.json`，用 `platform_version.read_version` 校验。完成受影响用例及 `python3 deploy/flower2api/verify_database_definitions.py`。主控按 Trellis 精确 Git 计划提交和推送，核对候选到最终提交只多出获准的发行材料。
+1. 主控按实际影响、验证结果和共同依赖选择可一起发布的修复。从已验签的 `updates/v3-migrations` 目录和发行清单取得最近平台版本与实际源码。以目标远端分支的候选 SHA 核对上次发行以来的提交和文件，确认本批业务提交均已包含。区分用户可见改动、维护项、迁移和安装注意事项。排除无关工作和别人的未提交文件。
+2. 主控拟定版本和完整中文说明，列出候选 SHA、分支、验证状态与范围。修复递增补丁版本，功能递增次版本。按项目发行约定核对本批确认，沿用仍有效的授权。候选内容、版本或说明变化时更新预览并重新确认变化。
+3. 写入 `deploy/flower2api/platform-release.json`，用 `platform_version.read_version` 校验。完成受影响用例及 `python3 deploy/flower2api/verify_database_definitions.py`。主控只提交和推送本批获准的发行材料。已有发行提交按 SHA 复核后复用。复查候选到最终提交的实际差异。
 4. 确认目标仓库为 `SilentFlower/vibecoding-bench`。以下以项目的 `flower2api` 分支为例。`revision` 取已核对的最终发行完整 SHA。触发前重新核对远端引用和已有批次。
 
 ```bash
@@ -36,11 +36,14 @@ gh run watch "$run_id" --repo "$repo" --exit-status
 tag="system-ci-${run_id}-${attempt}"
 gh release view "$tag" --repo "$repo" --json tagName,name,isDraft,targetCommitish,body,assets,url
 (
-  set -eu
+  set -euo pipefail
   evidence="$(mktemp -d)"
   catalog="$(gh api "repos/$repo/git/ref/heads/updates/v3-migrations" --jq .object.sha)"
   for file in index.json index.sig; do
-    gh api "repos/$repo/contents/$file?ref=$catalog" -H 'Accept: application/vnd.github.raw+json' > "$evidence/$file"
+    # Contents 可能转换二进制字节，按固定提交取得 Git 对象并核对原始内容。
+    blob="$(gh api "repos/$repo/contents/$file?ref=$catalog" --jq .sha)"
+    gh api "repos/$repo/git/blobs/$blob" --jq .content | base64 --decode > "$evidence/$file"
+    test "$(git hash-object "$evidence/$file")" = "$blob"
   done
   gh release download "$tag" --repo "$repo" --dir "$evidence" \
     --pattern 'system-release.*' --pattern 'v3.json' --pattern 'database-*.json'
