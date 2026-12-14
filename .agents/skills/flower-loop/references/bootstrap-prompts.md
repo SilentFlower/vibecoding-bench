@@ -1,54 +1,36 @@
-# Flower Loop v2 启动速查卡（单主控 + 弹性多具名子 Agent）
+# 启动和查看 Codex Flower 团队
 
-## 方式一：单主控一键启动（推荐，只需开 1 个窗口）
+## 当前 Codex 会话
 
-默认模型 `gemini-4-neon[1m]`，内部具名子 Agent（`.claude/agents/agent-*.md`）自动继承主控模型，并可按问题量横向拉起多个实例并行：
+在项目里输入以下任一种请求。单条故障可以直接附上脱敏错误或时间。
 
-```bash
-# 当前终端直接启动主控 agent-flower
-python3 .claude/skills/flower-loop/scripts/launch_flower_loop.py --mode single --model 'gemini-4-neon[1m]'
-
-# Windows Terminal 新标签页启动主控 agent-flower
-python3 .claude/skills/flower-loop/scripts/launch_flower_loop.py --mode wt --model 'gemini-4-neon[1m]'
-
-# tmux 会话启动主控 agent-flower
-python3 .claude/skills/flower-loop/scripts/launch_flower_loop.py --mode tmux --model 'gemini-4-neon[1m]'
-
-# 仅打印可直接复制的命令
-python3 .claude/skills/flower-loop/scripts/launch_flower_loop.py --mode print --model 'gemini-4-neon[1m]'
+```text
+$flower-loop
+$flower-loop patrol
+$flower-loop agy-find 先查最近的 AGY原生请求失败，按外部请求去重
+$flower-loop cc-find 核对 CC V1 和 V2 的流内错误和切渠道结果
+$flower-loop flower 修复本批已确认的问题，验收后由主控发版，线上升级交给我
 ```
 
-或直接手动执行一条命令：
+正式 Loop 由主控选择修复顺序和发版批次。只看线上分类时使用 `patrol`。要优先处理某个会话，可以把时间或脱敏请求短号附在 `$flower-loop flower` 后面。
+
+在 Codex CLI 中输入 `/subagents`，用方向键选择线程，按回车查看命令、进度和结果。已经完成的线程也能回看。在 0.177.4 中，还可以用 `Alt+←`、`Alt+→` 切换。子线程视图只读，回到 `Main` 向主控补充要求。
+
+`Main` 承担 `agent-flower` 的职责。四个子角色按需出现，例如线程 `/root/agent_agy_find` 对应角色 `agent-agy-find`。新会话从项目 `.codex/agents/` 加载角色。旧会话缺少新角色时按技能中的临时映射工作。
+
+## 新终端
+
+在仓库根目录执行。Shell 示例用单引号保留字面量 `$flower-loop`。
 
 ```bash
-claude -n agent-flower --model 'gemini-4-neon[1m]' --permission-mode auto '/flower-loop'
+codex '$flower-loop'
+codex '$flower-loop patrol'
+python3 .agents/skills/flower-loop/scripts/launch_flower_loop.py --mode print
+python3 .agents/skills/flower-loop/scripts/launch_flower_loop.py --mode single --role agy-find --request '排查上次更新后的工具回执'
+python3 .agents/skills/flower-loop/scripts/launch_flower_loop.py --mode tmux --role patrol
+python3 .agents/skills/flower-loop/scripts/launch_flower_loop.py --mode wt
 ```
 
-若已在现有会话中：依次输入 `/rename agent-flower` → `/flower-loop`。
+默认只打印命令。`single` 在当前终端打开 Codex，`tmux` 创建一个会话，`wt` 从 WSL 打开 Windows Terminal 标签页。三种方式都只启动一个主控。使用 `--role` 选择工作范围，`--request` 追加本次请求。参数可在终端历史或进程列表中出现，请使用脱敏描述。模型和推理强度默认沿用 Codex 设置。
 
----
-
-## 内部 4 个角色蓝图一览（支持按问题量与零交集文件锁横向多实例并行）
-
-| `subagent_type` | 定义文件 | 弹性职责与权限边界 |
-| --- | --- | --- |
-| `agent-cc-find` | `.claude/agents/agent-cc-find.md` | CC V1/V2 与公共后台四维只读巡检，可多实例分片并行（工具层禁用 `Write`/`Edit`） |
-| `agent-agy-find` | `.claude/agents/agent-agy-find.md` | AGY V2 专属四维只读巡检与缓存归因，可多实例分片并行（工具层禁用 `Write`/`Edit`） |
-| `agent-cc` | `.claude/agents/agent-cc.md` | CC/公共编排修复，支持同域多实例按零交集文件锁并行；小～中修直接 2 层改码跑测，大重构按需调 Codex（≤3/6）；不自行 commit |
-| `agent-agy` | `.claude/agents/agent-agy.md` | AGY V2 修复，支持同域多实例按零交集文件锁并行；小～中修直接 2 层改码跑测，大重构按需调 Codex（≤3/6）；不自行 commit |
-
----
-
-## 方式二：旧版五独立窗口兼容模式（仅需多终端物理分离时使用）
-
-```bash
-# Windows Terminal 一键开 5 个独立标签页（支持按角色混搭模型）
-python3 .claude/skills/flower-loop/scripts/launch_flower_loop.py --legacy-5pane --mode wt \
-  --model 'gemini-4-neon[1m]' \
-  --cc-model 'opus[1m]' \
-  --agy-model 'opus[1m]'
-
-# tmux 一键 5 窗 / 仅打印 5 条命令
-python3 .claude/skills/flower-loop/scripts/launch_flower_loop.py --legacy-5pane --mode tmux --model 'gemini-4-neon[1m]'
-python3 .claude/skills/flower-loop/scripts/launch_flower_loop.py --legacy-5pane --mode print --model 'gemini-4-neon[1m]'
-```
+原有 Claude 启动器仍位于 `.claude/skills/flower-loop/scripts/launch_flower_loop.py`。五窗及 Claude 权限参数属于该入口。

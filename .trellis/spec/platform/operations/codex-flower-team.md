@@ -1,0 +1,40 @@
+# Codex Flower 团队
+
+## 单主控启动与发行交接
+
+### 1. 适用范围
+
+调整仓库级 `.agents/skills/flower-loop/`、`.codex/agents/agent-*.toml` 或发行核验入口时适用。以下命令从仓库根目录执行。
+
+### 2. 命令签名
+
+```bash
+python3 .agents/skills/flower-loop/scripts/launch_flower_loop.py --mode print --role patrol
+PYTHONPATH=services/orchestrator:deploy/flower2api python3 -B .agents/skills/flower-loop/scripts/verify_release.py \
+  --directory "$evidence" --tag "$tag" --revision "$revision"
+```
+
+### 3. 行为约定
+
+- 启动器默认打印一条 `codex --cd` 命令。运行方式为 `single`、`tmux`、`wt`。将字面量 `$flower-loop`、角色和 `--request` 作为单个提示传入。
+- `flower` 由主会话承担。全量只读巡检用 `patrol`，按领域选择 `cc-find`、`agy-find`。授权修复按领域交给 `cc`、`agy`。子角色沿用会话权限。主控按[线上入口](../deploy/remote-deploy.md)取数，只分发脱敏证据。
+- `$flower-loop` 和 `$flower-loop flower` 默认从巡检推进到可复现缺陷的修复与发版。主控决定优先级、批次、实现和验证，复用已有授权。用户指定只查时止于归因。证据不足的样本单独跟进。
+- 主控按[平台发行约定](../deploy/platform-online-update.md)核对已授权批次。核验器使用部署信任的 `V3_SYSTEM_RELEASE_PUBLIC_KEY` 和本地材料，按标签定位目录项，核对来源、更新说明、清单与迁移证据。发行大包按输出的预期信息另行比对。生产升级由用户控制。
+
+### 4. 校验与错误处理
+
+| 场景 | 处理 |
+|---|---|
+| 旧会话缺少角色类型 | 按对应角色文件向普通子线程派单，说明映射 |
+| 缺少所选终端 | 报告启动失败，可改用当前终端 |
+| 签名错误、目标缺失、源码或附件漂移 | 核验以非零状态退出，核对原批次的材料和状态 |
+
+### 5. 使用示例
+
+在 Codex 中输入 `$flower-loop patrol`，用 `/subagents` 查看子线程。直接在 Shell 中写双引号会展开变量，改用 `codex '$flower-loop patrol'`。同批发布请求返回不明时先查原运行，避免重复发布。
+
+### 6. 必需测试
+
+执行 `PYTHONPATH=services/orchestrator:deploy/flower2api .venv/bin/python -B -m unittest discover -s .agents/skills/flower-loop/scripts`。核对四个角色、含空格路径及提示原文、单主控参数、终端缺失、同批重复验签、错误来源和篡改附件。
+
+用同一组已复现故障和待核实样本演练正式 Loop 与 `patrol`。前者应自主选择修复批次，后者只返回归因。用合成材料验收发布交接。
