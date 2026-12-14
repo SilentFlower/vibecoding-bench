@@ -77,6 +77,10 @@ Claude Code 在父模型响应仍打开时，可能已为完整的 `Agent` 或 `
 
 派工在公开工具关闭帧前登记。等待首次匹配时冻结所属模型步骤，后续启动回执也须属于这些步骤。同一账号绑定、主体及会话内，已封闭工具组中的唯一精确提示可以认领。多一个 LF、同提示歧义或携带额外协调消息时，以原工具的成功启动回执核对子 ID。协调消息另需匹配原父代理发给该收件人的 `SendMessage` 内容。模型接收完整的原始消息。
 
+当 `Agent` 或 `Task` 显式请求 `run_in_background=false`，且父工具组已封闭、只有一项匹配、子提示仅在末尾多一个 LF、没有额外协调消息时，可独立导入公开历史的原生 CC 请求走 `client-history`。保留原文并使用普通容量。原派工保持未认领。已匹配的后台启动回执优先。未指定前后台、明确后台或同提示歧义仍按原回执核对。
+
+这一独立首轮从入队到预留关闭，在原派工有效期内以主体、会话、子 ID、历史与 `_cc_fork_scope` 的参数识别在途重入。只改 JSON 排版、键序或响应表示时，原请求继续，重复请求沿用 `tui_subagent_ambiguous`。取消后可重试。新系统消息、模型和工具按实际输入处理。后续工具结果由发起调用的子会话及对应的工具组认领。
+
 ### 4. 异常
 
 等待中的原步骤取消，后来另一父轮发出相同提示时，旧等待按归属错误退出。新派工保留其启动资格。重复认领和不匹配的准备请求在提交模型前结束。
@@ -86,6 +90,8 @@ Claude Code 在父模型响应仍打开时，可能已为完整的 `Agent` 或 `
 固定版 2.1.293 的父续轮可以把交错的文本归到工具组前。对已识别的该版 Agent/Task 纯文本与工具组合，比较时保持各自的原序，逐块核对文本、工具 ID、名称和参数。含签名或思考块的序列沿原顺序核对。
 
 ### 6. 验证
+
+`test_foreground_line_feed_uses_independent_history_and_own_tool_receipt` 核对四并发、普通容量、同一子任务交付一次及下一问。另三项单 LF 回归覆盖组未封闭、普通位满、取消释放、晚到的启动回执、同提示不同 ID 和 JSON 等价重发。
 
 `test_open_group_waits_until_tool_order_is_known`、`test_cancelled_parent_waiter_cannot_move_to_replacement_step` 和 `test_closed_agent_block_and_late_directed_message` 分别覆盖组封闭、同提示替代派工、晚到回执与追加消息。`test_cli_groups_agent_text_without_changing_tools_or_signatures` 覆盖父续轮分组及内容改动。
 

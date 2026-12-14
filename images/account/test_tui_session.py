@@ -1,7 +1,7 @@
 """验证 sender 内交互适配的输入保真边界、工具归属、增量和容量。"""
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import closing
+from contextlib import ExitStack, closing
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -1403,8 +1403,7 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual(len(driver.waiters), 0)
                     self.assertFalse(parent_actor.dead.is_set())
 
-    def test_native_pressure_parks_parent_and_keeps_sync_siblings_bound(self):
-        """单进程满载时，已交付的父工具停放后允许两个同步子代理依次进入。@return 无。"""
+    def _native_agent_request(self):
         identity = {**self._identity("410ebf12-e3f7-4f2f-8641-6ecba5db26ee"),
                     "input_format": "claude_code", "receipt_fork_session_protocol": True}
         body = {**self._body(),
@@ -1412,6 +1411,192 @@ class SessionTests(unittest.TestCase):
                 "metadata": {"user_id": json.dumps({"session_id": identity["session_id"],
                                                      "account_uuid": "", "device_id": "a" * 64})},
                 "tools": [{"name": "Agent", "input_schema": {"type": "object"}}]}
+        return identity, body
+
+    def test_foreground_line_feed_uses_independent_history_and_own_tool_receipt(self):
+        """四个前台首轮保留原文与系统消息，各自的回填只能提交一次。@return 无。"""
+        identity, body = self._native_agent_request()
+        group = [self._agent(f"task-{i}", f"合成任务 {i}") for i in range(4)]
+        for tool in group:
+            tool["input"]["run_in_background"] = False
+        children = [{**identity, "agent_hint": f"a{i:016x}"} for i in range(4)]
+        requests = [{**body, "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+                     "messages": [{"role": "user", "content": [{"type": "text", "text": f"合成任务 {i}\n"}]},
+                                  {"role": "system", "content": "本轮规则"}]} for i in range(4)]
+        with closing(self._driver(8, physical=9)) as driver, ThreadPoolExecutor(4) as pool, ExitStack() as stack:
+            driver.direct_mode = driver.managed_oauth = True
+            parent = self._offered(driver.prepare(identity, encode(body)), *group)
+            cancelled = Event()
+            stack.callback(cancelled.set)
+            pending = [pool.submit(driver.prepare, child, encode(request), cancel_event=cancelled)
+                       for child, request in zip(children, requests)]
+            handles = [stack.enter_context(closing(item.result(1))) for item in pending]
+            self.assertEqual(driver.capacity.snapshot().in_use, 5)
+            self.assertEqual(len({handle.actor.fork_session for handle in handles}), 4)
+            for handle, request in zip(handles, requests):
+                self.assertIsNone(handle.actor.agent_offer)
+                self.assertFalse(handle.actor.fork_borrowed_slot)
+                self.assertEqual(handle.direct_options["messages"], request["messages"])
+            self.assertTrue(all(offer.claimed is None and not offer.submitted for offer in parent.agent_offers.values()))
+            read = {"type": "tool_use", "name": "Read", "id": "child-read", "input": {}}
+            owner = self._offered(handles[0], read)
+            result = self._returning(requests[0], [read], "child-read")
+            with self.assertRaises(ValueError):
+                driver.prepare({**children[1], "continuation_only": True}, result)
+            with closing(driver.prepare({**children[0], "continuation_only": True}, result)) as receipt:
+                self.assertIs(receipt.actor, owner)
+                with closing(receipt.send({})), self.assertRaises(ValueError):
+                    receipt.send({})
+            follow = json.loads(result)
+            follow["messages"].extend([{"role": "assistant", "content": "已读取"},
+                                       {"role": "user", "content": "继续核对"}])
+            with closing(driver.prepare(children[0], encode(follow))) as next_turn:
+                self.assertIsNone(next_turn.actor.agent_offer)
+                self.assertNotEqual(next_turn.actor.fork_session, owner.fork_session)
+                self.assertEqual(next_turn.direct_options["messages"], follow["messages"])
+            returned = self._returning(body, group, *(tool["id"] for tool in group))
+            with closing(driver.prepare({**identity, "continuation_only": True}, returned)) as continuation:
+                self.assertIs(continuation.actor, parent)
+                self.assertEqual(set(continuation.answers), set(parent.agent_offers))
+
+    def test_foreground_line_feed_waits_for_close_and_never_borrows_dependency_slot(self):
+        """未封闭前保留派工等待，封闭后按普通位排队，可取消且保留精确提示资格。@return 无。"""
+        identity, body = self._native_agent_request()
+        tool = self._agent("task", "前台任务")
+        tool["input"]["run_in_background"] = False
+        candidate = {**identity, "agent_hint": "child"}
+        def child(text):
+            return encode({**body, "messages": [{"role": "user", "content": text}]})
+
+        with closing(self._driver(1, physical=2)) as driver, ThreadPoolExecutor(1) as pool, ExitStack() as stack:
+            driver.direct_mode = driver.managed_oauth = True
+            handle = stack.enter_context(closing(driver.prepare(identity, encode(body))))
+            parent = handle.actor
+            parent.history = handle.history
+            step = parent.step = WireStep(body["tools"])
+            step.observe({"type": "message_start", "message": {}})
+            step.observe({"type": "content_block_start", "index": 0, "content_block": tool})
+            parent._observe(step, {"type": "content_block_stop", "index": 0})
+            cancelled = Event()
+            stack.callback(cancelled.set)
+            pending = pool.submit(driver.prepare, candidate, child("前台任务\n"), cancel_event=cancelled)
+            end = time.monotonic() + 1
+            while not driver.waiters and time.monotonic() < end:
+                time.sleep(.005)
+            (ticket,) = driver.waiters
+            self.assertFalse(ticket.fork)
+            with self.assertRaises(SubagentAmbiguousError):
+                driver.prepare({**candidate, "reservation_id": "during-stream"}, child("前台任务\n"))
+            step.observe({"type": "message_delta", "delta": {"stop_reason": "tool_use"}})
+            parent._observe(step, {"type": "message_stop"})
+            end = time.monotonic() + 1
+            while not ticket.fork and time.monotonic() < end:
+                time.sleep(.005)
+            self.assertTrue(ticket.fork)
+            self.assertFalse(driver._eligible(ticket, False))
+            self.assertEqual(driver._waiter_dependency(ticket), 0)
+            self.assertFalse(pending.done())
+            with self.assertRaises(SubagentAmbiguousError):
+                driver.prepare({**candidate, "reservation_id": "during-queue"}, child("前台任务\n"))
+            cancelled.set()
+            with self.assertRaises(TimeoutError):
+                pending.result(1)
+            self.assertFalse(driver.waiters)
+            self.assertEqual(driver.capacity.snapshot().in_use, 1)
+            self.assertIsNone(parent.agent_offers["task"].claimed)
+            with closing(driver.prepare(candidate, child("前台任务"))) as exact:
+                self.assertIs(exact.actor.agent_offer, parent.agent_offers["task"])
+
+    def test_foreground_line_feed_reentry_ends_with_the_original_reservation(self):
+        """同一子任务并发只准一次首轮，取消、换文、换 ID 与已收口的下一问各自继续。@return 无。"""
+        identity, body = self._native_agent_request()
+        tool = self._agent("task", "前台任务")
+        tool["input"]["run_in_background"] = False
+        child = {**identity, "agent_hint": "child"}
+        request = {**body, "messages": [{"role": "user", "content": "前台任务\n"},
+                                        {"role": "system", "content": "本轮规则"}]}
+        raw = encode(request)
+        with closing(self._driver(5)) as driver:
+            driver.direct_mode = driver.managed_oauth = True
+            parent = self._offered(driver.prepare(identity, encode(body)), tool)
+            with closing(driver.prepare({**child, "reservation_id": "first"}, raw)):
+                for duplicate in (raw, json.dumps(request, sort_keys=True).encode(), encode({**request, "stream": False})):
+                    with self.assertRaises(SubagentAmbiguousError):
+                        driver.prepare({**child, "reservation_id": "duplicate"}, duplicate)
+                changed = encode({**request, "messages": [request["messages"][0], {"role": "system", "content": "新规则"}]})
+                for candidate, payload in ((child, changed), (child, encode({**request, "tools": []})),
+                                           (child, encode({**request, "model": "other"})),
+                                           ({**child, "agent_hint": "another"}, raw)):
+                    with closing(driver.prepare(candidate, payload)) as separate:
+                        self.assertIsNone(separate.actor.agent_offer)
+            with closing(driver.prepare({**child, "reservation_id": "retry"}, raw)) as retry:
+                with closing(retry.send({})):
+                    with self.assertRaises(SubagentAmbiguousError):
+                        driver.prepare(child, raw)
+                    # 后到的启动回执仍归原工具。同文在途期间不能从后台入口再领一次。
+                    self._finish_background(parent, driver.prepare(
+                        {**identity, "continuation_only": True}, self._background_returning(body, [tool], task="child")))
+                    with self.assertRaises(SubagentAmbiguousError):
+                        driver.prepare(child, raw)
+                    self.assertIsNone(retry.actor.agent_offer)
+            with closing(driver.prepare(child, raw)) as background:
+                self.assertEqual(background.actor.agent_offer.background_id, "child")
+
+    def test_native_line_feed_preserves_background_ids_and_ambiguous_dispatch(self):
+        """后台、未指定、同提示、定向及旧宿主均等原回执，已到达的后台身份优先。@return 无。"""
+        for case in ("background", "unspecified", "same_prompt", "directed", "legacy", "already_received"):
+            with (self.subTest(case=case), closing(self._driver(4)) as driver,
+                  ThreadPoolExecutor(2) as pool, ExitStack() as stack):
+                driver.direct_mode = driver.managed_oauth = True
+                identity, body = self._native_agent_request()
+                agents = {"first": "agentA"}
+                if case == "same_prompt":
+                    agents["second"] = "agentB"
+                group = [self._agent(key, "同一任务") for key in agents]
+                if case != "unspecified":
+                    for tool in group:
+                        tool["input"]["run_in_background"] = case == "background"
+                texts = [{"type": "text", "text": "同一任务\n"}]
+                if case == "directed":
+                    body["tools"].append({"name": "SendMessage", "input_schema": {"type": "object"}})
+                    group.append({"type": "tool_use", "id": "note", "name": "SendMessage",
+                                  "input": {"to": "agentA", "message": "追加"}})
+                    texts.append({"type": "text", "text": "The coordinator sent a message while you were working:\n追加"
+                                   "\n\nAddress this before completing your current task."})
+                parent = self._offered(driver.prepare(identity, encode(body)), *group)
+                receipt = self._background_returning(body, group, **agents)
+                if case == "directed":
+                    reply = json.loads(receipt)
+                    reply["messages"][-1]["content"].append({"type": "tool_result", "tool_use_id": "note",
+                                                            "content": "已送达"})
+                    receipt = encode(reply)
+                returned = {**identity, "continuation_only": True}
+                if case == "already_received":
+                    self._finish_background(parent, driver.prepare(returned, receipt))
+                if case == "legacy":
+                    identity.pop("receipt_fork_session_protocol")
+                cancelled = Event()
+                stack.callback(cancelled.set)
+                raw = encode({**body, "messages": [{"role": "user", "content": texts}]})
+                pending = {key: pool.submit(driver.prepare, {**identity, "agent_hint": hint}, raw,
+                                            cancel_event=cancelled) for key, hint in reversed(agents.items())}
+                if case != "already_received":
+                    end = time.monotonic() + 1
+                    while len(driver.waiters) < len(agents) and time.monotonic() < end:
+                        time.sleep(.005)
+                    self.assertEqual(len(driver.waiters), len(agents))
+                    self.assertTrue(all(ticket.exact_receipt_only for ticket in driver.waiters))
+                    self.assertEqual(driver.capacity.snapshot().in_use, 1)
+                    self._finish_background(parent, driver.prepare(returned, receipt))
+                for key, future in pending.items():
+                    handle = stack.enter_context(closing(future.result(1)))
+                    self.assertEqual(handle.actor.agent_offer.tool_digest, sha256(key.encode()).digest())
+                    self.assertEqual(handle.actor.agent_offer.background_id, agents[key])
+                    self.assertEqual(handle.direct_options["messages"][0]["content"], texts)
+
+    def test_native_pressure_parks_parent_and_keeps_sync_siblings_bound(self):
+        """单进程满载时，已交付的父工具停放后允许两个同步子代理依次进入。@return 无。"""
+        identity, body = self._native_agent_request()
         group = [self._agent(name, f"任务 {name}") for name in ("first", "second")]
 
         def child_request(name):

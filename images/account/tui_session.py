@@ -9,6 +9,7 @@ from functools import partial
 import gzip
 from hashlib import sha256
 from io import BytesIO
+from itertools import chain
 from math import isfinite
 import hmac
 from http.client import IncompleteRead
@@ -115,6 +116,7 @@ class _AgentOffer:
     tool_digest: bytes
     prompt: bytes
     until: float
+    foreground_requested: bool = False
     claimed: str | None = None
     submitted: bool = False
     receipt_received: bool = False
@@ -165,6 +167,7 @@ class _Waiting:
     fork_origin: tuple[tuple, str] | None = None
     replaces_receipt: bool = False
     exact_receipt_only: bool = False
+    foreground: tuple[tuple, _AgentOffer] | None = None
     groups: frozenset | None = None
     pressure_reclaim_secs: int = _PRESSURE_PARK_SECONDS
 
@@ -1263,6 +1266,7 @@ class _Actor:
                     self.agent_offers[block["id"]] = _AgentOffer(
                         self, step.offer_group, sha256(block["id"].encode()).digest(), sha256(prompt.encode()).digest(),
                         time.monotonic() + _RECEIPT_SECONDS,
+                        foreground_requested=arguments.get("run_in_background") is False,
                     )
             elif block["name"] == "SendMessage":
                 self.driver._record_message(self, arguments)
@@ -2117,6 +2121,7 @@ class _Reserved:
         self.input_observation = input_observation
         self.instruction_location = None
         self.sent = self.completed = False
+        self.foreground = None
         self.request_digest = request_digest
         limit = body.get("max_tokens")
         self.native_stream_limit = (
@@ -2734,8 +2739,9 @@ class SessionDriver:
                 self._record_message(actor, arguments, confirmed=True)
         self.lock.notify_all()
 
-    def _claim_agent(self, identity, hint, prompts, extras, ticket):
+    def _claim_agent(self, identity, hint, prompts, extras, ticket, independent_child, foreground_key):
         self._prune_background()
+        ticket.foreground = None
         matched = self.background_agents.get((*identity, hint))
         if matched is not None:
             # 已交付的任务只能由同一子 ID 携带新增的原父指令继续。相同请求仍只能认领一次。
@@ -2768,7 +2774,6 @@ class SessionDriver:
             offers = [offer for offer in parked.offers.values() if offer.prompt in prompts and not offer.receipt_received]
             if offers and self.checkpoints.waiting_revision(key, parked.revision):
                 matching.extend(offers)
-        # CLI 有时在后台首轮多附一个 LF。这种匹配必须等原工具的启动回执核对子 ID。
         if not matching:
             raise SubagentBindingError("子代理缺少原父轮的派工")
         groups = frozenset(offer.group for offer in matching)
@@ -2777,13 +2782,19 @@ class SessionDriver:
         elif ticket.groups.isdisjoint(groups):
             raise SubagentBindingError("等待的原父轮已结束或取消")
         # 其它父轮的同提示工具也会造成歧义，但不能成为本次等待的归属。
-        if len(matching) > 1 or matching[0].prompt != prompts[0] or extras:
+        offer = matching[0]
+        extra_lf = offer.prompt != prompts[0]
+        if len(matching) > 1 or extras or (
+            extra_lf and not (independent_child and offer.foreground_requested and offer.claimed is None)
+        ):
             ticket.exact_receipt_only = True
         if ticket.exact_receipt_only:
             return None
-        if matching[0].claimed is not None:
+        if offer.claimed is not None:
             raise SubagentBindingError("子代理需要同一会话中唯一待交接的 Agent 工具")
-        (offer,) = matching
+        if extra_lf and foreground_key is not None:
+            # 工具组封闭前也有同文重入。仅登记本次准备，不把派工挂到独立进程的授权链。
+            ticket.foreground = (foreground_key, offer)
         # 流还可能给出同提示兄弟。只在原模型已封闭该组时按唯一完整提示认领。
         if offer.parent is not None:
             with offer.parent.changed:
@@ -2791,6 +2802,9 @@ class SessionDriver:
                     return None
                 if offer.parent.step.reason != "tool_use":
                     raise SubagentBindingError("父轮没有完成该工具组")
+        if extra_lf:
+            # 前台工具等子轮完成才返回。多出的 LF 不足以认领派工，仅允许沿公开历史独立启动。
+            raise SubagentBindingError("前台子请求与原派工提示并非逐字匹配")
         offer.claimed = hint
         return offer
 
@@ -3344,6 +3358,10 @@ class SessionDriver:
         prompt = launch_plan.submitted_prompt() if launch_plan is not None else prompt_text(messages)
         fork_actor = actor_key != session_scope or web_search is not None
         needs_offer = agent_hint is not None and not side_query and not fork_actor
+        independent_child = public_history and is_native and input_format == "claude_code" and needs_offer
+        # 沿用原生历史和请求参数的比较口径。JSON 排版和响应表示变化不会形成另一笔首轮。
+        foreground_key = ((actor_key, history, _cc_fork_scope(body, reservation))
+                          if independent_child and checkpoint is None and not cold.history else None)
         notices = _completed_children(messages) if is_native and not side_query else {}
         opening_history = None
         if cold is not None and cold.native_cc and not side_query:
@@ -3359,7 +3377,15 @@ class SessionDriver:
                 # 公开错误可能先于原进程回收送达。等这个已退出或正退出的子进程释放原名额。
                 while (previous_actor := self.sessions.get(actor_key)) is not None and previous_actor.dead.is_set():
                     self.lock.wait(min(remaining(), 0.05))
-            independent_child = public_history and is_native and input_format == "claude_code" and needs_offer
+            if foreground_key is not None:
+                # 同一派工从排队到首轮关闭只持有一个在途预留。回执续轮改由已有工具组认领。
+                for item in chain(self.waiters, (actor.claim for actor in self.sessions.values())):
+                    if item is None or item.foreground is None or item.foreground[0] != foreground_key:
+                        continue
+                    original = item.foreground[1]
+                    if (self.background_agents.get(actor_key, original) is original
+                            and self._valid_agent(original, agent_hint, Counter())):
+                        raise SubagentAmbiguousError("同一前台子任务的首轮请求仍在处理中")
             if agent_hint is not None and not side_query and (
                 actor_key in self.sessions or any(item.actor_key == actor_key for item in self.waiters)
             ):
@@ -3414,7 +3440,9 @@ class SessionDriver:
                     if needs_offer and offer is None and checkpoint is None:
                         # 两个相同提示在收到启动回执前无法区分，挂起握手而不占进程。
                         try:
-                            offer = ticket.offer = self._claim_agent(identity, agent_hint, prompts, extras, ticket)
+                            offer = ticket.offer = self._claim_agent(
+                                identity, agent_hint, prompts, extras, ticket, independent_child, foreground_key
+                            )
                         except SubagentBindingError:
                             if not independent_child:
                                 raise
@@ -3528,6 +3556,7 @@ class SessionDriver:
                             input_observation=input_observation,
                             direct_options=direct_options,
                         )
+                        handle.foreground = ticket.foreground
                         actor.claim = handle
                         return handle
                     if agent_hint is not None and not side_query and (offer is not None or not needs_offer or ticket.recovering):
