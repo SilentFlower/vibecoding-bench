@@ -120,7 +120,7 @@ impl BatchKey {
         }
     }
 
-    /// 以完整正文登记同会话中的普通文本提交。@param token 入口令牌。@param model 公开模型。
+    /// 以完整正文登记同会话中的文字或图片续问。@param token 入口令牌。@param model 公开模型。
     /// @param session 显式会话。@param body 正文摘要。@return 独立于工具组的重读身份。
     pub(super) fn text_history(token: i64, model: &str, session: &str, body: &str) -> Self {
         let exact = digest(("tui_text_history", token, model, session, body));
@@ -138,7 +138,7 @@ impl BatchKey {
         }
     }
 
-    /// 同文文本续问的前一次执行不可重读后，生成同一前缀上的下一次身份。
+    /// 同一续问的前一次执行不可重读后，生成同一前缀上的下一次身份。
     /// @param previous 前一次执行的尝试。@return 与首次身份共用前缀的后继键。
     pub(super) fn text_history_after(&self, previous: &str) -> Self {
         Self {

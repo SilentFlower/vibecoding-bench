@@ -2775,3 +2775,36 @@ transport.submit(prepared, body, ttfb_timeout).await
 - `tui_auto_park_after_tools_finished_before_sending` 核对三个重复请求共用原响应。`tui_expired_hot_relay_rejection_and_conflict_fork_with_fresh_snapshot` 覆盖发送权先落盘、凭据换代和缺证明。`sqlite_receipt_claim_and_recovery_are_atomic` 与 PostgreSQL 对应测试校验并发停放保留所有者。
 - `tui_drive_install_parks_published_tool_and_recovers_after_restart` 覆盖先清内存再收口，断言重启仅能从已关闭的历史回执领取。
 - `agy_shadow_soft_affinity_prefers_bound_account_without_writing_or_blocking_binding` 核对过期、暂停、刷新与零写入。`agy_shadow_key_requires_verified_supervisor_capability` 核对新旧子进程，`agy_away_summary_shadow_session_forwards_header_and_records_shadow_fork` 核对私有头与落库。
+
+## Scenario: AGY V2 Messages 图文续问与系统提醒变化
+
+### 1. Scope / Trigger
+
+- `POST /v1/messages` 的普通主轮带显式会话和完整前文。系统提醒变化时，热会话可能在发送前返回 `agy_tui_system_reminder_history_mismatch`。图片本身可以构成新问题。
+
+### 2. Signatures
+
+- `services/gateway/src/service/gemini.rs` 的 `fn messages_history_followup(body: &Value) -> bool` 读取 `messages::convert_request` 转换后的 `contents`。入口另核对原始 `user_followup` 和 `ToolBatch::read(&body)?.is_none()`。
+
+### 3. Contracts
+
+- 最后一轮为 `user`，前文非空。整轮由普通文字或图片组成，至少有一段非空白文字或一张图片。沿用媒体入口校验。独立搜索、旁路查询和正在接续的工具轮沿用原流程。
+- `ReplayKey::new` 的完整正文摘要包含图片。沿用 `BatchKey::text_history` 的 `tui_text_history` 键，按令牌、模型、会话和正文摘要隔离。在途或可读期内相同请求共享结果，换图单独认领。
+
+### 4. Validation & Error Matrix
+
+| 条件 | 处理 |
+| --- | --- |
+| 已认领普通历史，受信 V2 明确在发送前拒绝热续，系统提醒失配 | 沿原时限用当前提醒和完整历史分叉一次，保留图片顺序和已闭环工具结果 |
+| 已有提交进度、送达未知或已分叉后再次冲突 | 保留原冲突与回执核对，禁止按普通续问再次分叉 |
+| 末轮有工具回填、思考分片或任意文字含 `CUT_OFF_REWRITE` | 保留原归属，图片不赋予额外发送权 |
+
+### 5. Scenarios and Examples
+
+- AstrBot 用 `x-astrbot-conversation-id` 继续提问。末轮可为单张图，或按图片、文字、图片的顺序排列。提醒一致时正常热续。
+- 只接受全为文字的末轮会漏掉纯图和图文。应扫描所有分片。遇到第一张图立即返回成功会漏掉后面的断流提示。
+
+### 6. Tests Required
+
+- `messages_history_followup_accepts_images_and_preserves_tool_ownership` 核对纯图、图文、空白加图、断流提示和尾轮工具结果的归属。
+- 断网运行 `verify_agy_native_loopback.py --terminal-text`，核对旧问题、新提醒、两张图片的字节及顺序。普通响应与 SSE 重读正文一致，主生成一次，末帧仅一个 `message_stop`，原会话下一问成功。

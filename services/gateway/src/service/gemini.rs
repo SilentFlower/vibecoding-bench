@@ -972,7 +972,7 @@ impl ContinuationClaim {
             if let Some(response) = replay.upgrade() {
                 response.expire_frames();
                 if text_history && !response.pending() {
-                    // 文本成功回执仍在账本。响应到期即可释放进程内重读预算。
+                    // 普通续问的成功回执仍在账本。响应到期即可释放进程内重读预算。
                     if let Some(service) = service.upgrade() {
                         service.registry().remove_replay(&key, &response);
                     }
@@ -1759,25 +1759,34 @@ fn has_followup_after_results(
 }
 
 fn followup_part(part: &Value) -> bool {
-    let Some(fields) = part.as_object() else {
-        return false;
-    };
-    let user_text = fields
-        .keys()
-        .all(|key| matches!(key.as_str(), "text" | "thought"))
-        && fields.get("thought").is_none_or(|value| value == false)
-        && part["text"]
-            .as_str()
-            .is_some_and(|s| !s.trim().is_empty() && s != CUT_OFF_REWRITE);
-    let image = fields.len() == 1
-        && fields
-            .get("inlineData")
-            .or_else(|| fields.get("inline_data"))
-            .is_some_and(Value::is_object);
-    user_text || image
+    user_text_part(part).is_some_and(|s| !s.trim().is_empty() && s != CUT_OFF_REWRITE)
+        || is_user_image_part(part)
 }
 
-// 旧轮断流提示不取得完整历史新问题的发送权。
+fn user_text_part(part: &Value) -> Option<&str> {
+    let fields = part.as_object()?;
+    if fields
+        .keys()
+        .any(|key| !matches!(key.as_str(), "text" | "thought"))
+        || fields.get("thought").is_some_and(|value| value != false)
+    {
+        return None;
+    }
+    fields.get("text")?.as_str()
+}
+
+fn is_user_image_part(part: &Value) -> bool {
+    part.as_object().is_some_and(|fields| {
+        fields.len() == 1
+            && fields
+                .get("inlineData")
+                .or_else(|| fields.get("inline_data"))
+                .is_some_and(Value::is_object)
+    })
+}
+
+/// 识别可用完整历史接续的普通文字或图片追问。@param body 已转换的 Messages 正文。
+/// @return 末轮包含真实输入，且没有旧断流提示或工具回填时为真。
 fn messages_history_followup(body: &Value) -> bool {
     let Some(contents) = body["contents"].as_array() else {
         return false;
@@ -1791,20 +1800,21 @@ fn messages_history_followup(body: &Value) -> bool {
     let Some(parts) = tail["parts"].as_array() else {
         return false;
     };
-    parts.iter().all(|part| {
-        part.as_object().is_some_and(|fields| {
-            fields
-                .keys()
-                .all(|key| matches!(key.as_str(), "text" | "thought"))
-        }) && part["text"]
-            .as_str()
-            .is_some_and(|text| !text.contains(CUT_OFF_REWRITE))
-            && part.get("thought").is_none_or(|flag| flag == false)
-    }) && parts.iter().any(|part| {
-        part["text"]
-            .as_str()
-            .is_some_and(|text| !text.trim().is_empty())
-    })
+    // 图片本身就是新输入。仍需读完整个末轮，避免图片旁的旧断流提示取得新发送权。
+    let mut has_input = false;
+    for part in parts {
+        if let Some(text) = user_text_part(part) {
+            if text.contains(CUT_OFF_REWRITE) {
+                return false;
+            }
+            has_input |= !text.trim().is_empty();
+        } else if is_user_image_part(part) {
+            has_input = true;
+        } else {
+            return false;
+        }
+    }
+    has_input
 }
 
 fn text_history_conflict() -> AppError {
@@ -2785,7 +2795,7 @@ impl GeminiService {
         Ok(Some(Continuation::Generate(account, admission, claim)))
     }
 
-    /// 定位同文文本续问。原响应仍可读时共享，前一次执行不可重读时沿同一前缀认领下一次独立执行。
+    /// 定位正文相同的普通续问。原响应仍可读时共享，前一次执行不可重读时沿同一前缀认领下一次独立执行。
     /// @param key 首次身份。@param body 正文摘要。@param token 调用方。@param session 公开会话。
     /// @param deadline 本次请求截止，用于有界等待原回执结算。
     /// @return 可重读的原响应，或本次认领使用的身份及后继回执。
@@ -2955,7 +2965,7 @@ impl GeminiService {
             if let Some(previous) = previous
                 && previous.retained(Instant::now())
                 && (receipt.phase != "retry" || previous.request_id != receipt.attempt)
-                // 文本续问的旧响应不可重读时，本次认领直接替换内存中的旧响应。
+                // 普通续问的旧响应不可重读时，本次认领直接替换内存中的旧响应。
                 && !(key.text_history && !previous.text_history_readable())
             {
                 let allowed = token.allowed_account_ids();
@@ -9226,6 +9236,51 @@ fn has_trailing_tool_result_only_inspects_turns_after_last_model() {
     assert!(!has_trailing_tool_result(&pure_text));
 }
 
+/// 用公开 Messages 分片验证新问题、旧断流指令和工具回填的发送权归属。@return 无。
+#[test]
+fn messages_history_followup_accepts_images_and_preserves_tool_ownership() {
+    let image = json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"aW1hZ2U="}});
+    let text = json!({"type":"text","text":"继续"});
+    let blank = json!({"type":"text","text":" "});
+    let convert = |content: Value| {
+        messages::convert_request(&json!({"messages":[
+            {"role":"user","content":"上一问"},
+            {"role":"assistant","content":"已完成"},
+            {"role":"user","content":content}
+        ]}))
+        .unwrap()
+    };
+    for content in [
+        json!([text]),
+        json!([image]),
+        json!([blank, image]),
+        json!([text, image]),
+        json!([image, text, image]),
+    ] {
+        let input = convert(content);
+        assert!(input.user_followup);
+        assert!(messages_history_followup(&input.body));
+        assert!(ToolBatch::read(&input.body).unwrap().is_none());
+    }
+    for content in [
+        json!([blank]),
+        json!([image, {"type":"text","text":CUT_OFF_REWRITE}]),
+        json!([{"type":"text","text":format!("前缀{CUT_OFF_REWRITE}")}, image]),
+        json!([{"type":"tool_result","tool_use_id":"missing","content":"结果"}, image]),
+    ] {
+        assert!(!messages_history_followup(&convert(content).body));
+    }
+    let with_result = messages::convert_request(&json!({"messages":[
+        {"role":"user","content":"查询"},
+        {"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"Read","input":{}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"结果"}]},
+        {"role":"user","content":[image, text]}
+    ]}))
+    .unwrap();
+    assert!(with_result.user_followup);
+    assert!(ToolBatch::read(&with_result.body).unwrap().is_some());
+}
+
 /// 验证含历史工具调用的 Gemini 普通续问与 Messages 图文缺失会话均可在发送前冲突时自动 history_fork 自愈，
 /// 而进度后冲突与尾轮未配对工具结果继续按 409 拒绝。@return 无。
 #[cfg(test)]
@@ -14412,7 +14467,7 @@ async fn drive(
                 }
                 let fork_allowed = event["tui_history_fork_allowed"] == true;
                 let occupied = matches!(code, "agy_tui_session_busy" | "agy_tui_session_uncertain");
-                // 同文文本续问的前一次执行已不可重读时，后继执行凭本次完整历史接过原工作区中
+                // 同一续问的前一次执行已不可重读时，后继执行凭本次完整历史接过原工作区中
                 // 未决、超时或已取消的同文轮，在独立工作区生成，不再要求客户端改发新消息。
                 let text_successor = text_history
                     && claim.as_ref().is_some_and(|claim| !claim.receipt.source.is_empty());

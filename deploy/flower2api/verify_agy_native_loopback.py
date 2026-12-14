@@ -2911,6 +2911,62 @@ def tui_main_generations():
     return [call for call in Upstream.calls if tui_current_input(call['body']['request'])]
 
 
+def verify_tui_media_followup(request, wait_idle, database):
+    """验证系统提醒变化时，带图追问在原窗口恢复且可重读。
+    @param request 真实网关入口。@param wait_idle 等待原生收口。@param database 隔离账号库。
+    @return 实际恢复的图片数与后续追问结果。
+    """
+    path, session = '/v1/messages', str(uuid.uuid4())
+    # 网关按账号能力准入，原版按合成上游的模型目录决定是否把图片交给模型。
+    with database:
+        usage = json.loads(database.execute('SELECT usage_data FROM accounts WHERE id=1').fetchone()[0])
+        usage['capabilities']['png_inputs'] = {MODEL: True}
+        database.execute('UPDATE accounts SET usage_data=? WHERE id=1', (json.dumps(usage),))
+    status, _ = request('/admin/accounts/1', {'client_system_prompt_policy': 'user_reminder'}, admin=True)
+    require(status == 200, '合成账号保存提醒策略失败')
+    seed = {'role': 'user', 'content': 'AGY_MEDIA_PREVIOUS_QUESTION'}
+    body = {'model': MODEL, 'max_tokens': 1024, 'system': 'AGY_MEDIA_OLD_SYSTEM', 'messages': [seed],
+            'tools': [{'name': 'web_search_anysearch', 'input_schema': {'type': 'object'}}]}
+    status, raw = request(path, body, session_id=session)
+    require(status == 200, f'图文验证首轮失败 {status}')
+    wait_idle()
+    history = [seed, {'role': 'assistant', 'content': json.loads(raw)['content']}]
+    photos = [fixture_png((24, 53, 91)), fixture_png((211, 49, 136))]
+    images = [{'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': data}}
+              for data in photos]
+    new_system = 'AGY_MEDIA_NEW_SYSTEM'
+    follow = {**body, 'system': new_system, 'messages': [*history, {'role': 'user', 'content': [
+        images[0], {'type': 'text', 'text': 'AGY_MEDIA_FOLLOWUP'}, images[1]]}]}
+    before = len(tui_main_generations())
+    status, raw = request(path, follow, session_id=session)
+    require(status == 200, f'系统提醒变化后的图文追问失败 {status}')
+    wait_idle()
+    answers = json.loads(raw)['content']
+    calls = tui_main_generations()[before:]
+    require(len(calls) == 1, '图文追问产生的主调用次数不符')
+    parts = [part for row in calls[0]['body']['request']['contents'] for part in row['parts']]
+    texts = '\n'.join(part.get('text', '') for part in parts)
+    require(seed['content'] in texts and 'AGY_MEDIA_FOLLOWUP' in texts and texts.count(new_system) == 1
+            and body['system'] not in texts, '恢复时丢失前文或沿用旧系统提醒')
+    require([part['inlineData']['data'] for part in parts if 'inlineData' in part] == photos,
+            '恢复时图片字节或顺序变化')
+    status, raw = request(path, {**follow, 'stream': True}, session_id=session)
+    frames = sse_frames(raw)
+    kinds = [frame['type'] for frame in frames]
+    require(status == 200 and kinds and kinds[-1] == 'message_stop' and kinds.count('message_stop') == 1
+            and 'error' not in kinds, '图文重读未正常结束')
+    text = ''.join(frame.get('delta', {}).get('text', '') for frame in frames)
+    require(text == ''.join(block.get('text', '') for block in answers) == '本地TLS回复'
+            and len(tui_main_generations()) == before + 1, '图文流式重读重复派发或返回了不同答案')
+    later = {**follow, 'messages': [*follow['messages'], {'role': 'assistant', 'content': answers},
+                                    {'role': 'user', 'content': 'AGY_AFTER_MEDIA'}]}
+    status, raw = request(path, later, session_id=session)
+    wait_idle()
+    require(status == 200 and '本地TLS回复'.encode() in raw and len(tui_main_generations()) == before + 2,
+            '图文恢复后原会话无法继续追问')
+    return {'media_followup': {'images': len(photos), 'replayed': True, 'continued': True}}
+
+
 def verify_same_window_text(request, database, body):
     """同时运行原轮和纯文本新轮，核对重发与可选搜索声明。
     @param request 网关入口。@param database 隔离库。@param body 当前模型和目录。@return 脱敏次数。
@@ -3466,7 +3522,7 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
     """
     require(os.geteuid()==1001,'原生业务探针必须使用UID1001')
     os.umask(0o077)
-    Upstream.png_support=png
+    Upstream.png_support=png or terminal_text
     Upstream.messages_search=messages_search or tui_search
     Upstream.system_reminder=system_reminder
     native_v2_fixture = (text_timeout_recovery or tool_history_timeout_recovery or tui_search or auto_compact or terminal_text
@@ -3673,6 +3729,7 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
             return result
         if terminal_text:
             result = verify_terminal_text(request, wait_idle)
+            result.update(verify_tui_media_followup(request, wait_idle, database))
             database.close()
             return result
         if auto_compact:
