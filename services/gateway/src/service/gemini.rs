@@ -8,7 +8,7 @@ mod stops;
 mod usage;
 mod websearch;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::ready;
 use std::io::Error as IoError;
 use std::mem::replace;
@@ -26,6 +26,7 @@ use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, Utc};
 use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_stream::wrappers::ReceiverStream;
@@ -57,7 +58,7 @@ use crate::service::v3_scheduling::{RequestPhase, SchedulingRequest, SendPermit}
 use crate::service::{native_capture, runtime_bridge};
 use crate::store::usage_store::UsageStore;
 use receipts::{BatchKey, Receipt, ReceiptStore, session_scope};
-use replay::{ReplayKey, ToolReplay};
+use replay::{ReplayKey, SortedJson, ToolReplay};
 use sqlx::AnyPool;
 use usage::AgyUsageRecorder;
 use websearch::{SearchRequest, SearchTurn};
@@ -1709,6 +1710,14 @@ struct ToolBatch<'a> {
     rewrite: Option<(usize, usize)>,
 }
 
+/// 原工具续轮最后一个用户分片的结束位置与内容摘要，随内存回执一起释放。
+#[derive(Clone, Copy)]
+struct SubmittedToolInput {
+    message: usize,
+    end: usize,
+    digest: [u8; 32],
+}
+
 fn tool_mismatch(index: Option<usize>) -> AppError {
     AppError::AgyInput {
         reason: "AGY_TOOL_RESULT_MISMATCH",
@@ -1735,6 +1744,14 @@ fn has_followup_after_results(
     contents: &[Value],
     system_context: &[messages::TurnSystemContext],
 ) -> bool {
+    has_followup_from(contents, system_context, (0, 0))
+}
+
+fn has_followup_from(
+    contents: &[Value],
+    system_context: &[messages::TurnSystemContext],
+    start: (usize, usize),
+) -> bool {
     for (message, row) in contents.iter().enumerate().rev() {
         if row.get("role").is_some_and(|role| role != "user") {
             break;
@@ -1744,6 +1761,9 @@ fn has_followup_after_results(
         };
         let context = system_context.iter().rfind(|span| span.message == message);
         for (index, part) in parts.iter().enumerate().rev() {
+            if (message, index) < start {
+                return false;
+            }
             if context.is_some_and(|span| (span.start..span.end).contains(&index)) {
                 continue;
             }
@@ -1979,25 +1999,73 @@ impl<'a> ToolBatch<'a> {
         Ok(ReplayKey::new(token, model, &results)?.digest())
     }
 
+    /// 返回最后一个用户消息中实际输入的右界，排除转换器追加的系统补充。
+    /// @param system_context 消息转换时记录的系统分片区间。@return 消息下标与结束位置。
+    fn user_end(&self, system_context: &[messages::TurnSystemContext]) -> (usize, usize) {
+        let message = self.contents.len() - 1;
+        let end = match system_context.last() {
+            Some(span) if span.message == message => span.start,
+            _ => self.contents[message]["parts"]
+                .as_array()
+                .expect("已核对工具回填")
+                .len(),
+        };
+        (message, end)
+    }
+
+    /// 批次键已绑定模型轮之前的历史。补齐请求选项、模型调用和原用户输入的证明。
+    /// @param body 原始投影。@param message 最后一个用户消息下标。@param end 分片右界。
+    /// @return 原提交范围的摘要，当前输入短于原边界时为空。
+    fn submitted_input(
+        &self,
+        body: &Value,
+        message: usize,
+        end: usize,
+    ) -> Option<SubmittedToolInput> {
+        let options: BTreeMap<_, _> = body
+            .as_object()?
+            .iter()
+            .filter(|(key, _)| *key != "contents")
+            .map(|(key, value)| (key, SortedJson(value)))
+            .collect();
+        let rows: Vec<_> = self
+            .contents
+            .get(self.model_index..message)?
+            .iter()
+            .map(SortedJson)
+            .collect();
+        let last = self.contents.get(message)?;
+        let parts: Vec<_> = last["parts"]
+            .as_array()?
+            .get(..end)?
+            .iter()
+            .map(SortedJson)
+            .collect();
+        let mut hash = Sha256::new();
+        serde_json::to_writer(&mut hash, &(options, rows, &last["role"], parts))
+            .expect("已验证的 JSON 可序列化");
+        Some(SubmittedToolInput {
+            message,
+            end,
+            digest: hash.finalize().into(),
+        })
+    }
+
     fn matches_previous_input(
         &self,
         token: i64,
         model: &str,
         body: &Value,
+        system_context: &[messages::TurnSystemContext],
         submitted: &str,
     ) -> Result<bool, AppError> {
         if self.results_body_key(token, model, body)? == submitted {
             return Ok(true);
         }
-        // 原续轮可能已经带有一句追问。只剥去新增块，保留此前的历史和全部工具结果作比较。
-        let Some(tail) = self.contents.last().filter(|row| row["role"] == "user") else {
-            return Ok(false);
-        };
-        if !tail["parts"]
-            .as_array()
-            .and_then(|parts| parts.last())
-            .is_some_and(followup_part)
-        {
+        // 重启后可能只剩旧全文摘要。只剥去真实的新增用户分片，不能将系统补充算作新输入。
+        let (message, end) = self.user_end(system_context);
+        let tail = &self.contents[message];
+        if tail["role"] != "user" || end == 0 || !followup_part(&tail["parts"][end - 1]) {
             return Ok(false);
         }
         let mut prior = body.clone();
@@ -2005,11 +2073,27 @@ impl<'a> ToolBatch<'a> {
         let parts = contents.last_mut().unwrap()["parts"]
             .as_array_mut()
             .unwrap();
+        let mut context = parts.split_off(end);
         parts.pop();
         if parts.is_empty() {
             contents.pop();
         }
-        Ok(self.body_key(token, model, &prior)? == submitted)
+        if context.is_empty() {
+            return Ok(self.body_key(token, model, &prior)? == submitted);
+        }
+        if ReplayKey::new(token, model, &prior)?.digest() == submitted {
+            return Ok(true);
+        }
+        // 原提交若也带有相同补充，按转换器的顺序把它接到原来的用户消息后再核对全文。
+        let parts = prior["contents"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()["parts"]
+            .as_array_mut()
+            .unwrap();
+        parts.append(&mut context);
+        Ok(ReplayKey::new(token, model, &prior)?.digest() == submitted)
     }
 }
 
@@ -2260,7 +2344,7 @@ impl GeminiService {
             }
         }
         let has_suffix = has_followup_after_results(batch.contents, system_context);
-        let new_input = user_followup && has_suffix;
+        let mut new_input = user_followup && has_suffix;
         // 压缩等派生作用域会原样保留被中断的旧工具对。仅按调用 ID 别名命中同令牌其它作用域的回执时，
         // 这组调用和结果是已执行的历史资料：原回执、原作业及其响应缓存仍归原作用域，本次按完整历史独立生成。
         let foreign_history = explicit_session.is_some()
@@ -2271,6 +2355,18 @@ impl GeminiService {
                     && eligible(entry.account)
                     && entry.scope != receipt_scope(&entry.scope, explicit_session)
             });
+        let scoped_replay = |entry: &Receipt| {
+            self.registry()
+                .replays
+                .get(&entry.key)
+                .filter(|replay| {
+                    replay.account_id == entry.account
+                        && replay.session_scope.as_deref() == explicit_session
+                        && (entry.attempt.is_empty() || replay.request_id == entry.attempt)
+                        && replay.retained(Instant::now())
+                })
+                .cloned()
+        };
         let verified_previous_input = if let Some(entry) = receipt.as_ref()
             && new_input
             && entry.key == key.exact
@@ -2279,7 +2375,27 @@ impl GeminiService {
             && !entry.body.is_empty()
             && entry.body != body_key
         {
-            batch.matches_previous_input(token.id, model, body, &entry.body)?
+            let verified = if let Some(previous) = scoped_replay(entry)
+                .filter(|replay| replay.body_key == entry.body)
+                .and_then(|replay| replay.submitted_input.get().copied())
+            {
+                // 系统补充会移动到新增用户分片之后。以原始用户边界识别增量，
+                // 保留旧工具结果、旧追问和顶层选项的核对，完整新正文仍独立认领。
+                has_followup_from(
+                    batch.contents,
+                    system_context,
+                    (previous.message, previous.end),
+                ) && batch
+                    .submitted_input(body, previous.message, previous.end)
+                    .is_some_and(|current| current.digest == previous.digest)
+            } else {
+                batch.matches_previous_input(token.id, model, body, system_context, &entry.body)?
+            };
+            if matches!(protocol, ResponseProtocol::Messages) && explicit_session.is_some() {
+                // 冷续轮在途时也只能凭核验过的新增用户输入分叉，旧追问本身不算增量。
+                new_input = verified;
+            }
+            verified
         } else {
             false
         };
@@ -2302,18 +2418,6 @@ impl GeminiService {
                 }))
         {
             let session = explicit_session.unwrap_or("");
-            let scoped_replay = |entry: &Receipt| {
-                self.registry()
-                    .replays
-                    .get(&entry.key)
-                    .filter(|replay| {
-                        replay.account_id == entry.account
-                            && replay.session_scope.as_deref() == explicit_session
-                            && (entry.attempt.is_empty() || replay.request_id == entry.attempt)
-                            && replay.retained(Instant::now())
-                    })
-                    .cloned()
-            };
             let readable = |entry: &Receipt, replay: &ToolReplay| {
                 replay.body_key == body_key
                     && (replay.pending()
@@ -2755,6 +2859,17 @@ impl GeminiService {
                     }
                     match receipt.as_ref().map(|receipt| receipt.phase.as_str()) {
                         Some("success") => return Err(AppError::AgyToolResponseExpired),
+                        Some("failed")
+                            if paired
+                                && known_tui
+                                && explicit_session.is_some()
+                                && matches!(protocol, ResponseProtocol::Messages) =>
+                        {
+                            return Err(continuation_terminal(
+                                receipt.as_ref().unwrap(),
+                                "原工具轮送达状态待核对。请保留原工具结果，在原会话追加新问题",
+                            ));
+                        }
                         Some("failed" | "orphaned") => {
                             return Err(continuation_terminal(
                                 receipt.as_ref().unwrap(),
@@ -2792,6 +2907,17 @@ impl GeminiService {
             }
         };
         let (account, admission, claim) = claim;
+        if known_tui
+            && paired
+            && explicit_session.is_some()
+            && matches!(protocol, ResponseProtocol::Messages)
+        {
+            // 只保存已投影的用户输入边界和定长摘要。离开注册表锁后计算，避免阻塞其他会话。
+            let (message, end) = batch.user_end(system_context);
+            if let Some(input) = batch.submitted_input(body, message, end) {
+                let _ = claim.replay.submitted_input.set(input);
+            }
+        }
         Ok(Some(Continuation::Generate(account, admission, claim)))
     }
 
@@ -11672,6 +11798,206 @@ fn first_output_deadline_starts_after_preparation_wait() {
     );
 }
 
+/// 复现热续轮送达状态未知后，客户端追加用户问题并改写末尾系统补充的请求。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn tui_uncertain_tool_followup_distinguishes_turn_context_from_user_input() {
+    for (prior_question, prior_context, cold) in [
+        (true, false, true),
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+    ] {
+        let (service, token, mut turn, _) = side_query_tool_turn_fixture().await;
+        let session = Some("tool-turn-context");
+        let deadline = turn.deadline;
+        let model = "gemini-synthetic";
+        let convert = |extra: &[Value], separate: bool, context: Option<&str>, result: &str| {
+            let mut blocks =
+                vec![json!({"type":"tool_result","tool_use_id":"fetch","content":result})];
+            if prior_question {
+                blocks.push(json!({"type":"text","text":"原问题"}));
+            }
+            if !separate {
+                blocks.extend_from_slice(extra);
+            }
+            let mut rows = vec![
+                json!({"role":"user","content":"请读取资料"}),
+                json!({"role":"assistant","content":[{"type":"tool_use","id":"fetch","name":"WebFetch","input":{}}]}),
+                json!({"role":"user","content":blocks}),
+            ];
+            if separate {
+                rows.push(json!({"role":"user","content":extra}));
+            }
+            if let Some(text) = context {
+                rows.push(json!({"role":"system","content":text}));
+            }
+            messages::convert_request(&json!({"system":"顶层指令","messages":rows})).unwrap()
+        };
+        let original = convert(&[], false, prior_context.then_some("旧补充"), "资料");
+        let batch = ToolBatch::read(&original.body).unwrap().unwrap();
+        let key = BatchKey::new(token.id, model, batch.prefix(), &batch.calls);
+        let receipt = Receipt::new(
+            &key,
+            turn.account.id,
+            tool_scope(true, session),
+            Some("source"),
+            vec![None],
+        );
+        assert!(service.receipts.insert(&key, &receipt).await.unwrap());
+        turn.session_scope = session.map(str::to_owned);
+        let account = turn.account.clone();
+        if !cold {
+            service.registry().turns.insert("source".into(), turn);
+        }
+        let read = async |input: &messages::ConvertedRequest, request: &str| {
+            service
+                .continuation(
+                    &token,
+                    model,
+                    &input.body,
+                    &input.system_context,
+                    session,
+                    ResponseProtocol::Messages,
+                    input.user_followup,
+                    request,
+                    deadline,
+                    None,
+                )
+                .await
+        };
+        let first = read(&original, "original").await.unwrap().unwrap();
+        let first = match first {
+            Continuation::History(k, body_key, receipt) if cold => service
+                .begin_history(
+                    &k,
+                    body_key,
+                    receipt,
+                    &token,
+                    &account,
+                    model,
+                    &AgyModelId::Number(36),
+                    ResponseProtocol::Messages,
+                    session,
+                    "original",
+                    deadline,
+                    None,
+                    &original.body,
+                )
+                .unwrap(),
+            other => other,
+        };
+        let Continuation::Generate(_, _, mut claim) = first else {
+            panic!("原工具轮应取得发送权");
+        };
+        claim.begin_submission("private", deadline).await.unwrap();
+        assert!(matches!(
+            read(&original, "reader").await,
+            Ok(Some(Continuation::Replay(_)))
+        ));
+        let updated = Some("新补充");
+        let system_only = convert(&[], false, updated, "资料");
+        let live_system = read(&system_only, "system-only").await;
+        assert!(
+            matches!(
+                live_system,
+                Err(AppError::AgyToolContinuationTerminal { .. })
+            ),
+            "原轮仍在发送时，仅增加系统补充不应取得新发送权"
+        );
+        let extra = [
+            json!({"type":"text","text":"继续"}),
+            json!({"type":"image","source":{
+                "type":"base64","media_type":"image/png","data":"aW1hZ2U="
+            }}),
+        ];
+        let modified = convert(&extra[..1], false, updated, "不同的工具结果");
+        assert!(matches!(
+            read(&modified, "live-edit").await,
+            Err(AppError::AgyToolContinuationTerminal { .. })
+        ));
+        let next = convert(&extra[..1], false, updated, "资料");
+        assert!(matches!(
+            read(&next, "live-followup").await,
+            Ok(Some(Continuation::History(k, _, _))) if k.followup && k.verified_history
+        ));
+        if cold {
+            continue;
+        }
+        claim.finish_failure("failed").await.unwrap();
+        claim.replay.finish(Err(AppError::AgyToolReplayUnavailable));
+        assert!(matches!(
+            read(&original, "same").await,
+            Err(AppError::AgyToolContinuationTerminal { request_id, reason })
+                if request_id == "original" && reason.contains("追加新问题")
+        ));
+        for (new, separate) in [
+            (&extra[..1], false),
+            (&extra[..], false),
+            (&extra[..], true),
+        ] {
+            let next = convert(new, separate, updated, "资料");
+            let result = read(&next, "new-question").await;
+            assert!(
+                matches!(result, Ok(Some(Continuation::History(k, _, _))) if k.followup && k.verified_history),
+                "真实追加的用户问题应按完整历史续问"
+            );
+        }
+        let mut changed_options = convert(&extra[..1], false, updated, "资料");
+        changed_options.body["systemInstruction"]["parts"][0]["text"] = json!("改写的顶层指令");
+        for input in [
+            system_only,
+            modified,
+            changed_options,
+            convert(
+                &[json!({"type":"text","text":CUT_OFF_REWRITE})],
+                false,
+                updated,
+                "资料",
+            ),
+            convert(
+                &[json!({"type":"text","text":"  "})],
+                false,
+                updated,
+                "资料",
+            ),
+        ] {
+            assert!(matches!(
+                read(&input, "retry").await,
+                Err(AppError::AgyToolContinuationTerminal { .. })
+            ));
+        }
+        // 网关重启后只剩持久回执。即使只有旧全文摘要，也不能弹出系统补充冒充用户输入。
+        service.registry().replays.remove(&key.exact);
+        assert!(matches!(
+            read(&convert(&[], false, updated, "资料"), "cold-system").await,
+            Err(AppError::AgyToolContinuationTerminal { .. })
+        ));
+        if prior_context {
+            assert!(matches!(
+                read(&next, "missing-old-context").await,
+                Err(AppError::AgyToolContinuationTerminal { .. })
+            ));
+        }
+        for separate in [false, true] {
+            let context = if prior_context {
+                Some("旧补充")
+            } else {
+                updated
+            };
+            let next = convert(&extra[..1], separate, context, "资料");
+            assert!(matches!(
+                read(&next, "cold-followup").await,
+                Ok(Some(Continuation::History(k, _, _))) if k.followup && k.verified_history
+            ));
+        }
+        let old = service.receipts.find(&key).await.unwrap().unwrap();
+        assert_eq!(old.phase, "failed");
+        assert_eq!(old.attempt, "original");
+        assert!(!old.source_closed);
+    }
+}
+
 /// 核对旧终态后的追问与原样重试分别持有独立回执。@return 无。
 #[cfg(test)]
 #[tokio::test]
@@ -14364,6 +14690,12 @@ async fn drive(
                 || trusted_tui && tui_rejected_before_send(
                     &event, registered, submission_progress, snapshot.credential_generation,
                 );
+            // 预检拒绝可能早于入站快照。仅记录分片形态和恢复条件，避免排障时读取消息正文。
+            let tail_image = client_contents.as_ref().unwrap_or(&body["contents"])
+                .as_array()
+                .and_then(|rows| rows.last())
+                .and_then(|row| row["parts"].as_array())
+                .is_some_and(|parts| parts.iter().any(is_user_image_part));
             tracing::warn!(
                 account_id = account.id,
                 request_id,
@@ -14371,6 +14703,11 @@ async fn drive(
                 code,
                 unsent_rejection,
                 history_fork,
+                trusted_tui,
+                user_followup,
+                text_history,
+                paired_tools,
+                tail_image,
                 "AGY原生拒绝事件"
             );
             if unsent_rejection && trusted_tui && event["before_send"] == true

@@ -2964,7 +2964,31 @@ def verify_tui_media_followup(request, wait_idle, database):
     wait_idle()
     require(status == 200 and '本地TLS回复'.encode() in raw and len(tui_main_generations()) == before + 2,
             '图文恢复后原会话无法继续追问')
-    return {'media_followup': {'images': len(photos), 'replayed': True, 'continued': True}}
+    # 缩短旧消息可能使热会话拒绝历史，独立会话里保持顶层系统提示和工具不变。
+    edited_session = str(uuid.uuid4())
+    previous = [seed, {'role': 'assistant', 'content': '第一轮回复'},
+                {'role': 'user', 'content': 'AGY_PRIOR_LONG_MESSAGE'}, {'role': 'assistant', 'content': '第二轮回复'},
+                {'role': 'user', 'content': 'AGY_BEFORE_HISTORY_EDIT'}]
+    status, raw = request(path, {**body, 'messages': previous}, session_id=edited_session)
+    wait_idle()
+    require(status == 200, '旧历史验证首问失败')
+    previous[2] = {'role': 'user', 'content': 'AGY_EDIT'}
+    previous.extend([{'role': 'assistant', 'content': json.loads(raw)['content']},
+                     {'role': 'user', 'content': [images[0], {'type': 'text', 'text': 'AGY_AFTER_EDIT'}]}])
+    before = len(tui_main_generations())
+    status, raw = request(path, {**body, 'messages': previous}, session_id=edited_session)
+    wait_idle()
+    calls = tui_main_generations()[before:]
+    require(status == 200 and '本地TLS回复'.encode() in raw and len(calls) == 1,
+            '旧历史变化后的图文续问未正常恢复')
+    current = calls[0]['body']['request']
+    parts = [part for row in current['contents'] for part in row['parts']]
+    text = '\n'.join(part.get('text', '') for part in parts)
+    require('AGY_EDIT' in text and 'AGY_PRIOR_LONG_MESSAGE' not in text
+            and 'AGY_AFTER_EDIT' in tui_current_input(current)
+            and [part['inlineData']['data'] for part in parts if 'inlineData' in part] == photos[:1],
+            '旧历史变化后恢复的文字或末轮图片有误')
+    return {'media_followup': {'images': len(photos), 'replayed': True, 'continued': True, 'edited_history': True}}
 
 
 def verify_same_window_text(request, database, body):

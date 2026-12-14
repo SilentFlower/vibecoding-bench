@@ -13,7 +13,7 @@ use tokio::time::{Instant, timeout_at};
 use crate::error::AppError;
 use crate::service::system_update::InferenceCutover;
 
-use super::{AGY_TOOL_WAIT_LIMIT, agy_generation_timeout};
+use super::{AGY_TOOL_WAIT_LIMIT, SubmittedToolInput, agy_generation_timeout};
 
 /// 重试比对使用入站 JSON，原生历史的归一化不改变它。
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -105,6 +105,7 @@ pub(super) struct ToolReplay {
     pub(super) derived_session_id: Option<String>,
     pub(super) session_scope: Option<String>,
     pub(super) body_key: String,
+    pub(super) submitted_input: OnceLock<SubmittedToolInput>,
     runtime: Mutex<Option<Arc<RuntimeContents>>>,
     planned_deadline: Instant,
     sender_deadline: OnceLock<Instant>,
@@ -135,6 +136,7 @@ impl ToolReplay {
             derived_session_id,
             session_scope: None,
             body_key: String::new(),
+            submitted_input: OnceLock::new(),
             runtime: Mutex::default(),
             planned_deadline: deadline,
             sender_deadline: OnceLock::new(),

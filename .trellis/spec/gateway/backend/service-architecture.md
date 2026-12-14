@@ -2518,6 +2518,8 @@ transport.submit(prepared, body, ttfb_timeout).await
 - 1.5.9 的历史观察器按调用 goroutine 的 `g.goid` 关联 Receive，按 Scanner 的 `g.parentGoid` 和同一活动作业关联原始帧。历史映像中的槽为 `0x98` 和 `0x118`。主调用 STOP 并收到 EOF 后，与主根独立的原生调用沿各自 `call_id` 隔离。现役 1.5.20 V1 只使用它本批的观察器及配套。
 - SQLite 的 gateway.agy-tool-receipts.11 和 PostgreSQL 初始化持久登记工具批次。记录正文、调用、签名和会话摘要，以及账号、尝试归属、阶段和恢复额度。正文和成功响应帧只走有界内存。重读权限仍按令牌、账号及会话核对。严格身份优先，省略 ID 时仅用唯一的前缀与参数别名。调用 ID 完整时，严格身份和形状只取前缀、工具名称及 ID，不含参数：Claude Code 回写历史会补全工具声明的默认参数（如 Edit 的 `replace_all=false`）。`BatchKey` 同时保留升级前含参数的旧身份，`find` 把旧主键视为严格命中，`continuation` 以 `adopt_legacy` 改用旧身份核对、分支和派生后继键；旧回执落在其他作用域时按历史资料独立生成。认领原工具轮时按 ID 和名称匹配。V2 内核在工具等待事件上声明 `native_tui_tool_client_args=true` 时，网关交付客户端表示，监督器 `_native_model_turn` 只在核对时按原 ID 与名称还原参数（热续与停放冷回填相同），公开历史保持客户端表示；未声明的内核由 `runtime_tool_contents` 把被改动的参数还原为原生参数后再交付。缺 ID 的批次仍比较参数。
 - 准备中的续轮使用进程内位置，同正文重读附着到该位置。选号冲突和准备取消同步释放该位置，并归还仍可用的旧快照。数据库在原生外发前比较原阶段及尝试所有者。首次历史在这一步才绑定选中的账号。选定 sender 的实际预算约束会话认领、RPM 等待和发送边界。
+- 显式 Messages 的 V2 热工具轮把 `SubmittedToolInput` 随 `ToolReplay` 保留。严格批次键绑定模型轮之前的历史，定长摘要覆盖顶层选项、模型调用、完整工具结果和已有用户输入。`TurnSystemContext` 标明转换器追加的当轮系统文字。核对原输入时按原用户分片右界截取，判定新增输入时跳过系统区间。新追问仍用包含当轮系统补充的完整正文认领。
+- 网关重启后只有持久全文摘要。尝试还原截至末个结果的正文，或去掉最后一个真实用户分片，分别核对原来没有补充和沿用相同补充的情况。原补充已变且旧全文无法匹配时，保留原回执保护。
 - 已受理续轮保留实际 sender 生成截止，客户端断开后仍可读取原生成。响应帧在该截止回收，轻量回执有独立的工具等待窗口。只有实际 `model_start` 才标记 `model_observed`。在途的同文请求订阅同一次输出。原尝试失败后，新请求不重放部分正文及用量，确认收口后按新尝试独立生成并记录实际用量。
 - V2 流式 Messages 核对工具结果送达事件的原工具尝试、当前续答尝试、账号、环境、凭据代次和适配修订。核验送达后用 SSE `ping` 开流，非长流等待首个有效帧时每 45 秒发送 `ping`。`message_start`、用量和 `first_output_ms` 由实际模型输出产生。送达缺少确认时保留从请求开始计的 120 秒首输出截止；核验送达后将首个真实输出（有效正文/思考或 `tool_start`）截止收紧为不超过总生成截止的 240 秒窗口，超时后主动取消原作业并等待物理收口结算为 `retry`、终结 `ToolReplay`；收到首个真实输出后清除该截止并按已协商的生成截止运行（长流为 1800 秒，否则为 240 秒）。同令牌、会话和回填身份的重试订阅原作业及其有界响应缓存。
 - V2 长流：编排只在账号镜像标签 `vibebench.agy-tui-stream-seconds="1800"` 且已选内核含 `agy_runtime/tui_stream.py` 时下发私有绑定 `agy_tui_stream_seconds=1800`（`AGY_TUI_STREAM_SECONDS`）。`PreparedTransport::agy_tui_long_stream(streaming)` 要求已选 V2、公开 SSE 及该字段，此时 `agy_generation_budget(true)` 为 1800 秒；非流式、旧镜像或旧内核沿 240 秒。发送器对投影文本请求在模块根含 `tui_stream.py` 时使用 1800 秒。长流的公开 SSE 由 `gemini/keepalive.rs` 包装：开流 60 秒后静默每 15 秒写 `: flower2api keepalive`，`message_start` 之后每 60 秒其中一次改写为 `event: ping`，替代送达后每 45 秒的进度 `ping`。保活只写入公开响应体，不进入重读帧与用量。
@@ -2561,6 +2563,8 @@ transport.submit(prepared, body, ttfb_timeout).await
 | 压缩后的请求保留被中断的旧工具对，原回执属于同令牌其他作用域 | 按完整历史独立生成，原回执及原作业不变 |
 | 渠道删除计费标记的主窗口请求 | 按公开会话识别归属。自动压缩后跳过首条用户消息的前导提醒，按摘要派生稳定执行键。额度探测按会话和模型派生执行键 |
 | 活跃 V2 批次允许追加文字，回填后用户补充普通文字 | 原工具 RPC 收到整批结果及补充文本。该请求的原样重发共享已认领的续答 |
+| 工具续轮在途或送达待核对，原输入匹配且另加真实文字或图片 | 用 `BatchKey::followup` 独立续问，旧回执与旧工具交付次数保持原值 |
+| 原工具轮送达未知，仅增加系统补充、空白或固定断流提示，或改写旧结果 | 保留 `AGY_TOOL_CONTINUATION_TERMINAL` 和原请求号，禁止据此再次投递 |
 | V2 Messages 完整纯回填与可信收口的原工具批次精确匹配，回填尚未提交 | 用原回执历史续轮，并发重发共享一次派发 |
 | 同文 V2 文字续问仍有可读的成功回复 | 重读原响应，零新增模型提交 |
 | 同一回填的响应字节已回收且提交回执仍有效 | V2 Messages 先核对原恢复及完整历史。合格时独立认领。其余入口按原合同返回 410 或核对原恢复额度 |
@@ -2613,7 +2617,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 - `tui_tool_delivery_requires_the_original_environment_and_revision` 核对送达归属。`messages_progress_opens_sse_without_a_model_output` 校验 `ping` 和真实 SSE 终态。`delivered_tool_replay_remains_retryable_during_expired_generation_settlement` 区分在收口的 503 与成功缓存过期的 410。固定 V2 回环跨过 120 秒验证送达后的响应继续，再以总期限对照验证退出证明、一次历史恢复、新工具及重复回填。
 - `verify_agy_native_loopback.py --tool-history-timeout-recovery` 验证新工具声明、双名额文本独立执行、满额等待、旧账号停接和准备失败。核对同文的一次主派发、可选搜索的零派发、备用账号的新工具单次送达和未获准时的零派发。
 - `verify_agy_native_loopback.py --tool-history-timeout-recovery --capture-off` 使用固定 CLI 真实 PTY 和合成工具边界，经真实网关、发送器与 SQLite 验证 503、旧 `active` 和失败回执、同窗口并发防重、网关重启后读回依据和新工具回填。
-- `tui_uncertain_tool_receipt_admits_only_a_scoped_followup_with_the_original_results` 核对原失败、旧状态仍为发送中、固定断流提示和迟到终态。用 `verify_agy_gemini.py` 验证两项 Read 回填后的 409、流式与非流式并发续答和原回执防重。`test_tui_releases_failed_session_and_keeps_submitted_prompt_guard` 核对原进程冻结代次、换代后停放历史、结果只读导入，以及恢复后重启、相同文字的新问题和下一次工具回填。
+- `tui_uncertain_tool_followup_distinguishes_turn_context_from_user_input` 核对热续和冷恢复在途重读、送达未知、当轮补充变化、同条或跨条追加、改写旧结果与清空内存回执。用 `verify_agy_gemini.py` 验证两项 Read 回填后的 409、流式与非流式并发续答和原回执防重。`test_tui_releases_failed_session_and_keeps_submitted_prompt_guard` 核对原进程冻结代次、换代后停放历史、结果只读导入，以及恢复后重启、相同文字的新问题和下一次工具回填。
 - `tui_closed_tool_and_successful_text_retries_share_the_original_submission` 核对五项纯回填按原作用域接续、九笔重发共享一次派发、异会话拒绝、成功文字回复重读，以及缓存到期后的 409。
 - `verify_agy_native_loopback.py --tool-history-timeout-recovery --capture-off` 同时校验长历史的模型首包、Read 回填带文字时的原进程交付，以及同正文重发的一次送达。
 
@@ -2795,16 +2799,18 @@ transport.submit(prepared, body, ttfb_timeout).await
 
 | 条件 | 处理 |
 | --- | --- |
-| 已认领普通历史，受信 V2 明确在发送前拒绝热续，系统提醒失配 | 沿原时限用当前提醒和完整历史分叉一次，保留图片顺序和已闭环工具结果 |
+| 已认领普通历史，受信 V2 明确在发送前拒绝热续，系统提醒或前文失配 | 沿原时限用当前提醒和完整历史分叉一次，保留图片顺序和已闭环工具结果 |
 | 已有提交进度、送达未知或已分叉后再次冲突 | 保留原冲突与回执核对，禁止按普通续问再次分叉 |
 | 末轮有工具回填、思考分片或任意文字含 `CUT_OFF_REWRITE` | 保留原归属，图片不赋予额外发送权 |
 
 ### 5. Scenarios and Examples
 
 - AstrBot 用 `x-astrbot-conversation-id` 继续提问。末轮可为单张图，或按图片、文字、图片的顺序排列。提醒一致时正常热续。
+- 前文缩短可触发 `agy_tui_history_mismatch`。对照“AGY原生拒绝事件”的 `trusted_tui`、`unsent_rejection`、`tail_image`、`user_followup`、`text_history`、`paired_tools` 和后继尝试判断是否恢复。单次 `history_fork=false` 只描述当前尝试。
 - 只接受全为文字的末轮会漏掉纯图和图文。应扫描所有分片。遇到第一张图立即返回成功会漏掉后面的断流提示。
 
 ### 6. Tests Required
 
 - `messages_history_followup_accepts_images_and_preserves_tool_ownership` 核对纯图、图文、空白加图、断流提示和尾轮工具结果的归属。
 - 断网运行 `verify_agy_native_loopback.py --terminal-text`，核对旧问题、新提醒、两张图片的字节及顺序。普通响应与 SSE 重读正文一致，主生成一次，末帧仅一个 `message_stop`，原会话下一问成功。
+- 另用相同顶层指令缩短中间一条用户消息，核对出站采用更新后的历史、新图和本轮问题，实际主生成一次。
