@@ -31,7 +31,8 @@ from .headless_search import PERMISSIONS, _fields, _only
 from .storage import private_dir
 from . import auto_compact, tui_history, tui_native_history, unicode17
 from .tui_caller_tools import (
-    CallerTools, _match_arguments, internal_tools_completed, is_internal_call, tool_definitions as tool_definitions,
+    CallerTools, _match_arguments, internal_tools_completed, is_internal_call, locally_invalid_plan,
+    tool_definitions as tool_definitions,
 )
 from .tui_rejections import STANDARD_FIELD
 from .tui_caller_stdio import RESOURCE_PREFIX, SERVER
@@ -283,13 +284,6 @@ def _cancelled_receipt(cancelled, prompt):
     raise InputError('agy_tui_history_unverified')
 
 
-def _internal_tool_calls(row: dict) -> list[dict] | None:
-    calls = row.get('tool_calls')
-    if isinstance(calls, list) and calls and all(is_internal_call(call) for call in calls):
-        return calls
-    return None
-
-
 @dataclass
 class _ToolProgress:
     """保存本轮已核对的内置步骤正文及仍等执行回执的计划。"""
@@ -297,6 +291,26 @@ class _ToolProgress:
     step: int | None = None
     text: str = ''
     pending: tuple[int, list[dict], str] | None = None
+
+    def consume(self, home, session, step, calls, text, caller=None, published_tool_step=None):
+        """同一用户轮内吸收原厂自行处理的中间计划。@param home 原生 HOME。@param session 所属会话。
+        @param step 本步编号。@param calls 原计划调用。@param text 本步正文。@param caller 当前信箱。
+        @param published_tool_step 已公开的工具步。@return 整步无需再向调用方发工具时为真。
+        """
+        if not isinstance(calls, list) or not calls:
+            return False
+        if not all(is_internal_call(call) for call in calls):
+            if not locally_invalid_plan(home, session, step, calls, caller):
+                return False
+            if published_tool_step == step:
+                raise InputError('agy_tui_stream_mismatch')
+        # 外部槽位已经全部作废。混批仍以完整转录交给原有内置工具回执核对。
+        if any(is_internal_call(call) for call in calls):
+            self.pending = step, calls, text or ''
+        else:
+            self.step = step
+            self.text += text or ''
+        return True
 
     def confirm(self, home, session, following):
         """累计与下个模型步配对的进度文字。@param home 原生 HOME。@param session 本轮会话。
@@ -391,10 +405,8 @@ def verify_history(folder, previous, history):
                         raise InputError('agy_tui_history_mismatch')
                     if status == 'ERROR':
                         continue
-                    calls = _internal_tool_calls(row)
-                    if calls is not None and (text is None or isinstance(text, str)):
-                        # 原生中间步和下一段正文对外按同一用户轮保存。
-                        progress.pending = step, calls, text or ''
+                    if ((text is None or isinstance(text, str))
+                            and progress.consume(home, session, step, row.get('tool_calls'), text)):
                         continue
                     if text is None and progress.text and row.get('tool_calls', []) == []:
                         text = ''
@@ -1281,7 +1293,7 @@ def _model_usage(row):
 
 
 def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_planner=None, cancel_receipt=False,
-            image_count=None, allow_empty_suggestion=False, diagnostic=None):
+            image_count=None, allow_empty_suggestion=False, diagnostic=None, caller=None, published_tool_step=None):
     brain = home / TRANSCRIPT
     if not brain.is_dir():
         return None, None, False, None, None
@@ -1404,10 +1416,7 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                         pending_empty_step = step
                         projectable = False
                         continue
-                    # 内置工具由 CLI 自行消费，继续同一用户轮前须核对同批执行回执。
-                    internal_calls = _internal_tool_calls(row)
-                    if internal_calls is not None:
-                        progress.pending = step, internal_calls, content or ''
+                    if progress.consume(home, root.name, step, native_calls, content, caller, published_tool_step):
                         empty_suggestion = None
                         projectable = False
                         continue
@@ -1849,7 +1858,8 @@ class Conversation:
                     owner, answer, projectable, user_step, progress = _answer(
                         self.home, self.resume, self.cursor, self.prompt, self.model, visible,
                         after_planner=self.after_planner, image_count=self.input_image_count,
-                        allow_empty_suggestion=allow_empty_suggestion, diagnostic=diagnostic)
+                        allow_empty_suggestion=allow_empty_suggestion, diagnostic=diagnostic,
+                        caller=getattr(self, 'caller', None), published_tool_step=started_tool[0][1] if started_tool else None)
                 except InputError as error:
                     if str(error) == 'agy_tui_unverified_answer' and error.diagnostic_code == 'unverified_empty_output':
                         now = time.monotonic()

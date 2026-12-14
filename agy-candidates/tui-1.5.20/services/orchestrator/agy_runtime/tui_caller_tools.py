@@ -1,5 +1,6 @@
 """通过官方工具发现和原生会话步骤把调用方结果交给同一 MCP 调用。"""
 from contextlib import closing
+from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
@@ -290,44 +291,124 @@ def _task_completion(database, session, step, following, transcript, timeout):
     return True if len(actual) == len(expected) else None
 
 
-def _external_call_rejected_locally(database: Path, session: str, step: int) -> bool:
-    """只读检查原厂是否已在本地拒绝当前模型步计划的任一外部工具调用。
-    @param database 对话 SQLite 路径。@param session 原生会话 ID。@param step 当前模型步号。
-    @return 已命中计划外部调用的本地 INVALID/ERROR 执行步时为真。
+def _mailbox_step(db, session, params):
+    """核对原生信箱的会话与轨迹。@param db 同一只读快照。@param session 原生会话。
+    @param params MCP 信箱请求。@return 真实执行步号。
     """
+    meta = params.get('_meta', {})
+    if (meta.get('antigravity.google/conversation_id') != session
+            or meta.get('antigravity.google/root_conversation_id') != session):
+        raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_conversation')
+    trajectory, sep, suffix = str(meta.get('progressToken', '')).rpartition(':')
+    if not sep or not suffix.isascii() or not suffix.isdecimal() or len(suffix) > 9:
+        raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_progress')
+    if not db.execute('SELECT 1 FROM trajectory_meta WHERE cascade_id=? AND trajectory_id=?',
+                      (session, trajectory)).fetchone():
+        raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_trajectory')
+    return int(suffix)
+
+
+@dataclass(frozen=True)
+class _LocalPlan:
+    """同一原生读快照下，外部调用已确认作废的原始位置与其余执行状态。"""
+
+    invalid: frozenset[int] = frozenset()
+    rejected: bool = False
+    validating: bool = False
+    all_external_invalid: bool = False
+
+
+def _plan_state(db, session, step, transcript, caller, planned):
+    # 信箱可能已经属于纠正后的另一计划。执行条目必须落在相邻用户或模型步之前。
+    following = db.execute('SELECT min(idx) FROM steps WHERE idx>? AND step_type IN (14,15)',
+                           (step,)).fetchone()[0]
+    rows = db.execute("""SELECT idx,status,step_format,CASE WHEN length(metadata)<=? THEN metadata END
+        FROM steps WHERE idx>? AND (? IS NULL OR idx<?) AND step_type=132""",
+        (FRAME_LIMIT, step, following, following)).fetchall()
+    positions = {call['id']: index for index, call in enumerate(planned)}
+    if not positions or '' in positions or len(positions) != len(planned):
+        return _LocalPlan()
+    # 转录可能先于原生校验。只等本服务器的错误包装名，同名真实业务声明仍按普通调用绑定。
+    validating = set()
+    if caller is not None and following is None and 'call_mcp_tool' not in caller.names:
+        validating = {i for i, (call, reported) in enumerate(zip(planned, transcript))
+                      if call['name'] == MCP_PREFIX + 'call_mcp_tool' and isinstance(reported, dict)
+                      and reported.get('name') == call['name'] and _same_json(reported.get('args'), call['args'])}
+    invalid, invalid_steps, seen = set(), set(), set()
+    rejected = False
+    for index, status, fmt, metadata in rows:
+        if fmt != 0 or not isinstance(metadata, bytes):
+            return _LocalPlan()
+        receipt = _native_call(_only(_fields(metadata), 4))
+        position = positions.get(receipt['id'])
+        if position is None or position in seen:
+            return _LocalPlan()
+        seen.add(position)
+        call = planned[position]
+        if status != 8:
+            validating.discard(position)
+        if is_internal_call(call) or status not in (4, 7):
+            continue
+        # ERROR 可能发生在实际执行后。只有原生 INVALID 且三方内容一致，才有未执行证明。
+        if status != 4 or not transcript or len(planned) != len(transcript):
+            rejected = True
+            continue
+        report = transcript[position]
+        if (not isinstance(report, dict) or not isinstance(report.get('args', {}), dict)
+                or call['name'] != report.get('name') or not _same_json(call['args'], report.get('args', {}))
+                or not _same_json(call, receipt)
+                or not (call['name'].startswith(MCP_PREFIX)
+                        or call['name'] == 'call_mcp_tool' and call['args'].get('ServerName') == SERVER)):
+            rejected = True
+            continue
+        invalid.add(position)
+        invalid_steps.add(index)
+    # 作废范围由原生计划决定。转录单方面把未完成的外部调用改写成内置工具时，不能跳过该槽位。
+    all_external_invalid = bool(invalid) and not rejected and all(
+        i in invalid or is_internal_call(call) and is_internal_call(transcript[i])
+        for i, call in enumerate(planned))
+    if invalid and caller is not None:
+        batch = caller.batch
+        if (any(planned[i]['id'] in caller.used_ids for i in invalid)
+                or batch and batch['step'] == step and (batch['bound'] or batch['results'] is not None)):
+            raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_binding')
+        for path in set(caller.folder.glob('call-*')) - caller.handled:
+            index = _mailbox_step(db, session, json.loads(path.read_bytes()))
+            # 纠正信箱可能早于下一步 SQLite 提交。当前及已确认作废的执行步不能再收到来信。
+            if (index in invalid_steps or all_external_invalid
+                    and index <= (following if following is not None else max(invalid_steps))):
+                raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_binding')
+    return _LocalPlan(frozenset(invalid), rejected, bool(validating), all_external_invalid)
+
+
+def _local_plan(database, session, step, transcript, caller):
     if not database.is_file() or database.resolve() != database:
-        return False
+        return _LocalPlan()
     try:
         with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
             db.execute('BEGIN')
-            row = db.execute(
-                """SELECT step_payload FROM steps
-                   WHERE idx=? AND step_type=15 AND status=3 AND step_format=0 AND length(step_payload)<=?
-                   AND EXISTS (SELECT 1 FROM trajectory_meta WHERE cascade_id=?)""",
-                (step, FRAME_LIMIT, session),
-            ).fetchone()
-            if not row:
-                return False
-            planned = [_native_call(value) for value in _fields(_only(_fields(row[0]), 20)).get(7, [])]
-            # 只核对非内置外部调用；内置工具的本地错误可由原厂继续消化，不代表外部 MCP 被拒。
-            external_ids = {call['id'] for call in planned if call['id'] and not is_internal_call(call)}
-            if not external_ids:
-                return False
-            rows = db.execute(
-                """SELECT metadata FROM steps
-                   WHERE idx>? AND step_type=132 AND status IN (4, 7) AND step_format=0 AND length(metadata)<=?""",
-                (step, FRAME_LIMIT),
-            )
-            for (metadata,) in rows:
-                try:
-                    actual = _native_call(_only(_fields(metadata), 4))
-                except (TypeError, ValueError):
-                    continue
-                if actual['id'] in external_ids:
-                    return True
+            row = db.execute("""SELECT step_payload FROM steps
+                WHERE idx=? AND step_type=15 AND status=3 AND step_format=0 AND length(step_payload)<=?
+                AND EXISTS (SELECT 1 FROM trajectory_meta WHERE cascade_id=?)""",
+                (step, FRAME_LIMIT, session)).fetchone()
+            if row:
+                planned = [_native_call(value) for value in _fields(_only(_fields(row[0]), 20)).get(7, [])]
+                return _plan_state(db, session, step, transcript, caller, planned)
+    except InputError as error:
+        if str(error) == 'agy_tui_native_tool_mismatch':
+            raise
     except (OSError, sqlite3.Error, TypeError, ValueError):
-        return False
-    return False
+        pass
+    return _LocalPlan()
+
+
+def locally_invalid_plan(home: Path, session: str, step: int, transcript: list[dict], caller) -> bool:
+    """确认整批外部调用均已在原生本地作废。@param home 原生 HOME。@param session 原会话。
+    @param step 模型步号。@param transcript 该步转录调用。@param caller 本轮信箱，核对历史时为空。
+    @return 所有外部调用均有本步内归属明确的 INVALID 执行凭据。
+    """
+    database = home / '.gemini/antigravity-cli/conversations' / (session + '.db')
+    return _local_plan(database, session, step, transcript, caller).all_external_invalid
 
 
 def internal_tools_completed(home: Path, session: str, step: int, following: int, transcript: list[dict]) -> bool:
@@ -397,7 +478,11 @@ class CallerTools:
             call = _native_call(raw)
             if not call['id'] or call['id'] in self.used_ids or is_internal_call(call):
                 return None
-            return {'id': call['id'], **_public_call(call, self.names)}
+            public = _public_call(call, self.names)
+            # 直连 MCP 的原生摘要可能尚未生成。只延后首帧，真实信箱已归属时照常交付业务参数。
+            if call['name'].startswith(MCP_PREFIX) and 'toolSummary' not in call['args']:
+                return None
+            return {'id': call['id'], **public}
         except (TypeError, ValueError):
             # 生成态尚可继续更新，等到完成档案后再判定不完整字段。
             return None
@@ -408,16 +493,18 @@ class CallerTools:
         @return 已有真实执行的完整模型调用批次或空。
         """
         if self.batch is None:
-            # 即使 stdio 尚未到达 call-*，也先核对模型计划中的工具名与参数结构，非法调用立即速失败。
-            [_planned_call(call, self.names) for call in answer['native_calls']]
             database = home / '.gemini/antigravity-cli/conversations' / (answer['session'] + '.db')
-            files = set(self.folder.glob('call-*')) - self.handled
-            if not files:
-                # 若原厂已在本地将任一计划外部调用落库为 INVALID/ERROR 且复查仍无 call-*，无需继续空等。
-                if (database.is_file() and database.resolve() == database
-                        and _external_call_rejected_locally(database, answer['session'], answer['step'])
-                        and not (set(self.folder.glob('call-*')) - self.handled)):
+            if not (set(self.folder.glob('call-*')) - self.handled):
+                # 模型转录与执行库独立落盘。重新核对读档之后才完成的原生校验。
+                calls = answer['native_calls']
+                state = _local_plan(database, answer['session'], answer['step'], calls, self)
+                if state.rejected:
                     raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_rejected_locally')
+                if state.validating or state.all_external_invalid:
+                    return None
+                for i, call in enumerate(calls):
+                    if i not in state.invalid:
+                        _planned_call(call, self.names)
                 return None
             if not database.is_file() or database.resolve() != database:
                 return None
@@ -425,9 +512,13 @@ class CallerTools:
                           'transcript': answer['native_calls'], 'plan': None, 'calls': [], 'bound': {},
                           'step_indices': {}, 'results': None}
         self._bind(diagnostic)
+        if not self.batch or not self.batch['bound']:
+            # 尚未公开和绑定时不冻结槽位。迟到的执行库可能已经把信箱归属到下一计划。
+            self.batch = None
+            return None
         # AGY 1.5.20 串行逐笔派发 MCP 调用。首个调用确认归属后立即交付整批计划副本，
         # 其余调用在 deliver() 收到前一笔回包后继续逐笔绑定，避免互等触发原厂 3 分钟超时。
-        return list(self.batch['calls']) if self.batch['bound'] else None
+        return list(self.batch['calls'])
 
     def native_turn_expired(self, home: Path, session: str | None, after_planner: int | None) -> bool:
         """只读检查原厂工具等待轮是否已提前结束或超时，防止向已失效步骤投递结果。
@@ -496,40 +587,43 @@ class CallerTools:
             if not row:
                 return
             planned = [_native_call(value) for value in _fields(_only(_fields(row[0]), 20)).get(7, [])]
-            public_plan = [_planned_call(call, self.names) for call in planned]
-            listed = [_planned_call(call, self.names) for call in batch['transcript']]
-            external = [(call, public, reported, native) for call, public, reported, native
-                        in zip(planned, public_plan, listed, batch['transcript'])
-                        if not is_internal_call(call)]
+            if batch['plan'] is None:
+                state = _plan_state(db, batch['session'], batch['step'], batch['transcript'], self, planned)
+                if state.rejected:
+                    raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_rejected_locally')
+                if state.validating or state.all_external_invalid:
+                    # 纠正批次的信箱早于转录到达，交回下一次同轮读档，以新计划归属。
+                    self.batch = None
+                    return
+                batch['invalid'] = state.invalid
+            # 只在首次公开前移除有作废凭据的槽位。其余尚未发来的串行调用仍按完整顺序交付。
+            valid = [(call, native) for i, (call, native) in enumerate(zip(planned, batch['transcript']))
+                     if i not in batch['invalid']]
+            checked = [(call, _planned_call(call, self.names), _planned_call(native, self.names), native)
+                       for call, native in valid]
+            external = [item for item in checked if not is_internal_call(item[0])]
             calls = [{'id': call['id'], **public} for call, public, _, _ in external]
             ids = {call['id'] for call in planned}
             if (not calls or len(ids) != len(planned) or '' in ids or ids & self.used_ids
-                    or len(listed) != len(public_plan)
+                    or len(planned) != len(batch['transcript'])
                     or any(reported['name'] != public['name']
                            or (not _same_json(reported, public) if is_internal_call(call)
                                else not _match_arguments(reported['args'], public['args'], either_side=True))
-                           for call, public, reported in zip(planned, public_plan, listed))
-                    or batch['plan'] is not None and not _same_json(batch['plan'], calls)):
+                           for call, public, reported, _ in checked)
+                    or batch['plan'] is not None and not _same_json(batch['plan'], planned)):
                 raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_plan')
             if batch['plan'] is None:
-                batch['plan'], batch['calls'] = calls, calls.copy()
-                # 在同一读事务内冻结已核对的模型计划，停放恢复时防止只凭步骤编号复用漂移内容。
+                batch['plan'], batch['calls'] = planned, calls
+                # 保留整个原始计划供停放恢复核对，公开索引只对应真实外部调用。
                 batch['planner_sha256'] = hashlib.sha256(row[0]).hexdigest()
             # 执行步可能被内置工具或其他原生步骤隔开，计划 ID 才能稳定定位回调。
             planned_ids = {call['id']: index for index, (call, _, _, _) in enumerate(external)}
             for path in pending:
                 params = json.loads(path.read_bytes())
-                meta = params.get('_meta', {})
-                if (meta.get('antigravity.google/conversation_id') != batch['session']
-                        or meta.get('antigravity.google/root_conversation_id') != batch['session']):
-                    raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_conversation')
-                trajectory, sep, suffix = str(meta.get('progressToken', '')).rpartition(':')
-                if not sep or not suffix.isascii() or not suffix.isdecimal() or len(suffix) > 9:
-                    raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_progress')
-                step = int(suffix)
-                if step <= batch['step'] or not db.execute(
-                        'SELECT 1 FROM trajectory_meta WHERE cascade_id=? AND trajectory_id=?',
-                        (batch['session'], trajectory)).fetchone():
+                step = _mailbox_step(db, batch['session'], params)
+                if step <= batch['step'] or db.execute(
+                        'SELECT 1 FROM steps WHERE idx>? AND idx<? AND step_type IN (14,15) LIMIT 1',
+                        (batch['step'], step)).fetchone():
                     raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_trajectory')
                 receipt = db.execute('SELECT metadata FROM steps WHERE idx=? AND step_type=132 '
                                      'AND step_format=0 AND length(metadata)<=?', (step, FRAME_LIMIT)).fetchone()

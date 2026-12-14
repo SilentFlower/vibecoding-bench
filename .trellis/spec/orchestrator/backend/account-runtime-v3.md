@@ -2784,7 +2784,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - V2 监督事件沿 `protocol=agy-account-supervisor`、`schema_version=1` 核对原账号、环境、代次、来源、后端、协议和适配修订。就绪核对环境登记摘要。配置受信账号目录后，只有带具体作业 UUID 的 `native_event`、`job_finalized` 或 `rejected` 可报告该作业的其他有效修订。诊断只按合法修订建立执行身份。缺少该证据的尝试保持未知。
 - 待切记录由后台对账强制收口。`force_switch_lease` 先取网关排他许可，新请求在网关排队，原请求最多等待 `FORCE_DRAIN_SECONDS=30`。仍有活动时向所属节点发 `kernel-interrupt`（节点重启原发送器容器），再等 `FORCE_SETTLE_SECONDS=60` 后认领并写入。网关已无活动且发送器仍持有工具等待（`kernel-apply` 回 `busy`）时，在同一排他许可内中断，取最新租约后重新提交一次。两处中断都在开始前续租，阻塞期间每 10 秒续租。`kernel-interrupt` 在节点上重启后最多等 30 秒，直到新发送器能回报活动才返回。超时或旧节点不认识该操作时按 `KernelBusy` 保留待切。管理 POST 只试一次空闲切换；按精确摘要切换（`AgyKernelSelection`）经 `select_kernel` 统一由中央持有网关排他许可并派发 `kernel-apply` 到所属节点，远端节点不直连网关，忙时释放许可返 409，节点回执失联保留许可至到期并返 503。
 - 工具回填的原监督器缺失、已关闭或报告 `previous_tool_turn_missing` 时，发送器返回 `AgyToolTurnMissing`。网关据此标记原工具轮已收口，并按持久历史恢复。
-- 启用 AGY 的构建输出 `runtime-build/agy-registration`，向账号镜像交付 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz`。两套模块与各自的 `kernel.json` 共同归档。登记摘要、归档长度和 SHA-256 由 `services/orchestrator/agy_kernel_release.py` 固定。当前归档长 351368 字节，SHA-256 为 `4592b3ed4aa9f84e2cab096eb3c49a229d426dd248091f868ac9ec665bb2ab5b`。已验签镜像与离线包的恢复流程见[系统更新 SOP](../../../../deploy/flower2api/SYSTEM-UPDATES.md)。
+- 启用 AGY 的构建输出 `runtime-build/agy-registration`，向账号镜像交付 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz`。两套模块与各自的 `kernel.json` 共同归档。登记摘要、归档长度和 SHA-256 由 `services/orchestrator/agy_kernel_release.py` 固定。当前归档长 353071 字节，SHA-256 为 `0637a333491fa93b76079cccabcff4fcdd0e50160c25fe49e11cda96cba1e0ca`。已验签镜像与离线包的恢复流程见[系统更新 SOP](../../../../deploy/flower2api/SYSTEM-UPDATES.md)。
 
 ### 4. Validation & Error Matrix
 
@@ -2925,10 +2925,10 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 原厂编辑区确认接收服务端生成的图片附件后提交当前问题。原厂可能转码图片。旧适配器仍依据其声明能力通过当前问题或只读 MCP 页导入历史。已存页摘要只能沿同一私有会话恢复。显式绑定继续核对账号、令牌、环境和代次。工具回填核对原模型批次、MCP 真实执行和原尝试。
 - 认领到本轮 `USER_INPUT` 后，流式路径只读当前私有 `conversations/<session>.db`，以 `trajectory_meta.cascade_id` 核对归属。普通轮只读本次输入之后的最新模型步，工具回填后只读原工具模型步之后的最新模型步。`step_type=15`、`status=8` 和 `step_format=0` 的正文取自 `step_payload` 的 `20.1` 字段。同一模型步按已发前缀取新增部分。完成档案确认最终正文、工具与用量，并补发剩余正文。内部读页的模型步按完成档案决定公开内容。
 - 只包含 CLI `manage_task`、`list_resources`、`read_resource` 的 `PLANNER_RESPONSE` 是本轮中间步骤。读取后续模型步骤前，在同一 `conversations/<session>.db` 的只读快照通过 `trajectory_meta.cascade_id` 核对会话。原计划 `step_type=15` 的 `status=3`。执行 `step_type=132` 采用原厂实测的 `status=3`（成功）、`4`（参数校验失败）、`7`（工具执行报错）。两类步骤均为 `step_format=0`。计划的 `step_payload` 与执行的 `metadata` 核对调用 ID、名称和参数，调用集合与完成转录一致后，继续读取同一用户轮并累计已核对的模型用量。客户端 MCP 工具沿原开始与回填协议交付。
-- 客户端 MCP 批次通过 `CallerTools._bind` 逐项核对原会话、根会话、轨迹、步骤顺序、原调用 ID、本轮声明名称及一对一绑定。参数比较合并有序对象、已知传输修饰和安全整值浮点的等价表示。原厂四处记录逐对核对，每层对象的一侧须包含另一侧的键，且共有值递归一致。单侧补齐默认字段或外层 `toolSummary` 差异记录固定的 `native_tool_arguments_aligned` 诊断。由于 AGY 1.5.20 按序串行派发 MCP 调用，`CallerTools.observe` 在首个调用完成绑定后即交付整批计划副本（已绑定项使用 MCP 经 `caller_arguments` 还原的业务实参，未派发项沿计划参数），后续串行到达的调用在 `CallerTools.deliver` 回填前一笔结果后逐笔绑定并校验，避免互等触发原厂 3 分钟超时。业务参数中的同名 `toolSummary` 保留。归属冲突、键集合互不包含或共有值冲突按原生运行时故障收口。
-- 混合计划按原顺序核对完整转录，公开交付其中的调用方 MCP。绑定使用同会话、轨迹及计划之后的执行步，从原调用 ID 定位唯一计划项。继续核对名称、参数与一对一回调。内置调用可在 MCP 回包后完成，由下一模型步前的只读快照确认。
+- 客户端 MCP 批次通过 `CallerTools._bind` 逐项核对原会话、根会话、轨迹、步骤顺序、原调用 ID、本轮声明名称及一对一绑定。参数比较合并有序对象、已知传输修饰和安全整值浮点的等价表示。原厂四处记录逐对核对，每层对象的一侧须包含另一侧的键，且共有值递归一致。单侧补齐默认字段或外层 `toolSummary` 差异记录固定的 `native_tool_arguments_aligned` 诊断。由于 AGY 1.5.20 按序串行派发 MCP 调用，`CallerTools.observe` 在首个调用完成绑定后即交付本批有效外部调用副本（已绑定项使用 MCP 经 `caller_arguments` 还原的业务实参，未派发项沿计划参数），后续串行到达的调用在 `CallerTools.deliver` 回填前一笔结果后逐笔绑定并校验，避免互等触发原厂 3 分钟超时。业务参数中的同名 `toolSummary` 保留。归属冲突、键集合互不包含或共有值冲突按原生运行时故障收口。
+- 混合计划按原顺序核对完整转录。只在公开前移除经原生档案确认作废的外部调用。其余外部调用保持原次序，停放使用完整原始计划的 `planner_sha256`。绑定使用同会话、轨迹及计划之后的执行步，从原调用 ID 定位唯一计划项。继续核对名称、参数与一对一回调。内置调用可在 MCP 回包后完成，由下一模型步前的只读快照确认。
 - 纯文本检查点续轮使用同一套内置工具执行核验。公开历史匹配原用户输入及按步拼接的可见正文。已核对的中间进度和后续正文使用各自的原生步续发。终态模型步没有新正文和新调用时，已核对的非空进度仍是本轮可见答复。转录先于数据库落盘或数据库暂时锁忙时，在独立的 500 毫秒窗口内重新读取快照。已经读到的调用身份或参数失配直接拒绝。调用方工具绑定使用 100 毫秒。
-- 流式 Messages 可从同一步的 `step_payload` 字段 `20.7` 读取首个工具。候选核对原模型 ID、本轮调用方声明和完整 JSON 参数，并确认此前正文已交付。每步最多发送一次 `tool_start`，事件携带原 ID 和公开名称。内部读页、显式停止词或生成态字段尚不完整时等待完成档案。完整档案与真实 MCP 绑定后复核步骤、首工具及参数，失配结束原轮。
+- 流式 Messages 可从同一步的 `step_payload` 字段 `20.7` 读取首个工具。候选核对原模型 ID、本轮调用方声明和完整 JSON 参数，并确认此前正文已交付。每步最多发送一次 `tool_start`，事件携带原 ID 和公开名称。内部读页、显式停止词或生成态字段尚不完整时等待完成档案。直连 MCP 缺顶层 `toolSummary` 时也暂缓首帧。信箱完成绑定后照常交付业务参数。完整档案与真实 MCP 绑定后复核步骤、首工具及参数，失配结束原轮。
 
 - 当前用户可提交文字与合法内嵌图像，或仅提交图片。PNG、JPEG（含 image/jpg）、GIF、WebP、BMP、TIFF 经已有媒体校验后作为正常终端附件交付。原厂可能转码。纯图输入的适配说明为“本轮用户仅提交图片附件。”。首次导入的旧图排在当前图片之前。后续轮仅附本轮新图，挂起工具结果沿原轮配对。无效字节和不支持的 MIME 在模型提交前按原始 Part 索引记录标准字段。
 - 用户轮正文按原厂 1.5.20 编辑区的断网实测规则整理后粘贴，函数为 `interactive.native_text`：`\r\n` 与单独 `\r` 视为换行；CSI、OSC 与字符集转义序列整段去除，其余 ESC 只去掉自身；制表符展开为四个空格；类别 `Cc`（换行除外）、`Cf`、`Co`、`Cs` 及 U+FFFD 丢弃；未分配码位与全部 66 个非字符按原厂的 Unicode 17.0 判定后丢弃，数据为 `unicode17.RANGES`（Unicode 17.0.0 `DerivedGeneralCategory.txt` 的 `gc=Cn`，735 段、814730 个码位）；最后去掉首尾空白。组合符、变体选择符、不换行空格、全角空格、行段分隔符和行内尾随空格保留。固定原厂由 Go 1.28 构建，实测保留 15.1 至 17.0 新增的字符（如 U+1FAE9、U+1FABE），丢弃 18.0 新增、各平面未分配码位、非字符和私用字符。账号镜像 Python 的 Unicode 表为 15.0，会把这些新增字符判为 `Cn`，因此 `Cn` 不按 Python 表整类删除；四个 `C` 子类在两版中完全一致。粘贴内容因此不含可提前结束粘贴或触发按键的字节，本轮认领、原生档案和下一轮历史核对使用同一正文。历史用户轮按同一规则整理后核对，模型轮是原生输出，保持原文。冷导入资料在粘贴前整体整理，容量按整理后的正文计算，含控制字符的旧资料不再因此强制读页。
@@ -3445,7 +3445,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 
 - **统一 `agy-1.5.20` 认证与单容器 `/usage` 额度**：镜像具备 `vibebench.agy-runtime-1520-candidates` 标签时，`authorization`/`refresh`/`import`/`verification`/`quota` 统一使用镜像内置 `/usr/local/bin/agy-1.5.20`（校验 `CANDIDATE_SHA256`；老镜像回退 1.5.9）。额度探测改用单容器 `agy-1.5.20 -p /usage`，避免后台 Language Server 回环 RPC + SIGKILL；缺失 1.5.20 标签或模型目录时自动回退完整 `verify`（本地 RPC 超时 20s，瞬时空响应/失败同 LS 内重试 1 次）。
 - **持久非敏感设备骨架与字段归一化**：为每个 AGY 账号维护 `profiles/account-{id}/state` 非敏感设备骨架（仅白名单文件 `installation_id`、`jetski_state.pbtxt`、`onboarding` 等，严禁落盘凭据/日志并防符号链接逃逸）并复用账号环境冻结的 `fingerprint.hostname`，全链路透传 `account_id`。`agy_runtime/models.py` 将 `GetAvailableModels` 缺失 `remaining_fraction` 但具合法 `resetTime` 的 proto3 零值还原为 `0.0`（共享桶 oneof 缺失仍保持 `None`），并将 `<= 1970-01-01T00:00:00Z` 零值哨兵重置时间归一化为 `None`。`AgyAuthManager.quota()` 仅放行 `https://accounts.google.com/` 精确白名单验证链接（禁 fragment/控制字符/超长/假后缀），将 `Google Eligibility check failed` 映射为受控错误码 `eligibility_check_failed`。
-- **V2 监督器握手、150s 主动停放与本地拒调速失败**：`supervisor_ready` 握手声明 `tui_credential_relay = owner.relay is not None`，且 `native_tui_credential_relay` 与 `original.relay_enabled` 同口径。工具热等待达 `MCP_HOT_WAIT_SECONDS = 150`（为原厂 180s MCP 超时预留 30s 裕量）且未超 1h 停放上限时主动触发 `ParkToolTurn`；`tui_caller_tools.py`/`interactive.py` 投递前执行 `native_turn_expired()` 二次校验防盲写 `reply-*`。`CallerTools.observe()` 无 `call-*` 时核对 planned 声明与只读 DB `step_type=132 AND status IN (4,7)` 本地拒调，立即抛出 `native_tool_rejected_locally`。普通非建议轮次遇空 `PLANNER_RESPONSE` 暂存 `pending_empty_step` 并在 `EMPTY_OUTPUT_RETRY_GRACE_SECONDS = 2.0` 内宽限重试；内置工具参数对齐按 `INTERNAL_TOOL_DB_TIMEOUT = 1.5` 并剥离 `toolSummary` 后宽松比对。
+- **V2 监督器握手、150s 主动停放与本地拒调恢复**：`supervisor_ready` 握手声明 `tui_credential_relay = owner.relay is not None`，且 `native_tui_credential_relay` 与 `original.relay_enabled` 同口径。工具热等待达 `MCP_HOT_WAIT_SECONDS = 150`（为原厂 180s MCP 超时预留 30s 裕量）且未超 1h 停放上限时主动触发 `ParkToolTurn`；`tui_caller_tools.py`/`interactive.py` 投递前执行 `native_turn_expired()` 二次校验防盲写 `reply-*`。`CallerTools.observe()` 与 `_ToolProgress.consume()` 按下表核对本地拒调。普通非建议轮次遇空 `PLANNER_RESPONSE` 暂存 `pending_empty_step` 并在 `EMPTY_OUTPUT_RETRY_GRACE_SECONDS = 2.0` 内宽限重试；内置工具参数对齐按 `INTERNAL_TOOL_DB_TIMEOUT = 1.5` 并剥离 `toolSummary` 后宽松比对。
 - **AstrBot 追问**　对已完成的 Gemini 原生轮，`_astrbot_history_key(contents, last)` 只允许用户轮末尾独立的 4.30.4 固定追问分片匹配 `ASTRBOT_STEER_SHA`。原始 `history_key` 与归档内容保持完整。仅将省略该分片的等价整段摘要写入 `astrbot_history_key` 和分叉索引。普通系统提醒、图片及调用历史仍须一致。
 - **受管安装**　`clear_work_copies(..., upgrade=True)` 只在角色停机后按 `session.json.restart` 交接对话库与 WAL，并在空闲期间经历连续升级时保留前次已安全交接的 `upgrade.db`；只要目标仍保持同二进制（`source_sha256` 一致）的 V2 TUI 后端，换 V2 Python 内核修订同样保留。远端在安装门禁内通过 `fence_for_install` 执行，二次摘除仅保留已交接副本；普通停机、账号迁移、退役与回退沿原清理路径。新代无已有状态时通过 `_find_upgrade_checkpoint` 在最近数代与同二进制相邻修订目录中定位并核对模型、`source_sha256`、工具、提示、历史和防重回执。
 - **停放与退出互斥**　`follow` 在 `self.condition` 锁内裁决。已登记的 `original.following` 取得热接续权。自动停放先置 `original.park_requested = True`，其余非续轮异常退出（如进程提前退出或取消）出锁前先置 `original.closing = True`，再移出锁关闭进程。仅在检查点写入成功后签发 `history_closed`；`finally` 若仍存在未消费的 `abandoned` 跟随轮，必须发 `rejected(before_send=True)` 而非裸 `job_finalized`。
@@ -3463,7 +3463,10 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 | 验证链接非 `https://accounts.google.com/` 或含控制字符/子域仿冒 | 丢弃链接，仅保留受控中文错误文案 |
 | 关闭期间收到 `finish_tools` 或 `_attach` | 前者以 `tool_completion_pending` 通知网关等候，后者在登记前拒绝并返回 `agy_tui_tool_parking` |
 | MCP 热等待达 150s 且未超停放上限 | 主动 `ParkToolTurn` + 认证 `history_closed`，交由网关原子转停放 |
-| DB 出现 `step_type=132 status IN (4,7)` 且无 `call-*` | 立即抛出 `native_tool_rejected_locally` 快速失败 |
+| 原计划、转录及执行记录相符，同一会话内下一用户或模型步前的 `132/4` 确认外部调用作废 | 仅在公开前排除该项。工具已有绑定、使用记录、回填或对应信箱时禁止据此重投 |
+| 全部外部项均作废，原厂继续当前用户轮 | 累计同轮中间正文和实际用量。内置项仍核对执行回执。实时读取与历史复核共用同一判定 |
+| 本地错误前缀 `mcp_flowercaller_call_mcp_tool` 的校验尚在写入，或新信箱先于纠正计划到达 | 在原期限内读取后续状态。无绑定时释放暂存批次。同名真实业务工具仍按声明绑定 |
+| 外部 `132/7`、已公开的工具被作废或归属不符 | 保留原错误，避免重复公开、投递或虚报成功 |
 | 旧库末步推进、同一模型步骤内容漂移、受管快照缺失 | 放弃副本，沿用原有完整历史恢复 |
 | CLI 未确认采用恢复的 UUID | 在写入前以 `agy_tui_history_unverified` 拒绝 |
 | 快照身份与可写会话、原工具尝试、跟随轮、已核验历史或分叉混用，或缺 Messages 历史标志 | `agy_tui_session_invalid` |
@@ -3482,6 +3485,8 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 
 - `services/orchestrator/test_agy_auth.py`：覆盖 1.5.20 统一认证、`/usage` 单容器、设备骨架持久化与防符号链接逃逸、proto3 零值与 1970 哨兵、Google 资格链接白名单（含 `evil.test`/控制字符/超长负例）。
 - `deploy/flower2api/test_agy_artifact.py`：覆盖 `supervisor_ready` `tui_credential_relay`、150s 主动停放、`native_turn_expired()`、`observe()` 本地拒调、空输出宽限重试、只读键隔离、并发占用、末步漂移与单工位回收及 `test_gemini_history_fork_reuses_forked_workspace_on_followup`。
+- `verify_agy_native_loopback.py --terminal-text` 使用真实 CLI 与本地 TLS 回复。错前缀调用由原厂本地作废。核对 JSON 和 SSE 的原调用 ID、名称、原生会话与轨迹、唯一结束帧、两步累计用量和同会话下一问。
+- `test_tui_invalid_tool_steps_keep_receipt_order_and_history` 覆盖同 ID 纠正、真实业务同名字段、声明与执行异步、仅部分工具作废、未到信箱的串行调用、旧回填单次投递、累计用量及下一问。
 - `test_tool_handoff_during_auto_park` 用可控时钟和关闭屏障覆盖 149.9、150、150.1 秒，校验临界点前后只有热接续或检查点恢复之一交付原结果。
 - `agy-candidates/tui-1.5.20/services/orchestrator/test_tui_checkpoint_resume.py` 验证分叉追问、跨代就绪与停放恢复、重复或过期结果、同编号计划漂移、链接隔离和普通停机清理。
 - `agy-candidates/tui-1.5.20/services/orchestrator/test_tui_supervisor_reap_race.py` 与 `test_tui_supervisor_prompt_pin.py`：覆盖 `_reap` 换代竞态无锁关闭，以及裸 `empty` → 次轮取消 → 第三轮续接成功 → 真变更仍 409 全链路。

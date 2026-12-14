@@ -291,6 +291,12 @@ class Upstream(BaseHTTPRequestHandler):
             if not results and 'AGY_RELIABILITY_NUMERIC_ID' in encoded:
                 frames=[{'candidates':[{'index':0,'content':{'role':'model','parts':[
                     {'functionCall':{'name':'synthetic_tool','id':17,'args':{'x':1}}}]}}]}]
+            if not results and 'AGY_LOCAL_INVALID_WRAPPER' in tui_current_input(body.get('request', {})):
+                # 原生包装工具被错误地加上 MCP 前缀。原厂会把本地拒调结果带回同一个用户轮。
+                wrong = {'name': 'mcp_flowercaller_call_mcp_tool', 'id': 'call_' + 'e019' * 8,
+                         'args': {'ServerName': 'flowercaller', 'ToolName': 'Read',
+                                  'Arguments': {'file_path': 'fixture'}, 'toolSummary': '合成调用'}}
+                frames[0]['candidates'][0]['content']['parts'] = [{'functionCall': wrong}]
             if repeated:frames*=64
             if capacity:
                 error={'error':{'code':429,'status':'RESOURCE_EXHAUSTED','message':'private synthetic detail'}}
@@ -465,7 +471,9 @@ class Binding(BaseHTTPRequestHandler):
         """通过产品写入器核对独立入口旁路，不触发模型。@return 无。"""
         from agy_runtime.capture import save_ingress
         require(self.headers.get('authorization')=='Bearer '+SECRET,'入口旁路鉴权错误')
-        if self.path.partition('?')[0] in ('/internal/v3/agy-environments/1', '/internal/v3/agy-environments/2'):
+        # 隔离编排器仅提供本地测试绑定。后台账号核验与环境更新沿未安装的旁路返回。
+        if self.path.partition('?')[0] in ('/internal/v3/agy-environments/1', '/internal/v3/agy-environments/2',
+                                          '/internal/v3/agy-auth/verify'):
             self.send_response(404)
             self.send_header('Content-Length', '0')
             self.end_headers()
@@ -2911,6 +2919,55 @@ def tui_main_generations():
     return [call for call in Upstream.calls if tui_current_input(call['body']['request'])]
 
 
+def verify_tui_invalid_plan(request, wait_idle):
+    """用真实 CLI 验证本地作废、同轮纠正和同会话下一问。
+    @param request 真实网关入口。@param wait_idle 等待原生收口。@return 实测的纠正轮数。
+    """
+    tool = {'name': 'Read', 'input_schema': {'type': 'object', 'properties': {'file_path': {'type': 'string'}}}}
+    for stream in (False, True):
+        session = str(uuid.uuid4())
+        messages = [{'role': 'user', 'content': 'AGY_LOCAL_INVALID_WRAPPER 只读检查'}]
+        body = {'model': MODEL, 'max_tokens': 256, 'tools': [tool], 'messages': messages}
+        before = len(tui_main_generations())
+        status, raw = request('/v1/messages', {**body, 'stream': stream}, session_id=session)
+        wait_idle()
+        calls = tui_main_generations()[before:]
+        require(status == 200 and len(calls) == 2, '原厂未能在原轮完成一次纠正')
+        results = [part['functionResponse'] for row in calls[-1]['body']['request']['contents']
+                   for part in row['parts'] if 'functionResponse' in part]
+        require(len(results) == 1 and results[0]['id'] == 'call_' + 'e019' * 8
+                and results[0]['name'] == 'mcp_flowercaller_call_mcp_tool'
+                and results[0]['response'].get('error'), '缺少原调用的本地拒调凭据')
+        if stream:
+            frames = sse_frames(raw)
+            require(sum(frame.get('type') == 'message_stop' for frame in frames) == 1
+                    and all(frame.get('type') != 'error' and frame.get('content_block', {}).get('type') != 'tool_use'
+                            for frame in frames), '作废调用已公开或纠正轮未正常结束')
+            text = ''.join(frame.get('delta', {}).get('text', '') for frame in frames)
+            terminal = next(frame for frame in frames if frame.get('delta', {}).get('stop_reason'))
+            require(terminal['delta']['stop_reason'] == 'end_turn', '纠正轮的流式停止原因有误')
+            usage = terminal['usage']
+        else:
+            value = json.loads(raw)
+            require(value['stop_reason'] == 'end_turn' and all(item['type'] != 'tool_use' for item in value['content']),
+                    '作废调用已公开或纠正轮未正常结束')
+            text = ''.join(item.get('text', '') for item in value['content'])
+            usage = value['usage']
+        require(text == '本地TLS回复' and (usage['input_tokens'], usage['cache_read_input_tokens'],
+                usage['output_tokens']) == (2, 4, 10), '纠正后正文或两个原生模型步的累计用量有误')
+        messages.extend([{'role': 'assistant', 'content': text}, {'role': 'user', 'content': '继续检查'}])
+        status, raw = request('/v1/messages', body, session_id=session)
+        wait_idle()
+        turns = tui_main_generations()[before:]
+        require(status == 200 and len(turns) == 3
+                and json.loads(raw)['stop_reason'] == 'end_turn', '原轮纠正后的下一问未完成或重复生成')
+        # 仅有相同的公开会话号也可能发生分叉。沿实际原生轨迹核对拒调、纠正和下一问。
+        labels = [turn['body']['request']['labels'] for turn in turns]
+        require(all(labels[0][key] and len({row[key] for row in labels}) == 1
+                    for key in ('cascade_id', 'trajectory_id')), '原轮纠正或下一问切换了原生轨迹')
+    return {'invalid_plan_recovery': {'turns': 2, 'continued': True}}
+
+
 def verify_tui_media_followup(request, wait_idle, database):
     """验证系统提醒变化时，带图追问在原窗口恢复且可重读。
     @param request 真实网关入口。@param wait_idle 等待原生收口。@param database 隔离账号库。
@@ -3753,6 +3810,7 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
             return result
         if terminal_text:
             result = verify_terminal_text(request, wait_idle)
+            result.update(verify_tui_invalid_plan(request, wait_idle))
             result.update(verify_tui_media_followup(request, wait_idle, database))
             database.close()
             return result

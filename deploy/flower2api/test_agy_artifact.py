@@ -664,7 +664,7 @@ with TemporaryDirectory() as tmp:
         assert done['text'] == '原档交付' and actor.cursor == 8
 
         native = ('mcp_' + tui.SERVER + '_read').encode()
-        raw_args = b'{"slot":0}'
+        raw_args = b'{"slot":0,"toolSummary":"read"}'
         raw_call = b'\x0a\x09source-id\x12' + bytes([len(native)]) + native + b'\x1a' + bytes([len(raw_args)]) + raw_args
         project.reset_mock()
         project_tool = Mock()
@@ -5440,8 +5440,12 @@ with TemporaryDirectory() as tmp:
         caller.close()
 
     # 2. Conversation._deliver 进入循环前发现已超时：不写 reply-*、不调 on_delivered，抛 native_tool_wait_expired。
-    home2, database2, session2, caller2, _ = setup_bound_caller(Path(tmp) / 'case2', step_status=7)
+    home2, database2, session2, caller2, _ = setup_bound_caller(Path(tmp) / 'case2')
     try:
+        # 先取得真实绑定，再让执行步在结果返回以前进入 ERROR。
+        with closing(sqlite3.connect(database2)) as db:
+            db.execute('UPDATE steps SET status=7 WHERE idx=2')
+            db.commit()
         actor = interactive.Conversation.__new__(interactive.Conversation)
         actor.home, actor.resume, actor.after_planner = home2, session2, 0
         actor.page_reader, actor.planned_calls, actor.caller = None, None, caller2
@@ -5520,7 +5524,7 @@ with TemporaryDirectory() as tmp:
                        check=True)
 
     def test_tui_caller_tools_observe_fails_fast_on_invalid_or_locally_rejected_calls(self) -> None:
-        """核对 CallerTools.observe() 在无 call-* 时对未声明工具、非法参数及本地 INVALID/ERROR 拒调立即速失败。@return 无。"""
+        """核对调用声明、非法参数及本地 INVALID 和 ERROR 的分流。@return 无。"""
         candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
         orchestrator = artifact.REPO / 'services/orchestrator'
         program = r"""
@@ -5605,11 +5609,14 @@ with TemporaryDirectory() as tmp:
             db.commit()
         assert caller.observe(home, answer) is None
 
-        # 4. 正例：外部计划调用被原厂本地置为 status=4(INVALID) 或 status=7(ERROR) 且无 call-*，立刻速失败。
+        # 4. 所有外部调用已明确作废时允许原生继续。ERROR 仍按已可能送达处理。
         for rejected_status in (4, 7):
             with closing(sqlite3.connect(database)) as db:
                 db.execute('UPDATE steps SET status=? WHERE idx=2', (rejected_status,))
                 db.commit()
+            if rejected_status == 4:
+                assert caller.observe(home, answer) is None and caller.batch is None
+                continue
             try:
                 caller.observe(home, answer)
             except InputError as error:
@@ -5630,6 +5637,208 @@ with TemporaryDirectory() as tmp:
                 writer.rollback()
     finally:
         caller.close()
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
+                       check=True)
+
+    def test_tui_invalid_tool_steps_keep_receipt_order_and_history(self) -> None:
+        """用原生计划、执行库和信箱验证作废后纠正、混批与不可重投边界。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        orchestrator = artifact.REPO / 'services/orchestrator'
+        program = r"""
+from contextlib import closing
+from hashlib import sha256
+import json
+from pathlib import Path
+import sqlite3
+import sys
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+sys.path[:0] = sys.argv[1:]
+from agy_runtime import interactive
+from agy_runtime.contract import InputError
+from agy_runtime.tui_caller_stdio import publish
+from agy_runtime.tui_caller_tools import CallerTools, MCP_PREFIX
+
+def field(tag, value):
+    size = len(value)
+    length = bytearray()
+    while size >= 128:
+        length.append(size & 127 | 128)
+        size >>= 7
+    return tag + length + bytes([size]) + value
+
+def raw(call):
+    return (field(b'\x0a', call['id'].encode()) + field(b'\x12', call['name'].encode())
+            + field(b'\x1a', json.dumps(call['args']).encode()))
+
+def plan(step, calls, text=''):
+    payload = field(b'\xa2\x01', b''.join(field(b'\x3a', raw(c)) for c in calls))
+    db.execute('INSERT INTO steps VALUES (?,15,0,3,NULL,?)', (step, payload))
+    native = [dict(name=c['name'], args=c['args']) for c in calls]
+    log(dict(step_index=step, type='PLANNER_RESPONSE', source='MODEL', status='DONE', model='m',
+             content=text, tool_calls=native, input_tokens=1, cache_read_tokens=2, output_tokens=5))
+    return {'session': session, 'step': step, 'native_calls': native}, sha256(payload).hexdigest()
+
+def execute(step, call, status):
+    db.execute('INSERT OR REPLACE INTO steps VALUES (?,132,0,?,?,NULL)', (step, status, field(b'\x22', raw(call))))
+    db.commit()
+
+def mailbox(step, args):
+    publish(caller.folder / f'call-{step}', {'name': 'Read', 'arguments': args, '_meta': {
+        'antigravity.google/conversation_id': session, 'antigravity.google/root_conversation_id': session,
+        'progressToken': f'{trajectory}:{step}'}})
+
+def log(row):
+    with transcript.open('a') as stream:
+        print(json.dumps(row), file=stream)
+
+def commit(calls, steps):
+    caller.accept([dict(name=c['name'], id=c['id'], response={'result': '唯一结果'}) for c in calls])
+    assert caller.deliver() is False
+    for step in steps:
+        assert (caller.folder / f'reply-{step}').is_file()
+        publish(caller.folder / f'sent-{step}', True)
+    assert caller.deliver() and caller.batch is None
+
+def reject(action, message):
+    try:
+        action()
+    except InputError as error:
+        assert str(error) == message, str(error)
+    else:
+        raise AssertionError(message)
+
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    home = root / 'home'
+    session, trajectory = str(uuid4()), str(uuid4())
+    transcript = home / interactive.TRANSCRIPT / session / '.system_generated/logs/transcript_full.jsonl'
+    transcript.parent.mkdir(parents=True)
+    database = home / interactive.TRANSCRIPT.parent / 'conversations' / (session + '.db')
+    database.parent.mkdir()
+    caller = CallerTools(root, [{'name':'Read','description':'合成读取','inputSchema':{'type':'object'}}])
+    full = MCP_PREFIX + 'Read'
+    old = dict(id='old', name=full, args={'file_path':'/old'})
+    wrong = dict(id='wrong', name=MCP_PREFIX+'call_mcp_tool', args={'ServerName':'flowercaller','ToolName':'Read'})
+    bad = dict(id='corrected', name=full, args={'file_path':'/new'})
+    good = dict(bad, args={**bad['args'], 'toolSummary':'原生摘要'})
+    builtin = dict(id='internal', name='list_resources', args={'ServerName':'flowercaller'})
+    log(dict(step_index=0, type='USER_INPUT', source='USER_EXPLICIT', status='DONE',
+             content='<USER_REQUEST>\n合成问题\n</USER_REQUEST>\n'))
+    with closing(sqlite3.connect(database)) as db:
+        db.executescript('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_format INTEGER, '
+                         'status INTEGER, metadata BLOB, step_payload BLOB); '
+                         'CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT);')
+        db.execute('INSERT INTO trajectory_meta VALUES (?, ?)', (session, trajectory))
+        initial, _ = plan(1, [old])
+        execute(2, old, 8)
+        mailbox(2, old['args'])
+        # 缺原生摘要时不提前展示。合法信箱确认后仍交付，旧工具只回复一次。
+        assert caller.live_call(raw(old)) is None
+        assert caller.live_call(raw(dict(old, args={'Arguments':{'toolSummary':'业务参数'}}))) is None
+        shown = caller.observe(home, initial)
+        assert shown == [dict(id='old', name='Read', args=old['args'])]
+        commit(shown, [2])
+        execute(2, old, 3)
+        stale, _ = plan(3, [bad], '中间')
+        execute(4, bad, 8)
+        def answer(**opts):
+            return interactive._answer(home, session, -1, '合成问题', 'm', after_planner=1, caller=caller, **opts)[1]
+        assert answer()['step'] == 3
+        # 纠正信箱先于 4 的终态、5 的计划、6 的执行步和纠正转录抵达。相同 ID 归属到新步骤。
+        mailbox(6, good['args'])
+        assert caller.observe(home, stale) is None and caller.batch is None
+        execute(4, bad, 4)
+        assert caller.observe(home, stale) is None and answer() is None
+        reject(lambda: answer(published_tool_step=3), 'agy_tui_stream_mismatch')
+        corrected, _ = plan(5, [good], '纠正')
+        execute(6, good, 8)
+        assert caller.observe(home, stale) is None and caller.batch is None
+        response = answer()
+        assert response['step'] == 5 and response['text'] == '中间纠正'
+        assert response['usage'] == {'promptTokenCount':6,'cachedContentTokenCount':4} and response['output_tokens']==10
+        shown = caller.observe(home, response)
+        assert shown == [dict(id='corrected', name='Read', args=bad['args'])]
+        commit(shown, [6])
+        assert {p.name for p in caller.folder.glob('reply-*')} == {'reply-2','reply-6'}
+        execute(6, good, 3)
+        # 仅在新一轮内核对内置回执及作废调用，之前已完成的工具不再计费。
+        transcript.write_text('')
+        log(dict(step_index=7, type='USER_INPUT', source='USER_EXPLICIT', status='DONE',
+                 content='<USER_REQUEST>\n下一问\n</USER_REQUEST>\n'))
+        mixed, _ = plan(8, [builtin, wrong], '提示')
+        execute(9, builtin, 7)
+        # 原生校验尚未给出外部槽位的结论，不能提前把这一步当成声明失败。
+        assert caller.observe(home, mixed) is None
+        execute(10, wrong, 4)
+        plan(11, [], '回答')
+        db.commit()
+        final = interactive._answer(home, session, 6, '下一问', 'm', caller=caller)[1]
+        assert final['text']=='提示回答' and final['output_tokens']==10 and final['usage']['promptTokenCount']==6
+        checkpoint = dict(phase='ready',session=session,step=11,model='m')
+        interactive.verify_history(root, checkpoint, ['下一问','提示回答'])
+        for status in (7, 3, 8):
+            execute(10, wrong, status)
+            reject(lambda: interactive._answer(home,session,6,'下一问','m'), 'agy_tui_unverified_answer')
+        execute(10, dict(wrong, id='drift'), 4)
+        reject(lambda: interactive._answer(home,session,6,'下一问','m'), 'agy_tui_unverified_answer')
+        execute(10, wrong, 4)
+        execute(9, dict(builtin, args={'ServerName':'other'}), 7)
+        reject(lambda: interactive._answer(home,session,6,'下一问','m'), 'agy_tui_unverified_answer')
+        # 不论作废项位置，保留全部有效调用，下一笔串行工具尚未进入信箱也不能丢弃。
+        for step, position in ((12,0),(16,1)):
+            valid = dict(good,id=f'valid-{step}')
+            calls = [valid]
+            calls.insert(position,dict(wrong,id=f'invalid-{step}'))
+            original, digest = plan(step,calls)
+            for i,c in enumerate(calls):
+                execute(step+1+i,c,8)
+            accepted_step = step+2-position
+            mailbox(accepted_step,valid['args'])
+            assert caller.observe(home, original) is None and caller.batch is None
+            execute(step+1+position,calls[position],4)
+            shown = caller.observe(home, original)
+            assert [c['id'] for c in shown]==[valid['id']] and caller.batch['planner_sha256']==digest
+            assert caller.batch['step_indices']=={0:accepted_step}
+            commit(shown,[accepted_step])
+        first,last = dict(good,id='first'),dict(good,id='last')
+        group,_ = plan(20,[first,wrong,last])
+        execute(21,first,8)
+        execute(22,wrong,4)
+        mailbox(21,first['args'])
+        shown = caller.observe(home,group)
+        assert [c['id'] for c in shown]==['first','last']
+        caller.accept([dict(name=c['name'],id=c['id'],response={'result':c['id']}) for c in shown])
+        assert caller.deliver() is False and (caller.folder/'reply-21').exists()
+        publish(caller.folder/'sent-21',True)
+        execute(23,last,8)
+        mailbox(23,last['args'])
+        assert caller.deliver() is False and (caller.folder/'reply-23').exists()
+        publish(caller.folder/'sent-23',True)
+        assert caller.deliver() and not (caller.folder/'reply-22').exists()
+        # 外部工具本身就以 call_mcp_tool 为业务名时，原生前缀和真实信箱仍应生效。
+        caller.close()
+        caller = CallerTools(root, [{'name':'call_mcp_tool','description':'同名业务工具','inputSchema':{'type':'object'}}])
+        alias = dict(wrong,id='business')
+        same_name,_ = plan(24,[alias])
+        execute(25,alias,8)
+        publish(caller.folder / 'call-25', {'name':'call_mcp_tool','arguments':alias['args'],'_meta':{
+            'antigravity.google/conversation_id':session,'antigravity.google/root_conversation_id':session,
+            'progressToken':trajectory+':25'}})
+        shown = caller.observe(home,same_name)
+        assert shown == [dict(id='business',name='call_mcp_tool',args=alias['args'])]
+        commit(shown,[25])
+        # 转录错把第二项记成内置工具。原计划中第二项仍在执行，不能判为整批作废。
+        pending, _ = plan(27, [wrong, good])
+        execute(28, wrong, 4)
+        execute(29, good, 8)
+        shifted = [pending['native_calls'][0], dict(name='manage_task', args={})]
+        for mailbox_owner in (None, caller):
+            assert not interactive.locally_invalid_plan(home, session, 27, shifted, mailbox_owner)
+            assert not interactive._ToolProgress().consume(home, session, 27, shifted, '', mailbox_owner)
+    caller.close()
 """
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
                        check=True)
