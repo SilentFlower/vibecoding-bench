@@ -9,6 +9,7 @@ pub mod agy_progress_prompt_schema;
 pub mod agy_safety_schema;
 mod agy_subagent_prompt_schema;
 pub mod agy_system_reminder_schema;
+mod agy_tool_input_schema;
 pub mod agy_tool_receipts_schema;
 pub mod cache;
 pub(crate) mod claude_legacy_retirement;

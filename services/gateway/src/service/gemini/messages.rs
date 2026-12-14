@@ -266,7 +266,9 @@ pub(super) fn convert_request(request: &Value) -> Result<ConvertedRequest, AppEr
     }
     // 当轮系统补充文本会追加到用户消息尾部。先用已校验的客户端消息识别摘要。
     let summary = agent_summary(&contents);
-    let user_followup = super::has_followup_after_results(&contents, &[]);
+    // 非工具会话可以由独立提醒唤醒。工具回填后的提醒属于原轮元数据，不能据此再次生成。
+    let user_followup = super::has_followup_after_results(&contents, &[])
+        || !turn_has_tool_result && super::has_user_suffix(&contents, &[], is_system_reminder_part);
     append_turn_context(&mut contents, &mut turn_context, &mut system_context);
 
     if contents.is_empty() {
@@ -373,16 +375,65 @@ pub(super) fn message_id() -> String {
     format!("msg_{}", Uuid::new_v4().simple())
 }
 
-fn is_system_reminder_part(part: &Value) -> bool {
+/// 识别独立的 Claude 系统提醒块。@param part 投影分片。@return 仅含系统提醒时为真。
+pub(super) fn is_system_reminder_part(part: &Value) -> bool {
     part.as_object().is_some_and(|obj| obj.len() == 1)
         && part["text"].as_str().is_some_and(|text| {
-            let text = text.trim();
-            text.starts_with("<system-reminder>") && text.ends_with("</system-reminder>")
+            // 两个提醒之间可能夹着真正的追问。只有整块均由独立提醒构成时才按元数据处理。
+            let mut rest = text.trim();
+            while let Some(body) = rest.strip_prefix("<system-reminder>") {
+                let Some((_, after)) = body.split_once("</system-reminder>") else {
+                    return false;
+                };
+                rest = after.trim_start();
+                if rest.is_empty() {
+                    return true;
+                }
+            }
+            false
         })
 }
 
 fn has_function_response(parts: &[Value]) -> bool {
     parts.iter().any(|part| part.get("functionResponse").is_some())
+}
+
+/// 提取系统文本中的有效指令。只在工具追问重读时忽略尾部单独成行的提醒及令牌计数。
+/// @param part 已投影的系统角色分片。@return 原指令，整段均为动态信息时为空。
+pub(super) fn followup_system_text(part: &Value) -> Option<&str> {
+    let mut text = part["text"].as_str()?;
+    loop {
+        let end = text.trim_end();
+        let prefix = if let Some(note) = end.strip_suffix("</system-reminder>") {
+            note.rsplit_once("<system-reminder>")
+                .map(|(before, _)| before)
+        } else if let Some(total) = end.strip_suffix("</total_tokens>") {
+            total
+                .rsplit_once("<total_tokens>")
+                .and_then(|(before, value)| {
+                    let digits = value.strip_suffix(" tokens left").unwrap_or(value).trim();
+                    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+                        .then_some(before)
+                })
+        } else {
+            None
+        };
+        let Some(before) = prefix else {
+            return Some(text);
+        };
+        let before = before
+            .strip_suffix(USER_PROMPT_SUBMIT_CONTEXT_PREFIX)
+            .unwrap_or(before)
+            .trim_end_matches([' ', '\t']);
+        if before.is_empty() {
+            return None;
+        }
+        // 正文中对标签的引用仍属于指令。只移除客户端独立追加的行，保留其它空白及内容。
+        let Some(previous) = before.strip_suffix('\n') else {
+            return Some(text);
+        };
+        text = previous.strip_suffix('\r').unwrap_or(previous);
+    }
 }
 
 fn has_function_call(content: &Value) -> bool {

@@ -228,6 +228,30 @@ impl ToolReplay {
             model_observed: false,
             tool_results_delivered: false,
         });
+        self.changes.send_replace(());
+    }
+
+    /// 等待当前准备者取得实际发送权，或在准备撤销后让读者重新定位本轮。
+    /// @param until 当前读者的准备截止。@return 可以订阅当前发送时为真。
+    pub(super) async fn wait_submission(&self, until: Instant) -> Result<bool, AppError> {
+        let mut changes = self.changes.subscribe();
+        loop {
+            {
+                let state = self
+                    .frames
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if state.attempt.is_some() {
+                    return Ok(true);
+                }
+                if state.terminal.is_some() {
+                    return Ok(false);
+                }
+            }
+            if !matches!(timeout_at(until, changes.changed()).await, Ok(Ok(()))) {
+                return Err(AppError::AgyToolReplayUnavailable);
+            }
+        }
     }
 
     /// 确认原生工具结果实际送达。@param id 已发送的续答尝试 ID。@return 命中该尝试时为真。
@@ -535,6 +559,24 @@ mod tests {
         assert!(replay.is_closing(now));
         replay.finish(Err(AppError::AgyToolReplayUnavailable));
         assert!(!replay.is_closing(generation));
+    }
+
+    /// 准备期间的读者跟随首次实际发送，撤销时回到选号流程。@return 无。
+    #[tokio::test]
+    async fn replay_subscribers_distinguish_submission_from_preparation_withdrawal() {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for sent in [false, true] {
+            let replay = response(Arc::new(Semaphore::new(8192)), deadline);
+            let mut subscribed = Box::pin(replay.wait_submission(deadline));
+            assert!(poll!(&mut subscribed).is_pending());
+            if sent {
+                replay.mark_sending("actual");
+            } else {
+                replay.finish(Err(AppError::AgyToolReplayUnavailable));
+            }
+            assert_eq!(subscribed.await.unwrap(), sent);
+            assert_eq!(replay.wait_submission(deadline).await.unwrap(), sent);
+        }
     }
 
     #[tokio::test]

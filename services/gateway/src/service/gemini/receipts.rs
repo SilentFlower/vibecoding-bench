@@ -1,14 +1,23 @@
 //! AGY 工具批次回执，状态更新只接受当前请求所有者。
+use hex::{decode_to_slice, encode};
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::{AnyPool, Row, any::AnyRow};
+use sqlx::{AnyConnection, AnyPool, Row, any::AnyRow};
 
 use crate::error::AppError;
 use crate::service::runtime_transport::now_ms;
 
 use super::replay::SortedJson;
-use super::{AGY_REQUEST_SECONDS, AGY_TOOL_WAIT_LIMIT};
+use super::{AGY_REQUEST_SECONDS, AGY_TOOL_WAIT_LIMIT, SubmittedToolInput};
+
+/// 同一追问在 V2 两种系统词策略下的身份，以及升级前的原文身份。
+#[derive(Clone)]
+pub(super) struct FollowupKeys {
+    pub(super) applied: String,
+    pub(super) ignored: String,
+    pub(super) legacy: String,
+}
 
 /// 原始批次及允许查找的别名。
 #[derive(Clone)]
@@ -18,9 +27,8 @@ pub(super) struct BatchKey {
     calls: String,
     prefix: String,
     pub(super) shape: String,
-    pub(super) followup: bool,
+    pub(super) followup: Option<FollowupKeys>,
     pub(super) text_history: bool,
-    pub(super) verified_history: bool,
     pub(super) history_fork: Option<AppError>,
     legacy: Option<(String, String)>,
 }
@@ -65,9 +73,8 @@ impl BatchKey {
             calls: ids.map_or_else(String::new, |ids| digest((model, ids))),
             prefix: by_prefix,
             shape: digest(&names),
-            followup: false,
+            followup: None,
             text_history: false,
-            verified_history: false,
             history_fork: None,
             legacy,
         }
@@ -100,21 +107,35 @@ impl BatchKey {
 
     /// 当前身份是否能凭完整公开历史独立执行。@return 可按普通账号准入时为真。
     pub(super) fn is_portable_history(&self) -> bool {
-        self.verified_history || self.history_fork.is_some()
+        self.followup.is_some() || self.history_fork.is_some()
     }
 
-    /// 为同一已回填批次之后的新问题创建可重读身份。@param body 完整新正文摘要。@param verified_history 原结果是否已按正文核对。@return 独立且无旧批次别名的键。
-    pub(super) fn followup(&self, body: &str, verified_history: bool) -> Self {
-        let exact = digest(("tui_tool_followup", &self.exact, body));
+    /// 在选号前派生全部可能的追问身份。@param parent 原回执。@param raw 完整正文摘要。
+    /// @param input 实际用户输入。@param options 生效选项。@param system 客户端系统词。
+    /// @return 追问的派发键和重读别名。
+    pub(super) fn followup(
+        parent: &Receipt,
+        raw: &str,
+        input: &SubmittedToolInput,
+        options: impl Serialize,
+        system: impl Serialize,
+    ) -> Self {
+        let prefix = digest(("tui_followup_input", &parent.key, input.digest));
+        let ignored = digest(("tui_followup_default", &prefix, options));
+        let applied = digest(("tui_followup_system", &ignored, system));
+        // 追问自身不发布工具调用。用有独立命名空间的别名跨账号争用同一请求的发送权。
         Self {
-            prefix: exact.clone(),
-            exact,
-            token: self.token,
-            calls: String::new(),
-            shape: self.shape.clone(),
-            followup: true,
+            prefix,
+            exact: applied.clone(),
+            token: parent.token,
+            calls: format!("tui:{applied}"),
+            shape: parent.shape.clone(),
+            followup: Some(FollowupKeys {
+                applied,
+                ignored,
+                legacy: digest(("tui_tool_followup", &parent.key, raw)),
+            }),
             text_history: false,
-            verified_history,
             history_fork: None,
             legacy: None,
         }
@@ -130,9 +151,8 @@ impl BatchKey {
             token,
             calls: String::new(),
             shape: String::new(),
-            followup: false,
+            followup: None,
             text_history: true,
-            verified_history: false,
             history_fork: None,
             legacy: None,
         }
@@ -164,9 +184,8 @@ impl BatchKey {
             token: self.token,
             calls: String::new(),
             shape: self.shape.clone(),
-            followup: false,
+            followup: None,
             text_history: false,
-            verified_history: false,
             history_fork: Some(fallback),
             legacy: None,
         }
@@ -186,6 +205,7 @@ pub(super) struct Receipt {
     pub(super) key: String,
     pub(super) token: i64,
     pub(super) account: i64,
+    pub(super) recovery_account: Option<i64>,
     pub(super) scope: String,
     pub(super) shape: String,
     pub(super) source: String,
@@ -198,6 +218,11 @@ pub(super) struct Receipt {
 }
 
 impl Receipt {
+    /// 已收口追问转交给别的账号时保留原归属，支持未发送撤回。@return 本次派发账号。
+    pub(super) fn delivery_account(&self) -> i64 {
+        self.recovery_account.unwrap_or(self.account)
+    }
+
     /// 判断回填是否尚未提交且来源作业已确认收口。@return 已关闭的 V2 工具回执为真。
     pub(super) fn closed_tui_tool_source(&self) -> bool {
         self.source_closed
@@ -220,6 +245,7 @@ impl Receipt {
             key: key.exact.clone(),
             token: key.token,
             account,
+            recovery_account: None,
             scope,
             shape: key.shape.clone(),
             source: source.unwrap_or_default().into(),
@@ -254,14 +280,23 @@ pub(super) fn session_scope(session: Option<&str>) -> String {
 impl ReceiptStore {
     /// 登记实际发布的批次或已取得发送权的首笔历史。@param key 批次。@param receipt 可信初值。@return 此次成功新增。
     pub(super) async fn insert(&self, key: &BatchKey, receipt: &Receipt) -> Result<bool, AppError> {
+        let mut connection = self.0.acquire().await.map_err(storage_error)?;
+        Self::insert_on(&mut connection, key, receipt).await
+    }
+
+    async fn insert_on(
+        connection: &mut AnyConnection,
+        key: &BatchKey,
+        receipt: &Receipt,
+    ) -> Result<bool, AppError> {
         sqlx::query("DELETE FROM agy_tool_receipts WHERE expires_ms <= $1")
             .bind(now_ms() as i64)
-            .execute(&self.0)
+            .execute(&mut *connection)
             .await
             .map_err(storage_error)?;
         let new = sqlx::query(
             "INSERT INTO agy_tool_receipts VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
-             ON CONFLICT(batch_key) DO NOTHING",
+             ON CONFLICT DO NOTHING",
         )
         .bind(&key.exact)
         .bind(&key.calls)
@@ -278,7 +313,7 @@ impl ReceiptStore {
         .bind(i64::from(receipt.source_closed))
         .bind(expires())
         .bind(serde_json::to_string(&receipt.signatures).expect("固定的签名摘要可序列化"))
-        .execute(&self.0)
+        .execute(&mut *connection)
         .await
         .map_err(storage_error)?;
         Ok(new.rows_affected() == 1)
@@ -287,6 +322,23 @@ impl ReceiptStore {
     /// 严格身份（含升级前的旧身份）优先，省略 ID 时用同前缀且唯一的批次。
     /// @param key 入站批次身份。@return 严格或唯一别名，多个别名属冲突。
     pub(super) async fn find(&self, key: &BatchKey) -> Result<Option<Receipt>, AppError> {
+        if let Some(keys) = &key.followup {
+            // 按原请求、忽略系统词的等效请求、升级前的全文键依次查找。无可接回的未决追问
+            // 即使元数据改变，仍需按原输入核对；已成功的其它有效选项则保留独立身份。
+            let row = sqlx::query(
+                "SELECT batch_key,call_shape,token_id,account_id,session_scope,source_id,source_closed,attempt_id,body_key,phase,recovered,signature_keys
+                 FROM agy_tool_receipts
+                 WHERE expires_ms > $5 AND (batch_key IN ($1,$2,$3)
+                     OR (prefix_key=$4 AND (body_key=$2 OR phase IN ('sending','failed'))))
+                 ORDER BY CASE WHEN batch_key=$1 THEN 0 WHEN batch_key=$2 THEN 1
+                     WHEN batch_key=$3 THEN 2 WHEN body_key=$2 THEN 3 WHEN phase='failed' THEN 4 ELSE 5 END,
+                     expires_ms DESC,batch_key LIMIT 1",
+            )
+            .bind(&keys.applied).bind(&keys.ignored).bind(&keys.legacy)
+            .bind(&key.prefix).bind(now_ms() as i64)
+            .fetch_optional(&self.0).await.map_err(storage_error)?;
+            return row.as_ref().map(Self::decode).transpose();
+        }
         // 升级前登记的回执同样是严格命中，不与别名一起判定冲突。
         let legacy = key
             .legacy
@@ -339,6 +391,7 @@ impl ReceiptStore {
             key: row.try_get("batch_key").map_err(storage_error)?,
             token: row.try_get("token_id").map_err(storage_error)?,
             account: row.try_get("account_id").map_err(storage_error)?,
+            recovery_account: None,
             scope: row.try_get("session_scope").map_err(storage_error)?,
             shape: row.try_get("call_shape").map_err(storage_error)?,
             source: row.try_get("source_id").map_err(storage_error)?,
@@ -354,7 +407,34 @@ impl ReceiptStore {
         })
     }
 
-    /// 原子取得实际发送权。@param previous 原快照。@param fresh 首次历史的批次。@param attempt 本次请求。@param body 正文摘要。@param scope 会话。@param close_source 原热轮已缺失或确认收口时同步置位 `source_closed=1`。@return 取得发送权。
+    /// 按本次回执的实际尝试读取原输入，避免归还发送权后误用后继证明。
+    /// @param receipt 当前回执。@return 已提交的输入边界，旧版记录为空。
+    pub(super) async fn submitted_input(
+        &self,
+        receipt: &Receipt,
+    ) -> Result<Option<SubmittedToolInput>, AppError> {
+        let row: Option<(i64, String)> = sqlx::query_as(
+            "SELECT part_count,input_digest FROM agy_tool_input_proofs WHERE batch_key=$1 AND attempt_id=$2",
+        )
+        .bind(&receipt.key)
+        .bind(&receipt.attempt)
+        .fetch_optional(&self.0)
+        .await
+        .map_err(storage_error)?;
+        Ok(row.and_then(|(count, encoded)| {
+            let mut digest = [0; 32];
+            decode_to_slice(encoded, &mut digest).ok()?;
+            Some(SubmittedToolInput {
+                count: usize::try_from(count).ok()?,
+                digest,
+            })
+        }))
+    }
+
+    /// 原子取得实际发送权，同时登记已核验的用户输入边界。
+    /// @param previous 原快照。@param fresh 首次历史的批次。@param attempt 本次请求。
+    /// @param body 完整正文摘要。@param scope 会话。@param close_source 原热轮已缺失或确认收口。
+    /// @param input 工具结果和旧输入的摘要。@return 是否取得发送权。
     pub(super) async fn start_sending(
         &self,
         previous: &Receipt,
@@ -363,40 +443,75 @@ impl ReceiptStore {
         body: &str,
         scope: &str,
         close_source: bool,
+        input: Option<&SubmittedToolInput>,
     ) -> Result<bool, AppError> {
-        if let Some(key) = fresh {
+        // 另一网关读到 sending 时必须能一起读到输入证明。普通续问仍沿单条写入路径。
+        let mut transaction = if input.is_some() {
+            Some(self.0.begin().await.map_err(storage_error)?)
+        } else {
+            None
+        };
+        let mut connection;
+        let db = if let Some(tx) = transaction.as_deref_mut() {
+            tx
+        } else {
+            connection = self.0.acquire().await.map_err(storage_error)?;
+            &mut *connection
+        };
+        let claimed = if let Some(key) = fresh {
             let mut next = previous.clone();
             next.phase = "sending".into();
             next.attempt = attempt.into();
             next.body = body.into();
             next.source_closed |= close_source;
-            return self.insert(key, &next).await;
+            Self::insert_on(db, key, &next).await?
+        } else {
+            // 原热轮随重启消失并切入独立历史时，须与发送权 CAS 原子落盘 source_closed=1，
+            // 避免后续失败或回退保留陈旧的 source_closed=0 阻断历史恢复。
+            let row = sqlx::query(
+                "UPDATE agy_tool_receipts SET phase='sending',attempt_id=$1,body_key=$2,
+                    recovered=$3,expires_ms=$4,account_id=$11,
+                    session_scope=CASE WHEN session_scope='' THEN $9 ELSE session_scope END,
+                    source_closed=CASE WHEN $10=1 THEN 1 ELSE source_closed END
+                 WHERE batch_key=$5 AND (phase=$6 OR ($6='waiting' AND phase='ready'))
+                     AND attempt_id=$7 AND expires_ms>$8
+                     AND (session_scope='' OR session_scope=$9)",
+            )
+            .bind(attempt)
+            .bind(body)
+            .bind(i64::from(previous.recovered || previous.phase == "retry"))
+            .bind(expires())
+            .bind(&previous.key)
+            .bind(&previous.phase)
+            .bind(&previous.attempt)
+            .bind(now_ms() as i64)
+            .bind(scope)
+            .bind(i64::from(close_source))
+            .bind(previous.delivery_account())
+            .execute(&mut *db)
+            .await
+            .map_err(storage_error)?;
+            row.rows_affected() == 1
+        };
+        if claimed && let Some(input) = input {
+            // 发送前撤回后可在同一 HTTP 请求内重新选线，重领时以新的提交边界为准。
+            sqlx::query(
+                "INSERT INTO agy_tool_input_proofs(batch_key,attempt_id,part_count,input_digest)
+                 VALUES ($1,$2,$3,$4) ON CONFLICT(batch_key,attempt_id) DO UPDATE
+                 SET part_count=excluded.part_count,input_digest=excluded.input_digest",
+            )
+            .bind(&previous.key)
+            .bind(attempt)
+            .bind(input.count as i64)
+            .bind(encode(input.digest))
+            .execute(db)
+            .await
+            .map_err(storage_error)?;
         }
-        // 原热轮随重启消失并切入独立历史时，须与发送权 CAS 原子落盘 source_closed=1，
-        // 避免后续失败或回退保留陈旧的 source_closed=0 阻断历史恢复。
-        let row = sqlx::query(
-            "UPDATE agy_tool_receipts SET phase='sending',attempt_id=$1,body_key=$2,
-                recovered=$3,expires_ms=$4,
-                session_scope=CASE WHEN session_scope='' THEN $9 ELSE session_scope END,
-                source_closed=CASE WHEN $10=1 THEN 1 ELSE source_closed END
-             WHERE batch_key=$5 AND (phase=$6 OR ($6='waiting' AND phase='ready'))
-                 AND attempt_id=$7 AND expires_ms>$8
-                 AND (session_scope='' OR session_scope=$9)",
-        )
-        .bind(attempt)
-        .bind(body)
-        .bind(i64::from(previous.recovered || previous.phase == "retry"))
-        .bind(expires())
-        .bind(&previous.key)
-        .bind(&previous.phase)
-        .bind(&previous.attempt)
-        .bind(now_ms() as i64)
-        .bind(scope)
-        .bind(i64::from(close_source))
-        .execute(&self.0)
-        .await
-        .map_err(storage_error)?;
-        Ok(row.rows_affected() == 1)
+        if let Some(tx) = transaction {
+            tx.commit().await.map_err(storage_error)?;
+        }
+        Ok(claimed)
     }
 
     /// 还原已明确未发送的尝试。@param previous 原快照。@param attempt 本次请求。@param fresh 是否首次历史。@return 更新结果。
@@ -414,13 +529,14 @@ impl ReceiptStore {
         // 发送前撤回只归还本次发送权。原轮并发落盘的停放证明和作用域仍然有效。
         sqlx::query(
             "UPDATE agy_tool_receipts SET phase=CASE WHEN $1='waiting' AND source_closed=1 THEN 'ready' ELSE $1 END,
-                attempt_id=$2,body_key=$3,recovered=$4,
+                attempt_id=$2,body_key=$3,recovered=$4,account_id=$8,
                 session_scope=CASE WHEN source_closed=1 AND session_scope LIKE 'tui:parked:%' THEN session_scope ELSE $5 END
              WHERE batch_key=$6 AND attempt_id=$7 AND phase='sending'",
         )
         .bind(&previous.phase).bind(&previous.attempt).bind(&previous.body)
         .bind(i64::from(previous.recovered)).bind(&previous.scope)
         .bind(&previous.key).bind(attempt)
+        .bind(previous.account)
         .execute(&self.0).await.map_err(storage_error)?;
         Ok(())
     }
@@ -513,7 +629,7 @@ mod tests {
     use serde_json::json;
     use sqlx::any::{AnyPoolOptions, install_default_drivers};
 
-    use super::{BatchKey, Receipt, ReceiptStore};
+    use super::{BatchKey, Receipt, ReceiptStore, SubmittedToolInput};
 
     async fn exercise(dsn: &str, driver: &str) {
         install_default_drivers();
@@ -534,7 +650,15 @@ mod tests {
         assert_eq!(waiting.phase, "waiting");
         assert!(
             !store
-                .start_sending(&waiting, None, "wrong-session", "same-body", "other", false)
+                .start_sending(
+                    &waiting,
+                    None,
+                    "wrong-session",
+                    "same-body",
+                    "other",
+                    false,
+                    None
+                )
                 .await
                 .unwrap()
         );
@@ -549,10 +673,39 @@ mod tests {
         let ready = store.find(&key).await.unwrap().unwrap();
         assert_eq!(ready.phase, "ready");
         assert_eq!(ready.scope, "parked");
-        assert!(!store.start_sending(&waiting, None, "stale", "same-body", "session", false).await.unwrap());
+        assert!(
+            !store
+                .start_sending(&waiting, None, "stale", "same-body", "session", false, None)
+                .await
+                .unwrap()
+        );
+        let first_input = SubmittedToolInput {
+            count: 2,
+            digest: [1; 32],
+        };
+        let parallel_input = SubmittedToolInput {
+            count: 3,
+            digest: [2; 32],
+        };
         let (left, right) = tokio::join!(
-            store.start_sending(&ready, None, "first", "same-body", "parked", false),
-            store.start_sending(&ready, None, "parallel", "same-body", "parked", false),
+            store.start_sending(
+                &ready,
+                None,
+                "first",
+                "same-body",
+                "parked",
+                false,
+                Some(&first_input)
+            ),
+            store.start_sending(
+                &ready,
+                None,
+                "parallel",
+                "same-body",
+                "parked",
+                false,
+                Some(&parallel_input)
+            ),
         );
         let winner = if left.unwrap() {
             assert!(!right.unwrap());
@@ -576,16 +729,156 @@ mod tests {
         // 新服务只持有同一数据库的记录，旧尝试的帧及内存许可已丢失。
         let restarted = ReceiptStore(pool.clone());
         let retry = restarted.find(&key).await.unwrap().unwrap();
+        let expected = if winner == "first" {
+            first_input
+        } else {
+            parallel_input
+        };
+        assert_eq!(
+            restarted.submitted_input(&retry).await.unwrap(),
+            Some(expected)
+        );
         assert_eq!(retry.body, "same-body");
+        // 两个网关分别选中保留和忽略系统词的账号。不同生效键共享同一入站别名，
+        // 数据库只给一个请求发送权。恢复发送前取消后，另一个策略可重新领取。
+        let applied = BatchKey::followup(&retry, "raw", &expected, "tools", "system");
+        let mut ignored = applied.clone();
+        ignored.exact = applied.followup.as_ref().unwrap().ignored.clone();
+        assert_ne!(applied.exact, ignored.exact);
+        let one = Receipt::new(&applied, 18, "parked".into(), None, vec![None]);
+        let two = Receipt::new(&ignored, 19, "parked".into(), None, vec![None]);
+        let (left, right) = tokio::join!(
+            store.start_sending(
+                &one,
+                Some(&applied),
+                "one",
+                &applied.exact,
+                "parked",
+                true,
+                None
+            ),
+            restarted.start_sending(
+                &two,
+                Some(&ignored),
+                "two",
+                &ignored.exact,
+                "parked",
+                true,
+                None
+            )
+        );
+        let won = left.unwrap();
+        assert_ne!(won, right.unwrap());
+        let submitted = store.find(&applied).await.unwrap().unwrap();
+        assert_eq!(
+            submitted.key,
+            restarted.find(&ignored).await.unwrap().unwrap().key
+        );
+        assert_eq!(submitted.account, if won { 18 } else { 19 });
+        assert!(store.submitted_input(&submitted).await.unwrap().is_none());
+        store
+            .restore_unsent(&submitted, &submitted.attempt, true)
+            .await
+            .unwrap();
+        assert!(restarted.find(&applied).await.unwrap().is_none());
+        assert!(
+            store
+                .start_sending(
+                    &two,
+                    Some(&ignored),
+                    "again",
+                    &ignored.exact,
+                    "parked",
+                    true,
+                    None
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .transition(&ignored.exact, "again", "sending", "success")
+                .await
+                .unwrap()
+        );
+        let changed = BatchKey::followup(&retry, "next", &expected, "tools", "updated");
+        assert_eq!(
+            store.find(&changed).await.unwrap().unwrap().key,
+            ignored.exact
+        );
+        let other = BatchKey::followup(&retry, "next", &expected, "other-tools", "updated");
+        assert!(store.find(&other).await.unwrap().is_none());
+        // 曾经成功的兄弟请求各自保留输出。新一笔已确认收口的追问可交给备用账号，
+        // 发送前撤回须把原有状态和账号共同还给上次所有者。
+        let origin = Receipt::new(&other, 18, "parked".into(), None, vec![None]);
+        assert!(
+            store
+                .start_sending(
+                    &origin,
+                    Some(&other),
+                    "interrupt",
+                    &other.exact,
+                    "parked",
+                    true,
+                    None
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .transition(&other.exact, "interrupt", "sending", "orphaned")
+                .await
+                .unwrap()
+        );
+        let mut portable = restarted.find(&other).await.unwrap().unwrap();
+        portable.recovery_account = Some(19);
+        let actual = &other.followup.as_ref().unwrap().ignored;
+        assert!(
+            store
+                .start_sending(&portable, None, "recover", actual, "parked", true, None)
+                .await
+                .unwrap()
+        );
+        let new_system =
+            BatchKey::followup(&retry, "next", &expected, "other-tools", "another-system");
+        let recovered = restarted.find(&new_system).await.unwrap().unwrap();
+        assert_eq!(recovered.account, 19);
+        assert_eq!(recovered.body, *actual);
+        store
+            .restore_unsent(&portable, "recover", false)
+            .await
+            .unwrap();
+        let before = restarted.find(&other).await.unwrap().unwrap();
+        assert_eq!(before.account, 18);
+        assert_eq!(before.attempt, "interrupt");
+        assert_eq!(before.phase, "orphaned");
+        assert_eq!(before.body, other.exact);
         assert!(
             restarted
-                .start_sending(&retry, None, "recovery-unsent", "same-body", "parked", false)
+                .start_sending(
+                    &retry,
+                    None,
+                    "recovery-unsent",
+                    "same-body",
+                    "parked",
+                    false,
+                    Some(&first_input)
+                )
                 .await
                 .unwrap()
         );
         assert!(
             !restarted
-                .start_sending(&retry, None, "duplicate", "same-body", "parked", false)
+                .start_sending(
+                    &retry,
+                    None,
+                    "duplicate",
+                    "same-body",
+                    "parked",
+                    false,
+                    None
+                )
                 .await
                 .unwrap()
         );
@@ -596,10 +889,22 @@ mod tests {
         let restored = restarted.find(&key).await.unwrap().unwrap();
         assert_eq!(restored.phase, "retry");
         assert_eq!(restored.attempt, winner);
+        assert_eq!(
+            restarted.submitted_input(&restored).await.unwrap(),
+            Some(expected)
+        );
         assert!(!restored.recovered);
         assert!(
             restarted
-                .start_sending(&restored, None, "recovery", "same-body", "parked", false)
+                .start_sending(
+                    &restored,
+                    None,
+                    "recovery",
+                    "same-body",
+                    "parked",
+                    false,
+                    None
+                )
                 .await
                 .unwrap()
         );
@@ -629,7 +934,15 @@ mod tests {
         let second = Receipt::new(&fresh_key, 19, "session".into(), None, vec![None]);
         assert!(
             restarted
-                .start_sending(&first, Some(&fresh_key), "fresh", "same-body", "session", false)
+                .start_sending(
+                    &first,
+                    Some(&fresh_key),
+                    "fresh",
+                    "same-body",
+                    "session",
+                    false,
+                    Some(&first_input)
+                )
                 .await
                 .unwrap()
         );
@@ -642,9 +955,15 @@ mod tests {
                     "same-body",
                     "session",
                     false,
+                    None,
                 )
                 .await
                 .unwrap()
+        );
+        let fresh = restarted.find(&fresh_key).await.unwrap().unwrap();
+        assert_eq!(
+            restarted.submitted_input(&fresh).await.unwrap(),
+            Some(first_input)
         );
         restarted
             .restore_unsent(&second, "parallel", true)
@@ -669,7 +988,15 @@ mod tests {
         assert!(!snapshot.source_closed);
         assert!(
             restarted
-                .start_sending(&snapshot, None, "cold-unsent", "same-body", "tui:session", true)
+                .start_sending(
+                    &snapshot,
+                    None,
+                    "cold-unsent",
+                    "same-body",
+                    "tui:session",
+                    true,
+                    None
+                )
                 .await
                 .unwrap()
         );
@@ -690,11 +1017,26 @@ mod tests {
         let direct_snapshot = restarted.find(&direct_orphan_key).await.unwrap().unwrap();
         assert!(
             restarted
-                .start_sending(&direct_snapshot, None, "hot-attempt", "same-body", "tui:session", false)
+                .start_sending(
+                    &direct_snapshot,
+                    None,
+                    "hot-attempt",
+                    "same-body",
+                    "tui:session",
+                    false,
+                    None
+                )
                 .await
                 .unwrap()
         );
-        assert!(!restarted.find(&direct_orphan_key).await.unwrap().unwrap().source_closed);
+        assert!(
+            !restarted
+                .find(&direct_orphan_key)
+                .await
+                .unwrap()
+                .unwrap()
+                .source_closed
+        );
         assert!(
             restarted
                 .transition(&direct_orphan_key.exact, "hot-attempt", "sending", "orphaned")
@@ -714,7 +1056,7 @@ mod tests {
         assert!(store.insert(&late_key, &late).await.unwrap());
         assert!(
             store
-                .start_sending(&late, None, "owner", "result", active, false)
+                .start_sending(&late, None, "owner", "result", active, false, None)
                 .await
                 .unwrap()
         );
@@ -738,7 +1080,7 @@ mod tests {
         assert!(held.source_closed);
         assert!(
             !store
-                .start_sending(&late, None, "racer", "result", parked, true)
+                .start_sending(&late, None, "racer", "result", parked, true, None)
                 .await
                 .unwrap()
         );
@@ -748,7 +1090,7 @@ mod tests {
         assert_eq!(restored.scope, parked);
         assert!(
             store
-                .start_sending(&restored, None, "next", "result", parked, true)
+                .start_sending(&restored, None, "next", "result", parked, true, None)
                 .await
                 .unwrap()
         );

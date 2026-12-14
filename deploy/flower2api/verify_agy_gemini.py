@@ -20,6 +20,10 @@ from urllib.request import Request, urlopen
 
 ENVIRONMENT='a'*32
 SECRET='synthetic-internal-proof-at-least-32-bytes'
+SENDER_HOSTS = {env: 'flower2api-' + hashlib.sha256(b'synthetic').hexdigest()[:12] + '-' + env
+                for env in (ENVIRONMENT, 'b' * 32)}
+TUI_IDENTITY = {'backend':'agy_tui', 'protocol_version':2, 'adapter_revision':'a' * 64,
+                'source_sha256':'f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48'}
 
 
 def require(condition, message):
@@ -40,7 +44,8 @@ class Fixture(BaseHTTPRequestHandler):
     stopped_tool=threading.Event()
     policy_failed=False
     reminder_failed=False
-    recovery_backend=False
+    recovery_scope = None
+    verified_environments = set()
     binding_gate = None
     binding_prepared = threading.Event()
     binding_candidates = []
@@ -52,8 +57,24 @@ class Fixture(BaseHTTPRequestHandler):
         """避免把查询密钥和私有正文打印到测试日志。@param args HTTP日志参数。@return 无。"""
 
     def do_GET(self):
-        """返回唯一合成账号的受信运行绑定。@return 无。"""
+        """返回合成运行绑定或对应账号发送器的私有状态。@return 无。"""
         path = self.path.partition('?')[0]
+        if path == '/internal/status':
+            # 独立历史在认领发送权前会重新查询选定的发送器，不能用编排器的绑定代替。
+            require(Fixture.recovery_scope and self.headers.get('Authorization') == 'Bearer ' + SECRET,
+                    '核对 V2 发送器状态的调用来源错误')
+            environment = next((env for env, host in SENDER_HOSTS.items()
+                                if self.headers.get('Host') == host + ':8091'), None)
+            require(environment is not None, '发送器状态目标与合成环境不符')
+            Fixture.verified_environments.add(environment)
+            value = {'environment_id':environment, 'generation':1, 'active':0,
+                     'agy':{'state':'unprepared', 'selected_backend':'agy_tui', 'capacity_protocol':1,
+                            'workers':0, 'allocated_workers':0, 'active':0, 'idle_workers':0, 'max_workers':1}}
+            self.send_response(200)
+            self.send_header('content-type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps(value).encode())
+            return
         require(path in ['/internal/v3/transport/1','/internal/v3/transport/2'],'请求偏离合成运行时')
         account=int(path.rsplit('/',1)[1]);environment=ENVIRONMENT if account==1 else 'b'*32
         gate = Fixture.binding_gate
@@ -62,10 +83,10 @@ class Fixture(BaseHTTPRequestHandler):
             Fixture.binding_prepared.set()
             gate.wait(timeout=5)
             Fixture.binding_gate = None
-        host='flower2api-'+hashlib.sha256(b'synthetic').hexdigest()[:12]+'-'+environment
+        host = SENDER_HOSTS[environment]
         value={'account_id':account,'environment_id':environment,'generation':1,'endpoint':f'http://{host}:8091',
             'secret':SECRET,'release_id':'synthetic-release'}
-        if Fixture.recovery_backend:
+        if Fixture.recovery_scope:
             value['agy_request_backend'] = 'agy_tui'
         self.send_response(200);self.send_header('content-type','application/json');self.end_headers()
         self.wfile.write(json.dumps(value).encode())
@@ -133,9 +154,10 @@ class Fixture(BaseHTTPRequestHandler):
         if self.headers.get('x-v3-agy-messages-history') == '1':
             Fixture.messages_history_attempts.add(value['request']['request_id'])
         request=value['request']['request_id']
+        identity = TUI_IDENTITY if Fixture.recovery_scope else {}
         def emit(kind,**fields):
             event={'protocol':'agy-account-supervisor','schema_version':1,'type':kind,'request_id':request,
-                'account_id':account,'environment_id':environment,'environment_generation':1,**fields}
+                'account_id':account,'environment_id':environment,'environment_generation':1,**identity,**fields}
             self.wfile.write((json.dumps(event)+'\n').encode());self.wfile.flush()
         if self.path == '/internal/agy/search':
             self.send_response(200)
@@ -193,13 +215,21 @@ class Fixture(BaseHTTPRequestHandler):
             return
         if recovery_case:
             if results:
-                emit('rejected', backend='agy_tui', protocol_version=2, adapter_revision='a' * 64,
-                     source_sha256='f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48',
-                     code='agy_tui_session_uncertain')
+                emit('rejected', **TUI_IDENTITY, code='agy_tui_session_uncertain')
                 return
-            if value.get('tui_tool_followup'):
-                require(self.headers.get('x-v3-agy-tui-tool-history-verified') == '1',
-                        '新轮缺少受信旧结果证明')
+            if Fixture.recovery_scope:
+                require(environment in Fixture.verified_environments and value['request']['generation'] == 1,
+                        '独立追问未核对同一代发送器的实际后端')
+                # 原作业未决时另开工作区。独立历史与原热轮的回填证明和续接标记互斥。
+                session = self.headers.get('x-v3-agy-tui-session')
+                require(session and hashlib.sha256(json.dumps(session).encode()).hexdigest() == Fixture.recovery_scope
+                        and self.headers.get('x-v3-agy-messages-history') == '1',
+                        '独立历史缺少原会话身份或 Messages 来源')
+                require(value.get('tui_history_fork') is True and not value.get('tui_tool_followup')
+                        and 'x-v3-agy-tui-tool-history-verified' not in self.headers
+                        and 'x-v3-agy-tui-previous-attempt' not in self.headers
+                        and 'x-v3-agy-tui-previous-revision' not in self.headers,
+                        '未决工具追问混用了独立历史与热续轮身份')
                 parts = [part for row in contents[2:] for part in row['parts']]
                 receipts = [part['functionResponse'] for part in parts if 'functionResponse' in part]
                 require([(receipt['id'], receipt['response']['result']) for receipt in receipts]
@@ -339,18 +369,29 @@ def verify_session_affinity(database, request, base, body):
         '合成账号暂停接单失败')
     try:
         before = len(Fixture.calls)
-        require(request(base+'generateContent', continued, key='synthetic-both-key')[0] == 503
-            and len(Fixture.calls) == before, '原账号暂停后错误切号')
-        require(database.execute('SELECT account_id FROM gateway_session_bindings WHERE session_key=?', (key,)).fetchone() == (1,),
-            '暂停接单改写会话账号')
+        switched = send(continued)
+        require(switched['account_id'] == 2 and switched.get('derived_session_id') == key
+                and len(Fixture.calls) == before + 1 and Fixture.calls[-1]['request']['account_id'] == 2,
+                '原账号暂停后应在可用账号单次派发')
+        require(database.execute('SELECT account_id FROM gateway_session_bindings WHERE session_key=?', (key,)).fetchone() == (2,),
+                '切换账号后会话绑定未保存')
     finally:
         require(request('/admin/accounts/1/work-control', {'api_accepting':True}, admin=True, method='PUT')[0] == 200,
             '合成账号恢复接单失败')
     with database:
+        database.execute('UPDATE accounts SET priority=id')
+    retained = send(continued)
+    require(retained['account_id'] == 2 and retained.get('derived_session_id') == key,
+            '原账号恢复接单后未保留有效期内的新绑定')
+    with database:
         database.execute('UPDATE gateway_session_bindings SET expires_at_ms=0 WHERE session_key=?', (key,))
     expired = send(continued)
-    require(expired['account_id'] == 2 and expired.get('derived_session_id') == key, '过期后未重新绑定')
+    require(expired['account_id'] == 1 and expired.get('derived_session_id') == key
+            and database.execute('SELECT account_id FROM gateway_session_bindings WHERE session_key=?', (key,)).fetchone() == (1,),
+            '会话过期后未按优先级重新绑定')
 
+    with database:
+        database.execute('UPDATE accounts SET priority=0 WHERE id=2')
     explicit = 'synthetic-agy-session-header'
     explicit_first = send(opening, session_id=explicit)
     with database:
@@ -389,6 +430,7 @@ def verify_tui_session_recovery(database, request):
                    'tools':[{'name':'Read','input_schema':{'type':'object'}}]}
         Fixture.tool_finished.clear()
         Fixture.tool_drained.clear()
+        before, before_tools = len(Fixture.calls), len(Fixture.tool_completions)
         roots = []
         status, raw = request('/v1/messages', opening, session_id=session, request_ids=roots)
         require(status == 200, '合成原轮缺少已完成的 Read 调用')
@@ -404,34 +446,58 @@ def verify_tui_session_recovery(database, request):
                 '原轮没有交付提交状态未知的 409')
         prior = database.execute('SELECT batch_key,session_scope,attempt_id,body_key FROM agy_tool_receipts WHERE source_id=?',
                                  (source,)).fetchone()
-        require(prior and prior[2] and prior[3], '合成原轮缺少持久回填正文')
+        require(prior and prior[1] and prior[2] and prior[3], '合成原轮缺少会话或持久回填正文')
+        require(len(Fixture.calls) == before + 2 and len(Fixture.tool_completions) == before_tools + 1,
+                '原始工具组应只回填一次并发起一次接续')
         # 模拟断线后仍待核对的 V2 回执。原始结果和尝试所有者沿真实回填写入。
         with database:
             database.execute("UPDATE agy_tool_receipts SET session_scope=?, phase='sending' WHERE batch_key=?",
                              ('tui:' + prior[1], prior[0]))
-        before = len(Fixture.calls)
-        require(request('/v1/messages', backfill, session_id=session)[0] in (400, 409), '原样回填重投了旧请求')
+        before, before_tools = len(Fixture.calls), len(Fixture.tool_completions)
+        status, raw = request('/v1/messages', backfill, session_id=session)
+        require(status == 409 and json.loads(raw)['error']['code'] == 'AGY_TUI_SESSION_UNCERTAIN',
+                '原样回填没有返回原轮待核对状态')
         system_only = {**backfill, 'messages':[*backfill['messages'], {'role':'system','content':'合成补充'}]}
-        require(request('/v1/messages', system_only, session_id=session)[0] == 400, '系统补充领取了独立恢复')
         resumed = {**backfill, 'stream':streaming, 'messages':[*backfill['messages'], {'role':'user','content':'继续'}]}
         changed = copy.deepcopy(resumed)
         changed['messages'][-2]['content'][0]['content'] = '被替换的结果'
-        require(request('/v1/messages', resumed, session_id='different-' + session)[0] == 400
-                and request('/v1/messages', resumed, session_id=session, key='synthetic-both-key')[0] == 400
-                and request('/v1/messages', changed, session_id=session)[0] == 400,
-                '不匹配的会话、调用方或结果通过旧工具归属核对')
-        require(len(Fixture.calls) == before, '受控拒绝进入原生发送边界')
-        Fixture.recovery_backend = True
+        # 原主体的未决回填受防重保护，跨会话或跨调用方则属于工具归属不匹配。
+        for payload in (system_only, changed):
+            status, raw = request('/v1/messages', payload, session_id=session)
+            error = json.loads(raw)['error']
+            require(status == 409 and error['type'] == 'api_error'
+                    and error['message'].startswith('AGY_TOOL_CONTINUATION_TERMINAL：'),
+                    '仅变更系统补充或旧结果时应保留未决工具保护')
+        for sid, token in (('different-' + session, 'synthetic-key'), (session, 'synthetic-both-key')):
+            status, raw = request('/v1/messages', resumed, session_id=sid, key=token)
+            error = json.loads(raw)['error']
+            require(status == 400 and error['type'] == 'invalid_request_error' and 'AGY_TOOL_RESULT_MISMATCH' in error['message'],
+                    '会话或调用方错配时未返回工具归属错误')
+        require(len(Fixture.calls) == before and len(Fixture.tool_completions) == before_tools,
+                '受控拒绝进入原生发送或工具回填边界')
+        Fixture.verified_environments.clear()
+        Fixture.recovery_scope = prior[1]
         try:
             with ThreadPoolExecutor(max_workers=2) as executor:
                 requests = [executor.submit(request, '/v1/messages', resumed, session_id=session) for _ in range(2)]
                 replies = [item.result() for item in requests]
         finally:
-            Fixture.recovery_backend = False
-        require(all(s == 200 and '合成回复' in body.decode() for s, body in replies)
-                and len(Fixture.calls) == before + 1,
-                f'原会话的并发追问应共享一次实际派发：{len(Fixture.calls) - before}，'
-                f'{[(status, body.decode()[:240]) for status, body in replies]}')
+            Fixture.recovery_scope = None
+        require(len(Fixture.calls) == before + 1 and len(Fixture.tool_completions) == before_tools,
+                '原会话的并发追问应共享一次实际派发并保留原回填次数')
+        for status, raw in replies:
+            require(status == 200, f'并发追问失败，HTTP {status}')
+            if streaming:
+                events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b'data: ')]
+                text = ''.join(event.get('delta', {}).get('text', '') for event in events)
+                reasons = [event['delta']['stop_reason'] for event in events if event['type'] == 'message_delta']
+                require(text == '合成回复' and reasons == ['end_turn']
+                        and sum(event['type'] == 'message_stop' for event in events) == 1,
+                        '并发追问的流式正文或终态错误')
+            else:
+                reply = json.loads(raw)
+                require(reply['stop_reason'] == 'end_turn' and reply['content'] == [{'type':'text', 'text':'合成回复'}],
+                        '并发追问的普通正文或终态错误')
         require(database.execute('SELECT phase,attempt_id,body_key FROM agy_tool_receipts WHERE batch_key=?',
                                  (prior[0],)).fetchone() == ('sending', prior[2], prior[3]),
                 '独立追问改变了原轮待核对回执')
@@ -497,9 +563,13 @@ def verify_usage_records(database, request) -> dict:
     require(Fixture.cancelled.wait(5), '取消用例缺少原作业取消信号')
     verify_attempt(14, 1, .000396)
 
-    for mode, expected in [('usage-ledger-connection-error', 503), ('capacity-error', 429), ('auth-always', 503)]:
-        status, _ = request(native_path(model, False), native_body(mode))
-        require(status == expected, f'失败用例 {mode} 返回了 {status}')
+    for mode, expected, attempts, refreshes in [('usage-ledger-connection-error', 502, 1, 0),
+                                                 ('capacity-error', 429, 1, 0), ('auth-always', 502, 2, 1)]:
+        before, refreshed = len(Fixture.calls), Fixture.refreshes
+        status, raw = request(native_path(model, False), native_body(mode))
+        require(status == expected and json.loads(raw)['error']['code'] == expected
+                and len(Fixture.calls) - before == attempts and Fixture.refreshes - refreshed == refreshes,
+                f'失败用例 {mode} 的状态、尝试或刷新次数错误')
     require(request(native_path('gemini-unknown', False), native_body('local-rejection'))[0] == 404,
             '未知目录型号的本地拒绝错误')
     rows = database.execute('SELECT record_id FROM usage_records').fetchall()
@@ -791,10 +861,12 @@ def inside(usage_ledger_only=False, scheduling_only=False) -> dict:
             # 夹具使用普通 AGY 模式。物理收口后，首帧前的暂时错误有一次历史恢复机会。
             retry_status, retry_body = request(path,failed)
             submissions = 2 if mode == 'control-502' else 1
-            require(retry_status == 400 and b'AGY_TOOL_CONTINUATION_TERMINAL' in retry_body
+            retry_error = json.loads(retry_body)['error']
+            require(retry_status == retry_error['code'] == 409 and retry_error['status'] == 'ABORTED'
+                and retry_error['details'][0]['reason'] == 'AGY_TOOL_CONTINUATION_TERMINAL'
                 and len(Fixture.calls) == before+submissions and len(Fixture.tool_completions) == before_tools+1,
                 '失败续轮恢复预算、首帧边界或原工具回填次数错误')
-        for mode,expected,attempts,refreshes in [('auth-recover',200,2,1),('capacity-error',429,1,0),('auth-always',503,2,1),('auth-after-frame',200,1,0)]:
+        for mode,expected,attempts,refreshes in [('auth-recover',200,2,1),('capacity-error',429,1,0),('auth-always',502,2,1),('auth-after-frame',200,1,0)]:
             current=copy.deepcopy(body);current['contents'][0]['parts'][0]['text']=mode
             before=len(Fixture.calls);before_refresh=Fixture.refreshes
             action='streamGenerateContent?alt=sse' if mode=='auth-after-frame' else 'generateContent'
@@ -805,8 +877,8 @@ def inside(usage_ledger_only=False, scheduling_only=False) -> dict:
             ('control-400', 'generateContent', 400, 400, 'INVALID_ARGUMENT'),
             ('control-400', 'streamGenerateContent?alt=sse', 400, 400, 'INVALID_ARGUMENT'),
             ('control-502', 'generateContent', 502, 502, 'UNAVAILABLE'),
-            ('control-200', 'generateContent', 503, 503, 'UNAVAILABLE'),
-            ('control-legacy', 'generateContent', 503, 503, 'UNAVAILABLE'),
+            ('control-200', 'generateContent', 502, 502, 'UNAVAILABLE'),
+            ('control-legacy', 'generateContent', 502, 502, 'UNAVAILABLE'),
             ('control-after-frame', 'streamGenerateContent?alt=sse', 200, 400, 'INVALID_ARGUMENT'),
         ]:
             current = copy.deepcopy(body)
@@ -926,7 +998,11 @@ def inside(usage_ledger_only=False, scheduling_only=False) -> dict:
         with database:database.execute('UPDATE accounts SET agy_system_prompt_homoglyph_enabled=1 WHERE id=1')
         for mode in ['policy-no-receipt','policy-wrong-receipt']:
             current=copy.deepcopy(candidate);current['contents'][0]['parts'][0]['text']=mode
-            require(request(base+'generateContent',current)[0]==503,'缺失或不匹配的策略回执被接纳')
+            before = len(Fixture.calls)
+            status, raw = request(base+'generateContent', current)
+            error = json.loads(raw)['error']
+            require(status == error['code'] == 502 and error['status'] == 'UNAVAILABLE'
+                    and len(Fixture.calls) == before + 1, '缺失或不匹配的策略回执错误状态或派发次数异常')
         require(request('/v1beta/models/claude-synthetic:generateContent',body)[0]==200,'AGY上Claude模型请求失败')
         generation=database.execute('SELECT generation FROM account_credential_states WHERE account_id=1').fetchone()[0]
         refreshes,before=Fixture.refreshes,len(Fixture.calls)
@@ -1031,7 +1107,6 @@ def main() -> None:
     folder=Path(tempfile.mkdtemp(prefix='agy-gemini-http-'))
     client=docker.from_env(timeout=15);container=None
     try:
-        host='flower2api-'+hashlib.sha256(b'synthetic').hexdigest()[:12]+'-'+ENVIRONMENT
         command = ['/opt/probe.py', '--inside']
         if args.usage_ledger_only:
             command.append('--usage-ledger-only')
@@ -1039,7 +1114,7 @@ def main() -> None:
             command.append('--scheduling-only')
         container=client.containers.run(args.image,command,entrypoint=['python3'],detach=True,network_mode='none',
             read_only=True,cap_drop=['ALL'],security_opt=['no-new-privileges:true'],mem_limit='768m',pids_limit=256,
-            extra_hosts={host:'127.0.0.1',host.replace(ENVIRONMENT,'b'*32):'127.0.0.1'},tmpfs={'/tmp':'rw,nosuid,nodev,size=64m'},
+            extra_hosts={host:'127.0.0.1' for host in SENDER_HOSTS.values()},tmpfs={'/tmp':'rw,nosuid,nodev,size=64m'},
             volumes={str(root/'services/gateway/target/debug/claude-code-gateway'):{'bind':'/opt/gateway','mode':'ro'},
                 str(Path(__file__).resolve()):{'bind':'/opt/probe.py','mode':'ro'},str(folder):{'bind':'/state','mode':'rw'}},
             environment={'DATABASE_DRIVER':'sqlite','DATABASE_DSN':'/state/gateway.sqlite','ADMIN_PASSWORD':'synthetic-admin',
