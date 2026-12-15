@@ -666,6 +666,7 @@ class AttemptDiagnostics:
         """冻结原生尝试的单调时间起点。@return 无。"""
         self.started = time.monotonic()
         self.facts = {}
+        self.transcript_error = None
 
     def observe(self, stage):
         """记录本轮首次到达的阶段。@param stage 固定阶段对应的耗时字段。@return 无。"""
@@ -686,9 +687,19 @@ class AttemptDiagnostics:
         """
         records = _glog_records(_current_log_lines(cursor)) if cursor is not None else []
         extras = [full for first, full in records if _is_extra_error_record(first)]
+
+        def details(primary=None):
+            _apply_cli_log_details(self.facts, primary, extras, fallback_cursor=cursor)
+            # 原厂可能自行重试空输出。仅在终态补正文，保持实时判断和验证链接来源不变。
+            if 'cli_error_log' not in self.facts:
+                fallback = next((full for _, full in reversed(records) if b'model output error:' in full),
+                                self.transcript_error)
+                if fallback:
+                    self.facts['cli_error_log'] = _merge_cli_error_logs(fallback)
+
         if 'error_code' in self.facts:
-            if cursor is not None and ('cli_error_log' not in self.facts or 'validation_url' not in self.facts):
-                _apply_cli_log_details(self.facts, None, extras, fallback_cursor=cursor)
+            if 'cli_error_log' not in self.facts or cursor is not None and 'validation_url' not in self.facts:
+                details()
             return
         if isinstance(error, ModelInputError):
             self.facts.update(error_code='provider_rejected_input', provider_http_status=400)
@@ -697,7 +708,7 @@ class AttemptDiagnostics:
                  if (found := _executor_line(first, relay_refused)) and found[0] == 'model_input'),
                 None,
             )
-            _apply_cli_log_details(self.facts, primary, extras, fallback_cursor=cursor)
+            details(primary)
             return
         # 只识别本轮追加的原厂执行器与发送失败错误。端点预览和取消不提供模型发送证据。
         primary = None
@@ -710,11 +721,11 @@ class AttemptDiagnostics:
                     primary = full
                 if found[1]:
                     self.facts.update(found[1])
-                    _apply_cli_log_details(self.facts, full, extras, fallback_cursor=cursor)
+                    details(full)
                     return
         if isinstance(error, InputError) and str(error) in ('agy_tui_native_tool_mismatch', 'agy_tui_unverified_answer'):
             self.facts['error_code'] = error.diagnostic_code or 'cli_protocol_error'
-            _apply_cli_log_details(self.facts, primary, extras, fallback_cursor=cursor)
+            details(primary)
             return
         code = {
             'agy_tui_process_ended': 'cli_process_exited',
@@ -724,7 +735,7 @@ class AttemptDiagnostics:
         }.get(str(error)) if isinstance(error, InputError) else None
         if code:
             self.facts['error_code'] = code
-        _apply_cli_log_details(self.facts, primary, extras, fallback_cursor=cursor)
+        details(primary)
 
 
 def _executor_line(line, relay_refused=False):
@@ -1292,6 +1303,13 @@ def _model_usage(row):
     return usage
 
 
+def _native_error(row, diagnostic):
+    # 只暂存已归属且将抛错的转录行，让本轮 CLI 日志优先提供原文。
+    if diagnostic is not None and isinstance(reason := row.get('error'), str) and reason.strip():
+        diagnostic.transcript_error = f'transcript ERROR_MESSAGE: {reason.strip()}'.encode('utf-8', 'replace')
+    return InputError('agy_tui_native_error')
+
+
 def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_planner=None, cancel_receipt=False,
             image_count=None, allow_empty_suggestion=False, diagnostic=None, caller=None, published_tool_step=None):
     brain = home / TRANSCRIPT
@@ -1348,7 +1366,7 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                         projectable = False
                         continue
                     if kind == 'ERROR_MESSAGE':
-                        raise InputError('agy_tui_native_error')
+                        raise _native_error(row, diagnostic)
                     raise InputError('agy_tui_unverified_answer', diagnostic_code='unverified_empty_output')
                 if kind == 'USER_INPUT':
                     if user_step is not None:
@@ -1383,7 +1401,7 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                         continue
                     if (answer is not None or failed_step != step - 1
                             or row.get('source') != 'SYSTEM' or row.get('status') != 'DONE'):
-                        raise InputError('agy_tui_native_error')
+                        raise _native_error(row, diagnostic)
                     # 已归属的失败模型步骤之后可有原厂重试提示。先等待该轮的后续步骤。
                     projectable = False
                 elif user_step is not None and kind == 'PLANNER_RESPONSE' and row['status'] in ('ERROR', 'DONE'):

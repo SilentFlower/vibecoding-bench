@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict, deque
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -24,7 +24,7 @@ from runtime_files import atomic_json, atomic_text, private_directory
 from . import auto_compact, interactive, token_relay, tui_caller_stdio, tui_caller_tools, tui_history, tui_native_history, tui_rejections
 from .adapter import INTERACTIVE, installed_revision
 from .contract import InputError
-from .credentials import read_private
+from .credentials import TOKEN_PATH, read_private
 from .gemini_contract import continuation_results, system_instruction, validate_safety_settings
 from .headless_search import run_search
 from .image_pool import ImagePool
@@ -382,10 +382,29 @@ def _clear_directory(folder):
         pass
 
 
+def _replace_database(staged, database):
+    """将已关闭的副本原子发布到原路径。@param staged 完整副本。@param database 目标库。@return 无。"""
+    # 旧 WAL 不能挂到新库上。先移开附属文件，发布失败时原库仍可带原 WAL 继续。
+    moved = []
+    try:
+        for suffix in ('-wal', '-shm', '-journal'):
+            side = database.with_name(database.name + suffix)
+            if side.exists():
+                old = staged.with_name(staged.name + '.old' + suffix)
+                os.replace(side, old)
+                moved.append((old, side))
+        os.replace(staged, database)
+    except OSError:
+        for old, side in moved:
+            os.replace(old, side)
+        raise
+    for old, _ in moved:
+        with suppress(OSError):
+            old.unlink()
+
+
 def _clone_shadow_checkpoint(shadow):
-    """以只读 WAL 安全备份将主会话 SQLite 库克隆到固定影子目录，并核对末步未漂移。
-    @param shadow 已校验的影子目标描述。@return (影子目录, 失败原因)。
-    """
+    """备份原生库和两份转录的追加位置。@param shadow 已独占的主会话。@return (作用域目录, 失败原因)。"""
     shadow_dir = None
     try:
         shadow_dir = private_dir(shadow['folder'] / 'shadow')
@@ -395,28 +414,72 @@ def _clone_shadow_checkpoint(shadow):
         source_db = shadow['source_db']
         if source_db.is_symlink() or not source_db.is_file() or source_db.resolve() != source_db:
             return None, 'clone_error'
-        home = private_dir(shadow_dir / 'home')
-        conv_dir = private_dir(private_dir(private_dir(home / '.gemini') / 'antigravity-cli') / 'conversations')
+        backup = shadow_dir / 'backup.db'
         session_id = shadow['session']
-        dst_db = conv_dir / (session_id + '.db')
+        brain = shadow['source_root'] / 'home' / interactive.TRANSCRIPT / session_id
+        transcript = brain / 'transcript.jsonl'
+        full = brain / '.system_generated/logs/transcript_full.jsonl'
+        if transcript.resolve() != transcript or full.resolve() != full:
+            return None, 'clone_error'
         with closing(sqlite3.connect(source_db.as_uri() + '?mode=ro', uri=True, timeout=0)) as src:
-            with closing(sqlite3.connect(dst_db)) as dst:
-                src.backup(dst)
-                latest = dst.execute(
-                    'SELECT idx, step_type, status FROM steps '
-                    'WHERE EXISTS (SELECT 1 FROM trajectory_meta WHERE cascade_id=?) '
-                    'ORDER BY idx DESC LIMIT 1',
-                    (session_id,),
-                ).fetchone()
-        if latest != (shadow['step'], 15, 3):
-            _clear_directory(shadow_dir)
-            return None, 'db_changed'
-        os.chmod(dst_db, 0o600)
-        return shadow_dir, None
+            src.execute('BEGIN')
+            latest = src.execute(
+                'SELECT idx, step_type, status FROM steps '
+                'WHERE EXISTS (SELECT 1 FROM trajectory_meta WHERE cascade_id=?) '
+                'ORDER BY idx DESC LIMIT 1', (session_id,)).fetchone()
+            if latest != (shadow['step'], 15, 3):
+                _clear_directory(shadow_dir)
+                return None, 'db_changed'
+            # 已退出的进程通常已合并 WAL。此时逐字节保留文件头，仍有 WAL 时按同一读事务备份。
+            wal = source_db.with_name(source_db.name + '-wal')
+            if wal.exists() and wal.stat().st_size:
+                with closing(sqlite3.connect(backup)) as dst:
+                    src.backup(dst)
+            else:
+                with source_db.open('rb') as original, backup.open('xb') as copy:
+                    shutil.copyfileobj(original, copy)
+                    copy.flush()
+                    os.fsync(copy.fileno())
+        backup.chmod(0o600)
+        # 先发布恢复依据再借用原路径。原厂完整转录也参与下一轮历史和步骤核对。
+        atomic_json(shadow_dir / 'restore.json', {
+            'source_db': str(source_db), 'backup_db': str(backup), 'transcript': str(transcript),
+            'transcript_size': transcript.stat().st_size if transcript.exists() else None,
+            'full_size': full.stat().st_size if full.exists() else None})
+        return shadow['folder'], None
     except (OSError, ValueError, sqlite3.Error):
         if shadow_dir is not None:
             _clear_directory(shadow_dir)
         return None, 'clone_error'
+
+
+def _recover_shadow_backup(folder):
+    """原进程退出后归还主库，兼容恢复中途重启。@param folder 主会话作用域目录。@return 无。"""
+    directory = folder / 'shadow'
+    marker = directory / 'restore.json'
+    if not marker.exists():
+        return
+    saved = read_private(marker)
+    database = Path(saved['source_db'])
+    backup = directory / 'backup.db'
+    transcript = Path(saved['transcript'])
+    full = transcript.parent / '.system_generated/logs/transcript_full.jsonl'
+    # 恢复记录只授权本会话内的文件，不能沿原厂目录里的链接截断外部转录。
+    if any(not path.is_relative_to(folder) or path.resolve() != path for path in (database, backup, transcript, full)):
+        raise ValueError('影子恢复目录越界')
+    if backup.exists():
+        _replace_database(backup, database)
+    for path, key in ((transcript, 'transcript_size'), (full, 'full_size')):
+        if key in saved and path.exists():
+            if saved[key] is None:
+                path.unlink()
+            elif path.stat().st_size > saved[key]:
+                # 只截断影子追加的字节，避免原文件已变短时被 os.truncate 补零破坏 JSONL。
+                os.truncate(path, saved[key])
+    # _paths 每次启动都重写 Agent、权限和 MCP 配置。崩溃遗留的 AT 会阻止下一次发布，须一起收口。
+    (database.parent.parent / TOKEN_PATH.name).unlink(missing_ok=True)
+    marker.unlink()
+    _clear_directory(directory)
 
 
 def _guard_prompt_receipts(folder, keys):
@@ -446,9 +509,9 @@ def _valid_restart(point, origin, revision, generation):
 
 
 def _resume_checkpoint(folder, source, saved, value, history):
-    """在已通过会话、提示和工具回执核对后，只向全新工作区复制原生前缀。
+    """同代停放在原库旁暂存，安装交接仍导入独立工作区。
     @param folder 本轮所属目录。@param source 旧对话库。@param saved 原检查点。
-    @param value 当前私有作业。@param history 本轮已核对前文。@return 新原生坐标或空。
+    @param value 当前私有作业。@param history 本轮已核对前文。@return 待发布的原生坐标或空。
     """
     point = saved['restart']
     if (saved.get('agent_system_sha256') != value['agent_system_sha256']
@@ -459,22 +522,34 @@ def _resume_checkpoint(folder, source, saved, value, history):
         return None
     session = point['session']
     parked = saved.get('parked_tool')
-    tail, tail_images = [], []
-    if parked:
-        # 仅编码已通过 _tool_results 核验的末批；若工具结果带图，随当前轮附件透传而非整段丢弃原库前缀。
-        tail, tail_images = tui_history.native_history(history[parked['prefix_count']:], messages=True)
-    workspace = uuid4().hex
-    target = folder / 'workspaces' / workspace
+    # 原工作区进入原厂系统词。沿用已核对的 restart 坐标，None 就是作用域根目录。
+    workspace = point.get('workspace', '')
+    reuse = source.name != 'upgrade.db' and (workspace is None or
+                                            isinstance(workspace, str) and WORKSPACE_KEY.fullmatch(workspace))
+    if reuse:
+        destination = source.with_name(f'.{session}.resume-{uuid4().hex}.tmp')
+    else:
+        workspace = uuid4().hex
+        target = folder / 'workspaces' / workspace
+        destination = target / 'home/.gemini/antigravity-cli/conversations' / (session + '.db')
     try:
-        private_directory(folder)
-        directory = folder
-        for part in ('workspaces', workspace, 'home', '.gemini', 'antigravity-cli', 'conversations'):
-            directory = directory / part
+        tail, tail_images = [], []
+        if parked:
+            # 仅编码已通过 _tool_results 核验的末批，截图随当前轮附件投递。
+            tail, tail_images = tui_history.native_history(history[parked['prefix_count']:], messages=True)
+        if not reuse:
+            directory = folder
             private_directory(directory)
-        end = tui_native_history.resume_copy(source, directory / (session + '.db'), session, point['step'], tail,
+            for part in destination.parent.relative_to(folder).parts:
+                directory = directory / part
+                private_directory(directory)
+        end = tui_native_history.resume_copy(source, destination, session, point['step'], tail,
                                              point.get('planner_sha256'))
     except (ValueError, TypeError, OSError, sqlite3.Error):
-        if target.resolve() == target:
+        if reuse:
+            with suppress(OSError):
+                destination.unlink(missing_ok=True)
+        elif target.resolve() == target:
             shutil.rmtree(target, ignore_errors=True)
         return None
     result = {'phase': 'ready', 'session': session, 'step': end, 'workspace': workspace,
@@ -484,6 +559,8 @@ def _resume_checkpoint(folder, source, saved, value, history):
             result[key] = saved[key]
     if tail_images:
         result['tail_images'] = tail_images
+    if reuse:
+        result['staged_db'] = destination
     return result
 
 
@@ -613,7 +690,7 @@ class TuiSupervisor:
         self.receipts = OrderedDict()
         self.controls = {}
         self.attached = set()
-        self.shadow_attached = set()
+        self.shadow_attached = {}
         self.idle = OrderedDict()
         self.running = 0
         self.reaping = []
@@ -980,7 +1057,7 @@ class TuiSupervisor:
             inherit_mcp = previous.get('inherit_mcp')
             value['mcp_upgrade'] = False
             if shadow_fork is None and previous.get('phase') == 'ready' and chosen[4] is None and value['tool_definitions']:
-                if type(inherit_mcp) is not bool:
+                if type(inherit_mcp) is not bool and checkpoint_scope not in getattr(self, 'shadow_attached', ()):
                     folder = self.sessions / checkpoint_scope
                     workspace = previous.get('workspace')
                     home = (folder / 'workspaces' / workspace if workspace else folder) / 'home'
@@ -1091,7 +1168,7 @@ class TuiSupervisor:
             if checkpoint_scope:
                 self.attached.add(checkpoint_scope)
             if shadow_scope:
-                self.shadow_attached.add(shadow_scope)
+                self.shadow_attached[shadow_scope] = job
             try:
                 value['prior_history'] = history
                 threading.Thread(target=self._execute, args=(value, prompt, until, checkpoint_scope, job.cancelled, chosen),
@@ -1100,7 +1177,7 @@ class TuiSupervisor:
                 self.jobs.pop(request_id)
                 self.attached.discard(checkpoint_scope)
                 if shadow_scope:
-                    self.shadow_attached.discard(shadow_scope)
+                    self.shadow_attached.pop(shadow_scope)
                 raise InputError('agy_tui_start_failed') from None
 
     def search(self, raw):
@@ -1515,13 +1592,14 @@ class TuiSupervisor:
 
     def _select_shadow_fork(self, scope, value, history, auxiliary, full_key):
         """在持有条件锁时只读寻找与辅助请求对齐且空闲的主会话就绪检查点。@return (shadow_info, chosen) 或 None。"""
-        shadow_attached = self.__dict__.setdefault('shadow_attached', set())
+        shadow_attached = self.__dict__.setdefault('shadow_attached', {})
         allow_tail = auxiliary in ('away_summary', 'compaction')
         for candidate_scope in self._shadow_candidates(scope, value, history):
             if candidate_scope in self.attached or candidate_scope in shadow_attached:
                 continue
             candidate_folder = self.sessions / candidate_scope
             try:
+                _recover_shadow_backup(candidate_folder)
                 candidate = read_private(candidate_folder / 'session.json')
             except (FileNotFoundError, OSError, ValueError):
                 continue
@@ -1586,8 +1664,8 @@ class TuiSupervisor:
                 continue
             if value['tool_definitions'] and not callable(getattr(module, 'tool_definitions', None)):
                 continue
-            # 影子检查点刻意不携带 workspace，使 _turn 直接运行在固定路径 <candidate_scope>/shadow 下。
-            shadow_checkpoint = {'phase': 'ready', 'session': session_id, 'step': step}
+            # 原厂把 HOME 和工作目录写入系统词。影子轮沿用同一路径，公开检查点仍只读。
+            shadow_checkpoint = {'phase': 'ready', 'session': session_id, 'step': step, 'workspace': workspace}
             if type(inherit_mcp) is bool:
                 shadow_checkpoint['inherit_mcp'] = inherit_mcp
             if candidate.get('reminder_sha256') is not None:
@@ -1595,6 +1673,7 @@ class TuiSupervisor:
             shadow_info = {
                 'scope': candidate_scope,
                 'folder': candidate_folder,
+                'source_root': source_root,
                 'source_db': source_db,
                 'session': session_id,
                 'step': step,
@@ -1807,6 +1886,8 @@ class TuiSupervisor:
         if scope:
             folder = self.sessions / scope
             try:
+                if scope not in getattr(self, 'shadow_attached', ()):
+                    _recover_shadow_backup(folder)
                 previous = read_private(folder / 'session.json')
             except FileNotFoundError:
                 pass
@@ -2302,7 +2383,7 @@ class TuiSupervisor:
                 resume['restart'] = {**restart_point(actor.resume, call_step), 'planner_sha256': batch['planner_sha256']}
             # 只有进程和信箱真正退出后才确认停放。入站前缀和调用身份足以验证日后的原批次。
             parked_state = {'phase': 'empty', 'model': value['model'], 'kernel': kernel,
-                'workspace': uuid4().hex, 'parked_tool': parked.args[0], **resume,
+                'workspace': workspace if resume else uuid4().hex, 'parked_tool': parked.args[0], **resume,
                 'agent_system_sha256': value['agent_system_sha256'], 'reminder_sha256': value['applied_reminder'],
                 'effective_progress_prompt': value['effective_progress_prompt'],
                 'effective_subagent_prompt': value['effective_subagent_prompt'],
@@ -2327,7 +2408,15 @@ class TuiSupervisor:
                     raise
                 return None, actor, InterruptedConversation(active_state, ready)
             if actor:
-                actor.close()
+                try:
+                    actor.close()
+                except OSError:
+                    # 影子抛错时外层拿不到 actor。把仍可能写库的进程交给原回收线程重试。
+                    if not scoped and ready:
+                        with self.condition:
+                            self._begin_reap_locked(folder.name, actor, closing=False)
+                            self.condition.notify_all()
+                    raise
             deadline_exceeded = isinstance(error, InputError) and str(error) == 'request_deadline_exceeded'
             timeout_cancelled = (value.get('first_output_timeout') is True and cancelled.is_set()
                                  and isinstance(error, InputError) and str(error) == 'request_cancelled')
@@ -2485,7 +2574,7 @@ class TuiSupervisor:
         mcp_upgrade = value.get('mcp_upgrade', False)
         shadow = value.pop('shadow_fork', None)
         shadow_scope = shadow['scope'] if shadow else None
-        shadow_dir = None
+        shadow_folder = None
 
         def accept_policy(*, continuation=False):
             applied = {}
@@ -2675,13 +2764,45 @@ class TuiSupervisor:
         try:
             history = value.pop('prior_history')
             stopped = chosen[0] or {}
+            if scope and scope in getattr(self, 'shadow_attached', ()):
+                # 主轮已取得 attached。只在执行线程等影子退出，监督器仍可接收其他请求和取消。
+                with self.condition:
+                    if borrowed := self.shadow_attached.get(scope):
+                        borrowed.cancelled.set()
+                        self.condition.notify_all()
+                        if not self.condition.wait_for(lambda: scope not in self.shadow_attached or cancelled.is_set(),
+                                                       timeout=max(0, until - time.monotonic())):
+                            raise InputError('request_deadline_exceeded')
+                        if cancelled.is_set():
+                            raise InputError('request_cancelled')
+                try:
+                    _recover_shadow_backup(self.sessions / scope)
+                except (OSError, ValueError):
+                    raise InputError('agy_tui_session_uncertain') from None
             if shadow is not None:
-                shadow_dir, fallback_reason = _clone_shadow_checkpoint(shadow)
-                if shadow_dir is not None:
+                # 若主轮已抢先取消该影子，不再白白退役主会话的空闲热进程。
+                if cancelled.is_set():
+                    raise InputError('request_cancelled')
+                # 先退役占用相同 HOME 的空闲 CLI。后台已领走的进程也须完成凭据清理才可借用。
+                with self.condition:
+                    idle = self.idle.pop(shadow_scope, None)
+                    if idle:
+                        entry = self._begin_reap_locked(shadow_scope, idle.actor)
+                if idle:
+                    self._close_reaping_entry(entry)
+                with self.condition:
+                    self._wait_for_worker_slot(until, cancelled, scope=shadow_scope)
+                shadow_folder, fallback_reason = _clone_shadow_checkpoint(shadow)
+                if shadow_folder is not None:
                     if diagnostic is not None:
                         diagnostic.facts['shadow_fork'] = shadow['match']
                         diagnostic.observe('shadow_clone_ms')
                 else:
+                    # 冷导入使用临时目录，立即归还主会话，避免主轮取消已经独立的辅助作业。
+                    with self.condition:
+                        self.shadow_attached.pop(shadow_scope)
+                        shadow_scope = None
+                        self.condition.notify_all()
                     if diagnostic is not None:
                         diagnostic.facts['shadow_fork_fallback'] = fallback_reason
                     try:
@@ -2774,6 +2895,17 @@ class TuiSupervisor:
                                     usable = False
                         except InputError:
                             usable = False
+                    staged = recovered.pop('staged_db', None)
+                    if staged:
+                        # 提醒与附件也能完整交付才替换原库。放弃时只能清理暂存副本。
+                        try:
+                            if usable:
+                                _replace_database(staged, source)
+                        except OSError:
+                            usable = False
+                        if not usable:
+                            with suppress(OSError):
+                                staged.unlink(missing_ok=True)
                     if usable:
                         prompt = candidate_prompt
                         if tail_images:
@@ -2792,11 +2924,11 @@ class TuiSupervisor:
                             'upgrade_tool' if source.name == 'upgrade.db' and saved.get('parked_tool')
                             else 'upgrade' if source.name == 'upgrade.db' else 'parked_tool')
                         value['recovered_ready'] = recovered
-                    else:
+                    elif not staged:
                         bad_workspace = self.sessions / scope / 'workspaces' / recovered['workspace']
                         if bad_workspace.resolve() == bad_workspace:
                             shutil.rmtree(bad_workspace, ignore_errors=True)
-            if history and shadow_dir is None and not value.get('recovered_ready'):
+            if history and shadow_folder is None and not value.get('recovered_ready'):
                 # 同一作用域已占位，扫描旧档案时仍允许其他会话处理取消和新轮。
                 try:
                     previous_key = (chosen[0] or {}).get('history_key')
@@ -2887,21 +3019,11 @@ class TuiSupervisor:
             try:
                 progress('worker_acquired')
                 report_capture()
-                if scope:
-                    answer, actor, interruption = self._turn(private_dir(self.sessions / scope), True, image, value, prompt,
-                        until, cancelled, chosen, actor, project, project_tool, follow, delivered, retire, projected, accept_policy,
-                        progress, diagnostic)
-                elif shadow_dir is not None:
-                    try:
-                        answer, actor, interruption = self._turn(shadow_dir, False, image, value, prompt,
-                            until, cancelled, chosen, None, project, project_tool, follow, delivered, retire, projected,
-                            accept_policy, progress, diagnostic)
-                    finally:
-                        # 先关闭影子进程释放句柄，再清空影子目录，防止凭据或库副本滞留。
-                        if actor:
-                            actor.close()
-                            actor = None
-                        _clear_directory(shadow_dir)
+                if scope or shadow_folder is not None:
+                    folder = private_dir(self.sessions / scope) if scope else shadow_folder
+                    answer, actor, interruption = self._turn(folder, bool(scope), image, value, prompt,
+                        until, cancelled, chosen, actor, project, project_tool, follow, delivered, retire, projected,
+                        accept_policy, progress, diagnostic)
                 else:
                     with tempfile.TemporaryDirectory(prefix='agy-tui-', dir=self.root) as directory:
                         answer, actor, interruption = self._turn(Path(directory), False, image, value, prompt,
@@ -2947,11 +3069,18 @@ class TuiSupervisor:
                     failure_event['upstream_error'] = upstream
         finally:
             try:
-                if shadow_dir is not None and actor is None:
-                    # 在释放 shadow_attached 之前于锁外清空影子目录，避免锁内磁盘 I/O。
-                    _clear_directory(shadow_dir)
                 while True:
                     closing_entry = None
+                    if shadow_folder is not None and actor is None:
+                        # 关闭失败时原回收线程仍持有写者。停机中断则保留回执供下次启动恢复。
+                        with self.condition:
+                            self.condition.wait_for(lambda: self.closed or shadow_scope not in self._reaping_scopes())
+                            released = shadow_scope not in self._reaping_scopes()
+                        try:
+                            if released:
+                                _recover_shadow_backup(shadow_folder)
+                        except (OSError, ValueError) as error:
+                            logging.getLogger(__name__).warning('AGY 影子备份待恢复：%s', type(error).__name__)
                     with self.condition:
                         if actor:
                             if (scope and (status == 'completed' or interruption) and not self.closed
@@ -2961,7 +3090,7 @@ class TuiSupervisor:
                                 actor = None
                             else:
                                 # 先在锁内把物理名额从 running 原子移交至 reaping 并登记作用域，再在锁外关闭进程。
-                                closing_entry = self._begin_reap_locked(scope, actor)
+                                closing_entry = self._begin_reap_locked(scope or shadow_scope, actor)
                                 actor = None
                                 self.running -= int(active)
                                 active = False
@@ -2983,7 +3112,7 @@ class TuiSupervisor:
                                 self.finished.append(abandoned_id)
                             self.attached.discard(scope)
                             if shadow_scope:
-                                self.shadow_attached.discard(shadow_scope)
+                                self.shadow_attached.pop(shadow_scope)
                             self.jobs.pop(request_id)
                             self.finished.append(request_id)
                             self.condition.notify_all()
@@ -3022,7 +3151,6 @@ class TuiSupervisor:
                 # 先发布终态和恢复证明，再断开等待链及残余提交数据。
                 original.receipt = original.calls = None
                 projected.clear()
-                history = None
                 initial_value.clear()
                 value.clear()
 

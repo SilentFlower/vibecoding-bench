@@ -302,6 +302,11 @@ impl ToolReplay {
             .is_none()
     }
 
+    /// 按订阅数区分重读者与仅持有缓存的回执。@param self 原响应。@return 当前有重读订阅者时为真。
+    pub(super) fn has_readers(&self) -> bool {
+        self.changes.receiver_count() > 0
+    }
+
     /// 同步首输出截止，让重读者直接看到期限变化。@param deadline 当前首输出截止或空。@return 无。
     pub(super) fn set_first_output_deadline(&self, deadline: Option<Instant>) {
         self.frames

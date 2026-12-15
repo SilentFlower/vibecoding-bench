@@ -5871,23 +5871,44 @@ async fn tui_finish_parks_expired_snapshot_when_relay_unavailable() {
 
 /// 核对监督器在 `Claim` 热等期间主动发送带认证 `history_closed` 的 `job_finalized(status="completed")` 时，
 /// `drive()` 自动将工具轮切为 `History`、置位 `parked_batch` 并将 SQLite 回执原子更新为 `TUI_PARKED_SCOPE + ready + source_closed=1`，
-/// 且后续工具回填正常按 `History` 接续；无认证 `history_closed` 时不得误置 `TUI_PARKED_SCOPE`。@return 无。
+/// 且后续工具回填正常按 `History` 接续；无认证 `history_closed` 时不得误置 `TUI_PARKED_SCOPE`。@param 无。@return 无。
 #[cfg(test)]
 #[tokio::test]
 async fn tui_drive_supervisor_auto_park_switches_claim_turn_to_parked_history() {
-    verify_tui_park(false).await;
+    verify_tui_park("authenticated").await;
 }
 
-/// 安装时已交付的工具先申请停放，重启后按原批次领取。@return 无。
+/// 安装时已交付的工具先申请停放，重启后按原批次领取。@param 无。@return 无。
 #[cfg(test)]
 #[tokio::test]
 async fn tui_drive_install_parks_published_tool_and_recovers_after_restart() {
-    verify_tui_park(true).await;
+    verify_tui_park("install").await;
 }
 
-/// 通过实际 HTTP 流分别验证主动停放和安装排空。@param install 是否在工具交付后切换。@return 无。
+/// 首读断开且无人重读时应主动停放，之后仍可重读完整工具帧。@param 无。@return 无。
 #[cfg(test)]
-async fn verify_tui_park(install: bool) {
+#[tokio::test]
+async fn tui_park_detached_replay_preserves_tool_frame() {
+    verify_tui_park("detached").await;
+}
+
+/// 活跃重读者仍需要热续轮，首读断开时应保留原认领。@param 无。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn tui_park_detached_replay_with_reader_keeps_claim() {
+    verify_tui_park("reader").await;
+}
+
+/// 历史容量耗尽时应继续交付并保留热续轮。@param 无。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn tui_park_detached_replay_without_history_budget_keeps_claim() {
+    verify_tui_park("no_budget").await;
+}
+
+/// 通过实际 HTTP 流核对停放请求与续轮归属。@param scenario 模拟的工具等待场景。@return 无。
+#[cfg(test)]
+async fn verify_tui_park(scenario: &str) {
     use crate::service::system_update::CutoverScope;
     use axum::{
         Router,
@@ -5925,6 +5946,7 @@ async fn verify_tui_park(install: bool) {
     ));
     let service = Arc::new(GeminiService::new(pool.clone()));
 
+    let install = scenario == "install";
     let revision = "a".repeat(64);
     let session_uuid = Uuid::new_v4();
     let worker_uuid = Uuid::new_v4();
@@ -5987,7 +6009,7 @@ async fn verify_tui_park(install: bool) {
                 let mut finalized = envelope("job_finalized");
                 finalized["status"] = json!("completed");
                 match case.as_str() {
-                    "authenticated" => {
+                    "authenticated" | "install" | "detached" => {
                         finalized["history_closed"] = json!({
                             "request_id": attempt,
                             "native_cascade_id": session_uuid.to_string(),
@@ -6007,8 +6029,14 @@ async fn verify_tui_park(install: bool) {
                 tokio::spawn(async move {
                     let frames = format!("{tool_frame}\n{completed}\n");
                     tx.send(Ok(frames.into())).await.unwrap();
-                    if install && case == "authenticated" {
-                        event.notified().await;
+                    // 在发送关闭证明前核对控制请求，避免监督器自行收口掩盖漏发或误发。
+                    if matches!(case.as_str(), "install" | "detached") {
+                        timeout_at(Instant::now() + Duration::from_secs(2), event.notified())
+                            .await
+                            .expect("应收到主动停放请求");
+                    } else if matches!(case.as_str(), "reader" | "no_budget") {
+                        let until = Instant::now() + Duration::from_millis(200);
+                        assert!(timeout_at(until, event.notified()).await.is_err());
                     }
                     tx.send(Ok(format!("{finalized}\n").into())).await.unwrap();
                 });
@@ -6092,15 +6120,32 @@ async fn verify_tui_park(install: bool) {
         .await
         .unwrap();
     let upstream = client
-        .get(format!("{endpoint}/fixture/authenticated/{attempt}/{call_id}"))
+        .get(format!("{endpoint}/fixture/{scenario}/{attempt}/{call_id}"))
         .send()
         .await
         .unwrap()
         .error_for_status()
         .unwrap();
+    let keep_claim = matches!(scenario, "reader" | "no_budget");
+    let detached = keep_claim || scenario == "detached";
+    let (primary, receiver) = mpsc::channel(1);
+    drop(receiver);
+    let replay = Arc::new(ToolReplay::new(
+        account.id,
+        request_id.into(),
+        None,
+        deadline,
+        None,
+        service.replay_budget.clone(),
+    ));
+    // 只让活跃读者提前订阅，其余场景等工具轮完成后再从缓存读取。
+    let reader = (scenario == "reader").then(|| replay.read());
+    if scenario == "no_budget" {
+        service.history_budget.forget_permits(FRAME_LIMIT);
+    }
     let mut output = GeminiOutput {
-        primary: None,
-        replay: None,
+        primary: detached.then_some(primary),
+        replay: detached.then(|| replay.clone()),
         protocol: ResponseProtocol::Messages,
         first_output_deadline: None,
         delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
@@ -6155,6 +6200,22 @@ async fn verify_tui_park(install: bool) {
     .unwrap();
 
     let call = json!({"id": call_id, "name": "Read", "args": {"path": "sample.txt"}});
+    if detached {
+        let mut frames = Box::pin(reader.unwrap_or_else(|| replay.read()));
+        assert_eq!(
+            frames.next().await.unwrap().unwrap(),
+            json!({"candidates": [{"content": {"role": "model", "parts": [{"functionCall": call}]}}]})
+        );
+        assert!(frames.next().await.is_none());
+        if keep_claim {
+            let registry = service.registry();
+            let turn = &registry.turns[request_id];
+            assert_eq!(turn.mode, AgyToolContinuationMode::Claim);
+            assert!(turn._history_bytes.is_none());
+            server.abort();
+            return;
+        }
+    }
     let backfill = json!({
         "contents": [
             prefix[0],
@@ -6178,6 +6239,7 @@ async fn verify_tui_park(install: bool) {
         assert_eq!(turn.parked_batch.as_deref(), Some(key.exact.as_str()));
         assert!(turn.physical_closed);
         assert!(turn.retained);
+        assert!(turn._history_bytes.is_some());
         assert!(
             turn.history_closed
                 .as_ref()
@@ -6726,6 +6788,15 @@ impl GeminiOutput {
         }
     }
 
+    /// 仅在工具批次完成时判断是否还需热等。@param self 输出通道。@return 首读已断且无人重读时为真。
+    fn detached_without_readers(&self) -> bool {
+        self.primary.as_ref().is_some_and(mpsc::Sender::is_closed)
+            && !self
+                .replay
+                .as_ref()
+                .is_some_and(|replay| replay.has_readers())
+    }
+
     async fn closed(&self) {
         if self.replay.is_some() {
             // 已受理的续轮按原生截止继续，断开的首个客户端可以用同一回执重连。
@@ -6810,6 +6881,7 @@ impl Drop for GeminiOutput {
     }
 }
 
+/// 停放判断只反映当前读者，断线后原生成仍供重连。@param 无。@return 无。
 #[cfg(test)]
 #[tokio::test]
 async fn replay_reader_keeps_the_original_output_alive_after_disconnect() {
@@ -6831,8 +6903,10 @@ async fn replay_reader_keeps_the_original_output_alive_after_disconnect() {
         delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
         first_output_ready: false,
     };
+    assert!(!output.detached_without_readers());
     let mut reader = Box::pin(replay.read());
     drop(receiver);
+    assert!(!output.detached_without_readers());
     assert!(futures_util::poll!(Box::pin(output.closed())).is_pending());
     output
         .send(json!({"text": "仍在生成"}), deadline)
@@ -6843,6 +6917,7 @@ async fn replay_reader_keeps_the_original_output_alive_after_disconnect() {
         json!({"text": "仍在生成"})
     );
     drop(reader);
+    assert!(output.detached_without_readers());
     assert!(futures_util::poll!(Box::pin(output.closed())).is_pending());
 }
 
@@ -15573,6 +15648,9 @@ async fn agy_verification_and_ineligible_diagnostics_auto_disable_current_genera
     );
 }
 
+/// 驱动原生事件流，交付工具批次后沿原作业核对停放证明。
+/// @param upstream 原生响应。@param service 工具归属与历史预算。@param output 首读与重读通道。
+/// @return 本次作业的处理结果。
 #[allow(clippy::too_many_arguments)]
 async fn drive(
     upstream: reqwest::Response,
@@ -16643,21 +16721,27 @@ async fn drive(
                     } else {
                         None
                     };
-                    let park_tui = tui && search.is_none() && explicit_session.is_some()
+                    let offered_park_tui = tui && search.is_none() && explicit_session.is_some()
                         && matches!(protocol, ResponseProtocol::Messages)
                         && tui_tool_parking_offered(native, &calls, native_agent);
+                    let can_park_tui = offered_park_tui || tui_call_owner.is_some()
+                        && tui && search.is_none() && explicit_session.is_some()
+                        && matches!(protocol, ResponseProtocol::Messages)
+                        && native["native_tui_tool_can_park"] == true;
+                    let reserve_history = || service.reserve_history(&body["contents"], client_contents.as_ref(), pending_tool_bytes);
+                    // 断线停放只为提前归还工位，历史容量不足时仍按 Claim 交付并保留重读。
+                    let detached_history = if !offered_park_tui && can_park_tui && output.detached_without_readers() {
+                        reserve_history().ok()
+                    } else { None };
+                    let park_tui = offered_park_tui || detached_history.is_some();
                     if park_tui {
                         tracing::info!(
                             account_id = account.id,
                             attempt_id = %attempt_id,
-                            park_reason = "offered",
-                            "AGY工具轮按监督器建议停放"
+                            park_reason = if offered_park_tui { "offered" } else { "client_disconnected" },
+                            "AGY工具轮主动停放"
                         );
                     }
-                    let can_park_tui = park_tui || tui_call_owner.is_some()
-                        && tui && search.is_none() && explicit_session.is_some()
-                        && matches!(protocol, ResponseProtocol::Messages)
-                        && native["native_tui_tool_can_park"] == true;
                     let mode = if park_tui {
                         AgyToolContinuationMode::History
                     } else if tui || search.is_some() {
@@ -16694,9 +16778,10 @@ async fn drive(
                                 .ok_or_else(|| AppError::BadGateway("AGY历史工具轮请求序号缺失".into()))?;
                             HistoryCloseIdentity::Worker { generation: generation.into(), request_seq }
                         };
-                        let bytes = (mode != AgyToolContinuationMode::Claim)
-                            .then(|| service.reserve_history(&body["contents"], client_contents.as_ref(), pending_tool_bytes))
-                            .transpose()?;
+                        let bytes = match detached_history {
+                            None if mode != AgyToolContinuationMode::Claim => Some(reserve_history()?),
+                            permit => permit,
+                        };
                         let (signal, receiver) = watch::channel(false);
                         history_closure = Some(HistoryClosure {
                             signal,

@@ -12,7 +12,7 @@ from threading import Event
 import time
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import DEFAULT, Mock, patch
 from uuid import uuid4
 
 from agy_environment import clear_work_copies
@@ -239,8 +239,8 @@ class CheckpointTests(TestCase):
                 self.assertFalse(tui_supervisor._valid_restart(
                     {**point, key: bad}, point['origin'], self.revision, 1))
 
-    def _park(self):
-        head = [{'role': 'user', 'parts': [{'text': '读取'}]}]
+    def _park(self, history=()):
+        head = [*history, {'role': 'user', 'parts': [{'text': '读取'}]}]
         result = self._send(head, messages=True, tools=True)
         self.assertEqual(result['tool_park_reason'], 'hot_wait')
         return [*head, {'role': 'model', 'parts': [{'functionCall': CALL}]}, REPLY]
@@ -264,8 +264,32 @@ class CheckpointTests(TestCase):
             self._send(pending, tools=True, messages=True)
 
     def test_parked_tool(self):
-        """同代停放有且仅有一次结果，原生调用不会重新派发。@return 无。"""
-        self._finish(self._park(), 'parked_tool')
+        """根目录和冷导入工作区均按原路径接回唯一结果。@return 无。"""
+        for history in ([], [QUESTION, ANSWER]):
+            with self.subTest(imported=bool(history)):
+                self.session = uuid4().hex * 2
+                pending = self._park(history)
+                original = self.actors[-1]
+                self._finish(pending, 'parked_tool')
+                self.assertEqual(self.actors[-1].db, original.db)
+                self.assertEqual(original.folder.parent.name == 'workspaces', bool(history))
+                self.assertFalse(list(original.db.parent.glob('*.tmp')))
+
+    def test_unusable_parked_copy_preserves_original(self):
+        """恢复副本附图能力不足时，冷导入保留原目录、原计划及附属文件。@return 无。"""
+        pending = deepcopy(self._park([QUESTION, ANSWER]))
+        pending[-1]['parts'][0]['functionResponse']['response']['result'] = [
+            {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data':
+                'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='}}]
+        original = self.actors[-1]
+        before = original.db.read_bytes()
+        with patch.object(interactive, 'CURRENT_IMAGES', False):
+            result = self._send(pending, messages=True, tools=True)
+        self.assertNotIn('checkpoint_resume', result)
+        self.assertIsNotNone(self.actors[-1].seed)
+        self.assertNotEqual(original.folder, self.actors[-1].folder)
+        self.assertEqual(original.db.read_bytes(), before)
+        self.assertEqual(list(original.db.parent.iterdir()), [original.db])
 
     def test_tool_handoff_during_auto_park(self):
         """覆盖暂存前后进入停放的两种顺序，原批次只在恢复后交付一次。@return 无。"""
@@ -544,8 +568,27 @@ class CheckpointTests(TestCase):
         self.assertEqual(abandoned_events[0][1].get('code'), 'agy_tui_history_cancelled')
 
     def test_compaction_auxiliary_reuses_shadow_fork_without_tools(self):
-        """剥离工具的 /compact 压缩请求通过只读 shadow_session 复用带工具主会话快照。@return 无。"""
+        """剥离工具的压缩轮借用原目录，收口后恢复原库和两份转录。@return 无。"""
         self._send([QUESTION], messages=True, tools=True)
+        main = self.actors[-1]
+        brain = main.home / interactive.TRANSCRIPT / main.resume
+        transcript = brain / 'transcript.jsonl'
+        full = brain / '.system_generated/logs/transcript_full.jsonl'
+        full.parent.mkdir(parents=True)
+        transcript.write_bytes('主对话\n'.encode())
+        before = main.db.read_bytes(), transcript.read_bytes()
+        ask = FixtureActor.ask
+
+        def append(actor, *args, **kwargs):
+            self.assertFalse(main.alive())
+            self.assertEqual(actor.folder, main.folder)
+            self.assertFalse(actor.tools)
+            for path in (transcript, full):
+                with path.open('ab') as stream:
+                    stream.write(b'shadow\n')
+            return ask(actor, *args, **kwargs)
+
+        self.enterContext(patch.object(FixtureActor, 'ask', append))
         compaction_prompt = (
             'Your task is to create a detailed summary of the conversation so far.\n'
             'CRITICAL: Respond with TEXT ONLY.'
@@ -565,6 +608,68 @@ class CheckpointTests(TestCase):
                 break
         self.assertIsNone(self.actors[-1].seed)
         self.assertEqual(self.actors[-1].resume, self.actors[0].resume)
+        self.assertEqual((main.db.read_bytes(), transcript.read_bytes()), before)
+        self.assertFalse(full.exists())
+        self.assertFalse(list((main.folder / 'shadow').iterdir()))
+
+    def test_shadow_crash_recovers_before_next_access(self):
+        """影子退出前崩溃后，下一次读取先还原原生检查点并移除遗留凭据。@return 无。"""
+        self._send([QUESTION], messages=True)
+        main = self.actors[-1]
+        self.owner.close()
+        self._start(1)
+        transcript = main.home / interactive.TRANSCRIPT / main.resume / 'transcript.jsonl'
+        transcript.parent.mkdir(parents=True)
+        transcript.write_bytes(b'main\n')
+        folder, _ = tui_supervisor._clone_shadow_checkpoint(dict(
+            folder=main.folder, source_root=main.folder, source_db=main.db, session=main.resume, step=1))
+        self.assertEqual(folder, main.folder)
+        main.db.write_bytes(b'interrupted')
+        transcript.write_bytes(b'main\nshadow\n')
+        token = main.home / interactive.TOKEN_PATH
+        token.write_bytes(b'shadow')
+        self._send([QUESTION], messages=True)
+        self.assertEqual(self.actors[-1].previous['step'], 1)
+        self.assertEqual(self.actors[-1].resume, main.resume)
+        self.assertEqual(transcript.read_bytes(), b'main\n')
+        self.assertFalse(token.exists())
+        self.assertFalse(list((main.folder / 'shadow').iterdir()))
+        self.assertEqual(self.actors[-1].db, main.db)
+
+    def test_main_preempts_shadow_before_using_workspace(self):
+        """单工位主轮打断在途影子，等退出及回滚后从原位置继续。@return 无。"""
+        self.owner.config['max_workers'] = 1
+        prefix = [QUESTION, ANSWER, QUESTION]
+        self._send(prefix, messages=True)
+        main = self.actors[-1]
+        before = main.db.read_bytes()
+        started, stopped = Event(), Event()
+        ask = FixtureActor.ask
+
+        def overlap(actor, prompt, until, cancelled, **kwargs):
+            if prompt == tui_supervisor.AWAY_SUMMARY_PROMPT:
+                ask(actor, prompt, until, cancelled, **kwargs)
+                # 首次关闭失败时，主轮须等回收线程真正关停写者。
+                actor.close = Mock(wraps=actor.close, side_effect=[OSError('仍在退出'), DEFAULT])
+                started.set()
+                if cancelled.wait(3):
+                    stopped.set()
+                    raise InputError('request_cancelled')
+                self.fail('主轮未取消在途影子')
+            self.assertTrue(stopped.is_set())
+            self.assertFalse(self.actors[-2].alive())
+            self.assertEqual(self.actors[-2].close.call_count, 2)
+            self.assertEqual(actor.db, main.db)
+            self.assertEqual(actor.db.read_bytes(), before)
+            return ask(actor, prompt, until, cancelled, **kwargs)
+
+        with patch.object(FixtureActor, 'ask', overlap):
+            away = {'role': 'user', 'parts': [{'text': tui_supervisor.AWAY_SUMMARY_PROMPT}]}
+            self.owner.submit(self._submission([*prefix, ANSWER, away], messages=True))
+            self.assertTrue(started.wait(3))
+            self._send([*prefix, ANSWER, QUESTION], messages=True)
+        self.assertFalse(self.owner.shadow_attached)
+        self.assertEqual(self.actors[-1].prompts, ['继续'])
 
     def test_upgrade_retention_matches_four_generation_lookup_window(self):
         """upgrade.db 保留窗口与监督器前 4 代检索窗对齐：连续升级不无限累积，空升过窗自动清理且保留防重凭据。@return 无。"""
