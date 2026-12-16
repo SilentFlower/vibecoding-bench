@@ -1,5 +1,5 @@
 {
   "schema_version": 1,
-  "version": "v1.60.29",
-  "changes": "- 修复 AGY V2 停放工具恢复（checkpoint_resume=parked_tool）每次生成随机工作区路径导致系统提示词首部路径漂移、前缀缓存 100% 失效的问题。同修订恢复先在同目录暂存并通过全部可用性校验后原子复用原工作区路径，前置失败不破坏原库并无缝回退冷导入。\n- 修复 AGY V2 离席摘要、建议与压缩影子轮（shadow_fork）因独立影子目录路径与主会话不一致而无法命中主会话热缓存的问题。影子轮在备份主库与转录位置后借用主会话原路径运行，收口及崩溃恢复时原子还原，主会话新请求到达时自动取消影子让路而不报 session_busy。\n- 优化网关 AGY V2 工具轮在原客户端已断开且无活跃重读订阅者时的槽位占用：具备停放能力且历史预算充足时立即主动停放释放 150 秒热等槽位，完整保留断线重连重读与续轮；预算不足时无感回退 Claim。\n- 补齐 AGY V2 在无前置模型步直接落盘 ERROR_MESSAGE 时的终态错误日志兜底（保留转录原文或 model output error 日志），不改变实时重试与拦截策略。\n- 本次随账号镜像交付 AGY 1.5.20 V2 请求内核 02226c400da5。已有账号按原摘要继续运行，启用本次 V2 修复请更新平台后在账号「请求内核」中选择上述 V2。V1 请求内核和数据库版本沿用上一版。"
+  "version": "v1.60.30",
+  "changes": "- 修复 AGY V2 会话中模型被原厂 CLI <user_information> 容器隔离路径（/native/agy-tui-sessions/.../work）误导、调用 Read/Edit/Write 等工具时错拼容器路径的问题。网关在系统词策略剥离前提取客户端真实工作目录（兼容 Claude Code # Environment / <env>、Codex 多轮 <environment_context><cwd> 及常见 Agent 的 Current working directory 声明），经私有头与能力位协商透传至 V2 监督器，在首轮、冷导入、远端压缩后、工具循环/停放恢复切目录时按 192KB 预算自动注入纠偏，旧内核与只读影子轮保持兼容隔离。\n- 修复 AGY V2 WebSearch 仅返回域名与 Google 跳转链接、缺少摘要正文导致模型无法直接获取搜索结论的问题。V2 搜索回执容错提取 Google Grounding 的 SearchWeb.summary 摘要正文，网关在无域名过滤或全部来源通过过滤时附带 text 内容块并在 SSE 中按 text_delta 标准分帧交付。\n- 本次随账号镜像交付 AGY 1.5.20 V2 请求内核 d5d2a28d6458。已有账号按原摘要继续运行，启用本次 V2 修复请更新平台后在账号「请求内核」中选择上述 V2。V1 请求内核和数据库版本沿用上一版。"
 }
