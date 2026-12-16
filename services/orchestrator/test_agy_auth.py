@@ -1,6 +1,7 @@
 """使用临时私有文件和原生驱动替身验证 AGY 管理操作，不提交模型请求。"""
 import ast
 import copy
+import hashlib
 import inspect
 import json
 import os
@@ -10,6 +11,8 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from socketserver import StreamRequestHandler, ThreadingTCPServer
+from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.parse import urlencode
@@ -372,6 +375,129 @@ class AgyAuthTests(unittest.TestCase):
             self.assertNotIn('synthetic', json.dumps(result))
             self.manager._launch.assert_called_once()
         self.manager.verify.assert_not_called()
+
+    def test_refresh_proxy_only_retries_tunnel_before_release(self):
+        """实际执行容器入口，检查握手重试、透传及交付后的断线保护。@return 无。"""
+        self.client.images.get.return_value = SimpleNamespace(labels={
+            'vibebench.agy-auth-source-sha256': SOURCE_SHA256, CANDIDATE_LABEL: 'agy,agy_tui'})
+        calls, deliveries = [], []
+
+        class Proxy(StreamRequestHandler):
+            """仅模拟 HTTP 代理在建立隧道前后的结果。"""
+
+            def handle(self):
+                """记录请求行、合成鉴权和隧道内的模拟载荷。@return 无。"""
+                line = self.rfile.readline()
+                headers = []
+                while (header := self.rfile.readline()) not in (b'\r\n', b''):
+                    headers.append(header)
+                calls.append((line, headers))
+                status = responses.pop(0)
+                if status != 200:
+                    self.wfile.write(f'HTTP/1.1 {status} Unavailable\r\nContent-Length: 0\r\n\r\n'.encode())
+                    return
+                self.wfile.write(b'HTTP/1.1 200 Connection Established\r\n\r\n')
+                deliveries.append(self.rfile.readline())
+                if not interrupt:
+                    self.wfile.write(b'completed\n')
+
+        # 合成客户端只连本机代理；以一行占位字节代替隧道内的 TLS 流量。
+        client = r"""
+import os
+from socket import create_connection
+from urllib.parse import urlsplit
+proxy = urlsplit(os.environ['HTTPS_PROXY'])
+with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
+    conn.sendall(b'CONNECT oauth2.googleapis.com:443 HTTP/1.1\r\nProxy-Authorization: Basic fixture\r\n\r\n')
+    f = conn.makefile('rb')
+    if not f.readline().startswith(b'HTTP/1.1 200 '):
+        raise SystemExit(1)
+    while f.readline() not in (b'\r\n', b''):
+        pass
+    conn.sendall(b'fixture\n')
+    if f.readline() != b'completed\n':
+        raise SystemExit(os.EX_TEMPFAIL)
+"""
+        with ThreadingTCPServer(('127.0.0.1', 0), Proxy) as server:
+            Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                for index, (statuses, interrupt, expected, sent) in enumerate((
+                        ([200], False, 0, 1), ([503, 200], False, 0, 1),
+                        ([503, 503], False, os.EX_TEMPFAIL, 0), ([407], False, 1, 0),
+                        ([200], True, 1, 1))):
+                    with self.subTest(statuses=statuses, interrupt=interrupt):
+                        calls.clear()
+                        deliveries.clear()
+                        responses = list(statuses)
+                        identity = f'{index:032x}'
+                        folder = self.manager._folder(identity)
+                        folder.mkdir(mode=0o700)
+                        state = {'kind': 'refresh', 'operation_id': identity,
+                            'proxy_url': f'http://127.0.0.1:{server.server_address[1]}'}
+                        self.manager._launch(folder, state, interactive=False, document=document(), native_args=['models'])
+                        args = self.client.containers.run.call_args.kwargs
+                        command = args['entrypoint'][:-2]
+                        with open(sys.executable, 'rb') as binary:
+                            command += [sys.executable, hashlib.file_digest(binary, 'sha256').hexdigest(), '-c', client]
+                        proc = subprocess.run(command, env={**os.environ, **args['environment']},
+                            timeout=12, capture_output=True)
+                        self.assertEqual(expected, proc.returncode, proc.stderr)
+                        self.assertEqual(calls, [(b'CONNECT oauth2.googleapis.com:443 HTTP/1.1\r\n',
+                            [b'Proxy-Authorization: Basic fixture\r\n'])] * len(statuses))
+                        self.assertEqual(deliveries, [b'fixture\n'] * sent)
+            finally:
+                server.shutdown()
+
+    def test_refresh_proxy_failure_releases_only_unchanged_unsent_operation(self):
+        """建连前失败只结束原操作，未确认、明确撤销和已落盘轮换分别沿原流程处理。@return 无。"""
+        proxy = 'http://example.invalid:8080'
+        for number, choice, expected in (
+                (1, 'unsent', 'retired'), (2, 'direct', 'needs_check'), (3, 'denied', 'reauthorization_required'),
+                (4, 'changed', 'needs_check'), (5, 'saved', 'completed'), (6, 'unknown', 'needs_check'),
+                (7, 'native_denied', 'reauthorization_required'), (8, 'other_log', 'needs_check')):
+            with self.subTest(choice=choice):
+                operation = str(number) * 32
+
+                def launch(folder, state, **kwargs):
+                    """模拟原生容器退出时的私有凭据和受控状态。@return 合成容器。"""
+                    token = copy.deepcopy(kwargs['document'])
+                    if choice == 'changed':
+                        token['token']['refresh_token'] = 'synthetic-rotated'
+                    if choice == 'saved':
+                        token = document('synthetic-rotated')
+                    self.token_file(folder, token)
+                    if choice in ('native_denied', 'other_log'):
+                        logs = folder / 'home' / TOKEN_PATH.parent / 'log'
+                        logs.mkdir()
+                        source = 'browser' if choice == 'native_denied' else 'unrelated'
+                        (logs / 'cli-current.log').write_text(
+                            f'W1216 17:04:50.143143 55 {source}.go:258] token refresh failed: oauth2: "invalid_grant"\n')
+                    code = 1 if choice in ('unknown', 'native_denied', 'other_log') else os.EX_TEMPFAIL
+                    return SimpleNamespace(wait=lambda timeout: {'StatusCode': code},
+                        logs=lambda **_: b'{"error":"invalid_grant"}' if choice == 'denied' else b'Service Unavailable')
+
+                self.manager._launch = Mock(side_effect=launch)
+                original = document()
+                target = '' if choice == 'direct' else proxy
+                if expected == 'completed':
+                    result = self.manager.refresh(operation, number, 1, original, target)
+                    self.assertEqual(result['document'], document('synthetic-rotated'))
+                else:
+                    with self.assertRaisesRegex(ValueError, '待对账'):
+                        self.manager.refresh(operation, number, 1, original, target)
+                    result = self.manager.recover(operation, number, 1, report_status=True)
+                    if expected == 'retired':
+                        self.assertEqual(result, {'retired': True, 'phase': 'retired', 'operation_id': operation,
+                            'account_id': number, 'generation': 1})
+                        restarted = AgyAuthManager(self.client, self.data, self.data, 'synthetic-image', 'bridge')
+                        self.assertEqual(restarted.recover(operation, number, 1, report_status=True), result)
+                        with self.assertRaisesRegex(ValueError, '归属不符'):
+                            restarted.recover(operation, number, 2, report_status=True)
+                        with self.assertRaises(ValueError):
+                            self.manager.refresh(operation, number, 1, original, target)
+                    else:
+                        self.assertEqual(expected, result['recovery_status'])
+                self.manager._launch.assert_called_once()
 
     def test_reserved_authorization_does_not_restart_or_revive_retired_id(self):
         """预占会话首开、重试与终止使用同一身份。@return 无。"""
@@ -753,6 +879,23 @@ class AgyAuthTests(unittest.TestCase):
         ):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 decode_cli_usage_quota(bad, 1797000000000)
+
+    def test_quota_transport_failure_does_not_require_account_verification(self):
+        """额度查询中的网络失败保留普通读取错误，避免持久化错误的验证提示。@return 无。"""
+        self.client.images.get.return_value = SimpleNamespace(labels={CANDIDATE_LABEL: 'agy,agy_tui'})
+        for code in (0, 1):
+            for cause in ('Get "https://www.googleapis.com/oauth2/v2/userinfo": Service Unavailable',
+                          'Get "https://www.googleapis.com/oauth2/v2/userinfo": dial tcp: i/o timeout',
+                          'transport error (Unavailable, HTTP 503): service unavailable'):
+                with self.subTest(code=code, cause=cause):
+                    driver = Mock()
+                    driver.wait.return_value = {'StatusCode': code}
+                    driver.logs.return_value = json.dumps({
+                        'status': 'ERROR', 'error': 'Eligibility check failed: ' + cause}).encode()
+                    self.manager._launch = Mock(return_value=driver)
+                    with self.assertRaisesRegex(ValueError, 'AGY 平台额度读取失败') as ctx:
+                        self.manager.quota(document(), '', account_id=1)
+                    self.assertNotIsInstance(ctx.exception, AgyEligibilityError)
 
     def test_epoch_zero_reset_sentinel_normalized_to_none_and_eligibility_error_mapped(self):
         """Go/proto3 零值时间戳（1970-01-01/0001-01-01）应归一化为 None；资格校验失败映射为固定安全文案。@return 无。"""

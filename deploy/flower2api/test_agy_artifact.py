@@ -411,6 +411,33 @@ with socket.create_connection((host, port)) as tunnel:
         reply += tunnel.recv(4096)
 assert heads == [b'CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n'], heads
 
+# 只重试用户信息的建连。已交付隧道中断、代理认证拒绝和模型端点都不重放。
+for target, statuses in (
+        (b'www.googleapis.com', [503, 200]), (b'www.googleapis.com', [503, 503]),
+        (b'www.googleapis.com', [407]), (b'cloudcode-pa.googleapis.com', [503])):
+    attempts = []
+    request = b'CONNECT ' + target + b':443 HTTP/1.1\r\nHost: ' + target + b':443\r\n\r\n'
+    def handshake():
+        for code in statuses:
+            connection, _ = upstream.accept()
+            with connection:
+                raw = b''
+                while b'\r\n\r\n' not in raw:
+                    chunk = connection.recv(4096)
+                    if not chunk:
+                        return
+                    raw += chunk
+                attempts.append(raw)
+                connection.sendall(b'HTTP/1.1 ' + str(code).encode() + b' Test\r\n\r\n')
+    worker = threading.Thread(target=handshake, daemon=True)
+    worker.start()
+    with socket.create_connection((host, port), timeout=3) as tunnel:
+        tunnel.sendall(request)
+        reply = tunnel.makefile('rb').readline()
+        assert reply == b'HTTP/1.1 ' + str(statuses[-1]).encode() + b' Test\r\n', reply
+    worker.join(3)
+    assert not worker.is_alive() and attempts == [request] * len(statuses), attempts
+
 def through(proxy_relay, extra=b''):
     address = proxy_relay.url.rsplit(':', 1)
     with socket.create_connection((address[0][7:], int(address[1]))) as tunnel:
@@ -3169,6 +3196,39 @@ with (patch.object(interactive.time, 'monotonic', lambda: clock[0]),
     assert line(b'E1210 02:44:25.059877 470 input_loop.go:1247] SendUserMessage failed: Eligibility check failed: region unsupported') == (
         'terminal', {'error_code': 'account_ineligible'})
     assert line(b'E1210 02:44:25.059877 470 input_loop.go:1247] SendUserMessage failed: context canceled') == ('ignored', {})
+    # 资格检查依赖的只读请求可能在建连时就失败。实时监听与事后诊断都不能据此停用账号。
+    eligibility = (b'E1216 17:02:11.611255 623 input_loop.go:1247] SendUserMessage failed: '
+                   b'send failed; already reported to the user: Eligibility check failed: ')
+    info = b'Get "https://www.googleapis.com/oauth2/v2/userinfo": '
+    for failure, expected in (
+            (info + b'Service Unavailable', 'model_proxy_error'),
+            (info + b'Bad Gateway', 'model_proxy_error'),
+            (info + b'proxyconnect tcp: dial tcp: connection refused', 'model_proxy_error'),
+            (info + b'dial tcp: lookup www.googleapis.com: no such host', 'model_dns_error'),
+            (info + b'net/http: TLS handshake timeout', 'model_tls_error'),
+            (info + b'context deadline exceeded', 'model_io_timeout'),
+            (info + b'EOF', 'model_connection_error'),
+            (b'transport error (Unavailable, HTTP 503): service unavailable', 'model_connection_error'),
+            (b'Account ineligible', 'account_ineligible'),
+            (b'Your current account is not eligible for Antigravity.', 'account_ineligible'),
+            (b'VALIDATION_REQUIRED: Verify your account to continue.', 'account_verification_required')):
+        assert line(eligibility + failure) == ('terminal', {'error_code': expected}), failure
+    home, folder, state, terminal = fixture()
+    log = folder / 'cli-20261216_170210.log'
+    append(log, b'I1216 startup')
+    watch = interactive._ExecutorWatch(home, terminal, interactive._log_cursor(home, terminal.projection))
+    attempt = interactive.AttemptDiagnostics()
+    append(log, eligibility + info + b'Service Unavailable')
+    assert not failed(watch, attempt)
+    clock[0] += interactive.EXECUTOR_SETTLE_SECONDS
+    assert failed(watch, attempt)
+    fallback = interactive.AttemptDiagnostics()
+    fallback.failure(InputError('agy_tui_native_error'), watch.cursor())
+    for sample in (attempt, fallback):
+        assert sample.facts['error_code'] == 'model_proxy_error'
+        assert sample.upstream_error() is None and 'provider_http_status' not in sample.facts
+        assert 'validation_url' not in sample.facts
+        assert 'Service Unavailable' in sample.facts['cli_error_log']
     # 冷启动早于提交偏移记录的验证链接兜底提取 + CLI panic 堆栈采集。
     home, folder, state, terminal = fixture()
     log = folder / 'cli-20261210_025000.log'

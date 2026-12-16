@@ -28,6 +28,8 @@ def main(slow: bool = False):
     fail_reply = threading.Event()
     fail_exchange_reply = threading.Event()
     fail_before_start = threading.Event()
+    fail_tunnel = threading.Event()
+    unsent_refreshes = []
     verify_identity_only = threading.Event()
     suspend_recovery = threading.Event()
     fail_authorization_start = threading.Event()
@@ -116,6 +118,14 @@ def main(slow: bool = False):
                 unstarted_refreshes.append(body['operation_id'])
                 status=503
                 result={'error':'合成请求在驱动持久化之前失败'}
+            elif action == 'refresh' and fail_tunnel.is_set():
+                # 原操作已经落盘，两次建连都在交付 OAuth 隧道前失败。
+                identity = body['operation_id']
+                unsent_refreshes.append(identity)
+                retired[identity] = {'retired': True, 'account_id': body['account_id'],
+                    'generation': body['generation'], 'operation_id': identity, 'phase': 'retired'}
+                status = 503
+                result = {'error': 'AGY 原生刷新结果待对账'}
             elif action=='refresh':
                 assert body['operation_id'] not in retired
                 counts['refresh']+=1
@@ -387,6 +397,19 @@ def main(slow: bool = False):
             prior_usage = request('GET', f'/admin/accounts/{account}')
             generation = request('GET', state_path)['generation']
             fail_reply.clear()
+            # 自动对账按原归属释放占用，保留旧凭据和代次，下一次正常请求才重新续期。
+            fail_tunnel.set()
+            request('POST', path, {'force_refresh': True}, 503)
+            for _ in range(100):
+                state = request('GET', state_path)
+                if state['phase'] == 'ready':
+                    break
+                time.sleep(.1)
+            assert (state['phase'], state['generation']) == ('ready', generation)
+            assert len(unsent_refreshes) == 1 and counts['refresh'] == 2
+            retained = request('GET', f'/admin/accounts/{account}')
+            assert all(retained[key] == prior_usage[key] for key in ('status', 'access_token', 'refresh_token'))
+            fail_tunnel.clear()
             verify_identity_only.set()
             request('POST', path, {'force_refresh': True})
             assert request('GET', state_path)['generation'] == generation + 1
@@ -522,6 +545,7 @@ def main(slow: bool = False):
                 'stale_reservation_released':True,'first_failure_retained':True,'reserved_before_link':True,
                 'reauth_proxy_after_restart':True,'proxy_revision_rejected':True,'reauth_direct':True,
                 'expired_proxy_refresh_recovered':True, 'identity_only_refresh_kept_usage':True,
+                'unsent_refresh_auto_recovered':True,
                 'concurrent_refresh_calls':1,'lost_reply_recovered':True,'restart_recovered':True,'wrong_identity_rejected':True,'manual_import_recovered':True,'reauth_original_account':True,'model_submissions':0,
                 **({'slow_refresh':slow_results} if slow else {})}))
         finally:

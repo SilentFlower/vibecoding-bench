@@ -116,6 +116,9 @@ TRANSPORT_FAILURES = (
     (b'connection refused', 'model_connection_error'),
     (b'connection reset by peer', 'model_connection_error'),
     (b'i/o timeout', 'model_io_timeout'))
+ELIGIBILITY_TRANSPORT = re.compile(
+    rb'(?:get|post) "https?://[^"]+": |\b(?:http|error|status)[: =]+5\d\d\b'
+    rb'|service unavailable|bad gateway|gateway timeout')
 # Linux 原子打开同一 PTY 的从端，避免重新按路径定位终端。
 TIOCGPTPEER = 0x5441
 ANSI = re.compile(rb'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Za-z0-9])')
@@ -773,7 +776,20 @@ def _executor_line(line, relay_refused=False):
                 or b'validation_required' in lowered
                 or b'verify your account in your browser' in lowered):
             return 'terminal', {'error_code': 'account_verification_required'}
-        if b'eligibility check failed' in lowered or b'account ineligible' in lowered:
+        _, check, cause = lowered.partition(b'eligibility check failed')
+        if check:
+            # 读取用户信息时的代理响应发生在模型调用之前。它只说明本轮连接失败，
+            # 不能把 CONNECT 的状态当成模型回包，也不能触发网关的账号停用。
+            if cause.endswith((b'": service unavailable', b'": bad gateway', b'": gateway timeout')):
+                return 'terminal', {'error_code': 'model_proxy_error'}
+            for marker, code in TRANSPORT_FAILURES:
+                if marker in cause:
+                    return 'terminal', {'error_code': code}
+            if b'context deadline exceeded' in cause:
+                return 'terminal', {'error_code': 'model_io_timeout'}
+            if ELIGIBILITY_TRANSPORT.search(cause):
+                return 'terminal', {'error_code': 'model_connection_error'}
+        if check or b'account ineligible' in lowered:
             return 'terminal', {'error_code': 'account_ineligible'}
         return 'terminal', {'error_code': 'cli_execution_error'}
     event = EXECUTOR_LINE.fullmatch(line)

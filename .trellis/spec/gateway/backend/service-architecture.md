@@ -2107,7 +2107,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 
 - 迁移追加独立定义和登记摘要，冻结旧步骤。历史行按CC读取，同邮箱跨平台可并存，同平台重复迁移失败；保留账号ID、绑定、凭据及配置。未知输入拒绝，未知存量仅可见并隔离平台操作。
 - AGY使用完整OAuth凭据及带时区expiry，通过AT-only原生已认证状态核对邮箱，不能信任文件id_token_email作为认证证明。CC专用调度、绑定、额度、遥测和预热均按平台守卫。
-- 复用账号刷新锁，锁内重读权威账号，先以原AT/RT/邮箱条件持久关闭门禁再调用唯一RT所有者。驱动按账号文件锁串行，原操作请求摘要冻结账号、代次、凭据及代理；结果未知保留同操作材料进入reconcile，不重放RT。
+- 复用账号刷新锁，锁内重读权威账号，先以原AT/RT/邮箱条件持久关闭门禁再调用唯一RT所有者。驱动按账号文件锁串行，原操作请求摘要冻结账号、代次、凭据及代理；结果未知保留同操作材料进入reconcile，不重放RT。对于原生刷新中确认 OAuth 隧道始终未交付的操作，后台通过 `recover-status` 获取 `retired=true, phase=retired`。按原账号、操作 ID 和代次校验后，`retire_agy_credentials` 清除占用并恢复 `ready`，保留原凭据及代次。
 - complete_agy_observation按原身份、原AT/RT、操作和代次CAS，在同一事务保存新AT、RT、expiry、代理、能力和新代次。失败整体回滚。同操作已提交仅确认当前同结果，禁止回写覆盖后续编辑。
 - 重授权默认继承账号当前线路。显式候选随同一原生会话冻结，经过 AT-only 账号核验后，与凭据同事务提交。提交重试校验已保存线路。原生私有回执携带实际核验路线，网关重启后可按持久操作恢复。迁移持有者仍优先。
 - 待提交的候选连接通过持久操作关联到原生授权材料，在代理目录投影为授权引用。连接修改和删除遵循引用保护，目录名称等元数据独立更新。目录引用失败时返回待核对。公开交换响应不包含代理连接。
@@ -2139,7 +2139,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 | 旧操作、错误代次、跨账号终止证明 | 拒绝解除门禁或提交 |
 | 制品字段、版本、大小或摘要不匹配 | 签发前拒绝；缺省未提供兼容读取 |
 | 同一操作的原生写者仍在运行 | 返回 `in_flight`，授权调用继续等待 |
-| 刷新材料已过期或明确拒绝 | 分别显示需要核对或重新授权，保留原操作首个失败阶段 |
+| 刷新材料已过期且缺少终止证明，或原厂明确拒绝 | 分别显示需要核对或重新授权，保留原操作首个失败阶段 |
 
 ### 5. Scenarios and Examples
 
@@ -2161,6 +2161,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 - 原生OOB启动/取消与合成身份回执分别记证据。真实Google登录、身份及刷新由具备授权测试账号的外部验收独立记录，不能用合成通过冒充真实验收，模型提交预算为0。
 - `verify_agy_accounts_api.py --slow-refresh` 验证先发刷新跨越普通等待时间与缓存锁租期、维护关闸和等待中断连。成功链接绑定新代次，原刷新只执行一次。
 - `agy_selection_*` 验证绑定、历史回执、唯一候选、备选账号及权限模型门禁。并发请求在新代提交后复用同一凭据，等候时占用并发单位为零。测试也验证截止后原刷新状态仍在。
+- `verify_agy_accounts_api.py` 验证未交付 OAuth 隧道后自动释放占用，后续续期使用新操作，原代次仅在凭据提交时递增。
 - `refresh_failure_is_reported_by_gemini_and_messages` 用 SQLite 和真实入口验证待对账错误的 HTTP 状态及公开消息。
 
 ## Scenario: Claude V2 交互式 WebSearch
@@ -2452,8 +2453,10 @@ transport.submit(prepared, body, ttfb_timeout).await
 
 ### 3. Contracts
 
-- 日志行分类：`run.go ... Run: attempt N failed (...), retrying in ...` 为 `retrying`（429 记 `provider_rate_limit`/429），原厂仍在重试；`input_loop.go ... SendUserMessage failed: <源>` 中，含 `context canceled` 为 `ignored`，含 `Verify your account to continue` / `VALIDATION_REQUIRED` / `verify your account in your browser` 归为 `account_verification_required`，含 `Eligibility check failed` / `Account ineligible` 归为 `account_ineligible`，其余归为 `cli_execution_error`；`errorreport.go ... agent executor error: generating and executing: <源>` 中，源含 `context canceled` 或 `model output error:` 为 `ignored`（分别由取消回执与原生档案收口）；`Error 400, ...` 或 `transport error (InvalidArgument, HTTP 400)` 为 `model_input`；其余为 `terminal`。终态码按 `Post "https://(daily-)cloudcode-pa..."` 的传输标记（令牌过期、DNS、TLS、代理、连接、IO 超时）、`Error NNN, Message: ..., Status: X` 或 1.5.20 实际写出的 `transport error (<驼峰状态名>, HTTP NNN): ...`（驼峰转大写下划线后核对 `PROVIDER_FAILURES`）归类；未列举的终态行（如 `invalid_grant`）诊断兜底为 `cli_execution_error`。本轮开始后 `TokenRelay` 拒绝过刷新且源含 `oauth2:` 时归为 `managed_credential_unavailable`。`conversation title generation ...` 等非执行器行不参与。
+- 日志行分类：`run.go ... Run: attempt N failed (...), retrying in ...` 为 `retrying`（429 记 `provider_rate_limit`/429），原厂仍在重试；`input_loop.go ... SendUserMessage failed: <源>` 中，含 `context canceled` 为 `ignored`，含 `Verify your account to continue` / `VALIDATION_REQUIRED` / `verify your account in your browser` 归为 `account_verification_required`，`Eligibility check failed` 带连接、代理、超时、DNS、TLS 或服务端暂时故障证据时优先归入对应传输错误，剩余 `Eligibility check failed` / `Account ineligible` 归为 `account_ineligible`，其余归为 `cli_execution_error`；`errorreport.go ... agent executor error: generating and executing: <源>` 中，源含 `context canceled` 或 `model output error:` 为 `ignored`（分别由取消回执与原生档案收口）；`Error 400, ...` 或 `transport error (InvalidArgument, HTTP 400)` 为 `model_input`；其余为 `terminal`。终态码按 `Post "https://(daily-)cloudcode-pa..."` 的传输标记（令牌过期、DNS、TLS、代理、连接、IO 超时）、`Error NNN, Message: ..., Status: X` 或 1.5.20 实际写出的 `transport error (<驼峰状态名>, HTTP NNN): ...`（驼峰转大写下划线后核对 `PROVIDER_FAILURES`）归类；未列举的终态行（如 `invalid_grant`）诊断兜底为 `cli_execution_error`。本轮开始后 `TokenRelay` 拒绝过刷新且源含 `oauth2:` 时归为 `managed_credential_unavailable`。`conversation title generation ...` 等非执行器行不参与。
 - 原厂错误日志与验证链接归集：`_ExecutorWatch` 与 `AttemptDiagnostics.failure` 按 glog 记录头和 `Caught panic:` 聚合多行记录，将触发失败的主记录及同轮去重后的额外错误（如 `http_helpers.go` 403 JSON、`server_oauth.go`、`Caught panic:`，过滤冷启动无害噪音）拼入 `cli_error_log`，并独立提取最新一条 `https://accounts.google.com/...` 至 `validation_url`（验证/权限类报错若本轮片段不含链接，兜底从同进程日志尾部提取）。未列入白名单的任意字段（如 `log`）仍在网关侧丢弃。
+- `TokenRelay` 在 HTTP 代理上对纯 `CONNECT www.googleapis.com:443` 的 502、503、504、空响应或建连异常补一次握手。模型端点和已带隧道数据的请求保持单次转发。
+- 旧 V2 上报 `account_ineligible` 时，网关 `tui_error_code(report)` 只检查 `cli_error_log` 第一行的 `SendUserMessage failed` 主因。仅在匹配 `Eligibility check failed: Get "https://www.googleapis.com/oauth2/v2/userinfo": ...` 时归为代理或连接错误。请求诊断、首个失败事件与作业收尾共用此判断。
 - AGY 账号验证/资格拦截自动暂停：网关 `gemini.rs` 收到经环境、尝试、适配修订与当前凭据代次核验的 `account_verification_required`、`account_ineligible` 或带 `https://accounts.google.com/` 验证链接的 403 `provider_permission` 时，按当前活跃状态与 `account_credential_states.generation` 条件停用账号（`status=disabled` 并写入中文 `disable_reason`），防止继续派发流量且避免旧事件覆盖重授权或人工停用；人工完成验证后在账号页启用即可清除 `disable_reason` 恢复。
 - 只读本轮：提交时记录可见的旧 `Error ID` 行与已有日志文件名。有坐标时从坐标偏移读同一文件（设备与 inode 一致）；提交时无日志或之后出现更新的新文件名（同 HOME 新进程）时，从新文件开头读。每次至多读 1 MiB，只处理以换行结束的完整行；超长残行跳到下一行。文件被替换、截短或读失败时本轮停用实时检测，沿原截止收口。
 - 判定：`terminal` 在终端已出现新 `Error ID` 的 `⚠ agent executor error:` 错误卡且回到空编辑区时立即结束；否则等 3 秒宽限，宽限到期时终端仍显示 `esc to cancel` 则最多等到 30 秒。`model_input` 宽限内由原 `_model_input_error` 以错误卡核对并抛 `ModelInputError`（保留公开 400 与字段），到期无卡才按执行器错误结束。宽限内投影了新正文或 `tool_start`、或读到 `retrying` 行时撤销待定错误。结束时以 `agy_tui_native_error` 走原失败收口，可核验的上游状态经原 `upstream_error` 投影。
@@ -2464,6 +2467,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 | 条件 | 结果 |
 | --- | --- |
 | 上游 401/403/5xx 终态行，原厂回到编辑区 | 数秒内 `agy_tui_native_error`，诊断为对应 `provider_*` 码与状态，网关返回供应商错误 |
+| 用户信息 CONNECT 持续返回 503 | `model_proxy_error`，`provider_http_status` 缺省，本轮模型提交为零，账号保持启用 |
 | 本机刷新端点拒绝后原厂写下 `oauth2:` 终态行 | 数秒内结束，诊断 `managed_credential_unavailable` |
 | 未列举的执行器终态行 | 宽限后结束，诊断 `cli_execution_error` |
 | 400 日志先于错误卡 | 等错误卡，按原 `ModelInputError` 收口；无卡时宽限后按执行器错误结束，不投影公开 400 |
@@ -2476,13 +2480,15 @@ transport.submit(prepared, body, ttfb_timeout).await
 - 正常：工具结果送达后上游返回 401，原厂写下 `agent executor error: generating and executing: transport error (Unauthenticated, HTTP 401): ...` 并显示错误卡，公开请求约 4 秒返回 401，不再等 240 秒。
 - 边界：首次 503/429 只写 `retrying` 行时实时检测不介入，原有逻辑照旧收口；原厂重试成功则正常出字。
 - 错误用法：只按 `Error NNN, Message:` 格式识别上游状态，1.5.20 实际的 `transport error (..., HTTP NNN)` 全部落成兜底码。正确处理：两种格式都按 `PROVIDER_FAILURES` 核对状态名。
+- 用户信息握手首次返回 503，第二次成功后同一用户轮只提交一次。若仅附加行出现该故障，资格拒绝仍按第一条主因处理。
 - 错误用法：读到 400 执行器行就立即失败，丢掉错误卡携带的公开字段。正确处理：宽限内等错误卡走 `ModelInputError`。
 
 ### 6. Tests Required
 
 - `test_tui_live_cli_log_ends_abandoned_turns`：分类（重试、各传输标记、两种上游格式、400、`invalid_grant`、未知终态、取消与无输出、非执行器行）；错误卡立即结束、无卡宽限、新输出撤销、生成中延长；400 先日志后卡与仅日志；无日志坐标与换进程新日志；relay 拒绝归因与超时路径归因；残行、超长行、文件替换；`_wait` 无 `owner` 时仍识别。
 - `verify_agy_native_loopback.py --executor-errors` 用真实 AGY 1.5.20 核对 401 非流式与流式快速失败、relay 拒绝刷新、20 秒慢模型正常完成、首次 503/429 只写重试行时不介入。
-- Rust `tui_diagnostic_keeps_managed_credential_code_without_status`。
+- `verify_agy_native_loopback.py --executor-errors` 同时验证首次握手失败后只提交一次用户轮、持续失败时账号保持启用、线路恢复后原账号接单。
+- Rust `tui_diagnostic_keeps_managed_credential_code_without_status`、`userinfo_transport_failure_is_not_an_account_rejection` 和 `agy_verification_and_ineligible_diagnostics_auto_disable_current_generation_only` 覆盖受控诊断、旧版首报与终态、明确限制和旧代次。
 
 ## Scenario: 反重力工具续轮与开流失败边界
 

@@ -32,6 +32,36 @@ fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> String {
     value[..end].trim_end().to_owned()
 }
 
+/// 兼容仍在运行的旧 V2 对用户信息连接错误的误报。诊断和自动停用共用同一分类。
+/// @param report 已核验归属的尝试诊断。@return 归一化后的错误码。
+pub(crate) fn tui_error_code(report: &Value) -> Option<&str> {
+    let code = report["error_code"].as_str()?;
+    if code != "account_ineligible" {
+        return Some(code);
+    }
+    // 只认触发本轮失败的首条记录，附带的历史链接或其它并发请求的错误不能改变主因。
+    let cause = report["cli_error_log"]
+        .as_str()
+        .and_then(|log| log.lines().next())
+        .and_then(|line| line.split_once("SendUserMessage failed: "))
+        .and_then(|(_, reason)| {
+            let primary = reason
+                .strip_prefix("send failed; already reported to the user: ")
+                .unwrap_or(reason);
+            primary.strip_prefix(
+                "Eligibility check failed: Get \"https://www.googleapis.com/oauth2/v2/userinfo\": ",
+            )
+        });
+    match cause {
+        Some("Service Unavailable" | "Bad Gateway" | "Gateway Timeout") => {
+            Some("model_proxy_error")
+        }
+        Some(reason) if reason.starts_with("proxyconnect tcp:") => Some("model_proxy_error"),
+        Some(reason) if !reason.is_empty() => Some("model_connection_error"),
+        _ => Some(code),
+    }
+}
+
 /// 持有一次真实AGY提交的观察归属，HTTP结束后仅补工具收口。
 pub(crate) struct AgyAttemptTrace {
     trace: TraceContext,
@@ -238,7 +268,7 @@ impl AgyAttemptTrace {
         if !report.is_object() || !self.owns_tui_attempt(envelope) {
             return false;
         }
-        let (code, status) = match report["error_code"].as_str() {
+        let (code, status) = match tui_error_code(report) {
             Some(code @ "provider_rejected_input") => (Some(code), Some(400)),
             Some(code @ "provider_authentication") => (Some(code), Some(401)),
             Some(code @ "provider_permission") => (Some(code), Some(403)),
@@ -1245,7 +1275,7 @@ mod tests {
     use sqlx::any::AnyPoolOptions;
     use uuid::Uuid;
 
-    use super::{AgyAttemptTrace, usage_metadata};
+    use super::{AgyAttemptTrace, tui_error_code, usage_metadata};
     use crate::model::account::Account;
     use crate::model::request_diagnostics::ExecutionLocation;
     use crate::service::agy_contract::{AGY_CANDIDATE_SHA256, AgyModelId, AgySystemPromptPolicy};
@@ -1924,6 +1954,49 @@ mod tests {
             .unwrap();
         assert!(mixed_diag.error_code.is_none());
         assert_eq!(mixed_diag.ready_ms, Some(42));
+    }
+
+    /// 旧 V2 的资格检查连接故障沿用网络诊断，附加行和明确拒绝保持原判断。@return 无。
+    #[tokio::test]
+    async fn userinfo_transport_failure_is_not_an_account_rejection() {
+        let first = "E1216 17:02:11.611255 623 input_loop.go:1247] SendUserMessage failed: ";
+        let unavailable = format!(
+            "{first}Eligibility check failed: Get \"https://www.googleapis.com/oauth2/v2/userinfo\": Service Unavailable"
+        );
+        let (mut observer, _store, _trace) = fixture_protocol(Some("gemini")).await;
+        let receipt = json!({
+            "type": "job_finalized", "status": "error",
+            "request_id": observer.record.attempt_id, "account_id": 7,
+            "environment_id": "synthetic-agy", "environment_generation": 3,
+            "backend": "agy_tui", "protocol_version": 2, "source_sha256": AGY_CANDIDATE_SHA256,
+            "adapter_revision": "a".repeat(64), "credential_generation": 1,
+            "tui_diagnostic": {"error_code": "account_ineligible", "cli_error_log": unavailable}
+        });
+        observer.source(&receipt);
+        assert!(observer.tui_diagnostic(&receipt));
+        let diagnostic = observer
+            .record
+            .context
+            .as_ref()
+            .unwrap()
+            .agy_tui_diagnostic
+            .as_ref()
+            .unwrap();
+        assert_eq!(diagnostic.error_code.as_deref(), Some("model_proxy_error"));
+        assert!(diagnostic.provider_http_status.is_none());
+        assert_eq!(
+            tui_error_code(&json!({
+                "error_code": "account_ineligible",
+                "cli_error_log": format!("{first}Account ineligible\n---\n{unavailable}")
+            })),
+            Some("account_ineligible")
+        );
+        assert_eq!(
+            tui_error_code(&json!({
+                "error_code": "account_verification_required", "cli_error_log": unavailable
+            })),
+            Some("account_verification_required")
+        );
     }
 
     /// 账号验证与原厂错误日志完整保留验证链接并按字节上限安全截断，非法链接与未列字段仍被丢弃。@return 无。

@@ -206,6 +206,21 @@ def extract_validation_url(text: str | None) -> str | None:
     return None
 
 
+def _check_quota_error(message: object) -> None:
+    """区分额度读取的连接失败与账号资格拦截。@param message 原厂错误。@return 无。"""
+    if not isinstance(message, str) or 'eligibility check failed' not in message.lower():
+        return
+    url = extract_validation_url(message)
+    cause = message.lower().partition('eligibility check failed')[2]
+    # 资格查询本身也依赖网络。仅真实的资格拦截允许写入账号卡片。
+    if not url and 'validation_required' not in cause and 'verify your account' not in cause and re.search(
+            r'(?:get|post) "https?://[^"]+": |\b(?:http|error|status)[: =]+5\d\d\b|service unavailable'
+            r'|bad gateway|gateway timeout|proxyconnect tcp:|no such host|x509:|connection refused'
+            r'|connection reset by peer|i/o timeout|tls handshake timeout|context deadline exceeded', cause):
+        raise ValueError('AGY 平台额度读取失败')
+    raise AgyEligibilityError(url)
+
+
 class AgyEligibilityError(ValueError):
     """AGY 账号需要完成 Google 资格验证，消息固定且仅附带白名单验证链接。"""
 
@@ -350,6 +365,32 @@ def _parse_cli_json(output: str) -> dict:
             except ValueError:
                 continue
     raise ValueError('AGY 平台额度读取失败')
+
+
+def _native_refresh_rejected(folder: Path) -> bool:
+    """只读取本次刷新进程的明确拒绝信号。@param folder 原操作目录。@return 是否需要重新授权。"""
+    # 1.5.20 的 models 命令可能只在标准输出提示登录，结构化的拒绝码留在本轮 CLI 日志内。
+    try:
+        logs = directory_fd(folder / 'home' / TOKEN_PATH.parent / 'log')
+    except OSError:
+        return False
+    try:
+        for name in os.listdir(logs):
+            if not name.startswith('cli-') or not name.endswith('.log'):
+                continue
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=logs)
+            with os.fdopen(fd, 'rb') as stream:
+                if not S_ISREG(os.fstat(fd).st_mode):
+                    continue
+                for line in iter(lambda: stream.readline(65536), b''):
+                    if re.match(rb'^[WE]\d{4} [\d:.]+ +\d+ browser\.go:\d+\] token refresh failed: oauth2: "invalid_grant"', line):
+                        return True
+    except OSError:
+        # 诊断材料缺失时保留原凭据核对流程。
+        return False
+    finally:
+        os.close(logs)
+    return False
 
 
 class AgyAuthManager:
@@ -567,7 +608,12 @@ class AgyAuthManager:
             environment.update(HTTP_PROXY=state['proxy_url'], HTTPS_PROXY=state['proxy_url'], ALL_PROXY=state['proxy_url'])
         state.update(container=name, phase='starting', source_version=source_version)
         atomic_json(folder / 'state.json', state)
-        bootstrap = 'import hashlib,os,sys; p=sys.argv[1]; f=open(p,"rb"); h=hashlib.file_digest(f,"sha256").hexdigest(); f.close(); h==sys.argv[2] or sys.exit(2); os.execv(p,[p]+sys.argv[3:])'
+        bootstrap = 'import hashlib,os,sys; p=sys.argv[1]; f=open(p,"rb"); h=hashlib.file_digest(f,"sha256").hexdigest(); f.close(); h==sys.argv[2] or sys.exit(2)\n'
+        if state['kind'] == 'refresh' and urlsplit(state['proxy_url']).scheme == 'http':
+            # 管理端把同批标准库入口交给隔离容器，保留原厂执行体核验和原代理。命令行不含凭据。
+            bootstrap += Path(__file__).with_name('agy_refresh_proxy.py').read_text(encoding='utf-8')
+        else:
+            bootstrap += 'os.execv(p,[p]+sys.argv[3:])'
         extra = {}
         if type(account_id) is int and account_id >= 1:
             extra['hostname'] = self._profile_hostname(account_id)
@@ -802,9 +848,7 @@ class AgyAuthManager:
                     failed = _parse_cli_json(raw_stdout)
                 except ValueError:
                     failed = None
-                err_text = failed.get('error') if isinstance(failed, dict) else None
-                if isinstance(err_text, str) and 'eligibility check failed' in err_text.lower():
-                    raise AgyEligibilityError(extract_validation_url(err_text)) from None
+                _check_quota_error(failed.get('error') if isinstance(failed, dict) else None)
                 raise ValueError('AGY 平台额度读取失败')
         finally:
             self._stop(state)
@@ -814,9 +858,8 @@ class AgyAuthManager:
         from agy_runtime.models import decode_cli_usage_quota
 
         decoded = _parse_cli_json(raw_stdout)
-        err_text = decoded.get('error') if isinstance(decoded, dict) and decoded.get('status') == 'ERROR' else None
-        if isinstance(err_text, str) and 'eligibility check failed' in err_text.lower():
-            raise AgyEligibilityError(extract_validation_url(err_text)) from None
+        if decoded.get('status') == 'ERROR':
+            _check_quota_error(decoded.get('error'))
         return {'platform_quota': decode_cli_usage_quota(decoded, observed_at_ms)}
 
     def verify(self, document: dict, proxy_url: str, *, include_quota: bool = False, identity_only: bool = False,
@@ -967,12 +1010,12 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
                 container = self._launch(folder, state, interactive=False, document=pending, native_args=['models'])
                 stage = 'refresh'
                 try:
-                    models_completed = container.wait(timeout=45).get('StatusCode') == 0
+                    exit_code = container.wait(timeout=45).get('StatusCode')
                 except (ReadTimeout, TimeoutError):
-                    models_completed = False
+                    exit_code = None
                     state.setdefault('first_failure', stage)
                 explicit_rejection = False
-                if not models_completed:
+                if exit_code != 0:
                     # 只识别结构化的 OAuth 拒绝标记，原生输出可能含私有数据。
                     try:
                         output = container.logs(tail=80)
@@ -983,6 +1026,8 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
                 # 原生可能已写入新凭据，随后才在模型目录卡住。确认唯一写者退出后再读取。
                 stage = 'stop_refresh'
                 self._stop(state)
+                if exit_code != 0 and not explicit_rejection:
+                    explicit_rejection = _native_refresh_rejected(folder)
                 self._sync_profile(folder / 'home', account_id)
                 stage = 'credential_file'
                 try:
@@ -992,6 +1037,14 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
                         stage, status = 'refresh', 'reauthorization_required'
                     raise
                 if datetime.fromisoformat(updated['token']['expiry'].replace('Z', '+00:00')).timestamp() <= time.time() + 60:
+                    if (exit_code == os.EX_TEMPFAIL and urlsplit(proxy_url).scheme == 'http'
+                            and not explicit_rejection and secrets.compare_digest(
+                                json.dumps(updated['token'], sort_keys=True), json.dumps(pending['token'], sort_keys=True))):
+                        # 原写者已退出、所有 OAuth 隧道均未交付，且仍是本操作的强制过期副本。
+                        # 后台凭同一操作的终止回执解除刷新占用，后续请求可重新发起正常续期。
+                        state.update(phase='retired', first_failure='refresh')
+                        atomic_json(folder / 'state.json', state)
+                        raise ValueError('AGY 原生刷新结果待对账')
                     stage, status = ('refresh', 'reauthorization_required') if explicit_rejection else (
                         'credential_expiry', 'needs_check')
                     raise ValueError('AGY 刷新后的有效期不足')
@@ -1000,6 +1053,8 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
                 stage = 'receipt'
                 return self._save_refresh_result(folder, state, updated, verified)
             except Exception:
+                if state['phase'] == 'retired':
+                    raise
                 state.setdefault('first_failure', stage)
                 state.update(phase='reconcile', recovery_status=status)
                 atomic_json(folder / 'state.json', state)

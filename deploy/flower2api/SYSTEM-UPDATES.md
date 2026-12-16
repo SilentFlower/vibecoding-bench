@@ -51,9 +51,13 @@ v1 的 `updates/v3` 保持原发行格式并续签三十天有效期。新通道
 
 带 AGY 1.5.20 配套的账号镜像在 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz` 交付普通 V1 和 V2 两份配套。正常 `v3-build` 手动构建和 `v3-release` 同批构建由 `manage.py build` 编译并核验归档，发布前验收账号镜像内的实际字节。通过已验签发行的 `v3.json` 按仓库摘要拉取账号镜像，或从同批 `v3-images.tar.gz` 校验加载，两者均可恢复这份归档。
 
-归档长 358317 字节。V1 和 V2 都提供空闲证明与监督器 RSS，配合同批发送器回收完全空闲的高 RSS 监督器。两份内核均声明账号级子代理提示能力，V2 将位置冻结在会话检查点。V2 隔离同会话的 Messages 侧路查询，并在 worker 满载时允许 `WebFetch` 工具批次主动停放。配套网关按压缩及子代理派生前的公开键识别等待工具的侧路，已停放批次按回执的待领用状态继续授予隔离资格。同会话的 Messages 作业在途时，异文、无工具、无历史的 Messages 单轮核对防重回执后使用独立临时工作区。原轮和侧路可以共用模型和系统词。同系统词网页摘要的顺序隔离由网关侧路解绑承担。V2 在 17,500 token 安全预算内优先加载原生内置工具（核心工具优先、其余按体积补位，再分配 `mcp__*` 扩展工具），其余工具可通过 MCP 资源按需读取定义并调用；多工具批次在首个调用完成绑定后即交付有效外部调用，由 `deliver()` 承接原厂串行派发的后续工具。使用原厂默认系统词时，V2 保留空的 Agent 正文，惰性工具的加载指引随首轮或冷导入提交。原厂压缩越过上次指引或账号提醒的位置后，若仍在工具循环内则随紧接着的 MCP 工具回包补注一次，否则随下一条新用户消息补注一次。冷导入时，账号短提醒随当前问题或工具续答提示提交。V2 实时监控同时识别 `input_loop.go` 的 `SendUserMessage failed:`（含账号验证/资格拦截），并将完整多行原厂错误日志与验证链接随 `agy_tui_diagnostic` 关联至对应请求；同时记录写前各就绪阶段毫秒数与 `pre_write_stage` 诊断。
+归档长 359023 字节。V1 和 V2 都提供空闲证明与监督器 RSS，配合同批发送器回收完全空闲的高 RSS 监督器。两份内核均声明账号级子代理提示能力，V2 将位置冻结在会话检查点。V2 隔离同会话的 Messages 侧路查询，并在 worker 满载时允许 `WebFetch` 工具批次主动停放。配套网关按压缩及子代理派生前的公开键识别等待工具的侧路，已停放批次按回执的待领用状态继续授予隔离资格。同会话的 Messages 作业在途时，异文、无工具、无历史的 Messages 单轮核对防重回执后使用独立临时工作区。原轮和侧路可以共用模型和系统词。同系统词网页摘要的顺序隔离由网关侧路解绑承担。V2 在 17,500 token 安全预算内优先加载原生内置工具（核心工具优先、其余按体积补位，再分配 `mcp__*` 扩展工具），其余工具可通过 MCP 资源按需读取定义并调用；多工具批次在首个调用完成绑定后即交付有效外部调用，由 `deliver()` 承接原厂串行派发的后续工具。使用原厂默认系统词时，V2 保留空的 Agent 正文，惰性工具的加载指引随首轮或冷导入提交。原厂压缩越过上次指引或账号提醒的位置后，若仍在工具循环内则随紧接着的 MCP 工具回包补注一次，否则随下一条新用户消息补注一次。冷导入时，账号短提醒随当前问题或工具续答提示提交。V2 实时监控同时识别 `input_loop.go` 的 `SendUserMessage failed:`（含账号验证/资格拦截），并将完整多行原厂错误日志与验证链接随 `agy_tui_diagnostic` 关联至对应请求；同时记录写前各就绪阶段毫秒数与 `pre_write_stage` 诊断。
 
-本批 V2 配套修复两项线上体验问题：（1）网关在账号系统词策略剥离前提取客户端真实工作目录（支持 Claude Code `# Environment`/`<env>`、Codex 多轮 `<environment_context><cwd>` 与常见 Agent `Current working directory:` 声明），经受信任私有头 `x-v3-agy-tui-client-cwd` 与监督器能力位 `tui_client_cwd_hint` 协商透传至 V2 监督器，在首轮、冷导入、远端压缩后、工具循环/停放恢复切目录时按 192KB 预算自动注入 `<system-reminder>` 纠偏，消除原厂 CLI `<user_information>` 容器隔离路径 `/native/agy-tui-sessions/.../work` 对工具文件路径的污染，且只读影子轮保持零注入；（2）`headless_search` 容错提取 Google Grounding `SearchWeb.summary` 摘要正文，网关在无域名过滤或全部来源通过过滤时附带 `text` 内容块并在 SSE 中按 `text_delta` 分帧，修复 Claude Code `WebSearch` 仅剩域名与跳转链接、缺少摘要正文的问题。已有账号按原摘要继续运行，启用本次 V2 修复时请在账号的「请求内核」中选择与本批清单相符的 V2。
+本批 V2 对用户信息查询的 HTTP 代理握手故障补试一次。持续故障按网络错误收口，账号保持原状态，线路恢复后可以继续接单。网关兼容旧 V2 对同一连接错误的误报。明确的账号资格限制和 Google 验证仍按原策略处理。启用握手重试时，在账号「请求内核」中选择本批 V2。已有账号按原摘要继续运行。
+
+原生续期只在 HTTP 代理交付 OAuth 隧道前补试一次。两次建连均失败时，管理端核对原生进程已结束、凭据仍为本轮强制过期副本、原厂没有明确拒绝刷新，随后终止本次操作。网关按原账号、操作和代次解除占用，后续请求可重新续期。结果不明时沿用原操作对账，明确拒绝刷新时需要重新授权。
+
+前一批 V2 配套修复两项线上体验问题：（1）网关在账号系统词策略剥离前提取客户端真实工作目录（支持 Claude Code `# Environment`/`<env>`、Codex 多轮 `<environment_context><cwd>` 与常见 Agent `Current working directory:` 声明），经受信任私有头 `x-v3-agy-tui-client-cwd` 与监督器能力位 `tui_client_cwd_hint` 协商透传至 V2 监督器，在首轮、冷导入、远端压缩后、工具循环/停放恢复切目录时按 192KB 预算自动注入 `<system-reminder>` 纠偏，消除原厂 CLI `<user_information>` 容器隔离路径 `/native/agy-tui-sessions/.../work` 对工具文件路径的污染，且只读影子轮保持零注入；（2）`headless_search` 容错提取 Google Grounding `SearchWeb.summary` 摘要正文，网关在无域名过滤或全部来源通过过滤时附带 `text` 内容块并在 SSE 中按 `text_delta` 分帧，修复 Claude Code `WebSearch` 仅剩域名与跳转链接、缺少摘要正文的问题。已有账号按原摘要继续运行，启用本次 V2 修复时请在账号的「请求内核」中选择与本批清单相符的 V2。
 
 本批前序 V2 停放工具恢复（`checkpoint_resume=parked_tool`）在通过全部可用性校验后原子复用原工作区路径，不再每次生成随机工作区目录；只读影子轮（`shadow_fork`）在主会话空闲加锁并备份原库与两份转录位置后借用主会话同路径运行，收口及崩溃恢复时原子还原原库与转录，并在主轮并发到达时主动取消影子让路，消除路径漂移导致的系统词前缀缓存失效。同时，当无前置模型步直接落盘 `ERROR_MESSAGE` 导致 `cli_execution_error` 时，在终态诊断兜底保留原厂报错正文或 `model output error:` 日志。配套网关对客户端已断开且无活跃重读订阅者的可停放工具轮提前走 `tuiPark` 主动停放并释放热等槽位，历史预算不足时无感回退 `Claim` 且完整保留断线重连重读。已有账号按原摘要继续运行，启用本次 V2 修复时请在账号的「请求内核」中选择与本批清单相符的 V2。
 
@@ -96,12 +100,12 @@ agy_registration_archive=agy-1.5.20-registered-candidates.tar.gz
 )
 (
     cd "$agy_registration_dir"
-    printf '%s  %s\n' e55d7966a67854fc3718a007dc557bd5bba5bc317f5e392a5e2f786a121cfa14 "$agy_registration_archive" | sha256sum -c -
+    printf '%s  %s\n' 5ce295fe3e878899199d830a81b89428eadcdcda20b9938fc3e3181eb83db1b8 "$agy_registration_archive" | sha256sum -c -
     tar --no-same-owner -xzf "$agy_registration_archive"
 )
 for agy_kernel in \
     3184a90c105e63453b55da97ea7b5268eb3f468f5285f5a904c557d6ea76af70 \
-    d5d2a28d645870fa59c4ebffc1529611b93821d9c100ee3608d0ea9030f02119; do
+    61467997cbc9dc0dcf6c8c79df038645bb27b0bf4f56b482c1d206cbd8a51a3f; do
     sudo python3 -B deploy/flower2api/manage.py stage-agy-kernel --env "$AGY_ENV_FILE" \
         --environment-id "$AGY_ENVIRONMENT_ID" --source "$agy_registration_dir/$agy_kernel/agy_runtime"
 done

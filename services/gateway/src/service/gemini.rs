@@ -47,7 +47,7 @@ use crate::service::agy_contract::{
     AGY_CANDIDATE_SHA256, AGY_REQUEST_SECONDS, AGY_REQUEST_VERSION, AgyAccessSnapshot, AgyModelId,
     AgyOperation, AgySession, AgySystemPromptPolicy, AgyToolContinuationMode,
 };
-use crate::service::diagnostics::agy::AgyAttemptTrace;
+use crate::service::diagnostics::agy::{AgyAttemptTrace, tui_error_code};
 use crate::service::diagnostics::{
     self, CURRENT_LOG_MODE, CURRENT_TRACE, RequestTraceGuard, TraceContext,
 };
@@ -7212,7 +7212,7 @@ fn agy_auto_disable_reason(
     };
     let validation_url =
         AccountService::sanitize_agy_validation_url(report["validation_url"].as_str());
-    match report["error_code"].as_str() {
+    match tui_error_code(report) {
         Some("account_verification_required") => Some(AgyAutoDisable {
             disable_reason: "账号需完成 Google 验证",
             eligibility_error: AGY_ELIGIBILITY_ERROR_MESSAGE,
@@ -15862,6 +15862,31 @@ async fn agy_verification_and_ineligible_diagnostics_auto_disable_current_genera
             })
         }
     };
+
+    // 升级期间保留的旧工作进程仍会发出错误的资格码，首报和收尾都要保护账号。
+    for kind in ["error", "job_finalized"] {
+        let event = make_event(
+            kind,
+            json!({
+                "error_code": "account_ineligible",
+                "cli_error_log": "E1216 17:02:11.611255 623 input_loop.go:1247] SendUserMessage failed: send failed; already reported to the user: Eligibility check failed: Get \"https://www.googleapis.com/oauth2/v2/userinfo\": Service Unavailable\n---\nE1216 17:02:11.612345 623 server_oauth.go:112] Validation failed"
+            }),
+        );
+        assert!(
+            !maybe_disable_agy_account(
+                &account_svc,
+                &event,
+                attempt_id,
+                account.id,
+                Some(&location),
+                5
+            )
+            .await
+        );
+    }
+    let still_active = store.get_by_id(account.id).await.unwrap();
+    assert_eq!(still_active.status, AccountStatus::Active);
+    assert!(still_active.usage_data["platform_quota"]["eligibility_error"].is_null());
 
     // 普通 403（不含 Google 验证链接）与不匹配的归属/旧代次不触发停用。
     let plain_403 = make_event(

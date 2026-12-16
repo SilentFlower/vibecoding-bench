@@ -389,6 +389,8 @@ class Upstream(BaseHTTPRequestHandler):
 class Proxy(BaseHTTPRequestHandler):
     """将允许的官方目标域终止到隔离TLS夹具，禁止建立外部连接。"""
 
+    userinfo_failures = 0
+
     def log_message(self,*args):
         """保持连接日志脱敏。@param args 日志参数。@return 无。"""
 
@@ -397,6 +399,12 @@ class Proxy(BaseHTTPRequestHandler):
         host,port=self.path.rsplit(':',1)
         require(port=='443' and host in {'cloudcode-pa.googleapis.com','daily-cloudcode-pa.googleapis.com',
             'oauth2.googleapis.com','play.googleapis.com','aicode.googleapis.com','www.googleapis.com'},'原生请求偏离本地夹具允许的目标')
+        if host == 'www.googleapis.com' and Proxy.userinfo_failures != 0:
+            # None 模拟代理持续不可用，正数仅拒绝指定次数的握手。
+            if Proxy.userinfo_failures is not None:
+                Proxy.userinfo_failures -= 1
+            self.send_error(503)
+            return
         self.send_response(200,'Connection Established')
         self.end_headers()
         self.wfile.flush()
@@ -3557,13 +3565,28 @@ def verify_executor_errors(request, wait_idle, request_ids, candidate):
         stopped = b'event: message_stop' in raw if stream else status == 200 and b'"stop_reason"' in raw
         return {'status': status, 'stopped': stopped, 'error_event': b'event: error' in raw,
                 'elapsed': elapsed, 'calls': len(Upstream.calls) - before,
+                # 原厂会另外提交 checkpoint，按请求类型单独核对用户轮。
+                'main_calls': sum(call['body'].get('requestType') == 'custom_agent' for call in Upstream.calls[before:]),
                 'error_stage': value['request'].get('error_stage'), 'error_code': diagnostic.get('error_code'),
                 'provider_http_status': diagnostic.get('provider_http_status'),
                 'body': raw[-300:].decode(errors='replace'),
                 'lines': [line for key, line in executor_log_shapes('/native/agy-tui-sessions').items() if key not in seen]}
 
+    Proxy.userinfo_failures = 1
     results = {'warm': turn('AGY_EXECUTOR_WARM')}
     require(results['warm']['status'] == 200 and results['warm']['stopped'], f'预热轮失败：{results["warm"]}')
+    require(Proxy.userinfo_failures == 0 and results['warm']['main_calls'] == 1, '首次用户信息握手失败后应只提交一次用户轮')
+    Proxy.userinfo_failures = None
+    try:
+        blocked = results['userinfo'] = turn('AGY_USERINFO_UNAVAILABLE')
+        require(blocked['error_code'] == 'model_proxy_error' and not blocked['stopped']
+                and blocked['calls'] == 0 and blocked['provider_http_status'] is None, f'资格检查网络错误分类失败：{blocked}')
+    finally:
+        Proxy.userinfo_failures = 0
+    status, raw = request('/admin/accounts/1', admin=True)
+    require(status == 200 and json.loads(raw)['status'] == 'active', '资格检查网络错误误停了账号')
+    resumed = results['userinfo_recovered'] = turn('AGY_USERINFO_RECOVERED')
+    require(resumed['stopped'] and resumed['main_calls'] == 1, f'连接恢复后原账号接单异常：{resumed}')
     # 线上镜像与内核均声明长流时，绑定按 1800 秒投影公开 SSE；首输出截止仍是 120 秒。
     Binding.tui_stream = True
     def executor_lines(result):

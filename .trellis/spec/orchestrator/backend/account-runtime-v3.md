@@ -2790,7 +2790,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - V2 监督事件沿 `protocol=agy-account-supervisor`、`schema_version=1` 核对原账号、环境、代次、来源、后端、协议和适配修订。就绪核对环境登记摘要。配置受信账号目录后，只有带具体作业 UUID 的 `native_event`、`job_finalized` 或 `rejected` 可报告该作业的其他有效修订。诊断只按合法修订建立执行身份。缺少该证据的尝试保持未知。
 - 待切记录由后台对账强制收口。`force_switch_lease` 先取网关排他许可，新请求在网关排队，原请求最多等待 `FORCE_DRAIN_SECONDS=30`。仍有活动时向所属节点发 `kernel-interrupt`（节点重启原发送器容器），再等 `FORCE_SETTLE_SECONDS=60` 后认领并写入。网关已无活动且发送器仍持有工具等待（`kernel-apply` 回 `busy`）时，在同一排他许可内中断，取最新租约后重新提交一次。两处中断都在开始前续租，阻塞期间每 10 秒续租。`kernel-interrupt` 在节点上重启后最多等 30 秒，直到新发送器能回报活动才返回。超时或旧节点不认识该操作时按 `KernelBusy` 保留待切。管理 POST 只试一次空闲切换；按精确摘要切换（`AgyKernelSelection`）经 `select_kernel` 统一由中央持有网关排他许可并派发 `kernel-apply` 到所属节点，远端节点不直连网关，忙时释放许可返 409，节点回执失联保留许可至到期并返 503。
 - 工具回填的原监督器缺失、已关闭或报告 `previous_tool_turn_missing` 时，发送器返回 `AgyToolTurnMissing`。网关据此标记原工具轮已收口，并按持久历史恢复。
-- 启用 AGY 的构建输出 `runtime-build/agy-registration`，向账号镜像交付 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz`。两套模块与各自的 `kernel.json` 共同归档。登记摘要、归档长度和 SHA-256 由 `services/orchestrator/agy_kernel_release.py` 固定。当前归档长 353071 字节，SHA-256 为 `0637a333491fa93b76079cccabcff4fcdd0e50160c25fe49e11cda96cba1e0ca`。已验签镜像与离线包的恢复流程见[系统更新 SOP](../../../../deploy/flower2api/SYSTEM-UPDATES.md)。
+- 启用 AGY 的构建输出 `runtime-build/agy-registration`，向账号镜像交付 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz`。两套模块与各自的 `kernel.json` 共同归档。登记摘要、归档长度和 SHA-256 由 `services/orchestrator/agy_kernel_release.py` 固定。当前归档长 359023 字节，SHA-256 为 `5ce295fe3e878899199d830a81b89428eadcdcda20b9938fc3e3181eb83db1b8`。已验签镜像与离线包的恢复流程见[系统更新 SOP](../../../../deploy/flower2api/SYSTEM-UPDATES.md)。
 
 ### 4. Validation & Error Matrix
 
@@ -3450,7 +3450,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 ### 3. Contracts
 
 - **统一 `agy-1.5.20` 认证与单容器 `/usage` 额度**：镜像具备 `vibebench.agy-runtime-1520-candidates` 标签时，`authorization`/`refresh`/`import`/`verification`/`quota` 统一使用镜像内置 `/usr/local/bin/agy-1.5.20`（校验 `CANDIDATE_SHA256`；老镜像回退 1.5.9）。额度探测改用单容器 `agy-1.5.20 -p /usage`，避免后台 Language Server 回环 RPC + SIGKILL；缺失 1.5.20 标签或模型目录时自动回退完整 `verify`（本地 RPC 超时 20s，瞬时空响应/失败同 LS 内重试 1 次）。
-- **持久非敏感设备骨架与字段归一化**：为每个 AGY 账号维护 `profiles/account-{id}/state` 非敏感设备骨架（仅白名单文件 `installation_id`、`jetski_state.pbtxt`、`onboarding` 等，严禁落盘凭据/日志并防符号链接逃逸）并复用账号环境冻结的 `fingerprint.hostname`，全链路透传 `account_id`。`agy_runtime/models.py` 将 `GetAvailableModels` 缺失 `remaining_fraction` 但具合法 `resetTime` 的 proto3 零值还原为 `0.0`（共享桶 oneof 缺失仍保持 `None`），并将 `<= 1970-01-01T00:00:00Z` 零值哨兵重置时间归一化为 `None`。`AgyAuthManager.quota()` 仅放行 `https://accounts.google.com/` 精确白名单验证链接（禁 fragment/控制字符/超长/假后缀），将 `Google Eligibility check failed` 映射为受控错误码 `eligibility_check_failed`。
+- **持久非敏感设备骨架与字段归一化**：为每个 AGY 账号维护 `profiles/account-{id}/state` 非敏感设备骨架（仅白名单文件 `installation_id`、`jetski_state.pbtxt`、`onboarding` 等，严禁落盘凭据/日志并防符号链接逃逸）并复用账号环境冻结的 `fingerprint.hostname`，全链路透传 `account_id`。`agy_runtime/models.py` 将 `GetAvailableModels` 缺失 `remaining_fraction` 但具合法 `resetTime` 的 proto3 零值还原为 `0.0`（共享桶 oneof 缺失仍保持 `None`），并将 `<= 1970-01-01T00:00:00Z` 零值哨兵重置时间归一化为 `None`。`AgyAuthManager.quota()` 仅放行 `https://accounts.google.com/` 精确白名单验证链接（禁 fragment/控制字符/超长/假后缀），通过 `_check_quota_error` 统一分类正常退出和异常退出的额度错误。资格检查遇连接或服务端暂时故障时返回普通额度读取失败。明确验证要求、有效验证链接及其余资格拦截沿用 `eligibility_check_failed`。
 - **V2 监督器握手、150s 主动停放与本地拒调恢复**：`supervisor_ready` 握手声明 `tui_credential_relay = owner.relay is not None`，且 `native_tui_credential_relay` 与 `original.relay_enabled` 同口径。工具热等待达 `MCP_HOT_WAIT_SECONDS = 150`（为原厂 180s MCP 超时预留 30s 裕量）且未超 1h 停放上限时主动触发 `ParkToolTurn`；`tui_caller_tools.py`/`interactive.py` 投递前执行 `native_turn_expired()` 二次校验防盲写 `reply-*`。`CallerTools.observe()` 与 `_ToolProgress.consume()` 按下表核对本地拒调。普通非建议轮次遇空 `PLANNER_RESPONSE` 暂存 `pending_empty_step` 并在 `EMPTY_OUTPUT_RETRY_GRACE_SECONDS = 2.0` 内宽限重试；内置工具参数对齐按 `INTERNAL_TOOL_DB_TIMEOUT = 1.5` 并剥离 `toolSummary` 后宽松比对。
 - **AstrBot 追问**　对已完成的 Gemini 原生轮，`_astrbot_history_key(contents, last)` 只允许用户轮末尾独立的 4.30.4 固定追问分片匹配 `ASTRBOT_STEER_SHA`。原始 `history_key` 与归档内容保持完整。仅将省略该分片的等价整段摘要写入 `astrbot_history_key` 和分叉索引。普通系统提醒、图片及调用历史仍须一致。
 - **受管安装**　`clear_work_copies(..., upgrade=True)` 只在角色停机后按 `session.json.restart` 交接对话库与 WAL，并在空闲期间经历连续升级时保留前次已安全交接的 `upgrade.db`；只要目标仍保持同二进制（`source_sha256` 一致）的 V2 TUI 后端，换 V2 Python 内核修订同样保留。远端在安装门禁内通过 `fence_for_install` 执行，二次摘除仅保留已交接副本；普通停机、账号迁移、退役与回退沿原清理路径。新代无已有状态时通过 `_find_upgrade_checkpoint` 在最近数代与同二进制相邻修订目录中定位并核对模型、`source_sha256`、工具、提示、历史和防重回执。
@@ -3501,15 +3501,17 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 
 ### 1. Scope / Trigger
 
-AGY 原生刷新已落盘后首次身份读取失败，或 V2 的 Gemini、Messages 作业在正文写入前等待附件确认。两个阶段都由原操作持有者恢复，避免重复消费刷新令牌和重复提交模型输入。
+AGY 原生刷新在建立 OAuth 隧道时失败、落盘后首次身份读取失败，或 V2 的 Gemini、Messages 作业在正文写入前等待附件确认。恢复由原操作持有者负责，避免重复消费刷新令牌和重复提交模型输入。
 
 ### 2. Signatures
 
 - `AgyAuthManager.refresh(identity, account_id, generation, document, proxy_url)` 在原账号锁内调用 `_recover_refresh(folder, state)`。
+- 仅 `kind=refresh` 且代理协议为 HTTP 时，执行体摘要校验通过后由 `agy_refresh_proxy.py` 运行一次原厂 `models`。容器私有退出码 `os.EX_TEMPFAIL` 表示代理握手失败且本轮从未交付 OAuth 隧道。原厂非零退出码统一映射为 1。
 - `interactive.ATTACHMENT_RECOVERY = True` 时，监督器向 `Conversation.ask(..., restart_image=image)` 传本轮持有的执行体描述符。上一轮的描述符随作业结束释放。
 
 ### 3. Contracts
 
+- 仅对 `CONNECT oauth2.googleapis.com:443` 在收到 502、503、504、空响应或建连异常时沿原代理补一次握手。交付其他响应之前先记录隧道可能已被使用。后续 TLS 字节只透传一次。
 - 唯一刷新写者退出且落盘凭据有效后，首次 `identity_check` 异常记录 `first_failure`，按原线路用访问令牌再核验一次。回执沿用原操作号、账号和代次，网关核对身份后按原事务提交。
 - `_wait_attachment_count` 按编辑框定位附件栏，输入队列排空且数量符合预期才推进。清空和每张图片分别计时。无进展时从 250 毫秒起按倍数延长重绘间隔。无关输出不重置计时。原截止与取消持续有效。
 - `tui_diagnostic.attachment_expected` 和 `attachment_observed` 是可选非负整数，记录最近一次停滞。目标为零表示等待清空。实际值缺省表示暂时读不到。网关只投影计数，旧回执仍可处理。
@@ -3518,6 +3520,9 @@ AGY 原生刷新已落盘后首次身份读取失败，或 V2 的 Gemini、Messa
 
 | 条件 | 处理 |
 | --- | --- |
+| 私有退出码为 75、写者已停止、令牌内容与强制过期副本一致且无明确拒绝 | 原操作持久化 `phase=retired` 和 `first_failure=refresh`。同操作通过 `recover-status` 重读终止证明 |
+| 原厂明确 `invalid_grant` 且缺少有效新材料 | `reauthorization_required`。除结构化输出外，仅识别本次私有日志中 `browser.go` 的原生刷新拒绝记录 |
+| 已经交付隧道、结果未知或材料改变 | 继续按同一操作核对。凭据有效时只用访问令牌核验身份 |
 | 只读核验持续失败 | 保留同操作的 `reconcile` 材料，交给后台对账。明确 OAuth 拒绝沿用原重授权分支 |
 | 单步无进展达到 `ATTACHMENT_STALL_SECONDS = 12` | 在正文写入前关闭旧终端，按原会话重新就绪并发现工具，依次重装历史图和当前图，最多重建一次 |
 | 新终端再次停滞 | 通过 `BeforeSendRejected` 恢复原检查点，允许同文重试 |
@@ -3525,10 +3530,13 @@ AGY 原生刷新已落盘后首次身份读取失败，或 V2 的 Gemini、Messa
 
 ### 5. Scenarios and Examples
 
+代理首次返回 503、第二次建连成功时，原厂只发送一次刷新。仅凭 `Service Unavailable` 文本或过期副本推断令牌尚未提交会造成重放风险。必须同时核对容器握手证明、写者退出和本轮凭据。
+
 三张图每张 5 秒确认，整组可正常提交。若第二张停滞后恢复，成功回执可同时包含 `{"attachment_expected":2,"attachment_observed":1,"images_attached_ms":13500}`。在原终端重粘可能造成重复图片，应在新终端从第一张开始载入。
 
 ### 6. Tests Required
 
+- `test_agy_auth.py` 验证首次握手失败、持续失败、代理拒绝、交付后断线、明确撤销、已轮换材料和重启恢复。额度查询区分网络故障与真实验证要求。
 - `test_agy_auth.py` 验证轮换后首次身份为空、并发观察和同操作重读，刷新进程只启动一次。
 - `test_tui_request_recovery.py` 联合注入身份失败和附件停滞，核对顺序与单次收件。覆盖慢图、取消、热续轮、持续异常后同文重试和纯文追问。
 

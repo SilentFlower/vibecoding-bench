@@ -161,8 +161,24 @@ class TokenRelay:
                     _TokenRequest(secured, ('127.0.0.1', 0), self)
                 return
             if self.upstream is not None and self.upstream.scheme == 'http':
-                remote = socket.create_connection(self.address, timeout=10)
-                remote.sendall(self._authorized(head))
+                request = self._authorized(head)
+                if parts[:2] == ['CONNECT', 'www.googleapis.com:443'] and head.find(b'\r\n\r\n') == len(head) - 4:
+                    # 用户信息检查只在尚无隧道数据时补一次握手。模型端点和已交付的 TLS 流走原路径。
+                    try:
+                        remote = socket.create_connection(self.address, timeout=10)
+                        remote.sendall(request)
+                        with remote.makefile('rb', buffering=0) as response:
+                            status = response.readline(len(b'HTTP/1.1 503 '))
+                    except OSError:
+                        status = b''
+                    if status and status.split()[1:2] not in ([b'502'], [b'503'], [b'504']):
+                        connection.sendall(status)
+                    elif remote is not None:
+                        remote.close()
+                        remote = None
+                if remote is None:
+                    remote = socket.create_connection(self.address, timeout=10)
+                    remote.sendall(request)
             elif self.upstream is not None and len(parts) == 3 and parts[0] == 'CONNECT':
                 host, _, port = parts[1].rpartition(':')
                 try:
