@@ -31,7 +31,7 @@ use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use futures_util::future::{BoxFuture, Shared, WeakShared};
 use futures_util::stream::{empty, unfold};
 use futures_util::{FutureExt, StreamExt};
@@ -350,6 +350,63 @@ const AGY_TUI_TOOL_HISTORY_VERIFIED_HEADER: &str = "x-v3-agy-tui-tool-history-ve
 const AGY_MESSAGES_HISTORY_HEADER: &str = "x-v3-agy-messages-history";
 const AGY_TUI_PROJECTION_HEADER: &str = "x-v3-agy-tui-projection";
 const AGY_NATIVE_DEFAULTS_HEADER: &str = "x-v3-agy-native-defaults";
+// 旧发送器自动忽略该私有头；使用无填充 base64url 编码 UTF-8 路径，兼容中文和 Windows 路径。
+const AGY_TUI_CLIENT_CWD_HEADER: &str = "x-v3-agy-tui-client-cwd";
+const AGY_CLIENT_CWD_MAX_BYTES: usize = 4096;
+
+/// 校验客户端声明的工作目录是否为无控制字符的绝对路径，绝不用于宿主或容器目录访问。
+/// @param text 候选路径。@return Unix/Windows/UNC 绝对路径且无控制字符时为真。
+pub(super) fn absolute_client_path(text: &str) -> bool {
+    let b = text.as_bytes();
+    let drive =
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\');
+    let unc = text
+        .strip_prefix(r"\\")
+        .and_then(|tail| tail.split_once('\\'))
+        .is_some_and(|(server, rest)| {
+            !matches!(server, "" | "?" | ".")
+                && rest
+                    .split('\\')
+                    .next()
+                    .is_some_and(|share| !share.is_empty())
+        });
+    (text.starts_with('/') || drive || unc) && !text.chars().any(char::is_control)
+}
+
+/// 从独立行 `<cwd>...</cwd>` 标签中提取唯一合法绝对路径。@param text 有边界文本。@return 路径或空。
+pub(super) fn cwd_from_cwd_tag(text: &str) -> Option<&str> {
+    let mut declarations = text.match_indices("<cwd>");
+    let (index, tag) = declarations.next()?;
+    let (dir, tail) = text[index + tag.len()..].split_once("</cwd>")?;
+    if !text[..index].rsplit('\n').next()?.trim().is_empty()
+        || !tail.split('\n').next()?.trim().is_empty()
+        || declarations.next().is_some()
+    {
+        return None;
+    }
+    let dir = dir.trim();
+    absolute_client_path(dir).then_some(dir)
+}
+
+/// 编码客户端工作目录供受信任私有头透传。@param cwd 已校验的客户端路径。@return 无填充 base64url 文本。
+pub(super) fn encode_agy_client_cwd(cwd: &str) -> String {
+    URL_SAFE_NO_PAD.encode(cwd.as_bytes())
+}
+
+/// 解码受信任网关传来的客户端工作目录头。@param headers 已鉴权私有请求头。@return 合法目录或空。
+pub(super) fn decode_agy_client_cwd(headers: &HeaderMap) -> Option<String> {
+    let mut values = headers.get_all(AGY_TUI_CLIENT_CWD_HEADER).iter();
+    let raw = values.next()?.to_str().ok()?;
+    if values.next().is_some() || raw.is_empty() || raw.len() > AGY_CLIENT_CWD_MAX_BYTES * 2 {
+        return None;
+    }
+    let decoded = URL_SAFE_NO_PAD.decode(raw).ok()?;
+    if decoded.is_empty() || decoded.len() > AGY_CLIENT_CWD_MAX_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(decoded).ok()?;
+    (!text.chars().any(char::is_control)).then_some(text)
+}
 
 /// 读取受信网关传来的唯一会话身份，拒绝重复或冲突的写入权限。
 /// @param headers 已鉴权的私有请求头。@return 主会话、只读快照、匿名或格式错误。
@@ -400,6 +457,39 @@ fn agy_shadow_header_is_read_only_and_unambiguous() {
         agy_tui_session(&headers).unwrap(),
         Some(AgySession::Main(&key))
     );
+}
+
+/// 客户端工作目录私有头支持 UTF-8 / Windows 路径无损编解码，并拒绝重复、控制字符与非法编码。@return 无。
+#[test]
+fn agy_client_cwd_header_roundtrips_utf8_and_rejects_malformed() {
+    let mut headers = HeaderMap::new();
+    assert_eq!(decode_agy_client_cwd(&headers), None);
+    for path in [
+        "/root/project/xhgj-ai-workorders",
+        "/root/项目/工作区",
+        r"C:\Users\开发者\workspace",
+    ] {
+        headers.insert(
+            AGY_TUI_CLIENT_CWD_HEADER,
+            HeaderValue::from_str(&encode_agy_client_cwd(path)).unwrap(),
+        );
+        assert_eq!(decode_agy_client_cwd(&headers).as_deref(), Some(path));
+    }
+    headers.append(
+        AGY_TUI_CLIENT_CWD_HEADER,
+        HeaderValue::from_str(&encode_agy_client_cwd("/other")).unwrap(),
+    );
+    assert_eq!(decode_agy_client_cwd(&headers), None);
+    headers.insert(
+        AGY_TUI_CLIENT_CWD_HEADER,
+        HeaderValue::from_str(&encode_agy_client_cwd("/bad\npath")).unwrap(),
+    );
+    assert_eq!(decode_agy_client_cwd(&headers), None);
+    headers.insert(
+        AGY_TUI_CLIENT_CWD_HEADER,
+        HeaderValue::from_static("!!!not-base64!!!"),
+    );
+    assert_eq!(decode_agy_client_cwd(&headers), None);
 }
 
 /// 核对可信 sender 在原生提交前的拒绝。@param response 绑定的私有响应。
@@ -1151,7 +1241,7 @@ impl PreparedTransport {
         }
         Ok(())
     }
-    /// 在既有受信绑定中提交AGY请求。@param request_id 公共请求身份。@param api_token_id 调用方。@param snapshot AT-only快照。@param model 公开模型。@param native_model 观测枚举。@param body 操作正文。@param system_prompt_policy 本HTTP冻结的账号策略。@param deadline 原单调截止。@param capture 采集策略。@param full_egress 保存完整脱敏出站正文。@param gif_frames 冻结的 GIF 策略。@param disable_safety_filtering 冻结的原生安全策略。@param operation 目标操作。@param session 私有调用方会话键。@param previous_tool_attempt 已核验的原工具尝试。@param streaming 公开入口是否为 SSE。@param messages_history 是否为 Messages 历史。@param tui_tool_followup 是否为 V2 独立追问。@param tui_tool_history_verified 旧工具结果是否已与持久回执核对。@param tui_history_fork 本次是否使用独立原生工作区。@param credential_relay 热续轮交给本机刷新端点的当前代次快照。@return 持续到原生作业收口的私有事件流。
+    /// 在既有受信绑定中提交AGY请求。@param request_id 公共请求身份。@param api_token_id 调用方。@param snapshot AT-only快照。@param model 公开模型。@param native_model 观测枚举。@param body 操作正文。@param system_prompt_policy 本HTTP冻结的账号策略。@param deadline 原单调截止。@param capture 采集策略。@param full_egress 保存完整脱敏出站正文。@param gif_frames 冻结的 GIF 策略。@param disable_safety_filtering 冻结的原生安全策略。@param operation 目标操作。@param session 私有调用方会话键。@param previous_tool_attempt 已核验的原工具尝试。@param streaming 公开入口是否为 SSE。@param messages_history 是否为 Messages 历史。@param tui_tool_followup 是否为 V2 独立追问。@param tui_tool_history_verified 旧工具结果是否已与持久回执核对。@param tui_history_fork 本次是否使用独立原生工作区。@param credential_relay 热续轮交给本机刷新端点的当前代次快照。@param client_cwd 客户端声明的本机初始主工作目录（仅用于 AGY V2 提示纠偏）。@return 持续到原生作业收口的私有事件流。
     pub(super) async fn send_agy(
         &self,
         request_id: &str,
@@ -1175,6 +1265,7 @@ impl PreparedTransport {
         tui_tool_history_verified: bool,
         tui_history_fork: bool,
         credential_relay: Option<AgyAccessSnapshot>,
+        client_cwd: Option<&str>,
     ) -> Result<reqwest::Response, AppError> {
         if system_prompt_policy.use_native_defaults && body.get("systemInstruction").is_some() {
             return Err(AppError::Internal("AGY 默认系统段投影不完整".into()));
@@ -1219,6 +1310,7 @@ impl PreparedTransport {
             messages_history: false,
             tui_tool_followup,
             tui_tool_history_verified: false,
+            client_cwd: None,
             tui_history_fork,
             gif_frames,
             disable_safety_filtering,
@@ -1266,6 +1358,11 @@ impl PreparedTransport {
         }
         if full_egress {
             request = request.header("x-v3-agy-egress-body", "full");
+        }
+        if operation == AgyOperation::Generate
+            && let Some(cwd) = client_cwd
+        {
+            request = request.header(AGY_TUI_CLIENT_CWD_HEADER, encode_agy_client_cwd(cwd));
         }
         timeout_at(deadline, request.send())
             .await
@@ -5421,6 +5518,10 @@ async fn agy_operation(
         submission.tui_tool_history_verified = headers
             .get(AGY_TUI_TOOL_HISTORY_VERIFIED_HEADER)
             .is_some_and(|value| value == "1");
+        // 只读影子轮与非 V2 生成不注入工作目录纠偏，保持原会话缓存与隔离语义。
+        submission.client_cwd = (tui_generation && !matches!(session, Some(AgySession::Shadow(_))))
+            .then(|| decode_agy_client_cwd(&headers))
+            .flatten();
         if matches!(session, Some(AgySession::Shadow(_)))
             && (previous_tool_attempt.is_some()
                 || submission.tui_tool_followup
@@ -7145,10 +7246,10 @@ mod tests {
     /// 只有绑定声明受管刷新的 V2 生成信封携带当前代次快照，搜索和旧绑定保持原形状。@return 无。
     #[tokio::test]
     async fn agy_submission_carries_the_relay_snapshot_only_when_negotiated() {
-        let captured = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
-        let record = |captured: Arc<std::sync::Mutex<Vec<Value>>>| {
-            move |Json(body): Json<Value>| async move {
-                captured.lock().unwrap().push(body);
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<(HeaderMap, Value)>::new()));
+        let record = |captured: Arc<std::sync::Mutex<Vec<(HeaderMap, Value)>>>| {
+            move |headers: HeaderMap, Json(body): Json<Value>| async move {
+                captured.lock().unwrap().push((headers, body));
                 StatusCode::OK
             }
         };
@@ -7165,10 +7266,12 @@ mod tests {
             expires_at: now_ms() as i64 + 600_000,
             email: "agy@example.invalid".into(),
         };
-        for (negotiated, operation, expected) in [
-            (false, AgyOperation::Generate, false),
-            (true, AgyOperation::Search, false),
-            (true, AgyOperation::Generate, true),
+        let main_key = "a".repeat(64);
+        let shadow_key = "b".repeat(64);
+        for (negotiated, operation, session, cwd, expected_relay, expected_cwd) in [
+            (false, AgyOperation::Generate, Some(AgySession::Main(&main_key)), Some("/root/project/xhgj-ai-workorders"), false, Some("/root/project/xhgj-ai-workorders")),
+            (true, AgyOperation::Search, None, Some("/root/project/xhgj-ai-workorders"), false, None),
+            (true, AgyOperation::Generate, Some(AgySession::Shadow(&shadow_key)), Some("/root/project/xhgj-ai-workorders"), true, Some("/root/project/xhgj-ai-workorders")),
         ] {
             let mut transport = PreparedTransport::agy_tui_test_fixture(
                 7,
@@ -7193,7 +7296,7 @@ mod tests {
                     false,
                     false,
                     operation,
-                    None,
+                    session,
                     None,
                     false,
                     false,
@@ -7201,17 +7304,31 @@ mod tests {
                     false,
                     false,
                     Some(snapshot("current", 2)),
+                    cwd,
                 )
                 .await
                 .unwrap();
-            let body = captured.lock().unwrap().pop().unwrap();
+            let (headers, body) = captured.lock().unwrap().pop().unwrap();
             assert_eq!(body["credential_snapshot"]["access_token"], "original");
             assert_eq!(
                 body.get("credential_relay")
                     .map(|relay| relay["access_token"].clone()),
-                expected.then(|| json!("current")),
+                expected_relay.then(|| json!("current")),
                 "{negotiated} {}",
                 operation.path()
+            );
+            assert_eq!(decode_agy_client_cwd(&headers).as_deref(), expected_cwd);
+            // 同步核对接收端对影子会话的剥离逻辑：Shadow 会话即使收到私有头也必须置空。
+            let parsed_session = agy_tui_session(&headers).unwrap();
+            let effective = (operation == AgyOperation::Generate
+                && !matches!(parsed_session, Some(AgySession::Shadow(_))))
+                .then(|| decode_agy_client_cwd(&headers))
+                .flatten();
+            assert_eq!(
+                effective.as_deref(),
+                (operation == AgyOperation::Generate
+                    && !matches!(session, Some(AgySession::Shadow(_))))
+                    .then_some("/root/project/xhgj-ai-workorders")
             );
         }
         server.abort();
@@ -9038,6 +9155,7 @@ mod tests {
                     false,
                     false,
                     false,
+                    None,
                     None,
                 )
                 .await

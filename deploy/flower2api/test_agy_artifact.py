@@ -1953,7 +1953,7 @@ with tempfile.TemporaryDirectory() as folder:
 
         def submit(contents, session, *, explicit=False, system_policy=policy, declarations=tools, **fields):
             request = str(uuid4())
-            body = {'contents': contents, 'tools': declarations}
+            body = {'contents': contents, **({'tools': declarations} if declarations else {})}
             if explicit:
                 body['systemInstruction'] = {'parts': [{'text': client_system}]}
             placement = {'user_reminder_index': 0} if explicit else {'use_native_defaults': True}
@@ -2052,6 +2052,104 @@ with tempfile.TemporaryDirectory() as folder:
             assert state['lazy_hint_step'] == state['step'] - 1
             _, state = advance('e' * 64, [], '仅预加载工具', False, system_policy=native['system_policy'])
             assert 'lazy_hint_step' not in state
+
+            # 携带 client_cwd 的会话（含无工具编码问答）：首轮注入、热续轮不重注、远程压缩与目录变化各补注一次；无目录声明的纯聊天不污染。
+            cwd_one = '/root/project/xhgj-ai-workorders'
+            cwd_two = '/root/project/vibecoding-bench'
+            cwd_hint_one = f'<system-reminder>\n{interactive.client_cwd_hint(cwd_one)}\n</system-reminder>'
+            cwd_hint_two = f'<system-reminder>\n{interactive.client_cwd_hint(cwd_two)}\n</system-reminder>'
+            cwd_scope = 'f' * 64
+            prefix, state = advance(cwd_scope, [], '首轮压缩', True, reminder=cwd_hint_one,
+                                    system_policy=native['system_policy'], client_cwd=cwd_one)
+            assert (state['cwd_hint_step'], state['cwd_hint_cwd'], state['checkpoint_step']) == (0, cwd_one, 1)
+            prefix, state = advance(cwd_scope, prefix, '压缩后新问题', True, reminder=cwd_hint_one,
+                                    system_policy=native['system_policy'], client_cwd=cwd_one)
+            assert (state['cwd_hint_step'], state['cwd_hint_cwd']) == (3, cwd_one)
+            prefix, state = advance(cwd_scope, prefix, '热续不重注', False,
+                                    system_policy=native['system_policy'], client_cwd=cwd_one)
+            assert (state['cwd_hint_step'], state['cwd_hint_cwd']) == (3, cwd_one)
+            prefix, state = advance(cwd_scope, prefix, '切换工作目录', True, reminder=cwd_hint_two,
+                                    system_policy=native['system_policy'], client_cwd=cwd_two)
+            assert state['cwd_hint_cwd'] == cwd_two and state['cwd_hint_step'] > 3
+            _, state_no_tools_cwd = advance('1' * 64, [], '无工具编码问答也纠偏目录', True, reminder=cwd_hint_one,
+                                            system_policy=native['system_policy'], declarations=[], client_cwd=cwd_one)
+            assert state_no_tools_cwd['cwd_hint_cwd'] == cwd_one and type(state_no_tools_cwd['cwd_hint_step']) is int
+            _, state_plain_chat = advance('6' * 64, [], '无目录声明纯聊天不污染', False,
+                                          system_policy=native['system_policy'], declarations=[])
+            assert 'cwd_hint_step' not in state_plain_chat and 'cwd_hint_cwd' not in state_plain_chat
+
+            # 旧检查点缺少 cwd_hint_step 时，下一轮自动补注并落盘；非法 client_cwd 静默降级不报错。
+            legacy_cwd_scope = '2' * 64
+            legacy_prefix, legacy_state = advance(legacy_cwd_scope, [], '旧检查点首轮', False,
+                                                  system_policy=native['system_policy'], client_cwd='/bad\npath')
+            assert 'cwd_hint_step' not in legacy_state
+            supervisor.atomic_json(checkpoint_path(), {**legacy_state, 'structured_history': True})
+            legacy_prefix, legacy_state = advance(legacy_cwd_scope, legacy_prefix, '旧检查点补注', True,
+                                                  reminder=cwd_hint_one, system_policy=native['system_policy'],
+                                                  client_cwd=cwd_one)
+            assert legacy_state['cwd_hint_cwd'] == cwd_one and type(legacy_state['cwd_hint_step']) is int
+
+            # 191,900 字节合法长正文遇可选 CWD 提示超 192KB 原厂上限时静默跳过，保全用户输入不返回 400。
+            long_text = 'a' * 191900
+            _, long_state = advance('3' * 64, [], long_text, False,
+                                    system_policy=native['system_policy'], client_cwd=cwd_one)
+            assert 'cwd_hint_step' not in long_state and 'cwd_hint_cwd' not in long_state
+
+            # 冷导入含 1 张历史图片 + 贴近 192KB 边界正文，初判刚好卡在 192KB 内，但追加历史附件说明后超限；
+            # 监督器须在 native_history 确定历史图片数后撤回 CWD 提示，确保最终送入 Conversation.ask <= 192KB。
+            import base64, struct, zlib
+            def _png_chunk(tag, payload):
+                return struct.pack('>I', len(payload)) + tag + payload + struct.pack('>I', zlib.crc32(tag + payload) & 0xffffffff)
+            tiny_png = base64.b64encode(
+                b'\x89PNG\r\n\x1a\n'
+                + _png_chunk(b'IHDR', struct.pack('>IIBBBBB', 1, 1, 8, 2, 0, 0, 0))
+                + _png_chunk(b'IDAT', zlib.compress(b'\x00\x00\x00\x00'))
+                + _png_chunk(b'IEND', b'')
+            ).decode()
+            cwd_hint_a = f'<system-reminder>\n{interactive.client_cwd_hint("/project/A")}\n</system-reminder>'
+            boundary_len = 192000 - len(f'<USER_REQUEST>\n\n\n{cwd_hint_a}\n</USER_REQUEST>\n'.encode()) - 10
+            boundary_text = 'a' * boundary_len
+            img_history = [
+                {'role': 'user', 'parts': [{'text': '看图'}, {'inlineData': {'mimeType': 'image/png', 'data': tiny_png}}]},
+                row('收到', 'model'),
+                row(boundary_text),
+            ]
+            img_state = settle(submit(img_history, '5' * 64, system_policy=native['system_policy'], client_cwd='/project/A'))
+            img_prompt, (_, hist_imgs) = sent[-1]
+            assert len(hist_imgs) == 1
+            assert img_prompt == boundary_text
+            img_note = f'\n\n附件按顺序排列，前 {len(hist_imgs)} 张是旧对话中编号的图片。'
+            assert len(('<USER_REQUEST>\n' + interactive.editor_prompt(img_prompt) + img_note + '\n</USER_REQUEST>\n').encode()) <= 192000
+            assert 'cwd_hint_step' not in img_state and 'cwd_hint_cwd' not in img_state
+
+            # 停放工具回填允许省略 tools，监督器从 parked_tool 恢复工具声明后按新目录注入纠偏（冷导入路径）。
+            parked_scope = '4' * 64
+            parked_seed = [row('停放前问题')]
+            parked_req = submit(parked_seed, parked_scope, system_policy=native['system_policy'], client_cwd=cwd_one)
+            parked_state = settle(parked_req)
+            assert parked_state['cwd_hint_cwd'] == cwd_one
+            parked_path = checkpoint_path()
+            with owner.condition:
+                owner.idle.pop(parked_path.parent.name, None)
+            parked_doc = supervisor.read_private(parked_path)
+            parked_doc.update(
+                phase='empty',
+                parked_tool={
+                    'expires_at_ms': now + 60000,
+                    'credential_generation': 1,
+                    'tool_definitions': interactive.tool_definitions({'tools': tools}),
+                    'prefix_count': 1,
+                    'prefix_key': supervisor._history_key(parked_seed),
+                    'calls': [call],
+                    'model_key': supervisor._history_key([tool_model]),
+                },
+            )
+            supervisor.atomic_json(parked_path, parked_doc)
+            parked_receipt = [*parked_seed, tool_model, tool_result]
+            resumed = settle(submit(parked_receipt, parked_scope, system_policy=native['system_policy'],
+                                    declarations=[], client_cwd=cwd_two))
+            resumed_prompt, _ = sent[-1]
+            assert cwd_hint_two in resumed_prompt and resumed['cwd_hint_cwd'] == cwd_two
         finally:
             owner.close()
 """
@@ -2274,12 +2372,14 @@ with tempfile.TemporaryDirectory() as folder:
                 assert receipts[-1].get('status') == 'completed', receipts
                 return supervisor.read_private(owner.sessions / next(reversed(owner.idle)) / 'session.json')
 
-        def run_tool_chain(scope, *, system_policy=policy, client_system=None, use_native_defaults=True):
+        def run_tool_chain(scope, *, system_policy=policy, client_system=None, use_native_defaults=True,
+                           initial_cwd=None, backfill_cwds=None):
             delivered_batches.clear()
             contents = [row('长工具链')]
             tool_waiting.clear()
+            initial_extra = {'client_cwd': initial_cwd} if initial_cwd is not None else {}
             waiting = submit(contents, scope, system_policy=system_policy, client_system=client_system,
-                             use_native_defaults=use_native_defaults)
+                             use_native_defaults=use_native_defaults, **initial_extra)
             texts = ('首步工具', '压缩后第二步工具', '第三步工具', '二次压缩后第四步工具')
             for idx in range(1, 5):
                 assert tool_waiting.wait(5), f'第 {idx} 步工具未进入等待'
@@ -2291,9 +2391,12 @@ with tempfile.TemporaryDirectory() as folder:
                                                                              'response': {'result': f'r{idx}'}}}]}]
                 owner.finish_tools({'request_id': str(uuid4()), 'previous_request_id': waiting, 'api_token_id': 3,
                                     'body': {'contents': contents, 'tools': lazy_tools}}, Event())
+                step_cwd = backfill_cwds[idx - 1] if backfill_cwds else None
+                step_extra = {'client_cwd': step_cwd} if step_cwd is not None else {}
                 waiting = submit(contents, scope, system_policy=system_policy, client_system=client_system,
                                  use_native_defaults=use_native_defaults,
-                                 previous_tool_attempt=waiting, previous_tool_revision=owner.revision)
+                                 previous_tool_attempt=waiting, previous_tool_revision=owner.revision,
+                                 **step_extra)
             state = settle(waiting)
             return [*contents, row('工具链结束', 'model')], state
 
@@ -2328,6 +2431,21 @@ with tempfile.TemporaryDirectory() as folder:
             assert delivered_batches[3][-1]['system_reminder'] == short_reminder
             assert state_b['reminder_step'] > state_b['checkpoint_step']
             assert 'lazy_hint_step' not in state_b
+
+            # 场景 C：热工具循环中回填更换目录 /project/A -> /project/B，立刻补注新目录且后续两次压缩均补注 /project/B。
+            cwd_a, cwd_b = '/project/A', '/project/B'
+            cwd_hint_b = f'<system-reminder>\n{interactive.client_cwd_hint(cwd_b)}\n</system-reminder>'
+            scope_c = 'c' * 64
+            prefix_c, state_c = run_tool_chain(scope_c, initial_cwd=cwd_a, backfill_cwds=[cwd_b, None, None, None])
+            assert len(delivered_batches) == 4
+            assert delivered_batches[0][-1]['system_reminder'] == cwd_hint_b
+            assert delivered_batches[1][-1]['system_reminder'] == short_reminder + '\n\n' + lazy_hint + '\n\n' + cwd_hint_b
+            assert 'system_reminder' not in delivered_batches[2][-1]
+            assert delivered_batches[3][-1]['system_reminder'] == short_reminder + '\n\n' + lazy_hint + '\n\n' + cwd_hint_b
+            assert state_c['cwd_hint_cwd'] == cwd_b and state_c['cwd_hint_step'] > state_c['checkpoint_step']
+            before_c = len(sent_prompts)
+            settle(submit([*prefix_c, row('同目录追问')], scope_c, client_cwd=cwd_b))
+            assert len(sent_prompts) == before_c + 1 and sent_prompts[-1] == '同目录追问'
         finally:
             owner.close()
 """
@@ -6772,6 +6890,116 @@ with tempfile.TemporaryDirectory() as root_dir:
         branch_state_after = json.loads((owner.sessions / branch_scope / 'session.json').read_text(encoding='utf-8'))
         assert branch_state_after.get('history_prompt_key') is True
         assert main_state_path.read_bytes() == main_state_before
+"""
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
+                       check=True)
+
+    def test_tui_headless_search_extracts_summary_from_search_web_trajectory(self) -> None:
+        """V2 独立搜索从 SearchWeb protobuf 提取来源与摘要正文，缺省或空白摘要按旧形态省略。@return 无。"""
+        candidate = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        orchestrator = artifact.REPO / 'services/orchestrator'
+        program = """
+import io, json, sqlite3, sys, tempfile, threading, time, uuid
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[2])
+sys.path.insert(0, sys.argv[1])
+from agy_runtime import headless_search
+
+def varint(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7f
+        n >>= 7
+        out.append(b | (0x80 if n else 0))
+        if not n:
+            return bytes(out)
+
+def field(num, data):
+    raw = data.encode() if isinstance(data, str) else data
+    return varint((num << 3) | 2) + varint(len(raw)) + raw
+
+def make_db(home, conversation, query, sources, summary=None):
+    db_path = home / '.gemini/antigravity-cli/conversations' / (conversation + '.db')
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    search_pb = field(1, query)
+    for url, title in sources:
+        doc = field(1, url) + (field(4, title) if title else b'')
+        search_pb += field(3, doc)
+    if summary is not None:
+        search_pb += field(4, summary)
+    any_pb = field(1, 'type.googleapis.com/exa.cortex.core.tools.SearchWeb') + field(2, search_pb)
+    step_pb = field(140, field(2, field(6, any_pb)))
+    db = sqlite3.connect(db_path)
+    try:
+        db.execute('CREATE TABLE trajectory_meta (cascade_id TEXT)')
+        db.execute('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)')
+        db.execute('INSERT INTO trajectory_meta VALUES (?)', (conversation,))
+        db.execute('INSERT INTO steps VALUES (1, 132, 3, 0, ?)', (step_pb,))
+        db.commit()
+    finally:
+        db.close()
+
+class FakeProcess:
+    def __init__(self, events):
+        raw = ''.join(json.dumps(e, ensure_ascii=False) + '\\n' for e in events).encode()
+        self.stdout = io.BytesIO(raw)
+    def wait(self, timeout=None):
+        return 0
+
+with tempfile.TemporaryDirectory() as tmp:
+    home = Path(tmp)
+    conv1 = str(uuid.uuid4())
+    query = 'cindy github'
+    url = 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/fixture'
+    make_db(home, conv1, query, [(url, 'github.com')], summary='makecindy/cindy 摘要正文[1]')
+    sources, summary = headless_search._sources(home, conv1, 1, query)
+    assert sources == [{'url': url, 'title': 'github.com'}], sources
+    assert summary == 'makecindy/cindy 摘要正文[1]', summary
+
+    events = [
+        {'event': 'step_update', 'step_update': {
+            'step_type': 'tool', 'tool_name': 'search_web', 'state': 'DONE',
+            'conversation_id': conv1, 'step_index': 1, 'tool_info': {'parameters': {'query': query}},
+        }},
+        {'event': 'result', 'result': {
+            'status': 'SUCCESS', 'conversation_id': conv1,
+            'usage': {'input_tokens': 20, 'output_tokens': 5, 'thinking_tokens': 2, 'cache_read_tokens': 4},
+        }},
+    ]
+    orig_events = headless_search._events
+    try:
+        headless_search._events = lambda proc, until, cancelled: iter(events)
+        receipt = headless_search._receipt(FakeProcess(events), home, query, time.monotonic() + 10, threading.Event())
+        assert receipt['sources'] == [{'url': url, 'title': 'github.com'}], receipt
+        assert receipt['summary'] == 'makecindy/cindy 摘要正文[1]', receipt
+        assert receipt['usage'] == {'input_tokens': 16, 'cache_read_input_tokens': 4, 'output_tokens': 7}, receipt
+
+        # 无 summary 字段或仅空白时不附带 summary 键
+        for blank in (None, '   \\n '):
+            conv_blank = str(uuid.uuid4())
+            make_db(home, conv_blank, query, [(url, 'github.com')], summary=blank)
+            blank_events = [
+                {'event': 'step_update', 'step_update': {
+                    'step_type': 'tool', 'tool_name': 'search_web', 'state': 'DONE',
+                    'conversation_id': conv_blank, 'step_index': 1, 'tool_info': {'parameters': {'query': query}},
+                }},
+                {'event': 'result', 'result': {
+                    'status': 'SUCCESS', 'conversation_id': conv_blank,
+                    'usage': {'input_tokens': 10, 'output_tokens': 3, 'thinking_tokens': 0, 'cache_read_tokens': 0},
+                }},
+            ]
+            headless_search._events = lambda proc, until, cancelled, ev=blank_events: iter(ev)
+            blank_receipt = headless_search._receipt(FakeProcess(blank_events), home, query, time.monotonic() + 10, threading.Event())
+            assert 'summary' not in blank_receipt, blank_receipt
+
+        # 异常 UTF-8 字节的 summary 容错解码，绝不阻断正常搜索。
+        conv_bad = str(uuid.uuid4())
+        make_db(home, conv_bad, query, [(url, 'github.com')], summary=b'ok-' + bytes([255]) + b'-tail')
+        bad_sources, bad_summary = headless_search._sources(home, conv_bad, 1, query)
+        assert bad_sources == [{'url': url, 'title': 'github.com'}] and 'ok-' in bad_summary and 'tail' in bad_summary
+    finally:
+        headless_search._events = orig_events
 """
         subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(candidate), str(orchestrator)],
                        check=True)

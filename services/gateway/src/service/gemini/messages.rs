@@ -698,8 +698,15 @@ pub(super) fn tool_stream(mut message: Value) -> Response {
     );
     for (index, block) in blocks.as_array().into_iter().flatten().enumerate() {
         let mut block = block.clone();
-        let input = if block["type"] == "server_tool_use" {
-            Some(replace(&mut block["input"], json!({})))
+        let delta = if block["type"] == "server_tool_use" {
+            let input = replace(&mut block["input"], json!({}));
+            Some(json!({"type":"input_json_delta","partial_json":input.to_string()}))
+        } else if block["type"] == "text" {
+            // 与 Anthropic 官方及 CC V2 对齐：text 块起始置空，正文通过 text_delta 交付。
+            let text = replace(&mut block["text"], json!(""));
+            text.as_str()
+                .filter(|text| !text.is_empty())
+                .map(|text| json!({"type":"text_delta","text":text}))
         } else {
             None
         };
@@ -708,12 +715,11 @@ pub(super) fn tool_stream(mut message: Value) -> Response {
             "content_block_start",
             json!({"type":"content_block_start","index":index,"content_block":block}),
         );
-        if let Some(input) = input {
+        if let Some(delta) = delta {
             event(
                 &mut output,
                 "content_block_delta",
-                json!({"type":"content_block_delta","index":index,
-                "delta":{"type":"input_json_delta","partial_json":input.to_string()}}),
+                json!({"type":"content_block_delta","index":index,"delta":delta}),
             );
         }
         event(

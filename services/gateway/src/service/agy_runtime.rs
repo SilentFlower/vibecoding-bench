@@ -71,6 +71,7 @@ struct Controller {
     history_fork: AtomicBool,
     shadow_session: AtomicBool,
     credential_relay: AtomicBool,
+    client_cwd_hint: AtomicBool,
     byte_budget: Arc<Semaphore>,
 }
 
@@ -627,6 +628,7 @@ impl AgyPool {
             history_fork: AtomicBool::new(false),
             shadow_session: AtomicBool::new(false),
             credential_relay: AtomicBool::new(false),
+            client_cwd_hint: AtomicBool::new(false),
             byte_budget: Arc::new(Semaphore::new(64 * 1024)),
         });
         let (ready_sender, ready_receiver) = oneshot::channel();
@@ -707,6 +709,10 @@ impl AgyPool {
                         );
                         controller.credential_relay.store(
                             backend == "agy_tui" && event["tui_credential_relay"] == true,
+                            Ordering::Release,
+                        );
+                        controller.client_cwd_hint.store(
+                            backend == "agy_tui" && event["tui_client_cwd_hint"] == true,
                             Ordering::Release,
                         );
                         let _ = sender.send(());
@@ -794,6 +800,9 @@ impl AgyPool {
         if let Some(relay) = submission.credential_relay {
             value["credential_relay"] = serde_json::to_value(relay).map_err(|_| unavailable())?;
         }
+        if let Some(cwd) = submission.client_cwd {
+            value["client_cwd"] = Value::String(cwd);
+        }
         self.run_job(
             config,
             config_path,
@@ -863,6 +872,12 @@ impl AgyPool {
         {
             // 旧内核仍按原快照运行，新代次只是可选的刷新来源。
             value.as_object_mut().unwrap().remove("credential_relay");
+        }
+        if value.get("client_cwd").is_some()
+            && !controller.client_cwd_hint.load(Ordering::Acquire)
+        {
+            // 旧内核不支持工作目录纠偏字段，静默剥离以保持滚动升级兼容。
+            value.as_object_mut().unwrap().remove("client_cwd");
         }
         if value.get("tui_history_fork").is_some()
             && !controller.history_fork.load(Ordering::Acquire)
@@ -1124,10 +1139,15 @@ for line in sys.stdin:
         json!({"retirable":true,"active":0,"jobs":0,"controls":0,"idle_workers":0,"tool_waiting":0})
     }
 
-    /// 用实际子进程核对新旧监督器协商，旧内核收到的辅助轮须保持匿名。@return 无。
+    /// 用实际子进程独立核对各监督器能力位协商，旧内核收到的新字段须被静默剥离。@return 无。
     #[tokio::test]
     async fn agy_shadow_key_requires_verified_supervisor_capability() {
-        for enabled in [false, true] {
+        for (shadow_enabled, cwd_enabled) in [
+            (false, false),
+            (true, false),
+            (false, true),
+            (true, true),
+        ] {
             let root = guard(
                 temp_dir().join(format!("agy-shadow-{}", Uuid::new_v4())),
                 |path| {
@@ -1152,7 +1172,7 @@ config = json.loads(Path(sys.argv[-1]).read_text())
 binding = {k: config[k] for k in ('account_id', 'environment_id', 'environment_generation',
                                   'source_sha256', 'adapter_revision')}
 binding.update(protocol='agy-account-supervisor', schema_version=1, backend='agy_tui', protocol_version=2)
-caps = {'tui_shadow_session': True} if Path(__file__).with_suffix('.enabled').exists() else {}
+caps = json.loads(Path(__file__).with_suffix('.caps.json').read_text())
 print(json.dumps(dict(binding, type='supervisor_ready', **caps)), flush=True)
 for line in sys.stdin:
     request = json.loads(line)
@@ -1163,9 +1183,18 @@ for line in sys.stdin:
 "#,
             )
             .unwrap();
-            if enabled {
-                fs::write(root.join("agy_runtime/tui_supervisor.enabled"), []).unwrap();
+            let mut caps = serde_json::Map::new();
+            if shadow_enabled {
+                caps.insert("tui_shadow_session".into(), Value::Bool(true));
             }
+            if cwd_enabled {
+                caps.insert("tui_client_cwd_hint".into(), Value::Bool(true));
+            }
+            fs::write(
+                root.join("agy_runtime/tui_supervisor.caps.json"),
+                Value::Object(caps).to_string(),
+            )
+            .unwrap();
             // 池按登记路径核验身份，合成进程只从测试临时目录启动。
             let mut config = fixture.clone();
             let registered = config.agy.as_mut().unwrap();
@@ -1197,7 +1226,29 @@ for line in sys.stdin:
             assert!(received.get("client_session").is_none());
             assert_eq!(
                 received["shadow_session"].as_str(),
-                enabled.then_some(key.as_str())
+                shadow_enabled.then_some(key.as_str())
+            );
+
+            // 主会话与 client_cwd 独立核对能力门控，避免与只读影子轮互斥组合混测。
+            let cwd_id = Uuid::new_v4().to_string();
+            let cwd_response = pool
+                .run_job(
+                    &config,
+                    "",
+                    cwd_id.clone(),
+                    1,
+                    json!({"type":"submit","request_id":cwd_id,"messages_history":true,"client_session":key,"client_cwd":"/root/project/xhgj-ai-workorders"}),
+                    Instant::now() + Duration::from_secs(3),
+                )
+                .await
+                .unwrap();
+            let cwd_body = to_bytes(cwd_response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let cwd_event: Value = serde_json::from_slice(&cwd_body).unwrap();
+            assert_eq!(
+                cwd_event["received"]["client_cwd"].as_str(),
+                cwd_enabled.then_some("/root/project/xhgj-ai-workorders")
             );
             pool.shutdown_idle().await;
         }
@@ -1387,6 +1438,7 @@ for line in sys.stdin:
             history_fork: AtomicBool::new(false),
             shadow_session: AtomicBool::new(false),
             credential_relay: AtomicBool::new(false),
+            client_cwd_hint: AtomicBool::new(false),
             byte_budget: Arc::new(Semaphore::new(1)),
         });
         let pool = AgyPool {
@@ -1496,6 +1548,7 @@ for line in sys.stdin:
             history_fork: AtomicBool::new(false),
             shadow_session: AtomicBool::new(false),
             credential_relay: AtomicBool::new(false),
+            client_cwd_hint: AtomicBool::new(false),
             byte_budget: Arc::new(Semaphore::new(1)),
         });
         let pool = AgyPool {

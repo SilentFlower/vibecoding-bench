@@ -112,7 +112,11 @@ def _sources(home, conversation, index, query):
         if url not in seen:
             sources.append({'url': url, 'title': title})
             seen.add(url)
-    return sources
+    # SearchWeb.summary（field 4）为 Google Grounding 直接返回的搜索摘要正文，独立于二轮模型回复。
+    # summary 为可选增强字段，按 proto3 末值语义容错提取，绝不因异常编码阻断正常搜索。
+    raw_summary = [raw for raw in search.get(4, ()) if isinstance(raw, bytes)]
+    summary = raw_summary[-1].decode('utf-8', 'replace') if raw_summary else ''
+    return sources, summary
 
 
 def _events(process, until, cancelled):
@@ -212,12 +216,15 @@ def _receipt(process, home, query, until, cancelled):
             or result.get('conversation_id') != search.get('conversation_id') \
             or type(search.get('step_index')) is not int:
         raise InputError('search_result_unavailable')
-    sources = _sources(home, search['conversation_id'], search['step_index'], query)
+    sources, summary = _sources(home, search['conversation_id'], search['step_index'], query)
     raw = result.get('usage', {})
     counts = {key: raw.get(key, 0) for key in ('input_tokens', 'output_tokens', 'thinking_tokens', 'cache_read_tokens')}
     if any(type(value) is not int or value < 0 for value in counts.values()):
         raise InputError('invalid_search_usage')
-    return {'sources': sources, 'usage': {
+    receipt = {'sources': sources, 'usage': {
         'input_tokens': max(0, counts['input_tokens'] - counts['cache_read_tokens']),
         'cache_read_input_tokens': counts['cache_read_tokens'],
         'output_tokens': counts['output_tokens'] + counts['thinking_tokens']}}
+    if summary.strip():
+        receipt['summary'] = summary
+    return receipt

@@ -1805,7 +1805,14 @@ def verify_tui_search(request, wait_idle):
     require(opened['id'] == search_result['tool_use_id'] and [(item['title'], item['url']) for item in
         search_result['content']] == [(SEARCH_QUERY, SEARCH_URL)], 'V2 未使用已核验的原生搜索来源')
     status, raw = request(path, search(SEARCH_QUERY, blocked_domains=['iana.org']), session_id=session)
-    require(status == 200 and json.loads(raw)['content'][1]['content'] == [], 'V2 搜索重读未按本次域名规则过滤')
+    require(status == 200 and json.loads(raw)['content'][1]['content'] == []
+            and len(json.loads(raw)['content']) == 2, 'V2 搜索重读未按本次域名规则过滤或泄露了被拦域摘要')
+    status, raw = request(path, search(SEARCH_QUERY), session_id=session)
+    unfiltered = json.loads(raw)['content']
+    require(status == 200 and len(unfiltered) == 3 and unfiltered[2]['type'] == 'text'
+            and 'IANA explains reserved example' in unfiltered[2]['text']
+            and 'irrelevant.example.invalid' not in unfiltered[2]['text'],
+            f'V2 无域过滤搜索缺少原生摘要正文：{unfiltered!r}')
     grounded = [entry for entry in Upstream.requests if ':generateContent' in entry['path']]
     require(len(grounded) == 1 and grounded[0]['authorization'] == 'Bearer synthetic-at-1', 'V2 搜索重投或串账号')
 

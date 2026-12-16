@@ -52,7 +52,9 @@ use crate::service::diagnostics::{
     self, CURRENT_LOG_MODE, CURRENT_TRACE, RequestTraceGuard, TraceContext,
 };
 use crate::service::request_session::RequestSession;
-use crate::service::runtime_transport::{self, PreparedTransport};
+use crate::service::runtime_transport::{
+    self, PreparedTransport, absolute_client_path, cwd_from_cwd_tag,
+};
 use crate::service::system_update::{self, InferenceCutover, UpdateActivity};
 use crate::service::tui_tool_history::json_matches;
 use crate::service::v3_scheduling::{RequestPhase, SchedulingRequest, SendPermit};
@@ -151,6 +153,159 @@ fn agy_tui_client_session<'a>(
     explicit_session
         .map(AgySession::Main)
         .or_else(|| shadow_session.map(AgySession::Shadow))
+}
+
+/// 从单行环境字段提取工作目录声明。@param line 单行文本。@return 候选路径。
+fn cwd_from_env_line(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    let item = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .unwrap_or(trimmed)
+        .trim_start();
+    let (label, value) = item.split_once(':')?;
+    let label = label.trim().trim_matches('*').trim();
+    if label.eq_ignore_ascii_case("primary working directory")
+        || label.eq_ignore_ascii_case("working directory")
+        || label.eq_ignore_ascii_case("current working directory")
+    {
+        Some(value.trim().trim_matches('`').trim())
+    } else {
+        None
+    }
+}
+
+/// 核对一组候选工作目录均为合法绝对路径且互不冲突（允许重复声明同一路径）。
+/// @param paths 候选路径迭代器。@return 唯一路径或空。
+fn unique_abs_cwd<'a>(paths: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let mut found: Option<&'a str> = None;
+    for path in paths {
+        if !absolute_client_path(path) {
+            return None;
+        }
+        if let Some(prev) = found {
+            if prev != path {
+                return None;
+            }
+        } else {
+            found = Some(path);
+        }
+    }
+    found
+}
+
+/// 从 `<env>` 块、任意级 `# Environment` 标题段（或受信任文本顶层环境行）提取唯一合法绝对工作目录。
+/// @param text 受边界约束的环境文本。@param allow_top_level 是否允许从顶层环境字段兜底提取。@return 路径或空。
+fn cwd_from_env_block(text: &str, allow_top_level: bool) -> Option<&str> {
+    if let Some((start, tag)) = text.match_indices("<env>").next()
+        && let Some((inner, tail)) = text[start + tag.len()..].split_once("</env>")
+        && text[..start]
+            .rsplit('\n')
+            .next()
+            .is_some_and(|prefix| prefix.trim().is_empty())
+        && tail
+            .split('\n')
+            .next()
+            .is_some_and(|suffix| suffix.trim().is_empty())
+        && !tail.contains("<env>")
+    {
+        let mut paths = inner.lines().filter_map(cwd_from_env_line).peekable();
+        if paths.peek().is_some() {
+            return unique_abs_cwd(paths);
+        }
+    }
+    let mut in_section = false;
+    let mut section_paths = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let heading = trimmed.trim_start_matches('#');
+        if heading.len() < trimmed.len()
+            && (heading.is_empty() || heading.starts_with(char::is_whitespace))
+        {
+            in_section = heading.trim().eq_ignore_ascii_case("environment");
+            continue;
+        }
+        if in_section && let Some(path) = cwd_from_env_line(trimmed) {
+            section_paths.push(path);
+        }
+    }
+    if !section_paths.is_empty() {
+        return unique_abs_cwd(section_paths.into_iter());
+    }
+    allow_top_level
+        .then(|| unique_abs_cwd(text.lines().filter_map(cwd_from_env_line)))
+        .flatten()
+}
+
+/// 从用户分片的独立环境块提取目录；夹带普通用户正文的分片一律忽略。
+/// @param part 用户消息分片。@return 合法绝对路径或空。
+fn cwd_from_user_part(part: &Value) -> Option<&str> {
+    let text = part["text"].as_str()?;
+    let trimmed = text.trim();
+    if let Some(body) = trimmed.strip_prefix("<environment_context>")
+        && let Some((inner, after)) = body.split_once("</environment_context>")
+        && after.trim().is_empty()
+    {
+        return cwd_from_cwd_tag(inner);
+    }
+    if !messages::is_system_reminder_part(part) {
+        return None;
+    }
+    let mut rest = trimmed;
+    let mut found = None;
+    while let Some(body) = rest.strip_prefix("<system-reminder>") {
+        let (inner, after) = body.split_once("</system-reminder>")?;
+        if let Some(path) = cwd_from_env_block(inner, true) {
+            found = Some(path);
+        }
+        rest = after.trim_start();
+    }
+    found
+}
+
+/// 在系统提示词被账号策略剥离之前，从原始 Gemini 正文提取客户端声明的主工作目录。
+/// @param body 尚未执行 omit_system_prompt 的原始 Gemini 正文。@return 合法绝对路径或空。
+fn extract_client_cwd(body: &Value) -> Option<String> {
+    if let Some(parts) = body["systemInstruction"]["parts"].as_array() {
+        // 与 Python 侧 gemini_contract.system_instruction 一致，按换行拼接后再解析跨分片环境段。
+        let system: Vec<&str> = parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect();
+        if !system.is_empty() {
+            let joined = system.join("\n");
+            if let Some(dir) = cwd_from_cwd_tag(&joined)
+                .or_else(|| cwd_from_env_block(&joined, true))
+                .filter(|dir| dir.len() <= 4096)
+            {
+                return Some(dir.to_owned());
+            }
+        }
+    }
+    // 从最新 user 轮倒序扫描受边界约束的环境声明块，兼容首轮及 Codex 多轮中途切换目录。
+    body["contents"]
+        .as_array()?
+        .iter()
+        .rev()
+        .filter(|row| row["role"].as_str().unwrap_or("user") == "user")
+        .find_map(|row| {
+            row["parts"]
+                .as_array()?
+                .iter()
+                .rev()
+                .find_map(cwd_from_user_part)
+        })
+        .filter(|dir| dir.len() <= 4096)
+        .map(str::to_owned)
+}
+
+/// 仅对 AGY V2 非辅助轮提取客户端真实工作目录。
+/// @param is_tui 是否走 AGY V2 后端。@param non_auxiliary 是否非辅助请求。@param body 原始未剥离正文。
+/// @return 供 V2 纠偏的客户端工作目录或空。
+fn agy_tui_client_cwd(is_tui: bool, non_auxiliary: bool, body: &Value) -> Option<String> {
+    (is_tui && non_auxiliary)
+        .then(|| extract_client_cwd(body))
+        .flatten()
 }
 
 /// 确定是否向已协商的内核发送账号进度提示。@param supported 传输能力。
@@ -4704,6 +4859,7 @@ async fn execute(
                             false,
                             false,
                             None,
+                            None,
                         )
                         .await
                 },
@@ -4795,6 +4951,11 @@ async fn execute(
         .then(|| agy_shadow_session_key(auxiliary, &session))
         .flatten()
         .map(str::to_owned);
+    let client_cwd = agy_tui_client_cwd(
+        transport.is_agy_tui(),
+        auxiliary == MessagesAuxiliary::None,
+        &body,
+    );
     let native_agent = runtime_transport::tui_cli_format(&headers).is_some()
         && runtime_transport::tui_agent_header(&headers).is_ok_and(|hint| hint.is_some());
     tokio::spawn(async move {
@@ -4883,6 +5044,7 @@ async fn execute(
                         claim.as_ref().is_some_and(ContinuationClaim::tui_tool_history_verified),
                         submit_history_fork,
                         credential_relay.clone(),
+                        client_cwd.as_deref(),
                     ).await
                 } => upstream,
             };
@@ -4951,6 +5113,7 @@ async fn execute(
                 protocol,
                 explicit_session,
                 shadow_session,
+                client_cwd,
                 base_session_scope,
                 user_followup,
                 native_agent,
@@ -6188,6 +6351,7 @@ async fn verify_tui_park(scenario: &str) {
         Some(session.into()),
         None,
         None,
+        None,
         false,
         false,
         None,
@@ -6407,6 +6571,7 @@ async fn verify_tui_park(scenario: &str) {
             None,
             ResponseProtocol::Messages,
             Some(session.into()),
+            None,
             None,
             None,
             false,
@@ -7640,6 +7805,7 @@ async fn tui_delivered_first_output_timeout_cancels_settles_retry_and_unlocks_re
             Some(session.into()),
             None,
             None,
+            None,
             false,
             false,
             Some((previous_attempt.as_str(), revision.as_str())),
@@ -8074,6 +8240,7 @@ async fn tui_delivered_real_output_clears_deadline_and_continues_long_stream() {
         Some(session.into()),
         None,
         None,
+        None,
         false,
         false,
         Some((previous_attempt.as_str(), revision.as_str())),
@@ -8465,6 +8632,7 @@ async fn tui_hot_continuation_native_tool_mismatch_orphans_and_recovers_via_hist
             Some(session.clone()),
             ResponseProtocol::Messages,
             Some(session.clone()),
+            None,
             None,
             None,
             false,
@@ -9085,6 +9253,7 @@ async fn tui_hot_continuation_system_update_cutover_orphans_pre_delivery_and_pro
                 Some(session.clone()),
                 None,
                 None,
+                None,
                 false,
                 false,
                 Some((previous_attempt.as_str(), revision.as_str())),
@@ -9694,6 +9863,7 @@ async fn tui_tool_history_conflicts_resend_only_before_submission() {
             session.map(str::to_owned),
             None,
             None,
+            None,
             false,
             false,
             None,
@@ -9835,6 +10005,7 @@ async fn tui_tool_history_conflicts_resend_only_before_submission() {
         None,
         ResponseProtocol::Messages,
         Some("fixture-session".into()),
+        None,
         None,
         None,
         true,
@@ -10293,6 +10464,7 @@ async fn tui_gemini_historical_tool_followup_recovers_via_history_fork() {
             Some("fixture-session".into()),
             None,
             None,
+            None,
             true,
             false,
             None,
@@ -10545,6 +10717,7 @@ async fn agy_away_summary_shadow_session_forwards_header_and_records_shadow_fork
             false,
             false,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -10625,6 +10798,7 @@ async fn agy_away_summary_shadow_session_forwards_header_and_records_shadow_fork
         explicit_session,
         shadow_session,
         None,
+        None,
         false,
         false,
         None,
@@ -10666,6 +10840,7 @@ async fn agy_away_summary_shadow_session_forwards_header_and_records_shadow_fork
             false,
             false,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -10692,6 +10867,161 @@ async fn agy_away_summary_shadow_session_forwards_header_and_records_shadow_fork
     assert_eq!(agy_diag.shadow_clone_ms, Some(11));
 
     server.abort();
+}
+
+/// 核对客户端工作目录提取覆盖 Claude Code、Codex 与常见 Agent 环境声明，拒绝普通用户引用，并受限于 V2 非辅助轮。@return 无。
+#[cfg(test)]
+#[test]
+fn agy_tui_client_cwd_extracts_bounded_declarations_and_scopes_to_v2() {
+    let tools = json!([{"functionDeclarations": [{"name": "Read", "parameters": {"type": "object"}}]}]);
+    let cc_system = json!({
+        "systemInstruction": {"parts": [{"text": "You are Claude Code.\n\n# Environment\nYou have been invoked in the following environment:\n - Primary working directory: /root/project/xhgj-ai-workorders\n - Is a git repository: true\n# Other\n"}]},
+        "contents": [{"role": "user", "parts": [{"text": "帮我看下代码"}]}],
+        "tools": tools,
+    });
+    assert_eq!(
+        extract_client_cwd(&cc_system).as_deref(),
+        Some("/root/project/xhgj-ai-workorders")
+    );
+    assert_eq!(
+        agy_tui_client_cwd(true, true, &cc_system).as_deref(),
+        Some("/root/project/xhgj-ai-workorders")
+    );
+    assert_eq!(agy_tui_client_cwd(false, true, &cc_system), None);
+    assert_eq!(agy_tui_client_cwd(true, false, &cc_system), None);
+    // 无工具编码问答若声明了真实工作目录，同样应纠偏容器路径；无目录声明的纯聊天返回 None。
+    let mut no_tools = cc_system.clone();
+    no_tools.as_object_mut().unwrap().remove("tools");
+    assert_eq!(
+        agy_tui_client_cwd(true, true, &no_tools).as_deref(),
+        Some("/root/project/xhgj-ai-workorders")
+    );
+    let plain_chat = json!({"contents": [{"role": "user", "parts": [{"text": "你好"}]}]});
+    assert_eq!(agy_tui_client_cwd(true, true, &plain_chat), None);
+
+    // <env> 不含目录时不得短接跳过后面的 ## Environment；重复相同路径允许，冲突不同路径拒绝。
+    let env_fallthrough = json!({
+        "systemInstruction": {"parts": [{"text": "<env>\nOS: linux\n</env>\n## Environment\n- Current working directory: `/srv/app`\n* **Working directory**: /srv/app\n"}]},
+        "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+    });
+    assert_eq!(extract_client_cwd(&env_fallthrough).as_deref(), Some("/srv/app"));
+    let conflicting_env = json!({
+        "systemInstruction": {"parts": [{"text": "## Environment\n- Primary working directory: /srv/a\n- Working directory: /srv/b\n"}]},
+        "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+    });
+    assert_eq!(extract_client_cwd(&conflicting_env), None);
+
+    // 受信任 systemInstruction 顶层直接声明 Current working directory 也能提取。
+    let top_level_system = json!({
+        "systemInstruction": {"parts": [{"text": "You are a coding assistant.\nCurrent working directory: C:\\Users\\开发\\repo\n"}]},
+        "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+    });
+    assert_eq!(
+        extract_client_cwd(&top_level_system).as_deref(),
+        Some(r"C:\Users\开发\repo")
+    );
+
+    let env_tag = json!({
+        "systemInstruction": {"parts": [{"text": "Here is useful information:\n<env>\nWorking directory: C:\\Users\\开发\\repo\nPlatform: win32\n</env>"}]},
+        "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+    });
+    assert_eq!(
+        extract_client_cwd(&env_tag).as_deref(),
+        Some(r"C:\Users\开发\repo")
+    );
+
+    let user_reminder = json!({
+        "contents": [{"role": "user", "parts": [
+            {"text": "<system-reminder>\n# Environment\n- Primary working directory: /root/project/vibecoding-bench\n</system-reminder>"},
+            {"text": "继续"}
+        ]}],
+    });
+    assert_eq!(
+        extract_client_cwd(&user_reminder).as_deref(),
+        Some("/root/project/vibecoding-bench")
+    );
+
+    // Codex 多轮中途切目录在后续 user 消息追加 <environment_context>，倒序扫描取最新目录。
+    let codex_switch = json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "<environment_context>\n  <cwd>/srv/workspace-a</cwd>\n</environment_context>"}]},
+            {"role": "model", "parts": [{"text": "好的"}]},
+            {"role": "user", "parts": [{"text": "<environment_context>\n  <cwd>/srv/workspace-b</cwd>\n</environment_context>"}, {"text": "切目录继续"}]}
+        ],
+    });
+    assert_eq!(
+        extract_client_cwd(&codex_switch).as_deref(),
+        Some("/srv/workspace-b")
+    );
+
+    let quoted_user = json!({
+        "contents": [{"role": "user", "parts": [
+            {"text": "# Environment\n- Primary working directory: /fake/quoted"}
+        ]}],
+    });
+    assert_eq!(extract_client_cwd(&quoted_user), None);
+
+    // 反例 05a：首尾均为 <system-reminder> 但中间夹着用户引用的环境示例，必须拒绝。
+    let sandwiched_user = json!({
+        "contents": [{"role": "user", "parts": [
+            {"text": "<system-reminder>A</system-reminder>\n# Environment\n- Primary working directory: /fake/sandwiched\n<system-reminder>B</system-reminder>"}
+        ]}],
+    });
+    assert_eq!(extract_client_cwd(&sandwiched_user), None);
+
+    // 反例 05b：systemInstruction.parts 把标题与路径拆在两个分片中，仍按换行合并语义提取。
+    let split_system = json!({
+        "systemInstruction": {"parts": [
+            {"text": "You are Claude Code.\n# Environment"},
+            {"text": " - Primary working directory: /root/project/split-repo"}
+        ]},
+        "contents": [{"role": "user", "parts": [{"text": "继续"}]}],
+        "tools": tools,
+    });
+    assert_eq!(
+        agy_tui_client_cwd(true, true, &split_system).as_deref(),
+        Some("/root/project/split-repo")
+    );
+
+    // 停放恢复省略 tools 仍能正常提取目录交给监督器裁决。
+    let parked_resume = json!({
+        "systemInstruction": {"parts": [{"text": "# Environment\n- Primary working directory: /project/B"}]},
+        "contents": [
+            {"role": "user", "parts": [{"text": "读文件"}]},
+            {"role": "model", "parts": [{"functionCall": {"id": "c1", "name": "Read", "args": {}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"id": "c1", "name": "Read", "response": {"ok": true}}}]}
+        ],
+    });
+    assert_eq!(
+        agy_tui_client_cwd(true, true, &parked_resume).as_deref(),
+        Some("/project/B")
+    );
+
+    // 完整正向链路 Messages -> convert_request -> agy_tui_client_cwd -> omit_system_prompt -> 私有头编解码。
+    let raw_messages = json!({
+        "model": "gemini-4-neon",
+        "system": [
+            {"type": "text", "text": "You are Claude Code.\n# Environment"},
+            {"type": "text", "text": " - Primary working directory: /root/project/xhgj-ai-workorders"}
+        ],
+        "messages": [{"role": "user", "content": "读取 workorder_sync/development.py"}],
+        "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+    });
+    let mut converted = messages::convert_request(&raw_messages).unwrap();
+    let extracted = agy_tui_client_cwd(true, true, &converted.body).unwrap();
+    assert_eq!(extracted, "/root/project/xhgj-ai-workorders");
+    messages::omit_system_prompt(&mut converted.body, &converted.system_context).unwrap();
+    assert!(converted.body.get("systemInstruction").is_none());
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-v3-agy-tui-client-cwd",
+        axum::http::HeaderValue::from_str(&runtime_transport::encode_agy_client_cwd(&extracted))
+            .unwrap(),
+    );
+    assert_eq!(
+        runtime_transport::decode_agy_client_cwd(&headers).as_deref(),
+        Some("/root/project/xhgj-ai-workorders")
+    );
 }
 
 /// 验证携过期原快照与新鲜受管刷新代次的热续轮遇到 `invalid_access_snapshot` 或热状态失配时，
@@ -11029,6 +11359,7 @@ async fn tui_expired_hot_relay_rejection_and_conflict_fork_with_fresh_snapshot()
             Some(session),
             None,
             None,
+            None,
             false,
             false,
             Some((previous.as_str(), revision.as_str())),
@@ -11300,7 +11631,7 @@ async fn tui_parked_retry_failure_and_unregistered_hot_exit_settle_orphaned() {
             RoutedModel { requested: model.into(), resolved: model.into() },
             tool_body.clone(), Vec::new(), None, deadline, admission, transport.clone(),
             account_svc.clone(), snapshot.clone(), None, native, AgySystemPromptPolicy::default(),
-            false, false, scheduling, None, ResponseProtocol::Messages, Some(session), None, None,
+            false, false, scheduling, None, ResponseProtocol::Messages, Some(session), None, None, None,
             false, false, Some((previous.as_str(), revision.as_str())), None, Some(&mut claim),
             &mut output, stops::VisibleStops::new(&tool_body).unwrap(),
         )
@@ -15685,6 +16016,7 @@ async fn drive(
     protocol: ResponseProtocol,
     explicit_session: Option<String>,
     shadow_session: Option<String>,
+    client_cwd: Option<String>,
     base_session_scope: Option<String>,
     user_followup: bool,
     native_agent: bool,
@@ -15832,7 +16164,7 @@ async fn drive(
                     previous.map(|(attempt, revision)| (attempt, Some(revision))),
                     streaming, matches!(protocol, ResponseProtocol::Messages),
                     guarded_followup && !independent, verified_followup && !independent,
-                    independent, None,
+                    independent, None, client_cwd.as_deref(),
                 ).await
             } => reply?,
         };

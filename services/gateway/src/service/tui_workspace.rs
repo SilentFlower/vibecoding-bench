@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::{Identity, submission_log};
 use crate::error::AppError;
-use crate::service::runtime_transport::tui_session_uuid;
+use crate::service::runtime_transport::{absolute_client_path, cwd_from_cwd_tag, tui_session_uuid};
 
 /// 首次提交前的目录线索。取消预留时随连接释放。
 pub(super) struct Candidate {
@@ -155,23 +155,6 @@ fn pool_binding(
     Ok(record.upstream_session_id)
 }
 
-fn absolute_client_path(text: &str) -> bool {
-    let b = text.as_bytes();
-    let drive =
-        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\');
-    let unc = text
-        .strip_prefix(r"\\")
-        .and_then(|tail| tail.split_once('\\'))
-        .is_some_and(|(server, rest)| {
-            !matches!(server, "" | "?" | ".")
-                && rest
-                    .split('\\')
-                    .next()
-                    .is_some_and(|share| !share.is_empty())
-        });
-    (text.starts_with('/') || drive || unc) && !text.chars().any(char::is_control)
-}
-
 // 只接受有边界的环境声明。路径说明工具执行地，绝不用于查找或挂载宿主目录。
 fn declared(text: &str, in_user: bool) -> Option<&str> {
     let text = text.trim();
@@ -181,18 +164,10 @@ fn declared(text: &str, in_user: bool) -> Option<&str> {
     let context = text
         .strip_prefix("<environment_context>")
         .and_then(|v| v.strip_suffix("</environment_context>"));
-    if let Some(context) = context.or_else(|| (!in_user).then_some(text)) {
-        let mut declarations = context.match_indices("<cwd>");
-        if let Some((i, tag)) = declarations.next() {
-            let (dir, tail) = context[i + tag.len()..].split_once("</cwd>")?;
-            if !context[..i].rsplit('\n').next()?.trim().is_empty()
-                || !tail.split('\n').next()?.trim().is_empty()
-            {
-                return None;
-            }
-            let dir = dir.trim();
-            return (declarations.next().is_none() && absolute_client_path(dir)).then_some(dir);
-        }
+    if let Some(context) = context.or_else(|| (!in_user).then_some(text))
+        && let Some(dir) = cwd_from_cwd_tag(context)
+    {
+        return Some(dir);
     }
     let mut lines = reminder
         .or_else(|| (!in_user).then_some(text))?
@@ -679,6 +654,10 @@ mod tests {
         assert_eq!(initial_path(&body), None);
         body["system"] = json!([{"type":"text","text":"<cwd>\nC:\\外层\\项目\n</cwd>"}]);
         assert_eq!(initial_path(&body), Some(r"C:\外层\项目"));
+        // CC V2 项目绑定不截断超过 4096 字节的合法绝对路径（R2-05）。
+        let long_cwd = format!("/{}", "a".repeat(4200));
+        body["system"] = json!([{"type":"text","text":format!("<cwd>\n{long_cwd}\n</cwd>")}]);
+        assert_eq!(initial_path(&body), Some(long_cwd.as_str()));
     }
 
     #[test]

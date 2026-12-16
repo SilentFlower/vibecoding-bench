@@ -554,14 +554,59 @@ def _resume_checkpoint(folder, source, saved, value, history):
         return None
     result = {'phase': 'ready', 'session': session, 'step': end, 'workspace': workspace,
               'inherit_mcp': bool(value['tool_definitions']), 'structured_history': True, 'verified_resume': True}
-    for key in ('reminder_step', 'lazy_hint_step', 'checkpoint_step'):
+    for key in ('reminder_step', 'lazy_hint_step', 'cwd_hint_step', 'checkpoint_step'):
         if type(saved.get(key)) is int:
             result[key] = saved[key]
+    if isinstance(saved.get('cwd_hint_cwd'), str):
+        result['cwd_hint_cwd'] = saved['cwd_hint_cwd']
     if tail_images:
         result['tail_images'] = tail_images
     if reuse:
         result['staged_db'] = destination
     return result
+
+
+def _cwd_hint_needed(cwd, saved_step, saved_cwd, checkpoint_step):
+    """判断本轮是否需要注入或补注客户端工作目录纠偏。@param cwd 当前有效目录。
+    @param saved_step 上次注入步号。@param saved_cwd 上次注入目录。@param checkpoint_step 最近压缩步号。
+    @return 需要注入时为真。
+    """
+    return bool(cwd) and (
+        type(saved_step) is not int
+        or saved_cwd != cwd
+        or (type(checkpoint_step) is int and checkpoint_step > saved_step)
+    )
+
+
+def _image_order_note(history_count, current_count):
+    """构造与 interactive.Conversation.ask 一致的历史附件说明，供容量预算判定复用。
+    @param history_count 历史图片数。@param current_count 本轮图片数。@return 附加说明或空串。
+    """
+    if not history_count:
+        return ''
+    note = f'\n\n附件按顺序排列，前 {history_count} 张是旧对话中编号的图片。'
+    if current_count:
+        note += f'后 {current_count} 张是本轮用户的图片。'
+    return note
+
+
+def _try_append_cwd_hint(prompt, cwd, contents_offset, tail_note=''):
+    """在原厂编辑区单轮容量预算内追加工作目录纠偏，超限时静默省略以保全用户输入。
+    @param prompt 当前待发送文本。@param cwd 客户端工作目录。@param contents_offset 末轮下标。
+    @param tail_note 额外追加的附件说明。@return (最终文本, 是否已追加)。
+    """
+    hint = f'<system-reminder>\n{interactive.client_cwd_hint(cwd)}\n</system-reminder>'
+    try:
+        candidate, _ = interactive.text_turn(
+            {'contents': [{'role': 'user', 'parts': [{'text': prompt + '\n\n' + hint}]}]},
+            contents_offset=contents_offset,
+        )
+        framed = '<USER_REQUEST>\n' + interactive.editor_prompt(candidate) + tail_note + '\n</USER_REQUEST>\n'
+        if len(framed.encode()) > tui_history.NATIVE_USER_BYTES:
+            return prompt, False
+    except InputError:
+        return prompt, False
+    return candidate, True
 
 
 def _same_side_query_input(value, previous):
@@ -815,11 +860,17 @@ class TuiSupervisor:
         value = validate_submission({key: item for key, item in raw.items()
             if key not in ('client_session', 'shadow_session', 'tui_projection', 'messages_history', 'previous_tool_attempt',
                            'previous_tool_revision', 'tui_tool_followup', 'tui_tool_history_verified',
-                           'tui_history_fork', 'auto_compact_override', 'credential_relay')}, self.config,
+                           'tui_history_fork', 'auto_compact_override', 'credential_relay', 'client_cwd')}, self.config,
             generation_seconds=generation_seconds,
             allow_expired_snapshot=allow_expired_snapshot)
         if relayed is not None and relayed['credential_generation'] < value['credential_snapshot']['credential_generation']:
             raise InputError('invalid_access_snapshot')
+        client_cwd = raw.get('client_cwd')
+        # client_cwd 属于可选纠偏提示，非法值静默降级为省略，绝不因可选字段拒绝正常请求。
+        if (not isinstance(client_cwd, str) or not client_cwd or len(client_cwd.encode('utf-8')) > 4096
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in client_cwd)):
+            client_cwd = None
+        value['client_cwd'] = client_cwd
         value['auto_compact_override'] = auto_compact.normalize(raw.get('auto_compact_override'))
         value['messages_history'] = raw.get('messages_history') is True
         value['tui_projection'] = projection
@@ -1148,6 +1199,19 @@ class TuiSupervisor:
                     prompt, _ = interactive.text_turn({'contents': [{'role': 'user', 'parts': [
                         {'text': prompt + '\n\n' + hint}]}]}, contents_offset=len(body['contents']) - 1)
                     value['lazy_hint_injected'] = True
+                if (not auxiliary and value['client_cwd']
+                        and (importing or _cwd_hint_needed(
+                            value['client_cwd'], previous.get('cwd_hint_step'),
+                            previous.get('cwd_hint_cwd'), checkpoint_step))):
+                    # 原厂 CLI 始终会在 <user_information> 写入容器隔离目录，在单轮字节预算内按需补注真实 cwd。
+                    before_cwd = prompt
+                    prompt, injected = _try_append_cwd_hint(
+                        prompt, value['client_cwd'], len(body['contents']) - 1,
+                    )
+                    if injected:
+                        value['cwd_hint_injected'] = True
+                        # 保留注入前正文，若冷导入阶段追加历史附件说明后突破 192KB 上限则回退。
+                        value['prompt_before_cwd_hint'] = before_cwd
             if cold_followup:
                 previous.update(agent_system_sha256=value['agent_system_sha256'],
                                 effective_progress_prompt=value['effective_progress_prompt'],
@@ -1703,6 +1767,8 @@ class TuiSupervisor:
         value['applied_reminder'] = None
         value.pop('reminder_injected', None)
         value.pop('lazy_hint_injected', None)
+        value.pop('cwd_hint_injected', None)
+        value.pop('prompt_before_cwd_hint', None)
         body = value['body']
         reminder_index = value['reminder_index']
         if value['reminder'] is not None:
@@ -2182,6 +2248,7 @@ class TuiSupervisor:
                               for part in value['body']['contents'][-1]['parts'])
             if 'timed_out_input' in prior:
                 last_input_key = _history_key(value['body']['contents'][-1:])
+            value.pop('prompt_before_cwd_hint', None)
             stage_input(value)
             options = {'project': project} if value['tui_projection'] and getattr(module, 'TEXT_PROJECTION', False) else {}
             if diagnostic is not None:
@@ -2246,6 +2313,15 @@ class TuiSupervisor:
                 lazy_hint_step = step_prior['lazy_hint_step']
             else:
                 lazy_hint_step = None
+            if value.get('cwd_hint_injected'):
+                cwd_hint_step = answer.get('user_step', answer['step'])
+                cwd_hint_cwd = value['client_cwd']
+            elif not imported and type(step_prior.get('cwd_hint_step')) is int:
+                cwd_hint_step = step_prior['cwd_hint_step']
+                cwd_hint_cwd = step_prior.get('cwd_hint_cwd')
+            else:
+                cwd_hint_step = None
+                cwd_hint_cwd = None
             latest_checkpoint_step = None if imported else step_prior.get('checkpoint_step')
             if type(latest_checkpoint_step) is not int:
                 latest_checkpoint_step = None
@@ -2279,23 +2355,34 @@ class TuiSupervisor:
                 waiting_tools = True
                 current, until, results, diagnostic = follow(answer, actor)
                 waiting_tools = False
-                if results and (reinject_reminder or reinject_lazy):
+                # 必须读取本轮回填 `current` 带来的最新目录，缺省时沿用当前会话已生效目录或首轮目录。
+                active_cwd = current.get('client_cwd') or cwd_hint_cwd or value.get('client_cwd')
+                reinject_cwd = bool(
+                    tool_system_reminder and active_cwd
+                    and _cwd_hint_needed(active_cwd, cwd_hint_step, cwd_hint_cwd, latest_checkpoint_step))
+                if results and (reinject_reminder or reinject_lazy or reinject_cwd):
                     blocks = []
                     if reinject_reminder:
                         blocks.append(tool_reminder)
                     if reinject_lazy:
                         blocks.append(f'<system-reminder>\n{interactive.LAZY_TOOL_HINT.strip()}\n</system-reminder>')
-                    # 工具循环中途触发原厂远程压缩时，借紧随其后的工具回包补注一次，
-                    # 避免剩余工具步缺失提醒，同时不改写公开历史与前缀缓存。
+                    if reinject_cwd:
+                        blocks.append(f'<system-reminder>\n{interactive.client_cwd_hint(active_cwd)}\n</system-reminder>')
+                    # 工具循环中途触发原厂远程压缩或目录变更时，借紧随其后的工具回包补注一次，
+                    # 避免剩余工具步缺失或使用旧目录，同时不改写公开历史与前缀缓存。
                     results = [*results[:-1], {**results[-1], 'system_reminder': '\n\n'.join(blocks)}]
 
                 def delivered_with_reminders():
-                    nonlocal reminder_step, lazy_hint_step
+                    nonlocal reminder_step, lazy_hint_step, cwd_hint_step, cwd_hint_cwd
                     delivered()
                     if reinject_reminder:
                         reminder_step = max(call_step, latest_checkpoint_step)
                     if reinject_lazy:
                         lazy_hint_step = max(call_step, latest_checkpoint_step)
+                    if reinject_cwd:
+                        cwd_hint_step = (max(call_step, latest_checkpoint_step)
+                                         if type(latest_checkpoint_step) is int else call_step)
+                        cwd_hint_cwd = active_cwd
 
                 try:
                     stage_input(current)
@@ -2336,7 +2423,7 @@ class TuiSupervisor:
                     checkpoint.update(phase='ready', session=answer['session'], step=answer['step'], workspace=workspace,
                         structured_history=bool(imported or interactive.editor_prompt(prompt) != prompt or has_images
                                                 or current is not value or value['applied_reminder'] or mcp_upgrade
-                                                or value.get('lazy_hint_injected')
+                                                or value.get('lazy_hint_injected') or value.get('cwd_hint_injected')
                                                 or ready and ready.get('structured_history')), history_key=public['key'])
                     if not current['messages_history'] and (alternate := _astrbot_history_key(contents, last)):
                         checkpoint.update(astrbot_history_key=alternate, structured_history=True)
@@ -2346,6 +2433,9 @@ class TuiSupervisor:
                         checkpoint['reminder_step'] = reminder_step
                     if type(lazy_hint_step) is int:
                         checkpoint['lazy_hint_step'] = lazy_hint_step
+                    if type(cwd_hint_step) is int and isinstance(cwd_hint_cwd, str):
+                        checkpoint['cwd_hint_step'] = cwd_hint_step
+                        checkpoint['cwd_hint_cwd'] = cwd_hint_cwd
                     if type(latest_checkpoint_step) is int:
                         checkpoint['checkpoint_step'] = latest_checkpoint_step
                     capability = value['previous_inherit_mcp'] if ready else None
@@ -2392,6 +2482,9 @@ class TuiSupervisor:
                 parked_state['reminder_step'] = reminder_step
             if type(lazy_hint_step) is int:
                 parked_state['lazy_hint_step'] = lazy_hint_step
+            if type(cwd_hint_step) is int and isinstance(cwd_hint_cwd, str):
+                parked_state['cwd_hint_step'] = cwd_hint_step
+                parked_state['cwd_hint_cwd'] = cwd_hint_cwd
             if type(latest_checkpoint_step) is int:
                 parked_state['checkpoint_step'] = latest_checkpoint_step
             atomic_json(state, parked_state)
@@ -2857,6 +2950,7 @@ class TuiSupervisor:
                     saved_checkpoint = saved.get('checkpoint_step')
                     reinject_reminder = False
                     reinject_lazy = False
+                    reinject_cwd = False
                     usable = not (tail_images and not getattr(chosen[3], 'CURRENT_IMAGES', False))
                     if usable:
                         try:
@@ -2884,12 +2978,17 @@ class TuiSupervisor:
                                         {'contents': [{'role': 'user', 'parts': [{'text': candidate_prompt + '\n\n' + hint}]}]},
                                         contents_offset=len(value['body']['contents']) - 1,
                                     )
-                            if tail_images:
-                                existing_images = value['current_images']
-                                note = f'\n\n附件按顺序排列，前 {len(tail_images)} 张是旧对话中编号的图片。'
-                                if existing_images:
-                                    note += f'后 {len(existing_images)} 张是本轮用户的图片。'
-                                candidate_prompt += note
+                            tail_note = _image_order_note(len(tail_images), len(value['current_images']))
+                            if (value.get('client_cwd')
+                                    and _cwd_hint_needed(
+                                        value['client_cwd'], saved.get('cwd_hint_step'),
+                                        saved.get('cwd_hint_cwd'), saved_checkpoint)):
+                                candidate_prompt, reinject_cwd = _try_append_cwd_hint(
+                                    candidate_prompt, value['client_cwd'],
+                                    len(value['body']['contents']) - 1, tail_note=tail_note,
+                                )
+                            if tail_note:
+                                candidate_prompt += tail_note
                                 if len(('<USER_REQUEST>\n' + interactive.editor_prompt(candidate_prompt)
                                         + '\n</USER_REQUEST>\n').encode()) > tui_history.NATIVE_USER_BYTES:
                                     usable = False
@@ -2920,6 +3019,10 @@ class TuiSupervisor:
                             value['lazy_hint_injected'] = True
                         else:
                             value.pop('lazy_hint_injected', None)
+                        if reinject_cwd:
+                            value['cwd_hint_injected'] = True
+                        else:
+                            value.pop('cwd_hint_injected', None)
                         recovered['source'] = (
                             'upgrade_tool' if source.name == 'upgrade.db' and saved.get('parked_tool')
                             else 'upgrade' if source.name == 'upgrade.db' else 'parked_tool')
@@ -2939,6 +3042,16 @@ class TuiSupervisor:
                             reminder = (value['reminder_index'], value['reminder']) if value['history_reminder'] else None
                             value['native_history'] = tui_history.native_history(history, messages=value['messages_history'],
                                                                                  reminder=reminder)
+                            # 历史图片会在 Conversation.ask 中追加附件说明；若合计超 192KB 则撤回可选 CWD 纠偏。
+                            prior_prompt = value.pop('prompt_before_cwd_hint', None)
+                            history_images = value['native_history'][1]
+                            if prior_prompt is not None and history_images:
+                                tail_note = _image_order_note(len(history_images), len(value['current_images']))
+                                framed = ('<USER_REQUEST>\n' + interactive.editor_prompt(prompt)
+                                          + tail_note + '\n</USER_REQUEST>\n')
+                                if len(framed.encode()) > tui_history.NATIVE_USER_BYTES:
+                                    prompt = prior_prompt
+                                    value.pop('cwd_hint_injected', None)
                         else:
                             archive = tui_history.client_history(history, messages=value['messages_history'])
                             archive.reminder = value['history_reminder']
@@ -3222,6 +3335,7 @@ def main():
     owner.emit('supervisor_ready', tui_tool_handoff=True, tui_tool_history_recovery=True,
                tui_text_timeout_recovery=True, tui_history_fork=True, tui_shadow_session=True,
                tui_credential_relay=owner.relay is not None,
+               tui_client_cwd_hint=True,
                agy_subagent_prompt_protocol=SUBAGENT_PROMPT_PROTOCOL)
     try:
         while line := sys.stdin.buffer.readline(SUPERVISOR_COMMAND_LIMIT + 1):

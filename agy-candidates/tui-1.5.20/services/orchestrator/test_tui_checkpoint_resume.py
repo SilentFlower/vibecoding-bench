@@ -126,7 +126,7 @@ class CheckpointTests(TestCase):
         self.owner.emit = lambda kind, req=None, **kw: self.events.put((kind, req, kw))
         self.addCleanup(self.owner.close)
 
-    def _submission(self, contents, *, messages=False, tools=False, fork=False, token=3):
+    def _submission(self, contents, *, messages=False, tools=False, fork=False, token=3, client_cwd=None):
         now = time.time_ns() // 1_000_000
         ident = str(uuid4())
         raw = dict(schema_version=1, type='submit', request_id=ident, api_token_id=token,
@@ -135,6 +135,7 @@ class CheckpointTests(TestCase):
                        expires_at=now + 600000, email='synthetic@example.test'), deadline_unix_ms=now + 10000,
                    model='gemini-3-flash', native_model='MODEL_GEMINI_3_FLASH', client_session=self.session,
                    messages_history=messages, tui_history_fork=fork, capture_enabled=False,
+                   **({'client_cwd': client_cwd} if client_cwd is not None else {}),
                    body={'contents': deepcopy(contents), **({'tools': [{'functionDeclarations': [TOOL]}]} if tools else {})})
         return raw
 
@@ -745,3 +746,47 @@ class CheckpointTests(TestCase):
         fallback = self._send(pending2, tools=True, messages=True, fork=True)
         self.assertNotIn('checkpoint_resume', fallback)
         self.assertIsNotNone(self.actors[-1].seed)
+
+    def test_parked_tool_resume_omitted_tools_and_shadow_cwd_isolation(self):
+        """原库停放恢复省略 tools 时保留同目录去重、更换目录立即补注；影子轮不注入任何 CWD 提醒。@return 无。"""
+        cwd_a, cwd_b = '/project/A', '/project/B'
+        hint_a = interactive.client_cwd_hint(cwd_a)
+        hint_b = interactive.client_cwd_hint(cwd_b)
+
+        # 1. 首轮携带工具与 cwd_a 停放，原库恢复省略 tools 且同目录不重复注入
+        head = [{'role': 'user', 'parts': [{'text': '读取'}]}]
+        parked = self._send(head, messages=True, tools=True, client_cwd=cwd_a)
+        self.assertEqual(parked['tool_park_reason'], 'hot_wait')
+        self.assertIn(hint_a, self.actors[-1].prompts[-1])
+        pending = [*head, {'role': 'model', 'parts': [{'functionCall': CALL}]}, REPLY]
+        resumed_same = self._send(pending, messages=True, tools=False, client_cwd=cwd_a)
+        self.assertEqual(resumed_same.get('checkpoint_resume'), 'parked_tool')
+        self.assertIsNone(self.actors[-1].seed)
+        self.assertNotIn(hint_a, self.actors[-1].prompts[-1])
+
+        # 2. 再次停放后原库恢复省略 tools 且切换目录 cwd_b，必须补注新目录并更新检查点
+        self.session = 'a' * 64
+        parked2 = self._send(head, messages=True, tools=True, client_cwd=cwd_a)
+        self.assertEqual(parked2['tool_park_reason'], 'hot_wait')
+        resumed_changed = self._send(pending, messages=True, tools=False, client_cwd=cwd_b)
+        self.assertEqual(resumed_changed.get('checkpoint_resume'), 'parked_tool')
+        self.assertIsNone(self.actors[-1].seed)
+        self.assertIn(hint_b, self.actors[-1].prompts[-1])
+        saved = [json.loads(p.read_bytes()) for p in self.root.rglob('session.json')]
+        self.assertTrue(any(item.get('cwd_hint_cwd') == cwd_b for item in saved))
+
+        # 3. 影子轮即便同时带有工具声明与 client_cwd 也绝不注入 CWD 提醒，保持离席摘要提示词纯净
+        shadow_raw = self._submission(
+            [*pending, ANSWER, {'role': 'user', 'parts': [{'text': tui_supervisor.AWAY_SUMMARY_PROMPT}]}],
+            messages=True, tools=True, client_cwd=cwd_a,
+        )
+        shadow_raw.pop('client_session')
+        shadow_raw['shadow_session'] = self.session
+        self.owner.submit(shadow_raw)
+        while True:
+            kind, req, data = self.events.get(timeout=5)
+            if req == shadow_raw['request_id'] and kind == 'job_finalized':
+                self.assertEqual(data.get('status'), 'completed', data)
+                self.assertEqual(data.get('tui_diagnostic', {}).get('shadow_fork'), 'exact', data)
+                break
+        self.assertEqual(self.actors[-1].prompts[-1], tui_supervisor.AWAY_SUMMARY_PROMPT)

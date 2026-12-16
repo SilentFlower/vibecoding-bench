@@ -217,11 +217,24 @@ impl SearchRequest {
             })
             .collect();
         let result = json!({"type":"web_search_tool_result","tool_use_id":id,"content":content});
+        let mut blocks = vec![call, result];
+        // 仅在无域名过滤或全部原始来源均通过过滤时附带摘要正文，避免泄露被域名规则拦截的来源内容。
+        let summary_allowed =
+            !has_domain_filters || (!content.is_empty() && content.len() == receipt.sources.len());
+        if summary_allowed
+            && let Some(summary) = receipt
+                .summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+        {
+            blocks.push(json!({"type":"text","text":summary}));
+        }
         let mut usage = receipt.usage.clone();
         usage.insert("server_tool_use".into(), json!({"web_search_requests":1}));
         let message = json!({"type":"message","id":messages::message_id(),"model":model,
             "role":"assistant","stop_reason":"end_turn","stop_sequence":null,
-            "content":[call,result],"usage":usage});
+            "content":blocks,"usage":usage});
         if streaming {
             messages::tool_stream(message)
         } else {
@@ -266,10 +279,12 @@ fn includes(domains: &[String], host: &str) -> bool {
     })
 }
 
-/// 发送器对同一次原版搜索提供的已核验来源与 Usage。
+/// 发送器对同一次原版搜索提供的已核验来源、摘要与 Usage。
 #[derive(Clone, Deserialize)]
 pub(super) struct SearchReceipt {
     sources: Vec<SearchSource>,
+    #[serde(default)]
+    summary: Option<String>,
     usage: Map<String, Value>,
 }
 
@@ -779,6 +794,156 @@ mod tests {
             } else {
                 assert!(receipts.is_empty());
             }
+        }
+    }
+
+    /// 核对搜索摘要正文在 JSON 与 SSE 下的交付，以及域名过滤拦截时的防泄露边界。@return 无。
+    #[tokio::test]
+    async fn search_summary_appends_text_block_and_respects_domain_filters() {
+        let with_summary = |sources: Value, summary: Option<&str>| {
+            let mut body = json!({
+                "sources": sources,
+                "usage": {"input_tokens": 11, "output_tokens": 3}
+            });
+            if let Some(text) = summary {
+                body["summary"] = json!(text);
+            }
+            event("search_result", json!({"result": body}))
+        };
+        let completed = event("job_finalized", json!({"status": "completed"}));
+        let redirect = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/fixture";
+        let summary_text = "makecindy/cindy 是开源代理编排项目。";
+        let search = request();
+
+        // 1. 无域名过滤时：即便来源是 Google 重定向链接，JSON 与 SSE 均在结果后附带 text 摘要块。
+        let upstream = ndjson(&[
+            with_summary(
+                json!([{"url": redirect, "title": "github.com"}]),
+                Some(summary_text),
+            ),
+            completed.clone(),
+        ]);
+        let receipt = search
+            .submit(
+                None,
+                None,
+                REQUEST_ID,
+                ACCOUNT_ID,
+                Instant::now() + Duration::from_secs(1),
+                ready(Ok(upstream)),
+            )
+            .await
+            .unwrap();
+        let json_response = search.response(MODEL, &receipt, false);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(json_response.into_body(), 8192).await.unwrap())
+                .unwrap();
+        assert_eq!(body["content"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            body["content"][2],
+            json!({"type": "text", "text": summary_text})
+        );
+
+        let sse_response = search.response(MODEL, &receipt, true);
+        let raw = to_bytes(sse_response.into_body(), 8192).await.unwrap();
+        let events: Vec<Value> = std::str::from_utf8(&raw)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let text_start = events
+            .iter()
+            .find(|event| {
+                event["type"] == "content_block_start" && event["content_block"]["type"] == "text"
+            })
+            .expect("SSE 应包含 text 内容块起点");
+        assert_eq!(text_start["index"], 2);
+        assert_eq!(text_start["content_block"]["text"], "");
+        let text_delta = events
+            .iter()
+            .find(|event| {
+                event["type"] == "content_block_delta" && event["delta"]["type"] == "text_delta"
+            })
+            .expect("SSE 应通过 text_delta 发送摘要正文");
+        assert_eq!(text_delta["index"], 2);
+        assert_eq!(text_delta["delta"]["text"], summary_text);
+
+        // 2. 域名过滤排除了重定向/禁域来源时，省略未按域核验的摘要，避免泄露被拦来源内容。
+        let mut allowed_miss = request();
+        allowed_miss.allowed = vec!["github.com".into()];
+        let filtered_body: Value = serde_json::from_slice(
+            &to_bytes(
+                allowed_miss.response(MODEL, &receipt, false).into_body(),
+                8192,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(filtered_body["content"].as_array().unwrap().len(), 2);
+        assert_eq!(filtered_body["content"][1]["content"], json!([]));
+
+        // 3. 域名过滤且全部原始来源均命中允许域时，允许保留摘要正文。
+        let direct_receipt = search
+            .submit(
+                None,
+                None,
+                REQUEST_ID,
+                ACCOUNT_ID,
+                Instant::now() + Duration::from_secs(1),
+                ready(Ok(ndjson(&[
+                    with_summary(
+                        json!([{"url": SOURCE, "title": "Example Docs"}]),
+                        Some(summary_text),
+                    ),
+                    completed.clone(),
+                ]))),
+            )
+            .await
+            .unwrap();
+        let mut allowed_hit = request();
+        allowed_hit.allowed = vec!["example.org".into()];
+        let allowed_body: Value = serde_json::from_slice(
+            &to_bytes(
+                allowed_hit
+                    .response(MODEL, &direct_receipt, false)
+                    .into_body(),
+                8192,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(allowed_body["content"].as_array().unwrap().len(), 3);
+        assert_eq!(allowed_body["content"][2]["text"], summary_text);
+
+        // 4. 空白或缺失 summary 保持旧格式（仅 2 个内容块），兼容旧版内核。
+        for blank in [None, Some("   \n\t ")] {
+            let blank_receipt = search
+                .submit(
+                    None,
+                    None,
+                    REQUEST_ID,
+                    ACCOUNT_ID,
+                    Instant::now() + Duration::from_secs(1),
+                    ready(Ok(ndjson(&[
+                        with_summary(json!([{"url": SOURCE, "title": "Example"}]), blank),
+                        completed.clone(),
+                    ]))),
+                )
+                .await
+                .unwrap();
+            let blank_body: Value = serde_json::from_slice(
+                &to_bytes(
+                    search.response(MODEL, &blank_receipt, false).into_body(),
+                    8192,
+                )
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(blank_body["content"].as_array().unwrap().len(), 2);
         }
     }
 }

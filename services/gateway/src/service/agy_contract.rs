@@ -394,6 +394,9 @@ pub struct AgySubmission {
     /// 从已鉴权的发送请求头取得，表示网关已核对旧工具结果的正文。
     #[serde(skip)]
     pub tui_tool_history_verified: bool,
+    /// 从已鉴权的发送请求头取得，说明客户端声明的本机初始主工作目录（仅用于提示纠偏，不用于宿主或容器目录访问）。
+    #[serde(skip)]
+    pub client_cwd: Option<String>,
     /// 受信网关已登记独立历史生成许可，旧发送器在提交之前拒绝未知字段。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tui_history_fork: bool,
