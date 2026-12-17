@@ -8,7 +8,7 @@ from pathlib import Path
 from pydantic import Field, StrictStr
 
 from account_isolation import ISOLATION_VERSION, ROLE_COLUMNS, role_container
-from account_runtime import RuntimeCapacityUnavailable, _read_json, active_account_environments
+from account_runtime import RuntimeBusy, RuntimeCapacityUnavailable, _read_json, active_account_environments
 from account_update_identity import configured_release
 from agy_capacity import CapacityError, _receipt as capacity_receipt, change_capacity
 from agy_environment import account_input, capture, lookup, sender_config, stop_environment, summary, transport
@@ -244,7 +244,7 @@ class AgyNode:
             else:
                 if runtime._running_sender_active(row) and (action != 'reconcile'
                         or summary(runtime, row).get('reconcile_allowed') is not True):
-                    raise ValueError('AGY 原发送器仍有活动')
+                    raise RuntimeBusy('AGY 原发送器仍有活动')
                 stop_environment(runtime, row, remove=action != 'stop', retire_initial=action != 'quiesce')
                 if action == 'retire':
                     runtime.remove_retired_work_files(row)

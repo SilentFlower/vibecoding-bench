@@ -309,3 +309,30 @@ class RemoteEnvironmentTests(unittest.TestCase):
             facade._request('POST', '/admin/runtime/accounts/7/lease', {'operation': 'prepare', 'owner': proof.owner})
         self.assertEqual({'ok': True}, facade._request('POST', '/admin/runtime/accounts/7/lease',
             {'operation': 'release', 'owner': proof.owner, 'generation': proof.generation}))
+
+    def test_permit_clock_skew_and_expiry_boundary_raise_busy_for_retry(self) -> None:
+        """节点与中央时钟偏差或跨越到期临界时返回 RuntimeBusy，非法门禁范围仍按 ValueError 拒绝。@return 无。"""
+        from cluster_environment_management import _permit
+
+        now = int(time.time())
+        # recovering=True 但节点时钟落后于中央（按节点时钟尚未过期）应返回 RuntimeBusy。
+        skewed = ExecutionLeaseProof(owner='maintenance:' + 'b' * 32, generation='g1',
+            expires_at=now + 2, exclusive=True, shared_cli=False)
+        with self.assertRaises(main.RuntimeBusy):
+            _permit(skewed, recovering=True)
+        # recovering=False 在传输途中刚越过到期边界也应返回 RuntimeBusy，继续拒绝旧停机但允许重试。
+        expired = ExecutionLeaseProof(owner='maintenance:' + 'c' * 32, generation='g2',
+            expires_at=now - 1, exclusive=True, shared_cli=False)
+        with self.assertRaises(main.RuntimeBusy):
+            _permit(expired, recovering=False)
+        # 范围非法或超长有效期仍抛出普通 ValueError（不可重试）。
+        for invalid in (
+            ExecutionLeaseProof(owner='maintenance:' + 'd' * 32, generation='g3',
+                expires_at=now + 10, exclusive=False, shared_cli=False),
+            ExecutionLeaseProof(owner='maintenance:' + 'e' * 32, generation='g4',
+                expires_at=now + 120, exclusive=True, shared_cli=False),
+        ):
+            with self.assertRaises(ValueError) as caught:
+                _permit(invalid, recovering=False)
+            self.assertIs(ValueError, type(caught.exception))
+

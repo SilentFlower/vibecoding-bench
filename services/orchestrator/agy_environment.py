@@ -15,6 +15,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 from docker.errors import NotFound
 
 from account_isolation import ISOLATION_VERSION, ROLE_COLUMNS, create_environment, role_container
+from account_runtime import RuntimeBusy
 from account_update_identity import compatible_account_origin, configured_release, role_release
 from agy_auth import CANDIDATE_LABEL, TUI_BACKEND
 from agy_cli_logs import archive as archive_cli_logs
@@ -529,16 +530,16 @@ def maintenance(runtime, row: dict, operation: str) -> None:
     lease=runtime.gateway._request('POST',path,{'operation':'prepare','owner':owner})
     proof=lease.get('lease')
     if not isinstance(proof,dict) or proof.get('owner')!=owner:
-        raise ValueError('AGY维护许可尚未取得')
+        raise RuntimeBusy('AGY维护许可尚未取得')
     try:
         if lease.get('active') or lease.get('waiting'):
-            raise ValueError('AGY仍有原生请求或工具轮')
+            raise RuntimeBusy('AGY仍有原生请求或工具轮')
         if runtime._running_sender_active(row):
             if operation!='reconcile':
-                raise ValueError('AGY仍有原生请求或工具轮')
+                raise RuntimeBusy('AGY仍有原生请求或工具轮')
             actual=summary(runtime,row)
             if actual.get('reconcile_allowed') is not True:
-                raise ValueError('AGY原生控制仍有有效工作，等待原截止收口')
+                raise RuntimeBusy('AGY原生控制仍有有效工作，等待原截止收口')
         runtime.gateway._request('POST',path,{'operation':'claim','owner':owner,'generation':proof['generation']})
         stop_environment(runtime,row,remove=operation in ('rebuild','reconcile'))
     finally:

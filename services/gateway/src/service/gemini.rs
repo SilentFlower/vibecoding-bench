@@ -505,7 +505,7 @@ impl ClientSystemInput {
             if let Some(input) = claim.followup_system {
                 return input;
             }
-            if claim.receipt.client_extensions.is_some() {
+            if claim.receipt.delivery_extensions().is_some() {
                 return Self::Extensions;
             }
             // 启用新档后，未使用扩展策略的已发布批次继续按保留的原设置收口。
@@ -3789,23 +3789,27 @@ impl GeminiService {
                 selected
             }
         });
+        let followup_extensions = key.followup.as_ref().and_then(|keys| {
+            (followup_system == Some(ClientSystemInput::Extensions)).then(|| {
+                receipt
+                    .client_extensions
+                    .or_else(|| keys.extension_options(&receipt.body))
+                    .unwrap_or(account.agy_client_extensions)
+            })
+        });
         let effective_key = key
             .followup
             .as_ref()
             .and_then(|keys| match followup_system {
                 Some(ClientSystemInput::Ignore) => Some(&keys.ignored),
-                Some(ClientSystemInput::Extensions) => Some(
-                    keys.extension(
-                        receipt
-                            .client_extensions
-                            .unwrap_or(account.agy_client_extensions),
-                    ),
-                ),
+                Some(ClientSystemInput::Extensions) => {
+                    followup_extensions.map(|options| keys.extension(options))
+                }
                 _ => None,
             });
         if let (Some(fresh), Some(effective)) = (&mut fresh_batch, effective_key) {
-            if followup_system == Some(ClientSystemInput::Extensions) {
-                receipt.client_extensions = Some(account.agy_client_extensions);
+            if let Some(options) = followup_extensions {
+                receipt.client_extensions = Some(options);
             }
             fresh.exact = effective.clone();
             receipt.key = effective.clone();
@@ -3824,6 +3828,12 @@ impl GeminiService {
         }
         if key.followup.is_some() && matches!(receipt.phase.as_str(), "retry" | "orphaned") {
             receipt.recovery_account = Some(account.id);
+            if receipt.client_extensions.is_none()
+                && let Some(options) = followup_extensions
+            {
+                // 非扩展尝试恢复切入扩展账号时暂存本次选项，落盘与结算顺序与首次扩展派发保持一致。
+                receipt.recovery_extensions = Some(options);
+            }
             if let Some(effective) = effective_key {
                 body_key = effective.clone();
             }
@@ -5034,7 +5044,7 @@ async fn execute(
                         policy.client_extensions = Some(
                             claim
                                 .as_ref()
-                                .and_then(|claim| claim.receipt.client_extensions)
+                                .and_then(|claim| claim.receipt.delivery_extensions())
                                 .unwrap_or(current.agy_client_extensions),
                         );
                     }
@@ -7375,7 +7385,7 @@ impl GeminiOutput {
         };
         // 独立历史的下一问可能只更新 Hook。先完成回执结算，再通知首读和重读者，
         // 否则用户已收到成功终态，下一问却仍会读到旧的 sending 并被当作重复回填。
-        if claim.history_only && claim.receipt.client_extensions.is_some() {
+        if claim.history_only && claim.receipt.delivery_extensions().is_some() {
             claim.finish_success().await;
             self.finish(Ok(()));
         } else {
@@ -13857,6 +13867,189 @@ async fn client_extension_followup_survives_restart_and_reassignment() {
             .attempt,
         "initial"
     );
+}
+
+/// 非扩展账号失败后的 V2 追问切到扩展账号恢复时，必须冻结扩展选择并保留先结算保护；
+/// 若未发送即撤回则回滚扩展标记，若再次恢复换到另一账号仍沿用冻结的扩展开关。@return 无。
+#[cfg(test)]
+#[tokio::test]
+async fn tui_followup_all_to_extensions_recovery_preserves_frozen_options() {
+    let (service, token, turn, body) = side_query_tool_turn_fixture().await;
+    let account = turn.account;
+    let model = "gemini-synthetic";
+    let session = Some("fixture");
+    let question = messages::convert_request(&json!({"messages":[
+        {"role":"user","content":"请读取资料"},
+        {"role":"system","content":"<total_tokens>100 tokens left</total_tokens>"},
+        {"role":"assistant","content":[{"type":"tool_use","id":"fetch","name":"WebFetch","input":{}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"fetch","content":"合成资料"},
+           {"type":"text","text":"请继续"}]}
+    ]}))
+    .unwrap();
+    let batch = ToolBatch::read(&question.body).unwrap().unwrap();
+    let root = BatchKey::new(token.id, model, batch.prefix(), &batch.calls);
+    let parent = Receipt::new(
+        &root,
+        account.id,
+        tool_scope(true, session),
+        Some("source"),
+        vec![None],
+    );
+    assert!(service.receipts.insert(&root, &parent).await.unwrap());
+    let original = ToolBatch::read(&body).unwrap().unwrap();
+    let proof = original.submitted_input(&[], None).unwrap();
+    assert!(
+        service
+            .receipts
+            .start_sending(
+                &parent,
+                None,
+                "initial",
+                &original.body_key(token.id, model, &body).unwrap(),
+                &parent.scope,
+                true,
+                Some(&proof),
+            )
+            .await
+            .unwrap()
+    );
+    let read = async |svc: &Arc<GeminiService>| {
+        svc.continuation(
+            &token,
+            model,
+            &question.body,
+            &question.system_context,
+            session,
+            ResponseProtocol::Messages,
+            true,
+            "reader",
+            turn.deadline,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let prepare = |svc: &Arc<GeminiService>, acc: &Account, continuation: Continuation| {
+        let Continuation::History(key, digest, receipt) = continuation else {
+            panic!("有效追问应获得独立的发送准备")
+        };
+        let Continuation::Generate(_, _, claim) = svc
+            .begin_history(
+                &key,
+                digest,
+                receipt,
+                &token,
+                acc,
+                model,
+                &AgyModelId::Number(36),
+                ResponseProtocol::Messages,
+                session,
+                "next",
+                turn.deadline,
+                None,
+                &question.body,
+                &question.system_context,
+            )
+            .unwrap()
+        else {
+            panic!("已收口的追问应允许重新准备")
+        };
+        claim
+    };
+
+    // 第 1 次在非扩展账号（All）发送后孤立。
+    let mut first = prepare(&service, &account, read(&service).await);
+    assert!(first.receipt.delivery_extensions().is_none());
+    first
+        .begin_submission("attempt-all", turn.deadline)
+        .await
+        .unwrap();
+    first.finish_failure("orphaned").await.unwrap();
+    first.replay.finish(Err(AppError::AgyToolReplayUnavailable));
+    drop(first);
+
+    // 第 2 次切到启用扩展（mask=5）的账号 B：先验证未发送撤回会清理扩展标记。
+    let mut account_b = account.clone();
+    account_b.id += 1;
+    account_b.agy_v2_preserve_client_context = true;
+    account_b.agy_client_extensions = AgyClientExtensions::from_mask(5);
+    let mut unsent = prepare(&service, &account_b, read(&service).await);
+    assert_eq!(
+        unsent.receipt.delivery_extensions(),
+        Some(AgyClientExtensions::from_mask(5))
+    );
+    unsent
+        .begin_submission("attempt-ext-unsent", turn.deadline)
+        .await
+        .unwrap();
+    unsent.restore_unsent().await.unwrap();
+    drop(unsent);
+
+    // 重新由账号 B 实际派发并再次孤立，此时扩展掩码 5 必须持久化到数据库。
+    let mut second = prepare(&service, &account_b, read(&service).await);
+    let frozen_body = second.replay.body_key.clone();
+    assert_eq!(
+        second.receipt.delivery_extensions(),
+        Some(AgyClientExtensions::from_mask(5))
+    );
+    second
+        .begin_submission("attempt-ext", turn.deadline)
+        .await
+        .unwrap();
+    second.finish_failure("orphaned").await.unwrap();
+    second.replay.finish(Err(AppError::AgyToolReplayUnavailable));
+    drop(second);
+
+    // 第 3 次重启后落到默认 mask=0 的普通账号 C，仍须沿用已冻结的 mask=5 及同一正文身份。
+    let restarted = Arc::new(GeminiService::new(service.receipts.0.clone()));
+    let mut account_c = account.clone();
+    account_c.id += 2;
+    account_c.agy_v2_preserve_client_context = false;
+    account_c.agy_client_extensions = Default::default();
+    let third = prepare(&restarted, &account_c, read(&restarted).await);
+    assert!(third.followup_system == Some(ClientSystemInput::Extensions));
+    assert_eq!(
+        third.receipt.delivery_extensions(),
+        Some(AgyClientExtensions::from_mask(5))
+    );
+    assert_eq!(third.replay.body_key, frozen_body);
+    // 即使删除扩展表模拟旧版仅写 body_key 的记录，也能从 body_key 反查还原 mask=5。
+    sqlx::query("DELETE FROM agy_tool_client_extensions WHERE batch_key=$1")
+        .bind(&third.receipt.key)
+        .execute(&restarted.receipts.0)
+        .await
+        .unwrap();
+    drop(third);
+    let mut fallback = prepare(&restarted, &account_c, read(&restarted).await);
+    assert!(fallback.receipt.client_extensions.is_none());
+    assert_eq!(
+        fallback.receipt.delivery_extensions(),
+        Some(AgyClientExtensions::from_mask(5))
+    );
+    assert_eq!(fallback.replay.body_key, frozen_body);
+    // 验证先结算后通知保护对 recovery_extensions 同样生效。
+    fallback
+        .begin_submission("attempt-c", turn.deadline)
+        .await
+        .unwrap();
+    let (primary, receiver) = mpsc::channel(1);
+    let replay = fallback.replay.clone();
+    let mut output = GeminiOutput {
+        primary: Some(primary),
+        replay: Some(replay.clone()),
+        protocol: ResponseProtocol::Messages,
+        first_output_deadline: None,
+        delivered_first_output_timeout: AGY_TUI_DELIVERED_FIRST_OUTPUT_TIMEOUT,
+        first_output_ready: true,
+    };
+    let hold = restarted.receipts.0.acquire().await.unwrap();
+    let mut finish = Box::pin(output.complete(Some(&mut fallback)));
+    assert!(futures_util::poll!(&mut finish).is_pending());
+    assert!(!receiver.is_closed() && replay.pending());
+    drop(hold);
+    finish.await;
+    assert!(receiver.is_closed() && !replay.pending());
 }
 
 /// 核对旧终态后的追问与原样重试分别持有独立回执。@return 无。

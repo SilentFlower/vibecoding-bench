@@ -101,8 +101,10 @@ class AccountWorkCoordinator:
                 gateway = self.gateway._request('GET', f"/admin/accounts/{account['cc2api_account_id']}/work-control")
             except (ConnectionError, ValueError):
                 message = '账号执行占用及网关状态待核对' if message else '网关工作状态待核对'
-        enabled = bool(account['enabled']) if not self.gateway_only else bool(gateway and gateway['work_enabled'])
-        phase = 'enabled' if enabled else 'draining' if active or gateway and gateway['admitted_requests'] else 'disabled'
+        enabled = (bool(account['enabled']) if not self.gateway_only
+            else bool(gateway['work_enabled']) if gateway else None)
+        phase = ('reconcile' if enabled is None else 'enabled' if enabled
+            else 'draining' if active or gateway and gateway['admitted_requests'] else 'disabled')
         pending = operation and operation['phase'] in _PENDING
         desired = operation['enabled'] if pending else enabled
         if message or pending:
@@ -178,7 +180,11 @@ class AccountWorkCoordinator:
         try:
             # 先准备已存在的环境，再打开网关。停用沿相反顺序关闭新工作，保留原 API 请求的许可。
             if enabled and self.environment:
-                self.environment(account, True, operation.get('stop_id') or operation['id'])
+                if 'stop_id' not in operation:
+                    # 启用若触发部分角色停机重建，会以该编号领用独占许可；先落盘确保反向停用可接续。
+                    operation['stop_id'] = operation['id']
+                    self._save(account_id, operation)
+                self.environment(account, True, operation['stop_id'])
             gateway_error, gateway = None, receipt
             if gateway_id and gateway is None:
                 try:

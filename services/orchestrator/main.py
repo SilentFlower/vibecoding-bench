@@ -15515,7 +15515,8 @@ def v3_environment_maintenance(environment_id: str, body: dict):
             if (type(body.get('expected_generation')) is not int or body['expected_generation'] != agy['generation']
                     or body.get('operation') not in ('stop', 'rebuild', 'reconcile')):
                 raise ValueError('AGY维护请求缺少冻结环境代次')
-            with UPDATE_GATE.admission('agy-environment-maintenance'):
+            # 已受理的管理请求或后台恢复沿用原准入，避免平台刚切维护时嵌套申请失败。
+            with nullcontext() if UPDATE_GATE.continuing() else UPDATE_GATE.admission('agy-environment-maintenance'):
                 if agy_placement:
                     with account_runtime.environment_lock(environment_id):
                         handled, _ = agy_placement.control(agy, body['operation'], body)

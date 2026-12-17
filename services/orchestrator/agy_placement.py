@@ -10,7 +10,7 @@ from urllib.error import HTTPError
 from docker.errors import DockerException
 
 from account_isolation import ISOLATION_VERSION, ROLE_COLUMNS
-from account_runtime import RuntimeCapacityUnavailable
+from account_runtime import RuntimeBusy, RuntimeCapacityUnavailable
 from account_update_identity import configured_release
 from agy_capacity import CapacityError, _receipt as capacity_receipt, change_capacity
 from agy_environment import BackgroundPreparationDeferred, INITIAL_PREPARATION, background_wake, lookup, register, stop_environment, summary, transport
@@ -206,14 +206,14 @@ class AgyPlacement:
         snapshot = gateway._request('POST', path, {'operation': 'prepare', 'owner': owner})
         lease = snapshot.get('lease')
         if not lease or lease.get('owner') != owner or lease.get('exclusive') is not True:
-            raise ValueError('AGY 维护许可未确认')
+            raise RuntimeBusy('AGY 维护许可未确认')
         proof = {'owner': owner, 'generation': lease['generation']}
         try:
             if snapshot.get('active') != 0 or snapshot.get('waiting'):
-                raise ValueError('AGY 账号仍有原请求或工具工作')
+                raise RuntimeBusy('AGY 账号仍有原请求或工具工作')
             claimed = gateway._request('POST', path, {'operation': 'claim', **proof})
             if (claimed.get('lease') or {}).get('phase') != 'claimed':
-                raise ValueError('AGY 维护许可尚未认领')
+                raise RuntimeBusy('AGY 维护许可尚未认领')
             yield
         finally:
             gateway._request('POST', path, {'operation': 'release', **proof})

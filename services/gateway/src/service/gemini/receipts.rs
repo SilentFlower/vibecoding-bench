@@ -43,6 +43,14 @@ impl FollowupKeys {
     pub(super) fn matches_body(&self, body: &str) -> bool {
         self.ignored == body || self.extensions.iter().any(|id| id == body)
     }
+
+    /// 反查已落盘正文身份对应的扩展选择。@param body 已登记的正文身份。@return 命中扩展键时返回原选项。
+    pub(super) fn extension_options(&self, body: &str) -> Option<AgyClientExtensions> {
+        self.extensions
+            .iter()
+            .position(|id| id == body)
+            .map(|mask| AgyClientExtensions::from_mask(mask as i32))
+    }
 }
 
 /// 原始批次及允许查找的别名。
@@ -256,6 +264,8 @@ pub(super) struct Receipt {
     pub(super) key: String,
     /// 由原工具轮发布时冻结，跨停放和重启保留。
     pub(super) client_extensions: Option<AgyClientExtensions>,
+    /// 非扩展回执恢复切入扩展账号时暂存本次锁定的选项，未发送撤回时可回滚。
+    pub(super) recovery_extensions: Option<AgyClientExtensions>,
     pub(super) token: i64,
     pub(super) account: i64,
     pub(super) recovery_account: Option<i64>,
@@ -274,6 +284,11 @@ impl Receipt {
     /// 已收口追问转交给别的账号时保留原归属，支持未发送撤回。@return 本次派发账号。
     pub(super) fn delivery_account(&self) -> i64 {
         self.recovery_account.unwrap_or(self.account)
+    }
+
+    /// 返回本次实际派发生效的扩展选择，兼顾首次冻结和恢复切入。@return 生效扩展选项。
+    pub(super) fn delivery_extensions(&self) -> Option<AgyClientExtensions> {
+        self.client_extensions.or(self.recovery_extensions)
     }
 
     /// 判断回填是否尚未提交且来源作业已确认收口。@return 已关闭的 V2 工具回执为真。
@@ -297,6 +312,7 @@ impl Receipt {
         Self {
             key: key.exact.clone(),
             client_extensions: None,
+            recovery_extensions: None,
             token: key.token,
             account,
             recovery_account: None,
@@ -474,6 +490,7 @@ impl ReceiptStore {
         Ok(Receipt {
             key: row.try_get("batch_key").map_err(storage_error)?,
             client_extensions: (options >= 0).then(|| AgyClientExtensions::from_mask(options)),
+            recovery_extensions: None,
             token: row.try_get("token_id").map_err(storage_error)?,
             account: row.try_get("account_id").map_err(storage_error)?,
             recovery_account: None,
@@ -530,13 +547,18 @@ impl ReceiptStore {
         close_source: bool,
         input: Option<&SubmittedToolInput>,
     ) -> Result<bool, AppError> {
-        // 另一网关读到 sending 时必须能一起读到输入证明。普通续问仍沿单条写入路径。
-        let mut transaction =
-            if input.is_some() || fresh.is_some() && previous.client_extensions.is_some() {
-                Some(self.0.begin().await.map_err(storage_error)?)
-            } else {
-                None
-            };
+        // 另一网关读到 sending 时必须能一起读到输入证明和扩展标记。普通续问仍沿单条写入路径。
+        let record_recovery_extensions = fresh.is_none()
+            && previous.client_extensions.is_none()
+            && previous.recovery_extensions.is_some();
+        let mut transaction = if input.is_some()
+            || fresh.is_some() && previous.client_extensions.is_some()
+            || record_recovery_extensions
+        {
+            Some(self.0.begin().await.map_err(storage_error)?)
+        } else {
+            None
+        };
         let mut connection;
         let db = if let Some(tx) = transaction.as_deref_mut() {
             tx
@@ -579,6 +601,21 @@ impl ReceiptStore {
             .map_err(storage_error)?;
             row.rows_affected() == 1
         };
+        if claimed
+            && record_recovery_extensions
+            && let Some(options) = previous.recovery_extensions
+        {
+            // 非扩展尝试恢复切入扩展账号时，与发送权 CAS 原子落盘本次锁定的扩展选择。
+            sqlx::query(
+                "INSERT INTO agy_tool_client_extensions(batch_key,options) VALUES ($1,$2)
+                 ON CONFLICT(batch_key) DO NOTHING",
+            )
+            .bind(&previous.key)
+            .bind(options.mask())
+            .execute(&mut *db)
+            .await
+            .map_err(storage_error)?;
+        }
         if claimed && let Some(input) = input {
             // 发送前撤回后可在同一 HTTP 请求内重新选线，重领时以新的提交边界为准。
             sqlx::query(
@@ -612,8 +649,22 @@ impl ReceiptStore {
                 .bind(&previous.key).bind(attempt).execute(&self.0).await.map_err(storage_error)?;
             return Ok(());
         }
+        let revert_extensions =
+            previous.client_extensions.is_none() && previous.recovery_extensions.is_some();
+        let mut transaction = if revert_extensions {
+            Some(self.0.begin().await.map_err(storage_error)?)
+        } else {
+            None
+        };
+        let mut connection;
+        let db = if let Some(tx) = transaction.as_deref_mut() {
+            tx
+        } else {
+            connection = self.0.acquire().await.map_err(storage_error)?;
+            &mut *connection
+        };
         // 发送前撤回只归还本次发送权。原轮并发落盘的停放证明和作用域仍然有效。
-        sqlx::query(
+        let updated = sqlx::query(
             "UPDATE agy_tool_receipts SET phase=CASE WHEN $1='waiting' AND source_closed=1 THEN 'ready' ELSE $1 END,
                 attempt_id=$2,body_key=$3,recovered=$4,account_id=$8,
                 session_scope=CASE WHEN source_closed=1 AND session_scope LIKE 'tui:parked:%' THEN session_scope ELSE $5 END
@@ -623,7 +674,18 @@ impl ReceiptStore {
         .bind(i64::from(previous.recovered)).bind(&previous.scope)
         .bind(&previous.key).bind(attempt)
         .bind(previous.account)
-        .execute(&self.0).await.map_err(storage_error)?;
+        .execute(&mut *db).await.map_err(storage_error)?;
+        if revert_extensions && updated.rows_affected() == 1 {
+            // 本次恢复尚未发送即撤回，清理本次补写的扩展标记，恢复回执原策略。
+            sqlx::query("DELETE FROM agy_tool_client_extensions WHERE batch_key=$1")
+                .bind(&previous.key)
+                .execute(&mut *db)
+                .await
+                .map_err(storage_error)?;
+        }
+        if let Some(tx) = transaction {
+            tx.commit().await.map_err(storage_error)?;
+        }
         Ok(())
     }
 
@@ -1284,6 +1346,68 @@ mod tests {
             .await
             .unwrap();
         late.client_extensions = None;
+        assert!(store.insert(&late_key, &late).await.unwrap());
+        // 非扩展回执在恢复时切入扩展账号：发送权 CAS 原子补写扩展选项，未发送撤回时原子清理。
+        let mut upgraded = restarted.find(&late_key).await.unwrap().unwrap();
+        assert!(upgraded.client_extensions.is_none());
+        upgraded.recovery_extensions = Some(AgyClientExtensions::from_mask(5));
+        assert!(
+            store
+                .start_sending(&upgraded, None, "ext-recover-1", "ext-body", active, true, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            restarted
+                .find(&late_key)
+                .await
+                .unwrap()
+                .unwrap()
+                .client_extensions,
+            Some(AgyClientExtensions::from_mask(5))
+        );
+        store
+            .restore_unsent(&upgraded, "ext-recover-1", false)
+            .await
+            .unwrap();
+        assert!(
+            restarted
+                .find(&late_key)
+                .await
+                .unwrap()
+                .unwrap()
+                .client_extensions
+                .is_none()
+        );
+        let mut upgraded = restarted.find(&late_key).await.unwrap().unwrap();
+        upgraded.recovery_extensions = Some(AgyClientExtensions::from_mask(5));
+        assert!(
+            store
+                .start_sending(&upgraded, None, "ext-recover-2", "ext-body", active, true, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .transition(&late.key, "ext-recover-2", "sending", "orphaned")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            restarted
+                .find(&late_key)
+                .await
+                .unwrap()
+                .unwrap()
+                .client_extensions,
+            Some(AgyClientExtensions::from_mask(5))
+        );
+        // 清理测试记录。
+        sqlx::query("DELETE FROM agy_tool_receipts WHERE batch_key=$1")
+            .bind(&late.key)
+            .execute(&pool)
+            .await
+            .unwrap();
         assert!(store.insert(&late_key, &late).await.unwrap());
         assert!(
             restarted

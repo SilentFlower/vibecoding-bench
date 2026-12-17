@@ -8,6 +8,7 @@ from typing import Literal
 
 from pydantic import Field, StrictBool, StrictFloat, StrictInt, StrictStr
 
+from account_runtime import RuntimeBusy
 from cluster_execution import NodeLocation, _GatewaySnapshot
 from cluster_execution_grants import ExecutionLeaseProof
 from cluster_owner_node import _idle, _stopped
@@ -127,12 +128,16 @@ class _ConfigurationLease:
 
 
 def _permit(proof, *, recovering=False):
+    now = time.time()
     if recovering:
-        if proof.expires_at > time.time():
-            raise ValueError('原环境门禁仍有效，请等待原操作收口')
+        # 跨机时钟偏差可能导致节点判定尚未过期，保留忙碌语义供原恢复或排空重试。
+        if proof.expires_at > now:
+            raise RuntimeBusy('原环境门禁仍有效，请等待原操作收口')
         return
-    if (not proof.exclusive or proof.shared_cli or not time.time() < proof.expires_at <= time.time() + 35):
+    if not proof.exclusive or proof.shared_cli or proof.expires_at > now + 35:
         raise ValueError('原环境管理门禁已到期或范围不一致')
+    if proof.expires_at <= now:
+        raise RuntimeBusy('原环境管理门禁已到期，请等待按最新许可核对')
 
 
 def environment_management(executor, request: EnvironmentState, operation: str) -> dict:

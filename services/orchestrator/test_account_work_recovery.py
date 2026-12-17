@@ -244,3 +244,44 @@ class AccountEnvironmentSwitchTests(unittest.TestCase):
             roles['sender'] = 'running'
             main._settle_account_environment(account, True, switch_id)
         self.assertEqual([False, '准备', True, '准备'], events)
+
+    def test_agy_disable_reuses_maintenance_admission_and_keeps_active_sender_retryable(self):
+        """AGY 停用沿用既有维护准入，且本机发送器尚未收尾时保留 RuntimeBusy 可重试语义。@return 无。"""
+        row = {'environment_id': 'e' * 32, 'state': 'ready', 'generation': 7, 'gateway_account_id': 26}
+        with self.database() as connection:
+            connection.execute(
+                "INSERT INTO account_environments(environment_id,name,account_id,fingerprint_json,generation,state) "
+                "VALUES(?,'agy:26',NULL,'{}',7,'ready')",
+                (row['environment_id'],),
+            )
+        account = {'id': None, 'cc2api_account_id': 26}
+        leases = []
+
+        def gateway(method, path, body=None):
+            if path.endswith('/lease'):
+                if method == 'POST' and body['operation'] == 'prepare':
+                    leases.append({'owner': body['owner'], 'generation': 'agy-g1', 'exclusive': True})
+                    return {'active': 0, 'waiting': 0, 'lease': leases[0]}
+                if method == 'POST' and body['operation'] == 'release':
+                    leases.clear()
+                    return {'ok': True}
+                return {'active': 0, 'waiting': 0, 'holders': [], 'lease': None}
+            return {}
+
+        self.gateway._request.side_effect = gateway
+        with patch.multiple(main, account_runtime=self.runtime, cluster_service=None,
+                agy_placement=None, cc2api_client=self.gateway), \
+                patch('agy_environment.lookup', return_value=row), \
+                patch('agy_environment.lookup_environment', return_value=row):
+            # 维护切入时沿用外层后台恢复准入，不再因嵌套申请 UPDATE_GATE 失败而进入人工核对。
+            with main.UPDATE_GATE.admission('account-work-recovery'), \
+                    patch.object(main.UPDATE_GATE, 'state', return_value={'phase': 'blocked'}), \
+                    patch('agy_environment.maintenance') as stop_agy:
+                main._settle_account_environment(account, False, None)
+                stop_agy.assert_called_once_with(self.runtime, row, 'stop')
+            # 网关已空闲但本机发送器连接仍在收尾时，必须抛出 RuntimeBusy 供后台重试并释放门禁。
+            with patch.object(self.runtime, '_running_sender_active', return_value=1):
+                with self.assertRaises(main.RuntimeBusy):
+                    main._settle_account_environment(account, False, None)
+            self.assertFalse(leases)
+

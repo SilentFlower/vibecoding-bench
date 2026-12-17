@@ -346,3 +346,44 @@ class AccountWorkControlTests(unittest.TestCase):
             stop_run.assert_called_once_with('own-run', recover_stopping=True)
             continuation.cleanup.assert_called_once_with('own-session')
             remote.stop.assert_called_once_with('frozen-operation')
+
+    def test_gateway_only_snapshot_keeps_unknown_enabled_when_gateway_read_fails(self):
+        """独立网关账号读取失败不得伪造停用意图，有未决操作时仍保留已登记目标。@return 无。"""
+        with self.database() as db:
+            db.execute('UPDATE accounts SET cc2api_account_id=NULL WHERE id=1')
+        control = AccountWorkCoordinator(self.database, threading.Lock(), lambda _: self.identity,
+            self.gateway, self.stop, Mock(), gateway_only=True)
+        self.gateway._request.side_effect = ConnectionError('模拟网关瞬断')
+        unknown = control.snapshot(7)
+        self.assertEqual('reconcile', unknown['phase'])
+        self.assertIsNone(unknown['enabled'])
+        self.assertIsNone(unknown['desired_enabled'])
+        self.assertEqual('网关工作状态待核对', unknown['message'])
+        with self.assertRaises(ConnectionError):
+            control.change(7, False)
+        pending = control.snapshot(7)
+        self.assertEqual('reconcile', pending['phase'])
+        self.assertIsNone(pending['enabled'])
+        self.assertFalse(pending['desired_enabled'])
+
+    def test_enable_persists_stop_id_before_environment_so_reverse_disable_reuses_it(self):
+        """启用阶段触发环境操作前先落盘 stop_id，失败后反向停用仍接续原编号。@return 无。"""
+        self.gateway_state['admitted_requests'] = 0
+        self.controller.change(1, False)
+        calls = []
+
+        def settle(account, enabled, stop_id):
+            calls.append((enabled, stop_id))
+            if enabled:
+                raise RuntimeBusy('模拟部分角色停机中断')
+
+        self.controller.environment = settle
+        with self.assertRaises(RuntimeBusy):
+            self.controller.change(1, True)
+        _, failed_enable = self.controller._read(1)
+        self.assertEqual(failed_enable['id'], failed_enable.get('stop_id'))
+        disabled = self.controller.change(1, False)
+        self.assertEqual('disabled', disabled['phase'])
+        self.assertNotEqual(failed_enable['id'], disabled['operation_id'])
+        self.assertEqual([(True, failed_enable['id']), (False, failed_enable['id'])], calls)
+

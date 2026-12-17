@@ -68,8 +68,8 @@ export interface AccountWorkControl {
 
 /** 整体协调观察，任务和 API 的状态由各执行器确认。 */
 export interface OverallWorkStatus {
-  enabled?: boolean
-  desired_enabled?: boolean
+  enabled?: boolean | null
+  desired_enabled?: boolean | null
   phase: 'enabled' | 'pending' | 'draining' | 'disabled' | 'reconcile'
   active_work?: number | null
   message?: string | null
