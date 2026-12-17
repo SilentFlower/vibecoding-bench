@@ -36,7 +36,7 @@ import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
-from contextlib import ExitStack, asynccontextmanager, contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
@@ -8713,7 +8713,9 @@ async def lifespan(app: FastAPI):
     login_manager.cleanup_stale()
     continue_manager.cleanup_stale()
     oauth_refresh_scheduler.cleanup_stale()
-    _account_work_controller().recover()
+    work_controllers = [_account_work_controller(), _account_work_controller(gateway_only=True)]
+    for controller in work_controllers:
+        controller.start()
     oauth_refresh_scheduler.start()
     if not V3_ENABLED:
         warmup_scheduler.start()
@@ -8734,6 +8736,8 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        for controller in work_controllers:
+            controller.close()
         for task in agy_tasks:
             task.cancel()
         for task in agy_tasks:
@@ -9399,7 +9403,7 @@ def _oauth_owner_transition_blocker(account: dict, login_sid: Optional[str] = No
     try:
         pending = connection.execute('SELECT value FROM app_settings WHERE key=?',
             (f"account_work_control:{account['id']}",)).fetchone()
-        if pending and json.loads(pending['value'])['phase'] in ('pending', 'reconcile'):
+        if pending and json.loads(pending['value'])['phase'] in ('pending', 'draining', 'reconcile'):
             return '账号整体启停仍待核对，请先完成原控制操作'
     finally:
         connection.close()
@@ -9917,6 +9921,7 @@ def set_initial_account_node(aid: int, body: AccountNodeChange) -> dict:
 
 
 account_work_coordinator: Optional[AccountWorkCoordinator] = None
+gateway_work_coordinator: Optional[AccountWorkCoordinator] = None
 _account_work_coordinator_lock = threading.Lock()
 
 
@@ -9982,14 +9987,120 @@ def _stop_account_work(aid: int) -> None:
         raise RuntimeBusy('部分工作停止结果需要核对，请继续整体停用以接续原操作') from failures[0]
 
 
-def _account_work_controller() -> AccountWorkCoordinator:
-    """取得当前进程的账号启停协调器。:return: 共享协调器。"""
-    global account_work_coordinator
+def _settle_account_environment(account: dict, enabled: bool, stop_id: str | None) -> None:
+    """只对原绑定的已有环境收尾或准备，保留独立的资格和接单偏好。
+
+    :param account: 仍由原启停操作持有的账号。
+    :param enabled: 本次实际目标。
+    :param stop_id: 尚待收口的停用编号，没有旧操作时使用当前启停编号。
+    :return: 已完成，首次登记继续由原入口负责。
+    """
+    from agy_environment import lookup as lookup_agy
+    from cluster_ssh import NodeSshError
+
+    gateway_id = account.get('cc2api_account_id')
+    if not account_runtime or gateway_id is None:
+        return
+    agy = account['id'] is None
+    if agy:
+        row = lookup_agy(account_runtime, gateway_id)
+    else:
+        connection = get_db()
+        try:
+            stored = connection.execute('SELECT e.* FROM account_environments e JOIN accounts a ON e.account_id=a.id '
+                'WHERE a.id=? AND a.cc2api_account_id=? AND a.deleted_at IS NULL', (account['id'], gateway_id)).fetchone()
+            row = dict(stored) if stored else None
+        finally:
+            connection.close()
+    if not row or row['state'] == 'retired':
+        return
+    remote = False
+    if cluster_service:
+        assignment = (cluster_service.store.agy_assignment(gateway_id) if agy
+            else cluster_service.store.assignment(account['id']))
+        if assignment['phase'] != 'ready':
+            raise RuntimeBusy('账号正在迁移，等待原节点归属稳定')
+        if assignment['kind'] == 'ssh':
+            remote = True
+            node = cluster_service.store.get(assignment['node_id'])
+            prepared = json.loads(node['preparation_json'] or '{}')
+            if prepared.get('state') != 'prepared' or prepared.get('release') != account_runtime.release_id:
+                raise RuntimeBusy('所属节点正在升级，完成后接续账号启停')
+    if not agy and _transport_install_blocked(account):
+        raise RuntimeBusy('账号正在升级，完成后接续启停')
+    try:
+        repair_partial = False
+        if enabled and not agy and row['state'] in ('ready', 'cli_reconcile') and row['isolation_version'] == 2:
+            # 角色只有部分存活时直接唤醒会进入对账。确认同代角色后走原空闲停机流程，再按新镜像准备。
+            roles = (cluster_service.remote_summary(row, account_runtime, _resolve_account_cli_version(account)[0])['role_status']
+                if remote else account_runtime.role_status(row))
+            states = {roles.get(role) for role in ('cli', 'network', 'sender')}
+            repair_partial = ('running' in states and len(states) > 1
+                and states <= {'running', 'exited', 'dead', 'created'})
+        if not agy and stop_id and row['generation'] > 0:
+            # 丢失停止回执后，重新启用也要先核对同一操作留下的许可，严禁清理其它维护。
+            with ExitStack() as locks:
+                if remote:
+                    node_id = assignment['node_id']
+                    locks.enter_context(cluster_service.migration_nodes({'source_node_id': node_id, 'target_node_id': node_id}))
+                locks.enter_context(_oauth_owner_lock(account['name']))
+                locks.enter_context(_profile_lock(account['name']))
+                if cluster_service and cluster_service.store.assignment(account['id']) != assignment:
+                    raise RuntimeBusy('账号节点正在切换')
+                if remote:
+                    RemoteEnvironmentControl(cluster_service, account_runtime, cc2api_client, _quota_identity).call(
+                        row, 'environment-maintenance', {'operation': 'stop', 'expected_generation': row['generation']},
+                        work_stop=stop_id, recover_only=enabled and not repair_partial)
+                else:
+                    account_runtime.maintenance(row['environment_id'], 'stop', row['generation'],
+                        work_stop=stop_id, recover_only=enabled and not repair_partial)
+            if not enabled:
+                return
+        if enabled:
+            config = cc2api_client._request('GET', f'/admin/runtime/accounts/{gateway_id}/config')
+            if config.get('account_id') != gateway_id or config.get('platform') != ('antigravity' if agy else 'claude_code'):
+                raise ValueError('账号运行配置归属已变化')
+            # 资格和接单偏好独立保存。待授权的账号保留工作选择，授权恢复前由网关阻止调度。
+            ownership = config.get('credential_ownership')
+            if (config.get('status') != 'active'
+                    or agy and config.get('credential_state', {}).get('phase') != 'ready'
+                    or not agy and ownership is not None and (
+                        ownership.get('owner') != 'gateway' or ownership.get('phase') != 'ready')):
+                return
+            binding = v3_transport(gateway_id, wake=True, prepare_tui=not agy and config.get('request_backend') == 'tui_v2')
+            if not binding or binding.get('account_id') != gateway_id or binding.get('environment_id') != row['environment_id']:
+                raise ValueError('账号环境准备回执与原绑定不一致')
+        elif agy and row['state'] != 'stopped':
+            # API 响应结束后仍可能有工具轮或原生工作。沿原节点门禁等待，继续复用环境页的停止校验。
+            active = cc2api_client._request('GET', f'/admin/runtime/accounts/{gateway_id}/lease')
+            if any(active.get(key) for key in ('active', 'waiting', 'importing', 'tui_pending', 'holders', 'lease')):
+                raise RuntimeBusy('等待反重力原请求或工具轮收尾')
+            v3_environment_maintenance(row['environment_id'], {'operation': 'stop', 'expected_generation': row['generation']})
+    except NodeSshError as error:
+        if error.reason in ('timeout', 'connection_failed'):
+            raise RuntimeBusy('正在等待原账号环境可用') from error
+        raise
+    except HTTPException as error:
+        cause = error.__context__
+        if (isinstance(cause, (RuntimeBusy, OSError, RequestException))
+                or isinstance(cause, NodeSshError) and cause.reason in ('timeout', 'connection_failed')):
+            raise RuntimeBusy('正在等待原账号环境可用') from error
+        raise ValueError('账号环境或凭据需要核对') from error
+
+
+def _account_work_controller(*, gateway_only: bool = False) -> AccountWorkCoordinator:
+    """取得当前进程的账号启停协调器。@param gateway_only 使用独立网关账号编号。@return 共享协调器。"""
+    global account_work_coordinator, gateway_work_coordinator
     with _account_work_coordinator_lock:
-        if account_work_coordinator is None:
-            account_work_coordinator = AccountWorkCoordinator(lambda: get_db(), _db_lock,
-                _oauth_owner_lock, cc2api_client, _stop_account_work, _account_work_activity)
-    return account_work_coordinator
+        controller = gateway_work_coordinator if gateway_only else account_work_coordinator
+        if controller is None:
+            controller = AccountWorkCoordinator(lambda: get_db(), _db_lock, _oauth_owner_lock, cc2api_client,
+                _stop_account_work, _account_work_activity, environment=_settle_account_environment, gateway_only=gateway_only)
+            if gateway_only:
+                gateway_work_coordinator = controller
+            else:
+                account_work_coordinator = controller
+        return controller
 
 
 class AccountWorkIn(BaseModel):
@@ -10011,7 +10122,8 @@ def account_work_status(aid: int) -> dict:
 def change_account_work(aid: int, body: AccountWorkIn) -> dict:
     """协调账号整体启停。:param aid: 账号。:param body: 目标。:return: 收尾进度。"""
     try:
-        with UPDATE_GATE.admission('account-work-control'):
+        # 已受理的管理请求沿用原准入，避免在平台刚切入维护时重复申请。
+        with nullcontext() if UPDATE_GATE.continuing() else UPDATE_GATE.admission('account-work-control'):
             return _account_work_controller().change(aid, body.enabled)
     except (ValueError, RuntimeBusy) as error:
         raise HTTPException(409, str(error)) from None
@@ -10030,16 +10142,18 @@ def gateway_account_work(gateway_id: int, request: Request, body: Optional[Accou
         row = connection.execute('SELECT id FROM accounts WHERE cc2api_account_id=? AND deleted_at IS NULL', (gateway_id,)).fetchone()
     finally:
         connection.close()
-    if row:
-        return change_account_work(row['id'], body) if request.method == 'PUT' and body else account_work_status(row['id'])
+    controller = _account_work_controller(gateway_only=row is None)
+    account_id = row['id'] if row else gateway_id
     try:
         if request.method == 'PUT':
             if body is None:
                 raise HTTPException(422, '请提交整体启停目标')
-            with UPDATE_GATE.admission('account-work-control'):
-                return cc2api_client._request('PUT', f'/admin/accounts/{gateway_id}/work-control', {'work_enabled': body.enabled})
-        return cc2api_client._request('GET', f'/admin/accounts/{gateway_id}/work-control')
-    except (ConnectionError, ValueError):
+            with nullcontext() if UPDATE_GATE.continuing() else UPDATE_GATE.admission('account-work-control'):
+                return controller.change(account_id, body.enabled, expected_gateway=gateway_id)
+        return controller.snapshot(account_id)
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from None
+    except OSError:
         raise HTTPException(503, '网关整体工作状态待核对') from None
 
 

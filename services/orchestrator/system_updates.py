@@ -89,7 +89,7 @@ class SystemUpdateAdmissionMiddleware:
                     identifier = next((job.get('update_activity_id') for job in runtime.jobs.values()
                         if job.get('source') == 'login:' + original.group(1)), None)
             if not identifier:
-                await JSONResponse(status_code=503, content={'detail': '平台正在维护，请稍后重试'},
+                await JSONResponse(status_code=503, content={'detail': '平台正在维护，请稍后重试', 'code': 'system_maintenance'},
                     headers={'Retry-After': '5'})(scope, receive, send)
                 return
             activity = UPDATE_GATE.continue_reserved(identifier)

@@ -587,8 +587,8 @@ class NodeSynchronizationTests(unittest.TestCase):
     def test_bound_restore_uses_actual_account_release_for_transport_receipt(self) -> None:
         """控制镜像独立更新时，发送绑定仍按实际账号镜像批次核验。:return: None。"""
         self.old.attrs['Config'] = {'Env': ['V3_RELEASE=new-control', 'V3_ACCOUNT_RELEASE=original-account']}
-        account = {'id': 1, 'name': 'synthetic', 'cc2api_account_id': 7, 'assignment_revision': 2, 'assignment_phase': 'ready'}
-        environment = {'state': 'ready'}
+        account, environment, _ = self._seed_remote_cc(1, gateway_id=7, generation=3)
+        self._cc_gateway_mock([7])
         job = {'job_id': 'd' * 32, 'node_id': self.row['id'], 'node_key': self.row['node_key'], 'fences': {},
             'accounts': [{'account': account, 'environment': environment}], 'target_release': 'new-control', 'phase': 'restoring'}
         self.service.build_preparation = Mock(return_value=SimpleNamespace(gateway_config={
@@ -927,6 +927,21 @@ class NodeSynchronizationTests(unittest.TestCase):
         self.assertTrue(snapshot['origin']['verified'])
         self.assertEqual(set(snapshot['roles']), {'cli', 'network', 'sender'})
 
+    def test_manually_disabled_agy_does_not_wake_when_healthy(self) -> None:
+        """反重力账号整体停用时，即便凭据正常也保持停止。@return 无。"""
+        self._seed_remote_agy(26, state='ready', generation=4)
+        self.old.attrs['Config'] = {'Env': ['V3_ACCOUNT_RELEASE=old-account']}
+        self.sync.gateway._request.return_value = {'account_id': 26, 'platform': 'antigravity',
+            'auth_type': 'oauth', 'credential_state': {'phase': 'ready'}, 'status': 'active', 'work_enabled': False}
+        self.node.agy_environment = Mock()
+        job = {'node_id': self.row['id'], 'node_key': self.row['node_key'], 'old_account_release': 'old-account',
+            'agy_accounts': self.sync._agy_rows(self.row['id'])}
+        self.sync._restore_agy_accounts(self.node, self.name, job)
+        self.node.agy_environment.assert_not_called()
+        with self.fixture.database() as connection:
+            self.assertEqual('stopped', connection.execute(
+                'SELECT state FROM account_environments WHERE account_id IS NULL').fetchone()[0])
+
     def test_agy_restore_retry_skips_already_cleared_or_restored_when_inactive(self) -> None:
         """恢复中断重试时，已清理或已恢复的 AGY 账号即使随后停用也不回写旧容器或重复重建。:return: None。"""
         eid_cleared = self._seed_remote_agy(31, state='ready', generation=4)
@@ -1124,11 +1139,13 @@ class NodeSynchronizationTests(unittest.TestCase):
             roles.append(container)
         return account_row, env_row, roles
 
-    def _cc_gateway_mock(self, gateway_ids: list[int], *, statuses: dict | None = None) -> list[tuple[str, str, dict | None]]:
+    def _cc_gateway_mock(self, gateway_ids: list[int], *, statuses: dict | None = None,
+                         work: dict | None = None) -> list[tuple[str, str, dict | None]]:
         """模拟网关 CC 账号租约及配置，记录所有请求供断言。
 
         :param gateway_ids: 绑定网关账号 ID 列表。
         :param statuses: 当前网关状态，默认启用。
+        :param work: 独立的整体启停目标，默认启用。
         :return: 请求记录列表。
         """
         calls = []
@@ -1150,6 +1167,8 @@ class NodeSynchronizationTests(unittest.TestCase):
                 if path == f'/admin/runtime/accounts/{gid}/config':
                     return {'account_id': gid, 'platform': 'claude_code', 'auth_type': 'oauth',
                         'status': (statuses or {}).get(gid, 'active'), 'proxy_url': ''}
+                if method == 'GET' and path == f'/admin/accounts/{gid}/work-control':
+                    return {'work_enabled': (work or {}).get(gid, True), 'api_accepting': False}
             raise AssertionError(f'意外网关请求 {method} {path}')
 
         self.sync.gateway._request.side_effect = request
@@ -1612,6 +1631,8 @@ class NodeSynchronizationTests(unittest.TestCase):
                     raise error
             if method == 'GET' and path == '/admin/accounts/13/oauth-ownership':
                 return dict(remote_ownership)
+            if method == 'GET' and path == '/admin/accounts/13/work-control':
+                return {'work_enabled': True}
             if method == 'GET' and path == '/admin/runtime/accounts/13/config':
                 return {'account_id': 13, 'platform': 'claude_code', 'auth_type': 'oauth', 'status': 'active', 'proxy_url': ''}
             raise AssertionError(f'意外网关请求 {method} {path} {body}')
@@ -1779,7 +1800,7 @@ class NodeSynchronizationTests(unittest.TestCase):
         self.node.prepare_environment.assert_called_once()
         self.assertEqual({'inspect': True}, self.node.prepare_environment.call_args.kwargs)
         self.assertTrue(self.node.prepare_environment.call_args.args[1]['verify_stopped'])
-        self.assertEqual([23, 24], [int(path.split('/')[-2]) for _, path, _ in calls])
+        self.assertEqual([23, 24], [int(path.split('/')[-2]) for _, path, _ in calls if path.endswith('/config')])
         self.service.deliver_preparation.assert_called_once()
         self.assertEqual(24, self.service.deliver_preparation.call_args.args[2].gateway_config['account_id'])
         self.service._adopt_remote.assert_called_once()
@@ -1789,6 +1810,26 @@ class NodeSynchronizationTests(unittest.TestCase):
         self.assertEqual(('stopped', 9, roles[0].id), tuple(row))
         self.assertEqual('ready', job['accounts'][0]['environment']['state'])
         self.assertNotIn('21', job.get('tui_install_targets', {}))
+
+    def test_manual_disable_overrides_active_health_and_frozen_preference(self) -> None:
+        """手动停用与网关健康资格独立，重试必须重读实际开关。@return 无。"""
+        job, _ = self._inactive_cc_job('active')
+        work = {23: False}
+        self._cc_gateway_mock([23], work=work)
+        self.sync._restore_accounts(self.node, self.name, job)
+        self.service.deliver_preparation.assert_not_called()
+        work[23] = True
+        with self.fixture.database() as connection:
+            connection.execute('UPDATE accounts SET enabled=0 WHERE id=21')
+        self.sync._restore_accounts(self.node, self.name, job)
+        self.service.deliver_preparation.assert_not_called()
+        with self.fixture.database() as connection:
+            connection.execute('UPDATE accounts SET enabled=1 WHERE id=21')
+        self.service.deliver_preparation = Mock(return_value={'binding': {}})
+        self.service._adopt_remote = Mock()
+        self.sync._restore_accounts(self.node, self.name, job)
+        self.service.deliver_preparation.assert_called_once()
+        self.assertEqual(1, job['accounts'][0]['account']['enabled'])
 
     def test_inactive_cc_retry_rechecks_stopped_scope_and_assignment(self) -> None:
         """原隔离已撤销的重试仍要核验停机、原归属和代次，成功后重复执行保持幂等。@return 无。"""
@@ -1954,6 +1995,90 @@ class NodeSynchronizationTests(unittest.TestCase):
         self.sync._restore_accounts(self.node, self.name, case.read())
         self.assertEqual(2, self.node.fence_environment.call_count)
         self.assertEqual([23, 24, 24], case.delivered)
+        self.sync._restore_agy_accounts.assert_called_once()
+
+    def test_reenabled_cc_withdraws_undelivered_stop_before_retry(self) -> None:
+        """停机发送前断流，恢复资格后撤销原停机，禁止重新隔离。@return 无。"""
+        case = self._interrupted_cc_restore(rebuilt=True)
+        self.node.fence_environment.side_effect = ConnectionError('发送前断流')
+        with self.assertRaisesRegex(ConnectionError, '发送前'):
+            self.sync._restore_accounts(self.node, self.name, case.read())
+        stop = case.read()['cc_stop_fences']['21']
+        case.statuses[23] = 'active'
+
+        def restart(name, request, action):
+            if request['account_id'] == 21:
+                self.assertEqual('restart-preserved', action)
+                self.assertEqual(stop['previous'], request['previous_fence'])
+                self.assertEqual(stop['scope']['operation_id'], request['operation_id'])
+                case.marker.update(stop['scope'])
+            return {'protocol': 1, 'node_key': self.row['node_key'], 'reused': True}
+
+        self.node.migration_environment.side_effect = restart
+        self.sync._restore_accounts(self.node, self.name, case.read())
+        self.node.fence_environment.assert_called_once()
+        self.assertEqual([23, 24, 23, 24], case.delivered)
+        self.sync._restore_agy_accounts.assert_called_once()
+
+    def test_cc_stop_rechecks_intent_after_lease_check(self) -> None:
+        """核对租约期间临时恢复资格，过期停机不能落到节点。@return 无。"""
+        case = self._interrupted_cc_restore()
+        with self.assertRaises(NodeSynchronizationWait):
+            self.sync._restore_accounts(self.node, self.name, case.read(),
+                checks=[lambda: case.statuses.update({23: 'active'}), Mock()])
+        self.node.fence_environment.assert_not_called()
+        self.assertNotIn('cc_stop_fences', case.read())
+
+    def test_reenable_waiting_for_node_prepares_before_gateway_opens(self) -> None:
+        """启用意图已保存但接单仍关闭，升级直接准备环境，继续原工作且不再次停机。@return 无。"""
+        case = self._interrupted_cc_restore(rebuilt=True)
+        self._cc_gateway_mock([23, 24], work={23: False})
+        with self.fixture.database() as connection:
+            connection.execute('UPDATE accounts SET enabled=0 WHERE id=21')
+            connection.execute("INSERT INTO app_settings(key,value,updated_at) VALUES('account_work_control:21',?,0)",
+                (json.dumps({'id': uuid.uuid4().hex, 'phase': 'pending', 'enabled': True,
+                    'retry': True, 'gateway_account_id': 23}),))
+        self.sync._restore_accounts(self.node, self.name, case.read())
+        self.node.fence_environment.assert_not_called()
+        self.assertEqual([23, 24, 23, 24], case.delivered)
+        with self.fixture.database() as connection:
+            self.assertEqual(0, connection.execute('SELECT enabled FROM accounts WHERE id=21').fetchone()[0])
+
+    def test_inactive_cc_finishes_partial_stop_and_resumes_peers(self) -> None:
+        """发送器先退出时用节点的同代空闲观察，停机完成后恢复其它账号。@return 无。"""
+        case = self._interrupted_cc_restore(rebuilt=True)
+        case.roles[2].status = 'exited'
+        case.roles[2].attrs['State'] = {'Running': False, 'Restarting': False, 'Pid': 0}
+        case.observed.update(binding=None)
+        case.observed.pop('sender_address')
+        peer = {'protocol': 1, 'node_key': self.row['node_key'], 'assignment_revision': 2,
+            'account_id': 21, 'gateway_account_id': 23, 'generation': 10, 'runtime_release': 'new-account',
+            'environment_id': case.actual['environment_id'], 'state': 'ready', 'busy': False,
+            'role_status': {'cli': 'running', 'network': 'running', 'sender': 'exited'}}
+        self.node.prepare_environment.side_effect = lambda name, request, **kwargs: (
+            dict(case.observed) if request.get('verify_stopped') else dict(peer))
+        for change in ({'busy': True}, {'generation': 11}, {'gateway_account_id': 24}, {'state': 'reconcile'},
+                       {'runtime_release': 'other'}, {'role_status': {'cli': 'running'}}):
+            with self.subTest(change=change), patch.dict(peer, change), self.assertRaises(ValueError):
+                self.sync._restore_accounts(self.node, self.name, case.read())
+        self.node.fence_environment.assert_not_called()
+        self.sync._restore_accounts(self.node, self.name, case.read())
+        self.node.fence_environment.assert_called_once()
+        self.assertEqual([23, 24, 24], case.delivered)
+        self.sync._restore_agy_accounts.assert_called_once()
+
+    def test_inactive_cc_with_exited_cli_does_not_require_full_running_state(self) -> None:
+        """仍有有效发送器时允许 CLI 已安全退出，拒绝重启中、活动 PID 或外来镜像。@return 无。"""
+        case = self._interrupted_cc_restore()
+        cli = case.roles[0]
+        cli.status = 'exited'
+        cli.attrs['State'] = {'Running': False, 'Restarting': False, 'Pid': 0}
+        for change in ({'Restarting': True}, {'Pid': 12}, {'Running': True}):
+            with self.subTest(change=change), patch.dict(cli.attrs['State'], change), self.assertRaises(ValueError):
+                self.sync._restore_accounts(self.node, self.name, case.read())
+        self.node.fence_environment.assert_not_called()
+        self.sync._restore_accounts(self.node, self.name, case.read())
+        self.node.fence_environment.assert_called_once()
         self.sync._restore_agy_accounts.assert_called_once()
 
     def test_recovered_cc_stop_rejects_unknown_or_conflicting_state(self) -> None:

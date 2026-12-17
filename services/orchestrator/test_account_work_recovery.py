@@ -1,9 +1,12 @@
 """验证停止失败后的原代次重试、并发单执行和环境对账边界。"""
 import threading
 import unittest
+from contextlib import nullcontext
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 import main
+import test_account_runtime as runtime_fixtures
 import test_quota as quota_fixtures
 from account_work_control import AccountWorkCoordinator
 
@@ -133,3 +136,111 @@ class AccountRunStopRecoveryTests(unittest.TestCase):
                 main._stop_project_run('recoverable', recover_stopping=True)
         runtime.maintenance.assert_not_called()
         self.assertEqual(main.get_run('recoverable')['status'], 'stopping')
+
+
+class AccountEnvironmentSwitchTests(unittest.TestCase):
+    """在隔离数据库上核对本机启停和原工作租约续办。"""
+
+    setUp = runtime_fixtures.AccountRuntimeTests.setUp
+
+    def test_interrupted_local_stop_reuses_original_lease_without_waiting_on_itself(self):
+        """首次停止断流后撤下内存占用，原工作登记排斥其它请求，续办完成后释放原门禁。@return 无。"""
+        row = self.runtime._row('synthetic', 1)
+        self.runtime._update(row, state='ready')
+        leases = []
+        stop_id = uuid4().hex
+
+        def gateway(method, path, body=None):
+            if path.endswith('/native-preparation?cancel=true'):
+                return {}
+            if method == 'POST' and body['operation'] == 'prepare':
+                leases.append({'owner': body['owner'], 'generation': 'formal', 'exclusive': True})
+            if method == 'POST' and body['operation'] == 'release':
+                self.assertEqual(leases[0]['owner'], body['owner'])
+                leases.clear()
+            return {'active': 0, 'waiting': 0, 'lease': leases[0] if leases else None}
+
+        self.gateway._request.side_effect = gateway
+        with patch.object(self.runtime, '_stop_environment', side_effect=[ConnectionError('模拟停机断流'), None]) as stop:
+            with self.assertRaises(ConnectionError):
+                self.runtime.maintenance(row['environment_id'], 'stop', row['generation'], work_stop=stop_id)
+            self.assertFalse(self.runtime.jobs)
+            self.assertEqual('maintenance:' + stop_id, leases[0]['owner'])
+            with self.assertRaisesRegex(ValueError, '停机登记'):
+                self.runtime.maintenance(row['environment_id'], 'stop', row['generation'], work_stop=uuid4().hex)
+            self.runtime.maintenance(row['environment_id'], 'stop', row['generation'], work_stop=stop_id)
+            self.assertEqual(2, stop.call_count)
+        self.assertFalse(leases)
+        self.assertEqual('stopped', self.runtime._row('synthetic', 1)['state'])
+        self.assertFalse((self.runtime._root(row) / 'runtime/execution.json').exists())
+
+    def test_work_switch_waits_for_node_and_prepares_only_eligible_original_account(self):
+        """升级窗口不抢占节点，恢复后按原绑定准备；失效资格不触发唤醒。@return 无。"""
+        row = self.runtime._row('synthetic', 1)
+        account = {'id': 1, 'name': 'synthetic', 'cc2api_account_id': 7}
+        service = Mock()
+        service.store.assignment.return_value = {'kind': 'ssh', 'phase': 'ready', 'node_id': 8}
+        service.migration_nodes.return_value = nullcontext()
+        service.store.get.return_value = {'preparation_json': '{"state":"preparing"}'}
+        config = {'account_id': 7, 'platform': 'claude_code', 'request_backend': 'tui_v2', 'status': 'active'}
+        self.gateway._request.return_value = config
+        binding = {'account_id': 7, 'environment_id': row['environment_id']}
+        with patch.multiple(main, account_runtime=self.runtime, cluster_service=service,
+                get_db=self.database, cc2api_client=self.gateway), \
+                patch.object(main, '_transport_install_blocked', return_value=False), \
+                patch.object(main, 'v3_transport', return_value=binding) as wake:
+            with self.assertRaises(main.RuntimeBusy):
+                main._settle_account_environment(account, True, None)
+            wake.assert_not_called()
+            self.runtime.release_id = 'synthetic'
+            service.store.get.return_value = {'preparation_json': '{"state":"prepared","release":"synthetic"}'}
+            with patch.dict(config, status='error'):
+                main._settle_account_environment(account, True, None)
+            with patch.dict(config, credential_ownership={'owner': 'gateway', 'phase': 'reauth'}):
+                main._settle_account_environment(account, True, None)
+            wake.assert_not_called()
+            main._settle_account_environment(account, True, None)
+            wake.assert_called_once_with(7, wake=True, prepare_tui=True)
+            with patch.dict(binding, account_id=8), self.assertRaisesRegex(ValueError, '原绑定'):
+                main._settle_account_environment(account, True, None)
+
+    def test_gateway_only_account_waits_for_tool_round_and_wakes_after_eligibility(self):
+        """仅网关持有的反重力账号等待工具轮结束，凭据就绪后恢复原环境。@return 无。"""
+        row = {'environment_id': 'f' * 32, 'state': 'ready', 'generation': 7}
+        account = {'id': None, 'cc2api_account_id': 26}
+        config = {'account_id': 26, 'platform': 'antigravity', 'status': 'active', 'credential_state': {'phase': 'ready'}}
+        self.gateway._request.side_effect = [{'tui_pending': True}, {'active': 0, 'holders': []},
+            {**config, 'credential_state': {'phase': 'reauth'}}, config]
+        with patch.multiple(main, account_runtime=self.runtime, cluster_service=None, cc2api_client=self.gateway), \
+                patch('agy_environment.lookup', return_value=row), patch.object(main, 'v3_environment_maintenance') as stop, \
+                patch.object(main, 'v3_transport', return_value={'environment_id': row['environment_id'], 'account_id': 26}) as wake:
+            with self.assertRaises(main.RuntimeBusy):
+                main._settle_account_environment(account, False, 'a' * 32)
+            stop.assert_not_called()
+            main._settle_account_environment(account, False, 'a' * 32)
+            stop.assert_called_once_with(row['environment_id'], {'operation': 'stop', 'expected_generation': 7})
+            main._settle_account_environment(account, True, None)
+            wake.assert_not_called()
+            main._settle_account_environment(account, True, None)
+            wake.assert_called_once_with(26, wake=True, prepare_tui=False)
+
+    def test_reenable_stabilizes_partial_roles_and_leaves_running_roles_alone(self):
+        """手动启用只收尾明确的部分停机，正常运行时只核对旧许可。@return 无。"""
+        row = self.runtime._row('synthetic', 1)
+        self.runtime._update(row, generation=8, state='ready', isolation_version=2)
+        account = {'id': 1, 'name': 'synthetic', 'cc2api_account_id': 7}
+        self.gateway._request.return_value = {'account_id': 7, 'status': 'active', 'platform': 'claude_code'}
+        roles = {'cli': 'running', 'network': 'running', 'sender': 'exited'}
+        events = []
+        switch_id = uuid4().hex
+        binding = {'account_id': 7, 'environment_id': row['environment_id']}
+        with patch.multiple(main, account_runtime=self.runtime, cluster_service=None,
+                get_db=self.database, cc2api_client=self.gateway), \
+                patch.object(main, '_transport_install_blocked', return_value=False), \
+                patch.object(self.runtime, 'role_status', return_value=roles), \
+                patch.object(self.runtime, 'maintenance', side_effect=lambda *args, **kw: events.append(kw['recover_only'])), \
+                patch.object(main, 'v3_transport', side_effect=lambda *args, **kw: events.append('准备') or binding):
+            main._settle_account_environment(account, True, switch_id)
+            roles['sender'] = 'running'
+            main._settle_account_environment(account, True, switch_id)
+        self.assertEqual([False, '准备', True, '准备'], events)

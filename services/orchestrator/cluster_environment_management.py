@@ -1,6 +1,7 @@
 """所属 Node 的具体资源、采集与空闲维护，复用原环境实现。"""
 from __future__ import annotations
 
+import hashlib
 import re
 import time
 from typing import Literal
@@ -78,11 +79,24 @@ class EnvironmentMaintenance(EnvironmentReference):
 
     :param operation: 原环境停止、重建或对账。
     :param lease: 绑定账号的真实中央排他门禁，独立账号为空。
+    :param work_stop: 账号整体停止的原操作号，仅用于同代停止回执的接续。
+    :param resume_running: 原停用许可已过期后，按重新启用意图保留仍完整运行的原环境。
     """
 
     operation: Literal['stop', 'rebuild', 'reconcile']
     lease: ExecutionLeaseProof | None = None
     recovering: StrictBool = False
+    work_stop: StrictStr | None = Field(default=None, pattern='^[a-f0-9]{32}$')
+    resume_running: StrictBool = False
+
+
+def work_stop_owner(scope: EnvironmentState, generation: int, operation_id: str) -> str:
+    """将独占许可绑定到原节点及环境。@param scope 账号归属。@param generation 环境代次。
+    @param operation_id 整体停用编号。@return 原维护协议的独占来源。
+    """
+    identity = f'{operation_id}:{scope.node_key}:{scope.account_id}:{scope.gateway_account_id}:' \
+        f'{scope.environment_id}:{scope.assignment_revision}:{generation}'
+    return 'maintenance:' + hashlib.sha256(identity.encode()).hexdigest()[:32]
 
 
 class _ConfigurationLease:
@@ -190,20 +204,33 @@ def environment_management(executor, request: EnvironmentState, operation: str) 
                 result = setter(runtime, current, account, request.enabled, request.generation, request.expected_revision,
                     lease_gateway=_ConfigurationLease(request.gateway_account_id, request.lease), lease_owner=request.lease.owner)
             elif operation == 'environment-maintenance':
+                if request.resume_running and not (request.work_stop and request.recovering):
+                    raise ValueError('恢复运行需要已过期的原停用许可')
                 if request.gateway_account_id is not None:
+                    if request.work_stop is not None and (not request.lease or not request.lease.exclusive
+                            or request.lease.shared_cli or request.operation != ('reconcile' if request.recovering else 'stop')
+                            or request.lease.owner != work_stop_owner(request, request.generation, request.work_stop)):
+                        raise ValueError('原账号停用操作与当前环境维护许可不一致')
                     if request.recovering and request.operation!='reconcile':
                         raise ValueError('过期门禁仅用于原实际停止对账')
                     if request.lease is None or (not request.recovering and re.fullmatch('maintenance:[a-f0-9]{32}', request.lease.owner) is None):
                         raise ValueError('绑定环境维护需要原排他门禁')
                     _permit(request.lease,recovering=request.recovering)
-                elif request.lease is not None:
+                elif request.lease is not None or request.work_stop is not None:
                     raise ValueError('独立环境维护保持无 Gateway 门禁')
                 runtime._check_node_fence(row)
                 _idle(executor, runtime, row)
-                runtime._stop_environment(row, remove=request.operation in ('rebuild', 'reconcile'))
-                _stopped(runtime, row)
-                runtime._update(row, state='stopped')
-                result = {'ok': True,'stopped':True}
+                # 节点已在环境锁内确认原许可过期，迟到的旧 stop 无法再通过 _permit。
+                # 如果原命令从未执行且三角色仍在运行，向中央明确返回运行结果，绝不伪造停机回执。
+                if (request.resume_running and row['state'] == 'ready'
+                        and runtime.role_status(row) == {'cli': 'running', 'network': 'running', 'sender': 'running'}):
+                    result = {'ok': True, 'running': True}
+                else:
+                    if not request.work_stop or row['state'] != 'stopped':
+                        runtime._stop_environment(row, remove=request.operation in ('rebuild', 'reconcile') and not request.work_stop)
+                    _stopped(runtime, row)
+                    runtime._update(row, state='stopped')
+                    result = {'ok': True,'stopped':True}
             elif operation != 'environment-state':
                 raise ValueError('环境管理操作无效')
             connection = executor.database()

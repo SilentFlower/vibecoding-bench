@@ -1072,12 +1072,14 @@ SSH 节点同步、续接中断作业、回退原组件和完整平台验收都�
 ### 2. Signatures
 
 - `NodeSynchronization._restore_accounts(node, name, job, *, preserve=True, checks=())` 在启动原角色或交付准备请求前读取 `NodePreparation.gateway_config`。再次停机前沿原账号顺序复核维护许可。
-- `ClusterService.remote_cc_state(account, row, runtime, assignment)` 使用 `NodeTransportInspection(verify_stopped=True)` 返回已核实的 `(running|stopped, release)` 或 `None`。`remote_stopped_release` 仅接受停机结果。
+- `ClusterService.remote_cc_state(account, row, runtime, assignment, *, allow_partial=False)` 使用 `NodeTransportInspection(verify_stopped=True)` 返回已核实的 `(running|stopped, release)` 或 `None`。仅恢复重试允许补查 `NodeInspection` 后返回 `partial`。`remote_stopped_release` 仅接受停机结果。
+- `PreservedRestart.previous_fence` 可携带上一份已撤销的隔离范围。节点在同一环境锁下比较原记录并撤销尚未送达的停机。
 - `NodeSynchronization.environment_snapshot(row, account, *, quiescent=True)` 为远程 Claude 环境提供 `gateway_account_id`、`assignment_revision`、`inactive_stopped`。固定宿主的 `HostDeployment.health` 使用该快照验收，已有安装按同协议刷新宿主源码后生效。
 
 ### 3. Contracts
 
-- 绑定账号的配置取自 `GET /admin/runtime/accounts/{id}/config`。核对整数账号 ID、`platform=claude_code` 和 `auth_type=oauth`。仅 `active` 进入唤醒路径。独立 CLI 沿用原路径。
+- 绑定账号的配置取自 `GET /admin/runtime/accounts/{id}/config`。核对整数账号 ID、`platform=claude_code` 和 `auth_type=oauth`。健康状态为 `active` 时还要核对当前工程账号启用值与 `GET /admin/accounts/{id}/work-control` 的 `work_enabled`。正在等待本节点就绪的同绑定启用操作允许先准备环境，由原协调器完成接单。AGY 读取运行配置中的 `work_enabled`。独立 CLI 沿用原路径。
+- `draining` 遇到同一整体停用遗留的独占许可，安装方仅在原节点、配置、分配及环境代次一致时复核原操作。完成后重读网关许可。其它维护继续等待。
 - 对 `disabled` 或 `error`，沿原流程排空、取得维护许可、撤销原隔离并核对 CLI 身份。确认对应操作的 `cancelled` 记录、原分配和实际停机后，将中央状态从 `ready`、`cli_reconcile` 或 `stopped` 同步为 `stopped`。条件写入匹配绑定、节点、分配版本、环境代次及三角色 ID。仅清除匹配该代次的发送器登记。
 - `restoring` 重入时，`source_restored` 只表示原隔离已撤销。若账号恢复运行后才停用，核实原代次原角色或重建后的相邻一代、网关绑定及目标账号镜像。在 `cc_stop_fences[工程账号ID]` 先登记原作业、上次隔离范围、新隔离范围、网关账号、批次、镜像及角色 ID。原 `accounts` 和 `fences` 保持原值。重试按节点实际记录续接同一停机，只有取得新鲜停机回执后才能继续后续 CC 和 AGY。
 - `rolling_back_control` 保留 `rollback_from`。`draining` 中断时列表可能只完成部分隔离。只接续本作业实际执行的隔离。旧回退日志缺少来源阶段时兼容这一情况。停机镜像核对在 `current.json` 缺失时继续扫描完整归档，沿用节点、配置摘要、账号绑定、分配、代次、三角色和镜像身份检查。
@@ -1089,7 +1091,8 @@ SSH 节点同步、续接中断作业、回退原组件和完整平台验收都�
 | --- | --- |
 | 账号已停用，原隔离与停机证明一致 | 跳过角色启动、准备交付和新绑定登记，继续恢复其余 CC 和 AGY |
 | 排空中途回退，中央缺少某账号的隔离回执 | 尚未轮到的账号保持原状。同作业节点已隔离时补记原范围并撤销。冲突记录阻断回退 |
-| 再次停机时断流 | 发送前复用已登记操作号。`fencing` 或 `fenced` 接续原撤销。`cancelled` 重读实际状态 |
+| 再次停机时断流 | 仍停用则复用原操作号。若已启用且停机尚未开始，在原节点撤销迟到停机。`fencing` 或 `fenced` 接续原撤销。`cancelled` 重读实际状态 |
+| CLI 或发送器已先退出 | 补查原节点空闲、同代绑定及实际角色。继续停止其余组件，最终逐个核对停止状态、重启标记和 PID。空绑定本身不代表停机成功 |
 | 当前文件损坏、维护目录缺失或归档无匹配证明 | 拒绝旧镜像验收 |
 | 网关失联、状态未知、在途凭据交接或原回执错配 | 保留原作业，等待核对 |
 | 旧镜像缺少原安装凭据，或角色仍在运行、重启或 PID 非零 | 拒绝旧镜像验收 |
@@ -1100,7 +1103,10 @@ SSH 节点同步、续接中断作业、回退原组件和完整平台验收都�
 
 账号 A 已从第 9 代更新到第 10 代，账号 B 交付中断，A 随后被停用。重试按第 10 代核实节点绑定和目标三角色，安全停止 A 后继续 B。直接用原第 9 代的停机证明会反复失败。
 
+若 A 在停机命令送达前又恢复启用，节点先核对上次撤销记录，将本次停机编号标为已撤销。后到的相同编号隔离请求被拒绝，原运行角色继续使用。
+
 ### 6. Tests Required
 
 - `test_cluster_synchronization` 覆盖混合节点完整安装、部分恢复后停用及重新启用、隔离中断续接、许可失效、静态待重授权、排空回退、旧镜像归档空窗和身份冲突。断流重试核对实际停机次数、代次、发送器登记与后续账号恢复。
+- `test_cluster_restart` 验证撤销未发出的停机和旧命令迟到。`test_cluster_environment_management` 验证丢失停机回执后立即排空时只释放匹配许可。
 - `test_system_host.HostNetworkNamesTests.test_health_accepts_only_original_inactive_stopped_remote_cc_roles` 覆盖同组停机角色通过验收，以及归属漂移、角色替换或旧镜像运行时拒绝。

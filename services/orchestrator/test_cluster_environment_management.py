@@ -1,4 +1,5 @@
 """原管理HTTP经真实Node Actor、双SQLite和原快照读取器的路由回归。"""
+import hashlib
 import json
 import time
 import unittest
@@ -12,6 +13,8 @@ import test_cluster_owner_runner as owner_fixture
 from cluster_environment_control import RemoteEnvironmentControl
 from cluster_environment_management import EnvironmentReference, _ConfigurationLease, environment_management
 from cluster_execution_grants import ExecutionLeaseProof
+from cluster_ssh import SshNode
+from cluster_synchronization import NodeSynchronization
 from runtime_files import atomic_json
 
 
@@ -108,6 +111,122 @@ class RemoteEnvironmentTests(unittest.TestCase):
         self.fixture.gateway_lease['expires_at'] = int(time.time()) - 1
         self.control.call(self.root.row, 'environment-maintenance', {'operation': 'reconcile'})
         self.assertIsNone(self.fixture.gateway_lease)
+
+    def test_work_stop_recovers_its_lost_receipt_without_stopping_twice(self) -> None:
+        """整体停机回执丢失后按同一许可重读，保留角色并允许重新启用。@return 无。"""
+        with self.node.executor.database() as connection:
+            connection.execute("UPDATE account_environments SET state='ready' WHERE account_id=1")
+        operation = uuid4().hex
+        self.fixture.loss = 'environment-maintenance'
+        with self.assertRaises(ConnectionError):
+            self.control.call(self.root.row, 'environment-maintenance', {'operation': 'stop'}, work_stop=operation)
+        lease = self.fixture.gateway_lease
+        self.assertIsNotNone(lease)
+        with self.assertRaises(main.RuntimeBusy):
+            self.control.call(self.root.row, 'environment-maintenance', {'operation': 'stop'},
+                work_stop=uuid4().hex, recover_only=True)
+        self.assertEqual(lease, self.fixture.gateway_lease)
+        self.control.call(self.root.row, 'environment-maintenance', {'operation': 'stop'},
+            work_stop=operation, recover_only=True)
+        self.assertIsNone(self.fixture.gateway_lease)
+        self.node.runtime._stop_environment.assert_called_once()
+        self.assertFalse(self.node.runtime._stop_environment.call_args.kwargs['remove'])
+        self.control.call(self.root.row, 'environment-maintenance', {'operation': 'stop'}, work_stop=operation)
+        self.node.runtime._stop_environment.assert_called_once()
+
+    def test_work_stop_rechecks_expired_lease_without_removing_roles(self) -> None:
+        """中断后节点重试只对账原许可，过期时保留账号角色。@return 无。"""
+        with self.node.executor.database() as connection:
+            connection.execute("UPDATE account_environments SET state='ready' WHERE account_id=1")
+        operation = uuid4().hex
+        with patch.object(self.node.runtime, '_stop_environment', side_effect=ValueError('模拟停机中断')):
+            with self.assertRaises(ValueError):
+                self.control.call(self.root.row, 'environment-maintenance', {'operation': 'stop'}, work_stop=operation)
+        self.fixture.gateway_lease['expires_at'] = int(time.time()) - 1
+        self.control.call(self.root.row, 'environment-maintenance', {'operation': 'stop'}, work_stop=operation)
+        self.assertIsNone(self.fixture.gateway_lease)
+        self.node.runtime._stop_environment.assert_called_once()
+        self.assertFalse(self.node.runtime._stop_environment.call_args.kwargs['remove'])
+
+    def test_reenabled_before_stop_never_acquires_a_new_stop_lease(self) -> None:
+        """若停止尚未到达，重新启用核对完绑定即退出。@return 无。"""
+        with self.node.executor.database() as connection:
+            connection.execute("UPDATE account_environments SET state='ready' WHERE account_id=1")
+        self.control.call(self.root.row, 'environment-maintenance', {'operation': 'stop'},
+            work_stop=uuid4().hex, recover_only=True)
+        self.assertIsNone(self.fixture.gateway_lease)
+        self.assertNotIn('environment-maintenance', self.fixture.calls)
+        self.node.runtime._stop_environment.assert_not_called()
+
+    def test_reenabled_after_lost_dispatch_rejects_old_command_without_restarting(self) -> None:
+        """许可已领但停机发送前断流，过期后节点保留仍在运行的原角色，拒绝迟到命令。@return 无。"""
+        with self.node.executor.database() as connection:
+            connection.execute("UPDATE account_environments SET state='ready' WHERE account_id=1")
+        stop_id = uuid4().hex
+        delayed = []
+        rpc = self.control._rpc
+
+        def disconnect(context, request, operation):
+            if operation == 'environment-maintenance':
+                delayed.append(request)
+                raise ConnectionError('发送前断流')
+            return rpc(context, request, operation)
+
+        with patch.object(self.control, '_rpc', side_effect=disconnect), self.assertRaises(ConnectionError):
+            self.control.call(self.root.row, 'environment-maintenance', {'operation': 'stop'}, work_stop=stop_id)
+        with self.assertRaises(main.RuntimeBusy):
+            self.control.call(self.root.row, 'environment-maintenance', {'operation': 'stop'},
+                work_stop=stop_id, recover_only=True)
+        with patch('time.time', return_value=delayed[0].lease.expires_at + 1), \
+                patch.object(self.node.runtime, 'role_status', return_value={
+                    'network': 'running', 'sender': 'running', 'cli': 'running'}):
+            result = self.control.call(self.root.row, 'environment-maintenance', {'operation': 'stop'},
+                work_stop=stop_id, recover_only=True)
+            self.assertEqual({'ok': True, 'running': True}, result)
+            with self.assertRaisesRegex(ValueError, '已到期'):
+                environment_management(self.node.executor, delayed[0], 'environment-maintenance')
+        self.assertIsNone(self.fixture.gateway_lease)
+        self.node.runtime._stop_environment.assert_not_called()
+
+    def test_remote_stop_preserves_busy_without_accepting_other_errors(self) -> None:
+        """只把节点明确返回的临时占用交给后台等待，普通拒绝仍要求核对。@return 无。"""
+        node = Mock()
+        for kind, expected in (('RuntimeBusy', main.RuntimeBusy), ('ValueError', ValueError)):
+            node._command.return_value = json.dumps({'ok': False, 'error_type': kind}).encode()
+            with self.assertRaises(ValueError) as caught:
+                SshNode._execute_environment(node, 'flower2api-node-' + 'a' * 24, {}, 'environment-maintenance')
+            self.assertIs(expected, type(caught.exception))
+
+    def test_draining_finishes_only_matching_interrupted_work_stop(self) -> None:
+        """停机回执丢失时紧接着升级，排空方可继续核对原许可，避免两边互等。@return 无。"""
+        with self.node.executor.database() as connection:
+            connection.execute("UPDATE account_environments SET state='ready' WHERE account_id=1")
+        stop_id = uuid4().hex
+        self.fixture.loss = 'environment-maintenance'
+        with self.assertRaises(ConnectionError):
+            self.control.call(self.root.row, 'environment-maintenance', {'operation': 'stop'}, work_stop=stop_id)
+        service = self.fixture.sessions.service
+        sync = NodeSynchronization(service, self.root.runtime, self.root.gateway, main._quota_identity)
+        self.addCleanup(sync.close)
+        node = service.store.get(self.fixture.node_id)
+        with main.get_db() as connection:
+            connection.execute("INSERT INTO app_settings(key,value,updated_at) VALUES('account_work_control:1',?,0)",
+                (json.dumps({'id': stop_id, 'stop_id': stop_id, 'enabled': False,
+                    'phase': 'reconcile', 'gateway_account_id': 7}),))
+        sync.status(node['id'], node['revision'], 'draining', current_release='synthetic')
+        account = {**self.root.account(), 'assignment_revision': service.store.assignment(1)['revision']}
+        job = {'node_id': node['id'], 'node_key': node['node_key'], 'revision': node['revision'], 'phase': 'draining',
+            'config_sha256': hashlib.sha256(node['config_json'].encode()).hexdigest(), 'old_release': 'synthetic',
+            'accounts': [{'account': account, 'environment': self.root.row}]}
+        holder = self.fixture.gateway_lease
+        self.assertFalse(sync._finish_work_stop(account, job, {**holder, 'owner': 'maintenance:' + 'a' * 32}))
+        self.assertEqual(holder, self.fixture.gateway_lease)
+        with self.assertRaisesRegex(ValueError, '排空操作'):
+            sync._finish_work_stop(account, {**job, 'revision': job['revision'] + 1}, holder)
+        self.assertEqual(holder, self.fixture.gateway_lease)
+        self.assertTrue(sync._finish_work_stop(account, job, holder))
+        self.assertIsNone(self.fixture.gateway_lease)
+        self.node.runtime._stop_environment.assert_called_once()
 
     def test_stale_generation_rejected_before_node_mutation(self) -> None:
         """实际代次变化后旧页面修改保持冲突。:return: None。"""

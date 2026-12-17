@@ -3,7 +3,7 @@ import asyncio
 import json
 import re
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.async_api import async_playwright, expect
 
@@ -67,6 +67,11 @@ class ExecutionNodeFixture(AccountDesignFixture):
             return await self.respond(route, {'detail': '合成节点读取故障'} if self.node_failed else self.task_accounts,
                 503 if self.node_failed else 200)
         if path == '/runtime/api/environments':
+            # 账号页独立读取本页 AGY 内核，原断言只统计无范围的全量环境读取。
+            agy = parse_qs(urlsplit(route.request.url).query).get('agy_accounts')
+            if agy:
+                return await self.respond(route, [row for row in self.rows if row.get('platform') == 'antigravity'
+                    and str(row.get('gateway_account_id')) in agy])
             self.reads += 1
             return await self.respond(route, self.rows)
         if re.fullmatch(r'/runtime/api/accounts/\d+/cli-settings', path):
@@ -105,6 +110,49 @@ async def snapshot(page, output, name):
         for dialog in await dialogs.all():
             assert await dialog.evaluate('e=>e.scrollWidth<=e.clientWidth+1'), (name, width)
         await page.screenshot(path=str(output / f'{name}-{width}.png'), full_page=not await dialogs.count(), animations='disabled')
+
+
+async def verify_work_recovery(page, fixture):
+    """验证维护期间撤回、刷新续交和启用收尾。@param page 真实账号页。@param fixture 合成接口。@return 无。"""
+    control = fixture.accounts[0]['work_control']
+    control.update(coordinated=True, work_enabled=False, phase='disabled', admitted_requests=0)
+    accepted = []
+    blocked = True
+    state = {'enabled': False, 'phase': 'disabled'}
+
+    async def work(route):
+        if route.request.method == 'PUT':
+            if blocked:
+                return await fixture.respond(route, {'error': {'code': 'system_maintenance', 'message': '平台正在维护'}}, 503)
+            accepted.append(route.request.post_data_json['enabled'])
+            state.update(phase='pending', desired_enabled=accepted[-1])
+        return await fixture.respond(route, state)
+
+    await page.route('**/runtime/api/gateway-accounts/1/work-control', work)
+    await page.goto(BASE + '/')
+    card = page.locator('.account-card').first
+    await card.get_by_role('button', name='启用账号', exact=True).click()
+    await expect(card).to_contain_text('维护结束后自动启用')
+    await card.get_by_role('button', name='停用账号', exact=True).click()
+    await expect(card).to_contain_text('账号已停用')
+    await card.get_by_role('button', name='启用账号', exact=True).click()
+    await expect(card).to_contain_text('维护结束后自动启用')
+    control['revision'] += 1
+    blocked = False
+    await page.reload()
+    await expect(card).to_contain_text('账号已停用')
+    assert not accepted, '较早页面的选择覆盖了新设置'
+    blocked = True
+    await card.get_by_role('button', name='启用账号', exact=True).click()
+    await expect(card).to_contain_text('维护结束后自动启用')
+    blocked = False
+    await page.reload()
+    await expect(card).to_contain_text('正在启用')
+    await expect(card.get_by_role('button', name='继续停用', exact=True)).to_have_count(0)
+    await card.get_by_role('button', name='停用账号', exact=True).click()
+    await expect(card).to_contain_text('正在停用')
+    assert accepted == [True, False]
+    assert control['api_accepting'] is False
 
 
 async def main():
@@ -152,14 +200,20 @@ async def main():
         await agy.get_by_role('button', name='详情', exact=True).click()
         await expect(page.locator('.account-workspace [data-execution-node]').first).to_have_text('反重力执行节点')
         await page.keyboard.press('Escape')
+        await expect(page.locator('.account-workspace:visible')).to_have_count(0)
+        await page.mouse.move(0, 0)
         fixture.node_failed = True
-        await page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        async with page.expect_response(lambda response: urlsplit(response.url).path == '/runtime/api/accounts'
+                and response.status == 503):
+            await page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
         await node_details(page, cards.nth(1).locator('[data-execution-node]'), '归属待刷新')
         await node_details(page, cards.nth(1).locator('[data-execution-node]'), 'b' * 32)
         await expect(agy.locator('[data-execution-node]')).to_have_text('反重力执行节点')
         fixture.node_failed = False
         fixture.agy_node_failed = True
-        await page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        async with page.expect_response(lambda response: urlsplit(response.url).path == '/runtime/api/agy-accounts/nodes'
+                and response.status == 503):
+            await page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
         await node_details(page, agy.locator('[data-execution-node]'), '归属待刷新')
         await expect(agy.locator('[data-execution-node]')).to_have_text('反重力执行节点')
         await expect(cards.nth(1).locator('[data-execution-node]')).to_have_text('上海 · 工程执行节点')
@@ -214,6 +268,7 @@ async def main():
         await task_cards.nth(1).locator('[data-cli-settings]').click()
         await expect(page.locator('#cli-settings-node')).to_contain_text('上海 · 工程执行节点')
         await snapshot(page, output, 'task-detail')
+        await verify_work_recovery(page, fixture)
         assert not errors and not fixture.unexpected and not fixture.external, (errors, fixture.unexpected, fixture.external)
         await browser.close()
     print(json.dumps({'passed': True, 'scenes': 8, 'widths': [1440, 720, 390], 'errors': errors,

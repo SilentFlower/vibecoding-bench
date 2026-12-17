@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 from docker.errors import NotFound
 
 from account_isolation import ISOLATION_VERSION, ROLE_COLUMNS, ROLE_LABELS
+from cluster_environment import EnvironmentFence, fence_environment
 from cluster_restart import PreservedRestart, restart_preserved
 from database_migrations import apply_migrations
 from runtime_files import atomic_json
@@ -179,6 +180,28 @@ class ClusterRestartTests(unittest.TestCase):
         self._install_containers(223, self.old_image_id, status='exited', release='ci-old-1')
         changed = restart_preserved(self.executor, self._request())
         self.assertEqual({'protocol': 1, 'node_key': self.node_key, 'reused': False}, changed)
+
+    def test_restart_withdraws_only_unstarted_stop_and_rejects_late_delivery(self) -> None:
+        """节点锁内撤销未到达的二次隔离，随后拒绝同号迟到停止。@return 无。"""
+        self._install_containers(224, self.new_image_id, status='running', release=self.release)
+        self.runtime._update({'environment_id': self.environment_id}, state='ready')
+        scope = {**self.scope, 'operation_id': 'e' * 32, 'generation': 224}
+        request = self._request(**scope, previous_fence=self.scope)
+        marker = self.env_root / 'runtime/node-fence.json'
+        for proof in ({**self.scope, 'operation_id': 'c' * 32, 'phase': 'cancelled'}, {**scope, 'phase': 'fencing'}):
+            atomic_json(marker, {'protocol': 1, **proof})
+            with self.assertRaises(ValueError):
+                restart_preserved(self.executor, request)
+        atomic_json(marker, {'protocol': 1, **self.scope, 'phase': 'cancelled'})
+        with patch('cluster_restart.restore_cli_scratchpad'):
+            for _ in range(2):
+                restart_preserved(self.executor, request)
+        for container in self.containers.values():
+            container.start.assert_not_called()
+        with self.assertRaisesRegex(ValueError, '迟到隔离'):
+            fence_environment(self.runtime, {'environment_id': self.environment_id, 'account_id': self.account_id,
+                'generation': 224}, EnvironmentFence.model_validate(scope))
+        self.runtime._stop_environment.assert_not_called()
 
     def test_restart_preserved_is_idempotent_for_same_operation_next_generation_rebuild(self) -> None:
         """同一维护作业重试时，已按目标镜像重建至 gen+1 且运行的账号幂等返回未复用。:return: None。"""

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted, onUnmounted, watch, nextTick } from 'vue';
-import { useMediaQuery } from '@vueuse/core';
+import { useMediaQuery, useSessionStorage } from '@vueuse/core';
+import { ApiError } from '../api';
 import { Pencil, RefreshCw, Activity, ArrowRight, Trash2, Globe, Box, Clock, ChevronRight, KeyRound, Plus, Check, AlertCircle, Search, Users } from '@/components/ui/icon';
 import { NumberInput, ChoiceSelect, SearchInput, InfoTooltip, Pagination } from '@/components/ui/controls';
 import { useRoute } from 'vue-router';
@@ -77,6 +78,8 @@ const { show: toast } = useToast();
 const accounts = ref<Account[]>([]);
 const workPending = reactive(new Set<number>());
 const overallStates = reactive(new Map<number, OverallWorkStatus>());
+// 只有维护门禁明确拒绝的操作才留在本标签页。已被服务端接受的操作由服务端按操作号接续。
+const afterUpdate = useSessionStorage<Record<number, { enabled: boolean; revision: number }>>('account-work-after-update', {});
 const accountNodes = ref(new Map<number, AccountNodeSummary>());
 const agyNodes = ref(new Map<number, AccountNodeAssignment>());
 const agyNodesLoaded = ref(false);
@@ -255,24 +258,36 @@ async function loadOverallStates(rows: Account[]): Promise<void> {
 
 /** 提示需要关注的整体状态。@param account 账号。@return 状态提示，正常启用时为空。 */
 function overallWorkNote(account: Account): string {
+  const queued = afterUpdate.value[account.id];
+  if (queued) return queued.enabled ? '维护结束后自动启用' : '维护结束后自动停用';
   const phase = overallStates.get(account.id)?.phase ?? account.work_control?.phase;
+  if (phase === 'pending') return overallEnabled(account) ? '正在启用' : '正在停用';
   if (phase === 'draining') {
     const remaining = account.work_control?.admitted_requests ?? 0;
     return remaining > 0 ? `正在收尾 · 剩余 ${remaining} 个请求` : '正在收尾';
   }
   if (phase === 'reconcile') return '状态待核对';
   if (phase === 'disabled') return '账号已停用';
+  if (phase === 'enabled' && (account.status !== 'active'
+    || account.credential_state && account.credential_state.phase !== 'ready'
+    || account.credential_ownership && account.credential_ownership.phase !== 'ready')) return '请先恢复账号资格或重新授权';
   return '';
 }
 
 /** 优先采用关联任务账号的整体状态。@param account 账号。@return 是否整体启用。 */
 function overallEnabled(account: Account): boolean {
-  return overallStates.get(account.id)?.enabled ?? account.work_control?.work_enabled ?? false;
+  const current = overallStates.get(account.id);
+  return afterUpdate.value[account.id]?.enabled ?? current?.desired_enabled ?? current?.enabled ?? account.work_control?.work_enabled ?? false;
 }
 
-/** 控制账号全部工作。@param account 账号。@param enabled 目标。@return 完成。 */
-async function changeOverall(account: Account, enabled: boolean): Promise<void> {
+/** 控制账号全部工作。@param account 账号。@param enabled 目标。@param resume 是否续交维护期间的选择。@return 完成。 */
+async function changeOverall(account: Account, enabled: boolean, resume = false): Promise<void> {
   if (!account.work_control || workPending.has(account.id)) return;
+  if (!resume && afterUpdate.value[account.id]) {
+    // 操作尚未提交，反向点击直接撤回，避免平台恢复时先停再启。
+    delete afterUpdate.value[account.id];
+    return;
+  }
   workPending.add(account.id);
   try {
     if (account.work_control.coordinated) {
@@ -281,13 +296,40 @@ async function changeOverall(account: Account, enabled: boolean): Promise<void> 
     } else {
       account.work_control = await api.updateAccountWork(account.id, {work_enabled:enabled,expected_revision:account.work_control.revision});
     }
+    delete afterUpdate.value[account.id];
     await load();
     emit('refresh');
   } catch (cause) {
+    if (cause instanceof ApiError && cause.status === 503 && cause.code === 'system_maintenance') {
+      afterUpdate.value[account.id] = { enabled, revision: account.work_control.revision };
+      return;
+    }
+    delete afterUpdate.value[account.id];
     overallStates.set(account.id, {phase:'reconcile',message:(cause as Error).message});
     toast((cause as Error).message);
     await load();
   } finally { workPending.delete(account.id); }
+}
+
+/** 复用账号页刷新周期，改过的工作开关优先于维护前的旧选择。@return 完成。 */
+async function resumeAfterUpdate(): Promise<void> {
+  for (const [key, intent] of Object.entries(afterUpdate.value)) {
+    const id = Number(key);
+    if (!accountAlive || document.hidden || workPending.has(id)) continue;
+    let account: Account;
+    try {
+      account = await api.accountById(id);
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 404) delete afterUpdate.value[id];
+      continue;
+    }
+    if (!accountAlive || afterUpdate.value[id] !== intent || workPending.has(id)) continue;
+    if (account.id !== id || account.work_control?.revision !== intent.revision) {
+      delete afterUpdate.value[id];
+      continue;
+    }
+    await changeOverall(account, intent.enabled, true);
+  }
 }
 /** 网关当前生效的画像配置；旧后端未提供时不推测默认值。 */
 const profileSelectionMode = ref<'client_version' | 'account' | null>(null);
@@ -643,11 +685,15 @@ let autoReloadTimer: ReturnType<typeof setInterval> | null = null;
 
 onMounted(() => {
   void openLinkedAccount();
+  void resumeAfterUpdate();
   if (!props.workspaceAccountId) void load();
   document.addEventListener('visibilitychange', refreshVisibleAccounts);
   // 每 5 秒静默重拉账户列表，保证秒级 soft backoff 状态能被看到。
   autoReloadTimer = setInterval(() => {
-    if (!document.hidden && !accountLoading) void load();
+    if (!document.hidden && !accountLoading) {
+      void load();
+      void resumeAfterUpdate();
+    }
   }, 5 * 1000);
 });
 
@@ -1868,7 +1914,7 @@ async function copyText(text: string, event?: MouseEvent) {
           </div>
           <div v-if="overallWorkNote(a)" class="account-work-status">
             <span>{{ overallWorkNote(a) }}</span>
-            <Button v-if="overallStates.get(a.id)?.phase==='reconcile'" size="sm" variant="secondary" :disabled="workPending.has(a.id)" @click="changeOverall(a, false)">继续停用</Button>
+            <Button v-if="overallStates.get(a.id)?.phase==='reconcile' && overallStates.get(a.id)?.desired_enabled != null && !afterUpdate[a.id]" size="sm" variant="secondary" :disabled="workPending.has(a.id)" @click="changeOverall(a, overallEnabled(a))">{{ overallEnabled(a) ? '继续启用' : '继续停用' }}</Button>
           </div>
           <p v-if="overallStates.get(a.id)?.message" class="account-note" role="status">{{ overallStates.get(a.id)?.message }}</p>
           <NoticeStrip class="account-health" :tone="accountHealthTone(a)">

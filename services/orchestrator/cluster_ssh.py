@@ -686,6 +686,13 @@ print(json.dumps(result))
             failure = public_failure(result.get('failure')) if isinstance(result, dict) else None
             if failure is not None:
                 raise MigrationFailure(failure['code'], failure['stage'])
+            if (operation in ('environment-maintenance', 'prepare', 'prepare-files', 'agy-prepare', 'agy-control')
+                    and isinstance(result, dict) and result.get('ok') is False
+                    and result.get('error_type') in ('RuntimeBusy', 'RuntimeCapacityUnavailable')):
+                from account_runtime import RuntimeBusy
+
+                # 节点只传固定异常类型。保留真实占用的等待语义，归属和凭据错误仍按原错误处理。
+                raise RuntimeBusy('节点账号正在收尾或等待可用容量')
             raise ValueError('节点环境准备失败，请检查执行组件、环境归属与资源')
         value = result['result']
         if value.get('protocol') != 1 or value.get('node_key') != self.node_key:

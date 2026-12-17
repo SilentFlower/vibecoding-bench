@@ -26,6 +26,8 @@ from cluster_deployment import image_config_digest, node_container_name, track_n
 from cluster_execution import NodeInspection
 from account_isolation import ISOLATION_VERSION, ROLE_COLUMNS, ROLE_LABELS
 from cluster_environment import EnvironmentFence
+from cluster_environment_control import RemoteEnvironmentControl
+from cluster_environment_management import EnvironmentState, work_stop_owner
 from cluster_image_cleanup import cleanup_node_candidates, cleanup_node_images, stopped_account_reference
 from cluster_migration_errors import MigrationFailure
 from cluster_migration_cleanup import MigrationCleanupSchedule, cleanup_terminal_migration
@@ -656,6 +658,36 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
             or snapshot.get('tui_pending') is True
         )
 
+    def _finish_work_stop(self, account: dict, job: dict, holder: dict) -> bool:
+        """排空时接续同一环境遗留的停用许可。@param account 冻结账号。@param job 持锁的安装操作。
+        @param holder 实际独占许可。@return 是否需要重新读取许可。
+        """
+        connection = self.service.store.database()
+        try:
+            saved = connection.execute('SELECT value FROM app_settings WHERE key=?',
+                (f"account_work_control:{account['id']}",)).fetchone()
+        finally:
+            connection.close()
+        operation = json.loads(saved['value']) if saved else {}
+        stop_id = operation.get('stop_id') or operation.get('id')
+        if (not stop_id or operation.get('gateway_account_id') != account['cc2api_account_id']
+                or operation.get('phase') not in ('pending', 'reconcile')):
+            return False
+        environment = next(item['environment'] for item in job['accounts'] if item['account']['id'] == account['id'])
+        scope = EnvironmentState(node_key=job['node_key'], account_id=account['id'],
+            gateway_account_id=account['cc2api_account_id'], assignment_revision=account['assignment_revision'],
+            environment_id=environment['environment_id'])
+        if holder.get('owner') != work_stop_owner(scope, environment['generation'], stop_id):
+            return False
+        # 此时后台账号操作已在等节点就绪。安装方持有节点锁，负责按原停机回执释放许可，不另起停机。
+        control = RemoteEnvironmentControl(self.service, self.runtime, self.gateway, self.quota, draining_job=job)
+        try:
+            control.call(environment, 'environment-maintenance',
+                {'operation': 'stop', 'expected_generation': environment['generation']}, work_stop=stop_id, recover_only=True)
+        except RuntimeBusy as error:
+            raise NodeSynchronizationWait('正在核对原账号停机结果') from error
+        return True
+
     @contextmanager
     def _lease(self, account: dict, job: dict, *, allow_install_scope: bool = True):
         if job.get('platform_operation'):
@@ -677,6 +709,9 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
             if authorized:
                 scope['system_install'] = authorized
         snapshot = self.gateway._request('GET', path)
+        if (job.get('phase') == 'draining' and snapshot.get('lease') and not snapshot.get('tui_pending')
+                and self._finish_work_stop(account, job, snapshot['lease'])):
+            snapshot = self.gateway._request('GET', path)
         if not scope and snapshot.get('tui_pending') is True:
             if proof and any(all(holder.get(key) == value for key, value in proof.items())
                              for holder in snapshot.get('holders', [])):
@@ -1238,12 +1273,19 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
             if (container.id != current[column] or any(container.labels.get(key) != value for key, value in expected.items())
                     or container.attrs.get('Image') != selected_image_id):
                 raise ValueError('原角色恢复代次已变化')
-            if state == 'stopped':
+            if state in ('stopping', 'partial', 'stopped'):
                 actual = container.attrs['State']
-                if (container.status not in ('exited', 'dead', 'created') or actual.get('Running') is not False
-                        or actual.get('Restarting') is not False or type(actual.get('Pid')) is not int or actual['Pid'] != 0):
+                # 开始停机时部分角色可能先行退出。只接续同一批角色，最终回执仍须逐一核对 PID。
+                if state != 'stopped' and container.status == 'running':
+                    if (actual.get('Running') is not True or actual.get('Restarting') or actual.get('Paused')
+                            or type(actual.get('Pid')) is not int or actual['Pid'] <= 0):
+                        raise ValueError('停用账号的目标角色状态尚未稳定')
+                elif (container.status not in ('exited', 'dead', 'created') or actual.get('Running') is not False
+                      or actual.get('Restarting') is not False or type(actual.get('Pid')) is not int or actual['Pid'] != 0):
                     raise ValueError('停用账号的目标角色尚未确认停机')
             containers[role] = container
+        if state == 'partial' and containers['network'].status == containers['sender'].status == 'running':
+            raise ValueError('停用账号的发送器状态已变化')
         if state != 'running':
             return
         cli_ok = current['state'] == 'cli_reconcile' or containers['cli'].status == 'running'
@@ -1302,14 +1344,40 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
         self._save(job)
         return scope
 
-    @staticmethod
-    def _inactive_cc(config: dict, gateway_id: int) -> bool:
-        """仅接受原绑定的 Claude OAuth 账号和明确的网关状态。@param config 网关回执。@param gateway_id 原绑定。@return 是否禁止唤醒。"""
+    def _inactive_cc(self, config: dict, account: dict, *, restoring: bool = True) -> bool:
+        """核对当前账号意愿与健康资格。@param config 网关回执。@param account 原账号。
+        @param restoring 是否允许代替等待节点升级的启用操作先准备环境。@return 是否保持停机。
+        """
+        gateway_id = account['cc2api_account_id']
         if (not isinstance(config, dict) or type(config.get('account_id')) is not int or config['account_id'] != gateway_id
                 or config.get('platform') != 'claude_code' or config.get('auth_type') != 'oauth'
                 or config.get('status') not in ('active', 'disabled', 'error')):
             raise ValueError('节点恢复的网关账号身份或状态无效')
-        return config['status'] != 'active'
+        if config['status'] != 'active':
+            return True
+        # 冻结的 enabled 可能早于管理员的最后操作。接单偏好只管 API，不能代替整体启停。
+        connection = self.service.store.database()
+        try:
+            current = connection.execute('SELECT a.enabled,s.value FROM accounts a '
+                "LEFT JOIN app_settings s ON s.key='account_work_control:' || a.id "
+                'WHERE a.id=? AND a.cc2api_account_id=? AND a.deleted_at IS NULL',
+                (account['id'], gateway_id)).fetchone()
+        finally:
+            connection.close()
+        if current is None:
+            raise ValueError('节点恢复的网关账号绑定已变化')
+        if not current['enabled']:
+            # 重新启用先登记目标、后开放接单。若它恰好在等本节点换版，不能再按旧停用操作停一次。
+            if restoring and current['value']:
+                operation = json.loads(current['value'])
+                if (operation.get('enabled') is True and operation.get('gateway_account_id') == gateway_id
+                        and operation.get('phase') in ('pending', 'reconcile') and operation.get('retry') is True):
+                    return False
+            return True
+        control = self.gateway._request('GET', f'/admin/accounts/{gateway_id}/work-control')
+        if not isinstance(control, dict) or type(control.get('work_enabled')) is not bool:
+            raise ValueError('节点恢复的账号启停状态无效')
+        return not control['work_enabled']
 
     def _restored_cc_row(self, job: dict, account: dict, original: dict) -> dict:
         """读取本作业可能已采用的实际代次，拒绝换绑和跨代。@param job 原作业。@param account 冻结账号。
@@ -1354,7 +1422,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
 
     def _settle_cc_restore(self, node, name: str, job: dict, account: dict, environment: dict, *,
                            retry: bool, selected_release: str, image: str | None, inactive: bool,
-                           check: Callable[[], None] | None) -> dict:
+                           check: Callable[[], None] | None) -> dict | None:
         """核对停用账号或接续本作业内尚未收口的停机，原环境与原隔离记录始终保留。
 
         :param node: 原节点连接。
@@ -1367,7 +1435,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
         :param image: 当前选用的账号镜像引用。
         :param inactive: 当前是否仍为停用状态。
         :param check: 本账号的原租约或平台维护门禁复核。
-        :return: 已核实撤销的最新隔离范围，重新启用时按该范围复用角色。
+        :return: 已核实撤销的最新隔离范围，撤销未开始的停机并已复用角色时返回 None。
         """
         key = str(account['id'])
         scope = self._cc_scope(job, account, environment)
@@ -1404,14 +1472,15 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
         elif marker != {'protocol': 1, **scope, 'phase': 'cancelled'}:
             raise ValueError('原角色恢复缺少同一操作停止及撤销证明')
         observed = ('fenced', selected_release) if fenced else self.service.remote_cc_state(
-            account, environment, self.runtime, assignment)
+            account, environment, self.runtime, assignment, allow_partial=retry)
         if observed is None:
             raise ValueError('停用账号的节点停机回执与原环境不一致')
         state, release = observed
-        if retry and (stop is not None or state == 'running' or environment['generation'] != scope['generation']):
+        live = state in ('running', 'partial')
+        if retry and (stop is not None or live or environment['generation'] != scope['generation']):
             target = job.get('tui_install_targets', {}).get(key)
             if (not image or selected_release != job.get('target_account_release') or release != selected_release
-                    or state == 'running' and environment['state'] not in ('ready', 'cli_reconcile')
+                    or live and environment['state'] not in ('ready', 'cli_reconcile')
                     or target is not None and target != {'account_id': account['cc2api_account_id'],
                         'environment_id': environment['environment_id'], 'generation': environment['generation'],
                         'release_id': selected_release}):
@@ -1420,11 +1489,22 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
             if stop is not None and stop['image_id'] != selected.id:
                 raise ValueError('停用账号的再次隔离镜像已变化')
             self._check_restored_roles(job, environment['environment_id'], environment, selected.id, selected_release,
-                state=state)
+                state='stopping' if state == 'running' else state)
             # 角色检查可能跨过一次心跳。真正再次停止前确认本账号仍持有原许可。
-            if check and (pending or inactive and state == 'running'):
-                check()
-            if inactive and state == 'running' and pending is None:
+            if pending or inactive and live:
+                if check:
+                    check()
+                if not fenced:
+                    config = self.gateway._request('GET', f'/admin/runtime/accounts/{account["cc2api_account_id"]}/config')
+                    if self._inactive_cc(config, account) != inactive:
+                        raise NodeSynchronizationWait('账号启停目标已变化，正在按最新状态恢复')
+            if pending and not fenced and not inactive:
+                # 节点仍持有上次撤销记录。由原节点在环境锁内撤销迟到停机并接续已有角色。
+                node.migration_environment(name, {**pending, 'expected_image_id': selected.id,
+                    'previous_fence': stop['previous']}, 'restart-preserved')
+                self._check_cancelled_fence(node, name, pending)
+                return None
+            if inactive and live and pending is None:
                 # 原撤销墓碑拒绝同号重放。先保存新隔离意图，保留升级前的 fences 和账号快照供回执追溯。
                 pending = {**scope, 'operation_id': uuid.uuid4().hex, 'generation': environment['generation']}
                 job.setdefault('cc_stop_fences', {})[key] = {'job_id': job['job_id'], 'previous': scope, 'scope': pending,
@@ -1509,7 +1589,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
             request = self.service.build_preparation(projected, environment, job['node_key'], account['assignment_revision'],
                 self.runtime, self.gateway, self.quota(account), cli_only=gateway_id is None)
             # 凭据归属 ready 与网关是否允许唤醒相互独立。复用同一份配置，先判断再启动任何角色。
-            inactive = gateway_id is not None and self._inactive_cc(request.gateway_config, gateway_id)
+            inactive = gateway_id is not None and self._inactive_cc(request.gateway_config, account)
             retry = preserve and resumed and job.get('phase') == 'restoring'
             if inactive or retry and str(account['id']) in job.get('cc_stop_fences', {}):
                 scope = self._settle_cc_restore(node, name, job, account, environment, retry=retry,
@@ -1679,7 +1759,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                     if (configuration.get('account_id') != account_id or configuration.get('platform') != 'antigravity'
                             or configuration.get('auth_type') != 'oauth'):
                         raise ValueError('AGY 网关账号身份已变化')
-                    if (configuration.get('status') != 'active'
+                    if (configuration.get('status') != 'active' or configuration.get('work_enabled') is False
                             or configuration.get('credential_state', {}).get('phase') != 'ready'):
                         wake_ready = False
             if not wake_ready:
@@ -1866,7 +1946,7 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
         if (not paused and row['state'] == 'stopped' and gateway_id is not None and account.get('deleted_at') is None
                 and any(row.get(column) for column in ROLE_COLUMNS.values())):
             config = self.gateway._request('GET', f'/admin/runtime/accounts/{gateway_id}/config')
-            inactive_stopped = self._inactive_cc(config, gateway_id)
+            inactive_stopped = self._inactive_cc(config, account, restoring=False)
             if inactive_stopped and peer is not None and (peer.get('protocol') != 1
                     or peer.get('node_key') != node_row['node_key'] or peer.get('state') != 'stopped'
                     or peer.get('gateway_account_id') != gateway_id or peer.get('assignment_revision') != assignment['revision']):

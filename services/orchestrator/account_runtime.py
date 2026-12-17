@@ -3537,12 +3537,15 @@ class AccountRuntime:
                 pass
         return None
 
-    def maintenance(self, environment_id: str, operation: str, expected_generation: int | None = None) -> None:
+    def maintenance(self, environment_id: str, operation: str, expected_generation: int | None = None, *,
+                    work_stop: str | None = None, recover_only: bool = False) -> None:
         """空闲维护本部署环境，保留 HOME 和已确认身份。
 
         :param environment_id: 不可变环境 ID
         :param operation: stop、rebuild、reprofile 或 reconcile
         :param expected_generation: 页面冻结代次；省略兼容既有内部调用。
+        :param work_stop: 整体停用的原操作编号，仅用于本机工程账号。
+        :param recover_only: 重新启用时只接续已登记的停机。
         :return: None；活动作业和 API 请求拒绝维护
         """
         if operation not in ("stop", "rebuild", "reprofile", "reconcile"):
@@ -3606,7 +3609,33 @@ class AccountRuntime:
                     raise ValueError("重授权提交结果仍需对账，暂存和门禁已保留")
                 return
             if self.environment_jobs(environment_id):
+                if work_stop:
+                    raise RuntimeBusy("环境正在执行工作")
                 raise ValueError("环境正在执行工作")
+            if work_stop:
+                if operation != 'stop' or not re.fullmatch('[a-f0-9]{32}', work_stop) or not account.get('cc2api_account_id'):
+                    raise ValueError('账号整体停用范围无效')
+                # 本机 Docker 或网关响应丢失后，原执行记录仍在。只接续本次已经认领的停机。
+                record = self._root(row) / 'runtime/execution.json'
+                if record.exists() or record.is_symlink():
+                    saved = _read_json(record)
+                    lease = saved.get('lease') or {}
+                    if (saved.get('source') != 'maintenance:' + work_stop or lease.get('owner') != saved['source']
+                            or saved.get('exclusive') is not True or saved.get('generation') != row['generation']
+                            or saved.get('account_id') != account['cc2api_account_id']
+                            or saved.get('container_id') != row['container_id']):
+                        raise ValueError('账号原停机登记与当前环境不一致')
+                    snapshot = self.gateway._request('GET', f"/admin/runtime/accounts/{account['cc2api_account_id']}/lease")
+                    holder = snapshot.get('lease')
+                    if (snapshot.get('active') or snapshot.get('waiting') or self._running_sender_active(row)
+                            or holder and (holder.get('owner'), holder.get('generation')) != (lease['owner'], lease['generation'])):
+                        raise RuntimeBusy('等待原停机许可和请求收尾')
+                    self.reconcile(environment_id)
+                    if record.exists() or self._row(row['name'], row['account_id'])['state'] != 'stopped':
+                        raise RuntimeBusy('原账号停机仍在核对')
+                    return
+                if recover_only or row['state'] == 'stopped':
+                    return
             if operation == "reconcile" and row["state"] == "cli_reconcile":
                 self.reconcile(environment_id)
                 row = self._row(row["name"], row["account_id"])
@@ -3625,7 +3654,7 @@ class AccountRuntime:
                 self.gateway._request('POST', f"/admin/accounts/{account['cc2api_account_id']}/native-preparation?cancel=true", {})
             job = None
             if operation != "reconcile":
-                job = self.claim(row, account, f"maintenance:{uuid.uuid4().hex}", idle_only=True, exclusive=True)
+                job = self.claim(row, account, f"maintenance:{work_stop or uuid.uuid4().hex}", idle_only=True, exclusive=True)
             else:
                 account_id = account.get("cc2api_account_id")
                 if account_id is not None:
@@ -3634,9 +3663,18 @@ class AccountRuntime:
                         raise ValueError("API 仍有活动请求，拒绝对账")
             if operation == "rebuild" and row.get("isolation_version") != ISOLATION_VERSION:
                 self._prepare_isolation_upgrade(row)
-            self._stop_environment(row, remove=operation == "rebuild")
+            try:
+                self._stop_environment(row, remove=operation == "rebuild")
+                if job:
+                    self._lease(job, "release")
+            except Exception:
+                if work_stop and job:
+                    # 保留落盘许可供同号接续，撤下中断的内存作业，避免重试一直等待自身。
+                    with self.lock:
+                        self._remove_job(job)
+                    self._update(row, state='reconcile')
+                raise
             if job:
-                self._lease(job, "release")
                 with self.lock:
                     self._remove_job(job)
             elif account.get("cc2api_account_id") is not None and snapshot["lease"]:

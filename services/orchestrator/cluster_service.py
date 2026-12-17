@@ -1063,13 +1063,15 @@ class ClusterService:
                 add(execution['source_node_key'], record['source_revision'], source_generation, migration_release)
         return result
 
-    def remote_cc_state(self, account: dict, row: dict, runtime, assignment: dict) -> tuple[str, str] | None:
+    def remote_cc_state(self, account: dict, row: dict, runtime, assignment: dict, *,
+                        allow_partial: bool = False) -> tuple[str, str] | None:
         """在所属节点锁内核实实际停机或运行绑定，仅返回状态及账号镜像批次。
 
         :param account: 原工程账号及网关绑定。
         :param row: 待核对的环境和代次。
         :param runtime: 中央部署身份。
         :param assignment: 冻结的节点及分配版本。
+        :param allow_partial: 仅恢复作业再次停机前允许补查发送器已退出的同代环境。
         :return: 状态与发行批次，证据不符时返回 None。
         """
         gateway_id = account['cc2api_account_id']
@@ -1081,6 +1083,26 @@ class ClusterService:
             request.model_dump(exclude_none=True), inspect=True)
         if not isinstance(response, dict):
             return None
+        if allow_partial and response == {'protocol': 1, 'node_key': request.node_key,
+                'assignment_revision': request.assignment_revision, 'binding': None}:
+            # 发送器或网络已退出时原传输检查只能返回空绑定。另取同节点锁内的观察，
+            # 仅作为继续停机的依据，绝不能替代真正的 stopped 回执。
+            inspection = NodeInspection(node_key=request.node_key, account_id=request.account_id,
+                environment_id=request.environment_id, assignment_revision=request.assignment_revision, version=request.version)
+            peer = node.prepare_environment(node_container_name(runtime.deployment, request.node_key),
+                inspection.model_dump(exclude_none=True), inspect=True)
+            if not isinstance(peer, dict):
+                return None
+            expected = {'protocol': 1, 'node_key': request.node_key, 'assignment_revision': request.assignment_revision,
+                'account_id': request.account_id, 'gateway_account_id': gateway_id,
+                'environment_id': request.environment_id, 'generation': row['generation'], 'busy': False}
+            roles, release = peer.get('role_status'), peer.get('runtime_release')
+            if (any(type(peer.get(k)) is not type(v) or peer[k] != v for k, v in expected.items())
+                    or peer.get('state') not in ('ready', 'cli_reconcile') or not isinstance(roles, dict)
+                    or any(roles.get(k) not in ('running', 'exited', 'dead', 'created') for k in ('cli', 'sender', 'network'))
+                    or roles['sender'] == roles['network'] == 'running' or not isinstance(release, str) or not release):
+                return None
+            return 'partial', release
         binding, stopped = response.get('binding'), response.get('stopped')
         if (binding is None) == (stopped is None):
             return None

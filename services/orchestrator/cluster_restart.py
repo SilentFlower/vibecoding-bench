@@ -11,12 +11,18 @@ from account_runtime import _read_json
 from cli_scratchpad import restore_cli_scratchpad
 from cluster_environment import EnvironmentFence
 from cluster_execution import _GatewaySnapshot
+from runtime_files import atomic_json
 
 
 class PreservedRestart(EnvironmentFence):
-    """同一已撤销隔离下的原角色恢复。:param expected_image_id: 当前选定账号镜像的实际ID。"""
+    """同一已撤销隔离下的原角色恢复。
+
+    :param expected_image_id: 当前选定账号镜像的实际ID。
+    :param previous_fence: 再次停机尚未开始时，节点应持有的上一份撤销记录。
+    """
 
     expected_image_id: StrictStr = Field(pattern=r'^sha256:[a-f0-9]{64}$')
+    previous_fence: EnvironmentFence | None = None
 
 
 def restart_preserved(executor, request: PreservedRestart) -> dict:
@@ -45,8 +51,21 @@ def restart_preserved(executor, request: PreservedRestart) -> dict:
         try:
             root = runtime._root(row)
             marker = _read_json(root / 'runtime/node-fence.json')
-            scope = request.model_dump(exclude={'expected_image_id'})
-            if marker != {'protocol': 1, **scope, 'phase': 'cancelled'}:
+            scope = request.model_dump(exclude={'expected_image_id', 'previous_fence'})
+            cancelled = {'protocol': 1, **scope, 'phase': 'cancelled'}
+            withdrawing = request.previous_fence is not None and marker != cancelled
+            if withdrawing:
+                previous = request.previous_fence.model_dump()
+                ownership = {'protocol': 1, 'node_key': executor.node_key, 'account_id': request.account_id,
+                    'environment_id': request.environment_id, 'revision': request.assignment_revision, 'phase': 'ready'}
+                if (previous['operation_id'] == request.operation_id or row['generation'] != request.generation
+                        or previous['generation'] not in (request.generation, request.generation - 1)
+                        or any(previous[k] != v for k, v in scope.items() if k not in ('generation', 'operation_id'))
+                        or marker != {'protocol': 1, **previous, 'phase': 'cancelled'}
+                        or _read_json(root / 'runtime/node-assignment.json') != ownership
+                        or row['state'] not in ('ready', 'cli_reconcile', 'stopped')):
+                    raise ValueError('再次停止已开始或原环境已变化，请重新核对节点')
+            elif marker != cancelled:
                 raise ValueError('原角色恢复缺少同一操作停止及撤销证明')
             if row['generation'] == request.generation + 1:
                 # 同一维护作业在 restoring 中断重试时，已按目标镜像完成重建的账号代次会推进 1；
@@ -71,9 +90,16 @@ def restart_preserved(executor, request: PreservedRestart) -> dict:
                 return {'protocol': 1, 'node_key': executor.node_key, 'reused': False}
             containers = {role: role_container(runtime, row, role) for role in ROLE_COLUMNS}
             if any(container.attrs['Image'] != selected.id for container in containers.values()):
+                if withdrawing:
+                    raise ValueError('撤销停止时原角色镜像已变化')
                 return {'protocol': 1, 'node_key': executor.node_key, 'reused': False}
             if runtime.environment_jobs(row['environment_id']) or runtime._execution_records(row):
                 raise ValueError('原角色恢复仍有未知执行记录')
+            if withdrawing:
+                # 和隔离共用节点环境锁。若旧请求晚于本次启用才到达，原操作号会命中撤销记录。
+                atomic_json(root / 'runtime/node-fence.json', cancelled)
+                if row['state'] == 'ready' and all(container.status == 'running' for container in containers.values()):
+                    return {'protocol': 1, 'node_key': executor.node_key, 'reused': True, 'environment': row}
             try:
                 for role in ('network', 'cli', 'sender'):
                     container = containers[role]

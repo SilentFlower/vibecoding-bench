@@ -8,17 +8,20 @@ let runtimeSessionRequest: Promise<{ ok: boolean }> | undefined
 /** 管理请求错误，保留冲突状态供操作确认窗口处理。 */
 export class ApiError extends Error {
   readonly status: number
-  /** @param status 实际 HTTP 状态。@param message 用户可读错误。@return 错误实例。 */
-  constructor(status: number, message: string) {
+  readonly code?: string
+  /** @param status 实际 HTTP 状态。@param message 用户可读错误。@param code 服务端错误代码。@return 错误实例。 */
+  constructor(status: number, message: string, code?: string) {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.code = code
   }
 }
 
 /** 更新管理凭据并释放旧凭据的会话交换引用。@param token 管理凭据。@return 无。 */
 export function setAuth(token: string) {
   if (token !== authToken) runtimeSessionRequest = undefined
+  if (!token || authToken && authToken !== token) sessionStorage.removeItem('account-work-after-update')
   authToken = token
 }
 
@@ -37,7 +40,7 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
     const detail = typeof err.error === 'string' ? err.error
       : typeof err.error?.message === 'string' ? err.error.message
       : typeof err.detail === 'string' ? err.detail : res.statusText
-    throw new ApiError(res.status, detail)
+    throw new ApiError(res.status, detail, err.error?.code ?? err.code)
   }
   return res.json()
 }
@@ -66,7 +69,8 @@ export interface AccountWorkControl {
 /** 整体协调观察，任务和 API 的状态由各执行器确认。 */
 export interface OverallWorkStatus {
   enabled?: boolean
-  phase: 'enabled' | 'draining' | 'disabled' | 'reconcile'
+  desired_enabled?: boolean
+  phase: 'enabled' | 'pending' | 'draining' | 'disabled' | 'reconcile'
   active_work?: number | null
   message?: string | null
 }
