@@ -252,6 +252,22 @@ def main(slow: bool = False):
             assert request('GET','/admin/accounts?platform=all')['total']==2
             assert request('GET','/admin/accounts?platform=antigravity&page=2&page_size=1')['data']==[]
             reminder = 'agy_system_prompt_as_user_reminder'
+            policy = 'client_system_prompt_policy'
+            extensions = 'native_with_extensions'
+            private = 'agy_v2_preserve_client_context'
+            assert created[policy] == 'independent' and private not in created and private not in cc
+            switches = ['agy_keep_model_identity', 'agy_keep_git_attribution', 'agy_keep_token_budget']
+            for name in switches:
+                assert created[name] is False and name not in cc
+                request('PUT', f"/admin/accounts/{cc['id']}", {name: True}, 400)
+                request('POST', '/admin/accounts', {
+                    'email': 'invalid-switch@example.test', 'setup_token': 'synthetic-cc', name: False,
+                }, 400)
+                request('PUT', f'/admin/accounts/{account}', {name: 'true'}, 400)
+            request('PUT', f"/admin/accounts/{cc['id']}", {policy: extensions}, 400)
+            request('POST', '/admin/accounts', {
+                'email': 'private@example.test', 'setup_token': 'synthetic-cc', private: True,
+            }, 400)
             assert created[reminder] is False and cc[reminder] is False
             request('POST', '/admin/accounts', {
                 'email': 'fixture-cc@example.test', 'setup_token': 'synthetic-cc', reminder: True,
@@ -263,12 +279,32 @@ def main(slow: bool = False):
             experiment = request('POST', '/admin/accounts', {
                 'platform': 'antigravity', 'email': 'experiment@example.test', 'auth_type': 'oauth',
                 'access_token': 'synthetic-experiment-at', 'refresh_token': 'synthetic-rt1',
-                'expires_at': 4070908800000, reminder: True,
+                'expires_at': 4070908800000, reminder: True, policy: extensions,
+                switches[1]: True,
             }, 201)
-            assert experiment[reminder] is True
+            assert experiment[reminder] is True and experiment[policy] == extensions
+            assert [experiment[key] for key in switches] == [False, True, False]
+            path = f"/admin/accounts/{experiment['id']}"
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+                list(executor.map(lambda key: request('PUT', path, {key: True}), switches[::2]))
+            assert all(request('GET', path)[key] for key in switches)
+            saved = request('PUT', path, {switches[1]: False})
+            assert [saved[key] for key in switches] == [True, False, True]
+            assert request('PUT', path, {'priority': 17})[policy] == extensions
+            assert request('GET', path)[policy] == extensions
+            listed = request('GET', '/admin/accounts?platform=antigravity')['data']
+            assert {row['id']: row[policy] for row in listed} == {account: 'user_reminder', experiment['id']: extensions}
+            assert all(private not in row for row in listed)
+            for action in ['ignore', extensions, 'independent', extensions, 'user_reminder']:
+                updated = request('PUT', path, {policy: action})
+                assert updated[policy] == action
+                assert [updated[key] for key in switches] == [True, False, True]
             request('PUT', f"/admin/accounts/{experiment['id']}", {reminder: False})
             listed = request('GET', '/admin/accounts?platform=antigravity')['data']
             assert {row['id']: row[reminder] for row in listed} == {account: True, experiment['id']: False}
+            assert {row['id']: [row[key] for key in switches] for row in listed} == {
+                account: [False, False, False], experiment['id']: [True, False, True],
+            }
             request('PUT',f'/admin/accounts/{account}',{'platform':'claude_code'},400)
             request('PUT',f'/admin/accounts/{account}',{'proxy_url':'invalid-proxy'},400)
             request('POST','/admin/oauth/generate-auth-url',{'platform':'antigravity','proxy_url':'invalid-proxy'},400)

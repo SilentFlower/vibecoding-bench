@@ -566,6 +566,45 @@ def _resume_checkpoint(folder, source, saved, value, history):
     return result
 
 
+def _client_extension(value, offset):
+    """按网关标记读取稳定扩展。@param value 已验证作业。@param offset 稳定块之前的用户分片数。
+    @return 保留用户权限的提醒。正文只用于压缩恢复。
+    """
+    body = value['body']
+    rows = body.get('contents')
+    if (not value['messages_history'] or 'systemInstruction' in body or not isinstance(rows, list)
+            or type(offset) is not int or offset <= 0):
+        raise InputError('invalid_system_prompt_policy')
+    # 客户端压缩后，最前面可能是摘要和占位答复。只按用户分片计数，避免依赖模型历史的分块方式。
+    for row in rows:
+        if not isinstance(row, dict) or row.get('role') != 'user':
+            continue
+        parts = row.get('parts')
+        if not isinstance(parts, list):
+            raise InputError('invalid_system_prompt_policy')
+        if offset < len(parts):
+            break
+        offset -= len(parts)
+    else:
+        raise InputError('invalid_system_prompt_policy')
+    if not offset or any(not isinstance(part, dict) or 'functionResponse' in part for part in parts):
+        raise InputError('invalid_system_prompt_policy')
+    # 网关把相邻同类分片合为一块，首个稳定块之后按当轮、稳定交替。只取标记起点之后的稳定块。
+    stable = []
+    for index, part in enumerate(parts[offset:]):
+        text = interactive.plain_text(part)
+        if not text or not text.startswith('\n\n<system-reminder>\n') or not text.endswith('\n</system-reminder>'):
+            raise InputError('invalid_system_prompt_policy')
+        if index % 2 == 0:
+            stable.append(text[2:])
+    return '\n\n'.join(stable)
+
+
+def _checkpoint_reminder(value):
+    """合并本次检查点需要恢复的用户提醒。@param value 已投影作业。@return 扩展和账号提醒原文。"""
+    return '\n\n'.join(text for text in (value.get('client_extension'), value.get('reminder')) if text)
+
+
 def _cwd_hint_needed(cwd, saved_step, saved_cwd, checkpoint_step):
     """判断本轮是否需要注入或补注客户端工作目录纠偏。@param cwd 当前有效目录。
     @param saved_step 上次注入步号。@param saved_cwd 上次注入目录。@param checkpoint_step 最近压缩步号。
@@ -860,7 +899,8 @@ class TuiSupervisor:
         value = validate_submission({key: item for key, item in raw.items()
             if key not in ('client_session', 'shadow_session', 'tui_projection', 'messages_history', 'previous_tool_attempt',
                            'previous_tool_revision', 'tui_tool_followup', 'tui_tool_history_verified',
-                           'tui_history_fork', 'auto_compact_override', 'credential_relay', 'client_cwd')}, self.config,
+                           'tui_history_fork', 'auto_compact_override', 'credential_relay', 'client_cwd',
+                           'client_extension_offset')}, self.config,
             generation_seconds=generation_seconds,
             allow_expired_snapshot=allow_expired_snapshot)
         if relayed is not None and relayed['credential_generation'] < value['credential_snapshot']['credential_generation']:
@@ -873,6 +913,8 @@ class TuiSupervisor:
         value['client_cwd'] = client_cwd
         value['auto_compact_override'] = auto_compact.normalize(raw.get('auto_compact_override'))
         value['messages_history'] = raw.get('messages_history') is True
+        if 'client_extension_offset' in raw:
+            value['client_extension'] = _client_extension(value, raw['client_extension_offset'])
         value['tui_projection'] = projection
         value['history_prompt_key'] = verified_history or history_fork
         body = value['body']
@@ -1166,7 +1208,14 @@ class TuiSupervisor:
                     # 保留未拼入冷导入提醒的原文，若 _resume_checkpoint 命中原原生库则避免重复注入提醒。
                     value['restart_raw_prompt'] = prompt
                 applied_reminder = None if importing else previous.get('reminder_sha256')
-                if value['reminder'] is not None:
+                # 扩展已在首轮用户消息和冷导入历史中。只有压缩越过上次位置才需要补回。
+                compacted = previous.get('checkpoint_step')
+                last_reminder = previous.get('reminder_step')
+                restore = (not importing and type(compacted) is int
+                           and (type(last_reminder) is not int or compacted > last_reminder))
+                if value.get('client_extension') and (not history or importing):
+                    value['reminder_injected'] = True
+                if value['reminder'] is not None or restore and value.get('client_extension'):
                     inject = True
                     if importing:
                         # 短提醒随当前输入提交，避免埋在待压缩的长历史开头。
@@ -1178,13 +1227,12 @@ class TuiSupervisor:
                         if applied_reminder or reminder_index != len(body['contents']) - 1:
                             raise InputError('agy_tui_system_reminder_history_mismatch')
                     else:
-                        compacted = previous.get('checkpoint_step')
-                        last_reminder = previous.get('reminder_step')
-                        inject = type(compacted) is int and (type(last_reminder) is not int or compacted > last_reminder)
+                        inject = restore
                     if inject:
                         if not value['history_reminder']:
+                            reminder = _checkpoint_reminder(value) if restore else value['reminder']
                             prompt, _ = interactive.text_turn({'contents': [{'role': 'user', 'parts': [
-                                {'text': prompt + '\n\n' + value['reminder']}]}]}, contents_offset=len(body['contents']) - 1)
+                                {'text': prompt + '\n\n' + reminder}]}]}, contents_offset=len(body['contents']) - 1)
                         value['reminder_injected'] = True
                         applied_reminder = value['reminder_sha256']
                 value['applied_reminder'] = applied_reminder
@@ -1809,6 +1857,8 @@ class TuiSupervisor:
         agent_system, projected, report, index = prepare_system(system, body.get('contents'), policy)
         if not system:
             report['source'] = NATIVE_DEFAULT_SOURCE
+        if value.get('client_extension'):
+            report['client_extension_checkpoint'] = True
         # 账号选择可能在两轮之间变化，回执同时记录所选位置和冻结后实际应用的位置。
         for key, mode in requested.items():
             if mode is not None:
@@ -2259,9 +2309,10 @@ class TuiSupervisor:
                 not agent_system.strip() and value['tool_definitions']
                 and tui_caller_tools.has_lazy_tools(value['tool_definitions']))
             del agent_system
-            reminder_text = value.pop('reminder', None)
-            tool_reminder = reminder_text if value['tool_definitions'] else None
-            del reminder_text
+            has_reminder = bool(value['applied_reminder'] or value.get('client_extension'))
+            tool_reminder = _checkpoint_reminder(value) if value['tool_definitions'] else None
+            value.pop('reminder', None)
+            value.pop('client_extension', None)
             tool_system_reminder = getattr(module, 'TOOL_SYSTEM_REMINDER', False) is True
             if keep_actor:
                 if actor is None:
@@ -2304,7 +2355,7 @@ class TuiSupervisor:
             current_images.clear()
             step_prior = recovered or prior
             reminder_step = None
-            if value['applied_reminder']:
+            if has_reminder:
                 reminder_step = (answer.get('user_step', answer['step']) if value.get('reminder_injected')
                                  else None if imported else step_prior.get('reminder_step'))
             if value.get('lazy_hint_injected'):
@@ -2346,7 +2397,7 @@ class TuiSupervisor:
                 del stopped_text
                 call_step = answer['step']
                 reinject_reminder = bool(
-                    tool_system_reminder and tool_reminder and value['applied_reminder']
+                    tool_system_reminder and tool_reminder and has_reminder
                     and type(latest_checkpoint_step) is int
                     and (type(reminder_step) is not int or latest_checkpoint_step > reminder_step))
                 reinject_lazy = bool(
@@ -2388,6 +2439,7 @@ class TuiSupervisor:
                     stage_input(current)
                     current.pop('agent_system', None)
                     current.pop('reminder', None)
+                    current.pop('client_extension', None)
                     options = tool_projection(current)
                     if diagnostic is not None:
                         options['diagnostic'] = diagnostic
@@ -2422,14 +2474,14 @@ class TuiSupervisor:
                 else:
                     checkpoint.update(phase='ready', session=answer['session'], step=answer['step'], workspace=workspace,
                         structured_history=bool(imported or interactive.editor_prompt(prompt) != prompt or has_images
-                                                or current is not value or value['applied_reminder'] or mcp_upgrade
+                                                or current is not value or has_reminder or mcp_upgrade
                                                 or value.get('lazy_hint_injected') or value.get('cwd_hint_injected')
                                                 or ready and ready.get('structured_history')), history_key=public['key'])
                     if not current['messages_history'] and (alternate := _astrbot_history_key(contents, last)):
                         checkpoint.update(astrbot_history_key=alternate, structured_history=True)
                     if not legacy_history:
                         checkpoint['restart'] = restart_point(answer['session'], answer['step'])
-                    if value['applied_reminder'] and type(reminder_step) is int:
+                    if has_reminder and type(reminder_step) is int:
                         checkpoint['reminder_step'] = reminder_step
                     if type(lazy_hint_step) is int:
                         checkpoint['lazy_hint_step'] = lazy_hint_step
@@ -2478,7 +2530,7 @@ class TuiSupervisor:
                 'effective_progress_prompt': value['effective_progress_prompt'],
                 'effective_subagent_prompt': value['effective_subagent_prompt'],
                 **({'history_prompt_key': True} if value['history_prompt_key'] else {})}
-            if value['applied_reminder'] and type(reminder_step) is int:
+            if has_reminder and type(reminder_step) is int:
                 parked_state['reminder_step'] = reminder_step
             if type(lazy_hint_step) is int:
                 parked_state['lazy_hint_step'] = lazy_hint_step
@@ -2954,7 +3006,7 @@ class TuiSupervisor:
                     usable = not (tail_images and not getattr(chosen[3], 'CURRENT_IMAGES', False))
                     if usable:
                         try:
-                            if value.get('reminder') is not None:
+                            if value.get('reminder') is not None or value.get('client_extension'):
                                 saved_reminder = saved.get('reminder_step')
                                 reinject_reminder = (
                                     type(saved_checkpoint) is int
@@ -2962,7 +3014,7 @@ class TuiSupervisor:
                                 )
                                 if reinject_reminder:
                                     candidate_prompt, _ = interactive.text_turn(
-                                        {'contents': [{'role': 'user', 'parts': [{'text': candidate_prompt + '\n\n' + value['reminder']}]}]},
+                                        {'contents': [{'role': 'user', 'parts': [{'text': candidate_prompt + '\n\n' + _checkpoint_reminder(value)}]}]},
                                         contents_offset=len(value['body']['contents']) - 1,
                                     )
                             if (not value['agent_system'].strip() and value['tool_definitions']
@@ -3335,7 +3387,7 @@ def main():
     owner.emit('supervisor_ready', tui_tool_handoff=True, tui_tool_history_recovery=True,
                tui_text_timeout_recovery=True, tui_history_fork=True, tui_shadow_session=True,
                tui_credential_relay=owner.relay is not None,
-               tui_client_cwd_hint=True,
+               tui_client_cwd_hint=True, tui_client_extensions=True,
                agy_subagent_prompt_protocol=SUBAGENT_PROMPT_PROTOCOL)
     try:
         while line := sys.stdin.buffer.readline(SUPERVISOR_COMMAND_LIMIT + 1):

@@ -350,6 +350,7 @@ const AGY_TUI_TOOL_HISTORY_VERIFIED_HEADER: &str = "x-v3-agy-tui-tool-history-ve
 const AGY_MESSAGES_HISTORY_HEADER: &str = "x-v3-agy-messages-history";
 const AGY_TUI_PROJECTION_HEADER: &str = "x-v3-agy-tui-projection";
 const AGY_NATIVE_DEFAULTS_HEADER: &str = "x-v3-agy-native-defaults";
+const AGY_CLIENT_EXTENSION_HEADER: &str = "x-v3-agy-client-extension-offset";
 // 旧发送器自动忽略该私有头；使用无填充 base64url 编码 UTF-8 路径，兼容中文和 Windows 路径。
 const AGY_TUI_CLIENT_CWD_HEADER: &str = "x-v3-agy-tui-client-cwd";
 const AGY_CLIENT_CWD_MAX_BYTES: usize = 4096;
@@ -1355,6 +1356,12 @@ impl PreparedTransport {
         }
         if submission.system_prompt_policy.use_native_defaults {
             request = request.header(AGY_NATIVE_DEFAULTS_HEADER, "1");
+            if messages_history
+                && let Some(offset) = submission.system_prompt_policy.client_extension_offset
+            {
+                // 私有头只传位置。旧发送器仍可直接使用用户消息中的扩展。
+                request = request.header(AGY_CLIENT_EXTENSION_HEADER, offset);
+            }
         }
         if full_egress {
             request = request.header("x-v3-agy-egress-body", "full");
@@ -5513,8 +5520,28 @@ async fn agy_operation(
             .transpose()?;
         // 协议来源取自已鉴权的网关。旧登记目录没有此适配模块，沿用原提交形状。
         submission.messages_history = tui_generation
-            && headers.get(AGY_MESSAGES_HISTORY_HEADER).is_some_and(|value| value == "1")
-            && Path::new(&native.module_root).join("agy_runtime/tui_messages_history.py").is_file();
+            && headers
+                .get(AGY_MESSAGES_HISTORY_HEADER)
+                .is_some_and(|value| value == "1")
+            && Path::new(&native.module_root)
+                .join("agy_runtime/tui_messages_history.py")
+                .is_file();
+        if submission.messages_history
+            && let Some(raw) = headers.get(AGY_CLIENT_EXTENSION_HEADER)
+        {
+            let offset = raw
+                .to_str()
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok());
+            if !submission.system_prompt_policy.use_native_defaults
+                || submission.body.get("systemInstruction").is_some()
+                || headers.get_all(AGY_CLIENT_EXTENSION_HEADER).iter().count() != 1
+                || offset.is_none_or(|value| value == 0)
+            {
+                return Err(AppError::BadRequest("AGY 客户端扩展位置无效".into()));
+            }
+            submission.system_prompt_policy.client_extension_offset = offset;
+        }
         submission.tui_tool_history_verified = headers
             .get(AGY_TUI_TOOL_HISTORY_VERIFIED_HEADER)
             .is_some_and(|value| value == "1");

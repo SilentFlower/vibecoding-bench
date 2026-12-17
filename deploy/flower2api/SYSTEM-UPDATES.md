@@ -51,7 +51,11 @@ v1 的 `updates/v3` 保持原发行格式并续签三十天有效期。新通道
 
 带 AGY 1.5.20 配套的账号镜像在 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz` 交付普通 V1 和 V2 两份配套。正常 `v3-build` 手动构建和 `v3-release` 同批构建由 `manage.py build` 编译并核验归档，发布前验收账号镜像内的实际字节。通过已验签发行的 `v3.json` 按仓库摘要拉取账号镜像，或从同批 `v3-images.tar.gz` 校验加载，两者均可恢复这份归档。
 
-归档长 359023 字节。V1 和 V2 都提供空闲证明与监督器 RSS，配合同批发送器回收完全空闲的高 RSS 监督器。两份内核均声明账号级子代理提示能力，V2 将位置冻结在会话检查点。V2 隔离同会话的 Messages 侧路查询，并在 worker 满载时允许 `WebFetch` 工具批次主动停放。配套网关按压缩及子代理派生前的公开键识别等待工具的侧路，已停放批次按回执的待领用状态继续授予隔离资格。同会话的 Messages 作业在途时，异文、无工具、无历史的 Messages 单轮核对防重回执后使用独立临时工作区。原轮和侧路可以共用模型和系统词。同系统词网页摘要的顺序隔离由网关侧路解绑承担。V2 在 17,500 token 安全预算内优先加载原生内置工具（核心工具优先、其余按体积补位，再分配 `mcp__*` 扩展工具），其余工具可通过 MCP 资源按需读取定义并调用；多工具批次在首个调用完成绑定后即交付有效外部调用，由 `deliver()` 承接原厂串行派发的后续工具。使用原厂默认系统词时，V2 保留空的 Agent 正文，惰性工具的加载指引随首轮或冷导入提交。原厂压缩越过上次指引或账号提醒的位置后，若仍在工具循环内则随紧接着的 MCP 工具回包补注一次，否则随下一条新用户消息补注一次。冷导入时，账号短提醒随当前问题或工具续答提示提交。V2 实时监控同时识别 `input_loop.go` 的 `SendUserMessage failed:`（含账号验证/资格拦截），并将完整多行原厂错误日志与验证链接随 `agy_tui_diagnostic` 关联至对应请求；同时记录写前各就绪阶段毫秒数与 `pre_write_stage` 诊断。
+归档长 359883 字节。V1 和 V2 都提供空闲证明与监督器 RSS，配合同批发送器回收完全空闲的高 RSS 监督器。两份内核均声明账号级子代理提示能力，V2 将位置冻结在会话检查点。V2 隔离同会话的 Messages 侧路查询，并在 worker 满载时允许 `WebFetch` 工具批次主动停放。配套网关按压缩及子代理派生前的公开键识别等待工具的侧路，已停放批次按回执的待领用状态继续授予隔离资格。同会话的 Messages 作业在途时，异文、无工具、无历史的 Messages 单轮核对防重回执后使用独立临时工作区。原轮和侧路可以共用模型和系统词。同系统词网页摘要的顺序隔离由网关侧路解绑承担。V2 在 17,500 token 安全预算内优先加载原生内置工具（核心工具优先、其余按体积补位，再分配 `mcp__*` 扩展工具），其余工具可通过 MCP 资源按需读取定义并调用；多工具批次在首个调用完成绑定后即交付有效外部调用，由 `deliver()` 承接原厂串行派发的后续工具。使用原厂默认系统词时，V2 保留空的 Agent 正文，惰性工具的加载指引随首轮或冷导入提交。原厂压缩越过上次指引或账号提醒的位置后，若仍在工具循环内则随紧接着的 MCP 工具回包补注一次，否则随下一条新用户消息补注一次。冷导入时，账号短提醒随当前问题或工具续答提示提交。V2 实时监控同时识别 `input_loop.go` 的 `SendUserMessage failed:`（含账号验证/资格拦截），并将完整多行原厂错误日志与验证链接随 `agy_tui_diagnostic` 关联至对应请求；同时记录写前各就绪阶段毫秒数与 `pre_write_stage` 诊断。
+
+AGY 账号的「保留客户端扩展上下文」在 V2 新会话生效。网关省略客户端顶层系统词，将 Messages 的 Skill 清单与 Hook 补充放在对应的用户轮。客户端模型身份、Git 提交与 PR 署名、剩余令牌三项由账号单独选择，默认关闭。若末轮全部是已关闭的自动提醒，网关在本地结束该轮。第 29 版迁移保存账号选项及原工具批次的选择。独立追问按接手账号实际保留的内容核对重读，首次发送时将选择和回执一起写入。
+
+配套监督器声明 `tui_client_extensions` 后，原厂压缩越过会话提醒位置时，可随下一条用户消息或下一次工具回填补回稳定部分。客户端主动压缩后以客户端重发的清单为准。滚动升级时，旧组件沿用户消息投递扩展。请求详情的「内核已登记压缩恢复」表示本次已收到监督器的确认。
 
 本批 V2 对用户信息查询的 HTTP 代理握手故障补试一次。持续故障按网络错误收口，账号保持原状态，线路恢复后可以继续接单。网关兼容旧 V2 对同一连接错误的误报。明确的账号资格限制和 Google 验证仍按原策略处理。启用握手重试时，在账号「请求内核」中选择本批 V2。已有账号按原摘要继续运行。
 
@@ -100,12 +104,12 @@ agy_registration_archive=agy-1.5.20-registered-candidates.tar.gz
 )
 (
     cd "$agy_registration_dir"
-    printf '%s  %s\n' 5ce295fe3e878899199d830a81b89428eadcdcda20b9938fc3e3181eb83db1b8 "$agy_registration_archive" | sha256sum -c -
+    printf '%s  %s\n' 7bd7c51e9cc24ed971253710c768f38c2b8a4dcf8503528e3df5e5ca68fae354 "$agy_registration_archive" | sha256sum -c -
     tar --no-same-owner -xzf "$agy_registration_archive"
 )
 for agy_kernel in \
     3184a90c105e63453b55da97ea7b5268eb3f468f5285f5a904c557d6ea76af70 \
-    61467997cbc9dc0dcf6c8c79df038645bb27b0bf4f56b482c1d206cbd8a51a3f; do
+    670a3d2a30f19ab044a4907a53d312189a1874907ab61c8d112676458e3e0912; do
     sudo python3 -B deploy/flower2api/manage.py stage-agy-kernel --env "$AGY_ENV_FILE" \
         --environment-id "$AGY_ENVIRONMENT_ID" --source "$agy_registration_dir/$agy_kernel/agy_runtime"
 done

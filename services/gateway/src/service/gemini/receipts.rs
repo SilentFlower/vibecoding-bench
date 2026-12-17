@@ -1,4 +1,7 @@
 //! AGY 工具批次回执，状态更新只接受当前请求所有者。
+use std::array::from_fn;
+use std::iter::once;
+
 use hex::{decode_to_slice, encode};
 use serde::Serialize;
 use serde_json::Value;
@@ -6,17 +9,40 @@ use sha2::{Digest, Sha256};
 use sqlx::{AnyConnection, AnyPool, Row, any::AnyRow};
 
 use crate::error::AppError;
+use crate::model::account::AgyClientExtensions;
 use crate::service::runtime_transport::now_ms;
 
 use super::replay::SortedJson;
 use super::{AGY_REQUEST_SECONDS, AGY_TOOL_WAIT_LIMIT, SubmittedToolInput};
 
-/// 同一追问在 V2 两种系统词策略下的身份，以及升级前的原文身份。
+/// 同一追问在 V2 三种输入范围下的身份，以及升级前的原文身份。
 #[derive(Clone)]
 pub(super) struct FollowupKeys {
     pub(super) applied: String,
     pub(super) ignored: String,
+    // 每项由首次派发的三个开关选择。身份包含选择本身，避免拿关闭项的投影匹配已开启的原响应。
+    extensions: Box<[String; 8]>,
     pub(super) legacy: String,
+}
+
+impl FollowupKeys {
+    /// 供重读和发送前竞争查询的同一组候选。@return 原三档、扩展各组合及旧键。
+    pub(super) fn ids(&self) -> impl Iterator<Item = &String> {
+        [&self.applied, &self.ignored]
+            .into_iter()
+            .chain(self.extensions.iter())
+            .chain(once(&self.legacy))
+    }
+
+    /// 取本次提交实际选择的扩展身份。@param options 冻结选项。@return 派发键。
+    pub(super) fn extension(&self, options: AgyClientExtensions) -> &String {
+        &self.extensions[options.mask() as usize]
+    }
+
+    /// 恢复发送可能只改变正文身份，原批次键仍由旧尝试持有。@param body 已落盘的身份。@return 匹配结果。
+    pub(super) fn matches_body(&self, body: &str) -> bool {
+        self.ignored == body || self.extensions.iter().any(|id| id == body)
+    }
 }
 
 /// 原始批次及允许查找的别名。
@@ -112,27 +138,40 @@ impl BatchKey {
 
     /// 在选号前派生全部可能的追问身份。@param parent 原回执。@param raw 完整正文摘要。
     /// @param input 实际用户输入。@param options 生效选项。@param system 客户端系统词。
-    /// @return 追问的派发键和重读别名。
-    pub(super) fn followup(
+    /// @param extensions 按生效范围计算的扩展及用户提醒摘要。@return 追问的派发键和重读别名。
+    pub(super) fn followup<T: Serialize>(
         parent: &Receipt,
         raw: &str,
         input: &SubmittedToolInput,
         options: impl Serialize,
         system: impl Serialize,
+        extensions: impl Fn(AgyClientExtensions) -> T,
     ) -> Self {
         let prefix = digest(("tui_followup_input", &parent.key, input.digest));
         let ignored = digest(("tui_followup_default", &prefix, options));
         let applied = digest(("tui_followup_system", &ignored, system));
-        // 追问自身不发布工具调用。用有独立命名空间的别名跨账号争用同一请求的发送权。
+        let extensions: Box<[String; 8]> = Box::new(from_fn(|mask| {
+            let options = AgyClientExtensions::from_mask(mask as i32);
+            digest((
+                "tui_followup_extensions",
+                &prefix,
+                mask,
+                extensions(options),
+            ))
+        }));
+        // 同一入站请求在不同策略间仍只有一个赢家。旧系统词键会省略动态令牌及用户提醒，
+        // 以三项全开的投影补齐这些差异。实际忽略的条目仍由选中的批次主键去重。
+        let request = digest((&applied, &extensions[7]));
         Self {
             prefix,
             exact: applied.clone(),
             token: parent.token,
-            calls: format!("tui:{applied}"),
+            calls: format!("tui:{request}"),
             shape: parent.shape.clone(),
             followup: Some(FollowupKeys {
                 applied,
                 ignored,
+                extensions,
                 legacy: digest(("tui_tool_followup", &parent.key, raw)),
             }),
             text_history: false,
@@ -158,9 +197,21 @@ impl BatchKey {
         }
     }
 
+    /// 已核对原批次归属的分支按实际投递内容定位，避免原始前缀再次带入已省略的提醒。
+    /// @param model 公开型号。@param session 调用方会话。@param body 包含工具身份的有效正文摘要。
+    /// @return 保留旧工具分支权限和回退条件的新身份。
+    pub(super) fn extension_fork(&self, model: &str, session: Option<&str>, body: &str) -> Self {
+        let prefix = digest(("tui_extension_fork", self.token, model, session, body));
+        Self {
+            exact: digest((&prefix, None::<&str>)),
+            prefix,
+            ..self.clone()
+        }
+    }
+
     /// 同一续问的前一次执行不可重读后，生成同一前缀上的下一次身份。
     /// @param previous 前一次执行的尝试。@return 与首次身份共用前缀的后继键。
-    pub(super) fn text_history_after(&self, previous: &str) -> Self {
+    pub(super) fn history_after(&self, previous: &str) -> Self {
         Self {
             exact: digest((&self.prefix, previous)),
             ..self.clone()
@@ -203,6 +254,8 @@ pub(super) fn digest(value: impl Serialize) -> String {
 #[derive(Clone)]
 pub(super) struct Receipt {
     pub(super) key: String,
+    /// 由原工具轮发布时冻结，跨停放和重启保留。
+    pub(super) client_extensions: Option<AgyClientExtensions>,
     pub(super) token: i64,
     pub(super) account: i64,
     pub(super) recovery_account: Option<i64>,
@@ -243,6 +296,7 @@ impl Receipt {
     ) -> Self {
         Self {
             key: key.exact.clone(),
+            client_extensions: None,
             token: key.token,
             account,
             recovery_account: None,
@@ -280,6 +334,13 @@ pub(super) fn session_scope(session: Option<&str>) -> String {
 impl ReceiptStore {
     /// 登记实际发布的批次或已取得发送权的首笔历史。@param key 批次。@param receipt 可信初值。@return 此次成功新增。
     pub(super) async fn insert(&self, key: &BatchKey, receipt: &Receipt) -> Result<bool, AppError> {
+        if receipt.client_extensions.is_some() {
+            // 其他网关一旦看到工具回执，必须同时能按原范围核对它的实际输入。
+            let mut transaction = self.0.begin().await.map_err(storage_error)?;
+            let inserted = Self::insert_on(&mut transaction, key, receipt).await?;
+            transaction.commit().await.map_err(storage_error)?;
+            return Ok(inserted);
+        }
         let mut connection = self.0.acquire().await.map_err(storage_error)?;
         Self::insert_on(&mut connection, key, receipt).await
     }
@@ -316,27 +377,46 @@ impl ReceiptStore {
         .execute(&mut *connection)
         .await
         .map_err(storage_error)?;
-        Ok(new.rows_affected() == 1)
+        if new.rows_affected() != 1 {
+            return Ok(false);
+        }
+        // 工具发布和独立追问首次发送都经过此处。只有主键的赢家能在同一事务写入选项。
+        if let Some(options) = receipt.client_extensions {
+            sqlx::query("INSERT INTO agy_tool_client_extensions(batch_key,options) VALUES ($1,$2)")
+                .bind(&key.exact)
+                .bind(options.mask())
+                .execute(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+        }
+        Ok(true)
     }
 
     /// 严格身份（含升级前的旧身份）优先，省略 ID 时用同前缀且唯一的批次。
     /// @param key 入站批次身份。@return 严格或唯一别名，多个别名属冲突。
     pub(super) async fn find(&self, key: &BatchKey) -> Result<Option<Receipt>, AppError> {
         if let Some(keys) = &key.followup {
-            // 按原请求、忽略系统词的等效请求、升级前的全文键依次查找。无可接回的未决追问
+            // 同时查找原请求、全部忽略、仅保留扩展以及升级前的全文键。无可接回的未决追问
             // 即使元数据改变，仍需按原输入核对；已成功的其它有效选项则保留独立身份。
-            let row = sqlx::query(
-                "SELECT batch_key,call_shape,token_id,account_id,session_scope,source_id,source_closed,attempt_id,body_key,phase,recovered,signature_keys
-                 FROM agy_tool_receipts
-                 WHERE expires_ms > $5 AND (batch_key IN ($1,$2,$3)
-                     OR (prefix_key=$4 AND (body_key=$2 OR phase IN ('sending','failed'))))
+            let mut query = sqlx::query(
+                "WITH variants(id) AS (VALUES ($6),($7),($8),($9),($10),($11),($12),($13))
+                 SELECT batch_key,call_shape,token_id,account_id,session_scope,source_id,source_closed,attempt_id,body_key,phase,recovered,signature_keys,
+                 COALESCE((SELECT options FROM agy_tool_client_extensions e WHERE e.batch_key=r.batch_key), -1) AS extension_options
+                 FROM agy_tool_receipts r
+                 WHERE expires_ms > $5 AND (batch_key IN ($1,$2,$3) OR batch_key IN (SELECT id FROM variants)
+                     OR (prefix_key=$4 AND (body_key=$2 OR body_key IN (SELECT id FROM variants) OR phase IN ('sending','failed'))))
                  ORDER BY CASE WHEN batch_key=$1 THEN 0 WHEN batch_key=$2 THEN 1
-                     WHEN batch_key=$3 THEN 2 WHEN body_key=$2 THEN 3 WHEN phase='failed' THEN 4 ELSE 5 END,
+                     WHEN batch_key IN (SELECT id FROM variants) THEN 2 WHEN batch_key=$3 THEN 3
+                     WHEN body_key=$2 OR body_key IN (SELECT id FROM variants) THEN 4
+                     WHEN phase='failed' THEN 5 ELSE 6 END,
                      expires_ms DESC,batch_key LIMIT 1",
             )
             .bind(&keys.applied).bind(&keys.ignored).bind(&keys.legacy)
-            .bind(&key.prefix).bind(now_ms() as i64)
-            .fetch_optional(&self.0).await.map_err(storage_error)?;
+            .bind(&key.prefix).bind(now_ms() as i64);
+            for id in keys.extensions.iter() {
+                query = query.bind(id);
+            }
+            let row = query.fetch_optional(&self.0).await.map_err(storage_error)?;
             return row.as_ref().map(Self::decode).transpose();
         }
         // 升级前登记的回执同样是严格命中，不与别名一起判定冲突。
@@ -345,8 +425,9 @@ impl ReceiptStore {
             .as_ref()
             .map_or(key.exact.as_str(), |(exact, _)| exact);
         let rows = sqlx::query(
-            "SELECT batch_key,call_shape,token_id,account_id,session_scope,source_id,source_closed,attempt_id,body_key,phase,recovered,signature_keys
-             FROM agy_tool_receipts
+            "SELECT batch_key,call_shape,token_id,account_id,session_scope,source_id,source_closed,attempt_id,body_key,phase,recovered,signature_keys,
+                 COALESCE((SELECT options FROM agy_tool_client_extensions e WHERE e.batch_key=r.batch_key), -1) AS extension_options
+             FROM agy_tool_receipts r
              WHERE expires_ms > $4 AND (batch_key IN ($1,$5) OR (call_key=$2 AND $2<>'')
                  OR (prefix_key=$3 AND ($2='' OR call_key='')))
              ORDER BY CASE WHEN batch_key IN ($1,$5) THEN 0 ELSE 1 END LIMIT 2",
@@ -370,7 +451,8 @@ impl ReceiptStore {
         key: &BatchKey,
     ) -> Result<Option<Receipt>, AppError> {
         let row = sqlx::query(
-            "SELECT batch_key,call_shape,token_id,account_id,session_scope,source_id,source_closed,attempt_id,body_key,phase,recovered,signature_keys
+            "SELECT batch_key,call_shape,token_id,account_id,session_scope,source_id,source_closed,attempt_id,body_key,phase,recovered,signature_keys,
+             COALESCE((SELECT options FROM agy_tool_client_extensions e WHERE e.batch_key=receipt.batch_key), -1) AS extension_options
              FROM agy_tool_receipts receipt
              WHERE prefix_key=$1 AND token_id=$2 AND call_key='' AND expires_ms>$3
                AND NOT EXISTS (SELECT 1 FROM agy_tool_receipts successor WHERE successor.prefix_key=$1
@@ -387,8 +469,11 @@ impl ReceiptStore {
         let signatures: String = row.try_get("signature_keys").map_err(storage_error)?;
         let signatures = serde_json::from_str(&signatures)
             .map_err(|_| AppError::ServiceUnavailable("AGY工具签名回执无效".into()))?;
+        // SQLite 的 Any 驱动对空表达式缺少类型信息。-1 表示旧策略，0 表示已启用扩展且三项均关闭。
+        let options: i32 = row.try_get("extension_options").map_err(storage_error)?;
         Ok(Receipt {
             key: row.try_get("batch_key").map_err(storage_error)?,
+            client_extensions: (options >= 0).then(|| AgyClientExtensions::from_mask(options)),
             token: row.try_get("token_id").map_err(storage_error)?,
             account: row.try_get("account_id").map_err(storage_error)?,
             recovery_account: None,
@@ -446,11 +531,12 @@ impl ReceiptStore {
         input: Option<&SubmittedToolInput>,
     ) -> Result<bool, AppError> {
         // 另一网关读到 sending 时必须能一起读到输入证明。普通续问仍沿单条写入路径。
-        let mut transaction = if input.is_some() {
-            Some(self.0.begin().await.map_err(storage_error)?)
-        } else {
-            None
-        };
+        let mut transaction =
+            if input.is_some() || fresh.is_some() && previous.client_extensions.is_some() {
+                Some(self.0.begin().await.map_err(storage_error)?)
+            } else {
+                None
+            };
         let mut connection;
         let db = if let Some(tx) = transaction.as_deref_mut() {
             tx
@@ -629,7 +715,7 @@ mod tests {
     use serde_json::json;
     use sqlx::any::{AnyPoolOptions, install_default_drivers};
 
-    use super::{BatchKey, Receipt, ReceiptStore, SubmittedToolInput};
+    use super::{AgyClientExtensions, BatchKey, Receipt, ReceiptStore, SubmittedToolInput};
 
     async fn exercise(dsn: &str, driver: &str) {
         install_default_drivers();
@@ -648,6 +734,7 @@ mod tests {
         assert!(store.insert(&key, &published).await.unwrap());
         let waiting = store.find(&key).await.unwrap().unwrap();
         assert_eq!(waiting.phase, "waiting");
+        assert!(waiting.client_extensions.is_none());
         assert!(
             !store
                 .start_sending(
@@ -741,7 +828,8 @@ mod tests {
         assert_eq!(retry.body, "same-body");
         // 两个网关分别选中保留和忽略系统词的账号。不同生效键共享同一入站别名，
         // 数据库只给一个请求发送权。恢复发送前取消后，另一个策略可重新领取。
-        let applied = BatchKey::followup(&retry, "raw", &expected, "tools", "system");
+        let applied =
+            BatchKey::followup(&retry, "raw", &expected, "tools", "system", |_| "extension");
         let mut ignored = applied.clone();
         ignored.exact = applied.followup.as_ref().unwrap().ignored.clone();
         assert_ne!(applied.exact, ignored.exact);
@@ -781,6 +869,53 @@ mod tests {
             .await
             .unwrap();
         assert!(restarted.find(&applied).await.unwrap().is_none());
+        // 以全关、部分保留和全开分别认领。别的策略不得并发发送相同来文，撤回后选择随父行删除。
+        for mask in [0, 4, 7] {
+            let selection = AgyClientExtensions::from_mask(mask);
+            let mut extension = applied.clone();
+            extension.exact = applied
+                .followup
+                .as_ref()
+                .unwrap()
+                .extension(selection)
+                .clone();
+            let mut owner = Receipt::new(&extension, 20, "parked".into(), None, vec![None]);
+            owner.client_extensions = Some(selection);
+            assert!(
+                store
+                    .start_sending(
+                        &owner,
+                        Some(&extension),
+                        "new",
+                        &extension.exact,
+                        "parked",
+                        true,
+                        None
+                    )
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !restarted
+                    .start_sending(
+                        &one,
+                        Some(&applied),
+                        "other",
+                        &applied.exact,
+                        "parked",
+                        true,
+                        None
+                    )
+                    .await
+                    .unwrap()
+            );
+            let saved = restarted.find(&ignored).await.unwrap().unwrap();
+            assert_eq!(saved.client_extensions, Some(selection));
+            assert_eq!(saved.key, extension.exact);
+            assert_eq!(saved.account, 20);
+            restarted.restore_unsent(&saved, "new", true).await.unwrap();
+            assert!(store.find(&applied).await.unwrap().is_none());
+        }
         assert!(
             store
                 .start_sending(
@@ -801,12 +936,26 @@ mod tests {
                 .await
                 .unwrap()
         );
-        let changed = BatchKey::followup(&retry, "next", &expected, "tools", "updated");
+        let changed = BatchKey::followup(
+            &retry,
+            "next",
+            &expected,
+            "tools",
+            "updated",
+            |_| "extension",
+        );
         assert_eq!(
             store.find(&changed).await.unwrap().unwrap().key,
             ignored.exact
         );
-        let other = BatchKey::followup(&retry, "next", &expected, "other-tools", "updated");
+        let other = BatchKey::followup(
+            &retry,
+            "next",
+            &expected,
+            "other-tools",
+            "updated",
+            |_| "extension",
+        );
         assert!(store.find(&other).await.unwrap().is_none());
         // 曾经成功的兄弟请求各自保留输出。新一笔已确认收口的追问可交给备用账号，
         // 发送前撤回须把原有状态和账号共同还给上次所有者。
@@ -840,8 +989,14 @@ mod tests {
                 .await
                 .unwrap()
         );
-        let new_system =
-            BatchKey::followup(&retry, "next", &expected, "other-tools", "another-system");
+        let new_system = BatchKey::followup(
+            &retry,
+            "next",
+            &expected,
+            "other-tools",
+            "another-system",
+            |_| "extension",
+        );
         let recovered = restarted.find(&new_system).await.unwrap().unwrap();
         assert_eq!(recovered.account, 19);
         assert_eq!(recovered.body, *actual);
@@ -930,7 +1085,8 @@ mod tests {
         );
         let fresh_calls = [json!({"id":uuid::Uuid::new_v4().to_string(),"name":"Read","args":{}})];
         let fresh_key = BatchKey::new(7, "fixture", &prefix, &fresh_calls);
-        let first = Receipt::new(&fresh_key, 18, "session".into(), None, vec![None]);
+        let mut first = Receipt::new(&fresh_key, 18, "session".into(), None, vec![None]);
+        first.client_extensions = Some(AgyClientExtensions::from_mask(5));
         let second = Receipt::new(&fresh_key, 19, "session".into(), None, vec![None]);
         assert!(
             restarted
@@ -961,6 +1117,7 @@ mod tests {
                 .unwrap()
         );
         let fresh = restarted.find(&fresh_key).await.unwrap().unwrap();
+        assert_eq!(fresh.client_extensions, first.client_extensions);
         assert_eq!(
             restarted.submitted_input(&fresh).await.unwrap(),
             Some(first_input)
@@ -978,6 +1135,17 @@ mod tests {
             .await
             .unwrap();
         assert!(restarted.find(&fresh_key).await.unwrap().is_none());
+        assert!(store.insert(&fresh_key, &second).await.unwrap());
+        assert!(
+            restarted
+                .find(&fresh_key)
+                .await
+                .unwrap()
+                .unwrap()
+                .client_extensions
+                .is_none()
+        );
+        store.restore_unsent(&second, "", true).await.unwrap();
 
         // 核对重启后缺失原热轮的 waiting 回执在 close_source=true 与 orphaned 收口时均同步闭源。
         let orphan_calls = [json!({"id":uuid::Uuid::new_v4().to_string(),"name":"Read","args":{}})];
@@ -1052,8 +1220,10 @@ mod tests {
         let late_key = BatchKey::new(7, "fixture", &prefix, &late_calls);
         let active = "tui:session";
         let parked = "tui:parked:session";
-        let late = Receipt::new(&late_key, 18, active.into(), Some("late"), vec![None]);
+        let mut late = Receipt::new(&late_key, 18, active.into(), Some("late"), vec![None]);
+        late.client_extensions = Some(AgyClientExtensions::from_mask(5));
         assert!(store.insert(&late_key, &late).await.unwrap());
+        assert!(!store.insert(&late_key, &late).await.unwrap());
         assert!(
             store
                 .start_sending(&late, None, "owner", "result", active, false, None)
@@ -1087,6 +1257,7 @@ mod tests {
         store.restore_unsent(&late, "owner", false).await.unwrap();
         let restored = restarted.find(&late_key).await.unwrap().unwrap();
         assert!(restored.closed_tui_tool_source());
+        assert_eq!(restored.client_extensions, late.client_extensions);
         assert_eq!(restored.scope, parked);
         assert!(
             store
@@ -1105,6 +1276,23 @@ mod tests {
                 .source_parked(&late.key, "late", active, parked)
                 .await
                 .unwrap()
+        );
+        // 回执清理必须连同扩展标记一起完成，防止同键重新登记时继承旧策略。
+        sqlx::query("DELETE FROM agy_tool_receipts WHERE batch_key=$1")
+            .bind(&late.key)
+            .execute(&pool)
+            .await
+            .unwrap();
+        late.client_extensions = None;
+        assert!(store.insert(&late_key, &late).await.unwrap());
+        assert!(
+            restarted
+                .find(&late_key)
+                .await
+                .unwrap()
+                .unwrap()
+                .client_extensions
+                .is_none()
         );
         pool.close().await;
     }

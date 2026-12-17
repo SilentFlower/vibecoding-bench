@@ -659,6 +659,15 @@ pub struct SystemPromptDiagnostic {
     pub changed: Option<bool>,
     pub replaced_codepoints: Option<u64>,
     pub system_codepoints: Option<u64>,
+    /// 准入时的账号选择。旧记录缺省。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_extensions_configured: Option<bool>,
+    /// 仅在扩展模式实际生效时记录网关是否组装了消息级提醒。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_extensions_present: Option<bool>,
+    /// 仅在 V2 监督器确认登记稳定分片时记录，旧版回执保持未知。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_extension_checkpoint: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress_prompt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

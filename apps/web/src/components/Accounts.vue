@@ -356,10 +356,24 @@ const authOptions = [{value:'oauth',label:'OAuth'},{value:'setup_token',label:'S
 let editorGeneration = 0;
 const savingAccount = ref(false);
 const backendSaveIssue = ref<{ otherSaved: boolean; detail: string } | null>(null);
+const agyExtensionItems = [
+  { key: 'agy_keep_model_identity', label: '客户端模型身份', detail: '保留客户端声明的模型名称、型号和知识截止时间。' },
+  { key: 'agy_keep_git_attribution', label: 'Git 提交和 PR 自动署名', detail: '保留客户端附带的提交和拉取请求署名提示。' },
+  { key: 'agy_keep_token_budget', label: '剩余令牌提示', detail: '保留客户端上报的剩余令牌数（total_tokens）。' },
+] as const;
+/** 兼容旧账号和新建表单。@param account 已保存的账号，可省略。@return 三个独立的表单值。 */
+function agyExtensionValues(account?: Account) {
+  return {
+    agy_keep_model_identity: account?.agy_keep_model_identity ?? false,
+    agy_keep_git_attribution: account?.agy_keep_git_attribution ?? false,
+    agy_keep_token_budget: account?.agy_keep_token_budget ?? false,
+  };
+}
 /** 表单数据 */
 const form = ref({
   platform: 'claude_code',
   agy_system_prompt_homoglyph_enabled: false,
+  ...agyExtensionValues(),
   agy_progress_prompt: 'off' as AgyProgressPrompt,
   agy_subagent_prompt: 'off' as AccountPromptPlacement,
   agy_auto_compact_override: '',
@@ -393,6 +407,7 @@ const form = ref({
   upstream_session_ttl_minutes: DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
   upstream_session_refresh_policy: DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY,
 });
+const enabledAgyExtensions = computed(() => agyExtensionItems.filter(({ key }) => form.value[key]).length);
 /** 手动切换新建平台时清空原平台凭据。@param value 新平台。@return 无。 */
 function selectAccountPlatform(value:string): void {
   if (editing.value || savingAccount.value || value === form.value.platform || !platformOptions.some(item=>item.value===value)) return;
@@ -402,6 +417,7 @@ function selectAccountPlatform(value:string): void {
   form.value.request_backend='native293';
   form.value.setup_token=''; form.value.access_token=''; form.value.refresh_token=''; form.value.expires_at='';
   form.value.agy_system_prompt_homoglyph_enabled=false;
+  Object.assign(form.value, agyExtensionValues());
   form.value.agy_progress_prompt='off';
   form.value.agy_subagent_prompt='off';
   form.value.agy_auto_compact_override='';
@@ -659,6 +675,7 @@ function openCreate() {
   form.value = {
     platform: 'claude_code',
     agy_system_prompt_homoglyph_enabled: false,
+    ...agyExtensionValues(),
     agy_progress_prompt: 'off',
     agy_subagent_prompt: 'off',
     agy_auto_compact_override: '',
@@ -715,6 +732,7 @@ function openEdit(a: Account) {
   form.value = {
     platform: a.platform ?? 'claude_code',
     agy_system_prompt_homoglyph_enabled: a.agy_system_prompt_homoglyph_enabled ?? false,
+    ...agyExtensionValues(a),
     agy_progress_prompt: a.agy_progress_prompt ?? 'off',
     agy_subagent_prompt: a.agy_subagent_prompt ?? 'off',
     agy_auto_compact_override: a.agy_auto_compact_override ?? '',
@@ -814,6 +832,12 @@ async function reloadBackend(keepDraft = backendSaveIssue.value !== null): Promi
     const selected = fresh.request_backend_pending ?? fresh.request_backend ?? 'native293';
     if (!keepDraft) form.value.request_backend = selected;
     editBaseline.value.request_backend = selected;
+    for (const { key } of agyExtensionItems) {
+      const saved = fresh[key];
+      if (saved === undefined) continue;
+      if (form.value[key] === editBaseline.value[key]) form.value[key] = saved;
+      editBaseline.value[key] = saved;
+    }
     if (fresh.agy_progress_prompt !== undefined) {
       if (form.value.agy_progress_prompt === editBaseline.value.agy_progress_prompt) {
         form.value.agy_progress_prompt = fresh.agy_progress_prompt;
@@ -919,7 +943,7 @@ function usageLimitInput(value: unknown, label: string): number {
   return number;
 }
 
-const agyFormKeys = ['platform','agy_system_prompt_homoglyph_enabled','agy_progress_prompt','agy_subagent_prompt','agy_auto_compact_override','client_system_prompt_policy','agy_gif_frames_enabled','agy_disable_safety_filtering','name','email','auth_type','access_token','refresh_token','expires_at','proxy_url','proxy_id','proxy_revision','concurrency','priority','rpm_limit'];
+const agyFormKeys = ['platform','agy_system_prompt_homoglyph_enabled','agy_progress_prompt','agy_subagent_prompt','agy_auto_compact_override','client_system_prompt_policy','agy_gif_frames_enabled','agy_disable_safety_filtering','name','email','auth_type','access_token','refresh_token','expires_at','proxy_url','proxy_id','proxy_revision','concurrency','priority','rpm_limit',...agyExtensionItems.map(({ key }) => key)];
 const agyUpdateKeys = [...agyFormKeys, 'five_hour_usage_limit_percent', 'seven_day_usage_limit_percent'];
 
 /** 保存账号（新建或更新）。@return 保存完成后的空结果。 */
@@ -1062,6 +1086,7 @@ async function save() {
       };
       payload.client_system_prompt_policy = form.value.client_system_prompt_policy;
       if (isAgyForm.value) {
+        for (const { key } of agyExtensionItems) payload[key] = form.value[key];
         payload.agy_progress_prompt = form.value.agy_progress_prompt;
         payload.agy_subagent_prompt = form.value.agy_subagent_prompt;
         payload.agy_auto_compact_override = form.value.agy_auto_compact_override;
@@ -1684,6 +1709,7 @@ function applyOAuthResult() {
   form.value = {
     platform: oauthPlatform.value,
     agy_system_prompt_homoglyph_enabled: false,
+    ...agyExtensionValues(),
     agy_progress_prompt: 'off',
     agy_subagent_prompt: 'off',
     agy_auto_compact_override: '',
@@ -2076,9 +2102,22 @@ async function copyText(text: string, event?: MouseEvent) {
               {value:'independent',label:'作为独立系统指令发送（默认）'},
               {value:'user_reminder',label:'放入用户提醒'},
               ignoreSystemPromptOption,
+              {value:'native_with_extensions',label:'保留客户端扩展上下文'},
             ]" />
-            <p v-if="form.client_system_prompt_policy === 'ignore'" class="form-help">Messages 和 Gemini 原生请求均使用原生默认指令和身份。用户消息、工具及回执照常发送。</p>
-            <p v-else class="form-help">Messages 和 Gemini 原生请求都支持用户提醒。选择后，非空系统词附在首条合适且无工具结果的用户消息中。</p>
+            <p v-if="form.client_system_prompt_policy === 'native_with_extensions'" class="form-help">
+              V2 新会话使用 AGY 原生系统提示词。客户端顶层系统指令（含自定义和追加内容）会被省略。
+              Messages 中的 Skill 列表和 Hook 补充作为对应轮的用户提醒。项目规则和手动技能正文保留在用户消息中。V1 沿用原设置。
+            </p>
+            <p v-else-if="form.client_system_prompt_policy === 'ignore'" class="form-help">使用 AGY 原生系统提示词。省略客户端顶层系统指令和消息级系统补充。用户消息、工具及回执照常发送。</p>
+            <p v-else-if="form.client_system_prompt_policy === 'user_reminder'" class="form-help">非空系统词放入首条合适的用户消息。V2 使用简短的通用系统指令。</p>
+            <p v-else class="form-help">Messages 和 Gemini 的客户端系统提示词作为独立系统指令发送。</p>
+            <details v-if="form.client_system_prompt_policy === 'native_with_extensions'" class="agy-extension-items">
+              <summary>客户端扩展条目<span>已开启 {{ enabledAgyExtensions }}/{{ agyExtensionItems.length }}</span><ChevronRight :size="14" /></summary>
+              <p class="form-help">三项默认关闭。勾选后保留对应提示。AGY 自动压缩后按已筛选的内容恢复会话扩展。</p>
+              <Checkbox v-for="item in agyExtensionItems" :key="item.key" v-model="form[item.key]" class="account-check">
+                <strong>{{ item.label }}</strong><small>{{ item.detail }}</small>
+              </Checkbox>
+            </details>
             <Checkbox :model-value="form.agy_progress_prompt !== 'off'"
               @update:model-value="enabled => form.agy_progress_prompt = enabled ? 'user_reminder' : 'off'" class="account-check">
               <strong>进度提示</strong><small>提示模型在执行多步任务或调用工具时简短反馈进度。</small>

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::error::AppError;
 use crate::model::account::{
-    AccountPromptPlacement, AgyProgressPrompt, normalize_agy_auto_compact,
+    AccountPromptPlacement, AgyClientExtensions, AgyProgressPrompt, normalize_agy_auto_compact,
 };
 use crate::service::runtime_transport::PreparedRequest;
 
@@ -83,6 +83,15 @@ pub struct AgySystemPromptPolicy {
     /// 网关已省略自定义系统段时，用于核对空段回执。跨进程只传原有协议字段。
     #[serde(default, skip_serializing)]
     pub use_native_defaults: bool,
+    /// 网关按消息来源组装用户侧扩展，随工具轮冻结。私有信封只携带实际投递的内容。
+    #[serde(skip)]
+    pub client_extensions: Option<AgyClientExtensions>,
+    /// 仅记录发送副本是否含有消息级扩展，诊断不保存正文。
+    #[serde(skip)]
+    pub client_extensions_present: bool,
+    /// 首个稳定扩展块之前的用户分片数。仅在支持检查点恢复的 V2 监督器中使用。
+    #[serde(skip)]
+    pub client_extension_offset: Option<usize>,
     /// 普通用户段的受信位置。未选择时沿独立系统段。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_reminder_index: Option<usize>,
@@ -109,6 +118,9 @@ impl AgySystemPromptPolicy {
             enabled,
             rule_version: AGY_SYSTEM_PROMPT_RULE.into(),
             use_native_defaults: false,
+            client_extensions: None,
+            client_extensions_present: false,
+            client_extension_offset: None,
             user_reminder_index: None,
             progress_prompt: None,
             subagent_prompt: None,
@@ -129,6 +141,7 @@ impl AgySystemPromptPolicy {
         if self.schema_version != 1
             || self.rule_version != AGY_SYSTEM_PROMPT_RULE
             || self.use_native_defaults && self.user_reminder_index.is_some()
+            || self.client_extensions.is_some() && !self.use_native_defaults
         {
             return Err(AppError::BadRequest("AGY系统文本策略版本无效".into()));
         }
@@ -155,6 +168,13 @@ impl AgySystemPromptPolicy {
             && report["enabled"].as_bool() == Some(self.enabled)
             && report["rule_version"].as_str() == Some(self.rule_version.as_str())
             && source_matches
+            && report
+                .get("client_extension_checkpoint")
+                .is_none_or(|applied| {
+                    applied == true
+                        && self.client_extension_offset.is_some()
+                        && source == Some("cortex_native_default")
+                })
             && self.progress_prompt.is_none_or(|mode| {
                 report["progress_prompt"].as_str() == Some(mode.as_str())
                     && report["progress_prompt_applied"]
@@ -583,6 +603,22 @@ mod tests {
                 report["changed"] = json!(false);
                 report["rule_sha256"] = json!("a".repeat(64));
                 assert!(policy.matches_report(&report));
+                let mut extensions = policy.clone();
+                extensions.client_extensions = Some(Default::default());
+                extensions.client_extensions_present = true;
+                extensions.client_extension_offset = Some(1);
+                assert_eq!(serde_json::to_value(&extensions).unwrap(), serialized);
+                assert!(extensions.matches_report(&report));
+                report["client_extension_checkpoint"] = json!(true);
+                assert!(!policy.matches_report(&report));
+                assert_eq!(
+                    extensions.matches_report(&report),
+                    source == "cortex_native_default"
+                );
+                report
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("client_extension_checkpoint");
                 report["system_codepoints"] = json!(1);
                 assert!(!policy.matches_report(&report));
             }

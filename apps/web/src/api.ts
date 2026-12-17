@@ -72,7 +72,7 @@ export interface OverallWorkStatus {
 }
 
 export type RequestBackend = 'legacy' | 'native293' | 'tui_v2'
-export type ClientSystemPromptPolicy = 'append' | 'replace' | 'independent' | 'user_reminder' | 'ignore'
+export type ClientSystemPromptPolicy = 'append' | 'replace' | 'independent' | 'user_reminder' | 'ignore' | 'native_with_extensions'
 /** AGY 账号的进度提示位置，off 表示关闭。 */
 export type AccountPromptPlacement = 'off' | 'system' | 'user_reminder'
 export type AgyProgressPrompt = AccountPromptPlacement
@@ -82,6 +82,10 @@ export interface Account {
   platform?: string
   agy_system_prompt_homoglyph_enabled?: boolean
   agy_system_prompt_as_user_reminder?: boolean
+  /** AGY V2 在保留扩展上下文时额外保留的客户端提示，缺省均为关闭。 */
+  agy_keep_model_identity?: boolean
+  agy_keep_git_attribution?: boolean
+  agy_keep_token_budget?: boolean
   agy_progress_prompt?: AgyProgressPrompt
   agy_subagent_prompt?: AccountPromptPlacement
   agy_auto_compact_override?: string
@@ -740,6 +744,7 @@ export interface DiagnosticContext {
   usage?: { source: string; usage_metadata: unknown; total_tokens: number | null; thoughts_tokens: number | null; complete: boolean } | null
   system_prompt_policy?: { enabled: boolean; rule_version: string; rule_sha256: string | null; source: string | null;
     changed: boolean | null; replaced_codepoints: number | null; system_codepoints: number | null
+    client_extensions_configured?: boolean; client_extensions_present?: boolean; client_extension_checkpoint?: boolean
     progress_prompt?: AgyProgressPrompt; progress_prompt_applied?: AgyProgressPrompt;
     subagent_prompt?: AccountPromptPlacement; subagent_prompt_applied?: AccountPromptPlacement } | null
   tool_turn?: { continuation_of_request_id: string | null; previous_attempt_id: string | null; state: string;

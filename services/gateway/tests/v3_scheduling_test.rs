@@ -113,6 +113,8 @@ impl Fixture {
             agy_gif_frames_enabled: false,
             agy_disable_safety_filtering: false,
             agy_system_prompt_as_user_reminder: false,
+            agy_v2_preserve_client_context: false,
+            agy_client_extensions: Default::default(),
             agy_progress_prompt: Default::default(),
             agy_subagent_prompt: Default::default(),
             agy_auto_compact_override: String::new(),

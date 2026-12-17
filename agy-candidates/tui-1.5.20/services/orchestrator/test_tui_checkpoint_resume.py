@@ -16,7 +16,7 @@ from unittest.mock import DEFAULT, Mock, patch
 from uuid import uuid4
 
 from agy_environment import clear_work_copies
-from agy_runtime import interactive, tui_supervisor
+from agy_runtime import interactive, system_prompt, tui_supervisor
 from agy_runtime.contract import InputError
 from runtime_files import atomic_json
 
@@ -27,6 +27,8 @@ CALL = {'id': 'batch-1', 'name': 'Read', 'args': {'path': 'sample.txt'}}
 REPLY = {'role': 'user', 'parts': [{'functionResponse': {
     'name': 'Read', 'id': CALL['id'], 'response': {'result': '唯一交付'}}}]}
 TOOL = {'name': 'Read', 'description': '读取', 'parameters': {'type': 'object'}}
+EXTENSION = '\n\n<system-reminder>\nSessionStart\n- exact-Skill: 合成说明\n</system-reminder>'
+HOOK = '\n\n<system-reminder>\nUserPromptSubmit hook additional context: 第一轮\n</system-reminder>'
 
 
 class FixtureActor:
@@ -126,7 +128,7 @@ class CheckpointTests(TestCase):
         self.owner.emit = lambda kind, req=None, **kw: self.events.put((kind, req, kw))
         self.addCleanup(self.owner.close)
 
-    def _submission(self, contents, *, messages=False, tools=False, fork=False, token=3, client_cwd=None):
+    def _submission(self, contents, *, messages=False, tools=False, fork=False, token=3, client_cwd=None, extension=None):
         now = time.time_ns() // 1_000_000
         ident = str(uuid4())
         raw = dict(schema_version=1, type='submit', request_id=ident, api_token_id=token,
@@ -137,6 +139,8 @@ class CheckpointTests(TestCase):
                    messages_history=messages, tui_history_fork=fork, capture_enabled=False,
                    **({'client_cwd': client_cwd} if client_cwd is not None else {}),
                    body={'contents': deepcopy(contents), **({'tools': [{'functionDeclarations': [TOOL]}]} if tools else {})})
+        if extension is not None:
+            raw.update(client_extension_offset=extension, system_prompt_policy=system_prompt.default_policy())
         return raw
 
     def _send(self, contents, *, rejected=False, **options):
@@ -161,6 +165,62 @@ class CheckpointTests(TestCase):
             clear_work_copies(runtime, {'generation': 1}, keep_upgrade=True)
             self.assertTrue(list(self.root.rglob('upgrade.db')))
         self._start(2)
+
+    def test_client_extension_requires_verified_user_position(self):
+        """拒绝越界、工具行、顶层系统段及传错来源的恢复位置。@return 无。"""
+        row = {'role': 'user', 'parts': [{'text': '首问'}, {'text': EXTENSION}, {'text': HOOK}]}
+        for offset in (False, 0, -1, 3, 4, '2'):
+            with self.subTest(offset=offset), self.assertRaisesRegex(InputError, 'invalid_system_prompt_policy'):
+                self._send([row], messages=True, extension=offset)
+        for item, messages in [(row, False), (REPLY, True), (ANSWER, True),
+                               ({'role': 'user', 'parts': [{'text': '首问'}, {'text': '普通正文'}]}, True)]:
+            with self.assertRaisesRegex(InputError, 'invalid_system_prompt_policy'):
+                self._send([item], messages=messages, extension=1)
+        raw = self._submission([row], messages=True, extension=1)
+        raw['body']['systemInstruction'] = {'parts': [{'text': '顶层'}]}
+        with self.assertRaisesRegex(InputError, 'invalid_system_prompt_policy'):
+            self.owner.submit(raw)
+        self.assertFalse(self.actors)
+        row['parts'].append({'text': EXTENSION.replace('exact-Skill', 'extra-Skill')})
+        value = self._submission([row], messages=True)
+        recovered = tui_supervisor._client_extension(value, 1)
+        self.assertEqual(recovered.count('exact-Skill'), 1)
+        self.assertEqual(recovered.count('extra-Skill'), 1)
+        self.assertNotIn('UserPromptSubmit', recovered)
+        # 客户端主动压缩后，原来的首轮可能替换为摘要，扩展块随接下来的问题重新出现。
+        value = self._submission([QUESTION, ANSWER, row], messages=True)
+        self.assertEqual(tui_supervisor._client_extension(value, 2), recovered)
+        for offset in (1, 5, 6):
+            with self.assertRaisesRegex(InputError, 'invalid_system_prompt_policy'):
+                tui_supervisor._client_extension(value, offset)
+
+    def test_client_extension_recovery_once_after_checkpoint(self):
+        """热进程和换代恢复只补注压缩越过的会话扩展，独立 Hook 保持在原轮。@return 无。"""
+        first = {'role': 'user', 'parts': [{'text': '首问'}, {'text': EXTENSION}, {'text': HOOK}]}
+        second = {'role': 'user', 'parts': [{'text': '追问'}, {'text': HOOK.replace('第一轮', '第二轮')}]}
+        ask = FixtureActor.ask
+
+        def compact(actor, prompt, *args, **kwargs):
+            """模拟原厂在第一次回答前完成一次压缩。@param actor,prompt,args,kwargs 问题。@return 实际坐标。"""
+            answer = ask(actor, prompt, *args, **kwargs)
+            if prompt.startswith('首问'):
+                answer['checkpoint_step'] = answer['step']
+            return answer
+
+        with (patch.object(system_prompt, '_rule', return_value=({}, 'a' * 64)),
+              patch.object(FixtureActor, 'ask', compact)):
+            for upgrade in [False, True]:
+                self.session = uuid4().hex * 2
+                self._send([first], messages=True, extension=1)
+                self.assertEqual(self.actors[-1].prompts[-1], '首问' + EXTENSION + HOOK)
+                if upgrade:
+                    self._upgrade()
+                result = self._send([first, ANSWER, second], messages=True, extension=1)
+                if upgrade:
+                    self.assertEqual(result.get('checkpoint_resume'), 'upgrade')
+                self.assertEqual(self.actors[-1].prompts[-1], '追问' + HOOK.replace('第一轮', '第二轮') + EXTENSION)
+                self._send([first, ANSWER, second, ANSWER, QUESTION], messages=True, extension=1)
+                self.assertEqual(self.actors[-1].prompts[-1], '继续')
 
     def test_steering_alias_is_exact_and_survives_fork(self):
         """追问的临时引导仅影响比对，主目录及分叉都允许下轮恢复。@return 无。"""
@@ -299,7 +359,30 @@ class CheckpointTests(TestCase):
                 self.session = uuid4().hex * 2
                 self._race_park(elapsed, staged)
 
-    def _race_park(self, elapsed, staged):
+    def test_client_extension_after_tool_checkpoint(self):
+        """工具等待期间发生压缩，唯一交付的结果仅携带首轮稳定扩展。@return 无。"""
+        ask, resume = FixtureActor.ask, FixtureActor.resume_tools
+        delivered = []
+
+        def compact(actor, prompt, *args, **kwargs):
+            """模拟工具调用之前完成压缩。@param actor,prompt,args,kwargs 调用方参数。@return 原生响应。"""
+            reply = ask(actor, prompt, *args, **kwargs)
+            if reply.get('calls'):
+                reply['checkpoint_step'] = reply['step']
+            return reply
+
+        def record(actor, results, *args, **kwargs):
+            """记录内部提醒并验证原公开结果。@param actor,results,args,kwargs 回填参数。@return 原生响应。"""
+            public = deepcopy(results)
+            delivered.append(public[-1].pop('system_reminder', None))
+            return resume(actor, public, *args, **kwargs)
+
+        with (patch.object(system_prompt, '_rule', return_value=({}, 'a' * 64)),
+              patch.object(FixtureActor, 'ask', compact), patch.object(FixtureActor, 'resume_tools', record)):
+            self._race_park(149.9, True, extension=1)
+        self.assertEqual(delivered, [EXTENSION.lstrip()])
+
+    def _race_park(self, elapsed, staged, extension=None):
         owner = self.owner
         clock = Mock(wraps=time)
         start = time.monotonic()
@@ -316,10 +399,12 @@ class CheckpointTests(TestCase):
             close(actor)
 
         head = [{'role': 'user', 'parts': [{'text': '读取'}]}]
+        if extension:
+            head[0]['parts'].extend([{'text': EXTENSION}, {'text': HOOK}])
         pending = [*head, {'role': 'model', 'parts': [{'functionCall': CALL}]}, REPLY]
-        parent = self._submission(head, tools=True, messages=True)
+        parent = self._submission(head, tools=True, messages=True, extension=extension)
         source = parent['request_id']
-        child = self._submission(pending, tools=True, messages=True)
+        child = self._submission(pending, tools=True, messages=True, extension=extension)
         child.update(previous_tool_attempt=source, previous_tool_revision=self.revision,
                      credential_snapshot=deepcopy(parent['credential_snapshot']))
         control = dict(request_id=str(uuid4()), previous_request_id=source, api_token_id=3,

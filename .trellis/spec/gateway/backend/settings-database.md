@@ -209,7 +209,11 @@ apps/web/src/components/Accounts.vue
 
 `accounts.tui_system_prompt_policy` 由 SQLite 第 16 版登记迁移及 PostgreSQL 初始化补齐。存储值为 `append`、`replace`、`user_reminder`，缺省追加。管理接口为 `client_system_prompt_policy`。账号切换回 V1 后保留已存的 V2 动作。凭据刷新和省略动作的全量账号更新保持原值。非默认动作写入前核对当前 V2 绑定的发送器能力。
 
-`gateway.account-system-prompt.18` 为 SQLite 账号追加默认关闭的覆盖项，PostgreSQL 初始化补同一列。管理端使用 `client_system_prompt_policy: "ignore"`。启用覆盖时继续保存 V1、V2 和反重力原提示词位置。V1 与 V2 切换沿用账号覆盖项。管理端选择其他动作时关闭覆盖，并写入当前内核对应的位置。省略该字段的普通配置保存与凭据更新保留覆盖值。
+`gateway.account-system-prompt.18` 为 SQLite 账号追加默认关闭的覆盖项，PostgreSQL 初始化补同一列。管理端使用 `client_system_prompt_policy: "ignore"`。启用覆盖时继续保存 V1、V2 和反重力原提示词位置。V1 与 V2 切换沿用账号覆盖项。管理端显式选择原有提示词位置时关闭覆盖，并写入当前内核对应的位置。省略该字段的普通配置保存与凭据更新保留覆盖值。
+
+`gateway.agy-client-extensions.29` 与 PostgreSQL 初始化为 `accounts` 添加 `agy_v2_preserve_client_context`、`agy_keep_model_identity`、`agy_keep_git_attribution`、`agy_keep_token_budget`。四列均为 `INTEGER NOT NULL DEFAULT 0`，限定 0 或 1。第一列只在网关内部使用。选择 [AGY 第四档](service-architecture.md#scenario-agy-账号级系统提示词位置) 时置 1，保留第 10、18 版选择供 V1 使用。切回原三档时清除此覆盖位。其他字段局部更新、切换内核与重复迁移均保留已存选项。
+
+为兼容旧版按列序写入的工具回执，另建 `agy_tool_client_extensions(batch_key TEXT PRIMARY KEY NOT NULL REFERENCES agy_tool_receipts(batch_key) ON DELETE CASCADE, options INTEGER NOT NULL DEFAULT 0 CHECK(options BETWEEN 0 AND 7))`。掩码最低三位依次为模型、署名、令牌。存在且值为 0 表示第四档全关，缺行沿用原回执。扩展选项随批次同事务登记，撤回或过期时随主记录清除。用 `agy_client_extensions_migration_sqlite`、`agy_client_extensions_migration_postgres` 和双库回执测试核对升级、重跑、旧式写入、抢占及级联清理。
 
 `gateway.tui-cli-version.19` 在账号行存储 `tui_cli_version`，双库缺省值均为 `2.1.293`，另可选 `2.1.321`。首轮使用账号配置，待工具回执的恢复使用原回执修订记录的版本。请求诊断中的实际内层版本来自该次发送的 CLI。
 
@@ -961,6 +965,7 @@ V2 的 `POST /v1/messages` 调用方协议头与 V1 `services/runtime/src/contro
 - AGY V2 `AttemptDiagnostic.context.agy_tui_timing` 按本次尝试记录可选的 `worker_acquired_ms`、`prompt_write_ms`、`tool_results_delivered_ms`、`public_output_ms`、`late_output_ms` 和 `recovery_attempts`。请求详情在处理链路展示这些时间点和私有响应头、首次有效输出。
 - `GET /admin/request-diagnostics/:request_id` 中的尝试可带 `context.agy_tui_diagnostic`。原生侧计时字段为 `prompt_written_ms`、`pty_output_after_write_ms`、`cli_input_ms`、`native_model_step_ms`、`native_output_ms`，均为可选非负整毫秒。另有可选的非负整数字节数 `pty_pending_input_bytes`、固定 Linux 进程状态 `cli_process_state`、`error_code` 和 `provider_http_status`。
 - AGY 根 `context.agy_session_source` 可为解析器选中的固定头名、`metadata.user_id` 或 `derived`。请求详情概览展示来源。发送前已核验拒绝并转分叉时，`context.input_rejection_reason` 只跟随原尝试，原尝试的 `native_model_calls=0`。
+- AGY 尝试的 `context.system_prompt_policy` 增加三个可选布尔值。`client_extensions_configured` 表示准入账号的选择。`client_extensions_present` 仅在第四档生效时记录网关是否组装了消息级提醒。`client_extension_checkpoint` 仅在受信回执确认登记时记为 `true`。实际系统段按该回执的 `source` 展示。摘要只保存受控元数据。
 - 列表支持 `outcome=completed`。列表与详情中的根请求及末次尝试可返回 `outcome: "completed"`。
 - 管理采集沿`GET /admin/request-diagnostics/:request_id/captures/:attempt_id`。受信内部读取为`GET /internal/v3/native-captures/:account_id/:attempt_id?platform=antigravity`；独立入站发布为`POST /internal/v3/agy-ingress/:account_id/:attempt_id`，正文精确包含`environment_generation:StrictInt`与`ingress:dict`。
 
@@ -997,6 +1002,7 @@ V2 的 `POST /v1/messages` 调用方协议头与 V1 `services/runtime/src/contro
 | 重复物理回执 / 工具晚补写 | 保留首次控制状态及时刻 / 原HTTP时间和结果保持 |
 | 重读原工具续轮 / SSE 尾帧失败 | 关联原根、零次额外尝试 / HTTP 状态保留并记录 `incomplete` |
 | 缺失context / 缺失用量 / 真实0 | 历史未记录 / 未观测及partial / 显示0 |
+| 旧内核缺少扩展登记回执或历史记录缺字段 | 保持未知。网关组装状态和内核登记状态分别展示 |
 | 非法筛选 / 非法代次或附加字段 | 管理查询400 / 内部DTO422或旧代次409 |
 | 匿名 / 错请求或账号 / 链接或越界 | 鉴权拒绝 / 归属拒绝 / 受控采集失败 |
 | info / 账号关闭 / 文件缺失或过期 | 摘要 / 已关闭 / missing或expired；读取不触发模型 |
@@ -1013,6 +1019,7 @@ V2 的 `POST /v1/messages` 调用方协议头与 V1 `services/runtime/src/contro
 - 边界：工具HTTP已成功，tool_turn_finalized表示工具完成；排空期间control_state保持未知，实际job_finalized=error后仅控制显示失败，原HTTP结果和耗时保持。
 - 示例：固定 1.5.20 旧记录带首输出、原生完成事件写回的 `submitted_model`、档案 `gemini_usage_metadata` 和同一作业的完成回执，可识别为「已完成」。只有 HTTP 200、部分文字或 token 数时，保留原分类。
 - 例：回填请求 A 产出下一轮工具调用，重复 HTTP B 在原截止内得到同一响应。查询 B 的 `context.replay_of_request_id` 可定位 A 的实际尝试。
+- 第四档的原生 Gemini 请求可同时记录 `source="cortex_native_default"` 和 `client_extensions_present=false`。用账号勾选状态推断内核已登记会误报。应单独核对 `client_extension_checkpoint`。
 - `{"history_seed_ms":0,"history_seed_reason":"auxiliary"}` 表示辅助轮导入耗时为零。用输入骤减反推压缩容易误判，应核对新增压缩步骤。
 - 错误用法：工具完成时写入物理completed，或把每帧累计token求和。正确处理：分离工具和job回执，源计数取最大值并保留未知。
 - 首输出等待到期时，根请求可为 503，尝试保留账号发送器的 200，实际作业终态为已取消。上游限流时，详情另列经原厂回执确认的 429。将私有 200 用作上游状态会抹掉这一区别。
@@ -1021,6 +1028,7 @@ V2 的 `POST /v1/messages` 调用方协议头与 V1 `services/runtime/src/contro
 ### 6. Tests Required
 
 - `verify_request_detail_design.py` 核对旧记录、零值与快照回退优先级。`tui_diagnostic_projects_shadow_fork_fields_and_filters_unknown` 核对字段白名单与作业归属。
+- `verify_agy_native_loopback.py --client-extensions` 与 `verify_request_detail_design.py` 分别核对三个状态的来源、缺省展示和系统段来源。
 - `tui_completion_requires_visible_output_and_matched_receipts` 核对正常输出与串线回执；双库存储合同核对旧记录、新记录、异常筛选和原始摘要。浏览器 `verify_request_detail_design.py` 核对列表颜色、结果筛选及详情停止原因。
 - `tui_diagnostic_survives_a_finished_http_attempt` 核对迟到补写仍保留原 503、拒绝错归属与剔除原始文本和非法采样。双库存储合同核对重复及错账号补写。浏览器核对迟到输出、零毫秒、零待取字节、清理前进程状态与独立上游状态。
 - Rust诊断/存储覆盖双库组合筛选、全量计数、历史未知、真实0、重复源用量、限定晚补写及并行凭据CAS。顺序测试覆盖工具完成后控制失败、取消先于回执、重复回执及HTTP起止保持。

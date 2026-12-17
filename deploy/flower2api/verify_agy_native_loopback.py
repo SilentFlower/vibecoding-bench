@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import shutil
 import signal
 import sqlite3
@@ -86,6 +87,7 @@ class Upstream(BaseHTTPRequestHandler):
     messages_search = False
     system_reminder = False
     native_v2_fixture = False
+    client_extensions = False
     history_timeout_release = None
     search_held = threading.Event()
     search_release = threading.Event()
@@ -306,6 +308,10 @@ class Upstream(BaseHTTPRequestHandler):
             if not cancel and not truncated and not capacity and not failed_tool:
                 frames.append({'candidates':[{'index':0,'content':{'role':'model','parts':[{'text':''}]},'finishReason':'STOP'}],
                     'usageMetadata':{'promptTokenCount':3,'candidatesTokenCount':4,'totalTokenCount':7,'cachedContentTokenCount':2,'thoughtsTokenCount':1}})
+                if (self.client_extensions and body.get('requestType') == 'custom_agent'
+                        and 'EXTENSION_TRIGGER_COMPACT' in tui_current_input(body['request'])):
+                    # 仅首轮上报高用量，促使原厂在下一轮创建真实检查点。
+                    frames[-1]['usageMetadata'].update(promptTokenCount=96000, totalTokenCount=96004)
             elif cancel:
                 frames*=200
             try:
@@ -336,6 +342,9 @@ class Upstream(BaseHTTPRequestHandler):
             value={'cloudaicompanionProject':'synthetic-project','currentTier':{'id':'standard-tier','name':'Standard'}}
         elif ':fetchAvailableModels' in self.path:
             value = {'models': {name: {'model': native, 'displayName': name} for name, native in self.model_mappings.items()}}
+            if self.client_extensions:
+                # 远程摘要需要模型目录给出非空的输入窗口和输出预算。
+                value['models'][MODEL].update(maxTokens=131072, maxOutputTokens=16384)
             if self.messages_search or self.native_v2_fixture:
                 value.update(defaultAgentModelId=MODEL, agentModelSorts=[{
                     'displayName':'Gemini','groups':[{'displayName':'Gemini','modelIds':[MODEL]}]}])
@@ -2219,9 +2228,24 @@ def verify_system_reminder(request, wait_idle, database, request_ids, rollback=N
         and f'<system-reminder>\n{converted[0]}\n</system-reminder>' in '\n'.join(
             part.get('text', '') for part in wire['contents'][0]['parts']),
         'Gemini 直连请求未应用账号的系统词提醒策略')
+    status, saved = request(account_path, {option: 'native_with_extensions'}, admin=True)
+    require(status == 200 and json.loads(saved)[option] == 'native_with_extensions', 'V2 扩展设置保存失败')
+    status, _ = request(f'/v1beta/models/{MODEL}:generateContent', {
+        'systemInstruction': {'parts': [{'text': sample[0]}]},
+        'contents': [{'role': 'user', 'parts': [{'text': 'Inspect the synthetic sample.'}]}],
+    })
+    wait_idle()
+    compared = Upstream.calls[-1]['body']['request']
+    context = model_attempt(request, request_ids[-1])['context']
+    policy = context['system_prompt_policy']
+    require(status == 200 and context['kernel'] == 'agy' and policy['client_extensions_configured']
+            and 'client_extensions_present' not in policy and policy['source'] == 'cortex_user_reminder'
+            and all(compared[key] == wire[key] for key in ('contents', 'systemInstruction')),
+            'V1 绑定期间第四档改变了原提示词策略')
     ignored = verify_ignored_system_prompt(request, wait_idle, request_ids, declarations[0])
     result = {'system_reminder': observed, 'gemini_direct': True, 'ignored': ignored, 'real_model_submissions': 0}
-    result['progress_prompt'] = verify_progress_prompt(request, wait_idle, request_ids)
+    result['progress_prompt'] = verify_progress_prompt(request, wait_idle, request_ids,
+        omitted=ignored['cases']['gemini_homoglyph_True']['policy']['source'] == 'cortex_custom_system')
     if rollback:
         rollback()
         result['rollback'] = verify_ignored_system_prompt(request, wait_idle, request_ids, declarations[0],
@@ -2229,9 +2253,9 @@ def verify_system_reminder(request, wait_idle, database, request_ids, rollback=N
     return result
 
 
-def verify_progress_prompt(request, wait_idle, request_ids):
+def verify_progress_prompt(request, wait_idle, request_ids, *, omitted):
     """核对独立提示的实际原生落点。@param request 网关入口。@param wait_idle 原生收口。
-    @param request_ids 公开请求根 ID。@return 各组合的有效回执。
+    @param request_ids 公开请求根 ID。@param omitted 当前内核省略空系统段。@return 各组合的有效回执。
     """
     account = '/admin/accounts/1'
     client_system = '原始系统词 Fixture-Progress-A19'
@@ -2265,12 +2289,13 @@ def verify_progress_prompt(request, wait_idle, request_ids):
             require(status == 200 and len(Upstream.calls) == count + 1, f'{label} 原生提交异常 {status} {raw[:180]!r}')
             wait_idle()
             wire = Upstream.calls[-1]['body']['request']
-            system = '\n'.join(part['text'] for part in wire['systemInstruction']['parts'])
+            system = '\n'.join(part['text'] for part in wire.get('systemInstruction', {}).get('parts', []))
             user = json.dumps(wire['contents'][0]['parts'], ensure_ascii=False)
             require(system.count(instruction) == (mode == 'system')
                 and user.count(instruction) == (mode == 'user_reminder'), f'{label} 提示落点异常')
             if policy == 'ignore':
-                require('<identity>' in system and client_system not in user and client_system not in system,
+                default = 'systemInstruction' not in wire if omitted else '<identity>' in system
+                require(default and client_system not in user and client_system not in system,
                     '独立进度提醒改变了原生默认系统段或泄漏客户端系统词')
             else:
                 require(client_system in (user if policy == 'user_reminder' else system),
@@ -2310,7 +2335,14 @@ def verify_ignored_system_prompt(request, wait_idle, request_ids, original_tools
         return dict(re.findall(r'^<([a-z0-9_]+)>\n(.*?)^</\1>$', text, re.MULTILINE | re.DOTALL))
 
     original = native_sections(default_instruction)
-    if not persisted:
+    reference_context = model_attempt(request, request_ids[-1])['context']
+    # 登记的 1.5.20 V1 在空自定义段时省略 systemInstruction，不能套用其他 CLI 的内置段列表。
+    native_v1 = (reference_context['kernel'] == 'agy' and reference_context['kernel_version'] == '1.5.20'
+                 and reference_context['agy_protocol_version'] == 1)
+    if native_v1:
+        source = 'cortex_custom_system'
+        require('systemInstruction' not in reference['request'], 'V1 缺省请求出现了额外系统段')
+    elif not persisted:
         require(list(original) == ['identity', 'artifacts', 'guidelines', 'communication_style',
                                    'slash_commands', 'messaging', 'user_information']
                 and original['identity'].startswith('You are Antigravity,'), '缺少原版 AGY CLI 默认提示词')
@@ -2330,6 +2362,8 @@ def verify_ignored_system_prompt(request, wait_idle, request_ids, original_tools
         sections = wire.get('systemInstruction', {}).get('parts', [])
         system = '\n'.join(part.get('text', '') for part in sections)
         actual = native_sections(wire.get('systemInstruction'))
+        if native_v1:
+            require('systemInstruction' not in wire, f'{label} V1 省略系统段的行为改变')
         require(list(actual) == list(original) and actual.get('identity') == original.get('identity')
             and upstream['userAgent'] == reference['userAgent'], f'{label} 的原生默认系统段或身份变化')
         report = model_attempt(request, request_ids[-1])['context']['system_prompt_policy']
@@ -2862,6 +2896,64 @@ def verify_auto_compact(request, wait_idle, request_ids):
                              'oversized_accepted': True, 'session_preserved': True, 'conflicts': 0}}
 
 
+def verify_client_extension_tools(request, wait_idle):
+    """工具适配夹具核对 V2 领取、配置变化和单次交付。@param request 网关入口。
+    @param wait_idle 等待原生收口。@return 工具交付次数和重复请求结果。
+    """
+    path, sid = '/v1/messages', str(uuid.uuid4())
+    account, option = '/admin/accounts/1', 'client_system_prompt_policy'
+    status, _ = request(account, {option: 'native_with_extensions', 'agy_auto_compact_override': '',
+                                  'agy_keep_model_identity': True, 'agy_keep_token_budget': False}, admin=True)
+    require(status == 200, '工具轮扩展策略保存失败')
+    body = {'model': MODEL, 'max_tokens': 1024, 'system': 'TOP_BEFORE_TOOL', 'messages': [
+        {'role': 'user', 'content': 'AGY_HISTORY_TOOL 读取合成记录'},
+        {'role': 'system', 'content': 'SessionStart: TOOL_SESSION_SKILL\n\n'
+          'You are powered by the model named Tool. The exact model ID is TOOL_MODEL.\n\n'
+          '<total_tokens>999 tokens left</total_tokens>'}],
+        'tools': [{'name': 'Read', 'input_schema': {'type': 'object', 'properties': {'file_path': {'type': 'string'}}}}]}
+    status, raw = request(path, body, session_id=sid)
+    require(status == 200, f'扩展工具首轮失败 {status} {raw[:160]!r}')
+    reply = json.loads(raw)
+    call, = [part for part in reply['content'] if part['type'] == 'tool_use']
+    require(call['name'] == 'Read' and call['input'] == {'file_path': '/fixture/agy-history.txt'},
+            '扩展改变了工具名或参数')
+    wire = tui_main_generations()[-1]['body']['request']
+    require('TOP_BEFORE_TOOL' not in json.dumps(wire) and tui_current_input(wire).count('TOOL_SESSION_SKILL') == 1,
+            '工具轮丢失会话扩展或保留了顶层指令')
+    require('TOOL_MODEL' in tui_current_input(wire) and '<total_tokens>' not in tui_current_input(wire),
+            '工具首轮的扩展条目选择错误')
+    # 原热进程仍在等待，改回原策略后由原始批次冻结的设置完成交付。
+    status, _ = request(account, {option: 'independent', 'agy_keep_model_identity': False,
+                                  'agy_keep_token_budget': True}, admin=True)
+    require(status == 200, '工具等待中切换策略失败')
+    body['system'] = 'TOP_DURING_TOOL'
+    body['messages'].extend([
+        {'role': 'assistant', 'content': reply['content']},
+        {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': call['id'], 'content': 'EXTENSION_RECEIPT'}]},
+        {'role': 'system', 'content': '<total_tokens>800 tokens left</total_tokens>\n\n'
+          'You are powered by the model named Tool. The exact model ID is TOOL_FROZEN.\n\n'
+          'UserPromptSubmit hook additional context: TOOL_DYNAMIC_HOOK'}])
+    before = len(tui_main_generations())
+    status, raw = request(path, body, session_id=sid)
+    require(status == 200 and json.loads(raw)['stop_reason'] == 'end_turn', f'扩展工具回填失败 {status} {raw[:160]!r}')
+    wait_idle()
+    body['system'] = 'TOP_RETRY_TOOL'
+    body['messages'][-1]['content'] = body['messages'][-1]['content'].replace('800 tokens left', '700 tokens left')
+    status, retry = request(path, body, session_id=sid)
+    require(status == 200 and json.loads(retry)['content'] == json.loads(raw)['content'],
+            f'工具回执重读失败 {status} {retry[:160]!r}')
+    wait_idle()
+    deliveries = Path('/state/history-tool-deliveries.jsonl').read_text().splitlines()
+    require(sum(json.loads(line) == [call['id']] for line in deliveries) == 1
+            and len(tui_main_generations()) == before, '扩展工具结果重复交付或开启了另一轮模型生成')
+    followups = [json.loads(line) for line in Path('/state/history-tool-followups.jsonl').read_text().splitlines()]
+    note, = [item['text'] for item in followups if item['id'] == call['id']]
+    require(note.count('TOOL_DYNAMIC_HOOK') == 1 and 'TOOL_SESSION_SKILL' not in note and 'TOP_' not in note,
+            '工具回填的随轮 Hook 位置错误')
+    require('TOOL_FROZEN' in note and '<total_tokens>' not in note, '工具回填未沿用原批次的条目选择')
+    return {'extension_tools': {'delivered': 1, 'replayed': True, 'hook_count': 1, 'options_frozen': True}}
+
+
 def verify_terminal_text(request, wait_idle):
     """核对正文按原厂粘贴规则整理后逐字投递：压缩输出的颜色码、制表符、单独回车、首尾空白和零宽字符不再拒绝或卡住，
     原始历史续轮沿同一热进程核对通过，整理后为空的问题仍拒绝。
@@ -2932,6 +3024,230 @@ def verify_terminal_text(request, wait_idle):
 def tui_main_generations():
     """取原版主对话实收请求。@return 原生主调用列表。"""
     return [call for call in Upstream.calls if tui_current_input(call['body']['request'])]
+
+
+def verify_extension_checkpoint(request, wait_idle):
+    """先导入客户端压缩过的历史，再触发 AGY 原厂远程压缩。@param request 网关入口。
+    @param wait_idle 等待本次原厂作业收口。@return 每轮恢复次数及实际压缩位置。
+    """
+    status, _ = request('/admin/accounts/1', {'agy_auto_compact_override': '50000'}, admin=True)
+    require(status == 200, '扩展压缩阈值保存失败')
+    root = Path('/native/agy-tui-sessions')
+    old = set(root.glob('*/*/session.json'))
+    sid = str(uuid.uuid4())
+    summary = ('This session is being continued from a previous conversation that ran out of context. '
+               'The summary below covers the earlier portion of the conversation.\n\nSummary:\n合成客户端摘要')
+    messages = [{'role': 'user', 'content': summary}, {'role': 'system', 'content': []},
+                {'role': 'assistant', 'content': '上一轮'}]
+    body = {'model': MODEL, 'max_tokens': 1024, 'system': 'OMIT_COMPACT_TOP', 'messages': messages}
+    counts = []
+    positions = []
+    for turn in range(4):
+        # 原厂保留最近上下文。使用长历史确保待压缩部分足够，同时只在第一轮模拟高用量。
+        question = ('EXTENSION_TRIGGER_COMPACT ' + '样本词组 ' * 4500) if turn == 0 else f'第 {turn} 次追问'
+        messages.append({'role': 'user', 'content': question})
+        if turn == 0:
+            messages.append({'role': 'system', 'content':
+                'SessionStart hook additional context: EXTENSION_START\n```xml\n<total_tokens>42</total_tokens>\n```\n\n'
+                '# Environment\n\n'
+                'You are powered by the model named Test. The exact model ID is OMIT_COMPACT_MODEL.\n\n'
+                'The following skills are available for use with the Skill tool:\n\n- stable-name: EXTENSION_SKILL\n\n'
+                '<total_tokens>123 tokens left</total_tokens>\n\nUserPromptSubmit hook additional context: FIRST_HOOK'})
+        messages.append({'role': 'system', 'content': f'UserPromptSubmit hook additional context: STEP_HOOK_{turn}'})
+        before = len(Upstream.calls)
+        status, reply = request('/v1/messages', body, session_id=sid)
+        require(status == 200, f'压缩第 {turn} 轮失败 {status}')
+        wait_idle()
+        messages.append({'role': 'assistant', 'content': json.loads(reply)['content']})
+        wire, = [c['body']['request'] for c in Upstream.calls[before:] if c['body'].get('requestType') == 'custom_agent']
+        checkpoint, = set(root.glob('*/*/session.json')) - old
+        state = json.loads(checkpoint.read_bytes())
+        positions.append(state.get('checkpoint_step'))
+        full = json.dumps(wire)
+        current = tui_current_input(wire)
+        counts.append(current.count('EXTENSION_SKILL'))
+        require(all(tag not in full for tag in ('OMIT_COMPACT_TOP', 'OMIT_COMPACT_MODEL', '<total_tokens>123')),
+                '压缩时已关闭的条目被恢复')
+        require(current.count('<total_tokens>42</total_tokens>') == counts[-1], '压缩改变了 Hook 中的示例')
+        require(current.count('EXTENSION_START') == counts[-1] and full.count('EXTENSION_SKILL') <= 1,
+                '会话扩展丢失或重复')
+        require(current.count('FIRST_HOOK') == int(turn == 0), '压缩恢复了首轮的临时 Hook')
+        if turn >= 2:
+            require(current.count('STEP_HOOK_') == 1 and f'STEP_HOOK_{turn}' in current, '恢复时混入旧 Hook')
+    require(positions[0] is None and positions[1] is not None and positions[1:] == [positions[1]] * 3,
+            f'原厂检查点未形成预期的一次压缩 {positions}')
+    require(counts == [1, 0, 1, 0], f'压缩越过后应只恢复一次会话扩展 {counts}')
+    return {'checkpoint': positions[1], 'current_skill_counts': counts}
+
+
+def verify_client_extensions(request, wait_idle, request_ids):
+    """用真实 V2 入口和合成 TLS 接收端核对四档指令及跨轮上下文。
+    @param request 网关入口。@param wait_idle 等待原生收口。@param request_ids 公开请求编号。
+    @return 仅包含策略、计数及内核身份的验证摘要。
+    """
+    path, option = '/v1/messages', 'client_system_prompt_policy'
+    action = 'native_with_extensions'
+    mixed = ('SessionStart hook additional context: START_ONE\n# Environment\n'
+             'The following skills are available:\n- exact-Skill: DESC_ONE\n'
+             'UserPromptSubmit hook additional context: HOOK_ONE')
+    tools = [{'name': 'Skill', 'description': 'USE_SKILL_TOOL',
+              'input_schema': {'type': 'object', 'properties': {'skill': {'type': 'string'}}}}]
+    messages = [
+        {'role': 'user', 'content': [{'type': 'text', 'text': '<system-reminder>CLAUDE.md PROJECT_ONE</system-reminder>'},
+                                     {'type': 'text', 'text': 'QUESTION_ONE'}]},
+        {'role': 'system', 'content': [{'type': 'text', 'text': mixed}]},
+    ]
+    body = {'model': MODEL, 'max_tokens': 1024, 'messages': messages, 'tools': tools,
+            'system': [{'type': 'text', 'text': 'TOP_CUSTOM'}, {'type': 'text', 'text': 'TOP_APPEND'}]}
+    results = []
+
+    def dispatch(route, payload, session, label):
+        """提交一次并读取实际发送证据。@param route 接口。@param payload 请求。@param session 会话。
+        @param label 用例名。@return 回包、原生正文及策略回执。
+        """
+        before = len(tui_main_generations())
+        status, raw = request(route, payload, session_id=session)
+        require(status == 200, f'{label} 请求失败 {status} {raw[:200]!r}')
+        wait_idle()
+        calls = tui_main_generations()[before:]
+        require(len(calls) == 1, f'{label} 主模型提交次数异常 {len(calls)}')
+        if payload.get('stream'):
+            require(any(frame['type'] == 'message_stop' for frame in sse_frames(raw)), f'{label} 缺少流终态')
+        if ':streamGenerateContent' in route:
+            require(any('candidates' in frame for frame in sse_frames(raw)), f'{label} 缺少 Gemini 流响应')
+        # V2 通过原厂终端投递，按已落库的处理回执取证。主模型调用次数来自 TLS 接收端。
+        until = time.monotonic() + 10
+        while True:
+            status, detail = request('/admin/request-diagnostics/' + request_ids[-1], admin=True)
+            attempts = json.loads(detail).get('attempts', []) if status == 200 else []
+            if len(attempts) == 1:
+                context = attempts[0]['context']
+                if (context.get('system_prompt_policy') or {}).get('source'):
+                    break
+            require(time.monotonic() < until, f'{label} 缺少 V2 策略回执')
+            time.sleep(.1)
+        require(context.get('kernel') == 'agy_tui'
+                and context.get('agy_adapter_revision') == os.environ['AGY_TEST_PRIMARY_KERNEL'],
+                f'{label} 内核绑定错误')
+        policy = context['system_prompt_policy']
+        require('TOP_CUSTOM' not in json.dumps(policy) and 'START_ONE' not in json.dumps(policy),
+                f'{label} 策略摘要含有正文')
+        results.append({'case': label, 'source': policy.get('source'),
+                        'present': policy.get('client_extensions_present'),
+                        'checkpoint': policy.get('client_extension_checkpoint')})
+        return raw, calls[0]['body']['request'], policy
+
+    def native_sections(text):
+        """对照原厂稳定系统段，排除会随工作区和时间变化的用户信息。@param text 系统段。@return 稳定段。"""
+        sections = dict(re.findall(r'^<([a-z0-9_]+)>\n(.*?)^</\1>$', text, re.MULTILINE | re.DOTALL))
+        sections.pop('user_information', None)
+        require('guidelines' in sections and 'messaging' in sections and '<System Prompt>' not in text,
+                '缺少 V2 原厂默认系统段')
+        return re.sub(r'<user_information>.*?</user_information>', '', text, flags=re.DOTALL)
+
+    reference, declarations = None, None
+    for mode, source in [('independent', 'cortex_custom_system'), ('user_reminder', 'cortex_user_reminder'),
+                         ('ignore', 'cortex_native_default'), (action, 'cortex_native_default')]:
+        status, saved = request('/admin/accounts/1', {option: mode, 'agy_system_prompt_homoglyph_enabled': False}, admin=True)
+        require(status == 200 and json.loads(saved)[option] == mode, '客户端系统词设置保存失败')
+        session = str(uuid.uuid4())
+        reply, wire, report = dispatch(path, body, session, mode)
+        system = '\n'.join(part.get('text', '') for part in wire['systemInstruction']['parts'])
+        user = tui_current_input(wire)
+        if declarations is None:
+            declarations = wire['tools']
+        require(wire['tools'] == declarations, f'{mode} 改变原生工具目录')
+        require(report.get('source') == source and report['client_extensions_configured'] == (mode == action),
+                f'{mode} 设置与内核回执不符')
+        require(user.count('PROJECT_ONE') == user.count('QUESTION_ONE') == 1, f'{mode} 用户块改变')
+        for marker in ('TOP_CUSTOM', 'TOP_APPEND', 'exact-Skill', 'DESC_ONE', 'START_ONE', 'HOOK_ONE'):
+            expected_user = mode == 'user_reminder' or mode == action and not marker.startswith('TOP_')
+            require(system.count(marker) == int(mode == 'independent') and user.count(marker) == int(expected_user),
+                    f'{mode} 的 {marker} 位置错误')
+        if mode == 'ignore':
+            reference = native_sections(system)
+        if mode == action:
+            require(reference == native_sections(system) and report['client_extensions_present'] is True
+                    and report.get('client_extension_checkpoint') is True,
+                    '保留扩展时的 AGY 原生系统段或提醒回执异常')
+            require(all(line in user for line in mixed.splitlines()) and 'TOP_' not in json.dumps(wire),
+                    '首轮混合块丢失或残留顶层指令')
+            follow = {**body, 'stream': True, 'system': 'TOP_REPLACED', 'messages': [
+                *messages, {'role': 'assistant', 'content': json.loads(reply)['content']},
+                {'role': 'user', 'content': '/exact-Skill BODY_TWO'},
+                {'role': 'system', 'content': 'UserPromptSubmit hook additional context: HOOK_TWO'}]}
+            _, second, report = dispatch(path, follow, session, 'stream')
+            tail = tui_current_input(second)
+            require(tail.count('BODY_TWO') == tail.count('HOOK_TWO') == 1 and 'HOOK_ONE' not in tail
+                    and 'TOP_' not in json.dumps(second), '流式追问的 Hook 归属异常')
+            require(json.dumps(second['contents']).count('DESC_ONE') == 1, '热续轮技能列表遗漏或重复')
+            count = len(tui_main_generations())
+            status, retry = request(path, {**follow, 'system': 'TOP_RETRY'}, session_id=session)
+            require(status == 200 and any(frame['type'] == 'message_stop' for frame in sse_frames(retry))
+                    and len(tui_main_generations()) == count, '已省略的顶层变更导致流式追问重复提交')
+            _, restored, _ = dispatch(path, {**follow, 'stream': False}, str(uuid.uuid4()), 'history_import')
+            history = json.dumps(restored['contents'])
+            require('TOP_' not in json.dumps(restored) and history.count('DESC_ONE') == 1
+                    and history.count('HOOK_ONE') == history.count('HOOK_TWO') == 1,
+                    '完整历史导入重复或遗漏扩展')
+    status, _ = request('/admin/accounts/1', {'agy_system_prompt_homoglyph_enabled': True}, admin=True)
+    require(status == 200, '开启同形体转换失败')
+    _, wire, report = dispatch(path, {**body, 'system': ''}, str(uuid.uuid4()), 'empty_system')
+    require(all(line in tui_current_input(wire) for line in mixed.splitlines())
+            and report['enabled'] and report['replaced_codepoints'] == 0,
+            '同形体转换改变扩展标识')
+    # 复刻客户端混合文本与独立署名块。按客户端实际分组检查所有开关组合，包含旧账号的默认值。
+    identity = ('You are powered by the model named Sonnet 5.5. The exact model ID is claude-sonnet-5-5. '
+                'Assistant knowledge cutoff is June 2026.')
+    budget = '<total_tokens>15000000 tokens left</total_tokens>'
+    git = ("<system-reminder>\nAttribution for git commits and pull requests you create from here on "
+           "(this replaces Claude Code's own earlier attribution guidance):\n"
+           "- End git commit messages with:\nCo-Authored-By: AUTO_AUTHOR\n"
+           "- End pull request descriptions with:\nAUTO_PR_NOTE\n</system-reminder>\n")
+    generated = copy.deepcopy(body)
+    generated['messages'][0]['content'].insert(1, {'type': 'text', 'text': git})
+    generated['messages'][1]['content'][0]['text'] = mixed.replace(
+        '# Environment\n', f'# Environment\n\n{identity}\n\n').replace(
+        'UserPromptSubmit', f'\n{budget}\n\nUserPromptSubmit')
+    fields = ['agy_keep_model_identity', 'agy_keep_git_attribution', 'agy_keep_token_budget']
+    for mask in range(8):
+        choices = {name: bool(mask & (1 << i)) for i, name in enumerate(fields)}
+        if mask:
+            status, raw = request('/admin/accounts/1', choices, admin=True)
+            require(status == 200 and all(json.loads(raw)[k] == value for k, value in choices.items()),
+                    f'第 {mask} 组条目回读不符')
+        _, wire, report = dispatch(path, generated, str(uuid.uuid4()), f'items_{mask}')
+        user = tui_current_input(wire)
+        require(report.get('client_extension_checkpoint') is True and 'TOP_' not in json.dumps(wire)
+                and all(user.count(mark) == 1 for mark in ('exact-Skill', 'PROJECT_ONE', 'HOOK_ONE', 'START_ONE')),
+                f'第 {mask} 组波及其他扩展')
+        for mark, bit in [(identity, 1), ('AUTO_AUTHOR', 2), ('AUTO_PR_NOTE', 2), (budget, 4)]:
+            require(user.count(mark) == int(bool(mask & bit)), f'第 {mask} 组的第 {bit} 项不符')
+    status, _ = request('/admin/accounts/1', dict.fromkeys(fields, False), admin=True)
+    require(status == 200, '恢复三个条目的默认值失败')
+    # 摘要后单独的自动提醒被关闭，后面的稳定清单仍属于原用户轮。
+    summary = ('This session is being continued from a previous conversation that ran out of context. '
+               'The summary below covers the earlier portion of the conversation.\n\nSummary:\n合成摘要')
+    restored = {**body, 'messages':[
+        {'role':'user','content':summary}, {'role':'assistant','content':'上轮结束'},
+        {'role':'user','content':f'<system-reminder>{budget}</system-reminder>'},
+        {'role':'system','content':'SessionStart hook additional context: ANCHOR_SKILL'},
+        {'role':'assistant','content':'已准备'}, {'role':'user','content':'ANCHOR_QUESTION'}]}
+    _, wire, policy = dispatch(path, restored, str(uuid.uuid4()), 'compact_reminder_only')
+    sent = json.dumps(wire['contents'])
+    require(policy.get('client_extension_checkpoint') is True and sent.count('ANCHOR_SKILL') == 1
+            and 'ANCHOR_QUESTION' in tui_current_input(wire) and budget not in sent,
+            '压缩后自动提醒改变了扩展位置或当前问题')
+    gemini = {'systemInstruction': {'parts': [{'text': 'TOP_GEMINI'}]},
+              'contents': [{'role': 'user', 'parts': [{'text': 'NATIVE_USER'}, {'text': git}, {'text': budget}]}]}
+    for endpoint in ['generateContent', 'streamGenerateContent?alt=sse']:
+        _, wire, report = dispatch(f'/v1beta/models/{MODEL}:{endpoint}', gemini, str(uuid.uuid4()), endpoint)
+        require('TOP_GEMINI' not in json.dumps(wire) and 'NATIVE_USER' in tui_current_input(wire)
+                and 'AUTO_AUTHOR' in tui_current_input(wire) and budget in tui_current_input(wire)
+                and report['source'] == 'cortex_native_default' and report['client_extensions_present'] is False
+                and 'client_extension_checkpoint' not in report, '原生 Gemini 的系统段或用户内容异常')
+    return {'client_extensions': results, 'kernel_revision': os.environ['AGY_TEST_PRIMARY_KERNEL'],
+            'extension_checkpoint': verify_extension_checkpoint(request, wait_idle)}
 
 
 def verify_tui_invalid_plan(request, wait_idle):
@@ -3624,7 +3940,7 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
            *, shared_models=False, live_capacity=False, messages_search=False, continuation_modes=False,
            tool_receipts=False, system_reminder=False, reliability=False, candidate_runtime=False,
            system_reminder_rollback_source=None, text_timeout_recovery=False, tool_history_timeout_recovery=False,
-           tui_search=False, auto_compact=False, terminal_text=False, executor_errors=False):
+           tui_search=False, auto_compact=False, terminal_text=False, client_extensions=False, executor_errors=False):
     """执行真实公共业务。@param homoglyph 检验系统策略。@param capture_off 验证关闭采集。@param png 核对图片与工具历史。@param installed_adapter 使用镜像内适配器。@param kernel_selection 验证内核切换。@param tool_deadlines 验证跨首轮期限的工具链。@param parallel_tools 验证同名工具。
     @param candidate_runtime 使用候选镜像内置发送器及同批控制网关。
     @param system_reminder_rollback_source 隔离挂载的旧 AGY Python 模块。
@@ -3637,8 +3953,9 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
     Upstream.messages_search=messages_search or tui_search
     Upstream.system_reminder=system_reminder
     native_v2_fixture = (text_timeout_recovery or tool_history_timeout_recovery or tui_search or auto_compact or terminal_text
-                         or executor_errors)
+                         or client_extensions or executor_errors)
     Upstream.native_v2_fixture = native_v2_fixture
+    Upstream.client_extensions = client_extensions
     if messages_search:
         Upstream.model_mappings = {**Upstream.model_mappings, MESSAGES_LOW_MODEL: SHARED_MODELS['gemini-3.8-flash-low']}
     if shared_models:
@@ -3838,6 +4155,11 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
             result=verify_tui_search(request, wait_idle)
             database.close()
             return result
+        if client_extensions:
+            Binding.auto_compact_protocol = True
+            result = verify_client_extensions(request, wait_idle, request_ids)
+            database.close()
+            return result
         if terminal_text:
             result = verify_terminal_text(request, wait_idle)
             result.update(verify_tui_invalid_plan(request, wait_idle))
@@ -3847,6 +4169,7 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
         if auto_compact:
             Binding.auto_compact_protocol = True
             result = verify_auto_compact(request, wait_idle, request_ids)
+            result.update(verify_client_extension_tools(request, wait_idle))
             database.close()
             return result
         if messages_search:
@@ -4086,7 +4409,7 @@ def prepare_probe_kernels(root, folder, args, volumes, client, installed_adapter
     with tarfile.open(archive, 'r:gz') as packed:
         packed.extractall(registration, filter='data')
     v2 = (args.text_timeout_recovery or args.tool_history_timeout_recovery or args.tui_search or args.auto_compact
-          or args.terminal_text or args.executor_errors)
+          or args.terminal_text or args.client_extensions or args.executor_errors)
     candidate = registration / REGISTRATION_KERNELS[int(v2)]
     fixtures = folder / 'fixtures'
     fixtures.mkdir()
@@ -4190,6 +4513,7 @@ def main():
     recovery.add_argument('--tui-search', action='store_true')
     recovery.add_argument('--auto-compact', action='store_true')
     recovery.add_argument('--terminal-text', action='store_true')
+    recovery.add_argument('--client-extensions', action='store_true')
     recovery.add_argument('--executor-errors', action='store_true')
     parser.add_argument('--claude-code', type=Path)
     args=parser.parse_args()
@@ -4206,7 +4530,8 @@ def main():
             system_reminder_rollback_source=args.system_reminder_rollback_source,
             text_timeout_recovery=args.text_timeout_recovery,
             tool_history_timeout_recovery=args.tool_history_timeout_recovery,tui_search=args.tui_search,
-            auto_compact=args.auto_compact, terminal_text=args.terminal_text, executor_errors=args.executor_errors)
+            auto_compact=args.auto_compact, terminal_text=args.terminal_text, client_extensions=args.client_extensions,
+            executor_errors=args.executor_errors)
         print(json.dumps(result, ensure_ascii=False))
         return
     require(bool(args.image),'需要明确的固定原版测试镜像')
@@ -4284,6 +4609,7 @@ def main():
                 ('--text-timeout-recovery', args.text_timeout_recovery),
                 ('--tool-history-timeout-recovery', args.tool_history_timeout_recovery),('--tui-search',args.tui_search),
                 ('--auto-compact', args.auto_compact),('--terminal-text', args.terminal_text),
+                ('--client-extensions', args.client_extensions),
                 ('--executor-errors', args.executor_errors)):
             if enabled:probe.append(flag)
         account_image = candidate_images['account'] if candidate_images else args.image
@@ -4308,6 +4634,7 @@ def main():
         if args.tui_search:evidence=root/'.trellis/.runtime/agy-tui-search-private'
         if args.auto_compact:evidence=root/'.trellis/.runtime/agy-auto-compact-private'
         if args.terminal_text:evidence=root/'.trellis/.runtime/agy-terminal-text-private'
+        if args.client_extensions:evidence=root/'.trellis/.runtime/agy-client-extensions-private'
         if args.executor_errors:evidence=root/'.trellis/.runtime/agy-executor-errors-private'
         if candidate_images:
             evidence = evidence.with_name(evidence.name + '-candidate')

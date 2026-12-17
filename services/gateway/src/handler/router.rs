@@ -31,10 +31,10 @@ use crate::error::AppError;
 use crate::middleware::auth::{admin_auth, extract_key};
 use crate::model::account::{
     AGY_AUTO_COMPACT_INVALID, Account, AccountAuthType, AccountPromptPlacement, AccountStatus,
-    AgyProgressPrompt, CanonicalEnvData, CanonicalProcessData, CanonicalPromptEnvData,
-    CliProcessImport, DEFAULT_UPSTREAM_SESSION_POOL_SIZE, DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY,
-    DEFAULT_UPSTREAM_SESSION_TTL_MINUTES, OAuthCredentialImport, TuiCliVersion,
-    TuiSystemPromptPolicy, normalize_agy_auto_compact,
+    AgyClientExtensions, AgyProgressPrompt, CanonicalEnvData, CanonicalProcessData,
+    CanonicalPromptEnvData, CliProcessImport, DEFAULT_UPSTREAM_SESSION_POOL_SIZE,
+    DEFAULT_UPSTREAM_SESSION_REFRESH_POLICY, DEFAULT_UPSTREAM_SESSION_TTL_MINUTES,
+    OAuthCredentialImport, TuiCliVersion, TuiSystemPromptPolicy, normalize_agy_auto_compact,
 };
 use crate::model::api_token::{self, ApiToken};
 use crate::model::credential_ownership::CredentialOwnershipInput;
@@ -682,22 +682,31 @@ enum ClientSystemPromptPolicy {
     Replace,
     Independent,
     UserReminder,
+    NativeWithExtensions,
     Ignore,
 }
 
 fn account_api_value(account: &Account) -> Value {
     let mut value = json!(account);
+    if let Some(row) = value.as_object_mut() {
+        row.remove("agy_v2_preserve_client_context");
+    }
     if !account.is_antigravity()
         && let Some(row) = value.as_object_mut()
     {
         row.remove("agy_subagent_prompt");
+        row.remove("agy_keep_model_identity");
+        row.remove("agy_keep_git_attribution");
+        row.remove("agy_keep_token_budget");
     }
     if account.is_antigravity() {
         if let Some(row) = value.as_object_mut() {
             row.remove("tui_cli_version");
             row.remove("claude_subagent_prompt");
         }
-        let policy = if account.ignore_client_system_prompt {
+        let policy = if account.agy_v2_preserve_client_context {
+            ClientSystemPromptPolicy::NativeWithExtensions
+        } else if account.ignore_client_system_prompt {
             ClientSystemPromptPolicy::Ignore
         } else if account.agy_system_prompt_as_user_reminder {
             ClientSystemPromptPolicy::UserReminder
@@ -725,6 +734,10 @@ struct CreateAccountRequest {
     platform: Option<String>,
     agy_system_prompt_homoglyph_enabled: Option<bool>,
     agy_system_prompt_as_user_reminder: Option<bool>,
+    agy_v2_preserve_client_context: Option<Value>,
+    agy_keep_model_identity: Option<bool>,
+    agy_keep_git_attribution: Option<bool>,
+    agy_keep_token_budget: Option<bool>,
     agy_progress_prompt: Option<AgyProgressPrompt>,
     agy_subagent_prompt: Option<AccountPromptPlacement>,
     agy_auto_compact_override: Option<String>,
@@ -1434,12 +1447,29 @@ async fn create_account(
         }
     };
     let policy = req.client_system_prompt_policy;
+    if req.agy_v2_preserve_client_context.is_some() {
+        return Err(AppError::BadRequest(
+            "请使用公开的客户端系统提示词动作".into(),
+        ));
+    }
+    if platform != "antigravity"
+        && (req.agy_keep_model_identity.is_some()
+            || req.agy_keep_git_attribution.is_some()
+            || req.agy_keep_token_budget.is_some())
+    {
+        return Err(AppError::BadRequest(
+            "客户端扩展条目仅适用于 AGY 账号".into(),
+        ));
+    }
     let agy_user_reminder = match (platform, backend.as_str(), policy) {
         ("antigravity", _, Some(ClientSystemPromptPolicy::UserReminder)) => true,
         ("antigravity", _, Some(ClientSystemPromptPolicy::Independent)) => false,
-        ("antigravity", _, None | Some(ClientSystemPromptPolicy::Ignore)) => {
-            req.agy_system_prompt_as_user_reminder.unwrap_or_default()
-        }
+        (
+            "antigravity",
+            _,
+            None
+            | Some(ClientSystemPromptPolicy::Ignore | ClientSystemPromptPolicy::NativeWithExtensions),
+        ) => req.agy_system_prompt_as_user_reminder.unwrap_or_default(),
         (
             "claude_code",
             "native293",
@@ -1477,6 +1507,15 @@ async fn create_account(
             .agy_system_prompt_homoglyph_enabled
             .unwrap_or(false),
         agy_system_prompt_as_user_reminder: agy_user_reminder,
+        agy_v2_preserve_client_context: matches!(
+            policy,
+            Some(ClientSystemPromptPolicy::NativeWithExtensions)
+        ),
+        agy_client_extensions: AgyClientExtensions {
+            model_identity: req.agy_keep_model_identity.unwrap_or_default(),
+            git_attribution: req.agy_keep_git_attribution.unwrap_or_default(),
+            token_budget: req.agy_keep_token_budget.unwrap_or_default(),
+        },
         agy_progress_prompt: req.agy_progress_prompt.unwrap_or_default(),
         agy_subagent_prompt: req.agy_subagent_prompt.unwrap_or_default(),
         agy_auto_compact_override,
@@ -1770,6 +1809,7 @@ async fn update_account(
     }
     if updates.get("ignore_client_system_prompt").is_some()
         || updates.get("native_system_prompt_as_user_reminder").is_some()
+        || updates.get("agy_v2_preserve_client_context").is_some()
     {
         return Err(AppError::BadRequest(
             "请使用公开的客户端系统提示词动作".into(),
@@ -1787,26 +1827,31 @@ async fn update_account(
         {
             let policy: ClientSystemPromptPolicy = serde_json::from_value(value)
                 .map_err(|_| AppError::BadRequest("当前账号的客户端系统提示词动作无效".into()))?;
-            let ignore = match policy {
+            let extensions = matches!(policy, ClientSystemPromptPolicy::NativeWithExtensions);
+            fields.insert("agy_v2_preserve_client_context".into(), json!(extensions));
+            match policy {
+                ClientSystemPromptPolicy::NativeWithExtensions => {
+                    // 只写 V2 覆盖位，切换到 V1 时保留此前保存的两个开关。
+                    fields.remove("agy_system_prompt_as_user_reminder");
+                }
                 ClientSystemPromptPolicy::Ignore => {
                     // 启用覆盖时留下此前保存的位置，避免从旧字段意外重写。
                     fields.remove("agy_system_prompt_as_user_reminder");
-                    true
+                    fields.insert("ignore_client_system_prompt".into(), json!(true));
                 }
                 ClientSystemPromptPolicy::Independent | ClientSystemPromptPolicy::UserReminder => {
                     fields.insert(
                         "agy_system_prompt_as_user_reminder".into(),
                         json!(matches!(policy, ClientSystemPromptPolicy::UserReminder)),
                     );
-                    false
+                    fields.insert("ignore_client_system_prompt".into(), json!(false));
                 }
                 _ => {
                     return Err(AppError::BadRequest(
                         "当前账号的客户端系统提示词动作无效".into(),
                     ));
                 }
-            };
-            fields.insert("ignore_client_system_prompt".into(), json!(ignore));
+            }
         }
         let proxy_changed = updates
             .get("proxy_url")
@@ -1828,6 +1873,18 @@ async fn update_account(
         return Ok(Json(account_api_value(&saved)));
     }
 
+    if [
+        "agy_keep_model_identity",
+        "agy_keep_git_attribution",
+        "agy_keep_token_budget",
+    ]
+    .iter()
+    .any(|field| updates.get(*field).is_some())
+    {
+        return Err(AppError::BadRequest(
+            "客户端扩展条目仅适用于 AGY 账号".into(),
+        ));
+    }
     let prompt_fields: &[&str] = if let Some(value) = updates.get("client_system_prompt_policy") {
         let policy = value
             .as_str()
@@ -4703,6 +4760,66 @@ mod tests {
                 "independent"
             };
             assert_eq!(detail["client_system_prompt_policy"], expected);
+            assert!(detail.get("agy_v2_preserve_client_context").is_none());
+            let path = format!("/admin/accounts/{id}");
+            for ignore in [false, true] {
+                sqlx::query("UPDATE accounts SET ignore_client_system_prompt=$1 WHERE id=$2")
+                    .bind(i32::from(ignore))
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                let (status, saved) = account_admin_json(
+                    &app,
+                    Method::PUT,
+                    &path,
+                    json!({"client_system_prompt_policy":"native_with_extensions",
+                        "agy_system_prompt_as_user_reminder":!legacy}),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(
+                    saved["client_system_prompt_policy"],
+                    "native_with_extensions"
+                );
+                assert!(saved.get("agy_v2_preserve_client_context").is_none());
+                let original = service.get_account(id).await.unwrap();
+                assert!(original.agy_v2_preserve_client_context);
+                assert_eq!(original.agy_system_prompt_as_user_reminder, legacy);
+                assert_eq!(original.ignore_client_system_prompt, ignore);
+                let (status, _) = account_admin_json(
+                    &app,
+                    Method::PUT,
+                    &path,
+                    json!({"agy_v2_preserve_client_context":false}),
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                let (status, _) =
+                    account_admin_json(&app, Method::PUT, &path, json!({"priority":31})).await;
+                assert_eq!(status, StatusCode::OK);
+                let (_, detail) = account_admin_json(&app, Method::GET, &path, Value::Null).await;
+                assert_eq!(
+                    detail["client_system_prompt_policy"],
+                    "native_with_extensions"
+                );
+                let (status, saved) = account_admin_json(
+                    &app,
+                    Method::PUT,
+                    &path,
+                    json!({"client_system_prompt_policy":expected}),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(saved["client_system_prompt_policy"], expected);
+                assert!(
+                    !service
+                        .get_account(id)
+                        .await
+                        .unwrap()
+                        .agy_v2_preserve_client_context
+                );
+            }
             ids.push(id);
         }
 
@@ -4759,11 +4876,13 @@ mod tests {
             };
             assert_eq!(view["client_system_prompt_policy"], expected);
         }
-        let (status, _) = account_admin_json(
-            &app, Method::POST, "/admin/accounts",
-            json!({"email":"cc-policy@example.invalid","setup_token":"synthetic","client_system_prompt_policy":"independent"}),
-        ).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        for action in ["independent", "native_with_extensions"] {
+            let (status, _) = account_admin_json(
+                &app, Method::POST, "/admin/accounts",
+                json!({"email":"cc-policy@example.invalid","setup_token":"synthetic","client_system_prompt_policy":action}),
+            ).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
     }
 
     /// AGY 自动压缩阈值按账号独立保存、规范化与回读，非法写法和非 AGY 账号受控拒绝。@return 无。

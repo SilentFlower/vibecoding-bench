@@ -461,6 +461,17 @@ function policyLabel(attempt: DiagnosticAttempt): string {
   return `${value.enabled?'开启':'关闭'} · ${effect}`;
 }
 
+/** 用内核回执标明实际系统段来源。@param attempt 本次尝试。@return 来源或未知状态。 */
+function systemPromptSource(attempt: DiagnosticAttempt): string {
+  const policy = attempt.context?.system_prompt_policy;
+  switch (policy?.source) {
+    case 'cortex_native_default': return 'AGY 原生系统提示词';
+    case 'cortex_user_reminder': return '客户端系统词放入用户提醒';
+    case 'cortex_custom_system': return policy.system_codepoints === 0 ? '空自定义系统段' : '客户端独立系统指令';
+    default: return '来源未观测';
+  }
+}
+
 /** 显示进度提示的保存值与本次实际落点。@param attempt 实际尝试。@return 落点说明。 */
 function progressPromptLabel(attempt: DiagnosticAttempt): string {
   const labels = { off: '关闭', system: '系统提示词', user_reminder: '用户提醒' };
@@ -732,6 +743,19 @@ onUnmounted(() => { mounted = false; listGeneration++; detailGeneration++; listC
             </template>
             <template v-if="attempt.context.agy_tui_diagnostic?.auto_compact_override != null">
               <dt>自动压缩阈值</dt><dd data-agy-auto-compact>{{ attempt.context.agy_tui_diagnostic.auto_compact_override || 'AGY 默认' }}<span v-if="attempt.context.agy_tui_diagnostic.compact_restart"> · 阈值变化后已换进程接续</span></dd>
+            </template>
+          </template>
+          <template v-if="attempt.context?.system_prompt_policy">
+            <dt>系统提示词来源</dt><dd data-agy-system-source>{{ systemPromptSource(attempt) }}</dd>
+            <template v-if="attempt.context.system_prompt_policy.client_extensions_configured || attempt.context.system_prompt_policy.client_extensions_present != null">
+              <dt>客户端扩展上下文</dt>
+              <dd data-agy-client-extensions>
+                {{ attempt.context.system_prompt_policy.client_extensions_configured ? '账号已选择保留' : '本轮沿用先前策略' }}
+                <span v-if="attempt.context.system_prompt_policy.client_extensions_present === true"> · 网关已组装用户提醒</span>
+                <span v-else-if="attempt.context.system_prompt_policy.client_extensions_present === false"> · 本次无消息级扩展</span>
+                <span v-else> · 本轮使用其他策略</span>
+                <span v-if="attempt.context.system_prompt_policy.client_extension_checkpoint"> · 内核已登记压缩恢复</span>
+              </dd>
             </template>
           </template>
           <dt>实际提交模型</dt><dd>{{ attempt.context?.submitted_model ?? '历史未记录' }}</dd><dt>凭据代次</dt><dd>{{ attempt.context?.credential_generation ?? '未观测' }}</dd><dt>工作进程</dt><dd>{{ attempt.context?.worker_id ?? '未观测' }}</dd><dt>原生会话</dt><dd>{{ attempt.context?.conversation_id ?? '未观测' }}</dd><dt>原生控制收口</dt><dd>{{ ({completed:'已收口',cancelled:'已取消',error:'收口异常'} as Record<string,string>)[attempt.context?.control_state ?? ''] ?? '未观测' }} · {{ formatLocalTime(attempt.context?.control_observed_at) }}<span v-if="attempt.context?.control_error_code"> · <code>{{ attempt.context.control_error_code }}</code></span><span v-if="attempt.context?.control_recovery"> · 恢复判定 <code>{{ attempt.context.control_recovery }}</code></span><span v-if="attempt.context?.observed_control_http_status != null"> · 控制 HTTP {{ attempt.context.observed_control_http_status }}</span><span v-if="attempt.context?.control_error_detail === 'unexpected_eof'"> · 响应读取中断</span></dd><template v-if="attempt.context?.native_receive_ended != null"><dt>原生流状态</dt><dd>{{ attempt.context.native_receive_ended ? '接收已结束' : '接收未结束' }} · {{ attempt.context.native_source_terminal ? '已收到模型终态' : '未收到模型终态' }}</dd></template><template v-if="attempt.context?.tool_continuation_path"><dt>工具续轮</dt><dd>{{ agyToolContinuationLabels[attempt.context.tool_continuation_mode ?? ''] ?? '未观测' }} → {{ agyToolContinuationLabels[attempt.context.tool_continuation_path] ?? '未观测' }}<span v-if="attempt.context.tool_continuation_reason === 'original_closed'"> · 原工具轮已确认关闭</span><span v-else-if="attempt.context.tool_continuation_reason === 'web_search'"> · 沿用 WebSearch 回调</span></dd></template><dt>系统提示词转换</dt><dd>{{ policyLabel(attempt) }}</dd><template v-if="attempt.context?.system_prompt_policy?.progress_prompt"><dt>进度提示</dt><dd>{{ progressPromptLabel(attempt) }}</dd></template><dt v-if="attempt.context?.system_prompt_policy">规则 / 来源</dt><dd v-if="attempt.context?.system_prompt_policy">{{ attempt.context.system_prompt_policy.rule_version }} · {{ attempt.context.system_prompt_policy.source ?? '未观测' }}</dd><template v-if="attempt.context?.tool_turn"><dt>工具最近观测</dt><dd>{{ ({waiting:'等待结果',completed:'已收口',cancelled:'已取消',error:'收口异常',continuation:'后续HTTP'} as Record<string,string>)[attempt.context.tool_turn.state] ?? '未观测' }} · {{ formatLocalTime(attempt.context.tool_turn.observed_at) }}</dd><dt>前驱HTTP请求</dt><dd>{{ attempt.context.tool_turn.continuation_of_request_id ?? '首轮' }}</dd></template><dt>真实会话摘要</dt><dd>{{ attempt.sessions?.real_session_hash ?? '未观测' }}</dd><dt>上游会话摘要</dt><dd>{{ attempt.sessions?.upstream_session_hash ?? '未观测' }}</dd></dl></article>

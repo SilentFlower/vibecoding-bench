@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::io::{Error as IoError, copy, sink};
-use std::mem::replace;
+use std::mem::{replace, take};
 
 use axum::Json;
 use axum::body::{Body, Bytes};
@@ -19,7 +19,9 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::error::AppError;
+use crate::model::account::AgyClientExtensions;
 use crate::service::agent_summary::{describe_action, summary_previous};
+use crate::service::tui_tool_history::compacted_summary;
 
 use super::websearch::SEARCH_TOOL;
 use super::{
@@ -68,11 +70,186 @@ fn system_parts(value: &Value) -> Result<Vec<Value>, AppError> {
         .collect()
 }
 
-/// 已合入用户消息的系统角色文本所在范围。
+/// 消息级系统文本在旧投影中的位置。只记录下标，不从自由文本猜测系统词来源。
+enum ExtensionSource {
+    System(usize),
+    Turn(usize),
+}
+
+/// 同一用户轮的消息级系统文本。原三档只使用已合入用户消息的区间。
 pub(super) struct TurnSystemContext {
+    /// 以模型回复计轮，相邻用户行拆分时仍保持稳定。
+    pub(super) turn: usize,
     pub(super) message: usize,
     pub(super) start: usize,
     pub(super) end: usize,
+    /// 会话开头的扩展可以随 AGY 检查点恢复，客户端主动压缩后可能排在摘要之后。
+    session_start: bool,
+    sources: Vec<ExtensionSource>,
+}
+
+/// 只承认客户端完整的数字标签，普通正文对标签的引用仍是原文。
+fn token_count(value: &str) -> bool {
+    let digits = value.strip_suffix(" tokens left").unwrap_or(value).trim();
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn token_budget_line(line: &str) -> bool {
+    line.strip_prefix("<total_tokens>")
+        .and_then(|text| text.strip_suffix("</total_tokens>"))
+        .is_some_and(token_count)
+}
+
+/// 将模型名、精确型号和可选知识截止时间作为一个完整的客户端声明处理。
+fn model_identity_line(line: &str) -> bool {
+    let Some((name, detail)) = line
+        .strip_prefix("You are powered by the model named ")
+        .and_then(|line| line.split_once(". The exact model ID is "))
+    else {
+        return false;
+    };
+    let Some(detail) = detail.strip_suffix('.') else {
+        return false;
+    };
+    let model = detail
+        .split_once(". Assistant knowledge cutoff is ")
+        .map_or(detail, |(id, _)| id);
+    !name.is_empty() && !model.is_empty() && !model.contains(char::is_whitespace)
+}
+
+/// 用同一次扫描识别客户端独立段落和检查点边界，避免把 Hook 示例中的标签误当作分隔符。
+/// @param text 消息级原文。@param stable 当前分片是否属于会话开头。@param options 账号选择。
+/// @param fragments 按实际交付顺序接收稳定部分和当轮部分。
+fn append_extension_text<'a>(
+    text: &'a str,
+    mut stable: bool,
+    options: AgyClientExtensions,
+    fragments: &mut Vec<(bool, Cow<'a, str>)>,
+) {
+    let mut filtered: Option<String> = None;
+    let mut start = 0;
+    let mut offset = 0;
+    let mut paragraph = true;
+    let mut fence: Option<&str> = None;
+    let mut lines = text.split_inclusive('\n').peekable();
+    let mut push = |stable, fragment: Cow<'a, str>| {
+        if !fragment.trim().is_empty() {
+            fragments.push((stable, fragment));
+        }
+    };
+    while let Some(line) = lines.next() {
+        let content = line.trim_end_matches(['\r', '\n']);
+        let code = content
+            .strip_prefix("SessionStart hook additional context: ")
+            .unwrap_or(content)
+            .trim_start();
+        let in_code = fence.is_some();
+        if let Some(marker) = fence {
+            if code.starts_with(marker)
+                && code.trim_end().bytes().all(|b| b == marker.as_bytes()[0])
+            {
+                fence = None;
+            }
+        } else if code.starts_with("```") || code.starts_with("~~~") {
+            let count = code
+                .bytes()
+                .take_while(|b| *b == code.as_bytes()[0])
+                .count();
+            fence = Some(&code[..count]);
+        }
+        // 2.1.293 的自动提示独占一段。提交 Hook 后面的文本归用户脚本，包括其中的同名段落。
+        let isolated = !in_code
+            && paragraph
+            && lines
+                .peek()
+                .is_none_or(|next| matches!(*next, "\n" | "\r\n"));
+        let budget = isolated && token_budget_line(content);
+        let hook = !in_code && content.starts_with(USER_PROMPT_SUBMIT_CONTEXT_PREFIX);
+        if stable && (budget || hook) {
+            push(
+                true,
+                filtered
+                    .take()
+                    .map_or_else(|| Cow::Borrowed(&text[start..offset]), Cow::Owned),
+            );
+            stable = false;
+            start = offset;
+        }
+        if hook {
+            if let Some(value) = &mut filtered {
+                value.push_str(&text[offset..]);
+            }
+            break;
+        }
+        paragraph = content.is_empty();
+        if budget && !options.token_budget
+            || isolated && !options.model_identity && model_identity_line(content)
+        {
+            filtered.get_or_insert_with(|| text[start..offset].to_owned());
+            // 仅带走自动段落自己的空白分隔行，原文中的 CRLF 保持不变。
+            if let Some(separator) = lines.next() {
+                offset += separator.len();
+            }
+            paragraph = true;
+        } else if let Some(value) = &mut filtered {
+            value.push_str(line);
+        }
+        offset += line.len();
+    }
+    push(
+        stable,
+        filtered.map_or_else(|| Cow::Borrowed(&text[start..]), Cow::Owned),
+    );
+}
+
+/// 客户端把署名提醒作为单独的用户分片发送。仅识别独立的生成模板，避免截断项目规则和用户提问。
+/// @param part Messages 用户分片。@param options 原账号选择。@return 需要省略的完整提醒。
+pub(super) fn omit_client_reminder(part: &Value, options: AgyClientExtensions) -> bool {
+    let Some(body) = part["text"].as_str().and_then(|text| {
+        text.trim()
+            .strip_prefix("<system-reminder>")?
+            .strip_suffix("</system-reminder>")
+    }) else {
+        return false;
+    };
+    let body = body.trim();
+    if !options.token_budget && token_budget_line(body) {
+        return true;
+    }
+    !options.git_attribution
+        && body.starts_with("Attribution for git commits and pull requests you create from here on (this replaces Claude Code's own earlier attribution guidance")
+        && !body.contains("</system-reminder>")
+        && body.lines().any(|line| matches!(line, "- End git commit messages with:" | "- End pull request descriptions with:"))
+}
+
+impl TurnSystemContext {
+    /// 按原消息顺序筛选扩展文本。@param body 原始转换结果。@param options 账号选择。
+    /// @return 可随检查点恢复的标记和非空分片。
+    pub(super) fn extensions<'a>(
+        &self,
+        body: &'a Value,
+        options: AgyClientExtensions,
+    ) -> Vec<(bool, Cow<'a, str>)> {
+        let mut fragments = Vec::new();
+        for source in &self.sources {
+            let part = match *source {
+                ExtensionSource::System(index) => &body["systemInstruction"]["parts"][index],
+                ExtensionSource::Turn(offset) => {
+                    &body["contents"][self.message]["parts"][self.start + offset]
+                }
+            };
+            let Some(text) = part["text"].as_str() else {
+                continue;
+            };
+            append_extension_text(
+                text,
+                self.session_start && matches!(source, ExtensionSource::System(_)),
+                options,
+                &mut fragments,
+            );
+        }
+        fragments
+    }
 }
 
 /// Messages 投影及保留系统文本来源所需的信息。
@@ -85,10 +262,12 @@ pub(super) struct ConvertedRequest {
 
 fn append_turn_context(
     contents: &mut [Value],
+    turn: usize,
     turn_context: &mut Vec<Value>,
+    sources: &mut Vec<ExtensionSource>,
     system_context: &mut Vec<TurnSystemContext>,
 ) {
-    if turn_context.is_empty() {
+    if sources.is_empty() {
         return;
     }
     let message = contents.len().saturating_sub(1);
@@ -98,12 +277,95 @@ fn append_turn_context(
         .and_then(|content| content["parts"].as_array_mut())
     {
         system_context.push(TurnSystemContext {
+            turn,
             message,
             start: parts.len(),
             end: parts.len() + turn_context.len(),
+            session_start: turn == 0,
+            sources: take(sources),
         });
         parts.append(turn_context);
     }
+}
+
+/// 省略顶层系统词，将消息级补充按来源放入各自的用户轮。
+/// @param body 实际派发副本。@param system_context 转换时标记的来源和目标。
+/// @param options 本轮保留的条目。
+/// @return 是否有扩展，以及首个稳定块之前的用户分片数。
+pub(super) fn preserve_client_extensions(
+    body: &mut Value,
+    system_context: &[TurnSystemContext],
+    options: AgyClientExtensions,
+) -> Result<(bool, Option<usize>), AppError> {
+    let mut present = false;
+    let mut first_stable = None;
+    for span in system_context {
+        let extensions = span.extensions(body, options);
+        // 合并相邻同类分片，保证首个稳定块之后严格按当轮、稳定交替，供监督器按位置恢复。
+        let blocks: Vec<_> = extensions
+            .chunk_by(|left, right| left.0 == right.0)
+            .map(|group| {
+                let text = group
+                    .iter()
+                    .map(|(_, text)| text.as_ref())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                (
+                    group[0].0,
+                    json!({"text":format!("\n\n<system-reminder>\n{text}\n</system-reminder>")}),
+                )
+            })
+            .collect();
+        let parts = body["contents"]
+            .get_mut(span.message)
+            .filter(|content| content["role"] == "user")
+            .and_then(|content| content["parts"].as_array_mut())
+            .filter(|parts| parts.len() >= span.end)
+            .ok_or_else(|| AppError::BadGateway("AGY 待投递历史的扩展文本位置已变化".into()))?;
+        // 旧投影已将部分 Hook 附在用户末尾，统一替换这个区间，避免重复附加。
+        parts.drain(span.start..span.end);
+        // 仅筛选客户端原始用户块。新生成的 Hook 提醒不可再当作客户端自动提示解析。
+        parts.retain(|part| !omit_client_reminder(part, options));
+        for (stable, part) in blocks {
+            if stable && first_stable.is_none() && !has_function_response(parts) {
+                if parts.is_empty() {
+                    // 本行原本只有已关闭的提醒。保留空文本位置让监督器核对行内偏移，
+                    // 原生终端拼接分片时它贡献零个字符。
+                    parts.push(json!({"text":""}));
+                }
+                first_stable = Some((span.message, parts.len()));
+            }
+            present = true;
+            parts.push(part);
+        }
+    }
+    // 含扩展的行已在附加前筛选。其余行仍可能带独立署名或预算提醒。
+    let mut offset = None;
+    if let Some(rows) = body["contents"].as_array_mut() {
+        let mut spans = system_context.iter().peekable();
+        let mut user_parts = 0;
+        for (message, row) in rows.iter_mut().enumerate() {
+            if row["role"] == "user"
+                && let Some(parts) = row["parts"].as_array_mut()
+            {
+                if spans.next_if(|span| span.message == message).is_none() {
+                    parts.retain(|part| !omit_client_reminder(part, options));
+                }
+                // 只统计用户分片。合并相邻行或规范化历史模型回复都不会移动这个坐标。
+                if let Some((target, local)) = first_stable
+                    && target == message
+                {
+                    offset = Some(user_parts + local);
+                }
+                user_parts += parts.len();
+            }
+        }
+        rows.retain(|row| !row["parts"].as_array().is_some_and(Vec::is_empty));
+    }
+    body.as_object_mut()
+        .ok_or_else(|| AppError::BadGateway("AGY 待投递正文无效".into()))?
+        .shift_remove("systemInstruction");
+    Ok((present, offset))
 }
 
 /// 只从实际派发副本移除调用方系统文本，保留原工具历史的匹配键。
@@ -117,7 +379,7 @@ pub(super) fn omit_system_prompt(
     body.as_object_mut()
         .ok_or_else(|| AppError::BadGateway("AGY 待投递正文无效".into()))?
         .shift_remove("systemInstruction");
-    for span in system_context {
+    for span in system_context.iter().filter(|span| span.start < span.end) {
         let parts = body["contents"]
             .get_mut(span.message)
             .and_then(|content| content["parts"].as_array_mut())
@@ -137,6 +399,8 @@ pub(super) fn convert_request(request: &Value) -> Result<ConvertedRequest, AppEr
     let mut contents = Vec::with_capacity(messages.len());
     let mut call_names = HashMap::new();
     let mut turn_context = Vec::new();
+    let mut sources = Vec::new();
+    let mut turn = 0;
     let mut system_context = Vec::new();
     let mut turn_has_tool_result = false;
     let mut system = request
@@ -151,7 +415,14 @@ pub(super) fn convert_request(request: &Value) -> Result<ConvertedRequest, AppEr
         let role = match message["role"].as_str() {
             Some("user") => "user",
             Some("assistant") => {
-                append_turn_context(&mut contents, &mut turn_context, &mut system_context);
+                append_turn_context(
+                    &mut contents,
+                    turn,
+                    &mut turn_context,
+                    &mut sources,
+                    &mut system_context,
+                );
+                turn += 1;
                 turn_has_tool_result = false;
                 "model"
             }
@@ -167,8 +438,10 @@ pub(super) fn convert_request(request: &Value) -> Result<ConvertedRequest, AppEr
                             }))
                     {
                         // 补充文本归到这一轮，在分批回填收齐后追加，避免重写此前已发送的前缀。
+                        sources.push(ExtensionSource::Turn(turn_context.len()));
                         turn_context.push(part);
                     } else {
+                        sources.push(ExtensionSource::System(system.len()));
                         system.push(part);
                     }
                 }
@@ -269,7 +542,13 @@ pub(super) fn convert_request(request: &Value) -> Result<ConvertedRequest, AppEr
     // 非工具会话可以由独立提醒唤醒。工具回填后的提醒属于原轮元数据，不能据此再次生成。
     let user_followup = super::has_followup_after_results(&contents, &[])
         || !turn_has_tool_result && super::has_user_suffix(&contents, &[], is_system_reminder_part);
-    append_turn_context(&mut contents, &mut turn_context, &mut system_context);
+    append_turn_context(
+        &mut contents,
+        turn,
+        &mut turn_context,
+        &mut sources,
+        &mut system_context,
+    );
 
     if contents.is_empty() {
         return Err(invalid("Messages 缺少对话消息"));
@@ -277,6 +556,21 @@ pub(super) fn convert_request(request: &Value) -> Result<ConvertedRequest, AppEr
     let mut body = json!({"contents": contents});
     if !system.is_empty() {
         body["systemInstruction"] = json!({"parts": system});
+    }
+    // /compact 后第一轮可能只是摘要和占位答复，真正的会话补充仍随客户端原来的用户轮投递。
+    if compacted_summary(request).is_some()
+        && let Some(session) = system_context.iter_mut().find(|span| {
+            span.sources.iter().any(|source| {
+                let ExtensionSource::System(index) = *source else { return false; };
+                body["systemInstruction"]["parts"][index]["text"].as_str().is_some_and(|text| {
+                    text.lines().any(|line| line == "# Environment"
+                        || line.starts_with("SessionStart hook additional context: ")
+                        || line == "The following skills are available for use with the Skill tool:")
+                })
+            })
+        })
+    {
+        session.session_start = true;
     }
     if request["tool_choice"]["type"] != "none" && let Some(tools) = request.get("tools") {
         let definitions = tools.as_array().ok_or_else(|| invalid("Messages 工具声明无效"))?
@@ -410,11 +704,7 @@ pub(super) fn followup_system_text(part: &Value) -> Option<&str> {
         } else if let Some(total) = end.strip_suffix("</total_tokens>") {
             total
                 .rsplit_once("<total_tokens>")
-                .and_then(|(before, value)| {
-                    let digits = value.strip_suffix(" tokens left").unwrap_or(value).trim();
-                    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
-                        .then_some(before)
-                })
+                .and_then(|(before, value)| token_count(value).then_some(before))
         } else {
             None
         };
@@ -611,17 +901,21 @@ fn content_block(part: &Value) -> Option<Value> {
     }
 }
 
-/// 返回本地工具进度及供计费网关识别的回执。
-/// @param summary 已生成的标签。@param model 公开模型。@param streaming 是否使用 SSE。@return Messages 响应。
-pub(crate) fn agent_summary_response(summary: String, model: &str, streaming: bool) -> Response {
-    let frame = json!({"candidates":[{
-        "content":{"parts":[{"text":summary}]},"finishReason":"STOP"
-    }]});
-    let mut response = if streaming {
+/// 用协议自身的终态结束空提醒或返回本地工具进度。@param parts 本地内容。@param model 公开模型。
+/// @param streaming 是否使用 SSE。@return 零模型用量的 Messages 响应。
+pub(super) fn local_response(parts: Value, model: &str, streaming: bool) -> Response {
+    let frame = json!({"candidates":[{"content":{"parts":parts},"finishReason":"STOP"}]});
+    if streaming {
         stream_response(stream::once(async { Ok(frame) }), model.into())
     } else {
         json_response(&frame, model)
-    };
+    }
+}
+
+/// 返回本地工具进度及供计费网关识别的回执。
+/// @param summary 已生成的标签。@param model 公开模型。@param streaming 是否使用 SSE。@return Messages 响应。
+pub(crate) fn agent_summary_response(summary: String, model: &str, streaming: bool) -> Response {
+    let mut response = local_response(json!([{"text":summary}]), model, streaming);
     // 历史回执名表示本地生成的进度标签，内核来源单独记在诊断里。
     response.headers_mut().insert(
         "x-flower2api-local-response",

@@ -2887,6 +2887,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - 管理员在 `POST /api/environments/{environment_id}/agy-kernel` 传 `expected_generation`、`expected_kernel` 和 `kernel`。由所属发送器排空、加载预检及绑定校验完成切换。
 
 - Messages 网关向已鉴权的账号发送器发私有头 `x-v3-agy-messages-history: 1`。支持 `tui_messages_history.py` 的 V2 候选接收私有布尔值 `messages_history`。Gemini 的普通工具 JSON 沿原字段传递。
+- [保留客户端扩展上下文](../../gateway/backend/service-architecture.md#scenario-agy-账号级系统提示词位置) 在原生默认系统段下可附带单个私有头 `x-v3-agy-client-extension-offset`。仅向声明 `supervisor_ready.tui_client_extensions=true` 的 V2 监督器传递 `submit.client_extension_offset:int`。登记成功的策略回执含 `client_extension_checkpoint=true`，要求本次已传位置且 `source="cortex_native_default"`。旧组件沿用已组装的用户消息，登记状态留空。
 - 流式正文由候选的 `project(session, worker_id, text)` 作为既有 `gemini_response` 交给网关。`session` 为本轮已核对的原生 UUID，`text` 为当次新增正文。
 - 支持 `TOOL_PROJECTION` 的候选可在 `ask` 和 `resume_tools` 接收可选 `project_tool(session, worker_id, call)`。监督器从 `call` 提取原 ID 和公开名称。
 - V2 原生完成答复记录原用户步骤 `user_step:int` 和可选的最新压缩步骤 `checkpoint_step:int`。私有 `session.json` 的就绪检查点可保存 `reminder_step:int`、`lazy_hint_step:int` 和 `checkpoint_step:int`。
@@ -2902,6 +2903,8 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 
 - 独立系统文本进入官方自定义 Agent 的正文。网关指定用户提醒时，处理后的系统文本按指定的用户消息位置组装。规则从账号镜像只读路径加载并验证原固定摘要。发送前确认 Agent 已就绪及实际输入，旧工具续轮核对已应用指令。
 - 受管会话保存已应用 Agent 正文和提醒的身份。冷恢复沿原厂会话保存的 Agent。会话中途改变系统指令时，使用新会话。工具回填保留原作业、主体、会话和适配修订。
+- `_client_extension` 将位置解释为筛选后首个稳定块之前的全部用户分片数。依次扣除前面各用户行的分片数，跳过模型行。目标行内须有前置分片，整行均为非工具结果。由位置起的每个分片须为完整的 `\n\n<system-reminder>\n…\n</system-reminder>` 文本。网关合并相邻同类块，监督器依次取相对下标 0、2、4 等稳定块。单轮提交 Hook 留在对应轮。
+- 首次提交及冷导入已携带稳定扩展。原厂压缩越过提醒坐标后，`_checkpoint_reminder` 按稳定扩展、账号提醒的次序合并，沿原有用户轮或工具回包的补注规则交付一次。客户端主动压缩后以本次提交的扩展为准。
 - 从 `transcript_full.jsonl` 的 `type=CHECKPOINT`、`status=DONE` 记录取最大非负 `step_index`，包括扫描游标之前的记录和工具回填期间写入的压缩。就绪检查点以提交提醒时的用户步骤记录 `reminder_step`，热续轮沿用前一次的已知坐标。相同提醒摘要下，若最新压缩晚于提醒位置且当前仍在工具循环内（候选声明 `TOOL_SYSTEM_REMINDER`），则借紧随其后的 MCP 工具回包前插补注一次，并在 `on_delivered` 确认刷出后推进坐标；否则由下一条新用户消息补注一次。旧档案只有压缩坐标时也补注一次。
 - 冷导入时，未带 `user_reminder_index` 的进度和子代理短提醒随当前问题或工具续答提示提交。显式索引指向导入历史时，合并后的提醒仍随指定历史消息写入，并用本次提交的用户步骤更新会话中的提醒坐标。
 - 声明调用方工具时启用 Agent 的 `inheritMcp`。独立系统文本存在时，将工具加载指引追加到 Agent 正文末尾。使用原厂默认系统词时，Agent 正文留空，有惰性工具才随当前用户消息附上 `<system-reminder>`。首轮、冷导入及压缩越过上次指引位置后（仍在工具循环内时随下一笔 MCP 回包、否则随下一条新用户消息）各投递一次。就绪检查点独立保存 `lazy_hint_step`，取答复中的 `user_step`（或工具回包补注确认后的步骤），缺省取 `step`。后续历史按公开前缀核对。
@@ -2952,6 +2955,8 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 | 条件 | 处理 |
 | --- | --- |
 | `candidateCount=1`、`responseMimeType=text/plain`、空 `stopSequences` 或空 `safetySettings` | 按原厂默认的单条纯文本请求执行 |
+| 已鉴权的 Messages 历史请求中扩展位置头重复、非正整数、未选原生默认或含 `systemInstruction` | 发送器返回 HTTP 400 |
+| 监督器收到非 Messages 的扩展位置、越界、行内位置为零、含工具结果或提醒分片格式错误 | `invalid_system_prompt_policy` |
 | 同会话的 Agent 正文失配、历史提醒失配 | 符合侧路形状的 Agent 正文失配使用临时工作区。其余分别用 `agy_tui_system_prompt_session_changed`、`agy_tui_system_reminder_history_mismatch` 拒绝 |
 | 同会话占用时向占用作业重发同文，同公开会话内向在途侧路重发同文，或同会话占用时收到 Gemini 原生、带历史、带工具的请求 | HTTP 409 `agy_tui_session_busy`。符合条件的异文纯文本续问另带 `agy_tui_distinct_text_history` 诊断并获得分支许可 |
 | 同会话由无工具、无历史的同模型 Gemini 原生单轮占用 | HTTP 409 `agy_tui_session_busy` |
@@ -2975,6 +2980,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 ### 5. Scenarios and Examples
 
 - 普通 Gemini 提交 `systemInstruction`，模型在独立系统段收到文本。Messages 同一账号选择用户提醒时，工具续轮继续承接第一次交付的提醒。
+- 客户端压缩后，摘要用户行占一个分片，模型答复之后的用户行仅剩稳定扩展。直接传 1 会落在行首。网关保留空文本作为前置分片并传 2，终端实际增加的正文长度为零。
 - 若 V1 旧调用和返回的 ID 错配，其原始值均以只读资料进入新问题。正在等待的工具只接纳原调用的回填。V2 收到“正文结”“束后缀”且客户端指定“结束”时，后续增量请求的模型历史仅含可见回答“正文”。
 - Claude Code 执行 `/compact` 后插入 `<local-command-stdout>\x1b[2mCompacted …\x1b[22m</local-command-stdout>`，与新问题合并为同一用户轮。错误做法是因 ESC 拒绝整轮：失败轮没有模型回复，后续消息继续并入同一轮，会话再也发不出去；原样粘贴则被原厂删字，逐字认领一直等到超时。正确做法是先整理为 `<local-command-stdout>Compacted …</local-command-stdout>` 再粘贴，下一轮携带原始历史仍沿原热进程核对通过。
 - 客户端把 `甲乙` 由一个文本段改成相邻的两个段，已核对历史摘要仍匹配。签名和工具字段参与摘要，不使用纯文本的等价规则。
@@ -2991,6 +2997,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 ### 6. Tests Required
 
 - `test_tui_answer_reads_completed_compaction_steps` 核对原用户步骤与最新的已完成压缩。`test_tui_reminders_follow_compaction_and_cold_import` 核对首次注入后的热续、首轮及回填压缩、旧档案补注和两种冷导入的提醒落点。
+- `test_client_extension_requires_verified_user_position` 覆盖摘要后的跨行计数与非法位置。`test_client_extension_recovery_once_after_checkpoint` 和 `test_client_extension_after_tool_checkpoint` 分别核对用户轮与工具轮压缩后只恢复稳定扩展一次。
 - `test_tui_diagnostic_uses_written_bytes_and_current_cli_log` 核对部分写入、旧日志隔离和可归属错误。监督器测试核对热续轮各自保留阶段，原作业的诊断随实际收口送达。
 - `test_tui_paste_waits_before_enter_and_cancel_clears_enter` 通过真实 PTY 核对 120 毫秒延迟回显后稳定 50 毫秒、无回显时 250 毫秒兜底、回显与兜底同时就绪及取消后的 Escape。部分写入用例核对队列清空后开始计时和回车写完后的诊断。
 - `test_tui_resume_seed_waits_for_current_process_tools` 核对二次启动的工具发现。`test_tui_mcp_names_reserve_space_for_the_cli_prefix` 核对内置工具和 MCP 混合、步号断开与执行顺序变化，并拒绝不同轨迹。

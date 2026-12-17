@@ -167,46 +167,60 @@ async def verify_agy_timeout(page, dialog):
     await expect(dialog.get_by_text('清理前终端待取输入', exact=True)).to_have_count(0)
     # 旧内核未报告阈值时不显示该项。
     await expect(dialog.locator('[data-agy-auto-compact]')).to_have_count(0)
+    await expect(dialog.locator('[data-agy-client-extensions]')).to_have_count(0)
+    await expect(dialog.locator('[data-agy-system-source]')).to_have_count(0)
     await expect(dialog.get_by_text('历史导入', exact=True)).to_have_count(0)
     await expect(dialog.get_by_text('只读快照', exact=True)).to_have_count(0)
     await page.keyboard.press('Escape')
     attempt['context']['agy_tui_diagnostic'] = {
         'prompt_written_ms': 0, 'pty_output_after_write_ms': 17,
         'pty_pending_input_bytes': 0, 'cli_process_state': 'T'}
+    policy = {'enabled': False, 'rule_version': 'fixture', 'client_extensions_configured': True,
+              'client_extensions_present': True}
+    attempt['context']['system_prompt_policy'] = policy
     await open_detail.click()
     await dialog.get_by_role('tab', name='请求链路', exact=True).click()
+    await expect(dialog.locator('[data-agy-system-source]')).to_have_text('来源未观测')
+    await expect(dialog.locator('[data-agy-client-extensions]')).to_have_text('账号已选择保留 · 网关已组装用户提醒')
     await expect(dialog.locator('[data-agy-tui-stage]')).to_have_text('写入后读到终端字节')
     await expect(dialog.get_by_text('写入后首次读到终端字节', exact=True).locator('+ dd')).to_have_text('17 ms')
     await expect(dialog.get_by_text('清理前终端待取输入', exact=True).locator('+ dd')).to_have_text('0 字节')
     await expect(dialog.get_by_text('清理前 CLI 进程状态', exact=True).locator('+ dd')).to_have_text('已暂停')
     await page.keyboard.press('Escape')
     request['context'] = {'agy_session_source': 'x-session-id'}
+    policy.update(source='cortex_native_default', client_extension_checkpoint=True)
     attempt['context']['agy_tui_diagnostic'].update(auto_compact_override='800K', compact_restart=True,
         shadow_fork='tail', shadow_clone_ms=0)
     await open_detail.click()
     await expect(dialog.get_by_text('会话标识来源', exact=True).locator('+ dd')).to_have_text('x-session-id')
     await dialog.get_by_role('tab', name='请求链路', exact=True).click()
     await expect(dialog.locator('[data-agy-auto-compact]')).to_have_text('800K · 阈值变化后已换进程接续')
+    await expect(dialog.locator('[data-agy-system-source]')).to_have_text('AGY 原生系统提示词')
+    await expect(dialog.locator('[data-agy-client-extensions]')).to_contain_text('内核已登记压缩恢复')
     await expect(dialog.get_by_text('只读快照', exact=True).locator('+ dd')).to_have_text('尾部匹配 · 0 ms')
     await page.keyboard.press('Escape')
     # 快照复制回退时以回退证据为准，不能把候选匹配误报为已复用。
     request['context'] = {'agy_session_source': 'derived'}
+    policy.update(client_extensions_present=False, client_extension_checkpoint=None)
     attempt['context']['agy_tui_diagnostic'].update(auto_compact_override='', compact_restart=None,
         shadow_fork_fallback='db_changed', history_seed_ms=0, history_seed_reason='auxiliary')
     await open_detail.click()
     await expect(dialog.get_by_text('会话标识来源', exact=True).locator('+ dd')).to_have_text('网关派生')
     await dialog.get_by_role('tab', name='请求链路', exact=True).click()
     await expect(dialog.locator('[data-agy-auto-compact]')).to_have_text('AGY 默认')
+    await expect(dialog.locator('[data-agy-client-extensions]')).to_have_text('账号已选择保留 · 本次无消息级扩展')
     await expect(dialog.get_by_text('只读快照回退', exact=True).locator('+ dd')).to_have_text('源数据已变化')
     await expect(dialog.get_by_text('只读快照', exact=True)).to_have_count(0)
     await expect(dialog.get_by_text('历史导入', exact=True).locator('+ dd')).to_have_text('辅助请求 · 0 ms')
     await page.keyboard.press('Escape')
     attempt['context']['agy_tui_diagnostic'] = {'tool_park_reason': 'hot_wait', 'checkpoint_step': 0,
                                                'checkpoint_resume': 'upgrade_tool'}
+    policy.update(client_extensions_configured=False, client_extensions_present=True)
     await open_detail.click()
     await dialog.get_by_role('tab', name='请求链路', exact=True).click()
     await expect(dialog.get_by_text('工具停放', exact=True).locator('+ dd')).to_have_text('热等待到期')
     await expect(dialog.get_by_text('原生检查点恢复', exact=True).locator('+ dd')).to_have_text('升级后接续已停放工具')
+    await expect(dialog.locator('[data-agy-client-extensions]')).to_have_text('本轮沿用先前策略 · 网关已组装用户提醒')
     await expect(dialog.get_by_text('本轮观测到的压缩步骤', exact=True).locator('+ dd')).to_have_text('0')
     assert await dialog.evaluate('e=>e.scrollWidth<=e.clientWidth')
     await page.keyboard.press('Escape')

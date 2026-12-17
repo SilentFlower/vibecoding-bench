@@ -2284,7 +2284,8 @@ transport.submit(prepared, body, ttfb_timeout).await
 
 ### 2. Signatures
 
-- `POST /admin/accounts`、`PUT /admin/accounts/{id}`、账号详情和列表使用 `client_system_prompt_policy`。AGY 的值为 `independent`、`user_reminder` 或 `ignore`。兼容旧管理字段 `agy_system_prompt_as_user_reminder: boolean`。同次保存同时传两个字段时，显式动作优先。第 10 版列的 0 对应独立系统段，1 对应用户提醒。忽略覆盖由第 18 版列独立保存。
+- `POST /admin/accounts`、`PUT /admin/accounts/{id}`、账号详情和列表使用 `client_system_prompt_policy`。AGY 的值为 `independent`、`user_reminder`、`ignore` 或 `native_with_extensions`。兼容旧管理字段 `agy_system_prompt_as_user_reminder: boolean`。同次保存同时传两个字段时，显式动作优先。第 10 版列的 0 对应独立系统段，1 对应用户提醒。忽略覆盖由第 18 版列独立保存。
+- 第四档「保留客户端扩展上下文」使用三个可选布尔字段。按顺序分别为 `agy_keep_model_identity`（模型、型号和知识截止时间）、`agy_keep_git_attribution`（提交及 PR 署名）、`agy_keep_token_budget`（剩余令牌）。账号页在第四档下提供统一折叠入口。三项默认关闭，开启表示保留，省略时保留已存值。见[账号字段同步](settings-database.md#account-字段同步)。
 - AGY 账号创建、局部更新及回读使用独立字段 `agy_progress_prompt`，取值为 `off`、`system` 或 `user_reminder`。创建缺省为 `off`，局部更新省略时保留已存选择。
 - AGY 1.5.20 在省略客户端指令或选择 `ignore` 时使用原生 CLI 的默认提示段，按本次运行填充环境信息。工具声明沿用调用方工具；同形体设置只处理调用方提交的系统文本。
 - `AgySubmission.system_prompt_policy` 的 `schema_version=1` 增加可选 `user_reminder_index`，为 `contents` 的非负下标。启用同形体仍由 `enabled` 表示。原生回执沿现有字段，用户提醒落点使用 `source="cortex_user_reminder"`。
@@ -2300,6 +2301,8 @@ transport.submit(prepared, body, ttfb_timeout).await
 - 子代理提示只作用于主对话。标题、建议、预热、压缩、额度探测和有有效 `x-claude-code-agent-id` 的子代理请求发送 `off`。已识别的额度探测按会话和模型派生独立键并标记为 `QuotaProbe`。V2 续问和工具回填沿用会话冻结的实际位置。
 - SQLite 迁移 `gateway.agy-progress-prompt.23` 和 PostgreSQL 初始化增加同一枚举列。原 AGY 账号启用旧提醒且未开启忽略覆盖时迁移为 `system`，其余默认 `off`。重跑按已存在的列保留保存值。
 - V1、V2 的忽略策略适用于 Messages 和 Gemini。网关保留用于识别工具回执的原历史，实际发送副本移除 `systemInstruction` 及转换时合入对话的系统角色文本。V2 发送器从受信私有头 `x-v3-agy-native-defaults: 1` 恢复忽略标记。同形体关闭时仍保留版本 `1` 的策略信封，供监督器回报 `cortex_native_default`。忽略动作要求客户端系统文本及替换计数都为零，网关兼容旧适配器的空 `cortex_custom_system` 回执。
+- `native_with_extensions` 仅在实际绑定为 `agy_tui` 的 AGY V2 生效。V1 沿用原选择。新会话采用原厂默认系统段，省略整个 Messages 顶层 `system`（含自定义和追加指令）或 Gemini 顶层 `systemInstruction`。Gemini 的原用户内容保留。Messages 在合并前用 `TurnSystemContext` 标记消息级系统文本的来源和轮次，`preserve_client_extensions` 按原顺序用用户侧 `<system-reminder>` 替换该轮补充。Skill 名单、SessionStart 和当轮 UserPromptSubmit 保持原文，同形体转换只作用于客户端系统段。
+- 筛选仅针对已识别的客户端模板。消息级系统文本只识别独立成段的模型说明和数字型 `<total_tokens>`。代码围栏内和 UserPromptSubmit 标记之后按原文处理。用户分片只检查完整独立的署名或令牌提醒，且在加入扩展前执行。保留项目规则、手动技能正文、工具声明、调用 ID、参数和回执。客户端主动压缩时按摘要后实际提供的扩展重新定位。AGY 压缩恢复见[监督器契约](../../orchestrator/backend/account-runtime-v3.md#scenario-agy-1520-v2-账号提示词和请求兼容)。
 - `REMINDER_SYSTEM_INSTRUCTION` 为 `Use the provided context to answer the user's request. When working on multi-step tasks or calling tools, briefly share your progress and explain what you are doing and why. For strict-format requests such as JSON-only output, or auxiliary tasks such as compaction, summaries, titles, and classification, return only the requested output.`
 - 领取和历史续轮依据投影前正文及原有工具签名、调用 ID 和结果定位。已建立的 V2 会话及待回填批次复用已冻结的进度模式。新会话读取当前账号选择。网关识别的压缩和 V2 识别的标题、建议等辅助请求使用关闭模式。同一 HTTP 的认证恢复复用冻结策略和发送投影。网关先核对策略回执再交付源帧。
 - V2 监督器在原厂自动压缩越过上次提醒位置后，随下一条新用户消息补注同一提醒一次。冷导入时，未带 `user_reminder_index` 的账号短提醒随当前问题或工具续答提示提交。显式索引对应导入历史时沿用该位置。见[就绪检查点合同](../../orchestrator/backend/account-runtime-v3.md#scenario-agy-1520-v2-账号提示词和请求兼容)。
@@ -2313,6 +2316,8 @@ transport.submit(prepared, body, ttfb_timeout).await
 | 系统文本为空或缺少普通用户内容 | 沿独立系统段，保留同形体开关语义 |
 | 进度提示选择系统段且采用原生默认系统词，或选择提醒且缺少合适用户消息 | 回执记录 `progress_prompt_applied=off` |
 | 当前账号不支持提交的动作，或更新字段类型无效 | 管理请求受控拒绝 |
+| CC 账号提交第四档或三个 AGY 条目，或管理端直接写入内部覆盖位 | HTTP 400 |
+| 第四档 Messages 末轮只有被关闭的自动提醒，筛选后末尾已无用户行 | 本地返回空内容、零用量的 `end_turn`，普通与 SSE 均为零次上游派发 |
 | 私有索引畸形、越界或指向工具结果 | 原生组装前拒绝 |
 | V2 发送器收到 `x-v3-agy-native-defaults: 1` | 沿原有私有信封提交原厂默认系统段，保留空系统词回执 |
 | 运行组件缺少位置策略支持或回执不符 | 受控失败，公开响应不交付未经验证的源帧 |
@@ -2324,6 +2329,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 - 使用原生默认系统词时，选择 `user_reminder` 可在首条合适的用户内容加入进度提示。误选 `system` 时实际落点为 `off`，切换到用户提醒后在新会话生效。
 - 已绑定的 Gemini V2 会话继续使用相同系统词时，可在核对原检查点后保留原 SID 和此前的独立系统段。系统词变化沿原生检查点内容校验返回错误，使用新会话标识提交明确的新请求。
 - 直接对整个用户消息执行同形体替换会改变原输入。配套实现先转换独立系统文本，再将结果作为新文本块追加。
+- 更新 `{"client_system_prompt_policy":"native_with_extensions","agy_keep_token_budget":true}` 后，令牌提醒随原轮投递。把 Skill 列表放到顶层 `system` 会使其被整体省略。客户端应把该列表放在消息级扩展里。
 
 ### 6. Tests Required
 
@@ -2335,6 +2341,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 - 固定 V2 的隔离回环覆盖两个入口的普通及流式请求和同形体两种状态。`ignore` 时核对模型实收的原厂默认系统段、未进入实收正文的客户端系统词和零长度回执。工具等待期间修改账号设置后，原回填沿已冻结的策略交付一次。
 - `agy_progress_prompt_migration_keeps_legacy_reminders` 核对旧模式迁移与重跑。账号页和固定候选回环核对开关独立保存、两个实际落点、原生默认系统词、辅助请求及修改配置后的原 ID 回填。
 - `agy_subagent_prompt_only_reaches_supported_main_turns` 核对能力降级及主轮过滤。`test_agy_artifact` 覆盖双内核的提示组合、单一提醒块和 V2 续轮冻结。
+- `verify_agy_accounts_api.py` 与 `verify_agy_accounts_ui.py` 核对三项默认关闭、局部更新与跨内核回读。`verify_agy_native_loopback.py --client-extensions` 核对四档系统来源、八种开关、Hook 示例、压缩及双入口，`--auto-compact` 核对旧工具回填只交付一次。
 
 ## Scenario: AGY 账号自动压缩阈值
 
@@ -2526,9 +2533,11 @@ transport.submit(prepared, body, ttfb_timeout).await
 - SQLite 的 gateway.agy-tool-receipts.11 和 PostgreSQL 初始化持久登记工具批次。记录正文、调用、签名和会话摘要，以及账号、尝试归属、阶段和恢复额度。正文和成功响应帧只走有界内存。重读权限仍按令牌、账号及会话核对。严格身份优先，省略 ID 时仅用唯一的前缀与参数别名。调用 ID 完整时，严格身份和形状只取前缀、工具名称及 ID，不含参数：Claude Code 回写历史会补全工具声明的默认参数（如 Edit 的 `replace_all=false`）。`BatchKey` 同时保留升级前含参数的旧身份，`find` 把旧主键视为严格命中，`continuation` 以 `adopt_legacy` 改用旧身份核对、分支和派生后继键；旧回执落在其他作用域时按历史资料独立生成。认领原工具轮时按 ID 和名称匹配。V2 内核在工具等待事件上声明 `native_tui_tool_client_args=true` 时，网关交付客户端表示，监督器 `_native_model_turn` 只在核对时按原 ID 与名称还原参数（热续与停放冷回填相同），公开历史保持客户端表示；未声明的内核由 `runtime_tool_contents` 把被改动的参数还原为原生参数后再交付。缺 ID 的批次仍比较参数。
 - 准备中的续轮使用进程内位置，同正文重读附着到该位置。选号冲突和准备取消同步释放该位置，并归还仍可用的旧快照。数据库在原生外发前比较原阶段及尝试所有者。首次历史在这一步才绑定选中的账号。选定 sender 的实际预算约束会话认领、RPM 等待和发送边界。
 - 显式 Messages 的 V2 原工具批次在热续和历史认领时都保留 `SubmittedToolInput`。发送权、分片数和 SHA-256 摘要同事务落盘。发送前撤回时恢复原尝试及其证明。批次键绑定前文，摘要覆盖模型调用轮、完整结果和按原顺序扁平化的用户分片。转换器标明的 `TurnSystemContext`、独立 `<system-reminder>`、空白和固定断流提示均不计作工具轮后的新问题。
-- `tui_followup_key` 在选号前同时计算应用和忽略系统词的两种身份。先按原令牌、会话和允许账号定位在途或已成功的响应。准备期的并发读者等到实际发送，准备撤销后重新定位。父回执晚到的终态、切号及策略变化均须保留既有追问归属。
+- `tui_followup_key` 在选号前计算应用、忽略、八种扩展开关组合的身份，并兼容旧原文键。先按原令牌、会话和允许账号定位在途或已成功的响应。准备期的并发读者等到实际发送，准备撤销后重新定位。父回执晚到的终态、切号及策略变化均须保留既有追问归属。
+- 第四档将工具归属证明和独立追问的去重分开。追问身份包含掩码、实际保留的消息级扩展和用户提醒及其位置。跨策略并发的 `tui:` 调用别名同时取应用系统词和三项全开时的摘要，防止旧键丢失有效提醒。选定账号后按本次生效的组合取得发送权，同事务保存扩展选项。重启和换号后按首次派发的身份重读。
+- 第四档首次导入保留原工具键核对归属，按已选 V2 账号的有效输入登记正文摘要。跨会话或编辑历史形成的独立分支另用 `BatchKey::extension_fork` 查找和登记，沿用权限与收口检查。仅更改被省略的顶层系统词复用同一次派发。独立扩展历史的成功回执先于对外响应结束，避免紧接着改变 Hook 的追问误判在途。
 - 追问身份绑定原工具批次、本次前文、用户输入及生效选项。按调用 ID 找回原批次时仍区分客户端改写过的前文。1.5.20 对数值型 `temperature`、`topP`、`topK` 和 `maxOutputTokens` 使用原厂默认值。重读键保留工具目录、工具选择、停止序列及生效系统词。派发副本按选定账号处理 `systemInstruction` 和 `TurnSystemContext`。
-- 只在重读身份中移除系统文本尾部独立成行的 `<system-reminder>` 和数字型 `<total_tokens>`。系统指令正文、正文中的标签引用及顺序仍保留。新系统指令、工具目录和停止序列会改变有效输入。相同用户输入已有失联的尝试时先核对原归属。
+- 原三档只在重读身份中移除系统文本尾部独立成行的 `<system-reminder>` 和数字型 `<total_tokens>`。系统指令正文、正文中的标签引用及顺序仍保留。新系统指令、工具目录和停止序列会改变有效输入。相同用户输入已有失联的尝试时先核对原归属。
 - 重启后按批次和尝试查输入证明。原工具来源关闭只说明原进程退出。对 `sending` 和 `failed`，同会话按调用 ID 别名找回也要核对原结果及既有输入。升级前只有全文摘要时，从最后一项工具结果起逐块核对旧正文。送达未知且无法还原旧输入时保留 409。
 - V2 的 `retry` 已确认本次物理收口和历史可恢复。已有证明时，仅更新元数据沿原批次比较并认领，改写结果不予重投。老版本缺少证明时，严格批次和完整工具配对核对通过后，可用同一发送权独立导入当前历史。恢复后的旧版请求与更新元数据的请求共享成功响应。`orphaned` 按原有已收口规则恢复。
 - 重读已恢复的在途请求时，更新前后的元数据均等待同一收口结果。已确认收口的独立追问可切到令牌允许的备用账号。本次派发按原尝试原子转交归属，提交前撤回还原原账号和正文。原尝试或接手账号选择忽略系统词时，派发和重读均沿忽略后的有效输入。
@@ -2637,6 +2646,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 - `tui_uncertain_tool_followup_distinguishes_turn_context_from_user_input` 核对热续和冷恢复在途重读、送达未知、当轮补充变化、同条或跨条追加、改写旧结果与清空内存回执。用 `verify_agy_gemini.py` 验证两项 Read 回填后的 409、流式与非流式并发续答和原回执防重。`test_tui_releases_failed_session_and_keeps_submitted_prompt_guard` 核对原进程冻结代次、换代后停放历史、结果只读导入，以及恢复后重启、相同文字的新问题和下一次工具回填。
 - `tui_verified_followup_deduplicates_only_ignored_options` 和 `tui_followup_replays_before_scheduling_and_retains_the_selected_owner` 覆盖原账号及备用账号、准备撤销、晚到的父回执、重启和账号权限。`messages_history_followup_keeps_the_question_before_trailing_metadata` 覆盖尾随提醒和回贴历史。`agy_tool_input_upgrade_preserves_old_owners_and_expires_with_parent` 覆盖旧程序写入及过期。SQLite 与 PostgreSQL 的 `receipt_claim_and_recovery_are_atomic` 核对跨策略并发唯一赢家及撤回后的原尝试。
 - `tui_closed_tool_and_successful_text_retries_share_the_original_submission` 核对五项纯回填按原作用域接续、九笔重发共享一次派发、异会话拒绝、成功文字回复重读，以及缓存到期后的 409。
+- `client_extension_followup_survives_restart_and_reassignment` 核对换号、重启及响应收口顺序。用 `verify_agy_gemini.py` 验证同一工具历史的并发导入、409 后的独立追问与项目规则变化。保留令牌提示时，依次提交 100、200、100 应有两次派发和一次重读，原工具只交付一次。
 - `verify_agy_native_loopback.py --tool-history-timeout-recovery --capture-off` 同时校验长历史的模型首包、Read 回填带文字时的原进程交付，以及同正文重发的一次送达。
 
 ## Scenario: 工具进度的原生与本地响应

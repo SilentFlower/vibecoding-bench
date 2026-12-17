@@ -72,6 +72,7 @@ struct Controller {
     shadow_session: AtomicBool,
     credential_relay: AtomicBool,
     client_cwd_hint: AtomicBool,
+    client_extensions: AtomicBool,
     byte_budget: Arc<Semaphore>,
 }
 
@@ -629,6 +630,7 @@ impl AgyPool {
             shadow_session: AtomicBool::new(false),
             credential_relay: AtomicBool::new(false),
             client_cwd_hint: AtomicBool::new(false),
+            client_extensions: AtomicBool::new(false),
             byte_budget: Arc::new(Semaphore::new(64 * 1024)),
         });
         let (ready_sender, ready_receiver) = oneshot::channel();
@@ -713,6 +715,10 @@ impl AgyPool {
                         );
                         controller.client_cwd_hint.store(
                             backend == "agy_tui" && event["tui_client_cwd_hint"] == true,
+                            Ordering::Release,
+                        );
+                        controller.client_extensions.store(
+                            backend == "agy_tui" && event["tui_client_extensions"] == true,
                             Ordering::Release,
                         );
                         let _ = sender.send(());
@@ -803,6 +809,9 @@ impl AgyPool {
         if let Some(cwd) = submission.client_cwd {
             value["client_cwd"] = Value::String(cwd);
         }
+        if let Some(offset) = submission.system_prompt_policy.client_extension_offset {
+            value["client_extension_offset"] = json!(offset);
+        }
         self.run_job(
             config,
             config_path,
@@ -878,6 +887,15 @@ impl AgyPool {
         {
             // 旧内核不支持工作目录纠偏字段，静默剥离以保持滚动升级兼容。
             value.as_object_mut().unwrap().remove("client_cwd");
+        }
+        if value.get("client_extension_offset").is_some()
+            && !controller.client_extensions.load(Ordering::Acquire)
+        {
+            // 滚动升级期间，旧监督器继续接收已组装的用户消息。
+            value
+                .as_object_mut()
+                .unwrap()
+                .remove("client_extension_offset");
         }
         if value.get("tui_history_fork").is_some()
             && !controller.history_fork.load(Ordering::Acquire)
@@ -1142,11 +1160,12 @@ for line in sys.stdin:
     /// 用实际子进程独立核对各监督器能力位协商，旧内核收到的新字段须被静默剥离。@return 无。
     #[tokio::test]
     async fn agy_shadow_key_requires_verified_supervisor_capability() {
-        for (shadow_enabled, cwd_enabled) in [
-            (false, false),
-            (true, false),
-            (false, true),
-            (true, true),
+        for (shadow_enabled, cwd_enabled, extensions_enabled) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, true, true),
         ] {
             let root = guard(
                 temp_dir().join(format!("agy-shadow-{}", Uuid::new_v4())),
@@ -1189,6 +1208,9 @@ for line in sys.stdin:
             }
             if cwd_enabled {
                 caps.insert("tui_client_cwd_hint".into(), Value::Bool(true));
+            }
+            if extensions_enabled {
+                caps.insert("tui_client_extensions".into(), Value::Bool(true));
             }
             fs::write(
                 root.join("agy_runtime/tui_supervisor.caps.json"),
@@ -1237,7 +1259,8 @@ for line in sys.stdin:
                     "",
                     cwd_id.clone(),
                     1,
-                    json!({"type":"submit","request_id":cwd_id,"messages_history":true,"client_session":key,"client_cwd":"/root/project/xhgj-ai-workorders"}),
+                    json!({"type":"submit","request_id":cwd_id,"messages_history":true,"client_session":key,
+                        "client_cwd":"/root/project/xhgj-ai-workorders","client_extension_offset":2}),
                     Instant::now() + Duration::from_secs(3),
                 )
                 .await
@@ -1249,6 +1272,10 @@ for line in sys.stdin:
             assert_eq!(
                 cwd_event["received"]["client_cwd"].as_str(),
                 cwd_enabled.then_some("/root/project/xhgj-ai-workorders")
+            );
+            assert_eq!(
+                cwd_event["received"]["client_extension_offset"].as_u64(),
+                extensions_enabled.then_some(2)
             );
             pool.shutdown_idle().await;
         }
@@ -1439,6 +1466,7 @@ for line in sys.stdin:
             shadow_session: AtomicBool::new(false),
             credential_relay: AtomicBool::new(false),
             client_cwd_hint: AtomicBool::new(false),
+            client_extensions: AtomicBool::new(false),
             byte_budget: Arc::new(Semaphore::new(1)),
         });
         let pool = AgyPool {
@@ -1549,6 +1577,7 @@ for line in sys.stdin:
             shadow_session: AtomicBool::new(false),
             credential_relay: AtomicBool::new(false),
             client_cwd_hint: AtomicBool::new(false),
+            client_extensions: AtomicBool::new(false),
             byte_budget: Arc::new(Semaphore::new(1)),
         });
         let pool = AgyPool {

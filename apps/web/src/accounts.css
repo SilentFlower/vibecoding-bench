@@ -218,6 +218,9 @@
   .account-workspace details[open] > summary { margin-bottom: calc(var(--ui-space-unit) * 3.5); }
   .account-workspace details > :not(summary) + :not(summary) { margin-top: calc(var(--ui-space-unit) * 3.5); }
   .account-workspace .account-advanced > summary { color: var(--ui-color-text); font-size: var(--ui-font-size-title); font-weight: 760; }
+  .agy-extension-items { min-width: 0; padding: calc(var(--ui-space-unit) * 3); border: 1px solid var(--ui-color-line); border-radius: var(--ui-radius-control); }
+  .agy-extension-items > summary span { margin-left: auto; color: var(--ui-color-text-3); font-size: var(--ui-font-size-sm); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .agy-extension-items > .account-check { display: flex; width: fit-content; max-width: 100%; }
 
   /* 配置页（.sec-t / .fg / .field / .rc） */
   .account-edit-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: calc(var(--ui-space-unit) * 3.5) calc(var(--ui-space-unit) * 4); }

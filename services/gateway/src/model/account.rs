@@ -245,6 +245,39 @@ pub(crate) fn normalize_agy_auto_compact(value: &str) -> Option<String> {
 pub(crate) const CLAUDE_SUBAGENT_INSTRUCTION: &str =
     "When the user explicitly asks to use subagents, use them as requested. Otherwise, work directly in the current conversation and delegate only when necessary to complete the task.";
 
+/// AGY V2「保留客户端扩展上下文」下独立选择的客户端提示。账号接口沿用扁平字段。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AgyClientExtensions {
+    /// 保留客户端的模型身份、型号与知识截止时间。
+    #[serde(rename = "agy_keep_model_identity")]
+    pub model_identity: bool,
+    /// 保留客户端的提交和拉取请求署名提示。
+    #[serde(rename = "agy_keep_git_attribution")]
+    pub git_attribution: bool,
+    /// 保留客户端报告的剩余令牌提示。
+    #[serde(rename = "agy_keep_token_budget")]
+    pub token_budget: bool,
+}
+
+impl AgyClientExtensions {
+    /// 以固定位序存放原工具轮的选择。@return 模型、署名、令牌依次占最低三位。
+    pub(crate) fn mask(self) -> i32 {
+        i32::from(self.model_identity)
+            | (i32::from(self.git_attribution) << 1)
+            | (i32::from(self.token_budget) << 2)
+    }
+
+    /// 解码已由数据库约束的工具轮选择。@param mask 原始三位值。@return 当时的三个开关。
+    pub(crate) fn from_mask(mask: i32) -> Self {
+        Self {
+            model_identity: mask & 1 != 0,
+            git_attribution: mask & 2 != 0,
+            token_budget: mask & 4 != 0,
+        }
+    }
+}
+
 /// 网关账号的身份、运行配置、凭据和最近观测用量。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
@@ -258,6 +291,12 @@ pub struct Account {
     /// AGY Messages 提示词位置试验，缺省关闭。
     #[serde(default)]
     pub agy_system_prompt_as_user_reminder: bool,
+    /// AGY V2 独立保留消息级扩展。旧版继续使用原来的两项系统词设置。
+    #[serde(default)]
+    pub agy_v2_preserve_client_context: bool,
+    /// 各条目独立保存，其他系统词策略下保持休眠。
+    #[serde(flatten)]
+    pub agy_client_extensions: AgyClientExtensions,
     /// 账号的进度提示位置，缺省关闭。
     #[serde(default)]
     pub agy_progress_prompt: AgyProgressPrompt,
