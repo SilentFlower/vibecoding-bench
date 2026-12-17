@@ -1062,3 +1062,38 @@ V2 工具结果由原账号在有效期内按原工具组接收。修改滚动�
 - `deploy/flower2api/test_system_host.py::test_containerd_pinned_repotag_is_cleaned_and_foreign_digest_retained`：验证宿主 containerd 同摘要 `RepoTags` 成功回收且外来摘要/tag 严格保留。
 - `services/orchestrator/test_cluster_image_cleanup.py::{test_containerd_pinned_repotag_removed_and_conflicting_digest_retained, test_containerd_pinned_repotag_candidate_is_reclaimed_without_duplicate_delete}`：验证远端节点历史清理与候选清理无重复删且冲突摘要保留。
 - `services/orchestrator/test_cluster_deployment.py`、`test_cluster_node_installation.py`、`test_cluster_restart.py`、`test_cluster_synchronization.py`、`test_system_updates.py`：覆盖 `_pull_on_node` 降级、pending 目录复用、退避递增清零、`restoring` 幂等、排空取消放行及静态 `reconcile` 账号更新放行。
+
+## Scenario: 节点升级与回退保留已停用的 Claude 账号
+
+### 1. Scope / Trigger
+
+SSH 节点同步、续接中断作业、回退原组件和完整平台验收都要区分升级前环境状态与当前网关状态。凭据归属为 `ready` 的账号也可能已被网关停用。
+
+### 2. Signatures
+
+- `NodeSynchronization._restore_accounts(node, name, job, *, preserve=True)` 在启动原角色或交付准备请求前读取 `NodePreparation.gateway_config`。
+- `ClusterService.remote_stopped_release(account, row, runtime, assignment) -> str | None` 使用 `NodeTransportInspection(verify_stopped=True)` 核对节点实际停机回执。
+- `NodeSynchronization.environment_snapshot(row, account, *, quiescent=True)` 为远程 Claude 环境提供 `gateway_account_id`、`assignment_revision`、`inactive_stopped`。固定宿主的 `HostDeployment.health` 使用该快照验收，已有安装按同协议刷新宿主源码后生效。
+
+### 3. Contracts
+
+- 绑定账号的配置取自 `GET /admin/runtime/accounts/{id}/config`。核对整数账号 ID、`platform=claude_code` 和 `auth_type=oauth`。仅 `active` 进入唤醒路径。独立 CLI 沿用原路径。
+- 对 `disabled` 或 `error`，仍沿原流程排空、取得维护许可、撤销原隔离并核对 CLI 身份。确认同一操作的 `cancelled` 记录、原分配和实际停机后，仅将中央 `account_environments.state` 从 `ready` 或 `stopped` 同步为 `stopped`。写入须匹配原绑定、节点、分配版本、环境代次及各角色 ID。冻结快照与凭据归属保持原值，后续账号继续恢复。
+- 停用账号保留旧镜像时，核对已完成的原节点安装记录、原控制容器、账号镜像 ID 和引用及同代三角色。宿主只对已核实停机、维护前后归属、代次、来源与角色 ID 一致的原绑定接受原镜像。运行角色仍执行同批验收。
+
+### 4. Validation & Error Matrix
+
+| 条件 | 处理 |
+| --- | --- |
+| 账号已停用，原隔离与停机证明一致 | 跳过角色启动、准备交付和新绑定登记，继续恢复其余 CC 和 AGY |
+| 网关失联、状态未知、在途凭据交接或原回执错配 | 保留原作业，等待核对 |
+| 旧镜像缺少原安装凭据，或角色仍在运行、重启或 PID 非零 | 拒绝旧镜像验收 |
+
+### 5. Scenarios and Examples
+
+同节点先有停用 CC，再有可用 AGY。升级完成后 CC 保持停机，AGY 正常恢复。原作业重试仍须核对当下的停机证明。错误做法是先启动旧角色再判断网关状态。正确顺序是在 `restart-preserved` 和平台回退的 `start()` 之前复用本次准备投影核对状态。
+
+### 6. Tests Required
+
+- `test_cluster_synchronization` 覆盖混合节点完整安装、重复恢复、身份冲突、静态待重授权、回退启动顺序、旧镜像归档和实际角色活动。
+- `test_system_host.HostNetworkNamesTests.test_health_accepts_only_original_inactive_stopped_remote_cc_roles` 覆盖同组停机角色通过验收，以及归属漂移、角色替换或旧镜像运行时拒绝。

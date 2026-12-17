@@ -480,6 +480,41 @@ class DownloadProgressTests(unittest.TestCase):
 class HostNetworkNamesTests(unittest.TestCase):
     """宿主控制连接在单部署迁移前后使用真实受控网络。"""
 
+    def test_health_accepts_only_original_inactive_stopped_remote_cc_roles(self) -> None:
+        """完整升级允许原绑定停机保留旧镜像；外来角色或运行中的旧镜像仍拒绝。@return 无。"""
+        host = object.__new__(HostDeployment)
+        host.verify_images = Mock(return_value={})
+        host.controls = Mock(return_value={})
+        metadata = {'identity_sha256': 'same', 'software': {}, 'database_schema': {'bench': 'b', 'gateway': 'g'}}
+        host.metadata = Mock(return_value=metadata)
+        release = {'schema_version': 1, 'data_compatibility': {'bench': {'contract': 1}, 'gateway': {'contract': 1}}}
+        origin = {'release': 'old', 'reference': 'account:old', 'image_id': 'sha256:' + '1' * 64, 'verified': True}
+        original = {'release': release, 'selection': {'account': {**origin, 'content_sha256': 'old'}}}
+        selected = {'release': release, 'selection': {'account': {
+            'release': 'new', 'reference': 'account:new', 'content_sha256': 'new'}}}
+        roles = {role: {'id': str(i) * 64, 'state': 'running', 'image_id': origin['image_id']}
+            for i, role in enumerate(('network', 'cli', 'sender'), 1)}
+        source = {'environment_id': 'a' * 32, 'node_kind': 'ssh', 'node_id': 2, 'assignment_revision': 2, 'account_id': 21,
+            'gateway_account_id': 23, 'generation': 9, 'origin': origin, 'roles': roles, 'state': 'ready'}
+        operation = {'original': original, 'selected': selected,
+            'before': {'metadata': metadata, 'environments': [source]}}
+        current = {**source, 'state': 'stopped', 'inactive_stopped': True,
+            'roles': {role: {**info, 'state': 'exited'} for role, info in roles.items()}}
+        host._settled = Mock(return_value={'ready': True, 'environments': [current]})
+        host.stage_local_rollout = Mock()
+        host.health(operation, selected)
+        # 仅控制组件换版时仍允许同一组三角色从运行变为退出。
+        with patch.dict(selected['selection'], {'account': original['selection']['account']}):
+            host.health(operation, selected)
+        for change in ({'node_id': 3}, {'assignment_revision': 3}, {'account_id': 22}, {'gateway_account_id': 25}, {'generation': 10},
+                       {'state': 'ready'}, {'inactive_stopped': False}, {'origin': {**origin, 'verified': False}},
+                       {'roles': {k: v for k, v in current['roles'].items() if k != 'sender'}}):
+            with self.subTest(change=change), patch.dict(current, change), self.assertRaisesRegex(ValueError, '同批验收'):
+                host.health(operation, selected)
+        for change in ({'state': 'running'}, {'id': 'f' * 64}, {'image_id': 'sha256:' + '7' * 64}):
+            with self.subTest(change=change), patch.dict(current['roles']['cli'], change), self.assertRaisesRegex(ValueError, '同批验收'):
+                host.health(operation, selected)
+
     def test_account_image_observation_is_reused_only_for_identical_selection(self) -> None:
         """控制独立换版复用同次账号观察，账号来源变化仍分别核对并生成内核切换。@return 无。"""
         kernel = {'abi': 'flower-v2-source/1', 'manifest_sha256': 'c' * 64, 'size': 1, 'sha256': 'd' * 64}

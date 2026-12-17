@@ -51,6 +51,27 @@ def _database_schema_sha256(connection: sqlite3.Connection) -> str:
     return hashlib.sha256(json.dumps(schema, separators=(',', ':')).encode()).hexdigest()
 
 
+def _preserved_inactive_cc(before: dict, current: dict) -> bool:
+    """核对新旧快照是否为同一停用绑定和同一组原角色。@param before 维护前快照。@param current 当前实测。@return 是否可保留原镜像。"""
+    if (current.get('inactive_stopped') is not True or current.get('state') != 'stopped'
+            or current.get('node_kind') != 'ssh' or before.get('state') not in ('ready', 'stopped')
+            or any(type(current.get(key)) is not int or current[key] <= 0
+                for key in ('node_id', 'assignment_revision', 'account_id', 'gateway_account_id', 'generation'))
+            or any(before.get(key) != current[key] for key in
+                ('node_kind', 'node_id', 'assignment_revision', 'account_id', 'gateway_account_id',
+                 'environment_id', 'generation', 'origin'))):
+        return False
+    origin = current.get('origin') or {}
+    old, roles = before.get('roles') or {}, current.get('roles') or {}
+    if (origin.get('verified') is not True or not origin.get('image_id') or not origin.get('release')
+            or not origin.get('reference') or set(roles) != {'network', 'cli', 'sender'} or set(old) != set(roles)):
+        return False
+    # 只允许从运行到停机的状态差异。替换任何角色或镜像都须走当前批次验收。
+    return all(role.get('state') in ('exited', 'dead', 'created') and role.get('id')
+        and role['id'] == old[key].get('id') and role.get('image_id') == old[key].get('image_id') == origin['image_id']
+        for key, role in roles.items())
+
+
 AGY_NODE_SYNC_LABEL = 'vibebench.agy-node-sync'
 
 
@@ -1904,8 +1925,13 @@ class HostDeployment:
         evidence = self._settled(operation)
         if not evidence['ready']:
             raise ValueError('更新验收存在未收口工作或未知证据')
+        frozen = {item['environment_id']: item for item in operation['before']['environments']}
+        preserved = set()
         for item in evidence['environments']:
             if item.get('node_kind') == 'ssh' and item.get('roles'):
+                if _preserved_inactive_cc(frozen.get(item['environment_id'], {}), item):
+                    preserved.add(item['environment_id'])
+                    continue
                 origin = item.get('origin') or {}
                 if (origin.get('verified') is not True or origin.get('release') != selected['selection']['account']['release']
                         or origin.get('reference') != selected['selection']['account']['reference']):
@@ -1918,7 +1944,8 @@ class HostDeployment:
                 and not (restoring and operation.get('release_started'))):
             for original in operation['before']['environments']:
                 current = next(item for item in evidence['environments'] if item['environment_id'] == original['environment_id'])
-                if current['generation'] != original['generation'] or current.get('roles') != original.get('roles'):
+                if (current['generation'] != original['generation'] or (current.get('roles') != original.get('roles')
+                        and current['environment_id'] not in preserved)):
                     raise ValueError('兼容更新意外改变了账号容器或环境代次')
         elif not restoring and not operation.get('rolling_accounts'):
             self.stage_local_rollout(operation, selected, rebuilt=evidence['environments'])

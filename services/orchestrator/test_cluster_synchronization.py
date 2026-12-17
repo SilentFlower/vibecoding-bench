@@ -18,6 +18,7 @@ from cluster_deployment import NodeImagePreparationError, node_container_name
 from cluster_nodes import NodeCreate
 from cluster_synchronization import NodeSynchronization, NodeSynchronizationWait
 from runtime_files import atomic_json, private_directory
+from runtime_names import image_reference
 from tui_kernel_catalog import ABI
 from tui_kernel_update import KERNEL_LABEL
 import test_cluster_nodes
@@ -34,7 +35,7 @@ class NodeSynchronizationTests(unittest.TestCase):
         self.service = self.fixture.service
         self.row = self.service.register(NodeCreate(**self.fixture.config, private_key=self.fixture.key.read_text()))
         self.node = self.service.connection(self.row['id'])
-        self.runtime = SimpleNamespace(release_id='new', deployment='synthetic', credential_ownership=None)
+        self.runtime = SimpleNamespace(release_id='new', deployment='synthetic', data=self.fixture.root, credential_ownership=None)
         self.sync = NodeSynchronization(self.service, self.runtime, Mock(), lambda account: 'synthetic')
         self.addCleanup(self.sync.close)
         self.name = node_container_name('synthetic', self.row['node_key'])
@@ -590,7 +591,8 @@ class NodeSynchronizationTests(unittest.TestCase):
         environment = {'state': 'ready'}
         job = {'job_id': 'd' * 32, 'node_id': self.row['id'], 'node_key': self.row['node_key'], 'fences': {},
             'accounts': [{'account': account, 'environment': environment}], 'target_release': 'new-control', 'phase': 'restoring'}
-        self.service.build_preparation = Mock(return_value='synthetic-request')
+        self.service.build_preparation = Mock(return_value=SimpleNamespace(gateway_config={
+            'account_id': 7, 'platform': 'claude_code', 'auth_type': 'oauth', 'status': 'active'}))
         self.service.deliver_preparation = Mock(return_value={'binding': {'release_id': 'original-account'}})
         self.service._adopt_remote = Mock()
         assignment = {'node_id': self.row['id'], 'revision': 2}
@@ -647,8 +649,42 @@ class NodeSynchronizationTests(unittest.TestCase):
 
     def test_agy_remote_account_upgrades_in_place_without_migrating_to_local(self) -> None:
         """SSH 节点承载活跃 AGY 账号时原地排空、停机、换批并重建恢复，不要求迁回本机。:return: None。"""
+        self._assert_remote_agy_upgrade()
+
+    def test_inactive_cc_install_completes_and_restores_agy_on_the_same_node(self) -> None:
+        """整次节点升级按原租约停用 CC、继续恢复同节点 AGY，原作业完整结束。@return 无。"""
+        _, roles = self._inactive_cc_job()
+        cc_request = self.sync.gateway._request.side_effect
+        self.sync.version = lambda _: '2.1.293'
+        self.node.fence_environment = Mock(side_effect=lambda name, payload: {
+            'protocol': 1, **payload, 'phase': 'fenced', 'stopped_containers': [role.id for role in roles]})
+
+        def read_identity(command, **kwargs):
+            if 'node-fence.json' in command:
+                return json.dumps({'protocol': 1, **self.node.fence_environment.call_args.args[1], 'phase': 'cancelled'}).encode()
+            return b'{"device_id":"dev","account_uuid":"uuid","source":"home"}'
+
+        self.node._command.side_effect = read_identity
+        self._assert_remote_agy_upgrade(roles, cc_request)
+        finished = json.loads((self.node.private / 'maintenance/current.json').read_text())
+        self.assertEqual('completed', finished['phase'])
+        self.assertEqual(['21'], finished['source_restored'])
+        self.assertEqual(['26'], finished['agy_restored'])
+        self.assertEqual(['restore-source'], [call.args[2] for call in self.node.migration_environment.call_args_list])
+        self.service.deliver_preparation.assert_not_called()
+        for role in roles:
+            role.start.assert_not_called()
+        self.assertTrue(any(call.args[0] == 'POST' and call.args[1] == '/admin/runtime/accounts/23/lease'
+            and call.args[2]['operation'] == 'release' for call in self.sync.gateway._request.call_args_list))
+
+    def _assert_remote_agy_upgrade(self, cc_roles=(), cc_request=None) -> None:
+        """通过实际安装入口核对 AGY 复原。@param cc_roles 同节点的 CC 角色。@param cc_request 原网关请求。@return 无。"""
         eid = self._seed_remote_agy(26, state='ready', generation=4)
         gw_calls = self._agy_gateway_mock(26)
+        if cc_request:
+            agy_request = self.sync.gateway._request.side_effect
+            self.sync.gateway._request.side_effect = lambda method, path, *args: (
+                agy_request if '/accounts/26/' in path else cc_request)(method, path, *args)
         self.old.attrs['Config'] = {'Env': ['V3_ACCOUNT_IMAGE=old:account', 'V3_ACCOUNT_RELEASE=old-account']}
         self.remote.images.get.return_value.attrs = {'Id': 'sha256:' + 'a' * 64, 'Config': {'Labels': {
             'vibebench.product': 'v3', 'vibebench.role': 'account', 'vibebench.release': 'old-account'}}}
@@ -666,7 +702,7 @@ class NodeSynchronizationTests(unittest.TestCase):
         self.installer.prepare.side_effect = prepare_control
         self.remote.containers.get.side_effect = lambda key: new_control if switched['done'] and key == self.name else (
             self.old if key in (self.old.id, self.old.name) else (_ for _ in ()).throw(NotFound('missing')))
-        self.remote.containers.list.side_effect = lambda **opts: [self.old, *agy_roles] if opts.get('all') else []
+        self.remote.containers.list.side_effect = lambda **opts: [self.old, *cc_roles, *agy_roles] if opts.get('all') else []
         self.node.sender_socket = Mock(return_value=self.fixture.root / 'agy-26.sock')
         agy_ops = []
 
@@ -1088,10 +1124,11 @@ class NodeSynchronizationTests(unittest.TestCase):
             roles.append(container)
         return account_row, env_row, roles
 
-    def _cc_gateway_mock(self, gateway_ids: list[int]) -> list[tuple[str, str, dict | None]]:
+    def _cc_gateway_mock(self, gateway_ids: list[int], *, statuses: dict | None = None) -> list[tuple[str, str, dict | None]]:
         """模拟网关 CC 账号租约及配置，记录所有请求供断言。
 
         :param gateway_ids: 绑定网关账号 ID 列表。
+        :param statuses: 当前网关状态，默认启用。
         :return: 请求记录列表。
         """
         calls = []
@@ -1111,7 +1148,8 @@ class NodeSynchronizationTests(unittest.TestCase):
                         state['holders'] = []
                     return dict(state)
                 if path == f'/admin/runtime/accounts/{gid}/config':
-                    return {'account_id': gid, 'auth_type': 'oauth', 'status': 'active', 'proxy_url': ''}
+                    return {'account_id': gid, 'platform': 'claude_code', 'auth_type': 'oauth',
+                        'status': (statuses or {}).get(gid, 'active'), 'proxy_url': ''}
             raise AssertionError(f'意外网关请求 {method} {path}')
 
         self.sync.gateway._request.side_effect = request
@@ -1206,7 +1244,6 @@ class NodeSynchronizationTests(unittest.TestCase):
         self.node.migration_environment = Mock(side_effect=AssertionError('已重建账号不应再触发旧代次 restart-preserved'))
         self.node.sender_socket = Mock(side_effect=lambda eid, addr: self.fixture.root / f'{eid}.sock')
         self.service.preparation_capabilities = Mock(return_value={'files': True, 'restart': True})
-        self.service.build_preparation = Mock(side_effect=lambda acc, env, *a, **kw: SimpleNamespace(account=acc, environment=env))
 
         def deliver(node_id, container, request, *, operation_id=None):
             acc_id = request.account['id']
@@ -1238,6 +1275,7 @@ class NodeSynchronizationTests(unittest.TestCase):
     def test_restoring_retry_rejects_illegal_drift_wrong_fence_and_identity_mismatch(self) -> None:
         """restoring 重试遇到非 +1 代次漂移、错误操作隔离证明、镜像不符或 CLI 身份篡改时仍严格拒绝。:return: None。"""
         acc, live_env, roles = self._seed_remote_cc(16, gateway_id=116, generation=225, release='new-account')
+        self._cc_gateway_mock([116])
         new_image = self.account_image.attrs['Id']
         role_map = {container.id: container for container in roles}
         new_control = Mock(id='new-control', attrs={
@@ -1406,7 +1444,6 @@ class NodeSynchronizationTests(unittest.TestCase):
         self.node.migration_environment = Mock(side_effect=migration_rpc)
         self.node.sender_socket = Mock(return_value=self.fixture.root / '21.sock')
         self.service.preparation_capabilities = Mock(return_value={'files': True, 'restart': True})
-        self.service.build_preparation = Mock(side_effect=lambda a, e, *args, **kw: SimpleNamespace(account=a, environment=e))
         self.service.deliver_preparation = Mock(return_value={
             'protocol': 1, 'node_key': self.row['node_key'], 'assignment_revision': 2,
             'environment': live_env, 'sender_address': '172.18.0.21',
@@ -1576,7 +1613,7 @@ class NodeSynchronizationTests(unittest.TestCase):
             if method == 'GET' and path == '/admin/accounts/13/oauth-ownership':
                 return dict(remote_ownership)
             if method == 'GET' and path == '/admin/runtime/accounts/13/config':
-                return {'account_id': 13, 'auth_type': 'oauth', 'status': 'active', 'proxy_url': ''}
+                return {'account_id': 13, 'platform': 'claude_code', 'auth_type': 'oauth', 'status': 'active', 'proxy_url': ''}
             raise AssertionError(f'意外网关请求 {method} {path} {body}')
 
         self.sync.gateway._request.side_effect = gateway_request
@@ -1625,9 +1662,6 @@ class NodeSynchronizationTests(unittest.TestCase):
         self.node.migration_environment = Mock(side_effect=migration_rpc)
         self.node.sender_socket = Mock(return_value=self.fixture.root / '16.sock')
         self.service.preparation_capabilities = Mock(return_value={'files': True, 'restart': True})
-        self.service.build_preparation = Mock(side_effect=lambda a, e, *args, **kw: SimpleNamespace(
-            account=a, environment=e, gateway_config={'account_id': 13, 'auth_type': 'oauth', 'status': 'active'},
-        ))
         self.service.deliver_preparation = Mock(return_value={
             'protocol': 1, 'node_key': self.row['node_key'], 'assignment_revision': 2,
             'environment': live_env, 'sender_address': '172.18.0.16',
@@ -1679,18 +1713,19 @@ class NodeSynchronizationTests(unittest.TestCase):
             with self.assertRaisesRegex(NodeSynchronizationWait, '凭据状态已变化'):
                 check()
 
-    def test_restore_accounts_keeps_non_active_static_reconcile_stopped_without_failing(self) -> None:
-        """静态网关待重授权账号在网关已停用时，_restore_accounts 保留已停机现场并更新中央状态，避免节点同步半路失败。:return: None。"""
-        acc, live_env, _ = self._seed_remote_cc(21, gateway_id=23, generation=9, state='ready', release='old-account')
-        reconcile_record = self._static_reconcile_record(21, 23, live_env['environment_id'])
-        self.runtime.credential_ownership = SimpleNamespace(
-            state=lambda account_id: dict(reconcile_record) if account_id == 21 else None,
-        )
-        new_control = Mock(id='new-control', status='running')
-        new_control.attrs = {
-            'Config': {'Env': ['V3_RELEASE=new', 'V3_ACCOUNT_RELEASE=new-account', 'V3_ACCOUNT_IMAGE=repo/account:new']},
-        }
-        self.remote.containers.get.side_effect = lambda key: new_control if key == self.name else (_ for _ in ()).throw(NotFound(key))
+    def _inactive_cc_job(self, status: str = 'disabled') -> tuple[dict, list]:
+        """还原升级前快照仍为 ready、节点已停机且网关停用的现场。@param status 网关状态。@return 作业和原角色。"""
+        acc, live_env, roles = self._seed_remote_cc(21, gateway_id=23, generation=9, release='old-account')
+        self._cc_gateway_mock([23], statuses={23: status})
+        self.old.attrs['Config'] = {'Env': ['V3_ACCOUNT_RELEASE=old-account', 'V3_ACCOUNT_IMAGE=repo/account:old']}
+        for role in roles:
+            role.status = 'exited'
+            role.attrs['State'] = {'Running': False, 'Pid': 0}
+        by_id = {role.id: role for role in roles}
+        self.remote.containers.get.side_effect = lambda key: self.old if key in (self.name, self.old.id) else by_id[key]
+        self.remote.containers.list.side_effect = lambda **opts: [self.old, *roles] if opts.get('all') else []
+        self.service.preparation_capabilities = Mock(return_value={'files': True, 'restart': True})
+        self.remote.images.get.return_value.id = self.account_image.attrs['Id']
         scope = {
             'operation_id': '8' * 32, 'node_key': self.row['node_key'], 'account_id': 21,
             'environment_id': live_env['environment_id'], 'assignment_revision': 2, 'generation': 9,
@@ -1698,21 +1733,201 @@ class NodeSynchronizationTests(unittest.TestCase):
         job = {
             'job_id': '8' * 32, 'node_id': self.row['id'], 'node_key': self.row['node_key'],
             'journal': str(self.node.private / 'maintenance/current.json'),
-            'accounts': [{'account': acc, 'environment': live_env}],
+            'accounts': [{'account': acc, 'environment': live_env}], 'phase': 'restoring',
             'agy_accounts': [], 'fences': {'21': scope}, 'agy_fences': {},
         }
-        self.node.migration_environment = Mock(return_value={'protocol': 1, **scope, 'phase': 'restored'})
-        self.service.build_preparation = Mock(return_value=SimpleNamespace(
-            account=acc, environment=live_env,
-            gateway_config={'account_id': 23, 'auth_type': 'oauth', 'status': 'disabled'},
-        ))
-        self.service.deliver_preparation = Mock(side_effect=AssertionError('网关非 active 静态对账账号不应调用 deliver_preparation'))
+        self.node.migration_environment = Mock(side_effect=lambda name, payload, op: {
+            'protocol': 1, **payload, 'phase': 'restored'})
+        self.node._command = Mock(return_value=json.dumps({'protocol': 1, **scope, 'phase': 'cancelled'}).encode())
+        self.node.prepare_environment = Mock(return_value={
+            'protocol': 1, 'node_key': job['node_key'], 'assignment_revision': 2, 'binding': None,
+            'stopped': {'account_id': 23, 'environment_id': live_env['environment_id'],
+                'generation': 9, 'release_id': 'old-account'}})
+        self.service.deliver_preparation = Mock(side_effect=AssertionError('停用账号不应唤醒'))
+        return job, roles
+
+    def test_restore_accounts_keeps_non_active_static_reconcile_stopped_without_failing(self) -> None:
+        """静态网关待重授权账号在网关已停用时保留停机现场。@return 无。"""
+        job, _ = self._inactive_cc_job()
+        scope = job['fences']['21']
+        reconcile_record = self._static_reconcile_record(21, 23, scope['environment_id'])
+        self.runtime.credential_ownership = SimpleNamespace(state=lambda _: dict(reconcile_record))
         self.sync._restore_accounts(self.node, self.name, job, preserve=True)
         self.node.migration_environment.assert_called_once_with(self.name, scope, 'restore-source')
         self.service.deliver_preparation.assert_not_called()
         with self.fixture.database() as connection:
             state = connection.execute(
-                'SELECT state FROM account_environments WHERE environment_id=?', (live_env['environment_id'],),
+                'SELECT state FROM account_environments WHERE environment_id=?', (scope['environment_id'],),
             ).fetchone()['state']
         self.assertEqual('stopped', state)
+
+    def test_disabled_bound_cc_skips_restart_and_continues_to_other_accounts(self) -> None:
+        """普通网关归属的停用账号不启动，后续可用 CC 和 AGY 继续恢复。@return 无。"""
+        job, roles = self._inactive_cc_job()
+        active, env, _ = self._seed_remote_cc(22, gateway_id=24, generation=6)
+        job['accounts'].append({'account': active, 'environment': env})
+        job['fences']['22'] = {**job['fences']['21'], 'account_id': 22, 'environment_id': env['environment_id'],
+            'generation': 6}
+        calls = self._cc_gateway_mock([23, 24], statuses={23: 'disabled'})
+        self.runtime.credential_ownership = SimpleNamespace(state=lambda _: {'owner': 'gateway', 'phase': 'ready'})
+        self.service.deliver_preparation = Mock(return_value={'binding': {}})
+        self.service._adopt_remote = Mock()
+        self.sync._restore_agy_accounts = Mock()
+        self.sync._restore_accounts(self.node, self.name, job)
+        self.assertEqual([(21, 'restore-source'), (22, 'restore-source'), (22, 'restart-preserved')],
+            [(call.args[1]['account_id'], call.args[2]) for call in self.node.migration_environment.call_args_list])
+        self.node.prepare_environment.assert_called_once()
+        self.assertEqual({'inspect': True}, self.node.prepare_environment.call_args.kwargs)
+        self.assertTrue(self.node.prepare_environment.call_args.args[1]['verify_stopped'])
+        self.assertEqual([23, 24], [int(path.split('/')[-2]) for _, path, _ in calls])
+        self.service.deliver_preparation.assert_called_once()
+        self.assertEqual(24, self.service.deliver_preparation.call_args.args[2].gateway_config['account_id'])
+        self.service._adopt_remote.assert_called_once()
+        self.sync._restore_agy_accounts.assert_called_once_with(self.node, self.name, job, preserve=True)
+        with self.fixture.database() as connection:
+            row = connection.execute('SELECT state,generation,container_id FROM account_environments WHERE account_id=21').fetchone()
+        self.assertEqual(('stopped', 9, roles[0].id), tuple(row))
+        self.assertEqual('ready', job['accounts'][0]['environment']['state'])
+        self.assertNotIn('21', job.get('tui_install_targets', {}))
+
+    def test_inactive_cc_retry_rechecks_stopped_scope_and_assignment(self) -> None:
+        """原隔离已撤销的重试仍要核验停机、原归属和代次，成功后重复执行保持幂等。@return 无。"""
+        job, _ = self._inactive_cc_job('error')
+        job['source_restored'] = ['21']
+        reply = self.node.prepare_environment.return_value
+        proof = reply['stopped']
+        for change in ({'stopped': None}, {'stopped': {**proof, 'generation': 10}},
+                       {'stopped': {**proof, 'account_id': 24}}, {'binding': {'generation': 9}}):
+            self.node.prepare_environment.return_value = {**reply, **change}
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, '停机'):
+                self.sync._restore_accounts(self.node, self.name, job)
+        self.node.prepare_environment.return_value = reply
+        self.runtime.credential_ownership = SimpleNamespace(state=lambda _: {'phase': 'reauth'})
+        with self.assertRaisesRegex(NodeSynchronizationWait, '凭据交接'):
+            self.sync._restore_accounts(self.node, self.name, job)
+        self.runtime.credential_ownership = None
+        with self.fixture.database() as connection:
+            connection.execute('UPDATE account_node_assignments SET revision=3 WHERE account_id=21')
+        with self.assertRaisesRegex(ValueError, '归属'):
+            self.sync._restore_accounts(self.node, self.name, job)
+        with self.fixture.database() as connection:
+            self.assertEqual('ready', connection.execute('SELECT state FROM account_environments WHERE account_id=21').fetchone()[0])
+            connection.execute('UPDATE account_node_assignments SET revision=2 WHERE account_id=21')
+        for _ in range(2):
+            self.sync._restore_accounts(self.node, self.name, job)
+        self.node.migration_environment.assert_not_called()
+        self.service.deliver_preparation.assert_not_called()
+
+    def test_inactive_cc_rejects_unconfirmed_status_or_wrong_maintenance(self) -> None:
+        """网关故障、身份漂移及其他作业的隔离记录均不得冒充正常停机。@return 无。"""
+        job, _ = self._inactive_cc_job()
+        job['source_restored'] = ['21']
+        config = {'account_id': 23, 'platform': 'claude_code', 'auth_type': 'oauth', 'status': 'disabled'}
+        for change in ({'account_id': 24}, {'platform': 'antigravity'}, {'auth_type': 'setup_token'},
+                       {'status': None}, {'status': 'unknown'}):
+            self.sync.gateway._request.side_effect = [{**config, **change}]
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, '网关账号身份或状态'):
+                self.sync._restore_accounts(self.node, self.name, job)
+        self.sync.gateway._request.side_effect = ConnectionError('网关暂时不可达')
+        with self.assertRaises(ConnectionError):
+            self.sync._restore_accounts(self.node, self.name, job)
+        self.sync.gateway._request.side_effect = [config, config]
+        self.node._command.return_value = json.dumps({'protocol': 1, **job['fences']['21'],
+            'operation_id': 'a' * 32, 'phase': 'cancelled'}).encode()
+        with self.assertRaisesRegex(ValueError, '停止及撤销证明'):
+            self.sync._restore_accounts(self.node, self.name, job)
+        job['fences'].clear()
+        with self.assertRaisesRegex(ValueError, '隔离范围'):
+            self.sync._restore_accounts(self.node, self.name, job)
+        self.node.prepare_environment.assert_not_called()
+        self.node.migration_environment.assert_not_called()
+        self.service.deliver_preparation.assert_not_called()
+        with self.fixture.database() as connection:
+            self.assertEqual('ready', connection.execute('SELECT state FROM account_environments WHERE account_id=21').fetchone()[0])
+
+    def test_platform_restore_does_not_prestart_disabled_cc(self) -> None:
+        """平台回退时同样先核对网关状态，防止原镜像的停用账号被提前拉起。@return 无。"""
+        job, roles = self._inactive_cc_job()
+        job.update(old_release='old', old_container=self.old.id, old_image='old-image', old_running=True,
+            config_sha256=hashlib.sha256(self.service.store.get(self.row['id'])['config_json'].encode()).hexdigest(),
+            data_policy='in_place', platform_operation=str(uuid.uuid4()), platform_epoch=str(uuid.uuid4()))
+        self.sync._save(job)
+        self.node.observe = Mock()
+        gate = {'phase': 'blocked', 'operation_id': job['platform_operation'], 'epoch': job['platform_epoch'], 'active': 0}
+        original = self.sync.gateway._request.side_effect
+        self.sync.gateway._request.side_effect = lambda method, path: (
+            gate if path == '/admin/runtime/system-update/status' else original(method, path))
+        with patch('cluster_synchronization.UPDATE_GATE.state', return_value=gate):
+            result = self.sync.restore_platform_snapshot(self.row['id'])
+        self.assertEqual('ready', result['phase'])
+        for role in roles:
+            role.start.assert_not_called()
+        self.service.deliver_preparation.assert_not_called()
+
+    def test_platform_restore_starts_permitted_roles_in_order(self) -> None:
+        """获准恢复的账号仍按网络、CLI 和发送器顺序复用旧容器。@return 无。"""
+        job, roles = self._inactive_cc_job('active')
+        job['phase'] = 'platform_restoring'
+        starts = []
+        for role in roles:
+            role.start.side_effect = lambda current=role: starts.append(current.id)
+        self.service.deliver_preparation = Mock(return_value={'binding': {}})
+        self.service._adopt_remote = Mock()
+        self.sync._restore_accounts(self.node, self.name, job, preserve=False)
+        self.assertEqual([roles[1].id, roles[0].id, roles[2].id], starts)
+        self.node.prepare_environment.assert_not_called()
+        self.service.deliver_preparation.assert_called_once()
+        self.service._adopt_remote.assert_called_once()
+
+    def test_stopped_cc_snapshot_requires_same_roles_and_verified_historical_image(self) -> None:
+        """后续升级仍能核对停用账号的旧镜像，拒绝活进程、异代回执与不匹配的历史镜像。@return 无。"""
+        job, roles = self._inactive_cc_job()
+        account, environment = job['accounts'][0]['account'], job['accounts'][0]['environment']
+        self.sync._restore_accounts(self.node, self.name, job)
+        with self.fixture.database() as connection:
+            row = dict(connection.execute('SELECT * FROM account_environments WHERE account_id=21').fetchone())
+        release = 'old-account'
+        reference = image_reference('account', release, namespace='ghcr.io/silentflower')
+        for role in roles:
+            role.attrs['Config'] = {'Image': reference}
+            role.attrs['State']['Restarting'] = False
+        job.update(phase='completed', old_container=self.old.id, old_release='old',
+            old_image='sha256:' + '1' * 64, old_account_release=release,
+            config_sha256=hashlib.sha256(self.service.store.get(self.row['id'])['config_json'].encode()).hexdigest(),
+            preparation_before={'account_reference': reference, 'account_image_id': roles[0].attrs['Image'],
+                'account_release': release})
+        directory = self.node.private / 'maintenance'
+        atomic_json(directory / (job['job_id'] + '-container.json'), {'Id': self.old.id, 'Image': job['old_image'],
+            'Config': {'Image': image_reference('control', 'old', namespace='ghcr.io/silentflower'),
+                'Labels': self.old.labels, 'Env': [f'V3_ACCOUNT_IMAGE={reference}', f'V3_ACCOUNT_RELEASE={release}']}})
+        self.sync._save(job)
+        self.service.store.save_preparation(self.row['id'], 1, {'state': 'prepared', 'release': 'new',
+            'account_reference': 'new:account', 'account_release': 'new', 'account_image_id': 'sha256:' + '3' * 64})
+        self.service.local_client.images.get.return_value = Mock(attrs={'Id': 'sha256:' + '3' * 64})
+        self.sync.version = lambda _: '2.1.293'
+        self.node.prepare_environment.return_value = {
+            'protocol': 1, 'node_key': self.row['node_key'],
+            'account_id': 21, 'environment_id': environment['environment_id'], 'gateway_account_id': 23,
+            'assignment_revision': 2, 'generation': 9, 'busy': False, 'state': 'stopped', 'runtime_release': release,
+            'role_status': {'cli': 'exited', 'network': 'exited', 'sender': 'exited'}}
+        with patch.dict('os.environ', {'V3_ACCOUNT_IMAGE': 'new:account'}), \
+                patch('cluster_synchronization.image_config_digest', side_effect=lambda engine, ref: ref):
+            result = self.sync.environment_snapshot(row, account)
+            self.assertEqual({'verified': True, 'image_id': roles[0].attrs['Image'], 'release': release,
+                'reference': reference}, result['origin'])
+            self.assertTrue(result['inactive_stopped'])
+            self.assertEqual(23, result['gateway_account_id'])
+            # 第二次换版时原镜像的证明已归档，本次切换尚在进行。
+            (directory / 'current.json').rename(directory / (job['job_id'] + '.json'))
+            atomic_json(directory / 'current.json', {'phase': 'restoring'})
+            self.assertEqual(result['origin'], self.sync.environment_snapshot(row, account, quiescent=False)['origin'])
+            for change in ({'Pid': 12}, {'Running': True}, {'Restarting': True}):
+                with self.subTest(change=change), patch.dict(roles[1].attrs['State'], change), self.assertRaises(ValueError):
+                    self.sync.environment_snapshot(row, account)
+            with patch.dict(self.node.prepare_environment.return_value, {'generation': 10}), self.assertRaises(NodeSynchronizationWait):
+                self.sync.environment_snapshot(row, account)
+            job['preparation_before']['account_image_id'] = 'sha256:' + '4' * 64
+            atomic_json(directory / (job['job_id'] + '.json'), job)
+            with self.assertRaisesRegex(ValueError, '镜像'):
+                self.sync.environment_snapshot(row, account)
 

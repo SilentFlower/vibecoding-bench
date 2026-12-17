@@ -25,7 +25,7 @@ from cluster_deployment import image_config_digest, node_container_name, track_n
 from cluster_execution import NodeInspection
 from account_isolation import ISOLATION_VERSION, ROLE_COLUMNS, ROLE_LABELS
 from cluster_environment import EnvironmentFence
-from cluster_image_cleanup import cleanup_node_candidates, cleanup_node_images
+from cluster_image_cleanup import cleanup_node_candidates, cleanup_node_images, stopped_account_reference
 from cluster_migration_errors import MigrationFailure
 from cluster_migration_cleanup import MigrationCleanupSchedule, cleanup_terminal_migration
 from cluster_migrations import pristine_target_migration, terminal_migration_page
@@ -1231,16 +1231,74 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
         cli_ok = current['state'] == 'cli_reconcile' or containers['cli'].status == 'running'
         if containers['network'].status != 'running' or containers['sender'].status != 'running' or not cli_ok:
             raise ValueError('原角色恢复代次已变化')
+        self._check_cancelled_fence(node, name, scope)
+        return True
+
+    @staticmethod
+    def _check_cancelled_fence(node, name: str, scope: dict) -> None:
+        """复核原作业在节点上的隔离撤销记录。@param node 节点连接。@param name 控制容器。@param scope 原隔离范围。@return 无。"""
         # 必须复核节点磁盘上同 operation_id 的已撤销隔离证明，即使节点控制容器仍运行旧版代码也不放松防线。
         script = ('import json,sys;from pathlib import Path;from account_runtime import _read_json;'
             'v=json.load(sys.stdin);print(json.dumps(_read_json(Path("/data/environments")'
             '/v["environment_id"]/"runtime/node-fence.json")))')
         marker = json.loads(node._command(shlex.join(['docker', 'exec', '-i', name, 'python3', '-c', script]),
-            data=json.dumps({'environment_id': environment['environment_id']}).encode(),
+            data=json.dumps({'environment_id': scope['environment_id']}).encode(),
             timeout=15, maximum_output=16384))
         if marker != {'protocol': 1, **scope, 'phase': 'cancelled'}:
             raise ValueError('原角色恢复缺少同一操作停止及撤销证明')
-        return True
+
+    @staticmethod
+    def _inactive_cc(config: dict, gateway_id: int) -> bool:
+        """仅接受原绑定的 Claude OAuth 账号和明确的网关状态。@param config 网关回执。@param gateway_id 原绑定。@return 是否禁止唤醒。"""
+        if (not isinstance(config, dict) or type(config.get('account_id')) is not int or config['account_id'] != gateway_id
+                or config.get('platform') != 'claude_code' or config.get('auth_type') != 'oauth'
+                or config.get('status') not in ('active', 'disabled', 'error')):
+            raise ValueError('节点恢复的网关账号身份或状态无效')
+        return config['status'] != 'active'
+
+    def _keep_inactive_stopped(self, node, name: str, job: dict, account: dict, environment: dict) -> None:
+        """核对停用账号的原隔离和实际停机证明，仅同步同一归属、同一代次的中央状态。
+
+        :param node: 原节点连接。
+        :param name: 节点控制容器。
+        :param job: 本次维护作业。
+        :param account: 冻结的账号和分配版本。
+        :param environment: 升级前的原环境。
+        :return: 无，证据不足时中止恢复并保留作业。
+        """
+        scope = EnvironmentFence(operation_id=job['job_id'], node_key=job['node_key'], account_id=account['id'],
+            environment_id=environment['environment_id'], assignment_revision=account['assignment_revision'],
+            generation=environment['generation']).model_dump()
+        if job['fences'].get(str(account['id'])) != scope:
+            raise ValueError('停用账号缺少原作业的隔离范围')
+        self._check_cancelled_fence(node, name, scope)
+        assignment = {'node_id': job['node_id'], 'node_key': job['node_key'], 'revision': account['assignment_revision']}
+        if not self.service.remote_stopped_release(account, environment, self.runtime, assignment):
+            raise ValueError('停用账号的节点停机回执与原环境不一致')
+        # 恢复旧作业时不会重新执行排空阶段的 _rows，仍须尊重在途交接和刷新。
+        owner = getattr(self.runtime, 'credential_ownership', None)
+        if owner and ownership_blocks_maintenance(owner.state(account['id'])):
+            raise NodeSynchronizationWait('节点账号仍有凭据交接或刷新待确认')
+        # 重试可能已写入 stopped。节点检查期间若发生换绑、迁移或重建，旧回执不能覆盖新环境。
+        with self.service.store.lock:
+            connection = self.service.store.database()
+            try:
+                with connection:
+                    changed = connection.execute("""
+                        UPDATE account_environments SET state='stopped'
+                        WHERE environment_id=? AND account_id=? AND generation=? AND state IN ('ready','stopped')
+                          AND container_id IS ? AND sender_container_id IS ? AND network_container_id IS ?
+                          AND EXISTS (SELECT 1 FROM accounts a JOIN account_node_assignments b ON b.account_id=a.id
+                            JOIN cluster_nodes n ON n.id=b.node_id
+                            WHERE a.id=account_environments.account_id AND a.cc2api_account_id=? AND a.deleted_at IS NULL
+                              AND b.node_id=? AND b.revision=? AND b.phase='ready' AND n.node_key=? AND n.deleted_at IS NULL)
+                        """, (environment['environment_id'], account['id'], environment['generation'],
+                        environment['container_id'], environment['sender_container_id'], environment['network_container_id'],
+                        account['cc2api_account_id'], job['node_id'], account['assignment_revision'], job['node_key']))
+                    if changed.rowcount != 1:
+                        raise ValueError('停用账号的节点归属、绑定或环境代次已变化')
+            finally:
+                connection.close()
 
     def _restore_accounts(self, node, name: str, job: dict, *, preserve: bool = True) -> None:
         for item in job['accounts']:
@@ -1261,31 +1319,27 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
             if not selected_release:
                 raise ValueError('节点恢复缺少实际账号镜像来源')
             projected = {key: value for key, value in account.items() if key not in ('assignment_revision', 'assignment_phase')}
-            static_reconcile = self._static_gateway_reconcile_state(account) is not None
-            request = None
-            if static_reconcile:
-                request = self.service.build_preparation(projected, environment, job['node_key'], account['assignment_revision'],
-                    self.runtime, self.gateway, self.quota(account), cli_only=account.get('cc2api_account_id') is None)
-                gateway_config = getattr(request, 'gateway_config', None)
-                if isinstance(gateway_config, dict) and gateway_config.get('status') not in (None, 'active'):
-                    # 静态待重授权账号在网关非 active 时无法由远端 ensure 唤醒；保留已停机现场并同步中央状态，避免节点同步半路失败。
-                    with self.service.store.lock:
-                        connection = self.service.store.database()
-                        try:
-                            with connection:
-                                connection.execute(
-                                    "UPDATE account_environments SET state='stopped' WHERE environment_id=? AND account_id=? AND generation=?",
-                                    (environment['environment_id'], account['id'], environment['generation']))
-                        finally:
-                            connection.close()
-                    continue
-            if preserve and scope and self.service.preparation_capabilities(job['node_id'], name)['restart']:
+            gateway_id = account.get('cc2api_account_id')
+            request = self.service.build_preparation(projected, environment, job['node_key'], account['assignment_revision'],
+                self.runtime, self.gateway, self.quota(account), cli_only=gateway_id is None)
+            # 凭据归属 ready 与网关是否允许唤醒相互独立。复用同一份配置，先判断再启动任何角色。
+            if gateway_id is not None and self._inactive_cc(request.gateway_config, gateway_id):
+                self._keep_inactive_stopped(node, name, job, account, environment)
+                continue
+            if job.get('phase') == 'platform_restoring':
+                # 平台回退只为允许恢复的账号复用原角色，保留原代次。角色缺失交由后续准备流程重建。
+                remote = self.service.docker(job['node_id'])
+                try:
+                    roles = {role: remote.containers.get(environment[column]) for role, column in ROLE_COLUMNS.items()}
+                except NotFound:
+                    pass
+                else:
+                    for role in ('network', 'cli', 'sender'):
+                        roles[role].start()
+            elif preserve and scope and self.service.preparation_capabilities(job['node_id'], name)['restart']:
                 selected = self.service.docker(job['node_id']).images.get(values['V3_ACCOUNT_IMAGE'])
                 if not self._rebuilt_in_job(node, name, job, account, environment, scope, selected.id, selected_release):
                     node.migration_environment(name, {**scope, 'expected_image_id': selected.id}, 'restart-preserved')
-            if request is None:
-                request = self.service.build_preparation(projected, environment, job['node_key'], account['assignment_revision'],
-                    self.runtime, self.gateway, self.quota(account), cli_only=account.get('cc2api_account_id') is None)
             peer = self.service.deliver_preparation(job['node_id'], name, request, operation_id=job['job_id'])
             if frozen_identity and self._cli_identity(node, name, environment, frozen_identity['version']) != frozen_identity['identity']:
                 raise ValueError('节点准备后原CLI设备或账号身份不一致')
@@ -1614,8 +1668,18 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 if (lease.get('active') or lease.get('waiting') or lease.get('lease') or lease.get('holders')
                         or lease.get('importing') or lease.get('tui_pending') is True):
                     raise NodeSynchronizationWait('节点账号API或租约仍在使用')
+        gateway_id = account.get('cc2api_account_id')
+        inactive_stopped = False
+        if (not paused and row['state'] == 'stopped' and gateway_id is not None and account.get('deleted_at') is None
+                and any(row.get(column) for column in ROLE_COLUMNS.values())):
+            config = self.gateway._request('GET', f'/admin/runtime/accounts/{gateway_id}/config')
+            inactive_stopped = self._inactive_cc(config, gateway_id)
+            if inactive_stopped and peer is not None and (peer.get('protocol') != 1
+                    or peer.get('node_key') != node_row['node_key'] or peer.get('state') != 'stopped'
+                    or peer.get('gateway_account_id') != gateway_id or peer.get('assignment_revision') != assignment['revision']):
+                raise ValueError('停机账号的节点状态或归属已变化')
         remote = self.service.docker(node_row['id'])
-        roles, releases, images = {}, set(), set()
+        roles, releases, images, references = {}, set(), set(), set()
         for role, column in ROLE_COLUMNS.items():
             if not row.get(column):
                 continue
@@ -1626,6 +1690,13 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 'vibebench.role': ROLE_LABELS[role]}
             if any(container.labels.get(key) != value for key, value in expected.items()):
                 raise ValueError('远程角色实际归属与中央环境不一致')
+            if inactive_stopped:
+                state = container.attrs['State']
+                if (container.id != row[column] or container.status not in ('exited', 'dead', 'created')
+                        or state.get('Running') is not False or state.get('Restarting') is not False
+                        or type(state.get('Pid')) is not int or state['Pid'] != 0):
+                    raise ValueError('停用账号的原角色尚未确认停止')
+                references.add(container.attrs['Config']['Image'])
             if (staged or paused) and (container.attrs.get('State', {}).get('Running') is not False or container.attrs.get('State', {}).get('Pid') != 0):
                 raise NodeSynchronizationWait('已备份节点的账号角色重新出现活动')
             if peer is not None and peer.get('role_status', {}).get(role) != container.status:
@@ -1650,6 +1721,12 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 # 源角色已按原冻结ID核验并停止，升级保留其原镜像，原迁移恢复时再创建目标角色。
                 reference = container.attrs['Config']['Image']
                 verified = True
+            elif inactive_stopped and references != {reference}:
+                # 保留原角色的真实旧批次，不能把已停止的旧镜像当成当前镜像。
+                directory = self.service.connection(node_row['id']).private / 'maintenance'
+                reference = stopped_account_reference(directory, node_row, self.runtime.deployment, assignment,
+                    row, gateway_id, release, actual)
+                verified = references == {reference}
             elif saved.get('account_reference') == reference and saved.get('account_image_id') == actual:
                 verified = True
             else:
@@ -1661,8 +1738,11 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 verified = self.image_proofs[key]
             if not verified:
                 raise ValueError('远程账号镜像内容与受信来源不一致')
+            if inactive_stopped and peer is not None and peer.get('runtime_release') != release:
+                raise ValueError('停机账号的节点镜像来源与实际容器不一致')
             origin = {'release': release, 'image_id': actual, 'reference': reference, 'verified': True}
         return {**{key: row.get(key) for key in ('environment_id', 'generation', 'state', 'name', 'account_id')},
+            'gateway_account_id': gateway_id, 'assignment_revision': assignment['revision'], 'inactive_stopped': inactive_stopped,
             'node_kind': 'ssh', 'node_id': node_row['id'], 'roles': roles, 'origin': origin, 'blockers': []}
 
     def agy_environment_snapshot(self, row: dict, assignment: dict, *, quiescent: bool = True) -> dict:
@@ -1917,17 +1997,6 @@ print(json.dumps({'paused':valid,'environment':root.exists()}))
                 node.agy_environment(name, scope, 'agy-restore-source')
                 job.setdefault('agy_source_restored', []).append(str(scope['account_id']))
                 self._save(job)
-        # 相同账号镜像仍在原容器时先恢复实际角色，原生命周期可保持原代次；AGY 由 agy-prepare 按容量与状态恢复且不增代次。
-        for item in job['accounts']:
-            environment=item['environment']
-            if environment['state']!='ready':
-                continue
-            try:
-                roles={role:remote.containers.get(environment[column]) for role,column in ROLE_COLUMNS.items()}
-            except NotFound:
-                continue
-            for role in ('network','cli','sender'):
-                roles[role].start()
         self._restore_accounts(node,name,job,preserve=False)
         if not job['old_running']:
             original.stop(timeout=5)

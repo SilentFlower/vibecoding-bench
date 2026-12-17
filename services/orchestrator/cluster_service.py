@@ -1063,6 +1063,34 @@ class ClusterService:
                 add(execution['source_node_key'], record['source_revision'], source_generation, migration_release)
         return result
 
+    def remote_stopped_release(self, account: dict, row: dict, runtime, assignment: dict) -> str | None:
+        """在所属节点锁内核验原账号的实际停机状态，允许中央状态尚待同步。
+
+        :param account: 原工程账号及网关绑定。
+        :param row: 待核对的环境和代次。
+        :param runtime: 中央部署身份。
+        :param assignment: 冻结的节点及分配版本。
+        :return: 已确认停止的账号镜像批次，证据不符时返回 None。
+        """
+        gateway_id = account['cc2api_account_id']
+        request = NodeTransportInspection(node_key=assignment['node_key'], account_id=account['id'],
+            environment_id=row['environment_id'], assignment_revision=assignment['revision'], version='2.1.293',
+            transport_gateway_account=gateway_id, verify_stopped=True)
+        node = self.connection(assignment['node_id'])
+        response = node.prepare_environment(node_container_name(runtime.deployment, assignment['node_key']),
+            request.model_dump(exclude_none=True), inspect=True)
+        if not isinstance(response, dict):
+            return None
+        proof = response.get('stopped')
+        if (response.get('protocol') != 1 or response.get('node_key') != assignment['node_key']
+                or response.get('assignment_revision') != assignment['revision'] or response.get('binding') is not None
+                or not isinstance(proof, dict) or type(proof.get('account_id')) is not int or type(proof.get('generation')) is not int
+                or (proof.get('account_id'), proof.get('environment_id'), proof['generation'])
+                != (gateway_id, row['environment_id'], row['generation'])):
+            return None
+        release = proof.get('release_id')
+        return release if isinstance(release, str) and release else None
+
     def _tui_stopped_scope(self, account: dict, runtime, assignment: dict) -> dict | None:
         def stopped_row():
             connection = self.store.database()
@@ -1081,19 +1109,7 @@ class ClusterService:
         environment = row['environment_id']
         gateway_id = account['cc2api_account_id']
         if assignment['kind'] == 'ssh':
-            request = NodeTransportInspection(node_key=assignment['node_key'], account_id=account['id'],
-                environment_id=environment, assignment_revision=assignment['revision'], version='2.1.293',
-                transport_gateway_account=gateway_id, verify_stopped=True)
-            node = self.connection(assignment['node_id'])
-            response = node.prepare_environment(node_container_name(runtime.deployment, assignment['node_key']),
-                request.model_dump(exclude_none=True), inspect=True)
-            proof = response.get('stopped')
-            if (response.get('protocol') != 1 or response.get('node_key') != assignment['node_key']
-                    or response.get('assignment_revision') != assignment['revision'] or not isinstance(proof, dict)
-                    or (proof.get('account_id'), proof.get('environment_id'), proof.get('generation'))
-                    != (gateway_id, environment, row['generation'])):
-                return None
-            release = proof.get('release_id')
+            release = self.remote_stopped_release(account, row, runtime, assignment)
             endpoint = self._remote_transport_endpoint(runtime, assignment['node_key'], environment, assignment['revision'])
         else:
             with runtime.environment_lock(environment):

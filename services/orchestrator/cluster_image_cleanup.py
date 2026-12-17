@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import time
+from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
 from itertools import chain
@@ -19,6 +20,7 @@ from docker.errors import DockerException, NotFound
 from httpx import AsyncClient, AsyncHTTPTransport, HTTPError
 from requests.exceptions import RequestException
 
+from account_isolation import ROLE_COLUMNS
 from cluster_deployment import image_config_digest, node_container_name
 from runtime_files import atomic_json
 from runtime_names import matches_image_reference
@@ -77,11 +79,10 @@ def _selection(container: dict, preparation: dict, release: str, expected_labels
     return control, _image('account', account_reference, account_release, account_id)
 
 
-def _history(directory: Path, job: dict, row: dict, labels: dict) -> list[tuple[_Image, _Image]]:
+def _installed_images(directory: Path, job: dict, row: dict, labels: dict) -> Iterator[tuple[dict, _Image, _Image]]:
     config_sha = hashlib.sha256(row['config_json'].encode()).hexdigest()
     archives = sorted((path for path in directory.iterdir() if _JOB_FILE.fullmatch(path.name)),
                       key=lambda path: path.lstat().st_mtime_ns, reverse=True)
-    selections = []
     for record in chain((job,), map(_read, archives)):
         if (record.get('phase') != 'completed' or record['node_id'] != row['id']
                 or record['node_key'] != row['node_key'] or record['config_sha256'] != config_sha):
@@ -92,8 +93,41 @@ def _history(directory: Path, job: dict, row: dict, labels: dict) -> list[tuple[
         frozen = _read(directory / (job_id + '-container.json'))
         if frozen['Id'] != record['old_container'] or frozen['Image'] != record['old_image']:
             raise ValueError('节点换版前的容器身份不符')
-        selections.append(_selection(frozen, record.get('preparation_before') or {}, record['old_release'], labels))
-    return selections
+        control, account = _selection(frozen, record.get('preparation_before') or {}, record['old_release'], labels)
+        yield record, control, account
+
+
+def _history(directory: Path, job: dict, row: dict, labels: dict) -> list[tuple[_Image, _Image]]:
+    return [(control, account) for _, control, account in _installed_images(directory, job, row, labels)]
+
+
+def stopped_account_reference(directory: Path, node: dict, deployment: str, assignment: dict, environment: dict,
+                              gateway_id: int, release: str, image_id: str) -> str:
+    """按同一已完成作业的安装凭据和原三角色核对停机环境的历史镜像。
+
+    :param directory: 原节点维护目录。
+    :param node: 当前节点记录。
+    :param deployment: 部署身份。
+    :param assignment: 原账号分配。
+    :param environment: 已核实停机的环境。
+    :param gateway_id: 当前网关绑定。
+    :param release: 三角色共同的实际发行批次。
+    :param image_id: 三角色共同的实际镜像 ID。
+    :return: 该节点原先安装并核验过的精确账号镜像引用。
+    """
+    labels = {'vibebench.product': 'v3', 'vibebench.deployment': deployment,
+        'vibebench.cluster-node': node['node_key'], 'vibebench.role': 'node-control'}
+    # 只读到命中的换版记录。旧回执若缺少原账号镜像 ID，不能单凭标签认定来源。
+    for record, _, image in _installed_images(directory, _read(directory / 'current.json'), node, labels):
+        if image.release != release or image.image_id != image_id or not image.image_id:
+            continue
+        for item in record['accounts']:
+            account, original = item['account'], item['environment']
+            if (account['id'] == environment['account_id'] and account.get('cc2api_account_id') == gateway_id
+                    and account['assignment_revision'] == assignment['revision']
+                    and all(original[k] == environment[k] for k in ('environment_id', 'account_id', 'generation', *ROLE_COLUMNS.values()))):
+                return image.reference
+    raise ValueError('远程停机账号缺少原三角色与历史镜像的匹配证明')
 
 
 def _candidate_references(remote, image: _Image, proof: dict | None = None) -> list[str] | None:
