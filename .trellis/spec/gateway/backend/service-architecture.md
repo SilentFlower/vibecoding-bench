@@ -2285,7 +2285,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 ### 2. Signatures
 
 - `POST /admin/accounts`、`PUT /admin/accounts/{id}`、账号详情和列表使用 `client_system_prompt_policy`。AGY 的值为 `independent`、`user_reminder`、`ignore` 或 `native_with_extensions`。兼容旧管理字段 `agy_system_prompt_as_user_reminder: boolean`。同次保存同时传两个字段时，显式动作优先。第 10 版列的 0 对应独立系统段，1 对应用户提醒。忽略覆盖由第 18 版列独立保存。
-- 第四档「保留客户端扩展上下文」使用三个可选布尔字段。按顺序分别为 `agy_keep_model_identity`（模型、型号和知识截止时间）、`agy_keep_git_attribution`（提交及 PR 署名）、`agy_keep_token_budget`（剩余令牌）。账号页在第四档下提供统一折叠入口。三项默认关闭，开启表示保留，省略时保留已存值。见[账号字段同步](settings-database.md#account-字段同步)。
+- 第四档「保留客户端扩展上下文」使用四个可选布尔字段。按顺序分别为 `agy_keep_model_identity`（模型、型号和知识截止时间）、`agy_keep_git_attribution`（提交及 PR 署名）、`agy_keep_token_budget`（剩余令牌）、`agy_keep_builtin_claude_skills`（技能清单中的 `update-config`、`keybindings-help`、`claude-api` 三项内置辅助技能）。账号页在第四档下提供统一折叠入口。四项默认关闭，开启表示保留，省略时保留已存值。见[账号字段同步](settings-database.md#account-字段同步)。
 - AGY 账号创建、局部更新及回读使用独立字段 `agy_progress_prompt`，取值为 `off`、`system` 或 `user_reminder`。创建缺省为 `off`，局部更新省略时保留已存选择。
 - AGY 1.5.20 在省略客户端指令或选择 `ignore` 时使用原生 CLI 的默认提示段，按本次运行填充环境信息。工具声明沿用调用方工具；同形体设置只处理调用方提交的系统文本。
 - `AgySubmission.system_prompt_policy` 的 `schema_version=1` 增加可选 `user_reminder_index`，为 `contents` 的非负下标。启用同形体仍由 `enabled` 表示。原生回执沿现有字段，用户提醒落点使用 `source="cortex_user_reminder"`。

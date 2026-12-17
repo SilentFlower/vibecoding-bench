@@ -402,13 +402,15 @@ const agyExtensionItems = [
   { key: 'agy_keep_model_identity', label: '客户端模型身份', detail: '保留客户端声明的模型名称、型号和知识截止时间。' },
   { key: 'agy_keep_git_attribution', label: 'Git 提交和 PR 自动署名', detail: '保留客户端附带的提交和拉取请求署名提示。' },
   { key: 'agy_keep_token_budget', label: '剩余令牌提示', detail: '保留客户端上报的剩余令牌数（total_tokens）。' },
+  { key: 'agy_keep_builtin_claude_skills', label: 'Claude Code 内置辅助技能', detail: '保留技能清单里的 update-config、keybindings-help、claude-api 三项提示。' },
 ] as const;
-/** 兼容旧账号和新建表单。@param account 已保存的账号，可省略。@return 三个独立的表单值。 */
+/** 兼容旧账号和新建表单。@param account 已保存的账号，可省略。@return 四个独立的表单值。 */
 function agyExtensionValues(account?: Account) {
   return {
     agy_keep_model_identity: account?.agy_keep_model_identity ?? false,
     agy_keep_git_attribution: account?.agy_keep_git_attribution ?? false,
     agy_keep_token_budget: account?.agy_keep_token_budget ?? false,
+    agy_keep_builtin_claude_skills: account?.agy_keep_builtin_claude_skills ?? false,
   };
 }
 /** 表单数据 */
@@ -2159,7 +2161,7 @@ async function copyText(text: string, event?: MouseEvent) {
             <p v-else class="form-help">Messages 和 Gemini 的客户端系统提示词作为独立系统指令发送。</p>
             <details v-if="form.client_system_prompt_policy === 'native_with_extensions'" class="agy-extension-items">
               <summary>客户端扩展条目<span>已开启 {{ enabledAgyExtensions }}/{{ agyExtensionItems.length }}</span><ChevronRight :size="14" /></summary>
-              <p class="form-help">三项默认关闭。勾选后保留对应提示。AGY 自动压缩后按已筛选的内容恢复会话扩展。</p>
+              <p class="form-help">四项默认关闭。勾选后保留对应提示。AGY 自动压缩后按已筛选的内容恢复会话扩展。</p>
               <Checkbox v-for="item in agyExtensionItems" :key="item.key" v-model="form[item.key]" class="account-check">
                 <strong>{{ item.label }}</strong><small>{{ item.detail }}</small>
               </Checkbox>

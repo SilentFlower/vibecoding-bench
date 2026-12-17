@@ -90,6 +90,7 @@ export interface Account {
   agy_keep_model_identity?: boolean
   agy_keep_git_attribution?: boolean
   agy_keep_token_budget?: boolean
+  agy_keep_builtin_claude_skills?: boolean
   agy_progress_prompt?: AgyProgressPrompt
   agy_subagent_prompt?: AccountPromptPlacement
   agy_auto_compact_override?: string

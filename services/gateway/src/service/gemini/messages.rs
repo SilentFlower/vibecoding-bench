@@ -117,6 +117,57 @@ fn model_identity_line(line: &str) -> bool {
     !name.is_empty() && !model.is_empty() && !model.contains(char::is_whitespace)
 }
 
+/// AGY V2 默认省略的 Claude Code 专属内置辅助技能名称。
+const BUILTIN_CLAUDE_SKILLS: [&str; 3] = ["update-config", "keybindings-help", "claude-api"];
+const SKILL_LIST_HEADER: &str = "The following skills are available for use with the Skill tool:";
+
+/// 识别技能清单中的指定内置辅助技能条目，仅匹配精确名称前缀。
+/// @param line 不含换行符的单行正文。@return 命中默认省略的三项内置技能时为真。
+fn builtin_claude_skill_line(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("- ") else {
+        return false;
+    };
+    BUILTIN_CLAUDE_SKILLS.iter().any(|name| {
+        rest.strip_prefix(name)
+            .is_some_and(|after| after.starts_with(':'))
+    })
+}
+
+/// 预判当前技能清单是否全部命中待省略内置项，避免删光后残留孤立标题行。
+/// @param ahead 标题行之后的剩余行迭代器副本。@return 至少有一项且全部待省略时为真。
+fn skill_list_all_omitted(mut ahead: std::iter::Peekable<std::str::SplitInclusive<'_, char>>) -> bool {
+    let mut saw_item = false;
+    let mut allow_blank = true;
+    for next in ahead.by_ref() {
+        let content = next.trim_end_matches(['\r', '\n']);
+        if content.is_empty() {
+            if allow_blank {
+                allow_blank = false;
+                continue;
+            }
+            break;
+        }
+        if !content.starts_with("- ") {
+            break;
+        }
+        allow_blank = false;
+        saw_item = true;
+        if !builtin_claude_skill_line(content) {
+            return false;
+        }
+    }
+    saw_item
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SkillListState {
+    None,
+    /// 刚看到技能列表标题，允许紧跟一个空白分隔行再出现 `- ` 条目。
+    Header,
+    /// 正在扫描技能清单的 `- ` 条目行。
+    Items,
+}
+
 /// 用同一次扫描识别客户端独立段落和检查点边界，避免把 Hook 示例中的标签误当作分隔符。
 /// @param text 消息级原文。@param stable 当前分片是否属于会话开头。@param options 账号选择。
 /// @param fragments 按实际交付顺序接收稳定部分和当轮部分。
@@ -131,6 +182,7 @@ fn append_extension_text<'a>(
     let mut offset = 0;
     let mut paragraph = true;
     let mut fence: Option<&str> = None;
+    let mut skill_list = SkillListState::None;
     let mut lines = text.split_inclusive('\n').peekable();
     let mut push = |stable, fragment: Cow<'a, str>| {
         if !fragment.trim().is_empty() {
@@ -180,6 +232,50 @@ fn append_extension_text<'a>(
                 value.push_str(&text[offset..]);
             }
             break;
+        }
+        if in_code || fence.is_some() {
+            skill_list = SkillListState::None;
+        } else if content == SKILL_LIST_HEADER {
+            if !options.builtin_claude_skills && skill_list_all_omitted(lines.clone()) {
+                // 清单里只有被省略的内置技能时，一并跳过标题及自带分隔空行。
+                filtered.get_or_insert_with(|| text[start..offset].to_owned());
+                offset += line.len();
+                let mut allow_blank = true;
+                while let Some(next) = lines.peek() {
+                    let next_content = next.trim_end_matches(['\r', '\n']);
+                    if next_content.is_empty() {
+                        offset += lines.next().unwrap().len();
+                        if allow_blank {
+                            allow_blank = false;
+                            continue;
+                        }
+                        break;
+                    }
+                    if !next_content.starts_with("- ") {
+                        break;
+                    }
+                    allow_blank = false;
+                    offset += lines.next().unwrap().len();
+                }
+                paragraph = true;
+                skill_list = SkillListState::None;
+                continue;
+            }
+            skill_list = SkillListState::Header;
+        } else if skill_list != SkillListState::None {
+            if content.starts_with("- ") {
+                skill_list = SkillListState::Items;
+                if !options.builtin_claude_skills && builtin_claude_skill_line(content) {
+                    filtered.get_or_insert_with(|| text[start..offset].to_owned());
+                    offset += line.len();
+                    paragraph = false;
+                    continue;
+                }
+            } else if content.is_empty() && skill_list == SkillListState::Header {
+                skill_list = SkillListState::Items;
+            } else {
+                skill_list = SkillListState::None;
+            }
         }
         paragraph = content.is_empty();
         if budget && !options.token_budget

@@ -3208,9 +3208,13 @@ def verify_client_extensions(request, wait_idle, request_ids):
     generated['messages'][0]['content'].insert(1, {'type': 'text', 'text': git})
     generated['messages'][1]['content'][0]['text'] = mixed.replace(
         '# Environment\n', f'# Environment\n\n{identity}\n\n').replace(
+        'The following skills are available:\n- exact-Skill: DESC_ONE\n',
+        'The following skills are available for use with the Skill tool:\n'
+        '- update-config: BUILTIN_CFG\n- keybindings-help: BUILTIN_KEY\n'
+        '- claude-api: BUILTIN_API\n- exact-Skill: DESC_ONE\n').replace(
         'UserPromptSubmit', f'\n{budget}\n\nUserPromptSubmit')
-    fields = ['agy_keep_model_identity', 'agy_keep_git_attribution', 'agy_keep_token_budget']
-    for mask in range(8):
+    fields = ['agy_keep_model_identity', 'agy_keep_git_attribution', 'agy_keep_token_budget', 'agy_keep_builtin_claude_skills']
+    for mask in range(16):
         choices = {name: bool(mask & (1 << i)) for i, name in enumerate(fields)}
         if mask:
             status, raw = request('/admin/accounts/1', choices, admin=True)
@@ -3221,10 +3225,11 @@ def verify_client_extensions(request, wait_idle, request_ids):
         require(report.get('client_extension_checkpoint') is True and 'TOP_' not in json.dumps(wire)
                 and all(user.count(mark) == 1 for mark in ('exact-Skill', 'PROJECT_ONE', 'HOOK_ONE', 'START_ONE')),
                 f'第 {mask} 组波及其他扩展')
-        for mark, bit in [(identity, 1), ('AUTO_AUTHOR', 2), ('AUTO_PR_NOTE', 2), (budget, 4)]:
+        for mark, bit in [(identity, 1), ('AUTO_AUTHOR', 2), ('AUTO_PR_NOTE', 2), (budget, 4),
+                          ('BUILTIN_CFG', 8), ('BUILTIN_KEY', 8), ('BUILTIN_API', 8)]:
             require(user.count(mark) == int(bool(mask & bit)), f'第 {mask} 组的第 {bit} 项不符')
     status, _ = request('/admin/accounts/1', dict.fromkeys(fields, False), admin=True)
-    require(status == 200, '恢复三个条目的默认值失败')
+    require(status == 200, '恢复四个条目的默认值失败')
     # 摘要后单独的自动提醒被关闭，后面的稳定清单仍属于原用户轮。
     summary = ('This session is being continued from a previous conversation that ran out of context. '
                'The summary below covers the earlier portion of the conversation.\n\nSummary:\n合成摘要')

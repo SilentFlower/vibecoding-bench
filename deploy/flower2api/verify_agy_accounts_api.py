@@ -256,7 +256,7 @@ def main(slow: bool = False):
             extensions = 'native_with_extensions'
             private = 'agy_v2_preserve_client_context'
             assert created[policy] == 'independent' and private not in created and private not in cc
-            switches = ['agy_keep_model_identity', 'agy_keep_git_attribution', 'agy_keep_token_budget']
+            switches = ['agy_keep_model_identity', 'agy_keep_git_attribution', 'agy_keep_token_budget', 'agy_keep_builtin_claude_skills']
             for name in switches:
                 assert created[name] is False and name not in cc
                 request('PUT', f"/admin/accounts/{cc['id']}", {name: True}, 400)
@@ -283,13 +283,13 @@ def main(slow: bool = False):
                 switches[1]: True,
             }, 201)
             assert experiment[reminder] is True and experiment[policy] == extensions
-            assert [experiment[key] for key in switches] == [False, True, False]
+            assert [experiment[key] for key in switches] == [False, True, False, False]
             path = f"/admin/accounts/{experiment['id']}"
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-                list(executor.map(lambda key: request('PUT', path, {key: True}), switches[::2]))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
+                list(executor.map(lambda key: request('PUT', path, {key: True}), [switches[0], switches[2], switches[3]]))
             assert all(request('GET', path)[key] for key in switches)
             saved = request('PUT', path, {switches[1]: False})
-            assert [saved[key] for key in switches] == [True, False, True]
+            assert [saved[key] for key in switches] == [True, False, True, True]
             assert request('PUT', path, {'priority': 17})[policy] == extensions
             assert request('GET', path)[policy] == extensions
             listed = request('GET', '/admin/accounts?platform=antigravity')['data']

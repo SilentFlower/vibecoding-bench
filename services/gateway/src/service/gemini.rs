@@ -16835,6 +16835,114 @@ fn extension_identity_preserves_origins_and_tool_results() {
     );
 }
 
+/// 核对内置辅助技能过滤开关：关闭时只精确移除技能清单中的三项，不波及自定义技能、代码块、Hook 与用户正文；
+/// 清单全为内置项时连同标题省略；开启时原样保留，且重读摘要随开关准确区分。@return 无。
+#[cfg(test)]
+#[test]
+fn client_extension_filters_builtin_claude_skills_only_in_skill_list() {
+    let build = |desc: &str| {
+        let system = format!(
+            "SessionStart hook additional context: START_MARK\n\
+             ```markdown\n\
+             The following skills are available for use with the Skill tool:\n\
+             - update-config: FENCE_KEEP\n\
+             ```\n\n\
+             The following skills are available for use with the Skill tool:\n\n\
+             - update-config: {desc}\n\
+             - keybindings-help: BUILTIN_KEY\n\
+             - claude-api: BUILTIN_API\n\
+             - update-config-extra: CUSTOM_PREFIX_KEEP\n\
+             - flower-loop: CUSTOM_SKILL_KEEP\n\n\
+             UserPromptSubmit hook additional context: HOOK_START\n\
+             - claude-api: HOOK_KEEP"
+        );
+        messages::convert_request(&json!({
+            "messages": [
+                {"role": "user", "content": "请检查 - update-config: USER_KEEP"},
+                {"role": "system", "content": system}
+            ]
+        }))
+        .unwrap()
+    };
+    let a = build("BUILTIN_CFG_A");
+    let b = build("BUILTIN_CFG_B");
+
+    // 默认关闭（builtin_claude_skills=false）：精准移除技能清单中的三项，其他来源完整保留。
+    let mut policy = AgySystemPromptPolicy::default();
+    policy.use_native_defaults = true;
+    policy.client_extensions = Some(AgyClientExtensions::default());
+    let wire_off =
+        agy_model_body(a.body.clone(), &mut policy, &a.system_context, true).unwrap();
+    let sent_off = wire_off["contents"][0]["parts"][1]["text"].as_str().unwrap();
+    let hook_off = wire_off["contents"][0]["parts"][2]["text"].as_str().unwrap();
+    assert!(!sent_off.contains("BUILTIN_CFG_A"));
+    assert!(!sent_off.contains("BUILTIN_KEY"));
+    assert!(!sent_off.contains("BUILTIN_API"));
+    assert!(sent_off.contains("FENCE_KEEP"));
+    assert!(sent_off.contains("CUSTOM_PREFIX_KEEP"));
+    assert!(sent_off.contains("CUSTOM_SKILL_KEEP"));
+    assert!(sent_off.contains("The following skills are available for use with the Skill tool:"));
+    assert!(hook_off.contains("HOOK_KEEP"));
+    assert!(wire_off["contents"][0]["parts"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("USER_KEEP"));
+    assert_eq!(
+        extension_body_key(&a.body, &a.system_context, None, Some(AgyClientExtensions::default())),
+        extension_body_key(&b.body, &b.system_context, None, Some(AgyClientExtensions::default()))
+    );
+
+    // 开启（builtin_claude_skills=true）：完整保留三项，且描述变更会影响重读摘要。
+    let keep = AgyClientExtensions {
+        builtin_claude_skills: true,
+        ..Default::default()
+    };
+    let mut policy_on = AgySystemPromptPolicy::default();
+    policy_on.use_native_defaults = true;
+    policy_on.client_extensions = Some(keep);
+    let wire_on =
+        agy_model_body(a.body.clone(), &mut policy_on, &a.system_context, true).unwrap();
+    let sent_on = wire_on["contents"][0]["parts"][1]["text"].as_str().unwrap();
+    assert!(sent_on.contains("BUILTIN_CFG_A"));
+    assert!(sent_on.contains("BUILTIN_KEY"));
+    assert!(sent_on.contains("BUILTIN_API"));
+    assert_ne!(
+        extension_body_key(&a.body, &a.system_context, None, Some(keep)),
+        extension_body_key(&b.body, &b.system_context, None, Some(keep))
+    );
+
+    // 技能清单仅含这三项内置技能时，关闭开关后连同标题行一并省略，不残留空标题。
+    let only_builtin = messages::convert_request(&json!({
+        "messages": [
+            {"role": "user", "content": "你好"},
+            {"role": "system", "content": "SessionStart hook additional context: ONLY_START\n\n\
+                The following skills are available for use with the Skill tool:\n\
+                - update-config: A\n\
+                - keybindings-help: B\n\
+                - claude-api: C\n\n\
+                # Environment\nLinux"}
+        ]
+    }))
+    .unwrap();
+    let mut policy_only = AgySystemPromptPolicy::default();
+    policy_only.use_native_defaults = true;
+    policy_only.client_extensions = Some(AgyClientExtensions::default());
+    let wire_only = agy_model_body(
+        only_builtin.body.clone(),
+        &mut policy_only,
+        &only_builtin.system_context,
+        true,
+    )
+    .unwrap();
+    let sent_only = wire_only["contents"][0]["parts"][1]["text"]
+        .as_str()
+        .unwrap();
+    assert!(sent_only.contains("ONLY_START"));
+    assert!(sent_only.contains("# Environment"));
+    assert!(!sent_only.contains("The following skills are available for use with the Skill tool:"));
+    assert!(!sent_only.contains("update-config"));
+}
+
 /// 保留追问的文图与尾随空白，避免原生终端将最后一行空白当作完整本轮。@return 无。
 #[cfg(test)]
 #[test]

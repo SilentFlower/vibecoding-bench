@@ -262,6 +262,15 @@
       "predecessor": 28,
       "rollback_mode": "compatible",
       "version": 29
+    },
+    {
+      "checksum": "8808a492f6eff1badbd091f5a3f11499693b71293485ef10da00c8ce78e54a96",
+      "engine": "sqlite",
+      "id": "gateway.agy-builtin-skills.30",
+      "kind": "schema",
+      "predecessor": 29,
+      "rollback_mode": "compatible",
+      "version": 30
     }
   ]
 }

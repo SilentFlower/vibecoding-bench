@@ -698,6 +698,7 @@ fn account_api_value(account: &Account) -> Value {
         row.remove("agy_keep_model_identity");
         row.remove("agy_keep_git_attribution");
         row.remove("agy_keep_token_budget");
+        row.remove("agy_keep_builtin_claude_skills");
     }
     if account.is_antigravity() {
         if let Some(row) = value.as_object_mut() {
@@ -738,6 +739,7 @@ struct CreateAccountRequest {
     agy_keep_model_identity: Option<bool>,
     agy_keep_git_attribution: Option<bool>,
     agy_keep_token_budget: Option<bool>,
+    agy_keep_builtin_claude_skills: Option<bool>,
     agy_progress_prompt: Option<AgyProgressPrompt>,
     agy_subagent_prompt: Option<AccountPromptPlacement>,
     agy_auto_compact_override: Option<String>,
@@ -1455,7 +1457,8 @@ async fn create_account(
     if platform != "antigravity"
         && (req.agy_keep_model_identity.is_some()
             || req.agy_keep_git_attribution.is_some()
-            || req.agy_keep_token_budget.is_some())
+            || req.agy_keep_token_budget.is_some()
+            || req.agy_keep_builtin_claude_skills.is_some())
     {
         return Err(AppError::BadRequest(
             "客户端扩展条目仅适用于 AGY 账号".into(),
@@ -1515,6 +1518,7 @@ async fn create_account(
             model_identity: req.agy_keep_model_identity.unwrap_or_default(),
             git_attribution: req.agy_keep_git_attribution.unwrap_or_default(),
             token_budget: req.agy_keep_token_budget.unwrap_or_default(),
+            builtin_claude_skills: req.agy_keep_builtin_claude_skills.unwrap_or_default(),
         },
         agy_progress_prompt: req.agy_progress_prompt.unwrap_or_default(),
         agy_subagent_prompt: req.agy_subagent_prompt.unwrap_or_default(),
@@ -1877,6 +1881,7 @@ async fn update_account(
         "agy_keep_model_identity",
         "agy_keep_git_attribution",
         "agy_keep_token_budget",
+        "agy_keep_builtin_claude_skills",
     ]
     .iter()
     .any(|field| updates.get(*field).is_some())

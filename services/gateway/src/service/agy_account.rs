@@ -1943,6 +1943,7 @@ impl AccountService {
             "agy_keep_model_identity",
             "agy_keep_git_attribution",
             "agy_keep_token_budget",
+            "agy_keep_builtin_claude_skills",
             "agy_progress_prompt",
             "agy_subagent_prompt",
             "agy_auto_compact_override",

@@ -258,22 +258,32 @@ pub struct AgyClientExtensions {
     /// 保留客户端报告的剩余令牌提示。
     #[serde(rename = "agy_keep_token_budget")]
     pub token_budget: bool,
+    /// 保留客户端内置的 Claude Code 辅助技能提示（update-config、keybindings-help、claude-api）。
+    #[serde(rename = "agy_keep_builtin_claude_skills")]
+    pub builtin_claude_skills: bool,
 }
 
 impl AgyClientExtensions {
-    /// 以固定位序存放原工具轮的选择。@return 模型、署名、令牌依次占最低三位。
+    /// 以固定位序存放原工具轮的选择。@return 模型、署名、令牌、内置技能依次占最低四位（0..=15）。
     pub(crate) fn mask(self) -> i32 {
         i32::from(self.model_identity)
             | (i32::from(self.git_attribution) << 1)
             | (i32::from(self.token_budget) << 2)
+            | (i32::from(self.builtin_claude_skills) << 3)
     }
 
-    /// 解码已由数据库约束的工具轮选择。@param mask 原始三位值。@return 当时的三个开关。
+    /// 兼容第 29 版 `options` 列的低三位掩码（0..=7）。@return 模型、署名、令牌三位值。
+    pub(crate) fn legacy_mask(self) -> i32 {
+        self.mask() & 7
+    }
+
+    /// 解码已由数据库约束的工具轮选择。@param mask 原始四位值。@return 当时的四个开关。
     pub(crate) fn from_mask(mask: i32) -> Self {
         Self {
             model_identity: mask & 1 != 0,
             git_attribution: mask & 2 != 0,
             token_budget: mask & 4 != 0,
+            builtin_claude_skills: mask & 8 != 0,
         }
     }
 }

@@ -20,8 +20,8 @@ use super::{AGY_REQUEST_SECONDS, AGY_TOOL_WAIT_LIMIT, SubmittedToolInput};
 pub(super) struct FollowupKeys {
     pub(super) applied: String,
     pub(super) ignored: String,
-    // 每项由首次派发的三个开关选择。身份包含选择本身，避免拿关闭项的投影匹配已开启的原响应。
-    extensions: Box<[String; 8]>,
+    // 每项由首次派发的四个开关选择。身份包含选择本身，避免拿关闭项的投影匹配已开启的原响应。
+    extensions: Box<[String; 16]>,
     pub(super) legacy: String,
 }
 
@@ -158,7 +158,7 @@ impl BatchKey {
         let prefix = digest(("tui_followup_input", &parent.key, input.digest));
         let ignored = digest(("tui_followup_default", &prefix, options));
         let applied = digest(("tui_followup_system", &ignored, system));
-        let extensions: Box<[String; 8]> = Box::new(from_fn(|mask| {
+        let extensions: Box<[String; 16]> = Box::new(from_fn(|mask| {
             let options = AgyClientExtensions::from_mask(mask as i32);
             digest((
                 "tui_followup_extensions",
@@ -167,9 +167,9 @@ impl BatchKey {
                 extensions(options),
             ))
         }));
-        // 同一入站请求在不同策略间仍只有一个赢家。旧系统词键会省略动态令牌及用户提醒，
-        // 以三项全开的投影补齐这些差异。实际忽略的条目仍由选中的批次主键去重。
-        let request = digest((&applied, &extensions[7]));
+        // 同一入站请求在不同策略间仍只有一个赢家。旧系统词键会省略动态令牌、内置技能及用户提醒，
+        // 以四项全开的投影补齐这些差异。实际忽略的条目仍由选中的批次主键去重。
+        let request = digest((&applied, &extensions[15]));
         Self {
             prefix,
             exact: applied.clone(),
@@ -398,12 +398,15 @@ impl ReceiptStore {
         }
         // 工具发布和独立追问首次发送都经过此处。只有主键的赢家能在同一事务写入选项。
         if let Some(options) = receipt.client_extensions {
-            sqlx::query("INSERT INTO agy_tool_client_extensions(batch_key,options) VALUES ($1,$2)")
-                .bind(&key.exact)
-                .bind(options.mask())
-                .execute(&mut *connection)
-                .await
-                .map_err(storage_error)?;
+            sqlx::query(
+                "INSERT INTO agy_tool_client_extensions(batch_key,options,builtin_claude_skills) VALUES ($1,$2,$3)",
+            )
+            .bind(&key.exact)
+            .bind(options.legacy_mask())
+            .bind(i32::from(options.builtin_claude_skills))
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
         }
         Ok(true)
     }
@@ -415,9 +418,9 @@ impl ReceiptStore {
             // 同时查找原请求、全部忽略、仅保留扩展以及升级前的全文键。无可接回的未决追问
             // 即使元数据改变，仍需按原输入核对；已成功的其它有效选项则保留独立身份。
             let mut query = sqlx::query(
-                "WITH variants(id) AS (VALUES ($6),($7),($8),($9),($10),($11),($12),($13))
+                "WITH variants(id) AS (VALUES ($6),($7),($8),($9),($10),($11),($12),($13),($14),($15),($16),($17),($18),($19),($20),($21))
                  SELECT batch_key,call_shape,token_id,account_id,session_scope,source_id,source_closed,attempt_id,body_key,phase,recovered,signature_keys,
-                 COALESCE((SELECT options FROM agy_tool_client_extensions e WHERE e.batch_key=r.batch_key), -1) AS extension_options
+                 COALESCE((SELECT options + builtin_claude_skills * 8 FROM agy_tool_client_extensions e WHERE e.batch_key=r.batch_key), -1) AS extension_options
                  FROM agy_tool_receipts r
                  WHERE expires_ms > $5 AND (batch_key IN ($1,$2,$3) OR batch_key IN (SELECT id FROM variants)
                      OR (prefix_key=$4 AND (body_key=$2 OR body_key IN (SELECT id FROM variants) OR phase IN ('sending','failed'))))
@@ -442,7 +445,7 @@ impl ReceiptStore {
             .map_or(key.exact.as_str(), |(exact, _)| exact);
         let rows = sqlx::query(
             "SELECT batch_key,call_shape,token_id,account_id,session_scope,source_id,source_closed,attempt_id,body_key,phase,recovered,signature_keys,
-                 COALESCE((SELECT options FROM agy_tool_client_extensions e WHERE e.batch_key=r.batch_key), -1) AS extension_options
+                 COALESCE((SELECT options + builtin_claude_skills * 8 FROM agy_tool_client_extensions e WHERE e.batch_key=r.batch_key), -1) AS extension_options
              FROM agy_tool_receipts r
              WHERE expires_ms > $4 AND (batch_key IN ($1,$5) OR (call_key=$2 AND $2<>'')
                  OR (prefix_key=$3 AND ($2='' OR call_key='')))
@@ -468,7 +471,7 @@ impl ReceiptStore {
     ) -> Result<Option<Receipt>, AppError> {
         let row = sqlx::query(
             "SELECT batch_key,call_shape,token_id,account_id,session_scope,source_id,source_closed,attempt_id,body_key,phase,recovered,signature_keys,
-             COALESCE((SELECT options FROM agy_tool_client_extensions e WHERE e.batch_key=receipt.batch_key), -1) AS extension_options
+             COALESCE((SELECT options + builtin_claude_skills * 8 FROM agy_tool_client_extensions e WHERE e.batch_key=receipt.batch_key), -1) AS extension_options
              FROM agy_tool_receipts receipt
              WHERE prefix_key=$1 AND token_id=$2 AND call_key='' AND expires_ms>$3
                AND NOT EXISTS (SELECT 1 FROM agy_tool_receipts successor WHERE successor.prefix_key=$1
@@ -607,11 +610,12 @@ impl ReceiptStore {
         {
             // 非扩展尝试恢复切入扩展账号时，与发送权 CAS 原子落盘本次锁定的扩展选择。
             sqlx::query(
-                "INSERT INTO agy_tool_client_extensions(batch_key,options) VALUES ($1,$2)
+                "INSERT INTO agy_tool_client_extensions(batch_key,options,builtin_claude_skills) VALUES ($1,$2,$3)
                  ON CONFLICT(batch_key) DO NOTHING",
             )
             .bind(&previous.key)
-            .bind(options.mask())
+            .bind(options.legacy_mask())
+            .bind(i32::from(options.builtin_claude_skills))
             .execute(&mut *db)
             .await
             .map_err(storage_error)?;
@@ -931,8 +935,8 @@ mod tests {
             .await
             .unwrap();
         assert!(restarted.find(&applied).await.unwrap().is_none());
-        // 以全关、部分保留和全开分别认领。别的策略不得并发发送相同来文，撤回后选择随父行删除。
-        for mask in [0, 4, 7] {
+        // 以全关、部分保留、第四位开关和全开分别认领。别的策略不得并发发送相同来文，撤回后选择随父行删除。
+        for mask in [0, 4, 7, 8, 13, 15] {
             let selection = AgyClientExtensions::from_mask(mask);
             let mut extension = applied.clone();
             extension.exact = applied

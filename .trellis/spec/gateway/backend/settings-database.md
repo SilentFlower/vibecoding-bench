@@ -213,7 +213,7 @@ apps/web/src/components/Accounts.vue
 
 `gateway.agy-client-extensions.29` 与 PostgreSQL 初始化为 `accounts` 添加 `agy_v2_preserve_client_context`、`agy_keep_model_identity`、`agy_keep_git_attribution`、`agy_keep_token_budget`。四列均为 `INTEGER NOT NULL DEFAULT 0`，限定 0 或 1。第一列只在网关内部使用。选择 [AGY 第四档](service-architecture.md#scenario-agy-账号级系统提示词位置) 时置 1，保留第 10、18 版选择供 V1 使用。切回原三档时清除此覆盖位。其他字段局部更新、切换内核与重复迁移均保留已存选项。
 
-为兼容旧版按列序写入的工具回执，另建 `agy_tool_client_extensions(batch_key TEXT PRIMARY KEY NOT NULL REFERENCES agy_tool_receipts(batch_key) ON DELETE CASCADE, options INTEGER NOT NULL DEFAULT 0 CHECK(options BETWEEN 0 AND 7))`。掩码最低三位依次为模型、署名、令牌。存在且值为 0 表示第四档全关，缺行沿用原回执。扩展选项随批次同事务登记，撤回或过期时随主记录清除。用 `agy_client_extensions_migration_sqlite`、`agy_client_extensions_migration_postgres` 和双库回执测试核对升级、重跑、旧式写入、抢占及级联清理。
+为兼容旧版按列序写入的工具回执，另建 `agy_tool_client_extensions(batch_key TEXT PRIMARY KEY NOT NULL REFERENCES agy_tool_receipts(batch_key) ON DELETE CASCADE, options INTEGER NOT NULL DEFAULT 0 CHECK(options BETWEEN 0 AND 7))`。掩码最低三位依次为模型、署名、令牌。存在且值为 0 表示第四档全关，缺行沿用原回执。扩展选项随批次同事务登记，撤回或过期时随主记录清除。第 30 版迁移 `gateway.agy-builtin-skills.30` 与 PostgreSQL 初始化继续为 `accounts` 补列 `agy_keep_builtin_claude_skills`、为 `agy_tool_client_extensions` 补列 `builtin_claude_skills`（均为 `INTEGER NOT NULL DEFAULT 0 CHECK(... IN (0,1))`），不改动第 29 版既有的 `options` 约束以保持旧版回退兼容，读取时合成为四位掩码（`options + builtin_claude_skills * 8`）。用 `agy_client_extensions_migration_sqlite`、`agy_client_extensions_migration_postgres` 和双库回执测试核对升级、重跑、旧式写入、抢占及级联清理。
 
 `gateway.tui-cli-version.19` 在账号行存储 `tui_cli_version`，双库缺省值均为 `2.1.293`，另可选 `2.1.321`。首轮使用账号配置，待工具回执的恢复使用原回执修订记录的版本。请求诊断中的实际内层版本来自该次发送的 CLI。
 
