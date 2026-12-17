@@ -1063,14 +1063,14 @@ class ClusterService:
                 add(execution['source_node_key'], record['source_revision'], source_generation, migration_release)
         return result
 
-    def remote_stopped_release(self, account: dict, row: dict, runtime, assignment: dict) -> str | None:
-        """在所属节点锁内核验原账号的实际停机状态，允许中央状态尚待同步。
+    def remote_cc_state(self, account: dict, row: dict, runtime, assignment: dict) -> tuple[str, str] | None:
+        """在所属节点锁内核实实际停机或运行绑定，仅返回状态及账号镜像批次。
 
         :param account: 原工程账号及网关绑定。
         :param row: 待核对的环境和代次。
         :param runtime: 中央部署身份。
         :param assignment: 冻结的节点及分配版本。
-        :return: 已确认停止的账号镜像批次，证据不符时返回 None。
+        :return: 状态与发行批次，证据不符时返回 None。
         """
         gateway_id = account['cc2api_account_id']
         request = NodeTransportInspection(node_key=assignment['node_key'], account_id=account['id'],
@@ -1081,15 +1081,31 @@ class ClusterService:
             request.model_dump(exclude_none=True), inspect=True)
         if not isinstance(response, dict):
             return None
-        proof = response.get('stopped')
+        binding, stopped = response.get('binding'), response.get('stopped')
+        if (binding is None) == (stopped is None):
+            return None
+        proof = stopped if binding is None else binding
         if (response.get('protocol') != 1 or response.get('node_key') != assignment['node_key']
-                or response.get('assignment_revision') != assignment['revision'] or response.get('binding') is not None
+                or response.get('assignment_revision') != assignment['revision']
                 or not isinstance(proof, dict) or type(proof.get('account_id')) is not int or type(proof.get('generation')) is not int
                 or (proof.get('account_id'), proof.get('environment_id'), proof['generation'])
                 != (gateway_id, row['environment_id'], row['generation'])):
             return None
         release = proof.get('release_id')
-        return release if isinstance(release, str) and release else None
+        if not isinstance(release, str) or not release:
+            return None
+        if binding is None:
+            return 'stopped', release
+        if not isinstance(binding.get('secret'), str) or not 32 <= len(binding['secret']) <= 256:
+            return None
+        return 'running', release
+
+    def remote_stopped_release(self, account: dict, row: dict, runtime, assignment: dict) -> str | None:
+        """只接受已核实的停机回执。@param account 原账号。@param row 原环境。@param runtime 中央运行时。
+        @param assignment 原节点分配。@return 已停止的账号镜像批次，运行或证据不符时返回 None。
+        """
+        state = self.remote_cc_state(account, row, runtime, assignment)
+        return state[1] if state and state[0] == 'stopped' else None
 
     def _tui_stopped_scope(self, account: dict, runtime, assignment: dict) -> dict | None:
         def stopped_row():

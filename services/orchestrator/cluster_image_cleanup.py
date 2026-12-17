@@ -56,6 +56,14 @@ def _read(path: Path) -> dict:
     return value
 
 
+def _current_job(directory: Path) -> dict:
+    """读取当前作业，允许上一份已归档而下一份尚未写入。@param directory 节点维护目录。@return 当前记录或空字典。"""
+    try:
+        return _read(directory / 'current.json')
+    except FileNotFoundError:
+        return {}
+
+
 def _image(role: str, reference: str, release: str, image_id: str | None) -> _Image:
     if not matches_image_reference(reference, role, release) or (
             image_id is not None and not _IMAGE_ID.fullmatch(image_id)):
@@ -118,7 +126,9 @@ def stopped_account_reference(directory: Path, node: dict, deployment: str, assi
     labels = {'vibebench.product': 'v3', 'vibebench.deployment': deployment,
         'vibebench.cluster-node': node['node_key'], 'vibebench.role': 'node-control'}
     # 只读到命中的换版记录。旧回执若缺少原账号镜像 ID，不能单凭标签认定来源。
-    for record, _, image in _installed_images(directory, _read(directory / 'current.json'), node, labels):
+    if not directory.is_dir():
+        raise ValueError('远程停机账号缺少原节点维护目录')
+    for record, _, image in _installed_images(directory, _current_job(directory), node, labels):
         if image.release != release or image.image_id != image_id or not image.image_id:
             continue
         for item in record['accounts']:
@@ -530,10 +540,7 @@ def cleanup_node_candidates(service, row: dict, deployment: str, release: str, *
             due.setdefault(key, (candidate, proof))
     if not due:
         return
-    try:
-        job = _read(directory / 'current.json')
-    except FileNotFoundError:
-        job = {}
+    job = _current_job(directory)
     if job and job['phase'] not in ('completed', 'rolled_back', 'platform_restored'):
         return
 
