@@ -1,0 +1,4 @@
+{"file":".trellis/spec/gateway/backend/index.md","reason":"网关入口与数据库、提示词规范导航"}
+{"file":".trellis/spec/orchestrator/backend/index.md","reason":"V2 账号运行环境规范入口"}
+{"file":".trellis/spec/web/frontend/index.md","reason":"账号管理、组件与前端验收入口"}
+{"file":".trellis/tasks/12-17-agy-v2-client-extension-context/research/prompt-layers.md","reason":"已选方案 A、真实协议分层、长篇规范的精确章节和验收路径"}

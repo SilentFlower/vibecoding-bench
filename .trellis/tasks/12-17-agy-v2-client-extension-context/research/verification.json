@@ -1,0 +1,454 @@
+{
+  "测试条件": {
+    "客户端": "Claude Code 2.1.293",
+    "内核": "AGY 1.5.20 V2",
+    "版本摘要": "670a3d2a30f19ab044a4907a53d312189a1874907ab61c8d112676458e3e0912",
+    "环境": "断网终端和本地合成模型响应"
+  },
+  "默认网关回归": {
+    "通过": 1087,
+    "失败": 0,
+    "项目默认跳过": 32
+  },
+  "独立验证": {
+    "临时 PostgreSQL": 3,
+    "原生监督器": 40,
+    "内核归档": 51,
+    "系统发布": 17,
+    "实际客户端四档对照": 16,
+    "发送器合成提交": 103,
+    "原厂终端四档及条目组合": 18
+  },
+  "工具回填": {
+    "delivered": 1,
+    "replayed": true,
+    "hook_count": 1,
+    "options_frozen": true
+  },
+  "本地压缩": [
+    {
+      "case": "normal_turn1",
+      "attempts": 1,
+      "checkpoint": true,
+      "skills_received": 40,
+      "agents_received": 14,
+      "current_hook_count": 1,
+      "commands": 0,
+      "git": 0,
+      "model": 0,
+      "tokens": 0
+    },
+    {
+      "case": "normal_turn2",
+      "attempts": 1,
+      "checkpoint": true,
+      "skills_received": 40,
+      "agents_received": 14,
+      "current_hook_count": 1,
+      "commands": 0,
+      "git": 0,
+      "model": 0,
+      "tokens": 0
+    },
+    {
+      "case": "normal_turn4",
+      "attempts": 2,
+      "checkpoint": true,
+      "skills_received": 0,
+      "agents_received": 14,
+      "current_hook_count": 1,
+      "commands": 0,
+      "git": 0,
+      "model": 0,
+      "tokens": 0
+    },
+    {
+      "case": "normal_turn5",
+      "attempts": 1,
+      "checkpoint": true,
+      "skills_received": 0,
+      "agents_received": 14,
+      "current_hook_count": 1,
+      "commands": 0,
+      "git": 0,
+      "model": 0,
+      "tokens": 0
+    },
+    {
+      "case": "normal_turn6",
+      "attempts": 1,
+      "checkpoint": true,
+      "skills_received": 0,
+      "agents_received": 14,
+      "current_hook_count": 1,
+      "commands": 0,
+      "git": 0,
+      "model": 0,
+      "tokens": 0
+    },
+    {
+      "case": "normal_turn7",
+      "attempts": 1,
+      "checkpoint": true,
+      "skills_received": 0,
+      "agents_received": 14,
+      "current_hook_count": 1,
+      "commands": 1,
+      "git": 0,
+      "model": 0,
+      "tokens": 0
+    },
+    {
+      "case": "reload_turn1",
+      "attempts": 1,
+      "checkpoint": true,
+      "skills_received": 40,
+      "agents_received": 14,
+      "current_hook_count": 1,
+      "commands": 0,
+      "git": 0,
+      "model": 0,
+      "tokens": 0
+    },
+    {
+      "case": "reload_turn2",
+      "attempts": 1,
+      "checkpoint": true,
+      "skills_received": 40,
+      "agents_received": 14,
+      "current_hook_count": 1,
+      "commands": 0,
+      "git": 0,
+      "model": 0,
+      "tokens": 0
+    },
+    {
+      "case": "reload_turn4",
+      "attempts": 2,
+      "checkpoint": true,
+      "skills_received": 40,
+      "agents_received": 14,
+      "current_hook_count": 1,
+      "commands": 0,
+      "git": 0,
+      "model": 0,
+      "tokens": 0
+    },
+    {
+      "case": "reload_turn5",
+      "attempts": 1,
+      "checkpoint": true,
+      "skills_received": 40,
+      "agents_received": 14,
+      "current_hook_count": 1,
+      "commands": 0,
+      "git": 0,
+      "model": 0,
+      "tokens": 0
+    },
+    {
+      "case": "reload_turn6",
+      "attempts": 1,
+      "checkpoint": true,
+      "skills_received": 40,
+      "agents_received": 14,
+      "current_hook_count": 1,
+      "commands": 0,
+      "git": 0,
+      "model": 0,
+      "tokens": 0
+    },
+    {
+      "case": "reload_turn7",
+      "attempts": 1,
+      "checkpoint": true,
+      "skills_received": 40,
+      "agents_received": 14,
+      "current_hook_count": 1,
+      "commands": 1,
+      "git": 0,
+      "model": 0,
+      "tokens": 0
+    }
+  ],
+  "本地压缩后再触发远程压缩": {
+    "checkpoint": 6,
+    "current_skill_counts": [
+      1,
+      0,
+      1,
+      0
+    ]
+  },
+  "远程压缩": [
+    {
+      "轮次": 1,
+      "检查点位置": null,
+      "本轮技能清单份数": 1,
+      "首轮提交Hook次数": 1,
+      "关闭条目次数": 0
+    },
+    {
+      "轮次": 2,
+      "检查点位置": 3,
+      "本轮技能清单份数": 0,
+      "首轮提交Hook次数": 0,
+      "关闭条目次数": 0
+    },
+    {
+      "轮次": 3,
+      "检查点位置": 3,
+      "本轮技能清单份数": 1,
+      "首轮提交Hook次数": 0,
+      "关闭条目次数": 0
+    },
+    {
+      "轮次": 4,
+      "检查点位置": 8,
+      "本轮技能清单份数": 0,
+      "首轮提交Hook次数": 0,
+      "关闭条目次数": 0
+    },
+    {
+      "轮次": 5,
+      "检查点位置": 8,
+      "本轮技能清单份数": 1,
+      "首轮提交Hook次数": 0,
+      "关闭条目次数": 0
+    },
+    {
+      "轮次": 6,
+      "检查点位置": 13,
+      "本轮技能清单份数": 0,
+      "首轮提交Hook次数": 0,
+      "关闭条目次数": 0
+    },
+    {
+      "轮次": 7,
+      "检查点位置": 13,
+      "本轮技能清单份数": 1,
+      "首轮提交Hook次数": 0,
+      "关闭条目次数": 0
+    },
+    {
+      "轮次": 8,
+      "检查点位置": 18,
+      "本轮技能清单份数": 0,
+      "首轮提交Hook次数": 0,
+      "关闭条目次数": 0
+    },
+    {
+      "轮次": 9,
+      "检查点位置": 18,
+      "本轮技能清单份数": 1,
+      "首轮提交Hook次数": 0,
+      "关闭条目次数": 0
+    },
+    {
+      "轮次": 10,
+      "检查点位置": 23,
+      "本轮技能清单份数": 0,
+      "首轮提交Hook次数": 0,
+      "关闭条目次数": 0
+    },
+    {
+      "轮次": 11,
+      "检查点位置": 23,
+      "本轮技能清单份数": 1,
+      "首轮提交Hook次数": 0,
+      "关闭条目次数": 0
+    },
+    {
+      "轮次": 12,
+      "检查点位置": 28,
+      "本轮技能清单份数": 0,
+      "首轮提交Hook次数": 0,
+      "关闭条目次数": 0
+    },
+    {
+      "轮次": 13,
+      "检查点位置": 28,
+      "本轮技能清单份数": 1,
+      "首轮提交Hook次数": 0,
+      "关闭条目次数": 0
+    },
+    {
+      "轮次": 14,
+      "检查点位置": 28,
+      "本轮技能清单份数": 0,
+      "首轮提交Hook次数": 0,
+      "关闭条目次数": 0
+    },
+    {
+      "轮次": 15,
+      "检查点位置": 28,
+      "本轮技能清单份数": 0,
+      "首轮提交Hook次数": 0,
+      "关闭条目次数": 0
+    }
+  ],
+  "原生系统步骤样本": {
+    "测试方式": "回放合成的已完成 systemMessage 步骤",
+    "实收位置": "contents 中独立的 role=user 和 SYSTEM_MESSAGE 标签",
+    "系统段命中次数": 0
+  },
+  "说明": "原生技能段依据内核模板核对。隔离环境原生清单为空。客户端 Skill 清单与请求中的工具声明分别统计。",
+  "超时及原生会话恢复": {
+    "first_output_status": 503,
+    "same_session_reply": true,
+    "old_receipt_retained": true,
+    "concurrent_submissions": 1,
+    "old_tool_replay": 0,
+    "new_tool_and_following_reply": true,
+    "native_history_in_first_request": true,
+    "live_tool_text_followup": true,
+    "cli": "fixed_1.5.20",
+    "tool_boundary": "fixture",
+    "plain_text_submissions": 1,
+    "optional_search_calls": 0,
+    "capacity_wait": true,
+    "text_history_mismatch_fork": true,
+    "isolated_agent_sessions": true,
+    "production_order_conflicts": 0,
+    "added_declaration": true,
+    "approved_backup_submissions": 2,
+    "backup_tool_delivery": true,
+    "unauthorized_submissions": 0,
+    "hot_process_failure_recovered": true,
+    "hot_cutover_recovered": true,
+    "hot_immediate_fork": true,
+    "long_stream_seconds": 252,
+    "keepalive_comments": 9,
+    "keepalive_pings": 4
+  },
+  "检查修复复测": {
+    "末轮仅有关闭提醒": {
+      "普通及流式返回": "end_turn",
+      "上游提交": 0
+    },
+    "首次导入四次仅改顶层": {
+      "模型提交": 1,
+      "原工具重放": 0
+    },
+    "旧回执跨会话并发导入": {
+      "并发请求": 2,
+      "模型提交": 1
+    },
+    "独立追问": {
+      "数据库": [
+        "SQLite",
+        "PostgreSQL 15（HTTP 夹具令牌时间列为文本）"
+      ],
+      "每库派发": 22,
+      "令牌开关前后组合": 4,
+      "原工具交付总计每库": 4,
+      "项目规则变化触发独立派发": true,
+      "成功回执先于响应结束": true
+    },
+    "带示例的实际客户端": [
+      {
+        "case": "compact2-1",
+        "skill_names": 40,
+        "examples": 2,
+        "hook": 1
+      },
+      {
+        "case": "compact2-2",
+        "skill_names": 40,
+        "examples": 3,
+        "hook": 1
+      },
+      {
+        "case": "compact2-4",
+        "skill_names": 0,
+        "examples": 2,
+        "hook": 1
+      },
+      {
+        "case": "compact2-5",
+        "skill_names": 0,
+        "examples": 3,
+        "hook": 1
+      },
+      {
+        "case": "compact2-6",
+        "skill_names": 0,
+        "examples": 4,
+        "hook": 1
+      },
+      {
+        "case": "compact2-7",
+        "skill_names": 0,
+        "examples": 5,
+        "hook": 1
+      },
+      {
+        "case": "reload-1",
+        "skill_names": 40,
+        "examples": 2,
+        "hook": 1
+      },
+      {
+        "case": "reload-2",
+        "skill_names": 40,
+        "examples": 3,
+        "hook": 1
+      },
+      {
+        "case": "reload-4",
+        "skill_names": 40,
+        "examples": 2,
+        "hook": 1
+      },
+      {
+        "case": "reload-5",
+        "skill_names": 40,
+        "examples": 3,
+        "hook": 1
+      },
+      {
+        "case": "reload-6",
+        "skill_names": 40,
+        "examples": 4,
+        "hook": 1
+      },
+      {
+        "case": "reload-7",
+        "skill_names": 40,
+        "examples": 5,
+        "hook": 1
+      }
+    ],
+    "带示例的原厂压缩": {
+      "轮次": 15,
+      "检查点次数": 6,
+      "稳定清单与会话示例份数": [
+        1,
+        0,
+        1,
+        0,
+        1,
+        0,
+        1,
+        0,
+        1,
+        0,
+        1,
+        0,
+        1,
+        0,
+        0
+      ],
+      "首轮提交Hook总次数": 1
+    },
+    "四档同形字对照": {
+      "投递用例": 16,
+      "方案A替换数": [
+        0,
+        0,
+        0,
+        0
+      ]
+    }
+  }
+}

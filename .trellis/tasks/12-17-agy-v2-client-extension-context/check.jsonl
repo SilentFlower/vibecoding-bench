@@ -1,0 +1,4 @@
+{"file":".trellis/spec/gateway/backend/testing-quality.md","reason":"验证双库、恢复和敏感内容边界"}
+{"file":".trellis/spec/web/frontend/frontend-guidelines.md","reason":"前端构建、表单回读、账号隔离及交互回归"}
+{"file":".trellis/spec/guides/cross-layer-thinking-guide.md","reason":"核对从用户设置到实际接收的各层数据流"}
+{"file":".trellis/tasks/12-17-agy-v2-client-extension-context/research/prompt-layers.md","reason":"逐项核对合成标记和回填，按章节读取网关、内核和 UI 规范"}
