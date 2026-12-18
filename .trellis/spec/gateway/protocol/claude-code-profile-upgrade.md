@@ -66,15 +66,7 @@ GET /api/hello  -> 200 application/json, body={"message": "hello"}, Content-Leng
 HEAD /api/hello -> 200 application/json, empty body, Content-Length=20
 ```
 
-抓包目录约定：
-
-```text
-data/flows/<account>/<topic_id>/<run_id>/
-├── capture_index.json
-├── http_capture.jsonl
-├── stats.jsonl
-└── *.flow
-```
+抓包目录约定：`data/flows/<account>/<topic_id>/<run_id>/` 下包含 `capture_index.json`、`http_capture.jsonl`、`stats.jsonl`、`*.flow`。
 
 HTTP/1 大小写补丁的请求级接口（固定于 reqwest 0.12.4 / hyper 1.9.0）：
 

@@ -9,11 +9,9 @@ apps/legacy-web/；原生 JS 页面及独立环境视图。
 | 规范 | 说明 |
 | --- | --- |
 | [Component Guidelines](./component-guidelines.md) | 当前合同与验证要求 |
-| [Directory Structure](./directory-structure.md) | 当前合同与验证要求 |
-| [Hook Guidelines](./hook-guidelines.md) | 当前合同与验证要求 |
+| [v3 登录终端与草稿契约](./login-terminal.md) | 终端重连、授权链接提取、独立授权码投递与未提交草稿 |
 | [Quality Guidelines](./quality-guidelines.md) | 当前合同与验证要求 |
 | [State Management](./state-management.md) | 当前合同与验证要求 |
-| [Type Safety](./type-safety.md) | 当前合同与验证要求 |
 | [账号环境共同合同](../../orchestrator/backend/account-runtime-v3.md) | 数据身份与生命周期的权威位置 |
 
 ## Pre-Development Checklist

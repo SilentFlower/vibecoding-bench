@@ -8,13 +8,14 @@ deploy/、images/ 与 .github/workflows/；跨模块升级和发行合同。
 
 | 规范 | 说明 |
 | --- | --- |
-| [Auth Design (Cookie Session)](./auth-design.md) | 当前合同与验证要求 |
-| [Image Build & GHCR Push](./image-build-push.md) | 当前合同与验证要求 |
-| [Claude Code 官方协议抓包](./official-protocol-capture.md) | 当前合同与验证要求 |
-| [AGY 固定原版凭据研究](./agy-credential-contract.md) | AT-only、接管锁、缓存及原生证据边界 |
-| [v3 平台在线更新合同](./platform-online-update.md) | 当前合同与验证要求 |
-| [Remote Deploy](./remote-deploy.md) | 当前合同与验证要求 |
+| [Auth Design (Cookie Session)](./auth-design.md) | WebUI Cookie Session 鉴权与中间件豁免 |
+| [Worker 与 Sidecar 运行契约](./worker-sidecar-contract.md) | 上游代理协议、完成判定、Auto 引导与 Managed OAuth |
+| [Claude Code 官方协议抓包](./official-protocol-capture.md) | 正式抓包链路、权限模式矩阵与限频隔离 |
+| [v3 平台在线更新合同](./platform-online-update.md) | 双镜像构建、签名发行、在线更新与回退 |
+| [线上 SSH 排查与运维入口](./remote-deploy.md) | US/new-api SSH 助手、题库同步与运维导航 |
 | [账号环境共同合同](../../orchestrator/backend/account-runtime-v3.md) | 数据身份与生命周期的权威位置 |
+
+> 历史归档（不纳入活规范巡检）：[旧三镜像包退役归档](../../archive/legacy-images-retirement.md)、[AGY 1.5.9 原版凭据研究合同](../../archive/agy-credential-contract.md)。
 
 ## Pre-Development Checklist
 

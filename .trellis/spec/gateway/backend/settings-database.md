@@ -678,7 +678,7 @@ let observed = capture.observation(complete);
 - `account_store_timestamp_test`：双库旧列升级、重复迁移、读写、局部更新保留轮换凭据及类型改变清分级；PostgreSQL 使用独立临时测试库。
 - router/service/identity：创建与局部更新、先校验后写状态、旧导入序列化、幂等冲突和真实分级/Ultra 未知协议值。
 - Python `test_main/test_login_reauth`：真实 profile 创建、已有同步和重新授权载荷。
-- `web/tests/subscription.test.mjs`：套餐与 5h 语义矩阵；`node --experimental-strip-types --test tests/subscription.test.mjs`，并运行前端 build。
+- `apps/web/tests/subscription.test.mjs`：套餐与 5h 语义矩阵；`node --experimental-strip-types --test tests/subscription.test.mjs`，并运行前端 build。
 
 ## Scenario: CC 组装后私有采集
 
@@ -743,7 +743,7 @@ let observed = capture.observation(complete);
 - `snapshot_preserves_duplicate_headers_and_masks_credentials_before_clipping`、`retention_is_bounded_and_storage_failure_is_visible`及`normal_snapshots_cannot_evict_rejected_ingress`：UTF-8边界、原始摘要、超过50份保留、1GiB共同预算、拒绝证据优先、权限、关闭及失败状态；Python覆盖新文件名读取、错账号、链接、七天边界和实际清理。
 - Python `test_native_capture.py`：只读、错账号、UUID、链接、缺失和超限；账号运行时冻结开关；管理路由鉴权和跨请求尝试拒绝。
 - `native_real_gateway`：独立模拟 TLS 核对实际账号凭据、输入客户端密钥重复出现、快照及管理读取链脱敏、请求一次提交；完整 `cargo test --locked`、包级格式检查与前端构建。
-- `scripts/testing/cc2api-native.ts`通过实际Python read_capture读取Rust落盘；`verify_native_diagnostics_cpu.py`覆盖三块诊断、动作筛选、历史兼容、HTML安全文本及390像素。
+- `services/runtime/scripts/testing/cc2api-native.ts`通过实际Python read_capture读取Rust落盘；`verify_native_diagnostics_cpu.py`覆盖三块诊断、动作筛选、历史兼容、HTML安全文本及390像素。
 - `info_short_circuits_before_creating_capture_files` 与 `native_real_gateway`：默认 info、未知私有模式拒绝、排队后模式切换仍零完整落盘、debug 脱敏及暖 PID 复用。Python覆盖七天边界、过期只读、未来/错账号/链接/替换/停止保护、启动无流量与512步游标/故障恢复。浏览器覆盖弹窗即开、关闭/卸载/快速切换、焦点、长正文、筛选分页、模式失败恢复和无尝试根摘要。
 - `tls_discontinuous_previews_are_withheld_before_persistence`、`tls_final_is_redacted_bounded_and_monotonic`、`tls_partial_and_shared_budget_preserve_unknown_ranges`：真实私有文件排除凭据片段、单调合并、null范围与共享预算。原生槽位测试覆盖慢启动、取消及运行时关闭。Python核验wire_final可选字段、空范围及历史兼容；浏览器覆盖最终变化的完整空/截断空/截断非空列表、390像素及后台重读归属。
 

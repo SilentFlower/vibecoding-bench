@@ -14,7 +14,7 @@ services/orchestrator/ 的 Python 服务、数据库、账号运行环境和工�
 | [Database Guidelines](./database-guidelines.md) | 当前合同与验证要求 |
 | [Directory Structure](./directory-structure.md) | 当前合同与验证要求 |
 | [Error Handling](./error-handling.md) | 当前合同与验证要求 |
-| [Logging Guidelines](./logging-guidelines.md) | 当前合同与验证要求 |
+| [Logging Guidelines](./logging-guidelines.md) | stdlib logging 约定与敏感字段脱敏红线 |
 | [项目迭代模式契约](./project-iterations.md) | 当前合同与验证要求 |
 | [Quality Guidelines](./quality-guidelines.md) | 当前合同与验证要求 |
 | [Topic Prompt Contract](./topic-prompt-contract.md) | 当前合同与验证要求 |

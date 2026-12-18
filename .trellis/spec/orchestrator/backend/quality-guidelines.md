@@ -24,7 +24,7 @@
 | 引入 ORM(SQLAlchemy / Tortoise / SQLModel) | 项目刻意保持 SQLite + 裸 `sqlite3`,加 ORM 反而把"哪条 SQL 真正执行"藏起来,出问题难调 |
 | 引入新的全局任务队列(Celery / RQ / Arq) | 当前 `threading.Thread + Semaphore` 已经 cover 单节点 P1 全部场景,引入更复杂的队列 = 额外部署 |
 | 在路由里直接 `time.sleep(N)` 或 `await asyncio.sleep(N)` 卡几秒以上 | 阻塞 uvicorn worker;后台时序等待应放到 Scheduler 线程内 |
-| 用 `print()` 当 log | 见 logging-guidelines.md,P1 不写 log,真要写就引 logging |
+| 用 `print()` 当 log | 统一使用 stdlib `logging.getLogger(__name__)`，禁止调试 `print()` 残留，详见 logging-guidelines.md |
 | `eval()` / `exec()` / `subprocess.run(..., shell=True, user_input)` | 经典 RCE。需要执行外部命令一律用 docker SDK 或 `subprocess.run([...], shell=False)` |
 | SQL 字符串拼接含**用户**值 | 见 database-guidelines.md,永远参数化 |
 | `assert` 当业务校验 | `python -O` 会跳过,生产不可靠 |

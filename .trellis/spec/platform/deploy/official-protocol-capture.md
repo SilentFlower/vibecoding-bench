@@ -57,15 +57,7 @@ worker env: CLAUDE_CODE_VERSION, CLAUDE_CODE_EFFORT_LEVEL, CLAUDE_PERMISSION_MOD
 Claude CLI: claude --permission-mode <mode> --model <model>
 ```
 
-证据目录：
-
-```text
-data/flows/<account>/<topic_id>/<run_id>/
-├── capture_index.json
-├── http_capture.jsonl
-├── stats.jsonl
-└── *.flow
-```
+证据目录：`data/flows/<account>/<topic_id>/<run_id>/` 下包含 `capture_index.json`、`http_capture.jsonl`、`stats.jsonl`、`*.flow`。
 
 关键 wire 字段：
 

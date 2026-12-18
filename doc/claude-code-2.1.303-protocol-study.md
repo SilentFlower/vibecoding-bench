@@ -76,7 +76,7 @@ vm2api 的 CLI payload SHA256 为 `4975763790088a0eba226f20152b3c45261a0654b8bbc
 - 当前 CC 请求头白名单不包含 wiggly、atis、dispatch、prompt-id 等调查项；请求类头仅有部分显式支持。
 - 推理传输仍使用 `NODEJS_FINGERPRINT`，显式 key_share 为单个 X25519，需要与原生 303 ClientHello 独立对照。
 
-后缀文本源还存在一项证据冲突：文章描述内部首个非元信息 user 的首个 text；本项目基于既有正式样本的 [画像规范](../.trellis/spec/cc2api/protocol/claude-code-profile-upgrade.md) 则取首条 user 最后一个 text，并对线程续轮复用已有后缀。新抓包应覆盖多文本块、中文 / emoji 和线程续轮，不能用文章覆盖已验证的旧版本规则，也不能直接外推到 303。
+后缀文本源还存在一项证据冲突：文章描述内部首个非元信息 user 的首个 text；本项目基于既有正式样本的 [画像规范](../.trellis/spec/gateway/protocol/claude-code-profile-upgrade.md) 则取首条 user 最后一个 text，并对线程续轮复用已有后缀。新抓包应覆盖多文本块、中文 / emoji 和线程续轮，不能用文章覆盖已验证的旧版本规则，也不能直接外推到 303。
 
 ## 5. 现有抓包能捕获什么
 
@@ -112,7 +112,7 @@ vm2api 的 CLI payload SHA256 为 `4975763790088a0eba226f20152b3c45261a0654b8bbc
 
 ## 6. 下一次正式抓包的观察清单
 
-执行入口、串行间隔和模式矩阵仍遵循 [官方抓包规范](../.trellis/spec/vibecoding-bench/deploy/official-protocol-capture.md)，使用正式 `POST /api/captures/run`。下列内容是采样要求，不代表已经新增 API 参数或自动分析功能。
+执行入口、串行间隔和模式矩阵仍遵循 [官方抓包规范](../.trellis/spec/platform/deploy/official-protocol-capture.md)，使用正式 `POST /api/captures/run`。下列内容是采样要求，不代表已经新增 API 参数或自动分析功能。
 
 ### 6.1 每个 run 固定记录
 

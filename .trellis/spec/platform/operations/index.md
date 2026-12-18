@@ -9,7 +9,6 @@
 | 规范 | 说明 |
 | --- | --- |
 | [Codex Flower 团队](./codex-flower-team.md) | 单主控启动、巡检范围与发行材料验签 |
-| [Auto loop 多仓恢复](./auto-loop-recovery.md) | 当前合同与验证要求 |
 | [账号环境共同合同](../../orchestrator/backend/account-runtime-v3.md) | 数据身份与生命周期的权威位置 |
 
 ## Pre-Development Checklist

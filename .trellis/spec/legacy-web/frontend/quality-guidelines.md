@@ -31,7 +31,7 @@
 | 引入 JavaScript 工具库(jQuery / Lodash / Underscore) | 需要的工具(`$ / $$ / escapeHTML / formatSize`)就 5 行,自己写 |
 | `console.log` 留到提交 | 噪音,且暴露 internals 给打开 devtools 的用户 | 调试完删,真要留就接 `console.warn/error` 且加 `[bench]` 前缀 |
 | `console.error` 当唯一错误反馈 | 用户看不到 devtools | 用户可见错误一定要 `alert(...)` 或更好的 toast(P2) |
-| 在 render 字符串里嵌入用户输入不 escape | XSS | `escapeHTML(...)`,见 type-safety.md |
+| 在 render 字符串里嵌入用户输入不 escape | XSS | `escapeHTML(...)`,见 component-guidelines.md |
 | `document.write` / `eval` / `new Function(str)()` | 危险 / 已废 / 性能差 | 用 DOM API 或 JSON.parse |
 | 直接写颜色 hex(`color: #ffb649`)在新 CSS 规则里 | 主题切换失效,且重复定义颜色;`theme.test.mjs` 静态校验 | 用 `var(--ui-color-*)`;设计稿未给的混合色用 `color-mix()` 由 token 混合 |
 | `border-radius` 写字面量 | 圆角不随主题变化;`theme.test.mjs` 静态校验 | 按部件角色取 `var(--ui-radius-btn / -control / -block / -card)` |

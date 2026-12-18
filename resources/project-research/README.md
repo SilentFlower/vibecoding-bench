@@ -1,6 +1,6 @@
 # 真实 GitHub 项目研究进度
 
-目标：100 个真实轻量开源项目，每项 20 个有效工程迭代。按 [逐仓研究 SOP](../../.trellis/spec/vibecoding-bench/backend/project-iterations.md#scenario-真实-github-项目逐仓研究与百项目扩展-sop) 推进。
+目标：100 个真实轻量开源项目，每项 20 个有效工程迭代。按 [逐仓研究 SOP](../../.trellis/spec/orchestrator/backend/project-iterations.md#scenario-真实-github-项目逐仓研究与百项目扩展-sop) 推进。
 
 更新日期：2026-10-21。**研究完成 100／100，路线共 2000 步；冻结验收就绪 0，平台接入 0，模型实际完成 0，生产发布 0。** 100项研究已完成并通过全量证据复核，详见[完成审查](./AUDIT.md)。候选和失败基线不计完成。
 

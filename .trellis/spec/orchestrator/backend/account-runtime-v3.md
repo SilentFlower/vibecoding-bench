@@ -262,7 +262,7 @@ Bash 在第 43 秒结束时跨过两次分段等待，第三次查询立即获�
 
 ### 3. 合同
 
-运行期同样观察独立通知。每个真实发送句柄生成新 `control_id`，原子发布 `.claude/flower-control.json`：`{id,reservation_id,deadline_unix_ms,cancelled}`。两个 Mod 从私有绑定读取 `controlPath/failurePath/startupTracePath`；错误文件分别为 `flower-session-error.json` 和 `flower-direct-error.json`，正文为 `{id,at,action,error}`。监护只采纳当前 ID，日志关联当前 claim 的预留。旧通知和迟到通知保持原归属。
+运行期同样观察独立通知。每个真实发送句柄生成新 `control_id`，原子发布 `$HOME/.claude/flower-control.json`：`{id,reservation_id,deadline_unix_ms,cancelled}`。两个 Mod 从私有绑定读取 `controlPath/failurePath/startupTracePath`；错误文件分别为 `flower-session-error.json` 和 `flower-direct-error.json`，正文为 `{id,at,action,error}`。监护只采纳当前 ID，日志关联当前 claim 的预留。旧通知和迟到通知保持原归属。
 
 普通控制消息先通过原官方 HTTP API。只有明确的发送前 `Couldn't verify your organization's policy` 才等待重验，使用原预留和启动期限。每次等待结束重新核对 ID、取消和剩余期限；下一次调用仍由官方判定。明确组织禁用、真实传输错误和已结束的策略请求及时写入独立错误文件。成功路径没有定时等待。等待不包围整个 hook、模型步骤、工具执行或 `next(e)`。受管 engine Mod 独立分发；其新增绑定字段省略时沿旧协议执行。
 
@@ -801,7 +801,7 @@ bench/environments/<environment_id>/
 bench/flows/<account>/<task>/<run>/    固定兼容链接
 ```
 
-`execution_flows()` 在账号锁内固定兼容入口；run 与续聊各有自己的证据组。恢复原 run/session/workspace，仅换 source 子目录；QuotaGuard 登记本代实际观察文件，Recorder 使用同一目录。真实 cwd 和 `.claude/projects` 键只能使用 `project-<摘要>`，原 run/environment ID、`.bench-*`、`.claude-home`、cc2api 刷新标记和 Stop hook 控制文件不能进入 Claude 可见项目树；旧系统生成的已知控制文件须定向迁移到 runtime，不能删除未知用户文件。v3 Runner 不再创建 per-run `.claude-home`；准备项目时仅用 rmdir 清理该非链接空目录，既有可核对 session 链接按原归属清理，非空／未知链接及其链接父目录保留。旧 runner 的 per-run HOME 保持。run 统计读取平铺历史及各 run 执行、排除续聊/API并去重路径；抓包索引和文件列表聚合各代及续聊。原生 flow 不覆盖，历史平铺文件保留。跨目录链接拒绝，未部署的旧 v3 原型 source 链接不自动接管。
+`execution_flows()` 在账号锁内固定兼容入口；run 与续聊各有自己的证据组。恢复原 run/session/workspace，仅换 source 子目录；QuotaGuard 登记本代实际观察文件，Recorder 使用同一目录。真实 cwd 和 `$HOME/.claude/projects` 键只能使用 `project-<摘要>`，原 run/environment ID、`.bench-*`、`.claude-home`、cc2api 刷新标记和 Stop hook 控制文件不能进入 Claude 可见项目树；旧系统生成的已知控制文件须定向迁移到 runtime，不能删除未知用户文件。v3 Runner 不再创建 per-run `.claude-home`；准备项目时仅用 rmdir 清理该非链接空目录，既有可核对 session 链接按原归属清理，非空／未知链接及其链接父目录保留。旧 runner 的 per-run HOME 保持。run 统计读取平铺历史及各 run 执行、排除续聊/API并去重路径；抓包索引和文件列表聚合各代及续聊。原生 flow 不覆盖，历史平铺文件保留。跨目录链接拒绝，未部署的旧 v3 原型 source 链接不自动接管。
 
 `_project_view()` 在启动 CLI 前给固定 HOME 的 `.claude.json.projects[cwd]` 设置 `hasTrustDialogAccepted=true`，仅限当前系统专属物理项目目录；原子合并并保留 userID、OAuth 身份、其他项目及未知设置。持久 HOME 不走旧 worker 的顶层配置初始化，需显式保存本项目的确认标记。未登录或异常授权仍按原认证入口处理，不信任任意外部目录。
 
@@ -921,7 +921,7 @@ bench 导航项不拆分中英文标签。宽屏顶部三列使用 `max-content 
 
 ### 1. Scope / Trigger
 
-- 修改绑定账号的 CLI 登录、凭据镜像、取消、启动对账及环境页维护时适用。cc2api 导入 DTO/回执/条件写入以 [服务契约](../../gateway/backend/service-architecture.md#scenario-v3-重授权凭据导入与迟到回包保护) 为准；页面连接以 [终端生命周期](../../legacy-web/frontend/hook-guidelines.md#scenario-v3-登录终端重连与授权链接) 为准。
+- 修改绑定账号的 CLI 登录、凭据镜像、取消、启动对账及环境页维护时适用。cc2api 导入 DTO/回执/条件写入以 [服务契约](../../gateway/backend/service-architecture.md#scenario-v3-重授权凭据导入与迟到回包保护) 为准；页面连接以 [终端生命周期](../../legacy-web/frontend/login-terminal.md#scenario-v3-登录终端重连与授权链接) 为准。
 
 ### 2. Signatures
 
@@ -1035,7 +1035,7 @@ status = sending | delivered | uncertain | rejected
 
 ### 1. Scope / Trigger
 
-- 修改新账号登录开始、草稿列表/恢复/重登/删除、首次提交或宕机恢复时适用。已有正式账号的重授权及历史软删除保持原契约；终端交互见 [登录终端生命周期](../../legacy-web/frontend/hook-guidelines.md#scenario-v3-登录终端重连与授权链接)。
+- 修改新账号登录开始、草稿列表/恢复/重登/删除、首次提交或宕机恢复时适用。已有正式账号的重授权及历史软删除保持原契约；终端交互见 [登录终端生命周期](../../legacy-web/frontend/login-terminal.md#scenario-v3-登录终端重连与授权链接)。
 - 正式绑定后的首次准备及历史草稿环境遗漏额度挂载也适用；数据库绑定不会改变 Docker 创建时固定的挂载。
 
 ### 2. Signatures
@@ -2635,7 +2635,7 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 
 ### 1. Scope / Trigger
 
-修改AGY公共Gemini路由、账号发送器、原生适配、环境维护、资源或交付时适用。实现入口为gateway的gemini/runtime_transport/agy_runtime、orchestrator的agy_environment及agy_runtime包。管理凭据的唯一所有者继续遵循[AGY凭据合同](../../platform/deploy/agy-credential-contract.md)。
+修改AGY公共Gemini路由、账号发送器、原生适配、环境维护、资源或交付时适用。实现入口为gateway的gemini/runtime_transport/agy_runtime、orchestrator的agy_environment及agy_runtime包。管理凭据的唯一所有者继续遵循[AGY凭据合同](../../archive/agy-credential-contract.md)。
 
 ### 2. Signatures
 
@@ -3124,58 +3124,6 @@ GET .../node-migrations: failure.stage 可为 preflight；运行中的恢复不�
 - `test_project_plans.ProjectPlanTests.test_repeated_internal_stop_does_not_clean_same_execution_twice`覆盖原清理回调重入；只清理一次，原运行最终成为stopped。
 - `test_projects_schedule` 覆盖整体停用跨过触发时间、预查后并发停用、重启前后恢复、独立暂停保留计划及原业务阻塞。
 - 真实浏览器验证独立开关、收尾进度与恢复偏好；迁移注册和数据库定义检查覆盖增量表。
-
-
-## Scenario: 节点迁移后的额度交接、上传续接与历史抓包
-
-### 1. Scope / Trigger
-
-- 本机与 SSH 节点双向或连续迁移、API 额度证据重读、上传中断续接及已结束工程的抓包查询适用。
-
-### 2. Signatures
-
-- `register_api_quota_cursor(connection, data, account_id, identity, environment_id, *, remote) -> None`；来源仍为 `api:<environment_id>:<identity>`。
-- `quota_observation_cursors` 保持原结构；交接更新 `path/file_identity/byte_offset`。额度状态 JSON 的 `auth_verified_at` 保存完整人工核验的 UTC 秒时序。
-- `MigrationFiles.stage(ImportStage)` 返回 `uploaded:bool,upload_state:empty|complete|incomplete` 及原 `protocol/node_key/operation_id/transfer_id/revision`。
-- `NodeMigrations.renew_transfer(operation_id, previous, transfer_id) -> dict` 保存 `checkpoints.transfer={transfer_id,previous_transfer_ids}`；初始 `checkpoints.execution.transfer_id` 保持冻结。
-- Node 私有操作 `project-history-capture` 使用 `ProjectHistoryCapture(NodeLocation)`，追加 `generation:int>=0,namespace:projects|warmup,work_id:32位hex,relative:str|null`。返回 `{protocol:1,node_key,history:{reference:<原请求>,capture:<原脱敏摘要或预览>}}`。
-
-### 3. Contracts
-
-- API 游标仅在同账号、同身份、同环境的系统固定本机证据和中央远程镜像路径间交接。同路径保留字节进度；切换路径清空文件身份并从零消费。额度窗口及已用恢复机会仍保存在原表，禁止以迁移清空。
-- 远程读后与登记事务内核对分配／代次，本机登记也核对当前本机 ready 归属。消费以已打开文件的 fstat 身份读取，提交 CAS 比较来源、身份、路径、旧文件身份和字节位置；API 消费同时核对冻结分配／代次，拒绝往返迁移后的迟到写入。
-- 历史认证错误只能按真实时序进入状态。完整人工核验解除门禁后保存 auth_verified_at，较旧或同次历史错误重读不能再次收口任务。较新的真实错误保持原保护。旧允许样本不得清除较新的恢复占用。
-- 上传不完整状态由有限结构化回执表达，中央按专用异常进入新尝试登记。新尝试只允许在原 exporting 阶段且没有 target／cancellation 检查点时 CAS 认领；先持久后执行，旧部分文件和原包身份保留。完整上传未知回包重读原结果；已核验／发布的包变化继续报错，禁止作为普通中断换源。 最终激活和 committed 后的协调器重建同样读取持久化 transfer 检查点；缺少该检查点的旧操作才读取 execution 初始尝试。
-- 已结束工作抓包与活动执行定位分开。中央从真实工作及当前环境确定查询；历史账本保留原节点。当前资料已完成迁移时，从当前节点读取原 `flows/group-sha256(namespace/work_id)[:20]`，旧节点离线不影响已迁移资料。
-- 历史查询在 Node 只读锁内核对安装、账号／环境、分配和代次，复用原 capture_summary／capture_file_preview，保持空间隔离、文件白名单与脱敏；不准备运行时或启动角色。中央读后复核归属／代次，并核对完整查询回执。
-- 新 Node 操作同时进入 Agent、轻量客户端与 SSH 操作／短查询白名单。中央与 Node 按同批控制组件发布；回滚前收口活动的新 transfer 检查点操作。
-
-### 4. Validation & Error Matrix
-
-| 条件 | 结果 |
-| --- | --- |
-| 固定 API 路径迁出／回迁 | 交接游标，保留原额度及许可 |
-| 其他身份、未知路径、旧归属或迟到游标 | ValueError 或拒绝提交，保留新位置和原事实 |
-| 人工核验后重读旧认证错误 | 门禁保持解除；新真实错误仍触发原保护 |
-| 未核验的部分上传 | 回执 incomplete，原迁移登记新尝试 |
-| 新尝试已经提交，激活回包未知或协调器重启 | 继续激活已发布的新尝试，保持原归属和准备结果 |
-| 上传尝试 CAS 失配、取消或已发布 | 拒绝换源，沿原操作核对 |
-| 历史抓包旧代次、错环境、目录链接、越界／私有文件 | 拒绝读取，公开入口沿原 404 合同 |
-| 历史资料读取期间归属变化 | 拒绝迟到结果，不准备新环境 |
-
-### 5. Scenarios and Examples
-
-- 正常：本机 10% 游标迁出后消费远程 20%，回迁消费新 60%，再次迁出消费新 70%；逻辑来源保持。
-- 基础：没有 transfer 检查点的旧迁移沿初始尝试；上传已经完整时重用原结果。旧额度 JSON 缺少 auth_verified_at 时沿既有观察时序处理。
-- 中断：原尝试留下 partial 文件，新尝试先登记再上传；完整上传回包丢失并重建协调器后，继续同一迁移并复用已完整文件。 激活请求必须引用新尝试；committed 后激活回包丢失时，重建协调器仍引用相同新尝试，目标准备保持一次。
-- 错误用法：直接覆盖 API 游标为任意路径、删除部分上传、为历史本机工作虚构远程操作。正确处理：核对固定来源后交接、保留旧证据并登记新尝试、使用独立的历史只读定位。
-
-### 6. Tests Required
-
-- `test_cluster_quota`：本机↔远程连续交接、两个真实 Node 数据根、旧位置迟到消费和未知路径保护、完整人工核验后换代重读及新认证错误。
-- `test_cluster_migration_files/test_cluster_migration_runner`：真实部分文件、上传完成回包未知、协调器重建、CAS／取消后拒绝、已核验包和链接保护。 节点激活替身核对实际已准备尝试，覆盖新尝试的最终激活及 `test_renewed_transfer_activation_resumes_after_committed_response_loss` 的提交后重启续接。
-- `test_cluster_project_capture/test_cluster_projects_terminal`：双空间实际文件、真实迁移归档、旧节点离线、原账本保持、零运行时准备、scope 和路径拒绝。
-- `test_cluster_agent.NodeAgentTests.test_history_capture_through_real_ssh_light_client_and_actor`：真实隔离 SSH→轻量客户端→UDS Actor→原文件；Docker exec 使用明确命令替身，保持零真实账号请求。
 
 ## Scenario: V2 受管账号从普通 Messages 冷导入已闭合工具历史
 

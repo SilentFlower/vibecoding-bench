@@ -174,7 +174,7 @@ src/tlsfp/
 ### 3. Contracts
 
 - 快照包含 `access_token`、`refresh_token`、`expires_at`，可选 `subscription_type`、`rate_limit_tier`、`profile`。令牌和毫秒到期时间来自同一持久账号版本。`profile` 保留原账号的 scope 与扩展元数据，排除该原档案的 `accessToken`、`refreshToken`、`expiresAt`。未保存原画像的账号使用 `user:inference`。
-- 账号、环境、代次、主体、会话和预留共同约束发放。事件源在原生 HOME 原子发布 0600 的 `.claude/.credentials.json`。有效快照完全相同时复用；工具回执只有文件可用后才交给原 PID。受管事件源在发放直发许可和开放 CONNECT 前重验快照到期时间。
+- 账号、环境、代次、主体、会话和预留共同约束发放。事件源在原生 HOME 原子发布 0600 的 `$HOME/.claude/.credentials.json`。有效快照完全相同时复用；工具回执只有文件可用后才交给原 PID。受管事件源在发放直发许可和开放 CONNECT 前重验快照到期时间。
 - 文件模式的 CLI 禁止直接 TCP `connect` 与绕过 `connect` 的网络发送路径。可信事件源线程只连接该 actor 自己的 `127.0.0.1` 端口。同轮官方进程仅能为已认领的 Messages HTTPS 通过回环 `CONNECT` 连接本账号代理。其它目标或连接归属错误返回 403。账号的 Rust Sender 和 Gateway 刷新路径保持正常出站。
 - 账号层独占 RT，沿账号刷新锁和五分钟临期窗口。发送前原子持久化 RT 摘要。已确认成功时，在同事务写入新凭据并清除原标记。结果未知时保留标记并停止使用同一 RT，包括旧账号和 Gateway 重启后的请求。
 - 结束或重建会话时清理运行副本。两个归档形态均排除原生会话的完整凭据文件及原子写盘残留。敏感私有字段仅把凭据交给已认领的事件源。日志、诊断和采集屏蔽凭据原文。
@@ -1597,7 +1597,7 @@ apps/web/src/components/Settings.vue 控件和文案
 ### 6. Tests Required
 
 - `service::prime_poller::tests`：开关、时点、小时、日期去重、活跃与冷却范围、原401恢复与迟到凭据保护、429/403联动，native能力不足时旧路径发送为0。
-- `scripts/testing/cc2api-native.ts` 的 `CCRB_TEST_PRIME_ONLY=1`：280/293各验证零模型准备、200实际SSE、429/403/401及冷却跳过；额外验证30秒首响应超时与HTTP200后断流，共10次模型请求和12条正式日志。独立核对TLS实收CCH、来源版本、身份、模型、512及stream。
+- `services/runtime/scripts/testing/cc2api-native.ts` 的 `CCRB_TEST_PRIME_ONLY=1`：280/293各验证零模型准备、200实际SSE、429/403/401及冷却跳过；额外验证30秒首响应超时与HTTP200后断流，共10次模型请求和12条正式日志。独立核对TLS实收CCH、来源版本、身份、模型、512及stream。
 - `verify_prime_history_ui.py`、Web构建、`cargo fmt --check` 与 `cargo test --locked`；界面呈现见[系统设置记录合同](../../web/frontend/ui-guidelines.md#系统设置表单与草稿)。
 
 ## Common Mistakes
@@ -2115,7 +2115,7 @@ transport.submit(prepared, body, ttfb_timeout).await
 - 创建能力同事务保存。目录暂不可用时，新账号以 `model_mapping_status=unavailable` 保存，映射留空，已有账号保留其已核验映射。额度沿原生独立观测更新。能力保存在 `usage_data.capabilities`，保留 `source` 和 `observed_at_ms`，`usage_fetched_at` 为 UTC 观测时间。SQLite 和历史 PG 的这两列均为 TEXT，OAuth 专用 PG 时间列沿 TIMESTAMPTZ 转换。
 - prepare先持久保存手工候选。有效AT采用AT-only核验；到期AT在同操作内用候选代理执行一次原生models刷新，再核验身份。恢复停止原RT进程，优先采用当前私有文件的新RT，原生省略RT时沿用同操作input，代理和能力取同操作回执。
 - 缺失操作的recover在账号锁→操作锁内先保存not_started终止记录。显式retire核对同账号、代次和操作，停止原进程并持久retired记录，网关取得完整终止证明后才以CAS解除旧门禁。终止记录跨重启保留，迟到refresh/prepare/exchange拒绝。重新授权替代reconcile之前先走retire。
-- AGY固定1.5.9、私有HOME、OOB与PKCE白名单；制品身份沿[AGY凭据研究合同](../../platform/deploy/agy-credential-contract.md)。内部操作沿Bearer及UPDATE_GATE认证准入，公开错误脱敏，完整材料不进入日志或浏览器持久缓存。
+- AGY固定1.5.9、私有HOME、OOB与PKCE白名单；制品身份沿[AGY凭据研究合同](../../archive/agy-credential-contract.md)。内部操作沿Bearer及UPDATE_GATE认证准入，公开错误脱敏，完整材料不进入日志或浏览器持久缓存。
 - 可选构建输入V3_AGY_AUTH_ASSET通过固定大小及完整SHA校验后冻结，省略时声明未就绪。经auth_asset_identity校验的可用制品身份进入account.content_sha256；旧清单缺省及显式未提供等价，制品双向启停均触发account_rebuild_required。control的vibebench.account-platforms=1与宿主旧版兼容门禁共同阻止旧程序误读新平台记录。
 - UI在既有账号页显式选择平台，保持草稿及焦点；平台/账号切换、关闭和旧回执按generation隔离。平台筛选保留读屏标签，桌面与状态组同高，390px平台/搜索首行、状态组次行。能力目录、套餐及额度按真实来源展示，未知、过期和零分别表达。
 - 启动与周期巡检用原操作已落盘的访问凭据核验账号身份。身份核对成功后按原代次提交一次。首次故障用受控阶段记录。
