@@ -201,8 +201,9 @@ COPY --from=compiled-artifacts /out/account-sender /usr/local/bin/account-sender
 COPY --from=agy-registration /opt/v3/agy-registration/ /opt/v3/agy-registration/
 COPY orchestrator/requirements.txt /tmp/agy-requirements.txt
 COPY images/v3/agy-tui-requirements.txt /tmp/agy-tui-requirements.txt
-# V2 系统提示词同形体规则由已登记内核直接按此只读绝对路径核验摘要读取，必须原位保留。
-COPY --chmod=0444 orchestrator/agy_runtime/resources/system-prompt-homoglyph-v1.json /opt/v3/python/agy_runtime/resources/system-prompt-homoglyph-v1.json
+# V2 系统提示词同形体规则由已登记内核直接按此只读绝对路径核验摘要读取，必须原位保留；
+# 禁止对尚不存在的父目录使用 COPY --chmod=0444，避免 BuildKit 同步剥离 /opt/v3/python 目录遍历位。
+COPY orchestrator/agy_runtime/resources/system-prompt-homoglyph-v1.json /opt/v3/python/agy_runtime/resources/system-prompt-homoglyph-v1.json
 # 独立以纯预编译 wheel 安装固定版本 Pillow，防止 account 阶段已有 build-essential 时静默退回源码编译。
 RUN requirement="$(grep '^Pillow==' /tmp/agy-requirements.txt)" \
     && test -n "$requirement" \
@@ -211,7 +212,8 @@ RUN requirement="$(grep '^Pillow==' /tmp/agy-requirements.txt)" \
       python3 -m pip install --no-cache-dir --no-deps --only-binary=:all: --require-hashes \
         --target /opt/v3/python -r /tmp/agy-tui-requirements.txt; \
     fi \
-    && chmod -R go-w /opt/v3/python \
+    && chmod -R a+rX,go-w /opt/v3/python \
+    && chmod 0444 /opt/v3/python/agy_runtime/resources/system-prompt-homoglyph-v1.json \
     && rm /tmp/agy-requirements.txt /tmp/agy-tui-requirements.txt
 COPY --from=tls-observer-build /opt/ccrb-tls-observer/ /opt/ccrb-tls-observer/
 COPY --from=criu-build /opt/ccrb-criu/ /opt/ccrb-criu/
