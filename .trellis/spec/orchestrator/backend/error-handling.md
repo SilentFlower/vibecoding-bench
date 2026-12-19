@@ -11,7 +11,7 @@
 1. **API 请求路径**:用 `fastapi.HTTPException(status, detail)` 把错误抛出去,FastAPI 自动转 `{"detail": "..."}` JSON 响应。前端拿到 `r.json().detail` 弹 `alert`
 2. **后台 / 清理路径**(`Runner.cleanup`、`LoginManager.cleanup`、SSE 轮询、PTY 桥):**故意吞异常**,因为这些路径出错不能让主流程崩。每个 `try` 包一段尽量小的代码,`except Exception: pass`
 
-普通 API／输入校验沿用 `HTTPException(code, msg)`、`ValueError(msg)` 或下游异常。Projects 的真实环境准备故障使用轻量 `ProjectRuntimeError(ValueError)` 携带恢复语义；字段、持久化及重试合同见 [项目运行环境与启动故障](project-iterations.md#scenario-python-补丁兼容与持久启动故障)，不能用异常文案判断调度。
+普通 API／输入校验沿用 `HTTPException(code, msg)`、`ValueError(msg)` 或下游异常。Projects 的真实环境准备故障使用轻量 `ProjectRuntimeError(ValueError)` 携带恢复语义；字段、持久化及重试合同见 [项目运行环境与启动故障](projects-runtime-startup-errors.md#scenario-python-补丁兼容与持久启动故障)，不能用异常文案判断调度。
 
 ---
 

@@ -11,7 +11,15 @@ deploy/、images/ 与 .github/workflows/；跨模块升级和发行合同。
 | [Auth Design (Cookie Session)](./auth-design.md) | WebUI Cookie Session 鉴权与中间件豁免 |
 | [Worker 与 Sidecar 运行契约](./worker-sidecar-contract.md) | 上游代理协议、完成判定、Auto 引导与 Managed OAuth |
 | [Claude Code 官方协议抓包](./official-protocol-capture.md) | 正式抓包链路、权限模式矩阵与限频隔离 |
-| [v3 平台在线更新合同](./platform-online-update.md) | 双镜像构建、签名发行、在线更新与回退 |
+| [v3 平台在线更新合同（总览）](./platform-online-update.md) | 核心更新门禁、数据环境合同、校验矩阵及子规范导航 |
+| [自动数据库迁移与版本展示](./update-database-migrations.md) | 双库自动迁移、原操作恢复与平台语义版本展示兼容 |
+| [构建发布解耦与单仓布局兼容](./update-ci-release-and-layout.md) | 构建/手动发布解耦、v3 升级连续性与冻结资源布局 |
+| [构建缓存与有限并发验收](./update-build-cache-and-naming.md) | flower2api 构建缓存与有限并发验收合同 |
+| [部署命名切换与两阶段兼容](./update-deployment-compat.md) | 单部署名称切换、CLI 临时文件与历史账号集群升级 |
+| [AGY 产物交付与中央快速换版](./update-agy-delivery-and-quick.md) | AGY 产物随镜像交付、发行前验收与中央快速换版 |
+| [准备切换耗时与候选项目库](./update-timing-and-rollout.md) | 系统更新准备/切换耗时口径与候选项目库准备验收 |
+| [分步下载、账号更新与镜像回收](./update-staged-download-and-gc.md) | 分步下载、本机账号后台更新与平台候选镜像回收 |
+| [节点更新容错与停用账号保留](./update-node-resilience.md) | containerd 摘要标签、节点回退退避与停用 Claude 账号保留 |
 | [线上 SSH 排查与运维入口](./remote-deploy.md) | US/new-api SSH 助手、题库同步与运维导航 |
 | [账号环境共同合同](../../orchestrator/backend/account-runtime-v3.md) | 数据身份与生命周期的权威位置 |
 

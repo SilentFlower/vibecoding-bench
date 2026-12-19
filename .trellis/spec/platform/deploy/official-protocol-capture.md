@@ -181,7 +181,7 @@ prompt、响应正文、组织 ID 或账号身份。
   v3 也须检查实际账号网络 context，不能只套用旧每-run sidecar 的 scope 默认值。
 - 开启完整抓包后，Recorder 在客户端 `tls_clienthello` 保存私有 `tls_clienthello.jsonl`，
   含 ClientHello 本体、有序扩展／算法／组／key_share 和 JA3；字节封装、版本／执行／HTTP 连接关联、
-  私有文件与安全摘要遵循 [ClientHello 契约](../../orchestrator/backend/account-runtime-v3.md#scenario-客户端-clienthello-私有证据与安全摘要)。
+  私有文件与安全摘要遵循 [ClientHello 契约](../../orchestrator/backend/v3-cli-version-and-clienthello.md#scenario-客户端-clienthello-私有证据与安全摘要)。
   JA4 未实现；历史 `.flow` 的部分 TLS 元数据不能替代新握手。MITM 出口可能来自代理，不能当作
   原生 CLI offer；执行版本也不能独自证明发起进程。正式 TLS 对齐仍需关联实际 Claude HTTP，
   标明接口、方向、目标与运行条件，并与相同版本无解密透传条件对照。

@@ -8,7 +8,8 @@ apps/legacy-web/；原生 JS 页面及独立环境视图。
 
 | 规范 | 说明 |
 | --- | --- |
-| [Component Guidelines](./component-guidelines.md) | 当前合同与验证要求 |
+| [Component Guidelines](./component-guidelines.md) | 视图/弹窗结构、第二版 `--ui-*` token 样式与 Vue 宿主复用 |
+| [原生环境页与内核弹窗契约](./environment-view.md) | 独立环境页视觉一致性、内核准备/激活/回滚与 CRIU 弹窗 |
 | [v3 登录终端与草稿契约](./login-terminal.md) | 终端重连、授权链接提取、独立授权码投递与未提交草稿 |
 | [Quality Guidelines](./quality-guidelines.md) | 当前合同与验证要求 |
 | [State Management](./state-management.md) | 当前合同与验证要求 |

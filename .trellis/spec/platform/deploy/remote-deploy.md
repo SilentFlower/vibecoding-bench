@@ -28,7 +28,7 @@ triggers: [线上排查, ssh, remote deploy, us, new-api, 远程部署, 题库�
 ## 相关运维契约导航
 
 - **平台构建、签名发行、在线更新与回退**：见 [平台在线更新合同](./platform-online-update.md) 与 `deploy/flower2api/SYSTEM-UPDATES.md`。
-- **账号级 CLI 版本 / 模型 / 思考预算快照与页面覆盖优先级**：见 [database-guidelines.md](../../orchestrator/backend/database-guidelines.md#scenario-run-claude-code-运行身份快照与继续对话)（页面覆盖值优先于 `.env` 兜底，抓包 run 不受普通页面覆盖影响）。
+- **账号级 CLI 版本 / 模型 / 思考预算快照与页面覆盖优先级**：见 [database-run-identity-snapshot.md](../../orchestrator/backend/database-run-identity-snapshot.md#scenario-run-claude-code-运行身份快照与继续对话)（页面覆盖值优先于 `.env` 兜底，抓包 run 不受普通页面覆盖影响）。
 - **Topic 题库同步（`scripts/sync-topics-db.py`）**：
   - `resources/topics.md` 仅在 SQLite `topics` 表为空时首次 seed；已有实例更新题库须显式运行：
     ```bash
