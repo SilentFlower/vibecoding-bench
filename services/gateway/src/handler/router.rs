@@ -2424,7 +2424,14 @@ async fn test_account(
     }
     let _credential_activity = state.account_svc.upstream_activity(id).await?;
     let account = state.account_svc.get_account(id).await?;
-    if account.is_antigravity() || account.request_backend == TUI_V2 {
+    if account.is_antigravity() {
+        let usage = state
+            .account_svc
+            .refresh_usage_with_agy_capabilities(id)
+            .await?;
+        return Ok(Json(json!({"status":"ok","usage":usage})));
+    }
+    if account.request_backend == TUI_V2 {
         let usage = state.account_svc.refresh_usage(id).await?;
         return Ok(Json(json!({"status":"ok","usage":usage})));
     }

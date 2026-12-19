@@ -1202,8 +1202,8 @@ async function test(id: number) {
       message: isEligibilityError ? AGY_ELIGIBILITY_ERROR_MESSAGE : rawMessage,
     });
     const hadEligibilityError = Boolean(accounts.value.find(item => item.id === id)?.usage_data?.platform_quota?.eligibility_error);
-    // 资格验证失败已持久化或连接成功清除了旧资格提示时，立即回读列表同步卡片展示。
-    if (isEligibilityError || (result.status === 'ok' && hadEligibilityError)) void load();
+    // 资格验证失败已持久化，或测试成功返回更新后的能力/用量快照时，立即回读列表同步卡片与详情弹窗展示。
+    if (isEligibilityError || (result.status === 'ok' && (hadEligibilityError || result.usage))) void load();
   } catch (cause) {
     if (!accountAlive || controller.signal.aborted || testRequests.get(id) !== controller) return;
     const rawMessage = (cause as Error).message || '测试请求失败';

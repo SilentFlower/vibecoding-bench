@@ -49,6 +49,15 @@ const AGY_VALIDATION_URL_PREFIX: &str = "https://accounts.google.com/";
 const AGY_VALIDATION_URL_MAX_BYTES: usize = 2048;
 const AGY_VERIFY_MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const AGY_VERIFY_ERROR_MAX_BYTES: usize = 64 * 1024;
+/// 已退役 1.5.9 内核生成的历史能力来源标识；刷新用量时遇到该旧快照自动补跑完整核验升级。
+const AGY_RETIRED_CAPABILITY_SOURCE: &str = "agy:1.5.9:native";
+
+/// 判断账号的能力快照是否仍停留在已退役的 1.5.9 来源。
+/// @param usage_data 账号当前持久化的 `usage_data`。
+/// @return 来源为已退役 `agy:1.5.9:native` 时返回 `true`。
+fn agy_capability_source_retired(usage_data: &Value) -> bool {
+    usage_data["capabilities"]["source"].as_str() == Some(AGY_RETIRED_CAPABILITY_SOURCE)
+}
 
 /// `/internal/v3/agy-auth/verify` 的结构化回执分类。
 enum AgyVerifyResponse {
@@ -64,7 +73,10 @@ enum AgyVerifyResponse {
 /// AGY 账号原生探测结果。
 enum AgyProbeOutcome {
     /// 探测成功，已更新内存对象中的平台能力与额度快照。
-    Ok,
+    Ok {
+        /// 本次编排器回执是否包含共享额度（`groups`）读数。
+        has_shared_quota: bool,
+    },
     /// 探测触发 Google 账号资格验证拦截。
     EligibilityRequired {
         message: String,
@@ -1493,7 +1505,7 @@ impl AccountService {
     /// 使用原生状态核验 AGY 账号及平台能力。@param account 创建或编辑候选。@return 核验结果。
     pub async fn verify_agy_account(&self, account: &mut Account) -> Result<(), AppError> {
         match self.probe_agy_account(account, false).await? {
-            AgyProbeOutcome::Ok => Ok(()),
+            AgyProbeOutcome::Ok { .. } => Ok(()),
             AgyProbeOutcome::EligibilityRequired { message, .. } => {
                 Err(AppError::ServiceUnavailable(message))
             }
@@ -1541,16 +1553,19 @@ impl AccountService {
         if let Some(capabilities) = result.get("capabilities").filter(|value| value.is_object()) {
             apply_capabilities(account, capabilities);
         }
+        let mut has_shared_quota = false;
         if let Some(reading) = result["platform_quota"].as_object() {
+            has_shared_quota = reading.get("groups").is_some_and(Value::is_object);
             let mut snapshot = account.usage_data["platform_quota"]
                 .as_object()
                 .cloned()
                 .unwrap_or_default();
             // 共享额度和单模型额度独立刷新，缺失的部分继续保留上次观测。
             snapshot.extend(reading.clone());
-            // 成功读取有效平台额度后自动清除历史资格验证错误与旧验证链接；
-            // Google 服务条款停用仅阻断推理接口，额度读取仍可能成功，故保留至人工重新启用账号。
-            if reading.get("status").and_then(Value::as_str) != Some("unavailable")
+            // 仅在实际读到共享额度（groups）且状态非不可用时自动清除历史资格验证错误与旧验证链接，
+            // 避免仅含单模型额度的 partial 回执误清资格提示；Google 服务条款停用仅阻断推理，保留至人工启用。
+            if has_shared_quota
+                && reading.get("status").and_then(Value::as_str) != Some("unavailable")
                 && snapshot.get("eligibility_error").and_then(Value::as_str)
                     != Some(AGY_TOS_DISABLED_ERROR_MESSAGE)
             {
@@ -1558,7 +1573,7 @@ impl AccountService {
             }
             account.usage_data["platform_quota"] = Value::Object(snapshot);
         }
-        Ok(AgyProbeOutcome::Ok)
+        Ok(AgyProbeOutcome::Ok { has_shared_quota })
     }
 
     /// 尝试异步刷新账号共享额度，调用方无需等待。
@@ -1744,16 +1759,38 @@ impl AccountService {
         result
     }
 
-    /// 刷新账号平台额度；已有可用模型映射时走轻量 CLI `/usage` 路径，缺失目录时补跑完整核验。@param id 原账号。@return 同次持久化的用量视图。
-    pub(super) async fn refresh_agy_usage(&self, id: i64) -> Result<Value, AppError> {
+    /// 按需刷新 AGY 账号平台额度或完整能力目录；常规刷新在已有模型映射且来源非已退役 1.5.9 时走轻量 `/usage`。
+    /// @param id 原账号。
+    /// @param force_full_verify 为 `true` 时强制执行完整核验，刷新模型目录、能力来源与额度。
+    /// @return 同次持久化的用量与能力视图。
+    pub(super) async fn refresh_agy_usage(
+        &self,
+        id: i64,
+        force_full_verify: bool,
+    ) -> Result<Value, AppError> {
         let state = self.store.agy_credential_state(id).await?;
         let mut account = self.store.get_by_id(id).await?;
         let original_proxy = account.proxy_url.clone();
         let has_catalog = account.usage_data["capabilities"]["model_mappings"]
             .as_object()
             .is_some_and(|mapped| !mapped.is_empty());
+        // 「测试连接」、缺失模型映射，或能力快照仍停留在已退役的 1.5.9 来源时补跑完整核验，
+        // 避免历史账号一直停在 1.5.9 快照或无法手动拉取新模型目录。
+        let quota_only = !force_full_verify
+            && has_catalog
+            && !agy_capability_source_retired(&account.usage_data);
         let probe_started_at_ms = Utc::now().timestamp_millis();
-        let outcome = self.probe_agy_account(&mut account, has_catalog).await?;
+        let outcome = match self.probe_agy_account(&mut account, quota_only).await? {
+            AgyProbeOutcome::Ok {
+                has_shared_quota: false,
+            } if !quota_only => {
+                // 完整核验经 LS RPC 读取额度，不走轻量 CLI `/usage` 的资格验证错误解析；
+                // 未取得共享额度（含 unavailable 或仅含 models 的 partial）时补跑一次 `quota_only=true`，
+                // 既保留结构化资格验证拦截与验证链接提取路径，也可补读共享额度。
+                self.probe_agy_account(&mut account, true).await?
+            }
+            other => other,
+        };
         let (key, owner) = self.acquire_oauth_credential_lock(id).await?;
         let result = async {
             // 网络等待留在锁外，提交前复核原代次和出口，避免迟到观测覆盖后来的刷新。
@@ -1791,28 +1828,43 @@ impl AccountService {
                 }
                 return Err(AppError::ServiceUnavailable(message));
             }
-            if current.usage_data["capabilities"]["observed_at_ms"].as_i64()
-                > account.usage_data["capabilities"]["observed_at_ms"].as_i64()
-            {
-                if !has_catalog {
-                    return Ok(current.usage_data);
-                }
-                // 轻量刷新期间并发完成了完整核验，保留更新后的 capabilities 视图。
+            let current_cap_observed = current.usage_data["capabilities"]["observed_at_ms"]
+                .as_i64()
+                .unwrap_or(0);
+            let next_cap_observed = account.usage_data["capabilities"]["observed_at_ms"]
+                .as_i64()
+                .unwrap_or(0);
+            if current_cap_observed > next_cap_observed {
                 account.usage_data["capabilities"] = current.usage_data["capabilities"].clone();
             }
-            if current.usage_data["platform_quota"]["checked_at_ms"].as_i64()
-                > account.usage_data["platform_quota"]["checked_at_ms"].as_i64()
+            // 能力快照、额度元数据以及 groups/models 两个独立额度源分别按各自观测时间择新合并，
+            // 即使目录探测暂时不可用或并发轻量刷新推进了共享额度，也不会丢弃较新的单模型额度读数。
+            let current_quota = &current.usage_data["platform_quota"];
+            let next_quota = &account.usage_data["platform_quota"];
+            let mut merged_quota = if current_quota["checked_at_ms"].as_i64()
+                > next_quota["checked_at_ms"].as_i64()
             {
-                return Ok(current.usage_data);
-            }
-            // 较晚发起的局部失败仍须保留前一次并发刷新成功的独立读数。
+                current_quota.clone()
+            } else {
+                next_quota.clone()
+            };
             for source in ["groups", "models"] {
-                let latest = &current.usage_data["platform_quota"][source];
-                if latest["observed_at_ms"].as_i64()
-                    > account.usage_data["platform_quota"][source]["observed_at_ms"].as_i64()
+                let current_source = &current_quota[source];
+                let next_source = &next_quota[source];
+                let latest = if current_source["observed_at_ms"].as_i64()
+                    >= next_source["observed_at_ms"].as_i64()
                 {
-                    account.usage_data["platform_quota"][source] = latest.clone();
+                    current_source
+                } else {
+                    next_source
+                };
+                if !latest.is_null() {
+                    merged_quota[source] = latest.clone();
                 }
+            }
+            account.usage_data["platform_quota"] = merged_quota;
+            if account.usage_data == current.usage_data {
+                return Ok(current.usage_data);
             }
             self.store
                 .update_usage(id, &account.usage_data.to_string())
@@ -2231,6 +2283,7 @@ mod eligibility_tests {
     use sqlx::any::{AnyPoolOptions, install_default_drivers};
     use tokio::net::TcpListener;
     use tokio::process::Command;
+    use tokio::sync::Notify;
     use tokio::time::timeout;
 
     use super::{
@@ -2509,7 +2562,7 @@ mod eligibility_tests {
         store.create(&mut account).await.unwrap();
 
         // 1. 首次刷新触发资格验证失败（含合规链接）：返回固定安全错误，且将提示与链接落盘并保留历史读数。
-        let first_err = svc.refresh_agy_usage(account.id).await.unwrap_err();
+        let first_err = svc.refresh_agy_usage(account.id, false).await.unwrap_err();
         assert!(matches!(
             first_err,
             AppError::ServiceUnavailable(ref msg) if msg == AGY_ELIGIBILITY_ERROR_MESSAGE
@@ -2528,7 +2581,7 @@ mod eligibility_tests {
         );
 
         // 2. 再次失败且返回非法 javascript: 链接：文案仍固定安全，非法链接被过滤不落盘。
-        let second_err = svc.refresh_agy_usage(account.id).await.unwrap_err();
+        let second_err = svc.refresh_agy_usage(account.id, false).await.unwrap_err();
         assert!(matches!(
             second_err,
             AppError::ServiceUnavailable(ref msg) if msg == AGY_ELIGIBILITY_ERROR_MESSAGE
@@ -2539,7 +2592,7 @@ mod eligibility_tests {
         assert!(pq2.get("validation_url").is_none());
 
         // 3. 验证通过后刷新成功：自动清除资格验证错误、验证链接与检查时间，并写入最新读数。
-        let recovered = svc.refresh_agy_usage(account.id).await.unwrap();
+        let recovered = svc.refresh_agy_usage(account.id, false).await.unwrap();
         let pq3 = &recovered["platform_quota"];
         assert!(pq3.get("eligibility_error").is_none());
         assert!(pq3.get("validation_url").is_none());
@@ -2594,7 +2647,7 @@ mod eligibility_tests {
             .await
             .unwrap()
         );
-        let refreshed_with_tos = svc.refresh_agy_usage(account.id).await.unwrap();
+        let refreshed_with_tos = svc.refresh_agy_usage(account.id, false).await.unwrap();
         assert_eq!(
             refreshed_with_tos["platform_quota"]["eligibility_error"],
             AGY_TOS_DISABLED_ERROR_MESSAGE
@@ -2979,5 +3032,489 @@ mod eligibility_tests {
             all_paused_err,
             AppError::ServiceUnavailable(ref msg) if msg == "没有支持该模型的AGY账号"
         ));
+    }
+
+    /// 验证已退役 1.5.9 能力快照在常规刷新时自动补跑完整核验升至 1.5.20、升级后回归轻量 `/usage`、
+    /// 真实并发交错下保留较新共享额度与完整核验单模型额度，以及完整核验额度不可用时补跑轻量探针提取资格拦截。@return 无。
+    #[tokio::test]
+    async fn agy_refresh_upgrades_retired_159_snapshot_and_test_forces_full_verify() {
+        if var_os("CCGW_AGY_CAPABILITY_REFRESH_TEST").is_none() {
+            let output = timeout(
+                Duration::from_secs(20),
+                Command::new(current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "service::account::agy_account::eligibility_tests::agy_refresh_upgrades_retired_159_snapshot_and_test_forces_full_verify",
+                        "--nocapture",
+                    ])
+                    .env("CCGW_AGY_CAPABILITY_REFRESH_TEST", "1")
+                    .output(),
+            )
+            .await
+            .expect("子进程测试超时")
+            .expect("启动子进程失败");
+            assert!(
+                output.status.success(),
+                "子进程失败:\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let now = Utc::now().timestamp_millis();
+        let old_observed = now - 700_000;
+        let t1_upgrade = now - 600_000;
+        let t2_light = now - 500_000;
+        let t3_full_concurrent = now - 400_000;
+        let t4_light_concurrent = now - 300_000;
+        let t5_models_only_cap_unavail = now - 200_000;
+        let t6_light_after_unavail = now - 150_000;
+        let t7_partial_no_groups = now - 100_000;
+
+        let full_arrived = Arc::new(Notify::new());
+        let release_full = Arc::new(Notify::new());
+        let captured_payloads: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let full_responses: Arc<Mutex<Vec<(StatusCode, Value, bool)>>> = Arc::new(Mutex::new(vec![
+            // 完整核验 1：老 1.5.9 快照常规刷新触发升级，能力与两类额度共用同一观测时刻 t1。
+            (
+                StatusCode::OK,
+                json!({
+                    "email_address": "cap@example.test",
+                    "capabilities": {
+                        "source": "agy:1.5.20:native",
+                        "observed_at_ms": t1_upgrade,
+                        "models": ["gemini-3-pro", "gemini-4-neon"],
+                        "model_mappings": {
+                            "gemini-3-pro": "MODEL_PLACEHOLDER_M1",
+                            "gemini-4-neon": "MODEL_PLACEHOLDER_M2"
+                        },
+                        "model_mapping_status": "observed"
+                    },
+                    "platform_quota": {
+                        "status": "ok",
+                        "checked_at_ms": t1_upgrade,
+                        "groups": {
+                            "observed_at_ms": t1_upgrade,
+                            "items": [{
+                                "name": "Gemini Models",
+                                "windows": [{
+                                    "id": "gemini-5h",
+                                    "period": "5h",
+                                    "remaining_fraction": 0.8,
+                                    "reset_at": null
+                                }]
+                            }]
+                        },
+                        "models": {
+                            "observed_at_ms": t1_upgrade,
+                            "items": [{
+                                "model": "gemini-3-pro",
+                                "remaining_fraction": 0.8
+                            }]
+                        }
+                    }
+                }),
+                false,
+            ),
+            // 完整核验 2：测试连接在 t3 取得新能力、共享额度与单模型额度，先阻塞等待并发轻量刷新 t4 抢先落库。
+            (
+                StatusCode::OK,
+                json!({
+                    "email_address": "cap@example.test",
+                    "capabilities": {
+                        "source": "agy:1.5.20:native",
+                        "observed_at_ms": t3_full_concurrent,
+                        "models": ["gemini-3-pro", "gemini-4-neon", "gemini-5-next"],
+                        "model_mappings": {
+                            "gemini-3-pro": "MODEL_PLACEHOLDER_M1",
+                            "gemini-4-neon": "MODEL_PLACEHOLDER_M2",
+                            "gemini-5-next": "MODEL_PLACEHOLDER_M3"
+                        },
+                        "model_mapping_status": "observed"
+                    },
+                    "platform_quota": {
+                        "status": "ok",
+                        "checked_at_ms": t3_full_concurrent,
+                        "groups": {
+                            "observed_at_ms": t3_full_concurrent,
+                            "items": [{
+                                "name": "Gemini Models",
+                                "windows": [{
+                                    "id": "gemini-5h",
+                                    "period": "5h",
+                                    "remaining_fraction": 0.5,
+                                    "reset_at": null
+                                }]
+                            }]
+                        },
+                        "models": {
+                            "observed_at_ms": t3_full_concurrent,
+                            "items": [{
+                                "model": "gemini-5-next",
+                                "remaining_fraction": 0.66
+                            }]
+                        }
+                    }
+                }),
+                true,
+            ),
+            // 完整核验 3：目录探测暂时 unavailable（保留原 t3 能力）但拿回 t5 单模型额度，同时并发轻量刷新落库 t6。
+            (
+                StatusCode::OK,
+                json!({
+                    "email_address": "cap@example.test",
+                    "capabilities": {
+                        "source": "agy:1.5.20:native",
+                        "observed_at_ms": t5_models_only_cap_unavail,
+                        "models": [],
+                        "model_mappings": {},
+                        "model_mapping_status": "unavailable"
+                    },
+                    "platform_quota": {
+                        "status": "ok",
+                        "checked_at_ms": t5_models_only_cap_unavail,
+                        "groups": {
+                            "observed_at_ms": t5_models_only_cap_unavail,
+                            "items": [{
+                                "name": "Gemini Models",
+                                "windows": [{
+                                    "id": "gemini-5h",
+                                    "period": "5h",
+                                    "remaining_fraction": 0.4,
+                                    "reset_at": null
+                                }]
+                            }]
+                        },
+                        "models": {
+                            "observed_at_ms": t5_models_only_cap_unavail,
+                            "items": [{
+                                "model": "gemini-5-next",
+                                "remaining_fraction": 0.55
+                            }]
+                        }
+                    }
+                }),
+                true,
+            ),
+            // 完整核验 4：仅取得单模型额度（partial、缺 groups），不得误清资格提示并应自动补跑 quota_only=true。
+            (
+                StatusCode::OK,
+                json!({
+                    "email_address": "cap@example.test",
+                    "capabilities": {
+                        "source": "agy:1.5.20:native",
+                        "observed_at_ms": t7_partial_no_groups,
+                        "models": ["gemini-3-pro", "gemini-4-neon", "gemini-5-next"],
+                        "model_mappings": {
+                            "gemini-3-pro": "MODEL_PLACEHOLDER_M1",
+                            "gemini-4-neon": "MODEL_PLACEHOLDER_M2",
+                            "gemini-5-next": "MODEL_PLACEHOLDER_M3"
+                        },
+                        "model_mapping_status": "observed"
+                    },
+                    "platform_quota": {
+                        "status": "partial",
+                        "checked_at_ms": t7_partial_no_groups,
+                        "models": {
+                            "observed_at_ms": t7_partial_no_groups,
+                            "items": [{
+                                "model": "gemini-5-next",
+                                "remaining_fraction": 0.55
+                            }]
+                        }
+                    }
+                }),
+                false,
+            ),
+        ]));
+        let quota_responses: Arc<Mutex<Vec<(StatusCode, Value)>>> = Arc::new(Mutex::new(vec![
+            // 轻量刷新 1：升级后常规刷新走 quota_only=true（仅返回 groups）。
+            (
+                StatusCode::OK,
+                json!({
+                    "platform_quota": {
+                        "status": "ok",
+                        "checked_at_ms": t2_light,
+                        "groups": {
+                            "observed_at_ms": t2_light,
+                            "items": [{
+                                "name": "Gemini Models",
+                                "windows": [{
+                                    "id": "gemini-5h",
+                                    "period": "5h",
+                                    "remaining_fraction": 0.75,
+                                    "reset_at": null
+                                }]
+                            }]
+                        }
+                    }
+                }),
+            ),
+            // 轻量刷新 2：第 3 步并发期间抢先落库较新共享额度 t4（不含 models）。
+            (
+                StatusCode::OK,
+                json!({
+                    "platform_quota": {
+                        "status": "ok",
+                        "checked_at_ms": t4_light_concurrent,
+                        "groups": {
+                            "observed_at_ms": t4_light_concurrent,
+                            "items": [{
+                                "name": "Gemini Models",
+                                "windows": [{
+                                    "id": "gemini-5h",
+                                    "period": "5h",
+                                    "remaining_fraction": 0.92,
+                                    "reset_at": null
+                                }]
+                            }]
+                        }
+                    }
+                }),
+            ),
+            // 轻量刷新 3：第 4 步并发期间抢先落库较新共享额度 t6（不含 models）。
+            (
+                StatusCode::OK,
+                json!({
+                    "platform_quota": {
+                        "status": "ok",
+                        "checked_at_ms": t6_light_after_unavail,
+                        "groups": {
+                            "observed_at_ms": t6_light_after_unavail,
+                            "items": [{
+                                "name": "Gemini Models",
+                                "windows": [{
+                                    "id": "gemini-5h",
+                                    "period": "5h",
+                                    "remaining_fraction": 0.88,
+                                    "reset_at": null
+                                }]
+                            }]
+                        }
+                    }
+                }),
+            ),
+            // 轻量补测 4：第 5 步 partial 回执缺共享额度后自动补跑 quota_only=true 返回结构化资格验证拦截。
+            (
+                StatusCode::BAD_GATEWAY,
+                json!({
+                    "detail": "AGY 账号需要完成 Google 资格验证",
+                    "error_code": "eligibility_check_failed",
+                    "validation_url": "https://accounts.google.com/v3/signin/continue?plt=TEST_VERIFY"
+                }),
+            ),
+        ]));
+
+        let state_payloads = captured_payloads.clone();
+        let state_full = full_responses.clone();
+        let state_quota = quota_responses.clone();
+        let state_arrived = full_arrived.clone();
+        let state_release = release_full.clone();
+        let app = Router::new().route(
+            "/internal/v3/agy-auth/verify",
+            post(move |Json(payload): Json<Value>| {
+                let payloads = state_payloads.clone();
+                let full_q = state_full.clone();
+                let quota_q = state_quota.clone();
+                let arrived = state_arrived.clone();
+                let release = state_release.clone();
+                async move {
+                    let is_quota_only = payload.get("quota_only") == Some(&json!(true));
+                    payloads.lock().unwrap().push(payload);
+                    if is_quota_only {
+                        let (status, body) = quota_q.lock().unwrap().remove(0);
+                        return (status, Json(body)).into_response();
+                    }
+                    let (status, body, wait_release) = full_q.lock().unwrap().remove(0);
+                    if wait_release {
+                        arrived.notify_one();
+                        release.notified().await;
+                    }
+                    (status, Json(body)).into_response()
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = serve(listener, app).await;
+        });
+
+        unsafe {
+            set_var("V3_RUNTIME_URL", format!("http://{addr}"));
+            set_var("V3_INTERNAL_TOKEN", "synthetic-agy-internal-token-1234567890");
+        }
+
+        install_default_drivers();
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        migrate(&pool, "sqlite").await.unwrap();
+        let store = Arc::new(AccountStore::new(pool.clone(), "sqlite".into()));
+        let cache = Arc::new(MemoryStore::new());
+        let settings_store = Arc::new(SettingsStore::new(pool));
+        let svc = Arc::new(AccountService::new(store.clone(), cache, settings_store));
+
+        let mut account: Account = from_value(json!({
+            "id": 0,
+            "name": "agy-cap-upgrade",
+            "email": "cap@example.test",
+            "platform": "antigravity",
+            "auth_type": "oauth",
+            "status": "active",
+            "access_token": "synthetic-at",
+            "refresh_token": "synthetic-rt",
+            "device_id": "synthetic-device",
+            "canonical_env": {},
+            "canonical_prompt_env": {},
+            "canonical_process": {},
+            "billing_mode": "strip",
+            "created_at": "2026-11-21T00:00:00Z",
+            "updated_at": "2026-11-21T00:00:00Z"
+        }))
+        .unwrap();
+        account.expires_at = Some(Utc::now() + TimeDelta::hours(1));
+        account.usage_data = json!({
+            "platform": "antigravity",
+            "capabilities": {
+                "source": "agy:1.5.9:native",
+                "observed_at_ms": old_observed,
+                "models": ["gemini-3-pro"],
+                "model_mappings": {"gemini-3-pro": "MODEL_PLACEHOLDER_M1"},
+                "model_mapping_status": "observed"
+            },
+            "platform_quota": {
+                "status": "ok",
+                "checked_at_ms": old_observed
+            }
+        });
+        store.create(&mut account).await.unwrap();
+
+        // 1. 常规刷新遇到 1.5.9 历史快照：不传 quota_only，升级落盘 1.5.20 能力与两类额度。
+        let upgraded = svc.refresh_usage(account.id).await.unwrap();
+        assert_eq!(upgraded["capabilities"]["source"], "agy:1.5.20:native");
+        assert_eq!(upgraded["capabilities"]["models"].as_array().unwrap().len(), 2);
+
+        // 2. 升到 1.5.20 后再调常规刷新：回归轻量 quota_only=true。
+        let light = svc.refresh_usage(account.id).await.unwrap();
+        assert_eq!(light["capabilities"]["source"], "agy:1.5.20:native");
+        assert_eq!(
+            light["platform_quota"]["groups"]["items"][0]["windows"][0]["remaining_fraction"],
+            0.75
+        );
+
+        // 3. 真实并发交错：测试连接（t3 完整核验）在途期间，并发轻量刷新（t4）抢先提交；
+        //    最终落库同时保留 t3 新能力、t4 较新共享额度与 t3 较新单模型额度。
+        let full_svc = svc.clone();
+        let full_task = tokio::spawn(async move {
+            full_svc
+                .refresh_usage_with_agy_capabilities(account.id)
+                .await
+        });
+        full_arrived.notified().await;
+        let concurrent_light = svc.refresh_usage(account.id).await.unwrap();
+        assert_eq!(
+            concurrent_light["platform_quota"]["groups"]["items"][0]["windows"][0]
+                ["remaining_fraction"],
+            0.92
+        );
+        release_full.notify_one();
+        let merged = full_task.await.unwrap().unwrap();
+        let persisted = store.get_by_id(account.id).await.unwrap();
+        for view in [&merged, &persisted.usage_data] {
+            assert_eq!(view["capabilities"]["source"], "agy:1.5.20:native");
+            assert_eq!(view["capabilities"]["observed_at_ms"], t3_full_concurrent);
+            assert_eq!(view["capabilities"]["models"].as_array().unwrap().len(), 3);
+            assert_eq!(view["platform_quota"]["checked_at_ms"], t4_light_concurrent);
+            assert_eq!(
+                view["platform_quota"]["groups"]["observed_at_ms"],
+                t4_light_concurrent
+            );
+            assert_eq!(
+                view["platform_quota"]["groups"]["items"][0]["windows"][0]["remaining_fraction"],
+                0.92
+            );
+            assert_eq!(
+                view["platform_quota"]["models"]["observed_at_ms"],
+                t3_full_concurrent
+            );
+            assert_eq!(
+                view["platform_quota"]["models"]["items"][0]["model"],
+                "gemini-5-next"
+            );
+            assert_eq!(
+                view["platform_quota"]["models"]["items"][0]["remaining_fraction"],
+                0.66
+            );
+        }
+
+        // 4. 目录探测暂时 unavailable（保留原 t3 能力）但带回更新的 t5 单模型额度，并发轻量刷新先落库 t6：
+        //    不应因能力时间未变化而提前返回，须合并保留 t6 共享额度与 t5 单模型额度。
+        let full_svc2 = svc.clone();
+        let full_task2 = tokio::spawn(async move {
+            full_svc2
+                .refresh_usage_with_agy_capabilities(account.id)
+                .await
+        });
+        full_arrived.notified().await;
+        let concurrent_light2 = svc.refresh_usage(account.id).await.unwrap();
+        assert_eq!(
+            concurrent_light2["platform_quota"]["groups"]["items"][0]["windows"][0]
+                ["remaining_fraction"],
+            0.88
+        );
+        release_full.notify_one();
+        let merged2 = full_task2.await.unwrap().unwrap();
+        let persisted2 = store.get_by_id(account.id).await.unwrap();
+        for view in [&merged2, &persisted2.usage_data] {
+            assert_eq!(view["capabilities"]["observed_at_ms"], t3_full_concurrent);
+            assert_eq!(view["platform_quota"]["checked_at_ms"], t6_light_after_unavail);
+            assert_eq!(
+                view["platform_quota"]["groups"]["items"][0]["windows"][0]["remaining_fraction"],
+                0.88
+            );
+            assert_eq!(
+                view["platform_quota"]["models"]["observed_at_ms"],
+                t5_models_only_cap_unavail
+            );
+            assert_eq!(
+                view["platform_quota"]["models"]["items"][0]["remaining_fraction"],
+                0.55
+            );
+        }
+
+        // 5. 完整核验返回仅含 models 的 partial 回执（缺共享额度 groups）时，自动补跑 quota_only=true，
+        //    保留原有结构化资格验证错误与链接落盘，不误报连接成功或误清资格提示。
+        let elig_err = svc
+            .refresh_usage_with_agy_capabilities(account.id)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            elig_err,
+            AppError::ServiceUnavailable(ref msg) if msg == AGY_ELIGIBILITY_ERROR_MESSAGE
+        ));
+        let after_elig = store.get_by_id(account.id).await.unwrap();
+        assert_eq!(
+            after_elig.usage_data["platform_quota"]["eligibility_error"],
+            AGY_ELIGIBILITY_ERROR_MESSAGE
+        );
+        assert_eq!(
+            after_elig.usage_data["platform_quota"]["validation_url"],
+            "https://accounts.google.com/v3/signin/continue?plt=TEST_VERIFY"
+        );
+
+        let payloads = captured_payloads.lock().unwrap();
+        assert_eq!(payloads.len(), 8);
+        assert!(payloads[0].get("quota_only").is_none());
+        assert_eq!(payloads[1]["quota_only"], json!(true));
+        assert!(payloads[2].get("quota_only").is_none());
+        assert_eq!(payloads[3]["quota_only"], json!(true));
+        assert!(payloads[4].get("quota_only").is_none());
+        assert_eq!(payloads[5]["quota_only"], json!(true));
+        assert!(payloads[6].get("quota_only").is_none());
+        assert_eq!(payloads[7]["quota_only"], json!(true));
     }
 }

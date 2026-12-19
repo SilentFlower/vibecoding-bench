@@ -2303,11 +2303,30 @@ impl AccountService {
         q
     }
 
-    /// 从 Anthropic API 获取账号用量并按 rollover 规则缓存到数据库。
+    /// 从 Anthropic API 或 AGY 探针获取账号用量并按 rollover 规则缓存到数据库。
     ///
     /// @param id 账号 ID，仅支持 OAuth 账号。
     /// @return 返回最终持久化的完整用量对象。
     pub async fn refresh_usage(&self, id: i64) -> Result<serde_json::Value, AppError> {
+        self.refresh_usage_inner(id, false).await
+    }
+
+    /// 对 AGY 账号执行完整核验以同步刷新能力目录与平台额度；其他 OAuth 账号沿用普通用量刷新。
+    ///
+    /// @param id 账号 ID，仅支持 OAuth 账号。
+    /// @return 返回最终持久化的完整用量与能力对象。
+    pub async fn refresh_usage_with_agy_capabilities(
+        &self,
+        id: i64,
+    ) -> Result<serde_json::Value, AppError> {
+        self.refresh_usage_inner(id, true).await
+    }
+
+    async fn refresh_usage_inner(
+        &self,
+        id: i64,
+        force_full_agy_verify: bool,
+    ) -> Result<serde_json::Value, AppError> {
         if !self.work_controls.snapshot(id).await?.work_enabled {
             return Err(AppError::BadRequest("账号已整体停用".into()));
         }
@@ -2322,7 +2341,9 @@ impl AccountService {
             // agy-1.5.20 对临期访问令牌（< 5 分钟）会尝试自行刷新，但轻量额度探针不传 RT；
             // 提前 300 秒由网关先完成 OAuth 续期，避免 60s~300s 临期窗口触发误报。
             self.resolve_oauth_credentials(id, 300, false).await?;
-            return self.refresh_agy_usage(id).await;
+            return self
+                .refresh_agy_usage(id, force_full_agy_verify)
+                .await;
         }
         if !account.is_claude_code() {
             return Err(AppError::BadRequest("未知账号平台".into()));
