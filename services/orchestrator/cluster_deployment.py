@@ -35,6 +35,10 @@ class NodeImagePreparationError(ValueError):
     """携带可以公开的节点镜像准备失败阶段。"""
 
 
+class _NodeRegistryPullError(NodeImagePreparationError):
+    """节点从仓库按摘要拉取时的可降级传输错误，不含校验失配。"""
+
+
 def _inspect_image(client: DockerClient, reference: str) -> Image:
     """读取镜像以及可用的平台清单。:param client: 当前Docker宿主。:param reference: 固定镜像引用。:return: 实际镜像记录。"""
     api = client.api
@@ -82,6 +86,24 @@ def _pinned_image_reference(image: Image, reference: str) -> str | None:
         return None
     pinned = f'{repository}@{digest}'
     return pinned if pinned in (image.attrs.get('RepoDigests') or ()) else None
+
+
+def _signed_pinned_reference(reference: str, signed: dict | None) -> str | None:
+    """从宿主已验签组件声明构造经典存储兼容的仓库摘要引用。
+
+    :param reference: 目标组件镜像引用。
+    :param signed: 宿主已验签的组件选择字典，可能为空。
+    :return: 合法且同仓库的 `repo@sha256:...` 引用；不满足时返回 None。
+    """
+    if not isinstance(signed, dict) or signed.get('reference') != reference:
+        return None
+    digest = signed.get('registry_digest')
+    if not isinstance(digest, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
+        return None
+    repository, version = parse_repository_tag(reference)
+    if '@' in reference and version != digest:
+        return None
+    return f'{repository}@{digest}'
 
 
 def _matches_image_configuration(image: Image, original: Image, expected: dict) -> bool:
@@ -324,13 +346,13 @@ class NodeDeployment:
         self.control_image, self.account_image = control_image, account_image
         self.account_release = account_release
 
-    def prefetch_images(self, node, *, record=None, selection: dict | None = None) -> tuple[str, Image, Image]:
+    def prefetch_images(self, node, *, record=None, selection: dict | None = None, progress=None) -> tuple[str, Image, Image]:
         """核对并预取同批镜像。
         @param node 已由节点作业核对的连接。@param record 持久的逐角色意图和结果回调。
-        @param selection 固定宿主传入的签名组件选择。@return 账号批次及实际镜像。
+        @param selection 固定宿主传入的签名组件选择。@param progress 可选逐角色进度回调。@return 账号批次及实际镜像。
         """
         account_release = self.account_release or os.environ.get('V3_ACCOUNT_RELEASE') or self.release
-        # 导入解包可能超过日常控制请求期限，使用独立客户端。
+        # 导入解包可能超过日常控制请求期限，使用独立客户端；同节点双角色串行拉取避免共享 SSH 隧道重连互杀。
         transfer = DockerClient(base_url='unix://' + str(node.docker_socket()), version='auto', timeout=600)
         try:
             pid = node.tunnel_pid('docker')
@@ -345,6 +367,8 @@ class NodeDeployment:
                 return transfer
 
             options = {'record': record, 'signed': (selection or {}).get('control')} if record is not None else {}
+            if progress is not None:
+                options['progress'] = progress
             control = self._ensure_image(transfer, self.control_image, 'control', self.release, reconnect=reconnect, **options)
             if record is not None:
                 options['signed'] = (selection or {}).get('account')
@@ -466,14 +490,20 @@ class NodeDeployment:
             'account_image_id': remote.images.get(self.account_image).attrs['Id']}
 
     def _ensure_image(self, remote: DockerClient, reference: str, role: str, release: str, *,
-                      record=None, signed: dict | None = None, reconnect=None) -> Image:
-        """补齐并核验节点目标镜像。
+                      record=None, signed: dict | None = None, reconnect=None, progress=None) -> Image:
+        """补齐并核验节点目标镜像（有受信仓库摘要时优先增量拉取，传输失败再降级 SSH 流式导入）。
         @param remote 节点 Docker。@param reference 固定镜像。@param role 角色。@param release 批次。
         @param record 持久写入证据。@param signed 已核对的签名组件。
-        @param reconnect 重建节点 Docker 通道的回调。@return 可用于安装的远端镜像。
+        @param reconnect 重建节点 Docker 通道的回调。@param progress 可选阶段进度回调。@return 可用于安装的远端镜像。
         """
         local = self.service.local_client
         component = '控制' if role == 'control' else '账号'
+        started = time.monotonic()
+
+        def emit(phase: str, strategy: str, **extra) -> None:
+            if progress is not None:
+                progress({'role': role, 'phase': phase, 'strategy': strategy, **extra})
+
         try:
             original = _inspect_image(local, reference)
         except (DockerException, RequestException) as error:
@@ -483,7 +513,8 @@ class NodeDeployment:
         if not _has_image_configuration(original.attrs) or any(labels.get(key) != value for key, value in expected.items()):
             raise NodeImagePreparationError(f'中央{component}镜像的平台或发布身份无效')
         can_export = _has_image_content(original.attrs)
-        pinned = _pinned_image_reference(original, reference)
+        # 经典 Docker 存储下本地 RepoDigests 与配置摘要口径不同，允许复用宿主已验签的 registry_digest 提高增量拉取命中率。
+        pinned = _pinned_image_reference(original, reference) or _signed_pinned_reference(reference, signed)
         platform = _image_platform(original.attrs)
         try:
             image = _inspect_image(remote, reference)
@@ -495,10 +526,11 @@ class NodeDeployment:
         acquisition = None
         existed = False
 
-        def observed(image):
+        def observed(found: Image, strategy: str) -> Image:
             if acquisition is not None:
-                record({**acquisition, 'image_id': image.id}, existed)
-            return image
+                record({**acquisition, 'image_id': found.id}, existed)
+            emit('ready', strategy, duration_ms=int((time.monotonic() - started) * 1000))
+            return found
 
         if image is None or not _has_image_content(image.attrs):
             # 索引可以与中央同ID但缺失真实配置或层；归属不明的同名引用仍需核对。
@@ -516,53 +548,75 @@ class NodeDeployment:
                         else:
                             existed = True
                     record(acquisition, existed)
-            if not can_export:
-                if not pinned:
-                    raise NodeImagePreparationError(f'中央{component}镜像缺少可导出内容与受信仓库摘要')
+
+            used_fallback = False
+            if pinned:
+                # 优先让节点按签名摘要从仓库增量拉取（自动复用未变更的 1.15GB 项目库等基础层），仅传输失败时降级 SSH 导入。
+                emit('pulling', 'registry')
                 try:
-                    _pull_pinned_image(local, pinned, platform)
-                    repaired = _inspect_image(local, reference)
-                except (DockerException, RequestException):
-                    # 部分镜像存储保留运行层却不能补齐可导出的压缩内容，由节点核对同一摘要。
-                    repaired = None
-                if repaired is not None:
-                    if repaired.id != original.id or not _matches_image_configuration(repaired, original, expected):
-                        raise NodeImagePreparationError(f'中央{component}镜像在补齐期间发生变化')
-                    can_export = _has_image_content(repaired.attrs)
+                    pulled = self._pull_on_node(remote, reference, pinned, original, expected, component)
+                    return observed(pulled, 'registry')
+                except _NodeRegistryPullError as pull_error:
+                    logger.warning('节点按摘要增量拉取失败，准备降级传输 component=%s role=%s can_export=%s error_type=%s cause_type=%s',
+                        component, role, can_export, type(pull_error).__name__,
+                        type(pull_error.__cause__).__name__ if pull_error.__cause__ else None)
+                    if not can_export:
+                        try:
+                            _pull_pinned_image(local, pinned, platform)
+                            repaired = _inspect_image(local, reference)
+                        except (DockerException, RequestException):
+                            repaired = None
+                        if repaired is not None:
+                            if repaired.id != original.id or not _matches_image_configuration(repaired, original, expected):
+                                raise NodeImagePreparationError(f'中央{component}镜像在补齐期间发生变化')
+                            can_export = _has_image_content(repaired.attrs)
+                    if not can_export:
+                        raise NodeImagePreparationError(
+                            f'节点{component}镜像按摘要拉取失败，且中央镜像缺少可导出内容') from pull_error.__cause__
+                    used_fallback = True
+                    emit('fallback_ssh', 'ssh_fallback')
+                    if reconnect is not None and isinstance(pull_error.__cause__, RequestException):
+                        try:
+                            remote = reconnect()
+                        except (DockerException, RequestException, ValueError, OSError) as reconnect_error:
+                            raise NodeImagePreparationError(
+                                f'节点{component}镜像按摘要拉取失败，重建通道后无法降级传输') from reconnect_error
+            else:
                 if not can_export:
-                    return observed(self._pull_on_node(remote, reference, pinned, original, expected, component))
+                    raise NodeImagePreparationError(f'中央{component}镜像缺少可导出内容与受信仓库摘要')
+                emit('pulling', 'ssh')
+
             try:
                 with closing(_export_image(local, reference, platform)) as source:
-                    for progress in _load_image(remote, source, platform):
-                        if progress.get('error') or progress.get('errorDetail'):
+                    for item in _load_image(remote, source, platform):
+                        if item.get('error') or item.get('errorDetail'):
                             raise NodeImagePreparationError(f'节点{component}镜像导入失败')
             except (NodeImagePreparationError, DockerException, RequestException) as error:
-                logger.warning('节点镜像传输或导入失败 component=%s role=%s has_pinned=%s error_type=%s cause_type=%s',
-                    component, role, bool(pinned), type(error).__name__, type(error.__cause__).__name__ if error.__cause__ else None)
-                if not pinned:
-                    if isinstance(error, NodeImagePreparationError):
-                        raise
-                    raise NodeImagePreparationError(f'节点{component}镜像传输或导入失败') from error
-                if reconnect is not None:
-                    try:
-                        remote = reconnect()
-                    except (DockerException, RequestException, ValueError, OSError) as error:
-                        raise NodeImagePreparationError(f'节点{component}镜像传输失败，重建通道后无法按摘要补齐') from error
-                return observed(self._pull_on_node(remote, reference, pinned, original, expected, component,
-                    failure_message=f'节点{component}镜像传输失败，节点按摘要补齐也失败'))
+                logger.warning('节点镜像传输或导入失败 component=%s role=%s has_pinned=%s fallback=%s error_type=%s cause_type=%s',
+                    component, role, bool(pinned), used_fallback, type(error).__name__,
+                    type(error.__cause__).__name__ if error.__cause__ else None)
+                if used_fallback:
+                    raise NodeImagePreparationError(
+                        f'节点{component}镜像按摘要拉取失败，降级传输也失败') from (error.__cause__ or error)
+                if isinstance(error, NodeImagePreparationError):
+                    raise
+                raise NodeImagePreparationError(f'节点{component}镜像传输或导入失败') from error
             try:
                 image = _inspect_image(remote, reference)
             except (DockerException, RequestException) as error:
                 raise NodeImagePreparationError(f'节点{component}镜像导入后无法复核') from error
             if not _has_image_content(image.attrs):
                 raise NodeImagePreparationError(f'节点{component}镜像导入后内容仍不完整')
+            strategy = 'ssh_fallback' if used_fallback else 'ssh'
+        else:
+            strategy = 'cached'
 
         if not _matches_image_configuration(image, original, expected):
             raise NodeImagePreparationError(f'节点存在不同内容的同名{component}镜像，请核对节点制品')
         if original.id != image.id:
             if not can_export:
                 if pinned and pinned in (image.attrs.get('RepoDigests') or ()):
-                    return observed(image)
+                    return observed(image, strategy)
                 raise NodeImagePreparationError(f'中央{component}镜像无法导出配置，节点同名镜像归属待核对')
             try:
                 same_configuration = image_config_digest(local, reference, platform) == image_config_digest(remote, reference, platform)
@@ -570,7 +624,7 @@ class NodeDeployment:
                 raise NodeImagePreparationError(f'节点{component}镜像无法核对原始配置') from error
             if not same_configuration:
                 raise NodeImagePreparationError(f'节点存在不同内容的同名{component}镜像，请核对节点制品')
-        return observed(image)
+        return observed(image, strategy)
 
     def _write_source(self, original, reference, release, role, platform, signed):
         if signed is not None:
@@ -602,6 +656,10 @@ class NodeDeployment:
         """
         try:
             _pull_pinned_image(remote, pinned, _image_platform(original.attrs), anonymous=True)
+        except (DockerException, RequestException) as error:
+            # 仅网络/仓库拉取传输异常允许上层降级 SSH 导出；后续内容和归属核验失配必须直接拒绝。
+            raise _NodeRegistryPullError(failure_message or f'节点{component}镜像按摘要拉取失败') from error
+        try:
             pulled = _inspect_image(remote, pinned)
             if (pinned not in (pulled.attrs.get('RepoDigests') or ()) or not _has_image_content(pulled.attrs)
                     or not _matches_image_configuration(pulled, original, expected)):
@@ -618,7 +676,7 @@ class NodeDeployment:
                     raise NodeImagePreparationError(f'节点{component}镜像无法绑定目标标签')
             image = _inspect_image(remote, reference)
         except (DockerException, RequestException) as error:
-            raise NodeImagePreparationError(failure_message or f'中央{component}镜像无法导出，节点按摘要补齐失败') from error
+            raise NodeImagePreparationError(failure_message or f'节点{component}镜像按摘要拉取后复核失败') from error
         if (image.id != pulled.id or not _has_image_content(image.attrs)
                 or not _matches_image_configuration(image, original, expected)):
             raise NodeImagePreparationError(f'节点{component}镜像补齐后内容或归属发生变化')

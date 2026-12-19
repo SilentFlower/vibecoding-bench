@@ -15,7 +15,7 @@ triggers: [准备切换耗时, 候选项目库准备]
 
 ### 2. Signatures
 
-- 沿用 `POST /runtime/api/system-updates/prepare`、`POST /runtime/api/system-updates/install` 与原操作查询。安装复用目标发行和 `manifest_sha256` 对应的 `prepared_operation_id`。
+- 沿用 `POST /runtime/api/system-updates/{prepare,install}` 与操作查询；新增宿主 UDS `GET /events`（200 条环缓冲、`MAX_SSE_SUBSCRIBERS=8` 超限 429、`X-V3-Event-Stream-Id` 流标识、宿主重启游标归零与 1s 断连感知）→ 编排器纯异步 `GET /api/system-updates/events`（`asyncio.open_unix_connection`）→ 网关流式透传（豁免 `status_timeout` 且仅对该精确路径转发 `Last-Event-ID`）；`GET /api/system-updates/version` 维持单键 JSON 体并附加 `X-V3-Instance-Id` 进程实例头。
 - 使用准备操作的 `created_at` 和进入 `prepared` 的时间计算下载与校验耗时。使用安装操作的 `created_at` 到 `admission_reopened_at` 计算安装到恢复接单的耗时。全程使用同候选的准备开始到恢复接单，记录人工等待。暂停接单用时为 `admission_reopened_at - admission_blocked_at`，阶段耗时取同次 `steps`。以实际运行的目标版本及中央健康响应核对恢复时间。
 - `gate/startup-databases.json` 可由宿主在停写期间发布。其 `binding` 含实际 `operation_id`、`epoch`、`target_release` 和候选 `control_release`。其 `databases.bench|gateway` 记录已核验主库的 `device`、`inode`、`size`、`modified_ns` 和 `changed_ns`。
 - 私有准备操作的 `candidate_configuration` 含 `original_sha256` 和 `candidate_sha256`。快照意图继续使用 `schema_version=1`。双库快照清单支持版本 1 和 2，版本 2 以 `logical_sha256=null` 标记已验证的冻结字节快照。
@@ -32,11 +32,11 @@ triggers: [准备切换耗时, 候选项目库准备]
 - 准备阶段生成候选配置。安装接续同一准备回执时核对原配置及候选摘要，遇到缺失、失效或原配置变化时在关门前重建。停止服务前将原配置和本次候选保存在安装操作目录内。控制镜像构建时为编排模块生成源码摘要校验的 Python 字节码。
 - 控制写入者停止后可用 SQLite 合入已提交 WAL。主库可独立读取时，复制时累计源摘要，落盘后重新计算快照摘要并核对 SQLite 完整性。源身份及字节一致的条目可复用该证明。仍有日志数据时沿用 SQLite 备份和原逻辑核验。
 - 启动校验复用限于同计划安装中的字节相同快照。候选开库前匹配只读门禁目录、当前维护记录、自己的 `V3_RELEASE` 和即将打开的实际主库身份。匹配且台账恰好达到目标时复用物理完整性检查，继续核对台账与结构。门禁、主库或日志变化、实际迁移和原版恢复沿完整检查。
-- 滚动安装用 `control_only=true` 探测编排服务就绪，宿主只检查两个控制容器的详细信息。开门前核对实际控制镜像、部署门禁和接管证据。
+- 停服窗口内 `_stop_controls()` 并行停止双控制容器（等两路收口再抛错），`draining` 前 12 轮与 `wait_controls()` 前 15 轮采用 `0.15s` 短间隔并跳过已就绪角色；滚动安装用 `control_only=true` 探测编排就绪且在 `verifying` 并发重叠 `tui_kernel stage` 与 `wait_controls`。开门前核对实际控制镜像、部署门禁和接管证据。
 - `plan_tui_kernel`及`stage_local_rollout`在账号选择完整对象相等时，各自在本次方法内复用一次已验证的账号镜像观察；不同选择分别核对。旧内核作业继承与最终健康验收保持实际来源核对。
 - 固定更新器使用的受信 `compose-updates.yml` 在网关启动期采用 `start_period: 5s` 和 `start_interval: 500ms`。签名控制镜像支持启动等待时，Compose 在网关容器启动后并行加载编排代码。编排等内部网关健康响应后才初始化。网关等待沿已有 180 秒健康预算，候选失败沿原恢复操作。正式 `manage.py build` 仅为控制镜像设置该能力标签。
 - 已有宿主按同协议源码刷新，并随固定包同步新增的 `deploy/v3/system_update_download.py`。同时同步 `install_system_updater.py`、`manage.py`、`system_updater.py`、`system_update_host.py`、`system_update_database.py`、`orchestrator/system_update_gate.py`、叠加模板和策略摘要。旧模板自动采用原有串行启动顺序。
-- 中央恢复接单后再执行逐账号、SSH 节点、V2 绑定承接及可延期的旧制品清理。原账号有待工具结果时保留其归属，并由该账号的后台流程继续。用同一账号及新发送器的实际能力确认本次承接。
+- 中央恢复接单后立即宣告 `succeeded`，再异步执行完整旧镜像与快照校验轮换（`pending_cleanup_operation`）、逐账号滚动、SSH 节点与 V2 绑定承接。原账号有待工具结果时保留其归属，并由该账号的后台流程继续。用同一账号及新发送器的实际能力确认本次承接。
 - 速度验收对照 `codex-proxy-rs` 的下载到可用和「立即重启」到可用，记录两边版本、宿主、负载、制品缓存和实际测量边界。冷下载、新增数据迁移、恢复失败均应记录实际耗时。保留完整的暂停接单和端到端读数，使用阶段数据归因。
 
 ### 4. Validation & Error Matrix

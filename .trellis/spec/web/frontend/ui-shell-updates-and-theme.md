@@ -17,10 +17,10 @@ triggers: [控制台外壳, 登录页, 系统更新弹窗, 主题设置页]
 
 ### 系统更新弹窗
 
-- 下载区复用控制台 6px 圆角轨道、主题主色和等宽计数。可靠总量显示已下载容量、总容量和当前组件的百分比。总量未知显示已下载容量和「总大小待获取」，沿用下载状态图标并尊重减少动效设置。「已完成 n / m 步」按安装步骤计算。`verify_system_update_browser.py` 核对亮色窄屏、暗色桌面及精确字节提示。
+- 下载区复用控制台 6px 圆角轨道、主题主色、等宽计数与实时速率（`bytes_per_second`）。可靠总量显示已下载容量、总容量、百分比与速率；总量未知显示已下载容量与「总大小待获取」。「已完成 n / m 步」按安装步骤计算。概览发布说明经无 `v-html` 的 `src/lib/releaseNotesMarkdown.ts` 安全渲染，初始加载使用局部骨架屏避免布局跳动；进度区提供自动滚底实时终端日志卡 `[data-update-terminal]` 与节点策略徽标 `.su-node-strategy`（`GHCR 增量` / `SSH 导出`）。
 
-- **入口与路由**：`SystemUpdateDialog.vue`（基于 `ModalDialog`，宽 768，面板类名 `.system-update-dialog`）由 `Dashboard.vue` 在 `updatesOpen` 为真时挂载，关闭即卸载并停止轮询。`router.ts` 的 `updates` 子路由渲染 `Accounts.vue` 作背景；`route.fullPath` 变化时 `updatesOpen = route.name === 'updates'`。关闭时若仍在 `updates` 则 `router.replace({ name: 'accounts' })`，并刷新版本号角标。弹窗内 router-link 跳转后自然关闭。
-- 弹窗等待已登记的切换恢复接单时每秒读取 `systemUpdateStatus`，连接失败继续同一间隔。状态响应直接渲染 `admission_reopened_at`。版本目录独立读取，关闭弹窗时中止两种请求。`verify_system_update_browser.py` 用断线恢复和阻塞的目录响应验证恢复提示先显示。
+- **共享状态、入口与路由**：`src/composables/useSystemUpdate.ts`（`createSharedComposable`）统一持有更新状态、SSE 实时流与重启换代监控。`SystemUpdateDialog.vue`（基于 `ModalDialog`，宽 768，面板类名 `.system-update-dialog`，切换与自动重载锁定期置 `locked=true` 禁用 Esc/遮罩关闭）由 `Dashboard.vue` 在 `updatesOpen` 为真时挂载。关闭弹窗后若仍有后台下载、节点预取或账号滚动则继续跟踪并在侧栏 `.brand-update`（保留 `brand-update has-update` 与 `data-update-state`）展示紧凑进度；后台活动自然收口后主动 `disconnectEvents()` 释放连接。`router.ts` 的 `updates` 子路由渲染 `Accounts.vue` 作背景，关闭时回到 `accounts`。
+- **实时流、降级与重启安全重载**：前端优先连接 `/runtime/api/system-updates/events`；收到新的 `X-V3-Event-Stream-Id` 时清空旧游标与缓存，若本次请求携带旧非零游标则立刻取消当前流并以 0 游标重连补齐重启后前序事件；旧宿主返回 404/非 SSE 时静默降级轮询并由状态变化合成终端日志。等待切换恢复接单期间每秒轮询 `systemUpdateStatus` 与 `/version`（读取 `X-V3-Instance-Id`）；自动刷新页面（`[data-update-autoreload]`）**严格**要求同时满足冻结 `operation_id` 匹配 + `phase === 'succeeded'` + `!busy` + `current_release === targetRelease` + `X-V3-Instance-Id !== previousInstanceId`，遇到 `restored`/`failed`/`cancelled`/`reconcile` 立即解除锁定停留在结果页绝不误刷新。版本目录独立读取不阻塞状态渲染。
 - **视图**：`[data-update-view=overview|progress|history|maintenance|details]`；未接入或更新服务不可用时为 `uninstalled`，始终显示「当前版本：x」。主视图规则：没有操作记录→概览；`busy`、`reconcile`、`succeeded_cleanup_pending`，或本次弹窗内观察到该操作在维护中（`followed`）→进度；其余已结束操作在概览显示一行「上次操作 · 阶段 · 版本 · 时间」，「查看记录」进入进度。版本记录、维护详情、操作详情是带「返回」的二级视图（返回栈）。
 - **写请求**：冻结合同同 [平台在线更新](../../platform/deploy/platform-online-update.md)。
   - **动作选择**（与主线 `SystemUpdates.vue` 同名同义）：`preparedFor(release)` 只认 `status.prepared_candidate` 的 `target_release` 与 `manifest_sha256` 都匹配的下载回执；`updateAction(release)` 在 `status.staged_updates` 为真且无匹配回执时为 `prepare`，否则为 `install`；`updateButton(release, legacy)` 依次为「先检查更新 / 待验证兼容 / 下载更新 / 立即重启（回执 `fast_transition`）/ 安装更新（非快速回执）/ legacy」。概览底栏与版本记录的按钮文字都取它（legacy 均为「安装更新」）。

@@ -16,13 +16,13 @@ triggers: [containerd镜像摘要, 节点回退退避, 停用账号保留]
 
 - `system_update_image_records.pinned_reference(entry: dict) -> str`、`image_aliases(image: dict, entry: dict) -> list[str] | None`。
 - `cluster_image_cleanup._owned_references(actual: dict, image: _Image, proof: dict | None) -> list[str] | None`。
-- `cluster_deployment._pending_image_acquisition(base: Path, scope: dict, image: dict) -> tuple[str, bool] | None`、`track_node_image_writes(node, row: dict)`、`NodeDeployment._pull_on_node(remote, reference, pinned, original, ...)`。
+- `cluster_deployment.{_NodeRegistryPullError, _signed_pinned_reference, _pending_image_acquisition, track_node_image_writes}`、`NodeDeployment.{prefetch_images(..., progress=None), _ensure_image(..., progress=None), _pull_on_node(...)}`；`system_update_prefetch._emit_progress(...)`。
 - `cluster_service.ClusterService._install_node(...)`；`credential_ownership.{is_static_gateway_reconcile, ownership_blocks_maintenance, remote_matches_static_gateway_reconcile}`。
 
 ### 3. Contracts
 
-- **containerd `RepoTags` 兼容与回收**：containerd image store 下按 `repo@sha256:...` 拉取后打 tag 时，Docker `inspect` 会把同一受信摘要引用同时写入 `RepoTags` 与 `RepoDigests`。`image_aliases()` 允许 `RepoTags` 包含 `entry['reference']` 与 `pinned_reference(entry)`；`_owned_references()` 在无 `proof` 路径允许 `RepoTags` 含单一匹配 `repo@sha256:...` 摘要引用。两端均按 **tag 优先、去重后逐项回收**，继续严格拦截外来 tag 或冲突摘要。固定宿主运行 `/opt/vibebench-v3-us/updates/source/` 独立副本，修改 `system_update_image_records.py` 后须执行同协议源码刷新并重启 updater 服务方可生效。
-- **节点推包回退与待定凭证复用**：SSH `_load_image` 保持主路径；遇传输异常或导入错误且存在受信 `pinned` 摘要时，记录脱敏 warning、关闭导出流、按事前 `pid` 失效 docker 隧道并重建 `DockerClient`，安全回退 `_pull_on_node`（`anonymous=True` + OCI 摘要 + `RepoDigests`/`RootFS`/`Labels`/tag 归属全检）；无 `pinned` 离线镜像保持原报错。`track_node_image_writes` 经 `_pending_image_acquisition` 复用同 scope/目标且 `image_id is None`、未被 `image-candidate-cleanup.json` 标记 `removed`/`absent` 的 pending 目录（保留首次 `existed=False`），防止重试堆积 `image-acquisitions` 目录。
+- **containerd `RepoTags` 兼容与回收**：containerd image store 下按 `repo@sha256:...` 拉取后打 tag 时，Docker `inspect` 会把同一受信摘要引用同时写入 `RepoTags` 与 `RepoDigests`。`image_aliases()` 允许 `RepoTags` 包含 `entry['reference']` 与 `pinned_reference(entry)`；`_owned_references()` 在无 `proof` 路径允许 `RepoTags` 含单一匹配 `repo@sha256:...` 摘要引用。两端均按 **tag 优先、去重后逐项回收**，继续严格拦截外来 tag 或冲突摘要。固定宿主运行独立源码副本，修改 `system_update_image_records.py` 后须执行同协议源码刷新并重启 updater 服务方可生效。
+- **节点 GHCR 签名摘要优先拉取（Pull-First）与 fail-closed 降级**：远端节点具备受信 `pinned` 摘要（经典 overlay2 存储下经 `_signed_pinned_reference` 复用宿主已验签 `registry_digest`）时，`_ensure_image` 优先调用 `_pull_on_node` 匿名按摘要增量拉取并全检（`RepoDigests`/`RootFS`/`Labels`/tag 归属）；**仅**在明确传输异常（`_NodeRegistryPullError`）时记录脱敏 warning、按事前 `pid` 失效 docker 隧道并自动降级 SSH `_load_image`；内容/标签/归属校验失配（`NodeImagePreparationError`）fail-closed 绝不降级；无 `pinned` 离线镜像直接走 SSH 推包。单节点内 `control → account` 保持串行避免共享 SSH 隧道重连互杀，节点间保持 `max_workers=2`。`system_update_prefetch.py` 允许 `phase in ('preparing', 'prepared')` 并向 `stderr` 输出脱敏 ≤2 KiB NDJSON 进度（含 `strategy: 'registry'|'ssh_export'`），宿主机读线程实时写回 `cluster_nodes` 并发射事件。`track_node_image_writes` 复用同 scope/目标且未收口的 pending 目录防止堆积。
 - **节点安装退避与 `restoring` 幂等**：`_install_node` 按内存键 `(node_id, revision, target_release)` 维护连续失败退避 `60s → 120s → 240s → 300s`（不污染 `preparation_json`，成功/人工显式重试/节点移除/关闭时清零）；失败时于 `recover_original` 前弹出缓存 `docker_clients[node_id]` 并按 `pid` 失效 docker 隧道，输出脱敏结构化 warning。`cluster_synchronization.py` 与 `cluster_restart.py` 保证 `restoring` 阶段重试幂等不死循环，且系统更新排空期间放行取消端点。
 - **静态等待重授权账号非阻塞**：当网关账号处于 `phase='reconcile'` 静态等待重授权（`is_static_gateway_reconcile` 且 `remote_matches_static_gateway_reconcile` 核实匹配）时，`system_updates.py` 与 `cluster_synchronization.py` 放行其系统更新与节点同步流程（保持停止/不误启），不再因网关拒绝普通维护租约（503）永久卡死整机升级或节点同步。
 
@@ -32,8 +32,10 @@ triggers: [containerd镜像摘要, 节点回退退避, 停用账号保留]
 | --- | --- |
 | `RepoTags` 仅含受管 tag 与同一受信 `repo@sha256:...` | 去重后按 tag 优先逐项回收，0 残留 |
 | `RepoTags` 含外来 tag 或与受管 `RepoDigests` 冲突的摘要 | 拒绝删除，保留对象并记录保留计数 |
-| SSH `_load_image` 失败且具备受信 `pinned` 摘要 | 按事前 PID 失效隧道并重建客户端，回退 `_pull_on_node` 全检安装 |
-| SSH `_load_image` 失败且无 `pinned` 摘要 | 不回退，按原错误记录脱敏日志并进入指数退避 |
+| 具备受信 `pinned` 摘要（含经典存储已验签 `registry_digest`） | 优先 `_pull_on_node` 增量拉取并全检，回报 `strategy=registry` |
+| `_pull_on_node` 遇 `_NodeRegistryPullError` 传输异常 | 失效隧道并自动降级 SSH `_load_image`，回报 `strategy=ssh_export` |
+| `_pull_on_node` 遇内容/标签/归属校验失配 | 抛出 `NodeImagePreparationError` fail-closed 拦截，绝不降级 SSH |
+| 无 `pinned` 摘要的离线镜像 | 直接走 SSH `_load_image`，失败记脱敏日志并进入指数退避 |
 | 账号处于静态 `reconcile` 待重授权（核对匹配） | 放行系统更新与节点同步并保持停止态；非静态或远端不匹配仍 fail-closed 拦截 |
 
 ### 5. Scenarios and Examples

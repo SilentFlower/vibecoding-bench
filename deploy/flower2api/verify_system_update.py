@@ -1460,6 +1460,9 @@ assert engine.status()['migration_capability'] is True
             submit(3)
             result = wait_for(finished, '保留策略验证的最终安装未结束')
             assert result['phase'] == 'succeeded', result
+            # 恢复接单后回收异步落盘，等待后台回收回执写入同一操作记录再核对。
+            result = wait_for(lambda: (op := status()['operation']) if status()['operation'] and status()['operation'].get('cleanup') else None,
+                '保留策略验证的后台回收未完成')
             if candidate:
                 snapshots = result['cleanup']['database_snapshots']
                 assert snapshots['retained_groups'] == 2 and snapshots['preserved_unverified_groups'] == 0, snapshots

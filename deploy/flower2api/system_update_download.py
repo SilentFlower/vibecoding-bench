@@ -78,12 +78,29 @@ def pull_image(endpoint: str, reference: str, component: str, report, *, timeout
         raise ValueError('当前 Docker 连接沿兼容拉取')
     deadline = time.monotonic() + timeout
     layers: dict[str, tuple[int, int | None]] = {}
+    speed_window = [time.monotonic(), 0]
+    last_speed: int | None = None
     # 仅统计 Downloading 的压缩网络字节。Extracting 的大小属于另一个计量口径。
     def publish(state):
+        nonlocal last_speed
         totals = [total for _, total in layers.values()]
+        downloaded = sum(current for current, _ in layers.values()) if layers or state == 'cached' else None
+        if state == 'downloading' and downloaded is not None:
+            now = time.monotonic()
+            if downloaded < speed_window[1]:
+                speed_window[0], speed_window[1] = now, downloaded
+                last_speed = None
+            elif now - speed_window[0] >= 0.5:
+                delta = downloaded - speed_window[1]
+                elapsed = now - speed_window[0]
+                last_speed = max(0, int(delta / elapsed))
+                speed_window[0], speed_window[1] = now, downloaded
+        else:
+            last_speed = None
         report({'source': 'registry', 'component': component, 'state': state,
-            'downloaded_bytes': sum(current for current, _ in layers.values()) if layers or state == 'cached' else None,
-            'total_bytes': sum(totals) if totals and all(total is not None for total in totals) else None})
+            'downloaded_bytes': downloaded,
+            'total_bytes': sum(totals) if totals and all(total is not None for total in totals) else None,
+            'bytes_per_second': last_speed if state == 'downloading' else None})
 
     publish('downloading')
     try:

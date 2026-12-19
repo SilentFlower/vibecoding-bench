@@ -412,5 +412,208 @@ class SystemUpdatesStaticReconcileTests(unittest.TestCase):
         self.runtime.ensure.assert_not_called()
 
 
+class SystemUpdateEventsBridgeTests(unittest.TestCase):
+    """验证编排器 /api/system-updates/events 透传宿主 SSE 流、游标与旧宿主 404。"""
+
+    def _run_get(self, app: FastAPI, path: str, *, query: str = '', headers: dict | None = None):
+        async def execute():
+            messages = []
+
+            async def receive():
+                await asyncio.Event().wait()
+
+            async def send(message):
+                messages.append(message)
+
+            scope = {
+                'type': 'http', 'asgi': {'version': '3.0'}, 'http_version': '1.1',
+                'method': 'GET', 'scheme': 'http', 'path': path, 'raw_path': path.encode(),
+                'query_string': query.encode(), 'root_path': '', 'server': ('test', 80), 'client': ('test', 1),
+                'headers': [(k.lower().encode(), v.encode()) for k, v in (headers or {}).items()],
+            }
+            await app(scope, receive, send)
+            start = next(m for m in messages if m['type'] == 'http.response.start')
+            body = b''.join(m.get('body', b'') for m in messages if m['type'] == 'http.response.body')
+            return start['status'], dict(start['headers']), body
+
+        return asyncio.run(execute())
+
+    def test_events_endpoint_streams_sse_cursor_and_passes_through_404(self) -> None:
+        """真实 Unix socket 转发 Last-Event-ID 与 SSE 块，旧宿主 404 原样返回供前端降级。"""
+        import os
+        import socketserver
+        from http.server import BaseHTTPRequestHandler
+
+        seen_requests = []
+        mode = {'status': 200}
+
+        class FakeUpdater(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                seen_requests.append((self.path, self.headers.get('Last-Event-ID'), self.headers.get('Authorization')))
+                if mode['status'] == 404:
+                    raw = json.dumps({'detail': '更新接口不存在'}).encode()
+                    self.send_response(404)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+                self.end_headers()
+                self.wfile.write(b'id: 7\nevent: update\ndata: {"id":7,"step":"download","level":"info","message":"ok"}\n\n')
+                self.wfile.flush()
+
+        class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+            daemon_threads = True
+
+        with tempfile.TemporaryDirectory() as folder:
+            sock_dir = Path(folder)
+            token = 'a' * 64
+            (sock_dir / 'token').write_text(token)
+            os.chmod(sock_dir / 'token', 0o600)
+            sock_path = sock_dir / 'updater.sock'
+            server = Server(str(sock_path), FakeUpdater)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            app = FastAPI()
+            app.include_router(system_updates_router(lambda: None))
+            try:
+                with patch.dict(os.environ, {'V3_UPDATE_SOCKET_DIR': str(sock_dir)}):
+                    status, headers, body = self._run_get(app, '/api/system-updates/events',
+                        headers={'Last-Event-ID': '6'})
+                    self.assertEqual(status, 200)
+                    self.assertIn(b'text/event-stream', headers[b'content-type'])
+                    self.assertIn(b'id: 7', body)
+                    self.assertEqual(seen_requests[-1][0], '/events?after=6')
+                    self.assertEqual(seen_requests[-1][1], '6')
+                    self.assertEqual(seen_requests[-1][2], 'Bearer ' + token)
+
+                    mode['status'] = 404
+                    status_404, _, _ = self._run_get(app, '/api/system-updates/events')
+                    self.assertEqual(status_404, 404)
+
+                    status_bad, _, _ = self._run_get(app, '/api/system-updates/events', query='after=bad')
+                    self.assertEqual(status_bad, 400)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(2)
+
+    def test_events_disconnect_during_idle_read_does_not_block_event_loop(self) -> None:
+        """SSE 空闲阻塞读取期间客户端断开时，事件循环零阻塞且并发 /version 毫秒级返回。"""
+        import os
+        import select as py_select
+        import socket as py_socket
+        import socketserver
+        import time
+        from http.server import BaseHTTPRequestHandler
+
+        peer_closed = threading.Event()
+        release_server = threading.Event()
+
+        class IdleStreamUpdater(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+                self.send_header('X-V3-Event-Stream-Id', 'stream-idle-1')
+                self.end_headers()
+                self.wfile.write(b': connected\n\n')
+                self.wfile.flush()
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not release_server.is_set():
+                    ready, _, _ = py_select.select([self.connection], [], [], 0.05)
+                    if ready and not self.connection.recv(1, py_socket.MSG_PEEK):
+                        peer_closed.set()
+                        return
+
+        class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+            daemon_threads = True
+
+        with tempfile.TemporaryDirectory() as folder:
+            sock_dir = Path(folder)
+            token = 'c' * 64
+            (sock_dir / 'token').write_text(token)
+            os.chmod(sock_dir / 'token', 0o600)
+            sock_path = sock_dir / 'updater.sock'
+            server = Server(str(sock_path), IdleStreamUpdater)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            app = FastAPI()
+            app.include_router(system_updates_router(lambda: None))
+            try:
+                async def exercise():
+                    disconnect = asyncio.Event()
+                    first_chunk = asyncio.Event()
+                    stream_headers = {}
+
+                    async def stream_receive():
+                        await disconnect.wait()
+                        return {'type': 'http.disconnect'}
+
+                    async def stream_send(message):
+                        if message['type'] == 'http.response.start':
+                            stream_headers.update(dict(message['headers']))
+                        elif message['type'] == 'http.response.body' and message.get('body'):
+                            first_chunk.set()
+
+                    stream_scope = {
+                        'type': 'http', 'asgi': {'version': '3.0'}, 'http_version': '1.1',
+                        'method': 'GET', 'scheme': 'http', 'path': '/api/system-updates/events',
+                        'raw_path': b'/api/system-updates/events', 'query_string': b'', 'root_path': '',
+                        'server': ('test', 80), 'client': ('test', 1), 'headers': [],
+                    }
+                    stream_task = asyncio.create_task(app(stream_scope, stream_receive, stream_send))
+                    await asyncio.wait_for(first_chunk.wait(), timeout=2.0)
+                    self.assertEqual(stream_headers.get(b'x-v3-event-stream-id'), b'stream-idle-1')
+                    # 客户端断连并取消空闲流，同时立即并发调用 /version 验证事件循环零阻塞。
+                    disconnect.set()
+                    stream_task.cancel()
+                    started = time.monotonic()
+                    version_msgs = []
+                    sent = False
+
+                    async def v_receive():
+                        nonlocal sent
+                        if not sent:
+                            sent = True
+                            return {'type': 'http.request', 'body': b'', 'more_body': False}
+                        await asyncio.Event().wait()
+
+                    async def v_send(message):
+                        version_msgs.append(message)
+
+                    v_scope = {
+                        'type': 'http', 'asgi': {'version': '3.0'}, 'http_version': '1.1',
+                        'method': 'GET', 'scheme': 'http', 'path': '/api/system-updates/version',
+                        'raw_path': b'/api/system-updates/version', 'query_string': b'', 'root_path': '',
+                        'server': ('test', 80), 'client': ('test', 1), 'headers': [],
+                    }
+                    await asyncio.wait_for(app(v_scope, v_receive, v_send), timeout=1.0)
+                    elapsed = time.monotonic() - started
+                    try:
+                        await asyncio.wait_for(stream_task, timeout=1.0)
+                    except asyncio.CancelledError:
+                        pass
+                    return elapsed, next(m['status'] for m in version_msgs if m['type'] == 'http.response.start')
+
+                with patch.dict(os.environ, {'V3_UPDATE_SOCKET_DIR': str(sock_dir)}):
+                    elapsed, version_status = asyncio.run(exercise())
+                self.assertEqual(version_status, 200)
+                self.assertLess(elapsed, 0.5, '空闲 SSE 断连阻塞了事件循环')
+                self.assertTrue(peer_closed.wait(2.0), '服务端未迅速感知断连释放订阅名额')
+            finally:
+                release_server.set()
+                server.shutdown()
+                server.server_close()
+                thread.join(2)
+
+
 if __name__ == '__main__':
     unittest.main()

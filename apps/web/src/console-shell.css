@@ -22,6 +22,8 @@
   .brand-update:hover { background: var(--ui-color-fill-hover); }
   .brand-update.has-update { background: var(--ui-color-success-bg); color: var(--ui-color-success-text); }
   .brand-update.has-update:hover { background: color-mix(in srgb, var(--ui-color-success-bg), var(--ui-color-success) 12%); }
+  .brand-update[data-update-state=downloading], .brand-update[data-update-state=updating] { background: var(--ui-color-info-bg); color: var(--ui-color-info-text); }
+  .brand-update[data-update-state=prepared] { background: var(--ui-color-success-bg); color: var(--ui-color-success-text); }
   .brand-update:focus-visible { outline: 2px solid var(--ui-color-primary); outline-offset: 2px; }
   .sidebar-tagline { grid-area: tagline; margin-top: 2px; color: var(--ui-color-text-3); font-size: var(--ui-font-size-xs); font-weight: 550; }
 

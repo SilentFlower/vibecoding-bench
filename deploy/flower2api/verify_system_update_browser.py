@@ -9,7 +9,7 @@ import mimetypes
 import uuid
 from pathlib import Path
 from source_layout import source_path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 BASE = 'http://system-update.test'
@@ -50,6 +50,12 @@ class UpdateFixture:
         self.receipts = {}
         self.receipt_writes = []
         self.receipt_online = False
+        self.instance_id: str | None = None
+        self.platform_version: str | None = 'v1.63.0'
+        self.sse_events: list[dict] | None = None
+        self.sse_stream_id: str | None = 'stream-initial'
+        self.sse_requests = 0
+        self.sse_after_seen: list[int] = []
 
     async def route(self, route) -> None:
         """在网络前响应实际资源及全部合成接口。
@@ -86,6 +92,35 @@ class UpdateFixture:
                 payload = {**self.receipts.pop(record), 'state': 'recovered_delivery_unknown'}
             else:
                 payload = current
+        elif path == '/runtime/api/system-updates/version':
+            if self.unavailable:
+                status, payload = 503, {'detail': '平台切换中'}
+            else:
+                headers = {'Cache-Control': 'no-store'}
+                if self.instance_id:
+                    headers['X-V3-Instance-Id'] = self.instance_id
+                await route.fulfill(status=200, content_type='application/json', headers=headers,
+                    body=json.dumps({'version': self.platform_version}, ensure_ascii=False))
+                return
+        elif path == '/runtime/api/system-updates/events':
+            self.sse_requests += 1
+            if self.sse_events is None:
+                status, payload = 404, {'detail': '旧宿主不支持事件流'}
+            else:
+                after_raw = (request.headers.get('last-event-id')
+                    or (parse_qs(parsed.query).get('after') or ['0'])[0])
+                after = int(after_raw) if str(after_raw).isdigit() else 0
+                self.sse_after_seen.append(after)
+                chunks = [': connected\n\n']
+                for item in self.sse_events:
+                    if item['id'] > after:
+                        chunks.append(f"id: {item['id']}\nevent: update\ndata: {json.dumps(item, ensure_ascii=False)}\n\n")
+                headers = {'Cache-Control': 'no-cache'}
+                if self.sse_stream_id:
+                    headers['X-V3-Event-Stream-Id'] = self.sse_stream_id
+                await route.fulfill(status=200, content_type='text/event-stream; charset=utf-8',
+                    headers=headers, body=''.join(chunks))
+                return
         elif path == '/runtime/api/system-updates/status':
             if self.unavailable:
                 status, payload = 503, {'detail': '平台切换中'}
@@ -615,6 +650,134 @@ async def verify(output: Path) -> dict:
         total_writes += len(fixture.writes) + len(fixture.receipt_writes)
         cases.append('工具回执失联延期、恢复联系后单条核对及账号续办、其余回执保留')
         await context.close()
+
+        # 11. SSE 实时终端日志、下载速率、远程节点策略展示，以及关窗后后台续追与侧栏胶囊进度。
+        fixture = UpdateFixture()
+        fixture.state['staged_updates'] = True
+        fixture.catalog['releases'][0]['changes'] = '平台版本：v1.64.0\n\n### 核心提速\n- 节点优先走 `GHCR` 增量拉取\n- 支持 **SSE 实时终端日志**'
+        fixture.sse_events = [
+            {'id': 1, 'ts': '2026-12-19T10:00:01Z', 'step': 'download', 'level': 'info',
+             'message': '正在下载平台与网关镜像：12.0 MiB / 48.0 MiB (25%) · 12.0 MiB/s'},
+            {'id': 2, 'ts': '2026-12-19T10:00:02Z', 'step': 'node', 'level': 'success',
+             'message': '节点 德国 目标镜像准备完成（GHCR 增量拉取）'},
+        ]
+        context, page, dialog = await page_for(fixture)
+        await expect(dialog.locator('.su-markdown .su-md-code')).to_have_text('GHCR')
+        await expect(dialog.locator('.su-markdown b')).to_have_text('SSE 实时终端日志')
+        await dialog.get_by_role('button', name='下载更新', exact=True).click()
+        await asyncio.wait_for(fixture.started.wait(), timeout=3)
+        await expect(dialog.locator('[data-update-view=progress]')).to_be_visible()
+        fixture.state['operation']['download_progress'] = {
+            'source': 'registry', 'component': 'control', 'state': 'downloading',
+            'downloaded_bytes': 12 * 1024 * 1024, 'total_bytes': 48 * 1024 * 1024,
+            'bytes_per_second': 12 * 1024 * 1024,
+        }
+        fixture.state['operation']['cluster_nodes'] = {
+            'phase': 'prefetching',
+            'nodes': [{'node_id': 4, 'name': '德国', 'phase': 'prefetching', 'running': False,
+                       'strategy': 'registry', 'preparation': {'state': 'preparing', 'phase': 'prefetching'}}],
+        }
+        terminal = dialog.locator('[data-update-terminal]')
+        await expect(terminal).to_contain_text('正在下载平台与网关镜像', timeout=7000)
+        await expect(terminal).to_contain_text('节点 德国 目标镜像准备完成')
+        await expect(dialog.locator('[data-update-download]')).to_contain_text('12 MiB/s')
+        await expect(dialog.locator('.su-node-strategy')).to_have_text('GHCR 增量')
+        # 模拟宿主更新器重启产生新流实例且新进程序号已覆盖旧游标（2 <= 4）：前端应立刻取消旧游标响应并以 0 重连补齐第 1 条事件。
+        fixture.sse_stream_id = 'stream-restarted'
+        fixture.sse_events = [
+            {'id': 1, 'ts': '2026-12-19T10:01:01Z', 'step': 'download', 'level': 'info',
+             'message': '新宿主事件-1：重启后首批校验开始'},
+            {'id': 2, 'ts': '2026-12-19T10:01:02Z', 'step': 'download', 'level': 'info',
+             'message': '新宿主事件-2：第二批校验完成'},
+            {'id': 3, 'ts': '2026-12-19T10:01:03Z', 'step': 'node', 'level': 'info',
+             'message': '新宿主事件-3：继续同步节点'},
+            {'id': 4, 'ts': '2026-12-19T10:01:04Z', 'step': 'node', 'level': 'success',
+             'message': '新宿主事件-4：节点同步收尾'},
+        ]
+        await expect(terminal).to_contain_text('新宿主事件-1：重启后首批校验开始', timeout=7000)
+        await expect(terminal).to_contain_text('新宿主事件-4：节点同步收尾')
+        assert 2 in fixture.sse_after_seen and fixture.sse_after_seen[-1] in (0, 4), f'未以零游标重连补齐重启后事件: {fixture.sse_after_seen}'
+        zero_after_two = any(
+            fixture.sse_after_seen[idx] == 0
+            for idx in range(fixture.sse_after_seen.index(2) + 1, len(fixture.sse_after_seen))
+        )
+        assert zero_after_two, f'流实例切换后未出现 0 游标重连: {fixture.sse_after_seen}'
+        # 关闭弹窗后后台保持追踪，侧栏版本胶囊展示实时下载百分比且保留类名契约。
+        await dialog.get_by_role('button', name='关闭', exact=True).click()
+        await expect(dialog).to_be_hidden()
+        sidebar_pill = page.locator('.console-sidebar .brand-update')
+        await expect(sidebar_pill).to_have_class('brand-update has-update')
+        await expect(sidebar_pill).to_have_attribute('data-update-state', 'downloading')
+        await expect(sidebar_pill).to_contain_text('25%')
+        await sidebar_pill.click()
+        await expect(dialog.locator('[data-update-terminal]')).to_contain_text('新宿主事件-1：重启后首批校验开始')
+        # 再次关窗并让后台任务自然收口为 prepared（无后台预取与账号滚动），确认停止 SSE 续连且侧栏切换为待重启。
+        await dialog.get_by_role('button', name='关闭', exact=True).click()
+        await expect(dialog).to_be_hidden()
+        op_id = fixture.state['operation']['operation_id']
+        fixture.state.update(busy=False, prepared_candidate={
+            'operation_id': op_id, 'target_release': 'system-ci-101-1',
+            'manifest_sha256': 'b' * 64, 'fast_transition': True,
+        })
+        fixture.state['operation'].update(phase='prepared', fast_transition=True,
+            cluster_nodes={'phase': 'prefetched', 'nodes': []})
+        await expect(sidebar_pill).to_have_attribute('data-update-state', 'prepared', timeout=6000)
+        await expect(sidebar_pill).to_contain_text('待重启')
+        sse_count_settled = fixture.sse_requests
+        await page.wait_for_timeout(2200)
+        assert fixture.sse_requests == sse_count_settled, f'后台完成后仍继续占用 SSE: {fixture.sse_requests} > {sse_count_settled}'
+        total_writes += len(fixture.writes)
+        cases.append('安全 Markdown、SSE 实时终端日志与下载速率、关窗后台续追、自然收口释流及侧栏胶囊进度')
+        await context.close()
+
+        # 12. 重启自动重载与候选失败回滚防误刷新：
+        #     (a) 实例 ID 变化且 phase=restored（回滚重建旧容器）绝不触发自动刷新；
+        #     (b) 实例 ID 变化且 phase=succeeded + current_release=目标发行时自动刷新页面。
+        for outcome in ('restored', 'succeeded'):
+            fixture = UpdateFixture()
+            fixture.state.update(staged_updates=True, prepared_candidate={
+                'operation_id': 'prep-op-id', 'target_release': 'system-ci-101-1',
+                'manifest_sha256': 'b' * 64, 'fast_transition': True,
+            })
+            fixture.instance_id = 'inst-before-1111'
+            fixture.platform_version = 'v1.63.0'
+            context, page, dialog = await page_for(fixture)
+            await page.wait_for_timeout(200)
+            await dialog.get_by_role('button', name='立即重启', exact=True).click()
+            await asyncio.wait_for(fixture.started.wait(), timeout=3)
+            await expect(dialog.locator('[data-update-view=progress]')).to_be_visible()
+            op = fixture.state['operation']
+            assert op is not None
+            fixture.unavailable = True
+            await expect(dialog.get_by_role('alert').first).to_contain_text('正在重新连接', timeout=5000)
+            if outcome == 'restored':
+                # 旧容器重建导致实例 ID 变更，但 phase=restored、current_release 仍为旧版：绝不误刷新。
+                fixture.instance_id = 'inst-restored-2222'
+                fixture.state.update(busy=False)
+                op.update(phase='restored', error='候选控制服务健康验收超时',
+                    admission_reopened_at='2026-12-19T10:00:15Z', blockers=[])
+                fixture.unavailable = False
+                await expect(dialog.locator('[data-update-view=progress] .su-pill')).to_have_text('已恢复原版本', timeout=5000)
+                await expect(dialog.get_by_role('alert')).to_contain_text('候选控制服务健康验收超时')
+                await expect(dialog.locator('[data-update-autoreload]')).to_have_count(0)
+                await page.wait_for_timeout(1200)
+                # 确认弹窗已解锁且未发生重载。
+                await expect(dialog.get_by_role('button', name='关闭', exact=True)).to_be_visible()
+            else:
+                # 候选成功且实例 ID 变更：触发自动刷新。
+                fixture.instance_id = 'inst-after-3333'
+                fixture.platform_version = 'v1.64.0'
+                fixture.state.update(busy=False, current_release='system-ci-101-1', prepared_candidate=None)
+                op.update(phase='succeeded', admission_reopened_at='2026-12-19T10:00:12Z', blockers=[])
+                reloaded = asyncio.Event()
+                page.on('load', lambda _: reloaded.set())
+                fixture.unavailable = False
+                await expect(dialog.locator('[data-update-autoreload]')).to_contain_text('正在刷新页面', timeout=5000)
+                await asyncio.wait_for(reloaded.wait(), timeout=5)
+            total_writes += len(fixture.writes)
+            await context.close()
+        cases.append('重启换代核对实例头与成功终态自动刷新，候选失败回滚重建旧实例绝不误刷新')
+
         await browser.close()
     if errors:
         raise AssertionError('浏览器脚本异常：' + '; '.join(errors))

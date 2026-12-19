@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sqlite3
 import sys
+from threading import Lock
 from types import SimpleNamespace
 
 from docker import from_env
@@ -21,6 +22,42 @@ from system_update_contract import MANIFEST_LIMIT, safe_read, strict_json
 from system_update_image_records import NODE_KEY, PREFETCH_RECORD_MOUNT
 
 OPERATION_LIMIT = 8 * 1024 * 1024
+PROGRESS_LINE_LIMIT = 2048
+_PROGRESS_LOCK = Lock()
+_ALLOWED_PHASES = ('starting', 'pulling', 'fallback_ssh', 'ready', 'waiting', 'failed')
+_ALLOWED_STRATEGIES = ('cached', 'registry', 'ssh', 'ssh_fallback')
+
+
+def _emit_progress(node_id: int, name: str, phase: str, *, role: str | None = None,
+                   strategy: str | None = None, duration_ms: int | None = None, reason: str | None = None) -> None:
+    """向 stderr 输出单行有界脱敏 NDJSON 节点进度，供宿主实时更新事件流。
+
+    :param node_id: 节点数字标识。
+    :param name: 节点展示名称。
+    :param phase: 受控阶段标识。
+    :param role: 可选组件角色（control / account）。
+    :param strategy: 可选传输策略。
+    :param duration_ms: 可选单组件耗时毫秒。
+    :param reason: 可选脱敏原因短句。
+    :return: None。
+    """
+    if phase not in _ALLOWED_PHASES:
+        return
+    payload: dict = {'type': 'node_progress', 'node_id': int(node_id), 'name': str(name)[:64], 'phase': phase}
+    if role in ('control', 'account'):
+        payload['role'] = role
+    if strategy in _ALLOWED_STRATEGIES:
+        payload['strategy'] = strategy
+    if isinstance(duration_ms, int) and duration_ms >= 0:
+        payload['duration_ms'] = duration_ms
+    if isinstance(reason, str) and reason:
+        payload['reason'] = reason[:160]
+    line = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
+    if len(line.encode('utf-8')) > PROGRESS_LINE_LIMIT:
+        return
+    with _PROGRESS_LOCK:
+        sys.stderr.write(line + '\n')
+        sys.stderr.flush()
 
 
 class PrefetchCancelled(ValueError):
@@ -41,7 +78,7 @@ def prefetch(request: dict, data: Path, sockets: Path, operation_path: Path, *, 
         operation = strict_json(safe_read(operation_path, OPERATION_LIMIT, private=True), OPERATION_LIMIT)
         if any(operation.get(key) != request[key] for key in ('operation_id', 'epoch', 'target_release')):
             raise ValueError('节点材料准备的维护操作归属已变化')
-        if (operation.get('phase') != 'preparing' or operation.get('cancel_requested') is True
+        if (operation.get('phase') not in ('preparing', 'prepared') or operation.get('cancel_requested') is True
                 or operation.get('node_prefetch_cancelled') is True):
             raise PrefetchCancelled('本次节点材料准备已撤销')
 
@@ -83,20 +120,28 @@ def prefetch(request: dict, data: Path, sockets: Path, operation_path: Path, *, 
                     'config_sha256': hashlib.sha256(row['config_json'].encode()).hexdigest(),
                     'existed': existed, 'image': image})
 
+            def on_progress(event: dict) -> None:
+                _emit_progress(row['id'], row['name'], event.get('phase', ''),
+                    role=event.get('role'), strategy=event.get('strategy'), duration_ms=event.get('duration_ms'))
+
             try:
+                _emit_progress(row['id'], row['name'], 'starting')
                 options = {'record': record, 'selection': selection} if records is not None else {}
-                _, control, account = deployment.prefetch_images(node, **options)
+                _, control, account = deployment.prefetch_images(node, progress=on_progress, **options)
                 result.update(phase='prepared', images={'control': control.id, 'account': account.id})
                 result['preparation'].update(state='prepared', phase='prefetched')
+                _emit_progress(row['id'], row['name'], 'ready')
             except NodeSshError as error:
                 retryable = error.reason in ('timeout', 'connection_failed')
                 result['phase'] = 'waiting' if retryable else 'failed'
                 result['preparation'].update(state='preparing' if retryable else 'failed',
                     phase='waiting' if retryable else 'failed', reason=str(error), reason_code=error.reason)
+                _emit_progress(row['id'], row['name'], result['phase'], reason=str(error))
             except (NodeImagePreparationError, DockerException, RequestException, OSError, ValueError):
                 # 底层错误可能包含SSH目标或代理，只投影稳定阶段；原角色保持原归属。
                 result['phase'] = 'failed'
                 result['preparation'].update(state='failed', phase='failed', reason='节点目标镜像准备未完成')
+                _emit_progress(row['id'], row['name'], 'failed', reason='节点目标镜像准备未完成')
             finally:
                 node.close()
             return result

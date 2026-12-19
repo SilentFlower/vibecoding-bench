@@ -461,7 +461,7 @@ export interface SystemUpdateOperation {
   fast_transition?: boolean | null
   admission_blocked_at?: string | null
   admission_reopened_at?: string | null
-  cluster_nodes?: { phase: string; nodes: Array<{ node_id: number; name?: string; phase: string; running: boolean; preparation?: { phase?: string; reason?: string; state?: string } }> } | null
+  cluster_nodes?: { phase: string; nodes: Array<{ node_id: number; name?: string; phase: string; running: boolean; strategy?: string; preparation?: { phase?: string; reason?: string; state?: string } }> } | null
   database_snapshot?: { state: string; completed_at: string; bytes: number } | null
   database_migrations?: Record<string, { state: string; target_version: number }> | null
   control_health?: Partial<Record<'candidate' | 'restore', Record<'gateway' | 'orchestrator', SystemUpdateControlProbe>>> | null
@@ -474,12 +474,30 @@ export interface SystemUpdateOperation {
     state: 'downloading' | 'cached' | 'loading' | 'verifying'
     downloaded_bytes: number | null
     total_bytes: number | null
+    bytes_per_second?: number | null
   } | null
+}
+
+/** 宿主通过 SSE 推送的单条实时更新事件。 */
+export interface SystemUpdateEvent {
+  id: number
+  ts: string
+  operation_id?: string | null
+  step: string
+  level: 'info' | 'success' | 'warning' | 'error'
+  message: string
+  progress_percent?: number
 }
 
 /** 当前控制镜像提供的独立平台版本。 */
 export interface SystemPlatformVersion {
   version: string | null
+}
+
+/** 平台版本及当前编排进程实例标识（来自 X-V3-Instance-Id 响应头）。 */
+export interface SystemPlatformVersionProbe {
+  version: string | null
+  instanceId: string | null
 }
 
 /** 已生效版本的本机账号后台进度。 */
@@ -935,6 +953,32 @@ export const api = {
   selectAgyKernel: (id: string, change: AgyKernelChange) => request<AgyKernelView>('POST', `/runtime/api/environments/${encodeURIComponent(id)}/agy-kernel`, change),
   /** 读取当前控制端版本，独立于宿主更新器。@param signal 取消信号。@return 版本或未知值。 */
   systemPlatformVersion: (signal?: AbortSignal) => request<SystemPlatformVersion>('GET', '/runtime/api/system-updates/version', undefined, signal),
+  /** 读取当前控制端版本及 X-V3-Instance-Id 进程实例头，用于安全判别重启换代。@param signal 取消信号。@return 版本与实例标识。 */
+  systemPlatformVersionWithInstance: async (signal?: AbortSignal): Promise<SystemPlatformVersionProbe> => {
+    const res = await fetch(BASE + '/runtime/api/system-updates/version', {
+      method: 'GET',
+      signal,
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${authToken}`,
+      },
+    })
+    if (!res.ok) throw new ApiError(res.status, res.statusText)
+    const body = await res.json() as SystemPlatformVersion
+    const rawId = res.headers.get('x-v3-instance-id')?.trim() || null
+    return { version: body?.version ?? null, instanceId: rawId }
+  },
+  /** 打开系统更新实时 SSE 事件流（透传 Last-Event-ID 与 after 游标）。@param after 已消费最后事件序号。@param signal 取消信号。@return 原始流响应。 */
+  openSystemUpdateEvents: (after: number, signal?: AbortSignal): Promise<Response> => {
+    const query = after > 0 ? `?after=${after}` : ''
+    const headers: Record<string, string> = {
+      'Accept': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      'Authorization': `Bearer ${authToken}`,
+    }
+    if (after > 0) headers['Last-Event-ID'] = String(after)
+    return fetch(BASE + `/runtime/api/system-updates/events${query}`, { method: 'GET', signal, headers })
+  },
   systemUpdateStatus: (signal?: AbortSignal) => request<SystemUpdateStatus>('GET', '/runtime/api/system-updates/status', undefined, signal),
   /** 读取可单条恢复的回执。@param after 页游标。@param signal 取消信号。@return 脱敏记录。 */
   systemTuiReceipts: (after: string, signal: AbortSignal) => request<SystemTuiReceiptPage>('GET', `/admin/runtime/system-update/tui-receipts?after=${encodeURIComponent(after)}`, undefined, signal),

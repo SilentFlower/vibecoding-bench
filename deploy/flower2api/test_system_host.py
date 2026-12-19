@@ -1127,6 +1127,96 @@ class HostNetworkNamesTests(unittest.TestCase):
                     host.capture(current)
                 metadata.assert_not_called()
 
+    def test_stop_controls_stops_both_containers_in_parallel(self) -> None:
+        """用双人 Barrier 证明双控制容器真并发停止，且单边失败时另一路正常收口后透出异常。@return None。"""
+        from threading import Barrier
+        host = HostDeployment({'state_root': '/test', 'data_root': '/test/data',
+            'env_file': '/test/v3.env', 'deployment': 'test'})
+        controls = {
+            'orchestrator': {'Id': 'orch-1', 'State': {'Running': True}},
+            'gateway': {'Id': 'gw-1', 'State': {'Running': True}},
+        }
+        barrier = Barrier(2, timeout=1.0)
+        entered = []
+
+        def fake_docker(*args, **kwargs):
+            entered.append(args)
+            # 若退化为串行执行，此处将在 1 秒后直接抛出 BrokenBarrierError。
+            barrier.wait()
+            return ''
+
+        with patch.object(host, 'controls', return_value=controls), \
+                patch('system_update_host.docker', side_effect=fake_docker):
+            host._stop_controls()
+        self.assertEqual({args[3] for args in entered}, {'orch-1', 'gw-1'})
+
+        # 单边失败时另一路仍完成停止，最后统一透出异常。
+        completed = []
+        fail_barrier = Barrier(2, timeout=1.0)
+
+        def half_fail(*args, **kwargs):
+            fail_barrier.wait()
+            if args[3] == 'orch-1':
+                raise RuntimeError('orch stop failed')
+            completed.append(args[3])
+            return ''
+
+        with patch.object(host, 'controls', return_value=controls), \
+                patch('system_update_host.docker', side_effect=half_fail), \
+                self.assertRaisesRegex(RuntimeError, 'orch stop failed'):
+            host._stop_controls()
+        self.assertEqual(completed, ['gw-1'])
+
+    def test_prefetch_nodes_parses_ndjson_stderr_and_emits_progress(self) -> None:
+        """通过真实只读管道验证进程结束前即可实时解析 stderr NDJSON 进度并回调 emit。@return None。"""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'data/bench').mkdir(parents=True)
+            host = HostDeployment({'state_root': str(root), 'data_root': str(root / 'data'),
+                'env_file': str(root / 'env'), 'deployment': 'test'})
+            operation = {'operation_id': str(uuid.uuid4()), 'epoch': str(uuid.uuid4()),
+                'target_release': 'system-ci-124-1', 'phase': 'prepared'}
+            receipt = {'operation_id': operation['operation_id'], 'epoch': operation['epoch'],
+                'target_release': operation['target_release'], 'nodes': [
+                    {'node_id': 2, 'name': '德国', 'phase': 'prepared', 'running': False,
+                     'preparation': {'state': 'prepared', 'phase': 'prefetched'}}]}
+            r_fd, w_fd = os.pipe()
+            emitted = []
+            live_received = Event()
+
+            def on_emit(step, level, msg):
+                emitted.append((step, level, msg))
+                if 'GHCR 增量拉取' in msg:
+                    live_received.set()
+
+            def fake_communicate(payload=None, timeout=None):
+                with os.fdopen(w_fd, 'wb') as writer:
+                    writer.write((json.dumps({'type': 'node_progress', 'node_id': 2, 'name': '德国', 'phase': 'starting'}) + '\n').encode())
+                    writer.write((json.dumps({'type': 'node_progress', 'node_id': 2, 'name': '德国', 'role': 'control',
+                        'phase': 'pulling', 'strategy': 'registry'}) + '\n').encode())
+                    writer.flush()
+                    # 断言在进程退出（communicate 返回）之前，实时读线程已经消费并派发进度事件。
+                    self.assertTrue(live_received.wait(2.0), '进程结束前未实时收到 stderr 进度')
+                    writer.write((json.dumps({'type': 'node_progress', 'node_id': 2, 'name': '德国', 'role': 'control',
+                        'phase': 'ready', 'strategy': 'registry', 'duration_ms': 1250}) + '\n').encode())
+                    writer.write((json.dumps({'type': 'node_progress', 'node_id': 2, 'name': '德国', 'phase': 'ready'}) + '\n').encode())
+                    writer.flush()
+                return json.dumps(receipt).encode(), None
+
+            process = Mock(returncode=0)
+            process.stderr = os.fdopen(r_fd, 'rb')
+            process.__enter__ = Mock(return_value=process)
+            process.__exit__ = Mock(return_value=False)
+            process.communicate.side_effect = fake_communicate
+            with patch.object(host, 'verify_images', return_value={'control': {'Id': 'verified-id',
+                    'Config': {'Labels': {'vibebench.node-image-prefetch': '1'}}}}), \
+                    patch('system_update_host.subprocess.Popen', return_value=process):
+                host.prefetch_nodes(operation, {'selection': {}}, lambda: None, lambda: False, emit=on_emit)
+            self.assertEqual(operation['cluster_nodes']['phase'], 'prefetched')
+            self.assertEqual(len(emitted), 4)
+            self.assertIn('GHCR 增量拉取', emitted[1][2])
+            self.assertIn('1.2s', emitted[2][2])
+
     def test_control_capture_retries_local_lock_unknown_before_freezing(self) -> None:
         """控制快照全局就绪时仍等原账号维护锁收口，角色来源沿原预算冻结。@return 无。"""
         with tempfile.TemporaryDirectory() as folder:

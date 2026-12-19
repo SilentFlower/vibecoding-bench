@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
 from http.client import HTTPException, HTTPResponse
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 from types import SimpleNamespace
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.error import HTTPError, URLError
@@ -939,11 +939,11 @@ class HostDeployment:
                 self.request('orchestrator', '/internal/v3/system-updates/nodes', body, timeout=30)
             time.sleep(1)
 
-    def prefetch_nodes(self, operation: dict, selected: dict, save, cancelled) -> None:
+    def prefetch_nodes(self, operation: dict, selected: dict, save, cancelled, *, emit=None) -> None:
         """在原版接单时用可信候选预取节点材料，取消只收口本维护容器。
 
         @param operation 原操作。@param selected 已验证目标。@param save 持久回调。
-        @param cancelled 本次取消状态。@return 无；离线节点继续原独立同步。
+        @param cancelled 本次取消状态。@param emit 可选脱敏进度事件回调。@return 无；离线节点继续原独立同步。
         """
         image = self.verify_images(selected['selection'])['control']
         if (image['Config'].get('Labels') or {}).get('vibebench.node-image-prefetch') != '1':
@@ -984,7 +984,88 @@ class HostDeployment:
             command[2:2] = ['--mount', f'type=bind,src={receipts},dst={PREFETCH_RECORD_MOUNT}']
         payload = json.dumps(request).encode()
         stopping = False
+        live_lock = Lock()
+        live_nodes: dict[int, dict] = {}
+
+        def handle_progress_line(raw_line: bytes) -> None:
+            if not raw_line or len(raw_line) > 4096:
+                return
+            try:
+                event = json.loads(raw_line.decode('utf-8', errors='strict'))
+            except (ValueError, UnicodeError):
+                return
+            if (not isinstance(event, dict) or event.get('type') != 'node_progress'
+                    or type(event.get('node_id')) is not int):
+                return
+            node_id = event['node_id']
+            node_name = str(event.get('name') or f'节点 {node_id}')[:64]
+            event_phase = event.get('phase')
+            role = event.get('role')
+            strategy = event.get('strategy')
+            duration_ms = event.get('duration_ms')
+            reason = event.get('reason')
+            node_phase = ('prepared' if event_phase == 'ready' and role is None
+                else 'waiting' if event_phase == 'waiting'
+                else 'failed' if event_phase == 'failed'
+                else 'prefetching')
+            prep_phase = ('prefetched' if node_phase == 'prepared' else node_phase)
+            prep_state = ('prepared' if node_phase == 'prepared'
+                else 'failed' if node_phase == 'failed' else 'preparing')
+            with live_lock:
+                entry = live_nodes.setdefault(node_id, {
+                    'node_id': node_id, 'name': node_name, 'phase': node_phase, 'running': False,
+                    'preparation': {'state': prep_state, 'phase': prep_phase},
+                })
+                entry['name'] = node_name
+                entry['phase'] = node_phase
+                entry['preparation'] = {'state': prep_state, 'phase': prep_phase,
+                    **({'reason': str(reason)[:160]} if isinstance(reason, str) and reason else {})}
+                if strategy in ('cached', 'registry', 'ssh', 'ssh_fallback'):
+                    entry['strategy'] = strategy
+                operation['cluster_nodes'] = {'phase': 'prefetching', 'nodes': [
+                    dict(item) for _, item in sorted(live_nodes.items())]}
+                save()
+            if emit is not None:
+                role_label = {'control': '控制镜像', 'account': '账号镜像'}.get(role, '')
+                strategy_label = {'cached': '命中缓存', 'registry': 'GHCR 增量拉取',
+                    'ssh': 'SSH 传输', 'ssh_fallback': '降级 SSH 传输'}.get(strategy, '')
+                seconds = f' ({duration_ms / 1000:.1f}s)' if isinstance(duration_ms, int) and duration_ms >= 0 else ''
+                if event_phase == 'starting':
+                    emit('node', 'info', f'节点 {node_name} 开始准备目标镜像')
+                elif event_phase == 'pulling' and role_label:
+                    emit('node', 'info', f'节点 {node_name} {role_label}：{strategy_label or "准备中"}')
+                elif event_phase == 'fallback_ssh' and role_label:
+                    emit('node', 'warning', f'节点 {node_name} {role_label} 仓库拉取失败，降级 SSH 传输')
+                elif event_phase == 'ready' and role_label:
+                    emit('node', 'info', f'节点 {node_name} {role_label} 已就绪（{strategy_label}）{seconds}')
+                elif event_phase == 'ready':
+                    emit('node', 'success', f'节点 {node_name} 目标镜像准备完成')
+                elif event_phase == 'waiting':
+                    emit('node', 'warning', f'节点 {node_name} 暂未连通，待安装后自动同步')
+                elif event_phase == 'failed':
+                    emit('node', 'warning', f'节点 {node_name} 镜像预取未完成，安装后将独立重试')
+
+        def read_stderr(stream) -> None:
+            try:
+                while True:
+                    line = stream.readline(4097)
+                    if not line:
+                        break
+                    handle_progress_line(line)
+            finally:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+        stderr_thread = None
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            # 具备真实可读 stderr 管道时在独立线程实时消费进度行，保持 communicate(timeout=0.2) 仅处理 stdin/stdout 无死锁。
+            if isinstance(getattr(process, 'stderr', None), io.IOBase):
+                stderr_stream = process.stderr
+                process.stderr = None
+                stderr_thread = Thread(target=read_stderr, args=(stderr_stream,), daemon=True, name='v3-node-prefetch-stderr')
+                stderr_thread.start()
             try:
                 while True:
                     try:
@@ -1005,6 +1086,9 @@ class HostDeployment:
                     except subprocess.TimeoutExpired:
                         self.cancel_node_prefetch(operation, save)
                 raise
+            finally:
+                if stderr_thread is not None:
+                    stderr_thread.join(timeout=2)
         if stopping or cancelled():
             self.cancel_node_prefetch(operation, save)
             operation['cluster_nodes']['phase'] = 'cancelled'
@@ -1168,12 +1252,26 @@ class HostDeployment:
                 time.sleep(0.1)
 
     def _stop_controls(self) -> None:
-        """按已核对的实际 ID 停止控制角色，兼容 Compose 项目改名。@return None。"""
+        """按已核对的实际 ID 并行停止控制角色，兼容 Compose 项目改名。@return None。"""
         controls = self.controls(require_both=False)
-        for role in ('orchestrator', 'gateway'):
-            item = controls.get(role)
-            if item and item['State']['Running']:
-                docker('stop', '-t', '30', item['Id'])
+        running = [controls[role]['Id'] for role in ('orchestrator', 'gateway')
+            if controls.get(role) and controls[role]['State']['Running']]
+        if not running:
+            return
+        if len(running) == 1:
+            docker('stop', '-t', '30', running[0])
+            return
+        # 双控制容器均在排空后独立停机，并行执行可缩短 1~2s 停服时间，等两路均收口再统一校验/抛错。
+        with ThreadPoolExecutor(max_workers=len(running)) as executor:
+            futures = [executor.submit(docker, 'stop', '-t', '30', identifier) for identifier in running]
+            errors = []
+            for future in futures:
+                try:
+                    future.result()
+                except Exception as error:
+                    errors.append(error)
+            if errors:
+                raise errors[0]
 
     def _retire_legacy_controls(self, operation: dict) -> None:
         """收口原项目的精确控制角色，避免新项目与原端口并存。
@@ -1397,7 +1495,7 @@ class HostDeployment:
         self._connect_legacy_environments(operation)
 
     def wait_controls(self, deadline: float, central_only: bool = False, *, control_only: bool = False) -> dict:
-        """等待实际双端服务可读，保留总截止期限。
+        """等待实际双端服务可读，跳过已就绪角色并缩短初期探测间隔以压缩停服窗口。
 
         :param deadline: 单调截止。
         :param central_only: 中央快速换版时只探测中央。
@@ -1407,6 +1505,9 @@ class HostDeployment:
         probes = {role: {'state': 'pending', 'attempts': 0} for role in ('gateway', 'orchestrator')}
         while time.monotonic() < deadline:
             for role, previous in probes.items():
+                # 已经探测就绪的一端不重复占用探测往返，加快等另一端冷启动就绪。
+                if previous['state'] == 'ready':
+                    continue
                 started = time.monotonic()
                 if started >= deadline:
                     break
@@ -1437,7 +1538,9 @@ class HostDeployment:
             else:
                 if all(probe['state'] == 'ready' for probe in probes.values()):
                     return probes
-            time.sleep(max(0, min(0.5, deadline - time.monotonic())))
+            # 按探测轮次采用初期 150ms 短间隔、后续 500ms，不增加额外时钟调用。
+            interval = 0.15 if max(probe['attempts'] for probe in probes.values()) <= 15 else 0.5
+            time.sleep(max(0, min(interval, deadline - time.monotonic())))
         raise ControlHealthTimeout(probes)
 
     def snapshot_databases(self, operation: dict, selected: dict, save) -> None:

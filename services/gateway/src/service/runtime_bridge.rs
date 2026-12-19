@@ -848,7 +848,7 @@ fn browser_path_allowed(method: &Method, path: &str) -> bool {
     if let Some(rest) = api_path.strip_prefix("system-updates/") {
         return match *method {
             Method::GET => {
-                matches!(rest, "status" | "releases" | "version")
+                matches!(rest, "status" | "releases" | "version" | "events")
                     || rest
                         .strip_prefix("operations/")
                         .is_some_and(|value| Uuid::parse_str(value).is_ok())
@@ -905,8 +905,10 @@ fn status_timeout(method: &Method, path: &str) -> Option<Duration> {
                     && browser_path_allowed(method, path)
             });
     let account_work_status = path.ends_with("/work-control") && browser_path_allowed(method, path);
+    let system_update_status = path.starts_with("/api/system-updates/")
+        && path != "/api/system-updates/events";
     if *method == Method::GET
-        && (path.starts_with("/api/system-updates/") || account_node_status || account_work_status)
+        && (system_update_status || account_node_status || account_work_status)
     {
         return Some(STATUS_TIMEOUT);
     }
@@ -958,6 +960,29 @@ fn translate_login_proxy(mut body: Value, record: Option<&ProxyRecord>) -> Resul
     object.remove("proxy_id");
     object.remove("proxy_revision");
     Ok(body)
+}
+
+/// 仅透传白名单请求头；系统更新 SSE 精确路径额外透传 `Last-Event-ID` 续传游标。
+/// @param request 已构造的上游请求构建器。
+/// @param browser_path 剥离 `/runtime` 前缀后的精确路径。
+/// @param headers 浏览器传入请求头。
+/// @return 附加白名单请求头后的请求构建器。
+fn apply_bridge_headers(
+    mut request: reqwest::RequestBuilder,
+    browser_path: &str,
+    headers: &HeaderMap,
+) -> reqwest::RequestBuilder {
+    for key in [header::CONTENT_TYPE, header::ACCEPT, header::CACHE_CONTROL] {
+        if let Some(value) = headers.get(&key) {
+            request = request.header(key, value);
+        }
+    }
+    if browser_path == "/api/system-updates/events" {
+        if let Some(value) = headers.get("last-event-id") {
+            request = request.header("last-event-id", value);
+        }
+    }
+    request
 }
 
 async fn http_bridge(
@@ -1050,21 +1075,19 @@ async fn http_bridge(
         .unwrap_or("/runtime/")
         .strip_prefix("/runtime")
         .ok_or(AppError::NotFound)?;
-    let mut request = client
+    let request = client
         .request(
             method,
             format!("{base}{}", if path.is_empty() { "/" } else { path }),
         )
         .bearer_auth(token)
         .header(header::COOKIE, cookie(&headers));
-    for key in [header::CONTENT_TYPE, header::ACCEPT, header::CACHE_CONTROL] {
-        if let Some(value) = headers.get(&key) {
-            request = request.header(key, value);
-        }
-    }
-    if let Some(timeout) = timeout {
-        request = request.timeout(timeout);
-    }
+    let request = apply_bridge_headers(request, browser_path, &headers);
+    let request = if let Some(timeout) = timeout {
+        request.timeout(timeout)
+    } else {
+        request
+    };
     let upstream = request
         .body(body)
         .send()
@@ -1328,6 +1351,63 @@ mod tests {
         ] {
             assert!(!browser_path_allowed(&Method::GET, invalid));
         }
+    }
+
+    /// 系统更新 SSE 路径仅允许 GET、不设短状态超时，并精确透传 Last-Event-ID 游标。
+    #[tokio::test]
+    async fn system_update_events_route_is_streaming_and_forwards_cursor_only_on_events() {
+        let path = "/api/system-updates/events";
+        assert!(browser_path_allowed(&Method::GET, path));
+        assert_eq!(status_timeout(&Method::GET, path), None);
+        for method in [Method::POST, Method::PUT, Method::DELETE, Method::HEAD] {
+            assert!(!browser_path_allowed(&method, path));
+        }
+        assert!(!browser_path_allowed(
+            &Method::GET,
+            "/api/system-updates/events/extra"
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                while !raw.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    assert_eq!(socket.read(&mut byte).await.unwrap(), 1);
+                    raw.push(byte[0]);
+                    assert!(raw.len() < 4096);
+                }
+                seen.push(String::from_utf8(raw).unwrap().to_ascii_lowercase());
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await
+                    .unwrap();
+            }
+            seen
+        });
+
+        let mut incoming = super::HeaderMap::new();
+        incoming.insert("last-event-id", "42".parse().unwrap());
+        incoming.insert(super::header::ACCEPT, "text/event-stream".parse().unwrap());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for target in ["/api/system-updates/events", "/api/system-updates/status"] {
+            let req = super::apply_bridge_headers(
+                client.get(format!("http://{address}{target}")),
+                target,
+                &incoming,
+            );
+            let resp = req.send().await.unwrap();
+            assert_eq!(resp.text().await.unwrap(), "ok");
+        }
+        let observed = timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(observed[0].contains("last-event-id: 42"));
+        assert!(!observed[1].contains("last-event-id:"));
     }
 
     /// 目录代理在服务端展开，冲突和手动混用均在发送前拒绝。

@@ -20,15 +20,15 @@ V2 工具结果由原账号在有效期内按原工具组接收。修改滚动�
 - `POST /runtime/api/system-updates/install` 接受可选规范 UUID `prepared_operation_id`。`POST /runtime/api/system-updates/operations/{id}/retry-account` 接受 `expected_revision` 与 `environment_id`。
 - 内部 `snapshot` 接受 `control_only=true`，返回 `scope=control`。内部 `environment` 接受 `action=rollout`，按原操作 UUID、epoch、环境身份与冻结代次执行。状态响应的 `account_rollout` 含生效目标发行、原操作 UUID 和各环境进度。
 - 原始 `v3.json` 可附带 `images.account.tui_kernel`，字段为 `abi`、`manifest_sha256`、`sha256`、`size`。账号镜像标签 `vibebench.tui-release-kernel` 保存同一记录。后台状态 `account_rollout.tui_kernel` 可含 `waiting|active|needs_check`。
-- 准备操作可附带 `download_progress`。字段为 `source`、`component`、`state`、`downloaded_bytes`、`total_bytes`。兼容宿主允许缺少该对象。
+- 准备操作可附带 `download_progress`（`source`、`component`、`state`、`downloaded_bytes`、`total_bytes` 及可选滑动采样 `bytes_per_second`）；`state.json` 可含可空 `active_prefetch_operation` 与 `pending_cleanup_operation`，兼容宿主允许缺省。
 - 管理员分页读取 `GET /admin/runtime/system-update/tui-receipts?after=<id>`，响应为 `{items,next}`。按账号和行提交 `POST /admin/runtime/system-update/tui-receipts/:account/:id`，正文为 `{"revision":"<列表中的修订摘要>"}`。
 
 ### 3. Contracts
 
-- 下载阶段校验签名、原始构建清单、镜像内制品和项目库。安装核对当前修订、目标摘要、原镜像 ID 与项目库。镜像 ID 一致时复用原始清单和镜像内制品的验证结果。旧准备回执沿完整复核。
+- 下载阶段完成本机镜像验签、制品与项目库准备后立即进入 `prepared` 并开放「立即重启」，远程节点预取解耦至受管后台线程并持久登记 `active_prefetch_operation`（纳入保护集）；新操作抢占先持久置单向 `node_prefetch_cancelled` 并等待预取线程单口收口后再复查，确认容器清理成功才将残留 `prefetching` 合并为 `cancelled` 并清空归属（`resume()` 清理失败时保留归属待复查）。非快速切换（`not central_only`）在关门停服前仍同步完成节点预取。安装复用准备回执核对修订、目标摘要、镜像 ID 与项目库。
 - 原版和候选控制镜像均声明 `vibebench.local-account-rollout=1`，且候选能处理本次内核变化时，安装使用后台滚动。中央按控制范围排空、切换并核对健康，SSH 节点后台续办。推理按实际scoped能力协商取消，fast=false的旧源也可取消未保护推理；写入与旧网关已保护工具轮沿原生命周期收尾。
 - 宿主在只读挂载的门禁目录生成 `account-rollout-<control-release>.json`。文件锚定当前部署、控制和账号目标批次、原操作和 epoch。过渡来源按账号、环境 ID、代次、原镜像及三角色登记逐项固定。网关只允许对应本机地址、账号和代次的原发送器绑定。
-- 控制和数据验收通过后，宿主提交生效发行并开放全局准入。本机账号随后使用各自的环境锁、排他租约和预留容量重建。原发送器首次恢复请求时沿现有接口同步额度身份。租约快照中同一排他租约可同时出现在 `lease` 和 `holders`。匹配维护所有者及租约代次后视为同一许可。
+- 控制和数据验收通过后，宿主提交生效发行、开放全局准入并立即宣告 `succeeded`，同时持久登记 `pending_cleanup_operation` 交由后台异步执行完整旧镜像与快照校验轮换（不降低校验标准）。恢复接单后若落盘失败，受 `admission_released` 保护保留 `active_operation` 进入 `reconcile` 绝不回滚；即使连续写盘失败导致磁盘滞留 `committing + release_started`，`status()` 亦投影 `reconcile` 且 `control(..., 'recover')` 放行进入 `committed()` 核对。后台预取、异步清理与 `_activate_rolled_out_kernel` 均锁内重读按字段合并写回避免互抹回执。本机账号随后按各自环境锁、排他租约与预留容量重建。
 - 后台进度使用 `queued/updating/updated/stopped/waiting/needs_check`。更新器重启继续本次生效发行的待处理事项。单环境重试固定原操作、当前修订和环境身份。重建尝试在环境私有目录保留原代次、下一代次、CPU 额度及完成标记。用户个人的整体启停及 API 准入依旧由账号开关控制。
 - blocked后的冻结快照若明确显示本机环境正在维护且缺角色，沿原5秒完整证明预算重取；持续未知在停服前结束切换。后台`waiting`共用原15秒串行重试，已完成及真正`needs_check`保持原状态。
 - 固定宿主交付包包含 `orchestrator/system_update_rollout.py`。现有 v2 安装沿同协议源码刷新。较旧宿主和组件组合使用其支持的安装入口。

@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -69,12 +70,17 @@ class PlatformVersionTests(unittest.TestCase):
     def test_version_is_current_image_data_and_independent_of_updater(self) -> None:
         """当前文件改变即时反映，缺少宿主底座时仍读取版本并禁用响应缓存。:return: None。"""
         with patch.dict(os.environ, {}, clear=False), patch.object(system_updates, 'updater_request') as updater:
+            seen_instances = set()
             for version in ('v0.0.0', 'v1.17.2', 'v1.17.3'):
                 self.file.write_text(json.dumps({'version': version}))
                 status, headers, body = self.request()
                 self.assertEqual(status, 200)
                 self.assertEqual(headers[b'cache-control'], b'no-store')
+                instance_id = headers[b'x-v3-instance-id'].decode('ascii')
+                self.assertEqual(str(uuid.UUID(instance_id)), instance_id)
+                seen_instances.add(instance_id)
                 self.assertEqual(body, {'version': version})
+            self.assertEqual(len(seen_instances), 1)
             updater.assert_not_called()
         self.provider.assert_not_called()
 

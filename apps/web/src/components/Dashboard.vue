@@ -5,6 +5,7 @@ import AppNavigation from './AppNavigation.vue';
 import { api } from '../api';
 import { releaseVersion } from '../lib/platformVersion';
 import { usePlatformVersion } from '../composables/usePlatformVersion';
+import { useSystemUpdate } from '../composables/useSystemUpdate';
 import { Dialog, DialogContent, DialogTitle, DialogDescription, DialogTrigger } from '@/components/ui/dialog';
 import { useRoute, useRouter } from 'vue-router';
 import { logout } from '../router';
@@ -23,9 +24,18 @@ const themeToggleLabel = computed(() => scheme.value === 'dark' ? '切换到浅�
 /** 按当前实际深浅切到另一种，并保存为明确的浅色或深色；回到跟随系统在主题设置页选择。@return 无。 */
 function toggleScheme(): void { setMode(scheme.value === 'dark' ? 'light' : 'dark'); }
 const { version: runtimeVersion, refresh: refreshPlatformVersion } = usePlatformVersion();
+const {
+  sidebarBadge,
+  updateAvailable: sharedUpdateAvailable,
+  syncFromShell,
+  stopAll: stopSystemUpdate,
+} = useSystemUpdate();
 const installedVersion = ref<string | null>(null);
 const currentVersion = computed(() => runtimeVersion.value ?? installedVersion.value);
-const updateAvailable = ref(false);
+const shellUpdateAvailable = ref(false);
+const updateAvailable = computed(() => shellUpdateAvailable.value || sharedUpdateAvailable.value);
+const badgeLabel = computed(() => sidebarBadge.value.label ?? currentVersion.value ?? '版本');
+const badgeState = computed(() => sidebarBadge.value.state === 'idle' ? undefined : sidebarBadge.value.state);
 const accountCount = ref<number | null>(null);
 const runningCount = ref<number | null>(null);
 const metadataController = new AbortController();
@@ -41,12 +51,13 @@ async function refreshUpdateMetadata(checkUpdates=false): Promise<void> {
  try {
   const status=await api.systemUpdateStatus(metadataController.signal);
   if(metadataController.signal.aborted)return;
-  if(!status.installed){installedVersion.value=null;updateAvailable.value=false;return;}
+  if(!status.installed){installedVersion.value=null;shellUpdateAvailable.value=false;syncFromShell(status,null);return;}
   const catalog=await api.systemUpdateReleases(metadataController.signal);
   if(metadataController.signal.aborted)return;
   const installed=catalog.releases.find(item=>item.release===status.current_release);
   installedVersion.value=installed ? releaseVersion(installed.changes) : null;
-  updateAvailable.value=!!catalog.releases[0] && catalog.releases[0].release!==status.current_release;
+  shellUpdateAvailable.value=!!catalog.releases[0] && catalog.releases[0].release!==status.current_release;
+  syncFromShell(status,catalog);
   // 检查异步执行，短暂轮询才能让首页角标及时反映新目录。
   if(checkUpdates && !catalog.checking && !status.busy)await api.systemUpdateCheck();
   if(!metadataController.signal.aborted && (catalog.checking || (checkUpdates && !status.busy))){
@@ -71,7 +82,7 @@ async function refreshMetadata(force=false,checkUpdates=false): Promise<void> {
 // 主题设置的预览画板以 ?theme-preview=1 嵌入首页，只读展示，不重复发起自动检查更新；只读摘要照常读取。
 const themePreview = route.query['theme-preview'] === '1';
 onMounted(()=>{void refreshMetadata(false,!themePreview);});
-onUnmounted(()=>{clearTimeout(updateTimer);metadataController.abort();});
+onUnmounted(()=>{clearTimeout(updateTimer);metadataController.abort();stopSystemUpdate();});
 watch(()=>route.fullPath,()=>{void refreshMetadata();});
 // 移动端应用栏显示的页面标题，与各页页头一致。
 const titles: Record<string, string> = { accounts: '账号管理', requests: '请求记录', 'session-blocks': '会话封禁', tokens: '访问令牌', proxies: '代理管理', environments: '运行环境', nodes: '节点管理', tasks: '任务与工程', theme: '主题设置', settings: '系统设置', updates: '系统更新' };
@@ -119,8 +130,8 @@ watch(updatesOpen, value => {
       <div class="console-brand-row">
         <router-link :to="{ name: 'accounts' }" class="console-brand-mark" aria-label="flower2api 首页"><img src="/favicon.svg?v=flower2api-pink-04" alt="flower2api 标志" width="24" height="24" /></router-link>
         <strong class="console-brand-name sidebar-label">flower2api</strong>
-        <a href="/updates" class="brand-update" aria-label="系统更新" :class="{'has-update': updateAvailable}" :title="updateAvailable ? '系统更新 · 有可用新版' : '系统更新'" @click="openUpdatePanel">
-          <template v-if="!collapsed">{{ currentVersion ?? '版本' }}<ArrowUpCircle v-if="updateAvailable" /></template>
+        <a href="/updates" class="brand-update" aria-label="系统更新" :class="{'has-update': updateAvailable}" :data-update-state="badgeState" :title="updateAvailable ? '系统更新 · 有可用新版' : '系统更新'" @click="openUpdatePanel">
+          <template v-if="!collapsed">{{ badgeLabel }}<ArrowUpCircle v-if="updateAvailable" /></template>
           <template v-else><ArrowUpCircle v-if="updateAvailable" /><ChevronRight v-else /></template>
         </a>
         <small class="sidebar-tagline sidebar-label">让每一次调用井然有序</small>
@@ -152,7 +163,7 @@ watch(updatesOpen, value => {
             <div class="console-brand-row">
               <span class="console-brand-mark" aria-hidden="true"><img src="/favicon.svg?v=flower2api-pink-04" alt="" width="24" height="24" /></span>
               <DialogTitle class="console-brand-name">flower2api</DialogTitle>
-              <a href="/updates" class="brand-update" aria-label="系统更新" :class="{'has-update': updateAvailable}" :title="updateAvailable ? '系统更新 · 有可用新版' : '系统更新'" @click="openUpdatePanel">{{ currentVersion ?? '系统更新' }}<ArrowUpCircle v-if="updateAvailable" /></a>
+              <a href="/updates" class="brand-update" aria-label="系统更新" :class="{'has-update': updateAvailable}" :data-update-state="badgeState" :title="updateAvailable ? '系统更新 · 有可用新版' : '系统更新'" @click="openUpdatePanel">{{ sidebarBadge.label ?? currentVersion ?? '系统更新' }}<ArrowUpCircle v-if="updateAvailable" /></a>
               <small class="sidebar-tagline">让每一次调用井然有序</small>
             </div>
             <DialogDescription class="sr-only">选择管理页面</DialogDescription>

@@ -13,16 +13,20 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../dialog
  */
 // 根节点 Dialog 不渲染元素，class、data-* 等属性转给弹窗面板。
 defineOptions({ inheritAttrs: false });
-const props = withDefaults(defineProps<{ title: string; description?: string; width?: number; placement?: 'center' | 'side' }>(), { width: 820, placement: 'center' });
+const props = withDefaults(defineProps<{ title: string; description?: string; width?: number; placement?: 'center' | 'side'; locked?: boolean }>(), { width: 820, placement: 'center', locked: false });
 const open = defineModel<boolean>('open', { default: false });
 // 定位工具类位于 utilities 层，组件层规则压不过，靠右摆放须同样用工具类覆盖 DialogContent 的居中定位。
 const sideClass = 'top-[14px] right-[14px] left-auto translate-x-0 translate-y-0';
+/** 重启切换锁定期间阻止 Esc 与外部点击误关弹窗。@param event 对话框交互事件。@return 无。 */
+function guardDismiss(event: Event): void {
+  if (props.locked) event.preventDefault();
+}
 </script>
 
 <template>
   <Dialog v-model:open="open">
     <!-- flex/max-w 工具类覆盖 DialogContent 的 grid 与默认宽度上限；尺寸外观见 kit.css 的 fui-modal。 -->
-    <DialogContent v-bind="$attrs" class="fui-modal flex flex-col max-w-none sm:max-w-none" :class="props.placement === 'side' ? sideClass : undefined" :data-placement="props.placement" :style="{ width: `min(${props.width}px, calc(100vw - ${props.placement === 'side' ? 28 : 32}px))` }">
+    <DialogContent v-bind="$attrs" :show-close-button="!props.locked" class="fui-modal flex flex-col max-w-none sm:max-w-none" :class="props.placement === 'side' ? sideClass : undefined" :data-placement="props.placement" :style="{ width: `min(${props.width}px, calc(100vw - ${props.placement === 'side' ? 28 : 32}px))` }" @escape-key-down="guardDismiss" @pointer-down-outside="guardDismiss" @interact-outside="guardDismiss">
       <header class="fui-modal-head">
         <slot name="media" />
         <div class="fui-modal-heading">

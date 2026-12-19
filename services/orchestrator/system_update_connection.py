@@ -9,13 +9,14 @@ from socket import AF_UNIX, SOCK_STREAM, socket
 class UnixUpdateConnection(HTTPConnection):
     """使用既有 HTTP 编码访问私有 Unix socket。"""
 
-    def __init__(self, path: Path) -> None:
-        """保存固定 socket 路径。
+    def __init__(self, path: Path, timeout: float = 10) -> None:
+        """保存固定 socket 路径与连接超时。
 
         :param path: 首次接入固化的 Unix socket。
+        :param timeout: 本机 socket 读写超时秒数，默认 10 秒。
         :return: None。
         """
-        super().__init__('localhost', timeout=10)
+        super().__init__('localhost', timeout=timeout)
         self.path = path
 
     def connect(self) -> None:

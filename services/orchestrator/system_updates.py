@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import time
+import uuid
 from sqlite3 import Error as DatabaseError
 from contextlib import ExitStack, contextmanager
 from threading import Event, Thread
@@ -18,7 +19,7 @@ from urllib.error import HTTPError
 from fastapi import APIRouter, HTTPException, Request, Response
 from docker.errors import DockerException, NotFound
 from httpx import AsyncClient, RequestError
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt, StrictStr
 from typing import Literal
 
@@ -40,6 +41,8 @@ from cluster_update_gate import GatePeer, coordinate_gate, gate_peers, maintenan
 
 
 _PLATFORM_VERSION_FILE = Path(__file__).with_name('platform-version.json')
+# 每个编排器进程启动生成唯一实例标识，经 X-V3-Instance-Id 响应头提供给前端判别重启换代。
+_INSTANCE_ID = str(uuid.uuid4())
 
 
 async def wait_for_gateway_start(base_url: str) -> None:
@@ -862,12 +865,13 @@ def system_updates_router(runtime_provider) -> APIRouter:
 
     @router.get('/api/system-updates/version')
     def version(response: Response) -> dict:
-        """读取当前控制镜像中的独立版本文件。
+        """读取当前控制镜像中的独立版本文件，并附带进程级实例标识头。
 
         :param response: 管理响应，禁止跨控制镜像缓存版本。
-        :return: 规范平台版本或未知值。
+        :return: 规范平台版本或未知值（JSON 体保持严格单键兼容）。
         """
         response.headers['Cache-Control'] = 'no-store'
+        response.headers['X-V3-Instance-Id'] = _INSTANCE_ID
         try:
             value = strict_json(safe_read(_PLATFORM_VERSION_FILE, 1024), 1024)
         except (OSError, ValueError):
@@ -877,6 +881,95 @@ def system_updates_router(runtime_provider) -> APIRouter:
         valid = (set(value) == {'version'} and isinstance(current, str)
             and re.fullmatch(r'v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)', current))
         return {'version': current if valid else None}
+
+    @router.get('/api/system-updates/events')
+    async def events(request: Request, after: str | None = None):
+        """使用纯异步 Unix Socket 透传宿主独立更新服务的 SSE 实时进度流，断连即时关闭零事件循环阻塞。
+
+        :param request: 管理桥传入的浏览器请求。
+        :param after: 可选查询游标（非负十进制整数）。
+        :return: text/event-stream 流式响应；旧宿主返回 404 时透传供前端静默降级。
+        """
+        if not os.environ.get('V3_UPDATE_SOCKET_DIR'):
+            raise HTTPException(503, '需要首次接入系统更新底座')
+        cursor = (request.headers.get('last-event-id') or after or '').strip()
+        if cursor and not re.fullmatch(r'\d{1,12}', cursor):
+            raise HTTPException(400, '事件游标无效')
+        socket_path = Path(os.environ['V3_UPDATE_SOCKET_DIR']) / 'updater.sock'
+        try:
+            token = update_token()
+        except (OSError, ValueError, RuntimeError) as error:
+            raise HTTPException(503, '系统更新服务暂不可用，请核对首次接入状态') from error
+
+        try:
+            reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(str(socket_path)), timeout=10)
+        except (OSError, TimeoutError) as error:
+            raise HTTPException(503, '系统更新服务暂不可用，请核对首次接入状态') from error
+
+        upstream_headers: dict[str, str] = {}
+        try:
+            path = '/events' + (f'?after={cursor}' if cursor else '')
+            req_lines = [
+                f'GET {path} HTTP/1.1',
+                'Host: localhost',
+                f'Authorization: Bearer {token}',
+                'Accept: text/event-stream',
+                'Connection: close',
+            ]
+            if cursor:
+                req_lines.append(f'Last-Event-ID: {cursor}')
+            writer.write(('\r\n'.join(req_lines) + '\r\n\r\n').encode('ascii'))
+            await asyncio.wait_for(writer.drain(), timeout=5)
+            status_line = await asyncio.wait_for(reader.readline(), timeout=10)
+            parts = status_line.decode('latin-1', errors='replace').strip().split(' ', 2)
+            if len(parts) < 2 or not parts[1].isdigit():
+                raise ValueError('更新服务 SSE 响应状态无效')
+            status_code = int(parts[1])
+            while True:
+                raw_header = await asyncio.wait_for(reader.readline(), timeout=10)
+                if raw_header in (b'', b'\r\n', b'\n'):
+                    break
+                name, sep, value = raw_header.decode('latin-1', errors='replace').partition(':')
+                if sep:
+                    upstream_headers[name.strip().lower()] = value.strip()
+            if status_code >= 400:
+                length = int(upstream_headers.get('content-length') or '0')
+                raw_body = await asyncio.wait_for(reader.readexactly(min(length, MANIFEST_LIMIT)), timeout=5) if length > 0 else b''
+                writer.close()
+                try:
+                    detail = strict_json(raw_body).get('detail', '系统更新事件流不可用') if raw_body else '系统更新事件流不可用'
+                except ValueError:
+                    detail = '系统更新事件流不可用'
+                raise HTTPException(status_code, detail)
+        except HTTPException:
+            raise
+        except (OSError, TimeoutError, ValueError, asyncio.IncompleteReadError) as error:
+            writer.close()
+            raise HTTPException(503, '系统更新服务暂不可用，请核对首次接入状态') from error
+
+        response_headers = {'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'}
+        stream_id = upstream_headers.get('x-v3-event-stream-id')
+        if stream_id:
+            response_headers['X-V3-Event-Stream-Id'] = stream_id
+
+        async def relay():
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        chunk = await asyncio.wait_for(reader.readline(), timeout=25)
+                    except TimeoutError:
+                        yield b': keepalive\n\n'
+                        continue
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                # 纯异步流关闭不争用同步缓冲锁，客户端断连时事件循环零阻塞并即时触发宿主 EOF。
+                writer.close()
+
+        return StreamingResponse(relay(), media_type='text/event-stream; charset=utf-8', headers=response_headers)
 
     @router.post('/internal/v3/system-updates/admitted-control')
     async def admitted_control(body: dict):

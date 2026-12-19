@@ -178,7 +178,7 @@ class SystemUpdaterTests(unittest.TestCase):
                 timer = engine.rollout_retry
                 if timer is not None:
                     timer.cancel()
-                for worker in (engine.worker, engine.rollout_worker, timer):
+                for worker in (engine.worker, engine.prefetch_worker, engine.cleanup_worker, engine.rollout_worker, timer):
                     if isinstance(worker, threading.Thread) and worker.ident is not None:
                         worker.join(10)
                         self.assertFalse(worker.is_alive(), '测试后台线程尚未收口')
@@ -958,7 +958,7 @@ class SystemUpdaterTests(unittest.TestCase):
         state = self.join()
         steps = state['operation']['steps']
         self.assertEqual([step['phase'] for step in steps],
-            ['preparing', 'draining', 'switching', 'verifying', 'committing', 'cleaning', 'succeeded'])
+            ['preparing', 'draining', 'switching', 'verifying', 'committing', 'succeeded'])
         self.assertTrue(all(isinstance(step['at'], str) and step['at'] for step in steps))
         self.assertEqual(self.backend.calls.count('drained'), 3)
         self.assertEqual(self.engine.operation(state['operation']['operation_id'])['steps'], steps)
@@ -1017,18 +1017,33 @@ class SystemUpdaterTests(unittest.TestCase):
         self.assertEqual(steps[0]['phase'], 'restoring_data')
 
     def test_cleanup_failure_keeps_verified_target(self) -> None:
-        """回收失败和服务安装结果分别记录。
+        """异步回收失败不影响已恢复接单的成功态，待回收标记保留并由空闲巡检安全补清且支持历史 pending 恢复。
 
         :return: None。
         """
         self.backend.fail = 'cleanup'
         self.engine.submit('install', self.request())
         state = self.join()
-        self.assertEqual(state['operation']['phase'], 'succeeded_cleanup_pending')
+        if self.engine.cleanup_worker is not None:
+            self.engine.cleanup_worker.join(5)
+        op_id = state['operation']['operation_id']
+        self.assertEqual(state['operation']['phase'], 'succeeded')
         self.assertEqual(state['current_release'], self.target['release'])
         self.assertFalse(self.backend.blocked)
+        self.assertEqual(self.engine.state.get('pending_cleanup_operation'), op_id)
+        self.assertIsNone(self.engine.operation(op_id).get('cleanup'))
+        # 并发写回的账号滚动进度不会被后续异步回收回执覆盖。
+        self.engine._merge_operation_fields(op_id, {'account_rollout': {'env-1': {'state': 'updated'}}})
         self.backend.fail = None
-        self.engine.control(state['operation']['operation_id'], 'recover', {'expected_revision': state['revision']})
+        self.engine.cleanup_idle_images(include_pending=True)
+        self.assertIsNone(self.engine.state.get('pending_cleanup_operation'))
+        merged = self.engine._operation(op_id)
+        self.assertEqual(merged['cleanup']['status'], 'passed')
+        self.assertEqual(merged['account_rollout']['env-1']['state'], 'updated')
+        self.assertEqual(self.backend.calls.count('switch'), 1)
+        # 兼容历史遗留 succeeded_cleanup_pending 仍可通过 recover 收口。
+        self.engine._merge_operation_fields(op_id, {'phase': 'succeeded_cleanup_pending'})
+        self.engine.control(op_id, 'recover', {'expected_revision': self.engine.status()['revision']})
         self.assertEqual(self.join()['operation']['phase'], 'succeeded')
         self.assertEqual(self.backend.calls.count('switch'), 1)
 
@@ -1166,6 +1181,336 @@ class SystemUpdaterTests(unittest.TestCase):
             self.assertEqual(connection.getresponse().status, 400)
             connection.close()
         finally:
+            server.shutdown()
+            server.server_close()
+            worker.join(2)
+
+    def test_prepare_releases_immediately_and_install_preempts_background_prefetch(self) -> None:
+        """本机准备完成立即进入 prepared，远程节点后台预取被后续 install 抢占取消且不再重复同步预取。"""
+        started = threading.Event()
+        release = threading.Event()
+        prefetch_calls = []
+        cancelled_ops = []
+
+        def fake_prefetch(op, selected, save, cancelled, *, emit=None):
+            prefetch_calls.append(op['operation_id'])
+            op['node_prefetch_image'] = 'img-control'
+            save()
+            started.set()
+            while not cancelled() and not release.is_set():
+                release.wait(0.02)
+            op['cluster_nodes'] = {'phase': 'cancelled' if cancelled() else 'prefetched', 'nodes': []}
+            save()
+
+        def fake_cancel(op, save):
+            cancelled_ops.append(op['operation_id'])
+            op['node_prefetch_cancelled'] = True
+            save()
+
+        with patch.object(self.backend, 'fast_transition', return_value=True, create=True), \
+                patch.object(self.backend, 'cancel_inference', return_value=False, create=True), \
+                patch.object(self.backend, 'prefetch_nodes', side_effect=fake_prefetch, create=True), \
+                patch.object(self.backend, 'cancel_node_prefetch', side_effect=fake_cancel, create=True):
+            prep_req = self.request()
+            self.engine.submit('prepare', prep_req)
+            prep_state = self.join()
+            self.assertEqual(prep_state['operation']['phase'], 'prepared')
+            self.assertFalse(prep_state['busy'])
+            self.assertTrue(started.wait(3), '后台节点预取未启动')
+            self.assertEqual(self.engine.state.get('active_prefetch_operation'), prep_req['operation_id'])
+            # 保护集应覆盖正在后台预取的候选操作。
+            _, ignored = self.engine._image_protections()
+            self.assertIn(prep_req['operation_id'], ignored)
+
+            # 立刻触发消费该 prepared_operation_id 的 install：应抢占取消后台预取且不再同步调 prefetch_nodes。
+            inst_req = {**self.request(), 'prepared_operation_id': prep_req['operation_id']}
+            self.engine.submit('install', inst_req)
+            inst_state = self.join()
+            self.assertEqual(inst_state['operation']['phase'], 'succeeded')
+            self.assertEqual(prefetch_calls, [prep_req['operation_id']])
+            self.assertIn(prep_req['operation_id'], cancelled_ops)
+            self.assertIsNone(self.engine.state.get('active_prefetch_operation'))
+            self.assertTrue(self.engine._operation(prep_req['operation_id']).get('node_prefetch_cancelled'))
+
+    def test_resume_cleans_orphaned_background_prefetch_operation(self) -> None:
+        """宿主机重启时若存在 active_prefetch_operation，resume 收口遗留容器并将残留 prefetching 合并为 cancelled。"""
+        body = self.request()
+        with patch.object(self.engine, '_execute'):
+            self.engine.submit('prepare', body)
+            self.engine.worker.join(1)
+        op = self.engine._operation(body['operation_id'])
+        op['node_prefetch_image'] = 'verified-image'
+        op['cluster_nodes'] = {'phase': 'prefetching', 'nodes': [{'node_id': 2, 'name': '德国', 'phase': 'prefetching', 'running': False}]}
+        self.engine._finish(op, 'prepared')
+        self.engine.state['active_prefetch_operation'] = body['operation_id']
+        self.engine._persist()
+
+        cancelled = []
+
+        def revoke(saved, save):
+            cancelled.append(saved['operation_id'])
+            saved['node_prefetch_cancelled'] = True
+            save()
+
+        with patch.object(self.backend, 'cancel_node_prefetch', side_effect=revoke, create=True):
+            restarted = self.new_engine(self.policy, self.backend)
+            restarted.resume()
+        self.assertEqual(cancelled, [body['operation_id']])
+        self.assertIsNone(restarted.state.get('active_prefetch_operation'))
+        final_op = restarted._operation(body['operation_id'])
+        self.assertEqual(final_op['phase'], 'prepared')
+        self.assertTrue(final_op.get('node_prefetch_cancelled'))
+        self.assertEqual(final_op['cluster_nodes']['phase'], 'cancelled')
+
+    def test_resume_preserves_prefetch_ownership_when_docker_cleanup_fails(self) -> None:
+        """启动清理孤儿预取容器失败时，resume 记告警且保留归属与节点状态，供后续安装复查清理。"""
+        body = self.request()
+        with patch.object(self.engine, '_execute'):
+            self.engine.submit('prepare', body)
+            self.engine.worker.join(1)
+        op = self.engine._operation(body['operation_id'])
+        op['node_prefetch_image'] = 'verified-image'
+        op['cluster_nodes'] = {'phase': 'prefetching', 'nodes': [{'node_id': 2, 'name': '德国', 'phase': 'prefetching', 'running': False}]}
+        self.engine._finish(op, 'prepared')
+        self.engine.state['active_prefetch_operation'] = body['operation_id']
+        self.engine._persist()
+
+        calls = []
+
+        def flaky_revoke(saved, save):
+            calls.append(saved['operation_id'])
+            if len(calls) == 1:
+                raise RuntimeError('Docker 守护进程尚未就绪')
+            saved['node_prefetch_cancelled'] = True
+            save()
+
+        with patch.object(self.backend, 'cancel_node_prefetch', side_effect=flaky_revoke, create=True):
+            restarted = self.new_engine(self.policy, self.backend)
+            restarted.resume()
+            # 启动清理失败后必须保留 active_prefetch_operation 与原 prefetching 状态。
+            self.assertEqual(restarted.state.get('active_prefetch_operation'), body['operation_id'])
+            self.assertEqual(restarted._operation(body['operation_id'])['cluster_nodes']['phase'], 'prefetching')
+            # 后续新操作进入 _execute 时复查并成功清理后，才释放归属与更新节点阶段。
+            restarted.submit('install', self.request())
+            state = restarted.worker.join(10)
+            self.assertIsNone(state)
+            self.assertFalse(restarted.worker.is_alive())
+            self.assertEqual(restarted.status()['operation']['phase'], 'succeeded')
+            self.assertEqual(calls, [body['operation_id'], body['operation_id']])
+            self.assertIsNone(restarted.state.get('active_prefetch_operation'))
+            self.assertEqual(restarted._operation(body['operation_id'])['cluster_nodes']['phase'], 'cancelled')
+
+    def test_post_release_persistence_failure_reconciles_without_rollback(self) -> None:
+        """恢复接单后单次或连续两次写盘异常绝不误入 restore()，磁盘恢复后可直接经恢复入口续办成功。"""
+        for target_file, fail_count in (('operation.json', 1), ('state.json', 1), ('operation.json', 2)):
+            with self.subTest(target_file=target_file, fail_count=fail_count):
+                self.setUp()
+                real_atomic = system_updater.atomic_json
+                armed = {'remaining': 0}
+                orig_release = self.backend.release
+
+                def release_then_arm(operation):
+                    orig_release(operation)
+                    armed['remaining'] = fail_count
+
+                def flaky_atomic(path, payload):
+                    if armed['remaining'] > 0 and Path(path).name == target_file:
+                        armed['remaining'] -= 1
+                        raise OSError('合成磁盘写盘失败')
+                    return real_atomic(path, payload)
+
+                with patch.object(self.backend, 'release', side_effect=release_then_arm), \
+                        patch.object(system_updater, 'atomic_json', side_effect=flaky_atomic):
+                    self.engine.submit('install', self.request())
+                    state = self.join()
+                self.assertNotIn('restore', self.backend.calls)
+                self.assertEqual(state['current_release'], self.target['release'])
+                self.assertEqual(state['operation']['phase'], 'reconcile')
+                self.assertEqual(self.engine.state.get('active_operation'), state['operation']['operation_id'])
+                if fail_count == 2:
+                    # 连续两次写盘失败时磁盘仍为 committing + release_started=True，无需重启更新器即可调用恢复入口。
+                    persisted = self.engine._operation(state['operation']['operation_id'])
+                    self.assertEqual(persisted['phase'], 'committing')
+                    self.assertTrue(persisted.get('release_started'))
+                self.engine.control(state['operation']['operation_id'], 'recover', {'expected_revision': state['revision']})
+                recovered = self.join()
+                self.assertEqual(recovered['operation']['phase'], 'succeeded')
+                self.assertNotIn('restore', self.backend.calls)
+
+    def test_kernel_activation_does_not_clobber_concurrent_async_cleanup(self) -> None:
+        """异步回收先于内核激活写回时，内核激活只合并自身字段，不反向抹除 cleanup 回执。"""
+        body = self.request()
+        with patch.object(self.engine, '_execute'):
+            self.engine.submit('install', body)
+            self.engine.worker.join(1)
+        op = self.engine._operation(body['operation_id'])
+        op['phase'] = 'succeeded'
+        op['admission_reopened_at'] = '2026-12-19T10:00:00Z'
+        op['account_rollout'] = {'env-1': {'environment_id': 'env-1', 'name': 'agy:14', 'state': 'updated'}}
+        op['tui_kernel'] = {'image': 'sha256:' + '2' * 64, 'request': {'operation': 'a' * 32,
+            'original_image': 'sha256:' + '1' * 64, 'target_image': 'sha256:' + '2' * 64, 'kernel': None}}
+        self.engine.state['active_operation'] = None
+        self.engine.state['current'] = op['selected']
+        self.engine.state['account_rollout_operation'] = op['operation_id']
+        self.engine.state['pending_cleanup_operation'] = op['operation_id']
+        self.engine._record(op)
+
+        entered_apply = threading.Event()
+        cleanup_done = threading.Event()
+
+        def slow_apply(plan, action):
+            entered_apply.set()
+            self.assertTrue(cleanup_done.wait(3), '并发异步回收未完成')
+            return {'selection': {'active': 'b' * 64, 'previous': None, 'revision': 2}}
+
+        with patch.object(self.backend, 'tui_kernel_rollout_blockers', return_value=[], create=True), \
+                patch.object(self.backend, 'update_tui_kernel', side_effect=slow_apply, create=True):
+            kernel_thread = threading.Thread(target=self.engine._activate_rolled_out_kernel, args=(copy.deepcopy(op),))
+            kernel_thread.start()
+            self.assertTrue(entered_apply.wait(3))
+            self.engine.cleanup_idle_images(include_pending=True)
+            cleanup_done.set()
+            kernel_thread.join(5)
+            self.assertFalse(kernel_thread.is_alive())
+        final_op = self.engine._operation(op['operation_id'])
+        self.assertEqual(final_op['cleanup']['status'], 'passed')
+        self.assertEqual(final_op['tui_kernel']['applied']['active'], 'b' * 64)
+
+    def test_non_fast_install_prefetches_nodes_before_blocking_admission(self) -> None:
+        """非快速兼容安装（central_only=False）在关门停服前仍同步完成节点预取，不把节点拉取拖入停服期。"""
+        order = []
+
+        def fake_prefetch(op, selected, save, cancelled, *, emit=None):
+            self.assertFalse(self.backend.blocked, '兼容安装节点预取应在关门前执行')
+            order.append('prefetch_nodes')
+
+        orig_block = self.backend.block
+
+        def track_block(op):
+            order.append('block')
+            orig_block(op)
+
+        with patch.object(self.backend, 'prefetch_nodes', side_effect=fake_prefetch, create=True), \
+                patch.object(self.backend, 'block', side_effect=track_block):
+            self.engine.submit('install', self.request())
+            state = self.join()
+        self.assertEqual(state['operation']['phase'], 'succeeded')
+        self.assertEqual(order, ['prefetch_nodes', 'block'])
+
+    def test_verifying_overlaps_tui_kernel_stage_with_wait_controls_and_rolls_back_on_error(self) -> None:
+        """滚动更新在 verifying 中并发执行内核入库与控制服务探活，任一失败先汇合再统一回滚。"""
+        stage_entered = threading.Event()
+        wait_entered = threading.Event()
+        both_concurrent = threading.Event()
+        kernel_plan = {'image': 'sha256:' + '2' * 64, 'request': {'operation': 'a' * 32,
+            'original_image': 'sha256:' + '1' * 64, 'target_image': 'sha256:' + '2' * 64, 'kernel': None}}
+
+        def fake_stage(plan, action):
+            if action == 'stage':
+                stage_entered.set()
+                if wait_entered.wait(2):
+                    both_concurrent.set()
+                raise ValueError('合成内核入库失败')
+            return {'selection': {'active': 'a' * 64, 'previous': None, 'revision': 1}}
+
+        def fake_wait(*args, **kwargs):
+            wait_entered.set()
+            stage_entered.wait(2)
+            return {'gateway': {'state': 'ready', 'attempts': 1, 'http_status': 200, 'duration_ms': 1}}
+
+        with patch.object(self.backend, 'supports_local_rollout', return_value=True, create=True), \
+                patch.object(self.backend, 'capture', side_effect=lambda *args, **kwargs: {
+                    'controls': {}, 'environments': [], 'metadata': {}, 'env_sha256': 'a' * 64}), \
+                patch.object(self.backend, 'cancel_inference', return_value=False, create=True), \
+                patch.object(self.backend, 'plan_tui_kernel', return_value=kernel_plan, create=True), \
+                patch.object(self.backend, 'update_tui_kernel', side_effect=fake_stage, create=True), \
+                patch.object(self.backend, 'wait_controls', side_effect=fake_wait, create=True):
+            self.engine.submit('install', self.request())
+            state = self.join()
+        self.assertTrue(both_concurrent.is_set(), '内核入库未与控制服务探活并发重叠')
+        self.assertEqual(state['operation']['phase'], 'restored')
+        self.assertIn('restore', self.backend.calls)
+
+    def test_sse_events_replay_cursor_ring_buffer_and_subscriber_limit(self) -> None:
+        """真实 Unix socket /events 支持 Last-Event-ID 与 after 续传、200 条环缓冲截断及并发上限 429。"""
+        path = self.root / 'socket/updater.sock'
+        server = UpdateServer(str(path), UpdateHTTPHandler)
+        server.token, server.engine = 'b' * 64, self.engine
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        connections = []
+        try:
+            for index in range(205):
+                self.engine.emit_event('download', 'info', f'事件-{index}', progress_percent=index % 101)
+            # 环形缓冲上限为 200，after=202 只返回 id 203/204/205。
+            conn = UnixUpdateConnection(path, timeout=5)
+            conn.request('GET', '/events?after=202', headers={'Authorization': 'Bearer ' + server.token})
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            self.assertIn('text/event-stream', resp.getheader('Content-Type', ''))
+            self.assertEqual(resp.getheader('X-V3-Event-Stream-Id'), self.engine._event_stream_id)
+            received = []
+            while len(received) < 3:
+                line = resp.fp.readline(4096).decode('utf-8')
+                if line.startswith('data: '):
+                    received.append(json.loads(line[6:]))
+            resp.close()
+            conn.close()
+            self.assertEqual([item['id'] for item in received], [203, 204, 205])
+
+            # 模拟宿主重启后客户端携带更大旧游标（9999 > 当前序号 205）：应自动归零并重放当前缓冲。
+            conn_reset = UnixUpdateConnection(path, timeout=5)
+            conn_reset.request('GET', '/events', headers={'Authorization': 'Bearer ' + server.token, 'Last-Event-ID': '9999'})
+            resp_reset = conn_reset.getresponse()
+            self.assertEqual(resp_reset.status, 200)
+            first_after_reset = None
+            while first_after_reset is None:
+                line = resp_reset.fp.readline(4096).decode('utf-8')
+                if line.startswith('data: '):
+                    first_after_reset = json.loads(line[6:])
+            self.assertEqual(first_after_reset['id'], 6)
+            resp_reset.close()
+            conn_reset.close()
+
+            # Last-Event-ID 续传测试。
+            conn2 = UnixUpdateConnection(path, timeout=5)
+            conn2.request('GET', '/events', headers={'Authorization': 'Bearer ' + server.token, 'Last-Event-ID': '204'})
+            resp2 = conn2.getresponse()
+            self.assertEqual(resp2.status, 200)
+            replayed = None
+            while replayed is None:
+                line = resp2.fp.readline(4096).decode('utf-8')
+                if line.startswith('data: '):
+                    replayed = json.loads(line[6:])
+            self.assertEqual(replayed['id'], 205)
+            resp2.close()
+            conn2.close()
+            # 唤醒前两条短测连接使服务端立即归还并发名额。
+            self.engine.emit_event('test', 'info', 'flush')
+            deadline = system_updater.time.monotonic() + 2.0
+            while self.engine._sse_subscribers > 0 and system_updater.time.monotonic() < deadline:
+                system_updater.time.sleep(0.02)
+
+            # 超过 MAX_SSE_SUBSCRIBERS 返回 429。
+            for _ in range(system_updater.MAX_SSE_SUBSCRIBERS):
+                c = UnixUpdateConnection(path, timeout=5)
+                c.request('GET', '/events?after=206', headers={'Authorization': 'Bearer ' + server.token})
+                r = c.getresponse()
+                self.assertEqual(r.status, 200)
+                r.fp.readline(4096)
+                connections.append((r, c))
+            extra = UnixUpdateConnection(path, timeout=5)
+            extra.request('GET', '/events?after=206', headers={'Authorization': 'Bearer ' + server.token})
+            extra_resp = extra.getresponse()
+            self.assertEqual(extra_resp.status, 429)
+            extra_resp.close()
+            extra.close()
+        finally:
+            for r, c in connections:
+                r.close()
+                c.close()
+            # 唤醒处于等待中的 SSE 订阅线程立即感知对端关闭并归还名额。
+            self.engine.emit_event('test', 'info', 'close')
             server.shutdown()
             server.server_close()
             worker.join(2)

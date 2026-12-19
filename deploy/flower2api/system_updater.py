@@ -11,18 +11,21 @@ import logging
 import os
 import re
 import secrets
+import select
+import socket
 import socketserver
 import struct
 import sys
 import threading
 import time
 import uuid
+from collections import deque
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from source_layout import source_path
 from socket import SOL_SOCKET, SO_PEERCRED
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(source_path(REPO, 'orchestrator')))
@@ -46,7 +49,42 @@ FAST_CUTOVER_SETTLE_SECONDS = 30
 ACCOUNT_ROLLOUT_RETRY_SECONDS = 15
 IMAGE_IDLE_RECHECK_SECONDS = 300
 IMAGE_PAGE_CONTINUE_SECONDS = 15
+EVENT_LIMIT = 200
+MAX_SSE_SUBSCRIBERS = 8
+SSE_KEEPALIVE_SECONDS = 15.0
+PREFETCH_JOIN_TIMEOUT_SECONDS = 25
 _LOG = logging.getLogger(__name__)
+
+_PHASE_EVENTS = {
+    'preparing': ('info', '开始下载并校验目标镜像'),
+    'prepared': ('success', '目标镜像已就绪，可随时重启切换'),
+    'draining': ('info', '暂停新接单并等待在途工作收口'),
+    'snapshotting': ('info', '正在保存平台与网关双库快照'),
+    'migrating': ('info', '正在执行数据库迁移'),
+    'switching': ('info', '正在切换平台与网关服务'),
+    'verifying': ('info', '正在验证新版本控制服务健康'),
+    'committing': ('info', '新版本验证通过，正在提交安装结果'),
+    'cleaning': ('info', '正在后台回收旧镜像与历史快照'),
+    'succeeded': ('success', '系统更新完成，平台已恢复接单'),
+    'succeeded_cleanup_pending': ('warning', '新版本已生效，旧制品回收待重试'),
+    'restoring_data': ('warning', '正在恢复双库快照'),
+    'restoring': ('warning', '切换未通过验证，正在恢复原版本'),
+    'restored': ('warning', '已恢复至原版本并重新开放接单'),
+    'failed': ('error', '本次系统更新未完成'),
+    'cancelled': ('info', '本次系统更新已取消'),
+    'reconcile': ('error', '维护状态需要对账，请核对更新详情'),
+}
+
+
+def _format_transfer_size(value: int) -> str:
+    """将字节数格式化为可读的二进制容量。@param value 字节数。@return 可读容量文本。"""
+    units = ('B', 'KiB', 'MiB', 'GiB')
+    amount = float(value)
+    index = 0
+    while amount >= 1024 and index < len(units) - 1:
+        amount /= 1024
+        index += 1
+    return f'{amount:.1f} {units[index]}' if index else f'{int(amount)} B'
 
 
 class UpdateConflict(ValueError):
@@ -96,11 +134,19 @@ class SystemUpdater:
         self.image_cleanup_cursor = ''
         self.image_retry_after: dict[str, float] = {}
         self.worker = None
+        self.prefetch_worker = None
+        self.cleanup_worker = None
         self.rollout_worker = None
         self.rollout_retry = None
         self.activating_tui_kernel = False
         self.checking = False
         self._verified = {}
+        self._event_lock = threading.Lock()
+        self._event_cond = threading.Condition(self._event_lock)
+        self._events: deque[dict] = deque(maxlen=EVENT_LIMIT)
+        self._event_seq = 0
+        self._event_stream_id = str(uuid.uuid4())
+        self._sse_subscribers = 0
         self.state = strict_json(safe_read(self.root / 'state.json', STATE_LIMIT, private=True), STATE_LIMIT)
         if (self.state.get('schema_version') != 1 or self.state.get('deployment') != policy['deployment']
                 or not isinstance(self.state.get('revision'), str) or not isinstance(self.state.get('history'), list)):
@@ -118,22 +164,113 @@ class SystemUpdater:
             if installation['selection']['control'] != signed['control']:
                 raise ValueError('控制服务来源与安装发行不符')
 
+    def emit_event(self, step: str, level: str, message: str, *, operation_id: str | None = None,
+                   progress_percent: int | None = None) -> dict:
+        """向内存环形缓冲写入一条脱敏实时进度事件并唤醒 SSE 订阅方。
+
+        :param step: 简短阶段标识（如 prepare / download / node / switch）。
+        :param level: 级别（info / success / warning / error）。
+        :param message: 脱敏中文说明。
+        :param operation_id: 可选关联操作 UUID。
+        :param progress_percent: 可选 0~100 进度百分比。
+        :return: 已分配序号的事件字典。
+        """
+        with self._event_cond:
+            self._event_seq += 1
+            entry: dict = {'id': self._event_seq, 'ts': utc_now(), 'operation_id': operation_id,
+                'step': str(step)[:32], 'level': level if level in ('info', 'success', 'warning', 'error') else 'info',
+                'message': str(message)[:240]}
+            if isinstance(progress_percent, int) and 0 <= progress_percent <= 100:
+                entry['progress_percent'] = progress_percent
+            self._events.append(entry)
+            self._event_cond.notify_all()
+            return entry
+
+    def acquire_sse_slot(self) -> bool:
+        """为 SSE 订阅申请有界并发名额，防止连接泛滥耗尽线程与 FD。@return 是否申请成功。"""
+        with self._event_lock:
+            if self._sse_subscribers >= MAX_SSE_SUBSCRIBERS:
+                return False
+            self._sse_subscribers += 1
+            return True
+
+    def release_sse_slot(self) -> None:
+        """归还 SSE 订阅并发名额。@return None。"""
+        with self._event_lock:
+            self._sse_subscribers = max(0, self._sse_subscribers - 1)
+
+    def normalize_event_cursor(self, after_id: int) -> int:
+        """若客户端携带旧进程遗留的更大游标（宿主重启导致序号归零），自动重置为 0 重放当前缓冲。
+
+        :param after_id: 客户端上报的游标序号。
+        :return: 归一化后的有效游标序号。
+        """
+        with self._event_lock:
+            return 0 if after_id > self._event_seq else after_id
+
+    def wait_events(self, after_id: int, timeout: float = SSE_KEEPALIVE_SECONDS) -> list[dict]:
+        """读取大于 after_id 的缓冲事件；为空时等待新事件或心跳超时。
+
+        :param after_id: 已消费的最后事件序号。
+        :param timeout: 最长等待秒数。
+        :return: 新事件列表（超时无新事件返回空列表）。
+        """
+        with self._event_cond:
+            items = [item for item in self._events if item['id'] > after_id]
+            if items:
+                return items
+            self._event_cond.wait(timeout=timeout)
+            return [item for item in self._events if item['id'] > after_id]
+
     def _persist(self) -> None:
         atomic_json(self.root / 'state.json', self.state)
 
     def _record(self, operation: dict) -> None:
+        appended_phase = None
         with self.lock:
             path = self.root / 'operations' / operation['operation_id'] / 'operation.json'
-            # 控制线程单独读取并保存取消意图，执行线程的旧快照必须保留该单向标记。
-            if path.exists() and self._operation(operation['operation_id']).get('cancel_requested') is True:
-                operation['cancel_requested'] = True
+            # 控制线程和抢占流程单独写入单向撤销标记，执行或后台线程的旧快照绝不能把它们覆盖回 False。
+            if path.exists():
+                stored = self._operation(operation['operation_id'])
+                if stored.get('cancel_requested') is True:
+                    operation['cancel_requested'] = True
+                if stored.get('node_prefetch_cancelled') is True:
+                    operation['node_prefetch_cancelled'] = True
             # 所有阶段写入（含宿主恢复回调直接改 phase）都经过这里；排空等待会反复写同一阶段，只在变化时追加步骤。
             steps = operation.setdefault('steps', [])
             if not steps or steps[-1]['phase'] != operation['phase']:
                 steps.append({'phase': operation['phase'], 'at': utc_now()})
                 del steps[:-STEP_LIMIT]
+                appended_phase = operation['phase']
             atomic_json(path, operation)
             self._persist()
+        if appended_phase is not None:
+            level, text = _PHASE_EVENTS.get(appended_phase, ('info', f'进入阶段：{appended_phase}'))
+            if appended_phase == 'draining' and operation.get('fast_transition'):
+                text = '暂停新接单并关闭进行中的推理连接'
+            elif appended_phase in ('failed', 'restored', 'reconcile') and operation.get('error'):
+                text = f"{text}：{operation['error']}"
+            self.emit_event(appended_phase, level, text, operation_id=operation['operation_id'])
+
+    def _merge_operation_fields(self, identifier: str, fields: dict) -> dict | None:
+        """在状态锁内重读最新操作文件并仅合并指定字段，避免后台线程覆盖并发写回。
+
+        :param identifier: 目标操作 UUID。
+        :param fields: 仅需更新的字段映射。
+        :return: 合并并落盘后的最新操作字典；文件不存在时返回 None。
+        """
+        with self.lock:
+            path = self.root / 'operations' / identifier / 'operation.json'
+            if not path.exists():
+                return None
+            latest = self._operation(identifier)
+            for key, value in fields.items():
+                if key in ('cancel_requested', 'node_prefetch_cancelled') and latest.get(key) is True:
+                    continue
+                latest[key] = copy.deepcopy(value)
+            latest['updated_at'] = utc_now()
+            atomic_json(path, latest)
+            return latest
 
     def _operation(self, identifier: str) -> dict:
         if not isinstance(identifier, str) or str(uuid.UUID(identifier)) != identifier:
@@ -239,6 +376,12 @@ class SystemUpdater:
         """
         with self.lock:
             operation = self._operation(self.state['last_operation']) if self.state.get('last_operation') else None
+            if (operation and self.state.get('active_operation') == operation['operation_id']
+                    and operation['phase'] == 'committing' and operation.get('release_started') is True
+                    and (self.worker is None or not self.worker.is_alive())):
+                # 终态与对账连续写盘失败后工作线程已退出，直接投影为对账态以便控制台触发恢复入口。
+                operation = {**operation, 'phase': 'reconcile',
+                    'error': operation.get('error') or '新版本已开放接单，终态记录保存失败需要对账'}
             current = self.state['current']
             history = [{'release': item['release']['release'],
                 'manifest_sha256': hashlib.sha256(safe_read(self.root / 'releases' / item['release']['release'] / 'system-release.json')).hexdigest(),
@@ -385,6 +528,15 @@ class SystemUpdater:
                     if current and current['operation_id'] == operation['operation_id']:
                         current['account_rollout'][item['environment_id']].update(state=state, error=error, wait_reason=wait_reason)
                         self._record(current)
+                account_name = item.get('name') or item['environment_id'][:8]
+                rollout_messages = {
+                    'updated': ('success', f'账号 {account_name} 已更新至新镜像'),
+                    'stopped': ('info', f'账号 {account_name} 保持原停机状态'),
+                    'waiting': ('info', f'账号 {account_name} 正忙，稍后自动续办'),
+                    'needs_check': ('warning', f'账号 {account_name} 更新结果待核对'),
+                }
+                level, text = rollout_messages.get(state, ('info', f'账号 {account_name} 状态：{state}'))
+                self.emit_event('rollout', level, text, operation_id=operation['operation_id'])
         finally:
             with self.lock:
                 self.activating_tui_kernel = False
@@ -393,9 +545,10 @@ class SystemUpdater:
                     self._start_rollout()
 
     def _activate_rolled_out_kernel(self, operation: dict) -> None:
-        kernel = operation['tui_kernel']
+        kernel = copy.deepcopy(operation['tui_kernel'])
         accounts = operation['account_rollout']
         retry = next((item for item in accounts.values() if item['state'] == 'stopped'), None)
+        failed_env_id: str | None = None
         try:
             remaining = self.backend.tui_kernel_rollout_blockers(kernel)
             if remaining:
@@ -406,8 +559,16 @@ class SystemUpdater:
         except Exception as error:
             # 沿用账号重试入口。已完成的重建按原代次核验回执后可继续激活。
             kernel['error'] = str(error) if isinstance(error, (ValueError, TimeoutError)) else 'V2 内核激活待核对'
-            (retry or next(iter(accounts.values()))).update(state='needs_check', error=kernel['error'])
-        self._record(operation)
+            target = retry or next(iter(accounts.values()))
+            failed_env_id = target['environment_id']
+        # 锁内重读最新 operation.json 仅合并 tui_kernel 与受影响账号项，绝不覆盖并发完成的异步 cleanup 回执。
+        with self.lock:
+            latest = self._operation(operation['operation_id'])
+            latest['tui_kernel'] = kernel
+            if failed_env_id is not None and failed_env_id in (latest.get('account_rollout') or {}):
+                latest['account_rollout'][failed_env_id].update(state='needs_check', error=kernel['error'])
+            latest['updated_at'] = utc_now()
+            self._record(latest)
 
     def retry_account(self, identifier: str, body: dict) -> dict:
         """重试已生效版本下的单个环境。@param identifier 原更新操作。@param body 当前修订和环境 ID。@return 后台状态。"""
@@ -577,12 +738,118 @@ class SystemUpdater:
                     operation['prepared_configuration'] = prepared['candidate_configuration']
             folder = path.parent
             folder.mkdir(mode=0o700)
+            # 新操作替换 last_operation 前，立即对后台预取持久化单向撤销标记，确保崩溃恢复或迟到容器都能及时收口。
+            previous_prefetch = self.state.get('active_prefetch_operation')
+            if previous_prefetch:
+                self._merge_operation_fields(previous_prefetch, {'node_prefetch_cancelled': True})
             self.state.update(revision=revision, active_operation=body['operation_id'], last_operation=body['operation_id'])
             self._record(operation)
             self.worker = threading.Thread(target=self._execute, args=(operation, previous_operation),
                 daemon=True, name='v3-system-install')
             self.worker.start()
             return self._public_operation(operation)
+
+    def _is_prefetch_cancelled(self, identifier: str) -> bool:
+        with self.lock:
+            if self.state.get('active_prefetch_operation') != identifier:
+                return True
+            try:
+                stored = self._operation(identifier)
+            except (OSError, ValueError):
+                return True
+            return stored.get('node_prefetch_cancelled') is True or stored.get('cancel_requested') is True
+
+    def _stop_active_prefetch(self) -> None:
+        """在锁外安全收口后台节点预取线程与容器，仅在确认清理成功后释放持久归属。
+
+        :return: None。
+        """
+        with self.lock:
+            identifier = self.state.get('active_prefetch_operation')
+            worker = self.prefetch_worker
+            if identifier:
+                self._merge_operation_fields(identifier, {'node_prefetch_cancelled': True})
+        if not identifier and (worker is None or not worker.is_alive()):
+            return
+        # 运行期先由预取线程自行观察撤销标记并单口删容器，抢占方只等待退出；退出后（或重启无线程时）再做最终复查。
+        if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+            worker.join(timeout=PREFETCH_JOIN_TIMEOUT_SECONDS)
+            if worker.is_alive():
+                raise ValueError('后台远程节点预取尚未收口，请稍后重试')
+        cancel_fn = getattr(self.backend, 'cancel_node_prefetch', None)
+        if identifier and cancel_fn is not None:
+            try:
+                snapshot = self._operation(identifier)
+                cancel_fn(snapshot, lambda: self._merge_operation_fields(identifier, {'node_prefetch_cancelled': True}))
+            except FileNotFoundError:
+                pass
+        # 仅在确认遗留预取容器清理成功后，再将残留的 cluster_nodes.phase='prefetching' 合并为 cancelled 并释放归属。
+        if identifier:
+            try:
+                latest = self._operation(identifier)
+                nodes_state = latest.get('cluster_nodes')
+                if isinstance(nodes_state, dict) and nodes_state.get('phase') == 'prefetching':
+                    self._merge_operation_fields(identifier, {
+                        'cluster_nodes': {'phase': 'cancelled', 'nodes': nodes_state.get('nodes', [])},
+                    })
+            except (OSError, ValueError):
+                pass
+        with self._retention_change():
+            if self.state.get('active_prefetch_operation') == identifier:
+                self.state['active_prefetch_operation'] = None
+                self._persist()
+
+    def _start_background_prefetch(self, identifier: str, selected: dict) -> None:
+        """中央镜像已准备完毕后，在受管后台线程异步预取远程节点，不阻塞中央进入待重启。"""
+        prefetch_nodes = getattr(self.backend, 'prefetch_nodes', None)
+        if prefetch_nodes is None:
+            return
+
+        def run() -> None:
+            try:
+                if self._is_prefetch_cancelled(identifier):
+                    return
+                op_copy = self._operation(identifier)
+
+                def save_progress() -> None:
+                    fields = {key: op_copy[key] for key in (
+                        'cluster_nodes', 'node_prefetch_image', 'node_prefetch_records', 'node_prefetch_cancelled')
+                        if key in op_copy}
+                    if fields:
+                        self._merge_operation_fields(identifier, fields)
+
+                def emit_progress(step: str, level: str, message: str) -> None:
+                    self.emit_event(step, level, message, operation_id=identifier)
+
+                try:
+                    prefetch_nodes(op_copy, selected, save_progress,
+                        lambda: self._is_prefetch_cancelled(identifier), emit=emit_progress)
+                except TypeError as error:
+                    if 'emit' not in str(error):
+                        raise
+                    prefetch_nodes(op_copy, selected, save_progress, lambda: self._is_prefetch_cancelled(identifier))
+            except Exception as error:
+                _LOG.warning('后台节点预取未完成 operation=%s error_type=%s', identifier, type(error).__name__)
+                try:
+                    current = self._operation(identifier)
+                    existing_nodes = (current.get('cluster_nodes') or {}).get('nodes', [])
+                    if current.get('node_prefetch_cancelled') is not True:
+                        self._merge_operation_fields(identifier, {
+                            'cluster_nodes': {'phase': 'failed', 'nodes': existing_nodes}})
+                except (OSError, ValueError):
+                    pass
+                self.emit_event('node', 'warning', '远程节点后台预取未完成，切换后将独立同步', operation_id=identifier)
+            finally:
+                with self._retention_change():
+                    if self.state.get('active_prefetch_operation') == identifier:
+                        self.state['active_prefetch_operation'] = None
+                        self._persist()
+                    if self.prefetch_worker is threading.current_thread():
+                        self.prefetch_worker = None
+
+        with self.lock:
+            self.prefetch_worker = threading.Thread(target=run, daemon=True, name='v3-node-prefetch')
+            self.prefetch_worker.start()
 
     def _phase(self, operation: dict, phase: str, **fields) -> None:
         with self.lock:
@@ -603,16 +870,21 @@ class SystemUpdater:
 
     def _execute(self, operation: dict, previous_operation: str | None = None) -> None:
         descriptor = None
+        start_prefetch = False
+        admission_released = False
         try:
+            self._stop_active_prefetch()
             selected = operation['selected']
             folder = self.root / 'releases' / operation['target_release']
-            self.cleanup_idle_images(operation['operation_id'], preferred=previous_operation)
+            self.cleanup_idle_images(operation['operation_id'], preferred=previous_operation, include_pending=False)
             prepared_images = None
             if operation['request'].get('prepared_operation_id'):
                 self.backend.verify_prepared(operation['target'], selected['selection'], folder,
                     prepared_images=operation.get('prepared_images'))
             else:
                 reported = {}
+                emitted_progress = {}
+                component_labels = {'control': '平台与网关镜像', 'account': '账号运行镜像', 'bundle': '离线镜像包'}
 
                 def report(value):
                     now = time.monotonic()
@@ -622,6 +894,33 @@ class SystemUpdater:
                         return
                     self._phase(operation, 'preparing', download_progress=value)
                     reported[unit] = (now, value['state'])
+                    label = component_labels.get(value['component'], value['component'])
+                    downloaded = value.get('downloaded_bytes')
+                    total = value.get('total_bytes')
+                    speed = value.get('bytes_per_second')
+                    percent = (int(downloaded * 100 // total)
+                        if isinstance(downloaded, int) and isinstance(total, int) and total > 0 and 0 <= downloaded <= total
+                        else None)
+                    bucket = (percent // 10) * 10 if percent is not None else None
+                    prev_state, prev_bucket = emitted_progress.get(unit, (None, None))
+                    if value['state'] != prev_state or (value['state'] == 'downloading' and bucket is not None and bucket != prev_bucket):
+                        emitted_progress[unit] = (value['state'], bucket)
+                        if value['state'] == 'cached':
+                            self.emit_event('download', 'info', f'{label}命中本地缓存', operation_id=operation['operation_id'])
+                        elif value['state'] == 'loading':
+                            self.emit_event('download', 'info', f'{label}正在解包', operation_id=operation['operation_id'], progress_percent=percent)
+                        elif value['state'] == 'verifying':
+                            self.emit_event('download', 'info', f'{label}传输完成，正在校验', operation_id=operation['operation_id'])
+                        elif value['state'] == 'downloading':
+                            if isinstance(downloaded, int) and isinstance(total, int) and total > 0:
+                                text = f'正在下载{label}：{_format_transfer_size(downloaded)} / {_format_transfer_size(total)} ({percent}%)'
+                            elif isinstance(downloaded, int) and downloaded > 0:
+                                text = f'正在下载{label}：已传输 {_format_transfer_size(downloaded)}'
+                            else:
+                                text = f'开始拉取{label}'
+                            if isinstance(speed, int) and speed > 0:
+                                text += f' · {_format_transfer_size(speed)}/s'
+                            self.emit_event('download', 'info', text, operation_id=operation['operation_id'], progress_percent=percent)
 
                 def record_image(role, entry, source, existed, image_id):
                     with self.lock:
@@ -635,12 +934,6 @@ class SystemUpdater:
             if self._cancelled(operation):
                 self._finish(operation, 'cancelled')
                 return
-            prefetch_nodes = getattr(self.backend, 'prefetch_nodes', None)
-            if prefetch_nodes is not None:
-                prefetch_nodes(operation, selected, lambda: self._record(operation), lambda: self._cancelled(operation))
-                if self._cancelled(operation):
-                    self._finish(operation, 'cancelled')
-                    return
             capability = getattr(self.backend, 'fast_transition', None)
             fast = bool(capability and capability(operation['original'], selected))
             supports_rollout = getattr(self.backend, 'supports_local_rollout', None)
@@ -654,14 +947,37 @@ class SystemUpdater:
                 operation['fast_transition'] = fast and rolling
                 if prepared_images is not None:
                     operation['prepared_images'] = prepared_images
-                self._finish(operation, 'prepared')
+                prefetch_nodes = getattr(self.backend, 'prefetch_nodes', None)
+                with self._retention_change():
+                    if prefetch_nodes is not None:
+                        self.state['active_prefetch_operation'] = operation['operation_id']
+                        start_prefetch = True
+                    self.state['active_operation'] = None
+                    operation['completion_revision'] = self.state['revision']
+                    self._phase(operation, 'prepared')
                 return
             inherited_kernel = self._pending_tui_kernel(selected)
-            descriptor = self._acquire_update_storage()
             operation['fast_transition'] = fast
             operation['rolling_accounts'] = rolling
             # 只切换中央服务可以保留旧账号，主动关闭推理仍由原能力单独决定。
             central_only = fast or rolling
+            # 非快速切换（兼容安装/全量回退）在停服前仍同步完成远程节点材料预取，避免慢节点把拉取拖入停服窗口。
+            prefetch_nodes = getattr(self.backend, 'prefetch_nodes', None)
+            if not central_only and prefetch_nodes is not None:
+                def emit_sync_node(step: str, level: str, message: str) -> None:
+                    self.emit_event(step, level, message, operation_id=operation['operation_id'])
+
+                try:
+                    prefetch_nodes(operation, selected, lambda: self._record(operation),
+                        lambda: self._cancelled(operation), emit=emit_sync_node)
+                except TypeError as error:
+                    if 'emit' not in str(error):
+                        raise
+                    prefetch_nodes(operation, selected, lambda: self._record(operation), lambda: self._cancelled(operation))
+                if self._cancelled(operation):
+                    self._finish(operation, 'cancelled')
+                    return
+            descriptor = self._acquire_update_storage()
             capture_args = (operation['original'], True) if central_only else (operation['original'],)
             capture_options = {'control_only': True} if rolling else {}
             operation['before'] = self.backend.capture(*capture_args, **capture_options)
@@ -676,6 +992,7 @@ class SystemUpdater:
             quick_drain = (fast or rolling) and not self._cancelled(operation) and self.backend.cancel_inference(operation) is not False
             timeout = FAST_CUTOVER_SETTLE_SECONDS if quick_drain else operation['request']['drain_timeout_seconds']
             deadline = time.monotonic() + timeout
+            drain_attempts = 0
             while True:
                 if self._cancelled(operation):
                     self.backend.abandon(operation)
@@ -691,7 +1008,8 @@ class SystemUpdater:
                 self._phase(operation, 'draining', blockers=evidence['blockers'])
                 if time.monotonic() >= deadline:
                     raise TimeoutError('切换收尾超过时限' if quick_drain else '在途工作排空超时')
-                time.sleep(0.5)
+                drain_attempts += 1
+                time.sleep(0.15 if drain_attempts <= 12 else 0.5)
             # 以在途自然结束后的身份和环境为切换基线，接纳原工作合法完成的变化。
             settled = self.backend.capture(*capture_args, **capture_options)
             if settled.get('stopped_gate_nodes', []) != operation['before'].get('stopped_gate_nodes', []):
@@ -729,20 +1047,40 @@ class SystemUpdater:
             self.backend.switch(operation, selected)
             self._phase(operation, 'verifying')
             kernel = self.backend.plan_tui_kernel(operation) or inherited_kernel
+            stage_thread = None
+            stage_result: dict = {}
             if kernel:
                 operation['tui_kernel'] = kernel
                 self._record(operation)
                 if operation['rolling_accounts']:
                     if not kernel.get('inherited'):
-                        kernel['staged'] = self.backend.update_tui_kernel(kernel, 'stage')['selection']
-                        self._record(operation)
+                        # 滚动模式下将内核入库与新控制服务冷启动探测重叠，减少 1~2s 停服时间；失败前必定汇合再回滚。
+                        def run_kernel_stage() -> None:
+                            try:
+                                stage_result['selection'] = self.backend.update_tui_kernel(kernel, 'stage')['selection']
+                            except BaseException as error:
+                                stage_result['error'] = error
+
+                        stage_thread = threading.Thread(target=run_kernel_stage, daemon=True, name='v3-tui-kernel-stage')
+                        stage_thread.start()
                 else:
                     kernel['applied'] = self.backend.update_tui_kernel(kernel, 'apply')['selection']
                     self._record(operation)
             control_deadline = time.monotonic() + CONTROL_HEALTH_TIMEOUT_SECONDS
-            checks = self.backend.wait_controls(control_deadline, central_only, control_only=rolling)
+            try:
+                checks = self.backend.wait_controls(control_deadline, central_only, control_only=rolling)
+            finally:
+                if stage_thread is not None:
+                    stage_thread.join(timeout=125)
             if isinstance(checks, dict):
                 operation.setdefault('control_health', {})['candidate'] = checks
+                self._record(operation)
+            if stage_thread is not None:
+                if stage_thread.is_alive():
+                    raise TimeoutError('中央 V2 内核入库超时，请核对更新状态')
+                if 'error' in stage_result:
+                    raise stage_result['error']
+                kernel['staged'] = stage_result['selection']
                 self._record(operation)
             resume_nodes = getattr(self.backend, 'resume_nodes', None)
             if not central_only and resume_nodes is not None and nodes:
@@ -774,8 +1112,26 @@ class SystemUpdater:
             operation['release_started'] = True
             self._record(operation)
             self.backend.release(operation)
-            self._phase(operation, 'cleaning', admission_reopened_at=utc_now())
-            self._clean(operation)
+            admission_released = True
+            reopened = utc_now()
+            # 恢复接单后立即宣告 succeeded，避免完整快照校验与旧镜像回收拖慢用户体感；持久登记待回收 ID 交由后台异步完成。
+            # 写盘异常时保持 active_operation 与原阶段，绝不落入 restore() 回滚已对外开放接单的新版本。
+            with self._retention_change():
+                previous_active = self.state.get('active_operation')
+                previous_pending = self.state.get('pending_cleanup_operation')
+                snapshot_op = copy.deepcopy(operation)
+                snapshot_op.update(phase='succeeded', admission_reopened_at=reopened,
+                    error=None, completion_revision=self.state['revision'], updated_at=reopened)
+                self.state['pending_cleanup_operation'] = operation['operation_id']
+                self.state['active_operation'] = None
+                try:
+                    self._record(snapshot_op)
+                except Exception:
+                    self.state['active_operation'] = previous_active
+                    self.state['pending_cleanup_operation'] = previous_pending
+                    raise
+                operation.clear()
+                operation.update(snapshot_op)
         except Exception as error:
             phase = operation['phase']
             if isinstance(error, ControlHealthTimeout):
@@ -784,7 +1140,13 @@ class SystemUpdater:
             if isinstance(error, ControlHealthTimeout):
                 reason = '候选' + reason
             reason = reason[:300]
-            if phase == 'preparing':
+            if admission_released:
+                # 门禁已开放，绝不能执行版本回滚；保留 active_operation 供对账或恢复续办已提交的新版本。
+                try:
+                    self._phase(operation, 'reconcile', error='新版本已开放接单，终态记录保存失败需要对账')
+                except Exception:
+                    operation['phase'] = 'reconcile'
+            elif phase == 'preparing':
                 self._finish(operation, 'failed', error=reason)
             elif phase == 'draining':
                 try:
@@ -812,8 +1174,12 @@ class SystemUpdater:
         finally:
             if descriptor is not None:
                 os.close(descriptor)
+            if start_prefetch:
+                self._start_background_prefetch(operation['operation_id'], selected)
             if operation['phase'] in ('cancelled', 'failed', 'restored', 'prepared'):
-                self.cleanup_idle_images(preferred=operation['operation_id'])
+                self.cleanup_idle_images(preferred=operation['operation_id'], include_pending=False)
+            elif operation['phase'] == 'succeeded':
+                self._start_post_install_cleanup()
             self._start_rollout()
 
     def _acquire_update_storage(self) -> int:
@@ -842,6 +1208,14 @@ class SystemUpdater:
             if self._prepared_candidate(prepared) is not None:
                 ignored.add(last)
                 installations.append((prepared['selected'], prepared.get('prepared_images') or {}))
+            prefetch_id = self.state.get('active_prefetch_operation')
+            if prefetch_id and prefetch_id not in ignored:
+                ignored.add(prefetch_id)
+                try:
+                    prefetch_op = self._operation(prefetch_id)
+                    installations.append((prefetch_op['selected'], prefetch_op.get('prepared_images') or {}))
+                except (OSError, ValueError, KeyError):
+                    pass
             rollout = self._current_rollout()
             if rollout is not None:
                 installations += [(rollout['original'], {}), (rollout['selected'], {})]
@@ -987,9 +1361,30 @@ class SystemUpdater:
             if updated != recorded:
                 atomic_json(self.root / 'operations' / identifier / 'image-cleanup.json', updated)
 
-    def cleanup_idle_images(self, operation_id: str | None = None, *, preferred: str | None = None) -> None:
-        """在空闲门禁内顺带收口废弃候选，失败由周期重试。
-        @param operation_id 自身处于准备前的原操作。@param preferred 优先核对刚失效的原操作。@return 无。
+    def _start_post_install_cleanup(self) -> None:
+        """恢复接单后在后台线程异步执行完整旧镜像与快照轮换，不阻塞用户看到成功终态。"""
+        with self.lock:
+            if not self.state.get('pending_cleanup_operation'):
+                return
+            if self.cleanup_worker and self.cleanup_worker.is_alive():
+                return
+
+            def run() -> None:
+                try:
+                    self.cleanup_idle_images(include_pending=True)
+                finally:
+                    with self.lock:
+                        if self.cleanup_worker is threading.current_thread():
+                            self.cleanup_worker = None
+
+            self.cleanup_worker = threading.Thread(target=run, daemon=True, name='v3-post-install-cleanup')
+            self.cleanup_worker.start()
+
+    def cleanup_idle_images(self, operation_id: str | None = None, *, preferred: str | None = None,
+                            include_pending: bool = True) -> None:
+        """在空闲门禁内收口废弃候选及待完成的历史镜像/快照轮换，无回收需求时零存储锁。
+        @param operation_id 自身处于准备前的原操作。@param preferred 优先核对刚失效的原操作。
+        @param include_pending 是否一并处理安装成功后的待执行完整轮换。@return 无。
         """
         if not self.idle_image_cleanup.acquire(blocking=False):
             return
@@ -999,18 +1394,34 @@ class SystemUpdater:
                 active = self.state.get('active_operation')
                 if active and (active != operation_id or self._operation(active)['phase'] != 'preparing'):
                     return
+                pending_id = self.state.get('pending_cleanup_operation') if include_pending and operation_id is None and not active else None
             cursor = self.image_cleanup_cursor
-            candidates = self._retired_host_images(preferred, respect_cooldown=operation_id is None and preferred is None)
-            if not candidates:
+            candidates = self._retired_host_images(preferred,
+                respect_cooldown=operation_id is None and preferred is None and pending_id is None)
+            if not candidates and not pending_id:
                 return
             try:
                 descriptor = acquire_storage_lock(Path(self.policy['data_root']))
             except (OSError, ValueError):
                 self.image_cleanup_cursor = cursor
                 raise
-            result = self._cleanup_images(candidates, prune_history=False)
-            if result.get('removed'):
-                _LOG.info('已回收废弃更新镜像 references=%s', result['removed'])
+            if pending_id:
+                result = self._cleanup_images(candidates, prune_history=True)
+                if self.policy['schema_version'] == 2:
+                    result['database_snapshots'] = self.backend.cleanup_database_snapshots({pending_id})
+                # 在锁内重读最新 operation.json 仅合并 cleanup 字段，绝不覆盖并发进行的账号滚动或内核激活状态。
+                self._merge_operation_fields(pending_id, {'cleanup': result})
+                with self._retention_change():
+                    if self.state.get('pending_cleanup_operation') == pending_id:
+                        self.state['pending_cleanup_operation'] = None
+                        self._persist()
+                self.emit_event('cleaning', 'info', '后台旧镜像与历史快照回收完成', operation_id=pending_id)
+                if result.get('removed'):
+                    _LOG.info('已异步回收旧更新镜像 references=%s', result['removed'])
+            else:
+                result = self._cleanup_images(candidates, prune_history=False)
+                if result.get('removed'):
+                    _LOG.info('已回收废弃更新镜像 references=%s', result['removed'])
         except Exception as error:
             _LOG.debug('宿主候选镜像延期回收 error_type=%s', type(error).__name__)
         finally:
@@ -1115,8 +1526,14 @@ class SystemUpdater:
                     raise UpdateConflict('原更新动作仍在收口')
                 if self.state.get('active_operation') not in (None, identifier):
                     raise UpdateConflict('其他操作仍持有部署恢复权')
-                if operation['phase'] not in ('reconcile', 'succeeded_cleanup_pending'):
+                stalled_commit = (operation['phase'] == 'committing'
+                    and self.state.get('active_operation') == identifier
+                    and operation.get('release_started') is True)
+                if operation['phase'] not in ('reconcile', 'succeeded_cleanup_pending') and not stalled_commit:
                     raise UpdateConflict('本操作无需恢复')
+                previous_prefetch = self.state.get('active_prefetch_operation')
+                if previous_prefetch:
+                    self._merge_operation_fields(previous_prefetch, {'node_prefetch_cancelled': True})
                 self.state.update(active_operation=identifier, last_operation=identifier, revision=str(uuid.uuid4()))
                 self._record(operation)
                 self.worker = threading.Thread(target=self._recover, args=(operation,), daemon=True, name='v3-system-recover')
@@ -1126,12 +1543,18 @@ class SystemUpdater:
     def _recover(self, operation: dict) -> None:
         descriptor = None
         try:
+            self._stop_active_prefetch()
             descriptor = self._acquire_update_storage()
             if operation.get('node_prefetch_image'):
                 self.backend.cancel_node_prefetch(operation, lambda: self._record(operation))
             if operation['phase'] in ('cleaning', 'succeeded_cleanup_pending'):
                 self._phase(operation, 'cleaning', admission_reopened_at=operation.get('admission_reopened_at') or utc_now())
                 self._clean(operation)
+                if operation['phase'] == 'succeeded':
+                    with self._retention_change():
+                        if self.state.get('pending_cleanup_operation') == operation['operation_id']:
+                            self.state['pending_cleanup_operation'] = None
+                            self._persist()
                 return
             self.load_release(operation['original']['release']['release'])
             self.load_release(operation['target_release'], operation['request']['target_manifest_sha256'])
@@ -1143,8 +1566,7 @@ class SystemUpdater:
                 operation['release_started'] = True
                 self._record(operation)
             committing = operation['phase'] == 'committing'
-            releasing = (operation['phase'] == 'reconcile' and operation.get('release_started')
-                and (operation.get('rolling_accounts') or operation.get('stopped_gate_intents')))
+            releasing = operation['phase'] == 'reconcile' and operation.get('release_started') is True
             if (committing or releasing) and self.state['current']['release']['release'] == operation['target_release']:
                 if self.backend.committed(operation):
                     self._phase(operation, 'cleaning', admission_reopened_at=operation.get('admission_reopened_at') or utc_now())
@@ -1171,27 +1593,37 @@ class SystemUpdater:
             if descriptor is not None:
                 os.close(descriptor)
             if operation['phase'] in ('cancelled', 'failed', 'restored'):
-                self.cleanup_idle_images(preferred=operation['operation_id'])
+                self.cleanup_idle_images(preferred=operation['operation_id'], include_pending=False)
             self._start_rollout()
 
     def resume(self) -> None:
-        """重启后依持久阶段续接恢复，未知结果保留门禁。
+        """重启后依持久阶段续接恢复，同时收口重启前遗留的后台预取和待完成清理。
 
         :return: None。
         """
+        # 宿主重启前若存在后台远程节点预取，先收口孤儿容器并清空持久归属；清理失败则保留归属待后续复查。
+        try:
+            self._stop_active_prefetch()
+        except Exception as error:
+            _LOG.warning('启动清理遗留节点预取容器失败，已保留归属待复查 error_type=%s', type(error).__name__)
+        start_cleanup = False
         with self._retention_change():
             identifier = self.state.get('active_operation')
             if not identifier:
+                start_cleanup = bool(self.state.get('pending_cleanup_operation'))
                 self._start_rollout()
-                return
-            operation = self._operation(identifier)
-            if operation['phase'] in DONE:
-                self.state['active_operation'] = None
-                self._persist()
-                self._start_rollout()
-                return
-            self.worker = threading.Thread(target=self._recover, args=(operation,), daemon=True, name='v3-update-startup-recovery')
-            self.worker.start()
+            else:
+                operation = self._operation(identifier)
+                if operation['phase'] in DONE:
+                    self.state['active_operation'] = None
+                    self._persist()
+                    start_cleanup = bool(self.state.get('pending_cleanup_operation'))
+                    self._start_rollout()
+                else:
+                    self.worker = threading.Thread(target=self._recover, args=(operation,), daemon=True, name='v3-update-startup-recovery')
+                    self.worker.start()
+        if start_cleanup:
+            self._start_post_install_cleanup()
 
 
 class UpdateHTTPHandler(BaseHTTPRequestHandler):
@@ -1205,11 +1637,71 @@ class UpdateHTTPHandler(BaseHTTPRequestHandler):
         :return: None。
         """
 
-    def _dispatch(self) -> None:
+    def _authenticated(self) -> bool:
         server = self.server
         credentials = self.connection.getsockopt(SOL_SOCKET, SO_PEERCRED, struct.calcsize('3i'))
         _, uid, _ = struct.unpack('3i', credentials)
-        if uid != os.geteuid() or not secrets.compare_digest(self.headers.get('Authorization', ''), 'Bearer ' + server.token):
+        return uid == os.geteuid() and secrets.compare_digest(self.headers.get('Authorization', ''), 'Bearer ' + server.token)
+
+    def _stream_events(self) -> None:
+        """通过私有 UDS 推送有界脱敏 SSE 实时进度事件，支持 Last-Event-ID 与 after 续传。"""
+        if not self._authenticated():
+            self._reply(403, {'detail': '更新服务证明无效'})
+            return
+        parsed = urlsplit(self.path)
+        query = parse_qs(parsed.query, keep_blank_values=False)
+        cursor_raw = self.headers.get('Last-Event-ID') or (query.get('after', [''])[0])
+        after_id = 0
+        if cursor_raw:
+            if not re.fullmatch(r'\d{1,12}', cursor_raw.strip()):
+                self._reply(400, {'detail': '事件游标无效'})
+                return
+            after_id = int(cursor_raw.strip())
+        engine = self.server.engine
+        after_id = engine.normalize_event_cursor(after_id)
+        if not engine.acquire_sse_slot():
+            self._reply(429, {'detail': '实时事件订阅连接已达上限'})
+            return
+        try:
+            self.connection.settimeout(SSE_KEEPALIVE_SECONDS + 5.0)
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('X-Accel-Buffering', 'no')
+            self.send_header('X-V3-Event-Stream-Id', engine._event_stream_id)
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(b': connected\n\n')
+            self.wfile.flush()
+            last_ping = time.monotonic()
+            while True:
+                items = engine.wait_events(after_id, timeout=1.0)
+                if items:
+                    for item in items:
+                        payload = json.dumps(item, ensure_ascii=False, separators=(',', ':'))
+                        chunk = f"id: {item['id']}\nevent: update\ndata: {payload}\n\n".encode('utf-8')
+                        self.wfile.write(chunk)
+                        after_id = item['id']
+                    self.wfile.flush()
+                    last_ping = time.monotonic()
+                    continue
+                # 客户端主动断开时借助非阻塞 peek 在 1 秒内归还 SSE 订阅名额，避免长期占用并发上限。
+                readable, _, _ = select.select([self.connection], [], [], 0)
+                if readable:
+                    if not self.connection.recv(1, socket.MSG_PEEK):
+                        return
+                if time.monotonic() - last_ping >= SSE_KEEPALIVE_SECONDS:
+                    self.wfile.write(b': ping\n\n')
+                    self.wfile.flush()
+                    last_ping = time.monotonic()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            return
+        finally:
+            engine.release_sse_slot()
+
+    def _dispatch(self) -> None:
+        server = self.server
+        if not self._authenticated():
             self._reply(403, {'detail': '更新服务证明无效'})
             return
         try:
@@ -1263,7 +1755,10 @@ class UpdateHTTPHandler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self) -> None:
-        """处理固定 GET。@return None。"""
+        """处理固定 GET 与实时事件流。@return None。"""
+        if urlsplit(self.path).path == '/events':
+            self._stream_events()
+            return
         self.connection.settimeout(10)
         self._dispatch()
 

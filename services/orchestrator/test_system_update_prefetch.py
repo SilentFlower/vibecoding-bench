@@ -1,5 +1,6 @@
 """核对候选预取只处理材料，保留节点运行和原准备记录。"""
 
+import io
 import json
 from types import SimpleNamespace
 import unittest
@@ -71,8 +72,8 @@ class PrefetchTests(unittest.TestCase):
         atomic_json(self.operation_path, self.operation)
         with patch('system_update_prefetch.from_env', return_value=Mock()), \
                 patch('system_update_prefetch.NodeDeployment.prefetch_images') as prepare:
-            def revoke(_):
-                """模拟第一路材料完成期间由宿主原子撤销。@param _ 节点。@return 合成材料。"""
+            def revoke(_node, **_kwargs):
+                """模拟第一路材料完成期间由宿主原子撤销。@param _node 节点。@return 合成材料。"""
                 atomic_json(self.operation_path, {**self.operation, 'node_prefetch_cancelled': True})
                 return 'target', SimpleNamespace(id='control-id'), SimpleNamespace(id='account-id')
 
@@ -100,7 +101,7 @@ class PrefetchTests(unittest.TestCase):
             'reference': 'ghcr.io/silentflower/vibebench-v3-control:v3-ci-123-1',
             'config_digest': 'sha256:' + 'b' * 64, 'registry_digest': 'sha256:' + 'c' * 64})
 
-        def prepare(_node, *, record, selection):
+        def prepare(_node, *, record, selection, progress=None):
             record(image, False)
             data = json.loads((records / self.node['node_key'] / 'control.json').read_text())
             self.assertIsNone(data['image']['image_id'])
@@ -115,3 +116,25 @@ class PrefetchTests(unittest.TestCase):
         receipt = json.loads((records / self.node['node_key'] / 'control.json').read_text())
         self.assertEqual(image['config_digest'], receipt['image']['image_id'])
         self.assertFalse((records / self.node['node_key'] / 'account.json').exists())
+
+    def test_prepared_phase_runs_background_prefetch_and_emits_sanitized_ndjson(self):
+        """中央进入 prepared 后仍允许后台预取，并在 stderr 输出脱敏 NDJSON 进度。@return 无。"""
+        atomic_json(self.operation_path, {**self.operation, 'phase': 'prepared'})
+        stderr = io.StringIO()
+
+        def fake_prefetch(_node, *, progress=None, **_kwargs):
+            if progress is not None:
+                progress({'role': 'control', 'phase': 'pulling', 'strategy': 'registry'})
+                progress({'role': 'control', 'phase': 'ready', 'strategy': 'registry', 'duration_ms': 420})
+            return 'target', SimpleNamespace(id='control-id'), SimpleNamespace(id='account-id')
+
+        with patch('system_update_prefetch.from_env', return_value=Mock()), \
+                patch('system_update_prefetch.sys.stderr', stderr), \
+                patch('system_update_prefetch.NodeDeployment.prefetch_images', side_effect=fake_prefetch):
+            result = prefetch(self.request, self.fixture.root, self.fixture.root / 'prefetch', self.operation_path)
+        self.assertEqual(result['nodes'][0]['phase'], 'prepared')
+        lines = [json.loads(line) for line in stderr.getvalue().splitlines() if line.strip()]
+        self.assertEqual([item['phase'] for item in lines], ['starting', 'pulling', 'ready', 'ready'])
+        self.assertEqual(lines[2]['strategy'], 'registry')
+        self.assertEqual(lines[2]['duration_ms'], 420)
+        self.assertNotIn(self.fixture.config['host'], stderr.getvalue())

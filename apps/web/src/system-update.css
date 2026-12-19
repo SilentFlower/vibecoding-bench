@@ -42,9 +42,19 @@
   .su-tiles span { display: flex; justify-content: space-between; color: var(--ui-color-text-4); font-size: var(--ui-font-size-xs); font-weight: 700; }
   .su-tiles b { display: block; margin-top: calc(var(--ui-space-unit) * 2); overflow: hidden; color: var(--ui-color-text); font: 750 var(--ui-font-size-title)/1 var(--ui-font-family-mono); text-overflow: ellipsis; white-space: nowrap; }
 
-  /* ---------- 发布说明 ---------- */
+  /* ---------- 发布说明（安全 Markdown 与锁高防跳） ---------- */
+  .su-markdown-shell { position: relative; min-height: 64px; max-height: 180px; overflow-y: auto; padding-right: 4px; }
+  .su-markdown { display: flex; flex-direction: column; gap: calc(var(--ui-space-unit) * 2); }
+  .su-md-h { margin: 0; color: var(--ui-color-text); font-size: var(--ui-font-size-md); font-weight: 750; }
+  .su-md-code { padding: 1px 5px; border-radius: calc(var(--ui-radius-btn) - 1px); background: var(--ui-color-surface); color: var(--ui-color-text); font: 600 var(--ui-font-size-xs) var(--ui-font-family-mono); }
+  .su-md-skeleton { display: flex; flex-direction: column; gap: calc(var(--ui-space-unit) * 2); padding: 4px 0; }
+  .su-skel-pill { display: inline-block; width: 92px; height: 28px; border-radius: 999px; }
+  .su-skel-val { display: block; width: 72%; height: 18px; margin-top: calc(var(--ui-space-unit) * 2); border-radius: var(--ui-radius-btn); }
+  .su-skel-line { display: block; width: 100%; height: 14px; border-radius: var(--ui-radius-btn); }
+  .su-skel-line-md { width: 84%; }
+  .su-skel-line-sm { width: 58%; }
   .su-notes { display: flex; flex-direction: column; gap: calc(var(--ui-space-unit) * 1.5); margin: 0; padding-left: 18px; list-style: disc; color: var(--ui-color-text-2); font-size: var(--ui-font-size-md); font-weight: 550; line-height: 1.6; }
-  .su-notes b { margin-right: calc(var(--ui-space-unit) * 1.5); color: var(--ui-color-text); font-weight: 700; }
+  .su-notes b { color: var(--ui-color-text); font-weight: 700; }
   .su-notes span { white-space: pre-line; overflow-wrap: anywhere; }
   .su-link { display: inline-flex; align-self: flex-start; align-items: center; gap: calc(var(--ui-space-unit) * 1); padding: 0; border: 0; background: none; color: var(--ui-color-primary-text); font-size: var(--ui-font-size-meta); font-weight: 700; cursor: pointer; }
   .su-link svg { width: 13px; height: 13px; }
@@ -94,7 +104,19 @@
   .su-nodes li > div { display: flex; align-items: center; gap: calc(var(--ui-space-unit) * 2); }
   .su-nodes li > div svg { flex: none; width: 14px; height: 14px; color: var(--ui-color-text-3); }
   .su-nodes li > div span { margin-left: auto; flex: none; color: var(--ui-color-text-3); }
+  .su-node-strategy { padding: 1px 6px; border-radius: 999px; background: var(--ui-color-fill); color: var(--ui-color-text-3); font-style: normal; font-size: var(--ui-font-size-xs); font-weight: 650; }
   .su-nodes p { margin: calc(var(--ui-space-unit) * 1) 0 0; color: var(--ui-color-text-3); font-size: var(--ui-font-size-sm); }
+
+  /* ---------- 实时终端日志流（类 codex-proxy-rs 等宽滚底卡） ---------- */
+  .su-terminal { display: flex; flex-direction: column; gap: 4px; max-height: 200px; overflow-y: auto; padding: calc(var(--ui-space-unit) * 2.5); border-radius: calc(var(--ui-radius-control) + 2px); background: var(--ui-color-surface); font-family: var(--ui-font-family-mono); font-size: var(--ui-font-size-xs); font-variant-numeric: tabular-nums; }
+  .su-terminal-row { display: grid; grid-template-columns: 58px 8px auto minmax(0, 1fr); align-items: baseline; gap: calc(var(--ui-space-unit) * 2); line-height: 1.55; color: var(--ui-color-text-2); }
+  .su-terminal-row time { color: var(--ui-color-text-4); }
+  .su-terminal-row i { width: 6px; height: 6px; align-self: center; border-radius: 50%; background: var(--ui-color-info); }
+  .su-terminal-row[data-level=success] i { background: var(--ui-color-success); }
+  .su-terminal-row[data-level=warning] i { background: var(--ui-color-warning); }
+  .su-terminal-row[data-level=error] i { background: var(--ui-color-danger); }
+  .su-terminal-step { color: var(--ui-color-text-3); font-weight: 650; white-space: nowrap; }
+  .su-terminal-msg { overflow-wrap: anywhere; color: var(--ui-color-text); }
   /* 远程节点后台独立更新：一行说明与节点页入口，取节点行同一底色。 */
   .su-background { display: flex; flex-wrap: wrap; align-items: center; gap: calc(var(--ui-space-unit) * 2); padding: calc(var(--ui-space-unit) * 2.5) calc(var(--ui-space-unit) * 3); border-radius: calc(var(--ui-radius-control) + 1px); background: var(--ui-color-surface); color: var(--ui-color-text-2); font-size: var(--ui-font-size-meta); font-weight: 550; }
   .su-background > svg { flex: none; width: 14px; height: 14px; color: var(--ui-color-text-3); }
