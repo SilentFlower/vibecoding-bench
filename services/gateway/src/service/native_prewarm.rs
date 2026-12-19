@@ -6,17 +6,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::sync::{RwLock, broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep_until, timeout_at};
 use uuid::Uuid;
 
 use crate::error::AppError;
 use crate::model::account::{Account, AccountAuthType, AccountStatus};
-use crate::model::request_diagnostics::RequestLogMode;
 use crate::service::account::AccountService;
-use crate::service::agy_contract::AGY_ACCESS_VALIDITY_SECONDS;
-use crate::service::diagnostics::RequestDiagnosticsConfig;
 use crate::service::native_contract::NativePreparation;
 use crate::service::runtime_bridge::agy_environment;
 use crate::service::runtime_transport::{REQUEST_BUDGET_MS, now_ms, prepare, prepare_existing};
@@ -38,7 +35,6 @@ struct PreparationFailure {
 /// 本轮独立冻结的后台准备策略。
 struct PreparationPolicy {
     native_idle_timeout: u64,
-    agy_capture_enabled: bool,
 }
 
 #[cfg(all(test, unix))]
@@ -52,18 +48,13 @@ pub(crate) struct NativePrewarmer {
     started: AtomicBool,
     shutdown: Mutex<Option<oneshot::Sender<()>>>,
     idle_timeout_secs: Arc<AtomicU64>,
-    diagnostics: Arc<RwLock<RequestDiagnosticsConfig>>,
 }
 
 impl NativePrewarmer {
     /// 创建尚未启动的准备协调器。
     /// @param accounts 权威账号和凭据所有者。
-    /// @param diagnostics 当前实际生效的业务采集策略。
     /// @return 独立协调器。
-    pub(crate) fn new(
-        accounts: Arc<AccountService>,
-        diagnostics: Arc<RwLock<RequestDiagnosticsConfig>>,
-    ) -> Self {
+    pub(crate) fn new(accounts: Arc<AccountService>) -> Self {
         Self {
             accounts,
             states: Arc::new(Mutex::new(HashMap::new())),
@@ -74,7 +65,6 @@ impl NativePrewarmer {
                     .parse()
                     .expect("默认空闲秒数合法"),
             )),
-            diagnostics,
         }
     }
 
@@ -105,7 +95,6 @@ impl NativePrewarmer {
         let accounts = self.accounts.clone();
         let states = self.states.clone();
         let idle_timeout_secs = self.idle_timeout_secs.clone();
-        let diagnostics = self.diagnostics.clone();
         let (stop, mut stopping) = oneshot::channel();
         *self.shutdown.lock().unwrap() = Some(stop);
         tokio::spawn(async move {
@@ -156,12 +145,9 @@ impl NativePrewarmer {
                     active.insert(id, Some(cancel));
                     let accounts = accounts.clone();
                     let idle_timeout = idle_timeout_secs.load(Ordering::SeqCst);
-                    let diagnostics = diagnostics.clone();
                     jobs.spawn(async move {
                         let policy = PreparationPolicy {
                             native_idle_timeout: idle_timeout,
-                            agy_capture_enabled: diagnostics.read().await.mode
-                                == RequestLogMode::Debug,
                         };
                         let result = check_one(
                             accounts,
@@ -398,7 +384,6 @@ async fn check_one(
         return check_agy(
             &accounts,
             account,
-            &preparation_id,
             deadline,
             policy,
             cancellation,
@@ -570,7 +555,6 @@ fn agy_environment_failure(error: AppError) -> Value {
 async fn check_agy(
     accounts: &AccountService,
     account: Account,
-    preparation_id: &str,
     deadline: Instant,
     policy: Option<PreparationPolicy>,
     mut cancellation: oneshot::Receiver<()>,
@@ -658,80 +642,9 @@ async fn check_agy(
         observation["reason"] = json!("agy_tui_prepare_on_demand");
         return Ok(observation);
     }
-    let capture = policy
-        .as_ref()
-        .is_some_and(|policy| policy.agy_capture_enabled)
-        && status["agy_capture_available"] == true;
-    // 准备只使用业务将继续接受的 AT，换代或采集策略变化时重新按原池键准备。
-    if account.has_valid_oauth_access_token(AGY_ACCESS_VALIDITY_SECONDS)
-        && let Some(pid) = status["agy"]["idle_identity"].as_array().and_then(|idle| {
-            idle.iter()
-                .find(|worker| {
-                    worker["credential_generation"] == credential["generation"]
-                        && (policy.is_none() || worker["capture_enabled"] == capture)
-                })
-                .and_then(|worker| worker["pid"].as_u64())
-                .filter(|pid| *pid > 0)
-        })
-    {
-        observation["state"] = json!("ready");
-        observation["pid"] = json!(pid);
-        return Ok(observation);
-    }
-    if policy.is_none() {
-        observation["state"] = json!("unprepared");
-        return Ok(observation);
-    }
-    if cutover.is_cancelled() {
-        return Ok(system_maintenance());
-    }
-    let activity = accounts.upstream_activity(id).await?;
-    // 复用凭据所有者的事务，AT 刷新中途不通过取消丢弃写回。
-    let snapshot = match accounts
-        .resolve_agy_access_with_admission(id, false, Some(&activity))
-        .await
-    {
-        Ok(snapshot) => snapshot,
-        Err(_) => {
-            observation["state"] = json!("failed");
-            observation["reason"] = json!("agy_credentials_unavailable");
-            return Ok(observation);
-        }
-    };
-    let work = accounts.work_controls.snapshot(id).await?;
-    if !work.work_enabled
-        || !work.api_accepting
-        || accounts.get_account(id).await?.status != AccountStatus::Active
-    {
-        observation["state"] = json!("disabled");
-        observation["reason"] = json!("account_disabled");
-        return Ok(observation);
-    }
-    let current = accounts.agy_state(id).await?;
-    if current["phase"] != "ready" || current["generation"] != snapshot.credential_generation {
-        return Ok(cancelled());
-    }
-    let result = tokio::select! {
-        biased;
-        _ = cutover.cancelled() => return Ok(system_maintenance()),
-        _ = &mut cancellation => return Ok(cancelled()),
-        _ = queue.runtime_gate.wait_exclusive() => return Ok(maintenance()),
-        _ = activity.closed() => return Ok(cancelled()),
-        result = transport.warm_agy(preparation_id, snapshot, deadline, capture) => result,
-    };
-    observation["checked_at_ms"] = json!(now_ms());
-    match result {
-        Ok(Some(pid)) => {
-            observation["state"] = json!("ready");
-            observation["pid"] = json!(pid);
-        }
-        Ok(None) => observation["state"] = json!("busy"),
-        Err(AppError::ServiceUnavailable(reason)) => {
-            observation["state"] = json!("failed");
-            observation["reason"] = json!(reason);
-        }
-        Err(error) => return Err(error),
-    }
+    // AGY V1 / 1.5.9 预热与请求内核已退役，存量未切换老环境不再发起后台预热。
+    observation["state"] = json!("failed");
+    observation["reason"] = json!("agy_retired_kernel");
     Ok(observation)
 }
 

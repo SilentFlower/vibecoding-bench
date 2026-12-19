@@ -42,11 +42,10 @@ pub(super) enum AgySession<'a> {
     Shadow(&'a str),
 }
 
-/// 账号发送器中区分生成、预热和原版搜索的操作。
+/// 账号发送器中区分生成和原版搜索的操作。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum AgyOperation {
     Generate,
-    Prepare,
     Search,
 }
 
@@ -55,7 +54,6 @@ impl AgyOperation {
     pub(super) fn path(self) -> &'static str {
         match self {
             Self::Generate => "/internal/agy/generate",
-            Self::Prepare => "/internal/agy/prepare",
             Self::Search => "/internal/agy/search",
         }
     }
@@ -64,7 +62,6 @@ impl AgyOperation {
     pub(super) fn supervisor_command(self) -> &'static str {
         match self {
             Self::Generate => "submit",
-            Self::Prepare => "prepare",
             Self::Search => "search",
         }
     }
@@ -371,19 +368,6 @@ impl AgyAccessSnapshot {
         }
         Ok(())
     }
-}
-
-/// 服务间零模型准备信封，绑定当前环境及 AT 快照。
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct AgyWarmPreparation {
-    pub account_id: i64,
-    pub environment_id: String,
-    pub generation: u64,
-    pub request_id: String,
-    pub deadline_unix_ms: u64,
-    pub credential_snapshot: AgyAccessSnapshot,
-    pub capture_enabled: bool,
 }
 
 /// 网关在同次准入内冻结的Gemini请求，秘密仅传入账号发送器。

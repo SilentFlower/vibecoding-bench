@@ -306,7 +306,7 @@ class AgyMigrationTests(unittest.TestCase):
         labels = {
             'vibebench.product': 'v3', 'vibebench.role': 'account', 'vibebench.release': 'fixture',
             'vibebench.isolation-version': '2', 'vibebench.agy-runtime-protocol': '1',
-            CANDIDATE_LABEL: 'agy,agy_tui'}
+            CANDIDATE_LABEL: 'agy_tui'}
         client.images.get.return_value.attrs = {'Config': {'Labels': labels}}
         executor = SimpleNamespace(node_key='b' * 32, deployment='agy-test', data=self.root,
             local_runtime=None, client=client, _runtime=Mock(side_effect=AssertionError('预检提前创建投影')))
@@ -332,3 +332,73 @@ class AgyMigrationTests(unittest.TestCase):
                 node.call('agy-preflight', scope)
         executor._runtime.assert_not_called()
         self.assertEqual(self.store.agy_assignment(7)['phase'], 'ready')
+
+    def test_migration_start_schema_and_http_route_accept_1520_and_legacy_159(self):
+        """真实 AGY 迁移 HTTP 路由首次建单接受 1.5.20 与兼容旧前端 1.5.9，并将冻结版本落盘账本；拒绝非法或 CC 版本。@return 无。"""
+        from contextlib import contextmanager
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from agy_migration import AgyMigrationCoordinator
+        from cluster_migration_api import migration_router
+
+        row = lookup(self.store, 7)
+        assignment = self.ledger.assignment(7)
+
+        @contextmanager
+        def noop_lock(*_args, **_kwargs):
+            yield
+
+        @contextmanager
+        def current_env(_account_id):
+            yield row, assignment
+
+        placement = SimpleNamespace(
+            store=self.store,
+            service=SimpleNamespace(store=self.store, migration_nodes=noop_lock),
+            runtime=SimpleNamespace(gateway=Mock(), database=self.database),
+            current=current_env,
+            configuration=lambda _aid: {
+                'account_id': 7, 'platform': 'antigravity', 'auth_type': 'oauth',
+                'email': 'agy@example.test', 'proxy_url': 'socks5://proxy.example.test:1080',
+            },
+            exact=lambda _row, _assignment, _op: {'fingerprint_json': row['fingerprint_json'], 'kernel': None},
+        )
+        coordinator = AgyMigrationCoordinator(placement)
+        coordinator._ready = Mock()
+        coordinator._preflight = Mock()
+        coordinator._execution = Mock(side_effect=lambda _acc, version, _src, _dst: {'version': version})
+        # 仅核验首次建单落盘与 HTTP 路由，避免在测试里拉起后台迁移线程。
+        coordinator.start = lambda account_id, request: coordinator.begin(account_id, request)
+
+        app = FastAPI()
+        app.include_router(migration_router(lambda: coordinator, agy=True))
+        client = TestClient(app)
+
+        # 未匹配共享 Schema 正则的非法版本在 FastAPI 入口直接返回 422。
+        for rejected in ('1.5.19', '1.6.0', '2.1.293-bad'):
+            resp = client.post('/api/agy-accounts/7/node-migrations',
+                json={'operation_id': 'a' * 32, 'node_id': 2, 'revision': 1, 'version': rejected})
+            self.assertEqual(resp.status_code, 422, rejected)
+
+        # 合法 CC 版本在 AGY 协调器入口返回 409。
+        resp = client.post('/api/agy-accounts/7/node-migrations',
+            json={'operation_id': 'a' * 32, 'node_id': 2, 'revision': 1, 'version': '2.1.293'})
+        self.assertEqual(resp.status_code, 409)
+
+        # 分别使用独立全新 operation_id 通过真实 HTTP 路由首次提交 1.5.20 与兼容 1.5.9，断言 202 且账本冻结对应版本。
+        for op_id, version in (('c' * 32, '1.5.20'), ('d' * 32, '1.5.9')):
+            with self.subTest(version=version):
+                resp = client.post('/api/agy-accounts/7/node-migrations',
+                    json={'operation_id': op_id, 'node_id': 2, 'revision': 1, 'version': version})
+                self.assertEqual(resp.status_code, 202, resp.text)
+                saved = self.ledger.get(op_id)
+                self.assertEqual(saved['record']['checkpoints']['execution']['version'], version)
+                # 清理单条迁移记录，使下一次 subTest 以干净的 ready 归属执行全新首次提交。
+                connection = self.database()
+                try:
+                    with connection:
+                        connection.execute('DELETE FROM agy_node_migrations WHERE operation_id=?', (op_id,))
+                        connection.execute("UPDATE agy_node_assignments SET phase='ready' WHERE account_id=7")
+                finally:
+                    connection.close()

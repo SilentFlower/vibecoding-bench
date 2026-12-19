@@ -41,7 +41,8 @@ class AgyMigrationCoordinator(MigrationCoordinator):
 
     def begin(self, account_id: int, request: MigrationStart) -> dict:
         """预检原身份、目标制品与资源，再登记迁移。@param account_id 网关账号。@param request 目标及分配。@return 原持久迁移。"""
-        if self.stopping.is_set() or request.version != '1.5.9':
+        # 首选现役 1.5.20，同时兼容升级过渡期未刷新旧前端页面提交的历史 1.5.9 占位版本。
+        if self.stopping.is_set() or request.version not in ('1.5.20', '1.5.9'):
             raise ValueError('AGY 迁移服务或运行版本尚未就绪')
         try:
             existing = self.ledger.get(request.operation_id)

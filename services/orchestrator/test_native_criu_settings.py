@@ -112,24 +112,24 @@ class CriuSettingsTests(unittest.TestCase):
         self.assertTrue(self.apply(True)['applied'])
         self.runtime.ensure.assert_called_once()
 
-    def test_agy_failure_detail_is_visible_only_for_current_valid_observation(self):
-        """保留同代受控失败，旧观测和原始异常不得进入公开状态。@return 无。"""
-        self.row['fingerprint_json']=json.dumps({'mem':'unlimited','native_criu_enabled':True})
-        native={**self.config['native'],'module_root':'synthetic-agy'}
-        self.config={**self.config,'agy':native,'native_criu_enabled':True}
-        atomic_json(self.path,self.config)
-        self.sender.attrs['Config'].update(Labels={'vibebench.agy-criu':'1'},Entrypoint=ENTRY)
-        failure={'stage':'observer_start','reason':'execution_mapping_missing'}
-        restore={'schema_version':1,'state':'unavailable','reason':'template_failed','template_ready':False,
-            'last_start_source':'exec','failure':failure}
-        observation={'environment_id':self.row['environment_id'],'generation':self.row['generation'],
-            'kernel_generation':native['kernel_generation'],'module_root':native['module_root'],
-            'checked_at_ms':int(time.time()*1000),'restore':restore}
-        self.assertEqual(failure,read_settings(self.runtime,self.row,observation)['failure'])
-        stale={**observation,'generation':self.row['generation']-1}
-        self.assertNotIn('failure',read_settings(self.runtime,self.row,stale))
-        restore['failure']={**failure,'reason':'raw-synthetic-secret'}
-        self.assertNotIn('failure',read_settings(self.runtime,self.row,observation))
+    def test_agy_environment_disables_criu_even_with_legacy_image_label(self):
+        """AGY V2 环境不再启用已退役的 AGY CRIU，即使镜像带有历史标签也返回不支持且不透传旧故障。@return 无。"""
+        self.row['fingerprint_json'] = json.dumps({'mem': 'unlimited', 'native_criu_enabled': True})
+        agy = {**self.config['native'], 'module_root': 'synthetic-agy'}
+        self.config = {**self.config, 'agy': agy, 'native_criu_enabled': True}
+        atomic_json(self.path, self.config)
+        self.sender.attrs['Config'].update(Labels={'vibebench.agy-criu': '1'}, Entrypoint=ENTRY)
+        observation = {'environment_id': self.row['environment_id'], 'generation': self.row['generation'],
+            'kernel_generation': agy['kernel_generation'], 'module_root': agy['module_root'],
+            'checked_at_ms': int(time.time() * 1000),
+            'restore': {'schema_version': 1, 'state': 'unavailable', 'reason': 'template_failed',
+                'template_ready': False, 'last_start_source': 'exec',
+                'failure': {'stage': 'observer_start', 'reason': 'execution_mapping_missing'}}}
+        settings = read_settings(self.runtime, self.row, observation)
+        self.assertFalse(settings['supported'])
+        self.assertFalse(settings['installed'])
+        self.assertFalse(settings['eligible'])
+        self.assertNotIn('failure', settings)
 
     def test_retired_download_allows_criu_and_real_maintenance_still_blocks(self):
         """两版旧下载标记释放设置门禁，未完成切换仍保护租约。@return None。"""

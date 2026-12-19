@@ -145,7 +145,8 @@ def _apply(runtime, row, target):
     def publish(workers, memory):
         previous = (config['agy'], config.get('native_criu_enabled'), config.get('native_criu_reason'))
         config['agy'] = {**original, 'max_workers': workers, 'memory_mib': memory}
-        policy = restore_policy(config['agy'], fingerprint, containers['sender'].labels.get('vibebench.agy-criu') == '1')
+        # AGY V2 不使用 CRIU 恢复入口，固定写为非适用状态。
+        policy = restore_policy(None, fingerprint, False)
         config.update(native_criu_enabled=policy['eligible'], native_criu_reason=policy['reason'])
         if (config['agy'], policy['eligible'], policy['reason']) != previous:
             runtime._write_sender_config(row, config)

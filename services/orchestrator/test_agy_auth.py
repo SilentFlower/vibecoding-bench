@@ -19,10 +19,10 @@ from urllib.parse import urlencode
 
 from requests.exceptions import ReadTimeout
 
-from agy_auth import (AgyAuthManager, AgyEligibilityError, AgyOperationBusy, BINARY, CANDIDATE_BINARY, CANDIDATE_LABEL,
-    CANDIDATE_SHA256, CANDIDATE_VERSION, SAFE_ERROR_MESSAGES, SOURCE_SHA256,
+from agy_auth import (AgyAuthManager, AgyEligibilityError, AgyOperationBusy, CANDIDATE_BINARY, CANDIDATE_BYTES,
+    CANDIDATE_LABEL, CANDIDATE_SHA256, CANDIDATE_VERSION, LEGACY_SOURCE_SHA256, SAFE_ERROR_MESSAGES,
     TOKEN_PATH, authorization_url, extract_validation_url, native_document, safe_error_summary,
-    sanitize_validation_url, stage_auth_asset)
+    sanitize_validation_url, stage_native_candidate)
 from agy_runtime.models import decode_cli_usage_quota, decode_quota
 from runtime_files import atomic_json
 
@@ -379,7 +379,7 @@ class AgyAuthTests(unittest.TestCase):
     def test_refresh_proxy_only_retries_tunnel_before_release(self):
         """实际执行容器入口，检查握手重试、透传及交付后的断线保护。@return 无。"""
         self.client.images.get.return_value = SimpleNamespace(labels={
-            'vibebench.agy-auth-source-sha256': SOURCE_SHA256, CANDIDATE_LABEL: 'agy,agy_tui'})
+            'vibebench.agy-auth-source-sha256': CANDIDATE_SHA256, CANDIDATE_LABEL: 'agy_tui'})
         calls, deliveries = [], []
 
         class Proxy(StreamRequestHandler):
@@ -564,13 +564,19 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
         self.client.containers.get.return_value.remove.assert_not_called()
 
     def test_staging_is_optional_and_rejects_wrong_binary(self):
-        """CC构建可省略AGY制品；错误制品阻断构建。@return 无。"""
+        """CC构建可省略AGY制品；单次暂存拒绝错误 1.5.20 制品并清理残留。@return 无。"""
         with patch.dict(os.environ, {}, clear=True):
-            self.assertFalse(stage_auth_asset(self.data/'staging')['available'])
+            auth, candidate = stage_native_candidate(self.data/'staging')
+            self.assertFalse(auth['available'])
+            self.assertEqual(CANDIDATE_VERSION, auth['source_version'])
+            self.assertIsNone(candidate)
+            with self.assertRaisesRegex(ValueError, 'V3_AGY_NATIVE_CANDIDATE_ASSET'):
+                stage_native_candidate(self.data/'required-staging', CANDIDATE_VERSION)
         source = self.data/'synthetic-binary'
         source.write_bytes(b'synthetic')
-        with self.assertRaises(ValueError): stage_auth_asset(self.data/'bad-staging', str(source))
-        self.assertFalse((self.data/'bad-staging/agy-1.5.9').exists())
+        with self.assertRaises(ValueError):
+            stage_native_candidate(self.data/'bad-staging', CANDIDATE_VERSION, source=str(source))
+        self.assertFalse((self.data/'bad-staging/agy-1.5.20').exists())
 
     def test_expired_authorization_cleanup_keeps_bound_unknown_material(self):
         """到期新建会话回收；关联未知结果保留对账材料。@return 无。"""
@@ -696,7 +702,7 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
     def test_launch_enables_tcp_mtu_probing_sysctl(self):
         """临时认证容器启动时开启 net.ipv4.tcp_mtu_probing=2 并关闭 tcp_slow_start_after_idle。@return 无。"""
         self.client.images.get.return_value = SimpleNamespace(
-            labels={'vibebench.agy-auth-source-sha256': SOURCE_SHA256})
+            labels={'vibebench.agy-auth-source-sha256': CANDIDATE_SHA256, CANDIDATE_LABEL: 'agy_tui'})
         for interactive, native_args in ((True, None), (False, ['models'])):
             with self.subTest(interactive=interactive, native_args=native_args):
                 self.client.containers.run.reset_mock()
@@ -719,46 +725,47 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
                 self.assertTrue(kwargs.get('read_only'))
 
     def test_launch_uses_1520_candidate_for_all_operations_when_available(self):
-        """镜像携带 1.5.20 候选标签时授权、刷新、导入与探测统一走 1.5.20，无标签自动回退 1.5.9。@return 无。"""
-        self.client.images.get.return_value = SimpleNamespace(labels={
-            'vibebench.agy-auth-source-sha256': SOURCE_SHA256,
-            CANDIDATE_LABEL: 'agy,agy_tui',
-        })
-        cases = [
-            ('verification', False, None),
-            ('verification', False, ['models']),
-            ('authorization', True, None),
-            ('refresh', False, ['models']),
-            ('import', False, ['models']),
-        ]
-        for idx, (kind, interactive, native_args) in enumerate(cases):
-            with self.subTest(kind=kind, native_args=native_args):
-                self.client.containers.run.reset_mock()
-                identity = f'{idx:x}' * 32
-                folder = self.manager._folder(identity)
-                folder.mkdir(mode=0o700)
-                state = {'kind': kind, 'operation_id': identity, 'created_at': time.time(), 'proxy_url': ''}
-                self.manager._launch(folder, state, interactive=interactive,
-                    document=None if interactive else document(), native_args=native_args)
-                entrypoint = self.client.containers.run.call_args.kwargs['entrypoint']
-                self.assertEqual((CANDIDATE_BINARY, CANDIDATE_SHA256), (entrypoint[-2], entrypoint[-1]))
-                self.assertEqual(CANDIDATE_VERSION, state['source_version'])
+        """新 1.5.20 镜像与过渡期双内核镜像均统一走 1.5.20 执行体，缺失 agy_tui 标签的旧 1.5.9 镜像直接拒绝。@return 无。"""
+        for label_set in (
+            {'vibebench.agy-auth-source-sha256': CANDIDATE_SHA256, CANDIDATE_LABEL: 'agy_tui'},
+            {'vibebench.agy-auth-source-sha256': LEGACY_SOURCE_SHA256, CANDIDATE_LABEL: 'agy,agy_tui'},
+        ):
+            self.client.images.get.return_value = SimpleNamespace(labels=label_set)
+            cases = [
+                ('verification', False, None),
+                ('verification', False, ['models']),
+                ('authorization', True, None),
+                ('refresh', False, ['models']),
+                ('import', False, ['models']),
+            ]
+            for idx, (kind, interactive, native_args) in enumerate(cases):
+                with self.subTest(labels=label_set, kind=kind, native_args=native_args):
+                    self.client.containers.run.reset_mock()
+                    prefix = 'a' if label_set[CANDIDATE_LABEL] == 'agy_tui' else 'b'
+                    identity = f'{prefix}{idx:x}' * 16
+                    folder = self.manager._folder(identity)
+                    folder.mkdir(mode=0o700, exist_ok=True)
+                    state = {'kind': kind, 'operation_id': identity, 'created_at': time.time(), 'proxy_url': ''}
+                    self.manager._launch(folder, state, interactive=interactive,
+                        document=None if interactive else document(), native_args=native_args)
+                    entrypoint = self.client.containers.run.call_args.kwargs['entrypoint']
+                    self.assertEqual((CANDIDATE_BINARY, CANDIDATE_SHA256), (entrypoint[-2], entrypoint[-1]))
+                    self.assertEqual(CANDIDATE_VERSION, state['source_version'])
 
-        # 旧镜像缺少 1.5.20 候选标签时，全部操作自动回退至 1.5.9。
+        # 仅含已退役 1.5.9 标签、缺少 agy_tui 能力的旧镜像不再回退 1.5.9，直接拒绝启动。
         self.client.images.get.return_value = SimpleNamespace(
-            labels={'vibebench.agy-auth-source-sha256': SOURCE_SHA256})
+            labels={'vibebench.agy-auth-source-sha256': LEGACY_SOURCE_SHA256})
         for idx, (kind, interactive) in enumerate((('verification', False), ('authorization', True)), start=8):
-            with self.subTest(fallback_kind=kind):
+            with self.subTest(rejected_kind=kind):
                 self.client.containers.run.reset_mock()
                 identity = f'{idx:x}' * 32
                 folder = self.manager._folder(identity)
                 folder.mkdir(mode=0o700)
                 state = {'kind': kind, 'operation_id': identity, 'created_at': time.time(), 'proxy_url': ''}
-                self.manager._launch(folder, state, interactive=interactive,
-                    document=None if interactive else document())
-                entrypoint = self.client.containers.run.call_args.kwargs['entrypoint']
-                self.assertEqual((BINARY, SOURCE_SHA256), (entrypoint[-2], entrypoint[-1]))
-                self.assertEqual('1.5.9', state['source_version'])
+                with self.assertRaisesRegex(ValueError, '尚未提供固定 AGY 授权能力'):
+                    self.manager._launch(folder, state, interactive=interactive,
+                        document=None if interactive else document())
+                self.client.containers.run.assert_not_called()
 
     def test_decode_quota_restores_proto3_zero_omission_for_model_quota_info(self):
         """单模型 QuotaInfo 的 proto3 省略零值应还原为 0.0，共享桶 oneof 缺失仍保持 None。@return 无。"""
@@ -788,8 +795,8 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
         )
         self.manager._stop = Mock()
         self.client.images.get.return_value = SimpleNamespace(labels={
-            'vibebench.agy-auth-source-sha256': SOURCE_SHA256,
-            CANDIDATE_LABEL: 'agy,agy_tui',
+            'vibebench.agy-auth-source-sha256': CANDIDATE_SHA256,
+            CANDIDATE_LABEL: 'agy_tui',
         })
         cli_output = json.dumps({
             'conversation_id': '',
@@ -932,8 +939,8 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
         self.manager = AgyAuthManager(self.client, self.data, self.data, 'synthetic-image', 'bridge')
         self.manager._stop = Mock()
         self.client.images.get.return_value = SimpleNamespace(labels={
-            'vibebench.agy-auth-source-sha256': SOURCE_SHA256,
-            CANDIDATE_LABEL: 'agy,agy_tui',
+            'vibebench.agy-auth-source-sha256': CANDIDATE_SHA256,
+            CANDIDATE_LABEL: 'agy_tui',
         })
         expected_url = 'https://accounts.google.com/v3/signin/continue?plt=SECRET'
         elig_out = json.dumps({

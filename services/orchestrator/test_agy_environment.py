@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from account_runtime import AccountRuntime, derive_v3_fingerprint
-from agy_auth import CANDIDATE_LABEL, CANDIDATE_SHA256, SOURCE_SHA256
+from agy_auth import CANDIDATE_LABEL, CANDIDATE_SHA256, LEGACY_SOURCE_SHA256
 from agy_environment import BackgroundPreparationDeferred, background_wake, capture, lookup, lookup_environment, maintenance, quiesce, register, register_ready, sender_config, stop_environment, summary, transport
 from agy_kernel import activate, catalog, configured_paths, module_root, selection, stage, work_root
 from agy_tool_continuation import configured_binding, read_policy, save_policy
@@ -165,7 +165,7 @@ class AgyEnvironmentTests(unittest.TestCase):
         self.assertEqual(sender_config({'concurrency':2},{'mem':'unlimited'},labels)['memory_mib'],0)
         with self.assertRaisesRegex(ValueError, '1.5.20'):
             sender_config({'concurrency':1},{'mem':'4g'},
-                          {'vibebench.agy-runtime-protocol':'1', 'vibebench.agy-runtime-source-sha256':SOURCE_SHA256})
+                          {'vibebench.agy-runtime-protocol':'1', 'vibebench.agy-runtime-source-sha256':LEGACY_SOURCE_SHA256})
         with self.assertRaises(ValueError):
             sender_config({'concurrency':2},{'mem':'1g'},labels)
         with self.assertRaises(ValueError):
@@ -248,7 +248,7 @@ class AgyEnvironmentTests(unittest.TestCase):
             (resources / name).write_bytes(b'synthetic')
             hashes['resources/' + name] = hashlib.sha256(b'synthetic').hexdigest()
         folder = folders[first['environment_id']]
-        for retired_sha in (SOURCE_SHA256, CANDIDATE_SHA256):
+        for retired_sha in (LEGACY_SOURCE_SHA256, CANDIDATE_SHA256):
             atomic_json(resources / 'admission.json', {'source_sha256': retired_sha, 'resource_hashes': hashes})
             with self.assertRaisesRegex(ValueError, '已退役'):
                 stage(source, folder)

@@ -12,13 +12,16 @@ from unittest.mock import Mock, patch
 
 from source_layout import source_path
 
-# sudo宿主验证会清除外部PYTHONPATH，先沿统一布局解析编排源码。
+# sudo宿主验证会清除外部PYTHONPATH，先沿统一布局解析编排源码与 V2 候选监督器校验器。
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(source_path(ROOT, 'orchestrator')))
 from agy_artifact import REPO, prepare_registration
 from agy_auth import CANDIDATE_SHA256
-from agy_runtime.supervisor import validate_submission
 import verify_agy_runtime as probe
+
+# 直接导入现役 V2 候选内核的提交校验函数，与离线探针真实运行的 V2 监督器保持一致。
+sys.path.insert(0, str(ROOT / 'agy-candidates/tui-1.5.20/services/orchestrator'))
+from agy_runtime.supervisor import validate_submission
 
 
 class ProbeFailureTests(unittest.TestCase):

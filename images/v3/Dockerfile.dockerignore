@@ -10,9 +10,6 @@ runtime-build/agy-registration/**
 !native-runtime
 !native-runtime/ccrb-runtime
 !native-runtime/runtime-release.json
-!agy-auth
-!agy-auth/agy-1.5.9
-!agy-auth/agy-auth-unavailable
 !agy-native-candidate
 !agy-native-candidate/agy-1.5.20
 !agy-native-candidate/agy-native-candidate-unavailable

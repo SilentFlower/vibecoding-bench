@@ -16,15 +16,14 @@ from pathlib import Path
 from threading import Event, Thread
 
 from agy_auth import (
-    BINARY, CANDIDATE_BINARY, CANDIDATE_BYTES, CANDIDATE_LABEL, CANDIDATE_SHA256, CANDIDATE_VERSION, SOURCE_BYTES,
-    TUI_BACKEND,
+    CANDIDATE_BINARY, CANDIDATE_BYTES, CANDIDATE_LABEL, CANDIDATE_SHA256, CANDIDATE_VERSION,
+    LEGACY_BINARY, LEGACY_SOURCE_BYTES, LEGACY_SOURCE_SHA256, LEGACY_SOURCE_VERSION, TUI_BACKEND,
 )
 from account_update_identity import configured_release
 from agy_kernel_release import (
     DEFAULT_KERNEL, PRESET_KERNELS, REGISTRATION_ARCHIVE, REGISTRATION_BYTES, REGISTRATION_IMAGE_PATH,
     REGISTRATION_SHA256, RETIRED_KERNEL_ERROR, RETIRED_PRESET,
 )
-from agy_runtime.storage import SOURCE_SHA, digest
 from runtime_files import atomic_json, directory_fd, private_directory
 from system_update_contract import safe_read
 
@@ -40,9 +39,15 @@ MAX_BUNDLE_BYTES = 64 * 1024 ** 2
 # 强制切换先给在途请求的收尾时间，再给中断后的连接回收时间。
 FORCE_DRAIN_SECONDS = 30
 FORCE_SETTLE_SECONDS = 60
-NATIVE_SOURCES = {SOURCE_SHA: ('1.5.9', SOURCE_BYTES, BINARY),
+NATIVE_SOURCES = {LEGACY_SOURCE_SHA256: (LEGACY_SOURCE_VERSION, LEGACY_SOURCE_BYTES, LEGACY_BINARY),
                   CANDIDATE_SHA256: (CANDIDATE_VERSION, CANDIDATE_BYTES, CANDIDATE_BINARY)}
 TUI_MODULES = ('__init__.py', 'adapter.py', 'interactive.py', 'storage.py', 'tui_catalog.py', 'tui_supervisor.py')
+
+
+def _digest(path: Path) -> str:
+    """计算单个文件的 SHA-256 十六进制摘要。@param path 目标普通文件。@return 64 位小写摘要。"""
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
 class KernelBusy(ValueError):
@@ -100,7 +105,7 @@ def _inventory(package, *, deployed=False):
                 raise ValueError('候选内核模块语法无效：' + path.name) from None
         if deployed and path.parent == resources and path.name in EXECUTABLES and not info.st_mode & 0o111:
             raise ValueError('候选内核缺少执行权限')
-        files[path.relative_to(package).as_posix()] = digest(path)
+        files[path.relative_to(package).as_posix()] = _digest(path)
     if tui:
         return {'backend': TUI_BACKEND, 'protocol_version': 2, 'source_version': CANDIDATE_VERSION,
                 'source_sha256': CANDIDATE_SHA256, 'files': files}
@@ -196,15 +201,12 @@ def stage(source: Path, sender: Path) -> str:
         package = folder / 'agy_runtime'
         package.mkdir(parents=True, mode=0o755)
         directories = [package, folder]
-        if 'backend' not in metadata:
-            (package / 'resources').mkdir(mode=0o755)
-            directories.insert(0, package / 'resources')
         for directory in directories:
             directory.chmod(0o755)
         for name in metadata['files']:
             path = package / name
             shutil.copyfile(source / name, path)
-            path.chmod(0o555 if name in EXECUTABLE_PATHS else 0o444)
+            path.chmod(0o444)
             with path.open('rb') as stream:
                 os.fsync(stream.fileno())
         atomic_json(folder / 'kernel.json', metadata, 0o444)
@@ -496,25 +498,23 @@ def verify_rebuild_kernel(runtime, row: dict, image_reference: str) -> None:
 
 
 def _probe_running(sender, options: dict) -> None:
-    """检查已登记模块和实际执行体。@param sender 当前发送器。@param options 配套配置。@return 无。"""
+    """检查已登记 V2 模块和 1.5.20 实际执行体。@param sender 当前发送器。@param options 配套配置。@return 无。"""
+    if options.get('backend') != TUI_BACKEND or options.get('source_sha256') != CANDIDATE_SHA256:
+        raise ValueError(RETIRED_KERNEL_ERROR)
     path = options['module_root']
-    args = [path]
-    if options.get('backend') == TUI_BACKEND:
-        probe = ('import sys; from agy_runtime import interactive, storage, tui_catalog, tui_supervisor; '
-                 'from agy_runtime.adapter import installed_revision; from pyte import ByteStream, Screen; '
-                 'installed_revision(sys.argv[2], sys.argv[3], '
-                 '(interactive.__file__, storage.__file__, tui_catalog.__file__, tui_supervisor.__file__)); '
-                 'ByteStream(Screen(4, 2)).feed(b"ok")')
-        args.extend((options['adapter_revision'], TUI_BACKEND))
-    else:
-        probe = ('import sys; from pathlib import Path; from agy_runtime import kernel, supervisor, storage; '
-                 'from PIL import Image; assert Path(storage.__file__).parent == Path(sys.argv[1]) / "agy_runtime"; '
-                 'storage.verify_resources()')
-    if options['source_sha256'] == CANDIDATE_SHA256:
-        probe += ('\nfrom hashlib import file_digest\nfrom pathlib import Path\nbinary = Path(sys.argv[-3])'
-                  '\nassert binary.is_file() and binary.stat().st_size == int(sys.argv[-2])'
-                  '\nwith binary.open("rb") as stream:\n    assert file_digest(stream, "sha256").hexdigest() == sys.argv[-1]')
-        args.extend((CANDIDATE_BINARY, str(CANDIDATE_BYTES), CANDIDATE_SHA256))
+    probe = ('import sys\nfrom hashlib import file_digest\nfrom pathlib import Path\n'
+             'from agy_runtime import interactive, storage, tui_catalog, tui_supervisor\n'
+             'from agy_runtime.adapter import installed_revision\n'
+             'from PIL import Image\n'
+             'from pyte import ByteStream, Screen\n'
+             'installed_revision(sys.argv[2], sys.argv[3], '
+             '(interactive.__file__, storage.__file__, tui_catalog.__file__, tui_supervisor.__file__))\n'
+             'ByteStream(Screen(4, 2)).feed(b"ok")\n'
+             'binary = Path(sys.argv[-3])\n'
+             'assert binary.is_file() and binary.stat().st_size == int(sys.argv[-2])\n'
+             'with binary.open("rb") as stream:\n'
+             '    assert file_digest(stream, "sha256").hexdigest() == sys.argv[-1]')
+    args = [path, options['adapter_revision'], TUI_BACKEND, CANDIDATE_BINARY, str(CANDIDATE_BYTES), CANDIDATE_SHA256]
     result = sender.exec_run(['timeout', '20s', 'env', 'PYTHONPATH=' + path + ':' + PLATFORM_ROOT
         + ':/usr/local/bin', 'python3', '-P', '-c', probe, *args], user='1001:1001')
     if result.exit_code:

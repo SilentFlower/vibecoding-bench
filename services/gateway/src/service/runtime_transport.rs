@@ -53,7 +53,7 @@ use crate::service::account::{AccountService, CredentialActivity};
 use crate::service::agy_contract::{
     AGY_REQUEST_SECONDS, AGY_TUI_STREAM_SECONDS, AgyAccessSnapshot, AgyModelId, AgyOperation,
     AgySenderConfig, AgySession, AgySubmission, AgySystemPromptPolicy, AgyToolCompletion,
-    AgyToolContinuationMode, AgyWarmPreparation,
+    AgyToolContinuationMode,
 };
 use crate::service::agy_runtime::AgyPool;
 use crate::service::gemini::agy_input_rejection;
@@ -1053,60 +1053,6 @@ impl PreparedTransport {
             return Err(unavailable());
         }
         Ok(status)
-    }
-
-    /// 请求同一绑定的零模型热准备。@param request_id 本次控制请求。
-    /// @param snapshot 同代 AT。@param deadline 原单调截止。@param capture_enabled 当前采集模式。
-    /// @return 已完成真实握手的 PID，业务占用时为空。
-    pub(super) async fn warm_agy(
-        &self,
-        request_id: &str,
-        snapshot: AgyAccessSnapshot,
-        deadline: Instant,
-        capture_enabled: bool,
-    ) -> Result<Option<u64>, AppError> {
-        let failed = || AppError::ServiceUnavailable("agy_warm_failed".into());
-        let PreparedRoute::V3 { client, binding } = &self.route else {
-            return Err(failed());
-        };
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(failed());
-        }
-        let input = AgyWarmPreparation {
-            account_id: self.account_id,
-            environment_id: binding.environment_id.clone(),
-            generation: binding.generation,
-            request_id: request_id.into(),
-            deadline_unix_ms: now_ms().saturating_add(remaining.as_millis() as u64),
-            credential_snapshot: snapshot,
-            capture_enabled,
-        };
-        let mut response = client
-            .post(format!("{}/internal/agy/warm", binding.endpoint))
-            .bearer_auth(&binding.secret)
-            .json(&input)
-            .timeout(remaining)
-            .send()
-            .await
-            .map_err(|_| failed())?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Err(AppError::ServiceUnavailable(
-                "sender_upgrade_required".into(),
-            ));
-        }
-        if !response.status().is_success() {
-            return Err(failed());
-        }
-        // 准备协议只返回带归属的握手及终态两条短事件。
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| failed())? {
-            if body.len() + chunk.len() > 4096 {
-                return Err(failed());
-            }
-            body.extend_from_slice(&chunk);
-        }
-        read_agy_warm_receipt(&body, &input).ok_or_else(failed)
     }
 
     /// 读取管理面本次派发选择。@return 冻结的工具续轮策略。
@@ -4920,37 +4866,6 @@ pub(super) fn request_budget(
     ))
 }
 
-fn read_agy_warm_receipt(body: &[u8], input: &AgyWarmPreparation) -> Option<Option<u64>> {
-    let mut events = body.strip_suffix(b"\n")?.split(|byte| *byte == b'\n');
-    let mut owned = || {
-        let event: Value = serde_json::from_slice(events.next()?).ok()?;
-        (event["protocol"] == "agy-account-supervisor"
-            && event["schema_version"] == 1
-            && event["account_id"] == input.account_id
-            && event["environment_id"] == input.environment_id
-            && event["environment_generation"] == input.generation
-            && event["request_id"] == input.request_id)
-            .then_some(event)
-    };
-    let prepared = owned()?;
-    let finalized = owned()?;
-    if events.next().is_some()
-        || prepared["type"] != "prepared"
-        || finalized["type"] != "job_finalized"
-        || finalized["status"] != "prepared"
-    {
-        return None;
-    }
-    match prepared["preparation_state"].as_str()? {
-        "ready" => prepared["native_pid"]
-            .as_u64()
-            .filter(|pid| *pid > 0)
-            .map(Some),
-        "busy" if prepared["native_pid"].is_null() => Some(None),
-        _ => None,
-    }
-}
-
 async fn status(
     State(state): State<SenderState>,
     headers: HeaderMap,
@@ -5490,9 +5405,6 @@ async fn agy_operation(
             ));
         };
         let tui_generation = native.is_tui() && operation == AgyOperation::Generate;
-        if native.is_tui() && operation == AgyOperation::Prepare {
-            return Err(AppError::BadRequest("AGY V2 按需启动并执行对话请求".into()));
-        }
         if tui_generation && headers.contains_key(AGY_NATIVE_DEFAULTS_HEADER) {
             // 忽略动作沿私有请求头传递。同形体关闭时也要保留策略信封，以取得空系统段回执。
             submission.system_prompt_policy.use_native_defaults = true;
@@ -5649,14 +5561,13 @@ fn hold_agy_stream(
     Response::from_parts(parts, Body::from_stream(stream))
 }
 
-/// 按私有环境身份准备可复用进程。@param state 发送器。
-/// @param headers 服务证明。@param input 冻结环境及凭据。@return 私有握手及终态事件。
+/// 已退役 V1 预热兼容路由：鉴权后明确告知 AGY V2 随对话按需启动。
+/// @param state 发送器。@param headers 服务证明。@return 固定 409/503 错误。
 async fn agy_warm(
     State(state): State<SenderState>,
     headers: HeaderMap,
-    Json(mut input): Json<AgyWarmPreparation>,
 ) -> Result<Response, AppError> {
-    let transition = state.native_transition.clone().read_owned().await;
+    let _transition = state.native_transition.clone().read_owned().await;
     let config = read_config(&state.config_path)?;
     authenticate(&headers, &config)?;
     if config.agy.is_none() {
@@ -5664,42 +5575,31 @@ async fn agy_warm(
             "该账号环境未配置AGY内核".into(),
         ));
     }
-    if config.agy.as_ref().is_some_and(|agy| agy.is_tui()) {
-        return Err(AppError::Conflict("AGY V2 随对话按需启动".into()));
-    }
-    let monotonic_now = Instant::now();
-    let wall_now_ms = now_ms();
-    let budget = request_budget(
-        &config.binding,
-        input.account_id,
-        &input.environment_id,
-        input.generation,
-        &input.request_id,
-        input.deadline_unix_ms,
-        wall_now_ms,
-        REQUEST_BUDGET_MS,
-    )?;
-    input.credential_snapshot.validate(wall_now_ms)?;
-    if input.credential_snapshot.account_id != input.account_id {
-        return Err(AppError::BadRequest("AGY准备凭据归属不匹配".into()));
-    }
-    input.capture_enabled &= config.native_capture_dir.is_some();
-    state.active.fetch_add(1, Ordering::SeqCst);
-    let guard = ActiveRequest(state.active.clone());
-    let response = state
-        .agy_pool
-        .warm(&config, &state.config_path, input, monotonic_now + budget)
-        .await?;
-    Ok(hold_agy_stream(response, guard, transition))
+    Err(AppError::Conflict("AGY V2 随对话按需启动".into()))
 }
 
-/// 只准备AGY进程，模型提交为零。@param state 发送器。@param headers 服务证明。@param submission 准备身份。@return 准备事件流。
-async fn agy_prepare(
-    State(state): State<SenderState>,
-    headers: HeaderMap,
-    Json(submission): Json<AgySubmission>,
-) -> Response {
-    agy_operation(state, headers, submission, AgyOperation::Prepare).await
+/// 已退役 V1 准备兼容路由：鉴权后明确告知 AGY V2 按需启动并执行对话请求。
+/// @param state 发送器。@param headers 服务证明。@return 带写前错误标记的 400/503 响应。
+async fn agy_prepare(State(state): State<SenderState>, headers: HeaderMap) -> Response {
+    let result = async {
+        let _transition = state.native_transition.clone().read_owned().await;
+        let config = read_config(&state.config_path)?;
+        authenticate(&headers, &config)?;
+        if config.agy.is_none() {
+            return Err(AppError::ServiceUnavailable(
+                "该账号环境未配置AGY内核".into(),
+            ));
+        }
+        Err(AppError::BadRequest("AGY V2 按需启动并执行对话请求".into()))
+    }
+    .await;
+    result.unwrap_or_else(|error| {
+        let mut response = error.into_response();
+        response
+            .headers_mut()
+            .insert(ERROR_HEADER, "before-send".parse().unwrap());
+        response
+    })
 }
 
 /// 验证原环境并完成工具回填，独立于新凭据发布。@param state 发送器。@param headers 受信证明。@param input 原工具归属。@return 真实收口回执。

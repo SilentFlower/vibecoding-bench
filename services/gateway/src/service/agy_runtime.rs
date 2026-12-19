@@ -14,7 +14,6 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use futures_util::StreamExt;
 use libc::{_SC_PAGESIZE, sysconf};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -28,8 +27,7 @@ use uuid::Uuid;
 
 use crate::error::AppError;
 use crate::service::agy_contract::{
-    AGY_SOURCE_SHA256, AgyOperation, AgySession, AgySubmission, AgyToolCompletion,
-    AgyWarmPreparation,
+    AgyOperation, AgySession, AgySubmission, AgyToolCompletion,
 };
 use crate::service::runtime_transport::{SenderConfig, now_ms, read_config};
 
@@ -97,16 +95,6 @@ fn controller_identity(config: &SenderConfig) -> Result<String, AppError> {
         "{:x}",
         Sha256::digest(serde_json::to_vec(&identity).map_err(|_| unavailable())?)
     ))
-}
-
-fn restore_allowed(config_path: &str) -> Result<bool, AppError> {
-    #[derive(Deserialize)]
-    struct RestorePolicy {
-        native_criu_enabled: Option<bool>,
-    }
-    let raw = fs::read(config_path).map_err(|_| unavailable())?;
-    let policy: RestorePolicy = serde_json::from_slice(&raw).map_err(|_| unavailable())?;
-    Ok(policy.native_criu_enabled.unwrap_or(true))
 }
 
 fn requires_reconciliation(root: &Path) -> Result<bool, AppError> {
@@ -534,8 +522,7 @@ impl AgyPool {
         if let Some(controller) = state.controller.as_ref() {
             controller.stop().await;
         }
-        let controller =
-            Self::start_controller(&config, restore_allowed(config_path)?, identity).await?;
+        let controller = Self::start_controller(&config, identity).await?;
         state.controller = Some(controller.clone());
         self.start_reaper();
         Ok(controller)
@@ -543,7 +530,6 @@ impl AgyPool {
 
     async fn start_controller(
         config: &SenderConfig,
-        restore: bool,
         identity: String,
     ) -> Result<Arc<Controller>, AppError> {
         let native = config.agy.as_ref().ok_or_else(unavailable)?;
@@ -559,13 +545,9 @@ impl AgyPool {
         fs::create_dir(&generation_root).map_err(|_| unavailable())?;
         fs::set_permissions(&generation_root, fs::Permissions::from_mode(0o700))
             .map_err(|_| unavailable())?;
-        let session_root = if native.is_tui() {
-            // 管理停机可以清理派生进程，待核对会话仍须保存原作业归属。
-            Path::new("/native/agy-tui-sessions")
-                .join(native.adapter_revision.as_deref().ok_or_else(unavailable)?)
-        } else {
-            root.join("sessions")
-        };
+        // 管理停机可以清理派生进程，待核对会话仍须保存原作业归属。
+        let session_root = Path::new("/native/agy-tui-sessions")
+            .join(native.adapter_revision.as_deref().ok_or_else(unavailable)?);
         let path = generation_root.join("supervisor.json");
         write_private(
             &path,
@@ -574,7 +556,6 @@ impl AgyPool {
             "source_sha256":native.source_sha256,"session_root":session_root,
             "tui_catalog":native.tui_catalog,"adapter_revision":native.adapter_revision,
             "work_root":generation_root.join("state"),"max_workers":native.max_workers,"memory_mib":native.memory_mib,
-            "restore_allowed":restore,
             "proxy_url":config.proxy_url,"capture_enabled":false,"capture_root":"/flows/api/agy-prepared"}),
         )?;
         let mut child = Command::new("python3")
@@ -582,11 +563,7 @@ impl AgyPool {
                 "-B",
                 "-P",
                 "-m",
-                if native.is_tui() {
-                    "agy_runtime.tui_supervisor"
-                } else {
-                    "agy_runtime.supervisor"
-                },
+                "agy_runtime.tui_supervisor",
                 "--config",
             ])
             .arg(&path)
@@ -595,14 +572,6 @@ impl AgyPool {
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("TMPDIR", &generation_root)
             .env("AGY_CAPTURE_NATIVE_TLS", "1")
-            .env(
-                "AGY_CRIU",
-                if std::env::var("AGY_CRIU").as_deref() == Ok("1") {
-                    "1"
-                } else {
-                    "0"
-                },
-            )
             .env(
                 "PYTHONPATH",
                 format!("{}:/opt/v3/python:/usr/local/bin", native.module_root),
@@ -642,7 +611,6 @@ impl AgyPool {
         let backend = native.backend();
         let protocol_version = native.protocol_version;
         let expected_revision = native.adapter_revision.clone();
-        let tui = native.is_tui();
         let tui_catalog = native.tui_catalog.is_some();
         tokio::spawn(async move {
             let mut output = BufReader::new(output);
@@ -658,20 +626,15 @@ impl AgyPool {
                     break;
                 };
                 let observed_source = event["source_sha256"].as_str();
-                // V2 在每条回执上自证来源，V1 的监督器就绪事件沿用自己的版本字段。
-                let identity_matches = if tui {
-                    observed_source == Some(source.as_str())
-                        && event["backend"] == backend
-                        && event["protocol_version"] == protocol_version
-                        && tui_reply_revision_matches(&event, expected_revision.as_deref(), tui_catalog)
-                } else {
-                    observed_source.is_none_or(|observed| observed == source)
-                        && (event["type"] != "supervisor_ready"
-                            || source == AGY_SOURCE_SHA256
-                            || event["runtime_source_sha256"].as_str() == Some(source.as_str()))
-                        && (event["type"] != "native_event" || source == AGY_SOURCE_SHA256
-                            || observed_source == Some(source.as_str()))
-                };
+                // 现役发送器仅启动 V2 监督器，每条回执均须自证来源、后端、协议版本及适配修订。
+                let identity_matches = observed_source == Some(source.as_str())
+                    && event["backend"] == backend
+                    && event["protocol_version"] == protocol_version
+                    && tui_reply_revision_matches(
+                        &event,
+                        expected_revision.as_deref(),
+                        tui_catalog,
+                    );
                 if line.len() > 64 * 1024 * 1024
                     || event["protocol"] != "agy-account-supervisor"
                     || event["schema_version"] != 1
@@ -690,35 +653,35 @@ impl AgyPool {
                 if event["type"] == "supervisor_ready" {
                     if let Some(sender) = ready.take() {
                         controller.tool_handoff.store(
-                            backend == "agy_tui" && event["tui_tool_handoff"] == true,
+                            event["tui_tool_handoff"] == true,
                             Ordering::Release,
                         );
                         controller.tool_history_recovery.store(
-                            backend == "agy_tui" && event["tui_tool_history_recovery"] == true,
+                            event["tui_tool_history_recovery"] == true,
                             Ordering::Release,
                         );
                         controller.text_timeout_recovery.store(
-                            backend == "agy_tui" && event["tui_text_timeout_recovery"] == true,
+                            event["tui_text_timeout_recovery"] == true,
                             Ordering::Release,
                         );
                         controller.history_fork.store(
-                            backend == "agy_tui" && event["tui_history_fork"] == true,
+                            event["tui_history_fork"] == true,
                             Ordering::Release,
                         );
                         controller.shadow_session.store(
-                            backend == "agy_tui" && event["tui_shadow_session"] == true,
+                            event["tui_shadow_session"] == true,
                             Ordering::Release,
                         );
                         controller.credential_relay.store(
-                            backend == "agy_tui" && event["tui_credential_relay"] == true,
+                            event["tui_credential_relay"] == true,
                             Ordering::Release,
                         );
                         controller.client_cwd_hint.store(
-                            backend == "agy_tui" && event["tui_client_cwd_hint"] == true,
+                            event["tui_client_cwd_hint"] == true,
                             Ordering::Release,
                         );
                         controller.client_extensions.store(
-                            backend == "agy_tui" && event["tui_client_extensions"] == true,
+                            event["tui_client_extensions"] == true,
                             Ordering::Release,
                         );
                         let _ = sender.send(());
@@ -821,24 +784,6 @@ impl AgyPool {
             deadline,
         )
         .await
-    }
-
-    /// 在同池准备实际空闲进程。@param config 当前配置。@param config_path 私有配置入口。
-    /// @param input 预热归属及 AT 快照。@param deadline 原单调截止。@return 私有终态事件流。
-    pub(super) async fn warm(
-        self: &Arc<Self>,
-        config: &SenderConfig,
-        config_path: &str,
-        input: AgyWarmPreparation,
-        deadline: Instant,
-    ) -> Result<Response, AppError> {
-        let value = json!({"schema_version":1,"type":"warm","request_id":input.request_id,
-            "account_id":input.account_id,"environment_id":input.environment_id,
-            "environment_generation":input.generation,"credential_snapshot":input.credential_snapshot,
-            "deadline_unix_ms":input.deadline_unix_ms,"capture_enabled":input.capture_enabled});
-        // 零只用于服务作业的撤销归属。业务私有入口要求正调用方 ID。
-        self.run_job(config, config_path, input.request_id, 0, value, deadline)
-            .await
     }
 
     async fn run_job(
@@ -964,7 +909,8 @@ impl AgyPool {
         }
     }
 
-    /// 按受信配置应用容量，并核对监督器回执。@param config_path 私有配置入口。@param authorize 当前请求的绑定校验。@return 已实际应用的物理上限。
+    /// 按受信配置核对容量控制权限；AGY V2 须停机后调整容量，已退役 V1/1.5.9 内核拒绝在线调容。
+    /// @param config_path 私有配置入口。@param authorize 当前请求的绑定校验。@return 固定拒绝结果。
     pub(super) async fn apply_capacity(
         self: &Arc<Self>,
         config_path: &str,
@@ -977,24 +923,9 @@ impl AgyPool {
         if selected.is_tui() {
             return Err(AppError::Conflict("AGY V2 环境停止后可调整容量".into()));
         }
-        let target = selected.max_workers;
-        let mut state = self.admission().await;
-        let controller = self.controller(&config, config_path, &mut state).await?;
-        drop(state);
-        let result = controller
-            .query(
-                json!({"schema_version":1,"type":"capacity","max_workers":target,
-                "restore_allowed":restore_allowed(config_path)?}),
-            )
-            .await?;
-        if result["type"] != "capacity_applied"
-            || result["max_workers"].as_u64() != Some(target as u64)
-        {
-            return Err(AppError::ServiceUnavailable(
-                "AGY发送器暂不支持在线调整，请先升级运行环境".into(),
-            ));
-        }
-        Ok(target)
+        Err(AppError::TuiSenderUnavailable(
+            "AGY V1 / 1.5.9 请求内核已退役，请切换或重建为 1.5.20 V2".into(),
+        ))
     }
 
     /// 查询已有监督器的实际状态，保持休眠环境。@param config 当前绑定配置。@return 只读资源分项或当前状态。
@@ -1084,7 +1015,7 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> IoResult<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::agy_contract::AGY_CANDIDATE_SHA256;
+    use crate::service::agy_contract::{AGY_CANDIDATE_SHA256, AGY_SOURCE_SHA256};
     use axum::body::to_bytes;
     use scopeguard::guard;
     use std::env::temp_dir;
@@ -1271,7 +1202,7 @@ for line in sys.stdin:
             registered.work_root = format!("/native/agy/kernels/{revision}");
             let pool = Arc::new(AgyPool::default());
             let controller =
-                AgyPool::start_controller(&fixture, false, controller_identity(&config).unwrap())
+                AgyPool::start_controller(&fixture, controller_identity(&config).unwrap())
                     .await
                     .unwrap();
             pool.state.lock().await.controller = Some(controller);
@@ -1339,7 +1270,7 @@ for line in sys.stdin:
         );
         let config = supervisor_fixture(&root);
         let pool = Arc::new(AgyPool::default());
-        let old = AgyPool::start_controller(&config, true, "synthetic".into())
+        let old = AgyPool::start_controller(&config, "synthetic".into())
             .await
             .unwrap();
         pool.state.lock().await.controller = Some(old.clone());
@@ -1357,7 +1288,7 @@ for line in sys.stdin:
             let config = config.clone();
             tokio::spawn(async move {
                 let mut state = pool.admission().await;
-                let fresh = AgyPool::start_controller(&config, true, "synthetic".into())
+                let fresh = AgyPool::start_controller(&config, "synthetic".into())
                     .await
                     .unwrap();
                 state.controller = Some(fresh.clone());
@@ -1391,7 +1322,7 @@ for line in sys.stdin:
         );
         let config = supervisor_fixture(&root);
         let pool = Arc::new(AgyPool::default());
-        let controller = AgyPool::start_controller(&config, true, "synthetic".into())
+        let controller = AgyPool::start_controller(&config, "synthetic".into())
             .await
             .unwrap();
         pool.state.lock().await.controller = Some(controller.clone());

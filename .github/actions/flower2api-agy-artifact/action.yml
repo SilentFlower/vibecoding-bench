@@ -1,16 +1,8 @@
-name: flower2api AGY 固定处理产物
-description: 核对内置 AGY 授权执行体及两个内核共用的官方 1.5.20 执行体
+name: flower2api AGY 官方执行体
+description: 核对并准备 AGY 1.5.20 统一授权与 V2 请求执行体
 runs:
   using: composite
   steps:
-    - name: 恢复AGY处理产物
-      uses: actions/cache@v5
-      with:
-        path: ${{ runner.temp }}/agy159/agy-execution-linux-x64.xz
-        key: agy159-linux-x64-22ade718c0914d0a7ea14cac1e1575a78e0c8a7b337f49f3ff5c729291f7cfea
-    - name: 核验处理产物并准备镜像输入
-      shell: bash
-      run: python3 deploy/flower2api/agy_artifact.py prepare --directory "$RUNNER_TEMP/agy159"
-    - name: 准备两个内核共用的官方 AGY 1.5.20 执行体
+    - name: 准备官方 AGY 1.5.20 执行体
       shell: bash
       run: python3 deploy/flower2api/agy_artifact.py prepare-candidate --directory "$RUNNER_TEMP/agy1520"

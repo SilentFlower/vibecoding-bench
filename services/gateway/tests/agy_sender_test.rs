@@ -75,7 +75,7 @@ fn fixture() -> (PathBuf, PathBuf, Value) {
     (path, root, request)
 }
 
-/// 校验受信证明和环境代次，拒绝路径不创建原生工作目录。@return 无。
+/// 校验受信证明和环境代次，拒绝路径走真实 generate 入口且不创建原生工作目录。@return 无。
 #[tokio::test]
 async fn authentication_binding_and_snapshot_fail_before_native_preparation() {
     let (path, root, original) = fixture();
@@ -85,7 +85,7 @@ async fn authentication_binding_and_snapshot_fail_before_native_preparation() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/internal/agy/prepare")
+                .uri("/internal/agy/generate")
                 .header("content-type", "application/json")
                 .body(Body::from(original.to_string()))
                 .unwrap(),
@@ -107,7 +107,7 @@ async fn authentication_binding_and_snapshot_fail_before_native_preparation() {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/internal/agy/prepare")
+                    .uri("/internal/agy/generate")
                     .header(
                         "authorization",
                         "Bearer synthetic-service-secret-at-least-32-bytes",
@@ -119,6 +119,29 @@ async fn authentication_binding_and_snapshot_fail_before_native_preparation() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{changes}");
+    }
+    // 已退役的 V1 prepare/warm 路由在鉴权后直接返回明确拒绝状态，不触碰原生工作目录。
+    for (uri, expected) in [
+        ("/internal/agy/prepare", StatusCode::BAD_REQUEST),
+        ("/internal/agy/warm", StatusCode::CONFLICT),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(
+                        "authorization",
+                        "Bearer synthetic-service-secret-at-least-32-bytes",
+                    )
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{uri}");
     }
     assert!(!root.join("native").exists());
     fs::remove_dir_all(root).unwrap();
@@ -268,7 +291,7 @@ async fn system_prompt_extension_defaults_off_and_rejects_unknown_rules() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/internal/agy/prepare")
+                .uri("/internal/agy/generate")
                 .header(
                     "authorization",
                     "Bearer synthetic-service-secret-at-least-32-bytes",

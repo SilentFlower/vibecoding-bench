@@ -26,7 +26,7 @@ import main
 from account_isolation import ISOLATION_VERSION, role_labels
 from account_runtime import AccountRuntime, derive_v3_fingerprint
 from agy_artifact import REPO, prepare_registration
-from agy_auth import CANDIDATE_BINARY, CANDIDATE_BYTES, CANDIDATE_LABEL, CANDIDATE_SHA256, SOURCE_SHA256
+from agy_auth import CANDIDATE_BINARY, CANDIDATE_BYTES, CANDIDATE_LABEL, CANDIDATE_SHA256, LEGACY_SOURCE_SHA256
 from agy_environment import lookup_environment, register, transport
 from agy_kernel import (
     KERNEL_FOLDER, _identity, _read_registration, candidate_receipt, configured_paths, force_switch_lease,
@@ -69,7 +69,7 @@ class AgyKernelSelectionTests(unittest.TestCase):
             CANDIDATE_LABEL: 'agy,agy_tui', 'vibebench.agy-tool-continuation-protocol': '1',
             'vibebench.agy-progress-prompt-protocol': '1',
             'vibebench.agy-subagent-prompt-protocol': '1',
-            'vibebench.agy-runtime-protocol': '1', 'vibebench.agy-runtime-source-sha256': SOURCE_SHA256}
+            'vibebench.agy-runtime-protocol': '1', 'vibebench.agy-runtime-source-sha256': CANDIDATE_SHA256}
         if self.image_name:
             self.docker = docker.DockerClient(base_url='unix:///var/run/docker.sock')
             self.addCleanup(self.docker.close)
@@ -460,7 +460,7 @@ class AgyKernelSelectionTests(unittest.TestCase):
         self.runtime._write_sender_config(legacy, {'binding': {'account_id': 20,
             'environment_id': legacy['environment_id'], 'generation': legacy['generation'],
             'release_id': self.labels['vibebench.release']},
-            'agy': {'module_root': '/opt/v3/python', 'source_sha256': SOURCE_SHA256}})
+            'agy': {'module_root': '/opt/v3/python', 'source_sha256': LEGACY_SOURCE_SHA256}})
         target_release = 'synthetic-agy-next'
         target_image = SimpleNamespace(id='synthetic-target', attrs={'Config': {'Labels': {
             **self.labels, 'vibebench.release': target_release, CANDIDATE_LABEL: 'agy_tui'}}})

@@ -1,4 +1,4 @@
-"""检查镜像验收绑定正式清单并显式使用镜像包。"""
+"""检查镜像验收绑定正式清单、验证 V2 运行依赖，并核对历史 1.5.9 回退清单兼容。"""
 import json
 import tempfile
 import unittest
@@ -6,21 +6,24 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agy_artifact import REGISTRATION_IMAGE_PATH, REGISTRATION_SHA256
-from agy_auth import CANDIDATE_BINARY, CANDIDATE_BYTES, CANDIDATE_SHA256, SOURCE_BYTES, SOURCE_SHA256
+from agy_auth import (
+    CANDIDATE_BINARY, CANDIDATE_BYTES, CANDIDATE_LABEL, CANDIDATE_SHA256, CANDIDATE_VERSION,
+    LEGACY_BINARY, LEGACY_SOURCE_BYTES, LEGACY_SOURCE_SHA256,
+)
 import verify_agy_images as verifier
 
 
 class AgyImageTests(unittest.TestCase):
-    """覆盖验收顺序和处理产物缺失的发布前拒绝。"""
+    """覆盖验收顺序、1.5.20 统一资产校验、V2 依赖守卫与历史回退清单兼容。"""
 
     def setUp(self) -> None:
         """建立独立的同批引用。@return 无。"""
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.manifest = Path(temporary.name) / 'manifest.json'
-        self.value = {'agy_auth': {'available': True, 'source_version': '1.5.9', 'bytes': SOURCE_BYTES, 'sha256': SOURCE_SHA256},
-            'agy_native_candidate': {'available': True, 'source_version': '1.5.20', 'bytes': CANDIDATE_BYTES,
-                'sha256': CANDIDATE_SHA256},
+        asset = {'available': True, 'source_version': CANDIDATE_VERSION,
+                 'bytes': CANDIDATE_BYTES, 'sha256': CANDIDATE_SHA256}
+        self.value = {'agy_auth': dict(asset), 'agy_native_candidate': dict(asset),
             'images': {role: {'reference': 'synthetic-' + role} for role in ('control', 'account')}}
         self.manifest.write_text(json.dumps(self.value))
 
@@ -39,19 +42,25 @@ class AgyImageTests(unittest.TestCase):
         self.assertEqual(probe.call_args_list[1].kwargs, {'crash': True, 'image_package': True})
         self.assertTrue(result['passed'])
 
-    def test_missing_asset_stops_before_any_container(self) -> None:
-        """能力声明缺失时，实际容器验收也保持零启动。@return 无。"""
-        for key in ('agy_auth', 'agy_native_candidate'):
-            with self.subTest(key=key), patch.object(verifier.manage, 'command') as command, \
+    def test_missing_or_legacy_auth_asset_stops_before_any_container(self) -> None:
+        """能力声明缺失或仍声明已退役 1.5.9 时，发行验收保持零容器启动。@return 无。"""
+        cases = [
+            {name: value for name, value in self.value.items() if name != 'agy_auth'},
+            {name: value for name, value in self.value.items() if name != 'agy_native_candidate'},
+            {**self.value, 'agy_auth': {'available': True, 'source_version': '1.5.9',
+                'bytes': LEGACY_SOURCE_BYTES, 'sha256': LEGACY_SOURCE_SHA256}},
+        ]
+        for index, payload in enumerate(cases):
+            with self.subTest(case=index), patch.object(verifier.manage, 'command') as command, \
                     patch.object(verifier, 'native_probe') as probe:
-                self.manifest.write_text(json.dumps({name: value for name, value in self.value.items() if name != key}))
+                self.manifest.write_text(json.dumps(payload))
                 with self.assertRaisesRegex(ValueError, 'AGY'):
                     verifier.verify_images(self.manifest)
                 command.assert_not_called()
                 probe.assert_not_called()
 
-    def test_candidate_image_checks_executable_and_registration_bundle(self) -> None:
-        """账号镜像验收核对执行体和可提取的登记归档。@return 无。"""
+    def test_candidate_image_checks_executable_pillow_homoglyph_and_no_legacy_v1(self) -> None:
+        """账号镜像验收核对 1.5.20 执行体、GIF 解码、同形体规则、登记归档及退役制品已清除。@return 无。"""
         with patch.object(verifier.manage, 'inspect_images'), patch.object(verifier.manage, 'command') as command, \
                 patch.object(verifier, 'native_probe', return_value={'passed': True}):
             self.assertTrue(verifier.verify_images(self.manifest)['passed'])
@@ -63,24 +72,29 @@ class AgyImageTests(unittest.TestCase):
         self.assertIn(CANDIDATE_SHA256, account)
         self.assertIn(REGISTRATION_IMAGE_PATH, account)
         self.assertIn(REGISTRATION_SHA256, account)
+        self.assertIn(verifier.HOMOGLYPH_RULE_PATH, account)
+        self.assertIn(verifier.HOMOGLYPH_RULE_SHA256, account)
+        self.assertIn('format="GIF"', account)
+        self.assertIn('decoded.seek(index)', account)
+        self.assertIn('format="PNG"', account)
+        self.assertIn(LEGACY_BINARY, account)
+        self.assertIn('observer-c', account)
         compile(account, '<account-verify>', 'exec')
 
-    def test_inspect_images_accepts_dual_and_v2_only_candidate_labels_and_rejects_v1_only(self) -> None:
-        """宿主机镜像校验同时兼容旧双后端标签与未来单 V2 标签，但拒绝仅声明 V1。@return 无。"""
-        from agy_auth import CANDIDATE_LABEL
+    def test_inspect_images_accepts_new_1520_and_legacy_159_manifests_and_rejects_v1_only(self) -> None:
+        """宿主机镜像校验同时接受新版 1.5.20/agy_tui 与历史 1.5.9/agy,agy_tui 清单，但拒绝仅声明 V1。@return 无。"""
+        def run_case(auth_asset: dict, label_sha: str, candidate_label: str) -> None:
+            manifest = {
+                'schema': 3, 'layout_version': 2, 'release': 'ci-1-1', 'parent_revision': 'p' * 40, 'gateway_revision': 'g' * 40,
+                'credential_ownership_protocol': 1, 'system_update_protocol': 1,
+                'agy_auth': auth_asset, 'agy_native_candidate': self.value['agy_native_candidate'],
+                'images': {
+                    'control': {'reference': 'ghcr.io/silentflower/flower2api-control:v3-ci-1-1', 'digest': 'sha256:' + '1' * 64},
+                    'account': {'reference': 'ghcr.io/silentflower/flower2api-account:v3-ci-1-1', 'digest': 'sha256:' + '2' * 64},
+                },
+            }
+            self.manifest.write_text(json.dumps(manifest))
 
-        manifest = {
-            'schema': 3, 'layout_version': 2, 'release': 'ci-1-1', 'parent_revision': 'p' * 40, 'gateway_revision': 'g' * 40,
-            'credential_ownership_protocol': 1, 'system_update_protocol': 1,
-            'agy_auth': self.value['agy_auth'], 'agy_native_candidate': self.value['agy_native_candidate'],
-            'images': {
-                'control': {'reference': 'ghcr.io/silentflower/flower2api-control:v3-ci-1-1', 'digest': 'sha256:' + '1' * 64},
-                'account': {'reference': 'ghcr.io/silentflower/flower2api-account:v3-ci-1-1', 'digest': 'sha256:' + '2' * 64},
-            },
-        }
-        self.manifest.write_text(json.dumps(manifest))
-
-        def inspect_output(candidate_label: str):
             def fake_command(*args, **kwargs):
                 ref = args[-1]
                 role = 'control' if 'control' in ref else 'account'
@@ -92,17 +106,21 @@ class AgyImageTests(unittest.TestCase):
                 }
                 if role == 'account':
                     labels.update({
-                        'vibebench.agy-auth-source-sha256': SOURCE_SHA256,
-                        'vibebench.agy-runtime-source-sha256': SOURCE_SHA256,
+                        'vibebench.agy-auth-source-sha256': label_sha,
+                        'vibebench.agy-runtime-source-sha256': label_sha,
                         CANDIDATE_LABEL: candidate_label,
                     })
                 return json.dumps([{'Id': manifest['images'][role]['digest'], 'Config': {'Labels': labels}}])
-            return fake_command
 
-        for accepted in ('agy,agy_tui', 'agy_tui'):
-            with self.subTest(label=accepted), patch.object(verifier.manage, 'command', side_effect=inspect_output(accepted)):
+            with patch.object(verifier.manage, 'command', side_effect=fake_command):
                 verifier.manage.inspect_images(verifier.manage._manifest_values(self.manifest))
+
+        legacy_auth = {'available': True, 'source_version': '1.5.9',
+                       'bytes': LEGACY_SOURCE_BYTES, 'sha256': LEGACY_SOURCE_SHA256}
+        # 新版 1.5.20 镜像（仅 agy_tui）及历史 1.5.9 回退镜像（agy,agy_tui）均应通过核验。
+        run_case(self.value['agy_auth'], CANDIDATE_SHA256, 'agy_tui')
+        run_case(legacy_auth, LEGACY_SOURCE_SHA256, 'agy,agy_tui')
         for rejected in ('agy', ''):
-            with self.subTest(rejected=rejected), patch.object(verifier.manage, 'command', side_effect=inspect_output(rejected)):
+            with self.subTest(rejected=rejected):
                 with self.assertRaisesRegex(ValueError, '1.5.20 候选执行能力'):
-                    verifier.manage.inspect_images(verifier.manage._manifest_values(self.manifest))
+                    run_case(self.value['agy_auth'], CANDIDATE_SHA256, rejected)

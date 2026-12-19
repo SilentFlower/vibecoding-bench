@@ -15,7 +15,9 @@ from system_release import REPO, create_index, create_release, data_contracts, s
 from system_update_contract import REPOSITORY, ReleaseRedirect, compatible_data, fetch_bytes, fetch_repository_file, safe_read, strict_json, validate_index, validate_operation, validate_release, verify_signed
 from native_sender import LEGACY_RECORD
 from runtime_names import image_reference, account_rebuild_required
-from agy_auth import CANDIDATE_BYTES, CANDIDATE_SHA256, CANDIDATE_VERSION, SOURCE_BYTES, SOURCE_SHA256
+from agy_auth import (
+    CANDIDATE_BYTES, CANDIDATE_SHA256, CANDIDATE_VERSION, LEGACY_SOURCE_BYTES, LEGACY_SOURCE_SHA256,
+)
 
 
 class SystemReleaseTests(unittest.TestCase):
@@ -38,13 +40,13 @@ class SystemReleaseTests(unittest.TestCase):
                          hashlib.sha256((output / 'v3.json').read_bytes()).hexdigest())
 
     def test_agy_asset_changes_select_account_image_with_historical_default(self) -> None:
-        """同源码制品启停均切换账号镜像，历史缺省与显式未提供一致。@return 无。"""
+        """同源码制品启停均切换账号镜像，历史缺省与显式未提供一致，并兼容 1.5.20 与历史 1.5.9 资产。@return 无。"""
         previous = self.release['account']
         for available in [False, True]:
             build = copy.deepcopy(self.build)
-            build['agy_auth'] = {'available': available, 'source_version': '1.5.9',
-                'sha256': SOURCE_SHA256 if available else ''}
-            if available: build['agy_auth']['bytes'] = SOURCE_BYTES
+            build['agy_auth'] = {'available': available, 'source_version': CANDIDATE_VERSION,
+                'sha256': CANDIDATE_SHA256 if available else ''}
+            if available: build['agy_auth']['bytes'] = CANDIDATE_BYTES
             self.manifest.write_text(json.dumps(build))
             release = create_release(self.manifest, self.policy, self.root / ('with-asset' if available else 'without-asset'),
                 self.key, [11, 1], '合成制品切换')
@@ -54,14 +56,22 @@ class SystemReleaseTests(unittest.TestCase):
             raw = (self.root / ('with-asset' if available else 'without-asset') / 'system-release.json').read_bytes()
             signature = (self.root / ('with-asset' if available else 'without-asset') / 'system-release.sig').read_bytes()
             self.assertEqual(validate_release(verify_signed(raw, signature, self.public)), release)
+        # 历史 1.5.9 发行清单仍可被读取校验以支持回退。
+        legacy_build = copy.deepcopy(self.build)
+        legacy_build['agy_auth'] = {'available': True, 'source_version': '1.5.9',
+            'bytes': LEGACY_SOURCE_BYTES, 'sha256': LEGACY_SOURCE_SHA256}
+        self.manifest.write_text(json.dumps(legacy_build))
+        legacy_release = create_release(self.manifest, self.policy, self.root / 'legacy-asset',
+            self.key, [12, 1], '历史 1.5.9 兼容校验')
+        self.assertTrue(account_rebuild_required(previous, legacy_release['account']))
 
     def test_agy_registration_change_selects_new_account_image(self) -> None:
         """仅登记包变化时应选用新的账号镜像。@return 无。"""
         build = copy.deepcopy(self.build)
-        build['agy_auth'] = {'available': True, 'source_version': '1.5.9',
-            'bytes': SOURCE_BYTES, 'sha256': SOURCE_SHA256}
-        build['agy_native_candidate'] = {'available': True, 'source_version': CANDIDATE_VERSION,
+        asset = {'available': True, 'source_version': CANDIDATE_VERSION,
             'bytes': CANDIDATE_BYTES, 'sha256': CANDIDATE_SHA256}
+        build['agy_auth'] = dict(asset)
+        build['agy_native_candidate'] = dict(asset)
         self.manifest.write_text(json.dumps(build))
         original = create_release(self.manifest, self.policy, self.root / 'original-registration',
             self.key, [11, 1], '合成原内核登记包')
@@ -73,9 +83,10 @@ class SystemReleaseTests(unittest.TestCase):
 
     def test_agy_asset_invalid_identity_blocks_release(self) -> None:
         """错误制品声明在签发前拒绝。@return 无。"""
-        for changes in [{'sha256': 'a'*64}, {'bytes': 1}, {'available': 'true'}]:
+        for changes in [{'sha256': 'a'*64}, {'bytes': 1}, {'available': 'true'}, {'source_version': '1.5.19'}]:
             build = copy.deepcopy(self.build)
-            build['agy_auth'] = dict(available=True, source_version='1.5.9', sha256=SOURCE_SHA256, bytes=SOURCE_BYTES)
+            build['agy_auth'] = dict(available=True, source_version=CANDIDATE_VERSION,
+                                     sha256=CANDIDATE_SHA256, bytes=CANDIDATE_BYTES)
             build['agy_auth'].update(changes)
             self.manifest.write_text(json.dumps(build))
             with self.assertRaises(ValueError):

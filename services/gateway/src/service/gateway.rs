@@ -589,10 +589,7 @@ impl GatewayService {
             tui_pressure_reclaim_secs: RwLock::new(DEFAULT_TUI_V2_PRESSURE_RECLAIM_SECS),
             native_signature_repairs: NativeSignatureRepairs::default(),
             session_policy_block_svc: Arc::new(SessionPolicyBlockService::new(&settings_store)),
-            native_prewarmer: NativePrewarmer::new(
-                account_svc.clone(),
-                request_diagnostics_config.clone(),
-            ),
+            native_prewarmer: NativePrewarmer::new(account_svc.clone()),
             account_svc,
             rewriter,
             usage_store,

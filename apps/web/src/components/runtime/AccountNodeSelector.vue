@@ -84,7 +84,7 @@ onUnmounted(() => { alive = false; generation++; request?.abort(); lifecycle.abo
     <p v-if="message" role="status">{{ message }}</p>
     <p v-if="error && !confirming" class="assignment-error" role="alert">{{ error }}</p>
     <footer><Button variant="outline" :disabled="!selectedAccount || loading || saving || migrationBusy" @click="readAssignment">重新读取归属</Button><Button v-if="!selectedAgy" :disabled="!assignment || !selectedNode || Number(selectedNode) === assignment.node_id || loading || saving || migrationBusy || assignment.phase !== 'ready'" @click="error = ''; confirming = true">保存首次执行节点</Button></footer>
-    <AccountNodeMigration v-if="assignment" :key="selectedAccount" :assignment="assignment" :account-name="accountName" :agy="selectedAgy" :version="selectedAgy ? '1.5.9' : currentAccount?.effective_claude_code_version" :target="currentNode" @busy="migrationBusy = $event" @changed="readAssignment(); emit('changed')" />
+    <AccountNodeMigration v-if="assignment" :key="selectedAccount" :assignment="assignment" :account-name="accountName" :agy="selectedAgy" :version="selectedAgy ? '1.5.20' : currentAccount?.effective_claude_code_version" :target="currentNode" @busy="migrationBusy = $event" @changed="readAssignment(); emit('changed')" />
     <ConfirmationDialog :open="confirming" title="设置首次执行节点" :message="`将「${accountName}」的首次执行节点设为「${nodeName}」。后续账号环境和工程资料保存在该节点。`" confirm-label="保存节点" :busy="saving" :error="error" @confirm="save" @cancel="confirming = false" />
   </section>
 </template>

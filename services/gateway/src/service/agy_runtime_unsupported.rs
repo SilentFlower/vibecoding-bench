@@ -5,7 +5,7 @@ use tokio::time::Instant;
 
 use crate::error::AppError;
 use crate::service::agy_contract::{
-    AgyOperation, AgySubmission, AgyToolCompletion, AgyWarmPreparation,
+    AgyOperation, AgySession, AgySubmission, AgyToolCompletion,
 };
 use crate::service::runtime_transport::SenderConfig;
 
@@ -16,6 +16,19 @@ pub struct AgyPool;
 impl AgyPool {
     /// 收口无执行体的平台。@return 空池已结束。
     pub(super) async fn shutdown_idle(&self) {}
+
+    /// 拒绝非目标平台的请求取消。@param _request_id 原尝试。@param _api_token_id 原调用方。
+    /// @param _first_output_timeout 首输出超时标记。@return 固定不可用错误。
+    pub(crate) async fn cancel(
+        &self,
+        _request_id: &str,
+        _api_token_id: i64,
+        _first_output_timeout: bool,
+    ) -> Result<(), AppError> {
+        Err(AppError::ServiceUnavailable(
+            "AGY内核需要Linux x86_64环境".into(),
+        ))
+    }
 
     /// 拒绝非目标平台的工具回填。@param input 原输入。@param deadline 原截止。@return 固定错误。
     pub async fn finish_tools(
@@ -35,23 +48,9 @@ impl AgyPool {
         _submission: AgySubmission,
         _deadline: Instant,
         _operation: AgyOperation,
-        _session: Option<&str>,
+        _session: Option<AgySession<'_>>,
         _previous_tool_attempt: Option<(&str, Option<&str>)>,
         _project_text: bool,
-    ) -> Result<Response, AppError> {
-        Err(AppError::ServiceUnavailable(
-            "AGY内核需要Linux x86_64环境".into(),
-        ))
-    }
-
-    /// 拒绝非目标平台的预热。@param config 账号配置。@param config_path 私有配置。
-    /// @param input 准备信封。@param deadline 原截止。@return 固定不可用错误。
-    pub(super) async fn warm(
-        &self,
-        _config: &SenderConfig,
-        _config_path: &str,
-        _input: AgyWarmPreparation,
-        _deadline: Instant,
     ) -> Result<Response, AppError> {
         Err(AppError::ServiceUnavailable(
             "AGY内核需要Linux x86_64环境".into(),

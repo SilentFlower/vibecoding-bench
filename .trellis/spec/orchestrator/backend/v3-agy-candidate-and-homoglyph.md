@@ -11,11 +11,11 @@ triggers: [AGY 1.5.20候选登记, 改选, 系统文本同形体策略]
 
 ### 1. Scope / Trigger
 
-- 修改账号「请求内核」、平台换批与角色重建、候选配套构建、镜像恢复、发送器执行配置或 V2 回执时适用。`1.5.20 V2`（`backend=agy_tui`）是唯一现役请求内核，`1.5.9` 与 `1.5.20 V1` 请求内核均已退役；`1.5.9` 执行体本阶段仍保留在独立 OAuth 授权制品链中以兼容旧镜像升级与回退。
+- 修改账号「请求内核」、平台换批与角色重建、候选配套构建、镜像恢复、发送器执行配置或 V2 回执时适用。`1.5.20 V2`（`backend=agy_tui`）是唯一现役请求内核，官方 `/usr/local/bin/agy-1.5.20` 同时承担 OAuth 授权与请求执行；`1.5.9` 二进制、`agy-runtime-build` C 编译层、`agy-criu` 及 `1.5.20 V1` 请求内核均已物理清理。
 
 ### 2. Signatures
 
-- `python3 -B deploy/flower2api/agy_artifact.py prepare-registration --directory <目录>` 从当前源码重建单 V2 登记归档，返回 `{path:string,sha256:string}`。`manage.py build --agy-candidate-version 1.5.20` 调用相同构建逻辑，`V3_AGY_AUTH_ASSET` 和 `V3_AGY_NATIVE_CANDIDATE_ASSET` 分别提供已核对的 1.5.9 和 1.5.20 执行体。
+- `python3 -B deploy/flower2api/agy_artifact.py prepare-registration --directory <目录>` 从当前源码重建单 V2 登记归档，返回 `{path:string,sha256:string}`。`manage.py build --agy-candidate-version 1.5.20` 通过 `V3_AGY_NATIVE_CANDIDATE_ASSET` 单次暂存官方 `1.5.20` 执行体，生成统一 `1.5.20` 的 `agy_auth` 与 `agy_native_candidate` 清单字段并打包单 V2 登记归档。
 - V2 在就绪事件声明 `agy_subagent_prompt_protocol=1`。编排器同时核对账号镜像的 `vibebench.agy-subagent-prompt-protocol=1` 标签和所选内核的 `subagent_prompt.py` 才在传输绑定声明该能力。V2 将 `effective_subagent_prompt` 写入 `session.json`，续问、冷恢复和热工具回填复用它。
 - 宿主管理员运行 `sudo python3 -B deploy/flower2api/manage.py stage-agy-kernel --env <部署配置> --environment-id <环境> --source <agy_runtime目录>`，返回 `{environment_id:string,kernel:string}`。仅允许登记现役 V2 包（`protocol_version=2`、`backend=agy_tui`），写入 `bench/environments/<环境>/runtime/sender/agy-kernels/<摘要>`。
 - 管理入口 GET／POST `/runtime/api/environments/{environment_id}/agy-kernel` 桥接到编排 `/api/environments/{environment_id}/agy-kernel`，环境标识为 32 位小写十六进制。摘要改选必填 `expected_generation:StrictInt`、`expected_kernel:StrictStr|null`、`kernel:StrictStr|null`。生效目标为 64 位小写十六进制的现役 V2 登记；`kernel:null` 或历史 V1 摘要返回 409 与退役提示（`RETIRED_KERNEL_ERROR`）。预设只接收 `1.5.20-v2`（提交 `1.5.9` 或 `1.5.20-v1` 返回 422）。
@@ -27,9 +27,9 @@ triggers: [AGY 1.5.20候选登记, 改选, 系统文本同形体策略]
 
 - 现役内核使用 `/usr/local/bin/agy-1.5.20`，执行体为 281662176 字节，SHA-256 `f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48`。模块根 `/run/v3/agy-kernels/<摘要>` 与工作根 `/native/agy/kernels/<摘要>` 必须成对。
 - V2 清单固定使用 `backend=agy_tui`、`source_version=1.5.20` 及协议 2。将清单按键排序、用紧凑 JSON 序列化后计算登记 SHA-256。V2 在发送器配置及回执使用 `adapter_revision` 保存该摘要。
-- **标签扩展-收缩兼容**：`manage.py inspect_images` 与编排器均按 `agy_tui in vibebench.agy-runtime-1520-candidates.split(',')` 核对能力（同时兼容旧 `agy,agy_tui` 与未来 `agy_tui`），本阶段构建仍发射 `agy,agy_tui` 以确保现网旧宿主机更新器离线/在线升级兼容。混合版本期间运行在旧版双内核镜像上的存量 V1 账号热切 V2 时，`prepare_preset` 先核验旧运行容器镜像声明 `agy_tui`，再从当前批次目标镜像（`runtime.image`）提取单 V2 登记包并由 `_probe_running` 在旧容器内复检。
-- 首次创建及原 `1.5.9` / `1.5.20 V1` 角色下一次唤醒、重建、跨节点导入或平台滚动更新时，`request_kernel` 自动从目标镜像核验并登记唯一现役的 `1.5.20 V2`。现役 V2 选择保留原摘要。平台滚动更新和受证重建在拆除旧角色前核对实际配套内容，新的传输绑定记录目标镜像批次与环境代次。
-- 请求发送器在建立新作业控制器前经 `if !native.is_tui()` 统一拒绝 `1.5.9` 与 `1.5.20 V1`（`AgySenderConfig::validate()` 仍允许解析旧协议 1 配置供 `/internal/status`、取消及对账）。已保存的 `1.5.9` 与 `1.5.20-v1` 待切记录由后台对账先释放原网关排他许可再落盘 `RETIRED_KERNEL_ERROR`。中央 `select_kernel` 在持租和向旧远端节点派发 `kernel-apply` 前先核对目录实现并拒绝退役 V1 目标。
+- **标签收缩与兼容读取**：构建仅发射 `vibebench.agy-runtime-1520-candidates=agy_tui`，`vibebench.agy-auth-source-sha256` 与 `vibebench.agy-runtime-source-sha256` 统一绑定 `1.5.20` 摘要，移除 `vibebench.agy-criu` 标签（AGY 发送器固定以非特权 `1001:1001` 启动）。读侧 `manage.py inspect_images`、`auth_asset_identity()` 与编排器继续按 `agy_tui in labels.split(',')` 核验能力并向后兼容读取历史 `1.5.9` 发行清单，支持整批回退。混合版本期间运行在旧版双内核镜像上的存量 V1 账号热切 V2 时，`prepare_preset` 先核验旧运行容器镜像声明 `agy_tui`，再从当前批次目标镜像（`runtime.image`）提取单 V2 登记包并由 `_probe_running` 在旧容器内复检；`_receipt(..., verify=True)` 保留存量 V1 目录只读核验确保滚动重建自动收敛 V2。
+- 首次创建及原 `1.5.9` / `1.5.20 V1` 角色下一次唤醒、重建、跨节点导入或平台滚动更新时，`request_kernel` 自动从目标镜像核验并登记唯一现役的 `1.5.20 V2`。现役 V2 选择保留原摘要。平台滚动更新和受证重建在拆除旧角色前核对实际配套内容，新的传输绑定记录目标镜像批次与环境代次。跨节点迁移前端默认提交 `version='1.5.20'`，共享 Schema 与 `AgyMigrationCoordinator` 同时放行 `('1.5.20', '1.5.9')` 兼容升级窗口旧前端缓存。
+- 请求发送器在建立新作业控制器前经 `if !native.is_tui()` 统一拒绝 `1.5.9` 与 `1.5.20 V1`（`AgySenderConfig::validate()` 仍允许解析旧协议 1 配置供 `/internal/status`、取消及对账）；`/internal/agy/warm` 与 `/internal/agy/prepare` 在鉴权后直接返回 409/400 明确拒绝，后台准备对非 `agy_tui` 老环境回报 `agy_retired_kernel`。已保存的 `1.5.9` 与 `1.5.20-v1` 待切记录由后台对账先释放原网关排他许可再落盘 `RETIRED_KERNEL_ERROR`。中央 `select_kernel` 在持租和向旧远端节点派发 `kernel-apply` 前先核对目录实现并拒绝退役 V1 目标。
 - V2 监督事件沿 `protocol=agy-account-supervisor`、`schema_version=1` 核对原账号、环境、代次、来源、后端、协议和适配修订。就绪核对环境登记摘要。配置受信账号目录后，只有带具体作业 UUID 的 `native_event`、`job_finalized` 或 `rejected` 可报告该作业的其他有效修订。诊断只按合法修订建立执行身份。缺少该证据的尝试保持未知。
 - 待切记录由后台对账强制收口。`force_switch_lease` 先取网关排他许可，新请求在网关排队，原请求最多等待 `FORCE_DRAIN_SECONDS=30`。仍有活动时向所属节点发 `kernel-interrupt`（节点重启原发送器容器），再等 `FORCE_SETTLE_SECONDS=60` 后认领并写入。网关已无活动且发送器仍持有工具等待（`kernel-apply` 回 `busy`）时，在同一排他许可内中断，取最新租约后重新提交一次。两处中断都在开始前续租，阻塞期间每 10 秒续租。`kernel-interrupt` 在节点上重启后最多等 30 秒，直到新发送器能回报活动才返回。超时或旧节点不认识该操作时按 `KernelBusy` 保留待切。管理 POST 只试一次空闲切换；按精确摘要切换（`AgyKernelSelection`）经 `select_kernel` 统一由中央持有网关排他许可并派发 `kernel-apply` 到所属节点，远端节点不直连网关，忙时释放许可返 409，节点回执失联保留许可至到期并返 503。
 - 工具回填的原监督器缺失、已关闭或报告 `previous_tool_turn_missing` 时，发送器返回 `AgyToolTurnMissing`。网关据此标记原工具轮已收口，并按持久历史恢复。

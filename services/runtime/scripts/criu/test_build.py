@@ -43,6 +43,7 @@ class BuildBoundaryTest(unittest.TestCase):
             self.assertEqual((output / 'diagnostics.py').read_bytes(), source.with_name('diagnostics.py').read_bytes())
             manifest = json.loads((output / 'source-manifest.json').read_text())
             self.assertIn('shared_image.py', manifest)
+            self.assertNotIn('agy.py', manifest)
             for name, digest in manifest.items():
                 self.assertEqual(hashlib.sha256((output / name).read_bytes()).hexdigest(), digest)
             self.assertEqual(manifest['memfd-executable.patch'], BUILD.PATCH_SHA256)

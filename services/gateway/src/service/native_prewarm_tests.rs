@@ -134,7 +134,7 @@ async fn agy_account_changes_recheck_prewarm_before_backoff_expires() {
     account.expires_at = Some(expiry);
     store.create(&mut account).await.unwrap();
     let id = account.id;
-    let prewarmer = NativePrewarmer::new(accounts.clone(), Default::default());
+    let prewarmer = NativePrewarmer::new(accounts.clone());
     // 此处只允许真实变更通知触发即时重检，排除启动补偿与周期巡检。
     prewarmer.start_with_retries([3600, 7200, 10800]);
     let status = wait_state(&prewarmer, id, "failed", None).await;
@@ -256,7 +256,7 @@ async fn maintenance_waits_without_failure_and_reopens_promptly() {
         "canonical_env":{},"canonical_prompt_env":{},"canonical_process":{},"billing_mode":"strip",
         "request_backend":"native293","created_at":"2026-11-13T00:00:00Z","updated_at":"2026-11-13T00:00:00Z"})).unwrap();
     store.create(&mut account).await.unwrap();
-    let prewarmer = NativePrewarmer::new(accounts.clone(), Default::default());
+    let prewarmer = NativePrewarmer::new(accounts.clone());
     prewarmer.start_with_retries([0, 1, 2]);
     let status = wait_state(&prewarmer, account.id, "maintenance", None).await;
     assert_eq!(status["reason"], "system_maintenance");
@@ -344,7 +344,7 @@ async fn maintenance_waits_without_failure_and_reopens_promptly() {
 
     drop(prewarmer);
     yield_now().await;
-    let prewarmer = NativePrewarmer::new(accounts.clone(), Default::default());
+    let prewarmer = NativePrewarmer::new(accounts.clone());
     // 首轮已经立即排队。补偿留出间隔，下面的计数可以区分首轮与自动恢复。
     let retries_after_first_probe = [1, 2, 3];
     prewarmer.start_with_retries(retries_after_first_probe);
@@ -358,7 +358,7 @@ async fn maintenance_waits_without_failure_and_reopens_promptly() {
     drop(prewarmer);
     yield_now().await;
     failing.store(true, Ordering::SeqCst);
-    let prewarmer = NativePrewarmer::new(accounts.clone(), Default::default());
+    let prewarmer = NativePrewarmer::new(accounts.clone());
     prewarmer.start_with_retries(retries_after_first_probe);
     let failed = wait_state(&prewarmer, account.id, "failed", None).await;
     assert_eq!(calls.load(Ordering::SeqCst), 4);
@@ -521,7 +521,7 @@ async fn maintenance_waits_without_failure_and_reopens_promptly() {
         set_var("V3_ACCOUNT_RELEASE", "system-ci-1-1");
     }
     let server = spawn(async move { serve(listener, router).await.unwrap() });
-    let prewarmer = NativePrewarmer::new(accounts.clone(), Default::default());
+    let prewarmer = NativePrewarmer::new(accounts.clone());
     prewarmer.start_with_retries([3600, 7200, 10800]);
     timeout(Duration::from_secs(10), submitted_signal.notified())
         .await

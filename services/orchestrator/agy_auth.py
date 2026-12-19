@@ -20,31 +20,42 @@ from urllib.parse import parse_qs, urlsplit
 
 from runtime_files import atomic_json, directory_fd
 
-SOURCE_SHA256 = '39816d49d5ab92229952987225c23ea3fed7580699dcb4a444e0388e0ac1ce43'
-SOURCE_BYTES = 265700040
-BINARY = '/usr/local/bin/agy-1.5.9'
+LEGACY_SOURCE_VERSION = '1.5.9'
+LEGACY_SOURCE_SHA256 = '39816d49d5ab92229952987225c23ea3fed7580699dcb4a444e0388e0ac1ce43'
+LEGACY_SOURCE_BYTES = 265700040
+LEGACY_BINARY = '/usr/local/bin/agy-1.5.9'
 CANDIDATE_VERSION = '1.5.20'
 CANDIDATE_BYTES = 281662176
 CANDIDATE_SHA256 = 'f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48'
 CANDIDATE_BINARY = '/usr/local/bin/agy-1.5.20'
 CANDIDATE_LABEL = 'vibebench.agy-runtime-1520-candidates'
 TUI_BACKEND = 'agy_tui'
-CANDIDATE_BACKENDS = 'agy,' + TUI_BACKEND
+CANDIDATE_BACKENDS = TUI_BACKEND
 TOKEN_PATH = Path('.gemini/antigravity-cli/antigravity-oauth-token')
 TTL_SECONDS = 1800
 
+_KNOWN_AUTH_ASSETS = {
+    CANDIDATE_VERSION: (CANDIDATE_SHA256, CANDIDATE_BYTES),
+    LEGACY_SOURCE_VERSION: (LEGACY_SOURCE_SHA256, LEGACY_SOURCE_BYTES),
+}
+
 
 def auth_asset_identity(value: dict | None) -> dict | None:
-    """核对构建清单中的授权制品身份。@param value 制品记录或历史缺省。@return 已核验身份；未提供制品返回空。"""
+    """核对构建清单中的授权制品身份，兼容读取现役 1.5.20 与历史 1.5.9 发行清单。
+    @param value 制品记录或历史缺省。
+    @return 已核验身份；未提供制品返回空。
+    """
     if value is None:
         return None
     if not isinstance(value, dict) or type(value.get('available')) is not bool:
         raise ValueError('AGY 构建制品声明无效')
     expected = {'available', 'source_version', 'sha256'} | ({'bytes'} if value['available'] else set())
-    if set(value) != expected or value.get('source_version') != '1.5.9':
+    version = value.get('source_version')
+    if set(value) != expected or version not in _KNOWN_AUTH_ASSETS:
         raise ValueError('AGY 构建制品字段或版本无效')
     if value['available']:
-        if value['sha256'] != SOURCE_SHA256 or type(value['bytes']) is not int or value['bytes'] != SOURCE_BYTES:
+        digest, size = _KNOWN_AUTH_ASSETS[version]
+        if value['sha256'] != digest or type(value['bytes']) is not int or value['bytes'] != size:
             raise ValueError('AGY 构建制品身份不匹配')
         return dict(value)
     if value['sha256'] != '':
@@ -61,7 +72,7 @@ def require_auth_asset(value: dict | None) -> dict:
 
 
 def native_candidate_asset_identity(value: dict | None, *, builtin: dict | None) -> dict | None:
-    """核对候选清单。@param value 候选身份。@param builtin 原授权身份。@return 已核验候选或空值。"""
+    """核对候选清单。@param value 候选身份。@param builtin 授权身份。@return 已核验候选或空值。"""
     if value is None:
         return None
     require_auth_asset(builtin)
@@ -84,34 +95,27 @@ def _stage_executable(source: str, target: Path, size: int, sha256: str, descrip
     target.chmod(0o755)
 
 
-def stage_native_candidate(destination: Path, version: str | None, *, builtin: dict) -> dict | None:
-    """装配两个已选内核共用的官方执行体。@param destination 快照目录。@param version 候选版本。@param builtin 已装配授权身份。@return 候选清单或空。"""
-    destination.mkdir(mode=0o700)
-    if version is None:
-        (destination / 'agy-native-candidate-unavailable').touch(mode=0o600)
-        return None
-    if version != CANDIDATE_VERSION:
-        raise ValueError('AGY V1 候选版本无效')
-    value = native_candidate_asset_identity(
-        {'available': True, 'source_version': version, 'bytes': CANDIDATE_BYTES, 'sha256': CANDIDATE_SHA256},
-        builtin=builtin)
-    source = os.environ.get('V3_AGY_NATIVE_CANDIDATE_ASSET')
-    if not source:
-        raise ValueError('请设置 V3_AGY_NATIVE_CANDIDATE_ASSET 提供官方 1.5.20 执行体')
-    _stage_executable(source, destination / Path(CANDIDATE_BINARY).name, CANDIDATE_BYTES,
-                      CANDIDATE_SHA256, '1.5.20 候选执行体')
-    return value
-
-
-def stage_auth_asset(destination: Path, source: str | None = None) -> dict:
-    """冻结可选原生授权制品。@param destination 本次快照目录。@param source 私有固定原版。@return 已核验能力记录。"""
+def stage_native_candidate(destination: Path, version: str | None = None, *, source: str | None = None) -> tuple[dict, dict | None]:
+    """单次暂存官方 1.5.20 统一执行体，并生成授权与候选两份兼容清单字段。
+    @param destination 快照目录。
+    @param version 显式要求的候选版本；缺省且提供制品时自动启用 1.5.20。
+    @param source 可选本地执行体路径；缺省时读取 V3_AGY_NATIVE_CANDIDATE_ASSET。
+    @return (agy_auth 记录, agy_native_candidate 记录或 None)。
+    """
     destination.mkdir(mode=0o700, parents=True, exist_ok=True)
-    source = source or os.environ.get('V3_AGY_AUTH_ASSET')
-    if not source:
-        (destination / 'agy-auth-unavailable').touch(mode=0o600)
-        return {'available': False, 'source_version': '1.5.9', 'sha256': ''}
-    _stage_executable(source, destination / Path(BINARY).name, SOURCE_BYTES, SOURCE_SHA256, '原版授权制品')
-    return {'available': True, 'source_version': '1.5.9', 'sha256': SOURCE_SHA256, 'bytes': SOURCE_BYTES}
+    if version is not None and version != CANDIDATE_VERSION:
+        raise ValueError('AGY 候选版本无效')
+    resolved_source = source if source is not None else os.environ.get('V3_AGY_NATIVE_CANDIDATE_ASSET')
+    if not resolved_source:
+        if version is not None:
+            raise ValueError('请设置 V3_AGY_NATIVE_CANDIDATE_ASSET 提供官方 1.5.20 执行体')
+        (destination / 'agy-native-candidate-unavailable').touch(mode=0o600)
+        return {'available': False, 'source_version': CANDIDATE_VERSION, 'sha256': ''}, None
+    _stage_executable(resolved_source, destination / Path(CANDIDATE_BINARY).name, CANDIDATE_BYTES,
+                      CANDIDATE_SHA256, '1.5.20 执行体')
+    asset = {'available': True, 'source_version': CANDIDATE_VERSION,
+             'bytes': CANDIDATE_BYTES, 'sha256': CANDIDATE_SHA256}
+    return dict(asset), dict(asset)
 
 
 def native_document(value: dict, *, require_refresh: bool = True) -> dict:
@@ -579,14 +583,14 @@ class AgyAuthManager:
         container.remove(force=True)
 
     def _launch(self, folder: Path, state: dict, *, interactive: bool, document: dict | None = None, native_args: list[str] | None = None):
-        """启动固定身份的原生进程，镜像及完整执行体均核验。"""
+        """启动固定身份的 1.5.20 原生进程，镜像及完整执行体均核验。"""
         image = self.client.images.get(self.image)
         labels = image.labels or {}
-        if labels.get('vibebench.agy-auth-source-sha256') != SOURCE_SHA256:
+        # 同时兼容新 1.5.20 镜像与过渡期已带 1.5.20 执行体的历史双内核镜像，运行时始终固定执行 agy-1.5.20。
+        if (TUI_BACKEND not in (labels.get(CANDIDATE_LABEL) or '').split(',')
+                or labels.get('vibebench.agy-auth-source-sha256') not in (CANDIDATE_SHA256, LEGACY_SOURCE_SHA256)):
             raise ValueError('账号镜像尚未提供固定 AGY 授权能力')
-        binary, expected_sha256, source_version = BINARY, SOURCE_SHA256, '1.5.9'
-        if {'agy', TUI_BACKEND}.intersection((labels.get(CANDIDATE_LABEL) or '').split(',')):
-            binary, expected_sha256, source_version = CANDIDATE_BINARY, CANDIDATE_SHA256, CANDIDATE_VERSION
+        binary, expected_sha256, source_version = CANDIDATE_BINARY, CANDIDATE_SHA256, CANDIDATE_VERSION
         home, workspace = folder / 'home', folder / 'workspace'
         home.mkdir(mode=0o700, exist_ok=True)
         workspace.mkdir(mode=0o700, exist_ok=True)
@@ -815,14 +819,6 @@ class AgyAuthManager:
         expiry = datetime.fromisoformat(document['token']['expiry'].replace('Z', '+00:00')).timestamp()
         if expiry <= time.time() + 60:
             raise ValueError('AGY 访问凭据有效期不足')
-        try:
-            image = self.client.images.get(self.image)
-            labels = getattr(image, 'labels', None)
-            if isinstance(labels, dict) and not {'agy', TUI_BACKEND}.intersection(
-                    (labels.get(CANDIDATE_LABEL) or '').split(',')):
-                return self.verify(document, proxy_url, include_quota=True, account_id=account_id)
-        except Exception:
-            pass
         identity = uuid.uuid4().hex
         folder = self._folder(identity)
         folder.mkdir(mode=0o700)

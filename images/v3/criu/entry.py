@@ -74,10 +74,10 @@ async def main() -> None:
     # 恢复工具会读取账号内存；禁用继承链的core文件，保持其与私有快照相同的保密边界。
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     configuration = json.loads(Path('/run/v3/sender.json').read_text())
-    agy = configuration.get('agy')
     native = configuration.get('native')
-    execution = agy if agy is not None else native
-    maximum = execution['max_workers']
+    if not isinstance(native, dict):
+        raise SystemExit('原生发送器配置缺失')
+    maximum = native['max_workers']
     if type(maximum) is not int or not 1 <= maximum <= 4096:
         raise SystemExit('原生物理预算无效')
     profile = None
@@ -98,18 +98,10 @@ async def main() -> None:
     environment = dict(os.environ)
     environment['CCRB_CRIU'] = '1' if profile else '0'
     environment['CCRB_CRIU_REASON'] = '' if profile else 'controller_preflight_failed'
-    environment['AGY_CRIU'] = '1' if profile and agy is not None else '0'
     sender = await asyncio.create_subprocess_exec(str(TOOLS / 'launch'), 'sender', env=environment)
     sender_fd = os.pidfd_open(sender.pid)
     control = CONTROL
-    controller = None
-    if profile:
-        if agy is not None:
-            from agy import AgyController, CONTROL as AGY_CONTROL
-            control = AGY_CONTROL
-            controller = AgyController(sender.pid, ROOT / 'templates', TOOLS / 'criu', Path(agy['work_root']))
-        else:
-            controller = Controller(sender.pid, maximum, native['work_root'], profile)
+    controller = Controller(sender.pid, maximum, native['work_root'], profile) if profile else None
     listener = None
     serving = None
     observer_server = None
@@ -124,7 +116,7 @@ async def main() -> None:
         os.chown(control, 0, 1001)
         control.chmod(0o660)
         serving = asyncio.create_task(controller.serve(listener))
-    if not agy and environment.get('CCRB_TLS_OBSERVER'):
+    if environment.get('CCRB_TLS_OBSERVER'):
         sys.path.insert(0, '/opt/ccrb-tls-observer')
         from broker import Broker, SOCKET
         socket_directory(SOCKET.parent)
@@ -142,13 +134,6 @@ async def main() -> None:
     try:
         completed, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
         business_exited = pending[0] in completed
-        if agy is not None and not business_exited and sender.returncode is None:
-            # Docker 原停止时间为 5 秒，先传递正常退出并留出强制收口时间。
-            try:
-                signal.pidfd_send_signal(sender_fd, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            await asyncio.wait(pending[:1], timeout=4)
     finally:
         if serving:
             serving.cancel()

@@ -268,9 +268,9 @@ def create_environment(runtime, row: dict, account: dict, name: str, write_json)
     if tui_socket:
         _directory(paths['sender'] / 'tui-v2', 1001, 1001, 0o700)
     observer_protocol = 1 if native and image_labels.get('vibebench.native-tls-observer') == '1' else None
-    restore_label = 'vibebench.agy-criu' if agy else 'vibebench.native-criu'
-    restore_installed = image_labels.get(restore_label) == '1'
-    restore = restore_policy(execution, fingerprint, restore_installed, image_labels=None if agy else image_labels)
+    # AGY V2 仅使用非特权普通发送器入口，CRIU 恢复能力仅面向 Claude Code native293。
+    restore_installed = (not agy) and image_labels.get('vibebench.native-criu') == '1'
+    restore = restore_policy(native, fingerprint, restore_installed, image_labels=image_labels if native else None)
     sender_file = paths['sender'] / 'sender.json'
     write_json(sender_file, {'binding': binding, 'proxy_url': resolved_proxy, 'proxy_source': proxy,
         **({'tui_v2': account['tui_transport']} if tui_socket and account.get('tui_transport') else {}),

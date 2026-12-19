@@ -59,16 +59,6 @@ COPY images/v3/criu/ /source/criu/
 RUN python3 /source/criu/package.py --source /source/criu --out /opt/ccrb-criu \
     && chmod -R go-w /opt/ccrb-criu
 
-FROM python:3.12-slim-bookworm AS agy-runtime-build
-RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev libssl-dev \
-    && rm -rf /var/lib/apt/lists/*
-COPY orchestrator/requirements.txt /tmp/agy-requirements.txt
-RUN requirement="$(grep '^Pillow==' /tmp/agy-requirements.txt)" \
-    && python3 -m pip install --no-cache-dir --no-deps --target /opt/v3/python "$requirement"
-COPY orchestrator/agy_runtime/ /opt/v3/python/agy_runtime/
-RUN PYTHONPATH=/opt/v3/python python3 -m agy_runtime.build --root /opt/v3/python/agy_runtime \
-    && chmod -R go-w /opt/v3/python/agy_runtime
-
 FROM scratch AS compiled-artifacts
 COPY --from=backend /out/ /out/
 COPY --from=frontend /source/cc2api/web/dist/ /web/dist/
@@ -144,7 +134,6 @@ ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/v3-control"]
 
 FROM python:3.12-slim-bookworm AS account
 ARG HEV_VERSION=2.15.0
-ARG V3_AGY_AUTH_SHA256=""
 ARG V3_AGY_NATIVE_CANDIDATE_SHA256=""
 ARG V3_AGY_NATIVE_CANDIDATE_BACKENDS=""
 ENV DEBIAN_FRONTEND=noninteractive
@@ -160,16 +149,10 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
     && groupadd --gid 1000 node && useradd --uid 1000 --gid node --create-home --shell /bin/bash node
 RUN groupadd --gid 1001 agy && useradd --uid 1001 --gid agy --create-home --shell /bin/bash agy
-COPY agy-auth/ /usr/local/bin/
-RUN if [ -n "$V3_AGY_AUTH_SHA256" ]; then \
-      test "$V3_AGY_AUTH_SHA256" = '39816d49d5ab92229952987225c23ea3fed7580699dcb4a444e0388e0ac1ce43' \
-      && echo "$V3_AGY_AUTH_SHA256  /usr/local/bin/agy-1.5.9" | sha256sum -c - \
-      && chmod 755 /usr/local/bin/agy-1.5.9; \
-    else test -f /usr/local/bin/agy-auth-unavailable; fi
 COPY agy-native-candidate/ /usr/local/bin/
 RUN case "$V3_AGY_NATIVE_CANDIDATE_SHA256:$V3_AGY_NATIVE_CANDIDATE_BACKENDS" in \
       :) test -f /usr/local/bin/agy-native-candidate-unavailable ;; \
-      f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48:agy,agy_tui) \
+      f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48:agy_tui) \
         test "$(stat -c %s /usr/local/bin/agy-1.5.20)" = 281662176 \
         && echo "$V3_AGY_NATIVE_CANDIDATE_SHA256  /usr/local/bin/agy-1.5.20" | sha256sum -c - \
         && chmod 755 /usr/local/bin/agy-1.5.20 ;; \
@@ -215,13 +198,21 @@ COPY orchestrator/cli_quota.py /usr/local/bin/v3-cli-quota
 COPY orchestrator/process_metrics.py /usr/local/bin/process_metrics.py
 COPY orchestrator/process_metrics.py /usr/local/bin/v3-process-metrics
 COPY --from=compiled-artifacts /out/account-sender /usr/local/bin/account-sender
-COPY --from=agy-runtime-build /opt/v3/python/ /opt/v3/python/
 COPY --from=agy-registration /opt/v3/agy-registration/ /opt/v3/agy-registration/
+COPY orchestrator/requirements.txt /tmp/agy-requirements.txt
 COPY images/v3/agy-tui-requirements.txt /tmp/agy-tui-requirements.txt
-RUN if [ -n "$V3_AGY_NATIVE_CANDIDATE_BACKENDS" ]; then \
+# V2 系统提示词同形体规则由已登记内核直接按此只读绝对路径核验摘要读取，必须原位保留。
+COPY --chmod=0444 orchestrator/agy_runtime/resources/system-prompt-homoglyph-v1.json /opt/v3/python/agy_runtime/resources/system-prompt-homoglyph-v1.json
+# 独立以纯预编译 wheel 安装固定版本 Pillow，防止 account 阶段已有 build-essential 时静默退回源码编译。
+RUN requirement="$(grep '^Pillow==' /tmp/agy-requirements.txt)" \
+    && test -n "$requirement" \
+    && python3 -m pip install --no-cache-dir --no-deps --only-binary=:all: --target /opt/v3/python "$requirement" \
+    && if [ -n "$V3_AGY_NATIVE_CANDIDATE_BACKENDS" ]; then \
       python3 -m pip install --no-cache-dir --no-deps --only-binary=:all: --require-hashes \
         --target /opt/v3/python -r /tmp/agy-tui-requirements.txt; \
-    fi && rm /tmp/agy-tui-requirements.txt
+    fi \
+    && chmod -R go-w /opt/v3/python \
+    && rm /tmp/agy-requirements.txt /tmp/agy-tui-requirements.txt
 COPY --from=tls-observer-build /opt/ccrb-tls-observer/ /opt/ccrb-tls-observer/
 COPY --from=criu-build /opt/ccrb-criu/ /opt/ccrb-criu/
 # iproute2已有libbpf运行依赖；在镜像内验证真实动态库，避免重复刷新整层系统依赖。
@@ -240,7 +231,7 @@ ARG V3_RELEASE
 ARG V3_PARENT_REV
 ARG V3_GATEWAY_REV
 LABEL vibebench.product="v3" vibebench.role="account" vibebench.release=$V3_RELEASE \
-    vibebench.agy-runtime-protocol="1" vibebench.agy-runtime-source-sha256=$V3_AGY_AUTH_SHA256 \
+    vibebench.agy-runtime-protocol="1" vibebench.agy-runtime-source-sha256=$V3_AGY_NATIVE_CANDIDATE_SHA256 \
     vibebench.agy-tool-continuation-protocol="1" \
     vibebench.agy-progress-prompt-protocol="1" \
     vibebench.agy-subagent-prompt-protocol="1" \
@@ -250,7 +241,7 @@ LABEL vibebench.product="v3" vibebench.role="account" vibebench.release=$V3_RELE
     vibebench.agy-runtime-1520-candidates=$V3_AGY_NATIVE_CANDIDATE_BACKENDS \
     vibebench.agy-generation-seconds="240" \
     vibebench.agy-tui-stream-seconds="1800" \
-    vibebench.account-platforms="1" vibebench.agy-auth-source-sha256=$V3_AGY_AUTH_SHA256 \
+    vibebench.account-platforms="1" vibebench.agy-auth-source-sha256=$V3_AGY_NATIVE_CANDIDATE_SHA256 \
     vibebench.tui-sender-protocol="1" \
     vibebench.tui-session-host="1" \
     vibebench.tui-kernel-abi="flower-v2-source/1" \
@@ -270,7 +261,6 @@ LABEL vibebench.product="v3" vibebench.role="account" vibebench.release=$V3_RELE
     vibebench.native-platform-managed="1" \
     vibebench.native-tls-observer="1" \
     vibebench.native-criu="1" \
-    vibebench.agy-criu="1" \
     vibebench.system-profile-version="1" \
     vibebench.computer-profile-version="1" \
     vibebench.parent-revision=$V3_PARENT_REV vibebench.gateway-revision=$V3_GATEWAY_REV \

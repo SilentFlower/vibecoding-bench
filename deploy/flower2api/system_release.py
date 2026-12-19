@@ -154,8 +154,6 @@ def component_content(root: Path, role: str, native_identity: dict | None = None
             raise ValueError('组件源码依赖缺失')
         paths = sorted(source.rglob('*')) if source.is_dir() else [source]
         for path in paths:
-            if 'agy_runtime/resources' in path.as_posix() and path.name in ('observer-c', 'relocation_reclaim.so', 'admission.json'):
-                continue
             if path.is_file() and not any(part in ('__pycache__', 'target', 'node_modules', '.git') for part in path.relative_to(root).parts):
                 if path.is_symlink():
                     raise ValueError('组件源码不能是符号链接')

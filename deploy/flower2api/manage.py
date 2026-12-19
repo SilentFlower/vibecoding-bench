@@ -36,7 +36,7 @@ from native_release_record import IMAGE_LABEL
 from native_sender import prewarm_account_id, stage_asset
 from agy_auth import (
     CANDIDATE_BACKENDS, CANDIDATE_LABEL, CANDIDATE_VERSION, TUI_BACKEND, auth_asset_identity,
-    native_candidate_asset_identity, stage_auth_asset, stage_native_candidate,
+    native_candidate_asset_identity, stage_native_candidate,
 )
 from cpu_resources import default_cpu_limits
 from cli_telemetry_policy import cli_telemetry_mode
@@ -310,9 +310,6 @@ def source_snapshot_ignore(directory: str, names: list[str]) -> set[str]:
     :return: 仍应排除的名称集合。
     """
     ignored = set(shutil.ignore_patterns('.git','target','node_modules','__pycache__','.env','.env.*','*.log')(directory,names))
-    if Path(directory).as_posix().endswith('/agy_runtime/resources'):
-        # 构建器从固定源码生成资源，宿主临时编译产物不进入交付身份。
-        ignored.update(set(names) & {'observer-c', 'relocation_reclaim.so', 'admission.json'})
     if not ignored:
         return ignored
     resolved_directory = Path(directory).resolve()
@@ -626,10 +623,7 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True,
         version_file.write_text(json.dumps({'version': platform_version}) + '\n')
         native_runtime = stage_asset(snapshot / "native-runtime/ccrb-runtime")
         runtime_identity = {name: value for name, value in native_runtime.items() if name != 'version'}
-        agy_auth = stage_auth_asset(snapshot / 'agy-auth')
-        if agy_candidate_version is None and agy_auth['available']:
-            agy_candidate_version = CANDIDATE_VERSION
-        candidate = stage_native_candidate(snapshot / 'agy-native-candidate', agy_candidate_version, builtin=agy_auth)
+        agy_auth, candidate = stage_native_candidate(snapshot / 'agy-native-candidate', agy_candidate_version)
         registration = version_file.parent / 'agy-registration'
         registration.mkdir()
         if candidate:
@@ -680,7 +674,6 @@ def build(release: str, manifest_path: Path, *, prebuilt: bool = True,
             role_commands[role] = [*build_commands[role], *role_labels, *contexts, "-f", dockerfile, "--target", role,
                 "--build-arg", f"V3_RELEASE={release}", "--build-arg", f"V3_PARENT_REV={parent}",
                 "--build-arg", f"V3_GATEWAY_REV={gateway}",
-                "--build-arg", f"V3_AGY_AUTH_SHA256={agy_auth['sha256']}",
                 "--build-arg", f"V3_AGY_NATIVE_CANDIDATE_SHA256={candidate['sha256'] if candidate else ''}",
                 "--build-arg", f"V3_AGY_NATIVE_CANDIDATE_BACKENDS={CANDIDATE_BACKENDS if candidate else ''}",
                 "-t", reference, str(snapshot)]
