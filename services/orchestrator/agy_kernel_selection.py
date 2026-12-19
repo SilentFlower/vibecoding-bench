@@ -12,7 +12,7 @@ from requests.exceptions import RequestException
 from account_update_identity import configured_release
 from agy_environment import lookup_environment
 from agy_kernel import IDENTIFIER, KernelBusy, force_switch_lease, recover_switch_lease, switch_lease
-from agy_kernel_release import PRESET_KERNELS, RETIRED_KERNEL_ERROR, RETIRED_PRESET
+from agy_kernel_release import PRESET_KERNELS, RETIRED_KERNEL_ERROR, RETIRED_PRESETS
 from runtime_files import atomic_json
 from system_update_contract import safe_read
 
@@ -41,7 +41,7 @@ def _read(runtime, row: dict) -> dict | None:
             or (record['expected_kernel'] is not None and (not isinstance(record['expected_kernel'], str)
                 or not IDENTIFIER.fullmatch(record['expected_kernel'])))
             or not isinstance(record['preset'], str)
-            or record['preset'] != RETIRED_PRESET and record['preset'] not in PRESET_KERNELS
+            or record['preset'] not in RETIRED_PRESETS and record['preset'] not in PRESET_KERNELS
             or not isinstance(record['revision'], str) or not ENVIRONMENT_ID.fullmatch(record['revision'])
             or record['error'] is not None and not isinstance(record['error'], str)):
         raise ValueError('内核切换记录需要核对')
@@ -58,7 +58,7 @@ def state(runtime, row: dict, current: dict | None) -> dict:
         record = _read(runtime, row)
     except (ValueError, OSError):
         return {'current': current, 'pending': None, 'revision': None, 'error': '内核切换记录需要核对'}
-    if record and record['preset'] == RETIRED_PRESET:
+    if record and record['preset'] in RETIRED_PRESETS:
         return {'current': current, 'pending': None, 'revision': record['revision'], 'error': RETIRED_KERNEL_ERROR}
     pending = record['preset'] if record and record['error'] is None else None
     return {'current': current, 'revision': record['revision'] if record else None,
@@ -168,7 +168,7 @@ def reconcile(runtime, placement, dispatch: Callable) -> None:
             if record is not None and record['error'] is None:
                 # 所属节点离线时也能对账原租约，避免网络恢复后旧许可继续阻塞账号。
                 recover_switch_lease(runtime, row, _owner(record))
-                if record['preset'] == RETIRED_PRESET:
+                if record['preset'] in RETIRED_PRESETS:
                     atomic_json(path, {**record, 'error': RETIRED_KERNEL_ERROR})
                 else:
                     # 改选时已试过空闲切换。后台按平台换版的方式强制收口，不再无限等账号空闲。

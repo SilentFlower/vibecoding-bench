@@ -37,7 +37,7 @@ class BackgroundPreparationDeferred(ValueError):
 def sender_config(configuration: dict, fingerprint: dict, labels: dict) -> dict:
     """核对现役镜像并冻结 AGY 资源。@param configuration 网关配置。@param fingerprint 账号预算。@param labels 目标镜像。@return 发送器容量。"""
     if (labels.get('vibebench.agy-runtime-protocol') != '1'
-            or not {'agy', TUI_BACKEND}.intersection((labels.get(CANDIDATE_LABEL) or '').split(','))):
+            or TUI_BACKEND not in (labels.get(CANDIDATE_LABEL) or '').split(',')):
         raise ValueError('账号镜像缺少固定 AGY 1.5.20 运行能力')
     workers = configuration.get('concurrency')
     sender_mib, _ = agy_worker_limits(workers, fingerprint)
@@ -312,8 +312,9 @@ def transport(runtime, gateway_id: int, *, wake: bool = True, system_maintenance
             layout_current = config.get('agy') == desired or pending_layout(runtime, row, config.get('agy'), desired)
             if (old_image or saved_kernel != current_kernel) and wake and row['state']=='stopped' and not any(running):
                 # 停止角色可以由正常唤醒重建。运行角色由原维护许可排空后再重建。
-                # 只要仍保持 V2 TUI 后端（同 1.5.20 二进制），升级或换 V2 内核修订均保留已封存的对话库副本。
-                stop_environment(runtime,row,remove=True,keep_upgrade=desired.get('backend') == TUI_BACKEND)
+                # 只要升级前后均保持 V2 TUI 后端（同 1.5.20 二进制），升级或换 V2 内核修订均保留已封存的对话库副本。
+                keep_v2_upgrade = previous_agy.get('backend') == TUI_BACKEND and desired.get('backend') == TUI_BACKEND
+                stop_environment(runtime,row,remove=True,keep_upgrade=keep_v2_upgrade)
                 present = [False] * len(ROLE_COLUMNS)
             elif old_image or not layout_current or config.get('proxy_source')!=runtime._proxy(account):
                 raise ValueError('AGY资源或镜像已变化，请空闲重建环境')

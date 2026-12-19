@@ -209,17 +209,19 @@ class AgyEnvironmentTests(unittest.TestCase):
             'endpoint':'http://synthetic:8091','secret':'synthetic-secret-at-least-32-bytes'}
         folder=self.runtime._root(row)/'runtime/sender';folder.mkdir(parents=True)
         identifier = 'a' * 64
-        metadata = {'source_sha256': CANDIDATE_SHA256, 'protocol_version': 1, 'files': {}}
+        metadata = {'backend': 'agy_tui', 'protocol_version': 2, 'source_version': '1.5.20',
+            'source_sha256': CANDIDATE_SHA256, 'files': {}}
         options = configured_paths(sender_config(config, json.loads(row['fingerprint_json']), labels), identifier, metadata, labels)
         atomic_json(folder/'sender.json',{'binding':binding,'agy':options,'proxy_source':config['proxy_url']})
         self.runtime._make_room=Mock();self.runtime._wait_network=Mock();self.runtime._sender_active=Mock(return_value=0)
         container = SimpleNamespace(status='running', attrs={'Image': 'synthetic-image'}, reload=lambda:None)
+        expected = {**binding, 'agy_request_backend': 'agy_tui'}
         with patch('agy_environment.configured_release',return_value='synthetic-release'),patch('agy_environment.role_release',return_value='synthetic-release'), \
                 patch('agy_environment.role_container',return_value=container), \
                 patch('agy_environment.request_kernel', return_value=(identifier, metadata)):
-            self.assertEqual(transport(self.runtime,17),binding)
-            self.assertEqual(transport(self.runtime,17),binding)
-            self.assertEqual(transport(self.runtime,17,wake=False),binding)
+            self.assertEqual(transport(self.runtime,17),expected)
+            self.assertEqual(transport(self.runtime,17),expected)
+            self.assertEqual(transport(self.runtime,17,wake=False),expected)
         self.runtime._make_room.assert_not_called()
 
     def test_kernel_stage_activation_and_retirement_are_bound_to_one_environment(self):
@@ -236,7 +238,7 @@ class AgyEnvironmentTests(unittest.TestCase):
                 'account_id': row['gateway_account_id'], 'environment_id': row['environment_id'],
                 'generation': row['generation'], 'release_id': 'original'},
                 'agy': {'module_root': module_root(None), 'work_root': work_root(None)}})
-        source = self.root / 'candidate'
+        source = self.root / 'candidate-v1'
         resources = source / 'resources'
         resources.mkdir(parents=True)
         for name in ('__init__.py', 'kernel.py', 'supervisor.py', 'storage.py'):
@@ -245,15 +247,20 @@ class AgyEnvironmentTests(unittest.TestCase):
         for name in ('observer-c', 'relocation_reclaim.so'):
             (resources / name).write_bytes(b'synthetic')
             hashes['resources/' + name] = hashlib.sha256(b'synthetic').hexdigest()
-        atomic_json(resources / 'admission.json', {'source_sha256': SOURCE_SHA256, 'resource_hashes': hashes})
         folder = folders[first['environment_id']]
-        with self.assertRaisesRegex(ValueError, '已退役'):
-            stage(source, folder)
+        for retired_sha in (SOURCE_SHA256, CANDIDATE_SHA256):
+            atomic_json(resources / 'admission.json', {'source_sha256': retired_sha, 'resource_hashes': hashes})
+            with self.assertRaisesRegex(ValueError, '已退役'):
+                stage(source, folder)
         self.assertFalse((folder / 'agy-kernels').exists())
-        atomic_json(resources / 'admission.json', {'source_sha256': CANDIDATE_SHA256, 'resource_hashes': hashes})
-        self.runtime.client.images.get.return_value.attrs = {'Config': {'Labels': {CANDIDATE_LABEL: 'agy,agy_tui'}}}
-        candidate = stage(source, folder)
-        self.assertEqual(stage(source, folder), candidate)
+        v2_source = self.root / 'candidate-v2'
+        v2_source.mkdir(parents=True)
+        for name in ('__init__.py', 'adapter.py', 'interactive.py', 'storage.py', 'tui_catalog.py', 'tui_supervisor.py'):
+            (v2_source / name).write_text('# 合成 V2 候选\n')
+        atomic_json(v2_source / 'adapter.json', {'backend': 'agy_tui'})
+        self.runtime.client.images.get.return_value.attrs = {'Config': {'Labels': {CANDIDATE_LABEL: 'agy_tui'}}}
+        candidate = stage(v2_source, folder)
+        self.assertEqual(stage(v2_source, folder), candidate)
         self.assertEqual(catalog(self.runtime, first)['candidates'], [candidate])
         self.assertEqual(catalog(self.runtime, second)['candidates'], [])
         self.assertIsNone(selection(self.runtime, first))
@@ -297,7 +304,7 @@ class AgyEnvironmentTests(unittest.TestCase):
             activate(self.runtime, first, {**change, 'expected_kernel': candidate, 'kernel': None}, sender)
         self.assertEqual(self.runtime.read_sender_configuration(first)['agy']['work_root'], work_root(candidate))
 
-        target = folder / 'agy-kernels' / candidate / 'agy_runtime/kernel.py'
+        target = folder / 'agy-kernels' / candidate / 'agy_runtime/tui_supervisor.py'
         target.chmod(0o644)
         target.write_text('# 已变更\n')
         with self.assertRaisesRegex(ValueError, '校验失败'):

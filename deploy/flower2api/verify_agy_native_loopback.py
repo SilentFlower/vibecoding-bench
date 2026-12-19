@@ -3974,6 +3974,9 @@ def inside(homoglyph=False,capture_off=False,png=False,installed_adapter=False,k
         threading.Thread(target=server.serve_forever,daemon=True).start()
     candidate = Path('/run/v3/agy-kernels') / os.environ['AGY_TEST_PRIMARY_KERNEL']
     registration = json.loads((candidate / 'kernel.json').read_bytes())
+    is_v2_registration = registration.get('backend') == 'agy_tui' or registration.get('protocol_version') == 2
+    native_v2_fixture = native_v2_fixture or is_v2_registration
+    Upstream.native_v2_fixture = native_v2_fixture
     config={'binding':{'account_id':1,'environment_id':ENVIRONMENT,'generation':1,'endpoint':'http://localhost:8091',
         'secret':SECRET,'release_id':'synthetic-release'},'proxy_url':'http://127.0.0.1:19090',
         'allowed_origin':'https://cloudcode-pa.googleapis.com','native_capture_dir':'/state/capture',
@@ -4413,9 +4416,7 @@ def prepare_probe_kernels(root, folder, args, volumes, client, installed_adapter
         archive = prepare_registration(root, registration)
     with tarfile.open(archive, 'r:gz') as packed:
         packed.extractall(registration, filter='data')
-    v2 = (args.text_timeout_recovery or args.tool_history_timeout_recovery or args.tui_search or args.auto_compact
-          or args.terminal_text or args.client_extensions or args.executor_errors)
-    candidate = registration / REGISTRATION_KERNELS[int(v2)]
+    candidate = registration / REGISTRATION_KERNELS[0]
     fixtures = folder / 'fixtures'
     fixtures.mkdir()
     environment = {}
@@ -4445,34 +4446,6 @@ def prepare_probe_kernels(root, folder, args, volumes, client, installed_adapter
             alternate = fixtures / KERNEL_FOLDER / stage(source, fixtures)
             mount_kernel(alternate)
             environment['AGY_TEST_ALTERNATE_KERNEL'] = alternate.name
-    elif args.tool_receipts:
-        require(not v2, '原生 V1 回执夹具需要原生内核')
-        source = fixtures / 'agy_runtime'
-        shutil.copytree(candidate / 'agy_runtime', source)
-        shutil.copy2(Path(__file__).with_name('fixtures')/'agy_tool_receipt.py', source/'tool_receipt_fixture.py')
-        kernel = source / 'kernel.py'
-        entry = "if __name__=='__main__':raise SystemExit(main())"
-        module = kernel.read_text()
-        require(module.count(entry) == 1, '隔离内核入口已变化')
-        kernel.chmod(0o600)
-        kernel.write_text(module.replace(entry, 'from .tool_receipt_fixture import install\ninstall(Kernel, Bridge, RPC)\n' + entry))
-        candidate = fixtures / KERNEL_FOLDER / stage(source, fixtures)
-    elif args.kernel_selection:
-        source = fixtures / 'agy_runtime'
-        shutil.copytree(candidate / 'agy_runtime', source)
-        mapping = source / 'gemini_contract.py'
-        mapping.chmod(0o600)
-        with mapping.open('a') as output:
-            output.write('''
-_base_history = native_history
-def native_history(*args, **kwargs):
-    steps = _base_history(*args, **kwargs)
-    steps[-1]['userInput']['userResponse'] += ' TLS_SYNTHETIC_CANDIDATE'
-    return steps
-''')
-        variant = fixtures / KERNEL_FOLDER / stage(source, fixtures)
-        mount_kernel(variant)
-        environment['AGY_TEST_SWITCH_KERNEL'] = variant.name
     mount_kernel(candidate)
     environment['AGY_TEST_PRIMARY_KERNEL'] = candidate.name
     labels = client.images.get(args.image).attrs['Config'].get('Labels') or {} if args.image else {}
@@ -4522,7 +4495,18 @@ def main():
     recovery.add_argument('--executor-errors', action='store_true')
     parser.add_argument('--claude-code', type=Path)
     args=parser.parse_args()
-    installed_adapter=args.installed_adapter or args.png or args.kernel_selection
+    retired_v1_flags = [name for name in (
+        'homoglyph', 'png', 'kernel_selection', 'tool_deadlines', 'parallel_tools', 'shared_models',
+        'live_capacity', 'messages_search', 'continuation_modes', 'tool_receipts', 'reliability',
+        'system_reminder', 'system_reminder_rollback_source',
+    ) if getattr(args, name)]
+    require(not retired_v1_flags, f'AGY V1 请求内核已退役，不再支持 V1 专属回环参数: {", ".join(retired_v1_flags)}')
+    v2_scenarios = (args.text_timeout_recovery, args.tool_history_timeout_recovery, args.tui_search,
+                    args.auto_compact, args.terminal_text, args.client_extensions, args.executor_errors)
+    if not any(v2_scenarios):
+        # 仅保留 V2 现役请求内核后，无专项参数或仅 --installed-adapter 的默认入口统一验证 V2 终端闭环。
+        args.terminal_text = True
+    installed_adapter = args.installed_adapter
     if args.system_reminder_rollback_source:
         require(args.system_reminder and not installed_adapter, '旧适配回退需要隔离源码适配和系统提示词场景')
     if args.control_image:

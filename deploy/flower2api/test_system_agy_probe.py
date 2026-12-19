@@ -1,7 +1,9 @@
-"""验证合成探针失败证据的隐私、边界与首错清理。"""
+"""验证 V2 合成探针失败证据的隐私、边界、真实归档解压与首错清理。"""
 import io
 import json
 import sys
+import tarfile
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -11,36 +13,36 @@ from unittest.mock import Mock, patch
 from source_layout import source_path
 
 # sudo宿主验证会清除外部PYTHONPATH，先沿统一布局解析编排源码。
-sys.path.insert(0, str(source_path(Path(__file__).resolve().parents[2], 'orchestrator')))
-from agy_auth import CANDIDATE_BYTES, CANDIDATE_SHA256
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(source_path(ROOT, 'orchestrator')))
+from agy_artifact import REPO, prepare_registration
+from agy_auth import CANDIDATE_SHA256
 from agy_runtime.supervisor import validate_submission
 import verify_agy_runtime as probe
 
 
 class ProbeFailureTests(unittest.TestCase):
-    """失败诊断仅公开白名单分类与计数。"""
+    """失败诊断仅公开白名单分类与计数，并核对 V2 离线探针全流程。"""
 
     def test_projects_private_fields_to_bounded_classifications(self) -> None:
         """未知字段及任意错误正文均被排除。@return 无。"""
         secret = 'synthetic-private-credential'
         container = Mock()
         container.attrs = {'State': {'Running': True, 'OOMKilled': False, 'ExitCode': 0, 'Error': secret}}
-        container.logs.return_value = b'not-json\n' + json.dumps({'type': 'error',
-            'code': 'worker_start_failed', 'access_token': secret}).encode() + b'\n' + json.dumps(
+        container.logs.return_value = b'not-json\n' + json.dumps({'type': 'rejected',
+            'code': 'agy_tui_input_unsupported', 'access_token': secret}).encode() + b'\n' + json.dumps(
                 {'type': secret, 'code': secret, 'body': secret}).encode()
         container.exec_run.return_value = SimpleNamespace(exit_code=0, output=json.dumps({
-            'processes': {'kernel': 1, 'native': 1, secret: 1, 'observer': True},
-            'stages': {'kernel_lock': 1, 'worker_config': -1, 'input_pipe': 2**80},
+            'processes': {'tui_supervisor': 1, 'native': 1, secret: 1, 'other': True},
+            'stages': {'stopped_json': 1, 'extra': 2, 'bad': -1},
             'memory_events': {'oom_kill': 2, secret: secret},
-            'startup_errors': {'PermissionError': 1, secret: 1}, 'private': secret}).encode())
-        value = probe._failure_evidence(container, 'prepared', 1)
+            'private': secret}).encode())
+        value = probe._failure_evidence(container, 'spawn_native', 1)
         self.assertNotIn(secret, json.dumps(value))
-        self.assertEqual({'error': 1, 'other': 1}, value['event_counts'])
-        self.assertEqual({'worker_start_failed': 1}, value['error_codes'])
-        self.assertEqual({'kernel': 1, 'native': 1}, value['runtime']['processes'])
-        self.assertEqual({'kernel_lock': 1}, value['runtime']['stages'])
-        self.assertEqual({'oom_kill': 2}, value['runtime']['memory_events'])
-        self.assertEqual({'PermissionError': 1}, value['runtime']['startup_errors'])
+        self.assertEqual({'rejected': 1, 'other': 1}, value['event_counts'])
+        self.assertEqual({'agy_tui_input_unsupported': 1}, value['error_codes'])
+        self.assertEqual({'tui_supervisor': 1, 'native': 1}, value['runtime']['processes'])
+        self.assertEqual({'stopped_json': 1}, value['runtime']['stages'])
         self.assertLess(len(json.dumps(value)), 2048)
         arguments = container.exec_run.call_args.args[0]
         compile(arguments[-1], '<固定诊断子进程>', 'exec')
@@ -52,7 +54,7 @@ class ProbeFailureTests(unittest.TestCase):
         container.reload.side_effect = OSError('synthetic-private-path')
         container.logs.side_effect = OSError('synthetic-private-token')
         container.exec_run.return_value = SimpleNamespace(exit_code=0, output=b'x' * 8193)
-        value = probe._failure_evidence(container, 'prepared', 1)
+        value = probe._failure_evidence(container, 'spawn_native', 1)
         self.assertEqual(['state', 'events', 'runtime'], value['capture_failed'])
         self.assertNotIn('synthetic-private', json.dumps(value))
 
@@ -77,7 +79,7 @@ class ProbeFailureTests(unittest.TestCase):
         container.attrs = {'State': {}}
         container.logs.return_value = b'x' * 65536 + b'\n{"type":"supervisor_ready"}\n'
         container.exec_run.return_value = SimpleNamespace(exit_code=1, output=b'private-output')
-        value = probe._failure_evidence(container, 'prepared', 1)
+        value = probe._failure_evidence(container, 'spawn_native', 1)
         self.assertEqual({'supervisor_ready': 1}, value['event_counts'])
         self.assertEqual(['runtime'], value['capture_failed'])
         self.assertLess(len(json.dumps(value)), 2048)
@@ -118,61 +120,190 @@ class ProbeFailureTests(unittest.TestCase):
         cleanup.assert_called_once()
         self.assertFalse(cleanup.call_args.args[0].exists())
 
-    def test_probe_covers_prepare_and_physical_shutdown_budgets(self) -> None:
-        """实际信封沿真实合同校验，物理观察覆盖慢退出。@return 无。"""
+    def test_image_wrapper_extracts_kernel_json_and_runtime_from_real_archive(self) -> None:
+        """镜像入口脚本语法有效，且按单 V2 归档同时提取 kernel.json 与 agy_runtime。@return 无。"""
+        wrapper = probe._image_wrapper()
+        compile(wrapper, '<v2-image-wrapper>', 'exec')
+        self.assertIn(f"kernel = {probe.V2_KERNEL!r}", wrapper)
+        self.assertIn("prefix = kernel + '/'", wrapper)
+        with tempfile.TemporaryDirectory() as temporary:
+            archive = prepare_registration(REPO, Path(temporary))
+            extracted = Path(temporary) / 'extracted'
+            extracted.mkdir()
+            prefix = probe.V2_KERNEL + '/'
+            with tarfile.open(archive, 'r:gz') as packed:
+                entries = [item for item in packed if item.name == probe.V2_KERNEL or item.name.startswith(prefix)]
+                packed.extractall(extracted, members=entries, filter='data')
+            self.assertTrue((extracted / probe.V2_KERNEL / 'kernel.json').is_file())
+            self.assertTrue((extracted / probe.V2_KERNEL / 'agy_runtime/tui_supervisor.py').is_file())
+
+    def test_probe_covers_v2_handshake_spawn_and_physical_shutdown_budgets(self) -> None:
+        """核对 V2 能力握手、写前拒绝、真实原生子进程观测与慢退出收口。@return 无。"""
         import docker
+        for crash in (False, True):
+            with self.subTest(crash=crash):
+                client, container, connection = Mock(), Mock(), Mock()
+                client.containers.run.return_value = container
+                container.attach_socket.return_value = connection
+                ready_event = {
+                    'type': 'supervisor_ready', 'backend': 'agy_tui', 'protocol_version': 2,
+                    'source_sha256': CANDIDATE_SHA256, 'adapter_revision': probe.V2_KERNEL,
+                    'agy_subagent_prompt_protocol': 1,
+                    **{cap: True for cap in probe.REQUIRED_V2_CAPABILITIES},
+                }
+                events = [ready_event]
+                submissions = []
+                state_dir = {}
+
+                def run_container(*args, **kwargs):
+                    state_dir['root'] = Path(next(iter(kwargs['volumes'])))
+                    return container
+
+                client.containers.run.side_effect = run_container
+
+                def transmit(raw):
+                    value = json.loads(raw)
+                    if value['type'] == 'status':
+                        events.append({'type': 'status', 'request_id': value['request_id'], 'status': {
+                            'state': 'ready', 'active': 0, 'workers': 0, 'retirable': True,
+                            'max_workers': 1, 'source_sha256': CANDIDATE_SHA256, 'adapter_revision': probe.V2_KERNEL,
+                        }})
+                    elif value['type'] == 'submit':
+                        validate_submission(value, {'account_id': 17, 'environment_id': 'synthetic-env', 'environment_generation': 2})
+                        remaining = value['deadline_unix_ms'] / 1000 - time.time()
+                        self.assertGreater(remaining, 90)
+                        self.assertLessEqual(remaining, 120)
+                        submissions.append(value)
+                        if not value['body']:
+                            events.append({'type': 'rejected', 'request_id': value['request_id'],
+                                'code': 'agy_tui_input_unsupported', 'before_send': True})
+                    elif value['type'] == 'shutdown':
+                        stopped = state_dir['root'] / 'root/stopped.json'
+                        stopped.parent.mkdir(parents=True, exist_ok=True)
+                        stopped.write_text(json.dumps({
+                            'schema_version': 1, 'account_id': 17,
+                            'environment_id': 'synthetic-env', 'environment_generation': 2,
+                        }))
+
+                connection._sock.sendall.side_effect = transmit
+                container.logs.side_effect = lambda **kwargs: b'\n'.join(json.dumps(event).encode() for event in events)
+                observed = {'seconds': 0, 'kills': []}
+
+                def exec_run(arguments, **kwargs):
+                    if arguments[0] == 'kill':
+                        observed['kills'].append(arguments)
+                        return SimpleNamespace(exit_code=0, output=b'')
+                    script = arguments[-1]
+                    if 'any_agy_alive' not in script:
+                        return SimpleNamespace(exit_code=0, output=json.dumps({'supervisor': [8], 'native': [26]}).encode())
+
+                    def advance(seconds):
+                        observed['seconds'] += seconds
+
+                    def stat(self):
+                        if observed['seconds'] >= 25:
+                            raise FileNotFoundError
+                        return '1 (synthetic) S 0'
+
+                    output = io.StringIO()
+                    with patch.object(probe.time, 'monotonic', side_effect=lambda: observed['seconds']), \
+                            patch.object(probe.time, 'sleep', side_effect=advance), \
+                            patch.object(Path, 'read_text', stat), \
+                            patch.object(Path, 'iterdir', return_value=[]), \
+                            patch('sys.stdout', output):
+                        exec(compile(script, '<真实物理退出观察>', 'exec'), {})
+                    return SimpleNamespace(exit_code=0, output=output.getvalue().encode())
+
+                container.exec_run.side_effect = exec_run
+                with patch.object(docker, 'from_env', return_value=client), patch.object(probe.os, 'chown'):
+                    result = probe.native_probe('synthetic-image', crash=crash, image_package=True)
+                self.assertEqual(2, len(submissions))
+                self.assertEqual({}, submissions[0]['body'])
+                self.assertIn('contents', submissions[1]['body'])
+                self.assertTrue(result['passed'])
+                self.assertEqual('v2_offline', result['evidence'])
+                self.assertEqual(1, result['native_children_observed'])
+                self.assertEqual(not crash, result['stopped_receipt'])
+                self.assertTrue(result['terminated'])
+                self.assertGreaterEqual(observed['seconds'], 25)
+                if crash:
+                    self.assertEqual([['kill', '-KILL', '8']], observed['kills'])
+                else:
+                    self.assertEqual([], observed['kills'])
+
+    def test_probe_rejects_missing_or_false_credential_relay_and_prompt_write_events(self) -> None:
+        """镜像缺失 tui_credential_relay=true 或出现 prompt_write 写入事件时，离线探针必须失败。@return 无。"""
+        import docker
+        base_ready = {
+            'type': 'supervisor_ready', 'backend': 'agy_tui', 'protocol_version': 2,
+            'source_sha256': CANDIDATE_SHA256, 'adapter_revision': probe.V2_KERNEL,
+            'agy_subagent_prompt_protocol': 1,
+            **{cap: True for cap in probe.REQUIRED_V2_CAPABILITIES},
+        }
+        for bad_relay in (False, None):
+            with self.subTest(tui_credential_relay=bad_relay):
+                client, container, connection = Mock(), Mock(), Mock()
+                client.containers.run.return_value = container
+                container.attach_socket.return_value = connection
+                ready = dict(base_ready)
+                if bad_relay is None:
+                    ready.pop('tui_credential_relay')
+                else:
+                    ready['tui_credential_relay'] = False
+                container.logs.return_value = (json.dumps(ready) + '\n').encode()
+                with patch.object(docker, 'from_env', return_value=client), \
+                        patch.object(probe, '_failure_evidence', return_value={'event': 'agy-probe-failure'}), \
+                        patch.object(probe.os, 'chown'), patch('sys.stderr', new_callable=io.StringIO):
+                    with self.assertRaisesRegex(ValueError, '就绪身份或能力声明失配'):
+                        probe.native_probe('synthetic-image', image_package=True)
+                container.remove.assert_called_once_with(force=True)
+
+        # 观测到 V2 prompt_write 事件时，零模型提交门禁必须失败。
         client, container, connection = Mock(), Mock(), Mock()
-        client.containers.run.return_value = container
+        state_dir = {}
+
+        def run_container(*args, **kwargs):
+            state_dir['root'] = Path(next(iter(kwargs['volumes'])))
+            return container
+
+        client.containers.run.side_effect = run_container
         container.attach_socket.return_value = connection
-        events = [{'type': 'supervisor_ready'}]
-        submissions = []
+        events = [base_ready]
 
         def transmit(raw):
-            """模拟版本化响应并以真实合同核对准备输入。@param raw 原始探针信封。@return 无。"""
             value = json.loads(raw)
-            if value['type'] == 'prepare':
-                validate_submission(value, {'account_id': 17, 'environment_id': 'synthetic-env', 'environment_generation': 2})
-                remaining = value['deadline_unix_ms'] / 1000 - time.time()
-                self.assertGreater(remaining, 90)
-                self.assertLessEqual(remaining, 120)
-                submissions.append(value)
-                events.extend([{'type': 'prepared', 'request_id': value['request_id'], 'native': {
-                    'observer_pid': 4, 'native_pid': 5, 'source_sha256': CANDIDATE_SHA256}},
-                    {'type': 'job_finalized', 'request_id': value['request_id']}])
-            elif value['type'] == 'status':
+            if value['type'] == 'status':
                 events.append({'type': 'status', 'request_id': value['request_id'], 'status': {
-                    'image_decode_calls': 1, 'workers': 1, 'active': 0,
-                    'controller': {'pid': 2}, 'processes': [{'controller': {'pid': 3}}],
-                    'image_scope': 'account_workers', 'image_bytes': CANDIDATE_BYTES, 'cgroup_memory': {}}})
+                    'state': 'ready', 'active': 0, 'workers': 0, 'retirable': True,
+                    'max_workers': 1, 'source_sha256': CANDIDATE_SHA256, 'adapter_revision': probe.V2_KERNEL,
+                }})
+            elif value['type'] == 'submit':
+                if not value['body']:
+                    events.append({'type': 'rejected', 'request_id': value['request_id'],
+                        'code': 'agy_tui_input_unsupported', 'before_send': True})
+                else:
+                    events.append({'type': 'native_event', 'request_id': value['request_id'],
+                        'event': {'type': 'prompt_write'}})
+            elif value['type'] == 'shutdown':
+                stopped = state_dir['root'] / 'root/stopped.json'
+                stopped.parent.mkdir(parents=True, exist_ok=True)
+                stopped.write_text(json.dumps({
+                    'schema_version': 1, 'account_id': 17,
+                    'environment_id': 'synthetic-env', 'environment_generation': 2,
+                }))
 
         connection._sock.sendall.side_effect = transmit
         container.logs.side_effect = lambda **kwargs: b'\n'.join(json.dumps(event).encode() for event in events)
-        observed = {'seconds': 0}
 
-        def observe(arguments, **kwargs):
-            """执行真实观察脚本，以虚拟进程复现25秒退出。@param arguments 容器命令。@param kwargs 原权限。@return 退出证据。"""
-            def advance(seconds):
-                """推进模拟时钟。@param seconds 等待秒数。@return 无。"""
-                observed['seconds'] += seconds
+        def exec_run(arguments, **kwargs):
+            if 'any_agy_alive' not in arguments[-1]:
+                return SimpleNamespace(exit_code=0, output=json.dumps({'supervisor': [8], 'native': [26]}).encode())
+            return SimpleNamespace(exit_code=0, output=json.dumps({'terminated': True}).encode())
 
-            def stat():
-                """按模拟进程生命周期返回实际stat格式。@return stat内容；退出后抛出缺失。"""
-                if observed['seconds'] >= 25:
-                    raise FileNotFoundError
-                return '1 (synthetic) S 0'
-
-            output = io.StringIO()
-            with patch.object(probe.time, 'monotonic', side_effect=lambda: observed['seconds']), \
-                    patch.object(probe.time, 'sleep', side_effect=advance), \
-                    patch.object(Path, 'read_text', side_effect=stat), patch('sys.stdout', output):
-                exec(compile(arguments[-1], '<真实物理退出观察>', 'exec'), {})
-            return SimpleNamespace(exit_code=0, output=output.getvalue().encode())
-
-        container.exec_run.side_effect = observe
-        with patch.object(docker, 'from_env', return_value=client), patch.object(probe.os, 'chown'):
-            result = probe.native_probe('synthetic-image', image_package=True)
-        self.assertEqual([1, 2], [value['credential_snapshot']['credential_generation'] for value in submissions])
-        self.assertEqual(2, len(result['prepare_seconds']))
-        self.assertTrue(result['passed'])
-        self.assertTrue(result['terminated'])
-        self.assertGreaterEqual(observed['seconds'], 25)
+        container.exec_run.side_effect = exec_run
+        with patch.object(docker, 'from_env', return_value=client), \
+                patch.object(probe, '_failure_evidence', return_value={'event': 'agy-probe-failure'}), \
+                patch.object(probe.os, 'chown'), patch('sys.stderr', new_callable=io.StringIO):
+            with self.assertRaisesRegex(ValueError, '零模型准备出现模型入口'):
+                probe.native_probe('synthetic-image', image_package=True)
+        container.remove.assert_called_once_with(force=True)

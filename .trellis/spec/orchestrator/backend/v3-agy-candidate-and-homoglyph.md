@@ -11,29 +11,29 @@ triggers: [AGY 1.5.20候选登记, 改选, 系统文本同形体策略]
 
 ### 1. Scope / Trigger
 
-- 修改账号「请求内核」、平台换批与角色重建、候选配套构建、镜像恢复、发送器执行配置或 V2 回执时适用。1.5.20 是现役请求版本。1.5.9 执行体沿独立 OAuth 授权合同交付。
+- 修改账号「请求内核」、平台换批与角色重建、候选配套构建、镜像恢复、发送器执行配置或 V2 回执时适用。`1.5.20 V2`（`backend=agy_tui`）是唯一现役请求内核，`1.5.9` 与 `1.5.20 V1` 请求内核均已退役；`1.5.9` 执行体本阶段仍保留在独立 OAuth 授权制品链中以兼容旧镜像升级与回退。
 
 ### 2. Signatures
 
-- `python3 -B deploy/flower2api/agy_artifact.py prepare-registration --directory <目录>` 从当前源码重建归档，返回 `{path:string,sha256:string}`。`manage.py build --agy-candidate-version 1.5.20` 调用相同构建逻辑，`V3_AGY_AUTH_ASSET` 和 `V3_AGY_NATIVE_CANDIDATE_ASSET` 分别提供已核对的 1.5.9 和 1.5.20 执行体。
-- V1 和 V2 在就绪事件声明 `agy_subagent_prompt_protocol=1`。编排器同时核对账号镜像的 `vibebench.agy-subagent-prompt-protocol=1` 标签和所选内核的 `subagent_prompt.py` 才在传输绑定声明该能力。V2 将 `effective_subagent_prompt` 写入 `session.json`，续问、冷恢复和热工具回填复用它。
-- 宿主管理员运行 `sudo python3 -B deploy/flower2api/manage.py stage-agy-kernel --env <部署配置> --environment-id <环境> --source <agy_runtime目录>`，返回 `{environment_id:string,kernel:string}`。登记写入该部署 `bench/environments/<环境>/runtime/sender/agy-kernels/<摘要>`。
-- 管理入口 GET／POST `/runtime/api/environments/{environment_id}/agy-kernel` 桥接到编排 `/api/environments/{environment_id}/agy-kernel`，环境标识为 32 位小写十六进制。摘要改选必填 `expected_generation:StrictInt`、`expected_kernel:StrictStr|null`、`kernel:StrictStr|null`。生效目标为 64 位小写十六进制的现役登记。旧目标 `kernel:null` 返回 409 和退役提示。预设只接收 `1.5.20-v1` 或 `1.5.20-v2`。
-- GET 与成功 POST 返回 `generation:int`、`kernel:string|null`、`candidates:string[]`、`candidate_implementations:Record<string,{backend:"agy"|"agy_tui",source_version:string}>` 和 `tool_continuation_supported:boolean`。`candidate_implementations` 的键为本环境候选的完整摘要。版本由已登记来源映射，`tool_continuation_supported` 表示历史续轮策略可用。
+- `python3 -B deploy/flower2api/agy_artifact.py prepare-registration --directory <目录>` 从当前源码重建单 V2 登记归档，返回 `{path:string,sha256:string}`。`manage.py build --agy-candidate-version 1.5.20` 调用相同构建逻辑，`V3_AGY_AUTH_ASSET` 和 `V3_AGY_NATIVE_CANDIDATE_ASSET` 分别提供已核对的 1.5.9 和 1.5.20 执行体。
+- V2 在就绪事件声明 `agy_subagent_prompt_protocol=1`。编排器同时核对账号镜像的 `vibebench.agy-subagent-prompt-protocol=1` 标签和所选内核的 `subagent_prompt.py` 才在传输绑定声明该能力。V2 将 `effective_subagent_prompt` 写入 `session.json`，续问、冷恢复和热工具回填复用它。
+- 宿主管理员运行 `sudo python3 -B deploy/flower2api/manage.py stage-agy-kernel --env <部署配置> --environment-id <环境> --source <agy_runtime目录>`，返回 `{environment_id:string,kernel:string}`。仅允许登记现役 V2 包（`protocol_version=2`、`backend=agy_tui`），写入 `bench/environments/<环境>/runtime/sender/agy-kernels/<摘要>`。
+- 管理入口 GET／POST `/runtime/api/environments/{environment_id}/agy-kernel` 桥接到编排 `/api/environments/{environment_id}/agy-kernel`，环境标识为 32 位小写十六进制。摘要改选必填 `expected_generation:StrictInt`、`expected_kernel:StrictStr|null`、`kernel:StrictStr|null`。生效目标为 64 位小写十六进制的现役 V2 登记；`kernel:null` 或历史 V1 摘要返回 409 与退役提示（`RETIRED_KERNEL_ERROR`）。预设只接收 `1.5.20-v2`（提交 `1.5.9` 或 `1.5.20-v1` 返回 422）。
+- GET 与成功 POST 返回 `generation:int`、`kernel:string|null`、`candidates:string[]`、`candidate_implementations:Record<string,{backend:"agy_tui",source_version:string}>` 和 `tool_continuation_supported:boolean`。中央边界（`filter_active_catalog`）对本地及旧版远端节点返回结果统一过滤仅暴露现役 V2 候选；`current` 仍保留历史 `1.5.9` 或 `1.5.20 V1` 的只读身份供界面提示退役状态。
 - 已建环境的选择读取原 `runtime/sender/sender.json` 的 `agy.module_root`。未首启的选择读取本环境 `runtime/agy-kernel-startup.json`，核对 `account_id` 与 `generation`，沿用历史 `release` 和 `module_root` 字段格式。
 - `GET /api/environments` 的 `agy_kernel.current` 提供已选身份。`agy_runtime.version`、`source_sha256`、`loaded_kernel` 为可选运行观测。观测到 `loaded_kernel: null` 对应原内置 1.5.9。
 
 ### 3. Contracts
 
 - 现役内核使用 `/usr/local/bin/agy-1.5.20`，执行体为 281662176 字节，SHA-256 `f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48`。模块根 `/run/v3/agy-kernels/<摘要>` 与工作根 `/native/agy/kernels/<摘要>` 必须成对。
-- 1.5.20 V1 使用 `backend=agy` 及协议 1。V2 清单使用 `backend=agy_tui`、`source_version=1.5.20` 及协议 2。将清单按键排序、用紧凑 JSON 序列化后计算登记 SHA-256。V2 在发送器配置及回执使用 `adapter_revision` 保存该摘要。切换 V1 时清除 V2 专用配置字段。
-- 带两份 1.5.20 配套的账号镜像声明 `vibebench.agy-runtime-1520-candidates=agy,agy_tui`。改选时校验目标后端标签、候选清单及实际文件。改选事务冻结环境代次和当前摘要，领取排空许可后重读账号、环境及发送器配置再写入。同选择重提交返回当前目录。已有工具回填使用原账号、尝试及内核归属。
-- 首次创建及原 1.5.9 角色下一次重建时，从目标镜像核验并登记 1.5.20 V2。现役选择保留原摘要。平台滚动更新和受证重建在拆除旧角色前核对实际配套内容，新的传输绑定记录目标镜像批次与环境代次。
-- 请求发送器在建立新作业的控制器前拒绝 1.5.9。旧配置仍能参加状态核对、取消及原工具收口。已保存的 1.5.9 待切记录沿原许可归属收口，随后报告退役。账号界面展示最近实际选型，运行版本沿同环境、同代次的发送器回报。
+- V2 清单固定使用 `backend=agy_tui`、`source_version=1.5.20` 及协议 2。将清单按键排序、用紧凑 JSON 序列化后计算登记 SHA-256。V2 在发送器配置及回执使用 `adapter_revision` 保存该摘要。
+- **标签扩展-收缩兼容**：`manage.py inspect_images` 与编排器均按 `agy_tui in vibebench.agy-runtime-1520-candidates.split(',')` 核对能力（同时兼容旧 `agy,agy_tui` 与未来 `agy_tui`），本阶段构建仍发射 `agy,agy_tui` 以确保现网旧宿主机更新器离线/在线升级兼容。混合版本期间运行在旧版双内核镜像上的存量 V1 账号热切 V2 时，`prepare_preset` 先核验旧运行容器镜像声明 `agy_tui`，再从当前批次目标镜像（`runtime.image`）提取单 V2 登记包并由 `_probe_running` 在旧容器内复检。
+- 首次创建及原 `1.5.9` / `1.5.20 V1` 角色下一次唤醒、重建、跨节点导入或平台滚动更新时，`request_kernel` 自动从目标镜像核验并登记唯一现役的 `1.5.20 V2`。现役 V2 选择保留原摘要。平台滚动更新和受证重建在拆除旧角色前核对实际配套内容，新的传输绑定记录目标镜像批次与环境代次。
+- 请求发送器在建立新作业控制器前经 `if !native.is_tui()` 统一拒绝 `1.5.9` 与 `1.5.20 V1`（`AgySenderConfig::validate()` 仍允许解析旧协议 1 配置供 `/internal/status`、取消及对账）。已保存的 `1.5.9` 与 `1.5.20-v1` 待切记录由后台对账先释放原网关排他许可再落盘 `RETIRED_KERNEL_ERROR`。中央 `select_kernel` 在持租和向旧远端节点派发 `kernel-apply` 前先核对目录实现并拒绝退役 V1 目标。
 - V2 监督事件沿 `protocol=agy-account-supervisor`、`schema_version=1` 核对原账号、环境、代次、来源、后端、协议和适配修订。就绪核对环境登记摘要。配置受信账号目录后，只有带具体作业 UUID 的 `native_event`、`job_finalized` 或 `rejected` 可报告该作业的其他有效修订。诊断只按合法修订建立执行身份。缺少该证据的尝试保持未知。
 - 待切记录由后台对账强制收口。`force_switch_lease` 先取网关排他许可，新请求在网关排队，原请求最多等待 `FORCE_DRAIN_SECONDS=30`。仍有活动时向所属节点发 `kernel-interrupt`（节点重启原发送器容器），再等 `FORCE_SETTLE_SECONDS=60` 后认领并写入。网关已无活动且发送器仍持有工具等待（`kernel-apply` 回 `busy`）时，在同一排他许可内中断，取最新租约后重新提交一次。两处中断都在开始前续租，阻塞期间每 10 秒续租。`kernel-interrupt` 在节点上重启后最多等 30 秒，直到新发送器能回报活动才返回。超时或旧节点不认识该操作时按 `KernelBusy` 保留待切。管理 POST 只试一次空闲切换；按精确摘要切换（`AgyKernelSelection`）经 `select_kernel` 统一由中央持有网关排他许可并派发 `kernel-apply` 到所属节点，远端节点不直连网关，忙时释放许可返 409，节点回执失联保留许可至到期并返 503。
 - 工具回填的原监督器缺失、已关闭或报告 `previous_tool_turn_missing` 时，发送器返回 `AgyToolTurnMissing`。网关据此标记原工具轮已收口，并按持久历史恢复。
-- 启用 AGY 的构建输出 `runtime-build/agy-registration`，向账号镜像交付 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz`。两套模块与各自的 `kernel.json` 共同归档。登记摘要、归档长度和 SHA-256 由 `services/orchestrator/agy_kernel_release.py` 固定。当前归档长 359023 字节，SHA-256 为 `5ce295fe3e878899199d830a81b89428eadcdcda20b9938fc3e3181eb83db1b8`。已验签镜像与离线包的恢复流程见[系统更新 SOP](../../../../deploy/flower2api/SYSTEM-UPDATES.md)。
+- 启用 AGY 的构建输出 `runtime-build/agy-registration`，向账号镜像交付 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz`，仅含唯一现役 V2 模块目录与 `kernel.json`。登记摘要、归档长度和 SHA-256 由 `services/orchestrator/agy_kernel_release.py` 固定（232409 字节，SHA-256 `d2fa8e41b052e9bf8ef655538f96c7c9d6879d56cd2a7879de533dfee979745b`）。镜像离线验收（`verify_agy_runtime.py`）须在断网容器提取完整 `<id>/`（含 `kernel.json`），核验全部 V2 能力（含 `tui_credential_relay=true`）、写前拒绝、真实 `/memfd:agy-native-runtime` 原生子进程拉起与 `shutdown`/`SIGKILL` 物理回收，并拦截 `model_start`/`gemini_response`/`prompt_write` 零提交门禁。恢复流程见[系统更新 SOP](../../../../deploy/flower2api/SYSTEM-UPDATES.md)。
 
 ### 4. Validation & Error Matrix
 
@@ -46,7 +46,7 @@ triggers: [AGY 1.5.20候选登记, 改选, 系统文本同形体策略]
 | 换批目标缺少已选内核能力或原候选配套失效 | 滚动账号进入待核对，受证重建返回 409，原角色和配置保留 |
 | 发送器尚未报告已加载内核 | 账号页读取已选身份，环境页显示运行版本未观测 |
 | 选中 F4 的二进制路径、两个摘要目录或 V2 修订错配 | 发送器配置校验返回 503，拒绝启动该配置 |
-| 使用旧配置发起 1.5.9 请求、预热或搜索 | 请求发送器返回退役错误，模型收件为零 |
+| 使用旧配置发起 1.5.9 或 1.5.20 V1 请求、预热或搜索 | 请求发送器在派发前统一返回退役错误（`!native.is_tui()`），模型收件为零 |
 | 旧版 V2 候选 `9fab3eae` 显式指定输出上限 | Gemini 显式传入 `generationConfig.maxOutputTokens` 时返回 HTTP 400，`error.details` 中的 `ErrorInfo.reason=AGY_MAX_OUTPUT_TOKENS_UNSUPPORTED`。Messages 显式传入 `max_tokens` 时返回 HTTP 400，`error` 对象仅含 `type=invalid_request_error` 和原错误说明 `message`。两条路径的本次原生生成计数均为 0 |
 | 同批登记归档缺失、链接、长度或摘要不符，或普通归档生成时识别到 9492 | 镜像验收或归档生成退出非零，按对应已核验配套处理 |
 
@@ -58,8 +58,7 @@ triggers: [AGY 1.5.20候选登记, 改选, 系统文本同形体策略]
 {"expected_generation":3,"expected_kernel":null,"kernel":"2e46eb4739331af1e1ec6a3f946fd771b81230313607200f1bff2089c6a49b3b"}
 ```
 
-- 缺省。首启和原 1.5.9 环境重建会选择现批 V2。切换现役内核须提交当前代次和目标摘要。
-- 换批。已选择 1.5.20 V2 的环境重建后，`binding.release_id` 使用新账号镜像批次，`agy.adapter_revision` 继续使用原摘要。未首启环境已保存的 1.5.20 V1 在新批次首次唤醒后使用原模块目录。
+- 缺省与换批。首启及原 `1.5.9` / `1.5.20 V1` 环境唤醒、重建或跨节点导入统一收敛为现批 `1.5.20 V2`。已选择 `1.5.20 V2` 的环境重建后，`binding.release_id` 使用新账号镜像批次，`agy.adapter_revision` 继续使用原摘要。
 - 错误用法。用镜像批次是否与账号上次保存的批次相等判定选择是否有效。正确处理。读取原环境选择，按目标镜像实际能力验证配套。
 - 错误用法。待工具时直接改选会收到 409。先按原调用归属完成工具回填，再重新 GET 并提交当前代次和摘要。旧候选 `9fab3eae` 遇到显式输出上限会返回 400，已更新候选沿用[请求兼容规则](./v3-agy-v2-compat-core.md#scenario-agy-1520-v2-账号提示词和请求兼容)。
 

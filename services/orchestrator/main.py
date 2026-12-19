@@ -15417,13 +15417,14 @@ def _agy_kernel_environment(environment_id: str) -> dict:
 @app.get('/api/environments/{environment_id}/agy-kernel')
 def v3_agy_kernel_catalog(environment_id: str) -> dict:
     """查询目标环境的候选摘要。@param environment_id 固定环境。@return 当前选择及同环境候选。"""
+    from agy_kernel import filter_active_catalog
     from agy_kernel_selection import state
 
     _agy_kernel_environment(environment_id)
     try:
         with account_runtime.environment_lock(environment_id):
             row = _agy_kernel_environment(environment_id)
-            catalog = _agy_kernel_control(row, 'kernel-read', {})
+            catalog = filter_active_catalog(_agy_kernel_control(row, 'kernel-read', {}))
             return {**catalog, 'selection': state(account_runtime, row, catalog.get('current'))}
     except (DockerException, OSError, ValueError, RuntimeError):
         raise HTTPException(409, '当前环境的内核登记需要核对') from None
@@ -15432,7 +15433,7 @@ def v3_agy_kernel_catalog(environment_id: str) -> dict:
 @app.post('/api/environments/{environment_id}/agy-kernel')
 def v3_select_agy_kernel(environment_id: str, body: AgyKernelSelection | AgyKernelPresetSelection) -> dict:
     """切换指定反重力环境的请求内核。@param environment_id 固定环境。@param body 冻结选择。@return 新选择。"""
-    from agy_kernel import select_kernel
+    from agy_kernel import filter_active_catalog, select_kernel
     from agy_kernel_selection import request, state
 
     _agy_kernel_environment(environment_id)
@@ -15443,7 +15444,7 @@ def v3_select_agy_kernel(environment_id: str, body: AgyKernelSelection | AgyKern
                 result = request(account_runtime, row, agy_placement, _agy_kernel_control, body.model_dump())
                 if result['selection']['error']:
                     raise ValueError(result['selection']['error'])
-                return result
+                return filter_active_catalog(result)
             if state(account_runtime, row, None)['pending']:
                 raise ValueError('反重力账号已有待切内核，请在账号编辑页核对')
             return select_kernel(account_runtime, row, _agy_kernel_control, body.model_dump())

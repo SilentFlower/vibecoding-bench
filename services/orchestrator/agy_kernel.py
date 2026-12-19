@@ -146,10 +146,40 @@ def _receipt(folder, *, verify=False):
     return value
 
 
+def _is_active_kernel(metadata: dict | None) -> bool:
+    """判断候选清单是否为现役 1.5.20 V2 请求内核。@param metadata 候选清单。@return 现役 V2 时为真。"""
+    return (isinstance(metadata, dict)
+            and metadata.get('source_sha256') == CANDIDATE_SHA256
+            and metadata.get('backend') == TUI_BACKEND
+            and metadata.get('protocol_version') == 2)
+
+
+def _is_active_implementation(identity: object) -> bool:
+    """判断目录项中的候选实现是否为现役 1.5.20 V2。@param identity 候选身份字典。@return 现役 V2 时为真。"""
+    return (isinstance(identity, dict)
+            and identity.get('backend') == TUI_BACKEND
+            and identity.get('source_version') == CANDIDATE_VERSION)
+
+
+def filter_active_catalog(value: dict) -> dict:
+    """在中央边界过滤旧版远端节点可能返回的退役 V1 候选，仅暴露现役 V2 候选。
+    @param value 节点返回的原始内核目录。@return 过滤后的目录副本。
+    """
+    if not isinstance(value, dict):
+        return value
+    implementations = value.get('candidate_implementations')
+    if not isinstance(implementations, dict):
+        return value
+    active = {key: identity for key, identity in implementations.items() if _is_active_implementation(identity)}
+    candidates = [item for item in (value.get('candidates') or []) if item in active]
+    return {**value, 'candidates': candidates, 'candidate_implementations': active,
+            'tool_continuation_supported': False}
+
+
 def stage(source: Path, sender: Path) -> str:
     """把已构建的包原子放入目标发送器的只读配置目录。@param source AGY 包。@param sender 目标发送器配置目录。@return 候选包摘要。"""
     metadata = _inventory(source)
-    if metadata['source_sha256'] != CANDIDATE_SHA256:
+    if not _is_active_kernel(metadata):
         raise ValueError(RETIRED_KERNEL_ERROR)
     identifier = _identity(metadata)
     parent = sender / KERNEL_FOLDER
@@ -220,7 +250,7 @@ def work_root(identifier: str | None) -> str:
 
 def configured_paths(agy: dict, identifier: str | None, metadata: dict | None, labels: dict) -> dict:
     """将登记版本绑定到发送器固定路径。@param agy 基础配置。@param identifier 登记摘要。@param metadata 已核对清单。@param labels 目标镜像标签。@return 同版发送配置。"""
-    if identifier is None or metadata is None or metadata['source_sha256'] != CANDIDATE_SHA256:
+    if identifier is None or not _is_active_kernel(metadata):
         raise ValueError(RETIRED_KERNEL_ERROR)
     source = metadata['source_sha256']
     backend = metadata.get('backend', 'agy')
@@ -276,7 +306,7 @@ def catalog(runtime, row: dict) -> dict:
                     'source_version': NATIVE_SOURCES[metadata['source_sha256']][0]}
                 if folder.name == current:
                     selected = identity
-                if metadata['source_sha256'] == CANDIDATE_SHA256:
+                if _is_active_kernel(metadata):
                     candidates[folder.name] = identity
     supported = current in candidates and supports_tool_continuation(runtime, row, current)
     return {'generation': row['generation'], 'kernel': current, 'candidates': list(candidates),
@@ -383,21 +413,26 @@ def _read_registration(runtime, image) -> bytes:
 
 
 def prepare_preset(runtime, row: dict, preset: str) -> None:
-    """从所属环境的账号镜像准备一个官方候选。@param runtime 所属运行时。@param row 当前环境。@param preset 产品选择。@return 无。"""
+    """从当前配置的目标账号镜像准备一个官方候选。@param runtime 所属运行时。@param row 当前环境。@param preset 产品选择。@return 无。"""
     target = PRESET_KERNELS[preset]
     from account_isolation import ISOLATION_VERSION
     from account_update_identity import role_release
 
-    image = _account_image(runtime, row)
-    labels = image.attrs['Config'].get('Labels') or {}
-    release = role_release(runtime, row) if row.get('sender_container_id') else configured_release(runtime)
-    backend = TUI_BACKEND if preset == '1.5.20-v2' else 'agy'
-    if (any(labels.get(key) != value for key, value in {
-            'vibebench.product': 'v3', 'vibebench.role': 'account', 'vibebench.release': release,
-            'vibebench.isolation-version': str(ISOLATION_VERSION)}.items())
-            or backend not in (labels.get(CANDIDATE_LABEL) or '').split(',')):
-        raise ValueError('账号环境的发行镜像未声明所选 1.5.20 内核能力')
-    _prepare_registered_kernel(runtime, row, image, target)
+    def check_image(image, release: str) -> None:
+        labels = image.attrs['Config'].get('Labels') or {}
+        if (any(labels.get(key) != value for key, value in {
+                'vibebench.product': 'v3', 'vibebench.role': 'account', 'vibebench.release': release,
+                'vibebench.isolation-version': str(ISOLATION_VERSION)}.items())
+                or TUI_BACKEND not in (labels.get(CANDIDATE_LABEL) or '').split(',')):
+            raise ValueError('账号环境的发行镜像未声明所选 1.5.20 内核能力')
+
+    if row.get('sender_container_id'):
+        # 先确认运行中的发送器镜像支持 V2 依赖，避免向不兼容旧容器热切。
+        check_image(_account_image(runtime, row), role_release(runtime, row))
+    # 归档摘要绑定当前控制面批次；统一从目标账号镜像提取单 V2 登记包，保证旧镜像上的存量 V1 账号也能热切 V2。
+    target_image = runtime.client.images.get(runtime.image)
+    check_image(target_image, configured_release(runtime))
+    _prepare_registered_kernel(runtime, row, target_image, target)
 
 
 def _prepare_registered_kernel(runtime, row: dict, image, target: str) -> None:
@@ -441,7 +476,7 @@ def request_kernel(runtime, row: dict, image, identifier: str | None, *, verify:
     root = runtime._root(row)
     if identifier is not None:
         metadata = candidate_receipt(root, identifier, verify=verify)
-        if metadata['source_sha256'] == CANDIDATE_SHA256:
+        if _is_active_kernel(metadata):
             return identifier, metadata
     labels = image.attrs['Config'].get('Labels') or {}
     if TUI_BACKEND not in (labels.get(CANDIDATE_LABEL) or '').split(','):
@@ -617,7 +652,7 @@ def activate(runtime, row: dict, change: dict, running_sender, *, lease: dict | 
         metadata = candidate_receipt(runtime._root(row), target, verify=True)
     except (ValueError, OSError):
         raise ValueError('当前环境的候选内核不存在或校验失败') from None
-    if metadata['source_sha256'] != CANDIDATE_SHA256:
+    if not _is_active_kernel(metadata):
         raise ValueError(RETIRED_KERNEL_ERROR)
     if target == current:
         return catalog(runtime, row)
@@ -672,6 +707,17 @@ def select_kernel(runtime, row: dict, dispatch: Callable, change: dict) -> dict:
         raise ValueError(RETIRED_KERNEL_ERROR)
     if type(target) is not str or not IDENTIFIER.fullmatch(target):
         raise ValueError('候选内核摘要无效')
+    # 混合版本期间旧远端节点仍可能接受 V1 精确摘要；中央在持租和派发前核对节点目录中的目标身份。
+    observed = dispatch(row, 'kernel-read', {})
+    implementations = observed.get('candidate_implementations') if isinstance(observed, dict) else None
+    if not isinstance(implementations, dict):
+        raise ValueError('所属节点未声明现役 V2 候选身份，请先升级节点')
+    if target in implementations and not _is_active_implementation(implementations[target]):
+        raise ValueError(RETIRED_KERNEL_ERROR)
+    current_info = observed.get('current') if isinstance(observed, dict) else None
+    if (target not in implementations and isinstance(current_info, dict)
+            and current_info.get('kernel') == target and not _is_active_implementation(current_info)):
+        raise ValueError(RETIRED_KERNEL_ERROR)
 
     def apply(lease: dict) -> dict:
         return dispatch(row, 'kernel-apply', {'change': change, 'lease': lease, 'startup': False})
@@ -684,7 +730,7 @@ def select_kernel(runtime, row: dict, dispatch: Callable, change: dict) -> dict:
         raise ValueError(result['error'])
     if not isinstance(result.get('catalog'), dict):
         raise ValueError('反重力内核切换回执无效')
-    return result['catalog']
+    return filter_active_catalog(result['catalog'])
 
 
 def kernel_control(runtime, row: dict, action: str, body: dict) -> dict:

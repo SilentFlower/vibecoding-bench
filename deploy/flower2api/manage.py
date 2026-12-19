@@ -35,8 +35,8 @@ from tui_capacity import tui_process_override
 from native_release_record import IMAGE_LABEL
 from native_sender import prewarm_account_id, stage_asset
 from agy_auth import (
-    CANDIDATE_BACKENDS, CANDIDATE_LABEL, CANDIDATE_VERSION, auth_asset_identity, native_candidate_asset_identity,
-    stage_auth_asset, stage_native_candidate,
+    CANDIDATE_BACKENDS, CANDIDATE_LABEL, CANDIDATE_VERSION, TUI_BACKEND, auth_asset_identity,
+    native_candidate_asset_identity, stage_auth_asset, stage_native_candidate,
 )
 from cpu_resources import default_cpu_limits
 from cli_telemetry_policy import cli_telemetry_mode
@@ -128,7 +128,7 @@ def inspect_images(values: dict) -> dict:
             if role == 'account' and any(labels.get(key) != agy_asset['sha256'] for key in
                     ('vibebench.agy-auth-source-sha256', 'vibebench.agy-runtime-source-sha256')):
                 raise ValueError('账号镜像AGY制品身份与清单不符')
-        if role == 'account' and candidate is not None and labels.get(CANDIDATE_LABEL) != CANDIDATE_BACKENDS:
+        if role == 'account' and candidate is not None and TUI_BACKEND not in (labels.get(CANDIDATE_LABEL) or '').split(','):
             raise ValueError('账号镜像缺少固定 AGY 1.5.20 候选执行能力')
         if manifest["layout_version"] == 2 and labels.get("vibebench.isolation-version") != "2":
             raise ValueError("联合镜像缺少三角色隔离能力")

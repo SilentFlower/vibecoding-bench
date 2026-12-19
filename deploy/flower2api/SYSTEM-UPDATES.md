@@ -47,11 +47,11 @@ v1 的 `updates/v3` 保持原发行格式并续签三十天有效期。新通道
 
 兼容演练通过后，两路镜像推送与离线归档并行执行。任一路失败会等待其余作业退出，保留本attempt的已开始标记；全部通过后才发布完整交付清单。大镜像包只进入正式Release，Actions发行artifact保留诊断清单和兼容证据。签名发行及原子目录发布完成即具备安装条件，构建缓存的后续保存独立收尾。
 
-### 提取 AGY 1.5.20 两个请求内核的登记包
+### 提取 AGY 1.5.20 V2 请求内核的登记包
 
-带 AGY 1.5.20 配套的账号镜像在 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz` 交付普通 V1 和 V2 两份配套。正常 `v3-build` 手动构建和 `v3-release` 同批构建由 `manage.py build` 编译并核验归档，发布前验收账号镜像内的实际字节。通过已验签发行的 `v3.json` 按仓库摘要拉取账号镜像，或从同批 `v3-images.tar.gz` 校验加载，两者均可恢复这份归档。
+带 AGY 1.5.20 配套的账号镜像在 `/opt/v3/agy-registration/agy-1.5.20-registered-candidates.tar.gz` 仅交付现役 1.5.20 V2 配套（1.5.20 V1 请求内核已随 1.5.9 一并退役）。正常 `v3-build` 手动构建和 `v3-release` 同批构建由 `manage.py build` 打包并核验归档，发布前验收账号镜像内的实际字节。通过已验签发行的 `v3.json` 按仓库摘要拉取账号镜像，或从同批 `v3-images.tar.gz` 校验加载，两者均可恢复这份归档。
 
-归档长 359883 字节。V1 和 V2 都提供空闲证明与监督器 RSS，配合同批发送器回收完全空闲的高 RSS 监督器。两份内核均声明账号级子代理提示能力，V2 将位置冻结在会话检查点。V2 隔离同会话的 Messages 侧路查询，并在 worker 满载时允许 `WebFetch` 工具批次主动停放。配套网关按压缩及子代理派生前的公开键识别等待工具的侧路，已停放批次按回执的待领用状态继续授予隔离资格。同会话的 Messages 作业在途时，异文、无工具、无历史的 Messages 单轮核对防重回执后使用独立临时工作区。原轮和侧路可以共用模型和系统词。同系统词网页摘要的顺序隔离由网关侧路解绑承担。V2 在 17,500 token 安全预算内优先加载原生内置工具（核心工具优先、其余按体积补位，再分配 `mcp__*` 扩展工具），其余工具可通过 MCP 资源按需读取定义并调用；多工具批次在首个调用完成绑定后即交付有效外部调用，由 `deliver()` 承接原厂串行派发的后续工具。使用原厂默认系统词时，V2 保留空的 Agent 正文，惰性工具的加载指引随首轮或冷导入提交。原厂压缩越过上次指引或账号提醒的位置后，若仍在工具循环内则随紧接着的 MCP 工具回包补注一次，否则随下一条新用户消息补注一次。冷导入时，账号短提醒随当前问题或工具续答提示提交。V2 实时监控同时识别 `input_loop.go` 的 `SendUserMessage failed:`（含账号验证/资格拦截），并将完整多行原厂错误日志与验证链接随 `agy_tui_diagnostic` 关联至对应请求；同时记录写前各就绪阶段毫秒数与 `pre_write_stage` 诊断。
+归档长 232409 字节。V2 提供空闲证明与监督器 RSS，配合同批发送器回收完全空闲的高 RSS 监督器，并声明账号级子代理提示能力（位置冻结在会话检查点）。V2 隔离同会话的 Messages 侧路查询，并在 worker 满载时允许 `WebFetch` 工具批次主动停放。配套网关按压缩及子代理派生前的公开键识别等待工具的侧路，已停放批次按回执的待领用状态继续授予隔离资格。同会话的 Messages 作业在途时，异文、无工具、无历史的 Messages 单轮核对防重回执后使用独立临时工作区。原轮和侧路可以共用模型和系统词。同系统词网页摘要的顺序隔离由网关侧路解绑承担。V2 在 17,500 token 安全预算内优先加载原生内置工具（核心工具优先、其余按体积补位，再分配 `mcp__*` 扩展工具），其余工具可通过 MCP 资源按需读取定义并调用；多工具批次在首个调用完成绑定后即交付有效外部调用，由 `deliver()` 承接原厂串行派发的后续工具。使用原厂默认系统词时，V2 保留空的 Agent 正文，惰性工具的加载指引随首轮或冷导入提交。原厂压缩越过上次指引或账号提醒的位置后，若仍在工具循环内则随紧接着的 MCP 工具回包补注一次，否则随下一条新用户消息补注一次。冷导入时，账号短提醒随当前问题或工具续答提示提交。V2 实时监控同时识别 `input_loop.go` 的 `SendUserMessage failed:`（含账号验证/资格拦截），并将完整多行原厂错误日志与验证链接随 `agy_tui_diagnostic` 关联至对应请求；同时记录写前各就绪阶段毫秒数与 `pre_write_stage` 诊断。
 
 AGY 账号的「保留客户端扩展上下文」在 V2 新会话生效。网关省略客户端顶层系统词，将 Messages 的 Skill 清单与 Hook 补充放在对应的用户轮。客户端模型身份、Git 提交与 PR 署名、剩余令牌、Claude Code 内置辅助技能（`update-config`、`keybindings-help`、`claude-api`）四项由账号单独选择，默认关闭。若末轮全部是已关闭的自动提醒，网关在本地结束该轮。第 29、30 版迁移保存账号选项及原工具批次的选择。独立追问按接手账号实际保留的内容核对重读，首次发送时将选择和回执一起写入。
 
@@ -104,20 +104,17 @@ agy_registration_archive=agy-1.5.20-registered-candidates.tar.gz
 )
 (
     cd "$agy_registration_dir"
-    printf '%s  %s\n' 7bd7c51e9cc24ed971253710c768f38c2b8a4dcf8503528e3df5e5ca68fae354 "$agy_registration_archive" | sha256sum -c -
+    printf '%s  %s\n' d2fa8e41b052e9bf8ef655538f96c7c9d6879d56cd2a7879de533dfee979745b "$agy_registration_archive" | sha256sum -c -
     tar --no-same-owner -xzf "$agy_registration_archive"
 )
-for agy_kernel in \
-    3184a90c105e63453b55da97ea7b5268eb3f468f5285f5a904c557d6ea76af70 \
-    670a3d2a30f19ab044a4907a53d312189a1874907ab61c8d112676458e3e0912; do
-    sudo python3 -B deploy/flower2api/manage.py stage-agy-kernel --env "$AGY_ENV_FILE" \
-        --environment-id "$AGY_ENVIRONMENT_ID" --source "$agy_registration_dir/$agy_kernel/agy_runtime"
-done
+agy_kernel=670a3d2a30f19ab044a4907a53d312189a1874907ab61c8d112676458e3e0912
+sudo python3 -B deploy/flower2api/manage.py stage-agy-kernel --env "$AGY_ENV_FILE" \
+    --environment-id "$AGY_ENVIRONMENT_ID" --source "$agy_registration_dir/$agy_kernel/agy_runtime"
 ```
 
-首次创建和原 1.5.9 环境重建时，编排从目标镜像核验并登记默认 1.5.20 V2。已选择现役内核的账号继续使用原摘要。管理员可在账号的「请求内核」入口改选。更新仍按原排空许可处理在途请求和工具回填。OAuth 授权继续从独立制品取得固定执行体。
+首次创建及原 1.5.9 / 1.5.20 V1 环境重建或平台滚动更新时，编排从目标镜像核验并登记唯一现役的 1.5.20 V2。已选择现役 V2 内核的账号继续使用原摘要。管理员可在账号的「请求内核」入口将存量 V1 账号热切到 1.5.20 V2。更新仍按原排空许可处理在途请求和工具回填。OAuth 授权继续从独立制品取得固定执行体。
 
-需要从正式标签的源码包恢复归档时，在 Ubuntu 24.04 x86_64 上使用 GCC 13.3、OpenSSL 开发包及 GNU tar/gzip，执行以下命令。重建会核对两个登记摘要及完整归档摘要。
+需要从正式标签的源码包恢复归档时，在 Ubuntu 24.04 x86_64 上使用 GNU tar/gzip 执行以下命令。重建会核对唯一现役 V2 登记摘要及完整归档摘要。
 
 ```bash
 agy_registration_dir="$(mktemp -d)"

@@ -83,10 +83,10 @@ fn unavailable() -> AppError {
 fn controller_identity(config: &SenderConfig) -> Result<String, AppError> {
     let mut native = config.agy.as_ref().ok_or_else(unavailable)?.clone();
     native.validate()?;
-    if native.source_sha256 == AGY_SOURCE_SHA256 {
-        // 配置仍可用于状态和原请求对账。在任何新监督器派发前落实退役。
+    if !native.is_tui() {
+        // 配置仍可用于状态核对、取消及原工具收口。validate() 已确保 1.5.9 仅允许协议 1，此处统一落实 V1 / 1.5.9 退役。
         return Err(AppError::TuiSenderUnavailable(
-            "AGY 1.5.9 请求内核已退役，请重建为 1.5.20".into(),
+            "AGY V1 / 1.5.9 请求内核已退役，请切换或重建为 1.5.20 V2".into(),
         ));
     }
     // 容量通过受信控制指令单独生效。池身份仍核对实际内核、代理和绑定。
@@ -1103,8 +1103,9 @@ mod tests {
         let package = root.join("agy_runtime");
         fs::create_dir_all(&package).unwrap();
         fs::write(package.join("fixture.py"), "schema = 1").unwrap();
+        let revision = "a".repeat(64);
         fs::write(
-            package.join("supervisor.py"),
+            package.join("tui_supervisor.py"),
             r#"
 from pathlib import Path
 import json
@@ -1116,14 +1117,15 @@ root = Path(__file__).resolve().parents[1]
 config = json.loads(Path(sys.argv[-1]).read_text())
 state = Path(config['work_root'])
 state.mkdir()
-binding = {key: config[key] for key in ('account_id', 'environment_id', 'environment_generation')}
+binding = {key: config[key] for key in ('account_id', 'environment_id', 'environment_generation',
+                                        'source_sha256', 'adapter_revision')}
 
 def emit(kind, **fields):
-    print(json.dumps({'type': kind, 'protocol': 'agy-account-supervisor',
-                      'schema_version': schema, **binding, **fields}), flush=True)
+    print(json.dumps({'type': kind, 'protocol': 'agy-account-supervisor', 'backend': 'agy_tui',
+                      'protocol_version': 2, 'schema_version': schema, **binding, **fields}), flush=True)
 
 assert sys.dont_write_bytecode
-emit('supervisor_ready', runtime_source_sha256=config['source_sha256'])
+emit('supervisor_ready')
 for line in sys.stdin:
     request = json.loads(line)
     if request['type'] == 'status':
@@ -1146,11 +1148,56 @@ for line in sys.stdin:
             "binding":{"account_id":17,"environment_id":"synthetic","generation":2,
                 "endpoint":"http://localhost:8091","secret":"synthetic-service-secret-32-bytes","release_id":"synthetic"},
             "proxy_url":"","allowed_origin":"https://cloudcode-pa.googleapis.com",
-            "agy":{"protocol_version":1,"source_sha256":"synthetic",
+            "agy":{"protocol_version":2,"backend":"agy_tui","adapter_revision":revision,
+                "source_sha256":AGY_CANDIDATE_SHA256,
                 "binary_path":"/usr/local/bin/agy-1.5.20","module_root":root,"work_root":root.join("work"),
                 "max_workers":1,"memory_mib":0}
         }))
         .unwrap()
+    }
+
+    /// 核对发送器在派发前统一拦截 1.5.9 与 1.5.20-v1，同时保留历史 V1 配置只读解析能力。@return 无。
+    #[test]
+    fn controller_identity_rejects_retired_v1_and_159_while_validate_reads_legacy() {
+        let revision = "a".repeat(64);
+        let module_root = format!("/run/v3/agy-kernels/{revision}");
+        let work_root = format!("/native/agy/kernels/{revision}");
+        let base = |agy: Value| -> SenderConfig {
+            serde_json::from_value(json!({
+                "binding":{"account_id":17,"environment_id":"synthetic","generation":2,
+                    "endpoint":"http://localhost:8091","secret":"synthetic-service-secret-32-bytes","release_id":"synthetic"},
+                "proxy_url":"","allowed_origin":"https://cloudcode-pa.googleapis.com",
+                "agy": agy
+            }))
+            .unwrap()
+        };
+
+        let legacy_159 = base(json!({
+            "protocol_version": 1, "source_sha256": AGY_SOURCE_SHA256,
+            "binary_path": "/usr/local/bin/agy-1.5.9", "module_root": "/opt/v3/python",
+            "work_root": "/native/agy", "max_workers": 1, "memory_mib": 0
+        }));
+        legacy_159.agy.as_ref().unwrap().validate().unwrap();
+        let err_159 = controller_identity(&legacy_159).unwrap_err();
+        assert!(matches!(err_159, AppError::TuiSenderUnavailable(ref msg) if msg.contains("已退役")));
+
+        let retired_v1 = base(json!({
+            "protocol_version": 1, "source_sha256": AGY_CANDIDATE_SHA256,
+            "binary_path": "/usr/local/bin/agy-1.5.20", "module_root": module_root,
+            "work_root": work_root, "max_workers": 1, "memory_mib": 0
+        }));
+        retired_v1.agy.as_ref().unwrap().validate().unwrap();
+        let err_v1 = controller_identity(&retired_v1).unwrap_err();
+        assert!(matches!(err_v1, AppError::TuiSenderUnavailable(ref msg) if msg.contains("已退役")));
+
+        let active_v2 = base(json!({
+            "protocol_version": 2, "backend": "agy_tui", "adapter_revision": revision,
+            "source_sha256": AGY_CANDIDATE_SHA256,
+            "binary_path": "/usr/local/bin/agy-1.5.20", "module_root": module_root,
+            "work_root": work_root, "max_workers": 1, "memory_mib": 0
+        }));
+        active_v2.agy.as_ref().unwrap().validate().unwrap();
+        assert_eq!(controller_identity(&active_v2).unwrap().len(), 64);
     }
 
     fn idle_status() -> Value {

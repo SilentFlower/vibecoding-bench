@@ -96,7 +96,6 @@ const agyKernelDraft = ref<AgyKernelPreset>();
 const agyKernelReadError = ref('');
 const agyKernelLoading = ref(false);
 const agyKernelOptions = [
-  { value: '1.5.20-v1', label: '1.5.20 V1（原生）' },
   { value: '1.5.20-v2', label: '1.5.20 V2（交互终端）' },
 ] as const;
 const agyEditSelection = computed(() => agyEditor.value?.catalog.selection);
@@ -115,8 +114,10 @@ function agyKernelLabel(current?: AgyKernelIdentity | null): string {
   if (current.preset) return agyPresetLabel(current.preset);
   if (!current.kernel) return '等待内核初始化';
   if (!current.source_version) return `待核对 · ${current.kernel?.slice(0, 12) ?? ''}`;
-  const backend = current.backend === 'agy_tui' ? '交互终端' : '原生';
-  return `${current.source_version}（${backend}历史登记） · ${current.kernel?.slice(0, 12) ?? ''}`;
+  if (current.backend !== 'agy_tui') {
+    return `${current.source_version} V1（已退役） · ${current.kernel?.slice(0, 12) ?? ''}`;
+  }
+  return `${current.source_version}（交互终端历史登记） · ${current.kernel?.slice(0, 12) ?? ''}`;
 }
 
 /** 批量更新在账号页可见的环境内核，单次慢读取跨越轮询期间继续使用同一请求。@return 读取结束。 */
@@ -2154,7 +2155,7 @@ async function copyText(text: string, event?: MouseEvent) {
             ]" />
             <p v-if="form.client_system_prompt_policy === 'native_with_extensions'" class="form-help">
               V2 新会话使用 AGY 原生系统提示词。客户端顶层系统指令（含自定义和追加内容）会被省略。
-              Messages 中的 Skill 列表和 Hook 补充作为对应轮的用户提醒。项目规则和手动技能正文保留在用户消息中。V1 沿用原设置。
+              Messages 中的 Skill 列表和 Hook 补充作为对应轮的用户提醒。项目规则和手动技能正文保留在用户消息中。
             </p>
             <p v-else-if="form.client_system_prompt_policy === 'ignore'" class="form-help">使用 AGY 原生系统提示词。省略客户端顶层系统指令和消息级系统补充。用户消息、工具及回执照常发送。</p>
             <p v-else-if="form.client_system_prompt_policy === 'user_reminder'" class="form-help">非空系统词放入首条合适的用户消息。V2 使用简短的通用系统指令。</p>

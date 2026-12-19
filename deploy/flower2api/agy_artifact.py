@@ -173,7 +173,7 @@ def prepare_candidate(directory: Path, source: Path | None = None) -> Path:
 
 
 def prepare_registration(repo: Path, directory: Path) -> Path:
-    """用同批源码重建两个已核验的登记包。@param repo 当前源码根。@param directory 输出目录。@return 已核验归档路径。"""
+    """用同批源码重建已核验的单 V2 登记包。@param repo 当前源码根。@param directory 输出目录。@return 已核验归档路径。"""
     from agy_kernel import KERNEL_FOLDER, stage
 
     directory.mkdir(parents=True, exist_ok=True, mode=0o755)
@@ -182,14 +182,9 @@ def prepare_registration(repo: Path, directory: Path) -> Path:
         root = Path(temporary).resolve()
         sources = repo / 'agy-candidates'
         package = 'services/orchestrator/agy_runtime'
-        native = root / 'source/agy_runtime'
-        shutil.copytree(sources / 'native-1.5.20' / package, native)
-        # 在私有副本编译，确保资源构建器来自候选包本身。
-        subprocess.run([sys.executable, '-B', '-P', '-m', 'agy_runtime.build', '--root', str(native)],
-            cwd=native.parent, env={**os.environ, 'PYTHONPATH': str(native.parent)}, check=True)
         sender = root / 'sender'
         sender.mkdir(mode=0o700)
-        identifiers = (stage(native, sender), stage(sources / 'tui-1.5.20' / package, sender))
+        identifiers = (stage(sources / 'tui-1.5.20' / package, sender),)
         if identifiers != REGISTRATION_KERNELS:
             raise ValueError(f'AGY 1.5.20 登记身份不符，请核对发行源码与编译工具：{identifiers}')
         archive = root / REGISTRATION_ARCHIVE

@@ -133,8 +133,7 @@ assert not any(call.args[0] == 'rejected' for call in owner.emit.call_args_list)
             for _ in range(blocks):
                 stream.write(block)
             stream.write(block[:tail] + suffix + b'}\n')
-            for candidate, module in [(None, 'supervisor'), ('native', 'supervisor'),
-                                      ('tui', 'supervisor'), ('tui', 'tui_supervisor')]:
+            for candidate, module in [(None, 'supervisor'), ('tui', 'supervisor'), ('tui', 'tui_supervisor')]:
                 root = (artifact.REPO / f'agy-candidates/{candidate}-1.5.20/services/orchestrator'
                         if candidate else platform)
                 with self.subTest(candidate=candidate, module=module):
@@ -274,11 +273,9 @@ _, _, report, index = system_prompt.prepare_system('', contents[:1], {**base, 's
 assert report['subagent_prompt_applied'] == 'off' and index is None
 assert contents == original
 """
-        for candidate in ('native', 'tui'):
-            with self.subTest(candidate=candidate):
-                root = artifact.REPO / f'agy-candidates/{candidate}-1.5.20/services/orchestrator'
-                subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(root),
-                                str(orchestrator), instruction], check=True)
+        root = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program, str(root),
+                        str(orchestrator), instruction], check=True)
 
     def test_tui_live_tool_defaults_require_original_receipt(self) -> None:
         """核对实时阻塞回填的显式默认值、重复回执和拒绝后的可恢复性。@return 无。"""
@@ -4752,11 +4749,9 @@ else:
         else:
             raise AssertionError('接受了其他前缀的历史记录')
 """
-        for candidate in ('native', 'tui'):
-            with self.subTest(candidate=candidate):
-                root = artifact.REPO / f'agy-candidates/{candidate}-1.5.20/services/orchestrator'
-                subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program,
-                                str(root), str(artifact.REPO / 'services/orchestrator'), candidate], check=True)
+        root = artifact.REPO / 'agy-candidates/tui-1.5.20/services/orchestrator'
+        subprocess.run([sys.executable, '-B', '-E', '-S', '-c', program,
+                        str(root), str(artifact.REPO / 'services/orchestrator'), 'tui'], check=True)
 
     def test_tui_hot_continuation_survives_expired_snapshot_with_managed_refresh_relay(self) -> None:
         """核对受管刷新热续轮在原快照到期后携带有效新代次仍可完成接续，冷启动与缺中继/非法代次仍严格拒绝。@return 无。"""
@@ -7065,7 +7060,7 @@ with tempfile.TemporaryDirectory() as tmp:
                        check=True)
 
     def test_registration_rebuild_matches_frozen_release(self) -> None:
-        """禁用站点依赖后实际编译并登记两个候选，核对归档和收据。@return 无。"""
+        """禁用站点依赖后实际登记唯一 V2 候选，核对归档和收据。@return 无。"""
         with tempfile.TemporaryDirectory() as temporary:
             subprocess.run([sys.executable, '-B', '-E', '-S', artifact.__file__,
                 'prepare-registration', '--directory', temporary], check=True, stdout=subprocess.DEVNULL)
@@ -7074,15 +7069,16 @@ with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(artifact.REGISTRATION_SHA256, hashlib.sha256(target.read_bytes()).hexdigest())
             with tarfile.open(target, 'r:gz') as archive:
                 files = {item.name for item in archive.getmembers() if item.isfile()}
-            self.assertEqual(83, len(files))
-            self.assertIn(f'{artifact.REGISTRATION_KERNELS[1]}/agy_runtime/token_relay.py', files)
-            for identifier in artifact.REGISTRATION_KERNELS:
-                self.assertIn(f'{identifier}/agy_runtime/subagent_prompt.py', files)
-            self.assertIn(f'{artifact.REGISTRATION_KERNELS[1]}/agy_runtime/tui_native_history.py', files)
-            self.assertIn(f'{artifact.REGISTRATION_KERNELS[1]}/agy_runtime/tui_stream.py', files)
-            self.assertIn(f'{artifact.REGISTRATION_KERNELS[1]}/agy_runtime/auto_compact.py', files)
-            self.assertIn(f'{artifact.REGISTRATION_KERNELS[1]}/agy_runtime/unicode17.py', files)
-            self.assertEqual({f'{identifier}/kernel.json' for identifier in artifact.REGISTRATION_KERNELS},
+            self.assertEqual(46, len(files))
+            self.assertEqual(1, len(artifact.REGISTRATION_KERNELS))
+            v2_kernel = artifact.REGISTRATION_KERNELS[0]
+            self.assertIn(f'{v2_kernel}/agy_runtime/token_relay.py', files)
+            self.assertIn(f'{v2_kernel}/agy_runtime/subagent_prompt.py', files)
+            self.assertIn(f'{v2_kernel}/agy_runtime/tui_native_history.py', files)
+            self.assertIn(f'{v2_kernel}/agy_runtime/tui_stream.py', files)
+            self.assertIn(f'{v2_kernel}/agy_runtime/auto_compact.py', files)
+            self.assertIn(f'{v2_kernel}/agy_runtime/unicode17.py', files)
+            self.assertEqual({f'{v2_kernel}/kernel.json'},
                 {name for name in files if name.endswith('/kernel.json')})
 
     def test_registration_digest_failure_preserves_prior_output(self) -> None:

@@ -64,3 +64,45 @@ class AgyImageTests(unittest.TestCase):
         self.assertIn(REGISTRATION_IMAGE_PATH, account)
         self.assertIn(REGISTRATION_SHA256, account)
         compile(account, '<account-verify>', 'exec')
+
+    def test_inspect_images_accepts_dual_and_v2_only_candidate_labels_and_rejects_v1_only(self) -> None:
+        """宿主机镜像校验同时兼容旧双后端标签与未来单 V2 标签，但拒绝仅声明 V1。@return 无。"""
+        from agy_auth import CANDIDATE_LABEL
+
+        manifest = {
+            'schema': 3, 'layout_version': 2, 'release': 'ci-1-1', 'parent_revision': 'p' * 40, 'gateway_revision': 'g' * 40,
+            'credential_ownership_protocol': 1, 'system_update_protocol': 1,
+            'agy_auth': self.value['agy_auth'], 'agy_native_candidate': self.value['agy_native_candidate'],
+            'images': {
+                'control': {'reference': 'ghcr.io/silentflower/flower2api-control:v3-ci-1-1', 'digest': 'sha256:' + '1' * 64},
+                'account': {'reference': 'ghcr.io/silentflower/flower2api-account:v3-ci-1-1', 'digest': 'sha256:' + '2' * 64},
+            },
+        }
+        self.manifest.write_text(json.dumps(manifest))
+
+        def inspect_output(candidate_label: str):
+            def fake_command(*args, **kwargs):
+                ref = args[-1]
+                role = 'control' if 'control' in ref else 'account'
+                labels = {
+                    'vibebench.product': 'v3', 'vibebench.role': role, 'vibebench.release': 'ci-1-1',
+                    'vibebench.parent-revision': 'p' * 40, 'vibebench.gateway-revision': 'g' * 40,
+                    'vibebench.isolation-version': '2', 'vibebench.credential-ownership-protocol': '1',
+                    'vibebench.system-update-protocol': '1', 'vibebench.agy-runtime-protocol': '1',
+                }
+                if role == 'account':
+                    labels.update({
+                        'vibebench.agy-auth-source-sha256': SOURCE_SHA256,
+                        'vibebench.agy-runtime-source-sha256': SOURCE_SHA256,
+                        CANDIDATE_LABEL: candidate_label,
+                    })
+                return json.dumps([{'Id': manifest['images'][role]['digest'], 'Config': {'Labels': labels}}])
+            return fake_command
+
+        for accepted in ('agy,agy_tui', 'agy_tui'):
+            with self.subTest(label=accepted), patch.object(verifier.manage, 'command', side_effect=inspect_output(accepted)):
+                verifier.manage.inspect_images(verifier.manage._manifest_values(self.manifest))
+        for rejected in ('agy', ''):
+            with self.subTest(rejected=rejected), patch.object(verifier.manage, 'command', side_effect=inspect_output(rejected)):
+                with self.assertRaisesRegex(ValueError, '1.5.20 候选执行能力'):
+                    verifier.manage.inspect_images(verifier.manage._manifest_values(self.manifest))
