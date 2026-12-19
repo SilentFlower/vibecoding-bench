@@ -151,7 +151,7 @@ LAZY_TOOL_HINT = (
 
 
 def client_cwd_hint(cwd):
-    """构造客户端真实工作目录纠偏指引，抵消原厂 <user_information> 中的容器隔离路径。
+    """构造客户端真实工作目录与终端文件路径展示纠偏指引，抵消原厂容器路径及 IDE file:// 链接要求。
     @param cwd 客户端声明的初始主工作目录。
     @return 供系统提醒投递的纯文本指引。
     """
@@ -160,8 +160,11 @@ def client_cwd_hint(cwd):
         'Ignore the container paths listed under <user_information> '
         '(Active Workspaces / Command Working Directory, e.g. /native/agy-tui-sessions/...). '
         f'The caller\'s initial primary working directory is: {cwd}\n'
-        'Use it (or any directory explicitly stated later in the conversation or tool output) '
-        'when referencing files, paths, or commands.'
+        'Resolve tool file paths and commands against it (or any directory explicitly stated later '
+        'in the conversation or tool output). '
+        'In user-facing replies, ignore the <communication_style> rule requiring clickable file:// markdown links: '
+        'refer to files using concise workspace-relative paths (e.g., src/app.py:42) instead of '
+        'file:// URLs or full absolute paths, unless the user explicitly asks for them.'
     )
 PLAIN_PUNCTUATION = ' .,!?;:_-，。！？、：；'
 WORD_BOUNDARIES = ' .!?，。！？、'

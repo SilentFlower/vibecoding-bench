@@ -20,7 +20,7 @@ sudo "$RUNNER_TEMP/v3-update-venv/bin/python" deploy/flower2api/verify_agy_image
 ```
 
 - `prepare-candidate` 流式下载并双层校验官方 `1.5.20` 归档与唯一成员 `antigravity`（281662176 字节，SHA-256 `f4fd2a6b...`），原子发布为 `agy-1.5.20` 并经 `GITHUB_ENV` 写入 `V3_AGY_NATIVE_CANDIDATE_ASSET`。
-- `verify_agy_runtime.native_probe(image, *, crash=False, image_package=False)` 正式验收以 `image_package=True` 验证镜像内单 V2 登记包（232409 字节，SHA-256 `d2fa8e41...`），只挂合成状态。
+- `verify_agy_runtime.native_probe(image, *, crash=False, image_package=False)` 正式验收以 `image_package=True` 验证镜像内单 V2 登记包（232602 字节，SHA-256 `c45dda1d...`），只挂合成状态。
 - 探针失败在 stderr 输出脱敏 `event=agy-probe-failure`（含 `phase`、`credential_generation`、`capture_failed` 及白名单 `state/event_counts/error_codes/runtime`）；清理异常另输出 `event=agy-probe-cleanup-failure,steps=[connection|container|state|client]`。
 
 ### 3. Contracts

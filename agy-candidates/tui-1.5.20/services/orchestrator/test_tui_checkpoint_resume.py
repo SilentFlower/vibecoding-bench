@@ -837,6 +837,10 @@ class CheckpointTests(TestCase):
         cwd_a, cwd_b = '/project/A', '/project/B'
         hint_a = interactive.client_cwd_hint(cwd_a)
         hint_b = interactive.client_cwd_hint(cwd_b)
+        self.assertIn(cwd_a, hint_a)
+        self.assertIn('<communication_style>', hint_a)
+        self.assertIn('file://', hint_a)
+        self.assertIn('workspace-relative paths', hint_a)
 
         # 1. 首轮携带工具与 cwd_a 停放，原库恢复省略 tools 且同目录不重复注入
         head = [{'role': 'user', 'parts': [{'text': '读取'}]}]
