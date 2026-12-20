@@ -19,7 +19,8 @@ from urllib.parse import urlencode
 
 from requests.exceptions import ReadTimeout
 
-from agy_auth import (AgyAuthManager, AgyEligibilityError, AgyOperationBusy, CANDIDATE_BINARY, CANDIDATE_BYTES,
+from agy_auth import (AgyAuthManager, AgyEligibilityError, AgyOperationBusy, CANDIDATE_161_BINARY,
+    CANDIDATE_161_LABEL, CANDIDATE_161_SHA256, CANDIDATE_161_VERSION, CANDIDATE_BINARY, CANDIDATE_BYTES,
     CANDIDATE_LABEL, CANDIDATE_SHA256, CANDIDATE_VERSION, LEGACY_SOURCE_SHA256, SAFE_ERROR_MESSAGES,
     TOKEN_PATH, authorization_url, extract_validation_url, native_document, safe_error_summary,
     sanitize_validation_url, stage_native_candidate)
@@ -1088,6 +1089,268 @@ with create_connection((proxy.hostname, proxy.port), timeout=5) as conn:
                             and isinstance(node.exc.args[0], ast.Constant)
                             and isinstance(node.exc.args[0].value, str)):
                         self.assertIn(node.exc.args[0].value, SAFE_ERROR_MESSAGES)
+
+    def test_management_operations_follow_account_kernel_while_oauth_stays_on_1520(self):
+        """1.6.1 账号的查用量、查模型/核验、令牌刷新与导入自动切至 agy-1.6.1，OAuth 登录保持 1.5.20。@return 无。"""
+        current_version = {'ver': CANDIDATE_161_VERSION}
+        manager = AgyAuthManager(
+            self.client, self.data, self.data, 'synthetic-image', 'bridge',
+            source_version_lookup=lambda account_id: current_version['ver'] if account_id == 7 else CANDIDATE_VERSION,
+        )
+        manager._stop = Mock()
+        dual_labels = {
+            'vibebench.agy-auth-source-sha256': CANDIDATE_SHA256,
+            CANDIDATE_LABEL: 'agy_tui',
+            CANDIDATE_161_LABEL: 'agy_tui',
+        }
+        self.client.images.get.return_value = SimpleNamespace(labels=dual_labels)
+
+        # 1. 1.6.1 账号的非 OAuth 操作（quota/verification/refresh/import）全部切至 agy-1.6.1 + --no-server。
+        for idx, (kind, interactive, native_args, expect_cmd) in enumerate((
+            ('quota', False, ['-p', '/usage', '--output-format', 'json', '--print-timeout', '25s'],
+             ['--no-server', '-p', '/usage', '--output-format', 'json', '--print-timeout', '25s']),
+            ('verification', False, None, ['--no-server', '--input-format', 'stream-json', '--output-format', 'stream-json']),
+            ('verification', False, ['models'], ['--no-server', 'models']),
+            ('refresh', False, ['models'], ['--no-server', 'models']),
+            ('import', False, ['models'], ['--no-server', 'models']),
+        )):
+            with self.subTest(kind=kind, native_args=native_args):
+                self.client.containers.run.reset_mock()
+                identity = f'c{idx:x}' * 16
+                folder = manager._folder(identity)
+                folder.mkdir(mode=0o700, exist_ok=True)
+                state = {'kind': kind, 'operation_id': identity, 'account_id': 7,
+                         'created_at': time.time(), 'proxy_url': ''}
+                manager._launch(folder, state, interactive=interactive, document=document(), native_args=native_args)
+                cmd = self.client.containers.run.call_args.args[1]
+                kwargs = self.client.containers.run.call_args.kwargs
+                self.assertEqual(expect_cmd, cmd)
+                self.assertEqual((CANDIDATE_161_BINARY, CANDIDATE_161_SHA256),
+                                 (kwargs['entrypoint'][-2], kwargs['entrypoint'][-1]))
+                self.assertEqual('off', kwargs['environment']['AGY_CLI_OSC94'])
+                self.assertEqual('off', kwargs['environment']['AGY_CLI_GRAPHICS'])
+                self.assertEqual(CANDIDATE_161_VERSION, state['source_version'])
+
+        # 2. 即便账号已选 1.6.1，OAuth 登录授权仍固定走 1.5.20，保证签发双向兼容 consumer 令牌。
+        self.client.containers.run.reset_mock()
+        auth_id = 'd' * 32
+        auth_folder = manager._folder(auth_id)
+        auth_folder.mkdir(mode=0o700)
+        auth_state = {'kind': 'authorization', 'operation_id': auth_id, 'account_id': 7,
+                      'created_at': time.time(), 'proxy_url': ''}
+        manager._launch(auth_folder, auth_state, interactive=True)
+        self.assertEqual([], self.client.containers.run.call_args.args[1])
+        auth_ep = self.client.containers.run.call_args.kwargs['entrypoint']
+        self.assertEqual((CANDIDATE_BINARY, CANDIDATE_SHA256), (auth_ep[-2], auth_ep[-1]))
+        self.assertEqual(CANDIDATE_VERSION, auth_state['source_version'])
+
+        # 3. 镜像缺少 1.6.1 标签时对 1.6.1 账号直接 fail-closed 拒绝，绝不静默降级执行 1.5.20。
+        self.client.images.get.return_value = SimpleNamespace(labels={
+            'vibebench.agy-auth-source-sha256': CANDIDATE_SHA256,
+            CANDIDATE_LABEL: 'agy_tui',
+        })
+        self.client.containers.run.reset_mock()
+        miss_id = 'e' * 32
+        miss_folder = manager._folder(miss_id)
+        miss_folder.mkdir(mode=0o700)
+        with self.assertRaisesRegex(ValueError, '尚未提供固定 AGY 授权能力'):
+            manager._launch(miss_folder, {'kind': 'quota', 'operation_id': miss_id, 'account_id': 7,
+                                          'created_at': time.time(), 'proxy_url': ''},
+                            interactive=False, document=document(), native_args=['-p', '/usage'])
+        self.client.containers.run.assert_not_called()
+
+        # 4. quota 返回当前执行的 source_version；verify 固定同版本拉取 models 并返回 agy:1.6.1:native。
+        self.client.images.get.return_value = SimpleNamespace(labels=dual_labels)
+        quota_driver = Mock()
+        quota_driver.wait.return_value = {'StatusCode': 0}
+        quota_driver.logs.return_value = json.dumps({
+            'status': 'SUCCESS',
+            'command': {'name': 'usage', 'data': {'groups': [{'name': 'Gemini', 'buckets': [
+                {'id': 'g-5h', 'window': '5h', 'remaining_fraction': 0.9},
+            ]}]}},
+        }).encode()
+        self.client.containers.run.return_value = quota_driver
+        quota_res = manager.quota(document(), '', account_id=7)
+        self.assertEqual(CANDIDATE_161_VERSION, quota_res['source_version'])
+        self.assertEqual('ok', quota_res['platform_quota']['status'])
+
+        # 5. verify 执行期间即使回调切回 1.5.20，_model_names 仍锁定同一次 LS RPC 的 1.6.1 版本。
+        launched_versions = []
+        ls_driver = Mock()
+        ls_driver.exec_run.side_effect = [
+            SimpleNamespace(exit_code=0, output=json.dumps({'GetUserStatus': {'userStatus': {
+                'email': 'u161@example.test'}}})),
+            SimpleNamespace(exit_code=0, output=json.dumps({
+                'GetAvailableModels': {'response': json.dumps({'models': {
+                    'gemini-4-neon': {'model': 36, 'quotaInfo': {'remainingFraction': 0.8}}}})},
+            })),
+        ]
+        models_driver = Mock()
+        models_driver.wait.return_value = {'StatusCode': 0}
+        models_driver.logs.return_value = b'gemini-4-neon\n'
+
+        def fake_run(image, command, **kwargs):
+            ep = kwargs['entrypoint']
+            launched_versions.append((ep[-2], command))
+            if 'models' in command:
+                return models_driver
+            # 模拟 LS 启动耗时晚于选核时刻，且在 verify 进入 _model_names 前内核回调被切换。
+            time.sleep(0.02)
+            home_host = Path(next(iter(kwargs['volumes'])))
+            logs = home_host / '.gemini/antigravity-cli/log'
+            logs.mkdir(parents=True, exist_ok=True)
+            (logs / 'cli.log').write_text('Language server listening on random port at 23456 for HTTP\n')
+            current_version['ver'] = CANDIDATE_VERSION
+            return ls_driver
+
+        self.client.containers.run.side_effect = fake_run
+        verified = manager.verify(document(), '', include_quota=False, account_id=7)
+        self.assertEqual('agy:1.6.1:native', verified['capabilities']['source'])
+        self.assertEqual(CANDIDATE_161_VERSION, verified['source_version'])
+        self.assertLess(verified['source_observed_at_ms'], verified['capabilities']['observed_at_ms'])
+        self.assertEqual({'gemini-4-neon': 36}, verified['capabilities']['model_mappings'])
+        self.assertEqual([
+            (CANDIDATE_161_BINARY, ['--no-server', '--input-format', 'stream-json', '--output-format', 'stream-json']),
+            (CANDIDATE_161_BINARY, ['--no-server', 'models']),
+        ], launched_versions)
+
+    def test_verify_get_user_status_helper_retries_until_silent_auth_populates_email(self):
+        """验证 verify 内嵌 RPC 辅助脚本在 GetUserStatus 首次返回空 email 时短暂重试直至就绪。@return 无。"""
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        calls = {'count': 0}
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                calls['count'] += 1
+                if calls['count'] == 1:
+                    body = json.dumps({'userStatus': {'cascadeModelConfigData': {}}}).encode()
+                else:
+                    body = json.dumps({'userStatus': {'email': 'ready-161@example.test'}}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = HTTPServer(('127.0.0.1', 0), Handler)
+        port = server.server_address[1]
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        captured_code = {}
+
+        def fake_launch(folder, state, *, interactive, document, native_args=None):
+            logs = folder / 'home/.gemini/antigravity-cli/log'
+            logs.mkdir(parents=True, exist_ok=True)
+            (logs / 'cli.log').write_text(f'Language server listening on random port at {port} for HTTP\n')
+            driver = Mock()
+
+            def exec_run(cmd, **kwargs):
+                captured_code['script'] = cmd[2]
+                res = subprocess.run(
+                    [sys.executable, '-c', cmd[2], *cmd[3:]],
+                    capture_output=True, text=True, check=False,
+                    env={**os.environ, 'ANTIGRAVITY_SERVER_CSRF_TOKEN': 'probe-csrf'},
+                )
+                return SimpleNamespace(exit_code=res.returncode, output=res.stdout)
+
+            driver.exec_run.side_effect = exec_run
+            return driver
+
+        try:
+            with patch.object(self.manager, '_launch', side_effect=fake_launch):
+                res = AgyAuthManager.verify(self.manager, document(), '', identity_only=True)
+            self.assertEqual({'email_address': 'ready-161@example.test'}, res)
+            self.assertEqual(2, calls['count'])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        # 2. 内核版本解析回调抛出异常时必须 fail-closed 上抛，且 refresh / prepare_import 尚未启动原厂写者时
+        #    不落盘 reconcile 残局，后续 recover-status 直接返回 not_started/retired 解除网关门禁。
+        broken_manager = AgyAuthManager(
+            self.client, self.data, self.data, 'synthetic-image', 'bridge',
+            source_version_lookup=Mock(side_effect=ValueError('AGY 账号内核版本待核对')),
+        )
+        broken_manager._stop = Mock()
+        with self.assertRaisesRegex(ValueError, 'AGY 账号内核版本待核对'):
+            broken_manager._resolve_source_version({'kind': 'quota', 'account_id': 7})
+        refresh_op = 'f' * 32
+        with self.assertRaisesRegex(ValueError, 'AGY 账号内核版本待核对'):
+            broken_manager.refresh(refresh_op, 7, 1, document(), '')
+        self.assertFalse(broken_manager._folder(refresh_op).exists())
+        recovered_refresh = broken_manager.handle('recover-status', {
+            'operation_id': refresh_op, 'account_id': 7, 'generation': 1,
+        })
+        self.assertEqual({'operation_id': refresh_op, 'account_id': 7, 'generation': 1,
+                          'phase': 'not_started', 'retired': True}, recovered_refresh)
+        import_op = '1' * 32
+        with self.assertRaisesRegex(ValueError, 'AGY 账号内核版本待核对'):
+            broken_manager.prepare_import(import_op, 7, 2, document(), '')
+        self.assertFalse(broken_manager._folder(import_op).exists())
+        recovered_import = broken_manager.handle('recover-status', {
+            'operation_id': import_op, 'account_id': 7, 'generation': 2,
+        })
+        self.assertEqual({'operation_id': import_op, 'account_id': 7, 'generation': 2,
+                          'phase': 'not_started', 'retired': True}, recovered_import)
+
+        # 3. GetUserStatus 卡顿超时必须受共享总预算封顶，避免 5×20s 突破网关 90s 管理超时。
+        slow_calls = {'count': 0}
+
+        class SlowHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                slow_calls['count'] += 1
+                time.sleep(1.2)
+                try:
+                    body = json.dumps({'userStatus': {'email': 'too-late@example.test'}}).encode()
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except OSError:
+                    pass
+
+        slow_server = HTTPServer(('127.0.0.1', 0), SlowHandler)
+        slow_port = slow_server.server_address[1]
+        Thread(target=slow_server.serve_forever, daemon=True).start()
+
+        def fake_slow_launch(folder, state, *, interactive, document, native_args=None):
+            logs = folder / 'home/.gemini/antigravity-cli/log'
+            logs.mkdir(parents=True, exist_ok=True)
+            (logs / 'cli.log').write_text(f'Language server listening on random port at {slow_port} for HTTP\n')
+            driver = Mock()
+
+            def exec_run(cmd, **kwargs):
+                res = subprocess.run(
+                    [sys.executable, '-c', cmd[2], *cmd[3:]],
+                    capture_output=True, text=True, check=False,
+                    env={**os.environ, 'ANTIGRAVITY_SERVER_CSRF_TOKEN': 'probe-csrf'},
+                )
+                return SimpleNamespace(exit_code=res.returncode, output=res.stdout)
+
+            driver.exec_run.side_effect = exec_run
+            return driver
+
+        try:
+            import agy_auth as agy_auth_mod
+            started = time.monotonic()
+            with (patch.object(agy_auth_mod, 'USER_STATUS_RPC_BUDGET_SECONDS', 0.4),
+                  patch.object(self.manager, '_launch', side_effect=fake_slow_launch)):
+                with self.assertRaisesRegex(ValueError, 'AGY 已认证状态读取失败'):
+                    AgyAuthManager.verify(self.manager, document(), '', identity_only=True)
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 1.2)
+            self.assertEqual(1, slow_calls['count'])
+        finally:
+            slow_server.shutdown()
+            slow_server.server_close()
 
 
 if __name__ == '__main__':

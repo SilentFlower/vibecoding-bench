@@ -38,6 +38,7 @@ TUI_BACKEND = 'agy_tui'
 CANDIDATE_BACKENDS = TUI_BACKEND
 TOKEN_PATH = Path('.gemini/antigravity-cli/antigravity-oauth-token')
 TTL_SECONDS = 1800
+USER_STATUS_RPC_BUDGET_SECONDS = 20.0
 
 ACTIVE_TUI_SOURCES = {
     CANDIDATE_VERSION: (CANDIDATE_SHA256, CANDIDATE_BYTES, CANDIDATE_BINARY, CANDIDATE_LABEL),
@@ -356,6 +357,7 @@ SAFE_ERROR_MESSAGES = frozenset({
     'AGY 原授权操作无效',
     'AGY 管理输入无效',
     'AGY 代理配置无效',
+    'AGY 账号内核版本待核对',
     '私有目录权限或归属无效',
     '账号文件路径不能包含上级目录',
 })
@@ -443,11 +445,13 @@ def _native_refresh_rejected(folder: Path) -> bool:
 class AgyAuthManager:
     """使用私有操作目录和固定账号镜像管理原生进程。@param client Docker客户端。@param data 私有数据根。@param host_data 宿主挂载根。@param image 账号镜像。@param network 部署网络。"""
 
-    def __init__(self, client, data: Path, host_data: Path, image: str, network: str, *, hostname_lookup=None):
-        """初始化授权适配。@param client Docker客户端。@param data 数据根。@param host_data 宿主根。@param image 镜像。@param network 网络。@param hostname_lookup 可选账号环境主机名查询回调。@return 无。"""
+    def __init__(self, client, data: Path, host_data: Path, image: str, network: str, *,
+                 hostname_lookup=None, source_version_lookup=None):
+        """初始化授权适配。@param client Docker客户端。@param data 数据根。@param host_data 宿主根。@param image 镜像。@param network 网络。@param hostname_lookup 可选账号环境主机名查询回调。@param source_version_lookup 可选账号内核原生版本查询回调。@return 无。"""
         self.client, self.data, self.host_data = client, data, host_data
         self.image, self.network = image, network
         self.hostname_lookup = hostname_lookup
+        self.source_version_lookup = source_version_lookup
         self.root = data / 'agy-auth'
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         info = self.root.lstat()
@@ -625,15 +629,39 @@ class AgyAuthManager:
             raise ValueError('AGY 原生进程归属不符')
         container.remove(force=True)
 
+    def _resolve_source_version(self, state: dict) -> str:
+        """解析本次管理操作应使用的原厂 CLI 版本。
+        OAuth 授权在双内核过渡期固定走 1.5.20，保证签发双向兼容的 consumer 凭据以支持无损回滚；
+        查用量、查模型/核验、令牌刷新与导入跟随账号当前生效内核版本（1.5.20 / 1.6.1），
+        已登记账号无法核实内核版本时直接 fail-closed 报错，绝不静默降级覆盖目录。
+        @param state 当前操作状态。
+        @return 已核验的现役原生版本号。
+        """
+        if state.get('kind') == 'authorization':
+            return CANDIDATE_VERSION
+        pinned = state.get('source_version')
+        if isinstance(pinned, str) and pinned in ACTIVE_TUI_SOURCES:
+            return pinned
+        account_id = state.get('account_id')
+        if type(account_id) is int and account_id >= 1 and callable(self.source_version_lookup):
+            candidate = self.source_version_lookup(account_id)
+            if candidate is None:
+                return CANDIDATE_VERSION
+            if isinstance(candidate, str) and candidate in ACTIVE_TUI_SOURCES:
+                return candidate
+            raise ValueError('AGY 账号内核版本待核对')
+        return CANDIDATE_VERSION
+
     def _launch(self, folder: Path, state: dict, *, interactive: bool, document: dict | None = None, native_args: list[str] | None = None):
-        """启动固定身份的 1.5.20 原生进程，镜像及完整执行体均核验。"""
+        """按账号目标内核版本启动固定身份的原生进程，镜像标签及完整执行体均核验。"""
+        source_version = self._resolve_source_version(state)
+        expected_sha256, _, binary, required_label = ACTIVE_TUI_SOURCES[source_version]
         image = self.client.images.get(self.image)
         labels = image.labels or {}
-        # 同时兼容新 1.5.20 镜像与过渡期已带 1.5.20 执行体的历史双内核镜像，运行时始终固定执行 agy-1.5.20。
-        if (TUI_BACKEND not in (labels.get(CANDIDATE_LABEL) or '').split(',')
+        # 核验目标版本所需的 agy_tui 能力标签与授权基础镜像身份，缺失直接拒绝。
+        if (TUI_BACKEND not in (labels.get(required_label) or '').split(',')
                 or labels.get('vibebench.agy-auth-source-sha256') not in (CANDIDATE_SHA256, LEGACY_SOURCE_SHA256)):
             raise ValueError('账号镜像尚未提供固定 AGY 授权能力')
-        binary, expected_sha256, source_version = CANDIDATE_BINARY, CANDIDATE_SHA256, CANDIDATE_VERSION
         home, workspace = folder / 'home', folder / 'workspace'
         home.mkdir(mode=0o700, exist_ok=True)
         workspace.mkdir(mode=0o700, exist_ok=True)
@@ -647,7 +675,8 @@ class AgyAuthManager:
             os.chown(path, 1001, 1001)
         name = 'bench-agy-auth-' + state['operation_id']
         environment = {'HOME': '/home/agy', 'USER': 'agy', 'LANG': 'C.UTF-8', 'TERM': 'xterm-256color',
-            'AGY_CLI_DISABLE_AUTO_UPDATE': 'true', 'ANTIGRAVITY_REMOTE_OOB_AUTH': 'true',
+            'AGY_CLI_DISABLE_AUTO_UPDATE': 'true', 'AGY_CLI_OSC94': 'off', 'AGY_CLI_GRAPHICS': 'off',
+            'ANTIGRAVITY_REMOTE_OOB_AUTH': 'true',
             'SSH_CONNECTION': '127.0.0.1 1 127.0.0.1 2', 'NO_PROXY': '127.0.0.1,localhost'}
         if state.get('kind') != 'quota':
             environment['ANTIGRAVITY_SERVER_CSRF_TOKEN'] = secrets.token_urlsafe(32)
@@ -664,8 +693,12 @@ class AgyAuthManager:
         extra = {}
         if type(account_id) is int and account_id >= 1:
             extra['hostname'] = self._profile_hostname(account_id)
+        command = list(native_args) if native_args is not None else ([] if interactive else ['--input-format', 'stream-json', '--output-format', 'stream-json'])
+        # 1.6.1 引入 Shared Local Server，管理侧一次性容器显式禁用共享守护进程，确保单容器自然退出。
+        if source_version != CANDIDATE_VERSION:
+            command = ['--no-server', *command]
         # 临时认证容器位于独立桥接 netns，开启 PMTU 黑洞探测（2）并关闭空闲慢启动重置（0）。
-        container = self.client.containers.run(self.image, native_args if native_args is not None else ([] if interactive else ['--input-format', 'stream-json', '--output-format', 'stream-json']),
+        container = self.client.containers.run(self.image, command,
             entrypoint=['python3', '-c', bootstrap, binary, expected_sha256], name=name,
             user='1001:1001', detach=True, stdin_open=True, tty=interactive, read_only=True,
             tmpfs={'/tmp': 'rw,nosuid,nodev,noexec,size=128m'}, cap_drop=['ALL'], security_opt=['no-new-privileges:true'],
@@ -829,7 +862,8 @@ class AgyAuthManager:
                 time.sleep(.1)
             raise ValueError('AGY 原生认证仍待完成，请查询原会话')
 
-    def _model_names(self, access: dict, proxy_url: str, *, account_id: int | None = None) -> list[str]:
+    def _model_names(self, access: dict, proxy_url: str, *, account_id: int | None = None,
+                     source_version: str | None = None) -> list[str]:
         """在独立受限容器内读取已认证凭据可见的 CLI 模型名。"""
         from docker.errors import APIError
         from requests.exceptions import RequestException
@@ -840,6 +874,8 @@ class AgyAuthManager:
         state = {'kind': 'verification', 'operation_id': identity, 'created_at': time.time(), 'proxy_url': proxy_url}
         if account_id is not None:
             state['account_id'] = account_id
+        if isinstance(source_version, str) and source_version in ACTIVE_TUI_SOURCES:
+            state['source_version'] = source_version
         try:
             container = self._launch(folder, state, interactive=False, document=access, native_args=['models'])
             if container.wait(timeout=25).get('StatusCode') != 0:
@@ -854,7 +890,7 @@ class AgyAuthManager:
             shutil.rmtree(folder)
 
     def quota(self, document: dict, proxy_url: str, *, account_id: int | None = None) -> dict:
-        """通过单次原厂 agy-1.5.20 -p /usage --output-format json 查询共享额度，自然退出并复用账号持久设备骨架。"""
+        """通过单次原厂 agy -p /usage --output-format json 查询共享额度，自然退出并复用账号持久设备骨架。"""
         from docker.errors import APIError
         from requests.exceptions import RequestException
 
@@ -899,11 +935,15 @@ class AgyAuthManager:
         decoded = _parse_cli_json(raw_stdout)
         if decoded.get('status') == 'ERROR':
             _check_quota_error(decoded.get('error'))
-        return {'platform_quota': decode_cli_usage_quota(decoded, observed_at_ms)}
+        return {
+            'platform_quota': decode_cli_usage_quota(decoded, observed_at_ms),
+            'source_version': state.get('source_version') or CANDIDATE_VERSION,
+            'source_observed_at_ms': observed_at_ms,
+        }
 
     def verify(self, document: dict, proxy_url: str, *, include_quota: bool = False, identity_only: bool = False,
-               account_id: int | None = None) -> dict:
-        """使用 AT-only 原生进程读取账号状态。@param document 原生凭据。@param proxy_url 固定代理。@param include_quota 同时读取平台额度。@param identity_only 只核验认证身份。@param account_id 可选账号ID以复用持久设备骨架。@return 真实身份及所请求的观测。"""
+               account_id: int | None = None, source_version: str | None = None) -> dict:
+        """使用 AT-only 原生进程读取账号状态。@param document 原生凭据。@param proxy_url 固定代理。@param include_quota 同时读取平台额度。@param identity_only 只核验认证身份。@param account_id 可选账号ID以复用持久设备骨架。@param source_version 可选已冻结原生版本。@return 真实身份及所请求的观测。"""
         document = native_document(document)
         expiry = datetime.fromisoformat(document['token']['expiry'].replace('Z', '+00:00')).timestamp()
         if expiry <= time.time() + 60:
@@ -914,8 +954,12 @@ class AgyAuthManager:
         state = {'kind': 'verification', 'operation_id': identity, 'created_at': time.time(), 'proxy_url': proxy_url}
         if account_id is not None:
             state['account_id'] = account_id
+        if isinstance(source_version, str) and source_version in ACTIVE_TUI_SOURCES:
+            state['source_version'] = source_version
         access = copy.deepcopy(document)
         access['token'].pop('refresh_token', None)
+        # 与轻量 /usage 对齐：在选核与启动容器前即冻结版本观测时刻，避免 LS 启动耗时掩盖并发回切。
+        source_observed_at_ms = int(time.time() * 1000)
         try:
             container = self._launch(folder, state, interactive=False, document=access)
             deadline = time.monotonic() + 20
@@ -931,29 +975,42 @@ class AgyAuthManager:
                 time.sleep(.1)
             if not port:
                 raise ValueError('AGY 账号状态服务未就绪')
-            code = '''from concurrent.futures import ThreadPoolExecutor
+            code = f'''from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection, HTTPException
 import json,os,sys,time
 
 def read(method):
-    attempts = 2 if method == 'RetrieveUserQuotaSummary' else 1
+    attempts = 5 if method == 'GetUserStatus' else (2 if method == 'RetrieveUserQuotaSummary' else 1)
+    budget = {float(USER_STATUS_RPC_BUDGET_SECONDS)!r} if method == 'GetUserStatus' else 40.0
+    deadline = time.monotonic() + budget
     for attempt in range(attempts):
-        connection = HTTPConnection('127.0.0.1',int(sys.argv[1]),timeout=20)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        connection = HTTPConnection('127.0.0.1',int(sys.argv[1]),timeout=min(20.0,remaining))
         try:
             connection.request('POST','/exa.language_server_pb.LanguageServerService/'+method,sys.argv[2].encode(),
-                {'Content-Type':'application/json','x-codeium-csrf-token':os.environ['ANTIGRAVITY_SERVER_CSRF_TOKEN']})
+                {{'Content-Type':'application/json','x-codeium-csrf-token':os.environ['ANTIGRAVITY_SERVER_CSRF_TOKEN']}})
             response = connection.getresponse()
             body = response.read(1048577)
             if response.status==200 and len(body)<=1048576:
                 decoded = json.loads(body)
-                if attempt + 1 >= attempts or (isinstance(decoded, dict) and decoded.get('response')):
+                ready = isinstance(decoded, dict) and (
+                    isinstance((decoded.get('userStatus') or {{}}).get('email'), str)
+                    and bool(decoded['userStatus']['email'].strip())
+                    if method == 'GetUserStatus' else bool(decoded.get('response'))
+                )
+                if attempt + 1 >= attempts or ready:
                     return decoded
         except (OSError,HTTPException,ValueError):
             pass
         finally:
             connection.close()
         if attempt + 1 < attempts:
-            time.sleep(0.5)
+            delay = 0.25 if method == 'GetUserStatus' else 0.5
+            if deadline - time.monotonic() <= delay:
+                break
+            time.sleep(delay)
     return None
 
 with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
@@ -991,8 +1048,9 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
             self._sync_profile(folder / 'home', account_id)
             shutil.rmtree(folder)
 
-        # 状态服务先退出，避免两份 CLI 争用同一容器的内存。发送模型仍需目录交叉确认。
-        names = self._model_names(access, proxy_url, account_id=account_id)
+        # 状态服务先退出，避免两份 CLI 争用同一容器的内存。发送模型仍需与同版本目录交叉确认。
+        names = self._model_names(access, proxy_url, account_id=account_id,
+                                  source_version=state.get('source_version'))
         from agy_runtime.models import decode_catalog, decode_media_support, decode_quota
 
         mapping = {}
@@ -1007,7 +1065,8 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
                 # 缺失的枚举不能用模型名猜测，身份和额度仍采用各自已观测的数据。
                 mapping = {}
         source_version = state.get('source_version') or '1.5.9'
-        verified = {'email_address': email.strip(), 'capabilities': {'source': f'agy:{source_version}:native',
+        verified = {'email_address': email.strip(), 'source_version': source_version,
+            'source_observed_at_ms': source_observed_at_ms, 'capabilities': {'source': f'agy:{source_version}:native',
             'observed_at_ms': observed_at_ms, 'models': names,
             'model_mappings': mapping, 'model_mapping_status': 'observed' if mapping else 'unavailable',
             'media_inputs': media_inputs, 'png_inputs': {name: formats['image/png']
@@ -1036,9 +1095,13 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
                 if state['phase'] == 'completed':
                     return self._read(folder / 'result.json')
                 raise ValueError('AGY 原刷新结果待对账')
+            # 在建目录与落盘状态前先完成内核版本解析；未启动原厂写者时的前置失败不留 reconcile 残局，
+            # 后续 recover-status 可直接产出 not_started/retired 证明解除网关门禁。
+            source_version = self._resolve_source_version({'kind': 'refresh', 'account_id': account_id})
             folder.mkdir(mode=0o700)
             state = {'kind': 'refresh', 'operation_id': identity, 'account_id': account_id, 'generation': generation,
-                'phase': 'pending', 'created_at': time.time(), 'proxy_url': proxy_url, 'request_digest': fingerprint}
+                'phase': 'pending', 'created_at': time.time(), 'proxy_url': proxy_url, 'request_digest': fingerprint,
+                'source_version': source_version}
             atomic_json(folder / 'state.json', state)
             # 只在唯一管理副本设置到期，强制原生刷新；权威数据库和在途 AT 保持原值。
             atomic_json(folder / 'input.json', document)
@@ -1165,9 +1228,12 @@ with ThreadPoolExecutor(max_workers=len(sys.argv[3:])) as pool:
                 if state.get('kind') != 'import' or state.get('request_digest') != fingerprint or state.get('phase') != 'completed':
                     raise ValueError('AGY 原导入操作待核对')
                 return self._read(folder / 'result.json')
+            # 导入前置版本解析在落盘状态前执行，避免原厂写者未启动就进入人工对账。
+            source_version = self._resolve_source_version({'kind': 'import', 'account_id': account_id})
             folder.mkdir(mode=0o700)
             state = dict(kind='import', operation_id=identity, account_id=account_id, generation=generation,
-                phase='pending', created_at=time.time(), proxy_url=proxy_url, request_digest=fingerprint)
+                phase='pending', created_at=time.time(), proxy_url=proxy_url, request_digest=fingerprint,
+                source_version=source_version)
             atomic_json(folder / 'state.json', state)
             atomic_json(folder / 'input.json', document)
             try:

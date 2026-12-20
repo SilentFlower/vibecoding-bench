@@ -14,6 +14,7 @@ from account_runtime import RuntimeBusy, RuntimeCapacityUnavailable
 from account_update_identity import configured_release
 from agy_capacity import CapacityError, _receipt as capacity_receipt, change_capacity
 from agy_environment import BackgroundPreparationDeferred, INITIAL_PREPARATION, background_wake, lookup, register, stop_environment, summary, transport
+from agy_kernel_selection import record_observed_source_version
 from agy_node import AgyNode
 from agy_node_contract import AgyLocation, AgyPreparation
 from cluster_deployment import node_container_name
@@ -186,7 +187,14 @@ class AgyPlacement:
                     'antigravity', account_id, None, current['environment_id'], current['generation']):
                 raise ValueError('AGY 管理结果与当前环境不一致')
             self._mirror(current, assignment, actual)
-            return True, result['value']
+            value = result['value']
+            if action in ('kernel-read', 'kernel-set', 'kernel-apply') and isinstance(value, dict):
+                # kernel-apply 的真实返回把目录嵌在 value['catalog']，kernel-read/kernel-set 直接返回目录对象。
+                catalog = value.get('catalog') if action == 'kernel-apply' else value
+                observed_current = catalog.get('current') if isinstance(catalog, dict) else None
+                if isinstance(observed_current, dict):
+                    record_observed_source_version(self.runtime, current, observed_current.get('source_version'))
+            return True, value
 
     @contextmanager
     def _maintenance(self, account_id, proof):
@@ -230,6 +238,9 @@ class AgyPlacement:
         try:
             value = self.exact(row, assignment, 'agy-inspect')['environment']
             observed.update(value, node_observed=True, node_message='已读取 AGY 所属节点的实际环境')
+            effective = value.get('agy_effective_kernel') if isinstance(value, dict) else None
+            if isinstance(effective, dict):
+                record_observed_source_version(self.runtime, row, effective.get('source_version'))
         except (ValueError, RuntimeError, OSError, DockerException, KeyError, TypeError):
             pass
         return {**{key: value for key, value in row.items() if key != 'fingerprint_json'},

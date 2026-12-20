@@ -449,3 +449,69 @@ class AgyMigrationTests(unittest.TestCase):
                                      assignment_revision=2, generation=2, environment=env_row,
                                      configuration=cfg)
         self.assertNotIn('kernel_source_version', req_default.model_dump(exclude_none=True))
+
+    def test_remote_kernel_control_and_summary_record_central_source_version_cache(self) -> None:
+        """远端 SSH 节点按真实回执结构执行 kernel-read / kernel-apply / summary 后，中央缓存立即切换且不改写 fingerprint_json。@return 无。"""
+        from contextlib import contextmanager
+        from agy_kernel_selection import observed_source_version
+        from agy_placement import AgyPlacement
+
+        row = {
+            'environment_id': 'c' * 32,
+            'gateway_account_id': 7,
+            'account_id': None,
+            'platform': 'antigravity',
+            'generation': 2,
+            'fingerprint_json': json.dumps({'hostname': 'agy-7', 'machine_id': 'm', 'mac': '02:00:00:00:00:01', 'tz': 'UTC', 'lang': 'C.UTF-8'}),
+        }
+        assignment = {'node_id': 2, 'node_key': 'ssh-1', 'kind': 'ssh', 'phase': 'ready', 'revision': 3}
+        with tempfile.TemporaryDirectory() as folder:
+            placement = object.__new__(AgyPlacement)
+            placement.runtime = SimpleNamespace(data=Path(folder), release_id='rel-1')
+            placement.store = SimpleNamespace(agy_assignment=Mock(return_value=assignment))
+            placement._mirror = Mock()
+
+            @contextmanager
+            def fake_current(account_id):
+                yield row, assignment
+
+            placement.current = fake_current
+
+            # 1. 切换前 kernel-read 返回扁平目录对象并缓存旧版本 1.5.20。
+            placement.exact = Mock(return_value={
+                'environment': dict(row),
+                'value': {'current': {'source_version': '1.5.20', 'preset': '1.5.20-v2'}},
+            })
+            handled, value = placement.control(row, 'kernel-read', {})
+            self.assertTrue(handled)
+            self.assertEqual('1.5.20', value['current']['source_version'])
+            self.assertEqual('1.5.20', observed_source_version(placement.runtime, row))
+
+            # 2. 真实 kernel-apply 回执将生效目录嵌在 value['catalog']['current']，必须立刻把中央缓存更新为 1.6.1。
+            placement.exact = Mock(return_value={
+                'environment': dict(row),
+                'value': {'catalog': {'current': {'source_version': '1.6.1', 'preset': '1.6.1-v2'}}},
+            })
+            handled, value = placement.control(row, 'kernel-apply', {'preset': '1.6.1-v2'})
+            self.assertTrue(handled)
+            self.assertEqual('1.6.1', value['catalog']['current']['source_version'])
+            self.assertEqual('1.6.1', observed_source_version(placement.runtime, row))
+
+            # 3. kernel-apply 返回 busy 时保留原 1.6.1 缓存；kernel-set 扁平返回生效目录亦更新缓存。
+            placement.exact = Mock(return_value={'environment': dict(row), 'value': {'busy': True}})
+            placement.control(row, 'kernel-apply', {'preset': '1.5.20-v2'})
+            self.assertEqual('1.6.1', observed_source_version(placement.runtime, row))
+
+            placement.exact = Mock(return_value={
+                'environment': dict(row),
+                'value': {'current': {'source_version': '1.5.20', 'preset': '1.5.20-v2'}},
+            })
+            placement.control(row, 'kernel-set', {'kernel': 'a' * 64})
+            self.assertEqual('1.5.20', observed_source_version(placement.runtime, row))
+
+            # 4. 远端 summary 观测到 1.6.1 时同步刷新中央缓存。
+            placement.exact = Mock(return_value={
+                'environment': {'agy_effective_kernel': {'source_version': '1.6.1', 'preset': '1.6.1-v2'}},
+            })
+            placement.summary(row)
+            self.assertEqual('1.6.1', observed_source_version(placement.runtime, row))

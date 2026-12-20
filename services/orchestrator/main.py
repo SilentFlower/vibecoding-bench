@@ -14265,20 +14265,102 @@ def _resume_account_deletions() -> None:
             continue
 
 
+def _agy_account_hostname(target_account_id: int) -> str | None:
+    """读取 AGY 账号环境持久主机名。@param target_account_id 网关账号 ID。@return 主机名或 None。"""
+    from agy_environment import lookup as lookup_agy_environment
+    if not account_runtime:
+        return None
+    row = lookup_agy_environment(account_runtime, target_account_id)
+    if not row:
+        return None
+    fingerprint = json.loads(row.get('fingerprint_json') or '{}')
+    return fingerprint.get('hostname') if isinstance(fingerprint, dict) else None
+
+
+def _agy_account_source_version(target_account_id: int) -> str:
+    """读取 AGY 账号当前生效内核对应的原生 CLI 版本，本地直读盘面、远端优先读中央缓存并按需补查。
+    首次建号或尚未登记/选核的环境默认 1.5.20；已登记环境的归属查询、远端探测或本地配置异常时 fail-closed 报错，
+    避免把 1.6.1 账号静默降级为 1.5.20 进而误触发网关模型目录回滚。
+    @param target_account_id 网关账号 ID。
+    @return 现役原生 CLI 版本号。
+    """
+    from agy_auth import ACTIVE_TUI_SOURCES, CANDIDATE_VERSION
+    from agy_environment import lookup as lookup_agy_environment
+    from agy_kernel import effective_kernel
+    from agy_kernel_selection import observed_source_version
+
+    if not account_runtime:
+        return CANDIDATE_VERSION
+    row = lookup_agy_environment(account_runtime, target_account_id)
+    if not row:
+        return CANDIDATE_VERSION
+    if agy_placement is not None:
+        try:
+            assignment = agy_placement.store.agy_assignment(target_account_id)
+        except Exception as error:
+            raise ValueError('AGY 账号内核版本待核对') from error
+        if not isinstance(assignment, dict) or assignment.get('kind') not in ('local', 'ssh'):
+            raise ValueError('AGY 账号内核版本待核对')
+        if assignment['kind'] == 'ssh':
+            cached = observed_source_version(account_runtime, row)
+            if cached in ACTIVE_TUI_SOURCES:
+                return cached
+            if assignment.get('phase') != 'ready':
+                raise ValueError('AGY 账号内核版本待核对')
+            try:
+                handled, catalog = agy_placement.control(row, 'kernel-read', {})
+            except Exception as error:
+                raise ValueError('AGY 账号内核版本待核对') from error
+            current = catalog.get('current') if handled and isinstance(catalog, dict) else None
+            if not isinstance(current, dict):
+                raise ValueError('AGY 账号内核版本待核对')
+            version = current.get('source_version')
+            if version in ACTIVE_TUI_SOURCES:
+                return version
+            if current.get('kernel') is None:
+                return CANDIDATE_VERSION
+            raise ValueError('AGY 账号内核版本待核对')
+    current = effective_kernel(account_runtime, row)
+    if not isinstance(current, dict):
+        raise ValueError('AGY 账号内核版本待核对')
+    version = current.get('source_version')
+    if version in ACTIVE_TUI_SOURCES:
+        return version
+    if current.get('kernel') is None:
+        return CANDIDATE_VERSION
+    raise ValueError('AGY 账号内核版本待核对')
+
+
+def _get_agy_auth_manager(*, require_existing_dir: bool = False):
+    """按统一配置懒加载 AgyAuthManager，确保清理循环与管理路由共用一致的主机名与内核版本解析回调。
+    @param require_existing_dir 为 True 时仅当 agy-auth 目录已存在才初始化。
+    @return AgyAuthManager 实例或 None。
+    """
+    global _agy_auth_manager
+    from agy_auth import AgyAuthManager
+    with _agy_auth_manager_lock:
+        if (_agy_auth_manager is None and account_runtime
+                and (not require_existing_dir or (BENCH_DATA / 'agy-auth').exists())):
+            _agy_auth_manager = AgyAuthManager(
+                account_runtime.client,
+                BENCH_DATA,
+                HOST_BENCH_DATA,
+                account_runtime.image,
+                account_runtime.network,
+                hostname_lookup=_agy_account_hostname,
+                source_version_lookup=_agy_account_source_version,
+            )
+        return _agy_auth_manager
+
+
 async def _agy_auth_cleanup_loop():
     """回收到期原生授权并收口容量操作，失败保留原操作等待重试。@return 无。"""
     while True:
         try:
             def cleanup():
                 """在现有部署门禁内读取同操作资源。"""
-                global _agy_auth_manager
-                from agy_auth import AgyAuthManager
                 with UPDATE_GATE.admission('agy-auth:cleanup'):
-                    with _agy_auth_manager_lock:
-                        if _agy_auth_manager is None and account_runtime and (BENCH_DATA / 'agy-auth').exists():
-                            _agy_auth_manager = AgyAuthManager(account_runtime.client, BENCH_DATA, HOST_BENCH_DATA,
-                                account_runtime.image, account_runtime.network)
-                        manager = _agy_auth_manager
+                    manager = _get_agy_auth_manager(require_existing_dir=True)
                     try:
                         if manager:
                             manager.cleanup()
@@ -14343,24 +14425,10 @@ async def v3_agy_auth(action: str, request: Request):
             # 仅提取合法正整数账号 ID，避免恶意或异常类型载荷进入日志。
             if type(raw_account_id) is int and raw_account_id >= 1:
                 account_id = raw_account_id
-        def _agy_account_hostname(target_account_id: int) -> str | None:
-            from agy_environment import lookup as lookup_agy_environment
-            row = lookup_agy_environment(account_runtime, target_account_id)
-            if not row:
-                return None
-            fingerprint = json.loads(row.get('fingerprint_json') or '{}')
-            return fingerprint.get('hostname') if isinstance(fingerprint, dict) else None
-
         def execute():
             """复用部署门禁，私有参数只在本操作内传递。"""
-            global _agy_auth_manager
-            from agy_auth import AgyAuthManager
             with UPDATE_GATE.admission('agy-auth:' + action):
-                with _agy_auth_manager_lock:
-                    if _agy_auth_manager is None:
-                        _agy_auth_manager = AgyAuthManager(account_runtime.client, BENCH_DATA, HOST_BENCH_DATA,
-                            account_runtime.image, account_runtime.network, hostname_lookup=_agy_account_hostname)
-                return _agy_auth_manager.handle(action, value)
+                return _get_agy_auth_manager().handle(action, value)
         return await asyncio.to_thread(execute)
     except AgyEligibilityError as error:
         # 资格验证失败时日志仅输出固定安全摘要，verify 路由额外透传白名单验证链接供网关持久化展示。

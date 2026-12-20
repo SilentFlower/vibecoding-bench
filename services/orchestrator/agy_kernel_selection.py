@@ -10,10 +10,11 @@ from docker.errors import DockerException
 from requests.exceptions import RequestException
 
 from account_update_identity import configured_release
+from agy_auth import ACTIVE_TUI_SOURCES
 from agy_environment import lookup_environment
 from agy_kernel import IDENTIFIER, KernelBusy, force_switch_lease, recover_switch_lease, switch_lease
 from agy_kernel_release import PRESET_KERNELS, RETIRED_KERNEL_ERROR, RETIRED_PRESETS
-from runtime_files import atomic_json
+from runtime_files import atomic_json, private_directory
 from system_update_contract import safe_read
 
 ENVIRONMENT_ID = re.compile(r'[0-9a-f]{32}')
@@ -25,6 +26,51 @@ def _folder(runtime) -> Path:
 
 def _path(runtime, row: dict) -> Path:
     return _folder(runtime) / (row['environment_id'] + '.json')
+
+
+def _source_path(runtime, row: dict) -> Path:
+    return runtime.data / 'agy-kernel-sources' / (row['environment_id'] + '.json')
+
+
+def record_observed_source_version(runtime, row: dict, source_version: str | None) -> None:
+    """在中央记录远端或已观测 AGY 环境的原生内核版本，供管理侧查用量/查模型/续期跟随切换。
+    @param runtime 中央运行时。
+    @param row 账号环境记录。
+    @param source_version 已核验的原生版本（如 1.5.20 / 1.6.1）。
+    @return 无。
+    """
+    if source_version not in ACTIVE_TUI_SOURCES:
+        return
+    environment_id = row.get('environment_id')
+    account_id = row.get('gateway_account_id')
+    if (not isinstance(environment_id, str) or not ENVIRONMENT_ID.fullmatch(environment_id)
+            or type(account_id) is not int or account_id < 1):
+        return
+    path = _source_path(runtime, row)
+    private_directory(path.parent)
+    atomic_json(path, {'account_id': account_id, 'environment_id': environment_id, 'source_version': source_version})
+
+
+def observed_source_version(runtime, row: dict) -> str | None:
+    """读取中央已记录的 AGY 环境原生内核版本。
+    @param runtime 中央运行时。
+    @param row 账号环境记录。
+    @return 已校验的原生版本，缺失或归属不符时返回 None。
+    """
+    environment_id = row.get('environment_id')
+    account_id = row.get('gateway_account_id')
+    if (not isinstance(environment_id, str) or not ENVIRONMENT_ID.fullmatch(environment_id)
+            or type(account_id) is not int or account_id < 1):
+        return None
+    try:
+        record = json.loads(safe_read(_source_path(runtime, row), private=True))
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    if (not isinstance(record, dict) or set(record) != {'account_id', 'environment_id', 'source_version'}
+            or record['account_id'] != account_id or record['environment_id'] != environment_id
+            or record['source_version'] not in ACTIVE_TUI_SOURCES):
+        return None
+    return record['source_version']
 
 
 def _read(runtime, row: dict) -> dict | None:

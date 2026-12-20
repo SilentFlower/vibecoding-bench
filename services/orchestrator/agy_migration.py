@@ -5,6 +5,7 @@ import json
 
 from account_update_identity import configured_release
 from agy_environment import lookup
+from agy_kernel_selection import record_observed_source_version
 from agy_node_contract import AgyPreparation
 from cluster_migration_io import MigrationIO
 from cluster_migration_runner import MigrationCoordinator, MigrationStart
@@ -66,6 +67,8 @@ class AgyMigrationCoordinator(MigrationCoordinator):
             if observed['fingerprint_json'] != row['fingerprint_json']:
                 raise ValueError('AGY 源环境配置正在同步，请重读后迁移')
             kernel_version = observed.get('kernel_source_version')
+            if kernel_version:
+                record_observed_source_version(self.runtime, row, kernel_version)
             self._preflight(target, row, request.revision + 1, configuration, kernel_source_version=kernel_version)
             with self._guard(account_id) as (account, _):
                 execution = self._execution(account, request.version, source, target)
