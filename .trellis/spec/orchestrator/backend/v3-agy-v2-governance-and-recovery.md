@@ -15,7 +15,7 @@ triggers: [AGY 1.5.20统一认证, /usage额度, 持久设备骨架, 监督器�
 ### 2. Signatures
 
 - `agy_auth.AgyAuthManager.{_launch, quota, verify, ...}`；白名单常量 `VALIDATION_URL_PREFIX = 'https://accounts.google.com/'`。
-- `tui_supervisor.py` 常量与方法：`MCP_HOT_WAIT_SECONDS = 150`、`_select_shadow_fork(scope, value, history, auxiliary, full_key)`、`_history_workspace(scope, history)`；`interactive.py` 常量：`EMPTY_OUTPUT_RETRY_GRACE_SECONDS = 2.0`、`INTERNAL_TOOL_DB_TIMEOUT = 1.5`；`tui_caller_tools.py`：`CallerTools.observe()`、`native_turn_expired()`。
+- `tui_supervisor.py`：`MCP_HOT_WAIT_SECONDS = 150`、`_select_shadow_fork`、`_history_workspace`、`_try_append_optional_hint`；`interactive.py`：`TOOL_OUTPUT_STEER = True`、`EMPTY_OUTPUT_RETRY_GRACE_SECONDS = 2.0`、`INTERNAL_TOOL_DB_TIMEOUT = 1.5`、`prepare_steer_chunks`、`TextProjection.queued_count`、`Conversation._steer_messages`；`tui_caller_tools.py`：`MCP_OUTPUT_BUDGET = 10_112`、`plan_steer`、`CallerTools.{observe,deliver(hold_last=...),native_turn_expired}`。
 - 确定性 AGY 1.5.20 登记包常量：`services/orchestrator/agy_kernel_release.py`（`REGISTRATION_ARCHIVE`、`REGISTRATION_BYTES`、`REGISTRATION_SHA256`、`REGISTRATION_KERNELS`），与 `deploy/flower2api/SYSTEM-UPDATES.md` 同步。
 
 ### 3. Contracts
@@ -26,7 +26,7 @@ triggers: [AGY 1.5.20统一认证, /usage额度, 持久设备骨架, 监督器�
 - **AstrBot 追问**　对已完成的 Gemini 原生轮，`_astrbot_history_key(contents, last)` 只允许用户轮末尾独立的 4.30.4 固定追问分片匹配 `ASTRBOT_STEER_SHA`。原始 `history_key` 与归档内容保持完整。仅将省略该分片的等价整段摘要写入 `astrbot_history_key` 和分叉索引。普通系统提醒、图片及调用历史仍须一致。
 - **受管安装**　`clear_work_copies(..., upgrade=True)` 只在角色停机后按 `session.json.restart` 交接对话库与 WAL，并在空闲期间经历连续升级时保留前次已安全交接的 `upgrade.db`；只要目标仍保持同二进制（`source_sha256` 一致）的 V2 TUI 后端，换 V2 Python 内核修订同样保留。远端在安装门禁内通过 `fence_for_install` 执行，二次摘除仅保留已交接副本；普通停机、账号迁移、退役与回退沿原清理路径。新代无已有状态时通过 `_find_upgrade_checkpoint` 在最近数代与同二进制相邻修订目录中定位并核对模型、`source_sha256`、工具、提示、历史和防重回执。
 - **停放与退出互斥**　`follow` 在 `self.condition` 锁内裁决。已登记的 `original.following` 取得热接续权。自动停放先置 `original.park_requested = True`，其余非续轮异常退出（如进程提前退出或取消）出锁前先置 `original.closing = True`，再移出锁关闭进程。仅在检查点写入成功后签发 `history_closed`；`finally` 若仍存在未消费的 `abandoned` 跟随轮，必须发 `rejected(before_send=True)` 而非裸 `job_finalized`。
-- **工具恢复与免重复提醒**　原工具结果先过期限、凭据代次、调用身份和前文核对。`tui_native_history.resume_copy` 以只读快照复制到全新工作区，校验原生计划步骤与 `planner_sha256`，允许同批已完成的内置工具（`read_resource`/`list_resources`/`manage_task`）且拦截已完成外部工具与非工具步推进；支持工具结果截图随本轮附件透传而非抛弃整个前缀。`_resume_checkpoint` 命中时恢复 `restart_raw_prompt`，仅在存在晚于上次提醒的 `checkpoint_step` 时补注提醒/`LAZY_TOOL_HINT` 并继承步骤元信息；远程压缩触发工具回包补注时，紧凑的 `client_cwd_hint` 与 `LAZY_TOOL_HINT` 必须严格排在长 `tool_reminder` 之前，确保落入原厂 10KB 头尾截断的头部 4KB 窗口内不被吞掉；`verify_restored` 给启动日志 1.5s 有界刷盘宽限避免误杀；`_answer()` 多步用量汇总不得让无用量的 `ERROR` 重试步清零成功步的缓存读数。
+- **工具恢复、超 10KB TUI Steer 与免重复提醒**　原工具结果经期限/代次/调用身份与前文核对；`tui_native_history.resume_copy` 只读复制至新工作区并验 `planner_sha256`，放行同批已完成内置工具、拦外部推进，透传工具截图。`_resume_checkpoint` 恢复 `restart_raw_prompt`，仅当 `checkpoint_step` 更新时补注提醒/懒加载指引；`_try_append_optional_hint` 在 192KB 预算内静默省略超限可选提示，`client_cwd_hint` 附禁读容器 `output.txt` 提示。V2 在 `settings.json` 启用 `queuedMessages: "send-immediately"` 并声明 `TOOL_OUTPUT_STEER = True`：工具回包换行拼接 UTF-8 超 `MCP_OUTPUT_BUDGET = 10,112B` 时，经 `plan_steer` + `prepare_steer_chunks`（≤180KB×8 片）两阶段交付——`deliver(hold_last=True)` 绑齐暂扣末笔，PTY 逐片确认 `queued_count >= i+1` 后放行末笔 MCP（超长输出返 54B 占位符，短输出保留直走 MCP）；`_answer()` 仅按序放行 `USER_EXPLICIT`+`DONE` steer，未消费完即出模型步抛 `native_tool_steer_unconsumed`，`_wait()` 在 `steers_confirmed=False` 期间禁止 `_live_planner` 投影与 `tool_start`。写前（`!wrote_pty && !irreversible`）失败降级普通 MCP（顺序 `[system_reminder, user_followup, tool_reminder, text]`，长规则截断时不推进持久化 `reminder_step`，下轮 192KB 补回；兼容无 `TOOL_OUTPUT_STEER` 旧钉选内核）；写后或不可逆 steer 局部超时抛 `agy_tui_native_tool_mismatch`（`native_tool_steer_timeout`/`failed`）交网关 `pre_delivery_tool_mismatch` 自愈。`verify_restored` 给启动日志 1.5s 宽限；`_answer()` 用量汇总不得让无用量 `ERROR` 重试步清零缓存读数。
 - **只读快照**　`supervisor_ready.tui_shadow_session=true` 声明支持 `submit.shadow_session`。只读键与账号、环境及代次、API 令牌共同生成查找范围。它与 `client_session` 互斥，写入范围始终为空。重新识别为 `away_summary`、`suggestion` 或 `compaction` 的 Messages 历史可查找空闲就绪检查点（`away_summary`/`compaction` 允许 `tail`；剥离工具的 `compaction` 允许只读复用 `inherit_mcp=True` 主库且不挂 MCP）。核对模型、系统提示和历史，经 `history-workspaces/` 找分叉后同口径核对，用 `?mode=ro` 与 `sqlite3.backup()` 克隆至固定 `<candidate_scope>/shadow/`，收口清空并受 `shadow_attached` 互斥保护。
 - **反过度防御与会话可继续性红线**：禁止在自管 `0700` 私有目录内堆叠冗余的跨层文件系统硬拒（仅保留防符号链接逃逸等真实边界）；禁止因可选优化校验过死（如仅因 Python 修订号变动、同批含已完成内置工具、工具结果带图或瞬时日志未刷盘）一刀切回退冷导入或硬拦报错导致长会话中断；优化路径失败必须干净降级，绝不污染主检查点或把会话锁死成不可继续。
 - **竞态治理、系统词锚定与 Gemini 分叉工作区复用**：`_reap` 与同作用域换代拆解持锁关闭消除 502 竞态；`stop_history_key` 故障/取消落盘分支仅在 `previous` 为已冻结检查点（`ready` / `stop_history_key` / `parked_tool`）时沿用 prior 系统词摘要，裸 `phase='empty'` 占位后次轮取消落盘须保留本轮 `agent_system_sha256`、`effective_progress_prompt` 与 `effective_subagent_prompt`，杜绝永久 409 `agy_tui_system_prompt_session_changed`。`_history_workspace` 路由与 `history_prompt_key` 延续同时向 Gemini 协议（`messages_history=False`）开放，使 Gemini 分叉后的续轮直接热复用分叉工作区与前缀缓存。
@@ -60,12 +60,10 @@ triggers: [AGY 1.5.20统一认证, /usage额度, 持久设备骨架, 监督器�
 
 ### 6. Tests Required
 
-- `services/orchestrator/test_agy_auth.py`：覆盖 1.5.20 统一认证、`/usage` 单容器、设备骨架持久化与防符号链接逃逸、proto3 零值与 1970 哨兵、Google 资格链接白名单（含 `evil.test`/控制字符/超长负例）。
-- `deploy/flower2api/test_agy_artifact.py`：覆盖 `supervisor_ready` `tui_credential_relay`、150s 主动停放、`native_turn_expired()`、`observe()` 本地拒调、空输出宽限重试、只读键隔离、并发占用、末步漂移与单工位回收及 `test_gemini_history_fork_reuses_forked_workspace_on_followup`。
-- `verify_agy_native_loopback.py --terminal-text` 使用真实 CLI 与本地 TLS 回复。错前缀调用由原厂本地作废。核对 JSON 和 SSE 的原调用 ID、名称、原生会话与轨迹、唯一结束帧、两步累计用量和同会话下一问。
-- `test_tui_invalid_tool_steps_keep_receipt_order_and_history` 覆盖同 ID 纠正、真实业务同名字段、声明与执行异步、仅部分工具作废、未到信箱的串行调用、旧回填单次投递、累计用量及下一问。
-- `test_tool_handoff_during_auto_park` 用可控时钟和关闭屏障覆盖 149.9、150、150.1 秒，校验临界点前后只有热接续或检查点恢复之一交付原结果。
-- `agy-candidates/tui-1.5.20/services/orchestrator/test_tui_checkpoint_resume.py` 验证分叉追问、跨代就绪与停放恢复、重复或过期结果、同编号计划漂移、链接隔离和普通停机清理。
+- `services/orchestrator/test_agy_auth.py`：统一认证、`/usage`、设备骨架与防符号链接逃逸、proto3 零值/1970 哨兵、Google 链接白名单。
+- `deploy/flower2api/test_agy_artifact.py`：`tui_credential_relay`、150s 停放、`native_turn_expired`、本地拒调、空输出宽限、只读快照隔离、单工位回收、`test_gemini_history_fork_reuses_forked_workspace_on_followup` 及 stdio 补注顺序。
+- `verify_agy_native_loopback.py --terminal-text`、`test_tui_invalid_tool_steps_keep_receipt_order_and_history` 与 `test_tool_handoff_during_auto_park`：真实 CLI 错前缀本地作废、两步用量与临界点唯一交付。
+- `agy-candidates/tui-1.5.20/services/orchestrator/test_tui_checkpoint_resume.py`：覆盖分叉、跨代/停放恢复、计划漂移与清理，及 `plan_steer`/180KB 切片/`queued_count`/投影门禁/`hold_last` 降级与 `reminder_step` 延后补回。
 - `agy-candidates/tui-1.5.20/services/orchestrator/test_tui_supervisor_reap_race.py` 与 `test_tui_supervisor_prompt_pin.py`：覆盖 `_reap` 换代竞态无锁关闭，以及裸 `empty` → 次轮取消 → 第三轮续接成功 → 真变更仍 409 全链路。
 
 

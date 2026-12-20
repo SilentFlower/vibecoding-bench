@@ -529,6 +529,15 @@ pub struct AgyTuiDiagnostic {
     /// 影子克隆遇并发写入或读盘异常回退冷灌时的受控原因（`db_changed` 或 `clone_error`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadow_fork_fallback: Option<String>,
+    /// 本轮超 10KB 工具回包是否经 TUI `send-immediately` 无损插队送达。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_output_steered: Option<bool>,
+    /// 本轮经 TUI `send-immediately` 插队送出的分片条数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_steer_chunks: Option<u64>,
+    /// 写前放弃 steer 并回退普通 MCP 通道的受控原因（`chunks_rejected`、`ready_timeout` 或 `paste_timeout`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_steer_fallback: Option<String>,
 }
 
 /// 跨平台入口、执行身份及源事实；不保存正文、凭据或任意原生事件。

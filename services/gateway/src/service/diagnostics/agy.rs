@@ -317,6 +317,9 @@ impl AgyAttemptTrace {
                 | "native_tool_caller_missing"
                 | "native_tool_wait_expired"
                 | "native_tool_rejected_locally"
+                | "native_tool_steer_timeout"
+                | "native_tool_steer_failed"
+                | "native_tool_steer_unconsumed"
                 | "unverified_user_media"
                 | "unverified_duplicate_planner"
                 | "unverified_planner_source"
@@ -439,6 +442,18 @@ impl AgyAttemptTrace {
             shadow_fork_fallback: report["shadow_fork_fallback"]
                 .as_str()
                 .filter(|reason| matches!(*reason, "db_changed" | "clone_error"))
+                .map(str::to_owned),
+            tool_output_steered: report["tool_output_steered"]
+                .as_bool()
+                .filter(|steered| *steered),
+            tool_steer_chunks: report["tool_steer_chunks"]
+                .as_u64()
+                .filter(|&count| count > 0),
+            tool_steer_fallback: report["tool_steer_fallback"]
+                .as_str()
+                .filter(|reason| {
+                    matches!(*reason, "chunks_rejected" | "ready_timeout" | "paste_timeout")
+                })
                 .map(str::to_owned),
         };
         let context = self.record.context.as_mut().expect("AGY固定上下文");
@@ -2309,6 +2324,75 @@ mod tests {
         });
         invalid_obs.source(&invalid);
         assert!(!invalid_obs.tui_diagnostic(&invalid));
+
+        // 核对超 10KB 工具回包 steer 子码与非敏感诊断字段白名单，拒绝未登记回退字符串或零切片。
+        let (mut steer_obs, _, _) = fixture_protocol(Some("anthropic_messages")).await;
+        let steer_ok = json!({
+            "type": "job_finalized",
+            "request_id": steer_obs.record.attempt_id,
+            "account_id": 7,
+            "environment_id": "synthetic-agy",
+            "environment_generation": 3,
+            "backend": "agy_tui",
+            "protocol_version": 2,
+            "source_sha256": AGY_CANDIDATE_SHA256,
+            "adapter_revision": "a".repeat(64),
+            "credential_generation": 1,
+            "tui_diagnostic": {
+                "tool_output_steered": true,
+                "tool_steer_chunks": 2,
+                "tool_steer_fallback": "arbitrary_unknown"
+            }
+        });
+        steer_obs.source(&steer_ok);
+        assert!(steer_obs.tui_diagnostic(&steer_ok));
+        let steer_diag = steer_obs
+            .record
+            .context
+            .as_ref()
+            .unwrap()
+            .agy_tui_diagnostic
+            .as_ref()
+            .unwrap();
+        assert_eq!(steer_diag.tool_output_steered, Some(true));
+        assert_eq!(steer_diag.tool_steer_chunks, Some(2));
+        assert!(steer_diag.tool_steer_fallback.is_none());
+
+        for code in [
+            "native_tool_steer_timeout",
+            "native_tool_steer_failed",
+            "native_tool_steer_unconsumed",
+        ] {
+            let (mut err_obs, _, _) = fixture_protocol(Some("anthropic_messages")).await;
+            let err_event = json!({
+                "type": "job_finalized",
+                "request_id": err_obs.record.attempt_id,
+                "account_id": 7,
+                "environment_id": "synthetic-agy",
+                "environment_generation": 3,
+                "backend": "agy_tui",
+                "protocol_version": 2,
+                "source_sha256": AGY_CANDIDATE_SHA256,
+                "adapter_revision": "a".repeat(64),
+                "credential_generation": 1,
+                "tui_diagnostic": {
+                    "error_code": code,
+                    "tool_steer_fallback": "ready_timeout"
+                }
+            });
+            err_obs.source(&err_event);
+            assert!(err_obs.tui_diagnostic(&err_event));
+            let err_diag = err_obs
+                .record
+                .context
+                .as_ref()
+                .unwrap()
+                .agy_tui_diagnostic
+                .as_ref()
+                .unwrap();
+            assert_eq!(err_diag.error_code.as_deref(), Some(code));
+            assert_eq!(err_diag.tool_steer_fallback.as_deref(), Some("ready_timeout"));
+        }
     }
 
     /// 确认停放和历史导入原因仅接受同尝试回执中的受控值。@return 无。

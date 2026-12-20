@@ -374,7 +374,7 @@ class CheckpointTests(TestCase):
         def record(actor, results, *args, **kwargs):
             """记录内部提醒并验证原公开结果。@param actor,results,args,kwargs 回填参数。@return 原生响应。"""
             public = deepcopy(results)
-            delivered.append(public[-1].pop('system_reminder', None))
+            delivered.append(public[-1].pop('tool_reminder', None))
             return resume(actor, public, *args, **kwargs)
 
         with (patch.object(system_prompt, '_rule', return_value=({}, 'a' * 64)),
@@ -1048,26 +1048,859 @@ class CheckpointTests(TestCase):
         delivered_results = captured_results[0]
         self.assertEqual(len(delivered_results), 1)
         self.assertIn('system_reminder', delivered_results[0])
+        self.assertIn('tool_reminder', delivered_results[0])
 
-        # 通过真实 CallerTools.deliver() 序列化出 MCP reply JSON，验证最终发往原厂工具层的字节序与位置。
+        # 验证 steer 拆分计划：短工具响应留在 MCP，紧凑提示与 28KB 长规则整体转入 steer 通道。
+        plan = tui_caller_tools.plan_steer(delivered_results)
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan.replaced_texts, ())
+        self.assertEqual(plan.steered_indices, frozenset({0}))
+        self.assertEqual(plan.mcp_results[0]['response'], REPLY['parts'][0]['functionResponse']['response'])
+        self.assertIn('LONG-PROJECT-RULES-', plan.steer_text)
+
+        # 通过真实 CallerTools.deliver() 序列化降级回 MCP 时的 reply JSON，验证紧凑提示 + user_followup
+        # 均严格排在 28KB 长规则之前，并落入原厂 10KB 截断的头部 4KB 保留窗内。
+        with_followup = [{**delivered_results[0], 'user_followup': '请先只修登录接口'}]
         caller = tui_caller_tools.CallerTools(self.root, normalized_tools)
         self.addCleanup(caller.close)
         call_file = caller.folder / 'call-001.json'
         call_file.write_text('{}', encoding='utf-8')
         caller.batch = {'calls': [CALL], 'bound': {0: call_file}, 'results': None}
-        caller.accept(delivered_results)
+        caller.accept(with_followup)
         caller.deliver()
         reply_payload = json.loads((caller.folder / 'reply-001.json').read_bytes())
         self.assertNotIn('structuredContent', reply_payload)
-        first_text = reply_payload['content'][0]['text']
+        joined = '\n'.join(block['text'] for block in reply_payload['content'])
         cwd_text = interactive.client_cwd_hint(active_cwd)
         lazy_text = interactive.LAZY_TOOL_HINT.strip()
-        cwd_pos = first_text.find(cwd_text)
-        lazy_pos = first_text.find(lazy_text)
-        rem_pos = first_text.find('LONG-PROJECT-RULES-')
+        followup_text = '请先只修登录接口'
+        cwd_pos = joined.find(cwd_text)
+        lazy_pos = joined.find(lazy_text)
+        followup_pos = joined.find(followup_text)
+        rem_pos = joined.find('LONG-PROJECT-RULES-')
         self.assertGreaterEqual(cwd_pos, 0)
         self.assertGreater(lazy_pos, cwd_pos)
-        self.assertGreater(rem_pos, lazy_pos)
-        # 两条紧凑纠偏指引的结束偏移均必须落在原厂 10KB 截断保留的头部 4KB 窗口内。
-        self.assertLess(len(first_text[:lazy_pos + len(lazy_text)].encode('utf-8')), 4096)
+        self.assertGreater(followup_pos, lazy_pos)
+        self.assertGreater(rem_pos, followup_pos)
+        # 两条紧凑纠偏指引与用户中途插话的结束偏移均必须落在原厂 10KB 截断保留的头部 4KB 窗口内。
+        self.assertLess(len(joined[:followup_pos + len(followup_text)].encode('utf-8')), 4096)
 
+    def test_fallback_truncated_reminder_preserves_step_and_steered_advances(self):
+        """降级 MCP 截断长 tool_reminder 时不推进 reminder_step、同循环不刷屏、下轮自动补回；steer 成功则立即推进。@return 无。"""
+        large_extension = '\n\n<system-reminder>\n' + ('LONG-RULE-BLOCK-' * 1600) + '\n</system-reminder>'
+        self.assertGreater(len(large_extension.encode('utf-8')), 25_000)
+
+        for steered_success in (False, True):
+            with self.subTest(steered_success=steered_success):
+                self.session = ('b' if steered_success else 'a') * 64
+                call_2 = {'id': 'call-2', 'name': 'Read', 'args': {'path': 'b.py'}}
+                reply_2 = {'role': 'user', 'parts': [{'functionResponse': {'id': 'call-2', 'name': 'Read',
+                                                                          'response': {'content': 'done'}}}]}
+                delivered_batches = []
+                asked_prompts = []
+                original_ask = FixtureActor.ask
+
+                def script_ask(actor, prompt, until, cancelled, *, before_write, **options):
+                    asked_prompts.append(prompt)
+                    answer = original_ask(actor, prompt, until, cancelled, before_write=before_write, **options)
+                    if prompt.startswith('读取'):
+                        # 工具调用 1 前模拟原厂远程压缩（checkpoint_step 晚于首轮 user_step）。
+                        answer['checkpoint_step'] = answer['step'] + 5
+                    return answer
+
+                def script_resume(actor, results, until, cancelled, *, on_delivered, **options):
+                    delivered_batches.append(deepcopy(results))
+                    actor.last_delivery_steered = steered_success
+                    if len(delivered_batches) == 1:
+                        on_delivered()
+                        # 同一工具循环再发第 2 笔工具调用，验证轮内去重不会重复刷屏。
+                        step = (actor.after_planner or 1) + 2
+                        with closing(sqlite3.connect(actor.db)) as db, db:
+                            db.execute('INSERT INTO steps VALUES(?,15,3,NULL,?,0)', (step, b'planner2'))
+                            db.execute('INSERT INTO steps VALUES(?,132,1,NULL,?,0)', (step + 1, b'pending2'))
+                        actor.after_planner = step
+                        actor.caller = SimpleNamespace(batch={'step': step, 'session': actor.resume, 'calls': [call_2],
+                                                              'planner_sha256': hashlib.sha256(b'p2').hexdigest(), 'results': None})
+                        return {'session': actor.resume, 'step': step, 'user_step': 0, 'text': '',
+                                'usage': {}, 'output_tokens': 1, 'calls': [call_2], 'worker_id': 'synthetic'}
+                    return original_ask(actor, '继续', until, cancelled, before_write=on_delivered)
+
+                head = [{'role': 'user', 'parts': [{'text': '读取'}, {'text': large_extension}]}]
+                step1 = [*head, {'role': 'model', 'parts': [{'functionCall': CALL}]}, REPLY]
+                step2 = [*step1, {'role': 'model', 'parts': [{'functionCall': call_2}]}, reply_2]
+                next_turn = [*step2, ANSWER, {'role': 'user', 'parts': [{'text': '下一轮追问'}]}]
+
+                parent = self._submission(head, messages=True, tools=True, extension=1)
+                child1 = self._submission(step1, messages=True, tools=True, extension=1)
+                child1.update(previous_tool_attempt=parent['request_id'], previous_tool_revision=self.revision,
+                              credential_snapshot=deepcopy(parent['credential_snapshot']))
+                child2 = self._submission(step2, messages=True, tools=True, extension=1)
+                child2.update(previous_tool_attempt=child1['request_id'], previous_tool_revision=self.revision,
+                              credential_snapshot=deepcopy(parent['credential_snapshot']))
+
+                stage = [0]
+                emit = self.owner.emit
+
+                def on_event(kind, req=None, **data):
+                    emit(kind, req, **data)
+                    if data.get('event', {}).get('native_tool_pending'):
+                        if stage[0] == 0:
+                            stage[0] = 1
+                            self.owner.finish_tools({'request_id': str(uuid4()), 'previous_request_id': parent['request_id'],
+                                                     'api_token_id': 3, 'body': deepcopy(child1['body'])}, Event())
+                            self.owner.submit(child1)
+                        elif stage[0] == 1:
+                            stage[0] = 2
+                            self.owner.finish_tools({'request_id': str(uuid4()), 'previous_request_id': child1['request_id'],
+                                                     'api_token_id': 3, 'body': deepcopy(child2['body'])}, Event())
+                            self.owner.submit(child2)
+
+                with patch.object(system_prompt, '_rule', return_value=({}, 'a' * 64)), \
+                        patch.object(tui_supervisor, 'MCP_HOT_WAIT_SECONDS', 5), \
+                        patch.object(self.owner, 'emit', on_event), \
+                        patch.object(FixtureActor, 'ask', script_ask), \
+                        patch.object(FixtureActor, 'resume_tools', script_resume):
+                    self.owner.submit(parent)
+                    while True:
+                        kind, req, data = self.events.get(timeout=5)
+                        if kind == 'rejected':
+                            self.fail(f'unexpected rejected: {req} {data}')
+                        if req == child2['request_id'] and kind == 'job_finalized':
+                            self.assertEqual(data.get('status'), 'completed', data)
+                            break
+
+                    # 工具步 1 附带 28KB tool_reminder，工具步 2 无论是否降级都因去重不再重复刷屏。
+                    self.assertEqual(len(delivered_batches), 2)
+                    self.assertIn('tool_reminder', delivered_batches[0][-1])
+                    self.assertNotIn('tool_reminder', delivered_batches[1][-1])
+
+                    followup = self._submission(next_turn, messages=True, tools=True, extension=1)
+                    followup['credential_snapshot'] = deepcopy(parent['credential_snapshot'])
+                    self.owner.submit(followup)
+                    while True:
+                        kind, req, data = self.events.get(timeout=5)
+                        if kind == 'rejected':
+                            self.fail(f'unexpected rejected: {req} {data}')
+                        if req == followup['request_id'] and kind == 'job_finalized':
+                            self.assertEqual(data.get('status'), 'completed', data)
+                            break
+
+                self.assertGreaterEqual(len(asked_prompts), 2)
+                if steered_success:
+                    # steer 已完整送达，下一轮不再重复补注。
+                    self.assertNotIn('LONG-RULE-BLOCK-', asked_prompts[-1])
+                else:
+                    # 降级被 MCP 截断，下一轮 192KB <USER_REQUEST> 自动无损补回一次。
+                    self.assertIn('LONG-RULE-BLOCK-', asked_prompts[-1])
+
+    def test_legacy_pinned_module_keeps_user_followup_before_large_reminder(self):
+        """旧钉选内核（无 TOOL_OUTPUT_STEER）触发压缩补注且带 user_followup 时，插话须合并到长规则前且不重复交付。@return 无。"""
+        large_extension = '\n\n<system-reminder>\n' + ('LEGACY-LONG-RULE-' * 1600) + '\n</system-reminder>'
+        active_cwd = '/workspace/legacy-kernel'
+        captured_results = []
+        original_ask = FixtureActor.ask
+
+        def ask_with_checkpoint(actor, prompt, until, cancelled, *, before_write, **options):
+            answer = original_ask(actor, prompt, until, cancelled, before_write=before_write, **options)
+            if answer.get('calls'):
+                answer['checkpoint_step'] = answer['step'] + 5
+            return answer
+
+        def capture_resume(actor, results, until, cancelled, *, on_delivered, **options):
+            captured_results.append(deepcopy(results))
+            return original_ask(actor, '继续', until, cancelled, before_write=on_delivered)
+
+        head = [{'role': 'user', 'parts': [{'text': '读取'}, {'text': large_extension}]}]
+        followup_reply = {
+            'role': 'user',
+            'parts': [REPLY['parts'][0], {'text': '请先只改测试文件'}],
+        }
+        pending = [*head, {'role': 'model', 'parts': [{'functionCall': CALL}]}, followup_reply]
+        parent = self._submission(head, messages=True, tools=True, client_cwd=active_cwd, extension=1)
+        child = self._submission(pending, messages=True, tools=True, client_cwd=active_cwd, extension=1)
+        child.update(previous_tool_attempt=parent['request_id'], previous_tool_revision=self.revision,
+                     credential_snapshot=deepcopy(parent['credential_snapshot']))
+        control = dict(request_id=str(uuid4()), previous_request_id=parent['request_id'], api_token_id=3,
+                       body=deepcopy(child['body']))
+
+        emit = self.owner.emit
+        submitted_child = False
+
+        def on_event(kind, req=None, **data):
+            nonlocal submitted_child
+            emit(kind, req, **data)
+            if not submitted_child and data.get('event', {}).get('native_tool_pending'):
+                submitted_child = True
+                self.owner.finish_tools(control, Event())
+                self.owner.submit(child)
+
+        with patch.object(interactive, 'TOOL_OUTPUT_STEER', False), \
+                patch.object(system_prompt, '_rule', return_value=({}, 'a' * 64)), \
+                patch.object(tui_supervisor, 'MCP_HOT_WAIT_SECONDS', 5), \
+                patch.object(self.owner, 'emit', on_event), \
+                patch.object(FixtureActor, 'ask', ask_with_checkpoint), \
+                patch.object(FixtureActor, 'resume_tools', capture_resume):
+            self.owner.submit(parent)
+            while True:
+                kind, req, data = self.events.get(timeout=5)
+                if kind == 'rejected':
+                    self.fail(f'unexpected rejected: {req} {data}')
+                if req == child['request_id'] and kind == 'job_finalized':
+                    self.assertEqual(data.get('status'), 'completed', data)
+                    break
+
+        self.assertEqual(len(captured_results), 1)
+        item = captured_results[0][0]
+        self.assertIn('system_reminder', item)
+        self.assertNotIn('tool_reminder', item)
+        # user_followup 已并入 system_reminder 排在长规则前，原键已移除杜绝重复交付。
+        self.assertNotIn('user_followup', item)
+        rem = item['system_reminder']
+        cwd_pos = rem.find(interactive.client_cwd_hint(active_cwd))
+        followup_pos = rem.find('[工具结果之后的用户消息]\n请先只改测试文件')
+        rule_pos = rem.find('LEGACY-LONG-RULE-')
+        self.assertGreaterEqual(cwd_pos, 0)
+        self.assertGreater(followup_pos, cwd_pos)
+        self.assertGreater(rule_pos, followup_pos)
+        self.assertLess(len(rem[:followup_pos + len('[工具结果之后的用户消息]\n请先只改测试文件')].encode('utf-8')), 4096)
+
+
+class SteerAndFallbackTests(TestCase):
+    """覆盖超 10KB 工具输出 send-immediately steer 拆分、状态机、转录门禁与降级防线的真实行为单测。"""
+
+    def setUp(self):
+        """建立隔离临时目录。@return 无。"""
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_plan_steer_exact_boundaries_json_escaping_and_mixed_batch(self):
+        """核对 10,112B/10,113B 精确临界值、JSON 转义膨胀及多工具混合批次拆分契约。@return 无。"""
+        from agy_runtime import tui_caller_tools
+
+        exact = [{'id': 'c1', 'name': 'Read', 'response': {'content': 'a' * tui_caller_tools.MCP_OUTPUT_BUDGET}}]
+        self.assertIsNone(tui_caller_tools.plan_steer(exact))
+
+        over_by_one = [{'id': 'c1', 'name': 'Read',
+                        'response': {'content': 'a' * (tui_caller_tools.MCP_OUTPUT_BUDGET + 1), 'is_error': True}}]
+        plan = tui_caller_tools.plan_steer(over_by_one)
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan.steered_indices, frozenset({0}))
+        self.assertEqual(plan.mcp_results[0]['response'],
+                         {'content': tui_caller_tools.OUTPUT_FOLLOWS, 'is_error': True})
+        self.assertTrue(plan.mcp_results[0]['_steered_placeholder'])
+        self.assertIn('[From the result of Read (tool call c1):]', plan.steer_text)
+
+        # 验证通过真实 CallerTools.deliver() 写出占位符时去掉 structuredContent 并保留 isError。
+        normalized_tools = interactive.tool_definitions({'tools': [{'functionDeclarations': [TOOL]}]})
+        caller = tui_caller_tools.CallerTools(self.root, normalized_tools)
+        self.addCleanup(caller.close)
+        call_file = caller.folder / 'call-001.json'
+        call_file.write_text('{}', encoding='utf-8')
+        caller.batch = {'calls': [{'id': 'c1', 'name': 'Read', 'args': {}}], 'bound': {0: call_file}, 'results': None}
+        caller.accept(plan.mcp_results)
+        caller.deliver()
+        payload = json.loads((caller.folder / 'reply-001.json').read_bytes())
+        self.assertEqual(payload['content'], [{'type': 'text', 'text': tui_caller_tools.OUTPUT_FOLLOWS}])
+        self.assertTrue(payload['isError'])
+        self.assertNotIn('structuredContent', payload)
+
+        # 结构化 JSON 回包原文仅 7,000B，经 JSON 换行转义后超 10,500B，必须触发 steer。
+        json_escaped = [{'id': 'c2', 'name': 'Bash', 'response': {'result': 'a\n' * 3500}}]
+        json_plan = tui_caller_tools.plan_steer(json_escaped)
+        self.assertIsNotNone(json_plan)
+        self.assertEqual(json_plan.steered_indices, frozenset({0}))
+
+        # 混合 2-call 批次（1 大 1 小）：大结果走占位符 + steer，小结果原样保留直走 MCP。
+        mixed = [
+            {'id': 'c-big', 'name': 'Read', 'response': {'content': 'X' * 15_000}},
+            {'id': 'c-small', 'name': 'Read', 'response': {'content': 'SMALL_OK'}},
+        ]
+        mixed_plan = tui_caller_tools.plan_steer(mixed)
+        self.assertIsNotNone(mixed_plan)
+        self.assertEqual(mixed_plan.steered_indices, frozenset({0}))
+        self.assertEqual(mixed_plan.mcp_results[0]['response'], {'content': tui_caller_tools.OUTPUT_FOLLOWS})
+        self.assertEqual(mixed_plan.mcp_results[1], mixed[1])
+
+        # 短输出 + 28KB tool_reminder + user_followup：短工具响应原样留在 MCP，提醒与插话有序进入 steer。
+        reminder_only = [{
+            'id': 'c-rem', 'name': 'Read', 'response': {'content': 'SHORT'},
+            'system_reminder': '<system-reminder>\nCWD\n</system-reminder>',
+            'tool_reminder': '<system-reminder>\n' + ('R' * 28_000) + '\n</system-reminder>',
+            'user_followup': '请重点看报错',
+        }]
+        rem_plan = tui_caller_tools.plan_steer(reminder_only)
+        self.assertIsNotNone(rem_plan)
+        self.assertEqual(rem_plan.replaced_texts, ())
+        self.assertEqual(rem_plan.mcp_results[0]['response'], {'content': 'SHORT'})
+        self.assertNotIn('system_reminder', rem_plan.mcp_results[0])
+        self.assertNotIn('tool_reminder', rem_plan.mcp_results[0])
+        self.assertNotIn('user_followup', rem_plan.mcp_results[0])
+        self.assertLess(rem_plan.steer_text.index('CWD'), rem_plan.steer_text.index('RRRR'))
+        self.assertLess(rem_plan.steer_text.index('RRRR'), rem_plan.steer_text.index('请重点看报错'))
+
+    def test_prepare_steer_chunks_splitting_sanitization_and_rejections(self):
+        """核对超 180KB 切片、控制序列净化、超 8 片与纯控制字符体的写前拒绝。@return 无。"""
+        from agy_runtime import tui_history
+
+        # 220KB 带换行正文自动切成 2 片，并保留续片标记、\t 展开与 ANSI/\x1b[201~ 清理。
+        lines = ['/cmd\t\x1b[31mred\x1b[0m\x1b[201~HEAD'] + [f'line-{i:05d}-' + ('x' * 90) for i in range(2200)]
+        lines.append('TAIL_MARKER')
+        chunks = interactive.prepare_steer_chunks('\n'.join(lines))
+        self.assertIsNotNone(chunks)
+        self.assertEqual(len(chunks), 2)
+        self.assertTrue(chunks[0].startswith('当前用户问题\n/cmd    redHEAD'))
+        self.assertNotIn('\x1b', chunks[0])
+        self.assertTrue(chunks[0].endswith(interactive.STEER_GOES_ON.strip()))
+        self.assertTrue(chunks[1].startswith(interactive.STEER_CONTINUES_FROM))
+        self.assertIn('TAIL_MARKER', chunks[1])
+        for piece in chunks:
+            framed = f'<USER_REQUEST>\n{piece}\n</USER_REQUEST>\n'.encode('utf-8')
+            self.assertLessEqual(len(framed), tui_history.NATIVE_USER_BYTES)
+
+        # 单行超 220KB 多字节中文（无换行）按 UTF-8 字符边界安全切分，不截断半个字符。
+        cjk_chunks = interactive.prepare_steer_chunks('汉' * 75_000)
+        self.assertIsNotNone(cjk_chunks)
+        self.assertEqual(len(cjk_chunks), 2)
+        self.assertEqual(cjk_chunks[0].count('汉') + cjk_chunks[1].count('汉'), 75_000)
+
+        # 超过 STEER_MAX_CHUNKS（8 片 ≈ 1.4MB）返回 None 触发写前降级。
+        self.assertIsNone(interactive.prepare_steer_chunks('A' * 1_600_000))
+
+        # 被替换的原始工具输出非空白但经 native_text 后变空（纯控制序列），必须拒绝 steer。
+        self.assertIsNone(interactive.prepare_steer_chunks('[From the result of Read:]\n\x1b[31m\x1b[0m',
+                                                           replaced_texts=('\x1b[31m\x1b[0m',)))
+
+    def test_queued_count_parsing_and_echo_isolation(self):
+        """核对 queued_count 仅统计输入框双横线上方紧邻 Sending to agent... 的排队行，忽略回显伪匹配。@return 无。"""
+        def render(lines):
+            proj = object.__new__(interactive.TextProjection)
+            proj.screen = SimpleNamespace(display=lines)
+            return proj.queued_count()
+
+        border = '─' * 60
+        self.assertEqual(render(['Working...', border, '>', border, 'esc to cancel']), 0)
+        # 工具回显里含字面 Sending to agent... 且上方不在输入框紧邻位，必须返回 0。
+        self.assertEqual(render([
+            '  export const S = "Sending to agent..."',
+            '  ⎿  Sending to agent...',
+            '⣷  Working...',
+            border, '>', border, 'esc to cancel',
+        ]), 0)
+        self.assertEqual(render([
+            'Working...',
+            '▸ CHUNK1...',
+            '  ⎿  Sending to agent...',
+            border, '>', border, '  Press up to edit queued messages',
+        ]), 1)
+        self.assertEqual(render([
+            'Working...',
+            '▸ CHUNK1...',
+            '▸ CHUNK2...',
+            '▸ CHUNK3...',
+            '  ⎿  Sending to agent...',
+            border, '>', border, '  Press up to edit queued messages',
+        ]), 3)
+
+    def test_answer_steer_whitelist_unconsumed_and_live_projection_gate(self):
+        """核对 _answer 仅放行有序白名单 steer、未消费时 fail-closed，以及 _wait 在未确认前禁止提前投影。@return 无。"""
+        home = self.root / 'home'
+        session = str(uuid4())
+        transcript = home / '.gemini/antigravity-cli/brain' / session / '.system_generated/logs/transcript_full.jsonl'
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        model = 'gemini-3.1-pro-low'
+
+        def write_rows(rows):
+            transcript.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+
+        base = [
+            {'step_index': 0, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+             'content': '<USER_REQUEST>\n读大文件\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n'},
+            {'step_index': 1, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE', 'model': model,
+             'content': '', 'tool_calls': [{'name': 'mcp_flowercaller_Read', 'args': {'file_path': '/a'}}]},
+            {'step_index': 2, 'type': 'GENERIC', 'source': 'MODEL', 'status': 'DONE', 'content': 'placeholder'},
+        ]
+
+        # 1. 合法两片 steer + 终态模型步：完整通过并标记 steers_confirmed=True。
+        write_rows([
+            *base,
+            {'step_index': 3, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+             'content': '<USER_REQUEST>\nchunk-1\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n'},
+            {'step_index': 4, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+             'content': '<USER_REQUEST>\nchunk-2\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n'},
+            {'step_index': 5, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE', 'model': model,
+             'content': '已读完两片'},
+        ])
+        owner, answer, _, _, progress = interactive._answer(
+            home, session, -1, '读大文件', model, after_planner=1, steered_prompts=('chunk-1', 'chunk-2'),
+        )
+        self.assertEqual(owner, session)
+        self.assertEqual(answer['text'], '已读完两片')
+        self.assertTrue(progress.steers_confirmed)
+        self.assertEqual(progress.last_steer_step, 4)
+
+        # 2. 尚未写出 steer 时 steers_confirmed=False；且未消费即出现 DONE 模型步直接抛 native_tool_steer_unconsumed。
+        write_rows(base)
+        _, pending_answer, _, _, pending_progress = interactive._answer(
+            home, session, -1, '读大文件', model, after_planner=1, steered_prompts=('chunk-1',),
+        )
+        self.assertIsNone(pending_answer)
+        self.assertFalse(pending_progress.steers_confirmed)
+
+        write_rows([
+            *base,
+            {'step_index': 3, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE', 'model': model,
+             'content': '漏消费直接回复'},
+        ])
+        with self.assertRaises(InputError) as ctx:
+            interactive._answer(home, session, -1, '读大文件', model, after_planner=1, steered_prompts=('chunk-1',))
+        self.assertEqual(str(ctx.exception), 'agy_tui_native_tool_mismatch')
+        self.assertEqual(ctx.exception.diagnostic_code, 'native_tool_steer_unconsumed')
+
+        # 3. 伪造/不匹配/非 DONE 状态的额外 USER_INPUT 仍严格抛 agy_tui_turn_ownership_changed。
+        for bad_row in (
+            {'step_index': 3, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+             'content': '<USER_REQUEST>\nwrong-body\n</USER_REQUEST>\n'},
+            {'step_index': 3, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'PENDING',
+             'content': '<USER_REQUEST>\nchunk-1\n</USER_REQUEST>\n'},
+            {'step_index': 3, 'type': 'USER_INPUT', 'source': 'SYSTEM', 'status': 'DONE',
+             'content': '<USER_REQUEST>\nchunk-1\n</USER_REQUEST>\n'},
+        ):
+            write_rows([*base, bad_row])
+            with self.assertRaises(InputError) as ctx:
+                interactive._answer(home, session, -1, '读大文件', model, after_planner=1, steered_prompts=('chunk-1',))
+            self.assertEqual(str(ctx.exception), 'agy_tui_turn_ownership_changed')
+
+        # 4. _wait() 在 steers_confirmed=False 期间禁止 _live_planner 提前流式输出；确认后立即恢复正文与 tool_start 投影（P1-2）。
+        write_rows(base)
+        ticks = [0]
+        projected_deltas = []
+        projected_tools = []
+        live_calls = []
+        next_call = {'id': 'c-next', 'name': 'Read', 'args': {'path': 'x.py'}}
+
+        class StubTerminal:
+            pending = bytearray()
+            prompt_submit_at = None
+            has_error_card = False
+
+            def advance(self, until, cancelled):
+                ticks[0] += 1
+                if ticks[0] == 2:
+                    # 第 2 拍仅落盘 steer USER_INPUT（尚无终态 PLANNER_RESPONSE），解除投影门禁。
+                    write_rows([
+                        *base,
+                        {'step_index': 3, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+                         'content': '<USER_REQUEST>\nchunk-1\n</USER_REQUEST>\n'},
+                    ])
+                elif ticks[0] == 3:
+                    # 第 3 拍落盘带工具调用的终态 PLANNER_RESPONSE，核对已投影的预览正文与首个工具。
+                    write_rows([
+                        *base,
+                        {'step_index': 3, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+                         'content': '<USER_REQUEST>\nchunk-1\n</USER_REQUEST>\n'},
+                        {'step_index': 4, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+                         'model': model, 'content': '预览正文',
+                         'tool_calls': [{'name': 'mcp_flowercaller_Read', 'args': {'path': 'x.py'}}]},
+                    ])
+                return False
+
+        stub_caller = SimpleNamespace(
+            live_call=lambda raw: next_call,
+            observe=lambda h, ans, diagnostic=None: [next_call],
+        )
+        actor = object.__new__(interactive.Conversation)
+        actor.home = home
+        actor.resume = session
+        actor.cursor = -1
+        actor.prompt = '读大文件'
+        actor.model = model
+        actor.after_planner = 1
+        actor.input_image_count = 0
+        actor.caller = stub_caller
+        actor.page_reader = None
+        actor.worker_id = 'w1'
+        actor.steered_prompts = ['chunk-1']
+        actor.last_delivery_steered = True
+        actor.terminal = StubTerminal()
+
+        def fake_live(h, s, after):
+            live_calls.append(after)
+            return (4, '预览正文', b'raw-call')
+
+        with patch.object(interactive, '_live_planner', side_effect=fake_live):
+            final = actor._wait(
+                time.monotonic() + 5, Event(), None,
+                lambda o, w, d: projected_deltas.append(d),
+                lambda o, w, c: projected_tools.append(c),
+            )
+        # 第 1 拍未确认 steer 时未调用 _live_planner；第 2 拍确认后以 last_steer_step=3 恢复投影正文与 tool_start。
+        self.assertEqual(live_calls, [3])
+        self.assertEqual(projected_deltas, ['预览正文'])
+        self.assertEqual(projected_tools, [next_call])
+        self.assertEqual(final['calls'], [next_call])
+        self.assertEqual(final['text'], '')
+
+    def test_deliver_two_phase_hold_last_fallback_and_irreversible_fail_closed(self):
+        """核对两阶段交付的写前降级、串行不可逆批次 fail-closed 与写后超时转 pre-delivery tool_mismatch。@return 无。"""
+        from agy_runtime import tui_caller_tools
+
+        class FakeProjection:
+            def __init__(self, busy_val=False, queued_val=0):
+                self._busy = busy_val
+                self._queued = queued_val
+
+            def busy(self):
+                return self._busy
+
+            def queued_count(self):
+                return self._queued
+
+        class FakeTerminal:
+            def __init__(self, proj, on_advance=None):
+                self.projection = proj
+                self.pending = bytearray()
+                self.prompt_submit_at = None
+                self.prompt_submit_cap = None
+                self.awaiting_paste_echo = False
+                self.before_prompt_write = None
+                self.has_error_card = False
+                self.redrew = 0
+                self.on_advance = on_advance
+
+            def redraw(self):
+                self.redrew += 1
+
+            def send(self, piece, *, before_write=None, diagnostic=None):
+                self.before_prompt_write = before_write
+                self.pending.extend(piece.encode('utf-8'))
+                self.prompt_submit_at = time.monotonic()
+
+            def advance(self, until, cancelled):
+                if cancelled.is_set():
+                    raise InputError('request_cancelled')
+                if until is not None and time.monotonic() >= until:
+                    raise InputError('request_deadline_exceeded')
+                if self.on_advance:
+                    self.on_advance(self)
+                return False
+
+        normalized_tools = interactive.tool_definitions({'tools': [{'functionDeclarations': [TOOL]}]})
+
+        def make_actor(calls, terminal, *, initial_bound=()):
+            caller = tui_caller_tools.CallerTools(self.root, normalized_tools)
+            self.addCleanup(caller.close)
+            bound = {}
+            for idx in initial_bound:
+                cf = caller.folder / f'call-{idx:03d}.json'
+                cf.write_text('{}', encoding='utf-8')
+                bound[idx] = cf
+            caller.batch = {'calls': calls, 'bound': bound, 'results': None}
+            caller.native_turn_expired = lambda *a, **kw: False
+            actor = object.__new__(interactive.Conversation)
+            actor.home = self.root
+            actor.resume = str(uuid4())
+            actor.after_planner = 1
+            actor.page_reader = None
+            actor.planned_calls = None
+            actor.caller = caller
+            actor.terminal = terminal
+            actor.steered_prompts = []
+            actor.last_delivery_steered = False
+            return actor, caller
+
+        big_text = 'B' * 15_000
+        calls_2 = [{'id': 'c1', 'name': 'Read', 'args': {}}, {'id': 'c2', 'name': 'Read', 'args': {}}]
+
+        # 1. 并行 2-call 批次：全批已绑齐且写前 ready_timeout，干净降级恢复原始回包。
+        def touch_sent(term):
+            for rf in caller_p.folder.glob('reply-*'):
+                (caller_p.folder / ('sent-' + rf.name[6:])).write_text('', encoding='utf-8')
+
+        proj_not_busy = FakeProjection(busy_val=False, queued_val=0)
+        term_p = FakeTerminal(proj_not_busy, on_advance=touch_sent)
+        actor_p, caller_p = make_actor(calls_2, term_p, initial_bound=(0, 1))
+        delivered_flag = []
+        diag = SimpleNamespace(facts={})
+        with patch.object(interactive, 'STEER_READY_SECONDS', 0.01), \
+                patch.object(interactive, 'STEER_READY_REDRAW_SECONDS', 0.005):
+            actor_p._deliver(
+                [{'id': 'c1', 'name': 'Read', 'response': {'content': big_text}},
+                 {'id': 'c2', 'name': 'Read', 'response': {'content': 'OK'}}],
+                time.monotonic() + 5, Event(), lambda: delivered_flag.append(True), diagnostic=diag,
+            )
+        self.assertEqual(delivered_flag, [True])
+        self.assertFalse(actor_p.last_delivery_steered)
+        self.assertEqual(diag.facts.get('tool_steer_fallback'), 'ready_timeout')
+        reply0 = json.loads((caller_p.folder / 'reply-000.json').read_bytes())
+        self.assertEqual(reply0['content'][0]['text'], big_text)
+
+        # 2. 串行 2-call 批次：Call 0 为超大回包（已先放行占位符以解锁 Call 1，不可逆），随后 steer 超时必须 fail-closed
+        #    并抛 pre-delivery agy_tui_native_tool_mismatch（native_tool_steer_timeout），绝不调用 on_delivered。
+        bound_step = [0]
+
+        def bind_second(self_caller):
+            if 1 not in self_caller.batch['bound'] and bound_step[0] >= 1:
+                cf = self_caller.folder / 'call-001.json'
+                cf.write_text('{}', encoding='utf-8')
+                self_caller.batch['bound'][1] = cf
+
+        def advance_serial(term):
+            if (caller_s.folder / 'reply-000.json').is_file():
+                bound_step[0] += 1
+
+        term_s = FakeTerminal(FakeProjection(busy_val=False, queued_val=0), on_advance=advance_serial)
+        actor_s, caller_s = make_actor(calls_2, term_s, initial_bound=(0,))
+        caller_s._bind = lambda: bind_second(caller_s)
+        on_delivered_s = Mock()
+        with patch.object(interactive, 'STEER_READY_SECONDS', 0.01), \
+                patch.object(interactive, 'STEER_READY_REDRAW_SECONDS', 0.005):
+            with self.assertRaises(InputError) as ctx:
+                actor_s._deliver(
+                    [{'id': 'c1', 'name': 'Read', 'response': {'content': big_text}},
+                     {'id': 'c2', 'name': 'Read', 'response': {'content': 'OK'}}],
+                    time.monotonic() + 5, Event(), on_delivered_s,
+                )
+        self.assertEqual(str(ctx.exception), 'agy_tui_native_tool_mismatch')
+        self.assertEqual(ctx.exception.diagnostic_code, 'native_tool_steer_timeout')
+        on_delivered_s.assert_not_called()
+        # 末笔 Call 1 被 hold_last=True 牢牢暂扣，绝未写入 reply-001.json。
+        self.assertFalse((caller_s.folder / 'reply-001.json').exists())
+
+        # 3. 写后（wrote_pty=True）屏幕 ack 超时：哪怕单工具也不得降级，必须 fail-closed 抛 native_tool_steer_timeout。
+        def write_then_stall(term):
+            if term.before_prompt_write is not None:
+                cb, term.before_prompt_write = term.before_prompt_write, None
+                cb()
+            term.pending.clear()
+            term.prompt_submit_at = None
+
+        term_ack = FakeTerminal(FakeProjection(busy_val=True, queued_val=0), on_advance=write_then_stall)
+        actor_ack, caller_ack = make_actor([calls_2[0]], term_ack, initial_bound=(0,))
+        on_delivered_ack = Mock()
+        with patch.object(interactive, 'STEER_ACK_SECONDS', 0.02), \
+                patch.object(interactive, 'STEER_REDRAW_AFTER_SECONDS', 0.01):
+            with self.assertRaises(InputError) as ctx:
+                actor_ack._deliver(
+                    [{'id': 'c1', 'name': 'Read', 'response': {'content': big_text}}],
+                    time.monotonic() + 5, Event(), on_delivered_ack,
+                )
+        self.assertEqual(str(ctx.exception), 'agy_tui_native_tool_mismatch')
+        self.assertEqual(ctx.exception.diagnostic_code, 'native_tool_steer_timeout')
+        self.assertGreaterEqual(term_ack.redrew, 1)
+        on_delivered_ack.assert_not_called()
+
+    def test_optional_hint_192kb_budget_guard_and_cwd_output_txt_rule(self):
+        """核对 client_cwd_hint 包含容器 output.txt 禁读规则，且通用预算守卫在近 192KB 时静默省略提示。@return 无。"""
+        from agy_runtime import tui_history
+
+        cwd_hint = interactive.client_cwd_hint('/workspace/demo')
+        self.assertIn('/native/agy-tui-sessions/', cwd_hint)
+        self.assertIn('output.txt', cwd_hint)
+
+        near_limit = 'x' * (tui_history.NATIVE_USER_BYTES - 120)
+        prompt, injected = tui_supervisor._try_append_optional_hint(near_limit, interactive.LAZY_TOOL_HINT, 0)
+        self.assertFalse(injected)
+        self.assertEqual(prompt, near_limit)
+
+        small, injected_small = tui_supervisor._try_append_optional_hint('你好', interactive.LAZY_TOOL_HINT, 0)
+        self.assertTrue(injected_small)
+        self.assertIn(interactive.LAZY_TOOL_HINT.strip(), small)
+
+    def test_deliver_consecutive_success_and_pty_io_failure_mapping(self):
+        """核对连续两批 steer 成功交付顺序/白名单累计，以及不可逆阶段进程退出与 PTY OSError 统一映射为 native_tool_steer_failed。@return 无。"""
+        from agy_runtime import tui_caller_tools
+
+        normalized_tools = interactive.tool_definitions({'tools': [{'functionDeclarations': [TOOL]}]})
+
+        class DrivenProjection:
+            def __init__(self, busy_val=True):
+                self._busy = busy_val
+                self._queued = 0
+
+            def busy(self):
+                return self._busy
+
+            def queued_count(self):
+                return self._queued
+
+        class DrivenTerminal:
+            def __init__(self, proj, on_advance=None, on_redraw=None):
+                self.projection = proj
+                self.pending = bytearray()
+                self.prompt_submit_at = None
+                self.prompt_submit_cap = None
+                self.awaiting_paste_echo = False
+                self.before_prompt_write = None
+                self.has_error_card = False
+                self.on_advance = on_advance
+                self.on_redraw = on_redraw
+                self.sent_pieces = []
+
+            def redraw(self):
+                if self.on_redraw:
+                    self.on_redraw()
+
+            def send(self, piece, *, before_write=None, diagnostic=None):
+                self.sent_pieces.append(piece)
+                self.before_prompt_write = before_write
+                self.pending.extend(piece.encode('utf-8'))
+                self.prompt_submit_at = time.monotonic()
+
+            def advance(self, until, cancelled):
+                if cancelled.is_set():
+                    raise InputError('request_cancelled')
+                if until is not None and time.monotonic() >= until:
+                    raise InputError('request_deadline_exceeded')
+                if self.on_advance:
+                    self.on_advance(self)
+                return False
+
+        # 1. 连续两批成功 steer（批次 1 为 220KB 双分片 + 小结果并行批次；批次 2 为 15KB 单工具），
+        #    核对全部 steer 排队确认前未放行任何 reply-*、全部 sent-* 到齐后唯一调用 on_delivered，以及累计白名单。
+        proj = DrivenProjection(busy_val=True)
+        caller = tui_caller_tools.CallerTools(self.root, normalized_tools)
+        self.addCleanup(caller.close)
+        reply_seen_before_ack = []
+
+        delivered_count = [0]
+        partial_sent_checked = []
+
+        def drive_success(term):
+            if term.before_prompt_write is not None:
+                cb, term.before_prompt_write = term.before_prompt_write, None
+                cb()
+                # 每片写入时，所有 reply-* 必须仍处于暂扣状态（未落盘）。
+                if list(caller.folder.glob('reply-*')):
+                    reply_seen_before_ack.append(True)
+                term.pending.clear()
+                term.prompt_submit_at = None
+                proj._queued += 1
+                return
+            # 每次推进仅确认一笔尚未到齐的 sent-*，验证双工具只到首笔 sent-* 时绝不提前触发 on_delivered。
+            pending_replies = sorted(rf for rf in caller.folder.glob('reply-*')
+                                     if not (caller.folder / ('sent-' + rf.name[6:])).exists())
+            if pending_replies:
+                if len(pending_replies) == 1 and len(list(caller.folder.glob('reply-*'))) == 2:
+                    partial_sent_checked.append(delivered_count[0])
+                rf = pending_replies[0]
+                (caller.folder / ('sent-' + rf.name[6:])).write_text('', encoding='utf-8')
+
+        term = DrivenTerminal(proj, on_advance=drive_success)
+        actor = object.__new__(interactive.Conversation)
+        actor.home = self.root
+        actor.resume = str(uuid4())
+        actor.after_planner = 1
+        actor.page_reader = None
+        actor.planned_calls = None
+        actor.caller = caller
+        actor.terminal = term
+        actor.steered_prompts = []
+        actor.last_delivery_steered = False
+        caller.native_turn_expired = lambda *a, **kw: False
+
+        # 批次 1：2-call（220KB 2-chunk + small）
+        c0, c1 = caller.folder / 'call-b1a.json', caller.folder / 'call-b1b.json'
+        c0.write_text('{}', encoding='utf-8')
+        c1.write_text('{}', encoding='utf-8')
+        caller.batch = {
+            'calls': [{'id': 'b1a', 'name': 'Read', 'args': {}}, {'id': 'b1b', 'name': 'Read', 'args': {}}],
+            'bound': {0: c0, 1: c1},
+            'results': None,
+        }
+        huge_220k = ('H\n' + ('x' * 99 + '\n') * 2200 + 'T')
+        diag1 = SimpleNamespace(facts={})
+        actor._deliver(
+            [{'id': 'b1a', 'name': 'Read', 'response': {'content': huge_220k}},
+             {'id': 'b1b', 'name': 'Read', 'response': {'content': 'SMALL'}}],
+            time.monotonic() + 5, Event(), lambda: delivered_count.__setitem__(0, delivered_count[0] + 1),
+            diagnostic=diag1,
+        )
+        self.assertEqual(reply_seen_before_ack, [])
+        self.assertEqual(partial_sent_checked, [0])
+        self.assertEqual(delivered_count[0], 1)
+        self.assertTrue(actor.last_delivery_steered)
+        self.assertEqual(diag1.facts, {'tool_output_steered': True, 'tool_steer_chunks': 2})
+        self.assertEqual(len(actor.steered_prompts), 2)
+        self.assertEqual(json.loads((caller.folder / 'reply-b1a.json').read_bytes())['content'][0]['text'],
+                         tui_caller_tools.OUTPUT_FOLLOWS)
+        self.assertEqual(json.loads((caller.folder / 'reply-b1b.json').read_bytes())['content'][0]['text'], 'SMALL')
+
+        # 批次 2：先模拟原厂消费完上一轮排队（queued 清零），再连续 steer 15KB 单工具。
+        proj._queued = 0
+        for old in list(caller.folder.glob('reply-*')) + list(caller.folder.glob('sent-*')):
+            old.unlink()
+        c2 = caller.folder / 'call-b2.json'
+        c2.write_text('{}', encoding='utf-8')
+        caller.batch = {'calls': [{'id': 'b2', 'name': 'Read', 'args': {}}], 'bound': {0: c2}, 'results': None}
+        diag2 = SimpleNamespace(facts={})
+        actor._deliver(
+            [{'id': 'b2', 'name': 'Read', 'response': {'content': 'Y' * 15_000}}],
+            time.monotonic() + 5, Event(), lambda: delivered_count.__setitem__(0, delivered_count[0] + 1),
+            diagnostic=diag2,
+        )
+        self.assertEqual(delivered_count[0], 2)
+        self.assertEqual(diag2.facts, {'tool_output_steered': True, 'tool_steer_chunks': 1})
+        self.assertEqual(len(actor.steered_prompts), 3)
+
+        # 2. P0-1 覆盖：阶段一串行等待退出、阶段二 redraw/paste OSError、阶段三末笔释放前退出，均统一抛 native_tool_steer_failed。
+        def make_fail_case(mode):
+            c_local = tui_caller_tools.CallerTools(self.root, normalized_tools)
+            self.addCleanup(c_local.close)
+            c_local.native_turn_expired = lambda *a, **kw: False
+            p_local = DrivenProjection(busy_val=(mode != 'redraw_oserror'))
+            cf0 = c_local.folder / 'call-0.json'
+            cf0.write_text('{}', encoding='utf-8')
+            calls_local = ([{'id': 'f0', 'name': 'Read', 'args': {}}, {'id': 'f1', 'name': 'Read', 'args': {}}]
+                           if mode == 'phase1_exit' else [{'id': 'f0', 'name': 'Read', 'args': {}}])
+            c_local.batch = {'calls': calls_local, 'bound': {0: cf0}, 'results': None}
+            c_local._bind = lambda: None
+            step_n = [0]
+
+            def on_adv(t):
+                step_n[0] += 1
+                if mode == 'phase1_exit':
+                    raise InputError('agy_tui_process_ended')
+                if mode == 'paste_oserror':
+                    if t.before_prompt_write is not None:
+                        cb, t.before_prompt_write = t.before_prompt_write, None
+                        cb()
+                    raise OSError(5, 'EIO')
+                if mode == 'phase3_exit':
+                    if t.before_prompt_write is not None:
+                        cb, t.before_prompt_write = t.before_prompt_write, None
+                        cb()
+                        t.pending.clear()
+                        t.prompt_submit_at = None
+                        p_local._queued += 1
+                        return
+                    # steer 已排队确认，进入阶段三尚未释放 reply-0.json 前进程退出。
+                    raise InputError('agy_tui_process_ended')
+
+            def on_red():
+                if mode == 'redraw_oserror':
+                    raise OSError(5, 'ioctl EIO')
+
+            t_local = DrivenTerminal(p_local, on_advance=on_adv, on_redraw=on_red)
+            a_local = object.__new__(interactive.Conversation)
+            a_local.home = self.root
+            a_local.resume = str(uuid4())
+            a_local.after_planner = 1
+            a_local.page_reader = None
+            a_local.planned_calls = None
+            a_local.caller = c_local
+            a_local.terminal = t_local
+            a_local.steered_prompts = []
+            a_local.last_delivery_steered = False
+            res = ([{'id': 'f0', 'name': 'Read', 'response': {'content': 'Z' * 15_000}},
+                    {'id': 'f1', 'name': 'Read', 'response': {'content': 'OK'}}]
+                   if mode == 'phase1_exit' else [{'id': 'f0', 'name': 'Read', 'response': {'content': 'Z' * 15_000}}])
+            on_del = Mock()
+            with patch.object(interactive, 'STEER_READY_SECONDS', 0.05), \
+                    patch.object(interactive, 'STEER_READY_REDRAW_SECONDS', 0.0):
+                with self.assertRaises(InputError) as ctx:
+                    a_local._deliver(res, time.monotonic() + 5, Event(), on_del)
+            self.assertEqual(str(ctx.exception), 'agy_tui_native_tool_mismatch', mode)
+            self.assertEqual(ctx.exception.diagnostic_code, 'native_tool_steer_failed', mode)
+            on_del.assert_not_called()
+
+        for fail_mode in ('phase1_exit', 'redraw_oserror', 'paste_oserror', 'phase3_exit'):
+            make_fail_case(fail_mode)

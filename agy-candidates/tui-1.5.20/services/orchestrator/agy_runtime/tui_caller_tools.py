@@ -22,6 +22,13 @@ CALLER_DB_TIMEOUT = .1
 INTERNAL_TOOL_DB_TIMEOUT = 1.5
 MCP_PREFIX = 'mcp_' + SERVER + '_'
 INTERNAL_TOOLS = frozenset(('manage_task', 'list_resources', 'read_resource'))
+# 原厂二进制内置 Mendel 默认 tool-output-max-bytes = 10240，且 1.5.20 会先拼约 68B 的时间戳前缀再判定截断。
+MCP_OUTPUT_MAX_BYTES = 10_240
+MCP_OUTPUT_OVERHEAD_BYTES = 128
+MCP_OUTPUT_BUDGET = MCP_OUTPUT_MAX_BYTES - MCP_OUTPUT_OVERHEAD_BYTES
+# 写前降级走普通 MCP 触发 10KB 中段截断时，原厂保留头部约 4.8KB；安全头部预算留出时间戳与边界余量。
+MCP_HEAD_SAFE_BYTES = 3_584
+OUTPUT_FOLLOWS = '[The output this tool returned is in the next message.]'
 EAGER_TOKEN_BUDGET = 17500
 EAGER_OVERHEAD_BYTES = 300
 LAZY_OVERHEAD_BYTES = 60
@@ -35,6 +42,109 @@ CORE_EAGER_TOOLS = (
     'EnterPlanMode', 'ExitPlanMode', 'EnterWorktree', 'ExitWorktree',
     'Monitor',
 )
+
+
+@dataclass(frozen=True)
+class SteerPlan:
+    """描述本批超 10KB 工具回包的 MCP 占位替身与待插队正文计划。"""
+
+    mcp_results: list[dict]
+    steer_text: str
+    replaced_texts: tuple[str, ...]
+    steered_indices: frozenset[int]
+
+
+def format_response_text(response):
+    """按 MCP 回包文本规则序列化单笔工具响应。@param response 工具响应字典。@return (序列化纯文本, 是否错误)。"""
+    is_error = response.get('is_error') is True or 'error' in response
+    text = (response['content'] if set(response) <= {'content', 'is_error'} and isinstance(response.get('content'), str)
+            else json.dumps(response, ensure_ascii=False, separators=(',', ':')))
+    return text, is_error
+
+
+def mcp_reply_blocks(result):
+    """按抗截断顺序组装单笔 MCP 文本块（紧凑提示 → 用户插话 → 长规则 → 工具正文）。
+    @param result 单笔工具回填字典。@return (文本块列表, 是否无前插块, 是否错误)。
+    """
+    text, is_error = format_response_text(result['response'])
+    prefix = []
+    if result.get('system_reminder'):
+        # 远程压缩或目录变更发生在工具循环中途时，将紧凑纠偏指引置于最前，确保降级截断也不被吞掉。
+        prefix.append(result['system_reminder'])
+    if result.get('user_followup'):
+        # 注明来源的用户中途插话紧随紧凑提示之后、排在可能长达数十 KB 的长规则之前。
+        prefix.append('[工具结果之后的用户消息]\n' + result['user_followup'])
+    if result.get('tool_reminder'):
+        # 长规则块排在紧凑提示与用户插话之后，避免降级截断时挤占头部保留窗。
+        prefix.append(result['tool_reminder'])
+    return [*prefix, text], not prefix, is_error
+
+
+def mcp_reply_bytes(result):
+    """计算单笔 MCP 回包按原厂换行拼接后的精确 UTF-8 字节数。@param result 单笔工具回填字典。@return 字节数。"""
+    blocks, _, _ = mcp_reply_blocks(result)
+    return len('\n'.join(blocks).encode('utf-8'))
+
+
+def reminder_fits_mcp_without_truncation(result):
+    """判定普通 MCP 回包内的 tool_reminder 是否不会被原厂 10KB 中段截断吞掉。
+    @param result 含 tool_reminder 的工具回填字典。@return True 表示完整落入安全窗口。
+    """
+    blocks, _, _ = mcp_reply_blocks(result)
+    if len('\n'.join(blocks).encode('utf-8')) <= MCP_OUTPUT_BUDGET:
+        return True
+    # 触发 10KB 截断时，仅当 tool_reminder 结束偏移仍处于头部安全窗内才视为完整保留。
+    return len('\n'.join(blocks[:-1]).encode('utf-8')) <= MCP_HEAD_SAFE_BYTES
+
+
+def plan_steer(results):
+    """对整批工具回填做超 10KB 检测并拆分出 MCP 占位回包与 TUI steer 正文。
+    @param results 有序工具回填列表。@return 全部在安全预算内返回 None，否则返回 SteerPlan。
+    """
+    if not results or all(mcp_reply_bytes(item) <= MCP_OUTPUT_BUDGET for item in results):
+        return None
+    mcp_results = []
+    reminders = []
+    outputs = []
+    followups = []
+    replaced_texts = []
+    steered_indices = set()
+    for index, item in enumerate(results):
+        if mcp_reply_bytes(item) <= MCP_OUTPUT_BUDGET:
+            mcp_results.append(item)
+            continue
+        steered_indices.add(index)
+        text, is_error = format_response_text(item['response'])
+        oversized_response = len(text.encode('utf-8')) > MCP_OUTPUT_BUDGET
+        if oversized_response:
+            placeholder = {'content': OUTPUT_FOLLOWS}
+            if is_error:
+                placeholder['is_error'] = True
+            mcp_results.append({
+                'id': item['id'],
+                'name': item['name'],
+                'response': placeholder,
+                '_steered_placeholder': True,
+            })
+            replaced_texts.append(text)
+            outputs.append(f"[From the result of {item['name']} (tool call {item['id']}):]\n{text}")
+        else:
+            # 工具本身输出在预算内，仅因附带长规则或插话超限时，保留真实工具响应直走 MCP。
+            mcp_results.append({k: v for k, v in item.items()
+                                if k not in ('system_reminder', 'tool_reminder', 'user_followup')})
+        if item.get('system_reminder'):
+            reminders.append(item['system_reminder'])
+        if item.get('tool_reminder'):
+            reminders.append(item['tool_reminder'])
+        if item.get('user_followup'):
+            followups.append('[工具结果之后的用户消息]\n' + item['user_followup'])
+    sections = [*reminders, *outputs, *followups]
+    return SteerPlan(
+        mcp_results=mcp_results,
+        steer_text='\n\n'.join(sections),
+        replaced_texts=tuple(replaced_texts),
+        steered_indices=frozenset(steered_indices),
+    )
 
 
 def tool_definitions(body):
@@ -653,44 +763,68 @@ class CallerTools:
                 batch['bound'][index] = path
                 batch.setdefault('step_indices', {})[index] = step
 
-    def accept(self, results):
-        """一次性接收原调用有序结果。@param results 原模型 ID/名称/结果列表。@return 无。"""
-        batch = self.batch
-        if (not batch or batch['results'] is not None or not isinstance(results, list)
-                or len(results) != len(batch['calls'])):
+    @staticmethod
+    def _validate_results(batch, results):
+        if not isinstance(results, list) or len(results) != len(batch['calls']):
             raise InputError('gemini_pending_results_mismatch')
         for result, call in zip(results, batch['calls']):
             if (not isinstance(result, dict) or result.get('id') != call['id'] or result.get('name') != call['name']
                     or not isinstance(result.get('response'), dict)):
                 raise InputError('gemini_pending_results_mismatch')
+
+    def accept(self, results):
+        """一次性接收原调用有序结果。@param results 原模型 ID/名称/结果列表。@return 无。"""
+        batch = self.batch
+        if not batch or batch['results'] is not None:
+            raise InputError('gemini_pending_results_mismatch')
+        self._validate_results(batch, results)
         batch['results'] = results
 
-    def deliver(self):
-        """按匹配的 stdio 请求逐笔交付已签收结果。@return 本批是否已完全交付。"""
+    def reset_results(self, results):
+        """写前 steer 降级时恢复本批原始结果列表。@param results 原始有序结果列表。@return 无。"""
+        batch = self.batch
+        if not batch:
+            raise InputError('gemini_pending_results_mismatch')
+        self._validate_results(batch, results)
+        batch['results'] = results
+
+    def all_bound(self):
+        """检查当前批次是否已绑定全部原生调用。@return 全部已绑定时为真。"""
+        batch = self.batch
+        return isinstance(batch, dict) and bool(batch.get('calls')) and len(batch['bound']) == len(batch['calls'])
+
+    def has_handled_any(self, indices):
+        """检查给定索引集合中是否已有调用发布过 MCP 回包。@param indices 调用下标集合。@return 任一已发布时为真。"""
+        batch = self.batch
+        if not isinstance(batch, dict) or not indices:
+            return False
+        bound = batch.get('bound', {})
+        return any(index in bound and bound[index] in self.handled for index in indices)
+
+    def deliver(self, *, hold_last=False):
+        """按匹配的 stdio 请求逐笔交付已签收结果。
+        @param hold_last 为真时在全批绑齐后暂扣尚未发布的末笔回包，供写前 steer 保持原厂阻塞在 MCP 等待态。
+        @return 本批是否已完全交付。
+        """
         batch = self.batch
         if len(batch['bound']) < len(batch['calls']):
             self._bind()
+        # 单次 _bind() 后基于同一份 bound 快照决定发布：全批已绑齐且要求暂扣时立刻停止，
+        # 避免并行批次或末笔串行调用在 steer 之前被提前写盘放行原厂。
+        if hold_last and len(batch['bound']) == len(batch['calls']):
+            return False
         for index, path in batch['bound'].items():
             if path in self.handled:
                 continue
             result = batch['results'][index]
-            response = result['response']
-            is_error = response.get('is_error') is True or 'error' in response
-            text = (response['content'] if set(response) <= {'content', 'is_error'} and isinstance(response.get('content'), str)
-                    else json.dumps(response, ensure_ascii=False, separators=(',', ':')))
-            reply = {'content': [{'type': 'text', 'text': text}], 'structuredContent': response, 'isError': is_error}
-            prefix = []
-            if 'system_reminder' in result:
-                # 远程压缩发生在工具循环中途时，把补注的系统提醒前置，避免被过长工具输出裁剪。
-                prefix.append({'type': 'text', 'text': result['system_reminder']})
-            if 'user_followup' in result:
-                # 原厂会裁剪过长的 MCP 回包。把注明来源的追加文字放在正文前部，并只交付一份原工具数据。
-                prefix.append({'type': 'text', 'text': '[工具结果之后的用户消息]\n' + result['user_followup']})
-            if prefix:
-                reply['content'][:0] = prefix
-                del reply['structuredContent']
+            blocks, pure, is_error = mcp_reply_blocks(result)
+            reply = {'content': [{'type': 'text', 'text': block} for block in blocks], 'isError': is_error}
+            if pure and not result.get('_steered_placeholder'):
+                reply['structuredContent'] = result['response']
             publish(self.folder / ('reply-' + path.name[5:]), reply)
             self.handled.add(path)
+        if hold_last:
+            return False
         # 信箱写入只代表入队。全部原 JSON-RPC 响应已经从 stdio 刷出时才通知宿主完成回填。
         if (len(batch['bound']) == len(batch['calls'])
                 and all((self.folder / ('sent-' + path.name[5:])).is_file() for path in batch['bound'].values())):

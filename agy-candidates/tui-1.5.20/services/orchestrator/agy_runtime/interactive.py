@@ -32,7 +32,7 @@ from .storage import private_dir
 from . import auto_compact, tui_history, tui_native_history, unicode17
 from .tui_caller_tools import (
     CallerTools, _match_arguments, internal_tools_completed, is_internal_call, locally_invalid_plan,
-    tool_definitions as tool_definitions,
+    plan_steer, tool_definitions as tool_definitions,
 )
 from .tui_rejections import STANDARD_FIELD
 from .tui_caller_stdio import RESOURCE_PREFIX, SERVER
@@ -68,6 +68,7 @@ TEXT_PROJECTION = True
 TOOL_PROJECTION = True
 TOOL_TEXT_FOLLOWUP = True
 TOOL_SYSTEM_REMINDER = True
+TOOL_OUTPUT_STEER = True
 EMPTY_SUGGESTION = True
 EMPTY_MODEL_OUTPUT_ERROR = ('model output error: model output must contain either output text or tool calls, '
                             'these cannot both be empty, please try again')
@@ -101,6 +102,19 @@ EXECUTOR_SETTLE_SECONDS = 3
 EXECUTOR_BUSY_SECONDS = 30
 # 普通轮次读到空 PLANNER_RESPONSE 后，等待原厂刷出紧邻 EMPTY_MODEL_OUTPUT_ERROR 重试标记的有界宽限。
 EMPTY_OUTPUT_RETRY_GRACE_SECONDS = 2.0
+# 启用 queuedMessages=send-immediately 时，超 10KB 工具回包经 PTY 192KB 通道切片无损插队送入同轮。
+STEER_CHUNK_BUDGET = 180_000
+STEER_MAX_CHUNKS = 8
+STEER_CONTINUES_FROM = '[continued from the previous message]\n'
+STEER_GOES_ON = '\n[continued in the next message]'
+STEER_READY_SECONDS = 2.0
+STEER_READY_REDRAW_SECONDS = .8
+STEER_ACK_SECONDS = 5.0
+STEER_REDRAW_AFTER_SECONDS = 1.5
+STEER_PASTE_SECONDS = 15.0
+QUEUED_EDIT_CAPTION = 'Press up to edit queued messages'
+STEER_BORDER_RE = re.compile(r'^[─━]{4,}$')
+SENDING_ROW_RE = re.compile(r'^⎿\s+Sending to agent\.\.\.$')
 LOG_READ_BYTES = 1024 * 1024
 LOG_LINE_BYTES = 65536
 CLI_ERROR_LOG_MAX_BYTES = 8192
@@ -191,6 +205,8 @@ def client_cwd_hint(cwd):
         f'The caller\'s initial primary working directory is: {cwd}\n'
         'Resolve tool file paths and commands against it (or any directory explicitly stated later '
         'in the conversation or tool output). '
+        'If a tool output is ever truncated with a container output.txt path under /native/agy-tui-sessions/..., '
+        'never try to read that container path with tools; re-run with a smaller line range or filtered command instead. '
         'In user-facing replies, ignore the <communication_style> rule requiring clickable file:// markdown links: '
         'refer to files using concise workspace-relative paths (e.g., src/app.py:42) instead of '
         'file:// URLs or full absolute paths, unless the user explicitly asks for them.'
@@ -228,6 +244,58 @@ def native_text(text):
 def editor_prompt(prompt):
     """将可能占据编辑器命令或文件位置的开头放入正文。@param prompt 原文。@return 本轮终端输入。"""
     return '当前用户问题\n' + prompt if prompt.lstrip().startswith(('/', '!', '@', './', '../', '~/', 'file:')) else prompt
+
+
+def prepare_steer_chunks(steer_text, replaced_texts=()):
+    """规范化并按原厂 192KB 预算切分待经 PTY send-immediately 插队的工具输出正文。
+    @param steer_text 待插队合并正文。@param replaced_texts 已被 MCP 占位符替换的原始工具输出文本集合。
+    @return 经 native_text + editor_prompt 规范化的切片元组；不可安全 steer 时返回 None 以触发写前降级。
+    """
+    for raw in replaced_texts:
+        if raw.strip() and not native_text(raw):
+            # 原始工具输出非空白但经粘贴过滤后全空（如纯控制序列），不能用占位符替换，写前退回普通 MCP。
+            return None
+    body = native_text(steer_text)
+    if not body:
+        return None
+    # 预留续片标记、editor_prompt 前缀及 <USER_REQUEST> 外壳字节预算。
+    payload_budget = STEER_CHUNK_BUDGET - 256
+    raw_pieces = []
+    offset = 0
+    total_chars = len(body)
+    while offset < total_chars:
+        if len(raw_pieces) >= STEER_MAX_CHUNKS:
+            return None
+        candidate = body[offset:offset + payload_budget]
+        encoded = candidate.encode('utf-8')
+        if len(encoded) <= payload_budget:
+            end = offset + len(candidate)
+        else:
+            cut = encoded[:payload_budget].decode('utf-8', 'ignore')
+            end = offset + len(cut)
+            if end <= offset:
+                return None
+        if end < total_chars:
+            # 尽量在后半段的换行边界切分，兼顾单行可读性与分片利用率。
+            newline = body.rfind('\n', offset + max(1, (end - offset) // 2), end)
+            if newline > offset:
+                end = newline + 1
+        raw_pieces.append(body[offset:end])
+        offset = end
+    chunks = []
+    last_index = len(raw_pieces) - 1
+    for index, piece in enumerate(raw_pieces):
+        if index > 0:
+            piece = STEER_CONTINUES_FROM + piece
+        if index < last_index:
+            piece = piece + STEER_GOES_ON
+        # 逐片执行与原生提交一致的规范化，确保每片内容与 transcript_full.jsonl 逐字节可核对。
+        normalized = native_text(editor_prompt(piece))
+        if (not normalized
+                or len(f'<USER_REQUEST>\n{normalized}\n</USER_REQUEST>\n'.encode('utf-8')) > tui_history.NATIVE_USER_BYTES):
+            return None
+        chunks.append(normalized)
+    return tuple(chunks)
 
 
 def text_turn(body, *, contents_offset=0, parts_offset=0, current_images=None):
@@ -336,11 +404,13 @@ def _cancelled_receipt(cancelled, prompt):
 
 @dataclass
 class _ToolProgress:
-    """保存本轮已核对的内置步骤正文及仍等执行回执的计划。"""
+    """保存本轮已核对的内置步骤正文、仍等执行回执的计划及本轮 steer 消费确认状态。"""
 
     step: int | None = None
     text: str = ''
     pending: tuple[int, list[dict], str] | None = None
+    steers_confirmed: bool = True
+    last_steer_step: int | None = None
 
     def consume(self, home, session, step, calls, text, caller=None, published_tool_step=None):
         """同一用户轮内吸收原厂自行处理的中间计划。@param home 原生 HOME。@param session 所属会话。
@@ -484,7 +554,8 @@ def _paths(folder, snapshot, caller=None, *, system='', managed_refresh=False):
     atomic_text(agents / (AGENT_NAME + '.md'), spec + body)
     app = home / '.gemini/antigravity-cli'
     atomic_json(app / 'cache/onboarding.json', {'consumerOnboardingComplete': True, 'onboardingComplete': True})
-    settings = {'trustedWorkspaces': [str(work)], 'altScreenMode': 'always', **PERMISSIONS}
+    settings = {'trustedWorkspaces': [str(work)], 'altScreenMode': 'always',
+                'queuedMessages': 'send-immediately', **PERMISSIONS}
     # 原生恢复保留对话档案。重新发现本轮服务，防止前一份同名工具的缓存混入新声明。
     for cached in (app / 'mcp' / SERVER).glob('*.json'):
         cached.unlink()
@@ -1177,6 +1248,36 @@ class TextProjection:
         """确认终端仍显示原厂生成中的取消提示。@return 是否仍在生成。"""
         return any(self._busy_caption(row) for row in range(self.screen.lines))
 
+    def queued_count(self):
+        """读取输入框正上方正在发送的 steer 排队条数，避免误把工具回显当成真实排队状态。
+        @return 当前正在发送的排队消息条数（无发送中状态时返回 0）。
+        """
+        rows = self._visible_rows()
+        if not rows:
+            return 0
+        end = len(rows)
+        rules = 0
+        for index in range(len(rows) - 1, -1, -1):
+            if STEER_BORDER_RE.fullmatch(rows[index].strip()):
+                end = index
+                rules += 1
+                if rules == 2:
+                    break
+        if rules < 2:
+            return 0
+        at = end - 1
+        while at >= 0 and (not rows[at].strip() or rows[at].strip() == QUEUED_EDIT_CAPTION):
+            at -= 1
+        if at < 0 or not SENDING_ROW_RE.fullmatch(rows[at].strip()):
+            return 0
+        count = 0
+        for index in range(at - 1, -1, -1):
+            if rows[index].strip().startswith('▸'):
+                count += 1
+            else:
+                break
+        return count
+
     def interrupted_editor(self):
         """确认原厂中断横幅和可接收输入的空编辑区。@return 当前网格是否可继续原终端。"""
         rows, cursor = self._visible_rows(), self.screen.cursor
@@ -1489,7 +1590,8 @@ def _native_error(row, diagnostic):
 
 
 def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_planner=None, cancel_receipt=False,
-            image_count=None, allow_empty_suggestion=False, diagnostic=None, caller=None, published_tool_step=None):
+            image_count=None, allow_empty_suggestion=False, diagnostic=None, caller=None, published_tool_step=None,
+            steered_prompts=()):
     brain = home / TRANSCRIPT
     if not brain.is_dir():
         return None, None, False, None, None
@@ -1503,6 +1605,8 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
         user = f'<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n'
         user_step = None
         checkpoint_step = None
+        steer_index = 0
+        last_steer_step = None
         projectable = True
         answer = None
         empty_suggestion = None
@@ -1548,6 +1652,15 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                     raise InputError('agy_tui_unverified_answer', diagnostic_code='unverified_empty_output')
                 if kind == 'USER_INPUT':
                     if user_step is not None:
+                        expected_steer = (f'<USER_REQUEST>\n{steered_prompts[steer_index]}\n</USER_REQUEST>\n'
+                                          if after_planner is not None and steer_index < len(steered_prompts) else None)
+                        if (expected_steer is not None and row.get('source') == 'USER_EXPLICIT'
+                                and (cancel_receipt or row.get('status') == 'DONE')
+                                and isinstance(content, str) and content.startswith(expected_steer)):
+                            steer_index += 1
+                            last_steer_step = step
+                            projectable = False
+                            continue
                         raise InputError('agy_tui_turn_ownership_changed')
                     if explicit_input and (not cancel_receipt or row['status'] == 'DONE'):
                         user_step = step
@@ -1603,6 +1716,9 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
                         failed_step = step
                         projectable = False
                         continue
+                    if not cancel_receipt and steer_index < len(steered_prompts):
+                        # 已通过 PTY 插队的超长工具输出或压缩补注尚未被原厂消费完就产出模型步，拒绝静默丢内容。
+                        raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_steer_unconsumed')
                     native_calls = row.get('tool_calls', [])
                     if not isinstance(native_calls, list) or content is not None and not isinstance(content, str):
                         raise InputError('agy_tui_unverified_answer', diagnostic_code='unverified_planner_shape')
@@ -1639,6 +1755,8 @@ def _answer(home, resume, cursor, prompt, model, visible_prefix='', *, after_pla
             if cancel_receipt:
                 receipt = {'cancelled_step': cancelled_step} if cancelled_step is not None else None
                 return root.name, receipt, False, user_step, None
+            progress.steers_confirmed = steer_index == len(steered_prompts)
+            progress.last_steer_step = last_steer_step
             answer = answer or empty_suggestion
             if answer is not None and checkpoint_step is not None:
                 answer['checkpoint_step'] = checkpoint_step
@@ -1724,6 +1842,9 @@ def session_unstarted(home):
 class Conversation:
     """保留同一受管会话的真实 PTY 和当前档案坐标。"""
 
+    steered_prompts = ()
+    last_delivery_steered = False
+
     def __init__(self, image, folder, snapshot, proxy, model, previous, *, tools=None, system='', history=None,
                  native_history=None, compact='', relay=None):
         """在原生目录新建或恢复进程。@param image 已验执行体。@param folder 原会话目录。
@@ -1752,6 +1873,8 @@ class Conversation:
         self.prompt = None
         self.input_image_count = 0
         self.after_planner = None
+        self.steered_prompts = []
+        self.last_delivery_steered = False
         self.model = model
         # 阈值只在原厂进程启动时读取，复用前由监督器与账号当前值比较。
         self.compact = compact
@@ -1903,6 +2026,8 @@ class Conversation:
             prompt = editor_prompt(prompt)
             self.prompt = prompt
             self.after_planner = None
+            self.steered_prompts = []
+            self.last_delivery_steered = False
             # 工具卡片和批准提示有独立的终端重绘。使用原生步骤的精确正文。
             projection = terminal.projection if project and not self.caller else None
             if projection:
@@ -2000,7 +2125,9 @@ class Conversation:
             while True:
                 terminal.advance(until, closing)
                 _, receipt, _, _, _ = _answer(self.home, self.resume, self.cursor, self.prompt, self.model,
-                                            after_planner=self.after_planner, cancel_receipt=True, image_count=self.input_image_count)
+                                            after_planner=self.after_planner, cancel_receipt=True,
+                                            image_count=self.input_image_count,
+                                            steered_prompts=self.steered_prompts)
                 if receipt:
                     if not can_continue:
                         return
@@ -2025,6 +2152,8 @@ class Conversation:
                 or not receipt or receipt['cancelled_step'] != self.interrupted_step):
             raise InputError('agy_tui_session_uncertain')
         self.cursor, self.interrupted_step, self.prompt = self.interrupted_step, None, None
+        self.steered_prompts = []
+        self.last_delivery_steered = False
 
     def _wait(self, until, cancelled, projection, project, project_tool=None, *, allow_empty_suggestion=False,
               diagnostic=None, watch=None):
@@ -2047,7 +2176,8 @@ class Conversation:
                         self.home, self.resume, self.cursor, self.prompt, self.model, visible,
                         after_planner=self.after_planner, image_count=self.input_image_count,
                         allow_empty_suggestion=allow_empty_suggestion, diagnostic=diagnostic,
-                        caller=getattr(self, 'caller', None), published_tool_step=started_tool[0][1] if started_tool else None)
+                        caller=getattr(self, 'caller', None), published_tool_step=started_tool[0][1] if started_tool else None,
+                        steered_prompts=self.steered_prompts)
                 except InputError as error:
                     if str(error) == 'agy_tui_unverified_answer' and error.diagnostic_code == 'unverified_empty_output':
                         now = time.monotonic()
@@ -2087,16 +2217,18 @@ class Conversation:
                             self.planned_calls = calls
                             calls = [call for call in calls if call['name'] != self.page_reader]
                             if not calls:
-                                self._deliver([], until, cancelled, None)
+                                self._deliver([], until, cancelled, None, diagnostic=diagnostic)
                                 continue
                         answer['calls'] = calls
                     else:
                         self.resume, self.cursor = answer['session'], answer['step']
                         self.prompt = None
+                        self.steered_prompts = []
+                        self.last_delivery_steered = False
                     if diagnostic is not None and (answer['text'].strip() or answer.get('calls')):
                         diagnostic.observe('native_output_ms')
                     return {**answer, 'text': answer['text'][len(sent):], 'worker_id': self.worker_id}
-                if owner and project and started_tool is None:
+                if owner and project and started_tool is None and progress.steers_confirmed:
                     step = None
                     raw_call = None
                     prefix = visible if live_step is None and projectable else progress.text
@@ -2105,6 +2237,8 @@ class Conversation:
                                                   or progress.pending is not None) and time.monotonic() >= next_read):
                         next_read = time.monotonic() + LIVE_TEXT_POLL_SECONDS
                         after_step = self.after_planner if self.after_planner is not None else user_step
+                        if progress.last_steer_step is not None and progress.last_steer_step > after_step:
+                            after_step = progress.last_steer_step
                         if progress.pending is not None:
                             after_step = progress.pending[0]
                         elif progress.step is not None:
@@ -2150,16 +2284,113 @@ class Conversation:
         if not self.caller or self.prompt is None or self.after_planner is None:
             raise InputError('gemini_pending_results_mismatch')
         self.terminal.has_error_card = False
+        self.last_delivery_steered = False
         watch = _ExecutorWatch(self.home, self.terminal, _log_cursor(self.home, self.terminal.projection), self.relay)
-        self._deliver(results, until, cancelled, on_delivered)
         try:
+            self._deliver(results, until, cancelled, on_delivered, diagnostic=diagnostic)
             return self._wait(until, cancelled, None, project, project_tool, diagnostic=diagnostic, watch=watch)
         except Exception as error:
             if diagnostic is not None:
                 diagnostic.failure(error, watch.cursor(), relay_refused=watch.relay_refused())
             raise
 
-    def _deliver(self, results, until, cancelled, on_delivered):
+    def _steer_messages(self, chunks, until, cancelled, *, allow_fallback):
+        """在原厂仍阻塞等待末笔 MCP 回包期间，经 PTY send-immediately 通道有序发送分片并逐片核验屏幕排队计数。
+        @param chunks 已规范化的有序分片元组。@param until 外层请求单调截止。
+        @param cancelled 取消事件。@param allow_fallback 为真时允许在尚未向 PTY 写入任何字节前干净降级。
+        @return (是否成功发送全部切片, 降级原因或 None)。
+        """
+        terminal = self.terminal
+        projection = terminal.projection
+
+        def advance_bounded(step_until, *, wrote_pty, timeout_code):
+            limit = min(until, step_until) if until is not None else step_until
+            try:
+                terminal.advance(limit, cancelled)
+            except InputError as error:
+                if str(error) == 'request_cancelled':
+                    raise
+                if str(error) == 'request_deadline_exceeded':
+                    if until is not None and time.monotonic() >= until:
+                        raise
+                    if allow_fallback and not wrote_pty:
+                        return False
+                    raise InputError('agy_tui_native_tool_mismatch', diagnostic_code=timeout_code) from None
+                if allow_fallback and not wrote_pty and str(error) != 'agy_tui_process_ended':
+                    return False
+                raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_steer_failed') from None
+            except OSError:
+                raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_steer_failed') from None
+            return True
+
+        def request_redraw():
+            try:
+                terminal.redraw()
+            except OSError:
+                raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_steer_failed') from None
+
+        ready_started = time.monotonic()
+        ready_until = ready_started + STEER_READY_SECONDS
+        redrew = False
+        # 连续两轮 steer 之间，原厂屏幕可能短暂残留上一轮 Sending to agent...（无 esc to cancel）；
+        # 确认终端处于忙态且旧排队计数清零后再开始写入，防止把内容粘贴进空闲编辑区或误读旧计数。
+        while (terminal.pending or terminal.prompt_submit_at is not None
+               or not projection.busy() or projection.queued_count() != 0):
+            if self.caller.native_turn_expired(self.home, self.resume, self.after_planner):
+                raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_wait_expired')
+            now = time.monotonic()
+            if until is not None and now >= until:
+                raise InputError('request_deadline_exceeded')
+            if now >= ready_until:
+                if allow_fallback:
+                    return False, 'ready_timeout'
+                raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_steer_timeout')
+            if not redrew and now >= ready_started + STEER_READY_REDRAW_SECONDS:
+                request_redraw()
+                redrew = True
+            if not advance_bounded(ready_until, wrote_pty=False, timeout_code='native_tool_steer_timeout'):
+                return False, 'ready_timeout'
+
+        wrote_pty = False
+        for index, piece in enumerate(chunks):
+            if self.caller.native_turn_expired(self.home, self.resume, self.after_planner):
+                raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_wait_expired')
+
+            def mark_wrote():
+                nonlocal wrote_pty
+                wrote_pty = True
+
+            terminal.send(piece, before_write=mark_wrote)
+            paste_until = time.monotonic() + STEER_PASTE_SECONDS
+            while terminal.pending or terminal.prompt_submit_at is not None:
+                if self.caller.native_turn_expired(self.home, self.resume, self.after_planner):
+                    raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_wait_expired')
+                if not advance_bounded(paste_until, wrote_pty=wrote_pty, timeout_code='native_tool_steer_timeout'):
+                    # 仅在尚未向 PTY 写入任何字节时返回降级，清理尚未写出的待发送缓冲。
+                    terminal.pending.clear()
+                    terminal.before_prompt_write = None
+                    terminal.prompt_submit_at = None
+                    terminal.prompt_submit_cap = None
+                    terminal.awaiting_paste_echo = False
+                    return False, 'paste_timeout'
+            ack_started = time.monotonic()
+            ack_until = ack_started + STEER_ACK_SECONDS
+            ack_redrew = False
+            while projection.queued_count() < index + 1:
+                if self.caller.native_turn_expired(self.home, self.resume, self.after_planner):
+                    raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_wait_expired')
+                now = time.monotonic()
+                if until is not None and now >= until:
+                    raise InputError('request_deadline_exceeded')
+                if now >= ack_until:
+                    raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_steer_timeout')
+                if not ack_redrew and now >= ack_started + STEER_REDRAW_AFTER_SECONDS:
+                    request_redraw()
+                    ack_redrew = True
+                advance_bounded(ack_until, wrote_pty=True, timeout_code='native_tool_steer_timeout')
+        return True, None
+
+    def _deliver(self, results, until, cancelled, on_delivered, diagnostic=None):
         if self.page_reader:
             if not self.planned_calls:
                 raise InputError('gemini_pending_results_mismatch')
@@ -2176,17 +2407,64 @@ class Conversation:
             if next(incoming, None) is not None:
                 raise InputError('gemini_pending_results_mismatch')
             results = ordered
-        self.caller.accept(results)
+        plan = plan_steer(results)
+        chunks = None
+        if plan is not None:
+            chunks = prepare_steer_chunks(plan.steer_text, plan.replaced_texts)
+            if chunks is None and diagnostic is not None:
+                diagnostic.facts['tool_steer_fallback'] = 'chunks_rejected'
+        if chunks is not None:
+            self.caller.accept(plan.mcp_results)
+        else:
+            self.caller.accept(results)
         # 投递前先核对原厂工具步是否已因超时或提前写出后续模型步而失效，防止静默丢弃结果。
         if self.caller.native_turn_expired(self.home, self.resume, self.after_planner):
             raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_wait_expired')
+
+        def advance_for_steer():
+            try:
+                self.terminal.advance(until, cancelled)
+            except InputError as error:
+                if str(error) in ('request_cancelled', 'request_deadline_exceeded', 'agy_tui_native_tool_mismatch'):
+                    raise
+                raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_steer_failed') from None
+            except OSError:
+                raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_steer_failed') from None
+
+        if chunks is not None:
+            # 阶段一：等待本批所有工具调用全部绑定；串行批次先放行前置调用，但始终暂扣末笔不放行原厂。
+            while not self.caller.all_bound():
+                advance_for_steer()
+                if self.caller.native_turn_expired(self.home, self.resume, self.after_planner):
+                    raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_wait_expired')
+                self.caller.deliver(hold_last=True)
+            # 阶段二：在原厂被末笔 MCP 阻塞期间完成全部 steer 切片排队确认；已发布任何被裁剪项后禁止静默降级。
+            irreversible = self.caller.has_handled_any(plan.steered_indices)
+            steered, fallback_reason = self._steer_messages(chunks, until, cancelled, allow_fallback=not irreversible)
+            if steered:
+                self.steered_prompts = [*self.steered_prompts, *chunks]
+                self.last_delivery_steered = True
+                if diagnostic is not None:
+                    diagnostic.facts['tool_output_steered'] = True
+                    diagnostic.facts['tool_steer_chunks'] = len(chunks)
+            else:
+                # 写前降级：所有被计划 steer 的调用均未发布 reply-*，安全恢复原始完整结果直走 MCP。
+                self.caller.reset_results(results)
+                self.last_delivery_steered = False
+                if diagnostic is not None:
+                    diagnostic.facts['tool_steer_fallback'] = fallback_reason
+        # 阶段三（及非 steer 直通路径）：推进终端、核对未超时后放行全部回包并等待 stdio 刷出全部 sent-*。
         while True:
-            self.terminal.advance(until, cancelled)
             batch = getattr(self.caller, 'batch', None)
             # 本批全部调用均已写入 reply-*、仅等待 stdio 确认 sent-* 时，原厂消费回包后立即写出新 PLANNER_RESPONSE 属正常推进。
             all_replied = (isinstance(batch, dict) and bool(batch.get('calls'))
                            and len(batch.get('bound', {})) == len(batch['calls'])
                            and all(path in self.caller.handled for path in batch['bound'].values()))
+            # 已走 steer 且末笔 MCP 回包尚未释放前，进程退出或 PTY I/O 异常统一归入 pre-delivery tool_mismatch 供网关自愈。
+            if self.last_delivery_steered and not all_replied:
+                advance_for_steer()
+            else:
+                self.terminal.advance(until, cancelled)
             if not all_replied and self.caller.native_turn_expired(self.home, self.resume, self.after_planner):
                 raise InputError('agy_tui_native_tool_mismatch', diagnostic_code='native_tool_wait_expired')
             if self.caller.deliver():
