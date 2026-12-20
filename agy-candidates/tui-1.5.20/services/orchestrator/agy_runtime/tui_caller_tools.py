@@ -30,6 +30,9 @@ MCP_OUTPUT_BUDGET = MCP_OUTPUT_MAX_BYTES - MCP_OUTPUT_OVERHEAD_BYTES
 MCP_HEAD_SAFE_BYTES = 3_584
 OUTPUT_FOLLOWS = '[The output this tool returned is in the next message.]'
 EAGER_TOKEN_BUDGET = 17500
+# 原厂 1.5.30 起将内置技能移出 20K CustomizationTokenBudget；经真机 1.6.1 多形态边界实测，
+# 19,000 在保留 1,000+ token 安全裕量的前提下全场景零裁剪，1.5.20 继续维持 17,500。
+EAGER_TOKEN_BUDGET_161 = 19000
 EAGER_OVERHEAD_BYTES = 300
 LAZY_OVERHEAD_BYTES = 60
 CORE_EAGER_TOOLS = (
@@ -192,6 +195,15 @@ def tool_definitions(body):
             for item in items]
 
 
+def eager_token_budget() -> int:
+    """按当前 V2 内核绑定的原厂执行体版本返回 Eager 工具预算上限。
+    @return 1.5.20 返回 17,500；1.6.1 及以上返回 19,000。
+    """
+    # interactive 在模块顶层导入本模块，此处按调用期延迟导入以避免循环依赖。
+    from . import interactive
+    return EAGER_TOKEN_BUDGET if interactive.SOURCE_VERSION == '1.5.20' else EAGER_TOKEN_BUDGET_161
+
+
 def _select_eager(registered, names) -> frozenset[str]:
     priorities = {name: index for index, name in enumerate(CORE_EAGER_TOOLS)}
     costs = []
@@ -205,11 +217,12 @@ def _select_eager(registered, names) -> frozenset[str]:
         costs.append((original.startswith('mcp__'), priorities.get(original, len(priorities)), eager_cost, lazy_cost, wire))
 
     # 为所有工具预留名称占位，转为 eager 时只加计差额。
+    budget = eager_token_budget()
     used = sum(cost[3] for cost in costs)
     eager = set()
     for _, _, eager_cost, lazy_cost, wire in sorted(costs, key=lambda cost: cost[:3]):
         extra = eager_cost - lazy_cost
-        if used + extra <= EAGER_TOKEN_BUDGET:
+        if used + extra <= budget:
             eager.add(wire)
             used += extra
     return frozenset(eager)

@@ -730,7 +730,7 @@ from unittest.mock import patch
 
 sys.path[:0] = sys.argv[1:]
 from agy_runtime import interactive as tui
-from agy_runtime.tui_caller_tools import CallerTools, has_lazy_tools
+from agy_runtime.tui_caller_tools import CallerTools, eager_token_budget, has_lazy_tools
 
 def declaration(name, details=''):
     return {'name': name, 'description': '合成工具', 'inputSchema': {'type': 'object', 'description': details}}
@@ -739,7 +739,16 @@ mixed = [declaration('Large', '甲😀' * 6000), declaration('Edit', 'e' * 45000
          declaration('mcp__ext__tiny', 't' * 900),
          declaration('Wider', 'w' * 6200), declaration('Later', 'l' * 4000), declaration('First', 'f' * 4000),
          declaration('Read', 'r' * 45000), declaration('Small', 's' * 2100)]
+mid_band = [declaration('Read', 'r' * 45000), declaration('Later', 'l' * 4000),
+            declaration('First', 'f' * 4000), declaration('Small', 's' * 1200)]
 with TemporaryDirectory() as temporary, patch.object(tui, 'publish_access_document'):
+    assert eager_token_budget() == 17500
+    assert has_lazy_tools(mid_band) is True
+    with patch.object(tui, 'SOURCE_VERSION', '1.6.1'):
+        assert eager_token_budget() == 19000
+        assert has_lazy_tools(mid_band) is False
+        with closing(CallerTools(Path(temporary), mixed)) as caller161:
+            assert caller161.eager == {'Read', 'Later', 'First', 'Small'}
     folder = Path(temporary)
     system = '合成系统提示'
     _, work = tui._paths(folder, {}, system=system)
@@ -7284,6 +7293,17 @@ with tempfile.TemporaryDirectory() as tmp:
                 self.assertIn(f'{v2_kernel}/agy_runtime/adapter.json', files)
             self.assertEqual({f'{v1520}/kernel.json', f'{v161}/kernel.json'},
                 {name for name in files if name.endswith('/kernel.json')})
+            with tarfile.open(target, 'r:gz') as archive:
+                archive.extractall(temporary, filter='data')
+            orchestrator = str(artifact.REPO / 'services/orchestrator')
+            for kernel_id, expected_budget in ((v1520, 17500), (v161, 19000)):
+                check_budget = (
+                    'import sys; sys.path[:0] = sys.argv[1:]; '
+                    'from agy_runtime.tui_caller_tools import eager_token_budget; '
+                    f'assert eager_token_budget() == {expected_budget}'
+                )
+                subprocess.run([sys.executable, '-B', '-E', '-S', '-c', check_budget,
+                                str(Path(temporary) / kernel_id), orchestrator], check=True)
 
     def test_registration_digest_failure_preserves_prior_output(self) -> None:
         """归档摘要不符时保全已存在的输出。@return 无。"""
